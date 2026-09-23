@@ -313,9 +313,11 @@ DeviceSpan<float> DecoderOnly_State::Run(int total_length, DeviceSpan<int32_t>& 
                            valid_range, all_tokens_valid);
   }
 
-  const bool from_sequence_start = (num_tokens == static_cast<size_t>(total_length));
-  if (is_prefill && (first_run_ || from_sequence_start) && chunk_size_opt.has_value() &&
-      chunk_size_opt.value() > 0 && num_tokens > chunk_size_opt.value()) {
+  // Chunk every prefill larger than chunk_size, not just the model's first Run: first_run_ is cleared after the
+  // first session execution, so gating on it left a large prompt appended after a small one unchunked.
+  // Speculative verify batches are not prefills and are never sliced.
+  if (is_prefill && chunk_size_opt.has_value() && chunk_size_opt.value() > 0 &&
+      num_tokens > chunk_size_opt.value()) {
     return RunWithChunking(total_length, next_tokens, next_indices,
                            chunk_size_opt.value(), valid_range, all_tokens_valid);
   }

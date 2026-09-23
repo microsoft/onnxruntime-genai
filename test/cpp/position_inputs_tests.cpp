@@ -1440,6 +1440,30 @@ TEST(WindowedKvCacheEndToEndTest, EvictsOldestEntriesAcrossDecodeToPrefillTransi
   }
 }
 
+TEST(LogitsAllPadTest, PrefillAfterFirstRunIsChunked) {
+  auto config = CreateConfig(GetOrtEnv(), MODEL_PATH "longrope-context-without-metadata");
+  config->search.chunk_size = 2;
+  auto model = CreateModel(GetOrtEnv(), std::move(config));
+  const std::string& logits_name = model->config_->model.decoder.outputs.logits;
+
+  auto params = std::make_shared<GeneratorParams>(*model);
+  auto lengths = params->p_device->Allocate<int32_t>(1);
+  auto state = model->CreateState(lengths, *params);
+
+  const auto run_prefill = [&](const std::vector<int32_t>& ids, int total_length) {
+    auto tokens = params->p_device->Allocate<int32_t>(ids.size());
+    std::copy(ids.begin(), ids.end(), tokens.CpuSpan().begin());
+    tokens.CopyCpuToDevice();
+    state->PreparePrefill();
+    (void)state->Run(total_length, tokens);
+    return state->GetOutput(logits_name.c_str())->GetTensorTypeAndShapeInfo()->GetShape()[1];
+  };
+
+  // A short first prompt is not chunked, then a longer appended prompt must still be chunked by chunk_size.
+  EXPECT_EQ(run_prefill({0, 1}, 2), 2);
+  EXPECT_EQ(run_prefill({1, 0, 1, 0}, 6), 2);
+}
+
 TEST(LogitsAllPadTest, NonPrefillMultiTokenRunSkipsChunkingAndPreservesAllVerifyRows) {
   auto config = CreateConfig(GetOrtEnv(), MODEL_PATH "longrope-context-without-metadata");
   config->search.chunk_size = 2;
