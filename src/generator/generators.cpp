@@ -1002,6 +1002,7 @@ DeviceSpan<float> Generator::RunWithRopeCache(DeviceSpan<int32_t> next_tokens) {
     next_tokens.CopyDeviceToCpu();
   }
 
+  state_->generation_started_ = search_->sequences_.HasGeneratedTokens();
   auto logits = replay ? static_cast<DecoderOnly_State&>(*state_).Run(length, next_tokens, search_->GetNextIndices(), true)
                        : state_->Run(length, next_tokens, search_->GetNextIndices());
   rope_cache_length_ = length;
