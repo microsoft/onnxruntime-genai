@@ -707,6 +707,12 @@ void Generator::InitializePhi3RopeThreshold(const GeneratorParams& params) {
   // Phi3 ROPE factor rewind threshold: 4097 for phi3/phimoe, 8193 for phi3small, 0 otherwise
   // TODO: Extend to support batch size > 1, num beams > 1, and multimodal models
   const auto& model_type = model_->config_->model.type;
+  // Legacy exports choose the rotary caches from the attention-mask width. Graph capture uses a static
+  // mask of max_length for prefill and decode, so every run already uses the caches of that capacity
+  // and a rewind would only recompute an identical KV cache.
+  if (params.use_graph_capture) {
+    return;
+  }
   if (params.BatchBeamSize() == 1 && model_->p_device_->SupportsPhi3RopeRewind(*model_->config_)) {
     if (model_type == "phi3" || model_type == "phimoe")
       phi3_rope_threshold_ = 4097;
