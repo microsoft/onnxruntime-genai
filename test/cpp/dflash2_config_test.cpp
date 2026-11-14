@@ -3627,4 +3627,46 @@ TEST(Dflash2ConfigTest, DoesNotWarnAboutDraftWidthWithoutABlockDrafter) {
   EXPECT_EQ(CapturedDraftWidthWarnings(config), "");
 }
 
+#if USE_CUDA
+TEST(PrefixSnapshotCacheTest, CudaSizeChurnReclaimsPhysicalBacking) {
+  if (!std::getenv("ORTGENAI_TEST_CUDA_SNAPSHOT_CHURN")) {
+    GTEST_SKIP() << "Set ORTGENAI_TEST_CUDA_SNAPSHOT_CHURN with an admitted CUDA device and registered CUDA EP";
+  }
+  auto config = CreateConfig(GetOrtEnv(), MODEL_PATH "engine/synthetic-paged");
+  ClearProviders(*config);
+  SetProviderOption(*config, "cuda", {}, {});
+  auto model = CreateModel(GetOrtEnv(), std::move(config));
+  auto* device = model->p_device_;
+  ASSERT_EQ(device->GetType(), DeviceType::CUDA);
+  size_t initial_free, total;
+  device->Synchronize();
+  device->GetAvailableMemory(initial_free, total);
+  constexpr size_t mib = 1024 * 1024;
+  auto cache = std::make_shared<PrefixSnapshotCache>(
+      std::array<size_t, 3>{64 * mib, 64 * mib, 0}, 1);
+  for (size_t size : {16 * mib, 32 * mib, 8 * mib, 24 * mib}) {
+    SCOPED_TRACE(size);
+    ASSERT_TRUE(cache->SetDeviceMemoryLimit(64 * mib, device));
+    auto entry = std::make_shared<PrefixSnapshotCache::Entry>();
+    entry->type = ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
+    entry->shapes = {{static_cast<int64_t>(size)}};
+    ASSERT_TRUE(cache->Allocate(entry, device));
+    ASSERT_EQ(entry->tier, PrefixSnapshotCache::Tier::Vram);
+    device->Synchronize();
+    size_t resident_free;
+    device->GetAvailableMemory(resident_free, total);
+    std::cout << "snapshot_churn bytes=" << size << " physical_free=" << resident_free
+              << " logical_vram=" << cache->Used()[0] << '\n';
+    ASSERT_TRUE(cache->SetDeviceMemoryLimit(0, device));
+    device->Synchronize();
+    size_t reclaimed_free;
+    device->GetAvailableMemory(reclaimed_free, total);
+    std::cout << "snapshot_reclaimed physical_free=" << reclaimed_free
+              << " logical_vram=" << cache->Used()[0] << " limit=0\n";
+    EXPECT_EQ(cache->Used()[0], 0u);
+    EXPECT_GE(reclaimed_free, resident_free + size);
+  }
+}
+#endif
+
 }  // namespace Generators::test
