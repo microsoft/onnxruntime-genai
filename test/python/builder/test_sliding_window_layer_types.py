@@ -3,6 +3,7 @@
 
 """Configs without ``layer_types`` must keep their ``sliding_window`` on every layer (issue #2832)."""
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -58,7 +59,7 @@ def transformers_config(class_name, architecture, **kwargs):
     # _builder_test_utils installs an importable transformers stub when the package is absent.
     if not hasattr(transformers, class_name):
         pytest.skip(f"transformers does not provide {class_name}")
-    config = getattr(transformers, class_name)(**SMALL_CONFIG, **kwargs)
+    config = getattr(transformers, class_name)(**(SMALL_CONFIG | kwargs))
     config.architectures = [architecture]
     return config
 
@@ -119,3 +120,48 @@ def test_phi3_window_longer_than_the_context_uses_full_attention(tmp_path):
 
     assert model.layer_types == ["full_attention", "full_attention"]
     assert local_window_sizes(model) == [-1, -1]
+
+
+@pytest.mark.parametrize("ep", ["cpu", "cuda", "trt-rtx"])
+@pytest.mark.parametrize(
+    "class_name, architecture, model_class, options, expected_layers",
+    [
+        (
+            "Phi3Config",
+            "Phi3ForCausalLM",
+            phi.Phi3MiniModel,
+            {"sliding_window": 262144, "max_position_embeddings": 131072},
+            [],
+        ),
+        ("Phi3Config", "Phi3ForCausalLM", phi.Phi3MiniModel, {"sliding_window": 64}, []),
+        ("Phi3Config", "Phi3ForCausalLM", phi.Phi3MiniModel, {"sliding_window": 8}, [0, 1]),
+        ("MistralConfig", "MistralForCausalLM", mistral.MistralModel, {"sliding_window": 4}, [0, 1]),
+        ("MistralConfig", "MistralForCausalLM", mistral.MistralModel, {"sliding_window": None}, []),
+        (
+            "Qwen2Config",
+            "Qwen2ForCausalLM",
+            qwen.QwenModel,
+            {"sliding_window": 4, "use_sliding_window": False},
+            [],
+        ),
+    ],
+)
+def test_genai_config_only_allocates_windows_for_local_layers(
+    tmp_path, monkeypatch, ep, class_name, architecture, model_class, options, expected_layers
+):
+    config = transformers_config(class_name, architecture, **options)
+    model = model_class(config, 1, 1, ep, str(tmp_path), {})
+    monkeypatch.setattr(model, "load_generation_config", lambda extra_kwargs: config)
+    monkeypatch.setattr(model, "resolve_special_token_ids", lambda config, extra_kwargs: (1, 2, 0))
+
+    model.make_genai_config(config, {}, str(tmp_path))
+
+    decoder = json.loads((tmp_path / "genai_config.json").read_text())["model"]["decoder"]
+    if expected_layers:
+        assert decoder["sliding_window"]["layers"] == expected_layers
+        assert decoder["sliding_window"]["window_size"] == config.sliding_window
+    else:
+        assert "sliding_window" not in decoder
+    assert local_window_sizes(model) == [
+        config.sliding_window if layer_id in expected_layers else -1 for layer_id in range(model.num_layers)
+    ]

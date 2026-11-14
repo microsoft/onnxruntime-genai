@@ -336,7 +336,7 @@ DefaultKeyValueCacheBase::DefaultKeyValueCacheBase(State& state)
         }
       }
       // Set shape_[2] to max of all layer shapes for RewindTo bounds checking
-      shape_[2] = max_length;
+      shape_[2] = std::max(max_length, windowed_cache_size);
     } else {
       // Uniform sliding window allocation (backward compatibility)
       shape_[2] = windowed_cache_size;

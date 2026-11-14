@@ -54,55 +54,67 @@ TEST(KvCacheTests, IgnoresTopLevelDeviceWindowSizeForPipelineModel) {
   EXPECT_EQ(Generators::GetWindowedKeyValueCacheSize(model, search, 4096), 0);
 }
 
-TEST(KvCacheTests, CapsWindowCapacityAtMaxLength) {
+TEST(KvCacheTests, KeepsFullWindowWhenMaxLengthIsShorter) {
   CacheTestModel model{false};
   Generators::Config::Search search;
   for (const int max_length : {16, 63, 64}) {
-    EXPECT_EQ(Generators::GetWindowedKeyValueCacheSize(model, search, max_length), max_length);
+    EXPECT_EQ(Generators::GetWindowedKeyValueCacheSize(model, search, max_length), 64);
   }
   EXPECT_EQ(Generators::GetWindowedKeyValueCacheSize(model, search, 70), 70);
   EXPECT_EQ(Generators::GetWindowedKeyValueCacheSize(model, search, 80), 80);
 
-  model.config_->model.decoder.sliding_window->window_size = 262144;
-  EXPECT_EQ(Generators::GetWindowedKeyValueCacheSize(model, search, 200), 200);
+  model.config_->model.decoder.sliding_window.reset();
+  EXPECT_EQ(Generators::GetWindowedKeyValueCacheSize(model, search, 200), 0);
 }
 
-TEST(KvCacheTests, CapsWindowAndSlackAtMaxLength) {
+TEST(KvCacheTests, LimitsSlackWithoutTruncatingWindow) {
   CacheTestModel model{false};
   Generators::Config::Search search;
   search.chunk_size = 33;
-  EXPECT_EQ(Generators::GetWindowedKeyValueCacheSize(model, search, 16), 16);
+  EXPECT_EQ(Generators::GetWindowedKeyValueCacheSize(model, search, 16), 64);
   EXPECT_EQ(Generators::GetWindowedKeyValueCacheSize(model, search, 80), 80);
   EXPECT_EQ(Generators::GetWindowedKeyValueCacheSize(model, search, 4096), 96);
 
   model.config_->model.decoder.sliding_window->cache_slack = 48;
-  EXPECT_EQ(Generators::GetWindowedKeyValueCacheSize(model, search, 16), 16);
+  EXPECT_EQ(Generators::GetWindowedKeyValueCacheSize(model, search, 16), 64);
   EXPECT_EQ(Generators::GetWindowedKeyValueCacheSize(model, search, 100), 100);
   EXPECT_EQ(Generators::GetWindowedKeyValueCacheSize(model, search, 4096), 112);
 }
 
-TEST(KvCacheTests, CapsWindowCapacityWithGraphDerivedHeadShapes) {
-  for (const bool explicit_layers : {false, true}) {
+TEST(KvCacheTests, AllocatesFullAndSlidingCachesWithGraphDerivedHeadShapes) {
+  struct TestCase {
+    bool windowed;
+    bool explicit_layers;
+    int max_length;
+    int capacity;
+  };
+  for (const auto& test : {TestCase{false, false, 200, 200},
+                           TestCase{true, false, 16, 64},
+                           TestCase{true, true, 16, 64}}) {
+    SCOPED_TRACE(test.windowed);
+    SCOPED_TRACE(test.explicit_layers);
     CacheTestModel model{false};
     auto& decoder = model.config_->model.decoder;
     decoder.num_hidden_layers = 1;
     decoder.num_key_value_heads = 1;
     decoder.head_size = 128;
-    if (explicit_layers)
+    if (!test.windowed)
+      decoder.sliding_window.reset();
+    else if (test.explicit_layers)
       decoder.sliding_window->layers = {0};
     auto session = OrtSession::Create(
         Generators::GetOrtEnv(), std::filesystem::path{MODEL_PATH "gemma4/dummy_text.onnx"}.c_str(),
         model.session_options_.get());
     model.session_info_.Add(*session);
     auto params = std::make_shared<Generators::GeneratorParams>(*model.config_);
-    params->search.max_length = 16;
+    params->search.max_length = test.max_length;
     params->search.past_present_share_buffer = true;
     CacheTestState state{*params, model};
     Generators::SharedKeyValueCache cache{state};
 
     ASSERT_EQ(cache.GetPresents().size(), 2U);
     for (const auto& present : cache.GetPresents()) {
-      EXPECT_EQ(present->GetTensorTypeAndShapeInfo()->GetShape(), (std::vector<int64_t>{1, 4, 16, 256}));
+      EXPECT_EQ(present->GetTensorTypeAndShapeInfo()->GetShape(), (std::vector<int64_t>{1, 4, test.capacity, 256}));
     }
     cache.Update({}, 16);
     EXPECT_NO_THROW(cache.RewindTo(4));
