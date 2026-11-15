@@ -3,7 +3,7 @@
 #pragma once
 
 #include "model.h"
-#include "dflash2_drafter.h"
+#include "block_drafter.h"
 #include "state-checkpoint.h"
 #include "engine/native-device-memory-budget.h"
 #include <deque>
@@ -64,7 +64,7 @@ struct NemotronBoltModel : Model {
   std::unique_ptr<NemotronBoltState> CreateNativeState(const GeneratorParams& params) const;
 
   std::unique_ptr<OrtSession> session_;
-  std::shared_ptr<Dflash2Model> drafter_model_;
+  std::shared_ptr<BlockDrafterModel> drafter_model_;
   size_t capacity_{};
   size_t aux_width_{};
   // Target and drafter CUDA graph sessions, and their shared snapshot index, have one host owner at a time.
@@ -137,7 +137,7 @@ struct NemotronBoltState : private std::unique_lock<std::mutex>, State {
   std::unique_ptr<Tensor> prefill_logits_;
   std::unique_ptr<Tensor> prefill_pred_ids_;
   DeviceSpan<int64_t> prefill_pred_span_;
-  std::unique_ptr<Dflash2Drafter> drafter_;
+  std::unique_ptr<BlockDrafter> drafter_;
   std::unique_ptr<Tensor> aux_view_;
   std::unique_ptr<Tensor> prefill_aux_;
   std::unique_ptr<Request> request_;

@@ -47,6 +47,74 @@ class DFlash2Builder(BlockDrafterBuilder):
     """Emits ``dflash2.onnx`` from a DFlash 2 draft checkpoint plus the target's
     embedding and LM head."""
 
+    config_section_name = "dflash2"
+    display_name = "DFlash 2"
+    path_option_name = "dflash2_path"
+    default_filename = "dflash2.onnx"
+    requires_local_target_snapshot = True
+
+    @classmethod
+    def parse_export_options(cls, composite, io_dtype, extra_options) -> dict:
+        import copy  # noqa: PLC0415
+
+        draft_path = extra_options[cls.path_option_name]
+        if not composite.decoder.use_paged_attention:
+            raise ValueError("dflash2_path requires use_paged_attention=true.")
+
+        shared_weight_policies = copy.deepcopy(
+            extra_options.get("_shared_weight_policies", {"embedding": "auto", "lm_head": "auto"})
+        )
+        drafter_quant_config = extra_options.get("_drafter_quant_config")
+        drafter_io_dtype = (
+            drafter_quant_config.to_onnx_dtypes()[0]
+            if drafter_quant_config is not None
+            else io_dtype if composite.decoder.ep == "webgpu" else ir.DataType.BFLOAT16
+        )
+        if composite.decoder.ep == "webgpu" and drafter_io_dtype != ir.DataType.FLOAT16:
+            raise ValueError("WebGPU DFlash2 requires FP16 body activations and KV caches.")
+
+        num_draft_tokens = None
+        if "dflash2_num_draft_tokens" in extra_options:
+            try:
+                num_draft_tokens = int(extra_options["dflash2_num_draft_tokens"])
+            except (TypeError, ValueError) as error:
+                raise ValueError("dflash2_num_draft_tokens must be a positive integer.") from error
+            if num_draft_tokens < 1:
+                raise ValueError("dflash2_num_draft_tokens must be a positive integer.")
+
+        precision = composite.block_drafter_precision(extra_options, "dflash2_precision")
+        with open(os.path.join(draft_path, "config.json"), encoding="utf-8") as handle:
+            draft_config = json.load(handle)
+        dflash_config = draft_config["dflash_config"]
+        checkpoint_draft_limit = int(dflash_config["block_size"]) - 1
+        if num_draft_tokens is not None and num_draft_tokens > checkpoint_draft_limit:
+            raise ValueError(
+                f"dflash2_num_draft_tokens must not exceed the drafter checkpoint limit ({checkpoint_draft_limit})."
+            )
+        composite.require_specforge_aux_taps(dflash_config["target_layer_ids"], cls.display_name)
+        return {
+            "io_dtype": io_dtype,
+            "compute_dtype": drafter_io_dtype,
+            "num_draft_tokens": num_draft_tokens,
+            "precision": precision,
+            "quant_config": drafter_quant_config,
+            "shared_weight_policies": shared_weight_policies,
+        }
+
+    @classmethod
+    def build_constructor_kwargs(cls, composite, attrs: dict) -> dict:
+        decoder = composite.decoder
+        return {
+            "num_draft_tokens": attrs["num_draft_tokens"],
+            "quant": composite.block_drafter_quant(attrs["precision"], attrs.get("quant_config")),
+            "lm_head_quant": composite.block_drafter_lm_head_quant(),
+            "embed_quant": composite.block_drafter_embed_quant(),
+            "ep": decoder.ep,
+            "compute_dtype": attrs.get("compute_dtype"),
+            "target_model": (decoder.embedding_model if decoder.exclude_embeds else decoder).model,
+            "exclude_embeds": decoder.exclude_embeds,
+        }
+
     def __init__(
         self,
         draft_dir,

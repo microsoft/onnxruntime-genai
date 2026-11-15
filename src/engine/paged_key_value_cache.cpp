@@ -536,7 +536,7 @@ bool ResolvePrefixCachingEnabled(const std::shared_ptr<Model>& model,
   const auto paged_group =
       ResolvePagedKeyValueGroup(model->config_->model.decoder);
   const auto windowed = WindowedLayers(model, paged_group);
-  const auto drafter = Dflash2Drafter::DescribeCache(*model->config_);
+  const auto drafter = BlockDrafter::DescribeCache(*model->config_);
   const char* unsupported_layout = drafter.unsupported_prefix_reason;
   if (!unsupported_layout && auxiliary_bytes_per_block != 0 &&
       !SupportsTargetMappedPrefix(*model->config_, drafter)) {

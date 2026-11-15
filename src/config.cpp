@@ -2770,7 +2770,7 @@ struct Qwen38Graph_Element : JSON::Element {
 
 struct Model_Element : JSON::Element {
   explicit Model_Element(Config::Model& v)
-      : v_{v}, block_drafter_alias_{v_.dflash2.configured_alias_is_dspark} {}
+      : v_{v}, block_drafter_kind_{v_.dflash2.configured_kind} {}
 
   void OnValue(std::string_view name, JSON::Value value) override {
     if (name == "type") {
@@ -2930,14 +2930,14 @@ struct Model_Element : JSON::Element {
       return qwen38_graph_;
     }
     if (name == "dflash2" || name == "dspark") {
-      // DSpark replaces DFlash's candidate selector with a Markov head but emits the same lattice.
-      const bool is_dspark = name == "dspark";
-      if (block_drafter_alias_.has_value() && *block_drafter_alias_ != is_dspark) {
+      using Kind = Config::Model::BlockDrafterKind;
+      const Kind kind = name == "dspark" ? Kind::DSpark : Kind::Dflash2;
+      if (block_drafter_kind_.has_value() && *block_drafter_kind_ != kind) {
         throw std::runtime_error("Only one of model.dflash2 and model.dspark may be configured");
       }
-      block_drafter_alias_ = is_dspark;
-      v_.dflash2.is_dspark = is_dspark;
-      v_.dflash2.configured_alias_is_dspark = is_dspark;
+      block_drafter_kind_ = kind;
+      v_.dflash2.kind = kind;
+      v_.dflash2.configured_kind = kind;
       return dflash2_;
     }
     throw JSON::unknown_value_error{};
@@ -2962,7 +2962,7 @@ struct Model_Element : JSON::Element {
   Mtp_Element mtp_{v_.mtp};
   Qwen38Graph_Element qwen38_graph_{v_.qwen38_graph};
   Dflash2_Element dflash2_{v_.dflash2};
-  std::optional<bool> block_drafter_alias_;
+  std::optional<Config::Model::BlockDrafterKind> block_drafter_kind_;
 };
 
 // Throws std::runtime_error (rather than std::overflow_error/std::invalid_argument) on failure.
@@ -4437,10 +4437,10 @@ void WarnOnClampedDraftWidth(const Config& config) {
   if (requested <= dflash2.num_draft_tokens) {
     return;
   }
-  const std::string alias = dflash2.is_dspark ? "dspark" : "dflash2";
+  const std::string section{dflash2.SectionName()};
   try {
     Log("warning", "speculative.max_draft_tokens is " + std::to_string(requested) + " but model." +
-                       alias + ".num_draft_tokens is " + std::to_string(dflash2.num_draft_tokens) +
+                       section + ".num_draft_tokens is " + std::to_string(dflash2.num_draft_tokens) +
                        ", which caps each step to at most " +
                        std::to_string(dflash2.num_draft_tokens) +
                        " drafted tokens. The engine may cap it further.");

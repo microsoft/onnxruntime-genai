@@ -1538,11 +1538,16 @@ def validate_runtime_config(runtime_config: dict[str, Any], generated_config: di
             raise ValueError(f"runtime_config references absent model component '{component_name}'")
         if not isinstance(component_options, dict):
             raise ValueError(f"runtime_config.model.{component_name} must be an object")
+        allowed_component_fields = {"session_options", "run_options"}
+        if component_name == "embedding":
+            allowed_component_fields = {"session_options", "run_options", "prefault"}
         check_fields(
             component_options,
-            {"session_options", "run_options"},
+            allowed_component_fields,
             f"runtime_config.model.{component_name}",
         )
+        if "prefault" in component_options and not isinstance(component_options["prefault"], bool):
+            raise ValueError("runtime_config.model.embedding.prefault must be a boolean")
         generated_component = generated_components[component_name]
         if not isinstance(generated_component, dict) or (
             "session_options" not in generated_component and component_name != "mtp"

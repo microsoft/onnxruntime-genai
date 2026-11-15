@@ -865,7 +865,8 @@ TEST(Dflash2ConfigTest, WebGpuMatmulAccumulationDefaultsAndOverrides) {
           auto config = MakeDflash2Config();
           const std::string_view kind{model_kind}, batch{batching};
           if (kind == "plain") config.model.dflash2.filename.clear();
-          config.model.dflash2.is_dspark = kind == "dspark";
+          config.model.dflash2.kind = kind == "dspark" ? Config::Model::BlockDrafterKind::DSpark
+                                                       : Config::Model::BlockDrafterKind::Dflash2;
           if (batch == "dynamic") {
             config.engine.dynamic_batching.emplace().max_batch_size = max_batch_size;
           } else if (batch == "static") {
@@ -1103,7 +1104,7 @@ TEST(Dflash2ConfigTest, RequiresMaskTokenInsideVocabulary) {
 
 TEST(Dflash2ConfigTest, AcceptsOneDraftPerDsparkBlockRow) {
   auto config = MakeDflash2Config();
-  config.model.dflash2.is_dspark = true;
+  config.model.dflash2.kind = Config::Model::BlockDrafterKind::DSpark;
   config.model.dflash2.num_draft_tokens = config.model.dflash2.block_size;
   EXPECT_NO_THROW(CreateDflash2Config(config));
 }
@@ -1116,7 +1117,7 @@ TEST(Dflash2ConfigTest, RejectsDsparkGeometryForDflash2) {
 
 TEST(Dflash2ConfigTest, RejectsDflash2GeometryForDspark) {
   auto config = MakeDflash2Config();
-  config.model.dflash2.is_dspark = true;
+  config.model.dflash2.kind = Config::Model::BlockDrafterKind::DSpark;
   EXPECT_THROW(CreateDflash2Config(config), std::runtime_error);
 }
 
@@ -1390,7 +1391,7 @@ TEST(Dflash2ConfigTest, RejectsWindowedPoolByteOverflow) {
 
 TEST(Dflash2ConfigTest, BillsFullAttentionCachePerTargetBlock) {
   auto config = MakeDflash2Config();
-  config.model.dflash2.is_dspark = true;
+  config.model.dflash2.kind = Config::Model::BlockDrafterKind::DSpark;
   config.model.dflash2.num_draft_tokens = config.model.dflash2.block_size;
   config.model.dflash2.sliding_window = 0;
   EXPECT_EQ(Dflash2Drafter::PoolBlocks(config, 8, 3), 0u);
@@ -1422,7 +1423,7 @@ TEST(Dflash2ConfigTest, RunsFullAttentionDsparkAcrossRequestLifecycles) {
   config.config_path = fs::path{MODEL_PATH "engine/synthetic-dspark"};
   auto& dspark = config.model.dflash2;
   dspark.filename = "dspark.onnx";
-  dspark.is_dspark = true;
+  dspark.kind = Config::Model::BlockDrafterKind::DSpark;
   dspark.num_hidden_layers = 1;
   dspark.num_key_value_heads = 1;
   dspark.head_size = 1;
@@ -1517,7 +1518,7 @@ TEST(Dflash2ConfigTest, RunsPackedQkvDrafterWithoutQueryRowMap) {
   config.config_path = fs::path{MODEL_PATH "engine/synthetic-dspark"};
   auto& dspark = config.model.dflash2;
   dspark.filename = "dspark_packed_qkv.onnx";
-  dspark.is_dspark = true;
+  dspark.kind = Config::Model::BlockDrafterKind::DSpark;
   dspark.num_hidden_layers = 1;
   dspark.num_key_value_heads = 1;
   dspark.head_size = 1;
@@ -2208,7 +2209,7 @@ TEST(Dflash2ConfigTest, TrackedDsparkIngestsSampledTurnsAndResumesDrafting) {
   config.config_path = fs::path{MODEL_PATH "engine/synthetic-dspark"};
   auto& dspark = config.model.dflash2;
   dspark.filename = "dspark.onnx";
-  dspark.is_dspark = true;
+  dspark.kind = Config::Model::BlockDrafterKind::DSpark;
   dspark.num_hidden_layers = 1;
   dspark.num_key_value_heads = 1;
   dspark.head_size = 1;
@@ -3590,9 +3591,51 @@ TEST(Dflash2ConfigTest, WarnsWhenTheDrafterCannotSupplyTheConfiguredDraftWidth) 
   EXPECT_NE(CapturedDraftWidthWarnings(config).find("model.dflash2.num_draft_tokens"),
             std::string::npos);
 
-  config.model.dflash2.is_dspark = true;
+  config.model.dflash2.kind = Config::Model::BlockDrafterKind::DSpark;
   EXPECT_NE(CapturedDraftWidthWarnings(config).find("model.dspark.num_draft_tokens"),
             std::string::npos);
+}
+
+TEST(BlockDrafterHierarchyTest, CreatesConcreteDerivedDraftersViaBaseInterface) {
+  auto make_drafter_for_kind = [](Config::Model::BlockDrafterKind kind) {
+    auto config = MakeDflash2Config();
+    config.config_path = fs::path{MODEL_PATH "engine/synthetic-dspark"};
+    auto& drafter_cfg = config.model.dflash2;
+    drafter_cfg.filename = "dspark.onnx";
+    drafter_cfg.kind = kind;
+    drafter_cfg.num_hidden_layers = 1;
+    drafter_cfg.num_key_value_heads = 1;
+    drafter_cfg.head_size = 1;
+    drafter_cfg.block_size = 4;
+    drafter_cfg.num_draft_tokens =
+        kind == Config::Model::BlockDrafterKind::DSpark ? 4 : 3;
+    drafter_cfg.sliding_window =
+        kind == Config::Model::BlockDrafterKind::DSpark ? 0 : 8;
+    auto model = std::make_shared<BlockDrafterModel>(CreateBlockDrafterConfig(config), GetOrtEnv());
+    return CreateBlockDrafter(model, /*paged_block_size=*/4, /*num_blocks=*/10, /*max_requests=*/2);
+  };
+
+  std::unique_ptr<BlockDrafter> dflash2 =
+      make_drafter_for_kind(Config::Model::BlockDrafterKind::Dflash2);
+  ASSERT_NE(dflash2, nullptr);
+  EXPECT_EQ(dflash2->DrafterKind(), Config::Model::BlockDrafterKind::Dflash2);
+  EXPECT_EQ(dflash2->DisplayName(), "DFlash 2");
+  EXPECT_EQ(dflash2->ConfigSection(), "dflash2");
+  EXPECT_EQ(dflash2->ExpectedDraftTokens(8), 7);
+  EXPECT_TRUE(dflash2->UsesContextWindowForJoin());
+  EXPECT_NE(dynamic_cast<Dflash2Drafter*>(dflash2.get()), nullptr);
+  EXPECT_EQ(dynamic_cast<DSparkDrafter*>(dflash2.get()), nullptr);
+
+  std::unique_ptr<BlockDrafter> dspark =
+      make_drafter_for_kind(Config::Model::BlockDrafterKind::DSpark);
+  ASSERT_NE(dspark, nullptr);
+  EXPECT_EQ(dspark->DrafterKind(), Config::Model::BlockDrafterKind::DSpark);
+  EXPECT_EQ(dspark->DisplayName(), "DSpark");
+  EXPECT_EQ(dspark->ConfigSection(), "dspark");
+  EXPECT_EQ(dspark->ExpectedDraftTokens(8), 8);
+  EXPECT_FALSE(dspark->UsesContextWindowForJoin());
+  EXPECT_NE(dynamic_cast<DSparkDrafter*>(dspark.get()), nullptr);
+  EXPECT_EQ(dynamic_cast<Dflash2Drafter*>(dspark.get()), nullptr);
 }
 
 TEST(Dflash2ConfigTest, WarnsWhenARuntimeProfileRaisesDraftWidthBeyondTheDrafter) {

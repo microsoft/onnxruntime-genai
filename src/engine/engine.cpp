@@ -201,8 +201,8 @@ Engine::Engine(std::shared_ptr<Model> model, EngineDependencies dependencies)
       mtp_model_{std::move(dependencies.mtp_model)},
       mtp_cache_manager_{std::move(dependencies.mtp_cache_manager)},
       mtp_model_executor_{std::move(dependencies.mtp_model_executor)},
-      dflash2_drafter_{std::move(dependencies.dflash2_drafter)},
-      dflash2_prefix_checkpoints_enabled_{dependencies.dflash2_prefix_checkpoints_enabled},
+      drafter_{std::move(dependencies.drafter)},
+      drafter_prefix_checkpoints_enabled_{dependencies.drafter_prefix_checkpoints_enabled},
       make_step_error_{dependencies.make_step_error
                            ? dependencies.make_step_error
                            : MakeEngineStepError} {
@@ -224,11 +224,11 @@ Engine::Engine(std::shared_ptr<Model> model, EngineDependencies dependencies)
   if (!model_executor_) {
     throw std::runtime_error("Engine requires a non-null model executor.");
   }
-  if (dflash2_prefix_checkpoints_enabled_ && (!dflash2_drafter_ || !snapshot_cache_)) {
+  if (drafter_prefix_checkpoints_enabled_ && (!drafter_ || !snapshot_cache_)) {
     throw std::runtime_error("DFlash prefix snapshots require a drafter and an Engine snapshot cache.");
   }
-  if (dflash2_drafter_ && snapshot_cache_) {
-    dflash2_drafter_->InitializeSnapshotCache(snapshot_cache_);
+  if (drafter_ && snapshot_cache_) {
+    drafter_->InitializeSnapshotCache(snapshot_cache_);
   }
   backend_capabilities_ = ResolveBackendCapabilities(
       *model_, *cache_manager_, *scheduler_, *model_executor_, dependencies.backend_capabilities);
@@ -252,15 +252,15 @@ Engine::Engine(std::shared_ptr<Model> model, EngineDependencies dependencies)
   staged_events_.reserve(max_step_event_count_);
   fatal_events_.reserve(max_step_event_count_ + 1);
   mtp_requests_.reserve(max_batch_size);
-  if (dflash2_drafter_) {
+  if (drafter_) {
     // Sized here so a committed step never has to grow them, which would make an optional drafter
     // able to fail the step with a bad_alloc.
-    dflash2_feeds_.reserve(max_batch_size);
-    dflash2_draft_widths_.reserve(max_batch_size);
-    dflash2_drafts_.reserve(max_batch_size);
-    dflash2_draft_distributions_.reserve(max_batch_size);
-    dflash2_lattices_.reserve(max_batch_size);
-    dflash2_rng_checkpoints_.reserve(max_batch_size);
+    drafter_feeds_.reserve(max_batch_size);
+    drafter_draft_widths_.reserve(max_batch_size);
+    drafter_drafts_.reserve(max_batch_size);
+    drafter_draft_distributions_.reserve(max_batch_size);
+    drafter_lattices_.reserve(max_batch_size);
+    drafter_rng_checkpoints_.reserve(max_batch_size);
   }
   WarnOnClampedDraftWidth();
 }
@@ -268,15 +268,15 @@ Engine::Engine(std::shared_ptr<Model> model, EngineDependencies dependencies)
 void Engine::WarnOnClampedDraftWidth() const {
   // Without a hosted drafter nothing reads speculative.max_draft_tokens, so there is nothing to
   // clamp. Log() asserts that logging is enabled, so the guard has to come before the call.
-  if ((!dflash2_drafter_ && !mtp_model_) || !g_log.enabled || !g_log.warning) {
+  if ((!drafter_ && !mtp_model_) || !g_log.enabled || !g_log.warning) {
     return;
   }
   const auto requested = static_cast<size_t>(model_->config_->speculative.max_draft_tokens);
   // MaxDraftTokensPerStep() already folds the state-update capacity, the paged query limit and
   // kMaxDraftTokensPerStep into one number, so a single warning can name the real width.
   size_t effective = MaxDraftTokensPerStep();
-  if (dflash2_drafter_) {
-    effective = std::min(effective, dflash2_drafter_->NumDraftTokens());
+  if (drafter_) {
+    effective = std::min(effective, drafter_->NumDraftTokens());
   }
   if (mtp_model_ && mtp_model_->index_share_config_.base_capacity > 0) {
     effective = std::min(effective, static_cast<size_t>(mtp_model_->index_share_config_.max_draft_tokens));
@@ -340,17 +340,17 @@ EngineDependencies Engine::CreateDependencies(std::shared_ptr<Model> model) {
   return CreateEngineBackend(std::move(model)).dependencies;
 }
 
-void Engine::PrepareDflash2Feeds(const StepPlan& plan,
-                                 const std::vector<RequestStepResult>& results) {
-  const size_t max_drafts = std::min(MaxDraftTokensPerStep(), dflash2_drafter_->NumDraftTokens());
-  dflash2_feeds_.clear();
-  dflash2_feeds_.reserve(plan.requests.size());
-  dflash2_draft_widths_.clear();
-  dflash2_draft_widths_.reserve(plan.requests.size());
+void Engine::PrepareBlockDrafterFeeds(const StepPlan& plan,
+                                      const std::vector<RequestStepResult>& results) {
+  const size_t max_drafts = std::min(MaxDraftTokensPerStep(), drafter_->NumDraftTokens());
+  drafter_feeds_.clear();
+  drafter_feeds_.reserve(plan.requests.size());
+  drafter_draft_widths_.clear();
+  drafter_draft_widths_.reserve(plan.requests.size());
   for (size_t i = 0; i < plan.requests.size(); ++i) {
     const auto& entry = plan.requests[i];
     const bool greedy = entry.request->TurnPolicy().IsGreedy();
-    using Proposal = Config::Model::Dflash2::SampledProposal;
+    using Proposal = Config::Model::BlockDrafter::SampledProposal;
     const Proposal sampled_proposal =
         greedy ? Proposal::None : model_->config_->model.dflash2.sampled_proposal;
     const bool independent_sampling = sampled_proposal == Proposal::Independent;
@@ -369,7 +369,7 @@ void Engine::PrepareDflash2Feeds(const StepPlan& plan,
     // prefill chunk, whose unprocessed count is the chunk rather than the whole pending suffix.
     const size_t first_position = static_cast<size_t>(entry.request->ProcessedSequenceLength());
 
-    Dflash2Drafter::Feed feed;
+    BlockDrafter::Feed feed;
     feed.request = entry.request.get();
     if (entry.prefix_match) {
       feed.prefix_checkpoint = entry.prefix_match->draft_checkpoint;
@@ -398,13 +398,13 @@ void Engine::PrepareDflash2Feeds(const StepPlan& plan,
                         results[i].token_appended && !results[i].done &&
                         !entry.request->DraftTokenValidationError();
     feed.anchor_token = results[i].token;
-    dflash2_feeds_.push_back(feed);
-    dflash2_draft_widths_.push_back(width);
+    drafter_feeds_.push_back(feed);
+    drafter_draft_widths_.push_back(width);
   }
 }
 
-void Engine::PublishDflash2Drafts(ScheduledRequests& scheduled_requests) {
-  if (dflash2_feeds_.empty()) {
+void Engine::PublishBlockDrafterDrafts(ScheduledRequests& scheduled_requests) {
+  if (drafter_feeds_.empty()) {
     return;
   }
   Tensor* aux_hidden_states = scheduled_requests.AuxHiddenStates();
@@ -412,39 +412,39 @@ void Engine::PublishDflash2Drafts(ScheduledRequests& scheduled_requests) {
     throw std::logic_error("The main decoder did not expose auxiliary hidden states for DFlash 2.");
   }
 
-  if (dflash2_drafter_->UsesTargetBlockTables()) {
-    for (auto& feed : dflash2_feeds_) {
+  if (drafter_->UsesTargetBlockTables()) {
+    for (auto& feed : drafter_feeds_) {
       feed.target_blocks = cache_manager_->RequestBlocks(feed.request);
     }
   }
-  if (dflash2_drafter_->Propose(*aux_hidden_states, dflash2_feeds_, dflash2_drafts_,
-                                &dflash2_draft_distributions_, &dflash2_lattices_)) {
+  if (drafter_->Propose(*aux_hidden_states, drafter_feeds_, drafter_drafts_,
+                        &drafter_draft_distributions_, &drafter_lattices_)) {
     ++speculative_stats_.draft_forward_passes;
   }
-  ReleaseConsumedDflash2Checkpoints();
-  PublishDflash2DraftResults();
-  if (!dflash2_prefix_checkpoints_enabled_) {
+  ReleaseConsumedBlockDrafterCheckpoints();
+  PublishBlockDrafterDraftResults();
+  if (!drafter_prefix_checkpoints_enabled_) {
     return;
   }
-  for (size_t i = 0; i < dflash2_feeds_.size(); ++i) {
+  for (size_t i = 0; i < drafter_feeds_.size(); ++i) {
     const auto& entry = step_plan_.requests[i];
-    const auto& feed = dflash2_feeds_[i];
+    const auto& feed = drafter_feeds_[i];
     // Target-mapped context stays mirrored even when this turn cannot use proposals.
     if (!entry.is_prefill ||
-        (!feed.draft_eligible && !dflash2_drafter_->UsesTargetBlockTables()) ||
+        (!feed.draft_eligible && !drafter_->UsesTargetBlockTables()) ||
         feed.first_position + feed.aux_row_count != entry.target_cache_slots) {
       continue;
     }
     auto boundary = cache_manager_->DraftBoundary(entry.request_id, entry.target_cache_slots);
     if (!boundary ||
-        !dflash2_drafter_->CanCapturePrefix(feed.request, entry.target_cache_slots)) {
+        !drafter_->CanCapturePrefix(feed.request, entry.target_cache_slots)) {
       continue;
     }
     try {
       // An exact-prompt endpoint cannot serve identical replay. Publish it only with spare
       // storage, so it cannot evict an earlier checkpoint that can.
       const bool preserve_existing =
-          dflash2_drafter_->UsesTargetBlockTables() &&
+          drafter_->UsesTargetBlockTables() &&
           entry.target_cache_slots == static_cast<size_t>(entry.sequence_length_before);
       auto target_window = cache_manager_->CaptureWindowPrefix(
           feed.request, entry.target_cache_slots, preserve_existing);
@@ -452,7 +452,7 @@ void Engine::PublishDflash2Drafts(ScheduledRequests& scheduled_requests) {
         cache_manager_->RecordPrefixPublicationRefusal();
         continue;
       }
-      auto checkpoint = dflash2_drafter_->CapturePrefix(
+      auto checkpoint = drafter_->CapturePrefix(
           feed.request, entry.target_cache_slots, std::move(target_window));
       if (!checkpoint || !cache_manager_->AttachDraftCheckpoint(*boundary, std::move(checkpoint))) {
         cache_manager_->RecordPrefixPublicationRefusal();
@@ -463,29 +463,29 @@ void Engine::PublishDflash2Drafts(ScheduledRequests& scheduled_requests) {
   }
 }
 
-void Engine::ReleaseConsumedDflash2Checkpoints() noexcept {
-  for (auto& feed : dflash2_feeds_) {
+void Engine::ReleaseConsumedBlockDrafterCheckpoints() noexcept {
+  for (auto& feed : drafter_feeds_) {
     feed.prefix_checkpoint.reset();
   }
 }
 
-void Engine::PublishDflash2DraftResults() {
-  dflash2_rng_checkpoints_.clear();
+void Engine::PublishBlockDrafterDraftResults() {
+  drafter_rng_checkpoints_.clear();
   try {
-    for (size_t i = 0; i < dflash2_feeds_.size(); ++i) {
-      auto& drafts = dflash2_drafts_[i];
-      auto& distributions = dflash2_draft_distributions_[i];
-      const Dflash2Lattice* lattice =
-          i < dflash2_lattices_.size() && dflash2_lattices_[i].top_k != 0 ? &dflash2_lattices_[i]
+    for (size_t i = 0; i < drafter_feeds_.size(); ++i) {
+      auto& drafts = drafter_drafts_[i];
+      auto& distributions = drafter_draft_distributions_[i];
+      const BlockDrafterLattice* lattice =
+          i < drafter_lattices_.size() && drafter_lattices_[i].top_k != 0 ? &drafter_lattices_[i]
                                                                           : nullptr;
       if (drafts.empty() && distributions.empty() && !lattice) {
         continue;
       }
-      Request& request = *dflash2_feeds_[i].request;
+      Request& request = *drafter_feeds_[i].request;
       if (lattice) {
-        dflash2_rng_checkpoints_.emplace_back(&request, request.draft_rng_);
+        drafter_rng_checkpoints_.emplace_back(&request, request.draft_rng_);
         const auto& policy = request.TurnPolicy();
-        Dflash2SampleLatticePath(*lattice, dflash2_draft_widths_[i], policy.temperature,
+        Dflash2SampleLatticePath(*lattice, drafter_draft_widths_[i], policy.temperature,
                                  policy.top_k, policy.top_p, request.draft_rng_, drafts,
                                  distributions);
         request.SetSampledDraftTokens(drafts, distributions);
@@ -494,47 +494,47 @@ void Engine::PublishDflash2DraftResults() {
       // The drafter always emits its full block; a request with a narrower budget takes the prefix
       // of the same greedy path.
       if (!distributions.empty()) {
-        dflash2_rng_checkpoints_.emplace_back(dflash2_feeds_[i].request,
-                                              dflash2_feeds_[i].request->draft_rng_);
-        distributions.resize(std::min(distributions.size(), dflash2_draft_widths_[i]));
-        dflash2_feeds_[i].request->SetDraftTokenDistributions(
+        drafter_rng_checkpoints_.emplace_back(drafter_feeds_[i].request,
+                                              drafter_feeds_[i].request->draft_rng_);
+        distributions.resize(std::min(distributions.size(), drafter_draft_widths_[i]));
+        drafter_feeds_[i].request->SetDraftTokenDistributions(
             distributions);
       } else {
-        drafts.resize(std::min(drafts.size(), dflash2_draft_widths_[i]));
-        dflash2_feeds_[i].request->SetDraftTokens(drafts);
+        drafts.resize(std::min(drafts.size(), drafter_draft_widths_[i]));
+        drafter_feeds_[i].request->SetDraftTokens(drafts);
       }
     }
   } catch (...) {
-    for (const auto& [request, rng] : dflash2_rng_checkpoints_)
+    for (const auto& [request, rng] : drafter_rng_checkpoints_)
       request->draft_rng_ = rng;
-    dflash2_rng_checkpoints_.clear();
+    drafter_rng_checkpoints_.clear();
     throw;
   }
-  dflash2_rng_checkpoints_.clear();
+  drafter_rng_checkpoints_.clear();
 }
 
-void Engine::RecordDflash2Failure(std::exception_ptr error, bool contract_error) {
-  for (const auto& feed : dflash2_feeds_) {
+void Engine::RecordBlockDrafterFailure(std::exception_ptr error, bool contract_error) {
+  for (const auto& feed : drafter_feeds_) {
     if (feed.request) {
       feed.request->SetDraftTokens({});
     }
   }
-  dflash2_feeds_.clear();
+  drafter_feeds_.clear();
   // The drafter's cached context stops being contiguous with the target the moment a step's rows
   // are not ingested, and its contiguity check is a contract violation. Forget every in-flight
   // request instead, so the retry budget below is spent on real drafter failures rather than on
   // the bookkeeping gap the first failure left behind.
-  dflash2_drafter_->ReleaseAll();
+  drafter_->ReleaseAll();
   ++speculative_stats_.standard_fallback_steps;
   ++speculative_stats_.dflash2_failures;
-  ++dflash2_consecutive_failures_;
-  const bool disable_dflash2 = contract_error ||
-                               dflash2_consecutive_failures_ >= kDflash2FailureDisableThreshold;
-  dflash2_disabled_ = disable_dflash2;
-  if (disable_dflash2) {
+  ++drafter_consecutive_failures_;
+  const bool disable_drafter = contract_error ||
+                               drafter_consecutive_failures_ >= kDflash2FailureDisableThreshold;
+  drafter_disabled_ = disable_drafter;
+  if (disable_drafter) {
     ++speculative_stats_.dflash2_disables;
   }
-  if (dflash2_consecutive_failures_ != 1 && !disable_dflash2) {
+  if (drafter_consecutive_failures_ != 1 && !disable_drafter) {
     return;
   }
   // Log() asserts that logging is enabled, and an assertion abort is not catchable, so the guard
@@ -543,12 +543,13 @@ void Engine::RecordDflash2Failure(std::exception_ptr error, bool contract_error)
     return;
   }
   try {
+    const std::string name{drafter_->DisplayName()};
     Log("warning", AddExceptionCause(
                        contract_error
-                           ? "Disabling DFlash 2 after a proposal contract failure."
-                       : disable_dflash2
-                           ? "Disabling DFlash 2 after repeated proposal failures."
-                           : "DFlash 2 proposal failed; using target-only decoding for this step.",
+                           ? "Disabling " + name + " after a proposal contract failure."
+                       : disable_drafter
+                           ? "Disabling " + name + " after repeated proposal failures."
+                           : name + " proposal failed; using target-only decoding for this step.",
                        error));
   } catch (...) {
     // Diagnostics must not turn an optional drafter failure into a target failure.
@@ -1880,8 +1881,8 @@ void Engine::RewindRequestToStartOfTurn(
   // Auxiliary decoders mirror a generated suffix that is no longer authoritative after rewind.
   // Release them before the target cache so any fallible cleanup leaves target ownership intact.
   CloseMtpRequest(request);
-  if (dflash2_drafter_) {
-    dflash2_drafter_->Release(request.get());
+  if (drafter_) {
+    drafter_->Release(request.get());
   }
   cache_manager_->ReleaseForRewind(request);
   request->CommitRewind(std::move(rewind_state));
@@ -1901,8 +1902,8 @@ void Engine::CloseRequest(const std::shared_ptr<Request>& request) {
       cache_manager_->IsResident(request);
 
   CloseMtpRequest(request);
-  if (dflash2_drafter_) {
-    dflash2_drafter_->Release(request.get());
+  if (drafter_) {
+    drafter_->Release(request.get());
   }
 
   pending_events_.erase(
@@ -1954,9 +1955,9 @@ void Engine::DetachRequestForTeardown(
   }
 
   scheduler_->DetachRequestForTeardown(request);
-  if (dflash2_drafter_) {
+  if (drafter_) {
     try {
-      dflash2_drafter_->Release(request.get());
+      drafter_->Release(request.get());
     } catch (...) {
     }
   }
@@ -2597,20 +2598,20 @@ void Engine::RunDynamic() {
           preparation_error);
     }
 
-    bool dflash2_feeds_ready = false;
-    if (dflash2_drafter_ && !dflash2_disabled_ && MaxDraftTokensPerStep() > 0) {
+    bool drafter_feeds_ready = false;
+    if (drafter_ && !drafter_disabled_ && MaxDraftTokensPerStep() > 0) {
       // Reads accepted-draft counts that CommitStep clears below. Keep this fallible work on the
-      // rollback side of the target transaction's commit boundary. DFlash 2 is optional, so only a
-      // contract violation is fatal here; anything else falls back to a target-only commit.
+      // rollback side of the target transaction's commit boundary. Block drafting is optional, so
+      // only a contract violation is fatal here; anything else falls back to a target-only commit.
       std::exception_ptr fatal_preparation_error;
       try {
-        PrepareDflash2Feeds(step_plan_, step_results_);
-        dflash2_feeds_ready = true;
+        PrepareBlockDrafterFeeds(step_plan_, step_results_);
+        drafter_feeds_ready = true;
       } catch (const std::logic_error&) {
         fatal_preparation_error = std::current_exception();
       } catch (...) {
         try {
-          RecordDflash2Failure(std::current_exception(), false);
+          RecordBlockDrafterFailure(std::current_exception(), false);
         } catch (...) {
           fatal_preparation_error = std::current_exception();
         }
@@ -2654,20 +2655,20 @@ void Engine::RunDynamic() {
       if (mtp_step) {
         PublishMtpDrafts(*mtp_step);
       }
-      if (dflash2_feeds_ready) {
+      if (drafter_feeds_ready) {
         try {
-          PublishDflash2Drafts(scheduled_requests);
-          dflash2_consecutive_failures_ = 0;
+          PublishBlockDrafterDrafts(scheduled_requests);
+          drafter_consecutive_failures_ = 0;
         } catch (...) {
-          const auto dflash2_error = std::current_exception();
+          const auto drafter_error = std::current_exception();
           bool contract_error = false;
           try {
-            std::rethrow_exception(dflash2_error);
+            std::rethrow_exception(drafter_error);
           } catch (const std::logic_error&) {
             contract_error = true;
           } catch (...) {
           }
-          RecordDflash2Failure(dflash2_error, contract_error);
+          RecordBlockDrafterFailure(drafter_error, contract_error);
         }
       }
     } catch (...) {
@@ -2773,8 +2774,8 @@ EngineEvent Engine::FailUnserviceableRequest(const void* request_id) {
   }
   scheduler_->RemoveRequest(request);
   CloseMtpRequest(request);
-  if (dflash2_drafter_) {
-    dflash2_drafter_->Release(request.get());
+  if (drafter_) {
+    drafter_->Release(request.get());
   }
   request->CompleteFailedTurnFromEngine(*this);
 
@@ -3010,8 +3011,8 @@ SpeculativeStats Engine::GetSpeculativeStats() const {
   ValidateOwnerThread();
   auto stats = speculative_stats_;
   model_executor_->AddSpeculativeStats(stats);
-  if (dflash2_drafter_) {
-    stats.dflash2_admission_misses = dflash2_drafter_->AdmissionMisses();
+  if (drafter_) {
+    stats.dflash2_admission_misses = drafter_->AdmissionMisses();
   }
   if (stats.draft_tokens_evaluated != 0) {
     stats.acceptance_rate = static_cast<float>(stats.draft_tokens_accepted) /

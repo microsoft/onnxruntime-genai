@@ -1353,7 +1353,7 @@ TEST(PagedKeyValueCacheManifestTest, PrefixCachingRejectsDsparkAuxiliaryState) {
       auto& batching = *model->config_->engine.dynamic_batching;
       if (explicit_policy) batching.prefix_caching = true;
       model->config_->model.dflash2.filename = "dspark.onnx";
-      model->config_->model.dflash2.is_dspark = true;
+      model->config_->model.dflash2.kind = Config::Model::BlockDrafterKind::DSpark;
       model->config_->model.dflash2.sliding_window = window;
 
       if (explicit_policy) {
@@ -1562,17 +1562,17 @@ TEST(PagedKeyValueCacheManifestTest, EngineConstructionAppliesSnapshotConfigurat
   draft.main_aux_hidden_states = "hidden_states";
 
   auto defaults = Engine::CreateDependencies(model);
-  ASSERT_NE(defaults.dflash2_drafter, nullptr);
+  ASSERT_NE(defaults.drafter, nullptr);
   EXPECT_EQ(defaults.cache_manager->DraftCheckpointCapacity(), 1u);
 
   OverlayConfig(*model->config_, R"({"engine":{"dynamic_batching":{"dflash2_max_snapshots":3}}})");
   auto larger = Engine::CreateDependencies(model);
-  ASSERT_NE(larger.dflash2_drafter, nullptr);
+  ASSERT_NE(larger.drafter, nullptr);
   EXPECT_EQ(larger.cache_manager->DraftCheckpointCapacity(), 3u);
 
   OverlayConfig(*model->config_, R"({"engine":{"dynamic_batching":{"dflash2_max_snapshots":0}}})");
   auto disabled = Engine::CreateDependencies(model);
-  ASSERT_NE(disabled.dflash2_drafter, nullptr);
+  ASSERT_NE(disabled.drafter, nullptr);
   EXPECT_EQ(disabled.cache_manager->DraftCheckpointCapacity(), 0u);
 
   EXPECT_EQ(larger.cache_manager->DraftCheckpointCapacity(), 3u);
@@ -1670,7 +1670,7 @@ TEST_P(Dflash2SnapshotEngineTest, ReusesMultiplePromptsWithFullLeasedPoolAndCanc
                                      std::to_string(limit) + "}}}");
   auto dependencies = Engine::CreateDependencies(model);
   auto cache = dependencies.cache_manager;
-  auto* drafter = dependencies.dflash2_drafter.get();
+  auto* drafter = dependencies.drafter.get();
   ASSERT_NE(drafter, nullptr);
   ASSERT_EQ(cache->DraftCheckpointCapacity(), limit);
   auto engine = std::make_shared<Engine>(model, std::move(dependencies));
@@ -2001,7 +2001,7 @@ TEST_P(Dflash2MappedPrefixTest, DisabledStorageConstructsAndDecodesWithoutPaired
     OverlayConfig(*model->config_, std::string{R"({"engine":{"dynamic_batching":)"} + policy + "}}");
     auto dependencies = Engine::CreateDependencies(model);
     EXPECT_FALSE(dependencies.cache_manager->PrefixCachingEnabled());
-    EXPECT_FALSE(dependencies.dflash2_prefix_checkpoints_enabled);
+    EXPECT_FALSE(dependencies.drafter_prefix_checkpoints_enabled);
     auto engine = std::make_shared<Engine>(model, std::move(dependencies));
     auto request = engine->CreateRequest();
     request->BeginTurn(std::array<int32_t, 4>{2, 3, 4, 5}, 2);
@@ -2066,7 +2066,7 @@ TEST_P(Dflash2MappedPrefixTest, RecoverySkipsResidentContextAndDraftsFreshReques
   auto model = LoadModel();
   auto dependencies = Engine::CreateDependencies(model);
   auto cache = dependencies.cache_manager;
-  auto* drafter = dependencies.dflash2_drafter.get();
+  auto* drafter = dependencies.drafter.get();
   auto engine = std::make_shared<Engine>(model, std::move(dependencies));
   const std::array<int32_t, 9> prompt{2, 3, 4, 5, 6, 7, 8, 9, 10};
   auto resident = engine->CreateRequest();

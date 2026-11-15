@@ -137,6 +137,25 @@ void CpuEmbedding::Workspace::Upload() {
   }
 }
 
+void CpuEmbedding::LookupCpu(std::span<const int64_t> ids, std::span<uint8_t> host_output) const {
+  if (ids.empty()) return;
+  const size_t expected_bytes = ids.size() * static_cast<size_t>(hidden_size_) * Ort::SizeOf(type_);
+  if (host_output.size() < expected_bytes) {
+    throw std::runtime_error("CPU embedding host buffer is smaller than requested token rows.");
+  }
+  const std::array<int64_t, 1> id_shape{static_cast<int64_t>(ids.size())};
+  const std::array<int64_t, 2> shape{static_cast<int64_t>(ids.size()), hidden_size_};
+  const auto& cpu_memory = GetDeviceInterface(DeviceType::CPU)->GetAllocator().GetInfo();
+  auto input = OrtValue::CreateTensor(cpu_memory, const_cast<int64_t*>(ids.data()), ids.size_bytes(),
+                                      id_shape, Ort::TypeToTensorType<int64_t>);
+  auto result = OrtValue::CreateTensor(cpu_memory, host_output.data(), expected_bytes, shape, type_);
+  const char* input_name = config_.inputs.input_ids.c_str();
+  const char* output_name = config_.outputs.embeddings.c_str();
+  OrtValue* input_value = input.get();
+  OrtValue* output_value = result.get();
+  session_->Run(run_options_.get(), &input_name, &input_value, 1, &output_name, &output_value, 1);
+}
+
 void CpuEmbedding::Run(std::span<const int64_t> ids, Tensor& output, Workspace& workspace) const {
   const std::array<int64_t, 1> id_shape{static_cast<int64_t>(ids.size())};
   const std::vector<int64_t> shape{static_cast<int64_t>(ids.size()), hidden_size_};

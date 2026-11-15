@@ -2,7 +2,7 @@
 // Licensed under the MIT License.
 
 #include "generator/generators.h"
-#include "dflash2_drafter.h"
+#include "block_drafter.h"
 #include "engine/block.h"
 #include "engine/request.h"
 #include "engine/decoders/varlen_decoder_io.h"
@@ -277,7 +277,7 @@ size_t Dflash2GraphBlockTableColumnLimit(size_t context_length, size_t paged_blo
                     "DFlash 2 captured block-table columns");
 }
 
-std::unique_ptr<Config> CreateDflash2Config(const Config& config) {
+std::unique_ptr<Config> CreateBlockDrafterConfig(const Config& config) {
   const auto& dflash2 = config.model.dflash2;
   if (config.model.mtp.IsEnabled()) {
     throw std::runtime_error(
@@ -290,13 +290,13 @@ std::unique_ptr<Config> CreateDflash2Config(const Config& config) {
       dflash2.block_size <= 1 || dflash2.num_draft_tokens <= 0 || dflash2.selector_top_k <= 0) {
     throw std::runtime_error("model.dflash2 geometry must be positive and describe a block of >1 token.");
   }
-  const int expected_draft_tokens = dflash2.block_size - (dflash2.is_dspark ? 0 : 1);
+  const int expected_draft_tokens = dflash2.block_size - (dflash2.IsDSpark() ? 0 : 1);
   if (dflash2.num_draft_tokens != expected_draft_tokens) {
-    throw std::runtime_error(dflash2.is_dspark
+    throw std::runtime_error(dflash2.IsDSpark()
                                  ? "model.dspark.num_draft_tokens must be block_size."
                                  : "model.dflash2.num_draft_tokens must be block_size - 1.");
   }
-  if (!dflash2.is_dspark && dflash2.sliding_window < 0) {
+  if (dflash2.IsDflash2() && dflash2.sliding_window < 0) {
     throw std::runtime_error("model.dflash2.sliding_window must be non-negative.");
   }
   // Every non-anchor query row feeds this id straight into the drafter's embedding lookup, so an
@@ -343,7 +343,7 @@ std::unique_ptr<Config> CreateDflash2Config(const Config& config) {
   return projected;
 }
 
-ONNXTensorElementDataType ValidateDflash2ModelCompatibility(
+ONNXTensorElementDataType ValidateBlockDrafterModelCompatibility(
     const Config& config,
     const ModelStateMetadata& target_metadata,
     const ModelStateMetadata& drafter_metadata,
@@ -511,10 +511,11 @@ ONNXTensorElementDataType ValidateDflash2ModelCompatibility(
   return cache_type;
 }
 
-Dflash2Model::Dflash2Model(std::unique_ptr<Config> config, OrtEnv& ort_env,
-                           std::shared_ptr<CpuEmbedding> cpu_embedding,
-                           const std::function<void(OrtSessionOptions&)>& configure_session_options,
-                           bool is_session_recreation)
+BlockDrafterModel::BlockDrafterModel(
+    std::unique_ptr<Config> config, OrtEnv& ort_env,
+    std::shared_ptr<CpuEmbedding> cpu_embedding,
+    const std::function<void(OrtSessionOptions&)>& configure_session_options,
+    bool is_session_recreation)
     : Model{std::move(config)}, cpu_embedding_{std::move(cpu_embedding)} {
   if (configure_session_options && session_options_) {
     configure_session_options(*session_options_);
@@ -528,17 +529,17 @@ Dflash2Model::Dflash2Model(std::unique_ptr<Config> config, OrtEnv& ort_env,
   }
 }
 
-std::unique_ptr<State> Dflash2Model::CreateState(DeviceSpan<int32_t>, const GeneratorParams&) const {
-  throw std::logic_error("The DFlash 2 drafter is driven by the Engine and has no State.");
+std::unique_ptr<State> BlockDrafterModel::CreateState(DeviceSpan<int32_t>, const GeneratorParams&) const {
+  throw std::logic_error("The block drafter is driven by the Engine and has no State.");
 }
 
-Dflash2Drafter::CacheDescription Dflash2Drafter::DescribeCache(const Config& config) {
+BlockDrafter::CacheDescription BlockDrafter::DescribeCache(const Config& config) {
   const auto& drafter = config.model.dflash2;
   if (drafter.filename.empty()) return {};
   CacheDescription description;
   description.layout = drafter.sliding_window > 0 ? CacheDescription::Layout::Ring
                                                   : CacheDescription::Layout::TargetSized;
-  if (drafter.is_dspark) {
+  if (drafter.IsDSpark()) {
     description.unsupported_prefix_reason =
         "Prefix caching does not yet support an Engine-hosted DSpark drafter.";
   } else if (drafter.sliding_window < 0) {
@@ -551,8 +552,8 @@ Dflash2Drafter::CacheDescription Dflash2Drafter::DescribeCache(const Config& con
   return description;
 }
 
-size_t Dflash2Drafter::BytesPerBlock(const Config& config, size_t paged_block_size,
-                                     ONNXTensorElementDataType cache_type) {
+size_t BlockDrafter::BytesPerBlock(const Config& config, size_t paged_block_size,
+                                   ONNXTensorElementDataType cache_type) {
   const auto& dflash2 = config.model.dflash2;
   if (dflash2.filename.empty()) {
     return 0;
@@ -567,8 +568,8 @@ size_t Dflash2Drafter::BytesPerBlock(const Config& config, size_t paged_block_si
   return CheckedMultiply(elements, Ort::SizeOf(cache_type), "DFlash 2 cache bytes");
 }
 
-size_t Dflash2Drafter::PoolBlocks(const Config& config, size_t paged_block_size,
-                                  size_t max_batch_size) {
+size_t BlockDrafter::PoolBlocks(const Config& config, size_t paged_block_size,
+                                size_t max_batch_size) {
   const auto& dflash2 = config.model.dflash2;
   if (DescribeCache(config).layout != CacheDescription::Layout::Ring) {
     // Full attention is sized against the target's block count through BytesPerBlock().
@@ -591,20 +592,20 @@ size_t Dflash2Drafter::PoolBlocks(const Config& config, size_t paged_block_size,
                          "DFlash 2 cache block count");
 }
 
-size_t Dflash2Drafter::PoolBytes(const Config& config, size_t paged_block_size,
-                                 size_t pool_blocks, ONNXTensorElementDataType cache_type) {
+size_t BlockDrafter::PoolBytes(const Config& config, size_t paged_block_size,
+                               size_t pool_blocks, ONNXTensorElementDataType cache_type) {
   return CheckedMultiply(pool_blocks, BytesPerBlock(config, paged_block_size, cache_type),
                          "Block-drafter cache bytes");
 }
 
-size_t Dflash2Drafter::PrefixCheckpointBytes(const Config& config, size_t paged_block_size,
-                                             ONNXTensorElementDataType cache_type) {
+size_t BlockDrafter::PrefixCheckpointBytes(const Config& config, size_t paged_block_size,
+                                           ONNXTensorElementDataType cache_type) {
   return PoolBytes(config, paged_block_size, PoolBlocks(config, paged_block_size, 1), cache_type);
 }
 
-size_t Dflash2Drafter::FullAttentionPoolBlocks(size_t target_blocks, size_t paged_block_size,
-                                               size_t query_block_size,
-                                               size_t max_batch_size) {
+size_t BlockDrafter::FullAttentionPoolBlocks(size_t target_blocks, size_t paged_block_size,
+                                             size_t query_block_size,
+                                             size_t max_batch_size) {
   if (paged_block_size == 0 || query_block_size == 0) {
     throw std::runtime_error("DFlash 2 block sizes must be positive.");
   }
@@ -615,26 +616,26 @@ size_t Dflash2Drafter::FullAttentionPoolBlocks(size_t target_blocks, size_t page
       "DFlash 2 full-attention cache pool blocks");
 }
 
-size_t Dflash2Drafter::FullAttentionReservedBytes(size_t paged_block_size,
-                                                  size_t query_block_size,
-                                                  size_t max_batch_size,
-                                                  size_t bytes_per_block) {
+size_t BlockDrafter::FullAttentionReservedBytes(size_t paged_block_size,
+                                                size_t query_block_size,
+                                                size_t max_batch_size,
+                                                size_t bytes_per_block) {
   const size_t spill_blocks = FullAttentionPoolBlocks(
       0, paged_block_size, query_block_size, max_batch_size);
   return CheckedMultiply(spill_blocks, bytes_per_block,
                          "DFlash 2 query spill bytes");
 }
 
-size_t Dflash2Drafter::EmbeddingReservedBytes(size_t max_batch_size, size_t query_block_size,
-                                              size_t hidden_size, ONNXTensorElementDataType type) {
+size_t BlockDrafter::EmbeddingReservedBytes(size_t max_batch_size, size_t query_block_size,
+                                            size_t hidden_size, ONNXTensorElementDataType type) {
   const size_t rows = CheckedMultiply(max_batch_size, query_block_size, "DFlash 2 embedding rows");
   const size_t elements = CheckedMultiply(rows, hidden_size, "DFlash 2 embedding elements");
   const size_t bytes = CheckedMultiply(elements, Ort::SizeOf(type), "DFlash 2 embedding bytes");
   return CheckedMultiply(bytes, 3, "DFlash 2 embedding growth reservation");
 }
 
-Dflash2Drafter::Dflash2Drafter(std::shared_ptr<Dflash2Model> model, size_t paged_block_size,
-                               size_t num_blocks, size_t max_requests, bool fixed_single_request)
+BlockDrafter::BlockDrafter(std::shared_ptr<BlockDrafterModel> model, size_t paged_block_size,
+                           size_t num_blocks, size_t max_requests, bool fixed_single_request)
     : fixed_single_request_{fixed_single_request},
       model_{std::move(model)},
       config_{model_->config_->model.dflash2},
@@ -781,11 +782,11 @@ Dflash2Drafter::Dflash2Drafter(std::shared_ptr<Dflash2Model> model, size_t paged
   // events, but their shapes track the accepted-token count and the context length.
 }
 
-Dflash2Drafter::~Dflash2Drafter() {
+BlockDrafter::~BlockDrafter() {
   ReleaseCapturedGraphs();
 }
 
-void Dflash2Drafter::InitializeSnapshotCache(std::shared_ptr<PrefixSnapshotCache> snapshot_cache) {
+void BlockDrafter::InitializeSnapshotCache(std::shared_ptr<PrefixSnapshotCache> snapshot_cache) {
   if (!snapshot_cache) {
     throw std::invalid_argument("DFlash prefix snapshots require a non-null snapshot cache.");
   }
@@ -830,9 +831,9 @@ Tensor& Dflash2StepTensor(std::unique_ptr<Tensor>& slot, DeviceInterface* device
   return *slot;
 }
 
-Tensor& Dflash2Drafter::StepTensor(std::unique_ptr<Tensor>& slot, DeviceInterface* device,
-                                   ONNXTensorElementDataType type,
-                                   const std::vector<int64_t>& shape) {
+Tensor& BlockDrafter::StepTensor(std::unique_ptr<Tensor>& slot, DeviceInterface* device,
+                                 ONNXTensorElementDataType type,
+                                 const std::vector<int64_t>& shape) {
   bool reallocated = false;
   std::unique_ptr<Tensor> displaced;
   Tensor& tensor = Dflash2StepTensor(slot, device, type, shape, &reallocated, &displaced);
@@ -847,12 +848,12 @@ Tensor& Dflash2Drafter::StepTensor(std::unique_ptr<Tensor>& slot, DeviceInterfac
   return tensor;
 }
 
-DeviceSpan<uint8_t> Dflash2Drafter::Staging(Tensor& tensor) {
+DeviceSpan<uint8_t> BlockDrafter::Staging(Tensor& tensor) {
   return staging_.Acquire(*tensor.p_device_, &tensor, tensor.GetMutableRawData(), tensor.bytes_,
                           tensor.GetElementCount() * Ort::SizeOf(tensor.type_));
 }
 
-void Dflash2Drafter::ReleaseCapturedGraphs() noexcept {
+void BlockDrafter::ReleaseCapturedGraphs() noexcept {
 #if ORT_API_VERSION >= 27
   if (model_ && model_->session_) {
     graph_ids_.ForEachAssignedId([this](int annotation_id) {
@@ -889,7 +890,7 @@ bool Dflash2CapturesPinnedStep(bool drafts_wanted, size_t num_ctx_rows, size_t b
   return drafts_wanted && num_ctx_rows <= block_size * served && (!device_selection || served == 1);
 }
 
-void Dflash2Drafter::AllocateCache() {
+void BlockDrafter::AllocateCache() {
   const size_t layers = static_cast<size_t>(config_.num_hidden_layers);
   const std::vector<int64_t> shape{static_cast<int64_t>(num_blocks_),
                                    static_cast<int64_t>(paged_block_size_),
@@ -910,7 +911,7 @@ void Dflash2Drafter::AllocateCache() {
   }
 }
 
-void Dflash2Drafter::UseTargetBlockTables(size_t target_pool_blocks) {
+void BlockDrafter::UseTargetBlockTables(size_t target_pool_blocks) {
   if (ring_blocks_ != 0 || target_pool_blocks == 0 || !requests_.empty() ||
       target_pool_blocks >= num_blocks_ ||
       num_blocks_ - target_pool_blocks != max_requests_ * query_spill_blocks_) {
@@ -923,7 +924,7 @@ void Dflash2Drafter::UseTargetBlockTables(size_t target_pool_blocks) {
   std::iota(free_blocks_.begin(), free_blocks_.end(), static_cast<int32_t>(target_pool_blocks_));
 }
 
-bool Dflash2Drafter::Admit(const Feed& feed) {
+bool BlockDrafter::Admit(const Feed& feed) {
   if (requests_.find(feed.request) != requests_.end()) {
     return true;
   }
@@ -954,7 +955,7 @@ bool Dflash2Drafter::Admit(const Feed& feed) {
     return false;
   }
   if (!Dflash2CanJoin(feed.draft_eligible, feed.first_position,
-                      config_.is_dspark ? 0 : context_window_)) {
+                      UsesContextWindowForJoin() ? context_window_ : 0)) {
     return false;
   }
   // Requests that arrive when the ring pool is full decode without DFlash 2 drafts instead of
@@ -983,13 +984,13 @@ bool Dflash2Drafter::Admit(const Feed& feed) {
   return true;
 }
 
-bool Dflash2Drafter::HasContext(const RequestState& state, size_t end_position) const noexcept {
+bool BlockDrafter::HasContext(const RequestState& state, size_t end_position) const noexcept {
   return state.context_start == 0 ||
          (context_window_ != 0 && end_position >= state.context_start &&
           end_position - state.context_start >= context_window_);
 }
 
-bool Dflash2Drafter::CanCapturePrefix(const Request* request, size_t token_count) const {
+bool BlockDrafter::CanCapturePrefix(const Request* request, size_t token_count) const {
   const auto it = requests_.find(request);
   if (UsesTargetBlockTables()) {
     return token_count != 0 && token_count % paged_block_size_ == 0 &&
@@ -1001,7 +1002,7 @@ bool Dflash2Drafter::CanCapturePrefix(const Request* request, size_t token_count
          it->second.blocks.size() == ring_blocks_;
 }
 
-std::shared_ptr<const Dflash2PrefixCheckpoint> Dflash2Drafter::CapturePrefix(
+std::shared_ptr<const Dflash2PrefixCheckpoint> BlockDrafter::CapturePrefix(
     const Request* request, size_t token_count,
     std::shared_ptr<const PagedWindowPrefixCheckpoint> target_window) {
   if (UsesTargetBlockTables()) {
@@ -1033,8 +1034,9 @@ std::shared_ptr<const Dflash2PrefixCheckpoint> Dflash2Drafter::CapturePrefix(
       std::min(batching->dflash2_max_snapshots, batching->max_batch_size);
   const auto start = std::chrono::steady_clock::now();
   try {
+    const std::string snapshot_component{ConfigSection()};
     if (!prefix_snapshot_cache_->Allocate(
-            checkpoint, model_->p_device_kvcache_, "dflash2", component_limit)) {
+            checkpoint, model_->p_device_kvcache_, snapshot_component, component_limit)) {
       return nullptr;
     }
     std::vector<PrefixSnapshotCache::Entry::Range> ranges(ring_blocks_);
@@ -1060,7 +1062,7 @@ std::shared_ptr<const Dflash2PrefixCheckpoint> Dflash2Drafter::CapturePrefix(
   return checkpoint;
 }
 
-bool Dflash2Drafter::RestorePrefix(const Feed& feed) {
+bool BlockDrafter::RestorePrefix(const Feed& feed) {
   const auto& checkpoint = feed.prefix_checkpoint;
   if (!checkpoint || checkpoint->state != PrefixSnapshotCache::State::Resident ||
       checkpoint->token_count != feed.first_position ||
@@ -1123,7 +1125,7 @@ bool Dflash2Drafter::RestorePrefix(const Feed& feed) {
   }
 }
 
-void Dflash2Drafter::EnsureBlocks(
+void BlockDrafter::EnsureBlocks(
     RequestState& state, size_t positions,
     std::span<const std::shared_ptr<Block>> target_blocks) {
   const size_t needed =
@@ -1152,7 +1154,7 @@ void Dflash2Drafter::EnsureBlocks(
   }
 }
 
-void Dflash2Drafter::Release(const Request* request) {
+void BlockDrafter::Release(const Request* request) {
   auto entry = requests_.find(request);
   if (entry == requests_.end()) {
     return;
@@ -1162,9 +1164,11 @@ void Dflash2Drafter::Release(const Request* request) {
   requests_.erase(entry);
 }
 
-void Dflash2Drafter::ReleaseAll() {
+void BlockDrafter::ReleaseAll() {
   requests_.clear();
   target_generation_.reset();
+  step_tensors_.last_block_table_rings.clear();
+  step_tensors_.last_block_table_columns = 0;
   free_blocks_.resize(num_blocks_ - target_pool_blocks_);
   if (UsesTargetBlockTables()) {
     std::iota(free_blocks_.begin(), free_blocks_.end(), static_cast<int32_t>(target_pool_blocks_));
@@ -1177,11 +1181,11 @@ void Dflash2Drafter::ReleaseAll() {
   }
 }
 
-bool Dflash2Drafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feeds,
-                             std::vector<std::vector<int32_t>>& drafts,
-                             std::vector<std::vector<TargetTokenSelection>>* draft_distributions,
-                             std::vector<Dflash2Lattice>* lattices,
-                             bool device_selection) {
+bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feeds,
+                           std::vector<std::vector<int32_t>>& drafts,
+                           std::vector<std::vector<TargetTokenSelection>>* draft_distributions,
+                           std::vector<BlockDrafterLattice>* lattices,
+                           bool device_selection) {
   drafts.assign(feeds.size(), {});
   if (draft_distributions) {
     draft_distributions->assign(feeds.size(), {});
@@ -1356,11 +1360,23 @@ bool Dflash2Drafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> fe
     layout.min_kv_len = std::min(layout.min_kv_len, kv_length);
   }
 
+  bool all_decode_ingest =
+      drafts_wanted && block_feed_indices.size() == served.size() && num_ctx_rows > 0;
+  if (all_decode_ingest) {
+    for (const size_t i : served) {
+      if (ingest_count[i] > block_size) {
+        all_decode_ingest = false;
+        break;
+      }
+    }
+  }
   const size_t max_ctx_rows =
       ((std::max(context_window_, block_size) + block_size - 1) / block_size + 1) * block_size;
   const bool fixed_graph_step =
       fixed_single_request_ &&
       (num_ctx_rows == block_size || (fixed_padding_enabled_ && num_ctx_rows < block_size));
+  const bool padded_decode_step =
+      fixed_graph_step || (!fixed_single_request_ && fixed_padding_enabled_ && all_decode_ingest);
   if (fixed_single_request_) {
     if (served.size() != 1 || block_feed_indices.size() != 1 || num_ctx_rows == 0 ||
         num_ctx_rows > max_ctx_rows) {
@@ -1374,6 +1390,18 @@ bool Dflash2Drafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> fe
       layout.qkv_row_map.resize(2 * block_size, static_cast<int32_t>(block_size));
       num_ctx_rows = block_size;
     }
+  } else if (padded_decode_step) {
+    // When PagedAttention preserves logical cumulative_sequence_lengths (skip_input_sanitizer=1),
+    // pad packed_aux and qkv_row_map to fixed [B * block_size] / [B * 2 * block_size] shapes so
+    // every single- or multi-request speculative decode step replays one captured CUDA Graph even
+    // when concurrent requests accept differing numbers of draft tokens.
+    const size_t padded_ctx_rows =
+        CheckedMultiply(served.size(), block_size, "DFlash 2 padded context rows");
+    const size_t padded_tokens =
+        CheckedMultiply(served.size(), 2 * block_size, "DFlash 2 padded tokens");
+    layout.q_row_map.resize(padded_tokens, 0);
+    layout.qkv_row_map.resize(padded_tokens, static_cast<int32_t>(num_block_rows));
+    num_ctx_rows = padded_ctx_rows;
   }
   const size_t num_tokens = layout.q_row_map.size();
   auto device = model_->p_device_inputs_;
@@ -1385,15 +1413,28 @@ bool Dflash2Drafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> fe
       graph_capture_enabled_, ring_blocks_ != 0, pin_block_table_width_, device_selection);
   const bool graph_eligible =
       (!fixed_single_request_ || fixed_graph_step) &&
-      Dflash2GraphCaptureAllowed(graph_capture_enabled_, uniform_ingest, max_blocks,
-                                 max_block_table_columns_) &&
+      Dflash2GraphCaptureAllowed(graph_capture_enabled_, uniform_ingest || padded_decode_step,
+                                 max_blocks, max_block_table_columns_) &&
       (!pinned_width ||
        Dflash2CapturesPinnedStep(drafts_wanted, num_ctx_rows, block_size, served.size(),
                                  device_selection));
+  auto drafter_graph_columns = [](size_t needed_blocks, size_t max_columns) -> size_t {
+    if (max_columns == 0) {
+      throw std::runtime_error("Graph block-table capacity must be non-zero.");
+    }
+    size_t columns = std::min<size_t>(2, max_columns);
+    while (columns < needed_blocks) {
+      if (columns >= max_columns / 2) {
+        return max_columns;
+      }
+      columns *= 2;
+    }
+    return columns;
+  };
   const size_t block_table_columns =
       (fixed_single_request_ || pinned_width)
           ? std::max(max_blocks, max_block_table_columns_)
-          : (graph_eligible ? GetGraphBlockTableColumns(max_blocks, max_block_table_columns_)
+          : (graph_eligible ? drafter_graph_columns(max_blocks, max_block_table_columns_)
                             : max_blocks);
   auto fill_int32 = [this](Tensor& tensor, const std::vector<int32_t>& values) {
     auto span = Staging(tensor);
@@ -1401,9 +1442,13 @@ bool Dflash2Drafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> fe
     span.CopyCpuRangeToDevice();
   };
 
+  const size_t prev_aux_gen = buffer_generation_;
   auto& packed_aux = StepTensor(step_tensors_.packed_aux, device, aux_type_,
                                 {static_cast<int64_t>(num_ctx_rows),
                                  static_cast<int64_t>(aux_hidden_size_)});
+  if (padded_decode_step && buffer_generation_ != prev_aux_gen) {
+    packed_aux.GetByteSpan().Zero();
+  }
   const size_t aux_row_bytes =
       CheckedMultiply(aux_hidden_size_, Ort::SizeOf(aux_type_), "DFlash 2 auxiliary row bytes");
   auto source_bytes = aux_hidden_states.GetByteSpan();
@@ -1475,15 +1520,39 @@ bool Dflash2Drafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> fe
     {
       auto span = Staging(input_ids);
       auto cpu = std::span<int64_t>{reinterpret_cast<int64_t*>(span.CpuSpan().data()), input_ids.GetElementCount()};
+      step_tensors_.anchor_id_scratch.resize(block_feed_indices.size());
       for (size_t slot = 0; slot < block_feed_indices.size(); ++slot) {
         const auto& feed = feeds[block_feed_indices[slot]];
-        cpu[slot * block_size] = feed.wants_drafts ? feed.anchor_token : config_.mask_token_id;
+        const int64_t anchor_id = feed.wants_drafts ? feed.anchor_token : config_.mask_token_id;
+        step_tensors_.anchor_id_scratch[slot] = anchor_id;
+        cpu[slot * block_size] = anchor_id;
         for (size_t row = 1; row < block_size; ++row) {
           cpu[slot * block_size + row] = config_.mask_token_id;
         }
       }
       span.CopyCpuRangeToDevice();
-      if (embeddings) model_->cpu_embedding_->Run(cpu, *embeddings, step_tensors_.embedding_workspace);
+      if (embeddings) {
+        const size_t row_bytes =
+            static_cast<size_t>(model_->cpu_embedding_->hidden_size_) * Ort::SizeOf(model_->cpu_embedding_->type_);
+        if (step_tensors_.cached_mask_embedding.size() != row_bytes) {
+          step_tensors_.cached_mask_embedding.resize(row_bytes);
+          const int64_t mask_id = config_.mask_token_id;
+          model_->cpu_embedding_->LookupCpu({&mask_id, 1}, step_tensors_.cached_mask_embedding);
+        }
+        const size_t n_slots = block_feed_indices.size();
+        step_tensors_.anchor_embedding_scratch.resize(n_slots * row_bytes);
+        model_->cpu_embedding_->LookupCpu(step_tensors_.anchor_id_scratch, step_tensors_.anchor_embedding_scratch);
+        auto emb_bytes = step_tensors_.embedding_workspace.Prepare(*embeddings);
+        auto host_emb = emb_bytes.CpuSpan();
+        for (size_t slot = 0; slot < n_slots; ++slot) {
+          uint8_t* slot_dst = host_emb.data() + slot * block_size * row_bytes;
+          std::memcpy(slot_dst, step_tensors_.anchor_embedding_scratch.data() + slot * row_bytes, row_bytes);
+          for (size_t row = 1; row < block_size; ++row) {
+            std::memcpy(slot_dst + row * row_bytes, step_tensors_.cached_mask_embedding.data(), row_bytes);
+          }
+        }
+        step_tensors_.embedding_workspace.Upload();
+      }
     }
     input_ids_ptr = &input_ids;
     if (has_q_row_map_) {
@@ -1526,10 +1595,18 @@ bool Dflash2Drafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> fe
   auto& block_table = StepTensor(
       step_tensors_.block_table, device, int32_type,
       {static_cast<int64_t>(served.size()), static_cast<int64_t>(block_table_columns)});
-  const bool skip_block_table_upload =
-      served.size() == 1 && ring_blocks_ != 0 && buffer_generation_ == prev_gen &&
+  bool skip_block_table_upload =
+      ring_blocks_ != 0 && buffer_generation_ == prev_gen &&
       step_tensors_.last_block_table_columns == block_table_columns &&
-      step_tensors_.last_block_table_ring == requests_[feeds[served[0]].request].blocks;
+      step_tensors_.last_block_table_rings.size() == served.size();
+  if (skip_block_table_upload) {
+    for (size_t row = 0; row < served.size(); ++row) {
+      if (step_tensors_.last_block_table_rings[row] != requests_[feeds[served[row]].request].blocks) {
+        skip_block_table_upload = false;
+        break;
+      }
+    }
+  }
   if (!skip_block_table_upload) {
     auto span = Staging(block_table);
     auto cpu = std::span<int32_t>{reinterpret_cast<int32_t*>(span.CpuSpan().data()), block_table.GetElementCount()};
@@ -1550,11 +1627,14 @@ bool Dflash2Drafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> fe
       }
     }
     span.CopyCpuRangeToDevice();
-    if (served.size() == 1 && ring_blocks_ != 0) {
-      step_tensors_.last_block_table_ring = requests_[feeds[served[0]].request].blocks;
+    if (ring_blocks_ != 0) {
+      step_tensors_.last_block_table_rings.resize(served.size());
+      for (size_t row = 0; row < served.size(); ++row) {
+        step_tensors_.last_block_table_rings[row] = requests_[feeds[served[row]].request].blocks;
+      }
       step_tensors_.last_block_table_columns = block_table_columns;
     } else {
-      step_tensors_.last_block_table_ring.clear();
+      step_tensors_.last_block_table_rings.clear();
       step_tensors_.last_block_table_columns = 0;
     }
   }
@@ -1580,7 +1660,7 @@ bool Dflash2Drafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> fe
       graph_eligible
           ? graph_ids_.Id(GraphAnnotationIds::Key{
                 served.size(), batch, num_ctx_rows, block_table_columns,
-                fixed_graph_step ? 2 * block_size : static_cast<size_t>(layout.max_query_len), buffer_generation_})
+                padded_decode_step ? 2 * block_size : static_cast<size_t>(layout.max_query_len), buffer_generation_})
           : -1;
   const bool capture = annotation_id > 0;
   if (capture && graph_ids_.size() != known_graph_shapes && g_log.enabled && g_log.graph_capture) {
@@ -1605,12 +1685,23 @@ bool Dflash2Drafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> fe
     // the exact per-sequence lengths from device memory, which is what keeps replay correct as the
     // sequences grow.
     const AttentionMetadataValues exact_values{
-        fixed_graph_step ? static_cast<int32_t>(2 * block_size) : layout.max_query_len,
+        padded_decode_step ? static_cast<int32_t>(2 * block_size) : layout.max_query_len,
         layout.max_kv_len, layout.min_kv_len};
-    const AttentionMetadataValues values =
+    AttentionMetadataValues values =
         capture ? GetAttentionMetadataForGraphStep(
                       exact_values, block_table_columns, paged_block_size_)
                 : exact_values;
+    if (capture && !(fixed_single_request_ || pinned_width) && block_table_columns > 2) {
+      size_t preceding_bucket = 1;
+      while (preceding_bucket <= (block_table_columns - 1) / 2) {
+        preceding_bucket *= 2;
+      }
+      const size_t bucket_lower = preceding_bucket * paged_block_size_ + 1;
+      if (bucket_lower <= static_cast<size_t>(std::numeric_limits<int32_t>::max()) &&
+          static_cast<int32_t>(bucket_lower) <= exact_values.max_kv_len_lower_bound) {
+        values.max_kv_len_lower_bound = static_cast<int32_t>(bucket_lower);
+      }
+    }
     auto span = metadata.GetDeviceSpan<int32_t>();
     auto cpu = span.CpuSpan();
     cpu[0] = values.max_query_len_bound;
@@ -1763,6 +1854,33 @@ bool Dflash2Drafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> fe
     }
   }
   return true;
+}
+
+Dflash2Drafter::Dflash2Drafter(std::shared_ptr<BlockDrafterModel> model, size_t paged_block_size,
+                               size_t num_blocks, size_t max_requests, bool fixed_single_request)
+    : BlockDrafter(std::move(model), paged_block_size, num_blocks, max_requests,
+                   fixed_single_request) {}
+
+DSparkDrafter::DSparkDrafter(std::shared_ptr<BlockDrafterModel> model, size_t paged_block_size,
+                             size_t num_blocks, size_t max_requests, bool fixed_single_request)
+    : BlockDrafter(std::move(model), paged_block_size, num_blocks, max_requests,
+                   fixed_single_request) {}
+
+std::unique_ptr<BlockDrafter> CreateBlockDrafter(
+    std::shared_ptr<BlockDrafterModel> model, size_t paged_block_size, size_t num_blocks,
+    size_t max_requests, bool fixed_single_request) {
+  if (!model || !model->config_) {
+    throw std::invalid_argument("CreateBlockDrafter requires a valid BlockDrafterModel.");
+  }
+  switch (model->config_->model.dflash2.kind) {
+    case Config::Model::BlockDrafterKind::DSpark:
+      return std::make_unique<DSparkDrafter>(
+          std::move(model), paged_block_size, num_blocks, max_requests, fixed_single_request);
+    case Config::Model::BlockDrafterKind::Dflash2:
+      return std::make_unique<Dflash2Drafter>(
+          std::move(model), paged_block_size, num_blocks, max_requests, fixed_single_request);
+  }
+  throw std::logic_error("Unknown BlockDrafterKind.");
 }
 
 }  // namespace Generators

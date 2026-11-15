@@ -29,6 +29,7 @@ struct CpuEmbedding {
 
   CpuEmbedding(Model& model, OrtEnv& env);
   void ValidateConsumer(const SessionInfo& info, const std::string& name) const;
+  void LookupCpu(std::span<const int64_t> ids, std::span<uint8_t> host_output) const;
   void Run(std::span<const int64_t> ids, Tensor& output, Workspace& workspace) const;
 
   ONNXTensorElementDataType type_{};
