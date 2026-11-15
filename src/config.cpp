@@ -133,6 +133,7 @@ std::unique_ptr<Config> CreateMtpDecoderConfig(const Config& config) {
   }
   // An empty MTP list intentionally disables sharing the main decoder's initializers.
   decoder.shared_initializers = mtp.shared_initializers;
+  decoder.gguf_initializers = mtp.gguf_initializers;
   if (mtp.index_share.enabled || mtp.index_share.base_capacity != 0) {
     if (mtp.index_share.indices_input.empty() || mtp.index_share.counts_input.empty() ||
         mtp.index_share.indices_output.empty() || mtp.index_share.counts_output.empty() ||
@@ -148,6 +149,9 @@ std::unique_ptr<Config> CreateMtpDecoderConfig(const Config& config) {
   decoder.head_size = mtp.head_size;
 
   decoder.inputs.input_ids = mtp.inputs.input_ids;
+  // The head has no selected-logits input contract; target-only row selection must not leak into
+  // its one-row projection even when the target uses an indexed LM head.
+  decoder.inputs.logits_indices.clear();
   decoder.inputs.hidden_states = mtp.inputs.hidden_states;
   decoder.inputs.position_ids = mtp.inputs.position_ids;
   decoder.inputs.rotary_position_ids = mtp.inputs.rotary_position_ids;
@@ -176,6 +180,7 @@ std::unique_ptr<Config> CreateMtpDecoderConfig(const Config& config) {
   decoder.layer_types.assign(static_cast<size_t>(mtp.num_hidden_layers), "full_attention");
   decoder.conv_cache_size = 0;
   decoder.sliding_window.reset();
+  decoder.state_update_capacity = 0;
   if (!mtp.inputs.past_indexer_names.empty() ||
       !mtp.outputs.present_indexer_names.empty()) {
     if (mtp.inputs.past_indexer_names.empty() ||
@@ -202,7 +207,6 @@ std::unique_ptr<Config> CreateMtpDecoderConfig(const Config& config) {
         {Config::Model::Decoder::StateGroupKind::PagedKeyValue, {0}, std::nullopt},
         std::move(projected_indexer)};
   } else {
-    decoder.state_update_capacity = 0;
     decoder.state_groups.reset();
   }
   decoder.pipeline.clear();
@@ -578,6 +582,8 @@ struct DecoderInputs_Element : JSON::Element {
       v_.past_key_values_length = JSON::Get<std::string_view>(value);
     } else if (name == "cache_indirection") {
       v_.cache_indirection = JSON::Get<std::string_view>(value);
+    } else if (name == "cache_write_indices") {
+      v_.cache_write_indices = JSON::Get<std::string_view>(value);
     } else if (name == "cumulative_sequence_lengths") {
       v_.cumulative_sequence_lengths = JSON::Get<std::string_view>(value);
     } else if (name == "past_sequence_lengths") {
@@ -761,6 +767,113 @@ struct SharedInitializers_Element : JSON::Element {
  private:
   std::vector<Config::Model::SharedInitializer>& v_;
   std::unique_ptr<SharedInitializer_Element> element_;
+};
+
+struct GgufTensorMapping_Element : JSON::Element {
+  explicit GgufTensorMapping_Element(Config::Model::GgufTensorMapping& v) : v_{v} {}
+
+  // The ONNX initializer name is this object's key in "tensors", so it is not a field.
+  void OnValue(std::string_view name, JSON::Value value) override {
+    if (name == "gguf_name") {
+      v_.gguf_name = JSON::Get<std::string_view>(value);
+    } else if (name == "file") {
+      v_.file = JSON::Get<std::string_view>(value);
+    } else if (name == "data_type") {
+      v_.data_type = SafeDoubleToInt(JSON::Get<double>(value), name);
+    } else if (name == "share") {
+      v_.share = JSON::Get<bool>(value);
+      v_.has_share = true;
+    } else {
+      throw JSON::unknown_value_error{};
+    }
+  }
+
+  Element& OnArray(std::string_view name) override {
+    if (name == "shape") {
+      v_.has_shape = true;
+      return shape_;
+    }
+    throw JSON::unknown_value_error{};
+  }
+
+ private:
+  Config::Model::GgufTensorMapping& v_;
+  Int64Array_Element shape_{v_.shape};
+};
+
+struct GgufTensorsObject_Element : JSON::Element {
+  explicit GgufTensorsObject_Element(std::vector<Config::Model::GgufTensorMapping>& v) : v_{v} {}
+
+  void OnValue(std::string_view name, JSON::Value value) override {
+    auto& entry = v_.emplace_back();
+    entry.onnx_name = std::string{name};
+    entry.gguf_name = std::string{JSON::Get<std::string_view>(value)};
+  }
+
+  Element& OnObject(std::string_view name) override {
+    auto& entry = v_.emplace_back();
+    entry.onnx_name = std::string{name};
+    element_ = std::make_unique<GgufTensorMapping_Element>(entry);
+    return *element_;
+  }
+
+ private:
+  std::vector<Config::Model::GgufTensorMapping>& v_;
+  std::unique_ptr<GgufTensorMapping_Element> element_;
+};
+
+struct GgufFilesArray_Element : JSON::Element {
+  explicit GgufFilesArray_Element(std::vector<std::string>& v) : v_{v} {}
+
+  void OnValue(std::string_view /*name*/, JSON::Value value) override {
+    v_.emplace_back(JSON::Get<std::string_view>(value));
+  }
+
+ private:
+  std::vector<std::string>& v_;
+};
+
+struct GgufInitializers_Element : JSON::Element {
+  explicit GgufInitializers_Element(Config::Model::GgufInitializers& v) : v_{v} {}
+
+  void OnValue(std::string_view name, JSON::Value value) override {
+    if (name == "config_file") {
+      v_.config_file = JSON::Get<std::string_view>(value);
+    } else if (name == "share") {
+      v_.share = JSON::Get<bool>(value);
+      v_.has_share = true;
+    } else {
+      throw JSON::unknown_value_error{};
+    }
+  }
+
+  Element& OnObject(std::string_view name) override {
+    if (name == "tensors") {
+      return tensors_;
+    }
+    throw JSON::unknown_value_error{};
+  }
+
+  Element& OnArray(std::string_view name) override {
+    if (name == "files") {
+      return files_;
+    }
+    throw JSON::unknown_value_error{};
+  }
+
+ private:
+  Config::Model::GgufInitializers& v_;
+  GgufFilesArray_Element files_{v_.files};
+  GgufTensorsObject_Element tensors_{v_.tensors};
+};
+
+struct GgufInitializersRoot_Element : JSON::Element {
+  explicit GgufInitializersRoot_Element(Config::Model::GgufInitializers& v) : inner_{v} {}
+
+  Element& OnObject(std::string_view /*name*/) override { return inner_; }
+
+ private:
+  GgufInitializers_Element inner_;
 };
 
 using DecoderStateGroup = Config::Model::Decoder::StateGroup;
@@ -1088,6 +1201,8 @@ struct Decoder_Element : JSON::Element {
   void OnValue(std::string_view name, JSON::Value value) override {
     if (name == "filename") {
       v_.filename = JSON::Get<std::string_view>(value);
+    } else if (name == "prefill_sequence_length") {
+      v_.prefill_sequence_length = SafeDoubleToInt(JSON::Get<double>(value), name);
     } else if (name == "hidden_size") {
       v_.hidden_size = SafeDoubleToInt(JSON::Get<double>(value), name);
     } else if (name == "num_attention_heads") {
@@ -1116,6 +1231,8 @@ struct Decoder_Element : JSON::Element {
       v_.indexer_compress_ratio = SafeDoubleToInt(JSON::Get<double>(value), name);
       if (v_.indexer_compress_ratio <= 0)
         throw std::runtime_error("indexer_compress_ratio must be positive");
+    } else if (name == "gguf_initializers") {
+      v_.gguf_initializers.config_file = JSON::Get<std::string_view>(value);
     } else {
       throw JSON::unknown_value_error{};
     }
@@ -1139,6 +1256,9 @@ struct Decoder_Element : JSON::Element {
     if (name == "sliding_window") {
       v_.sliding_window = Config::Model::Decoder::SlidingWindow{};
       return sliding_window_;
+    }
+    if (name == "gguf_initializers") {
+      return gguf_initializers_;
     }
     // Support object-style pipeline: "pipeline": { "embeddings": { ... }, ... }
     if (name == "pipeline") {
@@ -1178,6 +1298,7 @@ struct Decoder_Element : JSON::Element {
   std::unique_ptr<PipelineModelObject_Element> pipeline_object_;  // object-style pipeline support
   std::unique_ptr<StringArray_Element> layer_types_;
   SharedInitializers_Element shared_initializers_{v_.shared_initializers};
+  GgufInitializers_Element gguf_initializers_{v_.gguf_initializers};
   std::unique_ptr<StateGroups_Element> state_groups_;
 };
 
@@ -1273,6 +1394,8 @@ struct Mtp_Element : JSON::Element {
       if (v_.index_share.base_capacity <= 0) throw std::out_of_range("base_capacity must be > 0");
       v_.index_share.enabled = true;
       if (v_.index_share.max_draft_tokens == 0) v_.index_share.max_draft_tokens = 7;
+    } else if (name == "gguf_initializers") {
+      v_.gguf_initializers.config_file = JSON::Get<std::string_view>(value);
     } else {
       throw JSON::unknown_value_error{};
     }
@@ -1295,6 +1418,9 @@ struct Mtp_Element : JSON::Element {
     if (name == "outputs") {
       return outputs_;
     }
+    if (name == "gguf_initializers") {
+      return gguf_initializers_;
+    }
     throw JSON::unknown_value_error{};
   }
 
@@ -1312,6 +1438,7 @@ struct Mtp_Element : JSON::Element {
   MtpInputs_Element inputs_{v_};
   MtpOutputs_Element outputs_{v_};
   SharedInitializers_Element shared_initializers_{v_.shared_initializers};
+  GgufInitializers_Element gguf_initializers_{v_.gguf_initializers};
 };
 
 struct Dflash2Inputs_Element : JSON::Element {
@@ -1449,6 +1576,8 @@ struct Dflash2_Element : JSON::Element {
       }
     } else if (name == "main_aux_hidden_states") {
       v_.main_aux_hidden_states = JSON::Get<std::string_view>(value);
+    } else if (name == "gguf_initializers") {
+      v_.gguf_initializers.config_file = JSON::Get<std::string_view>(value);
     } else {
       throw JSON::unknown_value_error{};
     }
@@ -1470,6 +1599,9 @@ struct Dflash2_Element : JSON::Element {
     }
     if (name == "outputs") {
       return outputs_;
+    }
+    if (name == "gguf_initializers") {
+      return gguf_initializers_;
     }
     throw JSON::unknown_value_error{};
   }
@@ -1515,6 +1647,7 @@ struct Dflash2_Element : JSON::Element {
   Dflash2Inputs_Element inputs_{v_.inputs};
   Dflash2Outputs_Element outputs_{v_.outputs};
   SharedInitializers_Element shared_initializers_{v_.shared_initializers};
+  GgufInitializers_Element gguf_initializers_{v_.gguf_initializers};
   IntArray_Element aux_hidden_state_layers_{v_.aux_hidden_state_layers};
 };
 
@@ -2423,6 +2556,218 @@ struct Engram_Element : JSON::Element {
   EngramOutputs_Element outputs_{v_.outputs};
 };
 
+struct Qwen38GraphHead_Element : JSON::Element {
+  explicit Qwen38GraphHead_Element(Config::Model::Qwen38Graph::Head& v) : v_{v} {}
+
+  void OnValue(std::string_view name, JSON::Value value) override {
+    if (name == "filename_s1") {
+      v_.filename_s1 = JSON::Get<std::string_view>(value);
+    } else if (name == "filename_s2") {
+      v_.filename_s2 = JSON::Get<std::string_view>(value);
+    } else {
+      throw JSON::unknown_value_error{};
+    }
+  }
+
+  Element& OnObject(std::string_view name) override {
+    if (name == "session_options") {
+      v_.session_options = Config::SessionOptions{};
+      session_options_ = std::make_unique<SessionOptions_Element>(*v_.session_options);
+      return *session_options_;
+    }
+    throw JSON::unknown_value_error{};
+  }
+
+ private:
+  Config::Model::Qwen38Graph::Head& v_;
+  std::unique_ptr<SessionOptions_Element> session_options_;
+};
+
+struct Qwen38GraphMtp_Element : JSON::Element {
+  explicit Qwen38GraphMtp_Element(Config::Model::Qwen38Graph::Mtp& v) : v_{v} {}
+
+  void OnValue(std::string_view name, JSON::Value value) override {
+    if (name == "enabled") {
+      v_.enabled = JSON::Get<bool>(value);
+    } else if (name == "prefill_head") {
+      v_.prefill_head = JSON::Get<bool>(value);
+    } else {
+      throw JSON::unknown_value_error{};
+    }
+  }
+
+ private:
+  Config::Model::Qwen38Graph::Mtp& v_;
+};
+
+struct Qwen38GraphFoldHeadR2_Element : JSON::Element {
+  explicit Qwen38GraphFoldHeadR2_Element(Config::Model::Qwen38Graph::Fold::HeadR2& v) : v_{v} {}
+
+  void OnValue(std::string_view name, JSON::Value value) override {
+    if (name == "filename") {
+      v_.filename = JSON::Get<std::string_view>(value);
+    } else if (name == "graph_id") {
+      const int id = SafeDoubleToInt(JSON::Get<double>(value), name);
+      if (id <= 0) throw std::runtime_error("fold.head_r2.graph_id must be a positive integer");
+      v_.legacy_graph_id = id;
+    } else {
+      throw JSON::unknown_value_error{};
+    }
+  }
+
+  Element& OnObject(std::string_view name) override {
+    if (name == "session_options") {
+      v_.session_options = Config::SessionOptions{};
+      session_options_ = std::make_unique<SessionOptions_Element>(*v_.session_options);
+      return *session_options_;
+    }
+    throw JSON::unknown_value_error{};
+  }
+
+ private:
+  Config::Model::Qwen38Graph::Fold::HeadR2& v_;
+  std::unique_ptr<SessionOptions_Element> session_options_;
+};
+
+struct Qwen38GraphFold_Element : JSON::Element {
+  explicit Qwen38GraphFold_Element(Config::Model::Qwen38Graph::Fold& v) : v_{v} {}
+
+  void OnValue(std::string_view name, JSON::Value value) override {
+    if (name == "enabled") {
+      v_.enabled = JSON::Get<bool>(value);
+    } else if (name == "target_graph_id") {
+      const int id = SafeDoubleToInt(JSON::Get<double>(value), name);
+      if (id <= 0) throw std::runtime_error("fold.target_graph_id must be a positive integer");
+      if (v_.head_r2.legacy_graph_id && *v_.head_r2.legacy_graph_id == id)
+        throw std::runtime_error("fold.target_graph_id and fold.head_r2.graph_id must be distinct");
+      v_.legacy_target_graph_id = id;
+    } else {
+      throw JSON::unknown_value_error{};
+    }
+  }
+
+  void OnComplete(bool empty) override {
+    (void)empty;
+    if (v_.legacy_target_graph_id && v_.head_r2.legacy_graph_id &&
+        *v_.legacy_target_graph_id == *v_.head_r2.legacy_graph_id) {
+      throw std::runtime_error("fold.target_graph_id and fold.head_r2.graph_id must be distinct");
+    }
+  }
+
+  Element& OnObject(std::string_view name) override {
+    if (name == "head_r2") return head_r2_;
+    throw JSON::unknown_value_error{};
+  }
+
+ private:
+  Config::Model::Qwen38Graph::Fold& v_;
+  Qwen38GraphFoldHeadR2_Element head_r2_{v_.head_r2};
+};
+
+struct Qwen38GraphPrefillModel_Element : JSON::Element {
+  explicit Qwen38GraphPrefillModel_Element(Config::Model::Qwen38Graph::Prefill::Model& v) : v_{v} {}
+
+  void OnValue(std::string_view name, JSON::Value value) override {
+    if (name == "filename") {
+      v_.filename = JSON::Get<std::string_view>(value);
+    } else {
+      throw JSON::unknown_value_error{};
+    }
+  }
+
+  Element& OnObject(std::string_view name) override {
+    if (name == "session_options") {
+      v_.session_options = Config::SessionOptions{};
+      session_options_ = std::make_unique<SessionOptions_Element>(*v_.session_options);
+      return *session_options_;
+    }
+    throw JSON::unknown_value_error{};
+  }
+
+ private:
+  Config::Model::Qwen38Graph::Prefill::Model& v_;
+  std::unique_ptr<SessionOptions_Element> session_options_;
+};
+
+struct Qwen38GraphPrefill_Element : JSON::Element {
+  explicit Qwen38GraphPrefill_Element(Config::Model::Qwen38Graph::Prefill& v) : v_{v} {}
+
+  void OnValue(std::string_view name, JSON::Value value) override {
+    if (name == "enabled") {
+      v_.enabled = JSON::Get<bool>(value);
+    } else if (name == "chunk") {
+      v_.chunk = SafeDoubleToInt(JSON::Get<double>(value), name);
+      if (v_.chunk < 0) throw std::runtime_error("prefill.chunk must not be negative (0 selects the default)");
+    } else if (name == "weights_pool") {
+      v_.weights_pool = JSON::Get<std::string_view>(value);
+    } else if (name == "constants") {
+      v_.constants = JSON::Get<std::string_view>(value);
+    } else {
+      throw JSON::unknown_value_error{};
+    }
+  }
+
+  Element& OnObject(std::string_view name) override {
+    if (name == "dense") return dense_;
+    if (name == "head_kv") return head_kv_;
+    throw JSON::unknown_value_error{};
+  }
+
+  Element& OnArray(std::string_view name) override {
+    if (name == "warmup_lengths") {
+      v_.warmup_lengths.clear();
+      return warmup_lengths_;
+    }
+    throw JSON::unknown_value_error{};
+  }
+
+ private:
+  Config::Model::Qwen38Graph::Prefill& v_;
+  Qwen38GraphPrefillModel_Element dense_{v_.dense};
+  Qwen38GraphPrefillModel_Element head_kv_{v_.head_kv};
+  Int_Array_Element warmup_lengths_{v_.warmup_lengths};
+};
+
+struct Qwen38Graph_Element : JSON::Element {
+  explicit Qwen38Graph_Element(Config::Model::Qwen38Graph& v) : v_{v} {}
+
+  void OnValue(std::string_view name, JSON::Value value) override {
+    if (name == "plane_library") {
+      v_.plane_library = JSON::Get<std::string_view>(value);
+    } else if (name == "ple_table") {
+      v_.ple_table = JSON::Get<std::string_view>(value);
+    } else if (name == "kv_capacity") {
+      v_.kv_capacity = SafeDoubleToInt(JSON::Get<double>(value), name);
+    } else if (name == "max_batch_size") {
+      v_.max_batch_size = SafeDoubleToInt(JSON::Get<double>(value), name);
+      if (v_.max_batch_size < 1 || v_.max_batch_size > Config::Model::Qwen38Graph::kMaxBatchSize) {
+        throw std::out_of_range("max_batch_size must be in [1, " +
+                                std::to_string(Config::Model::Qwen38Graph::kMaxBatchSize) + "], got " +
+                                std::to_string(v_.max_batch_size));
+      }
+    } else if (name == "warmup") {
+      v_.warmup = JSON::Get<bool>(value);
+    } else {
+      throw JSON::unknown_value_error{};
+    }
+  }
+
+  Element& OnObject(std::string_view name) override {
+    if (name == "head") return head_;
+    if (name == "mtp") return mtp_;
+    if (name == "fold") return fold_;
+    if (name == "prefill") return prefill_;
+    throw JSON::unknown_value_error{};
+  }
+
+ private:
+  Config::Model::Qwen38Graph& v_;
+  Qwen38GraphHead_Element head_{v_.head};
+  Qwen38GraphMtp_Element mtp_{v_.mtp};
+  Qwen38GraphFold_Element fold_{v_.fold};
+  Qwen38GraphPrefill_Element prefill_{v_.prefill};
+};
+
 struct Model_Element : JSON::Element {
   explicit Model_Element(Config::Model& v)
       : v_{v}, block_drafter_alias_{v_.dflash2.configured_alias_is_dspark} {}
@@ -2581,6 +2926,9 @@ struct Model_Element : JSON::Element {
     if (name == "mtp") {
       return mtp_;
     }
+    if (name == "qwen38_graph") {
+      return qwen38_graph_;
+    }
     if (name == "dflash2" || name == "dspark") {
       // DSpark replaces DFlash's candidate selector with a Markov head but emits the same lattice.
       const bool is_dspark = name == "dspark";
@@ -2612,6 +2960,7 @@ struct Model_Element : JSON::Element {
   VAD_Element vad_{v_.vad};
   Moonshine_Element moonshine_{v_.moonshine};
   Mtp_Element mtp_{v_.mtp};
+  Qwen38Graph_Element qwen38_graph_{v_.qwen38_graph};
   Dflash2_Element dflash2_{v_.dflash2};
   std::optional<bool> block_drafter_alias_;
 };
@@ -2772,7 +3121,8 @@ struct Search_Element : JSON::Element {
 };
 
 struct Speculative_Element : JSON::Element {
-  explicit Speculative_Element(Config::Speculative& v) : v_{v} {}
+  explicit Speculative_Element(Config::Speculative& v, bool allow_target_only = false)
+      : v_{v}, allow_target_only_{allow_target_only} {}
 
   // Draft widths (max_draft_tokens, min_adaptive_k) must be within [kMinK, kMaxDraftTokens].
   // This is a parse-time sanity bound, not a capability: the engine clamps the width again at
@@ -2785,9 +3135,10 @@ struct Speculative_Element : JSON::Element {
   void OnValue(std::string_view name, JSON::Value value) override {
     if (name == "max_draft_tokens") {
       int k = SafeDoubleToInt(JSON::Get<double>(value), name);
-      if (k < kMinK || k > kMaxDraftTokens)
+      const int minimum = allow_target_only_ ? 0 : kMinK;
+      if (k < minimum || k > kMaxDraftTokens)
         throw std::runtime_error(
-            "speculative.max_draft_tokens must be between " + std::to_string(kMinK) + " and " +
+            "speculative.max_draft_tokens must be between " + std::to_string(minimum) + " and " +
             std::to_string(kMaxDraftTokens) + " Got: " + std::to_string(k) + ".");
       v_.max_draft_tokens = k;
     } else if (name == "ngram_size") {
@@ -2816,6 +3167,7 @@ struct Speculative_Element : JSON::Element {
 
  private:
   Config::Speculative& v_;
+  bool allow_target_only_{};
 };
 
 uint64_t ParseRuntimeProfileMemoryBytes(JSON::Value& value, std::string_view name);
@@ -2860,6 +3212,21 @@ struct DynamicBatching_Element : JSON::Element {
       if (parsed_value <= 0)
         throw std::out_of_range("num_blocks must be > 0");
       v_->num_blocks = static_cast<size_t>(parsed_value);
+    } else if (name == "device_memory_budget_bytes") {
+      const auto bytes = ParseRuntimeProfileMemoryBytes(value, name);
+      if (bytes == 0)
+        throw std::out_of_range("device_memory_budget_bytes must be > 0");
+      v_->device_memory_budget_bytes = bytes;
+    } else if (name == "device_memory_headroom_bytes") {
+      v_->device_memory_headroom_bytes = ParseRuntimeProfileMemoryBytes(value, name);
+    } else if (name == "media_host_bytes" || name == "media_device_bytes") {
+      const auto bytes = ParseRuntimeProfileMemoryBytes(value, name);
+      if (bytes == 0 || bytes > std::numeric_limits<size_t>::max())
+        throw std::out_of_range(std::string{name} + " must be positive and fit size_t");
+      if (name == "media_host_bytes")
+        v_->media_host_bytes = static_cast<size_t>(bytes);
+      else
+        v_->media_device_bytes = static_cast<size_t>(bytes);
     } else if (name == "gpu_utilization_factor") {
       const auto parsed_value = JSON::Get<double>(value);
       if (!std::isfinite(parsed_value) || parsed_value <= 0 || parsed_value > 1)
@@ -2991,6 +3358,20 @@ struct RuntimeProfileDynamicBatching_Element : JSON::Element {
   explicit RuntimeProfileDynamicBatching_Element(Config::RuntimeProfile::Overlay::DynamicBatching& v) : v_{v} {}
 
   void OnValue(std::string_view name, JSON::Value value) override {
+    if (name == "media_host_bytes" || name == "media_device_bytes") {
+      const auto bytes = ParseRuntimeProfileMemoryBytes(value, name);
+      if (bytes == 0 || bytes > std::numeric_limits<size_t>::max())
+        throw std::out_of_range(std::string{name} + " must be a positive size_t byte count.");
+      if (name == "media_host_bytes")
+        v_.media_host_bytes = static_cast<size_t>(bytes);
+      else
+        v_.media_device_bytes = static_cast<size_t>(bytes);
+      return;
+    }
+    if (name == "device_memory_headroom_bytes") {
+      v_.device_memory_headroom_bytes = ParseRuntimeProfileMemoryBytes(value, name);
+      return;
+    }
     if (name == "prefix_caching") {
       v_.prefix_caching = JSON::Get<bool>(value);
       return;
@@ -3362,10 +3743,10 @@ void ValidateRuntimeProfiles(const Config& config) {
     }
     if (!profile.overlay.model.decoder_filename &&
         profile.overlay.model.decoder_session_options.empty() &&
-        !batching.num_blocks && !batching.max_batch_size &&
+        !batching.num_blocks && !batching.device_memory_headroom_bytes && !batching.max_batch_size &&
         !batching.max_scheduled_tokens && !batching.prefix_caching &&
         !batching.max_snapshots && !batching.snapshot_cache && !search.chunk_size &&
-        !batching.dflash2_max_snapshots &&
+        !batching.dflash2_max_snapshots && !batching.media_host_bytes && !batching.media_device_bytes &&
         !profile.overlay.speculative.max_draft_tokens) {
       throw std::runtime_error("runtime profile '" + profile.id +
                                "' does not contain any overlay fields");
@@ -3674,7 +4055,7 @@ struct Root_Element : JSON::Element {
   Config& config_;
   Model_Element model_element_{config_.model};
   Search_Element search_element_{config_.search};
-  Speculative_Element speculative_element_{config_.speculative};
+  Speculative_Element speculative_element_{config_.speculative, true};
   Engine_Element engine_element_{config_.engine};
   RuntimeProfiles_Element runtime_profiles_element_{config_.runtime_profiles};
 };
@@ -3688,6 +4069,12 @@ struct RootObject_Element : JSON::Element {
 
   JSON::Element& t_;
 };
+
+void ValidateSpeculativeConfig(const Config& config) {
+  // Model type and draft width may be supplied by different documents.
+  if (config.speculative.max_draft_tokens == 0 && config.model.type != "nemotron_bolt")
+    throw std::runtime_error("speculative.max_draft_tokens must be between 1 and 16. Got: 0.");
+}
 
 void ParseConfig(const fs::path& filename, std::string_view json_overlay, Config& config,
                  std::optional<std::string_view> memory_json) {
@@ -3724,6 +4111,7 @@ void ParseConfig(const fs::path& filename, std::string_view json_overlay, Config
       throw std::runtime_error(oss.str());
     }
   }
+  ValidateSpeculativeConfig(config);
   ValidateRuntimeProfiles(config);
 }
 
@@ -3736,12 +4124,101 @@ void RefreshEngramProviders(Config& config) {
   }
 }
 
+namespace {
+
+// ORT Extensions validates the processor pipeline; only parse native settings here.
+struct IgnoreProcessorElement : JSON::Element {
+  void OnValue(std::string_view, JSON::Value) override {}
+  Element& OnArray(std::string_view) override { return *this; }
+  Element& OnObject(std::string_view) override { return *this; }
+};
+
+struct ChannelValuesElement : JSON::Element {
+  explicit ChannelValuesElement(std::array<float, 3>& values) : values_{values} {}
+
+  void OnValue(std::string_view, JSON::Value value) override {
+    if (count_ == values_.size())
+      throw std::runtime_error("must contain exactly three channel values");
+    const double number = JSON::Get<double>(value);
+    if (!std::isfinite(number) || std::abs(number) > std::numeric_limits<float>::max())
+      throw std::runtime_error("channel values must be finite float32 numbers");
+    values_[count_++] = static_cast<float>(number);
+  }
+
+  void OnComplete(bool) override {
+    if (count_ != values_.size())
+      throw std::runtime_error("must contain exactly three channel values");
+  }
+
+  std::array<float, 3>& values_;
+  size_t count_{};
+};
+
+struct VisionProcessingElement : JSON::Element {
+  explicit VisionProcessingElement(VisionProcessingConfig& config)
+      : config_{config}, mean_{config.image_mean}, std_{config.image_std} {}
+
+  void OnValue(std::string_view name, JSON::Value value) override {
+    if (name != "image_height" && name != "image_width")
+      throw JSON::unknown_value_error{};
+    const auto dimension = SafeDoubleToInt64(JSON::Get<double>(value), name);
+    if (dimension <= 0)
+      throw std::runtime_error(std::string{name} + " must be positive");
+    (name == "image_height" ? config_.image_height : config_.image_width) = dimension;
+  }
+
+  Element& OnObject(std::string_view name) override {
+    if (name.empty()) return *this;
+    if (name == "processor") return processor_;
+    throw JSON::unknown_value_error{};
+  }
+
+  Element& OnArray(std::string_view name) override {
+    if (name == "image_mean") return mean_;
+    if (name == "image_std") return std_;
+    throw JSON::unknown_value_error{};
+  }
+
+  void OnComplete(bool) override {
+    if (mean_.count_ != 3 || std_.count_ != 3)
+      throw std::runtime_error("image_mean and image_std are required; re-export the model's vision processing config");
+    if (std::any_of(config_.image_std.begin(), config_.image_std.end(), [](float value) { return value <= 0; }))
+      throw std::runtime_error("image_std values must be positive");
+  }
+
+  VisionProcessingConfig& config_;
+  ChannelValuesElement mean_;
+  ChannelValuesElement std_;
+  IgnoreProcessorElement processor_;
+};
+
+}  // namespace
+
+VisionProcessingConfig LoadVisionProcessingConfig(const fs::path& path) {
+  auto file = path.open(std::ios::binary);
+  if (!file.is_open())
+    throw std::runtime_error("Cannot open vision processing config: " + path.string());
+  std::ostringstream document;
+  document << file.rdbuf();
+  if (file.bad())
+    throw std::runtime_error("Cannot read vision processing config: " + path.string());
+  VisionProcessingConfig config;
+  VisionProcessingElement root{config};
+  try {
+    JSON::Parse(root, document.str());
+  } catch (const std::exception& error) {
+    throw std::runtime_error("Invalid vision processing config '" + path.string() + "': " + error.what());
+  }
+  return config;
+}
+
 void OverlayConfig(Config& config, std::string_view json) {
   Config candidate{config};
   Root_Element root{candidate};
   RootObject_Element element{root};
   JSON::Parse(element, json);
   RefreshEngramProviders(candidate);
+  ValidateSpeculativeConfig(candidate);
   ValidateRuntimeProfiles(candidate);
   ModelStateManifest::ValidateConfig(candidate.model.decoder);
   ValidateTimestampConfiguration(candidate.model);
@@ -3796,10 +4273,10 @@ void ApplyRuntimeProfile(Config& config, RuntimeProfileDeviceFacts device) {
     return;
   }
   const auto& batching = selected->overlay.dynamic_batching;
-  const bool has_batching_overlay = batching.num_blocks || batching.max_batch_size ||
+  const bool has_batching_overlay = batching.num_blocks || batching.device_memory_headroom_bytes || batching.max_batch_size ||
                                     batching.max_scheduled_tokens || batching.prefix_caching ||
                                     batching.max_snapshots || batching.snapshot_cache ||
-                                    batching.dflash2_max_snapshots;
+                                    batching.dflash2_max_snapshots || batching.media_host_bytes || batching.media_device_bytes;
   if (has_batching_overlay && !config.engine.dynamic_batching) {
     throw std::runtime_error("runtime profile '" + selected->id +
                              "' requires engine.dynamic_batching in the base config");
@@ -3826,12 +4303,15 @@ void ApplyRuntimeProfile(Config& config, RuntimeProfileDeviceFacts device) {
   if (has_batching_overlay) {
     auto& effective = *candidate.engine.dynamic_batching;
     if (batching.num_blocks) effective.num_blocks = batching.num_blocks;
+    if (batching.device_memory_headroom_bytes) effective.device_memory_headroom_bytes = batching.device_memory_headroom_bytes;
     if (batching.max_batch_size) effective.max_batch_size = *batching.max_batch_size;
     if (batching.max_scheduled_tokens) effective.max_scheduled_tokens = *batching.max_scheduled_tokens;
     if (batching.prefix_caching) effective.prefix_caching = *batching.prefix_caching;
     if (batching.max_snapshots) effective.max_snapshots = *batching.max_snapshots;
     if (batching.snapshot_cache) effective.snapshot_cache = *batching.snapshot_cache;
     if (batching.dflash2_max_snapshots) effective.dflash2_max_snapshots = *batching.dflash2_max_snapshots;
+    if (batching.media_host_bytes) effective.media_host_bytes = *batching.media_host_bytes;
+    if (batching.media_device_bytes) effective.media_device_bytes = *batching.media_device_bytes;
   }
   const auto& search = selected->overlay.search;
   if (search.chunk_size) candidate.search.chunk_size = search.chunk_size;
@@ -3904,10 +4384,35 @@ void ValidateModelPaths(const Config& config) {
   ValidateConfigPath(m.moonshine.cross_kv_filename, "model.moonshine.cross_kv_filename");
   ValidateConfigPath(m.moonshine.decoder_kv_filename, "model.moonshine.decoder_kv_filename");
 
+  ValidateConfigPath(m.qwen38_graph.head.filename_s1, "model.qwen38_graph.head.filename_s1");
+  ValidateConfigPath(m.qwen38_graph.head.filename_s2, "model.qwen38_graph.head.filename_s2");
+  ValidateConfigPath(m.qwen38_graph.fold.head_r2.filename, "model.qwen38_graph.fold.head_r2.filename");
+  ValidateConfigPath(m.qwen38_graph.prefill.weights_pool, "model.qwen38_graph.prefill.weights_pool");
+  ValidateConfigPath(m.qwen38_graph.prefill.constants, "model.qwen38_graph.prefill.constants");
+  ValidateConfigPath(m.qwen38_graph.prefill.dense.filename, "model.qwen38_graph.prefill.dense.filename");
+  ValidateConfigPath(m.qwen38_graph.prefill.head_kv.filename, "model.qwen38_graph.prefill.head_kv.filename");
+  ValidateConfigPath(m.qwen38_graph.plane_library, "model.qwen38_graph.plane_library");
+  ValidateConfigPath(m.qwen38_graph.ple_table, "model.qwen38_graph.ple_table");
+
   ValidateConfigPath(m.decoder.filename, "model.decoder.filename");
   for (const auto& stage : m.decoder.pipeline) {
     ValidateConfigPath(stage.filename, "model.decoder.pipeline.filename");
   }
+  auto validate_gguf = [](const Config::Model::GgufInitializers& g, std::string_view prefix) {
+    ValidateConfigPath(g.config_file, std::string{prefix} + ".config_file");
+    for (const auto& f : g.files) {
+      ValidateConfigPath(f, std::string{prefix} + ".files");
+    }
+    for (const auto& t : g.tensors) {
+      ValidateConfigPath(t.file, std::string{prefix} + ".tensors.file");
+    }
+  };
+  validate_gguf(m.decoder.gguf_initializers, "model.decoder.gguf_initializers");
+  if (m.draft) {
+    validate_gguf(m.draft->gguf_initializers, "model.draft.gguf_initializers");
+  }
+  validate_gguf(m.dflash2.gguf_initializers, "model.dflash2.gguf_initializers");
+  validate_gguf(m.mtp.gguf_initializers, "model.mtp.gguf_initializers");
 }
 
 }  // namespace
@@ -3973,6 +4478,21 @@ Config::Config(const fs::path& path, std::string_view json_overlay,
     }
   }
 
+  if (model.qwen38_graph.head.session_options.has_value()) {
+    for (const auto& provider_option : model.qwen38_graph.head.session_options->provider_options) {
+      model.qwen38_graph.head.session_options->providers.push_back(provider_option.name);
+    }
+  }
+
+  for (auto* extra : {&model.qwen38_graph.fold.head_r2.session_options, &model.qwen38_graph.prefill.dense.session_options,
+                      &model.qwen38_graph.prefill.head_kv.session_options}) {
+    if (extra->has_value()) {
+      for (const auto& provider_option : (*extra)->provider_options) {
+        (*extra)->providers.push_back(provider_option.name);
+      }
+    }
+  }
+
   if (model.encoder.session_options.has_value()) {
     for (const auto& provider_option : model.encoder.session_options->provider_options) {
       model.encoder.session_options->providers.push_back(provider_option.name);
@@ -4028,6 +4548,38 @@ std::pair<std::string, bool> Config::GetGraphName(const std::string& nominal_nam
     return {nominal_name, false};
   }
   return {it->second, true};
+}
+
+void LoadGgufInitializersConfig(const fs::path& path, Config::Model::GgufInitializers& v) {
+  std::ifstream file = path.open(std::ios::binary | std::ios::ate);
+  if (!file.is_open()) {
+    throw std::runtime_error("Error opening GGUF initializers config at " + path.string());
+  }
+  const std::streamsize size = file.tellg();
+  file.seekg(0, std::ios::beg);
+  std::vector<char> buffer(size);
+  if (size > 0 && !file.read(buffer.data(), size)) {
+    throw std::runtime_error("Error reading GGUF initializers config at " + path.string());
+  }
+  GgufInitializersRoot_Element root{v};
+  try {
+    JSON::Parse(root, std::string_view(buffer.data(), buffer.size()));
+    // Model::AddGgufInitializers loads a single mapping file, so a chained reference would be silently ignored.
+    if (!v.config_file.empty()) {
+      throw std::runtime_error("gguf_initializers.config_file: nested mapping files are not supported, got: " +
+                               v.config_file);
+    }
+    for (const auto& f : v.files) {
+      ValidateConfigPath(f, "gguf_initializers.files");
+    }
+    for (const auto& t : v.tensors) {
+      ValidateConfigPath(t.file, "gguf_initializers.tensors.file");
+    }
+  } catch (const std::exception& message) {
+    std::ostringstream oss;
+    oss << "Error encountered while parsing '" << path.string() << "' " << message.what();
+    throw std::runtime_error(oss.str());
+  }
 }
 
 }  // namespace Generators

@@ -2,8 +2,11 @@
 // Licensed under the MIT License.
 
 #include <algorithm>
+#include <array>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <limits>
 #include <random>
 #include <sstream>
@@ -23,6 +26,7 @@
 #include "dflash2_drafter.h"
 #include "engine/cache_manager.h"
 #include "engine/engine.h"
+#include "engine/native-device-memory-budget.h"
 #include "engine/paged_key_value_cache.h"
 #include "engine/step_plan.h"
 #include "ep/webgpu/session_options.h"
@@ -131,9 +135,10 @@ struct TensorMetadata {
 
 class SnapshotCountingBuffer final : public DeviceBuffer {
  public:
-  SnapshotCountingBuffer(std::shared_ptr<DeviceBuffer> inner, size_t& downloads, size_t& uploads)
+  SnapshotCountingBuffer(std::shared_ptr<DeviceBuffer> inner, size_t& downloads, size_t& uploads,
+                         uint8_t* device_handle = nullptr)
       : inner_{std::move(inner)}, downloads_{downloads}, uploads_{uploads} {
-    p_device_ = inner_->p_device_;
+    p_device_ = device_handle ? device_handle : inner_->p_device_;
     size_in_bytes_ = inner_->size_in_bytes_;
   }
   const char* GetType() const override { return inner_->GetType(); }
@@ -151,7 +156,8 @@ class SnapshotCountingBuffer final : public DeviceBuffer {
     inner_->CopyCpuToDevice();
   }
   void CopyFrom(size_t destination, DeviceBuffer& source, size_t offset, size_t bytes) override {
-    inner_->CopyFrom(destination, source, offset, bytes);
+    auto* wrapped = dynamic_cast<SnapshotCountingBuffer*>(&source);
+    inner_->CopyFrom(destination, wrapped ? *wrapped->inner_ : source, offset, bytes);
   }
   void Zero() override { inner_->Zero(); }
 
@@ -185,6 +191,14 @@ class CheckpointAllocationDevice final : public DeviceInterface {
     return inner_.AllocateBase(size);
   }
   std::shared_ptr<DeviceBuffer> WrapMemoryBase(void* memory, size_t size) override {
+    if (opaque_buffer_handles) {
+      if (next_handle_ == handles_.size()) {
+        throw std::logic_error("Opaque test buffer handles exhausted.");
+      }
+      return std::make_shared<SnapshotCountingBuffer>(
+          inner_.WrapMemoryBase(memory, size), buffer_downloads, buffer_uploads,
+          reinterpret_cast<uint8_t*>(&handles_[next_handle_++]));
+    }
     if (type_ == DeviceType::WEBGPU) {
       wrapped_memory.push_back(memory);
       return std::make_shared<SnapshotCountingBuffer>(
@@ -216,7 +230,7 @@ class CheckpointAllocationDevice final : public DeviceInterface {
   }
   std::shared_ptr<void> AllocatePinnedHost(size_t bytes) override {
     ++host_allocations;
-    if (fail_host_allocation) {
+    if (fail_host_allocation || host_allocations == fail_host_allocation_number) {
       throw std::bad_alloc{};
     }
     void* memory = inner_.GetAllocator().Alloc(bytes);
@@ -225,6 +239,7 @@ class CheckpointAllocationDevice final : public DeviceInterface {
     });
   }
   void CopyDeviceToHost(void* host, const void* device, size_t bytes) override {
+    if (fail_download) throw std::runtime_error("Injected snapshot transfer failure.");
     downloaded_bytes += bytes;
     std::memcpy(host, device, bytes);
   }
@@ -236,6 +251,9 @@ class CheckpointAllocationDevice final : public DeviceInterface {
   size_t uploaded_bytes{};
   size_t host_allocations{};
   bool fail_host_allocation{};
+  size_t fail_host_allocation_number{};
+  bool fail_download{};
+  bool opaque_buffer_handles{};
   size_t buffer_downloads{};
   size_t buffer_uploads{};
   size_t synchronizations{};
@@ -245,6 +263,8 @@ class CheckpointAllocationDevice final : public DeviceInterface {
   DeviceInterface& inner_;
   DeviceType type_;
   Ort::Allocator* allocator_;
+  std::array<float, 256> handles_{};
+  size_t next_handle_{};
 };
 
 class FakeModelStateMetadata final : public ModelStateMetadata {
@@ -365,10 +385,15 @@ fs_std::path WriteIncompleteBlockDrafterConfig() {
 //   - draft token 0 reports `anchor_row_index[b]`
 //   - draft token 1 reports `static_cast<int32_t>(aux_hidden_states[anchor_row_index[b], 0])`
 //   - draft token 2 reports `static_cast<int32_t>(past_key_values.0.key[0, 0, 0, 0])`
+// When `block_size == 8` (7 draft tokens), tokens 3..6 additionally report:
+//   - draft token 3: `len(q_row_map) + sum(q_row_map[block_row_index]) - sum(q_row_map outside block_row_index)`
+//   - draft token 4: `sum(qkv_row_map)`
+//   - draft token 5: `sum(block_row_index)`
+//   - draft token 6: `past_sequence_lengths[b] + cumulative_sequence_lengths[1] + input_ids[0]`
 // and `present.0.key[0, 0, 0, 0]` is updated to `aux_hidden_states[anchor_row_index[0], 0]`, so
 // even a non-drafting step (whose lattice is discarded) records the row gathered by its borrowed
 // placeholder block for the next step to observe.
-fs_std::path WriteAnchorRowIndexDrafterModel() {
+fs_std::path WriteAnchorRowIndexDrafterModel(int64_t block_size = 4) {
   auto varint = [](uint64_t v) {
     std::string out;
     while (v >= 0x80u) {
@@ -423,18 +448,49 @@ fs_std::path WriteAnchorRowIndexDrafterModel() {
   };
 
   constexpr uint64_t kFloat = 1, kInt32 = 6, kInt64 = 7;
+  const int64_t num_draft_tokens = block_size - 1;
   std::string graph;
-  for (const auto& n : {
-           node("Gather", {"aux_hidden_states", "anchor_row_index"}, {"aa"}, "axis", 0),
-           node("Cast", {"aa"}, {"ai"}, "to", static_cast<int64_t>(kInt32)),
-           node("Unsqueeze", {"anchor_row_index", "a1"}, {"ac"}),
-           node("Sub", {"ac", "ac"}, {"zc"}),
-           node("GatherND", {"past_key_values.0.key", "i0"}, {"pk"}),
-           node("Cast", {"pk"}, {"pi"}, "to", static_cast<int64_t>(kInt32)),
-           node("Add", {"zc", "pi"}, {"pc"}),
-           node("Concat", {"ac", "ai", "pc"}, {"dv"}, "axis", 1),
+  std::vector<std::string> nodes{
+      node("Gather", {"aux_hidden_states", "anchor_row_index"}, {"aa"}, "axis", 0),
+      node("Cast", {"aa"}, {"ai"}, "to", static_cast<int64_t>(kInt32)),
+      node("Unsqueeze", {"anchor_row_index", "a1"}, {"ac"}),
+      node("Sub", {"ac", "ac"}, {"zc"}),
+      node("GatherND", {"past_key_values.0.key", "i0"}, {"pk"}),
+      node("Cast", {"pk"}, {"pi"}, "to", static_cast<int64_t>(kInt32)),
+      node("Add", {"zc", "pi"}, {"pc"}),
+  };
+  if (block_size == 8) {
+    for (const auto& extra : {
+             node("Shape", {"q_row_map"}, {"qsh"}),
+             node("Cast", {"qsh"}, {"ql"}, "to", static_cast<int64_t>(kInt32)),
+             node("Gather", {"q_row_map", "block_row_index"}, {"qb"}, "axis", 0),
+             node("ReduceSum", {"qb", "a0"}, {"qbs"}),
+             node("ReduceSum", {"q_row_map", "a0"}, {"qs"}),
+             node("Sub", {"qs", "qbs"}, {"qe"}),
+             node("Add", {"ql", "qbs"}, {"qlb"}),
+             node("Sub", {"qlb", "qe"}, {"qv"}),
+             node("Add", {"zc", "qv"}, {"qc"}),
+             node("ReduceSum", {"qkv_row_map", "a0"}, {"qkv_s"}),
+             node("Add", {"zc", "qkv_s"}, {"qkvc"}),
+             node("ReduceSum", {"block_row_index", "a0"}, {"br_s"}),
+             node("Add", {"zc", "br_s"}, {"brc"}),
+             node("Gather", {"cumulative_sequence_lengths", "a1"}, {"csl1"}, "axis", 0),
+             node("Gather", {"input_ids", "a0"}, {"in0"}, "axis", 0),
+             node("Cast", {"in0"}, {"in0_i"}, "to", static_cast<int64_t>(kInt32)),
+             node("Unsqueeze", {"past_sequence_lengths", "a1"}, {"psl_c"}),
+             node("Add", {"psl_c", "csl1"}, {"psl_csl"}),
+             node("Add", {"psl_csl", "in0_i"}, {"slc"}),
+             node("Concat", {"ac", "ai", "pc", "qc", "qkvc", "brc", "slc"}, {"dv"}, "axis", 1),
+         }) {
+      nodes.push_back(extra);
+    }
+  } else {
+    nodes.push_back(node("Concat", {"ac", "ai", "pc"}, {"dv"}, "axis", 1));
+  }
+  for (const auto& tail : {
            node("Unsqueeze", {"dv", "a2"}, {"dc"}),
-           node("Concat", {"dc", "dc"}, {"draft_candidate_ids"}, "axis", 2),
+           node("Sub", {"dc", "dc"}, {"dcz"}),
+           node("Concat", {"dc", "dcz"}, {"draft_candidate_ids"}, "axis", 2),
            node("Sub", {"draft_candidate_ids", "draft_candidate_ids"}, {"zi"}),
            node("Cast", {"zi"}, {"zf"}, "to", static_cast<int64_t>(kFloat)),
            node("Unsqueeze", {"zf", "a3"}, {"zs"}),
@@ -446,6 +502,9 @@ fs_std::path WriteAnchorRowIndexDrafterModel() {
            node("ScatterND", {"past_key_values.0.key", "i0", "fvu"}, {"present.0.key"}),
            node("Identity", {"past_key_values.0.value"}, {"present.0.value"}),
        }) {
+    nodes.push_back(tail);
+  }
+  for (const auto& n : nodes) {
     graph += bf(1, n);
   }
   graph += bf(2, "anchor_dflash2");
@@ -475,8 +534,8 @@ fs_std::path WriteAnchorRowIndexDrafterModel() {
     graph += bf(11, vi);
   }
   for (const auto& vo : {
-           value_info("draft_candidate_ids", kInt32, {-2, 3, 2}),
-           value_info("draft_scores", kFloat, {-2, 3, 2, 2}),
+           value_info("draft_candidate_ids", kInt32, {-2, num_draft_tokens, 2}),
+           value_info("draft_scores", kFloat, {-2, num_draft_tokens, 2, 2}),
            value_info("present.0.key", kFloat, {-1, 4, 1, 1}),
            value_info("present.0.value", kFloat, {-1, 4, 1, 1}),
        }) {
@@ -484,7 +543,8 @@ fs_std::path WriteAnchorRowIndexDrafterModel() {
   }
 
   const std::string model_bytes = vf(1, 8) + bf(7, graph) + bf(8, bf(1, "") + vf(2, 17));
-  const auto root = fs_std::temp_directory_path() / "ortgenai_dflash_anchor_drafter";
+  const auto root = fs_std::temp_directory_path() /
+                    ("ortgenai_dflash_anchor_drafter_b" + std::to_string(block_size));
   std::error_code error;
   fs_std::remove_all(root, error);
   fs_std::create_directories(root);
@@ -1060,9 +1120,16 @@ TEST(Dflash2ConfigTest, RejectsDflash2GeometryForDspark) {
   EXPECT_THROW(CreateDflash2Config(config), std::runtime_error);
 }
 
-TEST(Dflash2ConfigTest, RejectsFullAttentionForDflash2) {
+TEST(Dflash2ConfigTest, AcceptsFullAttentionForDflash2) {
   auto config = MakeDflash2Config();
   config.model.dflash2.sliding_window = 0;
+  EXPECT_NO_THROW(CreateDflash2Config(config));
+  EXPECT_EQ(Dflash2Drafter::PoolBlocks(config, 8, 3), 0u);
+}
+
+TEST(Dflash2ConfigTest, RejectsNegativeWindowForDflash2) {
+  auto config = MakeDflash2Config();
+  config.model.dflash2.sliding_window = -1;
   EXPECT_THROW(CreateDflash2Config(config), std::runtime_error);
 }
 
@@ -1104,6 +1171,183 @@ TEST(Dflash2ConfigTest, ProjectsDrafterWithoutTargetState) {
   EXPECT_EQ(decoder.head_size, 8);
   EXPECT_FALSE(decoder.sliding_window.has_value());
   EXPECT_FALSE(decoder.state_groups.has_value());
+}
+
+class OrtRuntimeVersionTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    GetOrtEnv();
+    api_ = Ort::api;
+    api_version_ = Ort::api_version;
+    runtime_version_ = Ort::runtime_api_version;
+  }
+  void TearDown() override {
+    Ort::api = api_;
+    Ort::api_version = api_version_;
+    Ort::runtime_api_version = runtime_version_;
+  }
+
+ private:
+  const OrtApi* api_{};
+  uint32_t api_version_{};
+  uint32_t runtime_version_{};
+};
+
+TEST_F(OrtRuntimeVersionTest, ParsesReleaseAndDevelopmentVersionsAndFailsClosed) {
+  for (const auto& [version, expected] :
+       std::array<std::pair<const char*, uint32_t>, 4>{{{"1.31.0", 31}, {"1.32.0", 32}, {"1.33.0.dev20261112", 33}, {"1.33.0-dev+build", 33}}}) {
+    SCOPED_TRACE(version);
+    EXPECT_EQ(Ort::ParseRuntimeApiVersion(version), expected);
+  }
+  for (const auto& version : {"", "unknown", "2.32.0", "1.32", "1.32.x", "1.32.0junk",
+                              "1.032.0", "1.-32.0", "1.4294967296.0", "1.32.0-", "1.32.0.dev bad"}) {
+    SCOPED_TRACE(version);
+    EXPECT_EQ(Ort::ParseRuntimeApiVersion(version), 0u);
+  }
+}
+
+#if defined(__linux__) || defined(MACOS_USE_DLOPEN)
+TEST_F(OrtRuntimeVersionTest, CachesLoadedVersionIndependentlyOfNegotiatedTable) {
+  static const OrtApi* real_api;
+  static const char* reported_version;
+  static std::vector<uint32_t> requested_versions;
+  real_api = Ort::api;
+  static const OrtApiBase base{
+      [](uint32_t version) noexcept -> const OrtApi* {
+        requested_versions.push_back(version);
+        return version <= 31 ? real_api : nullptr;
+      },
+      []() noexcept -> const char* { return reported_version; }};
+  for (const auto& [version, expected] :
+       std::array<std::pair<const char*, uint32_t>, 4>{{{"1.31.0", 31}, {"1.32.0", 32}, {"unknown", 0}, {nullptr, 0}}}) {
+    SCOPED_TRACE(version ? version : "(null)");
+    reported_version = version;
+    requested_versions.clear();
+    Ort::InitApiWithDynamicFn([]() -> const OrtApiBase* { return &base; });
+    const uint32_t negotiated = std::min(uint32_t{ORT_API_VERSION}, 31u);
+    EXPECT_EQ(Ort::api_version, negotiated);
+    EXPECT_EQ(Ort::runtime_api_version, expected);
+    ASSERT_EQ(requested_versions.size(), ORT_API_VERSION - negotiated + 1);
+    EXPECT_EQ(requested_versions.back(), negotiated);
+  }
+}
+#endif
+
+TEST_F(OrtRuntimeVersionTest, FixedPaddingRequiresSupportedLoadedRuntimeAndExplicitPolicy) {
+  const auto root = WriteAnchorRowIndexDrafterModel(8);
+  auto* device = GetDeviceInterface(DeviceType::CPU);
+  int request_id{};
+  for (uint32_t version : {0u, 31u, 32u, 33u}) {
+    Ort::runtime_api_version = version;
+    for (const std::string policy : {"", "0", "1"}) {
+      SCOPED_TRACE(::testing::Message() << "runtime=" << version << ", policy=" << policy);
+      auto config = MakeDflash2Config();
+      config.config_path = fs::path{root.string()};
+      auto& draft = config.model.dflash2;
+      draft.filename = "dflash2_anchor.onnx";
+      draft.num_hidden_layers = draft.num_key_value_heads = draft.head_size = 1;
+      draft.block_size = 8;
+      draft.num_draft_tokens = 7;
+      draft.sliding_window = 8;
+      draft.inputs.anchor_row_index = "anchor_row_index";
+      draft.session_options.emplace();
+      if (!policy.empty())
+        draft.session_options->config_entries.emplace_back(
+            "session.paged_attention.skip_input_sanitizer", policy);
+      auto model = std::make_shared<Dflash2Model>(CreateDflash2Config(config), GetOrtEnv());
+      Dflash2Drafter drafter{model, 4, Dflash2Drafter::PoolBlocks(config, 4, 1), 1, true};
+      Tensor aux{device, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT};
+      aux.CreateTensor(std::array<int64_t, 2>{1, 1});
+      aux.GetDeviceSpan<float>().CpuSpan()[0] = 100.0f;
+      const std::array feeds{
+          Dflash2Drafter::Feed{.request = reinterpret_cast<Request*>(&request_id),
+                               .aux_row_begin = 0,
+                               .aux_row_count = 1,
+                               .first_position = 0,
+                               .anchor_token = 20,
+                               .draft_eligible = true,
+                               .wants_drafts = true}};
+      std::vector<std::vector<int32_t>> drafts;
+      ASSERT_TRUE(drafter.Propose(aux, feeds, drafts));
+      ASSERT_EQ(drafts.size(), 1u);
+      ASSERT_EQ(drafts[0].size(), 7u);
+      EXPECT_EQ(drafts[0][3], (version >= 32 && policy == "1" ? 8 : 1) + 8 + 28);
+    }
+  }
+}
+
+TEST(Dflash2ConfigTest, PagedAttentionPaddingRequiresCompatiblePolicy) {
+  if (Ort::runtime_api_version < 32) {
+    GTEST_SKIP() << "PagedAttention sanitizer opt-out requires ONNX Runtime 1.32 or later";
+  }
+  if (!std::getenv("ORTGENAI_TEST_CUDA_PAGED_ATTENTION")) {
+    GTEST_SKIP() << "Set ORTGENAI_TEST_CUDA_PAGED_ATTENTION with an admitted CUDA device";
+  }
+  auto execute = [](bool padded, bool skip_sanitizer) {
+    auto config = MakeDflash2Config();
+    config.config_path = fs::path{MODEL_PATH "engine/synthetic-dspark"};
+    config.model.dflash2.filename = "padded_attention.onnx";
+    config.model.dflash2.num_hidden_layers = config.model.dflash2.num_key_value_heads = 1;
+    config.model.dflash2.head_size = 64;
+    SetProviderOption(config, "cuda", "device_id", "0");
+    config.model.dflash2.session_options.emplace();
+    config.model.dflash2.session_options->config_entries.emplace_back(
+        "session.paged_attention.skip_input_sanitizer", skip_sanitizer ? "1" : "0");
+    Dflash2Model model{CreateDflash2Config(config), GetOrtEnv()};
+    auto* cpu = GetDeviceInterface(DeviceType::CPU);
+    auto* gpu = GetDeviceInterface(DeviceType::CUDA);
+    const int64_t rows = padded ? 16 : 9;
+    std::vector<std::unique_ptr<Tensor>> tensors;
+    std::vector<const OrtValue*> values;
+    auto add = [&](ONNXTensorElementDataType type, std::initializer_list<int64_t> shape,
+                   bool cache = false) -> Tensor& {
+      auto tensor = std::make_unique<Tensor>(cache ? gpu : cpu, type);
+      tensor->CreateTensor(std::span<const int64_t>{shape.begin(), shape.size()});
+      tensor->GetByteSpan().Zero();
+      values.push_back(tensor->GetOrtTensor());
+      tensors.push_back(std::move(tensor));
+      return *tensors.back();
+    };
+    add(ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, {rows, 64});
+    add(ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, {rows, 64});
+    auto value_span = add(ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, {rows, 64})
+                          .GetDeviceSpan<Ort::Float16_t>()
+                          .CpuSpan();
+    std::fill(value_span.begin(), value_span.end(), Ort::Float16_t{uint16_t{0x4400}});
+    std::fill_n(value_span.begin(), 9 * 64, Ort::Float16_t{uint16_t{0x3c00}});
+    add(ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, {2, 16, 1, 64}, true);
+    add(ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, {2, 16, 1, 64}, true);
+    add(ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32, {2}).GetDeviceSpan<int32_t>().CpuSpan()[1] = 9;
+    add(ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32, {1});
+    add(ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32, {1, 2}).GetDeviceSpan<int32_t>().CpuSpan()[1] = 1;
+    auto bounds = add(ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32, {3}).GetDeviceSpan<int32_t>().CpuSpan();
+    bounds[0] = bounds[1] = 16;
+    const std::array names{"query", "key", "value", "key_cache", "value_cache",
+                           "cumulative_sequence_length", "past_seqlens", "block_table",
+                           "attention_metadata"};
+    const std::array output_names{"output", "key_cache_out", "value_cache_out"};
+    // PagedAttention requires cache outputs to alias its device-resident inputs.
+    std::array<OrtValue*, 3> outputs{nullptr, tensors[3]->GetOrtTensor(), tensors[4]->GetOrtTensor()};
+    gpu->Synchronize();
+    model.session_->Run(nullptr, names.data(), values.data(), values.size(),
+                        output_names.data(), outputs.data(), outputs.size());
+    std::unique_ptr<OrtValue> owned{outputs[0]};
+    auto output_span = WrapTensor<Ort::Float16_t>(
+        DeviceForTensor(*owned, *model.p_device_inputs_), *owned);
+    auto cache_span = tensors[4]->GetDeviceSpan<Ort::Float16_t>();
+    const auto output = output_span.CopyDeviceToCpu();
+    const auto cache = cache_span.CopyDeviceToCpu();
+    std::vector<uint16_t> result;
+    for (size_t i = 0; i < 9 * 64; ++i) result.push_back(output[i].value);
+    for (size_t i = 0; i < 16 * 64; ++i) result.push_back(cache[i].value);
+    return result;
+  };
+  const auto ordinary = execute(false, false);
+  EXPECT_EQ(execute(true, true), ordinary);
+  const auto sanitized_padding = execute(true, false);
+  EXPECT_NE(sanitized_padding.front(), ordinary.front());
+  EXPECT_EQ(ordinary[9 * 64 + 9 * 64], 0);
+  EXPECT_EQ(sanitized_padding[9 * 64 + 9 * 64], 0x4400);
 }
 
 TEST(Dflash2ConfigTest, AccountsForWindowedPagedCache) {
@@ -1187,6 +1431,9 @@ TEST(Dflash2ConfigTest, RunsFullAttentionDsparkAcrossRequestLifecycles) {
   dspark.sliding_window = 0;
 
   auto model = std::make_shared<Dflash2Model>(CreateDflash2Config(config), GetOrtEnv());
+  EXPECT_THROW((Dflash2Drafter{model, /*paged_block_size=*/4, /*num_blocks=*/10,
+                               /*max_requests=*/1, /*fixed_single_request=*/true}),
+               std::runtime_error);
   Dflash2Drafter drafter{model, /*paged_block_size=*/4, /*num_blocks=*/10,
                          /*max_requests=*/2};
 
@@ -1302,6 +1549,44 @@ TEST(Dflash2ConfigTest, RunsPackedQkvDrafterWithoutQueryRowMap) {
 }
 
 class Dflash2StorageRestoreTest : public ::testing::TestWithParam<bool> {};
+
+TEST(Dflash2ConfigTest, CopiesAuxiliaryRowsWithOpaqueHandleCollisions) {
+  const auto root = WriteAnchorRowIndexDrafterModel();
+  auto config = MakeDflash2Config();
+  config.config_path = fs::path{root.string()};
+  auto& draft = config.model.dflash2;
+  draft.filename = "dflash2_anchor.onnx";
+  draft.num_hidden_layers = 1;
+  draft.num_key_value_heads = 1;
+  draft.head_size = 1;
+  draft.sliding_window = 4;
+  draft.inputs.anchor_row_index = "anchor_row_index";
+
+  auto* cpu = GetDeviceInterface(DeviceType::CPU);
+  CheckpointAllocationDevice device{*cpu, DeviceType::CPU};
+  device.opaque_buffer_handles = true;
+  auto model = std::make_shared<Dflash2Model>(CreateDflash2Config(config), GetOrtEnv());
+  model->p_device_inputs_ = &device;
+  Dflash2Drafter drafter{model, 4, Dflash2Drafter::PoolBlocks(config, 4, 1), 1};
+  Tensor aux{&device, Ort::TypeToTensorType<float>};
+  aux.CreateTensor(std::array<int64_t, 2>{4, 1});
+  aux.GetDeviceSpan<float>().CopyFromCpu(std::array<float, 4>{100, 101, 102, 103});
+
+  // Adjacent handles differ by one float, so source row one falsely aliases destination row zero.
+  int request_id = 0;
+  const std::array feeds{
+      Dflash2Drafter::Feed{.request = reinterpret_cast<Request*>(&request_id),
+                           .aux_row_begin = 1,
+                           .aux_row_count = 3,
+                           .first_position = 0,
+                           .anchor_token = 11,
+                           .draft_eligible = true,
+                           .wants_drafts = true}};
+  std::vector<std::vector<int32_t>> drafts;
+  ASSERT_TRUE(drafter.Propose(aux, feeds, drafts));
+  ASSERT_EQ(drafts.size(), 1u);
+  EXPECT_EQ(drafts[0], (std::vector<int32_t>{2, 103, 0}));
+}
 
 TEST(Dflash2ConfigTest, RunsDrafterWithAnchorRowIndex) {
   const auto root = WriteAnchorRowIndexDrafterModel();
@@ -1429,6 +1714,132 @@ TEST(Dflash2ConfigTest, RunsDrafterWithAnchorRowIndex) {
         Dflash2Drafter::Feed{.request = req_a, .aux_row_begin = 0, .aux_row_count = 0, .first_position = 16, .anchor_token = 21, .draft_eligible = false, .wants_drafts = false},
     };
     EXPECT_THROW(drafter.Propose(*aux, zero_total_context, drafts), std::logic_error);
+  }
+
+  // 5. Fixed single-request mode (block_size = 8, num_draft_tokens = 7, context_window_ = 16):
+  //    Padding requires an explicit compatible PagedAttention policy; otherwise use real rows.
+  for (bool skip_sanitizer : {false, true}) {
+    const auto fixed_root = WriteAnchorRowIndexDrafterModel(8);
+    auto fixed_config = config;
+    fixed_config.config_path = fs::path{fixed_root.string()};
+    fixed_config.model.dflash2.block_size = 8;
+    fixed_config.model.dflash2.num_draft_tokens = 7;
+    fixed_config.model.dflash2.sliding_window = 8;  // context_window_ = 8 + 8 = 16.
+    fixed_config.model.dflash2.session_options.emplace();
+    fixed_config.model.dflash2.session_options->config_entries.emplace_back(
+        "session.paged_attention.skip_input_sanitizer", skip_sanitizer ? "1" : "0");
+    const bool padding_enabled = Ort::runtime_api_version >= 32 && skip_sanitizer;
+    auto fixed_model = std::make_shared<Dflash2Model>(CreateDflash2Config(fixed_config), GetOrtEnv());
+    Dflash2Drafter fixed_drafter{fixed_model, /*paged_block_size=*/4,
+                                 Dflash2Drafter::PoolBlocks(fixed_config, 4, 1),
+                                 /*max_requests=*/1, /*fixed_single_request=*/true};
+
+    size_t pos = 0;
+    int32_t prev_anchor_aux = 0;
+    for (size_t ctx_rows = 1; ctx_rows <= 8; ++ctx_rows) {
+      std::vector<float> values(ctx_rows);
+      for (size_t i = 0; i < ctx_rows; ++i) {
+        values[i] = static_cast<float>(ctx_rows * 100 + i);
+      }
+      auto aux = std::make_unique<Tensor>(device, Ort::TypeToTensorType<float>);
+      aux->CreateTensor(std::array<int64_t, 2>{static_cast<int64_t>(values.size()), 1});
+      aux->GetDeviceSpan<float>().CopyFromCpu(values);
+      const int32_t anchor_token = static_cast<int32_t>(20 + ctx_rows);
+      const std::array feeds{
+          Dflash2Drafter::Feed{.request = req_a,
+                               .aux_row_begin = 0,
+                               .aux_row_count = ctx_rows,
+                               .first_position = pos,
+                               .anchor_token = anchor_token,
+                               .draft_eligible = true,
+                               .wants_drafts = true},
+      };
+      ASSERT_TRUE(fixed_drafter.Propose(*aux, feeds, drafts));
+      ASSERT_EQ(drafts.size(), 1u);
+      const int32_t expected_anchor_row = static_cast<int32_t>(ctx_rows - 1);
+      const int32_t expected_aux = static_cast<int32_t>(ctx_rows * 100 + ctx_rows - 1);
+      const auto physical_ctx_rows = padding_enabled ? 8 : ctx_rows;
+      const int32_t expected_q_check = static_cast<int32_t>(physical_ctx_rows + 8 + 28);
+      const int32_t expected_qkv_sum =
+          static_cast<int32_t>(28 + 8 * physical_ctx_rows + ctx_rows * (ctx_rows - 1) / 2);
+      const int32_t expected_block_row_sum = static_cast<int32_t>(8 * ctx_rows + 28);
+      const int32_t expected_seq_check =
+          static_cast<int32_t>(pos + ctx_rows + 8) + anchor_token;
+      EXPECT_EQ(drafts[0], (std::vector<int32_t>{expected_anchor_row, expected_aux, prev_anchor_aux,
+                                                 expected_q_check, expected_qkv_sum,
+                                                 expected_block_row_sum, expected_seq_check}));
+      prev_anchor_aux = expected_aux;
+      pos += ctx_rows;
+    }
+
+    // Window-trimmed large prefill: 20 context rows (> context_window_ = 16) drop the leading 4
+    // rows, advance past_sequence_lengths by 4, and run the 16-row unpadded prefill path.
+    {
+      std::vector<float> prefill_values(20);
+      for (size_t i = 0; i < prefill_values.size(); ++i) {
+        prefill_values[i] = static_cast<float>(900 + i);
+      }
+      auto prefill_aux = std::make_unique<Tensor>(device, Ort::TypeToTensorType<float>);
+      prefill_aux->CreateTensor(std::array<int64_t, 2>{20, 1});
+      prefill_aux->GetDeviceSpan<float>().CopyFromCpu(prefill_values);
+      const std::array prefill_feeds{
+          Dflash2Drafter::Feed{.request = req_a,
+                               .aux_row_begin = 0,
+                               .aux_row_count = 20,
+                               .first_position = pos,
+                               .anchor_token = 30,
+                               .draft_eligible = true,
+                               .wants_drafts = true},
+      };
+      ASSERT_TRUE(fixed_drafter.Propose(*prefill_aux, prefill_feeds, drafts));
+      ASSERT_EQ(drafts.size(), 1u);
+      EXPECT_EQ(drafts[0], (std::vector<int32_t>{
+                               15, 919, prev_anchor_aux, 24 + 28,
+                               28 + 8 * 16 + 16 * 15 / 2, 8 * 16 + 28,
+                               static_cast<int32_t>((pos + 4) + 24 + 30)}));
+      prev_anchor_aux = 919;
+      pos += 20;
+    }
+
+    // Follow-up short proposal after the large prefill switches back to the fixed 16-row padded path.
+    {
+      auto short_aux = make_aux({950.0f, 951.0f, 952.0f});
+      const std::array short_feeds{
+          Dflash2Drafter::Feed{.request = req_a,
+                               .aux_row_begin = 0,
+                               .aux_row_count = 3,
+                               .first_position = pos,
+                               .anchor_token = 31,
+                               .draft_eligible = true,
+                               .wants_drafts = true},
+      };
+      ASSERT_TRUE(fixed_drafter.Propose(*short_aux, short_feeds, drafts));
+      ASSERT_EQ(drafts.size(), 1u);
+      EXPECT_EQ(drafts[0], (std::vector<int32_t>{
+                               2, 952, prev_anchor_aux, (padding_enabled ? 16 : 11) + 28,
+                               28 + 8 * (padding_enabled ? 8 : 3) + 3,
+                               8 * 3 + 28, static_cast<int32_t>(pos + 11 + 31)}));
+    }
+
+    // Reset via ReleaseAll() clears the request cursor and cache bytes before a fresh proposal at position 0.
+    fixed_drafter.ReleaseAll();
+    {
+      auto reset_aux = make_aux({960.0f, 961.0f});
+      const std::array reset_feeds{
+          Dflash2Drafter::Feed{.request = req_a,
+                               .aux_row_begin = 0,
+                               .aux_row_count = 2,
+                               .first_position = 0,
+                               .anchor_token = 32,
+                               .draft_eligible = true,
+                               .wants_drafts = true},
+      };
+      ASSERT_TRUE(fixed_drafter.Propose(*reset_aux, reset_feeds, drafts));
+      ASSERT_EQ(drafts.size(), 1u);
+      EXPECT_EQ(drafts[0], (std::vector<int32_t>{
+                               1, 961, 0, (padding_enabled ? 16 : 10) + 28,
+                               28 + 8 * (padding_enabled ? 8 : 2) + 1, 8 * 2 + 28, 10 + 32}));
+    }
   }
 }
 
@@ -1776,6 +2187,22 @@ TEST(Dflash2ConfigTest, CapturesUniformShapesWithinBlockTableLimit) {
   EXPECT_FALSE(Dflash2GraphCaptureAllowed(true, true, 9, 8));
 }
 
+TEST(Dflash2ConfigTest, PinsTheBlockTableWidthOnlyWhenOptedInOrDeviceSelected) {
+  // Generic Engine drafters (even with max_requests == 1) keep bucketed widths unless opted in.
+  EXPECT_FALSE(Dflash2PinsBlockTableWidth(/*capture_enabled=*/true, /*windowed=*/true,
+                                          /*pinned_policy=*/false, /*device_selection=*/false));
+  EXPECT_TRUE(Dflash2PinsBlockTableWidth(true, true, /*pinned_policy=*/true, /*device_selection=*/false));
+  EXPECT_TRUE(Dflash2PinsBlockTableWidth(true, true, /*pinned_policy=*/false, /*device_selection=*/true));
+  EXPECT_FALSE(Dflash2PinsBlockTableWidth(false, true, true, true));
+  EXPECT_FALSE(Dflash2PinsBlockTableWidth(true, false, true, true));
+
+  constexpr size_t kBlock = 16;
+  EXPECT_TRUE(Dflash2CapturesPinnedStep(/*drafts_wanted=*/true, /*num_ctx_rows=*/kBlock, kBlock,
+                                        /*served=*/1, /*device_selection=*/true));
+  EXPECT_FALSE(Dflash2CapturesPinnedStep(false, 1, kBlock, 1, true));
+  EXPECT_FALSE(Dflash2CapturesPinnedStep(true, kBlock + 1, kBlock, 1, true));
+}
+
 TEST(Dflash2ConfigTest, TrackedDsparkIngestsSampledTurnsAndResumesDrafting) {
   auto config = MakeDflash2Config();
   config.config_path = fs::path{MODEL_PATH "engine/synthetic-dspark"};
@@ -2111,6 +2538,34 @@ TEST_P(PrefixSnapshotTransferTest, RemapsSelectedBlocksAndPreservesUntouchedByte
 
 INSTANTIATE_TEST_SUITE_P(CpuAndHostTransfers, PrefixSnapshotTransferTest, ::testing::Bool());
 
+TEST(Dflash2ConfigTest, OptionalSnapshotPublicationUsesSpareCapacityWithoutEviction) {
+  auto* device = GetDeviceInterface(DeviceType::CPU);
+  for (const auto& [bytes, max_entries, component_entries] :
+       {std::tuple<size_t, size_t, size_t>{16, 2, 2}, {32, 1, 2}, {32, 2, 1}, {32, 2, 2}}) {
+    SCOPED_TRACE(bytes);
+    SCOPED_TRACE(max_entries);
+    SCOPED_TRACE(component_entries);
+    PrefixSnapshotCache storage{{0, bytes, 0}, max_entries};
+    const auto make_entry = [] {
+      auto entry = std::make_shared<PrefixSnapshotCache::Entry>();
+      entry->type = ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
+      entry->shapes = {{16}};
+      return entry;
+    };
+    auto earlier = make_entry();
+    ASSERT_TRUE(storage.Allocate(earlier, device, "window", component_entries, true));
+    auto terminal = make_entry();
+    const bool spare = bytes == 32 && max_entries == 2 && component_entries == 2;
+    EXPECT_EQ(storage.Allocate(terminal, device, "window", component_entries, true), spare);
+    EXPECT_EQ(earlier->state, PrefixSnapshotCache::State::Resident);
+    EXPECT_EQ(storage.Used()[1], spare ? 32u : 16u);
+    if (!spare) {
+      ASSERT_TRUE(storage.Allocate(terminal, device, "window", component_entries));
+      EXPECT_EQ(earlier->state, PrefixSnapshotCache::State::Evicted);
+    }
+  }
+}
+
 TEST(Dflash2ConfigTest, HostSnapshotProtectsLeasesAndOutlivesDrafter) {
   auto config = MakeDflash2Config();
   config.config_path = fs::path{MODEL_PATH "engine/synthetic-dspark"};
@@ -2224,11 +2679,12 @@ std::shared_ptr<PrefixSnapshotCache::Entry> MakeStorageEntry(PrefixSnapshotCache
                                                              DeviceInterface* device,
                                                              std::string_view component = {},
                                                              size_t component_limit =
-                                                                 std::numeric_limits<size_t>::max()) {
+                                                                 std::numeric_limits<size_t>::max(),
+                                                             bool preserve_existing = false) {
   auto entry = std::make_shared<PrefixSnapshotCache::Entry>();
   entry->shapes = {{16}};
   entry->type = Ort::TypeToTensorType<uint8_t>;
-  if (!cache.Allocate(entry, device, component, component_limit)) return nullptr;
+  if (!cache.Allocate(entry, device, component, component_limit, preserve_existing)) return nullptr;
   Tensor source{GetDeviceInterface(DeviceType::CPU), entry->type};
   source.CreateTensor(std::array<int64_t, 1>{32});
   std::array<uint8_t, 32> values{};
@@ -2466,6 +2922,99 @@ TEST(PrefixSnapshotCacheTest, LegacyDeviceStorageReusesSnapshotsWithoutTierBudge
   }
 }
 
+TEST(PrefixSnapshotCacheTest, DeviceMemoryCapBoundsResidentStorageAndCompatibleReuse) {
+  auto* cpu = GetDeviceInterface(DeviceType::CPU);
+  PrefixSnapshotCache cache{{0, 0, 0}, 1, {}, true};
+  ASSERT_TRUE(cache.SetDeviceMemoryLimit(16, cpu));
+  auto first = MakeStorageEntry(cache, cpu);
+  ASSERT_NE(first, nullptr);
+  auto replacement = MakeStorageEntry(cache, cpu);
+  ASSERT_NE(replacement, nullptr);
+  EXPECT_EQ(first->state, PrefixSnapshotCache::State::Evicted);
+  EXPECT_EQ(cache.Used()[0], 16u);
+  ASSERT_TRUE(cache.SetDeviceMemoryLimit(15, cpu));
+  EXPECT_EQ(replacement->state, PrefixSnapshotCache::State::Evicted);
+  EXPECT_EQ(MakeStorageEntry(cache, cpu), nullptr);
+  ASSERT_TRUE(cache.SetDeviceMemoryLimit(0, cpu));
+  EXPECT_EQ(MakeStorageEntry(cache, cpu), nullptr);
+  EXPECT_EQ(cache.Used()[0], 0u);
+}
+
+TEST(PrefixSnapshotCacheTest, DeviceMemoryCapDemotesToHostTiersWithoutWideningConfiguredVram) {
+  auto* cpu = GetDeviceInterface(DeviceType::CPU);
+  CheckpointAllocationDevice device{*cpu, true};
+  PrefixSnapshotCache cache{{16, 32, 0}, 3};
+  ASSERT_TRUE(cache.SetDeviceMemoryLimit(32, &device));
+  auto first = MakeStorageEntry(cache, &device);
+  auto second = MakeStorageEntry(cache, &device);
+  ASSERT_NE(first, nullptr);
+  ASSERT_NE(second, nullptr);
+  EXPECT_EQ(first->tier, PrefixSnapshotCache::Tier::Ram);
+  EXPECT_EQ(second->tier, PrefixSnapshotCache::Tier::Vram);
+  EXPECT_EQ(cache.Used(), (std::array<size_t, 3>{16, 16, 0}));
+  ASSERT_TRUE(cache.SetDeviceMemoryLimit(0, &device));
+  EXPECT_EQ(second->tier, PrefixSnapshotCache::Tier::Ram);
+  EXPECT_EQ(cache.Used(), (std::array<size_t, 3>{0, 32, 0}));
+  CheckStorageEntry(*first);
+  CheckStorageEntry(*second);
+}
+
+TEST(PrefixSnapshotCacheTest, ShrinkingDeviceMemoryCapDoesNotEvictLeasedStorageOrUnderflow) {
+  auto* cpu = GetDeviceInterface(DeviceType::CPU);
+  PrefixSnapshotCache cache{{0, 0, 0}, 1, {}, true};
+  auto first = MakeStorageEntry(cache, cpu);
+  ASSERT_NE(first, nullptr);
+  auto lease = first;
+  EXPECT_FALSE(cache.SetDeviceMemoryLimit(0, cpu));
+  EXPECT_EQ(first->state, PrefixSnapshotCache::State::Resident);
+  EXPECT_EQ(MakeStorageEntry(cache, cpu), nullptr);
+  CheckStorageEntry(*first);
+  lease.reset();
+  EXPECT_TRUE(cache.SetDeviceMemoryLimit(0, cpu));
+  EXPECT_EQ(first->state, PrefixSnapshotCache::State::Evicted);
+  EXPECT_EQ(cache.Used()[0], 0u);
+}
+
+TEST(PrefixSnapshotCacheTest, ShrinkingDeviceMemoryCapFallsBackOrEvictsWhenPinnedAllocationFails) {
+  auto* cpu = GetDeviceInterface(DeviceType::CPU);
+  for (size_t disk_bytes : {size_t{0}, size_t{16}}) {
+    SCOPED_TRACE(disk_bytes);
+    CheckpointAllocationDevice device{*cpu, true};
+    PrefixSnapshotCache cache{{16, 16, disk_bytes}, 1};
+    auto entry = MakeStorageEntry(cache, &device);
+    ASSERT_NE(entry, nullptr);
+    ASSERT_EQ(entry->tier, PrefixSnapshotCache::Tier::Vram);
+    device.fail_host_allocation_number = device.host_allocations + 1;
+    ASSERT_TRUE(cache.SetDeviceMemoryLimit(0, &device));
+    if (disk_bytes) {
+      EXPECT_EQ(entry->state, PrefixSnapshotCache::State::Resident);
+      EXPECT_EQ(entry->tier, PrefixSnapshotCache::Tier::Disk);
+      EXPECT_EQ(cache.Used(), (std::array<size_t, 3>{0, 0, 16}));
+      CheckStorageEntry(*entry);
+    } else {
+      EXPECT_EQ(entry->state, PrefixSnapshotCache::State::Evicted);
+      EXPECT_EQ(cache.Used(), (std::array<size_t, 3>{0, 0, 0}));
+    }
+  }
+}
+
+TEST(PrefixSnapshotCacheTest, ShrinkingDeviceMemoryCapStillPropagatesTransferFailures) {
+  auto* cpu = GetDeviceInterface(DeviceType::CPU);
+  CheckpointAllocationDevice device{*cpu, true};
+  PrefixSnapshotCache cache{{16, 16, 0}, 1};
+  auto entry = MakeStorageEntry(cache, &device);
+  ASSERT_NE(entry, nullptr);
+  device.fail_download = true;
+  EXPECT_THROW(cache.SetDeviceMemoryLimit(0, &device), std::runtime_error);
+  EXPECT_EQ(entry->state, PrefixSnapshotCache::State::Resident);
+  EXPECT_EQ(entry->tier, PrefixSnapshotCache::Tier::Vram);
+  EXPECT_EQ(cache.Used(), (std::array<size_t, 3>{16, 0, 0}));
+  device.fail_download = false;
+  ASSERT_TRUE(cache.SetDeviceMemoryLimit(0, &device));
+  EXPECT_EQ(entry->tier, PrefixSnapshotCache::Tier::Ram);
+  CheckStorageEntry(*entry);
+}
+
 TEST(PrefixSnapshotCacheTest, WebGpuReservationHonorsCountsAndPreservesTargetCapacity) {
   auto model = CreateModel(GetOrtEnv(), MODEL_PATH "engine/synthetic-composite");
   auto* cpu = model->p_device_kvcache_;
@@ -2539,6 +3088,8 @@ TEST(PrefixSnapshotCacheTest, OrtAllocationFailurePreservesAccountingAndAllowsRe
   auto allocator = Ort::Allocator::Create(*model->session_decoder_, cpu->GetAllocator().GetInfo());
   static_cast<OrtAllocator&>(*allocator).Alloc =
       [](OrtAllocator*, size_t) -> void* { throw std::bad_alloc{}; };
+  static_cast<OrtAllocator&>(*allocator).Reserve =
+      [](OrtAllocator*, size_t) -> void* { throw std::bad_alloc{}; };
   CheckpointAllocationDevice failing_device{*cpu, true, allocator.get()};
   PrefixSnapshotCache cache{{16, 0, 0}, 1};
   auto entry = std::make_shared<PrefixSnapshotCache::Entry>();
@@ -2553,6 +3104,55 @@ TEST(PrefixSnapshotCacheTest, OrtAllocationFailurePreservesAccountingAndAllowsRe
   EXPECT_EQ(entry->state, PrefixSnapshotCache::State::Resident);
   EXPECT_EQ(cache.Used(), (std::array<size_t, 3>{16, 0, 0}));
 }
+
+#if USE_CUDA
+TEST(PrefixSnapshotCacheTest, CudaSizeChurnReclaimsPhysicalBackingBeforeBudgetRefresh) {
+  auto config = CreateConfig(GetOrtEnv(), MODEL_PATH "engine/synthetic-paged");
+  ClearProviders(*config);
+  SetProviderOption(*config, "cuda", {}, {});
+  auto model = CreateModel(GetOrtEnv(), std::move(config));
+  auto* device = model->p_device_;
+  ASSERT_EQ(device->GetType(), DeviceType::CUDA);
+  size_t initial_free, total;
+  device->Synchronize();
+  device->GetAvailableMemory(initial_free, total);
+  model->device_memory_budget_initial_free_bytes_ = initial_free;
+  constexpr size_t mib = 1024 * 1024;
+  Config::Engine::DynamicBatching settings;
+  settings.device_memory_budget_bytes = 64 * mib;
+  settings.device_memory_headroom_bytes = 4 * mib;
+  auto cache = std::make_shared<PrefixSnapshotCache>(
+      std::array<size_t, 3>{64 * mib, 64 * mib, 0}, 1);
+  NativeDeviceMemoryBudget budget{*model};
+  budget.Configure(settings, cache);
+  for (size_t size : {16 * mib, 32 * mib, 8 * mib, 24 * mib}) {
+    SCOPED_TRACE(size);
+    ASSERT_NO_THROW(budget.Refresh());
+    auto entry = std::make_shared<PrefixSnapshotCache::Entry>();
+    entry->type = ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
+    entry->shapes = {{static_cast<int64_t>(size)}};
+    ASSERT_TRUE(cache->Allocate(entry, device));
+    ASSERT_EQ(entry->tier, PrefixSnapshotCache::Tier::Vram);
+    device->Synchronize();
+    size_t resident_free;
+    device->GetAvailableMemory(resident_free, total);
+    const auto allowance = NativeSnapshotDeviceMemoryLimit(
+        settings, initial_free, resident_free, cache->Used()[0]);
+    std::cout << "snapshot_churn bytes=" << size << " physical_free=" << resident_free
+              << " logical_vram=" << cache->Used()[0] << " limit=" << *allowance << '\n';
+    ASSERT_NO_THROW(budget.Refresh());
+    ASSERT_TRUE(cache->SetDeviceMemoryLimit(0, device));
+    device->Synchronize();
+    size_t reclaimed_free;
+    device->GetAvailableMemory(reclaimed_free, total);
+    std::cout << "snapshot_reclaimed physical_free=" << reclaimed_free
+              << " logical_vram=" << cache->Used()[0] << " limit=0\n";
+    EXPECT_EQ(cache->Used()[0], 0u);
+    EXPECT_GE(reclaimed_free, resident_free + size);
+    EXPECT_NO_THROW(budget.Refresh());
+  }
+}
+#endif
 
 TEST(PrefixSnapshotCacheTest, VramReservationPreservesTargetBlockAndConfiguredLimit) {
   auto model = CreateModel(GetOrtEnv(), MODEL_PATH "engine/synthetic-composite");
@@ -2822,6 +3422,8 @@ TEST(PrefixSnapshotCacheTest, FailedDemotionDisablesDiskAndReclaimsUnleasedVicti
   EXPECT_EQ(cache.Used(), (std::array<size_t, 3>{0, 16, 0}));
   EXPECT_TRUE(fs_std::is_empty(parent));
   CheckStorageEntry(*third);
+  EXPECT_EQ(MakeStorageEntry(cache, cpu, {}, 8, true), nullptr);
+  EXPECT_TRUE(fs_std::is_empty(parent));
   first.reset();
   second.reset();
   third.reset();
@@ -2830,18 +3432,21 @@ TEST(PrefixSnapshotCacheTest, FailedDemotionDisablesDiskAndReclaimsUnleasedVicti
 
 TEST(PrefixSnapshotCacheTest, DiskAllocationFailureIsNotRetriedUntilRecreation) {
   auto* cpu = GetDeviceInterface(DeviceType::CPU);
-  ScopedSnapshotDirectory test_directory{"oga-snapshot-allocation-failure"};
-  const auto& parent = test_directory.Path();
-  PrefixSnapshotCache cache{{0, 0, 16}, 1, parent};
-  ASSERT_TRUE(fs_std::remove(parent));
-  EXPECT_THROW(MakeStorageEntry(cache, cpu), std::system_error);
-  ASSERT_TRUE(fs_std::create_directory(parent));
-  EXPECT_EQ(MakeStorageEntry(cache, cpu), nullptr);
-  EXPECT_TRUE(fs_std::is_empty(parent));
-  PrefixSnapshotCache recreated{{0, 0, 16}, 1, parent};
-  auto entry = MakeStorageEntry(recreated, cpu);
-  ASSERT_NE(entry, nullptr);
-  CheckStorageEntry(*entry);
+  for (bool preserve_existing : {false, true}) {
+    SCOPED_TRACE(preserve_existing);
+    ScopedSnapshotDirectory test_directory{"oga-snapshot-allocation-failure"};
+    const auto& parent = test_directory.Path();
+    PrefixSnapshotCache cache{{0, 0, 16}, 1, parent};
+    ASSERT_TRUE(fs_std::remove(parent));
+    EXPECT_THROW(MakeStorageEntry(cache, cpu, {}, 1, preserve_existing), std::system_error);
+    ASSERT_TRUE(fs_std::create_directory(parent));
+    EXPECT_EQ(MakeStorageEntry(cache, cpu, {}, 1, preserve_existing), nullptr);
+    EXPECT_TRUE(fs_std::is_empty(parent));
+    PrefixSnapshotCache recreated{{0, 0, 16}, 1, parent};
+    auto entry = MakeStorageEntry(recreated, cpu, {}, 1, preserve_existing);
+    ASSERT_NE(entry, nullptr);
+    CheckStorageEntry(*entry);
+  }
 }
 
 #ifndef _WIN32
@@ -3021,5 +3626,47 @@ TEST(Dflash2ConfigTest, DoesNotWarnAboutDraftWidthWithoutABlockDrafter) {
   config.speculative.max_draft_tokens = 16;
   EXPECT_EQ(CapturedDraftWidthWarnings(config), "");
 }
+
+#if USE_CUDA
+TEST(PrefixSnapshotCacheTest, CudaSizeChurnReclaimsPhysicalBacking) {
+  if (!std::getenv("ORTGENAI_TEST_CUDA_SNAPSHOT_CHURN")) {
+    GTEST_SKIP() << "Set ORTGENAI_TEST_CUDA_SNAPSHOT_CHURN with an admitted CUDA device and registered CUDA EP";
+  }
+  auto config = CreateConfig(GetOrtEnv(), MODEL_PATH "engine/synthetic-paged");
+  ClearProviders(*config);
+  SetProviderOption(*config, "cuda", {}, {});
+  auto model = CreateModel(GetOrtEnv(), std::move(config));
+  auto* device = model->p_device_;
+  ASSERT_EQ(device->GetType(), DeviceType::CUDA);
+  size_t initial_free, total;
+  device->Synchronize();
+  device->GetAvailableMemory(initial_free, total);
+  constexpr size_t mib = 1024 * 1024;
+  auto cache = std::make_shared<PrefixSnapshotCache>(
+      std::array<size_t, 3>{64 * mib, 64 * mib, 0}, 1);
+  for (size_t size : {16 * mib, 32 * mib, 8 * mib, 24 * mib}) {
+    SCOPED_TRACE(size);
+    ASSERT_TRUE(cache->SetDeviceMemoryLimit(64 * mib, device));
+    auto entry = std::make_shared<PrefixSnapshotCache::Entry>();
+    entry->type = ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
+    entry->shapes = {{static_cast<int64_t>(size)}};
+    ASSERT_TRUE(cache->Allocate(entry, device));
+    ASSERT_EQ(entry->tier, PrefixSnapshotCache::Tier::Vram);
+    device->Synchronize();
+    size_t resident_free;
+    device->GetAvailableMemory(resident_free, total);
+    std::cout << "snapshot_churn bytes=" << size << " physical_free=" << resident_free
+              << " logical_vram=" << cache->Used()[0] << '\n';
+    ASSERT_TRUE(cache->SetDeviceMemoryLimit(0, device));
+    device->Synchronize();
+    size_t reclaimed_free;
+    device->GetAvailableMemory(reclaimed_free, total);
+    std::cout << "snapshot_reclaimed physical_free=" << reclaimed_free
+              << " logical_vram=" << cache->Used()[0] << " limit=0\n";
+    EXPECT_EQ(cache->Used()[0], 0u);
+    EXPECT_GE(reclaimed_free, resident_free + size);
+  }
+}
+#endif
 
 }  // namespace Generators::test

@@ -2,7 +2,7 @@
 
 This document describes how the paged attention engine and continuous batching work in the current codebase. It is intended to be the living architecture guide for this part of ONNX Runtime GenAI.
 
-Update this document whenever a change affects request admission, scheduling, paged KV-cache ownership, model input packing, sampling, transaction behavior, request completion, or failure handling. Historical design and performance work can remain in separate documents, but this document should always describe the behavior that exists on the current branch.
+Update this document whenever a change affects request admission, scheduling, paged KV-cache ownership, model input packing, sampling, transaction behavior, request completion, or failure handling. Keep model deployment recipes, validation reports, and historical performance measurements outside this guide; it describes the behavior that exists on the current branch.
 
 ## Scope
 
@@ -50,6 +50,49 @@ The main implementation is under `src/engine/`:
 | Batched token sampling | `scheduled_requests.h`, `scheduled_requests.cpp` |
 | Planned work and transaction outcomes | `step_plan.h` |
 | State consistency checks | `engine_invariants.h`, `engine_invariants.cpp` |
+| Prepared media, bounded ownership, encoding, and positions | `media.h`, `media.cpp` |
+
+## Vision inputs
+
+Compatible packed vision packages support `request.begin_turn(formatted_prompt, turn_options, images=images)` in Python, `OgaRequest::BeginTurn(formatted_prompt, options, images)` in C++, and `OgaRequestBeginTurnWithImages` in C. The original token overload is unchanged. The prompt overload also accepts text without images. Engine types remain independent of Generator parameters and state; callers do not create a multimodal processor.
+
+Text-only packages reject image inputs and cannot configure a vision encoder. A complete Engine vision export must include the supported encoder, processor assets, pure CPU token lookup, and packed decoder. Changing the type label or retaining image markers in a tokenizer does not add vision support. The runtime validates these component and position contracts before accepting images; ordinary Generator vision packages retain their separate execution path.
+
+The input is an explicitly formatted **incremental turn**, not messages or unformatted text. The Engine applies no chat template. Use the package's chat template to supply its image markers in input-image order; do not pre-expand them. Only PNG/JPEG images with inspectable dimensions and a supported processor are accepted. Audio, video, streaming, cross-attention, and Generator merge-embedding packages are not enabled by this interface.
+
+On a vision Engine, the token-only overload rejects image-marker IDs. Image markers require the formatted prompt and matching ordered image inputs; they cannot silently fall back to token embeddings.
+
+Packed vision with MTP is not enabled. Supported block drafters, CUDA capture, cache formats, execution providers, and resource profiles depend on the exported model; see the [Model Builder guide](../src/python/py/models/README.md). Vision-targeted adapters are rejected rather than silently discarded; merge them into the source checkpoint before export. Text-only adapters can still accompany packed vision.
+
+Admission synchronously inspects dimensions, validates marker counts and session limits, and preprocesses into owned canonical host patches. Exact expanded tokens are checked before decoding pixels, including room for a generated row; raw-token counts plus image rows need not equal the final prompt length. Invalid admission preserves prior history and the next Turn ID. After success, callers may release the image handle. Neural vision encoding happens during `Run()`, outside decoder reservation. When no decoder work is ready, one `Run()` can encode one image and produce **zero events** without advancing request tokens, RNG, cache state, or positions. Continue while `has_pending_requests()` is true. Runnable text/decode peers take priority over preparation; the existing decode-first starvation limitation is unchanged.
+
+There is no encoder aging rule or reserved preparation step: sustained runnable text traffic can indefinitely delay image preparation. Once that traffic drains or becomes non-executable, pending image preparation can proceed. Applications requiring bounded image latency must bound competing work; this feature does not change the Engine's strict priority policy.
+
+The scheduler checks prospective prefix hits before requesting features. Prefill ranges split at media boundaries whether features are cold or resident, so feature-cache residency does not change recurrent-state chunking. Individually fitting images need not coexist. Whole images are encoded even when a chunk or prefix hit starts inside one. The decoder still performs its pure CPU token lookup, then replaces exactly the image rows with projected features. Cache lengths, token usage, and session limits count expanded decoder rows, not rotary-coordinate extents. Model-specific positions derive from retained image geometry for prefill, generated text, continuation, and rewind. Encoder/prefill execution is eager; eligible decode/speculative steps retain the existing CUDA graph path.
+
+Rotary-history bindings retain fixed architecture-context geometry; their initialization and transfer are not bounded by the current prefill chunk.
+
+Exact canonical content and geometry are interned within the Engine. Private row identities feed only the existing collision-checked prefix cache, never the model, tokenizer, policies, or drafter. Different image content cannot adopt media-dependent state or descendants. Optional identity eviction may cause a safe cache miss. Hybrid fixed-state and DFlash checkpoints use the same enriched prefix lineage. When the cache enables prefix reuse, media-bearing prefills align to the furthest complete block within their assigned budget when one fits, so matching hybrid snapshots can be published.
+
+### Media limits and failures
+
+`engine.dynamic_batching.media_host_bytes` defaults to 536870912 (512 MiB) and bounds retained canonical patches/identities plus a conservative synchronous preprocessing reservation. `media_device_bytes` defaults to 134217728 (128 MiB) and bounds reclaimable projected features. Both are positive integer byte counts, accept ordinary overlays and runtime profiles, and share the parser's maximum exact integer limit of 9007199254740991 (also limited by platform `size_t`). Features are charged to the feature limit on their encoder's actual device, including CPU if configured there; they are not also charged to the canonical-host limit.
+
+Media prefix identities also have an Engine-lifetime limit: at most 2147483646 image-feature rows can be cumulatively assigned private identities. Reusing an interned image does not allocate new identities, but evicting media does not recycle them because cached prefixes can still reference old identities. Failed admissions can also consume identities after preprocessing. Exhaustion rejects subsequent admissions needing new identities without reusing IDs or corrupting cached prefixes; recreate the Engine to reset this limit. The host/device byte limits bound retained memory, not this cumulative count.
+
+The feature allowance is reserved before automatic KV sizing only when the encoder and KV cache use the same device, and loaded encoder weights participate in startup memory measurement. Explicit `num_blocks` pools are not reduced by this media allowance; existing auxiliary-cache deductions are unchanged. These are application tensor limits, **not an ORT allocator quota**: encoder workspace, provider-owned transfer scratch, and temporary session allocations require profiled device headroom. Caller-side image loading/encoded storage also precedes admission and is outside its host reservation. Canonical host inputs survive feature eviction for replay; close/rewind release discarded request ownership, while bounded optional interning can retain reusable items.
+
+Shared image loading, including Generator callers, accepts at most 512 MiB of encoded bytes per image collection. File lengths and the combined buffer size are checked before payload allocation, reading or copying. This separate loading limit is not raised by `media_host_bytes`; the file-buffer path still temporarily holds both its snapshot and the Extensions-owned copy.
+
+Known admission size/shape violations reject before mutation. Classified ORT BFC allocation pressure evicts features and permits one clean encoder retry; a second failure terminates the identified request through the existing failure event path. Unknown encoder errors remain shared-fatal. Preparation never enters or weakens the decoder's existing reservation/publication transaction.
+
+### Formatting continuation and replay
+
+`examples/python/engine/vision-qa.py` uses structured image/text messages and the package's chat template. An optional follow-up re-renders the complete conversation in a fresh Request, including the image inputs. This avoids assuming a universal incremental template suffix. It may replay work; applications can implement a verified incremental protocol for their chosen template.
+
+Do not render a tool message in isolation or assume a full-history template is append-compatible: templates can regroup messages or alter earlier reasoning. For incremental turns, compare **tokenized** retained prefixes. If earlier tokens change, rewind to an available turn boundary and replay the retained prefix plus newly rendered suffix; when no such boundary represents that history, recreate the Request and replay the full rendering. Requests do not retain EOS; closing an assistant message after EOS or truncation is an application formatting policy. The Engine deliberately does not infer roles, tools, or replay edits.
+
+See the [Model Builder guide](../src/python/py/models/README.md) for supported models, package construction, and deployment settings.
 
 ## The main idea
 
@@ -115,9 +158,109 @@ Dynamic batching limits scheduled rows with `max_batch_size` and limits the tota
 query tokens in one model run with `max_scheduled_tokens`. The token limit defaults
 to 2048. Both limits are positive and independent.
 
+### Device-memory budget and conservative headroom
+
+Set `engine.dynamic_batching.device_memory_budget_bytes` before loading a model
+to size its CUDA paged cache against a per-model allowance. The package also supplies
+`device_memory_headroom_bytes`, a conservative allowance for additional GPU memory:
+
+```json
+{
+  "engine": {
+    "dynamic_batching": {
+      "device_memory_budget_bytes": 25769803776,
+      "device_memory_headroom_bytes": 3221225472
+    }
+  }
+}
+```
+
+The example is a 24-GiB budget with 3 GiB of headroom, not 24 GB. The headroom
+is illustrative, not a validated value for every model. Both values are integer
+byte counts no greater than 9007199254740991, the existing JSON parser's exact
+integer range. The budget must be positive; headroom must be non-negative.
+Budgeted Engine construction requires explicit headroom; zero is accepted only
+as an explicit choice, not substituted for missing profiling data.
+Existing configuration overlays, including `OgaConfigOverlay`, can set the
+budget before Model creation; there is no separate budget API.
+
+The paged path supports one initial load of a CUDA paged decoder Model/Engine,
+including an enabled windowed DFlash 2 drafter. CPU embedding is supported.
+Other paged devices/backends and enabled MTP or DSpark auxiliary models are rejected
+during Engine construction when this field is set.
+
+Native Bolt and Qwen also support these controls, but cap snapshot VRAM after fixed-state
+warmup instead of resizing exported graph caches. See [native memory-budget rules](#native-bolt-prefix-caching);
+the remaining sizing rules and table in this section describe paged decoders.
+
+An explicit budget overrides `num_blocks` and `gpu_utilization_factor`, including
+block counts supplied by runtime profiles. Other profile and execution settings
+remain unchanged. The user budget is not a runtime-profile overlay setting.
+Packages may override headroom through a runtime profile's
+`overlay.engine.dynamic_batching.device_memory_headroom_bytes`.
+Omitting the user budget preserves existing sizing behavior, even when headroom
+is configured.
+
+Runtime profiles are applied first, using actual hardware facts. Cache sizing
+then uses the effective configuration in this order:
+
+| Settings | Cache sizing behavior |
+|---|---|
+| User budget and explicit headroom | Subtract observed startup usage, headroom, and pending reservations before choosing blocks. Ignore `num_blocks` and `gpu_utilization_factor`. |
+| No user budget; `num_blocks` is set | Use the configured target-equivalent cache allowance. With auxiliary caches, the resolved target block count can be smaller. Ignore `gpu_utilization_factor`. |
+| No user budget or `num_blocks`; `gpu_utilization_factor` is set | Use that fraction of currently free GPU memory, with the existing 10% reserve, then deduct pending reservations. |
+| Runtime profile supplies `num_blocks` | Use that count unless a user budget is set. Other execution settings from the profile still apply. |
+| Runtime profile supplies headroom | Use that headroom only when a user budget is set. |
+| Headroom without a user budget | Ignore headroom and keep the existing sizing behavior. |
+
+For example, `num_blocks: 407` does not necessarily mean 407 target blocks when
+a drafter is enabled: the draft caches share the equivalent byte allowance.
+Use Engine capabilities for the resolved request-length limit.
+
+After device initialization and before loading model initializers/sessions,
+the Model records free GPU memory. Cache sizing subtracts the observed startup
+consumption, including draft-model weights, allocated draft caches, and already
+allocated fixed state, from the allowance and clamps the remainder to current
+free memory. Configured headroom is then subtracted, followed by pending window
+storage, graph buffers, capture block tables, and sampler startup buffers,
+before dividing by the graph-derived cache bytes per block. The explicit headroom
+replaces the generic 10% reserve only in the user-budget path; the legacy path
+retains that reserve. An insufficient budget after deducting configured headroom
+and reservations, or a zero resulting block count, is an initialization error.
+Successful initialization does not certify that the supplied headroom covers
+every later allocation.
+Budgeted key/value payloads use allocator `Reserve` storage, following the scale
+cache ownership pattern, rather than growing the shared arena in larger chunks.
+The default allocation path is unchanged when the budget is omitted.
+
+Headroom covers additional peak usage not already counted in the startup delta
+or pending reservations, including lazy inference workspace, allocator growth,
+and any initialization overhead excluded by the baseline. Do not charge already
+allocated Engine state or known reservations twice. Package authors should profile
+cold initialization and representative mixed workloads at the supported context,
+batch, prefill, speculative, and graph-capture limits, then add a conservative margin.
+A shared value may cover supported GPU families; a run on one GPU alone does not
+establish that it is sufficient elsewhere. Revalidate it when the shipped execution
+configuration or runtime changes.
+
+After successful initialization, use Engine capabilities to read the actual
+maximum request length. This is a prompt/history-plus-generation structural
+limit for exclusive cache use, not current free capacity or a concurrency
+guarantee. Neither a pre-load estimate nor live resizing is provided.
+
+This is an incremental device-wide startup measurement, not allocation
+ownership accounting, an exclusive reservation, or a hard VRAM quota. Other
+GPU activity and reuse of shared or retained allocator storage can affect the
+measurement. Later logits, sampling workspace, and provider allocations are
+covered only to the extent allowed for by the packaged headroom; it is not an
+allocation-enforced peak limit. Reload-aware accounting and physical
+reclamation are outside this initial scope.
+
 ### Prefix caching
 
-Dynamic batching caches prefixes by default for supported layouts.
+Dynamic batching caches prefixes by default for supported non-sliding target layouts.
+Target sliding-window models require explicit `prefix_caching: true`; a sliding-window
+drafter alone does not change the target's default.
 Set `engine.dynamic_batching.prefix_caching` to `false` to disable it. A lookup
 compares both the token contents and the complete parent-block identity; hash
 equality alone is never accepted as a match. The final prompt token always runs
@@ -155,8 +298,10 @@ components remain available. Hybrid targets index only blocks completed during
 prefill; decode and reasoning steps do not publish paged identities without matching
 fixed-state checkpoints.
 
-Hybrid prefix caching does not reduce the configured prefill chunk size. A
-checkpoint is attached only when a successful step's committed endpoint is
+For text-only requests, hybrid prefix caching does not reduce the configured prefill chunk size.
+Media-bearing requests additionally end chunks at cache-block boundaries so they can publish
+matching fixed-state checkpoints; missing features also bound chunks at image boundaries.
+A checkpoint is attached only when a successful step's committed endpoint is
 block-aligned and a checkpoint row is available. Newly completed blocks remain
 private until that checkpoint can be published with the entire new suffix;
 partial chunks and exhausted checkpoint capacity do not index orphan blocks.
@@ -198,8 +343,10 @@ restores the request cursor.
 A windowed DFlash2 drafter without a matching optional draft checkpoint can ingest
 the recomputed target suffix into a fresh ring. Drafting and draft-checkpoint
 capture remain disabled until that ring holds a complete attention window.
-Full-attention drafters still require their entire prefix; their admission behavior
-is unchanged.
+Full-attention DFlash drafters can instead reuse their immutable context through
+the target's physical block IDs. A hit requires a compatible paired checkpoint
+whose lease protects the complete target/drafter ancestry. Query spills remain private,
+and non-proposal turns still ingest context so later greedy turns can reuse it.
 
 Admission charges an adopted retained block against reclaimable capacity only when
 that block is actually in the prefix cache's reclaimable set. Fixed-state and draft
@@ -210,11 +357,23 @@ Unleased retained blocks remain charged so selecting one request cannot let a la
 request plan against capacity that the first request's adoption has protected.
 
 The implementation applies only to newly admitted requests and does not splice
-a prefix into resident continuation turns. It still rejects target
-sliding-window KV rings and auxiliary caches that mirror every target block when
-`prefix_caching` is explicitly set to `true`. Existing configurations that omit
-the setting keep loading with caching disabled for those layouts, and builders
-emit an explicit `false` opt-out. A fixed-size Engine-hosted auxiliary pool
+a prefix into resident continuation turns. For target sliding-window paged models,
+explicit `prefix_caching: true` retains every layer in full-sequence paged storage
+instead of a mutable ring. Both block-table inputs use the same physical block IDs;
+the model's sliding attention mask is unchanged. This costs more KV memory per
+retained token but allows reuse at every complete block, including prefixes older
+than a ring could retain. Omitting the setting or setting it to `false` preserves
+ring storage with prefix caching disabled. Builders emit an explicit `false`
+opt-out for these models.
+
+Full-attention DFlash prefix reuse defaults on for non-sliding targets; explicit
+`false` disables it. Sliding-window targets still require explicit opt-in and a
+nonzero `snapshot_cache` byte budget. Their KV rings and quantization scales are
+snapshotted at paired boundaries and restored into private rings on adoption.
+Zero snapshot counts or an explicit all-zero storage policy disable paired reuse.
+DSpark and unsupported target-state combinations remain rejected when caching
+is explicitly enabled, and default to caching disabled when the setting is omitted.
+A fixed-size Engine-hosted auxiliary pool
 can coexist with target prefix caching. For a windowed DFlash 2 drafter, an
 optional ring checkpoint can be attached to the exact indexed target boundary
 after its fixed-state checkpoint and the complete drafter proposal succeed.
@@ -230,13 +389,15 @@ Snapshot storage uses one Engine-owned policy, not separate limits keyed by
 limits default to zero and disable that tier. Omitting the entire object preserves
 legacy device-resident DFlash snapshots, count-limited and reserved from the
 existing cache budget. An explicit empty object or all-zero budgets disable
-snapshot storage on CPU/CUDA without disabling target prefix caching.
+snapshot storage on CPU/CUDA without disabling legacy target-only prefix caching.
+Full-attention paired DFlash reuse requires enabled snapshot storage.
 `max_snapshots`, when present, is the shared count cap, not a per-component
 allowance. It is unbounded when omitted. Separate Engine instances have
 independent policies; these are not process-wide limits.
 
-**Current integration: DFlash snapshots only.** DFlash ring payloads are the
-only component registered with this policy today. These limits do not cover retained
+**Current integration: drafter and target-window snapshots.** DFlash ring payloads
+and paired target sliding-window KV/scale payloads share this policy.
+These limits do not cover retained
 target KV, hybrid fixed-state checkpoints, active drafter rings, or total process
 memory. Target KV and fixed state remain device-resident under their existing
 budgets. CPU execution supports explicit RAM and disk tiers; explicit VRAM
@@ -267,8 +428,9 @@ reclaimed at the count limit. Target KV and fixed-state reclamation are unchange
 ```
 
 `dflash2_max_snapshots` defaults to one and adds a DFlash-only count ceiling
-across all tiers. Zero disables DFlash snapshots without disabling target prefix
-caching. The DFlash count is also capped by the hybrid fixed-state checkpoint
+across all tiers. Zero disables DFlash snapshots and full-attention paired reuse,
+but preserves legacy target-only prefix caching. The DFlash count is also capped by the
+hybrid fixed-state checkpoint
 capacity (`max_batch_size`). `max_snapshots` is an optional additional count cap
 shared by every producer; zero disables all snapshot publication. Neither count
 increases a tier budget or enables storage when an explicit policy sets all byte
@@ -339,8 +501,7 @@ Adjacent disk ranges share transfer-buffer batches instead of synchronizing per
 ring block, and capture flushes once before publishing the complete snapshot.
 Disk I/O remains synchronous and can increase inference-loop latency; budgets
 are capacity limits, not latency guarantees.
-Treat explicit RAM/disk tiering as a **latency-tolerant opt-in** until the exact
-deployment has been qualified under sustained pressure. Allocation, copies,
+Explicit RAM/disk tiering is a **latency-tolerant opt-in**. Allocation, copies,
 disk I/O, synchronization and source release run on the Engine loop and can
 delay unrelated decoding requests. No bounded pinned-buffer pool is provided.
 An operational disk allocation or demotion failure disables further disk writes
@@ -365,7 +526,7 @@ CUDA add-ons must be built for the same device-interface version as the core
 library. Install matching core/add-on packages together; older add-on binaries
 are rejected rather than loaded with an incompatible C++ layout.
 
-#### Snapshot diagnostics and qualification
+#### Snapshot diagnostics
 
 Enable the existing GenAI logger with `SetLogBool("enabled", true)` to receive
 `engine_snapshot_cache` events. No separate logging option or public metrics
@@ -387,58 +548,7 @@ host elapsed microseconds through transfer synchronization. Capture timing also
 includes admission and any required demotions; these are synchronous operation
 times, not independent disk bandwidth or end-to-end request latency measures.
 
-Qualify the exact core/add-on build on the intended CUDA stack before relying
-on tiered-cache performance. Check output against cache-disabled controls,
-exercise simultaneous adoption leases and all-leased refusal, then release
-owners and verify progress. Include tier demotion, disk failure/retry,
-cancellation, CUDA graph restore, and final-owner spill cleanup. Record
-configured and effective budgets, staged peak payload occupancy, transfer
-latencies, and request latency with logging disabled for timing measurements.
-CPU results and measurements from an earlier storage implementation do not
-qualify CUDA transfers or the revised policy.
-
-`examples/python/engine/prefix-cache-qa.py` retains repeatable `growing-chain`
-and `branching` scenarios for eviction-policy comparisons, and `tier-pressure`
-for new prefill admissions after a peer starts decoding. `history-capacity`
-revisits distinct histories after filling the cache without assuming they all
-remain resident. For example:
-
-```bash
-python examples/python/engine/prefix-cache-qa.py --model-path <configured-model> \
-  --suites growing-chain branching tier-pressure history-capacity --scenario-repeats 5 \
-  --lengths 2561 4097 --chunk-sizes 512 --max-batch-size 16 --num-blocks 256 \
-  --pressure-requests 6 --generated-tokens 64 --reference-repeats 2 \
-  --build-label <source-and-policy-identity> --output <report.json>
-```
-
-Each repetition uses a fresh Engine; every output and failing repetition remains
-in the JSON. Reports include raw request/TTFT/inter-token timings, nearest-rank
-p50/p95/p99, sample counts, aggregate generation throughput, cached tokens and
-speculative counters. Inter-token intervals are host-observed event arrival
-gaps, including Engine stalls and event batching, not individual GPU kernel times.
-Small sample counts do not establish a reliable p99 distribution. No warmup
-repetition is silently excluded.
-
-Compare victim selection on otherwise identical binaries at equal **effective**
-snapshot capacity, with `snapshot_cache` omitted; record reservation diagnostics
-separately from logging-disabled timing runs. Compare tier placement separately
-against that device-resident policy, not only against snapshots disabled.
-Under a fixed total KV byte budget, report effective target blocks and retained
-histories alongside throughput and tail latency. These scripts do not by
-themselves establish equal capacities or infer a numerical root cause from
-cache-disabled failures; run base and head on the same prompts and CUDA stack.
-Concurrent exact-output qualification remains tracked separately in #2698.
-
-CUDA graph qualification uses the parameterized
-`SnapshotTiers/Dflash2GraphRestoreTest.*` cases for explicit VRAM, RAM, disk and
-mixed placement. The mixed case creates three boundaries and revisits the older
-RAM/disk snapshots after demotion. Set `D_FLASH2_GRAPH_TEST_MODEL` to a
-graph-enabled Qwen DFlash2 package (256-token blocks, 512-token prefill), and
-`D_FLASH2_GRAPH_TEST_REQUIRED=1` to fail rather than skip if the model is missing.
-The Linux and Windows CUDA build workflows accept the `dflash2_graph_model`
-manual-dispatch input for this qualification. The package must already be
-provisioned on the runner; ordinary CI without it still skips these real-model
-cases and must not be reported as real CUDA graph qualification.
+See [prefix-cache validation](prefix-cache-validation.md#snapshot-tier-validation) for snapshot-tier testing and benchmark instructions.
 
 The generic configuration and shared Engine ownership establish the policy for
 future snapshot-producing components without creating component-specific controls.
@@ -953,6 +1063,12 @@ combined budget: the target pool is scaled down so target plus head together cos
 configured block count would have cost without a head. A `num_blocks` too small to leave at least
 one block for each pool is rejected at Engine construction.
 
+**Head-local contracts.** The projected head clears target-only selected-logits inputs
+and compact replay capacity. Its disabled fixed-indexer payload capacity is resolved from
+the head's actual session outputs, not the target manifest. Resolution still validates
+the full state, dtype, buffer, and capture-control bindings, and malformed metadata does
+not publish a partial configuration. Enabled target replay contracts remain unchanged.
+
 **Failure isolation.** The target decode is mandatory; MTP drafting is optional acceleration. A
 recoverable head failure (cache pressure, shape mismatch, binding or session error) releases only
 MTP state, and the target step still commits — without drafts for that step — and increments
@@ -1148,12 +1264,14 @@ cumulative_sequence_lengths  boundaries of each request in the flat token array
 past_sequence_lengths        committed KV length and write position for each request
 ```
 
-When the graph declares `position_ids`, it also builds one absolute int64 position per packed
-token. Request row `i` starts at its committed `past_sequence_lengths[i]`, so a token at local
-offset `j` receives position `past_sequence_lengths[i] + j`. Models may consume either `[num_tokens]`
-or Qwen MRoPE `[3, num_tokens]` geometry; the latter repeats each text position across all three
-MRoPE axes for the text-only decoder path. Multimodal per-axis coordinates are outside the Engine
-contract. The StepPlan row, token count, and packed offset are validated before this optional
+When the graph declares `position_ids`, it also builds int64 positions for each packed
+token. For text-only history, a token at local offset `j` receives position
+`past_sequence_lengths[i] + j`. Models may consume either `[num_tokens]` or multi-axis rotary
+`[3, num_tokens]` geometry; the latter repeats each text position across all three axes
+for text-only history. The packed vision path instead derives per-axis coordinates from
+retained image grids, including the resulting offset for subsequent text and generated
+tokens. Cache offsets and token budgets still count expanded decoder rows, not MRoPE extents.
+The StepPlan row, token count, and packed offset are validated before this optional
 tensor is copied to the model-input device.
 This representation allows one model invocation to mix requests with different sequence lengths and different amounts of pending work. A step can contain a long prefill for one request and single-token decoding for other requests without padding every request to the same query length.
 
@@ -1167,9 +1285,8 @@ The first two values are upper bounds. The third is a lower bound on the longest
 
 Pure-decode steps and mixed prefill/decode steps may select different numerically valid CUDA
 backends. Floating-point reassociation can therefore flip a near-tied greedy token when batch
-composition changes even though request state and continuation are correct. Qualification should
-use continuation/replay invariants, tolerant logits or top-k comparisons, and task-level quality;
-bitwise token equality across batch compositions is available only when every selected backend is
+composition changes even though request state and continuation are correct.
+Bitwise token equality across batch compositions is available only when every selected backend is
 batch-invariant.
 
 After logits processing, greedy selection must return a token with a maximum score in the current
@@ -1473,14 +1590,11 @@ linear in how deep into the turn it already is. This follows from the required p
 speculative draft verification can observe up to `kMaxGeneratedTokensPerStep` tokens for one
 request in a single step rather than the ordinary path's one, but this does not change the bound
 above: it is already stated in terms of the replayed turn depth (the checkpoint the step began at),
-not the number of tokens observed within the failing step itself. This repository does not include
-a replay benchmark or publish a measured per-token constant. A Request many thousands of tokens
+not the number of tokens observed within the failing step itself. A Request many thousands of tokens
 into a long turn pays a proportionally larger replay on every retryable abort that touches it, and
 a batch with several such requests pays that cost once per request, every time. No batching or
-amortization across requests exists for this replay today. Rollout qualification for stop strings
-at scale should measure this cost with representative tokenizers and turn depths, and monitor
-observed abort frequency alongside typical current-turn depth rather than assuming replay cost is
-negligible.
+amortization across requests exists for this replay today. Recovery runs synchronously on the
+Engine owner thread, so repeated aborts of deep turns can delay unrelated requests.
 
 Stop strings require an Engine configured for dynamic batching. Static batching completes generation
 through `ScheduledRequests::GenerateNextTokens`, a non-transactional path that cannot stage, roll
@@ -1591,14 +1705,10 @@ position belongs to that result. The counters are advanced while verification re
 proposal because `token_appended` and `finish_reason` alone cannot distinguish budget exhaustion
 from a confirmed final draft or a rejected proposal.
 
-**CUDA batched-commit qualification gap.** The per-stage loop's `can_batch_commits` branch (used
+**Token commit paths.** The per-stage loop's `can_batch_commits` branch (used
 when every active request's `Search` supports device-side batched commit) and the non-batched
 fallback use different token-commit mechanisms, then call the same stage-finalization code for
-counters, checkpoints, promotion, stop truncation, and result publication. The CPU test doubles
-this document's tests run against cannot produce a `Search` that supports batched commit, so no
-automated test in this repository actually exercises the device-side commit mechanism with decoded
-stop strings. Treat that branch as requiring real CUDA qualification before relying on it in
-production; shared finalization does not prove that the preceding device commit has been tested.
+counters, checkpoints, promotion, stop truncation, and result publication.
 
 ## Rollback and failure handling
 
@@ -1617,8 +1727,7 @@ Step 1 restores every request in the failing batch, not just one; for a stop-ena
 staged an observed token this step, restoring its search state also replays its stop-string
 controller (see "Decoded stop strings" above), so a batch containing several stop-enabled requests
 deep into their turns pays that per-request replay cost once per request on every retryable abort --
-see that section's "Recovery cost bound" for the resulting complexity and rollout-qualification
-guidance.
+see that section's "Recovery cost bound" for the resulting complexity and owner-thread latency.
 
 After a successful rollback, committed request state and committed cache state match the state
 before the step began. `Run()` translates `RetryableBatchAbort` into a `Retryable` event and
@@ -1802,7 +1911,13 @@ The resulting per-block cost feeds `ComputePagedBlockCapacityFromBytes()`, which
 
 Scale caches follow their layer's mapping. A windowed layer's scale tensor is allocated with `num_window_blocks` leading entries and a full-attention layer's with `num_blocks`, matching that layer's key and value tensors, and each is indexed by the block table that layer already uses — the windowed block table for ring layers, the primary block table for the rest.
 
-The two budgets stay separate in the same way. `PagedKeyValueCacheBytesPerBlock()` skips windowed layers entirely, and the windowed reservation is computed as `num_window_blocks * BytesPerBlock(layer)` per windowed layer, which includes that layer's scale bytes. Windowed storage is taken off the top before the full-attention block count is derived, so a quantized windowed layer shrinks the ring's budget rather than the full-attention pool's per-block cost.
+In ring mode, the two budgets stay separate in the same way. `PagedKeyValueCacheBytesPerBlock()` skips ring-backed windowed layers, and the windowed reservation is computed as `num_window_blocks * BytesPerBlock(layer)` per windowed layer, which includes that layer's scale bytes. Windowed storage is taken off the top before the full-attention block count is derived, so a quantized windowed layer shrinks the ring's budget rather than the full-attention pool's per-block cost.
+
+With explicit `prefix_caching: true`, there is no separate ring allocation:
+windowed payloads and scales use full paged storage and are included in
+`PagedKeyValueCacheBytesPerBlock()`. Automatic memory sizing therefore yields
+fewer blocks for the same byte budget. An explicit `num_blocks` still specifies
+the number of target blocks, so keeping that count increases allocated bytes.
 
 ## Sliding-window paged layers
 
@@ -1813,6 +1928,8 @@ cache through the full context. This path is enabled only when all of the follow
 - `model.decoder.inputs.block_table_windowed` is configured and is an input of the exported model.
 - `search.chunk_size` is configured to a value greater than zero.
 - At least one decoder layer keeps the full sequence.
+- `engine.dynamic_batching.prefix_caching` is omitted or `false`. Explicit `true`
+  uses full paged storage for all layers to make retained prefix blocks immutable.
 
 Models without the windowed block-table input continue to use the normal full-sequence paged cache
 for every layer. The layer indices must be within the decoder layer range and the window size must be
@@ -1855,7 +1972,7 @@ two different fixed batch extents on input and output,
 dynamic or mismatched non-batch axes, and dtype mismatches. Every dtype and
 per-request row size is derived from that validated geometry, and state is
 allocated with the model state-device allocator. Devices are admitted only when
-they qualify the allocation, fill, ranged-copy, tensor-binding, and synchronization
+they provide the allocation, fill, ranged-copy, tensor-binding, and synchronization
 semantics needed to publish state transactionally. CPU, CUDA, and WebGPU satisfy
 that contract. CPU and CUDA bind offset tensor views directly; WebGPU uses staging
 bindings. Compact partial-acceptance replay is device-native on CUDA. WebGPU's
@@ -2115,6 +2232,12 @@ Because these buffers are allocated after the cache has chosen its block count, 
 their bytes from the automatic free-memory budget before the paged cache is sized. An explicit
 `engine.dynamic_batching.num_blocks` is left alone: pinning the pool means owning that budget.
 
+Before allocation or byte reservation, the shared graph-buffer planner rejects zero or
+overflowing packed batch-row counts before applying the scheduled-token cap, and rejects
+position-plane products exceeding `int64_t` tensor dimensions after applying the cap.
+These checks protect both sizing paths and do not change graph capture behavior for valid
+configurations.
+
 ### Buffers and lifetime
 
 Graph buffers are allocated once at configured limits and reshaped as static views, so their device
@@ -2161,15 +2284,8 @@ this at runtime: bad or missing drafts, reduced target accuracy, or a hang can r
 No graphs are discarded on cached admission.
 On ORT builds without per-graph release, graph captures retired by buffer growth still live
 until their session is destroyed.
-The opt-in `Dflash2GraphRestoreTest.ExtendedCachedPrefixReplaysWithoutStaleGraphOrLostDrafts`
-exercises the real Engine with CUDA graph capture: set `D_FLASH2_GRAPH_TEST_MODEL` to a
-graph-enabled Qwen package with 256-token blocks and 512-token prefill, then run
-`engine_unit_tests` with `--ep_dir` pointing at a CUDA plugin with session-scoped device arenas
-and the test's `--gtest_filter`. The test enables prefix caching with a 512-token prefill chunk
-through a configuration overlay. With the reference tokenizer, it checks the 534-to-1146-token
-extension, two longer cached replays, draft acceptance, and output parity; a tokenizer whose
-prompt lengths fall outside the required cache-boundary ranges skips the test. Ordinary CPU CI
-skips this model-dependent test.
+See [prefix-cache validation](prefix-cache-validation.md#snapshot-tier-validation)
+for real-model graph-restore regression instructions.
 
 If this optional post-commit drafter run fails, the Engine discards any partial proposal
 and still publishes the already committed target events.
@@ -2190,10 +2306,6 @@ in how many drafts the target accepts.
 | `greedy_path` | The same greedy lattice path a greedy turn drafts. | Sample the target row and accept while it matches the draft. |
 | `independent` | Each slot samples independently from its own sparse top-k distribution. | $\min(1, p(x) / q(x))$, residual on rejection. |
 | `none` | Sampled turns do not draft. | - |
-
-On Qwen3.8-27B with temperature 1.0, top-k 20 and top-p 0.95 (MMLU-Pro, 800 prompts, batch 1),
-`lattice` averaged 5.01 tokens per target step against 4.78 for `greedy_path` and 4.66 for
-`independent`, and decoded 3.1x faster than `none`.
 
 With `none`, a request joins on its position-zero step only when the current turn is greedy; with
 any other mode, a sampled turn also joins, provided its top-k is positive (draft validation rejects
@@ -2243,7 +2355,7 @@ It can ingest newly executed target tokens into a fresh windowed ring and resume
 drafting only after those tokens fill the required context window; a short
 request can remain target-only throughout. The skipped prefix is not rebuilt.
 A full-attention block
-drafter (DSpark) instead mirrors the target pool: its bytes per target block and its fixed
+drafter (DFlash 2 or DSpark) instead mirrors the target pool: its bytes per target block and its fixed
 query-spill bytes are charged against the same budget before target capacity is selected, using the
 cache element type reported by the graph. That trade is explicit -- a DSpark drafter with the same
 layer geometry as the target roughly halves the target's paged-cache capacity for the same GPU
@@ -2320,6 +2432,135 @@ releases the retained state on its owner thread and the closed Request becomes a
 tombstone.
 
 Changes to shared types such as `Request`, `ScheduledRequests`, `ModelExecutor`, or `SimpleDecoder` should be checked against both paths. This document should be updated only where behavior is shared or where the dynamic path changes.
+
+### Enabling prefix caching for another native backend
+
+Native backends share state-description-driven capture/restore, snapshot storage, and
+checkpoint publication, not an execution layout.
+Qwen and Bolt use the following internal integration contract:
+
+1. Configure snapshot storage and memory limits before clearing or normalizing the public
+   `engine.dynamic_batching` section. Keep model-specific capacity and chunk mapping separate.
+   Pass the full model configuration to `CreateNativePrefixSnapshotCache` and the batching settings to
+   `NativeDeviceMemoryBudget::Configure`. Configure the budget before loading weights/sessions;
+   the base Model captures its before-load free-memory baseline. Refresh after native warmup and
+   before checkpoint admission, including when prefix caching is disabled.
+2. Define safe capture boundaries and the complete resumable state. Include token identity,
+   pending predictions, positions, recurrent state, and any speculative-context features, not
+   just KV tensors. Register `StateCheckpointDescription` bindings alongside the existing state
+   allocations: whole buffers, sequence prefixes (including compressed rows), selected committed
+   rows, owned tensor maps, and typed host values. Bind live address/extent getters so restoration
+   does not depend on the source allocation surviving. The shared implementation plans packed
+   ranges, validates destination compatibility before copying, and performs tier-independent transfers.
+3. Use `PrefixCheckpointIndex<Entry>` with entries exposing `Tokens()` and `IsResident()`.
+   `Find` returns a borrowed match without creating a lease or refreshing recency. Acquire a
+   strong checkpoint reference before restoring; touch storage only after successful adoption.
+   Keep identity model-local and preserve the backend's owner scope: Qwen indexes belong to an
+   Engine session, while Bolt uses `StateCheckpointCache` at Model scope, shared with Generators.
+4. Publish through `TryPublish`: prepare token identity before capture, return an optional entry,
+   and use a non-throwing move for final publication. The shared helper reserves index capacity,
+   handles optional allocation/spill failures, and prunes/counts stale entries even after refusal.
+   `StateCheckpointDescription` discards partially written storage before a transfer exception
+   escapes; the caller preserves the backend's synchronization and handoff requirements. Device/restore
+   failures must still fail execution; optional caching must not corrupt live state.
+5. Restore the backend's full state and perform its required handoff. Separate dense prefill
+   restores dynamically sized dense tensors before rebuilding packed decode storage; unified
+   prefill restores its already-active packed buffers. Do not retain idle packed buffers as a
+   substitute for dense state, and do not infer a new model's layout from tensor names alone.
+
+The shared index/policy and `state-checkpoint-tests.cpp` suites cover identity, lease/recency,
+tier/count settings, layouts, typed host state, owned-map recreation, and publication failure cleanup.
+A new backend should add focused tests for its boundary rules,
+state geometry and restore/handoff, plus native inference parity and cached-token accounting.
+The tiny Qwen CUDA fixture exercises real dense ONNX prefill, RAM/disk checkpoint restoration,
+compression-boundary handoff and resumed decode through the public native device interface of a
+folded package. The fixture independently validates packed target/head state during decode.
+Large-model Bolt/Qwen probes remain an additional validation layer.
+
+These are internal helpers, not a new public configuration or automatic support for arbitrary
+models. Paged execution retains its separate block identity and scheduling contracts.
+
+### Native Bolt prefix caching
+
+The `nemotron_bolt` CUDA backend supports the single-slot Engine as well as the classic Generator.
+It selects greedy tokens internally; sampling, penalties, guidance, per-turn seeds, external prefill
+chunking, and multi-slot batching remain unsupported. The Engine applies its normal EOS, stop-string,
+and per-turn token limits. A new turn replays the Request's authoritative history, never buffered
+speculative tokens from the previous turn. As with other fixed-slot backends, displaced Requests
+cannot continue until their history is explicitly replayed in a new Request.
+
+Prefix reuse defaults on when single-slot native memory/snapshot policy is configured, and is
+shared by Generators and Engines using the same Model:
+
+```json
+{
+  "engine": {
+    "dynamic_batching": {
+      "max_batch_size": 1,
+      "max_snapshots": 2,
+      "snapshot_cache": {
+        "ram_bytes": 2147483648
+      }
+    }
+  }
+}
+```
+
+For Bolt this configuration selects native memory/snapshot policy, not paged execution. `num_blocks`
+is unsupported because the exported target has fixed cache shapes. Fixed-R8 targets consume
+eight-token blocks. Dynamic-prefill packages use `search.chunk_size` (4,096 by default) for
+large eager target passes and captured R8 for short tails and speculative verification;
+one Engine prefill step still processes the complete prompt synchronously.
+Both native Bolt and Qwen accept `device_memory_budget_bytes`, configured before model loading,
+with an explicit `device_memory_headroom_bytes` allowance (zero is allowed). Fixed model weights,
+native state, and warmed graph allocations are charged first; remaining bytes cap retained VRAM
+snapshots, including the default device-resident policy. A fixed layout that cannot fit fails rather
+than silently shrinking the graph's caches. Checks run after native state warmup and before snapshot
+publication. Fixed-state validation also runs when prefix caching is disabled; Bolt warms that state
+lazily on its first execution.
+
+Without a byte budget, `gpu_utilization_factor` limits snapshot VRAM to that fraction of remaining
+free memory, with the same 0.9 fragmentation allowance as paged caching. A standalone
+`device_memory_headroom_bytes` is reserved before applying that fraction. An explicit byte budget
+takes precedence over the utilization factor. These are sizing/admission controls, not a hard
+allocator quota; profile headroom for lazy execution allocations and avoid concurrent external
+allocations while measuring the budget.
+
+The effective VRAM snapshot limit is the smaller of this allowance and an explicit
+`snapshot_cache.vram_bytes`. RAM/disk limits remain independent. A reduced allowance demotes or
+evicts unleased snapshots; protected checkpoints cannot be invalidated to satisfy a budget.
+For example, add `"device_memory_budget_bytes": 68719476736` and
+`"device_memory_headroom_bytes": 2147483648` inside `dynamic_batching` for a 64-GiB total allowance
+with 2 GiB reserved headroom; choose values that fit the actual model and native state.
+Snapshot storage uses the existing `snapshot_cache` VRAM/RAM/disk byte budgets and count limit.
+Without an explicit storage policy, at most one device-resident checkpoint is retained.
+`prefix_caching: false`, `max_snapshots: 0`, or explicitly zero storage budgets disable reuse.
+A windowed DFlash2 drafter is required.
+
+Only the last complete eight-token prompt boundary is published. A hit restores both dense KV heads,
+the committed recurrent row, the pending target prediction, and the trailing committed auxiliary
+features needed to rebuild the drafter. Prefill passes split at the checkpoint boundary regardless
+of chunk size; dynamic passes select recurrent slot 7 and gather only the needed auxiliary rows.
+An unaligned tail is recomputed through R8. Changing chunk size can change prefill floating-point
+arithmetic; qualify the actual package/runtime rather than assuming bitwise parity with fixed-R8.
+The longest exact token-prefix match is used; divergent suffixes are
+prefilled normally. Snapshots survive Request close and Generator reset/destruction, but not Model
+destruction. Snapshot allocation or spill-publication failures refuse caching without failing
+generation; restoration and device errors still fail the operation.
+The eight-token alignment is an execution boundary, not a capture frequency: at most one checkpoint
+is captured per prefill, and an already-resident exact checkpoint is not republished.
+
+Engine turn usage reports only cached tokens belonging to the current input, not replayed history
+from earlier turns. `prefix_cache_stats` reports successful Engine adoptions. The classic Generator
+benefits from reuse but does not expose Engine turn-usage accounting.
+
+### Static backends that select their own tokens
+
+A static backend may select and verify tokens internally rather than return logits. It declares planned rows through `ScheduledRequests::BeginBackendStep`, stages owned `BackendRowResult` records, and receives `TokenCommitAck` after the Engine applies EOS, stop strings and turn/session limits. Preparation-only rows produce no token events.
+
+Such a backend owns its fixed-state, replay and device-lifetime contracts; it does not inherit dynamic paging or transactional rollback. Capabilities determine supported policies and request limits. Known device failures must be reported before a slot is reset or reused, and an unsafe failure poisons the shared execution context.
+
+See the [backend-specific documentation](../src/python/py/models/docs/qwen3_8.md#static-backend-that-selects-its-own-tokens) for concrete graph, slot and deployment requirements.
 
 ## Experimental low-level public API shape
 

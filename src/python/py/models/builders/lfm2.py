@@ -47,11 +47,11 @@ class LFM2Model(Model):
             raise ValueError(
                 f"Unsupported layer types {unsupported}: expected 'conv', 'full_attention' or 'sliding_attention'."
             )
-        if self.use_paged_attention and "conv" in self.layer_types:
-            # TODO: packed paged inputs need a varlen conv (VarlenCausalConvWithState, as in Qwen3.5); the
-            # batched CausalConvWithState path would mix the sequences of a packed batch and has no attention
-            # mask to find each row's last real token with.
-            raise NotImplementedError("use_paged_attention=true does not support models with conv layers yet.")
+        if self.use_paged_attention and "conv" in self.layer_types and self.ep != "cuda":
+            # TODO: allow WebGPU, which also has VarlenCausalConvWithState, once paged conv layers have run there.
+            raise NotImplementedError(
+                f"use_paged_attention=true with conv layers is supported on CUDA only for now, not {self.ep}."
+            )
         self.attention_attrs["q_norm"] = True
         self.attention_attrs["k_norm"] = True
         super().make_attention_init(config)
@@ -74,37 +74,47 @@ class LFM2Model(Model):
 
     def make_short_conv(self, layer_id, conv_module, root_input):
         basename = f"/model/layers.{layer_id}/conv"
+        # Paged inputs are packed as [num_tokens, channels], the layout VarlenCausalConvWithState takes as is.
+        packed = self.use_paged_attention
+        channels_shape = (
+            ["num_tokens", self.hidden_size] if packed else ["batch_size", self.hidden_size, "sequence_length"]
+        )
 
         # 1. Input projection: project input to 3 * hidden_size
         in_proj_name = f"{basename}/in_proj/MatMul"
         in_proj_name = self.make_matmul(conv_module.in_proj, in_proj_name, root_input)
+        split_input = f"{in_proj_name}/output_0"
 
-        # Transpose from (B, S, 3*H) to (B, 3*H, S)
-        transpose_1_name = f"{basename}/Transpose_1"
-        self.make_transpose(
-            transpose_1_name, f"{in_proj_name}/output_0", self.io_dtype,
-            shape=["batch_size", 3 * self.hidden_size, "sequence_length"], perm=[0, 2, 1],
-        )
+        if not packed:
+            # Transpose from (B, S, 3*H) to (B, 3*H, S)
+            transpose_1_name = f"{basename}/Transpose_1"
+            self.make_transpose(
+                transpose_1_name,
+                split_input,
+                self.io_dtype,
+                shape=["batch_size", 3 * self.hidden_size, "sequence_length"],
+                perm=[0, 2, 1],
+            )
+            split_input = f"{transpose_1_name}/output_0"
 
-        # Split into 3 equal parts along dim 1: b, c, x
+        # Split into 3 equal parts along the channel axis: b, c, x
         split_tensor_name = f"/model/constants/INT64/{[self.hidden_size, self.hidden_size, self.hidden_size]}"
         split_name = f"{basename}/Split"
         b_out = f"{split_name}/output_0"
         c_out = f"{split_name}/output_1"
         x_out = f"{split_name}/output_2"
-        split_shape = ["batch_size", self.hidden_size, "sequence_length"]
         self.make_split(
             split_name,
-            inputs=[f"{transpose_1_name}/output_0", split_tensor_name],
+            inputs=[split_input, split_tensor_name],
             outputs=[b_out, c_out, x_out],
             dtypes=[self.io_dtype] * 3,
-            shapes=[split_shape] * 3,
-            axis=1,
+            shapes=[channels_shape] * 3,
+            axis=-1 if packed else 1,
         )
 
         # Element-wise multiply: bx = b * x
         mul_1_name = f"{basename}/Mul_1"
-        self.make_mul(mul_1_name, [b_out, x_out], self.io_dtype, shape=["batch_size", self.hidden_size, "sequence_length"])
+        self.make_mul(mul_1_name, [b_out, x_out], self.io_dtype, shape=channels_shape)
 
         # 2. Stateful depthwise convolution
         conv_weight_name = f"model.layers.{layer_id}.conv.conv.weight"
@@ -116,48 +126,65 @@ class LFM2Model(Model):
             self.make_initializer(conv_module.conv.bias, conv_bias_name, to=self.io_dtype)
 
         past_conv_state = self.input_names["past.conv"][layer_id]
-        conv_op_name = f"{basename}/CausalConvWithState"
-        # present_state is a required output of CausalConvWithState, so it cannot be left out; it goes to an
-        # unused value. The gather below writes each row's state at its last real token instead, so a padded
-        # batch keeps the right state.
-        self.make_causal_conv_with_state(
-            conv_op_name,
-            root_input=f"{mul_1_name}/output_0",
-            weight=conv_weight_name,
-            bias=conv_bias_name,
-            past_conv_state=past_conv_state,
-            present_conv_state=f"{conv_op_name}/output_1",
-            activation="none",
-            channels=self.hidden_size,
-        )
-        self.make_causal_conv_state_at_last_real_token(
-            f"{basename}/present_conv_state",
-            root_input=root_input,
-            past_conv_state=past_conv_state,
-            conv_input=f"{mul_1_name}/output_0",
-            present_conv_state=self.output_names["present.conv"][layer_id],
-            channels=self.hidden_size,
-            state_size=self.conv_L_cache - 1,
-        )
+        if packed:
+            # cumulative_sequence_lengths gives each sequence its own past and present conv state.
+            conv_op_name = f"{basename}/VarlenCausalConvWithState"
+            self.make_varlen_causal_conv_with_state(
+                conv_op_name,
+                root_input=f"{mul_1_name}/output_0",
+                weight=conv_weight_name,
+                bias=conv_bias_name,
+                cumulative_sequence_length=self.input_names["cumulative_sequence_lengths"],
+                past_conv_state=past_conv_state,
+                present_conv_state=self.output_names["present.conv"][layer_id],
+                activation="none",
+                output_shape=channels_shape,
+                present_conv_shape=self.output_shapes["present.conv"],
+            )
+        else:
+            conv_op_name = f"{basename}/CausalConvWithState"
+            # present_state is a required output of CausalConvWithState, so it cannot be left out; it goes to an
+            # unused value. The gather below writes each row's state at its last real token instead, so a padded
+            # batch keeps the right state.
+            self.make_causal_conv_with_state(
+                conv_op_name,
+                root_input=f"{mul_1_name}/output_0",
+                weight=conv_weight_name,
+                bias=conv_bias_name,
+                past_conv_state=past_conv_state,
+                present_conv_state=f"{conv_op_name}/output_1",
+                activation="none",
+                channels=self.hidden_size,
+            )
+            self.make_causal_conv_state_at_last_real_token(
+                f"{basename}/present_conv_state",
+                root_input=root_input,
+                past_conv_state=past_conv_state,
+                conv_input=f"{mul_1_name}/output_0",
+                present_conv_state=self.output_names["present.conv"][layer_id],
+                channels=self.hidden_size,
+                state_size=self.conv_L_cache - 1,
+            )
 
         # Element-wise multiply: result = c * conv_out
         mul_2_name = f"{basename}/Mul_2"
-        self.make_mul(
-            mul_2_name,
-            [c_out, f"{conv_op_name}/output_0"],
-            self.io_dtype,
-            shape=["batch_size", self.hidden_size, "sequence_length"],
-        )
+        self.make_mul(mul_2_name, [c_out, f"{conv_op_name}/output_0"], self.io_dtype, shape=channels_shape)
+        out_proj_input = f"{mul_2_name}/output_0"
 
         # 3. Output processing: transpose back and project
-        transpose_2_name = f"{basename}/Transpose_2"
-        self.make_transpose(
-            transpose_2_name, f"{mul_2_name}/output_0", self.io_dtype,
-            shape=["batch_size", "sequence_length", self.hidden_size], perm=[0, 2, 1],
-        )
+        if not packed:
+            transpose_2_name = f"{basename}/Transpose_2"
+            self.make_transpose(
+                transpose_2_name,
+                out_proj_input,
+                self.io_dtype,
+                shape=["batch_size", "sequence_length", self.hidden_size],
+                perm=[0, 2, 1],
+            )
+            out_proj_input = f"{transpose_2_name}/output_0"
 
         out_proj_name = f"{basename}/out_proj/MatMul"
-        out_proj_name = self.make_matmul(conv_module.out_proj, out_proj_name, f"{transpose_2_name}/output_0")
+        out_proj_name = self.make_matmul(conv_module.out_proj, out_proj_name, out_proj_input)
         return f"{out_proj_name}/output_0"
 
     def make_attention(self, layer_id, attention, root_input, **kwargs):
@@ -209,8 +236,9 @@ class LFM2Model(Model):
 
     def make_post_norm(self, layer_id, norm, location):
         # LFM3's sandwich norm: a plain RMSNorm on the block output before it joins the residual
-        # stream, so it becomes the skip input of the next SkipLayerNorm. LFM2 layers have none.
-        if norm is None:
+        # stream, so it becomes the skip input of the next SkipLayerNorm. LFM2 layers have none, and transformers'
+        # LFM3 has an Identity without use_sandwich_norm.
+        if norm is None or isinstance(norm, torch.nn.Identity):
             return
         root_input = self.layernorm_attrs["root_input"]
         self.layernorm_attrs["root_input"] = self.layernorm_attrs["skip_input"]
@@ -239,15 +267,18 @@ class LFM2Model(Model):
 
 
 class LFM3Model(LFM2Model):
-    """LFM3 decoder (LFM3-1.7B, and the decoder of LFM3-VL, LFM3-Audio and LFM3-Omni).
+    """LFM3 decoder (LFM3-1.7B, d1-2B, and the decoder of LFM3-VL, LFM3-Audio and LFM3-Omni).
 
     The LFM2 conv/attention stack with:
     - a third layer type, "sliding_attention", using GQA's local window;
     - RoPE per attention layer type (nested `rope_parameters`). The full-attention layers rotate only
       a prefix of the frequencies of the full head dim and leave a zero-frequency tail, like Gemma4's
       proportional RoPE, so the tail is baked into a full-width cos/sin cache;
-    - a sigmoid output gate per head (`gate_proj`) applied before `o_proj`;
+    - a sigmoid output gate per head (`g_proj` in transformers, `gate_proj` in the checkpoints' code) applied
+      before `o_proj`;
     - sandwich norms (`post_operator_norm`, `post_ffn_norm`), see `LFM2Model.make_post_norm`.
+
+    d1-2B's full-attention layers read the whole prompt both ways; its other layers stay causal.
     """
 
     def make_rope_init(self, config):
@@ -273,6 +304,8 @@ class LFM3Model(LFM2Model):
                 raise NotImplementedError(f"LFM3 {layer_type} RoPE {params} is not supported.")
 
     def make_attention_init(self, config):
+        if self.architecture == "D1Model":
+            self.check_d1_export(config)
         super().make_attention_init(config)
         # Only these ops implement the sliding window and the KV cache; the packed Attention and
         # MultiHeadAttention fallbacks (e.g. CUDA or DML with fp32, CPU with fp16) would build a different model.
@@ -285,13 +318,27 @@ class LFM3Model(LFM2Model):
         if self.ep == "dml" and "sliding_attention" in self.layer_types:
             raise NotImplementedError("LFM3's sliding_attention layers need a local window, which DML does not apply.")
 
-    # VL, Audio and Omni checkpoints nest the decoder under model.language_model, and their remote code
+    def check_d1_export(self, config):
+        if config.model_type != "lfm3_vl":
+            raise NotImplementedError(f"D1Model is supported for d1-2B (lfm3_vl), not {config.model_type}.")
+        # Under "set" a lone question reads its whole prompt both ways, which is what causal=0 does.
+        if config.d1_attention != "set":
+            raise NotImplementedError(f"D1Model with d1_attention={config.d1_attention} is not supported.")
+        if self.ep not in {"cpu", "cuda"}:
+            raise NotImplementedError(
+                f"d1-2B needs GroupQueryAttention with causal=0, which ONNX Runtime has on CPU and CUDA, not {self.ep}."
+            )
+        if self.use_paged_attention:
+            raise NotImplementedError("d1-2B needs causal=0, which PagedAttention does not have.")
+
+    # VL, Audio, Omni and d1 checkpoints nest the decoder under model.language_model, and their remote code
     # registers the first auto class rather than AutoModelForCausalLM. With the embedding layer excluded the
     # decoder is a stage of the second, a pipeline the runtime does not have yet.
     MULTIMODAL: ClassVar[dict[str, tuple[str, str]]] = {
         "Lfm3VlForConditionalGeneration": ("AutoModelForImageTextToText", "lfm3_vl"),
         "Lfm3AudioForConditionalGeneration": ("AutoModelForMultimodalLM", "lfm3_audio"),
         "Lfm3OmniForConditionalGeneration": ("AutoModelForMultimodalLM", "lfm3_omni"),
+        "D1Model": ("AutoModel", "lfm3_vl"),
     }
 
     def __init__(self, config, io_dtype, onnx_dtype, ep, cache_dir, extra_options):
@@ -302,7 +349,20 @@ class LFM3Model(LFM2Model):
             for name in ("audio_start_token_id", "mixed_start_token_id", "text_end_token_id")
             if getattr(config, name, None) is not None
         ]
+        # Window-sized KV caches run on text exports for CPU and CUDA. ConvKeyValueCache refuses them under graph
+        # capture, which reruns the step it captures and so evicts from the window more than once. Decided here because
+        # Model.__init__ calls make_context_length_init before it sets self.ep.
+        # TODO: turn them on for TRT-RTX once a windowed export runs there; for WebGPU once its GroupQueryAttention
+        # takes sliding_window_cache=1, which also needs webgpu in Model.uses_windowed_kv_cache; for paged exports once
+        # the Engine's window ring has run with conv state; for exclude_embeds once the pipelines that read it exist.
+        self.keep_max_length_kv_caches = ep not in {"cpu", "cuda"} or any(
+            extra_options.get(option, False)
+            for option in ("use_paged_attention", "enable_cuda_graph", "exclude_embeds")
+        )
         super().__init__(config, io_dtype, onnx_dtype, ep, cache_dir, extra_options)
+        # An export cut by num_hidden_layers before its first sliding layer has nothing to window.
+        if "sliding_attention" not in self.layer_types:
+            self.context_length_attrs["window_kv_cache"] = False
         dtype = ir.DataType.FLOAT if self.rope_attrs["cast"]["use_fp32"] else self.io_dtype
         self.rope_cache_names = {}
         for layer_type in self.lfm3_rope_parameters:
@@ -329,11 +389,13 @@ class LFM3Model(LFM2Model):
 
     def make_context_length_init(self, config):
         super().make_context_length_init(config)
-        # TODO: sliding layers keep max_length KV caches until the runtime's hybrid conv/KV cache
-        # (ConvKeyValueCache) has window-sized buffers.
-        if self.extra_options.get("windowed_kv_cache", False):
-            print("Warning: LFM3 ignores windowed_kv_cache=true; its sliding layers keep max_length KV caches.")
-        self.context_length_attrs["window_kv_cache"] = False
+        if self.keep_max_length_kv_caches:
+            if self.extra_options.get("windowed_kv_cache", False):
+                print(
+                    "Warning: LFM3 ignores windowed_kv_cache=true here: only text exports for CPU and CUDA, without "
+                    "paged attention or graph capture, have window-sized KV caches."
+                )
+            self.context_length_attrs["window_kv_cache"] = False
 
     def make_intermediate_size_init(self, config):
         # Lfm3Config has no block_auto_adjust_ff_dim: the MLP uses intermediate_size as is.
@@ -356,12 +418,22 @@ class LFM3Model(LFM2Model):
     def make_rotary_embedding_caches(self, **kwargs):
         return self.rope_cache_names[self.attention_layer_type]
 
+    def get_attention_op_attributes(self, **kwargs):
+        attributes = super().get_attention_op_attributes(**kwargs)
+        if self.architecture == "D1Model" and self.attention_layer_type == "full_attention":
+            attributes["causal"] = 0
+        return attributes
+
     def make_attention_output_proj(self, layer_id, attention, root_input, **kwargs):
+        # transformers' g_proj is None without use_attention_gate; the checkpoints' code calls it gate_proj.
+        gate_proj = attention.g_proj if hasattr(attention, "g_proj") else attention.gate_proj
+        if gate_proj is None:
+            return super().make_attention_output_proj(layer_id, attention, root_input, **kwargs)
         # attn_output * sigmoid(gate_proj(x)), one gate per head, broadcast over head_dim
         basename = f"/model/layers.{layer_id}/attn/gate"
         gate_shape = self.make_hidden_state_shape(last_dim=self.num_attn_heads)
         lead = [0] * (len(gate_shape) - 1)
-        gate_name = self.make_matmul(attention.gate_proj, f"{basename}/MatMul", root_input)
+        gate_name = self.make_matmul(gate_proj, f"{basename}/MatMul", root_input)
         self.make_sigmoid(f"{basename}/Sigmoid", f"{gate_name}/output_0", self.io_dtype, gate_shape)
         self.make_reshape(
             f"{basename}/Reshape_gate",
@@ -555,7 +627,7 @@ class LFM2MoEModel(LFM2Model):
     def make_moe_preprocessing(self, layer_id, moe, root_input):
         # Keep the router in floating point so int4 rounding cannot flip an expert choice.
         moe.gate.exclude_from_quantization = True
-        self.make_interleaved_swiglu_moe_preprocessing(layer_id, moe)
+        self.make_interleaved_swiglu_moe_preprocessing(layer_id, moe, self.moe_intermediate_size)
 
     def make_moe_router(self, layer_id, moe, root_input):
         """Emit the in-graph expert selection.
