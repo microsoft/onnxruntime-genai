@@ -897,9 +897,12 @@ struct OgaImages : OgaAbstract {
     return std::unique_ptr<OgaImages>(p);
   }
 
-  static std::unique_ptr<OgaImages> LoadFromRawPixels(const OgaRawImage* image_data, size_t count) {
+  static std::unique_ptr<OgaImages> LoadFromPixels(const void** pixel_data, const size_t* pixel_data_sizes,
+                                                   const uint32_t* widths, const uint32_t* heights,
+                                                   const size_t* row_strides, size_t count, OgaPixelFormat format) {
     OgaImages* p{};
-    OgaCheckResult(OgaLoadImagesFromRawPixels(image_data, count, &p));
+    OgaCheckResult(
+        OgaLoadImagesFromPixels(pixel_data, pixel_data_sizes, widths, heights, row_strides, count, format, &p));
     return std::unique_ptr<OgaImages>(p);
   }
 

@@ -139,14 +139,26 @@ std::unique_ptr<Images> LoadImagesFromBuffers(std::span<const void*> image_data,
   return std::make_unique<Images>(std::move(images), image_data.size(), std::move(info));
 }
 
-std::unique_ptr<Images> LoadImagesFromRawPixels(std::span<const OrtxRawImage> image_data) {
+std::unique_ptr<Images> LoadImagesFromPixels(std::span<const void*> pixel_data,
+                                             std::span<const size_t> pixel_data_sizes,
+                                             std::span<const uint32_t> widths, std::span<const uint32_t> heights,
+                                             std::span<const size_t> row_strides, OrtxPixelFormat format) {
+  const size_t count = pixel_data.size();
+  if (count == 0)
+    throw std::runtime_error("No images provided");
+  if (pixel_data_sizes.size() != count || widths.size() != count || heights.size() != count ||
+      row_strides.size() != count)
+    throw std::runtime_error("Pixel data, sizes, widths, heights and row strides must have one entry per image");
+
+  // Extensions validates the layouts and limits before copying anything.
   ort_extensions::OrtxObjectPtr<OrtxRawImages> images;
-  CheckResult(OrtxCreateImagesFromRawPixels(images.ToBeAssigned(), image_data.data(), image_data.size()));
+  CheckResult(OrtxCreateImagesFromPixels(images.ToBeAssigned(), pixel_data.data(), pixel_data_sizes.data(),
+                                         widths.data(), heights.data(), row_strides.data(), format, count));
   std::vector<Images::Info> info;
-  info.reserve(image_data.size());
-  for (const auto& image : image_data)
-    info.push_back({0, image.width, image.height});
-  return std::make_unique<Images>(std::move(images), image_data.size(), std::move(info));
+  info.reserve(count);
+  for (size_t i = 0; i < count; ++i)
+    info.push_back({0, widths[i], heights[i]});
+  return std::make_unique<Images>(std::move(images), count, std::move(info));
 }
 
 std::unique_ptr<Audios> LoadAudios(const std::span<const char* const>& audio_paths) {

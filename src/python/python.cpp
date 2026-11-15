@@ -522,6 +522,61 @@ void SetLogCallback(std::optional<const pybind11::function> callback) {
   }
 }
 
+std::unique_ptr<OgaImages> ImagesFromPixels(pybind11::args arrays, const std::string& format) {
+  OgaPixelFormat pixel_format;
+  size_t channels = 4;
+  if (format == "RGB8") {
+    pixel_format = OgaPixelFormat_RGB8;
+    channels = 3;
+  } else if (format == "RGBA8") {
+    pixel_format = OgaPixelFormat_RGBA8;
+  } else if (format == "BGRA8") {
+    pixel_format = OgaPixelFormat_BGRA8;
+  } else {
+    throw std::invalid_argument("format must be RGB8, RGBA8 or BGRA8.");
+  }
+  if (arrays.size() == 0)
+    throw std::invalid_argument("No images provided.");
+
+  std::vector<pybind11::array> pixels;
+  std::vector<const void*> data;
+  std::vector<size_t> sizes, row_strides;
+  std::vector<uint32_t> widths, heights;
+  for (auto object : arrays) {
+    if (!pybind11::isinstance<pybind11::array>(object))
+      throw pybind11::type_error("Pixels must be NumPy arrays.");
+    auto array = pybind11::reinterpret_borrow<pybind11::array>(object);
+    if (array.dtype().kind() != 'u' || array.dtype().itemsize() != 1)
+      throw pybind11::type_error("Pixels must have dtype uint8.");
+    if (array.ndim() != 3 || array.shape(2) != static_cast<pybind11::ssize_t>(channels))
+      throw std::invalid_argument("Pixels must have shape (height, width, " + std::to_string(channels) + ") for " +
+                                  format + ".");
+    const auto height = static_cast<size_t>(array.shape(0));
+    const auto width = static_cast<size_t>(array.shape(1));
+    if (height == 0 || width == 0 || height > std::numeric_limits<uint32_t>::max() ||
+        width > std::numeric_limits<uint32_t>::max())
+      throw std::invalid_argument("Pixels must have a nonzero height and width.");
+    const size_t row_bytes = width * channels;
+    // Pixels and channels must be packed, rows can be padded. Strides of size 1 axes don't matter.
+    const bool packed = array.strides(2) == 1 &&
+                        (width == 1 || array.strides(1) == static_cast<pybind11::ssize_t>(channels)) &&
+                        (height == 1 || array.strides(0) >= static_cast<pybind11::ssize_t>(row_bytes));
+    if (!packed && !(array = pybind11::array::ensure(array, pybind11::array::c_style)))
+      throw std::invalid_argument("Pixels can't be copied to a C contiguous array.");
+    const size_t row_stride = height == 1 ? row_bytes : static_cast<size_t>(array.strides(0));
+    if (height > 1 && row_stride > (std::numeric_limits<size_t>::max() - row_bytes) / (height - 1))
+      throw std::invalid_argument("Pixel buffer size overflows size_t.");
+    data.push_back(array.data());
+    sizes.push_back((height - 1) * row_stride + row_bytes);
+    widths.push_back(static_cast<uint32_t>(width));
+    heights.push_back(static_cast<uint32_t>(height));
+    row_strides.push_back(row_stride);
+    pixels.push_back(std::move(array));
+  }
+  return OgaImages::LoadFromPixels(data.data(), sizes.data(), widths.data(), heights.data(), row_strides.data(),
+                                   data.size(), pixel_format);
+}
+
 PYBIND11_MODULE(onnxruntime_genai, m) {
   m.doc() = R"pbdoc(
         Ort Generators library
@@ -815,42 +870,10 @@ PYBIND11_MODULE(onnxruntime_genai, m) {
 
         return OgaImages::Load(image_raw_data.data(), image_sizes.data(), image_raw_data.size());
       })
-      .def_static("from_pixels", [](pybind11::args arrays, const std::string& format, const std::string& alpha_mode) {
-        OgaPixelFormat pixel_format;
-        if (format == "RGB8") pixel_format = OgaPixelFormatRGB8;
-        else if (format == "RGBA8") pixel_format = OgaPixelFormatRGBA8;
-        else if (format == "BGRA8") pixel_format = OgaPixelFormatBGRA8;
-        else throw std::invalid_argument("format must be RGB8, RGBA8 or BGRA8.");
-        OgaAlphaMode alpha;
-        if (alpha_mode == "opaque") alpha = OgaAlphaOpaque;
-        else if (alpha_mode == "straight") alpha = OgaAlphaStraight;
-        else if (alpha_mode == "premultiplied") alpha = OgaAlphaPremultiplied;
-        else throw std::invalid_argument("alpha_mode must be opaque, straight or premultiplied.");
-        const pybind11::ssize_t channels = pixel_format == OgaPixelFormatRGB8 ? 3 : 4;
-        std::vector<OgaRawImage> images;
-        images.reserve(arrays.size());
-        for (auto object : arrays) {
-          if (!pybind11::isinstance<pybind11::array>(object))
-            throw std::invalid_argument("Pixels must be uint8 NumPy arrays.");
-          const auto array = pybind11::cast<pybind11::array>(object);
-          if (!array.dtype().is(pybind11::dtype::of<uint8_t>()) || array.ndim() != 3 ||
-              array.shape(0) <= 0 || array.shape(0) > 16384 ||
-              array.shape(1) <= 0 || array.shape(1) > 16384 || array.shape(2) != channels ||
-              array.strides(2) != 1 || array.strides(1) != channels ||
-              array.strides(0) < array.shape(1) * channels)
-            throw std::invalid_argument("Pixels must have shape (height, width, channels), packed channels and positive row stride.");
-          const size_t height = static_cast<size_t>(array.shape(0));
-          const size_t width = static_cast<size_t>(array.shape(1));
-          const size_t stride = static_cast<size_t>(array.strides(0));
-          const size_t row_bytes = width * static_cast<size_t>(channels);
-          if (height > 1 && stride > (std::numeric_limits<size_t>::max() - row_bytes) / (height - 1))
-            throw std::invalid_argument("Pixel buffer size overflows size_t.");
-          images.push_back({array.data(), (height - 1) * stride + row_bytes, static_cast<uint32_t>(width),
-                            static_cast<uint32_t>(height), stride, pixel_format, alpha});
-        }
-        return OgaImages::LoadFromRawPixels(images.data(), images.size());
-      }, pybind11::arg("format") = "RGB8", pybind11::arg("alpha_mode") = "straight",
-         "Copy top-down uint8 HWC arrays; positive row padding is allowed. Alpha is discarded, or explicitly unpremultiplied.");
+      .def_static("from_pixels", &ImagesFromPixels, pybind11::arg("format") = "RGB8",
+                  "Copy decoded images from uint8 NumPy arrays of shape (height, width, channels), top row first.\n"
+                  "format is RGB8, RGBA8 or BGRA8 for every array. Alpha is dropped, so pass straight or opaque\n"
+                  "pixels. Rows can be padded; other layouts are copied to C order first.");
 
   pybind11::class_<OgaAudios>(m, "Audios")
       .def_static("open", [](pybind11::args audio_paths) {
