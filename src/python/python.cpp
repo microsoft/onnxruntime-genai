@@ -522,7 +522,13 @@ void SetLogCallback(std::optional<const pybind11::function> callback) {
   }
 }
 
-std::unique_ptr<OgaImages> ImagesFromPixels(pybind11::args arrays, const std::string& format) {
+std::unique_ptr<OgaImages> ImagesFromPixels(pybind11::args arguments, const std::string& format) {
+  // The limits OgaLoadImagesFromPixels documents. They're checked here as well, for every array, before any view
+  // is copied: a broadcast view can describe far more pixels than it stores.
+  constexpr size_t kMaxSide = 16384;
+  constexpr size_t kMaxPixels = 100'000'000;
+  constexpr size_t kMaxBatchBytes = size_t{512} * 1024 * 1024;  // of RGB
+
   OgaPixelFormat pixel_format;
   size_t channels = 4;
   if (format == "RGB8") {
@@ -535,14 +541,13 @@ std::unique_ptr<OgaImages> ImagesFromPixels(pybind11::args arrays, const std::st
   } else {
     throw std::invalid_argument("format must be RGB8, RGBA8 or BGRA8.");
   }
-  if (arrays.size() == 0)
+  if (arguments.size() == 0)
     throw std::invalid_argument("No images provided.");
 
-  std::vector<pybind11::array> pixels;
-  std::vector<const void*> data;
-  std::vector<size_t> sizes, row_strides;
-  std::vector<uint32_t> widths, heights;
-  for (auto object : arrays) {
+  std::vector<pybind11::array> arrays;
+  arrays.reserve(arguments.size());
+  size_t batch_bytes = 0;
+  for (auto object : arguments) {
     if (!pybind11::isinstance<pybind11::array>(object))
       throw pybind11::type_error("Pixels must be NumPy arrays.");
     auto array = pybind11::reinterpret_borrow<pybind11::array>(object);
@@ -553,9 +558,20 @@ std::unique_ptr<OgaImages> ImagesFromPixels(pybind11::args arrays, const std::st
                                   format + ".");
     const auto height = static_cast<size_t>(array.shape(0));
     const auto width = static_cast<size_t>(array.shape(1));
-    if (height == 0 || width == 0 || height > std::numeric_limits<uint32_t>::max() ||
-        width > std::numeric_limits<uint32_t>::max())
-      throw std::invalid_argument("Pixels must have a nonzero height and width.");
+    if (height == 0 || width == 0 || height > kMaxSide || width > kMaxSide || height * width > kMaxPixels)
+      throw std::invalid_argument("Each image must be 1 to 16384 pixels per side, with at most 100 million pixels.");
+    batch_bytes += height * width * 3;
+    if (batch_bytes > kMaxBatchBytes)
+      throw std::invalid_argument("The images exceed 512 MiB of RGB pixels.");
+    arrays.push_back(std::move(array));
+  }
+
+  std::vector<const void*> data;
+  std::vector<size_t> sizes, row_strides;
+  std::vector<uint32_t> widths, heights;
+  for (auto& array : arrays) {
+    const auto height = static_cast<size_t>(array.shape(0));
+    const auto width = static_cast<size_t>(array.shape(1));
     const size_t row_bytes = width * channels;
     // Pixels and channels must be packed, rows can be padded. Strides of size 1 axes don't matter.
     const bool packed = array.strides(2) == 1 &&
@@ -571,7 +587,6 @@ std::unique_ptr<OgaImages> ImagesFromPixels(pybind11::args arrays, const std::st
     widths.push_back(static_cast<uint32_t>(width));
     heights.push_back(static_cast<uint32_t>(height));
     row_strides.push_back(row_stride);
-    pixels.push_back(std::move(array));
   }
   return OgaImages::LoadFromPixels(data.data(), sizes.data(), widths.data(), heights.data(), row_strides.data(),
                                    data.size(), pixel_format);

@@ -11,7 +11,9 @@ import os
 import re
 import shutil
 import struct
+import sys
 import tempfile
+import tracemalloc
 import zlib
 from pathlib import Path
 
@@ -1329,11 +1331,10 @@ def test_images_from_pixels_match_png(phi3v_processor, size, pixel_format, alpha
     rgba[0, 0, 3] = 0  # alpha is dropped, so RGB under transparent pixels survives too
     if alpha == "opaque":
         rgba[..., 3] = 255
-    source = rgba[..., :3] if pixel_format == "RGB8" else rgba
-    expected = _phi3v_outputs(phi3v_processor, og.Images.open_bytes(_png(np.ascontiguousarray(source))))
+    # The reference is an opaque PNG of the colour channels, which every PNG decoder reads the same way.
+    expected = _phi3v_outputs(phi3v_processor, og.Images.open_bytes(_png(np.ascontiguousarray(rgba[..., :3]))))
 
-    if pixel_format == "BGRA8":
-        source = rgba[..., [2, 1, 0, 3]]
+    source = {"RGB8": rgba[..., :3], "RGBA8": rgba, "BGRA8": rgba[..., [2, 1, 0, 3]]}[pixel_format]
     padded = np.zeros((size[0], size[1] + 5, source.shape[2]), dtype=np.uint8)
     padded[:, : size[1]] = source
     images = og.Images.from_pixels(padded[:, : size[1]], format=pixel_format)
@@ -1341,6 +1342,21 @@ def test_images_from_pixels_match_png(phi3v_processor, size, pixel_format, alpha
 
     assert _phi3v_outputs(phi3v_processor, images) == expected
     assert _phi3v_outputs(phi3v_processor, images) == expected
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"),
+    reason="Linux always decodes PNGs with libpng, which drops alpha like the pixel loader. WIC and ImageIO "
+    "(the default on Windows and macOS) may not: ImageIO draws into a premultiplied buffer, so RGB under "
+    "transparent pixels becomes black.",
+)
+@pytest.mark.parametrize("pixel_format", ["RGBA8", "BGRA8"])
+def test_images_from_pixels_match_transparent_png_with_libpng(phi3v_processor, pixel_format):
+    rgba = np.random.default_rng(1).integers(0, 256, (33, 17, 4), dtype=np.uint8)
+    rgba[0, :, 3] = 0
+    expected = _phi3v_outputs(phi3v_processor, og.Images.open_bytes(_png(rgba)))
+    source = rgba if pixel_format == "RGBA8" else rgba[..., [2, 1, 0, 3]]
+    assert _phi3v_outputs(phi3v_processor, og.Images.from_pixels(source, format=pixel_format)) == expected
 
 
 def test_images_from_pixels_accepts_views_and_batches(phi3v_processor):
@@ -1360,6 +1376,25 @@ def test_images_from_pixels_accepts_views_and_batches(phi3v_processor):
     blue = np.full((19, 11, 3), [0, 0, 255], dtype=np.uint8)
     expected = _phi3v_outputs(phi3v_processor, og.Images.open_bytes(_png(red), _png(blue)), 2)
     assert _phi3v_outputs(phi3v_processor, og.Images.from_pixels(red, blue), 2) == expected
+
+
+def test_images_from_pixels_checks_limits_before_copying_views():
+    # Broadcast views store one pixel but describe whole images; none may be copied before the limits are checked.
+    pixel = np.zeros(3, dtype=np.uint8)
+    cases = [
+        [np.broadcast_to(pixel, (16385, 100, 3))],  # a side over 16384
+        [np.broadcast_to(pixel, (10000, 10000, 3))] * 2,  # over 512 MiB of RGB together
+        [np.broadcast_to(pixel, (1000, 1000, 3)), np.zeros((0, 1, 3), dtype=np.uint8)],  # a later image is invalid
+    ]
+    for arrays in cases:
+        tracemalloc.start()
+        try:
+            with pytest.raises((ValueError, RuntimeError)):
+                og.Images.from_pixels(*arrays)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert peak < 1_000_000, [array.shape for array in arrays]
 
 
 @pytest.mark.parametrize(

@@ -37,7 +37,8 @@ first.
   otherwise, so rows can be padded. The buffer must cover `(height - 1) * row_stride` plus one row of
   pixels; padding after the last row isn't needed.
 - Images can be up to 16384 pixels per side and 100 million pixels, the same limits as the image
-  decoders, and a batch up to 512 MiB of RGB. Invalid input fails before anything is copied.
+  decoders, and a batch up to 512 MiB of RGB. Invalid input fails before any pixels are copied (in Python,
+  before any array is copied to C order).
 
 ## Alpha and color
 
