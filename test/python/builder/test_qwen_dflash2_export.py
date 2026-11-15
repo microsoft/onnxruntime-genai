@@ -2864,6 +2864,20 @@ def test_an_explicit_mtp_request_without_mtp_weights_fails_early(monkeypatch, tm
         Qwen35MoEModel.make_mtp_init(model, config, {"mtp_requested": True})
 
 
+# Config-only mode loads no weights and binds the already exported mtp.onnx, so the checkpoint is not inspected.
+def test_config_only_keeps_the_mtp_head_without_mtp_weights(monkeypatch, tmp_path):
+    save_file({"model.embed_tokens.weight": torch.zeros(4, 2)}, str(tmp_path / "model.safetensors"))
+    model = object.__new__(Qwen35MoEModel)
+    model.mtp_attrs = {}
+    monkeypatch.setattr(MTPModel, "make_mtp_init", lambda self, _c, opts: dict(opts))
+    config = types.SimpleNamespace(mtp_num_hidden_layers=1, _name_or_path=str(tmp_path))
+
+    for extra_options in ({"config_only": True}, {"config_only": True, "mtp_requested": True}):
+        decoder_options = Qwen35MoEModel.make_mtp_init(model, config, extra_options)
+        assert model.mtp_attrs["build"] is True
+        assert decoder_options["include_hidden_states"] is True
+
+
 # The index lists every tensor, so a shard kept in a subdirectory is still found.
 @pytest.mark.parametrize("mtp_name", [None, "mtp.fc.weight"], ids=["without_mtp", "with_mtp"])
 def test_mtp_weights_are_detected_from_the_safetensors_index(tmp_path, mtp_name):

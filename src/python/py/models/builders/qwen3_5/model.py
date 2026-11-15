@@ -98,8 +98,10 @@ class Qwen35MoEModel(MTPModel):
         # the decoder is built with the MTP-only `include_hidden_states` output, instead of failing in
         # the MTP weight loader after the whole decoder has been exported.
         # An explicit drafter_type=mtp request fails here instead of silently dropping the head.
+        # Config-only mode loads no weights and binds the already exported mtp.onnx, so it is not checked.
         model_dir = getattr(config, "_name_or_path", None)
-        if self.mtp_attrs["build"] and self.checkpoint_has_mtp_weights(model_dir) is False:
+        config_only = extra_options.get("config_only", False)
+        if self.mtp_attrs["build"] and not config_only and self.checkpoint_has_mtp_weights(model_dir) is False:
             if extra_options.get("mtp_requested", False):
                 raise ValueError(
                     f"drafter_options.drafter_type=mtp requires an MTP head, but the checkpoint in '{model_dir}' "
