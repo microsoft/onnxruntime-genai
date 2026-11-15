@@ -101,7 +101,7 @@ class GenAiTelemetry {
   // Call only when LogModelLoadStart returned true.
   void LogModelLoad(uint32_t session_id, const ModelLoadInfo& info);
   void LogModelLoadEnd(uint32_t session_id, bool is_success, double load_time_ms,
-                       const std::string& error_message = "");
+                       std::string_view error_message = "");
 
   // GeneratorCreate: Emitted when a generator is created (GenAI-specific).
   void LogGeneratorCreate(uint32_t session_id, uint32_t generator_id,
@@ -114,10 +114,10 @@ class GenAiTelemetry {
   // input_modality is the modality actually used for this request (grouped):
   // text / vision / audio / multimodal.
   void LogGeneration(uint32_t session_id, uint32_t generator_id, int64_t prompt_tokens,
-                     const std::string& input_modality, const GenerateEndInfo& info,
+                     std::string_view input_modality, const GenerateEndInfo& info,
                      int64_t start_timestamp_ms, int64_t end_timestamp_ms);
 
-  // EngineRequest: one aggregate event emitted after an engine request leaves the decode path.
+  // EngineRequest: one event per turn, deferred until the next admission, close, or teardown.
   void LogEngineRequest(uint32_t session_id, uint32_t engine_id, uint32_t request_id,
                         const EngineRequestInfo& info, int64_t end_timestamp_ms);
 
@@ -128,12 +128,12 @@ class GenAiTelemetry {
 
   // RuntimeError: Emitted on failures.
   void LogRuntimeError(uint32_t session_id,
-                       const std::string& error_type,
-                       const std::string& error_message,
-                       const std::string& context);
+                       std::string_view error_type,
+                       std::string_view error_message,
+                       std::string_view context);
 
  private:
-  GenAiTelemetry() = default;
+  GenAiTelemetry();
   ~GenAiTelemetry();
   GenAiTelemetry(const GenAiTelemetry&) = delete;
   GenAiTelemetry& operator=(const GenAiTelemetry&) = delete;

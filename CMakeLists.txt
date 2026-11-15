@@ -129,8 +129,14 @@ else()
   target_link_libraries(onnxruntime-genai PRIVATE onnxruntime-genai-obj)
 endif()
 
+# Keep bundled dependencies (including curl) and C++ internals private so a
+# host cannot interpose their calls with incompatible implementations.
+include(cmake/shared-library-exports.cmake)
+ortgenai_configure_shared_library_exports(onnxruntime-genai)
+
 target_include_directories(${ORTGENAI_COMPILE_TARGET} ${ORTGENAI_USAGE_SCOPE} ${ORT_HEADER_DIR})
 target_include_directories(${ORTGENAI_COMPILE_TARGET} ${ORTGENAI_USAGE_SCOPE} ${onnxruntime_extensions_SOURCE_DIR}/shared/api)
+target_include_directories(${ORTGENAI_COMPILE_TARGET} PRIVATE ${GENERATORS_ROOT})
 target_link_libraries(${ORTGENAI_COMPILE_TARGET} ${ORTGENAI_USAGE_SCOPE} onnxruntime_extensions)
 target_link_directories(${ORTGENAI_COMPILE_TARGET} ${ORTGENAI_USAGE_SCOPE} ${ORT_LIB_DIR})
 target_link_libraries(${ORTGENAI_COMPILE_TARGET} ${ORTGENAI_USAGE_SCOPE} Threads::Threads)
@@ -204,6 +210,22 @@ endif()
 # The genai library itself is always embedded in the shared library
 list(APPEND ortgenai_embed_libs "$<TARGET_FILE:onnxruntime-genai>")
 
+if(WIN32 AND NOT USE_WINML AND ENABLE_TESTS)
+  file(GLOB ort_runtime_dlls "${ORT_LIB_DIR}/*.dll")
+  if(ort_runtime_dlls)
+    add_custom_target(onnxruntime-genai-ort-runtime
+    COMMAND ${CMAKE_COMMAND} -E make_directory
+            "$<TARGET_FILE_DIR:onnxruntime-genai>"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            ${ort_runtime_dlls}
+            "$<TARGET_FILE_DIR:onnxruntime-genai>"
+    DEPENDS ${ort_runtime_dlls}
+    COMMAND_EXPAND_LISTS
+  )
+    add_dependencies(onnxruntime-genai onnxruntime-genai-ort-runtime)
+  endif()
+endif()
+
 # we keep the shared libraries disconnected on Android as they will come from separate AARs and we don't want to force
 # the ORT version to match in both.
 if(CMAKE_SYSTEM_NAME STREQUAL "Android" OR CMAKE_SYSTEM_NAME STREQUAL "Linux" OR (CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND (NOT BUILD_APPLE_FRAMEWORK) AND (NOT MAC_CATALYST)))
@@ -252,21 +274,41 @@ if((USE_CUDA OR USE_TRT_RTX) AND CMAKE_CUDA_COMPILER)
     add_library(onnxruntime-genai-cuda SHARED ${generator_cudalib_srcs})
   endif()
   target_include_directories(onnxruntime-genai-cuda PRIVATE ${ORT_HEADER_DIR})
+  target_include_directories(onnxruntime-genai-cuda PRIVATE ${onnxruntime_extensions_SOURCE_DIR}/include)
+  target_include_directories(onnxruntime-genai-cuda PRIVATE ${onnxruntime_extensions_SOURCE_DIR}/shared/api)
   target_include_directories(onnxruntime-genai-cuda PRIVATE ${GENERATORS_ROOT})
   target_link_libraries(onnxruntime-genai-cuda PRIVATE cublasLt cublas curand cufft cudart)
   set_target_properties(onnxruntime-genai-cuda PROPERTIES LINKER_LANGUAGE CUDA)
   set_target_properties(onnxruntime-genai-cuda PROPERTIES FOLDER "GenAI")
   add_dependencies(onnxruntime-genai onnxruntime-genai-cuda)
-  source_group(TREE ${GENERATORS_ROOT}/cuda FILES ${generator_cudalib_srcs})
+  source_group(TREE ${GENERATORS_ROOT} FILES ${generator_cudalib_srcs})
   list(APPEND ortgenai_embed_libs "$<TARGET_FILE:onnxruntime-genai-cuda>")
   if(APPLE)
-    set_property(TARGET onnxruntime-genai-cuda APPEND_STRING PROPERTY LINK_FLAGS "-Xlinker -exported_symbols_list ${GENERATORS_ROOT}/cuda/exported_symbols.lst")
+    set_property(TARGET onnxruntime-genai-cuda APPEND_STRING PROPERTY LINK_FLAGS "-Xlinker -exported_symbols_list ${GENERATORS_ROOT}/ep/cuda/exported_symbols.lst")
   elseif(UNIX)
-    set_property(TARGET onnxruntime-genai-cuda APPEND_STRING PROPERTY LINK_FLAGS "-Xlinker --version-script=${GENERATORS_ROOT}/cuda/version_script.lds -Xlinker --gc-sections")
+    set_property(TARGET onnxruntime-genai-cuda APPEND_STRING PROPERTY LINK_FLAGS "-Xlinker --version-script=${GENERATORS_ROOT}/ep/cuda/version_script.lds -Xlinker --gc-sections")
   elseif(WIN32)
-    set_property(TARGET onnxruntime-genai-cuda APPEND_STRING PROPERTY LINK_FLAGS "-DEF:\"${GENERATORS_ROOT}/cuda/symbols.def\"")
+    set_property(TARGET onnxruntime-genai-cuda APPEND_STRING PROPERTY LINK_FLAGS "-DEF:\"${GENERATORS_ROOT}/ep/cuda/symbols.def\"")
   else()
     message(FATAL_ERROR "${target} unknown platform, need to specify shared library exports for it")
+  endif()
+
+  # CUDA data plane of the "qwen38_flash_graph" model type. The sources are compiled into onnxruntime-genai-cuda (see
+  # cmake/check_cuda.cmake), which the model uses unless model.qwen38_graph.plane_library names an existing library inside the
+  # model folder. ENABLE_QWEN38_PLANE additionally builds that standalone library; it is dlopen-ed, never linked into GenAI,
+  # so the core library keeps no cudart dependency.
+  if(ENABLE_QWEN38_PLANE)
+    if((UNIX AND NOT APPLE) OR WIN32)
+      add_library(qwen38_plane SHARED "${GENERATORS_ROOT}/qwen38_plane/qwen38_plane.cu")
+      target_link_libraries(qwen38_plane PRIVATE cudart)
+      if(ENABLE_TESTS)
+        # Fault-injection and counter exports for test/cpp/engine/qwen38_plane_tests.cpp; packages build with ENABLE_TESTS=OFF.
+        target_compile_definitions(qwen38_plane PRIVATE QWEN38_PLANE_TEST_HOOKS)
+      endif()
+      set_target_properties(qwen38_plane PROPERTIES FOLDER "GenAI" WINDOWS_EXPORT_ALL_SYMBOLS ON)
+    else()
+      message(WARNING "ENABLE_QWEN38_PLANE is only supported on Linux and Windows; skipping the qwen38_plane target.")
+    endif()
   endif()
 endif()
 
@@ -329,16 +371,27 @@ if(USE_DML)
 
   get_filename_component(PACKAGES_DIR ${CMAKE_CURRENT_BINARY_DIR}/_deps ABSOLUTE)
   set(DXC_PACKAGE_DIR ${PACKAGES_DIR}/Microsoft.Direct3D.DXC.1.7.2308.12)
-  set(NUGET_CONFIG ${PROJECT_SOURCE_DIR}/nuget.config)
   set(PACKAGES_CONFIG ${PROJECT_SOURCE_DIR}/packages.config)
+  find_program(NUGET_PATH NAMES nuget nuget.exe REQUIRED)
+  set(NUGET_RESTORE_COMMAND
+    "${NUGET_PATH}" restore
+    "${PACKAGES_CONFIG}"
+    -PackagesDirectory "${PACKAGES_DIR}"
+  )
+  if(NUGET_PACKAGE_SOURCE)
+    list(APPEND NUGET_RESTORE_COMMAND -Source "${NUGET_PACKAGE_SOURCE}")
+  endif()
+  if(NUGET_CONFIG_FILE)
+    list(APPEND NUGET_RESTORE_COMMAND -ConfigFile "${NUGET_CONFIG_FILE}")
+  endif()
+  list(APPEND NUGET_RESTORE_COMMAND -NonInteractive)
 
   add_custom_command(
     OUTPUT
     ${DXC_PACKAGE_DIR}/build/native/bin/x64/dxc.exe
     DEPENDS
     ${PACKAGES_CONFIG}
-    ${NUGET_CONFIG}
-    COMMAND ${CMAKE_CURRENT_BINARY_DIR}/nuget/src/nuget restore ${PACKAGES_CONFIG} -PackagesDirectory ${PACKAGES_DIR} -ConfigFile ${NUGET_CONFIG}
+    COMMAND ${NUGET_RESTORE_COMMAND}
     VERBATIM
   )
 
@@ -348,7 +401,6 @@ if(USE_DML)
     ${DXC_PACKAGE_DIR}/build/native/bin/x64/dxc.exe
   )
 
-  add_dependencies(RESTORE_PACKAGES nuget)
   add_dependencies(${ORTGENAI_COMPILE_TARGET} RESTORE_PACKAGES)
 endif()
 
@@ -381,6 +433,11 @@ endif()
 if(ENABLE_MODEL_BENCHMARK)
   message("------------------Enabling model benchmark------------------")
   add_subdirectory("${REPO_ROOT}/benchmark/c")
+endif()
+
+if(ENABLE_ENGINE_BENCHMARK)
+  message("------------------Enabling engine benchmark------------------")
+  add_subdirectory("${REPO_ROOT}/benchmark/engine")
 endif()
 
 # Have visual studio put all files into one single folder vs the default split of header files into a separate folder

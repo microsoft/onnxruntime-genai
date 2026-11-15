@@ -6,38 +6,62 @@
 #include <algorithm>
 #include <array>
 #include <climits>
+#include <cstdint>
+#include <filesystem>
 #include <functional>
-#include <random>
+#include <fstream>
+#include <limits>
+#include <mutex>
 #include <set>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_set>
 #include <unordered_map>
 
-#include "../generators.h"
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+#include "generator/generators.h"
 #include "../search.h"
 #include "../tracing.h"
 #include "model.h"
+#include "threadpool.h"
+#include "runtime_profiles.h"
 #include "model_package.h"
-#include "tokenizer_tag_utils.h"
 #include "gpt.h"
 #include "decoder_only.h"
+#include "qwen38_graph.h"
+#include "speculative_decoding.h"
 #include "whisper.h"
 #include "parakeet.h"
-#include "parakeet_processor.h"
 #include "nemotron_speech.h"
+#include "nemotron_bolt.h"
+#include "moonshine_streaming.h"
 #include "multi_modal.h"
 #include "lfm2.h"
 #include "marian.h"
 #include "decoder_only_pipeline.h"
+#include "qwen38_graph_plane.h"
 #include "qwen_vl_model.h"
-#include "qwen2_5_vl_image_processor.h"
-#include "videochat_flash_processor.h"
-#include "mistral3_image_processor.h"
-#include "../dml/interface.h"
-#include "../openvino/interface.h"
-#include "../qnn/interface.h"
-#include "../ryzenai/interface.h"
+#include "ep/amdgpu/interface.h"
+#include "ep/dml/interface.h"
+#include "ep/openvino/interface.h"
+#include "ep/qnn/interface.h"
+#include "ep/ryzenai/interface.h"
 #include "session_options.h"
 
 namespace Generators {
@@ -48,6 +72,509 @@ constexpr const char* kOrtSessionOptionsModelExternalInitializersFileFolderPath 
     "session.model_external_initializers_file_folder_path";
 constexpr const char* kOrtSessionOptionEpContextFilePath = "ep.context_file_path";
 
+struct SharedInitializerEntry {
+  DeviceSpan<uint8_t> device_data;
+  std::unique_ptr<OrtValue> shared_view;
+};
+
+std::mutex g_shared_initializers_mutex;
+std::unordered_map<std::string, std::weak_ptr<SharedInitializerEntry>> g_shared_initializers;
+
+// A GGUF tensor directory entry as read from the header. Its type, geometry, and file bounds are validated only when a
+// mapping selects it (see GgufFileEntry::Resolve), so unused tensors cannot prevent loading the ones a model uses.
+struct GgufTensorInfo {
+  std::string name;
+  uint32_t ggml_type{};
+  std::vector<uint64_t> ggml_dims;
+  uint64_t rel_offset{};
+};
+
+// A selected GGUF tensor whose type, geometry, and file bounds have been validated.
+struct GgufTensorView {
+  ONNXTensorElementDataType default_dtype{ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED};
+  std::vector<int64_t> default_shape;
+  uint64_t data_offset{};
+  size_t n_bytes{};
+};
+
+// Returns false for GGML types this loader does not know.
+bool GetGgmlTypeGeometry(uint32_t ggml_type, size_t& blck_size, size_t& type_size,
+                         ONNXTensorElementDataType& default_dtype) {
+  default_dtype = ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
+  switch (ggml_type) {
+    case 0:  // F32
+      blck_size = 1;
+      type_size = 4;
+      default_dtype = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+      return true;
+    case 1:  // F16
+      blck_size = 1;
+      type_size = 2;
+      default_dtype = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
+      return true;
+    case 2:  // Q4_0
+      blck_size = 32;
+      type_size = 18;
+      return true;
+    case 3:  // Q4_1
+      blck_size = 32;
+      type_size = 20;
+      return true;
+    case 6:  // Q5_0
+      blck_size = 32;
+      type_size = 22;
+      return true;
+    case 7:  // Q5_1
+      blck_size = 32;
+      type_size = 24;
+      return true;
+    case 8:  // Q8_0
+      blck_size = 32;
+      type_size = 34;
+      return true;
+    case 9:  // Q8_1
+      blck_size = 32;
+      type_size = 36;
+      return true;
+    case 10:  // Q2_K
+      blck_size = 256;
+      type_size = 84;
+      return true;
+    case 11:  // Q3_K
+      blck_size = 256;
+      type_size = 110;
+      return true;
+    case 12:  // Q4_K
+      blck_size = 256;
+      type_size = 144;
+      return true;
+    case 13:  // Q5_K
+      blck_size = 256;
+      type_size = 176;
+      return true;
+    case 14:  // Q6_K
+      blck_size = 256;
+      type_size = 210;
+      return true;
+    case 15:  // Q8_K
+      blck_size = 256;
+      type_size = 292;
+      return true;
+    case 16:  // IQ2_XXS
+      blck_size = 256;
+      type_size = 66;
+      return true;
+    case 17:  // IQ2_XS
+      blck_size = 256;
+      type_size = 74;
+      return true;
+    case 18:  // IQ3_XXS
+      blck_size = 256;
+      type_size = 98;
+      return true;
+    case 19:  // IQ1_S
+      blck_size = 256;
+      type_size = 50;
+      return true;
+    case 20:  // IQ4_NL
+      blck_size = 32;
+      type_size = 18;
+      return true;
+    case 21:  // IQ3_S
+      blck_size = 256;
+      type_size = 110;
+      return true;
+    case 22:  // IQ2_S
+      blck_size = 256;
+      type_size = 82;
+      return true;
+    case 23:  // IQ4_XS
+      blck_size = 256;
+      type_size = 136;
+      return true;
+    case 24:  // I8
+      blck_size = 1;
+      type_size = 1;
+      default_dtype = ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8;
+      return true;
+    case 25:  // I16
+      blck_size = 1;
+      type_size = 2;
+      default_dtype = ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16;
+      return true;
+    case 26:  // I32
+      blck_size = 1;
+      type_size = 4;
+      default_dtype = ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32;
+      return true;
+    case 27:  // I64
+      blck_size = 1;
+      type_size = 8;
+      default_dtype = ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+      return true;
+    case 28:  // F64
+      blck_size = 1;
+      type_size = 8;
+      default_dtype = ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE;
+      return true;
+    case 29:  // IQ1_M
+      blck_size = 256;
+      type_size = 56;
+      return true;
+    case 30:  // BF16
+      blck_size = 1;
+      type_size = 2;
+      default_dtype = ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16;
+      return true;
+    case 39:  // MXFP4
+      blck_size = 32;
+      type_size = 17;
+      return true;
+    case 40:  // NVFP4
+      blck_size = 64;
+      type_size = 36;
+      return true;
+    default:
+      return false;
+  }
+}
+
+size_t OrtElementByteSize(ONNXTensorElementDataType dt) {
+  switch (dt) {
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8:
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8:
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL:
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FN:
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FNUZ:
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E5M2:
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E5M2FNUZ:
+      return 1;
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16:
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16:
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16:
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16:
+      return 2;
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT:
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32:
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32:
+      return 4;
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE:
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64:
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64:
+      return 8;
+    default:
+      throw std::runtime_error("Unsupported ONNX tensor element data type: " + std::to_string(dt));
+  }
+}
+
+#ifdef _WIN32
+struct Win32HandleCloser {
+  void operator()(HANDLE handle) const noexcept { ::CloseHandle(handle); }
+};
+using UniqueWin32Handle = std::unique_ptr<void, Win32HandleCloser>;
+#endif
+
+struct GgufFileEntry {
+  fs::path path;
+  std::string identity;
+  uint8_t* mmap_base{nullptr};
+  size_t mmap_size{0};
+  uint64_t tensor_data_offset{0};
+  std::unordered_map<std::string, GgufTensorInfo> tensors;
+
+  explicit GgufFileEntry(const fs::path& file_path, std::string file_identity)
+      : path{file_path}, identity{std::move(file_identity)} {
+    Map();
+    try {
+      ParseHeader();
+    } catch (...) {
+      Unmap();
+      throw;
+    }
+  }
+
+  ~GgufFileEntry() { Unmap(); }
+
+  GgufFileEntry(const GgufFileEntry&) = delete;
+  GgufFileEntry& operator=(const GgufFileEntry&) = delete;
+
+  // Validates a tensor that a mapping selected. Unsupported or malformed selected tensors still fail here.
+  GgufTensorView Resolve(const GgufTensorInfo& info) const {
+    GgufTensorView view;
+    size_t blck_size = 1, type_size = 1;
+    if (!GetGgmlTypeGeometry(info.ggml_type, blck_size, type_size, view.default_dtype)) {
+      throw std::runtime_error("Unsupported GGUF tensor type " + std::to_string(info.ggml_type) + " for tensor '" +
+                               info.name + "' in " + path.string());
+    }
+    const size_t n_dims = info.ggml_dims.size();
+    if (info.ggml_dims[0] % blck_size != 0) {
+      throw std::runtime_error("GGUF tensor '" + info.name + "' dim[0] is not divisible by block size in " +
+                               path.string());
+    }
+    const uint64_t n_blocks = info.ggml_dims[0] / blck_size;
+    if (n_blocks > std::numeric_limits<size_t>::max() / type_size) {
+      throw std::runtime_error("GGUF tensor '" + info.name + "' byte size overflow in " + path.string());
+    }
+    size_t total_bytes = static_cast<size_t>(n_blocks) * type_size;
+    for (size_t d = 1; d < n_dims; ++d) {
+      const uint64_t dim = info.ggml_dims[d];
+      if (dim > std::numeric_limits<size_t>::max() ||
+          (dim > 0 && total_bytes > std::numeric_limits<size_t>::max() / static_cast<size_t>(dim))) {
+        throw std::runtime_error("GGUF tensor '" + info.name + "' byte size overflow in " + path.string());
+      }
+      total_bytes *= static_cast<size_t>(dim);
+    }
+    view.default_shape.resize(n_dims);
+    for (size_t d = 0; d + 1 < n_dims; ++d) {
+      view.default_shape[d] = static_cast<int64_t>(info.ggml_dims[n_dims - 1 - d]);
+    }
+    view.default_shape[n_dims - 1] = static_cast<int64_t>(n_blocks * (blck_size == 1 ? 1 : type_size));
+
+    if (tensor_data_offset > mmap_size || info.rel_offset > mmap_size - tensor_data_offset) {
+      throw std::runtime_error("GGUF tensor '" + info.name + "' offset exceeds file bounds in " + path.string());
+    }
+    view.data_offset = tensor_data_offset + info.rel_offset;
+    if (total_bytes > mmap_size - view.data_offset) {
+      throw std::runtime_error("GGUF tensor '" + info.name + "' exceeds file bounds in " + path.string());
+    }
+    view.n_bytes = total_bytes;
+    return view;
+  }
+
+ private:
+  // Maps the whole file read-only, so tensor pages are loaded on demand and remain reclaimable by the OS.
+  void Map() {
+#ifdef _WIN32
+    const auto win32_error = [this](const char* message) {
+      const DWORD error = ::GetLastError();
+      return std::runtime_error(message + path.string() + " (Win32 error " + std::to_string(error) + ")");
+    };
+    HANDLE file_handle = ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file_handle == INVALID_HANDLE_VALUE) {
+      throw win32_error("Failed to open GGUF file: ");
+    }
+    const UniqueWin32Handle file{file_handle};
+    LARGE_INTEGER file_size{};
+    if (!::GetFileSizeEx(file.get(), &file_size)) {
+      throw win32_error("Failed to stat GGUF file: ");
+    }
+    // CreateFileMappingW rejects zero-length files, so report them like the POSIX path does.
+    if (file_size.QuadPart <= 0) {
+      throw std::runtime_error("Empty GGUF file: " + path.string());
+    }
+    if (static_cast<uint64_t>(file_size.QuadPart) > std::numeric_limits<size_t>::max()) {
+      throw std::runtime_error("GGUF file is too large to map: " + path.string());
+    }
+    mmap_size = static_cast<size_t>(file_size.QuadPart);
+    // The view keeps the mapping and the file open, so both handles can be closed once it exists.
+    const UniqueWin32Handle mapping{::CreateFileMappingW(file.get(), nullptr, PAGE_READONLY, 0, 0, nullptr)};
+    if (!mapping) {
+      throw win32_error("Failed to create GGUF file mapping: ");
+    }
+    void* mapped = ::MapViewOfFile(mapping.get(), FILE_MAP_READ, 0, 0, 0);
+    if (mapped == nullptr) {
+      throw win32_error("Failed to map GGUF file: ");
+    }
+#else
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) {
+      throw std::runtime_error("Failed to open GGUF file: " + path.string());
+    }
+    struct stat st = {};
+    if (::fstat(fd, &st) != 0) {
+      ::close(fd);
+      throw std::runtime_error("Failed to stat GGUF file: " + path.string());
+    }
+    if (st.st_size <= 0) {
+      ::close(fd);
+      throw std::runtime_error("Empty GGUF file: " + path.string());
+    }
+    mmap_size = static_cast<size_t>(st.st_size);
+    void* mapped = ::mmap(nullptr, mmap_size, PROT_READ, MAP_SHARED, fd, 0);
+    ::close(fd);
+    if (mapped == MAP_FAILED) {
+      throw std::runtime_error("Failed to mmap GGUF file: " + path.string());
+    }
+#endif
+    mmap_base = static_cast<uint8_t*>(mapped);
+  }
+
+  void Unmap() noexcept {
+    if (mmap_base == nullptr) {
+      return;
+    }
+#ifdef _WIN32
+    ::UnmapViewOfFile(mmap_base);
+#else
+    ::munmap(mmap_base, mmap_size);
+#endif
+    mmap_base = nullptr;
+  }
+
+  void ParseHeader() {
+    size_t cursor = 0;
+    auto require_bytes = [&](size_t n) {
+      if (cursor > mmap_size || n > mmap_size - cursor) {
+        throw std::runtime_error("Truncated GGUF header in " + path.string());
+      }
+    };
+    auto read_u32 = [&]() -> uint32_t {
+      require_bytes(4);
+      uint32_t v = 0;
+      std::memcpy(&v, mmap_base + cursor, 4);
+      cursor += 4;
+      return v;
+    };
+    auto read_u64 = [&]() -> uint64_t {
+      require_bytes(8);
+      uint64_t v = 0;
+      std::memcpy(&v, mmap_base + cursor, 8);
+      cursor += 8;
+      return v;
+    };
+    auto read_str = [&]() -> std::string {
+      const uint64_t len = read_u64();
+      if (len > mmap_size - cursor) {
+        throw std::runtime_error("Truncated GGUF string in " + path.string());
+      }
+      const size_t slen = static_cast<size_t>(len);
+      std::string s(reinterpret_cast<const char*>(mmap_base + cursor), slen);
+      cursor += slen;
+      return s;
+    };
+    std::function<uint64_t(uint32_t, int)> skip_or_read_val = [&](uint32_t vtype, int depth) -> uint64_t {
+      if (depth > 4) {
+        throw std::runtime_error("GGUF metadata array nesting too deep in " + path.string());
+      }
+      switch (vtype) {
+        case 0:
+        case 1:
+        case 7: {
+          require_bytes(1);
+          uint8_t v = mmap_base[cursor];
+          cursor += 1;
+          return v;
+        }
+        case 2:
+        case 3: {
+          require_bytes(2);
+          uint16_t v = 0;
+          std::memcpy(&v, mmap_base + cursor, 2);
+          cursor += 2;
+          return v;
+        }
+        case 4:
+        case 5:
+        case 6:
+          return read_u32();
+        case 8: {
+          const uint64_t len = read_u64();
+          if (len > mmap_size - cursor) {
+            throw std::runtime_error("Truncated GGUF metadata string in " + path.string());
+          }
+          cursor += static_cast<size_t>(len);
+          return 0;
+        }
+        case 9: {
+          const uint32_t elem_type = read_u32();
+          const uint64_t count = read_u64();
+          for (uint64_t i = 0; i < count; ++i) {
+            skip_or_read_val(elem_type, depth + 1);
+          }
+          return 0;
+        }
+        case 10:
+        case 11:
+        case 12:
+          return read_u64();
+        default:
+          throw std::runtime_error("Unsupported GGUF metadata value type " + std::to_string(vtype) + " in " +
+                                   path.string());
+      }
+    };
+
+    require_bytes(4);
+    if (std::memcmp(mmap_base, "GGUF", 4) != 0) {
+      throw std::runtime_error("Invalid GGUF magic in " + path.string());
+    }
+    cursor += 4;
+    const uint32_t version = read_u32();
+    if (version < 2 || version > 3) {
+      throw std::runtime_error("Unsupported GGUF version " + std::to_string(version) + " in " + path.string());
+    }
+    const uint64_t tensor_count = read_u64();
+    const uint64_t kv_count = read_u64();
+    uint64_t alignment = 32;
+    for (uint64_t i = 0; i < kv_count; ++i) {
+      const std::string key = read_str();
+      const uint32_t vtype = read_u32();
+      const uint64_t val = skip_or_read_val(vtype, 0);
+      if (key == "general.alignment") {
+        if (val == 0 || (val & (val - 1)) != 0 || val > (1ULL << 20)) {
+          throw std::runtime_error("Invalid GGUF general.alignment in " + path.string());
+        }
+        alignment = val;
+      }
+    }
+
+    if (tensor_count > mmap_size / 16) {
+      throw std::runtime_error("GGUF tensor_count exceeds file bounds in " + path.string());
+    }
+    for (uint64_t i = 0; i < tensor_count; ++i) {
+      GgufTensorInfo info;
+      info.name = read_str();
+      const uint32_t n_dims = read_u32();
+      if (n_dims == 0 || n_dims > 8) {
+        throw std::runtime_error("Invalid GGUF tensor rank for '" + info.name + "' in " + path.string());
+      }
+      info.ggml_dims.resize(n_dims);
+      for (uint32_t d = 0; d < n_dims; ++d) {
+        info.ggml_dims[d] = read_u64();
+      }
+      info.ggml_type = read_u32();
+      info.rel_offset = read_u64();
+      auto name = info.name;
+      if (!tensors.emplace(std::move(name), std::move(info)).second) {
+        throw std::runtime_error("Duplicate GGUF tensor name in " + path.string());
+      }
+    }
+
+    if (cursor > std::numeric_limits<uint64_t>::max() - (alignment - 1)) {
+      throw std::runtime_error("GGUF tensor_data_offset overflow in " + path.string());
+    }
+    tensor_data_offset = ((cursor + alignment - 1) / alignment) * alignment;
+  }
+};
+
+std::string SharedInitializerFileIdentity(const fs::path& path) {
+#ifndef _WIN32
+  struct stat file_info = {};
+  if (::stat(path.c_str(), &file_info) == 0) {
+    return std::to_string(file_info.st_dev) + ":" + std::to_string(file_info.st_ino);
+  }
+  return path.string();
+#else
+  return fs::path{std::filesystem::canonical(path.c_str()).native()}.string();
+#endif
+}
+
+std::mutex g_gguf_files_mutex;
+std::unordered_map<std::string, std::weak_ptr<GgufFileEntry>> g_gguf_files;
+
+std::shared_ptr<GgufFileEntry> GetOrOpenGgufFile(const fs::path& path) {
+  const std::string key = SharedInitializerFileIdentity(path);
+  std::lock_guard lock{g_gguf_files_mutex};
+  if (auto it = g_gguf_files.find(key); it != g_gguf_files.end()) {
+    if (auto existing = it->second.lock()) {
+      return existing;
+    }
+  }
+  auto entry = std::make_shared<GgufFileEntry>(path, key);
+  g_gguf_files[key] = entry;
+  return entry;
+}
+
 // Session-option config keys whose values are file/folder path references. When a model is loaded
 // from a package these may be sha256: shared-asset URIs or relative paths, so their values are
 // resolved against the model root (Config::ResolvePath) before reaching ORT.
@@ -56,21 +583,55 @@ bool IsPathValuedSessionOption(std::string_view key) {
          key == kOrtSessionOptionEpContextFilePath;
 }
 
+// Adds a string-valued session config entry, resolving the value of a path-valued key against the model root.
+void AddSessionConfigEntry(const Config& config, OrtSessionOptions& session_options, const std::string& key,
+                           const std::string& value) {
+  if (!value.empty() && IsPathValuedSessionOption(key)) {
+    const std::string resolved = config.ResolvePath(value).string();
+    session_options.AddConfigEntry(key.c_str(), resolved.c_str());
+  } else {
+    session_options.AddConfigEntry(key.c_str(), value.c_str());
+  }
+}
+
 }  // namespace
 
-State::State(const GeneratorParams& params, const Model& model)
+State::State(const GeneratorParams& params, const Model& model, DeviceInterface* session_device)
     : model_{model},
       params_{params.shared_from_this()},
+      p_session_device_{session_device ? session_device : model.p_device_},
+      // p_device_inputs_ was picked for the model's device (e.g. CPU for WebGPU without graph
+      // capture), so only a state on that device may use it.
+      p_session_device_inputs_{p_session_device_ == model.p_device_ ? model.p_device_inputs_ : p_session_device_},
       run_options_{OrtRunOptions::Create()},
       extra_outputs_{*this} {
-  // Generate a random id for graph capture
+  // Reserve the default (1-token) decode capture identity.
   if (params_->use_graph_capture) {
-    std::random_device rd;
-    std::mt19937 gen(rd());
-    std::uniform_int_distribution<> dis(1, INT_MAX);
-    graph_id_value_ = dis(gen);
-    graph_id_ = std::to_string(graph_id_value_);
+    GraphIdForLength(1, 0);
   }
+}
+
+int State::GraphIdForLength(int graph_capture_length, int graph_capture_variant) {
+  // Activation is additive: each successful SetActiveAdapter appends one name.
+  // Replaying an older adapter set would bypass the new inputs and kernel selection.
+  const auto known_ids = graph_ids_.size();
+  const int id = graph_ids_.Id({static_cast<size_t>(graph_capture_length), static_cast<size_t>(graph_capture_variant),
+                                adapter_names_.size()});
+  if (g_log.enabled && g_log.graph_capture) {
+    if (graph_ids_.size() != known_ids) {
+      Log("graph_capture") << "State graph id=" << id << " length=" << graph_capture_length
+                           << " variant=" << graph_capture_variant << " adapters=" << adapter_names_.size() << std::endl;
+    } else if (id < 0 && !graph_capture_fallback_logged_) {
+      Log("graph_capture") << "State graph capture fallback: "
+                           << (graph_ids_.size() >= GraphAnnotationIds::kMaxCapturedShapes
+                                   ? "capture budget exhausted"
+                                   : "annotation IDs exhausted")
+                           << "; running new keys without capture (" << graph_ids_.size() << "/"
+                           << GraphAnnotationIds::kMaxCapturedShapes << " keys assigned)" << std::endl;
+      graph_capture_fallback_logged_ = true;
+    }
+  }
+  return id;
 }
 
 void State::DumpInputs() {
@@ -95,13 +656,15 @@ void State::DumpOutputs() {
   }
 }
 
-void State::Run(OrtSession& session, bool graph_capture_this_run) {
+void State::Run(OrtSession& session, bool graph_capture_this_run, int graph_capture_length,
+                int graph_capture_variant, OrtIoBinding* binding) {
   DurationTrace trace{"State::Run"};
 
   if (params_->use_graph_capture) {
     graph_capture_session_ = &session;
     if (graph_capture_this_run) {
-      run_options_->AddConfigEntry("gpu_graph_id", graph_id_.c_str());
+      run_options_->AddConfigEntry("gpu_graph_id",
+                                   std::to_string(GraphIdForLength(graph_capture_length, graph_capture_variant)).c_str());
     } else {
       run_options_->AddConfigEntry("gpu_graph_id", "-1");
     }
@@ -138,22 +701,25 @@ void State::Run(OrtSession& session, bool graph_capture_this_run) {
     run_options_->AddConfigEntry("disable_synchronize_execution_providers", "1");
   }
 
-  session.Run(run_options_.get(), input_names_.data(), inputs_.data(), input_names_.size(),
-              output_names_.data(), outputs_.data(), output_names_.size());
+  if (binding) {
+    session.Run(run_options_.get(), *binding);
+    binding->SynchronizeOutputs();
+  } else {
+    session.Run(run_options_.get(), input_names_.data(), inputs_.data(), input_names_.size(),
+                output_names_.data(), outputs_.data(), output_names_.size());
+  }
 
   extra_outputs_.RegisterOutputs();
 
   DumpOutputs();
 }
 
-void State::SetRunOption(const char* key, const char* value) {
+void ApplyRunOption(OrtRunOptions& run_options, const char* key, const char* value) {
   if (strcmp(key, "terminate_session") == 0) {
     if (strcmp(value, "0") == 0) {
-      session_terminated_ = false;
-      run_options_->UnsetTerminate();
+      run_options.UnsetTerminate();
     } else if (strcmp(value, "1") == 0) {
-      session_terminated_ = true;
-      run_options_->SetTerminate();
+      run_options.SetTerminate();
     } else {
       // Value not expected
       throw std::runtime_error(std::string("terminate_session key value unexpected: ") + value);
@@ -162,20 +728,27 @@ void State::SetRunOption(const char* key, const char* value) {
   } else if (strcmp(key, "enable_profiling") == 0) {
 #if ORT_API_VERSION >= 25
     if (strcmp(value, "0") == 0) {
-      run_options_->DisableProfiling();
+      run_options.DisableProfiling();
     } else {
       // Enable run-level profiling. The profiling output file is named: <prefix>_<timestamp>.json
       // Value "1" uses the default prefix; any other value is treated as a custom prefix.
       constexpr const char* default_profile_prefix = "onnxruntime_run_profile";
       const char* prefix = (strcmp(value, "1") == 0) ? default_profile_prefix : value;
-      run_options_->EnableProfiling(fs::path(prefix).c_str());
+      run_options.EnableProfiling(fs::path(prefix).c_str());
     }
 #else
     throw std::runtime_error("enable_profiling requires ONNX Runtime 1.25 or later");
 #endif
     return;
   }
-  run_options_->AddConfigEntry(key, value);
+  run_options.AddConfigEntry(key, value);
+}
+
+void State::SetRunOption(const char* key, const char* value) {
+  ApplyRunOption(*run_options_, key, value);
+  if (strcmp(key, "terminate_session") == 0) {
+    session_terminated_ = strcmp(value, "1") == 0;
+  }
 }
 
 /*
@@ -235,16 +808,19 @@ State::~State() {
   // in try/catch because destructors must not throw -- a throw during unwinding
   // would call std::terminate.
 #if ORT_API_VERSION >= 27
-  if (graph_capture_session_ && graph_id_value_ > 0) {
-    try {
-      graph_capture_session_->ReleaseCapturedGraph(graph_id_value_);
-    } catch (...) {
-      // Best-effort cleanup; swallow to keep the destructor non-throwing.
-      if (g_log.enabled && g_log.ort_lib) {
-        Log("ort_lib") << "ReleaseCapturedGraph(id=" << graph_id_value_
-                       << ") failed: unknown exception" << std::endl;
+  if (graph_capture_session_) {
+    // Include captures from earlier adapter sets, as well as all input lengths.
+    graph_ids_.ForEachAssignedId([&](int id_value) {
+      try {
+        graph_capture_session_->ReleaseCapturedGraph(id_value);
+      } catch (...) {
+        // Best-effort cleanup; swallow to keep the destructor non-throwing.
+        if (g_log.enabled && g_log.ort_lib) {
+          Log("ort_lib") << "ReleaseCapturedGraph(id=" << id_value
+                         << ") failed: unknown exception" << std::endl;
+        }
       }
-    }
+    });
   }
 #endif
 
@@ -255,187 +831,9 @@ State::~State() {
   }
 }
 
-std::vector<int32_t> PadInputs(std::span<std::span<const int32_t>> sequences, int32_t pad_token_id) {
-  bool pad_right_{true};
-
-  size_t max_length = 0;
-  for (auto& sequence : sequences)
-    max_length = std::max(max_length, sequence.size());
-
-  std::vector<int32_t> result(max_length * sequences.size());
-  std::span<int32_t> result_span(result);
-
-  // Copy and pad the sequences with pad_token_id
-  for (size_t i = 0; i < sequences.size(); i++) {
-    auto output_span = result_span.subspan(i * max_length, max_length);
-    auto input_span = sequences[i];
-
-    auto pad_count = max_length - input_span.size();
-    if (pad_right_) {
-      std::copy(input_span.begin(), input_span.end(), output_span.begin());
-      std::fill(output_span.end() - pad_count, output_span.end(), pad_token_id);
-    } else {
-      std::fill(output_span.begin(), output_span.begin() + pad_count, pad_token_id);
-      std::copy(input_span.begin(), input_span.end(), output_span.begin() + pad_count);
-    }
-  }
-
-  return result;
-}
-
 void CheckResult(extError_t error) {
   if (error != kOrtxOK)
     throw std::runtime_error(OrtxGetLastErrorMessage());
-}
-
-TokenizerStream::TokenizerStream(const Tokenizer& tokenizer)
-    : tokenizer_{tokenizer.shared_from_this()} {
-  CheckResult(OrtxCreate(kOrtxKindDetokenizerCache, cache_.Address()));
-}
-
-const std::string& TokenizerStream::Decode(int32_t token) {
-  const char* string;
-  CheckResult(OrtxDetokenizeCached(tokenizer_->tokenizer_, cache_, token, &string));
-  chunk_ = string;
-  return chunk_;
-}
-
-Tokenizer::Tokenizer(Config& config) : bos_token_id_{config.model.bos_token_id},
-                                       eos_token_id_{config.model.eos_token_id},
-                                       pad_token_id_{config.model.pad_token_id},
-                                       bot_token_id_{config.model.bot_token_id},
-                                       eot_token_id_{config.model.eot_token_id},
-                                       bor_token_id_{config.model.bor_token_id},
-                                       eor_token_id_{config.model.eor_token_id} {
-  // Default tokenizer options
-  const char* keys[] = {"add_special_tokens", "skip_special_tokens"};
-  const char* values[] = {"false", "true"};
-
-  // Resolve tokenizer_dir (may be empty, relative, absolute, or a "sha256:" shared-asset reference).
-  const fs::path tokenizer_dir = config.ResolvePath(config.model.tokenizer_dir);
-  CheckResult(OrtxCreateTokenizerWithOptions(tokenizer_.Address(), tokenizer_dir.string().c_str(), keys, values, 2));
-
-  // Resolve any unset bot/eot/bor/eor IDs via model-type fallback strings.
-  // Resolve any unset bot/eot/bor/eor IDs via model-type fallback.
-  if (!bot_token_id_) bot_token_id_ = ResolveFallbackTokenId(config.model.type, std::string(Config::Defaults::BotTokenIdName), *this);
-  if (!eot_token_id_) eot_token_id_ = ResolveFallbackTokenId(config.model.type, std::string(Config::Defaults::EotTokenIdName), *this);
-  if (!bor_token_id_) bor_token_id_ = ResolveFallbackTokenId(config.model.type, std::string(Config::Defaults::BorTokenIdName), *this);
-  if (!eor_token_id_) eor_token_id_ = ResolveFallbackTokenId(config.model.type, std::string(Config::Defaults::EorTokenIdName), *this);
-}
-
-int32_t Tokenizer::GetBotTokenId() const {
-  if (!bot_token_id_) throw std::runtime_error("bot_token_id is not defined for this model");
-  return *bot_token_id_;
-}
-
-int32_t Tokenizer::GetEotTokenId() const {
-  if (!eot_token_id_) throw std::runtime_error("eot_token_id is not defined for this model");
-  return *eot_token_id_;
-}
-
-int32_t Tokenizer::GetBorTokenId() const {
-  if (!bor_token_id_) throw std::runtime_error("bor_token_id is not defined for this model");
-  return *bor_token_id_;
-}
-
-int32_t Tokenizer::GetEorTokenId() const {
-  if (!eor_token_id_) throw std::runtime_error("eor_token_id is not defined for this model");
-  return *eor_token_id_;
-}
-
-std::unique_ptr<TokenizerStream> Tokenizer::CreateStream() const {
-  return std::make_unique<TokenizerStream>(*this);
-}
-
-void Tokenizer::UpdateOptions(const char* const* keys, const char* const* values, size_t num_options) {
-  // Tap into ORT Extensions API
-  CheckResult(OrtxUpdateTokenizerOptions(tokenizer_, const_cast<const char**>(keys), const_cast<const char**>(values), num_options));
-}
-
-std::vector<int32_t> Tokenizer::Encode(const char* text) const {
-  OrtxPtr<OrtxTokenId2DArray> ids;
-  CheckResult(OrtxTokenize(tokenizer_, &text, 1, ids.Address()));
-
-  const extTokenId_t* tokens;
-  size_t count;
-  CheckResult(OrtxTokenId2DArrayGetItem(ids, 0, &tokens, &count));
-  return {tokens, tokens + count};
-}
-
-std::string Tokenizer::Decode(std::span<const int32_t> tokens) const {
-  OrtxPtr<OrtxStringArray> ortx_string_array;
-  CheckResult(OrtxDetokenize1D(tokenizer_, reinterpret_cast<const uint32_t*>(tokens.data()), tokens.size(), ortx_string_array.Address()));
-
-  const char* string;
-  CheckResult(OrtxStringArrayGetItem(ortx_string_array, 0, &string));
-  return string;
-}
-
-std::string Tokenizer::ApplyChatTemplate(const char* template_str, const char* messages, const char* tools, bool add_generation_prompt) const {
-  ort_extensions::OrtxObjectPtr<OrtxTensorResult> templated_text;
-  CheckResult(OrtxApplyChatTemplate(tokenizer_, template_str, messages, tools, templated_text.ToBeAssigned(), add_generation_prompt, false /*tokenize*/));
-
-  ort_extensions::OrtxObjectPtr<OrtxTensor> tensor;
-  CheckResult(OrtxTensorResultGetAt(templated_text.get(), 0, tensor.ToBeAssigned()));
-
-  const char* text_ptr{};
-  CheckResult(OrtxGetTensorData(tensor.get(), reinterpret_cast<const void**>(&text_ptr), nullptr, nullptr));
-
-  return text_ptr;
-}
-
-std::vector<int32_t> Tokenizer::EncodeBatch(std::span<const std::string> strings) const {
-  std::vector<std::vector<int32_t>> sequences;
-  std::vector<std::span<const int32_t>> span_sequences;
-  for (size_t i = 0; i < strings.size(); i++) {
-    sequences.emplace_back(Encode(strings[i].c_str()));
-    span_sequences.emplace_back(sequences.back());
-  }
-
-  return PadInputs(span_sequences, pad_token_id_);
-}
-
-std::shared_ptr<Tensor> Tokenizer::EncodeBatch(std::span<const char*> strings) const {
-  if (strings.empty()) {
-    throw std::runtime_error("EncodeBatch: input strings must not be empty");
-  }
-  for (size_t i = 0; i < strings.size(); i++) {
-    if (strings[i] == nullptr) {
-      throw std::runtime_error("EncodeBatch: input string at index " + std::to_string(i) + " must not be null");
-    }
-  }
-
-  std::vector<std::vector<int32_t>> sequences;
-  std::vector<std::span<const int32_t>> span_sequences;
-  for (size_t i = 0; i < strings.size(); i++) {
-    sequences.emplace_back(Encode(strings[i]));
-    span_sequences.emplace_back(sequences.back());
-  }
-
-  auto encoded = PadInputs(span_sequences, pad_token_id_);  // TODO: Pad directly into tensor vs copying?
-
-  auto shape = std::array<int64_t, 2>{static_cast<int64_t>(strings.size()), static_cast<int64_t>(encoded.size() / strings.size())};
-  auto ort_tensor_ = OrtValue::CreateTensor<int32_t>(Ort::Allocator::GetWithDefaultOptions(), shape);
-  auto tensor = std::make_shared<Tensor>(std::move(ort_tensor_));
-  std::copy(encoded.begin(), encoded.end(), tensor->GetMutableData<int32_t>());
-
-  return tensor;
-}
-
-std::vector<std::string> Tokenizer::DecodeBatch(std::span<const int32_t> sequences, size_t count) const {
-  if (sequences.size() % count != 0)
-    throw std::runtime_error("DecodeBatch: sequences must be evenly divisible by the count");
-  size_t sequence_length = sequences.size() / count;
-  std::vector<std::string> strings;
-  for (size_t i = 0; i < count; i++)
-    strings.emplace_back(Decode(sequences.subspan(sequence_length * i, sequence_length)));
-  return strings;
-}
-
-int32_t Tokenizer::TokenToTokenId(const char* token) const {
-  extTokenId_t token_id;
-  CheckResult(OrtxConvertTokenToId(tokenizer_, token, &token_id));
-  return token_id;
 }
 
 // Since Python/Others can and will hold onto a generator object past the model object's lifetime we need to ensure
@@ -458,14 +856,10 @@ void EnsureDeviceOrtInit(DeviceInterface& device, const Config& config) {
   // re-use it for all models.
   // This ensures memory allocated on-device for model inputs/outputs is valid for the lifetime of GenAI.
 
-  // Names for the device types used by 'SetProviderSessionOptions'
-  static const char* device_type_names[] = {"CPU (Not used, see above)", "cuda", "DML", "WebGPU", "QNN", "QNN", "OpenVINO (Not used, see above)", "NvTensorRtRtx", "RyzenAI"};
-  static_assert(std::size(device_type_names) == static_cast<size_t>(DeviceType::MAX));
-
   // Create an OrtSessionOptions and set the options to use the DeviceType we're using here
   auto session_options = OrtSessionOptions::Create();
   std::vector<Config::ProviderOptions> provider_options_list;
-  const char* provider_name = device_type_names[static_cast<int>(type)];
+  std::string provider_name = device.GetExecutionProviderName();
   Config::ProviderOptions init_session_provider_options{provider_name, {}};
 
   // Look up the user-supplied provider options entry for this provider (if any),
@@ -475,22 +869,28 @@ void EnsureDeviceOrtInit(DeviceInterface& device, const Config& config) {
   const auto& user_provider_options_list = config.model.decoder.session_options.provider_options;
   const auto user_provider_options_it = std::find_if(
       user_provider_options_list.begin(), user_provider_options_list.end(),
-      [provider_name](const Config::ProviderOptions& po) { return po.name == provider_name; });
+      [&provider_name](const Config::ProviderOptions& po) { return po.name == provider_name; });
   const Config::ProviderOptions* user_provider_options =
       user_provider_options_it != user_provider_options_list.end() ? &*user_provider_options_it : nullptr;
   if (user_provider_options)
     init_session_provider_options.device_filtering_options = user_provider_options->device_filtering_options;
 
   device.ShapeInitSessionProviderOptions(init_session_provider_options, user_provider_options);
+  if (type == DeviceType::WEBGPU) {
+    // Native provider factories capture this option when appended, before options are cloned.
+    init_session_provider_options.options.emplace_back("enableGraphCapture", "0");
+  }
 
   provider_options_list.emplace_back(std::move(init_session_provider_options));
-  const std::vector<std::string> providers{device_type_names[static_cast<int>(type)]};
+  const std::vector<std::string> providers{provider_name};
   SetProviderSessionOptions(*session_options, providers, provider_options_list, true, config);
   session_options->SetLogSeverityLevel(ORT_LOGGING_LEVEL_ERROR);  // Errors only here, as warnings are not useful to the user
 
   const auto trivial_model = GetTrivialModel();
   allocator.session_ = OrtSession::Create(GetOrtEnv(), trivial_model.data(), trivial_model.size(), session_options.get());
 
+  // Bind the allocator to the selected device rather than assuming device 0.
+  allocator.device_id_ = device.GetDeviceId(user_provider_options);
   try {
     auto memory_info = device.GetMemoryInfo();
     allocator.allocator_ = Ort::Allocator::Create(*allocator.session_, *memory_info);
@@ -502,6 +902,49 @@ void EnsureDeviceOrtInit(DeviceInterface& device, const Config& config) {
     throw std::runtime_error("Unexpected failure to create device memory allocator for " + to_string(type));
   }
   device.InitOrt(*Ort::api, *allocator.allocator_);
+
+  // Let the device set up any additional allocators it offers (e.g. host-accessible memory for
+  // decode inputs). Devices that offer none leave the defaults in place.
+  device.InitDeviceAllocators(user_provider_options, allocator.device_id_);
+  allocator.host_accessible_allocator_ = device.GetHostAccessibleAllocator();
+  if (type == DeviceType::WEBGPU) {
+    allocator.session_options_ = std::move(session_options);
+  }
+}
+
+// Update provider options using values from a parent if they are not already specified in the child.
+// Used for pipeline models that opt in to inheritance to ensure that top-level provider options are
+// communicated into the options for those component models.
+static void InheritParentProviderOptions(const std::vector<Config::ProviderOptions>& parent_provider_options,
+                                         std::vector<Config::ProviderOptions>& child_provider_options) {
+  std::unordered_set<std::string> child_ep_option_keys;
+  for (const auto& parent_provider_option : parent_provider_options) {
+    auto child_provider_option_it = std::find_if(
+        child_provider_options.begin(),
+        child_provider_options.end(),
+        [&parent_provider_option](const Config::ProviderOptions& po) { return po.name == parent_provider_option.name; });
+    if (child_provider_option_it == child_provider_options.end()) {
+      // Child has no provider option for this provider, so just copy from parent.
+      child_provider_options.emplace_back(parent_provider_option);
+    } else {
+      // Use device filtering options from parent if not already set
+      if (!child_provider_option_it->device_filtering_options.has_value()) {
+        child_provider_option_it->device_filtering_options = parent_provider_option.device_filtering_options;
+      }
+
+      // Merge parent EP provider options
+      child_ep_option_keys.clear();
+      for (const auto& opt : child_provider_option_it->options) {
+        child_ep_option_keys.insert(opt.first);
+      }
+
+      for (const auto& parent_opt : parent_provider_option.options) {
+        if (child_ep_option_keys.find(parent_opt.first) == child_ep_option_keys.end()) {
+          child_provider_option_it->options.emplace_back(parent_opt);
+        }
+      }
+    }
+  }
 }
 
 void SessionInfo::Add(OrtSession& session) {
@@ -585,6 +1028,19 @@ std::vector<const char*> SessionInfo::GetOutputSymbolicShape(const std::string& 
 Model::Model(std::unique_ptr<Config> config) : config_{std::move(config)} {
   CreateSessionOptions();
   EnsureDeviceOrtInit(*p_device_, *config_);
+  if (config_->engine.dynamic_batching &&
+      config_->engine.dynamic_batching->device_memory_budget_bytes &&
+      p_device_->GetType() == DeviceType::CUDA) {
+    size_t free_bytes, total_bytes;
+    p_device_->GetAvailableMemory(free_bytes, total_bytes);
+    device_memory_budget_initial_free_bytes_ = free_bytes;
+  }
+  AddSharedInitializers();
+  AddGgufInitializers(*session_options_);
+
+  // Inputs-only interface backed by a host-accessible allocation, so the CPU updates the small
+  // decode inputs in place with no per-step roundtrip. Null if the device offers no such allocator.
+  DeviceInterface* p_host_accessible_inputs = p_device_->GetHostAccessibleDevice();
 
   // Only CUDA, TRT-RTX, RyzenAI and DML does every input on the device
   // For WebGPU, use device memory only if graph capture is enabled, otherwise use CPU
@@ -592,8 +1048,13 @@ Model::Model(std::unique_ptr<Config> config) : config_{std::move(config)} {
       p_device_->GetType() == DeviceType::RyzenAI ||
       (p_device_->GetType() == DeviceType::WEBGPU && IsGraphCaptureEnabled(config_->model.decoder.session_options)))
     p_device_inputs_ = p_device_;
+  else if (p_host_accessible_inputs)
+    p_device_inputs_ = p_host_accessible_inputs;
   else
     p_device_inputs_ = GetDeviceInterface(DeviceType::CPU);
+
+  // Logits are read back on the CPU every step, which is slow from a host-accessible allocation.
+  p_device_logits_ = (p_device_->GetType() == DeviceType::AMDGPU) ? GetDeviceInterface(DeviceType::CPU) : p_device_inputs_;
 
   // Search and sampling are performed on the CPU for all device types,
   // except for CUDA and NvTensorRtRtx, where this is performed on the device.
@@ -605,11 +1066,244 @@ Model::Model(std::unique_ptr<Config> config) : config_{std::move(config)} {
 
   // The kvcache is always allocated in device memory
   p_device_kvcache_ = p_device_;
+
+  // Acquire the shared AMDGPU singleton, released in ~Model. Done last, after everything that can
+  // throw: a failed construction never runs ~Model, so acquiring earlier would pin the device forever.
+  if (p_device_->GetType() == DeviceType::AMDGPU)
+    AcquireAMDGPUInterface();
+}
+
+void Model::AddSharedInitializers() {
+  if (config_->memory_assets_only_ && !config_->model.decoder.shared_initializers.empty()) {
+    throw std::runtime_error("Memory-only loading does not support shared initializer descriptors.");
+  }
+
+  for (const auto& initializer : config_->model.decoder.shared_initializers) {
+    if (initializer.name.empty() || initializer.data_file.empty() || initializer.length.empty() ||
+        initializer.shape.empty() || initializer.data_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED) {
+      throw std::runtime_error("Invalid shared initializer metadata for '" + initializer.name + "'.");
+    }
+
+    const fs::path data_path = config_->ResolvePath(initializer.data_file);
+    const std::string data_path_string = data_path.string();
+    const uint64_t offset = initializer.offset.empty() ? 0 : std::stoull(initializer.offset);
+    const size_t length = static_cast<size_t>(std::stoull(initializer.length));
+    const auto data_type = static_cast<ONNXTensorElementDataType>(initializer.data_type);
+    // Generic CPU-backed providers need not expose device-only memory metadata.
+    auto memory_info = p_device_->GetType() == DeviceType::CPU
+                           ? OrtMemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault)
+                           : p_device_->GetMemoryInfo();
+
+    std::ostringstream key;
+    key << SharedInitializerFileIdentity(data_path) << ':' << offset << ':' << length << ':'
+        << initializer.data_type << ':'
+        << memory_info->GetAllocatorName() << ':'
+        << memory_info->GetDeviceType() << ':' << memory_info->GetDeviceId();
+    for (int64_t dimension : initializer.shape) {
+      key << ':' << dimension;
+    }
+
+    std::shared_ptr<SharedInitializerEntry> entry;
+    {
+      std::lock_guard lock{g_shared_initializers_mutex};
+      if (auto it = g_shared_initializers.find(key.str()); it != g_shared_initializers.end()) {
+        entry = it->second.lock();
+      }
+
+      if (!entry) {
+        std::ifstream input{data_path_string, std::ios::binary};
+        if (!input) {
+          throw std::runtime_error("Failed to open shared initializer data file: " + data_path_string);
+        }
+        input.seekg(static_cast<std::streamoff>(offset));
+        std::vector<uint8_t> bytes(length);
+        input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(length));
+        if (input.gcount() != static_cast<std::streamsize>(length)) {
+          throw std::runtime_error("Failed to read shared initializer '" + initializer.name + "' from " +
+                                   data_path_string);
+        }
+
+        entry = std::make_shared<SharedInitializerEntry>();
+        entry->device_data = p_device_->Allocate<uint8_t>(length);
+        entry->device_data.CopyFromCpu(bytes);
+        entry->shared_view = OrtValue::CreateTensor(
+            *memory_info, entry->device_data.Span().data(), length, initializer.shape, data_type);
+        g_shared_initializers[key.str()] = entry;
+      }
+    }
+
+    session_options_->AddInitializer(initializer.name.c_str(), *entry->shared_view);
+    shared_initializer_entries_.push_back(std::move(entry));
+  }
+}
+
+void Model::AddGgufInitializers(OrtSessionOptions& session_options) {
+  auto gguf_cfg = config_->model.decoder.gguf_initializers;
+  if (!gguf_cfg.config_file.empty()) {
+    if (config_->memory_assets_only_) {
+      throw std::runtime_error("Memory-only loading does not support GGUF initializer files.");
+    }
+    const fs::path cfg_path = config_->ResolvePath(gguf_cfg.config_file);
+    Config::Model::GgufInitializers loaded;
+    LoadGgufInitializersConfig(cfg_path, loaded);
+    if (gguf_cfg.has_share) {
+      loaded.share = gguf_cfg.share;
+      loaded.has_share = true;
+    }
+    loaded.files.insert(loaded.files.end(), gguf_cfg.files.begin(), gguf_cfg.files.end());
+    loaded.tensors.insert(loaded.tensors.end(), gguf_cfg.tensors.begin(), gguf_cfg.tensors.end());
+    gguf_cfg = std::move(loaded);
+  }
+  if (gguf_cfg.tensors.empty()) {
+    return;
+  }
+  if (!config_->model.decoder.pipeline.empty()) {
+    throw std::runtime_error("GGUF initializers are not supported for pipelined decoders.");
+  }
+  // MoonshineStreamingModel replaces session_options_ after this registration and shares it across all of its
+  // sessions, so the mappings would be lost (and would not match the non-decoder graphs).
+  if (ModelType::IsStreamingEncDecASR(config_->model.type)) {
+    throw std::runtime_error("GGUF initializers are not supported for streaming_enc_dec_asr models.");
+  }
+  if (config_->memory_assets_only_) {
+    throw std::runtime_error("Memory-only loading does not support GGUF initializers.");
+  }
+
+  std::unordered_map<std::string, std::shared_ptr<GgufFileEntry>> opened_files;
+  std::vector<std::shared_ptr<GgufFileEntry>> ordered_files;
+  auto open_file = [&](const std::string& rel_file) -> std::shared_ptr<GgufFileEntry> {
+    if (auto it = opened_files.find(rel_file); it != opened_files.end()) {
+      return it->second;
+    }
+    const fs::path resolved = config_->ResolvePath(rel_file);
+    auto entry = GetOrOpenGgufFile(resolved);
+    opened_files.emplace(rel_file, entry);
+    shared_initializer_entries_.push_back(entry);
+    return entry;
+  };
+
+  for (const auto& f : gguf_cfg.files) {
+    auto entry = open_file(f);
+    if (std::find(ordered_files.begin(), ordered_files.end(), entry) == ordered_files.end()) {
+      ordered_files.push_back(std::move(entry));
+    }
+  }
+
+  auto cpu_memory_info = OrtMemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeCPU);
+  std::vector<std::string> ext_names;
+  ext_names.reserve(gguf_cfg.tensors.size());
+  std::vector<std::unique_ptr<OrtValue>> ext_values;
+  ext_values.reserve(gguf_cfg.tensors.size());
+
+  for (const auto& mapping : gguf_cfg.tensors) {
+    if (mapping.onnx_name.empty() || mapping.gguf_name.empty()) {
+      throw std::runtime_error("Invalid GGUF tensor mapping: onnx_name and gguf_name must be non-empty.");
+    }
+    const GgufFileEntry* matched_file = nullptr;
+    const GgufTensorInfo* matched_info = nullptr;
+    if (!mapping.file.empty()) {
+      auto file_entry = open_file(mapping.file);
+      if (auto it = file_entry->tensors.find(mapping.gguf_name); it != file_entry->tensors.end()) {
+        matched_file = file_entry.get();
+        matched_info = &it->second;
+      }
+    } else {
+      for (const auto& file_entry : ordered_files) {
+        if (auto it = file_entry->tensors.find(mapping.gguf_name); it != file_entry->tensors.end()) {
+          if (matched_info != nullptr) {
+            throw std::runtime_error("Ambiguous GGUF tensor '" + mapping.gguf_name +
+                                     "' found in multiple GGUF files; specify 'file' in mapping.");
+          }
+          matched_file = file_entry.get();
+          matched_info = &it->second;
+        }
+      }
+    }
+    if (matched_info == nullptr) {
+      throw std::runtime_error("GGUF tensor '" + mapping.gguf_name + "' for ONNX initializer '" +
+                               mapping.onnx_name + "' was not found in configured GGUF file(s).");
+    }
+
+    const GgufTensorView tensor = matched_file->Resolve(*matched_info);
+    const auto data_type = mapping.data_type != 0
+                               ? static_cast<ONNXTensorElementDataType>(mapping.data_type)
+                               : tensor.default_dtype;
+    const auto& shape = mapping.has_shape || !mapping.shape.empty() ? mapping.shape : tensor.default_shape;
+    size_t expected_bytes = OrtElementByteSize(data_type);
+    for (int64_t d : shape) {
+      if (d < 0) {
+        throw std::runtime_error("Negative dimension in GGUF initializer shape for '" + mapping.onnx_name + "'");
+      }
+      const size_t dim = static_cast<size_t>(d);
+      if (dim > 0 && expected_bytes > std::numeric_limits<size_t>::max() / dim) {
+        throw std::runtime_error("Byte size overflow in GGUF initializer shape for '" + mapping.onnx_name + "'");
+      }
+      expected_bytes *= dim;
+    }
+    if (expected_bytes != tensor.n_bytes) {
+      throw std::runtime_error("Byte size mismatch for GGUF initializer '" + mapping.onnx_name + "' -> '" +
+                               mapping.gguf_name + "': expected " + std::to_string(expected_bytes) +
+                               " bytes from shape/type, GGUF tensor has " + std::to_string(tensor.n_bytes) +
+                               " bytes.");
+    }
+
+    void* tensor_ptr = matched_file->mmap_base + tensor.data_offset;
+    auto cpu_view = OrtValue::CreateTensor(*cpu_memory_info, tensor_ptr, tensor.n_bytes, shape, data_type);
+    ext_names.push_back(mapping.onnx_name);
+    ext_values.push_back(std::move(cpu_view));
+
+    const bool share_tensor = mapping.has_share ? mapping.share : gguf_cfg.share;
+    if (share_tensor && p_device_ && p_device_->GetType() != DeviceType::CPU) {
+      // ~Model closes the global DML allocator while these entries (possibly held by other models) are still alive.
+      if (p_device_->GetType() == DeviceType::DML) {
+        throw std::runtime_error("GGUF initializer '" + mapping.onnx_name +
+                                 "' cannot use \"share\": true because device sharing is not supported on DML.");
+      }
+      auto memory_info = p_device_->GetMemoryInfo();
+      std::ostringstream key;
+      key << matched_file->identity << ':' << tensor.data_offset << ':' << tensor.n_bytes << ':'
+          << static_cast<int>(data_type) << ':' << memory_info->GetAllocatorName() << ':'
+          << memory_info->GetDeviceType() << ':' << memory_info->GetDeviceId();
+      for (int64_t dimension : shape) {
+        key << ':' << dimension;
+      }
+
+      std::shared_ptr<SharedInitializerEntry> shared_entry;
+      {
+        std::lock_guard lock{g_shared_initializers_mutex};
+        if (auto it = g_shared_initializers.find(key.str()); it != g_shared_initializers.end()) {
+          shared_entry = it->second.lock();
+        }
+        if (!shared_entry) {
+          shared_entry = std::make_shared<SharedInitializerEntry>();
+          shared_entry->device_data = p_device_->Allocate<uint8_t>(tensor.n_bytes);
+          // Uploads straight from the mapped file; device buffers keep no host staging copy afterwards.
+          shared_entry->device_data.CopyFromCpu(
+              std::span<const uint8_t>(static_cast<const uint8_t*>(tensor_ptr), tensor.n_bytes));
+          shared_entry->shared_view = OrtValue::CreateTensor(
+              *memory_info, shared_entry->device_data.Span().data(), tensor.n_bytes, shape, data_type);
+          g_shared_initializers[key.str()] = shared_entry;
+        }
+      }
+      session_options.AddInitializer(mapping.onnx_name.c_str(), *shared_entry->shared_view);
+      gguf_shared_device_data_.push_back(shared_entry->device_data);
+      shared_initializer_entries_.push_back(std::move(shared_entry));
+    }
+  }
+
+  session_options.AddConfigEntry("session.use_external_initializer_file_buffers_directly", "1");
+  session_options.AddExternalInitializers(ext_names, ext_values);
+  for (auto& value : ext_values) {
+    gguf_external_values_.push_back(std::move(value));
+  }
 }
 
 Model::~Model() {
+  // Snapshot the type before teardown: CloseDmlInterface() frees the singleton p_device_ points to,
+  // so reading p_device_->GetType() afterwards would be a use-after-free.
+  const DeviceType device_type = p_device_ ? p_device_->GetType() : DeviceType::CPU;
 #if USE_DML
-  if (p_device_->GetType() == DeviceType::DML) {
+  if (device_type == DeviceType::DML) {
     auto& allocator = GetOrtGlobals()->device_allocators_[static_cast<int>(DeviceType::DML)];
     allocator.session_.reset();
     allocator.allocator_.reset();
@@ -621,17 +1315,50 @@ Model::~Model() {
     CloseDmlInterface();
   }
 #endif
+  if (device_type == DeviceType::AMDGPU) {
+    // Drop EP factory references before unregistering the library, and release device-backed
+    // initializers while the AMDGPU allocator is still alive.
+    pipeline_session_options_.clear();
+    session_options_.reset();
+    gguf_external_values_.clear();
+    gguf_shared_device_data_.clear();
+    shared_initializer_entries_.clear();
+    CloseAMDGPUInterface();
+  }
 }
 
-void Model::CreateSessionOptionsFromConfig(const Config::SessionOptions& config_session_options,
-                                           OrtSessionOptions& session_options,
-                                           bool is_primary_session_options,
-                                           bool disable_graph_capture) {
+// Returns the device the session will run on: CPU when the options name no device-backed provider.
+// Non-primary options get CPU even when they name one, as SetProviderSessionOptions resolves no device for them.
+static DeviceInterface* AppendSessionProviders(Model& model,
+                                               const Config::SessionOptions& config_session_options,
+                                               OrtSessionOptions& session_options,
+                                               bool is_primary_session_options,
+                                               bool disable_graph_capture = false) {
+  auto session_device = SetProviderSessionOptions(session_options, config_session_options.providers,
+                                                  config_session_options.provider_options, is_primary_session_options,
+                                                  *model.config_, disable_graph_capture);
+
+  if (!model.p_device_) {
+    model.p_device_ = session_device;
+  } else if (session_device != nullptr && session_device->GetType() != model.p_device_->GetType()) {
+    throw std::runtime_error("Running a model with multiple providers is not supported. Encountered " +
+                             to_string(session_device->GetType()) + " and " + to_string(model.p_device_->GetType()));
+  }
+
+  return session_device ? session_device : GetDeviceInterface(DeviceType::CPU);
+}
+
+void ApplySessionOptionsFromConfig(
+    const Config& config,
+    const Config::SessionOptions& config_session_options,
+    OrtSessionOptions& session_options, bool cloned_from_parent) {
   // Default to a limit of 16 threads to optimize performance
   constexpr int min_thread_nums = 1;
   constexpr int max_thread_nums = 16;
   int num_of_cores = std::max(min_thread_nums, static_cast<int>(std::thread::hardware_concurrency() / 2));
-  session_options.SetIntraOpNumThreads(std::min(num_of_cores, max_thread_nums));
+  if (!cloned_from_parent) {
+    session_options.SetIntraOpNumThreads(std::min(num_of_cores, max_thread_nums));
+  }
 
   if (config_session_options.intra_op_num_threads.has_value()) {
     session_options.SetIntraOpNumThreads(config_session_options.intra_op_num_threads.value());
@@ -639,6 +1366,10 @@ void Model::CreateSessionOptionsFromConfig(const Config::SessionOptions& config_
 
   if (config_session_options.inter_op_num_threads.has_value()) {
     session_options.SetInterOpNumThreads(config_session_options.inter_op_num_threads.value());
+  }
+
+  if (config_session_options.use_deterministic_compute.has_value()) {
+    session_options.SetDeterministicCompute(config_session_options.use_deterministic_compute.value());
   }
 
   if (config_session_options.enable_cpu_mem_arena.has_value()) {
@@ -676,105 +1407,233 @@ void Model::CreateSessionOptionsFromConfig(const Config::SessionOptions& config_
    * Set all session options that are key-value pairs of strings.
    * Reference: https://github.com/microsoft/onnxruntime/blob/main/include/onnxruntime/core/session/onnxruntime_session_options_config_keys.h
    */
-  for (auto& config_entry : config_session_options.config_entries) {
-    if (!config_entry.second.empty() && IsPathValuedSessionOption(config_entry.first)) {
-      const std::string resolved = config_->ResolvePath(config_entry.second).string();
-      session_options.AddConfigEntry(config_entry.first.c_str(), resolved.c_str());
-    } else {
-      session_options.AddConfigEntry(config_entry.first.c_str(), config_entry.second.c_str());
-    }
+  for (const auto& [key, value] : config_session_options.config_entries) {
+    AddSessionConfigEntry(config, session_options, key, value);
   }
 
-  // Register custom ops libraries only if explicitly configured
+  // Register custom ops libraries only if explicitly configured. custom_ops_library comes first, then every entry of
+  // custom_ops_libraries in order. All paths pass the allow-list checks before registration starts; registration then
+  // runs in order, so a later library load failure can still leave earlier libraries registered on session_options.
+  std::vector<std::string> custom_ops_libraries;
   if (config_session_options.custom_ops_library.has_value()) {
+    custom_ops_libraries.push_back(config_session_options.custom_ops_library.value());
+  }
+  custom_ops_libraries.insert(custom_ops_libraries.end(), config_session_options.custom_ops_libraries.begin(),
+                              config_session_options.custom_ops_libraries.end());
+
+  // Build the set of allowed directories once. The resolved library path must fall
+  // within one of these to prevent loading arbitrary libraries from disk.
+  std::vector<std::filesystem::path> allowed_dirs;
+  if (!custom_ops_libraries.empty()) {
+    if (config.memory_assets_only_) {
+      throw std::runtime_error("Memory-only loading does not support custom-ops library paths.");
+    }
     // Reference: https://github.com/microsoft/onnxruntime/blob/main/include/onnxruntime/core/session/onnxruntime_ep_device_ep_metadata_keys.h
     constexpr const char* const library_path_metadata_key_name = "library_path";
 
-    std::string custom_library_file_prefix = config_session_options.custom_ops_library.value();
+    // 1. GenAI model folder
+    std::error_code ec;
+    auto model_dir = std::filesystem::canonical(
+        std::filesystem::path(config.config_path.string()), ec);
+    if (!ec) allowed_dirs.push_back(model_dir);
 
-    // If relative path, try to resolve using multiple search locations
-    fs::path custom_library_path{custom_library_file_prefix};
-    if (custom_library_path.is_relative()) {
-      bool resolved = false;
+    // 2. EP library directories
+    {
+      size_t num_devices = 0;
+      const OrtEpDevice* const* device_ptrs = nullptr;
+      Ort::GetEpDevices(&GetOrtEnv(), &device_ptrs, &num_devices);
 
-      // First try: resolve relative to GenAI model folder (most intuitive for users)
-      fs::path model_relative_path = config_->config_path / custom_library_path;
-      if (fs::exists(model_relative_path)) {
-        custom_library_file_prefix = model_relative_path.string();
-        resolved = true;
-      }
+      for (size_t i = 0; i < num_devices; ++i) {
+        const OrtKeyValuePairs* keyvals = Ort::GetEpDeviceMetadata(device_ptrs[i]);
+        size_t num_entries = 0;
+        const char* const* keys = nullptr;
+        const char* const* values = nullptr;
+        Ort::GetKeyValuePairs(keyvals, &keys, &values, &num_entries);
 
-      // Second try: resolve relative to EP library directory (for system-wide installations)
-      if (!resolved) {
-        size_t num_devices = 0;
-        const OrtEpDevice* const* device_ptrs = nullptr;
-        Ort::GetEpDevices(&GetOrtEnv(), &device_ptrs, &num_devices);
-
-        for (size_t i = 0; i < num_devices && !resolved; ++i) {
-          const OrtKeyValuePairs* keyvals = Ort::GetEpDeviceMetadata(device_ptrs[i]);
-          size_t num_entries = 0;
-          const char* const* keys = nullptr;
-          const char* const* values = nullptr;
-          Ort::GetKeyValuePairs(keyvals, &keys, &values, &num_entries);
-
-          for (size_t kvi = 0; kvi < num_entries; kvi++) {
-            const std::string key = keys[kvi];
-            const std::string val = values[kvi];
-            if (key == library_path_metadata_key_name) {
-              fs::path ep_library_dir = fs::path(val).parent_path();
-              fs::path resolved_path = ep_library_dir / custom_library_path;
-              if (fs::exists(resolved_path)) {
-                custom_library_file_prefix = resolved_path.string();
-                resolved = true;
-                break;
-              }
-            }
+        for (size_t kvi = 0; kvi < num_entries; kvi++) {
+          if (std::string(keys[kvi]) == library_path_metadata_key_name) {
+            auto ep_dir = std::filesystem::canonical(std::filesystem::path(values[kvi]).parent_path(), ec);
+            if (!ec) allowed_dirs.push_back(ep_dir);
           }
         }
       }
     }
 
-    // Convert to fs::path for proper wide string handling on Windows
+    // 3. Current working directory
+    {
+      auto cwd = std::filesystem::current_path(ec);
+      if (!ec) {
+        auto cwd_canonical = std::filesystem::canonical(cwd, ec);
+        if (!ec) allowed_dirs.push_back(cwd_canonical);
+      }
+    }
+  }
+
+  std::vector<fs::path> validated_custom_ops_libraries;
+  std::vector<std::string> registered_library_names;
+  for (const std::string& configured_library : custom_ops_libraries) {
+    std::string custom_library_file_prefix = configured_library;
+
+    std::filesystem::path custom_library_path{custom_library_file_prefix};
+
+    // Reject path traversal components regardless of absolute/relative
+    if (custom_library_file_prefix.find("..") != std::string::npos) {
+      throw std::runtime_error("custom ops library must not contain path traversal (..): " + custom_library_file_prefix);
+    }
+
+    std::error_code ec;
+
+    // Resolve the library path. For relative paths, search allowed directories in order.
+    // For absolute paths, use as-is and validate against the allowlist.
+    bool resolved = false;
+    if (custom_library_path.is_relative()) {
+      for (const auto& dir : allowed_dirs) {
+        std::filesystem::path candidate = dir / custom_library_path;
+#if defined(_WIN32)
+        candidate = ResolveWindowsSharedLibraryPath(candidate);
+#endif
+        if (std::filesystem::exists(candidate, ec)) {
+          custom_library_file_prefix = std::filesystem::canonical(candidate).string();
+          resolved = true;
+          break;
+        }
+      }
+    } else {
+      // Absolute path — canonicalize and validate below
+      auto canonical_path = std::filesystem::canonical(custom_library_path, ec);
+      if (!ec && std::filesystem::exists(canonical_path, ec)) {
+        custom_library_file_prefix = canonical_path.string();
+        resolved = true;
+      }
+    }
+
+    // Entries that cannot be resolved are rejected rather than handed to the platform loader, which would search
+    // locations (e.g. LD_LIBRARY_PATH, PATH) that are not part of the allow-list.
+    if (!resolved) {
+      throw std::runtime_error(
+          "custom ops library was not found in any allowed directory (model folder, EP library directories, "
+          "current working directory): " +
+          configured_library);
+    }
+
+    // Validate that the resolved path is under one of the allowed directories
+    {
+      std::filesystem::path resolved_canonical =
+          std::filesystem::canonical(std::filesystem::path(custom_library_file_prefix), ec);
+      if (ec) {
+        throw std::runtime_error("Failed to canonicalize custom ops library path: " + custom_library_file_prefix);
+      }
+      bool in_allowed_dir = false;
+      auto resolved_str = resolved_canonical.string();
+      for (const auto& dir : allowed_dirs) {
+        auto dir_str = dir.string();
+        // Check that resolved path starts with the allowed directory prefix
+        if (resolved_str.size() >= dir_str.size() &&
+            resolved_str.compare(0, dir_str.size(), dir_str) == 0 &&
+            (resolved_str.size() == dir_str.size() ||
+             resolved_str[dir_str.size()] == std::filesystem::path::preferred_separator)) {
+          in_allowed_dir = true;
+          break;
+        }
+      }
+      if (!in_allowed_dir) {
+        throw std::runtime_error(
+            "custom ops library path is not within an allowed directory: " + custom_library_file_prefix);
+      }
+    }
+
+    // Convert to fs::path for proper wide string handling on Windows. A library that was already listed (for
+    // example in both custom_ops_library and custom_ops_libraries) is only registered once.
     fs::path custom_ops_lib_path(custom_library_file_prefix);
+    if (std::find(registered_library_names.begin(), registered_library_names.end(), custom_library_file_prefix) ==
+        registered_library_names.end()) {
+      registered_library_names.push_back(custom_library_file_prefix);
+      validated_custom_ops_libraries.push_back(std::move(custom_ops_lib_path));
+    }
+  }
+  // Path validation is complete; load and register each library in order.
+  for (const fs::path& custom_ops_lib_path : validated_custom_ops_libraries) {
     session_options.RegisterCustomOpsLibrary(custom_ops_lib_path.c_str());
   }
 
   if (config_session_options.graph_optimization_level.has_value()) {
     session_options.SetGraphOptimizationLevel(config_session_options.graph_optimization_level.value());
   }
+}
 
-  auto session_device = SetProviderSessionOptions(session_options, config_session_options.providers,
-                                                  config_session_options.provider_options, is_primary_session_options,
-                                                  *config_, disable_graph_capture);
-
-  if (!p_device_) {
-    p_device_ = session_device;
-  } else if (session_device != nullptr && session_device->GetType() != p_device_->GetType()) {
-    throw std::runtime_error("Running a model with multiple providers is not supported. Encountered " +
-                             to_string(session_device->GetType()) + " and " + to_string(p_device_->GetType()));
+DeviceInterface* Model::CreateSessionOptionsFromConfig(
+    const Config::SessionOptions& config_session_options,
+    OrtSessionOptions& session_options, bool is_primary_session_options,
+    bool disable_graph_capture, bool cloned_from_parent,
+    bool append_providers) {
+  ApplySessionOptionsFromConfig(*config_, config_session_options,
+                                session_options, cloned_from_parent);
+  if (!append_providers) {
+    return nullptr;
   }
+
+  return AppendSessionProviders(*this, config_session_options, session_options, is_primary_session_options,
+                                disable_graph_capture);
 }
 
 void Model::CreateSessionOptions() {
   session_options_ = OrtSessionOptions::Create();
 
-  CreateSessionOptionsFromConfig(config_->model.decoder.session_options, *session_options_, true);
+  CreateSessionOptionsFromConfig(config_->model.decoder.session_options,
+                                 *session_options_,
+                                 true,    // is_primary_session_options
+                                 false,   // disable_graph_capture
+                                 false,   // cloned_from_parent
+                                 false);  // append_providers. Note: providers are only appended to the main options after
+                                          //                         (potentially) cloning it for the pipeline models.
 
   for (auto& pipeline_model : config_->model.decoder.pipeline) {
     if (pipeline_model.session_options.has_value()) {
-      auto emplaced = pipeline_session_options_.emplace(pipeline_model.model_id, OrtSessionOptions::Create());
-      CreateSessionOptionsFromConfig(*pipeline_model.session_options, *emplaced.first->second, false);
+      Config::SessionOptions session_options = *pipeline_model.session_options;
+      if (pipeline_model.inherit_session_options) {
+        // Update config ProviderOptions for pipeline model with values from top-level options
+        InheritParentProviderOptions(config_->model.decoder.session_options.provider_options,
+                                     session_options.provider_options);
+      }
+
+      // When inheriting, clone the main OrtSessionOptions to use as the base, then overlay the options explicitly set
+      // for this pipeline model on top of it. Otherwise start from a fresh set of options.
+      auto emplaced = pipeline_model.inherit_session_options
+                          ? pipeline_session_options_.emplace(pipeline_model.model_id, session_options_->Clone())
+                          : pipeline_session_options_.emplace(pipeline_model.model_id, OrtSessionOptions::Create());
+      CreateSessionOptionsFromConfig(session_options,
+                                     *emplaced.first->second,
+                                     false,  // is_primary_session_options
+                                     false,  // disable_graph_capture
+                                     pipeline_model.inherit_session_options,
+                                     true);  // append_providers
     }
   }
+
+  // Append providers to the main session options only after cloning it for pipeline components, so that inheriting
+  // components do not get the top level providers appended twice.
+  AppendSessionProviders(*this, config_->model.decoder.session_options, *session_options_, true);
 
   // Fallback to CPU if no provider specific interface was set
   if (!p_device_)
     p_device_ = GetDeviceInterface(DeviceType::CPU);
+
+  // The runtime profile merges its session options into the decoder config entries, updating an entry in place or
+  // appending a new one. Apply only the entries it changed or added to the primary session options, resolved like the
+  // rest of the config. Replaying the others would undo that resolution and the provider setup above.
+  const auto entries_before_profile = config_->model.decoder.session_options.config_entries;
+  ApplyRuntimeProfileForSelectedDevice(*config_, *p_device_);
+  const auto& entries = config_->model.decoder.session_options.config_entries;
+  for (size_t i = 0; i < entries.size(); ++i) {
+    if (i >= entries_before_profile.size() || entries[i] != entries_before_profile[i]) {
+      AddSessionConfigEntry(*config_, *session_options_, entries[i].first, entries[i].second);
+    }
+  }
 }
 
 OrtSessionOptions* Model::GetSessionOptions(const std::string& model_id) const {
   auto session_options = pipeline_session_options_.find(model_id);
-  // Use the pipeline model session options id config defined it.
+  // Use the pipeline model session options if config defined it.
   if (session_options != pipeline_session_options_.end())
     return session_options->second.get();
 
@@ -782,9 +1641,39 @@ OrtSessionOptions* Model::GetSessionOptions(const std::string& model_id) const {
   return session_options_.get();
 }
 
-std::unique_ptr<OrtSession> Model::CreateSession(OrtEnv& ort_env, const std::string& model_filename, OrtSessionOptions* session_options) {
-  if (auto model_data_it = config_->model_data_spans_.find(model_filename);
-      model_data_it != config_->model_data_spans_.end()) {
+std::unique_ptr<OrtSession> Model::CreateSession(OrtEnv& ort_env, const std::string& model_filename,
+                                                 OrtSessionOptions* session_options, bool is_session_recreation) {
+  std::unique_ptr<OrtSession> session;
+  if (config_->memory_assets_only_) {
+    auto graph = config_->model_data_spans_.find(model_filename);
+    if (graph == config_->model_data_spans_.end() || graph->second.empty()) {
+      throw std::runtime_error("Memory asset bundle is missing graph: " + model_filename);
+    }
+    if (config_->external_data_spans_.empty()) {
+      throw std::runtime_error("Memory asset bundle is missing external initializer buffers.");
+    }
+    auto options = session_options->Clone();
+    std::vector<fs::path> paths;
+    std::vector<char*> buffers;
+    std::vector<size_t> lengths;
+    paths.reserve(config_->external_data_spans_.size());
+    for (const auto& [name, data] : config_->external_data_spans_) {
+      paths.emplace_back(name);
+      // ORT's C API takes char*, but direct-buffer mode does not modify inputs.
+      buffers.push_back(const_cast<char*>(reinterpret_cast<const char*>(data.data())));
+      lengths.push_back(data.size());
+    }
+    std::vector<const ORTCHAR_T*> names;
+    for (const auto& path : paths) {
+      names.push_back(path.c_str());
+    }
+    Ort::ThrowOnError(Ort::api->AddExternalInitializersFromFilesInMemory(
+        options.get(), names.data(), buffers.data(), lengths.data(), names.size()));
+    options->AddConfigEntry("session.use_external_initializer_file_buffers_directly", "1");
+    session = OrtSession::Create(ort_env, graph->second.data(),
+                                 graph->second.size(), options.get());
+  } else if (auto model_data_it = config_->model_data_spans_.find(model_filename);
+             !is_session_recreation && model_data_it != config_->model_data_spans_.end()) {
     // If model data was provided, load the model from memory
     if (model_data_it->second.empty()) {
       throw std::runtime_error("Failed to load model data from memory for " + model_filename);
@@ -798,19 +1687,22 @@ std::unique_ptr<OrtSession> Model::CreateSession(OrtEnv& ort_env, const std::str
       session_options->AddConfigEntry(kOrtSessionOptionsModelExternalInitializersFileFolderPath,
                                       external_initializers_path.string().c_str());
     }
-    return OrtSession::Create(ort_env, model_data_it->second.data(), model_data_it->second.size(), session_options);
+    session = OrtSession::Create(ort_env, model_data_it->second.data(), model_data_it->second.size(), session_options);
+  } else {
+    session = OrtSession::Create(ort_env, (config_->config_path / fs::path(model_filename)).c_str(), session_options);
   }
 
-  // Otherwise, load the model from the file system
-  return OrtSession::Create(ort_env, (config_->config_path / fs::path(model_filename)).c_str(), session_options);
-}
+  if (config_->model.decoder.state_groups &&
+      config_->model.decoder.pipeline.empty() &&
+      model_filename == config_->model.decoder.filename) {
+    SessionInfo decoder_session_info;
+    decoder_session_info.Add(*session);
+    ModelStateManifest::ResolveDisabledIndexerCapacity(
+        config_->model.decoder, decoder_session_info);
+    ModelStateManifest{config_->model.decoder}.ValidateSession(decoder_session_info);
+  }
 
-std::shared_ptr<Tokenizer> Model::CreateTokenizer() const {
-  return std::make_shared<Tokenizer>(*config_);
-}
-
-std::shared_ptr<MultiModalProcessor> Model::CreateMultiModalProcessor() const {
-  return std::make_shared<MultiModalProcessor>(*config_, session_info_);
+  return session;
 }
 
 bool Model::IsPruned() const {
@@ -869,25 +1761,49 @@ std::unique_ptr<Config> CreateConfig(OrtEnv& ort_env, const char* config_path, c
 }
 
 std::shared_ptr<Model> CreateModel(OrtEnv& ort_env, std::unique_ptr<Config> config) {
-  // Check if it's a pipeline model by checking if decoder.pipeline is configured
-  if ((config->model.type == "fara" || config->model.type == "qwen2_5_vl" || config->model.type == "qwen3_vl") && !config->model.decoder.pipeline.empty())
+  const bool text_only = ModelType::IsLLM(config->model.type);
+  if (text_only && (!config->model.vision.filename.empty() || !config->model.vision.pipeline.empty())) {
+    throw std::runtime_error(
+        "Text-only model type '" + config->model.type +
+        "' cannot configure a vision encoder. Export the complete vision-language model instead.");
+  }
+  if (config->model.type == "nemotron_bolt")
+    return std::make_shared<NemotronBoltModel>(std::move(config), ort_env);
+  if (config->model.draft)
+    return std::make_shared<SpeculativeDecodingModel>(std::move(config), ort_env);
+  if (!config->model.decoder.pipeline.empty() &&
+      (ModelType::IsVLM(config->model.type) || ModelType::IsMMM(config->model.type))) {
+    if (!ModelType::IsPipe(config->model.type))
+      throw std::runtime_error("Pipelined decoder is not supported for model type '" + config->model.type + "'");
     return std::make_shared<Qwen2_5_VL_PipelineModel>(std::move(config), ort_env);
-  if (config->model.type == "lfm2")
+  }
+  // Only paged exports have state groups; they run in the Engine, which takes a DecoderOnly_Model.
+  if (ModelType::IsLFM2(config->model.type) && !config->model.decoder.state_groups)
     return std::make_shared<LFM2_Model>(std::move(config), ort_env);
   if (config->model.type == "gpt2")
     return std::make_shared<Gpt_Model>(std::move(config), ort_env);
-  if (ModelType::IsLLM(config->model.type))
+  if (config->model.type == "qwen38_flash_graph")
+    return std::make_shared<Qwen38GraphModel>(std::move(config), ort_env);
+  if (text_only)
     return std::make_shared<DecoderOnly_Model>(std::move(config), ort_env);
+  if (ModelType::IsVLM(config->model.type) && config->engine.dynamic_batching) {
+    if (config->model.vision.filename.empty()) {
+      throw std::runtime_error("Packed vision requires an exported vision encoder.");
+    }
+    return std::make_shared<DecoderOnly_Model>(std::move(config), ort_env);
+  }
   if (ModelType::IsRNNT(config->model.type))
     return std::make_shared<NemotronSpeechModel>(std::move(config), ort_env);
+  if (ModelType::IsStreamingEncDecASR(config->model.type))
+    return std::make_shared<MoonshineStreamingModel>(std::move(config), ort_env);
   if (ModelType::IsTDT(config->model.type))
     return std::make_shared<ParakeetTdtModel>(std::move(config), ort_env);
+  if (config->model.type == "lfm2_audio")
+    return std::make_shared<MultiModalLanguageModel>(std::move(config), ort_env, /*vision=*/false, /*speech=*/true);
   if (ModelType::IsALM(config->model.type))
     return std::make_shared<WhisperModel>(std::move(config), ort_env);
   if (ModelType::IsVLM(config->model.type))
-    return std::make_shared<MultiModalLanguageModel>(std::move(config), ort_env, true, false);
-  if (ModelType::IsPipe(config->model.type))
-    return std::make_shared<DecoderOnlyPipelineModel>(std::move(config), ort_env);
+    return MultiModalLanguageModel::Create(std::move(config), ort_env, true, false);
   if (ModelType::IsMMM(config->model.type)) {
     // Auto-detect speech support: require both the speech ONNX model filename
     // and the preprocessing config to be present. If only one is set, throw
@@ -904,8 +1820,10 @@ std::shared_ptr<Model> CreateModel(OrtEnv& ort_env, std::unique_ptr<Config> conf
           "speech.config_filename is set but speech.filename is missing. "
           "Both are required for audio support.");
     }
-    return std::make_shared<MultiModalLanguageModel>(std::move(config), ort_env, true, has_speech_model);
+    return MultiModalLanguageModel::Create(std::move(config), ort_env, true, has_speech_model);
   }
+  if (ModelType::IsPipe(config->model.type))
+    return std::make_shared<DecoderOnlyPipelineModel>(std::move(config), ort_env);
   if (config->model.type == "marian-ssru")
     return std::make_shared<MarianModel>(std::move(config), ort_env);
 
@@ -983,40 +1901,6 @@ std::unique_ptr<OrtValue> Model::ExpandInputs(std::unique_ptr<OrtValue>& input, 
     }
   }
   return expanded;
-}
-
-MultiModalProcessor::MultiModalProcessor(Config& config, const SessionInfo& session_info)
-    : tokenizer_{std::make_shared<Tokenizer>(config)},
-      processor_factory_{
-          {"phi3v", Processor::Create<PhiImageProcessor>},
-          {"whisper", Processor::Create<WhisperProcessor>},
-          {"parakeet_tdt", Processor::Create<ParakeetTdtProcessor>},
-          {"phi4mm", Processor::Create<PhiMultiModalProcessor>},
-          {"gemma3", Processor::Create<GemmaImageProcessor>},
-          {"gemma4", Processor::Create<Gemma4MultiModalProcessor>},
-          {"mistral3", Processor::Create<Mistral3ImageProcessor>},
-          {"fara", Processor::Create<QwenImageProcessor>},
-          {"qwen2_5_vl", Processor::Create<QwenImageProcessor>},
-          {"qwen3_vl", Processor::Create<QwenImageProcessor>},
-          {"qwen3_5", Processor::Create<QwenImageProcessor>},
-          {"qwen3_5_moe", Processor::Create<QwenImageProcessor>},
-          {"videochat_flash_qwen", Processor::Create<VideoChatFlashProcessor>}} {
-  auto processor = processor_factory_.find(config.model.type);
-  if (processor != processor_factory_.end()) {
-    processor_ = processor->second(config, session_info);
-  } else {
-    throw std::runtime_error("MultiModalProcessor cannot be created. " + config.model.type + " is not a registered multi-modal model type.");
-  }
-}
-
-std::unique_ptr<NamedTensors> MultiModalProcessor::Process(const std::string& prompt, const Images* images, const Audios* audios) const {
-  Payload payload{prompt, {}, images, audios};
-  return processor_->Process(*tokenizer_, payload);
-}
-
-std::unique_ptr<NamedTensors> MultiModalProcessor::Process(std::span<const char*> prompts, const Images* images, const Audios* audios) const {
-  Payload payload{"", prompts, images, audios};
-  return processor_->Process(*tokenizer_, payload);
 }
 
 }  // namespace Generators

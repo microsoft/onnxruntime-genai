@@ -29,14 +29,14 @@ void EngineRequestTelemetry::SetFinalizeCallbackForTest(FinalizeCallback callbac
 
 EngineRequestTelemetry::~EngineRequestTelemetry() {
   if (!active_) return;
-  Finish(completed_ ? Outcome::Completed : Outcome::Abandoned,
+  Finish(completed_ ? outcome_ : Outcome::Abandoned,
          completed_ ? completed_time_ : std::chrono::steady_clock::now());
 }
 
 void EngineRequestTelemetry::Begin(uint32_t session_id, uint32_t engine_id,
-                                   bool dynamic_batching, int64_t prompt_tokens) {
+                                   bool dynamic_batching, int64_t prompt_tokens) noexcept {
   if (active_) {
-    Finish(completed_ ? Outcome::Completed : Outcome::Abandoned,
+    Finish(completed_ ? outcome_ : Outcome::Abandoned,
            completed_ ? completed_time_ : std::chrono::steady_clock::now());
   }
 
@@ -53,7 +53,7 @@ void EngineRequestTelemetry::Begin(uint32_t session_id, uint32_t engine_id,
   active_ = true;
 }
 
-void EngineRequestTelemetry::OnScheduled() {
+void EngineRequestTelemetry::OnScheduled() noexcept {
   if (!active_ || scheduled_) return;
   if (!IsEnabled()) {
     Reset();
@@ -63,8 +63,8 @@ void EngineRequestTelemetry::OnScheduled() {
   scheduled_ = true;
 }
 
-void EngineRequestTelemetry::OnStep(int64_t sequence_length, size_t batch_size,
-                                    bool completed) {
+void EngineRequestTelemetry::OnStep(int64_t generated_tokens, size_t batch_size,
+                                    bool completed) noexcept {
   if (!active_) return;
   if (!IsEnabled()) {
     Reset();
@@ -72,34 +72,59 @@ void EngineRequestTelemetry::OnStep(int64_t sequence_length, size_t batch_size,
   }
 
   const auto now = std::chrono::steady_clock::now();
-  if (!first_token_recorded_) {
+  if (!first_token_recorded_ && generated_tokens > 0) {
     first_token_time_ = now;
     first_token_recorded_ = true;
   }
-  generated_tokens_ = std::max<int64_t>(0, sequence_length - prompt_tokens_);
+  generated_tokens_ = std::max<int64_t>(0, generated_tokens);
   ++step_count_;
   batch_size_total_ += static_cast<int64_t>(batch_size);
   max_batch_size_ = std::max(max_batch_size_, static_cast<int64_t>(batch_size));
   if (completed && !completed_) {
     completed_time_ = now;
     completed_ = true;
+    outcome_ = Outcome::Completed;
   }
 }
 
-void EngineRequestTelemetry::OnRemoved(bool completed) {
+void EngineRequestTelemetry::OnRemoved(bool completed) noexcept {
   if (!active_) return;
   const auto now = std::chrono::steady_clock::now();
-  Finish(completed || completed_ ? Outcome::Completed : Outcome::Removed,
+  Finish(completed_ ? outcome_ : completed ? Outcome::Completed
+                                           : Outcome::Removed,
          completed_ ? completed_time_ : now);
 }
 
-bool EngineRequestTelemetry::IsEnabled() const {
-  return g_finalize_callback.load() != nullptr ||
-         (!GenAiTelemetry::IsDestroyed() && GenAiTelemetry::Instance().IsEnabled());
+void EngineRequestTelemetry::MarkFinished(Outcome outcome) noexcept {
+  if (!active_ || completed_) return;
+  completed_ = true;
+  outcome_ = outcome;
+  completed_time_ = std::chrono::steady_clock::now();
+}
+
+void EngineRequestTelemetry::OnCanceled() noexcept {
+  MarkFinished(Outcome::Canceled);
+}
+
+void EngineRequestTelemetry::OnFailed() noexcept {
+  MarkFinished(Outcome::Failed);
+}
+
+void EngineRequestTelemetry::OnAbandoned() noexcept {
+  MarkFinished(Outcome::Abandoned);
+}
+
+bool EngineRequestTelemetry::IsEnabled() const noexcept {
+  try {
+    return g_finalize_callback.load() != nullptr ||
+           (!GenAiTelemetry::IsDestroyed() && GenAiTelemetry::Instance().IsEnabled());
+  } catch (...) {
+    return false;
+  }
 }
 
 void EngineRequestTelemetry::Finish(Outcome outcome,
-                                    std::chrono::steady_clock::time_point end_time) {
+                                    std::chrono::steady_clock::time_point end_time) noexcept {
   if (!active_) return;
   const auto finalize_callback = g_finalize_callback.load();
   if (!finalize_callback && GenAiTelemetry::IsDestroyed()) {
@@ -139,6 +164,12 @@ void EngineRequestTelemetry::Finish(Outcome outcome,
     case Outcome::Abandoned:
       info.outcome = "abandoned";
       break;
+    case Outcome::Canceled:
+      info.outcome = "canceled";
+      break;
+    case Outcome::Failed:
+      info.outcome = "failed";
+      break;
   }
 
   const auto end_wall_time =
@@ -149,12 +180,16 @@ void EngineRequestTelemetry::Finish(Outcome outcome,
       std::chrono::duration_cast<std::chrono::milliseconds>(
           end_wall_time.time_since_epoch())
           .count();
-  if (finalize_callback) {
-    finalize_callback(session_id_, engine_id_, request_id_, info, end_timestamp_ms);
-  }
-  if (!GenAiTelemetry::IsDestroyed()) {
-    GenAiTelemetry::Instance().LogEngineRequest(
-        session_id_, engine_id_, request_id_, info, end_timestamp_ms);
+  try {
+    if (finalize_callback) {
+      finalize_callback(session_id_, engine_id_, request_id_, info, end_timestamp_ms);
+    }
+    if (!GenAiTelemetry::IsDestroyed()) {
+      GenAiTelemetry::Instance().LogEngineRequest(
+          session_id_, engine_id_, request_id_, info, end_timestamp_ms);
+    }
+  } catch (...) {
+    // Finalization also runs at no-throw request lifecycle boundaries.
   }
   Reset();
 }
@@ -173,6 +208,7 @@ void EngineRequestTelemetry::Reset() {
   scheduled_ = false;
   first_token_recorded_ = false;
   completed_ = false;
+  outcome_ = Outcome::Abandoned;
   assigned_time_ = {};
   scheduled_time_ = {};
   first_token_time_ = {};

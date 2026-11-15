@@ -9,6 +9,7 @@ import os
 import platform
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import textwrap
@@ -105,6 +106,11 @@ def _parse_args():
         "the hand-off point for incremental SDK builds.",
     )
     parser.add_argument(
+        "--strip_install",
+        action="store_true",
+        help="Strip installed binaries when --install_dir is set. Leaves build outputs unchanged.",
+    )
+    parser.add_argument(
         "--prebuilt_genai_home",
         type=Path,
         default=None,
@@ -144,6 +150,15 @@ def _parse_args():
         action="append",
         help="Extra definitions to pass to CMake during build system "
         "generation. These are just CMake -D options without the leading -D.",
+    )
+    parser.add_argument(
+        "--nuget_config_file",
+        type=Path,
+        help="Custom NuGet.Config used for package restore operations.",
+    )
+    parser.add_argument(
+        "--nuget_package_source",
+        help="Override the NuGet package source used by the build.",
     )
 
     parser.add_argument("--ort_home", default=None, type=Path, help="Root directory of onnxruntime.")
@@ -256,6 +271,12 @@ def _parse_args():
         "--skip_examples",
         action="store_true",
         help="Skip building the sample executables. Builds only on Linux and Windows otherwise.",
+    )
+
+    parser.add_argument(
+        "--build_engine_benchmark",
+        action="store_true",
+        help="Build the GenAI engine benchmark and stage its runtime dependencies. Linux only.",
     )
 
     return parser.parse_args()
@@ -401,6 +422,9 @@ def _validate_ios_args(args: argparse.Namespace):
 
 
 def _validate_cmake_args(args: argparse.Namespace):
+    if args.nuget_config_file:
+        args.nuget_config_file = args.nuget_config_file.resolve(strict=True)
+
     args.cmake_extra_defines = [i for j in args.cmake_extra_defines for i in j] if args.cmake_extra_defines else []
     args.cmake_extra_defines = [f"-D{define}" for define in args.cmake_extra_defines]
 
@@ -539,12 +563,31 @@ def _run_android_tests(args: argparse.Namespace):
 
 
 def _get_windows_build_args(args: argparse.Namespace):
+    spectre_enabled = True
+    for definition in args.cmake_extra_defines:
+        name, separator, value = definition.removeprefix("-D").partition("=")
+        if name.split(":", 1)[0] == "ENABLE_MSVC_SPECTRE" and separator:
+            value = value.strip().upper()
+            spectre_enabled = value not in {
+                "",
+                "0",
+                "OFF",
+                "NO",
+                "FALSE",
+                "N",
+                "IGNORE",
+                "NOTFOUND",
+            } and not value.endswith("-NOTFOUND")
+    spectre_flag = " /Qspectre" if spectre_enabled else ""
     win_args = [
         "-DCMAKE_EXE_LINKER_FLAGS_INIT=/profile /DYNAMICBASE",
         "-DCMAKE_MODULE_LINKER_FLAGS_INIT=/profile /DYNAMICBASE",
         "-DCMAKE_SHARED_LINKER_FLAGS_INIT=/profile /DYNAMICBASE",
     ]
-    cmake_c_flags = "/EHsc /Qspectre /MP /guard:cf /DWIN32 /D_WINDOWS /DWINAPI_FAMILY=100 /DWINVER=0x0A00 /D_WIN32_WINNT=0x0A00 /DNTDDI_VERSION=0x0A000000"
+    cmake_c_flags = (
+        "/EHsc /MP /guard:cf /DWIN32 /D_WINDOWS /DWINAPI_FAMILY=100 /DWINVER=0x0A00 /D_WIN32_WINNT=0x0A00 /DNTDDI_VERSION=0x0A000000"
+        + spectre_flag
+    )
     if args.config == "Release":
         cmake_c_flags += " /O2 /Ob2 /DNDEBUG"
     elif args.config == "RelWithDebInfo":
@@ -557,7 +600,9 @@ def _get_windows_build_args(args: argparse.Namespace):
     ]
     if args.use_cuda:
         win_args += [
-            '-DCMAKE_CUDA_FLAGS_INIT=/DWIN32 /D_WINDOWS /DWINAPI_FAMILY=100 /DWINVER=0x0A00 /D_WIN32_WINNT=0x0A00 /DNTDDI_VERSION=0x0A000000 -Xcompiler=" /MP /guard:cf /Qspectre " -allow-unsupported-compiler',
+            '-DCMAKE_CUDA_FLAGS_INIT=/DWIN32 /D_WINDOWS /DWINAPI_FAMILY=100 /DWINVER=0x0A00 /D_WIN32_WINNT=0x0A00 /DNTDDI_VERSION=0x0A000000 -Xcompiler=" /MP /guard:cf'
+            + spectre_flag
+            + ' " -allow-unsupported-compiler',
         ]
     return win_args
 
@@ -631,12 +676,19 @@ def update(args: argparse.Namespace, env: dict[str, str]):
         f"-DENABLE_JAVA={'ON' if args.build_java else 'OFF'}",
         f"-DBUILD_WHEEL={build_wheel}",
         f"-DUSE_GUIDANCE={'ON' if args.use_guidance else 'OFF'}",
+        f"-DENABLE_ENGINE_BENCHMARK={'ON' if args.build_engine_benchmark else 'OFF'}",
         f"-DPUBLISH_JAVA_MAVEN_LOCAL={'ON' if args.publish_java_maven_local else 'OFF'}",
         f"-DENABLE_TELEMETRY={'OFF' if args.no_telemetry or util.is_aix() or args.macos == 'Catalyst' else 'ON'}",
     ]
 
     if args.ort_home:
         command += [f"-DORT_HOME={args.ort_home}"]
+
+    if args.nuget_config_file:
+        command += [f"-DNUGET_CONFIG_FILE={args.nuget_config_file}"]
+
+    if args.nuget_package_source:
+        command += [f"-DNUGET_PACKAGE_SOURCE={args.nuget_package_source}"]
 
     if args.use_winml:
         command += [f"-DWINML_SDK_VERSION={args.winml_sdk_version}"]
@@ -774,7 +826,13 @@ def build(args: argparse.Namespace, env: dict[str, str]):
         lib_dir = lib_dir / args.config
 
     if not args.ort_home:
-        _ = util.download_dependencies(args.use_cuda, args.use_dml, lib_dir)
+        _ = util.download_dependencies(
+            args.use_cuda,
+            args.use_dml,
+            lib_dir,
+            args.nuget_config_file,
+            args.nuget_package_source,
+        )
     else:
         lib_dir = args.ort_home / "lib"
 
@@ -790,6 +848,10 @@ def build(args: argparse.Namespace, env: dict[str, str]):
         csharp_build_command += _get_csharp_properties(args)
         util.run(csharp_build_command, cwd=REPO_ROOT / "src" / "csharp")
         util.run(csharp_build_command, cwd=REPO_ROOT / "test" / "csharp")
+
+    engine_benchmark_dir = args.build_dir / "benchmark" / "engine"
+    if args.build_engine_benchmark and util.is_linux() and engine_benchmark_dir.is_dir():
+        util.setup_engine_benchmark_dependencies(args.build_dir, engine_benchmark_dir)
 
 
 def install_core(args: argparse.Namespace, env: dict[str, str]):
@@ -810,6 +872,8 @@ def install_core(args: argparse.Namespace, env: dict[str, str]):
         "--prefix",
         str(args.install_dir),
     ]
+    if args.strip_install:
+        cmd.append("--strip")
     util.run(cmd, env=env)
 
 
@@ -875,7 +939,7 @@ def _build_sdk_cmake(args: argparse.Namespace, env: dict[str, str]):
     util.run(build_command, env=env)
 
     if args.sdk == "python" and not args.skip_wheel:
-        util.run(build_command + ["--target", "PyPackageBuild"], env=env)
+        util.run([*build_command, "--target", "PyPackageBuild"], env=env)
 
 
 def _build_sdk_csharp(args: argparse.Namespace, env: dict[str, str]):
@@ -923,7 +987,13 @@ def test(args: argparse.Namespace, env: dict[str, str]):
         # Whereas on as on platforms, the executable is directly under the test directory.
         lib_dir = lib_dir / args.config
     if not args.ort_home:
-        _ = util.download_dependencies(args.use_cuda, args.use_dml, lib_dir)
+        _ = util.download_dependencies(
+            args.use_cuda,
+            args.use_dml,
+            lib_dir,
+            args.nuget_config_file,
+            args.nuget_package_source,
+        )
     else:
         lib_dir = args.ort_home / "lib"
 
@@ -962,14 +1032,20 @@ def build_examples(args: argparse.Namespace, env: dict[str, str]):
 
     if build_dir.exists():
         log.info(f"Removing existing build directory: {build_dir}")
-        shutil.rmtree(build_dir)
+
+        def remove_readonly(function, path, _):
+            os.chmod(path, stat.S_IWRITE)
+            function(path)
+
+        shutil.rmtree(build_dir, onerror=remove_readonly)
 
     build_dir.mkdir()
 
-    samples_to_build = ["-DMODEL_QA=ON", "-DMODEL_CHAT=ON", "-DMODEL_MM=ON", "-DWHISPER=ON", "-DNEMOTRON_SPEECH=ON"]
+    samples_to_build = ["-DMODEL_QA=ON", "-DMODEL_CHAT=ON", "-DMODEL_MM=ON", "-DWHISPER=ON", "-DMODEL_ASR=ON"]
 
-    ort_include_dir = REPO_ROOT / "ort" / "include"
-    ort_lib_dir = REPO_ROOT / "ort" / "lib"
+    ort_root = args.ort_home if args.ort_home else REPO_ROOT / "ort"
+    ort_include_dir = ort_root / "include"
+    ort_lib_dir = ort_root / "lib"
     oga_include_dir = REPO_ROOT / "src"
     oga_lib_dir = args.build_dir
     if util.is_windows():

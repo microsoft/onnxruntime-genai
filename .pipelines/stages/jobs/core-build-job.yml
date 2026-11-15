@@ -45,7 +45,7 @@ jobs:
   ${{ if eq(parameters.os, 'win') }}:
     pool:
       ${{ if eq(parameters.arch, 'arm64') }}:
-        name: 'onnxruntime-genai-windows-vs-2022-arm64'
+        name: 'onnxruntime-medium-arm64-scus'
         hostArchitecture: Arm64
       ${{ else }}:
         name: 'onnxruntime-Win-CPU-2022'
@@ -136,5 +136,3 @@ jobs:
         build_config: ${{ parameters.build_config }}
         ort_version: ${{ parameters.ort_version }}
         cuda_version: ${{ parameters.cuda_version }}
-
-  - template: steps/compliant-and-cleanup-step.yml

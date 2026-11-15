@@ -15,6 +15,22 @@ install(TARGETS
   PUBLIC_HEADER DESTINATION include
   FRAMEWORK DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
+
+# On desktop macOS, finalize the dylib's RPATH at BUILD time so `cmake --install`
+# and CPack do NOT run install_name_tool on the binary during packaging. The CI
+# Apple-signs the freshly built dylib *before* the package/install steps (see
+# .pipelines/stages/jobs/steps/core-macos-step.yml); any post-sign Mach-O edit —
+# including CMake's default install-time RPATH fixup — invalidates the code
+# signature, and macOS then kills any process that loads it with
+# "SIGKILL (Code Signature Invalid)". Building with the install RPATH already in
+# place makes the installed/packaged dylib byte-identical to the signed one.
+# Mirrors the convention used for the Python binding in src/python/CMakeLists.txt.
+if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND (NOT BUILD_APPLE_FRAMEWORK) AND (NOT MAC_CATALYST))
+  set_target_properties(onnxruntime-genai PROPERTIES
+    BUILD_WITH_INSTALL_RPATH TRUE
+    INSTALL_RPATH "@loader_path"
+  )
+endif()
 if(USE_CUDA OR USE_TRT_RTX)
   install(TARGETS
     onnxruntime-genai-cuda
@@ -96,7 +112,9 @@ set(CPACK_PACKAGE_HOMEPAGE_URL "https://github.com/microsoft/onnxruntime-genai")
 set(CPACK_OUTPUT_FILE_PREFIX "${CMAKE_CURRENT_BINARY_DIR}/package")
 if (WIN32)
   if (CMAKE_SYSTEM_PROCESSOR STREQUAL "AMD64" OR CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64" OR CMAKE_SYSTEM_PROCESSOR STREQUAL "x64")
-    if (USE_CUDA)
+    if (USE_WINML)
+      set(CPACK_PACKAGE_FILE_NAME "onnxruntime-genai-${VERSION_INFO}-win-x64-winml")
+    elseif (USE_CUDA)
       set(CPACK_PACKAGE_FILE_NAME "onnxruntime-genai-${VERSION_INFO}-win-x64-cuda")
     elseif (USE_DML)
       set(CPACK_PACKAGE_FILE_NAME "onnxruntime-genai-${VERSION_INFO}-win-x64-dml")
@@ -104,7 +122,9 @@ if (WIN32)
       set(CPACK_PACKAGE_FILE_NAME "onnxruntime-genai-${VERSION_INFO}-win-x64")
     endif ()
   else ()
-    if(USE_DML)
+    if(USE_WINML)
+      set(CPACK_PACKAGE_FILE_NAME "onnxruntime-genai-${VERSION_INFO}-win-arm64-winml")
+    elseif(USE_DML)
       set(CPACK_PACKAGE_FILE_NAME "onnxruntime-genai-${VERSION_INFO}-win-arm64-dml")
     else()
       set(CPACK_PACKAGE_FILE_NAME "onnxruntime-genai-${VERSION_INFO}-win-arm64")
@@ -118,7 +138,11 @@ elseif (LINUX)
       set(CPACK_PACKAGE_FILE_NAME "onnxruntime-genai-${VERSION_INFO}-linux-x64")
     endif ()
   else ()
-    set(CPACK_PACKAGE_FILE_NAME "onnxruntime-genai-${VERSION_INFO}-linux-arm64")
+    if (USE_CUDA)
+      set(CPACK_PACKAGE_FILE_NAME "onnxruntime-genai-${VERSION_INFO}-linux-arm64-cuda")
+    else ()
+      set(CPACK_PACKAGE_FILE_NAME "onnxruntime-genai-${VERSION_INFO}-linux-arm64")
+    endif ()
   endif ()
 elseif (APPLE)
   if (CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64")

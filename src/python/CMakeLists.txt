@@ -11,8 +11,6 @@ if(NOT DEFINED REPO_ROOT)
   project(onnxruntime_genai_python LANGUAGES C CXX)
 
   get_filename_component(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
-  set(SRC_ROOT ${REPO_ROOT}/src)
-
   # Read the project version the same way global_variables.cmake does in-tree so
   # the wheel (setup.py.in / __init__.py.in @VERSION_INFO@) is versioned correctly.
   file(READ "${REPO_ROOT}/VERSION_INFO" VERSION_INFO)
@@ -88,16 +86,6 @@ if(NOT DEFINED REPO_ROOT)
   else()
     file(GLOB ortgenai_embed_libs "${_genai_install_lib_dir}/*genai*.so")
   endif()
-
-  # WinML wheels bundle the WinML SDK runtime DLLs directly — unlike CPU/CUDA
-  # wheels there is no `onnxruntime` PyPI dependency to deliver them. The pipeline
-  # copies the SDK's runtimes/win-<arch>/native/* into ORT_HOME/lib. On ARM64
-  # Windows WinML is an OS inbox component, so only x64 wheels bundle them
-  # (matches the published onnxruntime-genai-winml wheel).
-  if(USE_WINML AND WIN32 AND genai_target_platform STREQUAL "x64")
-    file(GLOB _winml_sdk_dlls "${ORT_LIB_DIR}/*.dll")
-    list(APPEND ortgenai_embed_libs ${_winml_sdk_dlls})
-  endif()
 endif()
 
 include(${REPO_ROOT}/cmake/cxx_standard.cmake)
@@ -130,6 +118,16 @@ source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${python_srcs})
 if(BUILD_WHEEL)
   set(WHEEL_FILES_DIR "${CMAKE_BINARY_DIR}/wheel")
   message("Setting up wheel files in : ${WHEEL_FILES_DIR}")
+  execute_process(
+    COMMAND git rev-parse HEAD
+    WORKING_DIRECTORY "${REPO_ROOT}"
+    RESULT_VARIABLE GENAI_COMMIT_RESULT
+    OUTPUT_VARIABLE GENAI_COMMIT
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET)
+  if(NOT GENAI_COMMIT_RESULT EQUAL 0)
+    set(GENAI_COMMIT "")
+  endif()
   if(USE_TRT_RTX)
     set(TARGET_NAME "onnxruntime-genai-trt-rtx")
   elseif(USE_WINML)
@@ -147,7 +145,8 @@ if(BUILD_WHEEL)
   configure_file(${CMAKE_CURRENT_SOURCE_DIR}/__init__.py.in ${WHEEL_TARGET_NAME}/__init__.py @ONLY)
 
   # Copy over any additional python files
-  file(COPY "${CMAKE_CURRENT_SOURCE_DIR}/py/" DESTINATION ${WHEEL_TARGET_NAME}/)
+  file(COPY "${CMAKE_CURRENT_SOURCE_DIR}/py/" DESTINATION ${WHEEL_TARGET_NAME}/
+    REGEX "/models/gemma[^/]+/" EXCLUDE)
   file(COPY "${CMAKE_CURRENT_SOURCE_DIR}/package_description.md" DESTINATION ${WHEEL_FILES_DIR}/)
   file(COPY "${REPO_ROOT}/ThirdPartyNotices.txt" DESTINATION ${WHEEL_TARGET_NAME}/)
   file(COPY "${REPO_ROOT}/LICENSE" DESTINATION ${WHEEL_TARGET_NAME}/)
@@ -159,17 +158,32 @@ if(BUILD_WHEEL)
     COMMENT "Copying files to wheel directory: ${WHEEL_TARGET_NAME}"
   )
   set(auditwheel_exclude_list
+    "libonnxruntime.so*"
+    "libonnxruntime_providers_*.so*"
+    "libcuda.so.1"
     "libcublas.so.11"
     "libcublas.so.12"
+    "libcublas.so.13"
     "libcublasLt.so.11"
     "libcublasLt.so.12"
+    "libcublasLt.so.13"
     "libcudart.so.11.0"
     "libcudart.so.12"
+    "libcudart.so.13"
     "libcudnn.so.8"
     "libcudnn.so.9"
     "libcufft.so.10"
     "libcufft.so.11"
+    "libcufft.so.12"
     "libcurand.so.10"
+    "libnvJitLink.so.12"
+    "libnvJitLink.so.13"
+    "libnvrtc.so.11.2"
+    "libnvrtc.so.12"
+    "libnvrtc.so.13"
+    "libnvrtc-builtins.so.11"
+    "libnvrtc-builtins.so.12"
+    "libnvrtc-builtins.so.13"
     "libnvinfer.so.8"
     "libnvinfer.so.10"
     "libnvinfer_plugin.so.8"

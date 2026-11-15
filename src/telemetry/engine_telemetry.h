@@ -32,20 +32,26 @@ class EngineRequestTelemetry {
   static void SetFinalizeCallbackForTest(FinalizeCallback callback);
 
   void Begin(uint32_t session_id, uint32_t engine_id, bool dynamic_batching,
-             int64_t prompt_tokens);
-  void OnScheduled();
-  void OnStep(int64_t sequence_length, size_t batch_size, bool completed);
-  void OnRemoved(bool completed);
+             int64_t prompt_tokens) noexcept;
+  void OnScheduled() noexcept;
+  void OnStep(int64_t generated_tokens, size_t batch_size, bool completed) noexcept;
+  void OnRemoved(bool completed) noexcept;
+  void OnCanceled() noexcept;
+  void OnFailed() noexcept;
+  void OnAbandoned() noexcept;
 
  private:
   enum class Outcome {
     Completed,
     Removed,
     Abandoned,
+    Canceled,
+    Failed,
   };
 
-  bool IsEnabled() const;
-  void Finish(Outcome outcome, std::chrono::steady_clock::time_point end_time);
+  bool IsEnabled() const noexcept;
+  void MarkFinished(Outcome outcome) noexcept;
+  void Finish(Outcome outcome, std::chrono::steady_clock::time_point end_time) noexcept;
   void Reset();
 
   uint32_t session_id_{};
@@ -61,6 +67,7 @@ class EngineRequestTelemetry {
   bool scheduled_{};
   bool first_token_recorded_{};
   bool completed_{};
+  Outcome outcome_{Outcome::Abandoned};
   std::chrono::steady_clock::time_point assigned_time_;
   std::chrono::steady_clock::time_point scheduled_time_;
   std::chrono::steady_clock::time_point first_token_time_;
@@ -70,10 +77,13 @@ class EngineRequestTelemetry {
 #else
   ~EngineRequestTelemetry() = default;
 
-  void Begin(uint32_t, uint32_t, bool, int64_t) {}
-  void OnScheduled() {}
-  void OnStep(int64_t, size_t, bool) {}
-  void OnRemoved(bool) {}
+  void Begin(uint32_t, uint32_t, bool, int64_t) noexcept {}
+  void OnScheduled() noexcept {}
+  void OnStep(int64_t, size_t, bool) noexcept {}
+  void OnRemoved(bool) noexcept {}
+  void OnCanceled() noexcept {}
+  void OnFailed() noexcept {}
+  void OnAbandoned() noexcept {}
 #endif
 };
 
