@@ -1,5 +1,8 @@
 # Loading images from decoded pixels
 
+> Until the matching onnxruntime-extensions change is merged, `cmake/deps.txt` builds Extensions from
+> the contributor's fork. Switch it back to an upstream commit before merging.
+
 `OgaLoadImagesFromPixels` loads images an application has already decoded, so it doesn't have to
 encode them as PNG or JPEG for `OgaLoadImagesFromBuffers` to decode again. Both return `OgaImages`,
 which the multimodal processor handles the same way.
