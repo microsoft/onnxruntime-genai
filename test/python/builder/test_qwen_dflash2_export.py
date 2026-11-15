@@ -2706,7 +2706,7 @@ def test_an_explicit_mtp_request_without_mtp_weights_fails_early(monkeypatch, tm
     config = types.SimpleNamespace(mtp_num_hidden_layers=1, _name_or_path=str(tmp_path))
 
     with pytest.raises(ValueError, match=r"drafter_type=mtp requires an MTP head.*no 'mtp\.\*' weights"):
-        Qwen35MoEModel.make_mtp_init(model, config, {"_mtp_requested": True})
+        Qwen35MoEModel.make_mtp_init(model, config, {"mtp_requested": True})
 
 
 # The index lists every tensor, so a shard kept in a subdirectory is still found.
@@ -2719,7 +2719,7 @@ def test_mtp_weights_are_detected_from_the_safetensors_index(tmp_path, mtp_name)
     # A root shard without `mtp.*` keys must not override the index.
     save_file({"model.embed_tokens.weight": torch.zeros(4, 2)}, str(tmp_path / "model-00001-of-00002.safetensors"))
 
-    assert Qwen35MoEModel.checkpoint_has_mtp_weights(str(tmp_path)) is (mtp_name is not None)
+    assert object.__new__(Qwen35MoEModel).checkpoint_has_mtp_weights(str(tmp_path)) is (mtp_name is not None)
 
 
 # The MTP weight loader reads every root shard, so a root `mtp.safetensors` the index omits counts.
@@ -2733,8 +2733,8 @@ def test_a_root_mtp_shard_missing_from_the_index_keeps_the_head(monkeypatch, tmp
     monkeypatch.setattr(MTPModel, "make_mtp_init", lambda self, _c, opts: dict(opts))
     config = types.SimpleNamespace(mtp_num_hidden_layers=1, _name_or_path=str(tmp_path))
 
-    assert Qwen35MoEModel.checkpoint_has_mtp_weights(str(tmp_path)) is True
-    for extra_options in ({}, {"_mtp_requested": True}):
+    assert model.checkpoint_has_mtp_weights(str(tmp_path)) is True
+    for extra_options in ({}, {"mtp_requested": True}):
         decoder_options = Qwen35MoEModel.make_mtp_init(model, config, extra_options)
         assert model.mtp_attrs["build"] is True
         assert decoder_options["include_hidden_states"] is True
@@ -2753,12 +2753,12 @@ def test_an_index_with_only_nested_shards_and_no_mtp_keys_skips_the_head(monkeyp
     monkeypatch.setattr(MTPModel, "make_mtp_init", lambda self, _c, opts: dict(opts))
     config = types.SimpleNamespace(mtp_num_hidden_layers=1, _name_or_path=str(tmp_path))
 
-    assert Qwen35MoEModel.checkpoint_has_mtp_weights(str(tmp_path)) is False
+    assert model.checkpoint_has_mtp_weights(str(tmp_path)) is False
     decoder_options = Qwen35MoEModel.make_mtp_init(model, config, {})
     assert model.mtp_attrs["build"] is False
     assert "include_hidden_states" not in decoder_options
     with pytest.raises(ValueError, match=r"drafter_type=mtp requires an MTP head"):
-        Qwen35MoEModel.make_mtp_init(model, config, {"_mtp_requested": True})
+        Qwen35MoEModel.make_mtp_init(model, config, {"mtp_requested": True})
 
 
 # Without a readable index and without root shards nothing can be told, so the loader decides as before.
@@ -2769,7 +2769,7 @@ def test_no_index_and_no_root_shards_is_undecided(tmp_path, index):
     (tmp_path / "decoder").mkdir()
     save_file({"model.embed_tokens.weight": torch.zeros(4, 2)}, str(tmp_path / "decoder" / "model.safetensors"))
 
-    assert Qwen35MoEModel.checkpoint_has_mtp_weights(str(tmp_path)) is None
+    assert object.__new__(Qwen35MoEModel).checkpoint_has_mtp_weights(str(tmp_path)) is None
 
 
 def test_exclude_mtp_admits_a_pruned_lm_head(mtp_init):

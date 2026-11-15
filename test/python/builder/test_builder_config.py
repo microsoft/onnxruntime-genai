@@ -1407,8 +1407,8 @@ def test_structured_mtp_selection_survives_normalization():
     explicit = normalize_builder_config("int4", "cuda", drafter_options={"drafter_type": "mtp"})
     implicit = normalize_builder_config("int4", "cuda", target_options={})
 
-    assert explicit.extra_options["_mtp_requested"] is True
-    assert "_mtp_requested" not in implicit.extra_options
+    assert explicit.extra_options["mtp_requested"] is True
+    assert "mtp_requested" not in implicit.extra_options
 
 
 def test_structured_mtp_rejects_io_dtype_that_differs_from_the_target():

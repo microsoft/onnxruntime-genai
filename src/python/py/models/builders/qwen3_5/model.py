@@ -85,7 +85,7 @@ class Qwen35MoEModel(MTPModel):
         # An explicit drafter_type=mtp request fails here instead of silently dropping the head.
         model_dir = getattr(config, "_name_or_path", None)
         if self.mtp_attrs["build"] and self.checkpoint_has_mtp_weights(model_dir) is False:
-            if extra_options.get("_mtp_requested", False):
+            if extra_options.get("mtp_requested", False):
                 raise ValueError(
                     f"drafter_options.drafter_type=mtp requires an MTP head, but the checkpoint in '{model_dir}' "
                     f"has no 'mtp.*' weights although the config declares mtp_num_hidden_layers={num_mtp_layers}."
@@ -112,8 +112,7 @@ class Qwen35MoEModel(MTPModel):
         decoder_options["include_hidden_states"] = True
         return decoder_options
 
-    @staticmethod
-    def checkpoint_has_mtp_weights(model_dir):
+    def checkpoint_has_mtp_weights(self, model_dir):
         """Whether a local safetensors checkpoint stores `mtp.*` tensors.
 
         Returns ``None`` when that cannot be told from a local safetensors index or shard headers (a
