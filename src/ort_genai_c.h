@@ -317,48 +317,42 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaLoadImages(const OgaStringArray* image_pat
  */
 OGA_EXPORT OgaResult* OGA_API_CALL OgaLoadImagesFromBuffers(const void** image_data, const size_t* image_data_sizes, size_t count, OgaImages** images);
 
-typedef enum {
-  OgaPixelFormatRGB8 = 0,
-  OgaPixelFormatRGBA8 = 1,
-  OgaPixelFormatBGRA8 = 2,
+/** \brief Byte order of an 8-bit pixel passed to OgaLoadImagesFromPixels. Alpha, when present, is ignored. */
+typedef enum OgaPixelFormat {
+  OgaPixelFormat_RGB8 = 0,   // R, G, B
+  OgaPixelFormat_RGBA8 = 1,  // R, G, B, A
+  OgaPixelFormat_BGRA8 = 2,  // B, G, R, A (Skia's kBGRA_8888, Windows' 32 bit DIBs)
 } OgaPixelFormat;
 
-typedef enum {
-  OgaAlphaOpaque = 0,
-  OgaAlphaStraight = 1,
-  OgaAlphaPremultiplied = 2,
-} OgaAlphaMode;
-
-typedef struct {
-  const void* data;
-  size_t data_size;
-  uint32_t width;
-  uint32_t height;
-  size_t row_stride;
-  OgaPixelFormat format;
-  OgaAlphaMode alpha_mode;
-} OgaRawImage;
-
 /**
- * \brief Copy decoded uint8 pixels into an owned image batch, without PNG/JPEG encoding.
+ * \brief Load images from decoded pixels in memory, so they don't need encoding as PNG or JPEG first.
  *
- * Pixels are top-down and interleaved in the specified byte order. row_stride
- * includes row padding; data_size must cover (height - 1) * row_stride plus the
- * last row's pixels. Dimensions must be nonzero, at most 16384 each, and at most
- * 100 million pixels per image. The batch is limited to 512 MiB of owned RGB.
+ * Image i is a top-down buffer of interleaved 8-bit pixels in the given format, widths[i] pixels wide and
+ * heights[i] rows high. row_strides[i] is the distance between rows in bytes, at least widths[i] * 3 for
+ * RGB8 or widths[i] * 4 otherwise, so rows can be padded. pixel_data_sizes[i] must cover
+ * (heights[i] - 1) * row_strides[i] plus one row of pixels; the last row's padding isn't read.
+ * Images can be up to 16384 pixels per side and 100 million pixels, the decoders' limits, and the batch
+ * up to 512 MiB of RGB.
  *
- * Opaque/straight alpha is discarded, not composited. Premultiplied RGBA/BGRA
- * uses min(255, (channel * 255 + alpha / 2) / alpha), with black at zero alpha.
- * RGB8 cannot be premultiplied. No color management or orientation is applied.
- * The caller may release its buffers on return. A leading DecodeImage in the
- * processor configuration is bypassed; its color_space and later transforms
- * are unchanged. Existing encoded-image loading is unaffected.
+ * Alpha is dropped without compositing, as the libpng decoder does, so pixels must be straight (not
+ * premultiplied) or opaque: convert premultiplied pixels first. No color management, orientation or
+ * resizing is applied. The pixels are copied, so the caller can free them on return. The images are
+ * then processed like encoded ones, by OgaProcessorProcessImages and the other processor functions.
  *
- * \param[in] image_data Array of count image descriptors.
- * \param[in] count Number of images; must be nonzero.
- * \param[out] images Owned image batch, or nullptr on failure.
+ * \param[in] pixel_data Array of count pixel buffers.
+ * \param[in] pixel_data_sizes Array of count buffer sizes in bytes.
+ * \param[in] widths Array of count widths in pixels.
+ * \param[in] heights Array of count heights in pixels.
+ * \param[in] row_strides Array of count row strides in bytes.
+ * \param[in] count Number of images, at least one.
+ * \param[in] format Pixel format of every image.
+ * \param[out] images The loaded images, or null on failure. Destroy with OgaDestroyImages.
+ * \return OgaResult containing the error message if the images are invalid.
  */
-OGA_EXPORT OgaResult* OGA_API_CALL OgaLoadImagesFromRawPixels(const OgaRawImage* image_data, size_t count, OgaImages** images);
+OGA_EXPORT OgaResult* OGA_API_CALL OgaLoadImagesFromPixels(const void** pixel_data, const size_t* pixel_data_sizes,
+                                                           const uint32_t* widths, const uint32_t* heights,
+                                                           const size_t* row_strides, size_t count,
+                                                           OgaPixelFormat format, OgaImages** images);
 
 OGA_EXPORT void OGA_API_CALL OgaDestroyImages(OgaImages* images);
 

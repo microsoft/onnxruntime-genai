@@ -99,25 +99,38 @@ TEST(CAPITests, Config) {
 #endif
 }
 
-TEST(CAPITests, RawPixelsValidationAndOwnership) {
-  std::array<uint8_t, 4> pixel{1, 2, 3, 128};
-  OgaRawImage descriptor{pixel.data(), pixel.size(), 1, 1, 4, OgaPixelFormatBGRA8, OgaAlphaPremultiplied};
-  auto images = OgaImages::LoadFromRawPixels(&descriptor, 1);
+TEST(CAPITests, LoadImagesFromPixels) {
+  // One opaque 2x1 BGRA image with 3 bytes of row padding, like a Skia kBGRA_8888 bitmap.
+  const std::array<uint8_t, 11> pixels{3, 2, 1, 255, 6, 5, 4, 255, 0, 0, 0};
+  const void* data[] = {pixels.data()};
+  size_t size = pixels.size();
+  uint32_t width = 2;
+  uint32_t height = 1;
+  size_t stride = pixels.size();
+  auto images = OgaImages::LoadFromPixels(data, &size, &width, &height, &stride, 1, OgaPixelFormat_BGRA8);
   ASSERT_NE(images.get(), nullptr);
-  OgaImages* output{};
-  for (auto call : {
-           OgaLoadImagesFromRawPixels(nullptr, 1, &output),
-           OgaLoadImagesFromRawPixels(&descriptor, 0, &output),
-           OgaLoadImagesFromRawPixels(&descriptor, 1, nullptr)}) {
-    ASSERT_NE(call, nullptr);
-    OgaDestroyResult(call);
-  }
-  EXPECT_EQ(output, nullptr);
-  descriptor.data_size = 3;
-  EXPECT_THROW(OgaImages::LoadFromRawPixels(&descriptor, 1), std::runtime_error);
-  descriptor.data_size = 4;
-  descriptor.format = static_cast<OgaPixelFormat>(99);
-  EXPECT_THROW(OgaImages::LoadFromRawPixels(&descriptor, 1), std::runtime_error);
+
+  OgaImages* output = reinterpret_cast<OgaImages*>(1);
+  auto expect_error = [&](OgaResult* result) {
+    ASSERT_NE(result, nullptr);
+    OgaDestroyResult(result);
+    EXPECT_EQ(output, nullptr);
+    output = reinterpret_cast<OgaImages*>(1);
+  };
+  expect_error(OgaLoadImagesFromPixels(nullptr, &size, &width, &height, &stride, 1, OgaPixelFormat_BGRA8, &output));
+  expect_error(OgaLoadImagesFromPixels(data, &size, &width, nullptr, &stride, 1, OgaPixelFormat_BGRA8, &output));
+  expect_error(OgaLoadImagesFromPixels(data, &size, &width, &height, &stride, 0, OgaPixelFormat_BGRA8, &output));
+  const auto unknown_format = static_cast<OgaPixelFormat>(3);
+  expect_error(OgaLoadImagesFromPixels(data, &size, &width, &height, &stride, 1, unknown_format, &output));
+  size = 7;  // short of the second pixel
+  expect_error(OgaLoadImagesFromPixels(data, &size, &width, &height, &stride, 1, OgaPixelFormat_BGRA8, &output));
+  size = pixels.size();
+  stride = 7;  // less than a row of pixels
+  height = 2;
+  expect_error(OgaLoadImagesFromPixels(data, &size, &width, &height, &stride, 1, OgaPixelFormat_BGRA8, &output));
+  OgaResult* result = OgaLoadImagesFromPixels(data, &size, &width, &height, &stride, 1, OgaPixelFormat_BGRA8, nullptr);
+  ASSERT_NE(result, nullptr);
+  OgaDestroyResult(result);
 }
 
 // Regression test: appending CPU provider should not throw.

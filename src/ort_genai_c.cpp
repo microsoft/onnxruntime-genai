@@ -323,19 +323,33 @@ OgaResult* OGA_API_CALL OgaLoadImagesFromBuffers(const void** image_data, const 
   OGA_CATCH
 }
 
-OgaResult* OGA_API_CALL OgaLoadImagesFromRawPixels(const OgaRawImage* image_data, size_t count, OgaImages** images) {
+OgaResult* OGA_API_CALL OgaLoadImagesFromPixels(const void** pixel_data, const size_t* pixel_data_sizes,
+                                                const uint32_t* widths, const uint32_t* heights,
+                                                const size_t* row_strides, size_t count, OgaPixelFormat format,
+                                                OgaImages** images) {
   OGA_TRY
-  if (images) *images = nullptr;
-  if (!images || !image_data || count == 0 || count > Generators::kMaxEncodedImageBytes / 3)
-    throw std::invalid_argument("Raw pixels require non-null arguments and a nonempty batch of at most 512 MiB.");
-  std::vector<OrtxRawImage> descriptors;
-  descriptors.reserve(count);
-  for (size_t i = 0; i < count; ++i) {
-    const auto& image = image_data[i];
-    descriptors.push_back({image.data, image.data_size, image.width, image.height, image.row_stride,
-                           static_cast<OrtxPixelFormat>(image.format), static_cast<OrtxAlphaMode>(image.alpha_mode)});
+  if (!images)
+    throw std::invalid_argument("images must not be null");
+  *images = nullptr;
+  if (!pixel_data || !pixel_data_sizes || !widths || !heights || !row_strides)
+    throw std::invalid_argument("Pixel data, sizes, widths, heights and row strides must not be null");
+  OrtxPixelFormat ortx_format;
+  switch (format) {
+    case OgaPixelFormat_RGB8:
+      ortx_format = OrtxPixelFormat_RGB8;
+      break;
+    case OgaPixelFormat_RGBA8:
+      ortx_format = OrtxPixelFormat_RGBA8;
+      break;
+    case OgaPixelFormat_BGRA8:
+      ortx_format = OrtxPixelFormat_BGRA8;
+      break;
+    default:
+      throw std::invalid_argument("Unsupported pixel format");
   }
-  *images = ReturnUnique<OgaImages>(Generators::LoadImagesFromRawPixels(descriptors));
+  *images = ReturnUnique<OgaImages>(Generators::LoadImagesFromPixels(
+      {pixel_data, count}, {pixel_data_sizes, count}, {widths, count}, {heights, count}, {row_strides, count},
+      ortx_format));
   return nullptr;
   OGA_CATCH
 }
