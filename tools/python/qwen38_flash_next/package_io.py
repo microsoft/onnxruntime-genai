@@ -863,8 +863,9 @@ def default_gguf_runtime_profiles(
     kv_cache_dtype: str = "int8",
     prefill_chunk_32k: int = 4096,
     prefill_chunk_long: int = 8192,
+    offload_decoder_filename: str | None = None,
 ) -> list[dict]:
-    """Hardware-matched `runtime_profiles` sizing `num_blocks` (`32K`/`64K`/`128K`/`256K`) to the GGUF model's VRAM footprint."""
+    """Hardware-matched `runtime_profiles` sizing `num_blocks` (`32K`/`64K`/`128K`/`256K`) and consumer offload tiers to the GGUF model's VRAM footprint."""
     vram_info = estimate_gguf_peak_vram_and_thresholds(
         total_weight_bytes,
         kv_cache_dtype=kv_cache_dtype,
@@ -891,7 +892,94 @@ def default_gguf_runtime_profiles(
             ov["search"] = {"chunk_size": chunk_size}
         return ov
 
+    eff_offload_decoder = offload_decoder_filename or decoder_filename or "model.onnx"
+
+    def make_offload_overlay(
+        device_expert_bytes: str,
+        max_scheduled: int,
+        *,
+        host_expert_bytes: str | None = None,
+        chunk_size: int | None = None,
+        disable_snapshots: bool = False,
+    ) -> dict:
+        sopts: dict[str, str] = {
+            "session.moe.offload.mode": "required",
+            "session.moe.offload.placement": "adaptive",
+            "session.moe.offload.cpu_execution": "auto",
+            "session.moe.offload.device_expert_bytes": device_expert_bytes,
+            "session.moe.offload.popularity_file": "expert-profile.bin",
+            "ep.cuda.moe_packed_cpu_q8_dot": "1",
+        }
+        if host_expert_bytes is not None:
+            sopts["session.moe.offload.host_expert_bytes"] = host_expert_bytes
+        db: dict[str, object] = {
+            "num_blocks": GGUF_NUM_BLOCKS_32K,
+            "max_batch_size": 1,
+            "max_scheduled_tokens": max_scheduled,
+        }
+        if disable_snapshots:
+            db["max_snapshots"] = 0
+        ov: dict[str, object] = {
+            "model": {"decoder": {"filename": eff_offload_decoder, "session_options": sopts}},
+            "engine": {"dynamic_batching": db},
+        }
+        if chunk_size is not None:
+            ov["search"] = {"chunk_size": chunk_size}
+        return ov
+
+    offload_profiles: list[dict] = []
+    consumer_specs = (
+        (
+            "consumer-gpu-16g",
+            15032385536,
+            21474836479,
+            {"minimum_effective_host_memory_bytes": 64424509440},
+            make_offload_overlay("10039486054", 4096, chunk_size=4096, disable_snapshots=True),
+        ),
+        (
+            "consumer-gpu-16g-host-48g",
+            15032385536,
+            21474836479,
+            {"maximum_effective_host_memory_bytes": 64424509439},
+            make_offload_overlay(
+                "10039486054", 4096, host_expert_bytes="17179869184", chunk_size=4096, disable_snapshots=True
+            ),
+        ),
+        (
+            "consumer-gpu-24g",
+            21474836480,
+            26843545600,
+            {"minimum_effective_host_memory_bytes": 64424509440},
+            make_offload_overlay("11408506880", prefill_chunk_long),
+        ),
+        (
+            "consumer-gpu-24g-host-64g",
+            21474836480,
+            26843545600,
+            {"maximum_effective_host_memory_bytes": 64424509439},
+            make_offload_overlay("11408506880", prefill_chunk_long, host_expert_bytes="17179869184"),
+        ),
+        (
+            "consumer-gpu-32g",
+            26843545601,
+            36507222016,
+            {},
+            make_offload_overlay("19229035520", prefill_chunk_long),
+        ),
+    )
+    for prof_id, lo_vram, hi_vram, host_bounds, ov in consumer_specs:
+        capped_hi = min(hi_vram, min_32k - 1)
+        if lo_vram <= capped_hi:
+            elig: dict[str, object] = {
+                "minimum_total_device_memory_bytes": lo_vram,
+                "maximum_total_device_memory_bytes": capped_hi,
+                "is_integrated": False,
+            }
+            elig.update(host_bounds)
+            offload_profiles.append({"id": prof_id, "eligibility": elig, "overlay": ov})
+
     return [
+        *offload_profiles,
         {
             "id": "gpu-32k",
             "eligibility": {

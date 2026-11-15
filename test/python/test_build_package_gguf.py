@@ -127,6 +127,11 @@ def test_gguf_runtime_profiles_and_block_counts(package_builder, weight_bytes, e
     assert runtime_profiles_problem(cfg["runtime_profiles"]) is None
     profiles = {p["id"]: p for p in cfg["runtime_profiles"]}
     assert list(profiles) == [
+        "consumer-gpu-16g",
+        "consumer-gpu-16g-host-48g",
+        "consumer-gpu-24g",
+        "consumer-gpu-24g-host-64g",
+        "consumer-gpu-32g",
         "gpu-32k",
         "gpu-64k",
         "gpu-128k",
@@ -136,6 +141,38 @@ def test_gguf_runtime_profiles_and_block_counts(package_builder, weight_bytes, e
         "integrated-gpu-128k",
         "integrated-gpu-256k",
     ]
+    p16 = profiles["consumer-gpu-16g"]["overlay"]
+    assert p16["search"]["chunk_size"] == 4096
+    assert p16["engine"]["dynamic_batching"]["max_scheduled_tokens"] == 4096
+    assert p16["engine"]["dynamic_batching"]["max_snapshots"] == 0
+    assert p16["model"]["decoder"]["session_options"]["session.moe.offload.mode"] == "required"
+    assert p16["model"]["decoder"]["session_options"]["ep.cuda.moe_packed_cpu_q8_dot"] == "1"
+    assert (
+        profiles["consumer-gpu-16g-host-48g"]["overlay"]["model"]["decoder"]["session_options"][
+            "session.moe.offload.host_expert_bytes"
+        ]
+        == "17179869184"
+    )
+    # Boundary GGUF sizes whose min_32k cuts inside consumer VRAM ranges still stay strictly disjoint.
+    for medium_weights in (12_000_000_000, 16_000_000_000, 22_000_000_000):
+        med_profiles = package_builder.default_gguf_runtime_profiles(medium_weights)
+        assert runtime_profiles_problem(med_profiles) is None
+
+    # Dual-ONNX GGUF packages (FP16 KV default + model_int8kv.onnx) route consumer offload profiles to model_int8kv.onnx
+    # while leaving full-VRAM profiles without a decoder filename override so they inherit model.onnx.
+    dual_profiles = package_builder.default_gguf_runtime_profiles(
+        weight_bytes,
+        None,
+        kv_cache_dtype="float16",
+        offload_decoder_filename="model_int8kv.onnx",
+    )
+    assert runtime_profiles_problem(dual_profiles) is None
+    for dp in dual_profiles:
+        dec_ov = dp["overlay"].get("model", {}).get("decoder", {})
+        if dp["id"].startswith("consumer-gpu-"):
+            assert dec_ov["filename"] == "model_int8kv.onnx"
+        else:
+            assert "filename" not in dec_ov
     assert profiles["gpu-32k"]["overlay"]["engine"]["dynamic_batching"]["num_blocks"] == 142
     assert profiles["gpu-32k"]["overlay"]["search"]["chunk_size"] == 4096
     assert profiles["gpu-64k"]["overlay"]["engine"]["dynamic_batching"]["num_blocks"] == 270

@@ -1470,6 +1470,7 @@ def apply_precision_config_to_package(
                 kv_cache_dtype=pcfg.kv_cache_dtype,
                 prefill_chunk_32k=int(updated_gguf_vram["prefill_chunk_32k"]),  # type: ignore[arg-type]
                 prefill_chunk_long=int(updated_gguf_vram["prefill_chunk_long"]),  # type: ignore[arg-type]
+                offload_decoder_filename=emitted_int8kv_onnx,
             )
         elif emitted_int8kv_onnx is not None:
             gcfg["model"]["decoder"]["filename"] = "model.onnx"

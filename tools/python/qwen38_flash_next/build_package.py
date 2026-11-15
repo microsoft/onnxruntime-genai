@@ -17,7 +17,8 @@ Key capabilities:
    partition QMoE layers.
 3. Single-package support for BOTH pure GPU execution and QMoE CPU/GPU hybrid offload:
    - Standard `com.microsoft::QMoE` nodes with `router_weights` (input 14) cleared (`swiglu_fusion=1`, `normalize_routing_weights=1`).
-   - Built-in `runtime_profiles` in `genai_config.json` (`consumer-gpu-24g`, `consumer-gpu-24g-host-64g`,
+   - Built-in `runtime_profiles` in `genai_config.json` (`consumer-gpu-16g`, `consumer-gpu-16g-host-48g`,
+     `consumer-gpu-24g`, `consumer-gpu-24g-host-64g`,
      `consumer-gpu-30g-ram-48g-32k`, `consumer-gpu-30g-ram-48g-32k-full`, `consumer-gpu-32g`) plus `expert-profile.bin`
      (STRP v1 popularity profile), so datacenter GPUs (`> 36.5 GB` VRAM) run full-HBM GPU mode automatically while 20-36.5 GB
      GPUs (or `ORTGENAI_ENABLE_RUNTIME_PROFILE` / `ORT_QMOE_DEVICE_BUDGET_MB`) run QMoE hybrid offload on the exact same model folder.
@@ -1707,6 +1708,75 @@ def default_runtime_profiles(
     min_128k = vram_info["min_vram_128k_bytes"]
     min_256k = vram_info["min_vram_256k_bytes"]
     return [
+        {
+            "id": "consumer-gpu-16g",
+            "eligibility": {
+                "minimum_total_device_memory_bytes": 15032385536,
+                "maximum_total_device_memory_bytes": 21474836479,
+                "minimum_effective_host_memory_bytes": 64424509440,
+                "is_integrated": False,
+            },
+            "overlay": {
+                "model": {
+                    "decoder": {
+                        "filename": decoder_filename,
+                        "session_options": {
+                            "session.moe.offload.mode": "required",
+                            "session.moe.offload.placement": "adaptive",
+                            "session.moe.offload.cpu_execution": "auto",
+                            "session.moe.offload.device_expert_bytes": "10351538176",
+                            "session.moe.offload.popularity_file": EXPERT_PROFILE_NAME,
+                        },
+                    }
+                },
+                "search": {
+                    "chunk_size": 4096,
+                },
+                "engine": {
+                    "dynamic_batching": {
+                        "num_blocks": NUM_BLOCKS_32K,
+                        "max_batch_size": 1,
+                        "max_scheduled_tokens": 4096,
+                        "max_snapshots": 0,
+                    }
+                },
+            },
+        },
+        {
+            "id": "consumer-gpu-16g-host-48g",
+            "eligibility": {
+                "minimum_total_device_memory_bytes": 15032385536,
+                "maximum_total_device_memory_bytes": 21474836479,
+                "maximum_effective_host_memory_bytes": 64424509439,
+                "is_integrated": False,
+            },
+            "overlay": {
+                "model": {
+                    "decoder": {
+                        "filename": decoder_filename,
+                        "session_options": {
+                            "session.moe.offload.mode": "required",
+                            "session.moe.offload.placement": "adaptive",
+                            "session.moe.offload.cpu_execution": "auto",
+                            "session.moe.offload.device_expert_bytes": "10351538176",
+                            "session.moe.offload.host_expert_bytes": "17179869184",
+                            "session.moe.offload.popularity_file": EXPERT_PROFILE_NAME,
+                        },
+                    }
+                },
+                "search": {
+                    "chunk_size": 4096,
+                },
+                "engine": {
+                    "dynamic_batching": {
+                        "num_blocks": NUM_BLOCKS_32K,
+                        "max_batch_size": 1,
+                        "max_scheduled_tokens": 4096,
+                        "max_snapshots": 0,
+                    }
+                },
+            },
+        },
         {
             "id": "consumer-gpu-24g",
             "eligibility": {

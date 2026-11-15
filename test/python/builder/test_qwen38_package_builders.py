@@ -484,9 +484,18 @@ def test_config_migration_and_rc5_session_options(builders):
     assert cfg_int3["model"]["context_length"] == 262144
     assert cfg_int3["search"]["max_length"] == 262144
     assert cfg_int3["engine"] == {"dynamic_batching": {"max_batch_size": 1, "max_scheduled_tokens": 8192}}
-    assert len(cfg_int3["runtime_profiles"]) == 9
+    assert len(cfg_int3["runtime_profiles"]) == 11
     assert runtime_profiles_problem(cfg_int3["runtime_profiles"]) is None
     by_id = {p["id"]: p for p in cfg_int3["runtime_profiles"]}
+    assert by_id["consumer-gpu-16g"]["overlay"]["search"]["chunk_size"] == 4096
+    assert by_id["consumer-gpu-16g"]["overlay"]["engine"]["dynamic_batching"]["max_scheduled_tokens"] == 4096
+    assert by_id["consumer-gpu-16g"]["overlay"]["engine"]["dynamic_batching"]["max_snapshots"] == 0
+    assert (
+        by_id["consumer-gpu-16g-host-48g"]["overlay"]["model"]["decoder"]["session_options"][
+            "session.moe.offload.host_expert_bytes"
+        ]
+        == "17179869184"
+    )
     p_128k = by_id["gpu-128k"]
     p_256k = by_id["gpu-256k"]
     assert p_128k["overlay"]["model"]["decoder"]["filename"] == "model.onnx"
@@ -528,10 +537,44 @@ def test_config_migration_and_rc5_session_options(builders):
 
 
 @pytest.mark.parametrize("x_int4, y_int3, z_int2", [(2, 14, 32), (8, 40, 0), (16, 32, 0), (48, 0, 0)])
-def test_default_runtime_profiles_pass_engine_validation(builders, x_int4, y_int3, z_int2):
+def test_default_runtime_profiles_pass_engine_validation(builders, tmp_path, x_int4, y_int3, z_int2):
+    base_pkg, pool_dir = make_synthetic_rc5_base_package(tmp_path, num_layers=2, num_experts=8)
+    out_pkg = tmp_path / "built_pkg"
+    rc = builders.pkg.main(
+        [
+            "--base-pkg",
+            str(base_pkg),
+            "--pool-dir",
+            str(pool_dir),
+            "--out",
+            str(out_pkg),
+            "--qmoe-xyz",
+            "1,1,0",
+            "--kl-mode",
+            "dp23",
+            "--context-tiers",
+            "8k",
+            "--offload-mode",
+            "required",
+        ]
+    )
+    assert rc == 0
+    m_main = onnx.load(str(out_pkg / "model.onnx"), load_external_data=False)
     profiles = builders.pkg.default_runtime_profiles("model.onnx", x_int4=x_int4, y_int3=y_int3, z_int2=z_int2)
     assert runtime_profiles_problem(profiles) is None
     by_id = {p["id"]: p for p in profiles}
+    for prof_id in (
+        "consumer-gpu-16g",
+        "consumer-gpu-16g-host-48g",
+        "consumer-gpu-24g",
+        "consumer-gpu-24g-host-64g",
+        "consumer-gpu-32g",
+    ):
+        sopts = by_id[prof_id]["overlay"]["model"]["decoder"]["session_options"]
+        assert simulate_session_creation(m_main, sopts, model_dir=out_pkg) == [
+            "model/layers.0/mlp/QMoE",
+            "model/layers.1/mlp/QMoE",
+        ]
     for tier in ("128k", "256k"):
         discrete, integrated = by_id[f"gpu-{tier}"], by_id[f"integrated-gpu-{tier}"]
         # A unified-memory tier is the discrete tier gated on free instead of total device memory.
