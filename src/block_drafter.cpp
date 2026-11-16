@@ -840,6 +840,50 @@ void BlockDrafter::NoteDisabled() noexcept {
   vmm_pool_.NoteDisabled();
 }
 
+void BlockDrafter::SetPaddedDecodeSteps(bool padded) {
+  pad_decode_steps_ = padded;
+  if (!padded || fixed_single_request_ || !fixed_padding_enabled_) {
+    return;
+  }
+  const size_t block_size = static_cast<size_t>(config_.block_size);
+  const size_t num_spec = static_cast<size_t>(config_.num_draft_tokens);
+  const size_t top_k = static_cast<size_t>(config_.selector_top_k);
+  const size_t max_single_ctx_rows =
+      ((std::max(context_window_, block_size) + block_size - 1) / block_size + 1) * block_size;
+  const size_t max_ctx_rows = CheckedMultiply(max_requests_, max_single_ctx_rows, "DFlash 2 max context rows");
+  const size_t max_block_rows = CheckedMultiply(max_requests_, block_size, "DFlash 2 max block rows");
+  const size_t max_tokens = CheckedAdd(max_ctx_rows, max_block_rows, "DFlash 2 max packed rows");
+  constexpr auto int32_type = Ort::TypeToTensorType<int32_t>;
+  auto* device = model_->p_device_inputs_;
+  StepTensor(step_tensors_.packed_aux, device, aux_type_,
+             {static_cast<int64_t>(max_ctx_rows), static_cast<int64_t>(aux_hidden_size_)});
+  StepTensor(step_tensors_.input_ids, device, Ort::TypeToTensorType<int64_t>,
+             {static_cast<int64_t>(max_block_rows)});
+  if (model_->cpu_embedding_) {
+    StepTensor(step_tensors_.embeddings, device, model_->cpu_embedding_->type_,
+               {static_cast<int64_t>(max_block_rows), model_->cpu_embedding_->hidden_size_});
+  }
+  if (has_q_row_map_) {
+    StepTensor(step_tensors_.q_row_map, device, int32_type, {static_cast<int64_t>(max_tokens)});
+  }
+  StepTensor(step_tensors_.qkv_row_map, device, int32_type, {static_cast<int64_t>(max_tokens)});
+  StepTensor(step_tensors_.block_row_index, device, int32_type, {static_cast<int64_t>(max_block_rows)});
+  if (!config_.inputs.anchor_row_index.empty()) {
+    StepTensor(step_tensors_.anchor_row_index, device, int32_type, {static_cast<int64_t>(max_requests_)});
+  }
+  StepTensor(step_tensors_.cumulative_sequence_lengths, device, int32_type,
+             {static_cast<int64_t>(max_requests_ + 1)});
+  StepTensor(step_tensors_.past_sequence_lengths, device, int32_type, {static_cast<int64_t>(max_requests_)});
+  StepTensor(step_tensors_.block_table, device, int32_type,
+             {static_cast<int64_t>(max_requests_), static_cast<int64_t>(max_block_table_columns_)});
+  StepTensor(step_tensors_.attention_metadata, GetDeviceInterface(DeviceType::CPU), int32_type, {3});
+  StepTensor(step_tensors_.candidate_ids, device, int32_type,
+             {static_cast<int64_t>(max_requests_), static_cast<int64_t>(num_spec), static_cast<int64_t>(top_k)});
+  StepTensor(step_tensors_.scores, device, Ort::TypeToTensorType<float>,
+             {static_cast<int64_t>(max_requests_), static_cast<int64_t>(num_spec),
+              static_cast<int64_t>(top_k), static_cast<int64_t>(top_k)});
+}
+
 Tensor& BlockDrafterStepTensor(std::unique_ptr<Tensor>& slot, DeviceInterface* device,
                                ONNXTensorElementDataType type, const std::vector<int64_t>& shape,
                                bool* reallocated, std::unique_ptr<Tensor>* displaced) {
@@ -934,8 +978,9 @@ bool BlockDrafterPinsBlockTableWidth(bool capture_enabled, bool windowed, bool p
 }
 
 bool BlockDrafterCapturesPinnedStep(bool drafts_wanted, size_t num_ctx_rows, size_t block_size,
-                                    size_t served, bool device_selection) noexcept {
-  return drafts_wanted && num_ctx_rows <= block_size * served && (!device_selection || served == 1);
+                                    size_t served, bool device_selection, bool padded_batch) noexcept {
+  return drafts_wanted && num_ctx_rows <= block_size * served &&
+         (!device_selection || served == 1 || padded_batch);
 }
 
 void BlockDrafter::AllocateCache() {
@@ -1237,6 +1282,8 @@ void BlockDrafter::Release(const Request* request) {
 void BlockDrafter::ReleaseAll() {
   requests_.clear();
   target_generation_.reset();
+  step_tensors_.last_block_table_rings.clear();
+  step_tensors_.last_block_table_columns = 0;
   free_blocks_.resize(num_blocks_ - target_pool_blocks_);
   if (UsesTargetBlockTables()) {
     std::iota(free_blocks_.begin(), free_blocks_.end(), static_cast<int32_t>(target_pool_blocks_));
@@ -1451,6 +1498,12 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
       drafts_wanted && all_feeds_within_block &&
       num_ctx_rows > 0 && num_ctx_rows <= served.size() * block_size &&
       max_blocks <= max_block_table_columns_;
+  const bool padded_batch_decode_step =
+      !fixed_single_request_ && pad_decode_steps_ && fixed_padding_enabled_ &&
+      drafts_wanted && block_feed_indices.size() == served.size() &&
+      std::all_of(served.begin(), served.end(), [&](size_t idx) {
+        return ingest_count[idx] >= 1 && ingest_count[idx] <= block_size;
+      });
   if (fixed_single_request_) {
     if (served.size() != 1 || block_feed_indices.size() != 1 || num_ctx_rows == 0 ||
         num_ctx_rows > max_ctx_rows) {
@@ -1464,11 +1517,12 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
       layout.qkv_row_map.resize(2 * block_size, static_cast<int32_t>(block_size));
       num_ctx_rows = block_size;
     }
-  } else if (padded_multislot_decode) {
-    const size_t padded_tokens = served.size() * 2 * block_size;
+  } else if (padded_multislot_decode || padded_batch_decode_step) {
+    const size_t padded_tokens = CheckedMultiply(served.size(), 2 * block_size, "DFlash 2 padded decode rows");
     layout.q_row_map.resize(padded_tokens, 0);
     layout.qkv_row_map.resize(padded_tokens, static_cast<int32_t>(num_block_rows));
-    num_ctx_rows = served.size() * block_size;
+    num_ctx_rows = CheckedMultiply(served.size(), block_size, "DFlash 2 padded context rows");
+    uniform_ingest = true;
   }
   const size_t num_tokens = layout.q_row_map.size();
   auto device = model_->p_device_inputs_;
@@ -1480,11 +1534,12 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
       graph_capture_enabled_, ring_blocks_ != 0, pin_block_table_width_, device_selection);
   const bool graph_eligible =
       (!fixed_single_request_ || fixed_graph_step) &&
-      BlockDrafterGraphCaptureAllowed(graph_capture_enabled_, uniform_ingest || padded_multislot_decode,
+      BlockDrafterGraphCaptureAllowed(graph_capture_enabled_,
+                                      uniform_ingest || padded_multislot_decode || padded_batch_decode_step,
                                       max_blocks, max_block_table_columns_) &&
       (!pinned_width || padded_multislot_decode ||
        BlockDrafterCapturesPinnedStep(drafts_wanted, num_ctx_rows, block_size, served.size(),
-                                      device_selection));
+                                      device_selection, padded_batch_decode_step));
   const size_t block_table_columns =
       (fixed_single_request_ || pinned_width)
           ? std::max(max_blocks, max_block_table_columns_)
@@ -1617,11 +1672,18 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
   auto& block_table = StepTensor(
       step_tensors_.block_table, device, int32_type,
       {static_cast<int64_t>(served.size()), static_cast<int64_t>(block_table_columns)});
-  const bool skip_block_table_upload =
-      served.size() == 1 && buffer_generation_ == prev_gen &&
-      step_tensors_.last_block_table_columns == block_table_columns &&
-      step_tensors_.last_block_table_ring == requests_[feeds[served[0]].request].blocks;
-  if (!skip_block_table_upload) {
+  bool rings_match = ring_blocks_ != 0 && buffer_generation_ == prev_gen &&
+                     step_tensors_.last_block_table_columns == block_table_columns &&
+                     step_tensors_.last_block_table_rings.size() == served.size();
+  if (rings_match) {
+    for (size_t row = 0; row < served.size(); ++row) {
+      if (step_tensors_.last_block_table_rings[row] != requests_[feeds[served[row]].request].blocks) {
+        rings_match = false;
+        break;
+      }
+    }
+  }
+  if (!rings_match) {
     auto span = Staging(block_table);
     auto cpu = std::span<int32_t>{reinterpret_cast<int32_t*>(span.CpuSpan().data()), block_table.GetElementCount()};
     for (size_t row = 0; row < served.size(); ++row) {
@@ -1641,11 +1703,14 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
       }
     }
     span.CopyCpuRangeToDevice();
-    if (served.size() == 1) {
-      step_tensors_.last_block_table_ring = requests_[feeds[served[0]].request].blocks;
+    if (ring_blocks_ != 0) {
+      step_tensors_.last_block_table_rings.resize(served.size());
+      for (size_t row = 0; row < served.size(); ++row) {
+        step_tensors_.last_block_table_rings[row] = requests_[feeds[served[row]].request].blocks;
+      }
       step_tensors_.last_block_table_columns = block_table_columns;
     } else {
-      step_tensors_.last_block_table_ring.clear();
+      step_tensors_.last_block_table_rings.clear();
       step_tensors_.last_block_table_columns = 0;
     }
   }
@@ -1676,12 +1741,14 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
   // KV length is past kDflash2LongKvLength (see the attention metadata below).
   const bool long_kv = static_cast<int64_t>(layout.min_kv_len) > kDflash2LongKvLength;
   const size_t known_graph_shapes = graph_ids_.size();
+  const bool uses_padded_query_bound = fixed_graph_step || padded_batch_decode_step;
   const int annotation_id =
       graph_eligible
           ? graph_ids_.Id(GraphAnnotationIds::Key{
                 served.size(), batch, num_ctx_rows, block_table_columns,
-                (fixed_graph_step || padded_multislot_decode) ? 2 * block_size
-                                                              : static_cast<size_t>(layout.max_query_len),
+                (fixed_graph_step || padded_multislot_decode || padded_batch_decode_step)
+                    ? 2 * block_size
+                    : static_cast<size_t>(layout.max_query_len),
                 buffer_generation_, long_kv ? size_t{1} : size_t{0}})
           : -1;
   last_graph_annotation_id_ = annotation_id;
@@ -1708,7 +1775,9 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
     // the exact per-sequence lengths from device memory, which is what keeps replay correct as the
     // sequences grow.
     const AttentionMetadataValues exact_values{
-        (fixed_graph_step || padded_multislot_decode) ? static_cast<int32_t>(2 * block_size) : layout.max_query_len,
+        (fixed_graph_step || padded_multislot_decode || padded_batch_decode_step)
+            ? static_cast<int32_t>(2 * block_size)
+            : layout.max_query_len,
         layout.max_kv_len, layout.min_kv_len};
     AttentionMetadataValues values =
         capture ? GetAttentionMetadataForGraphStep(

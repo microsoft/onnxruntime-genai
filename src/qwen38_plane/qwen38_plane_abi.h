@@ -190,6 +190,9 @@ typedef int (*Qwen38PlaneVmmReserveFn)(void** ptr, size_t bytes, size_t alignmen
 typedef int (*Qwen38PlaneVmmFreeFn)(void* ptr, size_t bytes);
 typedef int (*Qwen38PlaneVmmMapPageFn)(void* page_va, size_t page_bytes, int device, uint64_t* out_handle);
 typedef int (*Qwen38PlaneVmmUnmapPageFn)(void* page_va, size_t page_bytes, uint64_t handle);
+typedef int (*Qwen38PlaneReplayStateUpdatesBatchedFn)(void* stream, const void* const* descs_per_slot,
+                                                      const int* kept_per_slot, int slot_count, int fast_count,
+                                                      int generic_count, int fast_blocks_per_descriptor);
 
 // Limits of the folded multi-row prep (prep with a negative pos_add, prep_batched).
 #define QWEN38_PLANE_MAX_PREP_ROWS 8        // rows of one folded verify step

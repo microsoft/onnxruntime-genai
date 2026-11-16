@@ -54,7 +54,7 @@ bool BlockDrafterPinsBlockTableWidth(bool capture_enabled, bool windowed, bool p
                                      bool device_selection) noexcept;
 
 bool BlockDrafterCapturesPinnedStep(bool drafts_wanted, size_t num_ctx_rows, size_t block_size,
-                                    size_t served, bool device_selection) noexcept;
+                                    size_t served, bool device_selection, bool padded_batch = false) noexcept;
 
 Tensor& BlockDrafterStepTensor(std::unique_ptr<Tensor>& slot, DeviceInterface* device,
                                ONNXTensorElementDataType type, const std::vector<int64_t>& shape,
@@ -146,6 +146,7 @@ struct BlockDrafter {
 
   void InitializeSnapshotCache(std::shared_ptr<PrefixSnapshotCache> snapshot_cache);
   void SetElasticSessionKey(const void* session_key);
+  void SetPaddedDecodeSteps(bool padded);
   void NoteDisabled() noexcept;
   void UseTargetBlockTables(size_t target_pool_blocks, const void* target_key = nullptr);
   bool UsesTargetBlockTables() const noexcept { return target_pool_blocks_ != 0; }
@@ -217,6 +218,7 @@ struct BlockDrafter {
   bool fixed_single_request_{};
   bool fixed_padding_enabled_{};
   bool cache_usable_{true};
+  bool pad_decode_steps_{};
   struct RequestState {
     std::vector<int32_t> blocks;
     std::vector<int32_t> spill_blocks;
@@ -277,6 +279,7 @@ struct BlockDrafter {
     size_t fixed_binding_generation{};
     size_t fixed_binding_block_cols{};
     std::vector<int32_t> last_block_table_ring;
+    std::vector<std::vector<int32_t>> last_block_table_rings;
     size_t last_block_table_columns{};
   } step_tensors_;
 

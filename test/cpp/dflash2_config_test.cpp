@@ -2345,6 +2345,12 @@ TEST(Dflash2ConfigTest, PinsTheBlockTableWidthOnlyWhenOptedInOrDeviceSelected) {
                                         /*served=*/1, /*device_selection=*/true));
   EXPECT_FALSE(Dflash2CapturesPinnedStep(false, 1, kBlock, 1, true));
   EXPECT_FALSE(Dflash2CapturesPinnedStep(true, kBlock + 1, kBlock, 1, true));
+  EXPECT_FALSE(Dflash2CapturesPinnedStep(true, 4 * kBlock, kBlock, /*served=*/4,
+                                         /*device_selection=*/true, /*padded_batch=*/false));
+  EXPECT_TRUE(Dflash2CapturesPinnedStep(true, 4 * kBlock, kBlock, /*served=*/4,
+                                        /*device_selection=*/true, /*padded_batch=*/true));
+  EXPECT_FALSE(Dflash2CapturesPinnedStep(true, 4 * kBlock + 1, kBlock, /*served=*/4,
+                                         /*device_selection=*/true, /*padded_batch=*/true));
 }
 
 TEST(Dflash2ConfigTest, TrackedDsparkIngestsSampledTurnsAndResumesDrafting) {

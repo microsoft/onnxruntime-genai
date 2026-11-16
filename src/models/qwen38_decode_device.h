@@ -249,6 +249,12 @@ class Qwen38DecodeDevice {
     if (slot != 0) throw std::logic_error("Single-slot device only supports slot 0.");
     PrefillChunk(tokens);
   }
+  virtual void PrefillChunksContiguous(size_t first_slot,
+                                       std::span<const std::span<const int32_t>> chunks) {
+    for (size_t i = 0; i < chunks.size(); ++i) {
+      PrefillChunkSlot(first_slot + i, chunks[i]);
+    }
+  }
   virtual int32_t PendingTokenSlot(size_t slot) const {
     if (slot != 0) throw std::logic_error("Single-slot device only supports slot 0.");
     return PendingToken();

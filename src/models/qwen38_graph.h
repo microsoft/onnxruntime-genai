@@ -811,6 +811,8 @@ struct Qwen38GraphEngine final : Qwen38DecodeDevice {
 
   void ResetSlot(size_t slot) override;
   void PrefillChunkSlot(size_t slot, std::span<const int32_t> tokens) override;
+  void PrefillChunksContiguous(size_t first_slot,
+                               std::span<const std::span<const int32_t>> chunks) override;
   int32_t PendingTokenSlot(size_t slot) const override;
   void BeginDecodeSlot(size_t slot, bool want_more) override;
   void EnqueueBatchDecode(std::span<const size_t> active_slots) override;
@@ -882,6 +884,7 @@ struct Qwen38GraphEngine final : Qwen38DecodeDevice {
   void ShrinkKvPhysicalCapacityToFloor();
   void ClearTensorData(DevTensor& tensor, void* stream);
   void ClearSlotTensorData(DevTensor& tensor, size_t slot, size_t slot_bytes, void* stream);
+  bool CanUseDevicePrefillEmbedding() const noexcept;
   void StepPrefill(std::span<const int32_t> tokens);
   std::vector<float> ReadLogits(const void* logits, ONNXTensorElementDataType type, size_t row);
   void ConvertLogitsRow(const uint8_t* raw_row, ONNXTensorElementDataType type, std::vector<float>& out) const;
@@ -901,6 +904,7 @@ struct Qwen38GraphEngine final : Qwen38DecodeDevice {
   std::array<PlaneBuffer, kMaxBatch> sampled_logits_device_;
   void FastAppend(std::span<const int32_t> tokens);
   void FastAppendSlot(int slot, std::span<const int32_t> tokens);
+  void FastAppendSlotsBatched(int first_slot, std::span<const std::span<const int32_t>> chunks);
   void FastHandoff(size_t slot_idx = 0);
   void FastHeadKvPrefill();
   void FastReset();
@@ -1161,8 +1165,10 @@ struct Qwen38GraphEngine final : Qwen38DecodeDevice {
     Qwen38QsaConstants* consts{};
 
     PlaneBuffer ones, idx, ples, raw_keys, scratch;  // ones: attention mask; idx: logits_indices; ples: PLE rows of a chunk
-    PlaneBuffer embeds;                              // device buffer for CPU embedding.onnx output [1, m, hidden_width_]
-    PlaneHostBuffer embeds_host;                     // pinned host staging buffer for CPU embedding.onnx output [m, hidden_width_]
+    PlaneBuffer batch_ids, batch_pos, batch_aux;     // contiguous [B_p, m] inputs & aux buffer for multi-slot prefill
+    PlaneHostBuffer batch_stage;                     // pinned host staging buffer for batched metadata & next_tokens
+    PlaneBuffer embeds;                              // device buffer for embedding output [B_p, m, hidden_width_]
+    PlaneHostBuffer embeds_host;                     // pinned host staging buffer when CPU embedding.onnx fallback is used
     std::deque<PlaneBuffer> zero_buffers;
     std::map<std::string, std::unique_ptr<OrtValue>> initial;  // zero-length / zero initial states of the dense model
     std::map<std::string, std::unique_ptr<OrtValue>> states;   // dense `past` inputs (outputs of the previous chunk)
@@ -1273,6 +1279,7 @@ struct Qwen38GraphEngine final : Qwen38DecodeDevice {
   size_t slot_deferred_aux_rows_[kMaxBatch]{};
   size_t slot_deferred_aux_pos_[kMaxBatch]{};
   bool slot_decode_started_[kMaxBatch]{};
+  bool slot_muted_[kMaxBatch]{};
   Qwen38SuffixDrafter suffix_drafter_;
   int suffix_lookup_mode_{0};  // 0=off, 1=always prefer suffix match, 2=fallback on prior draft reject, 3=hybrid with DFlash2
   bool vmm_kv_enabled_{false};
