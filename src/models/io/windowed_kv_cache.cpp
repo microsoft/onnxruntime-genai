@@ -359,6 +359,7 @@ void WindowedKeyValueCache::TransitionLayerToPrefill(size_t layer_idx) {
   const auto num_key_value_heads = model_.config_->model.decoder.num_key_value_heads;
   const auto head_size = model_.config_->model.decoder.head_size;
   const auto context_length = model_.config_->model.context_length;
+  const auto pad_value = static_cast<uint8_t>(model_.config_->model.decoder.sliding_window->pad_value);
 
   const auto updated_key_cache_shape_in = std::array<int64_t, 4>{
       num_key_value_heads, 1, head_size, context_length - updated_window_size};
@@ -369,7 +370,9 @@ void WindowedKeyValueCache::TransitionLayerToPrefill(size_t layer_idx) {
   const auto updated_value_cache_shape_out = std::array<int64_t, 4>{
       num_key_value_heads, 1, updated_window_size, head_size};
 
-  const int64_t out_width = key_cache_shape_out[3];
+  // When a post-run pipeline PartialUpdate already folded key_caches_out_ into key_caches_in_,
+  // all resident entries already sit at the tail of key_caches_in_.
+  const int64_t out_width = layer_state.output_committed ? int64_t{0} : key_cache_shape_out[3];
   const int64_t kept_from_in = updated_key_cache_shape_in[3] - out_width;
   const int64_t drop_from_in = key_cache_shape_in[3] - kept_from_in;
 
@@ -384,13 +387,17 @@ void WindowedKeyValueCache::TransitionLayerToPrefill(size_t layer_idx) {
     cpu_span<uint8_t> key_src_prefix(key_cache_in_data + j * key_cache_shape_in[3] + drop_from_in, kept_from_in);
     std::copy(key_src_prefix.begin(), key_src_prefix.end(), key_dst_prefix.begin());
 
-    cpu_span<uint8_t> key_dst_suffix(key_cache_data + j * updated_key_cache_shape_in[3] + kept_from_in, out_width);
-    cpu_span<uint8_t> key_src_suffix(key_cache_out_data + j * out_width, out_width);
-    std::copy(key_src_suffix.begin(), key_src_suffix.end(), key_dst_suffix.begin());
+    if (out_width > 0) {
+      cpu_span<uint8_t> key_dst_suffix(key_cache_data + j * updated_key_cache_shape_in[3] + kept_from_in, out_width);
+      cpu_span<uint8_t> key_src_suffix(key_cache_out_data + j * out_width, out_width);
+      std::copy(key_src_suffix.begin(), key_src_suffix.end(), key_dst_suffix.begin());
+    }
   }
 
   key_caches_in_[layer_idx] = std::move(key_cache);
   key_caches_out_[layer_idx] = OrtValue::CreateTensor(Allocator(), updated_key_cache_shape_out, type_);
+  std::fill_n(key_caches_out_[layer_idx]->GetTensorMutableData<uint8_t>(),
+              ElementCountFromShape(updated_key_cache_shape_out), pad_value);
 
   std::unique_ptr<OrtValue> value_cache = OrtValue::CreateTensor(Allocator(), updated_value_cache_shape_in, type_);
   uint8_t* value_cache_data = value_cache->GetTensorMutableData<uint8_t>();
@@ -406,17 +413,21 @@ void WindowedKeyValueCache::TransitionLayerToPrefill(size_t layer_idx) {
         kept_from_in * value_cache_shape_in[3]);
     std::copy(val_src_prefix.begin(), val_src_prefix.end(), val_dst_prefix.begin());
 
-    cpu_span<uint8_t> val_dst_suffix(
-        value_cache_data + (j * updated_value_cache_shape_in[2] + kept_from_in) * updated_value_cache_shape_in[3],
-        value_cache_shape_out[2] * value_cache_shape_out[3]);
-    cpu_span<uint8_t> val_src_suffix(
-        value_cache_out_data + j * value_cache_shape_out[2] * value_cache_shape_out[3],
-        value_cache_shape_out[2] * value_cache_shape_out[3]);
-    std::copy(val_src_suffix.begin(), val_src_suffix.end(), val_dst_suffix.begin());
+    if (out_width > 0) {
+      cpu_span<uint8_t> val_dst_suffix(
+          value_cache_data + (j * updated_value_cache_shape_in[2] + kept_from_in) * updated_value_cache_shape_in[3],
+          out_width * updated_value_cache_shape_in[3]);
+      cpu_span<uint8_t> val_src_suffix(
+          value_cache_out_data + j * value_cache_shape_out[2] * value_cache_shape_out[3],
+          out_width * value_cache_shape_out[3]);
+      std::copy(val_src_suffix.begin(), val_src_suffix.end(), val_dst_suffix.begin());
+    }
   }
 
   value_caches_in_[layer_idx] = std::move(value_cache);
   value_caches_out_[layer_idx] = OrtValue::CreateTensor(Allocator(), updated_value_cache_shape_out, type_);
+  std::fill_n(value_caches_out_[layer_idx]->GetTensorMutableData<uint8_t>(),
+              ElementCountFromShape(updated_value_cache_shape_out), pad_value);
 
   layer_state.window_size = configured_window_size_;
   layer_state.key_cache_shape_in = updated_key_cache_shape_in;
@@ -441,7 +452,10 @@ void WindowedKeyValueCache::UpdateLayer(DeviceSpan<int32_t> /*beam_indices*/, in
   if (layer_state.is_first_update) {
     layer_state.is_first_update = false;
     layer_state.processed_length = total_length;
+    layer_state.output_committed = false;
     if (total_length == 1) {
+      layer_state.num_windows = 1;
+      layer_state.window_index = 1;
       TransitionLayerToTokenGeneration(layer_idx);
       return;
     }
@@ -456,12 +470,21 @@ void WindowedKeyValueCache::UpdateLayer(DeviceSpan<int32_t> /*beam_indices*/, in
   if (layer_state.window_index < layer_state.num_windows) {
     SlideLayer(layer_idx);
     ++layer_state.window_index;
+    layer_state.output_committed = false;
     return;
   }
 
   const int incoming = total_length - layer_state.processed_length;
-  if (incoming == 0 && layer_state.window_size == configured_window_size_) {
-    TransitionLayerToTokenGeneration(layer_idx);
+  if (incoming == 0) {
+    if (layer_state.output_committed) {
+      return;
+    }
+    if (layer_state.window_size == configured_window_size_) {
+      TransitionLayerToTokenGeneration(layer_idx);
+    } else {
+      SlideLayer(layer_idx);
+    }
+    layer_state.output_committed = true;
     return;
   }
   if (incoming == 1) {
@@ -471,6 +494,7 @@ void WindowedKeyValueCache::UpdateLayer(DeviceSpan<int32_t> /*beam_indices*/, in
       ++layer_state.window_index;
     } else {
       TransitionLayerToTokenGeneration(layer_idx);
+      layer_state.output_committed = false;
     }
     return;
   }
@@ -483,6 +507,7 @@ void WindowedKeyValueCache::UpdateLayer(DeviceSpan<int32_t> /*beam_indices*/, in
     } else {
       TransitionLayerToPrefill(layer_idx);
     }
+    layer_state.output_committed = false;
     return;
   }
 

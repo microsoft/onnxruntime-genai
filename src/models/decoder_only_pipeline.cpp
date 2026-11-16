@@ -453,6 +453,15 @@ void DecoderOnlyPipelineState::UpdateInputsOutputs(DeviceSpan<int32_t>& next_tok
   input_ids_->Update(next_tokens);
   size_t new_length = input_ids_->GetShape()[1];
   position_inputs_->Update(next_tokens, total_length, static_cast<int>(new_length));
+  if (next_tokens.size() > 1 && do_key_value_cache_partial_update_) {
+    // Synchronize pending post-run KV cache updates so multi-token prefill continuations
+    // transition the cache back to window_size before binding pipeline stage tensors.
+    for (auto& record : partial_kv_cache_update_records_) {
+      if (record.outstanding_update.valid()) {
+        record.outstanding_update.get();
+      }
+    }
+  }
   UpdateKeyValueCache(beam_indices, total_length);
   if (recurrent_state_) {
     recurrent_state_->Update();

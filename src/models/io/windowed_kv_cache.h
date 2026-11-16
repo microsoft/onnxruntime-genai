@@ -45,6 +45,7 @@ struct WindowedKeyValueCache : KeyValueCache {
     size_t num_windows{};
     int processed_length{0};
     bool is_first_update{true};
+    bool output_committed{false};
 
     CacheTensorShape key_cache_shape_in{}, key_cache_shape_out{};
     CacheTensorShape value_cache_shape_in{}, value_cache_shape_out{};
