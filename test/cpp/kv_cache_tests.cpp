@@ -68,7 +68,7 @@ TEST(KvCacheTests, BFloat16BeamReorderPreservesValues) {
 
   const auto* reordered = destination->GetTensorData<Ort::BFloat16_t>();
   for (uint16_t i = 0; i < 4; ++i) {
-    EXPECT_EQ(reordered[i], Ort::BFloat16_t{i + 4});
+    EXPECT_EQ(reordered[i], Ort::BFloat16_t{static_cast<uint16_t>(i + 4)});
     EXPECT_EQ(reordered[i + 4], Ort::BFloat16_t{i});
   }
 }
@@ -79,7 +79,8 @@ TEST(KvCacheTests, BFloat16RewindCopiesUniformAndPerLayerRows) {
   auto source = OrtValue::CreateTensor(
       device.GetAllocator(), source_shape, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
   auto* source_data = source->GetTensorMutableData<Ort::BFloat16_t>();
-  for (uint16_t i = 0; i < 12; ++i) source_data[i] = Ort::BFloat16_t{i + 1};
+  for (uint16_t i = 0; i < 12; ++i)
+    source_data[i] = Ort::BFloat16_t{static_cast<uint16_t>(i + 1)};
   auto source_span = Generators::KeyValueCacheDetail::WrapKvCacheTensor<Ort::BFloat16_t>(
       device, *source, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
 
