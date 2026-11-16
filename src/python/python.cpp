@@ -529,16 +529,11 @@ std::unique_ptr<OgaImages> ImagesFromPixels(pybind11::args arguments, const std:
   constexpr size_t kMaxPixels = 100'000'000;
   constexpr size_t kMaxBatchBytes = size_t{512} * 1024 * 1024;  // of RGB
 
-  OgaPixelFormat pixel_format;
+  // The channel count shapes are checked against; OgaLoadImagesFromPixels takes the name itself.
   size_t channels = 4;
   if (format == "RGB8") {
-    pixel_format = OgaPixelFormat_RGB8;
     channels = 3;
-  } else if (format == "RGBA8") {
-    pixel_format = OgaPixelFormat_RGBA8;
-  } else if (format == "BGRA8") {
-    pixel_format = OgaPixelFormat_BGRA8;
-  } else {
+  } else if (format != "RGBA8" && format != "BGRA8") {
     throw std::invalid_argument("format must be RGB8, RGBA8 or BGRA8.");
   }
   if (arguments.size() == 0)
@@ -589,7 +584,7 @@ std::unique_ptr<OgaImages> ImagesFromPixels(pybind11::args arguments, const std:
     row_strides.push_back(row_stride);
   }
   return OgaImages::LoadFromPixels(data.data(), sizes.data(), widths.data(), heights.data(), row_strides.data(),
-                                   data.size(), pixel_format);
+                                   data.size(), format.c_str());
 }
 
 PYBIND11_MODULE(onnxruntime_genai, m) {

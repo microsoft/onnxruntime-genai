@@ -899,10 +899,10 @@ struct OgaImages : OgaAbstract {
 
   static std::unique_ptr<OgaImages> LoadFromPixels(const void** pixel_data, const size_t* pixel_data_sizes,
                                                    const uint32_t* widths, const uint32_t* heights,
-                                                   const size_t* row_strides, size_t count, OgaPixelFormat format) {
+                                                   const size_t* row_strides, size_t count, const char* pixel_format) {
     OgaImages* p{};
     OgaCheckResult(
-        OgaLoadImagesFromPixels(pixel_data, pixel_data_sizes, widths, heights, row_strides, count, format, &p));
+        OgaLoadImagesFromPixels(pixel_data, pixel_data_sizes, widths, heights, row_strides, count, pixel_format, &p));
     return std::unique_ptr<OgaImages>(p);
   }
 

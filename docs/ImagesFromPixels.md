@@ -11,12 +11,12 @@ size_t size = bitmap_byte_size;  // at least (height - 1) * row_bytes + width * 
 uint32_t width = bitmap_width;
 uint32_t height = bitmap_height;
 size_t row_stride = bitmap_row_bytes;
-auto images = OgaImages::LoadFromPixels(data, &size, &width, &height, &row_stride, 1, OgaPixelFormat_BGRA8);
+auto images = OgaImages::LoadFromPixels(data, &size, &width, &height, &row_stride, 1, "BGRA8");
 auto inputs = processor->ProcessImages(prompt, images.get());
 ```
 
 Each argument is an array with one entry per image, like `OgaLoadImagesFromBuffers`, and one
-`OgaPixelFormat` applies to the whole batch. The pixels are copied, so the caller can free them
+pixel format string applies to the whole batch. The pixels are copied, so the caller can free them
 as soon as the call returns.
 
 ```python
@@ -31,8 +31,8 @@ first.
 
 ## Pixel layout
 
-- `OgaPixelFormat_RGB8`, `OgaPixelFormat_RGBA8` and `OgaPixelFormat_BGRA8` give the byte order of
-  each pixel in memory, not a packed integer in native byte order. Rows go top to bottom.
+- The format is `"RGB8"`, `"RGBA8"` or `"BGRA8"`: the byte order of each pixel in memory, not a packed
+  integer in native byte order. Rows go top to bottom.
 - `row_stride` is the distance between rows in bytes, at least `width * 3` for RGB8 and `width * 4`
   otherwise, so rows can be padded. The buffer must cover `(height - 1) * row_stride` plus one row of
   pixels; padding after the last row isn't needed.
