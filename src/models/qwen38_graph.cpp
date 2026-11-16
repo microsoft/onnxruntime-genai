@@ -4126,7 +4126,11 @@ Qwen38GraphModel::Qwen38GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_e
   kv_hot_cache_tokens_ = ResolveQwen38KvHotCacheTokens(*config_, moe_offload, budget_kv_capacity, request_slots);
   streamed_qsa_layers_ = ResolveQwen38StreamedQsaLayers(budget_kv_capacity, kv_hot_cache_tokens_);
   if (kv_hot_cache_tokens_ > 0 && streamed_qsa_layers_ > 0) {
+    const uint64_t streamed_host_kv_bytes =
+        static_cast<uint64_t>(streamed_qsa_layers_) * static_cast<uint64_t>(budget_kv_capacity) * 1024ULL;
     session_options_->AddConfigEntry("ep.cuda.dsa_kv_hot_cache_tokens", std::to_string(kv_hot_cache_tokens_).c_str());
+    session_options_->AddConfigEntry("ep.cuda.dsa_streamed_host_kv_bytes",
+                                     std::to_string(streamed_host_kv_bytes).c_str());
     if (g_log.enabled) {
       Log("qwen38_graph") << "QSA KV streaming enabled: kv_capacity=" << budget_kv_capacity
                           << ", hot_cache_tokens=" << kv_hot_cache_tokens_
