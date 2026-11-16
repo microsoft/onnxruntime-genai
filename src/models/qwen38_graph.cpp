@@ -506,12 +506,12 @@ std::string NormalizeQwen38ContextTier(const std::string& request) {
     const bool upper = c >= 'A' && c <= 'Z';
     if (!upper && !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9')) {
       throw std::invalid_argument("ORT_QWEN38_CONTEXT_LENGTH='" + request +
-                                  "' is not a context tier: use 2k, 8k, 16k, 32k, 64k, 128k or a token count");
+                                  "' is not a context tier: use 2k, 8k, 16k, 32k, 64k, 128k, 256k, 512k, 1m or a token count");
     }
     tier.push_back(upper ? static_cast<char>(c - 'A' + 'a') : c);
   }
   static constexpr std::pair<const char*, const char*> kTierOfCount[] = {
-      {"2048", "2k"}, {"8192", "8k"}, {"16384", "16k"}, {"32768", "32k"}, {"65536", "64k"}, {"131072", "128k"}, {"262144", "256k"}};
+      {"2048", "2k"}, {"8192", "8k"}, {"16384", "16k"}, {"32768", "32k"}, {"65536", "64k"}, {"131072", "128k"}, {"262144", "256k"}, {"524288", "512k"}, {"1048576", "1m"}};
   for (const auto& [count, name] : kTierOfCount) {
     if (tier == count) return name;
   }
@@ -529,8 +529,11 @@ std::string ResolveQwen38TargetGraphFilename(const std::string& decoder_filename
   if (!tier.empty()) {
     const std::string tier_graph = next_to_decoder("model_" + tier + ".onnx");
     const std::string dynamic_graph = next_to_decoder("model_dynamic_ctx.onnx");
-    const std::vector<std::string> candidates = tier == "32k" ? std::vector<std::string>{tier_graph, decoder_filename, dynamic_graph}
-                                                              : std::vector<std::string>{tier_graph, dynamic_graph, decoder_filename};
+    const std::vector<std::string> candidates =
+        tier == "32k" ? std::vector<std::string>{tier_graph, decoder_filename, dynamic_graph}
+        : tier == "512k"
+            ? std::vector<std::string>{tier_graph, next_to_decoder("model_1m.onnx"), dynamic_graph, decoder_filename}
+            : std::vector<std::string>{tier_graph, dynamic_graph, decoder_filename};
     for (const std::string& candidate : candidates) {
       if (exists(candidate)) return candidate;
     }
@@ -5152,6 +5155,8 @@ std::optional<Qwen38ContextTier> Qwen38ContextTierForTarget(const std::string& t
     size_t end = stem.find('_', begin);
     if (end == std::string::npos) end = stem.size();
     const std::string_view part = std::string_view(stem).substr(begin, end - begin);
+    if (part == "1m") return Qwen38ContextTier{"1m", 1048584};
+    if (part == "512k") return Qwen38ContextTier{"512k", 524296};
     if (part == "256k") return Qwen38ContextTier{"256k", 262152};
     if (part == "128k") return Qwen38ContextTier{"128k", 133128};
     if (part == "64k") return Qwen38ContextTier{"64k", 65800};
@@ -5173,8 +5178,11 @@ Qwen38TargetBudget ResolveQwen38TargetBudget(
       target_cache_inputs.has_value() ? ResolveQwen38GraphKvCapacity(*target_cache_inputs) : 0;
   const bool symbolic_kv =
       target_cache_inputs.has_value() && HasQwen38SymbolicKvCapacity(*target_cache_inputs);
-  if (!context_tier && explicit_context_env && symbolic_kv) {
-    context_tier = Qwen38ContextTierForTarget("model_" + NormalizeQwen38ContextTier(context_request) + ".onnx");
+  if (explicit_context_env && symbolic_kv) {
+    if (const auto requested =
+            Qwen38ContextTierForTarget("model_" + NormalizeQwen38ContextTier(context_request) + ".onnx")) {
+      context_tier = requested;
+    }
   }
   int budget_kv_capacity = configured_kv_capacity;
   if (has_dynamic_batching_kv && !explicit_context_env) {

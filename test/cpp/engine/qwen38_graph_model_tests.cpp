@@ -1328,8 +1328,17 @@ TEST(Qwen38ContextTierTest, TheMtpDraftsHookPicksTheGraphOfThatWidthNextToTheDec
 TEST(Qwen38ContextTierTest, ARequestIsLowerCasedAndTheTierCountsFoldToTheirNames) {
   EXPECT_EQ(NormalizeQwen38ContextTier(""), "");
   const std::vector<std::pair<std::string, std::string>> tiers = {
-      {"2k", "2k"}, {"8K", "8k"}, {"128K", "128k"}, {"256K", "256k"}, {"2048", "2k"}, {"8192", "8k"}, {"16384", "16k"}, {"32768", "32k"}, {"65536", "64k"}, {"131072", "128k"}, {"262144", "256k"}, {"4096", "4096"}, {"Dynamic", "dynamic"}};
+      {"2k", "2k"}, {"8K", "8k"}, {"128K", "128k"}, {"256K", "256k"}, {"512K", "512k"}, {"1M", "1m"}, {"2048", "2k"}, {"8192", "8k"}, {"16384", "16k"}, {"32768", "32k"}, {"65536", "64k"}, {"131072", "128k"}, {"262144", "256k"}, {"524288", "512k"}, {"1048576", "1m"}, {"4096", "4096"}, {"Dynamic", "dynamic"}};
   for (const auto& [request, tier] : tiers) EXPECT_EQ(NormalizeQwen38ContextTier(request), tier) << request;
+
+  const auto dir = MakeScratchDir("tier_1m_coexist");
+  TouchPackageFiles(dir, {"model.onnx", "model_1m.onnx"});
+  EXPECT_EQ(ResolveTarget(dir, "model.onnx", "256k"), "model.onnx");
+  EXPECT_EQ(ResolveTarget(dir, "model.onnx", "512k"), "model_1m.onnx");
+  EXPECT_EQ(ResolveTarget(dir, "model.onnx", "524288"), "model_1m.onnx");
+  EXPECT_EQ(ResolveTarget(dir, "model.onnx", "1m"), "model_1m.onnx");
+  EXPECT_EQ(ResolveTarget(dir, "model.onnx", "1048576"), "model_1m.onnx");
+  RemoveScratchDir(dir);
 
   // A tier becomes part of a file name: nothing that could leave the folder or name another file is accepted.
   for (const char* request : {"../8k", "8 k", "8k\n", "model_8k.onnx", "8k/", "8k\\", "k\xc3\xa9"}) {
@@ -2854,7 +2863,7 @@ TEST(Qwen38MoeOffloadTest, ContextTierFollowsTheTargetFileName) {
   // The tier table includes padding; the shared context rule subtracts the reserved tail. Execution applies that rule
   // to the loaded graph's actual capacity, not to this estimate.
   const std::pair<const char*, int> context_lengths[] = {
-      {"model_256k.onnx", 262144}, {"model_128k.onnx", 133120}, {"model_64k.onnx", 65792}, {"model_32k.onnx", 33024}, {"model_16k.onnx", 16640}, {"model_8k.onnx", 8448}, {"model_2k.onnx", 2304}};
+      {"model_1m.onnx", 1048576}, {"model_512k.onnx", 524288}, {"model_256k.onnx", 262144}, {"model_128k.onnx", 133120}, {"model_64k.onnx", 65792}, {"model_32k.onnx", 33024}, {"model_16k.onnx", 16640}, {"model_8k.onnx", 8448}, {"model_2k.onnx", 2304}};
   for (const auto& [file, context_length] : context_lengths) {
     const auto of_file = Qwen38ContextTierForTarget(file);
     ASSERT_TRUE(of_file.has_value()) << file;

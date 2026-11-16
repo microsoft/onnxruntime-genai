@@ -201,8 +201,8 @@ an instantly answering device.
 
 The default standard-RoPE export with unified caches supports:
 - **Single unified `model.onnx` across all context lengths (`32K` / `128K` / `256K`)**: cache capacity dimensions (`kv_capacity` and `state_capacity`) are symbolic and `contrib_const_dsa_total_seq` is set to `[262152]`, so a single `model.onnx` serves `32K` (`num_blocks: 142`), `128K` (`num_blocks: 525`), and `256K` (`num_blocks: 1037`) without duplicate `model_128k.onnx` / `model_256k.onnx` files.
-- **Pure GPU execution** up to **256K (`262,144`) context length** on H200 / high-VRAM GPUs (`gpu-128k`, `gpu-256k` -> `model.onnx`).
-- **Unified-memory GPUs** (`is_integrated: true`, e.g. NVIDIA DGX Spark): they report host RAM as total device memory, so `integrated-gpu-128k` / `integrated-gpu-256k` apply the `gpu-128k` / `gpu-256k` overlays when the same thresholds hold for free device memory (`minimum_free_device_memory_bytes`).
+- **Pure GPU execution & continuous batching (`B = 1..8`)** up to **256K (`262,144`) context length** on datacenter GPUs (`gpu-32k-b{1,2,4,8}`, `gpu-128k{,-b2,-b4,-b8}`, `gpu-256k{,-b2,-b4,-b8}` -> `model.onnx`, using exact `num_blocks(B, L_ctx) = B * ceil(L_ctx / 256) + (6B + 7)`).
+- **Unified-memory GPUs** (`is_integrated: true`, e.g. NVIDIA DGX Spark): they report host RAM as total device memory, so `integrated-gpu-*` profiles apply the matching `gpu-*` overlays when the same thresholds hold for free device memory (`minimum_free_device_memory_bytes`).
 - **QMoE CPU/GPU hybrid offload** on 16–36.5 GB consumer GPUs (`consumer-gpu-16g`, `consumer-gpu-16g-host-48g`, `consumer-gpu-24g`, `consumer-gpu-24g-host-64g`, `consumer-gpu-30g-ram-48g-32k`, `consumer-gpu-32g` -> `model.onnx` / `model_int8kv.onnx` + `expert-profile.bin`).
 - **Authoritative protocol boundary token IDs** (`bot_token_id: 248058`, `eot_token_id: 248059`, `bor_token_id: 248068`, `eor_token_id: 248069`) and **Engine dynamic batching** (`max_batch_size: 1`, `max_scheduled_tokens: 8192`).
 
@@ -259,8 +259,27 @@ python tools/python/qwen38_flash_next/build_package.py \
   - With `--precision-profile fp32_fp16kv_v2` (or `--emit-int8kv-variant`), the builder emits **both** `model.onnx` (`FP16` KV cache) and `model_int8kv.onnx` (`INT8` KV cache with inline `node_GuardedDSA_*_{k,v}_scale` initializers) in the same package directory, sharing the exact same external weight files.
   - `genai_config.json` `runtime_profiles` automatically select `"filename": "model_int8kv.onnx"` for VRAM-constrained offload profiles (`consumer-gpu-16g`, `consumer-gpu-24g`, `consumer-gpu-32g`, etc., where `session.moe.offload.mode == "required"`) and inherit `"model.onnx"` (`FP16` KV cache) for full-VRAM profiles (`gpu-128k`, `gpu-256k`). 16 GB consumer profiles additionally set `search.chunk_size: 4096`, `max_scheduled_tokens: 4096`, and `max_snapshots: 0` to keep activation and snapshot VRAM within 16 GB WDDM budgets.
   - With `--consolidate-data-files` (`consolidate_package_external_data`), all target decoder external `.data` files are merged into a single `4096`-byte page-aligned `model.onnx.data` file (compatible with `PosixEnv::MapFileIntoMemory` and `PromoteFileMappingToSharedReadOnly` for QMoE offload), leaving only 3 `.data` files in the package (`embedding.onnx.data`, `dflash2.onnx.data`, and `model.onnx.data`). Every graph of the package (including `model_int8kv.onnx`, the context-tier `model_*.onnx` graphs and `dflash2.onnx`) and `weights_pool.txt` is rewritten to the merged file, and the slices of an existing `model.onnx.data` are relocated into it.
+- **Clean Runtime-Only Model Packages (`--clean-package` / `--clean-from` / `rc8_*` presets)**:
+  - Pass `--clean-package` to `build_package.py` or `build_package_gguf.py` (or `--clean-from <existing_pkg> --out <clean_pkg>` to `build_package.py`) to emit a clean model-data package without bundled `provider/*` runtime binaries, `*.matmulnbits_fpa_intb.tsv` / `*.lock` sidecars, `bank_metadata.json`, `qmoe_bank_metadata.json`, `package_manifest.json`, or `generation_config.json`.
+  - `genai_config.json` sets `model.qwen38_graph.plane_library = ""` (selecting the plane built into `onnxruntime-genai-cuda`), sets `ep.cuda.gemm_tactic_cache_to_model = "0"` across `decoder` and `dflash2` sessions so inference leaves no `.tsv` / `.tsv.lock` sidecars in the model directory, and emits production-only monotonic `runtime_profiles` (omitting `32k` / `64k` / `128k` full-VRAM profiles so full-VRAM GPUs always get `256k` context across `B = 1, 2, 4, 8`, while routing `consumer-gpu-*` offload profiles to `model_int8kv.onnx` + `expert-profile.bin`).
+- **Coexisting `model.onnx` (`256K` Standard RoPE) + `model_1m.onnx` (`1M` YaRN-4) (`--emit-1m-yarn-variant` / `rc8_*` presets)**:
+  - Pass `--emit-1m-yarn-variant` (enabled by default in `--presets rc8_all` / `--preset rc8_2b375_fp32`, `rc8_top16_fp32`, `rc8_all_int4_fp32`) to emit a unified-cache `model_1m.onnx` (`1,048,576` logical context, `kv_capacity = 1,048,584`, `state_capacity = 262,147`, YaRN-4 `factor = 4.0`) coexisting alongside `model.onnx` (`262,144` Standard RoPE) and `model_int8kv.onnx` in the same package directory.
+  - All weights and rotary caches consolidate into `model.onnx.data` (`+768 MiB` for `FP32` `1M` YaRN tables), `dflash2.onnx` + `dflash2.onnx.data` extends standard-RoPE coverage to `1,048,592` rows, and `weights_pool.txt` pools only cross-session shared weights (`lm_head` / `embed_tokens`) so each selected target graph loads only its own rotary tables. Default auto-selection uses `model.onnx` (`256K`); opt into `512K` or `1M` via `ORT_QWEN38_CONTEXT_LENGTH=512k` / `1m` (with `ORTGENAI_ENABLE_RUNTIME_PROFILE=gpu-256k` / `none` or custom `num_blocks` overlay).
 
 ```bash
+# Export a clean package directly from an existing built RC6 package:
+python tools/python/qwen38_flash_next/build_package.py \
+  --clean-from /data/tlwu/qwen_flash_next_rc6_2b375_fp32 \
+  --out /data/tlwu/qwen_flash_next_rc7_2b375_fp32
+
+# Or build a clean RC6 package directly from checkpoints:
+python tools/python/qwen38_flash_next/build_package.py \
+  --hf-dir /data/tlwu/Qwen3.8-Flash-Next \
+  --dflash-dir /data/tlwu/Qwen3.8-Flash-Next-DFlash2 \
+  --preset rc6_2b375_fp32 \
+  --clean-package \
+  --out /data/tlwu/qwen_flash_next_rc7_2b375_fp32
+
 # Build all 3 RC6 dual-ONNX packages (FP32-GDN calibrated QMoE + model.onnx [FP16 KV] + model_int8kv.onnx [INT8 KV] + consolidated model.onnx.data):
 python tools/python/qwen38_flash_next/build_package.py \
   --hf-dir /data/tlwu/Qwen3.8-Flash-Next \

@@ -4371,6 +4371,12 @@ void ApplyRuntimeProfile(Config& config, RuntimeProfileDeviceFacts device) {
   // ORTGENAI_ENABLE_RUNTIME_PROFILE=<id> applies that profile whatever the device facts are, to try the profile of a
   // smaller GPU on a larger one.
   const std::string forced_id = GetEnv("ORTGENAI_ENABLE_RUNTIME_PROFILE");
+  if (forced_id == "none") {
+    if (!config.runtime_profiles.empty()) {
+      LogRuntimeProfileSelection("base config (forced by ORTGENAI_ENABLE_RUNTIME_PROFILE=none)", device);
+    }
+    return;
+  }
   if (!forced_id.empty()) {
     const auto forced = std::find_if(config.runtime_profiles.begin(), config.runtime_profiles.end(),
                                      [&](const Config::RuntimeProfile& profile) { return profile.id == forced_id; });
