@@ -99,6 +99,40 @@ TEST(CAPITests, Config) {
 #endif
 }
 
+TEST(CAPITests, LoadImagesFromPixels) {
+  // One opaque 2x1 BGRA image with 3 bytes of row padding, like a Skia kBGRA_8888 bitmap.
+  const std::array<uint8_t, 11> pixels{3, 2, 1, 255, 6, 5, 4, 255, 0, 0, 0};
+  const void* data[] = {pixels.data()};
+  size_t size = pixels.size();
+  uint32_t width = 2;
+  uint32_t height = 1;
+  size_t stride = pixels.size();
+  auto images = OgaImages::LoadFromPixels(data, &size, &width, &height, &stride, 1, "BGRA8");
+  ASSERT_NE(images.get(), nullptr);
+
+  OgaImages* output = reinterpret_cast<OgaImages*>(1);
+  auto expect_error = [&](OgaResult* result) {
+    ASSERT_NE(result, nullptr);
+    OgaDestroyResult(result);
+    EXPECT_EQ(output, nullptr);
+    output = reinterpret_cast<OgaImages*>(1);
+  };
+  expect_error(OgaLoadImagesFromPixels(nullptr, &size, &width, &height, &stride, 1, "BGRA8", &output));
+  expect_error(OgaLoadImagesFromPixels(data, &size, &width, nullptr, &stride, 1, "BGRA8", &output));
+  expect_error(OgaLoadImagesFromPixels(data, &size, &width, &height, &stride, 0, "BGRA8", &output));
+  expect_error(OgaLoadImagesFromPixels(data, &size, &width, &height, &stride, 1, nullptr, &output));
+  expect_error(OgaLoadImagesFromPixels(data, &size, &width, &height, &stride, 1, "BGR8", &output));
+  size = 7;  // short of the second pixel
+  expect_error(OgaLoadImagesFromPixels(data, &size, &width, &height, &stride, 1, "BGRA8", &output));
+  size = pixels.size();
+  stride = 7;  // less than a row of pixels
+  height = 2;
+  expect_error(OgaLoadImagesFromPixels(data, &size, &width, &height, &stride, 1, "BGRA8", &output));
+  OgaResult* result = OgaLoadImagesFromPixels(data, &size, &width, &height, &stride, 1, "BGRA8", nullptr);
+  ASSERT_NE(result, nullptr);
+  OgaDestroyResult(result);
+}
+
 // Regression test: appending CPU provider should not throw.
 // See https://github.com/microsoft/onnxruntime-genai/pull/2179
 TEST(CAPITests, AppendCpuProvider) {
