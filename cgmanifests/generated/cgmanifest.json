@@ -46,8 +46,8 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "ff54fe1746ae8ce29f5f1ff3fe94cce9d452d88e",
-          "repositoryUrl": "https://github.com/microsoft/onnxruntime-extensions.git"
+          "commitHash": "b3ab3a08fd311d1f28aeabd30a52f7440518c1d4",
+          "repositoryUrl": "https://github.com/stwykd/onnxruntime-extensions.git"
         },
         "comments": "onnxruntime_extensions"
       }
