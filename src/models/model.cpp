@@ -1142,11 +1142,11 @@ void Model::AddSharedInitializers(const std::vector<Config::Model::SharedInitial
     }
 
     // ORT keeps a pointer to the view, so it lives as long as the model, like the buffer it points into.
-    std::shared_ptr<OrtValue> view = OrtValue::CreateTensor(
+    auto view = OrtValue::CreateTensor(
         *memory_info, entry->device_data.Span().data(), length, initializer.shape, data_type);
     session_options.AddInitializer(initializer.name.c_str(), *view);
+    shared_initializer_views_.push_back(std::move(view));
     shared_initializer_entries_.push_back(std::move(entry));
-    shared_initializer_entries_.push_back(std::move(view));
   }
 }
 
@@ -1335,6 +1335,7 @@ Model::~Model() {
     session_options_.reset();
     gguf_external_values_.clear();
     gguf_shared_device_data_.clear();
+    shared_initializer_views_.clear();
     shared_initializer_entries_.clear();
     CloseAMDGPUInterface();
   }

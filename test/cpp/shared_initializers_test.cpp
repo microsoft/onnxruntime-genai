@@ -113,10 +113,12 @@ void ExpectOneCopyViewedWithEachShape(SharedInitializerTestModel& model, const S
   model.AddSharedInitializers({model_dir.Range("table", {2, 3})}, *table_options, *model.p_device_);
   model.AddSharedInitializers({model_dir.Range("head", {6})}, *head_options, *model.p_device_);
 
-  // One buffer (the entry of each call) and a view per session.
-  ASSERT_EQ(model.shared_initializer_entries_.size(), 4u);
-  EXPECT_EQ(model.shared_initializer_entries_[0], model.shared_initializer_entries_[2]);
-  EXPECT_NE(model.shared_initializer_entries_[1], model.shared_initializer_entries_[3]);
+  // One buffer (the entry of each descriptor) and a view per session, with that session's shape.
+  ASSERT_EQ(model.shared_initializer_entries_.size(), 2u);
+  EXPECT_EQ(model.shared_initializer_entries_[0], model.shared_initializer_entries_[1]);
+  ASSERT_EQ(model.shared_initializer_views_.size(), 2u);
+  EXPECT_EQ(model.shared_initializer_views_[0]->GetTensorTypeAndShapeInfo()->GetShape(), (std::vector<int64_t>{2, 3}));
+  EXPECT_EQ(model.shared_initializer_views_[1]->GetTensorTypeAndShapeInfo()->GetShape(), (std::vector<int64_t>{6}));
 
   const std::vector<float> expected{2, 3, 4, 5, 6, 7};
   EXPECT_EQ(RunGraph(model, "rows.onnx", *table_options, {2, 3}), expected);
@@ -124,8 +126,8 @@ void ExpectOneCopyViewedWithEachShape(SharedInitializerTestModel& model, const S
 
   auto other_options = OptionsFor(model);
   model.AddSharedInitializers({model_dir.Range("head", {6}, "4")}, *other_options, *model.p_device_);
-  ASSERT_EQ(model.shared_initializer_entries_.size(), 6u);
-  EXPECT_NE(model.shared_initializer_entries_[4], model.shared_initializer_entries_[0]);
+  ASSERT_EQ(model.shared_initializer_entries_.size(), 3u);
+  EXPECT_NE(model.shared_initializer_entries_[2], model.shared_initializer_entries_[0]);
   EXPECT_EQ(RunGraph(model, "flat.onnx", *other_options, {6}), (std::vector<float>{1, 2, 3, 4, 5, 6}));
 }
 

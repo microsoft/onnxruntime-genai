@@ -187,7 +187,11 @@ struct Model : std::enable_shared_from_this<Model>, LeakChecked<Model>, External
 
   std::unique_ptr<Config> config_;
   std::unique_ptr<OrtSessionOptions> session_options_;
-  std::vector<std::shared_ptr<void>> shared_initializer_entries_;  // Device buffers and the views sessions use
+  // The shared allocations this model holds: one per shared initializer descriptor, in the order the sessions add
+  // them (the decoder's first), each shared with every model naming the same file range; and GGUF files and tensors.
+  std::vector<std::shared_ptr<void>> shared_initializer_entries_;
+  // Each descriptor's view of its allocation, with the shape its own session declares (ORT keeps a pointer to it).
+  std::vector<std::unique_ptr<OrtValue>> shared_initializer_views_;
   std::vector<std::unique_ptr<OrtValue>> gguf_external_values_;
   // Device allocations of GGUF tensors registered with "share": true. Models on the same device that map the same
   // tensor with the same layout hold the same allocation.
