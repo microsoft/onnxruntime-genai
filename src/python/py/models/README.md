@@ -77,9 +77,9 @@ The tool currently supports the following model architectures.
 - InternLM2
 - LFM2 (text, LFM2-VL / LFM2.5-VL / d1-3B with their vision models, and the decoders of LFM2-Audio / LFM2.5-Audio)
 - LFM2 MoE
-- LFM3 (text, d1-2B text decisions, and the decoders of LFM3-VL / LFM3-Audio / LFM3-Omni)
+- LFM3 (text, d1-2B text decisions, LFM3-VL with its vision model, and the decoders of LFM3-Audio / LFM3-Omni)
   - d1-2B (`D1Model`) needs `hf_remote=true`, because only its remote code registers the model. Its full-attention layers read the whole prompt in both directions (GroupQueryAttention `causal=0`), so an export is for [`d1-decisions.py`](../../../../examples/python/d1-decisions.py), not for generating text. It runs on CPU and CUDA with ONNX Runtime 1.30 or newer; the builder refuses other execution providers, which do not have `causal=0`. Like LFM3-1.7B below, its CPU and CUDA exports without `exclude_embeds` give the 5 sliding-window layers window-sized KV caches. See the [d1 tutorial](../../../../examples/python/d1-tutorial.md).
-  - With `exclude_embeds=true` the LFM3-VL / LFM3-Audio / LFM3-Omni / d1-2B decoders are stages of the `lfm3_vl`, `lfm3_audio` and `lfm3_omni` pipelines, which the runtime cannot load yet.
+  - The builder refuses d1-2B with `exclude_embeds=true`, because it does not write d1-2B's vision and embedding models yet. With `exclude_embeds=true` the LFM3-Audio / LFM3-Omni decoders are stages of the `lfm3_audio` and `lfm3_omni` pipelines, which the runtime cannot load yet.
   - LFM3-1.7B has a 262144-token context. Its RoPE caches take about 134 MB in a model with fp16 inputs and outputs and 268 MB with fp32 ones (CPU exports, int4 included). Its full-attention layers keep a KV cache of `search.max_length` tokens, which defaults to that context, so set `search.max_length` to the length you need. In text exports for CPU and CUDA the sliding-window layers keep only their 256-token window (272 rows on CPU, 256 on CUDA), and each prompt of a right-padded batch runs alone; with `include_hidden_states` the export refuses such a batch instead. An export with window-sized caches needs a runtime with this support: an older onnxruntime-genai fails on it on CUDA at the first step and on CPU with padded batches or beam search, and the WebGPU provider does not load it. Export with `windowed_kv_cache=false` to get full-length caches in every layer, as earlier exports have. Exports with `use_paged_attention`, `enable_cuda_graph` or `exclude_embeds`, and exports for WebGPU or TRT-RTX, keep `search.max_length` tokens in those layers too. The runtime refuses CUDA graph capture on an export with window-sized caches. No LFM3 checkpoint has finished a run on TRT-RTX yet.
 - Llama
 - Mistral
@@ -164,6 +164,10 @@ python src/python/py/models/builder.py -i path_to_dense_checkpoint -o output -e 
 `target_options` routes `quant_config` and `attention` to the existing exporter. Target MLP gate/up, QKV, and eligible Q/K normalization fusion are automatic and have no configuration options. `quant_config.format` is the canonical graph-layout key; `runtime` remains a parsing alias. The target rejects an explicit checkpoint policy until its loaders implement both paths. Root CLI `precision` is optional when target weight type is explicit.
 
 DFlash2 and DSpark selection requires a local checkpoint `path` and paged target attention. DSpark uses BF16 body I/O; DFlash2 defaults to BF16 but also supports FP16 through `drafter_options.quant_config.io_dtype`. Omitted target taps are inferred from checkpoint `target_layer_ids + 1` before construction. DFlash2 parses `auto`, `required`, and `off` sharing modes and validates adopted quantized-head node attributes. MTP/DSpark currently accept only `auto`. Structured drafter selections that conflict with legacy drafter paths are rejected.
+
+CUDA DFlash2 exports use the dynamic grouped extension of `com.microsoft::VarlenCausalConvWithState` for prepare and finish convolutions when body and residual dtypes match. The shared coefficient projection stays outside the convolution. The builder emits convolution-specific block offsets, the numeric boundary mask, and initial samples matching the original shifted expression; attention offsets are not reused. Coefficient addition, products, masking, and accumulation retain their separate activation-dtype rounding points. This requires an ORT build whose Varlen schema includes `kernel_delta` and `previous_mask` as optional inputs 6 and 7. Other providers and widened residual precision retain the standard-ONNX decomposition. Graph inputs, outputs, and persistent cache bindings are unchanged.
+
+The CUDA convolution's final block boundary is produced by a device `Range`/`Slice` path rather than reshaping a host shape scalar into a device input. This avoids an inserted `MemcpyFromHost` that would reject CUDA graph capture, while preserving empty and partial-block offsets. Capture remains opt-in through the existing `enable_cuda_graph=true` option or equivalent runtime provider settings; both the target and DFlash2 sessions must be configured, and the runtime still selects only eligible capture shapes.
 
 Runtime fragments are applied after composite configuration generation. Objects merge recursively; arrays replace whole. The validator rejects absent engine or speculative capabilities, invalid allocation and draft limits, provider changes, and changes to graph-required session options. WebGPU paged attention requires a positive `num_blocks` in the effective allocation policy. This may come from legacy extra options or `runtime_config.engine.dynamic_batching.num_blocks`; the runtime overlay takes precedence. Combining `gpu_utilization_factor` with a fixed capacity is rejected; WebGPU always requires a positive fixed capacity.
 
@@ -368,6 +372,8 @@ runtime behavior, and validation commands.
 This scenario is for when you want to exclude the embedding layer from your ONNX model.
 
 For LFM2-VL models (`Lfm2VlForConditionalGeneration`, such as LFM2-VL, LFM2.5-VL and d1-3B), this option builds the whole image pipeline: next to the decoder, the builder writes the embedding model (`embeddings.onnx`), the vision model (`vision.onnx`) and `processor_config.json`, and adds their sections to `genai_config.json`. The vision and embedding models are never quantized. The vision model uses the decoder's input/output precision, except that it uses FP16 when the decoder uses BF16.
+
+LFM3-VL models (`Lfm3VlForConditionalGeneration`) get the same pipeline on CPU, CUDA and WebGPU, for images only. No transformers release has their classes yet, so they also need `hf_remote=true`. On WebGPU the vision model is always FP32, because WebGPU sums FP16 MatMul products in FP16 and the features move far from FP32. A WebGPU prompt of more than about 8,000 tokens with an FP32 decoder, which one large image can reach, needs the `chunk_size` search option. Other execution providers and `use_paged_attention=true` are refused.
 
 ```bash
 # From wheel:
@@ -955,7 +961,7 @@ Static per-tensor and per-channel scales are supplied through a required calibra
 
 A calibrated scale is `threshold / qmax`, so it depends on the bit width it was calibrated for. The file may record that divisor as a top-level `"qmax"` (128 for int8, 8 for int4, 448 for fp8 e4m3); the builder then rescales the entries to the requested scheme, so a single calibration file can serve several bit widths. Without `"qmax"` the scales are used as-is and must already match the requested scheme — reusing an int8 file for `int4_*` without it silently under-scales by 16x and clips the cache.
 
-The scale file is produced by the `kv_cache_calibration` module, which runs a baseline (non-quantized) build of the same model over a calibration corpus and captures the `present.*.key`/`present.*.value` tensors:
+The scale file is produced by the `kv_cache_calibration` module, which runs a floating-KV baseline of the same model over a calibration corpus. FP16 and BF16 caches are supported. Dense graphs expose `present.*.key`/`present.*.value`; paged graphs can also expose `present_keys_*`/`present_values_*`. Paged calibration uses one contiguous block table for each sample, preserves required input/output GPU-buffer aliases, and excludes unused slots from scale estimation. Symbolic cache block sizes are resolved from `engine.dynamic_batching.block_size` in the adjacent `genai_config.json`. Hybrid convolution and recurrent states are initialized separately with batch size one, and packed multi-plane position inputs receive the text positions on each plane. A local `tokenizer.json` is loaded directly without executing a model's custom configuration code.
 
 ```bash
 # 1. Build the baseline (no kv_cache_quant_scheme) used for calibration:
@@ -998,6 +1004,47 @@ python -m onnxruntime_genai.models.builder -i path_to_local_folder_on_disk -o pa
 # From source (paged attention + fp8 per-tensor KV cache):
 python builder.py -i path_to_local_folder_on_disk -o path_to_output_folder -p precision -e cuda -c cache_dir_to_store_temp_files --extra_options use_paged_attention=true kv_cache_quant_scheme=fp8_per_tensor kv_cache_scale_file=path_to_scales.json
 ```
+
+##### Import a Prequantized ONNX Target
+
+The Python `OnnxSourceModel` builder accepts validated flat ONNX sources when the original checkpoint is unavailable or its architecture has no checkpoint loader. It preserves existing nodes, tensor encodings, packed-weight layouts, metadata, and activation precision, and emits a new graph through `Model`'s graph, initializer, scale, and serialization APIs. It does not requantize the weights or modify the source graph. Local functions, nested graphs, and sparse initializers are rejected. Sparse initializers are checked before IR conversion can discard them. Hybrid decoder `state_groups` identify the attention-cache layers; contiguous layer IDs remain the fallback for legacy decoders. The supported cache policies for this importer are `none` and static `int8_per_channel`; other checkpoint builders retain their existing wider scheme support.
+
+Unchanged graph values retain their complete ONNX types, including tensor sequences, and node attributes retain their explicit types. INT8 cache conversion requires each attention cache output to directly match its configured decoder output with no additional consumers. Cache inputs may only feed the corresponding `PagedAttention` cache slots. Indirect cache aliases and other floating-cache consumers are rejected rather than being exported with mixed cache representations.
+
+Calibrate the original target first:
+
+```bash
+# From source, at the repository root:
+python src/python/py/models/quantization/kv_cache_calibration.py \
+  --model original_target/model.onnx --tokenizer original_target \
+  --out target_scales.json --quant-type int8_per_channel \
+  --method minmax --target-seq 8192 --num-seqs 24 --corpus-file calibration.json
+```
+
+Then use the source builder with the original decoder bindings. For a target-plus-drafter package, import the drafter without a cache policy so its floating caches remain unchanged:
+
+```python
+# Add src/python/py and src/python/py/models to PYTHONPATH when running from source.
+import json
+from pathlib import Path
+from models.builders.onnx_source import OnnxSourceModel
+
+source = Path("original_package")
+config = json.loads((source / "genai_config.json").read_text())
+decoder = config["model"]["decoder"]
+target = OnnxSourceModel.from_pretrained(
+    source / decoder["filename"],
+    decoder,
+    {"kv_cache_quant_scheme": "int8_per_channel", "kv_cache_scale_file": "target_scales.json"},
+)
+target.save_model("int8_target_package")
+draft = OnnxSourceModel.from_pretrained(source / config["model"]["dflash2"]["filename"])
+draft.save_model("int8_target_package")
+```
+
+Retain the original package's runtime configuration and tokenizer assets. Each emitted graph owns its own complete external-data file; tiny imported shape initializers stay inline so ORT can infer shapes. Optional ORT-extension validation uses the installed runtime's schemas and restores the ONNX schema registry afterward. It does not replace missing schemas with unchecked placeholders.
+
+Use a representative calibration corpus and evaluate held-out quality, clipping, draft acceptance, and actual attention dispatch. Reusing the small built-in corpus is only initial calibration, not quality qualification. INT8 KV is lossy and does not guarantee original floating-KV token sequences. For performance comparisons, use identical allocation settings for both variants and verify the Engine's effective request-length limit: configured block capacity is shared with the drafter, and its partition changes when target and draft cache element sizes differ. Automatic free-memory reservations also need prefill-temporary headroom. Smaller caches do not guarantee lower TTFT or context-independent decode throughput.
 
 #### FP32 I/O for WebGPU EP
 
