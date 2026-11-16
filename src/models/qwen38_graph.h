@@ -516,7 +516,21 @@ std::string SelectQwen38TierHeadR2Filename(const std::string& head_r2_filename,
 // into a valid default or adapted value. The same goes for an expert budget of 0, see Qwen38MoeOffloadSettings.
 std::vector<Config::NamedString> Qwen38MoeOffloadSessionEntries(const Qwen38MoeOffloadSettings& settings,
                                                                 const std::filesystem::path& model_root, int kv_capacity,
-                                                                bool adaptive_context_budget, size_t request_slots = 1);
+                                                                bool adaptive_context_budget, size_t request_slots = 1,
+                                                                int kv_hot_cache_tokens = 0,
+                                                                int streamed_qsa_layers = 12);
+
+// Resolves the per-layer VRAM hot-cache window (in tokens) for streamed QSA K/V caches; returns 0 when full K/V stays
+// in VRAM. Precedence: explicit `ep.cuda.dsa_kv_hot_cache_tokens` session option > `ORT_QWEN38_KV_STREAMING` /
+// `ORT_DSA_KV_HOT_CACHE_TOKENS` / `ORT_QWEN38_KV_RESIDENT` environment overrides > automatic activation from 64K
+// context (`kv_capacity >= 65536`) when MoE offload is enabled on single-slot unified targets with sufficient host RAM.
+int ResolveQwen38KvHotCacheTokens(const Config& config, const Qwen38MoeOffloadSettings& offload, int kv_capacity,
+                                  size_t request_slots);
+
+// Resolves how many of the 12 QSA layers place their authoritative K/V in pinned host RAM (1..12) when KV streaming is
+// active; bounds pinned host KV to ~1/18 of physical RAM by default so <=32 GiB RAM hosts keep enough OS standby cache
+// for cold QMoE experts at 256K while >=64 GiB RAM hosts stream all 12 layers.
+int ResolveQwen38StreamedQsaLayers(int kv_capacity, int kv_hot_cache_tokens);
 
 // The target graph of a package whose decoder offloads experts under a budget (`offload.constrained`), given the graph
 // `target_filename` that ResolveQwen38TargetGraphFilename chose. Every step of such a session reads experts from the host,
@@ -863,6 +877,42 @@ struct Qwen38GraphEngine final : Qwen38DecodeDevice {
 
   std::unique_ptr<StateCheckpointDescription> state_description_;
   void DescribeState();
+  struct MappedStoreBuffer {
+    Qwen38Plane* plane{};
+    void* host_ptr{};
+    uint8_t* dev_ptr{};
+    size_t bytes{};
+    MappedStoreBuffer() = default;
+    ~MappedStoreBuffer() {
+      if (plane && host_ptr) plane->host_free(host_ptr);
+    }
+    MappedStoreBuffer(MappedStoreBuffer&& o) noexcept
+        : plane{o.plane}, host_ptr{o.host_ptr}, dev_ptr{o.dev_ptr}, bytes{o.bytes} {
+      o.plane = nullptr;
+      o.host_ptr = nullptr;
+      o.dev_ptr = nullptr;
+      o.bytes = 0;
+    }
+    MappedStoreBuffer& operator=(MappedStoreBuffer&& o) noexcept {
+      if (this != &o) {
+        if (plane && host_ptr) plane->host_free(host_ptr);
+        plane = o.plane;
+        host_ptr = o.host_ptr;
+        dev_ptr = o.dev_ptr;
+        bytes = o.bytes;
+        o.plane = nullptr;
+        o.host_ptr = nullptr;
+        o.dev_ptr = nullptr;
+        o.bytes = 0;
+      }
+      return *this;
+    }
+    MappedStoreBuffer(const MappedStoreBuffer&) = delete;
+    MappedStoreBuffer& operator=(const MappedStoreBuffer&) = delete;
+  };
+  // Declared before `store_` so `DevTensor` views release before the pinned host allocations they alias.
+  std::map<std::string, MappedStoreBuffer> store_host_;
+  bool kv_streaming_{false};
   // target state
   std::map<std::string, std::unique_ptr<DevTensor>> store_;                 // in-place KV / positions
   std::map<std::string, std::unique_ptr<DevTensor>> shared_;                // index_key buffers
@@ -1021,6 +1071,8 @@ struct Qwen38GraphModel : Model {
   std::unique_ptr<OrtSessionOptions> head_r2_session_options_, dense_session_options_, head_kv_session_options_;
   std::unique_ptr<OrtSession> session_head_r2_, session_dense_, session_head_kv_;
   std::optional<int64_t> target_head_rows_;
+  int kv_hot_cache_tokens_{0};
+  int streamed_qsa_layers_{0};
   std::unique_ptr<Qwen38GraphEngine> engine_;
   std::shared_ptr<PrefixSnapshotCache> prefix_snapshot_cache_;
   std::shared_ptr<const std::thread::id> engine_thread_;

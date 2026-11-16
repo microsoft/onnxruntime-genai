@@ -508,3 +508,20 @@ python tools/python/qwen38_flash_next/build_package_gguf.py \
   --precision-profile fp32_fp16kv \
   --pkg-suffix _q8_engram_fp32_fp16kv
 ```
+
+## 6. Long-Context QSA KV Cache Streaming (`>= 64K`)
+
+When MoE CPU/GPU offload is enabled on single-slot unified targets (`max_batch_size == 1`), `qwen38_flash_graph`
+automatically activates **QSA KV cache streaming** from `64K` context (`kv_capacity >= 65536`):
+
+- **Resident in VRAM**: Fixed-size GDN recurrent/convolution banks (36 layers), QSA `PackedSparseAttentionIndexer`
+  compressed `index_key`s (12 layers, scanned in full every token), `dflash2` sliding-window KV, and a 32K-token
+  (`32,768` tokens = `8,192` 4-token blocks) on-GPU CLOCK second-chance hot block cache per streamed QSA layer
+  (`ep.cuda.dsa_kv_hot_cache_tokens`).
+- **Streamed from pinned host RAM**: Authoritative `past_key_values.<L>.key|value` buffers (`cudaHostAllocMapped`),
+  reclaiming long-context KV VRAM into GPU-resident MoE expert slots (`Qwen38MoeOffloadSessionEntries`). On hosts with
+  `< 48 GiB` physical RAM, `ResolveQwen38StreamedQsaLayers` caps pinned host KV at `~1/18` of physical RAM (streaming
+  `12/12` QSA layers at `64K–128K` and `6/12` layers at `256K` on `30 GiB` RAM hosts so cold MoE experts retain OS
+  standby page-cache headroom).
+- **Overrides**: `ORT_QWEN38_KV_STREAMING=auto|on|off`, `ORT_QWEN38_KV_RESIDENT=<tokens>` (or session option
+  `ep.cuda.dsa_kv_hot_cache_tokens`), and `ORT_QWEN38_KV_STREAM_LAYERS=<0..12>`.

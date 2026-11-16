@@ -2379,7 +2379,14 @@ QWEN38_PLANE_EXPORT int qwen38_plane_device_free(void* p) {
   }
   return (int)cudaFree(p);
 }
-QWEN38_PLANE_EXPORT int qwen38_plane_host_alloc(void** p, size_t bytes) { return (int)cudaHostAlloc(p, bytes, cudaHostAllocPortable); }
+QWEN38_PLANE_EXPORT int qwen38_plane_host_alloc(void** p, size_t bytes) {
+  cudaError_t err = cudaHostAlloc(p, bytes, cudaHostAllocMapped | cudaHostAllocPortable);
+  if (err != cudaSuccess) {
+    cudaGetLastError();
+    err = cudaHostAlloc(p, bytes, cudaHostAllocPortable);
+  }
+  return (int)err;
+}
 QWEN38_PLANE_EXPORT int qwen38_plane_host_free(void* p) { return (int)cudaFreeHost(p); }
 QWEN38_PLANE_EXPORT int qwen38_plane_host_register(void* p, size_t bytes, unsigned flags) {
   cudaError_t err = cudaHostRegister(p, bytes, flags);

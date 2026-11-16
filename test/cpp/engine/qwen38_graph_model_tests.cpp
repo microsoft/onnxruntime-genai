@@ -3031,6 +3031,41 @@ TEST(Qwen38MoeOffloadTest, AdaptiveBudgetMovesWithTheKvCapacity) {
             (std::vector<Config::NamedString>{{"session.moe.offload.reserve_device_bytes", "2147483648"}}));
 }
 
+TEST(Qwen38MoeOffloadTest, StreamedKvHotCachePreservesExpertBudgetAtLongContext) {
+  const auto settings = ParseQwen38MoeOffloadSettings({{"session.moe.offload.mode", "required"},
+                                                       {"session.moe.offload.source_root", "/models/pkg"},
+                                                       {"session.moe.offload.device_expert_bytes", "10351538176"}});
+  // At 128K (132104), full-VRAM KV deducts ~1.51 GiB from device_expert_bytes, whereas streamed KV (hot=16448)
+  // reclaims the freed KV + halved prefill-chunk workspace into GPU-resident expert budget.
+  const auto unstreamed_128k = Qwen38MoeOffloadSessionEntries(settings, "/models/pkg", 132104, true, 1, 0);
+  const auto streamed_128k = Qwen38MoeOffloadSessionEntries(settings, "/models/pkg", 132104, true, 1, 16448, 12);
+  EXPECT_EQ(unstreamed_128k,
+            (std::vector<Config::NamedString>{{"session.moe.offload.device_expert_bytes", "8728342528"},
+                                              {"session.moe.offload.reserve_device_bytes", "8065646592"}}));
+  EXPECT_EQ(streamed_128k,
+            (std::vector<Config::NamedString>{{"session.moe.offload.device_expert_bytes", "11559497728"},
+                                              {"session.moe.offload.reserve_device_bytes", "5234491392"}}));
+
+  // At 256K (262152), all-12-layer streamed KV keeps ~11.56 GB expert budget, while 6-of-12 hybrid streaming keeps ~10.78 GB.
+  const auto streamed_256k = Qwen38MoeOffloadSessionEntries(settings, "/models/pkg", 262152, true, 1, 16448, 12);
+  EXPECT_EQ(streamed_256k,
+            (std::vector<Config::NamedString>{{"session.moe.offload.device_expert_bytes", "11559497728"},
+                                              {"session.moe.offload.reserve_device_bytes", "5234491392"}}));
+  const auto hybrid6_256k = Qwen38MoeOffloadSessionEntries(settings, "/models/pkg", 262152, true, 1, 32768, 6);
+  EXPECT_EQ(hybrid6_256k,
+            (std::vector<Config::NamedString>{{"session.moe.offload.device_expert_bytes", "10780466176"},
+                                              {"session.moe.offload.reserve_device_bytes", "6013522944"}}));
+
+  Config cfg;
+  cfg.model.qwen38_graph.fold.enabled = true;
+  cfg.model.qwen38_graph.mtp.enabled = true;
+  cfg.model.qwen38_graph.prefill.enabled = true;
+  cfg.model.decoder.session_options.config_entries.emplace_back("ep.cuda.dsa_kv_hot_cache_tokens", "8192");
+  EXPECT_EQ(ResolveQwen38KvHotCacheTokens(cfg, settings, 132104, 1), 8192);
+  EXPECT_EQ(ResolveQwen38KvHotCacheTokens(cfg, settings, 8192, 1), 0);
+  EXPECT_EQ(ResolveQwen38KvHotCacheTokens(cfg, settings, 132104, 2), 0);
+}
+
 namespace {
 
 using OffloadEntries = std::vector<Config::NamedString>;

@@ -11,6 +11,7 @@
 #include "qwen38_replay_geometry.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -25,6 +26,14 @@
 #include <streambuf>
 #include <system_error>
 #include <thread>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(__unix__) || defined(__APPLE__)
+#include <unistd.h>
+#endif
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #endif
@@ -1263,13 +1272,59 @@ void Qwen38GraphEngine::BuildTarget() {
   };
 
   // Store (KV, positions) and shared (index_key): one in-place buffer each, bound as input and output.
+  kv_streaming_ = (model_.kv_hot_cache_tokens_ > 0 && model_.kv_hot_cache_tokens_ < capacity_ &&
+                   model_.streamed_qsa_layers_ > 0 && max_batch_ == 1);
+  // Collect QSA layer ids in ascending order so partial-layer streaming (`streamed_qsa_layers_ < 12`) streams a
+  // deterministic subset (the later QSA layers first, keeping early layers fully VRAM-resident).
+  std::vector<int> qsa_layer_ids;
+  if (kv_streaming_) {
+    for (const auto& name : in_names) {
+      if (kinds[name] == Kind::kStore && name.size() > 20 && StartsWith(name, "past_key_values.") &&
+          name.rfind(".key") == name.size() - 4) {
+        const size_t dot = name.find('.', 16);
+        qsa_layer_ids.push_back(std::stoi(name.substr(16, dot - 16)));
+      }
+    }
+    std::sort(qsa_layer_ids.begin(), qsa_layer_ids.end());
+  }
+  auto should_stream_store_tensor = [&](const std::string& name) -> bool {
+    if (!kv_streaming_ || name == "past_position_ids" || !StartsWith(name, "past_key_values.")) return false;
+    if (static_cast<size_t>(model_.streamed_qsa_layers_) >= qsa_layer_ids.size()) return true;
+    const size_t dot = name.find('.', 16);
+    const int lid = std::stoi(name.substr(16, dot - 16));
+    const size_t keep_vram_count = qsa_layer_ids.size() - static_cast<size_t>(model_.streamed_qsa_layers_);
+    for (size_t i = 0; i < keep_vram_count; ++i) {
+      if (qsa_layer_ids[i] == lid) return false;
+    }
+    return true;
+  };
   for (const auto& name : in_names) {
     if (kinds[name] == Kind::kStore) {
       const auto slot_shape = ResolveQwen38CacheSlotShape(name, info.GetInputShape(name), capacity_);
       const auto dtype = info.GetInputDataType(name);
       store_slot_shape_[name] = slot_shape;
       store_slot_bytes_[name] = Elements(slot_shape) * Ort::SizeOf(dtype);
-      auto* tensor = NewDeviceTensor(store_, name, with_batch(slot_shape, max_batch_), dtype);
+      DevTensor* tensor = nullptr;
+      if (should_stream_store_tensor(name)) {
+        const auto full_shape = with_batch(slot_shape, max_batch_);
+        const size_t nbytes = Elements(full_shape) * Ort::SizeOf(dtype);
+        const size_t alloc_bytes = std::max<size_t>(nbytes, 16);
+        void* hp = nullptr;
+        void* dp = nullptr;
+        plane_.Check(plane_.host_alloc(&hp, alloc_bytes), "cudaHostAlloc(streamed KV store)");
+        MappedStoreBuffer buf;
+        buf.plane = &plane_;
+        buf.host_ptr = hp;
+        buf.bytes = alloc_bytes;
+        plane_.Check(plane_.host_get_device_pointer(&dp, hp, 0), "cudaHostGetDevicePointer(streamed KV store)");
+        std::memset(hp, 0, alloc_bytes);
+        buf.dev_ptr = static_cast<uint8_t*>(dp);
+        store_[name] = MakeTensor(dp, full_shape, dtype);
+        tensor = store_[name].get();
+        store_host_[name] = std::move(buf);
+      } else {
+        tensor = NewDeviceTensor(store_, name, with_batch(slot_shape, max_batch_), dtype);
+      }
       tensor->checkpoint_layout = {
           StateCheckpointLayout::Kind::Sequence,
           name == "past_position_ids" ? tensor->shape.size() - 1 : tensor->shape.size() - 2,
@@ -2081,7 +2136,7 @@ void Qwen38GraphEngine::DescribeState() {
 }
 
 bool Qwen38GraphEngine::PrefixCachingEnabled() const {
-  return max_batch_ == 1 && model_.prefix_snapshot_cache_ != nullptr;
+  return !kv_streaming_ && max_batch_ == 1 && model_.prefix_snapshot_cache_ != nullptr;
 }
 
 bool Qwen38GraphEngine::ShouldCapturePrefix(size_t remaining) const {
@@ -2132,7 +2187,13 @@ void Qwen38GraphEngine::Reset() {
   for (auto& features : slot_dflash_prompt_) features.Reset();
   for (auto& bank : banks_)
     if (bank.arena.data()) plane_.Check(plane_.device_memset(bank.arena.data(), 0, bank.arena.size(), stream_), "clear bank");
-  for (auto& entry : store_) plane_.Check(plane_.device_memset(entry.second->ptr, 0, entry.second->Bytes(), stream_), "clear store");
+  for (auto& entry : store_) {
+    if (auto it = store_host_.find(entry.first); it != store_host_.end() && it->second.host_ptr) {
+      std::memset(it->second.host_ptr, 0, entry.second->Bytes());
+    } else {
+      plane_.Check(plane_.device_memset(entry.second->ptr, 0, entry.second->Bytes(), stream_), "clear store");
+    }
+  }
   for (auto& entry : shared_) plane_.Check(plane_.device_memset(entry.second->ptr, 0, entry.second->Bytes(), stream_), "clear index");
   plane_.Check(plane_.device_memset(ctl_.data(), 0, ctl_.size(), stream_), "clear ctl");
   std::memset(result_host_, 0, static_cast<size_t>(max_batch_) * kRing * 8 * sizeof(int64_t));
@@ -3494,9 +3555,125 @@ std::string SelectQwen38TierHeadR2Filename(const std::string& head_r2_filename,
   return head_r2_filename;
 }
 
+int ResolveQwen38KvHotCacheTokens(const Config& config, const Qwen38MoeOffloadSettings& offload, int kv_capacity,
+                                  size_t request_slots) {
+  // Default VRAM hot-cache window: 32,768 tokens (8,192 4-token blocks = 384 MiB across 12 INT8 QSA layers, matching
+  // Strata's `--kv-resident 32768`), stepping down to 16,448 tokens (4,112 blocks, the tight zero-overflow minimum for
+  // S=8, budget=2048) only when explicitly forced on below 64K.
+  const int default_hot_tokens = (kv_capacity >= 65536) ? 32768 : 16448;
+  constexpr int kAutoMinKvCapacity = 65536;  // Enable by default from 64K context (matching Strata)
+
+  if (request_slots != 1 || kv_capacity <= 0) return 0;
+
+  auto parse_nonneg_int = [](std::string_view text) -> std::optional<int> {
+    if (text.empty()) return std::nullopt;
+    int64_t val = 0;
+    for (char ch : text) {
+      if (ch < '0' || ch > '9') return std::nullopt;
+      val = val * 10 + (ch - '0');
+      if (val > std::numeric_limits<int>::max()) return std::nullopt;
+    }
+    return static_cast<int>(val);
+  };
+
+  std::optional<std::string> configured_entry;
+  for (const auto& [k, v] : config.model.decoder.session_options.config_entries) {
+    if (k == "ep.cuda.dsa_kv_hot_cache_tokens") configured_entry = v;
+  }
+  if (configured_entry.has_value()) {
+    const auto parsed = parse_nonneg_int(*configured_entry);
+    if (!parsed.has_value() || *parsed <= 0 || *parsed >= kv_capacity) return 0;
+    return *parsed;
+  }
+
+  const std::string mode_env = GetEnv("ORT_QWEN38_KV_STREAMING");
+  if (!mode_env.empty()) {
+    std::string lower = mode_env;
+    for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (lower == "0" || lower == "off" || lower == "false" || lower == "disabled") return 0;
+    if (lower != "1" && lower != "on" && lower != "true" && lower != "auto") {
+      throw std::invalid_argument("ORT_QWEN38_KV_STREAMING must be auto, on/1/true, or off/0/false; got '" + mode_env + "'");
+    }
+  }
+
+  std::string hot_env = GetEnv("ORT_DSA_KV_HOT_CACHE_TOKENS");
+  if (hot_env.empty()) hot_env = GetEnv("ORT_QWEN38_KV_RESIDENT");
+  if (!hot_env.empty()) {
+    const auto parsed = parse_nonneg_int(hot_env);
+    if (!parsed.has_value()) {
+      throw std::invalid_argument("ORT_DSA_KV_HOT_CACHE_TOKENS / ORT_QWEN38_KV_RESIDENT must be a non-negative integer");
+    }
+    if (*parsed <= 0 || *parsed >= kv_capacity) return 0;
+    return *parsed;
+  }
+
+  bool forced_on = false;
+  if (!mode_env.empty()) {
+    std::string lower = mode_env;
+    for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    forced_on = (lower == "1" || lower == "on" || lower == "true");
+  }
+  if (!forced_on) {
+    if (!offload.enabled || Qwen38HasSeparatePrefillSessions(config) || kv_capacity < kAutoMinKvCapacity) {
+      return 0;
+    }
+    uint64_t total_host_bytes = 0;
+#if defined(_WIN32)
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) total_host_bytes = ms.ullTotalPhys;
+#elif defined(_SC_PHYS_PAGES) && defined(_SC_PAGESIZE)
+    const long pages = sysconf(_SC_PHYS_PAGES);
+    const long page_size = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && page_size > 0) {
+      total_host_bytes = static_cast<uint64_t>(pages) * static_cast<uint64_t>(page_size);
+    }
+#endif
+    if (total_host_bytes > 0 && total_host_bytes < (20ULL << 30)) {
+      return 0;
+    }
+  }
+
+  return (default_hot_tokens < kv_capacity) ? default_hot_tokens : 0;
+}
+
+int ResolveQwen38StreamedQsaLayers(int kv_capacity, int kv_hot_cache_tokens) {
+  constexpr int kTotalQsaLayers = 12;
+  if (kv_hot_cache_tokens <= 0 || kv_hot_cache_tokens >= kv_capacity) return 0;
+
+  const std::string layers_env = GetEnv("ORT_QWEN38_KV_STREAM_LAYERS");
+  if (!layers_env.empty()) {
+    const int parsed = std::atoi(layers_env.c_str());
+    return std::clamp(parsed, 0, kTotalQsaLayers);
+  }
+
+  uint64_t total_host_bytes = 0;
+#if defined(_WIN32)
+  MEMORYSTATUSEX ms{};
+  ms.dwLength = sizeof(ms);
+  if (GlobalMemoryStatusEx(&ms)) total_host_bytes = ms.ullTotalPhys;
+#elif defined(_SC_PHYS_PAGES) && defined(_SC_PAGESIZE)
+  const long pages = sysconf(_SC_PHYS_PAGES);
+  const long page_size = sysconf(_SC_PAGESIZE);
+  if (pages > 0 && page_size > 0) {
+    total_host_bytes = static_cast<uint64_t>(pages) * static_cast<uint64_t>(page_size);
+  }
+#endif
+  if (total_host_bytes == 0 || total_host_bytes >= (48ULL << 30)) {
+    return kTotalQsaLayers;
+  }
+  // On <=32-40 GiB RAM hosts, cap pinned host KV to ~1/18 of physical RAM (~1.65 GiB on 30 GiB RAM) so long-context
+  // decode retains sufficient OS standby page-cache headroom for cold MoE experts (12/12 layers at 64K-128K, 6/12 at 256K).
+  const uint64_t max_pinned_kv_bytes = total_host_bytes / 18ULL;
+  const uint64_t per_layer_kv_bytes = std::max<uint64_t>(1ULL, static_cast<uint64_t>(kv_capacity) * 1024ULL);
+  const int fit_layers = static_cast<int>(std::min<uint64_t>(kTotalQsaLayers, max_pinned_kv_bytes / per_layer_kv_bytes));
+  return std::max(1, fit_layers);
+}
+
 std::vector<Config::NamedString> Qwen38MoeOffloadSessionEntries(const Qwen38MoeOffloadSettings& settings,
                                                                 const std::filesystem::path& model_root, int kv_capacity,
-                                                                bool adaptive_context_budget, size_t request_slots) {
+                                                                bool adaptive_context_budget, size_t request_slots,
+                                                                int kv_hot_cache_tokens, int streamed_qsa_layers) {
   constexpr int64_t kReferenceKvCapacity = 33032;  // the 32K-context target graph, with one request slot
   // Fixed-layout estimate for the Flash-Next NVFP4 package, not a measurement of the selected graph. Its cache inputs take
   // 13,832 bytes per position: 12 attention layers x K and V x 2 heads x 256 channels at one byte, an int64 position id,
@@ -3513,7 +3690,28 @@ std::vector<Config::NamedString> Qwen38MoeOffloadSessionEntries(const Qwen38MoeO
   // Every slot holds kv_capacity positions: at most 2^31 x 8 x 16384 = 2^48 bytes, which fits an int64.
   const int64_t slots = static_cast<int64_t>(
       std::clamp<size_t>(request_slots, 1, static_cast<size_t>(Config::Model::Qwen38Graph::kMaxBatchSize)));
-  const int64_t delta_kv_bytes = (slots * kv_capacity - kReferenceKvCapacity) * kKvBytesPerToken;
+  int64_t delta_kv_bytes = (slots * kv_capacity - kReferenceKvCapacity) * kKvBytesPerToken;
+  const int eff_stream_layers = std::clamp(streamed_qsa_layers, 0, 12);
+  if (kv_hot_cache_tokens > 0 && eff_stream_layers > 0 && slots == 1 && kv_hot_cache_tokens < kv_capacity) {
+    // With `eff_stream_layers` QSA layers streamed from pinned host RAM and `(12 - eff_stream_layers)` kept in VRAM,
+    // VRAM holds:
+    //  - `eff_stream_layers` hot-cache pools + residency maps (~1,110 B per hot-cache token per streamed layer),
+    //  - `(12 - eff_stream_layers)` full INT8 QSA K/V pools (1,024 B per context token per unstreamed layer),
+    //  - 12 QSA FP32 compressed indexer keys + position/token ids (~2 KiB per context token),
+    //  - 1 shared single-layer prefill K/V staging buffer (1 KiB per context token).
+    // Above 64K (`kv_capacity > 65536`), unified prefill halves `fast->chunk` from 8192 to 4096, freeing ~2.5 GiB of
+    // activation workspace relative to the 32K reference; credit 1.5 GiB of that measured headroom so freed KV + chunk
+    // VRAM converts into GPU-resident expert slots while keeping PeakVRAM <= ~24.0 GiB on 24 GB WDDM cards.
+    const int64_t ref_vram_bytes = kReferenceKvCapacity * kKvBytesPerToken;
+    const int64_t hot_vram_bytes =
+        static_cast<int64_t>(eff_stream_layers) * static_cast<int64_t>(kv_hot_cache_tokens) * 1110LL;
+    const int64_t unstreamed_kv_bytes =
+        static_cast<int64_t>(12 - eff_stream_layers) * static_cast<int64_t>(kv_capacity) * 1024LL;
+    const int64_t idx_and_stage_bytes = static_cast<int64_t>(kv_capacity) * 3072LL;
+    const int64_t chunk_credit = (kv_capacity > 65536) ? (2304LL << 20) : 0LL;
+    delta_kv_bytes =
+        std::max<int64_t>(-(1152LL << 20), (hot_vram_bytes + unstreamed_kv_bytes + idx_and_stage_bytes - chunk_credit) - ref_vram_bytes);
+  }
   if (adaptive_context_budget && delta_kv_bytes != 0) {
     // The floors only keep the adaptation from shrinking a budget too far; a budget configured below its floor is never
     // lifted by it.
@@ -3925,8 +4123,22 @@ Qwen38GraphModel::Qwen38GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_e
       }
     }
   }
+  kv_hot_cache_tokens_ = ResolveQwen38KvHotCacheTokens(*config_, moe_offload, budget_kv_capacity, request_slots);
+  streamed_qsa_layers_ = ResolveQwen38StreamedQsaLayers(budget_kv_capacity, kv_hot_cache_tokens_);
+  if (kv_hot_cache_tokens_ > 0 && streamed_qsa_layers_ > 0) {
+    session_options_->AddConfigEntry("ep.cuda.dsa_kv_hot_cache_tokens", std::to_string(kv_hot_cache_tokens_).c_str());
+    if (g_log.enabled) {
+      Log("qwen38_graph") << "QSA KV streaming enabled: kv_capacity=" << budget_kv_capacity
+                          << ", hot_cache_tokens=" << kv_hot_cache_tokens_
+                          << ", streamed_qsa_layers=" << streamed_qsa_layers_ << "/12" << std::endl;
+    }
+  } else {
+    kv_hot_cache_tokens_ = 0;
+    streamed_qsa_layers_ = 0;
+  }
   for (const auto& [key, value] : Qwen38MoeOffloadSessionEntries(
-           moe_offload, root, budget_kv_capacity, adaptive_budget, request_slots)) {
+           moe_offload, root, budget_kv_capacity, adaptive_budget, request_slots,
+           kv_hot_cache_tokens_, streamed_qsa_layers_)) {
     session_options_->AddConfigEntry(key.c_str(), value.c_str());
   }
 
