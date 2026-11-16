@@ -364,6 +364,16 @@ TEST(ConfigTest, RuntimeProfileEnvOverrideIgnoredWhenEmptyOrUnset) {
   }
 }
 
+TEST(ConfigTest, RuntimeProfileEnvNoneSkipsAutomaticSelection) {
+  Config config;
+  OverlayConfig(config, kForcedRuntimeProfileConfig);
+
+  ScopedEnvironmentVariable forced{"ORTGENAI_ENABLE_RUNTIME_PROFILE", "none"};
+  ApplyRuntimeProfile(config, kDatacenterTotalDeviceMemoryBytes);
+
+  EXPECT_EQ(*config.engine.dynamic_batching->num_blocks, 32u);
+}
+
 TEST(ConfigTest, Dflash2SnapshotsDefaultToOneAndAllowZeroOrLargerPools) {
   Config defaults;
   OverlayConfig(defaults, R"({"engine":{"dynamic_batching":{"num_blocks":32}}})");

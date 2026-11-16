@@ -136,10 +136,16 @@ def test_gguf_runtime_profiles_and_block_counts(package_builder, weight_bytes, e
         "gpu-64k",
         "gpu-128k",
         "gpu-256k",
+        "gpu-256k-b2",
+        "gpu-256k-b4",
+        "gpu-256k-b8",
         "integrated-gpu-32k",
         "integrated-gpu-64k",
         "integrated-gpu-128k",
         "integrated-gpu-256k",
+        "integrated-gpu-256k-b2",
+        "integrated-gpu-256k-b4",
+        "integrated-gpu-256k-b8",
     ]
     assert profiles["consumer-gpu-32g"]["eligibility"] == {
         "minimum_total_device_memory_bytes": 26_843_545_601,
@@ -214,14 +220,24 @@ def test_gguf_runtime_profiles_and_block_counts(package_builder, weight_bytes, e
             assert dec_ov["filename"] == "model_int8kv.onnx"
         else:
             assert "filename" not in dec_ov
-    assert profiles["gpu-32k"]["overlay"]["engine"]["dynamic_batching"]["num_blocks"] == 142
+    for prof_id, exp_blocks, exp_b in (
+        ("gpu-32k", 142, 1),
+        ("gpu-64k", 270, 1),
+        ("gpu-128k", 525, 1),
+        ("gpu-256k", 1037, 1),
+        ("gpu-256k-b2", 2067, 2),
+        ("gpu-256k-b4", 4127, 4),
+        ("gpu-256k-b8", 8247, 8),
+    ):
+        db = profiles[prof_id]["overlay"]["engine"]["dynamic_batching"]
+        assert db["num_blocks"] == exp_blocks
+        assert db["max_batch_size"] == exp_b
     assert profiles["gpu-32k"]["overlay"]["search"]["chunk_size"] == 4096
-    assert profiles["gpu-64k"]["overlay"]["engine"]["dynamic_batching"]["num_blocks"] == 270
-    assert profiles["gpu-128k"]["overlay"]["engine"]["dynamic_batching"]["num_blocks"] == 525
-    assert profiles["gpu-256k"]["overlay"]["engine"]["dynamic_batching"]["num_blocks"] == 1037
     assert profiles["integrated-gpu-32k"]["eligibility"]["is_integrated"] is True
     assert profiles["integrated-gpu-256k"]["eligibility"]["is_integrated"] is True
     assert profiles["integrated-gpu-256k"]["overlay"]["engine"]["dynamic_batching"]["num_blocks"] == 1037
+    assert profiles["integrated-gpu-256k-b8"]["eligibility"]["is_integrated"] is True
+    assert profiles["integrated-gpu-256k-b8"]["overlay"]["engine"]["dynamic_batching"]["num_blocks"] == 8247
     assert (
         profiles["integrated-gpu-32k"]["eligibility"]["minimum_free_device_memory_bytes"],
         profiles["integrated-gpu-64k"]["eligibility"]["minimum_free_device_memory_bytes"],
@@ -234,13 +250,19 @@ def test_gguf_runtime_profiles_and_block_counts(package_builder, weight_bytes, e
         profiles["gpu-128k"]["eligibility"]["minimum_total_device_memory_bytes"],
         profiles["gpu-256k"]["eligibility"]["minimum_total_device_memory_bytes"],
     ) == expected_mins
-    for tier in ("32k", "64k", "128k", "256k"):
+    for tier in ("32k", "64k", "128k", "256k", "256k-b2", "256k-b4", "256k-b8"):
         assert profiles[f"integrated-gpu-{tier}"]["overlay"] == profiles[f"gpu-{tier}"]["overlay"]
+    if weight_bytes == 55_544_619_008:
+        fp16_iq3 = {p["id"]: p for p in dual_profiles}
+        assert [
+            fp16_iq3[k]["eligibility"]["minimum_total_device_memory_bytes"]
+            for k in ("gpu-256k", "gpu-256k-b2", "gpu-256k-b4", "gpu-256k-b8")
+        ] == [72_000_000_000, 84_000_000_000, 100_000_000_000, 132_000_000_000]
     # The engine refuses the whole config when a profile lacks minimum_total_device_memory_bytes.
     unbounded = copy.deepcopy(cfg["runtime_profiles"])
     del unbounded[-1]["eligibility"]["minimum_total_device_memory_bytes"]
     assert runtime_profiles_problem(unbounded) == (
-        "runtime profile 'integrated-gpu-256k' is missing minimum_total_device_memory_bytes"
+        "runtime profile 'integrated-gpu-256k-b8' is missing minimum_total_device_memory_bytes"
     )
     assert cfg["model"]["qwen38_graph"]["plane_library"] == ""
     # The acceptance feedback of the verify rows only applies with MoE offload (consumer-gpu-32g).
@@ -1466,18 +1488,12 @@ def _assert_valid_exported_package(out_dir: Path, *, expected_ple_format: str = 
     assert qwen_sec["plane_library"] == ""
     profiles = cfg["runtime_profiles"]
     assert runtime_profiles_problem(profiles) is None
-    assert [p["id"] for p in profiles] == [
-        "gpu-32k",
-        "gpu-64k",
-        "gpu-128k",
-        "gpu-256k",
-        "integrated-gpu-32k",
-        "integrated-gpu-64k",
-        "integrated-gpu-128k",
-        "integrated-gpu-256k",
-    ]
+    by_id = {p["id"]: p for p in profiles}
+    auto_ids = ("32k", "64k", "128k", "256k", "256k-b2", "256k-b4", "256k-b8")
+    assert [p["id"] for p in profiles if p["eligibility"]["is_integrated"]] == [f"integrated-gpu-{t}" for t in auto_ids]
     assert profiles[0]["overlay"]["search"]["chunk_size"] == 4096
-    for tiers, memory_kind, integrated in ((profiles[:4], "total", False), (profiles[4:], "free", True)):
+    for prefix, memory_kind, integrated in (("gpu-", "total", False), ("integrated-gpu-", "free", True)):
+        tiers = [by_id[f"{prefix}{t}"] for t in auto_ids]
         assert all(p["eligibility"]["is_integrated"] is integrated for p in tiers)
         for prev_p, next_p in pairwise(tiers):
             assert (
@@ -2352,14 +2368,60 @@ def test_precision_overrides_recalculate_gguf_vram_and_runtime_profiles(
         v2_manifest["vram_and_blocks"]["peak_256k_bytes"]
         > base_manifest["vram_and_blocks"]["peak_256k_bytes"] + 3 * 2**30
     )
-    base_p256 = next(p for p in base_cfg["runtime_profiles"] if p["id"] == "gpu-256k")
-    v2_p256 = next(p for p in v2_cfg["runtime_profiles"] if p["id"] == "gpu-256k")
+    base_p256_b2 = next(p for p in base_cfg["runtime_profiles"] if p["id"] == "gpu-256k-b2")
+    v2_p256_b2 = next(p for p in v2_cfg["runtime_profiles"] if p["id"] == "gpu-256k-b2")
     assert (
-        v2_p256["eligibility"]["minimum_total_device_memory_bytes"]
-        > base_p256["eligibility"]["minimum_total_device_memory_bytes"]
+        v2_p256_b2["eligibility"]["minimum_total_device_memory_bytes"]
+        > base_p256_b2["eligibility"]["minimum_total_device_memory_bytes"]
     )
     assert (
-        v2_p256["eligibility"]["minimum_total_device_memory_bytes"] > v2_manifest["vram_and_blocks"]["peak_256k_bytes"]
+        v2_p256_b2["eligibility"]["minimum_total_device_memory_bytes"]
+        > v2_manifest["vram_and_blocks"]["peak_256k_bytes"]
     )
     assert v2_manifest["ops"]["MatMulPacked"] == 159 - 12
     assert v2_manifest["external_data_files"] == ["model.onnx.data", "dflash2.onnx.data"]
+
+    assert (
+        package_builder.main(
+            [
+                "--gguf-root",
+                str(fx["gguf_root"]),
+                "--base-pkg",
+                str(fx["base_pkg"]),
+                "--hf-dir",
+                str(fx["hf_dir"]),
+                "--out-root",
+                str(out_root),
+                "--variants",
+                "UD-IQ1_S",
+                "--precision-profile",
+                "fp32_fp16kv_v2",
+                "--pkg-suffix",
+                "_v2_clean",
+                "--clean-package",
+            ]
+        )
+        == 0
+    )
+    v2_clean = out_root / "qwen_flash_next_gguf_ud_iq1_s_v2_clean"
+    assert not (v2_clean / "package_manifest.json").exists()
+    assert not (v2_clean / "generation_config.json").exists()
+    assert not (v2_clean / "provider").exists()
+    assert list(v2_clean.rglob("*.tsv")) == []
+    assert list(v2_clean.rglob("*.lock")) == []
+    clean_cfg = json.loads((v2_clean / "genai_config.json").read_text())
+    assert clean_cfg["model"]["qwen38_graph"]["plane_library"] == ""
+    assert clean_cfg["model"]["decoder"]["session_options"]["ep.cuda.gemm_tactic_cache_to_model"] == "0"
+    assert clean_cfg["model"]["dflash2"]["session_options"]["ep.cuda.gemm_tactic_cache_to_model"] == "0"
+    assert runtime_profiles_problem(clean_cfg["runtime_profiles"]) is None
+    assert not any("32k" in p["id"] or "64k" in p["id"] or "128k" in p["id"] for p in clean_cfg["runtime_profiles"])
+    assert [p["id"] for p in clean_cfg["runtime_profiles"] if not p["id"].startswith("consumer-gpu-")] == [
+        "gpu-256k",
+        "gpu-256k-b2",
+        "gpu-256k-b4",
+        "gpu-256k-b8",
+        "integrated-gpu-256k",
+        "integrated-gpu-256k-b2",
+        "integrated-gpu-256k-b4",
+        "integrated-gpu-256k-b8",
+    ]

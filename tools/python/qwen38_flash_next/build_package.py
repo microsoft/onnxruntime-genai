@@ -50,12 +50,24 @@ from package_config import migrate_qwen38_graph_config
 from package_io import (
     ALIGN,
     CONTEXT_TIERS,
+    QWEN38_TARGET_BLOCKS_32K,
+    QWEN38_TARGET_BLOCKS_128K,
+    QWEN38_TARGET_BLOCKS_256K,
     HFCheckpointReader,
     align_up,
+    apply_clean_package_config,
     build_context_tier_model,
     checkpoint_fingerprint,
+    compute_gguf_model_weight_stats,
+    default_gguf_runtime_profiles,
+    default_qmoe_runtime_profiles,
     ensure_unified_dynamic_cache_model,
+    estimate_qmoe_peak_vram_and_thresholds,
+    finalize_clean_package_dir,
+    is_clean_package_removable_file,
     make_ext_init,
+    qwen38_dflash2_aux_blocks,
+    qwen38_num_blocks,
 )
 from package_paths import reject_output_overlap
 from precision_options import (
@@ -274,6 +286,11 @@ RC6_CORE_PRESETS: tuple[str, ...] = (
     "qwen_flash_next_rc6_top16_fp32",
     "qwen_flash_next_rc6_2b375_fp32",
 )
+RC8_CORE_PRESETS: tuple[str, ...] = (
+    "qwen_flash_next_rc8_all_int4_fp32",
+    "qwen_flash_next_rc8_top16_fp32",
+    "qwen_flash_next_rc8_2b375_fp32",
+)
 
 PRESETS: dict[str, dict] = {
     "qwen_flash_next_int4_int8_rc5_contrib_dflash2": {
@@ -422,6 +439,48 @@ PRESETS: dict[str, dict] = {
         "precision_profile": "fp32_fp16kv_v2",
         "consolidate_data_files": True,
     },
+    "qwen_flash_next_rc8_all_int4_fp32": {
+        "pkg_name": "qwen_flash_next_rc8_all_int4_fp32",
+        "x": 48,
+        "y": 0,
+        "z": 0,
+        "bs4": 32,
+        "bs3": 64,
+        "bs2": 64,
+        "kl_mode": "rank",
+        "precision_profile": "fp32_fp16kv_v2",
+        "consolidate_data_files": True,
+        "emit_1m_yarn_variant": True,
+        "clean_package": True,
+    },
+    "qwen_flash_next_rc8_top16_fp32": {
+        "pkg_name": "qwen_flash_next_rc8_top16_fp32",
+        "x": 16,
+        "y": 32,
+        "z": 0,
+        "bs4": 32,
+        "bs3": 64,
+        "bs2": 64,
+        "kl_mode": "rank",
+        "precision_profile": "fp32_fp16kv_v2",
+        "consolidate_data_files": True,
+        "emit_1m_yarn_variant": True,
+        "clean_package": True,
+    },
+    "qwen_flash_next_rc8_2b375_fp32": {
+        "pkg_name": "qwen_flash_next_rc8_2b375_fp32",
+        "x": 2,
+        "y": 14,
+        "z": 32,
+        "bs4": 32,
+        "bs3": 64,
+        "bs2": 64,
+        "kl_mode": "dp23_fp32",
+        "precision_profile": "fp32_fp16kv_v2",
+        "consolidate_data_files": True,
+        "emit_1m_yarn_variant": True,
+        "clean_package": True,
+    },
 }
 
 PRESET_ALIASES: dict[str, str] = {
@@ -455,16 +514,28 @@ PRESET_ALIASES: dict[str, str] = {
     "qwen_flash_next_rc6_2b375": "qwen_flash_next_rc6_2b375_fp32",
     "rc6_2b375_fp32_fp16kv_v2": "qwen_flash_next_rc6_2b375_fp32",
     "qwen_flash_next_rc6_2b375_fp32_fp16kv_v2": "qwen_flash_next_rc6_2b375_fp32",
+    "rc8_all_int4": "qwen_flash_next_rc8_all_int4_fp32",
+    "rc8_all_int4_fp32": "qwen_flash_next_rc8_all_int4_fp32",
+    "qwen_flash_next_rc8_all_int4": "qwen_flash_next_rc8_all_int4_fp32",
+    "rc8_top16": "qwen_flash_next_rc8_top16_fp32",
+    "rc8_top16_fp32": "qwen_flash_next_rc8_top16_fp32",
+    "qwen_flash_next_rc8_top16": "qwen_flash_next_rc8_top16_fp32",
+    "rc8_2b375": "qwen_flash_next_rc8_2b375_fp32",
+    "rc8_2b375_fp32": "qwen_flash_next_rc8_2b375_fp32",
+    "qwen_flash_next_rc8_2b375": "qwen_flash_next_rc8_2b375_fp32",
 }
 
-# Exact block counts at block_size=256 with 13 reserved DFlash2 blocks (dflash2_max_snapshots=1) for Qwen3.8:
-#   32K  (33,024 tokens) = 129 + 13 = 142 blocks (kv_capacity = 33,032)
-#   128K (131,072 tokens) = 512 + 13 = 525 blocks (kv_capacity = 131,080)
-#   256K (262,144 tokens) = 1024 + 13 = 1037 blocks (kv_capacity = 262,152)
-DFLASH2_RESERVED_BLOCKS = 13
-NUM_BLOCKS_32K = 142
-NUM_BLOCKS_128K = 525
-NUM_BLOCKS_256K = 1037
+# Exact block counts at block_size=256 with aux_blocks(B) = 6B + 7 (dflash2_max_snapshots=1):
+#   32K  (33,024 tokens, 129 blocks/slot): B=1 -> 142 (consumer offload)
+#   128K (131,072 tokens, 512 blocks/slot): B=1 -> 525 (legacy/non-clean)
+#   256K (262,144 tokens, 1024 blocks/slot): B=1 -> 1037, B=2 -> 2067, B=4 -> 4127, B=8 -> 8247
+DFLASH2_RESERVED_BLOCKS = qwen38_dflash2_aux_blocks(1)
+NUM_BLOCKS_32K = qwen38_num_blocks(QWEN38_TARGET_BLOCKS_32K, 1)
+NUM_BLOCKS_128K = qwen38_num_blocks(QWEN38_TARGET_BLOCKS_128K, 1)
+NUM_BLOCKS_256K = qwen38_num_blocks(QWEN38_TARGET_BLOCKS_256K, 1)
+NUM_BLOCKS_256K_B2 = qwen38_num_blocks(QWEN38_TARGET_BLOCKS_256K, 2)
+NUM_BLOCKS_256K_B4 = qwen38_num_blocks(QWEN38_TARGET_BLOCKS_256K, 4)
+NUM_BLOCKS_256K_B8 = qwen38_num_blocks(QWEN38_TARGET_BLOCKS_256K, 8)
 
 
 def compute_dflash2_reserved_blocks(
@@ -1667,74 +1738,22 @@ def estimate_peak_vram_and_thresholds(
     hidden_size: int = 2560,
     inter_size: int = 640,
 ) -> dict:
-    """Compute per-model QMoE size, empirically calibrated 128K/256K peak VRAM, and runtime-profile VRAM thresholds.
-
-    Calibrated against exact H200 `cudaMemGetInfo` / `nvidia-smi` peak memory measurements across all 4 RC5 models:
-      - `2b375`    (2/14/32, QMoE=37.06 GiB): 128K (num_blocks=525) peak = 50.304 GiB (54.013 GB / 51,511 MiB),
-                                              256K (num_blocks=1037) peak = 52.003 GiB (55.838 GB / 53,251 MiB)
-      - `top08`    (8/40/0,  QMoE=48.63 GiB): 128K (num_blocks=525) peak = 61.872 GiB (66.434 GB / 63,357 MiB),
-                                              256K (num_blocks=1037) peak = 64.708 GiB (69.480 GB / 66,261 MiB)
-      - `top16`    (16/32/0, QMoE=51.56 GiB): 128K (num_blocks=525) peak = 64.792 GiB (69.570 GB / 66,347 MiB),
-                                              256K (num_blocks=1037) peak = 67.630 GiB (72.617 GB / 69,253 MiB)
-      - `all_int4` (48/0/0,  QMoE=63.28 GiB): 128K (num_blocks=525) peak = 75.423 GiB (80.985 GB / 77,233 MiB),
-                                              256K (num_blocks=1037) peak = 77.901 GiB (83.646 GB / 79,771 MiB)
-    """
-    elements_per_layer = num_experts * ((2 * inter_size) * hidden_size + hidden_size * inter_size)
-    w_bytes = elements_per_layer * (4 * x_int4 + 3 * y_int3 + 2 * z_int2) // 8
-    s_bytes = (
-        elements_per_layer
-        * 2
-        * ((x_int4 // bs4 if bs4 else 0) + (y_int3 // bs3 if bs3 else 0) + (z_int2 // bs2 if bs2 else 0))
+    """Compute per-model QMoE size, empirically calibrated 128K/256K peak VRAM, and runtime-profile VRAM thresholds."""
+    return estimate_qmoe_peak_vram_and_thresholds(
+        x_int4,
+        y_int3,
+        z_int2,
+        bs4=bs4,
+        bs3=bs3,
+        bs2=bs2,
+        hidden_size=hidden_size,
+        inter_size=inter_size,
+        num_experts=num_experts,
     )
-    # Exact byte formula using integer division per layer
-    l4_b = elements_per_layer * 4 // 8 + (elements_per_layer // bs4) * 2
-    l3_b = elements_per_layer * 3 // 8 + (elements_per_layer // bs3) * 2
-    l2_b = elements_per_layer * 2 // 8 + (elements_per_layer // bs2) * 2
-    qmoe_bytes = x_int4 * l4_b + y_int3 * l3_b + z_int2 * l2_b
-    _ = (w_bytes, s_bytes)
-
-    is_qwen38 = (x_int4 + y_int3 + z_int2 == 48) and num_experts == 512 and hidden_size == 2560
-    if is_qwen38:
-        overhead_128k = 14_220_000_000 if y_int3 > 0 else 13_037_000_000
-        if y_int3 > 0 and z_int2 > 0:
-            overhead_256k = 16_045_000_000
-        elif y_int3 > 0:
-            overhead_256k = 17_260_000_000
-        else:
-            overhead_256k = 15_698_000_000
-    else:
-        scale = float((x_int4 + y_int3 + z_int2) * hidden_size) / float(48 * 2560)
-        overhead_128k = int(10_500_000_000 * scale)
-        overhead_256k = int(13_000_000_000 * scale)
-
-    peak_128k_bytes = qmoe_bytes + overhead_128k
-    peak_256k_bytes = qmoe_bytes + overhead_256k
-
-    gb = 1_000_000_000
-    min_vram_128k = ((peak_128k_bytes + 2 * gb + gb - 1) // gb) * gb
-    min_vram_256k = max(min_vram_128k + 2 * gb, ((peak_256k_bytes + 2_500_000_000 + gb - 1) // gb) * gb)
-    if is_qwen38:
-        min_vram_256k = max(min_vram_128k + 4 * gb, ((peak_256k_bytes + 2_500_000_000 + gb - 1) // gb) * gb)
-
-    return {
-        "qmoe_bytes": qmoe_bytes,
-        "qmoe_gib": round(qmoe_bytes / 2**30, 3),
-        "peak_128k_bytes": peak_128k_bytes,
-        "peak_128k_gib": round(peak_128k_bytes / 2**30, 3),
-        "peak_128k_gb": round(peak_128k_bytes / 1e9, 3),
-        "peak_256k_bytes": peak_256k_bytes,
-        "peak_256k_gib": round(peak_256k_bytes / 2**30, 3),
-        "peak_256k_gb": round(peak_256k_bytes / 1e9, 3),
-        "min_vram_128k_bytes": min_vram_128k,
-        "min_vram_256k_bytes": min_vram_256k,
-        "num_blocks_32k": NUM_BLOCKS_32K,
-        "num_blocks_128k": NUM_BLOCKS_128K,
-        "num_blocks_256k": NUM_BLOCKS_256K,
-    }
 
 
 def default_runtime_profiles(
-    decoder_filename: str = "model.onnx",
+    decoder_filename: str | None = "model.onnx",
     *,
     x_int4: int = 48,
     y_int3: int = 0,
@@ -1747,444 +1766,28 @@ def default_runtime_profiles(
     hidden_size: int = 2560,
     inter_size: int = 640,
     reserved_blocks: int = DFLASH2_RESERVED_BLOCKS,
+    kv_cache_dtype: str = "int8",
+    offload_decoder_filename: str | None = None,
+    clean_package: bool = False,
 ) -> list[dict]:
-    """Hardware-matched `runtime_profiles` sizing `num_blocks` and VRAM thresholds to the model's footprint.
-
-    `popularity_file` names the packaged expert popularity profile, or None when the package has none.
-    """
-    vram_info = estimate_peak_vram_and_thresholds(
-        x_int4,
-        y_int3,
-        z_int2,
+    """Hardware-matched monotonic `runtime_profiles` sizing `num_blocks` (`256K B = 1..8`) and VRAM thresholds to the model's footprint."""
+    profiles = default_qmoe_runtime_profiles(
+        decoder_filename,
+        x_int4=x_int4,
+        y_int3=y_int3,
+        z_int2=z_int2,
         bs4=bs4,
         bs3=bs3,
         bs2=bs2,
         num_experts=num_experts,
         hidden_size=hidden_size,
         inter_size=inter_size,
+        reserved_blocks=reserved_blocks,
+        kv_cache_dtype=kv_cache_dtype,
+        offload_decoder_filename=offload_decoder_filename,
+        popularity_file=popularity_file,
+        clean_package=clean_package,
     )
-    min_128k = vram_info["min_vram_128k_bytes"]
-    min_256k = vram_info["min_vram_256k_bytes"]
-    num_blocks_32k = 129 + reserved_blocks
-    num_blocks_128k = 512 + reserved_blocks
-    num_blocks_256k = 1024 + reserved_blocks
-    is_qwen38 = (x_int4 + y_int3 + z_int2 == 48) and num_experts == 512 and hidden_size == 2560
-    if not is_qwen38:
-        profiles: list[dict] = []
-        if min_128k > 18_000_000_000:
-            offload_opts: dict[str, str] = {
-                "session.moe.offload.mode": "required",
-                "session.moe.offload.placement": "adaptive",
-                "session.moe.offload.cpu_execution": "auto",
-                "session.moe.offload.device_expert_bytes": "8589934592",
-            }
-            if popularity_file:
-                offload_opts["session.moe.offload.popularity_file"] = popularity_file
-            profiles.append(
-                {
-                    "id": "consumer-gpu-16g",
-                    "eligibility": {
-                        "minimum_total_device_memory_bytes": 12_884_901_888,
-                        "maximum_total_device_memory_bytes": min(21_474_836_480, min_128k - 1),
-                        "is_integrated": False,
-                    },
-                    "overlay": {
-                        "model": {
-                            "decoder": {
-                                "filename": decoder_filename,
-                                "session_options": offload_opts,
-                            }
-                        },
-                        "engine": {
-                            "dynamic_batching": {
-                                "num_blocks": num_blocks_32k,
-                                "max_batch_size": 1,
-                                "max_scheduled_tokens": 8192,
-                            }
-                        },
-                    },
-                }
-            )
-        profiles.extend(
-            [
-                {
-                    "id": "gpu-128k",
-                    "eligibility": {
-                        "minimum_total_device_memory_bytes": min_128k,
-                        "maximum_total_device_memory_bytes": min_256k - 1,
-                        "is_integrated": False,
-                    },
-                    "overlay": {
-                        "model": {
-                            "decoder": {
-                                "filename": decoder_filename,
-                                "session_options": {
-                                    "session.moe.offload.mode": "disabled",
-                                },
-                            }
-                        },
-                        "engine": {
-                            "dynamic_batching": {
-                                "num_blocks": num_blocks_128k,
-                                "max_batch_size": 1,
-                                "max_scheduled_tokens": 8192,
-                            }
-                        },
-                    },
-                },
-                {
-                    "id": "gpu-256k",
-                    "eligibility": {
-                        "minimum_total_device_memory_bytes": min_256k,
-                        "is_integrated": False,
-                    },
-                    "overlay": {
-                        "model": {
-                            "decoder": {
-                                "filename": decoder_filename,
-                                "session_options": {
-                                    "session.moe.offload.mode": "disabled",
-                                },
-                            }
-                        },
-                        "engine": {
-                            "dynamic_batching": {
-                                "num_blocks": num_blocks_256k,
-                                "max_batch_size": 1,
-                                "max_scheduled_tokens": 8192,
-                            }
-                        },
-                    },
-                },
-            ]
-        )
-        set_runtime_profiles_popularity_file(profiles, popularity_file)
-        return profiles
-    profiles = [
-        {
-            "id": "consumer-gpu-16g",
-            "eligibility": {
-                "minimum_total_device_memory_bytes": 15032385536,
-                "maximum_total_device_memory_bytes": 21474836479,
-                "minimum_effective_host_memory_bytes": 64424509440,
-                "is_integrated": False,
-            },
-            "overlay": {
-                "model": {
-                    "decoder": {
-                        "filename": decoder_filename,
-                        "session_options": {
-                            "session.moe.offload.mode": "required",
-                            "session.moe.offload.placement": "adaptive",
-                            "session.moe.offload.cpu_execution": "auto",
-                            "session.moe.offload.device_expert_bytes": "10351538176",
-                            "session.moe.offload.popularity_file": EXPERT_PROFILE_NAME,
-                        },
-                    }
-                },
-                "search": {
-                    "chunk_size": 4096,
-                },
-                "engine": {
-                    "dynamic_batching": {
-                        "num_blocks": NUM_BLOCKS_32K,
-                        "max_batch_size": 1,
-                        "max_scheduled_tokens": 4096,
-                        "max_snapshots": 0,
-                    }
-                },
-            },
-        },
-        {
-            "id": "consumer-gpu-16g-host-48g",
-            "eligibility": {
-                "minimum_total_device_memory_bytes": 15032385536,
-                "maximum_total_device_memory_bytes": 21474836479,
-                "maximum_effective_host_memory_bytes": 64424509439,
-                "is_integrated": False,
-            },
-            "overlay": {
-                "model": {
-                    "decoder": {
-                        "filename": decoder_filename,
-                        "session_options": {
-                            "session.moe.offload.mode": "required",
-                            "session.moe.offload.placement": "adaptive",
-                            "session.moe.offload.cpu_execution": "auto",
-                            "session.moe.offload.device_expert_bytes": "10351538176",
-                            "session.moe.offload.host_expert_bytes": "17179869184",
-                            "session.moe.offload.popularity_file": EXPERT_PROFILE_NAME,
-                        },
-                    }
-                },
-                "search": {
-                    "chunk_size": 4096,
-                },
-                "engine": {
-                    "dynamic_batching": {
-                        "num_blocks": NUM_BLOCKS_32K,
-                        "max_batch_size": 1,
-                        "max_scheduled_tokens": 4096,
-                        "max_snapshots": 0,
-                    }
-                },
-            },
-        },
-        {
-            "id": "consumer-gpu-24g",
-            "eligibility": {
-                "minimum_total_device_memory_bytes": 21474836480,
-                "maximum_total_device_memory_bytes": 26843545600,
-                "minimum_effective_host_memory_bytes": 68719476736,
-                "is_integrated": False,
-            },
-            "overlay": {
-                "model": {
-                    "decoder": {
-                        "filename": decoder_filename,
-                        "session_options": {
-                            "session.moe.offload.mode": "required",
-                            "session.moe.offload.placement": "adaptive",
-                            "session.moe.offload.cpu_execution": "auto",
-                            "session.moe.offload.device_expert_bytes": "10351538176",
-                            "session.moe.offload.popularity_file": EXPERT_PROFILE_NAME,
-                        },
-                    }
-                },
-                "engine": {
-                    "dynamic_batching": {
-                        "num_blocks": NUM_BLOCKS_32K,
-                        "max_batch_size": 1,
-                        "max_scheduled_tokens": 8192,
-                    }
-                },
-            },
-        },
-        {
-            "id": "consumer-gpu-24g-host-64g",
-            "eligibility": {
-                "minimum_total_device_memory_bytes": 21474836480,
-                "maximum_total_device_memory_bytes": 26843545600,
-                "maximum_effective_host_memory_bytes": 68719476735,
-                "is_integrated": False,
-            },
-            "overlay": {
-                "model": {
-                    "decoder": {
-                        "filename": decoder_filename,
-                        "session_options": {
-                            "session.moe.offload.mode": "required",
-                            "session.moe.offload.placement": "adaptive",
-                            "session.moe.offload.cpu_execution": "auto",
-                            "session.moe.offload.device_expert_bytes": "10351538176",
-                            "session.moe.offload.host_expert_bytes": "17179869184",
-                            "session.moe.offload.popularity_file": EXPERT_PROFILE_NAME,
-                        },
-                    }
-                },
-                "engine": {
-                    "dynamic_batching": {
-                        "num_blocks": NUM_BLOCKS_32K,
-                        "max_batch_size": 1,
-                        "max_scheduled_tokens": 8192,
-                    }
-                },
-            },
-        },
-        {
-            "id": "consumer-gpu-30g-ram-48g-32k",
-            "eligibility": {
-                "minimum_total_device_memory_bytes": 26843545601,
-                "maximum_total_device_memory_bytes": 32212254720,
-                "maximum_effective_host_memory_bytes": 68719476735,
-                "is_integrated": False,
-            },
-            "overlay": {
-                "model": {
-                    "decoder": {
-                        "filename": decoder_filename,
-                        "session_options": {
-                            "session.moe.offload.mode": "required",
-                            "session.moe.offload.placement": "adaptive",
-                            "session.moe.offload.cpu_execution": "auto",
-                            "session.moe.offload.device_expert_bytes": "18289511424",
-                            "session.moe.offload.host_expert_bytes": "41339060224",
-                            "session.moe.offload.popularity_file": EXPERT_PROFILE_NAME,
-                        },
-                    }
-                },
-                "engine": {
-                    "dynamic_batching": {
-                        "num_blocks": NUM_BLOCKS_32K,
-                        "max_batch_size": 1,
-                        "max_scheduled_tokens": 8192,
-                    }
-                },
-            },
-        },
-        {
-            "id": "consumer-gpu-30g-ram-48g-32k-full",
-            "eligibility": {
-                "minimum_total_device_memory_bytes": 1,
-                "maximum_total_device_memory_bytes": 2,
-                "is_integrated": False,
-            },
-            "overlay": {
-                "model": {
-                    "decoder": {
-                        "filename": decoder_filename,
-                        "session_options": {
-                            "session.moe.offload.mode": "required",
-                            "session.moe.offload.placement": "adaptive",
-                            "session.moe.offload.cpu_execution": "auto",
-                            "session.moe.offload.device_expert_bytes": "20132659200",
-                            "session.moe.offload.host_expert_bytes": "45097156608",
-                            "session.moe.offload.popularity_file": EXPERT_PROFILE_NAME,
-                        },
-                    }
-                },
-                "engine": {
-                    "dynamic_batching": {
-                        "num_blocks": NUM_BLOCKS_32K,
-                        "max_batch_size": 1,
-                        "max_scheduled_tokens": 8192,
-                    }
-                },
-            },
-        },
-        {
-            "id": "consumer-gpu-32g",
-            "eligibility": {
-                "minimum_total_device_memory_bytes": 26843545601,
-                "maximum_total_device_memory_bytes": 36507222016,
-                "minimum_effective_host_memory_bytes": 68719476736,
-                "is_integrated": False,
-            },
-            "overlay": {
-                "model": {
-                    "decoder": {
-                        "filename": decoder_filename,
-                        "session_options": {
-                            "session.moe.offload.mode": "required",
-                            "session.moe.offload.placement": "adaptive",
-                            "session.moe.offload.cpu_execution": "auto",
-                            "session.moe.offload.device_expert_bytes": "19229035520",
-                            "session.moe.offload.popularity_file": EXPERT_PROFILE_NAME,
-                        },
-                    }
-                },
-                "engine": {
-                    "dynamic_batching": {
-                        "num_blocks": NUM_BLOCKS_32K,
-                        "max_batch_size": 1,
-                        "max_scheduled_tokens": 8192,
-                    }
-                },
-            },
-        },
-        {
-            "id": "gpu-128k",
-            "eligibility": {
-                "minimum_total_device_memory_bytes": min_128k,
-                "maximum_total_device_memory_bytes": min_256k - 1,
-                "is_integrated": False,
-            },
-            "overlay": {
-                "model": {
-                    "decoder": {
-                        "filename": decoder_filename,
-                        "session_options": {
-                            "session.moe.offload.mode": "disabled",
-                        },
-                    }
-                },
-                "engine": {
-                    "dynamic_batching": {
-                        "num_blocks": NUM_BLOCKS_128K,
-                        "max_batch_size": 1,
-                        "max_scheduled_tokens": 8192,
-                    }
-                },
-            },
-        },
-        {
-            "id": "gpu-256k",
-            "eligibility": {
-                "minimum_total_device_memory_bytes": min_256k,
-                "is_integrated": False,
-            },
-            "overlay": {
-                "model": {
-                    "decoder": {
-                        "filename": decoder_filename,
-                        "session_options": {
-                            "session.moe.offload.mode": "disabled",
-                        },
-                    }
-                },
-                "engine": {
-                    "dynamic_batching": {
-                        "num_blocks": NUM_BLOCKS_256K,
-                        "max_batch_size": 1,
-                        "max_scheduled_tokens": 8192,
-                    }
-                },
-            },
-        },
-        # Unified-memory GPUs report host RAM as total device memory, so their tiers are gated on free device memory.
-        # The engine requires minimum_total_device_memory_bytes on every profile; free memory never exceeds total memory.
-        {
-            "id": "integrated-gpu-128k",
-            "eligibility": {
-                "minimum_total_device_memory_bytes": min_128k,
-                "minimum_free_device_memory_bytes": min_128k,
-                "maximum_free_device_memory_bytes": min_256k - 1,
-                "is_integrated": True,
-            },
-            "overlay": {
-                "model": {
-                    "decoder": {
-                        "filename": decoder_filename,
-                        "session_options": {
-                            "session.moe.offload.mode": "disabled",
-                        },
-                    }
-                },
-                "engine": {
-                    "dynamic_batching": {
-                        "num_blocks": NUM_BLOCKS_128K,
-                        "max_batch_size": 1,
-                        "max_scheduled_tokens": 8192,
-                    }
-                },
-            },
-        },
-        {
-            "id": "integrated-gpu-256k",
-            "eligibility": {
-                "minimum_total_device_memory_bytes": min_256k,
-                "minimum_free_device_memory_bytes": min_256k,
-                "is_integrated": True,
-            },
-            "overlay": {
-                "model": {
-                    "decoder": {
-                        "filename": decoder_filename,
-                        "session_options": {
-                            "session.moe.offload.mode": "disabled",
-                        },
-                    }
-                },
-                "engine": {
-                    "dynamic_batching": {
-                        "num_blocks": NUM_BLOCKS_256K,
-                        "max_batch_size": 1,
-                        "max_scheduled_tokens": 8192,
-                    }
-                },
-            },
-        },
-    ]
     set_runtime_profiles_popularity_file(profiles, popularity_file)
     return profiles
 
@@ -2973,6 +2576,9 @@ def configure_rc5_genai_config(
     popularity_file: str | None = EXPERT_PROFILE_NAME,
     arch: gb.TargetArchSpec | None = None,
     dflash_arch: gb.DFlashArchSpec | None = None,
+    clean_package: bool = False,
+    kv_cache_dtype: str = "int8",
+    offload_decoder_filename: str | None = None,
 ) -> list[str]:
     """Update `genai_config.json` in place for RC5 GPU + QMoE offload compatibility and return migration notes.
 
@@ -3086,7 +2692,9 @@ def configure_rc5_genai_config(
         search_sec["max_length"] = max_context_length
 
     if include_runtime_profiles and capacity is None:
-        dec_file = model_sec.get("decoder", {}).get("filename", "model.onnx")
+        dec_file = (
+            None if offload_decoder_filename is not None else model_sec.get("decoder", {}).get("filename", "model.onnx")
+        )
         eff_arch = arch or gb.DEFAULT_TARGET_ARCH
         n_lay = eff_arch.num_hidden_layers
         eff_y = y_int3 if (x_int4 != n_lay or y_int3 != 0 or z_int2 != 0) else (1 if has_int3_layers else 0)
@@ -3105,9 +2713,14 @@ def configure_rc5_genai_config(
             hidden_size=eff_arch.hidden_size,
             inter_size=eff_arch.moe_intermediate_size,
             reserved_blocks=reserved_blocks,
+            kv_cache_dtype=kv_cache_dtype,
+            offload_decoder_filename=offload_decoder_filename,
+            clean_package=clean_package,
         )
     set_runtime_profiles_popularity_file(config.get("runtime_profiles"), popularity_file)
-    if tactic_cache_dir is not None:
+    if clean_package:
+        apply_clean_package_config(config, tactic_cache_dir=tactic_cache_dir)
+    elif tactic_cache_dir is not None:
         for section in ("decoder", "dflash2"):
             opts = model_sec.setdefault(section, {}).setdefault("session_options", {})
             opts["ep.cuda.gemm_tactic_cache_to_model"] = "0"
@@ -3395,6 +3008,7 @@ def _prepare_procedural_base_assets(
     rope_config: RopeConfig = DEFAULT_ROPE,
     capacity: ContextCapacity | None = None,
     linear_bits: int | None = None,
+    clean_package: bool = False,
 ) -> tuple[onnx.ModelProto, Path | None, gb.TargetArchSpec, gb.DFlashArchSpec]:
     """Procedurally build or link non-QMoE `.data` / `ple/` banks and construct `embedding.onnx`, `dflash2.onnx`,
     and the initial target `model.onnx` `ModelProto` directly from `hf_dir` and `dflash_dir`.
@@ -3489,14 +3103,17 @@ def _prepare_procedural_base_assets(
             finally:
                 for w in writers.values():
                     w.close()
-        for tsv_name in ("model.onnx.matmulnbits_fpa_intb.tsv", "dflash2.onnx.matmulnbits_fpa_intb.tsv"):
-            tsv = bank_src / tsv_name
-            if tsv.is_file():
-                shutil.copy2(tsv, out_pkg / tsv.name)
+        if not clean_package:
+            for tsv_name in ("model.onnx.matmulnbits_fpa_intb.tsv", "dflash2.onnx.matmulnbits_fpa_intb.tsv"):
+                tsv = bank_src / tsv_name
+                if tsv.is_file():
+                    shutil.copy2(tsv, out_pkg / tsv.name)
         for p in sorted((bank_src / "ple").iterdir()):
             if p.is_file():
                 link_file(p, out_pkg / "ple" / p.name, copy=copy)
         for tok_fn in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "generation_config.json"):
+            if clean_package and is_clean_package_removable_file(tok_fn):
+                continue
             src_tok = _resolve_tokenizer_file(hf_dir, tok_fn, fallback_dir=bank_src)
             if src_tok is not None and src_tok.is_file():
                 link_file(src_tok, out_pkg / tok_fn, copy=copy)
@@ -3623,6 +3240,8 @@ def _prepare_procedural_base_assets(
         )
 
         for tok_fn in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "generation_config.json"):
+            if clean_package and is_clean_package_removable_file(tok_fn):
+                continue
             src_tok = _resolve_tokenizer_file(hf_dir, tok_fn)
             if src_tok is not None and src_tok.is_file():
                 link_file(src_tok, out_pkg / tok_fn, copy=copy)
@@ -3754,9 +3373,15 @@ def build_rc5_package(
     capacity: ContextCapacity | None = None,
     tactic_cache_dir: Path | None = None,
     linear_bits: int | None = None,
+    clean_package: bool = False,
+    _defer_clean_finalize: bool = False,
 ) -> dict:
     """Build one self-contained Qwen3.8-Flash-Next RC5 `(x INT4 + y INT3 + z INT2)` package supporting GPU & QMoE offload."""
     t0 = time.time()
+    if clean_package and any(p is not None for p in (provider_lib, ort_lib_dir, plane_lib)):
+        raise ValueError(
+            "--clean-package excludes bundled provider binaries; omit --provider-lib, --ort-lib-dir, and --plane-lib"
+        )
     base_pkg_resolved = base_pkg.resolve() if base_pkg is not None else None
     reuse_resolved = reuse_banks_from.resolve() if reuse_banks_from is not None else None
     if rope_config != RopeConfig() and capacity is None:
@@ -3826,6 +3451,8 @@ def build_rc5_package(
             shutil.rmtree(out_pkg)
     out_pkg.mkdir(parents=True, exist_ok=True)
     for subdir in ("provider", "ple"):
+        if clean_package and subdir == "provider":
+            continue
         if base_pkg_resolved is None or (base_pkg_resolved / subdir).exists() or subdir == "provider":
             (out_pkg / subdir).mkdir(exist_ok=True)
 
@@ -3849,6 +3476,7 @@ def build_rc5_package(
             rope_config=rope_config,
             capacity=capacity,
             linear_bits=linear_bits,
+            clean_package=clean_package,
         )
         fused_routers = arch.num_hidden_layers
 
@@ -4101,6 +3729,7 @@ def build_rc5_package(
         popularity_file=EXPERT_PROFILE_NAME if resolved_profile is not None else None,
         arch=arch,
         dflash_arch=dflash_arch,
+        clean_package=clean_package,
     )
 
     if base_pkg_resolved is not None:
@@ -4135,11 +3764,21 @@ def build_rc5_package(
         skip_root.update(qmoe_data_files)
         skip_root.add(QMOE_BANK_METADATA_NAME)
 
-        copied_suffixes = (".tsv",)
-        copied_names = ("weights_pool.txt", "bank_metadata.json")
+        copied_suffixes = () if clean_package else (".tsv",)
+        copied_names = (
+            ("weights_pool.txt",)
+            if (clean_package and not _defer_clean_finalize)
+            else (
+                "weights_pool.txt",
+                "bank_metadata.json",
+            )
+        )
 
         for p in sorted(base_pkg_resolved.iterdir()):
             if p.is_file() and p.name not in skip_root and not p.name.endswith(".lock"):
+                if clean_package and is_clean_package_removable_file(p.name):
+                    if not (_defer_clean_finalize and p.name == "bank_metadata.json"):
+                        continue
                 if p.name in copied_names or p.name.endswith(copied_suffixes):
                     shutil.copy2(p, out_pkg / p.name)
                 else:
@@ -4150,45 +3789,46 @@ def build_rc5_package(
                 if p.is_file():
                     link_file(p, out_pkg / "ple" / p.name, copy=copy)
 
-    src_prov_dir = (
-        (base_pkg_resolved / "provider")
-        if (base_pkg_resolved is not None and (base_pkg_resolved / "provider").is_dir())
-        else (
-            reuse_resolved / "provider"
-            if (reuse_resolved is not None and (reuse_resolved / "provider").is_dir())
-            else None
+    if not clean_package:
+        src_prov_dir = (
+            (base_pkg_resolved / "provider")
+            if (base_pkg_resolved is not None and (base_pkg_resolved / "provider").is_dir())
+            else (
+                reuse_resolved / "provider"
+                if (reuse_resolved is not None and (reuse_resolved / "provider").is_dir())
+                else None
+            )
         )
-    )
-    if src_prov_dir is not None and src_prov_dir.is_dir():
-        for p in sorted(src_prov_dir.iterdir()):
-            if p.is_file():
-                shutil.copy2(p, out_pkg / "provider" / p.name)
-    elif ort_lib_dir is None:
-        for cand_dir in DEFAULT_ORT_LIB_DIRS:
-            if cand_dir.is_dir() and (cand_dir / "libonnxruntime_providers_cuda.so").exists():
-                ort_lib_dir = cand_dir
-                break
+        if src_prov_dir is not None and src_prov_dir.is_dir():
+            for p in sorted(src_prov_dir.iterdir()):
+                if p.is_file():
+                    shutil.copy2(p, out_pkg / "provider" / p.name)
+        elif ort_lib_dir is None:
+            for cand_dir in DEFAULT_ORT_LIB_DIRS:
+                if cand_dir.is_dir() and (cand_dir / "libonnxruntime_providers_cuda.so").exists():
+                    ort_lib_dir = cand_dir
+                    break
 
-    if ort_lib_dir is not None and ort_lib_dir.is_dir():
-        for name in (
-            "libonnxruntime.so",
-            "libonnxruntime.so.1",
-            "libonnxruntime.so.1.32.0",
-            "libonnxruntime_providers_cuda.so",
-            "libonnxruntime_providers_shared.so",
-        ):
-            p = ort_lib_dir / name
-            if p.exists():
-                shutil.copy2(p.resolve(), out_pkg / "provider" / name)
-    if provider_lib is not None and provider_lib.is_file():
-        shutil.copy2(provider_lib.resolve(), out_pkg / "provider" / provider_lib.name)
-    if plane_lib is not None and plane_lib.is_file():
-        shutil.copy2(plane_lib.resolve(), out_pkg / "provider" / "libqwen38_plane.so")
-    elif not (out_pkg / "provider" / "libqwen38_plane.so").exists():
-        for cand_plane in DEFAULT_PLANE_LIB_CANDIDATES:
-            if cand_plane.is_file():
-                shutil.copy2(cand_plane.resolve(), out_pkg / "provider" / "libqwen38_plane.so")
-                break
+        if ort_lib_dir is not None and ort_lib_dir.is_dir():
+            for name in (
+                "libonnxruntime.so",
+                "libonnxruntime.so.1",
+                "libonnxruntime.so.1.32.0",
+                "libonnxruntime_providers_cuda.so",
+                "libonnxruntime_providers_shared.so",
+            ):
+                p = ort_lib_dir / name
+                if p.exists():
+                    shutil.copy2(p.resolve(), out_pkg / "provider" / name)
+        if provider_lib is not None and provider_lib.is_file():
+            shutil.copy2(provider_lib.resolve(), out_pkg / "provider" / provider_lib.name)
+        if plane_lib is not None and plane_lib.is_file():
+            shutil.copy2(plane_lib.resolve(), out_pkg / "provider" / "libqwen38_plane.so")
+        elif not (out_pkg / "provider" / "libqwen38_plane.so").exists():
+            for cand_plane in DEFAULT_PLANE_LIB_CANDIDATES:
+                if cand_plane.is_file():
+                    shutil.copy2(cand_plane.resolve(), out_pkg / "provider" / "libqwen38_plane.so")
+                    break
 
     if resolved_profile is not None and not (out_pkg / EXPERT_PROFILE_NAME).exists():
         link_file(resolved_profile, out_pkg / EXPERT_PROFILE_NAME, copy=copy)
@@ -4219,7 +3859,7 @@ def build_rc5_package(
         link_file(chosen_dir / s_fn, out_pkg / s_fn, copy=copy)
         cand_meta = _load_qmoe_bank_metadata(chosen_dir).get(w_fn)
         pkg_qmoe_meta[w_fn] = dict(cand_meta) if isinstance(cand_meta, dict) else dict(req_meta)
-    if pkg_qmoe_meta:
+    if pkg_qmoe_meta and (not clean_package or _defer_clean_finalize):
         _save_qmoe_bank_metadata(out_pkg, pkg_qmoe_meta)
 
     target_filename = capacity.graph_filename if capacity else "model.onnx"
@@ -4324,7 +3964,10 @@ def build_rc5_package(
     if "ort_provider" in ref_manifest:
         manifest["ort_provider"] = ref_manifest["ort_provider"]
 
-    (out_pkg / "package_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    if not clean_package or _defer_clean_finalize:
+        (out_pkg / "package_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    if clean_package and not _defer_clean_finalize:
+        finalize_clean_package_dir(out_pkg, tactic_cache_dir=tactic_cache_dir)
 
     if link_root is not None and link_root.resolve() != out_pkg.parent.resolve():
         link_root.mkdir(parents=True, exist_ok=True)
@@ -4344,6 +3987,336 @@ def build_rc5_package(
         flush=True,
     )
     return manifest
+
+
+def _resolve_inside_root(root: Path, rel_path: str, label: str) -> Path:
+    candidate = (root / rel_path).resolve()
+    if candidate == root or not candidate.is_relative_to(root):
+        raise ValueError(f"{label} ({rel_path!r}) must resolve inside {root}")
+    return candidate
+
+
+def _infer_qmoe_recipe_from_model(model: onnx.ModelProto) -> tuple[int, int, int, int, int, int]:
+    x_int4 = y_int3 = z_int2 = 0
+    bs4, bs3, bs2 = 32, 64, 64
+    for n in qmoe_nodes(model):
+        bits = int(qmoe_attribute(n, "expert_weight_bits", 4))
+        bs = int(qmoe_attribute(n, "block_size", 32 if bits == 4 else 64))
+        if bits == 4:
+            x_int4 += 1
+            bs4 = bs
+        elif bits == 3:
+            y_int3 += 1
+            bs3 = bs
+        elif bits == 2:
+            z_int2 += 1
+            bs2 = bs
+        else:
+            raise ValueError(f"Unsupported QMoE expert_weight_bits={bits} in {n.name}")
+    return x_int4, y_int3, z_int2, bs4, bs3, bs2
+
+
+def export_clean_package(
+    src_pkg: Path,
+    out_pkg: Path,
+    *,
+    copy: bool = False,
+    link_root: Path | None = None,
+    tactic_cache_dir: Path | None = None,
+    prefill_chunk: int | None = None,
+    stop_token_ids: list[int] | None = None,
+    offload_mode: str | None = None,
+    offload_placement: str = "adaptive",
+    device_expert_bytes: str | None = None,
+    host_expert_bytes: str | None = None,
+) -> dict:
+    """Export a clean runtime-only model package from an existing built Qwen3.8-Flash-Next package directory.
+
+    Retains only runtime-required graphs, weight/PLE shards, shared weight/PLE manifests, `expert-profile.bin`,
+    tokenizer/chat-template assets, and a normalized `genai_config.json` with full `runtime_profiles`.
+    Excludes `provider/*`, `*.tsv`, `*.lock`, `bank_metadata.json`, `qmoe_bank_metadata.json`,
+    `package_manifest.json`, and `generation_config.json`.
+    """
+    t0 = time.time()
+    src_root = Path(src_pkg).expanduser().resolve()
+    if not src_root.is_dir():
+        raise FileNotFoundError(f"Source package directory does not exist: {src_root}")
+    if tactic_cache_dir is not None:
+        cache = tactic_cache_dir.resolve()
+        for model_path in (out_pkg, src_root):
+            root = model_path.resolve()
+            if cache == root or cache.is_relative_to(root) or root.is_relative_to(cache):
+                raise ValueError("--tactic-cache-dir must be outside and separate from all model directories")
+    out_resolved = reject_output_overlap(
+        out_pkg,
+        {
+            "--clean-from": src_root,
+            "--tactic-cache-dir": tactic_cache_dir,
+        },
+    )
+
+    src_cfg_path = src_root / "genai_config.json"
+    if not src_cfg_path.is_file():
+        raise FileNotFoundError(f"Missing genai_config.json in {src_root}")
+    src_cfg = json.loads(src_cfg_path.read_text(encoding="utf-8"))
+    src_model_sec = src_cfg.get("model", {})
+    dec_filename = src_model_sec.get("decoder", {}).get("filename", "model.onnx")
+    dec_path = _resolve_inside_root(src_root, dec_filename, "model.decoder.filename")
+    if not dec_path.is_file():
+        raise FileNotFoundError(f"Missing target decoder graph in {src_root}: {dec_filename}")
+
+    model = onnx.load(str(dec_path), load_external_data=False)
+    is_gguf = any(n.op_type in ("MoEPacked", "MatMulPacked", "GatherPacked") for n in model.graph.node)
+    int8kv_filename = "model_int8kv.onnx" if (src_root / "model_int8kv.onnx").is_file() else None
+
+    config = default_base_genai_config()
+    for top_key in ("bos_token_id", "eos_token_id", "pad_token_id", "vocab_size", "context_length"):
+        if top_key in src_model_sec:
+            config["model"][top_key] = json.loads(json.dumps(src_model_sec[top_key]))
+    if "embedding" in src_model_sec:
+        config["model"]["embedding"] = json.loads(json.dumps(src_model_sec["embedding"]))
+    else:
+        config["model"].pop("embedding", None)
+    if "dflash2" in src_model_sec:
+        config["model"]["dflash2"] = json.loads(json.dumps(src_model_sec["dflash2"]))
+    else:
+        config["model"].pop("dflash2", None)
+    if isinstance(src_model_sec.get("qwen38_graph"), dict):
+        config["model"]["qwen38_graph"] = json.loads(json.dumps(src_model_sec["qwen38_graph"]))
+    config["model"]["decoder"]["filename"] = dec_filename
+
+    src_dec_opts = src_model_sec.get("decoder", {}).get("session_options", {})
+    gdn_prec = src_dec_opts.get("ep.cuda.gated_delta_net_bf16_precision")
+    if gdn_prec:
+        config["model"]["decoder"]["session_options"]["ep.cuda.gated_delta_net_bf16_precision"] = str(gdn_prec)
+
+    if is_gguf:
+        for token_key, token_val in PROTOCOL_BOUNDARY_TOKEN_IDS.items():
+            config["model"][token_key] = token_val
+        config["model"]["decoder"]["num_attention_heads"] = 24
+        config["model"]["decoder"]["session_options"].pop("ep.cuda.qmoe_int_dequant_max_scratch_bytes", None)
+        config["model"]["decoder"]["session_options"].pop("ep.cuda.qmoe_row_tile_size", None)
+        qwen = config["model"].setdefault("qwen38_graph", {})
+        migrate_qwen38_graph_config(qwen)
+        prefill = qwen.setdefault("prefill", {})
+        if prefill.get("enabled", True):
+            prefill["chunk"] = RC5_PREFILL_CONFIG["chunk"] if prefill_chunk is None else prefill_chunk
+            prefill["warmup_lengths"] = [w for w in RC5_PREFILL_CONFIG["warmup_lengths"] if w <= int(prefill["chunk"])]
+        if stop_token_ids is not None:
+            config["model"]["eos_token_id"] = list(stop_token_ids)
+        config["engine"] = json.loads(json.dumps(DEFAULT_ENGINE_CONFIG))
+        config.setdefault("search", {})["max_length"] = DEFAULT_MAX_CONTEXT_LENGTH
+
+        kv_vi = next((vi for vi in model.graph.input if re.match(r"^past_key_values\.\d+\.key$", vi.name)), None)
+        kv_elem = kv_vi.type.tensor_type.elem_type if kv_vi is not None else TensorProto.INT8
+        kv_dtype = "fp16" if kv_elem == TensorProto.FLOAT16 else ("bf16" if kv_elem == TensorProto.BFLOAT16 else "int8")
+        src_manifest = (
+            json.loads((src_root / "package_manifest.json").read_text(encoding="utf-8"))
+            if (src_root / "package_manifest.json").is_file()
+            else {}
+        )
+        prev_vram = src_manifest.get("vram_and_blocks", {})
+        if isinstance(prev_vram, dict) and "total_weight_bytes" in prev_vram:
+            total_weight_bytes = int(prev_vram["total_weight_bytes"])
+        else:
+            stats = compute_gguf_model_weight_stats(model)
+            total_weight_bytes = int(stats["gguf_bytes"]) + int(stats["non_gguf_bytes"])
+        prefill_chunk_long = int(prefill.get("chunk", RC5_PREFILL_CONFIG["chunk"]))
+        if int8kv_filename is not None:
+            config["model"]["decoder"]["filename"] = "model.onnx"
+        config["runtime_profiles"] = default_gguf_runtime_profiles(
+            total_weight_bytes,
+            None if int8kv_filename is not None else dec_filename,
+            kv_cache_dtype=kv_dtype,
+            prefill_chunk_32k=4096,
+            prefill_chunk_long=prefill_chunk_long,
+            offload_decoder_filename=int8kv_filename,
+            clean_package=True,
+        )
+        apply_clean_package_config(config, tactic_cache_dir=tactic_cache_dir)
+    else:
+        x_int4, y_int3, z_int2, bs4, bs3, bs2 = _infer_qmoe_recipe_from_model(model)
+        kv_vi = next((vi for vi in model.graph.input if re.match(r"^past_key_values\.\d+\.key$", vi.name)), None)
+        kv_elem = kv_vi.type.tensor_type.elem_type if kv_vi is not None else TensorProto.INT8
+        kv_dtype = "fp16" if kv_elem == TensorProto.FLOAT16 else ("bf16" if kv_elem == TensorProto.BFLOAT16 else "int8")
+        props = {p.key: p.value for p in model.metadata_props}
+        pos_meta = json.loads(props.get("qwen38.position_config", "{}"))
+        cap_meta = pos_meta.get("capacity")
+        inferred_capacity: ContextCapacity | None = None
+        if isinstance(cap_meta, dict) and "context_length" in cap_meta and "cache_layout" in cap_meta:
+            inferred_capacity = ContextCapacity(int(cap_meta["context_length"]), str(cap_meta["cache_layout"]))
+
+        explicit_offload_entries: dict[str, str] | None = None
+        if offload_mode is not None:
+            has_prof = (src_root / EXPERT_PROFILE_NAME).is_file()
+            explicit_offload_entries = offload_session_options(
+                mode=offload_mode,
+                placement=offload_placement,
+                device_expert_bytes=device_expert_bytes,
+                host_expert_bytes=host_expert_bytes,
+                popularity_file=EXPERT_PROFILE_NAME if has_prof else None,
+            )
+        elif device_expert_bytes is not None or host_expert_bytes is not None:
+            explicit_offload_entries = {}
+            if device_expert_bytes is not None:
+                explicit_offload_entries["session.moe.offload.device_expert_bytes"] = str(
+                    budget_bytes(device_expert_bytes)
+                )
+            if host_expert_bytes is not None:
+                explicit_offload_entries["session.moe.offload.host_expert_bytes"] = str(budget_bytes(host_expert_bytes))
+
+        if int8kv_filename is not None and inferred_capacity is None:
+            config["model"]["decoder"]["filename"] = "model.onnx"
+        configure_rc5_genai_config(
+            config,
+            has_int3_layers=y_int3 > 0,
+            prefill_chunk=prefill_chunk,
+            stop_token_ids=stop_token_ids,
+            include_runtime_profiles=True,
+            offload_entries=explicit_offload_entries,
+            x_int4=x_int4,
+            y_int3=y_int3,
+            z_int2=z_int2,
+            bs4=bs4,
+            bs3=bs3,
+            bs2=bs2,
+            capacity=inferred_capacity,
+            tactic_cache_dir=tactic_cache_dir,
+            clean_package=True,
+            kv_cache_dtype=kv_dtype,
+            offload_decoder_filename=int8kv_filename if inferred_capacity is None else None,
+        )
+
+    onnx_rel_paths: set[str] = {config["model"]["decoder"]["filename"]}
+    if int8kv_filename is not None:
+        onnx_rel_paths.add(int8kv_filename)
+    for prof_entry in config.get("runtime_profiles", []):
+        ov_fn = prof_entry.get("overlay", {}).get("model", {}).get("decoder", {}).get("filename")
+        if ov_fn:
+            onnx_rel_paths.add(str(ov_fn))
+    for tier in (*CONTEXT_TIERS, "512k", "1m", "1m_int8kv"):
+        tier_fn = f"model_{tier}.onnx"
+        if (src_root / tier_fn).is_file():
+            onnx_rel_paths.add(tier_fn)
+    for section in ("dflash2", "embedding"):
+        sec_fn = config["model"].get(section, {}).get("filename", "")
+        if sec_fn:
+            onnx_rel_paths.add(str(sec_fn))
+
+    linked_rel_paths: set[str] = set(onnx_rel_paths)
+    copied_text_rel_paths: set[str] = set()
+
+    for onnx_rel in sorted(onnx_rel_paths):
+        onnx_src = _resolve_inside_root(src_root, onnx_rel, f"ONNX graph {onnx_rel}")
+        if not onnx_src.is_file():
+            raise FileNotFoundError(f"Missing required ONNX graph in {src_root}: {onnx_rel}")
+        m_proto = model if onnx_src == dec_path else onnx.load(str(onnx_src), load_external_data=False)
+        for init_t in m_proto.graph.initializer:
+            if init_t.data_location == TensorProto.EXTERNAL:
+                ext = {e.key: e.value for e in init_t.external_data}
+                loc = ext.get("location", "")
+                if loc:
+                    linked_rel_paths.add(loc)
+
+    emb_fn = config["model"].get("embedding", {}).get("filename", "")
+    if emb_fn and (src_root / f"{emb_fn}.data").is_file():
+        linked_rel_paths.add(f"{emb_fn}.data")
+
+    qwen_sec = config["model"].get("qwen38_graph", {})
+    weights_pool_rel = qwen_sec.get("prefill", {}).get("weights_pool", "")
+    if weights_pool_rel:
+        wp_src = _resolve_inside_root(src_root, weights_pool_rel, "weights_pool")
+        if not wp_src.is_file():
+            raise FileNotFoundError(f"Missing weights_pool file in {src_root}: {weights_pool_rel}")
+        copied_text_rel_paths.add(weights_pool_rel)
+        for ln in wp_src.read_text(encoding="utf-8").splitlines():
+            parts = ln.split()
+            if len(parts) >= 8 and parts[0] == "pool":
+                linked_rel_paths.add(parts[-1])
+
+    ple_table_rel = qwen_sec.get("ple_table", "")
+    if ple_table_rel:
+        ple_src = _resolve_inside_root(src_root, ple_table_rel, "ple_table")
+        if not ple_src.is_file():
+            raise FileNotFoundError(f"Missing ple_table file in {src_root}: {ple_table_rel}")
+        copied_text_rel_paths.add(ple_table_rel)
+        for ln in ple_src.read_text(encoding="utf-8").splitlines():
+            parts = ln.split()
+            if len(parts) >= 4 and parts[0] == "shard":
+                linked_rel_paths.add(parts[1])
+
+    referenced_popularity_files: set[str] = set()
+    base_pop = config["model"]["decoder"].get("session_options", {}).get("session.moe.offload.popularity_file")
+    if base_pop:
+        referenced_popularity_files.add(str(base_pop))
+    for prof_entry in config.get("runtime_profiles", []):
+        prof_pop = (
+            prof_entry.get("overlay", {})
+            .get("model", {})
+            .get("decoder", {})
+            .get("session_options", {})
+            .get("session.moe.offload.popularity_file")
+        )
+        if prof_pop:
+            referenced_popularity_files.add(str(prof_pop))
+    for pop_rel in sorted(referenced_popularity_files):
+        linked_rel_paths.add(pop_rel)
+    if not referenced_popularity_files and (src_root / EXPERT_PROFILE_NAME).is_file():
+        linked_rel_paths.add(EXPERT_PROFILE_NAME)
+
+    for tok_fn in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja"):
+        if (src_root / tok_fn).is_file():
+            linked_rel_paths.add(tok_fn)
+
+    linked_rel_paths -= copied_text_rel_paths
+    for rel in sorted(linked_rel_paths | copied_text_rel_paths):
+        resolved_src = _resolve_inside_root(src_root, rel, "package asset")
+        if not resolved_src.is_file():
+            raise FileNotFoundError(f"Missing required runtime asset in {src_root}: {rel}")
+
+    if out_resolved.exists() or out_resolved.is_symlink():
+        if out_resolved.is_symlink() or out_resolved.is_file():
+            out_resolved.unlink()
+        else:
+            shutil.rmtree(out_resolved)
+    out_resolved.mkdir(parents=True, exist_ok=True)
+
+    for rel in sorted(copied_text_rel_paths):
+        src_p = _resolve_inside_root(src_root, rel, "text manifest")
+        dst_p = out_resolved / rel
+        dst_p.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_p, dst_p)
+
+    for rel in sorted(linked_rel_paths):
+        src_p = _resolve_inside_root(src_root, rel, "package asset")
+        link_file(src_p, out_resolved / rel, copy=copy)
+
+    (out_resolved / "genai_config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+    finalize_clean_package_dir(out_resolved, tactic_cache_dir=tactic_cache_dir)
+
+    if link_root is not None and link_root.resolve() != out_resolved.parent.resolve():
+        link_root.mkdir(parents=True, exist_ok=True)
+        link_path = link_root / out_resolved.name
+        if link_path.is_symlink():
+            link_path.unlink()
+        if not link_path.exists():
+            link_path.symlink_to(out_resolved)
+
+    kept_files = sorted(
+        p.relative_to(out_resolved).as_posix() for p in out_resolved.rglob("*") if p.is_file() or p.is_symlink()
+    )
+    print(
+        f"Exported clean package {out_resolved.name} from {src_root.name}: "
+        f"{len(kept_files)} files, {len(config.get('runtime_profiles', []))} runtime_profiles in {time.time() - t0:.2f}s",
+        flush=True,
+    )
+    return {
+        "variant": out_resolved.name,
+        "source_package": str(src_root),
+        "clean_package": True,
+        "files": kept_files,
+        "runtime_profiles": [p["id"] for p in config.get("runtime_profiles", [])],
+    }
 
 
 def budget_bytes(text: str) -> str:
@@ -4531,6 +4504,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Quantization bit-width for non-MoE linear projections (GDN/QSA/PLE); lm_head remains 8-bit and router/shared-expert remain BF16 (default: the width of --reuse-banks-from banks, else 8). Reusing banks packed at another width rebuilds them from --hf-dir or fails",
     )
     ap.add_argument("--copy", action="store_true", help="Copy weight files instead of hard-linking")
+    ap.add_argument(
+        "--clean-package",
+        action="store_true",
+        help="Output a clean runtime-only model package (omits provider/*, *.tsv, *.lock, bank_metadata.json, qmoe_bank_metadata.json, package_manifest.json, generation_config.json; sets plane_library='' and ep.cuda.gemm_tactic_cache_to_model='0' while preserving runtime_profiles)",
+    )
+    ap.add_argument(
+        "--clean-from",
+        type=Path,
+        default=None,
+        help="Export a clean runtime-only model package directly from an existing built package folder into --out (implies --clean-package)",
+    )
     add_precision_cli_args(ap)
     return ap
 
@@ -4577,6 +4561,57 @@ def main(argv: list[str] | None = None) -> int:
     elif args.stop_token_id is not None:
         stop_ids = [args.stop_token_id]
 
+    if (args.clean_package or args.clean_from is not None) and any(
+        p is not None for p in (args.provider_lib, args.ort_lib_dir, args.plane_lib)
+    ):
+        parser.error(
+            "--clean-package / --clean-from excludes bundled provider binaries; omit --provider-lib, --ort-lib-dir, and --plane-lib"
+        )
+
+    if args.clean_from is not None:
+        if args.out is None:
+            parser.error("--out is required with --clean-from")
+        if (
+            any(
+                v is not None
+                for v in (
+                    args.base_pkg,
+                    args.reuse_banks_from,
+                    args.preset,
+                    args.presets,
+                    args.qmoe_xyz,
+                    args.x_int4,
+                    args.y_int3,
+                    args.z_int2,
+                    args.rope_config,
+                    args.max_context_length,
+                )
+            )
+            or args.cache_layout != "unified"
+            or args.context_tiers
+            or pcfg.is_non_default()
+        ):
+            parser.error(
+                "--clean-from exports an existing built package as-is; omit --base-pkg, --reuse-banks-from, --preset/--presets, QMoE partitioning, RoPE/capacity, and precision-conversion flags"
+            )
+        try:
+            export_clean_package(
+                args.clean_from,
+                args.out,
+                copy=args.copy,
+                link_root=args.link_root,
+                tactic_cache_dir=args.tactic_cache_dir,
+                prefill_chunk=prefill_chunk,
+                stop_token_ids=stop_ids,
+                offload_mode=args.offload_mode,
+                offload_placement=args.offload_placement,
+                device_expert_bytes=args.device_expert_bytes,
+                host_expert_bytes=args.host_expert_bytes,
+            )
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc))
+        return 0
+
     if args.base_pkg is None and args.reuse_banks_from is None:
         eff_hf = args.hf_dir or DEFAULT_HF_DIR
         eff_df = args.dflash_dir or DEFAULT_DFLASH_DIR
@@ -4597,6 +4632,8 @@ def main(argv: list[str] | None = None) -> int:
                 expanded.extend(RC5_CORE_PRESETS)
             elif nm in ("rc6_all", "rc6", "all_rc6"):
                 expanded.extend(RC6_CORE_PRESETS)
+            elif nm in ("rc8_all", "rc8", "all_rc8"):
+                expanded.extend(RC8_CORE_PRESETS)
             elif nm == "all":
                 expanded.extend(PRESETS.keys())
             else:
@@ -4655,11 +4692,13 @@ def main(argv: list[str] | None = None) -> int:
         job_pcfgs = []
         for _out_dir, spec in build_jobs:
             pcfg = base_pcfg
-            if not base_pcfg.is_non_default() and "precision_profile" in spec:
+            if "precision_profile" in spec and args.precision_profile == "default":
                 spec_args = argparse.Namespace(**vars(args))
                 spec_args.precision_profile = spec["precision_profile"]
-                if spec.get("consolidate_data_files"):
+                if spec.get("consolidate_data_files") and args.consolidate_data_files is None:
                     spec_args.consolidate_data_files = True
+                if spec.get("emit_1m_yarn_variant") and args.emit_1m_yarn_variant is None:
+                    spec_args.emit_1m_yarn_variant = True
                 pcfg = resolve_precision_config(spec_args)
             if capacity is not None and pcfg.to_dict() != PrecisionConfig().to_dict():
                 raise ValueError("Configurable RoPE/context exports currently support only default component precision")
@@ -4667,12 +4706,21 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as e:
         parser.error(str(e))
 
+    any_clean_job = args.clean_package or any(bool(spec.get("clean_package")) for _, spec in build_jobs)
+    if any_clean_job and any(p is not None for p in (args.provider_lib, args.ort_lib_dir, args.plane_lib)):
+        parser.error(
+            "Clean package presets exclude bundled provider binaries; omit --provider-lib, --ort-lib-dir, and --plane-lib"
+        )
+
     first_built_out: Path | None = None
+    multi_job_reuse = len(build_jobs) > 1 and args.reuse_banks_from is None
     for (out_dir, spec), pcfg in zip(build_jobs, job_pcfgs, strict=True):
         eff_reuse = args.reuse_banks_from or first_built_out
         eff_kl_mode = spec.get("kl_mode", args.kl_mode)
         if eff_kl_mode == "auto" and pcfg.gdn_precision == "fp32":
             eff_kl_mode = "auto_fp32"
+        eff_clean = bool(args.clean_package or spec.get("clean_package"))
+        defer_clean = eff_clean and (pcfg.is_non_default() or multi_job_reuse)
         build_rc5_package(
             out_pkg=out_dir,
             base_pkg=args.base_pkg,
@@ -4713,11 +4761,25 @@ def main(argv: list[str] | None = None) -> int:
             capacity=capacity,
             tactic_cache_dir=args.tactic_cache_dir,
             linear_bits=args.linear_bits,
+            clean_package=eff_clean,
+            _defer_clean_finalize=defer_clean,
         )
         if pcfg.is_non_default():
-            apply_precision_config_to_package(out_dir, pcfg, hf_dir=args.hf_dir or DEFAULT_HF_DIR)
+            apply_precision_config_to_package(
+                out_dir,
+                pcfg,
+                hf_dir=args.hf_dir or DEFAULT_HF_DIR,
+                clean_package=eff_clean,
+                tactic_cache_dir=args.tactic_cache_dir,
+                _defer_clean_finalize=multi_job_reuse,
+            )
         if first_built_out is None:
             first_built_out = out_dir
+
+    if multi_job_reuse:
+        for out_dir, spec in build_jobs:
+            if args.clean_package or spec.get("clean_package"):
+                finalize_clean_package_dir(out_dir, tactic_cache_dir=args.tactic_cache_dir)
     return 0
 
 
