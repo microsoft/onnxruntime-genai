@@ -1183,11 +1183,17 @@ void Qwen4GraphEngine::Initialize(bool is_session_recreation) {
                                                       dflash_model_->config_->model.dflash2.inputs.past_key_names);
     dflash_pads_decode_steps = Qwen4DflashPadsDecodeSteps(max_batch_, model_.config_->model.dflash2.sliding_window,
                                                           skip_sanitizer, Ort::runtime_api_version);
+    const bool dflash_pads_multi_slot_decode =
+        max_batch_ > 1 && model_.config_->model.dflash2.sliding_window > 0 && skip_sanitizer &&
+        Ort::runtime_api_version >= 32;
     dflash_ = std::make_unique<Dflash2Drafter>(
         dflash_model_, page_size,
         Dflash2Drafter::PoolBlocks(*model_.config_, page_size, static_cast<size_t>(max_batch_)),
         static_cast<size_t>(max_batch_), dflash_pads_decode_steps);
     dflash_->SetPinnedBlockTableWidth(true);
+    if (dflash_pads_multi_slot_decode) {
+      dflash_->SetPaddedDecodeSteps(true);
+    }
     ValidateQwen4DflashFeatureLayout(dflash_->AuxHiddenSize(), dflash_->AuxType(), dflash_width_);
     // The slots are drafted one after the other without draining the stream in between.
     dflash_->SetFreshStagingMirrors(max_batch_ > 1);
@@ -1215,27 +1221,36 @@ void Qwen4GraphEngine::Initialize(bool is_session_recreation) {
     const Qwen4DflashWarmupPlan warmup = PlanQwen4DflashWarmup(q.warmup, verify_rows_, num_banks_);
     if (warmup.drafter && fast_ && fast_->unified) {
       if (max_batch_ > 1) {
-        // Pre-size DFlash2 StepTensors for max_batch_ before capturing single-slot / multi-slot graphs.
+        // Pre-size DFlash2 StepTensors for max_batch_ and pre-capture padded multi-slot decode graphs (b = 1..max_batch_).
+        const int dflash_warm_runs =
+            Qwen4WarmupRuns(IsGraphCaptureEnabled(dflash_model_->config_->model.decoder.session_options));
         const size_t total_aux_rows = static_cast<size_t>(max_batch_) * static_cast<size_t>(verify_rows_);
         const int64_t aux_shape[2] = {static_cast<int64_t>(total_aux_rows), static_cast<int64_t>(dflash_width_)};
         Tensor aux_warm(model_.p_device_, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
         aux_warm.ort_tensor_ = OrtValue::CreateTensor(
             *memory_info_, d_dflash_prompt_.data(), total_aux_rows * dflash_width_ * 2,
             std::span<const int64_t>(aux_shape, 2), ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
-        std::vector<Dflash2Drafter::Feed> warm_feeds(max_batch_);
-        for (int b = 0; b < max_batch_; ++b) {
-          warm_feeds[b].request = const_cast<Request*>(SlotRequestKey(b));
-          warm_feeds[b].aux_row_begin = static_cast<size_t>(b * verify_rows_);
-          warm_feeds[b].aux_row_count = static_cast<size_t>(verify_rows_);
-          warm_feeds[b].first_position = 0;
-          warm_feeds[b].anchor_token = 1000;
-          warm_feeds[b].draft_eligible = true;
-          warm_feeds[b].wants_drafts = true;
+        for (int active_b = max_batch_; active_b >= 2; --active_b) {
+          std::vector<Dflash2Drafter::Feed> warm_feeds(active_b);
+          for (int b = 0; b < active_b; ++b) {
+            warm_feeds[b].request = const_cast<Request*>(SlotRequestKey(b));
+            warm_feeds[b].aux_row_begin = static_cast<size_t>(b * verify_rows_);
+            warm_feeds[b].aux_row_count = static_cast<size_t>(verify_rows_);
+            warm_feeds[b].first_position = 0;
+            warm_feeds[b].anchor_token = 1000;
+            warm_feeds[b].draft_eligible = true;
+            warm_feeds[b].wants_drafts = true;
+          }
+          std::vector<std::vector<int32_t>> warm_drafts;
+          for (int rep = 0; rep < dflash_warm_runs; ++rep) {
+            for (int b = 0; b < active_b; ++b) {
+              warm_feeds[b].first_position = static_cast<size_t>(rep * verify_rows_);
+            }
+            dflash_->Propose(aux_warm, warm_feeds, warm_drafts, nullptr, nullptr, plane_.dflash_select != nullptr);
+          }
+          dflash_->ReleaseAll();
+          SyncStream();
         }
-        std::vector<std::vector<int32_t>> warm_drafts;
-        dflash_->Propose(aux_warm, warm_feeds, warm_drafts, nullptr, nullptr, true);
-        dflash_->ReleaseAll();
-        SyncStream();
       }
       const size_t dflash_win_cap =
           model_.config_->model.dflash2.sliding_window > 0
@@ -3404,6 +3419,7 @@ void Qwen4GraphEngine::Reset() {
     slot_deferred_aux_rows_[s] = 0;
     slot_deferred_aux_pos_[s] = 0;
     slot_decode_started_[s] = false;
+    slot_muted_[s] = false;
     slot_draft_shared_[s] = false;
     slot_target_group_[s] = 0;
     slot_inflight_dirs_[s] = nullptr;
@@ -3500,6 +3516,7 @@ void Qwen4GraphEngine::ResetSlot(size_t slot_idx) {
   slot_deferred_aux_rows_[s] = 0;
   slot_deferred_aux_pos_[s] = 0;
   slot_decode_started_[s] = false;
+  slot_muted_[s] = true;
   slot_draft_shared_[s] = false;
   slot_target_group_[s] = 0;
   slot_inflight_dirs_[s] = nullptr;
@@ -3730,6 +3747,7 @@ void Qwen4GraphEngine::MutedPrefill(bool muted) {
 
 void Qwen4GraphEngine::MutedPrefillSlot(int slot, bool muted) {
   if (!fold_) return;
+  slot_muted_[slot] = false;
   const int64_t value = muted ? 1 : 0;
   WriteCtlSlot(slot, 3, {&value, 1});
 }
@@ -3739,6 +3757,7 @@ void Qwen4GraphEngine::MuteSlot(int slot) {
   const int64_t state[4] = {0, 0, 0, 1};
   WriteCtlSlot(slot, 0, std::span<const int64_t>(state, 4));
   ResetSlotIndexLengths(slot);
+  slot_muted_[slot] = true;
 }
 
 // A muted slot holds no tokens, so the lengths of its indexer buffers are zero in both banks. The replay kernels keep at least
@@ -3782,6 +3801,22 @@ void Qwen4GraphEngine::PrefillChunkSlot(size_t slot_idx, std::span<const int32_t
   // Like PrefillChunk, reject an id outside the vocabulary before any device copy or change of the slot's state.
   ValidateQwen4PromptTokens(tokens, vocab_);
   FastAppendSlot(static_cast<int>(slot_idx), tokens);
+}
+
+void Qwen4GraphEngine::PrefillChunksContiguous(size_t first_slot,
+                                               std::span<const std::span<const int32_t>> chunks) {
+  if (chunks.empty()) return;
+  if (chunks.size() == 1 || max_batch_ == 1 || !fast_ || !fast_->unified) {
+    for (size_t i = 0; i < chunks.size(); ++i) {
+      PrefillChunkSlot(first_slot + i, chunks[i]);
+    }
+    return;
+  }
+  if (first_slot >= static_cast<size_t>(max_batch_) ||
+      chunks.size() > static_cast<size_t>(max_batch_) - first_slot) {
+    throw std::out_of_range("qwen4_graph: slot index out of range");
+  }
+  FastAppendSlotsBatched(static_cast<int>(first_slot), chunks);
 }
 
 int32_t Qwen4GraphEngine::PendingTokenSlot(size_t slot_idx) const {
@@ -4703,6 +4738,7 @@ void Qwen4GraphEngine::BeginDecodeSlot(size_t slot_idx, bool want_more) {
     }
   }
   const int64_t state[4] = {slot_pending_[s], static_cast<int64_t>(slot_ledgers_[s].Length()), 0, 0};
+  slot_muted_[s] = false;
   WriteCtlSlot(s, 0, std::span<const int64_t>(state, 4));
   if (dflash_ && !token_samplers_[s]) {
     const auto last_chunk = slot_dflash_prompt_[s].TakeSavedChunk();
@@ -4762,13 +4798,42 @@ void Qwen4GraphEngine::EnqueueBatchDecode(std::span<const size_t> active_slots) 
       EnqueueSampledStep(static_cast<int>(s));
     }
   }
+  if (force_reject_) {
+    SyncStream();
+    constexpr int kDraftCtlSlots[7] = {2, 8, 9, 10, 11, 12, 13};
+    for (const size_t slot_idx : active_slots) {
+      const int s = static_cast<int>(slot_idx);
+      for (int d = 0; d < verify_rows_ - 1 && d < 7; ++d) {
+        const int w = kDraftCtlSlots[d];
+        const int64_t forced = (ReadCtlSlot(s, w) + 1) % vocab_;
+        WriteCtlSlot(s, w, {&forced, 1});
+      }
+    }
+  }
   for (int first = 0; first < max_batch_;) {
     if (!active[first]) {
       ++first;
       continue;
     }
     int end = first + 1;
-    while (end < max_batch_ && active[end]) ++end;
+    while (end < max_batch_) {
+      if (active[end]) {
+        ++end;
+        continue;
+      }
+      int probe = end;
+      while (probe < max_batch_ && !active[probe] && slot_muted_[probe]) {
+        ++probe;
+      }
+      if (probe < max_batch_ && active[probe]) {
+        end = probe + 1;
+      } else {
+        break;
+      }
+    }
+    for (int s = first; s < end; ++s) {
+      if (!active[s]) ResetSlotIndexLengths(s);
+    }
     const int batch = end - first;
     struct BatchFoldPrep {
       Qwen4PlaneFinishFoldAsyncFn finish;
@@ -4791,14 +4856,20 @@ void Qwen4GraphEngine::EnqueueBatchDecode(std::span<const size_t> active_slots) 
       PrepBatch(batch, first);
     }
     Direction& d = BatchDirection(first, batch, bank_phase_);
-    RunTarget(d, nullptr, Qwen4FirstSlots(static_cast<size_t>(batch)) << first);
+    Qwen4SlotMask mask = 0;
+    for (int s = first; s < end; ++s) {
+      if (active[s]) mask |= Qwen4SlotBit(static_cast<size_t>(s));
+    }
+    RunTarget(d, nullptr, mask);
     if (async_prep.job) {
       plane_.Check(plane_.finish_fold_async(std::exchange(async_prep.job, nullptr)), "finish the staged fold rows");
     }
     last_hidden_ptr_ = d.hidden;
     for (int s = first; s < end; ++s) {
-      slot_inflight_dirs_[s] = &d;
-      slot_target_group_[s] = static_cast<size_t>(first);
+      if (active[s]) {
+        slot_inflight_dirs_[s] = &d;
+        slot_target_group_[s] = static_cast<size_t>(first);
+      }
     }
     first = end;
   }
@@ -4835,11 +4906,20 @@ void Qwen4GraphEngine::AdvanceBatchDecode(std::span<const size_t> active_slots,
   next_active_slots.reserve(active_slots.size());
   next_active_indices.reserve(active_slots.size());
 
+  std::array<const void*, kMaxBatch> replay_descs{};
+  std::array<int, kMaxBatch> replay_kepts{};
+  int replay_slot_count = 0;
   for (size_t i = 0; i < active_slots.size(); ++i) {
     const int s = static_cast<int>(active_slots[i]);
     const size_t step = records[i].TokenCount();
     if (compact_state_updates_ && step < static_cast<size_t>(verify_rows_)) {
-      ReplayStateUpdatesSlot(prev_bank, s, step);
+      if (plane_.replay_state_updates_batched) {
+        replay_descs[replay_slot_count] = slot_replay_descs_dev_[prev_bank % 2][s].data();
+        replay_kepts[replay_slot_count] = static_cast<int>(step);
+        ++replay_slot_count;
+      } else {
+        ReplayStateUpdatesSlot(prev_bank, s, step);
+      }
     }
     slot_ledgers_[s].Advance(step);
     slot_ledgers_[s].CheckDeviceLength(records[i].new_length);
@@ -4853,6 +4933,18 @@ void Qwen4GraphEngine::AdvanceBatchDecode(std::span<const size_t> active_slots,
       next_active_indices.push_back(i);
     } else {
       MuteSlot(s);
+    }
+  }
+  if (replay_slot_count > 0) {
+    if (replay_slot_count == 1) {
+      plane_.Check(plane_.replay_state_updates(stream_, replay_descs[0], replay_fast_count_, replay_generic_count_,
+                                               replay_fast_blocks_, replay_kepts[0]),
+                   "replay compact state updates");
+    } else {
+      plane_.Check(plane_.replay_state_updates_batched(stream_, replay_descs.data(), replay_kepts.data(),
+                                                       replay_slot_count, replay_fast_count_, replay_generic_count_,
+                                                       replay_fast_blocks_),
+                   "replay batched compact state updates");
     }
   }
   bank_phase_ = (bank_phase_ + 1) % num_banks_;
