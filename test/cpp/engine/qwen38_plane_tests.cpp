@@ -1940,6 +1940,7 @@ TEST_F(Qwen38LegacyPlaneLibraryTest, LoadsWithoutTheOptionalExportsAndReportsNoC
   EXPECT_EQ(plane_->capabilities, 0ull);
   EXPECT_TRUE(plane_->embed_gather == nullptr);
   EXPECT_TRUE(plane_->embed_rows != nullptr);
+  EXPECT_FALSE(plane_->SupportsMultiGpu());
   EXPECT_EQ(std::filesystem::path{plane_->library_path}, library_path_);
 }
 
@@ -2550,8 +2551,77 @@ TEST(Qwen38PlaneTest, LoadsBuiltInGenaiCudaLibraryWhenPathIsEmpty) {
   EXPECT_NE(plane->release_ple_workspace, nullptr);
   EXPECT_NE(plane->dflash_select, nullptr);
   EXPECT_NE(plane->replay_state_updates, nullptr);
+  EXPECT_TRUE(plane->SupportsMultiGpu());
+  EXPECT_NE(plane->enable_peer_access, nullptr);
   EXPECT_EQ(plane->capabilities, QWEN38_PLANE_ALL_CAPABILITIES);
 #endif
+}
+
+TEST(Qwen38PlaneTest, MultiGpuDeviceQueryScopedDeviceAndPeerEventRoundTrip) {
+  const std::filesystem::path plane_lib = GetBuiltPlaneLibraryPath();
+  if (!std::filesystem::exists(plane_lib)) {
+    GTEST_SKIP() << plane_lib.string() << " not present";
+  }
+  Qwen38Plane plane{plane_lib};
+  ASSERT_TRUE(plane.SupportsMultiGpu());
+
+  int dev_count = 0;
+  if (plane.get_device_count(&dev_count) != 0 || dev_count <= 0) {
+    GTEST_SKIP() << "No CUDA devices available";
+  }
+  ASSERT_EQ(plane.set_device(0), 0);
+  int cur_dev = -1;
+  ASSERT_EQ(plane.get_device(&cur_dev), 0);
+  EXPECT_EQ(cur_dev, 0);
+
+  size_t free_b = 0, total_b = 0;
+  int sms = 0, khz = 0, maj = 0, minr = 0;
+  char name_buf[128]{};
+  ASSERT_EQ(plane.get_device_info(0, &free_b, &total_b, &sms, &khz, &maj, &minr, name_buf, sizeof(name_buf)), 0);
+  EXPECT_GT(total_b, 0u);
+  EXPECT_GT(sms, 0);
+  EXPECT_GE(maj, 1);
+  EXPECT_NE(std::strlen(name_buf), 0u);
+
+  if (dev_count >= 2) {
+    {
+      ScopedPlaneDevice guard{plane, 1};
+      int inside_dev = -1;
+      ASSERT_EQ(plane.get_device(&inside_dev), 0);
+      EXPECT_EQ(inside_dev, 1);
+    }
+    int restored_dev = -1;
+    ASSERT_EQ(plane.get_device(&restored_dev), 0);
+    EXPECT_EQ(restored_dev, 0);
+
+    void *s0 = nullptr, *s1 = nullptr, *ev = nullptr;
+    ASSERT_EQ(plane.stream_create(&s0), 0);
+    ASSERT_EQ(plane.event_create(&ev), 0);
+    {
+      ScopedPlaneDevice guard{plane, 1};
+      ASSERT_EQ(plane.stream_create(&s1), 0);
+    }
+    const std::vector<int64_t> src_host = {11, 22, 33, 44, 55, 66, 77, 88};
+    const size_t bytes = src_host.size() * sizeof(int64_t);
+    PlaneBuffer buf0{plane, bytes, s0, 0};
+    PlaneBuffer buf1{plane, bytes, s1, 1};
+    plane.Check(plane.memcpy_h2d(buf0.data(), src_host.data(), bytes, s0), "h2d gpu0");
+    plane.Check(plane.memcpy_peer(buf1.data(), 1, buf0.data(), 0, bytes, s0), "peer 0->1");
+    plane.Check(plane.event_record(ev, s0), "record ev on gpu0");
+
+    std::vector<int64_t> dst_host(src_host.size(), 0);
+    {
+      ScopedPlaneDevice guard{plane, 1};
+      plane.Check(plane.stream_wait_event(s1, ev), "wait ev on gpu1");
+      plane.Check(plane.memcpy_d2h(dst_host.data(), buf1.data(), bytes, s1), "d2h gpu1");
+      plane.Check(plane.stream_sync(s1), "sync gpu1");
+      plane.stream_destroy(s1);
+    }
+    plane.Check(plane.stream_sync(s0), "sync gpu0");
+    plane.event_destroy(ev);
+    plane.stream_destroy(s0);
+    EXPECT_EQ(dst_host, src_host);
+  }
 }
 
 TEST(Qwen38PlaneTest, PlaneKernelsHandleEmptyAndNonMultipleOf32Dimensions) {

@@ -3457,6 +3457,277 @@ TEST(Qwen38MoeOffloadTest, AConstrainedOffloadPrefersTheMultiDraftGraphOnlyWhere
   EXPECT_EQ(select(constrained, package), "model.onnx");
 }
 
+TEST(Qwen38DualGpuSplitTest, ResolvesPipelineDevicesAndPlansDynamicVramPartition) {
+  Qwen38GpuDeviceSpec rtx5060ti{};
+  rtx5060ti.device_id = 0;
+  rtx5060ti.free_vram_bytes = 15ULL << 30;
+  rtx5060ti.total_vram_bytes = 16ULL << 30;
+  rtx5060ti.sm_count = 36;
+  rtx5060ti.clock_khz = 2572000;
+  rtx5060ti.compute_major = 12;
+  rtx5060ti.compute_minor = 0;
+  rtx5060ti.name = "NVIDIA GeForce RTX 5060 Ti";
+
+  Qwen38GpuDeviceSpec rtx3060{};
+  rtx3060.device_id = 1;
+  rtx3060.free_vram_bytes = 11ULL << 30;
+  rtx3060.total_vram_bytes = 12ULL << 30;
+  rtx3060.sm_count = 28;
+  rtx3060.clock_khz = 1777000;
+  rtx3060.compute_major = 8;
+  rtx3060.compute_minor = 6;
+  rtx3060.name = "NVIDIA GeForce RTX 3060";
+
+  const std::vector<Qwen38GpuDeviceSpec> gpus{rtx5060ti, rtx3060};
+
+  // "auto" places Stage 0 (lower layers) on the smaller/secondary GPU (id 1) and Stage 1 (upper + head + dflash) on
+  // the larger/faster GPU (id 0).
+  const auto auto_pair = ResolveQwen38PipelineDevices("auto", gpus);
+  ASSERT_TRUE(auto_pair.has_value());
+  EXPECT_EQ(auto_pair->first, 1);
+  EXPECT_EQ(auto_pair->second, 0);
+
+  // Explicit ordering is preserved.
+  const auto explicit_pair = ResolveQwen38PipelineDevices("1,0", gpus);
+  ASSERT_TRUE(explicit_pair.has_value());
+  EXPECT_EQ(explicit_pair->first, 1);
+  EXPECT_EQ(explicit_pair->second, 0);
+
+  const auto reversed_pair = ResolveQwen38PipelineDevices("0,1", gpus);
+  ASSERT_TRUE(reversed_pair.has_value());
+  EXPECT_EQ(reversed_pair->first, 0);
+  EXPECT_EQ(reversed_pair->second, 1);
+
+  EXPECT_FALSE(ResolveQwen38PipelineDevices("", gpus).has_value());
+  EXPECT_FALSE(ResolveQwen38PipelineDevices("off", gpus).has_value());
+  EXPECT_FALSE(ResolveQwen38PipelineDevices("none", gpus).has_value());
+  EXPECT_FALSE(ResolveQwen38PipelineDevices("single", gpus).has_value());
+  EXPECT_FALSE(ResolveQwen38PipelineDevices("auto", {rtx5060ti}).has_value());
+  EXPECT_THROW(ResolveQwen38PipelineDevices("0,0", gpus), std::invalid_argument);
+  EXPECT_THROW(ResolveQwen38PipelineDevices("-1,0", gpus), std::invalid_argument);
+  EXPECT_THROW(ResolveQwen38PipelineDevices("0,1,2", gpus), std::invalid_argument);
+  EXPECT_THROW(ResolveQwen38PipelineDevices("0,abc", gpus), std::invalid_argument);
+  EXPECT_THROW(ResolveQwen38PipelineDevices("0,2", gpus), std::runtime_error);
+
+  EXPECT_EQ(ParseQwen38SplitLayerOverride(""), 0);
+  EXPECT_EQ(ParseQwen38SplitLayerOverride("0"), 0);
+  EXPECT_EQ(ParseQwen38SplitLayerOverride(" AUTO "), 0);
+  EXPECT_EQ(ParseQwen38SplitLayerOverride("24"), 24);
+  EXPECT_THROW(ParseQwen38SplitLayerOverride("-2"), std::invalid_argument);
+  EXPECT_THROW(ParseQwen38SplitLayerOverride("12x"), std::invalid_argument);
+
+  // Dynamic VRAM split assigns fewer layers to the 12 GB Stage 0 GPU and more layers (plus head + dflash2) to the
+  // 16 GB Stage 1 GPU, while giving both GPUs positive expert cache budgets.
+  Qwen38ModelLayerFootprint fp;
+  fp.num_layers = 48;
+  fp.hidden_size = 2560;
+  fp.num_branches = 4;
+  fp.dense_weight_bytes.assign(48, 34ULL << 20);
+  fp.moe_expert_bytes.assign(48, 780ULL << 20);
+  fp.moe_base_bytes.assign(48, 2ULL << 20);
+  fp.moe_num_experts.assign(48, 256);
+  fp.kv_state_bytes.assign(48, 12ULL << 20);
+  fp.post_layer_dense_bytes = 640ULL << 20;
+
+  const auto plan = PlanQwen38DualGpuSplit(rtx3060, rtx5060ti, fp, /*has_dflash=*/true, /*prefill_chunk=*/4096);
+  EXPECT_EQ(plan.stage0_device_id, 1);
+  EXPECT_EQ(plan.stage1_device_id, 0);
+  EXPECT_GE(plan.split_layer, 14);
+  EXPECT_LE(plan.split_layer, 26);
+  EXPECT_GT(plan.stage0_device_expert_bytes, 4ULL << 30);
+  EXPECT_GT(plan.stage1_device_expert_bytes, 6ULL << 30);
+
+  // Also test STRP 8-byte popularity profile ranking (magic "STRP" = 0x50525453, version 1).
+  const auto dir = MakeScratchDir("dual_gpu_strp");
+  {
+    const uint32_t hdr[6] = {0x50525453u, 1u, 48u, 256u, 0u, 96u};
+    std::string strp_bytes(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+    for (uint32_t i = 0; i < 96; ++i) {
+      const uint16_t rec[4] = {static_cast<uint16_t>(i % 48), static_cast<uint16_t>(i / 48), 0u, 0x3F80u};
+      strp_bytes.append(reinterpret_cast<const char*>(rec), sizeof(rec));
+    }
+    WriteFile(dir / "expert-profile.bin", strp_bytes);
+  }
+  const auto strp_plan = PlanQwen38DualGpuSplit(rtx3060, rtx5060ti, fp, /*has_dflash=*/true, /*prefill_chunk=*/4096,
+                                                dir / "expert-profile.bin");
+  EXPECT_GE(strp_plan.split_layer, 14);
+  EXPECT_LE(strp_plan.split_layer, 28);
+  EXPECT_GT(strp_plan.estimated_held_mass, 0.0);
+  EXPECT_THROW(PlanQwen38DualGpuSplit(rtx3060, rtx5060ti, fp, true, 4096, {}, /*explicit_split_layer=*/48),
+               std::out_of_range);
+  RemoveScratchDir(dir);
+}
+
+TEST(Qwen38DualGpuSplitTest, SplitsSyntheticMultiLayerQwen38OnnxModelAndWritesManifest) {
+  auto make_typed_vi = [](const std::string& name, int32_t elem_type, const std::vector<int64_t>& dims) {
+    std::string shape_proto;
+    for (int64_t d : dims) {
+      std::string dim_proto = d >= 0 ? ProtoVarintField(1, static_cast<uint64_t>(d)) : ProtoBytes(2, "sym");
+      shape_proto += ProtoBytes(1, dim_proto);
+    }
+    const std::string tensor_type = ProtoVarintField(1, static_cast<uint64_t>(elem_type)) + ProtoBytes(2, shape_proto);
+    return ProtoBytes(1, name) + ProtoBytes(2, ProtoBytes(1, tensor_type));
+  };
+  auto make_node = [](const std::string& name, const std::string& op_type, const std::vector<std::string>& ins,
+                      const std::vector<std::string>& outs, const std::string& domain = "") {
+    std::string n;
+    for (const auto& s : ins) n += ProtoBytes(1, s);
+    for (const auto& s : outs) n += ProtoBytes(2, s);
+    n += ProtoBytes(3, name) + ProtoBytes(4, op_type);
+    if (!domain.empty()) n += ProtoBytes(7, domain);
+    return n;
+  };
+  auto make_ext_init = [](const std::string& name, int32_t elem_type, const std::vector<int64_t>& dims,
+                          uint64_t ext_len) {
+    std::string t;
+    for (int64_t d : dims) t += ProtoVarintField(1, static_cast<uint64_t>(d));
+    t += ProtoVarintField(2, static_cast<uint64_t>(elem_type));
+    t += ProtoBytes(8, name);
+    t += ProtoBytes(13, ProtoBytes(1, "location") + ProtoBytes(2, "model.onnx.data"));
+    t += ProtoBytes(13, ProtoBytes(1, "length") + ProtoBytes(2, std::to_string(ext_len)));
+    t += ProtoVarintField(14, 1);
+    return t;
+  };
+
+  // Build a 4-layer unified Qwen3.8 graph with capture.seqlens_k, past_position_ids -> present_position_ids,
+  // ple_embeddings.1, HyperConnectionLowRankMix, QMoE, dflash_aux taps at layers 1 and 3, KV/GDN caches, and lm_head.
+  std::string graph;
+  graph += ProtoBytes(2, "synthetic_qwen38");
+  graph += ProtoBytes(1, make_node("seqlens_add", "Add", {"committed_length", "sequence_length_minus_one"},
+                                   {"capture.seqlens_k"}));
+  graph += ProtoBytes(1, make_node("pos_id_copy", "Identity", {"past_position_ids"}, {"present_position_ids"}));
+
+  std::string cur_stream = "inputs_embeds";
+  for (int l = 0; l < 4; ++l) {
+    const std::string ls = std::to_string(l);
+    const std::string w_dense = "model.layers." + ls + ".attn.q_proj.weight";
+    const std::string w_fc1 = "model.layers." + ls + ".mlp.experts.fc1.weight";
+    const std::string w_fc2 = "model.layers." + ls + ".mlp.experts.fc2.weight";
+    graph += ProtoBytes(5, make_ext_init(w_dense, 16, {2560, 2560}, 16ULL << 20));
+    graph += ProtoBytes(5, make_ext_init(w_fc1, 2, {256, 4096}, 256ULL << 20));
+    graph += ProtoBytes(5, make_ext_init(w_fc2, 2, {256, 4096}, 256ULL << 20));
+
+    const std::string hc_out0 = "layers." + ls + ".hc_main";
+    const std::string hc_out1 = "layers." + ls + ".hc_gates";
+    const std::string hc_out2 = "layers." + ls + ".hc_post";
+    std::vector<std::string> hc_ins = {cur_stream, w_dense, "capture.seqlens_k"};
+    if (l == 0) hc_ins.push_back("ple_embeddings.1");
+    graph += ProtoBytes(1, make_node("model.layers." + ls + "/hc", "HyperConnectionLowRankMix", hc_ins,
+                                     {hc_out0, hc_out1, hc_out2}, "com.microsoft"));
+
+    const std::string moe_out = "layers." + ls + ".moe_out";
+    graph += ProtoBytes(1, make_node("model.layers." + ls + "/moe", "QMoE",
+                                     {hc_out0, hc_out1, w_fc1, "", w_fc2}, {moe_out}, "com.microsoft"));
+    graph += ProtoBytes(1, make_node("model.layers." + ls + "/kv", "Identity",
+                                     {"past_key_values." + ls + ".key"}, {"present." + ls + ".key"}));
+    graph += ProtoBytes(1, make_node("model.layers." + ls + "/su", "Identity",
+                                     {"past_key_values." + ls + ".conv_state"},
+                                     {"state_update." + ls + ".conv_value"}));
+    cur_stream = hc_out2;
+  }
+
+  graph += ProtoBytes(1, make_node("dflash_aux/layer_1/ReduceMean", "ReduceMean", {"layers.1.hc_post"},
+                                   {"dflash_aux.1"}));
+  graph += ProtoBytes(1, make_node("dflash_aux/layer_3/ReduceMean", "ReduceMean", {"layers.3.hc_post"},
+                                   {"dflash_aux.3"}));
+  graph += ProtoBytes(5, make_ext_init("lm_head.weight", 16, {248320, 2560}, 512ULL << 20));
+  graph += ProtoBytes(1, make_node("dflash_concat", "Concat", {"dflash_aux.1", "dflash_aux.3"}, {"aux_hidden_states"}));
+  graph += ProtoBytes(1, make_node("lm_head_node", "MatMul", {cur_stream, "lm_head.weight"}, {"logits"}));
+  graph += ProtoBytes(1, make_node("fold_commit", "SpeculativePrefixCommit",
+                                   {"logits", "fold.ctl", "fold.ctx_commit", "fold.ctx_a", "fold.ptrs"},
+                                   {"next_tokens", "fold.ctl_out", "fold.ctx_commit_out"}, "com.microsoft"));
+
+  // Inputs and outputs
+  graph += ProtoBytes(11, make_typed_vi("inputs_embeds", 16, {-1, -1, 2560}));
+  graph += ProtoBytes(11, make_typed_vi("ple_embeddings.1", 16, {-1, -1, 512}));
+  graph += ProtoBytes(11, make_typed_vi("committed_length", 6, {1}));
+  graph += ProtoBytes(11, make_typed_vi("sequence_length_minus_one", 6, {1}));
+  graph += ProtoBytes(11, make_typed_vi("past_position_ids", 7, {-1, 33032}));
+  graph += ProtoBytes(11, make_typed_vi("fold.ctl", 7, {16}));
+  graph += ProtoBytes(11, make_typed_vi("fold.ctx_commit", 7, {2}));
+  graph += ProtoBytes(11, make_typed_vi("fold.ctx_a", 7, {16}));
+  graph += ProtoBytes(11, make_typed_vi("fold.ptrs", 7, {2}));
+  for (int l = 0; l < 4; ++l) {
+    const std::string ls = std::to_string(l);
+    graph += ProtoBytes(11, make_typed_vi("past_key_values." + ls + ".key", 16, {-1, 2, 33032, 256}));
+    graph += ProtoBytes(11, make_typed_vi("past_key_values." + ls + ".conv_state", 16, {-1, 6144, 4}));
+    graph += ProtoBytes(12, make_typed_vi("present." + ls + ".key", 16, {-1, 2, 33032, 256}));
+    graph += ProtoBytes(12, make_typed_vi("state_update." + ls + ".conv_value", 16, {-1, 7, 6144}));
+  }
+  graph += ProtoBytes(12, make_typed_vi("present_position_ids", 7, {-1, 33032}));
+  graph += ProtoBytes(12, make_typed_vi("aux_hidden_states", 16, {-1, -1, 5120}));
+  graph += ProtoBytes(12, make_typed_vi("logits", 16, {-1, -1, 248320}));
+  graph += ProtoBytes(12, make_typed_vi("next_tokens", 7, {-1, -1}));
+  graph += ProtoBytes(12, make_typed_vi("fold.ctl_out", 7, {16}));
+  graph += ProtoBytes(12, make_typed_vi("fold.ctx_commit_out", 7, {2}));
+
+  // Declare explicit value_info on dflash_aux.1 to verify ValueInfoProto-guided bridge sizing.
+  graph += ProtoBytes(13, make_typed_vi("dflash_aux.1", 16, {-1, -1, 2560}));
+
+  const std::string opset = ProtoBytes(1, "") + ProtoVarintField(2, 21);
+  const std::string ms_opset = ProtoBytes(1, "com.microsoft") + ProtoVarintField(2, 1);
+  const std::string model_str =
+      ProtoVarintField(1, 9) + ProtoBytes(8, opset) + ProtoBytes(8, ms_opset) + ProtoBytes(7, graph);
+  const std::span<const std::byte> model_span{reinterpret_cast<const std::byte*>(model_str.data()), model_str.size()};
+
+  const auto fp = InspectQwen38OnnxLayerFootprint(model_span, 33032, 1, 2);
+  ASSERT_EQ(fp.num_layers, 4);
+  for (int l = 0; l < 4; ++l) {
+    EXPECT_EQ(fp.dense_weight_bytes[l], 16ULL << 20);
+    EXPECT_EQ(fp.moe_expert_bytes[l], 512ULL << 20);
+    EXPECT_EQ(fp.moe_num_experts[l], 256);
+    EXPECT_GT(fp.kv_state_bytes[l], 32ULL << 20);
+  }
+  EXPECT_EQ(fp.post_layer_dense_bytes, 512ULL << 20);
+
+  const auto split = SplitQwen38OnnxModel(model_span, /*split_layer=*/2, 2560, 4);
+  EXPECT_EQ(split.num_layers, 4);
+  EXPECT_EQ(split.split_layer, 2);
+  EXPECT_EQ(split.bridge_tensors.size(), 2u);  // dflash_aux.1 (2560) and layers.1.hc_post (10240)
+  EXPECT_EQ(split.bridge_tensors[0].name, "dflash_aux.1");
+  EXPECT_EQ(split.bridge_tensors[0].last_dim, 2560);
+  EXPECT_EQ(split.bridge_tensors[1].name, "layers.1.hc_post");
+  EXPECT_EQ(split.bridge_tensors[1].last_dim, 10240);
+
+  // Stage 0 owns layers 0..1 initializers and PLE/embed inputs; Stage 1 owns layers 2..3 + lm_head + fold + past_position_ids.
+  EXPECT_EQ(split.stage0_initializers.count("model.layers.0.mlp.experts.fc1.weight"), 1u);
+  EXPECT_EQ(split.stage0_initializers.count("model.layers.2.mlp.experts.fc1.weight"), 0u);
+  EXPECT_EQ(split.stage1_initializers.count("model.layers.2.mlp.experts.fc1.weight"), 1u);
+  EXPECT_EQ(split.stage1_initializers.count("lm_head.weight"), 1u);
+
+  const auto dir = MakeScratchDir("split_manifest_out");
+  Qwen38DualGpuSplitPlan dummy_plan{};
+  dummy_plan.stage0_device_id = 1;
+  dummy_plan.stage1_device_id = 0;
+  dummy_plan.split_layer = 2;
+  dummy_plan.num_layers = 4;
+  dummy_plan.stage0_device_expert_bytes = 512ULL << 20;
+  dummy_plan.stage1_device_expert_bytes = 768ULL << 20;
+  WriteQwen38SplitModelsToDirectory(split, dummy_plan, dir, "model.onnx");
+  EXPECT_TRUE(std::filesystem::is_regular_file(dir / "model_stage0.onnx"));
+  EXPECT_TRUE(std::filesystem::is_regular_file(dir / "model_stage1.onnx"));
+  EXPECT_TRUE(std::filesystem::is_regular_file(dir / "split_manifest.json"));
+
+  const auto s0_outs = ReadQwen38OnnxOutputNames(dir / "model_stage0.onnx");
+  const auto s1_outs = ReadQwen38OnnxOutputNames(dir / "model_stage1.onnx");
+  ASSERT_TRUE(s0_outs.has_value());
+  ASSERT_TRUE(s1_outs.has_value());
+  EXPECT_NE(std::find(s0_outs->begin(), s0_outs->end(), "layers.1.hc_post"), s0_outs->end());
+  EXPECT_NE(std::find(s0_outs->begin(), s0_outs->end(), "dflash_aux.1"), s0_outs->end());
+  EXPECT_EQ(std::find(s0_outs->begin(), s0_outs->end(), "logits"), s0_outs->end());
+  EXPECT_NE(std::find(s1_outs->begin(), s1_outs->end(), "logits"), s1_outs->end());
+  EXPECT_NE(std::find(s1_outs->begin(), s1_outs->end(), "present_position_ids"), s1_outs->end());
+
+  // Malformed / out-of-range inputs are rejected cleanly.
+  EXPECT_THROW(SplitQwen38OnnxModel(model_span, 0, 2560, 4), std::invalid_argument);
+  EXPECT_THROW(SplitQwen38OnnxModel(model_span, 4, 2560, 4), std::out_of_range);
+  const std::string bad_varint = ProtoVarint((7u << 3) | 2) + std::string(10, '\x82');
+  EXPECT_THROW(InspectQwen38OnnxLayerFootprint(
+                   {reinterpret_cast<const std::byte*>(bad_varint.data()), bad_varint.size()}, 33032),
+               std::runtime_error);
+  RemoveScratchDir(dir);
+}
+
 TEST(Qwen38QsaConstantsTest, RequiresBothCosAndSinForTargetAndHead) {
   const auto dir = MakeScratchDir("qsa_complete");
   WriteFile(dir / "qsa_consts.bin", std::string(4096, '\0'));

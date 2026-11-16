@@ -33,6 +33,7 @@
 #include "qwen38_decode_device.h"
 #include "qwen38_dflash_prompt.h"
 #include "qwen38_graph_plane.h"
+#include "qwen38_graph_split.h"
 #include "qwen38_ort_env.h"
 #include "span.h"
 
@@ -746,6 +747,7 @@ struct Qwen38GraphEngine final : Qwen38DecodeDevice {
   };
 
   void BuildTarget();
+  void BuildStage0Target();
   void BuildHead();
   void BuildHeadState();
   void BuildHeadR2();
@@ -952,8 +954,56 @@ struct Qwen38GraphEngine final : Qwen38DecodeDevice {
     size_t dense_length{};
     std::unique_ptr<OrtValue> logits;  // logits row of the last chunk
     std::unique_ptr<OrtRunOptions> run_options;
+    // Two-GPU unified prefill stage-0 buffers & bridge
+    OrtSession* stage0_dense{};
+    SessionInfo stage0_dense_info;
+    std::vector<std::string> stage0_inputs, stage0_outputs;
+    PlaneBuffer stage0_tokens, stage0_arange64, stage0_ones, stage0_idx, stage0_ples, stage0_embeds, stage0_scratch;
+    PlaneBuffer stage0_bridge_out, stage1_bridge_in;
+    std::vector<size_t> prefill_bridge_offsets;
+    size_t prefill_bridge_total_bytes{};
   };
   std::unique_ptr<FastPrefillState> fast_;
+
+  // Optional Stage 0 (first-part GPU) state when model_.dual_gpu_ is enabled.
+  struct Stage0TargetState {
+    int device_id{-1};
+    void* stream{};
+    OrtMemoryInfo* memory_info{};
+    void* ev_inputs_ready{};
+    void* ev_stage0_done{};
+    std::map<std::string, std::unique_ptr<DevTensor>> store;
+    std::map<std::string, std::unique_ptr<DevTensor>> shared;
+    std::map<std::string, std::unique_ptr<DevTensor>> state_update_tensors;
+    std::map<std::string, size_t> store_slot_bytes;
+    std::map<std::string, size_t> shared_slot_bytes;
+    std::map<std::string, size_t> bank_slot_bytes;
+    std::map<std::string, size_t> su_slot_bytes;
+    std::map<std::string, std::vector<int64_t>> store_slot_shape;
+    std::map<std::string, std::vector<int64_t>> shared_slot_shape;
+    std::map<std::string, std::vector<int64_t>> bank_slot_shape;
+    std::map<std::string, std::vector<int64_t>> su_slot_shape;
+    PlaneBuffer slot_replay_descs_dev[2][kMaxBatch];
+    std::vector<int32_t*> slot_index_lengths[kMaxBatch];
+    int replay_fast_count{0};
+    int replay_generic_count{0};
+    int replay_fast_blocks{0};
+    Bank banks[kMaxBanks + 1];
+    RowInputs inputs[kMaxVerifyRows];
+    Direction dirs[kMaxVerifyRows][kMaxBanks];
+    PlaneBuffer row_dyn_arena[kMaxVerifyRows];
+    PlaneBuffer bridge_out_arena[kMaxVerifyRows];
+    PlaneBuffer bridge_in_arena[kMaxVerifyRows];  // allocated on Stage 1 GPU
+    size_t row_dyn_bytes[kMaxVerifyRows]{};
+    size_t bridge_bytes[kMaxVerifyRows]{};
+    std::vector<std::unique_ptr<DevTensor>> output_tensors;
+    std::deque<PlaneBuffer> owned;
+  };
+  std::unique_ptr<Stage0TargetState> stage0_;
+  PlaneBuffer stage1_row_dyn_arena_[kMaxVerifyRows];
+  int stage1_device_id_{0};
+  int active_target_rows_{0};
+  int active_target_phase_{0};
   std::shared_ptr<Dflash2Model> dflash_model_;
   std::unique_ptr<Dflash2Drafter> dflash_;
   PlaneBuffer d_dflash_prompt_;
@@ -1007,14 +1057,27 @@ struct Qwen38GraphModel : Model {
   // they were given, then the plane library.
   NativeDeviceMemoryBudget memory_budget_;
   std::unique_ptr<Qwen38Plane> plane_;
+  bool dual_gpu_{false};
+  int stage0_device_id_{-1};
+  int stage1_device_id_{0};
+  void* stage0_stream_{};
+  std::unique_ptr<OrtMemoryInfo> stage0_memory_info_;
+  std::unique_ptr<OrtSessionOptions> stage0_session_options_;
+  Qwen38DualGpuSplitPlan split_plan_{};
+  std::vector<Qwen38BridgeTensorSpec> bridge_specs_;
+  std::vector<std::byte> stage0_model_bytes_, stage1_model_bytes_;
+  std::filesystem::path stage0_model_file_, stage1_model_file_;
   std::unique_ptr<Qwen38WeightPool> pool_;
   std::unique_ptr<Qwen38FileMapping> embed_mapping_;
   bool embed_is_int8_{false};
   std::vector<std::unique_ptr<OrtValue>> embed_values_;
+  std::vector<std::unique_ptr<OrtValue>> stage0_embed_values_;
   std::unique_ptr<OrtSessionOptions> embedding_session_options_;
   std::unique_ptr<OrtSession> session_embedding_;
   std::unique_ptr<OrtRunOptions> embedding_run_options_;
   std::unique_ptr<Qwen38QsaConstants> qsa_constants_;
+  std::unique_ptr<OrtSession> session_target_stage0_;
+  SessionInfo stage0_session_info_;
   std::unique_ptr<OrtSession> session_target_;
   std::unique_ptr<OrtSessionOptions> head_session_options_;
   std::unique_ptr<OrtSession> session_head_s1_, session_head_s2_;

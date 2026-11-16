@@ -103,6 +103,12 @@ struct Qwen38Plane {
   void PrepBatched(void* stream, const void* params, int rows, int batch, const void* ctx_in, void* ctx_out, void* input_ids,
                    void* position_ids, void* committed, void* past_pos, void* ple_out, void* state) const;
 
+  // Returns true when all optional multi-GPU device query, peer copy, and event synchronization exports are present.
+  bool SupportsMultiGpu() const noexcept {
+    return set_device && get_device && get_device_count && get_device_info && memcpy_peer && event_create &&
+           event_destroy && event_record && stream_wait_event;
+  }
+
 #define QWEN38_PLANE_DECLARE(ret, name, args) ret(*name) args{};
   QWEN38_PLANE_FUNCTIONS(QWEN38_PLANE_DECLARE)
 #undef QWEN38_PLANE_DECLARE
@@ -119,6 +125,15 @@ struct Qwen38Plane {
   void (*release_ple_workspace)(void){};
   Qwen38PlaneDflashSelectFn dflash_select{};
   Qwen38PlaneReplayStateUpdatesFn replay_state_updates{};
+  Qwen38PlaneGetDeviceFn get_device{};
+  Qwen38PlaneGetDeviceCountFn get_device_count{};
+  Qwen38PlaneGetDeviceInfoFn get_device_info{};
+  Qwen38PlaneEnablePeerAccessFn enable_peer_access{};
+  Qwen38PlaneMemcpyPeerFn memcpy_peer{};
+  Qwen38PlaneEventCreateFn event_create{};
+  Qwen38PlaneEventDestroyFn event_destroy{};
+  Qwen38PlaneEventRecordFn event_record{};
+  Qwen38PlaneStreamWaitEventFn stream_wait_event{};
 
   // The QWEN38_PLANE_CAP_* bits the library reports; 0 for a library that predates qwen38_plane_capabilities.
   unsigned long long capabilities{};
@@ -146,10 +161,33 @@ std::string DescribeQwen38PlaneCapabilities(unsigned long long mask);
 Qwen38StateReplayDesc MakeQwen38ConvReplayDescriptor(const Qwen38Plane& plane, const Qwen38ReplayRequest& request,
                                                      const void* source, void* destination, const void* value);
 
+// RAII guard that selects `target_device` on construction (when non-negative and different from the thread's active
+// CUDA device) and restores the previous CUDA device on scope exit, including stack unwinding on exceptions.
+struct ScopedPlaneDevice {
+  Qwen38Plane* plane{};
+  int prev_device{-1};
+  bool switched{false};
+
+  ScopedPlaneDevice(Qwen38Plane& p, int target_device, const char* what = "cudaSetDevice") : plane{&p} {
+    if (target_device >= 0 && p.get_device && p.set_device &&
+        p.get_device(&prev_device) == 0 && prev_device != target_device) {
+      p.Check(p.set_device(target_device), what);
+      switched = true;
+    }
+  }
+  ~ScopedPlaneDevice() noexcept {
+    if (switched && plane && plane->set_device) {
+      (void)plane->set_device(prev_device);
+    }
+  }
+  ScopedPlaneDevice(const ScopedPlaneDevice&) = delete;
+  ScopedPlaneDevice& operator=(const ScopedPlaneDevice&) = delete;
+};
+
 // Zero-initialised device allocation owned by RAII.
 struct PlaneBuffer {
   PlaneBuffer() = default;
-  PlaneBuffer(Qwen38Plane& plane, size_t bytes, void* stream);
+  PlaneBuffer(Qwen38Plane& plane, size_t bytes, void* stream, int device = -1);
   ~PlaneBuffer();
   PlaneBuffer(PlaneBuffer&& other) noexcept;
   PlaneBuffer& operator=(PlaneBuffer&& other) noexcept;
@@ -158,11 +196,13 @@ struct PlaneBuffer {
 
   uint8_t* data() const { return ptr_; }
   size_t size() const { return bytes_; }
+  int device() const noexcept { return device_; }
 
  private:
   Qwen38Plane* plane_{};
   uint8_t* ptr_{};
   size_t bytes_{};
+  int device_{-1};
 };
 
 // Pinned host allocation owned by RAII (the result ring and staging words).

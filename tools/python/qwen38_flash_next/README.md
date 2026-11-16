@@ -508,3 +508,24 @@ python tools/python/qwen38_flash_next/build_package_gguf.py \
   --precision-profile fp32_fp16kv \
   --pkg-suffix _q8_engram_fp32_fp16kv
 ```
+
+## 6. Two-GPU Pipeline Execution (`pipeline_devices`)
+
+Unified `qwen38_flash_graph` packages (`RC5`/`RC6` `QMoE` and `GGUF` `MoEPacked`) can also be partitioned dynamically across two CUDA GPUs (including mixed compute capabilities such as `sm_86` + `sm_120`, when built with matching `CMAKE_CUDA_ARCHITECTURES`) by setting `model.qwen38_graph.pipeline_devices` in a config overlay or `ORT_QWEN38_PIPELINE_DEVICES`:
+
+```json
+{
+  "model": {
+    "qwen38_graph": {
+      "pipeline_devices": "auto",
+      "split_layer": 0,
+      "split_model_dir": ""
+    }
+  }
+}
+```
+
+- `"pipeline_devices": "auto"` (or explicit `"1,0"`) places Stage 0 (`layers 0 .. split_layer - 1`) on the first-listed / smaller-VRAM GPU and Stage 1 (`layers split_layer .. 47` + `lm_head` + `SpeculativePrefixCommit` + `dflash2`) on the second-listed / larger-VRAM GPU, expanding total resident GPU MoE expert capacity across both devices while keeping CUDA Graphs enabled on both GPUs.
+- `"split_layer": 0` selects the optimal cut dynamically from live GPU VRAM and `expert-profile.bin`; `"split_model_dir"` optionally writes `model_stage0.onnx`, `model_stage1.onnx`, and `split_manifest.json` to disk for inspection (when empty, partitioned `ModelProto` buffers are loaded directly from memory).
+- See [`docs/Qwen38PipelineDevices.md`](../../../docs/Qwen38PipelineDevices.md) for the full architecture, wire-format ONNX splitting contract, synchronization protocol, and multi-GPU memory planning formulas.
+

@@ -226,6 +226,18 @@ Qwen38Plane::Qwen38Plane(const std::filesystem::path& path) {
     dflash_select = reinterpret_cast<decltype(dflash_select)>(GetProcAddress(mod, "qwen38_plane_dflash_select"));
     replay_state_updates =
         reinterpret_cast<decltype(replay_state_updates)>(GetProcAddress(mod, "qwen38_plane_replay_state_updates"));
+    get_device = reinterpret_cast<decltype(get_device)>(GetProcAddress(mod, "qwen38_plane_get_device"));
+    get_device_count =
+        reinterpret_cast<decltype(get_device_count)>(GetProcAddress(mod, "qwen38_plane_get_device_count"));
+    get_device_info = reinterpret_cast<decltype(get_device_info)>(GetProcAddress(mod, "qwen38_plane_get_device_info"));
+    enable_peer_access =
+        reinterpret_cast<decltype(enable_peer_access)>(GetProcAddress(mod, "qwen38_plane_enable_peer_access"));
+    memcpy_peer = reinterpret_cast<decltype(memcpy_peer)>(GetProcAddress(mod, "qwen38_plane_memcpy_peer"));
+    event_create = reinterpret_cast<decltype(event_create)>(GetProcAddress(mod, "qwen38_plane_event_create"));
+    event_destroy = reinterpret_cast<decltype(event_destroy)>(GetProcAddress(mod, "qwen38_plane_event_destroy"));
+    event_record = reinterpret_cast<decltype(event_record)>(GetProcAddress(mod, "qwen38_plane_event_record"));
+    stream_wait_event =
+        reinterpret_cast<decltype(stream_wait_event)>(GetProcAddress(mod, "qwen38_plane_stream_wait_event"));
     // A library that predates the capabilities export has none: it still loads, for the packages that need none.
     const auto capabilities_export =
         reinterpret_cast<Qwen38PlaneCapabilitiesFn>(GetProcAddress(mod, "qwen38_plane_capabilities"));
@@ -342,6 +354,16 @@ Qwen38Plane::Qwen38Plane(const std::filesystem::path& path) {
     dflash_select = reinterpret_cast<decltype(dflash_select)>(dlsym(handle_, "qwen38_plane_dflash_select"));
     replay_state_updates =
         reinterpret_cast<decltype(replay_state_updates)>(dlsym(handle_, "qwen38_plane_replay_state_updates"));
+    get_device = reinterpret_cast<decltype(get_device)>(dlsym(handle_, "qwen38_plane_get_device"));
+    get_device_count = reinterpret_cast<decltype(get_device_count)>(dlsym(handle_, "qwen38_plane_get_device_count"));
+    get_device_info = reinterpret_cast<decltype(get_device_info)>(dlsym(handle_, "qwen38_plane_get_device_info"));
+    enable_peer_access =
+        reinterpret_cast<decltype(enable_peer_access)>(dlsym(handle_, "qwen38_plane_enable_peer_access"));
+    memcpy_peer = reinterpret_cast<decltype(memcpy_peer)>(dlsym(handle_, "qwen38_plane_memcpy_peer"));
+    event_create = reinterpret_cast<decltype(event_create)>(dlsym(handle_, "qwen38_plane_event_create"));
+    event_destroy = reinterpret_cast<decltype(event_destroy)>(dlsym(handle_, "qwen38_plane_event_destroy"));
+    event_record = reinterpret_cast<decltype(event_record)>(dlsym(handle_, "qwen38_plane_event_record"));
+    stream_wait_event = reinterpret_cast<decltype(stream_wait_event)>(dlsym(handle_, "qwen38_plane_stream_wait_event"));
     // A library that predates the capabilities export has none: it still loads, for the packages that need none.
     const auto capabilities_export =
         reinterpret_cast<Qwen38PlaneCapabilitiesFn>(dlsym(handle_, "qwen38_plane_capabilities"));
@@ -519,7 +541,9 @@ Qwen38EmbeddingFormat SelectQwen38EmbeddingFormat(const Qwen38Plane& plane, cons
   return Qwen38EmbeddingFormat::kInt8;
 }
 
-PlaneBuffer::PlaneBuffer(Qwen38Plane& plane, size_t bytes, void* stream) : plane_{&plane}, bytes_{bytes} {
+PlaneBuffer::PlaneBuffer(Qwen38Plane& plane, size_t bytes, void* stream, int device)
+    : plane_{&plane}, bytes_{bytes}, device_{device} {
+  ScopedPlaneDevice dev_guard{plane, device, "cudaSetDevice(PlaneBuffer)"};
   void* p = nullptr;
   plane.Check(plane.device_alloc(&p, std::max<size_t>(bytes, 16)), "cudaMalloc");
   ptr_ = static_cast<uint8_t*>(p);
@@ -533,22 +557,42 @@ PlaneBuffer::PlaneBuffer(Qwen38Plane& plane, size_t bytes, void* stream) : plane
 }
 
 PlaneBuffer::~PlaneBuffer() {
-  if (ptr_ && plane_) plane_->device_free(ptr_);
+  if (ptr_ && plane_) {
+    int prev_dev = -1;
+    const bool switch_dev =
+        (device_ >= 0 && plane_->get_device && plane_->set_device &&
+         plane_->get_device(&prev_dev) == 0 && prev_dev != device_);
+    if (switch_dev) (void)plane_->set_device(device_);
+    plane_->device_free(ptr_);
+    if (switch_dev) (void)plane_->set_device(prev_dev);
+  }
 }
 
-PlaneBuffer::PlaneBuffer(PlaneBuffer&& other) noexcept : plane_{other.plane_}, ptr_{other.ptr_}, bytes_{other.bytes_} {
+PlaneBuffer::PlaneBuffer(PlaneBuffer&& other) noexcept
+    : plane_{other.plane_}, ptr_{other.ptr_}, bytes_{other.bytes_}, device_{other.device_} {
   other.ptr_ = nullptr;
   other.bytes_ = 0;
+  other.device_ = -1;
 }
 
 PlaneBuffer& PlaneBuffer::operator=(PlaneBuffer&& other) noexcept {
   if (this != &other) {
-    if (ptr_ && plane_) plane_->device_free(ptr_);
+    if (ptr_ && plane_) {
+      int prev_dev = -1;
+      const bool switch_dev =
+          (device_ >= 0 && plane_->get_device && plane_->set_device &&
+           plane_->get_device(&prev_dev) == 0 && prev_dev != device_);
+      if (switch_dev) (void)plane_->set_device(device_);
+      plane_->device_free(ptr_);
+      if (switch_dev) (void)plane_->set_device(prev_dev);
+    }
     plane_ = other.plane_;
     ptr_ = other.ptr_;
     bytes_ = other.bytes_;
+    device_ = other.device_;
     other.ptr_ = nullptr;
     other.bytes_ = 0;
+    other.device_ = -1;
   }
   return *this;
 }

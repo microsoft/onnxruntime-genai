@@ -43,3 +43,12 @@ EXPORTS
    qwen38_plane_release_ple_workspace
    qwen38_plane_dflash_select
    qwen38_plane_replay_state_updates
+   qwen38_plane_get_device
+   qwen38_plane_get_device_count
+   qwen38_plane_get_device_info
+   qwen38_plane_enable_peer_access
+   qwen38_plane_memcpy_peer
+   qwen38_plane_event_create
+   qwen38_plane_event_destroy
+   qwen38_plane_event_record
+   qwen38_plane_stream_wait_event

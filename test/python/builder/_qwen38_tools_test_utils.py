@@ -88,6 +88,9 @@ def load_tools(*names, stubs=None):
 QWEN38_GRAPH_KEYS = {
     "plane_library": None,
     "ple_table": None,
+    "pipeline_devices": None,
+    "split_layer": None,
+    "split_model_dir": None,
     "kv_capacity": None,
     "max_batch_size": None,
     "warmup": None,

@@ -12,6 +12,8 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <unordered_map>
+#include <unordered_set>
 #include "models/io/adapters.h"
 #include "models/io/extra_outputs.h"
 
@@ -230,7 +232,9 @@ struct Model : std::enable_shared_from_this<Model>, LeakChecked<Model>, External
   std::shared_ptr<ThreadPool> GetOrCreatePreprocessingThreadPool() const;
   void CreateSessionOptions();
   void AddSharedInitializers();
-  void AddGgufInitializers(OrtSessionOptions& session_options);
+  void AddGgufInitializers(OrtSessionOptions& session_options,
+                           const std::unordered_set<std::string>* filter_onnx_names = nullptr);
+  std::unordered_map<std::string, uint64_t> GetGgufInitializerByteSizes() const;
 
   std::map<std::string, std::unique_ptr<OrtSessionOptions>> pipeline_session_options_;
 };

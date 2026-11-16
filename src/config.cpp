@@ -2736,6 +2736,15 @@ struct Qwen38Graph_Element : JSON::Element {
       v_.plane_library = JSON::Get<std::string_view>(value);
     } else if (name == "ple_table") {
       v_.ple_table = JSON::Get<std::string_view>(value);
+    } else if (name == "pipeline_devices") {
+      v_.pipeline_devices = JSON::Get<std::string_view>(value);
+    } else if (name == "split_layer") {
+      v_.split_layer = SafeDoubleToInt(JSON::Get<double>(value), name);
+      if (v_.split_layer < 0) {
+        throw std::out_of_range("split_layer must be non-negative, got " + std::to_string(v_.split_layer));
+      }
+    } else if (name == "split_model_dir") {
+      v_.split_model_dir = JSON::Get<std::string_view>(value);
     } else if (name == "kv_capacity") {
       v_.kv_capacity = SafeDoubleToInt(JSON::Get<double>(value), name);
     } else if (name == "max_batch_size") {

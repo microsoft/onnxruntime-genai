@@ -805,6 +805,11 @@ struct Config {
       std::string plane_library;  // optional libqwen38_plane.so in the model folder; empty or missing uses onnxruntime-genai-cuda
       std::string ple_table;      // description of the host-registered FP8 PLE shards
 
+      // Optional two-GPU pipeline execution: "d0,d1" (e.g. "1,0" runs stage 0 on GPU 1 and stage 1 on GPU 0) or "auto".
+      std::string pipeline_devices;
+      int split_layer{0};           // 0 selects dynamic VRAM-proportional / profile-guided split; 1..L-1 forces a cut
+      std::string split_model_dir;  // optional directory to write partitioned stage0/stage1 .onnx files before load
+
       int kv_capacity{33028};
 
       bool warmup{true};  // Capture graphs at model creation and before use on a new Engine thread

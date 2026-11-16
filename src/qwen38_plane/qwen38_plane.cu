@@ -2382,6 +2382,8 @@ QWEN38_PLANE_EXPORT int qwen38_plane_device_free(void* p) {
 QWEN38_PLANE_EXPORT int qwen38_plane_host_alloc(void** p, size_t bytes) { return (int)cudaHostAlloc(p, bytes, cudaHostAllocPortable); }
 QWEN38_PLANE_EXPORT int qwen38_plane_host_free(void* p) { return (int)cudaFreeHost(p); }
 QWEN38_PLANE_EXPORT int qwen38_plane_host_register(void* p, size_t bytes, unsigned flags) {
+  // Include cudaHostRegisterPortable whenever mapping host memory so UVA pointers are visible to all CUDA contexts/GPUs.
+  if ((flags & cudaHostRegisterMapped) != 0) flags |= cudaHostRegisterPortable;
   cudaError_t err = cudaHostRegister(p, bytes, flags);
   if (err != cudaSuccess && (flags & 8u) != 0) {
     cudaGetLastError();
@@ -2432,6 +2434,120 @@ QWEN38_PLANE_EXPORT int qwen38_plane_stream_sync(void* s) {
   if (err != cudaSuccess) return (int)err;
   return parked;
 }
+QWEN38_PLANE_EXPORT int qwen38_plane_get_device(int* device) {
+  if (!device) return (int)cudaErrorInvalidValue;
+  return (int)cudaGetDevice(device);
+}
+QWEN38_PLANE_EXPORT int qwen38_plane_get_device_count(int* count) {
+  if (!count) return (int)cudaErrorInvalidValue;
+  return (int)cudaGetDeviceCount(count);
+}
+QWEN38_PLANE_EXPORT int qwen38_plane_get_device_info(int device, size_t* free_bytes, size_t* total_bytes, int* sm_count,
+                                                     int* clock_khz, int* compute_major, int* compute_minor,
+                                                     char* name_buf, size_t name_cap) {
+  int prev_dev = -1;
+  const bool have_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+  cudaError_t err = cudaSetDevice(device);
+  if (err != cudaSuccess) {
+    cudaGetLastError();
+    return (int)err;
+  }
+  size_t fb = 0, tb = 0;
+  err = cudaMemGetInfo(&fb, &tb);
+  if (err != cudaSuccess) {
+    cudaGetLastError();
+    if (have_prev && prev_dev != device) (void)cudaSetDevice(prev_dev);
+    return (int)err;
+  }
+  if (free_bytes) *free_bytes = fb;
+  if (total_bytes) *total_bytes = tb;
+  int sms = 0, khz = 0, maj = 0, minr = 0;
+  (void)cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device);
+  if (cudaDeviceGetAttribute(&khz, cudaDevAttrClockRate, device) != cudaSuccess || khz <= 0) {
+    cudaGetLastError();
+    khz = 1800000;
+  }
+  (void)cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, device);
+  (void)cudaDeviceGetAttribute(&minr, cudaDevAttrComputeCapabilityMinor, device);
+  if (sm_count) *sm_count = sms;
+  if (clock_khz) *clock_khz = khz;
+  if (compute_major) *compute_major = maj;
+  if (compute_minor) *compute_minor = minr;
+  if (name_buf && name_cap > 0) {
+    name_buf[0] = '\0';
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, device) == cudaSuccess) {
+      strncpy(name_buf, prop.name, name_cap - 1);
+      name_buf[name_cap - 1] = '\0';
+    } else {
+      cudaGetLastError();
+    }
+  }
+  if (have_prev && prev_dev != device) (void)cudaSetDevice(prev_dev);
+  return 0;
+}
+QWEN38_PLANE_EXPORT int qwen38_plane_enable_peer_access(int device, int peer_device) {
+  if (device < 0 || peer_device < 0 || device == peer_device) return 0;
+  int can_access = 0;
+  if (cudaDeviceCanAccessPeer(&can_access, device, peer_device) != cudaSuccess || can_access == 0) {
+    cudaGetLastError();
+    return 0;
+  }
+  int prev_dev = -1;
+  const bool have_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+  cudaError_t err = cudaSetDevice(device);
+  if (err != cudaSuccess) {
+    cudaGetLastError();
+    return (int)err;
+  }
+  err = cudaDeviceEnablePeerAccess(peer_device, 0);
+  if (err == cudaErrorPeerAccessAlreadyEnabled) {
+    cudaGetLastError();
+    err = cudaSuccess;
+  } else if (err != cudaSuccess) {
+    cudaGetLastError();
+  }
+  if (have_prev && prev_dev != device) (void)cudaSetDevice(prev_dev);
+  return err == cudaSuccess ? 1 : 0;
+}
+QWEN38_PLANE_EXPORT int qwen38_plane_memcpy_peer(void* dst, int dst_device, const void* src, int src_device,
+                                                 size_t bytes, void* s) {
+  if (bytes == 0) return 0;
+  return (int)cudaMemcpyPeerAsync(dst, dst_device, src, src_device, bytes, (cudaStream_t)s);
+}
+QWEN38_PLANE_EXPORT int qwen38_plane_event_create(void** ev) {
+  if (!ev) return (int)cudaErrorInvalidValue;
+  return (int)cudaEventCreateWithFlags((cudaEvent_t*)ev, cudaEventDisableTiming);
+}
+QWEN38_PLANE_EXPORT int qwen38_plane_event_destroy(void* ev) {
+  if (!ev) return 0;
+  return (int)cudaEventDestroy((cudaEvent_t)ev);
+}
+QWEN38_PLANE_EXPORT int qwen38_plane_event_record(void* ev, void* s) {
+  return (int)cudaEventRecord((cudaEvent_t)ev, (cudaStream_t)s);
+}
+QWEN38_PLANE_EXPORT int qwen38_plane_stream_wait_event(void* s, void* ev) {
+  return (int)cudaStreamWaitEvent((cudaStream_t)s, (cudaEvent_t)ev, 0);
+}
+
+static_assert(std::is_same<decltype(&qwen38_plane_get_device), Qwen38PlaneGetDeviceFn>::value,
+              "qwen38_plane_get_device must match Qwen38PlaneGetDeviceFn");
+static_assert(std::is_same<decltype(&qwen38_plane_get_device_count), Qwen38PlaneGetDeviceCountFn>::value,
+              "qwen38_plane_get_device_count must match Qwen38PlaneGetDeviceCountFn");
+static_assert(std::is_same<decltype(&qwen38_plane_get_device_info), Qwen38PlaneGetDeviceInfoFn>::value,
+              "qwen38_plane_get_device_info must match Qwen38PlaneGetDeviceInfoFn");
+static_assert(std::is_same<decltype(&qwen38_plane_enable_peer_access), Qwen38PlaneEnablePeerAccessFn>::value,
+              "qwen38_plane_enable_peer_access must match Qwen38PlaneEnablePeerAccessFn");
+static_assert(std::is_same<decltype(&qwen38_plane_memcpy_peer), Qwen38PlaneMemcpyPeerFn>::value,
+              "qwen38_plane_memcpy_peer must match Qwen38PlaneMemcpyPeerFn");
+static_assert(std::is_same<decltype(&qwen38_plane_event_create), Qwen38PlaneEventCreateFn>::value,
+              "qwen38_plane_event_create must match Qwen38PlaneEventCreateFn");
+static_assert(std::is_same<decltype(&qwen38_plane_event_destroy), Qwen38PlaneEventDestroyFn>::value,
+              "qwen38_plane_event_destroy must match Qwen38PlaneEventDestroyFn");
+static_assert(std::is_same<decltype(&qwen38_plane_event_record), Qwen38PlaneEventRecordFn>::value,
+              "qwen38_plane_event_record must match Qwen38PlaneEventRecordFn");
+static_assert(std::is_same<decltype(&qwen38_plane_stream_wait_event), Qwen38PlaneStreamWaitEventFn>::value,
+              "qwen38_plane_stream_wait_event must match Qwen38PlaneStreamWaitEventFn");
 
 #ifdef QWEN38_PLANE_TEST_HOOKS
 QWEN38_PLANE_EXPORT int qwen38_plane_test_inject_staged_fault(int site, int skip, int error) {

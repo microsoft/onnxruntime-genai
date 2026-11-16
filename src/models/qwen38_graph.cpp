@@ -9,6 +9,7 @@
 #include "logging.h"
 #include "qwen38_graph.h"
 #include "qwen38_replay_geometry.h"
+#include "session_options.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -883,12 +884,17 @@ void Qwen38GraphEngine::Initialize(bool is_session_recreation) {
   // capacity before any cache buffer is allocated.
   ValidateQwen38CacheShapes(CacheInputsOf(model_.session_info_, "past_key_values.", true), capacity_, "target",
                             static_cast<size_t>(max_batch_));
+  if (model_.dual_gpu_) {
+    ValidateQwen38CacheShapes(CacheInputsOf(model_.stage0_session_info_, "past_key_values.", false), capacity_,
+                              "target stage0", static_cast<size_t>(max_batch_));
+  }
   if (fold_) {
     ValidateQwen38CacheShapes(CacheInputsOf(model_.session_info_, "head.past_key_values.", false), capacity_,
                               "fold head");
   }
+  stage1_device_id_ = model_.p_device_->GetDeviceId(nullptr);
   stream_ = model_.p_device_->GetCudaStream();
-  plane_.Check(plane_.set_device(model_.p_device_->GetDeviceId(nullptr)), "cudaSetDevice");
+  plane_.Check(plane_.set_device(stage1_device_id_), "cudaSetDevice");
   memory_info_ = model_.p_device_->GetMemoryInfo();
 
   result_ring_ = PlaneHostBuffer(plane_, static_cast<size_t>(max_batch_) * kRing * 8 * sizeof(int64_t));
@@ -1131,6 +1137,18 @@ Qwen38GraphEngine::~Qwen38GraphEngine() {
 
 void Qwen38GraphEngine::ReleaseBindings() {
   // IO bindings and OrtValues reference the buffers: release them first
+  if (stage0_) {
+    for (auto& row : stage0_->dirs)
+      for (auto& d : row) d.binding.reset();
+    if (stage0_->ev_inputs_ready && plane_.event_destroy) {
+      plane_.event_destroy(stage0_->ev_inputs_ready);
+      stage0_->ev_inputs_ready = nullptr;
+    }
+    if (stage0_->ev_stage0_done && plane_.event_destroy) {
+      plane_.event_destroy(stage0_->ev_stage0_done);
+      stage0_->ev_stage0_done = nullptr;
+    }
+  }
   for (auto& row : dirs_)
     for (auto& d : row) d.binding.reset();
   for (auto& first : batch_dirs_)
@@ -1143,6 +1161,10 @@ void Qwen38GraphEngine::ReleaseBindings() {
 
 void Qwen38GraphEngine::Drain() noexcept {
   try {
+    if (stage0_ && stage0_->stream) {
+      ScopedPlaneDevice dev_guard{plane_, stage0_->device_id, "cudaSetDevice(stage0 drain)"};
+      plane_.stream_sync(stage0_->stream);
+    }
     SyncStream();
   } catch (...) {
   }
@@ -1217,10 +1239,21 @@ void Qwen38GraphEngine::BuildTarget() {
       }
     }
   }
+  if (ple_layer_ < 0 && model_.dual_gpu_) {
+    for (const auto& s0_name : model_.session_target_stage0_->GetInputNames()) {
+      if (StartsWith(s0_name, "ple_embeddings.")) {
+        if (ple_layer_ >= 0) throw std::runtime_error("qwen38_graph: exactly one ple_embeddings input is supported");
+        ple_layer_ = std::stoi(s0_name.substr(15));
+        ple_width_ = static_cast<int>(model_.stage0_session_info_.GetInputShape(s0_name).back());
+      }
+    }
+  }
   if (ple_layer_ < 0) throw std::runtime_error("qwen38_graph: target has no ple_embeddings input");
+  const bool any_has_inputs_embeds =
+      info.HasInput("inputs_embeds") || (model_.dual_gpu_ && model_.stage0_session_info_.HasInput("inputs_embeds"));
   // PrepRow fills inputs_embeds from the token ids (the plane's embedding gather over the device-mapped embedding table); a
   // target that takes them cannot run without either, and must never run on zero embeddings.
-  if (info.HasInput("inputs_embeds")) {
+  if (any_has_inputs_embeds) {
     if (!plane_.embed_gather && (model_.embed_is_int8_ || !plane_.embed_rows))
       throw std::runtime_error(
           "qwen38_graph: the target takes inputs_embeds but the plane library lacks the qwen38_plane_embed_gather "
@@ -1519,6 +1552,9 @@ void Qwen38GraphEngine::BuildTarget() {
   // Per-row-count inputs
   const int min_rows = fold_ ? verify_rows_ : 1;
   const int max_rows = fold_ ? verify_rows_ : 2;
+  if (model_.dual_gpu_) {
+    BuildStage0Target();
+  }
   for (int rows = min_rows; rows <= max_rows; ++rows) {
     RowInputs& in = inputs_[rows - 1];
     auto set64 = [&](DevTensor* t, const std::vector<int64_t>& v) {
@@ -1529,10 +1565,105 @@ void Qwen38GraphEngine::BuildTarget() {
     };
     std::vector<int64_t> ones(rows, 1), arange(rows);
     for (int r = 0; r < rows; ++r) arange[r] = r;
-    in.input_ids = NewDeviceTensor(in.tensors, "input_ids", {1, rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64)->ptr;
+    const int embed_width = model_.config_->model.decoder.hidden_size;
+    if (stage0_) {
+      // Lay out all per-step dynamic row inputs contiguously so Stage 1 -> Stage 0 handoff is one memcpy_peer.
+      size_t off = 0;
+      const size_t off_ids = off;
+      off = AlignUp(off + static_cast<size_t>(rows) * sizeof(int64_t), 256);
+      const size_t off_pos = off;
+      off = AlignUp(off + static_cast<size_t>(rows) * sizeof(int64_t), 256);
+      const size_t off_com = off;
+      off = AlignUp(off + sizeof(int32_t), 256);
+      size_t off_emb = 0;
+      if (any_has_inputs_embeds) {
+        off_emb = off;
+        off = AlignUp(off + static_cast<size_t>(rows) * static_cast<size_t>(embed_width) * 2, 256);
+      }
+      const size_t off_ple = off;
+      off = AlignUp(off + static_cast<size_t>(rows) * static_cast<size_t>(ple_width_) * 2, 256);
+
+      stage1_row_dyn_arena_[rows - 1] = PlaneBuffer(plane_, off, stream_, stage1_device_id_);
+      stage0_->row_dyn_arena[rows - 1] = PlaneBuffer(plane_, off, stage0_->stream, stage0_->device_id);
+      stage0_->row_dyn_bytes[rows - 1] = off;
+
+      uint8_t* s1_base = stage1_row_dyn_arena_[rows - 1].data();
+      in.tensors["input_ids"] = MakeTensor(s1_base + off_ids, {1, rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64);
+      in.input_ids = in.tensors["input_ids"]->ptr;
+      in.tensors["position_ids"] = MakeTensor(s1_base + off_pos, {1, rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64);
+      in.position_ids = in.tensors["position_ids"]->ptr;
+      in.tensors["committed_length"] = MakeTensor(s1_base + off_com, {1}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32);
+      in.committed = in.tensors["committed_length"]->ptr;
+      if (any_has_inputs_embeds) {
+        in.tensors["inputs_embeds"] =
+            MakeTensor(s1_base + off_emb, {1, rows, embed_width}, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
+        in.inputs_embeds = in.tensors["inputs_embeds"]->ptr;
+      }
+      const std::string ple_in_name = "ple_embeddings." + std::to_string(ple_layer_);
+      in.tensors[ple_in_name] =
+          MakeTensor(s1_base + off_ple, {1, rows, ple_width_}, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
+      in.ple = in.tensors[ple_in_name]->ptr;
+
+      // Also expose bridge inputs on Stage 1's RowInputs map so Stage 1's Kind::kRow binds them seamlessly!
+      uint8_t* br_in_base = stage0_->bridge_in_arena[rows - 1].data();
+      size_t br_off = 0;
+      for (const auto& bspec : model_.bridge_specs_) {
+        br_off = AlignUp(br_off, 256);
+        in.tensors[bspec.name] = MakeTensor(br_in_base + br_off, bspec.ShapeFor(1, rows),
+                                            static_cast<ONNXTensorElementDataType>(bspec.elem_type));
+        br_off += bspec.BytesFor(1, rows);
+      }
+
+      // Bind Stage 0's matching RowInputs views onto stage0_->row_dyn_arena[rows - 1] + Stage 0 constants.
+      RowInputs& s0_in = stage0_->inputs[rows - 1];
+      uint8_t* s0_base = stage0_->row_dyn_arena[rows - 1].data();
+      auto make_s0_tensor = [&](void* ptr, std::vector<int64_t> shp, ONNXTensorElementDataType tp) {
+        auto t = std::make_unique<DevTensor>();
+        t->ptr = static_cast<uint8_t*>(ptr);
+        t->shape = std::move(shp);
+        t->type = tp;
+        t->value = OrtValue::CreateTensor(*stage0_->memory_info, ptr, t->Bytes(), t->shape, tp);
+        return t;
+      };
+      auto alloc_s0_const = [&](const std::string& cname, std::vector<int64_t> shp, ONNXTensorElementDataType tp,
+                                const void* host_src, size_t bytes) {
+        stage0_->owned.emplace_back(plane_, bytes, stage0_->stream, stage0_->device_id);
+        s0_in.tensors[cname] = make_s0_tensor(stage0_->owned.back().data(), std::move(shp), tp);
+        ScopedPlaneDevice dev_guard{plane_, stage0_->device_id, "cudaSetDevice(stage0 const)"};
+        plane_.Check(plane_.memcpy_h2d(s0_in.tensors[cname]->ptr, host_src, bytes, stage0_->stream), "stage0 const init");
+        plane_.Check(plane_.stream_sync(stage0_->stream), "stage0 const sync");
+      };
+      s0_in.tensors["input_ids"] = make_s0_tensor(s0_base + off_ids, {1, rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64);
+      s0_in.tensors["position_ids"] = make_s0_tensor(s0_base + off_pos, {1, rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64);
+      s0_in.tensors["committed_length"] = make_s0_tensor(s0_base + off_com, {1}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32);
+      if (any_has_inputs_embeds) {
+        s0_in.tensors["inputs_embeds"] =
+            make_s0_tensor(s0_base + off_emb, {1, rows, embed_width}, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
+      }
+      s0_in.tensors[ple_in_name] =
+          make_s0_tensor(s0_base + off_ple, {1, rows, ple_width_}, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
+      const int32_t seq_m1 = rows - 1;
+      const int32_t cu_seq[2] = {0, rows};
+      alloc_s0_const("attention_mask", {1, rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, ones.data(), ones.size() * 8);
+      alloc_s0_const("sequence_length_minus_one", {1}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32, &seq_m1, 4);
+      alloc_s0_const("cumulative_sequence_lengths", {2}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32, cu_seq, 8);
+      if (model_.stage0_session_info_.HasInput("state_update_capture_count")) {
+        alloc_s0_const("state_update_capture_count", {1}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32, &seq_m1, 4);
+      }
+    } else {
+      in.input_ids = NewDeviceTensor(in.tensors, "input_ids", {1, rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64)->ptr;
+      in.position_ids = NewDeviceTensor(in.tensors, "position_ids", {1, rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64)->ptr;
+      in.committed = NewDeviceTensor(in.tensors, "committed_length", {1}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32)->ptr;
+      if (any_has_inputs_embeds) {
+        in.inputs_embeds = NewDeviceTensor(in.tensors, "inputs_embeds", {1, rows, embed_width},
+                                           ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16)
+                               ->ptr;
+      }
+      in.ple = NewDeviceTensor(in.tensors, "ple_embeddings." + std::to_string(ple_layer_), {1, rows, ple_width_},
+                               ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16)
+                   ->ptr;
+    }
     set64(NewDeviceTensor(in.tensors, "attention_mask", {1, rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64), ones);
-    in.position_ids = NewDeviceTensor(in.tensors, "position_ids", {1, rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64)->ptr;
-    in.committed = NewDeviceTensor(in.tensors, "committed_length", {1}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32)->ptr;
     set32(NewDeviceTensor(in.tensors, "sequence_length_minus_one", {1}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32),
           {rows - 1});
     set32(NewDeviceTensor(in.tensors, "cumulative_sequence_lengths", {2}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32),
@@ -1542,17 +1673,97 @@ void Qwen38GraphEngine::BuildTarget() {
             {rows - 1});
     if (info.HasInput("logits_indices"))
       set64(NewDeviceTensor(in.tensors, "logits_indices", {rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64), arange);
-    if (info.HasInput("inputs_embeds")) {
-      const int embed_width = model_.config_->model.decoder.hidden_size;
-      in.inputs_embeds = NewDeviceTensor(in.tensors, "inputs_embeds", {1, rows, embed_width},
-                                         ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16)
-                             ->ptr;
-    }
-    in.ple = NewDeviceTensor(in.tensors, "ple_embeddings." + std::to_string(ple_layer_), {1, rows, ple_width_},
-                             ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16)
-                 ->ptr;
   }
   SyncStream();
+
+  if (stage0_) {
+    // Bind Stage 0 IO directions (one per (rows, phase)) now that stage0_->inputs[rows - 1] is populated.
+    OrtSession& s0_session = *model_.session_target_stage0_;
+    const auto s0_in_names = s0_session.GetInputNames();
+    const auto s0_out_names = s0_session.GetOutputNames();
+    auto make_s0_view = [&](void* ptr, std::vector<int64_t> shp, ONNXTensorElementDataType tp) {
+      auto t = std::make_unique<DevTensor>();
+      t->ptr = static_cast<uint8_t*>(ptr);
+      t->shape = std::move(shp);
+      t->type = tp;
+      t->value = OrtValue::CreateTensor(*stage0_->memory_info, ptr, t->Bytes(), t->shape, tp);
+      return t;
+    };
+    std::unordered_map<std::string, size_t> bspec_index;
+    for (size_t bi = 0; bi < model_.bridge_specs_.size(); ++bi) {
+      bspec_index.emplace(model_.bridge_specs_[bi].name, bi);
+    }
+    for (int rows = min_rows; rows <= max_rows; ++rows) {
+      std::vector<size_t> br_offsets(model_.bridge_specs_.size(), 0);
+      size_t br_cur = 0;
+      for (size_t bi = 0; bi < model_.bridge_specs_.size(); ++bi) {
+        br_cur = AlignUp(br_cur, 256);
+        br_offsets[bi] = br_cur;
+        br_cur += model_.bridge_specs_[bi].BytesFor(1, rows);
+      }
+      for (int k = 0; k < num_banks_; ++k) {
+        Direction& sd = stage0_->dirs[rows - 1][k];
+        sd.binding = OrtIoBinding::Create(s0_session);
+        Bank& in_bank = stage0_->banks[k];
+        Bank& out_bank = compact_state_updates_ ? stage0_->banks[k ^ 1] : stage0_->banks[(k + rows) % num_banks_];
+        Bank& mid1_bank = rows >= 2 ? stage0_->banks[(k + 1) % num_banks_] : stage0_->banks[num_banks_];
+        Bank& mid2_bank = rows >= 3 ? stage0_->banks[(k + 2) % num_banks_] : stage0_->banks[num_banks_];
+        Bank& mid3_bank = rows >= 4 ? stage0_->banks[(k + 3) % num_banks_] : stage0_->banks[num_banks_];
+
+        for (const auto& name : s0_in_names) {
+          DevTensor* t = nullptr;
+          if (stage0_->store.count(name)) {
+            t = stage0_->store.at(name).get();
+          } else if (stage0_->shared.count(name)) {
+            t = stage0_->shared.at(name).get();
+          } else if (in_bank.tensors.count(name)) {
+            t = in_bank.tensors.at(name).get();
+          } else {
+            auto found = stage0_->inputs[rows - 1].tensors.find(name);
+            if (found == stage0_->inputs[rows - 1].tensors.end()) {
+              throw std::runtime_error("qwen38_graph: unsupported Stage 0 input " + name);
+            }
+            t = found->second.get();
+          }
+          sd.binding->BindInput(name.c_str(), *t->value);
+        }
+        for (const auto& name : s0_out_names) {
+          DevTensor* t = nullptr;
+          auto s0_state_for = [&](const std::string& tail, Bank& bank) -> DevTensor* {
+            const std::string in_n = "past_key_values." + tail;
+            if (stage0_->store.count(in_n)) return stage0_->store.at(in_n).get();
+            if (stage0_->shared.count(in_n)) return stage0_->shared.at(in_n).get();
+            return bank.tensors.at(in_n).get();
+          };
+          if (StartsWith(name, "present_mid.")) {
+            t = s0_state_for(name.substr(12), mid1_bank);
+          } else if (StartsWith(name, "present_mid2.")) {
+            t = s0_state_for(name.substr(13), mid2_bank);
+          } else if (StartsWith(name, "present_mid3.")) {
+            t = s0_state_for(name.substr(13), mid3_bank);
+          } else if (StartsWith(name, "state_update.")) {
+            t = stage0_->state_update_tensors.at(name).get();
+          } else if (StartsWith(name, "present.")) {
+            t = s0_state_for(name.substr(8), out_bank);
+          } else if (auto bit = bspec_index.find(name); bit != bspec_index.end()) {
+            const auto& bspec = model_.bridge_specs_[bit->second];
+            auto view_t = make_s0_view(stage0_->bridge_out_arena[rows - 1].data() + br_offsets[bit->second],
+                                       bspec.ShapeFor(1, rows),
+                                       static_cast<ONNXTensorElementDataType>(bspec.elem_type));
+            t = view_t.get();
+            stage0_->output_tensors.push_back(std::move(view_t));
+          } else {
+            throw std::runtime_error("qwen38_graph: unsupported Stage 0 output " + name);
+          }
+          sd.binding->BindOutput(name.c_str(), *t->value);
+        }
+        sd.run_options = OrtRunOptions::Create();
+        const int id = Qwen38GraphAnnotationId(Qwen38GraphRun::kTarget, rows, k);
+        sd.run_options->AddConfigEntry("gpu_graph_id", std::to_string(id).c_str());
+        sd.run_options->AddConfigEntry("disable_synchronize_execution_providers", "1");
+      }
+    }
+  }
 
   // One IO binding per (rows, ring phase). Graph k reads bank k; S=1 writes bank k+1 (present_mid -> scratch bank),
   // S=R writes present_mid -> bank k+1, present_mid2 -> bank k+2, present_mid3 -> bank k+3, and present -> bank k+R
@@ -1877,6 +2088,253 @@ void Qwen38GraphEngine::BuildTarget() {
   past_pos_ = store_["past_position_ids"]->ptr;
 }
 
+void Qwen38GraphEngine::BuildStage0Target() {
+  if (!model_.session_target_stage0_) return;
+  auto s0 = std::make_unique<Stage0TargetState>();
+  s0->device_id = model_.stage0_device_id_;
+  s0->stream = model_.stage0_stream_;
+  s0->memory_info = model_.stage0_memory_info_.get();
+
+  if (!plane_.SupportsMultiGpu()) {
+    throw std::runtime_error("qwen38_graph: two-GPU execution requires plane multi-GPU event and peer-copy exports");
+  }
+  {
+    ScopedPlaneDevice s1_guard{plane_, stage1_device_id_, "cudaSetDevice(stage1 event)"};
+    plane_.Check(plane_.event_create(&s0->ev_inputs_ready), "cudaEventCreate(ev_inputs_ready)");
+  }
+  {
+    ScopedPlaneDevice s0_guard{plane_, s0->device_id, "cudaSetDevice(stage0 event)"};
+    plane_.Check(plane_.event_create(&s0->ev_stage0_done), "cudaEventCreate(ev_stage0_done)");
+  }
+
+  auto make_s0_tensor = [&](void* ptr, std::vector<int64_t> shp, ONNXTensorElementDataType tp) {
+    auto t = std::make_unique<DevTensor>();
+    t->ptr = static_cast<uint8_t*>(ptr);
+    t->shape = std::move(shp);
+    t->type = tp;
+    t->value = OrtValue::CreateTensor(*s0->memory_info, ptr, t->Bytes(), t->shape, tp);
+    return t;
+  };
+  auto new_s0_tensor = [&](std::map<std::string, std::unique_ptr<DevTensor>>& owner, const std::string& name,
+                           std::vector<int64_t> shp, ONNXTensorElementDataType tp) -> DevTensor* {
+    const size_t bytes = Elements(shp) * Ort::SizeOf(tp);
+    s0->owned.emplace_back(plane_, bytes, s0->stream, s0->device_id);
+    owner[name] = make_s0_tensor(s0->owned.back().data(), std::move(shp), tp);
+    return owner[name].get();
+  };
+  auto with_batch = [](std::vector<int64_t> shp, int batch) {
+    if (!shp.empty()) shp[0] = batch;
+    return shp;
+  };
+
+  OrtSession& s0_session = *model_.session_target_stage0_;
+  const SessionInfo& s0_info = model_.stage0_session_info_;
+  const auto s0_in_names = s0_session.GetInputNames();
+  const auto s0_out_names = s0_session.GetOutputNames();
+
+  std::vector<std::string> s0_bank_names;
+  for (const auto& name : s0_in_names) {
+    if (!StartsWith(name, "past_key_values.")) continue;
+    const size_t dot = name.find('.', 16);
+    const std::string suffix = name.substr(dot + 1);
+    const auto slot_shape =
+        (suffix == "key" || suffix == "value" || suffix == "index_key")
+            ? ResolveQwen38CacheSlotShape(name, s0_info.GetInputShape(name), capacity_)
+            : FixedShape(s0_info.GetInputShape(name));
+    const auto dtype = s0_info.GetInputDataType(name);
+    if (suffix == "key" || suffix == "value") {
+      s0->store_slot_shape[name] = slot_shape;
+      s0->store_slot_bytes[name] = Elements(slot_shape) * Ort::SizeOf(dtype);
+      auto* tensor = new_s0_tensor(s0->store, name, with_batch(slot_shape, max_batch_), dtype);
+      tensor->checkpoint_layout = {StateCheckpointLayout::Kind::Sequence, tensor->shape.size() - 2, 1, 0, true};
+    } else if (suffix == "index_key") {
+      s0->shared_slot_shape[name] = slot_shape;
+      s0->shared_slot_bytes[name] = Elements(slot_shape) * Ort::SizeOf(dtype);
+      auto* tensor = new_s0_tensor(s0->shared, name, with_batch(slot_shape, max_batch_), dtype);
+      tensor->checkpoint_layout = {
+          StateCheckpointLayout::Kind::Sequence, tensor->shape.size() - 2, kQwen38IndexKeyRatio, 1, true};
+    } else {
+      s0_bank_names.push_back(name);
+    }
+  }
+
+  for (const auto& name : s0_out_names) {
+    if (StartsWith(name, "state_update.")) {
+      const auto su_shape = FixedShape(s0_info.GetOutputShape(name));
+      const auto su_dtype = s0_info.GetOutputDataType(name);
+      s0->su_slot_shape[name] = su_shape;
+      s0->su_slot_bytes[name] = Elements(su_shape) * Ort::SizeOf(su_dtype);
+      new_s0_tensor(s0->state_update_tensors, name, with_batch(su_shape, max_batch_), su_dtype);
+    }
+  }
+
+  size_t s0_arena_bytes = 0;
+  std::map<std::string, size_t> s0_offsets;
+  for (const auto& name : s0_bank_names) {
+    s0_arena_bytes = AlignUp(s0_arena_bytes, 256);
+    s0_offsets[name] = s0_arena_bytes;
+    const auto slot_shape = FixedShape(s0_info.GetInputShape(name));
+    const auto dtype = s0_info.GetInputDataType(name);
+    s0->bank_slot_shape[name] = slot_shape;
+    s0->bank_slot_bytes[name] = Elements(slot_shape) * Ort::SizeOf(dtype);
+    s0_arena_bytes += static_cast<size_t>(max_batch_) * s0->bank_slot_bytes[name];
+  }
+  s0_arena_bytes = AlignUp(s0_arena_bytes, 256);
+  const int alloc_banks = fold_ ? num_banks_ : (num_banks_ + 1);
+  for (int b = 0; b < alloc_banks; ++b) {
+    Bank& bank = s0->banks[b];
+    bank.arena = PlaneBuffer(plane_, s0_arena_bytes, s0->stream, s0->device_id);
+    for (const auto& name : s0_bank_names) {
+      bank.tensors[name] = make_s0_tensor(bank.arena.data() + s0_offsets[name],
+                                          with_batch(s0->bank_slot_shape[name], max_batch_),
+                                          s0_info.GetInputDataType(name));
+    }
+  }
+
+  if (compact_state_updates_ && !s0->state_update_tensors.empty()) {
+    std::vector<std::string> su_names;
+    su_names.reserve(s0->state_update_tensors.size());
+    for (const auto& [su_name, _] : s0->state_update_tensors) su_names.push_back(su_name);
+    RequireQwen38ReplayCoverage(s0_bank_names, su_names);
+    for (int k = 0; k < 2; ++k) {
+      const Bank& src_bank = s0->banks[k];
+      const Bank& dst_bank = s0->banks[k ^ 1];
+      for (int slot = 0; slot < max_batch_; ++slot) {
+        std::vector<Qwen38StateReplayDesc> fast_descs;
+        std::vector<Qwen38StateReplayDesc> generic_descs;
+        for (const auto& [su_name, su_tensor] : s0->state_update_tensors) {
+          const size_t dot1 = su_name.find('.');
+          const size_t dot2 = su_name.find('.', dot1 + 1);
+          const std::string lid_str = su_name.substr(dot1 + 1, dot2 - dot1 - 1);
+          const std::string kind_str = su_name.substr(dot2 + 1);
+          const size_t su_off = static_cast<size_t>(slot) * s0->su_slot_bytes.at(su_name);
+          const auto source_tensor = [&](const std::string& n) -> const DevTensor& {
+            return RequireQwen38ReplayTensor(src_bank.tensors, n, lid_str, "stage0 bank " + std::to_string(k));
+          };
+          const auto dest_tensor = [&](const std::string& n) -> const DevTensor& {
+            return RequireQwen38ReplayTensor(dst_bank.tensors, n, lid_str, "stage0 bank " + std::to_string(k ^ 1));
+          };
+          const auto state_of = [&](const std::string& n, const DevTensor& t) {
+            return ReplayTensorOf(n, s0->bank_slot_shape.at(n), t);
+          };
+          const auto update_of = [&] { return ReplayTensorOf(su_name, s0->su_slot_shape.at(su_name), *su_tensor); };
+          if (kind_str == "recurrent_capsule") {
+            const std::string state_name = "past_key_values." + lid_str + ".recurrent_state";
+            const DevTensor& src_t = source_tensor(state_name);
+            const DevTensor& dst_t = dest_tensor(state_name);
+            const size_t st_off = static_cast<size_t>(slot) * s0->bank_slot_bytes.at(state_name);
+            Qwen38ReplayRequest req;
+            req.kind = Qwen38ReplayKind::kGatedDeltaNet;
+            req.capacity = state_update_capacity_;
+            req.state = state_of(state_name, src_t);
+            req.update = update_of();
+            const Qwen38ReplayGeometry geom = ValidateQwen38ReplayDescriptor(req);
+            const uint64_t cap = static_cast<uint64_t>(state_update_capacity_);
+            const float* capsule = reinterpret_cast<const float*>(su_tensor->ptr + su_off);
+            const float* decay = capsule;
+            const float* key = decay + cap * geom.channel_count;
+            const float* delta = key + cap * geom.key_head_count * geom.key_width;
+            Qwen38StateReplayDesc d{};
+            d.source_state = src_t.ptr + st_off;
+            d.destination_state = dst_t.ptr + st_off;
+            d.decay = decay;
+            d.key = key;
+            d.delta = delta;
+            d.channel_count = geom.channel_count;
+            d.state_width = geom.state_width;
+            d.key_width = geom.key_width;
+            d.key_head_count = geom.key_head_count;
+            d.capacity = static_cast<uint32_t>(state_update_capacity_);
+            d.kept_count = 1;
+            d.element_size = geom.element_size;
+            d.kind = 2;
+            fast_descs.push_back(d);
+            s0->replay_fast_blocks = std::max(s0->replay_fast_blocks, geom.blocks);
+          } else if (kind_str == "conv_value" || kind_str == "ple_conv_value") {
+            const std::string state_tail = (kind_str == "ple_conv_value") ? "ple_conv_state" : "conv_state";
+            const std::string state_name = "past_key_values." + lid_str + "." + state_tail;
+            const DevTensor& src_t = source_tensor(state_name);
+            const DevTensor& dst_t = dest_tensor(state_name);
+            const size_t st_off = static_cast<size_t>(slot) * s0->bank_slot_bytes.at(state_name);
+            Qwen38ReplayRequest req;
+            req.kind = Qwen38ReplayKind::kConvolution;
+            req.capacity = state_update_capacity_;
+            req.state = state_of(state_name, src_t);
+            req.update = update_of();
+            generic_descs.push_back(MakeQwen38ConvReplayDescriptor(plane_, req, src_t.ptr + st_off,
+                                                                   dst_t.ptr + st_off, su_tensor->ptr + su_off));
+          } else if (kind_str == "indexer_value") {
+            const std::string buf_name = "past_key_values." + lid_str + ".index_buffer";
+            const std::string len_name = "past_key_values." + lid_str + ".index_lengths";
+            const DevTensor& src_buf = source_tensor(buf_name);
+            const DevTensor& dst_buf = dest_tensor(buf_name);
+            const DevTensor& src_len = source_tensor(len_name);
+            const DevTensor& dst_len = dest_tensor(len_name);
+            const size_t buf_off = static_cast<size_t>(slot) * s0->bank_slot_bytes.at(buf_name);
+            const size_t len_off = static_cast<size_t>(slot) * s0->bank_slot_bytes.at(len_name);
+            Qwen38ReplayRequest req;
+            req.kind = Qwen38ReplayKind::kIndexer;
+            req.capacity = state_update_capacity_;
+            req.state = state_of(buf_name, src_buf);
+            req.update = update_of();
+            req.lengths = state_of(len_name, src_len);
+            req.compress_ratio = kQwen38IndexKeyRatio;
+            const Qwen38ReplayGeometry geom = ValidateQwen38ReplayDescriptor(req);
+            Qwen38StateReplayDesc d{};
+            d.value = su_tensor->ptr + su_off;
+            d.source_aux_state = src_buf.ptr + buf_off;
+            d.destination_aux_state = dst_buf.ptr + buf_off;
+            d.source_lengths = reinterpret_cast<const int32_t*>(src_len.ptr + len_off);
+            d.destination_lengths = reinterpret_cast<int32_t*>(dst_len.ptr + len_off);
+            d.state_width = geom.state_width;
+            d.aux_capacity = geom.aux_capacity;
+            d.capacity = static_cast<uint32_t>(state_update_capacity_);
+            d.kept_count = 1;
+            d.element_size = geom.element_size;
+            d.compress_ratio = static_cast<uint32_t>(kQwen38IndexKeyRatio);
+            d.kind = 4;
+            generic_descs.push_back(d);
+            if (k == 0) {
+              s0->slot_index_lengths[slot].push_back(reinterpret_cast<int32_t*>(src_len.ptr + len_off));
+              s0->slot_index_lengths[slot].push_back(reinterpret_cast<int32_t*>(dst_len.ptr + len_off));
+            }
+          }
+        }
+        s0->replay_fast_count = static_cast<int>(fast_descs.size());
+        s0->replay_generic_count = static_cast<int>(generic_descs.size());
+        std::vector<Qwen38StateReplayDesc> all_descs = std::move(fast_descs);
+        all_descs.insert(all_descs.end(), generic_descs.begin(), generic_descs.end());
+        const size_t desc_bytes = all_descs.size() * sizeof(Qwen38StateReplayDesc);
+        if (desc_bytes > 0) {
+          s0->slot_replay_descs_dev[k][slot] = PlaneBuffer(plane_, desc_bytes, s0->stream, s0->device_id);
+          ScopedPlaneDevice dev_guard{plane_, s0->device_id, "cudaSetDevice(stage0 replay)"};
+          plane_.Check(plane_.memcpy_h2d(s0->slot_replay_descs_dev[k][slot].data(), all_descs.data(), desc_bytes,
+                                         s0->stream),
+                       "stage0 replay descs");
+          plane_.Check(plane_.stream_sync(s0->stream), "stage0 replay sync");
+        }
+      }
+    }
+  }
+
+  // Allocate contiguous bridge arenas for decode row counts on Stage 0 (output) and Stage 1 (input).
+  const int min_rows = fold_ ? verify_rows_ : 1;
+  const int max_rows = fold_ ? verify_rows_ : 2;
+  for (int rows = min_rows; rows <= max_rows; ++rows) {
+    size_t br_bytes = 0;
+    for (const auto& bspec : model_.bridge_specs_) {
+      br_bytes = AlignUp(br_bytes, 256) + bspec.BytesFor(1, rows);
+    }
+    br_bytes = AlignUp(std::max<size_t>(br_bytes, 256), 256);
+    s0->bridge_bytes[rows - 1] = br_bytes;
+    s0->bridge_out_arena[rows - 1] = PlaneBuffer(plane_, br_bytes, s0->stream, s0->device_id);
+    s0->bridge_in_arena[rows - 1] = PlaneBuffer(plane_, br_bytes, stream_, stage1_device_id_);
+  }
+
+  plane_.Check(plane_.stream_sync(s0->stream), "stage0 init sync");
+  stage0_ = std::move(s0);
+}
+
 void Qwen38GraphEngine::BuildHead() {
   head_[0].rows = 1;
   head_[0].session = model_.session_head_s1_.get();
@@ -2027,6 +2485,17 @@ bool ShouldCaptureQwen38Prefix(size_t remaining, size_t chunk_tokens, bool dflas
 }
 
 struct Qwen38GraphEngine::PrefixState final : Qwen38PrefixState, StateCheckpointDescription::Snapshot {
+  struct Stage0Range {
+    std::string name;
+    bool is_shared{false};
+    size_t payload_offset{};
+    size_t tensor_offset{};
+    size_t bytes{};
+  };
+  std::vector<uint8_t> stage0_payload;
+  std::vector<Stage0Range> stage0_ranges;
+  std::vector<std::vector<uint8_t>> stage0_banks;
+
   bool IsResident() const override { return state == PrefixSnapshotCache::State::Resident; }
 };
 
@@ -2099,13 +2568,53 @@ std::shared_ptr<const Qwen38PrefixState> Qwen38GraphEngine::CapturePrefix() {
   }
   auto snapshot = std::make_shared<PrefixState>();
   auto& cache = *model_.prefix_snapshot_cache_;
+  if (stage0_ && stage0_->stream) {
+    ScopedPlaneDevice dev_guard{plane_, stage0_->device_id, "cudaSetDevice(stage0 capture sync)"};
+    plane_.Check(plane_.stream_sync(stage0_->stream), "sync stage0 before capture");
+  }
   SyncStream();
   model_.memory_budget_.Refresh();
   try {
     if (!state_description_->Capture(snapshot, cache, model_.p_device_, ledger_.Length(), "qwen38")) return nullptr;
+    if (stage0_) {
+      ScopedPlaneDevice dev_guard{plane_, stage0_->device_id, "cudaSetDevice(stage0 capture)"};
+      size_t total_payload = 0;
+      auto plan_map = [&](const std::map<std::string, std::unique_ptr<DevTensor>>& m, bool is_shared) {
+        for (const auto& [name, tensor] : m) {
+          const auto ranges = tensor->checkpoint_layout.Ranges(
+              tensor->shape, Ort::SizeOf(tensor->type), tensor->Bytes(), ledger_.Length());
+          for (const auto& r : ranges) {
+            if (r.bytes == 0) continue;
+            snapshot->stage0_ranges.push_back({name, is_shared, total_payload, r.tensor_offset, r.bytes});
+            total_payload += r.bytes;
+          }
+        }
+      };
+      plan_map(stage0_->store, /*is_shared=*/false);
+      plan_map(stage0_->shared, /*is_shared=*/true);
+      snapshot->stage0_payload.resize(total_payload);
+      for (const auto& r : snapshot->stage0_ranges) {
+        const DevTensor& t = *(r.is_shared ? stage0_->shared.at(r.name) : stage0_->store.at(r.name));
+        plane_.Check(plane_.memcpy_d2h(snapshot->stage0_payload.data() + r.payload_offset,
+                                       t.ptr + r.tensor_offset, r.bytes, stage0_->stream),
+                     "capture stage0 state range");
+      }
+      snapshot->stage0_banks.resize(std::size(stage0_->banks));
+      for (size_t b = 0; b < std::size(stage0_->banks); ++b) {
+        const auto& arena = stage0_->banks[b].arena;
+        if (arena.size() == 0 || !arena.data()) continue;
+        snapshot->stage0_banks[b].resize(arena.size());
+        plane_.Check(plane_.memcpy_d2h(snapshot->stage0_banks[b].data(), arena.data(), arena.size(), stage0_->stream),
+                     "capture stage0 bank");
+      }
+      plane_.Check(plane_.stream_sync(stage0_->stream), "sync stage0 capture");
+    }
   } catch (const std::system_error&) {
     cache.Discard(*snapshot);
     return nullptr;
+  } catch (...) {
+    cache.Discard(*snapshot);
+    throw;
   }
   return snapshot;
 }
@@ -2116,6 +2625,24 @@ void Qwen38GraphEngine::RestorePrefix(const Qwen38PrefixState& state, std::span<
       decode_started_ || ledger_.Length() != 0)
     throw std::logic_error("Invalid Qwen prefix restoration.");
   state_description_->Restore(snapshot, model_.p_device_);
+  if (stage0_) {
+    ScopedPlaneDevice dev_guard{plane_, stage0_->device_id, "cudaSetDevice(stage0 restore)"};
+    for (const auto& r : snapshot.stage0_ranges) {
+      DevTensor& t = *(r.is_shared ? stage0_->shared.at(r.name) : stage0_->store.at(r.name));
+      plane_.Check(plane_.memcpy_h2d(t.ptr + r.tensor_offset,
+                                     snapshot.stage0_payload.data() + r.payload_offset, r.bytes, stage0_->stream),
+                   "restore stage0 state range");
+    }
+    for (size_t b = 0; b < snapshot.stage0_banks.size() && b < std::size(stage0_->banks); ++b) {
+      auto& arena = stage0_->banks[b].arena;
+      if (!snapshot.stage0_banks[b].empty() && arena.data()) {
+        plane_.Check(plane_.memcpy_h2d(arena.data(), snapshot.stage0_banks[b].data(),
+                                       snapshot.stage0_banks[b].size(), stage0_->stream),
+                     "restore stage0 bank");
+      }
+    }
+    plane_.Check(plane_.stream_sync(stage0_->stream), "sync stage0 restore");
+  }
   prompt_tokens_.assign(tokens.begin(), tokens.end());
   std::vector<int64_t> ids(tokens.begin(), tokens.end());
   plane_.Check(plane_.memcpy_h2d(d_tokens_.data(), ids.data(), ids.size() * sizeof(int64_t), stream_), "restore prompt ids");
@@ -2134,6 +2661,24 @@ void Qwen38GraphEngine::Reset() {
     if (bank.arena.data()) plane_.Check(plane_.device_memset(bank.arena.data(), 0, bank.arena.size(), stream_), "clear bank");
   for (auto& entry : store_) plane_.Check(plane_.device_memset(entry.second->ptr, 0, entry.second->Bytes(), stream_), "clear store");
   for (auto& entry : shared_) plane_.Check(plane_.device_memset(entry.second->ptr, 0, entry.second->Bytes(), stream_), "clear index");
+  if (stage0_) {
+    ScopedPlaneDevice dev_guard{plane_, stage0_->device_id, "cudaSetDevice(stage0 reset)"};
+    for (auto& bank : stage0_->banks) {
+      if (bank.arena.data()) {
+        plane_.Check(plane_.device_memset(bank.arena.data(), 0, bank.arena.size(), stage0_->stream),
+                     "clear stage0 bank");
+      }
+    }
+    for (auto& entry : stage0_->store) {
+      plane_.Check(plane_.device_memset(entry.second->ptr, 0, entry.second->Bytes(), stage0_->stream),
+                   "clear stage0 store");
+    }
+    for (auto& entry : stage0_->shared) {
+      plane_.Check(plane_.device_memset(entry.second->ptr, 0, entry.second->Bytes(), stage0_->stream),
+                   "clear stage0 shared");
+    }
+    plane_.Check(plane_.stream_sync(stage0_->stream), "sync stage0 reset");
+  }
   plane_.Check(plane_.device_memset(ctl_.data(), 0, ctl_.size(), stream_), "clear ctl");
   std::memset(result_host_, 0, static_cast<size_t>(max_batch_) * kRing * 8 * sizeof(int64_t));
   stage_host_[0] = stage_host_[1] = ple_->params.eos;
@@ -2192,6 +2737,27 @@ void Qwen38GraphEngine::ResetSlot(size_t slot_idx) {
     const size_t sb = shared_slot_bytes_.at(name);
     plane_.Check(plane_.device_memset(t->ptr + static_cast<size_t>(s) * sb, 0, sb, stream_), "clear slot shared");
   }
+  if (stage0_) {
+    ScopedPlaneDevice dev_guard{plane_, stage0_->device_id, "cudaSetDevice(stage0 slot reset)"};
+    for (int b = 0; b < alloc_banks; ++b) {
+      for (const auto& [name, t] : stage0_->banks[b].tensors) {
+        const size_t sb = stage0_->bank_slot_bytes.at(name);
+        plane_.Check(plane_.device_memset(t->ptr + static_cast<size_t>(s) * sb, 0, sb, stage0_->stream),
+                     "clear stage0 slot bank");
+      }
+    }
+    for (const auto& [name, t] : stage0_->store) {
+      const size_t sb = stage0_->store_slot_bytes.at(name);
+      plane_.Check(plane_.device_memset(t->ptr + static_cast<size_t>(s) * sb, 0, sb, stage0_->stream),
+                   "clear stage0 slot store");
+    }
+    for (const auto& [name, t] : stage0_->shared) {
+      const size_t sb = stage0_->shared_slot_bytes.at(name);
+      plane_.Check(plane_.device_memset(t->ptr + static_cast<size_t>(s) * sb, 0, sb, stage0_->stream),
+                   "clear stage0 slot shared");
+    }
+    plane_.Check(plane_.stream_sync(stage0_->stream), "sync stage0 slot reset");
+  }
   plane_.Check(plane_.device_memset(ctl_slot(s), 0, kCtlWordsPerSlot * sizeof(int64_t), stream_), "clear slot ctl");
   std::memset(result_ring_slot(s), 0, kRing * 8 * sizeof(int64_t));
   stage_host_[0] = stage_host_[1] = ple_->params.eos;
@@ -2247,12 +2813,43 @@ void Qwen38GraphEngine::PrepBatch(int batch, int first_slot) {
 }
 
 void Qwen38GraphEngine::RunTarget(int rows, int phase, const Qwen38PromptRunHints* prompt) {
-  Direction& d = dirs_[rows - 1][phase % num_banks_];
+  active_target_rows_ = rows;
+  active_target_phase_ = phase % num_banks_;
+  Direction& d = dirs_[rows - 1][active_target_phase_];
   RunTarget(d, prompt);
 }
 
 void Qwen38GraphEngine::RunTarget(Direction& direction, const Qwen38PromptRunHints* prompt,
                                   Qwen38SlotMask participants) {
+  if (stage0_) {
+    const int r_idx = std::clamp(active_target_rows_ > 0 ? active_target_rows_ - 1 : verify_rows_ - 1,
+                                 0, kMaxVerifyRows - 1);
+    const int p_idx = active_target_phase_ % num_banks_;
+    Direction& s0_dir = stage0_->dirs[r_idx][p_idx];
+    // 1. Asynchronously transfer prepared dynamic row inputs from Stage 1 GPU -> Stage 0 GPU and record event.
+    plane_.Check(plane_.memcpy_peer(stage0_->row_dyn_arena[r_idx].data(), stage0_->device_id,
+                                    stage1_row_dyn_arena_[r_idx].data(), stage1_device_id_,
+                                    stage0_->row_dyn_bytes[r_idx], stream_),
+                 "peer copy row inputs -> stage0");
+    plane_.Check(plane_.event_record(stage0_->ev_inputs_ready, stream_), "record ev_inputs_ready");
+
+    // 2. On Stage 0 GPU stream: wait for row inputs, run Stage 0 session, peer-copy bridge tensors -> Stage 1, record event.
+    {
+      ScopedPlaneDevice s0_guard{plane_, stage0_->device_id, "cudaSetDevice(stage0 RunTarget)"};
+      plane_.Check(plane_.stream_wait_event(stage0_->stream, stage0_->ev_inputs_ready), "stage0 wait inputs");
+      OrtRunOptions* s0_options = SelectQwen38TargetRunOptions(
+          run_hints_, s0_dir.run_options.get(), offload_warmup_run_options_.get(), s0_dir.warmup_captured);
+      RunSession(*model_.session_target_stage0_, s0_options, *s0_dir.binding, prompt, participants);
+      plane_.Check(plane_.memcpy_peer(stage0_->bridge_in_arena[r_idx].data(), stage1_device_id_,
+                                      stage0_->bridge_out_arena[r_idx].data(), stage0_->device_id,
+                                      stage0_->bridge_bytes[r_idx], stage0_->stream),
+                   "peer copy bridge stage0 -> stage1");
+      plane_.Check(plane_.event_record(stage0_->ev_stage0_done, stage0_->stream), "record ev_stage0_done");
+    }
+
+    // 3. Stage 1 GPU waits on Stage 0 bridge event before launching Stage 1 session.
+    plane_.Check(plane_.stream_wait_event(stream_, stage0_->ev_stage0_done), "stage1 wait stage0");
+  }
   OrtRunOptions* options = SelectQwen38TargetRunOptions(
       run_hints_, direction.run_options.get(), offload_warmup_run_options_.get(), direction.warmup_captured);
   RunSession(*model_.session_target_, options, *direction.binding, prompt, participants);
@@ -2276,6 +2873,13 @@ void Qwen38GraphEngine::ReplayStateUpdates(int src_bank, size_t kept_count) {
 void Qwen38GraphEngine::ReplayStateUpdatesSlot(int src_bank, int slot, size_t kept_count) {
   if (!compact_state_updates_ || kept_count >= static_cast<size_t>(verify_rows_)) return;
   const int b = src_bank % 2;
+  if (stage0_ && (stage0_->replay_fast_count > 0 || stage0_->replay_generic_count > 0)) {
+    ScopedPlaneDevice dev_guard{plane_, stage0_->device_id, "cudaSetDevice(stage0 replay)"};
+    plane_.Check(plane_.replay_state_updates(stage0_->stream, stage0_->slot_replay_descs_dev[b][slot].data(),
+                                             stage0_->replay_fast_count, stage0_->replay_generic_count,
+                                             stage0_->replay_fast_blocks, static_cast<int>(kept_count)),
+                 "replay stage0 compact state updates");
+  }
   plane_.Check(plane_.replay_state_updates(stream_, slot_replay_descs_dev_[b][slot].data(), replay_fast_count_,
                                            replay_generic_count_, replay_fast_blocks_, static_cast<int>(kept_count)),
                "replay compact state updates");
@@ -2375,6 +2979,13 @@ void Qwen38GraphEngine::MuteSlot(int slot) {
 // A muted slot holds no tokens, so the lengths of its indexer buffers are zero in both banks. The replay kernels keep at least
 // one transition (qwen38_plane_replay_state_updates rejects a kept count of zero), so the lengths are cleared here instead.
 void Qwen38GraphEngine::ResetSlotIndexLengths(int slot) {
+  if (stage0_) {
+    ScopedPlaneDevice dev_guard{plane_, stage0_->device_id, "cudaSetDevice(stage0 index lengths)"};
+    for (int32_t* lengths : stage0_->slot_index_lengths[slot]) {
+      plane_.Check(plane_.device_memset(lengths, 0, 2 * sizeof(int32_t), stage0_->stream),
+                   "clear stage0 indexer lengths of a muted slot");
+    }
+  }
   for (int32_t* lengths : slot_index_lengths_[slot]) {
     plane_.Check(plane_.device_memset(lengths, 0, 2 * sizeof(int32_t), stream_), "clear the indexer lengths of a muted slot");
   }
@@ -3583,9 +4194,64 @@ std::unique_ptr<Config> PreflightQwen38GraphModelConfig(std::unique_ptr<Config> 
       std::filesystem::weakly_canonical(std::filesystem::path{config->config_path.string()});
   const std::filesystem::path plane_path =
       ResolveQwen38PlaneLibraryPath(root, q.plane_library, kQwen38WindowsHost);
-  if (!plane_path.empty()) {
+  std::string pipe_spec = GetEnv("ORT_QWEN38_PIPELINE_DEVICES");
+  if (pipe_spec.empty()) pipe_spec = q.pipeline_devices;
+  if (!plane_path.empty() || !pipe_spec.empty()) {
     Qwen38Plane plane{plane_path};
-    (void)RequireQwen38PackageSupportedByPlane(plane, *config, root);
+    if (!plane_path.empty()) {
+      (void)RequireQwen38PackageSupportedByPlane(plane, *config, root);
+    }
+    if (!pipe_spec.empty()) {
+      // Check syntax / single-GPU opt-out first ("off", "none", "single" -> nullopt without requiring multi-GPU plane).
+      const auto syntax_pair = ResolveQwen38PipelineDevices(pipe_spec, {});
+      if (syntax_pair.has_value() || pipe_spec == "auto" || pipe_spec == "AUTO") {
+        if (!plane.SupportsMultiGpu()) {
+          throw std::runtime_error("qwen38_graph: the loaded plane library '" + plane.library_path +
+                                   "' lacks multi-GPU exports required by pipeline_devices");
+        }
+      }
+      std::vector<Qwen38GpuDeviceSpec> visible_gpus;
+      if (plane.get_device_count && plane.get_device_info) {
+        int dev_count = 0;
+        if (plane.get_device_count(&dev_count) == 0 && dev_count > 0) {
+          for (int d = 0; d < dev_count; ++d) {
+            Qwen38GpuDeviceSpec spec{};
+            spec.device_id = d;
+            size_t fb = 0, tb = 0;
+            char name_buf[128]{};
+            if (plane.get_device_info(d, &fb, &tb, &spec.sm_count, &spec.clock_khz,
+                                      &spec.compute_major, &spec.compute_minor, name_buf, sizeof(name_buf)) == 0) {
+              spec.free_vram_bytes = fb;
+              spec.total_vram_bytes = tb;
+              spec.name = name_buf;
+              visible_gpus.push_back(std::move(spec));
+            }
+          }
+        }
+      }
+      if (const auto pair = ResolveQwen38PipelineDevices(pipe_spec, visible_gpus)) {
+        config->model.qwen38_graph.pipeline_devices =
+            std::to_string(pair->first) + "," + std::to_string(pair->second);
+        // Bind primary p_device_ to Stage 1 GPU (hosts upper layers + lm_head + SpeculativePrefixCommit + dflash2).
+        const std::string stage1_str = std::to_string(pair->second);
+        auto set_cuda_dev = [&](Config::SessionOptions& sopts) {
+          for (auto& po : sopts.provider_options) {
+            if (po.name == "cuda" || po.name == "CUDAExecutionProvider") {
+              bool found = false;
+              for (auto& kv : po.options) {
+                if (kv.first == "device_id") {
+                  kv.second = stage1_str;
+                  found = true;
+                }
+              }
+              if (!found) po.options.emplace_back("device_id", stage1_str);
+            }
+          }
+        };
+        set_cuda_dev(config->model.decoder.session_options);
+        if (config->model.dflash2.session_options) set_cuda_dev(*config->model.dflash2.session_options);
+      }
+    }
   }
   return config;
 }
@@ -3930,7 +4596,253 @@ Qwen38GraphModel::Qwen38GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_e
     session_options_->AddConfigEntry(key.c_str(), value.c_str());
   }
 
-  session_target_ = CreateSession(ort_env, target_filename, session_options_.get());
+  std::string pipe_spec = GetEnv("ORT_QWEN38_PIPELINE_DEVICES");
+  if (pipe_spec.empty()) pipe_spec = config_->model.qwen38_graph.pipeline_devices;
+  std::vector<Qwen38GpuDeviceSpec> visible_gpus;
+  if (!pipe_spec.empty() && plane_->get_device_count && plane_->get_device_info) {
+    int dev_count = 0;
+    if (plane_->get_device_count(&dev_count) == 0 && dev_count > 0) {
+      for (int d = 0; d < dev_count; ++d) {
+        Qwen38GpuDeviceSpec spec{};
+        spec.device_id = d;
+        size_t fb = 0, tb = 0;
+        char name_buf[128]{};
+        if (plane_->get_device_info(d, &fb, &tb, &spec.sm_count, &spec.clock_khz,
+                                    &spec.compute_major, &spec.compute_minor, name_buf, sizeof(name_buf)) == 0) {
+          spec.free_vram_bytes = fb;
+          spec.total_vram_bytes = tb;
+          spec.name = name_buf;
+          visible_gpus.push_back(std::move(spec));
+        }
+      }
+    }
+  }
+  const auto dual_pair = ResolveQwen38PipelineDevices(pipe_spec, visible_gpus);
+  if (dual_pair.has_value()) {
+    if (!p_device_ || p_device_->GetType() != DeviceType::CUDA) {
+      throw std::runtime_error("qwen38_graph: pipeline_devices requires the CUDA execution provider");
+    }
+    if (!plane_->SupportsMultiGpu()) {
+      throw std::runtime_error("qwen38_graph: the loaded plane library '" + plane_->library_path +
+                               "' lacks multi-GPU exports required by pipeline_devices");
+    }
+    if (request_slots > 1) {
+      throw std::runtime_error("qwen38_graph: pipeline_devices currently supports max_batch_size == 1");
+    }
+    if (!q.prefill.dense.filename.empty()) {
+      throw std::runtime_error(
+          "qwen38_graph: pipeline_devices requires a unified target graph and does not support separate "
+          "model.qwen38_graph.prefill.dense.filename");
+    }
+    dual_gpu_ = true;
+    stage0_device_id_ = dual_pair->first;
+    stage1_device_id_ = dual_pair->second;
+
+    const auto find_gpu = [&](int id) -> Qwen38GpuDeviceSpec {
+      for (const auto& g : visible_gpus) {
+        if (g.device_id == id) return g;
+      }
+      throw std::runtime_error("qwen38_graph: CUDA device " + std::to_string(id) + " is not visible");
+    };
+    const Qwen38GpuDeviceSpec stage0_gpu = find_gpu(stage0_device_id_);
+    const Qwen38GpuDeviceSpec stage1_gpu = find_gpu(stage1_device_id_);
+
+    // Enable hardware P2P access in both directions when supported by topology/driver (safe no-op on WDDM).
+    int p2p_0_to_1 = 0, p2p_1_to_0 = 0;
+    if (plane_->enable_peer_access) {
+      p2p_0_to_1 = plane_->enable_peer_access(stage0_device_id_, stage1_device_id_);
+      p2p_1_to_0 = plane_->enable_peer_access(stage1_device_id_, stage0_device_id_);
+    }
+
+    int explicit_split = config_->model.qwen38_graph.split_layer;
+    if (const std::string split_env = GetEnv("ORT_QWEN38_SPLIT_LAYER"); !split_env.empty()) {
+      explicit_split = ParseQwen38SplitLayerOverride(split_env);
+    }
+
+    const int eff_chunk = static_cast<int>(EffectiveQwen38PrefillChunkTokens(config_->model.qwen38_graph));
+    const auto gguf_bytes = GetGgufInitializerByteSizes();
+    const auto* gguf_bytes_ptr = gguf_bytes.empty() ? nullptr : &gguf_bytes;
+    Qwen38ModelLayerFootprint footprint;
+    if (const auto model_data_it = config_->model_data_spans_.find(target_filename);
+        model_data_it != config_->model_data_spans_.end() && !model_data_it->second.empty()) {
+      footprint = InspectQwen38OnnxLayerFootprint(model_data_it->second, budget_kv_capacity,
+                                                  static_cast<int>(request_slots), 2, gguf_bytes_ptr);
+    } else {
+      footprint = InspectQwen38OnnxLayerFootprintFile(root / target_filename, budget_kv_capacity,
+                                                      static_cast<int>(request_slots), 2, gguf_bytes_ptr);
+    }
+
+    std::filesystem::path prof_path = root / "expert-profile.bin";
+    for (const auto& [k, v] : config_->model.decoder.session_options.config_entries) {
+      if (k == "session.moe.offload.popularity_file" && !v.empty()) {
+        std::filesystem::path cand{v};
+        prof_path = cand.is_absolute() ? cand : (root / cand);
+      }
+    }
+
+    // model.embed_tokens.weight is zero-copy UVA host memory via embed_mapping_, not GPU VRAM.
+    if (!embed_values_.empty()) {
+      footprint.pre_layer_dense_bytes = 0;
+    }
+
+    split_plan_ = PlanQwen38DualGpuSplit(stage0_gpu, stage1_gpu, footprint,
+                                         !config_->model.dflash2.filename.empty(), eff_chunk,
+                                         prof_path, explicit_split,
+                                         pool_ ? pool_->bytes : 0ULL);
+
+    Qwen38SplitOnnxModels split_models =
+        (config_->model_data_spans_.count(target_filename) != 0 &&
+         !config_->model_data_spans_.at(target_filename).empty())
+            ? SplitQwen38OnnxModel(config_->model_data_spans_.at(target_filename), split_plan_.split_layer,
+                                   config_->model.decoder.hidden_size, 4)
+            : SplitQwen38OnnxModelFile(root / target_filename, split_plan_.split_layer,
+                                       config_->model.decoder.hidden_size, 4);
+
+    std::string dump_dir_str = GetEnv("ORT_QWEN38_SPLIT_MODEL_DIR");
+    if (dump_dir_str.empty()) dump_dir_str = config_->model.qwen38_graph.split_model_dir;
+    if (!dump_dir_str.empty()) {
+      std::filesystem::path dump_dir{dump_dir_str};
+      if (dump_dir.is_relative()) dump_dir = root / dump_dir;
+      WriteQwen38SplitModelsToDirectory(split_models, split_plan_, dump_dir, target_filename);
+      stage0_model_file_ = dump_dir / "model_stage0.onnx";
+      stage1_model_file_ = dump_dir / "model_stage1.onnx";
+    }
+
+    const auto s0_init_set = std::move(split_models.stage0_initializers);
+    bridge_specs_ = std::move(split_models.bridge_tensors);
+    stage0_model_bytes_ = std::move(split_models.stage0_model_bytes);
+    stage1_model_bytes_ = std::move(split_models.stage1_model_bytes);
+
+    // Create dedicated Stage 0 CUDA stream & OrtMemoryInfo on stage0_device_id_.
+    {
+      ScopedPlaneDevice dev_guard{*plane_, stage0_device_id_, "cudaSetDevice(stage0 stream)"};
+      plane_->Check(plane_->stream_create(&stage0_stream_), "cudaStreamCreate(stage0)");
+    }
+    stage0_memory_info_ =
+        OrtMemoryInfo::Create("Cuda", OrtAllocatorType::OrtDeviceAllocator, stage0_device_id_, OrtMemTypeDefault);
+
+    // Build Stage 0 OrtSessionOptions targeting stage0_device_id_ + stage0_stream_.
+    stage0_session_options_ = OrtSessionOptions::Create();
+    Config::SessionOptions s0_cfg_opts = config_->model.decoder.session_options;
+    CreateSessionOptionsFromConfig(s0_cfg_opts, *stage0_session_options_, /*is_primary=*/false,
+                                   /*disable_graph_capture=*/false, /*cloned_from_parent=*/false,
+                                   /*append_providers=*/false);
+    {
+      std::ostringstream sv;
+      sv << reinterpret_cast<uintptr_t>(stage0_stream_);
+      stage0_session_options_->AddConfigEntry("ep.cudaexecutionprovider.user_compute_stream", sv.str().c_str());
+    }
+    Config::ProviderOptions s0_po;
+    s0_po.name = "cuda";
+    for (const auto& po : s0_cfg_opts.provider_options) {
+      if (po.name == "cuda" || po.name == "CUDAExecutionProvider") {
+        s0_po = po;
+        break;
+      }
+    }
+    {
+      bool found_dev = false;
+      for (auto& kv : s0_po.options) {
+        if (kv.first == "device_id") {
+          kv.second = std::to_string(stage0_device_id_);
+          found_dev = true;
+        }
+      }
+      if (!found_dev) s0_po.options.emplace_back("device_id", std::to_string(stage0_device_id_));
+    }
+    if (!AppendExecutionProviderV2(*stage0_session_options_, s0_po, DeviceType::CUDA, "CUDAExecutionProvider")) {
+      auto ort_po = OrtCUDAProviderOptionsV2::Create();
+      std::vector<const char*> keys, vals;
+      for (const auto& [k, v] : s0_po.options) {
+        keys.push_back(k.c_str());
+        vals.push_back(v.c_str());
+      }
+      ort_po->Update(keys.data(), vals.data(), keys.size());
+      ort_po->UpdateValue("user_compute_stream", stage0_stream_);
+      stage0_session_options_->AppendExecutionProvider_CUDA_V2(*ort_po);
+    }
+
+    const std::string ext_folder = std::filesystem::absolute(root).string();
+    stage0_session_options_->AddConfigEntry("session.model_external_initializers_file_folder_path", ext_folder.c_str());
+    session_options_->AddConfigEntry("session.model_external_initializers_file_folder_path", ext_folder.c_str());
+
+    AddGgufInitializers(*stage0_session_options_, &s0_init_set);
+    if (embed_mapping_ && !embed_values_.empty() && s0_init_set.count("model.embed_tokens.weight")) {
+      const std::vector<int64_t> embed_shape{config_->model.vocab_size, config_->model.decoder.hidden_size};
+      if (!embed_is_int8_) {
+        stage0_embed_values_.push_back(OrtValue::CreateTensor(
+            *stage0_memory_info_, embed_mapping_->device_data(),
+            Qwen38EmbeddingTableBytes(Qwen38EmbeddingFormat::kBf16, embed_shape[0], embed_shape[1]), embed_shape,
+            ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16));
+        stage0_session_options_->AddInitializer("model.embed_tokens.weight", *stage0_embed_values_.back());
+      } else {
+        const size_t table_i8_bytes = static_cast<size_t>(embed_shape[0]) * static_cast<size_t>(embed_shape[1]);
+        stage0_embed_values_.push_back(OrtValue::CreateTensor(
+            *stage0_memory_info_, embed_mapping_->device_data(), table_i8_bytes, embed_shape,
+            ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8));
+        stage0_session_options_->AddInitializer("model.embed_tokens.weight", *stage0_embed_values_.back());
+        const std::vector<int64_t> scale_shape{config_->model.vocab_size, 1};
+        const size_t scale_bytes = static_cast<size_t>(scale_shape[0]) * sizeof(float);
+        stage0_embed_values_.push_back(OrtValue::CreateTensor(
+            *stage0_memory_info_, embed_mapping_->device_data() + table_i8_bytes, scale_bytes, scale_shape,
+            ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT));
+        stage0_session_options_->AddInitializer("model.embed_tokens.weight.row_scales", *stage0_embed_values_.back());
+      }
+    }
+
+    // Configure per-stage MoE offload budgets using live post-dense auto-admission so each GPU fills its exact
+    // remaining VRAM after its stage's dense weights are loaded, reserving only post-session KV/drafter/activation headroom.
+    auto apply_stage_offload = [&](OrtSessionOptions& opts, uint64_t /*dev_exp_bytes*/, uint64_t res_bytes,
+                                   uint64_t work_bytes) {
+      opts.AddConfigEntry("session.moe.offload.source_root", ext_folder.c_str());
+      if (!moe_offload.enabled) {
+        opts.AddConfigEntry("session.moe.offload.mode", "auto");
+        opts.AddConfigEntry("session.moe.offload.placement", "adaptive");
+        opts.AddConfigEntry("session.moe.offload.cpu_execution", "auto");
+        if (std::filesystem::is_regular_file(prof_path)) {
+          opts.AddConfigEntry("session.moe.offload.popularity_file", prof_path.string().c_str());
+        }
+      }
+      opts.AddConfigEntry("session.moe.offload.device_expert_bytes", "auto");
+      opts.AddConfigEntry("session.moe.offload.reserve_device_bytes", std::to_string(res_bytes).c_str());
+      opts.AddConfigEntry("session.moe.offload.device_working_bytes", std::to_string(work_bytes).c_str());
+    };
+    apply_stage_offload(*stage0_session_options_, split_plan_.stage0_device_expert_bytes,
+                        split_plan_.stage0_reserve_device_bytes, split_plan_.stage0_working_bytes);
+    apply_stage_offload(*session_options_, split_plan_.stage1_device_expert_bytes,
+                        split_plan_.stage1_reserve_device_bytes, split_plan_.stage1_working_bytes);
+
+    if (g_log.enabled) {
+      Log("qwen38_graph") << "dual-gpu pipeline: stage0=GPU" << stage0_device_id_ << " (" << stage0_gpu.name << ", sm_"
+                          << stage0_gpu.compute_major << stage0_gpu.compute_minor << ", free="
+                          << (stage0_gpu.free_vram_bytes >> 20) << "/" << (stage0_gpu.total_vram_bytes >> 20)
+                          << " MiB, layers 0.." << (split_plan_.split_layer - 1) << ", expert_budget="
+                          << (split_plan_.stage0_device_expert_bytes >> 20) << " MiB, ~"
+                          << split_plan_.estimated_stage0_slots << " slots) -> stage1=GPU" << stage1_device_id_ << " ("
+                          << stage1_gpu.name << ", sm_" << stage1_gpu.compute_major << stage1_gpu.compute_minor
+                          << ", free=" << (stage1_gpu.free_vram_bytes >> 20) << "/"
+                          << (stage1_gpu.total_vram_bytes >> 20) << " MiB, layers " << split_plan_.split_layer << ".."
+                          << (split_plan_.num_layers - 1) << ", expert_budget="
+                          << (split_plan_.stage1_device_expert_bytes >> 20) << " MiB, ~"
+                          << split_plan_.estimated_stage1_slots << " slots, held_mass="
+                          << static_cast<int>(std::round(split_plan_.estimated_held_mass * 100.0)) << "%, p2p="
+                          << ((p2p_0_to_1 == 1 && p2p_1_to_0 == 1) ? "direct" : "staged") << ")" << std::endl;
+    }
+
+    {
+      ScopedPlaneDevice s0_guard{*plane_, stage0_device_id_, "cudaSetDevice(create stage0)"};
+      session_target_stage0_ = OrtSession::Create(ort_env, stage0_model_bytes_.data(), stage0_model_bytes_.size(),
+                                                  stage0_session_options_.get());
+      stage0_session_info_.Add(*session_target_stage0_);
+    }
+    {
+      ScopedPlaneDevice s1_guard{*plane_, stage1_device_id_, "cudaSetDevice(create stage1)"};
+      session_target_ = OrtSession::Create(ort_env, stage1_model_bytes_.data(), stage1_model_bytes_.size(),
+                                           session_options_.get());
+    }
+  } else {
+    session_target_ = CreateSession(ort_env, target_filename, session_options_.get());
+  }
   session_info_.Add(*session_target_);
   // The outputs of the session are authoritative (the model file may not be a protobuf one): refuse a ring-bank target for
   // several slots before anything else is built.
@@ -4047,6 +4959,15 @@ Qwen38GraphModel::Qwen38GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_e
 
 Qwen38GraphModel::~Qwen38GraphModel() {
   DestroyDecodeState();
+  if (stage0_stream_ && plane_) {
+    int prev_d = -1;
+    const bool sw = (stage0_device_id_ >= 0 && plane_->get_device && plane_->set_device &&
+                     plane_->get_device(&prev_d) == 0 && prev_d != stage0_device_id_);
+    if (sw) (void)plane_->set_device(stage0_device_id_);
+    plane_->stream_destroy(stage0_stream_);
+    if (sw) (void)plane_->set_device(prev_d);
+    stage0_stream_ = nullptr;
+  }
 }
 
 void Qwen38GraphModel::DestroyDecodeState() {
@@ -4059,6 +4980,7 @@ void Qwen38GraphModel::DestroyDecodeState() {
   session_head_s1_.reset();
   session_head_s2_.reset();
   session_head_r2_.reset();
+  session_target_stage0_.reset();
   session_target_.reset();
   engine_.reset();
 }
@@ -4077,7 +4999,20 @@ void Qwen38GraphModel::InitializeDecodeState(bool is_session_recreation) {
 void Qwen38GraphModel::RecreateCapturedSessions() {
   auto& env = GetOrtEnv();
   try {
-    session_target_ = CreateSession(env, target_filename_, session_options_.get(), true);
+    if (dual_gpu_) {
+      {
+        ScopedPlaneDevice s0_guard{*plane_, stage0_device_id_, "cudaSetDevice(recreate stage0)"};
+        session_target_stage0_ = OrtSession::Create(env, stage0_model_bytes_.data(), stage0_model_bytes_.size(),
+                                                    stage0_session_options_.get());
+      }
+      {
+        ScopedPlaneDevice s1_guard{*plane_, stage1_device_id_, "cudaSetDevice(recreate stage1)"};
+        session_target_ = OrtSession::Create(env, stage1_model_bytes_.data(), stage1_model_bytes_.size(),
+                                             session_options_.get());
+      }
+    } else {
+      session_target_ = CreateSession(env, target_filename_, session_options_.get(), true);
+    }
     if (head_session_options_) {
       session_head_s1_ = CreateSession(env, head_s1_filename_, head_session_options_.get(), true);
       session_head_s2_ = CreateSession(env, head_s2_filename_, head_session_options_.get(), true);

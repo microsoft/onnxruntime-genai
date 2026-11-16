@@ -1,0 +1,148 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+//
+// Dynamic VRAM-proportional two-GPU layer partitioner and wire-format ONNX graph splitter for Qwen3.8-Flash-Next
+// (`model.type = "qwen38_flash_graph"`). Partitions a unified `model.onnx` / `model_int8kv.onnx` into Stage 0
+// (`layers 0 .. split_layer - 1`) and Stage 1 (`layers split_layer .. num_layers - 1` + head + SpeculativePrefixCommit)
+// either in memory or as two `.onnx` files on disk before session creation.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <span>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace Generators {
+
+struct Qwen38GpuDeviceSpec {
+  int device_id{0};
+  uint64_t free_vram_bytes{0};
+  uint64_t total_vram_bytes{0};
+  int sm_count{0};
+  int clock_khz{1800000};
+  int compute_major{8};
+  int compute_minor{0};
+  std::string name;
+};
+
+struct Qwen38BridgeTensorSpec {
+  std::string name;
+  int32_t elem_type{16};       // ONNX TensorProto::DataType (16 = BFLOAT16, 6 = INT32, 1 = FLOAT)
+  bool sequence_scaled{true};  // true: [batch, sequence_length, last_dim]; false: [last_dim]
+  int64_t last_dim{2560};
+
+  size_t ElementBytes() const noexcept;
+  std::vector<int64_t> ShapeFor(int batch, int64_t seq_len) const;
+  size_t BytesFor(int batch, int64_t seq_len) const noexcept;
+};
+
+struct Qwen38ModelLayerFootprint {
+  int num_layers{0};
+  int hidden_size{2560};
+  int num_branches{4};
+  std::vector<uint64_t> dense_weight_bytes;  // per layer [0 .. num_layers-1]
+  std::vector<uint64_t> moe_expert_bytes;    // total MoE expert weight bytes per layer
+  std::vector<uint64_t> moe_base_bytes;      // mandatory GPU lookup/base bytes per layer
+  std::vector<int32_t> moe_num_experts;      // experts per layer (e.g. 256)
+  std::vector<uint64_t> kv_state_bytes;      // KV + index_key + recurrent/conv bank bytes per layer
+  uint64_t pre_layer_dense_bytes{0};         // embed_tokens if inside graph
+  uint64_t post_layer_dense_bytes{0};        // final norm + lm_head
+};
+
+struct Qwen38DualGpuSplitPlan {
+  int stage0_device_id{0};
+  int stage1_device_id{0};
+  int split_layer{24};
+  int num_layers{48};
+  uint64_t stage0_non_moe_bytes{0};
+  uint64_t stage1_non_moe_bytes{0};
+  uint64_t stage0_device_expert_bytes{0};
+  uint64_t stage1_device_expert_bytes{0};
+  uint64_t stage0_reserve_device_bytes{0};
+  uint64_t stage1_reserve_device_bytes{0};
+  uint64_t stage0_working_bytes{0};
+  uint64_t stage1_working_bytes{0};
+  int64_t estimated_stage0_slots{0};
+  int64_t estimated_stage1_slots{0};
+  double estimated_held_mass{0.0};
+};
+
+struct Qwen38SplitOnnxModels {
+  int split_layer{0};
+  int num_layers{0};
+  std::vector<std::byte> stage0_model_bytes;
+  std::vector<std::byte> stage1_model_bytes;
+  std::vector<Qwen38BridgeTensorSpec> bridge_tensors;
+  std::unordered_set<std::string> stage0_initializers;
+  std::unordered_set<std::string> stage1_initializers;
+};
+
+// Parses a pipeline device specification ("1,0", "0,1", or "auto"). Returns std::nullopt when empty or single-GPU.
+// For "auto", chooses the higher-VRAM / higher-bandwidth GPU as stage 1 (hosts lm_head + dflash2 + upper layers) and
+// the other Ampere+ GPU as stage 0 (hosts lower layers).
+std::optional<std::pair<int, int>> ResolveQwen38PipelineDevices(
+    const std::string& spec,
+    const std::vector<Qwen38GpuDeviceSpec>& visible_devices);
+
+// Parses an explicit split-layer override string (e.g. from ORT_QWEN38_SPLIT_LAYER): "", "0", or "auto" -> 0;
+// positive integers -> split_layer; negative or malformed strings throw std::invalid_argument.
+int ParseQwen38SplitLayerOverride(std::string_view raw);
+
+// Inspects the ONNX graph's per-layer dense weights, MoE expert weights, and KV/GDN state footprint without reading
+// external weight payloads from disk. Optional `external_tensor_bytes` supplies external byte sizes (e.g. GGUF tensors)
+// for initializers whose byte size is not stored in `TensorProto.external_data`.
+Qwen38ModelLayerFootprint InspectQwen38OnnxLayerFootprint(
+    std::span<const std::byte> model_bytes,
+    int kv_capacity,
+    int max_batch = 1,
+    int num_banks = 2,
+    const std::unordered_map<std::string, uint64_t>* external_tensor_bytes = nullptr);
+
+Qwen38ModelLayerFootprint InspectQwen38OnnxLayerFootprintFile(
+    const std::filesystem::path& model_file,
+    int kv_capacity,
+    int max_batch = 1,
+    int num_banks = 2,
+    const std::unordered_map<std::string, uint64_t>* external_tensor_bytes = nullptr);
+
+// Dynamically selects `split_layer` (or honors `explicit_split_layer > 0`) and sizes per-stage MoE offload VRAM budgets
+// from each GPU's live VRAM, per-layer dense/KV footprints, and optional STRP `expert-profile.bin` popularity ranking.
+Qwen38DualGpuSplitPlan PlanQwen38DualGpuSplit(
+    const Qwen38GpuDeviceSpec& stage0_gpu,
+    const Qwen38GpuDeviceSpec& stage1_gpu,
+    const Qwen38ModelLayerFootprint& footprint,
+    bool has_dflash,
+    int prefill_chunk,
+    const std::filesystem::path& popularity_file = {},
+    int explicit_split_layer = 0,
+    uint64_t stage1_already_allocated_dense_bytes = 0);
+
+// Partitions `model_bytes` at `split_layer` into two valid self-contained ONNX `ModelProto` byte buffers (`stage0` for
+// layers `0 .. split_layer - 1`, `stage1` for layers `split_layer .. num_layers - 1` + post-layer head/fold ops).
+Qwen38SplitOnnxModels SplitQwen38OnnxModel(
+    std::span<const std::byte> model_bytes,
+    int split_layer,
+    int hidden_size = 2560,
+    int num_branches = 4);
+
+Qwen38SplitOnnxModels SplitQwen38OnnxModelFile(
+    const std::filesystem::path& model_file,
+    int split_layer,
+    int hidden_size = 2560,
+    int num_branches = 4);
+
+// Writes `model_stage0.onnx`, `model_stage1.onnx`, and `split_manifest.json` into `output_dir`, validating I/O
+// completion so partial or stale artifacts are never left silently on disk.
+void WriteQwen38SplitModelsToDirectory(
+    const Qwen38SplitOnnxModels& split_models,
+    const Qwen38DualGpuSplitPlan& plan,
+    const std::filesystem::path& output_dir,
+    std::string_view source_model_name = {});
+
+}  // namespace Generators

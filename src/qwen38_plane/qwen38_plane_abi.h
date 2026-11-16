@@ -163,6 +163,22 @@ typedef int (*Qwen38PlaneDflashSelectFn)(void* stream, const void* candidates, c
 typedef int (*Qwen38PlaneReplayStateUpdatesFn)(void* stream, const void* descs, int fast_count, int generic_count,
                                                int fast_blocks_per_descriptor, int kept_count);
 
+// Optional multi-GPU runtime helpers (loaded via dlsym / GetProcAddress without bumping QWEN38_PLANE_ABI_VERSION).
+typedef int (*Qwen38PlaneGetDeviceFn)(int* device);
+typedef int (*Qwen38PlaneGetDeviceCountFn)(int* count);
+typedef int (*Qwen38PlaneGetDeviceInfoFn)(int device, size_t* free_bytes, size_t* total_bytes, int* sm_count,
+                                          int* clock_khz, int* compute_major, int* compute_minor, char* name_buf,
+                                          size_t name_cap);
+// Enables direct P2P access on `device` toward `peer_device` when supported by hardware/driver.
+// Returns 1 if direct P2P was enabled (or already enabled), 0 if P2P is unsupported (staged fallback), or CUDA error > 1.
+typedef int (*Qwen38PlaneEnablePeerAccessFn)(int device, int peer_device);
+typedef int (*Qwen38PlaneMemcpyPeerFn)(void* dst, int dst_device, const void* src, int src_device, size_t bytes,
+                                       void* stream);
+typedef int (*Qwen38PlaneEventCreateFn)(void** event);
+typedef int (*Qwen38PlaneEventDestroyFn)(void* event);
+typedef int (*Qwen38PlaneEventRecordFn)(void* event, void* stream);
+typedef int (*Qwen38PlaneStreamWaitEventFn)(void* stream, void* event);
+
 // Limits of the folded multi-row prep (prep with a negative pos_add, prep_batched).
 #define QWEN38_PLANE_MAX_PREP_ROWS 8        // rows of one folded verify step
 #define QWEN38_PLANE_MAX_PREP_BATCH 8       // request slots prep_batched prepares in one call

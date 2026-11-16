@@ -673,6 +673,9 @@ def test_config_description_accepts_a_current_package_config():
     section = {
         "plane_library": "libs/libqwen38_plane.so",
         "ple_table": "ple_table.txt",
+        "pipeline_devices": "auto",
+        "split_layer": 0,
+        "split_model_dir": "",
         "kv_capacity": 262144,
         "max_batch_size": 4,
         "warmup": True,
