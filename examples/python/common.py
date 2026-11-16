@@ -201,6 +201,23 @@ def apply_chat_template(
     return prompt
 
 
+def get_default_user_prompt(model_path: str, fallback: str) -> str:
+    """
+    Get the example's default user prompt for the model type
+
+    Args:
+        model_path (str): path to folder containing model
+        fallback (str): prompt for model types without an example-specific default
+    Returns:
+        str: model-specific example default or fallback
+    """
+    with open(os.path.join(model_path, "genai_config.json"), encoding="utf-8") as f:
+        model_config = json.load(f)["model"]
+    if model_config.get("type") == "nemotron_parse":
+        return "</s><s><predict_bbox><predict_classes><output_markdown>"
+    return fallback
+
+
 def get_user_prompt(prompt: str, non_interactive: bool) -> str:
     """
     Get prompt for 'user' role in chat template
@@ -338,6 +355,10 @@ def get_user_content(model_type: str, num_images: int, num_audios: int, prompt: 
         # LFM2-VL: the C++ image processor expands each <image> into <|image_start|>, one <image>
         # per projected vision feature, and <|image_end|>, based on the resized image's patch grid.
         image_tags = "".join(["<image>" for _ in range(num_images)])
+        content = image_tags + prompt
+    elif model_type == "lfm3_vl":
+        # LFM3-VL: the C++ image processor repeats each <|image|> once per projected vision feature.
+        image_tags = "".join(["<|vision_start|><|image|><|vision_end|>" for _ in range(num_images)])
         content = image_tags + prompt
     elif model_type == "lfm2_audio":
         # LFM2-Audio: the C++ audio processor replaces each <|audio|> with one placeholder per

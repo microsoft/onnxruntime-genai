@@ -11,11 +11,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <condition_variable>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -30,15 +33,41 @@
 
 #include <gtest/gtest.h>
 
+#include "scoped-environment-variable.h"
 #include "engine_test_helpers.h"
+#include "engine/decoders/simple_decoder.h"
 #include "engine_test_doubles.h"
 #include "engine/scheduled_requests.h"
 #include "decoding/speculative_sampling.h"
+#include "models/preprocessing/genai_tokenizer.h"
+#include "models/preprocessing/processor.h"
+#include "models/preprocessing/qwen2_5_vl_image_processor.h"
+#include "models/utils.h"
 
 namespace Generators {
 namespace test {
 
 struct EngineRunTestAccess {
+  static PrefixSnapshotCache* SnapshotCache(const Engine& engine) {
+    return engine.snapshot_cache_.get();
+  }
+
+  static EngineHealth Health(const Engine& engine) { return engine.health_; }
+  static std::pair<int64_t, int64_t> MtpShadowLengths(const Engine& engine, const Request& target) {
+    const auto& shadow = engine.mtp_requests_.at(&target);
+    return {shadow->CurrentSequenceLength(), shadow->ProcessedSequenceLength()};
+  }
+  static size_t IndexShareViewCount(const Engine& engine) {
+    return engine.mtp_indexshare_buffers_.views.size();
+  }
+  static bool HasGenericMtpBanks(const Engine& engine) {
+    return !engine.mtp_chain_state_.buffers.empty();
+  }
+  static Model& MtpModel(Engine& engine) { return *engine.mtp_model_; }
+  static State& DecoderState(ScheduledRequests& scheduled_requests) {
+    return *scheduled_requests.decoder_state_;
+  }
+
   static void PublishDraftResults(
       Engine& engine, std::span<Request* const> requests,
       const std::vector<std::vector<TargetTokenSelection>>& distributions) {
@@ -162,6 +191,484 @@ class ScopedFailingCheckpointDevice final : public DeviceInterface {
   std::function<bool()> failure_predicate_;
   size_t failure_count_{};
 };
+
+class NativeTensorReference {
+ public:
+  static NativeTensorReference Calibration(const std::filesystem::path& path, bool compare) {
+    auto calibration_path = path;
+    calibration_path += ".calibration";
+    return NativeTensorReference{calibration_path, compare};
+  }
+
+  NativeTensorReference(const std::filesystem::path& path, bool compare)
+      : compare_{compare} {
+    if (compare) {
+      input_.open(path, std::ios::binary);
+      if (!input_) throw std::runtime_error("Cannot open native tensor reference.");
+    } else {
+      output_.open(path, std::ios::binary | std::ios::trunc);
+      if (!output_) throw std::runtime_error("Cannot create native tensor reference.");
+    }
+  }
+
+  void Record(std::string_view name, std::span<const uint8_t> bytes) {
+    const std::string header = std::string{name} + " " + std::to_string(bytes.size()) + "\n";
+    if (total_bytes_ + header.size() + bytes.size() > 100ull * 1024 * 1024 * 1024)
+      throw std::runtime_error("Native tensor reference exceeds 100 GiB limit.");
+    if (compare_) {
+      std::string expected_header;
+      std::getline(input_, expected_header);
+      if (expected_header + "\n" != header)
+        throw std::runtime_error("Native reference record mismatch: " + std::string{name});
+      std::vector<uint8_t> expected(std::min<size_t>(bytes.size(), 1024 * 1024));
+      for (size_t offset = 0; offset < bytes.size(); offset += expected.size()) {
+        const size_t count = std::min(expected.size(), bytes.size() - offset);
+        input_.read(reinterpret_cast<char*>(expected.data()), count);
+        if (static_cast<size_t>(input_.gcount()) != count)
+          throw std::runtime_error("Truncated native reference: " + std::string{name});
+        const auto difference = std::mismatch(expected.begin(), expected.begin() + count,
+                                              bytes.begin() + offset);
+        if (difference.first != expected.begin() + count)
+          throw std::runtime_error("Native tensor mismatch: " + std::string{name} +
+                                   " byte " + std::to_string(offset + difference.first - expected.begin()));
+      }
+    } else {
+      output_.write(header.data(), header.size());
+      output_.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+      if (!output_) throw std::runtime_error("Native tensor reference write failed.");
+    }
+    total_bytes_ += header.size() + bytes.size();
+    ++records_;
+  }
+
+  void Tensor(const Model& model, std::string name, OrtValue& value,
+              size_t offset = 0, std::optional<size_t> count = std::nullopt) {
+    const auto info = value.GetTensorTypeAndShapeInfo();
+    const size_t size = Ort::SizeOf(info->GetElementType()) * info->GetElementCount();
+    const size_t length = count.value_or(size);
+    if (offset > size || length > size - offset)
+      throw std::runtime_error("Native capture tensor range exceeds storage.");
+    name += " type=" + std::to_string(info->GetElementType()) + " shape=";
+    for (const int64_t dimension : info->GetShape()) name += std::to_string(dimension) + ",";
+    auto bytes = std::span<uint8_t>{value.GetTensorMutableData<uint8_t>() + offset, length};
+    if (value.GetTensorMemoryInfo().GetDeviceType() == OrtMemoryInfoDeviceType_GPU) {
+      auto device_bytes = model.p_device_->WrapMemory<uint8_t>(bytes);
+      Record(name, device_bytes.CopyDeviceToCpu());
+    } else {
+      Record(name, bytes);
+    }
+  }
+
+  void Finish() {
+    if (compare_ && input_.peek() != std::char_traits<char>::eof())
+      throw std::runtime_error("Native reference contains unmatched trailing records.");
+    output_.flush();
+    std::cout << "NATIVE_REFERENCE records=" << records_ << " bytes=" << total_bytes_ << '\n';
+  }
+
+ private:
+  bool compare_{};
+  std::ifstream input_;
+  std::ofstream output_;
+  uint64_t total_bytes_{};
+  size_t records_{};
+};
+
+class NativeCaptureExecutor : public ModelExecutor {
+ public:
+  NativeCaptureExecutor(std::shared_ptr<Model> model,
+                        std::shared_ptr<CacheManager> cache,
+                        std::unique_ptr<ModelExecutor> executor,
+                        NativeTensorReference& reference, std::string role)
+      : model_{std::move(model)}, cache_{std::move(cache)}, executor_{std::move(executor)}, reference_{reference}, role_{std::move(role)} {}
+
+  bool SupportsDraftVerification() const override {
+    return executor_->SupportsDraftVerification();
+  }
+
+  void Decode(ScheduledRequests& requests, ExecutionContext& context) override {
+    const std::string prefix = role_ + "/" + std::to_string(step_++);
+    for (const auto& binding : context.fixed_state_bindings)
+      reference_.Tensor(*model_, prefix + "/committed/" + binding.input_name, *binding.input);
+    const auto snapshot = cache_->Snapshot();
+    State* cache_state = cache_->Cache();
+    if (cache_state && !snapshot.requests.empty()) {
+      if (requests.size() != 1 || snapshot.requests.size() != 1 ||
+          !snapshot.window_blocks.requests.empty())
+        throw std::runtime_error("Native capture requires one non-windowed request.");
+      const auto& committed = snapshot.requests.front();
+      for (size_t index = 0; index < cache_state->inputs_.size(); ++index) {
+        OrtValue* value = cache_state->inputs_[index];
+        const auto info = value->GetTensorTypeAndShapeInfo();
+        const auto shape = info->GetShape();
+        if (shape.size() != 4) continue;
+        if (static_cast<size_t>(shape[1]) != snapshot.block_size)
+          throw std::runtime_error("Native capture encountered unexpected KV layout.");
+        const size_t slot_bytes = shape[2] * shape[3] * Ort::SizeOf(info->GetElementType());
+        size_t remaining = committed.used_slots;
+        for (size_t block = 0; remaining; ++block) {
+          const size_t slots = std::min(remaining, snapshot.block_size);
+          reference_.Tensor(*model_, prefix + "/committed/" + cache_state->input_names_[index] + "/logical-block-" + std::to_string(block),
+                            *value, committed.block_ids.at(block) * snapshot.block_size * slot_bytes,
+                            slots * slot_bytes);
+          remaining -= slots;
+        }
+      }
+    }
+    executor_->Decode(requests, context);
+    State& state = EngineRunTestAccess::DecoderState(requests);
+    bool found_logits = false;
+    for (size_t index = 0; index < state.outputs_.size(); ++index) {
+      if (std::string_view{state.output_names_[index]} == model_->config_->model.decoder.outputs.logits) {
+        reference_.Tensor(*model_, prefix + "/logits", *state.outputs_[index]);
+        found_logits = true;
+      }
+    }
+    if (!found_logits) throw std::runtime_error("Native capture could not find raw decoder logits.");
+  }
+
+ private:
+  std::shared_ptr<Model> model_;
+  std::shared_ptr<CacheManager> cache_;
+  std::unique_ptr<ModelExecutor> executor_;
+  NativeTensorReference& reference_;
+  std::string role_;
+  size_t step_{};
+};
+
+class PackedStepCaptureExecutor : public ModelExecutor {
+ public:
+  PackedStepCaptureExecutor(std::shared_ptr<Model> model,
+                            std::unique_ptr<ModelExecutor> executor,
+                            NativeTensorReference& reference, int32_t teacher_token)
+      : model_{std::move(model)}, executor_{std::move(executor)}, reference_{reference}, teacher_token_{teacher_token} {}
+
+  void Decode(ScheduledRequests& requests, ExecutionContext& context) override {
+    if (requests.size() != 1)
+      throw std::runtime_error("Packed calibration capture requires one request.");
+    model_->p_device_->Synchronize();
+    const std::string prefix = "step/" + std::to_string(step_++);
+    std::vector<std::string_view> state_names;
+    for (const auto& binding : context.fixed_state_bindings) {
+      state_names.push_back(binding.input_name);
+      reference_.Tensor(*model_, prefix + "/pre/" + binding.input_name, *binding.input);
+    }
+    executor_->Decode(requests, context);
+    model_->p_device_->Synchronize();
+    State& state = EngineRunTestAccess::DecoderState(requests);
+    std::string layout;
+    for (size_t index = 0; index < state.inputs_.size(); ++index) {
+      const auto name = std::string_view{state.input_names_[index]};
+      if (std::find(state_names.begin(), state_names.end(), name) == state_names.end())
+        reference_.Tensor(*model_, prefix + "/feed/" + std::string{name}, *state.inputs_[index]);
+      layout += std::string{name} + " device=" +
+                std::to_string(state.inputs_[index]->GetTensorMemoryInfo().GetDeviceType()) + "\n";
+    }
+    OrtValue* logits = nullptr;
+    for (size_t index = 0; index < state.outputs_.size(); ++index) {
+      const auto name = std::string_view{state.output_names_[index]};
+      reference_.Tensor(*model_, prefix + "/post/" + std::string{name}, *state.outputs_[index]);
+      for (size_t input = 0; input < state.inputs_.size(); ++input)
+        if (state.outputs_[index]->GetTensorMutableData<uint8_t>() ==
+            state.inputs_[input]->GetTensorMutableData<uint8_t>())
+          layout += std::string{name} + " aliases=" + state.input_names_[input] + "\n";
+      if (name == model_->config_->model.decoder.outputs.logits)
+        logits = state.outputs_[index];
+    }
+    reference_.Record(prefix + "/layout",
+                      {reinterpret_cast<const uint8_t*>(layout.data()), layout.size()});
+    if (!logits || logits->GetTensorTypeAndShapeInfo()->GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT)
+      throw std::runtime_error("Teacher-forced capture requires FLOAT logits.");
+    if (requests[0]->IsChunkComplete()) {
+      const auto info = logits->GetTensorTypeAndShapeInfo();
+      const size_t vocabulary = static_cast<size_t>(info->GetShape().back());
+      if (teacher_token_ < 0 || static_cast<size_t>(teacher_token_) >= vocabulary)
+        throw std::runtime_error("Teacher token is outside the vocabulary.");
+      auto forced = model_->p_device_->WrapMemory<float>(
+          {logits->GetTensorMutableData<float>(), info->GetElementCount()});
+      auto cpu = forced.CpuSpan();
+      std::fill(cpu.begin(), cpu.end(), 0.0f);
+      for (size_t row = 0; row < cpu.size() / vocabulary; ++row)
+        cpu[row * vocabulary + teacher_token_] = 1.0f;
+      forced.CopyCpuToDevice();
+      model_->p_device_->Synchronize();
+    }
+  }
+
+ private:
+  std::shared_ptr<Model> model_;
+  std::unique_ptr<ModelExecutor> executor_;
+  NativeTensorReference& reference_;
+  int32_t teacher_token_;
+  size_t step_{};
+};
+
+TEST(EngineNativeCaptureTest, PackedImageContinuationCalibrationTrace) {
+  const char* model_path = std::getenv("GENAI_NATIVE_CAPTURE_MODEL");
+  const char* reference_path = std::getenv("GENAI_NATIVE_CAPTURE_REFERENCE");
+  const char* image_path = std::getenv("GENAI_NATIVE_CAPTURE_IMAGE");
+  if (!model_path || !*model_path || !reference_path || !*reference_path || !image_path || !*image_path)
+    GTEST_SKIP() << "Set native capture model, reference and image paths for real calibration validation.";
+  auto config = CreateConfig(GetOrtEnv(), model_path);
+  const char* overlay = std::getenv("GENAI_NATIVE_CAPTURE_CONFIG_OVERLAY");
+  if (overlay && *overlay)
+    OverlayConfig(*config, overlay);
+  auto model = CreateModel(GetOrtEnv(), std::move(config));
+  Tokenizer tokenizer{*model->config_};
+  const auto teacher = tokenizer.Encode("x");
+  ASSERT_EQ(teacher.size(), 1u);
+  ASSERT_EQ(std::find(model->config_->model.eos_token_id.begin(),
+                      model->config_->model.eos_token_id.end(), teacher[0]),
+            model->config_->model.eos_token_id.end());
+  const char* compare = std::getenv("GENAI_NATIVE_CAPTURE_COMPARE");
+  auto reference = NativeTensorReference::Calibration(reference_path, compare && std::string_view{compare} == "1");
+  auto dependencies = Engine::CreateDependencies(model);
+  ASSERT_FALSE(dependencies.mtp_model_executor);
+  dependencies.model_executor = std::make_unique<PackedStepCaptureExecutor>(
+      model, std::move(dependencies.model_executor), reference, teacher[0]);
+  auto engine = std::make_shared<Engine>(model, std::move(dependencies));
+  auto request = CreateEngineRequest(engine, 512);
+  const std::array<const char*, 1> paths{image_path};
+  auto images = LoadImages(paths);
+  std::string prompt;
+  while (tokenizer.Encode(prompt.c_str()).size() < 250)
+    prompt += "x ";
+  prompt += "<|vision_start|><|image_pad|><|vision_end|>\nDescribe the image.";
+  const std::array<std::string, 3> prompts{prompt, "\nExplain the code.", "\nCheck this image: <|vision_start|><|image_pad|><|vision_end|>"};
+  for (size_t turn = 0; turn < prompts.size(); ++turn) {
+    TurnOptions options;
+    options.do_sample = false;
+    options.max_generated_tokens = 3;
+    const auto turn_id = request->BeginTurn(prompts[turn], options, turn == 1 ? nullptr : images.get());
+    ASSERT_EQ(turn_id, turn + 1);
+    size_t tokens = 0;
+    bool finished = false;
+    size_t runs = 0;
+    while (engine->HasPendingRequests()) {
+      ASSERT_LT(runs++, 2048u);
+      const auto event = RunOne(*engine);
+      ASSERT_FALSE(event.flags & EngineEventFlagFailed);
+      if (event.flags & EngineEventFlagToken) {
+        EXPECT_EQ(event.token, teacher[0]);
+        ++tokens;
+      }
+      if (event.flags & EngineEventFlagTurnFinished)
+        finished = true;
+    }
+    ASSERT_TRUE(finished);
+    EXPECT_EQ(tokens, 3u);
+  }
+  EXPECT_EQ(engine->GetSpeculativeStats().draft_forward_passes, 0u);
+  engine->CloseRequest(request);
+  reference.Finish();
+}
+
+TEST(EngineNativeCaptureTest, Bf16PixelsUseSourceNearestEvenRounding) {
+  const char* model_path = std::getenv("GENAI_NATIVE_CAPTURE_MODEL");
+  const char* image_path = std::getenv("GENAI_NATIVE_CAPTURE_IMAGE");
+  if (!model_path || !*model_path || !image_path || !*image_path)
+    GTEST_SKIP() << "Set native capture model and image paths for actual pixel conversion validation.";
+  auto config = CreateConfig(GetOrtEnv(), model_path);
+  const char* overlay = std::getenv("GENAI_NATIVE_CAPTURE_CONFIG_OVERLAY");
+  if (overlay && *overlay)
+    OverlayConfig(*config, overlay);
+  auto model = std::dynamic_pointer_cast<DecoderOnly_Model>(
+      CreateModel(GetOrtEnv(), std::move(config)));
+  ASSERT_TRUE(model);
+  ASSERT_TRUE(model->vision_);
+  LingImageProcessor float_processor{*model->config_, model->session_info_};
+  LingImageProcessor bf16_processor{*model->config_, model->vision_->session_info};
+  const std::array<const char*, 1> paths{image_path};
+  auto images = LoadImages(paths);
+  const Tokenizer tokenizer{*model->config_};
+  const std::string prompt = "<|vision_start|><|image_pad|><|vision_end|>";
+  const Payload payload{prompt, {}, images.get(), nullptr};
+  const auto floating = float_processor.Process(tokenizer, payload);
+  const auto bf16 = bf16_processor.Process(tokenizer, payload);
+  const auto& input = *floating->at(std::string{Config::Defaults::PixelValuesName});
+  const auto& actual = *bf16->at(std::string{Config::Defaults::PixelValuesName});
+  ASSERT_EQ(input.GetType(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
+  ASSERT_EQ(actual.GetType(), ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
+  ASSERT_EQ(input.GetShape(), actual.GetShape());
+  const auto count = input.GetElementCount();
+  const auto* source = input.GetData<float>();
+  const auto* converted = actual.GetData<uint16_t>();
+  size_t mismatches = 0;
+  for (size_t index = 0; index < count; ++index) {
+    const float value = source[index];
+    ASSERT_TRUE(std::isfinite(value));
+    const uint16_t truncated = Float32ToBFloat16(value);
+    const uint16_t adjacent = static_cast<uint16_t>(truncated + 1u);
+    const float truncated_distance = std::abs(value - BFloat16ToFloat32(truncated));
+    const float adjacent_distance = std::abs(value - BFloat16ToFloat32(adjacent));
+    const uint16_t expected = truncated_distance < adjacent_distance || (truncated_distance == adjacent_distance && (truncated & 1u) == 0) ? truncated : adjacent;
+    if (converted[index] != expected)
+      ++mismatches;
+  }
+  EXPECT_EQ(mismatches, 0u);
+}
+
+TEST(EngineNativeCaptureTest, StreamedBytesDetectMismatch) {
+  const auto path = std::filesystem::temp_directory_path() /
+                    ("genai-native-reference-" + std::to_string(std::random_device{}()) + ".bin");
+  const std::array<uint8_t, 3> original{1, 2, 3};
+  {
+    NativeTensorReference reference{path, false};
+    reference.Record("tensor", original);
+    reference.Finish();
+  }
+  {
+    NativeTensorReference reference{path, true};
+    EXPECT_NO_THROW(reference.Record("tensor", original));
+    EXPECT_NO_THROW(reference.Finish());
+  }
+  {
+    NativeTensorReference reference{path, true};
+    const std::array<uint8_t, 3> changed{1, 4, 3};
+    EXPECT_THROW(reference.Record("tensor", changed), std::runtime_error);
+  }
+  std::filesystem::remove(path);
+}
+
+TEST(EngineNativeCaptureTest, CalibrationReferencePreservesLifecycleAndComparison) {
+  const auto path = std::filesystem::temp_directory_path() /
+                    ("genai-native-reference-" + std::to_string(std::random_device{}()) + ".bin");
+  auto calibration_path = path;
+  calibration_path += ".calibration";
+  const std::array<uint8_t, 3> lifecycle{1, 2, 3};
+  const std::array<uint8_t, 3> calibration{4, 5, 6};
+  {
+    NativeTensorReference reference{path, false};
+    reference.Record("tensor", lifecycle);
+    reference.Finish();
+  }
+  EXPECT_THROW(NativeTensorReference::Calibration(path, true), std::runtime_error);
+  EXPECT_FALSE(std::filesystem::exists(calibration_path));
+  {
+    auto reference = NativeTensorReference::Calibration(path, false);
+    reference.Record("tensor", calibration);
+    reference.Finish();
+  }
+  {
+    NativeTensorReference reference{path, true};
+    EXPECT_NO_THROW(reference.Record("tensor", lifecycle));
+    EXPECT_NO_THROW(reference.Finish());
+  }
+  {
+    auto reference = NativeTensorReference::Calibration(path, true);
+    EXPECT_NO_THROW(reference.Record("tensor", calibration));
+    EXPECT_NO_THROW(reference.Finish());
+  }
+  {
+    auto reference = NativeTensorReference::Calibration(path, true);
+    EXPECT_THROW(reference.Record("tensor", lifecycle), std::runtime_error);
+  }
+  std::filesystem::remove(path);
+  std::filesystem::remove(calibration_path);
+}
+
+size_t NativeCaptureCount(const char* value, size_t fallback) {
+  if (!value || !*value) return fallback;
+  const std::string_view text{value};
+  size_t count{};
+  const auto parsed = std::from_chars(text.data(), text.data() + text.size(), count);
+  if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() || count == 0 || count > 262144)
+    throw std::runtime_error("Native capture count must be an integer between 1 and 262144.");
+  return count;
+}
+
+TEST(EngineNativeCaptureTest, CaptureCountsRejectInvalidValues) {
+  EXPECT_EQ(NativeCaptureCount(nullptr, 512), 512u);
+  EXPECT_EQ(NativeCaptureCount("", 512), 512u);
+  EXPECT_EQ(NativeCaptureCount("2048", 512), 2048u);
+  EXPECT_EQ(NativeCaptureCount("262144", 512), 262144u);
+  for (const char* value : {"0", "-1", " 512", "512x", "262145", "18446744073709551616"})
+    EXPECT_THROW(NativeCaptureCount(value, 512), std::runtime_error);
+}
+
+TEST(EngineNativeCaptureTest, RealModelLifecycleLogitsAndCommittedState) {
+  const char* model_path = std::getenv("GENAI_NATIVE_CAPTURE_MODEL");
+  const char* reference_path = std::getenv("GENAI_NATIVE_CAPTURE_REFERENCE");
+  if (!model_path || !*model_path || !reference_path || !*reference_path)
+    GTEST_SKIP() << "Set GENAI_NATIVE_CAPTURE_MODEL and GENAI_NATIVE_CAPTURE_REFERENCE for actual-model validation.";
+  const size_t prompt_tokens = NativeCaptureCount(std::getenv("GENAI_NATIVE_CAPTURE_PROMPT_TOKENS"), 512);
+  const size_t session_tokens = NativeCaptureCount(std::getenv("GENAI_NATIVE_CAPTURE_SESSION_TOKENS"), 4096);
+  ASSERT_LE(prompt_tokens + 512, session_tokens);
+  std::cout << "NATIVE_BOUNDS prompt=" << prompt_tokens << " session=" << session_tokens << " width=3\n";
+  const char* compare = std::getenv("GENAI_NATIVE_CAPTURE_COMPARE");
+  NativeTensorReference reference{reference_path, compare && std::string_view{compare} == "1"};
+  auto config = CreateConfig(GetOrtEnv(), model_path);
+  const char* overlay = std::getenv("GENAI_NATIVE_CAPTURE_CONFIG_OVERLAY");
+  if (overlay && *overlay) {
+    OverlayConfig(*config, overlay);
+    std::cout << "NATIVE_CONFIG_OVERLAY " << overlay << '\n';
+  }
+  config->speculative.max_draft_tokens = 3;
+  auto model = CreateModel(GetOrtEnv(), std::move(config));
+  auto dependencies = Engine::CreateDependencies(model);
+  dependencies.model_executor = std::make_unique<NativeCaptureExecutor>(
+      model, dependencies.cache_manager, std::move(dependencies.model_executor), reference, "target");
+  if (dependencies.mtp_model_executor)
+    dependencies.mtp_model_executor = std::make_unique<NativeCaptureExecutor>(
+        dependencies.mtp_model, dependencies.mtp_cache_manager,
+        std::move(dependencies.mtp_model_executor), reference, "mtp");
+  auto engine = std::make_shared<Engine>(model, std::move(dependencies));
+  auto request = CreateEngineRequest(engine, session_tokens);
+  Tokenizer tokenizer{*model->config_};
+  std::string text;
+  for (size_t repeat = 0; repeat < prompt_tokens; ++repeat)
+    text += "Write a Python function that merges sorted integer lists without modifying either input. ";
+  auto prompt = tokenizer.Encode(text.c_str());
+  ASSERT_GE(prompt.size(), prompt_tokens);
+  prompt.resize(prompt_tokens);
+  const auto continuation = tokenizer.Encode("\nContinue with an explanation of time complexity.");
+  auto turn = [&](std::string label, std::span<const int32_t> tokens, size_t limit, bool cancel = false) {
+    TurnOptions options;
+    options.do_sample = false;
+    options.max_generated_tokens = limit;
+    const uint64_t turn_id = request->BeginTurn(tokens, options);
+    size_t emitted = 0;
+    bool cancelled = false;
+    bool finished = false;
+    while (engine->HasPendingRequests()) {
+      const auto event = RunOne(*engine);
+      if (event.flags & EngineEventFlagFailed) throw std::runtime_error("Native capture request failed.");
+      const std::array<uint64_t, 5> values{event.turn_id, event.flags,
+                                           static_cast<uint64_t>(static_cast<uint32_t>(event.token)),
+                                           static_cast<uint64_t>(event.finish_reason),
+                                           static_cast<uint64_t>(request->ProcessedSequenceLength())};
+      reference.Record(label + "/event",
+                       std::span<const uint8_t>{reinterpret_cast<const uint8_t*>(values.data()), sizeof(values)});
+      if (event.flags & EngineEventFlagToken) ++emitted;
+      if (event.flags & EngineEventFlagTurnFinished) finished = true;
+      if (cancel && !cancelled && emitted >= 6) {
+        if (!engine->CancelRequest(request, turn_id)) throw std::runtime_error("Native capture cancellation failed.");
+        cancelled = true;
+      }
+    }
+    if (!finished || !emitted || (cancel && !cancelled))
+      throw std::runtime_error("Native capture lifecycle coverage incomplete.");
+    return turn_id;
+  };
+  turn("initial", prompt, 32);
+  turn("continuation", continuation, 24);
+  const auto discarded = turn("discarded", continuation, 16);
+  request->RewindToStartOfTurn(discarded);
+  turn("after_rewind", continuation, 24);
+  turn("cancelled", continuation, 64, true);
+  turn("after_cancel", continuation, 24);
+  turn("final_state_probe", continuation, 1);
+  const auto stats = engine->GetSpeculativeStats();
+  EXPECT_GT(stats.partial_accept_rounds, 0u);
+  EXPECT_GT(stats.zero_accept_rounds, 0u);
+  EXPECT_GT(stats.full_accept_rounds, 0u);
+  EXPECT_EQ(stats.mtp_failures, 0u);
+  EXPECT_EQ(stats.standard_fallback_steps, 0u);
+  std::cout << "NATIVE_ROUNDS partial=" << stats.partial_accept_rounds << " zero="
+            << stats.zero_accept_rounds << " full=" << stats.full_accept_rounds << '\n';
+  engine->CloseRequest(request);
+  reference.Finish();
+}
 
 class TestBarrier {
  public:
@@ -481,6 +988,71 @@ class EngineRunTest : public ::testing::Test {
 
   std::shared_ptr<Model> model_;
 };
+
+TEST_F(EngineRunTest, StaticAndDynamicCompletionPreserveTerminalEosIdentity) {
+  for (const bool dynamic : {false, true}) {
+    auto model = LoadDummyDecoderModel();
+    model->config_->model.eos_token_id = {0, 2};
+    for (const int32_t eos : {0, 2}) {
+      SCOPED_TRACE(::testing::Message() << "dynamic " << dynamic << ", EOS " << eos);
+      auto engine = dynamic
+                        ? MakeDoublesEngine(model, /*capacity=*/1, /*forced_token=*/7)
+                        : MakeStaticDoublesEngine(model, /*capacity=*/1, /*forced_token=*/7);
+      const auto prompt = Prompt(10);
+      auto request = CreateRequestWithPrompt(engine.engine, prompt);
+      const auto token_event = RunOne(*engine.engine);
+      ASSERT_EQ(token_event.flags, EngineEventFlagToken);
+      EXPECT_EQ(token_event.token, 7);
+      EXPECT_EQ(token_event.terminal_token_id, -1);
+
+      engine.executor->SetForcedToken(eos);
+      const auto completed = RunOne(*engine.engine);
+      EXPECT_EQ(completed.flags, EngineEventFlagTurnFinished);
+      EXPECT_EQ(completed.finish_reason, GenerationFinishReason::EosToken);
+      EXPECT_EQ(completed.terminal_token_id, eos);
+      EXPECT_EQ(completed.usage.prompt_tokens, prompt.size());
+      EXPECT_EQ(completed.usage.generated_tokens, 1u);
+      auto expected_tokens = prompt;
+      expected_tokens.push_back(7);
+      EXPECT_EQ(std::vector<int32_t>(request->TokensCpu().begin(), request->TokensCpu().end()),
+                expected_tokens);
+      EXPECT_EQ(request->CurrentSequenceLength(), expected_tokens.size());
+      EXPECT_EQ(request->TurnGeneratedTokens(), 1u);
+      request->Close();
+    }
+  }
+}
+
+TEST(EngineSnapshotCacheTest, PolicyPreservesLegacyDefaultsAndIsOwnedByTheEngine) {
+  auto model = CreateModel(GetOrtEnv(), MODEL_PATH "engine/synthetic-composite");
+  auto& batching = *model->config_->engine.dynamic_batching;
+  EXPECT_FALSE(batching.prefix_caching.has_value());
+  auto no_budget = Engine::CreateDependencies(model);
+  EXPECT_NE(no_budget.snapshot_cache, nullptr);
+  batching.snapshot_cache.ram_bytes = 1024;
+  auto implicit_enabled = Engine::CreateDependencies(model);
+  EXPECT_NE(implicit_enabled.snapshot_cache, nullptr);
+  batching.snapshot_cache.ram_bytes = 0;
+  batching.snapshot_cache.explicitly_set = true;
+  auto explicit_zero = Engine::CreateDependencies(model);
+  EXPECT_EQ(explicit_zero.snapshot_cache, nullptr);
+  batching.prefix_caching = false;
+  batching.snapshot_cache.ram_bytes = 1024;
+  auto disabled = Engine::CreateDependencies(model);
+  EXPECT_EQ(disabled.snapshot_cache, nullptr);
+  batching.prefix_caching = true;
+  auto dependencies = Engine::CreateDependencies(model);
+  ASSERT_NE(dependencies.snapshot_cache, nullptr);
+  std::weak_ptr<PrefixSnapshotCache> policy = dependencies.snapshot_cache;
+  {
+    Engine engine{model, std::move(dependencies)};
+    EXPECT_EQ(EngineRunTestAccess::SnapshotCache(engine), policy.lock().get());
+  }
+  EXPECT_TRUE(policy.expired());
+  batching.max_snapshots = 0;
+  auto no_snapshots = Engine::CreateDependencies(model);
+  EXPECT_EQ(no_snapshots.snapshot_cache, nullptr);
+}
 
 TEST_F(EngineRunTest, ReleasesConsumedRestoreLeasesBeforeTheNextCapture) {
   auto engine = MakeDoublesEngine(model_, /*capacity=*/2, EosToken(*model_));
@@ -2392,6 +2964,104 @@ TEST_F(EngineRunTest, MixedRunRollbackPreservesProgressAndCacheResidents) {
   EXPECT_EQ(engine.cache->AllocatedCount(), 2u);
 }
 
+TEST_F(EngineRunTest, SpeculativeTraceReadsAndRestoresProcessEnvironment) {
+  const int32_t eos = EosToken(*model_);
+  const int32_t filler = eos == 5 ? 6 : 5;
+  const auto has_trace = [&]() {
+    auto engine = MakeDoublesEngine(model_, 8, filler);
+    engine.cache->SetMaxDraftTokensPerStep(1);
+    auto request = CreateRequestWithPrompt(engine.engine, Prompt(10));
+    EXPECT_EQ(RunOne(*engine.engine).request, request);
+    request->SetDraftTokens(std::vector<int32_t>{11});
+    engine.executor->SetVerifyRowTokens({12, 13});
+    ::testing::internal::CaptureStdout();
+    std::array<EngineEvent, 2> events;
+    EXPECT_NO_THROW(static_cast<void>(engine.engine->Run(events)));
+    return ::testing::internal::GetCapturedStdout().find("SpeculativeTrace") != std::string::npos;
+  };
+
+  ScopedEnvironmentVariable initially_disabled{"ORT_GENAI_TRACE_SPECULATIVE", "0"};
+  EXPECT_FALSE(has_trace());
+  {
+    ScopedEnvironmentVariable enabled{"ORT_GENAI_TRACE_SPECULATIVE", "1"};
+    EXPECT_TRUE(has_trace());
+    {
+      ScopedEnvironmentVariable disabled{"ORT_GENAI_TRACE_SPECULATIVE", "0"};
+      EXPECT_FALSE(has_trace());
+    }
+    EXPECT_TRUE(has_trace());
+  }
+  EXPECT_FALSE(has_trace());
+}
+
+TEST_F(EngineRunTest, SpeculativeTraceDownloadsSharedBuffersOnce) {
+  const auto copy_counts = [](bool tracing) {
+    CountingCudaDevice device;
+    auto model = LoadDummyDecoderModel();
+    model->p_device_inputs_ = &device;
+    const int32_t eos = EosToken(*model);
+    const int32_t filler = eos == 5 ? 6 : 5;
+    auto engine = MakeDoublesEngine(model, 8, filler);
+    engine.cache->SetMaxDraftTokensPerStep(3);
+    auto first = CreateRequestWithPrompt(engine.engine, Prompt(10));
+    auto second = CreateRequestWithPrompt(engine.engine, Prompt(10));
+    std::array<EngineEvent, 2> prefill;
+    EXPECT_EQ(engine.engine->Run(prefill), 2u);
+    first->SetDraftTokens(std::vector<int32_t>{11, 12, 13});
+    second->SetDraftTokens(std::vector<int32_t>{15, 16, 17});
+    engine.executor->SetVerifyRowTokens({11, 12, 13, 14, 15, 16, 17, 18});
+    device.state->device_to_host_copies = 0;
+    device.state->argmax_rows.clear();
+
+    ScopedEnvironmentVariable trace_enabled{"ORT_GENAI_TRACE_SPECULATIVE", tracing ? "1" : "0"};
+    ::testing::internal::CaptureStdout();
+    std::array<EngineEvent, 8> events;
+    EXPECT_EQ(engine.engine->Run(events), 8u);
+    const auto output = ::testing::internal::GetCapturedStdout();
+    EXPECT_EQ(output.find("SpeculativeTrace") != std::string::npos, tracing);
+    return std::pair{device.state->device_to_host_copies, !device.state->argmax_rows.empty()};
+  };
+
+  const auto [without_trace, device_argmax] = copy_counts(false);
+  const auto [with_trace, traced_device_argmax] = copy_counts(true);
+  EXPECT_EQ(traced_device_argmax, device_argmax);
+  EXPECT_EQ(with_trace, without_trace + static_cast<size_t>(device_argmax));
+}
+
+TEST_F(EngineRunTest, SpeculativeTraceOrdersNonFiniteScores) {
+  const int32_t eos = EosToken(*model_);
+  const int32_t filler = eos == 5 ? 6 : 5;
+  auto engine = MakeDoublesEngine(model_, 8, filler);
+  engine.cache->SetMaxDraftTokensPerStep(1);
+  auto request = CreateRequestWithPrompt(engine.engine, Prompt(10));
+  ASSERT_EQ(RunOne(*engine.engine).request, request);
+
+  const size_t vocab_size = static_cast<size_t>(model_->config_->model.vocab_size);
+  ASSERT_GT(vocab_size, 11u);
+  const float infinity = std::numeric_limits<float>::infinity();
+  std::vector<float> scores(vocab_size, std::numeric_limits<float>::quiet_NaN());
+  scores[2] = scores[4] = infinity;
+  scores[1] = scores[3] = 3.0f;
+  scores[6] = -5.0f;
+  scores[7] = scores[8] = -infinity;
+  std::vector<float> bonus(vocab_size, -infinity);
+  bonus[filler] = 1.0f;
+  request->SetDraftTokens(std::vector<int32_t>{11});
+  engine.executor->SetVerifyRowLogits({scores, bonus});
+
+  ScopedEnvironmentVariable trace_enabled{"ORT_GENAI_TRACE_SPECULATIVE", "1"};
+  ::testing::internal::CaptureStdout();
+  std::array<EngineEvent, 2> events;
+  EXPECT_NO_THROW(static_cast<void>(engine.engine->Run(events)));
+  const auto trace_output = ::testing::internal::GetCapturedStdout();
+  EXPECT_NE(trace_output.find("SpeculativeTrace {\"event\":\"verify\""), std::string::npos);
+  EXPECT_NE(trace_output.find("\"draft_logit\":null"), std::string::npos);
+  EXPECT_NE(trace_output.find("\"target_logit\":null"), std::string::npos);
+  EXPECT_NE(trace_output.find(
+                "\"top\":[[2,null],[4,null],[1,3],[3,3],[6,-5],[7,null],[8,null],[0,null]]"),
+            std::string::npos);
+}
+
 TEST_F(EngineRunTest, SpeculativeRunKeepsAcceptedPrefixAndEmitsAllTokens) {
   const int32_t eos = EosToken(*model_);
   const int32_t filler = eos == 5 ? 6 : 5;
@@ -2483,8 +3153,8 @@ TEST_F(EngineRunTest, FailedTurnDiscardsPendingDraftsAndTheNextTurnPolicyGoverns
   }
   EXPECT_EQ(reused->PendingDraftTokenCount(), 0u);
 
-  // The next turn masks end-of-stream until it has generated three tokens, one of the policies that
-  // makes a turn ineligible for drafting at all.
+  // The next turn masks end-of-stream until it has generated three tokens. Old proposals must
+  // still be discarded even though the new turn can verify fresh drafts with its own EOS floor.
   engine.executor->SetVerifyRowTokens({});
   engine.executor->SetForcedToken(eos);
   const size_t prefix_commits_before = engine.cache->prefix_commits.size();
@@ -2494,7 +3164,7 @@ TEST_F(EngineRunTest, FailedTurnDiscardsPendingDraftsAndTheNextTurnPolicyGoverns
   floored_turn.max_generated_tokens = 3;
   reused->BeginTurn(std::vector<int32_t>{7}, floored_turn);
   EXPECT_EQ(reused->PendingDraftTokenCount(), 0u);
-  EXPECT_NE(reused->DraftTokenValidationError(), nullptr);
+  EXPECT_EQ(reused->DraftTokenValidationError(), nullptr);
   EXPECT_THROW(reused->SetDraftTokens(std::vector<int32_t>{21, 22, 23}),
                std::runtime_error);
 
@@ -2518,6 +3188,125 @@ TEST_F(EngineRunTest, FailedTurnDiscardsPendingDraftsAndTheNextTurnPolicyGoverns
   }
   EXPECT_EQ(reused->FinishReason(), GenerationFinishReason::TurnLimit);
   EXPECT_EQ(engine.cache->prefix_commits.size(), prefix_commits_before);
+}
+
+TEST_F(EngineRunTest, SpeculativeMinimumMasksEosPerVerificationRow) {
+  const int32_t eos = EosToken(*model_);
+  const int32_t filler = eos == 11 ? 12 : 11;
+  for (const bool sampled : {false, true}) {
+    for (const bool bonus_below_floor : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "sampled=" << sampled
+                                        << ", bonus_below_floor=" << bonus_below_floor);
+      auto engine = MakeDoublesEngine(model_, /*capacity=*/8, filler);
+      engine.cache->SetMaxDraftTokensPerStep(3);
+      TurnOptions options;
+      options.do_sample = sampled;
+      if (sampled) {
+        options.top_k = 2;
+        options.top_p = 0.0f;
+        options.seed = 13;
+      }
+      options.min_generated_tokens = bonus_below_floor ? 4 : 3;
+      options.max_generated_tokens = 8;
+      auto request = CreateRequestWithPrompt(engine.engine, Prompt(10), options);
+      ASSERT_EQ(RunOne(*engine.engine).token, filler);
+      ASSERT_EQ(request->DraftTokenValidationError(), nullptr);
+
+      std::vector<int32_t> drafts{filler, filler};
+      if (!bonus_below_floor) {
+        drafts.push_back(eos);
+      }
+      request->SetDraftTokens(drafts);
+      std::vector<float> row(model_->config_->model.vocab_size, -1000.0f);
+      row[eos] = 1000.0f;
+      row[filler] = 100.0f;
+      engine.executor->SetVerifyRowLogits(
+          std::vector<std::vector<float>>(drafts.size() + 1, row));
+      std::array<EngineEvent, 8> events;
+      const size_t count = engine.engine->Run(events);
+      EXPECT_EQ(count, bonus_below_floor ? 3u : 2u);
+      for (size_t i = 0; i < count; ++i) {
+        EXPECT_TRUE(events[i].flags & EngineEventFlagToken);
+        EXPECT_EQ(events[i].token, filler);
+      }
+      EXPECT_EQ(request->TurnGeneratedTokens(), options.min_generated_tokens);
+      EXPECT_EQ(request->IsTurnComplete(), !bonus_below_floor);
+      if (!bonus_below_floor) {
+        EXPECT_EQ(request->FinishReason(), GenerationFinishReason::EosToken);
+      }
+      ASSERT_EQ(engine.cache->prefix_commits.size(), 1u);
+      EXPECT_TRUE(ValidateRequestInvariants(request->Snapshot()).empty());
+
+      if (bonus_below_floor) {
+        engine.executor->SetVerifyRowLogits({});
+        engine.executor->SetForcedToken(eos);
+        const auto terminal = RunOne(*engine.engine);
+        EXPECT_TRUE(terminal.flags & EngineEventFlagTurnFinished);
+        EXPECT_EQ(request->FinishReason(), GenerationFinishReason::EosToken);
+        EXPECT_EQ(request->TurnGeneratedTokens(), 4u);
+      }
+    }
+  }
+}
+
+TEST_F(EngineRunTest, SpeculativeMinimumPersistsCpuMasksForDeviceBackedRows) {
+  CountingCudaDevice inputs(DeviceType::WEBGPU);
+  inputs.state->separate_host_mirror = true;
+  struct RestoreInputDevice {
+    Model& model;
+    DeviceInterface* original;
+    ~RestoreInputDevice() { model.p_device_inputs_ = original; }
+  } restore{*model_, model_->p_device_inputs_};
+  model_->p_device_inputs_ = &inputs;
+  ASSERT_EQ(model_->p_device_scoring_->GetType(), DeviceType::CPU);
+  const int32_t eos = EosToken(*model_);
+  const int32_t filler = eos == 11 ? 12 : 11;
+  for (const bool sampled : {false, true}) {
+    for (const bool bonus_below_floor : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "sampled=" << sampled
+                                        << ", bonus_below_floor=" << bonus_below_floor);
+      auto engine = MakeDoublesEngine(model_, /*capacity=*/8, filler);
+      engine.cache->SetMaxDraftTokensPerStep(3);
+      TurnOptions options;
+      options.do_sample = sampled;
+      options.top_k = sampled ? 2 : 1;
+      options.top_p = 0.0f;
+      options.seed = 13;
+      options.min_generated_tokens = bonus_below_floor ? 4 : 3;
+      options.max_generated_tokens = 8;
+      auto request = CreateRequestWithPrompt(engine.engine, Prompt(10), options);
+      ASSERT_EQ(RunOne(*engine.engine).token, filler);
+      std::vector<int32_t> drafts{filler, filler};
+      if (!bonus_below_floor) drafts.push_back(eos);
+      request->SetDraftTokens(drafts);
+      std::vector<float> row(model_->config_->model.vocab_size, -1000.0f);
+      row[eos] = 1000.0f;
+      row[filler] = 100.0f;
+      engine.executor->SetVerifyRowLogits(
+          std::vector<std::vector<float>>(drafts.size() + 1, row));
+      const auto uploads_before = inputs.state->host_to_device_copies;
+      std::array<EngineEvent, 8> events;
+      const size_t count = engine.engine->Run(events);
+      ASSERT_EQ(count, bonus_below_floor ? 3u : 2u);
+      for (size_t i = 0; i < count; ++i) {
+        EXPECT_TRUE(events[i].flags & EngineEventFlagToken);
+        EXPECT_EQ(events[i].token, filler);
+      }
+      EXPECT_EQ(request->TurnGeneratedTokens(), options.min_generated_tokens);
+      EXPECT_EQ(request->IsTurnComplete(), !bonus_below_floor);
+      // One upload creates the scripted logits; every masked verification row needs another.
+      EXPECT_GE(inputs.state->host_to_device_copies - uploads_before,
+                bonus_below_floor ? 4u : 3u);
+      EXPECT_TRUE(ValidateRequestInvariants(request->Snapshot()).empty());
+      if (bonus_below_floor) {
+        engine.executor->SetVerifyRowLogits({});
+        engine.executor->SetForcedToken(eos);
+        EXPECT_TRUE(RunOne(*engine.engine).flags & EngineEventFlagTurnFinished);
+      }
+      EXPECT_EQ(request->FinishReason(), GenerationFinishReason::EosToken);
+      EXPECT_EQ(request->TurnGeneratedTokens(), options.min_generated_tokens);
+    }
+  }
 }
 
 TEST_F(EngineRunTest, SampledSpeculativeRunKeepsAcceptedPrefixAndCorrection) {
@@ -2928,35 +3717,45 @@ TEST_F(EngineRunTest, CancelClearsPendingDraftsBeforeContinuation) {
 }
 
 TEST_F(EngineRunTest, SpeculativeRunStopsAtAcceptedEos) {
-  const int32_t eos = EosToken(*model_);
-  const int32_t filler = eos == 5 ? 6 : 5;
-  auto engine = MakeDoublesEngine(model_, /*capacity=*/8, filler);
-  engine.cache->SetMaxDraftTokensPerStep(3);
+  model_->config_->model.eos_token_id = {0, 2};
+  for (const int32_t eos : {0, 2}) {
+    SCOPED_TRACE(::testing::Message() << "EOS " << eos);
+    const int32_t filler = eos == 5 ? 6 : 5;
+    auto engine = MakeDoublesEngine(model_, /*capacity=*/8, filler);
+    engine.cache->SetMaxDraftTokensPerStep(3);
 
-  auto request =
-      CreateRequestWithPrompt(engine.engine, Prompt(10));
-  ASSERT_EQ(RunOne(*engine.engine).request, request);
-  const int64_t length_after_prefill = request->CurrentSequenceLength();
-  const size_t generated_after_prefill = request->TurnGeneratedTokens();
+    auto request =
+        CreateRequestWithPrompt(engine.engine, Prompt(10));
+    ASSERT_EQ(RunOne(*engine.engine).request, request);
+    const int64_t length_after_prefill = request->CurrentSequenceLength();
+    const size_t generated_after_prefill = request->TurnGeneratedTokens();
 
-  request->SetDraftTokens(std::vector<int32_t>{11, eos, 13});
-  engine.executor->SetVerifyRowTokens({11, eos, 13, 25});
+    request->SetDraftTokens(std::vector<int32_t>{11, eos, 13});
+    engine.executor->SetVerifyRowTokens({11, eos, 13, 25});
 
-  const auto event = RunOne(*engine.engine);
+    const auto event = RunOne(*engine.engine);
 
-  EXPECT_EQ(event.request, request);
-  EXPECT_EQ(
-      event.flags,
-      EngineEventFlagToken | EngineEventFlagTurnFinished);
-  EXPECT_EQ(event.token, 11);
-  EXPECT_EQ(event.finish_reason, GenerationFinishReason::EosToken);
-  EXPECT_EQ(request->status_, RequestStatus::TurnComplete);
-  EXPECT_EQ(request->FinishReason(), GenerationFinishReason::EosToken);
-  EXPECT_EQ(request->CurrentSequenceLength(), length_after_prefill + 1);
-  EXPECT_EQ(request->ProcessedSequenceLength(), length_after_prefill + 1);
-  EXPECT_EQ(request->TurnGeneratedTokens(), generated_after_prefill + 1);
-  ASSERT_EQ(engine.cache->prefix_commits.size(), 1u);
-  EXPECT_EQ(engine.cache->prefix_commits[0].kept_tokens, 2u);
+    EXPECT_EQ(event.request, request);
+    EXPECT_EQ(
+        event.flags,
+        EngineEventFlagToken | EngineEventFlagTurnFinished);
+    EXPECT_EQ(event.token, 11);
+    EXPECT_EQ(event.finish_reason, GenerationFinishReason::EosToken);
+    EXPECT_EQ(event.terminal_token_id, eos);
+    EXPECT_EQ(event.usage.prompt_tokens, Prompt(10).size());
+    EXPECT_EQ(event.usage.generated_tokens, generated_after_prefill + 1);
+    auto expected_tokens = Prompt(10);
+    expected_tokens.insert(expected_tokens.end(), {filler, 11});
+    EXPECT_EQ(std::vector<int32_t>(request->TokensCpu().begin(), request->TokensCpu().end()),
+              expected_tokens);
+    EXPECT_EQ(request->status_, RequestStatus::TurnComplete);
+    EXPECT_EQ(request->FinishReason(), GenerationFinishReason::EosToken);
+    EXPECT_EQ(request->CurrentSequenceLength(), length_after_prefill + 1);
+    EXPECT_EQ(request->ProcessedSequenceLength(), length_after_prefill + 1);
+    EXPECT_EQ(request->TurnGeneratedTokens(), generated_after_prefill + 1);
+    ASSERT_EQ(engine.cache->prefix_commits.size(), 1u);
+    EXPECT_EQ(engine.cache->prefix_commits[0].kept_tokens, 2u);
+  }
 }
 
 TEST_F(EngineRunTest, RolledBackSpeculativeRunLeavesProposalPendingAndRetryable) {
@@ -3183,6 +3982,371 @@ TEST_F(EngineRunTest, MtpPlanningFailureCommitsTargetStepWithoutDrafts) {
   EXPECT_GT(request->PendingDraftTokenCount(), 0u);
   EXPECT_GT(engine.mtp_executor->decode_calls, draft_calls_before_abort);
   EXPECT_EQ(engine.engine->GetSpeculativeStats().standard_fallback_steps, 1u);
+}
+
+TEST_F(EngineRunTest, MtpUsesExportedHiddenStateWidth) {
+  model_ = LoadSyntheticPagedMtpModel();
+  const int32_t eos = EosToken(*model_);
+  const int64_t exported_hidden_width = model_->config_->model.decoder.hidden_size * 2;
+  auto engine = MakeMtpDoublesEngine(model_, eos == 5 ? 6 : 5, exported_hidden_width);
+  auto request = CreateRequestWithPrompt(engine.engine, Prompt(10));
+
+  std::array<EngineEvent, 8> storage;
+  ASSERT_GT(engine.engine->Run(storage), 0u);
+  EXPECT_NE(storage.front().flags & EngineEventFlagFailed, EngineEventFlagFailed);
+  EXPECT_GT(request->PendingDraftTokenCount(), 0u);
+  EXPECT_GT(engine.mtp_executor->decode_calls, 0);
+}
+
+TEST(EngineGraphKeyTest, SessionModeStageAndExtraLayoutHaveIndependentComponents) {
+  ExecutionContext context;
+  context.block_table_columns = 16;
+  context.fixed_state_binding_key = 7;
+  context.fixed_state_binding_domain = 3;
+  context.extra_binding_layout_key = 11;
+  std::array<int, 2> sessions{};
+  context.decoder_session = reinterpret_cast<OrtSession*>(&sessions[0]);
+  const auto key = SimpleDecoder::GraphKeyForContext(2, 1, context);
+  ASSERT_TRUE(key);
+  EXPECT_EQ((*key)[0], 2u);
+  EXPECT_EQ((*key)[1], 1u);
+  EXPECT_EQ((*key)[3], 7u);
+  EXPECT_EQ((*key)[4], 3u);
+  EXPECT_EQ((*key)[5], reinterpret_cast<size_t>(context.decoder_session));
+  EXPECT_EQ((*key)[6], 0u);
+  EXPECT_EQ((*key)[7], 11u);
+  GraphAnnotationIds ids;
+  const auto initial = ids.Id(*key);
+  context.decoder_session = reinterpret_cast<OrtSession*>(&sessions[1]);
+  EXPECT_NE(ids.Id(*SimpleDecoder::GraphKeyForContext(2, 1, context)), initial);
+  context.decoder_session = reinterpret_cast<OrtSession*>(&sessions[0]);
+  context.indexshare_decode = true;
+  EXPECT_NE(ids.Id(*SimpleDecoder::GraphKeyForContext(2, 1, context)), initial);
+  context.indexshare_decode = false;
+  context.fixed_state_binding_domain = 4;
+  EXPECT_NE(ids.Id(*SimpleDecoder::GraphKeyForContext(2, 1, context)), initial);
+  context.fixed_state_binding_domain = 3;
+  context.extra_binding_layout_key = 12;
+  EXPECT_NE(ids.Id(*SimpleDecoder::GraphKeyForContext(2, 1, context)), initial);
+  context.extra_binding_layout_key = 11;
+  context.fixed_state_binding_key = 8;  // Fixed-state update/control layout changed.
+  EXPECT_NE(ids.Id(*SimpleDecoder::GraphKeyForContext(2, 1, context)), initial);
+  context.fixed_state_binding_key = 7;
+  EXPECT_EQ(ids.Id(*SimpleDecoder::GraphKeyForContext(2, 1, context)), initial);
+}
+
+TEST(EngineGraphKeyTest, UnknownExternalExtraAndFixedLayoutsRunEager) {
+  ExecutionContext context;
+  context.block_table_columns = 8;
+  std::array<OrtValue*, 1> extra{nullptr};
+  context.extra_inputs = extra;
+  EXPECT_FALSE(SimpleDecoder::GraphKeyForContext(1, 1, context));
+  context.extra_binding_layout_key = 123;
+  EXPECT_TRUE(SimpleDecoder::GraphKeyForContext(1, 1, context));
+  context.extra_inputs = {};
+  context.extra_binding_layout_key = 0;
+  std::array<FixedStateBinding, 1> fixed{};
+  context.fixed_state_bindings = fixed;
+  EXPECT_FALSE(SimpleDecoder::GraphKeyForContext(1, 1, context));
+  context.fixed_state_binding_key = 5;
+  EXPECT_TRUE(SimpleDecoder::GraphKeyForContext(1, 1, context));
+}
+
+TEST_F(EngineRunTest, IndexShareClampsRequestBudgetToSmallExportedCapacity) {
+  for (int capacity : {1, 2}) {
+    model_ = LoadSyntheticPagedMtpModel();
+    const int32_t eos = EosToken(*model_);
+    auto engine = MakeMtpDoublesEngine(model_, eos == 5 ? 6 : 5, 0, capacity);
+    engine.mtp_executor->SetExecutionCallback(
+        [](ExecutionContext& context) { WriteIndexShareOutputs(context); });
+    auto request = CreateRequestWithPrompt(engine.engine, Prompt(10));
+    std::array<EngineEvent, 8> events;
+    ASSERT_GT(engine.engine->Run(events), 0u);
+    EXPECT_EQ(request->PendingDraftTokenCount(), static_cast<size_t>(capacity));
+    EXPECT_EQ(engine.mtp_executor->decode_calls, capacity);
+    EXPECT_EQ(EngineRunTestAccess::Health(*engine.engine), EngineHealth::Healthy);
+    EXPECT_EQ(engine.engine->GetSpeculativeStats().mtp_failures, 0u);
+  }
+}
+
+TEST_F(EngineRunTest, IndexShareMergeStatusRollsBackShadowAndCommitsTarget) {
+  model_ = LoadSyntheticPagedMtpModel();
+  const int32_t eos = EosToken(*model_);
+  auto engine = MakeMtpDoublesEngine(model_, eos == 5 ? 6 : 5, 0, 3);
+  bool fail_merge = false;
+  engine.mtp_executor->SetExecutionCallback([&](ExecutionContext& context) {
+    WriteIndexShareOutputs(context, fail_merge && context.indexshare_decode ? 1 : 0);
+  });
+  auto request = CreateRequestWithPrompt(engine.engine, Prompt(10));
+  std::array<EngineEvent, 8> events;
+  ASSERT_GT(engine.engine->Run(events), 0u);
+  const auto shadow_before = EngineRunTestAccess::MtpShadowLengths(*engine.engine, *request);
+  const auto length_before = request->CurrentSequenceLength();
+  fail_merge = true;
+  ASSERT_GT(engine.engine->Run(events), 0u);
+  EXPECT_GT(request->CurrentSequenceLength(), length_before);
+  EXPECT_EQ(request->PendingDraftTokenCount(), 0u);
+  EXPECT_EQ(EngineRunTestAccess::MtpShadowLengths(*engine.engine, *request), shadow_before);
+  EXPECT_EQ(engine.mtp_cache->AllocatedCount(), 1u);
+  EXPECT_EQ(EngineRunTestAccess::Health(*engine.engine), EngineHealth::Healthy);
+  EXPECT_EQ(engine.engine->GetSpeculativeStats().mtp_failures, 1u);
+  EXPECT_EQ(engine.engine->GetSpeculativeStats().standard_fallback_steps, 1u);
+  fail_merge = false;
+  ASSERT_GT(engine.engine->Run(events), 0u);
+  EXPECT_EQ(request->PendingDraftTokenCount(), 3u);
+  EXPECT_EQ(engine.engine->GetSpeculativeStats().mtp_failures, 1u);
+}
+
+TEST_F(EngineRunTest, IndexSharePartialAcceptanceReseedsSelectionFromAcceptedSuffix) {
+  model_ = LoadSyntheticPagedMtpModel();
+  const int32_t eos = EosToken(*model_);
+  const int32_t draft = eos == 5 ? 6 : 5;
+  const int32_t correction = eos == 7 ? 8 : 7;
+  auto engine = MakeMtpDoublesEngine(model_, draft, 0, 3);
+  std::vector<int32_t> starts;
+  std::vector<int32_t> seeds;
+  std::vector<size_t> packed_rows;
+  std::map<std::pair<size_t, size_t>, size_t> stage_layouts;
+  engine.mtp_executor->SetExecutionCallback([&](ExecutionContext& context) {
+    if (context.indexshare_decode) {
+      ASSERT_NE(context.extra_binding_layout_key, 0u);
+      const auto stage = context.fixed_state_binding_domain;
+      context.block_table_columns = 8;  // The recording executor bypasses the cache's column setup.
+      const auto key = SimpleDecoder::GraphKeyForContext(1, 1, context);
+      ASSERT_TRUE(key);
+      EXPECT_EQ((*key)[4], stage);
+      EXPECT_EQ((*key)[7], context.extra_binding_layout_key);
+      // Packed extend geometry can change after partial acceptance, but repeated geometry reuses
+      // the same stage layout instead of creating per-step pointer/shape hashes.
+      const auto identity = std::pair{stage, packed_rows.back()};
+      const auto layout = stage_layouts.emplace(identity, context.extra_binding_layout_key).first;
+      EXPECT_EQ(layout->second, context.extra_binding_layout_key);
+      starts.push_back(context.extra_inputs[5]->GetTensorData<int32_t>()[0]);
+      seeds.push_back(context.extra_inputs[2]->GetTensorData<int32_t>()[0]);
+      EXPECT_EQ(context.extra_inputs[3]->GetTensorData<int32_t>()[0], 4);
+    } else {
+      packed_rows.push_back(context.plan->token_count);
+    }
+    WriteIndexShareOutputs(context);
+  });
+  auto request = CreateRequestWithPrompt(engine.engine, Prompt(10));
+  std::array<EngineEvent, 8> events;
+  ASSERT_GT(engine.engine->Run(events), 0u);
+  const auto initial_length = request->CurrentSequenceLength();
+  engine.executor->SetVerifyRowTokens({draft, correction, correction, correction});
+  ASSERT_EQ(engine.engine->Run(events), 2u);
+  EXPECT_EQ(request->CurrentSequenceLength(), initial_length + 2);
+  EXPECT_EQ(engine.engine->GetSpeculativeStats().partial_accept_rounds, 1u);
+  EXPECT_EQ(request->PendingDraftTokenCount(), 3u);
+  const auto cached_views = EngineRunTestAccess::IndexShareViewCount(*engine.engine);
+  engine.executor->SetVerifyRowTokens({});
+  engine.executor->SetForcedToken(correction);
+  ASSERT_EQ(engine.engine->Run(events), 1u);
+  EXPECT_EQ(packed_rows, (std::vector<size_t>{1, 2, 1}));
+  EXPECT_EQ(starts, (std::vector<int32_t>{1, 1, 3, 3, 4, 4}));
+  EXPECT_EQ(seeds, (std::vector<int32_t>{0, 0, 100, 100, 0, 0}));
+  EXPECT_EQ(stage_layouts.size(), 4u);
+  EXPECT_EQ(EngineRunTestAccess::IndexShareViewCount(*engine.engine), cached_views);
+}
+
+TEST_F(EngineRunTest, IndexShareHeadFailureFencesLocalIoBeforeRollback) {
+  model_ = LoadSyntheticPagedMtpModel();
+  const int32_t eos = EosToken(*model_);
+  auto engine = MakeMtpDoublesEngine(model_, eos == 5 ? 6 : 5, 0, 3);
+  CountingCudaDevice scoring(DeviceType::CPU);
+  ScopedScoringDevice scoring_guard(EngineRunTestAccess::MtpModel(*engine.engine), scoring);
+  bool fail_head = true;
+  engine.mtp_executor->SetExecutionCallback([&](ExecutionContext& context) {
+    WriteIndexShareOutputs(context);
+    if (fail_head && context.indexshare_decode)
+      throw std::runtime_error("Injected IndexShare stage failure.");
+  });
+  auto request = CreateRequestWithPrompt(engine.engine, Prompt(10));
+  std::array<EngineEvent, 8> events;
+  ASSERT_GT(engine.engine->Run(events), 0u);
+  // Stage-local I/O and outer packed/pending I/O each fence before unwinding; rollback fences again.
+  EXPECT_GE(scoring.state->synchronize_calls, 3u);
+  EXPECT_EQ(request->PendingDraftTokenCount(), 0u);
+  EXPECT_EQ(engine.mtp_cache->AllocatedCount(), 0u);
+  EXPECT_EQ(engine.engine->GetSpeculativeStats().mtp_failures, 1u);
+  EXPECT_EQ(EngineRunTestAccess::Health(*engine.engine), EngineHealth::Healthy);
+  fail_head = false;
+  ASSERT_GT(engine.engine->Run(events), 0u);
+  EXPECT_EQ(request->PendingDraftTokenCount(), 3u);
+}
+
+TEST_F(EngineRunTest, IndexShareCachesStageViewsForVaryingActiveBatchAndLayout) {
+  model_ = LoadSyntheticPagedMtpModel();
+  const int32_t eos = EosToken(*model_);
+  auto engine = MakeMtpDoublesEngine(model_, eos == 5 ? 6 : 5, 0, 3);
+  const std::array<int64_t, 2> shape{2, 1};
+  auto input = OrtValue::CreateTensor(model_->p_device_inputs_->GetAllocator(), shape, Ort::TypeToTensorType<float>);
+  auto output = OrtValue::CreateTensor(model_->p_device_inputs_->GetAllocator(), shape, Ort::TypeToTensorType<float>);
+  input->GetTensorMutableData<float>()[0] = 10.0f;
+  input->GetTensorMutableData<float>()[1] = 20.0f;
+  FixedStateBinding binding{};
+  binding.input = input.get();
+  binding.output = output.get();
+  engine.mtp_cache->SetFixedStateBindings({binding});
+  std::map<std::pair<size_t, size_t>, std::pair<OrtValue*, OrtValue*>> stage_views;
+  std::map<std::pair<size_t, size_t>, OrtValue*> selection_views;
+  std::vector<std::vector<float>> observed;
+  engine.mtp_executor->SetExecutionCallback([&](ExecutionContext& context) {
+    WriteIndexShareOutputs(context);
+    ASSERT_EQ(context.fixed_state_bindings.size(), 1u);
+    const auto& current = context.fixed_state_bindings.front();
+    const size_t rows = context.plan->requests.size();
+    const auto* values = current.input->GetTensorData<float>();
+    observed.emplace_back(values, values + rows);
+    for (size_t row = 0; row < rows; ++row)
+      current.output->GetTensorMutableData<float>()[row] = values[row] + 1.0f;
+    if (context.indexshare_decode) {
+      EXPECT_GE(context.fixed_state_binding_domain, 3u);
+      const auto key = std::pair{context.fixed_state_binding_domain, rows};
+      const auto tensors = std::pair{current.input, current.output};
+      const auto it = stage_views.emplace(key, tensors).first;
+      EXPECT_EQ(it->second, tensors);
+      const auto selection = selection_views.emplace(key, context.extra_outputs[0]).first;
+      EXPECT_EQ(selection->second, context.extra_outputs[0]);
+    }
+  });
+  TurnOptions short_turn;
+  short_turn.max_generated_tokens = 4;
+  auto first = CreateRequestWithPrompt(engine.engine, Prompt(10), short_turn);
+  auto second = CreateRequestWithPrompt(engine.engine, Prompt(20));
+  std::array<EngineEvent, 8> events;
+  ASSERT_GT(engine.engine->Run(events), 0u);
+  EXPECT_EQ(first->PendingDraftTokenCount(), 2u);
+  EXPECT_EQ(second->PendingDraftTokenCount(), 3u);
+  EXPECT_EQ(observed, (std::vector<std::vector<float>>{{10, 20}, {11, 21}, {22}}));
+  EXPECT_FALSE(EngineRunTestAccess::HasGenericMtpBanks(*engine.engine));
+  EXPECT_EQ(output->GetTensorData<float>()[0], 11.0f);
+  EXPECT_EQ(output->GetTensorData<float>()[1], 21.0f);
+  ASSERT_TRUE(first->Cancel(first->CurrentTurnId()));
+  // Drain the cancellation event before the next target step.
+  ASSERT_GT(engine.engine->Run(events), 0u);
+  ASSERT_GT(engine.engine->Run(events), 0u);
+  EXPECT_EQ(second->PendingDraftTokenCount(), 3u);
+  ASSERT_GT(engine.engine->Run(events), 0u);
+  EXPECT_EQ(second->PendingDraftTokenCount(), 3u);
+  EXPECT_EQ(stage_views.size(), 3u);  // stage 1: batch 2/1; stage 2: batch 1.
+  EXPECT_FALSE(EngineRunTestAccess::HasGenericMtpBanks(*engine.engine));
+}
+
+TEST_F(EngineRunTest, IndexShareCancelAndRewindDropShadowAndReplay) {
+  model_ = LoadSyntheticPagedMtpModel();
+  const int32_t eos = EosToken(*model_);
+  const int32_t filler = eos == 5 ? 6 : 5;
+  auto engine = MakeMtpDoublesEngine(model_, filler, 0, 2);
+  engine.mtp_executor->SetExecutionCallback(
+      [](ExecutionContext& context) { WriteIndexShareOutputs(context); });
+  auto request = CreateRequestWithPrompt(engine.engine, Prompt(10));
+  std::array<EngineEvent, 8> events;
+  ASSERT_GT(engine.engine->Run(events), 0u);
+  ASSERT_EQ(request->PendingDraftTokenCount(), 2u);
+  ASSERT_TRUE(request->Cancel(request->CurrentTurnId()));
+  EXPECT_EQ(engine.mtp_cache->AllocatedCount(), 0u);
+  EXPECT_EQ(request->PendingDraftTokenCount(), 0u);
+  ASSERT_GT(engine.engine->Run(events), 0u);
+  request->RewindToStartOfTurn(1);
+  EXPECT_EQ(request->CurrentSequenceLength(), 0);
+  EXPECT_EQ(engine.cache->AllocatedCount(), 0u);
+  request->BeginTurn(std::array<int32_t, 1>{7});
+  ASSERT_GT(engine.engine->Run(events), 0u);
+  EXPECT_EQ(engine.mtp_cache->AllocatedCount(), 1u);
+  EXPECT_EQ(request->PendingDraftTokenCount(), 2u);
+  EXPECT_EQ(EngineRunTestAccess::Health(*engine.engine), EngineHealth::Healthy);
+}
+
+TEST_F(EngineRunTest, MtpChainCarriesFixedStateWithoutOverwritingCommitState) {
+  model_ = LoadSyntheticPagedMtpModel();
+  const int32_t eos = EosToken(*model_);
+  auto engine = MakeMtpDoublesEngine(model_, eos == 5 ? 6 : 5);
+  const std::array<int64_t, 2> shape{1, 1};
+  auto input = OrtValue::CreateTensor(model_->p_device_inputs_->GetAllocator(),
+                                      shape, Ort::TypeToTensorType<float>);
+  auto output = OrtValue::CreateTensor(model_->p_device_inputs_->GetAllocator(),
+                                       shape, Ort::TypeToTensorType<float>);
+  input->GetTensorMutableData<float>()[0] = 0.0f;
+  output->GetTensorMutableData<float>()[0] = -1.0f;
+  FixedStateBinding binding{};
+  binding.input = input.get();
+  binding.output = output.get();
+  engine.mtp_cache->SetFixedStateBindings({binding});
+  std::vector<float> observed_inputs;
+  std::vector<const OrtValue*> chain_inputs;
+  std::vector<const OrtValue*> chain_outputs;
+  std::vector<size_t> chain_domains;
+  engine.mtp_executor->SetExecutionCallback([&](ExecutionContext& context) {
+    ASSERT_EQ(context.fixed_state_bindings.size(), 1u);
+    const auto& current = context.fixed_state_bindings.front();
+    if (context.fixed_state_binding_domain != 0) {
+      ASSERT_NE(context.plan, nullptr);
+      EXPECT_TRUE(context.plan->graph_capture_eligible);
+      chain_inputs.push_back(current.input);
+      chain_outputs.push_back(current.output);
+      chain_domains.push_back(context.fixed_state_binding_domain);
+    }
+    observed_inputs.push_back(current.input->GetTensorData<float>()[0]);
+    current.output->GetTensorMutableData<float>()[0] =
+        static_cast<float>(observed_inputs.size());
+  });
+  auto request = CreateRequestWithPrompt(engine.engine, Prompt(10));
+  std::array<EngineEvent, 8> storage;
+  ASSERT_GT(engine.engine->Run(storage), 0u);
+  ASSERT_EQ(request->PendingDraftTokenCount(), 3u);
+  EXPECT_EQ(observed_inputs, (std::vector<float>{0.0f, 1.0f, 2.0f}));
+  EXPECT_EQ(input->GetTensorData<float>()[0], 0.0f);
+  EXPECT_EQ(output->GetTensorData<float>()[0], 1.0f);
+  ASSERT_EQ(chain_inputs.size(), 2u);
+  EXPECT_EQ(chain_outputs[0], chain_inputs[1]);
+  EXPECT_EQ(chain_outputs[1], chain_inputs[0]);
+  ASSERT_GT(engine.engine->Run(storage), 0u);
+  ASSERT_EQ(chain_inputs.size(), 4u);
+  EXPECT_EQ(chain_inputs[0], chain_inputs[2]);
+  EXPECT_EQ(chain_inputs[1], chain_inputs[3]);
+  EXPECT_EQ(chain_outputs[0], chain_outputs[2]);
+  EXPECT_EQ(chain_outputs[1], chain_outputs[3]);
+  EXPECT_EQ(chain_domains, (std::vector<size_t>{1, 2, 1, 2}));
+}
+
+TEST_F(EngineRunTest, MtpChainSelectsFixedStateRowsForDifferentDraftWidths) {
+  model_ = LoadSyntheticPagedMtpModel();
+  const int32_t eos = EosToken(*model_);
+  auto engine = MakeMtpDoublesEngine(model_, eos == 5 ? 6 : 5);
+  const std::array<int64_t, 2> shape{2, 1};
+  auto input = OrtValue::CreateTensor(model_->p_device_inputs_->GetAllocator(),
+                                      shape, Ort::TypeToTensorType<float>);
+  auto output = OrtValue::CreateTensor(model_->p_device_inputs_->GetAllocator(),
+                                       shape, Ort::TypeToTensorType<float>);
+  input->GetTensorMutableData<float>()[0] = 10.0f;
+  input->GetTensorMutableData<float>()[1] = 20.0f;
+  FixedStateBinding binding{};
+  binding.input = input.get();
+  binding.output = output.get();
+  engine.mtp_cache->SetFixedStateBindings({binding});
+  std::vector<std::vector<float>> observed_inputs;
+  engine.mtp_executor->SetExecutionCallback([&](ExecutionContext& context) {
+    ASSERT_EQ(context.fixed_state_bindings.size(), 1u);
+    const auto& current = context.fixed_state_bindings.front();
+    const size_t rows = current.input->GetTensorTypeAndShapeInfo()->GetElementCount();
+    const auto* values = current.input->GetTensorData<float>();
+    observed_inputs.emplace_back(values, values + rows);
+    for (size_t row = 0; row < rows; ++row) {
+      current.output->GetTensorMutableData<float>()[row] = values[row] + 1.0f;
+    }
+  });
+  TurnOptions short_turn;
+  short_turn.max_generated_tokens = 4;
+  auto first = CreateRequestWithPrompt(engine.engine, Prompt(10), short_turn);
+  auto second = CreateRequestWithPrompt(engine.engine, Prompt(20));
+  std::array<EngineEvent, 8> storage;
+  ASSERT_GT(engine.engine->Run(storage), 0u);
+  ASSERT_EQ(first->PendingDraftTokenCount(), 2u);
+  ASSERT_EQ(second->PendingDraftTokenCount(), 3u);
+  EXPECT_EQ(observed_inputs, (std::vector<std::vector<float>>{{10.0f, 20.0f}, {11.0f, 21.0f}, {22.0f}}));
+  EXPECT_EQ(output->GetTensorData<float>()[0], 11.0f);
+  EXPECT_EQ(output->GetTensorData<float>()[1], 21.0f);
 }
 
 TEST_F(EngineRunTest, PersistentMtpFailureKeepsTheRequestAdvancing) {
@@ -3533,6 +4697,28 @@ TEST_F(EngineRunTest, FailedReplayCannotBeginAnotherTurn) {
 
   engine.cache->SetUnserviceableRequest({});
   EXPECT_THROW(request->BeginTurn(Prompt(30)), std::runtime_error);
+  EXPECT_FALSE(engine.engine->HasPendingRequests());
+}
+
+// A turn canceled before it made progress restarts through Engine::BeginTurn, which enrolls the request with the scheduler
+// again. The dynamic scheduler still holds it, so the restarted turn must run once and not fail on a duplicate candidate.
+TEST_F(EngineRunTest, DynamicCanceledUnstartedTurnRestartsAndRunsOnce) {
+  auto engine = MakeDoublesEngine(model_, /*capacity=*/8, /*forced_token=*/5);
+  auto request = CreateRequestWithPrompt(engine.engine, Prompt(10));
+  ASSERT_TRUE(request->Cancel(request->CurrentTurnId()));
+  const auto canceled = RunOne(*engine.engine);
+  ASSERT_EQ(canceled.request, request);
+  ASSERT_EQ(canceled.finish_reason, GenerationFinishReason::Canceled);
+  ASSERT_TRUE(request->IsRestartableCanceledTurn());
+
+  request->BeginTurn(Prompt(20), std::optional<size_t>{1});
+
+  const auto event = RunOne(*engine.engine);
+  ASSERT_EQ(event.request, request);
+  EXPECT_EQ(event.flags & EngineEventFlagFailed, 0u);
+  EXPECT_EQ(event.token, 5);
+  EXPECT_NE(event.flags & EngineEventFlagTurnFinished, 0u);
+  EXPECT_EQ(engine.cache->AllocatedCount(), 1u);
   EXPECT_FALSE(engine.engine->HasPendingRequests());
 }
 
@@ -4043,6 +5229,95 @@ TEST_F(EngineRunTest, HybridShortPrefixDoesNotStrandLongerCheckpoint) {
   EXPECT_EQ(metrics->duplicate_registrations, 0u);
   EXPECT_EQ(metrics->hash_collisions, 0u);
   EXPECT_EQ(metrics->retention_refusals, 0u);
+}
+
+TEST_F(EngineRunTest, HybridPrefixRebuildsAfterUnrelatedRequestEvictsItsLastCheckpoint) {
+  for (const bool fail_capture : {false, true}) {
+    SCOPED_TRACE(fail_capture);
+    model_ = LoadSyntheticCompositeModelWithChunking(/*chunk_size=*/4);
+    auto& batching = *model_->config_->engine.dynamic_batching;
+    batching.block_size = 4;
+    batching.max_batch_size = 1;
+    batching.num_blocks = 16;
+    batching.prefix_caching = true;
+    ScopedFailingCheckpointDevice device{*model_};
+    auto engine = MakeCompositeDoublesEngine(model_, EosToken(*model_));
+    const std::array<int32_t, 9> prompt{2, 3, 4, 5, 6, 7, 8, 9, 10};
+    const std::array<int32_t, 5> unrelated_prompt{20, 21, 22, 23, 24};
+    engine.executor->SetExecutionCallback([](ExecutionContext& context) {
+      ASSERT_EQ(context.plan->requests.size(), 1u);
+      const auto& entry = context.plan->requests.front();
+      for (const auto& binding : context.fixed_state_bindings) {
+        ExpectFixedInputRow(
+            binding, 0, static_cast<float>(entry.target_cache_slots - entry.unprocessed_token_count));
+        FillFixedOutputRow(binding, 0, static_cast<float>(entry.target_cache_slots));
+      }
+    });
+    const auto finish = [&](const std::shared_ptr<Request>& request) {
+      EngineEvent event;
+      for (size_t step = 0; step < 4 && !request->IsTurnComplete(); ++step) {
+        event = RunOne(*engine.engine);
+      }
+      EXPECT_TRUE(request->IsTurnComplete());
+      EXPECT_EQ(event.request, request);
+      EXPECT_TRUE(ValidateCacheInvariants(engine.cache->Snapshot()).empty());
+      EXPECT_EQ(engine.cache->FixedStateSnapshot()->checkpoint_count, 1u);
+      return event;
+    };
+
+    auto first = CreateRequestWithPrompt(
+        engine.engine, std::span<const int32_t>{prompt}.first(5));
+    EXPECT_EQ(finish(first).usage.cached_prompt_tokens, 0u);
+    first->Close();
+
+    auto unrelated = CreateRequestWithPrompt(engine.engine, unrelated_prompt);
+    EXPECT_EQ(finish(unrelated).usage.cached_prompt_tokens, 0u);
+    EXPECT_EQ(engine.engine->PrefixCacheStats()->registered_blocks, 2u);
+    EXPECT_EQ(engine.engine->PrefixCacheStats()->evictions, 0u);
+    unrelated->Close();
+
+    auto rebuild = CreateRequestWithPrompt(engine.engine, prompt);
+    engine.executor->SetExecutionCallback([&](ExecutionContext& context) {
+      ASSERT_EQ(context.plan->requests.size(), 1u);
+      const auto& entry = context.plan->requests.front();
+      if (entry.target_cache_slots == 4) {
+        EXPECT_TRUE(!entry.prefix_match || entry.prefix_match->Empty());
+        if (fail_capture) {
+          device.FailNextWrapWhen([rebuild] {
+            return rebuild->ProcessedSequenceLength() == 4;
+          });
+        }
+      }
+      for (const auto& binding : context.fixed_state_bindings) {
+        ExpectFixedInputRow(
+            binding, 0, static_cast<float>(entry.target_cache_slots - entry.unprocessed_token_count));
+        FillFixedOutputRow(binding, 0, static_cast<float>(entry.target_cache_slots));
+      }
+    });
+    EXPECT_EQ(finish(rebuild).usage.cached_prompt_tokens, 0u);
+    EXPECT_EQ(device.FailureCount(), fail_capture ? 1u : 0u);
+    EXPECT_EQ(engine.engine->PrefixCacheStats()->publication_refusals, fail_capture ? 1u : 0u);
+    rebuild->Close();
+
+    auto repeat = CreateRequestWithPrompt(engine.engine, prompt);
+    engine.executor->SetExecutionCallback([](ExecutionContext& context) {
+      ASSERT_EQ(context.plan->requests.size(), 1u);
+      const auto& entry = context.plan->requests.front();
+      ASSERT_NE(entry.prefix_match, nullptr);
+      ASSERT_NE(entry.prefix_match->fixed_state_checkpoint, nullptr);
+      EXPECT_EQ(entry.prefix_match->token_count, 8u);
+      EXPECT_EQ(entry.prefix_match->blocks.size(), 2u);
+      EXPECT_EQ(entry.unprocessed_token_count, 1u);
+      for (const auto& binding : context.fixed_state_bindings) {
+        ExpectFixedInputRow(binding, 0, 8.0f);
+        FillFixedOutputRow(binding, 0, 9.0f);
+      }
+    });
+    EXPECT_EQ(finish(repeat).usage.cached_prompt_tokens, 8u);
+    EXPECT_EQ(engine.engine->PrefixCacheStats()->duplicate_registrations, 0u);
+    EXPECT_EQ(engine.engine->PrefixCacheStats()->hash_collisions, 0u);
+    repeat->Close();
+  }
 }
 
 TEST_F(EngineRunTest, HybridBranchBetweenCheckpointsPublishesItsLongerSuffix) {

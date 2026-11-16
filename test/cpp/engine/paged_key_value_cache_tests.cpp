@@ -3,7 +3,10 @@
 
 #include <array>
 #include <algorithm>
+#include <filesystem>
 #include <limits>
+#include <random>
+#include <utility>
 
 #include <gtest/gtest.h>
 
@@ -15,6 +18,7 @@
 #include "models/io/kv_cache.h"
 #include "models/model_state_manifest.h"
 #include "logging.h"
+#include "dflash2_drafter.h"
 
 namespace Generators {
 namespace test {
@@ -131,6 +135,35 @@ TEST_F(PagedKeyValueCacheTest, ReportsCommittedBoundaryForResident) {
 
   EXPECT_EQ(cache_->CommittedSlots(request.get()), 4u);
   EXPECT_THROW(cache_->CommittedSlots(this), StepPlanningConsistencyError);
+}
+
+TEST_F(PagedKeyValueCacheTest, PrefixPublicationEligibilityTracksCommittedBlockBoundaries) {
+  for (const bool checkpoint_required : {false, true}) {
+    model_->config_->engine.dynamic_batching->prefix_caching = true;
+    cache_ = std::make_unique<PagedKeyValueCache>(model_, 0, 0, checkpoint_required, 2);
+    auto request = AddCommittedRequest({2, 3, 4, 5});
+    EXPECT_FALSE(cache_->CanSealCommittedBlocks(this));
+    ASSERT_TRUE(cache_->CanSealCommittedBlocks(request.get()));
+    if (!checkpoint_required) {
+      cache_->SealCommittedBlocks(request.get(), std::array<int32_t, 4>{2, 3, 4, 5});
+      EXPECT_FALSE(cache_->CanSealCommittedBlocks(request.get()));
+    }
+    for (const size_t slots : {size_t{5}, size_t{8}}) {
+      const std::array reservations{PagedCacheReservationRequest{request.get(), slots, false}};
+      auto reservation = cache_->Reserve(reservations);
+      reservation.Commit();
+      EXPECT_EQ(cache_->CanSealCommittedBlocks(request.get()), slots == 8);
+    }
+    cache_->Remove(request);
+    EXPECT_FALSE(cache_->CanSealCommittedBlocks(request.get()));
+  }
+}
+
+TEST_F(PagedKeyValueCacheTest, DisabledPrefixCachingHasNoPublicationBoundary) {
+  model_->config_->engine.dynamic_batching->prefix_caching = false;
+  cache_ = MakePagedCache(model_);
+  auto request = AddCommittedRequest({2, 3, 4, 5});
+  EXPECT_FALSE(cache_->CanSealCommittedBlocks(request.get()));
 }
 
 TEST_F(PagedKeyValueCacheTest, ValidatedRemovalReleasesAndReindexesCommittedTables) {
@@ -521,7 +554,6 @@ TEST(PagedKeyValueCacheManifestTest, HybridExactFitPrefixAdmissionMakesBoundedEn
     batching.num_blocks = 2;
     batching.max_batch_size = 3;
     batching.prefix_caching = prefix_caching;
-    batching.prefix_caching_explicitly_set = true;
     return CreateModel(GetOrtEnv(), std::move(config));
   };
   const auto begin = [&](const std::shared_ptr<Engine>& engine) {
@@ -853,6 +885,43 @@ TEST(PagedKeyValueCacheManifestTest, BlockCapacityUsesParticipatingLayerCount) {
                std::overflow_error);
 }
 
+TEST(PagedKeyValueCacheManifestTest, DeviceBudgetCountsAllocatedStartupStateBeforePendingReservations) {
+  const auto available = DeviceMemoryBudgetAvailableBytes(6144, 10240, 8192, 0);
+  EXPECT_EQ(available, 4096u);
+  EXPECT_EQ(ComputePagedBlockCapacityFromBudget(available, 0, 64), 64u);
+  EXPECT_EQ(ComputePagedBlockCapacityFromBudget(available, 1024, 64), 48u);
+  EXPECT_THROW(ComputePagedBlockCapacityFromBudget(available, 4096, 64),
+               std::runtime_error);
+}
+
+TEST(PagedKeyValueCacheManifestTest, DeviceBudgetClampsToPhysicalFreeMemoryAndHandlesIncreases) {
+  EXPECT_EQ(DeviceMemoryBudgetAvailableBytes(12288, 10240, 5120, 0), 5120u);
+  EXPECT_EQ(DeviceMemoryBudgetAvailableBytes(6144, 10240, 12288, 0), 6144u);
+  EXPECT_EQ(DeviceMemoryBudgetAvailableBytes(std::numeric_limits<uint64_t>::max(), 10240, 5120, 0), 5120u);
+  EXPECT_THROW(DeviceMemoryBudgetAvailableBytes(2048, 10240, 8192, 0), std::runtime_error);
+  EXPECT_THROW(DeviceMemoryBudgetAvailableBytes(1024, 10240, 8192, 0), std::runtime_error);
+}
+
+TEST(PagedKeyValueCacheManifestTest, DeviceBudgetSubtractsHeadroomOnceBeforePendingReservations) {
+  const auto available = DeviceMemoryBudgetAvailableBytes(6144, 10240, 8192, 1024);
+  EXPECT_EQ(available, 3072u);
+  EXPECT_EQ(ComputePagedBlockCapacityFromBudget(available, 1024, 64, 32), 21u);
+  EXPECT_EQ(DeviceMemoryBudgetAvailableBytes(12288, 10240, 5120, 1024), 4096u);
+  EXPECT_EQ(ComputePagedBlockCapacityFromBudget(4096, 0, 64), 64u);
+  EXPECT_EQ(ComputePagedBlockCapacityFromBytes(4096, 1.0f, 0, 64), 57u);
+}
+
+TEST(PagedKeyValueCacheManifestTest, DeviceBudgetRejectsMissingOrExhaustedHeadroom) {
+  EXPECT_THROW(DeviceMemoryBudgetAvailableBytes(6144, 10240, 8192, std::nullopt), std::runtime_error);
+  EXPECT_THROW(DeviceMemoryBudgetAvailableBytes(6144, 10240, 8192, 4096), std::runtime_error);
+  EXPECT_THROW(DeviceMemoryBudgetAvailableBytes(6144, 10240, 8192, 4097), std::runtime_error);
+  EXPECT_THROW(DeviceMemoryBudgetAvailableBytes(12288, 10240, 5120, 5120), std::runtime_error);
+  EXPECT_THROW(DeviceMemoryBudgetAvailableBytes(6144, 10240, 8192,
+                                                std::numeric_limits<uint64_t>::max()),
+               std::runtime_error);
+  EXPECT_THROW(ComputePagedBlockCapacityFromBudget(4096, 4096, 64), std::runtime_error);
+}
+
 // The production path: per-block bytes come from the graph, and capacity divides the budget by
 // them. The quantized fixture pays 96 bytes per block against the plain fixture's 64 because each
 // layer adds two float16 scales per slot, so the same budget holds fewer blocks.
@@ -999,32 +1068,259 @@ TEST(PagedKeyValueCacheManifestTest, RemovalReusesCommittedSlidingWindowCapacity
   EXPECT_TRUE(cache->OwnsRequest(second.get()));
 }
 
-TEST(PagedKeyValueCacheManifestTest, PrefixCachingRejectsSlidingWindowCache) {
-  auto model = LoadSyntheticPagedModel();
-  model->config_->engine.dynamic_batching->prefix_caching_explicitly_set = true;
-  auto& decoder = model->config_->model.decoder;
-  decoder.sliding_window = Config::Model::Decoder::SlidingWindow{};
-  decoder.sliding_window->window_size = 4;
-  decoder.sliding_window->layers = {1};
-  decoder.inputs.block_table_windowed = decoder.inputs.block_table;
-
-  EXPECT_THROW(MakePagedCache(model), std::runtime_error);
+TEST(PagedKeyValueCacheManifestTest, DflashPrefixRestoresPrivateWindowRingsAndQuantizationScales) {
+  for (const char* path : {MODEL_PATH "engine/synthetic-paged",
+                           MODEL_PATH "engine/synthetic-paged-scales"}) {
+    SCOPED_TRACE(path);
+    auto model = CreateModel(GetOrtEnv(), path);
+    auto& batching = *model->config_->engine.dynamic_batching;
+    batching.prefix_caching = true;
+    batching.max_snapshots = 2;
+    batching.dflash2_max_snapshots = 2;
+    batching.snapshot_cache.ram_bytes = 1 << 20;
+    model->config_->model.dflash2.filename = "draft.onnx";
+    model->config_->model.dflash2.sliding_window = 0;
+    auto& decoder = model->config_->model.decoder;
+    decoder.sliding_window = Config::Model::Decoder::SlidingWindow{};
+    decoder.sliding_window->window_size = 4;
+    decoder.sliding_window->layers = {1};
+    decoder.inputs.block_table_windowed = decoder.inputs.block_table;
+    model->config_->search.chunk_size = 4;
+    // The scale fixture declares 128 blocks in both pools: 64 two-block rings and 128 primary blocks.
+    batching.max_batch_size = 64;
+    const size_t primary_block_bytes = PagedKeyValueCacheBytesPerBlock(model);
+    batching.num_blocks = 128 + (128 + primary_block_bytes - 1) / primary_block_bytes;
+    ASSERT_TRUE(ResolvePrefixCachingEnabled(model, 1));
+    auto cache = std::make_unique<PagedKeyValueCache>(model, 1);
+    ASSERT_GT(cache->Snapshot().total_blocks, 0u);
+    ASSERT_GT(cache->Snapshot().window_blocks.blocks_per_request, 0u);
+    auto storage = std::make_shared<PrefixSnapshotCache>(
+        std::array<size_t, 3>{0, 1 << 20, 0}, 1);
+    cache->InitializeSnapshotCache(storage);
+    ASSERT_TRUE(cache->WindowPrefixSnapshotEnabled());
+    auto owner = MakeDoublesEngine(model, 2, EosToken(*model)).engine;
+    const std::array<int32_t, 9> prompt{2, 3, 4, 5, 6, 7, 8, 9, 10};
+    auto first = CreateRequestWithPrompt(owner, std::span<const int32_t>{prompt}.first(8));
+    {
+      const std::array requests{PagedCacheReservationRequest{first.get(), 8, true, 8}};
+      auto reservation = cache->Reserve(requests);
+      reservation.Commit();
+    }
+    const auto source = cache->Snapshot();
+    const auto& source_blocks = source.window_blocks.requests.front().block_ids;
+    auto params = CreateGeneratorParams(*model);
+    ModelIO state(*params, *model);
+    cache->UpdateState(state, {first});
+    std::vector<size_t> window_outputs;
+    std::vector<std::vector<std::vector<uint8_t>>> expected;
+    for (size_t output = 0; output < state.outputs_.size(); ++output) {
+      auto* value = state.outputs_[output];
+      const auto info = value->GetTensorTypeAndShapeInfo();
+      if (std::string{state.output_names_[output]}.find("present.1.") != 0) continue;
+      window_outputs.push_back(output);
+      const size_t block_bytes =
+          info->GetElementCount() * Ort::SizeOf(info->GetElementType()) / source.window_blocks.total_blocks;
+      auto* bytes = value->GetTensorMutableData<uint8_t>();
+      for (size_t block = 0; block < source.window_blocks.total_blocks; ++block) {
+        std::fill_n(bytes + block * block_bytes, block_bytes,
+                    static_cast<uint8_t>(17 + output * 3 + block));
+      }
+      std::vector<std::vector<uint8_t>> ring;
+      for (const auto block : source_blocks) {
+        ring.emplace_back(bytes + block * block_bytes, bytes + (block + 1) * block_bytes);
+      }
+      expected.push_back(std::move(ring));
+    }
+    ASSERT_GE(window_outputs.size(), 2u);
+    auto window = cache->CaptureWindowPrefix(first.get(), 8);
+    ASSERT_NE(window, nullptr);
+    EXPECT_EQ(PagedWindowPrefixCheckpointBytes(model), window->bytes);
+    cache->SealCommittedBlocks(first.get(), prompt);
+    auto boundary = cache->DraftBoundary(first.get(), 8);
+    ASSERT_TRUE(boundary.has_value());
+    auto generation = std::make_shared<int>(0);
+    auto checkpoint = std::make_shared<Dflash2PrefixCheckpoint>();
+    checkpoint->token_count = 8;
+    checkpoint->target_mapped = true;
+    checkpoint->target_generation = generation;
+    checkpoint->target_window = window;
+    ASSERT_TRUE(cache->AttachDraftCheckpoint(*boundary, checkpoint));
+    checkpoint.reset();
+    window.reset();
+    cache->Remove(first);
+    auto match = cache->MatchPrefix(prompt, 8);
+    ASSERT_EQ(match.token_count, 8u);
+    auto competing = std::make_shared<PagedWindowPrefixCheckpoint>();
+    competing->type = match.target_window_checkpoint->type;
+    competing->shapes = match.target_window_checkpoint->shapes;
+    EXPECT_FALSE(storage->Allocate(competing, model->p_device_kvcache_, "paged-window", 2));
+    for (size_t output : window_outputs) {
+      auto* value = state.outputs_[output];
+      const auto info = value->GetTensorTypeAndShapeInfo();
+      std::fill_n(value->GetTensorMutableData<uint8_t>(),
+                  info->GetElementCount() * Ort::SizeOf(info->GetElementType()), uint8_t{0xEE});
+    }
+    auto second = CreateRequestWithPrompt(owner, prompt);
+    const std::array requests{PagedCacheReservationRequest{second.get(), 9, true, 9, &match}};
+    auto reservation = cache->Reserve(requests);
+    cache->RestoreWindowPrefix(second.get(), match, reservation);
+    reservation.Commit();
+    const auto destination = cache->Snapshot();
+    const auto& destination_blocks = destination.window_blocks.requests.front().block_ids;
+    for (size_t output = 0; output < window_outputs.size(); ++output) {
+      const auto* bytes = state.outputs_[window_outputs[output]]->GetTensorData<uint8_t>();
+      const size_t block_bytes = expected[output].front().size();
+      for (size_t block = 0; block < destination_blocks.size(); ++block) {
+        const auto offset = destination_blocks[block] * block_bytes;
+        EXPECT_EQ(std::vector<uint8_t>(bytes + offset, bytes + offset + block_bytes), expected[output][block]);
+      }
+    }
+    cache->Remove(second);
+  }
 }
 
-TEST(PagedKeyValueCacheManifestTest, OmittedPrefixCachingPreservesSlidingWindowCompatibility) {
+TEST(PagedKeyValueCacheManifestTest, PrefixCachingRetainsSlidingLayersAndScalesInFullPagedStorage) {
+  for (const char* path : {MODEL_PATH "engine/synthetic-paged",
+                           MODEL_PATH "engine/synthetic-paged-scales"}) {
+    auto model = CreateModel(GetOrtEnv(), path);
+    const size_t full_block_bytes = PagedKeyValueCacheBytesPerBlock(model);
+    model->config_->engine.dynamic_batching->prefix_caching = true;
+    auto& decoder = model->config_->model.decoder;
+    decoder.sliding_window = Config::Model::Decoder::SlidingWindow{};
+    decoder.sliding_window->window_size = 4;
+    decoder.sliding_window->layers = {1};
+    decoder.inputs.block_table_windowed = decoder.inputs.block_table;
+    model->config_->search.chunk_size.reset();
+
+    auto cache = MakePagedCache(model);
+    EXPECT_TRUE(cache->PrefixCachingEnabled());
+    EXPECT_EQ(PagedKeyValueCacheBytesPerBlock(model), full_block_bytes);
+    EXPECT_EQ(cache->Snapshot().window_blocks.total_blocks, 0u);
+    EXPECT_EQ(cache->MaxQueryTokensPerRequest(), 0u);
+
+    auto params = CreateGeneratorParams(*model);
+    ModelIO state(*params, *model);
+    cache->UpdateState(state, {});
+    ASSERT_EQ(state.inputs_.size(), state.outputs_.size() + 2);
+    EXPECT_EQ(state.inputs_[state.outputs_.size()], state.inputs_.back());
+    size_t allocated_bytes = 0;
+    for (auto* value : state.outputs_) {
+      const auto info = value->GetTensorTypeAndShapeInfo();
+      EXPECT_EQ(info->GetShape()[0], 128);
+      allocated_bytes += info->GetElementCount() * Ort::SizeOf(info->GetElementType());
+    }
+    EXPECT_EQ(allocated_bytes, full_block_bytes * 128);
+  }
+}
+
+TEST(PagedKeyValueCacheManifestTest, PrefixCachingSharesSlidingKVBeyondRingWrap) {
+  for (bool graph_capture : {false, true}) {
+    SCOPED_TRACE(graph_capture);
+    auto model = LoadSyntheticPagedModel();
+    model->config_->engine.dynamic_batching->prefix_caching = true;
+    auto& decoder = model->config_->model.decoder;
+    decoder.sliding_window = Config::Model::Decoder::SlidingWindow{};
+    decoder.sliding_window->window_size = 4;
+    decoder.sliding_window->layers = {1};
+    decoder.inputs.block_table_windowed = decoder.inputs.block_table;
+    model->config_->search.chunk_size = 4;
+    auto assign_target =
+        MakeDoublesEngine(model, /*capacity=*/2, EosToken(*model)).engine;
+    if (graph_capture) {
+      SetProviderOption(*model->config_, "cuda", "enable_cuda_graph", "1");
+    }
+    auto cache = MakePagedCache(model);
+    EXPECT_EQ(cache->GraphCaptureEnabled(), graph_capture);
+
+    // Twelve positions exceed the eight-slot ring this configuration would otherwise use.
+    const std::array<int32_t, 12> prefix{2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13};
+    auto source = CreateRequestWithPrompt(assign_target, prefix);
+    cache->Add(source);
+    cache->AppendTokens(source);
+    auto params = CreateGeneratorParams(*model);
+    ModelIO state(*params, *model);
+    cache->UpdateState(state, {source});
+    ASSERT_EQ(state.inputs_.size(), 6u);
+    EXPECT_EQ(state.inputs_[4], state.inputs_[5]);
+    const auto source_snapshot = cache->Snapshot();
+    const auto source_blocks = source_snapshot.requests.front().block_ids;
+    ASSERT_EQ(source_blocks.size(), 3u);
+    for (auto* value : state.outputs_) {
+      auto* data = value->GetTensorMutableData<float>();
+      for (size_t position = 0; position < prefix.size(); ++position) {
+        data[source_blocks[position / 4] * 4 + position % 4] =
+            static_cast<float>(prefix[position]);
+      }
+    }
+    cache->SealCommittedBlocks(source.get(), prefix);
+
+    const std::array growth{PagedCacheReservationRequest{source.get(), 16, false}};
+    auto advance = cache->Reserve(growth);
+    advance.Commit();
+    cache->Remove(source);
+
+    std::vector<int32_t> prompt(prefix.begin(), prefix.end());
+    prompt.push_back(14);
+    auto match = cache->MatchPrefix(prompt, prompt.size() - 1);
+    ASSERT_EQ(match.token_count, prefix.size());
+    auto first = CreateRequestWithPrompt(assign_target, prompt);
+    prompt.back() = 15;
+    auto second = CreateRequestWithPrompt(assign_target, prompt);
+    const std::array admissions{
+        PagedCacheReservationRequest{first.get(), 13, true, 13, &match},
+        PagedCacheReservationRequest{second.get(), 13, true, 13, &match}};
+    auto reservation = cache->Reserve(admissions);
+    cache->UpdateState(state, {first, second}, reservation, 4);
+    ASSERT_EQ(state.inputs_[4], state.inputs_[5]);
+    const auto* table = state.inputs_[4]->GetTensorData<int32_t>();
+    for (size_t block = 0; block < source_blocks.size(); ++block) {
+      EXPECT_EQ(table[block], static_cast<int32_t>(source_blocks[block]));
+      EXPECT_EQ(table[block + 4], table[block]);
+    }
+    EXPECT_NE(table[3], table[7]);
+    for (auto* value : state.outputs_) {
+      const auto* data = value->GetTensorData<float>();
+      for (size_t position = 0; position < prefix.size(); ++position) {
+        EXPECT_EQ(data[static_cast<size_t>(table[position / 4]) * 4 + position % 4],
+                  static_cast<float>(prefix[position]));
+      }
+    }
+    reservation.Commit();
+    cache->RecordPrefixAdoptions(reservation);
+    EXPECT_TRUE(ValidateCacheInvariants(cache->Snapshot()).empty());
+    EXPECT_EQ(cache->PrefixMetrics().matched_tokens, 2 * prefix.size());
+    cache->Remove(first);
+    cache->Remove(second);
+  }
+}
+
+TEST(PagedKeyValueCacheManifestTest, TargetSlidingWindowRequiresOptInRegardlessOfPhysicalStorage) {
+  for (bool window_table : {false, true}) {
+    for (const auto enabled : {std::optional<bool>{}, std::optional<bool>{false}, std::optional<bool>{true}}) {
+      SCOPED_TRACE(window_table);
+      SCOPED_TRACE(enabled.value_or(false));
+      auto model = LoadSyntheticPagedModel();
+      auto& decoder = model->config_->model.decoder;
+      decoder.sliding_window.emplace();
+      decoder.sliding_window->window_size = 4;
+      decoder.sliding_window->layers = {1};
+      decoder.inputs.block_table_windowed = window_table ? decoder.inputs.block_table : "";
+      model->config_->search.chunk_size = 4;
+      model->config_->engine.dynamic_batching->prefix_caching = enabled;
+      auto cache = MakePagedCache(model);
+      EXPECT_EQ(cache->PrefixCachingEnabled(), enabled.value_or(false));
+      EXPECT_EQ(cache->Snapshot().window_blocks.total_blocks != 0,
+                window_table && !enabled.value_or(false));
+    }
+  }
+}
+
+TEST(PagedKeyValueCacheManifestTest, WindowedDrafterDoesNotOptOutTheTargetPrefixCache) {
   auto model = LoadSyntheticPagedModel();
-  auto& decoder = model->config_->model.decoder;
-  decoder.sliding_window = Config::Model::Decoder::SlidingWindow{};
-  decoder.sliding_window->window_size = 4;
-  decoder.sliding_window->layers = {1};
-  decoder.inputs.block_table_windowed = decoder.inputs.block_table;
-  model->config_->search.chunk_size = 4;
-
-  EXPECT_TRUE(model->config_->engine.dynamic_batching->prefix_caching);
-  EXPECT_FALSE(ResolvePrefixCachingEnabled(model, /*auxiliary_bytes_per_block=*/0));
-  auto cache = MakePagedCache(model);
-
-  EXPECT_FALSE(cache->PrefixCachingEnabled());
+  model->config_->model.dflash2.filename = "drafter.onnx";
+  model->config_->model.dflash2.sliding_window = 8;
+  EXPECT_FALSE(model->config_->engine.dynamic_batching->prefix_caching.has_value());
+  EXPECT_TRUE(MakePagedCache(model)->PrefixCachingEnabled());
 }
 
 TEST(PagedKeyValueCacheManifestTest, OmittedPrefixCachingPreservesAuxiliaryCacheCompatibility) {
@@ -1041,6 +1337,7 @@ TEST(PagedKeyValueCacheManifestTest, SingleBlockPoolKeepsPrefixCachingEnabled) {
   auto model = LoadSyntheticPagedModel();
   auto& batching = *model->config_->engine.dynamic_batching;
   batching.num_blocks = 1;
+  EXPECT_TRUE(batching.prefix_caching.value_or(true));
 
   auto cache = MakePagedCache(model);
 
@@ -1048,19 +1345,51 @@ TEST(PagedKeyValueCacheManifestTest, SingleBlockPoolKeepsPrefixCachingEnabled) {
 }
 
 TEST(PagedKeyValueCacheManifestTest, PrefixCachingRejectsDsparkAuxiliaryState) {
-  auto model = LoadSyntheticPagedModel();
-  auto& batching = *model->config_->engine.dynamic_batching;
-  batching.prefix_caching_explicitly_set = true;
-  model->config_->model.dflash2.filename = "dspark.onnx";
-  model->config_->model.dflash2.is_dspark = true;
+  for (int window : {0, 8}) {
+    for (bool explicit_policy : {false, true}) {
+      SCOPED_TRACE(window);
+      SCOPED_TRACE(explicit_policy);
+      auto model = LoadSyntheticPagedModel();
+      auto& batching = *model->config_->engine.dynamic_batching;
+      if (explicit_policy) batching.prefix_caching = true;
+      model->config_->model.dflash2.filename = "dspark.onnx";
+      model->config_->model.dflash2.is_dspark = true;
+      model->config_->model.dflash2.sliding_window = window;
 
-  EXPECT_THROW(MakePagedCache(model), std::runtime_error);
+      if (explicit_policy) {
+        EXPECT_THROW(MakePagedCache(model), std::runtime_error);
+      } else {
+        EXPECT_FALSE(MakePagedCache(model)->PrefixCachingEnabled());
+      }
+    }
+  }
+}
+
+TEST(PagedKeyValueCacheManifestTest, TargetMappedDrafterPreservesTargetStateConstraints) {
+  for (bool fixed_state : {false, true}) {
+    for (bool mtp : {false, true}) {
+      for (bool explicit_policy : {false, true}) {
+        SCOPED_TRACE(fixed_state);
+        SCOPED_TRACE(mtp);
+        SCOPED_TRACE(explicit_policy);
+        auto model = fixed_state ? LoadSyntheticCompositeModel() : LoadSyntheticPagedModel();
+        if (explicit_policy) model->config_->engine.dynamic_batching->prefix_caching = true;
+        model->config_->model.dflash2.filename = "drafter.onnx";
+        model->config_->model.dflash2.sliding_window = 0;
+        if (mtp) model->config_->model.mtp.filename = "head.onnx";
+        if (explicit_policy && (fixed_state || mtp)) {
+          EXPECT_THROW(ResolvePrefixCachingEnabled(model, 1), std::runtime_error);
+        } else {
+          EXPECT_EQ(ResolvePrefixCachingEnabled(model, 1), !fixed_state && !mtp);
+        }
+      }
+    }
+  }
 }
 
 TEST(PagedKeyValueCacheManifestTest, PrefixCachingSupportsFixedAuxiliaryPool) {
   auto model = LoadSyntheticPagedModel();
   model->config_->engine.dynamic_batching->prefix_caching = true;
-  model->config_->engine.dynamic_batching->prefix_caching_explicitly_set = true;
 
   EXPECT_THROW(
       PagedKeyValueCache(
@@ -1100,9 +1429,10 @@ TEST(PagedKeyValueCacheManifestTest, OptionalDraftCheckpointDoesNotExhaustHybrid
   EXPECT_EQ(manager->Snapshot().total_blocks, 4u);
   manager.reset();
 
+  batching.snapshot_cache.ram_bytes = 2 * block_bytes;
   manager = CacheManager::Create(model, 0, 0, 2 * block_bytes, &enabled);
   EXPECT_TRUE(enabled);
-  EXPECT_EQ(manager->Snapshot().total_blocks, 2u);
+  EXPECT_EQ(manager->Snapshot().total_blocks, 4u);
 }
 
 TEST(PagedKeyValueCacheManifestTest, DraftSnapshotCountIsLimitedByConfigBudgetAndTargetCheckpoints) {
@@ -1112,60 +1442,61 @@ TEST(PagedKeyValueCacheManifestTest, DraftSnapshotCountIsLimitedByConfigBudgetAn
   batching.max_batch_size = 4;
   batching.num_blocks = 8;
   const size_t block_bytes = PagedKeyValueCacheBytesPerBlock(model);
-  for (const auto [requested, expected] :
-       {std::pair<size_t, size_t>{0, 0}, {1, 1}, {3, 3}, {100, 4}}) {
-    batching.dflash2_max_snapshots = requested;
-    auto manager = CacheManager::Create(model, 0, 0, block_bytes);
-    EXPECT_EQ(manager->DraftCheckpointCapacity(), expected);
-    EXPECT_EQ(manager->Snapshot().total_blocks, 8u - expected);
-  }
-  batching.dflash2_max_snapshots = 100;
-  auto manager = CacheManager::Create(model, 0, 0, 3 * block_bytes);
-  EXPECT_EQ(manager->DraftCheckpointCapacity(), 2u);
-  EXPECT_EQ(manager->Snapshot().total_blocks, 2u);
-  manager.reset();
+  batching.snapshot_cache.ram_bytes = 2 * block_bytes;
+  batching.dflash2_max_snapshots = 1;
+  auto count_limited = CacheManager::Create(model, 0, 0, block_bytes);
+  EXPECT_EQ(count_limited->DraftCheckpointCapacity(), 1u);
+  EXPECT_EQ(count_limited->Snapshot().total_blocks, 8u);
 
-  batching.prefix_caching = false;
-  manager = CacheManager::Create(model, 0, 0, block_bytes);
-  EXPECT_EQ(manager->DraftCheckpointCapacity(), 0u);
-  EXPECT_EQ(manager->Snapshot().total_blocks, 8u);
+  batching.snapshot_cache.ram_bytes = block_bytes;
+  batching.dflash2_max_snapshots = 3;
+  auto byte_limited = CacheManager::Create(model, 0, 0, block_bytes);
+  EXPECT_EQ(byte_limited->DraftCheckpointCapacity(), 1u);
+  EXPECT_EQ(byte_limited->Snapshot().total_blocks, 8u);
+
+  batching.dflash2_max_snapshots = 0;
+  auto count_disabled = CacheManager::Create(model, 0, 0, block_bytes);
+  EXPECT_EQ(count_disabled->DraftCheckpointCapacity(), 0u);
+
+  batching.dflash2_max_snapshots = 3;
+  batching.snapshot_cache.ram_bytes = 0;
+  batching.snapshot_cache.explicitly_set = true;
+  auto budgets_disabled = CacheManager::Create(model, 0, 0, block_bytes);
+  EXPECT_EQ(budgets_disabled->DraftCheckpointCapacity(), 0u);
+  EXPECT_EQ(budgets_disabled->Snapshot().total_blocks, 8u);
 }
 
-TEST(PagedKeyValueCacheManifestTest, SnapshotSizingReportsOneBlockMinimumAndBudgetReduction) {
+TEST(PagedKeyValueCacheManifestTest, LegacySnapshotReservationRequiresNoNewBudgetFields) {
   auto model = LoadSyntheticCompositeModel();
   auto& batching = *model->config_->engine.dynamic_batching;
   batching.prefix_caching = true;
   batching.max_batch_size = 4;
-  batching.num_blocks = 9;
-  const size_t block_bytes = PagedKeyValueCacheBytesPerBlock(model);
-  const auto previous_logging = g_log.enabled;
-  SetLogBool("enabled", true);
-  testing::internal::CaptureStderr();
-  batching.dflash2_max_snapshots = 1;
-  auto smaller = CacheManager::Create(model, 0, 0, 2 * block_bytes);
-  batching.dflash2_max_snapshots = 4;
-  auto larger = CacheManager::Create(model, 0, 0, 2 * block_bytes);
-  auto reduced = CacheManager::Create(model, 0, 0, 3 * block_bytes);
-  const auto log = testing::internal::GetCapturedStderr();
-  SetLogBool("enabled", previous_logging);
+  batching.num_blocks = 8;
+  const size_t snapshot_bytes = 2 * PagedKeyValueCacheBytesPerBlock(model);
+  auto legacy = CacheManager::Create(model, 0, 0, snapshot_bytes);
+  EXPECT_EQ(legacy->DraftCheckpointCapacity(), 1u);
+  EXPECT_EQ(legacy->Snapshot().total_blocks, 6u);
+  legacy.reset();
 
-  EXPECT_EQ(smaller->DraftCheckpointCapacity(), 1u);
-  EXPECT_EQ(smaller->Snapshot().total_blocks, 7u);
-  EXPECT_EQ(larger->DraftCheckpointCapacity(), 4u);
-  EXPECT_EQ(larger->Snapshot().total_blocks, 1u);
-  EXPECT_EQ(reduced->DraftCheckpointCapacity(), 2u);
-  EXPECT_EQ(reduced->Snapshot().total_blocks, 3u);
-  EXPECT_NE(log.find("requested=1, effective=1; target cache: blocks=7, block_size=4, bytes=" +
-                     std::to_string(7 * block_bytes)),
-            std::string::npos);
-  EXPECT_NE(log.find("requested=4, effective=4; target cache: blocks=1, block_size=4, bytes=" +
-                     std::to_string(block_bytes)),
-            std::string::npos);
-  EXPECT_NE(log.find("requested=4, effective=2; target cache: blocks=3, block_size=4, bytes=" +
-                     std::to_string(3 * block_bytes)),
-            std::string::npos);
-  EXPECT_NE(log.find("draft snapshot reservation: bytes=" + std::to_string(8 * block_bytes)),
-            std::string::npos);
+  OverlayConfig(*model->config_, R"({"engine":{"dynamic_batching":{"snapshot_cache":{}}}})");
+  auto disabled = CacheManager::Create(model, 0, 0, snapshot_bytes);
+  EXPECT_EQ(disabled->DraftCheckpointCapacity(), 0u);
+  EXPECT_EQ(disabled->Snapshot().total_blocks, 8u);
+  disabled.reset();
+
+  OverlayConfig(*model->config_, R"({"engine":{"dynamic_batching":{"snapshot_cache":{"ram_bytes":1048576}}}})");
+  auto host = CacheManager::Create(model, 0, 0, snapshot_bytes);
+  EXPECT_EQ(host->DraftCheckpointCapacity(), 1u);
+  EXPECT_EQ(host->Snapshot().total_blocks, 8u);
+  host.reset();
+
+  OverlayConfig(*model->config_, R"({"runtime_profiles":[{
+    "id":"disable-snapshots","eligibility":{"minimum_total_device_memory_bytes":0},
+    "overlay":{"engine":{"dynamic_batching":{"snapshot_cache":{}}}}
+  }]})");
+  ApplyRuntimeProfile(*model->config_, uint64_t{0});
+  auto profile_disabled = CacheManager::Create(model, 0, 0, snapshot_bytes);
+  EXPECT_EQ(profile_disabled->DraftCheckpointCapacity(), 0u);
 }
 
 TEST(PagedKeyValueCacheManifestTest, SnapshotRuntimeProfileOverridesBaseConfiguration) {
@@ -1174,6 +1505,7 @@ TEST(PagedKeyValueCacheManifestTest, SnapshotRuntimeProfileOverridesBaseConfigur
   batching.prefix_caching = true;
   batching.max_batch_size = 4;
   batching.num_blocks = 8;
+  batching.snapshot_cache.ram_bytes = 4 * PagedKeyValueCacheBytesPerBlock(model);
   batching.dflash2_max_snapshots = 1;
   OverlayConfig(*model->config_, R"({"runtime_profiles":[{
     "id":"snapshot-default","eligibility":{"minimum_total_device_memory_bytes":0},
@@ -1184,7 +1516,7 @@ TEST(PagedKeyValueCacheManifestTest, SnapshotRuntimeProfileOverridesBaseConfigur
 
   auto cache = CacheManager::Create(model, 0, 0, block_bytes);
   EXPECT_EQ(cache->DraftCheckpointCapacity(), 2u);
-  EXPECT_EQ(cache->Snapshot().total_blocks, 6u);
+  EXPECT_EQ(cache->Snapshot().total_blocks, 8u);
   EXPECT_EQ(model->config_->engine.dynamic_batching->dflash2_max_snapshots, 2u);
 }
 
@@ -1194,6 +1526,7 @@ TEST(PagedKeyValueCacheManifestTest, SnapshotRuntimeProfileHonorsBudgetAndTarget
   batching.prefix_caching = true;
   batching.max_batch_size = 4;
   batching.num_blocks = 8;
+  batching.snapshot_cache.ram_bytes = 4 * PagedKeyValueCacheBytesPerBlock(model);
   batching.dflash2_max_snapshots = 0;
   OverlayConfig(*model->config_, R"({"runtime_profiles":[{
     "id":"large-snapshot-pool","eligibility":{"minimum_total_device_memory_bytes":0},
@@ -1203,16 +1536,19 @@ TEST(PagedKeyValueCacheManifestTest, SnapshotRuntimeProfileHonorsBudgetAndTarget
   const size_t block_bytes = PagedKeyValueCacheBytesPerBlock(model);
   auto target_limited = CacheManager::Create(model, 0, 0, block_bytes);
   EXPECT_EQ(target_limited->DraftCheckpointCapacity(), 4u);
-  EXPECT_EQ(target_limited->Snapshot().total_blocks, 4u);
+  EXPECT_EQ(target_limited->Snapshot().total_blocks, 8u);
 
+  batching.snapshot_cache.ram_bytes = 6 * block_bytes;
   auto budget_limited = CacheManager::Create(model, 0, 0, 3 * block_bytes);
   EXPECT_EQ(budget_limited->DraftCheckpointCapacity(), 2u);
-  EXPECT_EQ(budget_limited->Snapshot().total_blocks, 2u);
+  EXPECT_EQ(budget_limited->Snapshot().total_blocks, 8u);
   EXPECT_EQ(model->config_->engine.dynamic_batching->dflash2_max_snapshots, 100u);
 }
 
 TEST(PagedKeyValueCacheManifestTest, EngineConstructionAppliesSnapshotConfigurationToCacheAndDrafter) {
   auto model = LoadSyntheticCompositeModel();
+  model->config_->engine.dynamic_batching->prefix_caching = true;
+  model->config_->engine.dynamic_batching->snapshot_cache.ram_bytes = 1024 * 1024;
   auto& draft = model->config_->model.dflash2;
   draft.filename = (fs::path{".."} / "synthetic-dspark" / "dflash2-fp16-aux.onnx").string();
   draft.num_hidden_layers = 1;
@@ -1228,24 +1564,19 @@ TEST(PagedKeyValueCacheManifestTest, EngineConstructionAppliesSnapshotConfigurat
   auto defaults = Engine::CreateDependencies(model);
   ASSERT_NE(defaults.dflash2_drafter, nullptr);
   EXPECT_EQ(defaults.cache_manager->DraftCheckpointCapacity(), 1u);
-  EXPECT_EQ(defaults.dflash2_drafter->AvailablePrefixCheckpoints(), 1u);
 
   OverlayConfig(*model->config_, R"({"engine":{"dynamic_batching":{"dflash2_max_snapshots":3}}})");
   auto larger = Engine::CreateDependencies(model);
   ASSERT_NE(larger.dflash2_drafter, nullptr);
   EXPECT_EQ(larger.cache_manager->DraftCheckpointCapacity(), 3u);
-  EXPECT_EQ(larger.dflash2_drafter->AvailablePrefixCheckpoints(), 3u);
 
   OverlayConfig(*model->config_, R"({"engine":{"dynamic_batching":{"dflash2_max_snapshots":0}}})");
   auto disabled = Engine::CreateDependencies(model);
   ASSERT_NE(disabled.dflash2_drafter, nullptr);
   EXPECT_EQ(disabled.cache_manager->DraftCheckpointCapacity(), 0u);
-  EXPECT_EQ(disabled.dflash2_drafter->AvailablePrefixCheckpoints(), 0u);
 
   EXPECT_EQ(larger.cache_manager->DraftCheckpointCapacity(), 3u);
-  EXPECT_EQ(larger.dflash2_drafter->AvailablePrefixCheckpoints(), 3u);
   EXPECT_EQ(defaults.cache_manager->DraftCheckpointCapacity(), 1u);
-  EXPECT_EQ(defaults.dflash2_drafter->AvailablePrefixCheckpoints(), 1u);
   EXPECT_EQ(model->config_->engine.dynamic_batching->dflash2_max_snapshots, 0u);
 }
 
@@ -1257,6 +1588,8 @@ class Dflash2SnapshotEngineTest : public ::testing::TestWithParam<size_t> {
     config->model.decoder.filename = "decoder-per-token.onnx";
     auto model = CreateModel(GetOrtEnv(), std::move(config));
     if (with_drafter) {
+      model->config_->engine.dynamic_batching->prefix_caching = true;
+      model->config_->engine.dynamic_batching->snapshot_cache.ram_bytes = 1024 * 1024;
       auto& draft = model->config_->model.dflash2;
       draft.filename = (fs::path{".."} / "synthetic-dspark" / "dflash2-fp16-aux.onnx").string();
       draft.num_hidden_layers = 1;
@@ -1317,10 +1650,10 @@ class Dflash2SnapshotEngineTest : public ::testing::TestWithParam<size_t> {
 
 TEST_P(Dflash2SnapshotEngineTest, ReusesMultiplePromptsWithFullLeasedPoolAndCancellation) {
   const size_t limit = GetParam();
-  const std::array<std::array<int32_t, 5>, 4> prompts{
-      std::array<int32_t, 5>{5, 9, 13, 7, 8}, {7, 2, 20, 4, 6}, {3, 8, 2, 15, 6}, {11, 12, 13, 14, 15}};
+  const std::array<std::array<int32_t, 5>, 5> prompts{
+      std::array<int32_t, 5>{5, 9, 13, 7, 8}, {7, 2, 20, 4, 6}, {3, 8, 2, 15, 6}, {11, 12, 13, 14, 15}, {17, 6, 18, 3, 9}};
   auto baseline = std::make_shared<Engine>(LoadModel(false));
-  std::array<std::vector<int32_t>, 4> expected;
+  std::array<std::vector<int32_t>, prompts.size()> expected;
   for (size_t i = 0; i < prompts.size(); ++i) {
     auto request = Submit(baseline, prompts[i]);
     std::vector<std::vector<int32_t>> outputs;
@@ -1352,7 +1685,6 @@ TEST_P(Dflash2SnapshotEngineTest, ReusesMultiplePromptsWithFullLeasedPoolAndCanc
     EXPECT_EQ(outputs[0], expected[i]);
     request->Close();
   }
-  ASSERT_EQ(drafter->AvailablePrefixCheckpoints(), 0u);
 
   std::vector<std::shared_ptr<Request>> requests;
   std::vector<std::shared_ptr<const PrefixCacheMatch>> leases;
@@ -1365,7 +1697,8 @@ TEST_P(Dflash2SnapshotEngineTest, ReusesMultiplePromptsWithFullLeasedPoolAndCanc
     EXPECT_EQ(match->draft_checkpoint != nullptr, limit != 0);
     leases.push_back(std::move(match));
   }
-  requests.push_back(Submit(engine, prompts[2]));
+  const size_t overflow_index = std::max(size_t{2}, warm_count);
+  requests.push_back(Submit(engine, prompts[overflow_index]));
   std::vector<std::vector<int32_t>> outputs;
   std::vector<GenerationFinishReason> reasons;
   Drain(*engine, requests, outputs, reasons);
@@ -1377,7 +1710,7 @@ TEST_P(Dflash2SnapshotEngineTest, ReusesMultiplePromptsWithFullLeasedPoolAndCanc
     EXPECT_EQ(match->draft_checkpoint, leases[i]->draft_checkpoint);
     EXPECT_EQ(requests[i]->TurnCachedPromptTokens(), 4u);
   }
-  EXPECT_EQ(outputs.back(), expected[2]);
+  EXPECT_EQ(outputs.back(), expected[overflow_index]);
   {
     const auto match = cache->MatchPrefix(*requests.back());
     ASSERT_NE(match, nullptr);
@@ -1389,18 +1722,17 @@ TEST_P(Dflash2SnapshotEngineTest, ReusesMultiplePromptsWithFullLeasedPoolAndCanc
     request->Close();
   }
 
-  auto replacement = Submit(engine, prompts[3]);
+  auto replacement = Submit(engine, prompts.back());
   outputs.clear();
   reasons.clear();
   Drain(*engine, {replacement}, outputs, reasons);
   ASSERT_FALSE(HasFatalFailure());
-  EXPECT_EQ(outputs[0], expected[3]);
+  EXPECT_EQ(outputs[0], expected.back());
   {
     const auto match = cache->MatchPrefix(*replacement);
     ASSERT_NE(match, nullptr);
     EXPECT_EQ(match->draft_checkpoint != nullptr, limit != 0);
   }
-  EXPECT_EQ(drafter->AvailablePrefixCheckpoints(), 0u);
   replacement->Close();
 
   const std::array<int32_t, 9> cancel_prompt{21, 22, 23, 24, 25, 26, 27, 28, 29};
@@ -1438,12 +1770,12 @@ TEST_P(Dflash2SnapshotEngineTest, ReusesMultiplePromptsWithFullLeasedPoolAndCanc
   canceled_match.reset();
   canceled_replay->Close();
 
-  auto after_cancel = Submit(engine, prompts[3]);
+  auto after_cancel = Submit(engine, prompts.back());
   outputs.clear();
   reasons.clear();
   Drain(*engine, {after_cancel}, outputs, reasons);
   ASSERT_FALSE(HasFatalFailure());
-  EXPECT_EQ(outputs[0], expected[3]);
+  EXPECT_EQ(outputs[0], expected.back());
   EXPECT_EQ(after_cancel->TurnCachedPromptTokens(), 4u);
   after_cancel->Close();
   EXPECT_FALSE(engine->HasPendingRequests());
@@ -1455,7 +1787,319 @@ TEST_P(Dflash2SnapshotEngineTest, ReusesMultiplePromptsWithFullLeasedPoolAndCanc
   EXPECT_EQ(stats.dflash2_failures, 0u);
 }
 
-INSTANTIATE_TEST_SUITE_P(SnapshotLimits, Dflash2SnapshotEngineTest, ::testing::Values(0u, 1u, 2u));
+INSTANTIATE_TEST_SUITE_P(SnapshotLimits, Dflash2SnapshotEngineTest, ::testing::Values(0u, 1u, 2u, 3u));
+
+class Dflash2MappedPrefixTestBase : public ::testing::Test {
+ protected:
+  static std::shared_ptr<Model> LoadModel(bool windowed) {
+    auto model = LoadSyntheticPagedPerTokenModel();
+    model->config_->search.chunk_size = 4;
+    auto& batching = *model->config_->engine.dynamic_batching;
+    batching.prefix_caching = true;
+    batching.max_batch_size = 64;
+    batching.max_snapshots = 1;
+    batching.dflash2_max_snapshots = 1;
+    batching.snapshot_cache.ram_bytes = 1024 * 1024;
+    if (windowed) {
+      auto& decoder = model->config_->model.decoder;
+      decoder.sliding_window.emplace();
+      decoder.sliding_window->window_size = 4;
+      decoder.sliding_window->layers = {4};
+      decoder.inputs.block_table_windowed = decoder.inputs.block_table;
+    }
+    auto& draft = model->config_->model.dflash2;
+    draft.filename = (fs::path{".."} / "synthetic-dspark" / "dflash2-fp16-aux.onnx").string();
+    draft.num_hidden_layers = 1;
+    draft.num_key_value_heads = 1;
+    draft.head_size = 1;
+    draft.block_size = 4;
+    draft.num_draft_tokens = 3;
+    draft.selector_top_k = 2;
+    draft.mask_token_id = 31;
+    draft.sliding_window = 0;
+    draft.main_aux_hidden_states = "hidden_states";
+    // Both fixture cache inputs have 128 blocks, including the two-block window rings.
+    const size_t primary_bytes = PagedKeyValueCacheBytesPerBlock(model);
+    const size_t draft_bytes = Dflash2Drafter::BytesPerBlock(
+        *model->config_, batching.block_size, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
+    const size_t reserved = Dflash2Drafter::FullAttentionReservedBytes(
+        batching.block_size, draft.block_size, batching.max_batch_size, draft_bytes);
+    batching.num_blocks = (128 * (primary_bytes + draft_bytes) + reserved) / primary_bytes;
+    return model;
+  }
+
+  static void Drain(Engine& engine, const std::shared_ptr<Request>& request,
+                    std::vector<int32_t>* output = nullptr) {
+    std::array<EngineEvent, 16> events;
+    size_t steps = 0;
+    while (engine.HasPendingRequests()) {
+      ASSERT_LT(++steps, 100u);
+      const size_t count = engine.Run(events);
+      for (size_t i = 0; i < count; ++i) {
+        if (events[i].flags & EngineEventFlagFailed) {
+          ASSERT_NO_THROW(engine.Run(events));
+        }
+        ASSERT_EQ(events[i].flags & EngineEventFlagFailed, 0u);
+        if (output && (events[i].flags & EngineEventFlagToken)) {
+          output->push_back(events[i].token);
+        }
+      }
+    }
+    EXPECT_TRUE(request->IsTurnComplete());
+  }
+};
+
+class Dflash2MappedPrefixTest : public Dflash2MappedPrefixTestBase,
+                                public ::testing::WithParamInterface<bool> {
+ protected:
+  std::shared_ptr<Model> LoadModel() const {
+    return Dflash2MappedPrefixTestBase::LoadModel(GetParam());
+  }
+};
+
+TEST_F(Dflash2MappedPrefixTestBase, DiskReadFailureRollsBackPairedAdoptionAndReplansFreshPrefill) {
+  for (const int failure_case : {0, 1, 2}) {
+    SCOPED_TRACE(failure_case);
+    const bool partial_read = failure_case == 1;
+    const bool device_failure = failure_case == 2;
+    struct SnapshotDirectory {
+      std::filesystem::path path{std::filesystem::temp_directory_path() /
+                                 ("oga-paired-read-failure-" + std::to_string(std::random_device{}()))};
+      SnapshotDirectory() {
+        if (!std::filesystem::create_directory(path))
+          throw std::runtime_error("Unable to create snapshot test directory.");
+      }
+      ~SnapshotDirectory() {
+        std::error_code error;
+        std::filesystem::remove(path, error);
+      }
+    } directory;
+    CountingCudaDevice fence{DeviceType::CPU};
+    auto model = LoadModel(true);
+    auto& storage = model->config_->engine.dynamic_batching->snapshot_cache;
+    storage.ram_bytes = 0;
+    storage.disk_bytes = 1024 * 1024;
+    storage.directory = directory.path.string();
+    auto dependencies = Engine::CreateDependencies(model);
+    auto cache = dependencies.cache_manager;
+    auto engine = std::make_shared<Engine>(model, std::move(dependencies));
+    const std::array<int32_t, 5> prompt{2, 3, 4, 5, 6};
+    auto warm = engine->CreateRequest();
+    warm->BeginTurn(std::span<const int32_t>{prompt}.first(4), 1);
+    Drain(*engine, warm);
+    ASSERT_FALSE(HasFatalFailure());
+    warm->Close();
+
+    auto replay = engine->CreateRequest();
+    replay->BeginTurn(prompt, 3);
+    auto second = engine->CreateRequest();
+    second->BeginTurn(prompt, 3);
+    const auto match = cache->MatchPrefix(*replay);
+    ASSERT_NE(match, nullptr);
+    ASSERT_NE(match->target_window_checkpoint, nullptr);
+    const auto& checkpoint = match->target_window_checkpoint;
+    ASSERT_EQ(checkpoint->tier, PrefixSnapshotCache::Tier::Disk);
+    ASSERT_GT(checkpoint->shapes.size(), 1u);
+    const auto payload = std::filesystem::directory_iterator(directory.path)->path() / "payload";
+    std::filesystem::resize_file(
+        payload, partial_read ? static_cast<uintmax_t>(checkpoint->shapes.front().front()) : 0);
+    const auto before = cache->Snapshot();
+    std::array<EngineEvent, 16> events;
+    if (device_failure) {
+      auto* device = model->p_device_kvcache_;
+      fence.state->fail_synchronize = true;
+      model->p_device_kvcache_ = &fence;
+      size_t count = 0;
+      ASSERT_NO_THROW(count = engine->Run(events));
+      model->p_device_kvcache_ = device;
+      ASSERT_GT(count, 0u);
+      EXPECT_NE(events[0].flags & EngineEventFlagFailed, 0u);
+      EXPECT_GT(fence.state->synchronize_calls, 0u);
+      EXPECT_THROW(engine->Run(events), EngineStepError);
+      EXPECT_EQ(checkpoint->state, PrefixSnapshotCache::State::Resident);
+      EXPECT_TRUE(ValidateCacheInvariants(cache->Snapshot()).empty());
+      continue;
+    }
+    EXPECT_EQ(engine->Run(events), 0u);
+    EXPECT_TRUE(engine->HasPendingRequests());
+    EXPECT_EQ(checkpoint->state, PrefixSnapshotCache::State::Evicted);
+    EXPECT_FALSE(match->draft_checkpoint->IsResident());
+    EXPECT_EQ(cache->MatchPrefix(*replay), nullptr);
+    for (const auto& request : {replay, second}) {
+      EXPECT_EQ(request->ProcessedSequenceLength(), 0);
+      EXPECT_EQ(request->TurnCachedPromptTokens(), 0u);
+      EXPECT_FALSE(cache->IsResident(request));
+    }
+    const auto after = cache->Snapshot();
+    EXPECT_EQ(after.free_blocks, before.free_blocks);
+    EXPECT_EQ(after.window_blocks.free_blocks, before.window_blocks.free_blocks);
+    EXPECT_TRUE(after.transaction_reserved_block_ids.empty());
+    EXPECT_TRUE(after.transaction_adopted_block_ids.empty());
+    EXPECT_TRUE(after.window_blocks.transaction_reserved_block_ids.empty());
+    EXPECT_TRUE(ValidateCacheInvariants(after).empty());
+
+    auto cold_model = LoadModel(true);
+    cold_model->config_->engine.dynamic_batching->prefix_caching = false;
+    auto cold_engine = std::make_shared<Engine>(cold_model);
+    auto cold = cold_engine->CreateRequest();
+    cold->BeginTurn(prompt, 3);
+    std::vector<int32_t> expected;
+    Drain(*cold_engine, cold, &expected);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_FALSE(expected.empty());
+    cold->Close();
+
+    std::array<std::vector<int32_t>, 2> outputs;
+    size_t steps = 0;
+    while (engine->HasPendingRequests()) {
+      ASSERT_LT(++steps, 100u);
+      const size_t count = engine->Run(events);
+      for (size_t i = 0; i < count; ++i) {
+        ASSERT_EQ(events[i].flags & EngineEventFlagFailed, 0u);
+        if (events[i].flags & EngineEventFlagToken) {
+          outputs[events[i].request == replay ? 0 : 1].push_back(events[i].token);
+        }
+      }
+    }
+    for (size_t i = 0; i < outputs.size(); ++i) {
+      EXPECT_EQ(outputs[i], expected);
+    }
+    for (const auto& request : {replay, second}) {
+      EXPECT_TRUE(request->IsTurnComplete());
+      EXPECT_EQ(request->TurnCachedPromptTokens(), 0u);
+      request->Close();
+    }
+    auto unrelated = engine->CreateRequest();
+    const std::array<int32_t, 5> other_prompt{7, 8, 9, 10, 11};
+    unrelated->BeginTurn(other_prompt, 3);
+    cold = cold_engine->CreateRequest();
+    cold->BeginTurn(other_prompt, 3);
+    std::vector<int32_t> actual;
+    expected.clear();
+    Drain(*engine, unrelated, &actual);
+    Drain(*cold_engine, cold, &expected);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_FALSE(expected.empty());
+    EXPECT_EQ(actual, expected);
+    unrelated->Close();
+    cold->Close();
+    EXPECT_EQ(engine->GetSpeculativeStats().dflash2_failures, 0u);
+    EXPECT_EQ(engine->GetSpeculativeStats().dflash2_disables, 0u);
+    EXPECT_EQ(cache->ResidentRequestCount(), 0u);
+    EXPECT_TRUE(ValidateCacheInvariants(cache->Snapshot()).empty());
+  }
+}
+
+TEST_P(Dflash2MappedPrefixTest, DisabledStorageConstructsAndDecodesWithoutPairedReuse) {
+  for (const auto* policy : {
+           R"({"snapshot_cache":{}})",
+           R"({"snapshot_cache":{"vram_bytes":0,"ram_bytes":0,"disk_bytes":0}})",
+           R"({"dflash2_max_snapshots":0})",
+           R"({"max_snapshots":0})"}) {
+    SCOPED_TRACE(policy);
+    auto model = LoadModel();
+    OverlayConfig(*model->config_, std::string{R"({"engine":{"dynamic_batching":)"} + policy + "}}");
+    auto dependencies = Engine::CreateDependencies(model);
+    EXPECT_FALSE(dependencies.cache_manager->PrefixCachingEnabled());
+    EXPECT_FALSE(dependencies.dflash2_prefix_checkpoints_enabled);
+    auto engine = std::make_shared<Engine>(model, std::move(dependencies));
+    auto request = engine->CreateRequest();
+    request->BeginTurn(std::array<int32_t, 4>{2, 3, 4, 5}, 2);
+    Drain(*engine, request);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(engine->GetSpeculativeStats().dflash2_failures, 0u);
+    EXPECT_GT(engine->GetSpeculativeStats().draft_forward_passes, 0u);
+    request->Close();
+  }
+}
+
+TEST_P(Dflash2MappedPrefixTest, PublishesFirstTerminalBoundaryAndRetainsUsefulEarlierWindow) {
+  for (const auto& [prompt_length, snapshot_count] :
+       {std::pair<size_t, size_t>{4, 1}, {8, 1}, {4, 2}, {8, 2}}) {
+    SCOPED_TRACE(prompt_length);
+    SCOPED_TRACE(snapshot_count);
+    auto model = LoadModel();
+    model->config_->engine.dynamic_batching->max_snapshots = snapshot_count;
+    model->config_->engine.dynamic_batching->dflash2_max_snapshots = snapshot_count;
+    auto dependencies = Engine::CreateDependencies(model);
+    auto cache = dependencies.cache_manager;
+    auto engine = std::make_shared<Engine>(model, std::move(dependencies));
+    const std::array<int32_t, 9> tokens{2, 3, 4, 5, 6, 7, 8, 9, 10};
+    auto first = engine->CreateRequest();
+    first->BeginTurn(std::span<const int32_t>{tokens}.first(prompt_length), 1);
+    Drain(*engine, first);
+    ASSERT_FALSE(HasFatalFailure());
+    first->Close();
+    auto extension = engine->CreateRequest();
+    extension->BeginTurn(std::span<const int32_t>{tokens}.first(prompt_length + 1), 1);
+    const size_t expected = GetParam() && prompt_length == 8 && snapshot_count == 1 ? 4 : prompt_length;
+    {
+      const auto match = cache->MatchPrefix(*extension);
+      ASSERT_NE(match, nullptr);
+      EXPECT_EQ(match->token_count, expected);
+      ASSERT_NE(match->draft_checkpoint, nullptr);
+      EXPECT_EQ(match->target_window_checkpoint != nullptr, GetParam());
+    }
+    std::vector<int32_t> actual;
+    Drain(*engine, extension, &actual);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(extension->TurnCachedPromptTokens(), expected);
+    auto cold_model = LoadModel();
+    cold_model->config_->engine.dynamic_batching->prefix_caching = false;
+    auto cold_engine = std::make_shared<Engine>(cold_model);
+    auto cold = cold_engine->CreateRequest();
+    cold->BeginTurn(std::span<const int32_t>{tokens}.first(prompt_length + 1), 1);
+    std::vector<int32_t> reference;
+    Drain(*cold_engine, cold, &reference);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_FALSE(reference.empty());
+    EXPECT_EQ(actual, reference);
+    cold->Close();
+    EXPECT_EQ(engine->GetSpeculativeStats().dflash2_failures, 0u);
+    extension->Close();
+    EXPECT_EQ(cache->ResidentRequestCount(), 0u);
+    EXPECT_TRUE(ValidateCacheInvariants(cache->Snapshot()).empty());
+  }
+}
+
+TEST_P(Dflash2MappedPrefixTest, RecoverySkipsResidentContextAndDraftsFreshRequests) {
+  auto model = LoadModel();
+  auto dependencies = Engine::CreateDependencies(model);
+  auto cache = dependencies.cache_manager;
+  auto* drafter = dependencies.dflash2_drafter.get();
+  auto engine = std::make_shared<Engine>(model, std::move(dependencies));
+  const std::array<int32_t, 9> prompt{2, 3, 4, 5, 6, 7, 8, 9, 10};
+  auto resident = engine->CreateRequest();
+  resident->BeginTurn(prompt, 4);
+  std::array<EngineEvent, 16> events;
+  EXPECT_EQ(engine->Run(events), 0u);
+  ASSERT_EQ(resident->ProcessedSequenceLength(), 4);
+  auto checkpoint = cache->MatchPrefix(*resident);
+  ASSERT_NE(checkpoint, nullptr);
+  ASSERT_NE(checkpoint->draft_checkpoint, nullptr);
+  drafter->ReleaseAll();
+  EXPECT_FALSE(checkpoint->draft_checkpoint->IsResident());
+  EXPECT_EQ(cache->MatchPrefix(*resident), nullptr);
+  Drain(*engine, resident);
+  ASSERT_FALSE(HasFatalFailure());
+  EXPECT_GT(drafter->AdmissionMisses(), 0u);
+  resident->Close();
+  checkpoint.reset();
+  const auto before = engine->GetSpeculativeStats();
+  auto fresh = engine->CreateRequest();
+  fresh->BeginTurn(prompt, 4);
+  Drain(*engine, fresh);
+  ASSERT_FALSE(HasFatalFailure());
+  const auto after = engine->GetSpeculativeStats();
+  EXPECT_GT(after.draft_forward_passes, before.draft_forward_passes);
+  EXPECT_GT(after.draft_tokens_proposed, before.draft_tokens_proposed);
+  EXPECT_EQ(after.dflash2_failures, 0u);
+  EXPECT_EQ(after.dflash2_disables, 0u);
+  fresh->Close();
+  EXPECT_TRUE(ValidateCacheInvariants(cache->Snapshot()).empty());
+}
+
+INSTANTIATE_TEST_SUITE_P(FullAndWindowedTargets, Dflash2MappedPrefixTest, ::testing::Bool());
 
 TEST(PagedKeyValueCacheManifestTest, RejectsSlidingWindowLayersOutsidePagedGroup) {
   auto model = LoadSyntheticPagedModel();
@@ -1607,6 +2251,75 @@ TEST(PagedKeyValueCacheManifestTest, RejectsEmptyLegacyPagedGroup) {
         }
       },
       std::runtime_error);
+}
+
+TEST(PagedKeyValueCacheManifestTest, DraftersInheritTheTargetPrefixCachingPolicy) {
+  for (int window : {0, 8}) {
+    for (auto enabled : {std::optional<bool>{}, std::optional<bool>{false}, std::optional<bool>{true}}) {
+      SCOPED_TRACE(window);
+      SCOPED_TRACE(enabled.has_value() ? (enabled.value() ? "enabled" : "disabled") : "default");
+      auto model = LoadSyntheticPagedModel();
+      model->config_->model.dflash2.filename = "drafter.onnx";
+      model->config_->model.dflash2.sliding_window = window;
+      model->config_->engine.dynamic_batching->prefix_caching = enabled;
+      PagedKeyValueCache cache{model, /*auxiliary_bytes_per_block=*/window == 0 ? 1u : 0u};
+      EXPECT_EQ(cache.PrefixCachingEnabled(), enabled.value_or(true));
+    }
+  }
+}
+
+TEST(PagedKeyValueCacheManifestTest, MappedDflashMetadataDoesNotReserveSnapshotVram) {
+  auto model = LoadSyntheticPagedModel();
+  model->config_->model.dflash2.filename = "drafter.onnx";
+  model->config_->model.dflash2.sliding_window = 0;
+  auto& batching = *model->config_->engine.dynamic_batching;
+  batching.prefix_caching = true;
+  batching.num_blocks = 8;
+  const size_t block_bytes = PagedKeyValueCacheBytesPerBlock(model);
+  auto reference = CacheManager::Create(model, block_bytes);
+  const size_t target_blocks = reference->Snapshot().total_blocks;
+  ASSERT_GT(target_blocks, 0u);
+  reference.reset();
+  batching.snapshot_cache.vram_bytes = std::numeric_limits<size_t>::max();
+  auto cache = CacheManager::Create(model, block_bytes);
+  EXPECT_TRUE(cache->PrefixCachingEnabled());
+  EXPECT_EQ(cache->DraftCheckpointVramBytes(), 0u);
+  EXPECT_EQ(cache->Snapshot().total_blocks, target_blocks);
+}
+
+TEST(PagedKeyValueCacheManifestTest, MappedDflashReservesOnlyWholeWindowSnapshotsWithinCountLimits) {
+  CountingCudaDevice device;
+  auto model = LoadSyntheticPagedModel();
+  struct RestoreDevice {
+    ~RestoreDevice() { model.p_device_kvcache_ = original; }
+    Model& model;
+    DeviceInterface* original;
+  } restore{*model, std::exchange(model->p_device_kvcache_, &device)};
+  model->config_->model.dflash2.filename = "drafter.onnx";
+  model->config_->model.dflash2.sliding_window = 0;
+  auto& decoder = model->config_->model.decoder;
+  decoder.sliding_window.emplace();
+  decoder.sliding_window->window_size = 4;
+  decoder.sliding_window->layers = {4};
+  decoder.inputs.block_table_windowed = decoder.inputs.block_table;
+  model->config_->search.chunk_size = 4;
+  auto& batching = *model->config_->engine.dynamic_batching;
+  batching.prefix_caching = true;
+  batching.max_batch_size = 2;
+  batching.dflash2_max_snapshots = 3;
+  const size_t bytes = PagedWindowPrefixCheckpointBytes(model);
+  ASSERT_GT(bytes, 0u);
+  for (const size_t count : {1u, 2u, 3u}) {
+    SCOPED_TRACE(count);
+    batching.max_snapshots = count;
+    batching.snapshot_cache.vram_bytes = 3 * bytes + bytes / 2;
+    auto cache = CacheManager::Create(model, 1);
+    EXPECT_EQ(cache->DraftCheckpointVramBytes(), std::min(count, size_t{2}) * bytes);
+    cache.reset();
+    batching.snapshot_cache.vram_bytes = bytes + bytes / 2;
+    cache = CacheManager::Create(model, 1);
+    EXPECT_EQ(cache->DraftCheckpointVramBytes(), bytes);
+  }
 }
 
 }  // namespace
