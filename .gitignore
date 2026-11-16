@@ -36,6 +36,8 @@ examples/csharp/ModelChat/models
 !test/models/lfm2-audio/*
 !test/models/hf-internal-testing/*
 !test/models/lfm2-vl/*
+!/test/models/lfm3-vl/
+!test/models/lfm3-vl/*
 !test/models/marian-batch/*
 !test/models/marian-batch-beams/*
 !test/models/marian-batch-values/
@@ -66,6 +68,12 @@ examples/csharp/ModelChat/models
 !/test/models/engine/synthetic-paged-selected-logits/
 !/test/models/engine/synthetic-paged-selected-logits/decoder.onnx
 !/test/models/engine/synthetic-paged-selected-logits/genai_config.json
+!/test/models/engine/synthetic-qwen38/
+!/test/models/engine/synthetic-qwen38/decoder.onnx
+!/test/models/engine/synthetic-qwen38/genai_config.json
+!/test/models/engine/synthetic-qwen38/generate_model.py
+!/test/models/engine/synthetic-qwen38/ple.data
+!/test/models/engine/synthetic-qwen38/ple.txt
 
 .ipynb_checkpoints/
 /src/java/.gradle

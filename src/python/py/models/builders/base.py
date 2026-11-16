@@ -141,7 +141,7 @@ class Model:
         self.layer_types = (
             list(config.layer_types[: self.num_layers])
             if getattr(config, "layer_types", None) is not None
-            else ["full_attention"] * self.num_layers
+            else [self.default_layer_type(config)] * self.num_layers
         )
         self.vocab_size = config.vocab_size
         self.activation = (
@@ -354,6 +354,7 @@ class Model:
             "create_caches": True,                           # Create cos/sin caches for rotary embeddings
             "save_caches": True,                             # Auto-save cos/sin caches for rotary embeddings after creation
             "cache_length": self.context_length,             # Cache length to use when creating cos/sin caches for rotary embeddings
+            "position_start": 0,  # First signed coordinate represented by the rotary cache
             "theta": rope_theta,                             # Base value if calculating cos/sin caches from scratch
             "partial_rotary_factor": partial_rotary_factor,  # Factor for partial rotary embeddings
             "interleaved": 0,                                # Interleave the rotary embeddings (e.g. [0, 0, 0, 1, 1, 1] to [0, 1, 0, 1, 0, 1], RotaryEmbedding kernel expects a default value of 0)
@@ -498,7 +499,7 @@ class Model:
             rope_scaling = config.rope_scaling
             for key in rope_scaling:
                 if not hasattr(config, "rope_parameters"):
-                    setattr(config, "rope_parameters", dict())
+                    config.rope_parameters = dict()
                 if not hasattr(config.rope_parameters, key):
                     config.rope_parameters[key] = rope_scaling[key]
 
@@ -1598,7 +1599,6 @@ class Model:
         """
         Override in subclasses to modify genai_config before it is written to disk.
         """
-        pass
 
     def make_hidden_state_shape(self, seq_dim="sequence_length", last_dim=None):
         """Return a standard 3D shape or a 2D paged-attention shape."""
@@ -1607,6 +1607,23 @@ class Model:
             first_dim = self.hidden_rows_dim if seq_dim == "sequence_length" else seq_dim
             return [first_dim, last_dim]
         return ["batch_size", seq_dim, last_dim]
+
+    def default_layer_type(self, config):
+        """Return the attention type of every layer when the config has no `layer_types`.
+
+        Configs such as Mistral and Phi-3 only carry `sliding_window`, which Hugging Face
+        applies to every layer. `use_sliding_window=False` (Qwen) or a missing/non-positive window
+        means full attention. So does a window that is at least the context length (for example
+        Phi-4-mini's 262144 with a 131072 context): it never masks anything, and the windowed KV
+        cache on CUDA would require a cache at least that large.
+        """
+        sliding_window = getattr(config, "sliding_window", None)
+        if not (getattr(config, "use_sliding_window", True) and isinstance(sliding_window, int) and sliding_window > 0):
+            return "full_attention"
+        context_length = getattr(self, "context_length", None)
+        if isinstance(context_length, int) and sliding_window >= context_length:
+            return "full_attention"
+        return "sliding_attention"
 
     def is_local(self, layer_id):
         """Return whether Hugging Face marks this layer as sliding-window attention."""
@@ -2169,8 +2186,8 @@ class Model:
         self.node_names = set()
 
     @classmethod
-    def save_onnx_model(cls, model, path, callback=None):
-        """Save weights and supported tensor attributes to one private data file."""
+    def save_onnx_model(cls, model, path, callback=None, *, inline_small_initializers=False):
+        """Save private weight data, optionally keeping tiny imported shape initializers inline."""
         path = os.fspath(path)
         data_name = os.path.basename(path) + ".data"
         staged_data_name = data_name + ".saving"
@@ -2180,7 +2197,12 @@ class Model:
         for function in model.functions.values():
             graphs.extend([function.graph, *function.graph.subgraphs()])
         initializers = [
-            value for graph in graphs for value in graph.initializers.values() if value.const_value is not None
+            value for graph in graphs for value in graph.initializers.values()
+            if value.const_value is not None and (not inline_small_initializers or value.const_value.nbytes > 256)
+        ]
+        inline_initializers = [
+            (value, value.const_value) for graph in graphs for value in graph.initializers.values()
+            if inline_small_initializers and isinstance(value.const_value, ir.ExternalTensor) and value.const_value.nbytes <= 256
         ]
         attributes = [
             (node, attribute)
@@ -2214,6 +2236,11 @@ class Model:
         backups = []
         installed = []
         try:
+            for value, tensor in inline_initializers:
+                value.const_value = ir.Tensor(
+                    tensor.numpy(), dtype=tensor.dtype, name=tensor.name,
+                    doc_string=tensor.doc_string, metadata_props=tensor.metadata_props,
+                )
             for node, attribute in constant_attributes:
                 tensor = attribute.as_tensor()
                 node.attributes[attribute.name] = ir.AttrTensor(
@@ -2264,6 +2291,8 @@ class Model:
             for destination in backups:
                 os.remove(destination + ".bak")
         finally:
+            for value, tensor in inline_initializers:
+                value.const_value = tensor
             for value, tensor in zip(initializers, original_tensors, strict=True):
                 value.const_value = tensor
             for node, attribute in [*attributes, *constant_attributes]:
@@ -2395,7 +2424,12 @@ class Model:
 
         # Save any constants as nodes
         for input_name in inputs:
-            if input_name.startswith("/model/constants") and input_name not in self.node_names:
+            if not input_name.startswith("/model/constants"):
+                continue
+            value = self.values.get(input_name)
+            if value is None or (
+                value.producer() is None and value.const_value is None and not value.is_graph_input()
+            ):
                 self.make_constant(input_name)
 
         # Resolve values from names
@@ -2436,11 +2470,18 @@ class Model:
         del self.values[name]
         return output_name
 
-    def make_value(self, name, dtype: ir.DataType | int | None = None, shape: Sequence[int | str] | ir.Shape | None = None) -> ir.Value:
+    def make_value(
+        self,
+        name,
+        dtype: ir.DataType | int | None = None,
+        shape: Sequence[int | str] | ir.Shape | None = None,
+        *,
+        value_type: ir.TypeProtocol | None = None,
+    ) -> ir.Value:
         """Obtain or create an IR value by value name.
 
         If the value does not exist a new one is created.
-        If dtype or shape is provided, it will be set on the value.
+        A complete value_type is copied before applying optional dtype or shape overrides.
 
         Args:
             name: The name of the value.
@@ -2450,6 +2491,8 @@ class Model:
             # None value
             return ir.Value(name="")
         value = self.values.setdefault(name, ir.Value(name=name))
+        if value_type is not None:
+            value.type = copy.deepcopy(value_type)
         if dtype is not None:
             value.dtype = ir.DataType(dtype)
         if shape is not None:
@@ -2928,15 +2971,18 @@ class Model:
         if state_update_capacity:
             self.make_value(kwargs["state_update_value"], self.io_dtype, shape=kwargs["state_update_value_shape"])
 
-    def make_gated_rms_norm(self, name, root_input, scale, gate, shape, epsilon=1e-5):
+    def make_gated_rms_norm(self, name, root_input, scale, gate, shape, epsilon=1e-5, activation=None):
         output = f"{name}/output_0"
+        attrs = {"epsilon": epsilon}
+        if activation is not None:
+            attrs["activation"] = activation
         self.make_node(
             "GatedRMSNorm",
             inputs=[root_input, scale, gate],
             outputs=[output],
             name=name,
             domain="com.microsoft",
-            epsilon=epsilon,
+            **attrs,
         )
         self.make_value(output, self.io_dtype, shape=shape)
 
@@ -3027,6 +3073,7 @@ class Model:
     def make_matmul_fp8(self, matmul, basename, root_input, **kwargs):
         input_scale_tensor = getattr(matmul, "input_scale", None)
         input_scale = float(input_scale_tensor.float().item()) if input_scale_tensor is not None else None
+        kwargs.setdefault("block_size", getattr(matmul, "block_size", None))
         return self.make_matmul_block_quantized_fp8_weight(
             basename, root_input, matmul.weight, matmul.weight_scale, input_scale, **kwargs
         )
@@ -3080,12 +3127,18 @@ class Model:
             raise ValueError(f"FP8 weight for '{basename}' must have shape [N, K], got {tuple(weight.shape)}.")
 
         out_features = int(weight.shape[0])
-        block_size = int(weight.shape[1])
-        scale = self.prepare_matmul_block_quantized_scales(weight_scale, out_features, 1)
+        in_features = int(weight.shape[1])
+        block_size = kwargs.pop("block_size", None)
+        if block_size is None:
+            block_size = in_features
+        if block_size <= 0:
+            raise ValueError(f"FP8 block size for '{basename}' must be positive, got {block_size}.")
+        block_count = (in_features + block_size - 1) // block_size
+        scale = self.prepare_matmul_block_quantized_scales(weight_scale, out_features, block_count)
         if scale is None:
             raise ValueError(
                 f"FP8 weight scale for '{basename}' has shape {tuple(weight_scale.shape)}, "
-                f"expected a scalar or [{out_features}, 1]."
+                f"expected a scalar or [{out_features}, {block_count}]."
             )
 
         prefix = basename[1:].replace("/", ".")
@@ -3573,7 +3626,8 @@ class Model:
             weight_name = "model.embed_tokens.weight_Q8"
             scales_name = "model.embed_tokens.weight_scales"
             self.make_initializer(quantized_weight, weight_name)
-            self.make_initializer(scales, scales_name, to=self.io_dtype)
+            lookup_dtype = ir.DataType.FLOAT if self.io_dtype == ir.DataType.BFLOAT16 else self.io_dtype
+            self.make_initializer(scales, scales_name, to=lookup_dtype)
 
             gather_name = f"{basename}/GatherBlockQuantized"
             gather_output = f"{gather_name}/output_0"
@@ -3593,6 +3647,11 @@ class Model:
                 gather_axis=0,
                 quantize_axis=1,
             )
+            if lookup_dtype != self.io_dtype:
+                self.make_value(gather_output, lookup_dtype, shape=self.make_hidden_state_shape())
+                cast_name = f"{gather_name}/Cast"
+                self.make_cast(cast_name, gather_output, self.io_dtype, shape=self.make_hidden_state_shape())
+                gather_output = f"{cast_name}/output_0"
 
         else:
             weight = "model.embed_tokens.weight"
@@ -3915,9 +3974,8 @@ class Model:
             inv_freq = self.make_inv_freq_rescaled(inv_freq)
 
         position_scale = self.rope_attrs["position_scale"] if self.context_length == self.original_context_length else 1
-        t = (torch.arange(self.rope_attrs["cache_length"], dtype=self.rope_attrs["t_dtype"]) * position_scale).type_as(
-            inv_freq
-        )
+        t = torch.arange(self.rope_attrs["cache_length"], dtype=self.rope_attrs["t_dtype"])
+        t = ((t + self.rope_attrs.get("position_start", 0)) * position_scale).type_as(inv_freq)
 
         freqs = torch.outer(t, inv_freq)
         emb = torch.cat((freqs, freqs), dim=-1)
@@ -4911,7 +4969,7 @@ class Model:
 
     def make_gated_delta_net_attributes(self, kwargs):
         """Attribute policy shared by the dense and packed emitters so both layouts stay equivalent."""
-        return {
+        attrs = {
             "update_rule": kwargs.get("update_rule", "gated_delta"),
             "scale": kwargs.get("scale", 0.0),
             "gate_activation": kwargs.get("gate_activation", "none"),
@@ -4919,13 +4977,18 @@ class Model:
             "qk_l2_norm": kwargs.get("qk_l2_norm", 0),
             "chunk_size": kwargs.get("chunk_size", 64),
         }
+        if "gate_lower_bound" in kwargs:
+            attrs["gate_lower_bound"] = kwargs["gate_lower_bound"]
+        return attrs
 
     def make_gated_delta_net_gates(self, name, kwargs):
         """Cast the decay/beta gates to the float32 the kernel accumulates in."""
         decay_cast = f"{name}/decay_fp32/Cast"
         beta_cast = f"{name}/beta_fp32/Cast"
-        self.make_cast(decay_cast, kwargs["decay"], ir.DataType.FLOAT, kwargs["gate_shape"])
-        self.make_cast(beta_cast, kwargs["beta"], ir.DataType.FLOAT, kwargs["gate_shape"])
+        decay_shape = kwargs.get("decay_shape", kwargs.get("gate_shape"))
+        beta_shape = kwargs.get("beta_shape", kwargs.get("gate_shape"))
+        self.make_cast(decay_cast, kwargs["decay"], ir.DataType.FLOAT, decay_shape)
+        self.make_cast(beta_cast, kwargs["beta"], ir.DataType.FLOAT, beta_shape)
         return f"{decay_cast}/output_0", f"{beta_cast}/output_0"
 
     def make_gated_delta_net(self, name, **kwargs):
@@ -5804,19 +5867,26 @@ class Model:
         up = self.values[f"{up_name}/output_0"].producer()
         if gate.op_type != up.op_type or gate.domain != up.domain or gate.inputs[0] is not up.inputs[0]:
             return
-        if (gate.domain, gate.op_type) not in (("", "MatMul"), ("com.microsoft", "MatMulNBits")):
+        if (gate.domain, gate.op_type) not in (
+            ("", "MatMul"),
+            ("com.microsoft", "MatMulNBits"),
+            ("com.microsoft", "MatMulBlockQuantizedFp8Weight"),
+        ):
             return
         if gate.attributes != up.attributes or len(gate.inputs) != len(up.inputs):
             return
         nbits = gate.op_type == "MatMulNBits"
+        fp8_block = gate.op_type == "MatMulBlockQuantizedFp8Weight"
         if nbits and (
             len(gate.inputs) > 5
             or gate.attributes["N"].as_int() != self.intermediate_size
             or ("weight_prepacked" in gate.attributes and gate.attributes["weight_prepacked"].as_int() != 0)
         ):
             return
-        # MatMulNBits initializers are output-channel major; g_idx is shared across channels.
-        packed_inputs = 4 if nbits else 2
+        if fp8_block and len(gate.inputs) > 4:
+            return
+        # MatMulNBits and MatMulBlockQuantizedFp8Weight initializers are output-channel major; g_idx/input_scale are shared.
+        packed_inputs = 4 if nbits else (3 if fp8_block else 2)
         tensors = []
         for index, (left, right) in enumerate(zip(gate.inputs[1:], up.inputs[1:], strict=True), 1):
             if left is None or right is None or left.const_value is None or right.const_value is None:
@@ -5828,17 +5898,19 @@ class Model:
                     return
                 tensors.append(None)
                 continue
-            axis = 0 if nbits else 1
+            axis = 0 if (nbits or fp8_block) else 1
             if len(left.shape) <= axis:
                 return
-            if not nbits and (len(left.shape) != 2 or left.shape[1] != self.intermediate_size):
+            if not (nbits or fp8_block) and (len(left.shape) != 2 or left.shape[1] != self.intermediate_size):
                 return
-            if nbits and left.shape[0] != self.intermediate_size:
+            if (nbits or fp8_block) and left.shape[0] != self.intermediate_size:
                 return
             tensors.append((axis, left, right))
 
         if nbits:
             fused_name += "NBits"
+        elif fp8_block:
+            fused_name += "Fp8"
         inputs = [gate.inputs[0].name]
         for index, tensor in enumerate(tensors, 1):
             if tensor is None:
@@ -5846,9 +5918,15 @@ class Model:
             else:
                 axis, left, right = tensor
                 name = f"{fused_name[1:].replace('/', '.')}.input_{index}"
-                self.make_initializer(
-                    np.concatenate((left.const_value.numpy(), right.const_value.numpy()), axis=axis), name
-                )
+                arr = np.concatenate((left.const_value.numpy(), right.const_value.numpy()), axis=axis)
+                if left.dtype == ir.DataType.FLOAT8E4M3FN:
+                    self.make_initializer(
+                        torch.from_numpy(arr.view(np.uint8)).view(torch.float8_e4m3fn),
+                        name,
+                        to=ir.DataType.FLOAT8E4M3FN,
+                    )
+                else:
+                    self.make_initializer(arr, name)
                 inputs.append(name)
         attributes = {name: attribute.value for name, attribute in gate.attributes.items()}
         if nbits:
@@ -5957,7 +6035,7 @@ class Model:
             names[f"{key}_bias"] = f"{prefix}.bias"
         return names
 
-    def make_interleaved_swiglu_moe_preprocessing(self, layer_id, moe):
+    def make_interleaved_swiglu_moe_preprocessing(self, layer_id, moe, intermediate_size):
         """Emit the expert initializers for a bias-free SwiGLU MoE layer with fused gate/up experts.
 
         Hugging Face stores ``[gate | up]`` concatenated along the output axis of ``gate_up_proj``
@@ -5979,9 +6057,7 @@ class Model:
 
         names = self.make_moe_expert_names(layer_id)
         num_experts = self.moe_attrs["num_experts"]
-        self.make_initializer(
-            torch.zeros(num_experts, 2 * self.moe_intermediate_size), names["gate_up_bias"], to=self.io_dtype
-        )
+        self.make_initializer(torch.zeros(num_experts, 2 * intermediate_size), names["gate_up_bias"], to=self.io_dtype)
         self.make_initializer(torch.zeros(num_experts, self.hidden_size), names["down_bias"], to=self.io_dtype)
 
     def make_moe_expert_initializers(self, layer_id, experts, gate_up_weight=None, down_weight=None):
@@ -6094,9 +6170,10 @@ class Model:
         ]
         output = f"{name}/output_0"
 
-        extra_kwargs = (
-            {"swiglu_limit": self.moe_attrs["swiglu_limit"]} if self.moe_attrs["swiglu_limit"] is not None else {}
-        )
+        limit = kwargs.get("swiglu_limit", self.moe_attrs["swiglu_limit"])
+        extra_kwargs = {"swiglu_limit": limit} if limit is not None else {}
+        if "swiglu_limit_after_activation" in kwargs:
+            extra_kwargs["swiglu_limit_after_activation"] = kwargs["swiglu_limit_after_activation"]
         self.make_node(
             "MoE",
             inputs=inputs,
@@ -6204,9 +6281,10 @@ class Model:
 
         output = f"{name}/output_0"
 
-        extra_kwargs = (
-            {"swiglu_limit": self.moe_attrs["swiglu_limit"]} if self.moe_attrs["swiglu_limit"] is not None else {}
-        )
+        limit = kwargs.get("swiglu_limit", self.moe_attrs["swiglu_limit"])
+        extra_kwargs = {"swiglu_limit": limit} if limit is not None else {}
+        if "swiglu_limit_after_activation" in kwargs:
+            extra_kwargs["swiglu_limit_after_activation"] = kwargs["swiglu_limit_after_activation"]
 
         # Only include block_size attribute if it was set
         if "block_size" in self.moe_attrs:
