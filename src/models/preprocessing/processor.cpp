@@ -142,7 +142,7 @@ std::unique_ptr<Images> LoadImagesFromBuffers(std::span<const void*> image_data,
 std::unique_ptr<Images> LoadImagesFromPixels(std::span<const void*> pixel_data,
                                              std::span<const size_t> pixel_data_sizes,
                                              std::span<const uint32_t> widths, std::span<const uint32_t> heights,
-                                             std::span<const size_t> row_strides, OrtxPixelFormat format) {
+                                             std::span<const size_t> row_strides, const char* pixel_format) {
   const size_t count = pixel_data.size();
   if (count == 0)
     throw std::runtime_error("No images provided");
@@ -153,7 +153,7 @@ std::unique_ptr<Images> LoadImagesFromPixels(std::span<const void*> pixel_data,
   // Extensions validates the layouts and limits before copying anything.
   ort_extensions::OrtxObjectPtr<OrtxRawImages> images;
   CheckResult(OrtxCreateImagesFromPixels(images.ToBeAssigned(), pixel_data.data(), pixel_data_sizes.data(),
-                                         widths.data(), heights.data(), row_strides.data(), format, count));
+                                         widths.data(), heights.data(), row_strides.data(), pixel_format, count));
   std::vector<Images::Info> info;
   info.reserve(count);
   for (size_t i = 0; i < count; ++i)

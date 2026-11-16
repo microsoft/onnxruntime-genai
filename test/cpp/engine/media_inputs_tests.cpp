@@ -94,7 +94,7 @@ TEST(MediaInputsTest, PixelImagesRetainDimensionsForEngineAdmission) {
   const uint32_t width = 3;
   const uint32_t height = 2;
   const size_t stride = 9;
-  auto images = LoadImagesFromPixels(data, {&size, 1}, {&width, 1}, {&height, 1}, {&stride, 1}, OrtxPixelFormat_RGB8);
+  auto images = LoadImagesFromPixels(data, {&size, 1}, {&width, 1}, {&height, 1}, {&stride, 1}, "RGB8");
   ASSERT_EQ(images->info_.size(), 1u);
   EXPECT_EQ(images->info_[0].width, 3u);
   EXPECT_EQ(images->info_[0].height, 2u);

@@ -107,7 +107,7 @@ TEST(CAPITests, LoadImagesFromPixels) {
   uint32_t width = 2;
   uint32_t height = 1;
   size_t stride = pixels.size();
-  auto images = OgaImages::LoadFromPixels(data, &size, &width, &height, &stride, 1, OgaPixelFormat_BGRA8);
+  auto images = OgaImages::LoadFromPixels(data, &size, &width, &height, &stride, 1, "BGRA8");
   ASSERT_NE(images.get(), nullptr);
 
   OgaImages* output = reinterpret_cast<OgaImages*>(1);
@@ -117,18 +117,18 @@ TEST(CAPITests, LoadImagesFromPixels) {
     EXPECT_EQ(output, nullptr);
     output = reinterpret_cast<OgaImages*>(1);
   };
-  expect_error(OgaLoadImagesFromPixels(nullptr, &size, &width, &height, &stride, 1, OgaPixelFormat_BGRA8, &output));
-  expect_error(OgaLoadImagesFromPixels(data, &size, &width, nullptr, &stride, 1, OgaPixelFormat_BGRA8, &output));
-  expect_error(OgaLoadImagesFromPixels(data, &size, &width, &height, &stride, 0, OgaPixelFormat_BGRA8, &output));
-  const auto unknown_format = static_cast<OgaPixelFormat>(3);
-  expect_error(OgaLoadImagesFromPixels(data, &size, &width, &height, &stride, 1, unknown_format, &output));
+  expect_error(OgaLoadImagesFromPixels(nullptr, &size, &width, &height, &stride, 1, "BGRA8", &output));
+  expect_error(OgaLoadImagesFromPixels(data, &size, &width, nullptr, &stride, 1, "BGRA8", &output));
+  expect_error(OgaLoadImagesFromPixels(data, &size, &width, &height, &stride, 0, "BGRA8", &output));
+  expect_error(OgaLoadImagesFromPixels(data, &size, &width, &height, &stride, 1, nullptr, &output));
+  expect_error(OgaLoadImagesFromPixels(data, &size, &width, &height, &stride, 1, "BGR8", &output));
   size = 7;  // short of the second pixel
-  expect_error(OgaLoadImagesFromPixels(data, &size, &width, &height, &stride, 1, OgaPixelFormat_BGRA8, &output));
+  expect_error(OgaLoadImagesFromPixels(data, &size, &width, &height, &stride, 1, "BGRA8", &output));
   size = pixels.size();
   stride = 7;  // less than a row of pixels
   height = 2;
-  expect_error(OgaLoadImagesFromPixels(data, &size, &width, &height, &stride, 1, OgaPixelFormat_BGRA8, &output));
-  OgaResult* result = OgaLoadImagesFromPixels(data, &size, &width, &height, &stride, 1, OgaPixelFormat_BGRA8, nullptr);
+  expect_error(OgaLoadImagesFromPixels(data, &size, &width, &height, &stride, 1, "BGRA8", &output));
+  OgaResult* result = OgaLoadImagesFromPixels(data, &size, &width, &height, &stride, 1, "BGRA8", nullptr);
   ASSERT_NE(result, nullptr);
   OgaDestroyResult(result);
 }

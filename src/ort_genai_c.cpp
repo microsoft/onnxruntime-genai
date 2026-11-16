@@ -325,7 +325,7 @@ OgaResult* OGA_API_CALL OgaLoadImagesFromBuffers(const void** image_data, const 
 
 OgaResult* OGA_API_CALL OgaLoadImagesFromPixels(const void** pixel_data, const size_t* pixel_data_sizes,
                                                 const uint32_t* widths, const uint32_t* heights,
-                                                const size_t* row_strides, size_t count, OgaPixelFormat format,
+                                                const size_t* row_strides, size_t count, const char* pixel_format,
                                                 OgaImages** images) {
   OGA_TRY
   if (!images)
@@ -333,23 +333,10 @@ OgaResult* OGA_API_CALL OgaLoadImagesFromPixels(const void** pixel_data, const s
   *images = nullptr;
   if (!pixel_data || !pixel_data_sizes || !widths || !heights || !row_strides)
     throw std::invalid_argument("Pixel data, sizes, widths, heights and row strides must not be null");
-  OrtxPixelFormat ortx_format;
-  switch (format) {
-    case OgaPixelFormat_RGB8:
-      ortx_format = OrtxPixelFormat_RGB8;
-      break;
-    case OgaPixelFormat_RGBA8:
-      ortx_format = OrtxPixelFormat_RGBA8;
-      break;
-    case OgaPixelFormat_BGRA8:
-      ortx_format = OrtxPixelFormat_BGRA8;
-      break;
-    default:
-      throw std::invalid_argument("Unsupported pixel format");
-  }
+  // Extensions checks the format name with the rest of the input.
   *images = ReturnUnique<OgaImages>(Generators::LoadImagesFromPixels(
       {pixel_data, count}, {pixel_data_sizes, count}, {widths, count}, {heights, count}, {row_strides, count},
-      ortx_format));
+      pixel_format));
   return nullptr;
   OGA_CATCH
 }
