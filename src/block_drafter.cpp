@@ -1741,7 +1741,6 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
   // KV length is past kDflash2LongKvLength (see the attention metadata below).
   const bool long_kv = static_cast<int64_t>(layout.min_kv_len) > kDflash2LongKvLength;
   const size_t known_graph_shapes = graph_ids_.size();
-  const bool uses_padded_query_bound = fixed_graph_step || padded_batch_decode_step;
   const int annotation_id =
       graph_eligible
           ? graph_ids_.Id(GraphAnnotationIds::Key{
