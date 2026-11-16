@@ -27,7 +27,7 @@ jobs:
         with:
           submodules: true
 
-      - uses: nuget/setup-nuget@b26b823c478ee115be5c9403e62c90b0bf943843 # v3.1.0
+      - uses: nuget/setup-nuget@fd55a6f3b34392fa83fde1454582407d8c714123 # v4.0
         with:
           nuget-version: '5.x'
 
@@ -47,7 +47,7 @@ jobs:
           cache: 'gradle'
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@3f5f9adaf7d9fecd50b5935e54106014257a94e6 # v6.4.0
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
           gradle-version: '8.6'
 
@@ -115,7 +115,7 @@ jobs:
         run: |
           # Uninstalling LLVM/Clang as it is no longer required and causes issues with numpy installation
           choco uninstall llvm --yes
-          Get-Content test\python\requirements.txt | Where-Object { $_ -notmatch '^numpy<2$' } | Set-Content $env:TEMP\requirements-win-arm64.txt
+          Get-Content test\python\requirements.txt | Where-Object { $_ -notmatch '^numpy<2(?:;|$)' } | Set-Content $env:TEMP\requirements-win-arm64.txt
           python -m pip install -r $env:TEMP\requirements-win-arm64.txt --user
           python -m pip install -r test\python\cpu\torch\requirements.txt --user
           python -m pip install -r test\python\cpu\ort\requirements.txt --user
