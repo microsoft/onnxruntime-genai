@@ -7,14 +7,24 @@
 #include "request_index.h"
 #include "../constrained_logits_processor.h"
 #include "../decoding/speculative_sampling.h"
+#include "../models/env_utils.h"
 #include "../search.h"
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstdint>
 #include <exception>
+#include <iomanip>
+#include <iostream>
 #include <limits>
 #include <numeric>
+#include <sstream>
 
 namespace Generators {
+
+ScheduledRequests::~ScheduledRequests() = default;
+ScheduledRequests::ScheduledRequests(ScheduledRequests&&) noexcept = default;
+ScheduledRequests& ScheduledRequests::operator=(ScheduledRequests&&) noexcept = default;
 
 TargetTokenSelection BuildTopKTargetSelection(
     std::span<const int32_t> tokens, std::span<const float> scores,
@@ -214,7 +224,114 @@ Tensor* ScheduledRequests::HiddenStates() const {
   return decoder_state_ ? decoder_state_->HiddenStates() : nullptr;
 }
 
+void ScheduledRequests::BeginBackendStep(std::vector<BackendPlannedRow> plan) {
+  if (output_kind_ != StepOutputKind::DecoderOutputs || decoder_state_)
+    throw std::logic_error("An executor step can select its output protocol only once.");
+  if (plan.empty() && std::any_of(requests_.begin(), requests_.end(),
+                                  [](const auto& request) { return IsExecuting(request->status_); }))
+    throw std::logic_error("Executable backend work requires a nonempty plan; defer idle work in the scheduler.");
+  for (size_t i = 0; i < plan.size(); ++i) {
+    const auto& row = plan[i];
+    if (row.request_row >= requests_.size() || !IsExecuting(requests_[row.request_row]->status_) ||
+        row.key.turn_id != requests_[row.request_row]->CurrentTurnId() ||
+        row.key.context_id == 0 || row.key.lease_epoch == 0 || row.key.slot.epoch == 0 ||
+        row.key.submission_id == 0 || row.key.slot.index >= backend_max_slots_)
+      throw std::logic_error("A backend plan contains an invalid live row identity.");
+    for (size_t j = 0; j < i; ++j) {
+      if (plan[j].request_row == row.request_row || plan[j].key.slot.index == row.key.slot.index ||
+          plan[j].key.context_id != row.key.context_id || plan[j].key.lease_epoch != row.key.lease_epoch)
+        throw std::logic_error("A backend plan schedules the same request or slot twice.");
+    }
+  }
+  output_kind_ = StepOutputKind::BackendRows;
+  backend_plan_ = std::move(plan);
+  backend_rows_.reserve(backend_plan_.size());
+  backend_request_rows_.reserve(backend_plan_.size());
+  commit_acks_.reserve(backend_plan_.size());
+}
+
+void ScheduledRequests::StageBackendRow(size_t request_row, BackendRowResult result) {
+  if (output_kind_ != StepOutputKind::BackendRows)
+    throw std::logic_error("Backend rows require an explicit backend step plan.");
+  for (size_t row : backend_request_rows_) {
+    if (row == request_row)
+      throw std::logic_error("A backend returned duplicate completion rows.");
+  }
+  backend_request_rows_.push_back(request_row);
+  backend_rows_.push_back(std::move(result));
+}
+
+void ScheduledRequests::ValidateBackendRows() const {
+  if (backend_rows_.size() != backend_plan_.size())
+    throw std::logic_error("Backend completion coverage does not match its submitted plan.");
+  for (size_t i = 0; i < backend_rows_.size(); ++i) {
+    const auto& row = backend_rows_[i];
+    const size_t request_row = backend_request_rows_[i];
+    const auto planned = std::find_if(backend_plan_.begin(), backend_plan_.end(),
+                                      [request_row](const BackendPlannedRow& p) { return p.request_row == request_row; });
+    if (planned == backend_plan_.end() || !(planned->key == row.key) ||
+        !IsExecuting(requests_[request_row]->status_) ||
+        requests_[request_row]->CurrentTurnId() != row.key.turn_id)
+      throw std::logic_error("Backend completion does not belong to the planned live request.");
+    if (!row.prefill && !row.selected_tokens)
+      throw std::logic_error("A backend row must report progress or selected tokens.");
+    if (row.prefill) {
+      const auto& progress = *row.prefill;
+      if (progress.prompt_tokens_processed_this_step > planned->max_prompt_tokens ||
+          progress.cached_prefix_tokens > progress.prompt_tokens_processed_this_step ||
+          progress.cached_prefix_tokens > requests_[request_row]->TokensCpu().size() ||
+          (progress.prompt_tokens_processed_this_step == 0 &&
+           !(planned->allow_phase_completion && progress.prompt_complete)))
+        throw std::logic_error("Backend prefill progress is outside its planned prompt range.");
+    }
+    if (row.selected_tokens) {
+      const auto& block = *row.selected_tokens;
+      if (block.candidate_count == 0 || block.candidate_count > kMaxGeneratedTokensPerStep ||
+          block.candidate_count > backend_max_result_tokens_ ||
+          block.speculation.accepted > block.speculation.proposed)
+        throw std::logic_error("A backend returned an invalid selected-token block.");
+      for (size_t j = 0; j < block.candidate_count; ++j) {
+        if (block.candidates[j] < 0 || block.candidates[j] >= model_->config_->model.vocab_size)
+          throw std::logic_error("A backend returned a token outside the configured vocabulary.");
+      }
+    }
+  }
+}
+
 void ScheduledRequests::GenerateNextTokens(std::vector<RequestStepResult>& results) {
+  if (output_kind_ == StepOutputKind::BackendRows) {
+    ValidateBackendRows();  // The entire batch is checked before the first Request changes.
+    if (backend_committed_)
+      throw std::logic_error("A backend completion batch was committed more than once.");
+    backend_committed_ = true;  // A partially failed Request commit must never be retried.
+    results.assign(requests_.size(), RequestStepResult{});
+    for (size_t i = 0; i < backend_rows_.size(); ++i) {
+      const auto& row = backend_rows_[i];
+      const size_t request_row = backend_request_rows_[i];
+      auto& request = requests_[request_row];
+      auto& result = results[request_row];
+      if (row.prefill && row.prefill->cached_prefix_tokens != 0) {
+        const size_t turn_start = request->TokensCpu().size() - request->TurnPromptTokens();
+        request->turn_cached_prompt_tokens_ =
+            row.prefill->cached_prefix_tokens > turn_start ? row.prefill->cached_prefix_tokens - turn_start : 0;
+      }
+      if (row.selected_tokens) {
+        const auto& block = *row.selected_tokens;
+        result = request->CommitExternalTokens({block.candidates.data(), block.candidate_count});
+      }
+      TokenCommitAck ack;
+      ack.key = row.key;
+      ack.candidates_consumed = result.candidates_consumed;
+      ack.tokens_appended = result.tokens_appended;
+      ack.tokens_staged_for_events = result.visible_token_count;
+      ack.request_sequence_length_after = static_cast<uint64_t>(request->CurrentSequenceLength());
+      ack.turn_finished = result.done;
+      ack.finish_reason = result.finish_reason;
+      ack.disposition = result.done ? ContinuationDisposition::Invalidate : ContinuationDisposition::Continue;
+      commit_acks_.push_back(std::move(ack));
+    }
+    return;
+  }
   if (!decoder_state_) {
     throw std::runtime_error("Cannot generate next tokens without the decoder state.");
   }
@@ -310,9 +427,37 @@ std::vector<DeviceSpan<float>> ScheduledRequests::SelectSampledRows(
   // is comparable to the step itself, so ask the device for the token ids in one launch instead.
   const bool step_has_drafts = std::any_of(draft_token_counts_.begin(), draft_token_counts_.end(),
                                            [](size_t count) { return count != 0; });
+  if (step_has_drafts) {
+    size_t first_row = 0;
+    for (size_t i = 0; i < requests_.size(); ++i) {
+      const size_t draft_count = draft_token_counts_[i];
+      auto& request = requests_[i];
+      if (draft_count != 0) {
+        const int eos_floor = request->TurnEosFloor();
+        const int64_t committed_length = request->CommittedSequenceLength();
+        for (size_t offset = 0; offset <= draft_count; ++offset) {
+          const int64_t row_length = committed_length + static_cast<int64_t>(offset);
+          if (row_length >= eos_floor) {
+            break;
+          }
+          // Staged drafts already extend Search's sequence; each verification row needs its
+          // own logical length, including the correction/bonus row, before argmax or top-k.
+          request->search_->SetLogits(verify_rows[first_row + offset]);
+          request->search_->ApplyMinLength(eos_floor, static_cast<int>(row_length));
+          if (model_->p_device_scoring_->GetType() == DeviceType::CPU) {
+            // SetLogits downloads the shared buffer again for the next row, so persist this
+            // host-side mask first. Device scorers already modify the device buffer in place.
+            verify_rows[first_row + offset].CopyCpuToDevice();
+          }
+        }
+      }
+      first_row += draft_count + 1;
+    }
+  }
   std::vector<int32_t> row_argmax =
       step_has_drafts ? TryDeviceArgmaxPerRow(*model_->p_device_inputs_, verify_rows)
                       : std::vector<int32_t>{};
+  bool verification_rows_downloaded = false;
   if (step_has_drafts && row_argmax.empty()) {
     row_argmax.resize(verify_rows.size());
     const bool rows_share_buffer =
@@ -332,6 +477,7 @@ std::vector<DeviceSpan<float>> ScheduledRequests::SelectSampledRows(
           std::max_element(row_values.begin(), row_values.end()) -
           row_values.begin());
     }
+    verification_rows_downloaded = true;
   }
   int max_sampling_top_k = 0;
   bool any_checkpoint_needed = false;
@@ -347,6 +493,7 @@ std::vector<DeviceSpan<float>> ScheduledRequests::SelectSampledRows(
   const TopKScores topk = TryDeviceTopKScoresPerRow(
       *model_->p_device_inputs_, verify_rows, max_sampling_top_k);
   SampledCategorical sampling_scratch;
+  std::vector<DeviceSpan<float>> traced_buffers;
   size_t row = 0;
   for (size_t i = 0; i < requests_.size(); ++i) {
     const size_t draft_count =
@@ -449,7 +596,76 @@ std::vector<DeviceSpan<float>> ScheduledRequests::SelectSampledRows(
       }
       ++accepted_count;
     }
+    const auto trace = GetEnv("ORT_GENAI_TRACE_SPECULATIVE");
+    const bool trace_greedy = !trace.empty() && trace.front() == '1';
+    const int64_t verification_position = trace_greedy ? requests_[i]->CurrentSequenceLength() - static_cast<int64_t>(draft_count) : 0;
+    const int64_t verification_past = trace_greedy ? requests_[i]->ProcessedSequenceLength() : 0;
     requests_[i]->CommitAcceptedDraftsForTransaction(accepted_count);
+    if (trace_greedy) {
+      std::ostringstream record;
+      record << std::setprecision(9)
+             << "{\"event\":\"verify\",\"request\":" << reinterpret_cast<uintptr_t>(requests_[i].get())
+             << ",\"turn\":" << requests_[i]->CurrentTurnId()
+             << ",\"base\":" << verification_position << ",\"past\":" << verification_past
+             << ",\"row_begin\":" << row << ",\"proposed\":" << draft_count
+             << ",\"argmax_prefix\":" << accepted_count << ",\"next_target\":" << row_argmax[row + accepted_count]
+             << ",\"accepted\":" << requests_[i]->AcceptedDraftTokenCount()
+             << ",\"evaluated\":" << requests_[i]->EvaluatedDraftTokenCount()
+             << ",\"draft_ids\":[";
+      for (size_t offset = 0; offset < draft_count; ++offset) {
+        record << (offset == 0 ? "" : ",") << drafts[offset];
+      }
+      record << "],\"rows\":[";
+      for (size_t offset = 0; offset < requests_[i]->EvaluatedDraftTokenCount(); ++offset) {
+        auto& score_row = verify_rows[row + offset];
+        if (!verification_rows_downloaded &&
+            std::none_of(traced_buffers.begin(), traced_buffers.end(), [&score_row](const auto& downloaded) {
+              return downloaded.SameBufferAs(score_row);
+            })) {
+          score_row.CopyDeviceToCpu();
+          traced_buffers.push_back(score_row);
+        }
+        const auto scores = score_row.CpuSpan();
+        const int32_t draft = drafts[offset];
+        const int32_t target = row_argmax[row + offset];
+        const bool valid_draft = draft >= 0 && static_cast<size_t>(draft) < scores.size();
+        const bool valid_target = target >= 0 && static_cast<size_t>(target) < scores.size();
+        const float draft_score = valid_draft ? scores[draft] : -std::numeric_limits<float>::infinity();
+        const size_t rank = 1 + std::count_if(scores.begin(), scores.end(), [draft_score](float value) { return value > draft_score; });
+        std::vector<size_t> top(scores.size());
+        std::iota(top.begin(), top.end(), 0);
+        const size_t top_count = std::min<size_t>(8, top.size());
+        std::partial_sort(top.begin(), top.begin() + top_count, top.end(), [&scores](size_t left, size_t right) {
+          const bool left_nan = std::isnan(scores[left]);
+          const bool right_nan = std::isnan(scores[right]);
+          if (left_nan != right_nan)
+            return !left_nan;
+          if (left_nan)
+            return left < right;
+          return scores[left] > scores[right] || (scores[left] == scores[right] && left < right);
+        });
+        const auto write_score = [&record](float value) {
+          if (std::isfinite(value))
+            record << value;
+          else
+            record << "null";
+        };
+        record << (offset == 0 ? "" : ",") << "{\"offset\":" << offset << ",\"draft\":" << draft
+               << ",\"target\":" << target << ",\"draft_rank\":" << rank << ",\"draft_logit\":";
+        write_score(draft_score);
+        record << ",\"target_logit\":";
+        write_score(valid_target ? scores[target] : std::numeric_limits<float>::quiet_NaN());
+        record << ",\"top\":[";
+        for (size_t index = 0; index < top_count; ++index) {
+          record << (index == 0 ? "" : ",") << "[" << top[index] << ",";
+          write_score(scores[top[index]]);
+          record << "]";
+        }
+        record << "]}";
+      }
+      record << "]}";
+      std::cout << "SpeculativeTrace " << record.str() << std::endl;
+    }
     greedy_tokens[i] = row_argmax[row + accepted_count];
     sampled_rows.push_back(verify_rows[row + accepted_count]);
     row += draft_count + 1;
@@ -944,9 +1160,9 @@ void ScheduledRequests::GenerateNextTokensForTransaction(
     } else if (requests_[i]->IsChunkComplete() && selected_tokens[i].empty() &&
                !sampled_by_batched_sampler[i]) {
       if (greedy_tokens[i] >= 0) {
-        // Drafted requests run without logits processors (see Request::DraftTokenValidationError),
-        // so the verification argmax of this row already is the greedy token. Committing it directly
-        // skips a second pass over the vocabulary and its device round trip.
+        // Verification rows already have the applicable EOS floor applied, and other logits
+        // processors are excluded by DraftTokenValidationError, so this is the greedy token.
+        // Committing it directly skips a second vocabulary pass and its device round trip.
         requests_[i]->search_->CommitToken(greedy_tokens[i]);
         results[i] = requests_[i]->StageGenerationForTransaction(plan.requests[i]);
       } else {

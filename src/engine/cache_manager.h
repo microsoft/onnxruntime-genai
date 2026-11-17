@@ -90,7 +90,16 @@ struct CacheManager {
 
   virtual bool SupportsDynamicBatching() const = 0;
 
+  virtual bool SupportsContinuousMultiSlotDecoding() const { return SupportsDynamicBatching(); }
+
   virtual size_t MaxBatchSize() const { return 4; }
+
+  // Rows a static (non-paged) cache supports at most, or 0 when the configured static batch size applies.
+  virtual size_t MaxStaticBatchSize() const { return 0; }
+
+  // Longest session (prompt plus generated tokens) a static (non-paged) cache can hold, or 0 when only the
+  // model-configured search.max_length limits it. Feeds EngineCapabilities::max_request_length.
+  virtual size_t MaxStaticRequestLength() const { return 0; }
 
   virtual std::vector<std::shared_ptr<Request>> AllocatedRequests() const = 0;
 
@@ -107,6 +116,11 @@ struct CacheManager {
   // cache deductions. Non-paged caches return zero.
   virtual size_t TargetBlockCount() const { return 0; }
   virtual size_t TargetBlockSize() const { return 0; }
+  virtual std::span<const std::shared_ptr<Block>> RequestBlocks(const void*) const { return {}; }
+  virtual void InitializeSnapshotCache(std::shared_ptr<PrefixSnapshotCache>) {}
+  virtual bool WindowPrefixSnapshotEnabled() const { return false; }
+  virtual std::shared_ptr<const PagedWindowPrefixCheckpoint> CaptureWindowPrefix(
+      const void*, size_t, bool = false) { return nullptr; }
 
   // Maximum query tokens one request can contribute to a step, or 0 when the cache imposes no
   // per-request limit. Sliding-window rings use this to prevent a step from overwriting live KV.
@@ -116,6 +130,7 @@ struct CacheManager {
   // roll a rejected draft back. A verify step runs 1 + drafts tokens, so a model with recurrent
   // state is capped by its checkpoint window.
   virtual size_t MaxDraftTokensPerStep() const { return 0; }
+  virtual bool PrefixCachingEnabled() const { return false; }
   virtual std::shared_ptr<const PrefixCacheMatch> MatchPrefix(const Request&) {
     return nullptr;
   }
@@ -129,7 +144,8 @@ struct CacheManager {
     return false;
   }
   virtual void DropUnleasedDraftCheckpoints() {}
-  virtual bool ReclaimDraftCheckpoint() { return false; }
+  // Effective Engine-local reservation; the configured model limit remains unchanged.
+  virtual size_t DraftCheckpointVramBytes() const noexcept { return 0; }
   virtual size_t DraftCheckpointCapacity() const noexcept { return 0; }
   virtual void RecordPrefixPublicationRefusal() noexcept {}
   virtual const PrefixCacheMetrics* PrefixMetrics() const { return nullptr; }
@@ -202,6 +218,7 @@ struct PagedCacheManager : CacheManager {
                     size_t auxiliary_reserved_memory_bytes = 0,
                     size_t optional_draft_checkpoint_bytes = 0);
   bool DraftCheckpointEnabled() const noexcept { return draft_checkpoint_capacity_ != 0; }
+  size_t DraftCheckpointVramBytes() const noexcept override { return draft_checkpoint_vram_bytes_; }
   size_t DraftCheckpointCapacity() const noexcept override { return draft_checkpoint_capacity_; }
 
   bool CanAllocate(const std::vector<std::shared_ptr<Request>>& requests) const override;
@@ -238,10 +255,24 @@ struct PagedCacheManager : CacheManager {
   size_t BlockTableColumns() const override { return key_value_cache_->BlockTableColumns(); }
   size_t TargetBlockCount() const override { return key_value_cache_->MaxRequestBlockCount(); }
   size_t TargetBlockSize() const override { return key_value_cache_->BlockSize(); }
+  std::span<const std::shared_ptr<Block>> RequestBlocks(const void* request_id) const override {
+    return key_value_cache_->RequestBlocks(request_id);
+  }
+  void InitializeSnapshotCache(std::shared_ptr<PrefixSnapshotCache> cache) override {
+    key_value_cache_->InitializeSnapshotCache(std::move(cache));
+  }
+  bool WindowPrefixSnapshotEnabled() const override {
+    return key_value_cache_->WindowPrefixSnapshotEnabled();
+  }
+  std::shared_ptr<const PagedWindowPrefixCheckpoint> CaptureWindowPrefix(
+      const void* request_id, size_t token_count, bool preserve_existing = false) override {
+    return key_value_cache_->CaptureWindowPrefix(request_id, token_count, preserve_existing);
+  }
 
   size_t MaxQueryTokensPerRequest() const override;
 
   size_t MaxDraftTokensPerStep() const override;
+  bool PrefixCachingEnabled() const override { return key_value_cache_->PrefixCachingEnabled(); }
   std::shared_ptr<const PrefixCacheMatch> MatchPrefix(
       const Request& request) override;
   void RecordDeferredPrefixMatches(size_t count) noexcept override {
@@ -259,9 +290,6 @@ struct PagedCacheManager : CacheManager {
   }
   void DropUnleasedDraftCheckpoints() override {
     key_value_cache_->DropUnleasedDraftCheckpoints();
-  }
-  bool ReclaimDraftCheckpoint() override {
-    return key_value_cache_->ReclaimDraftCheckpoint();
   }
   void RecordPrefixPublicationRefusal() noexcept override {
     key_value_cache_->RecordPrefixPublicationRefusal();
@@ -293,6 +321,7 @@ struct PagedCacheManager : CacheManager {
   std::shared_ptr<GeneratorParams> params_;
   std::unique_ptr<PagedKeyValueCache> key_value_cache_;
   std::unique_ptr<FixedStatePool> fixed_state_pool_;
+  size_t draft_checkpoint_vram_bytes_{};
   size_t draft_checkpoint_capacity_{};
   std::vector<std::shared_ptr<Request>> cache_allocated_requests_;
 };

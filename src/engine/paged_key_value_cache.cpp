@@ -10,7 +10,9 @@
 #include <string_view>
 #include <unordered_set>
 
+#include "../dflash2_drafter.h"
 #include "../models/model_state_manifest.h"
+#include "prefix_snapshot_cache.h"
 #include "sequence_positions.h"
 #include "window_ring.h"
 
@@ -115,6 +117,12 @@ ONNXTensorElementDataType KeyValueCacheType(const std::shared_ptr<Model>& model,
   return *common;
 }
 
+bool SupportsTargetMappedPrefix(const Config& config, const Dflash2Drafter::CacheDescription& drafter) {
+  return drafter.prefix_reuse == Dflash2Drafter::CacheDescription::PrefixReuse::TargetBlocks &&
+         !config.model.mtp.IsEnabled() &&
+         !ModelStateManifest{config.model.decoder}.HasFixedStateGroups();
+}
+
 // Layers whose KV cache is a ring sized to the sliding window instead of to the context length.
 // A model qualifies only if it was built with a second block table for them; without it every
 // layer reads the same table and the ring would be indexed as if it were a linear cache.
@@ -139,6 +147,15 @@ std::set<int> WindowedLayers(const std::shared_ptr<Model>& model,
           "Every sliding-window layer must belong to the paged_kv decoder state group.");
     }
     layers.insert(layer);
+  }
+  if (!layers.empty() && decoder.sliding_window->window_size <= 0) {
+    throw std::runtime_error("Sliding-window size must be greater than zero.");
+  }
+  const auto drafter = Dflash2Drafter::DescribeCache(*model->config_);
+  // A mapped drafter checkpoint restores the rings; legacy prefix retention keeps every layer.
+  if (model->config_->engine.dynamic_batching->prefix_caching.value_or(false) &&
+      !SupportsTargetMappedPrefix(*model->config_, drafter)) {
+    return {};
   }
   return layers;
 }
@@ -305,17 +322,40 @@ size_t ComputeNumBlocks(std::shared_ptr<Model> model,
 
   size_t free_bytes, total_bytes;
   model->p_device_kvcache_->GetAvailableMemory(free_bytes, total_bytes);
+  const size_t physical_free_bytes = free_bytes;
+  const auto& batching = *model->config_->engine.dynamic_batching;
+  if (batching.device_memory_budget_bytes) {
+    if (!model->device_memory_budget_initial_free_bytes_) {
+      throw std::runtime_error("device_memory_budget_bytes must be configured before loading the model.");
+    }
+    free_bytes = DeviceMemoryBudgetAvailableBytes(
+        *batching.device_memory_budget_bytes,
+        *model->device_memory_budget_initial_free_bytes_, free_bytes,
+        batching.device_memory_headroom_bytes);
+  }
 
   if (auxiliary_reserved_memory_bytes > std::numeric_limits<size_t>::max() - windowed_bytes) {
     throw std::overflow_error("Combined paged cache reserved memory overflows size_t");
   }
 
-  return ComputePagedBlockCapacityFromBytes(
-      free_bytes,
-      *model->config_->engine.dynamic_batching->gpu_utilization_factor,
+  const size_t cache_budget = batching.device_memory_budget_bytes
+                                  ? free_bytes
+                                  : PagedCacheMemoryBudget(free_bytes, *batching.gpu_utilization_factor);
+  const size_t blocks = ComputePagedBlockCapacityFromBudget(
+      cache_budget,
       windowed_bytes + auxiliary_reserved_memory_bytes,
       full_bytes_per_block,
       auxiliary_bytes_per_block);
+  if (batching.device_memory_budget_bytes && g_log.enabled) {
+    Log("engine_cache",
+        "Device memory budget: bytes=%llu, initial_free=%zu, physical_free=%zu, "
+        "headroom=%llu, sizing_available=%zu, reserved=%zu, target_blocks=%zu",
+        static_cast<unsigned long long>(*batching.device_memory_budget_bytes),
+        *model->device_memory_budget_initial_free_bytes_, physical_free_bytes,
+        static_cast<unsigned long long>(*batching.device_memory_headroom_bytes), free_bytes,
+        windowed_bytes + auxiliary_reserved_memory_bytes, blocks);
+  }
+  return blocks;
 }
 
 size_t UsedSlots(const std::vector<std::shared_ptr<Block>>& blocks) {
@@ -338,23 +378,53 @@ size_t PagedCacheMemoryBudget(size_t available_memory_bytes, float gpu_utilizati
       available_memory_bytes * memory_fragmentation_factor * gpu_utilization_factor);
 }
 
+size_t DeviceMemoryBudgetAvailableBytes(uint64_t budget_bytes,
+                                        size_t initial_free_bytes,
+                                        size_t available_memory_bytes,
+                                        std::optional<uint64_t> headroom_bytes) {
+  if (!headroom_bytes) {
+    throw std::runtime_error("device_memory_budget_bytes requires an explicit device_memory_headroom_bytes allowance.");
+  }
+  const size_t startup_bytes = initial_free_bytes > available_memory_bytes
+                                   ? initial_free_bytes - available_memory_bytes
+                                   : 0;
+  if (startup_bytes >= budget_bytes) {
+    throw std::runtime_error(
+        "engine.dynamic_batching.device_memory_budget_bytes is too small "
+        "for the model and allocated Engine state.");
+  }
+  const auto remaining = std::min<uint64_t>(budget_bytes - startup_bytes, available_memory_bytes);
+  if (*headroom_bytes >= remaining) {
+    throw std::runtime_error("device_memory_budget_bytes is too small after reserving device_memory_headroom_bytes.");
+  }
+  return static_cast<size_t>(remaining - *headroom_bytes);
+}
+
 size_t ComputePagedBlockCapacityFromBytes(size_t available_memory_bytes,
                                           float gpu_utilization_factor,
                                           size_t reserved_memory_bytes,
                                           size_t primary_bytes_per_block,
                                           size_t auxiliary_bytes_per_block) {
+  return ComputePagedBlockCapacityFromBudget(
+      PagedCacheMemoryBudget(available_memory_bytes, gpu_utilization_factor),
+      reserved_memory_bytes, primary_bytes_per_block, auxiliary_bytes_per_block);
+}
+
+size_t ComputePagedBlockCapacityFromBudget(size_t budget_bytes,
+                                           size_t reserved_memory_bytes,
+                                           size_t primary_bytes_per_block,
+                                           size_t auxiliary_bytes_per_block) {
   if (primary_bytes_per_block == 0) {
     throw std::invalid_argument("Paged cache bytes per block must be greater than zero");
   }
-  const auto budget = PagedCacheMemoryBudget(available_memory_bytes, gpu_utilization_factor);
-  if (budget <= reserved_memory_bytes) {
+  if (budget_bytes <= reserved_memory_bytes) {
     throw std::runtime_error("The key-value cache budget is too small to hold the reserved decoder state.");
   }
   if (auxiliary_bytes_per_block >
       std::numeric_limits<size_t>::max() - primary_bytes_per_block) {
     throw std::overflow_error("Combined paged cache bytes per block overflow size_t");
   }
-  return (budget - reserved_memory_bytes) /
+  return (budget_bytes - reserved_memory_bytes) /
          (primary_bytes_per_block + auxiliary_bytes_per_block);
 }
 
@@ -412,32 +482,78 @@ size_t PagedKeyValueCacheBytesPerBlock(const std::shared_ptr<Model>& model) {
   return bytes;
 }
 
+size_t PagedWindowPrefixCheckpointBytes(const std::shared_ptr<Model>& model) {
+  const auto& decoder = model->config_->model.decoder;
+  const auto windowed = WindowedLayers(model, ResolvePagedKeyValueGroup(decoder));
+  if (windowed.empty()) return 0;
+  const auto chunk_size = model->config_->search.chunk_size.value_or(0);
+  if (chunk_size == 0) {
+    throw std::runtime_error("Window prefix snapshots require chunked prefill.");
+  }
+  const size_t ring_blocks = WindowRingBlocks(
+      chunk_size, static_cast<size_t>(decoder.sliding_window->window_size),
+      model->config_->engine.dynamic_batching->block_size);
+  size_t bytes = 0;
+  for (const int layer : windowed) {
+    const size_t layer_bytes = CheckedMultiply(
+        ring_blocks, BytesPerBlock(model, layer), "Window prefix snapshot");
+    if (layer_bytes > std::numeric_limits<size_t>::max() - bytes) {
+      throw std::overflow_error("Window prefix snapshot overflows size_t");
+    }
+    bytes += layer_bytes;
+  }
+  return bytes;
+}
+
+size_t PagedCacheCaptureBlockTableBytes(const std::shared_ptr<Model>& model) {
+  const auto& batching = *model->config_->engine.dynamic_batching;
+  const auto& decoder = model->config_->model.decoder;
+  if (!batching.device_memory_budget_bytes || !IsGraphCaptureEnabled(decoder.session_options)) {
+    return 0;
+  }
+  const size_t context_length = static_cast<size_t>(model->config_->model.context_length);
+  const size_t columns = std::max(size_t{1}, context_length / batching.block_size +
+                                                 (context_length % batching.block_size != 0));
+  size_t table_bytes = CheckedMultiply(batching.max_batch_size, columns, "Capture block-table allocation");
+  table_bytes = CheckedMultiply(table_bytes, sizeof(int32_t), "Capture block-table allocation");
+  if (!WindowedLayers(model, ResolvePagedKeyValueGroup(decoder)).empty()) {
+    table_bytes = CheckedMultiply(table_bytes, 2, "Capture block-table allocation");
+  }
+  return table_bytes;
+}
+
 bool ResolvePrefixCachingEnabled(const std::shared_ptr<Model>& model,
                                  size_t auxiliary_bytes_per_block) {
   const auto& batching = *model->config_->engine.dynamic_batching;
-  if (!batching.prefix_caching) {
+  if (!IsPrefixCachingRequested(*model->config_)) {
     return false;
   }
+  if (auxiliary_bytes_per_block != 0 &&
+      (batching.dflash2_max_snapshots == 0 ||
+       (batching.max_snapshots && *batching.max_snapshots == 0) ||
+       (batching.snapshot_cache.Configured() && !batching.snapshot_cache.Enabled()))) return false;
 
   const auto paged_group =
       ResolvePagedKeyValueGroup(model->config_->model.decoder);
   const auto windowed = WindowedLayers(model, paged_group);
-  const char* unsupported_layout = nullptr;
-  if (!model->config_->model.dflash2.filename.empty() &&
-      model->config_->model.dflash2.is_dspark) {
-    unsupported_layout =
-        "Prefix caching does not yet support an Engine-hosted DSpark drafter.";
-  } else if (auxiliary_bytes_per_block != 0) {
+  const auto drafter = Dflash2Drafter::DescribeCache(*model->config_);
+  const char* unsupported_layout = drafter.unsupported_prefix_reason;
+  if (!unsupported_layout && auxiliary_bytes_per_block != 0 &&
+      !SupportsTargetMappedPrefix(*model->config_, drafter)) {
     unsupported_layout =
         "Prefix caching does not yet support an auxiliary cache that mirrors target blocks.";
-  } else if (!windowed.empty()) {
-    unsupported_layout =
-        "Prefix caching does not yet support sliding-window paged KV rings.";
+  }
+  if (!unsupported_layout && !windowed.empty()) {
+    if (auxiliary_bytes_per_block == 0) return false;
+    if (!batching.snapshot_cache.Configured() || !batching.snapshot_cache.Enabled()) {
+      throw std::runtime_error(
+          "Sliding-window DFlash prefix caching requires an explicit snapshot_cache byte budget.");
+    }
   }
   if (!unsupported_layout) {
     return true;
   }
-  if (batching.prefix_caching_explicitly_set) {
+  if (batching.prefix_caching.has_value()) {
     throw std::runtime_error(unsupported_layout);
   }
   return false;
@@ -450,6 +566,9 @@ PagedKeyValueCache::PagedKeyValueCache(std::shared_ptr<Model> model,
                                        size_t max_prefix_checkpoints)
     : model_(model) {
   const auto& decoder = model->config_->model.decoder;
+  window_block_table_required_ =
+      !decoder.inputs.block_table_windowed.empty() &&
+      model->session_info_.HasInput(decoder.inputs.block_table_windowed);
   const size_t block_size = model->config_->engine.dynamic_batching->block_size;
   const size_t max_batch_size = model->config_->engine.dynamic_batching->max_batch_size;
   const auto paged_group = ResolvePagedKeyValueGroup(decoder);
@@ -461,9 +580,6 @@ PagedKeyValueCache::PagedKeyValueCache(std::shared_ptr<Model> model,
   const auto windowed = WindowedLayers(model, paged_group);
   size_t num_window_blocks = 0;
   if (!windowed.empty()) {
-    if (decoder.sliding_window->window_size <= 0) {
-      throw std::runtime_error("Sliding-window size must be greater than zero.");
-    }
     window_size_ = static_cast<size_t>(decoder.sliding_window->window_size);
 
     // A step covers positions [past, past + scheduled) and each of those queries reaches back
@@ -496,11 +612,38 @@ PagedKeyValueCache::PagedKeyValueCache(std::shared_ptr<Model> model,
     }
     windowed_bytes += layer_bytes;
   }
+  const size_t table_bytes = PagedCacheCaptureBlockTableBytes(model);
+  if (table_bytes > std::numeric_limits<size_t>::max() - windowed_bytes) {
+    throw std::overflow_error("Paged cache reserved memory overflows size_t");
+  }
+  const size_t reserved_bytes = windowed_bytes + table_bytes;
   const auto num_blocks = ComputeNumBlocks(model_, PagedKeyValueCacheBytesPerBlock(model),
-                                           windowed_bytes,
+                                           reserved_bytes,
                                            auxiliary_bytes_per_block,
                                            auxiliary_reserved_memory_bytes);
+  if (model->config_->engine.dynamic_batching->device_memory_budget_bytes && num_blocks == 0) {
+    throw std::runtime_error(
+        "engine.dynamic_batching.device_memory_budget_bytes is too small "
+        "to hold a cache block after Engine reservations.");
+  }
 
+  auto& allocator = model->p_device_kvcache_->GetAllocator();
+  const auto create_payload = [&](const std::vector<int64_t>& shape,
+                                  std::unique_ptr<void, Ort::AllocatorDeleter>& storage) {
+    if (!model->config_->engine.dynamic_batching->device_memory_budget_bytes) {
+      return OrtValue::CreateTensor(allocator, shape, dtype);
+    }
+    if (!allocator.Reserve) {
+      throw std::runtime_error("device_memory_budget_bytes requires allocator Reserve support.");
+    }
+    size_t bytes = Ort::SizeOf(dtype);
+    for (const auto dimension : shape) {
+      bytes = CheckedMultiply(bytes, static_cast<size_t>(dimension), "Budgeted paged cache allocation");
+    }
+    storage.reset(allocator.Reserve(&allocator, bytes));
+    if (!storage) throw std::bad_alloc();
+    return OrtValue::CreateTensor(allocator.GetInfo(), storage.get(), bytes, shape, dtype);
+  };
   for (const int layer_id : paged_group.layer_ids) {
     const auto blocks = windowed.count(layer_id) != 0 ? num_window_blocks : num_blocks;
     const auto key_name = ComposeKeyValueName(decoder.inputs.past_key_names, layer_id);
@@ -511,9 +654,16 @@ PagedKeyValueCache::PagedKeyValueCache(std::shared_ptr<Model> model,
                                                    static_cast<int64_t>(CacheHeadSize(model, key_name))};
     auto value_shape_per_layer = key_shape_per_layer;
     value_shape_per_layer.back() = static_cast<int64_t>(CacheHeadSize(model, value_name));
+    std::unique_ptr<void, Ort::AllocatorDeleter> key_storage(nullptr, Ort::AllocatorDeleter(&allocator));
+    std::unique_ptr<void, Ort::AllocatorDeleter> value_storage(nullptr, Ort::AllocatorDeleter(&allocator));
+    auto key_cache = create_payload(key_shape_per_layer, key_storage);
+    auto value_cache = create_payload(value_shape_per_layer, value_storage);
+    if (windowed.count(layer_id) != 0) window_cache_indices_.push_back(cache_.size());
     cache_.push_back(LayerCache{
-        OrtValue::CreateTensor(model->p_device_kvcache_->GetAllocator(), key_shape_per_layer, dtype),
-        OrtValue::CreateTensor(model->p_device_kvcache_->GetAllocator(), value_shape_per_layer, dtype),
+        std::move(key_storage),
+        std::move(value_storage),
+        std::move(key_cache),
+        std::move(value_cache),
         key_name,
         value_name,
         ComposeKeyValueName(decoder.outputs.present_key_names, layer_id),
@@ -538,7 +688,6 @@ PagedKeyValueCache::PagedKeyValueCache(std::shared_ptr<Model> model,
       for (const auto dimension : scale_shape) {
         scale_bytes = CheckedMultiply(scale_bytes, static_cast<size_t>(dimension), "Paged scale cache allocation");
       }
-      auto& allocator = model->p_device_kvcache_->GetAllocator();
       std::unique_ptr<void, Ort::AllocatorDeleter> storage(
           allocator.Reserve ? allocator.Reserve(&allocator, scale_bytes) : allocator.Alloc(scale_bytes),
           Ort::AllocatorDeleter(&allocator));
@@ -547,6 +696,7 @@ PagedKeyValueCache::PagedKeyValueCache(std::shared_ptr<Model> model,
       }
       auto scale_value = OrtValue::CreateTensor(allocator.GetInfo(), storage.get(), scale_bytes, scale_shape, scale_type);
       ByteWrapTensor(*model->p_device_kvcache_, *scale_value).Zero();
+      if (windowed.count(layer_id) != 0) window_scale_indices_.push_back(scale_cache_.size());
       scale_cache_.push_back({std::move(storage), std::move(scale_value), input_name, output_name});
     }
   }
@@ -556,6 +706,8 @@ PagedKeyValueCache::PagedKeyValueCache(std::shared_ptr<Model> model,
   prefix_options.max_blocks = num_blocks;
   prefix_options.requires_checkpoint = requires_prefix_checkpoint;
   prefix_options.max_checkpoints = max_prefix_checkpoints;
+  prefix_options.requires_draft_checkpoint = prefix_caching_enabled && auxiliary_bytes_per_block != 0;
+  prefix_options.requires_window_checkpoint = prefix_options.requires_draft_checkpoint && Windowed();
   prefix_cache_ =
       std::make_unique<PrefixCache>(*block_pool_, prefix_options);
   if (Windowed()) {
@@ -814,6 +966,21 @@ const PrefixCacheMetrics& PagedKeyValueCache::PrefixMetrics() const {
   return prefix_cache_->Metrics();
 }
 
+bool PagedKeyValueCache::CanSealCommittedBlocks(const void* request_id) const {
+  if (!prefix_cache_->Enabled()) {
+    return false;
+  }
+  const auto table_index = block_table_index_->Find(request_id);
+  if (!table_index || *table_index >= block_tables_.size()) {
+    return false;
+  }
+  const auto& table = block_tables_[*table_index];
+  const auto block_size = block_pool_->BlockSize();
+  return !table.sealing_stopped_ &&
+         table.committed_slots_ / block_size > table.sealed_blocks_ &&
+         (!RequiresPrefixCheckpoint() || table.committed_slots_ % block_size == 0);
+}
+
 void PagedKeyValueCache::SealCommittedBlocks(
     const void* request_id, std::span<const int32_t> tokens,
     std::shared_ptr<const FixedStatePrefixCheckpoint> checkpoint) {
@@ -951,7 +1118,9 @@ bool PagedKeyValueCache::AttachPrefixCheckpoint(
 
 std::optional<DraftPrefixBoundary> PagedKeyValueCache::DraftBoundary(
     const void* request_id, size_t token_count) const {
-  if (!prefix_cache_->Enabled() || !prefix_cache_->Options().requires_checkpoint) {
+  if (!prefix_cache_->Enabled() ||
+      (!prefix_cache_->Options().requires_checkpoint &&
+       !prefix_cache_->Options().requires_draft_checkpoint)) {
     return std::nullopt;
   }
   const auto table_index = block_table_index_->Find(request_id);
@@ -965,7 +1134,8 @@ std::optional<DraftPrefixBoundary> PagedKeyValueCache::DraftBoundary(
     return std::nullopt;
   }
   auto checkpoint = prefix_cache_->DraftBoundary(table.sealed_identity_, token_count);
-  if (!checkpoint) {
+  if (!checkpoint &&
+      !prefix_cache_->CanAttachDraftCheckpoint(table.sealed_identity_, token_count)) {
     return std::nullopt;
   }
   return DraftPrefixBoundary{table.sealed_identity_, std::move(checkpoint)};
@@ -981,8 +1151,136 @@ void PagedKeyValueCache::DropUnleasedDraftCheckpoints() {
   prefix_cache_->DropUnleasedDraftCheckpoints();
 }
 
-bool PagedKeyValueCache::ReclaimDraftCheckpoint() {
-  return prefix_cache_->ReclaimDraftCheckpoint();
+std::span<const std::shared_ptr<Block>> PagedKeyValueCache::RequestBlocks(
+    const void* request_id) const {
+  const auto index = block_table_index_->Find(request_id);
+  if (!index || *index >= block_tables_.size()) {
+    throw std::logic_error("DFlash 2 target request has no committed block table.");
+  }
+  return block_tables_[*index].Blocks();
+}
+
+std::vector<std::unique_ptr<Tensor>> PagedKeyValueCache::WindowCacheViews() const {
+  std::vector<std::unique_ptr<Tensor>> views;
+  views.reserve(window_cache_indices_.size() * 2 + window_scale_indices_.size());
+  const auto add = [&](OrtValue& value) {
+    const size_t bytes = ByteWrapTensor(*model_->p_device_kvcache_, value).size();
+    if (bytes > static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
+      throw std::overflow_error("Window prefix tensor exceeds the snapshot shape range.");
+    }
+    auto view = std::make_unique<Tensor>(
+        model_->p_device_kvcache_, ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8);
+    view->ort_tensor_ = OrtValue::CreateTensor(
+        model_->p_device_kvcache_->GetAllocator().GetInfo(),
+        value.GetTensorMutableData<uint8_t>(), bytes,
+        std::vector<int64_t>{static_cast<int64_t>(bytes)},
+        ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8);
+    views.push_back(std::move(view));
+  };
+  for (const size_t index : window_cache_indices_) {
+    add(*cache_[index].key_cache);
+    add(*cache_[index].value_cache);
+  }
+  for (const size_t index : window_scale_indices_) add(*scale_cache_[index].value);
+  return views;
+}
+
+std::shared_ptr<const PagedWindowPrefixCheckpoint> PagedKeyValueCache::CaptureWindowPrefix(
+    const void* request_id, size_t token_count, bool preserve_existing) {
+  if (!WindowPrefixSnapshotEnabled() || !prefix_snapshot_cache_) return nullptr;
+  const auto index = block_table_index_->Find(request_id);
+  if (!index || token_count == 0 || token_count % BlockSize() != 0 ||
+      block_tables_[*index].CommittedSlots() != token_count) return nullptr;
+  const auto& blocks = block_tables_[*index].WindowBlocks();
+  if (blocks.size() != window_ring_blocks_) {
+    throw std::logic_error("Window prefix capture has an invalid ring.");
+  }
+  auto views = WindowCacheViews();
+  auto checkpoint = std::make_shared<PagedWindowPrefixCheckpoint>();
+  checkpoint->token_count = token_count;
+  checkpoint->ring_blocks = window_ring_blocks_;
+  checkpoint->type = ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
+  for (const auto& view : views) {
+    const size_t block_bytes = view->GetByteSpan().size() / window_block_pool_->Capacity();
+    checkpoint->shapes.push_back(
+        {static_cast<int64_t>(window_ring_blocks_ * block_bytes)});
+  }
+  const auto& batching = *model_->config_->engine.dynamic_batching;
+  try {
+    if (!prefix_snapshot_cache_->Allocate(
+            checkpoint, model_->p_device_kvcache_, "paged-window",
+            std::min(batching.dflash2_max_snapshots, batching.max_batch_size),
+            preserve_existing)) return nullptr;
+    std::vector<PrefixSnapshotCache::Entry::Range> ranges(window_ring_blocks_);
+    for (size_t layer = 0; layer < views.size(); ++layer) {
+      const size_t block_bytes = views[layer]->GetByteSpan().size() / window_block_pool_->Capacity();
+      for (size_t block = 0; block < blocks.size(); ++block) {
+        ranges[block] = {block * block_bytes, blocks[block]->Id() * block_bytes, block_bytes};
+      }
+      checkpoint->Write(layer, *views[layer], ranges);
+    }
+    checkpoint->Flush();
+    model_->p_device_kvcache_->Synchronize();
+    return checkpoint;
+  } catch (const std::system_error&) {
+    model_->p_device_kvcache_->Synchronize();
+    prefix_snapshot_cache_->Discard(*checkpoint);
+    return nullptr;
+  } catch (...) {
+    model_->p_device_kvcache_->Synchronize();
+    throw;
+  }
+}
+
+void PagedKeyValueCache::RestoreWindowPrefix(
+    const void* request_id, const PrefixCacheMatch& match,
+    const PagedCacheReservation& reservation) {
+  if (!WindowPrefixSnapshotEnabled()) return;
+  const auto& checkpoint = match.target_window_checkpoint;
+  const auto& deltas = reservation.Deltas();
+  const auto delta = std::find_if(deltas.begin(), deltas.end(),
+                                  [request_id](const auto& item) { return item.request_id == request_id; });
+  if (!checkpoint || checkpoint->state != PrefixSnapshotCache::State::Resident ||
+      checkpoint->token_count != match.token_count ||
+      checkpoint->ring_blocks != window_ring_blocks_ ||
+      delta == deltas.end() || !delta->newly_admitted ||
+      delta->reserved_window_block_count != window_ring_blocks_ ||
+      checkpoint->type != ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8) {
+    throw std::logic_error("Window prefix adoption has an incompatible checkpoint or reservation.");
+  }
+  auto views = WindowCacheViews();
+  if (checkpoint->shapes.size() != views.size()) {
+    throw std::logic_error("Window prefix checkpoint has incompatible cache tensors.");
+  }
+  for (size_t layer = 0; layer < views.size(); ++layer) {
+    const size_t block_bytes = views[layer]->GetByteSpan().size() / window_block_pool_->Capacity();
+    if (checkpoint->shapes[layer] !=
+        std::vector<int64_t>{static_cast<int64_t>(window_ring_blocks_ * block_bytes)}) {
+      throw std::logic_error("Window prefix checkpoint has incompatible cache geometry.");
+    }
+  }
+  try {
+    std::vector<PrefixSnapshotCache::Entry::Range> ranges(window_ring_blocks_);
+    for (size_t layer = 0; layer < views.size(); ++layer) {
+      const size_t block_bytes = views[layer]->GetByteSpan().size() / window_block_pool_->Capacity();
+      for (size_t block = 0; block < window_ring_blocks_; ++block) {
+        const auto& destination =
+            reservation.ReservedWindowBlocks()[delta->reserved_window_block_offset + block];
+        ranges[block] = {block * block_bytes, destination->Id() * block_bytes, block_bytes};
+      }
+      checkpoint->Read(layer, *views[layer], ranges);
+    }
+    model_->p_device_kvcache_->Synchronize();
+    prefix_snapshot_cache_->Touch(*checkpoint);
+  } catch (const PrefixSnapshotReadError&) {
+    // Fence partial transfers before the reservation releases its private window blocks.
+    model_->p_device_kvcache_->Synchronize();
+    prefix_snapshot_cache_->Discard(*checkpoint);
+    throw;
+  } catch (...) {
+    model_->p_device_kvcache_->Synchronize();
+    throw;
+  }
 }
 
 size_t PagedKeyValueCache::ReclaimPrefixCheckpoints(
@@ -1454,6 +1752,10 @@ std::pair<OrtValue*, const char*> PagedKeyValueCache::BlockTables(
 }
 
 std::pair<OrtValue*, const char*> PagedKeyValueCache::WindowBlockTables(const std::vector<std::shared_ptr<Request>>& requests) {
+  if (!Windowed()) {
+    return {graph_capture_ ? block_tables_tensor_->GetOrtTensor() : block_tables_value_.get(),
+            model_->config_->model.decoder.inputs.block_table_windowed.c_str()};
+  }
   // Must run after BlockTables(), which is what settles the column count for this step. Both
   // tables carry the same columns so that a position resolves through the same index in each.
   const size_t columns = block_table_columns_;
@@ -1484,6 +1786,10 @@ std::pair<OrtValue*, const char*> PagedKeyValueCache::WindowBlockTables(
     const std::vector<std::shared_ptr<Request>>& requests,
     const PagedCacheReservation& reservation,
     size_t columns) {
+  if (!Windowed()) {
+    return {graph_capture_ ? block_tables_tensor_->GetOrtTensor() : block_tables_value_.get(),
+            model_->config_->model.decoder.inputs.block_table_windowed.c_str()};
+  }
   const std::vector<int64_t> shape = {static_cast<int64_t>(requests.size()),
                                       static_cast<int64_t>(columns)};
   int32_t* data = nullptr;
@@ -1521,7 +1827,7 @@ void PagedKeyValueCache::BindCache(State& state) {
   auto cache_names = Names();
   auto cache_output_names = OutputNames();
 
-  const size_t num_block_tables = Windowed() ? 2 : 1;
+  const size_t num_block_tables = window_block_table_required_ ? 2 : 1;
   // Every scale cache is bound on both sides, so the output layout mirrors the input layout minus
   // the block tables. Sizing both up front keeps the indices below stable across steps.
   const size_t num_state_outputs = cache.size() * 2 + scale_cache_.size();
@@ -1572,7 +1878,7 @@ void PagedKeyValueCache::UpdateState(State& state, const std::vector<std::shared
   state.inputs_[block_table_index] = block_tables.first;
   state.input_names_[block_table_index] = block_tables.second;
 
-  if (Windowed()) {
+  if (window_block_table_required_) {
     // Depends on the column count BlockTables() just settled, so it has to follow it.
     auto window_block_tables = WindowBlockTables(requests);
     state.inputs_[block_table_index + 1] = window_block_tables.first;
@@ -1590,7 +1896,7 @@ void PagedKeyValueCache::UpdateState(
   const size_t block_table_index = cache_.size() * 2 + scale_cache_.size();
   state.inputs_[block_table_index] = block_tables.first;
   state.input_names_[block_table_index] = block_tables.second;
-  if (Windowed()) {
+  if (window_block_table_required_) {
     auto window_block_tables = WindowBlockTables(requests, reservation, columns);
     state.inputs_[block_table_index + 1] = window_block_tables.first;
     state.input_names_[block_table_index + 1] = window_block_tables.second;

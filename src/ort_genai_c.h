@@ -24,8 +24,8 @@ extern "C" {
 #endif
 #define OGA_API_CALL _stdcall
 #else
-// To make symbols visible on macOS/iOS
-#ifdef __APPLE__
+// Keep the C ABI visible even when the library is built with hidden visibility.
+#if defined(__GNUC__)
 #define OGA_EXPORT __attribute__((visibility("default")))
 #else
 #define OGA_EXPORT
@@ -87,37 +87,45 @@ typedef struct OgaRequestOptions OgaRequestOptions;
 typedef struct OgaTurnOptions OgaTurnOptions;
 typedef struct OgaTurnUsage OgaTurnUsage;
 typedef struct OgaStreamingProcessor OgaStreamingProcessor;
-typedef struct OgaTokenPostProcessor OgaTokenPostProcessor;
-typedef struct OgaTokenPostProcessorResult OgaTokenPostProcessorResult;
-typedef struct OgaTokenPostProcessorTimestamp OgaTokenPostProcessorTimestamp;
-typedef struct OgaTokenPostProcessorTimestampRecord OgaTokenPostProcessorTimestampRecord;
+typedef struct OgaPostProcessor OgaPostProcessor;
+typedef struct OgaASRPostProcessor OgaASRPostProcessor;
+typedef struct OgaASRPostProcessorResult OgaASRPostProcessorResult;
+typedef struct OgaASRPostProcessorTimestampResult OgaASRPostProcessorTimestampResult;
+typedef struct OgaASRPostProcessorTimestampRecord OgaASRPostProcessorTimestampRecord;
+
+typedef enum OgaTimestampRecordKind {
+  OgaTimestampRecordKind_Words,
+  OgaTimestampRecordKind_Segments
+} OgaTimestampRecordKind;
 
 /** Configuration and tokenizer come from the generator's model.
  * The generator must outlive the processor. Results are borrowed until its next mutation. */
-OGA_EXPORT OgaResult* OGA_API_CALL OgaCreateTokenPostProcessor(const OgaGenerator* generator, OgaTokenPostProcessor** out);
-OGA_EXPORT void OGA_API_CALL OgaDestroyTokenPostProcessor(OgaTokenPostProcessor* processor);
-OGA_EXPORT OgaResult* OGA_API_CALL OgaTokenPostProcessorProcessNextTokens(OgaTokenPostProcessor* processor);
-OGA_EXPORT OgaResult* OGA_API_CALL OgaTokenPostProcessorFinalize(OgaTokenPostProcessor* processor);
-OGA_EXPORT OgaResult* OGA_API_CALL OgaTokenPostProcessorReset(OgaTokenPostProcessor* processor);
-OGA_EXPORT size_t OGA_API_CALL OgaTokenPostProcessorGetResultCount(const OgaTokenPostProcessor* processor);
-OGA_EXPORT const OgaTokenPostProcessorResult* OGA_API_CALL OgaTokenPostProcessorGetResult(const OgaTokenPostProcessor* processor, size_t index);
-OGA_EXPORT const char* OGA_API_CALL OgaTokenPostProcessorResultGetText(const OgaTokenPostProcessorResult* result);
-OGA_EXPORT const OgaTokenPostProcessorTimestamp* OGA_API_CALL OgaTokenPostProcessorResultGetTimestamps(const OgaTokenPostProcessorResult* result);
-OGA_EXPORT size_t OGA_API_CALL OgaTokenPostProcessorTimestampGetWordCount(const OgaTokenPostProcessorTimestamp* timestamps);
-OGA_EXPORT size_t OGA_API_CALL OgaTokenPostProcessorTimestampGetSegmentCount(const OgaTokenPostProcessorTimestamp* timestamps);
-OGA_EXPORT const OgaTokenPostProcessorTimestampRecord* OGA_API_CALL OgaTokenPostProcessorTimestampGetWord(const OgaTokenPostProcessorTimestamp* timestamps, size_t index);
-OGA_EXPORT const OgaTokenPostProcessorTimestampRecord* OGA_API_CALL OgaTokenPostProcessorTimestampGetSegment(const OgaTokenPostProcessorTimestamp* timestamps, size_t index);
-OGA_EXPORT const char* OGA_API_CALL OgaTokenPostProcessorTimestampRecordGetText(const OgaTokenPostProcessorTimestampRecord* record);
-OGA_EXPORT int64_t OGA_API_CALL OgaTokenPostProcessorTimestampRecordGetStartFrame(const OgaTokenPostProcessorTimestampRecord* record);
-OGA_EXPORT int64_t OGA_API_CALL OgaTokenPostProcessorTimestampRecordGetStopFrame(const OgaTokenPostProcessorTimestampRecord* record);
-OGA_EXPORT double OGA_API_CALL OgaTokenPostProcessorTimestampRecordGetStartTime(const OgaTokenPostProcessorTimestampRecord* record);
-OGA_EXPORT double OGA_API_CALL OgaTokenPostProcessorTimestampRecordGetStopTime(const OgaTokenPostProcessorTimestampRecord* record);
+OGA_EXPORT OgaResult* OGA_API_CALL OgaCreateASRPostProcessor(const OgaGenerator* generator, OgaASRPostProcessor** out);
+/** Returns a base view of the same processor without transferring or duplicating ownership.
+ * Returns null for a null processor. Both handles become invalid when the processor is destroyed. */
+OGA_EXPORT OgaPostProcessor* OGA_API_CALL OgaASRPostProcessorAsPostProcessor(OgaASRPostProcessor* processor);
+/** Destroys the concrete processor through its virtual destructor. Accepts null.
+ * Destroy each processor exactly once; subtype and base handles refer to the same object. */
+OGA_EXPORT void OGA_API_CALL OgaDestroyPostProcessor(OgaPostProcessor* processor);
+/** Processes the generator's current output using the concrete processor implementation. */
+OGA_EXPORT OgaResult* OGA_API_CALL OgaPostProcessorProcessNext(OgaPostProcessor* processor);
+OGA_EXPORT OgaResult* OGA_API_CALL OgaPostProcessorFinalize(OgaPostProcessor* processor);
+OGA_EXPORT OgaResult* OGA_API_CALL OgaPostProcessorReset(OgaPostProcessor* processor);
+OGA_EXPORT size_t OGA_API_CALL OgaASRPostProcessorGetResultCount(const OgaASRPostProcessor* processor);
+OGA_EXPORT const OgaASRPostProcessorResult* OGA_API_CALL OgaASRPostProcessorGetResult(const OgaASRPostProcessor* processor, size_t index);
+OGA_EXPORT const char* OGA_API_CALL OgaASRPostProcessorResultGetText(const OgaASRPostProcessorResult* result);
+OGA_EXPORT const OgaASRPostProcessorTimestampResult* OGA_API_CALL OgaASRPostProcessorResultGetTimestampResult(const OgaASRPostProcessorResult* result);
+OGA_EXPORT size_t OGA_API_CALL OgaASRPostProcessorTimestampResultGetWordCount(const OgaASRPostProcessorTimestampResult* timestamps);
+OGA_EXPORT size_t OGA_API_CALL OgaASRPostProcessorTimestampResultGetSegmentCount(const OgaASRPostProcessorTimestampResult* timestamps);
+OGA_EXPORT const OgaASRPostProcessorTimestampRecord* OGA_API_CALL OgaASRPostProcessorTimestampResultGetTimestampRecord(const OgaASRPostProcessorTimestampResult* timestamps, OgaTimestampRecordKind kind, size_t index);
+OGA_EXPORT const char* OGA_API_CALL OgaASRPostProcessorTimestampRecordGetText(const OgaASRPostProcessorTimestampRecord* record);
+OGA_EXPORT int64_t OGA_API_CALL OgaASRPostProcessorTimestampRecordGetStartFrame(const OgaASRPostProcessorTimestampRecord* record);
+OGA_EXPORT int64_t OGA_API_CALL OgaASRPostProcessorTimestampRecordGetStopFrame(const OgaASRPostProcessorTimestampRecord* record);
+/** Time bounds are signed 64-bit milliseconds, with an exclusive stop. */
+OGA_EXPORT int64_t OGA_API_CALL OgaASRPostProcessorTimestampRecordGetStartTime(const OgaASRPostProcessorTimestampRecord* record);
+OGA_EXPORT int64_t OGA_API_CALL OgaASRPostProcessorTimestampRecordGetStopTime(const OgaASRPostProcessorTimestampRecord* record);
 
-/** Half-open [start, stop) interval in absolute acoustic frames. */
-typedef struct OgaTokenMetadataAcousticFrameInterval {
-  int64_t start;
-  int64_t stop;
-} OgaTokenMetadataAcousticFrameInterval;
+typedef struct OgaNonGenerativeSession OgaNonGenerativeSession;
 
 /**
  * \brief Reason why an Engine Request's generation turn stopped.
@@ -173,7 +181,9 @@ typedef uint32_t OgaErrorCode;
  *
  * \note Re-initialization: OgaShutdown() is a full teardown -- it destroys GenAI's ONNX Runtime environment and unloads
  *       GenAI's add-on libraries. GenAI may be used again after OgaShutdown(); the next GenAI call re-initializes with a
- *       fresh environment.
+ *       fresh environment. The one add-on that is not unloaded is the CUDA add-on of a process that has loaded a
+ *       qwen38_flash_graph model with the plane built into it: that plane is never unloaded, so the add-on stays mapped
+ *       (the next call enters it again). A host that has to replace the add-on file has to restart the process.
  *
  * \note If a host registered execution provider libraries directly on its own OrtEnv reference, it should unregister
  *       them (on that reference) and release the reference after OgaShutdown(), once all GenAI usage is finished.
@@ -199,6 +209,19 @@ OGA_EXPORT void OGA_API_CALL OgaSetTelemetryEnabled(bool enabled);
  *         and can will be freed when the OgaResult is destroyed.
  */
 OGA_EXPORT const char* OGA_API_CALL OgaResultGetError(const OgaResult* result);
+
+/**
+ * \brief Create a ranking or decision session from an existing configuration.
+ *
+ * The session copies the effective configuration. The caller may destroy or
+ * reuse \p config after this function returns.
+ */
+OGA_EXPORT OgaResult* OGA_API_CALL OgaCreateNonGenerativeSession(
+    const OgaConfig* config, OgaNonGenerativeSession** out);
+OGA_EXPORT void OGA_API_CALL OgaDestroyNonGenerativeSession(OgaNonGenerativeSession* session);
+OGA_EXPORT OgaResult* OGA_API_CALL OgaNonGenerativeSessionRunJson(
+    OgaNonGenerativeSession* session, const char* request, size_t request_length,
+    const char** response);
 
 /**
  * \brief Control the logging behavior of the library.
@@ -342,6 +365,28 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaRuntimeSettingsSetHandle(OgaRuntimeSetting
 OGA_EXPORT OgaResult* OGA_API_CALL OgaCreateConfig(const char* config_path, OgaConfig** out);
 
 /**
+ * Creates a memory-backed config without reading genai_config.json from disk.
+ * Config bytes are parsed immediately;
+ * model graph and external initializer buffers must remain unchanged and alive
+ * until the model and its sessions are destroyed. Missing registered assets are
+ * errors. Callers must deny filesystem access to enforce a sandbox boundary; external initializers
+ * in subgraphs and non-text processors are not supported by this initial API.
+ * This API initially covers flat CPU text and translation models with external
+ * initializer data. Other execution providers, subgraphs, model packages,
+ * processors and adapters are outside this contract. File-backed shared
+ * initializer descriptors and custom-ops library paths are rejected.
+ */
+OGA_EXPORT OgaResult* OGA_API_CALL OgaCreateConfigFromBuffer(const char* config_json,
+                                                             size_t config_json_length,
+                                                             OgaConfig** out);
+OGA_EXPORT OgaResult* OGA_API_CALL OgaConfigAddExternalInitializerData(
+    OgaConfig* config, const char* filename, const void* data, size_t length);
+// Tokenizer JSON is copied and retained by models/tokenizers using this config.
+OGA_EXPORT OgaResult* OGA_API_CALL OgaConfigSetTokenizerData(
+    OgaConfig* config, const char* config_json, size_t config_length,
+    const char* tokenizer_json, size_t tokenizer_length);
+
+/**
  * \brief Creates an OgaConfig from a model package directory, using the supplied execution
  *        provider to select a variant.
  *
@@ -395,10 +440,12 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaConfigSetProviderOption(OgaConfig* config,
  * If using session options such as `session.use_ort_model_bytes_directly`, the model data must remain valid
  * until the OgaModel is destroyed, as the model data will be used directly by the Ort::Session.
  * Please see the relevant ONNX Runtime documentation for more details on this option.
+ * For configs created with OgaCreateConfigFromBuffer, graph buffers must remain valid until
+ * the model and all its sessions are destroyed, including recreated pipeline sessions.
  *
  * \param[in] config The config to add the model data to.
  * \param[in] model_filename The name of the model file as defined in the config.
- * \param[in] model_data The model data to add. The data is expected to be valid at least until the model is created.
+ * \param[in] model_data The model data to add, with the lifetime requirements described above.
  * \param[in] model_data_length The length of the model data.
  * \return OgaResult containing the error message if the addition of the model data failed.
  */
@@ -699,6 +746,7 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaGenerator_SetModelInput(OgaGenerator* gene
 
 /**
  * \brief For additional model inputs that genai does not handle, this lets the user set their values.
+ * Images or audio with a num_image_tokens or audio_sizes count are refused after a SetInputs or AppendTokens call.
  * \param[in] generator The generator to add the inputs to.
  * \param[in] named_tensors The named tensors to set the inputs as.
  */
@@ -1410,6 +1458,10 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaEngineEventGetTurnId(
     const OgaEngineEvent* event, uint64_t* out);
 OGA_EXPORT OgaResult* OGA_API_CALL OgaEngineEventGetToken(
     const OgaEngineEvent* event, int32_t* out);
+/** \brief Returns the sampled EOS token that ended the turn, or -1 for other events.
+ * This is completion metadata, not an appended sequence token. */
+OGA_EXPORT OgaResult* OGA_API_CALL OgaEngineEventGetTerminalTokenId(
+    const OgaEngineEvent* event, int32_t* out);
 OGA_EXPORT OgaResult* OGA_API_CALL OgaEngineEventGetFinishReason(
     const OgaEngineEvent* event, OgaFinishReason* out);
 /**
@@ -1617,6 +1669,18 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaRequestBeginTurn(
     OgaRequest* request, const OgaTurnOptions* turn_options,
     const int32_t* input_ids, uint64_t input_ids_count,
     uint64_t* out_turn_id);
+
+/**
+ * \brief Begins a Turn from an already formatted incremental UTF-8 prompt and ordered images.
+ *
+ * images may be null for text-only input. The model's image markers must match the supplied
+ * images in order. CPU preprocessing completes before return; neural encoding is scheduled by
+ * OgaEngineRun. The caller may release images after success. No chat template is applied.
+ * Invalid input leaves the Request's prior history and Turn ID unchanged.
+ */
+OGA_EXPORT OgaResult* OGA_API_CALL OgaRequestBeginTurnWithImages(
+    OgaRequest* request, const OgaTurnOptions* turn_options,
+    const char* formatted_prompt, const OgaImages* images, uint64_t* out_turn_id);
 
 /**
  * \brief Cancels the named queued or active Turn.

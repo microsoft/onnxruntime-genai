@@ -10,7 +10,10 @@
 #include "models/preprocessing/genai_tokenizer.h"
 #include "models/preprocessing/lfm2_audio_processor.h"
 #include "models/preprocessing/lfm2_vl_image_processor.h"
+#include "models/preprocessing/lfm3_audio_processor.h"
+#include "models/preprocessing/lfm3_vl_image_processor.h"
 #include "models/preprocessing/mistral3_image_processor.h"
+#include "models/preprocessing/nemotron_parse_processor.h"
 #include "models/preprocessing/parakeet_processor.h"
 #include "models/preprocessing/phi_image_processor.h"
 #include "models/preprocessing/phi_multimodal_processor.h"
@@ -48,14 +51,16 @@ std::shared_ptr<ThreadPool> Model::GetOrCreatePreprocessingThreadPool() const {
 
 std::shared_ptr<MultiModalProcessor> Model::CreateMultiModalProcessor() const {
   return std::make_shared<MultiModalProcessor>(*config_, session_info_,
-                                               config_->model.type == "whisper" ? nullptr : GetOrCreatePreprocessingThreadPool());
+                                               config_->model.type == "whisper" ? nullptr : GetOrCreatePreprocessingThreadPool(),
+                                               GetVisionSession());
 }
 
 MultiModalProcessor::MultiModalProcessor(Config& config, const SessionInfo& session_info,
-                                         std::shared_ptr<ThreadPool> thread_pool)
+                                         std::shared_ptr<ThreadPool> thread_pool, OrtSession* vision_session)
     : tokenizer_{std::make_shared<Tokenizer>(config)},
       thread_pool_{std::move(thread_pool)},
       processor_factory_{
+          {"bailing_moe_v3_vl", Processor::Create<LingImageProcessor>},
           {"phi3v", Processor::Create<PhiImageProcessor>},
           {"whisper", Processor::Create<WhisperProcessor>},
           {"parakeet_tdt", Processor::Create<ParakeetTdtProcessor>},
@@ -63,6 +68,8 @@ MultiModalProcessor::MultiModalProcessor(Config& config, const SessionInfo& sess
           {"gemma3", Processor::Create<GemmaImageProcessor>},
           {"lfm2_audio", Processor::Create<Lfm2AudioProcessor>},
           {"lfm2_vl", Processor::Create<Lfm2VlImageProcessor>},
+          {"lfm3_audio", Processor::Create<Lfm3AudioProcessor>},
+          {"lfm3_vl", Processor::Create<Lfm3VlImageProcessor>},
           {"gemma4", Processor::Create<Gemma4MultiModalProcessor>},
           {"gemma4_unified", Processor::Create<Gemma4MultiModalProcessor>},
           {"mistral3", Processor::Create<Mistral3ImageProcessor>},
@@ -71,10 +78,19 @@ MultiModalProcessor::MultiModalProcessor(Config& config, const SessionInfo& sess
           {"qwen3_vl", Processor::Create<QwenImageProcessor>},
           {"qwen3_5", Processor::Create<QwenImageProcessor>},
           {"qwen3_5_moe", Processor::Create<QwenImageProcessor>},
+          {"qwen4_exp", Processor::Create<QwenImageProcessor>},
+          {"nemotron_parse", Processor::Create<NemotronParseProcessor>},
           {"videochat_flash_qwen", Processor::Create<VideoChatFlashProcessor>}} {
+  if (config.model.type == "gemma4" && vision_session) {
+    SessionInfo vision_info;
+    vision_info.Add(*vision_session);
+    processor_ = std::make_shared<Gemma4MultiModalProcessor>(config, session_info, &vision_info, thread_pool_.get());
+    return;
+  }
   auto processor = processor_factory_.find(config.model.type);
   if (processor != processor_factory_.end()) {
     processor_ = processor->second(config, session_info, thread_pool_.get());
+    processor_->ConfigureTokenizer(*tokenizer_);
   } else {
     throw std::runtime_error("MultiModalProcessor cannot be created. " + config.model.type + " is not a registered multi-modal model type.");
   }
