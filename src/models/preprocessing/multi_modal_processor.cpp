@@ -12,6 +12,7 @@
 #include "models/preprocessing/lfm2_vl_image_processor.h"
 #include "models/preprocessing/lfm3_audio_processor.h"
 #include "models/preprocessing/lfm3_vl_image_processor.h"
+#include "models/preprocessing/llava_image_processor.h"
 #include "models/preprocessing/mistral3_image_processor.h"
 #include "models/preprocessing/nemotron_parse_processor.h"
 #include "models/preprocessing/parakeet_processor.h"
@@ -70,6 +71,7 @@ MultiModalProcessor::MultiModalProcessor(Config& config, const SessionInfo& sess
           {"lfm2_vl", Processor::Create<Lfm2VlImageProcessor>},
           {"lfm3_audio", Processor::Create<Lfm3AudioProcessor>},
           {"lfm3_vl", Processor::Create<Lfm3VlImageProcessor>},
+          {"llava", Processor::Create<LlavaImageProcessor>},
           {"gemma4", Processor::Create<Gemma4MultiModalProcessor>},
           {"gemma4_unified", Processor::Create<Gemma4MultiModalProcessor>},
           {"mistral3", Processor::Create<Mistral3ImageProcessor>},
