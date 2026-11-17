@@ -8,9 +8,11 @@
 // captured graphs) and implements Qwen38DecodeDevice, the interface the Engine executor drives
 // (src/engine/qwen38_graph_executor.h). The model is served by the Engine API only; there is no Generator state.
 #pragma once
+#include "engine/native-device-memory-budget.h"
 
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <filesystem>
@@ -25,6 +27,7 @@
 
 #include "engine/backend_capabilities.h"
 #include "engine/prefix_snapshot_cache.h"
+#include "state-checkpoint.h"
 #include "model.h"
 #include "../dflash2_drafter.h"
 #include "qwen38_decode_device.h"
@@ -44,16 +47,12 @@ bool Qwen38PrefixCheckpointEligible(bool dflash, const std::optional<Qwen38Dflas
 bool ShouldCaptureQwen38Prefix(size_t remaining, size_t chunk_tokens, bool dflash,
                                const std::optional<Qwen38DflashPromptFeatures::Chunk>& saved, size_t context_window);
 
-// Packed ranges for fixed-capacity KV/index rows, positions, hidden features, or a full recurrent/dense tensor.
-std::vector<PrefixSnapshotCache::Entry::Range> PlanQwen38PrefixRanges(
-    const std::string& name, const std::vector<int64_t>& shape, size_t element_bytes,
-    size_t tensor_bytes, size_t length, bool index = false);
-
 // A fixed-address device tensor plus the OrtValue that names it in IO bindings.
 struct DevTensor {
   uint8_t* ptr{};
   std::vector<int64_t> shape;
   ONNXTensorElementDataType type{ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED};
+  StateCheckpointLayout checkpoint_layout;
   std::unique_ptr<OrtValue> value;
   size_t Bytes() const;
 };
@@ -285,7 +284,8 @@ inline constexpr int Qwen38WarmupRuns(bool session_captures_graph) noexcept {
 
 // What the DFlash engine runs while its model is created. model.qwen38_graph.warmup=false opts out of all of it, as for the
 // other paths: no forward, hence no CUDA graph captured and no startup cost, for the drafter or for the target. With
-// warmup=true the drafter ingests a warm-up prompt and drafts every row width (`drafter`) and `target_tokens` dummy prompt
+// warmup=true the drafter ingests a warm-up prompt and drafts every row width (`drafter`; a drafter that pads its decode steps,
+// see Qwen38DflashPadsDecodeSteps, replays one graph for all of them and drafts the first only) and `target_tokens` dummy prompt
 // tokens step through the S=verify_rows target graphs, enough runs of every (rows, ring bank) graph to capture it unless
 // the target offloads experts (its warmup stays eager; see CreateQwen38OffloadWarmupRunOptions).
 struct Qwen38DflashWarmupPlan {
@@ -299,6 +299,19 @@ Qwen38DflashWarmupPlan PlanQwen38DflashWarmup(bool warmup, int verify_rows, int 
 // =1 (or true) skips it; any other non-empty value throws std::invalid_argument, as for every boolean switch of
 // models/env_utils.h.
 bool Qwen38DflashSkipsInputSanitizer();
+
+// Records `skip_sanitizer` as session.paged_attention.skip_input_sanitizer in the decoder session options of the DFlash
+// drafter's projected config, replacing any value the package set: the drafter session is created from these entries, and
+// Dflash2Drafter reads the policy back from them to decide whether it may pad a decode step to its fixed shape.
+void SetQwen38DflashSanitizerPolicy(Config& drafter_config, bool skip_sanitizer);
+
+// Whether the DFlash drafter of an engine with `max_batch` slots runs Dflash2Drafter's fixed single-request mode, which pads
+// every decode step of 1..block_size committed rows into one captured graph. Padding needs a single slot, a windowed drafter
+// (`sliding_window` > 0) and an ONNX Runtime that keeps the drafter's logical lengths: API 32 or later with the paged attention
+// input sanitizer skipped. Otherwise a fixed drafter would run every step short of a full block eagerly, so the drafter keeps
+// one captured graph per row count instead.
+bool Qwen38DflashPadsDecodeSteps(int max_batch, int sliding_window, bool skip_sanitizer,
+                                 uint32_t runtime_api_version) noexcept;
 
 // The rows of target features the engine hands the DFlash drafter (the auxiliary hidden states of the target, five layers of
 // 2560 values) are this many bfloat16 values wide.
@@ -374,7 +387,8 @@ size_t ResolveQwen38DflashReservedBlocks(const Config& config, size_t block_size
 
 // Maps `engine.dynamic_batching` (`block_size`, `num_blocks`, `max_batch_size`, `max_scheduled_tokens`,
 // `dflash2_max_snapshots`) and `search.chunk_size` onto `model.qwen38_graph.kv_capacity`, `model.context_length`,
-// `search.max_length`, and `model.qwen38_graph.prefill.chunk`. When `dynamic_batching` resolves to a single slot, records
+// `search.max_length`, and `model.qwen38_graph.prefill.chunk` (capping oversized dense-prefill chunks when
+// `max_scheduled_tokens <= 2048`). When `dynamic_batching` resolves to a single slot, records
 // that authoritative choice in `model.qwen38_graph.resolved_max_batch_size` before clearing `engine.dynamic_batching` for the
 // static Engine path. Returns true when `dynamic_batching.num_blocks` configured the KV capacity and context length.
 // Rejects recompute preemption before changing the configuration, since this backend is not paged.
@@ -389,11 +403,24 @@ size_t Qwen38DenseLogitsElementBytes(ONNXTensorElementDataType type);
 // `type` (see Qwen38DenseLogitsElementBytes).
 int Qwen38ArgmaxLogits(const void* row, ONNXTensorElementDataType type, size_t count);
 
+// Reads the cache inputs (`past_key_values.*` and `past_position_ids`) and their declared tensor shapes from the ONNX
+// protobuf of `model_file` or `model_bytes` without reading any initializer. Symbolic (`dim_param` or unset) dimensions
+// become -1, matching SessionInfo::GetInputShape. Returns nullopt when the model cannot be opened or is not a valid
+// protobuf ONNX graph (for example an ORT-format model), in which case the caller falls back to the configured capacity
+// before session creation and to the session's inputs afterwards.
+std::optional<std::vector<Qwen38CacheInput>> ReadQwen38OnnxCacheInputs(const std::filesystem::path& model_file);
+std::optional<std::vector<Qwen38CacheInput>> ReadQwen38OnnxCacheInputs(std::span<const std::byte> model_bytes);
+
 // Derives the KV capacity of a loaded target graph from its static past_key_values.<n>.key|value cache length (shape[2]),
 // falling back to past_position_ids (shape[1]) only when no static key/value cache input is present. Single-slot graphs may
 // pad past_position_ids beyond the KV cache (e.g. 33040 positions for 33028 KV rows), so using the KV cache length preserves
 // compatibility with ValidateQwen38CacheShapes.
 int64_t ResolveQwen38GraphKvCapacity(const std::vector<Qwen38CacheInput>& inputs);
+
+// True when `inputs` declares no static KV capacity (`ResolveQwen38GraphKvCapacity(inputs) <= 0`) and has at least one
+// `past_key_values.<n>.key|value` input with symbolic cache length (`shape[2] < 0`) or `past_position_ids` with symbolic
+// sequence length (`shape[1] < 0`).
+bool HasQwen38SymbolicKvCapacity(const std::vector<Qwen38CacheInput>& inputs);
 
 // MoE expert offload (ORT QMoE offload v4) as requested by the decoder's "session.moe.offload.*" config entries. A key
 // that is configured more than once counts with its last value, the one the session options end up with. The mode and
@@ -445,15 +472,29 @@ std::unique_ptr<OrtRunOptions> CreateQwen38OffloadWarmupRunOptions(const Qwen38M
 OrtRunOptions* SelectQwen38TargetRunOptions(const Qwen38OrtRunHints& hints, OrtRunOptions* direction_options,
                                             OrtRunOptions* offload_warmup_options, bool& warmup_captured);
 
-// Estimated KV capacity of the Flash-Next package's tier-named target graphs (2k, 8k, 16k, 32k, 64k, 128k), available
+// Estimated KV capacity of the Flash-Next package's tier-named target graphs (2k, 8k, 16k, 32k, 64k, 128k, 256k), available
 // before the session exists. These fixed padded capacities are not read from the graph. Other file names fall back to
-// model.qwen38_graph.kv_capacity for budget estimation. SyncQwen38GraphContext derives the actual capacity, context length
+// ResolveQwen38TargetBudget for budget estimation. SyncQwen38GraphContext derives the actual capacity, context length
 // and generation budget from the loaded graph; model logging reports a capacity mismatch when adaptive offload is enabled.
 struct Qwen38ContextTier {
-  std::string_view name;  // "2k", "8k", "16k", "32k", "64k", "128k"
+  std::string_view name;  // "2k", "8k", "16k", "32k", "64k", "128k", "256k"
   int kv_capacity{};
 };
 std::optional<Qwen38ContextTier> Qwen38ContextTierForTarget(const std::string& target_filename);
+
+// Resolves the pre-session context tier and KV capacity budget for `target_filename`:
+//  - A tier-named graph (`model_<tier>.onnx`) takes that tier and its padded capacity.
+//  - A non-tier graph (`model.onnx`, `model_dynamic_ctx.onnx`) adopts an explicit `ORT_QWEN38_CONTEXT_LENGTH` tier only
+//    when `target_cache_inputs` confirms symbolic KV cache dimensions (`HasQwen38SymbolicKvCapacity`).
+//  - Fixed-graph fallbacks (e.g. `ORT_QWEN38_CONTEXT_LENGTH=2k` falling back to a static 32K `model.onnx`) retain the
+//    graph's actual static capacity when `target_cache_inputs` provides one, or `configured_kv_capacity` otherwise.
+struct Qwen38TargetBudget {
+  std::optional<Qwen38ContextTier> context_tier;
+  int kv_capacity{};
+};
+Qwen38TargetBudget ResolveQwen38TargetBudget(
+    const std::string& target_filename, bool explicit_context_env, const std::string& context_request,
+    int configured_kv_capacity, const std::optional<std::vector<Qwen38CacheInput>>& target_cache_inputs);
 
 // The fold head graph that matches a 64k target: a head still named mtp.onnx becomes mtp_64k.onnx when the package has it,
 // because the head's cache capacity must equal the target's. Any other head, or another tier, is returned unchanged. The
@@ -821,6 +862,8 @@ struct Qwen38GraphEngine final : Qwen38DecodeDevice {
   static constexpr int kRing = 64;
   static constexpr int kArgmaxBlocks = 16;
 
+  std::unique_ptr<StateCheckpointDescription> state_description_;
+  void DescribeState();
   // target state
   std::map<std::string, std::unique_ptr<DevTensor>> store_;                 // in-place KV / positions
   std::map<std::string, std::unique_ptr<DevTensor>> shared_;                // index_key buffers
@@ -963,6 +1006,7 @@ struct Qwen38GraphModel : Model {
 
   // Declaration order = reverse destruction order: the engine and the sessions go first, then the shared weights / constants
   // they were given, then the plane library.
+  NativeDeviceMemoryBudget memory_budget_;
   std::unique_ptr<Qwen38Plane> plane_;
   std::unique_ptr<Qwen38WeightPool> pool_;
   std::unique_ptr<Qwen38FileMapping> embed_mapping_;
