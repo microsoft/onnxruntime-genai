@@ -1,4 +1,4 @@
-﻿// Copyright (c) Microsoft Corporation. All rights reserved.
+// Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 //
 // Modifications Copyright(C) 2026 Advanced Micro Devices, Inc. All rights reserved.
@@ -351,9 +351,37 @@ OrtGlobals::~OrtGlobals() {
   if (!g_process_exiting && env_)
     AMDGPUExecutionProvider::ReleaseOwnedUmbrellaEp(*env_, amdgpu_owns_ep_registration_);
 
+  // 3.6 Unregister the EP libraries registered through OgaRegisterExecutionProviderLibrary, in reverse order. The
+  //     allocator sessions released in step 3 were the last GenAI users of them, so this is the first point at which
+  //     unregistering is safe. Doing it here (rather than relying on step 4) matters when a host holds its own
+  //     reference to the process-wide OrtEnv: the env then outlives step 4 and the libraries would otherwise stay
+  //     registered, so a later OgaRegisterExecutionProviderLibrary of the same name after re-initialization fails.
+  //     Best effort: a host may already have unregistered a name directly. Skipped at process exit (see step 3.5).
+  if (!g_process_exiting && env_) {
+    for (auto it = registered_ep_libraries_.rbegin(); it != registered_ep_libraries_.rend(); ++it) {
+      if (OrtStatus* status = Ort::api->UnregisterExecutionProviderLibrary(env_.get(), it->c_str()))
+        Ort::api->ReleaseStatus(status);
+    }
+  }
+  registered_ep_libraries_.clear();
+
   // 4. Finally the env. If genai held the last reference, ORT destroys the environment here,
   //    unregistering / unloading any still-registered EP libraries — by now nothing references them.
   env_.reset();
+}
+
+void OrtGlobals::RegisterExecutionProviderLibrary(const char* registration_name, const ORTCHAR_T* library_path) {
+  std::scoped_lock lock{ep_libraries_mutex_};
+  Ort::RegisterExecutionProviderLibrary(env_.get(), registration_name, library_path);
+  registered_ep_libraries_.emplace_back(registration_name);
+}
+
+void OrtGlobals::UnregisterExecutionProviderLibrary(const char* registration_name) {
+  std::scoped_lock lock{ep_libraries_mutex_};
+  Ort::UnregisterExecutionProviderLibrary(env_.get(), registration_name);
+  auto it = std::find(registered_ep_libraries_.begin(), registered_ep_libraries_.end(), registration_name);
+  if (it != registered_ep_libraries_.end())
+    registered_ep_libraries_.erase(it);
 }
 
 DeviceInterface* OrtGlobals::LoadCudaInterface(DeviceType type) {

@@ -2436,14 +2436,14 @@ void OGA_API_CALL OgaRegisterExecutionProviderLibrary(const char* registration_n
                              " The required hardware or driver may be unavailable (for example, a GPU that has been "
                              "removed or disabled).");
 
-  Ort::RegisterExecutionProviderLibrary(&(Generators::GetOrtEnv()), registration_name, fs::path(library_path).c_str());
+  Generators::GetOrtGlobals()->RegisterExecutionProviderLibrary(registration_name, fs::path(library_path).c_str());
 }
 #if defined(_MSC_VER)
 #pragma warning(pop)
 #endif
 
 void OGA_API_CALL OgaUnregisterExecutionProviderLibrary(const char* registration_name) {
-  Ort::UnregisterExecutionProviderLibrary(&(Generators::GetOrtEnv()), registration_name);
+  Generators::GetOrtGlobals()->UnregisterExecutionProviderLibrary(registration_name);
 }
 
 OgaResult* OGA_API_CALL OgaCreateStreamingProcessor(OgaModel* model, OgaStreamingProcessor** out) {

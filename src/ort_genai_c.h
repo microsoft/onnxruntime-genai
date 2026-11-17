@@ -185,6 +185,11 @@ typedef uint32_t OgaErrorCode;
  *       qwen38_flash_graph model with the plane built into it: that plane is never unloaded, so the add-on stays mapped
  *       (the next call enters it again). A host that has to replace the add-on file has to restart the process.
  *
+ * \note Execution provider libraries registered through OgaRegisterExecutionProviderLibrary() and not yet unregistered
+ *       are unregistered by OgaShutdown(), after GenAI has released the sessions and allocators that use them. This
+ *       holds even if the host keeps its own reference to the process-wide OrtEnv alive, so the same names can be
+ *       registered again after re-initialization.
+ *
  * \note If a host registered execution provider libraries directly on its own OrtEnv reference, it should unregister
  *       them (on that reference) and release the reference after OgaShutdown(), once all GenAI usage is finished.
  */
@@ -1787,6 +1792,7 @@ OGA_EXPORT void OGA_API_CALL OgaDestroyRequest(OgaRequest* request);
  * \param registration_name name for registration.
  * \param path provider path.
  *
+ * The library stays registered until OgaUnregisterExecutionProviderLibrary() or OgaShutdown(), whichever comes first.
  */
 OGA_EXPORT void OGA_API_CALL OgaRegisterExecutionProviderLibrary(const char* registration_name, const char* library_path);
 
@@ -1794,6 +1800,10 @@ OGA_EXPORT void OGA_API_CALL OgaRegisterExecutionProviderLibrary(const char* reg
  * \brief Unregisters an execution provider library with ONNXRuntime API.
  * \param registration_name name for registration.
  *
+ * \warning Once GenAI has created a model with an execution provider from this library, GenAI keeps device allocators
+ *          that use the provider until OgaShutdown(), even after every OgaModel is destroyed. Unregistering the library
+ *          before then unloads it while those allocators still reference it. Hosts that have used the provider should
+ *          not call this function and should let OgaShutdown() unregister the library instead.
  */
 OGA_EXPORT void OGA_API_CALL OgaUnregisterExecutionProviderLibrary(const char* registration_name);
 

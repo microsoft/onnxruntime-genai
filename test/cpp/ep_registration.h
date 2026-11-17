@@ -137,6 +137,9 @@ class EpRegistrar {
   // genai provider names available from the most recent RegisterAll().
   const std::vector<std::string>& Providers() const { return providers_; }
 
+  // Registration handles that registered successfully in the most recent RegisterAll().
+  const std::vector<std::string>& RegisteredHandles() const { return registered_handles_; }
+
  private:
   struct Found {
     std::string registration_name;

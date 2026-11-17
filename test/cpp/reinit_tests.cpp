@@ -172,6 +172,46 @@ TEST(ReInitTests, ShutdownReInitCycle) {
   }
 }
 
+// OgaShutdown() must unregister the EP libraries registered through OgaRegisterExecutionProviderLibrary even when a
+// host holds its own reference to the process-wide OrtEnv (so the env outlives GenAI's). Unregistering the library
+// before OgaShutdown() is unsafe once GenAI has used the provider (its device allocator session still references it),
+// and after OgaShutdown() it is unreachable through the Oga API (the call re-initializes GenAI), so shutdown is the
+// only point where it can happen. Without it the library stays registered on the host's env and registering the same
+// name after re-initialization fails.
+TEST(ReInitTests, ShutdownUnregistersEpLibrariesOnHostRetainedEnv) {
+  OgaShutdown();  // start from a fresh env cycle
+  std::unique_ptr<OrtEnv> host_env = OrtEnv::Create(ORT_LOGGING_LEVEL_ERROR);
+
+  const std::vector<std::string>& providers = g_ep_registrar.RegisterAll();
+  const std::vector<std::string> handles = g_ep_registrar.RegisteredHandles();
+  if (handles.empty()) {
+    OgaShutdown();
+    GTEST_SKIP() << "No plugin EP library was registered (pass --ep_dir or install a WinML EP package).";
+  }
+
+  // Create the provider's GenAI device allocator (best-effort), as loading a model with the provider does.
+  for (const std::string& provider : providers) {
+    try {
+      ExerciseDeviceInterface(provider);
+    } catch (const std::exception& e) {
+      std::cout << "skipped provider '" << provider << "': " << e.what() << std::endl;
+    }
+  }
+
+  OgaShutdown();
+
+  for (const std::string& handle : handles) {
+    OrtStatus* status = Ort::api->UnregisterExecutionProviderLibrary(host_env.get(), handle.c_str());
+    EXPECT_NE(status, nullptr) << "'" << handle << "' is still registered on the host's env after OgaShutdown()";
+    if (status) Ort::api->ReleaseStatus(status);
+  }
+
+  // The fresh GenAI env cycle can register the same names again.
+  g_ep_registrar.RegisterAll();
+  EXPECT_EQ(g_ep_registrar.RegisteredHandles(), handles);
+  OgaShutdown();
+}
+
 // Regression guard for the DeviceInterface cache in OrtGlobals::GetDeviceInterface. Creating a
 // model, destroying it, then creating another model within the SAME env cycle (no OgaShutdown
 // between) must hand the second model a live DeviceInterface, not a dangling one.
