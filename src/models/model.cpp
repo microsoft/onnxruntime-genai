@@ -72,9 +72,10 @@ constexpr const char* kOrtSessionOptionsModelExternalInitializersFileFolderPath 
     "session.model_external_initializers_file_folder_path";
 constexpr const char* kOrtSessionOptionEpContextFilePath = "ep.context_file_path";
 
+// One device copy of a file range, shared by the shared initializer descriptors and shared GGUF mappings that name
+// those bytes (see GetOrUploadSharedInitializer). Each session binds its own view of it, with its graph's shape.
 struct SharedInitializerEntry {
   DeviceSpan<uint8_t> device_data;
-  std::unique_ptr<OrtValue> shared_view;
 };
 
 std::mutex g_shared_initializers_mutex;
@@ -557,6 +558,33 @@ std::string SharedInitializerFileIdentity(const fs::path& path) {
 #else
   return fs::path{std::filesystem::canonical(path.c_str()).native()}.string();
 #endif
+}
+
+// Returns the copy of `length` bytes at `offset` in the file `file_identity` names, as `data_type`, in the memory
+// `memory_info` describes, uploading `read_bytes()` to `device` if no live model holds one. The key is the bytes and
+// where they live, not a shape: graphs that view one range differently (e.g. an embedding table [vocab, hidden / 2]
+// tied to a MatMulNBits LM head [vocab, blocks, block_bytes]) share one copy, as do a shared initializer descriptor and
+// a shared GGUF mapping of the same tensor.
+template <typename ReadBytes>
+std::shared_ptr<SharedInitializerEntry> GetOrUploadSharedInitializer(
+    const std::string& file_identity, uint64_t offset, size_t length, ONNXTensorElementDataType data_type,
+    const OrtMemoryInfo& memory_info, DeviceInterface& device, ReadBytes read_bytes) {
+  std::ostringstream key;
+  key << file_identity << ':' << offset << ':' << length << ':' << static_cast<int>(data_type) << ':'
+      << memory_info.GetAllocatorName() << ':' << memory_info.GetDeviceType() << ':' << memory_info.GetDeviceId();
+
+  std::lock_guard lock{g_shared_initializers_mutex};
+  if (auto it = g_shared_initializers.find(key.str()); it != g_shared_initializers.end()) {
+    if (auto entry = it->second.lock()) {
+      return entry;
+    }
+  }
+  const std::span<const uint8_t> bytes = read_bytes();
+  auto entry = std::make_shared<SharedInitializerEntry>();
+  entry->device_data = device.Allocate<uint8_t>(length);
+  entry->device_data.CopyFromCpu(bytes);
+  g_shared_initializers[key.str()] = entry;
+  return entry;
 }
 
 std::mutex g_gguf_files_mutex;
@@ -1074,11 +1102,16 @@ Model::Model(std::unique_ptr<Config> config) : config_{std::move(config)} {
 }
 
 void Model::AddSharedInitializers() {
-  if (config_->memory_assets_only_ && !config_->model.decoder.shared_initializers.empty()) {
+  AddSharedInitializers(config_->model.decoder.shared_initializers, *session_options_, *p_device_);
+}
+
+void Model::AddSharedInitializers(const std::vector<Config::Model::SharedInitializer>& initializers,
+                                  OrtSessionOptions& session_options, DeviceInterface& device) {
+  if (config_->memory_assets_only_ && !initializers.empty()) {
     throw std::runtime_error("Memory-only loading does not support shared initializer descriptors.");
   }
 
-  for (const auto& initializer : config_->model.decoder.shared_initializers) {
+  for (const auto& initializer : initializers) {
     if (initializer.name.empty() || initializer.data_file.empty() || initializer.length.empty() ||
         initializer.shape.empty() || initializer.data_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED) {
       throw std::runtime_error("Invalid shared initializer metadata for '" + initializer.name + "'.");
@@ -1090,49 +1123,35 @@ void Model::AddSharedInitializers() {
     const size_t length = static_cast<size_t>(std::stoull(initializer.length));
     const auto data_type = static_cast<ONNXTensorElementDataType>(initializer.data_type);
     // Generic CPU-backed providers need not expose device-only memory metadata.
-    auto memory_info = p_device_->GetType() == DeviceType::CPU
+    auto memory_info = device.GetType() == DeviceType::CPU
                            ? OrtMemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault)
-                           : p_device_->GetMemoryInfo();
+                           : device.GetMemoryInfo();
 
-    std::ostringstream key;
-    key << SharedInitializerFileIdentity(data_path) << ':' << offset << ':' << length << ':'
-        << initializer.data_type << ':'
-        << memory_info->GetAllocatorName() << ':'
-        << memory_info->GetDeviceType() << ':' << memory_info->GetDeviceId();
-    for (int64_t dimension : initializer.shape) {
-      key << ':' << dimension;
-    }
+    std::vector<uint8_t> bytes;
+    auto entry = GetOrUploadSharedInitializer(
+        SharedInitializerFileIdentity(data_path), offset, length, data_type, *memory_info, device,
+        [&]() -> std::span<const uint8_t> {
+          // Opened by the path's wide form on Windows: the UTF-8 string would be read in the ANSI code page, which
+          // fails for a model under a non-ASCII directory (e.g. a user profile).
+          std::ifstream input = data_path.open(std::ios::binary);
+          if (!input) {
+            throw std::runtime_error("Failed to open shared initializer data file: " + data_path_string);
+          }
+          input.seekg(static_cast<std::streamoff>(offset));
+          bytes.resize(length);
+          input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(length));
+          if (input.gcount() != static_cast<std::streamsize>(length)) {
+            throw std::runtime_error("Failed to read shared initializer '" + initializer.name + "' from " +
+                                     data_path_string);
+          }
+          return bytes;
+        });
 
-    std::shared_ptr<SharedInitializerEntry> entry;
-    {
-      std::lock_guard lock{g_shared_initializers_mutex};
-      if (auto it = g_shared_initializers.find(key.str()); it != g_shared_initializers.end()) {
-        entry = it->second.lock();
-      }
-
-      if (!entry) {
-        std::ifstream input{data_path_string, std::ios::binary};
-        if (!input) {
-          throw std::runtime_error("Failed to open shared initializer data file: " + data_path_string);
-        }
-        input.seekg(static_cast<std::streamoff>(offset));
-        std::vector<uint8_t> bytes(length);
-        input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(length));
-        if (input.gcount() != static_cast<std::streamsize>(length)) {
-          throw std::runtime_error("Failed to read shared initializer '" + initializer.name + "' from " +
-                                   data_path_string);
-        }
-
-        entry = std::make_shared<SharedInitializerEntry>();
-        entry->device_data = p_device_->Allocate<uint8_t>(length);
-        entry->device_data.CopyFromCpu(bytes);
-        entry->shared_view = OrtValue::CreateTensor(
-            *memory_info, entry->device_data.Span().data(), length, initializer.shape, data_type);
-        g_shared_initializers[key.str()] = entry;
-      }
-    }
-
-    session_options_->AddInitializer(initializer.name.c_str(), *entry->shared_view);
+    // ORT keeps a pointer to the view, so it lives as long as the model, like the buffer it points into.
+    auto view = OrtValue::CreateTensor(
+        *memory_info, entry->device_data.Span().data(), length, initializer.shape, data_type);
+    session_options.AddInitializer(initializer.name.c_str(), *view);
+    shared_initializer_views_.push_back(std::move(view));
     shared_initializer_entries_.push_back(std::move(entry));
   }
 }
@@ -1260,32 +1279,16 @@ void Model::AddGgufInitializers(OrtSessionOptions& session_options) {
                                  "' cannot use \"share\": true because device sharing is not supported on DML.");
       }
       auto memory_info = p_device_->GetMemoryInfo();
-      std::ostringstream key;
-      key << matched_file->identity << ':' << tensor.data_offset << ':' << tensor.n_bytes << ':'
-          << static_cast<int>(data_type) << ':' << memory_info->GetAllocatorName() << ':'
-          << memory_info->GetDeviceType() << ':' << memory_info->GetDeviceId();
-      for (int64_t dimension : shape) {
-        key << ':' << dimension;
-      }
-
-      std::shared_ptr<SharedInitializerEntry> shared_entry;
-      {
-        std::lock_guard lock{g_shared_initializers_mutex};
-        if (auto it = g_shared_initializers.find(key.str()); it != g_shared_initializers.end()) {
-          shared_entry = it->second.lock();
-        }
-        if (!shared_entry) {
-          shared_entry = std::make_shared<SharedInitializerEntry>();
-          shared_entry->device_data = p_device_->Allocate<uint8_t>(tensor.n_bytes);
-          // Uploads straight from the mapped file; device buffers keep no host staging copy afterwards.
-          shared_entry->device_data.CopyFromCpu(
-              std::span<const uint8_t>(static_cast<const uint8_t*>(tensor_ptr), tensor.n_bytes));
-          shared_entry->shared_view = OrtValue::CreateTensor(
-              *memory_info, shared_entry->device_data.Span().data(), tensor.n_bytes, shape, data_type);
-          g_shared_initializers[key.str()] = shared_entry;
-        }
-      }
-      session_options.AddInitializer(mapping.onnx_name.c_str(), *shared_entry->shared_view);
+      // Uploads straight from the mapped file; device buffers keep no host staging copy afterwards.
+      auto shared_entry = GetOrUploadSharedInitializer(
+          matched_file->identity, tensor.data_offset, tensor.n_bytes, data_type, *memory_info, *p_device_, [&] {
+            return std::span<const uint8_t>(static_cast<const uint8_t*>(tensor_ptr), tensor.n_bytes);
+          });
+      // Binds its own view: a descriptor or another mapping may have uploaded these bytes with another shape.
+      auto view = OrtValue::CreateTensor(
+          *memory_info, shared_entry->device_data.Span().data(), tensor.n_bytes, shape, data_type);
+      session_options.AddInitializer(mapping.onnx_name.c_str(), *view);
+      shared_initializer_views_.push_back(std::move(view));
       gguf_shared_device_data_.push_back(shared_entry->device_data);
       shared_initializer_entries_.push_back(std::move(shared_entry));
     }
@@ -1322,6 +1325,7 @@ Model::~Model() {
     session_options_.reset();
     gguf_external_values_.clear();
     gguf_shared_device_data_.clear();
+    shared_initializer_views_.clear();
     shared_initializer_entries_.clear();
     CloseAMDGPUInterface();
   }
