@@ -220,6 +220,9 @@ TEST_F(DeviceResourceReleaseTests, FailedCudaModelCreationThenRepeatedRelease) {
 
 TEST_F(DeviceResourceReleaseTests, CudaReleaseThenReinitialize) {
 #if USE_CUDA
+  // SetUp's shutdown clears env-scoped plugin EP registrations.
+  g_ep_registrar.RegisterAll();
+
   Generators::DeviceInterface* device{};
   try {
     device = Generators::GetDeviceInterface(Generators::DeviceType::CUDA);
