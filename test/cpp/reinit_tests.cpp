@@ -219,20 +219,11 @@ TEST_F(DeviceResourceReleaseTests, FailedCudaModelCreationThenRepeatedRelease) {
 }
 
 TEST_F(DeviceResourceReleaseTests, CudaReleaseThenReinitialize) {
-#if USE_CUDA
   // SetUp's shutdown clears env-scoped plugin EP registrations.
   g_ep_registrar.RegisterAll();
 
-  Generators::DeviceInterface* device{};
-  try {
-    device = Generators::GetDeviceInterface(Generators::DeviceType::CUDA);
-    const Generators::ProviderOptions options{"cuda", {}};
-    (void)device->GetDeviceId(&options);
-  } catch (const std::exception& e) {
-    GTEST_SKIP() << "CUDA is unavailable: " << e.what();
-  }
-
   ASSERT_NO_THROW(RunGenerateOnce("cuda"));
+  auto* device = Generators::GetDeviceInterface(Generators::DeviceType::CUDA);
   auto& allocator = Generators::GetOrtGlobals()->device_allocators_[static_cast<int>(Generators::DeviceType::CUDA)];
   ASSERT_NE(allocator.allocator_, nullptr);
   for (int cycle = 0; cycle < 2; ++cycle) {
@@ -247,9 +238,6 @@ TEST_F(DeviceResourceReleaseTests, CudaReleaseThenReinitialize) {
     EXPECT_NE(allocator.allocator_, nullptr);
     EXPECT_NE(allocator.session_, nullptr);
   }
-#else
-  GTEST_SKIP() << "CUDA execution provider is not enabled in this build (USE_CUDA=OFF).";
-#endif
 }
 
 namespace {
