@@ -16,6 +16,7 @@
 #include <gtest/gtest.h>
 
 #include "models/model.h"
+#include "models/multi_modal.h"
 #include "models/session_options.h"
 
 namespace {
@@ -60,9 +61,7 @@ bool HasWebGpu() {
 
 // rows.onnx and flat.onnx output their only initializer times input x ("table" float [2, 3] and "head"
 // float [6], both stored as zeros in the graph).
-std::vector<float> RunGraph(Generators::Model& model, const char* file, OrtSessionOptions& options,
-                            const std::vector<int64_t>& expected_shape) {
-  auto session = model.CreateSession(Generators::GetOrtEnv(), file, &options);
+std::vector<float> RunSession(OrtSession& session, const std::vector<int64_t>& expected_shape) {
   float one = 1.0f;
   const int64_t one_shape = 1;
   auto memory_info = OrtMemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeDefault);
@@ -70,11 +69,16 @@ std::vector<float> RunGraph(Generators::Model& model, const char* file, OrtSessi
   const char* input_name = "x";
   const OrtValue* inputs[] = {x.get()};
   const char* output_name = "out";
-  auto outputs = session->Run(nullptr, &input_name, inputs, 1, &output_name, 1);
+  auto outputs = session.Run(nullptr, &input_name, inputs, 1, &output_name, 1);
   auto info = outputs[0]->GetTensorTypeAndShapeInfo();
   EXPECT_EQ(info->GetShape(), expected_shape);
   const float* data = outputs[0]->GetTensorData<float>();
   return {data, data + info->GetElementCount()};
+}
+
+std::vector<float> RunGraph(Generators::Model& model, const char* file, OrtSessionOptions& options,
+                            const std::vector<int64_t>& expected_shape) {
+  return RunSession(*model.CreateSession(Generators::GetOrtEnv(), file, &options), expected_shape);
 }
 
 // A model directory with rows.onnx, flat.onnx and weights.bin, which the config's paths are relative to. Its name
@@ -146,6 +150,47 @@ TEST(SharedInitializerTests, WebGpuSessionsViewOneCopyOfAFileRangeWithTheirOwnSh
   SharedInitializerTestModel model{ConfigFor("WebGPU", model_dir.dir)};
   ASSERT_EQ(model.p_device_->GetType(), Generators::DeviceType::WEBGPU);
   ExpectOneCopyViewedWithEachShape(model, model_dir);
+}
+
+// A multimodal model whose embedding graph ("table" [2, 3]) and decoder graph ("head" [6]) name one range.
+std::unique_ptr<Generators::Config> MultiModalConfigFor(const char* provider, const ScopedModelDir& model_dir) {
+  auto config = ConfigFor(provider, model_dir.dir);
+  config->model.decoder.filename = "flat.onnx";
+  config->model.decoder.shared_initializers = {model_dir.Range("head", {6})};
+  config->model.embedding.filename = "rows.onnx";
+  config->model.embedding.shared_initializers = {model_dir.Range("table", {2, 3})};
+  return config;
+}
+
+TEST(SharedInitializerTests, MultiModalEmbeddingSessionViewsTheDecodersCopy) {
+  ScopedModelDir model_dir;
+  Generators::MultiModalLanguageModel model{MultiModalConfigFor(nullptr, model_dir), Generators::GetOrtEnv(),
+                                            /*vision=*/false, /*speech=*/false};
+  ASSERT_EQ(model.shared_initializer_entries_.size(), 2u);
+  EXPECT_EQ(model.shared_initializer_entries_[0], model.shared_initializer_entries_[1]);
+  const std::vector<float> expected{2, 3, 4, 5, 6, 7};
+  EXPECT_EQ(RunSession(*model.embedding_session_, {2, 3}), expected);
+  EXPECT_EQ(RunSession(*model.decoder_session_, {6}), expected);
+}
+
+// An embedding session with its own (CPU) session options holds the range in host memory, not the decoder's copy.
+TEST(SharedInitializerTests, MultiModalCpuEmbeddingSessionBesideAWebGpuDecoderGetsAHostCopy) {
+  if (!HasWebGpu()) {
+    GTEST_SKIP() << "WebGPU is not available.";
+  }
+  ScopedModelDir model_dir;
+  auto config = MultiModalConfigFor("WebGPU", model_dir);
+  config->model.embedding.session_options = Generators::Config::SessionOptions{};
+  Generators::MultiModalLanguageModel model{std::move(config), Generators::GetOrtEnv(), /*vision=*/false,
+                                            /*speech=*/false};
+  ASSERT_EQ(model.p_device_->GetType(), Generators::DeviceType::WEBGPU);
+  ASSERT_NE(model.embedding_device_, nullptr);
+  ASSERT_EQ(model.embedding_device_->GetType(), Generators::DeviceType::CPU);
+  ASSERT_EQ(model.shared_initializer_entries_.size(), 2u);
+  EXPECT_NE(model.shared_initializer_entries_[0], model.shared_initializer_entries_[1]);
+  const std::vector<float> expected{2, 3, 4, 5, 6, 7};
+  EXPECT_EQ(RunSession(*model.embedding_session_, {2, 3}), expected);
+  EXPECT_EQ(RunSession(*model.decoder_session_, {6}), expected);
 }
 
 TEST(SharedInitializerTests, EmbeddingAcceptsSharedInitializers) {

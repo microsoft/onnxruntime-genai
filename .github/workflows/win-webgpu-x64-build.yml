@@ -162,6 +162,7 @@ jobs:
             "FixedStatePoolTest.DeferredReplayFailurePoisonsPool",
             "VarlenDecoderIOTest.PacksThreePlanePositionsInScheduledRequestOrder",
             "SharedInitializerTests.WebGpuSessionsViewOneCopyOfAFileRangeWithTheirOwnShapes",
+            "SharedInitializerTests.MultiModalCpuEmbeddingSessionBesideAWebGpuDecoderGetsAHostCopy",
             "BackingOwners/WebGpuStateReplayTest.ReplaysEveryPrefixOnGpuWithoutCpuStaging/0",
             "BackingOwners/WebGpuStateReplayTest.ReplaysEveryPrefixOnGpuWithoutCpuStaging/1",
             "BackingOwners/WebGpuStateReplayTest.RejectsInvalidViewsAndPropagatesOrtFailures/0",
