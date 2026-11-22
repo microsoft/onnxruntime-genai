@@ -268,13 +268,26 @@ void StateCheckpointCache::Capture(std::span<const int32_t> tokens,
   });
 }
 
+std::pair<std::shared_ptr<StateCheckpointCache::Entry>, size_t> StateCheckpointCache::FindLongestCommonPrefix(
+    std::span<const int32_t> tokens, Compatibility compatibility, size_t min_tokens) {
+  metrics_.evictions += entries_.Prune();
+  ++metrics_.lookups;
+  metrics_.queried_tokens += tokens.size();
+  const auto [match, length] = entries_.FindLongestCommonPrefix(tokens, [compatibility](const auto& entry) {
+    return entry.checkpoint->compatibility == compatibility;
+  });
+  if (!match || length == 0 || length < min_tokens) return {nullptr, 0};
+  ++metrics_.matches;
+  return {match->checkpoint, length};
+}
+
 void StateCheckpointCache::Restore(const Entry& entry, const StateCheckpointDescription& description,
-                                   DeviceInterface* device) {
+                                   DeviceInterface* device, size_t matched_tokens) {
   description.Restore(entry, device);
   device->Synchronize();
   storage_->Touch(entry);
   ++metrics_.hits;
-  metrics_.matched_tokens += entry.tokens.size();
+  metrics_.matched_tokens += matched_tokens == 0 ? entry.tokens.size() : std::min(matched_tokens, entry.tokens.size());
 }
 
 }  // namespace Generators

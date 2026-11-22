@@ -64,6 +64,9 @@ struct State {
 
   // Null means that some live state cannot yet be checkpointed completely.
   virtual std::unique_ptr<StateCheckpointDescription> DescribeCheckpoint();
+  // True when a restored checkpoint can be rewound to any shorter length, i.e. all of its state is
+  // position-addressable (KV cache, positions) rather than a running summary (recurrent state).
+  virtual bool SupportsCheckpointRewind() const { return false; }
 
   // Lossless multi-token MTP crop: when the model carries a window of per-position recurrent
   // state (state_window > 1), the accepted prefix can be committed WITHOUT a replay

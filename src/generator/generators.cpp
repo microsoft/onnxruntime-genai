@@ -873,13 +873,20 @@ void Generator::AppendTokens(DeviceSpan<int32_t> input_ids) {
 }
 
 void Generator::ComputePrefillLogits(DeviceSpan<int32_t> next_tokens, cpu_span<const int32_t> tokens) {
+  // A partial match restores the whole cached entry, so tiny matches (e.g. only the chat template header)
+  // would cost a full KV copy to skip a few tokens of compute; a whole cache block is always worth reusing.
+  constexpr size_t kMinPrefixReuseTokens = 32;
   cached_prompt_tokens_ = 0;
   const auto& config = *model_->config_;
   const auto& batching = config.engine.dynamic_batching;
+  // Phi3 LongRoPE picks its rotary factors from the total length, so a cached prefix is consistent only
+  // while every run of this prompt stays below the switch; past it, the threshold replays from scratch.
+  const bool rope_switches = phi3_rope_threshold_ != 0 &&
+                             next_tokens.size() >= static_cast<size_t>(phi3_rope_threshold_);
   if (!IsPrefixCachingRequested(config) || !batching || batching->block_size == 0 ||
       next_tokens.size() <= batching->block_size ||
       search_->GetSequenceLength() != static_cast<int>(next_tokens.size()) ||
-      phi3_rope_threshold_ != 0 || rope_context_threshold_ != 0) {
+      rope_switches || rope_context_threshold_ != 0) {
     ComputeLogits(next_tokens);
     return;
   }
@@ -917,7 +924,19 @@ void Generator::ComputePrefillLogits(DeviceSpan<int32_t> next_tokens, cpu_span<c
   const StateCheckpointCache::Compatibility compatibility{state_->params_->search.max_length, chunk_size};
   {
     std::lock_guard lock{model_->generator_prefix_mutex_};
-    if (auto saved = cache->Find(tokens.first(checkpoint), compatibility)) {
+    if (state_->SupportsCheckpointRewind()) {
+      // Reuse the longest cached common prefix, not only whole entries: requests sharing a system prompt
+      // diverge inside the last captured block, so an exact-prefix lookup would never hit. At least one
+      // prompt token is always left to compute the logits.
+      auto [saved, common] = cache->FindLongestCommonPrefix(
+          tokens.first(valid_end - 1), compatibility, std::min(kMinPrefixReuseTokens, batching->block_size));
+      if (saved) {
+        cache->Restore(*saved, *description, model_->p_device_kvcache_, common);
+        if (common < saved->tokens.size())
+          state_->RewindTo(common);
+        cached_prompt_tokens_ = common;
+      }
+    } else if (auto saved = cache->Find(tokens.first(checkpoint), compatibility)) {
       cache->Restore(*saved, *description, model_->p_device_kvcache_);
       cached_prompt_tokens_ = saved->tokens.size();
     }

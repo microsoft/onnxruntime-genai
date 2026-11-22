@@ -264,5 +264,63 @@ TEST(GeneratorCheckpointTest, ReplaysLastNonPaddingRowWithoutAConfiguredChunkPol
   }
 }
 
+std::shared_ptr<Model> KvOnlyCheckpointModel(std::string_view type = "qwen2") {
+  auto config = CreateConfig(GetOrtEnv(), MODEL_PATH "hf-internal-testing/tiny-qwen2-kv");
+  ClearProviders(*config);
+  config->model.type = type;
+  config->search.max_length = 32;
+  config->search.chunk_size = 4;
+  auto& batching = config->engine.dynamic_batching.emplace();
+  batching.block_size = 4;
+  batching.max_snapshots = 1;
+  batching.snapshot_cache.ram_bytes = 64 * 1024;
+  return CreateModel(GetOrtEnv(), std::move(config));
+}
+
+std::vector<int32_t> Greedy(Model& model, cpu_span<const int32_t> prompt, size_t* cached = nullptr) {
+  auto params = CreateGeneratorParams(model);
+  auto generator = CreateGenerator(model, *params);
+  generator->AppendTokens(prompt);
+  if (cached) *cached = generator->CachedPromptTokens();
+  for (int i = 0; i < 4; ++i) generator->GenerateNextToken();
+  auto sequence = generator->GetSequence(0).CopyDeviceToCpu();
+  return {sequence.begin(), sequence.end()};
+}
+
+TEST(GeneratorCheckpointTest, ReusesLongestCommonPrefixWhenSuffixDivergesInsideCapturedBlock) {
+  auto model = KvOnlyCheckpointModel();
+  // A shared six-token "system prompt": the cold request captures eight tokens, two of them its own suffix.
+  const std::array<int32_t, 10> first{3, 5, 7, 9, 11, 13, 15, 17, 19, 21};
+  const std::array<int32_t, 10> second{3, 5, 7, 9, 11, 13, 23, 25, 27, 29};
+  model->config_->engine.dynamic_batching->prefix_caching = false;
+  const auto expected = Greedy(*model, second);
+  model->config_->engine.dynamic_batching->prefix_caching = true;
+  size_t cached = 0;
+  Greedy(*model, first, &cached);
+  EXPECT_EQ(cached, 0u);
+  EXPECT_EQ(Greedy(*model, second, &cached), expected);
+  EXPECT_EQ(cached, 6u);
+  // The divergent request replaced the snapshot; an exact repeat reuses all but the last prompt token.
+  EXPECT_EQ(Greedy(*model, second, &cached), expected);
+  EXPECT_EQ(cached, 8u);
+  // Matches shorter than a cache block are not worth restoring a snapshot for.
+  const std::array<int32_t, 9> short_match{3, 5, 7, 41, 43, 45, 47, 49, 51};
+  Greedy(*model, short_match, &cached);
+  EXPECT_EQ(cached, 0u);
+}
+
+TEST(GeneratorCheckpointTest, CachesPhi3PromptsBelowTheLongRopeSwitch) {
+  auto model = KvOnlyCheckpointModel("phi3");
+  const std::array<int32_t, 10> prompt{3, 5, 7, 9, 11, 13, 15, 17, 19, 21};
+  model->config_->engine.dynamic_batching->prefix_caching = false;
+  const auto expected = Greedy(*model, prompt);
+  model->config_->engine.dynamic_batching->prefix_caching = true;
+  size_t cached = 0;
+  Greedy(*model, prompt, &cached);
+  EXPECT_EQ(cached, 0u);
+  EXPECT_EQ(Greedy(*model, prompt, &cached), expected);
+  EXPECT_EQ(cached, 8u);
+}
+
 }  // namespace
 }  // namespace Generators::test

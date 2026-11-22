@@ -60,6 +60,7 @@ struct DecoderOnly_State : State {
 
   void SnapshotState(size_t position) override;
   std::unique_ptr<StateCheckpointDescription> DescribeCheckpoint() override;
+  bool SupportsCheckpointRewind() const override { return !recurrent_state_ && !ple_state_; }
 
   bool HasCroppableRecurrentState() const override;
   bool CropRequiresSnapshot() const override {

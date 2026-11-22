@@ -127,9 +127,14 @@ class StateCheckpointCache {
   StateCheckpointCache(std::shared_ptr<PrefixSnapshotCache> storage, size_t granularity,
                        std::string component = "native");
   std::shared_ptr<Entry> Find(std::span<const int32_t> tokens, Compatibility compatibility = {});
+  // Returns the entry sharing the longest common prefix with `tokens` (at least `min_tokens`) and that length.
+  std::pair<std::shared_ptr<Entry>, size_t> FindLongestCommonPrefix(std::span<const int32_t> tokens,
+                                                                    Compatibility compatibility, size_t min_tokens);
   void Capture(std::span<const int32_t> tokens, const StateCheckpointDescription& description,
                DeviceInterface* device, Compatibility compatibility = {});
-  void Restore(const Entry& entry, const StateCheckpointDescription& description, DeviceInterface* device);
+  // `matched_tokens` counts the restored tokens the caller keeps; zero means the whole entry.
+  void Restore(const Entry& entry, const StateCheckpointDescription& description, DeviceInterface* device,
+               size_t matched_tokens = 0);
   const PrefixCacheMetrics& Metrics() const { return metrics_; }
 
  private:
