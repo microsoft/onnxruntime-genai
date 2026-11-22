@@ -139,6 +139,7 @@ class StateCheckpointCache {
   };
   StateCheckpointCache(std::shared_ptr<PrefixSnapshotCache> storage, size_t granularity,
                        std::string component = "native");
+  size_t Granularity() const { return granularity_; }
   std::shared_ptr<Entry> Find(std::span<const int32_t> tokens, Compatibility compatibility = {});
   // Returns the entry sharing the longest common prefix with `tokens` (at least `min_tokens`) and that length.
   // Entries longer than `max_entry_tokens` are skipped, so their restored control state fits the destination.

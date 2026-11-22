@@ -879,8 +879,8 @@ void Generator::ComputePrefillLogits(DeviceSpan<int32_t> next_tokens, cpu_span<c
   cached_prompt_tokens_ = 0;
   const auto& config = *model_->config_;
   const auto& batching = config.engine.dynamic_batching;
-  if (!IsPrefixCachingRequested(config) || !batching || batching->block_size == 0 ||
-      next_tokens.size() <= batching->block_size ||
+  const size_t granularity = batching ? batching->prefix_cache_granularity.value_or(batching->block_size) : 0;
+  if (!IsPrefixCachingRequested(config) || granularity == 0 || next_tokens.size() <= granularity ||
       search_->GetSequenceLength() != static_cast<int>(next_tokens.size())) {
     ComputeLogits(next_tokens);
     return;
@@ -896,7 +896,7 @@ void Generator::ComputePrefillLogits(DeviceSpan<int32_t> next_tokens, cpu_span<c
     if (!model_->generator_prefix_cache_) {
       if (auto storage = CreateNativePrefixSnapshotCache(config))
         model_->generator_prefix_cache_ = std::make_shared<StateCheckpointCache>(
-            std::move(storage), batching->block_size, "generator");
+            std::move(storage), granularity, "generator");
     }
     cache = model_->generator_prefix_cache_.get();
   }
@@ -910,7 +910,7 @@ void Generator::ComputePrefillLogits(DeviceSpan<int32_t> next_tokens, cpu_span<c
   }
   size_t valid_end = tokens.size();
   while (valid_end != 0 && tokens[valid_end - 1] == config.model.pad_token_id) --valid_end;
-  const size_t checkpoint = valid_end == 0 ? 0 : (valid_end - 1) / batching->block_size * batching->block_size;
+  const size_t checkpoint = valid_end == 0 ? 0 : (valid_end - 1) / cache->Granularity() * cache->Granularity();
   if (checkpoint == 0) {
     ComputeLogits(next_tokens);
     return;
@@ -951,7 +951,7 @@ void Generator::ComputePrefillLogits(DeviceSpan<int32_t> next_tokens, cpu_span<c
       // diverge inside the last captured block, so an exact-prefix lookup would never hit. At least one
       // prompt token is always left to compute the logits.
       auto [saved, common] = cache->FindLongestCommonPrefix(
-          tokens.first(valid_end - 1), compatibility, std::min(kMinPrefixReuseTokens, batching->block_size),
+          tokens.first(valid_end - 1), compatibility, std::min(kMinPrefixReuseTokens, cache->Granularity()),
           capacity);
       if (saved) {
         cache->Restore(*saved, *description, model_->p_device_kvcache_, common);

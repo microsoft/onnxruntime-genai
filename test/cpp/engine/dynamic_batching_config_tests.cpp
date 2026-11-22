@@ -217,6 +217,17 @@ TEST(DynamicBatchingConfigTest, RejectsInvalidSnapshotBudgetsAndCount) {
   EXPECT_NO_THROW(LoadDynamicConfig(R"({"max_snapshots":0})"));
 }
 
+TEST(DynamicBatchingConfigTest, PrefixCacheGranularityIsOptionalAndPositive) {
+  EXPECT_FALSE(LoadDynamicConfig(R"({"block_size":256})").engine.dynamic_batching->prefix_cache_granularity);
+  const auto config = LoadDynamicConfig(R"({"block_size":256,"prefix_cache_granularity":64})");
+  EXPECT_EQ(config.engine.dynamic_batching->block_size, 256u);
+  EXPECT_EQ(config.engine.dynamic_batching->prefix_cache_granularity, 64u);
+  for (const auto* value : {"0", "-1", "1.5", "true"}) {
+    EXPECT_THROW(LoadDynamicConfig(std::string{R"({"prefix_cache_granularity":)"} + value + "}"),
+                 std::runtime_error);
+  }
+}
+
 TEST(DynamicBatchingConfigTest, RuntimeProfileReplacesSnapshotPolicyAndCanDisableCount) {
   auto config = LoadDynamicConfig(R"({
     "prefix_caching":true,

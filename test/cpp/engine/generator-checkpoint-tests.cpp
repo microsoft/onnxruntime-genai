@@ -328,6 +328,26 @@ std::vector<int32_t> Greedy(Model& model, cpu_span<const int32_t> prompt, size_t
   return {sequence.begin(), sequence.end()};
 }
 
+TEST(GeneratorCheckpointTest, CapturesAtPrefixCacheGranularityInsteadOfBlockSize) {
+  const std::array<int32_t, 7> prompt{3, 5, 7, 9, 11, 13, 15};
+  for (std::optional<size_t> granularity : {std::optional<size_t>{}, std::optional<size_t>{2}}) {
+    SCOPED_TRACE(granularity.value_or(0));
+    auto model = KvOnlyCheckpointModel();
+    auto& batching = *model->config_->engine.dynamic_batching;
+    batching.prefix_cache_granularity = granularity;
+    batching.prefix_caching = false;
+    const auto expected = Greedy(*model, prompt);
+    batching.prefix_caching = true;
+    size_t cached = 0;
+    EXPECT_EQ(Greedy(*model, prompt, &cached), expected);
+    EXPECT_EQ(cached, 0u);
+    EXPECT_EQ(Greedy(*model, prompt, &cached), expected);
+    // The block size (4) stays the default boundary; a granularity of 2 captures the last even boundary.
+    EXPECT_EQ(cached, granularity ? 6u : 4u);
+    EXPECT_EQ(batching.block_size, 4u);
+  }
+}
+
 TEST(GeneratorCheckpointTest, ReusesLongestCommonPrefixWhenSuffixDivergesInsideCapturedBlock) {
   auto model = KvOnlyCheckpointModel();
   // A shared six-token "system prompt": the cold request captures eight tokens, two of them its own suffix.
