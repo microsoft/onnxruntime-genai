@@ -389,5 +389,40 @@ TEST(GeneratorCheckpointTest, SharesKvPrefixesAcrossCapacitiesAndChunkPolicies) 
   EXPECT_EQ(cached, 0u);
 }
 
+// Keys and values are scaled when the selected context exceeds 4096 tokens, as LongRoPE switches rotary factors.
+std::shared_ptr<Model> LongRopeModel(bool explicit_context = false) {
+  auto config = CreateConfig(GetOrtEnv(), MODEL_PATH "hf-internal-testing/tiny-phi3-longrope");
+  ClearProviders(*config);
+  if (explicit_context) config->model.decoder.filename = "decoder_explicit.onnx";
+  config->search.max_length = 6200;
+  return CreateModel(GetOrtEnv(), std::move(config));
+}
+
+std::vector<int32_t> LongRopePrompt(size_t length, int32_t seed = 37) {
+  std::vector<int32_t> prompt(length);
+  for (size_t i = 0; i < length; ++i) prompt[i] = static_cast<int32_t>(i * seed % 900 + 3);
+  return prompt;
+}
+
+std::vector<float> PromptLogits(Model& model, cpu_span<const int32_t> prompt, std::optional<size_t> chunk_size) {
+  auto params = CreateGeneratorParams(model);
+  params->search.chunk_size = chunk_size;
+  auto generator = CreateGenerator(model, *params);
+  generator->AppendTokens(prompt);
+  auto logits = generator->GetLogits().CopyDeviceToCpu();
+  return {logits.begin(), logits.end()};
+}
+
+TEST(GeneratorCheckpointTest, ChunkedPrefillKeepsTheLongRopeRegimeOfThePrompt) {
+  auto model = LongRopeModel();
+  for (size_t length : {4096u, 4097u, 4200u}) {
+    SCOPED_TRACE(length);
+    const auto prompt = LongRopePrompt(length);
+    const auto expected = PromptLogits(*model, prompt, std::nullopt);
+    for (size_t chunk : {512u, 4096u})
+      EXPECT_EQ(PromptLogits(*model, prompt, chunk), expected) << chunk;
+  }
+}
+
 }  // namespace
 }  // namespace Generators::test

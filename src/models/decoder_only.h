@@ -42,6 +42,9 @@ struct DecoderOnly_Model : Model {
   std::once_flag cpu_engram_init_;
   std::string rope_context_input_;
   int original_context_length_{};
+  // Total length from which LongRoPE exports use their long rotary factors (0: one regime). Exports without
+  // the explicit rope context input select the regime from each run's attention-mask length.
+  int rope_switch_length_{};
 };
 
 struct DecoderOnly_State : State {

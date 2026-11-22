@@ -30,6 +30,11 @@ DecoderOnly_Model::DecoderOnly_Model(std::unique_ptr<Config> config, OrtEnv& ort
         !session_info_.GetInputShape(rope_context_input_).empty()) {
       throw std::runtime_error("LongRoPE context input must be an int64 scalar");
     }
+    rope_switch_length_ = original_context_length_ + 1;
+  } else if (config_->model.type == "phi3" || config_->model.type == "phimoe") {
+    rope_switch_length_ = 4097;
+  } else if (config_->model.type == "phi3small") {
+    rope_switch_length_ = 8193;
   }
 
   if (!config_->model.engram.filename.empty()) {
@@ -294,12 +299,20 @@ DeviceSpan<float> DecoderOnly_State::RunWithChunking(int total_length, DeviceSpa
   size_t num_tokens = next_tokens.size();
   size_t processed_tokens = 0;
   int length = total_length - static_cast<int>(num_tokens);
+  // An export without the explicit rope context picks its rotary factors from each run's total length, so
+  // a prompt in the long regime must not write KV from a run below the switch.
+  size_t first_chunk_size = chunk_size;
+  const int rope_switch = model_.rope_context_input_.empty() ? model_.rope_switch_length_ : 0;
+  if (rope_switch != 0 && total_length >= rope_switch &&
+      static_cast<size_t>(length) + chunk_size < static_cast<size_t>(rope_switch))
+    first_chunk_size = static_cast<size_t>(rope_switch - length);
 
   if (model_.config_->model.decoder.run_options.has_value()) {
     State::SetRunOptions(model_.config_->model.decoder.run_options.value());
   }
   while (processed_tokens < num_tokens) {
-    size_t current_chunk_size = std::min(chunk_size, num_tokens - processed_tokens);
+    size_t current_chunk_size = std::min(processed_tokens == 0 ? first_chunk_size : chunk_size,
+                                         num_tokens - processed_tokens);
 
     // Create subspans for current chunk
     auto chunk_tokens = next_tokens.subspan(processed_tokens, current_chunk_size);
