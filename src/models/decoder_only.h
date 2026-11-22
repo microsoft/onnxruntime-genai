@@ -78,6 +78,9 @@ struct DecoderOnly_State : State {
   // e.g. the MTP self-speculative head). No-op if the model has no hidden_states input.
   void SetHiddenStates(OrtValue* hidden_states) override;
   OrtValue* GetRotaryPositionIds() override { return position_inputs_->GetRotaryPositionIds(); }
+  // Rope context for runs of an explicit-contract LongRoPE prompt that end before it does, so each run uses
+  // the regime of the whole prompt; 0 uses each run's own total length.
+  void SetPrefillRopeContext(int length) { prefill_rope_context_ = length; }
   void SetRotaryPositionIds(OrtValue* positions) override { position_inputs_->SetRotaryPositionIds(positions); }
 
  private:
@@ -105,6 +108,7 @@ struct DecoderOnly_State : State {
   std::unique_ptr<Embeddings> engram_embeddings_;
   ExtraInputs extra_inputs_{*this};
   bool checkpoint_extra_inputs_{};
+  int prefill_rope_context_{};
 };
 
 }  // namespace Generators

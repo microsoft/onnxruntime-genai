@@ -879,14 +879,9 @@ void Generator::ComputePrefillLogits(DeviceSpan<int32_t> next_tokens, cpu_span<c
   cached_prompt_tokens_ = 0;
   const auto& config = *model_->config_;
   const auto& batching = config.engine.dynamic_batching;
-  // Phi3 LongRoPE picks its rotary factors from the total length, so a cached prefix is consistent only
-  // while every run of this prompt stays below the switch; past it, the threshold replays from scratch.
-  const bool rope_switches = phi3_rope_threshold_ != 0 &&
-                             next_tokens.size() >= static_cast<size_t>(phi3_rope_threshold_);
   if (!IsPrefixCachingRequested(config) || !batching || batching->block_size == 0 ||
       next_tokens.size() <= batching->block_size ||
-      search_->GetSequenceLength() != static_cast<int>(next_tokens.size()) ||
-      rope_switches || rope_context_threshold_ != 0) {
+      search_->GetSequenceLength() != static_cast<int>(next_tokens.size())) {
     ComputeLogits(next_tokens);
     return;
   }
@@ -921,9 +916,33 @@ void Generator::ComputePrefillLogits(DeviceSpan<int32_t> next_tokens, cpu_span<c
     return;
   }
   const size_t chunk_size = state_->params_->search.chunk_size.value_or(0);
+  // LongRoPE KV written with short and long rotary factors cannot substitute for each other. A prompt's
+  // regime follows its full length; every run below makes it so (see min_run_end and the rope context).
+  auto* decoder_state = dynamic_cast<DecoderOnly_State*>(state_.get());
+  const auto* decoder_model = dynamic_cast<const DecoderOnly_Model*>(model_.get());
+  const size_t rope_switch = decoder_model ? static_cast<size_t>(decoder_model->rope_switch_length_) : 0;
+  const bool long_rope = rope_switch != 0 && next_tokens.size() >= rope_switch;
+  const bool explicit_rope = decoder_model && !decoder_model->rope_context_input_.empty();
+  if (explicit_rope && !decoder_state) {
+    ComputeLogits(next_tokens);
+    return;
+  }
+  // Older exports select the regime from each run's total length, so in the long regime no run may end
+  // below the switch; explicit exports instead receive the prompt length as every run's rope context.
+  const size_t min_run_end = long_rope && !explicit_rope ? rope_switch : 0;
+  struct RopeContextScope {
+    DecoderOnly_State* state;
+    ~RopeContextScope() {
+      if (state) state->SetPrefillRopeContext(0);
+    }
+  } rope_context_scope{explicit_rope ? decoder_state : nullptr};
+  if (explicit_rope) decoder_state->SetPrefillRopeContext(static_cast<int>(next_tokens.size()));
   // A rewindable KV state is re-segmented at the divergence point on every partial hit, so chunking changes
   // only rounding, not the cached values; recurrent state integrates each forward, so its policies stay apart.
-  const StateCheckpointCache::Compatibility compatibility{state_->SupportsCheckpointRewind() ? 0 : chunk_size};
+  using RopeRegime = StateCheckpointCache::RopeRegime;
+  const StateCheckpointCache::Compatibility compatibility{
+      state_->SupportsCheckpointRewind() ? 0 : chunk_size,
+      rope_switch == 0 ? RopeRegime::kNone : (long_rope ? RopeRegime::kLong : RopeRegime::kShort)};
   const auto capacity = static_cast<size_t>(state_->params_->search.max_length);
   {
     std::lock_guard lock{model_->generator_prefix_mutex_};
@@ -948,20 +967,36 @@ void Generator::ComputePrefillLogits(DeviceSpan<int32_t> next_tokens, cpu_span<c
   size_t position = cached_prompt_tokens_;
   auto run_until = [&](size_t end) {
     while (position < end) {
-      const size_t count = chunk_size == 0 ? end - position : std::min(chunk_size, end - position);
+      size_t count = chunk_size == 0 ? end - position : std::min(chunk_size, end - position);
+      if (position + count < min_run_end) count = std::min(end, min_run_end) - position;
       auto chunk = next_tokens.subspan(position, count);
       position += count;
       state_->RunPrefill(static_cast<int>(position), chunk);
     }
   };
   if (position < checkpoint) {
-    run_until(checkpoint);
-    std::lock_guard lock{model_->generator_prefix_mutex_};
-    cache->Capture(tokens.first(checkpoint), *description, model_->p_device_kvcache_,
-                   compatibility);
+    bool capture = true;
+    if (checkpoint >= min_run_end) {
+      run_until(checkpoint);
+    } else if (state_->SupportsCheckpointRewind()) {
+      // The block boundary precedes the switch: compute through the switch, then drop the rows past the
+      // boundary; the final run recomputes them.
+      run_until(min_run_end);
+      state_->RewindTo(checkpoint);
+      position = checkpoint;
+    } else {
+      capture = false;
+    }
+    if (capture) {
+      std::lock_guard lock{model_->generator_prefix_mutex_};
+      cache->Capture(tokens.first(checkpoint), *description, model_->p_device_kvcache_, compatibility);
+    }
   }
-  if (chunk_size != 0 && next_tokens.size() - position > chunk_size)
-    run_until(position + (next_tokens.size() - position - 1) / chunk_size * chunk_size);
+  if (chunk_size != 0 && next_tokens.size() - position > chunk_size) {
+    const size_t end = std::max(position + (next_tokens.size() - position - 1) / chunk_size * chunk_size,
+                                min_run_end);
+    if (end < next_tokens.size()) run_until(end);
+  }
   ComputeLogits(next_tokens.subspan(position, next_tokens.size() - position));
 }
 

@@ -424,5 +424,51 @@ TEST(GeneratorCheckpointTest, ChunkedPrefillKeepsTheLongRopeRegimeOfThePrompt) {
   }
 }
 
+void EnableLongRopeCache(Model& model) {
+  auto& batching = model.config_->engine.dynamic_batching.emplace();
+  batching.block_size = 256;
+  batching.max_snapshots = 4;
+  batching.snapshot_cache.ram_bytes = 16 * 1024 * 1024;
+}
+
+std::vector<int32_t> Concat(std::span<const int32_t> head, std::span<const int32_t> tail) {
+  std::vector<int32_t> result{head.begin(), head.end()};
+  result.insert(result.end(), tail.begin(), tail.end());
+  return result;
+}
+
+TEST(GeneratorCheckpointTest, CachesLongRopePromptsWithinTheirRegime) {
+  for (bool explicit_context : {false, true}) {
+    for (std::optional<size_t> chunk : {std::optional<size_t>{}, std::optional<size_t>{512}}) {
+      SCOPED_TRACE(::testing::Message() << "explicit " << explicit_context << " chunk " << chunk.value_or(0));
+      auto model = LongRopeModel(explicit_context);
+      EnableLongRopeCache(*model);
+      const auto system = LongRopePrompt(4000);
+      // Long prompts sharing the system prompt; the first one's block boundary (4096) precedes the switch.
+      const auto first = Concat(system, LongRopePrompt(300, 41));
+      const auto second = Concat(system, LongRopePrompt(2000, 43));
+      // A short prompt sharing 3000 tokens with the cached long entries.
+      const auto short_prompt = Concat(std::span{system}.first(3000), LongRopePrompt(100, 47));
+      auto& batching = *model->config_->engine.dynamic_batching;
+      batching.prefix_caching = false;
+      const auto expected_second = Greedy(*model, second, nullptr, 0, chunk);
+      const auto expected_short = Greedy(*model, short_prompt, nullptr, 0, chunk);
+      batching.prefix_caching = true;
+      size_t cached = 0;
+      Greedy(*model, first, &cached, 0, chunk);
+      EXPECT_EQ(cached, 0u);
+      EXPECT_EQ(Greedy(*model, second, &cached, 0, chunk), expected_second);
+      // The tails share their first token.
+      EXPECT_EQ(cached, 4001u);
+      EXPECT_EQ(Greedy(*model, short_prompt, &cached, 0, chunk), expected_short);
+      EXPECT_EQ(cached, 0u);
+      EXPECT_EQ(Greedy(*model, short_prompt, &cached, 0, chunk), expected_short);
+      EXPECT_EQ(cached, 3072u);
+      EXPECT_EQ(Greedy(*model, second, &cached, 0, chunk), expected_second);
+      EXPECT_EQ(cached, 5888u);
+    }
+  }
+}
+
 }  // namespace
 }  // namespace Generators::test

@@ -123,9 +123,13 @@ class StateCheckpointCache {
  public:
   // Prefill policies whose snapshots cannot substitute for each other. The live sequence capacity
   // (max_length) is not part of it: restores copy KV rows at the destination's stride.
+  enum class RopeRegime { kNone, kShort, kLong };  // LongRoPE rotary factors that produced the KV.
   struct Compatibility {
     size_t chunk_size{};
-    bool operator==(const Compatibility& other) const { return chunk_size == other.chunk_size; }
+    RopeRegime rope_regime{RopeRegime::kNone};
+    bool operator==(const Compatibility& other) const {
+      return chunk_size == other.chunk_size && rope_regime == other.rope_regime;
+    }
   };
   struct Entry : StateCheckpointDescription::Snapshot {
     std::vector<int32_t> tokens;

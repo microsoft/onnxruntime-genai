@@ -204,7 +204,7 @@ void DecoderOnly_State::SetExtraInputs(const std::vector<ExtraInput>& extra_inpu
 
 std::unique_ptr<StateCheckpointDescription> DecoderOnly_State::DescribeCheckpoint() {
   if (params_->BatchBeamSize() != 1 || hidden_states_ || engram_state_ || indexer_cache_ ||
-      checkpoint_extra_inputs_ || !adapter_names_.empty() || !model_.rope_context_input_.empty())
+      checkpoint_extra_inputs_ || !adapter_names_.empty())
     return nullptr;
   auto description = std::make_unique<StateCheckpointDescription>(&model_);
   if ((kv_cache_ && !kv_cache_->BindCheckpoint(*description)) ||
@@ -241,7 +241,7 @@ DeviceSpan<float> DecoderOnly_State::RunImpl(int total_length, DeviceSpan<int32_
   const auto& chunk_size_opt = params_->search.chunk_size;
 
   if (rope_context_length_)
-    *rope_context_length_->GetTensorMutableData<int64_t>() = total_length;
+    *rope_context_length_->GetTensorMutableData<int64_t>() = std::max(total_length, prefill_rope_context_);
   const bool replaying_rope_cache = rope_context_length_ && num_tokens == static_cast<size_t>(total_length);
   if ((first_run_ || replaying_rope_cache) && chunk_size_opt.has_value() &&
       chunk_size_opt.value() > 0 && num_tokens > chunk_size_opt.value()) {
