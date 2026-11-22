@@ -5,6 +5,7 @@
 #include <any>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -93,7 +94,10 @@ class StateCheckpointDescription {
 
   bool Capture(const std::shared_ptr<Snapshot>& snapshot, PrefixSnapshotCache& storage,
                DeviceInterface* device, size_t length, std::string_view component) const;
-  void Restore(const Snapshot& snapshot, DeviceInterface* device) const;
+  // Plain sequence buffers (KV caches) may have a different sequence capacity than at capture; their rows
+  // are copied at the destination's stride. A nonzero `length` copies only the sequence rows before that
+  // position, for a caller that rewinds the state to `length` right after the restore.
+  void Restore(const Snapshot& snapshot, DeviceInterface* device, size_t length = 0) const;
 
  private:
   struct Binding {
@@ -117,7 +121,12 @@ class StateCheckpointDescription {
 
 class StateCheckpointCache {
  public:
-  using Compatibility = std::pair<size_t, size_t>;
+  // Prefill policies whose snapshots cannot substitute for each other. The live sequence capacity
+  // (max_length) is not part of it: restores copy KV rows at the destination's stride.
+  struct Compatibility {
+    size_t chunk_size{};
+    bool operator==(const Compatibility& other) const { return chunk_size == other.chunk_size; }
+  };
   struct Entry : StateCheckpointDescription::Snapshot {
     std::vector<int32_t> tokens;
     Compatibility compatibility{};
@@ -128,11 +137,14 @@ class StateCheckpointCache {
                        std::string component = "native");
   std::shared_ptr<Entry> Find(std::span<const int32_t> tokens, Compatibility compatibility = {});
   // Returns the entry sharing the longest common prefix with `tokens` (at least `min_tokens`) and that length.
-  std::pair<std::shared_ptr<Entry>, size_t> FindLongestCommonPrefix(std::span<const int32_t> tokens,
-                                                                    Compatibility compatibility, size_t min_tokens);
+  // Entries longer than `max_entry_tokens` are skipped, so their restored control state fits the destination.
+  std::pair<std::shared_ptr<Entry>, size_t> FindLongestCommonPrefix(
+      std::span<const int32_t> tokens, Compatibility compatibility, size_t min_tokens,
+      size_t max_entry_tokens = std::numeric_limits<size_t>::max());
   void Capture(std::span<const int32_t> tokens, const StateCheckpointDescription& description,
                DeviceInterface* device, Compatibility compatibility = {});
-  // `matched_tokens` counts the restored tokens the caller keeps; zero means the whole entry.
+  // `matched_tokens` counts the restored tokens the caller keeps (it must rewind to them); zero means the
+  // whole entry. Only the kept KV rows are copied.
   void Restore(const Entry& entry, const StateCheckpointDescription& description, DeviceInterface* device,
                size_t matched_tokens = 0);
   const PrefixCacheMetrics& Metrics() const { return metrics_; }

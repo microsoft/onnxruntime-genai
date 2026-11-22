@@ -921,7 +921,10 @@ void Generator::ComputePrefillLogits(DeviceSpan<int32_t> next_tokens, cpu_span<c
     return;
   }
   const size_t chunk_size = state_->params_->search.chunk_size.value_or(0);
-  const StateCheckpointCache::Compatibility compatibility{state_->params_->search.max_length, chunk_size};
+  // A rewindable KV state is re-segmented at the divergence point on every partial hit, so chunking changes
+  // only rounding, not the cached values; recurrent state integrates each forward, so its policies stay apart.
+  const StateCheckpointCache::Compatibility compatibility{state_->SupportsCheckpointRewind() ? 0 : chunk_size};
+  const auto capacity = static_cast<size_t>(state_->params_->search.max_length);
   {
     std::lock_guard lock{model_->generator_prefix_mutex_};
     if (state_->SupportsCheckpointRewind()) {
@@ -929,7 +932,8 @@ void Generator::ComputePrefillLogits(DeviceSpan<int32_t> next_tokens, cpu_span<c
       // diverge inside the last captured block, so an exact-prefix lookup would never hit. At least one
       // prompt token is always left to compute the logits.
       auto [saved, common] = cache->FindLongestCommonPrefix(
-          tokens.first(valid_end - 1), compatibility, std::min(kMinPrefixReuseTokens, batching->block_size));
+          tokens.first(valid_end - 1), compatibility, std::min(kMinPrefixReuseTokens, batching->block_size),
+          capacity);
       if (saved) {
         cache->Restore(*saved, *description, model_->p_device_kvcache_, common);
         if (common < saved->tokens.size())

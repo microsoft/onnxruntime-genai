@@ -3,6 +3,8 @@
 
 #include <gtest/gtest.h>
 
+#include <optional>
+
 #include "generator/generators.h"
 #include "models/model.h"
 #include "models/state-checkpoint.h"
@@ -62,13 +64,41 @@ TEST(GeneratorCheckpointTest, RestoresAnotherStateWithoutAllocatingAnotherLiveCa
   EXPECT_EQ(RunSuffix(*restored->state_, suffix, 7), expected);
 }
 
-TEST(GeneratorCheckpointTest, RejectsIncompatibleCapacityBeforeChangingLiveCache) {
+TEST(GeneratorCheckpointTest, RestoresIntoADifferentSequenceCapacity) {
+  auto model = CheckpointModel();
+  auto params = CreateGeneratorParams(*model);
+  const std::array<int32_t, 5> prompt{3, 5, 7, 9, 11};
+  const std::array<int32_t, 2> suffix{13, 15};
+  PrefixSnapshotCache storage{{0, 4096, 0}, 1};
+  auto snapshot = std::make_shared<StateCheckpointDescription::Snapshot>();
+  std::vector<float> expected;
+  {
+    auto source = CreateGenerator(*model, *params);
+    source->AppendTokens(prompt);
+    auto description = source->state_->DescribeCheckpoint();
+    ASSERT_NE(description, nullptr);
+    ASSERT_TRUE(description->Capture(snapshot, storage, model->p_device_, prompt.size(), "generator"));
+    expected = RunSuffix(*source->state_, suffix, 7);
+  }
+  for (int capacity : {16, 24}) {
+    SCOPED_TRACE(capacity);
+    auto other_params = CreateGeneratorParams(*model);
+    other_params->search.max_length = capacity;
+    auto restored = CreateGenerator(*model, *other_params);
+    auto description = restored->state_->DescribeCheckpoint();
+    ASSERT_NE(description, nullptr);
+    description->Restore(*snapshot, model->p_device_);
+    EXPECT_EQ(RunSuffix(*restored->state_, suffix, 7), expected);
+  }
+}
+
+TEST(GeneratorCheckpointTest, RejectsInsufficientCapacityBeforeChangingLiveCache) {
   auto model = CheckpointModel();
   auto params = CreateGeneratorParams(*model);
   auto source = CreateGenerator(*model, *params);
-  const std::array<int32_t, 3> prompt{3, 5, 7};
+  const std::array<int32_t, 20> prompt{3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31, 33, 35, 37, 39, 41};
   source->AppendTokens(prompt);
-  PrefixSnapshotCache storage{{0, 4096, 0}, 1};
+  PrefixSnapshotCache storage{{0, 16 * 1024, 0}, 1};
   auto snapshot = std::make_shared<StateCheckpointDescription::Snapshot>();
   auto description = source->state_->DescribeCheckpoint();
   ASSERT_NE(description, nullptr);
@@ -145,20 +175,28 @@ TEST(GeneratorCheckpointTest, ReusesPromptAcrossGeneratorsWithoutChangingGreedyT
   EXPECT_EQ((std::vector<int32_t>{sequence.begin(), sequence.end()}), expected);
 }
 
-TEST(GeneratorCheckpointTest, SeparatesLiveCapacitiesWhileSharingOneSnapshotBudget) {
+TEST(GeneratorCheckpointTest, SharesSnapshotsAcrossLiveCapacities) {
   auto model = CheckpointModel();
   auto& batching = model->config_->engine.dynamic_batching.emplace();
   batching.block_size = 4;
   batching.max_snapshots = 1;
   batching.snapshot_cache.ram_bytes = 16 * 1024;
   const std::array<int32_t, 9> prompt{3, 5, 7, 9, 11, 13, 15, 17, 19};
-  for (const auto& [capacity, cached] : {std::pair{32, 0u}, {16, 0u}, {16, 8u}, {32, 0u}}) {
+  for (const auto& [capacity, cached] : {std::pair{32, 0u}, {16, 8u}, {24, 8u}, {32, 8u}}) {
     SCOPED_TRACE(capacity);
     auto params = CreateGeneratorParams(*model);
     params->search.max_length = capacity;
+    batching.prefix_caching = true;
     auto generator = CreateGenerator(*model, *params);
     generator->AppendTokens(prompt);
     EXPECT_EQ(generator->CachedPromptTokens(), cached);
+    auto actual = generator->GetLogits().CopyDeviceToCpu();
+    std::vector<float> logits{actual.begin(), actual.end()};
+    batching.prefix_caching = false;
+    auto reference = CreateGenerator(*model, *params);
+    reference->AppendTokens(prompt);
+    auto expected = reference->GetLogits().CopyDeviceToCpu();
+    EXPECT_EQ(logits, (std::vector<float>{expected.begin(), expected.end()}));
   }
 }
 
@@ -277,8 +315,11 @@ std::shared_ptr<Model> KvOnlyCheckpointModel(std::string_view type = "qwen2") {
   return CreateModel(GetOrtEnv(), std::move(config));
 }
 
-std::vector<int32_t> Greedy(Model& model, cpu_span<const int32_t> prompt, size_t* cached = nullptr) {
+std::vector<int32_t> Greedy(Model& model, cpu_span<const int32_t> prompt, size_t* cached = nullptr,
+                            int max_length = 0, std::optional<size_t> chunk_size = {}) {
   auto params = CreateGeneratorParams(model);
+  if (max_length != 0) params->search.max_length = max_length;
+  if (chunk_size) params->search.chunk_size = *chunk_size;
   auto generator = CreateGenerator(model, *params);
   generator->AppendTokens(prompt);
   if (cached) *cached = generator->CachedPromptTokens();
@@ -320,6 +361,32 @@ TEST(GeneratorCheckpointTest, CachesPhi3PromptsBelowTheLongRopeSwitch) {
   EXPECT_EQ(cached, 0u);
   EXPECT_EQ(Greedy(*model, prompt, &cached), expected);
   EXPECT_EQ(cached, 8u);
+}
+
+TEST(GeneratorCheckpointTest, SharesKvPrefixesAcrossCapacitiesAndChunkPolicies) {
+  auto model = KvOnlyCheckpointModel();
+  const std::array<int32_t, 10> first{3, 5, 7, 9, 11, 13, 15, 17, 19, 21};
+  const std::array<int32_t, 10> second{3, 5, 7, 9, 11, 13, 23, 25, 27, 29};
+  auto& batching = *model->config_->engine.dynamic_batching;
+  for (const auto& [capacity, chunk] : {std::pair{size_t{16}, size_t{4}}, {size_t{24}, size_t{0}},
+                                        {size_t{32}, size_t{3}}}) {
+    SCOPED_TRACE(capacity);
+    batching.prefix_caching = false;
+    const auto expected = Greedy(*model, second, nullptr, static_cast<int>(capacity), chunk);
+    batching.prefix_caching = true;
+    size_t cached = 0;
+    // Captured at another capacity and chunk policy; the partial hit restores only the six shared rows.
+    Greedy(*model, first, &cached, capacity == 32 ? 16 : 32, 4);
+    EXPECT_EQ(Greedy(*model, second, &cached, static_cast<int>(capacity), chunk), expected);
+    EXPECT_EQ(cached, 6u);
+  }
+  // An entry longer than the destination capacity is skipped rather than failing the restore.
+  const std::array<int32_t, 14> long_prompt{3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29};
+  size_t cached = 0;
+  Greedy(*model, long_prompt, &cached, 32);
+  const std::array<int32_t, 6> shorter{3, 5, 7, 9, 11, 31};
+  Greedy(*model, shorter, &cached, 10);
+  EXPECT_EQ(cached, 0u);
 }
 
 }  // namespace
