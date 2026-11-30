@@ -61,26 +61,35 @@ void WindowedPositionInputs::Add() {
 }
 
 void WindowedPositionInputs::Update(DeviceSpan<int32_t> next_tokens, int total_length, int new_length) {
+  (void)total_length;
+  (void)new_length;
   if (!has_posid_input_ && !has_mask_input_) {
     return;
   }
 
-  if (window_index_ == 0) {
+  const bool left_aligned = model_.config_->model.decoder.sliding_window->alignment == "left";
+  const auto tokens_cpu = next_tokens.CpuSpan();
+
+  if (next_tokens.size() > 1 && window_index_ == 0) {
     num_windows_ = (next_tokens.size() + window_size_ - 1) / window_size_;
+    const int32_t base_kv_len = committed_kv_len_;
+    const int32_t unpadded_len =
+        CountWindowUnpaddedTokens(tokens_cpu, model_.config_->model.pad_token_id, left_aligned);
+    AppendWindowSequenceToKvMapping(seq_to_kv_len_, base_kv_len, next_tokens.size(), unpadded_len, left_aligned);
+    committed_kv_len_ = base_kv_len + unpadded_len;
+
+    position_ids_shape_ = {1, static_cast<int64_t>(window_size_)};
     if (has_posid_input_) {
       position_ids_ = OrtValue::CreateTensor(model_.allocator_cpu_, position_ids_shape_, position_ids_type_);
 
-      // next_tokens will always be padded so that it's size is a multiple of window_size_
-      // next_tokens -> [0, a, b, c, d, e]
-      // window_size = 3, num_windows = 2, pad_token = 0
-      // window_index = 0, position_ids_ -> [0, 0, 1]
       auto fill_first_window = [&](auto* position_ids_data) {
         using T = std::remove_pointer_t<decltype(position_ids_data)>;
-        for (int i = 0, j = 0; i < position_ids_shape_[1]; i++) {
-          if (next_tokens.Span()[i] == model_.config_->model.pad_token_id) {
+        int32_t next_pos = base_kv_len;
+        for (size_t i = 0; i < window_size_; i++) {
+          if (tokens_cpu[i] == model_.config_->model.pad_token_id) {
             position_ids_data[i] = T{0};
           } else {
-            position_ids_data[i] = static_cast<T>(j++);
+            position_ids_data[i] = static_cast<T>(next_pos++);
           }
         }
       };
@@ -91,23 +100,35 @@ void WindowedPositionInputs::Update(DeviceSpan<int32_t> next_tokens, int total_l
     }
 
     if (has_mask_input_) {
-      attention_mask_ = OrtValue::CreateTensor(model_.allocator_cpu_, attention_mask_shape_, attention_mask_type_);
+      if (!attention_mask_) {
+        attention_mask_ = OrtValue::CreateTensor(model_.allocator_cpu_, attention_mask_shape_, attention_mask_type_);
+      }
 
-      // next_tokens will always be padded so that it's size is a multiple of window_size_
-      // next_tokens -> [0, a, b, c, d, e]
-      // window_size = 3, num_windows = 2, pad_token = 0
-      // window_index = 0, attention_mask_ -> ([0] * context_length - window_size_) + [0, 1, 1]
       auto fill_first_mask = [&](auto* attention_mask_data) {
         using T = std::remove_pointer_t<decltype(attention_mask_data)>;
-        std::fill_n(attention_mask_data, attention_mask_shape_[1] - window_size_, T{0});
-        for (size_t i = 0; i < window_size_; i++) {
-          attention_mask_data[attention_mask_shape_[1] - window_size_ + i] = next_tokens.CpuSpan()[i] == model_.config_->model.pad_token_id ? T{0} : T{1};
-        }
-        for (size_t i = 0; i < window_size_; i++) {
-          if (attention_mask_data[attention_mask_shape_[1] - window_size_ + i] == T{1}) {
-            attention_mask_backward_offset_ = attention_mask_shape_[1] - window_size_ + i - 1;
-            break;
+        const size_t mask_len = static_cast<size_t>(attention_mask_shape_[1]);
+        const size_t first_chunk_valid = static_cast<size_t>(
+            CountWindowUnpaddedTokens(tokens_cpu.subspan(0, window_size_),
+                                      model_.config_->model.pad_token_id,
+                                      left_aligned));
+        const size_t active_tokens = static_cast<size_t>(base_kv_len) + first_chunk_valid;
+        if (base_kv_len == 0 && !left_aligned) {
+          std::fill_n(attention_mask_data, mask_len - window_size_, T{0});
+          for (size_t i = 0; i < window_size_; i++) {
+            attention_mask_data[mask_len - window_size_ + i] =
+                tokens_cpu[i] == model_.config_->model.pad_token_id ? T{0} : T{1};
           }
+          for (size_t i = 0; i < window_size_; i++) {
+            if (attention_mask_data[mask_len - window_size_ + i] == T{1}) {
+              attention_mask_backward_offset_ = mask_len - window_size_ + i - 1;
+              break;
+            }
+          }
+        } else {
+          const size_t clamped_active = std::min(active_tokens, mask_len);
+          std::fill_n(attention_mask_data, mask_len - clamped_active, T{0});
+          std::fill_n(attention_mask_data + (mask_len - clamped_active), clamped_active, T{1});
+          attention_mask_backward_offset_ = clamped_active < mask_len ? (mask_len - clamped_active - 1) : 0;
         }
       };
       if (attention_mask_type_ == Ort::TypeToTensorType<int64_t>)
@@ -115,16 +136,20 @@ void WindowedPositionInputs::Update(DeviceSpan<int32_t> next_tokens, int total_l
       else
         fill_first_mask(attention_mask_->GetTensorMutableData<int32_t>());
     }
+    window_index_++;
   } else if (window_index_ < num_windows_) {
+    const auto chunk_tokens = tokens_cpu.subspan(window_index_ * window_size_, window_size_);
     if (has_posid_input_) {
-      // next_tokens will always be padded so that it's size is a multiple of window_size_
-      // next_tokens -> [0, a, b, c, d, e]
-      // window_size = 3, num_windows = 2, pad_token = 0
-      // window_index = 1, position_ids_ -> [2, 3, 4]
-
       auto fill_next_window = [&](auto* position_ids_data) {
-        const auto last_position = position_ids_data[window_size_ - 1];
-        std::iota(position_ids_data, position_ids_data + window_size_, last_position + 1);
+        using T = std::remove_pointer_t<decltype(position_ids_data)>;
+        T next_pos = position_ids_data[window_size_ - 1] + 1;
+        for (size_t i = 0; i < window_size_; ++i) {
+          if (left_aligned && chunk_tokens[i] == model_.config_->model.pad_token_id) {
+            position_ids_data[i] = T{0};
+          } else {
+            position_ids_data[i] = next_pos++;
+          }
+        }
       };
       if (position_ids_type_ == Ort::TypeToTensorType<int64_t>)
         fill_next_window(position_ids_->GetTensorMutableData<int64_t>());
@@ -133,44 +158,45 @@ void WindowedPositionInputs::Update(DeviceSpan<int32_t> next_tokens, int total_l
     }
 
     if (has_mask_input_) {
-      // next_tokens will always be padded so that it's size is a multiple of window_size_
-      // next_tokens -> [0, a, b, c, d, e]
-      // window_size = 3, num_windows = 2, pad_token = 0
-      // window_index = 1, attention_mask_ -> ([0] * context_length - (2 * window_size_)) + [0, 1, 1, 1, 1, 1]
       auto fill_next_mask = [&](auto* attention_mask_data) {
         using T = std::remove_pointer_t<decltype(attention_mask_data)>;
-        std::fill_n(attention_mask_data + attention_mask_backward_offset_ - window_size_ + 1, window_size_, T{1});
-        attention_mask_backward_offset_ -= window_size_;
+        const size_t valid_in_chunk = static_cast<size_t>(
+            CountWindowUnpaddedTokens(chunk_tokens, model_.config_->model.pad_token_id, left_aligned));
+        const size_t step = left_aligned ? valid_in_chunk : window_size_;
+        if (step > 0 && attention_mask_backward_offset_ != ~size_t{0}) {
+          const size_t write_count = std::min(step, attention_mask_backward_offset_ + 1);
+          std::fill_n(attention_mask_data + attention_mask_backward_offset_ + 1 - write_count, write_count, T{1});
+          attention_mask_backward_offset_ =
+              attention_mask_backward_offset_ >= write_count ? attention_mask_backward_offset_ - write_count : 0;
+        }
       };
       if (attention_mask_type_ == Ort::TypeToTensorType<int64_t>)
         fill_next_mask(attention_mask_->GetTensorMutableData<int64_t>());
       else
         fill_next_mask(attention_mask_->GetTensorMutableData<int32_t>());
     }
+    window_index_++;
   } else {
     // All prompt token chunks have been processed. Now we process the tokens generated by the model.
+    const int32_t current_pos = committed_kv_len_;
+    committed_kv_len_ += 1;
+    seq_to_kv_len_.push_back(committed_kv_len_);
+
     if (has_posid_input_) {
-      // next_tokens -> [f]
-      // position_ids_ -> [5]
-      auto fill_generated = [&](auto* data) {
-        using T = std::remove_pointer_t<decltype(data)>;
-        const auto last_position = data[position_ids_shape_[1] - 1];
-        if (position_ids_shape_[1] != 1) {
-          position_ids_shape_[1] = 1;
-          position_ids_ = OrtValue::CreateTensor(model_.allocator_cpu_, position_ids_shape_, position_ids_type_);
-          data = position_ids_->GetTensorMutableData<T>();
-        }
-        data[0] = last_position + 1;
-      };
+      if (!position_ids_ || position_ids_shape_[1] != 1) {
+        position_ids_shape_ = {1, 1};
+        position_ids_ = OrtValue::CreateTensor(model_.allocator_cpu_, position_ids_shape_, position_ids_type_);
+      }
       if (position_ids_type_ == Ort::TypeToTensorType<int64_t>)
-        fill_generated(position_ids_->GetTensorMutableData<int64_t>());
+        position_ids_->GetTensorMutableData<int64_t>()[0] = static_cast<int64_t>(current_pos);
       else
-        fill_generated(position_ids_->GetTensorMutableData<int32_t>());
+        position_ids_->GetTensorMutableData<int32_t>()[0] = current_pos;
     }
 
     if (has_mask_input_) {
-      // next_tokens -> [f]
-      // attention_mask_ -> ([0] * context_length - (2 * window_size_) - 1) + [0, 1, 1, 1, 1, 1, 1]
+      if (!attention_mask_) {
+        attention_mask_ = OrtValue::CreateTensor(model_.allocator_cpu_, attention_mask_shape_, attention_mask_type_);
+      }
       auto fill_generated_mask = [&](auto* data) {
         using T = std::remove_pointer_t<decltype(data)>;
         data[attention_mask_backward_offset_] = T{1};
@@ -185,6 +211,11 @@ void WindowedPositionInputs::Update(DeviceSpan<int32_t> next_tokens, int total_l
     }
   }
 
+  if (window_index_ == num_windows_) {
+    window_index_ = 0;
+    num_windows_ = 0;
+  }
+
   if (has_posid_input_) {
     state_.inputs_[position_ids_index_] = position_ids_.get();
   }
@@ -192,8 +223,85 @@ void WindowedPositionInputs::Update(DeviceSpan<int32_t> next_tokens, int total_l
   if (has_mask_input_) {
     state_.inputs_[attention_mask_index_] = attention_mask_.get();
   }
+}
 
-  window_index_++;
+void WindowedPositionInputs::ValidateRewindTo(size_t index) const {
+  if (!has_posid_input_ && !has_mask_input_) {
+    return;
+  }
+  if (index == 0) {
+    return;
+  }
+  if (!model_.config_->model.decoder.sliding_window.has_value() ||
+      model_.config_->model.decoder.sliding_window->alignment != "left") {
+    throw std::runtime_error(
+        "WindowedPositionInputs only supports partial RewindTo when sliding_window.alignment is 'left'.");
+  }
+  if (index >= seq_to_kv_len_.size() ||
+      seq_to_kv_len_[index] == seq_to_kv_len_[index - 1]) {
+    throw std::runtime_error("WindowedPositionInputs cannot rewind into padded sliding_window positions.");
+  }
+}
+
+void WindowedPositionInputs::RewindTo(size_t index) {
+  if (!has_posid_input_ && !has_mask_input_) {
+    return;
+  }
+  ValidateRewindTo(index);
+
+  window_index_ = 0;
+  num_windows_ = 0;
+
+  if (index == 0) {
+    committed_kv_len_ = 0;
+    seq_to_kv_len_ = {0};
+    position_ids_shape_ = {1, static_cast<int64_t>(window_size_)};
+    attention_mask_backward_offset_ = ~size_t{0};
+    position_ids_.reset();
+    attention_mask_.reset();
+    if (has_posid_input_) {
+      state_.inputs_[position_ids_index_] = nullptr;
+    }
+    if (has_mask_input_) {
+      state_.inputs_[attention_mask_index_] = nullptr;
+    }
+    return;
+  }
+
+  const int32_t target_kv_len = seq_to_kv_len_[index];
+  seq_to_kv_len_.resize(index + 1);
+  committed_kv_len_ = target_kv_len;
+
+  if (has_posid_input_) {
+    position_ids_shape_ = {1, 1};
+    position_ids_ = OrtValue::CreateTensor(model_.allocator_cpu_, position_ids_shape_, position_ids_type_);
+    if (position_ids_type_ == Ort::TypeToTensorType<int64_t>) {
+      position_ids_->GetTensorMutableData<int64_t>()[0] = static_cast<int64_t>(target_kv_len - 1);
+    } else {
+      position_ids_->GetTensorMutableData<int32_t>()[0] = target_kv_len - 1;
+    }
+    state_.inputs_[position_ids_index_] = position_ids_.get();
+  }
+
+  if (has_mask_input_) {
+    if (!attention_mask_) {
+      attention_mask_ = OrtValue::CreateTensor(model_.allocator_cpu_, attention_mask_shape_, attention_mask_type_);
+    }
+    auto restore_mask = [&](auto* data) {
+      using T = std::remove_pointer_t<decltype(data)>;
+      const size_t mask_len = static_cast<size_t>(attention_mask_shape_[1]);
+      const size_t clamped = std::min(static_cast<size_t>(target_kv_len), mask_len);
+      std::fill_n(data, mask_len - clamped, T{0});
+      std::fill_n(data + (mask_len - clamped), clamped, T{1});
+      attention_mask_backward_offset_ = clamped < mask_len ? (mask_len - clamped - 1) : 0;
+    };
+    if (attention_mask_type_ == Ort::TypeToTensorType<int64_t>) {
+      restore_mask(attention_mask_->GetTensorMutableData<int64_t>());
+    } else {
+      restore_mask(attention_mask_->GetTensorMutableData<int32_t>());
+    }
+    state_.inputs_[attention_mask_index_] = attention_mask_.get();
+  }
 }
 
 }  // namespace Generators

@@ -5,7 +5,9 @@
 #include "../logging.h"
 #include "../tracing.h"
 #include "decoder_only_pipeline.h"
+#include "io/shared_kv_cache.h"
 #include "io/windowed_kv_cache.h"
+#include "io/windowed_position_inputs.h"
 
 namespace Generators {
 
@@ -438,6 +440,61 @@ void DecoderOnlyPipelineState::UpdateInputsOutputs(DeviceSpan<int32_t>& next_tok
 
   auto next_windowed_tokens = WrapTensor<int32_t>(*model_.p_device_inputs_, *input_ids_->Get());
   logits_.Update(next_windowed_tokens, new_length);
+}
+
+bool DecoderOnlyPipelineState::SupportsRewind() const {
+  if (do_key_value_cache_partial_update_) {
+    return false;
+  }
+  if (key_value_cache_ && key_value_cache_->IsModelManaged()) {
+    return false;
+  }
+  if (model_.config_->model.decoder.sliding_window.has_value()) {
+    if (model_.config_->model.decoder.sliding_window->slide_key_value_cache) {
+      return false;
+    }
+    if (model_.config_->model.decoder.sliding_window->slide_inputs &&
+        key_value_cache_ &&
+        dynamic_cast<const SharedKeyValueCache*>(key_value_cache_.get()) == nullptr) {
+      return false;
+    }
+  }
+  for (const auto& stage : model_.config_->model.decoder.pipeline) {
+    if (stage.reset_session_idx > -1) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void DecoderOnlyPipelineState::ValidateRewindTo(size_t index) const {
+  if (!SupportsRewind()) {
+    throw std::runtime_error("RewindTo is not supported for this decoder-pipeline configuration.");
+  }
+  input_ids_->ValidateRewindTo(index);
+  if (const auto* windowed_pos = dynamic_cast<const WindowedPositionInputs*>(position_inputs_.get())) {
+    windowed_pos->ValidateRewindTo(index);
+  }
+  if (recurrent_state_) {
+    recurrent_state_->ValidateRewindTo(index);
+  }
+}
+
+void DecoderOnlyPipelineState::RewindTo(size_t index) {
+  ValidateRewindTo(index);
+  ortvalue_store_.clear();
+  for (auto& pipeline_state : pipeline_states_) {
+    pipeline_state->ClearIO();
+  }
+  first_run_ = (index == 0);
+  input_ids_->RewindTo(index);
+  position_inputs_->RewindTo(index);
+  if (key_value_cache_) {
+    key_value_cache_->RewindTo(index);
+  }
+  if (recurrent_state_) {
+    recurrent_state_->RewindTo(index);
+  }
 }
 
 OrtValue* DecoderOnlyPipelineState::GetOutput(const char* name) {

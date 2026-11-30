@@ -7,6 +7,8 @@ struct InputIDs {
   virtual void Add() = 0;
   virtual std::array<int64_t, 2> GetShape() const = 0;
   virtual void Update(DeviceSpan<int32_t> next_tokens) = 0;
+  virtual void ValidateRewindTo(size_t /*index*/) const {}
+  virtual void RewindTo(size_t /*index*/) {}
   virtual OrtValue* Get() = 0;
 };
 
@@ -21,6 +23,7 @@ struct DefaultInputIDs : InputIDs {
   // Resize input_ids based on size of next_tokens.
   // Update value with next_tokens.
   void Update(DeviceSpan<int32_t> next_tokens) override;
+  void RewindTo(size_t index) override;
 
   std::array<int64_t, 2> GetShape() const override { return shape_; }
   const char* name_;
@@ -57,6 +60,8 @@ struct WindowedInputIDs : public InputIDs {
 
   void Add() override;
   void Update(DeviceSpan<int32_t> next_tokens) override;
+  void ValidateRewindTo(size_t index) const override;
+  void RewindTo(size_t index) override;
   std::array<int64_t, 2> GetShape() const override { return shape_; }
   OrtValue* Get() override { return value_.get(); }
 
@@ -76,6 +81,8 @@ struct WindowedInputIDs : public InputIDs {
   std::unique_ptr<OrtValue> total_sequence_length_;
   std::unique_ptr<OrtValue> past_sequence_length_;
   int32_t historical_num_tokens_{};
+  std::vector<int32_t> seq_to_kv_len_{0};
+  bool rewound_before_pad_slot_{false};
 };
 
 std::unique_ptr<InputIDs> CreateInputIDs(State& state);

@@ -308,6 +308,7 @@ void DecoderOnly_State::ValidateRewindTo(size_t index) const {
 void DecoderOnly_State::RewindTo(size_t index) {
   ValidateRewindTo(index);
   if (engram_state_) engram_state_->RewindTo(index);
+  input_ids_.RewindTo(index);
   position_inputs_->RewindTo(index);
   if (kv_cache_)
     kv_cache_->RewindTo(index);

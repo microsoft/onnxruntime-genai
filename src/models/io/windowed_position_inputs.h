@@ -1,8 +1,52 @@
 #pragma once
 
+#include <algorithm>
+#include <cstdint>
+#include <span>
+#include <vector>
+
 #include "position_inputs.h"
 
 namespace Generators {
+
+inline int32_t CountWindowUnpaddedTokens(std::span<const int32_t> tokens,
+                                         int32_t pad_token_id,
+                                         bool left_aligned) {
+  if (left_aligned) {
+    size_t count = tokens.size();
+    while (count > 0 && tokens[count - 1] == pad_token_id) {
+      --count;
+    }
+    return static_cast<int32_t>(count);
+  }
+
+  size_t pad_prefix = 0;
+  while (pad_prefix < tokens.size() && tokens[pad_prefix] == pad_token_id) {
+    ++pad_prefix;
+  }
+  return static_cast<int32_t>(tokens.size() - pad_prefix);
+}
+
+inline void AppendWindowSequenceToKvMapping(std::vector<int32_t>& seq_to_kv_len,
+                                            int32_t base_kv_len,
+                                            size_t padded_count,
+                                            int32_t unpadded_count,
+                                            bool left_aligned) {
+  seq_to_kv_len.reserve(seq_to_kv_len.size() + padded_count);
+  const size_t real_count = static_cast<size_t>(std::max<int32_t>(0, unpadded_count));
+  const size_t pad_count = padded_count >= real_count ? padded_count - real_count : 0;
+  if (left_aligned) {
+    for (size_t i = 1; i <= real_count; ++i) {
+      seq_to_kv_len.push_back(base_kv_len + static_cast<int32_t>(i));
+    }
+    seq_to_kv_len.insert(seq_to_kv_len.end(), pad_count, base_kv_len + unpadded_count);
+  } else {
+    seq_to_kv_len.insert(seq_to_kv_len.end(), pad_count, base_kv_len);
+    for (size_t i = 1; i <= real_count; ++i) {
+      seq_to_kv_len.push_back(base_kv_len + static_cast<int32_t>(i));
+    }
+  }
+}
 
 // Certain models can only process a fixed number of tokens at a time.
 struct WindowedPositionInputs : PositionInputs {
@@ -12,9 +56,8 @@ struct WindowedPositionInputs : PositionInputs {
 
   void Add() override;
   void Update(DeviceSpan<int32_t> next_tokens, int total_length, int new_length) override;
-  void RewindTo(size_t index) override {
-    throw std::runtime_error("WindowedPositionInputs does not support RewindTo.");
-  };
+  void RewindTo(size_t index) override;
+  void ValidateRewindTo(size_t index) const;
 
  private:
   State& state_;
@@ -33,6 +76,8 @@ struct WindowedPositionInputs : PositionInputs {
   size_t window_size_{};
   size_t num_windows_{};
   size_t window_index_{};
+  int32_t committed_kv_len_{};
+  std::vector<int32_t> seq_to_kv_len_{0};
 };
 
 }  // namespace Generators

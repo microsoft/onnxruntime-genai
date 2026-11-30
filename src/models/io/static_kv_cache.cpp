@@ -372,6 +372,11 @@ DefaultKeyValueCacheBase::DefaultKeyValueCacheBase(State& state)
     }
   }
 
+  const bool skip_host_zero_for_bounded_past_seq_len =
+      past_present_share_buffer_ && Device().IsHostAccessible() &&
+      !model_.config_->model.decoder.inputs.past_sequence_length.empty() &&
+      model_.session_info_.HasInput(model_.config_->model.decoder.inputs.past_sequence_length);
+
   try {
     // Allocate KV cache tensors - 2 per layer (key and value)
     // For per-layer shapes: alternates between key and value for each layer
@@ -393,7 +398,7 @@ DefaultKeyValueCacheBase::DefaultKeyValueCacheBase(State& state)
       }
 
       presents_.push_back(OrtValue::CreateTensor(Allocator(), tensor_shape, type_));
-      if (Device().ShouldZeroKeyValueCacheTensors()) {
+      if (Device().ShouldZeroKeyValueCacheTensors() && !skip_host_zero_for_bounded_past_seq_len) {
         ByteWrapTensor(Device(), *presents_.back()).Zero();
       }
     }

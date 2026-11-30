@@ -67,6 +67,8 @@ struct Qwen2_5_VL_PipelineState : public DecoderOnlyPipelineState {
   DeviceSpan<float> Run(int total_length, DeviceSpan<int32_t>& next_tokens,
                         DeviceSpan<int32_t> next_indices) override;
 
+  bool SupportsRewind() const override { return false; }
+
  protected:
   void OnStageStart(size_t stage_id) override;
   void OnStageComplete(size_t stage_id) override;
