@@ -3,6 +3,7 @@
 #include "model.h"
 #include "models/io/input_ids.h"
 #include "models/io/default_position_inputs.h"
+#include "models/marian_shortlist.h"
 
 namespace Generators {
 
@@ -60,6 +61,9 @@ struct MarianModel : Model {
   std::unique_ptr<OrtSessionOptions> encoder_session_options_;
   std::unique_ptr<OrtSession> session_encoder_;  // encoder_decoder_init.onnx
   std::unique_ptr<OrtSession> session_decoder_;  // decoder.onnx
+  std::optional<MarianVocabShortlist> vocab_shortlist_;
+  std::optional<MarianExtractedLmHead> extracted_lm_head_;
+  OrtEnv& ort_env_;
   struct CachedSourceProjection {
     std::string name;
     std::array<int64_t, 3> shape;
@@ -78,6 +82,7 @@ struct MarianState : State {
   const MarianModel& model_;
   void UpdateRnnStates(DeviceSpan<int32_t> next_indices);
   void UpdateInputsOutputs(DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> next_indices, int current_length, bool search_buffers);
+  DeviceSpan<float> ComputeShortlistedLogits();
 
   // Encoder IOs
   DefaultInputIDs encoder_input_ids_{*this};
@@ -95,5 +100,16 @@ struct MarianState : State {
   std::unique_ptr<Tensor> rnn_states_;
   std::vector<std::unique_ptr<OrtValue>> values_;
   MarianLogits logits_{*this};
+
+  // Optional per-request shortlisted lm_head state (CPU greedy num_beams == 1)
+  const MarianShortlistEntry* active_shortlist_{nullptr};
+  OrtSession* active_shortlist_session_{nullptr};
+  std::vector<int32_t> extra_source_token_ids_;
+  std::unique_ptr<Tensor> decoder_hidden_out_;
+  std::unique_ptr<Tensor> shortlist_logits_raw_;
+  std::unique_ptr<Tensor> full_logits_buffer_;
+  DeviceSpan<float> full_logits_span_;
+  std::vector<int32_t> prev_winning_tids_;
+  bool pure_greedy_no_processors_{false};
 };
 }  // namespace Generators

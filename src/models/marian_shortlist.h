@@ -1,0 +1,102 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+#pragma once
+
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+#include "model.h"
+
+namespace Generators {
+
+struct MarianShortlistPrepackedState {
+  std::unique_ptr<OrtSession> full_shortlisted_decoder_session;
+  std::unique_ptr<OrtSession> full_shortlisted_decoder_with_hidden_session;
+  std::vector<float> bias_slice;
+  std::mutex session_mutex;
+};
+
+struct MarianShortlistEntry {
+  int32_t prefix_token_id{-1};
+  std::vector<uint8_t> bitset;
+  std::vector<int32_t> sorted_token_ids;
+  // Lazily built ORT MatMulNBits session prepacked for `sorted_token_ids`.
+  std::shared_ptr<MarianShortlistPrepackedState> runtime{
+      std::make_shared<MarianShortlistPrepackedState>()};
+};
+
+struct MarianVocabShortlist {
+  int64_t vocab_size{0};
+  bool include_source_input_ids{true};
+  std::optional<MarianShortlistEntry> default_entry;
+  std::unordered_map<int32_t, MarianShortlistEntry> by_prefix_token;
+
+  bool HasAnyShortlist() const {
+    return default_entry.has_value() || !by_prefix_token.empty();
+  }
+};
+
+struct MarianExtractedLmHead {
+  std::string hidden_state_name;
+  std::vector<uint8_t> model_other_fields_raw;
+  std::vector<uint8_t> stripped_graph_body_raw;
+  std::vector<std::pair<std::string, std::vector<uint8_t>>> original_outputs_raw;
+  int64_t hidden_size{0};
+  int64_t vocab_size{0};
+  int64_t bits{4};
+  int64_t block_size{32};
+  int64_t accuracy_level{4};
+  int64_t onnx_opset{21};
+  int64_t ms_opset{1};
+  int64_t ir_version{9};
+  // Contiguous `[vocab_size, num_blocks, bytes_per_block]` uint8 Q4 weights and
+  // `[vocab_size, num_blocks]` float32 scales extracted once per MarianModel.
+  std::vector<uint8_t> weight_q4;
+  std::vector<float> scales;
+  std::vector<float> bias;  // Empty when the decoder graph has no final_logits_bias Add.
+
+  size_t NumBlocks() const { return static_cast<size_t>(hidden_size / block_size); }
+  size_t Q4RowBytes() const { return NumBlocks() * static_cast<size_t>((block_size * bits) / 8); }
+};
+
+// Parses and validates `vocab_shortlist.json` from `json_text`. Throws `std::runtime_error` on schema/bounds errors.
+MarianVocabShortlist ParseMarianVocabShortlist(std::string_view json_text, int64_t expected_vocab_size);
+
+// Attempts to load `config_path / "vocab_shortlist.json"`. Returns `std::nullopt` when absent or empty no-op.
+std::optional<MarianVocabShortlist> TryLoadMarianVocabShortlist(const Config& config);
+
+// Inspects serialized `decoder.onnx` bytes and extracts a stripped decoder ONNX buffer (emitting `hidden_state_name`
+// instead of `logits`) plus the full `lm_head` Q4 weights, scales, and optional bias. Returns `std::nullopt` cleanly
+// if `decoder.onnx` does not end with a `com.microsoft::MatMulNBits` (+ optional `Add` bias) tail.
+std::optional<MarianExtractedLmHead> TryExtractMarianShortlistLmHead(
+    const Config& config,
+    std::span<const uint8_t> decoder_onnx_bytes);
+
+// Ensures the fused shortlisted decoder `OrtSession` (with or without auxiliary `hidden_state_name` output) is
+// initialized once and returns a reference to it.
+OrtSession& EnsureMarianShortlistEntrySession(
+    const MarianShortlistEntry& entry,
+    const MarianExtractedLmHead& lm_head,
+    const Config& config,
+    OrtEnv& ort_env,
+    const OrtSessionOptions& decoder_session_options,
+    bool emit_hidden_state_output);
+
+// Evaluates exact `com.microsoft::MatMulNBits` (`bits=4, block_size=32`, matching `accuracy_level`) for a small list
+// of source-copy `extra_token_ids` not already in `entry.bitset`, scattering results into `logits_out` `[batch, vocab]`.
+void EvaluateMarianExtraShortlistRowsCpu(
+    const float* hidden_states,
+    size_t batch_size,
+    const MarianExtractedLmHead& lm_head,
+    std::span<const int32_t> extra_token_ids,
+    float* logits_out);
+
+}  // namespace Generators
