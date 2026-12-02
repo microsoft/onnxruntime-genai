@@ -2,11 +2,44 @@
 // Licensed under the MIT License.
 #include "generator/generators.h"
 #include "marian.h"
+#include "utils.h"
 
 namespace Generators {
 
 namespace {
 constexpr std::string_view kCachedSourceProjectionPrefix{"cached_source_projection_"};
+
+bool HasDynamicDim(const std::vector<int64_t>& shape, size_t axis) {
+  return axis < shape.size() && shape[axis] < 0;
+}
+
+bool IsEosToken(const std::vector<int>& eos_token_ids, int32_t token) {
+  return std::find(eos_token_ids.begin(), eos_token_ids.end(), token) != eos_token_ids.end();
+}
+
+std::unique_ptr<OrtValue> GatherBatchAxis0Cpu(const OrtValue& src,
+                                              std::span<const size_t> keep_positions,
+                                              Ort::Allocator& allocator) {
+  const auto info = src.GetTensorTypeAndShapeInfo();
+  const auto elem_type = info->GetElementType();
+  auto shape = info->GetShape();
+  const size_t new_batch = keep_positions.size();
+  shape[0] = static_cast<int64_t>(new_batch);
+
+  size_t row_elems = 1;
+  for (size_t d = 1; d < shape.size(); ++d) {
+    row_elems *= static_cast<size_t>(shape[d]);
+  }
+  const size_t row_bytes = row_elems * Ort::SizeOf(elem_type);
+
+  auto dst = OrtValue::CreateTensor(allocator, shape, elem_type);
+  const auto* src_bytes = static_cast<const uint8_t*>(src.GetTensorRawData());
+  auto* dst_bytes = static_cast<uint8_t*>(dst->GetTensorMutableRawData());
+  for (size_t j = 0; j < new_batch; ++j) {
+    std::memcpy(dst_bytes + j * row_bytes, src_bytes + keep_positions[j] * row_bytes, row_bytes);
+  }
+  return dst;
+}
 
 std::string ShapeString(std::span<const int64_t> shape, std::span<const char* const> symbols = {}) {
   std::string result{"["};
@@ -95,6 +128,23 @@ MarianModel::MarianModel(std::unique_ptr<Config> config, OrtEnv& ort_env)
   }
   session_info_.Add(*session_decoder_);
   session_info_.Add(*session_encoder_);
+
+  // Active-row EOS compaction requires dynamic batch dims on all decoder IOs.
+  decoder_supports_dynamic_batch_ =
+      HasDynamicDim(decoder_info.GetInputShape(config_->model.decoder.inputs.input_ids), 0) &&
+      HasDynamicDim(decoder_info.GetInputShape(config_->model.decoder.inputs.encoder_hidden_states), 0) &&
+      HasDynamicDim(decoder_info.GetInputShape(config_->model.decoder.inputs.encoder_attention_mask), 0) &&
+      HasDynamicDim(decoder_info.GetInputShape(config_->model.decoder.inputs.rnn_prev_states), 1) &&
+      HasDynamicDim(decoder_info.GetOutputShape(config_->model.decoder.outputs.rnn_states), 1) &&
+      HasDynamicDim(decoder_info.GetOutputShape(config_->model.decoder.outputs.logits), 0);
+  if (decoder_supports_dynamic_batch_) {
+    for (const auto& projection : cached_source_projections_) {
+      if (projection.shape[0] >= 0) {
+        decoder_supports_dynamic_batch_ = false;
+        break;
+      }
+    }
+  }
 }
 
 MarianLogits::MarianLogits(State& state)
@@ -117,7 +167,19 @@ MarianState::MarianState(const MarianModel& model, DeviceSpan<int32_t> sequence_
       model_{model},
       encoder_attention_mask_{model, *this, sequence_lengths_unk, model_.config_->model.encoder.inputs.attention_mask},
       cached_source_projections_(model.cached_source_projections_.size()),
-      attention_mask_{model, *this, sequence_lengths_unk, model_.config_->model.decoder.inputs.encoder_attention_mask} {
+      attention_mask_{model, *this, sequence_lengths_unk, model_.config_->model.decoder.inputs.encoder_attention_mask},
+      can_compact_batch_{model.decoder_supports_dynamic_batch_ &&
+                         params.search.num_beams == 1 &&
+                         params.search.batch_size > 1 &&
+                         !params.use_graph_capture &&
+                         model.p_device_inputs_->GetType() == DeviceType::CPU &&
+                         model.p_device_kvcache_->GetType() == DeviceType::CPU},
+      cached_source_projection_input_indices_(model.cached_source_projections_.size(), ~0U) {
+  const size_t batch_size = static_cast<size_t>(params.search.batch_size);
+  active_batch_indices_.resize(batch_size);
+  for (size_t i = 0; i < batch_size; ++i) {
+    active_batch_indices_[i] = i;
+  }
 }
 
 DeviceSpan<float> MarianLogits::Get() {
@@ -186,7 +248,14 @@ void MarianInputIDs::Update(DeviceSpan<int32_t> new_tokens) {
         " (batch_size * num_beams). Every batch entry needs exactly one token.");
   }
 
-  value_->CreateTensor(shape_, state_.params_->use_graph_capture);
+  if (model_.p_device_inputs_->GetType() == DeviceType::CPU) {
+    UpdateCpu(new_tokens.CpuSpan());
+    return;
+  }
+
+  if (!value_->GetOrtTensor() || value_->GetShape()[0] != shape_[0]) {
+    value_->CreateTensor(shape_, state_.params_->use_graph_capture);
+  }
   state_.inputs_[input_index_] = value_->GetOrtTensor();
 
   // Update input_ids with next tokens
@@ -194,11 +263,36 @@ void MarianInputIDs::Update(DeviceSpan<int32_t> new_tokens) {
   data_span.CopyFrom(new_tokens);
 
   if (type_ == Ort::TypeToTensorType<int64_t>) {
-    if (!cast_value_->GetOrtTensor())
+    if (!cast_value_->GetOrtTensor() || cast_value_->GetShape()[0] != shape_[0]) {
       cast_value_->CreateTensor(shape_, state_.params_->use_graph_capture);
+    }
     Cast(*value_->GetOrtTensor(), cast_value_->ort_tensor_, *model_.p_device_inputs_, type_);
     state_.inputs_[input_index_] = cast_value_->GetOrtTensor();
   }
+}
+
+void MarianInputIDs::UpdateCpu(std::span<const int32_t> new_tokens) {
+  const int64_t new_batch = static_cast<int64_t>(new_tokens.size());
+  shape_[0] = new_batch;
+
+  if (type_ == Ort::TypeToTensorType<int64_t>) {
+    if (!cast_value_->GetOrtTensor() || cast_value_->GetShape()[0] != shape_[0]) {
+      cast_value_->CreateTensor(shape_, state_.params_->use_graph_capture);
+    }
+    auto dst = cast_value_->GetDeviceSpan<int64_t>().CpuSpan();
+    for (size_t i = 0; i < new_tokens.size(); ++i) {
+      dst[i] = static_cast<int64_t>(new_tokens[i]);
+    }
+    state_.inputs_[input_index_] = cast_value_->GetOrtTensor();
+    return;
+  }
+
+  if (!value_->GetOrtTensor() || value_->GetShape()[0] != shape_[0]) {
+    value_->CreateTensor(shape_, state_.params_->use_graph_capture);
+  }
+  auto dst = value_->GetDeviceSpan<int32_t>().CpuSpan();
+  std::copy(new_tokens.begin(), new_tokens.end(), dst.begin());
+  state_.inputs_[input_index_] = value_->GetOrtTensor();
 }
 
 DeviceSpan<float> MarianState::Run(int current_length, DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> next_indices) {
@@ -287,6 +381,7 @@ DeviceSpan<float> MarianState::Run(int current_length, DeviceSpan<int32_t>& next
     // Clear inputs and outputs for the decoder
     ClearIO();
     for (size_t i = 0; i < cached_source_projections_.size(); ++i) {
+      cached_source_projection_input_indices_[i] = inputs_.size();
       input_names_.push_back(model_.cached_source_projections_[i].name.c_str());
       inputs_.push_back(cached_source_projections_[i].get());
     }
@@ -312,13 +407,21 @@ DeviceSpan<float> MarianState::Run(int current_length, DeviceSpan<int32_t>& next
     *past_key_values_length_->GetTensorMutableData<int64_t>() = -1;
 
     // attention_mask_.attention_mask_name_ = model_.config_->model.decoder.inputs.encoder_attention_mask;
+    const size_t attention_mask_search_start = input_names_.size();
     attention_mask_.Add();
     attention_mask_.Update(extended_tokens, current_length, static_cast<int>(new_length));
+    for (size_t i = attention_mask_search_start; i < input_names_.size(); ++i) {
+      if (model_.config_->model.decoder.inputs.encoder_attention_mask == input_names_[i]) {
+        attention_mask_input_index_ = i;
+        break;
+      }
+    }
 
     const auto hidden_states_type = model_.session_info_.GetInputDataType(model_.config_->model.decoder.inputs.encoder_hidden_states.c_str());
     const std::array<int64_t, 3> encoder_hidden_states_shape{decoder_input_ids_.GetMarianInputsShape()[0], encoder_input_ids_.GetShape()[1], encoder_hidden_size};
     encoder_hidden_states_ = OrtValue::CreateTensor(model_.p_device_inputs_->GetAllocator(), encoder_hidden_states_shape, hidden_states_type);
 
+    encoder_hidden_states_input_index_ = inputs_.size();
     input_names_.push_back(model_.config_->model.decoder.inputs.encoder_hidden_states.c_str());
     inputs_.push_back(encoder_outputs_.get());
 
@@ -327,9 +430,10 @@ DeviceSpan<float> MarianState::Run(int current_length, DeviceSpan<int32_t>& next
     rnn_states_prev_ = std::make_unique<Tensor>(model_.p_device_inputs_, rnn_states_prev_type);
     rnn_states_prev_->CreateTensor(rnn_states_prev_shape);
 
+    rnn_states_prev_input_index_ = inputs_.size();
     input_names_.push_back(model_.config_->model.decoder.inputs.rnn_prev_states.c_str());
 
-    auto device_span = rnn_states_prev_->GetDeviceSpan<int32_t>();
+    auto device_span = rnn_states_prev_->GetByteSpan();
     device_span.Zero();
     inputs_.push_back(rnn_states_prev_->GetOrtTensor());
 
@@ -338,6 +442,7 @@ DeviceSpan<float> MarianState::Run(int current_length, DeviceSpan<int32_t>& next
     rnn_states_ = std::make_unique<Tensor>(model_.p_device_inputs_, rnn_states_type);
     rnn_states_->CreateTensor(rnn_states_shape);
 
+    rnn_states_output_index_ = outputs_.size();
     output_names_.push_back(model_.config_->model.decoder.outputs.rnn_states.c_str());
     outputs_.push_back(rnn_states_->GetOrtTensor());
     *past_key_values_length_->GetTensorMutableData<int64_t>() += 1;
@@ -352,6 +457,43 @@ DeviceSpan<float> MarianState::Run(int current_length, DeviceSpan<int32_t>& next
     State::Run(*model_.session_decoder_);
     first_run_ = false;
     return logits_.Get();
+  }
+
+  const size_t full_batch_size = static_cast<size_t>(params_->search.batch_size);
+  if (can_compact_batch_ && next_indices.empty() && attention_mask_input_index_ != ~0U) {
+    auto next_tokens_cpu = next_tokens.CpuSpan();
+    if (next_tokens_cpu.size() != full_batch_size) {
+      throw std::runtime_error(
+          "MarianState::Run: got " + std::to_string(next_tokens_cpu.size()) +
+          " token(s) but batch_size is " + std::to_string(full_batch_size) + ".");
+    }
+
+    const bool compacted_this_step = CompactActiveBatch(next_tokens_cpu);
+    if (active_batch_indices_.empty()) {
+      EnsureScatteredLogitsInitialized();
+      return scattered_logits_;
+    }
+
+    if (active_batch_indices_.size() < full_batch_size) {
+      active_tokens_.resize(active_batch_indices_.size());
+      for (size_t j = 0; j < active_batch_indices_.size(); ++j) {
+        active_tokens_[j] = next_tokens_cpu[active_batch_indices_[j]];
+      }
+      decoder_input_ids_.UpdateCpu(active_tokens_);
+      if (!compacted_this_step) {
+        UpdateRnnStates(next_indices);
+      }
+
+      auto data = past_key_values_length_->GetTensorMutableData<int64_t>();
+      *data += 1;
+
+      if (model_.config_->model.decoder.run_options.has_value()) {
+        State::SetRunOptions(model_.config_->model.decoder.run_options.value());
+      }
+      outputs_[logits_.GetOutputIndex()] = compacted_logits_.get();
+      State::Run(*model_.session_decoder_);
+      return ScatterCompactedLogits();
+    }
   }
 
   // Update the decoder inputs with the next tokens
@@ -371,9 +513,147 @@ DeviceSpan<float> MarianState::Run(int current_length, DeviceSpan<int32_t>& next
   return logits_.Get();
 }
 
+void MarianState::EnsureScatteredLogitsInitialized() {
+  if (!scattered_logits_.empty()) {
+    return;
+  }
+  const size_t full_batch_size = static_cast<size_t>(params_->search.batch_size);
+  const size_t vocab_size = static_cast<size_t>(model_.config_->model.vocab_size);
+  scattered_logits_ = model_.p_device_inputs_->Allocate<float>(full_batch_size * vocab_size);
+  auto span = scattered_logits_.CpuSpan();
+  std::fill(span.begin(), span.end(), 0.0f);
+}
+
+void MarianState::MarkRowFinishedInScatteredLogits(size_t orig_row) {
+  EnsureScatteredLogitsInitialized();
+  const size_t vocab_size = static_cast<size_t>(model_.config_->model.vocab_size);
+  auto row_span = scattered_logits_.CpuSpan().subspan(orig_row * vocab_size, vocab_size);
+  std::fill(row_span.begin(), row_span.end(), 0.0f);
+  const int32_t eos_token_id = model_.config_->model.eos_token_id[0];
+  if (eos_token_id >= 0 && static_cast<size_t>(eos_token_id) < vocab_size) {
+    row_span[static_cast<size_t>(eos_token_id)] = 1.0f;
+  }
+}
+
+bool MarianState::CompactActiveBatch(std::span<const int32_t> next_tokens_cpu) {
+  const auto& eos_ids = model_.config_->model.eos_token_id;
+  std::vector<size_t> new_active;
+  std::vector<size_t> keep_positions;
+  new_active.reserve(active_batch_indices_.size());
+  keep_positions.reserve(active_batch_indices_.size());
+
+  std::vector<size_t> newly_finished;
+  for (size_t pos = 0; pos < active_batch_indices_.size(); ++pos) {
+    const size_t orig_row = active_batch_indices_[pos];
+    if (IsEosToken(eos_ids, next_tokens_cpu[orig_row])) {
+      newly_finished.push_back(orig_row);
+    } else {
+      new_active.push_back(orig_row);
+      keep_positions.push_back(pos);
+    }
+  }
+
+  if (newly_finished.empty()) {
+    return false;
+  }
+
+  for (size_t orig_row : newly_finished) {
+    MarkRowFinishedInScatteredLogits(orig_row);
+  }
+
+  const size_t old_batch = active_batch_indices_.size();
+  const size_t new_batch = new_active.size();
+  active_batch_indices_ = std::move(new_active);
+
+  if (new_batch == 0) {
+    return true;
+  }
+
+  auto& allocator = model_.p_device_inputs_->GetAllocator();
+
+  // Compact encoder_outputs_: [old_batch, enc_seq_len, hidden] -> [new_batch, enc_seq_len, hidden]
+  encoder_outputs_ = GatherBatchAxis0Cpu(*encoder_outputs_, keep_positions, allocator);
+  inputs_[encoder_hidden_states_input_index_] = encoder_outputs_.get();
+
+  // Compact encoder_attention_mask: [old_batch, enc_seq_len] -> [new_batch, enc_seq_len]
+  compacted_attention_mask_ = GatherBatchAxis0Cpu(*inputs_[attention_mask_input_index_], keep_positions, allocator);
+  inputs_[attention_mask_input_index_] = compacted_attention_mask_.get();
+
+  // Compact cached_source_projections_: [old_batch, enc_seq_len, width] -> [new_batch, enc_seq_len, width]
+  for (size_t i = 0; i < cached_source_projections_.size(); ++i) {
+    cached_source_projections_[i] = GatherBatchAxis0Cpu(*cached_source_projections_[i], keep_positions, allocator);
+    inputs_[cached_source_projection_input_indices_[i]] = cached_source_projections_[i].get();
+  }
+
+  // Compact rnn_states_ (previous step output, shape {3, old_batch, hidden}) -> rnn_states_prev_ ({3, new_batch, hidden})
+  const int64_t encoder_hidden_size = model_.config_->model.encoder.hidden_size;
+  const std::array<int64_t, 3> new_rnn_shape{3, static_cast<int64_t>(new_batch), encoder_hidden_size};
+  const auto rnn_prev_type = model_.session_info_.GetInputDataType(model_.config_->model.decoder.inputs.rnn_prev_states.c_str());
+  const auto rnn_out_type = model_.session_info_.GetOutputDataType(model_.config_->model.decoder.outputs.rnn_states.c_str());
+
+  auto new_rnn_prev = std::make_unique<Tensor>(model_.p_device_inputs_, rnn_prev_type);
+  new_rnn_prev->CreateTensor(new_rnn_shape);
+
+  auto src_bytes = rnn_states_->GetByteSpan().CpuSpan();
+  auto dst_bytes = new_rnn_prev->GetByteSpan().CpuSpan();
+  constexpr size_t kRnnSlots = 3;
+  const size_t row_bytes = src_bytes.size() / (kRnnSlots * old_batch);
+  for (size_t slot = 0; slot < kRnnSlots; ++slot) {
+    for (size_t j = 0; j < new_batch; ++j) {
+      std::memcpy(dst_bytes.data() + (slot * new_batch + j) * row_bytes,
+                  src_bytes.data() + (slot * old_batch + keep_positions[j]) * row_bytes,
+                  row_bytes);
+    }
+  }
+  rnn_states_prev_ = std::move(new_rnn_prev);
+  inputs_[rnn_states_prev_input_index_] = rnn_states_prev_->GetOrtTensor();
+
+  rnn_states_ = std::make_unique<Tensor>(model_.p_device_inputs_, rnn_out_type);
+  rnn_states_->CreateTensor(new_rnn_shape);
+  outputs_[rnn_states_output_index_] = rnn_states_->GetOrtTensor();
+
+  // Allocate compacted logits output tensor: [new_batch, vocab_size]
+  const std::array<int64_t, 2> compacted_logits_shape{static_cast<int64_t>(new_batch), model_.config_->model.vocab_size};
+  compacted_logits_ = OrtValue::CreateTensor(allocator, compacted_logits_shape, logits_.GetType());
+  outputs_[logits_.GetOutputIndex()] = compacted_logits_.get();
+
+  return true;
+}
+
+DeviceSpan<float> MarianState::ScatterCompactedLogits() {
+  EnsureScatteredLogitsInitialized();
+  const size_t vocab_size = static_cast<size_t>(model_.config_->model.vocab_size);
+  auto dst_all = scattered_logits_.CpuSpan();
+  // Read from outputs_[output_index_] rather than compacted_logits_ directly,
+  // since ExtraOutputs::Update() can reset outputs_[i] to nullptr when the
+  // encoder has fewer outputs than the decoder (e.g. uncached Marian models).
+  const OrtValue* logits_ort = outputs_[logits_.GetOutputIndex()];
+
+  if (logits_.GetType() == Ort::TypeToTensorType<Ort::Float16_t>) {
+    const auto* src = logits_ort->GetTensorData<Ort::Float16_t>();
+    for (size_t j = 0; j < active_batch_indices_.size(); ++j) {
+      const size_t orig_row = active_batch_indices_[j];
+      const Ort::Float16_t* src_row = src + j * vocab_size;
+      float* dst_row = dst_all.data() + orig_row * vocab_size;
+      for (size_t v = 0; v < vocab_size; ++v) {
+        dst_row[v] = ToFloat32(src_row[v]);
+      }
+    }
+  } else {
+    const auto* src = logits_ort->GetTensorData<float>();
+    for (size_t j = 0; j < active_batch_indices_.size(); ++j) {
+      const size_t orig_row = active_batch_indices_[j];
+      std::memcpy(dst_all.data() + orig_row * vocab_size, src + j * vocab_size, vocab_size * sizeof(float));
+    }
+  }
+  return scattered_logits_;
+}
+
 void MarianState::UpdateRnnStates(DeviceSpan<int32_t> next_indices) {
   if (next_indices.empty()) {
-    rnn_states_prev_->GetByteSpan().CopyFrom(rnn_states_->GetByteSpan());
+    std::swap(rnn_states_prev_, rnn_states_);
+    inputs_[rnn_states_prev_input_index_] = rnn_states_prev_->GetOrtTensor();
+    outputs_[rnn_states_output_index_] = rnn_states_->GetOrtTensor();
     return;
   }
 

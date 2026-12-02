@@ -98,6 +98,56 @@ TEST(MarianCacheTests, PaddedRowsPreserveParityAfterEarlyEos) {
   }
 }
 
+TEST(MarianCacheTests, StaggeredMultiRowEosCompactionPreservesParity) {
+  auto cached_model = LoadMarianCacheModel("ragged");
+  auto uncached_model = LoadMarianCacheModel("ragged-uncached");
+  // Row 0: 1 token (EOS at step 1), Row 1: 3 tokens (EOS at step 3), Row 2: 2 tokens (EOS at step 2).
+  // Forces two consecutive compactions (3 -> 2 -> 1) with non-contiguous surviving indices.
+  const std::array<int32_t, 9> batch_tokens{
+      2, 127, 127,
+      4, 5, 6,
+      7, 8, 127};
+
+  auto run_single = [&](OgaModel& model, const std::vector<int32_t>& row_tokens) {
+    auto params = OgaGeneratorParams::Create(model);
+    params->SetSearchOption("batch_size", 1);
+    auto gen = OgaGenerator::Create(model, *params);
+    gen->AppendTokens(row_tokens.data(), row_tokens.size());
+    std::vector<int32_t> generated;
+    while (!gen->IsDone()) {
+      gen->GenerateNextToken();
+      generated.push_back(gen->GetNextTokens()[0]);
+    }
+    return generated;
+  };
+
+  const std::array<std::vector<int32_t>, 3> single_outputs{
+      run_single(*cached_model, {2}),
+      run_single(*cached_model, {4, 5, 6}),
+      run_single(*cached_model, {7, 8})};
+
+  for (OgaModel* model : {cached_model.get(), uncached_model.get()}) {
+    auto params = OgaGeneratorParams::Create(*model);
+    params->SetSearchOption("batch_size", 3);
+    auto gen = OgaGenerator::Create(*model, *params);
+    gen->AppendTokens(batch_tokens.data(), batch_tokens.size());
+    for (size_t step = 0; step < 4; ++step) {
+      ASSERT_FALSE(gen->IsDone());
+      gen->GenerateNextToken();
+      const auto next = gen->GetNextTokens();
+      ASSERT_EQ(next.size(), 3U);
+      for (size_t row = 0; row < 3; ++row) {
+        if (step < single_outputs[row].size()) {
+          EXPECT_EQ(next[row], single_outputs[row][step]) << "row=" << row << " step=" << step;
+        } else {
+          EXPECT_EQ(next[row], 127) << "row=" << row << " step=" << step;
+        }
+      }
+      EXPECT_EQ(gen->IsDone(), step == 3);
+    }
+  }
+}
+
 TEST(MarianCacheTests, GreedyEquivalentSampling) {
   auto model = LoadMarianCacheModel("dynamic");
   for (int mode = 0; mode < 3; ++mode) {

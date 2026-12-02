@@ -14,6 +14,7 @@ struct MarianInputIDs {
   void Add();
 
   void Update(DeviceSpan<int32_t> next_tokens);
+  void UpdateCpu(std::span<const int32_t> next_tokens);
 
   std::array<int64_t, 1> GetMarianInputsShape() const { return shape_; }
   const char* name_;
@@ -37,6 +38,8 @@ struct MarianLogits {
 
   DeviceSpan<float> Get();
   void Update(const DeviceSpan<int32_t>& next_tokens, size_t new_kv_length);
+  size_t GetOutputIndex() const { return output_index_; }
+  ONNXTensorElementDataType GetType() const { return type_; }
 
  protected:
   State& state_;
@@ -66,6 +69,7 @@ struct MarianModel : Model {
     ONNXTensorElementDataType type;
   };
   std::vector<CachedSourceProjection> cached_source_projections_;
+  bool decoder_supports_dynamic_batch_{false};
 };
 
 struct MarianState : State {
@@ -78,6 +82,10 @@ struct MarianState : State {
   const MarianModel& model_;
   void UpdateRnnStates(DeviceSpan<int32_t> next_indices);
   void UpdateInputsOutputs(DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> next_indices, int current_length, bool search_buffers);
+  bool CompactActiveBatch(std::span<const int32_t> next_tokens_cpu);
+  void EnsureScatteredLogitsInitialized();
+  void MarkRowFinishedInScatteredLogits(size_t orig_row);
+  DeviceSpan<float> ScatterCompactedLogits();
 
   // Encoder IOs
   DefaultInputIDs encoder_input_ids_{*this};
@@ -89,11 +97,24 @@ struct MarianState : State {
   MarianInputIDs decoder_input_ids_{*this};
 
   DefaultPositionInputs attention_mask_;
+  std::unique_ptr<OrtValue> compacted_attention_mask_;
   std::unique_ptr<OrtValue> encoder_hidden_states_;
   std::unique_ptr<Tensor> rnn_states_prev_;
   std::unique_ptr<OrtValue> past_key_values_length_;
   std::unique_ptr<Tensor> rnn_states_;
   std::vector<std::unique_ptr<OrtValue>> values_;
   MarianLogits logits_{*this};
+
+  // Active-row EOS compaction state (CPU, num_beams == 1, dynamic batch)
+  bool can_compact_batch_{false};
+  std::vector<size_t> active_batch_indices_;
+  std::vector<int32_t> active_tokens_;
+  size_t encoder_hidden_states_input_index_{~0U};
+  size_t attention_mask_input_index_{~0U};
+  size_t rnn_states_prev_input_index_{~0U};
+  size_t rnn_states_output_index_{~0U};
+  std::vector<size_t> cached_source_projection_input_indices_;
+  std::unique_ptr<OrtValue> compacted_logits_;
+  DeviceSpan<float> scattered_logits_;
 };
 }  // namespace Generators
