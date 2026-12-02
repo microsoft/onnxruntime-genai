@@ -60,6 +60,7 @@ struct MarianModel : Model {
   std::unique_ptr<OrtSessionOptions> encoder_session_options_;
   std::unique_ptr<OrtSession> session_encoder_;  // encoder_decoder_init.onnx
   std::unique_ptr<OrtSession> session_decoder_;  // decoder.onnx
+  DeviceInterface* p_encoder_device_{nullptr};
   struct CachedSourceProjection {
     std::string name;
     std::array<int64_t, 3> shape;
@@ -89,10 +90,11 @@ struct MarianState : State {
   MarianInputIDs decoder_input_ids_{*this};
 
   DefaultPositionInputs attention_mask_;
-  std::unique_ptr<OrtValue> encoder_hidden_states_;
   std::unique_ptr<Tensor> rnn_states_prev_;
   std::unique_ptr<OrtValue> past_key_values_length_;
   std::unique_ptr<Tensor> rnn_states_;
+  size_t rnn_states_prev_input_index_{0};
+  size_t rnn_states_output_index_{0};
   std::vector<std::unique_ptr<OrtValue>> values_;
   MarianLogits logits_{*this};
 };
