@@ -17,6 +17,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  # Temporary Blob Storage exception: keep until CUDA 12.8 is verified at C:\local\cuda_sdk\v12.8 on this runner image.
+  AZCOPY_AUTO_LOGIN_TYPE: MSI
+  AZCOPY_MSI_CLIENT_ID: d712a4c7-a0cf-4e87-af75-31510eba0a8e
   cuda_dir: "${{ github.workspace }}\\cuda_sdk"
   cuda_version: "12.8"
   CUDA_PATH: ${{ github.workspace }}\\cuda_sdk\\v12.8
@@ -53,15 +56,9 @@ jobs:
           cmake-version: '3.31.6'
           cmake-hash: '0f1584e8666cf4a65ec514bd02afe281caabf1d45d2c963f3151c41484f457386aa03273ab25776a670be02725354ce0b46f3a5121857416da37366342a833a0'
 
-      - name: Copy CUDA SDK from runner image cache
-        shell: pwsh
+      - name: Download cuda
         run: |
-          $source = "C:\local\cuda_sdk\v${{ env.cuda_version }}"
-          if (-not (Test-Path -LiteralPath "$source\bin\nvcc.exe")) {
-            throw "CUDA SDK v${{ env.cuda_version }} was not found at $source. It must be preinstalled in the runner image."
-          }
-          New-Item -ItemType Directory -Force -Path "${{ env.cuda_dir }}" | Out-Null
-          Copy-Item -LiteralPath $source -Destination "${{ env.cuda_dir }}" -Recurse -Force
+          azcopy.exe cp --recursive "https://lotusscus.blob.core.windows.net/models/cuda_sdk/v${{ env.cuda_version }}" ${{ env.cuda_dir}}
 
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
         with:
