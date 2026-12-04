@@ -121,6 +121,10 @@ class ResolverTest(unittest.TestCase):
         for repository in (
             "onnxruntimebuildcache.azurecr.io/internal/azureml/onnxruntime/build/cpu",
             "ghcr.io/other/onnxruntime/base/cpu",
+            "ghcr.io/microsoft/onnxruntime/base/",
+            "ghcr.io/microsoft/onnxruntime/base//cpu",
+            "ghcr.io/microsoft/onnxruntime/base/../cpu",
+            "ghcr.io/microsoft/onnxruntime/base/cpu/",
         ):
             with (
                 self.subTest(repository=repository),

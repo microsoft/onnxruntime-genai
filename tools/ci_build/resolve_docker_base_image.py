@@ -29,7 +29,9 @@ def load_manifest():
         repository, digest, tag = (image.get(field) for field in ("repository", "digest", "tag"))
         if not isinstance(repository, str) or not re.fullmatch(r"[a-z0-9._/-]+", repository):
             raise ValueError(f"Invalid repository for image family {family!r}")
-        if not repository.startswith(REPOSITORY_PREFIX):
+        name = repository.removeprefix(REPOSITORY_PREFIX)
+        # Docker repository path grammar: no empty, leading/trailing-separator or '..' components.
+        if name == repository or not re.fullmatch(r"[a-z0-9]+(?:(?:[._/]|__|-+)[a-z0-9]+)*", name):
             raise ValueError(f"Repository for image family {family!r} must start with {REPOSITORY_PREFIX!r}")
         if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
             raise ValueError(f"Invalid digest for image family {family!r}")
