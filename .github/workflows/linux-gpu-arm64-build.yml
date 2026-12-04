@@ -45,8 +45,6 @@ jobs:
           PIP_INDEX_URL: https://pypi.org/simple
         run: |
           set -euo pipefail
-          az login --identity --object-id 161bbca8-9899-4f61-950c-4d556fbcf830
-          az acr login --name onnxruntimebuildcache --subscription 00c06639-6ee4-454e-8058-8d8b1703bd87
           python3 tools/ci_build/get_docker_image.py \
             --dockerfile tools/ci_build/github/linux/docker/manylinux/Dockerfile.manylinux2_34_cuda_13_aarch64 \
             --context tools/ci_build/github/linux/docker/manylinux \
