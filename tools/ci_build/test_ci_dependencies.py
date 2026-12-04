@@ -7,9 +7,12 @@ Run from the repository root: python -m unittest discover -s tools/ci_build -p "
 """
 
 import hashlib
+import io
 import json
 import os
 import re
+import runpy
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -169,6 +172,73 @@ class ToolCacheTest(unittest.TestCase):
         tool_dir = tool_cache.cache_tool("tool", "1.0", "x64", self.url, "sha512", self.sha512, "tool-1.0")
         self.assertFalse((tool_dir / "partial").exists())
         self.assertTrue((tool_dir / "bin" / "tool.txt").exists())
+
+
+class InstallBuildToolsTest(unittest.TestCase):
+    INSTALLER = ACTIONS_DIR / "setup-build-tools" / "install_build_tools.py"
+    CMAKE_VERSION = "3.31.6"
+
+    def run_installer(self, cache, runner_os, machine, vcpkg_hash="0" * 128, archive=None):
+        env = {
+            "RUNNER_OS": runner_os,
+            "RUNNER_TOOL_CACHE": str(cache),
+            "RUNNER_TEMP": str(cache),
+            "GITHUB_PATH": str(cache / "path"),
+            "GITHUB_ENV": str(cache / "env"),
+            "CMAKE_VERSION": self.CMAKE_VERSION,
+            "CMAKE_HASH": "0" * 128,
+            "VCPKG_VERSION": "2025.03.19",
+            "VCPKG_HASH": vcpkg_hash,
+        }
+        real_run = subprocess.run
+        with (
+            mock.patch.dict(os.environ, env),
+            mock.patch.object(sys.stdout, "reconfigure", create=True),
+            mock.patch("platform.machine", return_value=machine),
+            mock.patch(
+                "urllib.request.urlopen",
+                return_value=archive,
+                side_effect=None if archive else AssertionError("Expected a cache hit"),
+            ),
+            mock.patch(
+                "subprocess.run",
+                side_effect=lambda cmd, **kw: real_run(cmd, **kw) if cmd[0] == "cmd" else None,
+            ),
+        ):
+            runpy.run_path(str(self.INSTALLER))
+
+    def make_cached(self, cache, tool, version, arch_key, subdir=""):
+        tool_dir = cache / tool / version / arch_key
+        (tool_dir / subdir).mkdir(parents=True, exist_ok=True)
+        (tool_dir.parent / f"{arch_key}.complete").write_text("")
+        return tool_dir
+
+    def test_linux_arm64_uses_aarch64_cache(self):
+        with tempfile.TemporaryDirectory() as temp:
+            cache = Path(temp)
+            cmake_dir = self.make_cached(cache, "cmake", self.CMAKE_VERSION, "linux-aarch64", "bin")
+            vcpkg_dir = self.make_cached(cache, "vcpkg", "2025.3.19", "linux-aarch64")
+            self.run_installer(cache, "Linux", "aarch64")
+            self.assertEqual((cache / "path").read_text().strip(), str(cmake_dir / "bin"))
+            self.assertEqual((cache / "env").read_text().strip(), f"VCPKG_INSTALLATION_ROOT={vcpkg_dir}")
+
+    @unittest.skipUnless(os.name == "nt", "Requires Windows cmd.exe")
+    def test_windows_vcpkg_bootstrap_with_cmd_special_characters_in_cache_path(self):
+        with tempfile.TemporaryDirectory(prefix="tool cache & (test) ") as temp:
+            cache = Path(temp)
+            self.make_cached(cache, "cmake", self.CMAKE_VERSION, "windows-x86_64", "bin")
+            data = io.BytesIO()
+            with zipfile.ZipFile(data, "w") as zf:
+                zf.writestr(
+                    "vcpkg-2025.03.19/bootstrap-vcpkg.bat",
+                    '@echo off\r\nif not "%~1"=="-disableMetrics" exit /b 1\r\n>vcpkg.exe echo bootstrapped\r\n',
+                )
+            vcpkg_hash = hashlib.sha512(data.getvalue()).hexdigest()
+            data.seek(0)
+            self.run_installer(cache, "Windows", "AMD64", vcpkg_hash, data)
+            vcpkg_dir = cache / "vcpkg" / "2025.3.19" / "windows-x86_64"
+            self.assertEqual((vcpkg_dir / "vcpkg.exe").read_text().strip(), "bootstrapped")
+            self.assertTrue((vcpkg_dir.parent / "windows-x86_64.complete").is_file())
 
 
 class FormatLintCheckTest(unittest.TestCase):

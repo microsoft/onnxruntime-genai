@@ -21,8 +21,8 @@ if PLATFORM == "macos":
     ARCH = "universal"
 elif HOST_ARCH in ("amd64", "x86_64", "x64"):
     ARCH = "x86_64"
-elif HOST_ARCH in ("arm64", "aarch64") and PLATFORM == "windows":
-    ARCH = "arm64"
+elif HOST_ARCH in ("arm64", "aarch64"):
+    ARCH = "arm64" if PLATFORM == "windows" else "aarch64"
 else:
     raise SystemExit(f"Unsupported architecture: {HOST_ARCH} on platform: {PLATFORM}")
 ARCH_KEY = f"{PLATFORM}-{ARCH}"
@@ -50,7 +50,8 @@ def setup_vcpkg(version, sha512):
     def bootstrap(root):
         print(f"Bootstrapping vcpkg in {root}...")
         if PLATFORM == "windows":
-            run("cmd", "/c", root / "bootstrap-vcpkg.bat", "-disableMetrics", cwd=root)
+            # A relative script path avoids cmd.exe misparsing cache paths containing characters such as '&'.
+            run("cmd", "/d", "/c", r".\bootstrap-vcpkg.bat", "-disableMetrics", cwd=root)
         else:
             script = root / "bootstrap-vcpkg.sh"
             script.chmod(script.stat().st_mode | 0o111)
