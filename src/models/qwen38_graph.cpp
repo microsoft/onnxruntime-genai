@@ -800,11 +800,11 @@ bool Qwen38DflashPadsDecodeSteps(int max_batch, int sliding_window, bool skip_sa
   return max_batch == 1 && sliding_window > 0 && skip_sanitizer && runtime_api_version >= 32;
 }
 
-void ValidateQwen38DflashFeatureLayout(size_t aux_width, ONNXTensorElementDataType aux_type) {
-  if (aux_width == kQwen38DflashFeatureWidth && aux_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16) return;
+void ValidateQwen38DflashFeatureLayout(size_t aux_width, ONNXTensorElementDataType aux_type, size_t expected_width) {
+  if (aux_width == expected_width && aux_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16) return;
   throw std::runtime_error("qwen38_graph: the DFlash drafter reads auxiliary hidden states of " + std::to_string(aux_width) +
                            " values of ONNX element type " + std::to_string(static_cast<int>(aux_type)) +
-                           " per row, but the engine produces rows of " + std::to_string(kQwen38DflashFeatureWidth) +
+                           " per row, but the engine produces rows of " + std::to_string(expected_width) +
                            " bfloat16 values (ONNX element type " +
                            std::to_string(static_cast<int>(ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16)) +
                            "); check model.dflash2.inputs.aux_hidden_states");
@@ -978,12 +978,12 @@ void Qwen38GraphEngine::Initialize(bool is_session_recreation) {
         Dflash2Drafter::PoolBlocks(*model_.config_, page_size, static_cast<size_t>(max_batch_)),
         static_cast<size_t>(max_batch_), dflash_pads_decode_steps);
     dflash_->SetPinnedBlockTableWidth(true);
-    ValidateQwen38DflashFeatureLayout(dflash_->AuxHiddenSize(), dflash_->AuxType());
+    ValidateQwen38DflashFeatureLayout(dflash_->AuxHiddenSize(), dflash_->AuxType(), dflash_width_);
     // The slots are drafted one after the other without draining the stream in between.
     dflash_->SetFreshStagingMirrors(max_batch_ > 1);
     dflash_prompt_slot_rows_ = Qwen38DflashPromptSlotRows(fast_->chunk, verify_rows_);
     d_dflash_prompt_ =
-        PlaneBuffer(plane_, static_cast<size_t>(max_batch_) * dflash_prompt_slot_rows_ * kDflashWidth * 2, stream_);
+        PlaneBuffer(plane_, static_cast<size_t>(max_batch_) * dflash_prompt_slot_rows_ * dflash_width_ * 2, stream_);
     const auto& dflash_config = model_.config_->model.dflash2;
     const size_t dflash_context_window =
         dflash_config.sliding_window > 0 ? static_cast<size_t>(dflash_config.sliding_window + dflash_config.block_size) : 0;
@@ -1007,10 +1007,10 @@ void Qwen38GraphEngine::Initialize(bool is_session_recreation) {
       if (max_batch_ > 1) {
         // Pre-size DFlash2 StepTensors for max_batch_ before capturing single-slot / multi-slot graphs.
         const size_t total_aux_rows = static_cast<size_t>(max_batch_) * static_cast<size_t>(verify_rows_);
-        const int64_t aux_shape[2] = {static_cast<int64_t>(total_aux_rows), static_cast<int64_t>(kDflashWidth)};
+        const int64_t aux_shape[2] = {static_cast<int64_t>(total_aux_rows), static_cast<int64_t>(dflash_width_)};
         Tensor aux_warm(model_.p_device_, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
         aux_warm.ort_tensor_ = OrtValue::CreateTensor(
-            *memory_info_, d_dflash_prompt_.data(), total_aux_rows * kDflashWidth * 2,
+            *memory_info_, d_dflash_prompt_.data(), total_aux_rows * dflash_width_ * 2,
             std::span<const int64_t>(aux_shape, 2), ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
         std::vector<Dflash2Drafter::Feed> warm_feeds(max_batch_);
         for (int b = 0; b < max_batch_; ++b) {
@@ -1326,7 +1326,11 @@ void Qwen38GraphEngine::BuildTarget() {
   }
   ValidateQwen38BatchedVerifyRows(static_cast<size_t>(max_batch_), verify_rows_);
   if (info.HasOutput("aux_hidden_states")) {
-    d_dflash_step_aux_ = PlaneBuffer(plane_, static_cast<size_t>(max_batch_) * verify_rows_ * kDflashWidth * 2, stream_);
+    const auto aux_shape = info.GetOutputShape("aux_hidden_states");
+    if (!aux_shape.empty() && aux_shape.back() > 0) {
+      dflash_width_ = static_cast<size_t>(aux_shape.back());
+    }
+    d_dflash_step_aux_ = PlaneBuffer(plane_, static_cast<size_t>(max_batch_) * verify_rows_ * dflash_width_ * 2, stream_);
   }
   // A verify step writes verify_rows_ rows past the committed length, so a store no longer than ReservedTail() could not hold
   // even an empty request: model.qwen38_graph.kv_capacity is validated against the smallest tail (kReservedTail) only.
@@ -1683,7 +1687,7 @@ void Qwen38GraphEngine::BuildTarget() {
         else if (name == "next_tokens")
           t = add_own(name, {1, rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64);
         else if (name == "aux_hidden_states") {
-          t = add_view(name, d_dflash_step_aux_.data(), {1, rows, int64_t(kDflashWidth)},
+          t = add_view(name, d_dflash_step_aux_.data(), {1, rows, int64_t(dflash_width_)},
                        ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
           d.auxiliary = t->ptr;
         } else
@@ -1852,7 +1856,7 @@ void Qwen38GraphEngine::BuildTarget() {
             else if (name == "next_tokens")
               t = add_scratch(name, {B, rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64);
             else if (name == "aux_hidden_states") {
-              t = add_view(name, d_dflash_step_aux_slot(first_slot), {B, rows, int64_t(kDflashWidth)},
+              t = add_view(name, d_dflash_step_aux_slot(first_slot), {B, rows, int64_t(dflash_width_)},
                            ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
               d.auxiliary = t->ptr;
             } else
@@ -2066,7 +2070,7 @@ void Qwen38GraphEngine::DescribeState() {
     state_description_->BindBuffer("draft_features", [this] {
       const auto saved = slot_dflash_prompt_[0].SavedChunk();
       return StateCheckpointDescription::Buffer{
-          d_dflash_prompt_.data(), d_dflash_prompt_.size(), {static_cast<int64_t>(d_dflash_prompt_.size() / (2 * kDflashWidth)), kDflashWidth}, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16, {StateCheckpointLayout::Kind::Sequence, 0}, 0, saved ? saved->rows : 0};
+          d_dflash_prompt_.data(), d_dflash_prompt_.size(), {static_cast<int64_t>(d_dflash_prompt_.size() / (2 * dflash_width_)), static_cast<int64_t>(dflash_width_)}, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16, {StateCheckpointLayout::Kind::Sequence, 0}, 0, saved ? saved->rows : 0};
     });
     state_description_->BindValue<std::optional<Qwen38DflashPromptFeatures::Chunk>>(
         [this] { return slot_dflash_prompt_[0].SavedChunk(); },
@@ -2748,10 +2752,10 @@ void Qwen38GraphEngine::DraftSlot(int slot, const uint8_t* features, size_t rows
                                   int32_t anchor, bool propose) {
   if (!features || rows == 0) throw std::runtime_error("DFlash experiment requires committed feature rows");
   if (!plane_.dflash_select) SyncStream();
-  const int64_t shape[2] = {int64_t(rows), int64_t(kDflashWidth)};
+  const int64_t shape[2] = {int64_t(rows), int64_t(dflash_width_)};
   Tensor auxiliary(model_.p_device_, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
   auxiliary.ort_tensor_ = OrtValue::CreateTensor(*memory_info_, const_cast<uint8_t*>(features),
-                                                 rows * kDflashWidth * 2, std::span<const int64_t>(shape, 2),
+                                                 rows * dflash_width_ * 2, std::span<const int64_t>(shape, 2),
                                                  ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
   Dflash2Drafter::Feed feed{};
   feed.request = const_cast<Request*>(SlotRequestKey(slot));
@@ -3044,10 +3048,10 @@ void Qwen38GraphEngine::AdvanceBatchDecode(std::span<const size_t> active_slots,
   if (dflash_) {
     if (!plane_.dflash_select) SyncStream();
     const size_t total_aux_rows = static_cast<size_t>(max_batch_ * verify_rows_);
-    const int64_t aux_shape[2] = {static_cast<int64_t>(total_aux_rows), static_cast<int64_t>(kDflashWidth)};
+    const int64_t aux_shape[2] = {static_cast<int64_t>(total_aux_rows), static_cast<int64_t>(dflash_width_)};
     Tensor auxiliary(model_.p_device_, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
     auxiliary.ort_tensor_ = OrtValue::CreateTensor(
-        *memory_info_, d_dflash_step_aux_.data(), total_aux_rows * kDflashWidth * 2,
+        *memory_info_, d_dflash_step_aux_.data(), total_aux_rows * dflash_width_ * 2,
         std::span<const int64_t>(aux_shape, 2), ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
     std::vector<Dflash2Drafter::Feed> feeds;
     feeds.reserve(next_active_indices.size());

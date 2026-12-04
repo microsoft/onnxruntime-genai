@@ -666,10 +666,23 @@ def apply_precision_config_to_package(
         write_text_replacing(pool_path, "\n".join(pool_lines) + "\n")
 
     # 3. Optional FP32 GDN gate projections & FP32 Indexer projections (packed into attn_consts.data)
+    qmoe_layer_count = sum(1 for n in model.graph.node if n.domain == "com.microsoft" and n.op_type == "QMoE")
+    num_layers = qmoe_layer_count if qmoe_layer_count > 0 else 48
+    qsa_layers = sorted(
+        int(m.group(1))
+        for n in model.graph.node
+        if n.op_type == "PackedSparseAttentionIndexer"
+        for m in (re.search(r"layers\.(\d+)/", n.name),)
+        if m is not None
+    )
+    if not qsa_layers:
+        qsa_layers = list(range(3, num_layers, 4))
+    qsa_layer_set = set(qsa_layers)
+
     if pcfg.gdn_gate_dtype == "fp32" or pcfg.indexer_dtype == "fp32":
-        for lid in range(48):
+        for lid in range(num_layers):
             lpfx = f"model.language_model.layers.{lid}"
-            if lid % 4 != 3 and pcfg.gdn_gate_dtype == "fp32":
+            if lid not in qsa_layer_set and pcfg.gdn_gate_dtype == "fp32":
                 w_a = np.ascontiguousarray(
                     hf_reader.read_bf16_tensor(f"{lpfx}.linear_attn.in_proj_a.weight").float().numpy().T,
                     dtype=np.float32,
@@ -690,7 +703,7 @@ def apply_precision_config_to_package(
                     TensorProto.FLOAT,
                     list(w_b.shape),
                 )
-            elif lid % 4 == 3 and pcfg.indexer_dtype == "fp32":
+            elif lid in qsa_layer_set and pcfg.indexer_dtype == "fp32":
                 w_iqk = np.ascontiguousarray(
                     hf_reader.read_bf16_tensor(f"{lpfx}.self_attn.indexer.index_qk_proj.weight").float().numpy().T,
                     dtype=np.float32,
@@ -704,7 +717,7 @@ def apply_precision_config_to_package(
 
     # 3b. Optional FP16 QSA V (`v_rc5_fp16`), K/V (`kv_fp16`), or Q/K/V/O (`fp16`) projections (packed into attn_consts.data)
     if pcfg.qsa_qkv_dtype == "v_rc5_fp16":
-        for lid in range(3, 48, 4):
+        for lid in qsa_layers:
             lpfx = f"model.language_model.layers.{lid}"
             w_v_hf = hf_reader.read_bf16_tensor(f"{lpfx}.self_attn.v_proj.weight")
             v_rows, v_cols = int(w_v_hf.shape[0]), int(w_v_hf.shape[1])
@@ -724,7 +737,7 @@ def apply_precision_config_to_package(
             )
     elif pcfg.qsa_qkv_dtype == "kv_fp16":
         kv_split_dims = [512, 512]
-        for lid in range(3, 48, 4):
+        for lid in qsa_layers:
             lpfx = f"model.language_model.layers.{lid}"
             w_k = hf_reader.read_bf16_tensor(f"{lpfx}.self_attn.k_proj.weight").float().numpy().astype(np.float16).T
             w_v = hf_reader.read_bf16_tensor(f"{lpfx}.self_attn.v_proj.weight").float().numpy().astype(np.float16).T
@@ -738,7 +751,7 @@ def apply_precision_config_to_package(
         )
     elif pcfg.qsa_qkv_dtype == "fp16":
         qkv_split_dims = [12288, 512, 512]
-        for lid in range(3, 48, 4):
+        for lid in qsa_layers:
             lpfx = f"model.language_model.layers.{lid}"
             w_q = hf_reader.read_bf16_tensor(f"{lpfx}.self_attn.q_proj.weight").float().numpy().astype(np.float16).T
             w_k = hf_reader.read_bf16_tensor(f"{lpfx}.self_attn.k_proj.weight").float().numpy().astype(np.float16).T

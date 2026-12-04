@@ -2168,14 +2168,17 @@ TEST(Qwen38GraphConfigTest, HeadR2CapturesGraphsWhenItsMergedSessionOptionsDo) {
 TEST(Qwen38DflashFeatureLayoutTest, OnlyTheRowsTheEngineProducesAreAccepted) {
   EXPECT_NO_THROW(ValidateQwen38DflashFeatureLayout(kQwen38DflashFeatureWidth, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16));
   EXPECT_NO_THROW(ValidateQwen38DflashFeatureLayout(12800, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16));
+  // Qwen4-35B-A3B extracts 5 target layers * 2048 hidden_size = 10240.
+  EXPECT_NO_THROW(ValidateQwen38DflashFeatureLayout(10240, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16, 10240));
 }
 
 // Propose slices the engine's feature buffer with the stride of the drafter's own input, so any other width or element type
 // would read outside every row. The message names what the drafter declares and what the engine produces.
 TEST(Qwen38DflashFeatureLayoutTest, ADrafterOfAnotherWidthOrTypeIsRefusedAtLoad) {
-  const auto message_of = [](size_t width, ONNXTensorElementDataType type) {
+  const auto message_of = [](size_t width, ONNXTensorElementDataType type,
+                             size_t expected_width = kQwen38DflashFeatureWidth) {
     try {
-      ValidateQwen38DflashFeatureLayout(width, type);
+      ValidateQwen38DflashFeatureLayout(width, type, expected_width);
     } catch (const std::runtime_error& e) {
       return std::string{e.what()};
     }
@@ -2184,6 +2187,9 @@ TEST(Qwen38DflashFeatureLayoutTest, ADrafterOfAnotherWidthOrTypeIsRefusedAtLoad)
   const std::string wider = message_of(kQwen38DflashFeatureWidth * 2, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
   EXPECT_NE(wider.find("25600"), std::string::npos) << wider;
   EXPECT_NE(wider.find("12800"), std::string::npos) << wider;
+  const std::string qwen4_mismatch = message_of(12800, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16, 10240);
+  EXPECT_NE(qwen4_mismatch.find("12800"), std::string::npos) << qwen4_mismatch;
+  EXPECT_NE(qwen4_mismatch.find("10240"), std::string::npos) << qwen4_mismatch;
   EXPECT_FALSE(message_of(kQwen38DflashFeatureWidth - 1, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16).empty());
   EXPECT_FALSE(message_of(kQwen38DflashFeatureWidth + 1, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16).empty());
   EXPECT_FALSE(message_of(0, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16).empty());
