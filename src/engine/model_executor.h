@@ -68,6 +68,7 @@ struct ModelExecutor {
    * committing is token-wise and a match only ends the turn, so nothing has to be rolled back.
    */
   virtual bool SelectsOwnTokens() const { return false; }
+  virtual bool SupportsSampling() const { return !SelectsOwnTokens(); }
 
   /**
    * @brief Rejects, before any Request mutation, a turn this executor cannot serve.

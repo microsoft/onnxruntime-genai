@@ -675,6 +675,10 @@ struct Qwen38GraphEngine final : Qwen38DecodeDevice {
   // of the last token in d_last_hidden_ and its argmax in PendingToken().
   void PrefillChunk(std::span<const int32_t> tokens) override;
   int32_t PendingToken() const override { return pending_; }
+  bool SupportsSampling() const override { return true; }
+  void SetTokenSampler(size_t slot, TokenSampler sampler) override;
+  void SetSampledDraftCallbacks(size_t slot, SampledDraftCallbacks callbacks) override;
+  int32_t SelectPendingToken(size_t slot) override;
   size_t PrefillChunkTokens() const override;
   void ExpectPrefillTokens(size_t total_tokens) override { run_hints_.ExpectPrefillTokens(total_tokens); }
   // The prompt length of the turn of `slot`, kept as the slot's own state and handed to ORT only by the Runs that ingest
@@ -751,6 +755,22 @@ struct Qwen38GraphEngine final : Qwen38DecodeDevice {
   void BuildHeadR2();
   void BuildFastPrefill();
   void StepPrefill(std::span<const int32_t> tokens);
+  std::vector<float> ReadLogits(const void* logits, ONNXTensorElementDataType type, size_t row);
+  void ConvertLogitsRow(const uint8_t* raw_row, ONNXTensorElementDataType type, std::vector<float>& out) const;
+  void SaveSamplingLogits(OrtIoBinding& binding, size_t slot, size_t row);
+  bool SampledDflashActive(int slot) const;
+  void ClearSampledDraftState(int slot);
+  void DraftSampledSlot(int slot, const uint8_t* features, size_t rows, size_t position, int32_t anchor);
+  void EnqueueSampledStep(int slot);
+  Qwen38CycleRecord WaitSampledStep(int slot);
+  std::array<TokenSampler, kMaxBatch> token_samplers_;
+  std::array<SampledDraftCallbacks, kMaxBatch> sampled_draft_callbacks_;
+  std::array<std::vector<int32_t>, kMaxBatch> sampled_draft_tokens_;
+  std::array<std::vector<std::vector<int32_t>>, kMaxBatch> sampled_draft_dist_indices_;
+  std::array<std::vector<std::vector<float>>, kMaxBatch> sampled_draft_dist_probs_;
+  std::array<bool, kMaxBatch> sampled_inflight_{};
+  std::array<std::vector<float>, kMaxBatch> sampling_logits_;
+  std::array<PlaneBuffer, kMaxBatch> sampled_logits_device_;
   void FastAppend(std::span<const int32_t> tokens);
   void FastAppendSlot(int slot, std::span<const int32_t> tokens);
   void FastHandoff(size_t slot_idx = 0);

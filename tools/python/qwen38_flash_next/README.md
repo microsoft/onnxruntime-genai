@@ -91,7 +91,7 @@ engine = og.Engine(model)
 buffer = engine.create_event_buffer(16)
 request = engine.create_request()
 turn = og.TurnOptions(request)
-turn.set_do_sample(False)                  # greedy only
+turn.set_do_sample(False)                  # greedy DFlash/MTP fast path; True uses lossless sampled DFlash2 (or target-only without DFlash2)
 turn.set_max_generated_tokens(256)
 request.begin_turn(prompt_tokens, turn)
 while engine.has_pending_requests():
@@ -173,8 +173,18 @@ an instantly answering device.
 
 ## Limitations (each is a clear error)
 
-* Greedy only (the device loop verifies drafts by argmax): sampling, repetition penalty, no-repeat n-grams,
-  `min_generated_tokens`, seeds and guidance are rejected by `BeginTurn`.
+* Sampled turns (`do_sample=true`, unless `top_k=1` or `temperature=0`) use the shared GenAI
+  temperature/top-k/top-p sampler and Request-owned RNG. The first token is sampled from the last prompt
+  row. When DFlash2 is attached and `model.dflash2.sampled_proposal` is not `"none"`, sampled turns draft
+  speculative blocks (`lattice`, `independent`, or `greedy_path`) and verify all `verify_rows` target
+  logit rows via lossless rejection sampling (or target-draw matching for `greedy_path`), replaying
+  compact recurrent/indexer state for the committed prefix. Without DFlash2 (or with
+  `sampled_proposal: "none"`), sampled turns decode one target row per step. Greedy turns retain the
+  device-side DFlash/MTP fast path. Sampling skips prefix snapshots so restored argmax predictions cannot
+  replace the sampled first token. Model-configured `search.random_seed` controls the request-local RNG
+  streams; per-turn seeds remain unsupported. Identical logits reproduce the same draws, but
+  floating-point differences from batching or CPU/GPU placement can change the text.
+* Repetition penalty, no-repeat n-grams, `min_generated_tokens`, per-turn seeds and guidance are rejected by `BeginTurn`.
 * One resident Request per slot (`model.qwen38_graph.max_batch_size`, default 1); further Requests queue behind the resident ones.
   One Engine per model at a time.
 * No prefix cache and no caller-supplied draft tokens.

@@ -9,10 +9,12 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "span.h"
 
@@ -118,7 +120,39 @@ struct Qwen38DecodeStats {
 // The loop the Engine executor drives. Single-threaded: every method runs on the Engine owner thread.
 class Qwen38DecodeDevice {
  public:
+  using TokenSampler = std::function<int32_t(std::span<const float>)>;
+  struct SampledDraftVerification {
+    int32_t token{};
+    bool accepted{};
+    bool is_stop{};
+  };
+  using LatticeDraftSampler = std::function<void(
+      size_t top_k, std::span<const int32_t> candidate_ids, std::span<const float> scores,
+      size_t steps, std::vector<int32_t>& out_tokens,
+      std::vector<std::vector<int32_t>>& out_dist_indices,
+      std::vector<std::vector<float>>& out_dist_probs)>;
+  using DistributionDraftSampler = std::function<int32_t(
+      std::span<const int32_t> indices, std::span<const float> probs)>;
+  using DraftVerifier = std::function<SampledDraftVerification(
+      std::span<const float> logits, int32_t draft_token,
+      std::span<const int32_t> draft_indices, std::span<const float> draft_probs)>;
+  struct SampledDraftCallbacks {
+    LatticeDraftSampler sample_lattice;
+    DistributionDraftSampler sample_distribution;
+    DraftVerifier verify_draft;
+    explicit operator bool() const noexcept { return static_cast<bool>(verify_draft); }
+  };
   virtual ~Qwen38DecodeDevice() = default;
+  virtual bool SupportsSampling() const { return false; }
+  virtual void SetTokenSampler(size_t slot, TokenSampler sampler) {
+    if (sampler) throw std::logic_error("This Qwen device does not support sampling.");
+    (void)slot;
+  }
+  virtual void SetSampledDraftCallbacks(size_t slot, SampledDraftCallbacks callbacks) {
+    (void)slot;
+    (void)callbacks;
+  }
+  virtual int32_t SelectPendingToken(size_t slot) { return PendingTokenSlot(slot); }
 
   // Fatal execution invalidates mutable state across Engine leases; reset does not recover it.
   virtual void MarkContextFailed() noexcept {}

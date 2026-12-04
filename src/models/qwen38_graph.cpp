@@ -2157,6 +2157,11 @@ void Qwen38GraphEngine::Reset() {
     slot_draft_shared_[s] = false;
     slot_target_group_[s] = 0;
     slot_inflight_dirs_[s] = nullptr;
+    token_samplers_[s] = {};
+    sampled_draft_callbacks_[s] = {};
+    ClearSampledDraftState(s);
+    sampled_inflight_[s] = false;
+    sampling_logits_[s].clear();
   }
   inflight_ = false;
   decode_started_ = false;
@@ -2210,6 +2215,11 @@ void Qwen38GraphEngine::ResetSlot(size_t slot_idx) {
   slot_draft_shared_[s] = false;
   slot_target_group_[s] = 0;
   slot_inflight_dirs_[s] = nullptr;
+  token_samplers_[s] = {};
+  sampled_draft_callbacks_[s] = {};
+  ClearSampledDraftState(s);
+  sampled_inflight_[s] = false;
+  sampling_logits_[s].clear();
   if (s == 0) {
     seq_ = 0;
     ledger_.Reset();
@@ -2415,6 +2425,101 @@ int32_t Qwen38GraphEngine::PendingTokenSlot(size_t slot_idx) const {
   return (max_batch_ == 1 && slot_idx == 0) ? pending_ : slot_pending_[slot_idx];
 }
 
+void Qwen38GraphEngine::ClearSampledDraftState(int slot) {
+  sampled_draft_tokens_[slot].clear();
+  sampled_draft_dist_indices_[slot].clear();
+  sampled_draft_dist_probs_[slot].clear();
+}
+
+bool Qwen38GraphEngine::SampledDflashActive(int slot) const {
+  return dflash_ && fold_ && verify_rows_ > 1 && token_samplers_[slot] &&
+         sampled_draft_callbacks_[slot] && !force_reject_ &&
+         model_.config_->model.dflash2.sampled_proposal != Config::Model::Dflash2::SampledProposal::None;
+}
+
+void Qwen38GraphEngine::SetTokenSampler(size_t slot, TokenSampler sampler) {
+  if (slot >= MaxBatchSize()) throw std::out_of_range("qwen38_graph: sampling slot out of range");
+  if (sampler && max_batch_ > 1) {
+    const size_t rows = fold_ ? static_cast<size_t>(verify_rows_) : 1;
+    const size_t bytes = rows * static_cast<size_t>(vocab_) *
+                         Qwen38DenseLogitsElementBytes(model_.session_info_.GetOutputDataType("logits"));
+    if (!sampled_logits_device_[slot].data() || sampled_logits_device_[slot].size() < bytes) {
+      sampled_logits_device_[slot] = PlaneBuffer(plane_, bytes, stream_);
+    }
+  }
+  token_samplers_[slot] = std::move(sampler);
+  sampling_logits_[slot].clear();
+  if (!token_samplers_[slot]) {
+    sampled_draft_callbacks_[slot] = {};
+    ClearSampledDraftState(static_cast<int>(slot));
+  }
+}
+
+void Qwen38GraphEngine::SetSampledDraftCallbacks(size_t slot, SampledDraftCallbacks callbacks) {
+  if (slot >= MaxBatchSize()) throw std::out_of_range("qwen38_graph: sampling slot out of range");
+  sampled_draft_callbacks_[slot] = std::move(callbacks);
+  if (!sampled_draft_callbacks_[slot]) {
+    ClearSampledDraftState(static_cast<int>(slot));
+  }
+}
+
+void Qwen38GraphEngine::ConvertLogitsRow(const uint8_t* raw_row, ONNXTensorElementDataType type,
+                                         std::vector<float>& out) const {
+  const size_t element_bytes = Qwen38DenseLogitsElementBytes(type);
+  out.resize(static_cast<size_t>(vocab_));
+  if (type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
+    std::memcpy(out.data(), raw_row, out.size() * sizeof(float));
+    return;
+  }
+  for (size_t i = 0; i < out.size(); ++i) {
+    uint16_t bits;
+    std::memcpy(&bits, raw_row + i * element_bytes, sizeof(bits));
+    const uint32_t expanded = static_cast<uint32_t>(bits) << 16;
+    std::memcpy(&out[i], &expanded, sizeof(float));
+  }
+}
+
+std::vector<float> Qwen38GraphEngine::ReadLogits(const void* logits, ONNXTensorElementDataType type, size_t row) {
+  const size_t element_bytes = Qwen38DenseLogitsElementBytes(type);
+  const size_t row_bytes = static_cast<size_t>(vocab_) * element_bytes;
+  std::vector<uint8_t> raw(row_bytes);
+  plane_.Check(plane_.memcpy_d2h(raw.data(), static_cast<const uint8_t*>(logits) + row * row_bytes,
+                                 row_bytes, stream_),
+               "read sampling logits");
+  SyncStream();
+  std::vector<float> values;
+  ConvertLogitsRow(raw.data(), type, values);
+  return values;
+}
+
+void Qwen38GraphEngine::SaveSamplingLogits(OrtIoBinding& binding, size_t slot, size_t row) {
+  if (!token_samplers_[slot]) return;
+  const auto names = binding.GetOutputNames();
+  const auto values = binding.GetOutputValues();
+  const auto it = std::find(names.begin(), names.end(), "logits");
+  if (it == names.end()) throw std::runtime_error("qwen38_graph: sampling requires prefill logits");
+  const auto& value = values.at(static_cast<size_t>(it - names.begin()));
+  const auto info = value->GetTensorTypeAndShapeInfo();
+  const auto shape = info->GetShape();
+  if (shape.empty() || shape.back() != vocab_ ||
+      row >= info->GetElementCount() / static_cast<size_t>(vocab_)) {
+    throw std::runtime_error("qwen38_graph: invalid prefill sampling logits shape");
+  }
+  sampling_logits_[slot] = ReadLogits(value->GetTensorMutableRawData(),
+                                      info->GetElementType(), row);
+}
+
+int32_t Qwen38GraphEngine::SelectPendingToken(size_t slot) {
+  if (slot >= MaxBatchSize()) throw std::out_of_range("qwen38_graph: sampling slot out of range");
+  if (token_samplers_[slot]) {
+    if (sampling_logits_[slot].empty()) throw std::logic_error("qwen38_graph: missing prompt sampling logits");
+    slot_pending_[slot] = token_samplers_[slot](sampling_logits_[slot]);
+    sampling_logits_[slot].clear();
+    if (slot == 0) pending_ = slot_pending_[0];
+  }
+  return PendingTokenSlot(slot);
+}
+
 void Qwen38GraphEngine::StepPrefill(std::span<const int32_t> tokens) {
   if (decode_started_) throw std::logic_error("qwen38_graph: PrefillChunk after decoding started");
   const size_t n = tokens.size();
@@ -2461,6 +2566,10 @@ void Qwen38GraphEngine::StepPrefill(std::span<const int32_t> tokens) {
     i += step;
     last = &d;
     last_row = static_cast<int>(step - 1);
+  }
+  if (token_samplers_[0]) {
+    sampling_logits_[0] = ReadLogits(last->logits, model_.session_info_.GetOutputDataType("logits"),
+                                     static_cast<size_t>(last_row));
   }
   plane_.Check(plane_.memcpy_d2d(d_last_hidden_.data(), last->hidden + static_cast<size_t>(last_row) * row_bytes, row_bytes,
                                  stream_),
@@ -2739,6 +2848,229 @@ void Qwen38GraphEngine::EnqueueStep() {
   inflight_ = true;
 }
 
+void Qwen38GraphEngine::DraftSampledSlot(int slot, const uint8_t* features, size_t rows, size_t position,
+                                         int32_t anchor) {
+  ClearSampledDraftState(slot);
+  if (!features || rows == 0) throw std::runtime_error("DFlash sampled decode requires committed feature rows");
+  const size_t num_spec = static_cast<size_t>(verify_rows_ - 1);
+  if (num_spec == 0 || num_spec > 7) {
+    throw std::runtime_error("DFlash sampled decode requires 1..7 speculative draft slots");
+  }
+  SyncStream();
+  const int64_t shape[2] = {int64_t(rows), int64_t(kDflashWidth)};
+  Tensor auxiliary(model_.p_device_, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
+  auxiliary.ort_tensor_ = OrtValue::CreateTensor(*memory_info_, const_cast<uint8_t*>(features),
+                                                 rows * kDflashWidth * 2, std::span<const int64_t>(shape, 2),
+                                                 ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
+  using SampledProposal = Config::Model::Dflash2::SampledProposal;
+  const SampledProposal proposal = model_.config_->model.dflash2.sampled_proposal;
+  Dflash2Drafter::Feed feed{};
+  feed.request = const_cast<Request*>(SlotRequestKey(slot));
+  feed.aux_row_count = rows;
+  feed.first_position = position;
+  feed.anchor_token = anchor;
+  feed.draft_eligible = true;
+  feed.wants_drafts = true;
+  feed.wants_lattice = (proposal == SampledProposal::Lattice);
+  feed.wants_independent_sampling = (proposal == SampledProposal::Independent);
+
+  std::vector<std::vector<int32_t>> drafts;
+  std::vector<std::vector<TargetTokenSelection>> draft_distributions;
+  std::vector<Dflash2Lattice> lattices;
+  if (!dflash_->Propose(auxiliary, {&feed, 1}, drafts,
+                        feed.wants_independent_sampling ? &draft_distributions : nullptr,
+                        feed.wants_lattice ? &lattices : nullptr,
+                        /*device_selection=*/false)) {
+    throw std::runtime_error("DFlash sampled decode could not ingest the committed target features");
+  }
+
+  auto& out_tokens = sampled_draft_tokens_[slot];
+  auto& out_indices = sampled_draft_dist_indices_[slot];
+  auto& out_probs = sampled_draft_dist_probs_[slot];
+  const auto& callbacks = sampled_draft_callbacks_[slot];
+
+  if (proposal == SampledProposal::Lattice) {
+    if (lattices.size() != 1 || lattices[0].Steps() < num_spec || !callbacks.sample_lattice) {
+      throw std::runtime_error("DFlash sampled decode received an incomplete lattice proposal");
+    }
+    callbacks.sample_lattice(lattices[0].top_k, lattices[0].candidate_ids, lattices[0].scores, num_spec,
+                             out_tokens, out_indices, out_probs);
+  } else if (proposal == SampledProposal::Independent) {
+    if (draft_distributions.size() != 1 || draft_distributions[0].size() < num_spec ||
+        !callbacks.sample_distribution) {
+      throw std::runtime_error("DFlash sampled decode received incomplete independent draft distributions");
+    }
+    out_tokens.reserve(num_spec);
+    out_indices.reserve(num_spec);
+    out_probs.reserve(num_spec);
+    for (size_t i = 0; i < num_spec; ++i) {
+      const auto& dist = draft_distributions[0][i];
+      out_tokens.push_back(callbacks.sample_distribution(dist.indices, dist.probs));
+      out_indices.push_back(dist.indices);
+      out_probs.push_back(dist.probs);
+    }
+  } else {
+    if (drafts.size() != 1 || drafts[0].size() < num_spec) {
+      throw std::runtime_error("DFlash sampled decode received an incomplete greedy-path proposal");
+    }
+    out_tokens.assign(drafts[0].begin(), drafts[0].begin() + static_cast<ptrdiff_t>(num_spec));
+  }
+
+  if (out_tokens.size() != num_spec) {
+    throw std::runtime_error("DFlash sampled decode produced an unexpected draft count");
+  }
+  slot_draft_shared_[slot] = false;
+  constexpr int kDraftCtlSlots[7] = {2, 8, 9, 10, 11, 12, 13};
+  for (size_t i = 0; i < num_spec; ++i) {
+    const int64_t d = out_tokens[i];
+    WriteCtlSlot(slot, kDraftCtlSlots[i], {&d, 1});
+  }
+}
+
+void Qwen38GraphEngine::EnqueueSampledStep(int slot) {
+  auto& ledger = max_batch_ == 1 ? ledger_ : slot_ledgers_[slot];
+  const int rows = fold_ ? verify_rows_ : 1;
+  const bool with_drafts = fold_ && !sampled_draft_tokens_[slot].empty();
+  ledger.RequireRoom(rows, "the next sampled step");
+  const int64_t state[2] = {PendingTokenSlot(static_cast<size_t>(slot)), static_cast<int64_t>(ledger.Length())};
+  WriteCtlSlot(slot, 0, state);
+  const int bank = max_batch_ == 1 ? ledger.Bank() : bank_phase_;
+  Direction* direction;
+  if (max_batch_ > 1) {
+    // Batched prep treats muted slots as idle; mute only the fold commit, not input preparation.
+    MutedPrefillSlot(slot, false);
+    PrepBatch(1, slot);
+    MutedPrefillSlot(slot, true);
+    direction = &BatchDirection(slot, 1, bank);
+    RunTarget(*direction, nullptr, Qwen38SlotBit(static_cast<size_t>(slot)));
+  } else if (with_drafts) {
+    const RowInputs& in = inputs_[verify_rows_ - 1];
+    MutedPrefillSlot(slot, false);
+    plane_.Check(plane_.prep(stream_, params_dev_.data(), ctl_.data(), ctl_.data() + 8, -verify_rows_,
+                             ctx_commit_.data(), ctx_a_.data(), in.input_ids, in.position_ids, in.committed,
+                             past_pos_, in.ple, ctl_.data()),
+                 "prepare the sampled fold rows");
+    if (in.inputs_embeds) {
+      plane_.EmbedRows(stream_, model_.EmbeddingTable(), in.input_ids, in.inputs_embeds, verify_rows_);
+    }
+    MutedPrefillSlot(slot, true);
+    RunTarget(verify_rows_, bank);
+    direction = &dirs_[verify_rows_ - 1][bank];
+  } else {
+    MutedPrefillSlot(slot, true);
+    for (int r = 0; r < rows; ++r) {
+      PrepRow(rows, r, ctl_.data(), ctl_.data() + 8, r,
+              r == 0 ? ctx_commit_.data() : ctx_a_.data() + 16 * (r - 1),
+              ctx_a_.data() + 16 * r);
+    }
+    RunTarget(rows, bank);
+    direction = &dirs_[rows - 1][bank];
+  }
+  if (max_batch_ > 1) {
+    PlaneBuffer& snapshot = sampled_logits_device_[slot];
+    plane_.Check(plane_.memcpy_d2d(snapshot.data(), direction->logits, snapshot.size(), stream_),
+                 "save sampled logits");
+  }
+  plane_.or_status(stream_, direction->status, static_cast<int>(direction->status_count), ctl_slot(slot));
+  slot_inflight_dirs_[slot] = direction;
+  slot_target_group_[slot] = static_cast<size_t>(slot);
+  sampled_inflight_[slot] = true;
+  inflight_ = true;
+}
+
+Qwen38CycleRecord Qwen38GraphEngine::WaitSampledStep(int slot) {
+  const auto* direction = slot_inflight_dirs_[slot];
+  if (ReadCtlSlot(slot, 5) != 0) CheckDeviceStatus("sampled decode", direction);
+  const auto& ledger = max_batch_ == 1 ? ledger_ : slot_ledgers_[slot];
+  const auto logits_type = model_.session_info_.GetOutputDataType("logits");
+  const void* logits_data = max_batch_ == 1 ? direction->logits : sampled_logits_device_[slot].data();
+
+  if (token_samplers_[slot] && !sampled_draft_tokens_[slot].empty() && sampled_draft_callbacks_[slot]) {
+    const auto drafts = sampled_draft_tokens_[slot];
+    const auto dist_indices = sampled_draft_dist_indices_[slot];
+    const auto dist_probs = sampled_draft_dist_probs_[slot];
+    ClearSampledDraftState(slot);
+    const size_t k = drafts.size();
+    const size_t total_rows = k + 1;
+    const size_t row_bytes = static_cast<size_t>(vocab_) * Qwen38DenseLogitsElementBytes(logits_type);
+    std::vector<uint8_t> raw(total_rows * row_bytes);
+    plane_.Check(plane_.memcpy_d2h(raw.data(), logits_data, raw.size(), stream_), "read sampled verify logits");
+    SyncStream();
+
+    std::vector<float> logits;
+    std::array<int64_t, 8> preds{};
+    int accepted_count = 0;
+    bool ended_early = false;
+    for (size_t j = 0; j < k; ++j) {
+      ConvertLogitsRow(raw.data() + j * row_bytes, logits_type, logits);
+      std::span<const int32_t> q_idx;
+      std::span<const float> q_prob;
+      if (j < dist_indices.size() && j < dist_probs.size()) {
+        q_idx = dist_indices[j];
+        q_prob = dist_probs[j];
+      }
+      const auto ver = sampled_draft_callbacks_[slot].verify_draft(logits, drafts[j], q_idx, q_prob);
+      preds[j] = ver.token;
+      if (!ver.accepted || ver.is_stop) {
+        ended_early = true;
+        break;
+      }
+      ++accepted_count;
+    }
+    if (!ended_early) {
+      ConvertLogitsRow(raw.data() + k * row_bytes, logits_type, logits);
+      preds[k] = token_samplers_[slot](logits);
+    }
+
+    const size_t step = static_cast<size_t>(accepted_count + 1);
+    const int64_t new_pending = preds[step - 1];
+    const int64_t state[2] = {new_pending, static_cast<int64_t>(ledger.Length() + step)};
+    WriteCtlSlot(slot, 0, state);
+    plane_.Check(plane_.memcpy_d2d(ctx_commit_slot(slot), ctx_a_slot(slot) + 16 * (step - 1), 16, stream_),
+                 "commit sampled speculative context");
+    MutedPrefillSlot(slot, false);
+    sampled_inflight_[slot] = false;
+
+    Qwen38CycleRecord record;
+    record.pred0 = preds[0];
+    record.pred1 = preds[1];
+    record.pred2 = preds[2];
+    record.pred3 = preds[3];
+    record.pred4 = preds[4];
+    record.pred5 = preds[5];
+    record.pred6 = preds[6];
+    record.pred7 = preds[7];
+    record.accepted = accepted_count > 0;
+    record.accepted_count = accepted_count;
+    record.proposed_count = static_cast<int>(k);
+    record.draft_forward_count = 1;
+    record.draft_forward_shared = false;
+    record.new_pending = new_pending;
+    record.new_length = state[1];
+    record.target_forward_group = static_cast<size_t>(slot);
+    return record;
+  }
+
+  ClearSampledDraftState(slot);
+  // Retired slots drain their target row without drawing from the retired Request's RNG.
+  int32_t next = PendingTokenSlot(static_cast<size_t>(slot));
+  if (token_samplers_[slot]) {
+    const auto logits = ReadLogits(logits_data, logits_type, 0);
+    next = token_samplers_[slot](logits);
+  }
+  const int64_t state[2] = {next, static_cast<int64_t>(ledger.Length() + 1)};
+  WriteCtlSlot(slot, 0, state);
+  plane_.Check(plane_.memcpy_d2d(ctx_commit_slot(slot), ctx_a_slot(slot), 16, stream_), "commit sampled context");
+  MutedPrefillSlot(slot, false);
+  sampled_inflight_[slot] = false;
+  Qwen38CycleRecord record;
+  record.pred0 = record.new_pending = next;
+  record.new_length = state[1];
+  record.proposed_count = record.draft_forward_count = 0;
+  record.target_forward_group = static_cast<size_t>(slot);
+  return record;
+}
+
 void Qwen38GraphEngine::Draft(const uint8_t* features, size_t rows, size_t position,
                               int32_t anchor, bool propose) {
   DraftSlot(0, features, rows, position, anchor, propose);
@@ -2787,6 +3119,20 @@ void Qwen38GraphEngine::BeginDecode(bool run_cycle) {
   if (ledger_.Length() == 0) throw std::logic_error("qwen38_graph: BeginDecode before the prompt was ingested");
   decode_started_ = true;
   run_hints_.ExpectPrefillTokens(0);
+  if (token_samplers_[0]) {
+    if (fast_) FastHandoff();
+    if (run_cycle) {
+      if (SampledDflashActive(0)) {
+        const int64_t state[2] = {pending_, static_cast<int64_t>(ledger_.Length())};
+        WriteCtl(0, std::span<const int64_t>(state, 2));
+        const auto last_chunk = slot_dflash_prompt_[0].TakeSavedChunk();
+        if (!last_chunk) throw std::runtime_error("DFlash sampled decode lacks prompt features");
+        DraftSampledSlot(0, d_dflash_prompt_.data(), last_chunk->rows, last_chunk->position, pending_);
+      }
+      EnqueueSampledStep(0);
+    }
+    return;
+  }
   if (dflash_) {
     if (!run_cycle) return;
     FastHandoff();
@@ -2837,6 +3183,7 @@ Qwen38CycleRecord Qwen38GraphEngine::WaitCycle() {
 }
 
 Qwen38CycleRecord Qwen38GraphEngine::WaitCycleSlot(int slot_idx) {
+  if (sampled_inflight_[slot_idx]) return WaitSampledStep(slot_idx);
   const uint64_t expected_seq = slot_seq_[slot_idx];
   const size_t ring_offset = ((expected_seq - 1) % kRing) * 8;
   volatile const int64_t* record = result_ring_slot(slot_idx) + ring_offset;
@@ -2921,10 +3268,14 @@ void Qwen38GraphEngine::BeginDecodeSlot(size_t slot_idx, bool want_more) {
   }
   const int64_t state[4] = {slot_pending_[s], static_cast<int64_t>(slot_ledgers_[s].Length()), 0, 0};
   WriteCtlSlot(s, 0, std::span<const int64_t>(state, 4));
-  if (dflash_) {
+  if (dflash_ && !token_samplers_[s]) {
     const auto last_chunk = slot_dflash_prompt_[s].TakeSavedChunk();
     if (!last_chunk) throw std::runtime_error("DFlash experiment lacks slot prompt features");
     DraftSlot(s, d_dflash_prompt_slot(s), last_chunk->rows, last_chunk->position, slot_pending_[s], true);
+  } else if (SampledDflashActive(s)) {
+    const auto last_chunk = slot_dflash_prompt_[s].TakeSavedChunk();
+    if (!last_chunk) throw std::runtime_error("DFlash sampled decode lacks slot prompt features");
+    DraftSampledSlot(s, d_dflash_prompt_slot(s), last_chunk->rows, last_chunk->position, slot_pending_[s]);
   }
 }
 
@@ -2932,17 +3283,27 @@ void Qwen38GraphEngine::DraftDeferredSlots(std::span<const size_t> active_slots)
   if (!dflash_) return;
   for (const size_t slot_idx : active_slots) {
     const int s = static_cast<int>(slot_idx);
-    if (slot_deferred_aux_rows_[s] > 0) {
-      DraftSlot(s, d_dflash_step_aux_slot(s), slot_deferred_aux_rows_[s], slot_deferred_aux_pos_[s], slot_pending_[s], true);
+    if (slot_deferred_aux_rows_[s] == 0) continue;
+    if (token_samplers_[s]) {
+      if (SampledDflashActive(s)) {
+        DraftSampledSlot(s, d_dflash_step_aux_slot(s), slot_deferred_aux_rows_[s], slot_deferred_aux_pos_[s],
+                         slot_pending_[s]);
+      }
       slot_deferred_aux_rows_[s] = 0;
+      continue;
     }
+    DraftSlot(s, d_dflash_step_aux_slot(s), slot_deferred_aux_rows_[s], slot_deferred_aux_pos_[s], slot_pending_[s], true);
+    slot_deferred_aux_rows_[s] = 0;
   }
 }
 
 void Qwen38GraphEngine::EnqueueBatchDecode(std::span<const size_t> active_slots) {
   if (active_slots.empty()) return;
   if (max_batch_ == 1 && active_slots.size() == 1 && active_slots[0] == 0) {
-    EnqueueFold();
+    if (token_samplers_[0])
+      EnqueueSampledStep(0);
+    else
+      EnqueueFold();
     return;
   }
   std::array<bool, kMaxBatch> active{};
@@ -2954,6 +3315,12 @@ void Qwen38GraphEngine::EnqueueBatchDecode(std::span<const size_t> active_slots)
     slot_ledgers_[s].RequireRoom(verify_rows_, "the next verify step");
   }
   DraftDeferredSlots(active_slots);
+  for (const size_t s : active_slots) {
+    if (token_samplers_[s]) {
+      active[s] = false;
+      EnqueueSampledStep(static_cast<int>(s));
+    }
+  }
   for (int first = 0; first < max_batch_;) {
     if (!active[first]) {
       ++first;
@@ -3033,6 +3400,7 @@ void Qwen38GraphEngine::AdvanceBatchDecode(std::span<const size_t> active_slots,
     if (dflash_) {
       for (const size_t idx : next_active_indices) {
         const int s = static_cast<int>(active_slots[idx]);
+        if (token_samplers_[s] && !SampledDflashActive(s)) continue;
         const size_t step = records[idx].TokenCount();
         slot_deferred_aux_rows_[s] = step;
         slot_deferred_aux_pos_[s] = slot_ledgers_[s].Length() - step;
@@ -3042,6 +3410,15 @@ void Qwen38GraphEngine::AdvanceBatchDecode(std::span<const size_t> active_slots,
     return;
   }
   if (dflash_) {
+    for (const size_t idx : next_active_indices) {
+      const int s = static_cast<int>(active_slots[idx]);
+      if (!SampledDflashActive(s)) continue;
+      const size_t step = records[idx].TokenCount();
+      DraftSampledSlot(s, d_dflash_step_aux_slot(s), step, slot_ledgers_[s].Length() - step, slot_pending_[s]);
+    }
+  }
+  if (dflash_ && std::any_of(next_active_slots.begin(), next_active_slots.end(),
+                             [this](size_t s) { return !token_samplers_[s]; })) {
     if (!plane_.dflash_select) SyncStream();
     const size_t total_aux_rows = static_cast<size_t>(max_batch_ * verify_rows_);
     const int64_t aux_shape[2] = {static_cast<int64_t>(total_aux_rows), static_cast<int64_t>(kDflashWidth)};
@@ -3050,9 +3427,11 @@ void Qwen38GraphEngine::AdvanceBatchDecode(std::span<const size_t> active_slots,
         *memory_info_, d_dflash_step_aux_.data(), total_aux_rows * kDflashWidth * 2,
         std::span<const int64_t>(aux_shape, 2), ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
     std::vector<Dflash2Drafter::Feed> feeds;
+    std::vector<size_t> draft_slots;
     feeds.reserve(next_active_indices.size());
     for (const size_t idx : next_active_indices) {
       const int s = static_cast<int>(active_slots[idx]);
+      if (token_samplers_[s]) continue;
       const size_t step = records[idx].TokenCount();
       Dflash2Drafter::Feed feed{};
       feed.request = const_cast<Request*>(SlotRequestKey(s));
@@ -3063,6 +3442,7 @@ void Qwen38GraphEngine::AdvanceBatchDecode(std::span<const size_t> active_slots,
       feed.draft_eligible = true;
       feed.wants_drafts = true;
       feeds.push_back(feed);
+      draft_slots.push_back(static_cast<size_t>(s));
     }
     std::vector<std::vector<int32_t>> drafts;
     if (!dflash_->Propose(auxiliary, feeds, drafts, nullptr, nullptr, plane_.dflash_select != nullptr)) {
@@ -3070,8 +3450,8 @@ void Qwen38GraphEngine::AdvanceBatchDecode(std::span<const size_t> active_slots,
     }
     const int num_spec = verify_rows_ - 1;
     const int top_k = model_.config_->model.dflash2.selector_top_k;
-    for (size_t f_idx = 0; f_idx < next_active_slots.size(); ++f_idx) {
-      const int s = static_cast<int>(next_active_slots[f_idx]);
+    for (size_t f_idx = 0; f_idx < draft_slots.size(); ++f_idx) {
+      const int s = static_cast<int>(draft_slots[f_idx]);
       slot_draft_shared_[s] = true;
       if (plane_.dflash_select) {
         const int32_t* cand_ptr =
@@ -3100,6 +3480,16 @@ void Qwen38GraphEngine::Advance(const Qwen38CycleRecord& record, bool want_more)
   }
   ledger_.Advance(step);
   ledger_.CheckDeviceLength(record.new_length);
+  if (token_samplers_[0]) {
+    pending_ = slot_pending_[0] = static_cast<int32_t>(record.new_pending);
+    if (want_more) {
+      if (SampledDflashActive(0)) {
+        DraftSampledSlot(0, slot_inflight_dirs_[0]->auxiliary, step, ledger_.Length() - step, pending_);
+      }
+      EnqueueSampledStep(0);
+    }
+    return;
+  }
   if (fold_) head_length_ += static_cast<int>(step);
   if (suffix_lookup_mode_ > 0) {
     const int64_t preds[7] = {record.pred0, record.pred1, record.pred2, record.pred3,
@@ -4028,7 +4418,7 @@ Qwen38GraphModel::Qwen38GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_e
   capabilities.continuation = BackendContinuation::ReplayHistory;
   capabilities.prefix_reuse = engine_->PrefixCachingEnabled();
   capabilities.rewind = BackendRewind::ReplayHistory;
-  capabilities.supports_sampling = false;
+  capabilities.supports_sampling = true;
   capabilities.supports_penalties = false;
   capabilities.supports_min_generated_tokens = false;
   capabilities.supports_guidance = false;

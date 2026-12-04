@@ -744,6 +744,8 @@ void Qwen38GraphEngine::FastAppendSlot(int slot, std::span<const int32_t> tokens
       }
     }
     RunSession(*f.dense, f.run_options.get(), *binding, &prompt_run, Qwen38SlotBit(static_cast<size_t>(slot)));
+    if (lo + m == n) SaveSamplingLogits(*binding, static_cast<size_t>(slot),
+                                        std::min<size_t>(m, static_cast<size_t>(verify_rows_)) - 1);
     plane_.or_status(stream_, f.scratch.data() + 64, static_cast<int>(status_count_), ctl_slot(slot));
     if (max_batch_ == 1) {
       plane_.Check(plane_.memcpy_d2d(banks_[cur_bank].arena.data(), banks_[scratch_bank].arena.data(),
@@ -759,7 +761,7 @@ void Qwen38GraphEngine::FastAppendSlot(int slot, std::span<const int32_t> tokens
     }
     SyncStream();
     if (slot == 0) f.dense_length += m;
-    if (dflash_) {
+    if (dflash_ && (!token_samplers_[slot] || SampledDflashActive(slot))) {
       const Qwen38DflashPromptFeatures::Chunk produced{pos, m};
       if (const auto ingest = slot_dflash_prompt_[slot].ChunkDone(produced, lo + m == n, total_expected)) {
         DraftSlot(slot, d_dflash_prompt_slot(slot), ingest->rows, ingest->position, 0, false);
@@ -938,12 +940,14 @@ void Qwen38GraphEngine::FastAppend(std::span<const int32_t> tokens) {
         }
       }
       RunSession(*f.dense, f.run_options.get(), *binding, &prompt_run);
+      if (lo + m == n) SaveSamplingLogits(*binding, 0,
+                                          std::min<size_t>(m, static_cast<size_t>(verify_rows_)) - 1);
       plane_.or_status(stream_, f.scratch.data() + 64, static_cast<int>(status_count_), ctl_.data());
       plane_.Check(plane_.memcpy_d2d(banks_[0].arena.data(), banks_[1].arena.data(), banks_[0].arena.size(), stream_),
                    "commit unified bank 0");
       SyncStream();
       f.dense_length += m;
-      if (dflash_) {
+      if (dflash_ && (!token_samplers_[0] || SampledDflashActive(0))) {
         const Qwen38DflashPromptFeatures::Chunk produced{pos, m};
         if (const auto ingest = slot_dflash_prompt_[0].ChunkDone(produced, lo + m == n, total_expected)) {
           Draft(d_dflash_prompt_.data(), ingest->rows, ingest->position, 0, false);
@@ -1047,6 +1051,9 @@ void Qwen38GraphEngine::FastAppend(std::span<const int32_t> tokens) {
   if (shape.back() != vocab_) throw std::runtime_error("qwen38_graph: unexpected dense logits shape");
   const auto logits_type = shape_info->GetElementType();
   const size_t logits_row_bytes = static_cast<size_t>(vocab_) * Qwen38DenseLogitsElementBytes(logits_type);
+  if (token_samplers_[0]) {
+    sampling_logits_[0] = ReadLogits(f.logits->GetTensorMutableRawData(), logits_type, rows - 1);
+  }
   std::vector<uint8_t> raw(logits_row_bytes);
   plane_.Check(plane_.memcpy_d2h(raw.data(), static_cast<uint8_t*>(f.logits->GetTensorMutableRawData()) + (rows - 1) * logits_row_bytes,
                                  raw.size(), stream_),
