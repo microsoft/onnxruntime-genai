@@ -835,11 +835,11 @@ bool Qwen38DflashPadsDecodeSteps(int max_batch, int sliding_window, bool skip_sa
   return max_batch == 1 && sliding_window > 0 && skip_sanitizer && runtime_api_version >= 32;
 }
 
-void ValidateQwen38DflashFeatureLayout(size_t aux_width, ONNXTensorElementDataType aux_type) {
-  if (aux_width == kQwen38DflashFeatureWidth && aux_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16) return;
+void ValidateQwen38DflashFeatureLayout(size_t aux_width, ONNXTensorElementDataType aux_type, size_t expected_width) {
+  if (aux_width == expected_width && aux_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16) return;
   throw std::runtime_error("qwen38_graph: the DFlash drafter reads auxiliary hidden states of " + std::to_string(aux_width) +
                            " values of ONNX element type " + std::to_string(static_cast<int>(aux_type)) +
-                           " per row, but the engine produces rows of " + std::to_string(kQwen38DflashFeatureWidth) +
+                           " per row, but the engine produces rows of " + std::to_string(expected_width) +
                            " bfloat16 values (ONNX element type " +
                            std::to_string(static_cast<int>(ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16)) +
                            "); check model.dflash2.inputs.aux_hidden_states");
@@ -912,6 +912,12 @@ void Qwen38GraphEngine::Initialize(bool is_session_recreation) {
   }
   if (const char* sl_env = std::getenv("ORT_QWEN38_SUFFIX_LOOKUP")) {
     suffix_lookup_mode_ = std::atoi(sl_env);
+  } else {
+    for (const auto& [k, v] : model_.config_->model.decoder.session_options.config_entries) {
+      if (k == "ep.cuda.qwen38_suffix_lookup" && !v.empty()) {
+        suffix_lookup_mode_ = std::atoi(v.c_str());
+      }
+    }
   }
   if (fold_ && !mtp_enabled_) throw std::runtime_error("qwen38_graph: the fold stack requires model.qwen38_graph.mtp.enabled");
   // The strides of the hand-off and of the head KV prefill come from kv_capacity: reject graphs exported for another
@@ -1025,12 +1031,12 @@ void Qwen38GraphEngine::Initialize(bool is_session_recreation) {
         Dflash2Drafter::PoolBlocks(*model_.config_, page_size, static_cast<size_t>(max_batch_)),
         static_cast<size_t>(max_batch_), dflash_pads_decode_steps);
     dflash_->SetPinnedBlockTableWidth(true);
-    ValidateQwen38DflashFeatureLayout(dflash_->AuxHiddenSize(), dflash_->AuxType());
+    ValidateQwen38DflashFeatureLayout(dflash_->AuxHiddenSize(), dflash_->AuxType(), dflash_width_);
     // The slots are drafted one after the other without draining the stream in between.
     dflash_->SetFreshStagingMirrors(max_batch_ > 1);
     dflash_prompt_slot_rows_ = Qwen38DflashPromptSlotRows(fast_->chunk, verify_rows_);
     d_dflash_prompt_ =
-        PlaneBuffer(plane_, static_cast<size_t>(max_batch_) * dflash_prompt_slot_rows_ * kDflashWidth * 2, stream_);
+        PlaneBuffer(plane_, static_cast<size_t>(max_batch_) * dflash_prompt_slot_rows_ * dflash_width_ * 2, stream_);
     const auto& dflash_config = model_.config_->model.dflash2;
     const size_t dflash_context_window =
         dflash_config.sliding_window > 0 ? static_cast<size_t>(dflash_config.sliding_window + dflash_config.block_size) : 0;
@@ -1054,10 +1060,10 @@ void Qwen38GraphEngine::Initialize(bool is_session_recreation) {
       if (max_batch_ > 1) {
         // Pre-size DFlash2 StepTensors for max_batch_ before capturing single-slot / multi-slot graphs.
         const size_t total_aux_rows = static_cast<size_t>(max_batch_) * static_cast<size_t>(verify_rows_);
-        const int64_t aux_shape[2] = {static_cast<int64_t>(total_aux_rows), static_cast<int64_t>(kDflashWidth)};
+        const int64_t aux_shape[2] = {static_cast<int64_t>(total_aux_rows), static_cast<int64_t>(dflash_width_)};
         Tensor aux_warm(model_.p_device_, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
         aux_warm.ort_tensor_ = OrtValue::CreateTensor(
-            *memory_info_, d_dflash_prompt_.data(), total_aux_rows * kDflashWidth * 2,
+            *memory_info_, d_dflash_prompt_.data(), total_aux_rows * dflash_width_ * 2,
             std::span<const int64_t>(aux_shape, 2), ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
         std::vector<Dflash2Drafter::Feed> warm_feeds(max_batch_);
         for (int b = 0; b < max_batch_; ++b) {
@@ -1829,7 +1835,11 @@ void Qwen38GraphEngine::BuildTarget() {
   }
   ValidateQwen38BatchedVerifyRows(static_cast<size_t>(max_batch_), verify_rows_);
   if (info.HasOutput("aux_hidden_states")) {
-    d_dflash_step_aux_ = PlaneBuffer(plane_, static_cast<size_t>(max_batch_) * verify_rows_ * kDflashWidth * 2, stream_);
+    const auto aux_shape = info.GetOutputShape("aux_hidden_states");
+    if (!aux_shape.empty() && aux_shape.back() > 0) {
+      dflash_width_ = static_cast<size_t>(aux_shape.back());
+    }
+    d_dflash_step_aux_ = PlaneBuffer(plane_, static_cast<size_t>(max_batch_) * verify_rows_ * dflash_width_ * 2, stream_);
   }
   // A verify step writes verify_rows_ rows past the committed length, so a store no longer than ReservedTail() could not hold
   // even an empty request: model.qwen38_graph.kv_capacity is validated against the smallest tail (kReservedTail) only.
@@ -2383,7 +2393,7 @@ void Qwen38GraphEngine::BuildTarget() {
         else if (name == "next_tokens")
           t = add_own(name, {1, rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64);
         else if (name == "aux_hidden_states") {
-          t = add_view(name, d_dflash_step_aux_.data(), {1, rows, int64_t(kDflashWidth)},
+          t = add_view(name, d_dflash_step_aux_.data(), {1, rows, int64_t(dflash_width_)},
                        ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
           d.auxiliary = t->ptr;
         } else
@@ -2552,7 +2562,7 @@ void Qwen38GraphEngine::BuildTarget() {
             else if (name == "next_tokens")
               t = add_scratch(name, {B, rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64);
             else if (name == "aux_hidden_states") {
-              t = add_view(name, d_dflash_step_aux_slot(first_slot), {B, rows, int64_t(kDflashWidth)},
+              t = add_view(name, d_dflash_step_aux_slot(first_slot), {B, rows, int64_t(dflash_width_)},
                            ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
               d.auxiliary = t->ptr;
             } else
@@ -3045,7 +3055,7 @@ void Qwen38GraphEngine::DescribeState() {
     state_description_->BindBuffer("draft_features", [this] {
       const auto saved = slot_dflash_prompt_[0].SavedChunk();
       return StateCheckpointDescription::Buffer{
-          d_dflash_prompt_.data(), d_dflash_prompt_.size(), {static_cast<int64_t>(d_dflash_prompt_.size() / (2 * kDflashWidth)), kDflashWidth}, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16, {StateCheckpointLayout::Kind::Sequence, 0}, 0, saved ? saved->rows : 0};
+          d_dflash_prompt_.data(), d_dflash_prompt_.size(), {static_cast<int64_t>(d_dflash_prompt_.size() / (2 * dflash_width_)), static_cast<int64_t>(dflash_width_)}, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16, {StateCheckpointLayout::Kind::Sequence, 0}, 0, saved ? saved->rows : 0};
     });
     state_description_->BindValue<std::optional<Qwen38DflashPromptFeatures::Chunk>>(
         [this] { return slot_dflash_prompt_[0].SavedChunk(); },
@@ -4068,10 +4078,10 @@ void Qwen38GraphEngine::DraftSampledSlot(int slot, const uint8_t* features, size
     throw std::runtime_error("DFlash sampled decode requires 1..7 speculative draft slots");
   }
   SyncStream();
-  const int64_t shape[2] = {int64_t(rows), int64_t(kDflashWidth)};
+  const int64_t shape[2] = {int64_t(rows), int64_t(dflash_width_)};
   Tensor auxiliary(model_.p_device_, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
   auxiliary.ort_tensor_ = OrtValue::CreateTensor(*memory_info_, const_cast<uint8_t*>(features),
-                                                 rows * kDflashWidth * 2, std::span<const int64_t>(shape, 2),
+                                                 rows * dflash_width_ * 2, std::span<const int64_t>(shape, 2),
                                                  ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
   using SampledProposal = Config::Model::Dflash2::SampledProposal;
   const SampledProposal proposal = model_.config_->model.dflash2.sampled_proposal;
@@ -4288,10 +4298,10 @@ void Qwen38GraphEngine::DraftSlot(int slot, const uint8_t* features, size_t rows
                                   int32_t anchor, bool propose) {
   if (!features || rows == 0) throw std::runtime_error("DFlash experiment requires committed feature rows");
   if (!plane_.dflash_select) SyncStream();
-  const int64_t shape[2] = {int64_t(rows), int64_t(kDflashWidth)};
+  const int64_t shape[2] = {int64_t(rows), int64_t(dflash_width_)};
   Tensor auxiliary(model_.p_device_, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
   auxiliary.ort_tensor_ = OrtValue::CreateTensor(*memory_info_, const_cast<uint8_t*>(features),
-                                                 rows * kDflashWidth * 2, std::span<const int64_t>(shape, 2),
+                                                 rows * dflash_width_ * 2, std::span<const int64_t>(shape, 2),
                                                  ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
   Dflash2Drafter::Feed feed{};
   feed.request = const_cast<Request*>(SlotRequestKey(slot));
@@ -4676,10 +4686,10 @@ void Qwen38GraphEngine::AdvanceBatchDecode(std::span<const size_t> active_slots,
                              [this](size_t s) { return !token_samplers_[s]; })) {
     if (!plane_.dflash_select) SyncStream();
     const size_t total_aux_rows = static_cast<size_t>(max_batch_ * verify_rows_);
-    const int64_t aux_shape[2] = {static_cast<int64_t>(total_aux_rows), static_cast<int64_t>(kDflashWidth)};
+    const int64_t aux_shape[2] = {static_cast<int64_t>(total_aux_rows), static_cast<int64_t>(dflash_width_)};
     Tensor auxiliary(model_.p_device_, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
     auxiliary.ort_tensor_ = OrtValue::CreateTensor(
-        *memory_info_, d_dflash_step_aux_.data(), total_aux_rows * kDflashWidth * 2,
+        *memory_info_, d_dflash_step_aux_.data(), total_aux_rows * dflash_width_ * 2,
         std::span<const int64_t>(aux_shape, 2), ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
     std::vector<Dflash2Drafter::Feed> feeds;
     std::vector<size_t> draft_slots;
@@ -5323,8 +5333,10 @@ int ResolveQwen38KvHotCacheTokens(const Config& config, const Qwen38MoeOffloadSe
 }
 
 int ResolveQwen38StreamedQsaLayers(int kv_capacity, int kv_hot_cache_tokens, int kv_elem_bytes,
-                                   std::optional<uint64_t> effective_host_bytes) {
-  constexpr int kTotalQsaLayers = 12;
+                                   std::optional<uint64_t> effective_host_bytes, int total_qsa_layers,
+                                   std::optional<int> configured_stream_layers) {
+  const int kTotalQsaLayers = std::max(1, total_qsa_layers);
+  const int kMaxAllowedEnvLayers = std::max(12, kTotalQsaLayers);
   if (kv_hot_cache_tokens <= 0 || kv_hot_cache_tokens >= kv_capacity) return 0;
 
   const std::string layers_env = GetEnv("ORT_QWEN38_KV_STREAM_LAYERS");
@@ -5337,20 +5349,32 @@ int ResolveQwen38StreamedQsaLayers(int kv_capacity, int kv_hot_cache_tokens, int
         break;
       }
       parsed = parsed * 10 + (ch - '0');
-      if (parsed > kTotalQsaLayers) {
+      if (parsed > kMaxAllowedEnvLayers) {
         valid = false;
         break;
       }
     }
-    if (!valid || parsed < 0 || parsed > kTotalQsaLayers) {
-      throw std::invalid_argument("ORT_QWEN38_KV_STREAM_LAYERS must be an integer in [0, 12]; got '" + layers_env + "'");
+    if (!valid || parsed < 0 || parsed > kMaxAllowedEnvLayers) {
+      throw std::invalid_argument("ORT_QWEN38_KV_STREAM_LAYERS must be an integer in [0, " +
+                                  std::to_string(kMaxAllowedEnvLayers) + "]; got '" + layers_env + "'");
     }
-    return static_cast<int>(parsed);
+    return static_cast<int>(std::min<int64_t>(parsed, kTotalQsaLayers));
   }
 
   if (!effective_host_bytes.has_value()) {
     std::optional<uint64_t> available_host_bytes;
     QueryHostMemoryFacts(effective_host_bytes, available_host_bytes);
+  }
+  const uint64_t elem_bytes = static_cast<uint64_t>(std::max(1, kv_elem_bytes));
+  const uint64_t per_layer_kv_bytes = std::max<uint64_t>(1ULL, static_cast<uint64_t>(kv_capacity) * 1024ULL * elem_bytes);
+  if (configured_stream_layers.has_value()) {
+    const int requested = std::clamp(*configured_stream_layers, 0, kTotalQsaLayers);
+    if (requested == 0) return 0;
+    if (!effective_host_bytes.has_value()) return 1;
+    // Cap package-requested pinned host KV to 1/8 of host RAM.
+    const uint64_t max_pinned_kv_bytes = *effective_host_bytes / 8ULL;
+    const int fit_layers = static_cast<int>(std::min<uint64_t>(static_cast<uint64_t>(requested), max_pinned_kv_bytes / per_layer_kv_bytes));
+    return fit_layers;
   }
   if (!effective_host_bytes.has_value()) {
     // Unresolved container cgroup memory limit: stay conservative rather than assuming a large host.
@@ -5360,10 +5384,8 @@ int ResolveQwen38StreamedQsaLayers(int kv_capacity, int kv_hot_cache_tokens, int
   if (total_host_bytes >= (48ULL << 30)) {
     return kTotalQsaLayers;
   }
-  const uint64_t elem_bytes = static_cast<uint64_t>(std::max(1, kv_elem_bytes));
   const uint64_t max_pinned_kv_bytes = total_host_bytes / 18ULL;
-  const uint64_t per_layer_kv_bytes = std::max<uint64_t>(1ULL, static_cast<uint64_t>(kv_capacity) * 1024ULL * elem_bytes);
-  const int fit_layers = static_cast<int>(std::min<uint64_t>(kTotalQsaLayers, max_pinned_kv_bytes / per_layer_kv_bytes));
+  const int fit_layers = static_cast<int>(std::min<uint64_t>(static_cast<uint64_t>(kTotalQsaLayers), max_pinned_kv_bytes / per_layer_kv_bytes));
   return std::max(1, fit_layers);
 }
 
@@ -5395,7 +5417,8 @@ std::vector<Config::NamedString> Qwen38MoeOffloadSessionEntries(const Qwen38MoeO
                                                                 const std::filesystem::path& model_root, int kv_capacity,
                                                                 bool adaptive_context_budget, size_t request_slots,
                                                                 bool elastic_kv, int kv_hot_cache_tokens,
-                                                                int streamed_qsa_layers, int kv_elem_bytes) {
+                                                                int streamed_qsa_layers, int kv_elem_bytes,
+                                                                int total_qsa_layers) {
   constexpr int64_t kReferenceKvCapacity = 33032;  // the 32K-context target graph, with one request slot
   constexpr int64_t kElasticInitialCapacity = 18432;
   // Fixed-layout estimate for the Flash-Next NVFP4 package, not a measurement of the selected graph. Its cache inputs take
@@ -5420,7 +5443,8 @@ std::vector<Config::NamedString> Qwen38MoeOffloadSessionEntries(const Qwen38MoeO
 
   const int64_t slots = static_cast<int64_t>(
       std::clamp<size_t>(request_slots, 1, static_cast<size_t>(Config::Model::Qwen38Graph::kMaxBatchSize)));
-  const int eff_stream_layers = std::clamp(streamed_qsa_layers, 0, 12);
+  const int eff_total_qsa_layers = std::max(1, total_qsa_layers);
+  const int eff_stream_layers = std::clamp(streamed_qsa_layers, 0, eff_total_qsa_layers);
   const int64_t elem_b = static_cast<int64_t>(std::max(1, kv_elem_bytes));
   const bool kv_stream_active =
       (kv_hot_cache_tokens > 0 && eff_stream_layers > 0 && slots == 1 && kv_hot_cache_tokens < kv_capacity);
@@ -5492,7 +5516,7 @@ std::vector<Config::NamedString> Qwen38MoeOffloadSessionEntries(const Qwen38MoeO
     const int64_t hot_vram_bytes =
         static_cast<int64_t>(eff_stream_layers) * static_cast<int64_t>(kv_hot_cache_tokens) * (1024LL * elem_b + 86LL);
     const int64_t unstreamed_kv_bytes =
-        static_cast<int64_t>(12 - eff_stream_layers) * static_cast<int64_t>(kv_capacity) * (1024LL * elem_b);
+        static_cast<int64_t>(eff_total_qsa_layers - eff_stream_layers) * static_cast<int64_t>(kv_capacity) * (1024LL * elem_b);
     const int64_t idx_and_stage_bytes = static_cast<int64_t>(kv_capacity) * (2048LL + 1024LL * elem_b);
     delta_kv_bytes = std::max<int64_t>(
         -(1152LL << 20), (hot_vram_bytes + unstreamed_kv_bytes + idx_and_stage_bytes) - ref_vram_bytes);
@@ -6062,11 +6086,15 @@ Qwen38GraphModel::Qwen38GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_e
     }
   }
   int kv_elem_bytes = 0;
+  int detected_qsa_layers = 0;
   if (pre_session_cache_inputs.has_value()) {
     for (const auto& ci : *pre_session_cache_inputs) {
       const auto suffix = std::string_view(ci.name).substr(ci.name.rfind('.') + 1);
-      if (StartsWith(ci.name, "past_key_values.") &&
-          (suffix == "key" || suffix == "value") && ci.elem_type != 0) {
+      const bool is_cache_input = StartsWith(ci.name, "past_key_values.");
+      if (is_cache_input && suffix == "key") {
+        ++detected_qsa_layers;
+      }
+      if (kv_elem_bytes == 0 && is_cache_input && (suffix == "key" || suffix == "value") && ci.elem_type != 0) {
         if (ci.elem_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 ||
             ci.elem_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16) {
           kv_elem_bytes = 2;
@@ -6078,10 +6106,10 @@ Qwen38GraphModel::Qwen38GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_e
                    ci.elem_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E5M2) {
           kv_elem_bytes = 1;
         }
-        break;
       }
     }
   }
+  const int total_qsa_layers = (detected_qsa_layers > 0) ? detected_qsa_layers : 12;
   const int requested_hot_cache_tokens = ResolveQwen38KvHotCacheTokens(
       *config_, moe_offload, budget_kv_capacity, request_slots, elastic_kv || vmm_kv_enabled_,
       prefix_snapshot_cache_ != nullptr);
@@ -6095,7 +6123,28 @@ Qwen38GraphModel::Qwen38GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_e
     streamed_qsa_layers_ = 0;
   } else {
     kv_hot_cache_tokens_ = requested_hot_cache_tokens;
-    streamed_qsa_layers_ = ResolveQwen38StreamedQsaLayers(budget_kv_capacity, kv_hot_cache_tokens_, kv_elem_bytes);
+    std::optional<int> configured_stream_layers;
+    for (const auto& [k, v] : config_->model.decoder.session_options.config_entries) {
+      if (k == "ep.cuda.dsa_kv_stream_layers" && !v.empty()) {
+        int64_t val = 0;
+        bool ok = true;
+        for (char ch : v) {
+          if (ch < '0' || ch > '9') {
+            ok = false;
+            break;
+          }
+          val = val * 10 + (ch - '0');
+          if (val > std::numeric_limits<int>::max()) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) configured_stream_layers = static_cast<int>(val);
+      }
+    }
+    streamed_qsa_layers_ = ResolveQwen38StreamedQsaLayers(
+        budget_kv_capacity, kv_hot_cache_tokens_, kv_elem_bytes, std::nullopt, total_qsa_layers,
+        configured_stream_layers);
   }
   const bool kv_stream_enabled = (kv_hot_cache_tokens_ > 0 && streamed_qsa_layers_ > 0);
   if (kv_stream_enabled) {
@@ -6111,7 +6160,7 @@ Qwen38GraphModel::Qwen38GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_e
     if (g_log.enabled) {
       Log("qwen38_graph") << "QSA KV streaming enabled: kv_capacity=" << budget_kv_capacity
                           << ", hot_cache_tokens=" << kv_hot_cache_tokens_
-                          << ", streamed_qsa_layers=" << streamed_qsa_layers_ << "/12"
+                          << ", streamed_qsa_layers=" << streamed_qsa_layers_ << "/" << total_qsa_layers
                           << ", kv_elem_bytes=" << kv_elem_bytes << std::endl;
     }
   } else {
@@ -6129,7 +6178,7 @@ Qwen38GraphModel::Qwen38GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_e
       moe_offload, budget_kv_capacity, vmm_initial_kv_tokens_, elastic_offload_coord, &offload_admission_kv_capacity);
   for (const auto& [key, value] : Qwen38MoeOffloadSessionEntries(
            adj_offload, root, offload_admission_kv_capacity, adaptive_budget, request_slots, elastic_kv,
-           kv_hot_cache_tokens_, streamed_qsa_layers_, kv_elem_bytes)) {
+           kv_hot_cache_tokens_, streamed_qsa_layers_, kv_elem_bytes, total_qsa_layers)) {
     session_options_->AddConfigEntry(key.c_str(), value.c_str());
   }
   if (elastic_offload_coord) {

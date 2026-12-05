@@ -456,7 +456,7 @@ PRESET_ALIASES: dict[str, str] = {
     "qwen_flash_next_rc6_2b375_fp32_fp16kv_v2": "qwen_flash_next_rc6_2b375_fp32",
 }
 
-# Exact block counts at block_size=256 with 13 reserved DFlash2 blocks (dflash2_max_snapshots=1):
+# Exact block counts at block_size=256 with 13 reserved DFlash2 blocks (dflash2_max_snapshots=1) for Qwen3.8:
 #   32K  (33,024 tokens) = 129 + 13 = 142 blocks (kv_capacity = 33,032)
 #   128K (131,072 tokens) = 512 + 13 = 525 blocks (kv_capacity = 131,080)
 #   256K (262,144 tokens) = 1024 + 13 = 1037 blocks (kv_capacity = 262,152)
@@ -464,6 +464,35 @@ DFLASH2_RESERVED_BLOCKS = 13
 NUM_BLOCKS_32K = 142
 NUM_BLOCKS_128K = 525
 NUM_BLOCKS_256K = 1037
+
+
+def compute_dflash2_reserved_blocks(
+    arch: gb.TargetArchSpec | None = None,
+    dflash_arch: gb.DFlashArchSpec | None = None,
+    *,
+    block_size: int = 256,
+    max_batch: int = 1,
+    dflash2_max_snapshots: int = 1,
+) -> int:
+    """Mirror C++ ResolveQwen38DflashReservedBlocks so num_blocks gives exact target context lengths."""
+    if arch is None and dflash_arch is None:
+        return DFLASH2_RESERVED_BLOCKS
+    t_arch = arch or gb.DEFAULT_TARGET_ARCH
+    d_arch = dflash_arch or gb.DEFAULT_DFLASH_ARCH
+    drafter_page_size = 128
+    positions = int(d_arch.sliding_window) + 2 * int(d_arch.block_size)
+    ring_blocks = (positions + drafter_page_size - 1) // drafter_page_size + 1
+    drafter_bytes_per_block = (
+        int(d_arch.num_hidden_layers) * 2 * drafter_page_size * int(d_arch.num_key_value_heads) * int(d_arch.head_dim) * 2
+    )
+    active_pools = max(1, int(max_batch))
+    pools = active_pools + min(max(0, int(dflash2_max_snapshots)), active_pools)
+    embed_bytes = active_pools * int(d_arch.block_size) * int(t_arch.hidden_size) * 2 * 3
+    aux_bytes = pools * ring_blocks * drafter_bytes_per_block + embed_bytes
+    qsa_layers = max(1, int(t_arch.num_hidden_layers) // 4)
+    target_bytes_per_token = qsa_layers * (2 * int(t_arch.num_key_value_heads) * int(t_arch.head_dim) * 2 + 128 * 4)
+    target_block_bytes = int(block_size) * target_bytes_per_token
+    return (aux_bytes + target_block_bytes - 1) // target_block_bytes
 
 INT3_DEQUANT_SESSION_OPTIONS = {
     "ep.cuda.qmoe_int_dequant_max_scratch_bytes": "2147483648",
@@ -1665,20 +1694,28 @@ def estimate_peak_vram_and_thresholds(
     qmoe_bytes = x_int4 * l4_b + y_int3 * l3_b + z_int2 * l2_b
     _ = (w_bytes, s_bytes)
 
-    overhead_128k = 14_220_000_000 if y_int3 > 0 else 13_037_000_000
-    if y_int3 > 0 and z_int2 > 0:
-        overhead_256k = 16_045_000_000
-    elif y_int3 > 0:
-        overhead_256k = 17_260_000_000
+    is_qwen38 = (x_int4 + y_int3 + z_int2 == 48) and num_experts == 512 and hidden_size == 2560
+    if is_qwen38:
+        overhead_128k = 14_220_000_000 if y_int3 > 0 else 13_037_000_000
+        if y_int3 > 0 and z_int2 > 0:
+            overhead_256k = 16_045_000_000
+        elif y_int3 > 0:
+            overhead_256k = 17_260_000_000
+        else:
+            overhead_256k = 15_698_000_000
     else:
-        overhead_256k = 15_698_000_000
+        scale = float((x_int4 + y_int3 + z_int2) * hidden_size) / float(48 * 2560)
+        overhead_128k = int(10_500_000_000 * scale)
+        overhead_256k = int(13_000_000_000 * scale)
 
     peak_128k_bytes = qmoe_bytes + overhead_128k
     peak_256k_bytes = qmoe_bytes + overhead_256k
 
     gb = 1_000_000_000
     min_vram_128k = ((peak_128k_bytes + 2 * gb + gb - 1) // gb) * gb
-    min_vram_256k = max(min_vram_128k + 4 * gb, ((peak_256k_bytes + 2_500_000_000 + gb - 1) // gb) * gb)
+    min_vram_256k = max(min_vram_128k + 2 * gb, ((peak_256k_bytes + 2_500_000_000 + gb - 1) // gb) * gb)
+    if is_qwen38:
+        min_vram_256k = max(min_vram_128k + 4 * gb, ((peak_256k_bytes + 2_500_000_000 + gb - 1) // gb) * gb)
 
     return {
         "qmoe_bytes": qmoe_bytes,
@@ -1707,14 +1744,123 @@ def default_runtime_profiles(
     bs3: int = 64,
     bs2: int = 64,
     popularity_file: str | None = EXPERT_PROFILE_NAME,
+    num_experts: int = 512,
+    hidden_size: int = 2560,
+    inter_size: int = 640,
+    reserved_blocks: int = DFLASH2_RESERVED_BLOCKS,
 ) -> list[dict]:
     """Hardware-matched `runtime_profiles` sizing `num_blocks` and VRAM thresholds to the model's footprint.
 
     `popularity_file` names the packaged expert popularity profile, or None when the package has none.
     """
-    vram_info = estimate_peak_vram_and_thresholds(x_int4, y_int3, z_int2, bs4=bs4, bs3=bs3, bs2=bs2)
+    vram_info = estimate_peak_vram_and_thresholds(
+        x_int4,
+        y_int3,
+        z_int2,
+        bs4=bs4,
+        bs3=bs3,
+        bs2=bs2,
+        num_experts=num_experts,
+        hidden_size=hidden_size,
+        inter_size=inter_size,
+    )
     min_128k = vram_info["min_vram_128k_bytes"]
     min_256k = vram_info["min_vram_256k_bytes"]
+    num_blocks_32k = 129 + reserved_blocks
+    num_blocks_128k = 512 + reserved_blocks
+    num_blocks_256k = 1024 + reserved_blocks
+    is_qwen38 = (x_int4 + y_int3 + z_int2 == 48) and num_experts == 512 and hidden_size == 2560
+    if not is_qwen38:
+        profiles: list[dict] = []
+        if min_128k > 18_000_000_000:
+            offload_opts: dict[str, str] = {
+                "session.moe.offload.mode": "required",
+                "session.moe.offload.placement": "adaptive",
+                "session.moe.offload.cpu_execution": "auto",
+                "session.moe.offload.device_expert_bytes": "8589934592",
+            }
+            if popularity_file:
+                offload_opts["session.moe.offload.popularity_file"] = popularity_file
+            profiles.append(
+                {
+                    "id": "consumer-gpu-16g",
+                    "eligibility": {
+                        "minimum_total_device_memory_bytes": 12_884_901_888,
+                        "maximum_total_device_memory_bytes": min(21_474_836_480, min_128k - 1),
+                        "is_integrated": False,
+                    },
+                    "overlay": {
+                        "model": {
+                            "decoder": {
+                                "filename": decoder_filename,
+                                "session_options": offload_opts,
+                            }
+                        },
+                        "engine": {
+                            "dynamic_batching": {
+                                "num_blocks": num_blocks_32k,
+                                "max_batch_size": 1,
+                                "max_scheduled_tokens": 8192,
+                            }
+                        },
+                    },
+                }
+            )
+        profiles.extend(
+            [
+                {
+                    "id": "gpu-128k",
+                    "eligibility": {
+                        "minimum_total_device_memory_bytes": min_128k,
+                        "maximum_total_device_memory_bytes": min_256k - 1,
+                        "is_integrated": False,
+                    },
+                    "overlay": {
+                        "model": {
+                            "decoder": {
+                                "filename": decoder_filename,
+                                "session_options": {
+                                    "session.moe.offload.mode": "disabled",
+                                },
+                            }
+                        },
+                        "engine": {
+                            "dynamic_batching": {
+                                "num_blocks": num_blocks_128k,
+                                "max_batch_size": 1,
+                                "max_scheduled_tokens": 8192,
+                            }
+                        },
+                    },
+                },
+                {
+                    "id": "gpu-256k",
+                    "eligibility": {
+                        "minimum_total_device_memory_bytes": min_256k,
+                        "is_integrated": False,
+                    },
+                    "overlay": {
+                        "model": {
+                            "decoder": {
+                                "filename": decoder_filename,
+                                "session_options": {
+                                    "session.moe.offload.mode": "disabled",
+                                },
+                            }
+                        },
+                        "engine": {
+                            "dynamic_batching": {
+                                "num_blocks": num_blocks_256k,
+                                "max_batch_size": 1,
+                                "max_scheduled_tokens": 8192,
+                            }
+                        },
+                    },
+                },
+            ]
+        )
+        set_runtime_profiles_popularity_file(profiles, popularity_file)
+        return profiles
     profiles = [
         {
             "id": "consumer-gpu-16g",
@@ -2057,24 +2203,30 @@ def set_runtime_profiles_popularity_file(profiles: list[dict] | None, popularity
             del sopts[key]
 
 
-def default_base_genai_config() -> dict:
-    """Create the canonical Qwen3.8-Flash-Next RC5 `genai_config.json` structure from scratch."""
+def default_base_genai_config(
+    arch: gb.TargetArchSpec = gb.DEFAULT_TARGET_ARCH,
+    dflash_arch: gb.DFlashArchSpec = gb.DEFAULT_DFLASH_ARCH,
+) -> dict:
+    """Create the canonical Qwen3.8/Qwen4 RC5 `genai_config.json` structure from scratch."""
+    engine_cfg = json.loads(json.dumps(DEFAULT_ENGINE_CONFIG))
+    reserved_blocks = compute_dflash2_reserved_blocks(arch, dflash_arch)
+    engine_cfg["dynamic_batching"]["num_blocks"] = 129 + reserved_blocks
     return {
         "model": {
-            "bos_token_id": 248044,
-            "eos_token_id": [248046, 248044],
-            "pad_token_id": 248044,
+            "bos_token_id": arch.bos_token_id,
+            "eos_token_id": [248046, arch.eos_token_id],
+            "pad_token_id": arch.eos_token_id,
             **PROTOCOL_BOUNDARY_TOKEN_IDS,
             "type": "qwen38_flash_graph",
-            "vocab_size": 248320,
+            "vocab_size": arch.vocab_size,
             "context_length": DEFAULT_MAX_CONTEXT_LENGTH,
             "decoder": {
                 "filename": "model.onnx",
-                "hidden_size": 2560,
-                "num_attention_heads": 24,
-                "num_key_value_heads": 2,
-                "num_hidden_layers": 48,
-                "head_size": 256,
+                "hidden_size": arch.hidden_size,
+                "num_attention_heads": arch.num_attention_heads,
+                "num_key_value_heads": arch.num_key_value_heads,
+                "num_hidden_layers": arch.num_hidden_layers,
+                "head_size": arch.head_dim,
                 "session_options": {
                     "ep.cuda.fpa_intb_gemm": "1",
                     "ep.cuda.fpa_intb_gemv_wave_aware": "1",
@@ -2144,14 +2296,14 @@ def default_base_genai_config() -> dict:
                         }
                     ],
                 },
-                "num_hidden_layers": 5,
-                "num_key_value_heads": 8,
-                "head_size": 128,
-                "block_size": 8,
-                "num_draft_tokens": 7,
-                "selector_top_k": 16,
-                "mask_token_id": 248077,
-                "sliding_window": 2048,
+                "num_hidden_layers": dflash_arch.num_hidden_layers,
+                "num_key_value_heads": dflash_arch.num_key_value_heads,
+                "head_size": dflash_arch.head_dim,
+                "block_size": dflash_arch.block_size,
+                "num_draft_tokens": dflash_arch.num_draft_tokens,
+                "selector_top_k": dflash_arch.selector_top_k,
+                "mask_token_id": dflash_arch.mask_token_id,
+                "sliding_window": dflash_arch.sliding_window,
                 "main_aux_hidden_states": "aux_hidden_states",
                 "inputs": {
                     "aux_hidden_states": "aux_hidden_states",
@@ -2173,7 +2325,7 @@ def default_base_genai_config() -> dict:
                 },
             },
         },
-        "engine": json.loads(json.dumps(DEFAULT_ENGINE_CONFIG)),
+        "engine": engine_cfg,
         "search": {
             "do_sample": False,
             "top_k": 1,
@@ -2184,7 +2336,15 @@ def default_base_genai_config() -> dict:
             "min_length": 0,
             "past_present_share_buffer": False,
         },
-        "runtime_profiles": default_runtime_profiles("model.onnx"),
+        "runtime_profiles": default_runtime_profiles(
+            "model.onnx",
+            x_int4=arch.num_hidden_layers,
+            y_int3=0,
+            z_int2=0,
+            num_experts=arch.num_experts,
+            hidden_size=arch.hidden_size,
+            inter_size=arch.moe_intermediate_size,
+        ),
     }
 
 
@@ -2812,6 +2972,8 @@ def configure_rc5_genai_config(
     capacity: ContextCapacity | None = None,
     tactic_cache_dir: Path | None = None,
     popularity_file: str | None = EXPERT_PROFILE_NAME,
+    arch: gb.TargetArchSpec | None = None,
+    dflash_arch: gb.DFlashArchSpec | None = None,
 ) -> list[str]:
     """Update `genai_config.json` in place for RC5 GPU + QMoE offload compatibility and return migration notes.
 
@@ -2819,7 +2981,15 @@ def configure_rc5_genai_config(
     profiles then do not request one.
     """
     model_sec = config.setdefault("model", {})
-    model_sec.setdefault("decoder", {})["num_attention_heads"] = 24
+    dec_sec = model_sec.setdefault("decoder", {})
+    if arch is not None:
+        dec_sec["num_attention_heads"] = arch.num_attention_heads
+        dec_sec["num_hidden_layers"] = arch.num_hidden_layers
+        dec_sec["hidden_size"] = arch.hidden_size
+        dec_sec["num_key_value_heads"] = arch.num_key_value_heads
+        dec_sec["head_size"] = arch.head_dim
+    else:
+        dec_sec["num_attention_heads"] = 24
     if capacity is not None:
         model_sec["context_length"] = capacity.context_length
         model_sec.setdefault("qwen38_graph", {})["kv_capacity"] = capacity.kv_capacity
@@ -2904,10 +3074,11 @@ def configure_rc5_genai_config(
         if capacity.cache_layout == "fixed":
             engine_sec.pop("dynamic_batching", None)
         else:
+            reserved_blocks = compute_dflash2_reserved_blocks(arch, dflash_arch)
             dyn_batch.update(
                 block_size=256,
                 max_batch_size=1,
-                num_blocks=capacity.context_length // 256 + DFLASH2_RESERVED_BLOCKS,
+                num_blocks=capacity.context_length // 256 + reserved_blocks,
                 prefix_caching=True,
                 dflash2_max_snapshots=1,
             )
@@ -2917,8 +3088,11 @@ def configure_rc5_genai_config(
 
     if include_runtime_profiles and capacity is None:
         dec_file = model_sec.get("decoder", {}).get("filename", "model.onnx")
-        eff_y = y_int3 if (x_int4 != 48 or y_int3 != 0 or z_int2 != 0) else (1 if has_int3_layers else 0)
-        eff_x = x_int4 if (x_int4 != 48 or y_int3 != 0 or z_int2 != 0) else (47 if has_int3_layers else 48)
+        eff_arch = arch or gb.DEFAULT_TARGET_ARCH
+        n_lay = eff_arch.num_hidden_layers
+        eff_y = y_int3 if (x_int4 != n_lay or y_int3 != 0 or z_int2 != 0) else (1 if has_int3_layers else 0)
+        eff_x = x_int4 if (x_int4 != n_lay or y_int3 != 0 or z_int2 != 0) else (n_lay - 1 if has_int3_layers else n_lay)
+        reserved_blocks = compute_dflash2_reserved_blocks(arch, dflash_arch)
         config["runtime_profiles"] = default_runtime_profiles(
             dec_file,
             x_int4=eff_x,
@@ -2928,6 +3102,10 @@ def configure_rc5_genai_config(
             bs3=bs3,
             bs2=bs2,
             popularity_file=popularity_file,
+            num_experts=eff_arch.num_experts,
+            hidden_size=eff_arch.hidden_size,
+            inter_size=eff_arch.moe_intermediate_size,
+            reserved_blocks=reserved_blocks,
         )
     set_runtime_profiles_popularity_file(config.get("runtime_profiles"), popularity_file)
     if tactic_cache_dir is not None:
@@ -2961,6 +3139,23 @@ DEFAULT_ORT_LIB_DIRS: tuple[Path, ...] = (
 DEFAULT_PLANE_LIB_CANDIDATES: tuple[Path, ...] = ()
 
 
+def _resolve_tokenizer_file(hf_dir: Path | None, filename: str, fallback_dir: Path | None = None) -> Path | None:
+    """Resolve tokenizer assets, preferring `tokenizer-compat/` when `hf_dir` has no root `tokenizer.json` (Qwen4)."""
+    if hf_dir is not None:
+        compat_dir = hf_dir / "tokenizer-compat"
+        use_compat = not (hf_dir / "tokenizer.json").is_file() and (compat_dir / "tokenizer.json").is_file()
+        if use_compat and filename != "generation_config.json":
+            if (compat_dir / filename).is_file():
+                return compat_dir / filename
+        if (hf_dir / filename).is_file():
+            return hf_dir / filename
+        if (compat_dir / filename).is_file():
+            return compat_dir / filename
+    if fallback_dir is not None and (fallback_dir / filename).is_file():
+        return fallback_dir / filename
+    return None
+
+
 def _prepare_procedural_base_assets(
     out_pkg: Path,
     hf_dir: Path,
@@ -2972,13 +3167,18 @@ def _prepare_procedural_base_assets(
     copy: bool = False,
     rope_config: RopeConfig = DEFAULT_ROPE,
     capacity: ContextCapacity | None = None,
-) -> tuple[onnx.ModelProto, Path | None]:
+    linear_bits: int = 8,
+) -> tuple[onnx.ModelProto, Path | None, gb.TargetArchSpec, gb.DFlashArchSpec]:
     """Procedurally build or link non-QMoE `.data` / `ple/` banks and construct `embedding.onnx`, `dflash2.onnx`,
-    and the initial 48-layer `model.onnx` `ModelProto` directly from `hf_dir` and `dflash_dir`.
+    and the initial target `model.onnx` `ModelProto` directly from `hf_dir` and `dflash_dir`.
     """
+    arch = gb.TargetArchSpec.from_hf_dir(hf_dir, dflash_dir, linear_bits=linear_bits)
+    dflash_arch = gb.DFlashArchSpec.from_hf_dir(dflash_dir)
     target_rows = capacity.positional_rows if capacity else 262144
     draft_rows = capacity.positional_rows if capacity else 262148
-    positions = position_config(rope_config, target_rows, draft_rows, capacity)
+    positions = position_config(
+        rope_config, target_rows, draft_rows, capacity, dflash_rope_theta=dflash_arch.rope_theta
+    )
     req_ckpt_fp = checkpoint_fingerprint(hf_dir)
     split_non_qmoe_files = (
         "norm_and_rope.data",
@@ -3055,31 +3255,40 @@ def _prepare_procedural_base_assets(
             if p.is_file():
                 link_file(p, out_pkg / "ple" / p.name, copy=copy)
         for tok_fn in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "generation_config.json"):
-            src_tok = (hf_dir / tok_fn) if (hf_dir is not None and (hf_dir / tok_fn).is_file()) else (bank_src / tok_fn)
-            if src_tok.is_file():
+            src_tok = _resolve_tokenizer_file(hf_dir, tok_fn, fallback_dir=bank_src)
+            if src_tok is not None and src_tok.is_file():
                 link_file(src_tok, out_pkg / tok_fn, copy=copy)
 
-        gb.build_reused_position_tables(out_pkg, tensor_locations, rope_config, target_rows, draft_rows)
+        gb.build_reused_position_tables(
+            out_pkg,
+            tensor_locations,
+            rope_config,
+            target_rows,
+            draft_rows,
+            dflash_rope_theta=dflash_arch.rope_theta,
+        )
         gb.write_weights_pool_txt(out_pkg, tensor_locations)
         gb.save_bank_metadata_to_dir(
             out_pkg, tensor_locations, embedded_weights, positions, checkpoint_fingerprint=req_ckpt_fp
         )
 
-        emb_proto = gb.build_embedding_model_proto()
+        emb_proto = gb.build_embedding_model_proto(vocab_size=arch.vocab_size, hidden_size=arch.hidden_size)
         onnx.save_model(emb_proto, str(out_pkg / "embedding.onnx"), save_as_external_data=False)
 
+        n_groups = dflash_arch.num_conv_groups
+        conv_g = dflash_arch.conv_group_size
         base_kernels_u16: dict[str, np.ndarray] = {}
         if dflash_dir is not None and (dflash_dir / "model.safetensors").is_file():
             df_loader = gb.CheckpointTensorLoader(dflash_dir)
-            for lid in range(5):
+            for lid in range(dflash_arch.num_hidden_layers):
                 for kind in ("attention_conv", "mlp_conv"):
                     bk = df_loader.read_tensor(f"layers.{lid}.{kind}.base_kernel").to(torch.bfloat16).contiguous()
-                    base_kernels_u16[f"/dflash2/layers.{lid}/{kind}/base_kernel_all_1x4x160x16"] = (
-                        bk.reshape(1, 1, 4, 160, 16).view(torch.uint16).numpy().copy()
+                    base_kernels_u16[f"/dflash2/layers.{lid}/{kind}/base_kernel_all_1x4x{n_groups}x{conv_g}"] = (
+                        bk.reshape(1, 1, 4, n_groups, conv_g).view(torch.uint16).numpy().copy()
                     )
         else:
             with open(out_pkg / "dflash2.onnx.data", "rb") as f_df:
-                for lid in range(5):
+                for lid in range(dflash_arch.num_hidden_layers):
                     for kind in ("attention_conv", "mlp_conv"):
                         pfx = f"/dflash2/layers.{lid}/{kind}"
                         parts = []
@@ -3092,11 +3301,19 @@ def _prepare_procedural_base_assets(
                             meta = tensor_locations[f"{pfx}/{sfx}"]
                             f_df.seek(int(meta["offset"]))
                             raw = f_df.read(int(meta["length"]))
-                            parts.append(np.frombuffer(raw, dtype=np.uint16).reshape(160, 16).copy())
-                        base_kernels_u16[f"{pfx}/base_kernel_all_1x4x160x16"] = np.stack(parts, axis=0).reshape(
-                            1, 1, 4, 160, 16
-                        )
-        dflash_proto = gb.build_dflash2_model_proto(tensor_locations, base_kernels_u16)
+                            parts.append(np.frombuffer(raw, dtype=np.uint16).reshape(n_groups, conv_g).copy())
+                        base_kernels_u16[f"{pfx}/base_kernel_all_1x4x{n_groups}x{conv_g}"] = np.stack(
+                            parts, axis=0
+                        ).reshape(1, 1, 4, n_groups, conv_g)
+        dflash_proto = gb.build_dflash2_model_proto(
+            tensor_locations,
+            base_kernels_u16,
+            block_size=dflash_arch.block_size,
+            num_draft_tokens=dflash_arch.num_draft_tokens,
+            selector_top_k=dflash_arch.selector_top_k,
+            sliding_window=dflash_arch.sliding_window,
+            dflash_arch=dflash_arch,
+        )
         onnx.save_model(dflash_proto, str(out_pkg / "dflash2.onnx"), save_as_external_data=False)
 
         prof_path: Path | None = None
@@ -3108,7 +3325,11 @@ def _prepare_procedural_base_assets(
             prof_path = out_pkg / EXPERT_PROFILE_NAME
         elif hf_dir is not None and hf_dir.is_dir():
             gb.build_expert_profile_from_hf(
-                gb.CheckpointTensorLoader(hf_dir), out_pkg / EXPERT_PROFILE_NAME, list(KL_SINGLE_INT3_B64)
+                gb.CheckpointTensorLoader(hf_dir),
+                out_pkg / EXPERT_PROFILE_NAME,
+                list(KL_SINGLE_INT3_B64) if arch.is_qwen38_default else None,
+                num_layers=arch.num_hidden_layers,
+                num_experts=arch.num_experts,
             )
             prof_path = out_pkg / EXPERT_PROFILE_NAME
     else:
@@ -3118,14 +3339,26 @@ def _prepare_procedural_base_assets(
             raise FileNotFoundError(f"Valid --dflash-dir checkpoint directory is required, got {dflash_dir}")
 
         hf_loader = gb.CheckpointTensorLoader(hf_dir)
-        emb_locs = gb.build_embedding_from_hf(hf_loader, out_pkg)
-        gb.build_ple_int8_from_hf(hf_loader, out_pkg)
+        emb_locs = gb.build_embedding_from_hf(
+            hf_loader, out_pkg, vocab_size=arch.vocab_size, hidden_size=arch.hidden_size
+        )
+        gb.build_ple_int8_from_hf(hf_loader, out_pkg, eos_token_id=arch.eos_token_id, arch=arch)
         target_locs, embedded_weights = gb.build_target_non_qmoe_from_hf(
-            hf_loader, out_pkg, fast_quant_prepack_batch, max_rotary_rows=target_rows, rope_config=rope_config
+            hf_loader,
+            out_pkg,
+            fast_quant_prepack_batch,
+            max_rotary_rows=target_rows,
+            rope_config=rope_config,
+            arch=arch,
         )
         tensor_locations = {**emb_locs, **target_locs}
         dflash_locs = gb.build_dflash2_from_hf(
-            dflash_dir, out_pkg, tensor_locations, fast_quant_prepack_batch, max_position=draft_rows
+            dflash_dir,
+            out_pkg,
+            tensor_locations,
+            fast_quant_prepack_batch,
+            max_position=draft_rows,
+            dflash_arch=dflash_arch,
         )
         tensor_locations.update(dflash_locs)
         gb.write_weights_pool_txt(out_pkg, tensor_locations)
@@ -3138,61 +3371,76 @@ def _prepare_procedural_base_assets(
         )
 
         for tok_fn in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "generation_config.json"):
-            src_tok = hf_dir / tok_fn
-            if src_tok.is_file():
+            src_tok = _resolve_tokenizer_file(hf_dir, tok_fn)
+            if src_tok is not None and src_tok.is_file():
                 link_file(src_tok, out_pkg / tok_fn, copy=copy)
 
         if expert_profile is not None and expert_profile.is_file():
             link_file(expert_profile.resolve(), out_pkg / EXPERT_PROFILE_NAME, copy=copy)
         else:
-            gb.build_expert_profile_from_hf(hf_loader, out_pkg / EXPERT_PROFILE_NAME, list(KL_SINGLE_INT3_B64))
+            gb.build_expert_profile_from_hf(
+                hf_loader,
+                out_pkg / EXPERT_PROFILE_NAME,
+                list(KL_SINGLE_INT3_B64) if arch.is_qwen38_default else None,
+                num_layers=arch.num_hidden_layers,
+                num_experts=arch.num_experts,
+            )
         prof_path = out_pkg / EXPERT_PROFILE_NAME
 
-    # Seed dummy QMoE INT4 locations so build_target_model_proto populates all 48 QMoE nodes before rewrite_qmoe_layers
-    for l_idx in range(48):
+    # Seed dummy QMoE INT4 locations so build_target_model_proto populates all QMoE nodes before rewrite_qmoe_layers
+    n_exp = arch.num_experts
+    h_dim = arch.hidden_size
+    inter = arch.moe_intermediate_size
+    fc1_w_sz = n_exp * h_dim * inter
+    fc2_w_sz = n_exp * inter * (h_dim // 2)
+    w_stride = fc1_w_sz + fc2_w_sz
+    fc1_s_sz = n_exp * (2 * inter) * (h_dim // 32) * 2
+    fc2_s_sz = n_exp * h_dim * (inter // 32) * 2
+    s_stride = fc1_s_sz + fc2_s_sz
+    for l_idx in range(arch.num_hidden_layers):
         pfx = f"model.layers.{l_idx}.mlp"
         tensor_locations.setdefault(
             f"{pfx}.fc1_experts_weights",
             {
                 "location": "qmoe_int4.data",
-                "offset": l_idx * 1258291200,
-                "length": 838860800,
+                "offset": l_idx * w_stride,
+                "length": fc1_w_sz,
                 "dtype": TensorProto.UINT8,
-                "dims": [512, 2560, 640],
+                "dims": [n_exp, h_dim, inter],
             },
         )
         tensor_locations.setdefault(
             f"{pfx}.fc2_experts_weights",
             {
                 "location": "qmoe_int4.data",
-                "offset": l_idx * 1258291200 + 838860800,
-                "length": 419430400,
+                "offset": l_idx * w_stride + fc1_w_sz,
+                "length": fc2_w_sz,
                 "dtype": TensorProto.UINT8,
-                "dims": [512, 640, 1280],
+                "dims": [n_exp, inter, h_dim // 2],
             },
         )
         tensor_locations.setdefault(
             f"{pfx}.fc1_scales",
             {
                 "location": "qmoe_scales.data",
-                "offset": l_idx * 157286400,
-                "length": 104857600,
+                "offset": l_idx * s_stride,
+                "length": fc1_s_sz,
                 "dtype": TensorProto.BFLOAT16,
-                "dims": [512, 1280, 80],
+                "dims": [n_exp, 2 * inter, h_dim // 32],
             },
         )
         tensor_locations.setdefault(
             f"{pfx}.fc2_scales",
             {
                 "location": "qmoe_scales.data",
-                "offset": l_idx * 157286400 + 104857600,
-                "length": 52428800,
+                "offset": l_idx * s_stride + fc1_s_sz,
+                "length": fc2_s_sz,
                 "dtype": TensorProto.BFLOAT16,
-                "dims": [512, 2560, 20],
+                "dims": [n_exp, h_dim, inter // 32],
             },
         )
 
-    kv_scales = gb.load_calibrated_kv_scales(kv_scale_file)
+    kv_scales = gb.load_calibrated_kv_scales(kv_scale_file, arch=arch)
     cache_args = {}
     if capacity is not None:
         cache_args.update(
@@ -3201,11 +3449,13 @@ def _prepare_procedural_base_assets(
         )
         if capacity.cache_layout == "fixed":
             cache_args.update(kv_capacity=capacity.kv_capacity, state_capacity=capacity.state_capacity)
-    model = gb.build_target_model_proto(tensor_locations, embedded_weights, kv_scales=kv_scales, **cache_args)
+    model = gb.build_target_model_proto(
+        tensor_locations, embedded_weights, kv_scales=kv_scales, arch=arch, **cache_args
+    )
     metadata = {p.key: p.value for p in model.metadata_props}
     metadata["qwen38.position_config"] = json.dumps(positions, sort_keys=True)
     helper.set_model_props(model, metadata)
-    return model, prof_path
+    return model, prof_path, arch, dflash_arch
 
 
 def build_rc5_package(
@@ -3252,6 +3502,7 @@ def build_rc5_package(
     rope_config: RopeConfig = DEFAULT_ROPE,
     capacity: ContextCapacity | None = None,
     tactic_cache_dir: Path | None = None,
+    linear_bits: int = 8,
 ) -> dict:
     """Build one self-contained Qwen3.8-Flash-Next RC5 `(x INT4 + y INT3 + z INT2)` package supporting GPU & QMoE offload."""
     t0 = time.time()
@@ -3328,6 +3579,8 @@ def build_rc5_package(
             (out_pkg / subdir).mkdir(exist_ok=True)
 
     procedural_prof: Path | None = None
+    arch: gb.TargetArchSpec | None = None
+    dflash_arch: gb.DFlashArchSpec = gb.DEFAULT_DFLASH_ARCH
     if base_pkg_resolved is not None:
         ensure_rc5_speculative_prefix_commit(model)
         fused_routers = fuse_router_gate_up_proj(model)
@@ -3335,7 +3588,7 @@ def build_rc5_package(
     else:
         eff_hf_dir = hf_dir or DEFAULT_HF_DIR
         eff_dflash_dir = dflash_dir or DEFAULT_DFLASH_DIR
-        model, procedural_prof = _prepare_procedural_base_assets(
+        model, procedural_prof, arch, dflash_arch = _prepare_procedural_base_assets(
             out_pkg,
             eff_hf_dir,
             eff_dflash_dir,
@@ -3345,8 +3598,9 @@ def build_rc5_package(
             copy=copy,
             rope_config=rope_config,
             capacity=capacity,
+            linear_bits=linear_bits,
         )
-        fused_routers = 48
+        fused_routers = arch.num_hidden_layers
 
     nodes = qmoe_nodes(model)
     num_layers = len(nodes)
@@ -3576,7 +3830,7 @@ def build_rc5_package(
     if base_pkg_resolved is not None and (base_pkg_resolved / "genai_config.json").is_file():
         config = json.loads((base_pkg_resolved / "genai_config.json").read_text())
     else:
-        config = default_base_genai_config()
+        config = default_base_genai_config(arch=arch or gb.DEFAULT_TARGET_ARCH, dflash_arch=dflash_arch)
 
     configure_rc5_genai_config(
         config,
@@ -3595,6 +3849,8 @@ def build_rc5_package(
         capacity=capacity,
         tactic_cache_dir=tactic_cache_dir,
         popularity_file=EXPERT_PROFILE_NAME if resolved_profile is not None else None,
+        arch=arch,
+        dflash_arch=dflash_arch,
     )
 
     if base_pkg_resolved is not None:
@@ -3740,7 +3996,15 @@ def build_rc5_package(
         else {}
     )
     vram_info = estimate_peak_vram_and_thresholds(
-        len(layers_4), len(layers_3), len(layers_2), bs4=bs4, bs3=bs3, bs2=bs2
+        len(layers_4),
+        len(layers_3),
+        len(layers_2),
+        bs4=bs4,
+        bs3=bs3,
+        bs2=bs2,
+        num_experts=num_experts,
+        hidden_size=hidden_size,
+        inter_size=inter_size,
     )
     manifest = {
         "variant": out_pkg.name,
@@ -4007,6 +4271,13 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--uniform-profile-slots", action="store_true", help="Spread --total-resident-slots uniformly across layers"
     )
+    ap.add_argument(
+        "--linear-bits",
+        type=int,
+        choices=(4, 8),
+        default=8,
+        help="Quantization bit-width for non-MoE linear projections (GDN/QSA/PLE); lm_head remains 8-bit and router/shared-expert remain BF16 (default: 8)",
+    )
     ap.add_argument("--copy", action="store_true", help="Copy weight files instead of hard-linking")
     add_precision_cli_args(ap)
     return ap
@@ -4098,7 +4369,8 @@ def main(argv: list[str] | None = None) -> int:
                 )
             x, y, z = args.x_int4, args.y_int3, args.z_int2
         else:
-            x, y, z = 48, 0, 0
+            default_layers = gb.TargetArchSpec.from_hf_dir(args.hf_dir).num_hidden_layers if args.hf_dir else 48
+            x, y, z = default_layers, 0, 0
 
         spec = {
             "x": x,
@@ -4112,7 +4384,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.out is not None:
             out_dir = args.out
         elif args.models_root is not None:
-            avg_b = (4 * x + 3 * y + 2 * z) / 48.0
+            avg_b = (4 * x + 3 * y + 2 * z) / float(max(1, x + y + z))
             b_tag = f"{avg_b:.3f}".rstrip("0").rstrip(".").replace(".", "b")
             pkg_name = (
                 f"qwen_flash_next_int4_int8_rc5_contrib_dflash2_qmoe_{b_tag}_x{x:02d}_y{y:02d}_z{z:02d}_b{args.bs3}"
@@ -4188,6 +4460,7 @@ def main(argv: list[str] | None = None) -> int:
             rope_config=rope_config,
             capacity=capacity,
             tactic_cache_dir=args.tactic_cache_dir,
+            linear_bits=args.linear_bits,
         )
         if pcfg.is_non_default():
             apply_precision_config_to_package(out_dir, pcfg, hf_dir=args.hf_dir or DEFAULT_HF_DIR)
