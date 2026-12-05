@@ -905,7 +905,7 @@ void Qwen38GraphEngine::FastAppendSlot(int slot, std::span<const int32_t> tokens
         binding->BindOutput(name.c_str(), view(d_prompt_hidden_.data(), {1, int64_t(m), hidden_width_}, bf16));
       else if (name == "aux_hidden_states") {
         if (!dflash_) throw std::runtime_error("Unexpected DFlash auxiliary prefill output");
-        binding->BindOutput(name.c_str(), view(d_dflash_prompt_slot(slot), {1, int64_t(m), int64_t(kDflashWidth)}, bf16));
+        binding->BindOutput(name.c_str(), view(d_dflash_prompt_slot(slot), {1, int64_t(m), int64_t(dflash_width_)}, bf16));
       } else if (name == "next_tokens")
         binding->BindOutput(name.c_str(), view(f.scratch.data(), {1, int64_t(tok_rows)}, i64));
       else if (name == kQwen38FoldCtlOut)  // muted during prefill: the op rewrites the unchanged state in place
@@ -1317,7 +1317,7 @@ void Qwen38GraphEngine::FastAppend(std::span<const int32_t> tokens) {
                                      {1, int64_t(m), hidden_width_}, bf16));
           else if (name == "aux_hidden_states") {
             if (!dflash_) throw std::runtime_error("Unexpected DFlash auxiliary prefill output");
-            binding->BindOutput(name.c_str(), view(d_dflash_prompt_.data(), {1, int64_t(m), int64_t(kDflashWidth)}, bf16));
+            binding->BindOutput(name.c_str(), view(d_dflash_prompt_.data(), {1, int64_t(m), int64_t(dflash_width_)}, bf16));
           } else if (name == "next_tokens")
             binding->BindOutput(name.c_str(), view(f.scratch.data(), {1, int64_t(tok_rows)}, i64));
           else if (const char* state_in = Qwen38FoldStateInput(name))
@@ -1629,7 +1629,7 @@ void Qwen38GraphEngine::FastAppend(std::span<const int32_t> tokens) {
           binding->BindOutput(name.c_str(), view(d_prompt_hidden_.data() + (dflash_ ? 0 : pos * row_bytes), {1, int64_t(m), hidden_width_}, bf16));
         else if (name == "aux_hidden_states") {
           if (!dflash_) throw std::runtime_error("Unexpected DFlash auxiliary prefill output");
-          binding->BindOutput(name.c_str(), view(d_dflash_prompt_.data(), {1, int64_t(m), int64_t(kDflashWidth)}, bf16));
+          binding->BindOutput(name.c_str(), view(d_dflash_prompt_.data(), {1, int64_t(m), int64_t(dflash_width_)}, bf16));
         } else if (name == "next_tokens")
           binding->BindOutput(name.c_str(), view(f.scratch.data(), {1, int64_t(tok_rows)}, i64));
         else if (const char* state_in = Qwen38FoldStateInput(name))
