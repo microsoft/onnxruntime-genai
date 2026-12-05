@@ -557,6 +557,63 @@ def test_varlen_ops_emit_compact_state_updates_at_exact_slots():
     assert gdn["scale"] == 0.0
 
 
+def test_varlen_ops_place_pending_state_updates_at_inputs_11_and_12():
+    model = _recording_model()
+    model.make_varlen_causal_conv_with_state(
+        "/conv",
+        root_input="x",
+        weight="weight",
+        cumulative_sequence_length="cu",
+        bias="bias",
+        past_conv_state="past",
+        present_conv_state="present",
+        state_update_capture_count="capture_count",
+        state_update_capacity=3,
+        state_update_value="state_update.0.conv_value",
+        pending_state_update="past_state_update.0.conv_value",
+        state_update_pending_count="pending_count",
+        output_shape=["num_tokens", 48],
+        present_conv_shape=["batch_size", 48, 3],
+        state_update_value_shape=["batch_size", 3, 48],
+    )
+    conv = model.nodes[-1][1]
+    assert conv["inputs"] == ["x", "weight", "cu", "bias", "past", "capture_count"] + [""] * 5 + [
+        "past_state_update.0.conv_value",
+        "pending_count",
+    ]
+
+    model.make_varlen_gated_delta_net(
+        "/gdn",
+        q_path="q",
+        k_path="",
+        v_path="",
+        cumulative_sequence_length="cu",
+        past_recurrent_state="past",
+        present_recurrent_state="present",
+        decay="a",
+        beta="b",
+        a_log="a_log",
+        dt_bias="dt_bias",
+        gate_shape=["num_tokens", 3],
+        gate_activation="qwen",
+        beta_activation="sigmoid",
+        qk_l2_norm=1,
+        scale=0.0,
+        state_update_capture_count="capture_count",
+        state_update_active="active",
+        state_update_capacity=3,
+        state_update_capsule="state_update.0.recurrent_capsule",
+        state_update_capsule_shape=["batch_size", 105],
+        pending_state_update="past_state_update.0.recurrent_capsule",
+        state_update_pending_count="pending_count",
+        output_shape=["num_tokens", 3, 8],
+        present_recurrent_shape=["batch_size", 3, 8, 4],
+    )
+    gdn = model.nodes[-1][1]
+    assert len(gdn["inputs"]) == 13
+    assert gdn["inputs"][11:] == ["past_state_update.0.recurrent_capsule", "pending_count"]
+
+
 def test_varlen_ops_omit_compact_state_updates_at_zero_capacity():
     model = _recording_model()
     model.make_varlen_causal_conv_with_state(
@@ -876,6 +933,34 @@ def test_qwen38_packed_layer_reuses_declared_state_update_bindings(monkeypatch):
         "state_update_value": model.output_names["state_update.conv_value"][0],
         "state_update_value_shape": model.output_shapes["state_update.conv_value"],
     }
+
+
+def test_qwen35_deferred_state_update_declares_pending_inputs():
+    model = _packed_gated_delta_net_model()
+    model.context_length_attrs["deferred_state_update"] = True
+
+    model.configure_gated_delta_net_io()
+
+    assert model.input_names["state_update.pending_count"] == "state_update_pending_count"
+    assert model.input_shapes["state_update.pending_count"] == ["batch_size"]
+    assert model.input_names["past_state_update.conv_value"] == {0: "past_state_update.0.conv_value"}
+    assert model.input_shapes["past_state_update.conv_value"] == model.output_shapes["state_update.conv_value"]
+    assert model.input_names["past_state_update.recurrent_capsule"] == {0: "past_state_update.0.recurrent_capsule"}
+    assert model.input_types["past_state_update.recurrent_capsule"] == base_module.ir.DataType.FLOAT
+    assert model.make_conv_state_update_kwargs(0)["pending_state_update"] == "past_state_update.0.conv_value"
+    assert (
+        model.make_recurrent_state_update_kwargs(0)["pending_state_update"] == "past_state_update.0.recurrent_capsule"
+    )
+    assert model.make_recurrent_state_update_kwargs(0)["state_update_pending_count"] == "state_update_pending_count"
+
+
+def test_qwen35_deferred_state_update_requires_cuda():
+    model = _packed_gated_delta_net_model()
+    model.ep = "webgpu"
+    model.context_length_attrs["deferred_state_update"] = True
+
+    with pytest.raises(ValueError, match="deferred_state_update requires the CUDA EP"):
+        model.configure_gated_delta_net_io()
 
 
 def test_qwen38_dense_gated_delta_net_exports_raw_a_log(monkeypatch):
