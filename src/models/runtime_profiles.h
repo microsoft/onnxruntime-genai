@@ -44,6 +44,10 @@ struct HostMemoryReadings {
 void ResolveHostMemoryFacts(const HostMemoryReadings& readings, std::optional<uint64_t>& effective_host_bytes,
                             std::optional<uint64_t>& available_host_bytes) noexcept;
 
+// Queries physical and (on Linux) cgroup-v2-bounded host memory facts for the calling process.
+void QueryHostMemoryFacts(std::optional<uint64_t>& effective_host_bytes,
+                          std::optional<uint64_t>& available_host_bytes) noexcept;
+
 enum class HostFileStatus {
   kRead,        // `HostFile::text` holds the content
   kMissing,     // the file does not exist

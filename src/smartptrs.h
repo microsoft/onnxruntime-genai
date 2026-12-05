@@ -250,7 +250,8 @@ struct StateUpdateReplayDesc {
 // Version 21: Config::Engine::DynamicBatching gained host/device media budgets, changing Config's layout.
 // Version 22: Config's decoder/drafter layouts gained GGUF initializer mappings.
 // Version 23: DeviceInterface gained CUDA VMM/elastic MoE/integrated-GPU hooks, Search gained CommitTokens, and Config layout expanded for DFlash2/embedding.
-inline constexpr uint32_t kDeviceInterfaceVersion = 23;
+// Version 24: Config::Model::Qwen38Graph layout expanded for multi-GPU stage partitioning and active-row decode.
+inline constexpr uint32_t kDeviceInterfaceVersion = 24;
 
 struct DeviceInterface {
   virtual ~DeviceInterface() {}

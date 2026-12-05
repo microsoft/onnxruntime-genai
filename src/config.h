@@ -805,9 +805,23 @@ struct Config {
       std::string plane_library;  // optional libqwen38_plane.so in the model folder; empty or missing uses onnxruntime-genai-cuda
       std::string ple_table;      // description of the host-registered FP8 PLE shards
 
+      // Optional two-GPU pipeline execution: "d0,d1" (e.g. "1,0" runs stage 0 on GPU 1 and stage 1 on GPU 0) or "auto".
+      std::string pipeline_devices;
+      // Optional multi-GPU parallel execution (2..8 GPUs): "d0,d1[,d2,...]" (e.g. "0,1" or "0,1,2,3") or "auto".
+      // `d0` hosts the dense backbone + KV/GDN + lm_head + dflash2 + Tier-0 MoE; `d1..dN` co-execute disjoint
+      // Tier-1..N MoE experts and parallel prefill wave streaming simultaneously across all layers.
+      std::string parallel_devices;
+      int split_layer{0};           // 0 selects dynamic VRAM-proportional / profile-guided split; 1..L-1 forces a cut
+      std::string split_model_dir;  // optional directory to write partitioned stage0/stage1 .onnx files before load
+
       int kv_capacity{33028};
 
       bool warmup{true};  // Capture graphs at model creation and before use on a new Engine thread
+
+      // With expert offload, the acceptance feedback caps the verify rows of the next decode cycle at the accepted length
+      // plus this margin (two more when the cycle accepted every row it computed); 0 turns the feedback off. Unset:
+      // ORT_QWEN38_VERIFY_ACTIVE_ROWS_MARGIN, else off with the automatic row floor and 2 with a fixed one.
+      std::optional<int> verify_active_rows_margin;
 
       // Concurrent request slots of the Engine-hosted decode device, in [1, kMaxBatchSize]. Values above 1 need the fold
       // stack with unified fast prefill (see ValidateQwen38MultiSlotConfig).
