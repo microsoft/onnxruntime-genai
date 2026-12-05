@@ -8,10 +8,10 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 
 def sha256(path: Path) -> str:
@@ -31,7 +31,9 @@ def run_logged(command: list[str], log: Path, env: dict[str, str]) -> dict:
             while process.poll() is None:
                 memory = subprocess.run(
                     ["nvidia-smi", "--id=0", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
-                    capture_output=True, text=True, check=True,
+                    capture_output=True,
+                    text=True,
+                    check=True,
                 )
                 peak_mib = max(peak_mib, int(memory.stdout.strip()))
                 time.sleep(1)
@@ -68,7 +70,8 @@ def main() -> None:
     env["ORTGENAI_ENABLE_RUNTIME_PROFILE"] = "0"
     ort_dir = args.runtime / "onnxruntime" / "capi"
     binary_paths = (
-        list(ort_dir.glob("*.dll")) + list(ort_dir.glob("*.pyd"))
+        list(ort_dir.glob("*.dll"))
+        + list(ort_dir.glob("*.pyd"))
         + list((args.runtime / "onnxruntime_genai").glob("*.dll"))
         + list((args.runtime / "onnxruntime_genai").glob("*.pyd"))
     )
@@ -94,17 +97,29 @@ def main() -> None:
         print(f"Starting {args.phase}: {variant}", flush=True)
         result = args.out / f"{args.phase}_{variant}.jsonl"
         command = [
-            sys.executable, "-u", str(args.validator), "--ort-lib-dir", str(ort_dir), "--plugin=",
-            "bench" if args.phase == "bench" else "mmlu", "--model", packages[variant],
-            "--prompts-source", str(args.prompts),
+            sys.executable,
+            "-u",
+            str(args.validator),
+            "--ort-lib-dir",
+            str(ort_dir),
+            "--plugin=",
+            "bench" if args.phase == "bench" else "mmlu",
+            "--model",
+            packages[variant],
+            "--prompts-source",
+            str(args.prompts),
         ]
         if args.phase == "bench":
             result = result.with_suffix(".json")
             command += ["--contexts", args.contexts, "--generate", "128", "--spec-only"]
         else:
             command += [
-                "--num-samples", "1" if args.phase == "smoke" else "200",
-                "--max-new-tokens", "64" if args.phase == "smoke" else "4096", "--spec", "7",
+                "--num-samples",
+                "1" if args.phase == "smoke" else "200",
+                "--max-new-tokens",
+                "64" if args.phase == "smoke" else "4096",
+                "--spec",
+                "7",
             ]
         command += ["--out", str(result)]
         telemetry = run_logged(command, args.out / f"{args.phase}_{variant}.log", env)
