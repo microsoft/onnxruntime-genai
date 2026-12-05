@@ -566,7 +566,43 @@ python tools/python/qwen38_flash_next/build_package_gguf.py \
 
 `--gdn-mixer` fuses the token mixer of each Gated DeltaNet layer, `CausalConvWithState` → `GatedDeltaNet` → value-head transpose → `GatedRMSNorm` (with the Splits that cut the projections and the gates out of merged tensors), into one `com.microsoft.GatedDeltaNetMixer` node in every decoder graph of the package (`model.onnx` and `model_*.onnx`). The CUDA execution provider computes a verify window of up to 8 tokens in one kernel on sm_90 and newer and runs the composition otherwise, so such a package needs an ONNX Runtime with that contrib op; state names, compact state updates and the GenAI runtime are unchanged. `gdn_mixer.apply_gdn_mixer_to_package(<package>)` applies the same pass to an existing package.
 
-## 6. Two-GPU Pipeline Execution (`pipeline_devices`)
+## 6. Exporting Native EXL3 Model Packages (`build_package_exl3.py`)
+
+`tools/python/qwen38_flash_next/build_package_exl3.py` exports a native EXL3 checkpoint (for example
+`turboderp/Qwen3.8-Flash-Next-exl3`, revision `2.68bpw_h6_ng8`) to a `qwen38_flash_graph` package with the DFlash2
+drafter. A finished `build_package_gguf.py` package is the template: it supplies the graph topology, the DFlash2 weights,
+the engram PLE table, the RoPE and indexer caches, and the runtime configuration. Every target weight comes from the
+EXL3 checkpoint:
+
+The template must use `--qsa-qkv-dtype default`; FP16 QSA projection templates
+are rejected because their projections cannot currently be rewritten to EXL3.
+Sampling defaults and template compatibility are checked before replacing an
+existing output package.
+
+- Routed experts: `MoEPacked` with EXL3 type IDs, one contiguous slab per expert (trellis, `suh`, `svh`) in
+  `exl3_experts.data`. MoE offload works as for GGUF: cold experts run on the CPU (AVX2 trellis kernel when available).
+- Dense projections and the LM head: EXL3 `MatMulPacked` reading the trellis in place from the linked safetensors shards.
+- Token embedding: BF16 `GatherPacked` reading the safetensors shard in place.
+- Small weights come from the checkpoint's F16/BF16 tensors and are checked against the template values.
+
+```bash
+python tools/python/qwen38_flash_next/build_package_exl3.py \
+  --exl3-dir ~/models/Qwen3.8-Flash-Next-exl3_2.68bpw_h6_ng8 \
+  --base-pkg ~/models/qwen_flash_next_gguf_ud_iq3_xxs_q8_engram_fp32_fp16kv \
+  --output ~/models/qwen_flash_next_exl3_2.68bpw_dflash2
+```
+
+The package needs an ONNX Runtime with EXL3 `GatherPacked`, `MatMulPacked`, and `MoEPacked` support.
+Dense projections may use 1..8 bpw (the `3.18bpw_h6_ng8` revision stores them at 7 bpw, type 117); routed experts
+must be 1..6, 2.5, or 3.5 bpw because `MoEPacked` does not accept types 117 and 118.
+
+`--sampling` writes the checkpoint's `generation_config.json` sampling defaults (`do_sample`, `temperature`, `top_k`,
+`top_p`) into the package `search` section instead of the template's greedy settings.
+
+`test_build_package_exl3.py` checks the EXL3 type IDs, the expert slab layout, the Hadamard helper, and the trellis
+decoder against a bit-by-bit reference (`python -m unittest test_build_package_exl3`).
+
+## 7. Two-GPU Pipeline Execution (`pipeline_devices`)
 
 Unified `qwen38_flash_graph` packages (`RC5`/`RC6` `QMoE` and `GGUF` `MoEPacked`) can also be partitioned dynamically across two CUDA GPUs (including mixed compute capabilities such as `sm_86` + `sm_120`, when built with matching `CMAKE_CUDA_ARCHITECTURES`) by setting `model.qwen38_graph.pipeline_devices` in a config overlay or `ORT_QWEN38_PIPELINE_DEVICES`:
 
@@ -585,7 +621,7 @@ Unified `qwen38_flash_graph` packages (`RC5`/`RC6` `QMoE` and `GGUF` `MoEPacked`
 - `"split_layer": 0` selects the optimal cut dynamically from live GPU VRAM and `expert-profile.bin`. The partitioned `ModelProto` buffers are loaded directly from memory; for inspection, the host-side diagnostic `ORT_QWEN38_SPLIT_MODEL_DIR=<absolute dir>` also writes `model_stage0.onnx`, `model_stage1.onnx`, and `split_manifest.json` there (never overwriting existing files).
 - See [`docs/Qwen38ParallelDevices.md`](../../../docs/Qwen38ParallelDevices.md) for the recommended **2–8 GPU parallel MoE co-execution (`"parallel_devices": "auto"` or `ORT_QWEN38_PARALLEL_DEVICES="0,1[,2..7]"`)** mode (zero graph splitting, concurrent decode & prefill across up to 8 GPUs), and [`docs/Qwen38PipelineDevices.md`](../../../docs/Qwen38PipelineDevices.md) for the sequential two-stage pipeline-splitting contract.
 
-## 7. Long-Context QSA KV Cache Streaming (`>= 64K`)
+## 8. Long-Context QSA KV Cache Streaming (`>= 64K`)
 
 When MoE CPU/GPU offload is enabled on single-slot unified targets (`max_batch_size == 1`), `qwen38_flash_graph` supports **QSA KV cache streaming** for long-context runs (`kv_capacity >= 65536`), keeping authoritative `past_key_values.<L>.key|value` tensors in pinned, device-mapped host RAM (`cudaHostAllocMapped`) with an on-GPU CLOCK second-chance hot-block cache (`ep.cuda.dsa_kv_hot_cache_tokens`):
 
