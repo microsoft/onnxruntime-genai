@@ -84,16 +84,19 @@ struct FixedStateReservationRequest {
   FixedStateReservationRequest(
       const void* request_id_value, uint64_t target_tokens_value,
       size_t capture_count_value = 0,
-      std::shared_ptr<const FixedStatePrefixCheckpoint> prefix_checkpoint_value = {})
+      std::shared_ptr<const FixedStatePrefixCheckpoint> prefix_checkpoint_value = {},
+      bool tree_verify_value = false)
       : request_id{request_id_value},
         target_tokens{target_tokens_value},
         capture_count{capture_count_value},
-        prefix_checkpoint{std::move(prefix_checkpoint_value)} {}
+        prefix_checkpoint{std::move(prefix_checkpoint_value)},
+        tree_verify{tree_verify_value} {}
 
   const void* request_id{};
   uint64_t target_tokens{};
   size_t capture_count{};
   std::shared_ptr<const FixedStatePrefixCheckpoint> prefix_checkpoint;
+  bool tree_verify{};
 };
 
 struct FixedStateBinding {
@@ -206,6 +209,7 @@ class FixedStateReservation {
   // by replaying the captured compact updates through the accepted transition and lowering the
   // row's committed token boundary by the rejected tokens. Must be called before PrepareCommit.
   void CommitPrefix(size_t row, size_t step_tokens, size_t kept_tokens);
+  void CommitTreePath(size_t row, size_t step_tokens, std::span<const int32_t> accepted_nodes);
 
   // Commit is split into three phases so a composite Engine transaction can validate and stage all
   // of its resources, synchronize once, and then publish them at a single infallible boundary:

@@ -133,7 +133,7 @@ TargetTokenSelection BuildTargetSelection(
     size_t row, DeviceSpan<float> logits, const EffectiveTurnPolicy& policy,
     const TopKScores& topk, SampledCategorical& scratch) {
   TargetTokenSelection selection;
-  if (topk.k == 0) {
+  if (topk.k == 0 || policy.top_k <= 0 || policy.top_k > topk.k) {
     const auto cpu_logits = logits.CopyDeviceToCpu();
     ComputeSampledCategorical(cpu_logits, policy.top_k, policy.top_p,
                               policy.temperature, scratch);
@@ -437,10 +437,18 @@ std::vector<DeviceSpan<float>> ScheduledRequests::SelectSampledRows(
         step_has_greedy_drafts |= request->TurnPolicy().IsGreedy();
         const int eos_floor = request->TurnEosFloor();
         const int64_t committed_length = request->CommittedSequenceLength();
+        const bool is_tree = request->HasDraftTree();
+        const auto tree_depths = request->DraftTreeDepths();
         for (size_t offset = 0; offset <= draft_count; ++offset) {
-          const int64_t row_length = committed_length + static_cast<int64_t>(offset);
-          if (row_length >= eos_floor) {
+          const int64_t row_length =
+              committed_length + (is_tree && offset < tree_depths.size()
+                                      ? static_cast<int64_t>(tree_depths[offset])
+                                      : static_cast<int64_t>(offset));
+          if (!is_tree && row_length >= eos_floor) {
             break;
+          }
+          if (row_length >= eos_floor) {
+            continue;
           }
           // Staged drafts already extend Search's sequence; each verification row needs its
           // own logical length, including the correction/bonus row, before argmax or top-k.
@@ -502,6 +510,152 @@ std::vector<DeviceSpan<float>> ScheduledRequests::SelectSampledRows(
         i < draft_token_counts_.size() ? draft_token_counts_[i] : 0;
     if (draft_count == 0) {
       sampled_rows.push_back(verify_rows[row++]);
+      continue;
+    }
+
+    if (requests_[i]->HasDraftTree()) {
+      const auto parent_ids_span = requests_[i]->DraftTreeParentIds();
+      std::vector<int32_t> parent_ids(parent_ids_span.begin(), parent_ids_span.end());
+      const auto drafts_span = requests_[i]->StagedDraftTokens();
+      std::vector<int32_t> drafts_copy(drafts_span.begin(), drafts_span.end());
+      if (!requests_[i]->TurnPolicy().IsGreedy()) {
+        const bool checkpoint_rng = requests_[i]->stop_controller_ != nullptr;
+        if (checkpoint_rng) {
+          rng_checkpoints[i].reserve(draft_count + 1);
+        }
+        const auto draft_distributions = requests_[i]->StagedDraftTokenDistributions();
+        const bool ratio_verification = draft_distributions.size() == draft_count;
+        const size_t token_budget = requests_[i]->RemainingTurnTokenBudget();
+        requests_[i]->RewindDraftsForTransaction(0);
+        std::vector<int32_t> accepted_drafts;
+        std::vector<int32_t> accepted_nodes{0};
+        int32_t cur = 0;
+        if (ratio_verification) {
+          std::vector<float> residual_probs;
+          std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
+          while (selected_tokens[i].size() < token_budget) {
+            const auto selection = BuildTargetSelection(
+                row + static_cast<size_t>(cur), verify_rows[row + static_cast<size_t>(cur)],
+                requests_[i]->TurnPolicy(), topk, sampling_scratch);
+            residual_probs = selection.probs;
+
+            int32_t matched_child = -1;
+            int32_t accepted_token = -1;
+            for (size_t node = static_cast<size_t>(cur) + 1; node <= draft_count; ++node) {
+              if (parent_ids[node] != cur) {
+                continue;
+              }
+              const int32_t draft_token = drafts_copy[node - 1];
+              const auto& draft_dist = draft_distributions[node - 1];
+              const float p_tok =
+                  GetSparseTokenProbability(selection.indices, residual_probs, draft_token);
+              const float q_tok =
+                  GetSparseTokenProbability(draft_dist.indices, draft_dist.probs, draft_token);
+              if (uniform(requests_[i]->rng_) < ComputeAcceptProb(p_tok, q_tok)) {
+                matched_child = static_cast<int32_t>(node);
+                accepted_token = draft_token;
+                break;
+              }
+              float sum_res = 0.0f;
+              for (size_t k = 0; k < selection.indices.size(); ++k) {
+                const float q_yk = GetSparseTokenProbability(
+                    draft_dist.indices, draft_dist.probs, selection.indices[k]);
+                const float diff = residual_probs[k] - q_yk;
+                residual_probs[k] = diff > 0.0f ? diff : 0.0f;
+                sum_res += residual_probs[k];
+              }
+              if (sum_res > 0.0f && std::isfinite(sum_res)) {
+                for (float& v : residual_probs) {
+                  v /= sum_res;
+                }
+              } else {
+                matched_child = static_cast<int32_t>(node);
+                accepted_token = draft_token;
+                break;
+              }
+            }
+
+            if (matched_child >= 0) {
+              selected_tokens[i].push_back(accepted_token);
+              if (checkpoint_rng) {
+                rng_checkpoints[i].push_back(requests_[i]->rng_);
+              }
+              if (requests_[i]->IsStopToken(accepted_token)) {
+                break;
+              }
+              accepted_drafts.push_back(accepted_token);
+              accepted_nodes.push_back(matched_child);
+              cur = matched_child;
+              continue;
+            }
+
+            const int32_t corr_token =
+                SampleSparseToken(selection.indices, residual_probs, requests_[i]->rng_);
+            selected_tokens[i].push_back(corr_token);
+            if (checkpoint_rng) {
+              rng_checkpoints[i].push_back(requests_[i]->rng_);
+            }
+            break;
+          }
+        } else {
+          while (selected_tokens[i].size() < token_budget) {
+            const auto selection = BuildTargetSelection(
+                row + static_cast<size_t>(cur), verify_rows[row + static_cast<size_t>(cur)],
+                requests_[i]->TurnPolicy(), topk, sampling_scratch);
+            const int32_t token = SampleTargetToken(selection, requests_[i]->rng_);
+            selected_tokens[i].push_back(token);
+            if (checkpoint_rng) {
+              rng_checkpoints[i].push_back(requests_[i]->rng_);
+            }
+            if (requests_[i]->IsStopToken(token)) {
+              break;
+            }
+            int32_t matched_child = -1;
+            for (size_t node = static_cast<size_t>(cur) + 1; node <= draft_count; ++node) {
+              if (parent_ids[node] == cur && drafts_copy[node - 1] == token) {
+                matched_child = static_cast<int32_t>(node);
+                break;
+              }
+            }
+            if (matched_child < 0) {
+              break;
+            }
+            accepted_drafts.push_back(token);
+            accepted_nodes.push_back(matched_child);
+            cur = matched_child;
+          }
+        }
+        requests_[i]->StageAcceptedTreePath(accepted_drafts, accepted_nodes);
+        confirmed_draft_counts[i] = accepted_drafts.size();
+        sampled_rows.push_back({});
+        row += draft_count + 1;
+        continue;
+      }
+
+      std::vector<int32_t> accepted_drafts;
+      std::vector<int32_t> accepted_nodes{0};
+      int32_t cur = 0;
+      while (true) {
+        const int32_t pred = row_argmax[row + static_cast<size_t>(cur)];
+        int32_t matched_child = -1;
+        for (size_t node = static_cast<size_t>(cur) + 1; node <= draft_count; ++node) {
+          if (parent_ids[node] == cur && drafts_copy[node - 1] == pred) {
+            matched_child = static_cast<int32_t>(node);
+            break;
+          }
+        }
+        if (matched_child < 0) {
+          break;
+        }
+        accepted_drafts.push_back(pred);
+        accepted_nodes.push_back(matched_child);
+        cur = matched_child;
+      }
+      requests_[i]->StageAcceptedTreePath(accepted_drafts, accepted_nodes);
+      requests_[i]->CommitAcceptedDraftsForTransaction(accepted_drafts.size());
+      greedy_tokens[i] = row_argmax[row + static_cast<size_t>(cur)];
+      sampled_rows.push_back(verify_rows[row + static_cast<size_t>(cur)]);
+      row += draft_count + 1;
       continue;
     }
 

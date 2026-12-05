@@ -248,6 +248,12 @@ struct PagedKeyValueCache {
   // snapshot copies out the state and holds no reference into the cache.
   PagedCacheSnapshot Snapshot() const;
   PagedCacheSnapshot Snapshot(const PagedCacheReservation& reservation) const;
+  DeviceInterface* KvCacheDevice() const { return model_->p_device_kvcache_; }
+  void AppendTreeCompactionDescs(const void* request_id,
+                                 size_t past_slots,
+                                 std::span<const int32_t> accepted_nodes,
+                                 const PagedCacheReservation& reservation,
+                                 std::vector<TableRowCompactionDesc>& out) const;
 
  private:
   struct LayerCache {

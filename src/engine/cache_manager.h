@@ -33,6 +33,13 @@ struct CacheStepReservation {
                             size_t /*step_tokens*/, size_t /*kept_tokens*/) {
     throw std::logic_error("Cache step reservation cannot commit a partial step.");
   }
+  virtual void CommitTreePath(size_t /*row*/, const void* /*request_id*/,
+                              size_t /*past_slots*/, size_t /*step_tokens*/,
+                              std::span<const int32_t> /*accepted_nodes*/,
+                              Tensor* /*aux_hidden_states*/ = nullptr,
+                              size_t /*aux_packed_offset*/ = 0) {
+    throw std::logic_error("Cache step reservation cannot commit a tree path.");
+  }
   virtual void ValidateCommit() const {}
   virtual void PrepareCommit() { ValidateCommit(); }
   virtual void Commit() = 0;

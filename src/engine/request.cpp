@@ -407,6 +407,10 @@ void Request::ReleaseTurnResources() noexcept {
   // Request unable to execute again at all.
   draft_tokens_.clear();
   draft_token_distributions_.clear();
+  draft_tree_parent_ids_.clear();
+  draft_tree_depths_.clear();
+  accepted_tree_nodes_.clear();
+  transaction_draft_tokens_.clear();
   staged_draft_count_ = 0;
   accepted_draft_count_ = 0;
   evaluated_draft_count_ = 0;
@@ -572,7 +576,7 @@ int Request::TurnEosFloor() const noexcept {
                           turn_policy_.min_generated_tokens);
 }
 
-const char* Request::DraftTokenValidationError() const noexcept {
+const char* Request::DraftTokenValidationError(bool allow_unbounded_top_k) const noexcept {
   // A stop-enabled turn is not excluded here: draft verification observes target-accepted tokens
   // through stop_controller_ in exactly the same committed order the ordinary one-token path uses
   // (CommitAcceptedDraftsForTransaction for greedy verification, StageGenerationForTransaction for
@@ -584,7 +588,7 @@ const char* Request::DraftTokenValidationError() const noexcept {
   if (guidance_logits_processor_ && guidance_logits_processor_->IsDelimitedActive()) {
     return "Speculative draft tokens are not supported inside a delimited region.";
   }
-  if (!turn_policy_.IsGreedy() && turn_policy_.top_k <= 0) {
+  if (!allow_unbounded_top_k && !turn_policy_.IsGreedy() && turn_policy_.top_k <= 0) {
     return "Sampled speculative draft tokens require a positive top_k.";
   }
   if (turn_policy_.repetition_penalty != 1.0f || turn_policy_.no_repeat_ngram_size > 0) {
@@ -604,6 +608,10 @@ bool Request::HasGuidance() const {
 }
 
 void Request::SetDraftTokens(std::span<const int32_t> tokens) {
+  SetDraftTokensImpl(tokens, /*allow_unbounded_top_k=*/false);
+}
+
+void Request::SetDraftTokensImpl(std::span<const int32_t> tokens, bool allow_unbounded_top_k) {
   if (staged_draft_count_ != 0) {
     throw std::runtime_error("Cannot replace draft tokens while a step is in flight.");
   }
@@ -613,13 +621,16 @@ void Request::SetDraftTokens(std::span<const int32_t> tokens) {
   if (tokens.empty()) {
     draft_tokens_.clear();
     draft_token_distributions_.clear();
+    draft_tree_parent_ids_.clear();
+    draft_tree_depths_.clear();
+    accepted_tree_nodes_.clear();
     return;
   }
   if (!IsExecuting(status_) || IsPrefill()) {
     throw std::runtime_error(
         "Speculative draft tokens may only be proposed when the request is ready to decode.");
   }
-  if (const char* error = DraftTokenValidationError()) {
+  if (const char* error = DraftTokenValidationError(allow_unbounded_top_k)) {
     throw std::runtime_error(error);
   }
   auto engine = engine_.lock();
@@ -649,6 +660,9 @@ void Request::SetDraftTokens(std::span<const int32_t> tokens) {
   }
   draft_tokens_.assign(tokens.begin(), tokens.end());
   draft_token_distributions_.clear();
+  draft_tree_parent_ids_.clear();
+  draft_tree_depths_.clear();
+  accepted_tree_nodes_.clear();
 }
 
 void Request::SetDraftTokenDistributions(
@@ -679,6 +693,54 @@ void Request::SetSampledDraftTokens(std::span<const int32_t> tokens,
   SetDraftTokens(tokens);
   draft_token_distributions_.assign(distributions.begin(),
                                     distributions.begin() + draft_tokens_.size());
+}
+
+void Request::SetDraftTree(std::span<const int32_t> tokens,
+                           std::span<const int32_t> parent_ids,
+                           std::span<const int32_t> depths,
+                           std::span<const TargetTokenSelection> distributions) {
+  if (tokens.empty()) {
+    SetDraftTokens({});
+    return;
+  }
+  if (parent_ids.size() != tokens.size() + 1 || depths.size() != tokens.size() + 1) {
+    throw std::runtime_error("SetDraftTree requires parent_ids and depths of length tokens.size() + 1.");
+  }
+  if (!distributions.empty() && distributions.size() != tokens.size()) {
+    throw std::runtime_error("SetDraftTree distributions must be empty or match tokens.size().");
+  }
+  for (const auto& distribution : distributions) {
+    if (distribution.indices.empty() || distribution.indices.size() != distribution.probs.size()) {
+      throw std::runtime_error("Each sampled tree draft distribution must be non-empty and aligned.");
+    }
+  }
+  if (parent_ids[0] != -1 || depths[0] != 0) {
+    throw std::runtime_error("SetDraftTree root node must have parent -1 and depth 0.");
+  }
+  for (size_t i = 1; i < parent_ids.size(); ++i) {
+    if (parent_ids[i] < 0 || static_cast<size_t>(parent_ids[i]) >= i || depths[i] <= 0) {
+      throw std::runtime_error("SetDraftTree requires topological parent_ids and positive child depths.");
+    }
+  }
+  SetDraftTokensImpl(tokens, /*allow_unbounded_top_k=*/true);
+  const size_t kept = draft_tokens_.size();
+  if (kept > 0) {
+    draft_tree_parent_ids_.assign(parent_ids.begin(), parent_ids.begin() + kept + 1);
+    draft_tree_depths_.assign(depths.begin(), depths.begin() + kept + 1);
+    if (!distributions.empty()) {
+      draft_token_distributions_.assign(distributions.begin(), distributions.begin() + kept);
+    }
+  }
+}
+
+void Request::StageAcceptedTreePath(std::span<const int32_t> accepted_draft_tokens,
+                                    std::span<const int32_t> accepted_nodes) {
+  if (accepted_nodes.size() != accepted_draft_tokens.size() + 1 ||
+      accepted_draft_tokens.size() > draft_tokens_.size()) {
+    throw std::logic_error("StageAcceptedTreePath received mismatched tree acceptance counts.");
+  }
+  std::copy(accepted_draft_tokens.begin(), accepted_draft_tokens.end(), draft_tokens_.begin());
+  accepted_tree_nodes_.assign(accepted_nodes.begin(), accepted_nodes.end());
 }
 
 std::span<const int32_t> Request::StagedDraftTokens() const {
@@ -866,6 +928,7 @@ void Request::DiscardStagedDrafts() noexcept {
   }
   accepted_draft_count_ = 0;
   evaluated_draft_count_ = 0;
+  accepted_tree_nodes_.clear();
   draft_verification_.Reset();
 }
 
@@ -1042,6 +1105,11 @@ void Request::SaveStateForTransaction() {
   transaction_rng_ = rng_;
   transaction_processed_sequence_length_ = processed_sequence_length_;
   transaction_tokens_host_size_ = tokens_host_.size();
+  if (HasDraftTree()) {
+    transaction_draft_tokens_ = draft_tokens_;
+  } else {
+    transaction_draft_tokens_.clear();
+  }
   stop_controller_transaction_checkpoint_ =
       stop_controller_ ? stop_controller_->TurnTokens().size() : 0;
 }
@@ -1062,6 +1130,7 @@ void Request::SaveStateForNewTurnTransaction() {
   transaction_rng_ = rng_;
   transaction_processed_sequence_length_ = processed_sequence_length_;
   transaction_tokens_host_size_ = tokens_host_.size();
+  transaction_draft_tokens_.clear();
   stop_controller_transaction_checkpoint_ = 0;
 }
 
@@ -1074,6 +1143,11 @@ void Request::SaveStateForExternalSamplingTransaction() {
   transaction_rng_ = rng_;
   transaction_processed_sequence_length_ = processed_sequence_length_;
   transaction_tokens_host_size_ = tokens_host_.size();
+  if (HasDraftTree()) {
+    transaction_draft_tokens_ = draft_tokens_;
+  } else {
+    transaction_draft_tokens_.clear();
+  }
   stop_controller_transaction_checkpoint_ =
       stop_controller_ ? stop_controller_->TurnTokens().size() : 0;
 }
@@ -1143,6 +1217,10 @@ void Request::RestoreStateForTransaction() {
   rng_ = transaction_rng_;
   processed_sequence_length_ = transaction_processed_sequence_length_;
   tokens_host_.resize(transaction_tokens_host_size_);
+  if (!transaction_draft_tokens_.empty()) {
+    draft_tokens_ = transaction_draft_tokens_;
+  }
+  accepted_tree_nodes_.clear();
   staged_draft_count_ = 0;
   accepted_draft_count_ = 0;
   evaluated_draft_count_ = 0;
@@ -1167,6 +1245,10 @@ void Request::QueueStateRestoreForTransaction() {
   rng_ = transaction_rng_;
   processed_sequence_length_ = transaction_processed_sequence_length_;
   tokens_host_.resize(transaction_tokens_host_size_);
+  if (!transaction_draft_tokens_.empty()) {
+    draft_tokens_ = transaction_draft_tokens_;
+  }
+  accepted_tree_nodes_.clear();
   staged_draft_count_ = 0;
   accepted_draft_count_ = 0;
   evaluated_draft_count_ = 0;
@@ -1228,6 +1310,10 @@ void Request::CommitStep(const RequestStepPlan& plan,
   }
   draft_tokens_.clear();
   draft_token_distributions_.clear();
+  draft_tree_parent_ids_.clear();
+  draft_tree_depths_.clear();
+  accepted_tree_nodes_.clear();
+  transaction_draft_tokens_.clear();
   staged_draft_count_ = 0;
   accepted_draft_count_ = 0;
   evaluated_draft_count_ = 0;

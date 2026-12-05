@@ -2721,10 +2721,9 @@ TEST_F(EngineRunTest, FatalFailureFinishesLastPendingSpeculativeToken) {
   engine.cache->ThrowDeallocateInvariantFailureOnce();
   EXPECT_TRUE(engine.engine->HasPendingRequests());
 
-  std::array<EngineEvent, kMaxGeneratedTokensPerStep + 1> events;
+  constexpr std::array<int32_t, 7> expected_tokens{12, 13, 14, 15, 16, 17, 25};
+  std::array<EngineEvent, expected_tokens.size() + 2> events;
   ASSERT_EQ(engine.engine->Run(events), events.size());
-  constexpr std::array<int32_t, kMaxGeneratedTokensPerStep - 1>
-      expected_tokens{12, 13, 14, 15, 16, 17, 25};
   for (size_t i = 0; i < expected_tokens.size(); ++i) {
     EXPECT_EQ(events[i].request, survivor);
     EXPECT_EQ(events[i].token, expected_tokens[i]);

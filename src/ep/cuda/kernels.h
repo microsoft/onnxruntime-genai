@@ -28,6 +28,16 @@ struct StateUpdateReplayDescGpu {
   uint32_t element_size;
   uint32_t compress_ratio;
   uint32_t kind;
+  uint32_t use_accepted_indices;
+  uint8_t accepted_indices[32];
+};
+
+struct TableRowCompactionDescGpu {
+  void* base;
+  uint64_t row_bytes;
+  uint32_t pair_count;
+  uint32_t dst_rows[32];
+  uint32_t src_rows[32];
 };
 
 template <typename T>
@@ -94,11 +104,13 @@ void LaunchCopyStateSlots(const void* descs, int count, int src_slot, int dst_sl
 // kMaxFastReplayTransitions and kMaxFastReplayKeyWidth; 16-byte aligned states and a key width
 // divisible by 4), launched with `fast_blocks_per_descriptor` blocks each (the largest
 // ReplayGatedDeltaNetBlocks over them). The rest take the generic kernel.
-constexpr int kMaxFastReplayTransitions = 8;
+constexpr int kMaxFastReplayTransitions = 16;
 constexpr int kMaxFastReplayKeyWidth = 256;
 void LaunchReplayStateUpdates(const StateUpdateReplayDescGpu* descs, int fast_count, int generic_count,
                               int fast_blocks_per_descriptor, cudaStream_t stream);
 int ReplayGatedDeltaNetBlocks(int heads, int value_width);
+void LaunchCompactTableRows(const TableRowCompactionDescGpu* descs, int count, int blocks_per_desc,
+                            cudaStream_t stream);
 
 // Small copies as kernels. On WDDM every switch between a copy-engine operation (cudaMemcpyAsync,
 // cudaMemsetAsync) and a kernel on the same stream costs tens of microseconds of device idle time,

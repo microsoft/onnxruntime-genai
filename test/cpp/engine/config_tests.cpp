@@ -293,14 +293,16 @@ TEST(ConfigTest, RuntimeProfileGraphFilenameOverridesAreValidated) {
       Config config;
       const std::string overlay = std::string{R"({"runtime_profiles":[{
         "id":"invalid","eligibility":{"minimum_total_device_memory_bytes":0},
-        "overlay":{"model":{")"} + component + R"(":{"filename":")" + filename + R"("}}}}]})";
+        "overlay":{"model":{")"} + component +
+                                  R"(":{"filename":")" + filename + R"("}}}}]})";
       EXPECT_THROW(OverlayConfig(config, overlay), std::exception);
       EXPECT_TRUE(config.runtime_profiles.empty());
     }
     Config config;
     const std::string overlay = std::string{R"({"runtime_profiles":[{
       "id":"component-only","eligibility":{"minimum_total_device_memory_bytes":0},
-      "overlay":{"model":{")"} + component + R"(":{"filename":"variant.onnx"}}}}]})";
+      "overlay":{"model":{")"} + component +
+                                R"(":{"filename":"variant.onnx"}}}}]})";
     EXPECT_NO_THROW(OverlayConfig(config, overlay));
     EXPECT_NO_THROW(ApplyRuntimeProfile(config, 0));
   }
@@ -1753,7 +1755,7 @@ TEST(ConfigTest, RejectsRuntimeProfileMaxDraftTokensAboveSpeculativeLimit) {
   EXPECT_THROW(OverlayConfig(config, R"({"runtime_profiles":[{
     "id":"too-many-drafts",
     "eligibility":{"minimum_total_device_memory_bytes":1},
-    "overlay":{"speculative":{"max_draft_tokens":17}}
+    "overlay":{"speculative":{"max_draft_tokens":32}}
   }]})"),
                std::runtime_error);
 }

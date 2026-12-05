@@ -662,6 +662,8 @@ struct DecoderInputs_Element : JSON::Element {
       v_.per_layer_inputs = JSON::Get<std::string_view>(value);
     } else if (name == "targets_length") {
       v_.targets_length = JSON::Get<std::string_view>(value);
+    } else if (name == "tree_parent_ids") {
+      v_.tree_parent_ids = JSON::Get<std::string_view>(value);
     } else {
       throw JSON::unknown_value_error{};
     }
@@ -1575,6 +1577,35 @@ struct Dflash2_Element : JSON::Element {
       v_.mask_token_id = SafeDoubleToInt(JSON::Get<double>(value), name);
     } else if (name == "sliding_window") {
       v_.sliding_window = SafeDoubleToInt(JSON::Get<double>(value), name);
+    } else if (name == "is_ubtree") {
+      v_.is_ubtree = JSON::Get<bool>(value);
+    } else if (name == "tree_budget") {
+      v_.tree_budget = SafeDoubleToInt(JSON::Get<double>(value), name);
+      if (v_.tree_budget < 0 || v_.tree_budget > 31) {
+        throw std::runtime_error("tree_budget must be in [0, 31]");
+      }
+      if (v_.tree_budget > 0) v_.is_ubtree = true;
+    } else if (name == "tree_budget_multibatch") {
+      v_.tree_budget_multibatch = SafeDoubleToInt(JSON::Get<double>(value), name);
+      if (v_.tree_budget_multibatch < 0 || v_.tree_budget_multibatch > 31) {
+        throw std::runtime_error("tree_budget_multibatch must be in [0, 31]");
+      }
+    } else if (name == "tree_budget_long_context") {
+      v_.tree_budget_long_context = SafeDoubleToInt(JSON::Get<double>(value), name);
+      if (v_.tree_budget_long_context < 0 || v_.tree_budget_long_context > 31) {
+        throw std::runtime_error("tree_budget_long_context must be in [0, 31]");
+      }
+    } else if (name == "supertree_width") {
+      v_.supertree_width = SafeDoubleToInt(JSON::Get<double>(value), name);
+      if (v_.supertree_width <= 0) {
+        throw std::runtime_error("supertree_width must be > 0");
+      }
+    } else if (name == "tree_depth_bonus") {
+      const double bonus = JSON::Get<double>(value);
+      if (!std::isfinite(bonus) || bonus > 0.0) {
+        throw std::runtime_error("tree_depth_bonus must be finite and <= 0");
+      }
+      v_.tree_depth_bonus = static_cast<float>(bonus);
     } else if (name == "independent_sampling") {
       independent_sampling_ = JSON::Get<bool>(value);
     } else if (name == "sampled_proposal") {
@@ -2984,14 +3015,17 @@ struct Model_Element : JSON::Element {
     if (name == "qwen38_graph") {
       return qwen38_graph_;
     }
-    if (name == "dflash2" || name == "dspark") {
-      // DSpark replaces DFlash's candidate selector with a Markov head but emits the same lattice.
+    if (name == "dflash2" || name == "dspark" || name == "ubtree") {
+      // DSpark and UBTree share the block-drafter runtime under model.dflash2.
       const bool is_dspark = name == "dspark";
-      if (block_drafter_alias_.has_value() && *block_drafter_alias_ != is_dspark) {
-        throw std::runtime_error("Only one of model.dflash2 and model.dspark may be configured");
+      if ((local_block_drafter_alias_.has_value() && *local_block_drafter_alias_ != name) ||
+          (block_drafter_alias_.has_value() && *block_drafter_alias_ != is_dspark)) {
+        throw std::runtime_error("Only one block drafter (dflash2, dspark, or ubtree) may be configured");
       }
+      local_block_drafter_alias_ = std::string{name};
       block_drafter_alias_ = is_dspark;
       v_.dflash2.is_dspark = is_dspark;
+      if (name == "ubtree") v_.dflash2.is_ubtree = true;
       v_.dflash2.configured_alias_is_dspark = is_dspark;
       return dflash2_;
     }
@@ -3018,6 +3052,7 @@ struct Model_Element : JSON::Element {
   Qwen38Graph_Element qwen38_graph_{v_.qwen38_graph};
   Dflash2_Element dflash2_{v_.dflash2};
   std::optional<bool> block_drafter_alias_;
+  std::optional<std::string> local_block_drafter_alias_;
 };
 
 // Throws std::runtime_error (rather than std::overflow_error/std::invalid_argument) on failure.
@@ -3183,7 +3218,7 @@ struct Speculative_Element : JSON::Element {
   // This is a parse-time sanity bound, not a capability: the engine clamps the width again at
   // dispatch against the drafter geometry, the state-update capacity and kMaxDraftTokensPerStep.
   static constexpr int kMinK = 1;
-  static constexpr int kMaxDraftTokens = 16;
+  static constexpr int kMaxDraftTokens = Config::Speculative::kMaxDraftTokens;
   // ngram_size is the lookup key length, not a token count, so it does not share the draft bound.
   static constexpr int kMaxNGramSize = 16;
 
@@ -3535,7 +3570,7 @@ struct RuntimeProfileModel_Element : JSON::Element {
   Element& OnObject(std::string_view name) override {
     if (name == "decoder") return decoder_;
     if (name == "embedding") return embedding_;
-    if (name == "dflash2") return dflash2_;
+    if (name == "dflash2" || name == "ubtree") return dflash2_;
     throw JSON::unknown_value_error{};
   }
 
@@ -4200,7 +4235,8 @@ struct RootObject_Element : JSON::Element {
 void ValidateSpeculativeConfig(const Config& config) {
   // Model type and draft width may be supplied by different documents.
   if (config.speculative.max_draft_tokens == 0 && config.model.type != "nemotron_bolt")
-    throw std::runtime_error("speculative.max_draft_tokens must be between 1 and 16. Got: 0.");
+    throw std::runtime_error("speculative.max_draft_tokens must be between 1 and " +
+                             std::to_string(Config::Speculative::kMaxDraftTokens) + ". Got: 0.");
 }
 
 void ParseConfig(const fs::path& filename, std::string_view json_overlay, Config& config,
@@ -4567,16 +4603,20 @@ void WarnOnClampedDraftWidth(const Config& config) {
     return;
   }
 
+  const int drafter_cap = dflash2.tree_budget > 0 ? dflash2.tree_budget : dflash2.num_draft_tokens;
   const int requested = config.speculative.max_draft_tokens;
-  if (requested <= dflash2.num_draft_tokens) {
+  if (requested <= drafter_cap) {
     return;
   }
-  const std::string alias = dflash2.is_dspark ? "dspark" : "dflash2";
+  const std::string field =
+      dflash2.tree_budget > 0
+          ? "model.ubtree.tree_budget"
+          : (std::string{"model."} + (dflash2.is_dspark ? "dspark" : "dflash2") + ".num_draft_tokens");
   try {
-    Log("warning", "speculative.max_draft_tokens is " + std::to_string(requested) + " but model." +
-                       alias + ".num_draft_tokens is " + std::to_string(dflash2.num_draft_tokens) +
+    Log("warning", "speculative.max_draft_tokens is " + std::to_string(requested) + " but " +
+                       field + " is " + std::to_string(drafter_cap) +
                        ", which caps each step to at most " +
-                       std::to_string(dflash2.num_draft_tokens) +
+                       std::to_string(drafter_cap) +
                        " drafted tokens. The engine may cap it further.");
   } catch (...) {
     // Diagnostics must not turn a loadable config into a load failure.

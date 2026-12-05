@@ -1744,6 +1744,79 @@ std::vector<std::pair<OrtValue*, OrtValue*>> PagedKeyValueCache::Cache() {
   return cache;
 }
 
+void PagedKeyValueCache::AppendTreeCompactionDescs(
+    const void* request_id,
+    size_t past_slots,
+    std::span<const int32_t> accepted_nodes,
+    const PagedCacheReservation& reservation,
+    std::vector<TableRowCompactionDesc>& out) const {
+  if (accepted_nodes.size() <= 1) {
+    return;
+  }
+  bool any_move = false;
+  for (size_t j = 1; j < accepted_nodes.size(); ++j) {
+    if (static_cast<size_t>(accepted_nodes[j]) != j) {
+      any_move = true;
+      break;
+    }
+  }
+  if (!any_move) {
+    return;
+  }
+  const size_t block_size = BlockSize();
+  const size_t cols = std::max<size_t>(1, reservation.RequiredBlockTableColumns());
+  std::vector<int32_t> block_ids(cols, -1);
+  reservation.FillBlockTable(std::span<const void* const>{&request_id, 1}, cols, block_ids);
+
+  std::array<uint32_t, kMaxTableRowCompactionPairs> dst_flat{};
+  std::array<uint32_t, kMaxTableRowCompactionPairs> src_flat{};
+  uint32_t pair_count = 0;
+  for (size_t j = 1; j < accepted_nodes.size() && pair_count < kMaxTableRowCompactionPairs; ++j) {
+    const size_t src_node = static_cast<size_t>(accepted_nodes[j]);
+    if (src_node == j) continue;
+    const size_t dst_pos = past_slots + j;
+    const size_t src_pos = past_slots + src_node;
+    const int32_t dst_blk = block_ids.at(dst_pos / block_size);
+    const int32_t src_blk = block_ids.at(src_pos / block_size);
+    if (dst_blk < 0 || src_blk < 0) {
+      throw std::runtime_error("PagedKeyValueCache tree compaction encountered an unmapped block.");
+    }
+    dst_flat[pair_count] = static_cast<uint32_t>(static_cast<size_t>(dst_blk) * block_size + (dst_pos % block_size));
+    src_flat[pair_count] = static_cast<uint32_t>(static_cast<size_t>(src_blk) * block_size + (src_pos % block_size));
+    ++pair_count;
+  }
+  if (pair_count == 0) {
+    return;
+  }
+
+  auto append_tensor = [&](OrtValue* val) {
+    if (!val) return;
+    auto info = val->GetTensorTypeAndShapeInfo();
+    const auto shape = info->GetShape();
+    if (shape.size() < 2 || shape[0] <= 0 || shape[1] <= 0) return;
+    size_t row_elems = 1;
+    for (size_t ax = 2; ax < shape.size(); ++ax) {
+      row_elems *= static_cast<size_t>(shape[ax]);
+    }
+    const uint64_t row_bytes = static_cast<uint64_t>(row_elems * Ort::SizeOf(info->GetElementType()));
+    TableRowCompactionDesc d{};
+    d.base = val->GetTensorMutableData<void>();
+    d.row_bytes = row_bytes;
+    d.pair_count = pair_count;
+    d.dst_rows = dst_flat;
+    d.src_rows = src_flat;
+    out.push_back(d);
+  };
+
+  for (const auto& layer_cache : cache_) {
+    append_tensor(layer_cache.key_cache.get());
+    append_tensor(layer_cache.value_cache.get());
+  }
+  for (const auto& sc : scale_cache_) {
+    append_tensor(sc.value.get());
+  }
+}
+
 std::vector<std::pair<const char*, const char*>> PagedKeyValueCache::Names() {
   std::vector<std::pair<const char*, const char*>> names;
   for (const auto& layer_cache : cache_) {

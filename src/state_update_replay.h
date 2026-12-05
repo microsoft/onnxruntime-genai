@@ -87,7 +87,11 @@ inline void ReplayStateUpdatesOnCpu(
                              (channel * descriptor.state_width + shifted_position) *
                                  descriptor.element_size;
           } else {
-            const uint64_t update_index = shifted_position - descriptor.state_width;
+            const uint64_t update_slot = shifted_position - descriptor.state_width;
+            const uint64_t update_index =
+                descriptor.use_accepted_indices && update_slot < descriptor.accepted_indices.size()
+                    ? static_cast<uint64_t>(descriptor.accepted_indices[update_slot])
+                    : update_slot;
             source_element = values +
                              (update_index * descriptor.channel_count + channel) *
                                  descriptor.element_size;
@@ -114,12 +118,16 @@ inline void ReplayStateUpdatesOnCpu(
               (value_head * descriptor.state_width + value_index) * descriptor.key_width + key_index;
           float state = source[state_index];
           for (uint32_t transition = 0; transition < descriptor.kept_count; ++transition) {
-            state *= decay[static_cast<uint64_t>(transition) * descriptor.channel_count + value_head];
+            const uint64_t mapped =
+                descriptor.use_accepted_indices && transition < descriptor.accepted_indices.size()
+                    ? static_cast<uint64_t>(descriptor.accepted_indices[transition])
+                    : static_cast<uint64_t>(transition);
+            state *= decay[mapped * descriptor.channel_count + value_head];
             state = std::fma(
-                key[(static_cast<uint64_t>(transition) * descriptor.key_head_count + key_head) *
+                key[(mapped * descriptor.key_head_count + key_head) *
                         descriptor.key_width +
                     key_index],
-                delta[(static_cast<uint64_t>(transition) * descriptor.channel_count + value_head) *
+                delta[(mapped * descriptor.channel_count + value_head) *
                           descriptor.state_width +
                       value_index],
                 state);
