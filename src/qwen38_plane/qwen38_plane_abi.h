@@ -14,12 +14,13 @@
 #define QWEN38_PLANE_ABI_VERSION 3
 
 // The number of int64 words the `state` buffer of prep (the `ctl` buffer of a fold) must have room for; a larger buffer is fine.
-// The kernels of the plane keep their words in 0..6, and words 8 to 13 hold the draft tokens of rows 2 to 7 of a fold (the
-// layout is in qwen38_plane.cu). With a staged PLE table (see prep below) row 0 of a fold (pos_add == 0, tok_ptr == state,
-// pos_ptr == state + 1) copies all of these words to the host in one go, and rows 1..7 (pos_add 1..7, tok_ptr == state + 2,
-// state + 8, ..., state + 13) are then prepared from that copy. The library is given the buffer as a pointer and cannot check
-// its size: a smaller buffer is an out-of-bounds read of the device allocation.
-#define QWEN38_PLANE_STATE_MIN_WORDS 14
+// The kernels of the plane keep their words in 0..6, words 8 to 13 hold the draft tokens of rows 2 to 7 of a fold, and word 14
+// (QWEN38_PLANE_CTL_ACTIVE_ROWS_WORD) carries the active verify row count of a fold (the layout is in qwen38_plane.cu). With a
+// staged PLE table (see prep below) row 0 of a fold (pos_add == 0, tok_ptr == state, pos_ptr == state + 1) copies words 0..13
+// to the host in one go, and folded prep (pos_add in [-8, -2], prep_fold_async, prep_batched) reads all 15 words (0..14). The
+// library is given the buffer as a pointer and cannot check its size: a smaller buffer is an out-of-bounds read of the device
+// allocation.
+#define QWEN38_PLANE_STATE_MIN_WORDS 15
 
 // The encoding of the shard bytes of a PLE table, kept in bits 8..15 of Qwen38PleParams::pad_ (see below).
 typedef enum Qwen38PlanePleFormat {
@@ -163,10 +164,44 @@ typedef int (*Qwen38PlaneDflashSelectFn)(void* stream, const void* candidates, c
 typedef int (*Qwen38PlaneReplayStateUpdatesFn)(void* stream, const void* descs, int fast_count, int generic_count,
                                                int fast_blocks_per_descriptor, int kept_count);
 
+// Optional multi-GPU runtime helpers (loaded via dlsym / GetProcAddress without bumping QWEN38_PLANE_ABI_VERSION).
+typedef int (*Qwen38PlaneGetDeviceFn)(int* device);
+typedef int (*Qwen38PlaneGetDeviceCountFn)(int* count);
+// A null `free_bytes` reads device properties only (total memory from the device properties) and creates no CUDA
+// context on `device`; a non-null one also queries the free memory, which initializes the device's primary context.
+typedef int (*Qwen38PlaneGetDeviceInfoFn)(int device, size_t* free_bytes, size_t* total_bytes, int* sm_count,
+                                          int* clock_khz, int* compute_major, int* compute_minor, char* name_buf,
+                                          size_t name_cap);
+// Enables direct P2P access on `device` toward `peer_device` when supported by hardware/driver.
+// Returns 1 if direct P2P was enabled (or already enabled), 0 if P2P is unsupported (staged fallback), or CUDA error > 1.
+typedef int (*Qwen38PlaneEnablePeerAccessFn)(int device, int peer_device);
+typedef int (*Qwen38PlaneMemcpyPeerFn)(void* dst, int dst_device, const void* src, int src_device, size_t bytes,
+                                       void* stream);
+typedef int (*Qwen38PlaneEventCreateFn)(void** event);
+typedef int (*Qwen38PlaneEventDestroyFn)(void* event);
+typedef int (*Qwen38PlaneEventRecordFn)(void* event, void* stream);
+typedef int (*Qwen38PlaneStreamWaitEventFn)(void* stream, void* event);
+
+// Optional CUDA Driver Virtual Memory Management (VMM) helpers for demand-paged contiguous KV caches (loaded via
+// dlsym / GetProcAddress without bumping QWEN38_PLANE_ABI_VERSION or linking libcuda). Return 0 on success, non-zero error.
+typedef int (*Qwen38PlaneVmmGranularityFn)(int device, size_t* granularity);
+typedef int (*Qwen38PlaneVmmReserveFn)(void** ptr, size_t bytes, size_t alignment);
+typedef int (*Qwen38PlaneVmmFreeFn)(void* ptr, size_t bytes);
+typedef int (*Qwen38PlaneVmmMapPageFn)(void* page_va, size_t page_bytes, int device, uint64_t* out_handle);
+typedef int (*Qwen38PlaneVmmUnmapPageFn)(void* page_va, size_t page_bytes, uint64_t handle);
+
 // Limits of the folded multi-row prep (prep with a negative pos_add, prep_batched).
 #define QWEN38_PLANE_MAX_PREP_ROWS 8        // rows of one folded verify step
 #define QWEN38_PLANE_MAX_PREP_BATCH 8       // request slots prep_batched prepares in one call
 #define QWEN38_PLANE_CTL_WORDS_PER_SLOT 16  // int64 control words of one request slot (the `state` of prep)
+// Control word of a slot that carries its active verify row count (QWEN38_PLANE_CAP_ACTIVE_VERIFY_ROWS). Before
+// dflash_select the host may store a negated request in it (bits 0..7 the largest row count, 8..15 the smallest, 16..27
+// the cost of one more verify row in thousandths of a one-row step); dflash_select then replaces it by the row count it
+// chose. Zero (or any value that is not negative) asks for nothing and dflash_select leaves the word. A fold of a staged
+// table (prep with a negative pos_add, prep_fold_async, prep_batched) reads the word (within QWEN38_PLANE_STATE_MIN_WORDS)
+// and, when it holds a count below the row count of the fold, gathers the PLE rows of only that many rows (the rows after
+// them get zero PLE rows). Batched prep spaces request slots QWEN38_PLANE_CTL_WORDS_PER_SLOT words apart.
+#define QWEN38_PLANE_CTL_ACTIVE_ROWS_WORD 14
 // int64 words that prep_batched reserves for the n-gram contexts of one request slot in `ctx_out`: two for each of the
 // QWEN38_PLANE_MAX_PREP_ROWS rows, whatever the row count of the call, so slot s starts at word s * 16 and the layout of the
 // buffer does not change with the number of rows. The consumers of the buffer (the engine's per-slot views and the
@@ -308,6 +343,10 @@ typedef int (*Qwen38PlaneReplayStateUpdatesFn)(void* stream, const void* descs, 
 // so the loader requires the bit of a table whose description names the format in its `format` line, before it maps a shard.
 #define QWEN38_PLANE_CAP_IQ4_NL_PLE 0x40ull  // QWEN38_PLANE_PLE_FORMAT_IQ4_NL: 18 bytes per 32 values
 #define QWEN38_PLANE_CAP_Q8_0_PLE 0x80ull    // QWEN38_PLANE_PLE_FORMAT_Q8_0: 34 bytes per 32 values
+// dflash_select and staged folded prep: active verify row selection via control word 14
+// (QWEN38_PLANE_CTL_ACTIVE_ROWS_WORD). A library without this bit ignores a negated request in word 14 and leaves it
+// unconsumed instead of writing the selected row count, so the host gates active-row setup on it.
+#define QWEN38_PLANE_CAP_ACTIVE_VERIFY_ROWS 0x100ull
 
 // X(bit, name), in bit order.
 #define QWEN38_PLANE_CAPABILITIES(X)                                         \
@@ -318,7 +357,8 @@ typedef int (*Qwen38PlaneReplayStateUpdatesFn)(void* stream, const void* descs, 
   X(QWEN38_PLANE_CAP_CONV_HISTORY_FIRST_REPLAY, "conv_history_first_replay") \
   X(QWEN38_PLANE_CAP_CTX_SLOT_STRIDE, "ctx_slot_stride")                     \
   X(QWEN38_PLANE_CAP_IQ4_NL_PLE, "iq4_nl_ple")                               \
-  X(QWEN38_PLANE_CAP_Q8_0_PLE, "q8_0_ple")
+  X(QWEN38_PLANE_CAP_Q8_0_PLE, "q8_0_ple")                                   \
+  X(QWEN38_PLANE_CAP_ACTIVE_VERIFY_ROWS, "active_verify_rows")
 
 #define QWEN38_PLANE_CAPABILITY_BIT_(bit, name) | (bit)
 #define QWEN38_PLANE_ALL_CAPABILITIES (0ull QWEN38_PLANE_CAPABILITIES(QWEN38_PLANE_CAPABILITY_BIT_))
@@ -372,6 +412,17 @@ typedef int (*Qwen38PlaneEmbedGatherFn)(void* stream, const void* table, long lo
 typedef int (*Qwen38PlanePrepBatchedFn)(void* stream, const void* params, int rows, int batch, const void* ctx_in, void* ctx_out,
                                         void* input_ids, void* position_ids, void* committed, void* past_pos, void* ple_out,
                                         void* state);
+
+// Optional staged Q8_0 single-slot prep. Metadata is enqueued on stream; the worker writes BF16
+// into mapped_ple on the host and release-stores 1 to ready before it exits. The caller owns the
+// buffers and ready word and joins the job even if the target run fails.
+typedef int (*Qwen38PlanePrepFoldAsyncFn)(void* stream, const void* params, int rows, const void* ctx_in,
+                                         void* ctx_out, void* input_ids, void* position_ids, void* committed,
+                                         void* past_pos, void* state, void* mapped_ple, uint32_t* ready, void** job);
+typedef int (*Qwen38PlaneFinishFoldAsyncFn)(void* job);
+// Optional best-effort async prefill host PLE prefetch for the next chunk while the current chunk runs on GPU.
+typedef int (*Qwen38PlanePrefetchPleRowsFn)(const void* params, const int64_t* host_tokens, int n, int64_t ctx0,
+                                            int64_t ctx1);
 
 // ---- Test hooks -------------------------------------------------------------------------------------------------------
 // Compiled into the library only when it is built with QWEN38_PLANE_TEST_HOOKS (the CMake option ENABLE_TESTS). They are not

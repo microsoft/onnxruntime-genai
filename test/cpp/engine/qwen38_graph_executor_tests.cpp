@@ -2191,6 +2191,243 @@ TEST_F(Qwen38GraphEngineTest, UnsupportedTurnOptionsAreRejectedBeforeTheRequestC
   EXPECT_EQ(RunToCompletion(*engine, request).tokens, Expected(4, 2));
 }
 
+TEST_F(Qwen38GraphEngineTest, SampledTurnsUseTheTargetDistributionAndDoNotCountDrafts) {
+  device_->sampling_supported = true;
+  device_->sampled_logits.assign(model_->config_->model.vocab_size, -1000.0f);
+  device_->sampled_logits[12] = 2.0f;
+  device_->sampled_logits[13] = 1.0f;
+  auto engine = MakeEngine();
+  auto request = engine->CreateRequest();
+  TurnOptions options = Limit(8);
+  options.request = request;
+  options.do_sample = true;
+  options.top_k = 2;
+  options.top_p = 0.01f;
+  options.temperature = 0.7f;
+  ASSERT_NO_THROW(request->BeginTurn(Prompt(9), options));
+  const auto result = RunToCompletion(*engine, request);
+  EXPECT_EQ(result.failure_flags, 0u);
+  EXPECT_EQ(result.tokens, std::vector<int32_t>(8, 12));
+  EXPECT_EQ(engine->GetSpeculativeStats().draft_tokens_proposed, 0u);
+  EXPECT_EQ(engine->GetSpeculativeStats().draft_forward_passes, 0u);
+  request->Close();
+
+  auto greedy = Begin(*engine, Prompt(4), 2);
+  EXPECT_EQ(RunToCompletion(*engine, greedy).tokens, Expected(4, 2));
+}
+
+TEST_F(Qwen38GraphEngineTest, SampledRequestsHaveIndependentReproducibleRandomStreams) {
+  model_->config_->search.random_seed = 17;
+  device_->sampling_supported = true;
+  device_->sampled_logits.assign(model_->config_->model.vocab_size, -1000.0f);
+  device_->sampled_logits[12] = device_->sampled_logits[13] = 0.0f;
+  auto engine = MakeEngine();
+  std::vector<int32_t> first;
+  for (int i = 0; i < 2; ++i) {
+    auto request = engine->CreateRequest();
+    auto options = Limit(24);
+    options.request = request;
+    options.do_sample = true;
+    options.top_k = 2;
+    options.top_p = 1.0f;
+    options.temperature = 1.0f;
+    request->BeginTurn(Prompt(4), options);
+    const auto result = RunToCompletion(*engine, request);
+    ASSERT_EQ(result.failure_flags, 0u);
+    ASSERT_EQ(result.tokens.size(), 24u);
+    EXPECT_NE(std::find(result.tokens.begin(), result.tokens.end(), 12), result.tokens.end());
+    EXPECT_NE(std::find(result.tokens.begin(), result.tokens.end(), 13), result.tokens.end());
+    if (i == 0)
+      first = result.tokens;
+    else
+      EXPECT_EQ(result.tokens, first);
+    request->Close();
+  }
+}
+
+TEST_F(Qwen38GraphEngineTest, SampledAndGreedySlotsKeepIndependentTokenPolicies) {
+  device_ = std::make_shared<ScriptedQwen38Device>(68, true, 2);
+  device_->sampling_supported = true;
+  device_->sampled_logits.assign(model_->config_->model.vocab_size, -1000.0f);
+  device_->sampled_logits[12] = 2.0f;
+  device_->sampled_logits[13] = 1.0f;
+  auto engine = MakeEngine();
+  auto sampled = engine->CreateRequest();
+  auto options = Limit(6);
+  options.request = sampled;
+  options.do_sample = true;
+  options.top_k = 2;
+  options.top_p = 0.01f;
+  sampled->BeginTurn(Prompt(4), options);
+  auto greedy = Begin(*engine, Prompt(4), 6);
+  const auto results = RunAllToCompletion(*engine, {sampled, greedy});
+  ASSERT_EQ(results.size(), 2u);
+  EXPECT_EQ(results[0].failure_flags, 0u);
+  EXPECT_EQ(results[1].failure_flags, 0u);
+  EXPECT_EQ(results[0].tokens, std::vector<int32_t>(6, 12));
+  EXPECT_EQ(results[1].tokens, Expected(4, 6));
+}
+
+TEST_F(Qwen38GraphEngineTest, CancelingSampledLookAheadDoesNotSampleARetiredRequest) {
+  device_ = std::make_shared<ScriptedQwen38Device>(68, true, 2);
+  device_->sampling_supported = true;
+  device_->sampled_logits.assign(model_->config_->model.vocab_size, -1000.0f);
+  device_->sampled_logits[12] = 0.0f;
+  auto engine = MakeEngine();
+  auto sampled = engine->CreateRequest();
+  auto options = Limit(20);
+  options.request = sampled;
+  options.do_sample = true;
+  options.top_k = 2;
+  const auto turn = sampled->BeginTurn(Prompt(4), options);
+  auto greedy = Begin(*engine, Prompt(4), 20);
+  std::array<EngineEvent, 64> events;
+  ASSERT_GT(engine->Run(events), 0u);
+  ASSERT_GT(engine->Run(events), 0u);
+  ASSERT_TRUE(engine->CancelRequest(sampled, turn));
+  engine->Run(events);
+  const auto remaining = RunToCompletion(*engine, greedy);
+  EXPECT_EQ(remaining.failure_flags, 0u) << testing::PrintToString(device_->calls);
+}
+
+TEST_F(Qwen38GraphEngineTest, SampledStopStringRetiresSamplerBeforeDrainingLookAhead) {
+  device_ = std::make_shared<ScriptedQwen38Device>(68, true, 2);
+  device_->sampling_supported = true;
+  device_->sampled_logits.assign(model_->config_->model.vocab_size, -1000.0f);
+  device_->sampled_logits[5] = 0.0f;  // "ST"
+  auto engine = MakeEngine();
+  auto sampled = engine->CreateRequest();
+  auto options = Limit(20);
+  options.request = sampled;
+  options.do_sample = true;
+  options.top_k = 2;
+  options.stop_strings = {"ST"};
+  sampled->BeginTurn(Prompt(4), options);
+  auto greedy = Begin(*engine, Prompt(4), 20);
+  std::array<EngineEvent, 64> events;
+  ASSERT_GT(engine->Run(events), 0u);
+  EXPECT_FALSE(device_->samplers[0]);
+  EXPECT_FALSE(device_->sampled_draft_callbacks[0]);
+  EXPECT_EQ(RunToCompletion(*engine, greedy).failure_flags, 0u);
+  EXPECT_EQ(sampled->FinishReason(), GenerationFinishReason::StopString);
+}
+
+TEST_F(Qwen38GraphEngineTest, SampledDraftRatioVerificationAcceptsMatchingDraftsAndReportsStats) {
+  model_->config_->search.random_seed = 42;
+  device_->SetDrafts(3, {3});
+  device_->sampling_supported = true;
+  device_->sampled_logits.assign(model_->config_->model.vocab_size, -1000.0f);
+  device_->sampled_logits[12] = 4.0f;
+  device_->sampled_logits[13] = 0.0f;
+  // Draft distribution matches target support tightly on token 12 -> every draft is accepted.
+  device_->sampled_draft_tokens = {12, 12, 12};
+  device_->sampled_draft_dist_indices = {{12}, {12}, {12}};
+  device_->sampled_draft_dist_probs = {{1.0f}, {1.0f}, {1.0f}};
+  auto engine = MakeEngine();
+  auto request = engine->CreateRequest();
+  auto options = Limit(9);
+  options.request = request;
+  options.do_sample = true;
+  options.top_k = 2;
+  options.top_p = 0.01f;  // nucleus collapses to token 12 (p_target(12) == 1.0)
+  options.temperature = 1.0f;
+  request->BeginTurn(Prompt(4), options);
+  const auto result = RunToCompletion(*engine, request);
+  EXPECT_EQ(result.failure_flags, 0u);
+  EXPECT_EQ(result.tokens, std::vector<int32_t>(9, 12));
+  const auto stats = engine->GetSpeculativeStats();
+  EXPECT_EQ(stats.rounds, 2u);
+  EXPECT_EQ(stats.draft_tokens_proposed, 6u);
+  EXPECT_EQ(stats.draft_tokens_accepted, 6u);
+  EXPECT_EQ(stats.draft_forward_passes, 2u);
+  EXPECT_FALSE(device_->sampled_draft_callbacks[0]);
+  request->Close();
+}
+
+TEST_F(Qwen38GraphEngineTest, SampledDraftRatioVerificationRejectsOutOfSupportDraftAndResamplesTarget) {
+  model_->config_->search.random_seed = 7;
+  device_->SetDrafts(2, {0});
+  device_->sampling_supported = true;
+  device_->sampled_logits.assign(model_->config_->model.vocab_size, -1000.0f);
+  device_->sampled_logits[14] = 5.0f;
+  // Proposed draft token 15 has zero probability under target narrow nucleus -> always rejected,
+  // and correction token must come from target support (token 14).
+  device_->sampled_draft_tokens = {15, 15};
+  device_->sampled_draft_dist_indices = {{15}, {15}};
+  device_->sampled_draft_dist_probs = {{1.0f}, {1.0f}};
+  auto engine = MakeEngine();
+  auto request = engine->CreateRequest();
+  auto options = Limit(5);
+  options.request = request;
+  options.do_sample = true;
+  options.top_k = 2;
+  options.top_p = 0.01f;
+  options.temperature = 1.0f;
+  request->BeginTurn(Prompt(4), options);
+  const auto result = RunToCompletion(*engine, request);
+  EXPECT_EQ(result.failure_flags, 0u);
+  EXPECT_EQ(result.tokens, std::vector<int32_t>(5, 14));
+  const auto stats = engine->GetSpeculativeStats();
+  EXPECT_EQ(stats.rounds, 4u);
+  EXPECT_EQ(stats.draft_tokens_proposed, 8u);
+  EXPECT_EQ(stats.draft_tokens_accepted, 0u);
+  request->Close();
+}
+
+TEST_F(Qwen38GraphEngineTest, SampledDraftLatticeAndGreedyPathCallbacksWorkAndRespectStopTokens) {
+  model_->config_->search.random_seed = 99;
+  device_->SetDrafts(2, {2});
+  device_->sampling_supported = true;
+  const int32_t eos = model_->config_->model.eos_token_id.front();
+  device_->sampled_logits.assign(model_->config_->model.vocab_size, -1000.0f);
+  device_->sampled_logits[12] = 5.0f;
+  // Empty draft_dist_* exercises GreedyPath verification (sample target and match).
+  device_->sampled_draft_tokens = {12, 12};
+  device_->sampled_draft_dist_indices.clear();
+  device_->sampled_draft_dist_probs.clear();
+  auto engine = MakeEngine();
+  auto request = engine->CreateRequest();
+  auto options = Limit(4);
+  options.request = request;
+  options.do_sample = true;
+  options.top_k = 2;
+  options.top_p = 0.01f;
+  options.temperature = 1.0f;
+  request->BeginTurn(Prompt(4), options);
+
+  // Run one step so the request transitions from Pending to Executing (prefill + first token).
+  std::array<EngineEvent, 16> events;
+  const size_t first_events = engine->Run(events);
+  ASSERT_GT(first_events, 0u);
+
+  // Directly exercise Request::SampleExternalDraftLattice and SampleExternalDraftDistribution
+  // while the sampled turn is active.
+  std::vector<int32_t> cand_ids = {12, 13, 12, 13};  // [steps=2, top_k=2]
+  std::vector<float> scores = {4.0f, 0.0f, 0.0f, 4.0f, 4.0f, 0.0f, 0.0f, 4.0f};
+  std::vector<int32_t> lattice_tokens;
+  std::vector<std::vector<int32_t>> lattice_idx;
+  std::vector<std::vector<float>> lattice_probs;
+  request->SampleExternalDraftLattice(2, cand_ids, scores, 2, lattice_tokens, lattice_idx, lattice_probs);
+  EXPECT_EQ(lattice_tokens, (std::vector<int32_t>{12, 12}));
+  ASSERT_EQ(lattice_idx.size(), 2u);
+  EXPECT_EQ(lattice_idx[0], (std::vector<int32_t>{12}));
+  EXPECT_EQ(request->SampleExternalDraftDistribution(std::array<int32_t, 1>{12}, std::array<float, 1>{1.0f}), 12);
+
+  // Stop token verification reports is_stop=true.
+  std::vector<float> eos_logits(model_->config_->model.vocab_size, -1000.0f);
+  eos_logits[eos] = 5.0f;
+  const auto eos_ver = request->VerifyExternalSampledDraftRow(eos_logits, eos, {}, {});
+  EXPECT_EQ(eos_ver.token, eos);
+  EXPECT_TRUE(eos_ver.accepted);
+  EXPECT_TRUE(eos_ver.is_stop);
+
+  const auto result = RunToCompletion(*engine, request);
+  EXPECT_EQ(result.failure_flags, 0u);
+  EXPECT_EQ(result.tokens, std::vector<int32_t>(3, 12));  // 1 token already emitted above + 3 remaining
+  EXPECT_EQ(engine->GetSpeculativeStats().draft_tokens_accepted, 2u);
+  request->Close();
+}
+
 TEST_F(Qwen38GraphEngineTest, ADeviceFailureIsFatalAndReportedThroughTheEngineErrorTaxonomy) {
   model_->config_->model.qwen38_graph.prefill.chunk = 64;  // the first step ingests the whole prompt
   auto engine = MakeEngine();
@@ -3230,6 +3467,81 @@ TEST_F(Qwen38GraphEngineTest, MultiSlotSlotsWithoutAPatternOfTheirOwnShareTheDra
   EXPECT_EQ(stats.acceptance_length_histogram[0], 2u);
   EXPECT_EQ(stats.acceptance_length_histogram[1], 1u);
   EXPECT_EQ(stats.acceptance_length_histogram[3], 1u);
+}
+
+TEST_F(Qwen38GraphEngineTest, PrefillPleHintsCoverMultiChunkPromptsFinalChunksAndMultiRequestBatches) {
+  // 1. Single-slot multi-chunk prompt (20 tokens in chunks of 8, 8, 4): hints before chunks 0 and 1, none before final chunk 2.
+  {
+    device_->dense_prefill = true;
+    device_->preferred_chunk = 8;
+    auto engine = MakeEngine();
+    const auto prompt = Prompt(20, 12);
+    auto request = Begin(*engine, prompt, /*max_generated_tokens=*/2);
+    ASSERT_EQ(RunToCompletion(*engine, request).failure_flags, 0u);
+
+    ASSERT_EQ(device_->ple_hints.size(), 2u);
+    EXPECT_EQ(device_->ple_hints[0].before_prefill_index, 0u);
+    EXPECT_EQ(device_->ple_hints[0].tokens, (std::vector<int32_t>(prompt.begin() + 8, prompt.begin() + 16)));
+    EXPECT_EQ(device_->ple_hints[0].ctx0, prompt[6]);
+    EXPECT_EQ(device_->ple_hints[0].ctx1, prompt[7]);
+
+    EXPECT_EQ(device_->ple_hints[1].before_prefill_index, 1u);
+    EXPECT_EQ(device_->ple_hints[1].tokens, (std::vector<int32_t>(prompt.begin() + 16, prompt.begin() + 20)));
+    EXPECT_EQ(device_->ple_hints[1].ctx0, prompt[14]);
+    EXPECT_EQ(device_->ple_hints[1].ctx1, prompt[15]);
+  }
+
+  // 2. Single-chunk prompt: final chunk only, so no hint is emitted.
+  {
+    device_ = std::make_shared<ScriptedQwen38Device>(/*capacity=*/68, /*mtp=*/true, /*max_batch_size=*/1);
+    device_->dense_prefill = true;
+    device_->preferred_chunk = 8;
+    auto engine = MakeEngine();
+    auto request = Begin(*engine, Prompt(5, 20), /*max_generated_tokens=*/2);
+    ASSERT_EQ(RunToCompletion(*engine, request).failure_flags, 0u);
+    EXPECT_TRUE(device_->ple_hints.empty());
+  }
+
+  // 3. Multi-slot StepBatch: no hint when multiple requests share a step; single-request non-final chunk emits exact hint,
+  //    and its final chunk emits no hint.
+  {
+    device_ = std::make_shared<ScriptedQwen38Device>(/*capacity=*/68, /*mtp=*/true, /*max_batch_size=*/2);
+    device_->dense_prefill = true;
+    device_->preferred_chunk = 8;
+    Qwen38GraphSession session{device_, {}};
+
+    const auto p0 = Prompt(20, 10);  // chunks: [0..8), [8..16), [16..20)
+    const auto p1 = Prompt(12, 25);  // chunks: [0..8), [8..12)
+    std::array<Qwen38StepRequest, 2> two_reqs{};
+    two_reqs[0].slot = 0;
+    two_reqs[0].owner = &p0;
+    two_reqs[0].turn_id = 1;
+    two_reqs[0].tokens = p0;
+    two_reqs[0].token_budget = 2;
+    two_reqs[0].session_budget = 50;
+    two_reqs[1].slot = 1;
+    two_reqs[1].owner = &p1;
+    two_reqs[1].turn_id = 1;
+    two_reqs[1].tokens = p1;
+    two_reqs[1].token_budget = 2;
+    two_reqs[1].session_budget = 50;
+    std::array<Qwen38StepResult, 2> two_res{};
+    session.StepBatch(two_reqs, two_res);
+    EXPECT_TRUE(device_->ple_hints.empty()) << "multi-request batch step must not emit PLE hints";
+
+    // Now drive only slot 0 through its remaining two chunks (requests.size() == 1):
+    // chunk 1 ([8..16)) hints chunk 2 ([16..20)) with ctx = (p0[14], p0[15]); final chunk 2 emits no hint.
+    std::array<Qwen38StepRequest, 1> one_req{two_reqs[0]};
+    std::array<Qwen38StepResult, 1> one_res{};
+    session.StepBatch(one_req, one_res);
+    ASSERT_EQ(device_->ple_hints.size(), 1u);
+    EXPECT_EQ(device_->ple_hints[0].tokens, (std::vector<int32_t>(p0.begin() + 16, p0.begin() + 20)));
+    EXPECT_EQ(device_->ple_hints[0].ctx0, p0[14]);
+    EXPECT_EQ(device_->ple_hints[0].ctx1, p0[15]);
+
+    session.StepBatch(one_req, one_res);
+    EXPECT_EQ(device_->ple_hints.size(), 1u) << "final chunk must not emit a PLE hint";
+  }
 }
 
 }  // namespace

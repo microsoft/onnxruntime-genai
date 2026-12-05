@@ -317,6 +317,8 @@ std::optional<uint64_t> ReadMeminfoBytes(std::string_view key) {
 }
 #endif
 
+}  // namespace
+
 void QueryHostMemoryFacts(std::optional<uint64_t>& effective_host_bytes,
                           std::optional<uint64_t>& available_host_bytes) noexcept {
   HostMemoryReadings readings;
@@ -349,30 +351,35 @@ void QueryHostMemoryFacts(std::optional<uint64_t>& effective_host_bytes,
   ResolveHostMemoryFacts(readings, effective_host_bytes, available_host_bytes);
 }
 
-}  // namespace
-
 void ApplyRuntimeProfileForSelectedDevice(Config& config, DeviceInterface& device) {
   if (config.runtime_profiles.empty()) return;
   if (device.GetType() != DeviceType::CUDA) {
     throw std::runtime_error(
         "runtime_profiles require CUDA to be the primary execution provider");
   }
-  for (const auto& provider : config.model.decoder.session_options.provider_options) {
-    if (provider.name != "cuda") continue;
-    if (provider.device_filtering_options && provider.device_filtering_options->hardware_device_id) {
-      throw std::runtime_error(
-          "runtime_profiles do not support CUDA hardware_device_id filtering; use CUDA_VISIBLE_DEVICES instead");
-    }
-    for (const auto& [name, value] : provider.options) {
-      if (name == "device_id" && value != "0") {
+  // The Qwen38 preflight leaves pipeline_devices / parallel_devices non-empty only for a resolved multi-GPU layout
+  // (explicit device lists, after env overrides, "off" and an "auto" that falls back to one GPU are normalized away);
+  // only that layout may run on a primary GPU other than device 0.
+  const auto is_multi_gpu_list = [](const std::string& spec) { return spec.find(',') != std::string::npos; };
+  if (!is_multi_gpu_list(config.model.qwen38_graph.pipeline_devices) &&
+      !is_multi_gpu_list(config.model.qwen38_graph.parallel_devices)) {
+    for (const auto& provider : config.model.decoder.session_options.provider_options) {
+      if (provider.name != "cuda") continue;
+      if (provider.device_filtering_options && provider.device_filtering_options->hardware_device_id) {
         throw std::runtime_error(
-            "runtime_profiles require CUDA device_id 0; use CUDA_VISIBLE_DEVICES instead");
+            "runtime_profiles do not support CUDA hardware_device_id filtering; use CUDA_VISIBLE_DEVICES instead");
+      }
+      for (const auto& [name, value] : provider.options) {
+        if (name == "device_id" && value != "0") {
+          throw std::runtime_error(
+              "runtime_profiles require CUDA device_id 0; use CUDA_VISIBLE_DEVICES instead");
+        }
       }
     }
-  }
-  if (device.GetDeviceId(nullptr) != 0) {
-    throw std::runtime_error(
-        "runtime_profiles require current CUDA device 0; use CUDA_VISIBLE_DEVICES instead");
+    if (device.GetDeviceId(nullptr) != 0) {
+      throw std::runtime_error(
+          "runtime_profiles require current CUDA device 0; use CUDA_VISIBLE_DEVICES instead");
+    }
   }
 
   size_t available_device_memory_bytes{};
