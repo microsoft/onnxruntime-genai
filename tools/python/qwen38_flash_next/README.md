@@ -91,7 +91,7 @@ engine = og.Engine(model)
 buffer = engine.create_event_buffer(16)
 request = engine.create_request()
 turn = og.TurnOptions(request)
-turn.set_do_sample(False)                  # greedy only
+turn.set_do_sample(False)                  # greedy DFlash/MTP fast path; True uses lossless sampled DFlash2 (or target-only without DFlash2)
 turn.set_max_generated_tokens(256)
 request.begin_turn(prompt_tokens, turn)
 while engine.has_pending_requests():
@@ -173,8 +173,18 @@ an instantly answering device.
 
 ## Limitations (each is a clear error)
 
-* Greedy only (the device loop verifies drafts by argmax): sampling, repetition penalty, no-repeat n-grams,
-  `min_generated_tokens`, seeds and guidance are rejected by `BeginTurn`.
+* Sampled turns (`do_sample=true`, unless `top_k=1` or `temperature=0`) use the shared GenAI
+  temperature/top-k/top-p sampler and Request-owned RNG. The first token is sampled from the last prompt
+  row. When DFlash2 is attached and `model.dflash2.sampled_proposal` is not `"none"`, sampled turns draft
+  speculative blocks (`lattice`, `independent`, or `greedy_path`) and verify all `verify_rows` target
+  logit rows via lossless rejection sampling (or target-draw matching for `greedy_path`), replaying
+  compact recurrent/indexer state for the committed prefix. Without DFlash2 (or with
+  `sampled_proposal: "none"`), sampled turns decode one target row per step. Greedy turns retain the
+  device-side DFlash/MTP fast path. Sampling skips prefix snapshots so restored argmax predictions cannot
+  replace the sampled first token. Model-configured `search.random_seed` controls the request-local RNG
+  streams; per-turn seeds remain unsupported. Identical logits reproduce the same draws, but
+  floating-point differences from batching or CPU/GPU placement can change the text.
+* Repetition penalty, no-repeat n-grams, `min_generated_tokens`, per-turn seeds and guidance are rejected by `BeginTurn`.
 * One resident Request per slot (`model.qwen38_graph.max_batch_size`, default 1); further Requests queue behind the resident ones.
   One Engine per model at a time.
 * No prefix cache and no caller-supplied draft tokens.
@@ -193,7 +203,7 @@ The default standard-RoPE export with unified caches supports:
 - **Single unified `model.onnx` across all context lengths (`32K` / `128K` / `256K`)**: cache capacity dimensions (`kv_capacity` and `state_capacity`) are symbolic and `contrib_const_dsa_total_seq` is set to `[262152]`, so a single `model.onnx` serves `32K` (`num_blocks: 142`), `128K` (`num_blocks: 525`), and `256K` (`num_blocks: 1037`) without duplicate `model_128k.onnx` / `model_256k.onnx` files.
 - **Pure GPU execution** up to **256K (`262,144`) context length** on H200 / high-VRAM GPUs (`gpu-128k`, `gpu-256k` -> `model.onnx`).
 - **Unified-memory GPUs** (`is_integrated: true`, e.g. NVIDIA DGX Spark): they report host RAM as total device memory, so `integrated-gpu-128k` / `integrated-gpu-256k` apply the `gpu-128k` / `gpu-256k` overlays when the same thresholds hold for free device memory (`minimum_free_device_memory_bytes`).
-- **QMoE CPU/GPU hybrid offload** on 20–36.5 GB consumer GPUs (`consumer-gpu-24g`, `consumer-gpu-24g-host-64g`, `consumer-gpu-30g-ram-48g-32k`, `consumer-gpu-32g` -> `model.onnx` + `expert-profile.bin`).
+- **QMoE CPU/GPU hybrid offload** on 16–36.5 GB consumer GPUs (`consumer-gpu-16g`, `consumer-gpu-16g-host-48g`, `consumer-gpu-24g`, `consumer-gpu-24g-host-64g`, `consumer-gpu-30g-ram-48g-32k`, `consumer-gpu-32g` -> `model.onnx` / `model_int8kv.onnx` + `expert-profile.bin`).
 - **Authoritative protocol boundary token IDs** (`bot_token_id: 248058`, `eot_token_id: 248059`, `bor_token_id: 248068`, `eor_token_id: 248069`) and **Engine dynamic batching** (`max_batch_size: 1`, `max_scheduled_tokens: 8192`).
 
 Opt-in fixed-capacity exports instead select one target graph and disable
@@ -247,7 +257,7 @@ python tools/python/qwen38_flash_next/build_package.py \
 
 - **Dual-ONNX (`model.onnx` + `model_int8kv.onnx`) & Consolidated External Data (`model.onnx.data`)**:
   - With `--precision-profile fp32_fp16kv_v2` (or `--emit-int8kv-variant`), the builder emits **both** `model.onnx` (`FP16` KV cache) and `model_int8kv.onnx` (`INT8` KV cache with inline `node_GuardedDSA_*_{k,v}_scale` initializers) in the same package directory, sharing the exact same external weight files.
-  - `genai_config.json` `runtime_profiles` automatically select `"filename": "model_int8kv.onnx"` for VRAM-constrained offload profiles (`consumer-gpu-24g`, `consumer-gpu-32g`, etc., where `session.moe.offload.mode == "required"`) and inherit `"model.onnx"` (`FP16` KV cache) for full-VRAM profiles (`gpu-128k`, `gpu-256k`).
+  - `genai_config.json` `runtime_profiles` automatically select `"filename": "model_int8kv.onnx"` for VRAM-constrained offload profiles (`consumer-gpu-16g`, `consumer-gpu-24g`, `consumer-gpu-32g`, etc., where `session.moe.offload.mode == "required"`) and inherit `"model.onnx"` (`FP16` KV cache) for full-VRAM profiles (`gpu-128k`, `gpu-256k`). 16 GB consumer profiles additionally set `search.chunk_size: 4096`, `max_scheduled_tokens: 4096`, and `max_snapshots: 0` to keep activation and snapshot VRAM within 16 GB WDDM budgets.
   - With `--consolidate-data-files` (`consolidate_package_external_data`), all target decoder external `.data` files are merged into a single `4096`-byte page-aligned `model.onnx.data` file (compatible with `PosixEnv::MapFileIntoMemory` and `PromoteFileMappingToSharedReadOnly` for QMoE offload), leaving only 3 `.data` files in the package (`embedding.onnx.data`, `dflash2.onnx.data`, and `model.onnx.data`). Every graph of the package (including `model_int8kv.onnx`, the context-tier `model_*.onnx` graphs and `dflash2.onnx`) and `weights_pool.txt` is rewritten to the merged file, and the slices of an existing `model.onnx.data` are relocated into it.
 
 ```bash
@@ -495,7 +505,37 @@ Runtime distribution binaries (`libonnxruntime*`, `libonnxruntime_providers_cuda
 | **`UD-IQ2_XS`** | `44.46 GiB` (`47.74 GB`) | `50.14 GiB` (`53.84 GB`) | `50.49 GiB` (`54.21 GB`) | `51.59 GiB` (`55.39 GB`) | `54.28 GiB` (`58.28 GB`) | `56 GB` / `57 GB` / `58 GB` / `61 GB` |
 | **`UD-IQ3_XXS`** | `51.73 GiB` (`55.55 GB`) | `57.44 GiB` (`61.68 GB`) | `57.79 GiB` (`62.05 GB`) | `58.89 GiB` (`63.24 GB`) | `61.59 GiB` (`66.13 GB`) | `64 GB` / `65 GB` / `66 GB` / `69 GB` |
 
-`gpu-32k` sets `overlay.search.chunk_size = 4096` to match its 4096-token prefill memory calibration. Unified-memory GPUs (`is_integrated: true`) report host RAM as total device memory, so `integrated-gpu-32k` / `integrated-gpu-64k` / `integrated-gpu-128k` / `integrated-gpu-256k` apply the same overlays when these thresholds hold for free device memory. `build_package_gguf.py` also supports the component precision options of section 3 (including `v_rc5_fp16`, `kv_fp16`, and `fp16` rewrites on packed QSA projections, `--ple-engram {default,iq4_nl,q8_0}` resolved under `<gguf-root>/engram/` or `--engram-gguf`, and `--consolidate-data-files`; RC5-only INT8 overrides `--ple-engram int8`, `--indexer-dtype int8`, and `--gdn-gate-dtype int8` are rejected), and automatically recalculates `vram_and_blocks` and `runtime_profiles` VRAM thresholds after precision overrides:
+`gpu-32k` sets `overlay.search.chunk_size = 4096` to match its 4096-token prefill memory calibration. Unified-memory GPUs (`is_integrated: true`) report host RAM as total device memory, so `integrated-gpu-32k` / `integrated-gpu-64k` / `integrated-gpu-128k` / `integrated-gpu-256k` apply the same overlays when these thresholds hold for free device memory.
+
+Discrete GPUs with 14–25 GiB of device memory select MoEPacked CPU/GPU hybrid offload tiers with `ep.cuda.moe_packed_cpu_q8_dot = "1"` at 32K: `consumer-gpu-16g` / `consumer-gpu-24g` with at least 60 GiB of host memory, and `consumer-gpu-16g-host-48g` / `consumer-gpu-24g-host-64g` (which cap host expert memory at 16 GiB) with less. A dual-ONNX package (FP16 KV `model.onnx` + `model_int8kv.onnx`) routes every `consumer-gpu-*` tier to `model_int8kv.onnx`.
+
+Discrete GPUs with more than 25 GiB and at most 34 GiB of device memory (RTX 5090) and at least 60 GiB of host memory select `consumer-gpu-32g`: MoEPacked expert offload (`session.moe.offload.mode=required`, `placement=adaptive`, `cpu_execution=auto`, `device_expert_bytes` = 13.5 GiB, `popularity_file=expert-profile.bin` when the base package provides it) at 256K (`num_blocks=1037`). It reserves 4 GiB of device memory with an INT8 KV cache and 7 GiB with an FP16/BF16 one. The profile also turns on the opt-in CUDA EP decode kernels, which change results slightly and fall back to the default kernels where their hardware or shape conditions do not hold:
+
+| Session option | Effect |
+|---|---|
+| `ep.cuda.moe_packed_cpu_q8_dot` | MoEPacked experts that run on the CPU take Q8_0 activations, which also lets prefill run them on the CPU |
+| `ep.cuda.hyper_connection_hc8` | INT8 hyper-connection weights with one FP16 scale per 32 rows (568 MiB less device memory) |
+| `ep.cuda.router_gate_up_shexp_q8` | INT8 shared-expert columns in `RouterGateUpProj` (sm_90+ fused kernel) |
+| `ep.cuda.small_m_cluster_gemv` | Thread-block cluster GEMV for 16-bit MatMuls with a constant weight and at most 8 rows (sm_90+) |
+
+Runtime profiles only overlay the target decoder's session options, so `model.dflash2.session_options` sets the drafter's opt-in kernels for every GPU: `ep.cuda.small_m_cluster_gemv` and the BF16/INT4 `MatMulNBits` short GEMM `ep.cuda.fpa_intb_short_gemm` (sm_12x). They only change the drafts, not the verified tokens. The `gpu-*` and `integrated-gpu-*` profiles keep the default kernels. ONNX Runtime builds without these options ignore them.
+
+`consumer-gpu-32g` also sets the MoEPacked offload runtime settings measured on an RTX 5090 desktop. They decide where and when experts move and how the CPU expert pool runs, and approximate nothing:
+
+| Session option | Value (default) | Effect |
+|---|---|---|
+| `ep.cuda.moe_packed_cpu_wide_rows` | `1` (`0`) | A CPU expert that three to eight rows route to decodes its weights once for all of them |
+| `ep.cuda.moe_packed_cross_layer` | `1` (`0`) | Promotions can move hot experts into slots that other layers lend |
+| `ep.cuda.moe_packed_slot_policy` | `pooled` (`legacy`) | Layers that lend slots share their spare pinned host slots |
+| `ep.cuda.moe_packed_promo_max` / `ep.cuda.moe_packed_promo_per_layer` | `32` / `4` (`16` / `2`) | Expert promotions per decode step and per layer |
+| `ep.cuda.moe_packed_host_vmm_prefault` | `1` (`0`) | Reads the host expert pages in ahead of decode, so the CPU experts do not page-fault |
+| `ep.cuda.moe_packed_cpu_spin_us` | `10000` (`2000`) | Idle CPU expert workers spin 10 ms before they sleep, so they stay awake between decode cycles |
+| `ep.cuda.moe_packed_l2_prefetch` | `1` (`0`) | Prefetches the next dense weights into L2 while the GPU waits for the CPU experts |
+| `ep.cuda.moe_packed_cpu_thread_priority` | `highest` (`normal`) | The CPU expert threads run at `THREAD_PRIORITY_HIGHEST` on Windows, so other threads do not preempt them on their cores; while they work, the other applications' threads on those cores wait |
+
+Each overrides the environment variable named after it (`ORT_MOE_PACKED_CPU_WIDE_ROWS` and so on; `ORT_QMOE_CPU_THREAD_PRIORITY` for the thread priority). The builder also sets `model.qwen38_graph.verify_active_rows_margin` to `1`: with MoE offload every verify row adds cold experts, so a decode cycle computes at most one row more than the previous cycle accepted (three more when that cycle accepted every row it computed); without offload the setting has no effect. Packages with this field need an onnxruntime-genai that knows it.
+
+`build_package_gguf.py` also supports the component precision options of section 3 (including `v_rc5_fp16`, `kv_fp16`, and `fp16` rewrites on packed QSA projections, `--ple-engram {default,iq4_nl,q8_0}` resolved under `<gguf-root>/engram/` or `--engram-gguf`, and `--consolidate-data-files`; RC5-only INT8 overrides `--ple-engram int8`, `--indexer-dtype int8`, and `--gdn-gate-dtype int8` are rejected), and automatically recalculates `vram_and_blocks` and `runtime_profiles` VRAM thresholds after precision overrides:
 
 ```bash
 # Build GGUF UD-IQ3_XXS and UD-IQ2_XS with Q8_0 engram, FP32 long-context path, and FP16 KV cache:
@@ -508,3 +548,33 @@ python tools/python/qwen38_flash_next/build_package_gguf.py \
   --precision-profile fp32_fp16kv \
   --pkg-suffix _q8_engram_fp32_fp16kv
 ```
+
+`--gdn-mixer` fuses the token mixer of each Gated DeltaNet layer, `CausalConvWithState` → `GatedDeltaNet` → value-head transpose → `GatedRMSNorm` (with the Splits that cut the projections and the gates out of merged tensors), into one `com.microsoft.GatedDeltaNetMixer` node in every decoder graph of the package (`model.onnx` and `model_*.onnx`). The CUDA execution provider computes a verify window of up to 8 tokens in one kernel on sm_90 and newer and runs the composition otherwise, so such a package needs an ONNX Runtime with that contrib op; state names, compact state updates and the GenAI runtime are unchanged. `gdn_mixer.apply_gdn_mixer_to_package(<package>)` applies the same pass to an existing package.
+
+## 6. Two-GPU Pipeline Execution (`pipeline_devices`)
+
+Unified `qwen38_flash_graph` packages (`RC5`/`RC6` `QMoE` and `GGUF` `MoEPacked`) can also be partitioned dynamically across two CUDA GPUs (including mixed compute capabilities such as `sm_86` + `sm_120`, when built with matching `CMAKE_CUDA_ARCHITECTURES`) by setting `model.qwen38_graph.pipeline_devices` in a config overlay or `ORT_QWEN38_PIPELINE_DEVICES`:
+
+```json
+{
+  "model": {
+    "qwen38_graph": {
+      "pipeline_devices": "auto",
+      "split_layer": 0,
+      "split_model_dir": ""
+    }
+  }
+}
+```
+
+- `"pipeline_devices": "auto"` (or explicit `"1,0"`) places Stage 0 (`layers 0 .. split_layer - 1`) on the first-listed / smaller-VRAM GPU and Stage 1 (`layers split_layer .. 47` + `lm_head` + `SpeculativePrefixCommit` + `dflash2`) on the second-listed / larger-VRAM GPU, expanding total resident GPU MoE expert capacity across both devices while keeping CUDA Graphs enabled on both GPUs.
+- `"split_layer": 0` selects the optimal cut dynamically from live GPU VRAM and `expert-profile.bin`; `"split_model_dir"` optionally writes `model_stage0.onnx`, `model_stage1.onnx`, and `split_manifest.json` to disk for inspection (when empty, partitioned `ModelProto` buffers are loaded directly from memory).
+- See [`docs/Qwen38ParallelDevices.md`](../../../docs/Qwen38ParallelDevices.md) for the recommended **2–8 GPU parallel MoE co-execution (`"parallel_devices": "auto"` or `ORT_QWEN38_PARALLEL_DEVICES="0,1[,2..7]"`)** mode (zero graph splitting, concurrent decode & prefill across up to 8 GPUs), and [`docs/Qwen38PipelineDevices.md`](../../../docs/Qwen38PipelineDevices.md) for the sequential two-stage pipeline-splitting contract.
+
+## 7. Long-Context QSA KV Cache Streaming (`>= 64K`)
+
+When MoE CPU/GPU offload is enabled on single-slot unified targets (`max_batch_size == 1`), `qwen38_flash_graph` supports **QSA KV cache streaming** for long-context runs (`kv_capacity >= 65536`), keeping authoritative `past_key_values.<L>.key|value` tensors in pinned, device-mapped host RAM (`cudaHostAllocMapped`) with an on-GPU CLOCK second-chance hot-block cache (`ep.cuda.dsa_kv_hot_cache_tokens`):
+
+- **Resident in VRAM**: Fixed-size GDN recurrent/convolution banks (36 layers), QSA `PackedSparseAttentionIndexer` compressed `index_key`s (12 layers, still eligible for elastic VMM), `dflash2` sliding-window KV, and a fixed hot-block cache per streamed QSA layer (minimum `16,448` tokens / `4,112` 4-token blocks for zero-overflow `S=8` verification, default `32,768` tokens at `>= 64K`).
+- **Streamed from pinned host RAM**: Authoritative `past_key_values.<L>.key|value` buffers (`cudaHostAllocMapped`), avoiding long-context KV VRAM growth and MoE expert eviction at `100K`–`256K` context. On hosts with `< 48 GiB` physical RAM, `ResolveQwen38StreamedQsaLayers` caps pinned host KV at `~1/18` of physical RAM (accounting for `INT8` vs `FP16`/`BF16` KV element size) so cold MoE experts retain OS standby page-cache headroom.
+- **Activation & overrides**: Auto-activates at `kv_capacity >= 65536` when elastic VMM KV is unavailable; when elastic VMM KV is active, short-context `<= 32K` sessions keep elastic VMM by default and long-context streaming can be enabled explicitly via `ORT_QWEN38_KV_STREAMING=on` (or `ep.cuda.dsa_kv_hot_cache_tokens` / `ORT_QWEN38_KV_RESIDENT=<tokens>`), plus `ORT_QWEN38_KV_STREAM_LAYERS=<0..12>`.

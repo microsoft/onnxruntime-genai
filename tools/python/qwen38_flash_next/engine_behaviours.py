@@ -3,7 +3,7 @@
 # Licensed under the MIT License.
 """Engine behaviours of the qwen38_flash_graph backend on the real package (the GPU counterpart of the C++ tests in
 test/cpp/engine/qwen38_graph_executor_tests.cpp): stop tokens, limits, stop strings, cancel (during prefill and decode),
-queueing of a second request, turn continuation, rewind, speculative statistics and the capability errors.
+queueing of a second request, turn continuation, rewind, sampled turns, speculative statistics and the capability errors.
 
 This suite requires the single-slot baseline with max_request_length=33024. Other capacities and multi-slot scheduling
 need different probes and are rejected before any checks run.
@@ -246,9 +246,35 @@ def main():
         f"{turn2.tokens[:6]} vs {fresh_run.tokens[:6]}",
     )
 
+    # sampled turns decode on the target alone (no DFlash drafts); a nucleus of one token must follow the greedy argmax
+    def sampled(top_k, top_p, temperature):
+        def setup(options):
+            options.set_do_sample(True)
+            options.set_top_k(top_k)
+            options.set_top_p(top_p)
+            options.set_temperature(temperature)
+
+        request = engine.create_request()
+        result, _ = run_turn(engine, buffer, request, text, 24, turn_setup=setup)
+        request.close()
+        return result.tokens
+
+    free = sampled(5, 0.95, 0.7)
+    check(
+        "a sampled turn produces tokens within the limit",
+        0 < len(free) <= 24,
+        f"n={len(free)}",
+    )
+    narrow = sampled(2, 1e-6, 1.0)
+    shared = next((i for i, (a, b) in enumerate(zip(narrow, reference.tokens)) if a != b), len(narrow))
+    check(
+        "a sampled turn with a one-token nucleus follows the greedy reference",
+        shared >= len(reference.tokens) // 2,
+        f"shared prefix {shared}/{len(reference.tokens)}",
+    )
+
     # unsupported options are rejected with a clear message before the request changes
     for label, setup, fragment in (
-        ("sampling", lambda o: (o.set_do_sample(True), o.set_top_k(5), o.set_temperature(0.7)), "greedily"),
         ("repetition_penalty", lambda o: o.set_repetition_penalty(1.2), "repetition_penalty"),
         ("min_generated_tokens", lambda o: o.set_min_generated_tokens(3), "min_generated_tokens"),
         ("seed", lambda o: o.set_seed(3), "seed"),

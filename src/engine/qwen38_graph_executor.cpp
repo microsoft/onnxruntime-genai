@@ -216,7 +216,9 @@ void Qwen38GraphSession::Begin(const Qwen38StepRequest& request) {
   decoding_ = false;
   adopted_prefix_ = 0;
   pending_cached_prefix_ = 0;
-  if (device_->PrefixCachingEnabled()) {
+  device_->SetTokenSampler(0, request.sampler);
+  device_->SetSampledDraftCallbacks(0, request.sampled_draft_callbacks);
+  if (!request.sampler && device_->PrefixCachingEnabled()) {
     ++prefix_metrics_.lookups;
     prefix_metrics_.queried_tokens += request.tokens.size();
     if (const auto* prefix = FindPrefix(request.tokens)) {
@@ -258,6 +260,8 @@ void Qwen38GraphSession::BeginSlot(size_t slot, const Qwen38StepRequest& request
   st.turn_id = request.turn_id;
   st.prefilled = 0;
   st.decoding = false;
+  device_->SetTokenSampler(slot, request.sampler);
+  device_->SetSampledDraftCallbacks(slot, request.sampled_draft_callbacks);
   st.want_more = false;
 }
 
@@ -281,7 +285,14 @@ void Qwen38GraphSession::Release() {
   inflight_owners_.clear();
   inflight_turns_.clear();
   inflight_epochs_.clear();
+  // The samplers reference the released Requests; a drained in-flight step must not draw from them.
+  device_->SetTokenSampler(0, {});
+  device_->SetSampledDraftCallbacks(0, {});
   for (size_t s = 0; s < slot_states_.size(); ++s) {
+    if (s > 0) {
+      device_->SetTokenSampler(s, {});
+      device_->SetSampledDraftCallbacks(s, {});
+    }
     ClearSlot(slot_states_[s]);
     completions_.Retire(s);
   }
@@ -307,6 +318,8 @@ void Qwen38GraphSession::ReleaseForTeardown() noexcept {
 
 void Qwen38GraphSession::RetireSlot(size_t slot) {
   if (slot >= slot_states_.size()) throw std::out_of_range("Fixed-slot retirement index out of range.");
+  device_->SetTokenSampler(slot, {});
+  device_->SetSampledDraftCallbacks(slot, {});
   ClearSlot(slot_states_[slot]);
   completions_.Retire(slot);
 }
@@ -386,12 +399,12 @@ Qwen38GraphSession::PendingStep Qwen38GraphSession::ProcessCycleRecord(const Qwe
   // the limit and EOS scan above only decide whether useful device lookahead may continue.
   for (size_t i = 0; i < produced; ++i) result.tokens[i] = predictions[i];
   result.count = produced;
-  const size_t n_prop = record.proposed_count > 1 ? static_cast<size_t>(record.proposed_count) : 1;
+  const size_t n_prop = static_cast<size_t>(record.proposed_count);
   const size_t n_acc =
       record.accepted_count > 0 ? static_cast<size_t>(record.accepted_count) : (record.accepted ? 1 : 0);
   result.speculation = SpeculativeRowMetrics{n_prop, n_acc};
   const size_t draft_forwards = static_cast<size_t>(record.draft_forward_count);
-  return PendingStep{/*active=*/true, /*is_decode_cycle=*/true, /*mtp=*/device_->MtpEnabled(),
+  return PendingStep{/*active=*/true, /*is_decode_cycle=*/true, /*mtp=*/record.proposed_count > 0 && device_->MtpEnabled(),
                      /*proposed=*/n_prop, /*draft_forwards=*/draft_forwards, /*accepted=*/n_acc,
                      /*produced=*/produced, /*count_forward_pass=*/true};
 }
@@ -418,11 +431,17 @@ Qwen38StepResult Qwen38GraphSession::Step(const Qwen38StepRequest& request) {
     const size_t chunk = std::min(options_.prefill_chunk_tokens, remaining);
     device_dirty_ = true;
     if (chunk != 0) {
+      if (prefilled_ + chunk < request.tokens.size() && prefilled_ + chunk >= 2) {
+        const size_t next_lo = prefilled_ + chunk;
+        const size_t next_chunk = std::min(options_.prefill_chunk_tokens, request.tokens.size() - next_lo);
+        device_->HintNextPrefillPle(request.tokens.subspan(next_lo, next_chunk),
+                                    request.tokens[next_lo - 2], request.tokens[next_lo - 1]);
+      }
       device_->PrefillChunk(request.tokens.subspan(prefilled_, chunk));
       prefilled_ += chunk;
       ++work_metrics_.work_records;
       work_metrics_.prefill_tokens += chunk;
-      if (device_->ShouldCapturePrefix(request.tokens.size() - prefilled_))
+      if (!request.sampler && device_->ShouldCapturePrefix(request.tokens.size() - prefilled_))
         SavePrefix(request.tokens.first(prefilled_));
     }
     result.cached_prefix_tokens = std::exchange(adopted_prefix_, 0);
@@ -434,7 +453,7 @@ Qwen38StepResult Qwen38GraphSession::Step(const Qwen38StepRequest& request) {
     }
     // The first token is the target's prediction after the prompt. The head prefill, the first draft and the first verify
     // are enqueued before it is returned so that the next step finds the GPU already busy.
-    const int32_t first = device_->PendingToken();
+    const int32_t first = device_->SelectPendingToken(0);
     const bool run_cycle = !IsStopToken(first) && limit > 1;
     device_->BeginDecode(run_cycle);
     if (run_cycle) {
@@ -483,6 +502,10 @@ void Qwen38GraphSession::OnStepCommitted(size_t slot, const void* owner, const R
   }
   const PendingStep step = std::exchange(*pending, PendingStep{});
   ApplyCommitted(step, result);
+  if (result.done) {
+    device_->SetTokenSampler(slot, {});
+    device_->SetSampledDraftCallbacks(slot, {});
+  }
 }
 
 void Qwen38GraphSession::ApplyCommitted(const PendingStep& step, const RequestStepResult& result) {
@@ -602,6 +625,14 @@ void Qwen38GraphSession::StepBatch(std::span<const Qwen38StepRequest> requests, 
 
   // Phase 1: if a batched decode cycle is in flight on the GPU, wait for it and commit its tokens.
   if (batch_inflight_) {
+    for (size_t i = 0; i < inflight_slots_.size(); ++i) {
+      const size_t slot = inflight_slots_[i];
+      const bool live = std::any_of(requests.begin(), requests.end(), [&](const Qwen38StepRequest& request) {
+        return request.slot == slot && request.owner == inflight_owners_[i] &&
+               request.turn_id == inflight_turns_[i] && slot_states_.at(slot).epoch == inflight_epochs_[i];
+      });
+      if (!live) device_->SetTokenSampler(slot, {});
+    }
     std::vector<Qwen38CycleRecord> records(inflight_slots_.size());
     device_->WaitBatchDecode(inflight_slots_, records);
     ++work_metrics_.work_records;
@@ -712,6 +743,12 @@ void Qwen38GraphSession::StepBatch(std::span<const Qwen38StepRequest> requests, 
         device_->ExpectPrefillTokensSlot(s, req.tokens.size());
       }
       st.dirty = true;
+      if (requests.size() == 1 && st.prefilled + chunk < req.tokens.size() && st.prefilled + chunk >= 2) {
+        const size_t next_lo = st.prefilled + chunk;
+        const size_t next_chunk = std::min(options_.prefill_chunk_tokens, req.tokens.size() - next_lo);
+        device_->HintNextPrefillPle(req.tokens.subspan(next_lo, next_chunk),
+                                    req.tokens[next_lo - 2], req.tokens[next_lo - 1]);
+      }
       device_->PrefillChunkSlot(s, req.tokens.subspan(st.prefilled, chunk));
       st.prefilled += chunk;
       ++work_metrics_.work_records;
@@ -722,7 +759,7 @@ void Qwen38GraphSession::StepBatch(std::span<const Qwen38StepRequest> requests, 
         continue;
       }
       const size_t limit = std::min(req.token_budget, req.session_budget);
-      const int32_t first = device_->PendingTokenSlot(s);
+      const int32_t first = device_->SelectPendingToken(s);
       const bool want_more = !IsStopToken(first) && limit > 1;
       device_->BeginDecodeSlot(s, want_more);
       if (want_more) {
@@ -768,7 +805,7 @@ void Qwen38GraphSession::AddStats(SpeculativeStats& stats) const {
 // ------------------------------------------------------------------------------------------------
 void Qwen38GraphExecutor::ValidateTurn(const EffectiveTurnPolicy& policy, const TurnOptions& options) const {
   constexpr const char* prefix = "The qwen38_flash_graph backend ";
-  if (!policy.IsGreedy()) {
+  if (!policy.IsGreedy() && !session_->SupportsSampling()) {
     throw std::runtime_error(std::string{prefix} +
                              "decodes greedily only (its device loop verifies drafts by argmax); set do_sample to false for the turn.");
   }
@@ -783,7 +820,7 @@ void Qwen38GraphExecutor::ValidateTurn(const EffectiveTurnPolicy& policy, const 
                              "does not support min_generated_tokens (the device loop cannot mask the end-of-sequence token).");
   }
   if (options.seed) {
-    throw std::runtime_error(std::string{prefix} + "does not support a per-turn seed (decoding is greedy).");
+    throw std::runtime_error(std::string{prefix} + "does not support a per-turn seed (sampled turns use search.random_seed).");
   }
   if (!options.guidance_type.empty() || !options.guidance_data.empty() || options.delimited_guidance) {
     throw std::runtime_error(std::string{prefix} + "does not support constrained decoding (guidance).");
@@ -807,6 +844,30 @@ void Qwen38GraphExecutor::Decode(ScheduledRequests& scheduled_requests, Executio
     step.tokens = request->TokensCpu();
     step.token_budget = request->RemainingTurnTokenBudget();
     step.session_budget = used < session_limit ? session_limit - used : 0;
+    if (!request->TurnPolicy().IsGreedy()) {
+      Request* owner = request.get();
+      step.sampler = [owner](std::span<const float> logits) {
+        return owner->SampleExternalLogits(logits);
+      };
+      step.sampled_draft_callbacks.sample_lattice =
+          [owner](size_t top_k, std::span<const int32_t> candidate_ids, std::span<const float> scores,
+                  size_t steps_count, std::vector<int32_t>& out_tokens,
+                  std::vector<std::vector<int32_t>>& out_dist_indices,
+                  std::vector<std::vector<float>>& out_dist_probs) {
+            owner->SampleExternalDraftLattice(top_k, candidate_ids, scores, steps_count,
+                                              out_tokens, out_dist_indices, out_dist_probs);
+          };
+      step.sampled_draft_callbacks.sample_distribution =
+          [owner](std::span<const int32_t> indices, std::span<const float> probs) {
+            return owner->SampleExternalDraftDistribution(indices, probs);
+          };
+      step.sampled_draft_callbacks.verify_draft =
+          [owner](std::span<const float> logits, int32_t draft_token,
+                  std::span<const int32_t> draft_indices, std::span<const float> draft_probs) {
+            const auto v = owner->VerifyExternalSampledDraftRow(logits, draft_token, draft_indices, draft_probs);
+            return Qwen38DecodeDevice::SampledDraftVerification{v.token, v.accepted, v.is_stop};
+          };
+    }
     steps.push_back(step);
     active_rows.push_back(row);
   }

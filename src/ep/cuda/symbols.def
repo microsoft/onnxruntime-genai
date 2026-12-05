@@ -38,8 +38,25 @@ EXPORTS
    qwen38_plane_embed_rows
    qwen38_plane_embed_gather
    qwen38_plane_prep_batched
+   qwen38_plane_prep_fold_async
+   qwen38_plane_finish_fold_async
+   qwen38_plane_prefetch_ple_rows
    qwen38_plane_set_ple_host_params
    qwen38_plane_unset_ple_host_params
    qwen38_plane_release_ple_workspace
    qwen38_plane_dflash_select
    qwen38_plane_replay_state_updates
+   qwen38_plane_get_device
+   qwen38_plane_get_device_count
+   qwen38_plane_get_device_info
+   qwen38_plane_enable_peer_access
+   qwen38_plane_memcpy_peer
+   qwen38_plane_event_create
+   qwen38_plane_event_destroy
+   qwen38_plane_event_record
+   qwen38_plane_stream_wait_event
+   qwen38_plane_vmm_granularity
+   qwen38_plane_vmm_reserve
+   qwen38_plane_vmm_free
+   qwen38_plane_vmm_map_page
+   qwen38_plane_vmm_unmap_page

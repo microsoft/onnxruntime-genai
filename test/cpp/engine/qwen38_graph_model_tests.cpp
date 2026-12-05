@@ -214,6 +214,7 @@ TEST(Qwen38GraphConfigTest, DefaultsAreUnconfigured) {
   EXPECT_FALSE(config.model.qwen38_graph.IsConfigured());
   EXPECT_EQ(config.model.qwen38_graph.kv_capacity, 33028);
   EXPECT_TRUE(config.model.qwen38_graph.warmup);
+  EXPECT_FALSE(config.model.qwen38_graph.verify_active_rows_margin.has_value());
   EXPECT_TRUE(config.model.qwen38_graph.mtp.enabled);
   EXPECT_TRUE(config.model.qwen38_graph.mtp.prefill_head);
 }
@@ -223,8 +224,10 @@ TEST(Qwen38GraphConfigTest, ParsesEverySetting) {
   OverlayConfig(config, R"({"model":{"type":"qwen38_flash_graph","qwen38_graph":{
     "plane_library":"libs/libqwen38_plane.so",
     "ple_table":"ple_table.txt",
+    "parallel_devices":"0,1",
     "kv_capacity":1024,
     "warmup":false,
+    "verify_active_rows_margin":1,
     "mtp":{"enabled":false,"prefill_head":false},
     "head":{"filename_s1":"head/s1.onnx","filename_s2":"head/s2.onnx",
             "session_options":{"custom_ops_libraries":["libs/a.so","libs/b.so"],
@@ -235,8 +238,11 @@ TEST(Qwen38GraphConfigTest, ParsesEverySetting) {
   EXPECT_TRUE(q.IsConfigured());
   EXPECT_EQ(q.plane_library, "libs/libqwen38_plane.so");
   EXPECT_EQ(q.ple_table, "ple_table.txt");
+  EXPECT_EQ(q.parallel_devices, "0,1");
   EXPECT_EQ(q.kv_capacity, 1024);
   EXPECT_FALSE(q.warmup);
+  ASSERT_TRUE(q.verify_active_rows_margin.has_value());
+  EXPECT_EQ(*q.verify_active_rows_margin, 1);
   EXPECT_FALSE(q.mtp.enabled);
   EXPECT_FALSE(q.mtp.prefill_head);
   EXPECT_EQ(q.head.filename_s1, "head/s1.onnx");
@@ -291,6 +297,16 @@ TEST(Qwen38GraphConfigTest, RejectsUnknownFoldAndPrefillKeys) {
   EXPECT_THROW(OverlayConfig(config, R"({"model":{"qwen38_graph":{"fold":{"head_r2":{"unknown":1}}}}})"), std::exception);
   EXPECT_THROW(OverlayConfig(config, R"({"model":{"qwen38_graph":{"prefill":{"unknown":1}}}})"), std::exception);
   EXPECT_THROW(OverlayConfig(config, R"({"model":{"qwen38_graph":{"prefill":{"dense":{"unknown":1}}}}})"), std::exception);
+}
+
+TEST(Qwen38GraphConfigTest, RejectsANegativeVerifyActiveRowsMargin) {
+  Config config;
+  EXPECT_THROW(OverlayConfig(config, R"({"model":{"qwen38_graph":{"verify_active_rows_margin":-1}}})"),
+               std::exception);
+  EXPECT_FALSE(config.model.qwen38_graph.verify_active_rows_margin.has_value());
+  OverlayConfig(config, R"({"model":{"qwen38_graph":{"verify_active_rows_margin":0}}})");
+  ASSERT_TRUE(config.model.qwen38_graph.verify_active_rows_margin.has_value());
+  EXPECT_EQ(*config.model.qwen38_graph.verify_active_rows_margin, 0);
 }
 
 // Experimental, test-only and derivable settings are not part of the public configuration.
@@ -817,8 +833,9 @@ std::string ProtoValueInfo(const std::string& name) {
 }
 
 // Encodes an ONNX tensor ValueInfoProto whose dimensions are positive static values or symbolic (-1 -> dim_param,
-// -2 -> empty Dimension).
-std::string ProtoTensorValueInfo(const std::string& name, const std::vector<int64_t>& shape) {
+// -2 -> empty Dimension). `elem_type > 0` writes Tensor.elem_type; `elem_type == 0` defaults to FLOAT (1);
+// `elem_type < 0` omits Tensor.elem_type to test missing-dtype graphs.
+std::string ProtoTensorValueInfo(const std::string& name, const std::vector<int64_t>& shape, int elem_type = 1) {
   std::string shape_proto;
   for (int64_t dim : shape) {
     std::string dim_proto;
@@ -829,7 +846,11 @@ std::string ProtoTensorValueInfo(const std::string& name, const std::vector<int6
     }
     shape_proto += ProtoBytes(1, dim_proto);
   }
-  const std::string tensor_proto = ProtoVarintField(1, 1) + ProtoBytes(2, shape_proto);
+  std::string tensor_proto;
+  if (elem_type >= 0) {
+    tensor_proto += ProtoVarintField(1, static_cast<uint64_t>(elem_type > 0 ? elem_type : 1));
+  }
+  tensor_proto += ProtoBytes(2, shape_proto);
   const std::string type_proto = ProtoBytes(1, tensor_proto);
   return ProtoBytes(1, name) + ProtoBytes(2, type_proto) + ProtoBytes(3, "doc");
 }
@@ -841,7 +862,7 @@ std::string OnnxCacheModelBytes(const std::vector<Qwen38CacheInput>& cache_input
   graph += ProtoBytes(5, std::string(initializer_bytes, '\x7f'));
   graph += ProtoBytes(11, ProtoValueInfo("input_ids"));
   for (const auto& input : cache_inputs) {
-    graph += ProtoBytes(11, ProtoTensorValueInfo(input.name, input.shape));
+    graph += ProtoBytes(11, ProtoTensorValueInfo(input.name, input.shape, input.elem_type));
   }
   graph += ProtoBytes(12, ProtoValueInfo("logits"));
   return ProtoVarintField(1, 9) + ProtoBytes(7, graph);
@@ -2165,6 +2186,52 @@ TEST(Qwen38GraphConfigTest, HeadR2CapturesGraphsWhenItsMergedSessionOptionsDo) {
   EXPECT_FALSE(Qwen38HeadR2CapturesGraph(eager, device_only));
 }
 
+TEST(Qwen38GraphConfigTest, AdjustMoeOffloadForVmmKvReservesAlignmentAtAndBelowInitialWindow) {
+  constexpr uint64_t kAlignBytes = 256ULL << 20;
+  Qwen38MoeOffloadSettings base{};
+  base.enabled = true;
+  base.has_device_expert_bytes = true;
+  base.device_expert_bytes = 10039486054ULL;
+  base.reserve_device_bytes = 2576980378ULL;
+
+  // 8K explicit context (budget_kv_capacity == vmm_initial_kv_tokens == 8456): VMM KV is still active and
+  // Qwen38MoeOffloadSessionEntries credits +384 MiB from 32K->8K KV reduction, so the 256 MiB alignment reserve
+  // must still be applied to prevent CUDA graph capture OOM on 16 GiB GPUs.
+  int admission_8k = 0;
+  const auto adj_8k = AdjustQwen38MoeOffloadForVmmKv(base, /*budget_kv_capacity=*/8456, /*vmm_initial_kv_tokens=*/8456,
+                                                     /*elastic_offload_coord=*/true, &admission_8k);
+  EXPECT_EQ(admission_8k, 8456);
+  EXPECT_EQ(adj_8k.device_expert_bytes, base.device_expert_bytes - kAlignBytes);
+  EXPECT_EQ(adj_8k.reserve_device_bytes, base.reserve_device_bytes + kAlignBytes);
+
+  // Sub-8K explicit context (e.g. 2K -> 2312 < 8456): admission KV capacity clamps down to budget_kv_capacity (2312)
+  // rather than inflating to 8456, and still applies the VMM page-alignment reserve.
+  int admission_2k = 0;
+  const auto adj_2k = AdjustQwen38MoeOffloadForVmmKv(base, /*budget_kv_capacity=*/2312, /*vmm_initial_kv_tokens=*/8456,
+                                                     /*elastic_offload_coord=*/true, &admission_2k);
+  EXPECT_EQ(admission_2k, 2312);
+  EXPECT_EQ(adj_2k.device_expert_bytes, base.device_expert_bytes - kAlignBytes);
+  EXPECT_EQ(adj_2k.reserve_device_bytes, base.reserve_device_bytes + kAlignBytes);
+
+  // 64K context (65800 > 8456): admission KV capacity uses initial VMM window (8456) and applies alignment reserve.
+  int admission_64k = 0;
+  const auto adj_64k = AdjustQwen38MoeOffloadForVmmKv(base, /*budget_kv_capacity=*/65800,
+                                                      /*vmm_initial_kv_tokens=*/8456,
+                                                      /*elastic_offload_coord=*/true, &admission_64k);
+  EXPECT_EQ(admission_64k, 8456);
+  EXPECT_EQ(adj_64k.device_expert_bytes, base.device_expert_bytes - kAlignBytes);
+  EXPECT_EQ(adj_64k.reserve_device_bytes, base.reserve_device_bytes + kAlignBytes);
+
+  // When VMM coordination is inactive, neither capacity nor budgets are altered.
+  int admission_off = 0;
+  const auto adj_off = AdjustQwen38MoeOffloadForVmmKv(base, /*budget_kv_capacity=*/8456,
+                                                      /*vmm_initial_kv_tokens=*/8456,
+                                                      /*elastic_offload_coord=*/false, &admission_off);
+  EXPECT_EQ(admission_off, 8456);
+  EXPECT_EQ(adj_off.device_expert_bytes, base.device_expert_bytes);
+  EXPECT_EQ(adj_off.reserve_device_bytes, base.reserve_device_bytes);
+}
+
 TEST(Qwen38DflashFeatureLayoutTest, OnlyTheRowsTheEngineProducesAreAccepted) {
   EXPECT_NO_THROW(ValidateQwen38DflashFeatureLayout(kQwen38DflashFeatureWidth, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16));
   EXPECT_NO_THROW(ValidateQwen38DflashFeatureLayout(12800, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16));
@@ -3031,6 +3098,179 @@ TEST(Qwen38MoeOffloadTest, AdaptiveBudgetMovesWithTheKvCapacity) {
             (std::vector<Config::NamedString>{{"session.moe.offload.reserve_device_bytes", "2147483648"}}));
 }
 
+TEST(Qwen38MoeOffloadTest, ElasticKvOptOutPreservesExplicitBudgets) {
+  // A 256K configuration with an explicit 7 GiB reserve and 13.5 GiB expert budget: disabling adaptive_context_budget
+  // (ORT_QWEN38_ADAPTIVE_CTX_BUDGET=0) must leave both explicit budgets untouched even when elastic_kv=true.
+  const auto explicit_256k =
+      ParseQwen38MoeOffloadSettings({{"session.moe.offload.mode", "required"},
+                                     {"session.moe.offload.source_root", "/models/pkg"},
+                                     {"session.moe.offload.device_expert_bytes", "14495514624"},
+                                     {"session.moe.offload.reserve_device_bytes", "7516192768"}});
+  EXPECT_TRUE(Qwen38MoeOffloadSessionEntries(explicit_256k, "/models/pkg", 262152, /*adaptive_context_budget=*/false,
+                                             /*request_slots=*/1, /*elastic_kv=*/true)
+                  .empty());
+
+  // With adaptive_context_budget=true and elastic_kv=true, unmapped KV headroom is reclaimed down to the elastic reserve
+  // floor and shifted into device_expert_bytes.
+  const auto adapted = Qwen38MoeOffloadSessionEntries(explicit_256k, "/models/pkg", 262152,
+                                                      /*adaptive_context_budget=*/true, /*request_slots=*/1,
+                                                      /*elastic_kv=*/true);
+  ASSERT_EQ(adapted.size(), 2u);
+  EXPECT_EQ(adapted[0].first, "session.moe.offload.device_expert_bytes");
+  EXPECT_GT(std::stoull(adapted[0].second), 14495514624ULL);
+  EXPECT_EQ(adapted[1].first, "session.moe.offload.reserve_device_bytes");
+  EXPECT_EQ(adapted[1].second, "2791728742");
+
+  // With QSA KV streaming also active alongside elastic index_key, the reserve floor accounts for the fixed VRAM hot
+  // cache and shared single-layer prefill stage above the 18K initial elastic KV floor.
+  const auto elastic_stream = Qwen38MoeOffloadSessionEntries(explicit_256k, "/models/pkg", 262152,
+                                                             /*adaptive_context_budget=*/true, /*request_slots=*/1,
+                                                             /*elastic_kv=*/true, /*kv_hot_cache_tokens=*/16448,
+                                                             /*streamed_qsa_layers=*/12, /*kv_elem_bytes=*/2);
+  ASSERT_EQ(elastic_stream.size(), 2u);
+  EXPECT_EQ(elastic_stream[1].first, "session.moe.offload.reserve_device_bytes");
+  EXPECT_GT(std::stoull(elastic_stream[1].second), 2791728742ULL);
+}
+
+TEST(Qwen38MoeOffloadTest, StreamedKvHotCachePreservesExpertBudgetAtLongContext) {
+  const ScopedEnvironmentVariable env_mode{"ORT_QWEN38_KV_STREAMING", std::nullopt};
+  const ScopedEnvironmentVariable env_hot{"ORT_DSA_KV_HOT_CACHE_TOKENS", std::nullopt};
+  const ScopedEnvironmentVariable env_res{"ORT_QWEN38_KV_RESIDENT", std::nullopt};
+  const ScopedEnvironmentVariable env_layers{"ORT_QWEN38_KV_STREAM_LAYERS", std::nullopt};
+
+  const auto settings = ParseQwen38MoeOffloadSettings({{"session.moe.offload.mode", "required"},
+                                                       {"session.moe.offload.source_root", "/models/pkg"},
+                                                       {"session.moe.offload.device_expert_bytes", "10351538176"}});
+  // Without elastic VMM KV, full-VRAM KV at 128K deducts ~1.51 GiB from device_expert_bytes, whereas streamed KV
+  // (hot=16448, 12/12 INT8 layers) keeps only the fixed hot-block cache + index_key + 1-layer staging in VRAM
+  // (unclamped delta_kv_bytes = (hot + idx_and_stage) - ref_vram_bytes, with no artificial prefill-chunk credit).
+  const auto unstreamed_128k =
+      Qwen38MoeOffloadSessionEntries(settings, "/models/pkg", 132104, true, 1, /*elastic_kv=*/false, 0);
+  const auto streamed_128k =
+      Qwen38MoeOffloadSessionEntries(settings, "/models/pkg", 132104, true, 1, /*elastic_kv=*/false, 16448, 12, 1);
+  EXPECT_EQ(unstreamed_128k,
+            (std::vector<Config::NamedString>{{"session.moe.offload.device_expert_bytes", "8728342528"},
+                                              {"session.moe.offload.reserve_device_bytes", "8065646592"}}));
+  // hot = 12 * 16448 * (1024 + 86) = 219,087,360; idx_and_stage = 132104 * 3072 = 405,823,488;
+  // ref = 33032 * 16384 = 541,196,288 => delta = +83,714,560.
+  EXPECT_EQ(streamed_128k,
+            (std::vector<Config::NamedString>{{"session.moe.offload.device_expert_bytes", "10267823616"},
+                                              {"session.moe.offload.reserve_device_bytes", "6526165504"}}));
+
+  // Partial FP16 streaming (6/12 layers streamed, 6/12 layers full-VRAM FP16 at 128K):
+  // hot = 6 * 16448 * (2048 + 86) = 210,600,192; unstreamed = 6 * 132104 * 2048 = 1,623,293,952;
+  // idx_and_stage = 132104 * 4096 = 541,097,984; ref = 541,196,288 => delta = +1,833,795,840.
+  const auto partial_fp16_128k =
+      Qwen38MoeOffloadSessionEntries(settings, "/models/pkg", 132104, true, 1, /*elastic_kv=*/false, 16448, 6, 2);
+  EXPECT_EQ(partial_fp16_128k,
+            (std::vector<Config::NamedString>{{"session.moe.offload.device_expert_bytes", "8517742336"},
+                                              {"session.moe.offload.reserve_device_bytes", "8276246784"}}));
+
+  Config cfg;
+  cfg.model.qwen38_graph.fold.enabled = true;
+  cfg.model.qwen38_graph.mtp.enabled = true;
+  cfg.model.qwen38_graph.prefill.enabled = true;
+  // Elastic VMM, prefix caching, small/unresolved container memory (< 20 GiB) keep auto streaming off.
+  EXPECT_EQ(ResolveQwen38KvHotCacheTokens(cfg, settings, 132104, 1, /*elastic_kv=*/true,
+                                          /*prefix_cache_enabled=*/false, uint64_t{64} << 30),
+            0);
+  EXPECT_EQ(ResolveQwen38KvHotCacheTokens(cfg, settings, 132104, 1, /*elastic_kv=*/false,
+                                          /*prefix_cache_enabled=*/true, uint64_t{64} << 30),
+            0);
+  EXPECT_EQ(ResolveQwen38KvHotCacheTokens(cfg, settings, 132104, 1, /*elastic_kv=*/false,
+                                          /*prefix_cache_enabled=*/false, uint64_t{16} << 30),
+            0);
+  EXPECT_EQ(ResolveQwen38KvHotCacheTokens(cfg, settings, 132104, 1, /*elastic_kv=*/false,
+                                          /*prefix_cache_enabled=*/false, uint64_t{64} << 30),
+            32768);
+  // Explicit session config overrides elastic/prefix-cache auto-off while still rejecting invalid capacities/batches.
+  cfg.model.decoder.session_options.config_entries.emplace_back("ep.cuda.dsa_kv_hot_cache_tokens", "16448");
+  EXPECT_EQ(ResolveQwen38KvHotCacheTokens(cfg, settings, 132104, 1, /*elastic_kv=*/true,
+                                          /*prefix_cache_enabled=*/true, uint64_t{16} << 30),
+            16448);
+  EXPECT_EQ(ResolveQwen38KvHotCacheTokens(cfg, settings, 16448, 1, /*elastic_kv=*/true), 0);
+  EXPECT_EQ(ResolveQwen38KvHotCacheTokens(cfg, settings, 132104, 2, /*elastic_kv=*/true), 0);
+
+  // Cgroup-aware layer count selection and strict ORT_QWEN38_KV_STREAM_LAYERS validation.
+  EXPECT_EQ(ResolveQwen38StreamedQsaLayers(132104, 16448, /*kv_elem_bytes=*/1, uint64_t{64} << 30), 12);
+  EXPECT_EQ(ResolveQwen38StreamedQsaLayers(132104, 16448, /*kv_elem_bytes=*/2, uint64_t{30} << 30), 6);
+  EXPECT_EQ(ResolveQwen38StreamedQsaLayers(132104, 16448, /*kv_elem_bytes=*/1, uint64_t{30} << 30), 12);
+  {
+    const ScopedEnvironmentVariable valid_zero{"ORT_QWEN38_KV_STREAM_LAYERS", std::string{"0"}};
+    EXPECT_EQ(ResolveQwen38StreamedQsaLayers(132104, 16448, 1, uint64_t{64} << 30), 0);
+  }
+  {
+    const ScopedEnvironmentVariable valid_six{"ORT_QWEN38_KV_STREAM_LAYERS", std::string{"6"}};
+    EXPECT_EQ(ResolveQwen38StreamedQsaLayers(132104, 16448, 1, uint64_t{64} << 30), 6);
+  }
+  for (const char* bad : {"12x", "all", "-1", "13"}) {
+    const ScopedEnvironmentVariable invalid{"ORT_QWEN38_KV_STREAM_LAYERS", std::string{bad}};
+    EXPECT_THROW(ResolveQwen38StreamedQsaLayers(132104, 16448, 1, uint64_t{64} << 30), std::invalid_argument) << bad;
+  }
+
+  // Dynamic-batching execution capacity governs budgeting when no explicit context env overrides a symbolic fallback.
+  const std::vector<Qwen38CacheInput> sym_kv{{"past_key_values.3.key", {-1, 2, -1, 256}, 10}};
+  const Qwen38TargetBudget dyn_budget =
+      ResolveQwen38TargetBudget("model_64k.onnx", /*explicit_context_env=*/false, "", 262152, sym_kv,
+                                /*has_dynamic_batching_kv=*/true);
+  EXPECT_EQ(dyn_budget.kv_capacity, 262152);
+
+  // Dtype-aware ONNX cache input parsing (INT8, FP16, BF16, and missing elem_type) across file and memory inputs.
+  const auto dir = MakeScratchDir("onnx_cache_dtypes");
+  const std::string dtype_bytes = OnnxCacheModelBytes(
+      {{"past_key_values.0.key", {-1, 2, 65800, 256}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8},
+       {"past_key_values.1.key", {-1, 2, 65800, 256}, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16},
+       {"past_key_values.2.key", {-1, 2, 65800, 256}, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16},
+       {"past_key_values.3.key", {-1, 2, 65800, 256}, -1}},
+      size_t{64});
+  const auto dtype_file = WriteFile(dir / "dtype_model.onnx", dtype_bytes);
+  const auto from_file = ReadQwen38OnnxCacheInputs(dtype_file);
+  const auto from_mem = ReadQwen38OnnxCacheInputs(std::span<const std::byte>{
+      reinterpret_cast<const std::byte*>(dtype_bytes.data()), dtype_bytes.size()});
+  ASSERT_TRUE(from_file.has_value());
+  ASSERT_TRUE(from_mem.has_value());
+  for (const auto& parsed : {*from_file, *from_mem}) {
+    ASSERT_EQ(parsed.size(), 4u);
+    EXPECT_EQ(parsed[0].elem_type, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8);
+    EXPECT_EQ(parsed[1].elem_type, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16);
+    EXPECT_EQ(parsed[2].elem_type, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
+    EXPECT_EQ(parsed[3].elem_type, 0);
+  }
+}
+
+TEST(Qwen38ElasticKvPolicyTest, NonOffloadSessionsKeepFullKvAllocation) {
+  EXPECT_FALSE(ShouldUseQwen38ElasticKv(/*moe_offload_enabled=*/false, /*separate_prefill_sessions=*/false, 131080,
+                                        /*supports_elastic_kv=*/true));
+  EXPECT_FALSE(ShouldUseQwen38ElasticKv(/*moe_offload_enabled=*/true, /*separate_prefill_sessions=*/true, 131080,
+                                        /*supports_elastic_kv=*/true));
+  EXPECT_FALSE(ShouldUseQwen38ElasticKv(/*moe_offload_enabled=*/true, /*separate_prefill_sessions=*/false, 18432,
+                                        /*supports_elastic_kv=*/true));
+  EXPECT_FALSE(ShouldUseQwen38ElasticKv(/*moe_offload_enabled=*/true, /*separate_prefill_sessions=*/false, 131080,
+                                        /*supports_elastic_kv=*/false));
+  EXPECT_TRUE(ShouldUseQwen38ElasticKv(/*moe_offload_enabled=*/true, /*separate_prefill_sessions=*/false, 131080,
+                                       /*supports_elastic_kv=*/true));
+}
+
+TEST(Qwen38ActiveVerifyRowsTest, FeedbackUsesSelectedRowCountAndCommittedTokens) {
+  // With a cap of 8, selecting 4 rows and accepting all 3 drafts commits 4 tokens (TokenCount() == 4 == selected_rows),
+  // which triggers the +2 full-window growth allowance: 4 + margin(1) + 2 = 7.
+  EXPECT_EQ(NextQwen38ActiveVerifyRows(/*committed_tokens=*/4, /*selected_rows=*/4, /*margin=*/1, /*floor_rows=*/2,
+                                       /*verify_rows=*/8),
+            7);
+  // Accepting 2 of 3 drafts commits 3 tokens (< selected_rows 4): no +2 bonus, 3 + 1 = 4.
+  EXPECT_EQ(NextQwen38ActiveVerifyRows(/*committed_tokens=*/3, /*selected_rows=*/4, /*margin=*/1, /*floor_rows=*/2,
+                                       /*verify_rows=*/8),
+            4);
+  // Accepting 0 drafts commits 1 token: 1 + 1 = 2 (clamped to floor 2).
+  EXPECT_EQ(NextQwen38ActiveVerifyRows(/*committed_tokens=*/1, /*selected_rows=*/4, /*margin=*/1, /*floor_rows=*/2,
+                                       /*verify_rows=*/8),
+            2);
+  // Accepting all 7 drafts on an 8-row window clamps to verify_rows (8).
+  EXPECT_EQ(NextQwen38ActiveVerifyRows(/*committed_tokens=*/8, /*selected_rows=*/8, /*margin=*/1, /*floor_rows=*/2,
+                                       /*verify_rows=*/8),
+            8);
+}
+
 namespace {
 
 using OffloadEntries = std::vector<Config::NamedString>;
@@ -3455,6 +3695,342 @@ TEST(Qwen38MoeOffloadTest, AConstrainedOffloadPrefersTheMultiDraftGraphOnlyWhere
   // And only when the package ships it.
   package.has_multi_draft = false;
   EXPECT_EQ(select(constrained, package), "model.onnx");
+}
+
+TEST(Qwen38DualGpuSplitTest, ResolvesPipelineDevicesAndPlansDynamicVramPartition) {
+  Qwen38GpuDeviceSpec rtx5060ti{};
+  rtx5060ti.device_id = 0;
+  rtx5060ti.free_vram_bytes = 15ULL << 30;
+  rtx5060ti.total_vram_bytes = 16ULL << 30;
+  rtx5060ti.sm_count = 36;
+  rtx5060ti.clock_khz = 2572000;
+  rtx5060ti.compute_major = 12;
+  rtx5060ti.compute_minor = 0;
+  rtx5060ti.name = "NVIDIA GeForce RTX 5060 Ti";
+
+  Qwen38GpuDeviceSpec rtx3060{};
+  rtx3060.device_id = 1;
+  rtx3060.free_vram_bytes = 11ULL << 30;
+  rtx3060.total_vram_bytes = 12ULL << 30;
+  rtx3060.sm_count = 28;
+  rtx3060.clock_khz = 1777000;
+  rtx3060.compute_major = 8;
+  rtx3060.compute_minor = 6;
+  rtx3060.name = "NVIDIA GeForce RTX 3060";
+
+  const std::vector<Qwen38GpuDeviceSpec> gpus{rtx5060ti, rtx3060};
+
+  // "auto" places Stage 0 (lower layers) on the smaller/secondary GPU (id 1) and Stage 1 (upper + head + dflash) on
+  // the larger/faster GPU (id 0).
+  const auto auto_pair = ResolveQwen38PipelineDevices("auto", gpus);
+  ASSERT_TRUE(auto_pair.has_value());
+  EXPECT_EQ(auto_pair->first, 1);
+  EXPECT_EQ(auto_pair->second, 0);
+
+  // Explicit ordering is preserved.
+  const auto explicit_pair = ResolveQwen38PipelineDevices("1,0", gpus);
+  ASSERT_TRUE(explicit_pair.has_value());
+  EXPECT_EQ(explicit_pair->first, 1);
+  EXPECT_EQ(explicit_pair->second, 0);
+
+  const auto reversed_pair = ResolveQwen38PipelineDevices("0,1", gpus);
+  ASSERT_TRUE(reversed_pair.has_value());
+  EXPECT_EQ(reversed_pair->first, 0);
+  EXPECT_EQ(reversed_pair->second, 1);
+
+  EXPECT_FALSE(ResolveQwen38PipelineDevices("", gpus).has_value());
+  EXPECT_FALSE(ResolveQwen38PipelineDevices("off", gpus).has_value());
+  EXPECT_FALSE(ResolveQwen38PipelineDevices("none", gpus).has_value());
+  EXPECT_FALSE(ResolveQwen38PipelineDevices("single", gpus).has_value());
+  EXPECT_FALSE(ResolveQwen38PipelineDevices("auto", {rtx5060ti}).has_value());
+  EXPECT_THROW(ResolveQwen38PipelineDevices("0,0", gpus), std::invalid_argument);
+  EXPECT_THROW(ResolveQwen38PipelineDevices("-1,0", gpus), std::invalid_argument);
+  EXPECT_THROW(ResolveQwen38PipelineDevices("0,1,2", gpus), std::invalid_argument);
+  EXPECT_THROW(ResolveQwen38PipelineDevices("0,abc", gpus), std::invalid_argument);
+  EXPECT_THROW(ResolveQwen38PipelineDevices("1", gpus), std::invalid_argument);
+  EXPECT_THROW(ResolveQwen38PipelineDevices("autoo", gpus), std::invalid_argument);
+  EXPECT_THROW(ResolveQwen38PipelineDevices("0,2", gpus), std::runtime_error);
+
+  EXPECT_EQ(ParseQwen38SplitLayerOverride(""), 0);
+  EXPECT_EQ(ParseQwen38SplitLayerOverride("0"), 0);
+  EXPECT_EQ(ParseQwen38SplitLayerOverride(" AUTO "), 0);
+  EXPECT_EQ(ParseQwen38SplitLayerOverride("24"), 24);
+  EXPECT_THROW(ParseQwen38SplitLayerOverride("-2"), std::invalid_argument);
+  EXPECT_THROW(ParseQwen38SplitLayerOverride("12x"), std::invalid_argument);
+
+  // Dynamic VRAM split assigns fewer layers to the 12 GB Stage 0 GPU and more layers (plus head + dflash2) to the
+  // 16 GB Stage 1 GPU, while giving both GPUs positive expert cache budgets.
+  Qwen38ModelLayerFootprint fp;
+  fp.num_layers = 48;
+  fp.hidden_size = 2560;
+  fp.num_branches = 4;
+  fp.dense_weight_bytes.assign(48, 34ULL << 20);
+  fp.moe_expert_bytes.assign(48, 780ULL << 20);
+  fp.moe_base_bytes.assign(48, 2ULL << 20);
+  fp.moe_num_experts.assign(48, 256);
+  fp.kv_state_bytes.assign(48, 12ULL << 20);
+  fp.post_layer_dense_bytes = 640ULL << 20;
+
+  const auto plan = PlanQwen38DualGpuSplit(rtx3060, rtx5060ti, fp, /*has_dflash=*/true, /*prefill_chunk=*/4096);
+  EXPECT_EQ(plan.stage0_device_id, 1);
+  EXPECT_EQ(plan.stage1_device_id, 0);
+  EXPECT_GE(plan.split_layer, 14);
+  EXPECT_LE(plan.split_layer, 26);
+  EXPECT_GT(plan.stage0_device_expert_bytes, 4ULL << 30);
+  EXPECT_GT(plan.stage1_device_expert_bytes, 6ULL << 30);
+
+  // Also test STRP 8-byte popularity profile ranking (magic "STRP" = 0x50525453, version 1).
+  const auto dir = MakeScratchDir("dual_gpu_strp");
+  {
+    const uint32_t hdr[6] = {0x50525453u, 1u, 48u, 256u, 0u, 96u};
+    std::string strp_bytes(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+    for (uint32_t i = 0; i < 96; ++i) {
+      const uint16_t rec[4] = {static_cast<uint16_t>(i % 48), static_cast<uint16_t>(i / 48), 0u, 0x3F80u};
+      strp_bytes.append(reinterpret_cast<const char*>(rec), sizeof(rec));
+    }
+    WriteFile(dir / "expert-profile.bin", strp_bytes);
+  }
+  const auto strp_plan = PlanQwen38DualGpuSplit(rtx3060, rtx5060ti, fp, /*has_dflash=*/true, /*prefill_chunk=*/4096,
+                                                dir / "expert-profile.bin");
+  EXPECT_GE(strp_plan.split_layer, 14);
+  EXPECT_LE(strp_plan.split_layer, 28);
+  EXPECT_GT(strp_plan.estimated_held_mass, 0.0);
+  EXPECT_THROW(PlanQwen38DualGpuSplit(rtx3060, rtx5060ti, fp, true, 4096, {}, /*explicit_split_layer=*/48),
+               std::out_of_range);
+  RemoveScratchDir(dir);
+}
+
+TEST(Qwen38DualGpuSplitTest, SplitsSyntheticMultiLayerQwen38OnnxModelAndWritesManifest) {
+  auto make_typed_vi = [](const std::string& name, int32_t elem_type, const std::vector<int64_t>& dims) {
+    std::string shape_proto;
+    for (int64_t d : dims) {
+      std::string dim_proto = d >= 0 ? ProtoVarintField(1, static_cast<uint64_t>(d)) : ProtoBytes(2, "sym");
+      shape_proto += ProtoBytes(1, dim_proto);
+    }
+    const std::string tensor_type = ProtoVarintField(1, static_cast<uint64_t>(elem_type)) + ProtoBytes(2, shape_proto);
+    return ProtoBytes(1, name) + ProtoBytes(2, ProtoBytes(1, tensor_type));
+  };
+  auto make_node = [](const std::string& name, const std::string& op_type, const std::vector<std::string>& ins,
+                      const std::vector<std::string>& outs, const std::string& domain = "") {
+    std::string n;
+    for (const auto& s : ins) n += ProtoBytes(1, s);
+    for (const auto& s : outs) n += ProtoBytes(2, s);
+    n += ProtoBytes(3, name) + ProtoBytes(4, op_type);
+    if (!domain.empty()) n += ProtoBytes(7, domain);
+    return n;
+  };
+  auto make_ext_init = [](const std::string& name, int32_t elem_type, const std::vector<int64_t>& dims,
+                          uint64_t ext_len) {
+    std::string t;
+    for (int64_t d : dims) t += ProtoVarintField(1, static_cast<uint64_t>(d));
+    t += ProtoVarintField(2, static_cast<uint64_t>(elem_type));
+    t += ProtoBytes(8, name);
+    t += ProtoBytes(13, ProtoBytes(1, "location") + ProtoBytes(2, "model.onnx.data"));
+    t += ProtoBytes(13, ProtoBytes(1, "length") + ProtoBytes(2, std::to_string(ext_len)));
+    t += ProtoVarintField(14, 1);
+    return t;
+  };
+
+  // Build a 4-layer unified Qwen3.8 graph with capture.seqlens_k, past_position_ids -> present_position_ids,
+  // ple_embeddings.1, HyperConnectionLowRankMix, QMoE, dflash_aux taps at layers 1 and 3, KV/GDN caches, and lm_head.
+  std::string graph;
+  graph += ProtoBytes(2, "synthetic_qwen38");
+  graph += ProtoBytes(1, make_node("seqlens_add", "Add", {"committed_length", "sequence_length_minus_one"},
+                                   {"capture.seqlens_k"}));
+  graph += ProtoBytes(1, make_node("pos_id_copy", "Identity", {"past_position_ids"}, {"present_position_ids"}));
+
+  std::string cur_stream = "inputs_embeds";
+  for (int l = 0; l < 4; ++l) {
+    const std::string ls = std::to_string(l);
+    const std::string w_dense = "model.layers." + ls + ".attn.q_proj.weight";
+    const std::string w_fc1 = "model.layers." + ls + ".mlp.experts.fc1.weight";
+    const std::string w_fc2 = "model.layers." + ls + ".mlp.experts.fc2.weight";
+    graph += ProtoBytes(5, make_ext_init(w_dense, 16, {2560, 2560}, 16ULL << 20));
+    graph += ProtoBytes(5, make_ext_init(w_fc1, 2, {256, 4096}, 256ULL << 20));
+    graph += ProtoBytes(5, make_ext_init(w_fc2, 2, {256, 4096}, 256ULL << 20));
+
+    const std::string hc_out0 = "layers." + ls + ".hc_main";
+    const std::string hc_out1 = "layers." + ls + ".hc_gates";
+    const std::string hc_out2 = "layers." + ls + ".hc_post";
+    std::vector<std::string> hc_ins = {cur_stream, w_dense, "capture.seqlens_k"};
+    if (l == 0) hc_ins.push_back("ple_embeddings.1");
+    graph += ProtoBytes(1, make_node("model.layers." + ls + "/hc", "HyperConnectionLowRankMix", hc_ins,
+                                     {hc_out0, hc_out1, hc_out2}, "com.microsoft"));
+
+    const std::string moe_out = "layers." + ls + ".moe_out";
+    graph += ProtoBytes(1, make_node("model.layers." + ls + "/moe", "QMoE",
+                                     {hc_out0, hc_out1, w_fc1, "", w_fc2}, {moe_out}, "com.microsoft"));
+    graph += ProtoBytes(1, make_node("model.layers." + ls + "/kv", "Identity",
+                                     {"past_key_values." + ls + ".key"}, {"present." + ls + ".key"}));
+    graph += ProtoBytes(1, make_node("model.layers." + ls + "/su", "Identity",
+                                     {"past_key_values." + ls + ".conv_state"},
+                                     {"state_update." + ls + ".conv_value"}));
+    cur_stream = hc_out2;
+  }
+
+  graph += ProtoBytes(1, make_node("dflash_aux/layer_1/ReduceMean", "ReduceMean", {"layers.1.hc_post"},
+                                   {"dflash_aux.1"}));
+  graph += ProtoBytes(1, make_node("dflash_aux/layer_3/ReduceMean", "ReduceMean", {"layers.3.hc_post"},
+                                   {"dflash_aux.3"}));
+  graph += ProtoBytes(5, make_ext_init("lm_head.weight", 16, {248320, 2560}, 512ULL << 20));
+  graph += ProtoBytes(1, make_node("dflash_concat", "Concat", {"dflash_aux.1", "dflash_aux.3"}, {"aux_hidden_states"}));
+  graph += ProtoBytes(1, make_node("lm_head_node", "MatMul", {cur_stream, "lm_head.weight"}, {"logits"}));
+  graph += ProtoBytes(1, make_node("fold_commit", "SpeculativePrefixCommit",
+                                   {"logits", "fold.ctl", "fold.ctx_commit", "fold.ctx_a", "fold.ptrs"},
+                                   {"next_tokens", "fold.ctl_out", "fold.ctx_commit_out"}, "com.microsoft"));
+
+  // Inputs and outputs
+  graph += ProtoBytes(11, make_typed_vi("inputs_embeds", 16, {-1, -1, 2560}));
+  graph += ProtoBytes(11, make_typed_vi("ple_embeddings.1", 16, {-1, -1, 512}));
+  graph += ProtoBytes(11, make_typed_vi("committed_length", 6, {1}));
+  graph += ProtoBytes(11, make_typed_vi("sequence_length_minus_one", 6, {1}));
+  graph += ProtoBytes(11, make_typed_vi("past_position_ids", 7, {-1, 33032}));
+  graph += ProtoBytes(11, make_typed_vi("fold.ctl", 7, {16}));
+  graph += ProtoBytes(11, make_typed_vi("fold.ctx_commit", 7, {2}));
+  graph += ProtoBytes(11, make_typed_vi("fold.ctx_a", 7, {16}));
+  graph += ProtoBytes(11, make_typed_vi("fold.ptrs", 7, {2}));
+  for (int l = 0; l < 4; ++l) {
+    const std::string ls = std::to_string(l);
+    graph += ProtoBytes(11, make_typed_vi("past_key_values." + ls + ".key", 16, {-1, 2, 33032, 256}));
+    graph += ProtoBytes(11, make_typed_vi("past_key_values." + ls + ".conv_state", 16, {-1, 6144, 4}));
+    graph += ProtoBytes(12, make_typed_vi("present." + ls + ".key", 16, {-1, 2, 33032, 256}));
+    graph += ProtoBytes(12, make_typed_vi("state_update." + ls + ".conv_value", 16, {-1, 7, 6144}));
+  }
+  graph += ProtoBytes(12, make_typed_vi("present_position_ids", 7, {-1, 33032}));
+  graph += ProtoBytes(12, make_typed_vi("aux_hidden_states", 16, {-1, -1, 5120}));
+  graph += ProtoBytes(12, make_typed_vi("logits", 16, {-1, -1, 248320}));
+  graph += ProtoBytes(12, make_typed_vi("next_tokens", 7, {-1, -1}));
+  graph += ProtoBytes(12, make_typed_vi("fold.ctl_out", 7, {16}));
+  graph += ProtoBytes(12, make_typed_vi("fold.ctx_commit_out", 7, {2}));
+
+  // Declare explicit value_info on dflash_aux.1 to verify ValueInfoProto-guided bridge sizing.
+  graph += ProtoBytes(13, make_typed_vi("dflash_aux.1", 16, {-1, -1, 2560}));
+
+  const std::string opset = ProtoBytes(1, "") + ProtoVarintField(2, 21);
+  const std::string ms_opset = ProtoBytes(1, "com.microsoft") + ProtoVarintField(2, 1);
+  const std::string model_str =
+      ProtoVarintField(1, 9) + ProtoBytes(8, opset) + ProtoBytes(8, ms_opset) + ProtoBytes(7, graph);
+  const std::span<const std::byte> model_span{reinterpret_cast<const std::byte*>(model_str.data()), model_str.size()};
+
+  const auto fp = InspectQwen38OnnxLayerFootprint(model_span, 33032, 1, 2);
+  ASSERT_EQ(fp.num_layers, 4);
+  for (int l = 0; l < 4; ++l) {
+    EXPECT_EQ(fp.dense_weight_bytes[l], 16ULL << 20);
+    EXPECT_EQ(fp.moe_expert_bytes[l], 512ULL << 20);
+    EXPECT_EQ(fp.moe_num_experts[l], 256);
+    EXPECT_GT(fp.kv_state_bytes[l], 32ULL << 20);
+  }
+  EXPECT_EQ(fp.post_layer_dense_bytes, 512ULL << 20);
+
+  const auto split = SplitQwen38OnnxModel(model_span, /*split_layer=*/2, 2560, 4);
+  EXPECT_EQ(split.num_layers, 4);
+  EXPECT_EQ(split.split_layer, 2);
+  EXPECT_EQ(split.bridge_tensors.size(), 2u);  // dflash_aux.1 (2560) and layers.1.hc_post (10240)
+  EXPECT_EQ(split.bridge_tensors[0].name, "dflash_aux.1");
+  EXPECT_EQ(split.bridge_tensors[0].last_dim, 2560);
+  EXPECT_EQ(split.bridge_tensors[1].name, "layers.1.hc_post");
+  EXPECT_EQ(split.bridge_tensors[1].last_dim, 10240);
+
+  // Stage 0 owns layers 0..1 initializers and PLE/embed inputs; Stage 1 owns layers 2..3 + lm_head + fold + past_position_ids.
+  EXPECT_EQ(split.stage0_initializers.count("model.layers.0.mlp.experts.fc1.weight"), 1u);
+  EXPECT_EQ(split.stage0_initializers.count("model.layers.2.mlp.experts.fc1.weight"), 0u);
+  EXPECT_EQ(split.stage1_initializers.count("model.layers.2.mlp.experts.fc1.weight"), 1u);
+  EXPECT_EQ(split.stage1_initializers.count("lm_head.weight"), 1u);
+
+  const auto dir = MakeScratchDir("split_manifest_out");
+  Qwen38DualGpuSplitPlan dummy_plan{};
+  dummy_plan.stage0_device_id = 1;
+  dummy_plan.stage1_device_id = 0;
+  dummy_plan.split_layer = 2;
+  dummy_plan.num_layers = 4;
+  dummy_plan.stage0_device_expert_bytes = 512ULL << 20;
+  dummy_plan.stage1_device_expert_bytes = 768ULL << 20;
+  WriteQwen38SplitModelsToDirectory(split, dummy_plan, dir, "model.onnx");
+  EXPECT_TRUE(std::filesystem::is_regular_file(dir / "model_stage0.onnx"));
+  EXPECT_TRUE(std::filesystem::is_regular_file(dir / "model_stage1.onnx"));
+  EXPECT_TRUE(std::filesystem::is_regular_file(dir / "split_manifest.json"));
+
+  const auto s0_outs = ReadQwen38OnnxOutputNames(dir / "model_stage0.onnx");
+  const auto s1_outs = ReadQwen38OnnxOutputNames(dir / "model_stage1.onnx");
+  ASSERT_TRUE(s0_outs.has_value());
+  ASSERT_TRUE(s1_outs.has_value());
+  EXPECT_NE(std::find(s0_outs->begin(), s0_outs->end(), "layers.1.hc_post"), s0_outs->end());
+  EXPECT_NE(std::find(s0_outs->begin(), s0_outs->end(), "dflash_aux.1"), s0_outs->end());
+  EXPECT_EQ(std::find(s0_outs->begin(), s0_outs->end(), "logits"), s0_outs->end());
+  EXPECT_NE(std::find(s1_outs->begin(), s1_outs->end(), "logits"), s1_outs->end());
+  EXPECT_NE(std::find(s1_outs->begin(), s1_outs->end(), "present_position_ids"), s1_outs->end());
+
+  // Malformed / out-of-range inputs are rejected cleanly.
+  EXPECT_THROW(SplitQwen38OnnxModel(model_span, 0, 2560, 4), std::invalid_argument);
+  EXPECT_THROW(SplitQwen38OnnxModel(model_span, 4, 2560, 4), std::out_of_range);
+  const std::string bad_varint = ProtoVarint((7u << 3) | 2) + std::string(10, '\x82');
+  EXPECT_THROW(InspectQwen38OnnxLayerFootprint(
+                   {reinterpret_cast<const std::byte*>(bad_varint.data()), bad_varint.size()}, 33032),
+               std::runtime_error);
+  RemoveScratchDir(dir);
+}
+
+TEST(Qwen38DualGpuSplitTest, ArchitectureAsymmetryBalancesDenseWorkTowardFasterBlackwellGpu) {
+  Qwen38ModelLayerFootprint fp;
+  fp.num_layers = 48;
+  fp.hidden_size = 2560;
+  fp.num_branches = 4;
+  fp.dense_weight_bytes.assign(48, 30ULL << 20);
+  fp.moe_expert_bytes.assign(48, 768ULL << 20);
+  fp.moe_base_bytes.assign(48, 2ULL << 20);
+  fp.moe_num_experts.assign(48, 256);
+  fp.kv_state_bytes.assign(48, 8ULL << 20);
+  fp.post_layer_dense_bytes = 512ULL << 20;
+
+  Qwen38GpuDeviceSpec stage0_sm120{1, 12ULL << 30, 16ULL << 30, 36, 2572000, 12, 0, "RTX 5060 Ti #1"};
+  Qwen38GpuDeviceSpec stage1_sm120{0, 14ULL << 30, 16ULL << 30, 36, 2572000, 12, 0, "RTX 5060 Ti #0"};
+  Qwen38GpuDeviceSpec stage0_sm86{1, 12ULL << 30, 12ULL << 30, 28, 1777000, 8, 6, "RTX 3060"};
+
+  const auto sym_plan = PlanQwen38DualGpuSplit(stage0_sm120, stage1_sm120, fp, /*has_dflash=*/true, 4096);
+  const auto asym_plan = PlanQwen38DualGpuSplit(stage0_sm86, stage1_sm120, fp, /*has_dflash=*/true, 4096);
+  EXPECT_LE(asym_plan.split_layer, sym_plan.split_layer);
+  EXPECT_GE(asym_plan.split_layer, 14);
+}
+
+TEST(Qwen38ParallelDevicesTest, ResolvesAutoAndExplicitParallelGpuListsUpToEightGpus) {
+  std::vector<Qwen38GpuDeviceSpec> gpus{
+      {0, 14ULL << 30, 16ULL << 30, 36, 2572000, 12, 0, "RTX 5060 Ti"},
+      {1, 10ULL << 30, 12ULL << 30, 28, 1777000, 8, 6, "RTX 3060"},
+  };
+  const auto auto_two = ResolveQwen38ParallelDevices("auto", gpus);
+  ASSERT_EQ(auto_two.size(), 2u);
+  EXPECT_EQ(auto_two[0], 0);  // primary = faster/larger RTX 5060 Ti
+  EXPECT_EQ(auto_two[1], 1);  // peer = secondary RTX 3060
+
+  const auto exp_two = ResolveQwen38ParallelDevices("0,1", gpus);
+  EXPECT_EQ(exp_two, (std::vector<int>{0, 1}));
+
+  // Scale to 8 GPUs (and cap "auto" at 8 when >8 GPUs are visible).
+  std::vector<Qwen38GpuDeviceSpec> nine_gpus;
+  for (int d = 0; d < 9; ++d) {
+    nine_gpus.push_back({d, (16ULL + static_cast<uint64_t>(d)) << 30,
+                         (16ULL + static_cast<uint64_t>(d)) << 30, 48, 2200000, 12, 0, "GPU"});
+  }
+  const auto auto_eight = ResolveQwen38ParallelDevices("auto", nine_gpus);
+  ASSERT_EQ(auto_eight.size(), 8u);
+  EXPECT_EQ(auto_eight[0], 8);  // largest VRAM GPU chosen as primary
+  EXPECT_EQ(auto_eight[7], 1);
+
+  const auto exp_eight = ResolveQwen38ParallelDevices("0,1,2,3,4,5,6,7", nine_gpus);
+  EXPECT_EQ(exp_eight, (std::vector<int>{0, 1, 2, 3, 4, 5, 6, 7}));
+  EXPECT_THROW(ResolveQwen38ParallelDevices("0,1,2,3,4,5,6,7,8", nine_gpus), std::invalid_argument);
+
+  EXPECT_TRUE(ResolveQwen38ParallelDevices("", gpus).empty());
+  EXPECT_TRUE(ResolveQwen38ParallelDevices("off", gpus).empty());
+  EXPECT_THROW(ResolveQwen38ParallelDevices("0", gpus), std::invalid_argument);
+  EXPECT_THROW(ResolveQwen38ParallelDevices("0,0", gpus), std::invalid_argument);
+  EXPECT_THROW(ResolveQwen38ParallelDevices("0,1,0", nine_gpus), std::invalid_argument);
+  EXPECT_THROW(ResolveQwen38ParallelDevices("bad", gpus), std::invalid_argument);
+  EXPECT_THROW(ResolveQwen38ParallelDevices("0,5", gpus), std::runtime_error);
+
+  Config cfg;
+  OverlayConfig(cfg, R"({"model":{"qwen38_graph":{"parallel_devices":"0,1,2,3"}}})");
+  EXPECT_EQ(cfg.model.qwen38_graph.parallel_devices, "0,1,2,3");
 }
 
 TEST(Qwen38QsaConstantsTest, RequiresBothCosAndSinForTargetAndHead) {

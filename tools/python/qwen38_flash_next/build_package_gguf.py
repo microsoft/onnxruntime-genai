@@ -13,7 +13,10 @@ model-data packages (`model.type = "qwen38_flash_graph"`):
   - Token embedding (`token_embd.weight` in model.onnx, dflash2.onnx, embedding.onnx):
       `com.microsoft::GatherPacked` pointing directly to the `.gguf` shard byte offset
   - N-gram PLE table (`per_layer_token_embd.weight` in engram GGUF):
-      `ple_table.txt` (`format iq4_nl` or `format q8_0`) pointing directly to the engram `.gguf`
+      `ple_table.txt` (`format iq4_nl` or `format q8_0`) pointing directly to the engram `.gguf`. The two PLE
+      projections of layer 1 read the PLE input through a view ordered after layer 0, and the model metadata names
+      the input, so the engine gathers a decode step's staged PLE rows while the target runs layer 0
+      (`order_staged_ple_after_layer_zero`).
   - Small weights (HyperConnectionLowRankMix, RouterGateUpProj, shared expert down_proj,
     CausalConvWithState, GatedDeltaNet A_log/dt_bias, RMSNorms):
       Converted from the GGUF tensors (or lossless HF BF16) to `gguf_small_weights.data` &
@@ -37,6 +40,7 @@ plane compiled into `onnxruntime-genai-cuda`.
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import re
 import shutil
@@ -67,14 +71,18 @@ from build_package import (  # noqa: E402
     link_file,
     make_ext_init,
 )
+from gdn_mixer import apply_gdn_mixer_to_package  # noqa: E402
 from package_config import migrate_qwen38_graph_config  # noqa: E402
 from package_io import (  # noqa: E402
     GGML_TYPE_INFO,
+    GGUF_DRAFTER_SESSION_OPTIONS,
+    GGUF_EXPERT_PROFILE_NAME,
     GGUF_MIN_NUM_BLOCKS_32K,
     GGUF_MIN_NUM_BLOCKS_64K,
     GGUF_MIN_NUM_BLOCKS_128K,
     GGUF_MIN_NUM_BLOCKS_256K,
     GGUF_NUM_BLOCKS_64K,
+    GGUF_VERIFY_ACTIVE_ROWS_MARGIN,
     CheckpointTensorLoader,
     compute_gguf_model_weight_stats,
     default_gguf_runtime_profiles,
@@ -221,8 +229,13 @@ def configure_gguf_genai_config(
     total_weight_bytes: int,
     include_runtime_profiles: bool = True,
     kv_cache_dtype: str = "int8",
+    popularity_file: str | None = GGUF_EXPERT_PROFILE_NAME,
 ) -> dict:
-    """Update `genai_config.json` in place using the canonical RC5 schema and GGUF `runtime_profiles`."""
+    """Update `genai_config.json` in place using the canonical RC5 schema and GGUF `runtime_profiles`.
+
+    `popularity_file` is the package's expert popularity profile that the MoE offload profiles name, or None when the
+    package has none.
+    """
     model_sec = config.setdefault("model", {})
     model_sec.pop("embedding", None)
     for token_key, token_val in PROTOCOL_BOUNDARY_TOKEN_IDS.items():
@@ -236,12 +249,21 @@ def configure_gguf_genai_config(
         if isinstance(po, dict) and isinstance(po.get("cuda"), dict):
             po["cuda"].pop("min_num_runs_before_cuda_graph_capture", None)
 
+    dflash2 = model_sec.get("dflash2")
+    if isinstance(dflash2, dict):
+        draft_so = dflash2.get("session_options")
+        if not isinstance(draft_so, dict):
+            # A drafter without session options of its own runs with the decoder's; keep them.
+            draft_so = dflash2["session_options"] = copy.deepcopy(dec_so)
+        draft_so.update(GGUF_DRAFTER_SESSION_OPTIONS)
+
     prefill_chunk_long = int(RC5_PREFILL_CONFIG["chunk"])
     qwen = model_sec.get("qwen38_graph")
     if isinstance(qwen, dict):
         migrate_qwen38_graph_config(qwen)
         # Generated packages exclude standalone binaries; empty string selects the plane built into onnxruntime-genai-cuda.
         qwen["plane_library"] = ""
+        qwen["verify_active_rows_margin"] = GGUF_VERIFY_ACTIVE_ROWS_MARGIN
         prefill = qwen.setdefault("prefill", {})
         if prefill.get("enabled", True):
             prefill["chunk"] = RC5_PREFILL_CONFIG["chunk"]
@@ -259,6 +281,7 @@ def configure_gguf_genai_config(
             kv_cache_dtype=kv_cache_dtype,
             prefill_chunk_32k=4096,
             prefill_chunk_long=prefill_chunk_long,
+            popularity_file=popularity_file,
         )
     else:
         config.pop("runtime_profiles", None)
@@ -329,6 +352,72 @@ def _format_pool_entry(pool_id: int, tensor: TensorProto) -> str:
     dims = [int(d) for d in tensor.dims]
     dims_str = " ".join(str(d) for d in dims)
     return f"pool {pool_id} {int(tensor.data_type)} {off} {ln} {len(dims)} {dims_str} {loc}"
+
+
+# Metadata naming the PLE input that the engine may gather on the host while the target graph runs (see
+# Qwen38GraphEngine and order_staged_ple_after_layer_zero).
+STAGED_PLE_INPUT_METADATA = "com.microsoft.genai.ple_matmul_packed_input"
+
+
+def order_staged_ple_after_layer_zero(model: onnx.ModelProto) -> str:
+    """Lets the engine gather a decode step's staged PLE rows on the host while the target runs layer 0.
+
+    The PLE readers (layer 1's key and value MatMulPacked projections) read the input through a zero-copy Reshape to
+    the shape of layer 0's MoEPacked output, so ORT schedules them after layer 0, and the model metadata names the
+    input. With it, the engine hands the target a mapped host buffer and a ready flag that the readers wait for, and
+    fills the buffer on a host thread. Returns the PLE input name.
+    """
+    graph = model.graph
+    if any(node.name.startswith("staged_ple/") for node in graph.node):
+        raise ValueError("the staged PLE view already exists")
+    ple = [value for value in graph.input if value.name.startswith("ple_embeddings.")]
+    if len(ple) != 1:
+        raise ValueError(f"expected one PLE input, found {[value.name for value in ple]}")
+    name = ple[0].name
+    readers = [node for node in graph.node if name in node.input]
+    if len(readers) != 2 or any(
+        node.domain != "com.microsoft" or node.op_type != "MatMulPacked" or list(node.input).count(name) != 1
+        or node.input[0] != name
+        for node in readers
+    ):
+        raise ValueError(f"{name} must be read only as activation A of the two layer-1 PLE MatMulPacked projections")
+    layer0 = [
+        index for index, node in enumerate(graph.node)
+        if node.domain == "com.microsoft" and node.op_type == "MoEPacked" and node.name.startswith("model/layers.0/")
+    ]
+    if len(layer0) != 1:
+        raise ValueError("expected exactly one layer-0 MoEPacked node")
+    reader_ids = {id(node) for node in readers}
+    if any(id(node) in reader_ids for node in graph.node[: layer0[0] + 1]):
+        raise ValueError(f"the readers of {name} must follow the layer-0 MoEPacked node")
+    # The view has the shape of layer 0's MoE output, [batch, sequence_length, hidden] (MoEPacked reads hidden from
+    # its down weights, [experts, hidden, row bytes]), so the PLE rows must be as wide.
+    moe = graph.node[layer0[0]]
+    down = next((init for init in graph.initializer if len(moe.input) > 4 and init.name == moe.input[4]), None)
+    ple_dims = ple[0].type.tensor_type.shape.dim
+    if (down is not None and len(down.dims) == 3 and ple_dims and ple_dims[-1].HasField("dim_value")
+            and ple_dims[-1].dim_value != down.dims[1]):
+        raise ValueError(f"{name} is {ple_dims[-1].dim_value} wide, layer 0's MoE output {down.dims[1]}")
+    # The CUDA Reshape kernel aliases its input, so the view reads no PLE bytes before the readers wait for them.
+    moe_out = moe.output[0]
+    shape, view = "staged_ple/layer0_shape", "staged_ple/ordered_view"
+    ordered = [
+        helper.make_node("Shape", [moe_out], [shape], name="staged_ple/Shape"),
+        helper.make_node("Reshape", [name, shape], [view], name="staged_ple/Reshape"),
+    ]
+    nodes = []
+    for node in graph.node:
+        if id(node) in reader_ids:
+            node.input[0] = view
+        nodes.append(node)
+        if moe_out in node.output:
+            nodes.extend(ordered)
+    del graph.node[:]
+    graph.node.extend(nodes)
+    props = {p.key: p.value for p in model.metadata_props}
+    props[STAGED_PLE_INPUT_METADATA] = name
+    helper.set_model_props(model, props)
+    return name
 
 
 def build_gguf_package(
@@ -1034,6 +1123,11 @@ def build_gguf_package(
     del base_model.graph.initializer[:]
     base_model.graph.initializer.extend(final_inits)
     ensure_unified_dynamic_cache_model(base_model, 262152, 8259)
+    try:
+        order_staged_ple_after_layer_zero(base_model)
+    except ValueError as exc:
+        # The checks run before any change, so the graph is untouched and the engine stages PLE before the target.
+        print(f"[{variant_name}] PLE is staged before the target: {exc}")
 
     onnx.save(base_model, str(out_dir / "model.onnx"))
 
@@ -1213,6 +1307,7 @@ def build_gguf_package(
         total_weight_bytes=total_weight_bytes,
         include_runtime_profiles=True,
         kv_cache_dtype=base_kv_dtype,
+        popularity_file=GGUF_EXPERT_PROFILE_NAME if (out_dir / GGUF_EXPERT_PROFILE_NAME).is_file() else None,
     )
     (out_dir / "genai_config.json").write_text(json.dumps(config, indent=2) + "\n")
 
@@ -1249,6 +1344,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--variants", default="UD-IQ1_S,UD-IQ2_XS,UD-IQ3_XXS")
     ap.add_argument("--engram-gguf", type=Path, default=None, help="Explicit path to engram .gguf_file")
     ap.add_argument("--pkg-suffix", default="", help="Optional suffix for output package directory name")
+    ap.add_argument(
+        "--gdn-mixer",
+        action="store_true",
+        help="Fuse each Gated DeltaNet mixer (convolution, recurrence and gated norm) into "
+        "com.microsoft.GatedDeltaNetMixer. The package then needs an ONNX Runtime CUDA EP with that op.",
+    )
     add_precision_cli_args(ap)
     return ap
 
@@ -1326,6 +1427,11 @@ def main(argv: list[str] | None = None) -> int:
             )
         if pcfg.is_non_default():
             apply_precision_config_to_package(out_dir, pcfg, hf_dir=hf_dir)
+        if args.gdn_mixer:
+            fused = apply_gdn_mixer_to_package(out_dir)
+            if fused == 0:
+                raise RuntimeError(f"--gdn-mixer found no Gated DeltaNet mixer to fuse in {out_dir / 'model.onnx'}")
+            print(f"Fused {fused} Gated DeltaNet mixers into GatedDeltaNetMixer in {out_dir / 'model.onnx'}")
     return 0
 
 

@@ -68,6 +68,28 @@ class ScriptedQwen38Device final : public Qwen38DecodeDevice {
   }
 
   bool dense_prefill{};
+  bool sampling_supported{};
+  std::vector<float> sampled_logits;
+  std::vector<int32_t> sampled_draft_tokens;
+  std::vector<std::vector<int32_t>> sampled_draft_dist_indices;
+  std::vector<std::vector<float>> sampled_draft_dist_probs;
+  std::map<size_t, TokenSampler> samplers;
+  std::map<size_t, SampledDraftCallbacks> sampled_draft_callbacks;
+  bool SupportsSampling() const override { return sampling_supported; }
+  void SetTokenSampler(size_t slot, TokenSampler sampler) override {
+    if (sampler && !sampling_supported) throw std::logic_error("Scripted sampling is not enabled");
+    samplers[slot] = std::move(sampler);
+  }
+  void SetSampledDraftCallbacks(size_t slot, SampledDraftCallbacks callbacks) override {
+    sampled_draft_callbacks[slot] = std::move(callbacks);
+  }
+  int32_t SelectPendingToken(size_t slot) override {
+    if (samplers[slot]) {
+      slot_pending_[slot] = samplers[slot](sampled_logits);
+      if (slot == 0) pending_ = slot_pending_[0];
+    }
+    return max_batch_size_ == 1 ? pending_ : slot_pending_[slot];
+  }
   size_t preferred_chunk{};
   int draft_forward_override{-1};
   bool prefix_caching{};
@@ -112,11 +134,18 @@ class ScriptedQwen38Device final : public Qwen38DecodeDevice {
   }
 
   // ---- observation ----
+  struct PrefillPleHint {
+    std::vector<int32_t> tokens;
+    int32_t ctx0{};
+    int32_t ctx1{};
+    size_t before_prefill_index{};
+  };
   std::vector<std::string> calls;      // "reset", "expect:<n>", "prefill:<n>", "begin:<run_cycle>", "wait", "advance:<more>", "drain"
   std::vector<int32_t> ingested;       // tokens received since the last reset, in order
   std::vector<size_t> prefill_totals;  // for every PrefillChunk, the prompt length the device was told to expect (0 = none)
   // for every PrefillChunkSlot, the slot and the prompt length the device was told to expect for it (0 = none)
   std::vector<std::pair<size_t, size_t>> slot_prefill_totals;
+  std::vector<PrefillPleHint> ple_hints;
   size_t cycles_enqueued{};
   size_t handoffs{};                           // dense prefill: hand-offs performed (one per BeginDecode with a cycle)
   size_t handoff_length{};                     // prompt length at the last hand-off
@@ -261,6 +290,15 @@ class ScriptedQwen38Device final : public Qwen38DecodeDevice {
     if (on_expect_prefill_slot) on_expect_prefill_slot(slot_idx, total_tokens);
   }
 
+  void HintNextPrefillPle(std::span<const int32_t> next_tokens, int32_t ctx0, int32_t ctx1) override {
+    ple_hints.push_back(PrefillPleHint{
+        std::vector<int32_t>(next_tokens.begin(), next_tokens.end()),
+        ctx0,
+        ctx1,
+        prefill_totals.size() + slot_prefill_totals.size(),
+    });
+  }
+
   void PrefillChunk(std::span<const int32_t> tokens) override {
     calls.push_back("prefill:" + std::to_string(tokens.size()));
     if (decoding_) throw std::logic_error("prefill after decoding started");
@@ -363,7 +401,7 @@ class ScriptedQwen38Device final : public Qwen38DecodeDevice {
       const size_t s = active_slots[i];
       const auto own = slot_accepted_counts_.find(s);
       records[i] = ScriptedRecord(slot_ledgers_.at(s).Length(), slot_cycles_.at(s),
-                                  own != slot_accepted_counts_.end() ? own->second : accepted_counts_);
+                                  own != slot_accepted_counts_.end() ? own->second : accepted_counts_, s);
       records[i].draft_forward_shared = single_drafter_forward && slot_draft_shared_[s];
       size_t first = s;
       while (first > 0 && std::find(active_slots.begin(), active_slots.end(), first - 1) != active_slots.end()) --first;
@@ -455,8 +493,55 @@ class ScriptedQwen38Device final : public Qwen38DecodeDevice {
   // The record of the cycle that verifies at `length` committed tokens, the 1-based `cycle` of its decode: it accepts
   // the next entry of `accepted_counts` (cycled) of the drafts, or the legacy single draft named by `accept_pattern`
   // when there are none. The slots of a batched cycle build theirs from their own length and cycle count.
-  Qwen38CycleRecord ScriptedRecord(size_t length, size_t cycle, const std::vector<int>& accepted_counts) const {
+  Qwen38CycleRecord ScriptedRecord(size_t length, size_t cycle, const std::vector<int>& accepted_counts,
+                                   size_t slot = 0) const {
     Qwen38CycleRecord record;
+    const auto sampler = samplers.find(slot);
+    if (sampler != samplers.end() && sampler->second) {
+      const auto cb = sampled_draft_callbacks.find(slot);
+      if (!sampled_draft_tokens.empty() && cb != sampled_draft_callbacks.end() && cb->second) {
+        const size_t k = std::min<size_t>(sampled_draft_tokens.size(), 7);
+        std::array<int64_t, 8> preds{};
+        int accepted = 0;
+        bool ended_early = false;
+        for (size_t j = 0; j < k; ++j) {
+          std::span<const int32_t> qi;
+          std::span<const float> qp;
+          if (j < sampled_draft_dist_indices.size() && j < sampled_draft_dist_probs.size()) {
+            qi = sampled_draft_dist_indices[j];
+            qp = sampled_draft_dist_probs[j];
+          }
+          const auto v = cb->second.verify_draft(sampled_logits, sampled_draft_tokens[j], qi, qp);
+          preds[j] = v.token;
+          if (!v.accepted || v.is_stop) {
+            ended_early = true;
+            break;
+          }
+          ++accepted;
+        }
+        if (!ended_early) preds[k] = sampler->second(sampled_logits);
+        const size_t step = static_cast<size_t>(accepted + 1);
+        record.pred0 = preds[0];
+        record.pred1 = preds[1];
+        record.pred2 = preds[2];
+        record.pred3 = preds[3];
+        record.pred4 = preds[4];
+        record.pred5 = preds[5];
+        record.pred6 = preds[6];
+        record.pred7 = preds[7];
+        record.accepted = accepted > 0;
+        record.accepted_count = accepted;
+        record.proposed_count = static_cast<int>(k);
+        record.draft_forward_count = 1;
+        record.new_pending = preds[step - 1];
+        record.new_length = static_cast<int64_t>(length + step);
+        return record;
+      }
+      record.pred0 = record.new_pending = sampler->second(sampled_logits);
+      record.new_length = static_cast<int64_t>(length + 1);
+      record.proposed_count = record.draft_forward_count = 0;
+      return record;
+    }
     size_t accepted_drafts = 0;
     if (accepted_counts.empty()) {
       record.accepted = mtp_ && accept_pattern[(cycle - 1) % accept_pattern.size()];  // the legacy single-draft flag
