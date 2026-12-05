@@ -127,6 +127,11 @@ def test_gguf_runtime_profiles_and_block_counts(package_builder, weight_bytes, e
     assert runtime_profiles_problem(cfg["runtime_profiles"]) is None
     profiles = {p["id"]: p for p in cfg["runtime_profiles"]}
     assert list(profiles) == [
+        "consumer-gpu-16g",
+        "consumer-gpu-16g-host-48g",
+        "consumer-gpu-24g",
+        "consumer-gpu-24g-host-64g",
+        "consumer-gpu-32g",
         "gpu-32k",
         "gpu-64k",
         "gpu-128k",
@@ -136,6 +141,79 @@ def test_gguf_runtime_profiles_and_block_counts(package_builder, weight_bytes, e
         "integrated-gpu-128k",
         "integrated-gpu-256k",
     ]
+    assert profiles["consumer-gpu-32g"]["eligibility"] == {
+        "minimum_total_device_memory_bytes": 26_843_545_601,
+        "maximum_total_device_memory_bytes": 36_507_222_016,
+        "minimum_effective_host_memory_bytes": 64_424_509_440,
+        "is_integrated": False,
+    }
+    assert profiles["consumer-gpu-32g"]["overlay"] == {
+        "model": {
+            "decoder": {
+                "filename": "model.onnx",
+                "session_options": {
+                    "session.moe.offload.mode": "required",
+                    "session.moe.offload.placement": "adaptive",
+                    "session.moe.offload.cpu_execution": "auto",
+                    "session.moe.offload.device_expert_bytes": "14495514624",
+                    "session.moe.offload.reserve_device_bytes": "4294967296",
+                    "session.moe.offload.popularity_file": "expert-profile.bin",
+                    "ep.cuda.moe_packed_cpu_q8_dot": "1",
+                    "ep.cuda.hyper_connection_hc8": "1",
+                    "ep.cuda.router_gate_up_shexp_q8": "1",
+                    "ep.cuda.small_m_cluster_gemv": "1",
+                    "ep.cuda.moe_packed_cpu_wide_rows": "1",
+                    "ep.cuda.moe_packed_cross_layer": "1",
+                    "ep.cuda.moe_packed_slot_policy": "pooled",
+                    "ep.cuda.moe_packed_promo_max": "32",
+                    "ep.cuda.moe_packed_promo_per_layer": "4",
+                    "ep.cuda.moe_packed_host_vmm_prefault": "1",
+                    "ep.cuda.moe_packed_cpu_spin_us": "10000",
+                    "ep.cuda.moe_packed_l2_prefetch": "1",
+                    "ep.cuda.moe_packed_cpu_thread_priority": "highest",
+                },
+            }
+        },
+        "engine": {"dynamic_batching": {"num_blocks": 1037, "max_batch_size": 1, "max_scheduled_tokens": 8192}},
+    }
+    # The profiles of GPUs that hold the whole model keep the default kernels.
+    assert all(
+        "session_options" not in p["overlay"]["model"]["decoder"]
+        for p in cfg["runtime_profiles"]
+        if not p["id"].startswith("consumer-gpu-")
+    )
+    p16 = profiles["consumer-gpu-16g"]["overlay"]
+    assert p16["search"]["chunk_size"] == 4096
+    assert p16["engine"]["dynamic_batching"]["max_scheduled_tokens"] == 4096
+    assert p16["engine"]["dynamic_batching"]["max_snapshots"] == 0
+    assert p16["model"]["decoder"]["session_options"]["session.moe.offload.mode"] == "required"
+    assert p16["model"]["decoder"]["session_options"]["ep.cuda.moe_packed_cpu_q8_dot"] == "1"
+    assert (
+        profiles["consumer-gpu-16g-host-48g"]["overlay"]["model"]["decoder"]["session_options"][
+            "session.moe.offload.host_expert_bytes"
+        ]
+        == "17179869184"
+    )
+    # Boundary GGUF sizes whose min_32k cuts inside consumer VRAM ranges still stay strictly disjoint.
+    for medium_weights in (12_000_000_000, 16_000_000_000, 22_000_000_000):
+        med_profiles = package_builder.default_gguf_runtime_profiles(medium_weights)
+        assert runtime_profiles_problem(med_profiles) is None
+
+    # Dual-ONNX GGUF packages (FP16 KV default + model_int8kv.onnx) route consumer offload profiles to model_int8kv.onnx
+    # while leaving full-VRAM profiles without a decoder filename override so they inherit model.onnx.
+    dual_profiles = package_builder.default_gguf_runtime_profiles(
+        weight_bytes,
+        None,
+        kv_cache_dtype="float16",
+        offload_decoder_filename="model_int8kv.onnx",
+    )
+    assert runtime_profiles_problem(dual_profiles) is None
+    for dp in dual_profiles:
+        dec_ov = dp["overlay"].get("model", {}).get("decoder", {})
+        if dp["id"].startswith("consumer-gpu-"):
+            assert dec_ov["filename"] == "model_int8kv.onnx"
+        else:
+            assert "filename" not in dec_ov
     assert profiles["gpu-32k"]["overlay"]["engine"]["dynamic_batching"]["num_blocks"] == 142
     assert profiles["gpu-32k"]["overlay"]["search"]["chunk_size"] == 4096
     assert profiles["gpu-64k"]["overlay"]["engine"]["dynamic_batching"]["num_blocks"] == 270
@@ -165,9 +243,67 @@ def test_gguf_runtime_profiles_and_block_counts(package_builder, weight_bytes, e
         "runtime profile 'integrated-gpu-256k' is missing minimum_total_device_memory_bytes"
     )
     assert cfg["model"]["qwen38_graph"]["plane_library"] == ""
+    # The acceptance feedback of the verify rows only applies with MoE offload (consumer-gpu-32g).
+    assert cfg["model"]["qwen38_graph"]["verify_active_rows_margin"] == 1
     assert "ep.cuda.qmoe_int_dequant_max_scratch_bytes" not in cfg["model"]["decoder"]["session_options"]
     assert cfg["model"]["bot_token_id"] == 248058
     assert cfg["model"]["eor_token_id"] == 248069
+
+
+def test_gguf_offload_profile_and_drafter_session_options(package_builder):
+    weight_bytes = 55_544_619_008
+    # Profiles do not overlay the drafter's session options, so its opt-in kernels are set on every device.
+    cfg = package_builder.default_base_genai_config()
+    base_draft_so = copy.deepcopy(cfg["model"]["dflash2"]["session_options"])
+    package_builder.configure_gguf_genai_config(cfg, total_weight_bytes=weight_bytes, kv_cache_dtype="fp16")
+    assert cfg["model"]["dflash2"]["session_options"] == {
+        **base_draft_so,
+        "ep.cuda.small_m_cluster_gemv": "1",
+        "ep.cuda.fpa_intb_short_gemm": "1",
+    }
+    for key in ("ep.cuda.small_m_cluster_gemv", "ep.cuda.fpa_intb_short_gemm", "ep.cuda.hyper_connection_hc8"):
+        assert key not in cfg["model"]["decoder"]["session_options"]
+    # A 16-bit KV cache takes 3 GiB more than the INT8 one at 256K, so the offload profile reserves that much more.
+    consumer = next(p for p in cfg["runtime_profiles"] if p["id"] == "consumer-gpu-32g")
+    offload_so = consumer["overlay"]["model"]["decoder"]["session_options"]
+    assert offload_so["session.moe.offload.reserve_device_bytes"] == str(7 * 2**30)
+
+    # A drafter without session options of its own keeps running with the decoder's, plus its opt-in kernels.
+    cfg = package_builder.default_base_genai_config()
+    del cfg["model"]["dflash2"]["session_options"]
+    package_builder.configure_gguf_genai_config(cfg, total_weight_bytes=weight_bytes, popularity_file=None)
+    draft_so = cfg["model"]["dflash2"]["session_options"]
+    assert draft_so == {**cfg["model"]["decoder"]["session_options"], **package_builder.GGUF_DRAFTER_SESSION_OPTIONS}
+    for profile in cfg["runtime_profiles"]:
+        if profile["id"].startswith("consumer-gpu-"):
+            assert "session.moe.offload.popularity_file" not in profile["overlay"]["model"]["decoder"]["session_options"]
+    offload_so = next(p for p in cfg["runtime_profiles"] if p["id"] == "consumer-gpu-32g")["overlay"]["model"]["decoder"][
+        "session_options"
+    ]
+    assert offload_so["ep.cuda.hyper_connection_hc8"] == "1"
+
+    # A model that every GPU of the 32 GB offload profile's memory class holds at 32K gets no such profile, and the
+    # smaller offload tiers stop where gpu-32k starts.
+    small = package_builder.default_gguf_runtime_profiles(16 * 2**30)
+    assert runtime_profiles_problem(small) is None
+    small_32k = next(p for p in small if p["id"] == "gpu-32k")
+    assert small_32k["eligibility"]["minimum_total_device_memory_bytes"] <= 25 * 2**30
+    assert all(p["id"] != "consumer-gpu-32g" for p in small)
+    assert all(
+        p["eligibility"]["maximum_total_device_memory_bytes"]
+        < small_32k["eligibility"]["minimum_total_device_memory_bytes"]
+        for p in small
+        if p["id"].startswith("consumer-gpu-")
+    )
+    # A model that only the larger GPUs of that class hold at 32K: the offload profile stops where gpu-32k starts.
+    mid = package_builder.default_gguf_runtime_profiles(24 * 2**30)
+    assert runtime_profiles_problem(mid) is None
+    gpu_32k_index = next(i for i, p in enumerate(mid) if p["id"] == "gpu-32k")
+    assert mid[gpu_32k_index - 1]["id"] == "consumer-gpu-32g"
+    assert (
+        mid[gpu_32k_index - 1]["eligibility"]["maximum_total_device_memory_bytes"] + 1
+        == mid[gpu_32k_index]["eligibility"]["minimum_total_device_memory_bytes"]
+    )
 
 
 def test_precision_options_profiles_and_overrides():
@@ -1492,6 +1628,92 @@ def test_parse_gguf_header_supports_metadata_exceeding_16_mib(package_builder, t
     assert tensors[0]["name"] == "token_embd.weight"
     assert tensors[0]["data_offset"] == expected_doff
     assert tensors[0]["n_bytes"] == len(payload)
+
+
+def _staged_ple_model(ple_reader_op: str = "MatMulPacked", moe_hidden: int = 2560) -> onnx.ModelProto:
+    ms = "com.microsoft"
+    nodes = [
+        helper.make_node(
+            "MoEPacked",
+            ["x", "router", "gate", "up", "down"],
+            ["moe0"],
+            name="model/layers.0/mlp/MoEPacked_node_1",
+            domain=ms,
+        ),
+        helper.make_node("Add", ["x", "moe0"], ["h1"], name="model/layers.0/residual"),
+        helper.make_node(
+            ple_reader_op,
+            ["ple_embeddings.1", "wk"],
+            ["key"],
+            name="skinny_gemm/4.0/key_proj/MatMulPacked",
+            domain=ms if ple_reader_op == "MatMulPacked" else "",
+        ),
+        helper.make_node(
+            "MatMulPacked",
+            ["ple_embeddings.1", "wv"],
+            ["value"],
+            name="skinny_gemm/4.0/value_proj/MatMulPacked",
+            domain=ms,
+        ),
+        helper.make_node("Add", ["key", "value"], ["kv"], name="model/layers.1/ple/add"),
+        helper.make_node("Add", ["h1", "kv"], ["y"], name="model/layers.1/out"),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        "staged_ple",
+        [
+            helper.make_tensor_value_info(n, TensorProto.BFLOAT16, ["batch", "sequence_length", 2560])
+            for n in ("x", "ple_embeddings.1")
+        ],
+        [helper.make_tensor_value_info("y", TensorProto.BFLOAT16, ["batch", "sequence_length", 2560])],
+        initializer=[
+            helper.make_tensor(n, TensorProto.UINT8, dims, np.zeros(int(np.prod(dims)), np.uint8).tobytes(), raw=True)
+            for n, dims in (("gate", [4, 8, 2]), ("up", [4, 8, 2]), ("down", [4, moe_hidden, 2]))
+        ],
+    )
+    return helper.make_model(graph)
+
+
+def test_staged_ple_readers_wait_for_layer_zero(package_builder):
+    model = _staged_ple_model()
+    assert package_builder.order_staged_ple_after_layer_zero(model) == "ple_embeddings.1"
+    props = {p.key: p.value for p in model.metadata_props}
+    assert props[package_builder.STAGED_PLE_INPUT_METADATA] == "ple_embeddings.1"
+
+    names = [n.name for n in model.graph.node]
+    # The view comes right after layer 0's MoEPacked and is the only way the projections reach the PLE input.
+    assert names[1:3] == ["staged_ple/Shape", "staged_ple/Reshape"]
+    by_name = {n.name: n for n in model.graph.node}
+    assert list(by_name["staged_ple/Shape"].input) == ["moe0"]
+    assert list(by_name["staged_ple/Reshape"].input) == ["ple_embeddings.1", "staged_ple/layer0_shape"]
+    readers = [n for n in model.graph.node if n.op_type == "MatMulPacked"]
+    assert [n.input[0] for n in readers] == ["staged_ple/ordered_view"] * 2
+    assert sum("ple_embeddings.1" in n.input for n in model.graph.node) == 1
+
+    with pytest.raises(ValueError, match="already exists"):
+        package_builder.order_staged_ple_after_layer_zero(model)
+
+
+def test_staged_ple_ordering_rejects_other_readers(package_builder):
+    model = _staged_ple_model(ple_reader_op="MatMul")
+    with pytest.raises(ValueError, match="MatMulPacked"):
+        package_builder.order_staged_ple_after_layer_zero(model)
+    assert not model.metadata_props
+
+    # A reader listed before layer 0 could not read a view that layer 0's output defines.
+    model = _staged_ple_model()
+    nodes = list(model.graph.node)
+    del model.graph.node[:]
+    model.graph.node.extend([nodes[2], *nodes[:2], *nodes[3:]])
+    with pytest.raises(ValueError, match="follow the layer-0 MoEPacked"):
+        package_builder.order_staged_ple_after_layer_zero(model)
+    assert not model.metadata_props
+
+    # The view takes the shape of layer 0's MoE output, so the PLE rows must be as wide.
+    model = _staged_ple_model(moe_hidden=1024)
+    with pytest.raises(ValueError, match="2560 wide, layer 0's MoE output 1024"):
+        package_builder.order_staged_ple_after_layer_zero(model)
+    assert not model.metadata_props
 
 
 def _ple_shard_lines(ple_table_path: Path) -> list[tuple[str, int, int]]:

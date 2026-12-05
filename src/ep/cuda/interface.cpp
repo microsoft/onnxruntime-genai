@@ -1453,7 +1453,8 @@ struct CudaInterfaceImpl final : CudaInterfaceImplBase {
   }
   std::optional<bool> GetIsIntegrated(std::string& error) override {
     int integrated{};
-    const auto result = cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, 0);
+    // The selected primary device, the one GetAvailableMemory() reports on (not always ordinal 0 with multi-GPU).
+    const auto result = cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, EffectiveDeviceId());
     if (result != cudaSuccess) {
       error = cudaGetErrorString(result);
       return std::nullopt;

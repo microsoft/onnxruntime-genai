@@ -1214,7 +1214,8 @@ void Model::AddSharedInitializers(const std::vector<Config::Model::SharedInitial
   }
 }
 
-void Model::AddGgufInitializers(OrtSessionOptions& session_options) {
+void Model::AddGgufInitializers(OrtSessionOptions& session_options,
+                                const std::unordered_set<std::string>* filter_onnx_names) {
   auto gguf_cfg = config_->model.decoder.gguf_initializers;
   if (!gguf_cfg.config_file.empty()) {
     if (config_->memory_assets_only_) {
@@ -1275,6 +1276,9 @@ void Model::AddGgufInitializers(OrtSessionOptions& session_options) {
   for (const auto& mapping : gguf_cfg.tensors) {
     if (mapping.onnx_name.empty() || mapping.gguf_name.empty()) {
       throw std::runtime_error("Invalid GGUF tensor mapping: onnx_name and gguf_name must be non-empty.");
+    }
+    if (filter_onnx_names != nullptr && filter_onnx_names->find(mapping.onnx_name) == filter_onnx_names->end()) {
+      continue;
     }
     const GgufFileEntry* matched_file = nullptr;
     const GgufTensorInfo* matched_info = nullptr;
@@ -1354,10 +1358,67 @@ void Model::AddGgufInitializers(OrtSessionOptions& session_options) {
   }
 
   session_options.AddConfigEntry("session.use_external_initializer_file_buffers_directly", "1");
-  session_options.AddExternalInitializers(ext_names, ext_values);
+  if (!ext_names.empty()) {
+    session_options.AddExternalInitializers(ext_names, ext_values);
+  }
   for (auto& value : ext_values) {
     gguf_external_values_.push_back(std::move(value));
   }
+}
+
+std::unordered_map<std::string, uint64_t> Model::GetGgufInitializerByteSizes() const {
+  std::unordered_map<std::string, uint64_t> sizes;
+  auto gguf_cfg = config_->model.decoder.gguf_initializers;
+  if (!gguf_cfg.config_file.empty()) {
+    if (config_->memory_assets_only_) return sizes;
+    const fs::path cfg_path = config_->ResolvePath(gguf_cfg.config_file);
+    Config::Model::GgufInitializers loaded;
+    LoadGgufInitializersConfig(cfg_path, loaded);
+    loaded.files.insert(loaded.files.end(), gguf_cfg.files.begin(), gguf_cfg.files.end());
+    loaded.tensors.insert(loaded.tensors.end(), gguf_cfg.tensors.begin(), gguf_cfg.tensors.end());
+    gguf_cfg = std::move(loaded);
+  }
+  if (gguf_cfg.tensors.empty() || config_->memory_assets_only_) return sizes;
+
+  std::unordered_map<std::string, std::shared_ptr<GgufFileEntry>> opened_files;
+  std::vector<std::shared_ptr<GgufFileEntry>> ordered_files;
+  auto open_file = [&](const std::string& rel_file) -> std::shared_ptr<GgufFileEntry> {
+    if (auto it = opened_files.find(rel_file); it != opened_files.end()) return it->second;
+    auto entry = GetOrOpenGgufFile(config_->ResolvePath(rel_file));
+    opened_files.emplace(rel_file, entry);
+    return entry;
+  };
+  for (const auto& f : gguf_cfg.files) {
+    auto entry = open_file(f);
+    if (std::find(ordered_files.begin(), ordered_files.end(), entry) == ordered_files.end()) {
+      ordered_files.push_back(std::move(entry));
+    }
+  }
+  sizes.reserve(gguf_cfg.tensors.size());
+  for (const auto& mapping : gguf_cfg.tensors) {
+    if (mapping.onnx_name.empty() || mapping.gguf_name.empty()) continue;
+    const GgufFileEntry* matched_file = nullptr;
+    const GgufTensorInfo* matched_info = nullptr;
+    if (!mapping.file.empty()) {
+      auto file_entry = open_file(mapping.file);
+      if (auto it = file_entry->tensors.find(mapping.gguf_name); it != file_entry->tensors.end()) {
+        matched_file = file_entry.get();
+        matched_info = &it->second;
+      }
+    } else {
+      for (const auto& file_entry : ordered_files) {
+        if (auto it = file_entry->tensors.find(mapping.gguf_name); it != file_entry->tensors.end()) {
+          matched_file = file_entry.get();
+          matched_info = &it->second;
+          break;
+        }
+      }
+    }
+    if (matched_file && matched_info) {
+      sizes[mapping.onnx_name] = static_cast<uint64_t>(matched_file->Resolve(*matched_info).n_bytes);
+    }
+  }
+  return sizes;
 }
 
 Model::~Model() {

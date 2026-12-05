@@ -69,12 +69,32 @@ void Qwen38WeightPool::Cleanup() noexcept {
 }
 
 Qwen38WeightPool::Qwen38WeightPool(Qwen38Plane& plane, const std::filesystem::path& manifest_path,
-                                   const std::filesystem::path& root, const OrtMemoryInfo& memory_info, int threads)
+                                   const std::filesystem::path& root, const OrtMemoryInfo& memory_info, int threads,
+                                   bool host_map_embed)
     : plane_{plane},
       cpu_memory_info_{OrtMemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeDefault)} {
   Qwen38WeightPoolManifest manifest = ParseQwen38WeightPoolManifest(manifest_path);
   sessions_ = std::move(manifest.sessions);
-  for (auto& source : manifest.entries) {
+  std::vector<bool> only_embed_consumer(manifest.entries.size(), false);
+  if (host_map_embed) {
+    std::vector<int> total_refs(manifest.entries.size(), 0);
+    std::vector<int> embed_refs(manifest.entries.size(), 0);
+    for (const auto& [_, bindings] : sessions_) {
+      for (const auto& [tensor_name, pool_idx] : bindings) {
+        if (pool_idx < total_refs.size()) {
+          ++total_refs[pool_idx];
+          if (tensor_name.find("embed_tokens") != std::string::npos) {
+            ++embed_refs[pool_idx];
+          }
+        }
+      }
+    }
+    for (size_t i = 0; i < manifest.entries.size(); ++i) {
+      only_embed_consumer[i] = (total_refs[i] > 0 && total_refs[i] == embed_refs[i]);
+    }
+  }
+  for (size_t i = 0; i < manifest.entries.size(); ++i) {
+    auto& source = manifest.entries[i];
     Entry entry;
     entry.dtype = source.dtype;
     entry.offset = source.offset;
@@ -83,6 +103,12 @@ Qwen38WeightPool::Qwen38WeightPool(Qwen38Plane& plane, const std::filesystem::pa
     entry.file = root / source.file;
     entry.placement = std::move(source.placement);
     entry.host_mapped = source.host_mapped || (entry.placement == "host_mapped");
+    if (!entry.host_mapped && entry.placement == "device" && only_embed_consumer[i] &&
+        entry.length >= (size_t{64} << 20)) {
+      entry.placement = "host_mapped";
+      entry.host_mapped = true;
+      entry.auto_host_mapped = true;
+    }
     entries_.push_back(std::move(entry));
   }
 
@@ -199,10 +225,26 @@ Qwen38WeightPool::Qwen38WeightPool(Qwen38Plane& plane, const std::filesystem::pa
       const bool has_alias = plane_.host_get_device_pointer != nullptr &&
                              plane_.host_get_device_pointer(&dev_ptr, entry.ptr, 0) == 0 && dev_ptr != nullptr;
       if (!has_alias) {
-        if (host_mapped)
+        if (host_mapped) {
+          if (entry.auto_host_mapped) {
+            void* p = nullptr;
+            plane_.Check(plane_.device_alloc(&p, std::max<uint64_t>(entry.length, 16)), "cudaMalloc(weight pool fallback)");
+            entry.ptr = static_cast<uint8_t*>(p);
+            entry.owns_device_ptr = true;
+            entry.placement = "device";
+            entry.host_mapped = false;
+            entry.auto_host_mapped = false;
+            host_mapped_bytes -= entry.length;
+            bytes += entry.length;
+            entry.value = OrtValue::CreateTensor(memory_info, entry.ptr, static_cast<size_t>(entry.length), entry.shape,
+                                                 static_cast<ONNXTensorElementDataType>(entry.dtype));
+            device_indices.push_back(idx);
+            continue;
+          }
           throw std::runtime_error("qwen38_graph: no device address for the host-mapped weight pool entry " +
                                    std::to_string(idx) + " of " + entry.file.string() +
                                    ": its range is not registered with CUDA as mapped memory");
+        }
         entry.gpu_mapped_value.reset();
         continue;
       }
@@ -476,11 +518,16 @@ void Qwen38GraphEngine::BuildFastPrefill() {
     if (fast->head_kv) fast->head_kv_info.Add(*fast->head_kv);
     // An explicit prefill.chunk is honored up to the cap below; without one the prompt goes through in the step-sized chunk.
     int requested_chunk = (q.prefill.chunk > 0) ? configured_chunk : std::min(configured_chunk, 2048);
+    const bool offload_elastic = (!elastic_store_kv_.empty() || !elastic_shared_index_.empty()) &&
+                                 ParseQwen38MoeOffloadSettings(model_.config_->model.decoder.session_options.config_entries).enabled;
+    int max_prefill_chunk = offload_elastic ? 2048 : ((capacity_ > 65536) ? 4096 : 8192);
     if (const char* env_chunk = std::getenv("ORT_QWEN38_PREFILL_CHUNK")) {
       const int parsed = std::atoi(env_chunk);
-      if (parsed > 0) requested_chunk = parsed;
+      if (parsed > 0) {
+        requested_chunk = parsed;
+        max_prefill_chunk = std::max(max_prefill_chunk, parsed);
+      }
     }
-    const int max_prefill_chunk = (capacity_ > 65536) ? 4096 : 8192;
     fast->chunk = std::clamp(requested_chunk, 1, std::min<int>(capacity_, max_prefill_chunk));
     if (fast->chunk < 1 || fast->chunk > capacity_) throw std::runtime_error("qwen38_graph: invalid prefill.chunk");
     fast->dense_inputs = fast->dense->GetInputNames();
@@ -495,13 +542,114 @@ void Qwen38GraphEngine::BuildFastPrefill() {
     fast->idx = PlaneBuffer(plane_, 64, stream_);
     fast->ples = PlaneBuffer(plane_, static_cast<size_t>(fast->chunk) * ple_width_ * 2, stream_);
     fast->scratch = PlaneBuffer(plane_, 4096, stream_);
-    if (fast->dense_info.HasInput("inputs_embeds") ||
-        (fast->head_kv && fast->head_kv_info.HasInput("inputs_embeds"))) {
+    const bool any_inputs_embeds =
+        fast->dense_info.HasInput("inputs_embeds") ||
+        (model_.dual_gpu_ && model_.stage0_session_info_.HasInput("inputs_embeds")) ||
+        (fast->head_kv && fast->head_kv_info.HasInput("inputs_embeds"));
+    if (any_inputs_embeds) {
       RequireCpuEmbeddingSession(model_);
       const size_t max_emb_bytes =
           static_cast<size_t>(fast->chunk) * static_cast<size_t>(model_.config_->model.decoder.hidden_size) * 2;
       fast->embeds = PlaneBuffer(plane_, max_emb_bytes, stream_);
       fast->embeds_host = PlaneHostBuffer(plane_, max_emb_bytes);
+    }
+    if (stage0_) {
+      fast->stage0_dense = model_.session_target_stage0_.get();
+      fast->stage0_dense_info.Add(*fast->stage0_dense);
+      fast->stage0_inputs = fast->stage0_dense->GetInputNames();
+      fast->stage0_outputs = fast->stage0_dense->GetOutputNames();
+      fast->stage0_tokens = PlaneBuffer(plane_, static_cast<size_t>(fast->chunk) * 8, stage0_->stream, stage0_->device_id);
+      fast->stage0_arange64 = PlaneBuffer(plane_, slots * 8, stage0_->stream, stage0_->device_id);
+      fast->stage0_ones = PlaneBuffer(plane_, slots * 8, stage0_->stream, stage0_->device_id);
+      fast->stage0_idx = PlaneBuffer(plane_, 64, stage0_->stream, stage0_->device_id);
+      fast->stage0_ples =
+          PlaneBuffer(plane_, static_cast<size_t>(fast->chunk) * ple_width_ * 2, stage0_->stream, stage0_->device_id);
+      if (any_inputs_embeds) {
+        const size_t max_emb_bytes =
+            static_cast<size_t>(fast->chunk) * static_cast<size_t>(model_.config_->model.decoder.hidden_size) * 2;
+        fast->stage0_embeds = PlaneBuffer(plane_, max_emb_bytes, stage0_->stream, stage0_->device_id);
+      }
+      {
+        std::vector<int64_t> ones_h(slots, 1), ar64_h(slots);
+        for (size_t i = 0; i < slots; ++i) ar64_h[i] = static_cast<int64_t>(i);
+        ScopedPlaneDevice dev_guard{plane_, stage0_->device_id, "cudaSetDevice(stage0 fast init)"};
+        plane_.Check(plane_.memcpy_h2d(fast->stage0_ones.data(), ones_h.data(), slots * 8, stage0_->stream), "s0 ones");
+        plane_.Check(plane_.memcpy_h2d(fast->stage0_arange64.data(), ar64_h.data(), slots * 8, stage0_->stream),
+                     "s0 arange64");
+        plane_.Check(plane_.stream_sync(stage0_->stream), "s0 fast init sync");
+      }
+      size_t max_br = 0;
+      for (const auto& bspec : model_.bridge_specs_) {
+        max_br = ((max_br + 255) & ~size_t{255}) + bspec.BytesFor(1, fast->chunk);
+      }
+      max_br = ((std::max<size_t>(max_br, 256) + 255) & ~size_t{255});
+      fast->prefill_bridge_total_bytes = max_br;
+      bool enable_pipe_prefill = true;
+      if (std::getenv("ORT_QWEN38_PIPELINE_PREFILL") != nullptr) {
+        GetEnv("ORT_QWEN38_PIPELINE_PREFILL", enable_pipe_prefill);
+      }
+      if (!enable_pipe_prefill) {
+        fast->stage0_bridge_out = PlaneBuffer(plane_, max_br, stage0_->stream, stage0_->device_id);
+        fast->stage1_bridge_in = PlaneBuffer(plane_, max_br, stream_, stage1_device_id_);
+      }
+      if (enable_pipe_prefill) {
+        const int pipe_cap = fast->chunk;
+        const size_t pipe_br = max_br;
+        fast->pipe_ple_ctx = PlaneBuffer(plane_, 64, stream_, stage1_device_id_);
+        for (int b = 0; b < 2; ++b) {
+          fast->pipe_idx[b] = PlaneBuffer(plane_, 64, stream_, stage1_device_id_);
+          fast->pipe_ples[b] =
+              PlaneBuffer(plane_, static_cast<size_t>(pipe_cap) * ple_width_ * 2, stream_, stage1_device_id_);
+          fast->pipe_stage1_bridge_in[b] = PlaneBuffer(plane_, pipe_br, stream_, stage1_device_id_);
+          fast->pipe_stage0_tokens[b] =
+              PlaneBuffer(plane_, static_cast<size_t>(pipe_cap) * 8, stage0_->stream, stage0_->device_id);
+          fast->pipe_stage0_idx[b] = PlaneBuffer(plane_, 64, stage0_->stream, stage0_->device_id);
+          fast->pipe_stage0_ples[b] =
+              PlaneBuffer(plane_, static_cast<size_t>(pipe_cap) * ple_width_ * 2, stage0_->stream, stage0_->device_id);
+          fast->pipe_stage0_bridge_out[b] = PlaneBuffer(plane_, pipe_br, stage0_->stream, stage0_->device_id);
+          if (any_inputs_embeds) {
+            const size_t pipe_emb_bytes =
+                static_cast<size_t>(pipe_cap) * static_cast<size_t>(model_.config_->model.decoder.hidden_size) * 2;
+            fast->pipe_embeds[b] = PlaneBuffer(plane_, pipe_emb_bytes, stream_, stage1_device_id_);
+            fast->pipe_stage0_embeds[b] =
+                PlaneBuffer(plane_, pipe_emb_bytes, stage0_->stream, stage0_->device_id);
+          }
+          {
+            ScopedPlaneDevice s1_guard{plane_, stage1_device_id_, "cudaSetDevice(pipe s1 event)"};
+            plane_.Check(plane_.event_create(&fast->ev_s0_inputs_ready[b]), "cudaEventCreate(ev_s0_inputs_ready)");
+          }
+          {
+            ScopedPlaneDevice s0_guard{plane_, stage0_->device_id, "cudaSetDevice(pipe s0 event)"};
+            plane_.Check(plane_.event_create(&fast->ev_s0_bridge_ready[b]), "cudaEventCreate(ev_s0_bridge_ready)");
+          }
+        }
+        fast->stage0_run_options = OrtRunOptions::Create();
+        fast->stage0_run_options->AddConfigEntry("gpu_graph_id", "-1");
+        FastPrefillState* raw_fast = fast.get();
+        fast->s0_worker = std::thread([raw_fast]() {
+          for (;;) {
+            std::function<void()> task;
+            {
+              std::unique_lock<std::mutex> lk(raw_fast->s0_worker_mu);
+              raw_fast->s0_worker_cv.wait(lk, [raw_fast]() { return raw_fast->s0_stop || raw_fast->s0_busy; });
+              if (raw_fast->s0_stop && !raw_fast->s0_busy) return;
+              task = std::move(raw_fast->s0_task);
+            }
+            std::exception_ptr err;
+            try {
+              if (task) task();
+            } catch (...) {
+              err = std::current_exception();
+            }
+            {
+              std::lock_guard<std::mutex> lk(raw_fast->s0_worker_mu);
+              raw_fast->s0_error = err;
+              raw_fast->s0_busy = false;
+            }
+            raw_fast->s0_done_cv.notify_all();
+          }
+        });
+      }
     }
     if (d_prompt_hidden_.size() == 0)
       d_prompt_hidden_ = PlaneBuffer(plane_, (dflash ? size_t(fast->chunk) : slots) * hidden_width_ * 2, stream_);
@@ -575,6 +723,29 @@ void Qwen38GraphEngine::BuildFastPrefill() {
   fast_ = std::move(fast);
 }
 
+void Qwen38GraphEngine::ShutdownFastPrefillPipeline() noexcept {
+  if (!fast_) return;
+  fast_->StopWorker();
+  if (plane_.event_destroy) {
+    // ScopedPlaneDevice throws when cudaSetDevice fails; this cleanup is noexcept, so each event is released on its own.
+    auto destroy_event = [&](void*& ev, int device_id, const char* what) noexcept {
+      if (!ev) return;
+      try {
+        ScopedPlaneDevice guard{plane_, device_id, what};
+        (void)plane_.event_destroy(ev);
+      } catch (...) {
+      }
+      ev = nullptr;
+    };
+    for (int b = 0; b < 2; ++b) {
+      destroy_event(fast_->ev_s0_inputs_ready[b], stage1_device_id_, "cudaSetDevice(destroy pipe s1 event)");
+      if (stage0_) {
+        destroy_event(fast_->ev_s0_bridge_ready[b], stage0_->device_id, "cudaSetDevice(destroy pipe s0 event)");
+      }
+    }
+  }
+}
+
 void Qwen38GraphEngine::FastReset() {
   if (!fast_) return;
   fast_->states.clear();
@@ -584,6 +755,9 @@ void Qwen38GraphEngine::FastReset() {
 
 // One call = whole chunk loop over `tokens`, continuing the dense state of earlier calls (chunked AppendTokens).
 void Qwen38GraphEngine::FastAppendSlot(int slot, std::span<const int32_t> tokens) {
+  auto next_ple_tokens = std::exchange(pending_prefill_ple_tokens_, {});
+  const int64_t next_ple_ctx0 = pending_prefill_ple_ctx0_;
+  const int64_t next_ple_ctx1 = pending_prefill_ple_ctx1_;
   FastPrefillState& f = *fast_;
   if (slot_decode_started_[slot]) throw std::logic_error("qwen38_graph: PrefillChunkSlot after decoding started");
   const size_t n = tokens.size();
@@ -591,6 +765,14 @@ void Qwen38GraphEngine::FastAppendSlot(int slot, std::span<const int32_t> tokens
   ValidateQwen38PromptTokens(tokens, vocab_);
   slot_ledgers_[slot].RequireRoom(n, "the prompt", static_cast<size_t>(verify_rows_ + 1));
   const size_t base = slot_ledgers_[slot].Length();
+  EnsureStoreKvCapacity(base + n + static_cast<size_t>(verify_rows_) + 16);
+  const size_t peak_m = std::min<size_t>(n, static_cast<size_t>(f.chunk));
+  if ((!elastic_store_kv_.empty() || !elastic_shared_index_.empty()) && peak_m >= 1024 && peak_m > max_warmed_prefill_chunk_) {
+    const uint64_t full_need = (f.chunk <= 2048) ? (1152ULL << 20) : (2304ULL << 20);
+    const uint64_t req_free = (max_warmed_prefill_chunk_ < 1024) ? full_need : (512ULL << 20);
+    Qwen38EnsureMoEPackedFreeVram(model_.p_device_->GetDeviceId(nullptr), req_free);
+  }
+  EnsureSlotKvPhysicalCapacity(slot, base + n + static_cast<size_t>(verify_rows_ + 8));
   const size_t total_expected = run_hints_.BeginPromptChunk(static_cast<size_t>(slot), base, n);
   std::vector<int64_t> chunk(n);
   for (size_t i = 0; i < n; ++i) chunk[i] = tokens[i];
@@ -598,6 +780,9 @@ void Qwen38GraphEngine::FastAppendSlot(int slot, std::span<const int32_t> tokens
   SyncStream();
   if (slot == 0) {
     prompt_tokens_.insert(prompt_tokens_.end(), tokens.begin(), tokens.end());
+    if (suffix_lookup_mode_ > 0) {
+      suffix_drafter_.AppendSpan(tokens);
+    }
   }
   const int embed_width = model_.config_->model.decoder.hidden_size;
   const size_t embed_row_bytes = static_cast<size_t>(embed_width) * 2;
@@ -642,6 +827,24 @@ void Qwen38GraphEngine::FastAppendSlot(int slot, std::span<const int32_t> tokens
                    "upload slot inputs_embeds");
     }
     SyncStream();
+    // Overlap the next prefill chunk's host PLE gather behind this chunk's GPU execution.
+    if (plane_.prefetch_ple_rows) {
+      bool prefill_ple_prefetch = true;
+      GetEnv("ORT_QWEN38_PREFILL_PLE_PREFETCH", prefill_ple_prefetch);
+      if (prefill_ple_prefetch) {
+        if (lo + m < n && m >= 2) {
+          const size_t next_m = std::min(max_m, n - (lo + m));
+          if (next_m >= 32) {
+            (void)plane_.prefetch_ple_rows(params_dev_.data(), chunk.data() + lo + m, static_cast<int>(next_m),
+                                           chunk[lo + m - 2], chunk[lo + m - 1]);
+          }
+        } else if (lo + m == n && next_ple_tokens.size() >= 32) {
+          (void)plane_.prefetch_ple_rows(params_dev_.data(), next_ple_tokens.data(),
+                                         static_cast<int>(next_ple_tokens.size()), next_ple_ctx0, next_ple_ctx1);
+          next_ple_tokens.clear();
+        }
+      }
+    }
 
     auto binding = OrtIoBinding::Create(*f.dense);
     std::vector<std::unique_ptr<OrtValue>> views;
@@ -744,6 +947,8 @@ void Qwen38GraphEngine::FastAppendSlot(int slot, std::span<const int32_t> tokens
       }
     }
     RunSession(*f.dense, f.run_options.get(), *binding, &prompt_run, Qwen38SlotBit(static_cast<size_t>(slot)));
+    if (lo + m == n) SaveSamplingLogits(*binding, static_cast<size_t>(slot),
+                                        std::min<size_t>(m, static_cast<size_t>(verify_rows_)) - 1);
     plane_.or_status(stream_, f.scratch.data() + 64, static_cast<int>(status_count_), ctl_slot(slot));
     if (max_batch_ == 1) {
       plane_.Check(plane_.memcpy_d2d(banks_[cur_bank].arena.data(), banks_[scratch_bank].arena.data(),
@@ -759,7 +964,8 @@ void Qwen38GraphEngine::FastAppendSlot(int slot, std::span<const int32_t> tokens
     }
     SyncStream();
     if (slot == 0) f.dense_length += m;
-    if (dflash_) {
+    max_warmed_prefill_chunk_ = std::max(max_warmed_prefill_chunk_, m);
+    if (dflash_ && (!token_samplers_[slot] || SampledDflashActive(slot))) {
       const Qwen38DflashPromptFeatures::Chunk produced{pos, m};
       if (const auto ingest = slot_dflash_prompt_[slot].ChunkDone(produced, lo + m == n, total_expected)) {
         DraftSlot(slot, d_dflash_prompt_slot(slot), ingest->rows, ingest->position, 0, false);
@@ -785,12 +991,23 @@ void Qwen38GraphEngine::FastAppend(std::span<const int32_t> tokens) {
     FastAppendSlot(0, tokens);
     return;
   }
+  auto next_ple_tokens = std::exchange(pending_prefill_ple_tokens_, {});
+  const int64_t next_ple_ctx0 = pending_prefill_ple_ctx0_;
+  const int64_t next_ple_ctx1 = pending_prefill_ple_ctx1_;
   FastPrefillState& f = *fast_;
   if (decode_started_) throw std::logic_error("qwen38_graph: PrefillChunk after decoding started");
   const size_t n = tokens.size();
   if (n == 0) throw std::logic_error("qwen38_graph: empty prefill chunk");
   ledger_.RequireRoom(n, "the prompt", 3);
   const size_t base = ledger_.Length();
+  EnsureStoreKvCapacity(base + n + static_cast<size_t>(verify_rows_) + 16);
+  const size_t peak_m = std::min<size_t>(n, static_cast<size_t>(f.chunk));
+  if ((!elastic_store_kv_.empty() || !elastic_shared_index_.empty()) && peak_m >= 1024 && peak_m > max_warmed_prefill_chunk_) {
+    const uint64_t full_need = (f.chunk <= 2048) ? (1152ULL << 20) : (2304ULL << 20);
+    const uint64_t req_free = (max_warmed_prefill_chunk_ < 1024) ? full_need : (512ULL << 20);
+    Qwen38EnsureMoEPackedFreeVram(model_.p_device_->GetDeviceId(nullptr), req_free);
+  }
+  EnsureKvPhysicalCapacity(base + n + static_cast<size_t>(verify_rows_ + 8));
   const size_t total_expected = run_hints_.BeginPromptChunk(base, n);
   std::vector<int64_t> chunk(n);
   for (size_t i = 0; i < n; ++i) chunk[i] = tokens[i];
@@ -815,6 +1032,374 @@ void Qwen38GraphEngine::FastAppend(std::span<const int32_t> tokens) {
     }
     MutedPrefill(true);
     size_t last_m = 1;
+    bool allow_pipe_prefill = true;
+    if (std::getenv("ORT_QWEN38_PIPELINE_PREFILL") != nullptr) {
+      GetEnv("ORT_QWEN38_PIPELINE_PREFILL", allow_pipe_prefill);
+    }
+    const size_t pipe_cap = static_cast<size_t>(f.chunk);
+    if (stage0_ && allow_pipe_prefill && f.s0_worker.joinable() && n > pipe_cap) {
+      std::vector<std::pair<size_t, size_t>> chunks;
+      for (size_t lo = 0; lo < n; lo += pipe_cap) {
+        chunks.emplace_back(lo, std::min(pipe_cap, n - lo));
+      }
+      last_m = chunks.back().second;
+
+      std::unordered_map<std::string, const Qwen38BridgeTensorSpec*> bspec_map;
+      for (const auto& bspec : model_.bridge_specs_) bspec_map.emplace(bspec.name, &bspec);
+      const bool need_s0_embeds = f.stage0_dense_info.HasInput("inputs_embeds");
+      const bool need_s1_embeds = f.dense_info.HasInput("inputs_embeds");
+
+      auto compute_bridge_layout = [&](size_t m_c, std::unordered_map<std::string, size_t>& offsets) -> size_t {
+        size_t total = 0;
+        offsets.clear();
+        for (const auto& bspec : model_.bridge_specs_) {
+          total = ((total + 255) & ~size_t{255});
+          offsets.emplace(bspec.name, total);
+          total += bspec.BytesFor(1, static_cast<int64_t>(m_c));
+        }
+        return ((std::max<size_t>(total, 256) + 255) & ~size_t{255});
+      };
+
+      plane_.Check(plane_.memcpy_d2d(f.pipe_ple_ctx.data(), ctx_commit_.data(), 16, stream_), "init pipe ple ctx");
+      if (auto it = head_banks_[0].tensors.find("past_key_values.0.index_lengths");
+          it != head_banks_[0].tensors.end()) {
+        plane_.Check(plane_.device_memset(it->second->ptr, 0, it->second->Bytes(), stream_), "zero muted head len");
+      }
+
+      auto wait_s0_noexcept = [&]() noexcept {
+        std::unique_lock<std::mutex> lk(f.s0_worker_mu);
+        f.s0_done_cv.wait(lk, [&]() { return !f.s0_busy; });
+      };
+      auto wait_s0 = [&]() {
+        std::exception_ptr err;
+        {
+          std::unique_lock<std::mutex> lk(f.s0_worker_mu);
+          f.s0_done_cv.wait(lk, [&]() { return !f.s0_busy; });
+          err = f.s0_error;
+          f.s0_error = nullptr;
+        }
+        if (err) std::rethrow_exception(err);
+      };
+      // Stage 0 runs on the worker thread, outside RunSession, while Stage 1 runs here. Publish the engine's hints once
+      // for the whole overlapped phase (before the worker starts, restored only after it drained) instead of once per
+      // Stage 1 Run, so the Stage 0 Run never observes the process environment changing under it (for example
+      // ORT_FORCE_DETERMINISTIC_MOE appearing or disappearing between its kernels). The environment carries the hints
+      // of the first chunk for the whole phase; Stage 0 gets its per-chunk turn state from its per-run config entries.
+      const Qwen38PromptRunHints pipe_prompt{total_expected, PromptChunkCompactExperts(base, chunks.front().second)};
+      std::optional<Qwen38OrtEnvScope> pipe_env;
+      pipe_env.emplace(run_hints_.Collect(&pipe_prompt));
+      struct Stage0DrainGuard {
+        decltype(wait_s0_noexcept)& fn;
+        ~Stage0DrainGuard() noexcept { fn(); }
+      } drain_guard{wait_s0_noexcept};
+
+      auto prep_chunk = [&](size_t c_idx) {
+        const int b = static_cast<int>(c_idx & 1);
+        const auto [lo_c, m_c] = chunks[c_idx];
+        const size_t pos_c = base + lo_c;
+        plane_.Check(plane_.ple_rows(stream_, params_dev_.data(), d_tokens_.data() + 8 * pos_c, static_cast<int>(m_c),
+                                     f.pipe_ple_ctx.data(), ctx_b_.data(), f.pipe_ples[b].data()),
+                     "pipe ple_rows");
+        plane_.Check(plane_.memcpy_d2d(f.pipe_ple_ctx.data(), ctx_b_.data(), 16, stream_), "pipe ple ctx");
+        plane_.Check(plane_.memcpy_d2d(past_pos_ + 8 * pos_c, d_arange64_.data() + 8 * pos_c, m_c * 8, stream_),
+                     "pipe past_pos");
+        const int32_t meta32[4] = {
+            static_cast<int32_t>(pos_c),
+            static_cast<int32_t>(m_c - 1),
+            0,
+            static_cast<int32_t>(m_c),
+        };
+        plane_.Check(plane_.memcpy_h2d(f.pipe_idx[b].data(), meta32, sizeof(meta32), stream_), "pipe prefill meta");
+        if (need_s0_embeds || need_s1_embeds) {
+          model_.RunCpuEmbedding(chunk.data() + lo_c, m_c, f.embeds_host.data());
+          if (need_s1_embeds) {
+            plane_.Check(plane_.memcpy_h2d(f.pipe_embeds[b].data(), f.embeds_host.data(), m_c * embed_row_bytes, stream_),
+                         "upload pipe s1 embeds");
+          }
+          if (need_s0_embeds) {
+            ScopedPlaneDevice s0_guard{plane_, stage0_->device_id, "cudaSetDevice(pipe s0 embeds)"};
+            plane_.Check(plane_.memcpy_h2d(f.pipe_stage0_embeds[b].data(), f.embeds_host.data(), m_c * embed_row_bytes,
+                                           stage0_->stream),
+                         "upload pipe s0 embeds");
+          }
+        }
+        plane_.Check(plane_.memcpy_peer(f.pipe_stage0_tokens[b].data(), stage0_->device_id,
+                                        d_tokens_.data() + 8 * pos_c, stage1_device_id_, m_c * 8, stream_),
+                     "peer pipe tokens");
+        plane_.Check(plane_.memcpy_peer(f.pipe_stage0_idx[b].data(), stage0_->device_id, f.pipe_idx[b].data(),
+                                        stage1_device_id_, 16, stream_),
+                     "peer pipe idx");
+        plane_.Check(plane_.memcpy_peer(f.pipe_stage0_ples[b].data(), stage0_->device_id, f.pipe_ples[b].data(),
+                                        stage1_device_id_, m_c * static_cast<size_t>(ple_width_) * 2, stream_),
+                     "peer pipe ples");
+        plane_.Check(plane_.event_record(f.ev_s0_inputs_ready[b], stream_), "record pipe ev_s0_inputs_ready");
+      };
+
+      auto launch_s0 = [&](size_t c_idx) {
+        const int b = static_cast<int>(c_idx & 1);
+        const auto [lo_c, m_c] = chunks[c_idx];
+        const size_t pos_c = base + lo_c;
+        f.stage0_run_options->AddConfigEntry("ep.cuda.qmoe_in_warmup", run_hints_.InWarmup() ? "1" : "0");
+        f.stage0_run_options->AddConfigEntry("ep.cuda.qmoe_prefill_new_turn",
+                                             (c_idx == 0 && base == 0 && !run_hints_.InWarmup()) ? "1" : "0");
+        f.stage0_run_options->AddConfigEntry("ep.cuda.qmoe_prefill_total_tokens",
+                                             std::to_string(total_expected).c_str());
+        {
+          std::lock_guard<std::mutex> lk(f.s0_worker_mu);
+          f.s0_error = nullptr;
+          f.s0_busy = true;
+          f.s0_task = [&, b, m_c, pos_c]() {
+            ScopedPlaneDevice s0_guard{plane_, stage0_->device_id, "cudaSetDevice(stage0 pipe prefill)"};
+            plane_.Check(plane_.stream_wait_event(stage0_->stream, f.ev_s0_inputs_ready[b]),
+                         "stage0 wait pipe prefill inputs");
+            std::unordered_map<std::string, size_t> br_offsets;
+            const size_t br_bytes = compute_bridge_layout(m_c, br_offsets);
+
+            auto s0_binding = OrtIoBinding::Create(*f.stage0_dense);
+            std::vector<std::unique_ptr<OrtValue>> s0_views;
+            auto s0_view = [&](void* ptr, std::vector<int64_t> shape, ONNXTensorElementDataType type) -> OrtValue& {
+              size_t count = 1;
+              for (int64_t d : shape) count *= static_cast<size_t>(d);
+              s0_views.push_back(
+                  OrtValue::CreateTensor(*stage0_->memory_info, ptr, count * Ort::SizeOf(type), shape, type));
+              return *s0_views.back();
+            };
+            for (const auto& name : f.stage0_inputs) {
+              if (name == "input_ids")
+                s0_binding->BindInput(name.c_str(), s0_view(f.pipe_stage0_tokens[b].data(), {1, int64_t(m_c)}, i64));
+              else if (name == "inputs_embeds")
+                s0_binding->BindInput(name.c_str(),
+                                      s0_view(f.pipe_stage0_embeds[b].data(), {1, int64_t(m_c), embed_width}, bf16));
+              else if (name == "attention_mask")
+                s0_binding->BindInput(name.c_str(), s0_view(f.stage0_ones.data(), {1, int64_t(m_c)}, i64));
+              else if (name == "position_ids")
+                s0_binding->BindInput(name.c_str(),
+                                      s0_view(f.stage0_arange64.data() + 8 * pos_c, {1, int64_t(m_c)}, i64));
+              else if (name == "committed_length")
+                s0_binding->BindInput(name.c_str(), s0_view(f.pipe_stage0_idx[b].data() + 0, {1}, i32));
+              else if (name == "sequence_length_minus_one")
+                s0_binding->BindInput(name.c_str(), s0_view(f.pipe_stage0_idx[b].data() + 4, {1}, i32));
+              else if (name == "cumulative_sequence_lengths")
+                s0_binding->BindInput(name.c_str(), s0_view(f.pipe_stage0_idx[b].data() + 8, {2}, i32));
+              else if (name == "state_update_capture_count")
+                s0_binding->BindInput(name.c_str(), s0_view(f.pipe_stage0_idx[b].data() + 8, {1}, i32));
+              else if (name == ple_name)
+                s0_binding->BindInput(name.c_str(),
+                                      s0_view(f.pipe_stage0_ples[b].data(), {1, int64_t(m_c), ple_width_}, bf16));
+              else if (stage0_->store.count(name))
+                s0_binding->BindInput(name.c_str(), *stage0_->store.at(name)->value);
+              else if (stage0_->shared.count(name))
+                s0_binding->BindInput(name.c_str(), *stage0_->shared.at(name)->value);
+              else if (stage0_->banks[0].tensors.count(name))
+                s0_binding->BindInput(name.c_str(), *stage0_->banks[0].tensors.at(name)->value);
+              else
+                throw std::runtime_error("qwen38_graph: unsupported unified Stage 0 prefill input " + name);
+            }
+            for (const auto& name : f.stage0_outputs) {
+              if (name.rfind("present_mid.", 0) == 0) {
+                const std::string in_n = "past_key_values." + name.substr(12);
+                s0_binding->BindOutput(name.c_str(), *stage0_->banks[2].tensors.at(in_n)->value);
+              } else if (name.rfind("present_mid2.", 0) == 0) {
+                const std::string in_n = "past_key_values." + name.substr(13);
+                s0_binding->BindOutput(name.c_str(), *stage0_->banks[3].tensors.at(in_n)->value);
+              } else if (name.rfind("present_mid3.", 0) == 0) {
+                const std::string in_n = "past_key_values." + name.substr(13);
+                s0_binding->BindOutput(name.c_str(), *stage0_->banks[4].tensors.at(in_n)->value);
+              } else if (name.rfind("state_update.", 0) == 0) {
+                s0_binding->BindOutput(name.c_str(), *stage0_->state_update_tensors.at(name)->value);
+              } else if (name.rfind("present.", 0) == 0) {
+                const std::string in_n = "past_key_values." + name.substr(8);
+                OrtValue& val = stage0_->store.count(in_n)    ? *stage0_->store.at(in_n)->value
+                                : stage0_->shared.count(in_n) ? *stage0_->shared.at(in_n)->value
+                                                              : *stage0_->banks[1].tensors.at(in_n)->value;
+                s0_binding->BindOutput(name.c_str(), val);
+              } else if (auto bit = bspec_map.find(name); bit != bspec_map.end()) {
+                const auto* bspec = bit->second;
+                s0_binding->BindOutput(
+                    name.c_str(),
+                    s0_view(f.pipe_stage0_bridge_out[b].data() + br_offsets.at(name),
+                            bspec->ShapeFor(1, static_cast<int64_t>(m_c)),
+                            static_cast<ONNXTensorElementDataType>(bspec->elem_type)));
+              } else {
+                s0_binding->BindOutput(name.c_str(), *stage0_->memory_info);
+              }
+            }
+            f.stage0_dense->Run(f.stage0_run_options.get(), *s0_binding);
+            plane_.Check(plane_.memcpy_d2d(stage0_->banks[0].arena.data(), stage0_->banks[1].arena.data(),
+                                           stage0_->banks[0].arena.size(), stage0_->stream),
+                         "commit stage0 unified bank 0");
+            plane_.Check(plane_.memcpy_peer(f.pipe_stage1_bridge_in[b].data(), stage1_device_id_,
+                                            f.pipe_stage0_bridge_out[b].data(), stage0_->device_id,
+                                            br_bytes, stage0_->stream),
+                         "peer pipe bridge stage0 -> stage1");
+            plane_.Check(plane_.event_record(f.ev_s0_bridge_ready[b], stage0_->stream),
+                         "record pipe ev_s0_bridge_ready");
+          };
+        }
+        f.s0_worker_cv.notify_one();
+      };
+
+      // Prologue: prepare and launch chunk 0 on Stage 0.
+      prep_chunk(0);
+      SyncStream();
+      launch_s0(0);
+
+      for (size_t c_idx = 0; c_idx < chunks.size(); ++c_idx) {
+        wait_s0();
+        // Immediately prepare and launch chunk c_idx + 1 on Stage 0 so Stage 0 (GPU 1) overlaps 100% with Stage 1 (GPU 0).
+        if (c_idx + 1 < chunks.size()) {
+          prep_chunk(c_idx + 1);
+          launch_s0(c_idx + 1);
+        }
+
+        const int b = static_cast<int>(c_idx & 1);
+        const auto [lo_c, m] = chunks[c_idx];
+        const size_t pos = base + lo_c;
+        std::unordered_map<std::string, size_t> chunk_bridge_offsets;
+        (void)compute_bridge_layout(m, chunk_bridge_offsets);
+
+        plane_.Check(plane_.stream_wait_event(stream_, f.ev_s0_bridge_ready[b]), "stage1 wait pipe stage0");
+
+        auto binding = OrtIoBinding::Create(*f.dense);
+        std::vector<std::unique_ptr<OrtValue>> views;
+        auto view = [&](void* ptr, std::vector<int64_t> shape, ONNXTensorElementDataType type) -> OrtValue& {
+          size_t count = 1;
+          for (int64_t d : shape) count *= static_cast<size_t>(d);
+          views.push_back(OrtValue::CreateTensor(*memory_info_, ptr, count * Ort::SizeOf(type), shape, type));
+          return *views.back();
+        };
+        for (const auto& name : f.dense_inputs) {
+          if (name == "input_ids")
+            binding->BindInput(name.c_str(), view(d_tokens_.data() + 8 * pos, {1, int64_t(m)}, i64));
+          else if (name == "inputs_embeds")
+            binding->BindInput(name.c_str(), view(f.pipe_embeds[b].data(), {1, int64_t(m), embed_width}, bf16));
+          else if (name == "attention_mask")
+            binding->BindInput(name.c_str(), view(f.ones.data(), {1, int64_t(m)}, i64));
+          else if (name == "position_ids")
+            binding->BindInput(name.c_str(), view(d_arange64_.data() + 8 * pos, {1, int64_t(m)}, i64));
+          else if (name == "committed_length")
+            binding->BindInput(name.c_str(), view(f.pipe_idx[b].data() + 0, {1}, i32));
+          else if (name == "sequence_length_minus_one")
+            binding->BindInput(name.c_str(), view(f.pipe_idx[b].data() + 4, {1}, i32));
+          else if (name == "cumulative_sequence_lengths")
+            binding->BindInput(name.c_str(), view(f.pipe_idx[b].data() + 8, {2}, i32));
+          else if (name == "state_update_capture_count")
+            binding->BindInput(name.c_str(), view(f.pipe_idx[b].data() + 8, {1}, i32));
+          else if (name == ple_name)
+            binding->BindInput(name.c_str(), view(f.pipe_ples[b].data(), {1, int64_t(m), ple_width_}, bf16));
+          else if (fold_tensors_.count(name))
+            binding->BindInput(name.c_str(), *fold_tensors_.at(name)->value);
+          else if (name.rfind("head.past_key_values.0.", 0) == 0) {
+            const std::string sub = "past_key_values.0." + name.substr(23);
+            OrtValue& val = head_store_.count(sub) ? *head_store_.at(sub)->value : *head_banks_[0].tensors.at(sub)->value;
+            binding->BindInput(name.c_str(), val);
+          } else if (store_.count(name))
+            binding->BindInput(name.c_str(), *store_.at(name)->value);
+          else if (shared_.count(name))
+            binding->BindInput(name.c_str(), *shared_.at(name)->value);
+          else if (banks_[0].tensors.count(name))
+            binding->BindInput(name.c_str(), *banks_[0].tensors.at(name)->value);
+          else if (auto bit = bspec_map.find(name); bit != bspec_map.end()) {
+            const auto* bspec = bit->second;
+            binding->BindInput(
+                name.c_str(),
+                view(f.pipe_stage1_bridge_in[b].data() + chunk_bridge_offsets.at(name),
+                     bspec->ShapeFor(1, static_cast<int64_t>(m)),
+                     static_cast<ONNXTensorElementDataType>(bspec->elem_type)));
+          } else
+            throw std::runtime_error("qwen38_graph: unsupported unified target prefill input " + name);
+        }
+        const size_t tok_rows = std::min<size_t>(m, static_cast<size_t>(verify_rows_));
+        for (const auto& name : f.dense_outputs) {
+          if (name == "hidden_states" || name == "hidden_states_out")
+            binding->BindOutput(name.c_str(),
+                                view(d_prompt_hidden_.data() + (dflash_ ? 0 : pos * row_bytes),
+                                     {1, int64_t(m), hidden_width_}, bf16));
+          else if (name == "aux_hidden_states") {
+            if (!dflash_) throw std::runtime_error("Unexpected DFlash auxiliary prefill output");
+            binding->BindOutput(name.c_str(), view(d_dflash_prompt_.data(), {1, int64_t(m), int64_t(kDflashWidth)}, bf16));
+          } else if (name == "next_tokens")
+            binding->BindOutput(name.c_str(), view(f.scratch.data(), {1, int64_t(tok_rows)}, i64));
+          else if (const char* state_in = Qwen38FoldStateInput(name))
+            binding->BindOutput(name.c_str(), *fold_tensors_.at(state_in)->value);
+          else if (name == "validation.aggregate")
+            binding->BindOutput(name.c_str(), view(f.scratch.data() + 64, {int64_t(status_count_)}, i32));
+          else if (name == "present_position_ids")
+            binding->BindOutput(name.c_str(), *store_.at("past_position_ids")->value);
+          else if (name.rfind("present_mid.", 0) == 0) {
+            const std::string in_n = "past_key_values." + name.substr(12);
+            binding->BindOutput(name.c_str(), *banks_[2].tensors.at(in_n)->value);
+          } else if (name.rfind("present_mid2.", 0) == 0) {
+            const std::string in_n = "past_key_values." + name.substr(13);
+            binding->BindOutput(name.c_str(), *banks_[3].tensors.at(in_n)->value);
+          } else if (name.rfind("present_mid3.", 0) == 0) {
+            const std::string in_n = "past_key_values." + name.substr(13);
+            binding->BindOutput(name.c_str(), *banks_[4].tensors.at(in_n)->value);
+          } else if (name.rfind("state_update.", 0) == 0) {
+            binding->BindOutput(name.c_str(), *state_update_tensors_.at(name)->value);
+          } else if (name.rfind("present.", 0) == 0) {
+            const std::string in_n = "past_key_values." + name.substr(8);
+            OrtValue& val = store_.count(in_n)    ? *store_.at(in_n)->value
+                            : shared_.count(in_n) ? *shared_.at(in_n)->value
+                                                  : *banks_[1].tensors.at(in_n)->value;
+            binding->BindOutput(name.c_str(), val);
+          } else if (name.rfind("head.present_mid.0.", 0) == 0) {
+            const std::string sub = "past_key_values.0." + name.substr(19);
+            OrtValue& val = head_store_.count(sub) ? *head_store_.at(sub)->value : *head_banks_[2].tensors.at(sub)->value;
+            binding->BindOutput(name.c_str(), val);
+          } else if (name.rfind("head.present_mid2.0.", 0) == 0 || name.rfind("head.present_mid3.0.", 0) == 0) {
+            const std::string sub = "past_key_values.0." + name.substr(20);
+            OrtValue& val = head_store_.count(sub) ? *head_store_.at(sub)->value : *head_banks_[2].tensors.at(sub)->value;
+            binding->BindOutput(name.c_str(), val);
+          } else if (name.rfind("head.present_s1.0.", 0) == 0 || name.rfind("head.present_s2.0.", 0) == 0) {
+            const std::string sub = "past_key_values.0." + name.substr(18);
+            OrtValue& val = head_store_.count(sub) ? *head_store_.at(sub)->value : *head_banks_[1].tensors.at(sub)->value;
+            binding->BindOutput(name.c_str(), val);
+          } else if (name.rfind("head.present.0.", 0) == 0) {
+            const std::string sub = "past_key_values.0." + name.substr(15);
+            OrtValue& val = head_store_.count(sub) ? *head_store_.at(sub)->value : *head_banks_[1].tensors.at(sub)->value;
+            binding->BindOutput(name.c_str(), val);
+          } else {
+            binding->BindOutput(name.c_str(), *memory_info_);
+          }
+        }
+        run_hints_.ApplyRunConfigEntries(*f.run_options);
+        f.dense->Run(f.run_options.get(), *binding);
+        if (lo_c + m == n) SaveSamplingLogits(*binding, 0,
+                                              std::min<size_t>(m, static_cast<size_t>(verify_rows_)) - 1);
+        plane_.or_status(stream_, f.scratch.data() + 64, static_cast<int>(status_count_), ctl_.data());
+        plane_.Check(plane_.memcpy_d2d(banks_[0].arena.data(), banks_[1].arena.data(), banks_[0].arena.size(), stream_),
+                     "commit unified bank 0");
+        SyncStream();
+        f.dense_length += m;
+        if (dflash_ && (!token_samplers_[0] || SampledDflashActive(0))) {
+          const Qwen38DflashPromptFeatures::Chunk produced{pos, m};
+          if (const auto ingest = slot_dflash_prompt_[0].ChunkDone(produced, lo_c + m == n, total_expected)) {
+            Draft(d_dflash_prompt_.data(), ingest->rows, ingest->position, 0, false);
+          }
+        }
+      }
+      // Every chunk ran and the worker is idle: settle the one-shot notices, then restore the environment.
+      run_hints_.RunReturned(*pipe_env);
+      pipe_env.reset();
+      plane_.Check(plane_.memcpy_d2d(ctx_commit_.data(), f.pipe_ple_ctx.data(), 16, stream_), "commit pipe ple ctx");
+      ledger_.AdvancePrompt(n);
+      const size_t last_tok_idx = std::min<size_t>(last_m, static_cast<size_t>(verify_rows_)) - 1;
+      const size_t last_hidden_row = dflash_ ? (last_m - 1) : (ledger_.Length() - 1);
+      plane_.Check(plane_.memcpy_d2d(d_last_hidden_.data(), d_prompt_hidden_.data() + last_hidden_row * row_bytes,
+                                     row_bytes, stream_),
+                   "last hidden");
+      plane_.Check(plane_.memcpy_d2h(stage_host_ + 4, f.scratch.data() + 8 * last_tok_idx, 8, stream_),
+                   "read prediction");
+      SyncStream();
+      if (ReadCtl(5) != 0) CheckDeviceStatus("unified prefill", nullptr);
+      pending_ = static_cast<int32_t>(stage_host_[4]);
+      MutedPrefill(false);
+      slot_ledgers_[0] = ledger_;
+      slot_pending_[0] = pending_;
+      return;
+    }
+
     for (size_t lo = 0; lo < n;) {
       const size_t pos = base + lo;
       const size_t max_m = static_cast<size_t>(f.chunk);
@@ -836,12 +1421,152 @@ void Qwen38GraphEngine::FastAppend(std::span<const int32_t> tokens) {
       if (auto it = head_banks_[0].tensors.find("past_key_values.0.index_lengths"); it != head_banks_[0].tensors.end()) {
         plane_.Check(plane_.device_memset(it->second->ptr, 0, it->second->Bytes(), stream_), "zero muted head len");
       }
-      if (f.dense_info.HasInput("inputs_embeds")) {
+      if (f.dense_info.HasInput("inputs_embeds") ||
+          (stage0_ && f.stage0_dense_info.HasInput("inputs_embeds"))) {
         model_.RunCpuEmbedding(chunk.data() + lo, m, f.embeds_host.data());
-        plane_.Check(plane_.memcpy_h2d(f.embeds.data(), f.embeds_host.data(), m * embed_row_bytes, stream_),
-                     "upload inputs_embeds");
+        if (stage0_) {
+          ScopedPlaneDevice dev_guard{plane_, stage0_->device_id, "cudaSetDevice(stage0 embeds)"};
+          plane_.Check(plane_.memcpy_h2d(f.stage0_embeds.data(), f.embeds_host.data(), m * embed_row_bytes,
+                                         stage0_->stream),
+                       "upload stage0 inputs_embeds");
+        } else {
+          plane_.Check(plane_.memcpy_h2d(f.embeds.data(), f.embeds_host.data(), m * embed_row_bytes, stream_),
+                       "upload inputs_embeds");
+        }
       }
       SyncStream();
+      // Overlap the next prefill chunk's host PLE gather behind this chunk's GPU execution.
+      if (plane_.prefetch_ple_rows) {
+        bool prefill_ple_prefetch = true;
+        GetEnv("ORT_QWEN38_PREFILL_PLE_PREFETCH", prefill_ple_prefetch);
+        if (prefill_ple_prefetch) {
+          if (lo + m < n && m >= 2) {
+            const size_t next_m = std::min(max_m, n - (lo + m));
+            if (next_m >= 32) {
+              (void)plane_.prefetch_ple_rows(params_dev_.data(), chunk.data() + lo + m, static_cast<int>(next_m),
+                                             chunk[lo + m - 2], chunk[lo + m - 1]);
+            }
+          } else if (lo + m == n && next_ple_tokens.size() >= 32) {
+            (void)plane_.prefetch_ple_rows(params_dev_.data(), next_ple_tokens.data(),
+                                           static_cast<int>(next_ple_tokens.size()), next_ple_ctx0, next_ple_ctx1);
+            next_ple_tokens.clear();
+          }
+        }
+      }
+
+      std::unordered_map<std::string, size_t> chunk_bridge_offsets;
+      size_t chunk_bridge_bytes = 0;
+      if (stage0_) {
+        for (const auto& bspec : model_.bridge_specs_) {
+          chunk_bridge_bytes = ((chunk_bridge_bytes + 255) & ~size_t{255});
+          chunk_bridge_offsets.emplace(bspec.name, chunk_bridge_bytes);
+          chunk_bridge_bytes += bspec.BytesFor(1, static_cast<int64_t>(m));
+        }
+        chunk_bridge_bytes = ((std::max<size_t>(chunk_bridge_bytes, 256) + 255) & ~size_t{255});
+
+        // Copy chunk tokens, metadata, and PLE embeddings from Stage 1 GPU -> Stage 0 GPU, then run Stage 0 prefill.
+        plane_.Check(plane_.memcpy_peer(f.stage0_tokens.data(), stage0_->device_id, d_tokens_.data() + 8 * pos,
+                                        stage1_device_id_, m * 8, stream_),
+                     "peer prefill tokens");
+        plane_.Check(plane_.memcpy_peer(f.stage0_idx.data(), stage0_->device_id, f.idx.data(),
+                                        stage1_device_id_, 16, stream_),
+                     "peer prefill idx");
+        plane_.Check(plane_.memcpy_peer(f.stage0_ples.data(), stage0_->device_id, f.ples.data(),
+                                        stage1_device_id_, m * static_cast<size_t>(ple_width_) * 2, stream_),
+                     "peer prefill ples");
+        plane_.Check(plane_.event_record(stage0_->ev_inputs_ready, stream_), "record prefill ev_inputs_ready");
+
+        {
+          ScopedPlaneDevice s0_guard{plane_, stage0_->device_id, "cudaSetDevice(stage0 prefill)"};
+          plane_.Check(plane_.stream_wait_event(stage0_->stream, stage0_->ev_inputs_ready), "stage0 wait prefill inputs");
+
+          auto s0_binding = OrtIoBinding::Create(*f.stage0_dense);
+          std::vector<std::unique_ptr<OrtValue>> s0_views;
+          auto s0_view = [&](void* ptr, std::vector<int64_t> shape, ONNXTensorElementDataType type) -> OrtValue& {
+            size_t count = 1;
+            for (int64_t d : shape) count *= static_cast<size_t>(d);
+            s0_views.push_back(
+                OrtValue::CreateTensor(*stage0_->memory_info, ptr, count * Ort::SizeOf(type), shape, type));
+            return *s0_views.back();
+          };
+          for (const auto& name : f.stage0_inputs) {
+            if (name == "input_ids")
+              s0_binding->BindInput(name.c_str(), s0_view(f.stage0_tokens.data(), {1, int64_t(m)}, i64));
+            else if (name == "inputs_embeds")
+              s0_binding->BindInput(name.c_str(), s0_view(f.stage0_embeds.data(), {1, int64_t(m), embed_width}, bf16));
+            else if (name == "attention_mask")
+              s0_binding->BindInput(name.c_str(), s0_view(f.stage0_ones.data(), {1, int64_t(m)}, i64));
+            else if (name == "position_ids")
+              s0_binding->BindInput(name.c_str(), s0_view(f.stage0_arange64.data() + 8 * pos, {1, int64_t(m)}, i64));
+            else if (name == "committed_length")
+              s0_binding->BindInput(name.c_str(), s0_view(f.stage0_idx.data() + 0, {1}, i32));
+            else if (name == "sequence_length_minus_one")
+              s0_binding->BindInput(name.c_str(), s0_view(f.stage0_idx.data() + 4, {1}, i32));
+            else if (name == "cumulative_sequence_lengths")
+              s0_binding->BindInput(name.c_str(), s0_view(f.stage0_idx.data() + 8, {2}, i32));
+            else if (name == "state_update_capture_count")
+              s0_binding->BindInput(name.c_str(), s0_view(f.stage0_idx.data() + 8, {1}, i32));
+            else if (name == ple_name)
+              s0_binding->BindInput(name.c_str(), s0_view(f.stage0_ples.data(), {1, int64_t(m), ple_width_}, bf16));
+            else if (stage0_->store.count(name))
+              s0_binding->BindInput(name.c_str(), *stage0_->store.at(name)->value);
+            else if (stage0_->shared.count(name))
+              s0_binding->BindInput(name.c_str(), *stage0_->shared.at(name)->value);
+            else if (stage0_->banks[0].tensors.count(name))
+              s0_binding->BindInput(name.c_str(), *stage0_->banks[0].tensors.at(name)->value);
+            else
+              throw std::runtime_error("qwen38_graph: unsupported unified Stage 0 prefill input " + name);
+          }
+          std::unordered_map<std::string, const Qwen38BridgeTensorSpec*> bspec_map;
+          for (const auto& bspec : model_.bridge_specs_) bspec_map.emplace(bspec.name, &bspec);
+          for (const auto& name : f.stage0_outputs) {
+            if (name.rfind("present_mid.", 0) == 0) {
+              const std::string in_n = "past_key_values." + name.substr(12);
+              s0_binding->BindOutput(name.c_str(), *stage0_->banks[2].tensors.at(in_n)->value);
+            } else if (name.rfind("present_mid2.", 0) == 0) {
+              const std::string in_n = "past_key_values." + name.substr(13);
+              s0_binding->BindOutput(name.c_str(), *stage0_->banks[3].tensors.at(in_n)->value);
+            } else if (name.rfind("present_mid3.", 0) == 0) {
+              const std::string in_n = "past_key_values." + name.substr(13);
+              s0_binding->BindOutput(name.c_str(), *stage0_->banks[4].tensors.at(in_n)->value);
+            } else if (name.rfind("state_update.", 0) == 0) {
+              s0_binding->BindOutput(name.c_str(), *stage0_->state_update_tensors.at(name)->value);
+            } else if (name.rfind("present.", 0) == 0) {
+              const std::string in_n = "past_key_values." + name.substr(8);
+              OrtValue& val = stage0_->store.count(in_n)    ? *stage0_->store.at(in_n)->value
+                              : stage0_->shared.count(in_n) ? *stage0_->shared.at(in_n)->value
+                                                            : *stage0_->banks[1].tensors.at(in_n)->value;
+              s0_binding->BindOutput(name.c_str(), val);
+            } else if (auto bit = bspec_map.find(name); bit != bspec_map.end()) {
+              const auto* bspec = bit->second;
+              uint8_t* const s0_br_base =
+                  f.stage0_bridge_out.size() > 0 ? f.stage0_bridge_out.data() : f.pipe_stage0_bridge_out[0].data();
+              s0_binding->BindOutput(
+                  name.c_str(),
+                  s0_view(s0_br_base + chunk_bridge_offsets.at(name),
+                          bspec->ShapeFor(1, static_cast<int64_t>(m)),
+                          static_cast<ONNXTensorElementDataType>(bspec->elem_type)));
+            } else {
+              s0_binding->BindOutput(name.c_str(), *stage0_->memory_info);
+            }
+          }
+          RunSession(*f.stage0_dense, f.run_options.get(), *s0_binding, &prompt_run);
+          plane_.Check(plane_.memcpy_d2d(stage0_->banks[0].arena.data(), stage0_->banks[1].arena.data(),
+                                         stage0_->banks[0].arena.size(), stage0_->stream),
+                       "commit stage0 unified bank 0");
+          uint8_t* const s0_br_base =
+              f.stage0_bridge_out.size() > 0 ? f.stage0_bridge_out.data() : f.pipe_stage0_bridge_out[0].data();
+          uint8_t* const s1_br_base =
+              f.stage1_bridge_in.size() > 0 ? f.stage1_bridge_in.data() : f.pipe_stage1_bridge_in[0].data();
+          plane_.Check(plane_.memcpy_peer(s1_br_base, stage1_device_id_,
+                                          s0_br_base, stage0_->device_id,
+                                          chunk_bridge_bytes, stage0_->stream),
+                       "peer prefill bridge stage0 -> stage1");
+          plane_.Check(plane_.event_record(stage0_->ev_stage0_done, stage0_->stream), "record prefill ev_stage0_done");
+        }
+
+        plane_.Check(plane_.stream_wait_event(stream_, stage0_->ev_stage0_done), "stage1 wait prefill stage0");
+      }
 
       auto binding = OrtIoBinding::Create(*f.dense);
       std::vector<std::unique_ptr<OrtValue>> views;
@@ -851,6 +1576,10 @@ void Qwen38GraphEngine::FastAppend(std::span<const int32_t> tokens) {
         views.push_back(OrtValue::CreateTensor(*memory_info_, ptr, count * Ort::SizeOf(type), shape, type));
         return *views.back();
       };
+      std::unordered_map<std::string, const Qwen38BridgeTensorSpec*> s1_bspec_map;
+      if (stage0_) {
+        for (const auto& bspec : model_.bridge_specs_) s1_bspec_map.emplace(bspec.name, &bspec);
+      }
       for (const auto& name : f.dense_inputs) {
         if (name == "input_ids")
           binding->BindInput(name.c_str(), view(d_tokens_.data() + 8 * pos, {1, int64_t(m)}, i64));
@@ -882,7 +1611,16 @@ void Qwen38GraphEngine::FastAppend(std::span<const int32_t> tokens) {
           binding->BindInput(name.c_str(), *shared_.at(name)->value);
         else if (banks_[0].tensors.count(name))
           binding->BindInput(name.c_str(), *banks_[0].tensors.at(name)->value);
-        else
+        else if (auto bit = s1_bspec_map.find(name); bit != s1_bspec_map.end()) {
+          const auto* bspec = bit->second;
+          uint8_t* const s1_br_base =
+              f.stage1_bridge_in.size() > 0 ? f.stage1_bridge_in.data() : f.pipe_stage1_bridge_in[0].data();
+          binding->BindInput(
+              name.c_str(),
+              view(s1_br_base + chunk_bridge_offsets.at(name),
+                   bspec->ShapeFor(1, static_cast<int64_t>(m)),
+                   static_cast<ONNXTensorElementDataType>(bspec->elem_type)));
+        } else
           throw std::runtime_error("qwen38_graph: unsupported unified target prefill input " + name);
       }
       const size_t tok_rows = std::min<size_t>(m, static_cast<size_t>(verify_rows_));
@@ -938,12 +1676,15 @@ void Qwen38GraphEngine::FastAppend(std::span<const int32_t> tokens) {
         }
       }
       RunSession(*f.dense, f.run_options.get(), *binding, &prompt_run);
+      if (lo + m == n) SaveSamplingLogits(*binding, 0,
+                                          std::min<size_t>(m, static_cast<size_t>(verify_rows_)) - 1);
       plane_.or_status(stream_, f.scratch.data() + 64, static_cast<int>(status_count_), ctl_.data());
       plane_.Check(plane_.memcpy_d2d(banks_[0].arena.data(), banks_[1].arena.data(), banks_[0].arena.size(), stream_),
                    "commit unified bank 0");
       SyncStream();
       f.dense_length += m;
-      if (dflash_) {
+      max_warmed_prefill_chunk_ = std::max(max_warmed_prefill_chunk_, m);
+      if (dflash_ && (!token_samplers_[0] || SampledDflashActive(0))) {
         const Qwen38DflashPromptFeatures::Chunk produced{pos, m};
         if (const auto ingest = slot_dflash_prompt_[0].ChunkDone(produced, lo + m == n, total_expected)) {
           Draft(d_dflash_prompt_.data(), ingest->rows, ingest->position, 0, false);
@@ -1047,6 +1788,9 @@ void Qwen38GraphEngine::FastAppend(std::span<const int32_t> tokens) {
   if (shape.back() != vocab_) throw std::runtime_error("qwen38_graph: unexpected dense logits shape");
   const auto logits_type = shape_info->GetElementType();
   const size_t logits_row_bytes = static_cast<size_t>(vocab_) * Qwen38DenseLogitsElementBytes(logits_type);
+  if (token_samplers_[0]) {
+    sampling_logits_[0] = ReadLogits(f.logits->GetTensorMutableRawData(), logits_type, rows - 1);
+  }
   std::vector<uint8_t> raw(logits_row_bytes);
   plane_.Check(plane_.memcpy_d2h(raw.data(), static_cast<uint8_t*>(f.logits->GetTensorMutableRawData()) + (rows - 1) * logits_row_bytes,
                                  raw.size(), stream_),
