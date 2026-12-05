@@ -2558,6 +2558,128 @@ TEST_F(FixedStatePoolTest, DirectBindingsMixPartialAndFullAcceptance) {
   ExpectInputRows(reservation, 1, 77.0f);
 }
 
+class DeferredFixedStatePoolTest : public FixedStatePoolTest {
+ protected:
+  void SetUp() override { model_ = LoadSyntheticHybridDeferredModel(); }
+
+  // Runs one deferred verify step for a resident request: the operators would leave the
+  // post-pending state (`state`) in the output and capture `draft_count + 1` transitions.
+  void RunDeferredVerify(FixedStatePool& pool, const void* request_id, size_t committed,
+                         size_t draft_count, float state, size_t kept_tokens) {
+    auto reservation = pool.Reserve(One(request_id, committed + draft_count + 1, draft_count));
+    ASSERT_TRUE(reservation.UsesDirectBindings());
+    for (const auto& binding : reservation.Bindings()) {
+      ASSERT_NE(binding.pending_count, nullptr);
+      EXPECT_EQ(binding.state_update_capture_count->GetTensorData<int32_t>()[0],
+                static_cast<int32_t>(draft_count + 1));
+    }
+    FillStagedRows(reservation, 0, state);
+    FillCaptures(reservation);
+    if (kept_tokens != 0) {
+      reservation.CommitPrefix(0, draft_count + 1, kept_tokens);
+    }
+    reservation.Commit();
+  }
+
+  static void FillCaptures(FixedStateReservation& reservation) {
+    for (const auto& binding : reservation.Bindings()) {
+      if (binding.state_update_kind == Config::Model::Decoder::StateUpdateKind::CausalConv) {
+        FillConvUpdates(binding, 0, kConvValues);
+      } else {
+        FillGdnUpdates(binding, 0, kDecay, kKey, kDelta);
+      }
+    }
+  }
+
+  static constexpr std::array<float, 6> kConvValues{10.0f, 11.0f, 20.0f, 21.0f, 30.0f, 31.0f};
+  static constexpr std::array<float, 6> kDecay{0.5f, 0.25f, 1.0f, 0.5f, 1.0f, 1.0f};
+  static constexpr std::array<float, 6> kKey{2.0f, 3.0f, 4.0f, 5.0f, 1.0f, 1.0f};
+  static constexpr std::array<float, 12> kDelta{
+      1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  // State 4.0 after the first two captured transitions above.
+  static constexpr std::array<float, 6> kTwoStepConv{4.0f, 10.0f, 20.0f, 4.0f, 11.0f, 21.0f};
+  static constexpr std::array<float, 8> kTwoStepGdn{
+      24.0f, 30.0f, 30.0f, 38.0f, 31.5f, 40.0f, 36.5f, 46.5f};
+};
+
+TEST_F(DeferredFixedStatePoolTest, VerifyLeavesAcceptedPrefixPendingForTheNextStep) {
+  auto pool = MakePool(1);
+  MakeResident(*pool, kRequestA, 1.0f);
+  RunDeferredVerify(*pool, kRequestA, /*committed=*/1, /*draft_count=*/2, /*state=*/4.0f,
+                    /*kept_tokens=*/2);
+  EXPECT_EQ(pool->CommittedTokens(pool->HandleFor(kRequestA)), 3u);
+
+  // The next step reads the stored post-pending state plus the accepted prefix to fold in.
+  auto reservation = pool->Reserve(One(kRequestA, 4));
+  ASSERT_TRUE(reservation.UsesDirectBindings());
+  ExpectInputRows(reservation, 0, 4.0f);
+  for (const auto& binding : reservation.Bindings()) {
+    EXPECT_EQ(binding.pending_count->GetTensorData<int32_t>()[0], 2);
+    if (binding.state_update_kind == Config::Model::Decoder::StateUpdateKind::CausalConv) {
+      ASSERT_NE(binding.pending_value, nullptr);
+      const auto* pending = binding.pending_value->GetTensorData<float>();
+      EXPECT_TRUE(std::equal(kConvValues.begin(), kConvValues.end(), pending));
+    } else {
+      ASSERT_NE(binding.pending_capsule, nullptr);
+      const auto* pending = binding.pending_capsule->GetTensorData<float>();
+      EXPECT_TRUE(std::equal(kDecay.begin(), kDecay.end(), pending));
+      EXPECT_TRUE(std::equal(kDelta.begin(), kDelta.end(), pending + kDecay.size() + kKey.size()));
+    }
+  }
+}
+
+TEST_F(DeferredFixedStatePoolTest, FullAcceptanceLeavesEveryCaptureAndPlainCommitClearsIt) {
+  auto pool = MakePool(1);
+  MakeResident(*pool, kRequestA, 1.0f);
+  RunDeferredVerify(*pool, kRequestA, 1, 2, 4.0f, /*kept_tokens=*/0);
+  EXPECT_EQ(pool->CommittedTokens(pool->HandleFor(kRequestA)), 4u);
+  {
+    auto reservation = pool->Reserve(One(kRequestA, 5));
+    EXPECT_EQ(reservation.Bindings()[0].pending_count->GetTensorData<int32_t>()[0], 3);
+    // An ordinary step folds the pending transitions itself, so its output is the full state.
+    FillStagedRows(reservation, 0, 9.0f);
+    reservation.Commit();
+  }
+  auto reservation = pool->Reserve(One(kRequestA, 6));
+  EXPECT_EQ(reservation.Bindings()[0].pending_count->GetTensorData<int32_t>()[0], 0);
+  ExpectInputRows(reservation, 0, 9.0f);
+}
+
+// A capturing step that cannot defer replays from its input at commit, so the pool materializes the
+// pending prefix into that input first.
+TEST_F(DeferredFixedStatePoolTest, NonDeferredCaptureMaterializesPendingInput) {
+  auto pool = MakePool(1);
+  MakeResident(*pool, kRequestA, 1.0f);
+  RunDeferredVerify(*pool, kRequestA, 1, 2, 4.0f, 2);
+  // draft_count + 1 exceeds the capture capacity, so this verify is not deferred.
+  auto reservation = pool->Reserve(One(kRequestA, 7, 3));
+  ASSERT_TRUE(reservation.UsesDirectBindings());
+  EXPECT_EQ(reservation.Bindings()[0].state_update_capture_count->GetTensorData<int32_t>()[0], 3);
+  for (const auto& binding : reservation.Bindings()) {
+    EXPECT_EQ(binding.pending_count->GetTensorData<int32_t>()[0], 0);
+  }
+  ExpectInputRow(reservation.Bindings()[0], 0, kTwoStepConv);
+  ExpectInputRow(reservation.Bindings()[1], 0, kTwoStepConv);
+  ExpectInputRow(reservation.Bindings()[2], 0, kTwoStepGdn);
+  ExpectInputRow(reservation.Bindings()[3], 0, kTwoStepGdn);
+}
+
+TEST_F(DeferredFixedStatePoolTest, PrefixCheckpointIncludesPendingTransitions) {
+  FixedStatePool pool{model_, /*capacity=*/2, /*prefix_checkpoint_capacity=*/1};
+  MakeResident(pool, kRequestA, 1.0f);
+  RunDeferredVerify(pool, kRequestA, 1, 2, 4.0f, 2);
+  auto checkpoint = pool.CapturePrefixCheckpoint(kRequestA);
+  ASSERT_NE(checkpoint, nullptr);
+  const std::array<FixedStateReservationRequest, 1> requests{
+      FixedStateReservationRequest{kRequestB, /*target_tokens=*/4, /*capture_count=*/0, checkpoint}};
+  auto reservation = pool.Reserve(requests);
+  ExpectInputRow(reservation.Bindings()[0], 0, kTwoStepConv);
+  ExpectInputRow(reservation.Bindings()[2], 0, kTwoStepGdn);
+  for (const auto& binding : reservation.Bindings()) {
+    EXPECT_EQ(binding.pending_count->GetTensorData<int32_t>()[0], 0);
+  }
+}
+
 TEST_F(FixedStatePoolTest, DirectBindingStorageOutlivesPool) {
   std::optional<FixedStateReservation> reservation;
   {

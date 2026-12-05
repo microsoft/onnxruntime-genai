@@ -1,0 +1,28 @@
+# PrismML Ternary Bonsai 2.5 27B (`PTQ1_0`) ONNX Export
+
+`build_package_gguf.py` exports `prism-ml/Ternary-Bonsai-2.5-27B-GGUF` (`PTQ1_0` and `PTQ1_0-mtp`)
+to an ONNX Runtime GenAI package (`model.type = "qwen3_5_text"`) using:
+
+- `com.microsoft::GatherPacked` (`packed_type = 143` `PTQ1_0`) + `com.microsoft::FastWalshHadamard` (`post_scale = signs_5120`, `block_size = 1024`) for the Hadamard-latent token embedding table (`token_embd.weight`).
+- `com.microsoft::MatMulPacked` (`packed_type = 143` `PTQ1_0`) for all 64 trunk layers' ternary projections and `output.weight`, pointing zero-copy into the `.gguf` file. The input Hadamard is folded into each projection (`input_hadamard_block_size = 1024`, input 5 `input_hadamard_signs = signs_K`), which the CUDA PTQ1_0 kernels apply inside their INT8 activation quantization with results identical to a separate `com.microsoft::FastWalshHadamard` node. Pass `--no-fuse-hadamard` to export the separate shared `FastWalshHadamard` (`pre_scale = signs_K`, `block_size = 1024`) nodes instead, e.g. for an ONNX Runtime build whose `MatMulPacked` predates `input_hadamard_block_size`.
+- Optional 1-layer self-speculative `mtp.onnx` (`packed_type = 2` `Q4_0` projections + shared `token_embd.weight` and `output.weight`) when exporting `-mtp.gguf`.
+
+## Usage
+
+```powershell
+# Base PTQ1_0 target package (synthesizes tokenizer.json from GGUF metadata automatically):
+python .\build_package_gguf.py `
+  --gguf D:\git\Ternary-Bonsai-2.5-27B-GGUF\Ternary-Bonsai-2.5-27B-PTQ1_0.gguf `
+  --output D:\models\Ternary-Bonsai-2.5-27B-PTQ1_0-ONNX
+
+# MTP variant (builds both model.onnx and mtp.onnx):
+python .\build_package_gguf.py `
+  --gguf D:\git\Ternary-Bonsai-2.5-27B-GGUF\Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf `
+  --output D:\models\Ternary-Bonsai-2.5-27B-PTQ1_0-MTP-ONNX
+```
+
+## Unit tests
+
+```powershell
+python -m unittest -v test_build_package_gguf
+```

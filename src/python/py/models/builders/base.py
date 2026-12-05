@@ -540,6 +540,9 @@ class Model:
         # transitions (a conv value plus a recurrent capsule per layer) that the engine replays to land
         # on any accepted prefix. 0 (the default) omits the capture I/O entirely.
         self.context_length_attrs["state_update_capacity"] = int(self.extra_options.get("state_update_capacity", 0))
+        # The next verify step commits the accepted prefix of those transitions itself (pending_state_update
+        # inputs), so the engine skips its separate replay pass.
+        self.context_length_attrs["deferred_state_update"] = bool(self.extra_options.get("deferred_state_update", False))
 
         # Zero lets the runtime choose the EP-specific number of positions retained beyond the window.
         self.context_length_attrs["window_kv_cache_slack"] = 0
@@ -1451,6 +1454,12 @@ class Model:
             inputs["state_update_capture_count"] = self.input_names["state_update.capture_count"]
         if "state_update.active" in self.input_names:
             inputs["state_update_active"] = self.input_names["state_update.active"]
+        if "state_update.pending_count" in self.input_names:
+            inputs["state_update_pending_count"] = self.input_names["state_update.pending_count"]
+        if "past_state_update.conv_value" in self.input_names:
+            inputs["past_state_update_conv_value_names"] = "past_state_update.%d.conv_value"
+        if "past_state_update.recurrent_capsule" in self.input_names:
+            inputs["past_state_update_recurrent_capsule_names"] = "past_state_update.%d.recurrent_capsule"
 
         # Create outputs dict
         outputs = {}
@@ -2939,6 +2948,12 @@ class Model:
             inputs.append(kwargs["state_update_capture_count"])
             if kwargs.get("state_update_active"):
                 inputs.append(kwargs["state_update_active"])
+        if kwargs.get("pending_state_update"):
+            if not state_update_capacity:
+                raise ValueError("pending_state_update requires state_update_capacity")
+            # Inputs 11 and 12 follow the optional slots this emitter leaves empty.
+            inputs.extend([""] * (11 - len(inputs)))
+            inputs.extend([kwargs["pending_state_update"], kwargs["state_update_pending_count"]])
 
         output = f"{name}/output_0"
         present_conv = kwargs["present_conv_state"]
@@ -5066,6 +5081,10 @@ class Model:
                     "state_update_capture_count and state_update_active are required when state_update_capacity is set"
                 )
             inputs.extend([state_update_capture_count, state_update_active])
+        if kwargs.get("pending_state_update"):
+            if not state_update_capacity:
+                raise ValueError("pending_state_update requires state_update_capacity")
+            inputs.extend([kwargs["pending_state_update"], kwargs["state_update_pending_count"]])
 
         output = f"{name}/output_0"
         present_recurrent = kwargs["present_recurrent_state"]

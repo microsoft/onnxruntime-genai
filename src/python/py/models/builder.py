@@ -220,6 +220,7 @@ def check_extra_options(
         "enable_cuda_fpa_intb_gemm",
         "exclude_mtp",
         "use_device_allocator_for_initializers",
+        "deferred_state_update",
     ]
 
     for key in bools:
@@ -1177,6 +1178,9 @@ def get_args():
                 state_update_capacity = Number of compact Qwen3.5/3.8 state updates to capture. Default is 0 (disabled).
                     Must be an integer from 0 through 8 and requires use_paged_attention=true. Engine compact
                     replay supports CPU, CUDA, and WebGPU; WebGPU stages partial-acceptance replay through CPU.
+                deferred_state_update = Let the next verify step commit the accepted prefix of the previous step's
+                    compact state updates (pending_state_update / pending_count inputs) instead of a separate
+                    replay pass. Default is false. Requires a nonzero state_update_capacity and the CUDA EP.
                 state_window = Configure hybrid Qwen recurrent/conv state history. Default is 0 (disabled).
                     Must be a non-negative integer. For MTP verification, W must be at least num_speculative_tokens + 1.
                     GatedDeltaNet accepts 0 or 2..9. A nonzero window sets state_update_capacity=W-1;
