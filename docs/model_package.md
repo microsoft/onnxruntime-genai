@@ -299,6 +299,13 @@ effective host memory, a `minimum_available_host_memory_bytes` above another pro
 `overlay` is typed and may contain any subset of these fields:
 
 - `model.decoder.filename`
+- `model.embedding.filename`
+- `model.dflash2.filename`
+
+  Embedding and DFlash2 filename overrides select matching graphs when a decoder
+  variant changes activation precision. Their other base configuration fields,
+  including shared initializers and tensor bindings, remain unchanged. Filenames
+  must be non-empty package-relative paths; these overrides do not disable components.
 - `model.decoder.session_options`: an object of string-valued ORT session config entries (for example
   `"session.moe.offload.mode": "required"`) that replace or add to the entries of the same name in
   the base `model.decoder.session_options`. A path-valued entry is resolved the same way as in the base

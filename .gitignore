@@ -8,6 +8,7 @@
 *obj/
 src/csharp/AssemblyInfo.cs
 /ort
+/ort_home*
 /build
 /build-local-ext/
 /build-pin-verification/
