@@ -11,9 +11,16 @@ import json
 import os
 from pathlib import Path
 
-
 VARIANTS = (
-    "fp16", "int8", "bf16", "bf16k_fp16v", "int8_g64", "int8_token_head", "fp8_row", "nvfp4_g16", "k8v4",
+    "fp16",
+    "int8",
+    "bf16",
+    "bf16k_fp16v",
+    "int8_g64",
+    "int8_token_head",
+    "fp8_row",
+    "nvfp4_g16",
+    "k8v4",
 )
 # Package suffixes that predate a preset rename keep their directory name.
 PRESET_FOR_VARIANT = {"fp8_row": "fp8_token_head"}
@@ -25,8 +32,7 @@ def build_packages(source: Path, output_root: Path, variants=VARIANTS) -> dict[s
     profile = next(p for p in original["runtime_profiles"] if p["id"] == "gpu-24g-256k-int8kv-offload")
     offload_options = profile["overlay"]["model"]["decoder"]["session_options"]
     graph_hashes = {
-        name: hashlib.sha256((source / name).read_bytes()).hexdigest()
-        for name in ("model.onnx", "model_int8kv.onnx")
+        name: hashlib.sha256((source / name).read_bytes()).hexdigest() for name in ("model.onnx", "model_int8kv.onnx")
     }
     packages = {}
     for variant in variants:
