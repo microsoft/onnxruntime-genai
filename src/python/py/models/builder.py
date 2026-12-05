@@ -247,7 +247,7 @@ def check_extra_options(
         # The kernel packs every captured transition into one fixed-width capsule per layer, so the
         # number of tokens a single forward can record is bounded by that capsule. Keep this limit
         # synchronized with kMaxStateUpdateCapacity in src/config.cpp and the model-builder README.
-        max_state_update_capacity = 8
+        max_state_update_capacity = 32
         message = f"state_update_capacity must be an integer from 0 through {max_state_update_capacity}."
         try:
             state_update_capacity = int(extra_options["state_update_capacity"])
@@ -260,12 +260,12 @@ def check_extra_options(
         extra_options["state_update_capacity"] = state_update_capacity
 
     if "max_draft_tokens" in extra_options:
-        message = "max_draft_tokens must be an integer between 1 and 16."
+        message = "max_draft_tokens must be an integer between 1 and 31."
         try:
             max_draft_tokens = int(str(extra_options["max_draft_tokens"]).strip())
         except (TypeError, ValueError) as e:
             raise ValueError(message) from e
-        if not 1 <= max_draft_tokens <= 16:
+        if not 1 <= max_draft_tokens <= 31:
             raise ValueError(message)
         extra_options["max_draft_tokens"] = max_draft_tokens
 

@@ -1038,6 +1038,42 @@ alongside that turn's stop controller, guidance cursor, and pending reseed. Elig
 so a proposal produced under one turn's guidance, minimum, repetition penalty, and n-gram blocking
 can never be verified under a later turn that resolved a different policy.
 
+### Irregular draft trees (UBTree)
+
+In addition to linear draft chains, a decode-ready request can verify an irregular rooted draft
+tree in a single target pass. UBTree verification is enabled either when `Request::SetDraftTree`
+stages an explicit tree (`tokens`, topological `parent_ids` with root `-1` at node `0`, positive
+child `depths`, and optional per-node `TargetTokenSelection` distributions for sampled ratio
+verification) or automatically when `model.dflash2.tree_budget > 0` builds a top-scoring supertree
+from the DFlash 2 candidate lattice (`BuildUbTreeProposal` for greedy turns,
+`SampleUbTreeProposal` for sampled turns).
+
+Target verification requires the decoder graph to expose the `int32[total_tokens]`
+`model.decoder.inputs.tree_parent_ids` tensor (`-1` at a tree root, `0..W-2` for intra-request
+parent offsets, and `-2` for non-tree requests in the same packed batch). Scheduling a draft tree
+against a target model that omits `tree_parent_ids` is rejected before execution rather than
+falling back to linear prefix semantics. Each request's verification tree is bounded to at most
+**32 packed nodes** (`kMaxDraftTokensPerStep + 1`: the request's mandatory anchor token at node `0`
+plus up to 31 draft nodes), matching the 32-bit ancestor-mask capacity of the CUDA tree attention,
+causal-conv, and GatedDeltaNet kernels.
+
+Verification walks from root node `0` down child edges (`parent_ids[child] == cur`), accepting
+matching greedy children or performing multi-draft residual rejection sampling across sibling
+proposals until a mismatch, stop token, or turn token budget is reached, and emits the accepted
+tokens plus the target correction/bonus token. Because the accepted root-to-node path
+`accepted_nodes = [0, n_1, n_2, ...]` need not occupy contiguous packed indices `0, 1, 2, ...`,
+`CacheStepReservation::CommitTreePath` compacts state in place before narrowing the reservation to
+`accepted_nodes.size()` slots:
+
+- **Fixed state (`FixedStatePool`)**: replays only the compact convolution and recurrent state
+  transitions at `accepted_nodes` in root-to-leaf order into the request's committed slot.
+- **Paged KV and scale caches (`PagedKeyValueCache`)**: `DeviceInterface::CompactTableRows` copies
+  each non-identity accepted node `accepted_nodes[j]` (`j >= 1`) from `past_slots + accepted_nodes[j]`
+  into `past_slots + j`, resolving full-attention layers through the primary block table and
+  sliding-window KV/scale layers through `FillWindowBlockTable` ring addressing, and similarly
+  compacts `aux_hidden_states` rows for subsequent block-drafter conditioning, followed by
+  `CommitPrefix(request_id, step_tokens, accepted_nodes.size())`.
+
 ### Engine-hosted MTP head: operational contract
 
 `model.mtp` turns the head on automatically for every request the dynamic Engine decodes when

@@ -1419,9 +1419,9 @@ def validate_runtime_config(runtime_config: dict[str, Any], generated_config: di
         if (
             isinstance(max_draft_tokens, bool)
             or not isinstance(max_draft_tokens, int)
-            or not 1 <= max_draft_tokens <= 16
+            or not 1 <= max_draft_tokens <= 31
         ):
-            raise ValueError("runtime_config.speculative.max_draft_tokens must be an integer between 1 and 16")
+            raise ValueError("runtime_config.speculative.max_draft_tokens must be an integer between 1 and 31")
         generated_model = generated_config.get("model", {})
         capacities = [
             component["num_draft_tokens"]

@@ -52,16 +52,19 @@ class CompositeCacheStepReservation final : public CacheStepReservation {
           entry.prefix_match.get(),
       });
       if (fixed_state_pool) {
+        const bool is_tree = entry.draft_token_count != 0 && entry.request && entry.request->HasDraftTree();
+        const size_t capture_cnt = is_tree ? entry.unprocessed_token_count : entry.draft_token_count;
         // Fixed and paged track the same per-request cache-slot boundary: the fixed target_tokens
         // mirror the paged target so both commit at one token boundary. The pool infers resident
         // vs. new ownership itself, so no newly_admitted flag is passed.
         fixed_requests.push_back(FixedStateReservationRequest{
             entry.request_id,
             entry.target_cache_slots,
-            entry.draft_token_count,
+            capture_cnt,
             entry.prefix_match
                 ? entry.prefix_match->fixed_state_checkpoint
                 : nullptr,
+            is_tree,
         });
       }
       if (entry.newly_admitted) {
@@ -122,6 +125,45 @@ class CompositeCacheStepReservation final : public CacheStepReservation {
       fixed_reservation_->CommitPrefix(row, step_tokens, kept_tokens);
     }
     paged_reservation_->CommitPrefix(request_id, step_tokens, kept_tokens);
+  }
+
+  void CommitTreePath(size_t row, const void* request_id,
+                      size_t past_slots, size_t step_tokens,
+                      std::span<const int32_t> accepted_nodes,
+                      Tensor* aux_hidden_states,
+                      size_t aux_packed_offset) override {
+    if (prepared_ || committed_) {
+      throw std::logic_error(
+          "Composite cache step reservation no longer accepts tree commits.");
+    }
+    if (fixed_reservation_) {
+      fixed_reservation_->CommitTreePath(row, step_tokens, accepted_nodes);
+    }
+    std::vector<TableRowCompactionDesc> compactions;
+    compactions.reserve(40);
+    cache_.AppendTreeCompactionDescs(request_id, past_slots, accepted_nodes, *paged_reservation_, compactions);
+    if (aux_hidden_states && accepted_nodes.size() > 1) {
+      const auto aux_shape = aux_hidden_states->GetShape();
+      if (aux_shape.size() == 2 && aux_shape[1] > 0) {
+        TableRowCompactionDesc aux_desc{};
+        aux_desc.base = aux_hidden_states->GetMutableRawData();
+        aux_desc.row_bytes = static_cast<uint64_t>(aux_shape[1]) * Ort::SizeOf(aux_hidden_states->type_);
+        for (size_t j = 1; j < accepted_nodes.size() && aux_desc.pair_count < kMaxTableRowCompactionPairs; ++j) {
+          const size_t src_node = static_cast<size_t>(accepted_nodes[j]);
+          if (src_node == j) continue;
+          aux_desc.dst_rows[aux_desc.pair_count] = static_cast<uint32_t>(aux_packed_offset + j);
+          aux_desc.src_rows[aux_desc.pair_count] = static_cast<uint32_t>(aux_packed_offset + src_node);
+          ++aux_desc.pair_count;
+        }
+        if (aux_desc.pair_count > 0) {
+          compactions.push_back(aux_desc);
+        }
+      }
+    }
+    if (!compactions.empty()) {
+      cache_.KvCacheDevice()->CompactTableRows(compactions.data(), compactions.size());
+    }
+    paged_reservation_->CommitPrefix(request_id, step_tokens, accepted_nodes.size());
   }
 
   void ValidateCommit() const override {
@@ -748,7 +790,21 @@ size_t PagedCacheManager::MaxDraftTokensPerStep() const {
   // uncommitted.
   size_t limit = kMaxDraftTokensPerStep;
   if (fixed_state_pool_) {
-    limit = std::min(limit, fixed_state_pool_->StateUpdateCapacity());
+    const size_t cap = fixed_state_pool_->StateUpdateCapacity();
+    const bool tree_mode = model_->config_->model.dflash2.tree_budget > 0;
+    limit = std::min(limit, tree_mode ? (cap > 0 ? cap - 1 : 0) : cap);
+  }
+  if (const size_t query_cap = MaxQueryTokensPerRequest(); query_cap != 0) {
+    limit = std::min(limit, query_cap - 1);
+  }
+  return limit;
+}
+
+size_t PagedCacheManager::MaxDraftTreeTokensPerStep() const {
+  size_t limit = kMaxDraftTokensPerStep;
+  if (fixed_state_pool_) {
+    const size_t cap = fixed_state_pool_->StateUpdateCapacity();
+    limit = std::min(limit, cap > 0 ? cap - 1 : 0);
   }
   if (const size_t query_cap = MaxQueryTokensPerRequest(); query_cap != 0) {
     limit = std::min(limit, query_cap - 1);

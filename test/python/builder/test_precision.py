@@ -706,9 +706,9 @@ def test_state_window_is_normalized(monkeypatch):
 @pytest.mark.parametrize(
     ("options", "message"),
     [
-        ({"use_paged_attention": "true", "state_update_capacity": "-1"}, "0 through 8"),
-        ({"use_paged_attention": "true", "state_update_capacity": "9"}, "0 through 8"),
-        ({"use_paged_attention": "true", "state_update_capacity": "abc"}, "0 through 8"),
+        ({"use_paged_attention": "true", "state_update_capacity": "-1"}, "0 through 32"),
+        ({"use_paged_attention": "true", "state_update_capacity": "33"}, "0 through 32"),
+        ({"use_paged_attention": "true", "state_update_capacity": "abc"}, "0 through 32"),
         ({"state_update_capacity": "3"}, "requires use_paged_attention=true"),
     ],
 )

@@ -210,6 +210,9 @@ enum class StateUpdateReplayKind : uint32_t {
   Indexer = 4,
 };
 
+inline constexpr size_t kMaxStateUpdateReplayIndices = 32;
+inline constexpr size_t kMaxTableRowCompactionPairs = 32;
+
 struct StateUpdateReplayDesc {
   // DeviceSpan preserves the backing-buffer identity, byte offset, byte length, and lifetime
   // without assuming that the device exposes an addressable pointer.
@@ -234,6 +237,16 @@ struct StateUpdateReplayDesc {
   uint64_t state_capacity;
   uint64_t aux_capacity;
   uint32_t compress_ratio;
+  uint8_t use_accepted_indices{};
+  std::array<uint8_t, kMaxStateUpdateReplayIndices> accepted_indices{};
+};
+
+struct TableRowCompactionDesc {
+  void* base{};
+  uint64_t row_bytes{};
+  uint32_t pair_count{};
+  std::array<uint32_t, kMaxTableRowCompactionPairs> dst_rows{};
+  std::array<uint32_t, kMaxTableRowCompactionPairs> src_rows{};
 };
 
 // Increment whenever a layout the add-on boundary depends on changes: DeviceInterface's virtual
@@ -253,7 +266,8 @@ struct StateUpdateReplayDesc {
 // Version 24: DeviceInterface gained CUDA VMM/elastic MoE/integrated-GPU hooks, Search gained CommitTokens, and Config layout expanded for DFlash2/embedding.
 // Version 25: Config::Model::Qwen38Graph layout expanded for multi-GPU stage partitioning and active-row decode.
 // Version 26: Config::Model::Decoder::Inputs gained deferred state-update input names.
-inline constexpr uint32_t kDeviceInterfaceVersion = 26;
+// Version 27: UBTree speculative tree support (StateUpdateReplayDesc accepted_indices, CompactTableRows, Config).
+inline constexpr uint32_t kDeviceInterfaceVersion = 27;
 
 struct DeviceInterface {
   virtual ~DeviceInterface() {}
@@ -437,6 +451,18 @@ struct DeviceInterface {
   // the device's stream is handed to the EP or its allocator is requested. The default does nothing,
   // for devices with no per-ordinal state. Keep last for vtable ABI stability.
   virtual void SelectDevice(int /*device_id*/) {}
+  virtual void CompactTableRows(const TableRowCompactionDesc* descs, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+      const auto& d = descs[i];
+      auto* bytes = static_cast<uint8_t*>(d.base);
+      for (uint32_t p = 0; p < d.pair_count; ++p) {
+        if (d.dst_rows[p] == d.src_rows[p]) continue;
+        std::memmove(bytes + static_cast<size_t>(d.dst_rows[p]) * d.row_bytes,
+                     bytes + static_cast<size_t>(d.src_rows[p]) * d.row_bytes,
+                     static_cast<size_t>(d.row_bytes));
+      }
+    }
+  }
 };
 
 // A shared_ptr based type that we expose through our C API should inherit from this type.
