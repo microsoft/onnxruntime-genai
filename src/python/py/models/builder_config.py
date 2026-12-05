@@ -1130,7 +1130,9 @@ def flatten_drafter_options(
 
 
 def flatten_speculative_options(options: dict[str, Any], flattened: dict[str, Any]):
-    check_fields(options, {"aux_hidden_state_layers", "state_update_capacity"}, "speculative_options")
+    check_fields(
+        options, {"aux_hidden_state_layers", "state_update_capacity", "deferred_state_update"}, "speculative_options"
+    )
     if "aux_hidden_state_layers" in options:
         layers = options["aux_hidden_state_layers"]
         if not isinstance(layers, list) or any(
@@ -1142,6 +1144,10 @@ def flatten_speculative_options(options: dict[str, Any], flattened: dict[str, An
         flattened["state_update_capacity"] = require_integer(
             options["state_update_capacity"], "speculative_options.state_update_capacity"
         )
+    if "deferred_state_update" in options:
+        if not isinstance(options["deferred_state_update"], bool):
+            raise ValueError("speculative_options.deferred_state_update must be a boolean")
+        flattened["deferred_state_update"] = options["deferred_state_update"]
 
 
 def normalize_builder_config(

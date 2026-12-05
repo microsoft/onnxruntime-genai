@@ -656,6 +656,11 @@ struct Config {
         std::string past_indexer_state_lengths_names;
         std::string state_update_capture_count{Defaults::StateUpdateCaptureCountName};  // Per-sequence capture count
         std::string state_update_active{Defaults::StateUpdateActiveName};               // Capture enable flag
+        // Deferred state updates (optional): per-sequence pending transition count, plus per-layer
+        // inputs that feed back the previous step's captured conv values / recurrent capsules.
+        std::string state_update_pending_count;
+        std::string past_state_update_conv_value_names;
+        std::string past_state_update_recurrent_capsule_names;
 
         // Last hidden-state input (e.g. the MTP head consumes the main model's hidden state).
         // Empty unless the model graph takes a hidden_states input.

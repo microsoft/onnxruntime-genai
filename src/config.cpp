@@ -644,6 +644,12 @@ struct DecoderInputs_Element : JSON::Element {
       v_.state_update_capture_count = JSON::Get<std::string_view>(value);
     } else if (name == "state_update_active") {
       v_.state_update_active = JSON::Get<std::string_view>(value);
+    } else if (name == "state_update_pending_count") {
+      v_.state_update_pending_count = JSON::Get<std::string_view>(value);
+    } else if (name == "past_state_update_conv_value_names") {
+      v_.past_state_update_conv_value_names = JSON::Get<std::string_view>(value);
+    } else if (name == "past_state_update_recurrent_capsule_names") {
+      v_.past_state_update_recurrent_capsule_names = JSON::Get<std::string_view>(value);
     } else if (name == "hidden_states") {
       v_.hidden_states = JSON::Get<std::string_view>(value);
     } else if (name == "targets") {
