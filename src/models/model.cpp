@@ -39,6 +39,7 @@
 #include "generator/generators.h"
 #include "../search.h"
 #include "../tracing.h"
+#include "../engine/kv_cache_plan.h"
 #include "model.h"
 #include "threadpool.h"
 #include "runtime_profiles.h"
@@ -1701,6 +1702,38 @@ DeviceInterface* Model::CreateSessionOptionsFromConfig(
 }
 
 void Model::CreateSessionOptions() {
+  // Inject runtime KV cache format & offload planning entries into decoder session options before session creation.
+  const auto kv_offload = EffectiveKvOffload(*config_);
+  const bool kv_streaming_requested =
+      config_->engine.dynamic_batching.has_value() && kv_offload.mode != "off";
+  if (config_->model.decoder.kv_cache.has_value() || kv_streaming_requested) {
+    std::vector<Config::NamedString> kv_entries;
+    if (kv_streaming_requested) {
+      // Geometry of the paged KV layers, sized from the same KvFormat::Layout() ORT allocates.
+      const auto geoms = BuildKvLayerGeometries(*config_);
+      const auto& db = *config_->engine.dynamic_batching;
+      const int64_t capacity = config_->search.max_length > 0 ? config_->search.max_length : 4096;
+      const int max_batch = static_cast<int>(db.max_batch_size > 0 ? db.max_batch_size : 1);
+      const int64_t block_size = static_cast<int64_t>(db.block_size > 0 ? db.block_size : 16);
+      // Without chunked prefill a whole prompt is appended in one step, so the device pool must hold it.
+      const int64_t chunk_size = (config_->search.chunk_size.has_value() && *config_->search.chunk_size > 0)
+                                     ? static_cast<int64_t>(*config_->search.chunk_size)
+                                     : capacity;
+      const auto plan = PlanKvCache(*config_, geoms, capacity, max_batch, block_size, chunk_size, QueryKvHostInfo());
+      kv_entries = plan.session_entries;
+    } else {
+      kv_entries = BuildKvCacheFormatSessionEntries(*config_);
+    }
+    auto& target = config_->model.decoder.session_options.config_entries;
+    for (const auto& entry : kv_entries) {
+      auto it = std::find_if(target.begin(), target.end(),
+                             [&](const Config::NamedString& existing) { return existing.first == entry.first; });
+      if (it == target.end()) {
+        target.push_back(entry);
+      }
+    }
+  }
+
   // Start the CUDA EP from the graph-capture switch that IsGraphCaptureEnabled reports for the decoder.
   SyncCudaGraphProviderOption(config_->model.decoder.session_options);
   const auto appended_cuda_graph = GetCudaGraphProviderOption(config_->model.decoder.session_options);

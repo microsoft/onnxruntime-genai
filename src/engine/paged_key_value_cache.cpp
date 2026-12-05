@@ -67,54 +67,73 @@ StateGroup ResolvePagedKeyValueGroup(const Config::Model::Decoder& decoder) {
   return *paged_group;
 }
 
-// One element type for every key/value binding of one layer. Byte accounting reads the type per
-// layer while allocation commits to a single type for the whole pool, so the two agree only if all
-// four bindings of every layer agree. Check it here instead of relying on the state manifest: a
-// model that reaches the cache without manifest validation would otherwise be sized for one
-// element width and allocated at another, and the pool would silently over- or under-commit.
-ONNXTensorElementDataType LayerCacheType(const std::shared_ptr<Model>& model, int layer_id) {
+// Per-side element types for one layer: key and value caches may have independent dtypes
+// (e.g. BF16 K / FP16 V, or FP8 E4M3 K / NVFP4 uint8 V), while each side's past input and
+// present output must match so BindCache aliases them safely.
+struct LayerSideTypes {
+  ONNXTensorElementDataType key_dtype{};
+  ONNXTensorElementDataType value_dtype{};
+};
+
+LayerSideTypes LayerCacheTypes(const std::shared_ptr<Model>& model, int layer_id) {
   const auto& decoder = model->config_->model.decoder;
   const auto& metadata = model->session_info_;
-  const auto key_name = ComposeKeyValueName(decoder.inputs.past_key_names, layer_id);
-  const auto dtype = metadata.GetInputDataType(key_name);
-  const std::pair<std::string, bool> bindings[] = {
-      {ComposeKeyValueName(decoder.inputs.past_value_names, layer_id), true},
-      {ComposeKeyValueName(decoder.outputs.present_key_names, layer_id), false},
-      {ComposeKeyValueName(decoder.outputs.present_value_names, layer_id), false}};
-  for (const auto& [name, is_input] : bindings) {
-    if (!is_input && !metadata.HasOutput(name)) {
-      // BindCache aliases every present output onto its past buffer, so a missing one is a broken
-      // model that would fail at session run with a far less specific message.
-      throw std::runtime_error("Paged cache present binding was not found: " + name);
-    }
-    const auto other = is_input ? metadata.GetInputDataType(name) : metadata.GetOutputDataType(name);
-    if (other != dtype) {
-      throw std::runtime_error(
-          "Paged cache bindings must share one element type: '" + key_name + "' and '" + name +
-          "' disagree");
-    }
+  const auto past_k = ComposeKeyValueName(decoder.inputs.past_key_names, layer_id);
+  const auto past_v = ComposeKeyValueName(decoder.inputs.past_value_names, layer_id);
+  const auto present_k = ComposeKeyValueName(decoder.outputs.present_key_names, layer_id);
+  const auto present_v = ComposeKeyValueName(decoder.outputs.present_value_names, layer_id);
+
+  if (!metadata.HasOutput(present_k)) {
+    throw std::runtime_error("Paged cache present binding was not found: " + present_k);
   }
-  return dtype;
+  if (!metadata.HasOutput(present_v)) {
+    throw std::runtime_error("Paged cache present binding was not found: " + present_v);
+  }
+  const auto key_dtype = metadata.GetInputDataType(past_k);
+  const auto value_dtype = metadata.GetInputDataType(past_v);
+  if (metadata.GetOutputDataType(present_k) != key_dtype) {
+    throw std::runtime_error("Paged cache key bindings must share one element type: '" + past_k +
+                             "' and '" + present_k + "' disagree");
+  }
+  if (metadata.GetOutputDataType(present_v) != value_dtype) {
+    throw std::runtime_error("Paged cache value bindings must share one element type: '" + past_v +
+                             "' and '" + present_v + "' disagree");
+  }
+  return {key_dtype, value_dtype};
 }
 
-ONNXTensorElementDataType KeyValueCacheType(const std::shared_ptr<Model>& model,
-                                            const StateGroup& paged_group) {
-  std::optional<ONNXTensorElementDataType> common;
-  std::string reference_layer;
-  for (const int layer_id : paged_group.layer_ids) {
-    const auto layer_type = LayerCacheType(model, layer_id);
-    if (!common) {
-      common = layer_type;
-      reference_layer = std::to_string(layer_id);
-      continue;
-    }
-    if (layer_type != *common) {
-      throw std::runtime_error(
-          "Paged cache layers must share one element type: layer " + reference_layer +
-          " and layer " + std::to_string(layer_id) + " disagree");
+// Resolves optional per-side scale/side-plane input and output names for a layer.
+// Supports both explicit past_{key,value}_scale_names templates and auto-discovered
+// "<past_key>_side" / "<present_key>_side" bindings injected by ORT KvCacheLayoutTransformer.
+struct ResolvedSideBinding {
+  std::string input_name;
+  std::string output_name;
+  bool present = false;
+  bool is_auto_side = false;
+};
+
+ResolvedSideBinding ResolveLayerSideBinding(const std::shared_ptr<Model>& model, int layer_id, bool is_key) {
+  const auto& decoder = model->config_->model.decoder;
+  const auto& metadata = model->session_info_;
+  // ORT's KvCacheLayoutTransformer rewires the attention scale slot to "<cache>_side" when a runtime KV format
+  // needs a side plane, leaving any original scale input unused; so an auto side plane wins over the template.
+  const auto cache_in = ComposeKeyValueName(is_key ? decoder.inputs.past_key_names : decoder.inputs.past_value_names, layer_id);
+  const auto cache_out = ComposeKeyValueName(is_key ? decoder.outputs.present_key_names : decoder.outputs.present_value_names, layer_id);
+  const std::string auto_in = cache_in + "_side";
+  const std::string auto_out = cache_out + "_side";
+  if (metadata.HasInput(auto_in) && metadata.HasOutput(auto_out)) {
+    return {auto_in, auto_out, true, true};
+  }
+  const std::string& in_tmpl = is_key ? decoder.inputs.past_key_scale_names : decoder.inputs.past_value_scale_names;
+  const std::string& out_tmpl = is_key ? decoder.outputs.present_key_scale_names : decoder.outputs.present_value_scale_names;
+  if (!in_tmpl.empty()) {
+    const auto in_name = ComposeKeyValueName(in_tmpl, layer_id);
+    const auto out_name = ComposeKeyValueName(out_tmpl, layer_id);
+    if (metadata.HasInput(in_name)) {
+      return {in_name, out_name, true, false};
     }
   }
-  return *common;
+  return {};
 }
 
 bool SupportsTargetMappedPrefix(const Config& config, const BlockDrafter::CacheDescription& drafter) {
@@ -215,20 +234,29 @@ void ValidateScaleBindings(const Config::Model::Decoder& decoder, const StateGro
   }
 }
 
-ONNXTensorElementDataType ScaleCacheType(const std::shared_ptr<Model>& model,
-                                         const std::string& input_name,
-                                         const std::string& output_name) {
+struct ScaleSideInfo {
+  ONNXTensorElementDataType dtype{};
+  int64_t trailing_extent = 1;  // 1 for rank-3 [B, bs, kvh]; shape[3] for rank-4 [B, bs, kvh, extent]
+  bool rank4 = false;
+};
+
+ScaleSideInfo ScaleCacheInfo(const std::shared_ptr<Model>& model,
+                             const std::string& input_name,
+                             const std::string& output_name,
+                             bool allow_rank4_side) {
   const auto& metadata = model->session_info_;
   const auto shape = metadata.GetInputShape(input_name);
   const auto dtype = metadata.GetInputDataType(input_name);
   const auto block_size = model->config_->engine.dynamic_batching->block_size;
   const auto kv_heads = static_cast<int64_t>(model->config_->model.decoder.num_key_value_heads);
-  // One scale per (block, slot, kv head), so the block table addresses this tensor exactly the way
-  // it addresses the key and value caches and only the trailing head-width dimension is dropped. A
-  // negative dimension is symbolic; the allocation resolves it from the configured geometry.
-  if (shape.size() != 3) {
+  if (!allow_rank4_side && shape.size() != 3) {
     throw std::runtime_error(
         "Paged scale cache must have rank three [num_blocks, block_size, kv_heads], got rank " +
+        std::to_string(shape.size()) + ": " + input_name);
+  }
+  if (shape.size() != 3 && shape.size() != 4) {
+    throw std::runtime_error(
+        "Paged scale/side cache must have rank 3 or 4 [num_blocks, block_size, kv_heads(, side_extent)], got rank " +
         std::to_string(shape.size()) + ": " + input_name);
   }
   if (shape[1] >= 0 && shape[1] != static_cast<int64_t>(block_size)) {
@@ -241,9 +269,18 @@ ONNXTensorElementDataType ScaleCacheType(const std::shared_ptr<Model>& model,
         "Paged scale cache head dimension must be " + std::to_string(kv_heads) + ", got " +
         std::to_string(shape[2]) + ": " + input_name);
   }
+  int64_t trailing_extent = 1;
+  if (shape.size() == 4) {
+    if (shape[3] <= 0) {
+      throw std::runtime_error("Paged rank-4 side cache requires positive static trailing extent: " + input_name);
+    }
+    trailing_extent = shape[3];
+  }
   if (dtype != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 &&
-      dtype != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
-    throw std::runtime_error("Paged scale cache must be float16 or float32: " + input_name);
+      dtype != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT &&
+      dtype != ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8 &&
+      dtype != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FN) {
+    throw std::runtime_error("Paged scale/side cache must be float32, float16, uint8, or float8e4m3fn: " + input_name);
   }
   if (output_name.empty()) {
     throw std::runtime_error(
@@ -256,48 +293,46 @@ ONNXTensorElementDataType ScaleCacheType(const std::shared_ptr<Model>& model,
     throw std::runtime_error(
         "Paged scale cache output type must match its input: " + output_name);
   }
-  // The pair shares one buffer, so compare shapes the way every other shared model-state binding
-  // does: a symbolic dimension on either side matches a resolved one.
   if (!StateShapesCompatible(metadata.GetOutputShape(output_name), shape)) {
     throw std::runtime_error(
         "Paged scale cache output shape must match its input: " + output_name);
   }
-  return dtype;
+  return {dtype, trailing_extent, shape.size() == 4};
 }
 
 size_t BytesPerBlock(const std::shared_ptr<Model>& model, int layer_id) {
   const auto& decoder = model->config_->model.decoder;
   const auto key_name = ComposeKeyValueName(decoder.inputs.past_key_names, layer_id);
-  const auto dtype = LayerCacheType(model, layer_id);
+  const auto value_name = ComposeKeyValueName(decoder.inputs.past_value_names, layer_id);
+  const auto side_types = LayerCacheTypes(model, layer_id);
   const size_t key_width = CacheHeadSize(model, key_name);
-  const size_t value_width = CacheHeadSize(model, ComposeKeyValueName(decoder.inputs.past_value_names, layer_id));
-  if (value_width > std::numeric_limits<size_t>::max() - key_width) {
-    throw std::overflow_error("Paged cache head widths overflow size_t");
+  const size_t value_width = CacheHeadSize(model, value_name);
+  const size_t block_heads = CheckedMultiply(
+      static_cast<size_t>(model->config_->engine.dynamic_batching->block_size),
+      static_cast<size_t>(decoder.num_key_value_heads), "Paged cache block heads");
+  const size_t key_bytes = CheckedMultiply(
+      CheckedMultiply(block_heads, key_width, "Paged key cache bytes"),
+      Ort::SizeOf(side_types.key_dtype), "Paged key cache bytes");
+  const size_t value_bytes = CheckedMultiply(
+      CheckedMultiply(block_heads, value_width, "Paged value cache bytes"),
+      Ort::SizeOf(side_types.value_dtype), "Paged value cache bytes");
+  if (value_bytes > std::numeric_limits<size_t>::max() - key_bytes) {
+    throw std::overflow_error("Paged cache bytes per block overflow size_t");
   }
-  size_t bytes = static_cast<size_t>(model->config_->engine.dynamic_batching->block_size);
-  for (const size_t factor : {
-           static_cast<size_t>(model->config_->model.decoder.num_key_value_heads),
-           key_width + value_width, Ort::SizeOf(dtype)}) {
-    bytes = CheckedMultiply(bytes, factor, "Paged cache bytes per block");
-  }
-  const std::pair<std::string, std::string> scale_names[] = {
-      {decoder.inputs.past_key_scale_names, decoder.outputs.present_key_scale_names},
-      {decoder.inputs.past_value_scale_names, decoder.outputs.present_value_scale_names}};
-  for (size_t side = 0; side < std::size(scale_names); ++side) {
-    const auto& [input_template, output_template] = scale_names[side];
-    ValidateScalePairing(input_template, output_template, kScaleSideLabels[side]);
-    if (input_template.empty()) {
-      continue;
-    }
-    const auto input_name = ComposeKeyValueName(input_template, layer_id);
-    const auto output_name = ComposeKeyValueName(output_template, layer_id);
-    const auto scale_type = ScaleCacheType(model, input_name, output_name);
+  size_t bytes = key_bytes + value_bytes;
+
+  ValidateScalePairing(decoder.inputs.past_key_scale_names, decoder.outputs.present_key_scale_names, kScaleSideLabels[0]);
+  ValidateScalePairing(decoder.inputs.past_value_scale_names, decoder.outputs.present_value_scale_names, kScaleSideLabels[1]);
+  for (bool is_key : {true, false}) {
+    const auto binding = ResolveLayerSideBinding(model, layer_id, is_key);
+    if (!binding.present) continue;
+    const auto info = ScaleCacheInfo(model, binding.input_name, binding.output_name,
+                                     binding.is_auto_side || decoder.kv_cache.has_value());
     const auto scale_bytes = CheckedMultiply(
-        CheckedMultiply(model->config_->engine.dynamic_batching->block_size,
-                        static_cast<size_t>(decoder.num_key_value_heads), "Paged scale bytes"),
-        Ort::SizeOf(scale_type), "Paged scale bytes");
+        CheckedMultiply(block_heads, static_cast<size_t>(info.trailing_extent), "Paged side bytes"),
+        Ort::SizeOf(info.dtype), "Paged side bytes");
     if (scale_bytes > std::numeric_limits<size_t>::max() - bytes) {
-      throw std::overflow_error("Paged cache and scale bytes overflow size_t");
+      throw std::overflow_error("Paged cache and side bytes overflow size_t");
     }
     bytes += scale_bytes;
   }
@@ -573,7 +608,9 @@ PagedKeyValueCache::PagedKeyValueCache(std::shared_ptr<Model> model,
   const size_t max_batch_size = model->config_->engine.dynamic_batching->max_batch_size;
   const auto paged_group = ResolvePagedKeyValueGroup(decoder);
   ValidateScaleBindings(decoder, paged_group);
-  const auto dtype = KeyValueCacheType(model_, paged_group);
+  for (const int layer_id : paged_group.layer_ids) {
+    (void)LayerCacheTypes(model_, layer_id);
+  }
   const bool prefix_caching_enabled =
       ResolvePrefixCachingEnabled(model, auxiliary_bytes_per_block);
 
@@ -654,40 +691,42 @@ PagedKeyValueCache::PagedKeyValueCache(std::shared_ptr<Model> model,
     vmm_tensors_.reserve(num_full_layers * 2);
   }
   const auto create_payload = [&](const std::vector<int64_t>& shape,
+                                  ONNXTensorElementDataType elem_dtype,
                                   bool use_vmm,
                                   std::unique_ptr<void, Ort::AllocatorDeleter>& storage) {
     if (use_vmm && vmm_enabled_) {
-      size_t bytes = Ort::SizeOf(dtype);
+      size_t bytes = Ort::SizeOf(elem_dtype);
       for (const auto dimension : shape) {
         bytes = CheckedMultiply(bytes, static_cast<size_t>(dimension), "VMM paged cache allocation");
       }
       const size_t blocks_dim = static_cast<size_t>(shape.front());
       const size_t per_block = bytes / blocks_dim;
       vmm_tensors_.emplace_back(model->p_device_kvcache_, blocks_dim, per_block, initial_vmm_blocks_);
-      return OrtValue::CreateTensor(allocator.GetInfo(), vmm_tensors_.back().Ptr(), bytes, shape, dtype);
+      return OrtValue::CreateTensor(allocator.GetInfo(), vmm_tensors_.back().Ptr(), bytes, shape, elem_dtype);
     }
     if (!allocator.Reserve) {
       if (model->config_->engine.dynamic_batching->device_memory_budget_bytes) {
         throw std::runtime_error("device_memory_budget_bytes requires allocator Reserve support.");
       }
-      return OrtValue::CreateTensor(allocator, shape, dtype);
+      return OrtValue::CreateTensor(allocator, shape, elem_dtype);
     }
-    size_t bytes = Ort::SizeOf(dtype);
+    size_t bytes = Ort::SizeOf(elem_dtype);
     for (const auto dimension : shape) {
       bytes = CheckedMultiply(bytes, static_cast<size_t>(dimension), "Paged cache allocation");
     }
     if (bytes == 0) {
-      return OrtValue::CreateTensor(allocator, shape, dtype);
+      return OrtValue::CreateTensor(allocator, shape, elem_dtype);
     }
     storage.reset(allocator.Reserve(&allocator, bytes));
     if (!storage) throw std::bad_alloc();
-    return OrtValue::CreateTensor(allocator.GetInfo(), storage.get(), bytes, shape, dtype);
+    return OrtValue::CreateTensor(allocator.GetInfo(), storage.get(), bytes, shape, elem_dtype);
   };
   for (const int layer_id : paged_group.layer_ids) {
     const bool is_windowed_layer = windowed.count(layer_id) != 0;
     const auto blocks = is_windowed_layer ? num_window_blocks : num_blocks;
     const auto key_name = ComposeKeyValueName(decoder.inputs.past_key_names, layer_id);
     const auto value_name = ComposeKeyValueName(decoder.inputs.past_value_names, layer_id);
+    const auto side_types = LayerCacheTypes(model_, layer_id);
     const std::vector<int64_t> key_shape_per_layer{static_cast<int64_t>(blocks),
                                                    static_cast<int64_t>(block_size),
                                                    static_cast<int64_t>(decoder.num_key_value_heads),
@@ -696,8 +735,8 @@ PagedKeyValueCache::PagedKeyValueCache(std::shared_ptr<Model> model,
     value_shape_per_layer.back() = static_cast<int64_t>(CacheHeadSize(model, value_name));
     std::unique_ptr<void, Ort::AllocatorDeleter> key_storage(nullptr, Ort::AllocatorDeleter(&allocator));
     std::unique_ptr<void, Ort::AllocatorDeleter> value_storage(nullptr, Ort::AllocatorDeleter(&allocator));
-    auto key_cache = create_payload(key_shape_per_layer, !is_windowed_layer, key_storage);
-    auto value_cache = create_payload(value_shape_per_layer, !is_windowed_layer, value_storage);
+    auto key_cache = create_payload(key_shape_per_layer, side_types.key_dtype, !is_windowed_layer, key_storage);
+    auto value_cache = create_payload(value_shape_per_layer, side_types.value_dtype, !is_windowed_layer, value_storage);
     if (windowed.count(layer_id) != 0) window_cache_indices_.push_back(cache_.size());
     cache_.push_back(LayerCache{
         std::move(key_storage),
@@ -708,23 +747,26 @@ PagedKeyValueCache::PagedKeyValueCache(std::shared_ptr<Model> model,
         value_name,
         ComposeKeyValueName(decoder.outputs.present_key_names, layer_id),
         ComposeKeyValueName(decoder.outputs.present_value_names, layer_id)});
-    const std::pair<std::string, std::string> scale_names[] = {
-        {decoder.inputs.past_key_scale_names, decoder.outputs.present_key_scale_names},
-        {decoder.inputs.past_value_scale_names, decoder.outputs.present_value_scale_names}};
-    for (const auto& [input_template, output_template] : scale_names) {
-      if (input_template.empty()) {
+    for (bool is_key : {true, false}) {
+      const auto binding = ResolveLayerSideBinding(model_, layer_id, is_key);
+      if (!binding.present) {
         continue;
       }
-      const auto input_name = ComposeKeyValueName(input_template, layer_id);
-      const auto output_name = ComposeKeyValueName(output_template, layer_id);
-      const auto scale_type = ScaleCacheType(model, input_name, output_name);
-      auto scale_shape = key_shape_per_layer;
-      scale_shape.pop_back();
+      const auto& input_name = binding.input_name;
+      const auto& output_name = binding.output_name;
+      const auto scale_info = ScaleCacheInfo(model, input_name, output_name,
+                                             binding.is_auto_side || decoder.kv_cache.has_value());
+      std::vector<int64_t> scale_shape{static_cast<int64_t>(blocks),
+                                       static_cast<int64_t>(block_size),
+                                       static_cast<int64_t>(decoder.num_key_value_heads)};
+      if (scale_info.rank4) {
+        scale_shape.push_back(scale_info.trailing_extent);
+      }
       const auto declared_shape = model->session_info_.GetInputShape(input_name);
       if (declared_shape[0] >= 0 && declared_shape[0] != static_cast<int64_t>(blocks)) {
         throw std::runtime_error("Paged scale cache block count does not match allocation: " + input_name);
       }
-      size_t scale_bytes = Ort::SizeOf(scale_type);
+      size_t scale_bytes = Ort::SizeOf(scale_info.dtype);
       for (const auto dimension : scale_shape) {
         scale_bytes = CheckedMultiply(scale_bytes, static_cast<size_t>(dimension), "Paged scale cache allocation");
       }
@@ -734,7 +776,7 @@ PagedKeyValueCache::PagedKeyValueCache(std::shared_ptr<Model> model,
       if (!storage && scale_bytes != 0) {
         throw std::bad_alloc();
       }
-      auto scale_value = OrtValue::CreateTensor(allocator.GetInfo(), storage.get(), scale_bytes, scale_shape, scale_type);
+      auto scale_value = OrtValue::CreateTensor(allocator.GetInfo(), storage.get(), scale_bytes, scale_shape, scale_info.dtype);
       ByteWrapTensor(*model->p_device_kvcache_, *scale_value).Zero();
       if (windowed.count(layer_id) != 0) window_scale_indices_.push_back(scale_cache_.size());
       scale_cache_.push_back({std::move(storage), std::move(scale_value), input_name, output_name});

@@ -456,6 +456,25 @@ struct DeviceInterface {
   // the device's stream is handed to the EP or its allocator is requested. The default does nothing,
   // for devices with no per-ordinal state. Keep last for vtable ABI stability.
   virtual void SelectDevice(int /*device_id*/) {}
+  virtual void CompactTableRows(const TableRowCompactionDesc* descs, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+      const auto& d = descs[i];
+      auto* bytes = static_cast<uint8_t*>(d.base);
+      for (uint32_t p = 0; p < d.pair_count; ++p) {
+        if (d.dst_rows[p] == d.src_rows[p]) continue;
+        std::memmove(bytes + static_cast<size_t>(d.dst_rows[p]) * d.row_bytes,
+                     bytes + static_cast<size_t>(d.src_rows[p]) * d.row_bytes,
+                     static_cast<size_t>(d.row_bytes));
+      }
+    }
+  }
+
+  // Allocates pinned, device-mapped host storage (cudaHostAllocMapped | cudaHostAllocPortable) for
+  // tiered KV cache streaming. Returns the host pointer (owned by the shared_ptr) and writes its
+  // device-accessible alias to *out_device_ptr.
+  virtual std::shared_ptr<void> AllocateMappedHost(size_t /*bytes*/, void** /*out_device_ptr*/) {
+    throw std::logic_error("Device does not support mapped pinned host allocation.");
+  }
 };
 
 // A shared_ptr based type that we expose through our C API should inherit from this type.

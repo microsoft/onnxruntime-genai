@@ -194,6 +194,9 @@ TEST(VmmPagedTensorTest, DefaultOptInRequiresConfiguredElasticReclaim) {
   target_cfg.model.vocab_size = 128;
   target_cfg.model.decoder.filename = "model.onnx";
   target_cfg.model.decoder.session_options.config_entries = elastic_entries;
+  target_cfg.model.decoder.kv_cache.emplace();
+  target_cfg.model.decoder.kv_cache->format.preset = "fp8_token_head";
+  target_cfg.model.decoder.session_options.config_entries.emplace_back("session.kv_cache.preset", "fp8_token_head");
   target_cfg.model.dflash2.filename = "dspark.onnx";
   target_cfg.model.dflash2.num_hidden_layers = 3;
   target_cfg.model.dflash2.num_key_value_heads = 8;
@@ -204,6 +207,10 @@ TEST(VmmPagedTensorTest, DefaultOptInRequiresConfiguredElasticReclaim) {
   target_cfg.model.dflash2.mask_token_id = 0;
   target_cfg.model.dflash2.sliding_window = 0;
   auto projected = CreateDflash2Config(target_cfg);
+  EXPECT_FALSE(projected->model.decoder.kv_cache.has_value());
+  for (const auto& entry : projected->model.decoder.session_options.config_entries) {
+    EXPECT_NE(entry.first, "session.kv_cache.preset");
+  }
   const auto projected_policy =
       ElasticKvMoeCoordinator::ResolveConfigPolicy(projected->model.decoder.session_options.config_entries);
   EXPECT_TRUE(projected_policy.vmm_enabled);
