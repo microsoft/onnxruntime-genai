@@ -5,6 +5,7 @@
 #include "hybrid_decoder_io.h"
 #include "static_batch_decoder_io.h"
 #include "varlen_decoder_io.h"
+#include "../../block_drafter.h"
 #include "../../models/model_state_manifest.h"
 
 namespace Generators {
@@ -45,6 +46,9 @@ SimpleDecoder::SimpleDecoder(std::shared_ptr<DecoderOnly_Model> model,
     // width above the config default, so the cache's ceiling is what the buffers have to cover.
     graph_buffers_ = std::make_unique<VarlenGraphBuffers>(
         *model_, position_planes_, cache_manager_->MaxDraftTokensPerStep() + 1);
+  }
+  if (model_->p_device_kvcache_ && model_->p_device_kvcache_->GetType() == DeviceType::CUDA) {
+    elastic_coordinator_ = ElasticKvMoeCoordinator::ForDevice(model_->p_device_kvcache_);
   }
 }
 
@@ -129,6 +133,9 @@ void SimpleDecoder::LogGraphDecision(size_t batch_size, size_t tokens_per_reques
     case GraphFallback::kNonUniformStep:
       stream << "eager (prefill, or requests contribute different token counts)";
       break;
+    case GraphFallback::kPartialSpeculativeStep:
+      stream << "eager (truncated end-of-turn speculative verification step)";
+      break;
     case GraphFallback::kStepTooWide:
       stream << "eager (step exceeds the persistent buffers: max_batch_size="
              << graph_buffers_->max_batch_size
@@ -174,6 +181,22 @@ void SimpleDecoder::Decode(ScheduledRequests& scheduled_requests,
   // annotation id: the EP runs that id once eagerly, captures it on the next occurrence, and
   // replays from then on. The id also covers the fixed-state binding layout, whose device
   // addresses move when the persistent bank flips.
+  size_t steady_verify_tokens = 1;
+  if (!model_->config_->model.dflash2.filename.empty() &&
+      model_->config_->model.dflash2.num_draft_tokens > 0 && scheduled_requests.size() > 0) {
+    const size_t steady_drafts = std::min({cache_manager_->MaxDraftTokensPerStep(),
+                                           static_cast<size_t>(model_->config_->model.dflash2.num_draft_tokens),
+                                           static_cast<size_t>(scheduled_requests[0]->SpeculativeOptions().max_draft_tokens)});
+    steady_verify_tokens = steady_drafts + 1;
+    const size_t sched_cap = model_->config_->engine.dynamic_batching
+                                 ? model_->config_->engine.dynamic_batching->max_scheduled_tokens
+                                 : 0;
+    if (sched_cap != 0) {
+      steady_verify_tokens = std::min(steady_verify_tokens,
+                                      std::max<size_t>(1, sched_cap / scheduled_requests.size()));
+    }
+  }
+
   const size_t known_shapes = graph_buffers_ ? graph_buffers_->graph_ids.size() : 0;
   int annotation_id = -1;
   GraphFallback fallback = GraphFallback::kCaptured;
@@ -183,6 +206,17 @@ void SimpleDecoder::Decode(ScheduledRequests& scheduled_requests,
     fallback = GraphFallback::kNonUniformStep;
   } else if (!graph_buffers_->Fits(scheduled_requests.size(), tokens_per_request)) {
     fallback = GraphFallback::kStepTooWide;
+  } else if (steady_verify_tokens > 1 && tokens_per_request > 1 &&
+             tokens_per_request < steady_verify_tokens &&
+             !(BlockDrafter::IsAdaptiveDraftEnabled(
+                   model_->config_->model.dflash2, scheduled_requests.size(),
+                   scheduled_requests[0]->TurnPolicy().IsGreedy(), steady_verify_tokens - 1) &&
+               steady_verify_tokens == 8 &&
+               (tokens_per_request == 3 || tokens_per_request == 5))) {
+    // Partial DFlash2 verification widths (2..steady_verify_tokens-1) only occur on truncated tail
+    // steps at the end of a turn; running them eagerly avoids one-shot 1600-node graph captures.
+    // Adaptive verify buckets (K in {2, 4, 7} -> M in {3, 5, 8}) stay graph-captured.
+    fallback = GraphFallback::kPartialSpeculativeStep;
   } else {
     const auto key = GraphKeyForContext(scheduled_requests.size(), tokens_per_request,
                                         context, model_->session_decoder_.get());
@@ -243,6 +277,29 @@ void SimpleDecoder::Decode(ScheduledRequests& scheduled_requests,
                decoder_state->outputs_.data(),
                decoder_state->output_names_.size());
   decoder_state->DumpOutputs();
+
+  if (!target_warmup_reported_ && elastic_coordinator_ &&
+      scheduled_requests.size() > 0 && !scheduled_requests[0]->IsPrefill()) {
+    if (!graph_buffers_ || fallback == GraphFallback::kDisabled ||
+        fallback == GraphFallback::kUnknownBindingLayout ||
+        fallback == GraphFallback::kStepTooWide ||
+        fallback == GraphFallback::kUncapturableShape) {
+      target_warmup_reported_ = true;
+      elastic_coordinator_->NoteTargetDecodeReady(model_.get(), true);
+    } else if (capture && annotation_id > 0) {
+      ++captured_graph_runs_[annotation_id];
+      const size_t required_banks = has_fixed_state_groups_ ? 2u : 1u;
+      size_t captured_banks = 0;
+      for (const auto& [id, runs] : captured_graph_runs_) {
+        (void)id;
+        if (runs >= 2u) ++captured_banks;
+      }
+      if (captured_banks >= required_banks) {
+        target_warmup_reported_ = true;
+        elastic_coordinator_->NoteTargetDecodeReady(model_.get(), true);
+      }
+    }
+  }
 
   scheduled_requests.AddDecoderState(std::move(decoder_state));
 }
