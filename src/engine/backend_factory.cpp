@@ -3,6 +3,7 @@
 
 #include "backend_factory.h"
 #include "../logging.h"
+#include "../models/env_utils.h"
 #include "../models/qwen38_graph.h"
 #include "../models/nemotron_bolt.h"
 #include "nemotron_bolt_executor.h"
@@ -150,8 +151,25 @@ EngineDependencies CreateDecoderDependencies(std::shared_ptr<Model> model) {
     const size_t paged_block_size = static_cast<size_t>(batching.block_size);
     dflash2_max_batch_size = static_cast<size_t>(batching.max_batch_size);
     auto decoder_model = std::dynamic_pointer_cast<DecoderOnly_Model>(model);
+    auto dflash2_config = CreateDflash2Config(*model->config_);
+    // A windowed DFlash 2 drafter builds well-formed ring metadata, so it skips the PagedAttention
+    // input sanitizer by default: logical row counts are preserved, which lets multi-slot decode
+    // steps pad to one captured graph. ORT_PAGED_ATTENTION_SKIP_SANITIZER=0 or an explicit session
+    // entry overrides this; full-attention and DSpark drafters keep ONNX Runtime's default.
+    if (Ort::runtime_api_version >= 32 && dflash2_cache.layout == DraftCacheLayout::Ring &&
+        !dflash2.is_dspark) {
+      bool skip_sanitizer = true;
+      GetEnv("ORT_PAGED_ATTENTION_SKIP_SANITIZER", skip_sanitizer);
+      auto& entries = dflash2_config->model.decoder.session_options.config_entries;
+      constexpr std::string_view kLengthPolicy = "session.paged_attention.skip_input_sanitizer";
+      if (skip_sanitizer &&
+          std::none_of(entries.begin(), entries.end(),
+                       [&](const auto& option) { return option.first == kLengthPolicy; })) {
+        entries.emplace_back(std::string{kLengthPolicy}, "1");
+      }
+    }
     dflash2_model = std::make_shared<Dflash2Model>(
-        CreateDflash2Config(*model->config_), GetOrtEnv(),
+        std::move(dflash2_config), GetOrtEnv(),
         decoder_model ? decoder_model->cpu_embedding_ : nullptr);
     const auto dflash2_cache_type = ValidateDflash2ModelCompatibility(
         *model->config_, model->session_info_, dflash2_model->session_info_, paged_block_size);
@@ -288,11 +306,12 @@ EngineDependencies CreateDecoderDependencies(std::shared_ptr<Model> model) {
               static_cast<size_t>(dflash2.block_size), dflash2_max_batch_size),
           dflash2_max_batch_size);
     }
+    dflash2_drafter->SetElasticSessionKey(model.get());
   }
   cache_manager->InitializeSnapshotCache(snapshot_cache);
   if (dflash2_drafter && dflash2_cache.prefix_reuse == DraftPrefixReuse::TargetBlocks &&
       cache_manager->PrefixCachingEnabled()) {
-    dflash2_drafter->UseTargetBlockTables(cache_manager->Snapshot().total_blocks);
+    dflash2_drafter->UseTargetBlockTables(cache_manager->Snapshot().total_blocks, model.get());
     dflash2_prefix_checkpoints_enabled = true;
   }
   auto scheduler = Scheduler::Create(model, cache_manager);

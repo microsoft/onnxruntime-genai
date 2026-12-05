@@ -1,0 +1,301 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+//
+// Shared Engine block-drafter runtime supporting both windowed ring drafters (DFlash 2 / LiLiCorr)
+// and full-attention drafters with demand-paged VMM KV caches and Markov heads (DSpark).
+
+#pragma once
+
+#include <cstddef>
+#include <functional>
+#include <memory>
+#include <span>
+#include <unordered_map>
+#include <vector>
+
+#include "block_drafter_staging.h"
+#include "decoding/speculative_sampling.h"
+#include "dspark_drafter.h"
+#include "engine/graph_annotation_ids.h"
+#include "engine/paged-prefix-checkpoint.h"
+#include "engine/prefix_snapshot_cache.h"
+#include "models/cpu_embedding.h"
+#include "models/model.h"
+
+namespace Generators {
+
+struct Request;
+struct Block;
+
+struct BlockDrafterPrefixCheckpoint : PrefixSnapshotCache::Entry {
+  size_t token_count{};
+  size_t ring_blocks{};
+  bool target_mapped{};
+  std::weak_ptr<const void> target_generation;
+  std::shared_ptr<const PagedWindowPrefixCheckpoint> target_window;
+
+  bool IsResident() const noexcept {
+    return (target_mapped ? !target_generation.expired() : state == PrefixSnapshotCache::State::Resident) &&
+           (!target_window || target_window->state == PrefixSnapshotCache::State::Resident);
+  }
+};
+
+size_t BlockDrafterDraftWidth(size_t capability_limit, size_t configured_limit,
+                              size_t sequence_length_after_step, size_t sequence_limit,
+                              size_t remaining_turn_tokens_after_step);
+
+size_t BlockDrafterGraphBlockTableColumnLimit(size_t context_length, size_t paged_block_size,
+                                              size_t query_block_size);
+
+bool BlockDrafterGraphCaptureAllowed(bool enabled, bool uniform_ingest,
+                                     size_t max_blocks, size_t max_columns) noexcept;
+
+bool BlockDrafterPinsBlockTableWidth(bool capture_enabled, bool windowed, bool pinned_policy,
+                                     bool device_selection) noexcept;
+
+bool BlockDrafterCapturesPinnedStep(bool drafts_wanted, size_t num_ctx_rows, size_t block_size,
+                                    size_t served, bool device_selection) noexcept;
+
+Tensor& BlockDrafterStepTensor(std::unique_ptr<Tensor>& slot, DeviceInterface* device,
+                               ONNXTensorElementDataType type, const std::vector<int64_t>& shape,
+                               bool* reallocated = nullptr,
+                               std::unique_ptr<Tensor>* displaced = nullptr);
+
+bool BlockDrafterCanJoin(bool draft_eligible, size_t first_position, size_t context_window = 0) noexcept;
+
+TargetTokenSelection BlockDrafterIndependentDraftDistribution(
+    const int32_t* candidate_ids, const float* logits, size_t top_k,
+    float temperature, float top_p, float min_p);
+
+struct BlockDrafterLattice {
+  size_t top_k{};
+  std::vector<int32_t> candidate_ids;  // [steps, top_k]
+  std::vector<float> scores;           // [steps, top_k, top_k]
+
+  size_t Steps() const noexcept { return top_k == 0 ? 0 : candidate_ids.size() / top_k; }
+};
+
+void BlockDrafterSampleLatticePath(const BlockDrafterLattice& lattice, size_t steps, float temperature,
+                                   int top_k, float top_p, std::mt19937& rng,
+                                   std::vector<int32_t>& tokens,
+                                   std::vector<TargetTokenSelection>& distributions);
+
+/**
+ * @brief Hosts a DFlash 2 or DSpark block-drafter ONNX session.
+ */
+struct BlockDrafterModel : Model {
+  BlockDrafterModel(std::unique_ptr<Config> config, OrtEnv& ort_env,
+                    std::shared_ptr<CpuEmbedding> cpu_embedding = nullptr,
+                    const std::function<void(OrtSessionOptions&)>& configure_session_options = {},
+                    bool is_session_recreation = false);
+
+  std::unique_ptr<State> CreateState(DeviceSpan<int32_t>, const GeneratorParams&) const override;
+
+  std::unique_ptr<OrtSession> session_;
+  std::shared_ptr<CpuEmbedding> cpu_embedding_;
+};
+
+std::unique_ptr<Config> CreateBlockDrafterConfig(const Config& config);
+
+ONNXTensorElementDataType ValidateBlockDrafterModelCompatibility(
+    const Config& config,
+    const ModelStateMetadata& target_metadata,
+    const ModelStateMetadata& drafter_metadata,
+    size_t paged_block_size);
+
+/**
+ * @brief Runs the configured block drafter (DFlash 2 / LiLiCorr / DSpark) for one engine step.
+ *
+ * Full-attention VMM KV cache paging and single-request packed decode views are delegated to
+ * `DsparkVmmCachePool` and `DsparkPackedDecodeViews` in `dspark_drafter.{h,cpp}`.
+ */
+struct BlockDrafter {
+  struct CacheDescription {
+    enum class Layout { None,
+                        Ring,
+                        TargetSized };
+    enum class PrefixReuse { None,
+                             Snapshot,
+                             TargetBlocks };
+    Layout layout{Layout::None};
+    PrefixReuse prefix_reuse{PrefixReuse::None};
+    const char* unsupported_prefix_reason{};
+  };
+
+  static CacheDescription DescribeCache(const Config& config);
+
+  struct Feed {
+    Request* request{};
+    std::shared_ptr<const BlockDrafterPrefixCheckpoint> prefix_checkpoint;
+    std::span<const std::shared_ptr<Block>> target_blocks;
+    size_t aux_row_begin{};
+    size_t aux_row_count{};
+    size_t first_position{};
+    int32_t anchor_token{};
+    bool draft_eligible{};
+    bool wants_drafts{};
+    bool wants_independent_sampling{};
+    bool wants_lattice{};
+    // Callers that verify 2/4/7-token proposals opt in; others always receive the full greedy path.
+    bool adaptive_draft_width{};
+  };
+
+  BlockDrafter(std::shared_ptr<BlockDrafterModel> model, size_t paged_block_size, size_t num_blocks,
+               size_t max_requests, bool fixed_single_request = false);
+  ~BlockDrafter();
+
+  void InitializeSnapshotCache(std::shared_ptr<PrefixSnapshotCache> snapshot_cache);
+  void SetElasticSessionKey(const void* session_key);
+  void NoteDisabled() noexcept;
+  void UseTargetBlockTables(size_t target_pool_blocks, const void* target_key = nullptr);
+  bool UsesTargetBlockTables() const noexcept { return target_pool_blocks_ != 0; }
+  void ShrinkTargetMappedPrefixIfIdle() noexcept;
+
+  void SetPinnedBlockTableWidth(bool pinned) noexcept { pin_block_table_width_ = pinned; }
+
+  static size_t BytesPerBlock(const Config& config, size_t paged_block_size,
+                              ONNXTensorElementDataType cache_type);
+  static size_t PoolBlocks(const Config& config, size_t paged_block_size, size_t max_batch_size);
+  static size_t PoolBytes(const Config& config, size_t paged_block_size, size_t pool_blocks,
+                          ONNXTensorElementDataType cache_type);
+  static size_t FullAttentionPoolBlocks(size_t target_blocks, size_t paged_block_size,
+                                        size_t query_block_size, size_t max_batch_size);
+  static size_t FullAttentionReservedBytes(size_t paged_block_size, size_t query_block_size,
+                                           size_t max_batch_size, size_t bytes_per_block);
+  static size_t EmbeddingReservedBytes(size_t max_batch_size, size_t query_block_size,
+                                       size_t hidden_size, ONNXTensorElementDataType type);
+
+  size_t NumDraftTokens() const { return static_cast<size_t>(config_.num_draft_tokens); }
+  size_t AuxHiddenSize() const { return aux_hidden_size_; }
+  ONNXTensorElementDataType AuxType() const { return aux_type_; }
+  void SetFreshStagingMirrors(bool fresh) noexcept { staging_.SetFreshMirrorPerUpload(fresh); }
+  size_t AdmissionMisses() const { return admission_misses_; }
+  size_t ContextWindow() const noexcept { return context_window_; }
+  // Window from which a new or released request may join at a non-zero position; 0 when every
+  // request must ingest its context from position 0 (full-attention and DSpark drafters).
+  size_t RejoinContextWindow() const noexcept { return config_.is_dspark ? 0 : context_window_; }
+
+  static size_t PrefixCheckpointBytes(const Config& config, size_t paged_block_size,
+                                      ONNXTensorElementDataType cache_type);
+  bool CanCapturePrefix(const Request* request, size_t token_count) const;
+  std::shared_ptr<const BlockDrafterPrefixCheckpoint> CapturePrefix(
+      const Request* request, size_t token_count,
+      std::shared_ptr<const PagedWindowPrefixCheckpoint> target_window = {});
+
+  bool Propose(Tensor& aux_hidden_states, std::span<const Feed> feeds,
+               std::vector<std::vector<int32_t>>& drafts,
+               std::vector<std::vector<TargetTokenSelection>>* draft_distributions = nullptr,
+               std::vector<BlockDrafterLattice>* lattices = nullptr,
+               bool device_selection = false);
+  const Tensor& CandidateIds() const {
+    return (!fixed_single_request_ && step_tensors_.last_used_packed_outputs)
+               ? *step_tensors_.packed_views.fixed_candidate_ids
+               : *step_tensors_.candidate_ids;
+  }
+  const Tensor& Scores() const {
+    return (!fixed_single_request_ && step_tensors_.last_used_packed_outputs)
+               ? *step_tensors_.packed_views.fixed_scores
+               : *step_tensors_.scores;
+  }
+
+  int LastGraphAnnotationId() const noexcept { return last_graph_annotation_id_; }
+  size_t CapturedGraphCount() const noexcept { return graph_ids_.size(); }
+
+  void RecordVerifyStepLatency(size_t verify_tokens, float step_ms) noexcept;
+  static bool IsAdaptiveDraftEnabled(const Config::Model::Dflash2& config, size_t request_count,
+                                     bool greedy, size_t max_draft_tokens) noexcept;
+  static size_t SelectAdaptiveDraftWidth(std::span<const float> step_conf, bool is_dspark,
+                                         const std::array<float, 3>& cost_ratio) noexcept;
+
+  void Release(const Request* request);
+  void ReleaseAll();
+
+ private:
+  bool fixed_single_request_{};
+  bool fixed_padding_enabled_{};
+  struct RequestState {
+    std::vector<int32_t> blocks;
+    std::vector<int32_t> spill_blocks;
+    size_t cached_positions{};
+    size_t context_start{};
+  };
+
+  bool HasContext(const RequestState& state, size_t end_position) const noexcept;
+  bool Admit(const Feed& feed);
+  bool RestorePrefix(const Feed& feed);
+  std::shared_ptr<PrefixSnapshotCache> prefix_snapshot_cache_;
+  void EnsureBlocks(RequestState& state, size_t positions,
+                    std::span<const std::shared_ptr<Block>> target_blocks = {});
+  void AllocateCache();
+  void EnsureVmmBlocksMapped(size_t end_block);
+  Tensor& StepTensor(std::unique_ptr<Tensor>& slot, DeviceInterface* device,
+                     ONNXTensorElementDataType type, const std::vector<int64_t>& shape);
+  DeviceSpan<uint8_t> Staging(Tensor& tensor);
+  void ReleaseCapturedGraphs() noexcept;
+
+  std::shared_ptr<BlockDrafterModel> model_;
+  const Config::Model::Dflash2& config_;
+  size_t paged_block_size_{};
+  size_t num_blocks_{};
+  size_t context_window_{};
+  bool has_q_row_map_{true};
+  size_t ring_blocks_{};
+  size_t max_requests_{};
+  size_t query_spill_blocks_{};
+  size_t target_pool_blocks_{};
+  std::shared_ptr<const void> target_generation_;
+  size_t aux_hidden_size_{};
+  ONNXTensorElementDataType aux_type_{ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED};
+  ONNXTensorElementDataType cache_type_{ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED};
+
+  DsparkVmmCachePool vmm_pool_;
+  std::vector<std::unique_ptr<Tensor>> caches_;
+  std::vector<std::string> cache_input_names_, cache_output_names_;
+
+  struct StepTensors {
+    std::unique_ptr<Tensor> packed_aux;
+    std::unique_ptr<Tensor> input_ids;
+    std::unique_ptr<Tensor> embeddings;
+    CpuEmbedding::Workspace embedding_workspace;
+    std::unique_ptr<Tensor> q_row_map;
+    std::unique_ptr<Tensor> qkv_row_map;
+    std::unique_ptr<Tensor> block_row_index;
+    std::unique_ptr<Tensor> anchor_row_index;
+    std::unique_ptr<Tensor> cumulative_sequence_lengths;
+    std::unique_ptr<Tensor> past_sequence_lengths;
+    std::unique_ptr<Tensor> block_table;
+    std::unique_ptr<Tensor> attention_metadata;
+    std::unique_ptr<Tensor> candidate_ids;
+    std::unique_ptr<Tensor> scores;
+    DsparkPackedDecodeViews packed_views;
+    bool last_used_packed_outputs{false};
+    std::unique_ptr<OrtIoBinding> fixed_binding;
+    size_t fixed_binding_generation{};
+    size_t fixed_binding_block_cols{};
+    std::vector<int32_t> last_block_table_ring;
+    size_t last_block_table_columns{};
+  } step_tensors_;
+
+  size_t max_block_table_columns_{};
+  bool graph_capture_enabled_{};
+  bool pin_block_table_width_{false};
+  int last_graph_annotation_id_{-1};
+  GraphAnnotationIds graph_ids_;
+  size_t buffer_generation_{};
+  std::vector<int32_t> free_blocks_;
+  std::unordered_map<const Request*, RequestState> requests_;
+  size_t admission_misses_{};
+
+  BlockDrafterHostStaging staging_;
+  std::unique_ptr<OrtRunOptions> run_options_;
+  std::array<float, 3> adaptive_bucket_ema_ms_{};
+  std::array<uint32_t, 3> adaptive_bucket_obs_{};
+};
+
+// DSpark block-drafter type aliases over the shared BlockDrafter runtime.
+using DsparkDrafter = BlockDrafter;
+using DsparkModel = BlockDrafterModel;
+using DsparkLattice = BlockDrafterLattice;
+using DsparkPrefixCheckpoint = BlockDrafterPrefixCheckpoint;
+
+}  // namespace Generators

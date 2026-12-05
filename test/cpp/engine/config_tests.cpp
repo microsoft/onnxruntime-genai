@@ -265,6 +265,47 @@ TEST(ConfigTest, RuntimeProfileUsesBaseWhenNoRangeMatches) {
   EXPECT_EQ(*config.engine.dynamic_batching->num_blocks, 32u);
 }
 
+TEST(ConfigTest, RuntimeProfileSwitchesPrecisionDependentGraphFilenames) {
+  Config config;
+  OverlayConfig(config, R"({
+    "model":{"decoder":{"filename":"model.onnx"},
+             "embedding":{"filename":"embedding_fp16.onnx"},
+             "dflash2":{"filename":"dflash2_fp16.onnx"}},
+    "runtime_profiles":[{
+      "id":"int8-kv","eligibility":{"minimum_total_device_memory_bytes":100},
+      "overlay":{"model":{"decoder":{"filename":"model_int8kv.onnx"},
+                          "embedding":{"filename":"embedding.onnx"},
+                          "dflash2":{"filename":"dflash2.onnx"}}}
+    }]
+  })");
+  ApplyRuntimeProfile(config, 99);
+  EXPECT_EQ(config.model.embedding.filename, "embedding_fp16.onnx");
+  EXPECT_EQ(config.model.dflash2.filename, "dflash2_fp16.onnx");
+  ApplyRuntimeProfile(config, 100);
+  EXPECT_EQ(config.model.decoder.filename, "model_int8kv.onnx");
+  EXPECT_EQ(config.model.embedding.filename, "embedding.onnx");
+  EXPECT_EQ(config.model.dflash2.filename, "dflash2.onnx");
+}
+
+TEST(ConfigTest, RuntimeProfileGraphFilenameOverridesAreValidated) {
+  for (const auto* component : {"embedding", "dflash2"}) {
+    for (const auto* filename : {"", "../outside.onnx", "/absolute.onnx"}) {
+      Config config;
+      const std::string overlay = std::string{R"({"runtime_profiles":[{
+        "id":"invalid","eligibility":{"minimum_total_device_memory_bytes":0},
+        "overlay":{"model":{")"} + component + R"(":{"filename":")" + filename + R"("}}}}]})";
+      EXPECT_THROW(OverlayConfig(config, overlay), std::exception);
+      EXPECT_TRUE(config.runtime_profiles.empty());
+    }
+    Config config;
+    const std::string overlay = std::string{R"({"runtime_profiles":[{
+      "id":"component-only","eligibility":{"minimum_total_device_memory_bytes":0},
+      "overlay":{"model":{")"} + component + R"(":{"filename":"variant.onnx"}}}}]})";
+    EXPECT_NO_THROW(OverlayConfig(config, overlay));
+    EXPECT_NO_THROW(ApplyRuntimeProfile(config, 0));
+  }
+}
+
 namespace {
 
 constexpr const char* kForcedRuntimeProfileConfig = R"({
@@ -1728,6 +1769,82 @@ TEST(ConfigTest, AppliesChunkSizeOnlyRuntimeProfileWithoutDynamicBatching) {
   ApplyRuntimeProfile(config, 1);
 
   EXPECT_EQ(config.search.chunk_size, 256u);
+}
+
+TEST(ConfigTest, RuntimeProfileEpCudaGraphUpdatesGraphCaptureState) {
+  constexpr const char* kProfileJson = R"({
+    "model":{
+      "decoder":{
+        "session_options":{
+          "provider_options":[{"cuda":{"enable_cuda_graph":"1"}}]
+        }
+      }
+    },
+    "runtime_profiles":[
+      {
+        "id":"low-vram-adaptive",
+        "eligibility":{"minimum_total_device_memory_bytes":1,"maximum_total_device_memory_bytes":16},
+        "overlay":{"model":{"decoder":{"session_options":{"ep.cuda.enable_cuda_graph":"0"}}}}
+      },
+      {
+        "id":"high-vram-static",
+        "eligibility":{"minimum_total_device_memory_bytes":17},
+        "overlay":{"model":{"decoder":{"session_options":{"ep.cuda.enable_cuda_graph":"1"}}}}
+      }
+    ]
+  })";
+
+  Config low_vram;
+  OverlayConfig(low_vram, kProfileJson);
+  low_vram.model.decoder.session_options.providers = {"cuda"};
+  ASSERT_TRUE(IsGraphCaptureEnabled(low_vram.model.decoder.session_options));
+  ApplyRuntimeProfile(low_vram, 12);
+  EXPECT_FALSE(IsGraphCaptureEnabled(low_vram.model.decoder.session_options));
+  EXPECT_EQ(GetCudaGraphProviderOption(low_vram.model.decoder.session_options), "0");
+
+  Config high_vram;
+  OverlayConfig(high_vram, kProfileJson);
+  high_vram.model.decoder.session_options.providers = {"cuda"};
+  // Even if base provider_options started at "0", profile "1" enables graph capture.
+  high_vram.model.decoder.session_options.provider_options[0].options[0].second = "0";
+  ASSERT_FALSE(IsGraphCaptureEnabled(high_vram.model.decoder.session_options));
+  ApplyRuntimeProfile(high_vram, 24);
+  EXPECT_TRUE(IsGraphCaptureEnabled(high_vram.model.decoder.session_options));
+
+  SetProviderOption(high_vram, "cuda", "enable_cuda_graph", "0");
+  EXPECT_FALSE(IsGraphCaptureEnabled(high_vram.model.decoder.session_options));
+  const auto& entries = high_vram.model.decoder.session_options.config_entries;
+  const auto graph_entry = std::find_if(entries.begin(), entries.end(), [](const auto& entry) {
+    return entry.first == "ep.cuda.enable_cuda_graph";
+  });
+  ASSERT_NE(graph_entry, entries.end());
+  EXPECT_EQ(graph_entry->second, "0");
+}
+
+TEST(ConfigTest, SyncCudaGraphProviderOptionFollowsLastConfigEntry) {
+  Config config;
+  OverlayConfig(config, R"({"model":{"decoder":{"session_options":{
+    "provider_options":[{"cuda":{"enable_cuda_graph":"1"}}]}}}})");
+  auto& session_options = config.model.decoder.session_options;
+  session_options.providers = {"cuda"};
+  EXPECT_FALSE(SyncCudaGraphProviderOption(session_options));
+  EXPECT_EQ(GetCudaGraphProviderOption(session_options), "1");
+
+  // A config entry overrides the provider option in IsGraphCaptureEnabled, so the provider option (all the
+  // provider-bridge CUDA EP reads) must follow the last entry before the EP is appended.
+  session_options.config_entries.emplace_back("ep.cuda.enable_cuda_graph", "1");
+  session_options.config_entries.emplace_back("ep.cuda.enable_cuda_graph", "0");
+  ASSERT_FALSE(IsGraphCaptureEnabled(session_options));
+  EXPECT_TRUE(SyncCudaGraphProviderOption(session_options));
+  EXPECT_EQ(GetCudaGraphProviderOption(session_options), "0");
+  EXPECT_FALSE(SyncCudaGraphProviderOption(session_options));
+
+  Config no_option;
+  OverlayConfig(no_option, R"({"model":{"decoder":{"session_options":{"provider_options":[{"cuda":{}}]}}}})");
+  EXPECT_EQ(GetCudaGraphProviderOption(no_option.model.decoder.session_options), std::nullopt);
+  no_option.model.decoder.session_options.config_entries.emplace_back("ep.cuda.enable_cuda_graph", "1");
+  EXPECT_TRUE(SyncCudaGraphProviderOption(no_option.model.decoder.session_options));
+  EXPECT_EQ(GetCudaGraphProviderOption(no_option.model.decoder.session_options), "1");
 }
 
 TEST(ConfigTest, RejectsRuntimeProfileMaxLengthOverride) {

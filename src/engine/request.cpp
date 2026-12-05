@@ -726,6 +726,34 @@ void Request::CommitAcceptedDraftsForTransaction(size_t accepted_count) {
   evaluated_draft_count_ = 0;
   draft_verification_.Reset();
 
+  if (accepted_count > 1 && !guidance_logits_processor_ && !stop_controller_ &&
+      !search_->IsDone() &&
+      (!turn_policy_.max_generated_tokens ||
+       turn_generated_tokens_ + accepted_count < *turn_policy_.max_generated_tokens) &&
+      committed_length + accepted_count < static_cast<size_t>(params_->search.max_length) &&
+      committed_length + accepted_count < max_session_tokens_) {
+    bool any_eos = false;
+    for (size_t offset = 0; offset < accepted_count; ++offset) {
+      if (IsStopToken(draft_tokens_[offset])) {
+        any_eos = true;
+        break;
+      }
+    }
+    if (!any_eos) {
+      const std::span<const int32_t> accepted_span{draft_tokens_.data(), accepted_count};
+      const int64_t seq_before = CurrentSequenceLength();
+      search_->CommitTokens(accepted_span);
+      if (CurrentSequenceLength() != seq_before + static_cast<int64_t>(accepted_count)) {
+        throw std::logic_error("Committing accepted drafts produced an invalid sequence transition.");
+      }
+      tokens_host_.insert(tokens_host_.end(), accepted_span.begin(), accepted_span.end());
+      staged_draft_count_ = accepted_count;
+      accepted_draft_count_ = accepted_count;
+      evaluated_draft_count_ = accepted_count + (accepted_count < proposed_count ? 1 : 0);
+      return;
+    }
+  }
+
   for (size_t offset = 0; offset < accepted_count; ++offset) {
     // Every iteration examines exactly one proposed draft position's target acceptance, whether or
     // not it turns out to append/match/end the round below -- this is what lets
