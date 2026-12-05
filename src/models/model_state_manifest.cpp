@@ -407,7 +407,12 @@ ModelStateManifest::ModelStateManifest(const Decoder& decoder)
     : state_groups_{decoder.state_groups.value_or(std::vector<StateGroup>{})},
       inputs_{decoder.inputs},
       outputs_{decoder.outputs},
-      runtime_kv_formats_{decoder.kv_cache.has_value()} {
+      runtime_kv_formats_{decoder.kv_cache.has_value() ||
+                          std::any_of(decoder.session_options.config_entries.begin(),
+                                      decoder.session_options.config_entries.end(),
+                                      [](const Config::NamedString& entry) {
+                                        return entry.first.rfind("session.kv_cache.", 0) == 0;
+                                      })} {
   ValidateConfig(decoder);
 }
 
