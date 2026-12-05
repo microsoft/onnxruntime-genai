@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <filesystem>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -87,6 +88,15 @@ std::string SideValue(const Config::Model::Decoder::KvCache::SideFormat& sf) {
   return !sf.spec.empty() ? sf.spec : sf.dtype;
 }
 
+// ORT opens the scales file relative to the process working directory, so anchor relative paths at the model folder
+// like the other package files.
+std::string ResolveScalesFile(const Config& config, const std::string& file) {
+  if (file.empty() || config.config_path.string().empty() || std::filesystem::path(fs::path(file).c_str()).is_absolute()) {
+    return file;
+  }
+  return config.ResolvePath(file).string();
+}
+
 // Applies one configured side on top of `base` with the same rules as ORT ParseKvCacheLayoutConfig:
 // an explicit dtype/spec replaces the side (granularity applies to it); a granularity alone re-scales base.
 void ApplySide(const Config::Model::Decoder::KvCache::SideFormat& sf, const char* what, KvFormat& base) {
@@ -99,8 +109,7 @@ void ApplySide(const Config::Model::Decoder::KvCache::SideFormat& sf, const char
   } else if (!value.empty()) {
     base = KvFormat{};
   } else if (!sf.granularity.empty()) {
-    if (!onnxruntime::kv_cache::ParseKvFormat(onnxruntime::kv_cache::KvFormatToString(base), base, err,
-                                              sf.granularity)) {
+    if (!onnxruntime::kv_cache::ApplyKvGranularityOverride(base, sf.granularity, err)) {
       throw std::invalid_argument(std::string("Invalid kv_cache.format.") + what + ".granularity: " + err);
     }
   }
@@ -260,7 +269,7 @@ std::vector<Config::NamedString> BuildKvCacheFormatSessionEntries(const Config& 
   push("session.kv_cache.format_v", SideValue(fmt.v));
   push("session.kv_cache.granularity_k", fmt.k.granularity);
   push("session.kv_cache.granularity_v", fmt.v.granularity);
-  push("session.kv_cache.scales_file", fmt.scales_file);
+  push("session.kv_cache.scales_file", ResolveScalesFile(config, fmt.scales_file));
   if (!fmt.strict) {
     entries.push_back({"session.kv_cache.strict", "0"});
   }

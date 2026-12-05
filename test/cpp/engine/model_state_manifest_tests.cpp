@@ -377,6 +377,16 @@ TEST(ModelStateManifestTest, RuntimeFormatsAllowAsymmetricStorageButKeepBlockGeo
   EXPECT_NE(CaptureValidationError(manifest, metadata).find("incompatible paged geometry"), std::string::npos);
 }
 
+TEST(ModelStateManifestTest, RuntimeFormatsFromSessionConfigEntriesAllowAsymmetricStorage) {
+  auto decoder = MakeSparseDecoder();
+  decoder.session_options.config_entries.push_back({"session.kv_cache.preset", "k8v4"});
+  const ModelStateManifest manifest{decoder};
+  auto metadata = MakeValidMetadata();
+  metadata.AddInput("past.1.value", ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, {-1, 256, 4, 64});
+  metadata.AddOutput("present.1.value", ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, {-1, 256, 4, 64});
+  EXPECT_NO_THROW(manifest.ValidateSession(metadata));
+}
+
 TEST(ModelStateManifestTest, RejectsMissingFixedConvDecoderBinding) {
   auto decoder = MakeSparseDecoder();
   decoder.inputs.past_conv_names = "missing.%d.conv";

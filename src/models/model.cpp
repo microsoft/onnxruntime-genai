@@ -1702,28 +1702,18 @@ DeviceInterface* Model::CreateSessionOptionsFromConfig(
 }
 
 void Model::CreateSessionOptions() {
-  // Inject runtime KV cache format & offload planning entries into decoder session options before session creation.
-  const auto kv_offload = EffectiveKvOffload(*config_);
-  const bool kv_streaming_requested =
-      config_->engine.dynamic_batching.has_value() && kv_offload.mode != "off";
-  if (config_->model.decoder.kv_cache.has_value() || kv_streaming_requested) {
-    std::vector<Config::NamedString> kv_entries;
-    if (kv_streaming_requested) {
-      // Geometry of the paged KV layers, sized from the same KvFormat::Layout() ORT allocates.
-      const auto geoms = BuildKvLayerGeometries(*config_);
-      const auto& db = *config_->engine.dynamic_batching;
-      const int64_t capacity = config_->search.max_length > 0 ? config_->search.max_length : 4096;
-      const int max_batch = static_cast<int>(db.max_batch_size > 0 ? db.max_batch_size : 1);
-      const int64_t block_size = static_cast<int64_t>(db.block_size > 0 ? db.block_size : 16);
-      // Without chunked prefill a whole prompt is appended in one step, so the device pool must hold it.
-      const int64_t chunk_size = (config_->search.chunk_size.has_value() && *config_->search.chunk_size > 0)
-                                     ? static_cast<int64_t>(*config_->search.chunk_size)
-                                     : capacity;
-      const auto plan = PlanKvCache(*config_, geoms, capacity, max_batch, block_size, chunk_size, QueryKvHostInfo());
-      kv_entries = plan.session_entries;
-    } else {
-      kv_entries = BuildKvCacheFormatSessionEntries(*config_);
+  // Inject runtime KV cache format entries into decoder session options before session creation.
+  if (config_->model.decoder.kv_cache.has_value()) {
+    // Host-tiered KV streaming makes ORT add <cache>_host / block_table_tiered graph inputs, which the paged
+    // KV cache does not bind yet. Reject it here instead of failing on the first Run. Legacy environment
+    // aliases are ignored so they keep driving only the engines that consume them directly.
+    const auto kv_offload = EffectiveKvOffload(*config_, /*read_env_aliases=*/false);
+    if (kv_offload.mode != "off") {
+      throw std::runtime_error("decoder.kv_cache.offload.mode '" + kv_offload.mode +
+                               "' is not supported yet: host-tiered KV inputs are not bound by the paged KV cache. "
+                               "Use mode 'off'.");
     }
+    const auto kv_entries = BuildKvCacheFormatSessionEntries(*config_);
     auto& target = config_->model.decoder.session_options.config_entries;
     for (const auto& entry : kv_entries) {
       auto it = std::find_if(target.begin(), target.end(),

@@ -1,4 +1,4 @@
-// Vendored verbatim from onnxruntime/core/framework/kv_cache_format.h (tianleiwu/ort, tlwu/kv-cache-manager).
+// Vendored verbatim from onnxruntime/core/framework/kv_cache_format.h (tianleiwu/ort, flash branch).
 // GenAI sizes KV pools with the exact same parser and Layout() that the ORT KvCacheLayoutTransformer uses.
 // Keep this copy byte-identical below this banner; kv_cache_manager_tests checks the shared contract.
 // Copyright (c) Microsoft Corporation. All rights reserved.
@@ -389,6 +389,20 @@ inline bool ParseLogicalType(std::string_view s, KvLogicalType& out) {
   return false;
 }
 
+// Scale dtype of the implemented codec for a quantized element type and granularity: fp8 per-(token, head) and
+// int8 per-group use fp16 scales (fp8_token_head, int8_g64); other non-group int8/int4/fp8 granularities use fp32.
+inline void UseImplementedScaleType(KvFormat& f) {
+  const KvLogicalType lt = f.element;
+  if ((lt == KvLogicalType::kFloat8E4M3FN && f.scale.granularity == KvQuantGranularity::kPerTokenHead) ||
+      (lt == KvLogicalType::kInt8 && f.scale.granularity == KvQuantGranularity::kPerGroup)) {
+    f.scale.type = kDataTypeFloat16;
+  } else if ((lt == KvLogicalType::kInt8 || lt == KvLogicalType::kInt4 || lt == KvLogicalType::kFloat8E4M3FN ||
+              lt == KvLogicalType::kFloat8E5M2) &&
+             f.scale.granularity != KvQuantGranularity::kPerGroup) {
+    f.scale.type = kDataTypeFloat;
+  }
+}
+
 }  // namespace detail
 
 // Canonical serialization of one side: <encoding>[;key=value]*
@@ -525,16 +539,7 @@ inline bool ParseKvFormat(std::string_view spec, KvFormat& out, std::string& err
         }
       }
       if (!apply_granularity(granularity_override, out)) return false;
-      // A granularity override on a shorthand dtype picks the scale dtype of the matching implemented codec:
-      // fp8 per-(token, head) -> fp16 scale (fp8_token_head), int8 per-group -> fp16 scale (int8_g64).
-      if ((lt == KvLogicalType::kFloat8E4M3FN && out.scale.granularity == KvQuantGranularity::kPerTokenHead) ||
-          (lt == KvLogicalType::kInt8 && out.scale.granularity == KvQuantGranularity::kPerGroup)) {
-        out.scale.type = kDataTypeFloat16;
-      } else if ((lt == KvLogicalType::kInt8 || lt == KvLogicalType::kInt4 ||
-                  lt == KvLogicalType::kFloat8E4M3FN || lt == KvLogicalType::kFloat8E5M2) &&
-                 out.scale.granularity != KvQuantGranularity::kPerGroup) {
-        out.scale.type = kDataTypeFloat;
-      }
+      detail::UseImplementedScaleType(out);
       return true;
     }
   }
@@ -625,6 +630,18 @@ inline bool ParseKvFormat(std::string_view spec, KvFormat& out, std::string& err
   }
 
   return apply_granularity(granularity_override, out);
+}
+
+// Applies a granularity override (e.g. from session.kv_cache.granularity_k) to an already-resolved side, choosing
+// the scale dtype exactly as the same override on the equivalent shorthand dtype would, so "fp8" + "per_token_head"
+// means fp8_token_head whether "fp8" came from a preset or from format_k.
+inline bool ApplyKvGranularityOverride(KvFormat& f, std::string_view granularity, std::string& err) {
+  KvFormat updated;
+  if (!ParseKvFormat(KvFormatToString(f), updated, err, granularity)) return false;
+  const std::string g = detail::ToLowerCopy(detail::TrimSv(granularity));
+  if (!g.empty() && g != "auto") detail::UseImplementedScaleType(updated);
+  f = updated;
+  return true;
 }
 
 // ---- Implemented per-side storage codecs ---------------------------------------
