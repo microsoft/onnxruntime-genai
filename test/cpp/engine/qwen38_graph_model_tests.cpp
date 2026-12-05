@@ -2235,14 +2235,17 @@ TEST(Qwen38GraphConfigTest, AdjustMoeOffloadForVmmKvReservesAlignmentAtAndBelowI
 TEST(Qwen38DflashFeatureLayoutTest, OnlyTheRowsTheEngineProducesAreAccepted) {
   EXPECT_NO_THROW(ValidateQwen38DflashFeatureLayout(kQwen38DflashFeatureWidth, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16));
   EXPECT_NO_THROW(ValidateQwen38DflashFeatureLayout(12800, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16));
+  // Qwen4-35B-A3B extracts 5 target layers * 2048 hidden_size = 10240.
+  EXPECT_NO_THROW(ValidateQwen38DflashFeatureLayout(10240, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16, 10240));
 }
 
 // Propose slices the engine's feature buffer with the stride of the drafter's own input, so any other width or element type
 // would read outside every row. The message names what the drafter declares and what the engine produces.
 TEST(Qwen38DflashFeatureLayoutTest, ADrafterOfAnotherWidthOrTypeIsRefusedAtLoad) {
-  const auto message_of = [](size_t width, ONNXTensorElementDataType type) {
+  const auto message_of = [](size_t width, ONNXTensorElementDataType type,
+                             size_t expected_width = kQwen38DflashFeatureWidth) {
     try {
-      ValidateQwen38DflashFeatureLayout(width, type);
+      ValidateQwen38DflashFeatureLayout(width, type, expected_width);
     } catch (const std::runtime_error& e) {
       return std::string{e.what()};
     }
@@ -2251,6 +2254,9 @@ TEST(Qwen38DflashFeatureLayoutTest, ADrafterOfAnotherWidthOrTypeIsRefusedAtLoad)
   const std::string wider = message_of(kQwen38DflashFeatureWidth * 2, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
   EXPECT_NE(wider.find("25600"), std::string::npos) << wider;
   EXPECT_NE(wider.find("12800"), std::string::npos) << wider;
+  const std::string qwen4_mismatch = message_of(12800, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16, 10240);
+  EXPECT_NE(qwen4_mismatch.find("12800"), std::string::npos) << qwen4_mismatch;
+  EXPECT_NE(qwen4_mismatch.find("10240"), std::string::npos) << qwen4_mismatch;
   EXPECT_FALSE(message_of(kQwen38DflashFeatureWidth - 1, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16).empty());
   EXPECT_FALSE(message_of(kQwen38DflashFeatureWidth + 1, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16).empty());
   EXPECT_FALSE(message_of(0, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16).empty());
@@ -3207,6 +3213,26 @@ TEST(Qwen38MoeOffloadTest, StreamedKvHotCachePreservesExpertBudgetAtLongContext)
     const ScopedEnvironmentVariable invalid{"ORT_QWEN38_KV_STREAM_LAYERS", std::string{bad}};
     EXPECT_THROW(ResolveQwen38StreamedQsaLayers(132104, 16448, 1, uint64_t{64} << 30), std::invalid_argument) << bad;
   }
+
+  // Dynamic QSA layer count (e.g. Qwen4 10 QSA layers) and RAM safety cap on package-configured stream layers:
+  // 16 GiB RAM caps 128K FP16 layers to floor((16 GiB / 8) / 270.5 MiB) = 7; 30 GiB and 64 GiB allow all 10.
+  EXPECT_EQ(ResolveQwen38StreamedQsaLayers(132104, 16448, /*kv_elem_bytes=*/2, uint64_t{16} << 30,
+                                           /*total_qsa_layers=*/10, /*configured_stream_layers=*/10),
+            7);
+  EXPECT_EQ(ResolveQwen38StreamedQsaLayers(132104, 16448, /*kv_elem_bytes=*/2, uint64_t{30} << 30,
+                                           /*total_qsa_layers=*/10, /*configured_stream_layers=*/10),
+            10);
+  EXPECT_EQ(ResolveQwen38StreamedQsaLayers(132104, 16448, /*kv_elem_bytes=*/2, uint64_t{64} << 30,
+                                           /*total_qsa_layers=*/10, /*configured_stream_layers=*/12),
+            10);
+  // Full 10/10 streaming on a 10-QSA-layer model must not charge 2 phantom unstreamed layers:
+  // hot = 10 * 16448 * (2048 + 86) = 351,000,320; unstreamed = 0; idx_and_stage = 132104 * 4096 = 541,097,984;
+  // ref = 33032 * 16384 = 541,196,288 => delta = +350,902,016.
+  const auto full_10layer_fp16_128k =
+      Qwen38MoeOffloadSessionEntries(settings, "/models/pkg", 132104, true, 1, /*elastic_kv=*/false, 16448, 10, 2, 10);
+  EXPECT_EQ(full_10layer_fp16_128k,
+            (std::vector<Config::NamedString>{{"session.moe.offload.device_expert_bytes", "10000636160"},
+                                              {"session.moe.offload.reserve_device_bytes", "6793352960"}}));
 
   // Dynamic-batching execution capacity governs budgeting when no explicit context env overrides a symbolic fallback.
   const std::vector<Qwen38CacheInput> sym_kv{{"past_key_values.3.key", {-1, 2, -1, 256}, 10}};

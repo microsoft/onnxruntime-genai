@@ -326,11 +326,8 @@ bool Qwen38DflashPadsDecodeSteps(int max_batch, int sliding_window, bool skip_sa
 // 2560 values) are this many bfloat16 values wide.
 inline constexpr size_t kQwen38DflashFeatureWidth = 12800;
 
-// Dflash2Drafter::Propose reads the packed features with the stride of its own aux_hidden_states input and does not check it
-// against the tensor it is given, so a drafter that declares another width or element type than the engine writes would read
-// outside every row of the feature buffer. Throws std::runtime_error naming both layouts unless the drafter's input is
-// [rows, kQwen38DflashFeatureWidth] of bfloat16.
-void ValidateQwen38DflashFeatureLayout(size_t aux_width, ONNXTensorElementDataType aux_type);
+void ValidateQwen38DflashFeatureLayout(size_t aux_width, ONNXTensorElementDataType aux_type,
+                                       size_t expected_width = kQwen38DflashFeatureWidth);
 
 // The tokens one page of the DFlash drafter's cache holds: the second dimension of the past key input of its first
 // layer, which the drafter graph names by `past_key_names` (model.dflash2.inputs.past_key_names, a layer template) and
@@ -543,7 +540,8 @@ std::vector<Config::NamedString> Qwen38MoeOffloadSessionEntries(const Qwen38MoeO
                                                                 const std::filesystem::path& model_root, int kv_capacity,
                                                                 bool adaptive_context_budget, size_t request_slots = 1,
                                                                 bool elastic_kv = false, int kv_hot_cache_tokens = 0,
-                                                                int streamed_qsa_layers = 12, int kv_elem_bytes = 1);
+                                                                int streamed_qsa_layers = 12, int kv_elem_bytes = 1,
+                                                                int total_qsa_layers = 12);
 
 // Computes the effective MoE offload admission KV capacity and adjusts `settings` for 2 MiB VMM physical page alignment
 // when VMM demand-paged KV coordination (`elastic_offload_coord`) is active. Even when `budget_kv_capacity` is at or
@@ -567,7 +565,9 @@ int ResolveQwen38KvHotCacheTokens(const Config& config, const Qwen38MoeOffloadSe
 // active; bounds pinned host KV to ~1/18 of cgroup-aware effective host memory by default on <48 GiB hosts so cold MoE
 // experts retain OS standby cache headroom while >=48 GiB RAM hosts stream all 12 layers.
 int ResolveQwen38StreamedQsaLayers(int kv_capacity, int kv_hot_cache_tokens, int kv_elem_bytes = 1,
-                                   std::optional<uint64_t> effective_host_bytes = std::nullopt);
+                                   std::optional<uint64_t> effective_host_bytes = std::nullopt,
+                                   int total_qsa_layers = 12,
+                                   std::optional<int> configured_stream_layers = std::nullopt);
 
 // The target graph of a package whose decoder offloads experts under a budget (`offload.constrained`), given the graph
 // `target_filename` that ResolveQwen38TargetGraphFilename chose. Every step of such a session reads experts from the host,
@@ -948,10 +948,10 @@ struct Qwen38GraphEngine final : Qwen38DecodeDevice {
   int64_t* result_ring_slot(int slot) const { return result_host_ + static_cast<size_t>(slot) * kRing * 8; }
   uint8_t* d_tokens_slot(int slot) const { return d_tokens_.data() + static_cast<size_t>(slot) * token_slots_ * sizeof(int64_t); }
   uint8_t* d_dflash_prompt_slot(int slot) const {
-    return d_dflash_prompt_.data() + static_cast<size_t>(slot) * dflash_prompt_slot_rows_ * kDflashWidth * 2;
+    return d_dflash_prompt_.data() + static_cast<size_t>(slot) * dflash_prompt_slot_rows_ * dflash_width_ * 2;
   }
   uint8_t* d_dflash_step_aux_slot(int slot) const {
-    return d_dflash_step_aux_.data() + static_cast<size_t>(slot) * verify_rows_ * kDflashWidth * 2;
+    return d_dflash_step_aux_.data() + static_cast<size_t>(slot) * verify_rows_ * dflash_width_ * 2;
   }
   uint8_t* past_pos_slot(int slot) const { return past_pos_ + static_cast<size_t>(slot) * static_cast<size_t>(capacity_) * sizeof(int64_t); }
   static const Request* SlotRequestKey(int slot) { return reinterpret_cast<const Request*>(static_cast<uintptr_t>(slot + 1)); }
@@ -1242,7 +1242,7 @@ struct Qwen38GraphEngine final : Qwen38DecodeDevice {
   PlaneBuffer d_dflash_step_aux_;     // aux rows of the verify steps, verify_rows_ per slot
   // Which prompt chunks the drafter ingests, one per slot (slot 0 serves the single-slot calls); the window is set with dflash_
   Qwen38DflashPromptFeatures slot_dflash_prompt_[kMaxBatch];
-  static constexpr size_t kDflashWidth = kQwen38DflashFeatureWidth;
+  size_t dflash_width_{kQwen38DflashFeatureWidth};
 
   // host state
   Qwen38DecodeLedger ledger_;
