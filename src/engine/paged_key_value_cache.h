@@ -10,6 +10,7 @@
 #include <vector>
 #include <list>
 
+#include "../cuda_vmm_paged_tensor.h"
 #include "block.h"
 #include "engine_invariants.h"
 #include "paged_cache_reservation.h"
@@ -106,6 +107,7 @@ struct PagedKeyValueCache {
                               size_t auxiliary_reserved_memory_bytes = 0,
                               bool requires_prefix_checkpoint = false,
                               size_t max_prefix_checkpoints = 0);
+  ~PagedKeyValueCache();
 
   bool CanAdd(std::shared_ptr<Request> request) const;
 
@@ -249,7 +251,7 @@ struct PagedKeyValueCache {
 
  private:
   struct LayerCache {
-    // Budgeted payload storage outlives its non-owning tensor views.
+    // Reserved payload storage outlives its non-owning tensor views.
     std::unique_ptr<void, Ort::AllocatorDeleter> key_storage;
     std::unique_ptr<void, Ort::AllocatorDeleter> value_storage;
     // Shape: [num_blocks, block_size, num_kv_heads, head_width], where head_width is the trailing
@@ -309,8 +311,15 @@ struct PagedKeyValueCache {
   void FillBlockTables(const std::vector<std::shared_ptr<Request>>& requests, bool windowed,
                        int32_t* data, size_t columns);
   void RebuildBlockTableIndex() noexcept;
+  void EnsureVmmBlocksMapped(size_t end_block);
+  void OnHighWaterBlocksChanged(size_t high_water_blocks);
   std::vector<std::unique_ptr<Tensor>> WindowCacheViews() const;
   std::shared_ptr<Model> model_;
+  bool vmm_enabled_{false};
+  size_t initial_vmm_blocks_{0};
+  size_t mapped_vmm_blocks_{0};
+  std::shared_ptr<ElasticKvMoeCoordinator> elastic_coordinator_;
+  std::vector<VmmPagedTensor> vmm_tensors_;
   std::vector<LayerCache> cache_;  // Pair of key and value caches for all layers
   // Scale caches in binding order: for each layer of cache_, the key scale then the value scale,
   // skipping a side whose input template is empty. BindCache() lays them out immediately after the

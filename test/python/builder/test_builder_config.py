@@ -1649,6 +1649,77 @@ def test_runtime_adds_config_only_profile():
     assert updated["engine"]["dynamic_batching"]["num_blocks"] == 800
 
 
+@pytest.mark.parametrize("component", ["embedding", "dflash2"])
+def test_runtime_profile_accepts_component_filename_only(component):
+    generated = {"model": {component: {"filename": "base.onnx"}}}
+    profile = {
+        "id": "precision",
+        "eligibility": {"minimum_total_device_memory_bytes": 0},
+        "overlay": {"model": {component: {"filename": "variant.onnx"}}},
+    }
+    updated = apply_runtime_config(generated, {"runtime_profiles": [profile]})
+    assert updated["runtime_profiles"] == [profile]
+    assert updated["model"][component]["filename"] == "base.onnx"
+
+
+@pytest.mark.parametrize("component", ["embedding", "dflash2"])
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"filename": ""},
+        {"filename": None},
+        {"filename": 1},
+        {"filename": "variant.onnx", "num_hidden_layers": 5},
+    ],
+)
+def test_runtime_profile_rejects_invalid_component_filename_override(component, options):
+    profile = {
+        "id": "precision",
+        "eligibility": {"minimum_total_device_memory_bytes": 0},
+        "overlay": {"model": {component: options}},
+    }
+    with pytest.raises(ValueError):
+        apply_runtime_config({"model": {}}, {"runtime_profiles": [profile]})
+
+
+@pytest.mark.parametrize("component", ["decoder", "embedding", "dflash2"])
+def test_runtime_profile_rejects_filename_for_absent_component(component):
+    profile = {
+        "id": "missing",
+        "eligibility": {"minimum_total_device_memory_bytes": 0},
+        "overlay": {"model": {component: {"filename": "variant.onnx"}}},
+    }
+    with pytest.raises(ValueError, match="absent model component"):
+        apply_runtime_config({"model": {}}, {"runtime_profiles": [profile]})
+
+
+@pytest.mark.parametrize("component", ["decoder", "embedding", "dflash2"])
+@pytest.mark.parametrize("filename", ["../outside.onnx", "sub/../outside.onnx", "/absolute.onnx",
+                                       r"..\outside.onnx", r"C:\absolute.onnx", r"C:relative.onnx",
+                                       r"\\server\share\model.onnx"])
+def test_runtime_profile_rejects_non_package_relative_filename(component, filename):
+    generated = {"model": {component: {"filename": "base.onnx"}}}
+    profile = {
+        "id": "bad-path",
+        "eligibility": {"minimum_total_device_memory_bytes": 0},
+        "overlay": {"model": {component: {"filename": filename}}},
+    }
+    with pytest.raises(ValueError, match="package-relative"):
+        apply_runtime_config(generated, {"runtime_profiles": [profile]})
+
+
+@pytest.mark.parametrize("component", ["decoder", "embedding", "dflash2"])
+@pytest.mark.parametrize("filename", ["variants/model.onnx", r"variants\model.onnx"])
+def test_runtime_profile_accepts_package_subdirectories(component, filename):
+    generated = {"model": {component: {"filename": "base.onnx"}}}
+    profile = {
+        "id": "subdir",
+        "eligibility": {"minimum_total_device_memory_bytes": 0},
+        "overlay": {"model": {component: {"filename": filename}}},
+    }
+    assert apply_runtime_config(generated, {"runtime_profiles": [profile]})["runtime_profiles"] == [profile]
+
+
 def test_runtime_profiles_accept_disjoint_integrated_and_discrete_conditions():
     generated = {"model": {"decoder": {}}, "engine": {"dynamic_batching": {"num_blocks": 32}}}
     profiles = [

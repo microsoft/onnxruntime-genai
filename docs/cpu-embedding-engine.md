@@ -45,7 +45,27 @@ The implementation reuses `model.embedding`, with CPU-only session options:
 
 Retain the remaining configuration fields and enable `enable_cuda_graph` on the decoder/drafter as usual. Embedding session options are created independently; they do not inherit CUDA providers, graph capture, or CUDA shared initializers.
 
-By default, CPU embedding visits every vocabulary row when the model loads. This avoids first-use page faults during prefill and decode, but moves their cost into startup: loading the measured 248,320 x 5120 FP16 model took about 1.8 seconds longer. Set `model.embedding.prefault` to `false` for cold-start-sensitive workloads; the first lookup of each row may then page fault and increase TTFT or decode latency.
+On CUDA, the embedding initially stays on CPU. Automatic GPU promotion is checked
+once at the end of Engine initialization, **after the target/auxiliary
+KV caches, drafter, and initial executor buffers have been allocated**.
+It uses actual free memory on the embedding device and requires at least **3 GiB**
+before loading the embedding table there. This also covers automatically sized
+cache pools without duplicating their sizing formulas. Automatic promotion stays
+on CPU when `device_memory_budget_bytes` is configured, because that budget
+does not reserve space for a GPU embedding table. The decision is shared
+across Engines using the same model; it is not revisited while requests are running.
+Lazy snapshot allocation, later workspace growth, elastic-cache expansion, or
+allocations by other processes can still consume the remaining headroom.
+`ORTGENAI_GPU_EMBEDDING=0` forces CPU placement; `ORTGENAI_GPU_EMBEDDING=1`
+retains the explicit GPU override regardless of this budget check.
+
+By default, an embedding that remains on CPU visits every vocabulary row after
+placement is finalized during Engine initialization. This avoids first-use page
+faults during prefill and decode, but moves their cost into startup: the measured
+248,320 x 5120 FP16 model took about 1.8 seconds longer. A GPU-promoted
+embedding skips this CPU warmup. Set `model.embedding.prefault` to `false` for
+cold-start-sensitive workloads; the first lookup of each row may then page fault
+and increase TTFT or decode latency.
 
 Export from the original checkpoint with external decoder embeddings and the DFlash checkpoint selected:
 

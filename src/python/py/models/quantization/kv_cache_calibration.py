@@ -64,6 +64,34 @@ from pathlib import Path
 import numpy as np
 
 logger = logging.getLogger(__name__)
+_WIN_DLL_HANDLES: list = []
+
+
+def _ensure_windows_cuda_dll_dirs(plugin_dll: str = "") -> None:
+    if os.name != "nt":
+        return
+    import glob as _glob  # noqa: PLC0415
+
+    cand_dirs: list[str] = []
+    if plugin_dll:
+        cand_dirs.append(str(Path(plugin_dll).resolve().parent))
+    cuda_path = os.environ.get("CUDA_PATH", "")
+    if cuda_path:
+        cand_dirs.extend([os.path.join(cuda_path, "bin"), os.path.join(cuda_path, "bin", "x64")])
+    for p in sorted(_glob.glob(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v*\bin"), reverse=True):
+        cand_dirs.extend([p, os.path.join(p, "x64")])
+    cudnn_path = os.environ.get("CUDNN_PATH", "")
+    if cudnn_path:
+        cand_dirs.extend([os.path.join(cudnn_path, "bin"), os.path.join(cudnn_path, "bin", "x64")])
+    for extra in os.environ.get("ORT_GENAI_DLL_DIRS", "").split(os.pathsep):
+        if extra:
+            cand_dirs.append(extra)
+    for d in cand_dirs:
+        if d and os.path.isdir(d) and hasattr(os, "add_dll_directory"):
+            _WIN_DLL_HANDLES.append(os.add_dll_directory(d))
+
+
+_ensure_windows_cuda_dll_dirs()
 
 # Diverse, long-form corpus spanning MMLU-ish domains (STEM, humanities, social science,
 # reasoning). Passages are concatenated and sliced to TARGET_SEQ tokens so calibration covers
@@ -421,16 +449,44 @@ def run_calibration_batch(session, output_names, feeds):
     arrays = {name: np.ascontiguousarray(values) for name, values in feeds.items()}
     binding = session.io_binding()
     cache_buffers = {}
-    cache_device = "cuda" if paged and "CUDAExecutionProvider" in session.get_providers() else "cpu"
-    ort = importlib.import_module("onnxruntime") if paged else None
+    cache_device = (
+        "cuda"
+        if paged and any("CUDA" in p for p in session.get_providers())
+        else "cpu"
+    )
+    torch_mod = None
+    if cache_device == "cuda":
+        try:
+            torch_mod = importlib.import_module("torch")
+        except ImportError:
+            torch_mod = None
+    ort = (
+        importlib.import_module("onnxruntime")
+        if torch_mod is None and (paged or (cache_device == "cuda" and "tensor(bfloat16)" in input_types.values()))
+        else None
+    )
     for name, values in arrays.items():
         if paged and is_kv_cache_input(name):
-            buffer = ort.OrtValue.ortvalue_from_numpy(values, cache_device, 0)
-            cache_buffers[name] = buffer
             dtype = 16 if input_types[name] == "tensor(bfloat16)" else values.dtype
-            binding.bind_input(name, cache_device, 0, dtype, values.shape, buffer.data_ptr())
+            if torch_mod is not None:
+                t_gpu = torch_mod.from_numpy(values).to("cuda:0")
+                cache_buffers[name] = t_gpu
+                binding.bind_input(name, "cuda", 0, dtype, values.shape, t_gpu.data_ptr())
+            else:
+                buffer = ort.OrtValue.ortvalue_from_numpy(values, cache_device, 0)
+                cache_buffers[name] = buffer
+                binding.bind_input(name, cache_device, 0, dtype, values.shape, buffer.data_ptr())
         elif input_types[name] == "tensor(bfloat16)":
-            binding.bind_input(name, "cpu", 0, 16, values.shape, values.ctypes.data)
+            if torch_mod is not None:
+                t_gpu = torch_mod.from_numpy(values).to("cuda:0")
+                cache_buffers[name] = t_gpu
+                binding.bind_input(name, "cuda", 0, 16, values.shape, t_gpu.data_ptr())
+            elif cache_device == "cpu":
+                binding.bind_input(name, "cpu", 0, 16, values.shape, values.ctypes.data)
+            else:
+                buffer = ort.OrtValue.ortvalue_from_numpy(values, cache_device, 0)
+                cache_buffers[name] = buffer
+                binding.bind_input(name, cache_device, 0, 16, values.shape, buffer.data_ptr())
         else:
             binding.bind_cpu_input(name, values)
     output_aliases = {}
@@ -446,11 +502,15 @@ def run_calibration_batch(session, output_names, feeds):
         else:
             binding.bind_output(name, "cpu")
     session.run_with_iobinding(binding)
-    binding.synchronize_outputs()
+    if torch_mod is not None:
+        torch_mod.cuda.synchronize()
+    else:
+        binding.synchronize_outputs()
     outputs = []
     for name, output in zip(output_names, binding.get_outputs(), strict=True):
         if name in output_aliases:
-            values = output_aliases[name].numpy()
+            buf_obj = output_aliases[name]
+            values = buf_obj.cpu().numpy() if torch_mod is not None else buf_obj.numpy()
             outputs.append((values.astype(np.uint32) << 16).view(np.float32) if output.data_type() == "tensor(bfloat16)" else values)
         elif output.data_type() == "tensor(bfloat16)":
             shape = output.shape()
@@ -462,14 +522,33 @@ def run_calibration_batch(session, output_names, feeds):
     return outputs
 
 
-def make_paged_calibration_feeds(input_metas, input_ids, block_size=None):
+def _run_cpu_embedding(embed_sess, input_ids: np.ndarray) -> np.ndarray:
+    flat_ids = input_ids.astype(np.int64, copy=False)
+    eb = embed_sess.io_binding()
+    eb.bind_cpu_input("input_ids", flat_ids)
+    eb.bind_output("inputs_embeds", "cpu")
+    embed_sess.run_with_iobinding(eb)
+    emb_val = eb.get_outputs()[0]
+    if emb_val.data_type() == "tensor(bfloat16)":
+        shape = emb_val.shape()
+        raw = (ctypes.c_uint16 * int(np.prod(shape))).from_address(emb_val.data_ptr())
+        return np.ctypeslib.as_array(raw).reshape(shape).copy()
+    return emb_val.numpy()
+
+
+def make_paged_calibration_feeds(input_metas, input_ids, block_size=None, embed_sess=None):
     """Allocate contiguous single-sequence prefill pages and their scheduler metadata."""
     seq_len = input_ids.size
     feeds = {
-        "input_ids": input_ids.reshape(-1).astype(_numpy_dtype(input_metas["input_ids"].type), copy=False),
         "cumulative_sequence_lengths": np.asarray([0, seq_len], dtype=np.int32),
         "past_sequence_lengths": np.asarray([0], dtype=np.int32),
     }
+    if "input_ids" in input_metas:
+        feeds["input_ids"] = input_ids.reshape(-1).astype(_numpy_dtype(input_metas["input_ids"].type), copy=False)
+    elif "inputs_embeds" in input_metas:
+        if embed_sess is None:
+            raise ValueError("Model requires 'inputs_embeds' but no CPU embedding session was provided.")
+        feeds["inputs_embeds"] = _run_cpu_embedding(embed_sess, input_ids.reshape(-1))
     for name, meta in input_metas.items():
         if is_kv_cache_input(name):
             if len(meta.shape) != 4:
@@ -484,7 +563,7 @@ def make_paged_calibration_feeds(input_metas, input_ids, block_size=None):
                 )
             num_blocks = (seq_len + cache_shape[0] - 1) // cache_shape[0]
             feeds[name] = np.zeros((num_blocks, *cache_shape), dtype=_numpy_dtype(meta.type))
-        elif name.startswith("past_key_values."):
+        elif name.startswith(("past_key_values.", "past.")):
             feeds[name] = np.zeros(
                 tuple(1 if not isinstance(dim, int) else dim for dim in meta.shape),
                 dtype=_numpy_dtype(meta.type),
@@ -499,6 +578,12 @@ def make_paged_calibration_feeds(input_metas, input_ids, block_size=None):
             feeds[name] = np.arange(num_blocks, dtype=_numpy_dtype(input_metas[name].type)).reshape(1, -1)
     if "attention_metadata" in input_metas:
         feeds["attention_metadata"] = np.asarray([seq_len, seq_len, 1], dtype=np.int32)
+    if "logits_indices" in input_metas:
+        feeds["logits_indices"] = np.asarray([seq_len - 1], dtype=_numpy_dtype(input_metas["logits_indices"].type))
+    if "state_update_capture_count" in input_metas:
+        feeds["state_update_capture_count"] = np.asarray([0], dtype=_numpy_dtype(input_metas["state_update_capture_count"].type))
+    if "state_update_active" in input_metas:
+        feeds["state_update_active"] = np.asarray([0], dtype=_numpy_dtype(input_metas["state_update_active"].type))
     if "position_ids" in input_metas:
         meta = input_metas["position_ids"]
         positions = np.arange(seq_len, dtype=_numpy_dtype(meta.type))
@@ -556,7 +641,6 @@ def calibrate_kv_scales(
     Returns the path to the written scale file.
     """
     import onnxruntime as ort  # noqa: PLC0415
-    import transformers  # noqa: PLC0415
 
     quant_type = quant_type.lower()
     valid_quant_types = {
@@ -583,32 +667,75 @@ def calibrate_kv_scales(
     # Full-range signed int: the quantizer clamps to [-qmax, qmax-1] (kInt8 [-128,127], kInt4 [-8,7]).
     qneg, qpos = (-qmax, qmax) if is_fp8 else (-qmax, qmax - 1.0)
 
+    tokenizer_file = Path(tokenizer_path) / "tokenizer.json"
+    try:
+        import transformers  # noqa: PLC0415
+
+        tokenizer = (
+            transformers.PreTrainedTokenizerFast(tokenizer_file=str(tokenizer_file))
+            if tokenizer_file.is_file()
+            else transformers.AutoTokenizer.from_pretrained(tokenizer_path)
+        )
+    except ImportError:
+        import onnxruntime_genai as og  # noqa: PLC0415
+
+        _og_tok_dir = str(tokenizer_path) if (Path(tokenizer_path) / "genai_config.json").is_file() else str(Path(model_path).parent)
+        _raw_tok = og.Tokenizer(_og_tok_dir)
+
+        class _TokAdapter:
+            @staticmethod
+            def encode(text: str) -> list[int]:
+                return [int(x) for x in _raw_tok.encode(text)]
+
+        tokenizer = _TokAdapter()
+
     # Keep non-prepacked MatMulNBits nodes on the same fpA_intB kernel family as prepacked nodes.
     os.environ.setdefault("ORT_FPA_INTB_GEMM", "1")
-
-    tokenizer_file = Path(tokenizer_path) / "tokenizer.json"
-    tokenizer = (
-        transformers.PreTrainedTokenizerFast(tokenizer_file=str(tokenizer_file))
-        if tokenizer_file.is_file()
-        else transformers.AutoTokenizer.from_pretrained(tokenizer_path)
-    )
 
     so = ort.SessionOptions()
     so.log_severity_level = 3
     so.intra_op_num_threads = 4
     so.inter_op_num_threads = 1
-    available_providers = ort.get_available_providers()
-    providers = [
-        provider
-        for provider in ("CUDAExecutionProvider", "CPUExecutionProvider")
-        if provider in available_providers
-    ]
-    if not providers:
-        raise RuntimeError(
-            "Neither CUDAExecutionProvider nor CPUExecutionProvider is available in this "
-            f"onnxruntime install (available: {available_providers})."
-        )
-    sess = ort.InferenceSession(model_path, sess_options=so, providers=providers)
+    available_providers = getattr(ort, "get_available_providers", lambda: [])()
+    plugin_dll = os.environ.get("ORT_CUDA_PLUGIN_PATH", "")
+    allow_cuda_plugin = bool(plugin_dll and os.path.isfile(plugin_dll)) and (
+        "CUDAExecutionProvider" in available_providers or not available_providers
+        or getattr(ort.get_available_providers, "__module__", "").startswith("onnxruntime")
+    )
+    if allow_cuda_plugin:
+        _ensure_windows_cuda_dll_dirs(plugin_dll)
+        try:
+            ort.register_execution_provider_library("CUDAExecutionProvider", plugin_dll)
+        except Exception as exc:
+            if "already registered" not in str(exc):
+                raise
+    elif "CUDAExecutionProvider" in available_providers:
+        _ensure_windows_cuda_dll_dirs()
+    ep_devices = (
+        [d for d in getattr(ort, "get_ep_devices", lambda: [])() if d.ep_name == "CUDAExecutionProvider"]
+        if (allow_cuda_plugin or "CUDAExecutionProvider" in available_providers)
+        else []
+    )
+    use_cuda = bool(ep_devices) or ("CUDAExecutionProvider" in available_providers)
+    if use_cuda and hasattr(so, "add_session_config_entry"):
+        so.add_session_config_entry("session.use_device_allocator_for_initializers", "1")
+        so.add_session_config_entry("session.use_external_initializer_file_buffers_directly", "1")
+        so.add_session_config_entry("ep.cuda.fpa_intb_gemm", "1")
+    if ep_devices:
+        so.add_provider_for_devices(ep_devices, {})
+        sess = ort.InferenceSession(model_path, sess_options=so)
+    else:
+        providers = [
+            provider
+            for provider in ("CUDAExecutionProvider", "CPUExecutionProvider")
+            if provider in available_providers
+        ]
+        if not providers:
+            raise RuntimeError(
+                "Neither CUDAExecutionProvider nor CPUExecutionProvider is available in this "
+                f"onnxruntime install (available: {available_providers})."
+            )
+        sess = ort.InferenceSession(model_path, sess_options=so, providers=providers)
 
     if num_kv_heads is None or head_size is None:
         detected_heads, detected_head_size = _detect_kv_shape(sess, model_path)
@@ -672,17 +799,28 @@ def calibrate_kv_scales(
     read_names = [present_keys[i] for i in layer_ids] + [present_values[i] for i in layer_ids]
     channels = num_kv_heads * head_size
 
-    required_inputs = ("input_ids", "block_table", "past_sequence_lengths") if paged else ("input_ids", "attention_mask")
+    embed_sess = None
+    if "input_ids" not in input_metas and "inputs_embeds" in input_metas:
+        embed_path = Path(model_path).parent / "embedding.onnx"
+        if not embed_path.is_file():
+            raise ValueError(f"Calibration model expects 'inputs_embeds' but '{embed_path}' was not found.")
+        embed_sess = ort.InferenceSession(str(embed_path), providers=["CPUExecutionProvider"])
+
+    token_input = "inputs_embeds" if ("inputs_embeds" in input_metas and "input_ids" not in input_metas) else "input_ids"
+    required_inputs = (token_input, "block_table", "past_sequence_lengths") if paged else (token_input, "attention_mask")
     for required_name in required_inputs:
         if required_name not in input_metas:
             raise ValueError(f"Calibration model is missing required input '{required_name}'.")
     past_metas = [
         meta for meta in input_metas.values()
-        if meta.name.startswith("past_key_values.") or (paged and meta.name.startswith(("past_keys_", "past_values_")))
+        if meta.name.startswith(("past_key_values.", "past.")) or (paged and meta.name.startswith(("past_keys_", "past_values_")))
     ]
-    supported_inputs = {"input_ids", "attention_mask", "position_ids", *(meta.name for meta in past_metas)}
+    supported_inputs = {"input_ids", "inputs_embeds", "attention_mask", "position_ids", *(meta.name for meta in past_metas)}
     if paged:
-        supported_inputs.update({"block_table", "block_table_windowed", "cumulative_sequence_lengths", "past_sequence_lengths", "attention_metadata"})
+        supported_inputs.update({
+            "block_table", "block_table_windowed", "cumulative_sequence_lengths", "past_sequence_lengths",
+            "attention_metadata", "logits_indices", "state_update_capture_count", "state_update_active",
+        })
     rope_context_input = sess.get_modelmeta().custom_metadata_map.get("com.microsoft.genai.rope_context_length_input")
     if rope_context_input is not None:
         rope_context_meta = input_metas.get(rope_context_input)
@@ -714,63 +852,80 @@ def calibrate_kv_scales(
     k_buf = [[] for _ in range(num_layers)] if need_samples else None
     v_buf = [[] for _ in range(num_layers)] if need_samples else None
 
-    for pi, input_ids in enumerate(seqs):
-        seq_len = input_ids.shape[1]
-        feeds = make_paged_calibration_feeds(input_metas, input_ids, paged_block_size) if paged else {
-            "input_ids": input_ids.astype(_numpy_dtype(input_metas["input_ids"].type), copy=False),
-            "attention_mask": np.ones(
-                (1, seq_len), dtype=_numpy_dtype(input_metas["attention_mask"].type)
-            ),
-        }
-        if rope_context_input is not None:
-            feeds[rope_context_input] = np.asarray(seq_len, dtype=np.int64)
-        if "position_ids" in input_metas and not paged:
-            position_meta = input_metas["position_ids"]
-            position_ids = np.arange(seq_len, dtype=_numpy_dtype(position_meta.type)).reshape(1, seq_len)
-            if len(position_meta.shape) == 3:
-                position_axes = position_meta.shape[0]
-                if not isinstance(position_axes, int):
-                    raise ValueError("Rank-3 position_ids must have a concrete leading dimension.")
-                position_ids = np.broadcast_to(position_ids, (position_axes, 1, seq_len)).copy()
-            elif len(position_meta.shape) != 2:
-                raise ValueError(f"Unsupported position_ids shape {position_meta.shape}.")
-            feeds["position_ids"] = position_ids
-        for meta in past_metas:
+    try:
+        for pi, input_ids in enumerate(seqs):
+            seq_len = input_ids.shape[1]
             if paged:
-                continue
-            if meta.name.endswith((".key", ".value")):
-                # Empty attention cache: prefill starts from zero past tokens.
-                feeds[meta.name] = np.zeros(
-                    (1, num_kv_heads, 0, head_size), dtype=_numpy_dtype(meta.type)
-                )
+                feeds = make_paged_calibration_feeds(input_metas, input_ids, paged_block_size, embed_sess)
             else:
-                # Linear-attention conv/recurrent state buffers on hybrid models. These are
-                # fixed-size (not sequence-growing), so allocate the declared shape with the
-                # symbolic batch dimension resolved to 1 and zero-initialize them, which is the
-                # correct "no history" state for the start of a sequence.
-                feeds[meta.name] = np.zeros(
-                    tuple(1 if not isinstance(dim, int) else dim for dim in meta.shape),
-                    dtype=_numpy_dtype(meta.type),
-                )
-        outputs = run_calibration_batch(sess, read_names, feeds)
+                feeds = {
+                    "attention_mask": np.ones(
+                        (1, seq_len), dtype=_numpy_dtype(input_metas["attention_mask"].type)
+                    ),
+                }
+                if token_input == "inputs_embeds":
+                    feeds["inputs_embeds"] = _run_cpu_embedding(embed_sess, input_ids)
+                else:
+                    feeds["input_ids"] = input_ids.astype(_numpy_dtype(input_metas["input_ids"].type), copy=False)
+            if rope_context_input is not None:
+                feeds[rope_context_input] = np.asarray(seq_len, dtype=np.int64)
+            if "position_ids" in input_metas and not paged:
+                position_meta = input_metas["position_ids"]
+                position_ids = np.arange(seq_len, dtype=_numpy_dtype(position_meta.type)).reshape(1, seq_len)
+                if len(position_meta.shape) == 3:
+                    position_axes = position_meta.shape[0]
+                    if not isinstance(position_axes, int):
+                        raise ValueError("Rank-3 position_ids must have a concrete leading dimension.")
+                    position_ids = np.broadcast_to(position_ids, (position_axes, 1, seq_len)).copy()
+                elif len(position_meta.shape) != 2:
+                    raise ValueError(f"Unsupported position_ids shape {position_meta.shape}.")
+                feeds["position_ids"] = position_ids
+            for meta in past_metas:
+                if paged:
+                    continue
+                if meta.name.endswith((".key", ".value")):
+                    # Empty attention cache: prefill starts from zero past tokens.
+                    feeds[meta.name] = np.zeros(
+                        (1, num_kv_heads, 0, head_size), dtype=_numpy_dtype(meta.type)
+                    )
+                else:
+                    # Linear-attention conv/recurrent state buffers on hybrid models. These are
+                    # fixed-size (not sequence-growing), so allocate the declared shape with the
+                    # symbolic batch dimension resolved to 1 and zero-initialize them, which is the
+                    # correct "no history" state for the start of a sequence.
+                    feeds[meta.name] = np.zeros(
+                        tuple(1 if not isinstance(dim, int) else dim for dim in meta.shape),
+                        dtype=_numpy_dtype(meta.type),
+                    )
+            outputs = run_calibration_batch(sess, read_names, feeds)
 
-        for i in range(num_layers):
-            if paged:
-                k = outputs[i].astype(np.float32).reshape(-1, channels)[:seq_len]
-                v = outputs[num_layers + i].astype(np.float32).reshape(-1, channels)[:seq_len]
-            else:
-                k = outputs[i].astype(np.float32).reshape(num_kv_heads, seq_len, head_size)
-                v = outputs[num_layers + i].astype(np.float32).reshape(num_kv_heads, seq_len, head_size)
-                k = np.transpose(k, (1, 0, 2)).reshape(seq_len, channels)
-                v = np.transpose(v, (1, 0, 2)).reshape(seq_len, channels)
-            if k_rotary_envelope:
-                k = _pair_envelope(k, num_kv_heads, head_size)
-            k_amax[i] = np.maximum(k_amax[i], np.abs(k).max(axis=0))
-            v_amax[i] = np.maximum(v_amax[i], np.abs(v).max(axis=0))
-            if need_samples:
-                k_buf[i].append(_subsample(k, per_seq_budget).astype(sample_dtype))
-                v_buf[i].append(_subsample(v, per_seq_budget).astype(sample_dtype))
-        logger.info("[%d/%d] seq_len=%d k_amax<L0>=%.4f v_amax<L0>=%.4f", pi + 1, len(seqs), seq_len, k_amax[0].max(), v_amax[0].max())
+            for i in range(num_layers):
+                if paged:
+                    k = outputs[i].astype(np.float32).reshape(-1, channels)[:seq_len]
+                    v = outputs[num_layers + i].astype(np.float32).reshape(-1, channels)[:seq_len]
+                else:
+                    k = outputs[i].astype(np.float32).reshape(num_kv_heads, seq_len, head_size)
+                    v = outputs[num_layers + i].astype(np.float32).reshape(num_kv_heads, seq_len, head_size)
+                    k = np.transpose(k, (1, 0, 2)).reshape(seq_len, channels)
+                    v = np.transpose(v, (1, 0, 2)).reshape(seq_len, channels)
+                if k_rotary_envelope:
+                    k = _pair_envelope(k, num_kv_heads, head_size)
+                k_amax[i] = np.maximum(k_amax[i], np.abs(k).max(axis=0))
+                v_amax[i] = np.maximum(v_amax[i], np.abs(v).max(axis=0))
+                if need_samples:
+                    k_buf[i].append(_subsample(k, per_seq_budget).astype(sample_dtype))
+                    v_buf[i].append(_subsample(v, per_seq_budget).astype(sample_dtype))
+            logger.info("[%d/%d] seq_len=%d k_amax<L0>=%.4f v_amax<L0>=%.4f", pi + 1, len(seqs), seq_len, k_amax[0].max(), v_amax[0].max())
+    finally:
+        sess = None
+        embed_sess = None
+        if use_cuda:
+            try:
+                _torch = importlib.import_module("torch")
+                if _torch.cuda.is_available():
+                    _torch.cuda.empty_cache()
+            except ImportError:
+                pass
 
     # A NaN/Inf anywhere in the captured KV poisons the whole channel's threshold, so fail loudly
     # instead of writing unusable scales (the abs-max reduction propagates non-finite values).

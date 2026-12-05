@@ -1030,6 +1030,8 @@ struct Config {
     struct Overlay {
       struct Model {
         std::optional<std::string> decoder_filename;
+        std::optional<std::string> embedding_filename;
+        std::optional<std::string> dflash2_filename;
         std::map<std::string, std::string> decoder_session_options;
       } model;
 
@@ -1122,6 +1124,12 @@ void WarnOnClampedDraftWidth(const Config& config);
 // "CUDAExecutionProvider") to the canonical dispatch-table name; unknown names pass through.
 std::string_view NormalizeProviderName(std::string_view name);
 bool IsGraphCaptureEnabled(const Config::SessionOptions& session_options);
+// Makes the cuda provider option enable_cuda_graph follow the last ep.cuda.enable_cuda_graph config entry, the value
+// IsGraphCaptureEnabled honors. The provider-bridge CUDA EP reads only the provider option, and only when it is
+// appended. Returns true if an option changed.
+bool SyncCudaGraphProviderOption(Config::SessionOptions& session_options);
+// The cuda provider option enable_cuda_graph, or nullopt when no cuda provider options set it.
+std::optional<std::string> GetCudaGraphProviderOption(const Config::SessionOptions& session_options);
 bool IsMultiProfileEnabled(const Config::SessionOptions& session_options);
 
 void SetDecoderProviderOptionsHardwareDeviceType(Config& config, std::string_view provider_name, std::string_view hardware_device_type);
