@@ -72,6 +72,21 @@ void InheritProviderOptions(const Config::SessionOptions& parent,
 
 void InheritSessionOptions(const Config::SessionOptions& parent,
                            Config::SessionOptions& child) {
+  std::optional<std::string> child_cuda_graph_entry;
+  for (auto it = child.config_entries.rbegin(); it != child.config_entries.rend(); ++it) {
+    if (it->first == "ep.cuda.enable_cuda_graph") {
+      child_cuda_graph_entry = it->second;
+      break;
+    }
+  }
+  const bool child_cuda_graph_option = std::any_of(
+      child.provider_options.begin(), child.provider_options.end(), [](const Config::ProviderOptions& provider) {
+        return provider.name == "cuda" &&
+               std::any_of(provider.options.begin(), provider.options.end(), [](const Config::NamedString& option) {
+                 return option.first == "enable_cuda_graph";
+               });
+      });
+
   if (!child.intra_op_num_threads) child.intra_op_num_threads = parent.intra_op_num_threads;
   if (!child.inter_op_num_threads) child.inter_op_num_threads = parent.inter_op_num_threads;
   if (!child.enable_cpu_mem_arena) child.enable_cpu_mem_arena = parent.enable_cpu_mem_arena;
@@ -91,6 +106,26 @@ void InheritSessionOptions(const Config::SessionOptions& parent,
   if (!child.graph_optimization_level) child.graph_optimization_level = parent.graph_optimization_level;
   InheritNamedStrings(parent.config_entries, child.config_entries);
   InheritProviderOptions(parent, child);
+  if (child_cuda_graph_option && !child_cuda_graph_entry) {
+    child.config_entries.erase(
+        std::remove_if(child.config_entries.begin(), child.config_entries.end(),
+                       [](const Config::NamedString& entry) {
+                         return entry.first == "ep.cuda.enable_cuda_graph";
+                       }),
+        child.config_entries.end());
+  } else if (child_cuda_graph_entry && !child_cuda_graph_option) {
+    for (auto& provider : child.provider_options) {
+      if (provider.name != "cuda") continue;
+      bool found = false;
+      for (auto& option : provider.options) {
+        if (option.first == "enable_cuda_graph") {
+          option.second = *child_cuda_graph_entry;
+          found = true;
+        }
+      }
+      if (!found) provider.options.emplace_back("enable_cuda_graph", *child_cuda_graph_entry);
+    }
+  }
 }
 
 }  // namespace
@@ -3461,16 +3496,33 @@ struct RuntimeProfileDecoder_Element : JSON::Element {
   RuntimeProfileSessionOptions_Element session_options_;
 };
 
+struct RuntimeProfileFilename_Element : JSON::Element {
+  explicit RuntimeProfileFilename_Element(std::optional<std::string>& filename) : filename_{filename} {}
+
+  void OnValue(std::string_view name, JSON::Value value) override {
+    if (name != "filename") throw JSON::unknown_value_error{};
+    filename_ = JSON::Get<std::string_view>(value);
+  }
+
+ private:
+  std::optional<std::string>& filename_;
+};
+
 struct RuntimeProfileModel_Element : JSON::Element {
-  explicit RuntimeProfileModel_Element(Config::RuntimeProfile::Overlay::Model& v) : decoder_{v} {}
+  explicit RuntimeProfileModel_Element(Config::RuntimeProfile::Overlay::Model& v)
+      : decoder_{v}, embedding_{v.embedding_filename}, dflash2_{v.dflash2_filename} {}
 
   Element& OnObject(std::string_view name) override {
     if (name == "decoder") return decoder_;
+    if (name == "embedding") return embedding_;
+    if (name == "dflash2") return dflash2_;
     throw JSON::unknown_value_error{};
   }
 
  private:
   RuntimeProfileDecoder_Element decoder_;
+  RuntimeProfileFilename_Element embedding_;
+  RuntimeProfileFilename_Element dflash2_;
 };
 
 struct RuntimeProfileEngine_Element : JSON::Element {
@@ -3741,7 +3793,18 @@ void ValidateRuntimeProfiles(const Config& config) {
       ValidateConfigPath(*profile.overlay.model.decoder_filename,
                          "runtime profile '" + profile.id + "' model.decoder.filename");
     }
+    for (const auto& [filename, field] : {
+             std::pair{profile.overlay.model.embedding_filename, "embedding"},
+             std::pair{profile.overlay.model.dflash2_filename, "dflash2"}}) {
+      if (!filename) continue;
+      const std::string path = "runtime profile '" + profile.id + "' model." + field + ".filename";
+      if (filename->empty()) {
+        throw std::runtime_error(path + " must be non-empty");
+      }
+      ValidateConfigPath(*filename, path);
+    }
     if (!profile.overlay.model.decoder_filename &&
+        !profile.overlay.model.embedding_filename && !profile.overlay.model.dflash2_filename &&
         profile.overlay.model.decoder_session_options.empty() &&
         !batching.num_blocks && !batching.device_memory_headroom_bytes && !batching.max_batch_size &&
         !batching.max_scheduled_tokens && !batching.prefix_caching &&
@@ -3887,6 +3950,11 @@ void SetProviderOption(Config& config, std::string_view provider_name, std::stri
 
   ProviderOptionsArray_Element element{config.model.decoder.session_options.provider_options};
   JSON::Parse(element, json.str());
+  if (normalized_provider == "cuda" && option_name == "enable_cuda_graph") {
+    for (auto& entry : config.model.decoder.session_options.config_entries) {
+      if (entry.first == "ep.cuda.enable_cuda_graph") entry.second = option_value;
+    }
+  }
 }
 
 bool IsGraphCaptureEnabled(const Config::SessionOptions& session_options) {
@@ -3898,6 +3966,11 @@ bool IsGraphCaptureEnabled(const Config::SessionOptions& session_options) {
                                                });
     if (provider_options != session_options.provider_options.end()) {
       if (provider_options->name == "cuda") {
+        for (auto it = session_options.config_entries.rbegin(); it != session_options.config_entries.rend(); ++it) {
+          if (it->first == "ep.cuda.enable_cuda_graph") {
+            return it->second == "1";
+          }
+        }
         for (const auto& value : provider_options->options) {
           if (value.first == "enable_cuda_graph" && value.second == "1") {
             return true;
@@ -3947,6 +4020,40 @@ bool IsGraphCaptureEnabled(const Config::SessionOptions& session_options) {
   }
 
   return false;
+}
+
+bool SyncCudaGraphProviderOption(Config::SessionOptions& session_options) {
+  const auto entry = std::find_if(session_options.config_entries.rbegin(), session_options.config_entries.rend(),
+                                  [](const auto& e) { return e.first == "ep.cuda.enable_cuda_graph"; });
+  if (entry == session_options.config_entries.rend()) return false;
+  bool changed = false;
+  for (auto& po : session_options.provider_options) {
+    if (po.name != "cuda") continue;
+    bool found = false;
+    for (auto& opt : po.options) {
+      if (opt.first == "enable_cuda_graph") {
+        changed = changed || opt.second != entry->second;
+        opt.second = entry->second;
+        found = true;
+      }
+    }
+    if (!found) {
+      po.options.emplace_back("enable_cuda_graph", entry->second);
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+std::optional<std::string> GetCudaGraphProviderOption(const Config::SessionOptions& session_options) {
+  std::optional<std::string> value;
+  for (const auto& po : session_options.provider_options) {
+    if (po.name != "cuda") continue;
+    for (const auto& opt : po.options) {
+      if (opt.first == "enable_cuda_graph") value = opt.second;
+    }
+  }
+  return value;
 }
 
 bool IsMultiProfileEnabled(const Config::SessionOptions& session_options) {
@@ -4285,6 +4392,12 @@ void ApplyRuntimeProfile(Config& config, RuntimeProfileDeviceFacts device) {
   if (selected->overlay.model.decoder_filename) {
     candidate.model.decoder.filename = *selected->overlay.model.decoder_filename;
   }
+  if (selected->overlay.model.embedding_filename) {
+    candidate.model.embedding.filename = *selected->overlay.model.embedding_filename;
+  }
+  if (selected->overlay.model.dflash2_filename) {
+    candidate.model.dflash2.filename = *selected->overlay.model.dflash2_filename;
+  }
   for (const auto& [k, v] : selected->overlay.model.decoder_session_options) {
     // Overlays append to config_entries, so one key can appear more than once. Update every occurrence so that a stale
     // duplicate cannot override the profile value.
@@ -4300,6 +4413,7 @@ void ApplyRuntimeProfile(Config& config, RuntimeProfileDeviceFacts device) {
       entries.emplace_back(k, v);
     }
   }
+  SyncCudaGraphProviderOption(candidate.model.decoder.session_options);
   if (has_batching_overlay) {
     auto& effective = *candidate.engine.dynamic_batching;
     if (batching.num_blocks) effective.num_blocks = batching.num_blocks;

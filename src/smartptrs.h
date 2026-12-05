@@ -249,7 +249,8 @@ struct StateUpdateReplayDesc {
 // Version 20: Config gained memory budget/headroom settings; DeviceInterface gained sampler startup-byte sizing.
 // Version 21: Config::Engine::DynamicBatching gained host/device media budgets, changing Config's layout.
 // Version 22: Config's decoder/drafter layouts gained GGUF initializer mappings.
-inline constexpr uint32_t kDeviceInterfaceVersion = 22;
+// Version 23: DeviceInterface gained CUDA VMM/elastic MoE/integrated-GPU hooks, Search gained CommitTokens, and Config layout expanded for DFlash2/embedding.
+inline constexpr uint32_t kDeviceInterfaceVersion = 23;
 
 struct DeviceInterface {
   virtual ~DeviceInterface() {}
@@ -310,6 +311,13 @@ struct DeviceInterface {
   virtual void FinalizeCrossQK(int /*iteration_number*/, int /*context_decoding_len*/, int /*batch_size*/, int /*num_beams*/, int /*max_length*/, int /*num_alignment_heads*/, int /*frames_of_k*/, const float* /*cross_qk_buffer_data*/, float* /*cross_qk_output*/, int /*num_return_sequences*/, const int* /*cache_indir_data*/) { assert(false); }
   virtual void FinalizeCrossQK(int /*iteration_number*/, int /*context_decoding_len*/, int /*batch_size*/, int /*num_beams*/, int /*max_length*/, int /*num_alignment_heads*/, int /*frames_of_k*/, const Ort::Float16_t* /*cross_qk_buffer_data*/, Ort::Float16_t* /*cross_qk_output*/, int /*num_return_sequences*/, const int* /*cache_indir_data*/) { assert(false); }
   virtual void GetAvailableMemory(size_t& /* free_bytes */, size_t& /* total_bytes */) { assert(false); }
+  virtual size_t GetVmmGranularity() const noexcept { return 0; }
+  virtual void* VmmReserve(size_t /* bytes */, size_t /* alignment */) { return nullptr; }
+  virtual void VmmFree(void* /* va */, size_t /* bytes */) noexcept {}
+  virtual bool VmmMapPage(void* /* page_va */, size_t /* page_bytes */, uint64_t& /* out_handle */) { return false; }
+  virtual void VmmUnmapPage(void* /* page_va */, size_t /* page_bytes */, uint64_t /* handle */) noexcept {}
+  virtual bool HasElasticMoeReclaimApi() const noexcept { return false; }
+  virtual uint64_t SetElasticMoeReclaimBytes(uint64_t /* reclaim_bytes */) noexcept { return 0; }
   virtual std::optional<bool> GetIsIntegrated(std::string& error) {
     error = "CUDA integrated-device detection is unavailable";
     return std::nullopt;

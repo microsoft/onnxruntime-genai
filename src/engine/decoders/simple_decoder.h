@@ -3,8 +3,11 @@
 
 #pragma once
 
+#include <unordered_map>
+
 #include "decoder.h"
 #include "varlen_decoder_io.h"
+#include "../../cuda_vmm_paged_tensor.h"
 #include "../../models/decoder_only.h"
 
 namespace Generators {
@@ -26,6 +29,7 @@ struct SimpleDecoder : public Decoder {
     kCaptured,
     kDisabled,
     kNonUniformStep,
+    kPartialSpeculativeStep,
     kStepTooWide,
     kUnknownBindingLayout,
     kUncapturableShape,
@@ -46,6 +50,9 @@ struct SimpleDecoder : public Decoder {
   // decoder IO, is what gives the captured graph stable buffer addresses to replay against.
   std::unique_ptr<VarlenGraphBuffers> graph_buffers_;
   CpuEmbedding::Workspace embedding_workspace_;
+  std::shared_ptr<ElasticKvMoeCoordinator> elastic_coordinator_;
+  std::unordered_map<int, uint32_t> captured_graph_runs_;
+  bool target_warmup_reported_{false};
 };
 
 }  // namespace Generators

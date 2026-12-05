@@ -392,8 +392,9 @@ fs_std::path WriteIncompleteBlockDrafterConfig() {
 //   - draft token 6: `past_sequence_lengths[b] + cumulative_sequence_lengths[1] + input_ids[0]`
 // and `present.0.key[0, 0, 0, 0]` is updated to `aux_hidden_states[anchor_row_index[0], 0]`, so
 // even a non-drafting step (whose lattice is discarded) records the row gathered by its borrowed
-// placeholder block for the next step to observe.
-fs_std::path WriteAnchorRowIndexDrafterModel(int64_t block_size = 4) {
+// placeholder block for the next step to observe. Each step offers `top_k` candidates, the reported
+// token first and zeros after it, all with zero scores.
+fs_std::path WriteAnchorRowIndexDrafterModel(int64_t block_size = 4, int64_t top_k = 2) {
   auto varint = [](uint64_t v) {
     std::string out;
     while (v >= 0x80u) {
@@ -432,7 +433,7 @@ fs_std::path WriteAnchorRowIndexDrafterModel(int64_t block_size = 4) {
     t += bf(8, name);
     return t;
   };
-  auto node = [&](std::string_view op, std::initializer_list<std::string_view> ins,
+  auto node = [&](std::string_view op, const std::vector<std::string_view>& ins,
                   std::initializer_list<std::string_view> outs,
                   std::string_view attr_name = {}, int64_t attr_int = 0) {
     std::string n;
@@ -487,14 +488,17 @@ fs_std::path WriteAnchorRowIndexDrafterModel(int64_t block_size = 4) {
   } else {
     nodes.push_back(node("Concat", {"ac", "ai", "pc"}, {"dv"}, "axis", 1));
   }
+  std::vector<std::string_view> candidate_parts{"dc"};
+  candidate_parts.insert(candidate_parts.end(), static_cast<size_t>(top_k - 1), "dcz");
+  const std::vector<std::string_view> score_parts(static_cast<size_t>(top_k), "zs");
   for (const auto& tail : {
            node("Unsqueeze", {"dv", "a2"}, {"dc"}),
            node("Sub", {"dc", "dc"}, {"dcz"}),
-           node("Concat", {"dc", "dcz"}, {"draft_candidate_ids"}, "axis", 2),
+           node("Concat", candidate_parts, {"draft_candidate_ids"}, "axis", 2),
            node("Sub", {"draft_candidate_ids", "draft_candidate_ids"}, {"zi"}),
            node("Cast", {"zi"}, {"zf"}, "to", static_cast<int64_t>(kFloat)),
            node("Unsqueeze", {"zf", "a3"}, {"zs"}),
-           node("Concat", {"zs", "zs"}, {"draft_scores"}, "axis", 3),
+           node("Concat", score_parts, {"draft_scores"}, "axis", 3),
            node("Gather", {"aa", "a0"}, {"fa"}, "axis", 0),
            node("Squeeze", {"fa", "a1"}, {"fv"}),
            node("Sub", {"pk", "pk"}, {"pz"}),
@@ -534,8 +538,8 @@ fs_std::path WriteAnchorRowIndexDrafterModel(int64_t block_size = 4) {
     graph += bf(11, vi);
   }
   for (const auto& vo : {
-           value_info("draft_candidate_ids", kInt32, {-2, num_draft_tokens, 2}),
-           value_info("draft_scores", kFloat, {-2, num_draft_tokens, 2, 2}),
+           value_info("draft_candidate_ids", kInt32, {-2, num_draft_tokens, top_k}),
+           value_info("draft_scores", kFloat, {-2, num_draft_tokens, top_k, top_k}),
            value_info("present.0.key", kFloat, {-1, 4, 1, 1}),
            value_info("present.0.value", kFloat, {-1, 4, 1, 1}),
        }) {
@@ -544,7 +548,8 @@ fs_std::path WriteAnchorRowIndexDrafterModel(int64_t block_size = 4) {
 
   const std::string model_bytes = vf(1, 8) + bf(7, graph) + bf(8, bf(1, "") + vf(2, 17));
   const auto root = fs_std::temp_directory_path() /
-                    ("ortgenai_dflash_anchor_drafter_b" + std::to_string(block_size));
+                    ("ortgenai_dflash_anchor_drafter_b" + std::to_string(block_size) + "_k" +
+                     std::to_string(top_k));
   std::error_code error;
   fs_std::remove_all(root, error);
   fs_std::create_directories(root);
@@ -1840,6 +1845,145 @@ TEST(Dflash2ConfigTest, RunsDrafterWithAnchorRowIndex) {
                                1, 961, 0, (padding_enabled ? 16 : 10) + 28,
                                28 + 8 * (padding_enabled ? 8 : 2) + 1, 8 * 2 + 28, 10 + 32}));
     }
+  }
+}
+
+// Multi-slot padded decode (max_requests > 1, fixed_single_request = false, enable_cuda_graph = 1,
+// skip_input_sanitizer = 1): unequal ingest counts that change across replays and transitions between
+// one and several served requests preserve logical row maps, drafts, and KV state compared with
+// unpadded execution, while reusing the same graph annotation id for every replay at a fixed batch size.
+TEST(Dflash2ConfigTest, PadsMultiSlotDecodeAndReusesGraphIds) {
+  const auto root = WriteAnchorRowIndexDrafterModel(8);
+  auto* device = GetDeviceInterface(DeviceType::CPU);
+  int req_a_id = 0, req_b_id = 0, req_c_id = 0;
+  auto* req_a = reinterpret_cast<Request*>(&req_a_id);
+  auto* req_b = reinterpret_cast<Request*>(&req_b_id);
+  auto* req_c = reinterpret_cast<Request*>(&req_c_id);
+
+  struct StepSpec {
+    std::vector<std::pair<Request*, size_t>> req_counts;
+    int32_t base_anchor;
+  };
+  const std::vector<StepSpec> steps = {
+      {{{req_a, 2}, {req_b, 5}}, 10},             // B=2 unequal (2, 5)
+      {{{req_a, 6}, {req_b, 1}}, 20},             // B=2 unequal (6, 1) -> must reuse B=2 graph id
+      {{{req_a, 3}}, 30},                         // transition B=2 -> B=1 (3)
+      {{{req_a, 7}}, 40},                         // B=1 (7) -> must reuse B=1 graph id
+      {{{req_a, 4}, {req_b, 2}, {req_c, 7}}, 50}, // transition B=1 -> B=3 (4, 2, 7)
+      {{{req_a, 1}, {req_b, 8}, {req_c, 3}}, 60}, // B=3 (1, 8, 3) -> must reuse B=3 graph id
+  };
+
+  struct RunResult {
+    std::vector<std::vector<std::vector<int32_t>>> drafts_per_step;
+    std::vector<int> graph_ids;
+  };
+
+  auto run_sequence = [&](bool skip_sanitizer) -> RunResult {
+    auto config = MakeDflash2Config();
+    config.model.context_length = 256;
+    config.config_path = fs::path{root.string()};
+    auto& draft = config.model.dflash2;
+    draft.filename = "dflash2_anchor.onnx";
+    draft.num_hidden_layers = 1;
+    draft.num_key_value_heads = 1;
+    draft.head_size = 1;
+    draft.block_size = 8;
+    draft.num_draft_tokens = 7;
+    draft.selector_top_k = 2;
+    draft.sliding_window = 8;  // context_window_ = 16.
+    draft.inputs.anchor_row_index = "anchor_row_index";
+    draft.session_options.emplace();
+    draft.session_options->config_entries.emplace_back(
+        "session.paged_attention.skip_input_sanitizer", skip_sanitizer ? "1" : "0");
+
+    auto model = std::make_shared<Dflash2Model>(CreateDflash2Config(config), GetOrtEnv());
+    // Enable graph-capture key assignment on the CPU synthetic model (matches dspark_drafter_tests).
+    model->config_->model.decoder.session_options.providers.push_back("cuda");
+    model->config_->model.decoder.session_options.provider_options.push_back(
+        Config::ProviderOptions{"cuda", {{"enable_cuda_graph", "1"}}});
+    Dflash2Drafter drafter{model, /*paged_block_size=*/4,
+                           Dflash2Drafter::PoolBlocks(config, /*paged_block_size=*/4, /*max_batch_size=*/3),
+                           /*max_requests=*/3, /*fixed_single_request=*/false};
+
+    std::unordered_map<Request*, size_t> pos;
+    RunResult out;
+    int step_idx = 0;
+    for (const auto& spec : steps) {
+      ++step_idx;
+      std::vector<float> aux_vals;
+      std::vector<Dflash2Drafter::Feed> feeds;
+      for (size_t i = 0; i < spec.req_counts.size(); ++i) {
+        Request* req = spec.req_counts[i].first;
+        const size_t cnt = spec.req_counts[i].second;
+        const size_t begin = aux_vals.size();
+        for (size_t j = 0; j < cnt; ++j) {
+          aux_vals.push_back(static_cast<float>(step_idx * 1000 + static_cast<int>(i) * 100 + static_cast<int>(j)));
+        }
+        feeds.push_back(Dflash2Drafter::Feed{
+            .request = req,
+            .aux_row_begin = begin,
+            .aux_row_count = cnt,
+            .first_position = pos[req],
+            .anchor_token = spec.base_anchor + static_cast<int32_t>(i),
+            .draft_eligible = true,
+            .wants_drafts = true});
+        pos[req] += cnt;
+      }
+      auto aux = std::make_unique<Tensor>(device, Ort::TypeToTensorType<float>);
+      aux->CreateTensor(std::array<int64_t, 2>{static_cast<int64_t>(aux_vals.size()), 1});
+      aux->GetDeviceSpan<float>().CopyFromCpu(aux_vals);
+      std::vector<std::vector<int32_t>> drafts;
+      EXPECT_TRUE(drafter.Propose(*aux, feeds, drafts));
+      out.drafts_per_step.push_back(std::move(drafts));
+      out.graph_ids.push_back(drafter.LastGraphAnnotationId());
+    }
+    return out;
+  };
+
+  const RunResult unpadded = run_sequence(/*skip_sanitizer=*/false);
+  const RunResult padded = run_sequence(/*skip_sanitizer=*/true);
+  const bool padding_enabled = Ort::runtime_api_version >= 32;
+
+  ASSERT_EQ(padded.drafts_per_step.size(), steps.size());
+  ASSERT_EQ(unpadded.drafts_per_step.size(), steps.size());
+  for (size_t s = 0; s < steps.size(); ++s) {
+    const size_t batch = steps[s].req_counts.size();
+    ASSERT_EQ(padded.drafts_per_step[s].size(), batch);
+    ASSERT_EQ(unpadded.drafts_per_step[s].size(), batch);
+    size_t actual_ctx_rows = 0;
+    for (const auto& rc : steps[s].req_counts) actual_ctx_rows += rc.second;
+    const int32_t pad_rows = padding_enabled ? static_cast<int32_t>(batch * 8 - actual_ctx_rows) : 0;
+    const int32_t block_rows = static_cast<int32_t>(batch * 8);
+    // Logical anchor row, anchor aux value, KV-carried previous anchor aux, logical block_row_sum,
+    // and logical seq_check must match unpadded execution identically for every request in every step.
+    for (size_t r = 0; r < batch; ++r) {
+      const auto& pd = padded.drafts_per_step[s][r];
+      const auto& ud = unpadded.drafts_per_step[s][r];
+      ASSERT_EQ(pd.size(), 7u);
+      ASSERT_EQ(ud.size(), 7u);
+      EXPECT_EQ(pd[0], ud[0]) << "step " << s << " req " << r << " anchor_row";
+      EXPECT_EQ(pd[1], ud[1]) << "step " << s << " req " << r << " anchor_aux";
+      EXPECT_EQ(pd[2], ud[2]) << "step " << s << " req " << r << " prev_anchor_aux (KV state)";
+      // Padded q_row_map appends pad_rows zeros (+pad_rows to length, +0 to sum);
+      // padded qkv_row_map appends pad_rows entries of value block_rows (+pad_rows * block_rows to sum).
+      EXPECT_EQ(pd[3], ud[3] + pad_rows) << "step " << s << " req " << r << " padded q_row_map check";
+      EXPECT_EQ(pd[4], ud[4] + pad_rows * block_rows) << "step " << s << " req " << r << " padded qkv_row_map sum";
+      EXPECT_EQ(pd[5], ud[5]) << "step " << s << " req " << r << " logical block_row_sum";
+      EXPECT_EQ(pd[6], ud[6]) << "step " << s << " req " << r << " seq_check";
+    }
+  }
+
+  if (padding_enabled) {
+    // Fixed batch sizes reuse the exact same graph annotation id even as per-request ingest counts change.
+    EXPECT_GT(padded.graph_ids[0], 0);
+    EXPECT_EQ(padded.graph_ids[0], padded.graph_ids[1]) << "B=2 replays must reuse graph id";
+    EXPECT_GT(padded.graph_ids[2], 0);
+    EXPECT_EQ(padded.graph_ids[2], padded.graph_ids[3]) << "B=1 replays must reuse graph id";
+    EXPECT_GT(padded.graph_ids[4], 0);
+    EXPECT_EQ(padded.graph_ids[4], padded.graph_ids[5]) << "B=3 replays must reuse graph id";
+    EXPECT_NE(padded.graph_ids[0], padded.graph_ids[2]);
+    EXPECT_NE(padded.graph_ids[0], padded.graph_ids[4]);
+    EXPECT_NE(padded.graph_ids[2], padded.graph_ids[4]);
   }
 }
 
@@ -3625,6 +3769,68 @@ TEST(Dflash2ConfigTest, DoesNotWarnAboutDraftWidthWithoutABlockDrafter) {
   config.model.mtp.filename = "mtp.onnx";
   config.speculative.max_draft_tokens = 16;
   EXPECT_EQ(CapturedDraftWidthWarnings(config), "");
+}
+
+TEST(Dflash2ConfigTest, AdaptiveDraftWidthSelectsBucketByConfidenceAndCost) {
+  const std::array<float, 3> spark_cost{24.0f, 32.0f, 40.0f};
+  const std::array<float, 7> high_conf{0.97f, 0.96f, 0.95f, 0.95f, 0.94f, 0.94f, 0.93f};
+  const std::array<float, 7> mid_conf{0.95f, 0.92f, 0.88f, 0.85f, 0.35f, 0.25f, 0.20f};
+  const std::array<float, 7> low_conf{0.55f, 0.45f, 0.35f, 0.30f, 0.25f, 0.20f, 0.15f};
+  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(high_conf, /*is_dspark=*/false, spark_cost), 7u);
+  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(mid_conf, /*is_dspark=*/false, spark_cost), 4u);
+  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(low_conf, /*is_dspark=*/false, spark_cost), 2u);
+}
+
+TEST(Dflash2ConfigTest, AdaptiveDraftingRequiresASingleFullWidthGreedyRequest) {
+  auto config = MakeDflash2Config().model.dflash2;
+  config.block_size = 8;
+  config.num_draft_tokens = 7;
+  config.selector_top_k = 16;
+  ASSERT_TRUE(BlockDrafter::IsAdaptiveDraftEnabled(config, 1, true, 7));
+  EXPECT_FALSE(BlockDrafter::IsAdaptiveDraftEnabled(config, 2, true, 7));
+  EXPECT_FALSE(BlockDrafter::IsAdaptiveDraftEnabled(config, 1, false, 7));
+  EXPECT_FALSE(BlockDrafter::IsAdaptiveDraftEnabled(config, 1, true, 4));
+  EXPECT_FALSE(BlockDrafter::IsAdaptiveDraftEnabled(config, 1, true, 6));
+}
+
+TEST(Dflash2ConfigTest, ProposalsKeepEveryDraftUnlessTheFeedOptsIntoAdaptiveWidth) {
+  // Nemotron Bolt's LiLiCorr shape (seven drafts, top-k 8) satisfies the adaptive configuration gate,
+  // but its executor, like the Qwen3.8 graph executor, requires all seven drafts.
+  const auto root = WriteAnchorRowIndexDrafterModel(8, 8);
+  auto config = MakeDflash2Config();
+  config.config_path = fs::path{root.string()};
+  auto& draft = config.model.dflash2;
+  draft.filename = "dflash2_anchor.onnx";
+  draft.num_hidden_layers = draft.num_key_value_heads = draft.head_size = 1;
+  draft.block_size = 8;
+  draft.num_draft_tokens = 7;
+  draft.selector_top_k = 8;
+  draft.sliding_window = 8;
+  draft.inputs.anchor_row_index = "anchor_row_index";
+  auto model = std::make_shared<Dflash2Model>(CreateDflash2Config(config), GetOrtEnv());
+  auto* device = GetDeviceInterface(DeviceType::CPU);
+  int request_id{};
+  for (const bool adaptive : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << "adaptive=" << adaptive);
+    Dflash2Drafter drafter{model, 4, Dflash2Drafter::PoolBlocks(config, 4, 1), 1, true};
+    Tensor aux{device, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT};
+    aux.CreateTensor(std::array<int64_t, 2>{1, 1});
+    aux.GetDeviceSpan<float>().CpuSpan()[0] = 100.0f;
+    const std::array feeds{
+        Dflash2Drafter::Feed{.request = reinterpret_cast<Request*>(&request_id),
+                             .aux_row_begin = 0,
+                             .aux_row_count = 1,
+                             .first_position = 0,
+                             .anchor_token = 20,
+                             .draft_eligible = true,
+                             .wants_drafts = true,
+                             .adaptive_draft_width = adaptive}};
+    std::vector<std::vector<int32_t>> drafts;
+    ASSERT_TRUE(drafter.Propose(aux, feeds, drafts));
+    ASSERT_EQ(drafts.size(), 1u);
+    // Uniform scores give each step 1/8 confidence, so an opted-in proposal shrinks to two drafts.
+    EXPECT_EQ(drafts[0].size(), adaptive ? 2u : 7u);
+  }
 }
 
 #if USE_CUDA

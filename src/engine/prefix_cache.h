@@ -38,7 +38,8 @@
 namespace Generators {
 
 class FixedStatePrefixCheckpoint;
-struct Dflash2PrefixCheckpoint;
+struct BlockDrafterPrefixCheckpoint;
+using Dflash2PrefixCheckpoint = BlockDrafterPrefixCheckpoint;
 struct PagedWindowPrefixCheckpoint;
 using DraftPrefixBoundary =
     std::pair<std::shared_ptr<const BlockIdentity>, std::shared_ptr<const FixedStatePrefixCheckpoint>>;
