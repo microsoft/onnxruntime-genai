@@ -91,7 +91,11 @@ inline void ReplayStateUpdatesOnCpu(
                              (channel * descriptor.state_width + shifted_position) *
                                  descriptor.element_size;
           } else {
-            const uint64_t update_index = shifted_position - descriptor.state_width;
+            const uint64_t update_slot = shifted_position - descriptor.state_width;
+            const uint64_t update_index =
+                descriptor.use_accepted_indices && update_slot < descriptor.accepted_indices.size()
+                    ? static_cast<uint64_t>(descriptor.accepted_indices[update_slot])
+                    : update_slot;
             source_element = values +
                              (update_index * descriptor.channel_count + channel) *
                                  descriptor.element_size;
@@ -121,13 +125,15 @@ inline void ReplayStateUpdatesOnCpu(
         for (; key_index < vector_end; key_index += 16) {
           auto state = vld1q_f32_x4(source + state_row + key_index);
           for (uint32_t transition = 0; transition < descriptor.kept_count; ++transition) {
-            const uint64_t transition_head =
-                static_cast<uint64_t>(transition) * descriptor.channel_count + value_head;
+            const uint64_t mapped =
+                descriptor.use_accepted_indices && transition < descriptor.accepted_indices.size()
+                    ? static_cast<uint64_t>(descriptor.accepted_indices[transition])
+                    : static_cast<uint64_t>(transition);
+            const uint64_t transition_head = mapped * descriptor.channel_count + value_head;
             const float d = decay[transition_head];
             const float dv = delta[transition_head * descriptor.state_width + value_index];
             const uint64_t key_row =
-                (static_cast<uint64_t>(transition) * descriptor.key_head_count + key_head) *
-                descriptor.key_width;
+                (mapped * descriptor.key_head_count + key_head) * descriptor.key_width;
             const auto keys = vld1q_f32_x4(key + key_row + key_index);
             for (size_t lane_group = 0; lane_group < 4; ++lane_group) {
               state.val[lane_group] =
@@ -141,12 +147,16 @@ inline void ReplayStateUpdatesOnCpu(
           const uint64_t state_index = state_row + key_index;
           float state = source[state_index];
           for (uint32_t transition = 0; transition < descriptor.kept_count; ++transition) {
-            state *= decay[static_cast<uint64_t>(transition) * descriptor.channel_count + value_head];
+            const uint64_t mapped =
+                descriptor.use_accepted_indices && transition < descriptor.accepted_indices.size()
+                    ? static_cast<uint64_t>(descriptor.accepted_indices[transition])
+                    : static_cast<uint64_t>(transition);
+            state *= decay[mapped * descriptor.channel_count + value_head];
             state = std::fma(
-                key[(static_cast<uint64_t>(transition) * descriptor.key_head_count + key_head) *
+                key[(mapped * descriptor.key_head_count + key_head) *
                         descriptor.key_width +
                     key_index],
-                delta[(static_cast<uint64_t>(transition) * descriptor.channel_count + value_head) *
+                delta[(mapped * descriptor.channel_count + value_head) *
                           descriptor.state_width +
                       value_index],
                 state);
