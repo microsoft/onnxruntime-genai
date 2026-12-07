@@ -54,57 +54,75 @@ def stats_delta(before, after):
     return result
 
 
-def run_request(og, engine, prompt, output_cap, clock=time.perf_counter):
+def run_request(og, engine, prompt, output_cap, clock=time.perf_counter, *, configure_turn=None, allow_empty_eos=False):
     options = og.RequestOptions()
     options.set_max_session_tokens(len(prompt) + output_cap)
-    before = engine.get_speculative_stats()
     request = engine.create_request(options=options)
+    try:
+        return run_turn(
+            og,
+            engine,
+            request,
+            prompt,
+            output_cap,
+            clock,
+            configure_turn=configure_turn,
+            allow_empty_eos=allow_empty_eos,
+        )
+    finally:
+        request.close()
+
+
+def run_turn(
+    og, engine, request, prompt, output_cap, clock=time.perf_counter, *, configure_turn=None, allow_empty_eos=False
+):
+    before = engine.get_speculative_stats()
     tokens, timestamps = [], []
     finish_reason = None
     calls = 0
-    try:
-        turn = og.TurnOptions(request)
+    turn = og.TurnOptions(request)
+    if configure_turn is None:
         turn.set_do_sample(False)
-        turn.set_max_generated_tokens(output_cap)
-        # Capacity one preserves per-token host event pacing. This is not a GPU
-        # kernel timestamp; speculative tokens may already be buffered together.
-        events = engine.create_event_buffer(1)
-        started = clock()
-        request.begin_turn(prompt, turn)
-        while engine.has_pending_requests():
-            calls += 1
-            for event in engine.run(events):
-                # Shared-batch outcomes may have no request. Preserve the native
-                # failure category and error code before checking token ownership.
-                if event.flags & og.EngineEventFlags.FAILED:
-                    raise RuntimeError(f"Engine failed with error_code={event.error_code}")
-                if event.flags & og.EngineEventFlags.CAPACITY_BLOCKED:
-                    raise RuntimeError(f"Engine capacity-blocked with error_code={event.error_code}")
-                if event.flags & og.EngineEventFlags.RETRYABLE:
-                    raise RuntimeError(f"Engine retryable abort with error_code={event.error_code}")
-                if event.request is not request:
-                    raise RuntimeError("Engine returned an event for another request")
-                if event.flags & og.EngineEventFlags.TOKEN:
-                    tokens.append(int(event.token))
-                    timestamps.append(clock() - started)
-                    if len(tokens) > output_cap:
-                        raise RuntimeError("Engine exceeded the output token cap")
-                if event.flags & og.EngineEventFlags.TURN_FINISHED:
-                    finish_reason = str(event.finish_reason)
-        elapsed = clock() - started
-        after = engine.get_speculative_stats()
-    finally:
-        request.close()
-    if not tokens or finish_reason is None:
+    else:
+        configure_turn(turn)
+    turn.set_max_generated_tokens(output_cap)
+    # Capacity one preserves per-token host event pacing. This is not a GPU
+    # kernel timestamp; speculative tokens may already be buffered together.
+    events = engine.create_event_buffer(1)
+    started = clock()
+    turn_id = request.begin_turn(prompt, turn)
+    while engine.has_pending_requests():
+        calls += 1
+        for event in engine.run(events):
+            # Shared-batch outcomes may have no request. Preserve the native
+            # failure category and error code before checking token ownership.
+            if event.flags & og.EngineEventFlags.FAILED:
+                raise RuntimeError(f"Engine failed with error_code={event.error_code}")
+            if event.flags & og.EngineEventFlags.CAPACITY_BLOCKED:
+                raise RuntimeError(f"Engine capacity-blocked with error_code={event.error_code}")
+            if event.flags & og.EngineEventFlags.RETRYABLE:
+                raise RuntimeError(f"Engine retryable abort with error_code={event.error_code}")
+            if event.request is not request or event.turn_id != turn_id:
+                raise RuntimeError("Engine returned an event for another request or turn")
+            if event.flags & og.EngineEventFlags.TOKEN:
+                tokens.append(int(event.token))
+                timestamps.append(clock() - started)
+                if len(tokens) > output_cap:
+                    raise RuntimeError("Engine exceeded the output token cap")
+            if event.flags & og.EngineEventFlags.TURN_FINISHED:
+                finish_reason = str(event.finish_reason)
+    elapsed = clock() - started
+    after = engine.get_speculative_stats()
+    if finish_reason is None or (not tokens and not (allow_empty_eos and finish_reason == "FinishReason.EOS")):
         raise RuntimeError("Engine ended without tokens and a turn-finished event")
-    decode_seconds = timestamps[-1] - timestamps[0]
+    decode_seconds = timestamps[-1] - timestamps[0] if timestamps else 0
     return {
         "tokens": tokens,
         "generated_tokens": len(tokens),
         "finish_reason": finish_reason,
         "output_token_cap": output_cap,
         "host_token_seconds": timestamps,
-        "ttft_seconds": timestamps[0],
+        "ttft_seconds": timestamps[0] if timestamps else None,
         "request_seconds": elapsed,
         "decode_tokens_per_second": (len(tokens) - 1) / decode_seconds if decode_seconds > 0 else None,
         "engine_calls": calls,
@@ -123,6 +141,28 @@ def qualify(result, reference):
     actual_runs = [result["first_request"], *result["warm_process_requests"]]
     matches = all(run["tokens"] == expected for run in [*reference_runs, *actual_runs])
     return {"token_ids_equal": matches, "reference_run_count": len(reference_runs)}
+
+
+def matched_decode_windows(result, reference):
+    current = [result["first_request"], *result["warm_process_requests"]]
+    baseline = [reference["first_request"], *reference["warm_process_requests"]]
+    count = min(len(run["host_token_seconds"]) for run in [*current, *baseline])
+
+    def measure(run):
+        timestamps = run["host_token_seconds"][:count]
+        if not timestamps:
+            return {"seconds_to_output": None, "decode_tokens_per_second": None}
+        decode_seconds = timestamps[-1] - timestamps[0]
+        return {
+            "seconds_to_output": timestamps[-1],
+            "decode_tokens_per_second": (count - 1) / decode_seconds if decode_seconds > 0 else None,
+        }
+
+    return {
+        "output_tokens": count,
+        "current": [measure(run) for run in current],
+        "reference": [measure(run) for run in baseline],
+    }
 
 
 def parse_args(argv=None):
@@ -225,6 +265,7 @@ def main(argv=None):
     if args.reference:
         reference = json.loads(args.reference.read_text(encoding="utf-8"))
         result["qualification"] = qualify(result, reference)
+        result["matched_decode_windows"] = matched_decode_windows(result, reference)
         result["reference_sha256"] = file_record(args.reference)["sha256"]
     args.output.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     print(f"Recorded first request and {args.repeat} warm-process requests in {args.output}")

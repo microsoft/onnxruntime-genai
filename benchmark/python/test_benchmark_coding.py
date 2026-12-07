@@ -5,7 +5,16 @@ import json
 from types import SimpleNamespace
 
 import pytest
-from benchmark_coding import main, parse_args, qualify, read_prompt, run_request, stats_delta
+from benchmark_coding import (
+    main,
+    matched_decode_windows,
+    parse_args,
+    qualify,
+    read_prompt,
+    run_request,
+    run_turn,
+    stats_delta,
+)
 
 
 @pytest.mark.parametrize("value", [[], {}, [True], [-1], [1.5], [2147483648]])
@@ -81,10 +90,13 @@ class FakeOptions:
 class FakeRequest:
     def __init__(self):
         self.closed = False
+        self.turn_id = 0
 
     def begin_turn(self, prompt, turn):
         assert not turn.sample
         assert prompt == [1, 2]
+        self.turn_id += 1
+        return self.turn_id
 
     def close(self):
         self.closed = True
@@ -115,7 +127,12 @@ class FakeEngine:
             raise RuntimeError("injected execution failure")
         return [
             SimpleNamespace(
-                request=self.request, token=42, flags=self.flags.pop(0), finish_reason="length", error_code=17
+                request=self.request,
+                turn_id=self.request.turn_id,
+                token=42,
+                flags=self.flags.pop(0),
+                finish_reason="length",
+                error_code=17,
             )
         ]
 
@@ -136,6 +153,53 @@ def test_event_pacing_and_cleanup():
     assert result["tokens"] == [42, 42]
     assert result["ttft_seconds"] == 1.0
     assert result["decode_tokens_per_second"] == 2.0
+
+
+def test_request_configures_sampling_without_changing_the_output_cap():
+    turns = []
+
+    class SampledRequest(FakeRequest):
+        def begin_turn(self, prompt, turn):
+            turns.append((turn.sample, turn.limit))
+            self.turn_id += 1
+            return self.turn_id
+
+    engine = FakeEngine()
+    engine.request = SampledRequest()
+    run_request(fake_runtime(), engine, [1, 2], 2, configure_turn=lambda turn: turn.set_do_sample(True))
+    assert turns == [(True, 2)]
+
+
+def test_scoring_can_count_immediate_eos_without_a_timing_sample():
+    class EmptyEosEngine(FakeEngine):
+        def run(self, events):
+            batch = super().run(events)
+            batch[0].finish_reason = "FinishReason.EOS"
+            return batch
+
+    with pytest.raises(RuntimeError, match="without tokens"):
+        run_request(fake_runtime(), EmptyEosEngine(flags=(2,)), [1, 2], 2)
+    engine = EmptyEosEngine(flags=(2,))
+    result = run_request(fake_runtime(), engine, [1, 2], 2, allow_empty_eos=True)
+    assert engine.request.closed
+    assert result["tokens"] == []
+    assert result["ttft_seconds"] is result["decode_tokens_per_second"] is None
+
+
+def test_run_turn_keeps_request_open_and_rejects_stale_events():
+    class StaleEngine(FakeEngine):
+        def run(self, events):
+            batch = super().run(events)
+            batch[0].turn_id = 1
+            return batch
+
+    engine = StaleEngine()
+    request = engine.request
+    assert run_turn(fake_runtime(), engine, request, [1, 2], 2)["tokens"] == [42, 42]
+    assert not request.closed
+    engine.flags = [1, 3]
+    with pytest.raises(RuntimeError, match="another request or turn"):
+        run_turn(fake_runtime(), engine, request, [1, 2], 2)
 
 
 @pytest.mark.parametrize(
@@ -210,6 +274,31 @@ def test_qualification_checks_all_outputs():
     result["prompt_sha256"] = "other"
     with pytest.raises(ValueError, match="prompt_sha256"):
         qualify(result, reference)
+
+
+def test_matched_decode_windows_uses_the_shortest_run_across_both_sides():
+    def result(*runs):
+        return {
+            "first_request": {"host_token_seconds": runs[0]},
+            "warm_process_requests": [{"host_token_seconds": run} for run in runs[1:]],
+        }
+
+    current = result([2.0, 3.0, 3.5], [1.0, 1.5, 1.6])
+    reference = result([3.0, 5.0], [2.0, 3.0, 4.0])
+    assert matched_decode_windows(current, reference) == {
+        "output_tokens": 2,
+        "current": [
+            {"seconds_to_output": 3.0, "decode_tokens_per_second": 1.0},
+            {"seconds_to_output": 1.5, "decode_tokens_per_second": 2.0},
+        ],
+        "reference": [
+            {"seconds_to_output": 5.0, "decode_tokens_per_second": 0.5},
+            {"seconds_to_output": 3.0, "decode_tokens_per_second": 1.0},
+        ],
+    }
+    short = matched_decode_windows(current, result([2.0]))
+    assert short["output_tokens"] == 1
+    assert short["reference"] == [{"seconds_to_output": 2.0, "decode_tokens_per_second": None}]
 
 
 def test_complete_cli_uses_fresh_requests_and_read_only_model(tmp_path, monkeypatch):
