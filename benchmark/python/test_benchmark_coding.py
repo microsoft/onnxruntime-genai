@@ -2,6 +2,7 @@
 # Licensed under the MIT License.
 
 import json
+from enum import Enum
 from types import SimpleNamespace
 
 import pytest
@@ -137,11 +138,17 @@ class FakeEngine:
         ]
 
 
+class FinishReason(Enum):
+    EOS = 1
+    LENGTH = 2
+
+
 def fake_runtime():
     return SimpleNamespace(
         RequestOptions=FakeOptions,
         TurnOptions=lambda request: FakeOptions(),
         EngineEventFlags=SimpleNamespace(TOKEN=1, TURN_FINISHED=2, FAILED=4, CAPACITY_BLOCKED=8, RETRYABLE=16),
+        FinishReason=FinishReason,
     )
 
 
@@ -174,7 +181,7 @@ def test_scoring_can_count_immediate_eos_without_a_timing_sample():
     class EmptyEosEngine(FakeEngine):
         def run(self, events):
             batch = super().run(events)
-            batch[0].finish_reason = "FinishReason.EOS"
+            batch[0].finish_reason = FinishReason.EOS
             return batch
 
     with pytest.raises(RuntimeError, match="without tokens"):
@@ -278,9 +285,10 @@ def test_qualification_checks_all_outputs():
 
 def test_matched_decode_windows_uses_the_shortest_run_across_both_sides():
     def result(*runs):
+        records = [{"tokens": list(range(len(run))), "host_token_seconds": run} for run in runs]
         return {
-            "first_request": {"host_token_seconds": runs[0]},
-            "warm_process_requests": [{"host_token_seconds": run} for run in runs[1:]],
+            "first_request": records[0],
+            "warm_process_requests": records[1:],
         }
 
     current = result([2.0, 3.0, 3.5], [1.0, 1.5, 1.6])
@@ -300,8 +308,13 @@ def test_matched_decode_windows_uses_the_shortest_run_across_both_sides():
     assert short["output_tokens"] == 1
     assert short["reference"] == [{"seconds_to_output": 2.0, "decode_tokens_per_second": None}]
 
+    malformed = result([2.0, 1.0])
+    with pytest.raises(ValueError, match="Reference request 1 has invalid host_token_seconds"):
+        matched_decode_windows(current, malformed)
 
-def test_complete_cli_uses_fresh_requests_and_read_only_model(tmp_path, monkeypatch):
+
+@pytest.mark.parametrize("malformed_reference", [False, True])
+def test_complete_cli_uses_fresh_requests_and_read_only_model(tmp_path, monkeypatch, malformed_reference):
     model_dir = tmp_path / "model"
     model_dir.mkdir()
     model_path = model_dir / "model.onnx"
@@ -341,27 +354,33 @@ def test_complete_cli_uses_fresh_requests_and_read_only_model(tmp_path, monkeypa
     runtime.Engine = lambda model: Engine()
     runtime.__file__ = str(library)
     monkeypatch.setattr("benchmark_coding.importlib.import_module", lambda name: runtime)
-    main(
-        [
-            "--model",
-            str(model_dir),
-            "--prompt-ids",
-            str(prompt),
-            "--runtime-artifact",
-            str(library),
-            "--num-blocks",
-            "8",
-            "--output",
-            str(output),
-            "--new-tokens",
-            "2",
-            "--repeat",
-            "2",
-            "--warmup",
-            "1",
-        ]
-    )
+    args = [
+        "--model",
+        str(model_dir),
+        "--prompt-ids",
+        str(prompt),
+        "--runtime-artifact",
+        str(library),
+        "--num-blocks",
+        "8",
+        "--output",
+        str(output),
+        "--new-tokens",
+        "2",
+        "--repeat",
+        "2",
+        "--warmup",
+        "1",
+    ]
+    if malformed_reference:
+        reference = tmp_path / "reference.json"
+        reference.write_text("{not JSON")
+        with pytest.raises(SystemExit, match="Reference comparison failed"):
+            main([*args, "--reference", str(reference)])
+    else:
+        main(args)
     result = json.loads(output.read_text())
+    assert ("reference_error" in result) == malformed_reference
     assert overlays[0]["engine"]["dynamic_batching"]["prefix_caching"] is False
     assert result["within_process_token_ids_equal"]
     assert result["model_files"]["model.onnx"]["bytes"] == len(model_path.read_bytes())

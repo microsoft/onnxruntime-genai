@@ -11,8 +11,10 @@ import argparse
 import hashlib
 import importlib
 import json
+import math
 import platform
 import time
+from itertools import pairwise
 from pathlib import Path
 
 
@@ -55,6 +57,7 @@ def stats_delta(before, after):
 
 
 def run_request(og, engine, prompt, output_cap, clock=time.perf_counter, *, configure_turn=None, allow_empty_eos=False):
+    """Time a fresh request; scoring callers can configure sampling and accept immediate EOS."""
     options = og.RequestOptions()
     options.set_max_session_tokens(len(prompt) + output_cap)
     request = engine.create_request(options=options)
@@ -76,6 +79,7 @@ def run_request(og, engine, prompt, output_cap, clock=time.perf_counter, *, conf
 def run_turn(
     og, engine, request, prompt, output_cap, clock=time.perf_counter, *, configure_turn=None, allow_empty_eos=False
 ):
+    """Time one turn on an existing request, including multi-turn benchmark histories."""
     before = engine.get_speculative_stats()
     tokens, timestamps = [], []
     finish_reason = None
@@ -110,16 +114,16 @@ def run_turn(
                 if len(tokens) > output_cap:
                     raise RuntimeError("Engine exceeded the output token cap")
             if event.flags & og.EngineEventFlags.TURN_FINISHED:
-                finish_reason = str(event.finish_reason)
+                finish_reason = event.finish_reason
     elapsed = clock() - started
     after = engine.get_speculative_stats()
-    if finish_reason is None or (not tokens and not (allow_empty_eos and finish_reason == "FinishReason.EOS")):
+    if finish_reason is None or (not tokens and not (allow_empty_eos and finish_reason == og.FinishReason.EOS)):
         raise RuntimeError("Engine ended without tokens and a turn-finished event")
     decode_seconds = timestamps[-1] - timestamps[0] if timestamps else 0
     return {
         "tokens": tokens,
         "generated_tokens": len(tokens),
-        "finish_reason": finish_reason,
+        "finish_reason": str(finish_reason),
         "output_token_cap": output_cap,
         "host_token_seconds": timestamps,
         "ttft_seconds": timestamps[0] if timestamps else None,
@@ -146,6 +150,16 @@ def qualify(result, reference):
 def matched_decode_windows(result, reference):
     current = [result["first_request"], *result["warm_process_requests"]]
     baseline = [reference["first_request"], *reference["warm_process_requests"]]
+    for label, runs in (("Current", current), ("Reference", baseline)):
+        for index, run in enumerate(runs):
+            timestamps = run.get("host_token_seconds")
+            if (
+                not isinstance(timestamps, list)
+                or len(timestamps) != len(run["tokens"])
+                or any(type(t) not in (int, float) or not math.isfinite(t) or t < 0 for t in timestamps)
+                or any(a > b for a, b in pairwise(timestamps))
+            ):
+                raise ValueError(f"{label} request {index + 1} has invalid host_token_seconds")
     count = min(len(run["host_token_seconds"]) for run in [*current, *baseline])
 
     def measure(run):
@@ -263,12 +277,18 @@ def main(argv=None):
         run["tokens"] == result["first_request"]["tokens"] for run in result["warm_process_requests"]
     )
     if args.reference:
-        reference = json.loads(args.reference.read_text(encoding="utf-8"))
-        result["qualification"] = qualify(result, reference)
-        result["matched_decode_windows"] = matched_decode_windows(result, reference)
-        result["reference_sha256"] = file_record(args.reference)["sha256"]
+        try:
+            reference_bytes = args.reference.read_bytes()
+            result["reference_sha256"] = hashlib.sha256(reference_bytes).hexdigest()
+            reference = json.loads(reference_bytes)
+            result["qualification"] = qualify(result, reference)
+            result["matched_decode_windows"] = matched_decode_windows(result, reference)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError) as exc:
+            result["reference_error"] = str(exc)
     args.output.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     print(f"Recorded first request and {args.repeat} warm-process requests in {args.output}")
+    if "reference_error" in result:
+        raise SystemExit(f"Reference comparison failed: {result['reference_error']}")
     if not result["within_process_token_ids_equal"]:
         raise SystemExit("Deterministic requests produced different token IDs")
     if args.reference and not result["qualification"]["token_ids_equal"]:

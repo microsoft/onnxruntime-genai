@@ -43,12 +43,21 @@ recorded request. Prompt hash and output cap must agree; differing token IDs
 produce a nonzero exit after saving the evidence. The result also reports
 decode rate and seconds to output over the shortest token window shared by all
 recorded requests in both files, first request followed by warm requests.
+This common window is useful when requests finish at different lengths: it
+compares the same number of output events even when exact token qualification
+fails. An unreadable or malformed reference exits nonzero but still saves the
+current run and the comparison error.
 With fewer than two timed tokens, decode rate is null. This is deterministic output
 qualification, not a coding-quality score, state-snapshot comparison, provider
 coverage assertion, or a statistical performance gate. No model download is
 required by the pure protocol tests:
 
 python -m pytest benchmark/python/test_benchmark_coding.py
+
+Other benchmark drivers can import run_request for a fresh request or run_turn
+for a turn on an existing request. The optional configure_turn hook allows
+sampling, and allow_empty_eos lets scoring drivers record an immediate EOS
+without treating it as a timing sample. The CLI uses neither option.
 
 
 Prerequisites: 
