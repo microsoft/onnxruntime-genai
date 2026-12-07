@@ -42,22 +42,6 @@ FORBIDDEN_PATTERNS = {
     "external onnxruntime-github-actions": r"\buses\s*:\s*['\"]?microsoft/onnxruntime-github-actions/",
 }
 
-# Temporary exception: the CUDA 12.8 Blob Storage download stays until the SDK is verified in these runner images.
-# Each entry is an exact (workflow, stripped line) pair, so any other Azure use still fails.
-CUDA_DOWNLOAD_EXCEPTION_LINES = {
-    "AZCOPY_AUTO_LOGIN_TYPE: MSI",
-    "AZCOPY_MSI_CLIENT_ID: d712a4c7-a0cf-4e87-af75-31510eba0a8e",
-    (
-        'azcopy.exe cp --recursive "https://lotusscus.blob.core.windows.net/models/cuda_sdk/v${{ env.cuda_version }}" '
-        "${{ env.cuda_dir}}"
-    ),
-}
-ALLOWED_LINES = {
-    (f".github/workflows/{workflow}", line)
-    for workflow in ("win-cuda-x64-build.yml", "win-winml-x64-build.yml")
-    for line in CUDA_DOWNLOAD_EXCEPTION_LINES
-}
-
 
 def github_files():
     return sorted(p for p in (REPO_ROOT / ".github").rglob("*") if p.suffix in (".yml", ".yaml", ".py") and p.is_file())
@@ -69,8 +53,6 @@ class GitHubActionsDependencyTest(unittest.TestCase):
         for path in github_files():
             relative = path.relative_to(REPO_ROOT).as_posix()
             for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-                if (relative, line.strip()) in ALLOWED_LINES:
-                    continue
                 violations.extend(
                     f"{relative}:{number}: {name}: {line.strip()}"
                     for name, pattern in FORBIDDEN_PATTERNS.items()
