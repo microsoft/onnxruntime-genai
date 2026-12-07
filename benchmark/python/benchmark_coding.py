@@ -162,20 +162,23 @@ def matched_decode_windows(result, reference):
                 raise ValueError(f"{label} request {index + 1} has invalid host_token_seconds")
     count = min(len(run["host_token_seconds"]) for run in [*current, *baseline])
 
-    def measure(run):
+    def measure(run, label, index):
         timestamps = run["host_token_seconds"][:count]
         if not timestamps:
             return {"seconds_to_output": None, "decode_tokens_per_second": None}
         decode_seconds = timestamps[-1] - timestamps[0]
+        rate = (count - 1) / decode_seconds if decode_seconds > 0 else None
+        if rate is not None and not math.isfinite(rate):
+            raise ValueError(f"{label} request {index + 1} has a nonfinite decode rate")
         return {
             "seconds_to_output": timestamps[-1],
-            "decode_tokens_per_second": (count - 1) / decode_seconds if decode_seconds > 0 else None,
+            "decode_tokens_per_second": rate,
         }
 
     return {
         "output_tokens": count,
-        "current": [measure(run) for run in current],
-        "reference": [measure(run) for run in baseline],
+        "current": [measure(run, "Current", i) for i, run in enumerate(current)],
+        "reference": [measure(run, "Reference", i) for i, run in enumerate(baseline)],
     }
 
 
@@ -283,7 +286,7 @@ def main(argv=None):
             reference = json.loads(reference_bytes)
             result["qualification"] = qualify(result, reference)
             result["matched_decode_windows"] = matched_decode_windows(result, reference)
-        except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError) as exc:
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError) as exc:
             result["reference_error"] = str(exc)
     args.output.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     print(f"Recorded first request and {args.repeat} warm-process requests in {args.output}")

@@ -311,6 +311,8 @@ def test_matched_decode_windows_uses_the_shortest_run_across_both_sides():
     malformed = result([2.0, 1.0])
     with pytest.raises(ValueError, match="Reference request 1 has invalid host_token_seconds"):
         matched_decode_windows(current, malformed)
+    with pytest.raises(ValueError, match="Reference request 1 has a nonfinite decode rate"):
+        matched_decode_windows(current, result([0.0, 5e-324]))
 
 
 @pytest.mark.parametrize("malformed_reference", [False, True])
