@@ -21,6 +21,7 @@ jobs:
   windows-cpu-x64-build:
     runs-on: ort-genai-github-win-16-amd-eus2-ss
     permissions:
+      contents: read
       security-events: write
       actions: read
     steps:
