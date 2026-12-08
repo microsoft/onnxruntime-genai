@@ -1757,7 +1757,7 @@ def test_runtime_profile_rejects_qwen38_prefill_chunk_outside_int32(prefill, fie
 
 @pytest.mark.parametrize("model", [{"type": "qwen3"}, {"type": "llama"}, {}])
 def test_runtime_profile_rejects_qwen38_overlay_for_other_model_types(model):
-    with pytest.raises(ValueError, match="applies only to model.type 'qwen38_flash_graph'"):
+    with pytest.raises(ValueError, match="applies only to model.type 'qwen4_graph'"):
         apply_runtime_config({"model": model}, {"runtime_profiles": [_qwen38_prefill_profile({"max_chunk": 4096})]})
 
 

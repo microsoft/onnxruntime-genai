@@ -797,16 +797,16 @@ struct Config {
     } mtp;
 
     // Qwen3.8-Flash CUDA-graph decode stack with a built-in MTP(1) self-speculative loop
-    // (model.type "qwen38_flash_graph", served by the Engine). The target session is model.decoder; the head sessions,
+    // (model.type "qwen4_graph", served by the Engine). The target session is model.decoder; the head sessions,
     // the CUDA data-plane library and the PLE table are described here. All paths are relative to the model folder.
-    struct Qwen38Graph {
+    struct Qwen4Graph {
       struct Head {
         std::string filename_s1;  // S=1 draft graph
         std::string filename_s2;  // S=2 refeed graph
         std::optional<SessionOptions> session_options;
       } head;
 
-      std::string plane_library;  // optional libqwen38_plane.so in the model folder; empty or missing uses onnxruntime-genai-cuda
+      std::string plane_library;  // optional libqwen4_plane.so in the model folder; empty or missing uses onnxruntime-genai-cuda
       std::string ple_table;      // description of the host-registered FP8 PLE shards
 
       // Optional two-GPU pipeline execution: "d0,d1" (e.g. "1,0" runs stage 0 on GPU 1 and stage 1 on GPU 0) or "auto".
@@ -823,16 +823,16 @@ struct Config {
 
       // With expert offload, the acceptance feedback caps the verify rows of the next decode cycle at the accepted length
       // plus this margin (two more when the cycle accepted every row it computed); 0 turns the feedback off. Unset:
-      // ORT_QWEN38_VERIFY_ACTIVE_ROWS_MARGIN, else off with the automatic row floor and 2 with a fixed one.
+      // ORT_QWEN4_VERIFY_ACTIVE_ROWS_MARGIN, else off with the automatic row floor and 2 with a fixed one.
       std::optional<int> verify_active_rows_margin;
 
       // Concurrent request slots of the Engine-hosted decode device, in [1, kMaxBatchSize]. Values above 1 need the fold
-      // stack with unified fast prefill (see ValidateQwen38MultiSlotConfig).
+      // stack with unified fast prefill (see ValidateQwen4MultiSlotConfig).
       static constexpr int kMaxBatchSize{8};
       int max_batch_size{1};
       // Set when engine.dynamic_batching resolved to one slot and was cleared for the static Engine path, so
-      // ResolveQwen38MaxBatchSize preserves that authoritative single-slot choice over model.qwen38_graph.max_batch_size,
-      // search.batch_size, and ORT_QWEN38_MAX_BATCH_SIZE.
+      // ResolveQwen4MaxBatchSize preserves that authoritative single-slot choice over model.qwen4_graph.max_batch_size,
+      // search.batch_size, and ORT_QWEN4_MAX_BATCH_SIZE.
       std::optional<int> resolved_max_batch_size;
 
       struct Mtp {
@@ -857,7 +857,7 @@ struct Config {
       // Engine step (an even number, so S=2 pairs stay aligned). With `enabled` it is ingested by the dense chunked
       // prefill session, `chunk` tokens per call, and its state is handed over to the packed decode state + a batched
       // KV-only head prefill. The dense/head_kv/decode sessions share one device copy of every identical initializer
-      // (weights_pool, written by the package builders in tools/qwen38_graph/, e.g. build_package_engine_v12b.py).
+      // (weights_pool, written by the package builders in tools/qwen4_graph/, e.g. build_package_engine_v12b.py).
       // `chunk` 0 selects the default of the path in use: 2048 tokens per step, 8192 per dense chunk.
       struct Prefill {
         bool enabled{false};
@@ -866,8 +866,8 @@ struct Config {
         // prefill defaults to 2048 under elastic MoE offload, 4096 when kv_capacity > 65536, and 8192 otherwise, and
         // separate prefill is bounded only by kv_capacity. Can be overridden per runtime profile.
         std::optional<int> max_chunk;
-        std::string weights_pool;  // text manifest of the shared initializers (qwen38_weights_pool 1)
-        std::string constants;     // text index + binary of the QSA hand-off constants (qwen38_qsa_consts 1)
+        std::string weights_pool;  // text manifest of the shared initializers (qwen4_weights_pool 1)
+        std::string constants;     // text index + binary of the QSA hand-off constants (qwen4_qsa_consts 1)
         struct Model {
           std::string filename;
           std::optional<SessionOptions> session_options;
@@ -878,7 +878,7 @@ struct Config {
       bool IsConfigured() const noexcept {
         return !head.filename_s1.empty() || !fold.head_r2.filename.empty() || fold.enabled;
       }
-    } qwen38_graph;
+    } qwen4_graph;
 
     // DFlash 2/DSpark block-drafter metadata. Unlike MTP the drafter is not decoder-shaped: it
     // reads the main model's auxiliary hidden states, predicts a whole block of tokens at once,
@@ -1050,10 +1050,10 @@ struct Config {
         std::optional<std::string> embedding_filename;
         std::optional<std::string> dflash2_filename;
         std::map<std::string, std::string> decoder_session_options;
-        struct Qwen38GraphPrefill {
+        struct Qwen4GraphPrefill {
           std::optional<int> chunk;
           std::optional<int> max_chunk;
-        } qwen38_graph_prefill;
+        } qwen4_graph_prefill;
       } model;
 
       struct DynamicBatching {

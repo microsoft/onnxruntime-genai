@@ -2599,8 +2599,8 @@ struct Engram_Element : JSON::Element {
   EngramOutputs_Element outputs_{v_.outputs};
 };
 
-struct Qwen38GraphHead_Element : JSON::Element {
-  explicit Qwen38GraphHead_Element(Config::Model::Qwen38Graph::Head& v) : v_{v} {}
+struct Qwen4GraphHead_Element : JSON::Element {
+  explicit Qwen4GraphHead_Element(Config::Model::Qwen4Graph::Head& v) : v_{v} {}
 
   void OnValue(std::string_view name, JSON::Value value) override {
     if (name == "filename_s1") {
@@ -2622,12 +2622,12 @@ struct Qwen38GraphHead_Element : JSON::Element {
   }
 
  private:
-  Config::Model::Qwen38Graph::Head& v_;
+  Config::Model::Qwen4Graph::Head& v_;
   std::unique_ptr<SessionOptions_Element> session_options_;
 };
 
-struct Qwen38GraphMtp_Element : JSON::Element {
-  explicit Qwen38GraphMtp_Element(Config::Model::Qwen38Graph::Mtp& v) : v_{v} {}
+struct Qwen4GraphMtp_Element : JSON::Element {
+  explicit Qwen4GraphMtp_Element(Config::Model::Qwen4Graph::Mtp& v) : v_{v} {}
 
   void OnValue(std::string_view name, JSON::Value value) override {
     if (name == "enabled") {
@@ -2640,11 +2640,11 @@ struct Qwen38GraphMtp_Element : JSON::Element {
   }
 
  private:
-  Config::Model::Qwen38Graph::Mtp& v_;
+  Config::Model::Qwen4Graph::Mtp& v_;
 };
 
-struct Qwen38GraphFoldHeadR2_Element : JSON::Element {
-  explicit Qwen38GraphFoldHeadR2_Element(Config::Model::Qwen38Graph::Fold::HeadR2& v) : v_{v} {}
+struct Qwen4GraphFoldHeadR2_Element : JSON::Element {
+  explicit Qwen4GraphFoldHeadR2_Element(Config::Model::Qwen4Graph::Fold::HeadR2& v) : v_{v} {}
 
   void OnValue(std::string_view name, JSON::Value value) override {
     if (name == "filename") {
@@ -2668,12 +2668,12 @@ struct Qwen38GraphFoldHeadR2_Element : JSON::Element {
   }
 
  private:
-  Config::Model::Qwen38Graph::Fold::HeadR2& v_;
+  Config::Model::Qwen4Graph::Fold::HeadR2& v_;
   std::unique_ptr<SessionOptions_Element> session_options_;
 };
 
-struct Qwen38GraphFold_Element : JSON::Element {
-  explicit Qwen38GraphFold_Element(Config::Model::Qwen38Graph::Fold& v) : v_{v} {}
+struct Qwen4GraphFold_Element : JSON::Element {
+  explicit Qwen4GraphFold_Element(Config::Model::Qwen4Graph::Fold& v) : v_{v} {}
 
   void OnValue(std::string_view name, JSON::Value value) override {
     if (name == "enabled") {
@@ -2703,12 +2703,12 @@ struct Qwen38GraphFold_Element : JSON::Element {
   }
 
  private:
-  Config::Model::Qwen38Graph::Fold& v_;
-  Qwen38GraphFoldHeadR2_Element head_r2_{v_.head_r2};
+  Config::Model::Qwen4Graph::Fold& v_;
+  Qwen4GraphFoldHeadR2_Element head_r2_{v_.head_r2};
 };
 
-struct Qwen38GraphPrefillModel_Element : JSON::Element {
-  explicit Qwen38GraphPrefillModel_Element(Config::Model::Qwen38Graph::Prefill::Model& v) : v_{v} {}
+struct Qwen4GraphPrefillModel_Element : JSON::Element {
+  explicit Qwen4GraphPrefillModel_Element(Config::Model::Qwen4Graph::Prefill::Model& v) : v_{v} {}
 
   void OnValue(std::string_view name, JSON::Value value) override {
     if (name == "filename") {
@@ -2728,12 +2728,12 @@ struct Qwen38GraphPrefillModel_Element : JSON::Element {
   }
 
  private:
-  Config::Model::Qwen38Graph::Prefill::Model& v_;
+  Config::Model::Qwen4Graph::Prefill::Model& v_;
   std::unique_ptr<SessionOptions_Element> session_options_;
 };
 
-struct Qwen38GraphPrefill_Element : JSON::Element {
-  explicit Qwen38GraphPrefill_Element(Config::Model::Qwen38Graph::Prefill& v) : v_{v} {}
+struct Qwen4GraphPrefill_Element : JSON::Element {
+  explicit Qwen4GraphPrefill_Element(Config::Model::Qwen4Graph::Prefill& v) : v_{v} {}
 
   void OnValue(std::string_view name, JSON::Value value) override {
     if (name == "enabled") {
@@ -2769,14 +2769,14 @@ struct Qwen38GraphPrefill_Element : JSON::Element {
   }
 
  private:
-  Config::Model::Qwen38Graph::Prefill& v_;
-  Qwen38GraphPrefillModel_Element dense_{v_.dense};
-  Qwen38GraphPrefillModel_Element head_kv_{v_.head_kv};
+  Config::Model::Qwen4Graph::Prefill& v_;
+  Qwen4GraphPrefillModel_Element dense_{v_.dense};
+  Qwen4GraphPrefillModel_Element head_kv_{v_.head_kv};
   Int_Array_Element warmup_lengths_{v_.warmup_lengths};
 };
 
-struct Qwen38Graph_Element : JSON::Element {
-  explicit Qwen38Graph_Element(Config::Model::Qwen38Graph& v) : v_{v} {}
+struct Qwen4Graph_Element : JSON::Element {
+  explicit Qwen4Graph_Element(Config::Model::Qwen4Graph& v) : v_{v} {}
 
   void OnValue(std::string_view name, JSON::Value value) override {
     if (name == "plane_library") {
@@ -2796,9 +2796,9 @@ struct Qwen38Graph_Element : JSON::Element {
       v_.kv_capacity = SafeDoubleToInt(JSON::Get<double>(value), name);
     } else if (name == "max_batch_size") {
       v_.max_batch_size = SafeDoubleToInt(JSON::Get<double>(value), name);
-      if (v_.max_batch_size < 1 || v_.max_batch_size > Config::Model::Qwen38Graph::kMaxBatchSize) {
+      if (v_.max_batch_size < 1 || v_.max_batch_size > Config::Model::Qwen4Graph::kMaxBatchSize) {
         throw std::out_of_range("max_batch_size must be in [1, " +
-                                std::to_string(Config::Model::Qwen38Graph::kMaxBatchSize) + "], got " +
+                                std::to_string(Config::Model::Qwen4Graph::kMaxBatchSize) + "], got " +
                                 std::to_string(v_.max_batch_size));
       }
     } else if (name == "warmup") {
@@ -2823,11 +2823,11 @@ struct Qwen38Graph_Element : JSON::Element {
   }
 
  private:
-  Config::Model::Qwen38Graph& v_;
-  Qwen38GraphHead_Element head_{v_.head};
-  Qwen38GraphMtp_Element mtp_{v_.mtp};
-  Qwen38GraphFold_Element fold_{v_.fold};
-  Qwen38GraphPrefill_Element prefill_{v_.prefill};
+  Config::Model::Qwen4Graph& v_;
+  Qwen4GraphHead_Element head_{v_.head};
+  Qwen4GraphMtp_Element mtp_{v_.mtp};
+  Qwen4GraphFold_Element fold_{v_.fold};
+  Qwen4GraphPrefill_Element prefill_{v_.prefill};
 };
 
 struct Model_Element : JSON::Element {
@@ -2988,8 +2988,8 @@ struct Model_Element : JSON::Element {
     if (name == "mtp") {
       return mtp_;
     }
-    if (name == "qwen38_graph") {
-      return qwen38_graph_;
+    if (name == "qwen4_graph" || name == "qwen38_graph") {
+      return qwen4_graph_;
     }
     if (name == "dflash2" || name == "dspark") {
       // DSpark replaces DFlash's candidate selector with a Markov head but emits the same lattice.
@@ -3022,7 +3022,7 @@ struct Model_Element : JSON::Element {
   VAD_Element vad_{v_.vad};
   Moonshine_Element moonshine_{v_.moonshine};
   Mtp_Element mtp_{v_.mtp};
-  Qwen38Graph_Element qwen38_graph_{v_.qwen38_graph};
+  Qwen4Graph_Element qwen4_graph_{v_.qwen4_graph};
   Dflash2_Element dflash2_{v_.dflash2};
   std::optional<bool> block_drafter_alias_;
 };
@@ -3535,8 +3535,8 @@ struct RuntimeProfileFilename_Element : JSON::Element {
   std::optional<std::string>& filename_;
 };
 
-struct RuntimeProfileQwen38GraphPrefill_Element : JSON::Element {
-  explicit RuntimeProfileQwen38GraphPrefill_Element(Config::RuntimeProfile::Overlay::Model::Qwen38GraphPrefill& v)
+struct RuntimeProfileQwen4GraphPrefill_Element : JSON::Element {
+  explicit RuntimeProfileQwen4GraphPrefill_Element(Config::RuntimeProfile::Overlay::Model::Qwen4GraphPrefill& v)
       : v_{v} {}
 
   void OnValue(std::string_view name, JSON::Value value) override {
@@ -3554,11 +3554,11 @@ struct RuntimeProfileQwen38GraphPrefill_Element : JSON::Element {
   }
 
  private:
-  Config::RuntimeProfile::Overlay::Model::Qwen38GraphPrefill& v_;
+  Config::RuntimeProfile::Overlay::Model::Qwen4GraphPrefill& v_;
 };
 
-struct RuntimeProfileQwen38Graph_Element : JSON::Element {
-  explicit RuntimeProfileQwen38Graph_Element(Config::RuntimeProfile::Overlay::Model::Qwen38GraphPrefill& v)
+struct RuntimeProfileQwen4Graph_Element : JSON::Element {
+  explicit RuntimeProfileQwen4Graph_Element(Config::RuntimeProfile::Overlay::Model::Qwen4GraphPrefill& v)
       : prefill_{v} {}
 
   Element& OnObject(std::string_view name) override {
@@ -3567,7 +3567,7 @@ struct RuntimeProfileQwen38Graph_Element : JSON::Element {
   }
 
  private:
-  RuntimeProfileQwen38GraphPrefill_Element prefill_;
+  RuntimeProfileQwen4GraphPrefill_Element prefill_;
 };
 
 struct RuntimeProfileModel_Element : JSON::Element {
@@ -3575,13 +3575,13 @@ struct RuntimeProfileModel_Element : JSON::Element {
       : decoder_{v},
         embedding_{v.embedding_filename},
         dflash2_{v.dflash2_filename},
-        qwen38_graph_{v.qwen38_graph_prefill} {}
+        qwen4_graph_{v.qwen4_graph_prefill} {}
 
   Element& OnObject(std::string_view name) override {
     if (name == "decoder") return decoder_;
     if (name == "embedding") return embedding_;
     if (name == "dflash2") return dflash2_;
-    if (name == "qwen38_graph") return qwen38_graph_;
+    if (name == "qwen4_graph" || name == "qwen38_graph") return qwen4_graph_;
     throw JSON::unknown_value_error{};
   }
 
@@ -3589,7 +3589,7 @@ struct RuntimeProfileModel_Element : JSON::Element {
   RuntimeProfileDecoder_Element decoder_;
   RuntimeProfileFilename_Element embedding_;
   RuntimeProfileFilename_Element dflash2_;
-  RuntimeProfileQwen38Graph_Element qwen38_graph_;
+  RuntimeProfileQwen4Graph_Element qwen4_graph_;
 };
 
 struct RuntimeProfileEngine_Element : JSON::Element {
@@ -3866,17 +3866,17 @@ void ValidateRuntimeProfiles(const Config& config) {
       }
       ValidateConfigPath(*filename, path);
     }
-    if ((profile.overlay.model.qwen38_graph_prefill.chunk || profile.overlay.model.qwen38_graph_prefill.max_chunk) &&
-        config.model.type != "qwen38_flash_graph") {
+    if ((profile.overlay.model.qwen4_graph_prefill.chunk || profile.overlay.model.qwen4_graph_prefill.max_chunk) &&
+        !ModelType::IsQwen4Graph(config.model.type)) {
       throw std::runtime_error("runtime profile '" + profile.id +
-                               "' model.qwen38_graph applies only to model.type qwen38_flash_graph, not '" +
+                               "' model.qwen4_graph applies only to model.type qwen4_graph, not '" +
                                config.model.type + "'");
     }
     if (!profile.overlay.model.decoder_filename &&
         !profile.overlay.model.embedding_filename && !profile.overlay.model.dflash2_filename &&
         profile.overlay.model.decoder_session_options.empty() &&
-        !profile.overlay.model.qwen38_graph_prefill.chunk &&
-        !profile.overlay.model.qwen38_graph_prefill.max_chunk &&
+        !profile.overlay.model.qwen4_graph_prefill.chunk &&
+        !profile.overlay.model.qwen4_graph_prefill.max_chunk &&
         !batching.num_blocks && !batching.device_memory_headroom_bytes && !batching.max_batch_size &&
         !batching.max_scheduled_tokens && !batching.prefix_caching &&
         !batching.max_snapshots && !batching.snapshot_cache && !search.chunk_size &&
@@ -4481,11 +4481,11 @@ void ApplyRuntimeProfile(Config& config, RuntimeProfileDeviceFacts device) {
   if (selected->overlay.model.dflash2_filename) {
     candidate.model.dflash2.filename = *selected->overlay.model.dflash2_filename;
   }
-  if (selected->overlay.model.qwen38_graph_prefill.chunk) {
-    candidate.model.qwen38_graph.prefill.chunk = *selected->overlay.model.qwen38_graph_prefill.chunk;
+  if (selected->overlay.model.qwen4_graph_prefill.chunk) {
+    candidate.model.qwen4_graph.prefill.chunk = *selected->overlay.model.qwen4_graph_prefill.chunk;
   }
-  if (selected->overlay.model.qwen38_graph_prefill.max_chunk) {
-    candidate.model.qwen38_graph.prefill.max_chunk = *selected->overlay.model.qwen38_graph_prefill.max_chunk;
+  if (selected->overlay.model.qwen4_graph_prefill.max_chunk) {
+    candidate.model.qwen4_graph.prefill.max_chunk = *selected->overlay.model.qwen4_graph_prefill.max_chunk;
   }
   for (const auto& [k, v] : selected->overlay.model.decoder_session_options) {
     // Overlays append to config_entries, so one key can appear more than once. Update every occurrence so that a stale
@@ -4587,15 +4587,15 @@ void ValidateModelPaths(const Config& config) {
   ValidateConfigPath(m.moonshine.cross_kv_filename, "model.moonshine.cross_kv_filename");
   ValidateConfigPath(m.moonshine.decoder_kv_filename, "model.moonshine.decoder_kv_filename");
 
-  ValidateConfigPath(m.qwen38_graph.head.filename_s1, "model.qwen38_graph.head.filename_s1");
-  ValidateConfigPath(m.qwen38_graph.head.filename_s2, "model.qwen38_graph.head.filename_s2");
-  ValidateConfigPath(m.qwen38_graph.fold.head_r2.filename, "model.qwen38_graph.fold.head_r2.filename");
-  ValidateConfigPath(m.qwen38_graph.prefill.weights_pool, "model.qwen38_graph.prefill.weights_pool");
-  ValidateConfigPath(m.qwen38_graph.prefill.constants, "model.qwen38_graph.prefill.constants");
-  ValidateConfigPath(m.qwen38_graph.prefill.dense.filename, "model.qwen38_graph.prefill.dense.filename");
-  ValidateConfigPath(m.qwen38_graph.prefill.head_kv.filename, "model.qwen38_graph.prefill.head_kv.filename");
-  ValidateConfigPath(m.qwen38_graph.plane_library, "model.qwen38_graph.plane_library");
-  ValidateConfigPath(m.qwen38_graph.ple_table, "model.qwen38_graph.ple_table");
+  ValidateConfigPath(m.qwen4_graph.head.filename_s1, "model.qwen4_graph.head.filename_s1");
+  ValidateConfigPath(m.qwen4_graph.head.filename_s2, "model.qwen4_graph.head.filename_s2");
+  ValidateConfigPath(m.qwen4_graph.fold.head_r2.filename, "model.qwen4_graph.fold.head_r2.filename");
+  ValidateConfigPath(m.qwen4_graph.prefill.weights_pool, "model.qwen4_graph.prefill.weights_pool");
+  ValidateConfigPath(m.qwen4_graph.prefill.constants, "model.qwen4_graph.prefill.constants");
+  ValidateConfigPath(m.qwen4_graph.prefill.dense.filename, "model.qwen4_graph.prefill.dense.filename");
+  ValidateConfigPath(m.qwen4_graph.prefill.head_kv.filename, "model.qwen4_graph.prefill.head_kv.filename");
+  ValidateConfigPath(m.qwen4_graph.plane_library, "model.qwen4_graph.plane_library");
+  ValidateConfigPath(m.qwen4_graph.ple_table, "model.qwen4_graph.ple_table");
 
   ValidateConfigPath(m.decoder.filename, "model.decoder.filename");
   for (const auto& stage : m.decoder.pipeline) {
@@ -4695,14 +4695,14 @@ Config::Config(const fs::path& path, std::string_view json_overlay,
     }
   }
 
-  if (model.qwen38_graph.head.session_options.has_value()) {
-    for (const auto& provider_option : model.qwen38_graph.head.session_options->provider_options) {
-      model.qwen38_graph.head.session_options->providers.push_back(provider_option.name);
+  if (model.qwen4_graph.head.session_options.has_value()) {
+    for (const auto& provider_option : model.qwen4_graph.head.session_options->provider_options) {
+      model.qwen4_graph.head.session_options->providers.push_back(provider_option.name);
     }
   }
 
-  for (auto* extra : {&model.qwen38_graph.fold.head_r2.session_options, &model.qwen38_graph.prefill.dense.session_options,
-                      &model.qwen38_graph.prefill.head_kv.session_options}) {
+  for (auto* extra : {&model.qwen4_graph.fold.head_r2.session_options, &model.qwen4_graph.prefill.dense.session_options,
+                      &model.qwen4_graph.prefill.head_kv.session_options}) {
     if (extra->has_value()) {
       for (const auto& provider_option : (*extra)->provider_options) {
         (*extra)->providers.push_back(provider_option.name);

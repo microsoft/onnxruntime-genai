@@ -39,7 +39,7 @@ Excluding the time it may take to download the original model, the model builder
 
 Model architectures are defined in classes. By defining model architectures in this way, future models can leverage class inheritance to greatly reduce the amount of time and effort needed to onboard new model architectures. Optimizations and quantizations are also inherited from the base classes so there is no additional work needed to add those opportunities per model.
 
-Component loaders live in `loaders/`, while architecture-specific graph-construction helpers belong to their corresponding builder classes. Portable standard-ONNX subgraphs and normalization helpers live in `builders/expansions/standard.py`; provider adapters register the required overrides under the same method names as the builders. Architecture-specific organization and contracts are documented separately, such as [Qwen3.8 design](docs/qwen3_8.md).
+Component loaders live in `loaders/`, while architecture-specific graph-construction helpers belong to their corresponding builder classes. Portable standard-ONNX subgraphs and normalization helpers live in `builders/expansions/standard.py`; provider adapters register the required overrides under the same method names as the builders. Architecture-specific organization and contracts are documented separately, such as [Qwen3.8 design](docs/qwen4.md).
 
 ### Compatibility
 
@@ -77,7 +77,7 @@ Layer-limited Hugging Face loading uses a local configuration read through `Auto
 
 Classes are the main abstraction within the model builder. Information that is specific to a particular model architecture is stored within the model architecture's class. Class inheritance is used to re-use existing code and reduce the time it takes to support a new model architecture. It also allows for any functions in the `Model` class to be overwritten as needed. Any changes in the `Model` class that add or modify support for optimization or quantization will benefit all models without any additional effort to support per model.
 
-The Qwen3.5 builders live in `builders/qwen3_5/`: `text.py` owns dense and MoE decoders, `mtp.py` owns their prediction heads, and `model.py` composes the decoder with optional MTP or block drafters. The package and `builders/qwen.py` preserve the existing public class imports, following the component separation in `builders/qwen3_8/`.
+The Qwen3.5 builders live in `builders/qwen3_5/`: `text.py` owns dense and MoE decoders, `mtp.py` owns their prediction heads, and `model.py` composes the decoder with optional MTP or block drafters. The package and `builders/qwen.py` preserve the existing public class imports, following the component separation in `builders/qwen4/`.
 
 When adding support for a new model architecture, it is preferred to make changes in the `Model` class when possible. This allows the functions in `Model` to become more generic to multiple model architectures. An example of this is the changes made to support the `GemmaModel` class. If the changes are large or the model architecture is different than the currently supported options, it is easier to override or create new `Make` functions in the new model architecture's class. Examples of this include the changes made to support the `MistralModel` and `PhiModel` classes.
 
