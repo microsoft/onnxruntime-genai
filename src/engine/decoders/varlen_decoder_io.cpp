@@ -481,7 +481,10 @@ VarlenGraphBuffers::VarlenGraphBuffers(DecoderOnly_Model& model, size_t position
     if (buffer.shape.empty()) {
       return nullptr;
     }
-    auto tensor = std::make_unique<Tensor>(model.p_device_inputs_, buffer.type);
+    auto* device = slot == GraphBufferPlan::kLogits
+                       ? model.p_device_logits_
+                       : model.p_device_inputs_;
+    auto tensor = std::make_unique<Tensor>(device, buffer.type);
     tensor->CreateTensor(buffer.shape, /*make_static=*/true);
     return tensor;
   };
@@ -1069,7 +1072,7 @@ void VarlenDecoderIO::PrepareLogits(std::shared_ptr<DecoderOnly_Model> model, Sc
     active_logits_ = graph_buffers_->logits.get();
   } else {
     logits_ = std::make_unique<Tensor>(
-        model->p_device_inputs_,
+        model->p_device_logits_,
         model->session_info_.GetOutputDataType(model->config_->model.decoder.outputs.logits));
     logits_->CreateTensor(logits_shape);
     active_logits_ = logits_.get();
@@ -1165,7 +1168,7 @@ std::vector<DeviceSpan<float>> VarlenDecoderIO::ProcessLogits() {
   const bool requires_cast = active_logits_->GetType() != Ort::TypeToTensorType<float>;
   DeviceSpan<float> logits_fp32_span;
   if (requires_cast) {
-    logits_fp32_ = std::make_unique<Tensor>(model_.p_device_inputs_, Ort::TypeToTensorType<float>);
+    logits_fp32_ = std::make_unique<Tensor>(model_.p_device_logits_, Ort::TypeToTensorType<float>);
     logits_fp32_->CreateTensor(logits_shape);
     // Wrapped once so that every row below is a subspan of the same allocation: GetDeviceSpan()
     // wraps the tensor memory afresh on each call, which would leave the rows unrelated.
@@ -1180,9 +1183,11 @@ std::vector<DeviceSpan<float>> VarlenDecoderIO::ProcessLogits() {
   }
 
   if (requires_cast && rows_are_contiguous) {
-    model_.p_device_inputs_->Cast(logits_bytes.Span().data(), logits_fp32_span.Span().data(),
-                                  active_logits_->GetType(), Ort::TypeToTensorType<float>,
-                                  valid_token_indices_.size() * static_cast<size_t>(vocab_size));
+    if (!model_.p_device_logits_->Cast(logits_bytes.Span().data(), logits_fp32_span.Span().data(),
+                                       active_logits_->GetType(), Ort::TypeToTensorType<float>,
+                                       valid_token_indices_.size() * static_cast<size_t>(vocab_size))) {
+      throw std::runtime_error("The logits device does not support conversion to FP32.");
+    }
     for (size_t i = 0; i < valid_token_indices_.size(); ++i) {
       logits_vector.push_back(logits_fp32_span.subspan(i * vocab_size, vocab_size));
     }
@@ -1194,10 +1199,12 @@ std::vector<DeviceSpan<float>> VarlenDecoderIO::ProcessLogits() {
       auto logits_of_last_token_fp32 = logits_fp32_span.subspan(i * vocab_size, vocab_size);
       void* src_data = logits_bytes_vector[i].Span().data();
       void* dst_data = logits_of_last_token_fp32.Span().data();
-      model_.p_device_inputs_->Cast(src_data, dst_data, active_logits_->GetType(), Ort::TypeToTensorType<float>, vocab_size);
+      if (!model_.p_device_logits_->Cast(src_data, dst_data, active_logits_->GetType(), Ort::TypeToTensorType<float>, vocab_size)) {
+        throw std::runtime_error("The logits device does not support conversion to FP32.");
+      }
       logits_vector.push_back(logits_of_last_token_fp32);
     } else {
-      auto logits_of_last_token_fp32 = model_.p_device_inputs_->WrapMemory<float>(
+      auto logits_of_last_token_fp32 = model_.p_device_logits_->WrapMemory<float>(
           std::span(reinterpret_cast<float*>(logits_bytes_vector[i].Span().data()), vocab_size));
       logits_vector.push_back(logits_of_last_token_fp32);
     }

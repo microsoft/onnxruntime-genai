@@ -14,6 +14,11 @@
 
 #include <nlohmann/json.hpp>
 
+#if defined(_WIN32)
+#define NOMINMAX
+#include <windows.h>
+#endif
+
 #include "ort_genai.h"
 
 #include "scenarios/utils.h"
@@ -55,6 +60,8 @@ std::vector<ScenarioConfig> ParseScenarioConfigs(const nlohmann::json& root) {
       config.generation_tokens = e.value("generation_tokens", config.generation_tokens);
       config.warmup_runs = e.value("warmup_runs", config.warmup_runs);
       config.measured_runs = e.value("measured_runs", config.measured_runs);
+      config.force_fixed_generation_length =
+          e.value("force_fixed_generation_length", config.force_fixed_generation_length);
       configs.push_back(std::move(config));
     }
   } catch (const std::exception&) {
@@ -159,6 +166,8 @@ int DispatchScenarios(const fs::path& executable, const fs::path& config_path, c
 
 int main(int argc, char** argv) {
   try {
+    Oga::SetLogBool("enabled", true);
+    Oga::SetLogBool("warning", true);
     fs::path config_path = "configs/config.json";
     fs::path out_dir = "out";
 
@@ -173,8 +182,23 @@ int main(int argc, char** argv) {
       }
     }
 
+#if defined(_WIN32)
+    std::wstring executable_path(MAX_PATH, L'\0');
+    DWORD length = 0;
+    while ((length = GetModuleFileNameW(nullptr, executable_path.data(), static_cast<DWORD>(executable_path.size()))) ==
+           executable_path.size()) {
+      executable_path.resize(executable_path.size() * 2);
+    }
+    if (length == 0) {
+      throw std::runtime_error("Failed to resolve the benchmark executable path.");
+    }
+    executable_path.resize(length);
+    const fs::path executable = fs::canonical(executable_path);
+#else
     // /proc/self/exe is a Linux virtual path that points to the currently running executable
-    return engine_benchmark::DispatchScenarios(fs::canonical("/proc/self/exe"), config_path, out_dir);
+    const fs::path executable = fs::canonical("/proc/self/exe");
+#endif
+    return engine_benchmark::DispatchScenarios(executable, config_path, out_dir);
   } catch (const std::exception& ex) {
     std::cerr << "engine_benchmark failed: " << ex.what() << std::endl;
     return 1;

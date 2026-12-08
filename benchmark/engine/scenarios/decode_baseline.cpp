@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <iostream>
 #include <memory>
+#include <numeric>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -71,7 +72,15 @@ ScenarioExecutionOutput DecodeBaselineScenario::Execute(const ScenarioConfig& co
   std::mt19937 prompt_random(kRandomSeed);
   auto prompt_tokens = BuildRulerPromptTokens(prompt_length_k, *engineResources.tokenizer, prompt_random);
 
-  const size_t prompt_token_count = prompt_tokens->SequenceCount(0);
+  const size_t requested_prompt_token_count = prompt_tokens->SequenceCount(0);
+  const size_t prompt_token_count = FitPromptToSessionLimit(
+      requested_prompt_token_count, static_cast<size_t>(config.generation_tokens),
+      engineResources.model_max_session_tokens);
+  if (prompt_token_count != requested_prompt_token_count) {
+    std::cout << tag << "Prompt truncated from " << requested_prompt_token_count
+              << " to " << prompt_token_count
+              << " tokens to fit the model session limit" << std::endl;
+  }
   std::cout << tag << "Prompt token count: " << prompt_token_count << std::endl;
 
   ScenarioExecutionOutput output;
@@ -80,6 +89,10 @@ ScenarioExecutionOutput DecodeBaselineScenario::Execute(const ScenarioConfig& co
   std::vector<double> inter_token_latency_values;
   nlohmann::json e2e_ms_values = nlohmann::json::array();
   nlohmann::json tokens_per_s_values = nlohmann::json::array();
+  nlohmann::json decode_ms_values = nlohmann::json::array();
+  nlohmann::json decode_tps_values = nlohmann::json::array();
+  nlohmann::json decode_token_counts = nlohmann::json::array();
+  nlohmann::json generated_token_ids = nlohmann::json::array();
 
   const int total_runs = config.warmup_runs + config.measured_runs;
   int measured_run_index = 0;
@@ -117,6 +130,10 @@ ScenarioExecutionOutput DecodeBaselineScenario::Execute(const ScenarioConfig& co
       request_states_by_request.emplace(
           requests.back().get(), &request_state);
       turn_options.push_back(requests.back()->CreateTurnOptions());
+      if (config.force_fixed_generation_length) {
+        turn_options.back()->SetMaxGeneratedTokens(static_cast<uint64_t>(config.generation_tokens));
+        turn_options.back()->SetMinGeneratedTokens(static_cast<uint64_t>(config.generation_tokens));
+      }
       if (engineResources.uses_dynamic_batching) {
         turn_options.back()->SetSeed(kRandomSeed);
       }
@@ -137,6 +154,11 @@ ScenarioExecutionOutput DecodeBaselineScenario::Execute(const ScenarioConfig& co
         if (!RequireRequestEvent(
                 event, Name(), consecutive_retries)) {
           continue;
+        }
+        if ((event.Flags() & OgaEngineEventFlag_Failed) != 0) {
+          throw std::runtime_error(
+              log_tag + ": request failed with error code " +
+              std::to_string(static_cast<int>(event.ErrorCode())));
         }
         const auto state_it =
             request_states_by_request.find(&event.Request()->get());
@@ -184,6 +206,14 @@ ScenarioExecutionOutput DecodeBaselineScenario::Execute(const ScenarioConfig& co
               << std::endl;
 
     if (is_warmup) {
+      if (config.force_fixed_generation_length) {
+        for (const auto& request_state : request_states) {
+          if (request_state.tokens.size() - prompt_token_count !=
+              static_cast<size_t>(config.generation_tokens)) {
+            throw std::runtime_error(log_tag + ": warmup generated fewer tokens than requested");
+          }
+        }
+      }
       continue;
     }
 
@@ -201,6 +231,18 @@ ScenarioExecutionOutput DecodeBaselineScenario::Execute(const ScenarioConfig& co
       const bool completed = actual_generated == static_cast<size_t>(config.generation_tokens);
       output.requests.push_back(
           {measured_run_index * config.concurrency + i, ttft_ms, Percentile(request_samples, 50.0), completed});
+
+      const double decode_ms = std::accumulate(request_samples.begin(), request_samples.end(), 0.0);
+      if (!request_samples.empty() && decode_ms <= 0.0) {
+        throw std::runtime_error(log_tag + ": invalid decode interval");
+      }
+      decode_ms_values.push_back(request_samples.empty() ? nlohmann::json(nullptr) : nlohmann::json(decode_ms));
+      decode_tps_values.push_back(
+          request_samples.empty() ? nlohmann::json(nullptr)
+                                  : nlohmann::json(static_cast<double>(request_samples.size()) * 1000.0 / decode_ms));
+      decode_token_counts.push_back(request_samples.size());
+      generated_token_ids.push_back(std::vector<int32_t>(
+          request_state.tokens.begin() + prompt_token_count, request_state.tokens.end()));
 
       // Summary ITL percentiles are token-weighted: each inter-token gap contributes one sample.
       inter_token_latency_values.insert(
@@ -222,7 +264,14 @@ ScenarioExecutionOutput DecodeBaselineScenario::Execute(const ScenarioConfig& co
   output.scenario_metrics = {
       {"e2e_ms", std::move(e2e_ms_values)},
       {"tokens_per_s", std::move(tokens_per_s_values)},
+      {"decode_ms", std::move(decode_ms_values)},
+      {"decode_tps", std::move(decode_tps_values)},
+      {"decode_token_counts", std::move(decode_token_counts)},
+      {"generated_token_ids", std::move(generated_token_ids)},
+      {"force_fixed_generation_length", config.force_fixed_generation_length},
+      {"requested_prompt_tokens", requested_prompt_token_count},
       {"prompt_tokens", prompt_token_count},
+      {"prompt_truncated", prompt_token_count != requested_prompt_token_count},
       {"peak_host_memory_mb", BytesToMb(memory.PeakHostBytes())},
   };
 

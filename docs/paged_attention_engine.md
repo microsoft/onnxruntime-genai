@@ -1216,6 +1216,11 @@ Reservation is all-or-nothing. If all planned blocks cannot be reserved, the eng
 
 The fixed sub-reservation, when present, admits the same rows in the same order. A request that already owns a committed fixed slot keeps it; every other request is admitted provisionally into a free slot. After resource selection and token-budget assignment, an all-resident batch is ordered by fixed slot before packed offsets are calculated. When those slots form a contiguous interval, the pool normalizes any minority bank rows to a canonical active bank, then binds that bank interval directly as model input and the corresponding inactive-bank interval as model output. New admissions and fragmented intervals retain the gather/output staging fallback. Free slots have no visible bank, so admission aligns their bank selector with a coherent resident cohort; this prevents stale parity from a previous owner from unnecessarily disabling the next direct reservation.
 
+AMDGPU uses the staged fixed-state path with synchronous ORT tensor copies and
+synchronous Engine runs. It does not enable offset tensor views or compact
+state-update replay. AMDGPU logits are bound to CPU memory for conversion and
+sampling, rather than to the host-accessible input allocator.
+
 Physical execution ordering does not change event ordering. Each row retains its logical scheduler
 rank, and the Engine restores that order when it publishes the transaction's events after commit.
 
@@ -1973,7 +1978,7 @@ dynamic or mismatched non-batch axes, and dtype mismatches. Every dtype and
 per-request row size is derived from that validated geometry, and state is
 allocated with the model state-device allocator. Devices are admitted only when
 they provide the allocation, fill, ranged-copy, tensor-binding, and synchronization
-semantics needed to publish state transactionally. CPU, CUDA, and WebGPU satisfy
+semantics needed to publish state transactionally. CPU, CUDA, WebGPU, and AMDGPU satisfy
 that contract. CPU and CUDA bind offset tensor views directly; WebGPU uses staging
 bindings. Compact partial-acceptance replay is device-native on CUDA. WebGPU's
 `ReplayStateUpdates` processes descriptors in their supplied order: FP32
@@ -1988,6 +1993,23 @@ propagate without retrying on CPU. Consecutive CPU-fallback descriptors share on
 host mirror per backing, observe earlier writes, and upload each modified backing
 once, preserving untouched rows and bytes. Those mirrors are uploaded before a GPU
 descriptor runs and refreshed after it, so mixed replay preserves device ordering.
+
+AMDGPU compact capture/replay supports FP32 GatedDeltaNet state with key/value
+width 128 and capture capacity up to 7. Its private helper session invokes
+HIP EP's `com.amd::GatedDeltaNetStateReplay`; convolution, snapshot and indexer
+descriptors share the ordered CPU-staging helper. The GPU operator validates
+metadata before writing and preserves untouched destination backing elements.
+The helper reuses the actual allocator memory information and retains its
+allocator-initialization provider options. ORT 1.31's Model Editor path does not
+load the plugin schema, so this helper uses an embedded one-node serialized
+ONNX graph through the ordinary session-loading API. Errors propagate rather
+than silently retrying on CPU.
+
+AMDGPU's DFlash2 ring also reserves history for the discarded ingest-query rows
+computed by the HIP attention kernel, not just the trailing query block.
+Pool sizing and per-request ring sizing use the same calculation, including
+prefix-checkpoint accounting. For window 2048, query block 8 and page size 256,
+this requires 18 pages per request instead of the trailing-query-only 10.
 
 The replay invocation remains private to the WebGPU device interface.
 The device owns its lazily created helper session, cloned from the fully configured
