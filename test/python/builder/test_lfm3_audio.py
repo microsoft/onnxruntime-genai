@@ -696,7 +696,7 @@ def test_sub_models_follow_the_decoder_without_graph_capture(
     [
         ({"ep": "dml", "dtype": FP16}, NotImplementedError, "not dml"),
         ({"ep": "trt-rtx", "dtype": FP16}, NotImplementedError, "not trt-rtx"),
-        ({"ep": "cuda", "dtype": FP32}, NotImplementedError, "selects Attention"),
+        ({"ep": "cuda", "dtype": FP32}, NotImplementedError, "selects MultiHeadAttention"),
         ({"dtype": FP16}, NotImplementedError, "selects MultiHeadAttention"),
         ({"ep": "cuda", "dtype": FP16, "options": {"use_paged_attention": True}}, NotImplementedError, "use_paged"),
         ({"options": {"adapter_path": "adapter"}}, NotImplementedError, "adapter_path"),

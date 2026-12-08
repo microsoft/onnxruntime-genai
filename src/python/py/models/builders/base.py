@@ -780,6 +780,17 @@ class Model:
         }
         return (self.ep, self.io_dtype) in valid_packed_attn_configurations
 
+    def has_kv_cache(self) -> bool:
+        """Whether the attention layers read past and write present key/value caches.
+
+        Packed `com.microsoft.Attention` cannot serve such a layer: it takes the cache as one tensor of
+        shape (2, batch_size, num_heads, past_sequence_length, head_size) and requires Q, K and V to have
+        the same hidden size when there is a past, while ORT GenAI's caches are separate key and value
+        tensors and grouped-query models have fewer key/value heads. Encoders without a cache override
+        this to return False and keep packed Attention.
+        """
+        return True
+
     def is_packed_matmul_supported(self):
         # Packed MatMul with LoRA/QLoRA is not currently supported
         # use_packed_matmul can be overrided by upstream quantization choice
@@ -854,7 +865,7 @@ class Model:
                 # GQA + Rot.Emb. does not require `position_ids` as input
                 del self.input_names["position_ids"]
 
-        elif self.is_packed_attn_supported():
+        elif self.is_packed_attn_supported() and not self.has_kv_cache():
             # Change model settings for packed Attention
             self.attention_attrs["op_type"] = "Attention"
             self.attention_attrs["use_matmul_in_attn"] = True
