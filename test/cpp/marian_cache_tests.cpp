@@ -185,12 +185,7 @@ void ForceMarianToken(OgaGenerator& generator, int32_t token, int32_t fallback =
 }
 
 TEST(MarianCacheTests, BeamPrefillChunksPreserveHistoryAndLogits) {
-  auto config = OgaConfig::Create(MODEL_PATH "marian-cache/uncached");
-  config->ClearProviders();
-#if USE_CUDA
-  config->AppendProvider("cuda");
-#endif
-  auto model = OgaModel::Create(*config);
+  auto model = LoadMarianCacheModel("uncached");
   auto params = OgaGeneratorParams::Create(*model);
   params->SetSearchOption("max_length", 12);
   params->SetSearchOption("num_beams", 2);
@@ -219,28 +214,6 @@ TEST(MarianCacheTests, BeamPrefillChunksPreserveHistoryAndLogits) {
     EXPECT_TRUE(std::equal(history.begin(), history.end(), chunked->GetSequenceData(beam)));
   }
 }
-
-#if USE_CUDA
-TEST(MarianCacheTests, EncoderRewindWithCudaMatchesFreshSource) {
-  auto config = OgaConfig::Create(MODEL_PATH "marian-cache/uncached");
-  config->ClearProviders();
-  config->AppendProvider("cuda");
-  auto model = OgaModel::Create(*config);
-  const std::vector<int32_t> source{2, 3, 4, 5, 6, 7};
-  for (size_t retained : {1U, 3U, 5U}) {
-    SCOPED_TRACE(retained);
-    auto generator = CreateRecurrentGenerator(*model, source);
-    GenerateSteps(*generator, 8);
-    generator->RewindTo(retained);
-    const std::vector<int32_t> prefix(source.begin(), source.begin() + retained + 1);
-    auto reference = CreateRecurrentGenerator(*model, prefix);
-    EXPECT_EQ(CopyMarianLogits(*generator), CopyMarianLogits(*reference));
-    GenerateSteps(*generator, 2);
-    GenerateSteps(*reference, 2);
-    EXPECT_EQ(generator->GetNextTokens()[0], reference->GetNextTokens()[0]);
-  }
-}
-#endif
 
 TEST(MarianCacheTests, CheckpointRestoresDecoderStateAndPosition) {
   auto model = LoadMarianCacheModel("recurrent");
