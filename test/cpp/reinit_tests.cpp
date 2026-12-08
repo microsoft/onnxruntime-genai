@@ -189,10 +189,11 @@ TEST(ReInitTests, ShutdownUnregistersEpLibrariesOnHostRetainedEnv) {
     GTEST_SKIP() << "No plugin EP library was registered (pass --ep_dir or install a WinML EP package).";
   }
 
-  // Create the provider's GenAI device allocator (best-effort), as loading a model with the provider does.
+  // Load and destroy a model on each provider (best-effort) so its device allocator session outlives the model and is
+  // still held when OgaShutdown() unregisters the library; constructing the interface alone does not create it.
   for (const std::string& provider : providers) {
     try {
-      ExerciseDeviceInterface(provider);
+      RunGenerateOnce(provider.c_str());
     } catch (const std::exception& e) {
       std::cout << "skipped provider '" << provider << "': " << e.what() << std::endl;
     }
