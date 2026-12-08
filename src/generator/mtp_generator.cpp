@@ -288,7 +288,7 @@ int32_t MtpGenerator::DraftHeadStep(int32_t token, bool need_draft) {
   if (need_draft) {
     // ArgMax synchronizes the head's logits producer before the feedback D2D copy below.
     auto logits_span = mtp_->GetLogits();  // fp32, last token, [1, V]
-    if (!mtp_model_.p_device_->ArgMax(logits_span.Span().data(), Ort::TypeToTensorType<float>, 1, vocab_size_, &draft)) {
+    if (!mtp_model_.p_device_logits_->ArgMax(logits_span.Span().data(), Ort::TypeToTensorType<float>, 1, vocab_size_, &draft)) {
       auto logits = logits_span.CopyDeviceToCpu();  // host fallback
       draft = ArgmaxRow(logits.data(), vocab_size_);
     }
@@ -301,14 +301,14 @@ int32_t MtpGenerator::DraftHeadStep(int32_t token, bool need_draft) {
 
 void MtpGenerator::CaptureDraftToDevice(DeviceSpan<int32_t> draft) {
   auto logits_span = mtp_->GetLogits();  // fp32, last token, [1, V]
-  if (mtp_model_.p_device_->ArgMaxDevice(logits_span.Span().data(), Ort::TypeToTensorType<float>, 1,
-                                         vocab_size_, draft)) {
+  if (mtp_model_.p_device_logits_->ArgMaxDevice(logits_span.Span().data(), Ort::TypeToTensorType<float>, 1,
+                                               vocab_size_, draft)) {
     return;
   }
 
   int32_t host_draft = 0;
-  if (!mtp_model_.p_device_->ArgMax(logits_span.Span().data(), Ort::TypeToTensorType<float>, 1,
-                                    vocab_size_, &host_draft)) {
+  if (!mtp_model_.p_device_logits_->ArgMax(logits_span.Span().data(), Ort::TypeToTensorType<float>, 1,
+                                          vocab_size_, &host_draft)) {
     auto logits = logits_span.CopyDeviceToCpu();
     host_draft = ArgmaxRow(logits.data(), vocab_size_);
   }
@@ -376,8 +376,8 @@ int32_t MtpGenerator::DraftHeadStepMulti(const int32_t* tokens, int count) {
   // ArgMax synchronizes the head's logits producer before the feedback D2D copy below.
   auto logits_span = mtp_->GetLogits();  // fp32, last token, [1, V]
   int32_t draft = 0;
-  if (!mtp_model_.p_device_->ArgMax(logits_span.Span().data(), Ort::TypeToTensorType<float>, 1,
-                                    vocab_size_, &draft)) {
+  if (!mtp_model_.p_device_logits_->ArgMax(logits_span.Span().data(), Ort::TypeToTensorType<float>, 1,
+                                          vocab_size_, &draft)) {
     auto logits = logits_span.CopyDeviceToCpu();  // host fallback
     draft = ArgmaxRow(logits.data(), vocab_size_);
   }
@@ -408,7 +408,7 @@ int32_t MtpGenerator::DraftHeadStepSample(int32_t token, int k) {
 
   auto logits_span = mtp_->GetLogits();  // fp32, last token, [1, V]
   const int fp32_type = static_cast<int>(Ort::TypeToTensorType<float>);
-  if (TopKScoresRows(logits_span.Span().data(), fp32_type, 1, *mtp_model_.p_device_)) {
+  if (TopKScoresRows(logits_span.Span().data(), fp32_type, 1, *mtp_model_.p_device_logits_)) {
     SparseFromTopKRow(0, draft_idx_[k], draft_prob_[k]);
   } else {
     auto cpu = logits_span.CopyDeviceToCpu();
@@ -425,13 +425,15 @@ int32_t MtpGenerator::DraftHeadStepSample(int32_t token, int k) {
 
 const float* MtpGenerator::MainLogitsRowsCpu(int first_row, int num_rows) {
   OrtValue* raw = main_->state_->GetOutput(main_model_.config_->model.decoder.outputs.logits.c_str());
+  // The execution device and the logits allocator can differ (e.g. AMDGPU with CPU logits).
+  auto& logits_device = DeviceForTensor(*raw, *main_model_.p_device_logits_);
   // Cast only when needed: CPU Cast deliberately rejects identical input/output types.
   OrtValue* fp32 = raw;
   if (raw->GetTensorTypeAndShapeInfo()->GetElementType() != Ort::TypeToTensorType<float>) {
-    Cast(*raw, logits_fp32_, *main_model_.p_device_, Ort::TypeToTensorType<float>);
+    Cast(*raw, logits_fp32_, logits_device, Ort::TypeToTensorType<float>);
     fp32 = logits_fp32_.get();
   }
-  auto span = ByteWrapTensor(*main_model_.p_device_, *fp32);
+  auto span = ByteWrapTensor(logits_device, *fp32);
   const size_t row_bytes = static_cast<size_t>(vocab_size_) * sizeof(float);
   auto rows = span.subspan(static_cast<size_t>(first_row) * row_bytes,
                            static_cast<size_t>(num_rows) * row_bytes);
@@ -510,6 +512,7 @@ void MtpGenerator::SparseFromTopKRow(int row, std::vector<int32_t>& idx, std::ve
 
 void MtpGenerator::ArgmaxMainRows(int first_row, int num_rows, int32_t* out) {
   OrtValue* raw = main_->state_->GetOutput(main_model_.config_->model.decoder.outputs.logits.c_str());
+  auto& logits_device = DeviceForTensor(*raw, *main_model_.p_device_logits_);
   auto info = raw->GetTensorTypeAndShapeInfo();
   const ONNXTensorElementDataType type = info->GetElementType();
 
@@ -538,7 +541,7 @@ void MtpGenerator::ArgmaxMainRows(int first_row, int num_rows, int32_t* out) {
       bool all_device = true;
       for (int row = 0; row < num_rows; ++row) {
         const void* row_ptr = base + static_cast<size_t>(first_row + row) * row_bytes;
-        if (!main_model_.p_device_->ArgMaxDevice(
+        if (!logits_device.ArgMaxDevice(
                 row_ptr, type, 1, vocab_size_,
                 verify_argmax_device_.subspan(static_cast<size_t>(row), 1))) {
           all_device = false;
@@ -557,7 +560,7 @@ void MtpGenerator::ArgmaxMainRows(int first_row, int num_rows, int32_t* out) {
     bool all_device = true;
     for (int row = 0; row < num_rows; ++row) {
       const void* row_ptr = base + static_cast<size_t>(first_row + row) * row_bytes;
-      if (!main_model_.p_device_->ArgMax(row_ptr, type, 1, vocab_size_, out + row)) {
+      if (!logits_device.ArgMax(row_ptr, type, 1, vocab_size_, out + row)) {
         all_device = false;
         break;
       }
@@ -569,7 +572,7 @@ void MtpGenerator::ArgmaxMainRows(int first_row, int num_rows, int32_t* out) {
   // small token ids are copied to the host -- the full [1,S,V] logits never leave the GPU.
   const uint8_t* base = static_cast<const uint8_t*>(raw->GetTensorRawData());
   const void* row_ptr = base + static_cast<size_t>(first_row) * vocab_size_ * Ort::SizeOf(type);
-  if (main_model_.p_device_->ArgMax(row_ptr, type, num_rows, vocab_size_, out))
+  if (logits_device.ArgMax(row_ptr, type, num_rows, vocab_size_, out))
     return;
 
   // Host fallback (e.g. CPU device): copy the requested fp32 rows, casting only if needed.
@@ -592,7 +595,7 @@ int32_t MtpGenerator::DraftNextToken(OrtValue* /*unused*/, int32_t token, bool n
   }
   auto logits_span = mtp_->GetLogits();  // fp32, last token, [1, V]
   int32_t draft = 0;
-  if (mtp_model_.p_device_->ArgMax(logits_span.Span().data(), Ort::TypeToTensorType<float>, 1, vocab_size_, &draft))
+  if (mtp_model_.p_device_logits_->ArgMax(logits_span.Span().data(), Ort::TypeToTensorType<float>, 1, vocab_size_, &draft))
     return draft;
   auto logits = logits_span.CopyDeviceToCpu();  // host fallback
   return ArgmaxRow(logits.data(), vocab_size_);
@@ -613,7 +616,7 @@ int32_t MtpGenerator::DraftTwo(OrtValue* hidden, int32_t tok0, int32_t tok1) {
   stats_.draft_forward_passes++;
   auto logits_span = mtp_->GetLogits();  // fp32, last token, [1, V]
   int32_t draft = 0;
-  if (mtp_model_.p_device_->ArgMax(logits_span.Span().data(), Ort::TypeToTensorType<float>, 1, vocab_size_, &draft))
+  if (mtp_model_.p_device_logits_->ArgMax(logits_span.Span().data(), Ort::TypeToTensorType<float>, 1, vocab_size_, &draft))
     return draft;
   auto logits = logits_span.CopyDeviceToCpu();  // host fallback
   return ArgmaxRow(logits.data(), vocab_size_);
@@ -653,6 +656,7 @@ void MtpGenerator::AppendTokens(cpu_span<const int32_t> input_ids) {
     // Sample the first generated token from the truncated target distribution at the last prompt
     // position. Use the on-device top-k over just that row (no full-vocab cast/copy of prefill logits).
     OrtValue* raw = main_->state_->GetOutput(main_model_.config_->model.decoder.outputs.logits.c_str());
+    auto& logits_device = DeviceForTensor(*raw, *main_model_.p_device_logits_);
     auto info = raw->GetTensorTypeAndShapeInfo();
     const int rtype = static_cast<int>(info->GetElementType());
     const size_t elem = Ort::SizeOf(info->GetElementType());
@@ -661,7 +665,7 @@ void MtpGenerator::AppendTokens(cpu_span<const int32_t> input_ids) {
     std::vector<int32_t> idx;
     std::vector<float> prob;
     if (!main_logits_penalties_->IsActive() &&
-        TopKScoresRows(row_ptr, rtype, 1, *main_model_.p_device_)) {
+        TopKScoresRows(row_ptr, rtype, 1, logits_device)) {
       SparseFromTopKRow(0, idx, prob);
     } else {
       const float* rowf = MainLogitsRowsCpu(last, 1);
@@ -1056,9 +1060,10 @@ void MtpGenerator::GenerateStepMultiSample(int32_t t) {
   // the position after [t, d0..d_{k-1}] -- it judges draft d_k (row N is the bonus position).
   // Prefer the on-device top-k (only k*(N+1) values leave the GPU); fall back to a host cast+copy.
   OrtValue* raw_logits = main_->state_->GetOutput(main_model_.config_->model.decoder.outputs.logits.c_str());
+  auto& logits_device = DeviceForTensor(*raw_logits, *main_model_.p_device_logits_);
   const int rtype = static_cast<int>(raw_logits->GetTensorTypeAndShapeInfo()->GetElementType());
   if (!main_logits_penalties_->IsActive() &&
-      TopKScoresRows(raw_logits->GetTensorRawData(), rtype, N + 1, *main_model_.p_device_)) {
+      TopKScoresRows(raw_logits->GetTensorRawData(), rtype, N + 1, logits_device)) {
     for (int kk = 0; kk <= N; ++kk) SparseFromTopKRow(kk, target_idx_[kk], target_prob_[kk]);
   } else {
     const float* logits = MainLogitsRowsCpu(0, N + 1);
