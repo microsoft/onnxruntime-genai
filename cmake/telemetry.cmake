@@ -15,8 +15,8 @@
 #
 # Either way this module defines the INTERFACE target `onnxruntime-genai-telemetry`, which
 # the main library links, so the rest of the build is agnostic to how the SDK was obtained.
-# Caller-supplied packages must already contain the SDK version and auth-mutex lifetime fixes;
-# generated source replacements below cannot repair an imported binary.
+# Caller-supplied packages must include the SDK version and auth-mutex lifetime fixes from the
+# pinned SDK.
 
 if(NOT ENABLE_TELEMETRY)
   return()
@@ -80,6 +80,10 @@ set(MATSDK_BUILD_APPLE_HTTP ${APPLE} CACHE BOOL "Build the 1DS Apple HTTP client
 set(MATSDK_DISABLE_LOGGING ON CACHE BOOL "Compile out internal 1DS SDK logging" FORCE)
 set(MATSDK_DISABLE_EXCEPTIONS OFF CACHE BOOL "Retain 1DS SDK exception support" FORCE)
 set(MATSDK_USE_WININET OFF CACHE BOOL "Use WinHTTP for desktop Windows telemetry" FORCE)
+# Objective-C class names are process-global, even with hidden symbol visibility.
+# Keep GenAI's private SDK delegate distinct from ONNX Runtime's bundled copy.
+set(MATSDK_APPLE_HTTP_DELEGATE_CLASS ORTGenAIMATStreamingSessionDelegate CACHE STRING
+  "Objective-C class name for GenAI's private 1DS Apple HTTP delegate" FORCE)
 # Desktop GenAI supplies a hashed, generated device ID; mobile builds use the SDK's platform ID.
 if(ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "iOS" OR CMAKE_SYSTEM_NAME STREQUAL "visionOS")
   set(MATSDK_ENABLE_DEVICE_ID ON CACHE BOOL "Use the 1DS platform device ID on mobile" FORCE)
@@ -139,94 +143,10 @@ FetchContent_Declare(
 if(DEFINED BUILD_VERSION)
   set(_ortgenai_saved_mat_build_version "${BUILD_VERSION}")
 endif()
-set(BUILD_VERSION "3.10.310.1")
+# TODO: Update with the next SDK release tag.
+set(ORTGENAI_TELEMETRY_SDK_BUILD_VERSION "3.10.310.1")
+set(BUILD_VERSION "${ORTGENAI_TELEMETRY_SDK_BUILD_VERSION}")
 FetchContent_MakeAvailable(cpp_client_telemetry)
-
-function(_ortgenai_replace_mat_source original replacement)
-  get_target_property(sources mat SOURCES)
-  list(FIND sources "${original}" position)
-  if(position EQUAL -1)
-    message(FATAL_ERROR "Update the 1DS SDK ${original} source replacement for the selected SDK target")
-  endif()
-  list(REMOVE_ITEM sources "${original}")
-  set_property(TARGET mat PROPERTY SOURCES "${sources}")
-  target_sources(mat PRIVATE "${replacement}")
-endfunction()
-
-function(_ortgenai_replace_sdk_text variable original replacement description)
-  string(FIND "${${variable}}" "${original}" position)
-  if(position EQUAL -1)
-    message(FATAL_ERROR "Update the 1DS SDK ${description} patch for the selected SDK source")
-  endif()
-  string(REPLACE "${original}" "${replacement}" patched "${${variable}}")
-  set(${variable} "${patched}" PARENT_SCOPE)
-endfunction()
-
-# A literal survives late uploads without a destructor or a heap buffer leaked on library unload.
-# Change both internal PAL declarations in a generated header, leaving downloaded sources intact.
-set(ORTGENAI_TELEMETRY_SDK_INCLUDE_DIR "${CMAKE_CURRENT_BINARY_DIR}/telemetry-sdk")
-set(_ortgenai_pal_header "${cpp_client_telemetry_SOURCE_DIR}/lib/pal/PAL.hpp")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_ortgenai_pal_header}")
-file(READ "${_ortgenai_pal_header}" _ortgenai_pal_hpp)
-_ortgenai_replace_sdk_text(_ortgenai_pal_hpp
-  "const std::string& getSdkVersion() const;" "const char* getSdkVersion() const;"
-  "PAL version declaration")
-_ortgenai_replace_sdk_text(_ortgenai_pal_hpp
-  "inline const std::string& getSdkVersion()" "inline const char* getSdkVersion()"
-  "PAL version wrapper")
-# Preserve source-local header resolution after moving PAL.hpp out of the SDK tree.
-foreach(header DebugTrace.hpp SystemInformationImpl.hpp NetworkInformationImpl.hpp DeviceInformationImpl.hpp typename.hpp WorkerThread.hpp)
-  _ortgenai_replace_sdk_text(_ortgenai_pal_hpp
-    "#include \"${header}\"" "#include \"pal/${header}\"" "generated PAL ${header} include")
-endforeach()
-file(CONFIGURE OUTPUT "${ORTGENAI_TELEMETRY_SDK_INCLUDE_DIR}/pal/PAL.hpp"
-  CONTENT "${_ortgenai_pal_hpp}" @ONLY)
-target_include_directories(mat BEFORE PUBLIC
-  "$<BUILD_INTERFACE:${ORTGENAI_TELEMETRY_SDK_INCLUDE_DIR}>")
-
-set(_ortgenai_pal_source "${cpp_client_telemetry_SOURCE_DIR}/lib/pal/PAL.cpp")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_ortgenai_pal_source}")
-file(READ "${_ortgenai_pal_source}" _ortgenai_pal)
-set(_ortgenai_version_original [=[        static const std::string sdkVersion(EVTSDK_VERSION_PREFIX "-" OS_NAME "-C++-" ECS_SUPP "-" BUILD_VERSION_STR);
-        return sdkVersion;]=])
-_ortgenai_replace_sdk_text(_ortgenai_pal "${_ortgenai_version_original}"
-  [=[        return EVTSDK_VERSION_PREFIX "-" OS_NAME "-C++-" ECS_SUPP "-" BUILD_VERSION_STR;]=]
-  "version-lifetime")
-_ortgenai_replace_sdk_text(_ortgenai_pal
-  "const std::string& PlatformAbstractionLayer::getSdkVersion() const"
-  "const char* PlatformAbstractionLayer::getSdkVersion() const"
-  "PAL version definition")
-_ortgenai_replace_sdk_text(_ortgenai_pal
-  "#include \"PAL.hpp\"" "#include \"pal/PAL.hpp\"" "generated PAL include")
-set(ORTGENAI_TELEMETRY_PAL_SOURCE "${CMAKE_CURRENT_BINARY_DIR}/telemetry-sdk/PAL.cpp")
-file(CONFIGURE OUTPUT "${ORTGENAI_TELEMETRY_PAL_SOURCE}" CONTENT "${_ortgenai_pal}" @ONLY)
-_ortgenai_replace_mat_source("pal/PAL.cpp" "${ORTGENAI_TELEMETRY_PAL_SOURCE}")
-
-# Upload encoding can lazily initialize this mutex after the telemetry owner's exit registration.
-# Like the PAL version, it must survive until that owner has joined the real SDK worker.
-set(_ortgenai_auth_source "${cpp_client_telemetry_SOURCE_DIR}/lib/api/AuthTokensController.cpp")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_ortgenai_auth_source}")
-file(READ "${_ortgenai_auth_source}" _ortgenai_auth)
-set(_ortgenai_auth_original [=[        static std::mutex mutex;
-        return mutex;]=])
-set(_ortgenai_auth_fixed [=[        using AuthMutex = std::mutex;
-        alignas(AuthMutex) static unsigned char storage[sizeof(AuthMutex)];
-        static AuthMutex* mutex = ::new (storage) AuthMutex;
-        return *mutex;]=])
-set(_ortgenai_auth_include "#include \"AuthTokensController.hpp\"")
-string(FIND "${_ortgenai_auth}" "${_ortgenai_auth_original}" _ortgenai_auth_position)
-string(FIND "${_ortgenai_auth}" "${_ortgenai_auth_include}" _ortgenai_auth_include_position)
-if(_ortgenai_auth_position EQUAL -1 OR _ortgenai_auth_include_position EQUAL -1)
-  message(FATAL_ERROR "Update the 1DS SDK auth-mutex lifetime patch for the selected SDK source")
-endif()
-string(REPLACE "${_ortgenai_auth_original}" "${_ortgenai_auth_fixed}"
-  _ortgenai_auth "${_ortgenai_auth}")
-# The generated copy no longer resides next to the SDK's API header.
-string(REPLACE "${_ortgenai_auth_include}" "#include \"api/AuthTokensController.hpp\"\n#include <new>"
-  _ortgenai_auth "${_ortgenai_auth}")
-set(ORTGENAI_TELEMETRY_AUTH_SOURCE "${CMAKE_CURRENT_BINARY_DIR}/telemetry-sdk/AuthTokensController.cpp")
-file(CONFIGURE OUTPUT "${ORTGENAI_TELEMETRY_AUTH_SOURCE}" CONTENT "${_ortgenai_auth}" @ONLY)
-_ortgenai_replace_mat_source("api/AuthTokensController.cpp" "${ORTGENAI_TELEMETRY_AUTH_SOURCE}")
 
 if(DEFINED _ortgenai_saved_mat_build_version)
   set(BUILD_VERSION "${_ortgenai_saved_mat_build_version}")
@@ -265,6 +185,7 @@ foreach(_ortgenai_1ds_cache_var
     MATSDK_DISABLE_LOGGING
     MATSDK_DISABLE_EXCEPTIONS
     MATSDK_USE_WININET
+    MATSDK_APPLE_HTTP_DELEGATE_CLASS
     MATSDK_ENABLE_DEVICE_ID
     MATSDK_ANDROID_USE_ROOM
     MATSDK_ENABLE_CAPI_HTTP_CLIENT
@@ -281,11 +202,6 @@ if(NOT TARGET mat)
 endif()
 
 if(APPLE)
-  # Objective-C class names are process-global, even with hidden symbol visibility.
-  # Keep GenAI's private SDK delegate distinct from ONNX Runtime's bundled copy.
-  target_compile_definitions(mat PRIVATE
-    MATStreamingSessionDelegate=ORTGenAIMATStreamingSessionDelegate)
-
   # Vendored 1DS dependencies emit unavoidable narrowing warnings under the Apple warning policy.
   # Suppress them only for third-party targets so GenAI sources retain the warning.
   foreach(_ortgenai_apple_telemetry_target sqlite3_bundled zlib_bundled mat)

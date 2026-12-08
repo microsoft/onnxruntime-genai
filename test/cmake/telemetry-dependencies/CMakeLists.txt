@@ -38,30 +38,7 @@ foreach(dependency SQLite3 ZLIB)
 endforeach()
 
 set(sdk_dir "${CMAKE_CURRENT_BINARY_DIR}/sdk")
-file(MAKE_DIRECTORY "${sdk_dir}/lib/pal" "${sdk_dir}/lib/api")
-file(WRITE "${sdk_dir}/lib/pal/PAL.hpp" [=[
-#include "DebugTrace.hpp"
-#include "SystemInformationImpl.hpp"
-#include "NetworkInformationImpl.hpp"
-#include "DeviceInformationImpl.hpp"
-#include "typename.hpp"
-#include "WorkerThread.hpp"
-        const std::string& getSdkVersion() const;
-    inline const std::string& getSdkVersion()
-]=])
-file(WRITE "${sdk_dir}/lib/pal/PAL.cpp" [=[
-#include "PAL.hpp"
-    const std::string& PlatformAbstractionLayer::getSdkVersion() const
-    {
-        static const std::string sdkVersion(EVTSDK_VERSION_PREFIX "-" OS_NAME "-C++-" ECS_SUPP "-" BUILD_VERSION_STR);
-        return sdkVersion;
-    }
-]=])
-file(WRITE "${sdk_dir}/lib/api/AuthTokensController.cpp" [=[
-#include "AuthTokensController.hpp"
-        static std::mutex mutex;
-        return mutex;
-]=])
+file(WRITE "${sdk_dir}/lib/placeholder.cpp" "")
 file(WRITE "${sdk_dir}/CMakeLists.txt" [=[
 set(MATSDK_USING_VCPKG ON)
 if(NOT MATSDK_SQLITE_PROVIDER STREQUAL "SYSTEM" OR NOT MATSDK_ZLIB_PROVIDER STREQUAL "SYSTEM")
@@ -70,8 +47,10 @@ endif()
 if(NOT TARGET SQLite3::SQLite3 OR NOT TARGET ZLIB::ZLIB)
   message(FATAL_ERROR "Canonical Apple targets must exist before the SDK detects vcpkg")
 endif()
+if(NOT MATSDK_APPLE_HTTP_DELEGATE_CLASS STREQUAL "ORTGenAIMATStreamingSessionDelegate")
+  message(FATAL_ERROR "GenAI must use a private Apple HTTP delegate class")
+endif()
 add_library(mat STATIC lib/placeholder.cpp)
-set_property(TARGET mat PROPERTY SOURCES "pal/PAL.cpp;api/AuthTokensController.cpp")
 target_link_libraries(mat PUBLIC SQLite3::SQLite3 ZLIB::ZLIB)
 ]=])
 set(FETCHCONTENT_SOURCE_DIR_CPP_CLIENT_TELEMETRY "${sdk_dir}" CACHE PATH "" FORCE)
@@ -116,19 +95,4 @@ if(NOT BUILD_SHARED_LIBS OR NOT BUILD_VERSION STREQUAL "caller-version")
   message(FATAL_ERROR "Telemetry did not restore caller build settings")
 endif()
 
-file(READ "${ORTGENAI_TELEMETRY_PAL_SOURCE}" generated_pal)
-file(READ "${ORTGENAI_TELEMETRY_SDK_INCLUDE_DIR}/pal/PAL.hpp" generated_header)
-file(READ "${sdk_dir}/lib/pal/PAL.hpp" original_header)
-foreach(declaration "const char* getSdkVersion() const;" "inline const char* getSdkVersion()")
-  string(FIND "${generated_header}" "${declaration}" position)
-  if(position EQUAL -1)
-    message(FATAL_ERROR "Generated PAL header did not replace ${declaration}")
-  endif()
-endforeach()
-string(FIND "${generated_pal}"
-  [=[return EVTSDK_VERSION_PREFIX "-" OS_NAME "-C++-" ECS_SUPP "-" BUILD_VERSION_STR;]=] literal_position)
-string(FIND "${original_header}" "const std::string& getSdkVersion() const;" original_position)
-if(literal_position EQUAL -1 OR original_position EQUAL -1)
-  message(FATAL_ERROR "PAL must use a generated literal getter without modifying downloaded headers")
-endif()
 message(STATUS "PASS: Apple SYSTEM dependencies with vcpkg (${MODE})")

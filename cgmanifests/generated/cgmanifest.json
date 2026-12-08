@@ -76,8 +76,8 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "c7761eb44c53460968bb4980fdac17a2edec2cb1",
-          "repositoryUrl": "https://github.com/microsoft/cpp_client_telemetry.git"
+          "commitHash": "02f16de4774d89e382175f5d188e9128e305a103",
+          "repositoryUrl": "https://github.com/bmehta001/cpp_client_telemetry.git"
         },
         "comments": "cpp_client_telemetry"
       }
