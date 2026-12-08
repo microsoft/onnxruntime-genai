@@ -5,6 +5,15 @@ The base images are produced and promoted upstream, not by this repository.
 immutable digests, provenance tags/builds, and Dockerfile default families.
 Tags are provenance metadata; consumers use `repository@digest`.
 
+Every repository is a public `ghcr.io/microsoft/onnxruntime/base/<family>`
+package published by microsoft/onnxruntime, so base images are pulled
+anonymously: GitHub Actions workflows need no registry login, Azure
+credentials or `packages: write` permission. The resolver rejects any other
+repository. The digests are the same as the former ACR pins, so switching
+registries does not change image contents. Azure Pipelines resolves the same
+manifest and therefore also needs egress to `ghcr.io`; its separate derived
+image cache (`--container-registry`) is unchanged.
+
 All entries use promoted official images. Producer build and source
 commit provenance are recorded in the manifest. The pins match
 [microsoft/onnxruntime#33777](https://github.com/microsoft/onnxruntime/pull/33777)
