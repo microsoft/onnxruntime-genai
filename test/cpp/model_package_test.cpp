@@ -242,7 +242,7 @@ TEST(ModelPackage, TokenizerResolvesThroughSharedAsset) {
   for (const auto& entry : fs_std::directory_iterator(src_model)) {
     if (!entry.is_regular_file()) continue;
     const auto name = entry.path().filename().string();
-    if (name == "past.onnx" || name == "genai_config.json") continue;
+    if (!entry.is_regular_file() || name == "past.onnx" || name == "genai_config.json") continue;
     fs_std::copy_file(entry.path(), asset_dir / name,
                       fs_std::copy_options::overwrite_existing, ec);
     ASSERT_FALSE(ec) << ec.message();
@@ -297,7 +297,7 @@ TEST(ModelPackage, ExternalInitializersFolderResolvesThroughSharedAsset) {
   for (const auto& entry : fs_std::directory_iterator(src_model)) {
     if (!entry.is_regular_file()) continue;
     const auto name = entry.path().filename().string();
-    if (name == "past.onnx" || name == "genai_config.json") continue;
+    if (!entry.is_regular_file() || name == "past.onnx" || name == "genai_config.json") continue;
     fs_std::copy_file(entry.path(), variant_dir / name,
                       fs_std::copy_options::overwrite_existing, ec);
     ASSERT_FALSE(ec) << ec.message();
