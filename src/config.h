@@ -597,7 +597,7 @@ struct Config {
         Indexer,
       };
 
-      static constexpr int MaxStateUpdateCapacity = 8;
+      static constexpr int MaxStateUpdateCapacity = 16;
 
       struct StateUpdate {
         int capacity{};
@@ -859,18 +859,39 @@ struct Config {
       }
     } qwen38_graph;
 
-    // DFlash 2/DSpark block-drafter metadata. Unlike MTP the drafter is not decoder-shaped: it
-    // reads the main model's auxiliary hidden states, predicts a whole block of tokens at once,
-    // and returns a candidate lattice that the Engine walks greedily. model.dspark is a config
-    // alias for this shared runtime.
-    struct Dflash2 {
-      std::string filename;  // e.g. "dflash2.onnx"
-      bool is_dspark{};      // True when parsed from the model.dspark alias.
-      std::optional<bool> configured_alias_is_dspark;
+    enum class BlockDrafterKind {
+      Dflash2,
+      DSpark,
+      DSpine,
+    };
+
+    // Block-drafter metadata shared by DFlash 2, DSpark, and DSpine. Unlike MTP, a block drafter is
+    // not decoder-shaped: it reads the main model's auxiliary hidden states, predicts a whole block
+    // of tokens at once, and returns a candidate lattice that the Engine walks greedily or samples.
+    struct BlockDrafter {
+      std::string filename;  // e.g. "dflash2.onnx", "dspark.onnx", or "dspine.onnx"
+      BlockDrafterKind kind{BlockDrafterKind::Dflash2};
+      std::optional<BlockDrafterKind> configured_kind;
       std::optional<SessionOptions> session_options;
       std::optional<RunOptions> run_options;
       std::vector<SharedInitializer> shared_initializers;
       GgufInitializers gguf_initializers;
+
+      bool IsEnabled() const noexcept { return !filename.empty(); }
+      bool IsDflash2() const noexcept { return kind == BlockDrafterKind::Dflash2; }
+      bool IsDSpark() const noexcept { return kind == BlockDrafterKind::DSpark; }
+      bool IsDSpine() const noexcept { return kind == BlockDrafterKind::DSpine; }
+      std::string_view SectionName() const noexcept {
+        switch (kind) {
+          case BlockDrafterKind::DSpark:
+            return "dspark";
+          case BlockDrafterKind::DSpine:
+            return "dspine";
+          case BlockDrafterKind::Dflash2:
+            return "dflash2";
+        }
+        return "dflash2";
+      }
 
       int num_hidden_layers{};
       int num_key_value_heads{};
@@ -926,7 +947,9 @@ struct Config {
         std::string present_key_scale_names;
         std::string present_value_scale_names;
       } outputs;
-    } dflash2;
+    };
+    using Dflash2 = BlockDrafter;
+    BlockDrafter dflash2;
 
     std::optional<Decoder> draft;
 

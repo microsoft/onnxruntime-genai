@@ -295,13 +295,13 @@ std::unique_ptr<Config> CreateBlockDrafterConfig(const Config& config) {
       dflash2.block_size <= 1 || dflash2.num_draft_tokens <= 0 || dflash2.selector_top_k <= 0) {
     throw std::runtime_error("model.dflash2 geometry must be positive and describe a block of >1 token.");
   }
-  const int expected_draft_tokens = dflash2.block_size - (dflash2.is_dspark ? 0 : 1);
+  const int expected_draft_tokens = dflash2.block_size - (dflash2.IsDSpark() ? 0 : 1);
   if (dflash2.num_draft_tokens != expected_draft_tokens) {
-    throw std::runtime_error(dflash2.is_dspark
+    throw std::runtime_error(dflash2.IsDSpark()
                                  ? "model.dspark.num_draft_tokens must be block_size."
-                                 : "model.dflash2.num_draft_tokens must be block_size - 1.");
+                                 : (dflash2.IsDSpine() ? "model.dspine.num_draft_tokens must be block_size - 1." : "model.dflash2.num_draft_tokens must be block_size - 1."));
   }
-  if (!dflash2.is_dspark && dflash2.sliding_window < 0) {
+  if (dflash2.IsDflash2() && dflash2.sliding_window < 0) {
     throw std::runtime_error("model.dflash2.sliding_window must be non-negative.");
   }
   // Every non-anchor query row feeds this id straight into the drafter's embedding lookup, so an
@@ -555,10 +555,10 @@ BlockDrafter::CacheDescription BlockDrafter::DescribeCache(const Config& config)
   CacheDescription description;
   description.layout = drafter.sliding_window > 0 ? CacheDescription::Layout::Ring
                                                   : CacheDescription::Layout::TargetSized;
-  if (drafter.is_dspark) {
+  if (drafter.IsDSpark()) {
     description.unsupported_prefix_reason =
         "Prefix caching does not yet support an Engine-hosted DSpark drafter.";
-  } else if (drafter.sliding_window < 0) {
+  } else if (drafter.sliding_window < 0 && !drafter.IsDSpine()) {
     description.unsupported_prefix_reason = "Block-drafter prefix caching requires a non-negative sliding window.";
   } else {
     description.prefix_reuse = description.layout == CacheDescription::Layout::Ring
@@ -1892,7 +1892,7 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
     // CUDA graph captures stay bounded to 3 steady widths: M in {3, 5, 8}).
     if (use_adaptive) {
       const std::array<float, 3> prior =
-          config_.is_dspark ? std::array<float, 3>{1.000f, 1.161f, 1.300f}
+          config_.IsDSpark() ? std::array<float, 3>{1.000f, 1.161f, 1.300f}
                             : std::array<float, 3>{1.000f, 1.300f, 1.600f};
       std::array<float, 3> cost = prior;
       int ref_bi = -1;
@@ -1913,7 +1913,7 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
         }
       }
       const size_t best_k = SelectAdaptiveDraftWidth(
-          std::span<const float>(step_conf.data(), num_spec), config_.is_dspark, cost);
+          std::span<const float>(step_conf.data(), num_spec), config_.IsDSpark(), cost);
       out.resize(best_k);
     }
   }
@@ -1932,7 +1932,7 @@ bool BlockDrafter::IsAdaptiveDraftEnabled(const Config::Model::Dflash2& config, 
     const char* v = std::getenv("ORTGENAI_DFLASH2_ADAPTIVE_DRAFT");
     return v == nullptr || std::atoi(v) != 0;
   }();
-  return config.is_dspark ? adaptive_dspark : (adaptive_dflash2 && config.selector_top_k >= 8);
+  return config.IsDSpark() ? adaptive_dspark : (adaptive_dflash2 && config.selector_top_k >= 8);
 }
 
 void BlockDrafter::RecordVerifyStepLatency(size_t verify_tokens, float step_ms) noexcept {
@@ -1992,6 +1992,24 @@ size_t BlockDrafter::SelectAdaptiveDraftWidth(std::span<const float> step_conf, 
     }
   }
   return best_k;
+}
+
+std::unique_ptr<BlockDrafter> CreateBlockDrafter(
+    std::shared_ptr<BlockDrafterModel> model, size_t paged_block_size, size_t num_blocks,
+    size_t max_requests, bool fixed_single_request) {
+  switch (model->config_->model.dflash2.kind) {
+    case Config::Model::BlockDrafterKind::DSpark:
+      return std::make_unique<DSparkDrafter>(
+          std::move(model), paged_block_size, num_blocks, max_requests, fixed_single_request);
+    case Config::Model::BlockDrafterKind::DSpine:
+      return std::make_unique<DSpineDrafter>(
+          std::move(model), paged_block_size, num_blocks, max_requests, fixed_single_request);
+    case Config::Model::BlockDrafterKind::Dflash2:
+      return std::make_unique<Dflash2Drafter>(
+          std::move(model), paged_block_size, num_blocks, max_requests, fixed_single_request);
+  }
+  return std::make_unique<Dflash2Drafter>(
+      std::move(model), paged_block_size, num_blocks, max_requests, fixed_single_request);
 }
 
 }  // namespace Generators

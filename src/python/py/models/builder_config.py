@@ -932,7 +932,7 @@ def normalize_drafter_quant_config(
         "io_dtype": (
             "fp16"
             if drafter_type == "dflash2" and execution_provider == "webgpu"
-            else "bf16" if drafter_type in ("dflash2", "dspark") else target_io_dtype
+            else "bf16" if drafter_type in ("dflash2", "dspark", "dspine") else target_io_dtype
         ),
         "checkpoint_policy": "preserve",
         "weights": {"type": "none", "block_size": 32},
@@ -945,6 +945,8 @@ def normalize_drafter_quant_config(
     quant_config = QuantConfig.from_dict(merge_objects(defaults, canonical))
     if drafter_type == "dspark" and quant_config.io_dtype != "bf16":
         raise ValueError("dspark body io_dtype must be bf16 because its activations can exceed the fp16 range")
+    if drafter_type == "dspine" and quant_config.io_dtype != "bf16":
+        raise ValueError("DSpine body io_dtype must be bf16 because its code-bridge activations require bf16")
     if drafter_type == "dflash2" and quant_config.io_dtype not in ("fp16", "bf16"):
         raise ValueError("DFlash2 body io_dtype must be fp16 or bf16")
     if drafter_type == "dflash2" and execution_provider == "webgpu" and quant_config.io_dtype != "fp16":
@@ -969,35 +971,36 @@ def normalize_drafter_quant_config(
             or quant_config.format != supported.format
         ):
             raise ValueError("DSpark quantization settings other than bf16 I/O are not supported")
-    if drafter_type == "dflash2":
+    if drafter_type in ("dflash2", "dspine"):
+        label = "DSpine" if drafter_type == "dspine" else "DFlash2"
         if quant_config.checkpoint_policy != "preserve":
-            raise ValueError("DFlash2 checkpoint_policy other than 'preserve' is not supported")
+            raise ValueError(f"{label} checkpoint_policy other than 'preserve' is not supported")
         weights = canonical.get("weights", {})
         for field_name in ("accuracy_level", "op_types", "overrides"):
             if field_name in weights:
-                raise ValueError(f"DFlash2 weights.{field_name} is not supported")
+                raise ValueError(f"{label} weights.{field_name} is not supported")
         if quant_config.weights.type not in ("none", "int2", "int4", "int8"):
-            raise ValueError("DFlash2 weights.type must be none, int2, int4, or int8")
+            raise ValueError(f"{label} weights.type must be none, int2, int4, or int8")
         if quant_config.weights.type != "none" and quant_config.weights.block_size not in (16, 32, 64, 128, 256):
-            raise ValueError("DFlash2 integer weights.block_size must be one of 16, 32, 64, 128, or 256")
+            raise ValueError(f"{label} integer weights.block_size must be one of 16, 32, 64, 128, or 256")
         if quant_config.weights.method != "default" or not quant_config.weights.symmetric:
-            raise ValueError("DFlash2 supports only symmetric DEFAULT integer weight quantization")
+            raise ValueError(f"{label} supports only symmetric DEFAULT integer weight quantization")
         if quant_config.format.use_qdq:
-            raise ValueError("DFlash2 body weights require QOperator format")
+            raise ValueError(f"{label} body weights require QOperator format")
         prepack = quant_config.format.matmulnbits_weights_prepacked
         if prepack and quant_config.weights.type == "none":
-            raise ValueError("DFlash2 offline prepacking requires integer weights")
+            raise ValueError(f"{label} offline prepacking requires integer weights")
         if prepack == 2 and quant_config.weights.type == "int2":
-            raise ValueError("DFlash2 INT2 weights support only the SM80 prepacked layout")
+            raise ValueError(f"{label} INT2 weights support only the SM80 prepacked layout")
         if prepack and quant_config.weights.type == "int2" and quant_config.weights.block_size not in (64, 128):
-            raise ValueError("DFlash2 INT2 offline prepacking requires weights.block_size=64 or 128")
+            raise ValueError(f"{label} INT2 offline prepacking requires weights.block_size=64 or 128")
         supported_blocks = (32, 64, 128) if prepack == 1 else (64, 128)
         if (
             prepack
             and quant_config.weights.type in ("int4", "int8")
             and quant_config.weights.block_size not in supported_blocks
         ):
-            raise ValueError(f"DFlash2 INT4/INT8 offline prepacking requires weights.block_size in {supported_blocks}")
+            raise ValueError(f"{label} INT4/INT8 offline prepacking requires weights.block_size in {supported_blocks}")
     if quant_config.moe.type != "none":
         raise ValueError(f"{drafter_type} does not support MoE expert quantization")
     return quant_config
@@ -1020,16 +1023,21 @@ def flatten_drafter_options(
             "quant_config",
             "attention",
             "dspark",
+            "dspine",
         },
         "drafter_options",
     )
     drafter_type = options.get("drafter_type")
-    if drafter_type not in ("none", "mtp", "dflash2", "dspark"):
-        raise ValueError("drafter_options.drafter_type must be mtp, dflash2, dspark, or none")
+    if drafter_type not in ("none", "mtp", "dflash2", "dspark", "dspine"):
+        raise ValueError("drafter_options.drafter_type must be mtp, dflash2, dspark, dspine, or none")
     if drafter_type == "mtp" and flattened.get("exclude_mtp", False):
         raise ValueError("drafter_options.drafter_type=mtp conflicts with legacy extra_options.exclude_mtp")
 
-    legacy_drafters = {name.removesuffix("_path") for name in ("dflash2_path", "dspark_path") if flattened.get(name)}
+    legacy_drafters = {
+        name.removesuffix("_path")
+        for name in ("dflash2_path", "dspark_path", "dspine_path")
+        if flattened.get(name)
+    }
     if legacy_drafters and legacy_drafters != {drafter_type}:
         raise ValueError(
             f"drafter_options.drafter_type={drafter_type} conflicts with legacy drafter selection "
@@ -1038,9 +1046,10 @@ def flatten_drafter_options(
 
     incompatible = {
         "none": set(options) - {"drafter_type"},
-        "mtp": set(options) & {"path", "num_draft_tokens", "attention", "dspark"},
-        "dflash2": set(options) & {"dspark"},
-        "dspark": set(),
+        "mtp": set(options) & {"path", "num_draft_tokens", "attention", "dspark", "dspine"},
+        "dflash2": set(options) & {"dspark", "dspine"},
+        "dspark": set(options) & {"dspine"},
+        "dspine": set(options) & {"dspark"},
     }[drafter_type]
     if incompatible:
         raise ValueError(f"drafter_options fields {sorted(incompatible)} are not valid for drafter_type={drafter_type}")
@@ -1049,11 +1058,11 @@ def flatten_drafter_options(
         flattened["exclude_mtp"] = True
         return {"drafter_type": "none"}
 
-    if drafter_type in ("dflash2", "dspark") and not options.get("path"):
+    if drafter_type in ("dflash2", "dspark", "dspine") and not options.get("path"):
         raise ValueError(f"drafter_options.path is required for drafter_type={drafter_type}")
     if drafter_type == "mtp" and "path" in options:
         raise ValueError("a separate MTP path is not supported")
-    if drafter_type in ("dflash2", "dspark"):
+    if drafter_type in ("dflash2", "dspark", "dspine"):
         if not flattened.get("use_paged_attention", False):
             raise ValueError(f"drafter_type={drafter_type} requires target paged attention")
         checkpoint_path = os.fspath(options["path"])
@@ -1092,7 +1101,7 @@ def flatten_drafter_options(
     attention = options.get("attention", {})
     check_fields(attention, {"implementation", "paged", "kv_cache"}, "drafter_options.attention")
     if attention:
-        if drafter_type not in ("dflash2", "dspark"):
+        if drafter_type not in ("dflash2", "dspark", "dspine"):
             raise ValueError(f"attention settings are not supported for drafter_type={drafter_type}")
         if attention.get("implementation", "paged") != "paged":
             raise ValueError(f"{drafter_type} requires paged attention")
@@ -1112,7 +1121,7 @@ def flatten_drafter_options(
     policies = {name: shared_weights.get(name, "auto") for name in ("embedding", "lm_head")}
     if any(policy not in ("auto", "required", "off") for policy in policies.values()):
         raise ValueError("shared weight policies must be auto, required, or off")
-    if drafter_type != "dflash2" and any(policy != "auto" for policy in policies.values()):
+    if drafter_type not in ("dflash2", "dspine") and any(policy != "auto" for policy in policies.values()):
         raise ValueError(f"explicit shared weight policies are not yet supported for drafter_type={drafter_type}")
     flattened["_shared_weight_policies"] = policies
 
@@ -1122,6 +1131,26 @@ def flatten_drafter_options(
         raise ValueError("drafter_options.dspark is valid only for drafter_type=dspark")
     if "top_k" in dspark:
         flattened["dspark_top_k"] = require_integer(dspark["top_k"], "drafter_options.dspark.top_k")
+
+    dspine = options.get("dspine", {})
+    check_fields(dspine, {"top_k", "codebook_precision", "codebook_block_size", "quantize_fc"}, "drafter_options.dspine")
+    if dspine and drafter_type != "dspine":
+        raise ValueError("drafter_options.dspine is valid only for drafter_type=dspine")
+    if "top_k" in dspine:
+        flattened["dspine_top_k"] = require_integer(dspine["top_k"], "drafter_options.dspine.top_k")
+    if "codebook_precision" in dspine:
+        cb_prec = str(dspine["codebook_precision"]).lower()
+        if cb_prec not in ("bf16", "int4", "int8"):
+            raise ValueError("drafter_options.dspine.codebook_precision must be bf16, int4, or int8")
+        flattened["dspine_codebook_precision"] = cb_prec
+    if "codebook_block_size" in dspine:
+        flattened["dspine_codebook_block_size"] = require_integer(
+            dspine["codebook_block_size"], "drafter_options.dspine.codebook_block_size"
+        )
+    if "quantize_fc" in dspine:
+        if not isinstance(dspine["quantize_fc"], bool):
+            raise ValueError("drafter_options.dspine.quantize_fc must be a boolean")
+        flattened["dspine_quantize_fc"] = dspine["quantize_fc"]
 
     effective = copy.deepcopy(options)
     effective["quant_config"] = quant_config_schema_dict(quant_config)
@@ -1301,15 +1330,17 @@ def validate_runtime_quantization_policy(
             enabled_components.append(component_name)
     if enabled_components and execution_provider != "cuda":
         raise ValueError("runtime_config ep.cuda.fpa_intb_gemm=1 is supported only on CUDA")
-    if "dflash2" not in enabled_components:
-        return
-    if not drafter_options or drafter_options.get("drafter_type") != "dflash2":
-        return
-    quant_config = flattened.get("_drafter_quant_config")
-    if quant_config is None or quant_config.weights.type == "none":
-        raise ValueError("DFlash2 ep.cuda.fpa_intb_gemm=1 requires integer weights")
-    if quant_config.weights.type == "int2" and quant_config.weights.block_size not in (64, 128):
-        raise ValueError("DFlash2 INT2 fpA_intB requires weights.block_size=64 or 128")
+    for component_name in ("dflash2", "dspine"):
+        if component_name not in enabled_components:
+            continue
+        if not drafter_options or drafter_options.get("drafter_type") != component_name:
+            continue
+        label = "DSpine" if component_name == "dspine" else "DFlash2"
+        quant_config = flattened.get("_drafter_quant_config")
+        if quant_config is None or quant_config.weights.type == "none":
+            raise ValueError(f"{label} ep.cuda.fpa_intb_gemm=1 requires integer weights")
+        if quant_config.weights.type == "int2" and quant_config.weights.block_size not in (64, 128):
+            raise ValueError(f"{label} INT2 fpA_intB requires weights.block_size=64 or 128")
 
 
 def validate_runtime_config(runtime_config: dict[str, Any], generated_config: dict[str, Any]):
@@ -1486,11 +1517,13 @@ def validate_runtime_config(runtime_config: dict[str, Any], generated_config: di
         mtp = exported_model.get("mtp", {})
         dflash2 = exported_model.get("dflash2", {})
         dspark = exported_model.get("dspark", {})
+        dspine = exported_model.get("dspine", {})
         windowed_layers = decoder.get("sliding_window", {}).get("layers", [])
         if (
             dspark.get("filename")
             or (mtp.get("filename") and mtp.get("enabled", True))
             or (dflash2.get("filename") and (dflash2.get("sliding_window") or 0) <= 0)
+            or (dspine.get("filename") and (dspine.get("sliding_window") or 0) < 0)
             or (windowed_layers and decoder.get("inputs", {}).get("block_table_windowed"))
         ):
             raise ValueError(
@@ -1538,11 +1571,16 @@ def validate_runtime_config(runtime_config: dict[str, Any], generated_config: di
             raise ValueError(f"runtime_config references absent model component '{component_name}'")
         if not isinstance(component_options, dict):
             raise ValueError(f"runtime_config.model.{component_name} must be an object")
+        allowed_component_fields = {"session_options", "run_options"}
+        if component_name == "embedding":
+            allowed_component_fields = {"session_options", "run_options", "prefault"}
         check_fields(
             component_options,
-            {"session_options", "run_options"},
+            allowed_component_fields,
             f"runtime_config.model.{component_name}",
         )
+        if "prefault" in component_options and not isinstance(component_options["prefault"], bool):
+            raise ValueError("runtime_config.model.embedding.prefault must be a boolean")
         generated_component = generated_components[component_name]
         if not isinstance(generated_component, dict) or (
             "session_options" not in generated_component and component_name != "mtp"
@@ -1575,7 +1613,7 @@ def validate_runtime_config(runtime_config: dict[str, Any], generated_config: di
         ):
             raise ValueError(f"runtime_config.model.{component_name}.run_options must be an object of strings")
         if (
-            component_name in ("dflash2", "dspark")
+            component_name in ("dflash2", "dspark", "dspine")
             and run_options.get("disable_synchronize_execution_providers") == "1"
         ):
             raise ValueError(
@@ -1596,7 +1634,7 @@ def validate_runtime_config(runtime_config: dict[str, Any], generated_config: di
                 )
             generated_names = {name.casefold() for entry in generated_providers for name in entry}
             runtime_names = {name.casefold() for entry in runtime_providers for name in entry}
-            if component_name in ("mtp", "dflash2", "dspark") and not generated_names:
+            if component_name in ("mtp", "dflash2", "dspark", "dspine") and not generated_names:
                 decoder_providers = (
                     generated_components.get("decoder", {}).get("session_options", {}).get("provider_options", [])
                 )
@@ -1793,7 +1831,7 @@ def apply_runtime_config(generated_config: dict[str, Any], runtime_config: dict[
         generated_providers = (
             generated_components[component_name].get("session_options", {}).get("provider_options", [])
         )
-        if component_name in ("mtp", "dflash2", "dspark") and not generated_providers:
+        if component_name in ("mtp", "dflash2", "dspark", "dspine") and not generated_providers:
             generated_providers = (
                 generated_components.get("decoder", {}).get("session_options", {}).get("provider_options", [])
             )

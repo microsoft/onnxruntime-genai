@@ -40,6 +40,7 @@ struct CpuEmbedding {
   CpuEmbedding(Model& model, OrtEnv& env);
   void InitializeGpuPlacement(Model& model, OrtEnv& env);
   void ValidateConsumer(const SessionInfo& info, const std::string& name) const;
+  void LookupCpu(std::span<const int64_t> ids, std::span<uint8_t> host_output) const;
   void Run(std::span<const int64_t> ids, Tensor& output, Workspace& workspace) const;
   void RunBlockWithCachedMask(int64_t anchor_id, int64_t mask_id, size_t block_size,
                               Tensor& output, Workspace& workspace) const;

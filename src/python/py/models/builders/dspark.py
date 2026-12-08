@@ -48,6 +48,74 @@ class DSparkBuilder(BlockDrafterBuilder):
     """Emits ``dspark.onnx`` from a DSpark draft checkpoint plus the target's embedding and
     LM head."""
 
+    config_section_name = "dspark"
+    display_name = "DSpark"
+    path_option_name = "dspark_path"
+    default_filename = "dspark.onnx"
+    requires_local_target_snapshot = False
+
+    @classmethod
+    def parse_export_options(cls, composite, io_dtype, extra_options) -> dict:
+        draft_path = extra_options[cls.path_option_name]
+        if not composite.decoder.use_paged_attention:
+            raise ValueError("dspark_path requires use_paged_attention=true.")
+        if composite.decoder.ep == "webgpu":
+            raise ValueError(
+                "dspark_path is not supported on WebGPU: the DSpark drafter requires "
+                "BF16 activations and KV caches, but WebGPU PagedAttention supports only FP16."
+            )
+
+        num_draft_tokens = None
+        if "dspark_num_draft_tokens" in extra_options:
+            try:
+                num_draft_tokens = int(extra_options["dspark_num_draft_tokens"])
+            except (TypeError, ValueError) as error:
+                raise ValueError("dspark_num_draft_tokens must be between 2 and the checkpoint block size.") from error
+
+        try:
+            top_k = int(extra_options.get("dspark_top_k", 16))
+        except (TypeError, ValueError) as error:
+            raise ValueError("dspark_top_k must be a positive integer.") from error
+        if top_k < 1:
+            raise ValueError("dspark_top_k must be a positive integer.")
+
+        with open(os.path.join(draft_path, "config.json"), encoding="utf-8") as handle:
+            draft_config = json.load(handle)
+        checkpoint_block_size = int(draft_config["block_size"])
+        if num_draft_tokens is not None and not 2 <= num_draft_tokens <= checkpoint_block_size:
+            raise ValueError(
+                "dspark_num_draft_tokens must be between 2 and the drafter checkpoint block size "
+                f"({checkpoint_block_size})."
+            )
+        vocab_size = int(draft_config["vocab_size"])
+        if top_k > vocab_size:
+            raise ValueError(f"dspark_top_k must not exceed the drafter vocabulary size ({vocab_size}).")
+
+        composite.require_specforge_aux_taps(draft_config["dflash_config"]["target_layer_ids"], cls.display_name)
+        return {
+            "io_dtype": io_dtype,
+            "num_draft_tokens": num_draft_tokens,
+            "top_k": top_k,
+        }
+
+    @classmethod
+    def build_constructor_kwargs(cls, composite, attrs: dict) -> dict:
+        decoder = composite.decoder
+        return {
+            "num_draft_tokens": attrs["num_draft_tokens"],
+            "top_k": attrs["top_k"],
+            "ep": decoder.ep,
+            "embed_quant": composite.block_drafter_embed_quant(),
+            "target_model": decoder.model,
+            "exclude_embeds": decoder.exclude_embeds,
+            "lm_head_quant": composite.block_drafter_lm_head_quant(),
+        }
+
+    @classmethod
+    def disables_prefix_caching_by_default(cls, section: dict) -> bool:
+        del section
+        return True
+
     def __init__(
         self,
         draft_dir,

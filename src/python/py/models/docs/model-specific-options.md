@@ -94,7 +94,7 @@ For a BF16 x INT2 DFlash 2 body using CUDA runtime prepacking, use builder confi
 
 ## Build a DSpark Block Drafter
 
-Set `dspark_path` to a DSpark checkpoint to export an auxiliary `dspark.onnx` block drafter beside a Qwen3.5 or Qwen3.8 target model. The target must use paged attention. SpecForge identifies the target layers whose outputs are tapped, while `aux_hidden_state_layers` identifies residual streams entering layers, so each configured auxiliary layer must be one greater than the corresponding `target_layer_ids` entry in the DSpark checkpoint. DSpark has no precision option of its own: its body is always BF16, and its embedding and LM head follow whatever format the target saved them in, adopted under the target's initializer names on the terms described for [DFlash 2](#build-a-dflash-2-block-drafter). `dspark_path` and `dflash2_path` are mutually exclusive, and selecting DSpark replaces rather than accompanies the target's MTP head.
+Set `dspark_path` to a DSpark checkpoint to export an auxiliary `dspark.onnx` block drafter beside a Qwen3.5 or Qwen3.8 target model. The target must use paged attention. SpecForge identifies the target layers whose outputs are tapped, while `aux_hidden_state_layers` identifies residual streams entering layers, so each configured auxiliary layer must be one greater than the corresponding `target_layer_ids` entry in the DSpark checkpoint. DSpark has no precision option of its own: its body is always BF16, and its embedding and LM head follow whatever format the target saved them in, adopted under the target's initializer names on the terms described for [DFlash 2](#build-a-dflash-2-block-drafter). `dspark_path`, `dflash2_path`, and `dspine_path` are mutually exclusive, and selecting DSpark replaces rather than accompanies the target's MTP head.
 
 `dspark_num_draft_tokens` optionally overrides how many tokens the drafter proposes per step. It must be at least `2` and no greater than the checkpoint's trained `block_size`; the default is that checkpoint block size. `dspark_top_k` controls how many candidates the lattice keeps per block slot; it defaults to `16` and must be a positive integer no greater than the drafter vocabulary size. The score tensor and its host copy grow as `dspark_top_k` squared, so keep this value near the default unless a larger lattice has been benchmarked for the intended workload.
 
@@ -106,6 +106,29 @@ python -m onnxruntime_genai.models.builder -i path_to_target_model -o path_to_ou
 
 # From source:
 python builder.py -i path_to_target_model -o path_to_output_folder -p fp16 -e cuda -c cache_dir_for_hf_files --extra_options use_paged_attention=true aux_hidden_state_layers=1,11,21 dspark_path=path_to_dspark_checkpoint dspark_num_draft_tokens=4 dspark_top_k=16
+```
+
+## Build a DSpine Block Drafter
+
+Set `dspine_path` to a DSpine (`DSpineDraftModel`) checkpoint to export an auxiliary `dspine.onnx` block drafter beside a Qwen3.5 or Qwen3.8 target model. The target must use paged attention on CUDA. As with [DFlash 2](#build-a-dflash-2-block-drafter), each entry in `aux_hidden_state_layers` must equal `target_layer_id + 1` for the checkpoint's `dflash_config.target_layer_ids`, and the drafter adopts compatible embedding and LM-head initializers from the target model. `dspine_path`, `dflash2_path`, and `dspark_path` are mutually exclusive and supersede the target's MTP head.
+
+DSpine predicts `block_size - 1` draft positions per forward pass using causal sliding-window paged attention, a per-layer selected-prefix code bridge, and an exact serial last-write refinement pass over the top-`K` candidates per position (`draft_candidate_ids` and `draft_scores` lattice outputs). `dspine_num_draft_tokens` optionally trims the exported proposal block (`1` through `block_size - 1`, defaulting to `block_size - 1`); set `state_update_capacity` on a hybrid Qwen3.5/3.8 target to at least `max_draft_tokens` (up to `16`, e.g., `7` for `d=7` or `15` for `d=15`).
+
+`dspine_precision` (or `drafter_options.quant_config` in builder configuration version 2) controls weight-only quantization of the DSpine transformer attention and MLP layers (`bf16` default, `int4`, `int8`, or `int2` via structured `quant_config`), while keeping the small code-bridge projections dense in BF16. Additional DSpine-specific options (also available under `drafter_options.dspine` in builder configuration version 2):
+
+- `dspine_codebook_precision` (`codebook_precision`): `bf16` (default), `int8`, or `int4` blockwise quantization of `selected_prefix_bridge.codebook` (`GatherBlockQuantized`), reducing the codebook footprint from ~40 MB (BF16) to ~19 MB (INT8) or ~11 MB (INT4).
+- `dspine_codebook_block_size` (`codebook_block_size`): power-of-two block size `>= 16` for codebook quantization (default `32`).
+- `dspine_quantize_fc` (`quantize_fc`): boolean controlling whether the auxiliary feature projection `fc` is quantized along with the transformer body (default `true`).
+- `dspine_top_k` (`top_k`): optional power-of-two override in `[2, 64]` for the candidate lattice width `head_topk` declared by the checkpoint.
+
+```bash
+# From wheel:
+python -m onnxruntime_genai.models.builder -i path_to_target_model -o path_to_output_folder -p int4 -e cuda --extra_options use_paged_attention=true state_update_capacity=15 aux_hidden_state_layers=6,20,34,48,62 dspine_path=path_to_dspine_checkpoint dspine_precision=int4 dspine_codebook_precision=int8 max_draft_tokens=7
+
+# From source (builder_config_version=2):
+python builder.py -i path_to_target_model -o path_to_output_folder -p int4 -e cuda --builder_config_version 2 \
+  --drafter_options '{"drafter_type":"dspine","path":"path_to_dspine_checkpoint","num_draft_tokens":15,"quant_config":{"io_dtype":"bf16","weights":{"type":"int4","block_size":32,"method":"default","symmetric":true},"format":{"use_qdq":false,"matmulnbits_weights_prepacked":1}},"dspine":{"codebook_precision":"int8","codebook_block_size":32,"quantize_fc":true}}' \
+  --speculative_options '{"aux_hidden_state_layers":[6,20,34,48,62],"state_update_capacity":15}'
 ```
 
 ## Export a ModelOpt or compressed-tensors NVFP4/FP8 Checkpoint
@@ -184,7 +207,7 @@ python builder.py -i path_to_local_folder_on_disk -o path_to_output_folder -p pr
 
 Qwen3.5 MoE checkpoints (`Qwen3_5MoeForConditionalGeneration`) that declare MTP layers must ship `mtp.*` weights in their safetensors. For those models, the builder rejects `exclude_lm_head=true` and `prune_lm_head=true` because the exported MTP workflow requires the main LM head. The MTP weights are read directly from the source safetensors because Hugging Face `transformers` discards them on load. Hugging Face repository IDs are resolved to their downloaded snapshot before the safetensors are scanned.
 
-Set `exclude_mtp=true` to skip the head entirely, which is how such a checkpoint is built with `prune_lm_head=true` for a deployment that does not speculate. A block drafter (`dflash2_path` / `dspark_path`) already supersedes the head and needs no extra option.
+Set `exclude_mtp=true` to skip the head entirely, which is how such a checkpoint is built with `prune_lm_head=true` for a deployment that does not speculate. A block drafter (`dflash2_path` / `dspark_path` / `dspine_path`) already supersedes the head and needs no extra option.
 
 ```bash
 # From wheel:
@@ -208,7 +231,7 @@ A multi-token verify forward can additionally carry a window of recurrent/conv s
 
 ## Compact State Updates (Qwen3.5/3.8)
 
-Paged Qwen3.5/3.8 exports can capture compact convolution and GatedDeltaNet transitions for speculative tokens instead of returning full recurrent-state checkpoints. Set `state_update_capacity=N` to reserve updates for up to `N` tokens. The capacity defaults to `0` (disabled) and requires `use_paged_attention=true`. It must be an integer from `0` through `8`, matching the kernel and runtime-parser bound, because the kernel packs every captured transition for a layer into a single fixed-width capsule output. Paged Qwen3.5/3.8 exports use GatedDeltaNet and support CUDA and WebGPU with `fp16` model I/O; CUDA also supports `bf16`. The Engine supports compact state updates on CPU, CUDA, and WebGPU. WebGPU currently stages compact partial-acceptance replay through CPU for correctness, so it is not yet performance optimized. When enabled, `genai_config.json` records the capacity, the `state_update_capture_count` and `state_update_active` input bindings, and the per-layer convolution-value and recurrent-capsule output templates. All compact state-update inputs and outputs are omitted when `state_update_capacity=0`.
+Paged Qwen3.5/3.8 exports can capture compact convolution and GatedDeltaNet transitions for speculative tokens instead of returning full recurrent-state checkpoints. Set `state_update_capacity=N` to reserve updates for up to `N` tokens. The capacity defaults to `0` (disabled) and requires `use_paged_attention=true`. It must be an integer from `0` through `16`, matching the kernel and runtime-parser bound, because the kernel packs every captured transition for a layer into a single fixed-width capsule output. Paged Qwen3.5/3.8 exports use GatedDeltaNet and support CUDA and WebGPU with `fp16` model I/O; CUDA also supports `bf16`. The Engine supports compact state updates on CPU, CUDA, and WebGPU. WebGPU currently stages compact partial-acceptance replay through CPU for correctness, so it is not yet performance optimized. When enabled, `genai_config.json` records the capacity, the `state_update_capture_count` and `state_update_active` input bindings, and the per-layer convolution-value and recurrent-capsule output templates. All compact state-update inputs and outputs are omitted when `state_update_capacity=0`.
 
 ```bash
 # From wheel:

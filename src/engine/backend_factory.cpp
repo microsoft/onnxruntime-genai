@@ -117,18 +117,18 @@ EngineDependencies CreateDecoderDependencies(std::shared_ptr<Model> model) {
     model->config_->engine.hidden_states_output_required = true;
   }
 
-  std::unique_ptr<Dflash2Drafter> dflash2_drafter;
-  std::shared_ptr<Dflash2Model> dflash2_model;
-  size_t dflash2_bytes_per_block = 0;
-  size_t dflash2_reserved_memory_bytes = 0;
-  size_t dflash2_max_batch_size = 0;
-  size_t dflash2_pool_blocks = 0;
-  size_t dflash2_prefix_checkpoint_bytes = 0;
-  bool dflash2_prefix_checkpoints_enabled = false;
-  const auto dflash2_cache = Dflash2Drafter::DescribeCache(*model->config_);
-  using DraftCacheLayout = Dflash2Drafter::CacheDescription::Layout;
-  using DraftPrefixReuse = Dflash2Drafter::CacheDescription::PrefixReuse;
-  if (dflash2_cache.layout != DraftCacheLayout::None) {
+  std::unique_ptr<BlockDrafter> block_drafter;
+  std::shared_ptr<BlockDrafterModel> drafter_model;
+  size_t drafter_bytes_per_block = 0;
+  size_t drafter_reserved_memory_bytes = 0;
+  size_t drafter_max_batch_size = 0;
+  size_t drafter_pool_blocks = 0;
+  size_t drafter_prefix_checkpoint_bytes = 0;
+  bool drafter_prefix_checkpoints_enabled = false;
+  const auto drafter_cache = BlockDrafter::DescribeCache(*model->config_);
+  using DraftCacheLayout = BlockDrafter::CacheDescription::Layout;
+  using DraftPrefixReuse = BlockDrafter::CacheDescription::PrefixReuse;
+  if (drafter_cache.layout != DraftCacheLayout::None) {
     if (!model->config_->engine.dynamic_batching) {
       throw std::runtime_error("An Engine-hosted DFlash 2 drafter requires dynamic batching.");
     }
@@ -149,18 +149,19 @@ EngineDependencies CreateDecoderDependencies(std::shared_ptr<Model> model) {
 
     const auto& batching = *model->config_->engine.dynamic_batching;
     const size_t paged_block_size = static_cast<size_t>(batching.block_size);
-    dflash2_max_batch_size = static_cast<size_t>(batching.max_batch_size);
+    drafter_max_batch_size = static_cast<size_t>(batching.max_batch_size);
     auto decoder_model = std::dynamic_pointer_cast<DecoderOnly_Model>(model);
-    auto dflash2_config = CreateDflash2Config(*model->config_);
-    // A windowed DFlash 2 drafter builds well-formed ring metadata, so it skips the PagedAttention
-    // input sanitizer by default: logical row counts are preserved, which lets multi-slot decode
-    // steps pad to one captured graph. ORT_PAGED_ATTENTION_SKIP_SANITIZER=0 or an explicit session
-    // entry overrides this; full-attention and DSpark drafters keep ONNX Runtime's default.
-    if (Ort::runtime_api_version >= 32 && dflash2_cache.layout == DraftCacheLayout::Ring &&
-        !dflash2.is_dspark) {
+    auto drafter_config = CreateBlockDrafterConfig(*model->config_);
+    // A windowed DFlash 2 / DSpine drafter builds well-formed ring metadata, so it skips the
+    // PagedAttention input sanitizer by default: logical row counts are preserved, which lets
+    // multi-slot decode steps pad to one captured graph. ORT_PAGED_ATTENTION_SKIP_SANITIZER=0
+    // or an explicit session entry overrides this; full-attention and DSpark drafters keep
+    // ONNX Runtime's default.
+    if (Ort::runtime_api_version >= 32 && drafter_cache.layout == DraftCacheLayout::Ring &&
+        !dflash2.IsDSpark()) {
       bool skip_sanitizer = true;
       GetEnv("ORT_PAGED_ATTENTION_SKIP_SANITIZER", skip_sanitizer);
-      auto& entries = dflash2_config->model.decoder.session_options.config_entries;
+      auto& entries = drafter_config->model.decoder.session_options.config_entries;
       constexpr std::string_view kLengthPolicy = "session.paged_attention.skip_input_sanitizer";
       if (skip_sanitizer &&
           std::none_of(entries.begin(), entries.end(),
@@ -168,53 +169,53 @@ EngineDependencies CreateDecoderDependencies(std::shared_ptr<Model> model) {
         entries.emplace_back(std::string{kLengthPolicy}, "1");
       }
     }
-    dflash2_model = std::make_shared<Dflash2Model>(
-        std::move(dflash2_config), GetOrtEnv(),
+    drafter_model = std::make_shared<BlockDrafterModel>(
+        std::move(drafter_config), GetOrtEnv(),
         decoder_model ? decoder_model->cpu_embedding_ : nullptr);
-    const auto dflash2_cache_type = ValidateDflash2ModelCompatibility(
-        *model->config_, model->session_info_, dflash2_model->session_info_, paged_block_size);
+    const auto drafter_cache_type = ValidateBlockDrafterModelCompatibility(
+        *model->config_, model->session_info_, drafter_model->session_info_, paged_block_size);
     model->config_->engine.aux_hidden_states_output_required = true;
-    dflash2_pool_blocks = Dflash2Drafter::PoolBlocks(
-        *model->config_, paged_block_size, dflash2_max_batch_size);
-    if (dflash2_cache.layout == DraftCacheLayout::Ring) {
+    drafter_pool_blocks = BlockDrafter::PoolBlocks(
+        *model->config_, paged_block_size, drafter_max_batch_size);
+    if (drafter_cache.layout == DraftCacheLayout::Ring) {
       if (batching.num_blocks.has_value()) {
         // Explicit num_blocks bypasses the free-memory probe. CacheManager validates and deducts
         // this fixed pool before either cache pool is allocated.
-        dflash2_reserved_memory_bytes = Dflash2Drafter::PoolBytes(
-            *model->config_, paged_block_size, dflash2_pool_blocks, dflash2_cache_type);
+        drafter_reserved_memory_bytes = BlockDrafter::PoolBytes(
+            *model->config_, paged_block_size, drafter_pool_blocks, drafter_cache_type);
       } else {
         // Automatic sizing measures free memory after allocating the fixed drafter pool.
-        dflash2_drafter = std::make_unique<Dflash2Drafter>(
-            dflash2_model, paged_block_size, dflash2_pool_blocks, dflash2_max_batch_size);
+        block_drafter = CreateBlockDrafter(
+            drafter_model, paged_block_size, drafter_pool_blocks, drafter_max_batch_size);
       }
     } else {
       // A full-attention drafter mirrors the target pool, so it is billed per target block instead
       // and built below once the target pool's block count is known.
-      dflash2_bytes_per_block =
-          Dflash2Drafter::BytesPerBlock(*model->config_, paged_block_size, dflash2_cache_type);
-      dflash2_reserved_memory_bytes = Dflash2Drafter::FullAttentionReservedBytes(
+      drafter_bytes_per_block =
+          BlockDrafter::BytesPerBlock(*model->config_, paged_block_size, drafter_cache_type);
+      drafter_reserved_memory_bytes = BlockDrafter::FullAttentionReservedBytes(
           paged_block_size, static_cast<size_t>(dflash2.block_size),
-          dflash2_max_batch_size, dflash2_bytes_per_block);
+          drafter_max_batch_size, drafter_bytes_per_block);
     }
-    if (dflash2_model->cpu_embedding_) {
-      const size_t embedding_bytes = Dflash2Drafter::EmbeddingReservedBytes(
-          dflash2_max_batch_size, static_cast<size_t>(dflash2.block_size),
-          static_cast<size_t>(dflash2_model->cpu_embedding_->hidden_size_),
-          dflash2_model->cpu_embedding_->type_);
-      if (embedding_bytes > std::numeric_limits<size_t>::max() - dflash2_reserved_memory_bytes) {
+    if (drafter_model->cpu_embedding_) {
+      const size_t embedding_bytes = BlockDrafter::EmbeddingReservedBytes(
+          drafter_max_batch_size, static_cast<size_t>(dflash2.block_size),
+          static_cast<size_t>(drafter_model->cpu_embedding_->hidden_size_),
+          drafter_model->cpu_embedding_->type_);
+      if (embedding_bytes > std::numeric_limits<size_t>::max() - drafter_reserved_memory_bytes) {
         throw std::runtime_error("DFlash 2 reserved memory bytes overflow size_t.");
       }
-      dflash2_reserved_memory_bytes += embedding_bytes;
+      drafter_reserved_memory_bytes += embedding_bytes;
     }
-    if (dflash2_cache.prefix_reuse == DraftPrefixReuse::Snapshot && mtp_bytes_per_block == 0 &&
+    if (drafter_cache.prefix_reuse == DraftPrefixReuse::Snapshot && mtp_bytes_per_block == 0 &&
         ModelStateManifest{model->config_->model.decoder}.HasFixedStateGroups() &&
         ResolvePrefixCachingEnabled(model, /*auxiliary_bytes_per_block=*/0)) {
-      dflash2_prefix_checkpoint_bytes = Dflash2Drafter::PrefixCheckpointBytes(
-          *model->config_, paged_block_size, dflash2_cache_type);
+      drafter_prefix_checkpoint_bytes = BlockDrafter::PrefixCheckpointBytes(
+          *model->config_, paged_block_size, drafter_cache_type);
     }
   }
 
-  if (dflash2_bytes_per_block > std::numeric_limits<size_t>::max() - mtp_bytes_per_block) {
+  if (drafter_bytes_per_block > std::numeric_limits<size_t>::max() - mtp_bytes_per_block) {
     throw std::runtime_error("Engine auxiliary cache bytes per block overflow size_t.");
   }
   // SimpleDecoder allocates its persistent capture buffers only after the cache has chosen its
@@ -276,14 +277,14 @@ EngineDependencies CreateDecoderDependencies(std::shared_ptr<Model> model) {
     graph_buffer_reserved_bytes += media_bytes;
   }
   if (graph_buffer_reserved_bytes >
-      std::numeric_limits<size_t>::max() - dflash2_reserved_memory_bytes) {
+      std::numeric_limits<size_t>::max() - drafter_reserved_memory_bytes) {
     throw std::runtime_error("Engine reserved memory bytes overflow size_t.");
   }
   std::shared_ptr<CacheManager> cache_manager =
-      CacheManager::Create(model, mtp_bytes_per_block + dflash2_bytes_per_block,
-                           dflash2_reserved_memory_bytes + graph_buffer_reserved_bytes,
-                           dflash2_prefix_checkpoint_bytes,
-                           &dflash2_prefix_checkpoints_enabled);
+      CacheManager::Create(model, mtp_bytes_per_block + drafter_bytes_per_block,
+                           drafter_reserved_memory_bytes + graph_buffer_reserved_bytes,
+                           drafter_prefix_checkpoint_bytes,
+                           &drafter_prefix_checkpoints_enabled);
   std::shared_ptr<PrefixSnapshotCache> snapshot_cache;
   const auto& batching = model->config_->engine.dynamic_batching;
   const bool webgpu = model->p_device_kvcache_->GetType() == DeviceType::WEBGPU;
@@ -306,30 +307,30 @@ EngineDependencies CreateDecoderDependencies(std::shared_ptr<Model> model) {
                         : std::filesystem::path{fs::path{limits.directory}.c_str()},
         device_resident);
   }
-  if (dflash2_model && !dflash2_drafter) {
+  if (drafter_model && !block_drafter) {
     const size_t paged_block_size =
         static_cast<size_t>(model->config_->engine.dynamic_batching->block_size);
-    if (dflash2_cache.layout == DraftCacheLayout::Ring) {
-      dflash2_drafter = std::make_unique<Dflash2Drafter>(
-          dflash2_model, paged_block_size, dflash2_pool_blocks, dflash2_max_batch_size);
+    if (drafter_cache.layout == DraftCacheLayout::Ring) {
+      block_drafter = CreateBlockDrafter(
+          drafter_model, paged_block_size, drafter_pool_blocks, drafter_max_batch_size);
     } else {
       const auto& dflash2 = model->config_->model.dflash2;
-      dflash2_drafter = std::make_unique<Dflash2Drafter>(
-          dflash2_model, paged_block_size,
-          Dflash2Drafter::FullAttentionPoolBlocks(
+      block_drafter = CreateBlockDrafter(
+          drafter_model, paged_block_size,
+          BlockDrafter::FullAttentionPoolBlocks(
               cache_manager->Snapshot().total_blocks, paged_block_size,
-              static_cast<size_t>(dflash2.block_size), dflash2_max_batch_size),
-          dflash2_max_batch_size);
+              static_cast<size_t>(dflash2.block_size), drafter_max_batch_size),
+          drafter_max_batch_size);
     }
   }
   if (dflash2_drafter) {
     dflash2_drafter->SetElasticSessionKey(model.get());
   }
   cache_manager->InitializeSnapshotCache(snapshot_cache);
-  if (dflash2_drafter && dflash2_cache.prefix_reuse == DraftPrefixReuse::TargetBlocks &&
+  if (block_drafter && drafter_cache.prefix_reuse == DraftPrefixReuse::TargetBlocks &&
       cache_manager->PrefixCachingEnabled()) {
-    dflash2_drafter->UseTargetBlockTables(cache_manager->Snapshot().total_blocks, model.get());
-    dflash2_prefix_checkpoints_enabled = true;
+    block_drafter->UseTargetBlockTables(cache_manager->Snapshot().total_blocks, model.get());
+    drafter_prefix_checkpoints_enabled = true;
   }
   auto scheduler = Scheduler::Create(model, cache_manager);
   auto model_executor = ModelExecutor::Create(model, cache_manager);
@@ -349,7 +350,7 @@ EngineDependencies CreateDecoderDependencies(std::shared_ptr<Model> model) {
   return EngineDependencies{
       std::move(cache_manager), std::move(scheduler), std::move(model_executor),
       std::move(mtp_model), std::move(mtp_cache_manager), std::move(mtp_model_executor),
-      std::move(dflash2_drafter), dflash2_prefix_checkpoints_enabled,
+      std::move(block_drafter), drafter_prefix_checkpoints_enabled,
       nullptr, std::move(snapshot_cache)};
 }
 
@@ -470,7 +471,7 @@ EngineBackendBundle CreateEngineBackend(std::shared_ptr<Model> model) {
       throw std::runtime_error("device_memory_budget_bytes requires a CUDA paged decoder Engine.");
     }
     if (model->config_->model.mtp.IsEnabled() ||
-        (!model->config_->model.dflash2.filename.empty() && model->config_->model.dflash2.is_dspark)) {
+        (model->config_->model.dflash2.IsEnabled() && model->config_->model.dflash2.IsDSpark())) {
       throw std::runtime_error("device_memory_budget_bytes does not yet support MTP or DSpark auxiliary models.");
     }
     if (!model->device_memory_budget_initial_free_bytes_) {

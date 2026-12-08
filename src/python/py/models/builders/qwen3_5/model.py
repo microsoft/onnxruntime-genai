@@ -9,6 +9,12 @@ import onnx_ir as ir
 from builder_config import serialize_genai_config
 from loaders.vision import load_qwen35_visual
 
+from ..block_drafter import (
+    BLOCK_DRAFTER_EXTRA_OPTIONS,
+    BLOCK_DRAFTER_PATH_OPTIONS,
+    resolve_block_drafter_builder_class,
+    resolve_block_drafter_spec_class,
+)
 from ..mtp import MTPModel
 from ..qwen3_8.vision import Qwen4ExpVisionModel, save_image_processor
 from .mtp import Qwen35DenseMTPModel, Qwen35MTPModel
@@ -16,11 +22,11 @@ from .text import Qwen35MoETextModel, Qwen35TextModel
 
 
 class Qwen35MoEModel(MTPModel):
-    """Composite Qwen3.5 MoE builder for the decoder and optional MTP graph."""
+    """Composite Qwen3.5 MoE builder for the decoder and optional MTP or block-drafter graph."""
 
     # Extra options naming a block drafter. The Engine drives one drafter per model, so any of
     # these supersedes the MTP head rather than shipping beside it.
-    block_drafter_options = ("dflash2_path", "dspark_path")
+    block_drafter_options = BLOCK_DRAFTER_PATH_OPTIONS
 
     def requested_block_drafter(self, extra_options):
         requested = [name for name in self.block_drafter_options if extra_options.get(name)]
@@ -36,21 +42,27 @@ class Qwen35MoEModel(MTPModel):
 
     def __init__(self, config, io_dtype, onnx_dtype, ep, cache_dir, extra_options):
         super().__init__()
+        self.split_cpu_embedding = bool(extra_options.get("split_cpu_embedding", False))
+        if self.split_cpu_embedding:
+            extra_options = copy.deepcopy(extra_options)
+            extra_options["exclude_embeds"] = True
+            extra_options.setdefault("text_only", True)
         decoder_options = self.make_mtp_init(config, extra_options)
         self.decoder = self.get_decoder_model_class()(
             copy.deepcopy(config), io_dtype, onnx_dtype, ep, cache_dir, decoder_options
         )
+        if self.split_cpu_embedding:
+            self.decoder.embed_attrs["emit_component"] = True
         self.mtp = None
         if self.mtp_attrs["build"]:
             self.make_mtp_model(config, io_dtype, onnx_dtype, ep, cache_dir, decoder_options)
 
-        self.dflash2 = None
-        self.dflash2_shared_initializers = []
-        self.make_dflash2_init(io_dtype, extra_options)
-
-        self.dspark = None
-        self.dspark_shared_initializers = []
-        self.make_dspark_init(io_dtype, extra_options)
+        self.drafter = None
+        self.drafter_kind = None
+        self.drafter_path = None
+        self.drafter_attrs = None
+        self.drafter_shared_initializers = []
+        self.make_drafter_init(io_dtype, extra_options)
 
         self.vocab_size = self.decoder.vocab_size
         self.hf_token = self.decoder.hf_token
@@ -60,7 +72,12 @@ class Qwen35MoEModel(MTPModel):
         self.model_type = self.decoder.model_type
         self.vision = None
         self.vision_config = getattr(config, "vision_config", None)
-        if self.decoder.use_paged_attention and self.decoder.exclude_embeds:
+        self.export_packed_vision = (
+            self.decoder.use_paged_attention
+            and self.decoder.exclude_embeds
+            and not self.split_cpu_embedding
+        )
+        if self.export_packed_vision:
             if self.vision_config is None or self.decoder.extra_options.get("text_only", False):
                 raise ValueError(
                     "The Qwen3.5 packed embedding export requires vision configuration and cannot use text_only."
@@ -124,11 +141,8 @@ class Qwen35MoEModel(MTPModel):
         # residual streams; inheriting the target's tap set would fail its layer-range check.
         mtp_options.pop("aux_hidden_state_layers", None)
         # A block drafter reads the target's aux hidden states, so it is never nested in the head.
-        mtp_options.pop("dflash2_path", None)
-        mtp_options.pop("dflash2_num_draft_tokens", None)
-        mtp_options.pop("dspark_path", None)
-        mtp_options.pop("dspark_num_draft_tokens", None)
-        mtp_options.pop("dspark_top_k", None)
+        for option in BLOCK_DRAFTER_EXTRA_OPTIONS:
+            mtp_options.pop(option, None)
         self.mtp = self.get_mtp_model_class()(
             copy.deepcopy(config),
             self.mtp_attrs["io_dtype"],
@@ -152,7 +166,7 @@ class Qwen35MoEModel(MTPModel):
             mtp_options.pop("kv_cache_scale_file", None)
 
     def make_model(self, input_path):
-        if self.decoder.use_paged_attention and self.decoder.exclude_embeds and self.decoder.adapter_path:
+        if self.export_packed_vision and self.decoder.adapter_path:
             from peft.utils.save_and_load import load_peft_weights  # noqa: PLC0415
 
             adapter = load_peft_weights(
@@ -163,7 +177,7 @@ class Qwen35MoEModel(MTPModel):
                     "Packed Qwen3.5 vision does not support vision-targeted adapters; export a merged checkpoint."
                 )
         self.decoder.make_model(input_path)
-        if self.decoder.use_paged_attention and self.decoder.exclude_embeds:
+        if self.export_packed_vision:
             visual = load_qwen35_visual(
                 self.decoder.resolve_transformers_class("Qwen3_5VisionModel"),
                 self.vision_config,
@@ -176,8 +190,7 @@ class Qwen35MoEModel(MTPModel):
         if self.mtp is not None:
             print("Building MTP (multi-token prediction) head -> mtp.onnx")
             self.mtp.make_model(input_path)
-        self.make_dflash2_model(input_path)
-        self.make_dspark_model(input_path)
+        self.make_drafter_model(input_path)
 
     def save_model(self, output_dir):
         self.decoder.save_model(output_dir)
@@ -188,21 +201,17 @@ class Qwen35MoEModel(MTPModel):
             self.mtp_attrs["shared_initializers"] = self.share_initializers(
                 output_dir, self.decoder.filename, self.mtp.filename
             )
-        self.save_dflash2_model(output_dir)
-        self.save_dspark_model(output_dir)
+        self.save_drafter_model(output_dir)
 
     def make_genai_config(self, config, extra_kwargs, out_dir):
         self.decoder.model_type = self.model_type
         self.decoder.make_genai_config(config, extra_kwargs, out_dir)
-        if self.decoder.use_paged_attention and self.decoder.exclude_embeds:
+        if self.export_packed_vision:
             self.add_vision_to_genai_config(config, out_dir)
         if self.mtp is not None:
             self.add_mtp_to_genai_config(out_dir)
-        if self.dflash2 is not None:
-            self.add_dflash2_to_genai_config(out_dir)
-        if self.dspark is not None:
-            self.add_dspark_to_genai_config(out_dir)
-        if self.dflash2 is not None or self.dspark is not None:
+        if getattr(self, "drafter", None) is not None:
+            self.add_drafter_to_genai_config(out_dir)
             self.make_block_drafter_search_defaults(out_dir)
 
     def make_block_drafter_search_defaults(self, out_dir):
@@ -291,7 +300,7 @@ class Qwen35MoEModel(MTPModel):
 
     def save_processing(self, model_name_or_path, extra_kwargs, out_dir):
         self.decoder.save_processing(model_name_or_path, extra_kwargs, out_dir)
-        if self.decoder.use_paged_attention and self.decoder.exclude_embeds:
+        if self.export_packed_vision:
             save_image_processor(model_name_or_path, extra_kwargs, out_dir, self.hf_token)
 
     def require_specforge_aux_taps(self, target_layer_ids, drafter_name):
@@ -427,69 +436,38 @@ class Qwen35MoEModel(MTPModel):
             return None
         return {"bits": 4, "block_size": int(decoder.quant_attrs["matmul_block_size"])}
 
-    def make_dflash2_init(self, io_dtype, extra_options):
-        """DFlash 2 block drafter, exported as an auxiliary ``dflash2.onnx``.
-
-        ``dflash2_path`` points at the draft checkpoint. The drafter has no embedding and no
-        LM head of its own, so both come from the target source; sharing on disk is conditional. SpecForge taps
-        the output of each ``target_layer_ids`` entry, which is the residual stream entering the
-        following layer.
-        """
-        self.dflash2_path = extra_options.get("dflash2_path")
-        if not self.dflash2_path:
+    def make_drafter_init(self, io_dtype, extra_options):
+        """Initialize the configured block drafter (DFlash 2, DSpark, or DSpine), if any."""
+        option_name = self.requested_block_drafter(extra_options)
+        if not option_name:
             return
-        if not self.decoder.use_paged_attention:
-            raise ValueError("dflash2_path requires use_paged_attention=true.")
+        kind = option_name.removesuffix("_path")
+        existing_kind = getattr(self, "drafter_kind", None)
+        existing_path = getattr(self, "drafter_path", None)
+        if existing_path and existing_kind and existing_kind != kind:
+            raise ValueError(f"{option_name} and {existing_kind}_path are mutually exclusive.")
 
-        self.dflash2_shared_weight_policies = copy.deepcopy(
-            extra_options.get("_shared_weight_policies", {"embedding": "auto", "lm_head": "auto"})
-        )
-        drafter_quant_config = extra_options.get("_drafter_quant_config")
-        drafter_io_dtype = (
-            drafter_quant_config.to_onnx_dtypes()[0]
-            if drafter_quant_config is not None
-            else io_dtype if self.decoder.ep == "webgpu" else ir.DataType.BFLOAT16
-        )
-        if self.decoder.ep == "webgpu" and drafter_io_dtype != ir.DataType.FLOAT16:
-            raise ValueError("WebGPU DFlash2 requires FP16 body activations and KV caches.")
+        spec_cls = resolve_block_drafter_spec_class(kind)
+        attrs = spec_cls.parse_export_options(self, io_dtype, extra_options)
+        self.drafter_kind = kind
+        self.drafter_path = extra_options[option_name]
+        self.drafter_attrs = attrs
 
-        num_draft_tokens = None
-        if "dflash2_num_draft_tokens" in extra_options:
-            try:
-                num_draft_tokens = int(extra_options["dflash2_num_draft_tokens"])
-            except (TypeError, ValueError) as e:
-                raise ValueError("dflash2_num_draft_tokens must be a positive integer.") from e
-            if num_draft_tokens < 1:
-                raise ValueError("dflash2_num_draft_tokens must be a positive integer.")
-
-        self.dflash2_attrs = {
-            "io_dtype": io_dtype,
-            "compute_dtype": drafter_io_dtype,
-            "num_draft_tokens": num_draft_tokens,
-            "precision": self.block_drafter_precision(extra_options, "dflash2_precision"),
-            "quant_config": drafter_quant_config,
-        }
-
-        with open(os.path.join(self.dflash2_path, "config.json"), encoding="utf-8") as handle:
-            draft_config = json.load(handle)
-        dflash_config = draft_config["dflash_config"]
-        checkpoint_draft_limit = int(dflash_config["block_size"]) - 1
-        if num_draft_tokens is not None and num_draft_tokens > checkpoint_draft_limit:
-            raise ValueError(
-                f"dflash2_num_draft_tokens must not exceed the drafter checkpoint limit ({checkpoint_draft_limit})."
-            )
-        target_layer_ids = dflash_config["target_layer_ids"]
-        self.require_specforge_aux_taps(target_layer_ids, "DFlash 2")
-
-    def make_dflash2_model(self, input_path):
-        if not self.dflash2_path:
+    def make_drafter_model(self, input_path):
+        """Build the configured ``BlockDrafterBuilder`` instance into ``self.drafter``."""
+        draft_path = getattr(self, "drafter_path", None)
+        kind = getattr(self, "drafter_kind", None)
+        if not draft_path or not kind:
             return
-        from ..dflash2 import DFlash2Builder  # noqa: PLC0415
-
-        print("Building DFlash 2 draft model -> dflash2.onnx")
+        spec_cls = resolve_block_drafter_spec_class(kind)
+        builder_cls = resolve_block_drafter_builder_class(kind)
+        display_name = spec_cls.display_name
+        default_filename = spec_cls.default_filename
+        requires_local = spec_cls.requires_local_target_snapshot
+        print(f"Building {display_name} draft model -> {default_filename}")
         if input_path and os.path.isdir(input_path):
             target_dir = input_path
-        else:
+        elif requires_local:
             from huggingface_hub import snapshot_download  # noqa: PLC0415
 
             target_dir = snapshot_download(
@@ -497,31 +475,40 @@ class Qwen35MoEModel(MTPModel):
                 cache_dir=self.decoder.cache_dir,
                 token=self.decoder.hf_token,
             )
-        self.dflash2 = DFlash2Builder(
-            self.dflash2_path,
+        else:
+            target_dir = self.decoder.model_name_or_path
+
+        kwargs = spec_cls.build_constructor_kwargs(self, self.drafter_attrs)
+        self.drafter = builder_cls(
+            draft_path,
             target_dir,
-            self.dflash2_attrs["io_dtype"],
+            self.drafter_attrs["io_dtype"],
             self.decoder.attention_attrs["paged_block_size"],
             self.decoder.context_length,
-            num_draft_tokens=self.dflash2_attrs["num_draft_tokens"],
-            quant=self.block_drafter_quant(self.dflash2_attrs["precision"], self.dflash2_attrs["quant_config"]),
-            lm_head_quant=self.block_drafter_lm_head_quant(),
-            embed_quant=self.block_drafter_embed_quant(),
-            ep=self.decoder.ep,
-            compute_dtype=self.dflash2_attrs["compute_dtype"],
-            target_model=(self.decoder.embedding_model if self.decoder.exclude_embeds else self.decoder).model,
-            exclude_embeds=self.decoder.exclude_embeds,
+            **kwargs,
         )
-        self.dflash2.make_model()
+        self.drafter.make_model()
 
-    def save_dflash2_model(self, output_dir):
-        if self.dflash2 is None:
+    def save_drafter_model(self, output_dir):
+        """Save ``self.drafter`` and record shared initializers with the target model."""
+        drafter = getattr(self, "drafter", None)
+        if drafter is None:
             return
-        self.dflash2_shared_initializers = self.save_block_drafter_model(
-            self.dflash2,
+        kind = getattr(self, "drafter_kind", None) or getattr(drafter, "config_section_name", "") or "dflash2"
+        display_name = getattr(drafter, "display_name", None) or {
+            "dflash2": "DFlash 2",
+            "dspark": "DSpark",
+            "dspine": "DSpine",
+        }.get(kind, kind)
+        attrs = getattr(self, "drafter_attrs", None) or {}
+        policies = attrs.get("shared_weight_policies")
+        if policies is None and kind != "dspark":
+            policies = {"embedding": "auto", "lm_head": "auto"}
+        self.drafter_shared_initializers = self.save_block_drafter_model(
+            drafter,
             output_dir,
-            "DFlash 2",
-            getattr(self, "dflash2_shared_weight_policies", {"embedding": "auto", "lm_head": "auto"}),
+            display_name,
+            policies,
         )
 
     def save_block_drafter_model(self, drafter, output_dir, drafter_name, shared_weight_policies=None):
@@ -628,7 +615,11 @@ class Qwen35MoEModel(MTPModel):
             "share it. The two copies may no longer agree."
         )
 
-    def add_dflash2_to_genai_config(self, out_dir):
+    def add_drafter_to_genai_config(self, out_dir):
+        """Write ``model.<drafter_section>`` into ``genai_config.json`` for ``self.drafter``."""
+        drafter = getattr(self, "drafter", None)
+        if drafter is None:
+            return
         config_path = os.path.join(out_dir, "genai_config.json")
         with open(config_path) as config_file:
             genai_config = json.load(config_file)
@@ -636,133 +627,158 @@ class Qwen35MoEModel(MTPModel):
         decoder = genai_config["model"]["decoder"]
         decoder.setdefault("outputs", {}).setdefault("aux_hidden_states", "aux_hidden_states")
 
-        section = self.dflash2.genai_config_section()
+        section = drafter.genai_config_section()
         section["aux_hidden_state_layers"] = list(self.decoder.aux_hidden_state_layers)
-        if self.dflash2_shared_initializers:
+        section_name = (
+            getattr(drafter, "config_section_name", None)
+            or getattr(self, "drafter_kind", None)
+            or os.path.splitext(os.path.basename(section.get("filename", "dflash2.onnx")))[0]
+        )
+        shared_initializers = getattr(self, "drafter_shared_initializers", None)
+        if shared_initializers:
             existing = decoder.get("shared_initializers", [])
             known = {json.dumps(entry, sort_keys=True) for entry in existing}
-            for entry in self.dflash2_shared_initializers:
+            for entry in shared_initializers:
                 if json.dumps(entry, sort_keys=True) not in known:
                     existing.append(entry)
             decoder["shared_initializers"] = existing
-            section["shared_initializers"] = self.dflash2_shared_initializers
-        genai_config["model"]["dflash2"] = section
+            section["shared_initializers"] = shared_initializers
+        genai_config["model"][section_name] = section
+
         dynamic_batching = genai_config.get("engine", {}).get("dynamic_batching")
-        if dynamic_batching is not None and section.get("sliding_window", 0) <= 0:
-            dynamic_batching.setdefault("prefix_caching", False)
+        if dynamic_batching is not None:
+            if hasattr(drafter, "disables_prefix_caching_by_default"):
+                disable_prefix_caching = drafter.disables_prefix_caching_by_default(section)
+            else:
+                builder_cls = resolve_block_drafter_builder_class(section_name)
+                disable_prefix_caching = builder_cls.disables_prefix_caching_by_default(section)
+            if disable_prefix_caching:
+                dynamic_batching.setdefault("prefix_caching", False)
 
         with open(config_path, "w") as config_file:
             config_file.write(serialize_genai_config(genai_config))
-        print("Added 'dflash2' section to genai_config.json")
+        print(f"Added '{section_name}' section to genai_config.json")
+
+    # Compatibility delegates for existing DFlash 2 / DSpark unit-test fixtures; all state lives on
+    # `self.drafter` and the generic `make_drafter_*` / `save_drafter_model` / `add_drafter_to_genai_config` methods.
+    @property
+    def dflash2(self):
+        return getattr(self, "drafter", None) if getattr(self, "drafter_kind", None) in (None, "dflash2") else None
+
+    @dflash2.setter
+    def dflash2(self, value):
+        self.drafter = value
+        self.drafter_kind = "dflash2" if value is not None else None
+
+    @property
+    def dspark(self):
+        return getattr(self, "drafter", None) if getattr(self, "drafter_kind", None) == "dspark" else None
+
+    @dspark.setter
+    def dspark(self, value):
+        self.drafter = value
+        self.drafter_kind = "dspark" if value is not None else None
+
+    @property
+    def dflash2_path(self):
+        return getattr(self, "drafter_path", None) if getattr(self, "drafter_kind", None) == "dflash2" else None
+
+    @dflash2_path.setter
+    def dflash2_path(self, value):
+        self.drafter_path = value
+        self.drafter_kind = "dflash2" if value else None
+
+    @property
+    def dspark_path(self):
+        return getattr(self, "drafter_path", None) if getattr(self, "drafter_kind", None) == "dspark" else None
+
+    @dspark_path.setter
+    def dspark_path(self, value):
+        self.drafter_path = value
+        self.drafter_kind = "dspark" if value else None
+
+    @property
+    def dflash2_attrs(self):
+        return getattr(self, "drafter_attrs", None) if getattr(self, "drafter_kind", None) == "dflash2" else None
+
+    @dflash2_attrs.setter
+    def dflash2_attrs(self, value):
+        self.drafter_attrs = value
+        if value is not None:
+            self.drafter_kind = "dflash2"
+
+    @property
+    def dspark_attrs(self):
+        return getattr(self, "drafter_attrs", None) if getattr(self, "drafter_kind", None) == "dspark" else None
+
+    @dspark_attrs.setter
+    def dspark_attrs(self, value):
+        self.drafter_attrs = value
+        if value is not None:
+            self.drafter_kind = "dspark"
+
+    @property
+    def dflash2_shared_initializers(self):
+        return getattr(self, "drafter_shared_initializers", [])
+
+    @dflash2_shared_initializers.setter
+    def dflash2_shared_initializers(self, value):
+        self.drafter_shared_initializers = value
+
+    @property
+    def dspark_shared_initializers(self):
+        return getattr(self, "drafter_shared_initializers", [])
+
+    @dspark_shared_initializers.setter
+    def dspark_shared_initializers(self, value):
+        self.drafter_shared_initializers = value
+
+    @property
+    def dflash2_shared_weight_policies(self):
+        attrs = getattr(self, "drafter_attrs", None) or {}
+        return attrs.get("shared_weight_policies", {"embedding": "auto", "lm_head": "auto"})
+
+    @dflash2_shared_weight_policies.setter
+    def dflash2_shared_weight_policies(self, value):
+        if getattr(self, "drafter_attrs", None) is None:
+            self.drafter_attrs = {}
+        self.drafter_attrs["shared_weight_policies"] = value
+
+    def make_dflash2_init(self, io_dtype, extra_options):
+        if extra_options.get("dflash2_path"):
+            self.make_drafter_init(io_dtype, extra_options)
+        else:
+            self.dflash2_path = None
+
+    def make_dflash2_model(self, input_path):
+        if self.dflash2_path:
+            self.make_drafter_model(input_path)
+
+    def save_dflash2_model(self, output_dir):
+        if self.dflash2 is not None:
+            self.save_drafter_model(output_dir)
+
+    def add_dflash2_to_genai_config(self, out_dir):
+        if self.dflash2 is not None:
+            self.add_drafter_to_genai_config(out_dir)
 
     def make_dspark_init(self, io_dtype, extra_options):
-        """DSpark block drafter, exported as an auxiliary ``dspark.onnx``.
-
-        ``dspark_path`` points at the draft checkpoint. SpecForge taps the *output* of each
-        ``target_layer_ids`` entry (``hidden_states[layer_id + 1]``), which is the residual stream
-        entering layer ``layer_id + 1`` -- the tensor aux_hidden_state_layers names. Getting that
-        off by one leaves acceptance at exactly 1.0.
-        """
-        self.dspark_path = extra_options.get("dspark_path")
-        if not self.dspark_path:
-            return
-        if self.dflash2_path:
-            raise ValueError("dspark_path and dflash2_path are mutually exclusive.")
-        if not self.decoder.use_paged_attention:
-            raise ValueError("dspark_path requires use_paged_attention=true.")
-        if self.decoder.ep == "webgpu":
-            raise ValueError(
-                "dspark_path is not supported on WebGPU: the DSpark drafter requires "
-                "BF16 activations and KV caches, but WebGPU PagedAttention supports only FP16."
-            )
-
-        num_draft_tokens = None
-        if "dspark_num_draft_tokens" in extra_options:
-            try:
-                num_draft_tokens = int(extra_options["dspark_num_draft_tokens"])
-            except (TypeError, ValueError) as error:
-                raise ValueError("dspark_num_draft_tokens must be between 2 and the checkpoint block size.") from error
-
-        try:
-            top_k = int(extra_options.get("dspark_top_k", 16))
-        except (TypeError, ValueError) as error:
-            raise ValueError("dspark_top_k must be a positive integer.") from error
-        if top_k < 1:
-            raise ValueError("dspark_top_k must be a positive integer.")
-
-        with open(os.path.join(self.dspark_path, "config.json"), encoding="utf-8") as handle:
-            draft_config = json.load(handle)
-        checkpoint_block_size = int(draft_config["block_size"])
-        if num_draft_tokens is not None and not 2 <= num_draft_tokens <= checkpoint_block_size:
-            raise ValueError(
-                "dspark_num_draft_tokens must be between 2 and the drafter checkpoint block size "
-                f"({checkpoint_block_size})."
-            )
-        vocab_size = int(draft_config["vocab_size"])
-        if top_k > vocab_size:
-            raise ValueError(f"dspark_top_k must not exceed the drafter vocabulary size ({vocab_size}).")
-
-        self.dspark_attrs = {
-            "io_dtype": io_dtype,
-            "num_draft_tokens": num_draft_tokens,
-            "top_k": top_k,
-        }
-
-        target_layer_ids = draft_config["dflash_config"]["target_layer_ids"]
-        self.require_specforge_aux_taps(target_layer_ids, "DSpark")
+        if extra_options.get("dspark_path"):
+            self.make_drafter_init(io_dtype, extra_options)
+        elif getattr(self, "drafter_kind", None) == "dspark":
+            self.dspark_path = None
 
     def make_dspark_model(self, input_path):
-        if not self.dspark_path:
-            return
-        from ..dspark import DSparkBuilder  # noqa: PLC0415
-
-        print("Building DSpark draft model -> dspark.onnx")
-        target_dir = input_path if input_path and os.path.isdir(input_path) else self.decoder.model_name_or_path
-        self.dspark = DSparkBuilder(
-            self.dspark_path,
-            target_dir,
-            self.dspark_attrs["io_dtype"],
-            self.decoder.attention_attrs["paged_block_size"],
-            self.decoder.context_length,
-            num_draft_tokens=self.dspark_attrs["num_draft_tokens"],
-            top_k=self.dspark_attrs["top_k"],
-            ep=self.decoder.ep,
-            embed_quant=self.block_drafter_embed_quant(),
-            target_model=self.decoder.model,
-            exclude_embeds=self.decoder.exclude_embeds,
-            lm_head_quant=self.block_drafter_lm_head_quant(),
-        )
-        self.dspark.make_model()
+        if self.dspark_path:
+            self.make_drafter_model(input_path)
 
     def save_dspark_model(self, output_dir):
-        if self.dspark is None:
-            return
-        self.dspark_shared_initializers = self.save_block_drafter_model(self.dspark, output_dir, "DSpark")
+        if self.dspark is not None:
+            self.save_drafter_model(output_dir)
 
     def add_dspark_to_genai_config(self, out_dir):
-        config_path = os.path.join(out_dir, "genai_config.json")
-        with open(config_path) as config_file:
-            genai_config = json.load(config_file)
-
-        decoder = genai_config["model"]["decoder"]
-        decoder.setdefault("outputs", {}).setdefault("aux_hidden_states", "aux_hidden_states")
-
-        section = self.dspark.genai_config_section()
-        section["aux_hidden_state_layers"] = list(self.decoder.aux_hidden_state_layers)
-        if self.dspark_shared_initializers:
-            existing = decoder.get("shared_initializers", [])
-            known = {json.dumps(entry, sort_keys=True) for entry in existing}
-            for entry in self.dspark_shared_initializers:
-                if json.dumps(entry, sort_keys=True) not in known:
-                    existing.append(entry)
-            decoder["shared_initializers"] = existing
-            section["shared_initializers"] = self.dspark_shared_initializers
-        genai_config["model"]["dspark"] = section
-        genai_config["engine"]["dynamic_batching"].setdefault("prefix_caching", False)
-
-        with open(config_path, "w") as config_file:
-            config_file.write(serialize_genai_config(genai_config))
-        print("Added 'dspark' section to genai_config.json")
+        if self.dspark is not None:
+            self.add_drafter_to_genai_config(out_dir)
 
 
 class Qwen35Model(Qwen35MoEModel):

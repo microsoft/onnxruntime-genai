@@ -12,7 +12,6 @@ namespace Generators {
 using Dflash2PrefixCheckpoint = BlockDrafterPrefixCheckpoint;
 using Dflash2Lattice = BlockDrafterLattice;
 using Dflash2Model = BlockDrafterModel;
-using Dflash2Drafter = BlockDrafter;
 
 inline size_t Dflash2DraftWidth(size_t capability_limit, size_t configured_limit,
                                 size_t sequence_length_after_step, size_t sequence_limit,

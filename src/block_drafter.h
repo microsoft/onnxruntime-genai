@@ -142,7 +142,20 @@ struct BlockDrafter {
 
   BlockDrafter(std::shared_ptr<BlockDrafterModel> model, size_t paged_block_size, size_t num_blocks,
                size_t max_requests, bool fixed_single_request = false);
-  ~BlockDrafter();
+  virtual ~BlockDrafter();
+
+  using Kind = Config::Model::BlockDrafterKind;
+  virtual Kind DrafterKind() const noexcept { return config_.kind; }
+  virtual std::string_view DisplayName() const noexcept {
+    if (config_.IsDSpark()) return "DSpark";
+    if (config_.IsDSpine()) return "DSpine";
+    return "DFlash 2";
+  }
+  virtual std::string_view ConfigSection() const noexcept { return config_.SectionName(); }
+  virtual int ExpectedDraftTokens(int block_size) const noexcept {
+    return config_.IsDSpark() ? block_size : (block_size - 1);
+  }
+  virtual bool UsesContextWindowForJoin() const noexcept { return !config_.IsDSpark(); }
 
   void InitializeSnapshotCache(std::shared_ptr<PrefixSnapshotCache> snapshot_cache);
   void SetElasticSessionKey(const void* session_key);
@@ -173,7 +186,7 @@ struct BlockDrafter {
   size_t ContextWindow() const noexcept { return context_window_; }
   // Window from which a new or released request may join at a non-zero position; 0 when every
   // request must ingest its context from position 0 (full-attention and DSpark drafters).
-  size_t RejoinContextWindow() const noexcept { return config_.is_dspark ? 0 : context_window_; }
+  size_t RejoinContextWindow() const noexcept { return config_.IsDSpark() ? 0 : context_window_; }
 
   static size_t PrefixCheckpointBytes(const Config& config, size_t paged_block_size,
                                       ONNXTensorElementDataType cache_type);
@@ -297,5 +310,39 @@ using DsparkDrafter = BlockDrafter;
 using DsparkModel = BlockDrafterModel;
 using DsparkLattice = BlockDrafterLattice;
 using DsparkPrefixCheckpoint = BlockDrafterPrefixCheckpoint;
+
+class Dflash2Drafter final : public BlockDrafter {
+ public:
+  using BlockDrafter::BlockDrafter;
+  Kind DrafterKind() const noexcept override { return Kind::Dflash2; }
+  std::string_view DisplayName() const noexcept override { return "DFlash 2"; }
+  std::string_view ConfigSection() const noexcept override { return "dflash2"; }
+  int ExpectedDraftTokens(int block_size) const noexcept override { return block_size - 1; }
+  bool UsesContextWindowForJoin() const noexcept override { return true; }
+};
+
+class DSparkDrafter final : public BlockDrafter {
+ public:
+  using BlockDrafter::BlockDrafter;
+  Kind DrafterKind() const noexcept override { return Kind::DSpark; }
+  std::string_view DisplayName() const noexcept override { return "DSpark"; }
+  std::string_view ConfigSection() const noexcept override { return "dspark"; }
+  int ExpectedDraftTokens(int block_size) const noexcept override { return block_size; }
+  bool UsesContextWindowForJoin() const noexcept override { return false; }
+};
+
+class DSpineDrafter final : public BlockDrafter {
+ public:
+  using BlockDrafter::BlockDrafter;
+  Kind DrafterKind() const noexcept override { return Kind::DSpine; }
+  std::string_view DisplayName() const noexcept override { return "DSpine"; }
+  std::string_view ConfigSection() const noexcept override { return "dspine"; }
+  int ExpectedDraftTokens(int block_size) const noexcept override { return block_size - 1; }
+  bool UsesContextWindowForJoin() const noexcept override { return true; }
+};
+
+std::unique_ptr<BlockDrafter> CreateBlockDrafter(
+    std::shared_ptr<BlockDrafterModel> model, size_t paged_block_size, size_t num_blocks,
+    size_t max_requests, bool fixed_single_request = false);
 
 }  // namespace Generators
