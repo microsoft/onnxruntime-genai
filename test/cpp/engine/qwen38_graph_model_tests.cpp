@@ -299,6 +299,29 @@ TEST(Qwen38GraphConfigTest, RejectsUnknownFoldAndPrefillKeys) {
   EXPECT_THROW(OverlayConfig(config, R"({"model":{"qwen38_graph":{"prefill":{"dense":{"unknown":1}}}}})"), std::exception);
 }
 
+TEST(Qwen38GraphConfigTest, ParsesPrefillMaxChunkAndRuntimeProfileOverlay) {
+  Config config;
+  EXPECT_FALSE(config.model.qwen38_graph.prefill.max_chunk.has_value());
+  EXPECT_THROW(OverlayConfig(config, R"({"model":{"qwen38_graph":{"prefill":{"max_chunk":0}}}})"), std::exception);
+  EXPECT_THROW(OverlayConfig(config, R"({"model":{"qwen38_graph":{"prefill":{"max_chunk":-1}}}} )"), std::exception);
+
+  OverlayConfig(config, R"({
+    "model":{"type":"qwen38_flash_graph","qwen38_graph":{"prefill":{"enabled":true,"chunk":8192,"max_chunk":4096}}},
+    "runtime_profiles":[{
+      "id":"gpu-256k",
+      "eligibility":{"minimum_total_device_memory_bytes":48000000001},
+      "overlay":{"model":{"qwen38_graph":{"prefill":{"chunk":8192,"max_chunk":8192}}}}
+    }]
+  })");
+  ASSERT_TRUE(config.model.qwen38_graph.prefill.max_chunk.has_value());
+  EXPECT_EQ(*config.model.qwen38_graph.prefill.max_chunk, 4096);
+
+  ApplyRuntimeProfile(config, 64000000000ULL);
+  EXPECT_EQ(config.model.qwen38_graph.prefill.chunk, 8192);
+  ASSERT_TRUE(config.model.qwen38_graph.prefill.max_chunk.has_value());
+  EXPECT_EQ(*config.model.qwen38_graph.prefill.max_chunk, 8192);
+}
+
 TEST(Qwen38GraphConfigTest, RejectsANegativeVerifyActiveRowsMargin) {
   Config config;
   EXPECT_THROW(OverlayConfig(config, R"({"model":{"qwen38_graph":{"verify_active_rows_margin":-1}}})"),

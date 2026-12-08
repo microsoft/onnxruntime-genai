@@ -3229,3 +3229,78 @@ def test_extend_dflash2_rope_tables_keeps_the_drafter_theta_dims_and_dtype(build
 
     # Already long enough: nothing to do.
     assert po.extend_dflash2_rope_tables(pkg_dir, new_rows) is False
+
+
+def test_causal_dflash2_aux_tap_and_prefill_max_chunk_profile_validation(builders):
+    import builder_config
+
+    gb = builders.gb
+    qwen4_arch = gb.TargetArchSpec(
+        num_hidden_layers=40,
+        hidden_size=2048,
+        num_attention_heads=16,
+        num_key_value_heads=2,
+        head_dim=256,
+        linear_num_value_heads=32,
+        num_experts=256,
+        num_experts_per_tok=8,
+        moe_intermediate_size=512,
+        shared_expert_intermediate_size=512,
+        dflash_tap_layers=(19, 23, 27, 31, 35),
+    )
+    causal_df = gb.DFlashArchSpec(
+        num_hidden_layers=5,
+        hidden_size=2048,
+        intermediate_size=6144,
+        num_attention_heads=16,
+        num_key_value_heads=2,
+        head_dim=128,
+        is_causal=True,
+        rope_theta=10000000.0,
+        target_layer_ids=(19, 23, 27, 31, 35),
+    )
+
+    causal_proto = gb.build_target_model_proto({}, {}, arch=qwen4_arch, dflash_arch=causal_df)
+    concat_causal = next(n for n in causal_proto.graph.node if n.name == "dflash_aux/Concat")
+    expected_taps = [
+        next(
+            n.output[0]
+            for n in causal_proto.graph.node
+            if n.name == f"model/layers.{lid + 1}/attn_hyper_connection/HcPostBlock/BranchwiseRMSNorm/HyperConnectionLowRankMix"
+        )
+        for lid in qwen4_arch.dflash_tap_layers
+    ]
+    assert list(concat_causal.input) == expected_taps
+    assert not any(n.name.startswith("dflash_aux/layer_") for n in causal_proto.graph.node)
+
+    noncausal_proto = gb.build_target_model_proto({}, {}, arch=qwen4_arch, dflash_arch=None)
+    concat_noncausal = next(n for n in noncausal_proto.graph.node if n.name == "dflash_aux/Concat")
+    assert list(concat_noncausal.input) == [f"dflash_aux_layer_{lid}_mean" for lid in qwen4_arch.dflash_tap_layers]
+
+    base_cfg = {"model": {"type": "qwen38_flash_graph"}}
+    valid_profiles = [
+        {
+            "id": "consumer-gpu-32gb",
+            "eligibility": {"minimum_total_device_memory_bytes": 30000000000},
+            "overlay": {
+                "model": {
+                    "qwen38_graph": {"prefill": {"chunk": 4096, "max_chunk": 4096}},
+                },
+            },
+        }
+    ]
+    builder_config.validate_runtime_profiles(valid_profiles, base_cfg)
+
+    invalid_profiles = [
+        {
+            "id": "bad-max-chunk",
+            "eligibility": {"minimum_total_device_memory_bytes": 30000000000},
+            "overlay": {
+                "model": {
+                    "qwen38_graph": {"prefill": {"max_chunk": 0}},
+                },
+            },
+        }
+    ]
+    with pytest.raises(ValueError, match="max_chunk"):
+        builder_config.validate_runtime_profiles(invalid_profiles, base_cfg)

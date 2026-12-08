@@ -3322,7 +3322,7 @@ def _prepare_procedural_base_assets(
         if capacity.cache_layout == "fixed":
             cache_args.update(kv_capacity=capacity.kv_capacity, state_capacity=capacity.state_capacity)
     model = gb.build_target_model_proto(
-        tensor_locations, embedded_weights, kv_scales=kv_scales, arch=arch, **cache_args
+        tensor_locations, embedded_weights, kv_scales=kv_scales, arch=arch, dflash_arch=dflash_arch, **cache_args
     )
     metadata = {p.key: p.value for p in model.metadata_props}
     metadata["qwen38.position_config"] = json.dumps(positions, sort_keys=True)

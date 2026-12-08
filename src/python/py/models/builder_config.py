@@ -1701,7 +1701,7 @@ def validate_runtime_profiles(runtime_profiles: Any, generated_config: dict[str,
         model = overlay.get("model", {})
         if not isinstance(model, dict):
             raise ValueError(f"{path}.overlay.model must be an object")
-        check_fields(model, {"decoder", "embedding", "dflash2"}, f"{path}.overlay.model")
+        check_fields(model, {"decoder", "embedding", "dflash2", "qwen38_graph"}, f"{path}.overlay.model")
         decoder = model.get("decoder", {})
         if not isinstance(decoder, dict):
             raise ValueError(f"{path}.overlay.model.decoder must be an object")
@@ -1721,6 +1721,22 @@ def validate_runtime_profiles(runtime_profiles: Any, generated_config: dict[str,
                 windows_path = PureWindowsPath(filename)
                 if windows_path.drive or windows_path.root or PurePosixPath(filename).is_absolute() or ".." in windows_path.parts:
                     raise ValueError(f"{component_path}.filename must be package-relative without '..' components")
+        if "qwen38_graph" in model:
+            q38 = model["qwen38_graph"]
+            q38_path = f"{path}.overlay.model.qwen38_graph"
+            if not isinstance(q38, dict):
+                raise ValueError(f"{q38_path} must be an object")
+            check_fields(q38, {"prefill"}, q38_path)
+            if "prefill" in q38:
+                pf = q38["prefill"]
+                pf_path = f"{q38_path}.prefill"
+                if not isinstance(pf, dict):
+                    raise ValueError(f"{pf_path} must be an object")
+                check_fields(pf, {"chunk", "max_chunk"}, pf_path)
+                if "chunk" in pf and (isinstance(pf["chunk"], bool) or not isinstance(pf["chunk"], int) or pf["chunk"] < 0):
+                    raise ValueError(f"{pf_path}.chunk must be a non-negative integer")
+                if "max_chunk" in pf and (isinstance(pf["max_chunk"], bool) or not isinstance(pf["max_chunk"], int) or pf["max_chunk"] <= 0):
+                    raise ValueError(f"{pf_path}.max_chunk must be a positive integer")
 
         engine = overlay.get("engine", {})
         if not isinstance(engine, dict):

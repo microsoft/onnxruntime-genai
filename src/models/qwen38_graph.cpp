@@ -1620,10 +1620,11 @@ void Qwen38GraphEngine::ConfigureActiveVerifyRows() {
   const std::string lower = to_lower(raw);
   int floor_rows = 0;
   int margin = 2;
+  const std::string cost_env = GetEnv("ORT_QWEN38_VERIFY_ROW_COST");
   if (lower.empty() || lower == "auto") {
-    if (!offload_enabled) return;
-    // Every extra verify row adds distinct cold experts the CPU must stream from DRAM, so the score-based selector
-    // may trim a window down to a single draft when the drafter is unsure.
+    if (!offload_enabled && cost_env.empty()) return;
+    // Every extra verify row adds distinct experts to read from VRAM/DRAM, so the score-based selector
+    // may trim a window down when the drafter is unsure.
     floor_rows = 2;
     margin = 0;
   } else {
@@ -1640,7 +1641,6 @@ void Qwen38GraphEngine::ConfigureActiveVerifyRows() {
   // A margin of verify_rows_ already lifts the cap; a larger one could only overflow the feedback sum.
   margin = std::min(margin, verify_rows_);
   active_rows_cost_milli_ = offload_enabled ? kDefaultVerifyRowCostMilli : 0;
-  const std::string cost_env = GetEnv("ORT_QWEN38_VERIFY_ROW_COST");
   if (!cost_env.empty()) {
     active_rows_cost_milli_ = std::clamp(static_cast<int>(std::atof(cost_env.c_str()) * 1000.0 + 0.5), 0, 4095);
   }

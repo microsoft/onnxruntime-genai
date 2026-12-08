@@ -516,11 +516,13 @@ void Qwen38GraphEngine::BuildFastPrefill() {
     fast->head_kv = model_.session_head_r2_.get();
     fast->dense_info.Add(*fast->dense);
     if (fast->head_kv) fast->head_kv_info.Add(*fast->head_kv);
-    // An explicit prefill.chunk is honored up to the cap below; without one the prompt goes through in the step-sized chunk.
+    // An explicit prefill.chunk is honored up to prefill.max_chunk (or the default cap when unset);
+    // without one the prompt goes through in the step-sized chunk.
     int requested_chunk = (q.prefill.chunk > 0) ? configured_chunk : std::min(configured_chunk, 2048);
     const bool offload_elastic = (!elastic_store_kv_.empty() || !elastic_shared_index_.empty()) &&
                                  ParseQwen38MoeOffloadSettings(model_.config_->model.decoder.session_options.config_entries).enabled;
-    int max_prefill_chunk = offload_elastic ? 2048 : ((capacity_ > 65536) ? 4096 : 8192);
+    const int default_max_prefill_chunk = offload_elastic ? 2048 : ((capacity_ > 65536) ? 4096 : 8192);
+    int max_prefill_chunk = q.prefill.max_chunk.value_or(default_max_prefill_chunk);
     if (const char* env_chunk = std::getenv("ORT_QWEN38_PREFILL_CHUNK")) {
       const int parsed = std::atoi(env_chunk);
       if (parsed > 0) {

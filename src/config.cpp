@@ -2741,6 +2741,10 @@ struct Qwen38GraphPrefill_Element : JSON::Element {
     } else if (name == "chunk") {
       v_.chunk = SafeDoubleToInt(JSON::Get<double>(value), name);
       if (v_.chunk < 0) throw std::runtime_error("prefill.chunk must not be negative (0 selects the default)");
+    } else if (name == "max_chunk") {
+      const int max_chunk = SafeDoubleToInt(JSON::Get<double>(value), name);
+      if (max_chunk <= 0) throw std::out_of_range("prefill.max_chunk must be > 0");
+      v_.max_chunk = max_chunk;
     } else if (name == "weights_pool") {
       v_.weights_pool = JSON::Get<std::string_view>(value);
     } else if (name == "constants") {
@@ -3531,14 +3535,53 @@ struct RuntimeProfileFilename_Element : JSON::Element {
   std::optional<std::string>& filename_;
 };
 
+struct RuntimeProfileQwen38GraphPrefill_Element : JSON::Element {
+  explicit RuntimeProfileQwen38GraphPrefill_Element(Config::RuntimeProfile::Overlay::Model::Qwen38GraphPrefill& v)
+      : v_{v} {}
+
+  void OnValue(std::string_view name, JSON::Value value) override {
+    if (name == "chunk") {
+      const int chunk = SafeDoubleToInt(JSON::Get<double>(value), name);
+      if (chunk < 0) throw std::runtime_error("prefill.chunk must not be negative (0 selects the default)");
+      v_.chunk = chunk;
+    } else if (name == "max_chunk") {
+      const int max_chunk = SafeDoubleToInt(JSON::Get<double>(value), name);
+      if (max_chunk <= 0) throw std::out_of_range("prefill.max_chunk must be > 0");
+      v_.max_chunk = max_chunk;
+    } else {
+      throw JSON::unknown_value_error{};
+    }
+  }
+
+ private:
+  Config::RuntimeProfile::Overlay::Model::Qwen38GraphPrefill& v_;
+};
+
+struct RuntimeProfileQwen38Graph_Element : JSON::Element {
+  explicit RuntimeProfileQwen38Graph_Element(Config::RuntimeProfile::Overlay::Model::Qwen38GraphPrefill& v)
+      : prefill_{v} {}
+
+  Element& OnObject(std::string_view name) override {
+    if (name == "prefill") return prefill_;
+    throw JSON::unknown_value_error{};
+  }
+
+ private:
+  RuntimeProfileQwen38GraphPrefill_Element prefill_;
+};
+
 struct RuntimeProfileModel_Element : JSON::Element {
   explicit RuntimeProfileModel_Element(Config::RuntimeProfile::Overlay::Model& v)
-      : decoder_{v}, embedding_{v.embedding_filename}, dflash2_{v.dflash2_filename} {}
+      : decoder_{v},
+        embedding_{v.embedding_filename},
+        dflash2_{v.dflash2_filename},
+        qwen38_graph_{v.qwen38_graph_prefill} {}
 
   Element& OnObject(std::string_view name) override {
     if (name == "decoder") return decoder_;
     if (name == "embedding") return embedding_;
     if (name == "dflash2") return dflash2_;
+    if (name == "qwen38_graph") return qwen38_graph_;
     throw JSON::unknown_value_error{};
   }
 
@@ -3546,6 +3589,7 @@ struct RuntimeProfileModel_Element : JSON::Element {
   RuntimeProfileDecoder_Element decoder_;
   RuntimeProfileFilename_Element embedding_;
   RuntimeProfileFilename_Element dflash2_;
+  RuntimeProfileQwen38Graph_Element qwen38_graph_;
 };
 
 struct RuntimeProfileEngine_Element : JSON::Element {
@@ -3825,6 +3869,8 @@ void ValidateRuntimeProfiles(const Config& config) {
     if (!profile.overlay.model.decoder_filename &&
         !profile.overlay.model.embedding_filename && !profile.overlay.model.dflash2_filename &&
         profile.overlay.model.decoder_session_options.empty() &&
+        !profile.overlay.model.qwen38_graph_prefill.chunk &&
+        !profile.overlay.model.qwen38_graph_prefill.max_chunk &&
         !batching.num_blocks && !batching.device_memory_headroom_bytes && !batching.max_batch_size &&
         !batching.max_scheduled_tokens && !batching.prefix_caching &&
         !batching.max_snapshots && !batching.snapshot_cache && !search.chunk_size &&
@@ -4428,6 +4474,12 @@ void ApplyRuntimeProfile(Config& config, RuntimeProfileDeviceFacts device) {
   }
   if (selected->overlay.model.dflash2_filename) {
     candidate.model.dflash2.filename = *selected->overlay.model.dflash2_filename;
+  }
+  if (selected->overlay.model.qwen38_graph_prefill.chunk) {
+    candidate.model.qwen38_graph.prefill.chunk = *selected->overlay.model.qwen38_graph_prefill.chunk;
+  }
+  if (selected->overlay.model.qwen38_graph_prefill.max_chunk) {
+    candidate.model.qwen38_graph.prefill.max_chunk = *selected->overlay.model.qwen38_graph_prefill.max_chunk;
   }
   for (const auto& [k, v] : selected->overlay.model.decoder_session_options) {
     // Overlays append to config_entries, so one key can appear more than once. Update every occurrence so that a stale
