@@ -126,7 +126,7 @@ def test_qwen35_vision_export_matches_source_features(tmp_path, grid, source_mod
     config._attn_implementation = "eager"
     torch.manual_seed(7)
     visual = getattr(source, model_name)(config).eval()
-    builder = load_builder_module("qwen3_8.vision").Qwen4ExpVisionModel(config, visual, ir.DataType.FLOAT)
+    builder = load_builder_module("qwen4.vision").Qwen4ExpVisionModel(config, visual, ir.DataType.FLOAT)
     builder.save_model(str(tmp_path))
 
     patches = torch.randn(np.prod(grid), 3 * 2 * 2 * 2)
@@ -140,7 +140,7 @@ def test_qwen35_vision_export_matches_source_features(tmp_path, grid, source_mod
 
 
 def test_vision_rotary_preserves_float32_intermediates_with_float16_io():
-    vision = load_builder_module("qwen3_8.vision")
+    vision = load_builder_module("qwen4.vision")
     builder = vision.Qwen4ExpVisionModel.__new__(vision.Qwen4ExpVisionModel)
     vision.Qwen4ExpGraphModel.__init__(builder, ir.DataType.FLOAT16, "vision.onnx", "vision_rotary")
     builder.num_heads, builder.head_size = 2, 8
@@ -378,7 +378,7 @@ def test_qwen35_mtp_remains_text_only(tmp_path, exclude_embeds):
 
 
 def test_qwen35_processor_download_honors_source_revision(monkeypatch, tmp_path):
-    owner = load_builder_module("qwen3_8.vision")
+    owner = load_builder_module("qwen4.vision")
     metadata = tmp_path / "preprocessor.json"
     metadata.write_text(
         json.dumps(

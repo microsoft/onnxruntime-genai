@@ -11,8 +11,8 @@ from models.builders.expansions.standard import Standard
 from models.builders.expansions.webgpu import WebGPU
 from models.builders.qwen import Qwen3VLTextModel
 from models.builders.qwen3_5 import Qwen35MoETextModel, Qwen35MTPModel, Qwen35TextModel
-from models.builders.qwen3_8 import Qwen4ExpMTPTextModel, Qwen4ExpTextModel, Qwen4ExpVisionModel
-from models.builders.qwen3_8.graph import Qwen4ExpGraphModel
+from models.builders.qwen4 import Qwen4ExpMTPTextModel, Qwen4ExpTextModel, Qwen4ExpVisionModel
+from models.builders.qwen4.graph import Qwen4ExpGraphModel
 
 
 @pytest.mark.parametrize(
@@ -238,7 +238,7 @@ def test_expansion_overrides_have_existing_builder_counterparts():
                             assert target.id in names, f"{path.name}:{cls.name}.{target.id}"
 
 
-def test_qwen38_super_dispatch_preserves_qwen35_projection_fallback():
+def test_qwen4_super_dispatch_preserves_qwen35_projection_fallback():
     model = object.__new__(Qwen4ExpTextModel)
 
     assert (
@@ -254,11 +254,11 @@ def test_qwen38_super_dispatch_preserves_qwen35_projection_fallback():
 
 def test_qwen_expansion_modules_are_removed():
     expansions = Path(__file__).parents[3] / "src/python/py/models/builders/expansions"
-    assert not any((expansions / name).exists() for name in ("qwen.py", "qwen3_5.py", "qwen3_8.py"))
+    assert not any((expansions / name).exists() for name in ("qwen.py", "qwen3_5.py", "qwen4.py"))
 
 
 @pytest.mark.parametrize("paged", [False, True])
-def test_qwen38_engram_dispatches_to_dense_or_paged_builder(monkeypatch, paged):
+def test_qwen4_engram_dispatches_to_dense_or_paged_builder(monkeypatch, paged):
     model = object.__new__(Qwen4ExpTextModel)
     model.use_paged_attention = paged
     ple = object()

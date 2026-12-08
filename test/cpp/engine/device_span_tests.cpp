@@ -47,22 +47,22 @@ struct RangeUploadRecorder final : UploadRecorder {
 // around), so adding the virtual CopyCpuRangeToDevice moved the slots of CopyFrom, Zero and the methods after them. A host
 // that accepted an add-on built before it would dispatch to the wrong methods; the version the host demands must therefore
 // stay past the layout that introduced it. An add-on built from a tree without the ranged upload reports at most 17, the
-// version that added the qwen38_graph member to Config::Model.
+// version that added the qwen4_graph member to Config::Model.
 TEST(DeviceInterfaceVersionTest, IsPastTheDeviceBufferRangedUploadLayout) {
   constexpr uint32_t kVersionOfTheRangedUpload = 18;
   EXPECT_GE(kDeviceInterfaceVersion, kVersionOfTheRangedUpload);
 }
 
-// Config is built by the host and read by the dynamically loaded add-ons, so the max_batch_size member that Qwen38Graph
+// Config is built by the host and read by the dynamically loaded add-ons, so the max_batch_size member that Qwen4Graph
 // gained moved the offsets of the members of Config::Model and Config after it. An add-on built before it would read
 // them from the wrong place; the version the host demands must therefore stay past the layout that introduced it. An
 // add-on built from a tree without the member reports at most 18.
-TEST(DeviceInterfaceVersionTest, IsPastTheQwen38GraphMaxBatchSizeConfigLayout) {
+TEST(DeviceInterfaceVersionTest, IsPastTheQwen4GraphMaxBatchSizeConfigLayout) {
   constexpr uint32_t kVersionOfTheMaxBatchSize = 19;
   EXPECT_GE(kDeviceInterfaceVersion, kVersionOfTheMaxBatchSize);
 }
 
-// Config::Model::Qwen38Graph::Prefill gained max_chunk and the runtime-profile model overlay gained qwen38_graph_prefill,
+// Config::Model::Qwen4Graph::Prefill gained max_chunk and the runtime-profile model overlay gained qwen4_graph_prefill,
 // moving the offsets of the Config members after them. The host must reject an add-on built before that layout (which
 // reports at most 25) as well as one built after a later bump, and accept only its own version.
 TEST(DeviceInterfaceVersionTest, RejectsAnAddOnFromBeforeOrAfterThePrefillMaxChunkConfigLayout) {

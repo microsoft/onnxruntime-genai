@@ -4,10 +4,10 @@
 #include "backend_factory.h"
 #include "../logging.h"
 #include "../models/env_utils.h"
-#include "../models/qwen38_graph.h"
+#include "../models/qwen4_graph.h"
 #include "../models/nemotron_bolt.h"
 #include "nemotron_bolt_executor.h"
-#include "qwen38_graph_executor.h"
+#include "qwen4_graph_executor.h"
 #include "decoders/varlen_decoder_io.h"
 
 #include <algorithm>
@@ -463,7 +463,7 @@ EngineBackendBundle CreateEngineBackend(std::shared_ptr<Model> model) {
   if (!model) throw std::invalid_argument("Engine backend construction requires a model.");
   auto& batching = model->config_->engine.dynamic_batching;
   if (batching && batching->device_memory_budget_bytes &&
-      !std::dynamic_pointer_cast<Qwen38GraphModel>(model) &&
+      !std::dynamic_pointer_cast<Qwen4GraphModel>(model) &&
       !std::dynamic_pointer_cast<NemotronBoltModel>(model)) {
     if (model->p_device_kvcache_->GetType() != DeviceType::CUDA ||
         !std::dynamic_pointer_cast<DecoderOnly_Model>(model)) {
@@ -484,9 +484,9 @@ EngineBackendBundle CreateEngineBackend(std::shared_ptr<Model> model) {
   }
   EngineDependencies dependencies;
   std::optional<BackendCapabilities> declared;
-  if (auto graph_model = std::dynamic_pointer_cast<Qwen38GraphModel>(model)) {
+  if (auto graph_model = std::dynamic_pointer_cast<Qwen4GraphModel>(model)) {
     declared = graph_model->ResolvedBackendCapabilities();
-    dependencies = CreateQwen38GraphDependencies(std::move(graph_model));
+    dependencies = CreateQwen4GraphDependencies(std::move(graph_model));
   } else if (auto bolt_model = std::dynamic_pointer_cast<NemotronBoltModel>(model)) {
     dependencies = CreateNemotronBoltDependencies(std::move(bolt_model));
   } else {

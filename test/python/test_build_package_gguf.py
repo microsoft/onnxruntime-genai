@@ -22,15 +22,15 @@ import onnx
 import pytest
 from onnx import TensorProto, external_data_helper, helper, numpy_helper
 
-SCRIPT = Path(__file__).resolve().parents[2] / "tools/python/qwen38_flash_next/build_package_gguf.py"
+SCRIPT = Path(__file__).resolve().parents[2] / "tools/python/qwen4/build_package_gguf.py"
 BUILDER_TEST_DIR = Path(__file__).resolve().parent / "builder"
 if str(BUILDER_TEST_DIR) not in sys.path:
     sys.path.insert(0, str(BUILDER_TEST_DIR))
 
-from _qwen38_tools_test_utils import (  # noqa: E402
+from _qwen4_tools_test_utils import (  # noqa: E402
     prefill_chunk_problem,
     runtime_profiles_problem,
-    unknown_qwen38_graph_keys,
+    unknown_qwen4_graph_keys,
 )
 
 
@@ -264,9 +264,9 @@ def test_gguf_runtime_profiles_and_block_counts(package_builder, weight_bytes, e
     assert runtime_profiles_problem(unbounded) == (
         "runtime profile 'integrated-gpu-256k-b8' is missing minimum_total_device_memory_bytes"
     )
-    assert cfg["model"]["qwen38_graph"]["plane_library"] == ""
+    assert cfg["model"]["qwen4_graph"]["plane_library"] == ""
     # The acceptance feedback of the verify rows only applies with MoE offload (consumer-gpu-32g).
-    assert cfg["model"]["qwen38_graph"]["verify_active_rows_margin"] == 1
+    assert cfg["model"]["qwen4_graph"]["verify_active_rows_margin"] == 1
     assert "ep.cuda.qmoe_int_dequant_max_scratch_bytes" not in cfg["model"]["decoder"]["session_options"]
     assert cfg["model"]["bot_token_id"] == 248058
     assert cfg["model"]["eor_token_id"] == 248069
@@ -533,7 +533,7 @@ def _make_synthetic_48_layer_fixture(root: Path, package_builder) -> dict[str, o
     (base_pkg / "ple_table.txt").write_text(
         "\n".join(
             [
-                "qwen38_ple_table 1",
+                "qwen4_ple_table 1",
                 f"n_heads {ple_heads}",
                 f"head_dim {ple_head_dim}",
                 "heads_per_ngram 8",
@@ -1428,7 +1428,7 @@ def _assert_valid_exported_package(out_dir: Path, *, expected_ple_format: str = 
         models[name] = proto
 
     pool_lines = (out_dir / "weights_pool.txt").read_text().splitlines()
-    assert pool_lines[0] == "qwen38_weights_pool 1"
+    assert pool_lines[0] == "qwen4_weights_pool 1"
     pools: dict[int, dict[str, object]] = {}
     sessions: list[tuple[str, str, int]] = []
     for ln in pool_lines[1:]:
@@ -1466,7 +1466,7 @@ def _assert_valid_exported_package(out_dir: Path, *, expected_ple_format: str = 
         }
 
     ple_lines = (out_dir / "ple_table.txt").read_text().splitlines()
-    assert ple_lines[0] == "qwen38_ple_table 1"
+    assert ple_lines[0] == "qwen4_ple_table 1"
     assert f"format {expected_ple_format}" in ple_lines
     assert not any(ln.startswith("scale ") for ln in ple_lines)
     row_bytes = (160 // 32) * (18 if expected_ple_format == "iq4_nl" else 34)
@@ -1482,8 +1482,8 @@ def _assert_valid_exported_package(out_dir: Path, *, expected_ple_format: str = 
     assert shard_rows > 0
 
     cfg = json.loads((out_dir / "genai_config.json").read_text())
-    qwen_sec = cfg["model"]["qwen38_graph"]
-    assert unknown_qwen38_graph_keys(qwen_sec) == []
+    qwen_sec = cfg["model"]["qwen4_graph"]
+    assert unknown_qwen4_graph_keys(qwen_sec) == []
     assert prefill_chunk_problem(qwen_sec) is None
     assert qwen_sec["plane_library"] == ""
     profiles = cfg["runtime_profiles"]
@@ -1957,7 +1957,7 @@ def test_non_default_gguf_root_resolves_iq4_and_q8_engrams_and_excludes_provider
     (prov_dir / "libonnxruntime.so.1").symlink_to("libonnxruntime.so.1.32.0")
     (prov_dir / "libonnxruntime.so").symlink_to("libonnxruntime.so.1")
     (prov_dir / "libonnxruntime_providers_cuda.so").write_bytes(b"CUDA_EP" * 100)
-    (prov_dir / "libqwen38_plane.so").write_bytes(b"PLANE_LIB" * 100)
+    (prov_dir / "libqwen4_plane.so").write_bytes(b"PLANE_LIB" * 100)
 
     assert (
         package_builder.main(
@@ -2410,7 +2410,7 @@ def test_precision_overrides_recalculate_gguf_vram_and_runtime_profiles(
     assert list(v2_clean.rglob("*.tsv")) == []
     assert list(v2_clean.rglob("*.lock")) == []
     clean_cfg = json.loads((v2_clean / "genai_config.json").read_text())
-    assert clean_cfg["model"]["qwen38_graph"]["plane_library"] == ""
+    assert clean_cfg["model"]["qwen4_graph"]["plane_library"] == ""
     assert clean_cfg["model"]["decoder"]["session_options"]["ep.cuda.gemm_tactic_cache_to_model"] == "0"
     assert clean_cfg["model"]["dflash2"]["session_options"]["ep.cuda.gemm_tactic_cache_to_model"] == "0"
     assert runtime_profiles_problem(clean_cfg["runtime_profiles"]) is None

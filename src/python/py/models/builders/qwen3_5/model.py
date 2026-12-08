@@ -10,7 +10,7 @@ from builder_config import serialize_genai_config
 from loaders.vision import load_qwen35_visual
 
 from ..mtp import MTPModel
-from ..qwen3_8.vision import Qwen4ExpVisionModel, save_image_processor
+from ..qwen4.vision import Qwen4ExpVisionModel, save_image_processor
 from .mtp import Qwen35DenseMTPModel, Qwen35MTPModel
 from .text import Qwen35MoETextModel, Qwen35TextModel
 

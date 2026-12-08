@@ -8,7 +8,7 @@ import pytest
 from transformers import LlamaConfig
 
 from models.builders.base import Model
-from models.builders.qwen3_8 import Qwen4ExpTextModel
+from models.builders.qwen4 import Qwen4ExpTextModel
 
 
 @pytest.mark.parametrize("history", [1, 2, 4])

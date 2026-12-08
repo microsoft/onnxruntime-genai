@@ -29,7 +29,7 @@ def test_wheel_discovers_all_model_packages(tmp_path, monkeypatch):
     runpy.run_path(str(setup_file))
 
     packages = set(captured["packages"])
-    assert "onnxruntime_genai.models.builders.qwen3_8" in packages
+    assert "onnxruntime_genai.models.builders.qwen4" in packages
     assert "onnxruntime_genai.models.builders.qwen3_5" in packages
     for initializer in (package / "models").rglob("__init__.py"):
         expected = ".".join(initializer.parent.relative_to(tmp_path).parts)
