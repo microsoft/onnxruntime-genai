@@ -275,6 +275,18 @@ snapshot and replays the committed prefix. Under sampling this is a non-issue by
 
 ### Device offloads
 
+Eager greedy MTP on AMDGPU can use an optional `next_tokens` output from
+either the target or head graph. This output is INT64 `[batch, sequence, 1]`
+and contains the first maximum index of each logits row. The MTP state
+requests these IDs instead of the full logits output. Ordinary generation,
+sampling, and target logits penalties still use `logits`; these graphs
+should retain that output.
+
+Use `tools/python/add_mtp_greedy_output.py original.onnx greedy.onnx` to add
+the output without rewriting external weights. Write the new graph alongside
+the original, and point the corresponding decoder or MTP configuration at it.
+The source must expose logits for every row needed by MTP verification.
+
 MTP adds five `DeviceInterface` virtuals ([src/smartptrs.h](../src/smartptrs.h), CUDA
 implementations in [src/ep/cuda/interface.cpp](../src/ep/cuda/interface.cpp)). All are appended at the end
 of the struct for vtable/ABI stability and return `false` on devices without an implementation, so

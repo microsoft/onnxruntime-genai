@@ -15,6 +15,32 @@
 namespace Generators {
 
 namespace {
+bool HasGraphGreedyOutput(const Model& model, const GeneratorParams& params) {
+  if (params.use_graph_capture || (g_log.enabled && g_log.model_logits) ||
+      model.p_device_->GetType() != DeviceType::AMDGPU ||
+      !model.session_info_.HasOutput(kMtpGreedyOutput))
+    return false;
+  const auto shape = model.session_info_.GetOutputShape(kMtpGreedyOutput);
+  return shape.size() == 3 && shape.back() == 1 &&
+         model.session_info_.GetOutputDataType(kMtpGreedyOutput) == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+}
+
+void ReadGraphGreedyRows(const OrtValue* output, int first_row, int count, int vocab, int32_t* tokens) {
+  if (!output) throw std::runtime_error("MtpGenerator: graph did not return greedy token IDs");
+  const auto shape = output->GetTensorTypeAndShapeInfo()->GetShape();
+  if (shape.size() != 3 || shape[0] != 1 || shape[2] != 1 ||
+      first_row < 0 || count < 0 || static_cast<int64_t>(first_row) + count > shape[1] ||
+      output->GetTensorMemoryInfo().GetDeviceType() != OrtMemoryInfoDeviceType_CPU)
+    throw std::runtime_error("MtpGenerator: invalid graph greedy output binding");
+  const auto* ids = output->GetTensorData<int64_t>();
+  for (int i = 0; i < count; ++i) {
+    const int64_t id = ids[first_row + i];
+    if (id < 0 || id >= vocab)
+      throw std::runtime_error("MtpGenerator: graph greedy output contains a token outside the vocabulary");
+    tokens[i] = static_cast<int32_t>(id);
+  }
+}
+
 // Greedy argmax over a contiguous vocab row of fp32 logits on the CPU.
 int32_t ArgmaxRow(const float* row, int vocab_size) {
   int32_t best = 0;
@@ -99,6 +125,13 @@ MtpGenerator::MtpGenerator(const Model& main_model, const Model& mtp_model, cons
   main_params_->guidance_type = params.guidance_type;
   main_params_->guidance_data = params.guidance_data;
   main_params_->guidance_ff_tokens_enabled = params.guidance_ff_tokens_enabled;
+  sampling_ = params.search.do_sample && params.search.temperature > 0.0f;
+  vocab_size_ = main_model_.config_->model.vocab_size;
+  main_logits_penalties_ = std::make_unique<LogitsPenaltyProcessor>(
+      vocab_size_, params.search.repetition_penalty, params.search.min_length,
+      params.search.no_repeat_ngram_size, main_model_.config_->model.eos_token_id);
+  main_params_->mtp_use_graph_tokens =
+      !sampling_ && !main_logits_penalties_->IsActive() && HasGraphGreedyOutput(main_model_, *main_params_);
 
   main_ = CreateGenerator(main_model_, *main_params_);
   // A windowed recurrent state holds W per-token states, and the verify forward is N+1 wide, so
@@ -123,6 +156,7 @@ MtpGenerator::MtpGenerator(const Model& main_model, const Model& mtp_model, cons
   // here instead of the previous unconditional disable.
   mtp_params_->max_graph_capture_length =
       mtp_params_->use_graph_capture ? (num_speculative_tokens_ + 1) : 1;
+  mtp_params_->mtp_use_graph_tokens = !sampling_ && HasGraphGreedyOutput(mtp_model_, *mtp_params_);
   mtp_ = CreateGenerator(mtp_model_, *mtp_params_);
 
   const auto main_hidden_shape = main_model_.session_info_.GetOutputShape(
@@ -136,7 +170,6 @@ MtpGenerator::MtpGenerator(const Model& main_model, const Model& mtp_model, cons
         "MtpGenerator requires matching static main-output and head-input hidden-state widths");
   }
   hidden_size_ = static_cast<int>(main_hidden_shape.back());
-  vocab_size_ = main_model_.config_->model.vocab_size;
   max_length_ = params.search.max_length;
 
   // Speculative sampling: when the caller requests randomized sampling (do_sample) with a positive
@@ -144,13 +177,9 @@ MtpGenerator::MtpGenerator(const Model& main_model, const Model& mtp_model, cons
   // Leviathan/Chen rejection test, so MTP draws from the same distribution as plain top-k/top-p
   // decoding (see GenerateStepMultiSample). Greedy (do_sample=false or temperature==0) keeps the
   // original argmax accept path.
-  sampling_ = params.search.do_sample && params.search.temperature > 0.0f;
   top_k_ = params.search.top_k;
   top_p_ = params.search.top_p;
   temperature_ = params.search.temperature;
-  main_logits_penalties_ = std::make_unique<LogitsPenaltyProcessor>(
-      vocab_size_, params.search.repetition_penalty, params.search.min_length,
-      params.search.no_repeat_ngram_size, main_model_.config_->model.eos_token_id);
   if (sampling_) {
     if (params.search.random_seed == -1) {
       std::random_device rd;
@@ -284,15 +313,7 @@ int32_t MtpGenerator::DraftHeadStep(int32_t token, bool need_draft) {
   stats_.draft_forward_passes++;
   ++head_len_;
 
-  int32_t draft = 0;
-  if (need_draft) {
-    // ArgMax synchronizes the head's logits producer before the feedback D2D copy below.
-    auto logits_span = mtp_->GetLogits();  // fp32, last token, [1, V]
-    if (!mtp_model_.p_device_logits_->ArgMax(logits_span.Span().data(), Ort::TypeToTensorType<float>, 1, vocab_size_, &draft)) {
-      auto logits = logits_span.CopyDeviceToCpu();  // host fallback
-      draft = ArgmaxRow(logits.data(), vocab_size_);
-    }
-  }
+  const int32_t draft = need_draft ? ArgmaxHeadLastRow(tok) : 0;
 
   // Capture the head's recurrent feedback hidden (hidden_states_out, the single processed row).
   CaptureHeadFeedbackHidden();
@@ -373,15 +394,7 @@ int32_t MtpGenerator::DraftHeadStepMulti(const int32_t* tokens, int count) {
   stats_.draft_forward_passes++;
   head_len_ += static_cast<size_t>(count);
 
-  // ArgMax synchronizes the head's logits producer before the feedback D2D copy below.
-  auto logits_span = mtp_->GetLogits();  // fp32, last token, [1, V]
-  int32_t draft = 0;
-  if (!mtp_model_.p_device_logits_->ArgMax(logits_span.Span().data(), Ort::TypeToTensorType<float>, 1,
-                                          vocab_size_, &draft)) {
-    auto logits = logits_span.CopyDeviceToCpu();  // host fallback
-    draft = ArgmaxRow(logits.data(), vocab_size_);
-  }
-
+  const int32_t draft = ArgmaxHeadLastRow({tokens, static_cast<size_t>(count)});
   CaptureHeadFeedbackHidden();
   return draft;
 }
@@ -511,6 +524,10 @@ void MtpGenerator::SparseFromTopKRow(int row, std::vector<int32_t>& idx, std::ve
 }
 
 void MtpGenerator::ArgmaxMainRows(int first_row, int num_rows, int32_t* out) {
+  if (main_params_->mtp_use_graph_tokens) {
+    ReadGraphGreedyRows(main_->state_->GetOutput(kMtpGreedyOutput), first_row, num_rows, vocab_size_, out);
+    return;
+  }
   OrtValue* raw = main_->state_->GetOutput(main_model_.config_->model.decoder.outputs.logits.c_str());
   auto& logits_device = DeviceForTensor(*raw, *main_model_.p_device_logits_);
   auto info = raw->GetTensorTypeAndShapeInfo();
@@ -581,6 +598,25 @@ void MtpGenerator::ArgmaxMainRows(int first_row, int num_rows, int32_t* out) {
     out[r] = ArgmaxRow(data + static_cast<size_t>(r) * vocab_size_, vocab_size_);
 }
 
+int32_t MtpGenerator::ArgmaxHeadLastRow(std::span<const int32_t> tokens) {
+  if (mtp_params_->mtp_use_graph_tokens) {
+    // Match Logits::Get's selection of the last non-padding row.
+    size_t row = tokens.size() - 1;
+    while (row > 0 && tokens[row] == mtp_model_.config_->model.pad_token_id)
+      --row;
+    int32_t id;
+    ReadGraphGreedyRows(mtp_->state_->GetOutput(kMtpGreedyOutput), static_cast<int>(row), 1, vocab_size_, &id);
+    return id;
+  }
+  auto logits_span = mtp_->GetLogits();
+  int32_t draft = 0;
+  if (mtp_model_.p_device_logits_->ArgMax(logits_span.Span().data(), Ort::TypeToTensorType<float>, 1,
+                                         vocab_size_, &draft))
+    return draft;
+  auto logits = logits_span.CopyDeviceToCpu();
+  return ArgmaxRow(logits.data(), vocab_size_);
+}
+
 int32_t MtpGenerator::DraftNextToken(OrtValue* /*unused*/, int32_t token, bool need_draft) {
   // hidden_slice_ already holds the hidden state paired with `token`. Feed (hidden, token) to the
   // MTP head; its KV cache accumulates, so this is an O(1) incremental draft step.
@@ -593,12 +629,7 @@ int32_t MtpGenerator::DraftNextToken(OrtValue* /*unused*/, int32_t token, bool n
     // KV-advance only (e.g. after an accepted draft): skip the full-vocab argmax + stream sync.
     return 0;
   }
-  auto logits_span = mtp_->GetLogits();  // fp32, last token, [1, V]
-  int32_t draft = 0;
-  if (mtp_model_.p_device_logits_->ArgMax(logits_span.Span().data(), Ort::TypeToTensorType<float>, 1, vocab_size_, &draft))
-    return draft;
-  auto logits = logits_span.CopyDeviceToCpu();  // host fallback
-  return ArgmaxRow(logits.data(), vocab_size_);
+  return ArgmaxHeadLastRow(tok);
 }
 
 int32_t MtpGenerator::DraftTwo(OrtValue* hidden, int32_t tok0, int32_t tok1) {
@@ -614,12 +645,7 @@ int32_t MtpGenerator::DraftTwo(OrtValue* hidden, int32_t tok0, int32_t tok1) {
   mtp_->state_->SetRotaryPositionIds(main_->state_->GetRotaryPositionIds());
   mtp_->AppendTokens(cpu_span<const int32_t>(toks));
   stats_.draft_forward_passes++;
-  auto logits_span = mtp_->GetLogits();  // fp32, last token, [1, V]
-  int32_t draft = 0;
-  if (mtp_model_.p_device_logits_->ArgMax(logits_span.Span().data(), Ort::TypeToTensorType<float>, 1, vocab_size_, &draft))
-    return draft;
-  auto logits = logits_span.CopyDeviceToCpu();  // host fallback
-  return ArgmaxRow(logits.data(), vocab_size_);
+  return ArgmaxHeadLastRow(toks);
 }
 
 void MtpGenerator::AppendTokens(cpu_span<const int32_t> input_ids) {

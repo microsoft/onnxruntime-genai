@@ -11,8 +11,10 @@ namespace Generators {
 
 Logits::Logits(State& state)
     : state_{state},
-      shape_{static_cast<int64_t>(state_.params_->BatchBeamSize()), 0, model_.config_->model.vocab_size},
-      type_{model_.session_info_.GetOutputDataType(model_.config_->model.decoder.outputs.logits)} {
+      shape_{static_cast<int64_t>(state_.params_->BatchBeamSize()), 0,
+             state_.params_->mtp_use_graph_tokens ? 1 : model_.config_->model.vocab_size},
+      type_{model_.session_info_.GetOutputDataType(
+          state_.params_->mtp_use_graph_tokens ? kMtpGreedyOutput : model_.config_->model.decoder.outputs.logits)} {
   output_raw_ = std::make_unique<Tensor>(model_.p_device_logits_, type_);
 
   input_sequence_lengths.resize(state_.params_->search.batch_size);
@@ -31,6 +33,8 @@ Logits::Logits(State& state)
 }
 
 DeviceSpan<float> Logits::Get(bool all_tokens_valid) {
+  if (state_.params_->mtp_use_graph_tokens) return {};
+
   size_t element_count = shape_[0] * shape_[1] * shape_[2];
 
   // The model's output logits are {batch_size*num_beams, input_seq_len, vocab_size}
@@ -117,7 +121,8 @@ void Logits::Update(const DeviceSpan<int32_t>& next_tokens, size_t new_kv_length
 void Logits::Add() {
   output_index_ = state_.outputs_.size();
 
-  state_.output_names_.push_back(model_.config_->model.decoder.outputs.logits.c_str());
+  state_.output_names_.push_back(
+      state_.params_->mtp_use_graph_tokens ? kMtpGreedyOutput : model_.config_->model.decoder.outputs.logits.c_str());
   state_.outputs_.push_back(output_raw_->GetOrtTensor());
 }
 

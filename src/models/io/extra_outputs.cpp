@@ -15,6 +15,8 @@ void ExtraOutputs::Add(const std::vector<std::string>& all_output_names) {
   all_output_names_ = all_output_names;
   extra_outputs_start_ = state_.output_names_.size();
   for (const auto& output_name : all_output_names_) {
+    if (state_.params_->mtp_use_graph_tokens && output_name == state_.model_.config_->model.decoder.outputs.logits)
+      continue;  // MTP consumes the graph's token IDs, not the full vocabulary output.
     if (std::none_of(state_.output_names_.begin(), state_.output_names_.end(),
                      [&](const std::string& elem) { return elem == output_name; })) {
       state_.output_names_.push_back(output_name.c_str());

@@ -83,6 +83,8 @@ std::string to_string(DeviceType device_type);
 DeviceInterface* GetDeviceInterface(DeviceType type);
 bool SupportsContinuousDecoding(DeviceType device_type) noexcept;
 
+inline constexpr char kMtpGreedyOutput[] = "next_tokens";
+
 struct GeneratorParams : std::enable_shared_from_this<GeneratorParams>, LeakChecked<GeneratorParams>, ExternalRefCounted<GeneratorParams> {
   GeneratorParams(const Config& config);  // This constructor is only used for internal generator benchmarks
   GeneratorParams(const Model& model);
@@ -108,6 +110,7 @@ struct GeneratorParams : std::enable_shared_from_this<GeneratorParams>, LeakChec
   // MTP speculative decoding sets this to 2 so the 2-token verify shape is also graph-captured.
   int max_graph_capture_length{1};
   bool use_multi_profile{};
+  bool mtp_use_graph_tokens{};  // Private to the inner greedy MTP generators.
   int BatchBeamSize() const { return search.num_beams * search.batch_size; }
   bool IsGreedySampling() const { return !search.do_sample || search.top_k == 1 || search.temperature == 0; }
 
