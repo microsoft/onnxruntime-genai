@@ -70,6 +70,7 @@ from package_io import (
     package_relative_name,
     qwen4_dflash2_aux_blocks,
     qwen4_num_blocks,
+    save_model_replacing,
 )
 from package_paths import reject_output_overlap
 from precision_options import (
@@ -79,6 +80,7 @@ from precision_options import (
     apply_precision_config_to_package,
     consolidate_package_external_data,
     consolidate_ple_data_files,
+    fuse_dsa_qknorm_rotary_gate,
     resolve_precision_config,
 )
 from rope import DEFAULT_ROPE, ContextCapacity, RopeConfig, position_config, validate_reused_positions, yarn_parameters
@@ -4275,9 +4277,16 @@ def export_clean_package(
     config["model"]["decoder"]["filename"] = dec_filename
 
     src_dec_opts = src_model_sec.get("decoder", {}).get("session_options", {})
-    gdn_prec = src_dec_opts.get("ep.cuda.gated_delta_net_bf16_precision")
-    if gdn_prec:
-        config["model"]["decoder"]["session_options"]["ep.cuda.gated_delta_net_bf16_precision"] = str(gdn_prec)
+    for opt_key in (
+        "ep.cuda.gated_delta_net_bf16_precision",
+        "ep.cuda.hyper_connection_hc8",
+        "ep.cuda.router_gate_up_shexp_q8",
+        "ep.cuda.small_m_cluster_gemv",
+        "ep.cuda.matmul_nbits_m_chunk_size",
+        "ep.cuda.qmoe_w4a8_prefill",
+    ):
+        if opt_key in src_dec_opts:
+            config["model"]["decoder"]["session_options"][opt_key] = str(src_dec_opts[opt_key])
 
     if is_gguf:
         for token_key, token_val in PROTOCOL_BOUNDARY_TOKEN_IDS.items():
@@ -4356,6 +4365,51 @@ def export_clean_package(
 
         if int8kv_filename is not None and inferred_capacity is None:
             config["model"]["decoder"]["filename"] = "model.onnx"
+        src_dec = src_model_sec.get("decoder", {})
+        inferred_arch: gb.TargetArchSpec | None = None
+        inferred_df_arch: gb.DFlashArchSpec | None = None
+        if int(src_dec.get("num_hidden_layers", 48)) == 40 and int(src_dec.get("hidden_size", 2560)) == 2048:
+            inferred_arch = gb.TargetArchSpec(
+                vocab_size=int(src_model_sec.get("vocab_size", 248320)),
+                hidden_size=2048,
+                num_hidden_layers=40,
+                num_attention_heads=int(src_dec.get("num_attention_heads", 16)),
+                num_key_value_heads=int(src_dec.get("num_key_value_heads", 2)),
+                head_dim=int(src_dec.get("head_size", 256)),
+                hc_count=4,
+                hc_lowrank=256,
+                linear_num_key_heads=16,
+                linear_key_head_dim=128,
+                linear_num_value_heads=32,
+                linear_value_head_dim=128,
+                num_experts=256,
+                num_experts_per_tok=8,
+                moe_intermediate_size=512,
+                shared_expert_intermediate_size=512,
+                ple_layer_id=1,
+                ple_embed_dim=2048,
+                ple_n_heads=16,
+                ple_head_dim=128,
+                ple_heads_per_ngram=8,
+                dflash_tap_layers=(20, 24, 28, 32, 36),
+                eos_token_id=int(src_model_sec.get("bos_token_id", 248044)),
+            )
+            src_df = src_model_sec.get("dflash2", {})
+            inferred_df_arch = gb.DFlashArchSpec(
+                vocab_size=int(src_model_sec.get("vocab_size", 248320)),
+                hidden_size=2048,
+                num_hidden_layers=int(src_df.get("num_hidden_layers", 5)),
+                num_attention_heads=int(src_dec.get("num_attention_heads", 16)),
+                num_key_value_heads=int(src_df.get("num_key_value_heads", 2)),
+                head_dim=int(src_df.get("head_size", 128)),
+                block_size=int(src_df.get("block_size", 8)),
+                num_draft_tokens=int(src_df.get("num_draft_tokens", 7)),
+                selector_top_k=int(src_df.get("selector_top_k", 16)),
+                sliding_window=int(src_df.get("sliding_window", 2048)),
+                is_causal=True,
+                rope_theta=10000000.0,
+                target_layer_ids=(20, 24, 28, 32, 36),
+            )
         configure_rc5_genai_config(
             config,
             has_int3_layers=y_int3 > 0,
@@ -4371,6 +4425,8 @@ def export_clean_package(
             bs2=bs2,
             capacity=inferred_capacity,
             tactic_cache_dir=tactic_cache_dir,
+            arch=inferred_arch,
+            dflash_arch=inferred_df_arch,
             clean_package=True,
             kv_cache_dtype=kv_dtype,
             offload_decoder_filename=int8kv_filename if inferred_capacity is None else None,
@@ -4406,6 +4462,11 @@ def export_clean_package(
         link_file(src_files[rel], out_resolved / rel, copy=copy)
 
     (out_resolved / "genai_config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+    for dec_onnx in [out_resolved / "model.onnx", *sorted(out_resolved.glob("model_*.onnx"))]:
+        if dec_onnx.is_file():
+            dec_proto = onnx.load(str(dec_onnx), load_external_data=False)
+            if fuse_dsa_qknorm_rotary_gate(dec_proto) > 0:
+                save_model_replacing(dec_proto, dec_onnx)
     want_ple_consolidate = external_data_layout in ("per-model", "minimal") or ple_num_files == 1
     if consolidate_data_files or external_data_layout in ("per-model", "minimal"):
         consolidate_package_external_data(
