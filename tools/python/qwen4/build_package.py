@@ -73,9 +73,12 @@ from package_io import (
 )
 from package_paths import reject_output_overlap
 from precision_options import (
+    PLE_SSD_ALIGN,
     PrecisionConfig,
     add_precision_cli_args,
     apply_precision_config_to_package,
+    consolidate_package_external_data,
+    consolidate_ple_data_files,
     resolve_precision_config,
 )
 from rope import DEFAULT_ROPE, ContextCapacity, RopeConfig, position_config, validate_reused_positions, yarn_parameters
@@ -1205,11 +1208,23 @@ def quantize_and_pack_raw_qmoe(
     return packed.cpu(), scales_bf16.contiguous().cpu()
 
 
-def build_ple_int8(src_v12d_dir: Path, hf_dir: Path, out_dir: Path) -> dict:
-    """Quantize FP8 PLE safetensors shards into 10 INT8 files (`ple/ple_int8_00..09.data`) and write `ple_table.txt`."""
+def build_ple_int8(
+    src_v12d_dir: Path,
+    hf_dir: Path,
+    out_dir: Path,
+    *,
+    num_files: int = 10,
+    shard_align: int = PLE_SSD_ALIGN,
+) -> dict:
+    """Quantize FP8 PLE safetensors shards into `num_files` INT8 file(s) (`ple_int8.data` when `num_files=1`,
+    or `ple/ple_int8_00..{N-1:02d}.data`), aligning each shard to `shard_align` bytes (default 64 KiB for
+    SSD/MapViewOfFile/page alignment), and write `ple_table.txt`.
+    """
+    if not (1 <= num_files <= 128):
+        raise ValueError(f"num_files must be between 1 and 128, got {num_files}")
     t0 = time.time()
-    ple_dir = out_dir / "ple"
-    ple_dir.mkdir(parents=True, exist_ok=True)
+    if num_files > 1:
+        (out_dir / "ple").mkdir(parents=True, exist_ok=True)
 
     src_lines = (src_v12d_dir / "ple_table.txt").read_text().splitlines()
     new_lines: list[str] = []
@@ -1227,12 +1242,15 @@ def build_ple_int8(src_v12d_dir: Path, hf_dir: Path, out_dir: Path) -> dict:
         raise ValueError(f"Expected 128 PLE shards, got {len(shard_entries)}")
 
     total_bytes = 0
-    file_ranges = [
-        *((file_idx, file_idx * 13, (file_idx + 1) * 13) for file_idx in range(8)),
-        *((8 + j, 104 + j * 12, 104 + (j + 1) * 12) for j in range(2)),
-    ]
+    base_count, rem = divmod(128, num_files)
+    file_ranges: list[tuple[int, int, int]] = []
+    pos = 0
+    for file_idx in range(num_files):
+        cnt = base_count + (1 if file_idx < rem else 0)
+        file_ranges.append((file_idx, pos, pos + cnt))
+        pos += cnt
     for file_idx, start_idx, end_idx in file_ranges:
-        rel_name = f"ple/ple_int8_{file_idx:02d}.data"
+        rel_name = "ple_int8.data" if num_files == 1 else f"ple/ple_int8_{file_idx:02d}.data"
         cur_pos = 0
         with open(out_dir / rel_name, "wb") as cur_f:
             for idx in range(start_idx, end_idx):
@@ -1251,7 +1269,7 @@ def build_ple_int8(src_v12d_dir: Path, hf_dir: Path, out_dir: Path) -> dict:
                 q_i8 = torch.clamp(torch.round(f32 / PLE_INT8_SCALE), -127.0, 127.0).to(torch.int8)
                 out_bytes = q_i8.numpy().tobytes()
 
-                aligned_off = align_up(cur_pos, ALIGN)
+                aligned_off = align_up(cur_pos, shard_align)
                 if aligned_off > cur_pos:
                     cur_f.write(b"\x00" * (aligned_off - cur_pos))
                     cur_pos = aligned_off
@@ -1259,9 +1277,12 @@ def build_ple_int8(src_v12d_dir: Path, hf_dir: Path, out_dir: Path) -> dict:
                 new_lines.append(f"shard {rel_name} {cur_pos} {rows}")
                 cur_pos += len(out_bytes)
                 total_bytes += len(out_bytes)
+            tail_off = align_up(cur_pos, shard_align)
+            if tail_off > cur_pos:
+                cur_f.write(b"\x00" * (tail_off - cur_pos))
 
     (out_dir / "ple_table.txt").write_text("\n".join(new_lines) + "\n")
-    return {"shards": len(shard_entries), "files": 10, "bytes": total_bytes, "elapsed_s": round(time.time() - t0, 2)}
+    return {"shards": len(shard_entries), "files": num_files, "bytes": total_bytes, "elapsed_s": round(time.time() - t0, 2)}
 
 
 class ContribWeightWriter:
@@ -3014,6 +3035,7 @@ def _prepare_procedural_base_assets(
     capacity: ContextCapacity | None = None,
     linear_bits: int | None = None,
     clean_package: bool = False,
+    ple_num_files: int = 1,
 ) -> tuple[onnx.ModelProto, Path | None, gb.TargetArchSpec, gb.DFlashArchSpec]:
     """Procedurally build or link non-QMoE `.data` / `ple/` banks and construct `embedding.onnx`, `dflash2.onnx`,
     and the initial target `model.onnx` `ModelProto` directly from `hf_dir` and `dflash_dir`.
@@ -3031,19 +3053,26 @@ def _prepare_procedural_base_assets(
     )
     common_non_qmoe_files = (
         "embedding.onnx.data",
-        "dflash2.onnx.data",
         "ple_table.txt",
         "weights_pool.txt",
+    )
+    has_reusable_ple = (
+        reuse_banks_from is not None
+        and ((reuse_banks_from / "ple").is_dir() or (reuse_banks_from / "ple_int8.data").is_file())
     )
     can_reuse = (
         reuse_banks_from is not None
         and reuse_banks_from.is_dir()
         and all((reuse_banks_from / fn).is_file() for fn in common_non_qmoe_files)
         and (
+            (reuse_banks_from / "dflash2.onnx.data").is_file()
+            or (reuse_banks_from / "model.onnx.data").is_file()
+        )
+        and (
             all((reuse_banks_from / fn).is_file() for fn in split_non_qmoe_files)
             or (reuse_banks_from / "model.onnx.data").is_file()
         )
-        and (reuse_banks_from / "ple").is_dir()
+        and has_reusable_ple
     )
     if can_reuse and req_ckpt_fp is not None and (reuse_banks_from / "bank_metadata.json").is_file():
         recorded_fp = json.loads((reuse_banks_from / "bank_metadata.json").read_text(encoding="utf-8")).get(
@@ -3076,15 +3105,22 @@ def _prepare_procedural_base_assets(
     if can_reuse:
         validate_reused_positions(bank_src, tensor_locations)
         for fn in common_non_qmoe_files:
-            if fn == "weights_pool.txt":
+            if fn in ("weights_pool.txt", "ple_table.txt"):
                 shutil.copy2(bank_src / fn, out_pkg / fn)
             else:
                 link_file(bank_src / fn, out_pkg / fn, copy=copy)
+        if (bank_src / "dflash2.onnx.data").is_file():
+            link_file(bank_src / "dflash2.onnx.data", out_pkg / "dflash2.onnx.data", copy=copy)
         if all((bank_src / fn).is_file() for fn in split_non_qmoe_files):
             for fn in split_non_qmoe_files:
                 link_file(bank_src / fn, out_pkg / fn, copy=copy)
         elif (bank_src / "model.onnx.data").is_file():
             writers = {fn: gb.BinaryBlobWriter(out_pkg / fn) for fn in split_non_qmoe_files}
+            df_writer = (
+                gb.BinaryBlobWriter(out_pkg / "dflash2.onnx.data")
+                if not (bank_src / "dflash2.onnx.data").is_file()
+                else None
+            )
             try:
                 with open(bank_src / "model.onnx.data", "rb") as f_cons:
                     for t_name, meta in list(tensor_locations.items()):
@@ -3092,6 +3128,11 @@ def _prepare_procedural_base_assets(
                             continue
                         f_cons.seek(int(meta["offset"]))
                         raw = f_cons.read(int(meta["length"]))
+                        if df_writer is not None and (t_name.startswith("dflash2.") or t_name.startswith("/dflash2/")):
+                            tensor_locations[t_name] = df_writer.write_aligned(
+                                raw, int(meta["dtype"]), list(meta["dims"])
+                            )
+                            continue
                         if ".qweight" in t_name:
                             dst_fn = "matmul_int8.data"
                         elif ".scales" in t_name:
@@ -3108,14 +3149,20 @@ def _prepare_procedural_base_assets(
             finally:
                 for w in writers.values():
                     w.close()
+                if df_writer is not None:
+                    df_writer.close()
         if not clean_package:
             for tsv_name in ("model.onnx.matmulnbits_fpa_intb.tsv", "dflash2.onnx.matmulnbits_fpa_intb.tsv"):
                 tsv = bank_src / tsv_name
                 if tsv.is_file():
                     shutil.copy2(tsv, out_pkg / tsv.name)
-        for p in sorted((bank_src / "ple").iterdir()):
-            if p.is_file():
-                link_file(p, out_pkg / "ple" / p.name, copy=copy)
+        if (bank_src / "ple_int8.data").is_file():
+            link_file(bank_src / "ple_int8.data", out_pkg / "ple_int8.data", copy=copy)
+        if (bank_src / "ple").is_dir():
+            (out_pkg / "ple").mkdir(exist_ok=True)
+            for p in sorted((bank_src / "ple").iterdir()):
+                if p.is_file():
+                    link_file(p, out_pkg / "ple" / p.name, copy=copy)
         for tok_fn in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "generation_config.json"):
             if clean_package and is_clean_package_removable_file(tok_fn):
                 continue
@@ -3213,7 +3260,9 @@ def _prepare_procedural_base_assets(
         emb_locs = gb.build_embedding_from_hf(
             hf_loader, out_pkg, vocab_size=arch.vocab_size, hidden_size=arch.hidden_size
         )
-        gb.build_ple_int8_from_hf(hf_loader, out_pkg, eos_token_id=arch.eos_token_id, arch=arch)
+        gb.build_ple_int8_from_hf(
+            hf_loader, out_pkg, eos_token_id=arch.eos_token_id, arch=arch, num_files=ple_num_files
+        )
         target_locs, embedded_weights = gb.build_target_non_qmoe_from_hf(
             hf_loader,
             out_pkg,
@@ -3380,6 +3429,7 @@ def build_rc5_package(
     linear_bits: int | None = None,
     clean_package: bool = False,
     _defer_clean_finalize: bool = False,
+    ple_num_files: int = 1,
 ) -> dict:
     """Build one self-contained Qwen3.8-Flash-Next RC5 `(x INT4 + y INT3 + z INT2)` package supporting GPU & QMoE offload."""
     t0 = time.time()
@@ -3458,6 +3508,8 @@ def build_rc5_package(
     for subdir in ("provider", "ple"):
         if clean_package and subdir == "provider":
             continue
+        if subdir == "ple" and base_pkg_resolved is None and ple_num_files == 1:
+            continue
         if base_pkg_resolved is None or (base_pkg_resolved / subdir).exists() or subdir == "provider":
             (out_pkg / subdir).mkdir(exist_ok=True)
 
@@ -3482,6 +3534,7 @@ def build_rc5_package(
             capacity=capacity,
             linear_bits=linear_bits,
             clean_package=clean_package,
+            ple_num_files=ple_num_files,
         )
         fused_routers = arch.num_hidden_layers
 
@@ -4159,6 +4212,9 @@ def export_clean_package(
     offload_placement: str = "adaptive",
     device_expert_bytes: str | None = None,
     host_expert_bytes: str | None = None,
+    external_data_layout: str = "per-model",
+    consolidate_data_files: bool = True,
+    ple_num_files: int | None = None,
 ) -> dict:
     """Export a clean runtime-only model package from an existing built Qwen3.8-Flash-Next package directory.
 
@@ -4350,6 +4406,17 @@ def export_clean_package(
         link_file(src_files[rel], out_resolved / rel, copy=copy)
 
     (out_resolved / "genai_config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+    want_ple_consolidate = external_data_layout in ("per-model", "minimal") or ple_num_files == 1
+    if consolidate_data_files or external_data_layout in ("per-model", "minimal"):
+        consolidate_package_external_data(
+            out_resolved,
+            "model.onnx.data",
+            include_bank_metadata=False,
+            include_dflash=(external_data_layout == "minimal"),
+            consolidate_ple=want_ple_consolidate,
+        )
+    elif want_ple_consolidate:
+        consolidate_ple_data_files(out_resolved)
     finalize_clean_package_dir(out_resolved, tactic_cache_dir=tactic_cache_dir)
     changed = sorted(
         rel for rel, src_p in src_files.items() if (src_p.stat().st_size, src_p.stat().st_mtime_ns) != src_stats[rel]
@@ -4609,7 +4676,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.cache_layout,
             )
         pcfg = resolve_precision_config(args)
-        if capacity is not None and pcfg.to_dict() != PrecisionConfig().to_dict():
+        if capacity is not None and pcfg.is_non_default():
             raise ValueError("Configurable RoPE/context exports currently support only default component precision")
         if args.base_pkg is not None and capacity is not None:
             raise ValueError("Use --reuse-banks-from for configurable RoPE/context export, not --base-pkg")
@@ -4670,6 +4737,9 @@ def main(argv: list[str] | None = None) -> int:
                 offload_placement=args.offload_placement,
                 device_expert_bytes=args.device_expert_bytes,
                 host_expert_bytes=args.host_expert_bytes,
+                external_data_layout=pcfg.external_data_layout,
+                consolidate_data_files=pcfg.consolidate_data_files,
+                ple_num_files=pcfg.ple_num_files,
             )
         except (ValueError, OSError) as exc:
             parser.error(str(exc))
@@ -4763,7 +4833,7 @@ def main(argv: list[str] | None = None) -> int:
                 if spec.get("emit_1m_yarn_variant") and args.emit_1m_yarn_variant is None:
                     spec_args.emit_1m_yarn_variant = True
                 pcfg = resolve_precision_config(spec_args)
-            if capacity is not None and pcfg.to_dict() != PrecisionConfig().to_dict():
+            if capacity is not None and pcfg.is_non_default():
                 raise ValueError("Configurable RoPE/context exports currently support only default component precision")
             job_pcfgs.append(pcfg)
     except ValueError as e:
@@ -4783,7 +4853,7 @@ def main(argv: list[str] | None = None) -> int:
         if eff_kl_mode == "auto" and pcfg.gdn_precision == "fp32":
             eff_kl_mode = "auto_fp32"
         eff_clean = bool(args.clean_package or spec.get("clean_package"))
-        defer_clean = eff_clean and (pcfg.is_non_default() or multi_job_reuse)
+        defer_clean = eff_clean and (pcfg.is_non_default() or pcfg.wants_consolidation() or multi_job_reuse)
         build_rc5_package(
             out_pkg=out_dir,
             base_pkg=args.base_pkg,
@@ -4826,6 +4896,7 @@ def main(argv: list[str] | None = None) -> int:
             linear_bits=args.linear_bits,
             clean_package=eff_clean,
             _defer_clean_finalize=defer_clean,
+            ple_num_files=pcfg.effective_ple_num_files(),
         )
         if pcfg.is_non_default():
             apply_precision_config_to_package(
@@ -4836,6 +4907,21 @@ def main(argv: list[str] | None = None) -> int:
                 tactic_cache_dir=args.tactic_cache_dir,
                 _defer_clean_finalize=multi_job_reuse,
             )
+        elif pcfg.wants_consolidation():
+            keep_bank_meta = not eff_clean or multi_job_reuse
+            want_ple = pcfg.external_data_layout in ("per-model", "minimal") or pcfg.ple_num_files == 1
+            if pcfg.consolidate_data_files or pcfg.external_data_layout in ("per-model", "minimal"):
+                consolidate_package_external_data(
+                    out_dir,
+                    "model.onnx.data",
+                    include_bank_metadata=keep_bank_meta,
+                    include_dflash=(pcfg.external_data_layout == "minimal"),
+                    consolidate_ple=want_ple,
+                )
+            elif want_ple:
+                consolidate_ple_data_files(out_dir)
+            if eff_clean and not multi_job_reuse:
+                finalize_clean_package_dir(out_dir, tactic_cache_dir=args.tactic_cache_dir)
         if first_built_out is None:
             first_built_out = out_dir
 

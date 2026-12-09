@@ -90,7 +90,9 @@ class PrecisionConfig:
     emit_int8kv_variant: bool = False
     # emit model_1m.onnx (YaRN-4, 1M context capacity) coexisting alongside model.onnx (256K Standard RoPE)
     emit_1m_yarn_variant: bool = False
-    consolidate_data_files: bool = False  # consolidate target .data files into a single model.onnx.data
+    consolidate_data_files: bool = True  # consolidate external .data files by default
+    external_data_layout: str = "per-model"  # separate | per-model | minimal
+    ple_num_files: int | None = None  # optional INT8 PLE file count (1..128; defaults to 1 under per-model/minimal, 10 under separate)
     engram_gguf_path: Path | None = None
 
     def is_non_default(self) -> bool:
@@ -107,8 +109,19 @@ class PrecisionConfig:
             or self.small_weights_source not in ("default", "gguf")
             or self.emit_int8kv_variant
             or self.emit_1m_yarn_variant
-            or self.consolidate_data_files
         )
+
+    def wants_consolidation(self) -> bool:
+        return (
+            self.consolidate_data_files
+            or self.external_data_layout in ("per-model", "minimal")
+            or self.ple_num_files == 1
+        )
+
+    def effective_ple_num_files(self) -> int:
+        if self.ple_num_files is not None:
+            return int(self.ple_num_files)
+        return 1 if self.external_data_layout in ("per-model", "minimal") else 10
 
     def validate(self) -> None:
         if self.qsa_qkv_dtype != "default" and self.indexer_dtype != "fp32":
@@ -116,6 +129,12 @@ class PrecisionConfig:
                 f"--qsa-qkv-dtype {self.qsa_qkv_dtype} requires --indexer-dtype fp32 (got {self.indexer_dtype}): "
                 "the FP16 QSA projections replace the fused INT8 SplitQsa projection that also produces the indexer projection"
             )
+        if self.external_data_layout not in ("separate", "per-model", "minimal"):
+            raise ValueError(
+                f"--external-data-layout must be one of separate, per-model, minimal (got {self.external_data_layout!r})"
+            )
+        if self.ple_num_files is not None and not (1 <= int(self.ple_num_files) <= 128):
+            raise ValueError(f"--ple-num-files must be between 1 and 128 (got {self.ple_num_files})")
 
     def to_dict(self) -> dict[str, object]:
         d = dataclasses.asdict(self)
@@ -256,6 +275,23 @@ def add_precision_cli_args(ap: argparse.ArgumentParser) -> None:
         default=None,
         help="Do not consolidate target decoder external .data files into model.onnx.data",
     )
+    grp.add_argument(
+        "--external-data-layout",
+        choices=("separate", "per-model", "minimal"),
+        default=None,
+        help=(
+            "Control external .data file consolidation (default: 'per-model'): 'per-model' (1 .data file per "
+            "component: model.onnx.data, dflash2.onnx.data, embedding.onnx.data, and 1 64 KiB-aligned PLE .data file), "
+            "'minimal' (merge target + dflash2 into model.onnx.data, keep embedding.onnx.data for UVA mapping, and "
+            "1 64 KiB-aligned PLE .data file — 3 .data files total), or 'separate' (keep per-bank .data files)"
+        ),
+    )
+    grp.add_argument(
+        "--ple-num-files",
+        type=int,
+        default=None,
+        help="Number of INT8 PLE shard .data files to emit (1..128; defaults to 1 under per-model/minimal layout, 10 otherwise)",
+    )
 
 
 def resolve_precision_config(args: argparse.Namespace) -> PrecisionConfig:
@@ -342,10 +378,114 @@ def resolve_precision_config(args: argparse.Namespace) -> PrecisionConfig:
         cfg.emit_1m_yarn_variant = bool(args.emit_1m_yarn_variant)
     if getattr(args, "consolidate_data_files", None) is not None:
         cfg.consolidate_data_files = bool(args.consolidate_data_files)
+        if not cfg.consolidate_data_files and getattr(args, "external_data_layout", None) is None:
+            cfg.external_data_layout = "separate"
+    if getattr(args, "external_data_layout", None) is not None:
+        cfg.external_data_layout = str(args.external_data_layout)
+        if cfg.external_data_layout in ("per-model", "minimal"):
+            cfg.consolidate_data_files = True
+        elif getattr(args, "consolidate_data_files", None) is None:
+            cfg.consolidate_data_files = False
+    if getattr(args, "ple_num_files", None) is not None:
+        cfg.ple_num_files = int(args.ple_num_files)
     if getattr(args, "engram_gguf", None) is not None:
         cfg.engram_gguf_path = args.engram_gguf
     cfg.validate()
     return cfg
+
+
+PLE_SSD_ALIGN = 65536  # 64 KiB: aligns with Windows MapViewOfFile granularity, Linux 4K/64K pages, and NVMe SSD blocks
+
+
+def consolidate_ple_data_files(
+    pkg_dir: Path,
+    target_ple_name: str = "ple_int8.data",
+    *,
+    shard_align: int = PLE_SSD_ALIGN,
+) -> dict[str, object]:
+    """Merge multi-file PLE `.data` shards referenced by `ple_table.txt` into a single `shard_align`-byte aligned file.
+
+    Default alignment is `65536` bytes (64 KiB) to match Windows `MapViewOfFile` allocation granularity, Linux
+    4 KiB / 64 KiB pages, and NVMe SSD direct-read boundaries. Single-file PLE tables (such as `ple_iq4_nl.data`
+    or `.gguf`) are left untouched.
+    """
+    ple_table_path = pkg_dir / "ple_table.txt"
+    if not ple_table_path.is_file():
+        return {"consolidated": False}
+
+    raw_lines = ple_table_path.read_text(encoding="utf-8").splitlines()
+    head_dim = 0
+    fmt = "int8"
+    shard_entries: list[tuple[int, str, int, int]] = []
+    for idx, ln in enumerate(raw_lines):
+        parts = ln.split()
+        if not parts:
+            continue
+        if parts[0] == "head_dim" and len(parts) >= 2:
+            head_dim = int(parts[1])
+        elif parts[0] == "format" and len(parts) >= 2:
+            fmt = parts[1].lower()
+        elif parts[0] == "shard" and len(parts) >= 4:
+            shard_entries.append((idx, parts[1], int(parts[2]), int(parts[3])))
+
+    if not shard_entries or head_dim <= 0:
+        return {"consolidated": False}
+
+    src_files = {rel for _, rel, _, _ in shard_entries}
+    if any(rel.endswith(".gguf") for rel in src_files):
+        return {"consolidated": False}
+    if len(src_files) <= 1:
+        return {"consolidated": False}
+
+    if fmt == "iq4_nl":
+        row_bytes = (head_dim // 32) * 18
+    elif fmt == "q8_0":
+        row_bytes = (head_dim // 32) * 34
+    else:
+        row_bytes = head_dim
+
+    tmp_path = pkg_dir / f"{target_ple_name}.tmp.{os.getpid()}"
+    new_lines = list(raw_lines)
+    cur_off = 0
+    try:
+        with open(tmp_path, "wb") as out_f:
+            out_fd = out_f.fileno()
+            for line_idx, rel, off, rows in shard_entries:
+                pad = (shard_align - (cur_off % shard_align)) % shard_align
+                if pad > 0:
+                    write_all(out_fd, b"\x00" * pad)
+                    cur_off += pad
+                nbytes = rows * row_bytes
+                append_file_range(out_fd, pkg_dir / rel, off, nbytes)
+                new_lines[line_idx] = f"shard {target_ple_name} {cur_off} {rows}"
+                cur_off += nbytes
+            tail_pad = (shard_align - (cur_off % shard_align)) % shard_align
+            if tail_pad > 0:
+                write_all(out_fd, b"\x00" * tail_pad)
+                cur_off += tail_pad
+        tmp_path.replace(pkg_dir / target_ple_name)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink()
+
+    write_text_replacing(ple_table_path, "\n".join(new_lines) + "\n")
+
+    removed_files: list[str] = []
+    for rel in sorted(src_files - {target_ple_name}):
+        p_old = pkg_dir / rel
+        if p_old.exists() or p_old.is_symlink():
+            p_old.unlink()
+            removed_files.append(rel)
+    ple_dir = pkg_dir / "ple"
+    if ple_dir.is_dir() and not any(ple_dir.iterdir()):
+        ple_dir.rmdir()
+
+    return {
+        "consolidated": True,
+        "target_ple_file": target_ple_name,
+        "total_bytes": cur_off,
+        "removed_files": removed_files,
+    }
 
 
 def consolidate_package_external_data(
@@ -353,26 +493,28 @@ def consolidate_package_external_data(
     target_data_name: str = "model.onnx.data",
     *,
     include_bank_metadata: bool = True,
+    include_dflash: bool = False,
+    consolidate_ple: bool = False,
 ) -> dict[str, object]:
-    """Consolidate all target decoder external `.data` files into a single `4096`-byte page-aligned `model.onnx.data` file,
-    leaving only:
-      - `embedding.onnx` + `embedding.onnx.data`
-      - `dflash2.onnx` + `dflash2.onnx.data`
-      - `model.onnx` (+ `model_int8kv.onnx` and context-tier `model_*.onnx`) + `model.onnx.data`
+    """Consolidate external `.data` files in `pkg_dir` into `4096`-byte page-aligned blob(s).
 
-    The data files referenced by the decoder graphs (`model.onnx` and every `model_*.onnx` variant) are merged, including an
-    existing `target_data_name`, whose slices are relocated as well. All other graphs of the package and `weights_pool.txt` are
-    rewritten wherever they reference a merged file, so no file that is still referenced is removed.
+    - Default (`include_dflash=False`): merges all target decoder `.data` files into `model.onnx.data` and folds any
+      auxiliary `.data` files referenced only by `dflash2.onnx` (e.g., `dflash2_lmhead_*.data`) into `dflash2.onnx.data`.
+    - Minimal (`include_dflash=True`): merges both target decoder and `dflash2.onnx` external `.data` files into a single
+      `model.onnx.data`, keeping `embedding.onnx.data` separate (required for zero-copy UVA exact-size mapping).
+    - With `consolidate_ple=True`: also merges multi-file PLE shards (`ple/ple_int8_00..09.data`) into `ple_int8.data`.
     """
     model_path = pkg_dir / "model.onnx"
     if not model_path.exists():
         return {"consolidated": False}
 
     decoder_paths = [model_path, *sorted(pkg_dir.glob("model_*.onnx"))]
+    dflash_path = pkg_dir / "dflash2.onnx"
     other_paths = sorted(p for p in pkg_dir.glob("*.onnx") if p not in decoder_paths)
     graphs = {p: onnx.load(str(p), load_external_data=False) for p in decoder_paths + other_paths}
 
-    keep_separate = {"embedding.onnx.data", "dflash2.onnx.data"}
+    keep_separate = {"embedding.onnx.data"} if include_dflash else {"embedding.onnx.data", "dflash2.onnx.data"}
+    merge_source_paths = [*decoder_paths, dflash_path] if (include_dflash and dflash_path in graphs) else decoder_paths
     slices_ordered: list[tuple[str, int, int]] = []
     seen_slices: set[tuple[str, int, int]] = set()
     old_files: set[str] = set()
@@ -387,7 +529,7 @@ def consolidate_package_external_data(
             if t.data_location == TensorProto.EXTERNAL:
                 yield t, {kv.key: kv.value for kv in t.external_data}
 
-    for p in decoder_paths:
+    for p in merge_source_paths:
         for _t, ext in external_inits(graphs[p]):
             loc = ext.get("location", "")
             if not loc or loc in keep_separate or loc.endswith(".gguf") or "/" in loc:
@@ -395,6 +537,8 @@ def consolidate_package_external_data(
             old_files.add(loc)
             add_slice((loc, int(ext.get("offset", 0)), int(ext["length"])))
     for p in other_paths:
+        if p in merge_source_paths:
+            continue
         for _t, ext in external_inits(graphs[p]):
             loc = ext.get("location", "")
             if loc in old_files:
@@ -417,93 +561,164 @@ def consolidate_package_external_data(
             if loc in old_files and (pkg_dir / loc).is_file():
                 add_slice((loc, int(meta.get("offset", 0)), int(meta.get("length", 0))))
 
-    if not old_files - {target_data_name}:
-        return {"consolidated": False}
-
     page_align = 4096
-    tmp_data_path = pkg_dir / f"{target_data_name}.tmp.{os.getpid()}"
-    slice_new_offset: dict[tuple[str, int, int], int] = {}
+    did_target_merge = bool(old_files - {target_data_name})
+    removed_files: list[str] = []
     cur_off = 0
-    try:
-        with open(tmp_data_path, "wb") as out_f:
-            out_fd = out_f.fileno()
-            for loc, off, length in slices_ordered:
-                pad = (page_align - (cur_off % page_align)) % page_align
-                if pad > 0:
-                    write_all(out_fd, b"\x00" * pad)
-                    cur_off += pad
-                slice_new_offset[(loc, off, length)] = cur_off
-                append_file_range(out_fd, pkg_dir / loc, off, length)
-                cur_off += length
-            tail_pad = (page_align - (cur_off % page_align)) % page_align
-            if tail_pad > 0:
-                write_all(out_fd, b"\x00" * tail_pad)
-                cur_off += tail_pad
-        tmp_data_path.replace(pkg_dir / target_data_name)
-    finally:
-        if tmp_data_path.exists():
-            tmp_data_path.unlink()
 
-    def rewrite_proto_inits(m_proto: onnx.ModelProto) -> bool:
-        changed = False
-        for t, ext in external_inits(m_proto):
+    if did_target_merge:
+        tmp_data_path = pkg_dir / f"{target_data_name}.tmp.{os.getpid()}"
+        slice_new_offset: dict[tuple[str, int, int], int] = {}
+        try:
+            with open(tmp_data_path, "wb") as out_f:
+                out_fd = out_f.fileno()
+                for loc, off, length in slices_ordered:
+                    pad = (page_align - (cur_off % page_align)) % page_align
+                    if pad > 0:
+                        write_all(out_fd, b"\x00" * pad)
+                        cur_off += pad
+                    slice_new_offset[(loc, off, length)] = cur_off
+                    append_file_range(out_fd, pkg_dir / loc, off, length)
+                    cur_off += length
+                tail_pad = (page_align - (cur_off % page_align)) % page_align
+                if tail_pad > 0:
+                    write_all(out_fd, b"\x00" * tail_pad)
+                    cur_off += tail_pad
+            tmp_data_path.replace(pkg_dir / target_data_name)
+        finally:
+            if tmp_data_path.exists():
+                tmp_data_path.unlink()
+
+        def rewrite_proto_inits(m_proto: onnx.ModelProto, file_set: set[str], dst_name: str, off_map: dict) -> bool:
+            changed = False
+            for t, ext in external_inits(m_proto):
+                loc = ext.get("location", "")
+                if loc not in file_set:
+                    continue
+                key = (loc, int(ext.get("offset", 0)), int(ext["length"]))
+                del t.external_data[:]
+                for k, v in (
+                    ("location", dst_name),
+                    ("offset", str(off_map[key])),
+                    ("length", str(key[2])),
+                ):
+                    entry = t.external_data.add()
+                    entry.key = k
+                    entry.value = v
+                changed = True
+            return changed
+
+        for p, m_proto in graphs.items():
+            if rewrite_proto_inits(m_proto, old_files, target_data_name, slice_new_offset):
+                save_model_replacing(m_proto, p)
+
+        if pool_lines:
+            new_pool_lines: list[str] = []
+            for ln in pool_lines:
+                parts = ln.split()
+                if len(parts) >= 8 and parts[0] == "pool" and parts[-1] in old_files:
+                    key = (parts[-1], int(parts[3]), int(parts[4]))
+                    parts[3] = str(slice_new_offset[key])
+                    parts[-1] = target_data_name
+                    new_pool_lines.append(" ".join(parts))
+                else:
+                    new_pool_lines.append(ln)
+            pool_lines = new_pool_lines
+            write_text_replacing(pool_path, "\n".join(pool_lines) + "\n")
+
+        if bank_meta_data is not None:
+            for meta in bank_meta_data.get("tensor_locations", {}).values():
+                loc = str(meta.get("location", ""))
+                if loc in old_files:
+                    key = (loc, int(meta.get("offset", 0)), int(meta.get("length", 0)))
+                    if key in slice_new_offset:
+                        meta["location"] = target_data_name
+                        meta["offset"] = slice_new_offset[key]
+            write_text_replacing(bank_meta_path, json.dumps(bank_meta_data, indent=2) + "\n")
+
+        removed_files.extend(sorted(old_files - {target_data_name}))
+        for loc in removed_files:
+            p_old = pkg_dir / loc
+            if p_old.exists() or p_old.is_symlink():
+                p_old.unlink()
+
+    # In per-model mode (`include_dflash=False`), also fold any extra dflash2-only .data files
+    # (e.g. `dflash2_lmhead_int4_sm80.data`) into `dflash2.onnx.data`.
+    did_dflash_merge = False
+    if not include_dflash and dflash_path in graphs:
+        df_files: set[str] = set()
+        df_slices: list[tuple[str, int, int]] = []
+        df_seen: set[tuple[str, int, int]] = set()
+        for _t, ext in external_inits(graphs[dflash_path]):
             loc = ext.get("location", "")
-            if loc not in old_files:
+            if not loc or loc in (target_data_name, "embedding.onnx.data") or loc.endswith(".gguf") or "/" in loc:
                 continue
+            df_files.add(loc)
             key = (loc, int(ext.get("offset", 0)), int(ext["length"]))
-            del t.external_data[:]
-            for k, v in (
-                ("location", target_data_name),
-                ("offset", str(slice_new_offset[key])),
-                ("length", str(key[2])),
-            ):
-                entry = t.external_data.add()
-                entry.key = k
-                entry.value = v
-            changed = True
-        return changed
+            if key not in df_seen:
+                df_seen.add(key)
+                df_slices.append(key)
+        if df_files - {"dflash2.onnx.data"}:
+            df_tmp = pkg_dir / f"dflash2.onnx.data.tmp.{os.getpid()}"
+            df_off_map: dict[tuple[str, int, int], int] = {}
+            df_off = 0
+            try:
+                with open(df_tmp, "wb") as out_f:
+                    out_fd = out_f.fileno()
+                    for loc, off, length in df_slices:
+                        pad = (page_align - (df_off % page_align)) % page_align
+                        if pad > 0:
+                            write_all(out_fd, b"\x00" * pad)
+                            df_off += pad
+                        df_off_map[(loc, off, length)] = df_off
+                        append_file_range(out_fd, pkg_dir / loc, off, length)
+                        df_off += length
+                df_tmp.replace(pkg_dir / "dflash2.onnx.data")
+            finally:
+                if df_tmp.exists():
+                    df_tmp.unlink()
+            for t, ext in external_inits(graphs[dflash_path]):
+                loc = ext.get("location", "")
+                if loc not in df_files:
+                    continue
+                key = (loc, int(ext.get("offset", 0)), int(ext["length"]))
+                del t.external_data[:]
+                for k, v in (
+                    ("location", "dflash2.onnx.data"),
+                    ("offset", str(df_off_map[key])),
+                    ("length", str(key[2])),
+                ):
+                    entry = t.external_data.add()
+                    entry.key = k
+                    entry.value = v
+            save_model_replacing(graphs[dflash_path], dflash_path)
+            for loc in sorted(df_files - {"dflash2.onnx.data"}):
+                p_old = pkg_dir / loc
+                if p_old.exists() or p_old.is_symlink():
+                    p_old.unlink()
+                removed_files.append(loc)
+            did_dflash_merge = True
 
-    for p, m_proto in graphs.items():
-        if rewrite_proto_inits(m_proto):
-            save_model_replacing(m_proto, p)
+    ple_info: dict[str, object] = {"consolidated": False}
+    if consolidate_ple:
+        ple_info = consolidate_ple_data_files(pkg_dir)
+        if ple_info.get("consolidated"):
+            removed_files.extend(ple_info.get("removed_files", []))
 
-    if pool_lines:
-        new_pool_lines: list[str] = []
-        for ln in pool_lines:
-            parts = ln.split()
-            if len(parts) >= 8 and parts[0] == "pool" and parts[-1] in old_files:
-                key = (parts[-1], int(parts[3]), int(parts[4]))
-                parts[3] = str(slice_new_offset[key])
-                parts[-1] = target_data_name
-                new_pool_lines.append(" ".join(parts))
-            else:
-                new_pool_lines.append(ln)
-        write_text_replacing(pool_path, "\n".join(new_pool_lines) + "\n")
-
-    if bank_meta_data is not None:
-        for meta in bank_meta_data.get("tensor_locations", {}).values():
-            loc = str(meta.get("location", ""))
-            if loc in old_files:
-                key = (loc, int(meta.get("offset", 0)), int(meta.get("length", 0)))
-                if key in slice_new_offset:
-                    meta["location"] = target_data_name
-                    meta["offset"] = slice_new_offset[key]
-        write_text_replacing(bank_meta_path, json.dumps(bank_meta_data, indent=2) + "\n")
-
-    removed_files = sorted(old_files - {target_data_name})
-    for loc in removed_files:
-        p_old = pkg_dir / loc
-        if p_old.exists() or p_old.is_symlink():
-            p_old.unlink()
-
-    if bank_meta_path.is_file():
+    if bank_meta_path.is_file() and (did_target_merge or did_dflash_merge):
         sync_bank_metadata_from_models(pkg_dir)
+
+    any_consolidated = did_target_merge or did_dflash_merge or bool(ple_info.get("consolidated"))
+    if not any_consolidated:
+        return {"consolidated": False}
 
     return {
         "consolidated": True,
         "target_data_file": target_data_name,
         "total_bytes": cur_off,
-        "removed_files": removed_files,
+        "removed_files": sorted(set(removed_files)),
+        "include_dflash": include_dflash,
+        "ple_consolidation": ple_info,
     }
 
 
@@ -1767,17 +1982,22 @@ def apply_precision_config_to_package(
     if pcfg.emit_1m_yarn_variant:
         emitted_1m_onnx = emit_coexisting_1m_yarn_variant(pkg_dir, model_proto=model)
 
-    # 7. Optionally consolidate all target external .data files into model.onnx.data
+    # 7. Optionally consolidate external .data files (and PLE shards)
     consolidation_info = None
     keep_bank_meta = not clean_package or _defer_clean_finalize
     if (pkg_dir / "bank_metadata.json").is_file() and keep_bank_meta:
         sync_bank_metadata_from_models(pkg_dir)
-    if pcfg.consolidate_data_files:
+    want_ple_consolidate = pcfg.external_data_layout in ("per-model", "minimal") or pcfg.ple_num_files == 1
+    if pcfg.consolidate_data_files or pcfg.external_data_layout in ("per-model", "minimal"):
         consolidation_info = consolidate_package_external_data(
             pkg_dir,
             "model.onnx.data",
             include_bank_metadata=keep_bank_meta,
+            include_dflash=(pcfg.external_data_layout == "minimal"),
+            consolidate_ple=want_ple_consolidate,
         )
+    elif want_ple_consolidate:
+        consolidation_info = consolidate_ple_data_files(pkg_dir)
 
     # Copy tactic cache TSV for model_int8kv.onnx if model.onnx tactic cache exists
     if emitted_int8kv_onnx is not None and not clean_package:

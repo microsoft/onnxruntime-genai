@@ -2496,10 +2496,19 @@ def build_ple_int8_from_hf(
     *,
     arch: TargetArchSpec = DEFAULT_TARGET_ARCH,
     ple_scale: float | None = None,
+    num_files: int = 1,
+    shard_align: int = 65536,
 ) -> None:
-    """Quantize all 128 PLE n-gram shards from `hf_loader` to `ple/ple_int8_00..09.data` and write `ple_table.txt`."""
-    ple_dir = out_dir / "ple"
-    ple_dir.mkdir(parents=True, exist_ok=True)
+    """Quantize all 128 PLE n-gram shards from `hf_loader` to INT8 `.data` file(s) and write `ple_table.txt`.
+
+    Defaults to a single 64 KiB-aligned `ple_int8.data` file (`num_files=1`, `shard_align=65536`) for optimal
+    Windows `MapViewOfFile` / Linux page / NVMe SSD read alignment. Pass `num_files=10` for the legacy
+    `ple/ple_int8_00..09.data` layout.
+    """
+    if not (1 <= num_files <= 128):
+        raise ValueError(f"num_files must be between 1 and 128, got {num_files}")
+    if num_files > 1:
+        (out_dir / "ple").mkdir(parents=True, exist_ok=True)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     ple_layer = arch.ple_layer_id
     ple_pfx = f"model.language_model.layers.{ple_layer}.ple.ple_embedding"
@@ -2540,7 +2549,8 @@ def build_ple_int8_from_hf(
         "offset " + " ".join(str(x) for x in offsets),
     ]
 
-    shards_per_file = [13] * 8 + [12] * 2
+    base_count, rem = divmod(128, num_files)
+    shards_per_file = [base_count + (1 if idx < rem else 0) for idx in range(num_files)]
     file_idx = 0
     in_file_count = 0
     cur_f = None
@@ -2551,7 +2561,7 @@ def build_ple_int8_from_hf(
     try:
         for s in range(128):
             if cur_f is None:
-                cur_rel = f"ple/ple_int8_{file_idx:02d}.data"
+                cur_rel = "ple_int8.data" if num_files == 1 else f"ple/ple_int8_{file_idx:02d}.data"
                 cur_f = open(out_dir / cur_rel, "wb")  # noqa: SIM115
                 cur_off = 0
                 in_file_count = 0
@@ -2563,11 +2573,21 @@ def build_ple_int8_from_hf(
             rows, _width = int(t.shape[0]), int(t.shape[1])
             q_i8 = torch.round(t.float() * inv_scale).clamp(-127.0, 127.0).to(torch.int8).cpu().numpy()
             raw_bytes = q_i8.tobytes()
+            if shard_align > 1:
+                pad = (shard_align - (cur_off % shard_align)) % shard_align
+                if pad > 0:
+                    cur_f.write(b"\x00" * pad)
+                    cur_off += pad
             cur_f.write(raw_bytes)
             lines.append(f"shard {cur_rel} {cur_off} {rows}")
             cur_off += len(raw_bytes)
             in_file_count += 1
             if in_file_count == shards_per_file[file_idx]:
+                if shard_align > 1:
+                    tail_pad = (shard_align - (cur_off % shard_align)) % shard_align
+                    if tail_pad > 0:
+                        cur_f.write(b"\x00" * tail_pad)
+                        cur_off += tail_pad
                 cur_f.close()
                 cur_f = None
                 file_idx += 1

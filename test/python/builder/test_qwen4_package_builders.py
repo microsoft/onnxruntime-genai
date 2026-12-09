@@ -3033,6 +3033,150 @@ def test_fuse_dsa_qknorm_rotary_gate_and_precision_preserves_output_gate(builder
     assert dsa.output[0] == "final_out"
 
 
+def test_external_data_consolidation_per_model_minimal_and_ple_64k_alignment(builders, tmp_path):
+    prec = builders.prec
+    pkg_dir = tmp_path / "pkg"
+    pkg_dir.mkdir()
+    (pkg_dir / "ple").mkdir()
+
+    # Build a synthetic multi-file package: 2 target .data files, 2 dflash2 .data files, embedding.onnx.data, 2 PLE files
+    w_a = bytes(range(64)) * 4
+    w_b = bytes(range(64, 128)) * 4
+    w_df1 = b"\x33" * 256
+    w_df2 = b"\x55" * 192
+    w_emb = b"\x77" * 512
+    (pkg_dir / "dense_a.data").write_bytes(w_a)
+    (pkg_dir / "qmoe_b.data").write_bytes(w_b)
+    (pkg_dir / "dflash2.onnx.data").write_bytes(w_df1)
+    (pkg_dir / "dflash2_lmhead.data").write_bytes(w_df2)
+    (pkg_dir / "embedding.onnx.data").write_bytes(w_emb)
+
+    def _ext_tensor(name: str, loc: str, off: int, ln: int) -> TensorProto:
+        t = TensorProto(name=name, data_type=TensorProto.UINT8, dims=[ln], data_location=TensorProto.EXTERNAL)
+        for k, v in (("location", loc), ("offset", str(off)), ("length", str(ln))):
+            e = t.external_data.add()
+            e.key, e.value = k, v
+        return t
+
+    m_target = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("Identity", ["wa"], ["out"])],
+            "target",
+            [],
+            [],
+            initializer=[_ext_tensor("wa", "dense_a.data", 0, len(w_a)), _ext_tensor("wb", "qmoe_b.data", 0, len(w_b))],
+        )
+    )
+    m_df = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("Identity", ["df1"], ["out"])],
+            "df",
+            [],
+            [],
+            initializer=[
+                _ext_tensor("df1", "dflash2.onnx.data", 0, len(w_df1)),
+                _ext_tensor("df2", "dflash2_lmhead.data", 0, len(w_df2)),
+                _ext_tensor("shared_wb", "qmoe_b.data", 0, len(w_b)),
+            ],
+        )
+    )
+    m_emb = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("Identity", ["emb"], ["out"])],
+            "emb",
+            [],
+            [],
+            initializer=[_ext_tensor("emb", "embedding.onnx.data", 0, len(w_emb))],
+        )
+    )
+    onnx.save(m_target, str(pkg_dir / "model.onnx"))
+    onnx.save(m_df, str(pkg_dir / "dflash2.onnx"))
+    onnx.save(m_emb, str(pkg_dir / "embedding.onnx"))
+    (pkg_dir / "weights_pool.txt").write_text(
+        f"qwen4_weights_pool 1\npool 0 2 0 {len(w_b)} 1 {len(w_b)} qmoe_b.data\nsession target wb 0\n",
+        encoding="utf-8",
+    )
+
+    ple0 = bytes(range(128)) * 3  # 3 rows x 128B
+    ple1 = bytes(range(128, 256)) * 2  # 2 rows x 128B
+    (pkg_dir / "ple" / "ple_int8_00.data").write_bytes(ple0)
+    (pkg_dir / "ple" / "ple_int8_01.data").write_bytes(ple1)
+    (pkg_dir / "ple_table.txt").write_text(
+        "qwen4_ple_table 1\nn_heads 1\nhead_dim 128\nheads_per_ngram 1\neos 0\nscale -0.01\n"
+        "mult 1 1 1 0\nvocab 5\noffset 0\n"
+        "shard ple/ple_int8_00.data 0 3\n"
+        "shard ple/ple_int8_01.data 0 2\n",
+        encoding="utf-8",
+    )
+
+    # 1. per-model consolidation (default ON): 4 .data files total + 64 KiB aligned PLE shards
+    info_pm = prec.consolidate_package_external_data(
+        pkg_dir, include_bank_metadata=False, include_dflash=False, consolidate_ple=True
+    )
+    assert info_pm["consolidated"] is True
+    data_files = sorted(p.relative_to(pkg_dir).as_posix() for p in pkg_dir.rglob("*.data"))
+    assert data_files == ["dflash2.onnx.data", "embedding.onnx.data", "model.onnx.data", "ple_int8.data"]
+    assert not (pkg_dir / "ple").exists()
+
+    # Verify PLE shard 64 KiB alignment and exact byte contents
+    ple_blob = (pkg_dir / "ple_int8.data").read_bytes()
+    assert len(ple_blob) % prec.PLE_SSD_ALIGN == 0
+    shard_lines = [ln.split() for ln in (pkg_dir / "ple_table.txt").read_text().splitlines() if ln.startswith("shard ")]
+    assert len(shard_lines) == 2
+    for (_tag, rel, off_s, rows_s), expected in zip(shard_lines, (ple0, ple1), strict=True):
+        off = int(off_s)
+        assert rel == "ple_int8.data"
+        assert off % prec.PLE_SSD_ALIGN == 0
+        assert ple_blob[off : off + int(rows_s) * 128] == expected
+
+    # Verify dflash2_lmhead.data folded into dflash2.onnx.data and shared_wb points to model.onnx.data
+    df_loaded = onnx.load(str(pkg_dir / "dflash2.onnx"), load_external_data=False)
+    df_inits = {t.name: {kv.key: kv.value for kv in t.external_data} for t in df_loaded.graph.initializer}
+    assert df_inits["df1"]["location"] == "dflash2.onnx.data"
+    assert df_inits["df2"]["location"] == "dflash2.onnx.data"
+    assert df_inits["shared_wb"]["location"] == "model.onnx.data"
+    df_blob = (pkg_dir / "dflash2.onnx.data").read_bytes()
+    assert df_blob[int(df_inits["df2"]["offset"]) : int(df_inits["df2"]["offset"]) + len(w_df2)] == w_df2
+
+    # 2. minimal consolidation: merges dflash2.onnx.data into model.onnx.data -> 3 .data files total
+    info_min = prec.consolidate_package_external_data(
+        pkg_dir, include_bank_metadata=False, include_dflash=True, consolidate_ple=True
+    )
+    assert info_min["consolidated"] is True
+    data_files_min = sorted(p.relative_to(pkg_dir).as_posix() for p in pkg_dir.rglob("*.data"))
+    assert data_files_min == ["embedding.onnx.data", "model.onnx.data", "ple_int8.data"]
+    df_loaded2 = onnx.load(str(pkg_dir / "dflash2.onnx"), load_external_data=False)
+    df_inits2 = {t.name: {kv.key: kv.value for kv in t.external_data} for t in df_loaded2.graph.initializer}
+    assert {v["location"] for v in df_inits2.values()} == {"model.onnx.data"}
+    m_blob = (pkg_dir / "model.onnx.data").read_bytes()
+    assert m_blob[int(df_inits2["df1"]["offset"]) : int(df_inits2["df1"]["offset"]) + len(w_df1)] == w_df1
+    assert m_blob[int(df_inits2["df2"]["offset"]) : int(df_inits2["df2"]["offset"]) + len(w_df2)] == w_df2
+    assert m_blob[int(df_inits2["shared_wb"]["offset"]) : int(df_inits2["shared_wb"]["offset"]) + len(w_b)] == w_b
+
+    # 3. Verify default-ON CLI resolution and opt-out flags
+    import argparse
+
+    ap = argparse.ArgumentParser()
+    prec.add_precision_cli_args(ap)
+    cfg_def = prec.resolve_precision_config(ap.parse_args([]))
+    assert cfg_def.consolidate_data_files is True
+    assert cfg_def.external_data_layout == "per-model"
+    assert cfg_def.effective_ple_num_files() == 1
+    assert cfg_def.wants_consolidation() is True
+    assert cfg_def.is_non_default() is False
+
+    cfg_min = prec.resolve_precision_config(ap.parse_args(["--external-data-layout", "minimal"]))
+    assert cfg_min.consolidate_data_files is True
+    assert cfg_min.external_data_layout == "minimal"
+    assert cfg_min.effective_ple_num_files() == 1
+
+    cfg_sep = prec.resolve_precision_config(ap.parse_args(["--no-consolidate-data-files"]))
+    assert cfg_sep.consolidate_data_files is False
+    assert cfg_sep.external_data_layout == "separate"
+    assert cfg_sep.effective_ple_num_files() == 10
+    assert cfg_sep.wants_consolidation() is False
+
+
 def test_clean_package_and_clean_from_strip_optional_files_and_preserve_runtime_profiles(builders, tmp_path):
     pkg = builders.pkg
     base_pkg, pool_dir = make_synthetic_rc5_base_package(tmp_path / "src_base", num_layers=4, num_experts=8)

@@ -99,6 +99,7 @@ from package_paths import reject_output_overlap  # noqa: E402
 from precision_options import (  # noqa: E402
     add_precision_cli_args,
     apply_precision_config_to_package,
+    consolidate_package_external_data,
     precision_config_needs_hf_checkpoint,
     resolve_precision_config,
     validate_gguf_precision_config,
@@ -1454,7 +1455,7 @@ def main(argv: list[str] | None = None) -> int:
                 small_weights_source=eff_small_src,
                 hf_dir=hf_dir,
                 clean_package=args.clean_package,
-                _defer_clean_finalize=pcfg.is_non_default(),
+                _defer_clean_finalize=(pcfg.is_non_default() or pcfg.wants_consolidation()),
             )
         if pcfg.is_non_default():
             apply_precision_config_to_package(
@@ -1463,6 +1464,16 @@ def main(argv: list[str] | None = None) -> int:
                 hf_dir=hf_dir,
                 clean_package=args.clean_package,
             )
+        elif pcfg.wants_consolidation():
+            consolidate_package_external_data(
+                out_dir,
+                "model.onnx.data",
+                include_bank_metadata=not args.clean_package,
+                include_dflash=(pcfg.external_data_layout == "minimal"),
+                consolidate_ple=(pcfg.external_data_layout in ("per-model", "minimal") or pcfg.ple_num_files == 1),
+            )
+            if args.clean_package:
+                finalize_clean_package_dir(out_dir)
         if args.gdn_mixer:
             fused = apply_gdn_mixer_to_package(out_dir)
             if fused == 0:
