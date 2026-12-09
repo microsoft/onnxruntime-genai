@@ -431,7 +431,7 @@ def _builder_tests():
     builder_tests_dir = str(Path(__file__).resolve().parents[1] / "builder")
     if builder_tests_dir not in sys.path:
         sys.path.insert(0, builder_tests_dir)
-    from _builder_test_utils import ort_runs_causal_conv_with_state  # noqa: PLC0415
+    from builder_test_utils import ort_runs_causal_conv_with_state  # noqa: PLC0415
 
     if not ort_runs_causal_conv_with_state():
         pytest.skip("this onnxruntime cannot run com.microsoft:CausalConvWithState")

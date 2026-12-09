@@ -19,7 +19,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from _builder_test_utils import check_node_shapes
+from builder_test_utils import check_node_shapes
 from test_lfm2_vl import builder_module, ir
 from test_lfm3 import _stand_in_lfm3
 
