@@ -3707,3 +3707,103 @@ def test_qwen4_graph_profile_overlay_accepts_legacy_alias_and_migrates_clean_con
     assert "qwen38_graph" not in legacy_pkg_cfg["model"]
     assert legacy_pkg_cfg["model"]["qwen4_graph"]["plane_library"] == ""
 
+
+def test_load_runtime_profiles_from_json_and_qwen4_35b_defaults(builders, tmp_path):
+    """JSON runtime_profiles loader accepts genai_config.json objects or arrays, and Qwen4-35B-A3B defaults pass validation."""
+    import build_package_gguf as gguf
+
+    pkg = builders.pkg
+
+    # 1. Bundled Qwen4-35B-A3B JSON profiles are valid and mutually non-overlapping.
+    default_json = pkg.DEFAULT_QWEN4_35B_RUNTIME_PROFILES_JSON
+    assert default_json.is_file()
+    qwen4_profiles = pkg.load_runtime_profiles_from_json(default_json)
+    assert runtime_profiles_problem(qwen4_profiles) is None
+    by_id = {p["id"]: p for p in qwen4_profiles}
+    assert by_id["integrated-gpu-64g"]["overlay"]["engine"]["dynamic_batching"]["max_batch_size"] == 4
+    assert by_id["integrated-gpu-64g"]["overlay"]["engine"]["dynamic_batching"]["num_blocks"] == 4112
+    assert by_id["integrated-gpu-128g"]["overlay"]["engine"]["dynamic_batching"]["max_batch_size"] == 8
+    assert by_id["integrated-gpu-128g"]["overlay"]["engine"]["dynamic_batching"]["num_blocks"] == 8224
+
+    # 2. Loader supports both genai_config.json wrapper dict and bare JSON list, and rejects invalid inputs.
+    wrapped_path = tmp_path / "genai_config_example.json"
+    wrapped_path.write_text(json.dumps({"model": {"type": "qwen4_graph"}, "runtime_profiles": qwen4_profiles}))
+    list_path = tmp_path / "profiles_list.json"
+    list_path.write_text(json.dumps(qwen4_profiles))
+    assert pkg.load_runtime_profiles_from_json(wrapped_path) == qwen4_profiles
+    assert pkg.load_runtime_profiles_from_json(list_path) == qwen4_profiles
+
+    bad_missing = tmp_path / "missing_key.json"
+    bad_missing.write_text(json.dumps({"model": {}}))
+    with pytest.raises(ValueError, match="runtime_profiles"):
+        pkg.load_runtime_profiles_from_json(bad_missing)
+
+    bad_dup = tmp_path / "dup.json"
+    bad_dup.write_text(json.dumps([qwen4_profiles[0], qwen4_profiles[0]]))
+    with pytest.raises(ValueError, match="Duplicate"):
+        pkg.load_runtime_profiles_from_json(bad_dup)
+
+    # 3. configure_rc5_genai_config and configure_gguf_genai_config honor explicit runtime_profiles without regenerating.
+    custom = [
+        {
+            "id": "custom-spark-4x256k",
+            "eligibility": {
+                "minimum_total_device_memory_bytes": 48_000_000_001,
+                "is_integrated": True,
+            },
+            "overlay": {
+                "engine": {
+                    "dynamic_batching": {
+                        "num_blocks": 4112,
+                        "max_batch_size": 4,
+                        "max_scheduled_tokens": 8192,
+                    }
+                }
+            },
+        }
+    ]
+    cfg = pkg.default_base_genai_config()
+    pkg.configure_rc5_genai_config(cfg, has_int3_layers=False, runtime_profiles=custom)
+    assert cfg["runtime_profiles"] == custom
+
+    gcfg = pkg.default_base_genai_config()
+    gguf.configure_gguf_genai_config(gcfg, total_weight_bytes=30_000_000_000, runtime_profiles=custom)
+    assert gcfg["runtime_profiles"] == custom
+
+    # 4. Qwen4-35B-A3B arch defaults to the bundled JSON profiles instead of 80B auto-generated profiles.
+    qwen4_arch = builders.gb.TargetArchSpec(
+        vocab_size=248320,
+        hidden_size=2048,
+        num_hidden_layers=40,
+        num_attention_heads=16,
+        num_key_value_heads=2,
+        head_dim=256,
+        hc_count=4,
+        hc_lowrank=256,
+        linear_num_key_heads=16,
+        linear_key_head_dim=128,
+        linear_num_value_heads=32,
+        linear_value_head_dim=128,
+        num_experts=256,
+        num_experts_per_tok=8,
+        moe_intermediate_size=512,
+        shared_expert_intermediate_size=512,
+        ple_layer_id=1,
+        ple_embed_dim=2048,
+        ple_n_heads=16,
+        ple_head_dim=128,
+        ple_heads_per_ngram=8,
+        dflash_tap_layers=(20, 24, 28, 32, 36),
+        eos_token_id=248044,
+    )
+    cfg_35b = pkg.default_base_genai_config(arch=qwen4_arch)
+    pkg.configure_rc5_genai_config(cfg_35b, has_int3_layers=False, arch=qwen4_arch)
+    assert [p["id"] for p in cfg_35b["runtime_profiles"]] == [p["id"] for p in qwen4_profiles]
+
+    # 5. CLI parsers accept --runtime-profiles.
+    parsed_rc5 = pkg.build_parser().parse_args(["--runtime-profiles", str(wrapped_path)])
+    assert parsed_rc5.runtime_profiles == wrapped_path
+    parsed_gguf = gguf.build_arg_parser().parse_args(["--runtime-profiles", str(list_path)])
+    assert parsed_gguf.runtime_profiles == list_path
+
+

@@ -65,6 +65,7 @@ from package_io import (
     estimate_qmoe_peak_vram_and_thresholds,
     finalize_clean_package_dir,
     is_clean_package_removable_file,
+    load_runtime_profiles_from_json,
     make_ext_init,
     model_external_data_files,
     package_relative_name,
@@ -86,6 +87,7 @@ from precision_options import (
 from rope import DEFAULT_ROPE, ContextCapacity, RopeConfig, position_config, validate_reused_positions, yarn_parameters
 
 PLE_INT8_SCALE = 0.000703105776
+DEFAULT_QWEN4_35B_RUNTIME_PROFILES_JSON = Path(__file__).resolve().parent / "runtime_profiles_qwen4_35b_a3b.json"
 STRP_MAGIC = 0x50525453
 EXPERT_PROFILE_NAME = "expert-profile.bin"
 
@@ -2604,6 +2606,7 @@ def configure_rc5_genai_config(
     clean_package: bool = False,
     kv_cache_dtype: str = "int8",
     offload_decoder_filename: str | None = None,
+    runtime_profiles: list[dict] | None = None,
 ) -> list[str]:
     """Update `genai_config.json` in place for RC5 GPU + QMoE offload compatibility and return migration notes.
 
@@ -2718,31 +2721,41 @@ def configure_rc5_genai_config(
         search_sec["max_length"] = max_context_length
 
     if include_runtime_profiles and capacity is None:
-        dec_file = (
-            None if offload_decoder_filename is not None else model_sec.get("decoder", {}).get("filename", "model.onnx")
-        )
-        eff_arch = arch or gb.DEFAULT_TARGET_ARCH
-        n_lay = eff_arch.num_hidden_layers
-        eff_y = y_int3 if (x_int4 != n_lay or y_int3 != 0 or z_int2 != 0) else (1 if has_int3_layers else 0)
-        eff_x = x_int4 if (x_int4 != n_lay or y_int3 != 0 or z_int2 != 0) else (n_lay - 1 if has_int3_layers else n_lay)
-        reserved_blocks = compute_dflash2_reserved_blocks(arch, dflash_arch)
-        config["runtime_profiles"] = default_runtime_profiles(
-            dec_file,
-            x_int4=eff_x,
-            y_int3=eff_y,
-            z_int2=z_int2,
-            bs4=bs4,
-            bs3=bs3,
-            bs2=bs2,
-            popularity_file=popularity_file,
-            num_experts=eff_arch.num_experts,
-            hidden_size=eff_arch.hidden_size,
-            inter_size=eff_arch.moe_intermediate_size,
-            reserved_blocks=reserved_blocks,
-            kv_cache_dtype=kv_cache_dtype,
-            offload_decoder_filename=offload_decoder_filename,
-            clean_package=clean_package,
-        )
+        if runtime_profiles is not None:
+            config["runtime_profiles"] = json.loads(json.dumps(runtime_profiles))
+        elif (
+            arch is not None
+            and arch.num_hidden_layers == 40
+            and arch.hidden_size == 2048
+            and DEFAULT_QWEN4_35B_RUNTIME_PROFILES_JSON.is_file()
+        ):
+            config["runtime_profiles"] = load_runtime_profiles_from_json(DEFAULT_QWEN4_35B_RUNTIME_PROFILES_JSON)
+        else:
+            dec_file = (
+                None if offload_decoder_filename is not None else model_sec.get("decoder", {}).get("filename", "model.onnx")
+            )
+            eff_arch = arch or gb.DEFAULT_TARGET_ARCH
+            n_lay = eff_arch.num_hidden_layers
+            eff_y = y_int3 if (x_int4 != n_lay or y_int3 != 0 or z_int2 != 0) else (1 if has_int3_layers else 0)
+            eff_x = x_int4 if (x_int4 != n_lay or y_int3 != 0 or z_int2 != 0) else (n_lay - 1 if has_int3_layers else n_lay)
+            reserved_blocks = compute_dflash2_reserved_blocks(arch, dflash_arch)
+            config["runtime_profiles"] = default_runtime_profiles(
+                dec_file,
+                x_int4=eff_x,
+                y_int3=eff_y,
+                z_int2=z_int2,
+                bs4=bs4,
+                bs3=bs3,
+                bs2=bs2,
+                popularity_file=popularity_file,
+                num_experts=eff_arch.num_experts,
+                hidden_size=eff_arch.hidden_size,
+                inter_size=eff_arch.moe_intermediate_size,
+                reserved_blocks=reserved_blocks,
+                kv_cache_dtype=kv_cache_dtype,
+                offload_decoder_filename=offload_decoder_filename,
+                clean_package=clean_package,
+            )
     set_runtime_profiles_popularity_file(config.get("runtime_profiles"), popularity_file)
     if clean_package:
         apply_clean_package_config(config, tactic_cache_dir=tactic_cache_dir)
@@ -3432,6 +3445,7 @@ def build_rc5_package(
     clean_package: bool = False,
     _defer_clean_finalize: bool = False,
     ple_num_files: int = 1,
+    runtime_profiles_json: Path | None = None,
 ) -> dict:
     """Build one self-contained Qwen3.8-Flash-Next RC5 `(x INT4 + y INT3 + z INT2)` package supporting GPU & QMoE offload."""
     t0 = time.time()
@@ -3770,6 +3784,9 @@ def build_rc5_package(
     else:
         config = default_base_genai_config(arch=arch, dflash_arch=dflash_arch)
 
+    loaded_profiles = (
+        load_runtime_profiles_from_json(runtime_profiles_json) if runtime_profiles_json is not None else None
+    )
     configure_rc5_genai_config(
         config,
         has_int3_layers=len(layers_3) > 0,
@@ -3790,6 +3807,7 @@ def build_rc5_package(
         arch=arch,
         dflash_arch=dflash_arch,
         clean_package=clean_package,
+        runtime_profiles=loaded_profiles,
     )
 
     if base_pkg_resolved is not None:
@@ -4217,6 +4235,7 @@ def export_clean_package(
     external_data_layout: str = "per-model",
     consolidate_data_files: bool = True,
     ple_num_files: int | None = None,
+    runtime_profiles_json: Path | None = None,
 ) -> dict:
     """Export a clean runtime-only model package from an existing built Qwen3.8-Flash-Next package directory.
 
@@ -4320,17 +4339,20 @@ def export_clean_package(
             stats = compute_gguf_model_weight_stats(model)
             total_weight_bytes = int(stats["gguf_bytes"]) + int(stats["non_gguf_bytes"])
         prefill_chunk_long = int(prefill.get("chunk", RC5_PREFILL_CONFIG["chunk"]))
-        if int8kv_filename is not None:
-            config["model"]["decoder"]["filename"] = "model.onnx"
-        config["runtime_profiles"] = default_gguf_runtime_profiles(
-            total_weight_bytes,
-            None if int8kv_filename is not None else dec_filename,
-            kv_cache_dtype=kv_dtype,
-            prefill_chunk_32k=4096,
-            prefill_chunk_long=prefill_chunk_long,
-            offload_decoder_filename=int8kv_filename,
-            clean_package=True,
-        )
+        if runtime_profiles_json is not None:
+            config["runtime_profiles"] = load_runtime_profiles_from_json(runtime_profiles_json)
+        else:
+            if int8kv_filename is not None:
+                config["model"]["decoder"]["filename"] = "model.onnx"
+            config["runtime_profiles"] = default_gguf_runtime_profiles(
+                total_weight_bytes,
+                None if int8kv_filename is not None else dec_filename,
+                kv_cache_dtype=kv_dtype,
+                prefill_chunk_32k=4096,
+                prefill_chunk_long=prefill_chunk_long,
+                offload_decoder_filename=int8kv_filename,
+                clean_package=True,
+            )
         apply_clean_package_config(config, tactic_cache_dir=tactic_cache_dir)
     else:
         x_int4, y_int3, z_int2, bs4, bs3, bs2 = _infer_qmoe_recipe_from_model(model)
@@ -4363,12 +4385,18 @@ def export_clean_package(
             if host_expert_bytes is not None:
                 explicit_offload_entries["session.moe.offload.host_expert_bytes"] = str(budget_bytes(host_expert_bytes))
 
-        if int8kv_filename is not None and inferred_capacity is None:
-            config["model"]["decoder"]["filename"] = "model.onnx"
+        loaded_profiles = (
+            load_runtime_profiles_from_json(runtime_profiles_json) if runtime_profiles_json is not None else None
+        )
         src_dec = src_model_sec.get("decoder", {})
         inferred_arch: gb.TargetArchSpec | None = None
         inferred_df_arch: gb.DFlashArchSpec | None = None
-        if int(src_dec.get("num_hidden_layers", 48)) == 40 and int(src_dec.get("hidden_size", 2560)) == 2048:
+        is_qwen4_35b = int(src_dec.get("num_hidden_layers", 48)) == 40 and int(src_dec.get("hidden_size", 2560)) == 2048
+        if is_qwen4_35b and loaded_profiles is None and DEFAULT_QWEN4_35B_RUNTIME_PROFILES_JSON.is_file():
+            loaded_profiles = load_runtime_profiles_from_json(DEFAULT_QWEN4_35B_RUNTIME_PROFILES_JSON)
+        if int8kv_filename is not None and inferred_capacity is None and loaded_profiles is None:
+            config["model"]["decoder"]["filename"] = "model.onnx"
+        if is_qwen4_35b:
             inferred_arch = gb.TargetArchSpec(
                 vocab_size=int(src_model_sec.get("vocab_size", 248320)),
                 hidden_size=2048,
@@ -4430,6 +4458,8 @@ def export_clean_package(
             clean_package=True,
             kv_cache_dtype=kv_dtype,
             offload_decoder_filename=int8kv_filename if inferred_capacity is None else None,
+            runtime_profiles=loaded_profiles,
+            popularity_file=EXPERT_PROFILE_NAME if (src_root / EXPERT_PROFILE_NAME).is_file() else None,
         )
 
     linked_rel_paths, copied_text_rel_paths = _clean_package_inventory(src_root, config, int8kv_filename)
@@ -4706,6 +4736,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Export a clean runtime-only model package directly from an existing built package folder into --out (implies --clean-package)",
     )
+    ap.add_argument(
+        "--runtime-profiles",
+        type=Path,
+        default=None,
+        help="JSON file providing runtime_profiles (either a JSON array or an object/genai_config.json with a top-level 'runtime_profiles' array) instead of auto-generating them",
+    )
     add_precision_cli_args(ap)
     return ap
 
@@ -4801,6 +4837,7 @@ def main(argv: list[str] | None = None) -> int:
                 external_data_layout=pcfg.external_data_layout,
                 consolidate_data_files=pcfg.consolidate_data_files,
                 ple_num_files=pcfg.ple_num_files,
+                runtime_profiles_json=args.runtime_profiles,
             )
         except (ValueError, OSError) as exc:
             parser.error(str(exc))
@@ -4958,6 +4995,7 @@ def main(argv: list[str] | None = None) -> int:
             clean_package=eff_clean,
             _defer_clean_finalize=defer_clean,
             ple_num_files=pcfg.effective_ple_num_files(),
+            runtime_profiles_json=args.runtime_profiles,
         )
         if pcfg.is_non_default():
             apply_precision_config_to_package(
@@ -4966,6 +5004,7 @@ def main(argv: list[str] | None = None) -> int:
                 hf_dir=args.hf_dir or DEFAULT_HF_DIR,
                 clean_package=eff_clean,
                 tactic_cache_dir=args.tactic_cache_dir,
+                runtime_profiles_json=args.runtime_profiles,
                 _defer_clean_finalize=multi_job_reuse,
             )
         elif pcfg.wants_consolidation():

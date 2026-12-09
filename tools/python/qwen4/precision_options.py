@@ -49,6 +49,7 @@ from package_io import (
     estimate_gguf_peak_vram_and_thresholds,
     finalize_clean_package_dir,
     format_gguf_ple_table_lines,
+    load_runtime_profiles_from_json,
     make_ext_init,
     read_gguf_tensor_infos,
     read_ple_table_spec,
@@ -504,11 +505,9 @@ def consolidate_package_external_data(
       `model.onnx.data`, keeping `embedding.onnx.data` separate (required for zero-copy UVA exact-size mapping).
     - With `consolidate_ple=True`: also merges multi-file PLE shards (`ple/ple_int8_00..09.data`) into `ple_int8.data`.
     """
-    model_path = pkg_dir / "model.onnx"
-    if not model_path.exists():
+    decoder_paths = [p for p in [pkg_dir / "model.onnx", *sorted(pkg_dir.glob("model_*.onnx"))] if p.exists()]
+    if not decoder_paths:
         return {"consolidated": False}
-
-    decoder_paths = [model_path, *sorted(pkg_dir.glob("model_*.onnx"))]
     dflash_path = pkg_dir / "dflash2.onnx"
     other_paths = sorted(p for p in pkg_dir.glob("*.onnx") if p not in decoder_paths)
     graphs = {p: onnx.load(str(p), load_external_data=False) for p in decoder_paths + other_paths}
@@ -1084,6 +1083,8 @@ def apply_precision_config_to_package(
     *,
     clean_package: bool = False,
     tactic_cache_dir: Path | None = None,
+    runtime_profiles: list[dict] | None = None,
+    runtime_profiles_json: Path | None = None,
     _defer_clean_finalize: bool = False,
 ) -> dict[str, object]:
     """Apply `pcfg` component precision overrides in-place to a built RC5 or GGUF package at `pkg_dir`."""
@@ -2045,7 +2046,18 @@ def apply_precision_config_to_package(
     # 8. Update genai_config.json session options and runtime_profiles
     if isinstance(gcfg, dict):
         gcfg["model"]["decoder"]["session_options"]["ep.cuda.gated_delta_net_bf16_precision"] = pcfg.gdn_precision
-        if is_gguf_pkg and updated_gguf_vram is not None and "runtime_profiles" in gcfg:
+        explicit_profiles = (
+            load_runtime_profiles_from_json(runtime_profiles_json)
+            if runtime_profiles_json is not None
+            else (json.loads(json.dumps(runtime_profiles)) if runtime_profiles is not None else None)
+        )
+        dec_cfg = gcfg.get("model", {}).get("decoder", {})
+        is_qwen4_35b = int(dec_cfg.get("num_hidden_layers", 48)) == 40 and int(dec_cfg.get("hidden_size", 2560)) == 2048
+        if explicit_profiles is not None:
+            gcfg["runtime_profiles"] = explicit_profiles
+        elif is_qwen4_35b and gcfg.get("runtime_profiles"):
+            pass
+        elif is_gguf_pkg and updated_gguf_vram is not None and "runtime_profiles" in gcfg:
             if emitted_int8kv_onnx is not None:
                 gcfg["model"]["decoder"]["filename"] = "model.onnx"
             dec_fname = (
