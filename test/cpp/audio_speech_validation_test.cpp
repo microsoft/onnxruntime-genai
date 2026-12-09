@@ -21,6 +21,7 @@
 #include "models/parakeet.h"
 #include "models/preprocessing/genai_tokenizer.h"
 #include "models/postprocessing/asr_post_processor.h"
+#include "models/preprocessing/multi_modal_processor.h"
 #include "models/preprocessing/nemotron_streaming_processor.h"
 #include "models/preprocessing/whisper_processor.h"
 #include "models/whisper.h"
@@ -111,11 +112,15 @@ TEST(AudioSpeechValidationTests, FileSourcePreprocessingRejectsUnsupportedModelT
   auto& config = *model->config_;
   config.external_file_sources_ = std::make_shared<Generators::ExternalInitializerFileSources>();
   config.memory_assets_only_ = true;
-  for (const char* type : {"phi3v", "gemma3", "lfm2_vl"}) {
+  for (const char* type : {"phi3v", "gemma3", "lfm2_vl", "qwen2_5_vl"}) {
     SCOPED_TRACE(type);
     config.model.type = type;
     const auto message = GetExceptionMessage([&] { model->CreateMultiModalProcessor(); });
     EXPECT_NE(message.find("File-source preprocessing is unsupported"), std::string::npos) << message;
+    const auto direct_message = GetExceptionMessage([&] {
+      Generators::MultiModalProcessor processor(config, model->session_info_, nullptr, nullptr);
+    });
+    EXPECT_NE(direct_message.find("File-source preprocessing is unsupported"), std::string::npos) << direct_message;
   }
   config.model.type = "gpt2";
 }

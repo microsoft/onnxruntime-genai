@@ -1027,6 +1027,12 @@ std::vector<const char*> SessionInfo::GetOutputSymbolicShape(const std::string& 
 
 Model::Model(std::unique_ptr<Config> config) : config_{std::move(config)} {
   if (config_->external_file_sources_) {
+    if (!config_->model.vision.pipeline.empty()) {
+      throw std::runtime_error("File-source loading does not support multi-stage vision pipelines.");
+    }
+    if (config_->model.type == "qwen38_flash_graph") {
+      throw std::runtime_error("File-source loading does not support qwen38_flash_graph models.");
+    }
     for (auto& [name, bytes] : config_->model_data_spans_) {
       auto storage = std::make_shared<const std::vector<std::byte>>(bytes.begin(), bytes.end());
       config_->owned_file_source_graphs_[name] = storage;
