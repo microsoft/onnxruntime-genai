@@ -1197,7 +1197,16 @@ def apply_precision_config_to_package(
         elif n.op_type == "DynamicSparseAttention" and (
             pcfg.kv_cache_dtype in ("bf16", "fp16") or pcfg.qsa_qkv_dtype in ("v_rc5_fp16", "kv_fp16", "fp16")
         ):
-            dsa_inputs = list(n.input[:18]) if pcfg.kv_cache_dtype in ("bf16", "fp16") else list(n.input)
+            has_output_gate = len(n.input) > 20 and bool(n.input[20])
+            if pcfg.kv_cache_dtype in ("bf16", "fp16"):
+                if has_output_gate:
+                    dsa_inputs = list(n.input)
+                    dsa_inputs[18] = ""
+                    dsa_inputs[19] = ""
+                else:
+                    dsa_inputs = list(n.input[:18])
+            else:
+                dsa_inputs = list(n.input)
             dsa_attrs = {a.name: helper.get_attribute_value(a) for a in n.attribute}
             dsa_attrs.setdefault("kv_num_heads", 2)
             dsa_attrs.setdefault("num_heads", 24)
@@ -1207,6 +1216,18 @@ def apply_precision_config_to_package(
                 dsa_out_bf16 = f"{dsa_out_orig}.bf16"
                 dsa_outputs = [dsa_out_bf16, *n.output[1:]]
                 dsa_attrs["output_bf16"] = 1
+                if has_output_gate:
+                    gate_bf16 = f"{dsa_inputs[20]}.bf16"
+                    new_nodes.append(
+                        helper.make_node(
+                            "Cast",
+                            [dsa_inputs[20]],
+                            [gate_bf16],
+                            name=f"{n.name}/CastOutputGateBF16",
+                            to=TensorProto.BFLOAT16,
+                        )
+                    )
+                    dsa_inputs[20] = gate_bf16
                 new_nodes.extend(
                     [
                         helper.make_node(
@@ -1723,10 +1744,9 @@ def apply_precision_config_to_package(
         model_int8kv.CopyFrom(model)
         for n in model_int8kv.graph.node:
             if n.op_type == "DynamicSparseAttention" and n.name in orig_dsa_scale_inputs:
-                while len(n.input) < 18:
+                while len(n.input) < 20:
                     n.input.append("")
-                del n.input[18:]
-                n.input.extend(orig_dsa_scale_inputs[n.name])
+                n.input[18], n.input[19] = orig_dsa_scale_inputs[n.name]
         for vi in model_int8kv.graph.input:
             if re.match(r"^past_key_values\.\d+\.(key|value)$", vi.name):
                 vi.type.tensor_type.elem_type = TensorProto.INT8
@@ -1908,3 +1928,144 @@ def apply_precision_config_to_package(
         "rebuilt_context_tiers": rebuilt_tiers,
         "consolidation": consolidation_info,
     }
+
+
+def fuse_dsa_qknorm_rotary_gate(model: onnx.ModelProto) -> int:
+    """Fuse RMSNormRotary(Q/K) + Sigmoid + Mul output gate into DynamicSparseAttention in-place.
+
+    Rewrites every matching block:
+      RMSNormRotary (Q) + RMSNormRotary (K) + DynamicSparseAttention + Sigmoid + Mul
+    into a single DynamicSparseAttention node using inputs[11..15] (FP32 cos/sin caches,
+    position_ids, FP32 q/k norm weights) and input[20] (pre-sigmoid output_gate), setting
+    do_rotary=1 and qk_norm_epsilon. Returns the number of fused DSA blocks.
+    """
+    graph = model.graph
+    producer = {out: n for n in graph.node for out in n.output if out}
+    consumers: dict[str, list[onnx.NodeProto]] = {}
+    for n in graph.node:
+        for inp in n.input:
+            if inp:
+                consumers.setdefault(inp, []).append(n)
+
+    init_names = {i.name for i in graph.initializer}
+    node_index = {id(n): idx for idx, n in enumerate(graph.node)}
+    nodes_to_remove: set[int] = set()
+    insert_before: dict[int, list[onnx.NodeProto]] = {}
+
+    def _get_attr(node: onnx.NodeProto, name: str, default=None):
+        for a in node.attribute:
+            if a.name == name:
+                return helper.get_attribute_value(a)
+        return default
+
+    def _set_attr(node: onnx.NodeProto, name: str, value) -> None:
+        for a in node.attribute:
+            if a.name == name:
+                node.attribute.remove(a)
+                break
+        node.attribute.append(helper.make_attribute(name, value))
+
+    fused_count = 0
+    for dsa in list(graph.node):
+        if dsa.op_type != "DynamicSparseAttention":
+            continue
+
+        pq = producer.get(dsa.input[0]) if len(dsa.input) > 0 else None
+        pk = producer.get(dsa.input[1]) if len(dsa.input) > 1 else None
+        out_consumers = consumers.get(dsa.output[0], []) if len(dsa.output) > 0 else []
+        if (
+            pq is None
+            or pq.op_type != "RMSNormRotary"
+            or len(consumers.get(dsa.input[0], [])) != 1
+            or pk is None
+            or pk.op_type != "RMSNormRotary"
+            or len(consumers.get(dsa.input[1], [])) != 1
+            or len(out_consumers) != 1
+            or out_consumers[0].op_type != "Mul"
+        ):
+            continue
+
+        mul_node = out_consumers[0]
+        other_inputs = [x for x in mul_node.input if x != dsa.output[0]]
+        if len(other_inputs) != 1:
+            continue
+        sig_node = producer.get(other_inputs[0])
+        if sig_node is None or sig_node.op_type != "Sigmoid" or len(consumers.get(other_inputs[0], [])) != 1:
+            continue
+
+        q_pos, q_cos, q_sin = pq.input[2], pq.input[3], pq.input[4]
+        k_pos, k_cos, k_sin = pk.input[2], pk.input[3], pk.input[4]
+        if (q_pos, q_cos, q_sin) != (k_pos, k_cos, k_sin):
+            continue
+        eps_q = float(_get_attr(pq, "epsilon", 1e-6))
+        eps_k = float(_get_attr(pk, "epsilon", 1e-6))
+        if abs(eps_q - eps_k) > 1e-9:
+            continue
+
+        gate_3d = sig_node.input[0]
+        gate_reshape = producer.get(gate_3d)
+        if gate_reshape is None or gate_reshape.op_type != "Reshape":
+            continue
+        shape_3d_const = gate_reshape.input[1]
+        if shape_3d_const not in init_names:
+            continue
+
+        pk_src = producer.get(pk.input[0])
+        if pk_src is None or pk_src.op_type != "Reshape" or len(consumers.get(pk.input[0], [])) != 1:
+            continue
+        k_3d_name = pk_src.input[0]
+
+        q_3d_name = f"{dsa.name}/QsaProjPrep/q_only_3d"
+        q_reshape = helper.make_node(
+            "Reshape",
+            inputs=[pq.input[0], shape_3d_const],
+            outputs=[q_3d_name],
+            name=f"{dsa.name}/QsaProjPrep/ReshapeQ3D",
+        )
+        insert_before.setdefault(node_index[id(dsa)], []).append(q_reshape)
+
+        while len(dsa.input) < 21:
+            dsa.input.append("")
+        dsa.input[0] = q_3d_name
+        dsa.input[1] = k_3d_name
+        dsa.input[11] = q_cos
+        dsa.input[12] = q_sin
+        dsa.input[13] = q_pos
+        dsa.input[14] = pq.input[1]
+        dsa.input[15] = pk.input[1]
+        dsa.input[20] = gate_3d
+
+        _set_attr(dsa, "do_rotary", 1)
+        _set_attr(dsa, "qk_norm_epsilon", eps_q)
+        dsa.output[0] = mul_node.output[0]
+
+        nodes_to_remove.add(node_index[id(pk_src)])
+        nodes_to_remove.add(node_index[id(pq)])
+        nodes_to_remove.add(node_index[id(pk)])
+        nodes_to_remove.add(node_index[id(sig_node)])
+        nodes_to_remove.add(node_index[id(mul_node)])
+        fused_count += 1
+
+    if fused_count == 0:
+        return 0
+
+    new_nodes = []
+    for idx, n in enumerate(graph.node):
+        if idx in insert_before:
+            new_nodes.extend(insert_before[idx])
+        if idx not in nodes_to_remove:
+            new_nodes.append(n)
+    del graph.node[:]
+    graph.node.extend(new_nodes)
+
+    live_tensors = set()
+    for n in graph.node:
+        live_tensors.update(t for t in n.input if t)
+        live_tensors.update(t for t in n.output if t)
+    kept_vi = [vi for vi in graph.value_info if vi.name in live_tensors]
+    del graph.value_info[:]
+    graph.value_info.extend(kept_vi)
+    kept_inits = [init for init in graph.initializer if init.name in live_tensors]
+    del graph.initializer[:]
+    graph.initializer.extend(kept_inits)
+    return fused_count

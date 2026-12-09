@@ -2692,6 +2692,20 @@ def test_qwen4_35b_a3b_arch_spec_and_graph_shapes(builders, tmp_path):
     assert all(helper.get_attribute_value(next(a for a in n.attribute if a.name == "k")) == 8 for n in qmoe_list)
     assert len(dsa_list) == 10
     assert all(helper.get_attribute_value(next(a for a in n.attribute if a.name == "num_heads")) == 16 for n in dsa_list)
+    assert [n for n in target_proto.graph.node if n.op_type == "RMSNormRotary"] == []
+    assert [n for n in target_proto.graph.node if n.name.endswith("/SigmoidGate")] == []
+    assert [n for n in target_proto.graph.node if n.name.endswith("/MulGate") and "GuardedDSA" in n.name] == []
+    for dsa in dsa_list:
+        attrs = {a.name: helper.get_attribute_value(a) for a in dsa.attribute}
+        assert attrs["do_rotary"] == 1
+        assert abs(attrs["qk_norm_epsilon"] - 1e-6) < 1e-12
+        assert len(dsa.input) == 21
+        assert dsa.input[11] == "model.rotary_emb.cos_cache"
+        assert dsa.input[12] == "model.rotary_emb.sin_cache"
+        assert dsa.input[13] == "position_ids"
+        assert dsa.input[14].endswith(".folded") and "q_norm" in dsa.input[14]
+        assert dsa.input[15].endswith(".folded") and "k_norm" in dsa.input[15]
+        assert dsa.input[20].endswith("/SigmoidGateMul/gate_3d")
     out_shapes = {
         o.name: [d.dim_param or d.dim_value for d in o.type.tensor_type.shape.dim] for o in target_proto.graph.output
     }
@@ -2941,6 +2955,82 @@ def test_base_pkg_recovers_qwen4_arch_from_package(builders, tmp_path):
     # Recorded architectures win.
     gb.save_bank_metadata_to_dir(bank, *gb.load_bank_metadata_from_dir(bank), target_arch=arch, dflash_arch=df_arch)
     assert pkg._recover_base_pkg_arch(bank, empty_model, None, None) == (arch, df_arch)
+
+
+def test_fuse_dsa_qknorm_rotary_gate_and_precision_preserves_output_gate(builders):
+    prec = builders.prec
+    g = helper.make_graph(
+        [
+            helper.make_node("Reshape", ["q_gate", "c_q4d"], ["q_4d"], name="node_GuardedDSA_4/QsaProjPrep/ReshapeQ4D"),
+            helper.make_node(
+                "Split",
+                ["q_4d", "c_split"],
+                ["q_only_4d", "gate_only_4d"],
+                name="node_GuardedDSA_4/QsaProjPrep/ReshapeQ4D/SplitQGate",
+                axis=-1,
+            ),
+            helper.make_node(
+                "RMSNormRotary",
+                ["q_only_4d", "q_norm", "position_ids", "cos", "sin"],
+                ["q_rot"],
+                name="node_GuardedDSA_4/QsaProjPrep/RMSNormRotaryQ",
+                domain="com.microsoft",
+                epsilon=1e-6,
+                rotary_embedding_dim=64,
+            ),
+            helper.make_node("Reshape", ["k_3d", "c_k4d"], ["k_4d"], name="node_GuardedDSA_4/QsaProjPrep/ReshapeK4D"),
+            helper.make_node(
+                "RMSNormRotary",
+                ["k_4d", "k_norm", "position_ids", "cos", "sin"],
+                ["k_rot"],
+                name="node_GuardedDSA_4/QsaProjPrep/RMSNormRotaryK",
+                domain="com.microsoft",
+                epsilon=1e-6,
+                rotary_embedding_dim=64,
+            ),
+            helper.make_node(
+                "DynamicSparseAttention",
+                [
+                    "q_rot", "k_rot", "v_3d", "pk", "pv", "", "", "idx", "cnt", "seqk", "tseq",
+                    "", "", "", "", "", "", "clen", "k_sc", "v_sc",
+                ],
+                ["dsa_out", "prk", "prv", "val"],
+                name="node_GuardedDSA_4",
+                domain="com.microsoft",
+                kv_num_heads=2,
+                num_heads=16,
+                scale=0.0625,
+            ),
+            helper.make_node(
+                "Reshape", ["gate_only_4d", "c_3d"], ["gate_3d"], name="node_GuardedDSA_4/SigmoidGateMul/ReshapeGate3D"
+            ),
+            helper.make_node("Sigmoid", ["gate_3d"], ["gate_sig"], name="node_GuardedDSA_4/SigmoidGateMul/SigmoidGate"),
+            helper.make_node("Mul", ["dsa_out", "gate_sig"], ["final_out"], name="node_GuardedDSA_4/SigmoidGateMul/MulGate"),
+        ],
+        "dsa_fuse_test",
+        [],
+        [],
+        initializer=[
+            numpy_helper.from_array(np.array([0, 0, 16, 512], dtype=np.int64), name="c_q4d"),
+            numpy_helper.from_array(np.array([256, 256], dtype=np.int64), name="c_split"),
+            numpy_helper.from_array(np.array([0, 0, 2, 256], dtype=np.int64), name="c_k4d"),
+            numpy_helper.from_array(np.array([0, 0, 4096], dtype=np.int64), name="c_3d"),
+        ],
+    )
+    model = helper.make_model(g)
+    fused = prec.fuse_dsa_qknorm_rotary_gate(model)
+    assert fused == 1
+    assert [n for n in model.graph.node if n.op_type in ("RMSNormRotary", "Sigmoid", "Mul")] == []
+    assert "c_k4d" not in {i.name for i in model.graph.initializer}
+    dsa = next(n for n in model.graph.node if n.op_type == "DynamicSparseAttention")
+    attrs = {a.name: helper.get_attribute_value(a) for a in dsa.attribute}
+    assert attrs["do_rotary"] == 1
+    assert abs(attrs["qk_norm_epsilon"] - 1e-6) < 1e-12
+    assert list(dsa.input) == [
+        "node_GuardedDSA_4/QsaProjPrep/q_only_3d", "k_3d", "v_3d", "pk", "pv", "", "", "idx", "cnt", "seqk", "tseq",
+        "cos", "sin", "position_ids", "q_norm", "k_norm", "", "clen", "k_sc", "v_sc", "gate_3d",
+    ]
+    assert dsa.output[0] == "final_out"
 
 
 def test_clean_package_and_clean_from_strip_optional_files_and_preserve_runtime_profiles(builders, tmp_path):
