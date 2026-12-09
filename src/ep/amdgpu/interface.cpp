@@ -5,9 +5,9 @@
 //
 // GPU-resident KV cache for the AMDGPU device.
 //
-// p_device_ is an opaque device-buffer handle, so no pointer arithmetic or
-// dereference. All copies go through ORT's CopyTensors. Offset copies fall
-// back to CPU staging via CopyThroughCpu.
+// p_device_ is the device address returned by the ORT allocator. The host never
+// dereferences it; tensors may bind it at a byte offset. All copies go through
+// ORT's CopyTensors. Offset copies fall back to CPU staging via CopyThroughCpu.
 
 #include "generator/generators.h"
 #include "config_utils.h"
@@ -345,6 +345,11 @@ struct InterfaceImpl : DeviceInterface {
   }
 
   void Synchronize() override {}
+
+  // Allocator pointers are raw device addresses, so a tensor can bind a row of a fixed-state bank
+  // at a byte offset. This lets the pool bind banks in place instead of gathering and staging
+  // every state tensor with a blocking copy on each step.
+  bool SupportsOffsetTensorViews() const override { return true; }
 
  private:
   void RunStateReplay(OrtSession& session, const StateUpdateReplayDesc& descriptor) {
