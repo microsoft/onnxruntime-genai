@@ -487,9 +487,14 @@ struct PinnedInputsImpl : DeviceInterface {
   }
   void Synchronize() override { base_.Synchronize(); }
 
+  // Use a device cast when the base interface provides one. Otherwise cast on the CPU: pinned
+  // allocations are host-accessible, so the CPU converts in place at the same addresses.
   bool Cast(void* input, void* output, ONNXTensorElementDataType input_type,
             ONNXTensorElementDataType output_type, size_t element_count) override {
-    return base_.Cast(input, output, input_type, output_type, element_count);
+    if (base_.Cast(input, output, input_type, output_type, element_count)) {
+      return true;
+    }
+    return GetDeviceInterface(DeviceType::CPU)->Cast(input, output, input_type, output_type, element_count);
   }
 
   // In-place CPU updates on the pinned buffer. Delegate to the CPU interface and report
