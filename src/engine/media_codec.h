@@ -61,4 +61,7 @@ void ValidatePackedVisionContract(const DecoderOnly_Model& model);
 // Per-family factories and contract checks, defined next to each codec.
 std::unique_ptr<MediaCodec> CreateQwenMediaCodec(DecoderOnly_Model& model);
 void ValidateQwenPackedVision(const DecoderOnly_Model& model);
+std::unique_ptr<MediaCodec> CreateGemma4MediaCodec(DecoderOnly_Model& model);
+void ValidateGemma4PackedVision(const DecoderOnly_Model& model);
+
 }  // namespace Generators

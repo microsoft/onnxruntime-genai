@@ -61,6 +61,11 @@ void MediaPositions(std::span<const MediaSpan> media, size_t first_row,
     const auto width = layout.width;
     const auto base = static_cast<int64_t>(span.start) + delta;
     const size_t end = index + std::min(count - index, span.item->rows - (row - span.start));
+    if (span.item->sequential) {
+      for (; index < end; ++index)
+        for (auto plane : positions) plane[index] = static_cast<int64_t>(first_row + index) + delta;
+      continue;
+    }
     for (; index < end; ++index) {
       const auto offset = static_cast<int64_t>(first_row + index - span.start);
       positions[0][index] = base + layout.origin[0];
@@ -76,11 +81,16 @@ MediaStore::MediaStore(std::shared_ptr<DecoderOnly_Model> model, size_t host_lim
 MediaStore::~MediaStore() = default;
 
 std::unique_ptr<MediaCodec> CreateMediaCodec(DecoderOnly_Model& model) {
+  if (model.config_->model.type == "gemma4") return CreateGemma4MediaCodec(model);
   return CreateQwenMediaCodec(model);
 }
 
 void ValidatePackedVisionContract(const DecoderOnly_Model& model) {
-  ValidateQwenPackedVision(model);
+  if (model.config_->model.type == "gemma4") {
+    ValidateGemma4PackedVision(model);
+  } else {
+    ValidateQwenPackedVision(model);
+  }
 }
 
 void MediaStore::MakeHostRoom(size_t bytes) {
@@ -124,7 +134,8 @@ std::shared_ptr<MediaItem> MediaStore::Intern(const MediaCandidate& candidate, H
                                               std::span<const MediaSpan> turn_media) {
   const auto matches = [&](const std::shared_ptr<MediaItem>& cached) {
     return cached->grid == candidate.grid && cached->rows == candidate.rows &&
-           SamePayload(cached->pixels, candidate.pixels);
+           cached->sequential == candidate.sequential && SamePayload(cached->pixels, candidate.pixels) &&
+           SamePayload(cached->aux, candidate.aux);
   };
   for (const auto& cached : items_) {
     if (matches(cached)) return cached;
@@ -136,17 +147,19 @@ std::shared_ptr<MediaItem> MediaStore::Intern(const MediaCandidate& candidate, H
   const size_t rows = candidate.rows;
   if (static_cast<int64_t>(rows) > std::numeric_limits<int32_t>::max() - next_prefix_row_)
     throw std::overflow_error("Engine media prefix identity space is exhausted.");
-  const size_t retained_bytes =
-      MediaAddBytes(candidate.pixels.bytes, sizeof(MediaItem) + sizeof(std::shared_ptr<MediaItem>));
+  const size_t retained_bytes = MediaAddBytes(MediaAddBytes(candidate.pixels.bytes, candidate.aux.bytes),
+                                              sizeof(MediaItem) + sizeof(std::shared_ptr<MediaItem>));
   if (retained_bytes > reservation.bytes) throw std::logic_error("Canonical media exceeded its host reservation.");
 
   auto item = std::make_shared<MediaItem>();
   item->grid = candidate.grid;
   item->positions = candidate.positions;
+  item->sequential = candidate.sequential;
   item->rows = rows;
   item->prefix_base = static_cast<int32_t>(next_prefix_row_);
   next_prefix_row_ += rows;
   item->pixels = CopyPayload(candidate.pixels);
+  item->aux = CopyPayload(candidate.aux);
   item->feature_bytes = candidate.feature_bytes;
   item->accounting = accounting_;
   item->host_bytes = retained_bytes;
