@@ -116,6 +116,8 @@ child benchmark output is opt-in with `--verbose`.
 The `configs/` directory contains the complete matrix in `config.json`, individual scenario
 matrices in `decode-baseline.json`, `long-prefill.json`, `mixed-workload.json`,
 `capacity-pressure.json`, and `continuation.json`, and a smoke test in `smoke-test.json`.
+`qwen3.8-27b-amdgpu-dflash2-4k.json` and `qwen3.8-27b-amdgpu-dflash2-32k.json` run Qwen3.8-27B
+INT4 with DFlash2 on the AMDGPU EP; update their `model_path` values to your exported models.
 
 Each config is a list of scenario entries:
 

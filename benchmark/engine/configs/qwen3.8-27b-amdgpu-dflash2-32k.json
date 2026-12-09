@@ -1,0 +1,13 @@
+[
+  {
+    "scenario": "long_prefill",
+    "concurrency": 1,
+    "prompt_length_k": 32,
+    "model_path": "D:/models/qwen3.8-27b-int4-dflash2-32k",
+    "execution_provider": "amdgpu",
+    "generation_tokens": 128,
+    "warmup_runs": 1,
+    "measured_runs": 5,
+    "force_fixed_generation_length": true
+  }
+]
