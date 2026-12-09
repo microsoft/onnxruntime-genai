@@ -190,6 +190,17 @@ size_t CacheHeadSize(const std::shared_ptr<Model>& model, const std::string& nam
   return static_cast<size_t>(shape.back());
 }
 
+// KV heads of one layer, from the cache shape the graph declares for it. Layers of one model may differ
+// (global-attention layers with fewer, wider heads next to local ones); a symbolic head dimension falls
+// back to the configured count.
+size_t CacheKvHeads(const std::shared_ptr<Model>& model, const std::string& name) {
+  const auto shape = model->session_info_.GetInputShape(name);
+  if (shape.size() == 4 && shape[2] > 0) {
+    return static_cast<size_t>(shape[2]);
+  }
+  return static_cast<size_t>(model->config_->model.decoder.num_key_value_heads);
+}
+
 // Scale caches are Engine-owned persistent buffers. The model reads the block's existing scales
 // through the past binding and writes the scales for the tokens this step produced back through the
 // present binding, both aliased to the same allocation. Declaring only the past binding would leave
@@ -311,7 +322,7 @@ size_t BytesPerBlock(const std::shared_ptr<Model>& model, int layer_id) {
   const size_t value_width = CacheHeadSize(model, value_name);
   const size_t block_heads = CheckedMultiply(
       static_cast<size_t>(model->config_->engine.dynamic_batching->block_size),
-      static_cast<size_t>(decoder.num_key_value_heads), "Paged cache block heads");
+      CacheKvHeads(model, key_name), "Paged cache block heads");
   const size_t key_bytes = CheckedMultiply(
       CheckedMultiply(block_heads, key_width, "Paged key cache bytes"),
       Ort::SizeOf(side_types.key_dtype), "Paged key cache bytes");
@@ -731,7 +742,7 @@ PagedKeyValueCache::PagedKeyValueCache(std::shared_ptr<Model> model,
     const auto side_types = LayerCacheTypes(model_, layer_id);
     const std::vector<int64_t> key_shape_per_layer{static_cast<int64_t>(blocks),
                                                    static_cast<int64_t>(block_size),
-                                                   static_cast<int64_t>(decoder.num_key_value_heads),
+                                                   static_cast<int64_t>(CacheKvHeads(model, key_name)),
                                                    static_cast<int64_t>(CacheHeadSize(model, key_name))};
     auto value_shape_per_layer = key_shape_per_layer;
     value_shape_per_layer.back() = static_cast<int64_t>(CacheHeadSize(model, value_name));
