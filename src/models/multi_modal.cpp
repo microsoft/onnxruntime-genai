@@ -721,6 +721,10 @@ MultiModalPipelineState::MultiModalPipelineState(const MultiModalLanguageModel& 
     : State{params, model},
       model_{model},
       adapters_{std::make_shared<Adapters>(&model_)} {
+  if (model_.config_->model.type == "llava" && params.search.num_beams > 1) {
+    throw std::runtime_error("llava does not support beam search (num_beams > 1); got num_beams " +
+                             std::to_string(params.search.num_beams) + ".");
+  }
   if (model_.vision_session_) {
     vision_state_ = CreateVisionState(model_, params);
   }
@@ -827,8 +831,10 @@ DeviceSpan<float> MultiModalPipelineState::Run(int current_length, DeviceSpan<in
     if (num_audio_tokens_ > 0 && speech_state_) {
       speech_state_->Run(current_length, next_tokens, next_indices);
     }
-    if (vision_state_) {
+    if (vision_state_ && num_image_tokens_ > 0) {
       embedding_state_->image_features_->ReuseFeaturesBuffer(*vision_state_->image_features_);
+    } else if (embedding_state_->image_features_) {
+      embedding_state_->image_features_->AllocateEmptyFeatures();
     }
     if (speech_state_ && num_audio_tokens_ > 0) {
       // Reshape speech output from 3D [B, T, hidden] to 2D [B*T, hidden]

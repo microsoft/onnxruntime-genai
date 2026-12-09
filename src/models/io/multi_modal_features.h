@@ -34,6 +34,7 @@ struct MultiModalFeatures {
   State& state_;
   const Model& model_{state_.model_};
 
+  std::vector<int64_t> declared_shape_;
   std::vector<int64_t> shape_;  // [num_feature_tokens, hidden_size]
   ONNXTensorElementDataType type_;
 

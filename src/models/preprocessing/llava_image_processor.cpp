@@ -7,6 +7,7 @@
 #include "models/preprocessing/llava_image_processor.h"
 
 #include <algorithm>
+#include <limits>
 
 namespace Generators {
 
@@ -66,17 +67,47 @@ std::string ShapeToString(const int64_t* shape, size_t num_dims) {
 }  // namespace
 
 std::vector<int32_t> ExpandLlavaImageTokens(const std::vector<int32_t>& input_ids, int32_t image_token_id,
-                                            int64_t tokens_per_image, int64_t num_images) {
-  const auto num_markers = std::count(input_ids.begin(), input_ids.end(), image_token_id);
+                                            int64_t tokens_per_image, int64_t num_images,
+                                            int64_t max_tokens) {
+  const int64_t num_markers = std::count(input_ids.begin(), input_ids.end(), image_token_id);
   if (num_markers != num_images) {
     throw std::runtime_error("LlavaImageProcessor: the prompt contains " + std::to_string(num_markers) +
                              " image tokens (id " + std::to_string(image_token_id) + ") but " +
                              std::to_string(num_images) + " images were provided. Put exactly one image token " +
                              "in the prompt per image.");
   }
+  if (num_images > 0 && tokens_per_image <= 0) {
+    throw std::runtime_error("LlavaImageProcessor: tokens_per_image must be positive, got " +
+                             std::to_string(tokens_per_image) + ".");
+  }
+
+  const uint64_t text_tokens = static_cast<uint64_t>(input_ids.size() - static_cast<size_t>(num_markers));
+  uint64_t visual_tokens = 0;
+  if (num_markers > 0) {
+    const uint64_t markers_u64 = static_cast<uint64_t>(num_markers);
+    const uint64_t per_image_u64 = static_cast<uint64_t>(tokens_per_image);
+    if (per_image_u64 > std::numeric_limits<uint64_t>::max() / markers_u64) {
+      throw std::runtime_error("LlavaImageProcessor: expanded prompt length overflows for " +
+                               std::to_string(num_markers) + " images and " +
+                               std::to_string(tokens_per_image) + " tokens per image.");
+    }
+    visual_tokens = markers_u64 * per_image_u64;
+  }
+  if (visual_tokens > std::numeric_limits<uint64_t>::max() - text_tokens) {
+    throw std::runtime_error("LlavaImageProcessor: expanded prompt length overflows.");
+  }
+  const uint64_t expanded_length = text_tokens + visual_tokens;
+  if (max_tokens > 0 && expanded_length > static_cast<uint64_t>(max_tokens)) {
+    throw std::runtime_error("LlavaImageProcessor: expanded prompt length (" +
+                             std::to_string(expanded_length) + ") exceeds model.context_length (" +
+                             std::to_string(max_tokens) + ").");
+  }
+  if (expanded_length > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+    throw std::runtime_error("LlavaImageProcessor: expanded prompt length overflows.");
+  }
 
   std::vector<int32_t> expanded;
-  expanded.reserve(input_ids.size() + static_cast<size_t>(num_markers * std::max<int64_t>(tokens_per_image - 1, 0)));
+  expanded.reserve(static_cast<size_t>(expanded_length));
   for (const int32_t id : input_ids) {
     if (id == image_token_id) {
       expanded.insert(expanded.end(), static_cast<size_t>(tokens_per_image), image_token_id);
@@ -89,7 +120,8 @@ std::vector<int32_t> ExpandLlavaImageTokens(const std::vector<int32_t>& input_id
 
 LlavaImageProcessor::LlavaImageProcessor(Config& config, const SessionInfo& session_info)
     : image_token_id_{config.model.image_token_id},
-      tokens_per_image_{config.model.vision.num_visual_tokens} {
+      tokens_per_image_{config.model.vision.num_visual_tokens},
+      context_length_{config.model.context_length} {
   if (image_token_id_ <= 0) {
     throw std::runtime_error(
         "LlavaImageProcessor: set model.image_token_id in genai_config.json to the id of the "
@@ -187,7 +219,7 @@ std::unique_ptr<NamedTensors> LlavaImageProcessor::Process(const Tokenizer& toke
   }
 
   const auto input_ids = ExpandLlavaImageTokens(tokenizer.Encode(prompt.c_str()), image_token_id_, tokens_per_image_,
-                                                num_images);
+                                                num_images, context_length_);
   named_tensors->emplace(std::string(Config::Defaults::InputIdsName),
                          std::make_shared<Tensor>(MakeInputIds(input_ids, allocator)));
 

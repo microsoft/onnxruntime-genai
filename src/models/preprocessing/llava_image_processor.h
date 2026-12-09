@@ -14,7 +14,8 @@ namespace Generators {
 // placeholder expansion. Throws unless the prompt holds exactly one image token per image, so the
 // image features can never be misaligned with, or silently dropped from, the decoder positions.
 std::vector<int32_t> ExpandLlavaImageTokens(const std::vector<int32_t>& input_ids, int32_t image_token_id,
-                                            int64_t tokens_per_image, int64_t num_images);
+                                            int64_t tokens_per_image, int64_t num_images,
+                                            int64_t max_tokens = 0);
 
 // Image processor for "llava" models: a fixed-resolution vision encoder whose output, a fixed number
 // of feature vectors per image, replaces the image placeholder token in the prompt.
@@ -39,6 +40,7 @@ struct LlavaImageProcessor : Processor {
   std::array<int64_t, 3> pixel_values_chw_{-1, -1, -1};
   int32_t image_token_id_{};
   int64_t tokens_per_image_{};
+  int64_t context_length_{};
   // Whether the vision model emits [num_images, num_tokens, hidden] (true) or [total_tokens, hidden].
   bool batched_features_{true};
 };

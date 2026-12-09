@@ -52,9 +52,9 @@ def _images(test_data_path, names):
     return og.Images.open(*[os.fspath(path) for path in paths])
 
 
-def _copy_model(test_data_path, tmp_path, edit) -> str:
-    destination = tmp_path / "llava"
-    shutil.copytree(_model_path(test_data_path), destination)
+def _copy_model(test_data_path, tmp_path, edit, name="llava") -> str:
+    destination = tmp_path / name
+    shutil.copytree(_model_path(test_data_path, name), destination)
     config_path = destination / "genai_config.json"
     config = json.loads(config_path.read_text())
     edit(config["model"])
@@ -107,18 +107,22 @@ def _reference(model_path, input_ids, pixel_values, max_length):
         return ort.InferenceSession(os.path.join(model_path, name), providers=["CPUExecutionProvider"])
 
     vision, embedding, decoder = session("vision.onnx"), session("embedding.onnx"), session("decoder.onnx")
-    features_rank = len(next(i for i in embedding.get_inputs() if i.name == "image_features").shape)
+    features_input = next(i for i in embedding.get_inputs() if i.name == "image_features")
+    input_ids_name = next(i.name for i in embedding.get_inputs() if i.name != "image_features")
+    empty_shape = tuple(dim if isinstance(dim, int) and dim > 0 else 0 for dim in features_input.shape)
+    no_features = np.zeros(empty_shape, np.float32)
     if pixel_values is None:
-        features = np.zeros((0,) * (features_rank - 1) + (HIDDEN_SIZE,), np.float32)
+        features = no_features
     else:
         (features,) = vision.run(None, {vision.get_inputs()[0].name: pixel_values})
-    no_features = features[..., :0, :]
 
     tokens = [int(t) for t in input_ids]
     past = np.zeros((1, 1, 0, HIDDEN_SIZE), np.float32)
     step_ids, step_features = tokens, features
     while len(tokens) < max_length:
-        (embeds,) = embedding.run(None, {"input_ids": np.array([step_ids], np.int64), "image_features": step_features})
+        (embeds,) = embedding.run(
+            None, {input_ids_name: np.array([step_ids], np.int64), "image_features": step_features}
+        )
         logits, key, value = decoder.run(
             None,
             {
@@ -317,3 +321,100 @@ def test_llava_active_adapter_reaches_the_decoder(test_data_path, tmp_path):
     adapted, _ = generate(use_adapter=True)
     assert np.any(base[prompt_length:] != favored)
     assert np.all(adapted[prompt_length:] == favored)
+
+
+@pytest.mark.parametrize(
+    "prompt,image_names,dynamic_vision_tokens",
+    [
+        ("1234", [], False),
+        ("1234", [], True),
+        ("12<image>34", ["cars.jpg"], False),
+        ("<image>5<image>67", ["cars.jpg", "landscape.jpg"], False),
+    ],
+    ids=["text-only", "text-only-dynamic-vision", "one-image", "two-images"],
+)
+def test_llava_static_token_dim_image_features(test_data_path, tmp_path, prompt, image_names, dynamic_vision_tokens):
+    onnx = pytest.importorskip("onnx")
+    model_path = _copy_model(test_data_path, tmp_path, lambda model: None)
+
+    embedding_path = os.path.join(model_path, "embedding.onnx")
+    embedding = onnx.load(embedding_path)
+    features_input = next(i for i in embedding.graph.input if i.name == "image_features")
+    features_input.type.tensor_type.shape.dim[1].ClearField("dim_param")
+    features_input.type.tensor_type.shape.dim[1].dim_value = TOKENS_PER_IMAGE
+    onnx.save(embedding, embedding_path)
+
+    if dynamic_vision_tokens:
+        vision_path = os.path.join(model_path, "vision.onnx")
+        vision = onnx.load(vision_path)
+        features_output = next(o for o in vision.graph.output if o.name == "image_features")
+        features_output.type.tensor_type.shape.dim[1].ClearField("dim_value")
+        features_output.type.tensor_type.shape.dim[1].dim_param = "num_image_tokens"
+        onnx.save(vision, vision_path)
+        config_path = Path(model_path) / "genai_config.json"
+        config = json.loads(config_path.read_text())
+        config["model"]["vision"]["num_visual_tokens"] = TOKENS_PER_IMAGE
+        config_path.write_text(json.dumps(config))
+
+    _generate_and_check(test_data_path, model_path, prompt, image_names)
+
+
+def test_llava_rejects_beam_search(test_data_path):
+    model = og.Model(_model_path(test_data_path))
+    params = og.GeneratorParams(model)
+    params.set_search_options(do_sample=False, max_length=16, num_beams=2)
+    with pytest.raises(RuntimeError, match="llava does not support beam search"):
+        og.Generator(model, params)
+
+
+@pytest.mark.parametrize(
+    "prompt,image_names",
+    [
+        ("12<image>34", ["cars.jpg"]),
+        ("1234", []),
+    ],
+    ids=["one-image", "text-only"],
+)
+def test_llava_renamed_embedding_input_ids(test_data_path, tmp_path, prompt, image_names):
+    onnx = pytest.importorskip("onnx")
+
+    def rename(model):
+        model["embedding"]["inputs"]["input_ids"] = "token_ids"
+
+    model_path = _copy_model(test_data_path, tmp_path, rename)
+    embedding_path = os.path.join(model_path, "embedding.onnx")
+    embedding = onnx.load(embedding_path)
+    for graph_input in embedding.graph.input:
+        if graph_input.name == "input_ids":
+            graph_input.name = "token_ids"
+    for node in embedding.graph.node:
+        node.input[:] = ["token_ids" if name == "input_ids" else name for name in node.input]
+    onnx.save(embedding, embedding_path)
+
+    _generate_and_check(test_data_path, model_path, prompt, image_names)
+
+
+def test_llava_rejects_expanded_prompt_exceeding_context_length(test_data_path, tmp_path):
+    huge_model_path = _copy_model(
+        test_data_path,
+        tmp_path / "huge",
+        lambda model: model["vision"].__setitem__("num_visual_tokens", 1_000_000_000),
+        name="llava-rank2",
+    )
+    with pytest.raises(
+        RuntimeError, match=r"expanded prompt length \(1000000000\) exceeds model\.context_length \(256\)"
+    ):
+        _process(huge_model_path, IMAGE_TOKEN, _images(test_data_path, ["cars.jpg"]))
+
+    short_ctx_model_path = _copy_model(
+        test_data_path,
+        tmp_path / "short_ctx",
+        lambda model: model.__setitem__("context_length", 10),
+        name="llava-rank2",
+    )
+    with pytest.raises(RuntimeError, match=r"expanded prompt length \(12\) exceeds model\.context_length \(10\)"):
+        _process(
+            short_ctx_model_path,
+            IMAGE_TOKEN * 3,
+            _images(test_data_path, ["cars.jpg", "landscape.jpg", "cars.jpg"]),
+        )
