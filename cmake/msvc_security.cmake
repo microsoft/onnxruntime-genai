@@ -22,6 +22,10 @@ add_compile_options(
 )
 
 # --- /W4 /WX  Project warning policy ---
+# Honor COMPILE_WARNING_AS_ERROR=OFF set on external FetchContent targets by
+# cmake/external/helper_functions.cmake while keeping /WX enabled by default
+# for first-party C/C++ targets without passing --Werror to CUDA nvcc.
+set(_msec_wx "$<IF:$<STREQUAL:$<TARGET_PROPERTY:COMPILE_WARNING_AS_ERROR>,>,1,$<BOOL:$<TARGET_PROPERTY:COMPILE_WARNING_AS_ERROR>>>")
 add_compile_options(
   "$<$<COMPILE_LANGUAGE:C>:/w15038>"
   "$<$<COMPILE_LANGUAGE:CXX>:/w15038>"
@@ -33,9 +37,10 @@ add_compile_options(
   "$<$<COMPILE_LANGUAGE:CXX>:/wd4996>"
   "$<$<COMPILE_LANGUAGE:C>:/W4>"
   "$<$<COMPILE_LANGUAGE:CXX>:/W4>"
-  "$<$<COMPILE_LANGUAGE:C>:/WX>"
-  "$<$<COMPILE_LANGUAGE:CXX>:/WX>"
+  "$<$<AND:$<COMPILE_LANGUAGE:C>,${_msec_wx}>:/WX>"
+  "$<$<AND:$<COMPILE_LANGUAGE:CXX>,${_msec_wx}>:/WX>"
 )
+unset(_msec_wx)
 
 # MSVC 19.50+ emits C4875 for a GSL construct used by third-party code. Also
 # silence the STL assertion for the deprecated coroutine header it includes.
