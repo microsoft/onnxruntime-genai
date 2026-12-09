@@ -192,7 +192,7 @@ if __name__ == "__main__":
         "--execution_provider",
         type=str,
         required=True,
-        choices=["cpu", "cuda", "dml", "webgpu"],
+        choices=["cpu", "cuda", "dml", "webgpu", "AMDGPU"],
         help="Execution provider to run ONNX model with",
     )
     parser.add_argument(
