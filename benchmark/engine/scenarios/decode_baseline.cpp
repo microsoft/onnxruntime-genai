@@ -7,9 +7,11 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -43,8 +45,11 @@ static const ScenarioBase::Registrar<DecodeBaselineScenario> kRegistrar("decode_
 void DecodeBaselineScenario::ValidateConfig(const ScenarioConfig& config) const {
   ScenarioBase::ValidateConfig(config);
 
-  if (!config.prompt_length_k) {
-    throw std::invalid_argument("decode_baseline requires prompt_length_k");
+  if (!config.prompt_length_k && config.prompt_file.empty()) {
+    throw std::invalid_argument("decode_baseline requires prompt_length_k or prompt_file");
+  }
+  if (config.prompt_length_k && !config.prompt_file.empty()) {
+    throw std::invalid_argument("prompt_length_k and prompt_file are mutually exclusive");
   }
   if (!IsAllowedConcurrency(config.concurrency)) {
     throw std::invalid_argument("decode_baseline requires concurrency in [1,2,4,8]");
@@ -54,22 +59,36 @@ void DecodeBaselineScenario::ValidateConfig(const ScenarioConfig& config) const 
 ScenarioExecutionOutput DecodeBaselineScenario::Execute(const ScenarioConfig& config, const BenchmarkContext&) const {
   const std::string log_tag = Name();
   const std::string tag = "[" + log_tag + "] ";
-  const int prompt_length_k = config.prompt_length_k.value();
-
+  const bool use_prompt_file = !config.prompt_file.empty();
   std::cout << tag << "Execute start: model_path='" << config.model_path
             << "', provider='" << config.execution_provider
             << "', concurrency=" << config.concurrency
-            << ", measured_runs=" << config.measured_runs
-            << ", prompt_length_k=" << prompt_length_k
-            << ", generation_tokens=" << config.generation_tokens
-            << std::endl;
+            << ", measured_runs=" << config.measured_runs;
+  if (use_prompt_file) {
+    std::cout << ", prompt_file='" << config.prompt_file << "'";
+  } else {
+    std::cout << ", prompt_length_k=" << config.prompt_length_k.value();
+  }
+  std::cout << ", generation_tokens=" << config.generation_tokens << std::endl;
 
   MemorySampler memory;
   memory.Start();
   auto engineResources = CreateEngineResources(config);
 
-  std::mt19937 prompt_random(kRandomSeed);
-  auto prompt_tokens = BuildRulerPromptTokens(prompt_length_k, *engineResources.tokenizer, prompt_random);
+  std::unique_ptr<OgaSequences> prompt_tokens;
+  if (use_prompt_file) {
+    std::ifstream prompt_stream(config.prompt_file);
+    if (!prompt_stream) {
+      throw std::runtime_error("Unable to open prompt_file: " + config.prompt_file);
+    }
+    std::ostringstream prompt_text;
+    prompt_text << prompt_stream.rdbuf();
+    prompt_tokens = OgaSequences::Create();
+    engineResources.tokenizer->Encode(prompt_text.str().c_str(), *prompt_tokens);
+  } else {
+    std::mt19937 prompt_random(kRandomSeed);
+    prompt_tokens = BuildRulerPromptTokens(config.prompt_length_k.value(), *engineResources.tokenizer, prompt_random);
+  }
 
   const size_t prompt_token_count = prompt_tokens->SequenceCount(0);
   std::cout << tag << "Prompt token count: " << prompt_token_count << std::endl;
@@ -119,6 +138,11 @@ ScenarioExecutionOutput DecodeBaselineScenario::Execute(const ScenarioConfig& co
       turn_options.push_back(requests.back()->CreateTurnOptions());
       if (engineResources.uses_dynamic_batching) {
         turn_options.back()->SetSeed(kRandomSeed);
+      }
+      // Suppress end-of-sequence until generation_tokens are produced; a request that stops earlier
+      // is incomplete and fails the run.
+      if (config.force_generation_tokens) {
+        turn_options.back()->SetMinGeneratedTokens(static_cast<uint64_t>(config.generation_tokens));
       }
       requests.back()->BeginTurn(
           prompt_tokens->SequenceData(0), prompt_token_count,
@@ -201,6 +225,7 @@ ScenarioExecutionOutput DecodeBaselineScenario::Execute(const ScenarioConfig& co
       const bool completed = actual_generated == static_cast<size_t>(config.generation_tokens);
       output.requests.push_back(
           {measured_run_index * config.concurrency + i, ttft_ms, Percentile(request_samples, 50.0), completed});
+      output.requests.back().inter_token_latency_mean_ms = Mean(request_samples);
 
       // Summary ITL percentiles are token-weighted: each inter-token gap contributes one sample.
       inter_token_latency_values.insert(
@@ -216,12 +241,23 @@ ScenarioExecutionOutput DecodeBaselineScenario::Execute(const ScenarioConfig& co
   output.ttft_p95_ms = Percentile(ttft_values, 95.0);
   output.inter_token_latency_p50_ms = Percentile(inter_token_latency_values, 50.0);
   output.inter_token_latency_p95_ms = Percentile(inter_token_latency_values, 95.0);
+  output.inter_token_latency_mean_ms = Mean(inter_token_latency_values);
   output.peak_device_memory_mb = BytesToMb(memory.PeakDeviceBytes());
   output.steady_state_device_memory_mb = BytesToMb(memory.SteadyStateDeviceBytes());
+
+  // Decode throughput comes from the decode intervals only; the first token belongs to TTFT. Requests
+  // step together, so every interval yields one token per request.
+  const auto decode_tokens_per_s = [&config](double interval_ms) {
+    return interval_ms > 0.0 ? 1000.0 / interval_ms * config.concurrency : 0.0;
+  };
+  const double decode_tokens_per_s_mean = decode_tokens_per_s(Mean(inter_token_latency_values));
+  const double decode_tokens_per_s_p50 = decode_tokens_per_s(output.inter_token_latency_p50_ms);
 
   output.scenario_metrics = {
       {"e2e_ms", std::move(e2e_ms_values)},
       {"tokens_per_s", std::move(tokens_per_s_values)},
+      {"decode_tokens_per_s", decode_tokens_per_s_mean},
+      {"decode_tokens_per_s_p50", decode_tokens_per_s_p50},
       {"prompt_tokens", prompt_token_count},
       {"peak_host_memory_mb", BytesToMb(memory.PeakHostBytes())},
   };
@@ -229,7 +265,9 @@ ScenarioExecutionOutput DecodeBaselineScenario::Execute(const ScenarioConfig& co
   std::cout << tag << "Execute complete: ttft_p50_ms=" << output.ttft_p50_ms
             << ", ttft_p95_ms=" << output.ttft_p95_ms
             << ", inter_token_latency_p50_ms=" << output.inter_token_latency_p50_ms
+            << ", inter_token_latency_mean_ms=" << output.inter_token_latency_mean_ms.value_or(0.0)
             << ", inter_token_latency_p95_ms=" << output.inter_token_latency_p95_ms
+            << ", decode_tokens_per_s=" << decode_tokens_per_s_mean
             << std::endl;
 
   return output;

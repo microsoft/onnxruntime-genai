@@ -32,12 +32,16 @@ struct ScenarioConfig {
   std::string scenario{"decode_baseline"};
   int concurrency{1};
   std::optional<int> prompt_length_k;
+  // Plain-text prompt encoded as-is; when set it replaces the RULER bucket selected by prompt_length_k.
+  std::string prompt_file;
   std::string model_path;
   std::string execution_provider{"cuda"};
   std::string execution_provider_library;
   int generation_tokens{kDefaultGenerationTokens};
   int warmup_runs{kDefaultWarmupRuns};
   int measured_runs{kDefaultMeasuredRuns};
+  // Sets a per-turn minimum of generation_tokens so end-of-sequence cannot end a request early.
+  bool force_generation_tokens{false};
 };
 
 struct BenchmarkContext {
@@ -53,6 +57,8 @@ struct RequestMetrics {
   // False when the request generated fewer tokens than config.generation_tokens.
   bool completed{true};
   std::string role{"request"};
+  // Mean of this request's inter-token gaps; unset for scenarios that do not report it.
+  std::optional<double> inter_token_latency_mean_ms;
 };
 
 struct ScenarioExecutionOutput {
@@ -62,6 +68,7 @@ struct ScenarioExecutionOutput {
   double ttft_p95_ms{0.0};
   double inter_token_latency_p50_ms{0.0};
   double inter_token_latency_p95_ms{0.0};
+  std::optional<double> inter_token_latency_mean_ms;
   double peak_device_memory_mb{0.0};
   double steady_state_device_memory_mb{0.0};
   nlohmann::json scenario_metrics{nlohmann::json::object()};
@@ -128,6 +135,17 @@ inline double Percentile(std::vector<double> values, double p) {
   const auto hi = static_cast<size_t>(std::ceil(rank));
   const double t = rank - static_cast<double>(lo);
   return values[lo] + (values[hi] - values[lo]) * t;
+}
+
+inline double Mean(const std::vector<double>& values) {
+  if (values.empty()) {
+    return 0.0;
+  }
+  double sum = 0.0;
+  for (const double value : values) {
+    sum += value;
+  }
+  return sum / static_cast<double>(values.size());
 }
 
 inline bool RequireRequestEvent(

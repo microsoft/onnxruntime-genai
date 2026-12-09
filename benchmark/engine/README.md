@@ -138,10 +138,12 @@ Each config is a list of scenario entries:
 | `scenario` | `decode_baseline`, `long_prefill`, `mixed_workload`, `capacity_pressure`, or `continuation`. |
 | `concurrency` | Requests issued per run. One of 1, 2, 4, 8; `long_prefill` requires 1. |
 | `prompt_length_k` | RULER prompt length in thousands of tokens; active decode length for `mixed_workload`. Required by scenarios that use it and rejected by `capacity_pressure`, which has a fixed prompt profile. |
+| `prompt_file` | Optional. `decode_baseline` only. Path to a text file whose whole content is tokenized and used as the prompt instead of a RULER prompt. Mutually exclusive with `prompt_length_k`. |
 | `model_path` | Folder containing the ONNX model and `genai_config.json`. |
 | `execution_provider` | e.g. `cuda`. |
 | `execution_provider_library` | Path to the provider plugin. Required for `cuda`, registered once per process. |
 | `generation_tokens` | Tokens generated per request. |
+| `force_generation_tokens` | Optional, default `false`. `decode_baseline` only. When `true`, each turn sets a minimum of `generation_tokens` generated tokens, so an end-of-sequence token cannot end a request early. Without it, a request that finishes early fails the run. The execution backend must support a per-turn minimum; otherwise the turn is rejected. |
 
 `long_prefill` and `mixed_workload` truncate a RULER prompt that would leave no room for generation
 within the model-configured session limit, reporting both requested and actual token counts.
