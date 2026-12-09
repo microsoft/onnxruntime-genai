@@ -1095,6 +1095,7 @@ void InheritSessionOptionsFromParent(const Config::SessionOptions& parent, Confi
 void ClearProviders(Config& config);
 void SetProviderOption(Config& config, std::string_view provider_name, std::string_view option_name, std::string_view option_value);
 void OverlayConfig(Config& config, std::string_view json);
+void ValidateConfigPath(const std::string& path, std::string_view context = {});
 struct RuntimeProfileDeviceFacts {
   uint64_t total_device_memory_bytes{};
   std::optional<bool> is_integrated;

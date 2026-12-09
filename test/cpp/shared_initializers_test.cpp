@@ -15,6 +15,10 @@
 
 #include <gtest/gtest.h>
 
+#include "generator/generators.h"
+#include "search.h"
+#include "models/cpu_embedding.h"
+#include "models/io/kv_cache.h"
 #include "models/model.h"
 #include "models/multi_modal.h"
 #include "models/session_options.h"
@@ -32,11 +36,15 @@ struct SharedInitializerTestModel : Generators::Model {
   using Model::AddSharedInitializers;
 };
 
+fs::path FsPathFromStd(const std::filesystem::path& path) {
+  const auto utf8 = path.u8string();  // fs::path takes UTF-8
+  return fs::path{std::string{utf8.begin(), utf8.end()}};
+}
+
 // `dir` is the model directory, which graph and data file names are relative to (as in genai_config.json).
 std::unique_ptr<Generators::Config> ConfigFor(const char* provider, const std::filesystem::path& dir) {
   auto config = std::make_unique<Generators::Config>();
-  const auto utf8 = dir.u8string();  // fs::path takes UTF-8
-  config->config_path = fs::path{std::string{utf8.begin(), utf8.end()}};
+  config->config_path = FsPathFromStd(dir);
   if (provider) {
     config->model.decoder.session_options.provider_options.push_back({provider, {}, {}});
     config->model.decoder.session_options.providers.push_back(provider);
@@ -193,18 +201,70 @@ TEST(SharedInitializerTests, MultiModalCpuEmbeddingSessionBesideAWebGpuDecoderGe
   EXPECT_EQ(RunSession(*model.decoder_session_, {6}), expected);
 }
 
+struct ScopedTempDir {
+  explicit ScopedTempDir(const char* prefix)
+      : dir{std::filesystem::temp_directory_path() /
+            (std::string{prefix} + "_" +
+             std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))} {
+    std::filesystem::create_directories(dir);
+  }
+  ~ScopedTempDir() {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+  }
+  std::filesystem::path dir;
+};
+
+struct FakeDevice final : Generators::DeviceInterface {
+  explicit FakeDevice(Generators::DeviceType type)
+      : type_{type}, cpu_{*Generators::GetDeviceInterface(Generators::DeviceType::CPU)} {}
+
+  Generators::DeviceType GetType() const override { return type_; }
+  void InitOrt(const OrtApi&, Ort::Allocator&) override {}
+  Ort::Allocator& GetAllocator() override { return cpu_.GetAllocator(); }
+  std::unique_ptr<OrtMemoryInfo> GetMemoryInfo() const override {
+    throw std::runtime_error("GetMemoryInfo should not be used");
+  }
+  std::string GetExecutionProviderName() const override { return "Fake"; }
+  std::shared_ptr<Generators::DeviceBuffer> AllocateBase(size_t size) override {
+    ++allocations;
+    return cpu_.AllocateBase(size);
+  }
+  std::shared_ptr<Generators::DeviceBuffer> WrapMemoryBase(void* memory, size_t size) override {
+    return cpu_.WrapMemoryBase(memory, size);
+  }
+  std::unique_ptr<Generators::Search> CreateGreedy(const Generators::GeneratorParams&) override { return nullptr; }
+  std::unique_ptr<Generators::Search> CreateBeam(const Generators::GeneratorParams&) override { return nullptr; }
+  void Synchronize() override {}
+  std::unique_ptr<Generators::KeyValueCache> CreateKeyValueCache(Generators::State&) override { return nullptr; }
+
+  size_t allocations{0};
+
+ private:
+  Generators::DeviceType type_;
+  Generators::DeviceInterface& cpu_;
+};
+
+template <typename Fn>
+std::string CaptureError(Fn&& fn) {
+  try {
+    fn();
+  } catch (const std::exception& e) {
+    return e.what();
+  }
+  return {};
+}
+
 TEST(SharedInitializerTests, EmbeddingAcceptsSharedInitializers) {
-  const auto dir = std::filesystem::temp_directory_path() / "ortgenai_embedding_shared_initializers_config";
-  std::filesystem::remove_all(dir);
-  std::filesystem::create_directories(dir);
-  std::ofstream(dir / "genai_config.json")
+  ScopedTempDir temp{"ortgenai_embedding_shared_initializers_config"};
+  std::ofstream(temp.dir / "genai_config.json")
       << R"({"model": {"type": "phi3v", "vocab_size": 16, "context_length": 32,
              "decoder": {"filename": "decoder.onnx"},
              "embedding": {"filename": "embedding.onnx", "shared_initializers": [
                {"name": "table", "data_file": "decoder.onnx.data", "offset": "64", "length": "1024",
                 "data_type": 2, "shape": [16, 64]}]}},
            "search": {}})";
-  const Generators::Config config{fs::path{dir.string()}, {}};
+  const Generators::Config config{FsPathFromStd(temp.dir), {}};
   ASSERT_EQ(config.model.embedding.shared_initializers.size(), 1u);
   const auto& table = config.model.embedding.shared_initializers[0];
   EXPECT_EQ(table.name, "table");
@@ -212,7 +272,151 @@ TEST(SharedInitializerTests, EmbeddingAcceptsSharedInitializers) {
   EXPECT_EQ(table.length, "1024");
   EXPECT_EQ(table.data_type, 2);
   EXPECT_EQ(table.shape, (std::vector<int64_t>{16, 64}));
-  std::filesystem::remove_all(dir);
+}
+
+TEST(SharedInitializerTests, RejectsPathTraversalInDataFile) {
+  {
+    ScopedTempDir temp{"ortgenai_shinit_traversal_decoder"};
+    std::ofstream(temp.dir / "genai_config.json")
+        << R"({"model": {"type": "gpt2", "vocab_size": 16, "context_length": 32,
+               "decoder": {"filename": "decoder.onnx", "shared_initializers": [
+                 {"name": "head", "data_file": "../secret.bin", "offset": "0", "length": "16",
+                  "data_type": 1, "shape": [4]}]}},
+             "search": {}})";
+    const std::string err = CaptureError([&] { Generators::Config{FsPathFromStd(temp.dir), {}}; });
+    EXPECT_NE(err.find("path traversal"), std::string::npos) << err;
+  }
+  {
+    ScopedTempDir temp{"ortgenai_shinit_traversal_embedding"};
+    std::ofstream(temp.dir / "genai_config.json")
+        << R"({"model": {"type": "phi3v", "vocab_size": 16, "context_length": 32,
+               "decoder": {"filename": "decoder.onnx"},
+               "embedding": {"filename": "embedding.onnx", "shared_initializers": [
+                 {"name": "table", "data_file": "../secret.bin", "offset": "0", "length": "16",
+                  "data_type": 1, "shape": [4]}]}},
+             "search": {}})";
+    const std::string err = CaptureError([&] { Generators::Config{FsPathFromStd(temp.dir), {}}; });
+    EXPECT_NE(err.find("path traversal"), std::string::npos) << err;
+  }
+  {
+    ScopedTempDir temp{"ortgenai_shinit_traversal_overlay"};
+    std::ofstream(temp.dir / "genai_config.json")
+        << R"({"model": {"type": "phi3v", "vocab_size": 16, "context_length": 32,
+               "decoder": {"filename": "decoder.onnx"},
+               "embedding": {"filename": "embedding.onnx"}},
+             "search": {}})";
+    Generators::Config config{FsPathFromStd(temp.dir), {}};
+    const std::string decoder_err = CaptureError([&] {
+      Generators::OverlayConfig(
+          config,
+          R"({"model":{"decoder":{"shared_initializers":[{"name":"head","data_file":"../secret.bin",)"
+          R"("offset":"0","length":"16","data_type":1,"shape":[4]}]}}})");
+    });
+    EXPECT_NE(decoder_err.find("path traversal"), std::string::npos) << decoder_err;
+
+    const std::string embedding_err = CaptureError([&] {
+      Generators::OverlayConfig(
+          config,
+          R"({"model":{"embedding":{"shared_initializers":[{"name":"table","data_file":"../secret.bin",)"
+          R"("offset":"0","length":"16","data_type":1,"shape":[4]}]}}})");
+    });
+    EXPECT_NE(embedding_err.find("path traversal"), std::string::npos) << embedding_err;
+  }
+  {
+    ScopedModelDir model_dir;
+    SharedInitializerTestModel model{ConfigFor(nullptr, model_dir.dir)};
+    auto options = OptionsFor(model);
+    auto bad = model_dir.Range("head", {6});
+    bad.data_file = "../secret.bin";
+    const std::string err =
+        CaptureError([&] { model.AddSharedInitializers({bad}, *options, *model.p_device_); });
+    EXPECT_NE(err.find("path traversal"), std::string::npos) << err;
+  }
+}
+
+TEST(SharedInitializerTests, RejectsNonDecimalOffsetAndLength) {
+  ScopedModelDir model_dir;
+  SharedInitializerTestModel model{ConfigFor(nullptr, model_dir.dir)};
+  auto options = OptionsFor(model);
+
+  for (const char* bad_offset : {"0x10", "-4", "+4", " 4", "4 ", "8abc"}) {
+    auto desc = model_dir.Range("head", {6}, bad_offset);
+    const std::string err =
+        CaptureError([&] { model.AddSharedInitializers({desc}, *options, *model.p_device_); });
+    EXPECT_NE(err.find("base-10"), std::string::npos) << "offset=" << bad_offset << " err=" << err;
+  }
+  for (const char* bad_length : {"0x18", "-24", "+24", " 24", "24 ", "24bytes"}) {
+    auto desc = model_dir.Range("head", {6}, "8");
+    desc.length = bad_length;
+    const std::string err =
+        CaptureError([&] { model.AddSharedInitializers({desc}, *options, *model.p_device_); });
+    EXPECT_NE(err.find("base-10"), std::string::npos) << "length=" << bad_length << " err=" << err;
+  }
+}
+
+TEST(SharedInitializerTests, RejectsOutOfRangeOffsetOrLengthBeforeAllocating) {
+  ScopedModelDir model_dir;
+  SharedInitializerTestModel model{ConfigFor(nullptr, model_dir.dir)};
+  auto options = OptionsFor(model);
+
+  // weights.bin is 32 bytes (8 floats).
+  {
+    auto desc = model_dir.Range("head", {6}, "64");
+    const std::string err =
+        CaptureError([&] { model.AddSharedInitializers({desc}, *options, *model.p_device_); });
+    EXPECT_NE(err.find("exceeds file size"), std::string::npos) << err;
+  }
+  {
+    auto desc = model_dir.Range("head", {6}, "16");  // 16 + 24 = 40 > 32
+    const std::string err =
+        CaptureError([&] { model.AddSharedInitializers({desc}, *options, *model.p_device_); });
+    EXPECT_NE(err.find("exceeds file size"), std::string::npos) << err;
+  }
+  {
+    // 1 TiB length must fail file-size validation before attempting vector allocation.
+    auto desc = model_dir.Range("head", {6}, "0");
+    desc.length = "1099511627776";
+    const std::string err =
+        CaptureError([&] { model.AddSharedInitializers({desc}, *options, *model.p_device_); });
+    EXPECT_NE(err.find("exceeds file size"), std::string::npos) << err;
+  }
+}
+
+TEST(SharedInitializerTests, RejectsDmlBeforeAllocating) {
+  ScopedModelDir model_dir;
+  SharedInitializerTestModel model{ConfigFor(nullptr, model_dir.dir)};
+  auto options = OptionsFor(model);
+  FakeDevice fake_dml{Generators::DeviceType::DML};
+
+  // Empty list is a no-op even on DML.
+  EXPECT_NO_THROW(model.AddSharedInitializers({}, *options, fake_dml));
+  EXPECT_EQ(fake_dml.allocations, 0u);
+
+  const std::string err = CaptureError(
+      [&] { model.AddSharedInitializers({model_dir.Range("head", {6})}, *options, fake_dml); });
+  EXPECT_NE(err.find("DML"), std::string::npos) << err;
+  EXPECT_EQ(fake_dml.allocations, 0u);
+}
+
+TEST(SharedInitializerTests, OpenVinoUsesCpuMemoryInfoWithoutCallingGetMemoryInfo) {
+  ScopedModelDir model_dir;
+  SharedInitializerTestModel model{ConfigFor(nullptr, model_dir.dir)};
+  auto options = OptionsFor(model);
+  FakeDevice fake_openvino{Generators::DeviceType::OpenVINO};
+
+  ASSERT_NO_THROW(model.AddSharedInitializers({model_dir.Range("head", {6})}, *options, fake_openvino));
+  EXPECT_EQ(RunGraph(model, "flat.onnx", *options, {6}), (std::vector<float>{2, 3, 4, 5, 6, 7}));
+}
+
+TEST(SharedInitializerTests, CpuEmbeddingRejectsSharedInitializers) {
+  ScopedModelDir model_dir;
+  auto config = ConfigFor(nullptr, model_dir.dir);
+  config->model.embedding.filename = "rows.onnx";
+  config->model.embedding.shared_initializers = {model_dir.Range("table", {2, 3})};
+  SharedInitializerTestModel model{std::move(config)};
+
+  const std::string err = CaptureError([&] { Generators::CpuEmbedding{model, Generators::GetOrtEnv()}; });
+  EXPECT_NE(err.find("shared_initializers"), std::string::npos) << err;
 }
 
 }  // namespace

@@ -5,6 +5,7 @@
 // Portions of this file consist of AI generated content.
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <climits>
 #include <cstdint>
 #include <filesystem>
@@ -565,10 +566,32 @@ std::string SharedInitializerFileIdentity(const fs::path& path) {
 // where they live, not a shape: graphs that view one range differently (e.g. an embedding table [vocab, hidden / 2]
 // tied to a MatMulNBits LM head [vocab, blocks, block_bytes]) share one copy, as do a shared initializer descriptor and
 // a shared GGUF mapping of the same tensor.
+uint64_t ParseStrictUnsignedDecimal(std::string_view value, std::string_view field_name,
+                                    const std::string& initializer_name) {
+  if (value.empty()) {
+    throw std::runtime_error("Invalid shared initializer " + std::string{field_name} + " for '" +
+                             initializer_name + "': value must not be empty.");
+  }
+  uint64_t parsed = 0;
+  const char* begin = value.data();
+  const char* end = begin + value.size();
+  const auto [ptr, ec] = std::from_chars(begin, end, parsed, 10);
+  if (ec != std::errc{} || ptr != end) {
+    throw std::runtime_error("Invalid shared initializer " + std::string{field_name} + " '" +
+                             std::string{value} + "' for '" + initializer_name +
+                             "': expected an unsigned base-10 integer.");
+  }
+  return parsed;
+}
+
 template <typename ReadBytes>
 std::shared_ptr<SharedInitializerEntry> GetOrUploadSharedInitializer(
     const std::string& file_identity, uint64_t offset, size_t length, ONNXTensorElementDataType data_type,
     const OrtMemoryInfo& memory_info, DeviceInterface& device, ReadBytes read_bytes) {
+  // ~Model closes the global DML allocator while shared entries (possibly held by other models) are still alive.
+  if (device.GetType() == DeviceType::DML) {
+    throw std::runtime_error("Shared initializers are not supported on DML.");
+  }
   std::ostringstream key;
   key << file_identity << ':' << offset << ':' << length << ':' << static_cast<int>(data_type) << ':'
       << memory_info.GetAllocatorName() << ':' << memory_info.GetDeviceType() << ':' << memory_info.GetDeviceId();
@@ -1107,8 +1130,15 @@ void Model::AddSharedInitializers() {
 
 void Model::AddSharedInitializers(const std::vector<Config::Model::SharedInitializer>& initializers,
                                   OrtSessionOptions& session_options, DeviceInterface& device) {
-  if (config_->memory_assets_only_ && !initializers.empty()) {
+  if (initializers.empty()) {
+    return;
+  }
+  if (config_->memory_assets_only_) {
     throw std::runtime_error("Memory-only loading does not support shared initializer descriptors.");
+  }
+  // ~Model closes the global DML allocator while shared entries (possibly held by other models) are still alive.
+  if (device.GetType() == DeviceType::DML) {
+    throw std::runtime_error("Shared initializers are not supported on DML.");
   }
 
   for (const auto& initializer : initializers) {
@@ -1117,13 +1147,24 @@ void Model::AddSharedInitializers(const std::vector<Config::Model::SharedInitial
       throw std::runtime_error("Invalid shared initializer metadata for '" + initializer.name + "'.");
     }
 
+    ValidateConfigPath(initializer.data_file, "shared_initializers.data_file");
     const fs::path data_path = config_->ResolvePath(initializer.data_file);
     const std::string data_path_string = data_path.string();
-    const uint64_t offset = initializer.offset.empty() ? 0 : std::stoull(initializer.offset);
-    const size_t length = static_cast<size_t>(std::stoull(initializer.length));
+    const uint64_t offset =
+        initializer.offset.empty() ? 0 : ParseStrictUnsignedDecimal(initializer.offset, "offset", initializer.name);
+    const uint64_t length_u64 = ParseStrictUnsignedDecimal(initializer.length, "length", initializer.name);
+    if (offset > static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max())) {
+      throw std::runtime_error("Shared initializer offset out of range for '" + initializer.name + "'.");
+    }
+    if (length_u64 > std::numeric_limits<size_t>::max() ||
+        length_u64 > static_cast<uint64_t>(std::numeric_limits<std::streamsize>::max())) {
+      throw std::runtime_error("Shared initializer length out of range for '" + initializer.name + "'.");
+    }
+    const size_t length = static_cast<size_t>(length_u64);
     const auto data_type = static_cast<ONNXTensorElementDataType>(initializer.data_type);
-    // Generic CPU-backed providers need not expose device-only memory metadata.
-    auto memory_info = device.GetType() == DeviceType::CPU
+    // Generic CPU-backed providers (including OpenVINO, which allocates via the CPU interface) need not expose
+    // device-only memory metadata.
+    auto memory_info = (device.GetType() == DeviceType::CPU || device.GetType() == DeviceType::OpenVINO)
                            ? OrtMemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault)
                            : device.GetMemoryInfo();
 
@@ -1133,16 +1174,33 @@ void Model::AddSharedInitializers(const std::vector<Config::Model::SharedInitial
         [&]() -> std::span<const uint8_t> {
           // Opened by the path's wide form on Windows: the UTF-8 string would be read in the ANSI code page, which
           // fails for a model under a non-ASCII directory (e.g. a user profile).
-          std::ifstream input = data_path.open(std::ios::binary);
+          std::ifstream input = data_path.open(std::ios::binary | std::ios::ate);
           if (!input) {
             throw std::runtime_error("Failed to open shared initializer data file: " + data_path_string);
           }
-          input.seekg(static_cast<std::streamoff>(offset));
-          bytes.resize(length);
-          input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(length));
-          if (input.gcount() != static_cast<std::streamsize>(length)) {
-            throw std::runtime_error("Failed to read shared initializer '" + initializer.name + "' from " +
+          const std::streampos end_pos = input.tellg();
+          if (end_pos < 0) {
+            throw std::runtime_error("Failed to determine size of shared initializer data file: " + data_path_string);
+          }
+          const uint64_t file_size = static_cast<uint64_t>(end_pos);
+          if (offset > file_size || length > file_size - offset) {
+            throw std::runtime_error("Shared initializer '" + initializer.name + "' range [" + std::to_string(offset) +
+                                     ", " + std::to_string(offset) + "+" + std::to_string(length) +
+                                     ") exceeds file size (" + std::to_string(file_size) + " bytes) of " +
                                      data_path_string);
+          }
+          input.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+          if (!input) {
+            throw std::runtime_error("Failed to seek to shared initializer '" + initializer.name + "' in " +
+                                     data_path_string);
+          }
+          bytes.resize(length);
+          if (length > 0) {
+            input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(length));
+            if (input.gcount() != static_cast<std::streamsize>(length)) {
+              throw std::runtime_error("Failed to read shared initializer '" + initializer.name + "' from " +
+                                       data_path_string);
+            }
           }
           return bytes;
         });
@@ -1272,7 +1330,8 @@ void Model::AddGgufInitializers(OrtSessionOptions& session_options) {
     ext_values.push_back(std::move(cpu_view));
 
     const bool share_tensor = mapping.has_share ? mapping.share : gguf_cfg.share;
-    if (share_tensor && p_device_ && p_device_->GetType() != DeviceType::CPU) {
+    if (share_tensor && p_device_ && p_device_->GetType() != DeviceType::CPU &&
+        p_device_->GetType() != DeviceType::OpenVINO) {
       // ~Model closes the global DML allocator while these entries (possibly held by other models) are still alive.
       if (p_device_->GetType() == DeviceType::DML) {
         throw std::runtime_error("GGUF initializer '" + mapping.onnx_name +
