@@ -200,5 +200,30 @@ TEST(MarianStateTests, BeamPrefillPreservesEachRowAndRejectsOverflow) {
   check_history();
 }
 
+TEST(MarianStateTests, CheckpointRejectsMissingStateWithoutChangingGenerator) {
+  auto model = LoadRecurrentModel();
+  auto params = CreateGeneratorParams(*model);
+  params->search.max_length = 64;
+  auto generator = CreateGenerator(*model, *params);
+  const std::array<int32_t, 4> source{2, 3, 4, 5};
+  generator->AppendTokens(source);
+  generator->GenerateNextToken();
+  auto injected = params->p_device->Allocate<float>(model->config_->model.vocab_size);
+  auto injected_cpu = injected.CpuSpan();
+  std::fill(injected_cpu.begin(), injected_cpu.end(), -1000.0f);
+  injected_cpu[42] = 1000.0f;
+  injected.CopyCpuToDevice();
+  generator->SetLogits(injected);
+  generator->GenerateNextToken();
+  const auto expected = CopyLogits(generator->GetLogits());
+  const auto sequence_span = generator->GetSequence(0).CopyDeviceToCpu();
+  const std::vector<int32_t> history(sequence_span.begin(), sequence_span.end());
+  EXPECT_THROW(generator->RewindToLength(source.size() + 1), std::runtime_error);
+  const auto after_span = generator->GetSequence(0).CopyDeviceToCpu();
+  ASSERT_EQ(after_span.size(), history.size());
+  EXPECT_TRUE(std::equal(history.begin(), history.end(), after_span.begin()));
+  EXPECT_EQ(CopyLogits(generator->GetLogits()), expected);
+}
+
 }  // namespace
 }  // namespace Generators

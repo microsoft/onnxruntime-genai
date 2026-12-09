@@ -278,20 +278,17 @@ TEST(MarianCacheTests, CheckpointEncoderRewindRecomputesRetainedSource) {
   }
 }
 
-TEST(MarianCacheTests, CheckpointRejectsMissingStateWithoutChangingGenerator) {
+TEST(MarianCacheTests, CheckpointMaterializesGeneratedTokenBeforeContinuation) {
   auto model = LoadMarianCacheModel("recurrent");
   const std::vector<int32_t> source{2, 3, 4, 5};
   auto generator = CreateRecurrentGenerator(*model, source);
   generator->GenerateNextToken();
   const int32_t continuation = 42;
   generator->AppendTokens(&continuation, 1);
-  const auto expected = CopyMarianLogits(*generator);
-  const auto* data = generator->GetSequenceData(0);
-  const std::vector<int32_t> history(data, data + generator->GetSequenceCount(0));
-  EXPECT_THROW(generator->RewindTo(source.size() + 1), std::runtime_error);
-  ASSERT_EQ(generator->GetSequenceCount(0), history.size());
-  EXPECT_TRUE(std::equal(history.begin(), history.end(), generator->GetSequenceData(0)));
-  EXPECT_EQ(CopyMarianLogits(*generator), expected);
+  auto reference = CreateRecurrentGenerator(*model, source);
+  GenerateSteps(*reference, 1);
+  generator->RewindTo(source.size() + 1);
+  EXPECT_EQ(CopyMarianLogits(*generator), CopyMarianLogits(*reference));
 }
 
 TEST(MarianCacheTests, CheckpointResetNoOpAndContinuationMatchFreshGenerator) {
