@@ -15,6 +15,7 @@ namespace Generators {
 
 struct DecoderOnly_Model;
 struct Images;
+class MediaCodec;
 
 struct MediaAccounting {
   size_t host_bytes{};
@@ -46,15 +47,46 @@ struct PreparedMediaTurn {
   std::vector<MediaSpan> media;
 };
 
+// A borrowed 2-D tensor payload that the store copies when it keeps a new image.
+struct MediaBytes {
+  const void* data{};
+  size_t bytes{};
+  std::array<int64_t, 2> shape{};
+  ONNXTensorElementDataType type{ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED};
+};
+
+// One image as a codec describes it. Identical candidates share one MediaItem.
+struct MediaCandidate {
+  std::array<int64_t, 3> grid{};
+  ImagePositionLayout positions;
+  size_t rows{};
+  size_t feature_bytes{};
+  MediaBytes pixels;
+};
+
 std::array<int64_t, 3> MediaPosition(std::span<const MediaSpan> media, size_t row);
 void MediaPositions(std::span<const MediaSpan> media, size_t first_row,
                     const std::array<std::span<int64_t>, 3>& positions);
 std::array<int64_t, 3> MediaImageGrid(uint32_t width, uint32_t height, size_t patch, size_t merge,
                                       int64_t min_pixels, int64_t max_pixels);
 
+// Model-independent media bookkeeping: host/device budgets, de-duplication and feature eviction. Everything that
+// depends on the model's preprocessing or vision encoder contract lives in the MediaCodec.
 class MediaStore {
  public:
+  // Host bytes charged up front for one turn. Interned items take their share; the rest is returned on destruction.
+  struct HostReservation {
+    HostReservation(std::shared_ptr<MediaAccounting> accounting, size_t bytes)
+        : accounting{std::move(accounting)}, bytes{bytes} {}
+    HostReservation(const HostReservation&) = delete;
+    HostReservation& operator=(const HostReservation&) = delete;
+    ~HostReservation() { accounting->host_bytes -= bytes; }
+    std::shared_ptr<MediaAccounting> accounting;
+    size_t bytes{};
+  };
+
   MediaStore(std::shared_ptr<DecoderOnly_Model> model, size_t host_limit, size_t device_limit);
+  ~MediaStore();
   PreparedMediaTurn Prepare(const std::string& prompt, std::span<const int32_t> raw_tokens,
                             const Images* images, size_t first_row, size_t remaining_rows);
   void ValidateTextTokens(std::span<const int32_t> tokens) const;
@@ -62,6 +94,13 @@ class MediaStore {
   void Retain(std::span<const MediaSpan> media) noexcept;
   void Encode(const std::shared_ptr<MediaItem>& item);
   void ReleaseFeatures();
+
+  // Services for codecs.
+  size_t host_limit() const { return host_limit_; }
+  size_t device_limit() const { return device_limit_; }
+  HostReservation Reserve(size_t bytes);
+  std::shared_ptr<MediaItem> Intern(const MediaCandidate& candidate, HostReservation& reservation,
+                                    std::span<const MediaSpan> turn_media);
 
  private:
   void MakeHostRoom(size_t bytes);
@@ -71,9 +110,7 @@ class MediaStore {
   size_t host_limit_;
   size_t device_limit_;
   int64_t next_prefix_row_{1};
-  int64_t min_pixels_{};
-  int64_t max_pixels_{};
-  int32_t vision_end_token_{};
+  std::unique_ptr<MediaCodec> codec_;
 };
 
 }  // namespace Generators
