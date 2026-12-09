@@ -28,12 +28,15 @@ struct MediaItem {
   std::array<int64_t, 3> grid;
   ImagePositionLayout positions;
   std::shared_ptr<Tensor> pixels;
+  std::shared_ptr<Tensor> aux;  // Optional second encoder input retained with the pixels (for example patch coordinates).
   std::shared_ptr<Tensor> features;
   std::shared_ptr<MediaAccounting> accounting;
   size_t host_bytes{};
   size_t feature_bytes{};
   size_t rows{};
   int32_t prefix_base{};
+  // Image rows take the next text coordinates (one-axis decoder positions) instead of a 3-axis layout.
+  bool sequential{};
   void ReleaseFeatures();
 };
 
@@ -59,9 +62,11 @@ struct MediaBytes {
 struct MediaCandidate {
   std::array<int64_t, 3> grid{};
   ImagePositionLayout positions;
+  bool sequential{};
   size_t rows{};
   size_t feature_bytes{};
   MediaBytes pixels;
+  MediaBytes aux;
 };
 
 std::array<int64_t, 3> MediaPosition(std::span<const MediaSpan> media, size_t row);

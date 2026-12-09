@@ -387,6 +387,41 @@ TEST(MediaInputsTest, LingPositionsCenterEvenAndOddGridsAndContinueFromTime) {
   EXPECT_EQ(MediaPosition(early, 16), (std::array<int64_t, 3>{2, 2, 2}));
 }
 
+TEST(MediaInputsTest, SequentialImageRowsTakeConsecutiveTextPositions) {
+  auto sequential = std::make_shared<MediaItem>();
+  sequential->grid = {16, 4, 1};
+  sequential->positions = {{0, 0, 0}, 1, 4};
+  sequential->rows = 4;
+  sequential->sequential = true;
+  const std::array<MediaSpan, 1> media{{{3, sequential}}};
+  for (size_t row = 0; row < 12; ++row)
+    EXPECT_EQ(MediaPosition(media, row), (std::array<int64_t, 3>{int64_t(row), int64_t(row), int64_t(row)}));
+}
+
+TEST(MediaInputsTest, SequentialImageRowsAfterGridImageContinueFromItsTimeExtent) {
+  auto grid_image = std::make_shared<MediaItem>();
+  grid_image->grid = {1, 4, 4};
+  grid_image->positions = {{0, 0, 0}, 2, 2};
+  grid_image->rows = 4;
+  auto sequential = std::make_shared<MediaItem>();
+  sequential->grid = {16, 3, 1};
+  sequential->positions = {{0, 0, 0}, 1, 3};
+  sequential->rows = 3;
+  sequential->sequential = true;
+  const std::array<MediaSpan, 2> media{{{2, grid_image}, {8, sequential}}};
+  const std::array<std::array<int64_t, 14>, 3> expected{{
+      {0, 1, 2, 2, 2, 2, 4, 5, 6, 7, 8, 9, 10, 11},
+      {0, 1, 2, 2, 3, 3, 4, 5, 6, 7, 8, 9, 10, 11},
+      {0, 1, 2, 3, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11},
+  }};
+  for (const auto& [start, count] : {std::pair{0u, 14u}, std::pair{4u, 7u}, std::pair{9u, 5u}}) {
+    std::array<std::vector<int64_t>, 3> actual;
+    for (auto& plane : actual) plane.resize(count);
+    MediaPositions(media, start, {actual[0], actual[1], actual[2]});
+    for (size_t plane = 0; plane < 3; ++plane)
+      EXPECT_TRUE(std::equal(actual[plane].begin(), actual[plane].end(), expected[plane].begin() + start));
+  }
+}
 TEST(MediaInputsTest, PrefixIdentityDoesNotReplaceVocabularyInputs) {
   auto model = LoadDummyDecoderModel();
   auto engine = MakeDoublesEngine(model, 1024, EosToken(*model)).engine;
