@@ -938,4 +938,28 @@ TEST_F(FileSourceAssetsTest, PipelineSessionResetPreservesFileSourceOverrides) {
   CheckPipelineLoadingModes({LoadingMode::kFileSourceOverrides});
 }
 
+TEST_F(FileSourceAssetsTest, RejectsMultiStageVisionPipeline) {
+  const std::filesystem::path source{MODEL_PATH "engine/dummy-decoder"};
+  const auto json = ReadAsset(source / "genai_config.json");
+  const auto graph = ReadAsset(source / "external-data/decoder.onnx");
+  const auto weights = ReadAsset(source / "external-data/weights.data");
+
+  ScopedAssetDirectory assets;
+  assets.Write("decoder.onnx", graph);
+  assets.Write("weights.data", weights);
+  auto config = OgaConfig::CreateFromBuffer(json);
+  config->ClearProviders();
+  config->Overlay(
+      R"({"model":{"type":"qwen2_5_vl","decoder":{"pipeline":[{"decoder":{"filename":"decoder.onnx",)"
+      R"("inputs":["input_ids","position_ids","attention_mask","past_key_values.0.key","past_key_values.0.value"],)"
+      R"("outputs":["logits","present.0.key","present.0.value"]}}]},)"
+      R"("vision":{"pipeline":[{"patch_embed":{"filename":"decoder.onnx"}},)"
+      R"({"vision_attn":{"filename":"decoder.onnx"}},{"patch_merger":{"filename":"decoder.onnx"}}]}}})");
+  SetFiles(*config, assets, {"decoder.onnx", "weights.data"});
+  OgaModel* output = nullptr;
+  ExpectError(OgaCreateModelFromConfig(config.get(), &output),
+              "does not support multi-stage vision pipelines");
+  EXPECT_EQ(output, nullptr);
+}
+
 }  // namespace
