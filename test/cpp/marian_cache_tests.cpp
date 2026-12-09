@@ -285,10 +285,18 @@ TEST(MarianCacheTests, CheckpointMaterializesGeneratedTokenBeforeContinuation) {
   generator->GenerateNextToken();
   const int32_t continuation = 42;
   generator->AppendTokens(&continuation, 1);
-  auto reference = CreateRecurrentGenerator(*model, source);
-  GenerateSteps(*reference, 1);
+  GenerateSteps(*generator, 4);
+
+  auto reference_with_continuation = CreateRecurrentGenerator(*model, source);
+  reference_with_continuation->GenerateNextToken();
+  reference_with_continuation->AppendTokens(&continuation, 1);
   generator->RewindTo(source.size() + 1);
-  EXPECT_EQ(CopyMarianLogits(*generator), CopyMarianLogits(*reference));
+  EXPECT_EQ(CopyMarianLogits(*generator), CopyMarianLogits(*reference_with_continuation));
+
+  auto reference_generated = CreateRecurrentGenerator(*model, source);
+  GenerateSteps(*reference_generated, 1);
+  generator->RewindTo(source.size());
+  EXPECT_EQ(CopyMarianLogits(*generator), CopyMarianLogits(*reference_generated));
 }
 
 TEST(MarianCacheTests, CheckpointResetNoOpAndContinuationMatchFreshGenerator) {
