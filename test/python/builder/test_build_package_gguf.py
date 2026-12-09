@@ -1231,7 +1231,7 @@ def _run_ort_subgraph_in_pkg(
     """Save `graph` inside `pkg_dir` so ORT C++ resolves external `.data` slices directly from `pkg_dir`."""
     sub_path = pkg_dir / "_ort_subgraph_verify.onnx"
     try:
-        onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 21)]), str(sub_path))
+        onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 21)], ir_version=10), str(sub_path))
         sess = ort.InferenceSession(str(sub_path), providers=["CPUExecutionProvider"])
         return sess.run(None, feeds)
     finally:
@@ -1388,7 +1388,7 @@ def _run_representative_cpu_inference(out_dir: Path, fixture_info: dict[str, obj
         initializer=[bf16_tp],
     )
     emb_sess = ort.InferenceSession(
-        helper.make_model(emb_exec_graph, opset_imports=[helper.make_opsetid("", 18)]).SerializeToString(),
+        helper.make_model(emb_exec_graph, opset_imports=[helper.make_opsetid("", 18)], ir_version=10).SerializeToString(),
         providers=["CPUExecutionProvider"],
     )
     sample_ids = np.array([0, 3, 7, 15], dtype=np.int64)
