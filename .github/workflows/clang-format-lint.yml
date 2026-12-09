@@ -35,6 +35,19 @@ jobs:
           no_api: ${{ github.event_name != 'schedule' }}
           verify: ${{ github.event_name == 'schedule' }}
 
+  ci-dependencies:
+    name: CI dependency checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check for Azure, ACR and external action dependencies
+        run: python3 -m unittest discover -s tools/ci_build -p "test_ci_dependencies.py" -v
+
   lint-cpp:
     runs-on: ort-genai-github-linux-16-amd-wcus-ss
     steps:
@@ -44,7 +57,7 @@ jobs:
           submodules: 'false'
 
       - name: Check format
-        uses: microsoft/onnxruntime-github-actions/format-lint-check@efa14f1fd8b27f52a47d9f0cacdbf642972c6090 # v0.0.14
+        uses: ./.github/actions/format-lint-check
         with:
           llvm-version: '20.1.0'
           llvm-sha256-hash: '954ac51498519f6ed9540714fb04bc401f70039b296a8160dd1559be380788d7'
