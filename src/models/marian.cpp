@@ -68,6 +68,14 @@ MarianModel::MarianModel(std::unique_ptr<Config> config, OrtEnv& ort_env)
         }
       }
       extracted_lm_head_ = TryExtractMarianShortlistLmHead(*config_, dec_bytes);
+      if (extracted_lm_head_.has_value()) {
+        if (const MarianShortlistEntry* prewarm_entry = ResolveMarianShortlistPrewarmEntry(
+                *vocab_shortlist_, config_->model.decoder.session_options.config_entries)) {
+          EnsureMarianShortlistEntrySession(
+              *prewarm_entry, *extracted_lm_head_, *config_, ort_env_, *session_options_,
+              /*emit_hidden_state_output=*/true);
+        }
+      }
     }
   }
 

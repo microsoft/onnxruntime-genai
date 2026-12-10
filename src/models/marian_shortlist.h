@@ -17,9 +17,11 @@
 
 namespace Generators {
 
+inline constexpr std::string_view kMarianShortlistPrewarmPrefixConfigKey{
+    "marian.shortlist_prewarm_prefix"};
+
 struct MarianShortlistPrepackedState {
   std::unique_ptr<OrtSession> full_shortlisted_decoder_session;
-  std::unique_ptr<OrtSession> full_shortlisted_decoder_with_hidden_session;
   std::vector<float> bias_slice;
   std::mutex session_mutex;
 };
@@ -28,7 +30,7 @@ struct MarianShortlistEntry {
   int32_t prefix_token_id{-1};
   std::vector<uint8_t> bitset;
   std::vector<int32_t> sorted_token_ids;
-  // Lazily built ORT MatMulNBits session prepacked for `sorted_token_ids`.
+  // Pre-warmed or lazily built ORT MatMulNBits session prepacked for `sorted_token_ids`.
   std::shared_ptr<MarianShortlistPrepackedState> runtime{
       std::make_shared<MarianShortlistPrepackedState>()};
 };
@@ -38,11 +40,21 @@ struct MarianVocabShortlist {
   bool include_source_input_ids{true};
   std::optional<MarianShortlistEntry> default_entry;
   std::unordered_map<int32_t, MarianShortlistEntry> by_prefix_token;
+  std::unordered_map<std::string, int32_t> prefix_tag_to_token_id;
 
   bool HasAnyShortlist() const {
     return default_entry.has_value() || !by_prefix_token.empty();
   }
 };
+
+// Resolves the shortlist entry to pre-warm during `MarianModel` initialization:
+//   1. Explicit `marian.shortlist_prewarm_prefix` in `decoder_config_entries` (e.g. `"<target_language=CHS>"`),
+//      falling back to `default_entry` when no prefix-specific override matches.
+//   2. Automatic pre-warm when the model has a single unambiguous shortlist (`default_entry` with empty
+//      `by_prefix_token`, or a single `by_prefix_token` entry with no `default_entry`).
+const MarianShortlistEntry* ResolveMarianShortlistPrewarmEntry(
+    const MarianVocabShortlist& shortlist,
+    const std::vector<Config::NamedString>& decoder_config_entries);
 
 struct MarianExtractedLmHead {
   std::string hidden_state_name;

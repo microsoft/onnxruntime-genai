@@ -653,8 +653,35 @@ MarianVocabShortlist ParseMarianVocabShortlist(std::string_view json_text, int64
     const auto pid = static_cast<int32_t>(raw_entry.prefix_token_id);
     shortlist.by_prefix_token.emplace(
         pid, BuildValidatedEntry(pid, raw_entry.active_count, raw_entry.bitset_b64, root.vocab_size));
+    shortlist.prefix_tag_to_token_id[tag_str] = pid;
   }
   return shortlist;
+}
+
+const MarianShortlistEntry* ResolveMarianShortlistPrewarmEntry(
+    const MarianVocabShortlist& shortlist,
+    const std::vector<Config::NamedString>& decoder_config_entries) {
+  for (auto it = decoder_config_entries.rbegin(); it != decoder_config_entries.rend(); ++it) {
+    if (it->first == kMarianShortlistPrewarmPrefixConfigKey) {
+      if (!it->second.empty()) {
+        const auto tag_it = shortlist.prefix_tag_to_token_id.find(it->second);
+        if (tag_it != shortlist.prefix_tag_to_token_id.end()) {
+          const auto entry_it = shortlist.by_prefix_token.find(tag_it->second);
+          if (entry_it != shortlist.by_prefix_token.end()) {
+            return &entry_it->second;
+          }
+        }
+      }
+      return shortlist.default_entry.has_value() ? &*shortlist.default_entry : nullptr;
+    }
+  }
+  if (shortlist.default_entry.has_value() && shortlist.by_prefix_token.empty()) {
+    return &*shortlist.default_entry;
+  }
+  if (!shortlist.default_entry.has_value() && shortlist.by_prefix_token.size() == 1) {
+    return &shortlist.by_prefix_token.begin()->second;
+  }
+  return nullptr;
 }
 
 std::optional<MarianVocabShortlist> TryLoadMarianVocabShortlist(const Config& config) {
@@ -888,12 +915,11 @@ OrtSession& EnsureMarianShortlistEntrySession(
     OrtEnv& ort_env,
     const OrtSessionOptions& decoder_session_options,
     bool emit_hidden_state_output) {
+  (void)emit_hidden_state_output;
   auto& rt = *entry.runtime;
   std::lock_guard<std::mutex> lock(rt.session_mutex);
-  auto& target_slot = emit_hidden_state_output ? rt.full_shortlisted_decoder_with_hidden_session
-                                               : rt.full_shortlisted_decoder_session;
-  if (target_slot) {
-    return *target_slot;
+  if (rt.full_shortlisted_decoder_session) {
+    return *rt.full_shortlisted_decoder_session;
   }
 
   const size_t active_n = entry.sorted_token_ids.size();
@@ -919,10 +945,13 @@ OrtSession& EnsureMarianShortlistEntrySession(
                 num_blocks * sizeof(float));
   }
 
+  // Always expose `lm_head.hidden_state_name` as an available GraphProto output so one pre-warmed
+  // OrtSession serves both standard requests (`output_names_ = {logits, rnn_states}`) and source-copy
+  // requests (`output_names_ = {logits, rnn_states, hidden_state_name}`) without building a second session.
   auto proto_bytes = BuildFusedShortlistedDecoderModelProto(
       lm_head,
       config.model.decoder.outputs.logits,
-      emit_hidden_state_output,
+      /*emit_hidden_state_output=*/true,
       static_cast<int64_t>(active_n),
       weight_q4_slice.data(),
       weight_q4_slice.size(),
@@ -954,8 +983,9 @@ OrtSession& EnsureMarianShortlistEntrySession(
     opts->AddConfigEntry("session.use_external_initializer_file_buffers_directly", "1");
   }
 
-  target_slot = OrtSession::Create(ort_env, proto_bytes.data(), proto_bytes.size(), opts.get());
-  return *target_slot;
+  rt.full_shortlisted_decoder_session =
+      OrtSession::Create(ort_env, proto_bytes.data(), proto_bytes.size(), opts.get());
+  return *rt.full_shortlisted_decoder_session;
 }
 
 void EvaluateMarianExtraShortlistRowsCpu(

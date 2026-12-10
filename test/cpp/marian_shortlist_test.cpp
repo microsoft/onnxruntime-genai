@@ -98,5 +98,63 @@ TEST(MarianShortlistTests, EvaluatesBlock32Q4SourceCopyRowsAccurately) {
   EXPECT_NEAR(logits[2], 3.25f, 1e-4f);
 }
 
+TEST(MarianShortlistTests, ResolvesPrewarmEntryFromConfigOverlayAndSingleTargetFallbacks) {
+  const std::string multi_json = R"({
+    "version": 1,
+    "vocab_size": 10,
+    "encoding": "bitset_base64_le",
+    "include_source_input_ids": true,
+    "default": null,
+    "by_prefix_token": {
+      "<target_language=CHS>": {"prefix_token_id": 4, "active_count": 3, "bitset_b64": "BQI="},
+      "<target_language=JPN>": {"prefix_token_id": 7, "active_count": 3, "bitset_b64": "CQE="}
+    }
+  })";
+  const MarianVocabShortlist multi = ParseMarianVocabShortlist(multi_json, 10);
+  EXPECT_EQ(ResolveMarianShortlistPrewarmEntry(multi, {}), nullptr);
+
+  const std::vector<Config::NamedString> chs_entries = {
+      {std::string(kMarianShortlistPrewarmPrefixConfigKey), "<target_language=CHS>"},
+  };
+  const MarianShortlistEntry* resolved_chs = ResolveMarianShortlistPrewarmEntry(multi, chs_entries);
+  ASSERT_NE(resolved_chs, nullptr);
+  EXPECT_EQ(resolved_chs->prefix_token_id, 4);
+
+  // Latest overlay wins when multiple config_entries are appended.
+  const std::vector<Config::NamedString> override_entries = {
+      {std::string(kMarianShortlistPrewarmPrefixConfigKey), "<target_language=CHS>"},
+      {std::string(kMarianShortlistPrewarmPrefixConfigKey), "<target_language=JPN>"},
+  };
+  const MarianShortlistEntry* resolved_jpn = ResolveMarianShortlistPrewarmEntry(multi, override_entries);
+  ASSERT_NE(resolved_jpn, nullptr);
+  EXPECT_EQ(resolved_jpn->prefix_token_id, 7);
+
+  // Single default_entry auto-prewarms without any config entry.
+  const std::string default_only_json = R"({
+    "version": 1,
+    "vocab_size": 10,
+    "encoding": "bitset_base64_le",
+    "default": {"active_count": 3, "bitset_b64": "BQI="},
+    "by_prefix_token": {}
+  })";
+  const MarianVocabShortlist default_only = ParseMarianVocabShortlist(default_only_json, 10);
+  ASSERT_NE(ResolveMarianShortlistPrewarmEntry(default_only, {}), nullptr);
+  EXPECT_EQ(ResolveMarianShortlistPrewarmEntry(default_only, {})->prefix_token_id, -1);
+
+  // Single by_prefix_token entry auto-prewarms without any config entry.
+  const std::string single_prefix_json = R"({
+    "version": 1,
+    "vocab_size": 10,
+    "encoding": "bitset_base64_le",
+    "default": null,
+    "by_prefix_token": {
+      "<target_language=HEB>": {"prefix_token_id": 6, "active_count": 3, "bitset_b64": "CQE="}
+    }
+  })";
+  const MarianVocabShortlist single_prefix = ParseMarianVocabShortlist(single_prefix_json, 10);
+  ASSERT_NE(ResolveMarianShortlistPrewarmEntry(single_prefix, {}), nullptr);
+  EXPECT_EQ(ResolveMarianShortlistPrewarmEntry(single_prefix, {})->prefix_token_id, 6);
+}
+
 }  // namespace
 }  // namespace Generators
