@@ -362,11 +362,20 @@ def test_ort_cuda_execution_parity(gdn_mixer, merged, transpose, seq_len, capaci
     fused.CopyFrom(original)
     assert gdn_mixer.fuse_gated_delta_net_mixer(fused) == 1
 
+    missing_op_markers = (
+        "No Op registered for",
+        "Could not find an implementation for",
+        "is not a registered function/op",
+    )
+
     def create_session(model):
         try:
-            return ort.InferenceSession(model.SerializeToString(), providers=["CUDAExecutionProvider"])
+            session = ort.InferenceSession(model.SerializeToString(), providers=["CUDAExecutionProvider"])
         except Exception as exc:
+            if not any(marker in str(exc) for marker in missing_op_markers):
+                raise
             pytest.skip(f"Required GDN contrib ops unavailable in onnxruntime: {exc}")
+        return session
 
     orig_sess = create_session(original)
     fused_sess = create_session(fused)
@@ -388,5 +397,5 @@ def test_ort_cuda_execution_parity(gdn_mixer, merged, transpose, seq_len, capaci
     orig_outs = orig_sess.run(None, feeds)
     fused_outs = fused_sess.run(None, feeds)
     assert len(orig_outs) == len(fused_outs)
-    for out_info, expected, actual in zip(original.graph.output, orig_outs, fused_outs):
+    for out_info, expected, actual in zip(original.graph.output, orig_outs, fused_outs, strict=True):
         np.testing.assert_allclose(actual, expected, rtol=1e-3, atol=1e-3, err_msg=f"mismatch on {out_info.name}")
