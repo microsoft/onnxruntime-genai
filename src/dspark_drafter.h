@@ -66,6 +66,8 @@ class DsparkVmmCachePool {
   // Shrinks target-mapped prefix pages when both the target pool and this drafter are idle.
   // Returns true if mappings were shrunk so the caller can rotate its target generation token.
   bool ShrinkTargetMappedPrefixIfIdle(bool has_active_requests, size_t target_pool_blocks) noexcept;
+  // Records a target-empty event before attempting the shrink, allowing an idle retry after release.
+  bool NotifyTargetPoolEmpty(bool has_active_requests, size_t target_pool_blocks) noexcept;
 
   // Resets VMM mappings back to `initial_blocks` and zeroes mapped/eager cache tensors.
   void ResetAndZero(bool uses_target_block_tables, size_t target_pool_blocks,
@@ -84,6 +86,7 @@ class DsparkVmmCachePool {
   DeviceInterface* kv_device_{nullptr};
   bool vmm_enabled_{false};
   bool registered_with_coordinator_{false};
+  bool target_pool_empty_pending_{false};
   size_t initial_vmm_blocks_{0};
   size_t mapped_vmm_blocks_{0};
   const void* elastic_session_key_{nullptr};

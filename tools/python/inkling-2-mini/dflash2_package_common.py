@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import json
-import math
 import shutil
 import sys
 import time
@@ -24,11 +23,9 @@ if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
 from build_package_gguf import (  # noqa: E402
-    CONV_TOTAL_CHANNELS,
     PAGED_BLOCK_SIZE,
     STATE_UPDATE_CAPACITY,
     ExternalBlobWriter,
-    make_ext_init,
 )
 from build_package_int4 import (  # noqa: E402
     prepack_int4_mixed_gemm_gpu,
@@ -39,6 +36,14 @@ TRELLIS_DESC = [1, 128, 1, 1, 128, 1, 0]
 DEFAULT_CONTEXT_LEN = 262144
 DEFAULT_ROPE_MAX_POS = 262400
 DEFAULT_NUM_BLOCKS_256K = 1410
+
+
+def validate_rope_max_positions(rope_max_positions: int) -> None:
+    if rope_max_positions < DEFAULT_ROPE_MAX_POS:
+        raise ValueError(
+            f"rope_max_positions must be at least {DEFAULT_ROPE_MAX_POS} for the fixed 256K package "
+            "and its DFlash 2 draft-query RoPE allowance."
+        )
 
 
 def exl3_type(rate: float, experts: bool = False) -> int:
@@ -65,6 +70,7 @@ def build_dflash2_onnx(
     gguf_lm_head: tuple[TensorProto, int] | None = None,
 ) -> dict[str, Any]:
     """Build `dflash2.onnx` + `dflash2.onnx.data` for Inkling-2-Mini-DFlash2 sharing EXL3 or GGUF `lm_head`."""
+    validate_rope_max_positions(rope_max_positions)
     t0 = time.perf_counter()
     dcfg = json.loads((dflash2_dir / "config.json").read_text(encoding="utf-8"))
     dfl = dcfg["dflash_config"]

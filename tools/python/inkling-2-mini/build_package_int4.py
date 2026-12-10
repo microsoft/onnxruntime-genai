@@ -284,8 +284,6 @@ def build_target_int4_onnx(
     head_dim = int(tcfg["head_dim"])
     n_heads = int(tcfg["num_attention_heads"])
     n_kv_heads = int(tcfg["num_key_value_heads"])
-    d_rel = int(tcfg["d_rel"])
-    rel_extent = int(tcfg["rel_extent"])
     inter_size = int(tcfg["intermediate_size"])
     n_experts = int(tcfg["n_routed_experts"])
     loop_cfg = tcfg["loop_config"]

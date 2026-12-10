@@ -44,7 +44,7 @@ _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
-from gguf_utils import MmapGgufReader, dequant_gguf_bytes_torch  # noqa: E402
+from gguf_utils import MmapGgufReader  # noqa: E402
 
 ALIGN_BYTES = 256
 PAGED_BLOCK_SIZE = 256
@@ -213,7 +213,6 @@ def build_target_onnx(
     n_heads = 24
     n_kv_heads = 8
     d_rel = int(meta[f"{pfx}.attention.relative_length"])
-    rel_extent = int(meta[f"{pfx}.attention.relative_extent"])
     core_start = int(meta[f"{pfx}.loop.start" if is_mainline else f"{pfx}.loop.core_start"])
     core_end = int(meta[f"{pfx}.loop.end" if is_mainline else f"{pfx}.loop.core_end"])
     n_passes = int(meta[f"{pfx}.loop.count" if is_mainline else f"{pfx}.num_loops"])
@@ -1627,8 +1626,7 @@ def export_variant(
         shutil.copy2(kv_scales_json, scales_dst)
         kv_scales = json.loads(scales_dst.read_text(encoding="utf-8"))
 
-    target_gr = MmapGgufReader(target_gguf)
-    try:
+    with MmapGgufReader(target_gguf) as target_gr:
         shared_inits, swa_visits, target_info = build_target_onnx(
             target_gr,
             target_dst_name,
@@ -1695,9 +1693,6 @@ def export_variant(
                 kv_scales=kv_scales,
                 reuse_small_weights=True,
             )
-    finally:
-        target_gr.close()
-
     small_meta_file = out_dir / "gguf_small_weights_meta.json"
     if small_meta_file.exists():
         small_meta_file.unlink()

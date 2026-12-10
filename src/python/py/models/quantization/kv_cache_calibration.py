@@ -917,15 +917,14 @@ def calibrate_kv_scales(
                     v_buf[i].append(_subsample(v, per_seq_budget).astype(sample_dtype))
             logger.info("[%d/%d] seq_len=%d k_amax<L0>=%.4f v_amax<L0>=%.4f", pi + 1, len(seqs), seq_len, k_amax[0].max(), v_amax[0].max())
     finally:
-        sess = None
-        embed_sess = None
+        del sess, embed_sess
         if use_cuda:
             try:
                 _torch = importlib.import_module("torch")
                 if _torch.cuda.is_available():
                     _torch.cuda.empty_cache()
-            except ImportError:
-                pass
+            except ImportError as exc:
+                logger.debug("Skipping CUDA cache cleanup because PyTorch is unavailable: %s", exc)
 
     # A NaN/Inf anywhere in the captured KV poisons the whole channel's threshold, so fail loudly
     # instead of writing unusable scales (the abs-max reduction propagates non-finite values).

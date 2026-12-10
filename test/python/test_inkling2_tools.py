@@ -7,13 +7,11 @@ import builtins
 import importlib.util
 import json
 import os
+import sys
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
-import numpy as np
-import onnx
 import pytest
-from onnx import TensorProto, helper
 
 TOOLS_DIR = Path(__file__).resolve().parents[2] / "tools" / "python" / "inkling-2-mini"
 
@@ -83,6 +81,51 @@ def test_int4_256k_config_preserves_target_capacity():
     p24 = next(p for p in cfg["runtime_profiles"] if p["id"].startswith("gpu-24g-"))
     assert p24["id"] == "gpu-24g-256k"
     assert p24["overlay"]["engine"]["dynamic_batching"]["num_blocks"] == 1410
+
+
+def test_dflash2_rope_positions_cover_fixed_context_and_draft_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    torch_stub = ModuleType("torch")
+    torch_stub.__path__ = []
+    torch_nn_stub = ModuleType("torch.nn")
+    torch_nn_functional_stub = ModuleType("torch.nn.functional")
+    safetensors_stub = ModuleType("safetensors")
+    torch_nn_stub.functional = torch_nn_functional_stub
+    torch_stub.nn = torch_nn_stub
+    safetensors_stub.safe_open = None
+    out_dir = tmp_path / "output"
+    with monkeypatch.context() as patch:
+        patch.setitem(sys.modules, "torch", torch_stub)
+        patch.setitem(sys.modules, "torch.nn", torch_nn_stub)
+        patch.setitem(sys.modules, "torch.nn.functional", torch_nn_functional_stub)
+        patch.setitem(sys.modules, "safetensors", safetensors_stub)
+        builder = _load_tool_module("inkling2_build_gguf_dflash2_rope", "build_package_gguf_dflash2.py")
+        builder.validate_rope_max_positions(builder.DEFAULT_ROPE_MAX_POS)
+        with pytest.raises(ValueError, match="draft-query RoPE allowance"):
+            builder.validate_rope_max_positions(builder.DEFAULT_ROPE_MAX_POS - 1)
+        patch.setattr(
+            sys,
+            "argv",
+            [
+                "build_package_gguf_dflash2.py",
+                "--gguf",
+                str(tmp_path / "model.gguf"),
+                "--dflash2-dir",
+                str(tmp_path / "draft"),
+                "--base-hf-dir",
+                str(tmp_path / "hf"),
+                "--kv-scales",
+                str(tmp_path / "scales.json"),
+                "--output",
+                str(out_dir),
+                "--rope-max-positions",
+                "8192",
+            ],
+        )
+        with pytest.raises(ValueError, match="draft-query RoPE allowance"):
+            builder.main()
+    assert not out_dir.exists()
 
 
 def test_validate_and_bench_session_cap_and_profile_resolution():

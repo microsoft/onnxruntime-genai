@@ -15,6 +15,8 @@ import gc
 import json
 import math
 import mmap
+import os
+import shutil
 import struct
 import sys
 import tempfile
@@ -22,8 +24,7 @@ import time
 from pathlib import Path
 
 import numpy as np
-import onnx
-from onnx import TensorProto, helper
+
 try:
     import torch
     import torch.nn.functional as F
@@ -38,6 +39,7 @@ if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
 from gguf_utils import MmapGgufReader  # noqa: E402
+from inkling2_runtime import setup_windows_dlls  # noqa: E402
 
 _E2M1_LUT = np.array(
     [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
@@ -347,10 +349,9 @@ def forward_hf_pytorch(
                     nvfp4_layers.add(lid)
 
     st = SafetensorsMmap(hf_dir / "model-00001-of-00001.safetensors")
-    e4m3_lut = torch.from_numpy(_E4M3_LUT).to(device=device)
-    e2m1_lut = torch.from_numpy(_E2M1_LUT).to(device=device)
-
-    try:
+    with st:
+        e4m3_lut = torch.from_numpy(_E4M3_LUT).to(device=device)
+        e2m1_lut = torch.from_numpy(_E2M1_LUT).to(device=device)
         eps = float(tcfg["rms_norm_eps"])
         local_ids = set(tcfg["local_layer_ids"])
         block_sz = int(tcfg["n_layers_per_attn_res_block"])
@@ -595,9 +596,6 @@ def forward_hf_pytorch(
         logits = torch.cat(logit_chunks, dim=-1)  # [T, 200058] fp32
         aux = torch.cat(aux_list, dim=-1)  # [T, 9216] bf16
         return logits, aux
-    finally:
-        st.close()
-
 
 def forward_gguf_pytorch(
     gguf_path: Path,
@@ -605,8 +603,7 @@ def forward_gguf_pytorch(
     device: torch.device,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run exact Inkling-2-Mini forward pass from a quantized GGUF file (IQ4_XS or Q4_K_M)."""
-    gr = MmapGgufReader(gguf_path)
-    try:
+    with MmapGgufReader(gguf_path) as gr:
         meta = gr.metadata
         arch = meta["general.architecture"]
         is_mainline = arch == "inkling2_loop"
@@ -650,8 +647,8 @@ def forward_gguf_pytorch(
         emb_rows = dequant_gguf_bytes_torch(emb_raw, emb_ti["ggml_type"], (t_len, hidden), device, torch.bfloat16)
         cur = rms_norm(emb_rows, gr.dequant("token_embd_norm.weight", device, torch.float32), eps)
 
-        cp_q = None
-        cp_kv = None
+        cp_q: torch.Tensor | None = None
+        cp_kv: torch.Tensor | None = None
         if not is_mainline:
             cp_q = gr.dequant("loop_res_query.weight", device, torch.float32)  # [24, 2304]
             cp_kv = gr.dequant("loop_kv_res_query.weight", device, torch.float32)  # [24, 2304]
@@ -854,7 +851,8 @@ def forward_gguf_pytorch(
                     if is_mainline:
                         mq4 = gr.dequant(f"blk.{ip}.loop_msg_query.weight", device, torch.float32)  # [4, 2304]
                     else:
-                        assert cp_q is not None and cp_kv is not None
+                        if cp_q is None or cp_kv is None:
+                            raise RuntimeError("Cross-pass query weights are unavailable for this GGUF model.")
                         ci = ip - core_start
                         mq4 = torch.stack([cp_q[2 * ci], cp_kv[2 * ci], cp_kv[2 * ci + 1], cp_q[2 * ci + 1]], dim=0)
                     assert bank_out is not None
@@ -890,9 +888,6 @@ def forward_gguf_pytorch(
         logits = torch.cat(logit_chunks, dim=-1)
         aux = torch.cat(aux_list, dim=-1)
         return logits, aux
-    finally:
-        gr.close()
-
 
 def _apply_neox_rope(x: torch.Tensor, positions: torch.Tensor, rope_theta: float) -> torch.Tensor:
     """Neox-style RoPE on x [T, H, D] with positions [T]."""
@@ -929,9 +924,9 @@ def test_dspark_draft_hf(
     softcap = float(tcfg["final_logit_softcapping"])
     unpadded_vocab = int(tcfg["unpadded_vocab_size"])
 
-    st_main = SafetensorsMmap(hf_dir / "model-00001-of-00001.safetensors")
-    st_mtp = SafetensorsMmap(hf_dir / "mtp.safetensors")
-    try:
+    with SafetensorsMmap(hf_dir / "model-00001-of-00001.safetensors") as st_main, SafetensorsMmap(
+        hf_dir / "mtp.safetensors"
+    ) as st_mtp:
         fuse_alpha = torch.softmax(st_mtp.tensor("fuse_weight", device).float(), dim=-1)  # [4, 4]
         targets = aux.reshape(aux.shape[0], 4, hidden).float()  # [T_ctx, 4, D]
 
@@ -1052,10 +1047,6 @@ def test_dspark_draft_hf(
             drafts.append(best_tok)
             prev = best_tok
         return drafts
-    finally:
-        st_mtp.close()
-        st_main.close()
-
 
 def compute_kld(logits_ref: torch.Tensor, logits_quant: torch.Tensor) -> dict[str, float]:
     """Compute forward KLD KL(P_ref || P_quant) and top-1 agreement across all token rows."""
@@ -1075,8 +1066,6 @@ def compute_kld(logits_ref: torch.Tensor, logits_quant: torch.Tensor) -> dict[st
 
 def make_temp_genai_tokenizer(hf_dir: Path):
     """Instantiate onnxruntime_genai.Tokenizer on hf_dir's tokenizer.json using a temporary config directory."""
-    from validate_and_bench import setup_windows_dlls  # noqa: PLC0415
-
     setup_windows_dlls(os.environ.get("ORT_LIB_DIR", ""), os.environ.get("ORT_CUDA_PLUGIN_PATH", ""))
     import onnxruntime_genai as og  # noqa: PLC0415
 

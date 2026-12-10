@@ -244,10 +244,16 @@ EngineDependencies CreateDecoderDependencies(std::shared_ptr<Model> model) {
     if (const auto packed = std::dynamic_pointer_cast<DecoderOnly_Model>(model);
         packed && packed->cpu_embedding_ && model->p_device_ &&
         model->p_device_->GetType() == DeviceType::CUDA) {
-      const size_t max_tokens = std::max<size_t>(
+      const size_t target_max_tokens = std::max<size_t>(
           256, model->config_->engine.dynamic_batching->max_scheduled_tokens);
-      // Target and block-drafter workspaces can each retain one int64[max_tokens] staging buffer.
-      const size_t embed_ids_bytes = CheckedMtpMultiply(2, CheckedMtpMultiply(max_tokens, sizeof(int64_t)));
+      size_t embed_ids_bytes = CheckedMtpMultiply(target_max_tokens, sizeof(int64_t));
+      if (dflash2_model && dflash2_model->cpu_embedding_) {
+        const size_t drafter_rows = std::max<size_t>(
+            256, CheckedMtpMultiply(dflash2_max_batch_size,
+                                    static_cast<size_t>(model->config_->model.dflash2.block_size)));
+        embed_ids_bytes = CheckedMtpAdd(embed_ids_bytes,
+                                        CheckedMtpMultiply(drafter_rows, sizeof(int64_t)));
+      }
       graph_buffer_reserved_bytes = CheckedMtpAdd(graph_buffer_reserved_bytes, embed_ids_bytes);
     }
   }
@@ -315,6 +321,8 @@ EngineDependencies CreateDecoderDependencies(std::shared_ptr<Model> model) {
               static_cast<size_t>(dflash2.block_size), dflash2_max_batch_size),
           dflash2_max_batch_size);
     }
+  }
+  if (dflash2_drafter) {
     dflash2_drafter->SetElasticSessionKey(model.get());
   }
   cache_manager->InitializeSnapshotCache(snapshot_cache);

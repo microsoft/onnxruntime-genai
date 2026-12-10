@@ -23,17 +23,18 @@ _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
-from dflash2_package_common import (  # noqa: E402
-    DEFAULT_ROPE_MAX_POS,
-    build_dflash2_onnx,
-    copy_kv_scales,
-    write_genai_config,
-)
 from build_package_gguf import (  # noqa: E402
     _shared_init_descriptor,
     build_cpu_embedding_onnx,
     build_target_onnx,
     link_or_copy_file,
+)
+from dflash2_package_common import (  # noqa: E402
+    DEFAULT_ROPE_MAX_POS,
+    build_dflash2_onnx,
+    copy_kv_scales,
+    validate_rope_max_positions,
+    write_genai_config,
 )
 from gguf_utils import MmapGgufReader  # noqa: E402
 
@@ -52,6 +53,7 @@ def main() -> None:
     parser.add_argument("--dflash2-embed-norm", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--rope-max-positions", type=int, default=DEFAULT_ROPE_MAX_POS)
     args = parser.parse_args()
+    validate_rope_max_positions(args.rope_max_positions)
 
     t0 = time.perf_counter()
     out_dir = args.output.resolve()
@@ -65,8 +67,7 @@ def main() -> None:
     link_or_copy_file(gguf_src, out_dir / gguf_name)
 
     print(f"=== Exporting Inkling-2-Mini GGUF ({gguf_name}) + DFlash2 -> {out_dir} ===", flush=True)
-    gr = MmapGgufReader(out_dir / gguf_name)
-    try:
+    with MmapGgufReader(out_dir / gguf_name) as gr:
         # 1. FP16-KV target (`model.onnx`) + `gguf_small_weights.data`
         shared_inits, swa_visits, info = build_target_onnx(
             gr,
@@ -123,9 +124,6 @@ def main() -> None:
             for k, ti in gr.tensors.items()
             if k.endswith((".ffn_gate_up_exps.weight", ".ffn_down_exps.weight"))
         )
-    finally:
-        gr.close()
-
     # 5. Copy tokenizer, minja-compatible chat template, and expert-profile.bin
     hf_dir = args.base_hf_dir.resolve()
     for fname in (

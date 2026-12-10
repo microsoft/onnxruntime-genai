@@ -30,45 +30,11 @@ from typing import Any
 
 import numpy as np
 
-_DLL_HANDLES: list[Any] = []
+_THIS_DIR = Path(__file__).resolve().parent
+if str(_THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(_THIS_DIR))
 
-
-def setup_windows_dlls(ort_lib_dir: str, plugin_dll: str) -> None:
-    if os.name != "nt":
-        return
-    dirs: list[str] = []
-    if ort_lib_dir:
-        dirs.append(ort_lib_dir)
-    if plugin_dll:
-        dirs.append(str(Path(plugin_dll).resolve().parent))
-    arch_sub = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "x64"
-    cuda_path = os.environ.get("CUDA_PATH", "")
-    if cuda_path:
-        dirs.extend([os.path.join(cuda_path, "bin", arch_sub), os.path.join(cuda_path, "bin"), os.path.join(cuda_path, "bin", "x64")])
-    for p in sorted(glob.glob(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v*\bin"), reverse=True):
-        dirs.extend([os.path.join(p, arch_sub), p, os.path.join(p, "x64")])
-    for env_key in ("CUDNN_PATH", "CUDNN_HOME"):
-        cudnn_path = os.environ.get(env_key, "")
-        if cudnn_path:
-            dirs.extend([os.path.join(cudnn_path, "bin", arch_sub), os.path.join(cudnn_path, "bin"), os.path.join(cudnn_path, "bin", "x64")])
-    for extra in os.environ.get("ORT_GENAI_DLL_DIRS", "").split(os.pathsep):
-        if extra:
-            dirs.append(extra)
-    seen: set[str] = set()
-    valid_dirs: list[str] = []
-    for d in dirs:
-        if d and os.path.isdir(d):
-            norm = os.path.normcase(os.path.abspath(d))
-            if norm not in seen:
-                seen.add(norm)
-                valid_dirs.append(d)
-                _DLL_HANDLES.append(os.add_dll_directory(d))
-    if valid_dirs:
-        os.environ["PATH"] = os.pathsep.join(valid_dirs) + os.pathsep + os.environ.get("PATH", "")
-    if ort_lib_dir:
-        ort_dll = os.path.join(ort_lib_dir, "onnxruntime.dll")
-        if os.path.isfile(ort_dll):
-            _DLL_HANDLES.append(ctypes.CDLL(ort_dll))
+from inkling2_runtime import setup_windows_dlls  # noqa: E402
 
 
 def _find_cudart() -> ctypes.CDLL | None:
@@ -184,8 +150,8 @@ class PeakMemory:
         if self._nvml is not None:
             try:
                 self._nvml.nvmlShutdown()
-            except Exception:
-                pass
+            except self._nvml.NVMLError as exc:
+                warnings.warn(f"NVML shutdown failed: {exc}", RuntimeWarning)
             self._nvml = None
 
 
@@ -537,10 +503,14 @@ def prepare_model_config(
 def safe_register_cuda_plugin(mod: Any, plugin_dll: str) -> None:
     if not plugin_dll or not os.path.isfile(plugin_dll):
         return
-    try:
-        mod.unregister_execution_provider_library("CUDAExecutionProvider")
-    except Exception:
-        pass
+    unregister = getattr(mod, "unregister_execution_provider_library", None)
+    if unregister is not None:
+        try:
+            unregister("CUDAExecutionProvider")
+        except RuntimeError as exc:
+            if "not registered" not in str(exc).casefold():
+                raise
+            # A first-time registration is expected; other unregister failures should not be hidden.
     try:
         mod.register_execution_provider_library("CUDAExecutionProvider", plugin_dll)
     except Exception as exc:

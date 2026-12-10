@@ -189,9 +189,10 @@ TEST(DsparkDrafterTest, VmmPoolGuardsBudgetModePreservesTargetPrefixAndReleasesP
     pool.NoteStepCompleted(/*drafts_wanted=*/true, /*graph_capture_enabled=*/true, /*capture=*/true, /*annotation_id=*/1);
     EXPECT_TRUE(coord->IsSessionWarm(&target_session));
 
+    bool has_active_requests = true;
     bool idle_shrunk = false;
     pool.PinTailSpan(/*target_pool_blocks=*/60, /*num_blocks=*/64, &target_session, [&]() {
-      idle_shrunk = pool.ShrinkTargetMappedPrefixIfIdle(/*has_active_requests=*/false, 60);
+      idle_shrunk = pool.NotifyTargetPoolEmpty(has_active_requests, 60);
     });
     const size_t after_tail_pin = dev.live_pages;
     pool.EnsureBlocksMapped(/*end_block=*/40, /*cap_blocks=*/60, /*pinned_tail_begin_block=*/60);
@@ -203,6 +204,10 @@ TEST(DsparkDrafterTest, VmmPoolGuardsBudgetModePreservesTargetPrefixAndReleasesP
 
     // Target pool hitting zero high water shrinks drafter's retained target-mapped prefix pages.
     coord->NotifyTargetPoolEmpty(&target_session);
+    EXPECT_FALSE(idle_shrunk);
+    EXPECT_GT(dev.live_pages, after_tail_pin);
+    has_active_requests = false;
+    idle_shrunk = pool.ShrinkTargetMappedPrefixIfIdle(has_active_requests, 60);
     EXPECT_TRUE(idle_shrunk);
     EXPECT_EQ(dev.live_pages, after_tail_pin);
 

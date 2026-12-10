@@ -955,7 +955,9 @@ void BlockDrafter::UseTargetBlockTables(size_t target_pool_blocks, const void* t
     throw std::invalid_argument("DFlash 2 target-mapped cache has incompatible geometry.");
   }
   vmm_pool_.PinTailSpan(target_pool_blocks, num_blocks_, target_key, [this]() {
-    ShrinkTargetMappedPrefixIfIdle();
+    if (vmm_pool_.NotifyTargetPoolEmpty(!requests_.empty(), target_pool_blocks_)) {
+      target_generation_ = std::make_shared<int>(0);
+    }
   });
   target_pool_blocks_ = target_pool_blocks;
   target_generation_ = std::make_shared<int>(0);
@@ -1220,9 +1222,11 @@ void BlockDrafter::Release(const Request* request) {
   }
   requests_.erase(entry);
   if (requests_.empty()) {
-    // Preserve target-mapped prefix pages whenever UsesTargetBlockTables() is active (resolved
-    // prefix caching is enabled, even when the config option was omitted and defaulted to true).
-    vmm_pool_.ShrinkOnLastRequestClosed(UsesTargetBlockTables());
+    if (UsesTargetBlockTables()) {
+      ShrinkTargetMappedPrefixIfIdle();
+    } else {
+      vmm_pool_.ShrinkOnLastRequestClosed(/*keep_target_prefix=*/false);
+    }
   }
 }
 
