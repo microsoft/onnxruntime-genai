@@ -247,6 +247,7 @@ struct PyGeneratorParams {
   pybind11::dict GetSpeculativeOptions() {
     pybind11::dict d;
     d["max_draft_tokens"] = params_->GetSpeculativeNumber("max_draft_tokens");
+    d["mtp_draft_confidence_threshold"] = params_->GetSpeculativeNumber("mtp_draft_confidence_threshold");
     d["ngram_size"] = params_->GetSpeculativeNumber("ngram_size");
     d["ngram_chained_lookup"] = params_->GetSpeculativeBool("ngram_chained_lookup");
     d["min_adaptive_k"] = params_->GetSpeculativeNumber("min_adaptive_k");

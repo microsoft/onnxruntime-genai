@@ -567,6 +567,8 @@ void GeneratorParams::SetSpeculativeNumber(std::string_view name, double value) 
 double GeneratorParams::GetSpeculativeNumber(std::string_view name) const {
   if (name == "max_draft_tokens")
     return static_cast<double>(speculative.max_draft_tokens);
+  if (name == "mtp_draft_confidence_threshold")
+    return speculative.mtp_draft_confidence_threshold;
   if (name == "ngram_size")
     return static_cast<double>(speculative.ngram_size);
   if (name == "min_adaptive_k")

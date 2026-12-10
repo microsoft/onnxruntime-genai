@@ -16,13 +16,22 @@ namespace Generators {
 
 namespace {
 bool HasGraphGreedyOutput(const Model& model, const GeneratorParams& params) {
+  const auto device = model.p_device_->GetType();
   if (params.use_graph_capture || (g_log.enabled && g_log.model_logits) ||
-      model.p_device_->GetType() != DeviceType::AMDGPU ||
+      (device != DeviceType::AMDGPU &&
+       !(device == DeviceType::CPU && params.speculative.mtp_draft_confidence_threshold > 0.0f)) ||
       !model.session_info_.HasOutput(kMtpGreedyOutput))
     return false;
   const auto shape = model.session_info_.GetOutputShape(kMtpGreedyOutput);
   return shape.size() == 3 && shape.back() == 1 &&
          model.session_info_.GetOutputDataType(kMtpGreedyOutput) == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+}
+
+size_t LastNonPaddingRow(std::span<const int32_t> tokens, int32_t pad_token_id) {
+  size_t row = tokens.size() - 1;
+  while (row > 0 && tokens[row] == pad_token_id)
+    --row;
+  return row;
 }
 
 void ReadGraphGreedyRows(const OrtValue* output, int first_row, int count, int vocab, int32_t* tokens) {
@@ -92,6 +101,10 @@ MtpGenerator::MtpGenerator(const Model& main_model, const Model& mtp_model, cons
   // AutoRegressiveSpeculator does. Chaining needs the head to emit that hidden, so a head exported
   // without `mtp_emit_hidden=true` can only run N=1.
   num_speculative_tokens_ = std::max(1, params.speculative.max_draft_tokens);
+  sampling_ = params.search.do_sample && params.search.temperature > 0.0f;
+  draft_confidence_threshold_ = params.speculative.mtp_draft_confidence_threshold;
+  if (draft_confidence_threshold_ > 0.0f && (sampling_ || num_speculative_tokens_ != 1))
+    throw std::runtime_error("MtpGenerator: mtp_draft_confidence_threshold requires greedy decoding with max_draft_tokens=1");
 
   const std::string& head_hidden_states = main_model_.config_->model.mtp.outputs.hidden_states;
   if (num_speculative_tokens_ > 1 &&
@@ -125,7 +138,6 @@ MtpGenerator::MtpGenerator(const Model& main_model, const Model& mtp_model, cons
   main_params_->guidance_type = params.guidance_type;
   main_params_->guidance_data = params.guidance_data;
   main_params_->guidance_ff_tokens_enabled = params.guidance_ff_tokens_enabled;
-  sampling_ = params.search.do_sample && params.search.temperature > 0.0f;
   vocab_size_ = main_model_.config_->model.vocab_size;
   main_logits_penalties_ = std::make_unique<LogitsPenaltyProcessor>(
       vocab_size_, params.search.repetition_penalty, params.search.min_length,
@@ -156,7 +168,20 @@ MtpGenerator::MtpGenerator(const Model& main_model, const Model& mtp_model, cons
   // here instead of the previous unconditional disable.
   mtp_params_->max_graph_capture_length =
       mtp_params_->use_graph_capture ? (num_speculative_tokens_ + 1) : 1;
+  mtp_params_->speculative.mtp_draft_confidence_threshold = draft_confidence_threshold_;
   mtp_params_->mtp_use_graph_tokens = !sampling_ && HasGraphGreedyOutput(mtp_model_, *mtp_params_);
+  if (draft_confidence_threshold_ > 0.0f) {
+    const auto& name = mtp_model_.config_->model.decoder.outputs.greedy_token_probability;
+    if (!mtp_params_->mtp_use_graph_tokens || name.empty() || !mtp_model_.session_info_.HasOutput(name))
+      throw std::runtime_error(
+          "MtpGenerator: mtp_draft_confidence_threshold requires graph greedy token IDs and a configured "
+          "decoder.outputs.greedy_token_probability on the MTP head");
+    const auto shape = mtp_model_.session_info_.GetOutputShape(name);
+    if (shape.size() != 3 || shape.back() != 1 ||
+        mtp_model_.session_info_.GetOutputDataType(name) != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT)
+      throw std::runtime_error("MtpGenerator: greedy token probability must be float32 [batch, rows, 1]");
+  }
+  device_draft_chain_ &= !mtp_params_->mtp_use_graph_tokens;
   mtp_ = CreateGenerator(mtp_model_, *mtp_params_);
 
   const auto main_hidden_shape = main_model_.session_info_.GetOutputShape(
@@ -601,9 +626,7 @@ void MtpGenerator::ArgmaxMainRows(int first_row, int num_rows, int32_t* out) {
 int32_t MtpGenerator::ArgmaxHeadLastRow(std::span<const int32_t> tokens) {
   if (mtp_params_->mtp_use_graph_tokens) {
     // Match Logits::Get's selection of the last non-padding row.
-    size_t row = tokens.size() - 1;
-    while (row > 0 && tokens[row] == mtp_model_.config_->model.pad_token_id)
-      --row;
+    const auto row = LastNonPaddingRow(tokens, mtp_model_.config_->model.pad_token_id);
     int32_t id;
     ReadGraphGreedyRows(mtp_->state_->GetOutput(kMtpGreedyOutput), static_cast<int>(row), 1, vocab_size_, &id);
     return id;
@@ -617,7 +640,33 @@ int32_t MtpGenerator::ArgmaxHeadLastRow(std::span<const int32_t> tokens) {
   return ArgmaxRow(logits.data(), vocab_size_);
 }
 
-int32_t MtpGenerator::DraftNextToken(OrtValue* /*unused*/, int32_t token, bool need_draft) {
+MtpGenerator::Draft MtpGenerator::ReadSingleDraft(std::span<const int32_t> tokens) {
+  Draft draft{ArgmaxHeadLastRow(tokens)};
+  if (draft_confidence_threshold_ == 0.0f)
+    return draft;
+
+  const auto row = LastNonPaddingRow(tokens, mtp_model_.config_->model.pad_token_id);
+  const auto& name = mtp_model_.config_->model.decoder.outputs.greedy_token_probability;
+  auto* output = mtp_->state_->GetOutput(name.c_str());
+  if (!output)
+    throw std::runtime_error("MtpGenerator: graph did not return greedy token probabilities");
+  const auto shape = output->GetTensorTypeAndShapeInfo()->GetShape();
+  if (shape.size() != 3 || shape[0] != 1 || shape[2] != 1 || shape[1] != static_cast<int64_t>(tokens.size()))
+    throw std::runtime_error("MtpGenerator: invalid graph greedy token probability shape");
+  if (output->GetTensorMemoryInfo().GetDeviceType() == OrtMemoryInfoDeviceType_CPU) {
+    draft.probability = output->GetTensorData<float>()[row];
+  } else {
+    auto& device = DeviceForTensor(*output, *mtp_model_.p_device_logits_);
+    auto span = ByteWrapTensor(device, *output).subspan(row * sizeof(float), sizeof(float));
+    auto cpu = span.CopyDeviceToCpu();
+    std::memcpy(&draft.probability, cpu.data(), sizeof(float));
+  }
+  if (!(draft.probability >= 0.0f && draft.probability <= 1.0f))
+    throw std::runtime_error("MtpGenerator: graph greedy token probability must be between 0 and 1");
+  return draft;
+}
+
+MtpGenerator::Draft MtpGenerator::DraftNextToken(int32_t token) {
   // hidden_slice_ already holds the hidden state paired with `token`. Feed (hidden, token) to the
   // MTP head; its KV cache accumulates, so this is an O(1) incremental draft step.
   mtp_->SetHiddenStates(hidden_slice_);
@@ -625,14 +674,10 @@ int32_t MtpGenerator::DraftNextToken(OrtValue* /*unused*/, int32_t token, bool n
   mtp_->state_->SetRotaryPositionIds(main_->state_->GetRotaryPositionIds());
   mtp_->AppendTokens(cpu_span<const int32_t>(tok));
   stats_.draft_forward_passes++;
-  if (!need_draft) {
-    // KV-advance only (e.g. after an accepted draft): skip the full-vocab argmax + stream sync.
-    return 0;
-  }
-  return ArgmaxHeadLastRow(tok);
+  return ReadSingleDraft(tok);
 }
 
-int32_t MtpGenerator::DraftTwo(OrtValue* hidden, int32_t tok0, int32_t tok1) {
+MtpGenerator::Draft MtpGenerator::DraftTwo(OrtValue* hidden, int32_t tok0, int32_t tok1) {
   // Populate the [1,2,H] hidden buffer: row 0 = hidden@position L (pairs with tok0), row 1 =
   // hidden@position L+1 (pairs with tok1). `hidden` is the main model's [1,S,H] verify output.
   auto dst = hidden_slice2_->GetByteSpan();
@@ -645,7 +690,7 @@ int32_t MtpGenerator::DraftTwo(OrtValue* hidden, int32_t tok0, int32_t tok1) {
   mtp_->state_->SetRotaryPositionIds(main_->state_->GetRotaryPositionIds());
   mtp_->AppendTokens(cpu_span<const int32_t>(toks));
   stats_.draft_forward_passes++;
-  return ArgmaxHeadLastRow(toks);
+  return ReadSingleDraft(toks);
 }
 
 void MtpGenerator::AppendTokens(cpu_span<const int32_t> input_ids) {
@@ -751,7 +796,7 @@ void MtpGenerator::Reset() {
   head_len_ = 0;
   primed_ = false;
   done_ = false;
-  pending_draft_ = 0;
+  pending_draft_ = {};
   has_pending_draft_ = false;
   pending_refeed_count_ = -1;
   pending_refeed_head_len_ = 0;
@@ -776,22 +821,34 @@ void MtpGenerator::RunRound() {
     GenerateStepMulti(t);
 }
 
+void MtpGenerator::AdvanceTargetSingle(int32_t token) {
+  std::array<int32_t, 1> tokens{token};
+  main_->AppendTokens(cpu_span<const int32_t>(tokens));
+  stats_.target_forward_passes++;
+  OrtValue* hidden = main_->state_->GetOutput(
+      main_model_.config_->model.mtp.main_hidden_states.c_str());
+  ArgmaxMainRows(0, 1, &next_token_);
+  ExtractHiddenPosition(hidden, 0);
+  length_ += 1;
+}
+
 void MtpGenerator::GenerateStepSingle(int32_t t) {
   stats_.rounds++;
   stats_.completed_rounds++;
-  stats_.draft_tokens_proposed++;
 
   // 1. Draft the next token for t. After an accepted step the draft was already computed ahead
   //    (fused into that step's KV-advance as one 2-token MTP forward), so reuse it; otherwise the
   //    MTP head is at the right point and we issue a fresh single-token draft.
-  int32_t d;
-  if (has_pending_draft_) {
-    d = pending_draft_;
-    has_pending_draft_ = false;
-  } else {
-    d = DraftNextToken(nullptr, t);  // hidden_slice_ holds h paired with t
+  const Draft draft = has_pending_draft_ ? pending_draft_ : DraftNextToken(t);
+  has_pending_draft_ = false;
+  if (draft.probability < draft_confidence_threshold_) {
+    // The head has already consumed t; only the target has to catch up.
+    AdvanceTargetSingle(t);
+    return;
   }
 
+  const int32_t d = draft.token;
+  stats_.draft_tokens_proposed++;
   // 2. Snapshot the recurrent state at length L, then verify [t, d] in a single main forward.
   main_->SnapshotState();
   std::array<int32_t, 2> verify{t, d};
@@ -826,17 +883,9 @@ void MtpGenerator::GenerateStepSingle(int32_t t) {
   } else {
     // 2b. Reject. Restore the pre-verify state and decode t alone, even for windowed targets:
     // wide-verify row 0 can differ numerically from a single-token decode.
-    has_pending_draft_ = false;
     stats_.correction_tokens++;
     main_->RewindToLength(length_);
-    std::array<int32_t, 1> rerun{t};
-    main_->AppendTokens(cpu_span<const int32_t>(rerun));
-    stats_.target_forward_passes++;
-    OrtValue* hidden = main_->state_->GetOutput(
-        main_model_.config_->model.mtp.main_hidden_states.c_str());
-    ArgmaxMainRows(0, 1, &next_token_);
-    ExtractHiddenPosition(hidden, 0);
-    length_ += 1;
+    AdvanceTargetSingle(t);
   }
 }
 

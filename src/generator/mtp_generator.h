@@ -56,16 +56,19 @@ struct MtpGenerator {
  private:
   void RunRound();
 
-  // Run the MTP head on a single (hidden_state, token) pair. When `need_draft` is true, returns the
-  // head's greedy drafted next token; when false, only advances the head's KV cache (skipping the
-  // 248K-vocab argmax + its stream sync) and returns 0. The KV-advance-only mode is used after an
-  // accepted draft, where the next token comes from the verify pass rather than a fresh draft.
-  int32_t DraftNextToken(OrtValue* hidden_last_position, int32_t token, bool need_draft = true);
+  struct Draft {
+    int32_t token{};
+    float probability{1.0f};
+  };
+  // Run the MTP head on one (hidden_state, token) pair and read its next draft.
+  Draft DraftNextToken(int32_t token);
   // Feed the MTP head two tokens in one forward: (hidden@row0, tok0) then (hidden@row1, tok1),
   // where hidden rows come from `hidden` (a [1,S,H] verify output). Returns the greedy argmax of
   // the last (tok1) position -- the draft for the token after tok1. This fuses the post-accept
   // KV-advance (tok0) and the next step's draft (tok1) into a single 2-token MTP forward.
-  int32_t DraftTwo(OrtValue* hidden, int32_t tok0, int32_t tok1);
+  Draft DraftTwo(OrtValue* hidden, int32_t tok0, int32_t tok1);
+  Draft ReadSingleDraft(std::span<const int32_t> tokens);
+  void AdvanceTargetSingle(int32_t token);
   // Copy one [1,1,H] position out of a [1,S,H] hidden_states OrtValue into hidden_slice_ (D2D).
   void ExtractHiddenPosition(OrtValue* hidden, int position);
   // Copy one [1,1,H] row out of a [1,S,H] hidden OrtValue (on `main_model_`'s device) into `dst`.
@@ -214,8 +217,9 @@ struct MtpGenerator {
   // Pipelined draft: on an accepted step the next step's draft is computed ahead (fused into the
   // post-accept KV-advance as one 2-token MTP forward), so the next GenerateNextToken reuses it
   // instead of issuing a separate draft forward.
-  int32_t pending_draft_{};
+  Draft pending_draft_{};
   bool has_pending_draft_{false};
+  float draft_confidence_threshold_{};
 
   // Deferred + fused head refeed (multi-token greedy path). Re-materializing the accepted drafts in
   // the head KV and drafting the next step's first token are two head forwards that both consume

@@ -639,6 +639,8 @@ struct DecoderOutputs_Element : JSON::Element {
   void OnValue(std::string_view name, JSON::Value value) override {
     if (name == "logits") {
       v_.logits = JSON::Get<std::string_view>(value);
+    } else if (name == "greedy_token_probability") {
+      v_.greedy_token_probability = JSON::Get<std::string_view>(value);
     } else if (name == "present_key_names") {
       v_.present_key_names = JSON::Get<std::string_view>(value);
     } else if (name == "present_value_names") {
@@ -3141,6 +3143,11 @@ struct Speculative_Element : JSON::Element {
             "speculative.max_draft_tokens must be between " + std::to_string(minimum) + " and " +
             std::to_string(kMaxDraftTokens) + " Got: " + std::to_string(k) + ".");
       v_.max_draft_tokens = k;
+    } else if (name == "mtp_draft_confidence_threshold") {
+      const auto threshold = JSON::Get<double>(value);
+      if (!(threshold >= 0.0 && threshold <= 1.0))
+        throw std::runtime_error("speculative.mtp_draft_confidence_threshold must be between 0 and 1.");
+      v_.mtp_draft_confidence_threshold = static_cast<float>(threshold);
     } else if (name == "ngram_size") {
       const int ngram_size = SafeDoubleToInt(JSON::Get<double>(value), name);
       if (ngram_size != 0 && (ngram_size < 2 || ngram_size > kMaxNGramSize))
