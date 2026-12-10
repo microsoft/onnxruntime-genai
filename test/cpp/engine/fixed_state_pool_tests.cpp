@@ -2680,6 +2680,47 @@ TEST_F(DeferredFixedStatePoolTest, PrefixCheckpointIncludesPendingTransitions) {
   }
 }
 
+TEST_F(DeferredFixedStatePoolTest, MixedBankNormalizationMaterializesMinorityPendingRow) {
+  auto pool = MakePool(3);
+  MakeResident(*pool, kRequestA, 11.0f);
+  MakeResident(*pool, kRequestB, 22.0f);
+  MakeResident(*pool, kRequestC, 1.0f);
+  // The deferred verify flips only C's bank, leaving it the pending minority of the A/B/C cohort.
+  RunDeferredVerify(*pool, kRequestC, 1, 2, 4.0f, 2);
+
+  const std::array<Request, 3> requests{Request{kRequestA, 2}, Request{kRequestB, 2},
+                                        Request{kRequestC, 4}};
+  const auto expect_cohort = [&](const FixedStateReservation& reservation) {
+    ASSERT_TRUE(reservation.UsesDirectBindings());
+    ASSERT_EQ(reservation.Bindings().size(), 4u);
+    for (const auto& binding : reservation.Bindings()) {
+      ExpectInputRow(binding, 0, 11.0f);
+      ExpectInputRow(binding, 1, 22.0f);
+      const auto* pending = binding.pending_count->GetTensorData<int32_t>();
+      EXPECT_EQ(pending[0], 0);
+      EXPECT_EQ(pending[1], 0);
+      EXPECT_EQ(pending[2], 0);
+    }
+    ExpectInputRow(reservation.Bindings()[0], 2, kTwoStepConv);
+    ExpectInputRow(reservation.Bindings()[1], 2, kTwoStepConv);
+    ExpectInputRow(reservation.Bindings()[2], 2, kTwoStepGdn);
+    ExpectInputRow(reservation.Bindings()[3], 2, kTwoStepGdn);
+  };
+  {
+    auto reservation = pool->Reserve(requests);
+    expect_cohort(reservation);
+    reservation.Discard();
+  }
+
+  // Normalization only moved C's committed state into the cohort bank, so aborting the reservation
+  // leaves every request's logically committed state and token count intact.
+  EXPECT_EQ(pool->CommittedTokens(pool->HandleFor(kRequestA)), 1u);
+  EXPECT_EQ(pool->CommittedTokens(pool->HandleFor(kRequestB)), 1u);
+  EXPECT_EQ(pool->CommittedTokens(pool->HandleFor(kRequestC)), 3u);
+  auto reservation = pool->Reserve(requests);
+  expect_cohort(reservation);
+}
+
 TEST_F(FixedStatePoolTest, DirectBindingStorageOutlivesPool) {
   std::optional<FixedStateReservation> reservation;
   {
