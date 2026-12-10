@@ -211,6 +211,15 @@ The default standard-RoPE export with unified caches supports:
 Opt-in fixed-capacity exports instead select one target graph and disable
 automatic context profiles and Engine dynamic batching (see section 4).
 
+The target graph stores its sparse-attention K/V cache as INT8. The builder embeds calibrated per-channel scales for
+Qwen3.8-Flash-Next only; other architectures (for example Qwen4-35B-A3B) must pass `--kv-scale-file` with calibrated
+scales, and the build fails before writing any bank otherwise.
+
+Built and reused packages record the target / drafter architectures and the projection bit width (`--linear-bits`)
+in `bank_metadata.json`. `--reuse-banks-from` and `--base-pkg` recover the architectures from there (legacy packages:
+from `genai_config.json`, the bank shapes, or `--hf-dir` / `--dflash-dir`), and `--linear-bits` defaults to the width
+of the reused banks; requesting another width rebuilds the banks from `--hf-dir`, or fails without a checkpoint.
+
 ---
 
 ## 1. Building Predefined RC5 Packages from the Hugging Face Checkpoints

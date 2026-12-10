@@ -30,6 +30,7 @@ Key capabilities:
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import hashlib
 import json
 import os
@@ -475,8 +476,6 @@ def compute_dflash2_reserved_blocks(
     dflash2_max_snapshots: int = 1,
 ) -> int:
     """Mirror C++ ResolveQwen38DflashReservedBlocks so num_blocks gives exact target context lengths."""
-    if arch is None and dflash_arch is None:
-        return DFLASH2_RESERVED_BLOCKS
     t_arch = arch or gb.DEFAULT_TARGET_ARCH
     d_arch = dflash_arch or gb.DEFAULT_DFLASH_ARCH
     drafter_page_size = 128
@@ -3156,6 +3155,173 @@ def _resolve_tokenizer_file(hf_dir: Path | None, filename: str, fallback_dir: Pa
     return None
 
 
+_GENAI_TARGET_ARCH_KEYS = (
+    ("hidden_size", "hidden_size"),
+    ("num_attention_heads", "num_attention_heads"),
+    ("num_key_value_heads", "num_key_value_heads"),
+    ("num_hidden_layers", "num_hidden_layers"),
+    ("head_size", "head_dim"),
+)
+_GENAI_DFLASH_ARCH_KEYS = (
+    ("num_hidden_layers", "num_hidden_layers"),
+    ("num_key_value_heads", "num_key_value_heads"),
+    ("head_size", "head_dim"),
+    ("block_size", "block_size"),
+    ("num_draft_tokens", "num_draft_tokens"),
+    ("selector_top_k", "selector_top_k"),
+    ("mask_token_id", "mask_token_id"),
+    ("sliding_window", "sliding_window"),
+)
+
+
+def _genai_config_arch_fields(pkg_dir: Path) -> tuple[dict, dict]:
+    """Return the target / drafter architecture fields recorded in `pkg_dir/genai_config.json`."""
+    cfg_path = pkg_dir / "genai_config.json"
+    if not cfg_path.is_file():
+        return {}, {}
+    model_sec = json.loads(cfg_path.read_text(encoding="utf-8")).get("model", {})
+    dec, dfl = model_sec.get("decoder", {}), model_sec.get("dflash2", {})
+    target = {field: int(dec[key]) for key, field in _GENAI_TARGET_ARCH_KEYS if key in dec}
+    if "vocab_size" in model_sec:
+        target["vocab_size"] = int(model_sec["vocab_size"])
+    dflash = {field: int(dfl[key]) for key, field in _GENAI_DFLASH_ARCH_KEYS if key in dfl}
+    return target, dflash
+
+
+def _bank_arch_fields(bank_src: Path, tensor_locations: dict[str, dict]) -> tuple[dict, dict]:
+    """Return the target / drafter architecture fields recoverable from `genai_config.json` and the bank shapes."""
+    target, dflash = _genai_config_arch_fields(bank_src)
+    lm_head = tensor_locations.get("lm_head.weight_t.qweight")
+    if lm_head is not None and len(lm_head.get("dims", ())) == 3:
+        target["vocab_size"] = int(lm_head["dims"][0])
+        target["hidden_size"] = int(lm_head["dims"][1]) * 32
+    layer_ids = {int(m.group(1)) for name in tensor_locations if (m := re.match(r"model\.layers\.(\d+)\.", name))}
+    if layer_ids:
+        target["num_hidden_layers"] = max(layer_ids) + 1
+    for name, meta in tensor_locations.items():
+        dims = meta.get("dims", ())
+        if len(dims) != 3:
+            continue
+        if re.fullmatch(r"model\.layers\.\d+\.linear_attn\.out_proj\.weight_t\.qweight", name):
+            target["linear_num_value_heads"] = int(dims[1]) * 32 // gb.DEFAULT_TARGET_ARCH.linear_value_head_dim
+        elif re.fullmatch(r"model\.layers\.\d+\.self_attn\.o_proj\.weight_t\.qweight", name):
+            head_dim = target.get("head_dim", gb.DEFAULT_TARGET_ARCH.head_dim)
+            target["num_attention_heads"] = int(dims[1]) * 32 // head_dim
+    base_kernel = tensor_locations.get("/dflash2/layers.0/attention_conv/prepare.base_kernel.0")
+    if base_kernel is not None and len(base_kernel.get("dims", ())) >= 2:
+        dflash["hidden_size"] = int(base_kernel["dims"][-2]) * int(base_kernel["dims"][-1])
+        dflash["conv_group_size"] = int(base_kernel["dims"][-1])
+    df_layer_ids = {
+        int(m.group(1)) for name in tensor_locations if (m := re.match(r"/?dflash2[./]layers\.(\d+)[./]", name))
+    }
+    if df_layer_ids:
+        dflash["num_hidden_layers"] = max(df_layer_ids) + 1
+    return target, dflash
+
+
+def _legacy_bank_arch_mismatches(bank_src: Path, tensor_locations: dict[str, dict]) -> list[str]:
+    """List the ways banks without a recorded architecture differ from the Qwen3.8 defaults."""
+    target, dflash = _bank_arch_fields(bank_src, tensor_locations)
+    return [
+        f"{kind} {field}={val} (Qwen3.8: {getattr(default, field)})"
+        for kind, fields, default in (
+            ("target", target, gb.DEFAULT_TARGET_ARCH),
+            ("drafter", dflash, gb.DEFAULT_DFLASH_ARCH),
+        )
+        for field, val in sorted(fields.items())
+        if val != getattr(default, field)
+    ]
+
+
+def _resolve_reused_bank_arch(
+    bank_src: Path,
+    tensor_locations: dict[str, dict],
+    hf_dir: Path | None,
+    dflash_dir: Path | None,
+    linear_bits: int | None,
+) -> tuple[gb.TargetArchSpec, gb.DFlashArchSpec] | None:
+    """Return the `(target, drafter)` architectures of the banks in `bank_src`, or None when they must be rebuilt.
+
+    The checkpoint configs take precedence when present; otherwise the architectures recorded in `bank_metadata.json`
+    are used. Banks predating recorded architectures are accepted only when they demonstrably are Qwen3.8 banks.
+    The packed projection bit width is read from the bank tensor shapes (or the recorded `linear_bits`).
+    """
+    hf_cfg = hf_dir is not None and (hf_dir / "config.json").is_file()
+    df_cfg = dflash_dir is not None and (dflash_dir / "config.json").is_file()
+    rec_arch, rec_dflash, rec_bits = gb.load_bank_arch_metadata(bank_src)
+    bank_bits = gb.infer_projection_bits(tensor_locations) or rec_bits
+    if bank_bits is None:
+        raise ValueError(
+            f"Cannot determine the projection bit width of the banks in --reuse-banks-from {bank_src}; "
+            "rebuild them from --hf-dir / --dflash-dir"
+        )
+    req_bits = bank_bits if linear_bits is None else int(linear_bits)
+
+    dflash_arch = gb.DFlashArchSpec.from_hf_dir(dflash_dir) if df_cfg else rec_dflash
+    if hf_cfg:
+        arch = gb.TargetArchSpec.from_hf_dir(hf_dir, dflash_dir, linear_bits=req_bits)
+    else:
+        arch = dataclasses.replace(rec_arch, linear_bits=req_bits) if rec_arch is not None else None
+    if arch is None or dflash_arch is None:
+        mismatches = _legacy_bank_arch_mismatches(bank_src, tensor_locations)
+        if mismatches:
+            raise ValueError(
+                f"--reuse-banks-from {bank_src} records no target/drafter architecture and is not a Qwen3.8 bank "
+                f"({'; '.join(mismatches)}). Pass --hf-dir and --dflash-dir with the original config.json files."
+            )
+        arch = arch or dataclasses.replace(gb.DEFAULT_TARGET_ARCH, linear_bits=req_bits)
+        dflash_arch = dflash_arch or gb.DEFAULT_DFLASH_ARCH
+    if not df_cfg:
+        arch = dataclasses.replace(arch, dflash_tap_layers=dflash_arch.target_layer_ids)
+
+    stale = []
+    if bank_bits != req_bits:
+        stale.append(f"its projection banks are {bank_bits}-bit but --linear-bits {req_bits} was requested")
+    if rec_arch is not None and dataclasses.replace(rec_arch, linear_bits=req_bits) != arch:
+        stale.append("its recorded target architecture differs from --hf-dir")
+    if rec_dflash is not None and rec_dflash != dflash_arch:
+        stale.append("its recorded drafter architecture differs from --dflash-dir")
+    if not stale:
+        return arch, dflash_arch
+    if hf_dir is not None and hf_dir.is_dir() and dflash_dir is not None and dflash_dir.is_dir():
+        print(f"Rebuilding banks instead of reusing {bank_src}: {'; '.join(stale)}", flush=True)
+        return None
+    raise ValueError(
+        f"Cannot reuse the banks in {bank_src}: {'; '.join(stale)}. Pass --linear-bits {bank_bits} to reuse them, "
+        "or --hf-dir / --dflash-dir to rebuild them."
+    )
+
+
+def _recover_base_pkg_arch(
+    base_pkg: Path, model: onnx.ModelProto, hf_dir: Path | None, dflash_dir: Path | None
+) -> tuple[gb.TargetArchSpec, gb.DFlashArchSpec]:
+    """Recover the `(target, drafter)` architectures of a `--base-pkg` package.
+
+    Prefers the architectures recorded in its `bank_metadata.json`, then the checkpoint configs, and finally the
+    decoder / drafter fields of its `genai_config.json` and bank shapes combined with the QMoE geometry of its graph.
+    """
+    arch, dflash_arch, rec_bits = gb.load_bank_arch_metadata(base_pkg)
+    if arch is None and hf_dir is not None and (hf_dir / "config.json").is_file():
+        arch = gb.TargetArchSpec.from_hf_dir(hf_dir, dflash_dir, linear_bits=rec_bits or 8)
+    if dflash_arch is None and dflash_dir is not None and (dflash_dir / "config.json").is_file():
+        dflash_arch = gb.DFlashArchSpec.from_hf_dir(dflash_dir)
+    if arch is None or dflash_arch is None:
+        try:
+            tensor_locations, _ = gb.load_bank_metadata_from_dir(base_pkg)
+        except (OSError, ValueError, KeyError):
+            tensor_locations = {}
+        target_fields, dflash_fields = _bank_arch_fields(base_pkg, tensor_locations)
+    if arch is None:
+        num_experts, _hidden, inter_size = _infer_qmoe_geometry(model)
+        fields = {"num_experts": num_experts, "moe_intermediate_size": inter_size, **target_fields}
+        if rec_bits is not None:
+            fields["linear_bits"] = rec_bits
+        arch = dataclasses.replace(gb.DEFAULT_TARGET_ARCH, **fields)
+    if dflash_arch is None:
+        dflash_arch = dataclasses.replace(gb.DEFAULT_DFLASH_ARCH, **dflash_fields)
+    return arch, dflash_arch
+
+
 def _prepare_procedural_base_assets(
     out_pkg: Path,
     hf_dir: Path,
@@ -3167,18 +3333,13 @@ def _prepare_procedural_base_assets(
     copy: bool = False,
     rope_config: RopeConfig = DEFAULT_ROPE,
     capacity: ContextCapacity | None = None,
-    linear_bits: int = 8,
+    linear_bits: int | None = None,
 ) -> tuple[onnx.ModelProto, Path | None, gb.TargetArchSpec, gb.DFlashArchSpec]:
     """Procedurally build or link non-QMoE `.data` / `ple/` banks and construct `embedding.onnx`, `dflash2.onnx`,
     and the initial target `model.onnx` `ModelProto` directly from `hf_dir` and `dflash_dir`.
+
+    `linear_bits=None` keeps the projection bit width of reused banks (8 when the banks are built).
     """
-    arch = gb.TargetArchSpec.from_hf_dir(hf_dir, dflash_dir, linear_bits=linear_bits)
-    dflash_arch = gb.DFlashArchSpec.from_hf_dir(dflash_dir)
-    target_rows = capacity.positional_rows if capacity else 262144
-    draft_rows = capacity.positional_rows if capacity else 262148
-    positions = position_config(
-        rope_config, target_rows, draft_rows, capacity, dflash_rope_theta=dflash_arch.rope_theta
-    )
     req_ckpt_fp = checkpoint_fingerprint(hf_dir)
     split_non_qmoe_files = (
         "norm_and_rope.data",
@@ -3210,9 +3371,28 @@ def _prepare_procedural_base_assets(
         if recorded_fp is not None and recorded_fp != req_ckpt_fp:
             can_reuse = False
 
+    arch: gb.TargetArchSpec | None = None
+    dflash_arch: gb.DFlashArchSpec | None = None
     if can_reuse:
         bank_src = reuse_banks_from.resolve()
         tensor_locations, embedded_weights = gb.load_bank_metadata_from_dir(bank_src)
+        reused = _resolve_reused_bank_arch(bank_src, tensor_locations, hf_dir, dflash_dir, linear_bits)
+        if reused is None:
+            can_reuse = False
+        else:
+            arch, dflash_arch = reused
+    if not can_reuse:
+        arch = gb.TargetArchSpec.from_hf_dir(hf_dir, dflash_dir, linear_bits=linear_bits or 8)
+        dflash_arch = gb.DFlashArchSpec.from_hf_dir(dflash_dir)
+    # Fail before any bank is linked or built when the INT8 K/V cache has no calibrated scales.
+    kv_scales = gb.load_calibrated_kv_scales(kv_scale_file, arch=arch)
+    target_rows = capacity.positional_rows if capacity else 262144
+    draft_rows = capacity.positional_rows if capacity else 262148
+    positions = position_config(
+        rope_config, target_rows, draft_rows, capacity, dflash_rope_theta=dflash_arch.rope_theta
+    )
+
+    if can_reuse:
         validate_reused_positions(bank_src, tensor_locations)
         for fn in common_non_qmoe_files:
             if fn == "weights_pool.txt":
@@ -3269,7 +3449,13 @@ def _prepare_procedural_base_assets(
         )
         gb.write_weights_pool_txt(out_pkg, tensor_locations)
         gb.save_bank_metadata_to_dir(
-            out_pkg, tensor_locations, embedded_weights, positions, checkpoint_fingerprint=req_ckpt_fp
+            out_pkg,
+            tensor_locations,
+            embedded_weights,
+            positions,
+            checkpoint_fingerprint=req_ckpt_fp,
+            target_arch=arch,
+            dflash_arch=dflash_arch,
         )
 
         emb_proto = gb.build_embedding_model_proto(vocab_size=arch.vocab_size, hidden_size=arch.hidden_size)
@@ -3368,6 +3554,8 @@ def _prepare_procedural_base_assets(
             embedded_weights,
             positions,
             checkpoint_fingerprint=req_ckpt_fp or hf_loader.checkpoint_fingerprint(),
+            target_arch=arch,
+            dflash_arch=dflash_arch,
         )
 
         for tok_fn in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "generation_config.json"):
@@ -3440,7 +3628,6 @@ def _prepare_procedural_base_assets(
             },
         )
 
-    kv_scales = gb.load_calibrated_kv_scales(kv_scale_file, arch=arch)
     cache_args = {}
     if capacity is not None:
         cache_args.update(
@@ -3502,7 +3689,7 @@ def build_rc5_package(
     rope_config: RopeConfig = DEFAULT_ROPE,
     capacity: ContextCapacity | None = None,
     tactic_cache_dir: Path | None = None,
-    linear_bits: int = 8,
+    linear_bits: int | None = None,
 ) -> dict:
     """Build one self-contained Qwen3.8-Flash-Next RC5 `(x INT4 + y INT3 + z INT2)` package supporting GPU & QMoE offload."""
     t0 = time.time()
@@ -3579,9 +3766,8 @@ def build_rc5_package(
             (out_pkg / subdir).mkdir(exist_ok=True)
 
     procedural_prof: Path | None = None
-    arch: gb.TargetArchSpec | None = None
-    dflash_arch: gb.DFlashArchSpec = gb.DEFAULT_DFLASH_ARCH
     if base_pkg_resolved is not None:
+        arch, dflash_arch = _recover_base_pkg_arch(base_pkg_resolved, model, hf_dir, dflash_dir)
         ensure_rc5_speculative_prefix_commit(model)
         fused_routers = fuse_router_gate_up_proj(model)
         ensure_unified_dynamic_cache_model(model, 262152, 8259)
@@ -3830,7 +4016,7 @@ def build_rc5_package(
     if base_pkg_resolved is not None and (base_pkg_resolved / "genai_config.json").is_file():
         config = json.loads((base_pkg_resolved / "genai_config.json").read_text())
     else:
-        config = default_base_genai_config(arch=arch or gb.DEFAULT_TARGET_ARCH, dflash_arch=dflash_arch)
+        config = default_base_genai_config(arch=arch, dflash_arch=dflash_arch)
 
     configure_rc5_genai_config(
         config,
@@ -4212,7 +4398,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--kv-scale-file",
         type=Path,
         default=None,
-        help="Optional calibrated KV scale JSON file (defaults to embedded calibrated Qwen3.8-Flash-Next scales)",
+        help="Calibrated per-channel INT8 KV scale JSON file. Optional for Qwen3.8-Flash-Next (defaults to its embedded "
+        "calibrated scales); required for other architectures such as Qwen4-35B-A3B, whose INT8 K/V cache has no "
+        "built-in calibration",
     )
     ap.add_argument("--expert-profile", type=Path, default=None, help="STRP v1 expert-profile.bin file")
     ap.add_argument("--provider-lib", type=Path, default=None, help="Path to libonnxruntime_providers_cuda.so")
@@ -4275,8 +4463,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--linear-bits",
         type=int,
         choices=(4, 8),
-        default=8,
-        help="Quantization bit-width for non-MoE linear projections (GDN/QSA/PLE); lm_head remains 8-bit and router/shared-expert remain BF16 (default: 8)",
+        default=None,
+        help="Quantization bit-width for non-MoE linear projections (GDN/QSA/PLE); lm_head remains 8-bit and router/shared-expert remain BF16 (default: the width of --reuse-banks-from banks, else 8). Reusing banks packed at another width rebuilds them from --hf-dir or fails",
     )
     ap.add_argument("--copy", action="store_true", help="Copy weight files instead of hard-linking")
     add_precision_cli_args(ap)

@@ -18,6 +18,7 @@ import argparse
 import ast
 import builtins
 import copy
+import dataclasses
 import hashlib
 import importlib
 import json
@@ -2401,10 +2402,8 @@ def test_explicit_device_and_host_expert_budget_overrides_without_offload_mode(b
         simulate_session_creation(m_out, bad_singular, model_dir=out_with_offload)
 
 
-def test_qwen4_35b_a3b_arch_spec_and_graph_shapes(builders, tmp_path):
-    gb = builders.gb
-    pkg = builders.pkg
-
+def write_qwen4_checkpoint_configs(tmp_path: Path) -> tuple[Path, Path]:
+    """Write Qwen4-35B-A3B target and DFlash2 drafter `config.json` files (no weights) under `tmp_path`."""
     hf_dir = tmp_path / "qwen4_hf"
     df_dir = tmp_path / "qwen4_dflash"
     (hf_dir / "tokenizer-compat").mkdir(parents=True)
@@ -2481,6 +2480,15 @@ def test_qwen4_35b_a3b_arch_spec_and_graph_shapes(builders, tmp_path):
     (hf_dir / "tokenizer-compat" / "tokenizer.json").write_text("{}", encoding="utf-8")
     (hf_dir / "tokenizer-compat" / "tokenizer_config.json").write_text("{}", encoding="utf-8")
 
+    return hf_dir, df_dir
+
+
+def test_qwen4_35b_a3b_arch_spec_and_graph_shapes(builders, tmp_path):
+    gb = builders.gb
+    pkg = builders.pkg
+
+    hf_dir, df_dir = write_qwen4_checkpoint_configs(tmp_path)
+
     arch = gb.TargetArchSpec.from_hf_dir(hf_dir, df_dir)
     df_arch = gb.DFlashArchSpec.from_hf_dir(df_dir)
 
@@ -2505,7 +2513,12 @@ def test_qwen4_35b_a3b_arch_spec_and_graph_shapes(builders, tmp_path):
     assert pkg._resolve_tokenizer_file(hf_dir, "generation_config.json") == hf_dir / "generation_config.json"
 
     # Build target proto and verify Qwen4 shapes and node attributes
-    target_proto = gb.build_target_model_proto({}, {}, arch=arch)
+    kv_scales = {
+        f"node_GuardedDSA_{idx}_{kind}_scale": np.ones((arch.qsa_kv_dim,), dtype=np.float32)
+        for idx in range(4, 4 + len(arch.full_attention_layers))
+        for kind in ("k", "v")
+    }
+    target_proto = gb.build_target_model_proto({}, {}, kv_scales=kv_scales, arch=arch)
     qmoe_list = [n for n in target_proto.graph.node if n.op_type == "QMoE"]
     dsa_list = [n for n in target_proto.graph.node if n.op_type == "DynamicSparseAttention"]
     assert len(qmoe_list) == 40
@@ -2555,3 +2568,143 @@ def test_qwen4_35b_a3b_arch_spec_and_graph_shapes(builders, tmp_path):
     by_id = {p["id"]: p for p in profiles}
     assert by_id["gpu-128k"]["overlay"]["engine"]["dynamic_batching"]["num_blocks"] == 516
     assert by_id["gpu-256k"]["overlay"]["engine"]["dynamic_batching"]["num_blocks"] == 1028
+
+
+def test_dflash2_reserved_blocks_implicit_defaults_honor_runtime_knobs(builders):
+    gb, pkg = builders.gb, builders.pkg
+    defaults = (gb.DEFAULT_TARGET_ARCH, gb.DEFAULT_DFLASH_ARCH)
+    assert pkg.compute_dflash2_reserved_blocks() == 13
+    assert pkg.compute_dflash2_reserved_blocks(block_size=128) == 25
+    assert pkg.compute_dflash2_reserved_blocks(dflash2_max_snapshots=0) == 7
+    for knobs in ({"block_size": 128}, {"dflash2_max_snapshots": 0}, {"max_batch": 4}):
+        assert pkg.compute_dflash2_reserved_blocks(**knobs) == pkg.compute_dflash2_reserved_blocks(*defaults, **knobs)
+
+
+def _write_kv_scale_file(path: Path, layer_ids: list[int], channels: int) -> Path:
+    scales = [[0.5] * channels for _ in layer_ids]
+    path.write_text(
+        json.dumps({"layer_ids": layer_ids, "scales": {"k_scales": scales, "v_scales": scales}}), encoding="utf-8"
+    )
+    return path
+
+
+def test_qwen4_int8_kv_cache_requires_calibrated_scales(builders, tmp_path):
+    gb = builders.gb
+    arch = gb.TargetArchSpec.from_hf_dir(*write_qwen4_checkpoint_configs(tmp_path))
+
+    with pytest.raises(ValueError, match="--kv-scale-file"):
+        gb.load_calibrated_kv_scales(arch=arch)
+    with pytest.raises(ValueError, match="--kv-scale-file"):
+        gb.build_target_model_proto({}, {}, arch=arch)
+    with pytest.raises(ValueError, match="no scales for full-attention layers \\[39\\]"):
+        gb.load_calibrated_kv_scales(
+            _write_kv_scale_file(tmp_path / "short.json", list(arch.full_attention_layers[:-1]), 512), arch=arch
+        )
+    with pytest.raises(ValueError, match="expected \\(512,\\)"):
+        gb.load_calibrated_kv_scales(
+            _write_kv_scale_file(tmp_path / "bad.json", list(arch.full_attention_layers), 256), arch=arch
+        )
+
+    good = _write_kv_scale_file(tmp_path / "kv.json", list(arch.full_attention_layers), arch.qsa_kv_dim)
+    scales = gb.load_calibrated_kv_scales(good, arch=arch)
+    assert len(scales) == 2 * len(arch.full_attention_layers)
+    assert scales["node_GuardedDSA_13_v_scale"].shape == (512,)
+    assert len(gb.load_calibrated_kv_scales()) == 24
+
+
+def _qwen4_bank_dir(gb, root: Path, arch, df_arch, *, bits: int = 8, record_arch: bool = True) -> tuple[Path, dict]:
+    """Write a tensor-less bank directory whose `bank_metadata.json` mirrors Qwen4 bank shapes."""
+    bank = root / "bank"
+    bank.mkdir(parents=True)
+    k_gdn = arch.linear_num_value_heads * arch.linear_value_head_dim
+    k_qsa = arch.num_attention_heads * arch.head_dim
+    locs = {
+        "lm_head.weight_t.qweight": {"dims": [arch.vocab_size, arch.hidden_size // 32, 32]},
+        "merged_proj.0.weight_t.qweight": {"dims": [arch.gdn_in_proj_dim, arch.hidden_size // 32, 4 * bits]},
+        "model.layers.0.linear_attn.out_proj.weight_t.qweight": {"dims": [arch.hidden_size, k_gdn // 32, 4 * bits]},
+        f"model.layers.{arch.num_hidden_layers - 1}.self_attn.o_proj.weight_t.qweight": {
+            "dims": [arch.hidden_size, k_qsa // 32, 4 * bits]
+        },
+        f"dflash2.layers.{df_arch.num_hidden_layers - 1}.attn.o_proj.MatMul.weight.qweight": {
+            "dims": [df_arch.hidden_size, 64, 16]
+        },
+        "/dflash2/layers.0/attention_conv/prepare.base_kernel.0": {
+            "dims": [1, df_arch.num_conv_groups, df_arch.conv_group_size]
+        },
+    }
+    for meta in locs.values():
+        meta.update({"location": "matmul_int8.data", "offset": 0, "length": 0, "dtype": 2})
+    if record_arch:
+        gb.save_bank_metadata_to_dir(bank, locs, {}, target_arch=arch, dflash_arch=df_arch)
+    else:
+        gb.save_bank_metadata_to_dir(bank, locs, {})
+    return bank, locs
+
+
+def test_reused_qwen4_banks_record_arch_and_projection_bits(builders, tmp_path):
+    gb, pkg = builders.gb, builders.pkg
+    hf_dir, df_dir = write_qwen4_checkpoint_configs(tmp_path)
+    arch = gb.TargetArchSpec.from_hf_dir(hf_dir, df_dir)
+    df_arch = gb.DFlashArchSpec.from_hf_dir(df_dir)
+    bank, locs = _qwen4_bank_dir(gb, tmp_path, arch, df_arch, bits=8)
+
+    assert gb.infer_projection_bits(locs) == 8
+    assert gb.load_bank_arch_metadata(bank) == (arch, df_arch, 8)
+
+    # Without the checkpoint configs, the recorded Qwen4 architectures are used instead of the Qwen3.8 defaults.
+    missing = tmp_path / "missing"
+    assert pkg._resolve_reused_bank_arch(bank, locs, missing, missing, None) == (arch, df_arch)
+    assert pkg._resolve_reused_bank_arch(bank, locs, None, None, 8)[1].num_conv_groups == 128
+
+    # 8-bit banks cannot back 4-bit MatMulNBits nodes: rebuild from the checkpoint or fail.
+    with pytest.raises(ValueError, match="8-bit but --linear-bits 4"):
+        pkg._resolve_reused_bank_arch(bank, locs, missing, missing, 4)
+    assert pkg._resolve_reused_bank_arch(bank, locs, hf_dir, df_dir, 4) is None
+    assert pkg._resolve_reused_bank_arch(bank, locs, hf_dir, df_dir, 8) == (arch, df_arch)
+
+    bank4, locs4 = _qwen4_bank_dir(gb, tmp_path / "b4", dataclasses.replace(arch, linear_bits=4), df_arch, bits=4)
+    assert gb.load_bank_arch_metadata(bank4)[2] == 4
+    with pytest.raises(ValueError, match="4-bit but --linear-bits 8"):
+        pkg._resolve_reused_bank_arch(bank4, locs4, None, None, 8)
+    assert pkg._resolve_reused_bank_arch(bank4, locs4, None, None, None)[0].linear_bits == 4
+
+
+def test_legacy_non_qwen38_banks_without_arch_metadata_are_rejected(builders, tmp_path):
+    gb, pkg = builders.gb, builders.pkg
+    hf_dir, df_dir = write_qwen4_checkpoint_configs(tmp_path)
+    arch = gb.TargetArchSpec.from_hf_dir(hf_dir, df_dir)
+    df_arch = gb.DFlashArchSpec.from_hf_dir(df_dir)
+    bank, locs = _qwen4_bank_dir(gb, tmp_path, arch, df_arch, record_arch=False)
+
+    assert gb.load_bank_arch_metadata(bank) == (None, None, 8)
+    with pytest.raises(ValueError, match=r"not a Qwen3\.8 bank.*drafter hidden_size=2048"):
+        pkg._resolve_reused_bank_arch(bank, locs, None, None, None)
+    assert pkg._resolve_reused_bank_arch(bank, locs, hf_dir, df_dir, None) == (arch, df_arch)
+
+
+def test_base_pkg_recovers_qwen4_arch_from_package(builders, tmp_path):
+    gb, pkg = builders.gb, builders.pkg
+    hf_dir, df_dir = write_qwen4_checkpoint_configs(tmp_path)
+    arch = gb.TargetArchSpec.from_hf_dir(hf_dir, df_dir)
+    df_arch = gb.DFlashArchSpec.from_hf_dir(df_dir)
+    empty_model = helper.make_model(helper.make_graph([], "g", [], []))
+
+    # Legacy Qwen4 package: no recorded architectures, so genai_config.json and the bank shapes are used.
+    bank, _ = _qwen4_bank_dir(gb, tmp_path, arch, df_arch, record_arch=False)
+    (bank / "genai_config.json").write_text(
+        json.dumps(pkg.default_base_genai_config(arch=arch, dflash_arch=df_arch)), encoding="utf-8"
+    )
+    got, got_df = pkg._recover_base_pkg_arch(bank, empty_model, None, None)
+    assert (got.hidden_size, got.num_hidden_layers, got.num_attention_heads) == (2048, 40, 16)
+    assert got.linear_num_value_heads == 32
+    assert got_df.num_conv_groups == 128
+    assert pkg.compute_dflash2_reserved_blocks(got, got_df) == 4
+    cfg = pkg.default_base_genai_config()
+    pkg.configure_rc5_genai_config(
+        cfg, has_int3_layers=False, x_int4=got.num_hidden_layers, arch=got, dflash_arch=got_df
+    )
+    assert cfg["model"]["decoder"]["num_attention_heads"] == 16
+
+    # Recorded architectures win.
+    gb.save_bank_metadata_to_dir(bank, *gb.load_bank_metadata_from_dir(bank), target_arch=arch, dflash_arch=df_arch)
+    assert pkg._recover_base_pkg_arch(bank, empty_model, None, None) == (arch, df_arch)
