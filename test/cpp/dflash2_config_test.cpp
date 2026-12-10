@@ -1364,6 +1364,23 @@ TEST(Dflash2ConfigTest, AccountsForWindowedPagedCache) {
             7680u);
 }
 
+TEST(Dflash2ConfigTest, AmdgpuRingPreservesIngestQueryHistory) {
+  auto config = MakeDflash2Config();
+  config.model.decoder.session_options.provider_options.push_back({"AMDGPU", {}});
+  EXPECT_EQ(Dflash2Drafter::PoolBlocks(config, 8, 3), 21u);
+  config.model.dflash2.sliding_window = 2048;
+  config.model.dflash2.block_size = 8;
+  EXPECT_EQ(Dflash2Drafter::PoolBlocks(config, 256, 1), 18u);
+  EXPECT_EQ(Dflash2Drafter::PoolBlocks(config, 256, 3), 54u);
+  EXPECT_EQ(
+      Dflash2Drafter::PrefixCheckpointBytes(config, 256, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16),
+      Dflash2Drafter::PoolBytes(config, 256, 18, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16));
+  config.model.decoder.session_options.provider_options.clear();
+  config.model.dflash2.session_options.emplace();
+  config.model.dflash2.session_options->providers = {"AMDGPU"};
+  EXPECT_EQ(Dflash2Drafter::PoolBlocks(config, 256, 1), 18u);
+}
+
 TEST(Dflash2ConfigTest, HostCheckpointDoesNotConsumeDeviceBudget) {
   auto model = CreateModel(GetOrtEnv(), MODEL_PATH "engine/synthetic-composite");
   auto& batching = *model->config_->engine.dynamic_batching;

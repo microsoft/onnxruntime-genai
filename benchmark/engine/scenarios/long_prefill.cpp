@@ -21,7 +21,7 @@ namespace {
 constexpr int kRandomSeed = 42;
 
 bool IsLongPrefillLength(int prompt_length_k) {
-  return prompt_length_k == 32 || prompt_length_k == 64 || prompt_length_k == 128;
+  return prompt_length_k == 4 || prompt_length_k == 32 || prompt_length_k == 64 || prompt_length_k == 128;
 }
 
 }  // namespace
@@ -37,11 +37,8 @@ void LongPrefillScenario::ValidateConfig(const ScenarioConfig& config) const {
   if (config.concurrency != 1) {
     throw std::invalid_argument("long_prefill requires concurrency=1");
   }
-  if (config.generation_tokens != 1) {
-    throw std::invalid_argument("long_prefill requires generation_tokens=1");
-  }
   if (!IsLongPrefillLength(*config.prompt_length_k)) {
-    throw std::invalid_argument("long_prefill requires prompt_length_k in [32,64,128]");
+    throw std::invalid_argument("long_prefill requires prompt_length_k in [4,32,64,128]");
   }
 }
 
@@ -77,6 +74,9 @@ ScenarioExecutionOutput LongPrefillScenario::Execute(const ScenarioConfig& confi
   std::vector<double> ttft_values;
   nlohmann::json prefill_ms_values = nlohmann::json::array();
   nlohmann::json prompt_processing_tps_values = nlohmann::json::array();
+  nlohmann::json decode_tps_values = nlohmann::json::array();
+  nlohmann::json generated_token_ids = nlohmann::json::array();
+  nlohmann::json speculative_stats = nlohmann::json::array();
   const int total_runs = config.warmup_runs + config.measured_runs;
   int measured_run_index = 0;
 
@@ -90,6 +90,10 @@ ScenarioExecutionOutput LongPrefillScenario::Execute(const ScenarioConfig& confi
     auto turn_options = request->CreateTurnOptions();
     if (engineResources.uses_dynamic_batching) {
       turn_options->SetSeed(kRandomSeed);
+    }
+    turn_options->SetMaxGeneratedTokens(static_cast<uint64_t>(config.generation_tokens));
+    if (config.generation_tokens > 1) {
+      turn_options->SetMinGeneratedTokens(static_cast<uint64_t>(config.generation_tokens));
     }
     request->BeginTurn(
         prompt_tokens->SequenceData(0), prompt_token_count,
@@ -116,15 +120,46 @@ ScenarioExecutionOutput LongPrefillScenario::Execute(const ScenarioConfig& confi
     if ((event_buffer->Get(0)->Flags() & OgaEngineEventFlag_Token) == 0) {
       throw std::runtime_error("long_prefill did not produce a first token");
     }
+    std::vector<int32_t> tokens{event_buffer->Get(0)->Token()};
+    auto last_token = first_token;
+    while (engineResources.engine->HasPendingRequests()) {
+      event_count = engineResources.engine->Run(*event_buffer);
+      if (event_count == 0 ||
+          !RequireRequestEvent(*event_buffer->Get(0), Name(), consecutive_retries)) {
+        continue;
+      }
+      const auto& event = *event_buffer->Get(0);
+      if ((event.Flags() & OgaEngineEventFlag_Failed) != 0) {
+        const auto error_code = event.ErrorCode();
+        if (error_code == OgaErrorCode_EngineContractFailure ||
+            error_code == OgaErrorCode_EngineExecutionFailure) {
+          // The unhealthy Engine exposes its durable cause after the terminal event.
+          engineResources.engine->Run(*event_buffer);
+        }
+        throw std::runtime_error(
+            "long_prefill request failed after " + std::to_string(tokens.size()) +
+            " tokens; error code=" + std::to_string(error_code));
+      }
+      if ((event.Flags() & OgaEngineEventFlag_Token) != 0) {
+        tokens.push_back(event.Token());
+        last_token = std::chrono::steady_clock::now();
+      }
+    }
     request->Close();
+    if (tokens.size() != static_cast<size_t>(config.generation_tokens)) {
+      throw std::runtime_error("long_prefill did not generate the requested number of tokens");
+    }
 
     const double prefill_ms = std::chrono::duration<double, std::milli>(first_token - start).count();
     const double prompt_processing_tps = static_cast<double>(prompt_token_count) / std::max(0.001, prefill_ms / 1000.0);
+    const double decode_ms = std::chrono::duration<double, std::milli>(last_token - first_token).count();
+    const double decode_tps = tokens.size() > 1 ? (tokens.size() - 1) * 1000.0 / std::max(0.001, decode_ms) : 0.0;
     std::cout << tag << (is_warmup ? "Warmup run " : "Run ")
               << (is_warmup ? run + 1 : measured_run_index + 1) << "/"
               << (is_warmup ? config.warmup_runs : config.measured_runs)
               << " complete: prefill_ms=" << prefill_ms
-              << ", prompt_processing_tps=" << prompt_processing_tps << std::endl;
+              << ", prompt_processing_tps=" << prompt_processing_tps
+              << ", decode_tps=" << decode_tps << std::endl;
 
     if (is_warmup) {
       continue;
@@ -133,6 +168,16 @@ ScenarioExecutionOutput LongPrefillScenario::Execute(const ScenarioConfig& confi
     ttft_values.push_back(prefill_ms);
     prefill_ms_values.push_back(prefill_ms);
     prompt_processing_tps_values.push_back(prompt_processing_tps);
+    decode_tps_values.push_back(decode_tps);
+    generated_token_ids.push_back(tokens);
+    auto stats = engineResources.engine->GetSpeculativeStats();
+    nlohmann::json counts = nlohmann::json::object();
+    for (const char* name : {"rounds", "draft_tokens_proposed", "draft_tokens_accepted",
+                             "draft_forward_passes", "target_forward_passes",
+                             "dflash2_failures", "dflash2_disables"}) {
+      counts[name] = stats->GetCount(name);
+    }
+    speculative_stats.push_back(std::move(counts));
     output.requests.push_back({measured_run_index, prefill_ms, 0.0});
     ++measured_run_index;
   }
@@ -146,6 +191,9 @@ ScenarioExecutionOutput LongPrefillScenario::Execute(const ScenarioConfig& confi
   output.scenario_metrics = {
       {"prefill_ms", std::move(prefill_ms_values)},
       {"prompt_processing_tps", std::move(prompt_processing_tps_values)},
+      {"decode_tps", std::move(decode_tps_values)},
+      {"generated_token_ids", std::move(generated_token_ids)},
+      {"speculative_stats_cumulative", std::move(speculative_stats)},
       {"requested_prompt_tokens", requested_prompt_token_count},
       {"prompt_tokens", prompt_token_count},
       {"prompt_truncated", prompt_token_count != requested_prompt_token_count},

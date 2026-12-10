@@ -195,6 +195,10 @@ class Model:
             "dml": {
                 "enable_graph_capture": "1" if extra_options.get("enable_dml_graph", True) else "0"
             },
+            "amdgpu": {
+                "profile": "hip",
+                "enable_graph_capture": "0",
+            },
             "webgpu": {
                 "enableGraphCapture": "1" if extra_options.get("enable_webgpu_graph", False) else "0",
                 "validationMode": "disabled" if extra_options.get("enable_webgpu_graph", False) else "basic",
@@ -757,6 +761,7 @@ class Model:
             ("cuda", ir.DataType.FLOAT16),
             ("cuda", ir.DataType.BFLOAT16),
             ("dml", ir.DataType.FLOAT16),
+            ("amdgpu", ir.DataType.FLOAT16),
             ("webgpu", ir.DataType.FLOAT16),
             ("webgpu", ir.DataType.FLOAT),
             ("trt-rtx", ir.DataType.FLOAT16),
@@ -805,11 +810,12 @@ class Model:
             ("cuda", ir.DataType.FLOAT16),
             ("cuda", ir.DataType.BFLOAT16),
             ("webgpu", ir.DataType.FLOAT16),
+            ("amdgpu", ir.DataType.FLOAT16),
         }
         if (self.ep, self.io_dtype) not in valid_paged_configurations:
             raise NotImplementedError(
-                "PagedAttention (use_paged_attention=true) requires CUDA with FP16/BF16 or WebGPU "
-                f"with FP16, not ({self.ep}, {self.io_dtype})."
+                "PagedAttention (use_paged_attention=true) requires CUDA with FP16/BF16, WebGPU with FP16, "
+                f"or AMDGPU with FP16, not ({self.ep}, {self.io_dtype})."
             )
         block_size = int(self.extra_options.get("paged_block_size", 256))
         self.attention_attrs["paged_block_size"] = block_size
@@ -1540,7 +1546,7 @@ class Model:
         self.make_paged_window_config(genai_config)
 
         if self.ep != "cpu":
-            ep_name = self.ep.replace("trt-rtx", "NvTensorRtRtx")
+            ep_name = {"trt-rtx": "NvTensorRtRtx", "amdgpu": "AMDGPU"}.get(self.ep, self.ep)
             ep_options = {ep_name: self.ep_attrs[self.ep]}
             genai_config["model"]["decoder"]["session_options"]["provider_options"].append(ep_options)
 

@@ -907,7 +907,7 @@ void EnsureDeviceOrtInit(DeviceInterface& device, const Config& config) {
   // decode inputs). Devices that offer none leave the defaults in place.
   device.InitDeviceAllocators(user_provider_options, allocator.device_id_);
   allocator.host_accessible_allocator_ = device.GetHostAccessibleAllocator();
-  if (type == DeviceType::WEBGPU) {
+  if (type == DeviceType::WEBGPU || type == DeviceType::AMDGPU) {
     allocator.session_options_ = std::move(session_options);
   }
 }

@@ -730,8 +730,9 @@ def test_dense_gated_delta_net_supports_bfloat16_io():
 @pytest.mark.parametrize(
     ("state_window", "ep", "message"),
     [
-        (0, "cpu", "CUDA or WebGPU execution provider"),
+        (0, "cpu", "CUDA, WebGPU or AMDGPU execution provider"),
         (1, "cuda", "state_window must be 0 or at least 2"),
+        (9, "amdgpu", "must not exceed 7"),
     ],
 )
 def test_qwen35_gated_delta_net_validation(state_window, ep, message):
@@ -743,7 +744,7 @@ def test_qwen35_gated_delta_net_validation(state_window, ep, message):
         model.validate_gated_delta_net_options(state_window, ep)
 
 
-@pytest.mark.parametrize("ep", ["cuda", "webgpu"])
+@pytest.mark.parametrize("ep", ["cuda", "webgpu", "amdgpu"])
 def test_qwen35_gated_delta_net_supported_providers(ep):
     model = Qwen35TextModel.__new__(Qwen35TextModel)
     model.use_paged_attention = True
@@ -808,6 +809,49 @@ def _packed_gated_delta_net_model(
     model.output_types = {"present.conv": model.io_dtype, "present.recurrent": model.io_dtype}
     model.output_shapes = {"present.conv": [4, "old"], "present.recurrent": [4, "old"]}
     return model
+
+
+def test_amdgpu_paged_io_keeps_recurrent_state_float32():
+    model = _packed_gated_delta_net_model(capacity=0)
+    model.ep = "amdgpu"
+
+    model.configure_gated_delta_net_io()
+
+    assert model.input_shapes["past.conv"] == ["batch_size", 48, 3]
+    assert model.input_shapes["past.recurrent"] == ["batch_size", 3, 8, 4]
+    assert model.input_types["past.recurrent"] == base_module.ir.DataType.FLOAT
+    assert model.output_types["present.recurrent"] == base_module.ir.DataType.FLOAT
+    assert "state_update.capture_count" not in model.input_names
+
+
+def test_amdgpu_compact_state_capture_keeps_recurrent_state_float32():
+    model = _packed_gated_delta_net_model(capacity=3)
+    model.ep = "amdgpu"
+
+    model.configure_gated_delta_net_io()
+    assert model.input_types["past.recurrent"] == base_module.ir.DataType.FLOAT
+    assert model.output_types["present.recurrent"] == base_module.ir.DataType.FLOAT
+    assert "state_update.capture_count" in model.input_names
+    assert "state_update.active" in model.input_names
+
+
+def test_amdgpu_compact_state_capture_rejects_excess_capacity():
+    model = _packed_gated_delta_net_model(capacity=8)
+    model.ep = "amdgpu"
+    with pytest.raises(ValueError, match="must not exceed 7"):
+        model.configure_gated_delta_net_io()
+
+
+def test_amdgpu_paged_state_window_normalizes_compact_capacity():
+    model = _packed_gated_delta_net_model(capacity=0)
+    model.ep = "amdgpu"
+    model.context_length_attrs["state_window"] = 8
+
+    model.configure_gated_delta_net_io()
+
+    assert model.context_length_attrs["state_update_capacity"] == 7
+    assert "state_update.capture_count" in model.input_names
+    assert model.output_shapes["state_update.conv_value"] == ["batch_size", 7, 48]
 
 
 def test_qwen38_packed_bfloat16_io_keeps_recurrent_state_float32():

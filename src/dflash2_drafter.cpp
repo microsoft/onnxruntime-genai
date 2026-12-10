@@ -579,11 +579,27 @@ size_t Dflash2Drafter::PoolBlocks(const Config& config, size_t paged_block_size,
   }
   // The window bounds what a query block can ever read, so a request only needs a ring long enough
   // to hold that window plus the block itself, whatever its context length.
-  const size_t positions = CheckedAdd(
+  size_t positions = CheckedAdd(
       static_cast<size_t>(dflash2.sliding_window),
       CheckedMultiply(size_t{2}, static_cast<size_t>(dflash2.block_size),
                       "DFlash 2 cache ring positions"),
       "DFlash 2 cache ring positions");
+  const auto uses_amdgpu = [](const Config::SessionOptions& options) {
+    return std::any_of(options.provider_options.begin(), options.provider_options.end(),
+                       [](const auto& provider) { return provider.name == "AMDGPU"; }) ||
+           std::find(options.providers.begin(), options.providers.end(), "AMDGPU") !=
+               options.providers.end();
+  };
+  if (uses_amdgpu(config.model.decoder.session_options) ||
+      (dflash2.session_options && uses_amdgpu(*dflash2.session_options))) {
+    // HIP computes the discarded context queries too. Preserve their live history
+    // while appending the largest ingest (window + block), not just the final block.
+    positions = CheckedAdd(
+        positions,
+        CheckedAdd(static_cast<size_t>(dflash2.sliding_window),
+                   static_cast<size_t>(dflash2.block_size), "AMDGPU drafter ingest"),
+        "AMDGPU drafter ring positions");
+  }
   const size_t rounded_blocks = positions / paged_block_size +
                                 static_cast<size_t>(positions % paged_block_size != 0);
   const size_t ring = CheckedAdd(rounded_blocks, size_t{1}, "DFlash 2 cache ring blocks");
@@ -662,10 +678,7 @@ Dflash2Drafter::Dflash2Drafter(std::shared_ptr<Dflash2Model> model, size_t paged
     // the ring may alias them.
     context_window_ = static_cast<size_t>(config_.sliding_window) +
                       static_cast<size_t>(config_.block_size);
-    ring_blocks_ =
-        (context_window_ + static_cast<size_t>(config_.block_size) + paged_block_size_ - 1) /
-            paged_block_size_ +
-        1;
+    ring_blocks_ = PoolBlocks(*model_->config_, paged_block_size_, 1);
   }
   if (fixed_single_request_ && context_window_ == 0) {
     throw std::runtime_error("Fixed DFlash2 requests require a windowed drafter.");

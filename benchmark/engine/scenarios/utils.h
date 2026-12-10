@@ -38,6 +38,7 @@ struct ScenarioConfig {
   int generation_tokens{kDefaultGenerationTokens};
   int warmup_runs{kDefaultWarmupRuns};
   int measured_runs{kDefaultMeasuredRuns};
+  bool force_fixed_generation_length{false};
 };
 
 struct BenchmarkContext {
