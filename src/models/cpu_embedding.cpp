@@ -2,7 +2,7 @@
 // Licensed under the MIT License.
 #include "generator/generators.h"
 #include "cpu_embedding.h"
-#include "ep/cuda/kernels.h"
+#include "ep/cuda/cuda_kernel_constants.h"
 #include "env_utils.h"
 
 #include <algorithm>
