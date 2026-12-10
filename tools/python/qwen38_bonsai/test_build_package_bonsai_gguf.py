@@ -12,7 +12,7 @@ import onnx
 from onnx import TensorProto
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from build_package_gguf import (
+from build_package_bonsai_gguf import (
     ExternalBlobWriter,
     build_model_onnx,
     build_mtp_onnx,
