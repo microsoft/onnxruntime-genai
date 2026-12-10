@@ -577,15 +577,29 @@ def rewrite_pool(base_pkg: Path, out_dir: Path, embed: TensorProto, lm_head: Ten
 
 
 def apply_sampling_defaults(config: dict[str, Any], source: Path) -> None:
-    """Copies the checkpoint's sampling defaults into the genai_config search section."""
+    """Copies the checkpoint's sampling defaults into the genai_config search section.
+
+    Parameters that generation_config.json omits take the Hugging Face GenerationConfig defaults rather than the
+    template's greedy values (top_k=1).
+    """
     gen = json.loads((source / "generation_config.json").read_text())
     if not gen.get("do_sample", False):
         raise ValueError(f"{source / 'generation_config.json'} does not enable sampling")
     search = config.setdefault("search", {})
     search["do_sample"] = True
-    for key in ("temperature", "top_k", "top_p"):
-        if key in gen:
-            search[key] = gen[key]
+    for key, default in (("temperature", 1.0), ("top_k", 50), ("top_p", 1.0)):
+        search[key] = gen.get(key, default)
+
+
+def validate_template_assets(model: onnx.ModelProto, base_pkg: Path) -> None:
+    """Rejects templates this exporter cannot rewrite, before the output directory is replaced."""
+    if any(node.op_type == "GatedDeltaNetMixer" for node in model.graph.node):
+        raise ValueError("Templates with fused GatedDeltaNetMixer layers (--gdn-mixer) are unsupported; "
+                         "use a template built without --gdn-mixer")
+    missing = [name for name in LINKED_ASSETS if not (base_pkg / name).is_file()]
+    if missing:
+        raise FileNotFoundError(f"Missing {', '.join(missing)} in --base-pkg {base_pkg}; templates built with "
+                                "--consolidate-data-files are unsupported")
 
 
 def validate_template_projections(model: onnx.ModelProto) -> None:
@@ -619,6 +633,7 @@ def build(source: Path, base_pkg: Path, out_dir: Path, *, skip_experts: bool = F
         apply_sampling_defaults(config, source)
     target = onnx.load(str(base_pkg / "model.onnx"), load_external_data=False)
     validate_template_projections(target)
+    validate_template_assets(target, base_pkg)
 
     if out_dir.exists():
         shutil.rmtree(out_dir)

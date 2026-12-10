@@ -77,6 +77,10 @@ class Exl3ExporterHelpersTest(unittest.TestCase):
             apply_sampling_defaults(config, Path(tmp))
             self.assertEqual(config["search"], {"do_sample": True, "top_k": 20, "temperature": 0.7, "top_p": 0.95,
                                                 "max_length": 4096})
+            gen.write_text(json.dumps({"do_sample": True, "temperature": 0.6}))
+            config = {"search": {"do_sample": False, "top_k": 1, "top_p": 0.5, "temperature": 1.0}}
+            apply_sampling_defaults(config, Path(tmp))
+            self.assertEqual(config["search"], {"do_sample": True, "top_k": 50, "top_p": 1.0, "temperature": 0.6})
             gen.write_text(json.dumps({"do_sample": False}))
             with self.assertRaises(ValueError):
                 apply_sampling_defaults(config, Path(tmp))
@@ -181,6 +185,34 @@ class Exl3ExporterHelpersTest(unittest.TestCase):
                 cp.config["eos_token_id"] = 2
                 with self.assertRaisesRegex(ValueError, "does not enable sampling"):
                     build_package_exl3.build(source, base, out, sampling=True)
+                self.assertEqual(sentinel.read_text(), "unchanged")
+
+    def test_unsupported_templates_do_not_replace_existing_package(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, base, out = root / "source", root / "base", root / "out"
+            for d in (source, base, out):
+                d.mkdir()
+            sentinel = out / "keep"
+            sentinel.write_text("unchanged")
+            for name in ("dflash2.onnx", "embedding.onnx", "weights_pool.txt", "engram.gguf", "dflash2.onnx.data"):
+                (base / name).write_bytes(b"")
+            (base / "genai_config.json").write_text('{"model":{"eos_token_id":1}}')
+            (base / "ple_table.txt").write_text("engram.gguf")
+            # A --consolidate-data-files template has model.onnx.data instead of attn_consts.data.
+            onnx.save(helper.make_model(helper.make_graph([], "g", [], [])), base / "model.onnx")
+            cp = SimpleNamespace(config={}, shards=[])
+            with unittest.mock.patch.object(build_package_exl3, "Exl3Checkpoint", return_value=cp), \
+                 unittest.mock.patch.object(build_package_exl3, "validate_checkpoint"):
+                with self.assertRaisesRegex(FileNotFoundError, "attn_consts.data.*consolidate-data-files"):
+                    build_package_exl3.build(source, base, out)
+                self.assertEqual(sentinel.read_text(), "unchanged")
+                (base / "attn_consts.data").write_bytes(b"")
+                mixer = helper.make_node("GatedDeltaNetMixer", ["x"], ["y"], name="/model/layers.0/linear_attn/"
+                                         "GatedDeltaNetMixer", domain="com.microsoft")
+                onnx.save(helper.make_model(helper.make_graph([mixer], "g", [], [])), base / "model.onnx")
+                with self.assertRaisesRegex(ValueError, "--gdn-mixer"):
+                    build_package_exl3.build(source, base, out)
                 self.assertEqual(sentinel.read_text(), "unchanged")
 
 
