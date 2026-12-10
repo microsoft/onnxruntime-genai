@@ -2,6 +2,9 @@
 // Licensed under the MIT License.
 
 #pragma once
+
+#include "cuda_kernel_constants.h"
+
 namespace Generators {
 
 namespace cuda {
@@ -104,9 +107,6 @@ int ReplayGatedDeltaNetBlocks(int heads, int value_width);
 // cudaMemsetAsync) and a kernel on the same stream costs tens of microseconds of device idle time,
 // which dominates the few bytes these moves carry. Keeping them on the compute engine avoids it.
 //
-// Largest host payload LaunchStoreBytes accepts. Kernel parameters are limited to 4 KiB below
-// Volta, and the payload shares that space with the other arguments.
-constexpr size_t kMaxStoreBytes = 4032;
 // Writes `count` bytes read from host memory `source` at launch time to device memory
 // `destination`. `source` may be reused as soon as the call returns.
 void LaunchStoreBytes(void* destination, const void* source, size_t count, cudaStream_t stream);
