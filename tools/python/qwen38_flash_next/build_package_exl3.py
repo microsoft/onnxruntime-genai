@@ -36,21 +36,23 @@ from typing import Any
 
 import numpy as np
 import onnx
-from onnx import TensorProto, helper, numpy_helper
+from onnx import TensorProto, helper
 
 _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
+if str(_THIS_DIR.parent) not in sys.path:
+    sys.path.insert(0, str(_THIS_DIR.parent))
 
-from build_package import align_up, link_file, make_ext_init  # noqa: E402
-from build_package_gguf import (  # noqa: E402
+from build_package import align_up, link_file, make_ext_init
+from package_io import compute_gguf_model_weight_stats, default_gguf_runtime_profiles
+from package_paths import reject_output_overlap
+from qwen38_flash_next.build_package_gguf import (
     SmallWeightBlobWriter,
     _format_pool_entry,
     _read_base_tensor,
     f32_to_bf16_u16,
 )
-from package_io import compute_gguf_model_weight_stats, default_gguf_runtime_profiles  # noqa: E402
-from package_paths import reject_output_overlap  # noqa: E402
 
 MUL1 = 0x83DCD12D
 DTYPES = {

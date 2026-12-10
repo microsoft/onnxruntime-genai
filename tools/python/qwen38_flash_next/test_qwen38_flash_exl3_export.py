@@ -1,20 +1,22 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
 import json
+import sys
 import tempfile
-import unittest
+import unittest.mock
 from pathlib import Path
 from types import SimpleNamespace
-from unittest import mock
 
 import numpy as np
 import onnx
 from onnx import TensorProto, helper
-import build_package_exl3
-from build_package_exl3 import (
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from qwen38_flash_next import build_package_exl3
+from qwen38_flash_next.build_package_exl3 import (
+    MUL1,
     Exl3Checkpoint,
     GraphRewriter,
-    MUL1,
     SmallWeights,
     apply_sampling_defaults,
     decode_exl3_trellis,
@@ -116,7 +118,7 @@ class Exl3ExporterHelpersTest(unittest.TestCase):
         svh = rng.normal(size=256).astype(np.float32)
         cp = SimpleNamespace(exl3=lambda _: (3.0, 128, 256), raw=lambda _: b"",
                              read=lambda name: suh if name.endswith(".suh") else svh)
-        with mock.patch.object(build_package_exl3, "decode_exl3_trellis", return_value=w):
+        with unittest.mock.patch.object(build_package_exl3, "decode_exl3_trellis", return_value=w):
             got = Exl3Checkpoint.dequant(cp, "linear")
         h128 = fwht_blocks(np.eye(128, dtype=np.float32))
         h256 = fwht_blocks(np.eye(256, dtype=np.float32))
@@ -170,8 +172,8 @@ class Exl3ExporterHelpersTest(unittest.TestCase):
             onnx.save(helper.make_model(helper.make_graph([], "g", [], [])), base / "model.onnx")
             (source / "generation_config.json").write_text('{"do_sample":false}')
             cp = SimpleNamespace(config={}, shards=[])
-            with mock.patch.object(build_package_exl3, "Exl3Checkpoint", return_value=cp), \
-                 mock.patch.object(build_package_exl3, "validate_checkpoint"):
+            with unittest.mock.patch.object(build_package_exl3, "Exl3Checkpoint", return_value=cp), \
+                 unittest.mock.patch.object(build_package_exl3, "validate_checkpoint"):
                 with self.assertRaisesRegex(ValueError, "does not enable sampling"):
                     build_package_exl3.build(source, base, out, sampling=True)
                 self.assertEqual(sentinel.read_text(), "unchanged")
