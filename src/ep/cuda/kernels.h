@@ -97,7 +97,7 @@ void LaunchCopyStateSlots(const void* descs, int count, int src_slot, int dst_sl
 // kMaxFastReplayTransitions and kMaxFastReplayKeyWidth; 16-byte aligned states and a key width
 // divisible by 4), launched with `fast_blocks_per_descriptor` blocks each (the largest
 // ReplayGatedDeltaNetBlocks over them). The rest take the generic kernel.
-constexpr int kMaxFastReplayTransitions = 8;
+constexpr int kMaxFastReplayTransitions = 16;
 constexpr int kMaxFastReplayKeyWidth = 256;
 void LaunchReplayStateUpdates(const StateUpdateReplayDescGpu* descs, int fast_count, int generic_count,
                               int fast_blocks_per_descriptor, cudaStream_t stream);

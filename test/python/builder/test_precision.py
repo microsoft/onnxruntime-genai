@@ -706,9 +706,9 @@ def test_state_window_is_normalized(monkeypatch):
 @pytest.mark.parametrize(
     ("options", "message"),
     [
-        ({"use_paged_attention": "true", "state_update_capacity": "-1"}, "0 through 8"),
-        ({"use_paged_attention": "true", "state_update_capacity": "9"}, "0 through 8"),
-        ({"use_paged_attention": "true", "state_update_capacity": "abc"}, "0 through 8"),
+        ({"use_paged_attention": "true", "state_update_capacity": "-1"}, "0 through 16"),
+        ({"use_paged_attention": "true", "state_update_capacity": "17"}, "0 through 16"),
+        ({"use_paged_attention": "true", "state_update_capacity": "abc"}, "0 through 16"),
         ({"state_update_capacity": "3"}, "requires use_paged_attention=true"),
     ],
 )
@@ -1283,9 +1283,7 @@ def test_webgpu_paged_attention_effective_block_budget(
     generated = {
         "engine": {
             "dynamic_batching": {
-                key: options[key]
-                for key in ("num_blocks", "gpu_utilization_factor")
-                if key in options
+                key: options[key] for key in ("num_blocks", "gpu_utilization_factor") if key in options
             }
         }
     }
@@ -1301,9 +1299,7 @@ def test_webgpu_paged_attention_effective_block_budget(
         ({"num_blocks": None}, "num_blocks.*must not contain null"),
     ],
 )
-def test_webgpu_paged_attention_rejects_runtime_removal_of_block_budget(
-    monkeypatch, runtime_allocation, error
-):
+def test_webgpu_paged_attention_rejects_runtime_removal_of_block_budget(monkeypatch, runtime_allocation, error):
     with pytest.raises(ValueError, match=error):
         effective = builder_module.normalize_builder_config(
             "fp16",
@@ -1311,9 +1307,7 @@ def test_webgpu_paged_attention_rejects_runtime_removal_of_block_budget(
             {"use_paged_attention": "true", "num_blocks": "16"},
             runtime_config={"engine": {"dynamic_batching": runtime_allocation}},
         )
-        _run_check_extra_options(
-            monkeypatch, effective.extra_options, precision="fp16", execution_provider="webgpu"
-        )
+        _run_check_extra_options(monkeypatch, effective.extra_options, precision="fp16", execution_provider="webgpu")
 
 
 def test_paged_attention_normalizes_engine_options(monkeypatch):

@@ -71,23 +71,23 @@ struct EngineRunTestAccess {
   static void PublishDraftResults(
       Engine& engine, std::span<Request* const> requests,
       const std::vector<std::vector<TargetTokenSelection>>& distributions) {
-    engine.dflash2_feeds_.clear();
-    engine.dflash2_drafts_.assign(requests.size(), {});
-    engine.dflash2_draft_distributions_ = distributions;
-    engine.dflash2_draft_widths_.assign(requests.size(), 1);
+    engine.drafter_feeds_.clear();
+    engine.drafter_drafts_.assign(requests.size(), {});
+    engine.drafter_draft_distributions_ = distributions;
+    engine.drafter_draft_widths_.assign(requests.size(), 1);
     for (Request* request : requests)
-      engine.dflash2_feeds_.push_back({.request = request});
-    engine.PublishDflash2DraftResults();
+      engine.drafter_feeds_.push_back({.request = request});
+    engine.PublishBlockDrafterDraftResults();
   }
 
   static void PublishLattice(Engine& engine, Request& request, Dflash2Lattice lattice,
                              size_t width) {
-    engine.dflash2_feeds_.assign(1, {.request = &request});
-    engine.dflash2_drafts_.assign(1, {});
-    engine.dflash2_draft_distributions_.assign(1, {});
-    engine.dflash2_lattices_.assign(1, std::move(lattice));
-    engine.dflash2_draft_widths_.assign(1, width);
-    engine.PublishDflash2DraftResults();
+    engine.drafter_feeds_.assign(1, {.request = &request});
+    engine.drafter_drafts_.assign(1, {});
+    engine.drafter_draft_distributions_.assign(1, {});
+    engine.drafter_lattices_.assign(1, std::move(lattice));
+    engine.drafter_draft_widths_.assign(1, width);
+    engine.PublishBlockDrafterDraftResults();
   }
 
   static std::vector<int32_t> StagedDrafts(const Request& request) {
@@ -104,22 +104,22 @@ struct EngineRunTestAccess {
 
   static void SetCheckpointFeeds(
       Engine& engine, std::span<const std::shared_ptr<const Dflash2PrefixCheckpoint>> checkpoints) {
-    engine.dflash2_feeds_.clear();
+    engine.drafter_feeds_.clear();
     for (const auto& checkpoint : checkpoints) {
-      engine.dflash2_feeds_.push_back({.prefix_checkpoint = checkpoint, .first_position = 8});
+      engine.drafter_feeds_.push_back({.prefix_checkpoint = checkpoint, .first_position = 8});
     }
   }
 
   static void ReleaseConsumedCheckpoints(Engine& engine) {
-    engine.ReleaseConsumedDflash2Checkpoints();
+    engine.ReleaseConsumedBlockDrafterCheckpoints();
   }
 
   static bool HasCheckpointLease(const Engine& engine, size_t index) {
-    return engine.dflash2_feeds_.at(index).prefix_checkpoint != nullptr;
+    return engine.drafter_feeds_.at(index).prefix_checkpoint != nullptr;
   }
 
   static size_t FeedFirstPosition(const Engine& engine, size_t index) {
-    return engine.dflash2_feeds_.at(index).first_position;
+    return engine.drafter_feeds_.at(index).first_position;
   }
 };
 
@@ -2694,21 +2694,29 @@ TEST_F(EngineRunTest, FatalFailureFinishesLastPendingSpeculativeToken) {
   const int32_t eos = EosToken(*model_);
   const int32_t filler = eos == 5 ? 6 : 5;
   auto engine = MakeDoublesEngine(model_, /*capacity=*/2, filler);
+  engine.cache->SetMaxQueryTokensPerRequest(kMaxGeneratedTokensPerStep);
   engine.cache->SetMaxDraftTokensPerStep(kMaxDraftTokensPerStep);
   auto abandoned = CreateEngineRequest(engine.engine);
   auto survivor = CreateEngineRequest(engine.engine);
   ExternalRequestReference abandoned_external{*abandoned};
   abandoned->BeginTurn(Prompt(10), std::optional<size_t>{1});
-  survivor->BeginTurn(Prompt(20), std::optional<size_t>{16});
+  survivor->BeginTurn(Prompt(20), std::optional<size_t>{kMaxGeneratedTokensPerStep * 2});
 
   std::array<EngineEvent, 2> prefill_events;
   ASSERT_EQ(engine.engine->Run(prefill_events), prefill_events.size());
   ASSERT_EQ(abandoned->status_, RequestStatus::TurnComplete);
   ASSERT_EQ(survivor->status_, RequestStatus::Active);
-  survivor->SetDraftTokens(
-      std::vector<int32_t>{11, 12, 13, 14, 15, 16, 17});
-  engine.executor->SetVerifyRowTokens(
-      std::vector<int32_t>{11, 12, 13, 14, 15, 16, 17, 25});
+  std::vector<int32_t> draft_tokens(kMaxDraftTokensPerStep);
+  int32_t next_tok = 11;
+  for (size_t i = 0; i < kMaxDraftTokensPerStep; ++i) {
+    if (next_tok == eos) ++next_tok;
+    draft_tokens[i] = next_tok++;
+  }
+  if (next_tok == eos) ++next_tok;
+  std::vector<int32_t> verify_tokens = draft_tokens;
+  verify_tokens.push_back(next_tok);
+  survivor->SetDraftTokens(draft_tokens);
+  engine.executor->SetVerifyRowTokens(verify_tokens);
 
   const auto first_speculative_token = RunOne(*engine.engine);
   ASSERT_EQ(first_speculative_token.request, survivor);
@@ -2723,8 +2731,8 @@ TEST_F(EngineRunTest, FatalFailureFinishesLastPendingSpeculativeToken) {
 
   std::array<EngineEvent, kMaxGeneratedTokensPerStep + 1> events;
   ASSERT_EQ(engine.engine->Run(events), events.size());
-  constexpr std::array<int32_t, kMaxGeneratedTokensPerStep - 1>
-      expected_tokens{12, 13, 14, 15, 16, 17, 25};
+  std::vector<int32_t> expected_tokens(verify_tokens.begin() + 1, verify_tokens.end());
+  ASSERT_EQ(expected_tokens.size(), kMaxGeneratedTokensPerStep - 1);
   for (size_t i = 0; i < expected_tokens.size(); ++i) {
     EXPECT_EQ(events[i].request, survivor);
     EXPECT_EQ(events[i].token, expected_tokens[i]);

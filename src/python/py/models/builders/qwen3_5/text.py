@@ -27,8 +27,8 @@ class Qwen35TextModel(Model):
                 )
         if state_window == 1:
             raise ValueError("GatedDeltaNet state_window must be 0 or at least 2")
-        if state_window > 9:
-            raise ValueError("GatedDeltaNet state_window must not exceed 9 (state_update_capacity <= 8)")
+        if state_window > 17:
+            raise ValueError("GatedDeltaNet state_window must not exceed 17 (state_update_capacity <= 16)")
         if state_window and self.context_length_attrs["state_update_capacity"] not in (0, state_window - 1):
             raise ValueError("state_update_capacity must equal state_window - 1 when both are specified")
         if ep not in {"cuda", "webgpu"} and self.context_length_attrs["state_update_capacity"]:

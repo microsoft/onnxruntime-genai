@@ -4,6 +4,9 @@
 # license information.
 # --------------------------------------------------------------------------
 
+from __future__ import annotations
+
+import importlib
 import os
 
 import numpy as np
@@ -15,10 +18,67 @@ from tqdm import tqdm
 
 from .base import Model
 
+BLOCK_DRAFTER_PATH_OPTIONS = ("dflash2_path", "dspark_path", "dspine_path")
+BLOCK_DRAFTER_EXTRA_OPTIONS = (
+    *BLOCK_DRAFTER_PATH_OPTIONS,
+    "dflash2_num_draft_tokens",
+    "dflash2_precision",
+    "dspark_num_draft_tokens",
+    "dspark_top_k",
+    "dspine_num_draft_tokens",
+    "dspine_precision",
+    "dspine_top_k",
+    "dspine_codebook_precision",
+    "dspine_codebook_block_size",
+    "dspine_quantize_fc",
+)
+
+_BLOCK_DRAFTER_REGISTRY = {
+    "dflash2": "DFlash2Builder",
+    "dspark": "DSparkBuilder",
+    "dspine": "DSpineBuilder",
+}
+_BLOCK_DRAFTER_SPEC_CACHE: dict[str, type[BlockDrafterBuilder]] = {}
+
+
+def resolve_block_drafter_builder_class(kind_or_option: str) -> type[BlockDrafterBuilder]:
+    """Return the ``BlockDrafterBuilder`` constructor registered on its builder module."""
+    kind = kind_or_option.removesuffix("_path")
+    if kind not in _BLOCK_DRAFTER_REGISTRY:
+        raise ValueError(f"Unsupported block drafter '{kind_or_option}'.")
+    class_name = _BLOCK_DRAFTER_REGISTRY[kind]
+    module = importlib.import_module(f".{kind}", __package__)
+    cls = getattr(module, class_name)
+    if isinstance(cls, type) and issubclass(cls, BlockDrafterBuilder) and kind not in _BLOCK_DRAFTER_SPEC_CACHE:
+        _BLOCK_DRAFTER_SPEC_CACHE[kind] = cls
+    return cls
+
+
+def resolve_block_drafter_spec_class(kind_or_option: str) -> type[BlockDrafterBuilder]:
+    """Return the canonical ``BlockDrafterBuilder`` subclass even if a test monkeypatched the constructor."""
+    kind = kind_or_option.removesuffix("_path")
+    cls = resolve_block_drafter_builder_class(kind)
+    if isinstance(cls, type) and issubclass(cls, BlockDrafterBuilder):
+        return cls
+    if kind in _BLOCK_DRAFTER_SPEC_CACHE:
+        return _BLOCK_DRAFTER_SPEC_CACHE[kind]
+    raise TypeError(f"No BlockDrafterBuilder specification available for '{kind_or_option}'.")
+
 
 # Block drafters share Model's graph lifecycle while retaining their packed block I/O.
 class BlockDrafterBuilder(Model):
     """Shared graph, initializer, I/O, and file plumbing for block drafters."""
+
+    config_section_name: str = ""
+    display_name: str = "block drafter"
+    path_option_name: str = ""
+    default_filename: str = ""
+    requires_local_target_snapshot: bool = True
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        if cls.config_section_name:
+            _BLOCK_DRAFTER_SPEC_CACHE[cls.config_section_name] = cls
 
     # Weight-only quantization of the drafter body. ``quant_bits = None`` keeps every
     # projection dense; subclasses set these from the target's quantization settings so the
@@ -428,6 +488,21 @@ class BlockDrafterBuilder(Model):
         """Return the adoption records still waiting on the target's saved bytes."""
         return [adoption for adoption in (self.embed_adoption, self.lm_head_adoption) if adoption is not None]
 
+    @classmethod
+    def parse_export_options(cls, composite, io_dtype, extra_options) -> dict:
+        """Validate ``extra_options`` and the draft checkpoint config for this drafter kind."""
+        raise NotImplementedError
+
+    @classmethod
+    def build_constructor_kwargs(cls, composite, attrs: dict) -> dict:
+        """Return keyword arguments passed to ``cls(...)`` during ``make_drafter_model``."""
+        raise NotImplementedError
+
+    @classmethod
+    def disables_prefix_caching_by_default(cls, section: dict) -> bool:
+        """Return whether ``engine.dynamic_batching.prefix_caching`` defaults to ``False``."""
+        return section.get("sliding_window", 0) <= 0
+
     def embedding_initializers(self):
         """Find the lookup's tensors, including a tied LM-head table."""
         names = set()
@@ -442,7 +517,8 @@ class BlockDrafterBuilder(Model):
                 for input_value in value.producer().inputs:
                     visit(input_value)
 
-        for prefix in ("dflash2", "dspark"):
+        prefixes = (self.const_prefix,) if getattr(self, "const_prefix", None) else ("dflash2", "dspark", "dspine")
+        for prefix in prefixes:
             output = self.values.get(f"/{prefix}/embed_tokens/Gather/output_0")
             if output is not None:
                 visit(output)
@@ -673,16 +749,21 @@ class BlockDrafterBuilder(Model):
         scales_name = "lm_head.MatMul.weight_scales"
         self.make_initializer(qweight, qweight_name)
         self.make_initializer(scales, scales_name, to=self.external_dtype)
+        attributes = {
+            "bits": bits,
+            "block_size": block_size,
+            "K": self.hidden_size,
+            "N": self.vocab_size,
+        }
+        if prepack:
+            attributes["weight_prepacked"] = prepack
         self.make_node(
             "MatMulNBits",
             [root, qweight_name, scales_name],
             [output],
             name=name,
             domain="com.microsoft",
-            bits=bits,
-            block_size=block_size,
-            K=self.hidden_size,
-            N=self.vocab_size,
+            **attributes,
         )
 
     def resolve_sliding_window(self, config):

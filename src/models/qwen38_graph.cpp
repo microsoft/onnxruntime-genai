@@ -945,8 +945,8 @@ void Qwen38GraphEngine::Initialize(bool is_session_recreation) {
   if (q.prefill.enabled) BuildFastPrefill();
   bool dflash_pads_decode_steps = false;
   if (!model_.config_->model.dflash2.filename.empty()) {
-    if (model_.config_->model.dflash2.is_dspark)
-      throw std::runtime_error("qwen38_flash_graph does not support model.dspark");
+    if (!model_.config_->model.dflash2.IsDflash2())
+      throw std::runtime_error("qwen38_flash_graph does not support model.dspark or model.dspine");
     if (!fold_ || !fast_ || !fast_->unified)
       throw std::runtime_error("DFlash experiment requires unified folded prefill");
     if (!model_.session_info_.HasOutput("aux_hidden_states"))
@@ -3573,8 +3573,8 @@ std::unique_ptr<Config> PreflightQwen38GraphModelConfig(std::unique_ptr<Config> 
     throw std::runtime_error(
         "model.qwen38_graph.prefill with a separate dense graph requires prefill.{head_kv.filename,constants}");
   ValidateQwen38PrefillChunk(q);
-  if (!config->model.dflash2.filename.empty() && config->model.dflash2.is_dspark)
-    throw std::runtime_error("qwen38_flash_graph does not support model.dspark");
+  if (!config->model.dflash2.filename.empty() && !config->model.dflash2.IsDflash2())
+    throw std::runtime_error("qwen38_flash_graph does not support model.dspark or model.dspine");
   if (q.kv_capacity <= Qwen38DecodeDevice::kReservedTail)
     throw std::runtime_error("model.qwen38_graph.kv_capacity must exceed " +
                              std::to_string(Qwen38DecodeDevice::kReservedTail));

@@ -9,6 +9,7 @@ import onnx_ir as ir
 from builder_config import serialize_genai_config
 from huggingface_hub import snapshot_download
 
+from ..block_drafter import BLOCK_DRAFTER_PATH_OPTIONS
 from ..mtp import MTPModel
 from .embedding import Qwen4ExpEmbeddingModel
 from .engram import Qwen4ExpEngramModel
@@ -38,7 +39,7 @@ class Qwen4ExpModel(MTPModel):
                 raise ValueError("The Qwen4-Exp vision output width must match the decoder embedding width.")
             if self.mtp_attrs["build"]:
                 raise ValueError("Packed Qwen4-Exp vision does not support MTP; set exclude_mtp=true.")
-            if any(self.extra_options.get(option) for option in ("dflash2_path", "dspark_path")):
+            if any(self.extra_options.get(option) for option in BLOCK_DRAFTER_PATH_OPTIONS):
                 raise ValueError("Packed Qwen4-Exp vision does not support block drafters.")
         self.mtp = None
         if self.mtp_attrs["build"]:

@@ -229,7 +229,8 @@ TEST(EngineBackendFactoryTest, DeviceMemoryBudgetRejectsMtpDsparkAndLateConfigur
   for (const bool dspark : {false, true}) {
     model->config_->model.mtp.filename = dspark ? "" : "not-loaded.onnx";
     model->config_->model.dflash2.filename = dspark ? "not-loaded.onnx" : "";
-    model->config_->model.dflash2.is_dspark = dspark;
+    model->config_->model.dflash2.kind = dspark ? Config::Model::BlockDrafterKind::DSpark
+                                                : Config::Model::BlockDrafterKind::Dflash2;
     try {
       (void)CreateEngineBackend(model);
       FAIL() << "Unsupported auxiliaries must be rejected before loading";
@@ -264,7 +265,7 @@ TEST(EngineBackendFactoryTest, DeviceMemoryBudgetSupportsWindowedDflash) {
   auto model = CreateModel(GetOrtEnv(), std::move(config));
   SetDeviceMemoryBudgetAfterStartup(model, 64 * 1024 * 1024);
   auto bundle = CreateEngineBackend(model);
-  ASSERT_NE(bundle.dependencies.dflash2_drafter, nullptr);
+  ASSERT_NE(bundle.dependencies.drafter, nullptr);
   EXPECT_FALSE(model->config_->engine.dynamic_batching->num_blocks);
   EXPECT_GT(bundle.dependencies.cache_manager->TargetBlockCount(), 0u);
   EXPECT_EQ(bundle.dependencies.cache_manager->DraftCheckpointCapacity(), 1u);

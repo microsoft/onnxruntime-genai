@@ -19,6 +19,7 @@ from transformers import PretrainedConfig
 
 from .bailing import BailingMoeV3Model
 from .base import Model
+from .block_drafter import BLOCK_DRAFTER_PATH_OPTIONS
 from .expansions.standard import Standard
 from .qwen3_8.vision import Qwen4ExpVisionModel, save_image_processor
 
@@ -41,7 +42,7 @@ class BailingVLModel(Model):
         self.text_only = extra_options.get("text_only", False)
         if bool(extra_options.get("exclude_embeds", False)) == bool(self.text_only):
             raise ValueError("Ling complete vision export requires exclude_embeds=true; text_only requires false")
-        if any(extra_options.get(name) for name in ("dflash2_path", "dspark_path", "mtp_quant_config")):
+        if any(extra_options.get(name) for name in (*BLOCK_DRAFTER_PATH_OPTIONS, "mtp_quant_config")):
             raise ValueError("Ling Flash-VL supports target-only export, without MTP or block drafters")
 
         if getattr(config, "text_config", None) is None or (

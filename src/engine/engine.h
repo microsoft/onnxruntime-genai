@@ -9,7 +9,6 @@
 #include "backend_capabilities.h"
 #include "../decoding/speculative_stats.h"
 #include "../block_drafter.h"
-#include "../dflash2_drafter.h"
 
 #include <algorithm>
 #include <array>
@@ -104,8 +103,8 @@ struct EngineDependencies {
   std::shared_ptr<DecoderOnly_Model> mtp_model;
   std::shared_ptr<CacheManager> mtp_cache_manager;
   std::unique_ptr<ModelExecutor> mtp_model_executor;
-  std::unique_ptr<Dflash2Drafter> dflash2_drafter;
-  bool dflash2_prefix_checkpoints_enabled{};
+  std::unique_ptr<BlockDrafter> drafter;
+  bool drafter_prefix_checkpoints_enabled{};
   // Test-only fault injection for allocation-sensitive durable error construction.
   EngineStepErrorFactory make_step_error{};
   std::shared_ptr<PrefixSnapshotCache> snapshot_cache;
@@ -278,14 +277,14 @@ struct Engine : std::enable_shared_from_this<Engine>,
   void RollbackMtpStep(MtpStep& step);
   void CommitMtpStep(MtpStep& step);
   void PublishMtpDrafts(MtpStep& step);
-  // Runs the DFlash 2 drafter on a committed step and attaches its block to each request. The
-  // feeds are captured before Request::CommitStep clears the accepted-draft counts they depend on.
-  void PrepareDflash2Feeds(const StepPlan& plan, const std::vector<RequestStepResult>& results);
-  void PublishDflash2Drafts(ScheduledRequests& scheduled_requests);
-  void ReleaseConsumedDflash2Checkpoints() noexcept;
-  void PublishDflash2DraftResults();
-  // Accounts for a recoverable DFlash 2 failure and decides whether the drafter stays enabled.
-  void RecordDflash2Failure(std::exception_ptr error, bool contract_error);
+  // Runs the configured block drafter on a committed step and attaches its block to each request.
+  // Feeds are captured before Request::CommitStep clears the accepted-draft counts they depend on.
+  void PrepareBlockDrafterFeeds(const StepPlan& plan, const std::vector<RequestStepResult>& results);
+  void PublishBlockDrafterDrafts(ScheduledRequests& scheduled_requests);
+  void ReleaseConsumedBlockDrafterCheckpoints() noexcept;
+  void PublishBlockDrafterDraftResults();
+  // Accounts for a recoverable block-drafter failure and decides whether the drafter stays enabled.
+  void RecordBlockDrafterFailure(std::exception_ptr error, bool contract_error);
   void RecordSpeculativeCommit(const StepPlan& plan) noexcept;
   void CloseMtpRequest(const std::shared_ptr<Request>& request);
   [[noreturn]] void HandleContinuationRestoreFailure(
@@ -373,17 +372,18 @@ struct Engine : std::enable_shared_from_this<Engine>,
   std::unordered_map<const Request*, std::shared_ptr<Request>> mtp_requests_;
   size_t mtp_consecutive_failures_{};
   bool mtp_disabled_{};
-  // Present only when model.dflash2 names a block drafter. Owns its own session and paged cache.
-  std::unique_ptr<Dflash2Drafter> dflash2_drafter_;
-  bool dflash2_prefix_checkpoints_enabled_{};
-  std::vector<Dflash2Drafter::Feed> dflash2_feeds_;
-  std::vector<std::vector<int32_t>> dflash2_drafts_;
-  std::vector<std::vector<TargetTokenSelection>> dflash2_draft_distributions_;
-  std::vector<Dflash2Lattice> dflash2_lattices_;
-  std::vector<size_t> dflash2_draft_widths_;
-  std::vector<std::pair<Request*, std::mt19937>> dflash2_rng_checkpoints_;
-  size_t dflash2_consecutive_failures_{};
-  bool dflash2_disabled_{};
+  // Present only when a block drafter (DFlash 2, DSpark, or DSpine) is configured. Owns its own
+  // session and paged/ring K/V cache.
+  std::unique_ptr<BlockDrafter> drafter_;
+  bool drafter_prefix_checkpoints_enabled_{};
+  std::vector<BlockDrafter::Feed> drafter_feeds_;
+  std::vector<std::vector<int32_t>> drafter_drafts_;
+  std::vector<std::vector<TargetTokenSelection>> drafter_draft_distributions_;
+  std::vector<BlockDrafterLattice> drafter_lattices_;
+  std::vector<size_t> drafter_draft_widths_;
+  std::vector<std::pair<Request*, std::mt19937>> drafter_rng_checkpoints_;
+  size_t drafter_consecutive_failures_{};
+  bool drafter_disabled_{};
   DeviceSpan<int32_t> mtp_device_drafts_;
   DeviceSpan<int32_t> mtp_device_chain_inputs_;
   EngineStepErrorFactory make_step_error_;

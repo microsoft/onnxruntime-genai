@@ -338,13 +338,13 @@ NemotronBoltModel::NemotronBoltModel(std::unique_ptr<Config> config, OrtEnv& env
     return;
   }
   const auto& d = config_->model.dflash2;
-  Require(d.block_size == 8 && d.num_draft_tokens == 7 && !d.is_dspark &&
+  Require(d.block_size == 8 && d.num_draft_tokens == 7 && d.IsDflash2() &&
               !d.independent_sampling && !d.inputs.anchor_row_index.empty() &&
               d.main_aux_hidden_states == "aux_hidden_states",
           "a greedy LiLiCorr DFlash2 block8 drafter with anchor_row_index is required");
   auto drafter_config = CreateNemotronBoltDrafterConfig(*config_);
   ValidateNemotronBoltGraphCapture(drafter_config->model.decoder.session_options, true);
-  drafter_model_ = std::make_shared<Dflash2Model>(std::move(drafter_config), env);
+  drafter_model_ = std::make_shared<BlockDrafterModel>(std::move(drafter_config), env);
   // The shared validator expects the Engine's packed 2-D auxiliary output. Present an equivalent
   // metadata view without changing the actual fixed-R8 target graph or its buffers.
   struct PackedMetadata : ModelStateMetadata {
@@ -501,9 +501,9 @@ NemotronBoltState::NemotronBoltState(const NemotronBoltModel& model, const Gener
         *model.p_device_->GetMemoryInfo(), aux.GetMutableRawData(), aux.GetByteSpan().size(),
         shape, aux.GetType()));
     aux_view_->p_device_ = model.p_device_;
-    size_t blocks = Dflash2Drafter::PoolBlocks(*model.config_, 256, 1);
+    size_t blocks = BlockDrafter::PoolBlocks(*model.config_, 256, 1);
     if (blocks == 0) blocks = (model.capacity_ + 255) / 256 + 1;
-    drafter_ = std::make_unique<Dflash2Drafter>(model.drafter_model_, 256, blocks, 1, true);
+    drafter_ = CreateBlockDrafter(model.drafter_model_, 256, blocks, 1, true);
     const size_t max_prefill_rows =
         ((std::max(drafter_->ContextWindow(), kBoltVerifyRows) + kBoltVerifyRows - 1) / kBoltVerifyRows + 1) *
         kBoltVerifyRows;
