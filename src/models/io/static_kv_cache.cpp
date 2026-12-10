@@ -102,7 +102,6 @@ int GetWindowedKeyValueCacheSize(const Model& model, const Config::Search& searc
   if (sliding_window.has_value() && context_length > 0 && sliding_window->window_size >= context_length)
     return 0;
 
-
   return model.p_device_kvcache_->GetWindowedKeyValueCacheSize(
       model.config_->model.decoder, search, max_length);
 }
