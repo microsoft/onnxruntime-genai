@@ -428,8 +428,9 @@ struct InterfaceImpl : DeviceInterface {
         descriptor.capacity, descriptor.kept_count};
     const std::array<int64_t, 1> metadata_shape{11};
     auto cpu_memory = OrtMemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeDefault);
-    auto metadata_tensor = OrtValue::CreateTensor(*cpu_memory, metadata.data(), sizeof(metadata),
-                                                 metadata_shape, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64);
+    auto metadata_tensor =
+        OrtValue::CreateTensor(*cpu_memory, metadata.data(), sizeof(metadata),
+                               metadata_shape, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64);
     auto binding = OrtIoBinding::Create(*replay_session_);
     binding->BindInput("source_state", *source_tensor);
     binding->BindInput("capsule", *capsule_tensor);
