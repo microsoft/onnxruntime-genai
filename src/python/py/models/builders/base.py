@@ -206,6 +206,9 @@ class Model:
         # Initialize EP-specific expansions
         self.make_ep_expansions_init()
 
+        # Initialize quantization-library-specific expansions
+        self.make_quant_expansions_init(config)
+
         # Map all input names, types, and shapes
         self.input_names = {
             "input_ids": "input_ids",                                                                                                # For standard models
@@ -570,6 +573,23 @@ class Model:
         else:
             return
 
+    def make_quant_expansions_init(self, config):
+        """
+        Extend the current class with quantization-library-specific subgraph expansions.
+
+        Unlike EP expansions, these are keyed on `quant_type` so library-specific graph
+        emission (e.g. Quark's factored input rotation) lives in the `expansions` subfolder
+        instead of the shared base/model classes. Expansions override model-class methods of
+        the same name.
+        """
+        if self.quant_type == "quark":
+            from .expansions import Quark
+            from .expansions.quark import has_online_rotation
+
+            self.quark_online_rotation = has_online_rotation(config.quantization_config)
+            self.make_matmul_op = Quark.make_matmul_op.__get__(self, self.__class__)
+            self.is_packed_matmul_supported = Quark.is_packed_matmul_supported.__get__(self, self.__class__)
+
     def make_cache_names(self, valid_layer_types, input_format_name):
         """Return cache names for layers whose type is in the valid layer types."""
         name_prefix, cache_type = input_format_name.rsplit(".", 1)
@@ -826,6 +846,7 @@ class Model:
             not self.matmul_attrs["use_lora"]
             and not self.attention_attrs["q_norm"]
             and not self.attention_attrs["k_norm"]
+            and self.is_packed_matmul_supported()
         )
 
         # Some architectures require a separate RoPE op before PagedAttention.
@@ -1054,9 +1075,13 @@ class Model:
     def make_quant_config_init(self):
         self.quant_config = copy.deepcopy(self.extra_options.get("_quant_config", None))
         if self.quant_config is None:
+            # Prefer the true precision string threaded through extra_options (set by
+            # builder.create_model): it names the requested scheme (e.g. int2) directly, which
+            # is more specific than deriving it back from onnx_dtype.
+            quant_precision = self.extra_options.get("precision") or self.onnx_dtype
             self.quant_config = QuantConfig.from_extra_options(
                 extra_options=self.extra_options,
-                precision=self.onnx_dtype,
+                precision=quant_precision,
                 execution_provider=self.ep,
             )
         elif not isinstance(self.quant_config, QuantConfig):
@@ -1118,7 +1143,10 @@ class Model:
         fc2_descriptor = resolve_dtype(getattr(self.quant_config.moe, "fc2_type", None) or self.quant_config.moe.type)
         mixed_width = fc1_descriptor.bits != moe_descriptor.bits or fc2_descriptor.bits != moe_descriptor.bits
         uses_int2 = 2 in (moe_descriptor.bits, fc1_descriptor.bits, fc2_descriptor.bits)
-        if mixed_width or uses_int2:
+        # The Quark pre-quantized 2-bit path emits its own CPU/CUDA QMoE layout (block_size from the
+        # checkpoint's group_size, interleaved gate|up on CPU), so it is exempt from the CUDA-only
+        # native-int2 guard below.
+        if (mixed_width or uses_int2) and getattr(self, "quant_type", None) != "quark":
             if self.ep != "cuda":
                 raise ValueError("INT2 and mixed-width QMoE are currently supported only on the CUDA EP.")
             block_size = self.quant_config.moe.block_size
@@ -3075,7 +3103,14 @@ class Model:
     def make_matmul_op(self, matmul, basename, root_input, **kwargs):
         if self.onnx_dtype in {ir.DataType.FLOAT16, ir.DataType.BFLOAT16, ir.DataType.FLOAT}:
             return self.make_matmul_float(matmul, basename, root_input, **kwargs)
-        elif self.onnx_dtype in {ir.DataType.INT4, ir.DataType.UINT4, ir.DataType.INT8, ir.DataType.UINT8}:
+        elif self.onnx_dtype in {
+            ir.DataType.INT2,
+            ir.DataType.UINT2,
+            ir.DataType.INT4,
+            ir.DataType.UINT4,
+            ir.DataType.INT8,
+            ir.DataType.UINT8,
+        }:
             if self.quant_attrs["use_qdq"]:
                 return self.make_matmul_nbits_qdq(matmul, basename, root_input, **kwargs)
             else:
@@ -3394,7 +3429,14 @@ class Model:
     def make_packed_matmul(self, q_matmul, k_matmul, v_matmul, basename, root_input, **kwargs):
         if self.onnx_dtype in {ir.DataType.FLOAT, ir.DataType.FLOAT16, ir.DataType.BFLOAT16}:
             return self.make_packed_matmul_float(q_matmul, k_matmul, v_matmul, basename, root_input, **kwargs)
-        elif self.onnx_dtype in {ir.DataType.INT4, ir.DataType.UINT4, ir.DataType.INT8, ir.DataType.UINT8}:
+        elif self.onnx_dtype in {
+            ir.DataType.INT2,
+            ir.DataType.UINT2,
+            ir.DataType.INT4,
+            ir.DataType.UINT4,
+            ir.DataType.INT8,
+            ir.DataType.UINT8,
+        }:
             return self.make_packed_matmul_int4(q_matmul, k_matmul, v_matmul, basename, root_input, **kwargs)
         else:
             raise NotImplementedError(f"The {self.onnx_dtype} precision is not currently supported.")
@@ -3402,7 +3444,14 @@ class Model:
     def make_packed_matmul_class(self, *matmuls):
         if self.onnx_dtype in {ir.DataType.FLOAT, ir.DataType.FLOAT16, ir.DataType.BFLOAT16}:
             return self.make_packed_matmul_float_class(*matmuls)
-        elif self.onnx_dtype in {ir.DataType.INT4, ir.DataType.UINT4, ir.DataType.INT8, ir.DataType.UINT8}:
+        elif self.onnx_dtype in {
+            ir.DataType.INT2,
+            ir.DataType.UINT2,
+            ir.DataType.INT4,
+            ir.DataType.UINT4,
+            ir.DataType.INT8,
+            ir.DataType.UINT8,
+        }:
             return self.make_packed_matmul_int4_class(*matmuls)
         else:
             raise NotImplementedError(f"The {self.onnx_dtype} precision is not currently supported.")
@@ -6942,6 +6991,10 @@ class Model:
                 intermediate_size=self.intermediate_size,
                 num_layers=self.num_layers,
             )
+            # Factored online rotation (Quark rotation algo): shared [in, in] rotation
+            # matrices, emitted once and referenced by every projection of that in_features.
+            self.shared_input_rotations = getattr(model, "shared_input_rotations", {}) or {}
+            self.shared_rotation_initializers = set()
 
         else:
             extra_kwargs = {}
@@ -6977,7 +7030,11 @@ class Model:
                 **extra_kwargs,
             )
 
-        if "adapter_path" in self.extra_options:
+        # The Quark loader attaches its LoRA adapter internally from
+        # <input_path>/lora_adapters/, and its QuantModel is not an nn.Module, so
+        # adapter wrapping is skipped only for Quark. Other quant_types keep the
+        # existing QLoRA path (a quantized HF model wrapped by PeftModel).
+        if "adapter_path" in self.extra_options and self.quant_type != "quark":
             if self.extra_options.get("_model_specific_hf", {}).get("adapter"):
                 model = load_text_backbone_adapter(
                     model,
