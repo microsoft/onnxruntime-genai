@@ -294,14 +294,36 @@ def rewrite_graph(model: onnx.ModelProto, cp: Checkpoint, blob: ExternalBlobWrit
         rates[rate] += 1
         return helper.make_node("MatMulPacked", inputs, [y], name=name, domain="com.microsoft", **attrs)
 
-    head_nodes = [n for n in model.graph.node if "/lm_head/" in n.name]
-    head_mats = [n for n in head_nodes if n.op_type == "MatMulPacked"]
-    if not head_mats or (
+    lm_head_nodes = [n for n in model.graph.node if "/lm_head/" in n.name]
+    head_mats = [n for n in lm_head_nodes if n.op_type == "MatMulPacked"]
+    if not head_mats or any(n.input[0] != head_mats[0].input[0] for n in head_mats):
+        raise ValueError("Expected Qwen3.8-27B single or banded LM-head template")
+    head_x = head_mats[0].input[0]
+    # LM-head nodes that produce head_x (for example /lm_head/selected_hidden_states/Gather) are kept; only the
+    # projection and vocabulary reassembly after them is replaced.
+    producers = {out: n for n in lm_head_nodes for out in n.output}
+    selection: set[int] = set()
+    pending = [head_x]
+    while pending:
+        producer = producers.get(pending.pop())
+        if producer is not None and id(producer) not in selection:
+            selection.add(id(producer))
+            pending.extend(producer.input)
+    head_nodes = [n for n in lm_head_nodes if id(n) not in selection]
+    if any(n.op_type == "MatMulPacked" for n in lm_head_nodes if id(n) in selection) or (
         head_nodes[-1].op_type != "Gather"
         and not (len(head_nodes) == 1 and head_nodes[0].op_type == "MatMulPacked")
     ):
         raise ValueError("Expected Qwen3.8-27B single or banded LM-head template")
-    head_x, head_y = head_mats[0].input[0], head_nodes[-1].output[0]
+    head_y = head_nodes[-1].output[0]
+    head_dtypes = {
+        next((helper.get_attribute_value(a) for a in n.attribute if a.name == "output_dtype"), None)
+        for n in head_mats
+    }
+    if len(head_dtypes) != 1:
+        raise ValueError("LM-head bands disagree on output_dtype")
+    head_attrs = {} if None in head_dtypes else {"output_dtype": head_dtypes.pop()}
+    head_ids = {id(n) for n in head_nodes}
     fused_mlp_gates = set()
     projection_outputs = {node.output[0] for node in model.graph.node if node.op_type == "MatMulPacked"}
     for node in model.graph.node:
@@ -312,10 +334,11 @@ def rewrite_graph(model: onnx.ModelProto, cp: Checkpoint, blob: ExternalBlobWrit
     new_nodes = []
     emitted_head = False
     for node in model.graph.node:
-        if "/lm_head/" in node.name:
+        if id(node) in head_ids:
             if not emitted_head:
                 new_nodes.append(linear("lm_head", head_x, head_y,
-                                        "/dflash2/lm_head/MatMulPacked" if draft else "/lm_head/MatMulPacked", {}))
+                                        "/dflash2/lm_head/MatMulPacked" if draft else "/lm_head/MatMulPacked",
+                                        dict(head_attrs)))
                 emitted_head = True
             continue
         if node.op_type == "GatherPacked" and "embed_tokens" in node.name:
