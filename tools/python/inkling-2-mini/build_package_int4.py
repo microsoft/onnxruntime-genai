@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
-"""Export Inkling-2-Mini + DSpark to ONNX Runtime GenAI with prepacked INT4 MatMulNBits, INT4 QMoE, CPU split embedding, and calibrated INT8 per-channel KV cache.
+"""Export an Inkling-2-Mini target model to ONNX Runtime GenAI with prepacked INT4 MatMulNBits, INT4 QMoE, CPU split embedding, and calibrated INT8 per-channel KV cache.
 
 Follows recipe `Qwen-Qwen3.8-27B_cuda_q4_int8kv_cpu_embed_dflash2_int4.json`:
   - `embedding.onnx`: CPU Gather (`prefault: true`) freeing GPU embedding VRAM.
   - `model.onnx`: prepacked INT4 `MatMulNBits` (`block_size=32, weight_prepacked=1`, fused QKVRG),
     prepacked INT4 `QMoE` (`block_size=32, weights_prepacked=1, swiglu_fusion=1, activation_type="situ", routing_type="sigmoid"`),
     shared prepacked INT4 `lm_head`, and calibrated `INT8` per-channel KV cache (`kv_scales_int8_per_channel.json`).
-  - `dspark.onnx`: prepacked INT4 `MatMulNBits` (`fuse_qkv=true, fuse_mlp_gate_up=true`), shared INT4 `lm_head`,
-    and fused `InklingMarkovHead`.
 """
 
 from __future__ import annotations
@@ -38,15 +36,11 @@ from build_package_gguf import (
     PAGED_BLOCK_SIZE,
     STATE_UPDATE_CAPACITY,
     ExternalBlobWriter,
-    build_dspark_shortlist_vocab_map,
     f32_to_bf16_u16,
     make_ext_init,
-    quantize_f32_to_q8_0_bytes,
-    validate_dspark_shortlist_request,
 )
-from gguf_utils import MmapGgufReader
 from pytorch_ref import _E2M1_LUT, _E4M3_LUT, SafetensorsMmap
-from validate_and_bench import safe_register_cuda_plugin, setup_windows_dlls
+from validate_and_bench import setup_windows_dlls
 
 
 def _shared_init_descriptor(tp: TensorProto) -> dict[str, Any]:
@@ -692,7 +686,7 @@ def build_target_int4_onnx(
             if is_swa:
                 nodes.append(
                     helper.make_node(
-                        "InklingAttnRes",
+                        "AttentionResidual",
                         [f"phys.{ip}.attn_res_q", f"phys.{ip}.attn_norm_2d", *blocks, cur_in],
                         [f"{vp}/in_qkv"],
                         name=f"{vp}/attn_res",
@@ -705,7 +699,7 @@ def build_target_int4_onnx(
                 in_q, in_k, in_v = f"{vp}/in_q", f"{vp}/in_k", f"{vp}/in_v"
                 nodes.append(
                     helper.make_node(
-                        "InklingAttnRes",
+                        "AttentionResidual",
                         [f"phys.{ip}.attn_res_q", f"phys.{ip}.qkv_norm_2d", *blocks, cur_in],
                         [in_q, in_k, in_v],
                         name=f"{vp}/attn_res",
@@ -718,7 +712,7 @@ def build_target_int4_onnx(
                 mix0 = f"{vp}/mix_qkv"
                 nodes.append(
                     helper.make_node(
-                        "InklingAttnRes",
+                        "AttentionResidual",
                         [f"phys.{ip}.attn_res_q", "", *blocks, cur_in],
                         [mix0],
                         name=f"{vp}/attn_res",
@@ -732,7 +726,7 @@ def build_target_int4_onnx(
                 raw_ins = [f"{vp}/mix_q", f"{vp}/mix_k", f"{vp}/mix_v"]
                 nodes.append(
                     helper.make_node(
-                        "InklingAttnRes",
+                        "AttentionResidual",
                         [f"phys.{ip}.attn_res_q", "", *blocks, cur_in],
                         raw_ins,
                         name=f"{vp}/attn_res",
@@ -746,7 +740,7 @@ def build_target_int4_onnx(
             for j in range(3):
                 nodes.append(
                     helper.make_node(
-                        "InklingLoopControl",
+                        "GatedLowRankUpdate",
                         [raw_ins[j], msgs[j], f"phys.{ip}.ctrl.{j}.w_down", f"phys.{ip}.ctrl.{j}.w_gf", norm_names[j]],
                         [ctrl_outs[j]],
                         name=f"{vp}/ctrl_{j}",
@@ -924,7 +918,7 @@ def build_target_int4_onnx(
             cur_m = f"{vp}/cur_m"
             nodes.append(
                 helper.make_node(
-                    "InklingAttnRes",
+                    "AttentionResidual",
                     [f"phys.{ip}.ffn_res_q", f"phys.{ip}.ffn_norm_2d", *blocks, cur_mid],
                     [cur_m],
                     name=f"{vp}/ffn_res",
@@ -936,7 +930,7 @@ def build_target_int4_onnx(
             mix_m, cur_m = f"{vp}/mix_m", f"{vp}/cur_m"
             nodes.append(
                 helper.make_node(
-                    "InklingAttnRes",
+                    "AttentionResidual",
                     [f"phys.{ip}.ffn_res_q", "", *blocks, cur_mid],
                     [mix_m],
                     name=f"{vp}/ffn_res",
@@ -946,7 +940,7 @@ def build_target_int4_onnx(
             )
             nodes.append(
                 helper.make_node(
-                    "InklingLoopControl",
+                    "GatedLowRankUpdate",
                     [mix_m, msgs[3], f"phys.{ip}.ctrl.3.w_down", f"phys.{ip}.ctrl.3.w_gf", f"phys.{ip}.ffn_norm_1d"],
                     [cur_m],
                     name=f"{vp}/ctrl_3",
@@ -1055,7 +1049,7 @@ def build_target_int4_onnx(
                 msgs_4 = [f"/loop_p{p_idx}_ip{ip}/msg_{c}" for c in range(4)]
                 nodes.append(
                     helper.make_node(
-                        "InklingAttnRes",
+                        "AttentionResidual",
                         [f"phys.{ip}.loop_msg_q", "", *bank, bank_out],
                         msgs_4,
                         name=f"/loop_p{p_idx}_ip{ip}/msg_mix",
@@ -1075,7 +1069,7 @@ def build_target_int4_onnx(
     # Final AttnRes + RMSNorm + aux_hidden_states
     nodes.append(
         helper.make_node(
-            "InklingAttnRes",
+            "AttentionResidual",
             ["model.output_res_query.weight", "model.output_norm.weight", *blocks_list, cur],
             ["final.hidden"],
             name="/output/attn_res_norm",
@@ -1174,508 +1168,6 @@ def build_target_int4_onnx(
     return shared_inits, swa_visits, info
 
 
-def build_dspark_int4_onnx(
-    st: SafetensorsMmap,
-    dspark_gr: MmapGgufReader,
-    shared_inits: dict[str, TensorProto],
-    target_info: dict[str, Any],
-    out_dir: Path,
-    device: torch.device,
-    *,
-    rope_max_positions: int = 262400,
-    top_k: int = 16,
-    shortlist_vocab: int = 0,
-) -> dict[str, Any]:
-    """Build `dspark.onnx` + `dspark.onnx.data` with prepacked INT4 `MatMulNBits` (`fuse_qkv=true, fuse_mlp_gate_up=true`) and shared (or shortlisted) INT4 `lm_head`."""
-    dmeta = dspark_gr.metadata
-    hidden = int(dmeta["dflash.embedding_length"])
-    n_layers = int(dmeta["dflash.block_count"])
-    n_heads = int(dmeta["dflash.attention.head_count"])
-    n_kv = int(dmeta["dflash.attention.head_count_kv"])
-    head_dim = int(dmeta["dflash.attention.key_length"])
-    inter = int(dmeta["dflash.feed_forward_length"])
-    block_sz = int(dmeta["dflash.block_size"])
-    n_spec = block_sz - 1
-    rank = int(dmeta["dspark.markov_rank"] if "dspark.markov_rank" in dmeta else dmeta["dflash.dspark.markov_rank"])
-    eps = float(dmeta["dflash.attention.layer_norm_rms_epsilon"])
-    swa_win = int(dmeta["dflash.attention.sliding_window"])
-    swa_pat = [bool(x) for x in dmeta["dflash.attention.sliding_window_pattern"]]
-    rope_theta = float(dmeta["dflash.rope.freq_base"])
-    softcap = float(dmeta["dflash.final_logit_softcapping"])
-    padded_vocab = int(dmeta["dflash.vocab_size"])
-    unpadded_vocab = int(dmeta["dflash.vocab_size_unpadded"])
-    lm_padded_vocab = int(target_info["lm_padded_vocab"])
-    use_shortlist = shortlist_vocab != 0
-    eff_vocab = shortlist_vocab if use_shortlist else unpadded_vocab
-    eff_lm_padded = ((eff_vocab + 63) // 64) * 64 if use_shortlist else lm_padded_vocab
-    vocab_map = build_dspark_shortlist_vocab_map(out_dir, unpadded_vocab, shortlist_vocab) if use_shortlist else None
-
-    blob = ExternalBlobWriter(out_dir, "dspark.onnx.data")
-    inits: dict[str, TensorProto] = {}
-    lm_prefix = "lm_head.MatMul"
-    if not use_shortlist:
-        inits["lm_head.MatMul.weight_Q4"] = shared_inits["lm_head.MatMul.weight_Q4"]
-        inits["lm_head.MatMul.weight_scales"] = shared_inits["lm_head.MatMul.weight_scales"]
-
-    def reg_dspark_mnb_q4(prefix_name: str, w_f32_gpu: torch.Tensor) -> None:
-        n_r, k_c = w_f32_gpu.shape
-        qw, sc_bf16 = quantize_int4_block32_mse_gpu(w_f32_gpu)
-        packed = prepack_int4_mixed_gemm_gpu(qw).cpu().numpy().reshape(n_r, k_c // 32, 16)
-        sc_u16 = sc_bf16.view(torch.uint16).cpu().numpy()
-        inits[f"{prefix_name}.weight_Q4"] = blob.write_raw(packed.tobytes(), TensorProto.UINT8, list(packed.shape), f"{prefix_name}.weight_Q4")
-        inits[f"{prefix_name}.weight_scales"] = blob.write_raw(sc_u16.tobytes(), TensorProto.BFLOAT16, list(sc_u16.shape), f"{prefix_name}.weight_scales")
-
-    # RoPE cos/sin caches [rope_max_positions, head_dim / 2] BF16
-    inv_freq = 1.0 / (rope_theta ** (np.arange(0, head_dim, 2, dtype=np.float64) / head_dim))
-    pos = np.arange(rope_max_positions, dtype=np.float64)[:, None]
-    freqs = pos * inv_freq[None, :]
-    inits["dspark.cos_cache"] = blob.write_bf16(np.cos(freqs).astype(np.float32), "dspark.cos_cache")
-    inits["dspark.sin_cache"] = blob.write_bf16(np.sin(freqs).astype(np.float32), "dspark.sin_cache")
-
-    inits["dspark.embed_norm.weight"] = blob.write_bf16(st.tensor("model.llm.embed_norm.weight", device).float().cpu().numpy(), "dspark.embed_norm.weight")
-    mask_emb = dspark_gr.dequant("mask_embd.weight", device).cpu().numpy().reshape(1, 1, hidden)
-    inits["dspark.mask_embd"] = blob.write_bf16(mask_emb, "dspark.mask_embd")
-
-    fuse_w = dspark_gr.dequant("dspark_fuse.weight", device).float()
-    fuse_alpha = torch.softmax(fuse_w, dim=-1).cpu().numpy().astype(np.float32)
-    inits["dspark.fuse_alpha_4x4"] = blob.write_f32(fuse_alpha, "dspark.fuse_alpha_4x4")
-
-    dflare_norms_4 = np.stack(
-        [
-            *[dspark_gr.dequant(f"blk.{i}.dflare_norm.weight", device).cpu().numpy() for i in range(n_layers)],
-            dspark_gr.dequant("dspark_norm.weight", device).cpu().numpy(),
-        ],
-        axis=0,
-    ).astype(np.float32)
-    inits["dspark.dflare_norms_4"] = blob.write_f32(dflare_norms_4, "dspark.dflare_norms_4")
-    inits["dspark.output_norm.weight"] = blob.write_bf16(
-        dspark_gr.dequant("output_norm.weight", device).cpu().numpy(), "dspark.output_norm.weight"
-    )
-
-    # Markov weights: write markov_w1 BF16 into dspark.onnx.data so dspark GGUF is not needed in the INT4 package!
-    mw1_ti = dspark_gr.tensors["markov_w1.weight"]
-    mw1_bytes = bytes(dspark_gr._mm[mw1_ti["data_offset"] : mw1_ti["data_offset"] + mw1_ti["n_bytes"]])
-    inits["dspark.markov_w1"] = blob.write_raw(mw1_bytes, TensorProto.BFLOAT16, [padded_vocab, rank], "dspark.markov_w1")
-
-    joint_w = dspark_gr.dequant("joint_proj.weight", device).float()
-    joint_b = dspark_gr.dequant("joint_proj.bias", device).float()
-    inits["dspark.rnn_w_state_prev"] = blob.write_f32(joint_w[:, : 2 * rank].cpu().numpy(), "dspark.rnn_w_state_prev")
-    inits["dspark.rnn_w_ctx_t"] = blob.write_f32(joint_w[:, 2 * rank :].T.contiguous().cpu().numpy(), "dspark.rnn_w_ctx_t")
-    inits["dspark.rnn_bias"] = blob.write_f32(joint_b.cpu().numpy().reshape(1, 1, 3 * rank), "dspark.rnn_bias")
-
-    # Fold unquantized HF `unembed.weight[:unpadded_vocab] @ dspark_hidden_out` on GPU -> Q8_0
-    hout_w = dspark_gr.dequant("dspark_hidden_out.weight", device, torch.float32)
-    hout_b = dspark_gr.dequant("dspark_hidden_out.bias", device, torch.float32)
-    unembed_all = st.tensor("model.llm.unembed.weight", device=device).float()[:unpadded_vocab]
-    if use_shortlist:
-        assert vocab_map is not None
-        lm_prefix = "dspark.lm_head.shortlist"
-        idx_gpu = torch.from_numpy(vocab_map).long().to(device=device)
-        unembed_sel = unembed_all.index_select(0, idx_gpu)
-        if eff_lm_padded > eff_vocab:
-            pad_z = torch.zeros((eff_lm_padded - eff_vocab, hidden), dtype=torch.float32, device=device)
-            reg_dspark_mnb_q4(lm_prefix, torch.cat([unembed_sel, pad_z], dim=0))
-        else:
-            reg_dspark_mnb_q4(lm_prefix, unembed_sel)
-        inits["dspark.vocab_map"] = blob.write_raw(
-            vocab_map.tobytes(), TensorProto.INT32, [eff_vocab], "dspark.vocab_map"
-        )
-    else:
-        unembed_sel = unembed_all
-    fold_q8_chunks: list[bytes] = []
-    fold_bias_chunks: list[np.ndarray] = []
-    for v0 in range(0, eff_vocab, 16384):
-        v1 = min(v0 + 16384, eff_vocab)
-        w_chunk = unembed_sel[v0:v1]
-        fold_q8_chunks.append(quantize_f32_to_q8_0_bytes((w_chunk @ hout_w).cpu().numpy()))
-        fold_bias_chunks.append((w_chunk @ hout_b).cpu().numpy().astype(np.float32))
-    del unembed_all, unembed_sel
-    torch.cuda.empty_cache()
-
-    fold_row_bytes = (rank // 32) * 34
-    inits["dspark.fold_weight.q8"] = blob.write_raw(
-        b"".join(fold_q8_chunks), TensorProto.UINT8, [eff_vocab, fold_row_bytes], "dspark.fold_weight.q8"
-    )
-    inits["dspark.fold_bias"] = blob.write_f32(np.concatenate(fold_bias_chunks, axis=0), "dspark.fold_bias")
-
-    # Per-layer norms & fused prepacked INT4 MatMulNBits (`fuse_qkv=true`, `fuse_mlp_gate_up=true`)
-    for i in range(n_layers):
-        bp = f"blk.{i}"
-        for nkey in ("attn_norm", "ffn_norm", "attn_q_norm", "attn_k_norm", "attn_k_ctx_norm"):
-            inits[f"dspark.{bp}.{nkey}"] = blob.write_bf16(
-                dspark_gr.dequant(f"{bp}.{nkey}.weight", device).cpu().numpy(), f"dspark.{bp}.{nkey}"
-            )
-        k_ctx_w = dspark_gr.dequant(f"{bp}.attn_k_ctx.weight", device, torch.float32)
-        v_ctx_w = dspark_gr.dequant(f"{bp}.attn_v_ctx.weight", device, torch.float32)
-        reg_dspark_mnb_q4(f"dspark.{bp}.kv_ctx", torch.cat([k_ctx_w, v_ctx_w], dim=0))
-
-        q_w = dspark_gr.dequant(f"{bp}.attn_q.weight", device, torch.float32)
-        k_w = dspark_gr.dequant(f"{bp}.attn_k.weight", device, torch.float32)
-        v_w = dspark_gr.dequant(f"{bp}.attn_v.weight", device, torch.float32)
-        reg_dspark_mnb_q4(f"dspark.{bp}.qkv", torch.cat([q_w, k_w, v_w], dim=0))
-
-        o_w = dspark_gr.dequant(f"{bp}.attn_output.weight", device, torch.float32)
-        reg_dspark_mnb_q4(f"dspark.{bp}.attn_output", o_w)
-
-        gate_w = dspark_gr.dequant(f"{bp}.ffn_gate.weight", device, torch.float32)
-        up_w = dspark_gr.dequant(f"{bp}.ffn_up.weight", device, torch.float32)
-        reg_dspark_mnb_q4(f"dspark.{bp}.ffn_gate_up", torch.cat([gate_w, up_w], dim=0))
-
-        down_w = dspark_gr.dequant(f"{bp}.ffn_down.weight", device, torch.float32)
-        reg_dspark_mnb_q4(f"dspark.{bp}.ffn_down", down_w)
-
-    blob.close()
-
-    # Inline constants
-    inits["const.ax1"] = numpy_helper.from_array(np.array([1], dtype=np.int64), "const.ax1")
-    inits["const.blk_3d"] = numpy_helper.from_array(np.array([-1, block_sz, hidden], dtype=np.int64), "const.blk_3d")
-    inits["const.flat_h"] = numpy_helper.from_array(np.array([-1, hidden], dtype=np.int64), "const.flat_h")
-    slot_mask = np.array([[[True]] + [[False]] * (block_sz - 1)], dtype=bool)
-    inits["const.slot0_mask"] = numpy_helper.from_array(slot_mask, "const.slot0_mask")
-    inits["const.q_3d"] = numpy_helper.from_array(np.array([-1, n_heads, head_dim], dtype=np.int64), "const.q_3d")
-    inits["const.q_2d"] = numpy_helper.from_array(np.array([-1, n_heads * head_dim], dtype=np.int64), "const.q_2d")
-    inits["const.k_3d"] = numpy_helper.from_array(np.array([-1, n_kv, head_dim], dtype=np.int64), "const.k_3d")
-    inits["const.k_2d"] = numpy_helper.from_array(np.array([-1, n_kv * head_dim], dtype=np.int64), "const.k_2d")
-    inits["const.split_kv"] = numpy_helper.from_array(np.array([1024, 1024], dtype=np.int64), "const.split_kv")
-    inits["const.split_qkv"] = numpy_helper.from_array(np.array([3072, 1024, 1024], dtype=np.int64), "const.split_qkv")
-    inits["const.split_gu"] = numpy_helper.from_array(np.array([inter, inter], dtype=np.int64), "const.split_gu")
-    inits["const.s0"] = numpy_helper.from_array(np.array([0], dtype=np.int64), "const.s0")
-    inits["const.s1"] = numpy_helper.from_array(np.array([1], dtype=np.int64), "const.s1")
-    inits["const.s8"] = numpy_helper.from_array(np.array([block_sz], dtype=np.int64), "const.s8")
-    inits["const.s_vocab"] = numpy_helper.from_array(np.array([eff_vocab], dtype=np.int64), "const.s_vocab")
-    inits["const.frnn_3d"] = numpy_helper.from_array(np.array([-1, 1, hidden], dtype=np.int64), "const.frnn_3d")
-    inits["const.tile_7"] = numpy_helper.from_array(np.array([1, n_spec, 1], dtype=np.int64), "const.tile_7")
-    inits["const.flat_ctx_in"] = numpy_helper.from_array(np.array([-1, 2 * hidden], dtype=np.int64), "const.flat_ctx_in")
-    inits["const.ctx_proj_3d"] = numpy_helper.from_array(np.array([-1, n_spec, 3 * rank], dtype=np.int64), "const.ctx_proj_3d")
-
-    nodes: list[onnx.NodeProto] = []
-
-    def emit_dmnb(act: str, pfx: str, k_in: int, n_out: int, out_name: str, node_name: str) -> None:
-        nodes.append(
-            helper.make_node(
-                "MatMulNBits",
-                [act, f"{pfx}.weight_Q4", f"{pfx}.weight_scales"],
-                [out_name],
-                name=node_name,
-                domain="com.microsoft",
-                K=k_in,
-                N=n_out,
-                bits=4,
-                block_size=32,
-                weight_prepacked=1,
-            )
-        )
-
-    nodes.append(
-        helper.make_node("Split", ["aux_hidden_states"], ["aux.t0", "aux.t1", "aux.t2", "aux.t3"], name="/dspark/aux_split", axis=-1, num_outputs=4)
-    )
-    nodes.append(
-        helper.make_node(
-            "InklingAttnRes",
-            ["dspark.fuse_alpha_4x4", "dspark.dflare_norms_4", "aux.t0", "aux.t1", "aux.t2", "aux.t3"],
-            ["/dspark/l0/ctx", "/dspark/l1/ctx", "/dspark/l2/ctx", "/dspark/markov_ctx_all"],
-            name="/dspark/dflare_all_mix",
-            domain="com.microsoft",
-            eps=eps,
-            static_weights=1,
-        )
-    )
-
-    # Embed block from CPU `inputs_embeds` -> RMSNorm -> Where(slot==0, emb, mask_embd)
-    nodes.append(
-        helper.make_node(
-            "SimplifiedLayerNormalization",
-            ["inputs_embeds", "dspark.embed_norm.weight"],
-            ["blk.emb_norm"],
-            name="/dspark/embed/RMSNorm",
-            axis=-1,
-            epsilon=target_info["eps"],
-            stash_type=1,
-        )
-    )
-    nodes.append(helper.make_node("Reshape", ["blk.emb_norm", "const.blk_3d"], ["blk.emb_3d"], name="/dspark/embed/Reshape3D"))
-    nodes.append(helper.make_node("Where", ["const.slot0_mask", "blk.emb_3d", "dspark.mask_embd"], ["blk.in_3d"], name="/dspark/embed/WhereMask"))
-    nodes.append(helper.make_node("Reshape", ["blk.in_3d", "const.flat_h"], ["blk.h0"], name="/dspark/embed/Reshape2D"))
-
-    hidden_cur = "blk.h0"
-    residual_cur: str | None = None
-
-    for i in range(n_layers):
-        lp = f"/dspark/l{i}"
-        bp = f"blk.{i}"
-        ctx_i = f"{lp}/ctx"
-
-        kv_ctx_p, k_ctx_raw, v_ctx = f"{lp}/kv_ctx_p", f"{lp}/k_ctx_raw", f"{lp}/v_ctx"
-        emit_dmnb(ctx_i, f"dspark.{bp}.kv_ctx", hidden, 2048, kv_ctx_p, f"{lp}/kv_ctx/MatMul_Q4")
-        nodes.append(helper.make_node("Split", [kv_ctx_p, "const.split_kv"], [k_ctx_raw, v_ctx], name=f"{lp}/kv_ctx/Split", axis=-1))
-        nodes.append(helper.make_node("Reshape", [k_ctx_raw, "const.k_3d"], [f"{lp}/k_ctx_3d"], name=f"{lp}/k_ctx_r3d"))
-        nodes.append(
-            helper.make_node(
-                "SimplifiedLayerNormalization",
-                [f"{lp}/k_ctx_3d", f"dspark.{bp}.attn_k_ctx_norm"],
-                [f"{lp}/k_ctx_n3d"],
-                name=f"{lp}/k_ctx_norm",
-                axis=-1,
-                epsilon=eps,
-                stash_type=1,
-            )
-        )
-        nodes.append(helper.make_node("Reshape", [f"{lp}/k_ctx_n3d", "const.k_2d"], [f"{lp}/k_ctx"], name=f"{lp}/k_ctx_r2d"))
-
-        if residual_cur is None:
-            residual_cur = hidden_cur
-            x_norm = f"{lp}/x_norm"
-            nodes.append(
-                helper.make_node(
-                    "SimplifiedLayerNormalization",
-                    [hidden_cur, f"dspark.{bp}.attn_norm"],
-                    [x_norm],
-                    name=f"{lp}/in_norm",
-                    axis=-1,
-                    epsilon=eps,
-                    stash_type=1,
-                )
-            )
-        else:
-            x_norm = f"{lp}/x_norm"
-            res_next = f"{lp}/res_in"
-            nodes.append(
-                helper.make_node(
-                    "SkipSimplifiedLayerNormalization",
-                    [residual_cur, hidden_cur, f"dspark.{bp}.attn_norm"],
-                    [x_norm, "", "", res_next],
-                    name=f"{lp}/in_skip_norm",
-                    domain="com.microsoft",
-                    epsilon=eps,
-                )
-            )
-            residual_cur = res_next
-
-        qkv_p, q_raw, k_b_raw, v_b = f"{lp}/qkv_p", f"{lp}/q_raw", f"{lp}/k_b_raw", f"{lp}/v_b"
-        emit_dmnb(x_norm, f"dspark.{bp}.qkv", hidden, 5120, qkv_p, f"{lp}/qkv/MatMul_Q4")
-        nodes.append(helper.make_node("Split", [qkv_p, "const.split_qkv"], [q_raw, k_b_raw, v_b], name=f"{lp}/qkv/Split", axis=-1))
-
-        nodes.append(helper.make_node("Reshape", [q_raw, "const.q_3d"], [f"{lp}/q_3d"], name=f"{lp}/q_r3d"))
-        nodes.append(
-            helper.make_node(
-                "SimplifiedLayerNormalization",
-                [f"{lp}/q_3d", f"dspark.{bp}.attn_q_norm"],
-                [f"{lp}/q_n3d"],
-                name=f"{lp}/q_norm",
-                axis=-1,
-                epsilon=eps,
-                stash_type=1,
-            )
-        )
-        nodes.append(helper.make_node("Reshape", [f"{lp}/q_n3d", "const.q_2d"], [f"{lp}/q_b"], name=f"{lp}/q_r2d"))
-
-        nodes.append(helper.make_node("Reshape", [k_b_raw, "const.k_3d"], [f"{lp}/kb_3d"], name=f"{lp}/kb_r3d"))
-        nodes.append(
-            helper.make_node(
-                "SimplifiedLayerNormalization",
-                [f"{lp}/kb_3d", f"dspark.{bp}.attn_k_norm"],
-                [f"{lp}/kb_n3d"],
-                name=f"{lp}/kb_norm",
-                axis=-1,
-                epsilon=eps,
-                stash_type=1,
-            )
-        )
-        nodes.append(helper.make_node("Reshape", [f"{lp}/kb_n3d", "const.k_2d"], [f"{lp}/k_b"], name=f"{lp}/kb_r2d"))
-
-        nodes.append(helper.make_node("Concat", [f"{lp}/k_b", f"{lp}/k_ctx"], [f"{lp}/k_cat"], name=f"{lp}/k_cat", axis=0))
-        nodes.append(helper.make_node("Concat", [v_b, v_ctx], [f"{lp}/v_cat"], name=f"{lp}/v_cat", axis=0))
-
-        nodes.append(helper.make_node("Gather", [f"{lp}/q_b", "q_row_map"], [f"{lp}/q_all"], name=f"{lp}/q_gather", axis=0))
-        nodes.append(helper.make_node("Gather", [f"{lp}/k_cat", "qkv_row_map"], [f"{lp}/k_all"], name=f"{lp}/k_gather", axis=0))
-        nodes.append(helper.make_node("Gather", [f"{lp}/v_cat", "qkv_row_map"], [f"{lp}/v_all"], name=f"{lp}/v_gather", axis=0))
-
-        nodes.append(
-            helper.make_node(
-                "PagedAttention",
-                [
-                    f"{lp}/q_all",
-                    f"{lp}/k_all",
-                    f"{lp}/v_all",
-                    f"past_key_values.{i}.key",
-                    f"past_key_values.{i}.value",
-                    "cumulative_sequence_lengths",
-                    "past_sequence_lengths",
-                    "block_table",
-                    "dspark.cos_cache",
-                    "dspark.sin_cache",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "attention_metadata",
-                ],
-                [f"{lp}/attn_all", f"present.{i}.key", f"present.{i}.value"],
-                name=f"{lp}/PagedAttention",
-                domain="com.microsoft",
-                num_heads=n_heads,
-                kv_num_heads=n_kv,
-                local_window_size=(swa_win + block_sz) if swa_pat[i] else -1,
-                is_causal=0,
-                do_rotary=1,
-                rotary_interleaved=0,
-                qk_norm_epsilon=eps,
-            )
-        )
-        nodes.append(helper.make_node("Gather", [f"{lp}/attn_all", "block_row_index"], [f"{lp}/attn_blk"], name=f"{lp}/out_gather", axis=0))
-        emit_dmnb(f"{lp}/attn_blk", f"dspark.{bp}.attn_output", n_heads * head_dim, hidden, f"{lp}/attn_o", f"{lp}/o/MatMul_Q4")
-
-        y_mlp, res_post = f"{lp}/y_mlp", f"{lp}/res_post"
-        nodes.append(
-            helper.make_node(
-                "SkipSimplifiedLayerNormalization",
-                [residual_cur, f"{lp}/attn_o", f"dspark.{bp}.ffn_norm"],
-                [y_mlp, "", "", res_post],
-                name=f"{lp}/post_skip_norm",
-                domain="com.microsoft",
-                epsilon=eps,
-            )
-        )
-        residual_cur = res_post
-
-        gu_p, gate_v, up_v, gate_sig, gate_silu, prod_v, mlp_out = (
-            f"{lp}/gu_p",
-            f"{lp}/gate_v",
-            f"{lp}/up_v",
-            f"{lp}/gate_sig",
-            f"{lp}/gate_silu",
-            f"{lp}/prod",
-            f"{lp}/mlp_out",
-        )
-        emit_dmnb(y_mlp, f"dspark.{bp}.ffn_gate_up", hidden, 2 * inter, gu_p, f"{lp}/ffn_gate_up/MatMul_Q4")
-        nodes.append(helper.make_node("Split", [gu_p, "const.split_gu"], [gate_v, up_v], name=f"{lp}/ffn_gu/Split", axis=-1))
-        nodes.append(helper.make_node("Sigmoid", [gate_v], [gate_sig], name=f"{lp}/gate_sig"))
-        nodes.append(helper.make_node("Mul", [gate_v, gate_sig], [gate_silu], name=f"{lp}/gate_silu"))
-        nodes.append(helper.make_node("Mul", [gate_silu, up_v], [prod_v], name=f"{lp}/SwiGLU_Mul"))
-        emit_dmnb(prod_v, f"dspark.{bp}.ffn_down", inter, hidden, mlp_out, f"{lp}/ffn_down/MatMul_Q4")
-        hidden_cur = mlp_out
-
-    assert residual_cur is not None
-    nodes.append(
-        helper.make_node(
-            "SkipSimplifiedLayerNormalization",
-            [residual_cur, hidden_cur, "dspark.output_norm.weight"],
-            ["dspark.final_8", "", "", ""],
-            name="/dspark/final_norm",
-            domain="com.microsoft",
-            epsilon=eps,
-        )
-    )
-    nodes.append(helper.make_node("Reshape", ["dspark.final_8", "const.blk_3d"], ["dspark.final_3d"], name="/dspark/final_r3d"))
-    nodes.append(helper.make_node("Slice", ["dspark.final_3d", "const.s1", "const.s8", "const.ax1"], ["dspark.head_3d"], name="/dspark/slice_slots_1_7"))
-    nodes.append(helper.make_node("Reshape", ["dspark.head_3d", "const.flat_h"], ["dspark.head_2d"], name="/dspark/head_r2d"))
-
-    # Prepacked INT4 LM head -> Slice [:eff_vocab] BF16 -> InklingMarkovHead
-    if eff_lm_padded > eff_vocab:
-        emit_dmnb("dspark.head_2d", lm_prefix, hidden, eff_lm_padded, "dspark.base_logits_padded", "/dspark/lm_head/MatMul_Q4")
-        nodes.append(
-            helper.make_node(
-                "Slice",
-                ["dspark.base_logits_padded", "const.s0", "const.s_vocab", "const.ax1"],
-                ["dspark.base_logits"],
-                name="/dspark/lm_head/SliceUnpadded",
-            )
-        )
-    else:
-        emit_dmnb("dspark.head_2d", lm_prefix, hidden, eff_vocab, "dspark.base_logits", "/dspark/lm_head/MatMul_Q4")
-
-    nodes.append(helper.make_node("Gather", ["/dspark/markov_ctx_all", "anchor_row_index"], ["dspark.f_rnn"], name="/dspark/gather_anchor_frnn", axis=0))
-    nodes.append(helper.make_node("Reshape", ["dspark.f_rnn", "const.frnn_3d"], ["dspark.f_rnn_3d"], name="/dspark/frnn_r3d"))
-    nodes.append(helper.make_node("Tile", ["dspark.f_rnn_3d", "const.tile_7"], ["dspark.f_rnn_tiled"], name="/dspark/frnn_tile"))
-    nodes.append(helper.make_node("Concat", ["dspark.head_3d", "dspark.f_rnn_tiled"], ["dspark.ctx_in_3d"], name="/dspark/ctx_cat", axis=-1))
-    nodes.append(helper.make_node("Reshape", ["dspark.ctx_in_3d", "const.flat_ctx_in"], ["dspark.ctx_in_bf16"], name="/dspark/ctx_r2d"))
-    nodes.append(helper.make_node("Cast", ["dspark.ctx_in_bf16"], ["dspark.ctx_in_f32"], name="/dspark/ctx_cast", to=TensorProto.FLOAT))
-    nodes.append(helper.make_node("MatMul", ["dspark.ctx_in_f32", "dspark.rnn_w_ctx_t"], ["dspark.ctx_mm_2d"], name="/dspark/ctx_mm"))
-    nodes.append(helper.make_node("Reshape", ["dspark.ctx_mm_2d", "const.ctx_proj_3d"], ["dspark.ctx_mm_3d"], name="/dspark/ctx_proj_r3d"))
-    nodes.append(helper.make_node("Add", ["dspark.ctx_mm_3d", "dspark.rnn_bias"], ["dspark.ctx_proj"], name="/dspark/ctx_add_b"))
-
-    markov_inputs = [
-        "dspark.base_logits",
-        "dspark.ctx_proj",
-        "input_ids",
-        "dspark.markov_w1",
-        "dspark.rnn_w_state_prev",
-        "dspark.fold_weight.q8",
-        "dspark.fold_bias",
-    ]
-    if use_shortlist:
-        markov_inputs.append("dspark.vocab_map")
-    nodes.append(
-        helper.make_node(
-            "InklingMarkovHead",
-            markov_inputs,
-            ["draft_candidate_ids", "draft_scores"],
-            name="/dspark/InklingMarkovHead",
-            domain="com.microsoft",
-            block_size=block_sz,
-            num_draft_tokens=n_spec,
-            top_k=top_k,
-            markov_rank=rank,
-            unpadded_vocab_size=eff_vocab,
-            fold_packed_type=8,
-            softcap=softcap,
-        )
-    )
-
-    graph_inputs = [
-        helper.make_tensor_value_info("aux_hidden_states", TensorProto.BFLOAT16, ["num_ctx", 4 * hidden]),
-        helper.make_tensor_value_info("input_ids", TensorProto.INT64, ["num_block"]),
-        helper.make_tensor_value_info("inputs_embeds", TensorProto.BFLOAT16, ["num_block", hidden]),
-        helper.make_tensor_value_info("anchor_row_index", TensorProto.INT32, ["batch_size"]),
-        helper.make_tensor_value_info("q_row_map", TensorProto.INT32, ["num_tokens"]),
-        helper.make_tensor_value_info("qkv_row_map", TensorProto.INT32, ["num_tokens"]),
-        helper.make_tensor_value_info("block_row_index", TensorProto.INT32, ["num_block"]),
-        helper.make_tensor_value_info("cumulative_sequence_lengths", TensorProto.INT32, ["batch_size_plus_1"]),
-        helper.make_tensor_value_info("past_sequence_lengths", TensorProto.INT32, ["batch_size"]),
-        helper.make_tensor_value_info("block_table", TensorProto.INT32, ["batch_size", "max_blocks"]),
-        helper.make_tensor_value_info("attention_metadata", TensorProto.INT32, [3]),
-    ]
-    graph_outputs = [
-        helper.make_tensor_value_info("draft_candidate_ids", TensorProto.INT32, ["batch_size", n_spec, top_k]),
-        helper.make_tensor_value_info("draft_scores", TensorProto.FLOAT, ["batch_size", n_spec, top_k, top_k]),
-    ]
-    for i in range(n_layers):
-        graph_inputs.append(
-            helper.make_tensor_value_info(f"past_key_values.{i}.key", TensorProto.BFLOAT16, ["num_blocks", PAGED_BLOCK_SIZE, n_kv, head_dim])
-        )
-        graph_inputs.append(
-            helper.make_tensor_value_info(f"past_key_values.{i}.value", TensorProto.BFLOAT16, ["num_blocks", PAGED_BLOCK_SIZE, n_kv, head_dim])
-        )
-        graph_outputs.append(
-            helper.make_tensor_value_info(f"present.{i}.key", TensorProto.BFLOAT16, ["num_blocks", PAGED_BLOCK_SIZE, n_kv, head_dim])
-        )
-        graph_outputs.append(
-            helper.make_tensor_value_info(f"present.{i}.value", TensorProto.BFLOAT16, ["num_blocks", PAGED_BLOCK_SIZE, n_kv, head_dim])
-        )
-
-    used_inits = {inp for n in nodes for inp in n.input if inp}
-    known_names = {vi.name for vi in graph_inputs} | {o for n in nodes for o in n.output if o} | set(inits)
-    missing_names = used_inits - known_names
-    if missing_names:
-        raise RuntimeError(f"Unbound ONNX tensor inputs in INT4 dspark graph: {sorted(missing_names)}")
-    kept_inits = [tp for k, tp in inits.items() if k in used_inits]
-
-    graph = helper.make_graph(nodes, "dspark_inkling2_int4", graph_inputs, graph_outputs, kept_inits)
-    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)])
-    onnx.save(model, str(out_dir / "dspark.onnx"))
-
-    return {
-        "num_layers": n_layers,
-        "num_kv_heads": n_kv,
-        "head_dim": head_dim,
-        "block_size": block_sz,
-        "num_draft_tokens": n_spec,
-        "selector_top_k": top_k,
-        "shares_lm_head": not use_shortlist,
-        "shortlist_vocab": eff_vocab if use_shortlist else 0,
-    }
 
 
 def make_int4_runtime_profiles(use_int8_kv: bool, max_context_length: int = 262144) -> list[dict[str, Any]]:
@@ -1864,22 +1356,12 @@ def make_int4_runtime_profiles(use_int8_kv: bool, max_context_length: int = 2621
 
 
 def make_int4_genai_config(
-    shared_inits: dict[str, TensorProto],
     swa_visits: list[int],
     target_info: dict[str, Any],
-    dspark_info: dict[str, Any],
     *,
     use_int8_kv: bool,
     max_context_length: int = 262144,
 ) -> dict[str, Any]:
-    shared_list = (
-        [
-            _shared_init_descriptor(shared_inits["lm_head.MatMul.weight_Q4"]),
-            _shared_init_descriptor(shared_inits["lm_head.MatMul.weight_scales"]),
-        ]
-        if dspark_info.get("shares_lm_head", True)
-        else []
-    )
     all_48 = list(range(48))
     cuda_opts = {
         "enable_cuda_graph": "1",
@@ -1963,52 +1445,7 @@ def make_int4_genai_config(
                     {"kind": "paged_kv", "layer_ids": all_48},
                     {"kind": "fixed_conv", "layer_ids": all_48, "state_update": {"capacity": STATE_UPDATE_CAPACITY}},
                 ],
-                "shared_initializers": shared_list,
-            },
-            "dflash2": {
-                "filename": "dspark.onnx",
-                "session_options": {
-                    "ep.cuda.fpa_intb_gemm": "1",
-                    "ep.cuda.fpa_intb_gemv_wave_aware": "1",
-                    "ep.cuda.fpa_intb_gemv_paired_k": "1",
-                    "ep.cuda.matmul_nbits_m_chunk_size": "2048",
-                    "ep.cuda.enable_gemm_auto_tune": "1",
-                    "session.use_device_allocator_for_initializers": "1",
-                    "session.use_external_initializer_file_buffers_directly": "1",
-                    "provider_options": [{"cuda": dict(cuda_opts)}],
-                },
-                "num_hidden_layers": dspark_info["num_layers"],
-                "num_key_value_heads": dspark_info["num_kv_heads"],
-                "head_size": dspark_info["head_dim"],
-                "block_size": dspark_info["block_size"],
-                "num_draft_tokens": dspark_info["num_draft_tokens"],
-                "selector_top_k": dspark_info["selector_top_k"],
-                "mask_token_id": 0,
-                "sliding_window": 0,
-                "main_aux_hidden_states": "aux_hidden_states",
-                "inputs": {
-                    "aux_hidden_states": "aux_hidden_states",
-                    "input_ids": "input_ids",
-                    "inputs_embeds": "inputs_embeds",
-                    "anchor_row_index": "anchor_row_index",
-                    "q_row_map": "q_row_map",
-                    "qkv_row_map": "qkv_row_map",
-                    "block_row_index": "block_row_index",
-                    "cumulative_sequence_lengths": "cumulative_sequence_lengths",
-                    "past_sequence_lengths": "past_sequence_lengths",
-                    "block_table": "block_table",
-                    "attention_metadata": "attention_metadata",
-                    "past_key_names": "past_key_values.%d.key",
-                    "past_value_names": "past_key_values.%d.value",
-                },
-                "outputs": {
-                    "candidate_ids": "draft_candidate_ids",
-                    "scores": "draft_scores",
-                    "present_key_names": "present.%d.key",
-                    "present_value_names": "present.%d.value",
-                },
-                "aux_hidden_state_layers": [5, 23, 41, 48],
-                "shared_initializers": shared_list,
+                "shared_initializers": [],
             },
         },
         "search": {
@@ -2037,123 +1474,20 @@ def make_int4_genai_config(
                 "prefix_caching": False,
             }
         },
-        "speculative": {
-            "max_draft_tokens": 7,
-        },
         "runtime_profiles": make_int4_runtime_profiles(use_int8_kv=use_int8_kv, max_context_length=max_context_length),
     }
 
 
-def _dspark_graph_has_shortlist(dspark_onnx: Path) -> bool:
-    if not dspark_onnx.is_file():
-        return False
-    ds_m = onnx.load(str(dspark_onnx), load_external_data=False)
-    return any(n.op_type == "InklingMarkovHead" and len(n.input) > 7 and n.input[7] for n in ds_m.graph.node)
 
 
-def _dspark_rope_cache_info(dspark_onnx: Path) -> tuple[int, int]:
-    """Return `(min_rope_rows, half_head_dim)` for `dspark.cos_cache` / `dspark.sin_cache` in `dspark.onnx`."""
-    if not dspark_onnx.is_file():
-        return 0, 0
-    ds_m = onnx.load(str(dspark_onnx), load_external_data=False)
-    dims_by_name: dict[str, list[int]] = {}
-    for tp in ds_m.graph.initializer:
-        if tp.name in ("dspark.cos_cache", "dspark.sin_cache"):
-            dims_by_name[tp.name] = [int(d) for d in tp.dims]
-    cos_dims = dims_by_name.get("dspark.cos_cache")
-    sin_dims = dims_by_name.get("dspark.sin_cache")
-    if not cos_dims or not sin_dims or len(cos_dims) != 2 or len(sin_dims) != 2 or cos_dims[1] != sin_dims[1]:
-        return 0, 0
-    return min(cos_dims[0], sin_dims[0]), cos_dims[1]
 
 
-def _recover_inv_freq_from_cached_rope(dspark_onnx: Path, pkg_dir: Path) -> np.ndarray | None:
-    """Recover per-pair RoPE `inv_freq` from row 1 of existing BF16 `cos_cache` / `sin_cache` external data."""
-    ds_m = onnx.load(str(dspark_onnx), load_external_data=False)
-    init_map = {tp.name: tp for tp in ds_m.graph.initializer if tp.name in ("dspark.cos_cache", "dspark.sin_cache")}
-    if len(init_map) != 2:
-        return None
-
-    def _read_row1_f32(tp: TensorProto) -> np.ndarray | None:
-        if len(tp.dims) != 2 or int(tp.dims[0]) < 2 or tp.data_type != TensorProto.BFLOAT16:
-            return None
-        half_dim = int(tp.dims[1])
-        ext = {kv.key: kv.value for kv in tp.external_data}
-        if ext.get("location"):
-            data_path = (pkg_dir / ext["location"]).resolve()
-            if not data_path.is_file():
-                return None
-            offset = int(ext.get("offset", "0"))
-            row_bytes = half_dim * 2
-            with open(data_path, "rb") as f:
-                f.seek(offset + row_bytes)
-                raw = f.read(row_bytes)
-            if len(raw) != row_bytes:
-                return None
-            u16 = np.frombuffer(raw, dtype="<u2")
-        elif tp.raw_data:
-            half_dim_b = half_dim * 2
-            if len(tp.raw_data) < 2 * half_dim_b:
-                return None
-            u16 = np.frombuffer(tp.raw_data[half_dim_b : 2 * half_dim_b], dtype="<u2")
-        else:
-            return None
-        u32 = u16.astype(np.uint32) << 16
-        return u32.view(np.float32)
-
-    cos1 = _read_row1_f32(init_map["dspark.cos_cache"])
-    sin1 = _read_row1_f32(init_map["dspark.sin_cache"])
-    if cos1 is None or sin1 is None:
-        return None
-    inv_freq = np.arctan2(sin1.astype(np.float64), cos1.astype(np.float64))
-    if np.any(~np.isfinite(inv_freq)) or np.any(inv_freq <= 0.0):
-        return None
-    return inv_freq
 
 
-def _ensure_dspark_rope_capacity(
-    dspark_onnx: Path,
-    out_dir: Path,
-    required_rows: int,
-    *,
-    rope_theta: float | None = None,
-) -> None:
-    """Validate `dspark.onnx` RoPE table capacity and extend via `dspark_rope_256k.data` or reject if impossible."""
-    rows, half_dim = _dspark_rope_cache_info(dspark_onnx)
-    if rows >= required_rows and half_dim > 0:
-        return
-    if half_dim <= 0:
-        raise ValueError(f"Cached {dspark_onnx} is missing valid 2-D dspark.cos_cache / dspark.sin_cache initializers.")
-    if rope_theta is not None and rope_theta > 0.0:
-        head_dim = half_dim * 2
-        inv_freq = 1.0 / (rope_theta ** (np.arange(0, head_dim, 2, dtype=np.float64) / head_dim))
-    else:
-        inv_freq = _recover_inv_freq_from_cached_rope(dspark_onnx, out_dir)
-        if inv_freq is None:
-            raise ValueError(
-                f"Cached {dspark_onnx} only provides {rows} RoPE rows (< {required_rows}) and cannot be extended "
-                "without --dspark-gguf or readable BF16 RoPE external data."
-            )
-    pos = np.arange(required_rows, dtype=np.float64)[:, None]
-    freqs = pos * inv_freq[None, :]
-    rope_blob = ExternalBlobWriter(out_dir, "dspark_rope_256k.data")
-    try:
-        cos_tp = rope_blob.write_bf16(np.cos(freqs).astype(np.float32), "dspark.cos_cache")
-        sin_tp = rope_blob.write_bf16(np.sin(freqs).astype(np.float32), "dspark.sin_cache")
-    finally:
-        rope_blob.close()
-    ds_m = onnx.load(str(dspark_onnx), load_external_data=False)
-    for idx, tp in enumerate(ds_m.graph.initializer):
-        if tp.name == "dspark.cos_cache":
-            ds_m.graph.initializer[idx].CopyFrom(cos_tp)
-        elif tp.name == "dspark.sin_cache":
-            ds_m.graph.initializer[idx].CopyFrom(sin_tp)
-    onnx.save(ds_m, str(dspark_onnx))
 
 
 def export_int4_int8kv_package(
     hf_dir: Path,
-    dspark_gguf: Path,
     out_dir: Path,
     *,
     ort_lib_dir: str,
@@ -2168,7 +1502,6 @@ def export_int4_int8kv_package(
     calib_seq_len: int = 1024,
     calib_num_seqs: int = 24,
     rope_max_positions: int = 262400,
-    dspark_shortlist_vocab: int = 0,
 ) -> Path:
     if torch is None:
         raise RuntimeError("PyTorch is required to export an INT4 package")
@@ -2178,10 +1511,13 @@ def export_int4_int8kv_package(
     hf_dir = hf_dir.resolve()
     out_dir = out_dir.resolve()
     cached_pkg = cached_pkg_dir.resolve() if cached_pkg_dir else None
+    max_context_length = min(rope_max_positions, 262144)
 
-    asset_src_dir = cached_pkg if (cached_pkg and (cached_pkg / "tokenizer.json").is_file() and not (hf_dir / "tokenizer.json").is_file()) else hf_dir
-    shortlist_tokenizer_dir = asset_src_dir if (asset_src_dir / "tokenizer.json").is_file() else out_dir
-    validate_dspark_shortlist_request(dspark_gguf, dspark_shortlist_vocab, shortlist_tokenizer_dir)
+    asset_src_dir = (
+        cached_pkg
+        if cached_pkg and (cached_pkg / "tokenizer.json").is_file() and not (hf_dir / "tokenizer.json").is_file()
+        else hf_dir
+    )
     out_dir.mkdir(parents=True, exist_ok=True)
     for asset in ("chat_template.jinja", "generation_config.json", "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json"):
         src = asset_src_dir / asset
@@ -2201,83 +1537,37 @@ def export_int4_int8kv_package(
         cached_mf = json.loads((cached_pkg / "package_manifest.json").read_text(encoding="utf-8"))
         cached_moe_matches = cached_mf.get("moe_quant", moe_quant) == moe_quant
 
-    max_context_length = min(rope_max_positions, 262144)
-    required_rope_rows = max(rope_max_positions, max_context_length)
-    can_rebuild_dspark = (hf_dir / "model-00001-of-00001.safetensors").is_file() and dspark_gguf.is_file()
-    existing_dspark = out_dir / "dspark.onnx"
-    cached_dspark = cached_pkg / "dspark.onnx" if cached_pkg else None
-    existing_shortlisted = _dspark_graph_has_shortlist(existing_dspark)
-    cached_shortlisted = _dspark_graph_has_shortlist(cached_dspark) if cached_dspark else False
-    needs_full_rebuild = dspark_shortlist_vocab == 0 and (
-        existing_shortlisted or (not existing_dspark.is_file() and cached_shortlisted)
-    )
-    if not can_rebuild_dspark and (dspark_shortlist_vocab != 0 or needs_full_rebuild):
-        raise ValueError("safetensors and dspark GGUF are required to rebuild the requested dspark vocabulary")
-
     if cached_pkg and cached_pkg != out_dir:
-        cached_ds_rows, _ = _dspark_rope_cache_info(cached_pkg / "dspark.onnx")
-        reuse_cached_dspark_graph = (
-            dspark_shortlist_vocab == 0
-            and not cached_shortlisted
-            and (cached_ds_rows >= required_rope_rows or not can_rebuild_dspark)
-        )
-        link_files = ["embedding.onnx.data"]
-        if reuse_cached_dspark_graph:
-            link_files.append("dspark.onnx.data")
-            if (cached_pkg / "dspark_rope_256k.data").is_file():
-                link_files.append("dspark_rope_256k.data")
-        if cached_moe_matches:
-            link_files.append("model.onnx.data")
-        for link_f in link_files:
-            s_f = cached_pkg / link_f
-            d_f = out_dir / link_f
-            if s_f.is_file() and not d_f.is_file():
+        for link_name in ("embedding.onnx.data", "model.onnx.data"):
+            if link_name == "model.onnx.data" and not cached_moe_matches:
+                continue
+            src = cached_pkg / link_name
+            dst = out_dir / link_name
+            if src.is_file() and not dst.is_file():
                 try:
-                    os.link(s_f, d_f)
+                    os.link(src, dst)
                 except OSError:
-                    shutil.copy2(s_f, d_f)
-        copy_files = ["embedding.onnx"]
+                    shutil.copy2(src, dst)
+        copy_names = ["embedding.onnx"]
         if reuse_kv_scales:
-            copy_files.extend(["kv_scales_int8_per_channel.json", "dspark_kv_scales_int8_per_channel.json"])
-            if reuse_cached_dspark_graph:
-                copy_files.append("dspark.onnx")
-        elif reuse_cached_dspark_graph and not can_rebuild_dspark:
-            # Allow offline graph refresh from cached dspark.onnx when raw safetensors are unavailable;
-            # normalize dspark.onnx back to BF16 KV for Step 1 if needed.
-            s_ds = cached_pkg / "dspark.onnx"
-            if s_ds.is_file() and not (out_dir / "dspark.onnx").is_file():
-                ds_m = onnx.load(str(s_ds), load_external_data=False)
-                for vi in list(ds_m.graph.input) + list(ds_m.graph.output):
-                    if vi.name.startswith(("past_key_values.", "present.")):
-                        vi.type.tensor_type.elem_type = TensorProto.BFLOAT16
-                for node in ds_m.graph.node:
-                    if node.op_type == "PagedAttention":
-                        if len(node.input) > 15:
-                            node.input[14] = ""
-                            node.input[15] = ""
-                        for attr in list(node.attribute):
-                            if attr.name in ("k_quant_type", "v_quant_type"):
-                                node.attribute.remove(attr)
-                onnx.save(ds_m, str(out_dir / "dspark.onnx"))
-        for copy_f in copy_files:
-            s_f = cached_pkg / copy_f
-            d_f = out_dir / copy_f
-            if s_f.is_file() and not d_f.is_file():
-                shutil.copy2(s_f, d_f)
+            copy_names.append("kv_scales_int8_per_channel.json")
+        for name in copy_names:
+            src = cached_pkg / name
+            dst = out_dir / name
+            if src.is_file() and not dst.is_file():
+                shutil.copy2(src, dst)
 
     device = torch.device("cuda:0")
     verify_gpu_prepacker_once(device)
-
     st_file = hf_dir / "model-00001-of-00001.safetensors"
     st = SafetensorsMmap(st_file) if st_file.is_file() else None
-    dspark_gr = MmapGgufReader(dspark_gguf.resolve()) if dspark_gguf.is_file() else None
-    weights_src = cached_pkg if (cached_pkg and cached_moe_matches and (cached_pkg / "model.onnx.data").is_file()) else out_dir
+    weights_src = cached_pkg if cached_pkg and cached_moe_matches and (cached_pkg / "model.onnx.data").is_file() else out_dir
     try:
         print(f"=== Step 1/3: Building CPU embedding + BF16-KV INT4 MatMulNBits + {moe_quant.upper()} QMoE baseline ===", flush=True)
         if not (out_dir / "embedding.onnx").is_file() or not (out_dir / "embedding.onnx.data").is_file():
             assert st is not None, "model-00001-of-00001.safetensors required when embedding.onnx is not cached"
             build_cpu_embedding_onnx(st, out_dir)
-        shared_inits, swa_visits, target_info = build_target_int4_onnx(
+        _, swa_visits, target_info = build_target_int4_onnx(
             hf_dir,
             st,
             out_dir,
@@ -2289,49 +1579,15 @@ def export_int4_int8kv_package(
             gptq_seqs=gptq_seqs,
             gptq_seq_len=gptq_seq_len,
         )
-        existing_ds_rows, _ = _dspark_rope_cache_info(out_dir / "dspark.onnx")
-        need_fresh_dspark = (
-            not (out_dir / "dspark.onnx").is_file()
-            or not (out_dir / "dspark.onnx.data").is_file()
-            or dspark_shortlist_vocab != 0
-            or _dspark_graph_has_shortlist(out_dir / "dspark.onnx")
-            or (existing_ds_rows < required_rope_rows and st is not None and dspark_gr is not None)
-        )
-        if need_fresh_dspark:
-            if st is None or dspark_gr is None:
-                raise ValueError("safetensors and dspark GGUF are required to rebuild dspark.onnx")
-            for stale_f in ("dspark.onnx", "dspark.onnx.data"):
-                if (out_dir / stale_f).is_file():
-                    (out_dir / stale_f).unlink()
-            dspark_info = build_dspark_int4_onnx(
-                st,
-                dspark_gr,
-                shared_inits,
-                target_info,
-                out_dir,
-                device,
-                rope_max_positions=rope_max_positions,
-                shortlist_vocab=dspark_shortlist_vocab,
-            )
-        else:
-            dspark_rope_theta = float(dspark_gr.metadata["dflash.rope.freq_base"]) if dspark_gr is not None else None
-            _ensure_dspark_rope_capacity(
-                out_dir / "dspark.onnx", out_dir, required_rope_rows, rope_theta=dspark_rope_theta
-            )
-            dspark_info = {"num_layers": 3, "num_kv_heads": 8, "head_dim": 128, "block_size": 8, "num_draft_tokens": 7, "selector_top_k": 16}
-
         base_cfg = make_int4_genai_config(
-            shared_inits, swa_visits, target_info, dspark_info, use_int8_kv=False, max_context_length=max_context_length
+            swa_visits, target_info, use_int8_kv=False, max_context_length=max_context_length
         )
         (out_dir / "genai_config.json").write_text(json.dumps(base_cfg, indent=2) + "\n", encoding="utf-8")
     finally:
-        if dspark_gr is not None:
-            dspark_gr.close()
         if st is not None:
             st.close()
     torch.cuda.empty_cache()
 
-    # Step 2/3: Run `kv_cache_calibration.py` on the BF16-KV baseline to produce `kv_scales_int8_per_channel.json`!
     scales_path = out_dir / "kv_scales_int8_per_channel.json"
     if not scales_path.is_file():
         print(f"=== Step 2/3: Calibrating INT8 per-channel KV scales ({calib_method}, {calib_num_seqs}x{calib_seq_len}) ===", flush=True)
@@ -2348,18 +1604,16 @@ def export_int4_int8kv_package(
             method=calib_method,
             target_seq=calib_seq_len,
             num_seqs=calib_num_seqs,
-            k_rotary_envelope=False,  # Inkling-2-Mini target uses relative distance bias, not RoPE
+            k_rotary_envelope=False,
         )
     else:
         print(f"=== Step 2/3: Reusing existing {scales_path} ===", flush=True)
 
     kv_scales = json.loads(scales_path.read_text(encoding="utf-8"))
-
-    # Step 3/3: Rebuild `model.onnx` + `genai_config.json` with INT8 per-channel KV cache (reusing `model.onnx.data`!)
     print(f"=== Step 3/3: Emitting final INT4 MatMulNBits + {moe_quant.upper()} QMoE + INT8-KV model.onnx & genai_config.json ===", flush=True)
     st2 = SafetensorsMmap(st_file) if st_file.is_file() else None
     try:
-        shared_inits, swa_visits, target_info = build_target_int4_onnx(
+        _, swa_visits, target_info = build_target_int4_onnx(
             hf_dir, st2, out_dir, device, kv_scales=kv_scales, cached_weights_dir=weights_src, moe_quant=moe_quant
         )
     finally:
@@ -2367,47 +1621,18 @@ def export_int4_int8kv_package(
             st2.close()
 
     final_cfg = make_int4_genai_config(
-        shared_inits, swa_visits, target_info, dspark_info, use_int8_kv=True, max_context_length=max_context_length
+        swa_visits, target_info, use_int8_kv=True, max_context_length=max_context_length
     )
     (out_dir / "genai_config.json").write_text(json.dumps(final_cfg, indent=2) + "\n", encoding="utf-8")
-
-    # Calibrate and apply INT8 per-channel KV cache to `dspark.onnx` as well!
-    from dspark_kv_calibration import apply_int8_kv_to_dspark_package, calibrate_dspark_kv_scales  # noqa: PLC0415
-
-    dspark_scales_path = out_dir / "dspark_kv_scales_int8_per_channel.json"
-    if not dspark_scales_path.is_file():
-        dspark_scales = calibrate_dspark_kv_scales(
-            out_dir,
-            out_json=dspark_scales_path,
-            method=calib_method,
-            num_seqs=calib_num_seqs,
-            target_seq=calib_seq_len,
-            ort_lib_dir=ort_lib_dir,
-            plugin_dll=plugin_dll,
-        )
-    else:
-        dspark_scales = json.loads(dspark_scales_path.read_text(encoding="utf-8"))
-    is_256k = max_context_length >= 262144
-    apply_int8_kv_to_dspark_package(
-        out_dir,
-        dspark_scales,
-        num_blocks_24g=1410 if is_256k else 705,
-        label_24g="256k" if is_256k else "128k",
-    )
-
     manifest = {
         "variant": f"{moe_quant.upper()}_QMoE_INT4_MatMulNBits_INT8KV_CpuEmbed",
         "moe_quant": moe_quant,
         "weight_quant_method": quant_method,
         "hf_source": str(hf_dir),
-        "dspark_source": str(dspark_gguf),
         "kv_cache_scheme": "int8_per_channel",
         "kv_scale_file": "kv_scales_int8_per_channel.json",
-        "dspark_kv_cache_scheme": "int8_per_channel",
-        "dspark_kv_scale_file": "dspark_kv_scales_int8_per_channel.json",
         "kv_calibration_method": calib_method,
         "model_data_bytes": (out_dir / "model.onnx.data").stat().st_size,
-        "dspark_data_bytes": (out_dir / "dspark.onnx.data").stat().st_size,
         "embedding_data_bytes": (out_dir / "embedding.onnx.data").stat().st_size,
     }
     (out_dir / "package_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
@@ -2418,9 +1643,8 @@ def export_int4_int8kv_package(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hf-dir", required=True, help="Path to Inkling-2-Mini HF model directory")
-    parser.add_argument("--dspark-gguf", required=True, help="Path to DSpark GGUF file")
     parser.add_argument("--cached-pkg-dir", default="", help="Optional existing INT4/NVFP4 package dir to reuse prepacked weights from")
-    parser.add_argument("--reuse-kv-scales", action="store_true", help="Reuse cached KV scale JSON files from --cached-pkg-dir")
+    parser.add_argument("--reuse-kv-scales", action="store_true", help="Reuse the cached target KV scale JSON from --cached-pkg-dir")
     parser.add_argument("--out-dir", required=True, help="Output package directory")
     parser.add_argument("--moe-quant", default="nvfp4", choices=["nvfp4", "int4"])
     parser.add_argument("--ort-lib-dir", default=os.environ.get("ORT_LIB_DIR", ""))
@@ -2432,16 +1656,9 @@ def main() -> None:
     parser.add_argument("--calib-seq-len", type=int, default=1024)
     parser.add_argument("--calib-num-seqs", type=int, default=24)
     parser.add_argument("--rope-max-positions", type=int, default=262400)
-    parser.add_argument(
-        "--dspark-shortlist-vocab",
-        type=int,
-        default=0,
-        help="SuperBPE shortlist size: 0 for full vocabulary, otherwise a multiple of 64 that fits all special tokens.",
-    )
     args = parser.parse_args()
     export_int4_int8kv_package(
         Path(args.hf_dir),
-        Path(args.dspark_gguf),
         Path(args.out_dir),
         ort_lib_dir=args.ort_lib_dir,
         plugin_dll=args.plugin,
@@ -2455,7 +1672,6 @@ def main() -> None:
         calib_seq_len=args.calib_seq_len,
         calib_num_seqs=args.calib_num_seqs,
         rope_max_positions=args.rope_max_positions,
-        dspark_shortlist_vocab=args.dspark_shortlist_vocab,
     )
 
 

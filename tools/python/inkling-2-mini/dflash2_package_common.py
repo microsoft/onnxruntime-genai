@@ -769,7 +769,7 @@ def build_runtime_profiles(expert_bytes_total: int, *, low_vram_cuda_graph: bool
     - Plentiful VRAM (32+ GB discrete, 32+ GB integrated free): FP16 KV (`model.onnx`), pure GPU
       without MoE offload.
     The base config enables CUDA graphs; the 12g/16g offload profiles turn them off unless `low_vram_cuda_graph`
-    (only IQ4_XS hybrid CPU decode was validated under capture), as the GGUF DSpark exporter does.
+    (only IQ4_XS hybrid CPU decode was validated under capture).
     """
     # Scale elastic reclaim with expert footprint (EXL3 3.10 ~8.6 GiB, EXL3 3.60 ~10 GiB, GGUF Q3/IQ4 ~11.4-13.1 GiB, Q4_K_M ~13.8 GiB)
     if expert_bytes_total > 13.4 * (1024**3):
