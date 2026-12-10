@@ -60,141 +60,29 @@ def test_optional_torch_fails_explicitly_without_touching_packages(tmp_path: Pat
     marker = out / "keep"
     marker.write_text("unchanged", encoding="utf-8")
     with pytest.raises(RuntimeError, match="PyTorch is required"):
-        bpg.export_variant("test", tmp_path / "target.gguf", tmp_path / "draft.gguf", tmp_path / "hf", out)
+        bpg.export_variant("test", tmp_path / "target.gguf", tmp_path / "hf", out)
     with pytest.raises(RuntimeError, match="PyTorch is required"):
-        bpi.export_int4_int8kv_package(tmp_path / "hf", tmp_path / "draft.gguf", out, ort_lib_dir="", plugin_dll="")
+        bpi.export_int4_int8kv_package(tmp_path / "hf", out, ort_lib_dir="", plugin_dll="")
     with pytest.raises(RuntimeError, match="PyTorch is required"):
         dkv.calibrate_dspark_kv_scales(out)
     assert marker.read_text(encoding="utf-8") == "unchanged"
 
-    class DraftMetadata:
-        def __init__(self):
-            self.metadata = {"dflash.vocab_size_unpadded": 128}
 
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_args):
-            return None
-
-    monkeypatch.setattr(bpg, "torch", object())
-    monkeypatch.setattr(bpg, "MmapGgufReader", lambda _path: DraftMetadata())
-    for invalid_size in (-64, 128):
-        with pytest.raises(ValueError, match="dspark_shortlist_vocab"):
-            bpg.export_variant(
-                "test", tmp_path / "target.gguf", tmp_path / "draft.gguf", tmp_path / "hf", out,
-                dspark_shortlist_vocab=invalid_size,
-            )
-        assert marker.read_text(encoding="utf-8") == "unchanged"
-
-    hf = tmp_path / "hf"
-    hf.mkdir()
-    (hf / "tokenizer.json").write_text(json.dumps({"added_tokens": [{"id": 5}]}), encoding="utf-8")
-    monkeypatch.setattr(bpi, "torch", object())
-    monkeypatch.setitem(bpi.validate_dspark_shortlist_request.__globals__, "MmapGgufReader", lambda _path: DraftMetadata())
-    with pytest.raises(ValueError, match="cannot include all 65 special token IDs"):
-        bpg.export_variant("test", tmp_path / "target.gguf", tmp_path / "draft.gguf", hf, out, dspark_shortlist_vocab=64)
-    with pytest.raises(ValueError, match="cannot include all 65 special token IDs"):
-        bpi.export_int4_int8kv_package(hf, tmp_path / "draft.gguf", out, ort_lib_dir="", plugin_dll="", dspark_shortlist_vocab=64)
-    assert marker.read_text(encoding="utf-8") == "unchanged"
-
-
-def test_dspark_rope_cache_validation_and_extension(tmp_path: Path):
-    bpi = _load_tool_module("inkling2_build_package_int4", "build_package_int4.py")
-
-    half_dim = 64
-    head_dim = half_dim * 2
-    rope_theta = 10000.0
-    inv_freq = 1.0 / (rope_theta ** (np.arange(0, head_dim, 2, dtype=np.float64) / head_dim))
-    pos = np.arange(131072, dtype=np.float64)[:, None]
-    freqs = pos * inv_freq[None, :]
-
-    blob = bpi.ExternalBlobWriter(tmp_path, "dspark.onnx.data")
-    cos_tp = blob.write_bf16(np.cos(freqs).astype(np.float32), "dspark.cos_cache")
-    sin_tp = blob.write_bf16(np.sin(freqs).astype(np.float32), "dspark.sin_cache")
-    blob.close()
-
-    graph = helper.make_graph([], "dspark_test", [], [], [cos_tp, sin_tp])
-    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 21)])
-    dspark_onnx = tmp_path / "dspark.onnx"
-    onnx.save(model, str(dspark_onnx))
-
-    rows, hdim = bpi._dspark_rope_cache_info(dspark_onnx)
-    assert (rows, hdim) == (131072, 64)
-
-    # Extend offline without rope_theta by recovering inv_freq from row 1 of BF16 external data
-    bpi._ensure_dspark_rope_capacity(dspark_onnx, tmp_path, 262400)
-    rows_after, hdim_after = bpi._dspark_rope_cache_info(dspark_onnx)
-    assert (rows_after, hdim_after) == (262400, 64)
-    assert (tmp_path / "dspark_rope_256k.data").stat().st_size == 2 * 262400 * 64 * 2
-
-    # Unreadable external data without rope_theta must be rejected instead of emitting stale 128K RoPE
-    bad_dir = tmp_path / "missing_ext"
-    bad_dir.mkdir()
-    onnx.save(model, str(bad_dir / "dspark.onnx"))
-    with pytest.raises(ValueError, match="RoPE rows"):
-        bpi._ensure_dspark_rope_capacity(bad_dir / "dspark.onnx", bad_dir, 262400)
-
-
-def test_int4_256k_config_and_dspark_int8kv_preserve_1410_blocks(tmp_path: Path):
+def test_int4_256k_config_preserves_target_capacity():
     bpi = _load_tool_module("inkling2_build_package_int4_cfg", "build_package_int4.py")
-    dkv = _load_tool_module("inkling2_dspark_kv_calibration", "dspark_kv_calibration.py")
-
-    blob = bpi.ExternalBlobWriter(tmp_path, "shared.data")
-    w_tp = blob.write_raw(b"\x00" * 16, TensorProto.UINT8, [1, 1, 16], "lm_head.MatMul.weight_Q4")
-    s_tp = blob.write_raw(b"\x00" * 2, TensorProto.BFLOAT16, [1, 1], "lm_head.MatMul.weight_scales")
-    blob.close()
 
     cfg = bpi.make_int4_genai_config(
-        {"lm_head.MatMul.weight_Q4": w_tp, "lm_head.MatMul.weight_scales": s_tp},
         swa_visits=[0, 1],
         target_info={"unpadded_vocab": 1024, "head_dim": 128, "hidden_size": 2048, "num_heads": 16, "num_kv_heads": 8, "sliding_window": 1024},
-        dspark_info={"num_layers": 3, "num_kv_heads": 8, "head_dim": 128, "block_size": 8, "num_draft_tokens": 7, "selector_top_k": 16},
         use_int8_kv=True,
         max_context_length=262144,
     )
     assert cfg["engine"]["dynamic_batching"]["num_blocks"] == 1410
+    assert "dflash2" not in cfg["model"]
+    assert "speculative" not in cfg
     p24 = next(p for p in cfg["runtime_profiles"] if p["id"].startswith("gpu-24g-"))
     assert p24["id"] == "gpu-24g-256k"
     assert p24["overlay"]["engine"]["dynamic_batching"]["num_blocks"] == 1410
-
-    (tmp_path / "genai_config.json").write_text(json.dumps(cfg), encoding="utf-8")
-    pa_nodes = []
-    g_in = []
-    g_out = []
-    for i in range(3):
-        g_in.append(helper.make_tensor_value_info(f"past_key_values.{i}.key", TensorProto.BFLOAT16, ["b", 256, 8, 128]))
-        g_in.append(helper.make_tensor_value_info(f"past_key_values.{i}.value", TensorProto.BFLOAT16, ["b", 256, 8, 128]))
-        g_out.append(helper.make_tensor_value_info(f"present.{i}.key", TensorProto.BFLOAT16, ["b", 256, 8, 128]))
-        g_out.append(helper.make_tensor_value_info(f"present.{i}.value", TensorProto.BFLOAT16, ["b", 256, 8, 128]))
-        pa_nodes.append(
-            helper.make_node(
-                "PagedAttention",
-                [f"q{i}", f"k{i}", f"v{i}", f"past_key_values.{i}.key", f"past_key_values.{i}.value"],
-                [f"o{i}", f"present.{i}.key", f"present.{i}.value"],
-                domain="com.microsoft",
-            )
-        )
-    ds_model = helper.make_model(
-        helper.make_graph(pa_nodes, "dspark_pa", g_in, g_out),
-        opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)],
-    )
-    onnx.save(ds_model, str(tmp_path / "dspark.onnx"))
-
-    scales = {
-        "num_kv_heads": 8,
-        "head_size": 128,
-        "scales": {
-            "k_scales": [[1.0] * (8 * 128) for _ in range(3)],
-            "v_scales": [[1.0] * (8 * 128) for _ in range(3)],
-        },
-    }
-    dkv.apply_int8_kv_to_dspark_package(tmp_path, scales, num_blocks_24g=1410, label_24g="256k")
-    rewritten = json.loads((tmp_path / "genai_config.json").read_text(encoding="utf-8"))
-    assert rewritten["engine"]["dynamic_batching"]["num_blocks"] == 1410
-    p24_after = next(p for p in rewritten["runtime_profiles"] if p["id"].startswith("gpu-24g-"))
-    assert p24_after["id"] == "gpu-24g-256k"
-    assert p24_after["overlay"]["engine"]["dynamic_batching"]["num_blocks"] == 1410
 
 
 def test_validate_and_bench_session_cap_and_profile_resolution():
@@ -480,20 +368,13 @@ def test_runtime_profiles_cuda_graph_and_pure_gpu_48g():
         "num_kv_heads": 8,
         "sliding_window": 1024,
     }
-    dspark_info = {
-        "num_layers": 3,
-        "num_kv_heads": 8,
-        "head_dim": 128,
-        "block_size": 8,
-        "num_draft_tokens": 7,
-        "selector_top_k": 16,
-        "shares_lm_head": False,
-    }
     for variant, expected_graph in (("UD-IQ4_XS", None), ("UD-IQ2_XXS", "0")):
         config = bpg.make_genai_config(
-            {}, [0, 1], target_info, dspark_info,
+            {}, [0, 1], target_info,
             variant_name=variant, target_gguf_bytes=13_000_000_000, cpu_embed=True, use_int8_kv=True,
         )
+        assert "dflash2" not in config["model"]
+        assert "speculative" not in config
         cuda_opts = config["model"]["decoder"]["session_options"]["provider_options"][0]["cuda"]
         assert cuda_opts["enable_cuda_graph"] == "1"
         by_id = {p["id"]: p for p in config["runtime_profiles"]}
@@ -683,100 +564,3 @@ def test_superbpe_shortlist_vocab_map_and_offline_package_conversion(tmp_path: P
     with pytest.raises(ValueError, match="already has a dspark vocabulary shortlist"):
         dkv.apply_dspark_shortlist_to_package(dst_pkg, tmp_path / "second_conversion", shortlist_vocab=128)
     assert not (tmp_path / "second_conversion").exists()
-
-
-def test_full_vocab_export_rejects_or_rebuilds_shortlisted_cached_graph(tmp_path: Path, monkeypatch):
-    bpi = _load_tool_module("inkling2_bpi_shortlist_rebuild", "build_package_int4.py")
-    cached = tmp_path / "cached"
-    out = tmp_path / "out"
-    hf = tmp_path / "hf"
-    for path in (cached, out, hf):
-        path.mkdir()
-    markov = helper.make_node(
-        "InklingMarkovHead", ["base", "ctx", "ids", "w1", "rnn", "fold", "bias", "map"], ["ids_out", "scores"]
-    )
-    onnx.save(helper.make_model(helper.make_graph([markov], "cached", [], [])), str(cached / "dspark.onnx"))
-    (cached / "dspark.onnx.data").write_bytes(b"cached data")
-    with pytest.raises(ValueError, match="required to rebuild the requested dspark vocabulary"):
-        bpi.export_int4_int8kv_package(
-            hf, tmp_path / "missing.gguf", out, ort_lib_dir="", plugin_dll="", cached_pkg_dir=cached
-        )
-    assert (cached / "dspark.onnx.data").read_bytes() == b"cached data"
-
-    onnx.save(helper.make_model(helper.make_graph([markov], "existing", [], [])), str(out / "dspark.onnx"))
-    (out / "dspark.onnx.data").write_bytes(b"existing data")
-    with pytest.raises(ValueError, match="required to rebuild the requested dspark vocabulary"):
-        bpi.export_int4_int8kv_package(hf, tmp_path / "missing.gguf", out, ort_lib_dir="", plugin_dll="")
-    assert (out / "dspark.onnx.data").read_bytes() == b"existing data"
-
-    (hf / "model-00001-of-00001.safetensors").touch()
-    dspark_gguf = tmp_path / "dspark.gguf"
-    dspark_gguf.touch()
-    (out / "embedding.onnx").touch()
-    (out / "embedding.onnx.data").touch()
-    monkeypatch.setattr(bpi, "verify_gpu_prepacker_once", lambda device: None)
-    monkeypatch.setattr(bpi, "SafetensorsMmap", lambda path: SimpleNamespace(close=lambda: None))
-    monkeypatch.setattr(bpi, "MmapGgufReader", lambda path: SimpleNamespace(close=lambda: None))
-    monkeypatch.setattr(bpi, "build_target_int4_onnx", lambda *args, **kwargs: ({}, [], {}))
-    monkeypatch.setattr(bpi, "_dspark_rope_cache_info", lambda path: (262400, 64))
-
-    class RebuildCalledError(Exception):
-        pass
-
-    def rebuild(*args, **kwargs):
-        assert kwargs["shortlist_vocab"] == 0
-        raise RebuildCalledError
-
-    monkeypatch.setattr(bpi, "build_dspark_int4_onnx", rebuild)
-    with pytest.raises(RebuildCalledError):
-        bpi.export_int4_int8kv_package(hf, dspark_gguf, out, ort_lib_dir="", plugin_dll="")
-
-    with pytest.raises(ValueError, match="positive multiple of 64"):
-        bpi.export_int4_int8kv_package(
-            hf, dspark_gguf, out, ort_lib_dir="", plugin_dll="", dspark_shortlist_vocab=-64
-        )
-
-
-def test_full_vocab_export_reuses_cache_when_only_safetensors_exist(tmp_path: Path, monkeypatch):
-    bpi = _load_tool_module("inkling2_bpi_partial_sources", "build_package_int4.py")
-    cached, out, hf = (tmp_path / name for name in ("cached", "out", "hf"))
-    for path in (cached, out, hf):
-        path.mkdir()
-    (hf / "model-00001-of-00001.safetensors").touch()
-    for name in ("embedding.onnx", "embedding.onnx.data", "dspark.onnx.data"):
-        (cached / name).write_bytes(b"cached")
-    markov = helper.make_node("InklingMarkovHead", ["base", "ctx", "ids", "w1", "rnn", "fold", "bias"], ["ids_out"])
-    attention = helper.make_node(
-        "PagedAttention", [f"input_{i}" for i in range(16)], ["present.0.key"], k_quant_type=1, v_quant_type=1
-    )
-    graph = helper.make_graph(
-        [markov, attention], "cached",
-        [helper.make_tensor_value_info("past_key_values.0.key", TensorProto.INT8, [1])],
-        [helper.make_tensor_value_info("present.0.key", TensorProto.INT8, [1])],
-    )
-    onnx.save(helper.make_model(graph), str(cached / "dspark.onnx"))
-    monkeypatch.setattr(bpi, "verify_gpu_prepacker_once", lambda device: None)
-    monkeypatch.setattr(bpi, "SafetensorsMmap", lambda path: SimpleNamespace(close=lambda: None))
-    monkeypatch.setattr(bpi, "build_target_int4_onnx", lambda *args, **kwargs: ({}, [], {}))
-    monkeypatch.setattr(bpi, "_dspark_rope_cache_info", lambda path: (262400, 64))
-    monkeypatch.setattr(bpi, "_ensure_dspark_rope_capacity", lambda *args, **kwargs: None)
-
-    class ReusedCacheError(Exception):
-        pass
-
-    def finish_after_cache_reuse(*_args, **_kwargs):
-        raise ReusedCacheError
-
-    monkeypatch.setattr(bpi, "make_int4_genai_config", finish_after_cache_reuse)
-    with pytest.raises(ReusedCacheError):
-        bpi.export_int4_int8kv_package(
-            hf, tmp_path / "missing.gguf", out, ort_lib_dir="", plugin_dll="", cached_pkg_dir=cached
-        )
-    reused = onnx.load(str(out / "dspark.onnx"), load_external_data=False)
-    assert reused.graph.input[0].type.tensor_type.elem_type == TensorProto.BFLOAT16
-    assert reused.graph.output[0].type.tensor_type.elem_type == TensorProto.BFLOAT16
-    node = next(n for n in reused.graph.node if n.op_type == "PagedAttention")
-    assert node.input[14] == node.input[15] == ""
-    assert not node.attribute
-    original = onnx.load(str(cached / "dspark.onnx"), load_external_data=False)
-    assert original.graph.input[0].type.tensor_type.elem_type == TensorProto.INT8
