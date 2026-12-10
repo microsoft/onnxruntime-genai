@@ -92,7 +92,9 @@ ScenarioExecutionOutput LongPrefillScenario::Execute(const ScenarioConfig& confi
       turn_options->SetSeed(kRandomSeed);
     }
     turn_options->SetMaxGeneratedTokens(static_cast<uint64_t>(config.generation_tokens));
-    turn_options->SetMinGeneratedTokens(static_cast<uint64_t>(config.generation_tokens));
+    if (config.generation_tokens > 1) {
+      turn_options->SetMinGeneratedTokens(static_cast<uint64_t>(config.generation_tokens));
+    }
     request->BeginTurn(
         prompt_tokens->SequenceData(0), prompt_token_count,
         turn_options.get());
