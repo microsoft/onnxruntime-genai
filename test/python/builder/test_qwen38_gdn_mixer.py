@@ -370,12 +370,12 @@ def test_ort_cuda_execution_parity(gdn_mixer, merged, transpose, seq_len, capaci
 
     def create_session(model):
         try:
-            session = ort.InferenceSession(model.SerializeToString(), providers=["CUDAExecutionProvider"])
+            return ort.InferenceSession(model.SerializeToString(), providers=["CUDAExecutionProvider"])
         except Exception as exc:
             if not any(marker in str(exc) for marker in missing_op_markers):
                 raise
             pytest.skip(f"Required GDN contrib ops unavailable in onnxruntime: {exc}")
-        return session
+            raise AssertionError("pytest.skip returned") from exc
 
     orig_sess = create_session(original)
     fused_sess = create_session(fused)
