@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 #include "generator/generators.h"
 #include "cpu_embedding.h"
+#include "ep/cuda/kernels.h"
 #include "env_utils.h"
 
 #include <algorithm>
@@ -251,7 +252,7 @@ DeviceBuffer* CpuEmbedding::Workspace::PrepareGpuIds(std::span<const int64_t> id
   }
   std::memcpy(gpu_ids_buffer_->p_cpu_, ids.data(), bytes);
   gpu_ids_buffer_->CopyCpuRangeToDevice(0, bytes);
-  if (bytes > 64) {
+  if (bytes > cuda::kMaxStoreBytes) {
     gpu_ids_pending_ = true;
   }
   return gpu_ids_buffer_.get();
