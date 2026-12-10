@@ -1707,6 +1707,8 @@ void Qwen4GraphEngine::BuildTarget() {
     } else if (StartsWith(name, "past_key_values.")) {
       const size_t dot = name.find('.', 16);
       const std::string suffix = name.substr(dot + 1);
+      // Runtime-format side planes are stores like the caches: their present.<L>.key_side / value_side outputs (ORT
+      // DynamicSparseAttention outputs 4 / 5) bind in place over the same buffer below, so no copy is made.
       if (suffix == "key" || suffix == "value" || suffix == "key_side" || suffix == "value_side")
         kinds[name] = Kind::kStore;
       else if (suffix == "index_key")
