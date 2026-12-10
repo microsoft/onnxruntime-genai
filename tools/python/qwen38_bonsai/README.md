@@ -1,6 +1,6 @@
 # PrismML Ternary Bonsai 2.5 27B (`PTQ1_0`) ONNX Export
 
-`build_package_gguf.py` exports `prism-ml/Ternary-Bonsai-2.5-27B-GGUF` (`PTQ1_0` and `PTQ1_0-mtp`)
+`build_package_bonsai_gguf.py` exports `prism-ml/Ternary-Bonsai-2.5-27B-GGUF` (`PTQ1_0` and `PTQ1_0-mtp`)
 to an ONNX Runtime GenAI package (`model.type = "qwen3_5_text"`) using:
 
 - `com.microsoft::GatherPacked` (`packed_type = 143` `PTQ1_0`) + `com.microsoft::FastWalshHadamard` (`post_scale = signs_5120`, `block_size = 1024`) for the Hadamard-latent token embedding table (`token_embd.weight`).
@@ -11,12 +11,12 @@ to an ONNX Runtime GenAI package (`model.type = "qwen3_5_text"`) using:
 
 ```powershell
 # Base PTQ1_0 target package (synthesizes tokenizer.json from GGUF metadata automatically):
-python .\build_package_gguf.py `
+python .\build_package_bonsai_gguf.py `
   --gguf D:\git\Ternary-Bonsai-2.5-27B-GGUF\Ternary-Bonsai-2.5-27B-PTQ1_0.gguf `
   --output D:\models\Ternary-Bonsai-2.5-27B-PTQ1_0-ONNX
 
 # MTP variant (builds both model.onnx and mtp.onnx):
-python .\build_package_gguf.py `
+python .\build_package_bonsai_gguf.py `
   --gguf D:\git\Ternary-Bonsai-2.5-27B-GGUF\Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf `
   --output D:\models\Ternary-Bonsai-2.5-27B-PTQ1_0-MTP-ONNX
 ```
@@ -27,5 +27,5 @@ input GGUF file or tokenizer directory.
 ## Unit tests
 
 ```powershell
-python -m unittest -v test_build_package_gguf
+python -m unittest -v test_build_package_bonsai_gguf
 ```
