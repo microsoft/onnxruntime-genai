@@ -161,7 +161,6 @@ def _depends_on_removed(g: _Graph, input_names: list[str], removed_ids: set[int]
 
 def _topological_sort(graph: onnx.GraphProto, nodes: list[onnx.NodeProto]) -> list[onnx.NodeProto]:
     """Stable topological sort preserving original relative order whenever dependencies permit."""
-    node_idx = {id(n): i for i, n in enumerate(nodes)}
     producer: dict[str, int] = {}
     for i, node in enumerate(nodes):
         for out in node.output:

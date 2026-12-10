@@ -362,12 +362,18 @@ def test_ort_cuda_execution_parity(gdn_mixer, merged, transpose, seq_len, capaci
     fused.CopyFrom(original)
     assert gdn_mixer.fuse_gated_delta_net_mixer(fused) == 1
 
-    try:
-        orig_sess = ort.InferenceSession(original.SerializeToString(), providers=["CUDAExecutionProvider"])
-        fused_sess = ort.InferenceSession(fused.SerializeToString(), providers=["CUDAExecutionProvider"])
-    except Exception as exc:
-        pytest.skip(f"Required GDN contrib ops unavailable in onnxruntime: {exc}")
-    if "CUDAExecutionProvider" not in orig_sess.get_providers() or "CUDAExecutionProvider" not in fused_sess.get_providers():
+    def create_session(model):
+        try:
+            return ort.InferenceSession(model.SerializeToString(), providers=["CUDAExecutionProvider"])
+        except Exception as exc:
+            pytest.skip(f"Required GDN contrib ops unavailable in onnxruntime: {exc}")
+
+    orig_sess = create_session(original)
+    fused_sess = create_session(fused)
+    if (
+        "CUDAExecutionProvider" not in orig_sess.get_providers()
+        or "CUDAExecutionProvider" not in fused_sess.get_providers()
+    ):
         pytest.skip("CUDAExecutionProvider could not be activated")
 
     batch = 1
