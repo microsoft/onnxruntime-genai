@@ -488,7 +488,8 @@ def build_target_onnx(
                         [f"{vp}/in_qkv"],
                         name=f"{vp}/attn_res",
                         domain="com.microsoft",
-                        eps=eps,
+                        epsilon=eps,
+                        output_norm_epsilon=eps,
                     )
                 )
                 in_q = in_k = in_v = f"{vp}/in_qkv"
@@ -501,7 +502,8 @@ def build_target_onnx(
                         [in_q, in_k, in_v],
                         name=f"{vp}/attn_res",
                         domain="com.microsoft",
-                        eps=eps,
+                        epsilon=eps,
+                        output_norm_epsilon=eps,
                     )
                 )
         else:
@@ -514,7 +516,8 @@ def build_target_onnx(
                         [mix0],
                         name=f"{vp}/attn_res",
                         domain="com.microsoft",
-                        eps=eps,
+                        epsilon=eps,
+                        output_norm_epsilon=eps,
                     )
                 )
                 raw_ins = [mix0, mix0, mix0]
@@ -528,7 +531,8 @@ def build_target_onnx(
                         raw_ins,
                         name=f"{vp}/attn_res",
                         domain="com.microsoft",
-                        eps=eps,
+                        epsilon=eps,
+                        output_norm_epsilon=eps,
                     )
                 )
                 norm_names = [f"phys.{ip}.q_norm_1d", f"phys.{ip}.k_norm_1d", f"phys.{ip}.v_norm_1d"]
@@ -548,7 +552,8 @@ def build_target_onnx(
                         [ctrl_outs[j]],
                         name=f"{vp}/ctrl_{j}",
                         domain="com.microsoft",
-                        eps=eps,
+                        epsilon=eps,
+                        output_norm_epsilon=eps,
                     )
                 )
             in_q, in_k, in_v = ctrl_outs
@@ -755,7 +760,8 @@ def build_target_onnx(
                     [cur_m],
                     name=f"{vp}/ffn_res",
                     domain="com.microsoft",
-                    eps=eps,
+                    epsilon=eps,
+                    output_norm_epsilon=eps,
                 )
             )
         else:
@@ -768,7 +774,8 @@ def build_target_onnx(
                     [mix_m],
                     name=f"{vp}/ffn_res",
                     domain="com.microsoft",
-                    eps=eps,
+                    epsilon=eps,
+                    output_norm_epsilon=eps,
                 )
             )
             nodes.append(
@@ -784,7 +791,8 @@ def build_target_onnx(
                     [cur_m],
                     name=f"{vp}/ctrl_3",
                     domain="com.microsoft",
-                    eps=eps,
+                    epsilon=eps,
+                    output_norm_epsilon=eps,
                 )
             )
 
@@ -900,7 +908,8 @@ def build_target_onnx(
                         msgs_4,
                         name=f"/loop_p{p_idx}_ip{ip}/msg_mix",
                         domain="com.microsoft",
-                        eps=eps,
+                        epsilon=eps,
+                        output_norm_epsilon=eps,
                     )
                 )
             cur = emit_visit(ip, visit_idx, cur, blocks_list, msgs_4)
@@ -920,7 +929,8 @@ def build_target_onnx(
             ["final.hidden"],
             name="/output/attn_res_norm",
             domain="com.microsoft",
-            eps=eps,
+            epsilon=eps,
+            output_norm_epsilon=eps,
         )
     )
     aux_taps.append("final.hidden")
