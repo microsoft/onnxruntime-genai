@@ -385,6 +385,16 @@ void ApplyRuntimeProfileForSelectedDevice(Config& config, DeviceInterface& devic
   size_t available_device_memory_bytes{};
   size_t total_device_memory_bytes{};
   device.GetAvailableMemory(available_device_memory_bytes, total_device_memory_bytes);
+  // On Windows WDDM unified-memory GPUs, cudaMemGetInfo includes shared system memory. Prefer dedicated
+  // video memory (DXGI DedicatedVideoMemory) when available and smaller than the combined total.
+  if (const auto dedicated_bytes = device.GetDedicatedMemoryBytes();
+      dedicated_bytes && *dedicated_bytes > 0 && *dedicated_bytes < total_device_memory_bytes) {
+    const size_t used_bytes = total_device_memory_bytes > available_device_memory_bytes
+                                  ? total_device_memory_bytes - available_device_memory_bytes
+                                  : 0;
+    total_device_memory_bytes = *dedicated_bytes;
+    available_device_memory_bytes = *dedicated_bytes > used_bytes ? *dedicated_bytes - used_bytes : 0;
+  }
   std::optional<bool> is_integrated;
   // A forced profile is selected whatever the device facts are, so it does not need the integrated-device query, and a
   // failure of that query must not drop it.
