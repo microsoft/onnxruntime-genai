@@ -9,21 +9,25 @@ import argparse
 import copy
 import json
 import os
-from pathlib import Path
 import shutil
 import sys
 import time
+from pathlib import Path
 
 import onnx
-from onnx import TensorProto, helper
 import onnx_ir as ir
 import safetensors.torch as st
+from onnx import TensorProto, helper
 
+TOOLS_PYTHON = Path(__file__).resolve().parents[1]
+if str(TOOLS_PYTHON) not in sys.path:
+    sys.path.insert(0, str(TOOLS_PYTHON))
 GENAI_PY_MODELS = Path(__file__).resolve().parents[3] / "src" / "python" / "py" / "models"
 if str(GENAI_PY_MODELS) not in sys.path:
     sys.path.insert(0, str(GENAI_PY_MODELS))
 
 from builders.ubtree import UBTreeBuilder  # noqa: E402
+from qwen38_flash_next.package_paths import reject_output_overlap  # noqa: E402
 
 STATE_UPDATE_CAPACITY = 32
 GDN_TRANSITION_WIDTH = 48 + 16 * 128 + 48 * 128  # 8240 floats per transition
@@ -415,6 +419,17 @@ def main() -> None:
     ap.add_argument("--dst-exl3-pkg", type=Path, default=None, help="Optional output EXL3 UBTree ONNX package directory")
     ap.add_argument("--embedding-safetensors", type=Path, default=None, help="Optional embedding.safetensors path")
     args = ap.parse_args()
+
+    inputs = {
+        "--ubtree-ckpt": args.ubtree_ckpt,
+        "--target-bf16-dir": args.target_bf16_dir,
+        "--src-int4-pkg": args.src_int4_pkg,
+        "--src-exl3-pkg": args.src_exl3_pkg,
+        "--embedding-safetensors": args.embedding_safetensors,
+    }
+    reject_output_overlap(args.dst_int4_pkg, inputs)
+    if args.src_exl3_pkg and args.dst_exl3_pkg:
+        reject_output_overlap(args.dst_exl3_pkg, {**inputs, "--dst-int4-pkg": args.dst_int4_pkg})
 
     t0 = time.perf_counter()
     emb_path = args.embedding_safetensors or (args.src_exl3_pkg / "embedding.safetensors" if args.src_exl3_pkg else None)

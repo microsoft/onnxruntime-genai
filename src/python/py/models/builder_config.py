@@ -1424,17 +1424,19 @@ def validate_runtime_config(runtime_config: dict[str, Any], generated_config: di
             raise ValueError("runtime_config.speculative.max_draft_tokens must be an integer between 1 and 31")
         generated_model = generated_config.get("model", {})
         capacities = []
+        tree_mode = False
         for name, component in generated_model.items():
             if not isinstance(component, dict):
                 continue
             tree_budget = component.get("tree_budget")
             if name in {"dflash2", "ubtree"} and type(tree_budget) is int and tree_budget > 0:
                 capacities.append(tree_budget)
+                tree_mode = True
             elif isinstance(component.get("num_draft_tokens"), int):
                 capacities.append(component["num_draft_tokens"])
         decoder_capacity = generated_model.get("decoder", {}).get("state_update_capacity")
         if isinstance(decoder_capacity, int) and decoder_capacity > 0:
-            capacities.append(decoder_capacity)
+            capacities.append(decoder_capacity - 1 if tree_mode else decoder_capacity)
         has_dynamic_mtp = isinstance(generated_model.get("mtp"), dict)
         if not capacities and not has_dynamic_mtp:
             raise ValueError("runtime_config references absent speculative configuration")

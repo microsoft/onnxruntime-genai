@@ -2059,7 +2059,12 @@ def test_runtime_rejects_invalid_snapshot_byte_limits(in_profile, tier, invalid)
         ({"decoder": {}, "dflash2": {"num_draft_tokens": 4}}, 4, None),
         ({"decoder": {"state_update_capacity": 3}, "dspark": {"num_draft_tokens": 7}}, 3, None),
         ({"decoder": {}, "mtp": {}}, 16, None),
-        ({"decoder": {"state_update_capacity": 31}, "dflash2": {"num_draft_tokens": 7, "tree_budget": 31}}, 31, None),
+        ({"decoder": {"state_update_capacity": 32}, "dflash2": {"num_draft_tokens": 7, "tree_budget": 31}}, 31, None),
+        (
+            {"decoder": {"state_update_capacity": 31}, "ubtree": {"num_draft_tokens": 7, "tree_budget": 31}},
+            31,
+            "exported drafter/state capacity",
+        ),
         (
             {"decoder": {}, "ubtree": {"num_draft_tokens": 7, "tree_budget": 15}},
             16,
