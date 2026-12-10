@@ -668,9 +668,11 @@ def test_procedural_graph_builders_emit_complete_onnx_models_without_templates(b
     assert len(df_m.graph.node) == 310
     assert [o.name for o in df_m.graph.output[:2]] == ["draft_candidate_ids", "draft_scores"]
 
-    # 3. Procedural 48-layer model.onnx
+    # 3. Procedural 48-layer model.onnx (12 QSA layers emit fused DSA directly, -48 nodes vs unfused 958)
     target_m = gb.build_target_model_proto({}, {})
-    assert len(target_m.graph.node) == 958
+    assert len(target_m.graph.node) == 910
+    assert sum(n.op_type == "DynamicSparseAttention" for n in target_m.graph.node) == 12
+    assert sum(n.op_type == "RMSNormRotary" for n in target_m.graph.node) == 0
     assert len(builders.pkg.qmoe_nodes(target_m)) == 48
     assert sum(n.op_type == "RouterGateUpProj" for n in target_m.graph.node) == 48
     assert any(n.op_type == "SpeculativePrefixCommit" for n in target_m.graph.node)
@@ -1922,6 +1924,8 @@ def test_precision_build_from_base_package_keeps_its_bank_metadata_intact(builde
             "dp23",
             "--rotary-cache-dtype",
             "fp32",
+            "--external-data-layout",
+            "separate",
         ]
     )
     assert rc == 0
@@ -2495,7 +2499,7 @@ def test_precision_conversion_updates_bank_metadata_and_supports_fp32_position_r
             )
     _write_safetensors_file(hf_dir / "model.safetensors", idx_tensors)
 
-    pcfg = po.PrecisionConfig(indexer_dtype="fp32", rotary_cache_dtype="fp32")
+    pcfg = po.PrecisionConfig(indexer_dtype="fp32", rotary_cache_dtype="fp32", external_data_layout="separate")
     po.apply_precision_config_to_package(pkg_dir, pcfg, hf_dir=hf_dir)
 
     reloaded_locs, reloaded_emb = gb.load_bank_metadata_from_dir(pkg_dir)
@@ -2958,7 +2962,7 @@ def test_base_pkg_recovers_qwen4_arch_from_package(builders, tmp_path):
 
 
 def test_fuse_dsa_qknorm_rotary_gate_and_precision_preserves_output_gate(builders):
-    prec = builders.prec
+    prec = import_precision_options()
     g = helper.make_graph(
         [
             helper.make_node("Reshape", ["q_gate", "c_q4d"], ["q_4d"], name="node_GuardedDSA_4/QsaProjPrep/ReshapeQ4D"),
@@ -3034,7 +3038,7 @@ def test_fuse_dsa_qknorm_rotary_gate_and_precision_preserves_output_gate(builder
 
 
 def test_external_data_consolidation_per_model_minimal_and_ple_64k_alignment(builders, tmp_path):
-    prec = builders.prec
+    prec = import_precision_options()
     pkg_dir = tmp_path / "pkg"
     pkg_dir.mkdir()
     (pkg_dir / "ple").mkdir()
@@ -3356,16 +3360,16 @@ def test_clean_package_and_clean_from_strip_optional_files_and_preserve_runtime_
     po = import_precision_options()
     coexist_pkg = tmp_path / "coexist_pkg"
     shutil.copytree(exported_clean, coexist_pkg)
-    # Add a synthetic external rotary cache to model.onnx + model.onnx.data so consolidation merges both 256K and YaRN slices
-    (coexist_pkg / "model.onnx.data").write_bytes(b"\x00" * 4096)
+    # Add a synthetic external rotary cache to model.onnx in a separate file so consolidation merges both 256K and YaRN slices
+    (coexist_pkg / "rotary_syn.data").write_bytes(b"\x00" * 4096)
     m_co = onnx.load(str(coexist_pkg / "model.onnx"), load_external_data=False)
-    m_co.graph.initializer.append(po.make_ext_init("model.rotary_emb.cos_cache", "model.onnx.data", 0, 256, 1, [2, 32]))
+    m_co.graph.initializer.append(po.make_ext_init("model.rotary_emb.cos_cache", "rotary_syn.data", 0, 256, 1, [2, 32]))
     m_co.graph.node.append(helper.make_node("Identity", ["model.rotary_emb.cos_cache"], ["rot_out"]))
     po.save_model_replacing(m_co, coexist_pkg / "model.onnx")
     (coexist_pkg / "weights_pool.txt").write_text(
         "qwen4_weights_pool 1\n"
-        "pool 0 1 0 256 2 2 32 model.onnx.data\n"
-        "pool 1 2 0 128 2 4 32 model.onnx.data\n"
+        "pool 0 1 0 256 2 2 32 rotary_syn.data\n"
+        "pool 1 2 0 128 2 4 32 rotary_syn.data\n"
         "session target model.rotary_emb.cos_cache 0\n"
         "session target lm_head.weight_t.qweight 1\n"
         "session dflash2 lm_head.weight_t.qweight 1\n",

@@ -91,10 +91,16 @@ class PrecisionConfig:
     emit_int8kv_variant: bool = False
     # emit model_1m.onnx (YaRN-4, 1M context capacity) coexisting alongside model.onnx (256K Standard RoPE)
     emit_1m_yarn_variant: bool = False
-    consolidate_data_files: bool = True  # consolidate external .data files by default
+    consolidate_data_files: bool | None = None  # defaults to True under per-model/minimal, False under separate
     external_data_layout: str = "per-model"  # separate | per-model | minimal
     ple_num_files: int | None = None  # optional INT8 PLE file count (1..128; defaults to 1 under per-model/minimal, 10 under separate)
     engram_gguf_path: Path | None = None
+
+    def __post_init__(self) -> None:
+        if self.consolidate_data_files is None:
+            self.consolidate_data_files = self.external_data_layout in ("per-model", "minimal")
+        elif not self.consolidate_data_files and self.external_data_layout == "per-model":
+            self.external_data_layout = "separate"
 
     def is_non_default(self) -> bool:
         return (

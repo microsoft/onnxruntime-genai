@@ -4296,16 +4296,9 @@ def export_clean_package(
     config["model"]["decoder"]["filename"] = dec_filename
 
     src_dec_opts = src_model_sec.get("decoder", {}).get("session_options", {})
-    for opt_key in (
-        "ep.cuda.gated_delta_net_bf16_precision",
-        "ep.cuda.hyper_connection_hc8",
-        "ep.cuda.router_gate_up_shexp_q8",
-        "ep.cuda.small_m_cluster_gemv",
-        "ep.cuda.matmul_nbits_m_chunk_size",
-        "ep.cuda.qmoe_w4a8_prefill",
-    ):
-        if opt_key in src_dec_opts:
-            config["model"]["decoder"]["session_options"][opt_key] = str(src_dec_opts[opt_key])
+    for opt_key, opt_val in src_dec_opts.items():
+        if opt_key.startswith("ep.cuda.") and opt_key not in ("ep.cuda.gemm_tactic_cache_to_model", "ep.cuda.gemm_tactic_cache_dir"):
+            config["model"]["decoder"]["session_options"][opt_key] = str(opt_val)
 
     if is_gguf:
         for token_key, token_val in PROTOCOL_BOUNDARY_TOKEN_IDS.items():
