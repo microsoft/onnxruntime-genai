@@ -576,6 +576,7 @@ EXL3 checkpoint:
 
 The template must use `--qsa-qkv-dtype default`; FP16 QSA projection templates
 are rejected because their projections cannot currently be rewritten to EXL3.
+Templates built with `--gdn-mixer` or `--consolidate-data-files` are also rejected.
 Sampling defaults and template compatibility are checked before replacing an
 existing output package.
 
@@ -597,7 +598,8 @@ Dense projections may use 1..8 bpw (the `3.18bpw_h6_ng8` revision stores them at
 must be 1..6, 2.5, or 3.5 bpw because `MoEPacked` does not accept types 117 and 118.
 
 `--sampling` writes the checkpoint's `generation_config.json` sampling defaults (`do_sample`, `temperature`, `top_k`,
-`top_p`) into the package `search` section instead of the template's greedy settings.
+`top_p`) into the package `search` section instead of the template's greedy settings. Parameters the file omits take
+the Hugging Face defaults (`temperature` 1.0, `top_k` 50, `top_p` 1.0).
 
 `test_qwen38_flash_exl3_export.py` checks the EXL3 type IDs, the expert slab layout, the Hadamard helper, and the trellis
 decoder against a bit-by-bit reference (`python -m unittest test_qwen38_flash_exl3_export`).
