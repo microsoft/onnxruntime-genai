@@ -22,6 +22,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <new>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -2137,7 +2138,7 @@ void Qwen38GraphEngine::BuildTarget() {
         // PlaneHostBuffer exposes int64_t words, but the aligned readiness offset is in bytes.
         auto* host_bytes = reinterpret_cast<uint8_t*>(mapped_verify_ple_.data());
         std::memset(host_bytes, 0, ready_offset);
-        verify_ple_ready_ = std::construct_at(reinterpret_cast<uint32_t*>(host_bytes + ready_offset), 1u);
+        verify_ple_ready_ = ::new (host_bytes + ready_offset) uint32_t{1};
         const auto* ready_alias =
             reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(device_alias) + ready_offset);
         if (!set_ple_ready(device_alias, ready_alias))
@@ -4145,7 +4146,7 @@ void Qwen38GraphEngine::EnqueueSampledStep(int slot) {
   EnsureStoreKvCapacity(ledger.Length() + static_cast<size_t>(rows) + 16);
   EnsureSlotKvPhysicalCapacity(slot, ledger.Length() + static_cast<size_t>(rows) + 8);
   const int64_t state[2] = {PendingTokenSlot(static_cast<size_t>(slot)), static_cast<int64_t>(ledger.Length())};
-  WriteCtlSlot(slot, 0, state);
+  WriteCtlSlot(slot, 0, {state, 2});
   const int bank = max_batch_ == 1 ? ledger.Bank() : bank_phase_;
   Direction* direction;
   if (max_batch_ > 1) {
@@ -4252,7 +4253,7 @@ Qwen38CycleRecord Qwen38GraphEngine::WaitSampledStep(int slot) {
     const size_t step = static_cast<size_t>(accepted_count + 1);
     const int64_t new_pending = preds[step - 1];
     const int64_t state[2] = {new_pending, static_cast<int64_t>(ledger.Length() + step)};
-    WriteCtlSlot(slot, 0, state);
+    WriteCtlSlot(slot, 0, {state, 2});
     plane_.Check(plane_.memcpy_d2d(ctx_commit_slot(slot), ctx_a_slot(slot) + 16 * (step - 1), 16, stream_),
                  "commit sampled speculative context");
     MutedPrefillSlot(slot, false);
@@ -4286,7 +4287,7 @@ Qwen38CycleRecord Qwen38GraphEngine::WaitSampledStep(int slot) {
     next = token_samplers_[slot](logits);
   }
   const int64_t state[2] = {next, static_cast<int64_t>(ledger.Length() + 1)};
-  WriteCtlSlot(slot, 0, state);
+  WriteCtlSlot(slot, 0, {state, 2});
   plane_.Check(plane_.memcpy_d2d(ctx_commit_slot(slot), ctx_a_slot(slot), 16, stream_), "commit sampled context");
   MutedPrefillSlot(slot, false);
   sampled_inflight_[slot] = false;
@@ -6035,8 +6036,9 @@ Qwen38GraphModel::Qwen38GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_e
   int kv_elem_bytes = 0;
   if (pre_session_cache_inputs.has_value()) {
     for (const auto& ci : *pre_session_cache_inputs) {
+      const auto suffix = std::string_view(ci.name).substr(ci.name.rfind('.') + 1);
       if (StartsWith(ci.name, "past_key_values.") &&
-          (ci.name.ends_with(".key") || ci.name.ends_with(".value")) && ci.elem_type != 0) {
+          (suffix == "key" || suffix == "value") && ci.elem_type != 0) {
         if (ci.elem_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 ||
             ci.elem_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16) {
           kv_elem_bytes = 2;
