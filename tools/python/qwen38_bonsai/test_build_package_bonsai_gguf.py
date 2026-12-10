@@ -19,6 +19,7 @@ from build_package_bonsai_gguf import (
     export_package,
     parse_prism_hadamard_contract,
     synthesize_tokenizer_assets_from_gguf,
+    write_genai_config,
 )
 
 
@@ -256,6 +257,11 @@ class BonsaiExporterTest(unittest.TestCase):
             )
             shared_names = {d["name"] for d in mtp_info["shared_descriptors"]}
             self.assertIn("model.embed_tokens.weight", shared_names)
+
+            write_genai_config(root, info, cpu_embed=True, num_blocks=8, mtp_info=mtp_info, max_draft_tokens=3)
+            cfg = json.loads((root / "genai_config.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg["speculative"]["max_draft_tokens"], 3)
+            self.assertEqual(cfg["model"]["decoder"]["state_update_capacity"], 3)
 
     def test_fused_input_hadamard(self):
         with tempfile.TemporaryDirectory() as tmp:
