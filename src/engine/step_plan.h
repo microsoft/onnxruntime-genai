@@ -30,11 +30,18 @@ struct StepCapacityDeferredError : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
-// Upper bound on the speculative drafts a single request may attach to one decode step. The
-// packed recurrent-state operators checkpoint at most eight tokens, so no cache can roll back
-// further than a step of that length.
+// Upper bound on the speculative drafts a single request may attach to one decode step. Tree
+// verification (UBTree) may verify up to 31 drafts because the tree-aware recurrent operators
+// capture up to 32 tokens; linear speculative paths keep the historical ceiling of 7.
 inline constexpr size_t kMaxDraftTokensPerStep = 31;
+inline constexpr size_t kMaxLinearDraftTokensPerStep = 7;
 inline constexpr size_t kMaxGeneratedTokensPerStep = kMaxDraftTokensPerStep + 1;
+
+// Model-specific verification ceiling used to size persistent per-step buffers and reservations,
+// so models without tree verification do not pay for the 32-token tree ceiling.
+inline constexpr size_t MaxDraftTokensPerStepCeiling(bool tree_verification) {
+  return tree_verification ? kMaxDraftTokensPerStep : kMaxLinearDraftTokensPerStep;
+}
 
 enum class StepOutcomeKind {
   NoWork,

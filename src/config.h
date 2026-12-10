@@ -987,6 +987,8 @@ struct Config {
 
   struct Speculative {
     static constexpr int kMaxDraftTokens = 31;
+    // Standalone draft-model and n-gram strategies verify at most this many drafts per round.
+    static constexpr int kMaxStandaloneDraftTokens = 16;
     // Fixed proposal width when min_adaptive_k is 0. Four conservatively amortizes target
     // verification without excessive draft work; the best value depends on acceptance and EP cost.
     int max_draft_tokens{4};

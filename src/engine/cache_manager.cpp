@@ -788,10 +788,10 @@ size_t PagedCacheManager::MaxDraftTokensPerStep() const {
   // Recurrent state can only be replayed through the compact transitions the operators captured.
   // Without fixed state the paged KV boundary alone decides, and any tail slot can be left
   // uncommitted.
-  size_t limit = kMaxDraftTokensPerStep;
+  const bool tree_mode = model_->config_->model.dflash2.tree_budget > 0;
+  size_t limit = MaxDraftTokensPerStepCeiling(tree_mode);
   if (fixed_state_pool_) {
     const size_t cap = fixed_state_pool_->StateUpdateCapacity();
-    const bool tree_mode = model_->config_->model.dflash2.tree_budget > 0;
     limit = std::min(limit, tree_mode ? (cap > 0 ? cap - 1 : 0) : cap);
   }
   if (const size_t query_cap = MaxQueryTokensPerRequest(); query_cap != 0) {
@@ -803,6 +803,10 @@ size_t PagedCacheManager::MaxDraftTokensPerStep() const {
 size_t PagedCacheManager::MaxDraftTreeTokensPerStep() const {
   size_t limit = kMaxDraftTokensPerStep;
   if (fixed_state_pool_) {
+    // Tree replay must consume the accepted node indices for every fixed-state group.
+    if (!fixed_state_pool_->SupportsTreeReplay()) {
+      return 0;
+    }
     const size_t cap = fixed_state_pool_->StateUpdateCapacity();
     limit = std::min(limit, cap > 0 ? cap - 1 : 0);
   }

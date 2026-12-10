@@ -728,8 +728,10 @@ void Request::SetDraftTree(std::span<const int32_t> tokens,
     throw std::runtime_error("SetDraftTree root node must have parent -1 and depth 0.");
   }
   for (size_t i = 1; i < parent_ids.size(); ++i) {
-    if (parent_ids[i] < 0 || static_cast<size_t>(parent_ids[i]) >= i || depths[i] <= 0) {
-      throw std::runtime_error("SetDraftTree requires topological parent_ids and positive child depths.");
+    if (parent_ids[i] < 0 || static_cast<size_t>(parent_ids[i]) >= i ||
+        depths[i] != depths[static_cast<size_t>(parent_ids[i])] + 1) {
+      throw std::runtime_error(
+          "SetDraftTree requires topological parent_ids and each child depth equal to its parent depth + 1.");
     }
   }
   SetDraftTokensImpl(tokens, /*allow_unbounded_top_k=*/true);

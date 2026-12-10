@@ -400,16 +400,18 @@ size_t EffectiveUbTreeDraftCap(const Config& config, size_t batch_size, int64_t 
   if (df_cfg.tree_budget <= 0) {
     return static_cast<size_t>(df_cfg.num_draft_tokens);
   }
-  size_t cap = (batch_size > 1 && df_cfg.tree_budget_multibatch > 0)
-                   ? static_cast<size_t>(df_cfg.tree_budget_multibatch)
-                   : static_cast<size_t>(df_cfg.tree_budget);
+  size_t cap = static_cast<size_t>(df_cfg.tree_budget);
+  if (batch_size > 1 && df_cfg.tree_budget_multibatch > 0) {
+    cap = std::min(cap, static_cast<size_t>(df_cfg.tree_budget_multibatch));
+  }
   if (batch_size == 1 && committed_seq_len >= 16384) {
     if (df_cfg.tree_budget_long_context > 0) {
       cap = std::min(cap, static_cast<size_t>(df_cfg.tree_budget_long_context));
     } else {
       static const bool long_kv_single_tile_enabled = []() {
-        const char* v = std::getenv("ORTGENAI_UBTREE_LONG_KV_SINGLE_TILE");
-        return v == nullptr || std::atoi(v) != 0;
+        bool enabled = true;
+        GetEnv("ORTGENAI_UBTREE_LONG_KV_SINGLE_TILE", enabled);
+        return enabled;
       }();
       if (long_kv_single_tile_enabled) {
         const auto& dec_cfg = config.model.decoder;
@@ -2104,9 +2106,14 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
     run_options_->AddConfigEntry("disable_synchronize_execution_providers", async_run ? "1" : "0");
   }
 
+  // Not fetching the selector outputs does not prune their producers: ORT builds without training
+  // support execute the whole graph regardless of the requested fetches, so the LM head and
+  // selector still run on intermediate prefill chunks. The saving here is the skipped output copy
+  // and, for UBTree on CUDA, the append-only attention metadata sentinel below.
   static const bool prune_prefill_outputs = []() {
-    const char* v = std::getenv("ORTGENAI_BLOCK_DRAFTER_PRUNE_PREFILL");
-    return v == nullptr || std::atoi(v) != 0;
+    bool enabled = true;
+    GetEnv("ORTGENAI_BLOCK_DRAFTER_PRUNE_PREFILL", enabled);
+    return enabled;
   }();
   const bool omit_draft_outputs =
       prune_prefill_outputs && !drafts_wanted && !fixed_graph_step && !device_selection && !caches_.empty();

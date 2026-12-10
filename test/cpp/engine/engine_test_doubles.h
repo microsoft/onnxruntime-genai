@@ -648,6 +648,10 @@ struct RecordingModelExecutor : ModelExecutor {
   bool SupportsDraftVerification() const override {
     return supports_draft_verification_;
   }
+  // The recording executor fabricates verify rows, so it accepts trees whenever it verifies drafts.
+  bool SupportsDraftTreeVerification() const override {
+    return supports_draft_verification_;
+  }
   void SetSupportsDraftVerification(bool supported) {
     supports_draft_verification_ = supported;
   }

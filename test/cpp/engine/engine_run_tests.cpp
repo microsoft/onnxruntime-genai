@@ -285,6 +285,9 @@ class NativeCaptureExecutor : public ModelExecutor {
   bool SupportsDraftVerification() const override {
     return executor_->SupportsDraftVerification();
   }
+  bool SupportsDraftTreeVerification() const override {
+    return executor_->SupportsDraftTreeVerification();
+  }
 
   void Decode(ScheduledRequests& requests, ExecutionContext& context) override {
     const std::string prefix = role_ + "/" + std::to_string(step_++);
@@ -6446,6 +6449,26 @@ TEST_F(EngineRunTest, DraftTreeGreedyAcceptsNonContiguousPathAndMatchesSequentia
   EXPECT_EQ(tree_engine.cache->tree_commits[0].step_tokens, 5u);
   EXPECT_EQ(tree_engine.cache->tree_commits[0].accepted_nodes, (std::vector<int32_t>{0, 2, 4}));
   EXPECT_EQ(tree_engine.engine->GetSpeculativeStats().draft_tokens_accepted, 2u);
+}
+
+TEST_F(EngineRunTest, DraftTreeRejectsChildDepthThatSkipsALevel) {
+  const int32_t eos = EosToken(*model_);
+  auto engine = MakeDoublesEngine(model_, /*capacity=*/8, eos == 5 ? 6 : 5);
+  engine.cache->SetMaxDraftTokensPerStep(4);
+  auto request = CreateRequestWithPrompt(engine.engine, Prompt(10));
+  ASSERT_EQ(RunOne(*engine.engine).request, request);
+
+  // Node 2 is a child of node 1 (depth 1) but claims depth 3, which would misplace its position.
+  EXPECT_THROW(request->SetDraftTree(std::array<int32_t, 2>{11, 12}, std::array<int32_t, 3>{-1, 0, 1},
+                                     std::array<int32_t, 3>{0, 1, 3}),
+               std::runtime_error);
+  EXPECT_THROW(request->SetDraftTree(std::array<int32_t, 2>{11, 12}, std::array<int32_t, 3>{-1, 0, 0},
+                                     std::array<int32_t, 3>{0, 1, 2}),
+               std::runtime_error);
+  EXPECT_FALSE(request->HasDraftTree());
+  request->SetDraftTree(std::array<int32_t, 2>{11, 12}, std::array<int32_t, 3>{-1, 0, 1},
+                        std::array<int32_t, 3>{0, 1, 2});
+  EXPECT_TRUE(request->HasDraftTree());
 }
 
 TEST_F(EngineRunTest, DraftTreeSampledNonContiguousPathAndMixedBatch) {

@@ -545,6 +545,8 @@ TEST(FixedStatePoolComponentsTest, ReplaysPleAndIndexerUpdatesAcrossBlockBoundar
   FixedStatePool pool{model, 1};
   EXPECT_TRUE(pool.SupportsStateUpdates());
   EXPECT_EQ(pool.StateUpdateCapacity(), 7u);
+  // PLE and indexer replay consume a contiguous prefix, not tree node indices.
+  EXPECT_FALSE(pool.SupportsTreeReplay());
 
   {
     auto reservation = pool.Reserve(One(kRequestA, 8, 7));
@@ -2377,6 +2379,7 @@ TEST_F(FixedStatePoolTest, BindsCompactOutputsOnlyWhenCaptureIsRequested) {
   auto pool = MakePool(1);
   EXPECT_TRUE(pool->SupportsStateUpdates());
   EXPECT_EQ(pool->StateUpdateCapacity(), 3u);
+  EXPECT_TRUE(pool->SupportsTreeReplay());
 
   {
     auto reservation = pool->Reserve(One(kRequestA));

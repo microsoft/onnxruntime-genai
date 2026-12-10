@@ -1485,6 +1485,17 @@ size_t FixedStatePool::StateUpdateCapacity() const {
   return SupportsStateUpdates() ? impl_->state_update_capacity : 0;
 }
 
+bool FixedStatePool::SupportsTreeReplay() const {
+  if (!SupportsStateUpdates()) {
+    return false;
+  }
+  using Kind = Config::Model::Decoder::StateUpdateKind;
+  return std::all_of(impl_->tensors.begin(), impl_->tensors.end(), [](const Impl::TensorSpec& spec) {
+    return spec.kind != StateGroupKind::FixedPle && spec.kind != StateGroupKind::FixedIndexer &&
+           (spec.state_update_kind == Kind::CausalConv || spec.state_update_kind == Kind::GatedDeltaNet);
+  });
+}
+
 size_t FixedStatePool::PrefixCheckpointCapacity() const {
   return impl_->prefix_checkpoints.size();
 }

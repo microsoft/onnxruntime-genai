@@ -1581,13 +1581,12 @@ struct Dflash2_Element : JSON::Element {
     } else if (name == "sliding_window") {
       v_.sliding_window = SafeDoubleToInt(JSON::Get<double>(value), name);
     } else if (name == "is_ubtree") {
-      v_.is_ubtree = JSON::Get<bool>(value);
+      is_ubtree_ = JSON::Get<bool>(value);
     } else if (name == "tree_budget") {
       v_.tree_budget = SafeDoubleToInt(JSON::Get<double>(value), name);
       if (v_.tree_budget < 0 || v_.tree_budget > 31) {
         throw std::runtime_error("tree_budget must be in [0, 31]");
       }
-      if (v_.tree_budget > 0) v_.is_ubtree = true;
     } else if (name == "tree_budget_multibatch") {
       v_.tree_budget_multibatch = SafeDoubleToInt(JSON::Get<double>(value), name);
       if (v_.tree_budget_multibatch < 0 || v_.tree_budget_multibatch > 31) {
@@ -1708,10 +1707,24 @@ struct Dflash2_Element : JSON::Element {
       }
     }
     v_.independent_sampling = v_.sampled_proposal == Proposal::Independent;
+
+    // v_.is_ubtree is already true here when the section came from the model.ubtree alias.
+    const auto is_ubtree = std::exchange(is_ubtree_, std::nullopt);
+    if (is_ubtree && !*is_ubtree && (v_.is_ubtree || v_.tree_budget > 0)) {
+      throw std::runtime_error(
+          "is_ubtree is false but the section is a UBTree drafter (model.ubtree or tree_budget > 0)");
+    }
+    v_.is_ubtree = v_.is_ubtree || v_.tree_budget > 0 || is_ubtree.value_or(false);
+    if (v_.tree_budget > 0 && v_.sampled_proposal == Proposal::Independent) {
+      throw std::runtime_error(
+          "UBTree tree verification (tree_budget > 0) supports sampled_proposal none, greedy_path or "
+          "lattice, not independent");
+    }
   }
 
  private:
   Config::Model::Dflash2& v_;
+  std::optional<bool> is_ubtree_;
   std::optional<Config::Model::Dflash2::SampledProposal> sampled_proposal_;
   std::optional<bool> independent_sampling_;
   std::unique_ptr<SessionOptions_Element> session_options_;
@@ -4242,6 +4255,16 @@ void ValidateSpeculativeConfig(const Config& config) {
   if (config.speculative.max_draft_tokens == 0 && config.model.type != "nemotron_bolt")
     throw std::runtime_error("speculative.max_draft_tokens must be between 1 and " +
                              std::to_string(Config::Speculative::kMaxDraftTokens) + ". Got: 0.");
+  // Only engine-hosted drafters accept the wider bound; the standalone strategies keep theirs.
+  if (config.model.draft || config.speculative.ngram_size > 0) {
+    constexpr int limit = Config::Speculative::kMaxStandaloneDraftTokens;
+    if (config.speculative.max_draft_tokens > limit || config.speculative.min_adaptive_k > limit)
+      throw std::runtime_error(
+          "speculative.max_draft_tokens and speculative.min_adaptive_k must be at most " +
+          std::to_string(limit) + " for draft-model and n-gram speculative decoding. Got: " +
+          std::to_string(config.speculative.max_draft_tokens) + " and " +
+          std::to_string(config.speculative.min_adaptive_k) + ".");
+  }
 }
 
 void ParseConfig(const fs::path& filename, std::string_view json_overlay, Config& config,

@@ -9,6 +9,7 @@
 #include "../models/preprocessing/multi_modal_processor.h"
 #include "../models/preprocessing/processor.h"
 #include "../models/cpu_embedding.h"
+#include "../models/env_utils.h"
 #include "../stop_string_controller.h"
 #include "../stop_string_matcher.h"
 #include "decoders/varlen_decoder_io.h"
@@ -233,6 +234,13 @@ Engine::Engine(std::shared_ptr<Model> model, EngineDependencies dependencies)
   }
   backend_capabilities_ = ResolveBackendCapabilities(
       *model_, *cache_manager_, *scheduler_, *model_executor_, dependencies.backend_capabilities);
+  if (dflash2_drafter_ && model_->config_->model.dflash2.tree_budget > 0 &&
+      MaxDraftTreeTokensPerStep() == 0) {
+    throw std::runtime_error(
+        "UBTree tree verification (model.ubtree.tree_budget > 0) requires a target with a rank-1 int32 "
+        "tree_parent_ids input and fixed state that supports tree replay (causal conv and gated delta "
+        "net only); set tree_budget to 0 for this target.");
+  }
   fatal_contract_fallback_error_ =
       MakeFatalFallbackError(StepOutcomeKind::ExecutionContractFailure);
   fatal_execution_fallback_error_ =
@@ -531,10 +539,16 @@ void Engine::PublishDflash2DraftResults() {
         std::vector<int32_t> tree_depths;
         const auto& policy = request.TurnPolicy();
         static const bool sampled_ubtree_enabled = []() {
-          const char* v = std::getenv("ORTGENAI_UBTREE_SAMPLED_DRAFT");
-          return v == nullptr || std::atoi(v) != 0;
+          bool enabled = true;
+          GetEnv("ORTGENAI_UBTREE_SAMPLED_DRAFT", enabled);
+          return enabled;
         }();
-        if (!policy.IsGreedy() && sampled_ubtree_enabled) {
+        // greedy_path verifies a deterministic tree by sampling the target and matching, so only the
+        // lattice proposal samples the tree from the drafter distribution.
+        const bool sample_tree = !policy.IsGreedy() && sampled_ubtree_enabled &&
+                                 dflash2_cfg.sampled_proposal ==
+                                     Config::Model::Dflash2::SampledProposal::Lattice;
+        if (sample_tree) {
           dflash2_rng_checkpoints_.emplace_back(&request, request.draft_rng_);
           SampleUbTreeProposal(*lattice, dflash2_feeds_[i].anchor_token, dflash2_draft_widths_[i],
                                static_cast<size_t>(dflash2_cfg.supertree_width),
@@ -3093,7 +3107,7 @@ size_t Engine::MaxDraftTokensPerStep() const {
 size_t Engine::MaxDraftTreeTokensPerStep() const {
   ValidateOwnerThread();
   return backend_capabilities_.UsesTransactions() &&
-                 model_executor_->SupportsDraftVerification()
+                 model_executor_->SupportsDraftTreeVerification()
              ? cache_manager_->MaxDraftTreeTokensPerStep()
              : 0;
 }

@@ -138,6 +138,15 @@ TEST(ModelExecutorHiddenStatesTest, ForwardsPackedRowsThroughHybridDecoder) {
   ExpectPackedHiddenStates(LoadSyntheticCompositeMtpModel());
 }
 
+TEST(ModelExecutorDraftTreeTest, RequiresTreeParentIdsInput) {
+  auto model = LoadSyntheticPagedPerTokenModel();
+  ASSERT_FALSE(model->session_info_.HasInput(model->config_->model.decoder.inputs.tree_parent_ids));
+  auto cache = std::shared_ptr<CacheManager>{CacheManager::Create(model)};
+  auto executor = ModelExecutor::Create(model, cache);
+  EXPECT_TRUE(executor->SupportsDraftVerification());
+  EXPECT_FALSE(executor->SupportsDraftTreeVerification());
+}
+
 TEST(ModelExecutorHiddenStatesTest, DoesNotBindOutputWithoutMtpDemand) {
   auto model = LoadSyntheticPagedModel();
   auto cache = std::shared_ptr<CacheManager>{CacheManager::Create(model)};

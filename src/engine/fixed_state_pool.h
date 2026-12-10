@@ -275,6 +275,10 @@ class FixedStatePool {
   size_t PlannedStagingBytes(size_t row_count, bool captures_state_updates = false) const;
   bool SupportsStateUpdates() const;
   size_t StateUpdateCapacity() const;
+  // True when every fixed-state tensor can replay an accepted tree path. Only causal-conv and
+  // GatedDeltaNet replay consume accepted node indices; snapshot (PLE) and indexer replay commit a
+  // contiguous token prefix, which would keep rejected tree branches.
+  bool SupportsTreeReplay() const;
   size_t PrefixCheckpointCapacity() const;
   size_t AvailablePrefixCheckpoints() const;
   std::shared_ptr<const FixedStatePrefixCheckpoint> CapturePrefixCheckpoint(

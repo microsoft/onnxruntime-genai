@@ -843,9 +843,19 @@ void VarlenDecoderIO::PreparePositionIds(
       if (depths.size() < token_count) {
         throw std::logic_error("Draft tree depths do not cover scheduled token count.");
       }
-      for (size_t plane = 0; plane < position_planes_; ++plane) {
-        for (size_t token = 0; token < token_count; ++token) {
-          position_cpu[plane * num_tokens + packed_offset + token] = first_position + depths[token];
+      // Each node sits at logical index first_position + depth; map it like the linear path so a
+      // request with media keeps its rotary position offset.
+      for (size_t token = 0; token < token_count; ++token) {
+        const int64_t logical = first_position + depths[token];
+        if (request->Media().empty()) {
+          for (size_t plane = 0; plane < position_planes_; ++plane) {
+            position_cpu[plane * num_tokens + packed_offset + token] = logical;
+          }
+        } else {
+          const auto positions = request->Position(static_cast<size_t>(logical));
+          for (size_t plane = 0; plane < position_planes_; ++plane) {
+            position_cpu[plane * num_tokens + packed_offset + token] = positions[plane];
+          }
         }
       }
     } else if (request->Media().empty()) {

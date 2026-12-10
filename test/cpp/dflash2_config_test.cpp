@@ -3930,6 +3930,44 @@ TEST(Dflash2ConfigTest, UBTreeConfigAliasParsesTreeFieldsAndWarnsAgainstTreeBudg
   })"));
   EXPECT_EQ(range_cfg.model.dflash2.tree_budget_long_context, 9);
 
+  // is_ubtree resolves after the section regardless of key order, and contradictions are rejected.
+  for (const char* json : {R"({"model": {"dflash2": {"tree_budget": 7, "is_ubtree": false}}})",
+                           R"({"model": {"dflash2": {"is_ubtree": false, "tree_budget": 7}}})",
+                           R"({"model": {"ubtree": {"is_ubtree": false}}})"}) {
+    Config order_cfg;
+    EXPECT_THROW(OverlayConfig(order_cfg, json), std::runtime_error) << json;
+  }
+  for (const char* json : {R"({"model": {"dflash2": {"tree_budget": 7, "is_ubtree": true}}})",
+                           R"({"model": {"dflash2": {"is_ubtree": true, "tree_budget": 7}}})"}) {
+    Config order_cfg;
+    OverlayConfig(order_cfg, json);
+    EXPECT_TRUE(order_cfg.model.dflash2.is_ubtree) << json;
+  }
+  Config linear_cfg;
+  OverlayConfig(linear_cfg, R"({"model": {"dflash2": {"is_ubtree": false}}})");
+  EXPECT_FALSE(linear_cfg.model.dflash2.is_ubtree);
+
+  // Tree verification has no independent-proposal path.
+  Config independent_cfg;
+  EXPECT_THROW(OverlayConfig(independent_cfg, R"({
+    "model": {"ubtree": {"tree_budget": 7, "sampled_proposal": "independent"}}
+  })"),
+               std::runtime_error);
+
+  // Only engine-hosted drafters use the wider draft bound; n-gram keeps its own limit of 16.
+  Config ngram_cfg;
+  EXPECT_THROW(OverlayConfig(ngram_cfg, R"({"speculative": {"ngram_size": 3, "max_draft_tokens": 20}})"),
+               std::runtime_error);
+  EXPECT_NO_THROW(OverlayConfig(ngram_cfg, R"({"speculative": {"ngram_size": 3, "max_draft_tokens": 16}})"));
+  Config hosted_cfg;
+  EXPECT_NO_THROW(OverlayConfig(hosted_cfg, R"({"speculative": {"max_draft_tokens": 20}})"));
+
+  // tree_budget_multibatch caps the base budget instead of replacing it.
+  Config multibatch_cfg;
+  OverlayConfig(multibatch_cfg, R"({"model": {"ubtree": {"tree_budget": 5, "tree_budget_multibatch": 7}}})");
+  EXPECT_EQ(EffectiveUbTreeDraftCap(multibatch_cfg, /*batch_size=*/4, /*committed_seq_len=*/64), 5u);
+  EXPECT_EQ(EffectiveUbTreeDraftCap(multibatch_cfg, /*batch_size=*/1, /*committed_seq_len=*/64), 5u);
+
   Config trellis_cfg;
   OverlayConfig(trellis_cfg, R"({
     "model": {
