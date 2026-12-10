@@ -200,7 +200,9 @@ TEST(MultiModalDevicePlacementTests, TensorViewsKeepTheSourceMemoryInfo) {
 TEST(MultiModalDevicePlacementTests, TensorViewsKeepDeviceIdentity) {
   Ort::InitApi();
   // Descriptor-only test: no kernel or device copy accesses this buffer.
-  std::array<int64_t, 6> storage{};
+  // This proves metadata and offsets only; the backing buffer is host memory. The per-image path on a
+  // real CUDA plugin EP is covered by QwenVisionMultiImageTest.CudaMixedSizeImagesRunPerImagePath.
+  std::array<int64_t, 6> storage{10, 11, 12, 13, 14, 15};
   auto memory_info = OrtMemoryInfo::Create("Cuda", OrtDeviceAllocator, 3, OrtMemTypeDefault);
   auto source = OrtValue::CreateTensor<int64_t>(*memory_info, storage, std::array<int64_t, 2>{2, 3});
 
@@ -211,6 +213,9 @@ TEST(MultiModalDevicePlacementTests, TensorViewsKeepDeviceIdentity) {
   EXPECT_EQ(view->GetTensorMemoryInfo().GetDeviceId(), 3);
   EXPECT_EQ(view->GetTensorMemoryInfo().GetDeviceType(), OrtMemoryInfoDeviceType_GPU);
   EXPECT_EQ(view->GetTensorData<int64_t>(), storage.data() + 3);
+  // The view must expose the second row, not just point at it: a wrong byte offset would shift these.
+  EXPECT_EQ(view->GetTensorData<int64_t>()[0], 13);
+  EXPECT_EQ(view->GetTensorData<int64_t>()[2], 15);
 }
 
 }  // namespace

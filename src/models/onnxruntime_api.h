@@ -1046,6 +1046,12 @@ struct OrtValue {
 
   // Borrows a byte range with this tensor's memory info. The caller must keep the source buffer alive
   // and ensure the range and shape fit within it.
+  //
+  // The view is formed by adding byte_offset to the tensor's raw data pointer, so the source must be
+  // byte-addressable (host memory or a CUDA-style device pointer). Providers that return an opaque
+  // buffer handle instead of an address, such as WebGPU, cannot be viewed this way: offsetting the
+  // handle does not produce a valid tensor. Callers that may run on such providers need a
+  // provider-aware slice or copy.
   std::unique_ptr<OrtValue> CreateTensorView(size_t byte_offset, size_t byte_count,
                                              std::span<const int64_t> shape, ONNXTensorElementDataType type);
 

@@ -81,20 +81,58 @@ TEST(KvCacheTests, LimitsSlackWithoutTruncatingWindow) {
   EXPECT_EQ(Generators::GetWindowedKeyValueCacheSize(model, search, 4096), 112);
 }
 
+// Packages exported before the builder omitted sliding_window for full-attention graphs still carry
+// e.g. Phi-4-mini's window_size 262144 with no layers. A short request must not be sized to that window.
+TEST(KvCacheTests, TreatsWindowLongerThanContextAsFullAttention) {
+  CacheTestModel model{false};
+  Generators::Config::Search search;
+  auto& sliding_window = *model.config_->model.decoder.sliding_window;
+  model.config_->model.context_length = 131072;
+
+  sliding_window.window_size = 262144;
+  ASSERT_TRUE(sliding_window.layers.empty());
+  EXPECT_EQ(Generators::GetWindowedKeyValueCacheSize(model, search, 200), 0);
+  EXPECT_EQ(Generators::GetWindowedKeyValueCacheSize(model, search, 131072), 0);
+
+  // A window exactly as long as the context cannot evict either.
+  sliding_window.window_size = 131072;
+  EXPECT_EQ(Generators::GetWindowedKeyValueCacheSize(model, search, 200), 0);
+
+  // A window shorter than the context is a real sliding window and keeps the GQA minimum.
+  sliding_window.window_size = 64;
+  EXPECT_EQ(Generators::GetWindowedKeyValueCacheSize(model, search, 16), 64);
+  EXPECT_EQ(Generators::GetWindowedKeyValueCacheSize(model, search, 200), 80);
+
+  // Without a known context length the window is trusted as before.
+  model.config_->model.context_length = 0;
+  sliding_window.window_size = 262144;
+  EXPECT_EQ(Generators::GetWindowedKeyValueCacheSize(model, search, 200), 262144);
+}
+
 TEST(KvCacheTests, AllocatesFullAndSlidingCachesWithGraphDerivedHeadShapes) {
   struct TestCase {
     bool windowed;
     bool explicit_layers;
     int max_length;
     int capacity;
+    int window_size = 64;
+    int context_length = 0;
   };
   for (const auto& test : {TestCase{false, false, 200, 200},
                            TestCase{true, false, 16, 64},
-                           TestCase{true, true, 16, 64}}) {
+                           TestCase{true, true, 16, 64},
+                           // Legacy full-attention package: stale window metadata, bounded by max_length.
+                           TestCase{true, false, 200, 200, 262144, 131072},
+                           // Real sliding window with a short max_length keeps the full window.
+                           TestCase{true, true, 200, 80, 64, 131072}}) {
     SCOPED_TRACE(test.windowed);
     SCOPED_TRACE(test.explicit_layers);
+    SCOPED_TRACE(test.window_size);
     CacheTestModel model{false};
     auto& decoder = model.config_->model.decoder;
+    model.config_->model.context_length = test.context_length;
+    if (decoder.sliding_window)
+      decoder.sliding_window->window_size = test.window_size;
     decoder.num_hidden_layers = 1;
     decoder.num_key_value_heads = 1;
     decoder.head_size = 128;
