@@ -4,8 +4,7 @@
       "id": "consumer-gpu-12gb",
       "eligibility": {
         "minimum_total_device_memory_bytes": 12000000000,
-        "maximum_total_device_memory_bytes": 30000000000,
-        "is_integrated": false
+        "maximum_total_device_memory_bytes": 30000000000
       },
       "overlay": {
         "model": {
@@ -33,8 +32,7 @@
       "id": "consumer-gpu-32gb",
       "eligibility": {
         "minimum_total_device_memory_bytes": 30000000001,
-        "maximum_total_device_memory_bytes": 48000000000,
-        "is_integrated": false
+        "maximum_total_device_memory_bytes": 48000000000
       },
       "overlay": {
         "model": {
@@ -66,8 +64,7 @@
       "id": "consumer-gpu-48gb",
       "eligibility": {
         "minimum_total_device_memory_bytes": 48000000001,
-        "maximum_total_device_memory_bytes": 64000000000,
-        "is_integrated": false
+        "maximum_total_device_memory_bytes": 70000000000
       },
       "overlay": {
         "model": {
@@ -93,71 +90,9 @@
       }
     },
     {
-      "id": "consumer-gpu-64gb",
+      "id": "consumer-gpu-70gb",
       "eligibility": {
-        "minimum_total_device_memory_bytes": 64000000001,
-        "is_integrated": false
-      },
-      "overlay": {
-        "model": {
-          "decoder": {
-            "filename": "model_int8kv.onnx",
-            "session_options": {
-              "session.moe.offload.mode": "disabled"
-            }
-          },
-          "qwen4_graph": {
-            "prefill": {
-              "max_chunk": 8192
-            }
-          }
-        },
-        "engine": {
-          "dynamic_batching": {
-            "num_blocks": 8209,
-            "max_batch_size": 8,
-            "max_scheduled_tokens": 8192
-          }
-        }
-      }
-    },
-    {
-      "id": "integrated-gpu-48g",
-      "eligibility": {
-        "minimum_total_device_memory_bytes": 48000000000,
-        "minimum_free_device_memory_bytes": 48000000000,
-        "maximum_free_device_memory_bytes": 64000000000,
-        "is_integrated": true
-      },
-      "overlay": {
-        "model": {
-          "decoder": {
-            "filename": "model_int8kv.onnx",
-            "session_options": {
-              "session.moe.offload.mode": "disabled"
-            }
-          },
-          "qwen4_graph": {
-            "prefill": {
-              "max_chunk": 8192
-            }
-          }
-        },
-        "engine": {
-          "dynamic_batching": {
-            "num_blocks": 2054,
-            "max_batch_size": 2,
-            "max_scheduled_tokens": 8192
-          }
-        }
-      }
-    },
-    {
-      "id": "integrated-gpu-64g",
-      "eligibility": {
-        "minimum_total_device_memory_bytes": 64000000001,
-        "minimum_free_device_memory_bytes": 64000000001,
-        "is_integrated": true
+        "minimum_total_device_memory_bytes": 70000000001
       },
       "overlay": {
         "model": {
@@ -186,8 +121,7 @@
       "id": "consumer-gpu-32gb-kvstream",
       "eligibility": {
         "minimum_total_device_memory_bytes": 5,
-        "maximum_total_device_memory_bytes": 6,
-        "is_integrated": false
+        "maximum_total_device_memory_bytes": 6
       },
       "overlay": {
         "model": {
