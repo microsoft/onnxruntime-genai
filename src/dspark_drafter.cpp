@@ -153,6 +153,7 @@ void DsparkVmmCachePool::PinTailSpan(size_t target_pool_blocks, size_t num_block
                                      const void* target_key,
                                      std::function<void()> on_target_empty) {
   if (!vmm_enabled_) return;
+  target_pool_empty_pending_ = false;
   size_t tail_bytes = 0;
   for (const auto& vc : vmm_caches_) {
     tail_bytes += vc.BytesNeededToMapSpan(target_pool_blocks, num_blocks);
@@ -205,8 +206,11 @@ void DsparkVmmCachePool::ShrinkOnLastRequestClosed(bool keep_target_prefix) noex
 
 bool DsparkVmmCachePool::ShrinkTargetMappedPrefixIfIdle(bool has_active_requests,
                                                         size_t target_pool_blocks) noexcept {
-  if (!vmm_enabled_ || target_pool_blocks == 0 || has_active_requests ||
-      mapped_vmm_blocks_ <= initial_vmm_blocks_) {
+  if (!target_pool_empty_pending_ || has_active_requests) {
+    return false;
+  }
+  if (!vmm_enabled_ || target_pool_blocks == 0 || mapped_vmm_blocks_ <= initial_vmm_blocks_) {
+    target_pool_empty_pending_ = false;
     return false;
   }
   bool synced = false;
@@ -223,12 +227,20 @@ bool DsparkVmmCachePool::ShrinkTargetMappedPrefixIfIdle(bool has_active_requests
   if (elastic_coordinator_) {
     elastic_coordinator_->UpdatePoolExpanded(this, false);
   }
+  target_pool_empty_pending_ = false;
   return true;
+}
+
+bool DsparkVmmCachePool::NotifyTargetPoolEmpty(bool has_active_requests,
+                                               size_t target_pool_blocks) noexcept {
+  target_pool_empty_pending_ = true;
+  return ShrinkTargetMappedPrefixIfIdle(has_active_requests, target_pool_blocks);
 }
 
 void DsparkVmmCachePool::ResetAndZero(bool uses_target_block_tables, size_t target_pool_blocks,
                                       std::vector<std::unique_ptr<Tensor>>& fallback_caches) noexcept {
   if (!vmm_enabled_) {
+    target_pool_empty_pending_ = false;
     for (auto& cache : fallback_caches) {
       if (cache) cache->GetByteSpan().Zero();
     }
@@ -247,6 +259,7 @@ void DsparkVmmCachePool::ResetAndZero(bool uses_target_block_tables, size_t targ
       vc.ZeroMappedPages();
     }
     mapped_vmm_blocks_ = initial_vmm_blocks_;
+    target_pool_empty_pending_ = false;
     if (elastic_coordinator_) {
       elastic_coordinator_->UpdatePoolExpanded(this, false);
     }

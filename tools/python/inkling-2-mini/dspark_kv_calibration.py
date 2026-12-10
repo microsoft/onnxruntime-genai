@@ -59,10 +59,14 @@ def _setup_ort_plugin(ort_lib_dir: str, plugin_dll: str) -> Any:
     import onnxruntime as ort
 
     if plugin_dll and os.path.isfile(plugin_dll):
-        try:
-            ort.unregister_execution_provider_library("CUDAExecutionProvider")
-        except Exception:
-            pass
+        unregister = getattr(ort, "unregister_execution_provider_library", None)
+        if unregister is not None:
+            try:
+                unregister("CUDAExecutionProvider")
+            except RuntimeError as exc:
+                if "not registered" not in str(exc).casefold():
+                    raise
+                # A first-time registration is expected; other unregister failures should not be hidden.
         try:
             ort.register_execution_provider_library("CUDAExecutionProvider", plugin_dll)
         except Exception as exc:

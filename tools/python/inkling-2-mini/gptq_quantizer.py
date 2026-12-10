@@ -1002,7 +1002,6 @@ def run_sequential_gptq_target_export(
             blocks = [b.clone() for b in prelude_blocks]
         for ip in range(core_start, core_end):
             lp = f"model.llm.layers.{ip}"
-            is_swa = is_swa_24[ip]
             is_nvfp4 = ip in nvfp4_layers
             msgs = None
             if p > 0:
@@ -1052,7 +1051,6 @@ def run_sequential_gptq_target_export(
         for ip in range(core_start, core_end):
             tl = time.perf_counter()
             lp = f"model.llm.layers.{ip}"
-            is_swa = is_swa_24[ip]
             is_nvfp4 = ip in nvfp4_layers
 
             wq = st.tensor(f"{lp}.attn.wq_du.weight", device).float()
