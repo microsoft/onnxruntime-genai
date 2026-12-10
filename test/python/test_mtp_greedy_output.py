@@ -2,6 +2,7 @@
 # Licensed under the MIT License.
 
 import importlib.util
+import json
 from pathlib import Path
 
 import numpy as np
@@ -53,7 +54,7 @@ def test_add_greedy_output(tmp_path, vocab):
 
 
 @pytest.mark.parametrize(
-    ("use_graph_tokens", "defer_replay", "threshold", "width"),
+    ("use_graph_tokens", "exercise_rejection", "threshold", "width"),
     [
         (False, False, 0, 2),
         (True, False, 0, 2),
@@ -65,7 +66,7 @@ def test_add_greedy_output(tmp_path, vocab):
         (True, False, 1, 3),
     ],
 )
-def test_mtp_greedy_cpu(tmp_path, use_graph_tokens, defer_replay, threshold, width):
+def test_mtp_greedy_cpu(tmp_path, use_graph_tokens, exercise_rejection, threshold, width):
     og = pytest.importorskip("onnxruntime_genai")
     from onnx import TensorProto as T
     from onnx import helper as h
@@ -95,7 +96,7 @@ def test_mtp_greedy_cpu(tmp_path, use_graph_tokens, defer_replay, threshold, wid
             nodes.append(h.make_node("ArgMax", ["logits"], ["next_tokens"], axis=-1, keepdims=1))
             graph_outputs.append(value("next_tokens", T.INT64, 1, "rows", 1))
         table = np.eye(10, dtype=np.float32)[np.minimum(np.arange(10) + 1, 9)]
-        if is_head and defer_replay:
+        if is_head and exercise_rejection:
             table[3] = np.eye(10, dtype=np.float32)[8]
         constants = [numpy_helper.from_array(table, "table")]
         if is_head:
@@ -141,7 +142,7 @@ def test_mtp_greedy_cpu(tmp_path, use_graph_tokens, defer_replay, threshold, wid
                     "outputs": {"hidden_states": "hidden_out"},
                 },
             },
-            "search": {"max_length": 10, "past_present_share_buffer": False, "chunk_size": 1 if defer_replay else 0},
+            "search": {"max_length": 10, "past_present_share_buffer": False, "chunk_size": 1 if exercise_rejection else 0},
         }
         (path / "genai_config.json").write_text(json.dumps(config), encoding="utf-8")
         return og.Model(str(path))
@@ -188,4 +189,4 @@ def test_mtp_greedy_cpu(tmp_path, use_graph_tokens, defer_replay, threshold, wid
         assert stats["target_forward_passes"] == stats["rounds"]
     else:
         assert stats["draft_tokens_accepted"] > 0
-    assert stats["correction_tokens"] == int(defer_replay)
+    assert stats["correction_tokens"] == int(exercise_rejection)
