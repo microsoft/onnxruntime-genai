@@ -732,6 +732,7 @@ def test_dense_gated_delta_net_supports_bfloat16_io():
     [
         (0, "cpu", "CUDA, WebGPU or AMDGPU execution provider"),
         (1, "cuda", "state_window must be 0 or at least 2"),
+        (9, "amdgpu", "must not exceed 7"),
     ],
 )
 def test_qwen35_gated_delta_net_validation(state_window, ep, message):
@@ -839,6 +840,18 @@ def test_amdgpu_compact_state_capture_rejects_excess_capacity():
     model.ep = "amdgpu"
     with pytest.raises(ValueError, match="must not exceed 7"):
         model.configure_gated_delta_net_io()
+
+
+def test_amdgpu_paged_state_window_normalizes_compact_capacity():
+    model = _packed_gated_delta_net_model(capacity=0)
+    model.ep = "amdgpu"
+    model.context_length_attrs["state_window"] = 8
+
+    model.configure_gated_delta_net_io()
+
+    assert model.context_length_attrs["state_update_capacity"] == 7
+    assert "state_update.capture_count" in model.input_names
+    assert model.output_shapes["state_update.conv_value"] == ["batch_size", 7, 48]
 
 
 def test_qwen38_packed_bfloat16_io_keeps_recurrent_state_float32():
