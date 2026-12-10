@@ -53,10 +53,19 @@ def test_add_greedy_output(tmp_path, vocab):
 
 
 @pytest.mark.parametrize(
-    ("use_graph_tokens", "defer_replay", "threshold"),
-    [(False, False, 0), (True, False, 0), (True, True, 0), (True, False, 0.5), (True, False, 1)],
+    ("use_graph_tokens", "defer_replay", "threshold", "width"),
+    [
+        (False, False, 0, 2),
+        (True, False, 0, 2),
+        (True, True, 0, 2),
+        (True, False, 0.5, 1),
+        (True, False, 1, 1),
+        (True, False, 0.5, 3),
+        (True, False, 0.6, 3),
+        (True, False, 1, 3),
+    ],
 )
-def test_mtp_greedy_cpu(tmp_path, use_graph_tokens, defer_replay, threshold):
+def test_mtp_greedy_cpu(tmp_path, use_graph_tokens, defer_replay, threshold, width):
     og = pytest.importorskip("onnxruntime_genai")
     from onnx import TensorProto as T
     from onnx import helper as h
@@ -95,6 +104,11 @@ def test_mtp_greedy_cpu(tmp_path, use_graph_tokens, defer_replay, threshold):
                 confidence = np.full((10, 1), 0.9, dtype=np.float32)
                 confidence[5] = 0.25  # A draft carried into the next round by DraftTwo.
                 confidence[8] = 0.5   # The threshold is inclusive.
+                if width > 1:
+                    confidence[3] = 0.25  # Always send the first draft to verification.
+                    confidence[4] = 0.25  # Truncate the first round before its second draft.
+                    confidence[7] = 0.5   # Let the second round extend through its third draft.
+                    confidence[9] = 0.25  # In the last round, do not propose past EOS.
                 constants.append(numpy_helper.from_array(confidence, "confidence"))
                 nodes.append(h.make_node("Gather", ["confidence", "input_ids"], ["custom_probability"]))
                 graph_outputs.append(value("custom_probability", T.FLOAT, 1, "rows", 1))
@@ -134,15 +148,16 @@ def test_mtp_greedy_cpu(tmp_path, use_graph_tokens, defer_replay, threshold):
 
     target, head = save_model(False), save_model(True)
     params = og.GeneratorParams(target)
-    params.set_speculative_options(max_draft_tokens=2)
+    params.set_speculative_options(max_draft_tokens=width)
     with pytest.raises(RuntimeError, match="between 0 and 1"):
         params.set_speculative_options(mtp_draft_confidence_threshold=1.1)
     if threshold:
         params.set_speculative_options(mtp_draft_confidence_threshold=threshold)
-        with pytest.raises(RuntimeError, match="max_draft_tokens=1"):
+        params.set_search_options(do_sample=True, temperature=1.0)
+        with pytest.raises(RuntimeError, match="requires greedy decoding"):
             og.MtpGenerator(target, head, params)
-        params.set_speculative_options(max_draft_tokens=1)
-        assert params.get_speculative_options()["mtp_draft_confidence_threshold"] == threshold
+        params.set_search_options(do_sample=False)
+        assert params.get_speculative_options()["mtp_draft_confidence_threshold"] == pytest.approx(threshold)
     elif not use_graph_tokens:
         params.set_speculative_options(max_draft_tokens=1, mtp_draft_confidence_threshold=0.5)
         with pytest.raises(RuntimeError, match="greedy_token_probability"):
@@ -156,7 +171,16 @@ def test_mtp_greedy_cpu(tmp_path, use_graph_tokens, defer_replay, threshold):
         np.testing.assert_array_equal(generator.get_sequence(), np.arange(1, token + 1))
     assert generator.is_done()
     stats = generator.get_stats()
-    if threshold == 1:
+    if threshold and width > 1:
+        expected_rounds, expected_drafts, expected_head_calls = {
+            0.5: (2, 4, 5),
+            0.6: (3, 4, 7),
+            1: (3, 3, 6),
+        }[threshold]
+        assert stats["rounds"] == stats["target_forward_passes"] == expected_rounds
+        assert stats["draft_tokens_proposed"] == stats["draft_tokens_accepted"] == expected_drafts
+        assert stats["draft_forward_passes"] == expected_head_calls
+    elif threshold == 1:
         assert stats["draft_tokens_accepted"] == stats["draft_tokens_evaluated"] == 0
     elif threshold == 0.5:
         assert stats["rounds"] - stats["draft_tokens_proposed"] == 1

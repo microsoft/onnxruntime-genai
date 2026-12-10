@@ -287,13 +287,16 @@ the output without rewriting external weights. Write the new graph alongside
 the original, and point the corresponding decoder or MTP configuration at it.
 The source must expose logits for every row needed by MTP verification.
 
-For eager greedy MTP with `max_draft_tokens=1`, set
+For eager greedy MTP, set
 `speculative.mtp_draft_confidence_threshold` in the target config or pass it to
 `params.set_speculative_options()`. The range is `[0, 1]`; `0` (default)
-disables the gate. If the head's top-1 softmax probability is below the
-threshold, the target advances by one token without a snapshot or a
-two-row verify. A skipped draft is not counted as proposed, evaluated, or
-rejected. If a draft is verified and rejected, the existing replay path
+disables the gate. With `max_draft_tokens=1`, a draft below the threshold
+is skipped: the target advances by one token without a snapshot or a
+two-row verify. With a larger draft budget, the first draft is always
+proposed. Starting with the second draft, the first probability below
+the threshold ends the chain; that draft and its suffix are not sent to
+verification. Skipped drafts are not counted as proposed, evaluated, or
+rejected. If a verified draft is rejected, the existing state handling
 is unchanged.
 
 On AMDGPU or CPU, the head must expose `next_tokens` and a float32 `[batch, sequence, 1]`

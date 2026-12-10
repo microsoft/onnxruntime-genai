@@ -961,7 +961,7 @@ struct Config {
     // Fixed proposal width when min_adaptive_k is 0. Four conservatively amortizes target
     // verification without excessive draft work; the best value depends on acceptance and EP cost.
     int max_draft_tokens{4};
-    float mtp_draft_confidence_threshold{};  // 0 disables the single-draft greedy MTP gate.
+    float mtp_draft_confidence_threshold{};  // 0 disables the greedy MTP gate.
     int ngram_size{};             // 0 disables n-gram decoding; 2-16 matches the last N-1 tokens.
     bool ngram_chained_lookup{};  // Refill the proposal by repeatedly looking up synthetic context.
     // 0 disables adaptation. Values 1-16 enable it and set the starting width and floor;

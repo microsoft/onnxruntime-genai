@@ -68,6 +68,7 @@ struct MtpGenerator {
   // KV-advance (tok0) and the next step's draft (tok1) into a single 2-token MTP forward.
   Draft DraftTwo(OrtValue* hidden, int32_t tok0, int32_t tok1);
   Draft ReadSingleDraft(std::span<const int32_t> tokens);
+  float ReadDraftProbability(size_t row, size_t num_rows);
   void AdvanceTargetSingle(int32_t token);
   // Copy one [1,1,H] position out of a [1,S,H] hidden_states OrtValue into hidden_slice_ (D2D).
   void ExtractHiddenPosition(OrtValue* hidden, int position);

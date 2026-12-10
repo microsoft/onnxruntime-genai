@@ -103,8 +103,8 @@ MtpGenerator::MtpGenerator(const Model& main_model, const Model& mtp_model, cons
   num_speculative_tokens_ = std::max(1, params.speculative.max_draft_tokens);
   sampling_ = params.search.do_sample && params.search.temperature > 0.0f;
   draft_confidence_threshold_ = params.speculative.mtp_draft_confidence_threshold;
-  if (draft_confidence_threshold_ > 0.0f && (sampling_ || num_speculative_tokens_ != 1))
-    throw std::runtime_error("MtpGenerator: mtp_draft_confidence_threshold requires greedy decoding with max_draft_tokens=1");
+  if (draft_confidence_threshold_ > 0.0f && sampling_)
+    throw std::runtime_error("MtpGenerator: mtp_draft_confidence_threshold requires greedy decoding");
 
   const std::string& head_hidden_states = main_model_.config_->model.mtp.outputs.hidden_states;
   if (num_speculative_tokens_ > 1 &&
@@ -642,28 +642,33 @@ int32_t MtpGenerator::ArgmaxHeadLastRow(std::span<const int32_t> tokens) {
 
 MtpGenerator::Draft MtpGenerator::ReadSingleDraft(std::span<const int32_t> tokens) {
   Draft draft{ArgmaxHeadLastRow(tokens)};
-  if (draft_confidence_threshold_ == 0.0f)
-    return draft;
+  if (draft_confidence_threshold_ > 0.0f) {
+    const auto row = LastNonPaddingRow(tokens, mtp_model_.config_->model.pad_token_id);
+    draft.probability = ReadDraftProbability(row, tokens.size());
+  }
+  return draft;
+}
 
-  const auto row = LastNonPaddingRow(tokens, mtp_model_.config_->model.pad_token_id);
+float MtpGenerator::ReadDraftProbability(size_t row, size_t num_rows) {
   const auto& name = mtp_model_.config_->model.decoder.outputs.greedy_token_probability;
   auto* output = mtp_->state_->GetOutput(name.c_str());
   if (!output)
     throw std::runtime_error("MtpGenerator: graph did not return greedy token probabilities");
   const auto shape = output->GetTensorTypeAndShapeInfo()->GetShape();
-  if (shape.size() != 3 || shape[0] != 1 || shape[2] != 1 || shape[1] != static_cast<int64_t>(tokens.size()))
+  if (shape.size() != 3 || shape[0] != 1 || shape[2] != 1 || shape[1] != static_cast<int64_t>(num_rows))
     throw std::runtime_error("MtpGenerator: invalid graph greedy token probability shape");
+  float probability;
   if (output->GetTensorMemoryInfo().GetDeviceType() == OrtMemoryInfoDeviceType_CPU) {
-    draft.probability = output->GetTensorData<float>()[row];
+    probability = output->GetTensorData<float>()[row];
   } else {
     auto& device = DeviceForTensor(*output, *mtp_model_.p_device_logits_);
     auto span = ByteWrapTensor(device, *output).subspan(row * sizeof(float), sizeof(float));
     auto cpu = span.CopyDeviceToCpu();
-    std::memcpy(&draft.probability, cpu.data(), sizeof(float));
+    std::memcpy(&probability, cpu.data(), sizeof(float));
   }
-  if (!(draft.probability >= 0.0f && draft.probability <= 1.0f))
+  if (!(probability >= 0.0f && probability <= 1.0f))
     throw std::runtime_error("MtpGenerator: graph greedy token probability must be between 0 and 1");
-  return draft;
+  return probability;
 }
 
 MtpGenerator::Draft MtpGenerator::DraftNextToken(int32_t token) {
@@ -890,10 +895,9 @@ void MtpGenerator::GenerateStepSingle(int32_t t) {
 }
 
 void MtpGenerator::GenerateStepMulti(int32_t t) {
-  const int N = std::min(num_speculative_tokens_, static_cast<int>(max_length_ - length_ - 1));
+  int N = std::min(num_speculative_tokens_, static_cast<int>(max_length_ - length_ - 1));
   stats_.rounds++;
   stats_.completed_rounds++;
-  stats_.draft_tokens_proposed += static_cast<size_t>(N);
   const std::string& hs_name = main_model_.config_->model.mtp.main_hidden_states;
 
   // --- Draft phase: chain the single MTP module N times. ---
@@ -970,9 +974,16 @@ void MtpGenerator::GenerateStepMulti(int32_t t) {
     for (int k = 1; k < N; ++k) {
       mtp_->SetHiddenStates(head_out_hidden_);
       drafts_[k] = DraftHeadStep(drafts_[k - 1]);
+      if (draft_confidence_threshold_ > 0.0f && ReadDraftProbability(0, 1) < draft_confidence_threshold_) {
+        // The first draft always reaches verification. Drop the low-confidence draft and
+        // stop extending its suffix; the normal head rewind drops its speculative KV.
+        N = k;
+        break;
+      }
     }
   }
 
+  stats_.draft_tokens_proposed += static_cast<size_t>(N);
   // --- Verify [t, d0..d_{N-1}] in a single batched main forward (the whole point of MTP: one
   //     forward validates N+1 tokens). The batched (M=N+1) forward is numerically ~equal but not
   //     bit-identical to single-token decode (different GEMM tiling for M=1 vs M>1, plus XQA-vs-
