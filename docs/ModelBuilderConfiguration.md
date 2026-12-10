@@ -199,7 +199,8 @@ Allow supported settings under:
 - `runtime_profiles`, for typed CUDA memory-class overlays applied before model and Engine construction.
 
 `max_draft_tokens` is an integer from `1` through `31`, subject to the exported drafter and target state capacity.
-For UBTree, a positive `tree_budget` is the drafter limit instead of `num_draft_tokens`.
+For UBTree, a positive `tree_budget` is the drafter limit instead of `num_draft_tokens`, and the root uses one
+slot of the target state capacity.
 
 When every memory class uses the same ONNX graphs, place `runtime_profiles` directly inside `runtime_config`. Model Builder validates and writes the array to `genai_config.json` in the first export pass. No post-processing pass is needed. A profile overlay may change `engine.dynamic_batching`, `search.chunk_size`, and `speculative.max_draft_tokens`. Profiles cannot override `search.max_length`; the Engine derives each GPU's request ceiling from the profile's cache allocation.
 

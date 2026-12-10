@@ -5,11 +5,12 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import sys
 import tempfile
+from pathlib import Path
 
 import onnx_ir as ir
+import pytest
 import safetensors.torch as st
 import torch
 
@@ -17,8 +18,39 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "src" / "python" / "py" / "models"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from build_packages_ubtree import main, make_ubtree_dflash2_config_section, update_decoder_state_capacity  # noqa: E402
 from builders.ubtree import UBTreeBuilder  # noqa: E402
-from build_packages_ubtree import make_ubtree_dflash2_config_section, update_decoder_state_capacity  # noqa: E402
+
+
+@pytest.mark.parametrize("exl3_overlaps_output", [False, True])
+def test_package_cli_refuses_overlapping_paths(tmp_path, monkeypatch, exl3_overlaps_output):
+    src = tmp_path / "src_int4"
+    src.mkdir()
+    source_weights = src / "model.onnx.data"
+    source_weights.write_bytes(b"checkpoint")
+    dst_int4 = tmp_path / "out_int4" if exl3_overlaps_output else src
+    args = [
+        "build_packages_ubtree.py",
+        "--src-int4-pkg",
+        str(src),
+        "--dst-int4-pkg",
+        str(dst_int4),
+        "--ubtree-ckpt",
+        str(tmp_path / "draft"),
+        "--target-bf16-dir",
+        str(tmp_path / "reference"),
+    ]
+    if exl3_overlaps_output:
+        args += [
+            "--src-exl3-pkg",
+            str(tmp_path / "src_exl3"),
+            "--dst-exl3-pkg",
+            str(dst_int4 / "out_exl3"),
+        ]
+    monkeypatch.setattr(sys, "argv", args)
+    with pytest.raises(SystemExit, match="--dst-int4-pkg" if exl3_overlaps_output else "--src-int4-pkg"):
+        main()
+    assert source_weights.read_bytes() == b"checkpoint"
 
 
 def test_ubtree_builder_synthetic_graph() -> None:
