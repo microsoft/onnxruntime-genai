@@ -98,3 +98,44 @@ def test_the_export_loads_and_matches_transformers_on_the_cpu(fp32_cuda_export):
     with torch.no_grad():
         expected = hf_model(torch.from_numpy(input_ids)).logits.numpy()
     np.testing.assert_allclose(logits, expected, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize(
+    ("config_class", "model_class", "builder_module", "builder_class", "options", "feature"),
+    [
+        ("MistralConfig", "MistralForCausalLM", "mistral", "MistralModel", {"sliding_window": 4}, "a sliding window"),
+        (
+            "Gemma2Config",
+            "Gemma2ForCausalLM",
+            "gemma",
+            "Gemma2Model",
+            # Full attention only, so the softcap is the one feature MultiHeadAttention lacks.
+            {"attn_logit_softcapping": 50.0, "layer_types": ["full_attention", "full_attention"]},
+            "an attention softcap",
+        ),
+    ],
+)
+def test_multi_head_attention_refuses_what_it_cannot_apply(
+    config_class, model_class, builder_module, builder_class, options, feature, tmp_path
+):
+    if not hasattr(transformers, model_class):
+        pytest.skip(f"transformers does not provide {model_class}")
+    config = getattr(transformers, config_class)(
+        architectures=[model_class],
+        vocab_size=128,
+        hidden_size=4 * HEAD_SIZE,
+        intermediate_size=96,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=HEAD_SIZE,
+        max_position_embeddings=128,
+        **options,
+    )
+    hf_model = getattr(transformers, model_class)(config)
+    builder = getattr(load_builder_module(builder_module), builder_class)
+    model = builder(config, ir.DataType.FLOAT, ir.DataType.FLOAT, "cuda", str(tmp_path / "cache"), {})
+    assert model.attention_attrs["op_type"] == "MultiHeadAttention"
+    model.load_weights = lambda input_path: hf_model
+    with pytest.raises(NotImplementedError, match=feature):
+        model.make_model("")

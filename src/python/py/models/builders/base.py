@@ -4813,6 +4813,23 @@ class Model:
         )
 
     def make_multi_head_attention(self, name, **kwargs):
+        # MultiHeadAttention is the fallback where GroupQueryAttention has no kernel (e.g. CUDA or DML with fp32).
+        # It has no sliding window, softcap, sinks or rotary embedding, so a layer that needs one would export
+        # and run with different attention.
+        features = {
+            "a sliding window": self.window_size is not None and self.window_size > 0,
+            "an attention softcap": self.attention_attrs["softcap"] != 0.0,
+            "attention sinks": bool(kwargs.get("sinks")),
+            "rotary embeddings inside attention": bool(kwargs.get("cos_cache")),
+        }
+        needed = [feature for feature, used in features.items() if used]
+        if needed:
+            raise NotImplementedError(
+                f"{name} needs {', '.join(needed)}, which MultiHeadAttention does not apply, and {self.ep} with "
+                f"{self.io_dtype} has no GroupQueryAttention. Export with fp16 or bf16 for CUDA, fp16 for DML or "
+                "fp32 for CPU."
+            )
+
         inputs = [
             kwargs["q_path"],
             kwargs["k_path"],
