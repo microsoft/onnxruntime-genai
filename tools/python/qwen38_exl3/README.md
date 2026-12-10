@@ -71,7 +71,7 @@ checks are not disabled.
 ## Tests
 
 ```powershell
-python -m unittest -v test_build_package_exl3
+python -m unittest -v test_qwen38_exl3_export
 ```
 
 ORT's `test_trellis_packed_ops.py` additionally tests native CPU/CUDA gathers and

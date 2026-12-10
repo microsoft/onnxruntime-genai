@@ -599,8 +599,8 @@ must be 1..6, 2.5, or 3.5 bpw because `MoEPacked` does not accept types 117 and 
 `--sampling` writes the checkpoint's `generation_config.json` sampling defaults (`do_sample`, `temperature`, `top_k`,
 `top_p`) into the package `search` section instead of the template's greedy settings.
 
-`test_build_package_exl3.py` checks the EXL3 type IDs, the expert slab layout, the Hadamard helper, and the trellis
-decoder against a bit-by-bit reference (`python -m unittest test_build_package_exl3`).
+`test_qwen38_flash_exl3_export.py` checks the EXL3 type IDs, the expert slab layout, the Hadamard helper, and the trellis
+decoder against a bit-by-bit reference (`python -m unittest test_qwen38_flash_exl3_export`).
 
 ## 7. Two-GPU Pipeline Execution (`pipeline_devices`)
 

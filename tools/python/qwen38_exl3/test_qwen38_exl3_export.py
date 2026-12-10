@@ -3,15 +3,17 @@
 
 import json
 import struct
+import sys
 import tempfile
-import unittest
+import unittest.mock
 from pathlib import Path
-from unittest import mock
 
-import build_package_exl3
 import numpy as np
-from build_package_exl3 import Checkpoint, ExternalBlobWriter, apply_num_blocks, rewrite_graph
 from onnx import TensorProto, helper
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from qwen38_exl3 import build_package_exl3
+from qwen38_exl3.build_package_exl3 import Checkpoint, ExternalBlobWriter, apply_num_blocks, rewrite_graph
 
 
 class TestExl3Export(unittest.TestCase):
@@ -196,7 +198,7 @@ class TestExl3Export(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             out = Path(directory) / "pkg"
-            with mock.patch.object(build_package_exl3, "_build", side_effect=fake_build):
+            with unittest.mock.patch.object(build_package_exl3, "_build", side_effect=fake_build):
                 with self.assertRaisesRegex(RuntimeError, "export failed"):
                     build_package_exl3.build(Path("src"), Path("tpl"), out, target_only=True, num_blocks=1)
                 self.assertFalse(out.exists())

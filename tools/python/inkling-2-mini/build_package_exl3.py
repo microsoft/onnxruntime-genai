@@ -55,13 +55,12 @@ import numpy as np
 import onnx
 import torch
 from onnx import TensorProto, helper, numpy_helper
-from safetensors import safe_open
 
 _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
-from build_package_gguf import (  # noqa: E402
+from build_package_gguf import (
     CONV_TOTAL_CHANNELS,
     PAGED_BLOCK_SIZE,
     STATE_UPDATE_CAPACITY,
@@ -71,18 +70,13 @@ from build_package_gguf import (  # noqa: E402
     link_or_copy_file,
     make_ext_init,
 )
-from build_package_int4 import (  # noqa: E402
-    prepack_int4_mixed_gemm_gpu,
-    quantize_int4_block32_mse_gpu,
-)
-from pytorch_ref import SafetensorsMmap  # noqa: E402
-
-from dflash2_package_common import (  # noqa: E402
+from dflash2_package_common import (
     build_dflash2_onnx,
-    build_runtime_profiles,
     copy_kv_scales,
     write_genai_config,
 )
+from pytorch_ref import SafetensorsMmap
+
 MUL1 = 0x83DCD12D
 TRELLIS_DESC = [1, 128, 1, 1, 128, 1, 0]
 DTYPES = {
@@ -264,16 +258,13 @@ def build_embedding_onnx(
     """Build standalone `embedding.onnx` + `embedding.onnx.data` (`Gather` BF16)."""
     t0 = time.perf_counter()
     if base_hf_dir is not None and (base_hf_dir / "model-00001-of-00001.safetensors").is_file():
-        st = SafetensorsMmap(base_hf_dir / "model-00001-of-00001.safetensors")
-        try:
+        with SafetensorsMmap(base_hf_dir / "model-00001-of-00001.safetensors") as st:
             emb_info = st.header["model.llm.embed.weight"]
             vocab, emb_h = [int(x) for x in emb_info["shape"]]
             assert emb_h == hidden and emb_info["dtype"] == "BF16"
             o0, o1 = emb_info["data_offsets"]
             raw_bytes = bytes(st._mm[st.data_start + o0 : st.data_start + o1])
             source_desc = "base_hf_bf16"
-        finally:
-            st.close()
     else:
         arr_u16 = _dequant_exl3_ngram_embed(cp, hidden, device)
         vocab = int(arr_u16.shape[0])

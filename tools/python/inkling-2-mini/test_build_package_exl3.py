@@ -6,9 +6,8 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
-import unittest
+import unittest.mock
 from pathlib import Path
-from unittest import mock
 
 import numpy as np
 import onnx
@@ -20,16 +19,16 @@ _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
-from build_package_exl3 import (  # noqa: E402
+from build_package_exl3 import (
     build_dflash2_onnx,
-    build_runtime_profiles,
     copy_kv_scales,
     exl3_type,
     main,
     make_ext_init,
     moe_slab_row_bytes,
 )
-from build_package_gguf import link_or_copy_file  # noqa: E402
+from build_package_gguf import link_or_copy_file
+from dflash2_package_common import DEFAULT_ROPE_MAX_POS, build_runtime_profiles
 
 
 class TestInklingExl3Dflash2Export(unittest.TestCase):
@@ -126,15 +125,15 @@ class TestInklingExl3Dflash2Export(unittest.TestCase):
             dflash2_dir.mkdir()
             common = ["build_package_exl3.py", "--exl3-dir", str(exl3_dir), "--dflash2-dir", str(dflash2_dir)]
             with (
-                mock.patch.object(sys, "argv", [*common, "--output", str(root / "out")]),
-                mock.patch("sys.stderr"),
+                unittest.mock.patch.object(sys, "argv", [*common, "--output", str(root / "out")]),
+                unittest.mock.patch("sys.stderr"),
                 self.assertRaises(SystemExit),
             ):
                 main()
             scales = root / "kv_scales_int8_per_channel.json"
             scales.write_text("{}", encoding="utf-8")
             with (
-                mock.patch.object(sys, "argv", [*common, "--output", str(exl3_dir), "--kv-scales", str(scales)]),
+                unittest.mock.patch.object(sys, "argv", [*common, "--output", str(exl3_dir), "--kv-scales", str(scales)]),
                 self.assertRaisesRegex(ValueError, "overlaps an input directory"),
             ):
                 main()
@@ -228,7 +227,7 @@ class TestInklingExl3Dflash2Export(unittest.TestCase):
                 120,
                 out_exl3,
                 torch.device("cpu"),
-                rope_max_positions=64,
+                rope_max_positions=DEFAULT_ROPE_MAX_POS,
                 quant_mode="none",
                 apply_embed_norm=True,
             )
@@ -254,7 +253,7 @@ class TestInklingExl3Dflash2Export(unittest.TestCase):
                 120,
                 out_gguf,
                 torch.device("cpu"),
-                rope_max_positions=64,
+                rope_max_positions=DEFAULT_ROPE_MAX_POS,
                 quant_mode="none",
                 apply_embed_norm=True,
                 gguf_lm_head=(gguf_lm, 8),
