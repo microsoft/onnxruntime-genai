@@ -558,6 +558,25 @@ def write_or_load_small_weights(
     return inits, exl3_proj_info
 
 
+def kv_scale_initializers(kv_scales: dict[str, Any], n_kv_heads: int, head_dim: int) -> dict[str, TensorProto]:
+    """Per-visit INT8 KV scale initializers [n_kv_heads, 1, head_dim]; every scale must be finite and positive."""
+    ks_list = kv_scales["scales"]["k_scales"]
+    vs_list = kv_scales["scales"]["v_scales"]
+    if len(ks_list) != 48 or len(vs_list) != 48:
+        raise ValueError(f"Expected 48 visit KV scale entries, got {len(ks_list)} / {len(vs_list)}")
+    inits: dict[str, TensorProto] = {}
+    for v in range(48):
+        for kind, values in (("k", ks_list[v]), ("v", vs_list[v])):
+            arr = np.asarray(values, dtype=np.float32)
+            if arr.size != n_kv_heads * head_dim:
+                raise ValueError(f"visit {v} {kind}_scale has {arr.size} values, expected {n_kv_heads * head_dim}")
+            if not (np.isfinite(arr).all() and (arr > 0).all()):
+                raise ValueError(f"visit {v} {kind}_scale has non-finite or non-positive values")
+            name = f"visit.{v}.{kind}_scale"
+            inits[name] = numpy_helper.from_array(arr.reshape(n_kv_heads, 1, head_dim), name)
+    return inits
+
+
 def build_target_onnx(
     tcfg: dict[str, Any],
     base_inits: dict[str, TensorProto],
@@ -613,15 +632,7 @@ def build_target_onnx(
 
     if use_int8_kv:
         assert kv_scales is not None
-        ks_list = kv_scales["scales"]["k_scales"]
-        vs_list = kv_scales["scales"]["v_scales"]
-        if len(ks_list) != 48 or len(vs_list) != 48:
-            raise ValueError(f"Expected 48 visit KV scale entries, got {len(ks_list)} / {len(vs_list)}")
-        for v in range(48):
-            ks_arr = np.asarray(ks_list[v], dtype=np.float32).reshape(n_kv_heads, 1, head_dim)
-            vs_arr = np.asarray(vs_list[v], dtype=np.float32).reshape(n_kv_heads, 1, head_dim)
-            inits[f"visit.{v}.k_scale"] = numpy_helper.from_array(ks_arr, f"visit.{v}.k_scale")
-            inits[f"visit.{v}.v_scale"] = numpy_helper.from_array(vs_arr, f"visit.{v}.v_scale")
+        inits.update(kv_scale_initializers(kv_scales, n_kv_heads, head_dim))
 
     nodes: list[onnx.NodeProto] = []
     swa_visits: list[int] = []

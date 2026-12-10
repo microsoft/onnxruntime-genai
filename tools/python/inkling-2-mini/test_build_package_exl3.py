@@ -23,6 +23,7 @@ from build_package_exl3 import (
     build_dflash2_onnx,
     copy_kv_scales,
     exl3_type,
+    kv_scale_initializers,
     main,
     make_ext_init,
     moe_slab_row_bytes,
@@ -137,6 +138,16 @@ class TestInklingExl3Dflash2Export(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "overlaps an input directory"),
             ):
                 main()
+
+    def test_kv_scales_must_be_finite_and_positive(self) -> None:
+        good = [[0.5] * 8 for _ in range(48)]
+        inits = kv_scale_initializers({"scales": {"k_scales": good, "v_scales": good}}, 2, 4)
+        self.assertEqual(list(inits["visit.47.v_scale"].dims), [2, 1, 4])
+        for bad_value in (float("nan"), float("inf"), 0.0, -1.0):
+            bad = [row[:] for row in good]
+            bad[3][5] = bad_value
+            with self.subTest(value=bad_value), self.assertRaisesRegex(ValueError, "non-finite or non-positive"):
+                kv_scale_initializers({"scales": {"k_scales": good, "v_scales": bad}}, 2, 4)
 
     def test_same_file_link_and_kv_scales_copy_keep_source(self) -> None:
         with tempfile.TemporaryDirectory() as td:
