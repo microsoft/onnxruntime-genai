@@ -142,7 +142,9 @@ class UBTreeBuilder(BlockDrafterBuilder):
             succs.append(s.cpu())
         return torch.cat(preds, dim=0).contiguous(), torch.cat(succs, dim=0).contiguous()
 
-    def make_model(self):
+    def make_model(self, input_path=None):
+        # input_path matches Model.make_model; drafter weights always come from draft_dir.
+        del input_path
         w = self.load_drafter_weights()
         self.declare_io()
         self._make_rope_caches()
