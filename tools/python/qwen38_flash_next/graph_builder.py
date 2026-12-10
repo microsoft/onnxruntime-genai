@@ -11,8 +11,10 @@ and all external `.data` / `ple/` weight files directly from the two Hugging Fac
 from __future__ import annotations
 
 import base64
+import dataclasses
 import json
 import math
+import re
 import struct
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -30,6 +32,23 @@ PLE_INT8_SCALE = 0.000703105776
 STRP_MAGIC = 0x50525453
 
 DEFAULT_KV_SCALE_FILE = Path(__file__).with_name("kv_scales_int8_per_channel.json")
+
+
+def _arch_to_dict(spec) -> dict:
+    out = {}
+    for f in dataclasses.fields(spec):
+        val = getattr(spec, f.name)
+        out[f.name] = list(val) if isinstance(val, tuple) else val
+    return out
+
+
+def _arch_from_dict(cls, data: dict):
+    kwargs = {}
+    for f in dataclasses.fields(cls):
+        if f.name in data:
+            val = data[f.name]
+            kwargs[f.name] = tuple(int(x) for x in val) if isinstance(val, (list, tuple)) else val
+    return cls(**kwargs)
 
 
 @dataclass(frozen=True)
@@ -139,6 +158,13 @@ class TargetArchSpec:
             and self.linear_num_value_heads == 48
         )
 
+    def to_dict(self) -> dict:
+        return _arch_to_dict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> TargetArchSpec:
+        return _arch_from_dict(cls, data)
+
     @classmethod
     def from_hf_dir(
         cls, hf_dir: Path | None, dflash_dir: Path | None = None, *, linear_bits: int = 8
@@ -243,6 +269,13 @@ class DFlashArchSpec:
     def qkv_dim(self) -> int:
         return self.q_dim + 2 * self.kv_dim
 
+    def to_dict(self) -> dict:
+        return _arch_to_dict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> DFlashArchSpec:
+        return _arch_from_dict(cls, data)
+
     @classmethod
     def from_hf_dir(cls, dflash_dir: Path | None) -> DFlashArchSpec:
         if dflash_dir is None or not (Path(dflash_dir) / "config.json").is_file():
@@ -313,24 +346,35 @@ def make_bf16_tensor(name: str, u16_arr: np.ndarray, dims: list[int]) -> TensorP
 def load_calibrated_kv_scales(
     kv_scale_file: Path | None = None, arch: TargetArchSpec = DEFAULT_TARGET_ARCH
 ) -> dict[str, np.ndarray]:
-    """Return `{'node_GuardedDSA_{4..}_{k,v}_scale': float32[qsa_kv_dim]}` from `kv_scale_file` (or `DEFAULT_KV_SCALE_FILE`)."""
+    """Return `{'node_GuardedDSA_{4..}_{k,v}_scale': float32[qsa_kv_dim]}` from `kv_scale_file` (or `DEFAULT_KV_SCALE_FILE`).
+
+    The embedded `DEFAULT_KV_SCALE_FILE` is calibrated for Qwen3.8 only; other targets must supply their own calibrated
+    INT8 per-channel scales, since unit scales would silently truncate the INT8 K/V cache.
+    """
     qsa_layers = arch.full_attention_layers
     if kv_scale_file is None and not arch.is_qwen38_default:
-        ones = np.ones((arch.qsa_kv_dim,), dtype=np.float32)
-        out: dict[str, np.ndarray] = {}
-        for idx, _lid in enumerate(qsa_layers, start=4):
-            out[f"node_GuardedDSA_{idx}_k_scale"] = ones.copy()
-            out[f"node_GuardedDSA_{idx}_v_scale"] = ones.copy()
-        return out
+        raise ValueError(
+            "The target graph stores its sparse-attention K/V cache as INT8, and the embedded calibrated scales only "
+            "cover Qwen3.8-Flash-Next. Pass --kv-scale-file with calibrated per-channel INT8 K/V scales for this "
+            f"architecture (layer_ids {list(qsa_layers)}, {arch.qsa_kv_dim} channels per layer)."
+        )
     scale_path = DEFAULT_KV_SCALE_FILE if kv_scale_file is None else Path(kv_scale_file)
     data = json.loads(scale_path.read_text(encoding="utf-8"))
     layer_ids = [int(x) for x in data["layer_ids"]]
     k_map = {lid: np.asarray(s, dtype=np.float32) for lid, s in zip(layer_ids, data["scales"]["k_scales"], strict=True)}
     v_map = {lid: np.asarray(s, dtype=np.float32) for lid, s in zip(layer_ids, data["scales"]["v_scales"], strict=True)}
+    missing = [lid for lid in qsa_layers if lid not in k_map or lid not in v_map]
+    if missing:
+        raise ValueError(f"KV scale file {scale_path} has no scales for full-attention layers {missing}")
     out = {}
     for idx, lid in enumerate(qsa_layers, start=4):
-        out[f"node_GuardedDSA_{idx}_k_scale"] = k_map[lid]
-        out[f"node_GuardedDSA_{idx}_v_scale"] = v_map[lid]
+        for kind, arr in (("k", k_map[lid]), ("v", v_map[lid])):
+            if arr.shape != (arch.qsa_kv_dim,):
+                raise ValueError(
+                    f"KV scale file {scale_path} layer {lid} {kind}_scales has shape {arr.shape}; "
+                    f"expected ({arch.qsa_kv_dim},)"
+                )
+            out[f"node_GuardedDSA_{idx}_{kind}_scale"] = arr
     return out
 
 
@@ -3075,8 +3119,15 @@ def save_bank_metadata_to_dir(
     embedded_weights: dict[str, TensorProto],
     position_config: dict | None = None,
     checkpoint_fingerprint: str | None = None,
+    *,
+    target_arch: TargetArchSpec | None = None,
+    dflash_arch: DFlashArchSpec | None = None,
 ) -> None:
-    """Save `bank_metadata.json` so subsequent multi-preset builds can reuse binary `.data` banks without parsing ONNX."""
+    """Save `bank_metadata.json` so subsequent multi-preset builds can reuse binary `.data` banks without parsing ONNX.
+
+    `target_arch` / `dflash_arch` record the architectures the banks were built for, and `linear_bits` the packed
+    projection bit width, so reuse can validate the banks without the original checkpoint configs.
+    """
     meta_json = out_dir / "bank_metadata.json"
     prev: dict = json.loads(meta_json.read_text()) if meta_json.is_file() else {}
     non_qmoe_locs = {
@@ -3101,7 +3152,50 @@ def save_bank_metadata_to_dir(
     eff_fp = checkpoint_fingerprint if checkpoint_fingerprint is not None else prev.get("checkpoint_fingerprint")
     if eff_fp is not None:
         metadata["checkpoint_fingerprint"] = eff_fp
+    eff_target = target_arch.to_dict() if target_arch is not None else prev.get("target_arch")
+    if eff_target is not None:
+        metadata["target_arch"] = eff_target
+    eff_dflash = dflash_arch.to_dict() if dflash_arch is not None else prev.get("dflash_arch")
+    if eff_dflash is not None:
+        metadata["dflash_arch"] = eff_dflash
+    try:
+        eff_bits = infer_projection_bits(non_qmoe_locs)
+    except ValueError:
+        eff_bits = None
+    if eff_bits is None:
+        eff_bits = target_arch.linear_bits if target_arch is not None else prev.get("linear_bits")
+    if eff_bits is not None:
+        metadata["linear_bits"] = int(eff_bits)
     write_text_replacing(meta_json, json.dumps(metadata, indent=2) + "\n")
+
+
+_PROJECTION_QWEIGHT_RE = re.compile(
+    r"^(merged_proj\.\d+|model\.layers\.\d+\.(linear_attn\.out_proj|self_attn\.o_proj))\.weight_t\.qweight$"
+)
+
+
+def infer_projection_bits(tensor_locations: dict[str, dict]) -> int | None:
+    """Return the bit width of the packed GDN/QSA/PLE projection banks (`[N, K / 32, 32 * bits / 8]` qweights)."""
+    bits = {
+        int(meta["dims"][-1]) * 8 // 32
+        for name, meta in tensor_locations.items()
+        if _PROJECTION_QWEIGHT_RE.match(name) and len(meta.get("dims", ())) == 3
+    }
+    if len(bits) > 1:
+        raise ValueError(f"Projection banks mix bit widths {sorted(bits)}")
+    return next(iter(bits), None)
+
+
+def load_bank_arch_metadata(bank_dir: Path) -> tuple[TargetArchSpec | None, DFlashArchSpec | None, int | None]:
+    """Return the `(target_arch, dflash_arch, linear_bits)` recorded in `bank_dir/bank_metadata.json`, if any."""
+    meta_json = bank_dir / "bank_metadata.json"
+    if not meta_json.is_file():
+        return None, None, None
+    data = json.loads(meta_json.read_text(encoding="utf-8"))
+    target = TargetArchSpec.from_dict(data["target_arch"]) if data.get("target_arch") else None
+    dflash = DFlashArchSpec.from_dict(data["dflash_arch"]) if data.get("dflash_arch") else None
+    bits = data.get("linear_bits")
+    return target, dflash, int(bits) if bits is not None else None
 
 
 def sync_bank_metadata_from_models(pkg_dir: Path) -> None:
