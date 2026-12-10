@@ -3724,15 +3724,20 @@ def test_load_runtime_profiles_from_json_and_qwen4_35b_defaults(builders, tmp_pa
     qwen4_profiles = pkg.load_runtime_profiles_from_json(default_json)
     assert runtime_profiles_problem(qwen4_profiles) is None
     by_id = {p["id"]: p for p in qwen4_profiles}
+    assert "integrated-gpu-128g" not in by_id
+    assert by_id["integrated-gpu-48g"]["eligibility"]["minimum_free_device_memory_bytes"] == 48_000_000_000
+    assert by_id["integrated-gpu-48g"]["eligibility"]["maximum_free_device_memory_bytes"] == 64_000_000_000
     assert by_id["integrated-gpu-48g"]["overlay"]["engine"]["dynamic_batching"]["max_batch_size"] == 2
     assert by_id["integrated-gpu-48g"]["overlay"]["engine"]["dynamic_batching"]["num_blocks"] == 2054
     assert by_id["consumer-gpu-48gb"]["overlay"]["engine"]["dynamic_batching"]["max_batch_size"] == 4
     assert by_id["consumer-gpu-48gb"]["overlay"]["engine"]["dynamic_batching"]["num_blocks"] == 4106
+    assert by_id["consumer-gpu-64gb"]["eligibility"]["minimum_total_device_memory_bytes"] == 64_000_000_001
+    assert by_id["consumer-gpu-64gb"]["overlay"]["engine"]["dynamic_batching"]["max_batch_size"] == 8
+    assert by_id["consumer-gpu-64gb"]["overlay"]["engine"]["dynamic_batching"]["num_blocks"] == 8209
+    assert by_id["integrated-gpu-64g"]["eligibility"]["minimum_free_device_memory_bytes"] == 64_000_000_001
     assert by_id["integrated-gpu-64g"]["overlay"]["model"]["decoder"]["filename"] == "model_int8kv.onnx"
     assert by_id["integrated-gpu-64g"]["overlay"]["engine"]["dynamic_batching"]["max_batch_size"] == 8
     assert by_id["integrated-gpu-64g"]["overlay"]["engine"]["dynamic_batching"]["num_blocks"] == 8209
-    assert by_id["integrated-gpu-128g"]["overlay"]["engine"]["dynamic_batching"]["max_batch_size"] == 8
-    assert by_id["integrated-gpu-128g"]["overlay"]["engine"]["dynamic_batching"]["num_blocks"] == 8209
 
     # 2. Loader supports both genai_config.json wrapper dict and bare JSON list, and rejects invalid inputs.
     wrapped_path = tmp_path / "genai_config_example.json"
