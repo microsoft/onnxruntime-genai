@@ -96,6 +96,35 @@ class TestExl3Export(unittest.TestCase):
             self.assertEqual(float(cp.read("model.language_model.layers.0.linear_attn.A_log")[0]), 1.25)
             self.assertTrue(all(not n.startswith(("blk.", "output.")) for n in inits))
 
+    def test_banded_head_keeps_row_selection_and_output_dtype(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            cp = self.checkpoint(path)
+            model = self.template()
+            nodes = list(model.graph.node)
+            nodes[1:3] = [
+                helper.make_node("Gather", ["Y", "logits_indices"], ["selected"],
+                                 name="/lm_head/selected_hidden_states/Gather", axis=0),
+                helper.make_node("MatMulPacked", ["selected", "output.band00.weight"], ["band0"],
+                                 name="/lm_head/band00/MatMulPacked", output_dtype=TensorProto.FLOAT),
+                helper.make_node("MatMulPacked", ["selected", "output.band01.weight"], ["band1"],
+                                 name="/lm_head/band01/MatMulPacked", output_dtype=TensorProto.FLOAT),
+                helper.make_node("Concat", ["band0", "band1"], ["bands"], name="/lm_head/Concat", axis=-1),
+                helper.make_node("Gather", ["bands", "old_vocab"], ["logits"], name="/lm_head/vocab_gather", axis=-1),
+            ]
+            del model.graph.node[:]
+            model.graph.node.extend(nodes)
+            blob = ExternalBlobWriter(path, "small.data")
+            try:
+                rewrite_graph(model, cp, blob, draft=False)
+            finally:
+                blob.close()
+            head = [n for n in model.graph.node if "/lm_head/" in n.name]
+            self.assertEqual([n.name for n in head], ["/lm_head/selected_hidden_states/Gather", "/lm_head/MatMulPacked"])
+            self.assertEqual(list(head[1].input[:1]) + list(head[1].output), ["selected", "logits"])
+            attrs = {a.name: helper.get_attribute_value(a) for a in head[1].attribute}
+            self.assertEqual(attrs["output_dtype"], TensorProto.FLOAT)
+
     def test_rejects_wrong_codebook_and_truncated_shards(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
