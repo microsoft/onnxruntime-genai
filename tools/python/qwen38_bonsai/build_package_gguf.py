@@ -2557,13 +2557,14 @@ def export_package(
     gguf_path = gguf_path.resolve()
     out_dir = out_dir.resolve()
     tok_dir = tokenizer_dir.resolve() if tokenizer_dir is not None else None
-    reject_output_overlap(out_dir, {"--tokenizer-dir": tok_dir})
+    inputs = {"--gguf": gguf_path, "--tokenizer-dir": tok_dir}
+    reject_output_overlap(out_dir, inputs)
     if out_dir.exists():
         raise FileExistsError(f"Refusing to overwrite existing output directory {out_dir}")
 
     io_dtype = TensorProto.FLOAT16 if dtype == "fp16" else TensorProto.BFLOAT16
     staging = out_dir.with_name(out_dir.name + ".partial")
-    reject_output_overlap(staging, {"--tokenizer-dir": tok_dir})
+    reject_output_overlap(staging, inputs)
     if staging.exists():
         shutil.rmtree(staging)
 
