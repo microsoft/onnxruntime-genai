@@ -49,7 +49,20 @@ std::shared_ptr<ThreadPool> Model::GetOrCreatePreprocessingThreadPool() const {
   return preprocessing_thread_pool_;
 }
 
+namespace {
+
+Config& ValidateMultiModalProcessorConfig(Config& config) {
+  if (config.external_file_sources_ &&
+      config.model.type != "whisper" && config.model.type != "phi4mm") {
+    throw std::runtime_error("File-source preprocessing is unsupported for model type: " + config.model.type);
+  }
+  return config;
+}
+
+}  // namespace
+
 std::shared_ptr<MultiModalProcessor> Model::CreateMultiModalProcessor() const {
+  ValidateMultiModalProcessorConfig(*config_);
   return std::make_shared<MultiModalProcessor>(*config_, session_info_,
                                                config_->model.type == "whisper" ? nullptr : GetOrCreatePreprocessingThreadPool(),
                                                GetVisionSession());
@@ -57,7 +70,7 @@ std::shared_ptr<MultiModalProcessor> Model::CreateMultiModalProcessor() const {
 
 MultiModalProcessor::MultiModalProcessor(Config& config, const SessionInfo& session_info,
                                          std::shared_ptr<ThreadPool> thread_pool, OrtSession* vision_session)
-    : tokenizer_{std::make_shared<Tokenizer>(config)},
+    : tokenizer_{std::make_shared<Tokenizer>(ValidateMultiModalProcessorConfig(config))},
       thread_pool_{std::move(thread_pool)},
       processor_factory_{
           {"bailing_moe_v3_vl", Processor::Create<LingImageProcessor>},
