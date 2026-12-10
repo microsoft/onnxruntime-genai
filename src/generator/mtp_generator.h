@@ -126,6 +126,7 @@ struct MtpGenerator {
   // ([1,S,V]), starting at `first_row`, writing the token ids to `out`. Uses the device's
   // on-device Top-K kernel when available (no full-logits host copy); falls back to a host argmax.
   void ArgmaxMainRows(int first_row, int num_rows, int32_t* out);
+  int32_t ArgmaxHeadLastRow(std::span<const int32_t> tokens);
 
   const Model& main_model_;
   const Model& mtp_model_;
@@ -226,6 +227,11 @@ struct MtpGenerator {
   int pending_refeed_count_{-1};
   size_t pending_refeed_head_len_{0};   // head KV length to rewind to before the fused forward
   std::vector<int32_t> merged_tokens_;  // [d0..d_{a-1}, next_token_] for the fused forward
+
+  // The committed suffix not yet materialized in main_'s state. It is re-fed
+  // before the next verify, within the ordinary verify width.
+  int pending_target_rows_{};
+  bool defer_target_replay_{false};
 
   SpeculativeStats stats_{};
 };

@@ -639,6 +639,8 @@ struct DecoderOutputs_Element : JSON::Element {
   void OnValue(std::string_view name, JSON::Value value) override {
     if (name == "logits") {
       v_.logits = JSON::Get<std::string_view>(value);
+    } else if (name == "greedy_token_ids") {
+      v_.greedy_token_ids = JSON::Get<std::string_view>(value);
     } else if (name == "present_key_names") {
       v_.present_key_names = JSON::Get<std::string_view>(value);
     } else if (name == "present_value_names") {
@@ -1376,6 +1378,10 @@ struct Mtp_Element : JSON::Element {
   void OnValue(std::string_view name, JSON::Value value) override {
     if (name == "enabled") {
       v_.enabled = JSON::Get<bool>(value);
+    } else if (name == "defer_target_replay") {
+      v_.defer_target_replay = JSON::Get<bool>(value);
+    } else if (name == "prefill_head") {
+      v_.prefill_head = JSON::Get<bool>(value);
     } else if (name == "filename") {
       v_.filename = JSON::Get<std::string_view>(value);
     } else if (name == "num_hidden_layers") {

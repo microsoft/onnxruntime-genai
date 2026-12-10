@@ -166,6 +166,22 @@ DecoderOnly_State::DecoderOnly_State(const DecoderOnly_Model& model, DeviceSpan<
     ple_state_->Add();
   if (indexer_cache_)
     indexer_cache_->Add();
+  // Some decoders (including MTP heads) take the number of committed tokens
+  // without a current-length input or a sparse indexer cache.
+  const auto& past_length_name = model_.config_->model.decoder.inputs.past_sequence_length;
+  if (!past_length_name.empty() && model_.session_info_.HasInput(past_length_name) &&
+      std::find(input_names_.begin(), input_names_.end(), past_length_name) == input_names_.end()) {
+    auto shape = model_.session_info_.GetInputShape(past_length_name);
+    if (params.BatchBeamSize() != 1 || shape.size() > 2 ||
+        std::any_of(shape.begin(), shape.end(), [](int64_t dim) { return dim >= 0 && dim != 1; }) ||
+        model_.session_info_.GetInputDataType(past_length_name) != Ort::TypeToTensorType<int32_t>) {
+      throw std::runtime_error("A standalone past_sequence_length requires a single int32 value and batch size 1");
+    }
+    std::fill(shape.begin(), shape.end(), 1);
+    standalone_past_length_ = OrtValue::CreateTensor(model_.allocator_cpu_, shape, Ort::TypeToTensorType<int32_t>);
+    inputs_.push_back(standalone_past_length_.get());
+    input_names_.push_back(past_length_name.c_str());
+  }
   if (model_.session_engram_) {
     engram_state_ = std::make_unique<EngramState>(model_, *model_.session_engram_, params);
     const auto& name = model_.config_->model.decoder.inputs.engram_embeddings;
@@ -234,7 +250,7 @@ DeviceSpan<float> DecoderOnly_State::Run(int total_length, DeviceSpan<int32_t>& 
   const int seq_len = static_cast<int>(input_ids_.GetShape()[1]);
   const bool graph_capture_this_run =
       params_->use_graph_capture && seq_len >= 1 && seq_len <= params_->max_graph_capture_length &&
-      (!indexer_cache_ || !indexer_cache_->UsesHostSequenceLength());
+      !standalone_past_length_ && (!indexer_cache_ || !indexer_cache_->UsesHostSequenceLength());
   int graph_capture_variant = recurrent_state_ ? recurrent_state_->GraphCaptureVariant() : 0;
   if (ple_state_) {
     const int ple_graph_capture_variant = ple_state_->GraphCaptureVariant();
@@ -394,6 +410,8 @@ void DecoderOnly_State::UpdateInputsOutputs(DeviceSpan<int32_t>& next_tokens, De
     ple_state_->Update();
   if (indexer_cache_)
     indexer_cache_->Update(beam_indices, total_length, static_cast<int>(new_length));
+  if (standalone_past_length_)
+    *standalone_past_length_->GetTensorMutableData<int32_t>() = total_length - static_cast<int>(new_length);
   if (hidden_states_)
     hidden_states_->Update(static_cast<int>(new_length));
   if (hidden_states_output_)

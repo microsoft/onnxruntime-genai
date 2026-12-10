@@ -675,6 +675,7 @@ struct Config {
 
       struct Outputs {
         std::string logits{Defaults::LogitsName};
+        std::string greedy_token_ids;
         std::string present_key_names{Defaults::PresentKeyName};
         std::string present_value_names{Defaults::PresentValueName};
         std::string present_key_scale_names;
@@ -740,6 +741,8 @@ struct Config {
     // hidden-state output and the head's feedback output.
     struct Mtp {
       bool enabled{true};
+      bool defer_target_replay{false};
+      bool prefill_head{false};
       struct IndexShare {
         bool enabled{false};
         int base_capacity{};

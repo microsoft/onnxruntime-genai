@@ -951,6 +951,12 @@ void Generator::ComputeLogits(DeviceSpan<int32_t> next_tokens) {
   }
 
   auto logits = RunWithRopeCache(next_tokens);
+  if (state_->params_->mtp_use_graph_tokens) {
+    // The owning MTP generator reads the selected IDs directly from the state.
+    last_action_ = Action::standard;
+    computed_logits_ = true;
+    return;
+  }
   if (g_log.enabled && g_log.model_logits) {
     auto& stream = Log("model_logits");
     DumpValues(stream, Ort::TypeToTensorType<float>, logits.CopyDeviceToCpu().data(), logits.size());
