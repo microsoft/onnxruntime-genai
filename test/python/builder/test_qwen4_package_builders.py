@@ -3726,13 +3726,13 @@ def test_load_runtime_profiles_from_json_and_qwen4_35b_defaults(builders, tmp_pa
     by_id = {p["id"]: p for p in qwen4_profiles}
     assert len(qwen4_profiles) == 5
     assert all("is_integrated" not in p["eligibility"] for p in qwen4_profiles)
-    assert by_id["consumer-gpu-48gb"]["eligibility"]["maximum_total_device_memory_bytes"] == 70_000_000_000
+    assert by_id["consumer-gpu-48gb"]["eligibility"]["maximum_total_device_memory_bytes"] == 64_000_000_000
     assert by_id["consumer-gpu-48gb"]["overlay"]["engine"]["dynamic_batching"]["max_batch_size"] == 4
     assert by_id["consumer-gpu-48gb"]["overlay"]["engine"]["dynamic_batching"]["num_blocks"] == 4106
-    assert by_id["consumer-gpu-70gb"]["eligibility"]["minimum_total_device_memory_bytes"] == 70_000_000_001
-    assert by_id["consumer-gpu-70gb"]["overlay"]["model"]["decoder"]["filename"] == "model_int8kv.onnx"
-    assert by_id["consumer-gpu-70gb"]["overlay"]["engine"]["dynamic_batching"]["max_batch_size"] == 8
-    assert by_id["consumer-gpu-70gb"]["overlay"]["engine"]["dynamic_batching"]["num_blocks"] == 8209
+    assert by_id["consumer-gpu-64gb"]["eligibility"]["minimum_total_device_memory_bytes"] == 64_000_000_001
+    assert by_id["consumer-gpu-64gb"]["overlay"]["model"]["decoder"]["filename"] == "model_int8kv.onnx"
+    assert by_id["consumer-gpu-64gb"]["overlay"]["engine"]["dynamic_batching"]["max_batch_size"] == 8
+    assert by_id["consumer-gpu-64gb"]["overlay"]["engine"]["dynamic_batching"]["num_blocks"] == 8209
 
     # 2. Loader supports both genai_config.json wrapper dict and bare JSON list, and rejects invalid inputs.
     wrapped_path = tmp_path / "genai_config_example.json"
