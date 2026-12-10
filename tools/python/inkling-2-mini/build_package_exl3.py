@@ -738,7 +738,7 @@ def build_target_onnx(
             if is_swa:
                 nodes.append(
                     helper.make_node(
-                        "InklingAttnRes",
+                        "AttentionResidual",
                         [f"phys.{ip}.attn_res_q", f"phys.{ip}.attn_norm_2d", *blocks, cur_in],
                         [f"{vp}/in_qkv"],
                         name=f"{vp}/attn_res",
@@ -751,7 +751,7 @@ def build_target_onnx(
                 in_q, in_k, in_v = f"{vp}/in_q", f"{vp}/in_k", f"{vp}/in_v"
                 nodes.append(
                     helper.make_node(
-                        "InklingAttnRes",
+                        "AttentionResidual",
                         [f"phys.{ip}.attn_res_q", f"phys.{ip}.qkv_norm_2d", *blocks, cur_in],
                         [in_q, in_k, in_v],
                         name=f"{vp}/attn_res",
@@ -764,7 +764,7 @@ def build_target_onnx(
                 mix0 = f"{vp}/mix_qkv"
                 nodes.append(
                     helper.make_node(
-                        "InklingAttnRes",
+                        "AttentionResidual",
                         [f"phys.{ip}.attn_res_q", "", *blocks, cur_in],
                         [mix0],
                         name=f"{vp}/attn_res",
@@ -778,7 +778,7 @@ def build_target_onnx(
                 raw_ins = [f"{vp}/mix_q", f"{vp}/mix_k", f"{vp}/mix_v"]
                 nodes.append(
                     helper.make_node(
-                        "InklingAttnRes",
+                        "AttentionResidual",
                         [f"phys.{ip}.attn_res_q", "", *blocks, cur_in],
                         raw_ins,
                         name=f"{vp}/attn_res",
@@ -792,7 +792,7 @@ def build_target_onnx(
             for j in range(3):
                 nodes.append(
                     helper.make_node(
-                        "InklingLoopControl",
+                        "GatedLowRankUpdate",
                         [raw_ins[j], msgs[j], f"phys.{ip}.ctrl.{j}.w_down", f"phys.{ip}.ctrl.{j}.w_gf", norm_names[j]],
                         [ctrl_outs[j]],
                         name=f"{vp}/ctrl_{j}",
@@ -963,7 +963,7 @@ def build_target_onnx(
             cur_m = f"{vp}/cur_m"
             nodes.append(
                 helper.make_node(
-                    "InklingAttnRes",
+                    "AttentionResidual",
                     [f"phys.{ip}.ffn_res_q", f"phys.{ip}.ffn_norm_2d", *blocks, cur_mid],
                     [cur_m],
                     name=f"{vp}/ffn_res",
@@ -976,7 +976,7 @@ def build_target_onnx(
             cur_m = f"{vp}/cur_m"
             nodes.append(
                 helper.make_node(
-                    "InklingAttnRes",
+                    "AttentionResidual",
                     [f"phys.{ip}.ffn_res_q", "", *blocks, cur_mid],
                     [mix_m],
                     name=f"{vp}/ffn_res",
@@ -986,7 +986,7 @@ def build_target_onnx(
             )
             nodes.append(
                 helper.make_node(
-                    "InklingLoopControl",
+                    "GatedLowRankUpdate",
                     [mix_m, msgs[3], f"phys.{ip}.ctrl.3.w_down", f"phys.{ip}.ctrl.3.w_gf", f"phys.{ip}.ffn_norm_1d"],
                     [cur_m],
                     name=f"{vp}/ctrl_3",
@@ -1095,7 +1095,7 @@ def build_target_onnx(
                 msgs_4 = [f"/loop_p{p_idx}_ip{ip}/msg_{c}" for c in range(4)]
                 nodes.append(
                     helper.make_node(
-                        "InklingAttnRes",
+                        "AttentionResidual",
                         [f"phys.{ip}.loop_msg_q", "", *bank_states, bank_out],
                         msgs_4,
                         name=f"/loop_p{p_idx}_ip{ip}/msg_mix",
@@ -1115,7 +1115,7 @@ def build_target_onnx(
     # Final output AttnRes + RMSNorm
     nodes.append(
         helper.make_node(
-            "InklingAttnRes",
+            "AttentionResidual",
             ["model.output_res_query.weight", "model.output_norm.weight", *blocks_list, cur],
             ["final.hidden"],
             name="/output/attn_res_norm",
