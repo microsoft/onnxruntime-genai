@@ -59,6 +59,13 @@ namespace {
     << "    -ml,--max_length <number>\n"
     << "      Max sequence length (prompt + output). Overrides genai_config.json.\n"
     << "      Default: prompt_length + generation_length. Pass -1 to use config file value.\n"
+    << "    --generator <default|mtp>\n"
+    << "      Generator to benchmark. mtp loads <model path>/target and <model path>/head. Default: "
+    << defaults.generator << "\n"
+    << "    --max_draft_tokens <number>\n"
+    << "      Maximum MTP draft tokens per round. Default: genai_config.json value.\n"
+    << "    --draft_confidence_threshold <number>\n"
+    << "      MTP draft confidence threshold in [0, 1]. Default: genai_config.json value.\n"
     << "    --reuse_generator\n"
     << "      Reuse a single generator via RewindTo(0) instead of creating a new one per\n"
     << "      iteration. Disabled by default.\n"
@@ -121,6 +128,16 @@ void VerifyOptions(const Options& opts) {
   if (opts.ep_library_path.empty()) {
     ValidateExecutionProvider(opts.execution_provider);
   }
+
+  if (opts.generator != "default" && opts.generator != "mtp") {
+    throw std::runtime_error("Invalid generator: " + opts.generator + ". Use default or mtp.");
+  }
+  if (opts.generator != "mtp" && (opts.max_draft_tokens || opts.draft_confidence_threshold)) {
+    throw std::runtime_error("--max_draft_tokens and --draft_confidence_threshold require --generator mtp.");
+  }
+  if (opts.generator == "mtp" && (opts.profile_prefill || opts.profile_generation)) {
+    throw std::runtime_error("Profiling is not supported with --generator mtp.");
+  }
 }
 
 }  // namespace
@@ -173,6 +190,12 @@ Options ParseOptionsFromCommandLine(int argc, const char* const* argv) {
         opts.num_warmup_iterations = ParseNumber<size_t>(next_arg(i));
       } else if (arg == "-ml" || arg == "--max_length") {
         opts.max_length = ParseNumber<int64_t>(next_arg(i));
+      } else if (arg == "--generator") {
+        opts.generator = next_arg(i);
+      } else if (arg == "--max_draft_tokens") {
+        opts.max_draft_tokens = ParseNumber<int>(next_arg(i));
+      } else if (arg == "--draft_confidence_threshold") {
+        opts.draft_confidence_threshold = ParseNumber<double>(next_arg(i));
       } else if (arg == "--reuse_generator") {
         opts.reuse_generator = true;
       } else if (arg == "--use_random_tokens") {

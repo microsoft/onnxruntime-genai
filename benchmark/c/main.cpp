@@ -49,9 +49,50 @@ class Timing {
   const Clock::time_point start_;
 };
 
+// The subset of the generator interface used by the benchmark loop, backed by either generator type.
+class BenchmarkGenerator {
+ public:
+  explicit BenchmarkGenerator(std::unique_ptr<OgaGenerator> generator) : generator_{std::move(generator)} {}
+  explicit BenchmarkGenerator(std::unique_ptr<OgaMtpGenerator> generator) : mtp_{std::move(generator)} {}
+
+  void AppendTokenSequences(const OgaSequences& sequences) {
+    if (mtp_) {
+      mtp_->AppendTokens(sequences.SequenceData(0), sequences.SequenceCount(0));
+    } else {
+      generator_->AppendTokenSequences(sequences);
+    }
+  }
+
+  void GenerateNextToken() { mtp_ ? mtp_->GenerateNextToken() : generator_->GenerateNextToken(); }
+  bool IsDone() const { return mtp_ ? mtp_->IsDone() : generator_->IsDone(); }
+  size_t TokenCount() const { return mtp_ ? mtp_->GetSequenceCount() : generator_->TokenCount(); }
+  const int32_t* GetSequenceData(size_t index) const {
+    return mtp_ ? mtp_->GetSequenceData() : generator_->GetSequenceData(index);
+  }
+
+  void RewindTo(size_t new_length) {
+    if (!mtp_) {
+      generator_->RewindTo(new_length);
+    } else if (new_length == 0) {
+      mtp_->Reset();
+    } else {
+      throw std::runtime_error("MTP generator can only be rewound to 0.");
+    }
+  }
+
+  void SetRuntimeOption(const char* key, const char* value) {
+    if (mtp_) throw std::runtime_error("MTP generator does not support runtime options.");
+    generator_->SetRuntimeOption(key, value);
+  }
+
+ private:
+  std::unique_ptr<OgaGenerator> generator_;
+  std::unique_ptr<OgaMtpGenerator> mtp_;
+};
+
 class ScopedProfilingRuntimeOption {
  public:
-  ScopedProfilingRuntimeOption(OgaGenerator* generator, bool enabled, const char* value)
+  ScopedProfilingRuntimeOption(BenchmarkGenerator* generator, bool enabled, const char* value)
       : generator_{generator}, enabled_{enabled} {
     if (enabled_) {
       generator_->SetRuntimeOption("enable_profiling", value);
@@ -74,7 +115,7 @@ class ScopedProfilingRuntimeOption {
   }
 
  private:
-  OgaGenerator* generator_;
+  BenchmarkGenerator* generator_;
   bool enabled_;
 };
 
@@ -157,6 +198,10 @@ static std::unique_ptr<OgaGeneratorParams> MakeGeneratorParams(const benchmark::
     params->SetSearchOption("max_length", static_cast<double>(max_length));
   }
   params->SetSearchOption("min_length", static_cast<double>(num_tokens));
+  if (opts.max_draft_tokens)
+    params->SetSpeculativeNumber("max_draft_tokens", *opts.max_draft_tokens);
+  if (opts.draft_confidence_threshold)
+    params->SetSpeculativeNumber("mtp_draft_confidence_threshold", *opts.draft_confidence_threshold);
   return params;
 }
 
@@ -170,14 +215,22 @@ void RunBenchmark(const benchmark::Options& opts) {
 
   std::cout << "Execution provider: " << opts.execution_provider << std::endl;
   const auto model_creation_start = Clock::now();
-  auto config = OgaConfig::Create(opts.model_path.c_str());
-  if (opts.execution_provider != "follow_config") {
-    // Clear only the active provider list, retaining options such as graph capture.
-    config->ClearProviders();
-    if (opts.execution_provider != "cpu") {
-      config->AppendProvider(opts.execution_provider.c_str());
+  const bool use_mtp = opts.generator == "mtp";
+  const auto model_dir = [&](const char* subdir) {
+    return (std::filesystem::path{opts.model_path} / subdir).string();
+  };
+  const auto create_config = [&](const std::string& path) {
+    auto config = OgaConfig::Create(path.c_str());
+    if (opts.execution_provider != "follow_config") {
+      // Clear only the active provider list, retaining options such as graph capture.
+      config->ClearProviders();
+      if (opts.execution_provider != "cpu") {
+        config->AppendProvider(opts.execution_provider.c_str());
+      }
     }
-  }
+    return config;
+  };
+  auto config = create_config(use_mtp ? model_dir("target") : opts.model_path);
 
   if (opts.batch_size > 1 && opts.execution_provider == "NvTensorRtRtx") {
     // Use OgaConfig::Overlay instead of RuntimeSettings for cleaner implementation
@@ -192,6 +245,10 @@ void RunBenchmark(const benchmark::Options& opts) {
     config->Overlay(batch_size_overlay.c_str());
   }
   auto model = OgaModel::Create(*config);
+  std::unique_ptr<OgaModel> mtp_model;
+  if (use_mtp) {
+    mtp_model = OgaModel::Create(*create_config(model_dir("head")));
+  }
   const auto model_creation_latency = Clock::now() - model_creation_start;
 
   const auto tokenizer_creation_start = Clock::now();
@@ -226,13 +283,17 @@ void RunBenchmark(const benchmark::Options& opts) {
   const auto generator_params = MakeGeneratorParams(opts, *model, num_tokens);
 
   std::optional<Duration> generator_creation_latency;
+  auto make_generator = [&]() {
+    return use_mtp ? std::make_unique<BenchmarkGenerator>(OgaMtpGenerator::Create(*model, *mtp_model, *generator_params))
+                   : std::make_unique<BenchmarkGenerator>(OgaGenerator::Create(*model, *generator_params));
+  };
   auto create_generator = [&]() {
     if (generator_creation_latency.has_value()) {
-      return OgaGenerator::Create(*model, *generator_params);
+      return make_generator();
     }
 
     const auto generator_creation_start = Clock::now();
-    auto result = OgaGenerator::Create(*model, *generator_params);
+    auto result = make_generator();
     generator_creation_latency = Clock::now() - generator_creation_start;
     return result;
   };
@@ -241,14 +302,14 @@ void RunBenchmark(const benchmark::Options& opts) {
   // prompt generation, warmup, and benchmark iterations via RewindTo(0).
   // This avoids recreating the generator (and reallocating KV cache) each iteration.
   // Otherwise, create a fresh generator for each iteration.
-  std::unique_ptr<OgaGenerator> generator;
+  std::unique_ptr<BenchmarkGenerator> generator;
   if (opts.reuse_generator) {
     generator = create_generator();
   }
 
   if (need_generate_prompt) {
     // Use a generator to produce the prompt
-    std::unique_ptr<OgaGenerator> temp_gen;
+    std::unique_ptr<BenchmarkGenerator> temp_gen;
     if (!opts.reuse_generator) {
       temp_gen = create_generator();
     }
@@ -295,7 +356,7 @@ void RunBenchmark(const benchmark::Options& opts) {
   }
   std::optional<Duration> first_warmup_append_tokens_latency;
   for (size_t i = 0; i < opts.num_warmup_iterations; ++i) {
-    std::unique_ptr<OgaGenerator> new_gen;
+    std::unique_ptr<BenchmarkGenerator> new_gen;
     if (opts.reuse_generator) {
       generator->RewindTo(0);
     } else {
@@ -363,7 +424,7 @@ void RunBenchmark(const benchmark::Options& opts) {
   }
 
   for (size_t i = 0; i < opts.num_iterations; ++i) {
-    std::unique_ptr<OgaGenerator> new_gen;
+    std::unique_ptr<BenchmarkGenerator> new_gen;
     if (opts.reuse_generator) {
       generator->RewindTo(0);
     } else {

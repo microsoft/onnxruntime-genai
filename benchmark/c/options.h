@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <optional>
 #include <string>
 #include <variant>
 
@@ -24,6 +25,11 @@ struct Options {
   bool verbose{};
   bool reuse_generator{};
   bool use_random_tokens{};
+
+  // "mtp" loads <model path>/target and <model path>/head and runs OgaMtpGenerator.
+  std::string generator{"default"};
+  std::optional<int> max_draft_tokens;
+  std::optional<double> draft_confidence_threshold;
 
   // Optional ORT profiling for the "middle" benchmark iteration only.
   // Selected iteration index (0-based) = num_iterations / 2
