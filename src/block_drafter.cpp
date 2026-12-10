@@ -1921,7 +1921,7 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
 }
 
 bool BlockDrafter::IsAdaptiveDraftEnabled(const Config::Model::Dflash2& config, size_t request_count,
-                                         bool greedy, size_t max_draft_tokens) noexcept {
+                                          bool greedy, size_t max_draft_tokens) noexcept {
   if (config.filename.empty() || config.num_draft_tokens != 7 ||
       request_count != 1 || !greedy || max_draft_tokens < 7) return false;
   static const bool adaptive_dspark = []() {
@@ -1938,10 +1938,14 @@ bool BlockDrafter::IsAdaptiveDraftEnabled(const Config::Model::Dflash2& config, 
 void BlockDrafter::RecordVerifyStepLatency(size_t verify_tokens, float step_ms) noexcept {
   if (!(step_ms > 0.0f && std::isfinite(step_ms))) return;
   size_t bi = 3;
-  if (verify_tokens == 3) bi = 0;
-  else if (verify_tokens == 5) bi = 1;
-  else if (verify_tokens == 8) bi = 2;
-  else return;
+  if (verify_tokens == 3)
+    bi = 0;
+  else if (verify_tokens == 5)
+    bi = 1;
+  else if (verify_tokens == 8)
+    bi = 2;
+  else
+    return;
 
   const uint32_t obs = ++adaptive_bucket_obs_[bi];
   // Skip first 2 steps per bucket so one-time CUDA graph capture latencies do not skew the EMA.
