@@ -2680,6 +2680,10 @@ TEST(Qwen4CacheShapeTest, RejectsUnexpectedCacheDimensions) {
   EXPECT_NO_THROW(ValidateQwen4CacheShapes({{"past_position_ids", {-1, -1}}}, 33028, "target", 4));
   EXPECT_NO_THROW(ValidateQwen4CacheShapes({{"past_key_values.0.key", {-1, 2, -1, 256}}}, 33028, "target"));
   EXPECT_NO_THROW(ValidateQwen4CacheShapes({{"past_key_values.0.value", {-1, 2, -1, 256}}}, 33028, "target"));
+  EXPECT_NO_THROW(ValidateQwen4CacheShapes({{"past_key_values.0.key", {-1, 2, -1, 128}}}, 33028, "target"));
+  EXPECT_NO_THROW(ValidateQwen4CacheShapes({{"past_key_values.0.value", {-1, 2, -1, 128}}}, 33028, "target"));
+  EXPECT_NO_THROW(ValidateQwen4CacheShapes({{"past_key_values.0.key_side", {-1, 2, -1, 16}}}, 33028, "target"));
+  EXPECT_NO_THROW(ValidateQwen4CacheShapes({{"past_key_values.0.value_side", {-1, 2, -1, 16}}}, 33028, "target"));
   EXPECT_NO_THROW(ValidateQwen4CacheShapes({{"past_key_values.0.index_key", {-1, -1, 128}}}, 33028, "target"));
   EXPECT_NO_THROW(ValidateQwen4CacheShapes({{"head.past_key_values.0.key", {-1, 2, -1, 256}}}, 33028, "fold head"));
   EXPECT_NO_THROW(ValidateQwen4CacheShapes({{"head.past_key_values.0.index_key", {-1, -1, 128}}}, 33028, "fold head"));
@@ -2691,7 +2695,8 @@ TEST(Qwen4CacheShapeTest, RejectsUnexpectedCacheDimensions) {
   rejects({"past_key_values.0.value", {-1, 2, 32768, 256}});
   rejects({"past_key_values.0.key", {-1, 2, 33028}});
   rejects({"past_key_values.0.key", {-1, 4, 33028, 256}});
-  rejects({"past_key_values.0.value", {-1, 2, 33028, 128}});
+  rejects({"past_key_values.0.value", {-1, 2, 33028, 64}});
+  rejects({"past_key_values.0.key_side", {-1, 2, 33028, 0}});
   rejects({"past_key_values.0.index_key", {-1, 8000, 128}});
   rejects({"past_key_values.0.index_key", {-1, 0, 128}});
   rejects({"past_key_values.0.index_key", {-1, 8257}});
