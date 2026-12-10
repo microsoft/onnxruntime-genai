@@ -2526,7 +2526,9 @@ def write_genai_config(
 
     if mtp_info is not None:
         cfg["model"]["mtp"] = mtp_info["mtp_config"]
-        cfg["speculative"] = {"max_draft_tokens": min(int(max_draft_tokens), 2)}
+        # The Engine clamps the per-step draft width to the decoder's state_update_capacity, which
+        # export_package() sizes from this same value, so the requested width is emitted unchanged.
+        cfg["speculative"] = {"max_draft_tokens": int(max_draft_tokens)}
 
     if cpu_embed:
         cfg["model"]["embedding"] = {
