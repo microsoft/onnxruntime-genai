@@ -693,7 +693,7 @@ void Qwen4GraphEngine::BuildFastPrefill() {
       if (d <= 0) d = 1;
     if (tail == "positions")
       shape = {1, 0};
-    else if (tail == "key" || tail == "value")
+    else if (tail == "key" || tail == "value" || tail == "key_side" || tail == "value_side")
       shape[2] = 0;
     else if (tail == "index_key")
       shape[1] = 0;

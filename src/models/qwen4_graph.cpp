@@ -244,8 +244,15 @@ void ValidateQwen4CacheShapes(const std::vector<Qwen4CacheInput>& inputs, int kv
                         " request slots dimension 1 must be exactly kv_capacity: the slots' rows lie kv_capacity apart");
       }
     } else if (is_cache && (tail == "key" || tail == "value")) {
-      if (shape.size() != 4) fail(input, "expected [batch, 2, kv_capacity, 256]");
-      if (shape[1] != 2 || shape[3] != 256) fail(input, "the hand-off copies 2 KV heads of 256 channels");
+      if (shape.size() != 4) fail(input, "expected [batch, 2, kv_capacity, 256|128]");
+      if (shape[1] != 2 || (shape[3] != 256 && shape[3] != 128))
+        fail(input, "the hand-off copies 2 KV heads of 256 channels (or 128 packed 4-bit bytes)");
+      if (shape[2] >= 0 && shape[2] != kv_capacity)
+        fail(input, "dimension 2 (the cache length) must be static and kv_capacity long");
+    } else if (is_cache && (tail == "key_side" || tail == "value_side")) {
+      if (shape.size() != 4) fail(input, "expected [batch, 2, kv_capacity, side_extent]");
+      if (shape[1] != 2 || shape[3] <= 0)
+        fail(input, "side plane must have 2 KV heads and positive side extent");
       if (shape[2] >= 0 && shape[2] != kv_capacity)
         fail(input, "dimension 2 (the cache length) must be static and kv_capacity long");
     } else if (is_cache && tail == "index_key") {
@@ -263,7 +270,8 @@ std::vector<int64_t> ResolveQwen4CacheSlotShape(const std::string& name, std::ve
   const bool is_cache = name.find("past_key_values.") != std::string::npos;
   if (name == "past_position_ids" && shape.size() == 2) {
     if (shape[1] <= 0) shape[1] = kv_capacity;
-  } else if (is_cache && (tail == "key" || tail == "value") && shape.size() == 4) {
+  } else if (is_cache && (tail == "key" || tail == "value" || tail == "key_side" || tail == "value_side") &&
+             shape.size() == 4) {
     if (shape[2] <= 0) shape[2] = kv_capacity;
   } else if (is_cache && tail == "index_key" && shape.size() == 3) {
     if (shape[1] <= 0) shape[1] = (kv_capacity / kQwen4IndexKeyRatio) + 1;
@@ -1693,7 +1701,7 @@ void Qwen4GraphEngine::BuildTarget() {
     } else if (StartsWith(name, "past_key_values.")) {
       const size_t dot = name.find('.', 16);
       const std::string suffix = name.substr(dot + 1);
-      if (suffix == "key" || suffix == "value")
+      if (suffix == "key" || suffix == "value" || suffix == "key_side" || suffix == "value_side")
         kinds[name] = Kind::kStore;
       else if (suffix == "index_key")
         kinds[name] = Kind::kShared;
@@ -5293,7 +5301,7 @@ Qwen4TargetBudget ResolveQwen4TargetBudget(
                                    : context_tier) {
       const int64_t exported_kv_capacity =
           target_limits && target_limits->exported_kv_capacity > 0 ? target_limits->exported_kv_capacity
-                                                                   : kLegacySymbolicKvCapacity;
+                                                                 : kLegacySymbolicKvCapacity;
       const int64_t rotary_positions = target_limits ? target_limits->rotary_positions : 0;
       const int64_t requested_context = std::max(1, requested->kv_capacity - kQwen4GraphIdMaxRows);
       if (requested->kv_capacity > exported_kv_capacity || (rotary_positions > 0 && requested_context > rotary_positions)) {
