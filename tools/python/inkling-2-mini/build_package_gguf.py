@@ -655,7 +655,7 @@ def build_target_onnx(
             )
         )
 
-        # 4. Extended PagedAttention (packed KV, 2D head_sink, inline rel_query/rel_bias, output_gate, Q/K/R L2-clip, V-RMSNorm)
+        # 4. Extended PagedAttention (packed KV, 2D head_sink, inline rel_query/rel_pos_table, output_gate, Q/K/R L2-clip, V-RMSNorm)
         attn_val = f"{vp}/attn_val"
         bt_input = "block_table_windowed" if is_swa else "block_table"
         attn_inputs = [
@@ -696,12 +696,12 @@ def build_target_onnx(
                 local_window_size=swa_win if is_swa else -1,
                 is_causal=1,
                 do_rotary=0,
-                qk_norm_epsilon=eps,
                 k_quant_type="PER_CHANNEL" if use_int8_kv else "NONE",
                 v_quant_type="PER_CHANNEL" if use_int8_kv else "NONE",
                 qk_clip=qk_clip,
                 rel_clip=rel_clip,
                 v_rms_norm=1,
+                v_rms_norm_epsilon=eps,
                 log_scale_floor=0.0 if is_swa else n_floor,
                 log_scale_alpha=0.0 if is_swa else alpha,
             )
