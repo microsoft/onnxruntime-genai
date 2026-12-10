@@ -21,6 +21,9 @@ python .\build_package_gguf.py `
   --output D:\models\Ternary-Bonsai-2.5-27B-PTQ1_0-MTP-ONNX
 ```
 
+The output directory and its `.partial` staging directory must not overlap the
+input GGUF file or tokenizer directory.
+
 ## Unit tests
 
 ```powershell

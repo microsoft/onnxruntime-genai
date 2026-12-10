@@ -16,6 +16,7 @@ from build_package_gguf import (
     ExternalBlobWriter,
     build_model_onnx,
     build_mtp_onnx,
+    export_package,
     parse_prism_hadamard_contract,
     synthesize_tokenizer_assets_from_gguf,
 )
@@ -161,6 +162,17 @@ def _make_bonsai_fixture(root: Path, *, with_mtp: bool = False, tied_output: boo
 
 
 class BonsaiExporterTest(unittest.TestCase):
+    def test_export_refuses_to_delete_gguf_in_staging(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "package"
+            source = out.with_suffix(".partial") / "source.gguf"
+            source.parent.mkdir()
+            source.write_bytes(b"checkpoint")
+            with self.assertRaisesRegex(SystemExit, "contain --gguf"):
+                export_package(source, out)
+            self.assertEqual(source.read_bytes(), b"checkpoint")
+            self.assertFalse(out.exists())
+
     def test_hadamard_contract_and_memoized_rotations(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
