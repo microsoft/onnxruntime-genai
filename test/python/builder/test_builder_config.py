@@ -2059,6 +2059,12 @@ def test_runtime_rejects_invalid_snapshot_byte_limits(in_profile, tier, invalid)
         ({"decoder": {}, "dflash2": {"num_draft_tokens": 4}}, 4, None),
         ({"decoder": {"state_update_capacity": 3}, "dspark": {"num_draft_tokens": 7}}, 3, None),
         ({"decoder": {}, "mtp": {}}, 16, None),
+        ({"decoder": {"state_update_capacity": 31}, "dflash2": {"num_draft_tokens": 7, "tree_budget": 31}}, 31, None),
+        (
+            {"decoder": {}, "ubtree": {"num_draft_tokens": 7, "tree_budget": 15}},
+            16,
+            "exported drafter/state capacity",
+        ),
     ],
 )
 def test_runtime_draft_capacity_validation_is_shared_with_profiles(in_profile, model, max_draft_tokens, error):
@@ -2132,10 +2138,10 @@ def test_runtime_adds_speculative_config_for_exported_drafter():
     assert updated["speculative"] == {"max_draft_tokens": 7}
 
 
-@pytest.mark.parametrize("value", [True, 0, 17, 1.5, "4"])
+@pytest.mark.parametrize("value", [True, 0, 32, 1.5, "4"])
 def test_runtime_rejects_invalid_max_draft_tokens(value):
     generated = {"model": {"decoder": {}}, "speculative": {"max_draft_tokens": 4}}
-    with pytest.raises(ValueError, match="max_draft_tokens must be an integer between 1 and 16"):
+    with pytest.raises(ValueError, match="max_draft_tokens must be an integer between 1 and 31"):
         apply_runtime_config(generated, {"speculative": {"max_draft_tokens": value}})
 
 

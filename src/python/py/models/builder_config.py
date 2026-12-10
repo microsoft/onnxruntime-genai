@@ -1423,11 +1423,15 @@ def validate_runtime_config(runtime_config: dict[str, Any], generated_config: di
         ):
             raise ValueError("runtime_config.speculative.max_draft_tokens must be an integer between 1 and 31")
         generated_model = generated_config.get("model", {})
-        capacities = [
-            component["num_draft_tokens"]
-            for component in generated_model.values()
-            if isinstance(component, dict) and isinstance(component.get("num_draft_tokens"), int)
-        ]
+        capacities = []
+        for name, component in generated_model.items():
+            if not isinstance(component, dict):
+                continue
+            tree_budget = component.get("tree_budget")
+            if name in {"dflash2", "ubtree"} and type(tree_budget) is int and tree_budget > 0:
+                capacities.append(tree_budget)
+            elif isinstance(component.get("num_draft_tokens"), int):
+                capacities.append(component["num_draft_tokens"])
         decoder_capacity = generated_model.get("decoder", {}).get("state_update_capacity")
         if isinstance(decoder_capacity, int) and decoder_capacity > 0:
             capacities.append(decoder_capacity)
