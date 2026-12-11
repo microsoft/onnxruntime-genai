@@ -728,6 +728,95 @@ std::optional<std::vector<Qwen38CacheInput>> ReadQwen38OnnxCacheInputsFromStream
   return inputs;
 }
 
+bool ParseQwen38Varints(const std::string& bytes, std::vector<int64_t>& values) {
+  uint64_t value = 0;
+  unsigned shift = 0;
+  for (const char c : bytes) {
+    const auto byte = static_cast<unsigned char>(c);
+    if (shift >= 64) return false;
+    value |= static_cast<uint64_t>(byte & 0x7F) << shift;
+    if ((byte & 0x80) != 0) {
+      shift += 7;
+      continue;
+    }
+    values.push_back(static_cast<int64_t>(value));
+    value = 0;
+    shift = 0;
+  }
+  return shift == 0;
+}
+
+std::optional<Qwen38GraphLimits> ReadQwen38OnnxGraphLimitsFromStream(std::istream& stream, uint64_t size) {
+  constexpr uint32_t kModelGraph = 7;           // onnx.ModelProto.graph
+  constexpr uint32_t kModelMetadataProps = 14;  // onnx.ModelProto.metadata_props
+  constexpr uint32_t kGraphInitializer = 5;     // onnx.GraphProto.initializer
+  constexpr uint32_t kTensorDims = 1;           // onnx.TensorProto.dims
+  constexpr uint32_t kTensorName = 8;           // onnx.TensorProto.name
+  constexpr uint32_t kEntryKey = 1;             // onnx.StringStringEntryProto.key
+  constexpr uint32_t kEntryValue = 2;           // onnx.StringStringEntryProto.value
+  constexpr uint64_t kMaxSmallFieldBytes = 4096;
+  constexpr std::string_view kCapacityKey = "experiment.fixed_kv_capacity";
+  constexpr std::string_view kRotaryTable = "model.rotary_emb.cos_cache";
+
+  Qwen38GraphLimits limits;
+  bool has_graph = false;
+  ProtoFieldReader model(stream, 0, size);
+  ProtoFieldReader::Field field;
+  while (model.Next(field)) {
+    if (!field.length_delimited) continue;
+    if (field.number == kModelMetadataProps && field.payload_size <= kMaxSmallFieldBytes) {
+      ProtoFieldReader entry(stream, field.payload_begin, field.payload_begin + field.payload_size);
+      ProtoFieldReader::Field ef;
+      std::string key;
+      std::string value;
+      while (entry.Next(ef)) {
+        if (!ef.length_delimited) continue;
+        if (ef.number == kEntryKey && !entry.ReadPayload(ef, key)) return std::nullopt;
+        if (ef.number == kEntryValue && !entry.ReadPayload(ef, value)) return std::nullopt;
+      }
+      if (entry.Failed()) return std::nullopt;
+      if (key == kCapacityKey) {
+        int64_t capacity = 0;
+        const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), capacity);
+        if (error == std::errc{} && end == value.data() + value.size() && capacity > 0) {
+          limits.exported_kv_capacity = capacity;
+        }
+      }
+      continue;
+    }
+    if (field.number != kModelGraph) continue;
+    if (has_graph) return std::nullopt;
+    has_graph = true;
+    ProtoFieldReader graph(stream, field.payload_begin, field.payload_begin + field.payload_size);
+    ProtoFieldReader::Field init_field;
+    while (graph.Next(init_field)) {
+      if (init_field.number != kGraphInitializer || !init_field.length_delimited) continue;
+      ProtoFieldReader tensor(stream, init_field.payload_begin, init_field.payload_begin + init_field.payload_size);
+      ProtoFieldReader::Field tf;
+      std::string name;
+      std::vector<int64_t> dims;
+      while (tensor.Next(tf)) {
+        if (tf.number == kTensorName && tf.length_delimited) {
+          if (tf.payload_size > kMaxSmallFieldBytes || !tensor.ReadPayload(tf, name)) return std::nullopt;
+        } else if (tf.number == kTensorDims && !tf.length_delimited) {
+          dims.push_back(static_cast<int64_t>(tf.varint_value));
+        } else if (tf.number == kTensorDims) {
+          std::string packed;
+          if (tf.payload_size > kMaxSmallFieldBytes || !tensor.ReadPayload(tf, packed) ||
+              !ParseQwen38Varints(packed, dims)) {
+            return std::nullopt;
+          }
+        }
+      }
+      if (tensor.Failed()) return std::nullopt;
+      if (name == kRotaryTable && !dims.empty() && dims[0] > 0) limits.rotary_positions = dims[0];
+    }
+    if (graph.Failed()) return std::nullopt;
+  }
+  if (model.Failed() || !has_graph) return std::nullopt;
+  return limits;
+}
+
 }  // namespace
 
 std::optional<std::vector<Qwen38CacheInput>> ReadQwen38OnnxCacheInputs(const std::filesystem::path& model_file) {
@@ -744,6 +833,22 @@ std::optional<std::vector<Qwen38CacheInput>> ReadQwen38OnnxCacheInputs(std::span
   MemoryReadBuf buf(reinterpret_cast<const char*>(model_bytes.data()), model_bytes.size());
   std::istream stream(&buf);
   return ReadQwen38OnnxCacheInputsFromStream(stream, static_cast<uint64_t>(model_bytes.size()));
+}
+
+std::optional<Qwen38GraphLimits> ReadQwen38OnnxGraphLimits(const std::filesystem::path& model_file) {
+  std::ifstream file(model_file, std::ios::binary);
+  if (!file) return std::nullopt;
+  file.seekg(0, std::ios::end);
+  const std::streamoff file_size = file.tellg();
+  if (!file || file_size <= 0) return std::nullopt;
+  return ReadQwen38OnnxGraphLimitsFromStream(file, static_cast<uint64_t>(file_size));
+}
+
+std::optional<Qwen38GraphLimits> ReadQwen38OnnxGraphLimits(std::span<const std::byte> model_bytes) {
+  if (model_bytes.empty()) return std::nullopt;
+  MemoryReadBuf buf(reinterpret_cast<const char*>(model_bytes.data()), model_bytes.size());
+  std::istream stream(&buf);
+  return ReadQwen38OnnxGraphLimitsFromStream(stream, static_cast<uint64_t>(model_bytes.size()));
 }
 
 int64_t ResolveQwen38GraphKvCapacity(const std::vector<Qwen38CacheInput>& inputs) {
@@ -5158,7 +5263,9 @@ std::optional<Qwen38ContextTier> Qwen38ContextTierForTarget(const std::string& t
 Qwen38TargetBudget ResolveQwen38TargetBudget(
     const std::string& target_filename, bool explicit_context_env, const std::string& context_request,
     int configured_kv_capacity, const std::optional<std::vector<Qwen38CacheInput>>& target_cache_inputs,
-    bool has_dynamic_batching_kv) {
+    bool has_dynamic_batching_kv, const std::optional<Qwen38GraphLimits>& target_limits) {
+  // Symbolic graphs that declare no limits predate the 512K/1M tiers; they were all exported for the 256K tier.
+  constexpr int64_t kLegacySymbolicKvCapacity = 262152;
   auto context_tier = Qwen38ContextTierForTarget(target_filename);
   const int64_t static_positions =
       target_cache_inputs.has_value() ? ResolveQwen38GraphKvCapacity(*target_cache_inputs) : 0;
@@ -5167,6 +5274,21 @@ Qwen38TargetBudget ResolveQwen38TargetBudget(
   if (explicit_context_env && symbolic_kv) {
     if (const auto requested =
             Qwen38ContextTierForTarget("model_" + NormalizeQwen38ContextTier(context_request) + ".onnx")) {
+      const int64_t exported_kv_capacity =
+          target_limits && target_limits->exported_kv_capacity > 0 ? target_limits->exported_kv_capacity
+          : context_tier                                           ? context_tier->kv_capacity
+                                                                   : kLegacySymbolicKvCapacity;
+      const int64_t rotary_positions = target_limits ? target_limits->rotary_positions : 0;
+      const int64_t requested_context = std::max(1, requested->kv_capacity - kQwen38GraphIdMaxRows);
+      if (requested->kv_capacity > exported_kv_capacity || (rotary_positions > 0 && requested_context > rotary_positions)) {
+        throw std::runtime_error(
+            "qwen38_flash_graph: ORT_QWEN38_CONTEXT_LENGTH=" + context_request + " names the context tier '" +
+            std::string(requested->name) + "' (kv_capacity " + std::to_string(requested->kv_capacity) +
+            "), but the selected target graph '" + target_filename + "' was exported for kv_capacity " +
+            std::to_string(exported_kv_capacity) +
+            (rotary_positions > 0 ? " with " + std::to_string(rotary_positions) + " rotary positions" : std::string()) +
+            "; add model_" + std::string(requested->name) + ".onnx to the package or request a smaller tier");
+      }
       context_tier = requested;
     }
   }
@@ -6041,17 +6163,20 @@ Qwen38GraphModel::Qwen38GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_e
   // cache shapes (confirming symbolic cache dimensions before applying an explicit tier request), or the configured
   // fallback. SyncQwen38GraphContext below still derives the execution settings from the loaded graph.
   std::optional<std::vector<Qwen38CacheInput>> pre_session_cache_inputs;
+  std::optional<Qwen38GraphLimits> target_limits;
   if (const auto model_data_it = config_->model_data_spans_.find(target_filename);
       model_data_it != config_->model_data_spans_.end() && !model_data_it->second.empty()) {
     pre_session_cache_inputs = ReadQwen38OnnxCacheInputs(model_data_it->second);
+    target_limits = ReadQwen38OnnxGraphLimits(model_data_it->second);
   } else if (!config_->memory_assets_only_) {
     pre_session_cache_inputs = ReadQwen38OnnxCacheInputs(root / target_filename);
+    target_limits = ReadQwen38OnnxGraphLimits(root / target_filename);
   }
   const int64_t pre_session_graph_positions =
       pre_session_cache_inputs.has_value() ? ResolveQwen38GraphKvCapacity(*pre_session_cache_inputs) : 0;
   const Qwen38TargetBudget target_budget = ResolveQwen38TargetBudget(
       target_filename, explicit_context_env, context_request, q.kv_capacity, pre_session_cache_inputs,
-      has_dynamic_batching_kv);
+      has_dynamic_batching_kv, target_limits);
   const auto& context_tier = target_budget.context_tier;
   const int budget_kv_capacity = target_budget.kv_capacity;
   // The config field and the filename CreateSession opens below must name the same head graph.
@@ -6571,10 +6696,13 @@ Qwen38GraphModel::Qwen38GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_e
   ValidateQwen38BatchedTargetOutputs(ResolveQwen38MaxBatchSize(*config_), session_target_->GetOutputNames());
   const std::vector<Qwen38CacheInput> target_cache_inputs = CacheInputsOf(session_info_, "past_key_values.", true);
   const int64_t graph_positions = ResolveQwen38GraphKvCapacity(target_cache_inputs);
+  // The loaded session's cache shapes are authoritative (the file may not have been readable before the session existed);
+  // a requested tier is checked against the graph's limits the same way as the pre-session budget.
   const auto effective_tier =
-      (!context_tier && explicit_context_env && HasQwen38SymbolicKvCapacity(target_cache_inputs))
-          ? Qwen38ContextTierForTarget("model_" + NormalizeQwen38ContextTier(context_request) + ".onnx")
-          : context_tier;
+      context_tier ? context_tier
+                   : ResolveQwen38TargetBudget(target_filename, explicit_context_env, context_request, budget_kv_capacity,
+                                               target_cache_inputs, /*has_dynamic_batching_kv=*/false, target_limits)
+                         .context_tier;
   if ((graph_positions > 0 && !has_dynamic_batching_kv) ||
       (graph_positions <= 0 && explicit_context_env && effective_tier.has_value())) {
     const int64_t effective_positions = graph_positions > 0 ? graph_positions : effective_tier->kv_capacity;
