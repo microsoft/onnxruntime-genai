@@ -30,6 +30,12 @@ With `--generator mtp --verbose`, the benchmark also prints pooled draft
 acceptance and forward counts from timed iterations. Target verification and
 replay counts break down target forwards during decoding; they exclude prefill.
 
+`--generator mtp --defer_target_replay` opts into bounded deferred target replay
+on compatible models. With one draft, it requires eager graph-greedy verification,
+a non-windowed target that supports snapshot rewind and a head without a rotary-position
+input. The target must support three-row verification. Like other wide greedy
+verification paths, its outputs can differ at near-ties.
+
 To benchmark a locally built plugin EP, pass its shared library path:
 
 ```powershell

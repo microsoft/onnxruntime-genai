@@ -236,6 +236,9 @@ void RunBenchmark(const benchmark::Options& opts) {
   const auto model_creation_start = Clock::now();
   const bool use_mtp = opts.generator == "mtp";
   auto config = OgaConfig::Create(opts.model_path.c_str());
+  if (opts.defer_target_replay) {
+    config->Overlay(R"({"model":{"mtp":{"defer_target_replay":true}}})");
+  }
   if (opts.execution_provider != "follow_config") {
     // Clear only the active provider list, retaining options such as graph capture.
     config->ClearProviders();

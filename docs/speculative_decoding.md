@@ -256,13 +256,16 @@ fused** into one `(a+1)`-token head forward issued at the top of the next round
 (`pending_refeed_count_`, `merged_tokens_`, `refeed_multi_`). The head KV is therefore left in its
 speculative state between rounds and rewound lazily — nothing reads it in between.
 
-For eager greedy decoding with `N > 1` and host-managed draft tokens,
-`model.mtp.defer_target_replay: true`
-can avoid some separate target replay calls on non-windowed models. It restores the
+For eager greedy decoding with host-managed draft tokens,
+`model.mtp.defer_target_replay: true` can avoid some separate target replay calls
+on non-windowed models. With `N > 1`, it restores the
 same snapshot after rejection, but carries the committed suffix into the next
 verify, reducing the next draft count to fit within the configured verify width.
 If the suffix would leave no room for a draft, it replays the suffix immediately
-and starts with a fresh anchor. This experimental path uses the wider verify's
+and starts with a fresh anchor. With `N = 1`, a graph-greedy target and a head
+without a rotary-position input can instead carry one committed token into a
+three-row verify. If that verify also rejects, both committed rows are replayed
+from the original snapshot, keeping the width bounded. This option uses the wider verify's
 correction token and hidden row, so near-ties can change the greedy output.
 
 #### Round: sampling (`do_sample=true`, any `N`)
@@ -360,8 +363,8 @@ absorbed every token of the forward. `RecurrentState`
 ([src/generator/generators.h](../src/generator/generators.h)). `MtpGenerator` snapshots before each wide greedy verify
 when a replay or compact-state baseline is required. Legacy windowed states can
 commit directly without the snapshot copies; compact capsules require a saved
-baseline in both greedy and sampling paths. A rejected single-token draft is
-replayed through a single-token target forward to preserve decode-consistent
+baseline in both greedy and sampling paths. By default, a rejected single-token
+draft is replayed through a single-token target forward to preserve decode-consistent
 numerics for existing Qwen3.5/3.6 models. In greedy single-draft mode, if the
 accepted draft's bonus token is EOS or fills the sequence, the head skips the
 lookahead forward; the already verified bonus token is still emitted.

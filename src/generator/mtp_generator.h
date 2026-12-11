@@ -70,7 +70,7 @@ struct MtpGenerator {
   // where hidden rows come from `hidden` (a [1,S,H] verify output). Returns the greedy argmax of
   // the last (tok1) position -- the draft for the token after tok1. This fuses the post-accept
   // KV-advance (tok0) and the next step's draft (tok1) into a single 2-token MTP forward.
-  int32_t DraftTwo(OrtValue* hidden, int32_t tok0, int32_t tok1);
+  int32_t DraftTwo(OrtValue* hidden, int first_row, int32_t tok0, int32_t tok1);
   // Copy one [1,1,H] position out of a [1,S,H] hidden_states OrtValue into hidden_slice_ (D2D).
   void ExtractHiddenPosition(OrtValue* hidden, int position);
   // Copy one [1,1,H] row out of a [1,S,H] hidden OrtValue (on `main_model_`'s device) into `dst`.

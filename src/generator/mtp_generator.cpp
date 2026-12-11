@@ -651,11 +651,10 @@ int32_t MtpGenerator::DraftNextToken(OrtValue* /*unused*/, int32_t token, bool n
   return ArgmaxHeadLastRow(tok);
 }
 
-int32_t MtpGenerator::DraftTwo(OrtValue* hidden, int32_t tok0, int32_t tok1) {
-  // Populate the [1,2,H] hidden buffer: row 0 = hidden@position L (pairs with tok0), row 1 =
-  // hidden@position L+1 (pairs with tok1). `hidden` is the main model's [1,S,H] verify output.
+int32_t MtpGenerator::DraftTwo(OrtValue* hidden, int first_row, int32_t tok0, int32_t tok1) {
+  // Skip any re-fed target prefix when selecting the two hidden rows for the head.
   auto dst = hidden_slice2_->GetByteSpan();
-  CopyHiddenRows(hidden, 0, 2, dst);
+  CopyHiddenRows(hidden, first_row, 2, dst);
 
   // One 2-token MTP forward: feeds tok0 (KV-advance) and tok1 (the next committed token); the
   // last-position logits give the draft for the token after tok1.
@@ -837,22 +836,27 @@ void MtpGenerator::GenerateStepSingle(int32_t t) {
     d = DraftNextToken(nullptr, t);  // hidden_slice_ holds h paired with t
   }
 
-  // 2. Snapshot the recurrent state at length L, then verify [t, d] in a single main forward.
-  main_->SnapshotState();
-  std::array<int32_t, 2> verify{t, d};
-  main_->AppendTokens(cpu_span<const int32_t>(verify));
+  // A deferred rejection leaves the target at the previous snapshot, one token
+  // behind the logical length. Re-feed that token before t and d.
+  const int prefix = pending_target_rows_;
+  const size_t anchor = length_ - static_cast<size_t>(prefix);
+  if (prefix == 0) main_->SnapshotState();
+  std::array<int32_t, 3> verify{prefix ? sequence_[anchor] : 0, t, d};
+  const auto rows = std::span<const int32_t>{verify}.subspan(static_cast<size_t>(1 - prefix));
+  main_->AppendTokens(cpu_span<const int32_t>{rows});
   stats_.target_forward_passes++;
   stats_.target_verify_forward_passes++;
 
   // Argmax both verify rows on-device in one launch: row 0 = main's real token after t,
   // row 1 = the free prediction harvested when the draft is accepted.
   int32_t verify_argmax[2];
-  ArgmaxMainRows(0, 2, verify_argmax);
+  ArgmaxMainRows(prefix, 2, verify_argmax);
   const int32_t m = verify_argmax[0];
   stats_.draft_tokens_evaluated++;
 
   if (d == m) {
     // 2a. Accept: t and d are both correct. Commit d and harvest the free prediction at row 1.
+    pending_target_rows_ = 0;
     stats_.draft_tokens_accepted++;
     stats_.bonus_tokens++;
     sequence_.push_back(d);
@@ -868,24 +872,37 @@ void MtpGenerator::GenerateStepSingle(int32_t t) {
     if (sequence_.size() + 1 < static_cast<size_t>(max_length_) &&
         !contains(main_model_.config_->model.eos_token_id, next_token_)) {
       OrtValue* hidden = main_->state_->GetOutput(main_model_.config_->model.mtp.main_hidden_states.c_str());
-      pending_draft_ = DraftTwo(hidden, d, next_token_);
+      pending_draft_ = DraftTwo(hidden, prefix, d, next_token_);
       has_pending_draft_ = true;
     }
     length_ += 2;
   } else {
-    // 2b. Reject. Restore the pre-verify state and decode t alone, even for windowed targets:
-    // wide-verify row 0 can differ numerically from a single-token decode.
     has_pending_draft_ = false;
     stats_.correction_tokens++;
-    main_->RewindToLength(length_);
-    std::array<int32_t, 1> rerun{t};
-    main_->AppendTokens(cpu_span<const int32_t>(rerun));
+    if (prefix == 0 && defer_target_replay_ && main_params_->mtp_use_graph_tokens &&
+        mtp_model_.config_->model.decoder.inputs.rotary_position_ids.empty() &&
+        !main_->CanCropRecurrentState()) {
+      // The opt-in fast path takes the correction and hidden state from the
+      // causal verify row, then rolls back before the next target call.
+      next_token_ = m;
+      ExtractHiddenPosition(main_->state_->GetOutput(main_model_.config_->model.mtp.main_hidden_states.c_str()), 0);
+      main_->RewindToLength(anchor);
+      pending_target_rows_ = 1;
+      ++length_;
+      return;
+    }
+
+    // Reconcile only the committed tokens. After a deferred rejection, replay
+    // both committed rows so repeated misses cannot grow the verify width.
+    main_->RewindToLength(anchor);
+    main_->AppendTokens(cpu_span<const int32_t>{rows.first(static_cast<size_t>(prefix + 1))});
     stats_.target_forward_passes++;
     stats_.target_reconciliation_forward_passes++;
     OrtValue* hidden = main_->state_->GetOutput(
         main_model_.config_->model.mtp.main_hidden_states.c_str());
-    ArgmaxMainRows(0, 1, &next_token_);
-    ExtractHiddenPosition(hidden, 0);
+    ArgmaxMainRows(prefix, 1, &next_token_);
+    ExtractHiddenPosition(hidden, prefix);
+    pending_target_rows_ = 0;
     length_ += 1;
   }
 }

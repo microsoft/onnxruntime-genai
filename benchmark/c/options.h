@@ -31,6 +31,7 @@ struct Options {
   std::string generator{"default"};
   std::optional<int> max_draft_tokens;
   std::optional<double> draft_confidence_threshold;
+  bool defer_target_replay{};
 
   // Optional ORT profiling for the "middle" benchmark iteration only.
   // Selected iteration index (0-based) = num_iterations / 2

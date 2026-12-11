@@ -68,6 +68,8 @@ namespace {
     << "      Maximum MTP draft tokens per round. Default: genai_config.json value.\n"
     << "    --draft_confidence_threshold <number>\n"
     << "      MTP draft confidence threshold in [0, 1]. Default: genai_config.json value.\n"
+    << "    --defer_target_replay\n"
+    << "      Enable bounded deferred target replay for compatible greedy MTP models.\n"
     << "    --reuse_generator\n"
     << "      Reuse a single generator via RewindTo(0) instead of creating a new one per\n"
     << "      iteration. Disabled by default.\n"
@@ -137,6 +139,9 @@ void VerifyOptions(const Options& opts) {
   if (opts.generator != "mtp" && (opts.max_draft_tokens || opts.draft_confidence_threshold)) {
     throw std::runtime_error("--max_draft_tokens and --draft_confidence_threshold require --generator mtp.");
   }
+  if (opts.generator != "mtp" && opts.defer_target_replay) {
+    throw std::runtime_error("--defer_target_replay requires --generator mtp.");
+  }
   if (opts.generator == "mtp" && (opts.profile_prefill || opts.profile_generation)) {
     throw std::runtime_error("Profiling is not supported with --generator mtp.");
   }
@@ -203,6 +208,8 @@ Options ParseOptionsFromCommandLine(int argc, const char* const* argv) {
         opts.max_draft_tokens = ParseNumber<int>(next_arg(i));
       } else if (arg == "--draft_confidence_threshold") {
         opts.draft_confidence_threshold = ParseNumber<double>(next_arg(i));
+      } else if (arg == "--defer_target_replay") {
+        opts.defer_target_replay = true;
       } else if (arg == "--reuse_generator") {
         opts.reuse_generator = true;
       } else if (arg == "--use_random_tokens") {
