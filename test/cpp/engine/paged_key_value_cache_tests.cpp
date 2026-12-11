@@ -912,6 +912,21 @@ TEST(PagedKeyValueCacheManifestTest, RejectsScaleBlockCountMismatch) {
   EXPECT_THROW(MakePagedCache(model), std::runtime_error);
 }
 
+// A configured scale template whose expanded input the session lacks must fail while the cache is built, not leave the
+// scale cache unbound until the first model run.
+TEST(PagedKeyValueCacheManifestTest, RejectsConfiguredScaleCacheMissingFromTheSession) {
+  auto model = CreateModel(GetOrtEnv(), MODEL_PATH "engine/synthetic-paged-scales");
+  model->config_->model.decoder.inputs.past_key_scale_names = "past_key_values.%d.missing_scale";
+  try {
+    static_cast<void>(MakePagedCache(model));
+    FAIL() << "Expected a configured scale cache without a session input to be rejected";
+  } catch (const std::runtime_error& error) {
+    EXPECT_NE(std::string{error.what()}.find("Paged scale cache input was not found: past_key_values.1.missing_scale"),
+              std::string::npos)
+        << error.what();
+  }
+}
+
 TEST(PagedKeyValueCacheManifestTest, RejectsMalformedAndDuplicateScaleTemplates) {
   auto model = CreateModel(GetOrtEnv(), MODEL_PATH "engine/synthetic-paged-scales");
   model->config_->model.decoder.inputs.past_key_scale_names = "scale.%s";
