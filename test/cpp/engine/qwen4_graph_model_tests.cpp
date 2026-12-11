@@ -5100,6 +5100,36 @@ TEST(Qwen4BackwardCompatTest, AcceptsLegacyModelTypeAndConfigKeysAndHeaders) {
   ASSERT_TRUE(config.runtime_profiles[0].overlay.model.qwen4_graph_prefill.max_chunk.has_value());
   EXPECT_EQ(*config.runtime_profiles[0].overlay.model.qwen4_graph_prefill.max_chunk, 2048);
 
+  // Both spellings in one object are rejected instead of letting JSON key order pick the winner, for the model section
+  // and for a runtime profile overlay; distinct documents (base and overlay) may use different spellings.
+  for (const char* both : {R"({"model": {"qwen4_graph": {"kv_capacity": 4096}, "qwen38_graph": {"kv_capacity": 8192}}})",
+                           R"({"model": {"qwen38_graph": {"kv_capacity": 8192}, "qwen4_graph": {"kv_capacity": 4096}}})",
+                           R"({"runtime_profiles": [{"id": "both", "eligibility": {"minimum_total_device_memory_bytes": 1},
+                               "overlay": {"model": {"qwen38_graph": {"prefill": {"chunk": 2048}},
+                                                     "qwen4_graph": {"prefill": {"chunk": 4096}}}}}]})"}) {
+    Config conflicting;
+    try {
+      OverlayConfig(conflicting, both);
+      ADD_FAILURE() << "both graph spellings in one object must be rejected: " << both;
+    } catch (const std::runtime_error& e) {
+      EXPECT_NE(std::string(e.what()).find("qwen38_graph may be configured"), std::string::npos) << e.what();
+    }
+  }
+  Config mixed{fs::path{}, R"({"model": {"qwen4_graph": {"kv_capacity": 4096}}})",
+               R"({"model": {"type": "qwen38_flash_graph", "context_length": 16, "qwen38_graph": {"kv_capacity": 8192}}})"};
+  EXPECT_EQ(mixed.model.qwen4_graph.kv_capacity, 4096);
+  OverlayConfig(mixed, R"({"model": {"qwen38_graph": {"kv_capacity": 2048}}})");
+  EXPECT_EQ(mixed.model.qwen4_graph.kv_capacity, 2048);
+  Config profiles;
+  OverlayConfig(profiles, R"({"model": {"type": "qwen4_graph"}, "runtime_profiles": [
+      {"id": "a", "eligibility": {"minimum_total_device_memory_bytes": 1, "maximum_total_device_memory_bytes": 1000},
+       "overlay": {"model": {"qwen4_graph": {"prefill": {"chunk": 2048}}}}},
+      {"id": "b", "eligibility": {"minimum_total_device_memory_bytes": 2000},
+       "overlay": {"model": {"qwen38_graph": {"prefill": {"chunk": 1024}}}}}]})");
+  ASSERT_EQ(profiles.runtime_profiles.size(), 2u);
+  EXPECT_EQ(*profiles.runtime_profiles[0].overlay.model.qwen4_graph_prefill.chunk, 2048);
+  EXPECT_EQ(*profiles.runtime_profiles[1].overlay.model.qwen4_graph_prefill.chunk, 1024);
+
   // Legacy package file headers ("qwen38_ple_table 1", "qwen38_weights_pool 1", "qwen38_qsa_consts 1") are accepted.
   const auto dir = MakeScratchDir("legacy_qwen38_headers");
   const auto ple_path = WriteFile(dir / "ple.txt",

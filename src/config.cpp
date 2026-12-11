@@ -2830,9 +2830,21 @@ struct Qwen4Graph_Element : JSON::Element {
   Qwen4GraphPrefill_Element prefill_{v_.prefill};
 };
 
+// Accepts the legacy "qwen38_graph" spelling of the qwen4_graph section, but not both spellings in one JSON object, where
+// key order would silently decide which values win. `seen` is reset when that object completes.
+static void CheckQwen4GraphSpelling(std::optional<std::string>& seen, std::string_view name, std::string_view path) {
+  if (seen && *seen != name) {
+    throw std::runtime_error("Only one of " + std::string(path) + ".qwen4_graph and " + std::string(path) +
+                             ".qwen38_graph may be configured");
+  }
+  seen = std::string(name);
+}
+
 struct Model_Element : JSON::Element {
   explicit Model_Element(Config::Model& v)
       : v_{v}, block_drafter_alias_{v_.dflash2.configured_alias_is_dspark} {}
+
+  void OnComplete(bool /*empty*/) override { graph_spelling_.reset(); }
 
   void OnValue(std::string_view name, JSON::Value value) override {
     if (name == "type") {
@@ -2989,6 +3001,7 @@ struct Model_Element : JSON::Element {
       return mtp_;
     }
     if (name == "qwen4_graph" || name == "qwen38_graph") {
+      CheckQwen4GraphSpelling(graph_spelling_, name, "model");
       return qwen4_graph_;
     }
     if (name == "dflash2" || name == "dspark") {
@@ -3025,6 +3038,8 @@ struct Model_Element : JSON::Element {
   Qwen4Graph_Element qwen4_graph_{v_.qwen4_graph};
   Dflash2_Element dflash2_{v_.dflash2};
   std::optional<bool> block_drafter_alias_;
+  // Spelling of the graph section seen in the current "model" object; distinct documents may use different spellings.
+  std::optional<std::string> graph_spelling_;
 };
 
 // Throws std::runtime_error (rather than std::overflow_error/std::invalid_argument) on failure.
@@ -3581,15 +3596,21 @@ struct RuntimeProfileModel_Element : JSON::Element {
     if (name == "decoder") return decoder_;
     if (name == "embedding") return embedding_;
     if (name == "dflash2") return dflash2_;
-    if (name == "qwen4_graph" || name == "qwen38_graph") return qwen4_graph_;
+    if (name == "qwen4_graph" || name == "qwen38_graph") {
+      CheckQwen4GraphSpelling(graph_spelling_, name, "overlay.model");
+      return qwen4_graph_;
+    }
     throw JSON::unknown_value_error{};
   }
+
+  void OnComplete(bool /*empty*/) override { graph_spelling_.reset(); }
 
  private:
   RuntimeProfileDecoder_Element decoder_;
   RuntimeProfileFilename_Element embedding_;
   RuntimeProfileFilename_Element dflash2_;
   RuntimeProfileQwen4Graph_Element qwen4_graph_;
+  std::optional<std::string> graph_spelling_;
 };
 
 struct RuntimeProfileEngine_Element : JSON::Element {
