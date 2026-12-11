@@ -3621,6 +3621,23 @@ size_t EffectiveQwen38PrefillChunkTokens(const Config::Model::Qwen38Graph& q) {
   return static_cast<size_t>(q.prefill.enabled ? kDenseChunk : kStepChunk);
 }
 
+int ResolveQwen38FastPrefillChunk(const Config::Model::Qwen38Graph& q, int kv_capacity, bool unified,
+                                  bool offload_elastic, int env_chunk) {
+  const int configured_chunk = static_cast<int>(EffectiveQwen38PrefillChunkTokens(q));
+  if (!unified) {
+    const int chunk = (q.prefill.chunk > 0) ? configured_chunk : std::min(configured_chunk, kv_capacity);
+    return q.prefill.max_chunk ? std::min(chunk, *q.prefill.max_chunk) : chunk;
+  }
+  int requested_chunk = (q.prefill.chunk > 0) ? configured_chunk : std::min(configured_chunk, 2048);
+  const int default_max_chunk = offload_elastic ? 2048 : ((kv_capacity > 65536) ? 4096 : 8192);
+  int max_chunk = q.prefill.max_chunk.value_or(default_max_chunk);
+  if (env_chunk > 0) {
+    requested_chunk = env_chunk;
+    max_chunk = std::max(max_chunk, env_chunk);
+  }
+  return std::clamp(requested_chunk, 1, std::max(1, std::min(kv_capacity, max_chunk)));
+}
+
 void ValidateQwen38PrefillChunkShape(const Config::Model::Qwen38Graph& q) {
   if (q.prefill.chunk < 0)
     throw std::runtime_error("model.qwen38_graph.prefill.chunk must not be negative (0 selects the default)");

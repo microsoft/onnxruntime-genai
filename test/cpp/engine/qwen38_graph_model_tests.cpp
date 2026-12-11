@@ -320,6 +320,19 @@ TEST(Qwen38GraphConfigTest, ParsesPrefillMaxChunkAndRuntimeProfileOverlay) {
   EXPECT_EQ(config.model.qwen38_graph.prefill.chunk, 8192);
   ASSERT_TRUE(config.model.qwen38_graph.prefill.max_chunk.has_value());
   EXPECT_EQ(*config.model.qwen38_graph.prefill.max_chunk, 8192);
+
+  Config other;
+  EXPECT_THROW(OverlayConfig(other, R"({
+    "model":{"type":"qwen3"},
+    "runtime_profiles":[{
+      "id":"gpu-256k",
+      "eligibility":{"minimum_total_device_memory_bytes":48000000001},
+      "overlay":{"model":{"qwen38_graph":{"prefill":{"max_chunk":8192}}}}
+    }]
+  })"),
+               std::runtime_error);
+  EXPECT_THROW(OverlayConfig(config, R"({"model":{"qwen38_graph":{"prefill":{"max_chunk":2147483648}}}})"),
+               std::exception);
 }
 
 TEST(Qwen38GraphConfigTest, RejectsANegativeVerifyActiveRowsMargin) {
@@ -647,6 +660,38 @@ TEST(Qwen38GraphConfigTest, EffectivePrefillChunkIsOneSettingWithAPerPathDefault
   EXPECT_EQ(EffectiveQwen38PrefillChunkTokens(explicit_default.model.qwen38_graph), 2048u);
 
   EXPECT_THROW(OverlayConfig(config, R"({"model":{"qwen38_graph":{"prefill":{"chunk":-2}}}})"), std::runtime_error);
+}
+
+TEST(Qwen38GraphConfigTest, PrefillMaxChunkCapsBothUnifiedAndSeparatePrefill) {
+  Config::Model::Qwen38Graph q;
+  q.prefill.enabled = true;
+
+  // Separate dense/head-KV prefill: no default cap beyond kv_capacity, but prefill.max_chunk bounds the chunk too.
+  EXPECT_EQ(ResolveQwen38FastPrefillChunk(q, 262144, false, false, 0), 8192);
+  EXPECT_EQ(ResolveQwen38FastPrefillChunk(q, 4096, false, false, 0), 4096);
+  q.prefill.chunk = 16384;
+  EXPECT_EQ(ResolveQwen38FastPrefillChunk(q, 262144, false, false, 0), 16384);
+  q.prefill.max_chunk = 4096;
+  EXPECT_EQ(ResolveQwen38FastPrefillChunk(q, 262144, false, false, 0), 4096);
+  q.prefill.chunk = 0;
+  EXPECT_EQ(ResolveQwen38FastPrefillChunk(q, 262144, false, false, 0), 4096);
+  EXPECT_EQ(ResolveQwen38FastPrefillChunk(q, 2048, false, false, 0), 2048);
+  q.prefill.chunk = 1024;
+  EXPECT_EQ(ResolveQwen38FastPrefillChunk(q, 262144, false, false, 0), 1024);
+
+  // Unified prefill: the default cap depends on kv_capacity and elastic offload; prefill.max_chunk replaces it.
+  Config::Model::Qwen38Graph u;
+  u.prefill.enabled = true;
+  u.prefill.chunk = 16384;
+  EXPECT_EQ(ResolveQwen38FastPrefillChunk(u, 65536, true, false, 0), 8192);
+  EXPECT_EQ(ResolveQwen38FastPrefillChunk(u, 262144, true, false, 0), 4096);
+  EXPECT_EQ(ResolveQwen38FastPrefillChunk(u, 262144, true, true, 0), 2048);
+  u.prefill.max_chunk = 8192;
+  EXPECT_EQ(ResolveQwen38FastPrefillChunk(u, 262144, true, false, 0), 8192);
+  EXPECT_EQ(ResolveQwen38FastPrefillChunk(u, 4096, true, false, 0), 4096);
+  EXPECT_EQ(ResolveQwen38FastPrefillChunk(u, 262144, true, false, 12000), 12000);  // ORT_QWEN38_PREFILL_CHUNK
+  u.prefill.chunk = 0;
+  EXPECT_EQ(ResolveQwen38FastPrefillChunk(u, 262144, true, false, 0), 2048);
 }
 
 TEST(Qwen38GraphConfigTest, PrefillChunkValidation) {
