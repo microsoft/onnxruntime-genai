@@ -9,12 +9,26 @@
 #include <string_view>
 
 #include "config.h"
+#include "smartptrs.h"
 
 namespace Generators {
 
 struct DeviceInterface;
 
 void ApplyRuntimeProfileForSelectedDevice(Config& config, DeviceInterface& device);
+
+struct RuntimeProfileDeviceMemory {
+  uint64_t total_bytes{};
+  std::optional<uint64_t> free_bytes;  // unset when unknown
+};
+
+// Derives the device memory facts for runtime profile selection from the device's reported free/total memory and, when
+// the device has one, its dedicated memory. When the dedicated memory is smaller than the reported total (a WDDM GPU
+// whose total also counts shared system memory), the dedicated total is used, and the free memory is the dedicated
+// memory's own availability: the reported usage spans local and shared memory and says nothing about how much of the
+// dedicated memory is in use, so the free memory stays unknown if the dedicated availability is.
+RuntimeProfileDeviceMemory ResolveRuntimeProfileDeviceMemory(
+    size_t free_bytes, size_t total_bytes, const std::optional<DedicatedDeviceMemory>& dedicated) noexcept;
 
 // The memory bounds that the cgroup v2 hierarchy puts on the calling process.
 struct CgroupMemoryLimits {

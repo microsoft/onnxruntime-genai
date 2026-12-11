@@ -1158,7 +1158,7 @@ struct CudaInterfaceImplBase : DeviceInterface {
     CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
   }
 
-  std::optional<size_t> GetDedicatedMemoryBytes() noexcept override {
+  std::optional<DedicatedDeviceMemory> GetDedicatedMemoryInfo() noexcept override {
 #if defined(_WIN32)
     cudaDeviceProp prop{};
     if (cudaGetDeviceProperties(&prop, EffectiveDeviceId()) != cudaSuccess || prop.luidDeviceNodeMask == 0) {
@@ -1187,12 +1187,25 @@ struct CudaInterfaceImplBase : DeviceInterface {
       return std::nullopt;
     }
     IDXGIAdapter1* adapter = nullptr;
-    std::optional<size_t> dedicated;
+    std::optional<DedicatedDeviceMemory> dedicated;
     if (SUCCEEDED(factory->EnumAdapterByLuid(luid, __uuidof(IDXGIAdapter1), reinterpret_cast<void**>(&adapter))) &&
         adapter) {
       DXGI_ADAPTER_DESC1 desc{};
       if (SUCCEEDED(adapter->GetDesc1(&desc)) && desc.DedicatedVideoMemory > 0) {
-        dedicated = static_cast<size_t>(desc.DedicatedVideoMemory);
+        dedicated = DedicatedDeviceMemory{static_cast<size_t>(desc.DedicatedVideoMemory), std::nullopt};
+        // cudaMemGetInfo's usage spans local and shared memory, so the free dedicated memory is the OS budget of the
+        // device-local segment minus its current usage, and stays unknown if that segment cannot be queried.
+        IDXGIAdapter3* adapter3 = nullptr;
+        if (SUCCEEDED(adapter->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&adapter3))) &&
+            adapter3) {
+          DXGI_QUERY_VIDEO_MEMORY_INFO local{};
+          if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local))) {
+            const uint64_t free_local = local.Budget > local.CurrentUsage ? local.Budget - local.CurrentUsage : 0;
+            dedicated->available_bytes =
+                static_cast<size_t>(std::min<uint64_t>(free_local, desc.DedicatedVideoMemory));
+          }
+          adapter3->Release();
+        }
       }
       adapter->Release();
     }
