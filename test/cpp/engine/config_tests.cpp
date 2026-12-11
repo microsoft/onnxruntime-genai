@@ -374,6 +374,27 @@ TEST(ConfigTest, RuntimeProfileEnvNoneSkipsAutomaticSelection) {
   EXPECT_EQ(*config.engine.dynamic_batching->num_blocks, 32u);
 }
 
+TEST(ConfigTest, RuntimeProfileEnvNoneSelectsAProfileNamedNone) {
+  Config config;
+  OverlayConfig(config, R"({
+  "engine":{"dynamic_batching":{"num_blocks":32}},
+  "runtime_profiles":[
+    {"id":"none",
+     "eligibility":{"minimum_total_device_memory_bytes":0,
+                    "maximum_total_device_memory_bytes":25769803776},
+     "overlay":{"engine":{"dynamic_batching":{"num_blocks":24}}}},
+    {"id":"datacenter-gpu",
+     "eligibility":{"minimum_total_device_memory_bytes":85899345920},
+     "overlay":{"engine":{"dynamic_batching":{"num_blocks":128}}}}
+  ]
+})");
+
+  ScopedEnvironmentVariable forced{"ORTGENAI_ENABLE_RUNTIME_PROFILE", "none"};
+  ApplyRuntimeProfile(config, kDatacenterTotalDeviceMemoryBytes);
+
+  EXPECT_EQ(*config.engine.dynamic_batching->num_blocks, 24u);
+}
+
 TEST(ConfigTest, Dflash2SnapshotsDefaultToOneAndAllowZeroOrLargerPools) {
   Config defaults;
   OverlayConfig(defaults, R"({"engine":{"dynamic_batching":{"num_blocks":32}}})");
