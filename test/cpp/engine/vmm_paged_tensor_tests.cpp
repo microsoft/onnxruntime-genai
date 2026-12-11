@@ -2,7 +2,9 @@
 // Licensed under the MIT License.
 
 #include <cstdlib>
+#include <cstring>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -12,6 +14,7 @@
 
 #include "cuda_vmm_paged_tensor.h"
 #include "dflash2_drafter.h"
+#include "engine/engine_invariants.h"
 #include "engine/paged_key_value_cache.h"
 #include "engine_test_doubles.h"
 #include "engine_test_helpers.h"
@@ -106,24 +109,35 @@ struct FakeVmmDevice final : DeviceInterface {
     }
   }
 
-  bool VmmMapPage(void* /*page_va*/, size_t /*page_bytes*/, uint64_t& out_handle) override {
-    if (fail_on_map_call > 0 && map_calls + 1 == fail_on_map_call) {
+  bool VmmMapPage(void* page_va, size_t page_bytes, uint64_t& out_handle) override {
+    if ((fail_on_map_call > 0 && map_calls + 1 == fail_on_map_call) ||
+        (max_live_pages > 0 && live_mapped_pages >= max_live_pages)) {
       ++map_calls;
+      ++failed_map_calls;
       out_handle = 0;
       return false;
     }
     ++map_calls;
     ++live_mapped_pages;
+    live_page_vas.insert(page_va);
+    std::memset(page_va, 0, page_bytes);
     out_handle = next_handle++;
     return true;
   }
 
-  void VmmUnmapPage(void* /*page_va*/, size_t /*page_bytes*/, uint64_t handle) noexcept override {
-    if (handle != 0) {
-      unmap_sync_snapshot.push_back(sync_calls);
-      ++unmap_calls;
-      if (live_mapped_pages > 0) --live_mapped_pages;
+  bool VmmUnmapPage(void* page_va, size_t page_bytes, uint64_t handle) noexcept override {
+    if (handle == 0) return false;
+    if (fail_unmap) {
+      ++failed_unmap_calls;
+      return false;
     }
+    unmap_sync_snapshot.push_back(sync_calls);
+    ++unmap_calls;
+    if (live_mapped_pages > 0) --live_mapped_pages;
+    live_page_vas.erase(page_va);
+    // A real unmap drops the physical contents; poison them so a test can detect a lost page.
+    std::memset(page_va, 0xEE, page_bytes);
+    return true;
   }
 
   bool HasElasticMoeReclaimApi() const noexcept override { return has_reclaim_api; }
@@ -140,12 +154,17 @@ struct FakeVmmDevice final : DeviceInterface {
   bool has_reclaim_api{true};
   bool fail_sync{false};
   size_t fail_on_map_call{0};
+  size_t max_live_pages{0};  // Non-zero models device OOM once this many pages are mapped.
+  bool fail_unmap{false};
 
   size_t sync_calls{0};
   size_t map_calls{0};
+  size_t failed_map_calls{0};
   size_t unmap_calls{0};
+  size_t failed_unmap_calls{0};
   size_t vmm_free_calls{0};
   size_t live_mapped_pages{0};
+  std::set<void*> live_page_vas;
   uint64_t next_handle{1};
   uint64_t last_reclaim_bytes{0};
   std::vector<uint64_t> reclaim_history;
@@ -288,7 +307,7 @@ TEST(VmmPagedTensorTest, PagedCacheMapsLazilyPerStepAndShrinksWithPrefixCachingA
   EXPECT_EQ(vmm_dev.live_mapped_pages, initial_pages);
 }
 
-TEST(VmmPagedTensorTest, RollbackSynchronizesBeforeUnmappingPartialPages) {
+TEST(VmmPagedTensorTest, RollbackSynchronizesBeforeUnmappingPartialPagesAndRetriesExactStepPages) {
   ScopedEnvVar clear_env("ORT_GENAI_PAGED_VMM_KV", nullptr);
   ScopedEnvVar init_blocks("ORT_GENAI_PAGED_VMM_INIT_BLOCKS", "4");
 
@@ -313,7 +332,7 @@ TEST(VmmPagedTensorTest, RollbackSynchronizesBeforeUnmappingPartialPages) {
   const size_t initial_pages = vmm_dev.live_mapped_pages;
   const size_t sync_before = vmm_dev.sync_calls;
 
-  // Fail after mapping a couple of expansion pages during step preparation.
+  // Fail after mapping a couple of pages of the step-rounded growth (32 blocks).
   vmm_dev.fail_on_map_call = vmm_dev.map_calls + 2;
   auto req = CreateRequestWithPrompt(engine_bundle.engine, std::array<int32_t, 4>{2, 3, 4, 5});
   const std::array res_reqs{
@@ -323,13 +342,297 @@ TEST(VmmPagedTensorTest, RollbackSynchronizesBeforeUnmappingPartialPages) {
   std::vector<std::shared_ptr<Request>> step_requests{req};
   auto params = std::make_shared<GeneratorParams>(*model->config_);
   KeyValueCacheState state{*params, *model};
-  EXPECT_THROW(
-      cache->UpdateState(state, step_requests, reservation, reservation.RequiredBlockTableColumns()),
-      std::bad_alloc);
+  EXPECT_NO_THROW(
+      cache->UpdateState(state, step_requests, reservation, reservation.RequiredBlockTableColumns()));
 
+  // The partial rounded growth was unmapped only after the stream drained, then the retry mapped
+  // exactly the 10 blocks this step touches.
   ASSERT_FALSE(vmm_dev.unmap_sync_snapshot.empty());
   EXPECT_GT(vmm_dev.unmap_sync_snapshot.front(), sync_before);
-  EXPECT_EQ(vmm_dev.live_mapped_pages, initial_pages);
+  EXPECT_EQ(vmm_dev.failed_map_calls, 1u);
+  EXPECT_EQ(cache->MappedVmmBlocks(), 10u);
+  EXPECT_GT(vmm_dev.live_mapped_pages, initial_pages);
+  EXPECT_TRUE(cache->VmmHealthy());
+}
+
+TEST(VmmPagedTensorTest, MapOomDefersStepWithoutMutatingCacheAndResidentRequestResumes) {
+  ScopedEnvVar clear_env("ORT_GENAI_PAGED_VMM_KV", nullptr);
+  ScopedEnvVar init_blocks("ORT_GENAI_PAGED_VMM_INIT_BLOCKS", "4");
+
+  FakeVmmDevice vmm_dev;
+  vmm_dev.vmm_granularity = 16;
+  auto model = LoadDummyDecoderModel();
+  model->p_device_kvcache_ = &vmm_dev;
+  model->config_->model.decoder.session_options.config_entries.emplace_back(
+      "session.moe.offload.mode", "required");
+  model->config_->model.decoder.session_options.config_entries.emplace_back(
+      "session.moe.offload.elastic_reclaim_bytes", "67108864");
+
+  Config::Engine::DynamicBatching batching;
+  batching.block_size = 4;
+  batching.num_blocks = 64;
+  batching.max_batch_size = 1;
+  batching.prefix_caching = false;
+  model->config_->engine.dynamic_batching = batching;
+
+  auto engine_bundle = MakeDoublesEngine(model, /*capacity=*/1, EosToken(*model));
+  auto cache = std::make_unique<PagedKeyValueCache>(model);
+  auto req = CreateRequestWithPrompt(engine_bundle.engine, std::array<int32_t, 4>{2, 3, 4, 5});
+  std::vector<std::shared_ptr<Request>> step_requests{req};
+  auto params = std::make_shared<GeneratorParams>(*model->config_);
+  KeyValueCacheState state{*params, *model};
+
+  // A resident request commits a step inside the initial mapping.
+  const std::array first_step{
+      PagedCacheReservationRequest{req.get(), /*target_slots=*/8, /*newly_admitted=*/true, /*reserved_slots=*/80},
+  };
+  auto first = cache->Reserve(first_step);
+  cache->UpdateState(state, step_requests, first, first.RequiredBlockTableColumns());
+  first.Commit();
+  const auto committed = cache->Snapshot();
+  const size_t mapped_before = cache->MappedVmmBlocks();
+  const size_t pages_before = vmm_dev.live_mapped_pages;
+
+  // The device has no room for even one more page: both the rounded and the exact growth fail.
+  vmm_dev.max_live_pages = vmm_dev.live_mapped_pages;
+  const std::array growth_step{
+      PagedCacheReservationRequest{req.get(), /*target_slots=*/40, /*newly_admitted=*/false, /*reserved_slots=*/80},
+  };
+  auto deferred = cache->Reserve(growth_step);
+  EXPECT_THROW(
+      cache->UpdateState(state, step_requests, deferred, deferred.RequiredBlockTableColumns()),
+      StepCapacityDeferredError);
+  EXPECT_EQ(vmm_dev.failed_map_calls, 2u);
+  EXPECT_EQ(vmm_dev.live_mapped_pages, pages_before);
+  EXPECT_EQ(cache->MappedVmmBlocks(), mapped_before);
+  EXPECT_TRUE(cache->VmmHealthy());
+  deferred.Release();
+  const auto after_deferral = cache->Snapshot();
+  EXPECT_EQ(after_deferral.free_blocks, committed.free_blocks);
+  EXPECT_EQ(after_deferral.block_table_columns, committed.block_table_columns);
+  ASSERT_EQ(after_deferral.requests.size(), 1u);
+  EXPECT_EQ(after_deferral.requests[0].block_ids, committed.requests[0].block_ids);
+  EXPECT_EQ(after_deferral.requests[0].used_slots, committed.requests[0].used_slots);
+  EXPECT_EQ(after_deferral.requests[0].empty_slots, committed.requests[0].empty_slots);
+  EXPECT_TRUE(ValidateCacheInvariants(after_deferral).empty());
+
+  // Once memory frees up, the same resident request takes the deferred step.
+  vmm_dev.max_live_pages = 0;
+  auto retried = cache->Reserve(growth_step);
+  EXPECT_NO_THROW(cache->UpdateState(state, step_requests, retried, retried.RequiredBlockTableColumns()));
+  retried.Commit();
+  EXPECT_GE(cache->MappedVmmBlocks(), 10u);
+  EXPECT_GT(vmm_dev.live_mapped_pages, pages_before);
+}
+
+TEST(VmmPagedTensorTest, EngineDefersVmmMapOomAndResidentRequestKeepsRunning) {
+  ScopedEnvVar clear_env("ORT_GENAI_PAGED_VMM_KV", nullptr);
+  ScopedEnvVar init_blocks("ORT_GENAI_PAGED_VMM_INIT_BLOCKS", "4");
+
+  FakeVmmDevice vmm_dev;
+  vmm_dev.vmm_granularity = 16;
+  auto model = LoadSyntheticPagedModel();
+  model->p_device_kvcache_ = &vmm_dev;
+  model->config_->model.decoder.session_options.config_entries.emplace_back(
+      "session.moe.offload.mode", "required");
+  model->config_->model.decoder.session_options.config_entries.emplace_back(
+      "session.moe.offload.elastic_reclaim_bytes", "67108864");
+  auto& batching = *model->config_->engine.dynamic_batching;
+  batching.block_size = 4;
+  batching.num_blocks = 64;
+  batching.max_batch_size = 1;
+  batching.prefix_caching = false;
+
+  const int32_t filler = EosToken(*model) == 5 ? 6 : 5;
+  auto engine = MakeCompositeDoublesEngine(model, filler);
+  engine.executor->SetExecutionCallback([&engine](ExecutionContext& context) {
+    std::vector<std::shared_ptr<Request>> requests;
+    for (const auto& entry : context.plan->requests) {
+      requests.push_back(entry.request);
+    }
+    engine.cache->PrepareStep(requests, context);
+  });
+  auto request = CreateRequestWithPrompt(engine.engine, std::array<int32_t, 8>{2, 3, 4, 5, 6, 7, 8, 9});
+
+  // The initial mapping covers four blocks; the device has no room for a single extra page.
+  vmm_dev.max_live_pages = vmm_dev.live_mapped_pages;
+  size_t tokens_before_deferral = 0;
+  bool deferred = false;
+  for (int step = 0; step < 32 && !deferred; ++step) {
+    const auto event = RunOne(*engine.engine);
+    if (event.error_code == EngineErrorCode::CapacityDeferred) {
+      deferred = true;
+      break;
+    }
+    ASSERT_EQ(event.error_code, EngineErrorCode::None);
+    ASSERT_EQ(event.request, request);
+    ++tokens_before_deferral;
+  }
+  ASSERT_TRUE(deferred);
+  EXPECT_GT(tokens_before_deferral, 0u);
+  const int64_t processed_at_deferral = request->ProcessedSequenceLength();
+  EXPECT_GT(vmm_dev.failed_map_calls, 0u);
+
+  // The deferral is recoverable: the Engine stays healthy and keeps deferring while memory is short.
+  EXPECT_EQ(RunOne(*engine.engine).error_code, EngineErrorCode::CapacityDeferred);
+  EXPECT_EQ(request->ProcessedSequenceLength(), processed_at_deferral);
+  EXPECT_TRUE(ValidateCacheInvariants(engine.cache->Snapshot()).empty());
+
+  // Once memory frees up, the resident request keeps running from where it stopped.
+  vmm_dev.max_live_pages = 0;
+  for (int step = 0; step < 3; ++step) {
+    const auto event = RunOne(*engine.engine);
+    ASSERT_EQ(event.error_code, EngineErrorCode::None);
+    ASSERT_EQ(event.request, request);
+    EXPECT_EQ(event.token, filler);
+  }
+  EXPECT_GT(request->ProcessedSequenceLength(), processed_at_deferral);
+}
+
+TEST(VmmPagedTensorTest, UnmapFailureKeepsOwnershipAndAccountingAndRefusesGrowth) {
+  FakeVmmDevice dev;
+  dev.vmm_granularity = 4096;
+  {
+    VmmPagedTensor tensor(&dev, /*num_blocks=*/8, /*bytes_per_block=*/4096, /*initial_blocks=*/8);
+    ASSERT_EQ(dev.live_mapped_pages, 8u);
+    const size_t mapped = tensor.MappedBytes();
+
+    dev.fail_unmap = true;
+    EXPECT_EQ(tensor.ShrinkAboveBlocks(4), 0u);
+    EXPECT_EQ(dev.failed_unmap_calls, 4u);
+    EXPECT_EQ(tensor.MappedBytes(), mapped);
+    EXPECT_FALSE(tensor.Healthy());
+    EXPECT_THROW(tensor.EnsureBlockSpanMapped(0, 8), std::runtime_error);
+
+    // The retained handles are still owned, so a later successful unmap releases every page.
+    dev.fail_unmap = false;
+  }
+  EXPECT_EQ(dev.live_mapped_pages, 0u);
+  EXPECT_EQ(dev.vmm_free_calls, 1u);
+
+  {
+    VmmPagedTensor tensor(&dev, /*num_blocks=*/4, /*bytes_per_block=*/4096, /*initial_blocks=*/4);
+    dev.fail_unmap = true;
+  }
+  // The reservation still backs mapped pages, so it must not be freed.
+  EXPECT_EQ(dev.live_mapped_pages, 4u);
+  EXPECT_EQ(dev.vmm_free_calls, 1u);
+}
+
+TEST(VmmPagedTensorTest, PagedCacheBecomesUnhealthyWhenRollbackCannotUnmap) {
+  ScopedEnvVar clear_env("ORT_GENAI_PAGED_VMM_KV", nullptr);
+  ScopedEnvVar init_blocks("ORT_GENAI_PAGED_VMM_INIT_BLOCKS", "4");
+
+  FakeVmmDevice vmm_dev;
+  vmm_dev.vmm_granularity = 16;
+  auto model = LoadDummyDecoderModel();
+  model->p_device_kvcache_ = &vmm_dev;
+  model->config_->model.decoder.session_options.config_entries.emplace_back(
+      "session.moe.offload.mode", "required");
+  model->config_->model.decoder.session_options.config_entries.emplace_back(
+      "session.moe.offload.elastic_reclaim_bytes", "67108864");
+
+  Config::Engine::DynamicBatching batching;
+  batching.block_size = 4;
+  batching.num_blocks = 64;
+  batching.max_batch_size = 1;
+  batching.prefix_caching = false;
+  model->config_->engine.dynamic_batching = batching;
+
+  auto engine_bundle = MakeDoublesEngine(model, /*capacity=*/1, EosToken(*model));
+  auto cache = std::make_unique<PagedKeyValueCache>(model);
+  auto req = CreateRequestWithPrompt(engine_bundle.engine, std::array<int32_t, 4>{2, 3, 4, 5});
+  std::vector<std::shared_ptr<Request>> step_requests{req};
+  auto params = std::make_shared<GeneratorParams>(*model->config_);
+  KeyValueCacheState state{*params, *model};
+
+  vmm_dev.fail_on_map_call = vmm_dev.map_calls + 2;
+  vmm_dev.fail_unmap = true;
+  const std::array growth_step{
+      PagedCacheReservationRequest{req.get(), /*target_slots=*/40, /*newly_admitted=*/true, /*reserved_slots=*/40},
+  };
+  auto reservation = cache->Reserve(growth_step);
+  try {
+    cache->UpdateState(state, step_requests, reservation, reservation.RequiredBlockTableColumns());
+    ADD_FAILURE() << "Rollback that cannot unmap must fail the step.";
+  } catch (const StepCapacityDeferredError&) {
+    ADD_FAILURE() << "An unconfirmed rollback must not be reported as a recoverable capacity deferral.";
+  } catch (const std::runtime_error&) {
+  }
+  EXPECT_FALSE(cache->VmmHealthy());
+  EXPECT_EQ(vmm_dev.failed_unmap_calls, 1u);
+  reservation.Release();
+
+  // Further growth is refused even after the device recovers.
+  vmm_dev.fail_unmap = false;
+  vmm_dev.fail_on_map_call = 0;
+  const size_t map_calls_before = vmm_dev.map_calls;
+  auto retry = cache->Reserve(growth_step);
+  EXPECT_THROW(cache->UpdateState(state, step_requests, retry, retry.RequiredBlockTableColumns()),
+               std::runtime_error);
+  EXPECT_EQ(vmm_dev.map_calls, map_calls_before);
+  retry.Release();
+}
+
+TEST(VmmPagedTensorTest, TrimReleasesOnlyTheUnusedTailAboveARetainedPrefix) {
+  ScopedEnvVar clear_env("ORT_GENAI_PAGED_VMM_KV", nullptr);
+  ScopedEnvVar init_blocks("ORT_GENAI_PAGED_VMM_INIT_BLOCKS", "4");
+
+  FakeVmmDevice vmm_dev;
+  vmm_dev.vmm_granularity = 16;
+  auto model = LoadDummyDecoderModel();
+  model->p_device_kvcache_ = &vmm_dev;
+  model->config_->model.decoder.session_options.config_entries.emplace_back(
+      "session.moe.offload.mode", "required");
+  model->config_->model.decoder.session_options.config_entries.emplace_back(
+      "session.moe.offload.elastic_reclaim_bytes", "67108864");
+
+  Config::Engine::DynamicBatching batching;
+  batching.block_size = 4;
+  batching.num_blocks = 128;
+  batching.max_batch_size = 1;
+  batching.prefix_caching = true;
+  model->config_->engine.dynamic_batching = batching;
+
+  auto engine_bundle = MakeDoublesEngine(model, /*capacity=*/1, EosToken(*model));
+  auto cache = std::make_unique<PagedKeyValueCache>(model);
+
+  // Retain a one-block prefix at the lowest block id and mark its contents.
+  const std::array<int32_t, 4> prefix{2, 3, 4, 5};
+  auto source = CreateRequestWithPrompt(engine_bundle.engine, prefix);
+  cache->Add(source);
+  cache->AppendTokens(source);
+  ASSERT_EQ(cache->RequestBlocks(source.get()).front()->Id(), 0u);
+  auto* key_cache = cache->Cache().front().first->GetTensorMutableData<uint8_t>();
+  key_cache[0] = 0x5A;
+  cache->SealCommittedBlocks(source.get(), prefix);
+  cache->Remove(source);
+
+  // A long unsealed request grows the mapping far past the retained prefix, then leaves: 127 tokens
+  // touch blocks 1..32, which rounds the mapping up to 64 blocks.
+  std::vector<int32_t> long_prompt(127);
+  for (size_t i = 0; i < long_prompt.size(); ++i) {
+    long_prompt[i] = static_cast<int32_t>(6 + i % 4);
+  }
+  auto large = CreateRequestWithPrompt(engine_bundle.engine, long_prompt);
+  cache->Add(large);
+  cache->AppendTokens(large);
+  ASSERT_EQ(cache->MappedVmmBlocks(), 64u);
+  const size_t grown_pages = vmm_dev.live_mapped_pages;
+  cache->Remove(large);
+
+  // The retained block keeps the pool's live high water at 1, which no longer pins every page
+  // ever mapped: only the tail above the step-rounded live mark is released.
+  EXPECT_EQ(cache->MappedVmmBlocks(), 32u);
+  EXPECT_LT(vmm_dev.live_mapped_pages, grown_pages);
+  EXPECT_TRUE(vmm_dev.live_page_vas.count(key_cache) != 0);
+  EXPECT_EQ(key_cache[0], 0x5A);
+
+  const std::array<int32_t, 5> warm_prompt{2, 3, 4, 5, 6};
+  const auto match = cache->MatchPrefix(warm_prompt, warm_prompt.size() - 1);
+  ASSERT_EQ(match.token_count, prefix.size());
+  ASSERT_EQ(match.blocks.size(), 1u);
+  EXPECT_EQ(match.blocks.front()->Id(), 0u);
 }
 
 TEST(VmmPagedTensorTest, PerSessionColdAndWarmFloorsIsolateConcurrentSessionsAndTargetOnly) {

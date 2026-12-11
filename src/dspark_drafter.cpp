@@ -105,13 +105,29 @@ void DsparkVmmCachePool::BindSession(DeviceInterface* kv_device, const void* ses
   }
 }
 
+void DsparkVmmCachePool::CheckPagesHealthy(const char* operation) {
+  for (const auto& vc : vmm_caches_) {
+    if (!vc.Healthy()) {
+      unhealthy_ = true;
+      throw std::runtime_error(std::string{"DSpark drafter VMM cache could not unmap pages while "} + operation + ".");
+    }
+  }
+}
+
 void DsparkVmmCachePool::EnsureBlocksMapped(size_t end_block, size_t cap_blocks,
                                             size_t pinned_tail_begin_block) {
   if (!vmm_enabled_ || vmm_caches_.empty() || end_block <= mapped_vmm_blocks_) return;
+  if (unhealthy_) {
+    throw std::runtime_error("DSpark drafter VMM cache is unhealthy after a failed page unmap.");
+  }
   constexpr size_t kStep = ElasticKvMoeCoordinator::kGrowStepBlocks;
   const size_t target_blocks = std::min(
       cap_blocks, std::max(initial_vmm_blocks_, ((end_block + kStep - 1) / kStep) * kStep));
   if (target_blocks <= mapped_vmm_blocks_) return;
+  std::unique_lock<std::recursive_mutex> lease;
+  if (elastic_coordinator_) {
+    lease = elastic_coordinator_->AcquireReclaimLease();
+  }
   size_t delta_bytes = 0;
   for (const auto& vc : vmm_caches_) {
     delta_bytes += vc.BytesNeededToMapBlocks(target_blocks);
@@ -138,6 +154,7 @@ void DsparkVmmCachePool::EnsureBlocksMapped(size_t end_block, size_t cap_blocks,
       if (elastic_coordinator_) {
         elastic_coordinator_->UpdatePoolExpanded(this, prev_mapped > initial_vmm_blocks_);
       }
+      CheckPagesHealthy("rolling back a failed growth");
     } else if (elastic_coordinator_) {
       elastic_coordinator_->UpdatePoolExpanded(this, target_blocks > initial_vmm_blocks_);
     }
@@ -153,7 +170,14 @@ void DsparkVmmCachePool::PinTailSpan(size_t target_pool_blocks, size_t num_block
                                      const void* target_key,
                                      std::function<void()> on_target_empty) {
   if (!vmm_enabled_) return;
+  if (unhealthy_) {
+    throw std::runtime_error("DSpark drafter VMM cache is unhealthy after a failed page unmap.");
+  }
   target_pool_empty_pending_ = false;
+  std::unique_lock<std::recursive_mutex> lease;
+  if (elastic_coordinator_) {
+    lease = elastic_coordinator_->AcquireReclaimLease();
+  }
   size_t tail_bytes = 0;
   for (const auto& vc : vmm_caches_) {
     tail_bytes += vc.BytesNeededToMapSpan(target_pool_blocks, num_blocks);
@@ -176,6 +200,7 @@ void DsparkVmmCachePool::PinTailSpan(size_t target_pool_blocks, size_t num_block
       for (auto& vc : vmm_caches_) {
         vc.ShrinkAboveBlocks(mapped_vmm_blocks_);
       }
+      CheckPagesHealthy("rolling back a failed tail pin");
     }
     throw;
   }
@@ -185,7 +210,7 @@ void DsparkVmmCachePool::PinTailSpan(size_t target_pool_blocks, size_t num_block
 }
 
 void DsparkVmmCachePool::ShrinkOnLastRequestClosed(bool keep_target_prefix) noexcept {
-  if (!vmm_enabled_ || keep_target_prefix || mapped_vmm_blocks_ <= initial_vmm_blocks_) {
+  if (!vmm_enabled_ || unhealthy_ || keep_target_prefix || mapped_vmm_blocks_ <= initial_vmm_blocks_) {
     return;
   }
   bool synced = false;
@@ -197,7 +222,9 @@ void DsparkVmmCachePool::ShrinkOnLastRequestClosed(bool keep_target_prefix) noex
   if (!synced) return;
   for (auto& vc : vmm_caches_) {
     vc.ShrinkAboveBlocks(initial_vmm_blocks_);
+    unhealthy_ = unhealthy_ || !vc.Healthy();
   }
+  if (unhealthy_) return;
   mapped_vmm_blocks_ = initial_vmm_blocks_;
   if (elastic_coordinator_) {
     elastic_coordinator_->UpdatePoolExpanded(this, false);
@@ -209,7 +236,7 @@ bool DsparkVmmCachePool::ShrinkTargetMappedPrefixIfIdle(bool has_active_requests
   if (!target_pool_empty_pending_ || has_active_requests) {
     return false;
   }
-  if (!vmm_enabled_ || target_pool_blocks == 0 || mapped_vmm_blocks_ <= initial_vmm_blocks_) {
+  if (!vmm_enabled_ || unhealthy_ || target_pool_blocks == 0 || mapped_vmm_blocks_ <= initial_vmm_blocks_) {
     target_pool_empty_pending_ = false;
     return false;
   }
@@ -222,12 +249,18 @@ bool DsparkVmmCachePool::ShrinkTargetMappedPrefixIfIdle(bool has_active_requests
   if (!synced) return false;
   for (auto& vc : vmm_caches_) {
     vc.ShrinkAboveBlocks(initial_vmm_blocks_, target_pool_blocks);
+    unhealthy_ = unhealthy_ || !vc.Healthy();
+  }
+  target_pool_empty_pending_ = false;
+  if (unhealthy_) {
+    // Retained prefix rows above the initial mapping may now be partially unmapped; the caller
+    // rotates its target generation so nothing adopts them.
+    return true;
   }
   mapped_vmm_blocks_ = initial_vmm_blocks_;
   if (elastic_coordinator_) {
     elastic_coordinator_->UpdatePoolExpanded(this, false);
   }
-  target_pool_empty_pending_ = false;
   return true;
 }
 

@@ -316,7 +316,8 @@ struct DeviceInterface {
   virtual void* VmmReserve(size_t /* bytes */, size_t /* alignment */) { return nullptr; }
   virtual void VmmFree(void* /* va */, size_t /* bytes */) noexcept {}
   virtual bool VmmMapPage(void* /* page_va */, size_t /* page_bytes */, uint64_t& /* out_handle */) { return false; }
-  virtual void VmmUnmapPage(void* /* page_va */, size_t /* page_bytes */, uint64_t /* handle */) noexcept {}
+  // Returns true only when the page was both unmapped and its physical handle released.
+  virtual bool VmmUnmapPage(void* /* page_va */, size_t /* page_bytes */, uint64_t /* handle */) noexcept { return false; }
   virtual bool HasElasticMoeReclaimApi() const noexcept { return false; }
   virtual uint64_t SetElasticMoeReclaimBytes(uint64_t /* reclaim_bytes */) noexcept { return 0; }
   virtual std::optional<bool> GetIsIntegrated(std::string& error) {

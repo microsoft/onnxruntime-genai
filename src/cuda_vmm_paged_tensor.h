@@ -83,6 +83,7 @@ class VmmPagedTensor {
         mapped_bytes_{other.mapped_bytes_},
         num_blocks_{other.num_blocks_},
         bytes_per_block_{other.bytes_per_block_},
+        healthy_{other.healthy_},
         page_handles_{std::move(other.page_handles_)} {
     other.ptr_ = nullptr;
     other.va_bytes_ = 0;
@@ -100,6 +101,7 @@ class VmmPagedTensor {
       mapped_bytes_ = other.mapped_bytes_;
       num_blocks_ = other.num_blocks_;
       bytes_per_block_ = other.bytes_per_block_;
+      healthy_ = other.healthy_;
       page_handles_ = std::move(other.page_handles_);
       other.ptr_ = nullptr;
       other.va_bytes_ = 0;
@@ -112,6 +114,9 @@ class VmmPagedTensor {
   void* Ptr() const noexcept { return ptr_; }
   size_t RawBytes() const noexcept { return raw_bytes_; }
   size_t MappedBytes() const noexcept { return mapped_bytes_; }
+  // False once the driver refused to unmap a page. The page keeps its handle and accounting, and
+  // the tensor refuses to map more pages because host bookkeeping can no longer prove what is live.
+  bool Healthy() const noexcept { return healthy_; }
 
   size_t BytesNeededToMapBlocks(size_t end_block) const noexcept {
     if (!ptr_ || granularity_ == 0 || end_block == 0) return 0;
@@ -143,6 +148,9 @@ class VmmPagedTensor {
 
   void EnsureBlockSpanMapped(size_t begin_block, size_t end_block) {
     if (!ptr_ || !device_ || granularity_ == 0 || begin_block >= end_block || begin_block >= num_blocks_) return;
+    if (!healthy_) {
+      throw std::runtime_error("VmmPagedTensor: a previous page unmap failed; refusing to map more pages.");
+    }
     const size_t first_page = (begin_block * bytes_per_block_) / granularity_;
     const size_t end_byte = std::min(end_block, num_blocks_) * bytes_per_block_;
     const size_t end_page = std::min(page_handles_.size(), (end_byte + granularity_ - 1) / granularity_);
@@ -157,6 +165,8 @@ class VmmPagedTensor {
     }
   }
 
+  // Unmaps pages that lie entirely at or above `keep_blocks` (and below the pinned tail). A page the
+  // driver refuses to unmap keeps its handle and stays counted, and the tensor becomes unhealthy.
   size_t ShrinkAboveBlocks(size_t keep_blocks, size_t pinned_tail_begin_block = static_cast<size_t>(-1)) noexcept {
     if (!ptr_ || !device_ || granularity_ == 0) return 0;
     const size_t keep_byte = std::min(keep_blocks, num_blocks_) * bytes_per_block_;
@@ -169,7 +179,10 @@ class VmmPagedTensor {
     for (size_t p = keep_pages; p < page_handles_.size(); ++p) {
       if (p >= tail_first_page) break;
       if (page_handles_[p] != 0) {
-        device_->VmmUnmapPage(ptr_ + p * granularity_, granularity_, page_handles_[p]);
+        if (!device_->VmmUnmapPage(ptr_ + p * granularity_, granularity_, page_handles_[p])) {
+          healthy_ = false;
+          continue;
+        }
         page_handles_[p] = 0;
         if (mapped_bytes_ >= granularity_) mapped_bytes_ -= granularity_;
         freed += granularity_;
@@ -200,11 +213,21 @@ class VmmPagedTensor {
       // Leave mapped pages intact if stream synchronization failed so in-flight async writes cannot fault.
       return;
     }
+    bool all_unmapped = true;
     for (size_t p = 0; p < page_handles_.size(); ++p) {
       if (page_handles_[p] != 0) {
-        device_->VmmUnmapPage(ptr_ + p * granularity_, granularity_, page_handles_[p]);
+        if (!device_->VmmUnmapPage(ptr_ + p * granularity_, granularity_, page_handles_[p])) {
+          healthy_ = false;
+          all_unmapped = false;
+          continue;
+        }
         page_handles_[p] = 0;
+        if (mapped_bytes_ >= granularity_) mapped_bytes_ -= granularity_;
       }
+    }
+    if (!all_unmapped) {
+      // Freeing a reservation that still backs a mapped page is undefined; leak the span instead.
+      return;
     }
     page_handles_.clear();
     device_->VmmFree(ptr_, va_bytes_);
@@ -222,6 +245,7 @@ class VmmPagedTensor {
   size_t mapped_bytes_{};
   size_t num_blocks_{};
   size_t bytes_per_block_{};
+  bool healthy_{true};
   std::vector<uint64_t> page_handles_;
 };
 
@@ -491,6 +515,14 @@ class ElasticKvMoeCoordinator {
     return reclaim_target_bytes_;
   }
 
+  // Device-wide lease held across the free-memory check, elastic reclaim, physical page mapping,
+  // and any rollback of that mapping, so another pool on the same device cannot consume the VRAM a
+  // reclaim just freed or observe a half-mapped growth. Recursive so a nested grow on the same
+  // thread cannot deadlock. Always acquired before the coordinator's internal state mutex.
+  [[nodiscard]] std::unique_lock<std::recursive_mutex> AcquireReclaimLease() {
+    return std::unique_lock<std::recursive_mutex>{lease_mu_};
+  }
+
  private:
   struct PoolState {
     bool expanded{false};
@@ -544,6 +576,7 @@ class ElasticKvMoeCoordinator {
   }
 
   DeviceInterface* device_{};
+  std::recursive_mutex lease_mu_;
   std::mutex mu_;
   uint64_t reclaim_target_bytes_{0};
   std::unordered_map<const void*, PoolState> pools_;

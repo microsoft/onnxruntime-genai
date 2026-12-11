@@ -1310,13 +1310,13 @@ struct CudaInterfaceImplBase : DeviceInterface {
     return true;
   }
 
-  void VmmUnmapPage(void* page_va, size_t page_bytes, uint64_t handle) noexcept override {
-    if (!page_va || page_bytes == 0 || handle == 0) return;
+  bool VmmUnmapPage(void* page_va, size_t page_bytes, uint64_t handle) noexcept override {
+    if (!page_va || page_bytes == 0 || handle == 0) return false;
     const auto& vmm = DriverVmmTable::Get();
-    if (!vmm.ok) return;
+    if (!vmm.ok) return false;
     const CUdeviceptr va = static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(page_va));
-    static_cast<void>(vmm.mem_unmap(va, page_bytes));
-    static_cast<void>(vmm.mem_release(static_cast<CUmemGenericAllocationHandle>(handle)));
+    if (vmm.mem_unmap(va, page_bytes) != CUDA_SUCCESS) return false;
+    return vmm.mem_release(static_cast<CUmemGenericAllocationHandle>(handle)) == CUDA_SUCCESS;
   }
 
   using FnSetReclaim = uint64_t (*)(int, uint64_t);

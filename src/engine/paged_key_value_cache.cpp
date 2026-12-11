@@ -803,12 +803,32 @@ PagedKeyValueCache::~PagedKeyValueCache() {
 }
 
 void PagedKeyValueCache::EnsureVmmBlocksMapped(size_t end_block) {
-  if (!vmm_enabled_ || vmm_tensors_.empty() || end_block <= mapped_vmm_blocks_) return;
+  if (!vmm_enabled_ || vmm_tensors_.empty()) return;
+  end_block = std::min(end_block, block_pool_->Capacity());
+  if (end_block <= mapped_vmm_blocks_) return;
+  if (vmm_unhealthy_) {
+    throw std::runtime_error(
+        "The VMM paged KV cache could not restore its page accounting after an earlier failure and cannot grow.");
+  }
   constexpr size_t kStep = ElasticKvMoeCoordinator::kGrowStepBlocks;
-  const size_t target_blocks = std::min(
+  const size_t rounded_blocks = std::min(
       block_pool_->Capacity(),
       std::max(initial_vmm_blocks_, ((end_block + kStep - 1) / kStep) * kStep));
-  if (target_blocks <= mapped_vmm_blocks_) return;
+  // Hold the device-wide lease across reclaim, mapping, and rollback so no other pool on this device
+  // can consume the VRAM this growth reclaimed or observe a partially mapped tail.
+  std::unique_lock<std::recursive_mutex> lease;
+  if (elastic_coordinator_) {
+    lease = elastic_coordinator_->AcquireReclaimLease();
+  }
+  if (TryMapVmmBlocks(rounded_blocks)) return;
+  // Rounding only amortizes future growth; retry with exactly the pages this step touches.
+  if (end_block < rounded_blocks && TryMapVmmBlocks(end_block)) return;
+  throw StepCapacityDeferredError(
+      "Not enough device memory to map the paged KV cache pages this step needs; the step was deferred.");
+}
+
+bool PagedKeyValueCache::TryMapVmmBlocks(size_t target_blocks) {
+  if (target_blocks <= mapped_vmm_blocks_) return true;
   size_t delta_bytes = 0;
   for (const auto& vt : vmm_tensors_) {
     delta_bytes += vt.BytesNeededToMapBlocks(target_blocks);
@@ -821,40 +841,65 @@ void PagedKeyValueCache::EnsureVmmBlocksMapped(size_t end_block) {
     for (auto& vt : vmm_tensors_) {
       vt.EnsureBlocksMapped(target_blocks);
     }
+  } catch (const std::bad_alloc&) {
+    RollbackVmmMapping(prev_mapped);
+    return false;
   } catch (...) {
-    bool synced = false;
-    try {
-      model_->p_device_kvcache_->Synchronize();
-      synced = true;
-    } catch (...) {
-    }
-    if (synced) {
-      for (auto& vt : vmm_tensors_) {
-        vt.ShrinkAboveBlocks(prev_mapped);
-      }
-      if (elastic_coordinator_) {
-        elastic_coordinator_->UpdatePoolExpanded(this, prev_mapped > initial_vmm_blocks_);
-      }
-    } else if (elastic_coordinator_) {
-      bool any_above_initial = prev_mapped > initial_vmm_blocks_;
-      for (const auto& vt : vmm_tensors_) {
-        if (vt.BytesNeededToMapBlocks(initial_vmm_blocks_) == 0 && vt.MappedBytes() > 0) {
-          any_above_initial = any_above_initial || (target_blocks > initial_vmm_blocks_);
-        }
-      }
-      elastic_coordinator_->UpdatePoolExpanded(this, any_above_initial);
-    }
+    RollbackVmmMapping(prev_mapped);
     throw;
   }
   mapped_vmm_blocks_ = target_blocks;
+  if (mapped_vmm_blocks_ > initial_vmm_blocks_) {
+    vmm_grown_since_empty_ = true;
+  }
   if (elastic_coordinator_) {
     elastic_coordinator_->UpdatePoolExpanded(this, mapped_vmm_blocks_ > initial_vmm_blocks_);
   }
+  return true;
 }
 
-void PagedKeyValueCache::OnHighWaterBlocksChanged(size_t high_water_blocks) {
-  if (!vmm_enabled_ || vmm_tensors_.empty()) return;
-  if (high_water_blocks == 0 && mapped_vmm_blocks_ > initial_vmm_blocks_) {
+void PagedKeyValueCache::RollbackVmmMapping(size_t keep_blocks) {
+  bool synced = false;
+  try {
+    model_->p_device_kvcache_->Synchronize();
+    synced = true;
+  } catch (...) {
+  }
+  if (synced) {
+    for (auto& vt : vmm_tensors_) {
+      vt.ShrinkAboveBlocks(keep_blocks);
+    }
+  }
+  const bool consistent =
+      synced && std::all_of(vmm_tensors_.begin(), vmm_tensors_.end(),
+                            [](const VmmPagedTensor& vt) { return vt.Healthy(); });
+  if (!consistent) {
+    // Pages above `keep_blocks` may still be mapped (and must not be freed while in-flight zeroing
+    // can touch them), so keep reporting the pool as expanded and refuse to grow it again.
+    vmm_unhealthy_ = true;
+    if (elastic_coordinator_) {
+      elastic_coordinator_->UpdatePoolExpanded(this, true);
+    }
+    throw std::runtime_error(
+        synced ? "The driver refused to unmap paged KV cache pages while rolling back a failed growth."
+               : "Device synchronization failed while rolling back a failed paged KV cache growth.");
+  }
+  if (elastic_coordinator_) {
+    elastic_coordinator_->UpdatePoolExpanded(this, keep_blocks > initial_vmm_blocks_);
+  }
+}
+
+void PagedKeyValueCache::OnHighWaterBlocksChanged(size_t high_water_blocks) noexcept {
+  if (!vmm_enabled_ || vmm_tensors_.empty() || vmm_unhealthy_) return;
+  // `high_water_blocks` is one past the highest block the pool still holds, including retained
+  // prefix blocks, while mapped_vmm_blocks_ is how far pages were ever grown. Release only the tail
+  // between them, rounded to the growth step so steady allocation does not remap page by page.
+  constexpr size_t kStep = ElasticKvMoeCoordinator::kGrowStepBlocks;
+  const size_t keep_blocks =
+      high_water_blocks == 0
+          ? initial_vmm_blocks_
+          : std::max(initial_vmm_blocks_, ((high_water_blocks + kStep - 1) / kStep) * kStep);
+  if (keep_blocks < mapped_vmm_blocks_) {
     bool synced = false;
     try {
       model_->p_device_kvcache_->Synchronize();
@@ -863,11 +908,22 @@ void PagedKeyValueCache::OnHighWaterBlocksChanged(size_t high_water_blocks) {
     }
     if (!synced) return;
     for (auto& vt : vmm_tensors_) {
-      vt.ShrinkAboveBlocks(initial_vmm_blocks_);
+      vt.ShrinkAboveBlocks(keep_blocks);
     }
-    mapped_vmm_blocks_ = initial_vmm_blocks_;
+    if (!std::all_of(vmm_tensors_.begin(), vmm_tensors_.end(),
+                     [](const VmmPagedTensor& vt) { return vt.Healthy(); })) {
+      // Pages the driver kept stay counted by their tensors; the next growth surfaces the failure.
+      vmm_unhealthy_ = true;
+      return;
+    }
+    mapped_vmm_blocks_ = keep_blocks;
     if (elastic_coordinator_) {
-      elastic_coordinator_->UpdatePoolExpanded(this, false);
+      elastic_coordinator_->UpdatePoolExpanded(this, mapped_vmm_blocks_ > initial_vmm_blocks_);
+    }
+  }
+  if (high_water_blocks == 0 && vmm_grown_since_empty_) {
+    vmm_grown_since_empty_ = false;
+    if (elastic_coordinator_) {
       elastic_coordinator_->NotifyTargetPoolEmpty(model_.get());
     }
   }
@@ -971,6 +1027,24 @@ void PagedKeyValueCache::AppendTokens(std::shared_ptr<Request> request) {
   block_table_it->blocks_.reserve(
       block_table_it->blocks_.size() + new_block_count);
   auto allocated_blocks = block_pool_->AllocateBlocks(new_slots);
+  if (vmm_enabled_) {
+    // Back every block this step writes with physical pages before publishing any occupancy, so a
+    // mapping failure leaves the request's block table exactly as it was.
+    const size_t existing_count = block_table_it->blocks_.size();
+    const size_t touched_count =
+        std::min(existing_count + allocated_blocks.size(), block_pool_->BlocksNeeded(required_slots));
+    size_t max_end = 0;
+    for (size_t i = 0; i < touched_count; ++i) {
+      const auto& block = i < existing_count ? block_table_it->blocks_[i] : allocated_blocks[i - existing_count];
+      max_end = std::max(max_end, block->Id() + 1);
+    }
+    try {
+      EnsureVmmBlocksMapped(max_end);
+    } catch (...) {
+      block_pool_->RollbackReservedBlocks(allocated_blocks);
+      throw;
+    }
+  }
 
   size_t num_slots = growth - new_slots;
   size_t block_index = used_slots / block_pool_->BlockSize();
@@ -983,15 +1057,6 @@ void PagedKeyValueCache::AppendTokens(std::shared_ptr<Request> request) {
   std::move(allocated_blocks.begin(), allocated_blocks.end(),
             std::back_inserter(block_table_it->blocks_));
   block_table_it->committed_slots_ = required_slots;
-  if (vmm_enabled_) {
-    const size_t touched_count =
-        std::min(block_table_it->blocks_.size(), block_pool_->BlocksNeeded(block_table_it->committed_slots_));
-    size_t max_end = 0;
-    for (size_t i = 0; i < touched_count; ++i) {
-      max_end = std::max(max_end, block_table_it->blocks_[i]->Id() + 1);
-    }
-    EnsureVmmBlocksMapped(max_end);
-  }
   ++block_table_it->mutation_generation_;
   block_pool_->RecordOccupancyMutation();
 }
@@ -1860,6 +1925,17 @@ std::pair<OrtValue*, const char*> PagedKeyValueCache::BlockTables(
     throw std::runtime_error("Proposed block table is narrower than the cache reservation.");
   }
 
+  std::vector<const void*> request_ids;
+  request_ids.reserve(requests.size());
+  for (const auto& request : requests) {
+    request_ids.push_back(request.get());
+  }
+  // Map before touching any block-table buffer so a deferred mapping leaves this step's tables as
+  // they were.
+  if (vmm_enabled_) {
+    EnsureVmmBlocksMapped(reservation.MaxStepTouchedBlockEnd(request_ids));
+  }
+
   std::vector<int64_t> shape{
       static_cast<int64_t>(requests.size()),
       static_cast<int64_t>(columns),
@@ -1881,14 +1957,6 @@ std::pair<OrtValue*, const char*> PagedKeyValueCache::BlockTables(
     block_table_data = block_tables_value_->GetTensorMutableData<int32_t>();
   }
 
-  std::vector<const void*> request_ids;
-  request_ids.reserve(requests.size());
-  for (const auto& request : requests) {
-    request_ids.push_back(request.get());
-  }
-  if (vmm_enabled_) {
-    EnsureVmmBlocksMapped(reservation.MaxStepTouchedBlockEnd(request_ids));
-  }
   reservation.FillBlockTable(
       request_ids,
       columns,

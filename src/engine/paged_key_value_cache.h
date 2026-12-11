@@ -249,6 +249,10 @@ struct PagedKeyValueCache {
   PagedCacheSnapshot Snapshot() const;
   PagedCacheSnapshot Snapshot(const PagedCacheReservation& reservation) const;
 
+  // Demand-paged VMM state: blocks [0, MappedVmmBlocks()) are physically backed.
+  size_t MappedVmmBlocks() const noexcept { return mapped_vmm_blocks_; }
+  bool VmmHealthy() const noexcept { return !vmm_unhealthy_; }
+
  private:
   struct LayerCache {
     // Reserved payload storage outlives its non-owning tensor views.
@@ -312,12 +316,21 @@ struct PagedKeyValueCache {
                        int32_t* data, size_t columns);
   void RebuildBlockTableIndex() noexcept;
   void EnsureVmmBlocksMapped(size_t end_block);
-  void OnHighWaterBlocksChanged(size_t high_water_blocks);
+  bool TryMapVmmBlocks(size_t target_blocks);
+  void RollbackVmmMapping(size_t keep_blocks);
+  void OnHighWaterBlocksChanged(size_t high_water_blocks) noexcept;
   std::vector<std::unique_ptr<Tensor>> WindowCacheViews() const;
   std::shared_ptr<Model> model_;
   bool vmm_enabled_{false};
+  // Set once a VMM rollback or trim could not restore consistent page accounting; the cache then
+  // refuses further growth and surfaces a fatal error instead of reusing unaccounted pages.
+  bool vmm_unhealthy_{false};
   size_t initial_vmm_blocks_{0};
+  // Blocks [0, mapped_vmm_blocks_) are physically mapped. This is the mapped high-water mark; the
+  // block pool separately tracks the highest live block, and trims release only the tail between.
   size_t mapped_vmm_blocks_{0};
+  // Set when pages grow past the initial mapping; the next empty pool notifies paired drafters.
+  bool vmm_grown_since_empty_{false};
   std::shared_ptr<ElasticKvMoeCoordinator> elastic_coordinator_;
   std::vector<VmmPagedTensor> vmm_tensors_;
   std::vector<LayerCache> cache_;  // Pair of key and value caches for all layers

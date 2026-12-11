@@ -97,8 +97,10 @@ struct MockDsparkCudaDevice final : DeviceInterface {
     out_handle = next_handle++;
     return true;
   }
-  void VmmUnmapPage(void* /*va*/, size_t /*bytes*/, uint64_t h) noexcept override {
-    if (h != 0 && live_pages > 0) --live_pages;
+  bool VmmUnmapPage(void* /*va*/, size_t /*bytes*/, uint64_t h) noexcept override {
+    if (h == 0) return false;
+    if (live_pages > 0) --live_pages;
+    return true;
   }
   bool HasElasticMoeReclaimApi() const noexcept override { return true; }
   uint64_t SetElasticMoeReclaimBytes(uint64_t bytes) noexcept override {
