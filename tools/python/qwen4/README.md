@@ -114,7 +114,8 @@ is written.
 
 The gate requires an explicit `--prefill steps|fast` with `--reference`, and matching prompt hashes whenever the reference
 provides them, in addition to checking prompt lengths. Prompt-length comparisons require equal, non-empty length sets.
-MMLU and LiveCodeBench resume protocols record the parsed `$QWEN4_OVERLAY_JSON` and any launcher host-expert byte budget;
+MMLU and LiveCodeBench resume protocols record the effective (new or legacy spelling, see "Migrating from the `qwen38`
+names") parsed `$QWEN4_OVERLAY_JSON` and any launcher host-expert byte budget;
 MMLU also records `--force-reject`, while LiveCodeBench records the inherited `$ORT_QWEN4_FORCE_REJECT` hook. Changing these
 settings requires a fresh output. Older protocol files without these fields also require a fresh output.
 LiveCodeBench rejects prompts that leave no generation budget and requires disjoint, complete grading shards with matching
@@ -194,6 +195,23 @@ an instantly answering device.
   S=2 step speed otherwise).
 * Sessions up to `kv_capacity - 4` tokens (33,024 with the default capacity).
 * CUDA only (Linux and Windows); other platforms compile the sources but creating the model fails with a clear message.
+
+## Migrating from the `qwen38` names
+
+The `qwen38` / `qwen38_flash_next` names were renamed to `qwen4`. The old entry points keep working as thin shims; new code
+should use the new names:
+
+| old | new | compatibility |
+| --- | --- | --- |
+| `-DENABLE_QWEN38_PLANE=ON`, target `qwen38_plane`, `libqwen38_plane.so` / `qwen38_plane.dll` | `-DENABLE_QWEN4_PLANE=ON`, target `qwen4_plane`, `libqwen4_plane.so` / `qwen4_plane.dll` | the old flag builds `qwen4_plane` and its `qwen38_plane` target emits the same library under the old file name beside it (deprecation warning at configure time); the loader also accepts external libraries that only export `qwen38_plane_*` symbols |
+| `model.type = "qwen38_flash_graph"`, `model.qwen38_graph`, `runtime_profiles[*].overlay.model.qwen38_graph` | `"qwen4_graph"`, `model.qwen4_graph` | accepted by the runtime; one `model` object may not use both section spellings (distinct documents, such as a package and an overlay, may). The builders rewrite a legacy section to `qwen4_graph` and reject a config with both |
+| `$ORT_QWEN38_*`, `$QWEN38_OVERLAY_JSON`, `$QWEN38_HOST_EXPERT_BYTES`, `$QWEN38_TEXT_POOL`, `$QWEN38_PROSE_POOL` | `$ORT_QWEN4_*`, `$QWEN4_OVERLAY_JSON`, `$QWEN4_HOST_EXPERT_BYTES`, `$QWEN4_TEXT_POOL`, `$QWEN4_PROSE_POOL` | read when the new name is unset or empty (the new name wins); the scripts record the effective value, and `--force-reject` / its absence and `run_with_ram_budget.py` replace both spellings |
+| `tools/python/qwen38_flash_next/build_package.py`, `build_package_gguf.py` | `tools/python/qwen4/build_package.py`, `build_package_gguf.py` | the old paths forward to the new scripts with the same arguments; the other scripts moved without a shim |
+| `models.builders.qwen3_8` (and its submodules), `models.loaders.qwen3_8.Qwen38ModeloptModel` | `models.builders.qwen4`, `models.loaders.qwen4.Qwen4ModeloptModel` | the old modules re-export the new ones, including the `Qwen38*Loader` mixin names |
+
+`test_qwen4_legacy_entry_points_*` in `test/python/builder/test_qwen4_package_builders.py` and
+`Qwen4PlaneTest.TheDeprecatedQwen38PlaneArtifactIsTheQwen4PlaneUnderItsOldName` (built with `-DENABLE_QWEN38_PLANE=ON`) check
+this contract.
 
 ---
 

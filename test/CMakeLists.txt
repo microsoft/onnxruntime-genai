@@ -436,6 +436,13 @@ if(TARGET qwen4_plane)
   )
   add_dependencies(engine_unit_tests qwen4_plane)
 endif()
+if(TARGET qwen38_plane)
+  # The deprecated ENABLE_QWEN38_PLANE flag also emits the plane under its old file name (see the qwen38_plane target).
+  target_compile_definitions(engine_unit_tests PRIVATE
+    ORTGENAI_TEST_QWEN38_PLANE_LIB_PATH="$<TARGET_FILE_DIR:qwen4_plane>/${QWEN38_PLANE_LEGACY_FILE}"
+  )
+  add_dependencies(engine_unit_tests qwen38_plane)
+endif()
 # The plane is compiled into onnxruntime-genai-cuda as well, and the built-in lookup of Qwen4Plane (an empty library path) loads
 # that library from beside the module that holds the loader, which is this binary: the loader test is expected to load it
 # exactly when the target is part of the build.

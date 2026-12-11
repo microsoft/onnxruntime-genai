@@ -26,7 +26,9 @@ import mmap
 import os
 import shutil
 import struct
+import subprocess
 import sys
+import textwrap
 import time
 import types
 from pathlib import Path
@@ -1441,6 +1443,46 @@ def test_plane_lib_replacement_is_the_configured_plane_of_a_legacy_base_package(
     assert model_sec["qwen4_graph"]["plane_library"] == pkg.PACKAGED_PLANE_LIBRARY == "provider/libqwen4_plane.so"
     assert (out / "provider" / "libqwen38_plane.so").read_bytes() == b"old plane"
     assert (out / model_sec["qwen4_graph"]["plane_library"]).read_bytes() == b"new plane"
+
+
+@pytest.mark.parametrize("script", ["build_package.py", "build_package_gguf.py"])
+def test_qwen4_legacy_entry_points_forward_the_builder_scripts(tmp_path, script):
+    shim = REPO_ROOT / "tools" / "python" / "qwen38_flash_next" / script
+    result = subprocess.run(
+        [sys.executable, str(shim), "--help"], capture_output=True, text=True, cwd=tmp_path, timeout=600, check=False
+    )
+    assert result.returncode == 0, result.stderr
+    assert f"qwen38_flash_next/{script} is deprecated" in result.stderr
+    assert result.stdout.startswith("usage:")
+    assert "--out" in result.stdout
+
+
+def test_qwen4_legacy_entry_points_reexport_the_model_builder_and_loader_modules(tmp_path):
+    pytest.importorskip("transformers")
+    pytest.importorskip("onnx_ir")
+    pytest.importorskip("onnxruntime")
+    check = textwrap.dedent(
+        f"""
+        import sys
+        sys.path.insert(0, {str(REPO_ROOT / "src" / "python" / "py")!r})
+        import models.builders.qwen3_8 as old
+        import models.builders.qwen4 as new
+        from models.builders.qwen3_8 import text
+        from models.builders.qwen3_8.model import Qwen4ExpModel
+        from models.loaders.qwen3_8 import Qwen38EngramLoader, Qwen38ModeloptModel
+        from models.loaders.engram import Qwen4EngramLoader
+        from models.loaders.qwen4 import Qwen4ModeloptModel
+        assert old.__all__ == new.__all__
+        assert all(getattr(old, name) is getattr(new, name) for name in new.__all__)
+        assert text is new.text and Qwen4ExpModel is new.Qwen4ExpModel
+        assert sys.modules["models.builders.qwen3_8.model"] is sys.modules["models.builders.qwen4.model"]
+        assert Qwen38ModeloptModel is Qwen4ModeloptModel and Qwen38EngramLoader is Qwen4EngramLoader
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", check], capture_output=True, text=True, cwd=tmp_path, timeout=600, check=False
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_cache_cannot_write_into_reuse_source(builders, tmp_path):
