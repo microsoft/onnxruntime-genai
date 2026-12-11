@@ -3753,6 +3753,34 @@ TEST(Dflash2ConfigTest, WarnsWhenARuntimeProfileRaisesDraftWidthBeyondTheDrafter
   EXPECT_NE(warnings.find("model.dflash2.num_draft_tokens"), std::string::npos);
 }
 
+TEST(Dflash2ConfigTest, ProjectionKeepsResolvedDualKvProfileButNeverReplaysTargetFilenameOverlay) {
+  Config config = MakeDflash2Config();
+  Config::RuntimeProfile profile;
+  profile.id = "dual-kv";
+  profile.eligibility.minimum_total_device_memory_bytes = 1;
+  profile.overlay.model.decoder_filename = "target_dual_kv.onnx";
+  profile.overlay.model.dflash2_filename = "dflash2_dual_kv.onnx";
+  profile.overlay.dynamic_batching.num_blocks = 96;
+  profile.overlay.search.chunk_size = 64;
+  config.runtime_profiles.push_back(profile);
+
+  // Resolve the target package the way the target model does before projecting its drafter.
+  ApplyRuntimeProfile(config, 1);
+  ASSERT_EQ(config.model.decoder.filename, "target_dual_kv.onnx");
+  ASSERT_EQ(config.model.dflash2.filename, "dflash2_dual_kv.onnx");
+
+  auto projected = CreateDflash2Config(config);
+  EXPECT_TRUE(projected->runtime_profiles.empty());
+  EXPECT_EQ(projected->model.decoder.filename, "dflash2_dual_kv.onnx");
+  EXPECT_EQ(projected->engine.dynamic_batching->num_blocks, std::optional<size_t>{96});
+  EXPECT_EQ(projected->search.chunk_size, std::optional<size_t>{64});
+
+  // Constructing the drafter model applies whatever profiles its config carries; none may swap the
+  // drafter graph for the target's decoder filename.
+  ApplyRuntimeProfile(*projected, 1);
+  EXPECT_EQ(projected->model.decoder.filename, "dflash2_dual_kv.onnx");
+}
+
 TEST(Dflash2ConfigTest, DoesNotWarnAboutHostingLimitsAtConfigLoad) {
   Config config = MakeDflash2Config();
   // These bounds depend on which speculative path the Engine hosts, so the Engine reports them.
