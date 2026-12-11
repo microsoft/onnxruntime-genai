@@ -1726,6 +1726,9 @@ def validate_runtime_profiles(runtime_profiles: Any, generated_config: dict[str,
             q38_path = f"{path}.overlay.model.qwen38_graph"
             if not isinstance(q38, dict):
                 raise ValueError(f"{q38_path} must be an object")
+            model_type = generated_config.get("model", {}).get("type")
+            if q38 and model_type != "qwen38_flash_graph":
+                raise ValueError(f"{q38_path} applies only to model.type 'qwen38_flash_graph', not {model_type!r}")
             check_fields(q38, {"prefill"}, q38_path)
             if "prefill" in q38:
                 pf = q38["prefill"]
@@ -1733,10 +1736,13 @@ def validate_runtime_profiles(runtime_profiles: Any, generated_config: dict[str,
                 if not isinstance(pf, dict):
                     raise ValueError(f"{pf_path} must be an object")
                 check_fields(pf, {"chunk", "max_chunk"}, pf_path)
-                if "chunk" in pf and (isinstance(pf["chunk"], bool) or not isinstance(pf["chunk"], int) or pf["chunk"] < 0):
-                    raise ValueError(f"{pf_path}.chunk must be a non-negative integer")
-                if "max_chunk" in pf and (isinstance(pf["max_chunk"], bool) or not isinstance(pf["max_chunk"], int) or pf["max_chunk"] <= 0):
-                    raise ValueError(f"{pf_path}.max_chunk must be a positive integer")
+                int32_max = 2**31 - 1
+                for field_name, minimum in (("chunk", 0), ("max_chunk", 1)):
+                    if field_name not in pf:
+                        continue
+                    value = pf[field_name]
+                    if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= int32_max:
+                        raise ValueError(f"{pf_path}.{field_name} must be an integer in [{minimum}, {int32_max}]")
 
         engine = overlay.get("engine", {})
         if not isinstance(engine, dict):
