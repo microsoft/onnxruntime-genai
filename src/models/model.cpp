@@ -43,6 +43,9 @@
 #include "threadpool.h"
 #include "runtime_profiles.h"
 #include "model_package.h"
+#include "env_utils.h"
+#include "io/kv_cache.h"
+#include "paged_cache_graph.h"
 #include "gpt.h"
 #include "decoder_only.h"
 #include "qwen38_graph.h"
@@ -72,6 +75,46 @@ namespace {
 constexpr const char* kOrtSessionOptionsModelExternalInitializersFileFolderPath =
     "session.model_external_initializers_file_folder_path";
 constexpr const char* kOrtSessionOptionEpContextFilePath = "ep.context_file_path";
+constexpr const char* kDisableCpuFallback = "session.disable_cpu_ep_fallback";
+
+std::string SessionConfigValue(const OrtSessionOptions& options, const char* key) {
+  if (!options.HasConfigEntry(key)) return {};
+  size_t size = 0;
+  Ort::ThrowOnError(Ort::api->GetSessionConfigEntry(&options, key, nullptr, &size));
+  std::string value(size, '\0');
+  Ort::ThrowOnError(Ort::api->GetSessionConfigEntry(&options, key, value.data(), &size));
+  value.resize(size - 1);
+  return value;
+}
+
+std::string ReadPagedHostViewGraph(const fs::path& path, const Config::Model::Decoder& decoder,
+                                   const OrtSessionOptions& options) {
+  const auto& config = decoder.session_options;
+  const std::filesystem::path graph_path{path.c_str()};
+  if (graph_path.extension() != ".onnx" ||
+      config.providers.size() != 1 || config.providers.front() != "MLXExecutionProvider" ||
+      config.custom_ops_library || !config.custom_ops_libraries.empty() ||
+      options.HasConfigEntry("session.load_model_format") ||
+      options.HasConfigEntry("ep.context_enable") ||
+      GetEnv("ORT_LOAD_CONFIG_FROM_MODEL", kMaxEnvironmentVariableBytes).value_or("1") == "1" ||
+      SessionConfigValue(options, kDisableCpuFallback) != "1") {
+    return {};
+  }
+
+  auto bytes = ReadPagedCacheGraphFile(graph_path);
+  if (bytes.empty()) return {};
+
+  std::vector<std::pair<std::string, std::string>> keys, values;
+  const auto group = ResolvePagedKeyValueGroup(decoder);
+  for (int layer : group.layer_ids) {
+    keys.emplace_back(ComposeKeyValueName(decoder.inputs.past_key_names, layer),
+                      ComposeKeyValueName(decoder.outputs.present_key_names, layer));
+    values.emplace_back(ComposeKeyValueName(decoder.inputs.past_value_names, layer),
+                        ComposeKeyValueName(decoder.outputs.present_value_names, layer));
+  }
+  if (!HasIsolatedPagedCacheBindings(bytes, decoder.inputs.block_table, keys, values)) return {};
+  return bytes;
+}
 
 // One device copy of a file range, shared by the shared initializer descriptors and shared GGUF mappings that name
 // those bytes (see GetOrUploadSharedInitializer). Each session binds its own view of it, with its graph's shape.
@@ -1077,6 +1120,9 @@ std::vector<const char*> SessionInfo::GetOutputSymbolicShape(const std::string& 
 }
 
 Model::Model(std::unique_ptr<Config> config) : config_{std::move(config)} {
+  if (config_->engine.dynamic_batching) {
+    GetEnv("ORTGENAI_MLX_PAGED_HOST_VIEWS", requested_paged_host_views_);
+  }
   CreateSessionOptions();
   EnsureDeviceOrtInit(*p_device_, *config_);
   if (config_->engine.dynamic_batching &&
@@ -1752,7 +1798,24 @@ std::unique_ptr<OrtSession> Model::CreateSession(OrtEnv& ort_env, const std::str
     }
     session = OrtSession::Create(ort_env, model_data_it->second.data(), model_data_it->second.size(), session_options);
   } else {
-    session = OrtSession::Create(ort_env, (config_->config_path / fs::path(model_filename)).c_str(), session_options);
+    const auto path = config_->config_path / fs::path(model_filename);
+    const auto& decoder = config_->model.decoder;
+    if (requested_paged_host_views_ && !is_session_recreation && session_options == session_options_.get() &&
+        model_filename == decoder.filename && decoder.pipeline.empty() && config_->package_root.string().empty()) {
+      const auto bytes = ReadPagedHostViewGraph(path, decoder, *session_options);
+      if (!bytes.empty()) {
+        // ORT must load the exact bytes certified above, not reopen the graph path.
+        auto options = session_options->Clone();
+        if (SessionConfigValue(*options, kOrtSessionOptionsModelExternalInitializersFileFolderPath).empty()) {
+          auto folder = std::filesystem::path{fs::absolute(path).c_str()}.parent_path().u8string();
+          options->AddConfigEntry(kOrtSessionOptionsModelExternalInitializersFileFolderPath,
+                                  reinterpret_cast<const char*>(folder.c_str()));
+        }
+        session = OrtSession::Create(ort_env, bytes.data(), bytes.size(), options.get());
+        certified_paged_host_views_ = true;
+      }
+    }
+    if (!session) session = OrtSession::Create(ort_env, path.c_str(), session_options);
   }
 
   if (config_->model.decoder.state_groups &&

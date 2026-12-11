@@ -21,6 +21,17 @@ namespace Generators {
 
 inline constexpr size_t kMinGraphBlockTableColumns = 8;
 
+// Owns the transient tensor handles; the cache owns the storage they alias.
+class PagedHostPayloadViews {
+ public:
+  void Bind(std::span<std::pair<OrtValue*, OrtValue*>> cache,
+            const OrtValue& block_table, size_t capacity);
+
+ private:
+  size_t blocks_{};
+  std::vector<std::unique_ptr<OrtValue>> views_;
+};
+
 inline size_t GetGraphBlockTableColumns(size_t max_blocks, size_t max_columns) {
   if (max_columns == 0) {
     throw std::runtime_error("Graph block-table capacity must be non-zero.");
@@ -278,7 +289,7 @@ struct PagedKeyValueCache {
     std::string output_name;
   };
 
-  void BindCache(State& state);
+  void BindCache(State& state, const OrtValue& block_table);
 
   //   The key and the value cache is represented as an array of blocks. Each block contains
   //   a number of slots equal to the block size. Each slot contains num_kv_heads * head_width
@@ -312,6 +323,8 @@ struct PagedKeyValueCache {
   std::vector<std::unique_ptr<Tensor>> WindowCacheViews() const;
   std::shared_ptr<Model> model_;
   std::vector<LayerCache> cache_;  // Pair of key and value caches for all layers
+  bool use_host_payload_views_{};
+  PagedHostPayloadViews host_payload_views_;
   // Scale caches in binding order: for each layer of cache_, the key scale then the value scale,
   // skipping a side whose input template is empty. BindCache() lays them out immediately after the
   // key/value inputs, so the block table inputs start at cache_.size() * 2 + scale_cache_.size().

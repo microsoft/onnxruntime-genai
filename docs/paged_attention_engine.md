@@ -158,6 +158,17 @@ Dynamic batching limits scheduled rows with `max_batch_size` and limits the tota
 query tokens in one model run with `max_scheduled_tokens`. The token limit defaults
 to 2048. Both limits are positive and independent.
 
+For standalone MLX sessions, set `ORTGENAI_MLX_PAGED_HOST_VIEWS=1` before loading the model to opt in to
+binding a smaller view of host KV storage. It does not resize the allocation
+or change physical block IDs. The view covers the highest referenced block
+and grows in power-of-two buckets, up to the full pool. This is limited to
+file-backed primary decoder ONNX graphs up to 16 MiB that consume each KV pair exclusively
+through validated PagedAttention bindings with a dynamic block axis. External
+weight files are not subject to the graph-size limit. CPU fallback, prefix
+caching, windowed caches, symlinked graphs, and unsupported graphs retain full bindings. When
+GenAI warnings are enabled, an unsupported opt-in is logged at engine creation.
+Invalid flag values are rejected at model load when dynamic batching is configured.
+
 ### Device-memory budget and conservative headroom
 
 Set `engine.dynamic_batching.device_memory_budget_bytes` before loading a model

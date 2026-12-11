@@ -184,6 +184,8 @@ struct Model : std::enable_shared_from_this<Model>, LeakChecked<Model>, External
                                             OrtSessionOptions* session_options, bool is_session_recreation = false);
 
   bool IsPruned() const;
+  bool RequestedPagedHostViews() const { return requested_paged_host_views_; }
+  bool HasCertifiedPagedHostViews() const { return certified_paged_host_views_; }
 
   std::unique_ptr<Config> config_;
   std::unique_ptr<OrtSessionOptions> session_options_;
@@ -242,6 +244,10 @@ struct Model : std::enable_shared_from_this<Model>, LeakChecked<Model>, External
   void AddGgufInitializers(OrtSessionOptions& session_options);
 
   std::map<std::string, std::unique_ptr<OrtSessionOptions>> pipeline_session_options_;
+
+ private:
+  bool requested_paged_host_views_{};
+  bool certified_paged_host_views_{};
 };
 
 }  // namespace Generators
