@@ -20,6 +20,15 @@ class RamBudgetTest(unittest.TestCase):
         self.assertNotIn("QWEN4_HOST_EXPERT_BYTES", env)
         self.assertEqual(env["CUSTOM"], "keep")
 
+    def test_legacy_budget_spelling_is_replaced(self):
+        legacy = {"QWEN38_HOST_EXPERT_BYTES": "1"}
+        env, _ = plan_environment(64, 8, 48, legacy)
+        self.assertNotIn("QWEN38_HOST_EXPERT_BYTES", env)
+        self.assertEqual(env["QWEN4_HOST_EXPERT_BYTES"], str(56 * (1 << 30)))
+        env, _ = plan_environment(0, 8, 48, legacy)
+        self.assertNotIn("QWEN38_HOST_EXPERT_BYTES", env)
+        self.assertNotIn("QWEN4_HOST_EXPERT_BYTES", env)
+
     def test_invalid_and_incompatible_budgets(self):
         for ram, reserve, layers in (
             (8, 8, 48),

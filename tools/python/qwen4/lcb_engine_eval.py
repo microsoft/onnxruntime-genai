@@ -26,7 +26,7 @@ from pathlib import Path
 
 import numpy as np
 import onnxruntime_genai as og
-from qwen4_engine_util import FORCE_REJECT_ENV, execution_protocol, load_model, run_turn
+from qwen4_engine_util import execution_protocol, force_reject_hook, load_model, run_turn
 
 for _path in os.environ.get("QWEN4_EVAL_PATHS", "").split(os.pathsep):
     if _path:
@@ -129,7 +129,7 @@ def run_shard(args) -> None:
 
     meta = {
         **execution_protocol(),
-        "force_reject": os.environ.get(FORCE_REJECT_ENV),
+        "force_reject": force_reject_hook(),
         "max_new": args.max_new,
         "max_context": args.max_context,
         "shard": args.shard,

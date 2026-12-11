@@ -19,15 +19,20 @@ import os
 import subprocess
 import sys
 
+HOST_EXPERT_BYTES_ENV = "QWEN4_HOST_EXPERT_BYTES"
+# The legacy spelling is read when the canonical one is unset (see qwen4_engine_util.LEGACY_ENV_NAMES), so both are replaced.
+LEGACY_HOST_EXPERT_BYTES_ENV = "QWEN38_HOST_EXPERT_BYTES"
+
 
 def plan_environment(ram_gib, reserve_gib, layers, environment):
     if not all(math.isfinite(value) and value >= 0 for value in (ram_gib, reserve_gib)) or layers <= 0:
         raise ValueError("RAM sizes must be finite and nonnegative, and layers must be positive")
     env = environment.copy()
+    env.pop(LEGACY_HOST_EXPERT_BYTES_ENV, None)
     if ram_gib == 0:
         env["ORT_QMOE_HOST_CACHE_MIB"] = "0"
         env.pop("ORT_QMOE_HOST_CACHE_LAYERS", None)
-        env.pop("QWEN4_HOST_EXPERT_BYTES", None)
+        env.pop(HOST_EXPERT_BYTES_ENV, None)
         return env, 0
     cache_mib = math.floor((ram_gib - reserve_gib) * 1024)
     # This launcher targets Qwen's 2560 x 640 NVFP4 experts, including aligned global scales.
@@ -44,7 +49,7 @@ def plan_environment(ram_gib, reserve_gib, layers, environment):
             raise ValueError(f"Unset {name} before enabling the bounded host cache")
     env["ORT_QMOE_HOST_CACHE_MIB"] = str(cache_mib)
     env["ORT_QMOE_HOST_CACHE_LAYERS"] = str(layers)
-    env["QWEN4_HOST_EXPERT_BYTES"] = str(cache_mib << 20)
+    env[HOST_EXPERT_BYTES_ENV] = str(cache_mib << 20)
     return env, cache_mib
 
 

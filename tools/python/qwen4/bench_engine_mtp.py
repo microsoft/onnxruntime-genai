@@ -20,14 +20,14 @@ import os
 from pathlib import Path
 
 import onnxruntime_genai as og
-from qwen4_engine_util import Prompts, add_prompt_arguments, load_model, run_turn, token_hash
+from qwen4_engine_util import Prompts, add_prompt_arguments, host_expert_budget, load_model, run_turn, token_hash
 
 
 def host_memory_stats():
     """Collect Linux host accounting outside timed decode; cgroup peak includes charged file cache."""
     stats = {
         "expert_cache_mib": os.environ.get("ORT_QMOE_HOST_CACHE_MIB", "0"),
-        "expert_cache_bytes": os.environ.get("QWEN4_HOST_EXPERT_BYTES"),
+        "expert_cache_bytes": host_expert_budget(),
     }
     try:
         stats["process_status"] = {
