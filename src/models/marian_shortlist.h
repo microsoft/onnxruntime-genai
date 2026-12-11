@@ -23,6 +23,7 @@ inline constexpr std::string_view kMarianShortlistPrewarmPrefixConfigKey{
 struct MarianShortlistPrepackedState {
   std::unique_ptr<OrtSession> full_shortlisted_decoder_session;
   std::vector<float> bias_slice;
+  bool use_int8_activations{false};
   std::mutex session_mutex;
 };
 
@@ -102,13 +103,23 @@ OrtSession& EnsureMarianShortlistEntrySession(
     const OrtSessionOptions& decoder_session_options,
     bool emit_hidden_state_output);
 
-// Evaluates exact `com.microsoft::MatMulNBits` (`bits=4, block_size=32`, matching `accuracy_level`) for a small list
-// of source-copy `extra_token_ids` not already in `entry.bitset`, scattering results into `logits_out` `[batch, vocab]`.
+// Synthesizes a full-vocabulary decoder `OrtSession` from owned `lm_head` buffers.
+// Used to lazily construct the fallback decoder session when a shortlisted session was pre-warmed.
+std::unique_ptr<OrtSession> CreateMarianFullDecoderSessionFromLmHead(
+    const MarianExtractedLmHead& lm_head,
+    const Config& config,
+    OrtEnv& ort_env,
+    const OrtSessionOptions& decoder_session_options);
+
+// Evaluates exact `com.microsoft::MatMulNBits` (`bits=4, block_size=32`, matching ORT's effective compute mode)
+// for a small list of source-copy `extra_token_ids` not already in `entry.bitset`, scattering results into
+// `logits_out` `[batch, vocab]`.
 void EvaluateMarianExtraShortlistRowsCpu(
     const float* hidden_states,
     size_t batch_size,
     const MarianExtractedLmHead& lm_head,
     std::span<const int32_t> extra_token_ids,
-    float* logits_out);
+    float* logits_out,
+    std::optional<bool> use_int8_activations = std::nullopt);
 
 }  // namespace Generators

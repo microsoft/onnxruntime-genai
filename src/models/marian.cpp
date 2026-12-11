@@ -50,6 +50,7 @@ MarianModel::MarianModel(std::unique_ptr<Config> config, OrtEnv& ort_env)
 
   // Check for optional `vocab_shortlist.json` on CPU models. Any schema or bounds error in an existing
   // `vocab_shortlist.json` throws so malformed packaging is caught deterministically.
+  OrtSession* prewarm_session = nullptr;
   if (p_device_ && p_device_->GetType() == DeviceType::CPU) {
     vocab_shortlist_ = TryLoadMarianVocabShortlist(*config_);
     if (vocab_shortlist_.has_value()) {
@@ -71,7 +72,7 @@ MarianModel::MarianModel(std::unique_ptr<Config> config, OrtEnv& ort_env)
       if (extracted_lm_head_.has_value()) {
         if (const MarianShortlistEntry* prewarm_entry = ResolveMarianShortlistPrewarmEntry(
                 *vocab_shortlist_, config_->model.decoder.session_options.config_entries)) {
-          EnsureMarianShortlistEntrySession(
+          prewarm_session = &EnsureMarianShortlistEntrySession(
               *prewarm_entry, *extracted_lm_head_, *config_, ort_env_, *session_options_,
               /*emit_hidden_state_output=*/true);
         }
@@ -79,17 +80,25 @@ MarianModel::MarianModel(std::unique_ptr<Config> config, OrtEnv& ort_env)
     }
   }
 
-  session_decoder_ = CreateSession(ort_env, config_->model.decoder.filename, session_options_.get());
+  // When a shortlist session is pre-warmed (and external data does not depend on non-owning memory spans),
+  // defer creating the full-vocabulary decoder session until a fallback request actually needs it.
+  const bool can_defer_full_decoder =
+      prewarm_session != nullptr &&
+      !(config_->memory_assets_only_ && !config_->external_data_spans_.empty());
+  if (!can_defer_full_decoder) {
+    session_decoder_ = CreateSession(ort_env, config_->model.decoder.filename, session_options_.get());
+  }
+  OrtSession& metadata_decoder_session = session_decoder_ ? *session_decoder_ : *prewarm_session;
 
   SessionInfo encoder_info, decoder_info;
   encoder_info.Add(*session_encoder_);
-  decoder_info.Add(*session_decoder_);
+  decoder_info.Add(metadata_decoder_session);
   std::set<std::string> cache_names;
   for (const auto& name : session_encoder_->GetInputNames()) {
     if (name.compare(0, kCachedSourceProjectionPrefix.size(), kCachedSourceProjectionPrefix) == 0)
       throw std::runtime_error("Marian cache '" + name + "' must not be an encoder input");
   }
-  for (const auto& name : session_decoder_->GetOutputNames()) {
+  for (const auto& name : metadata_decoder_session.GetOutputNames()) {
     if (name.compare(0, kCachedSourceProjectionPrefix.size(), kCachedSourceProjectionPrefix) == 0)
       throw std::runtime_error("Marian cache '" + name + "' must not be a decoder output");
   }
@@ -97,7 +106,7 @@ MarianModel::MarianModel(std::unique_ptr<Config> config, OrtEnv& ort_env)
     if (name.compare(0, kCachedSourceProjectionPrefix.size(), kCachedSourceProjectionPrefix) == 0)
       cache_names.insert(name);
   }
-  for (const auto& name : session_decoder_->GetInputNames()) {
+  for (const auto& name : metadata_decoder_session.GetInputNames()) {
     if (name.compare(0, kCachedSourceProjectionPrefix.size(), kCachedSourceProjectionPrefix) == 0)
       cache_names.insert(name);
   }
@@ -129,8 +138,17 @@ MarianModel::MarianModel(std::unique_ptr<Config> config, OrtEnv& ort_env)
     }
     cached_source_projections_.push_back({name, {output_shape[0], output_shape[1], output_shape[2]}, output_type});
   }
-  session_info_.Add(*session_decoder_);
+  session_info_.Add(metadata_decoder_session);
   session_info_.Add(*session_encoder_);
+}
+
+OrtSession& MarianModel::GetFullDecoderSession() const {
+  std::lock_guard<std::mutex> lock(full_decoder_mutex_);
+  if (!session_decoder_) {
+    session_decoder_ = CreateMarianFullDecoderSessionFromLmHead(
+        *extracted_lm_head_, *config_, ort_env_, *session_options_);
+  }
+  return *session_decoder_;
 }
 
 MarianLogits::MarianLogits(State& state)
@@ -434,12 +452,6 @@ DeviceSpan<float> MarianState::Run(int current_length, DeviceSpan<int32_t>& next
             *active_shortlist_, *model_.extracted_lm_head_, *model_.config_,
             model_.ort_env_, *model_.session_options_, need_hidden_out);
 
-        pure_greedy_no_processors_ =
-            params_->search.no_repeat_ngram_size == 0 &&
-            params_->search.repetition_penalty == 1.0f &&
-            params_->search.min_length == 0 &&
-            params_->guidance_type.empty();
-
         const int64_t bsz_i64 = decoder_input_ids_.GetMarianInputsShape()[0];
         shortlist_logits_raw_ = std::make_unique<Tensor>(model_.p_device_inputs_, Ort::TypeToTensorType<float>);
         shortlist_logits_raw_->CreateTensor(
@@ -458,9 +470,6 @@ DeviceSpan<float> MarianState::Run(int current_length, DeviceSpan<int32_t>& next
         full_logits_buffer_ = std::make_unique<Tensor>(model_.p_device_inputs_, Ort::TypeToTensorType<float>);
         full_logits_buffer_->CreateTensor(std::array<int64_t, 2>{bsz_i64, model_.config_->model.vocab_size});
         full_logits_span_ = full_logits_buffer_->GetDeviceSpan<float>();
-        auto full_cpu = full_logits_span_.CpuSpan();
-        std::fill(full_cpu.begin(), full_cpu.end(), -FLT_MAX);
-        prev_winning_tids_.assign(static_cast<size_t>(bsz_i64), -1);
 
         if (model_.config_->model.decoder.run_options.has_value()) {
           State::SetRunOptions(model_.config_->model.decoder.run_options.value());
@@ -478,7 +487,7 @@ DeviceSpan<float> MarianState::Run(int current_length, DeviceSpan<int32_t>& next
     if (model_.config_->model.decoder.run_options.has_value()) {
       State::SetRunOptions(model_.config_->model.decoder.run_options.value());
     }
-    State::Run(*model_.session_decoder_);
+    State::Run(model_.GetFullDecoderSession());
     first_run_ = false;
     return logits_.Get();
   }
@@ -504,8 +513,16 @@ DeviceSpan<float> MarianState::Run(int current_length, DeviceSpan<int32_t>& next
   if (model_.config_->model.decoder.run_options.has_value()) {
     State::SetRunOptions(model_.config_->model.decoder.run_options.value());
   }
-  State::Run(*model_.session_decoder_);
+  State::Run(model_.GetFullDecoderSession());
   return logits_.Get();
+}
+
+OrtValue* MarianState::GetOutput(const char* name) {
+  if (active_shortlist_ != nullptr && full_logits_buffer_ != nullptr && name != nullptr &&
+      model_.config_->model.decoder.outputs.logits == name) {
+    return full_logits_buffer_->GetOrtTensor();
+  }
+  return State::GetOutput(name);
 }
 
 DeviceSpan<float> MarianState::ComputeShortlistedLogits() {
@@ -516,48 +533,9 @@ DeviceSpan<float> MarianState::ComputeShortlistedLogits() {
   const float* src_logits = shortlist_logits_raw_->GetData<float>();
   float* dst_logits = full_logits_buffer_->GetMutableData<float>();
 
-  if (pure_greedy_no_processors_) {
-    // Fast path when no logit processors run before GreedySearch::SelectTop(): clear the previous step's
-    // single winner, find the exact argmax in the contiguous `[batch, active_n]` buffer (plus any source-copy
-    // tokens), and write ONLY 1 float (`1.0f` > `-FLT_MAX`) per batch row!
-    for (size_t b = 0; b < batch_size; ++b) {
-      if (prev_winning_tids_[b] >= 0) {
-        dst_logits[b * vocab + static_cast<size_t>(prev_winning_tids_[b])] = -FLT_MAX;
-      }
-    }
-    if (!extra_source_token_ids_.empty() && decoder_hidden_out_ != nullptr) {
-      EvaluateMarianExtraShortlistRowsCpu(
-          decoder_hidden_out_->GetData<float>(),
-          batch_size,
-          *model_.extracted_lm_head_,
-          extra_source_token_ids_,
-          dst_logits);
-    }
-    for (size_t b = 0; b < batch_size; ++b) {
-      const float* srow = src_logits + b * active_n;
-      float* drow = dst_logits + b * vocab;
-      float best_val = srow[0];
-      size_t best_j = 0;
-      for (size_t j = 1; j < active_n; ++j) {
-        if (srow[j] > best_val) {
-          best_val = srow[j];
-          best_j = j;
-        }
-      }
-      int32_t best_tid = ids[best_j];
-      for (int32_t extra_tid : extra_source_token_ids_) {
-        const float extra_val = drow[extra_tid];
-        drow[extra_tid] = -FLT_MAX;
-        if (extra_val > best_val || (extra_val == best_val && extra_tid < best_tid)) {
-          best_val = extra_val;
-          best_tid = extra_tid;
-        }
-      }
-      drow[best_tid] = 1.0f;
-      prev_winning_tids_[b] = best_tid;
-    }
-    return full_logits_span_;
-  }
+  // Reset the full buffer each step so caller-injected scores (e.g. via SetLogits) on excluded tokens
+  // cannot leak across steps, then scatter real model scores for all shortlisted and source-copy tokens.
+  std::fill_n(dst_logits, batch_size * vocab, -FLT_MAX);
 
   for (size_t b = 0; b < batch_size; ++b) {
     const float* srow = src_logits + b * active_n;
@@ -573,7 +551,8 @@ DeviceSpan<float> MarianState::ComputeShortlistedLogits() {
         batch_size,
         *model_.extracted_lm_head_,
         extra_source_token_ids_,
-        dst_logits);
+        dst_logits,
+        active_shortlist_->runtime->use_int8_activations);
   }
 
   return full_logits_span_;

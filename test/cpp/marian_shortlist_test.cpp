@@ -74,6 +74,41 @@ TEST(MarianShortlistTests, RejectsInvalidVersionVocabSizeAndTrailingBits) {
     "by_prefix_token": {}
   })";
   EXPECT_THROW(ParseMarianVocabShortlist(bad_count, 8), std::runtime_error);
+
+  // Active count larger than vocab_size must be rejected before reserving memory
+  const std::string huge_count = R"({
+    "version": 1,
+    "vocab_size": 8,
+    "encoding": "bitset_base64_le",
+    "default": {"active_count": 1000000000, "bitset_b64": "AQ=="},
+    "by_prefix_token": {}
+  })";
+  EXPECT_THROW(ParseMarianVocabShortlist(huge_count, 8), std::runtime_error);
+
+  // Fractional integer fields must be rejected
+  const std::string frac_ver = R"({"version": 1.5, "vocab_size": 8, "encoding": "bitset_base64_le", "default": null, "by_prefix_token": {}})";
+  EXPECT_THROW(ParseMarianVocabShortlist(frac_ver, 8), std::runtime_error);
+
+  const std::string frac_vocab = R"({"version": 1, "vocab_size": 8.5, "encoding": "bitset_base64_le", "default": null, "by_prefix_token": {}})";
+  EXPECT_THROW(ParseMarianVocabShortlist(frac_vocab, 8), std::runtime_error);
+
+  const std::string frac_active = R"({
+    "version": 1,
+    "vocab_size": 8,
+    "encoding": "bitset_base64_le",
+    "default": {"active_count": 1.5, "bitset_b64": "AQ=="},
+    "by_prefix_token": {}
+  })";
+  EXPECT_THROW(ParseMarianVocabShortlist(frac_active, 8), std::runtime_error);
+
+  const std::string frac_prefix = R"({
+    "version": 1,
+    "vocab_size": 8,
+    "encoding": "bitset_base64_le",
+    "default": null,
+    "by_prefix_token": {"<t>": {"prefix_token_id": 2.5, "active_count": 1, "bitset_b64": "AQ=="}}
+  })";
+  EXPECT_THROW(ParseMarianVocabShortlist(frac_prefix, 8), std::runtime_error);
 }
 
 TEST(MarianShortlistTests, EvaluatesBlock32Q4SourceCopyRowsAccurately) {
@@ -96,6 +131,24 @@ TEST(MarianShortlistTests, EvaluatesBlock32Q4SourceCopyRowsAccurately) {
 
   EXPECT_FLOAT_EQ(logits[0], -100.0f);
   EXPECT_NEAR(logits[2], 3.25f, 1e-4f);
+
+  // Verify explicit FP32 fallback mode preserves small activations that INT8 quantizes to 0.
+  std::vector<float> mixed_hidden(32, 0.0f);
+  mixed_hidden[0] = 127.0f;
+  mixed_hidden[1] = 0.4f;
+  head.weight_q4[2 * 16 + 0] = 0x98;  // w0 = 0, w1 = +1
+  head.scales[2] = 1.0f;
+  head.bias[2] = 0.0f;
+
+  std::vector<float> logits_int8(4, -100.0f);
+  EvaluateMarianExtraShortlistRowsCpu(
+      mixed_hidden.data(), /*batch_size=*/1, head, extra_ids, logits_int8.data(), /*use_int8_activations=*/true);
+  EXPECT_NEAR(logits_int8[2], 0.0f, 1e-4f);
+
+  std::vector<float> logits_fp32(4, -100.0f);
+  EvaluateMarianExtraShortlistRowsCpu(
+      mixed_hidden.data(), /*batch_size=*/1, head, extra_ids, logits_fp32.data(), /*use_int8_activations=*/false);
+  EXPECT_NEAR(logits_fp32[2], 0.4f, 1e-4f);
 }
 
 TEST(MarianShortlistTests, ResolvesPrewarmEntryFromConfigOverlayAndSingleTargetFallbacks) {

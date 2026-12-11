@@ -57,10 +57,12 @@ struct MarianModel : Model {
   MarianModel(std::unique_ptr<Config> config, OrtEnv& ort_env);
 
   std::unique_ptr<State> CreateState(DeviceSpan<int32_t> sequence_lengths, const GeneratorParams& params) const override;
+  OrtSession& GetFullDecoderSession() const;
 
   std::unique_ptr<OrtSessionOptions> encoder_session_options_;
   std::unique_ptr<OrtSession> session_encoder_;  // encoder_decoder_init.onnx
-  std::unique_ptr<OrtSession> session_decoder_;  // decoder.onnx
+  mutable std::mutex full_decoder_mutex_;
+  mutable std::unique_ptr<OrtSession> session_decoder_;  // decoder.onnx (deferred when shortlist is pre-warmed)
   std::optional<MarianVocabShortlist> vocab_shortlist_;
   std::optional<MarianExtractedLmHead> extracted_lm_head_;
   OrtEnv& ort_env_;
@@ -77,6 +79,7 @@ struct MarianState : State {
   MarianState(const MarianState&) = delete;
   MarianState& operator=(const MarianState&) = delete;
   DeviceSpan<float> Run(int current_length, DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> next_indices) override;
+  OrtValue* GetOutput(const char* name) override;
 
  private:
   const MarianModel& model_;
@@ -109,7 +112,5 @@ struct MarianState : State {
   std::unique_ptr<Tensor> shortlist_logits_raw_;
   std::unique_ptr<Tensor> full_logits_buffer_;
   DeviceSpan<float> full_logits_span_;
-  std::vector<int32_t> prev_winning_tids_;
-  bool pure_greedy_no_processors_{false};
 };
 }  // namespace Generators

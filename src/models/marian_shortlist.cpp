@@ -21,14 +21,262 @@ constexpr std::string_view kShortlistEncoding{"bitset_base64_le"};
 
 std::vector<uint8_t> DecodeBase64(std::string_view encoded) {
   static constexpr int8_t kDecTable[256] = {
-      -1, -1, -1, -1, -1, -1, -1, -1, -1, -2, -2, -1, -1, -2, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-      -2, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 62, -1, -1, -1, 63, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, -1, -1, -1, -3, -1, -1,
-      -1, 0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, -1, -1, -1, -1, -1,
-      -1, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, -1, -1, -1, -1, -1,
-      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -2,
+      -2,
+      -1,
+      -1,
+      -2,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -2,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      62,
+      -1,
+      -1,
+      -1,
+      63,
+      52,
+      53,
+      54,
+      55,
+      56,
+      57,
+      58,
+      59,
+      60,
+      61,
+      -1,
+      -1,
+      -1,
+      -3,
+      -1,
+      -1,
+      -1,
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      25,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      26,
+      27,
+      28,
+      29,
+      30,
+      31,
+      32,
+      33,
+      34,
+      35,
+      36,
+      37,
+      38,
+      39,
+      40,
+      41,
+      42,
+      43,
+      44,
+      45,
+      46,
+      47,
+      48,
+      49,
+      50,
+      51,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
+      -1,
   };
 
   std::vector<uint8_t> out;
@@ -91,7 +339,12 @@ MarianShortlistEntry BuildValidatedEntry(
       throw std::runtime_error("vocab_shortlist.json has trailing bits set past vocab_size");
     }
   }
-  entry.sorted_token_ids.reserve(active_count > 0 ? static_cast<size_t>(active_count) : 0u);
+  if (active_count <= 0 || active_count > vocab_size) {
+    throw std::runtime_error(
+        "vocab_shortlist.json active_count out of range: " + std::to_string(active_count) +
+        " (vocab_size=" + std::to_string(vocab_size) + ")");
+  }
+  entry.sorted_token_ids.reserve(static_cast<size_t>(active_count));
   for (size_t byte_idx = 0; byte_idx < entry.bitset.size(); ++byte_idx) {
     uint8_t b = entry.bitset[byte_idx];
     while (b != 0) {
@@ -111,6 +364,17 @@ MarianShortlistEntry BuildValidatedEntry(
   return entry;
 }
 
+int64_t ParseStrictInt64(JSON::Value value, std::string_view field_name) {
+  const double d = JSON::Get<double>(value);
+  // Largest exact integer representable in IEEE-754 double is 2^53.
+  constexpr double kMaxExactInt = 9007199254740992.0;
+  if (!std::isfinite(d) || std::trunc(d) != d || d < -kMaxExactInt || d > kMaxExactInt) {
+    throw std::runtime_error(
+        "vocab_shortlist.json field '" + std::string(field_name) + "' must be an exact integer");
+  }
+  return static_cast<int64_t>(d);
+}
+
 struct RawShortlistEntryJson : JSON::Element {
   bool has_prefix_id{false};
   bool has_active_count{false};
@@ -121,10 +385,10 @@ struct RawShortlistEntryJson : JSON::Element {
 
   void OnValue(std::string_view name, JSON::Value value) override {
     if (name == "prefix_token_id") {
-      prefix_token_id = static_cast<int64_t>(JSON::Get<double>(value));
+      prefix_token_id = ParseStrictInt64(value, name);
       has_prefix_id = true;
     } else if (name == "active_count") {
-      active_count = static_cast<int64_t>(JSON::Get<double>(value));
+      active_count = ParseStrictInt64(value, name);
       has_active_count = true;
     } else if (name == "bitset_b64") {
       bitset_b64 = std::string(JSON::Get<std::string_view>(value));
@@ -153,9 +417,9 @@ struct VocabShortlistRootJson : JSON::Element {
 
   void OnValue(std::string_view name, JSON::Value value) override {
     if (name == "version") {
-      version = static_cast<int64_t>(JSON::Get<double>(value));
+      version = ParseStrictInt64(value, name);
     } else if (name == "vocab_size") {
-      vocab_size = static_cast<int64_t>(JSON::Get<double>(value));
+      vocab_size = ParseStrictInt64(value, name);
     } else if (name == "include_source_input_ids") {
       include_source_input_ids = JSON::Get<bool>(value);
     } else if (name == "encoding") {
@@ -404,8 +668,10 @@ bool ParseTensorProto(const uint8_t* data, size_t len, const uint8_t* raw_begin,
         if (ef == 1 && ew == 2) k.assign(reinterpret_cast<const char*>(ep), epl);
         if (ef == 2 && ew == 2) v.assign(reinterpret_cast<const char*>(ep), epl);
       }
-      if (k == "location") out.ext_location = v;
-      else if (k == "offset") out.ext_offset = std::stoull(v);
+      if (k == "location")
+        out.ext_location = v;
+      else if (k == "offset")
+        out.ext_offset = std::stoull(v);
       else if (k == "length") {
         out.ext_length = std::stoull(v);
         out.has_ext_length = true;
@@ -572,6 +838,54 @@ std::vector<uint8_t> BuildFusedShortlistedDecoderModelProto(
   return model;
 }
 
+constexpr const char* kExtDirConfigKey = "session.model_external_initializers_file_folder_path";
+
+fs::path ResolveDecoderExternalDataDir(const Config& config) {
+  std::string configured_dir;
+  for (const auto& entry : config.model.decoder.session_options.config_entries) {
+    if (entry.first == kExtDirConfigKey && !entry.second.empty()) {
+      configured_dir = entry.second;
+    }
+  }
+  if (!configured_dir.empty()) {
+    return config.ResolvePath(configured_dir);
+  }
+  const fs::path dec_path = config.ResolvePath(config.model.decoder.filename);
+  const fs::path dec_dir = dec_path.parent_path();
+  return dec_dir.string().empty() ? config.config_path : dec_dir;
+}
+
+void ConfigureShortlistSessionExternalData(OrtSessionOptions& opts, const Config& config) {
+  if (config.memory_assets_only_) {
+    if (!config.external_data_spans_.empty()) {
+      std::vector<fs::path> paths;
+      std::vector<char*> buffers;
+      std::vector<size_t> lengths;
+      paths.reserve(config.external_data_spans_.size());
+      for (const auto& [name, data] : config.external_data_spans_) {
+        paths.emplace_back(name);
+        buffers.push_back(const_cast<char*>(reinterpret_cast<const char*>(data.data())));
+        lengths.push_back(data.size());
+      }
+      std::vector<const ORTCHAR_T*> names;
+      for (const auto& path : paths) {
+        names.push_back(path.c_str());
+      }
+      Ort::ThrowOnError(Ort::api->AddExternalInitializersFromFilesInMemory(
+          &opts, names.data(), buffers.data(), lengths.data(), names.size()));
+      opts.AddConfigEntry("session.use_external_initializer_file_buffers_directly", "1");
+    }
+    return;
+  }
+
+  if (!opts.HasConfigEntry(kExtDirConfigKey)) {
+    const fs::path ext_dir = ResolveDecoderExternalDataDir(config);
+    if (!ext_dir.string().empty()) {
+      opts.AddConfigEntry(kExtDirConfigKey, fs::absolute(ext_dir).string().c_str());
+    }
+  }
+}
+
 bool LoadInitializerBytes(
     const Config& config,
     const ParsedInitializer& init,
@@ -589,7 +903,16 @@ bool LoadInitializerBytes(
       return true;
     }
 
-    const fs::path ext_path = config.ResolvePath(init.ext_location);
+    if (auto it = config.external_data_spans_.find(init.ext_location);
+        it != config.external_data_spans_.end()) {
+      if (init.ext_offset > it->second.size() || expected_bytes > it->second.size() - init.ext_offset) return false;
+      std::memcpy(dst, it->second.data() + init.ext_offset, expected_bytes);
+      return true;
+    }
+
+    const fs::path loc(init.ext_location);
+    const fs::path ext_path =
+        std::filesystem::path(init.ext_location).is_absolute() ? loc : (ResolveDecoderExternalDataDir(config) / loc);
     std::ifstream in = ext_path.open(std::ios::binary);
     if (!in) return false;
     in.seekg(static_cast<std::streamoff>(init.ext_offset));
@@ -750,8 +1073,10 @@ std::optional<MarianExtractedLmHead> TryExtractMarianShortlistLmHead(
         if (of == 1 && ow == 2) dom.assign(reinterpret_cast<const char*>(op), opl);
         if (of == 2 && ow == 0) ver = static_cast<int64_t>(ov);
       }
-      if (dom.empty() && ver > 0) result.onnx_opset = ver;
-      else if (dom == "com.microsoft" && ver > 0) result.ms_opset = ver;
+      if (dom.empty() && ver > 0)
+        result.onnx_opset = ver;
+      else if (dom == "com.microsoft" && ver > 0)
+        result.ms_opset = ver;
     }
     model_other_fields.push_back({fraw, fraw_len});
   }
@@ -885,7 +1210,11 @@ std::optional<MarianExtractedLmHead> TryExtractMarianShortlistLmHead(
         result.stripped_graph_body_raw.end(), nodes[i].raw_begin, nodes[i].raw_begin + nodes[i].raw_len);
   }
   for (const auto& [iname, ispan] : initializer_fields) {
-    if (!bias_init_name.empty() && iname == bias_init_name && consumer_count[iname] == 1) continue;
+    if ((!bias_init_name.empty() && iname == bias_init_name && consumer_count[iname] == 1) ||
+        (iname == mm_node.inputs[1] && consumer_count[iname] == 1) ||
+        (iname == mm_node.inputs[2] && consumer_count[iname] == 1)) {
+      continue;
+    }
     result.stripped_graph_body_raw.insert(result.stripped_graph_body_raw.end(), ispan.ptr, ispan.ptr + ispan.len);
   }
   for (const auto& [vname, vspan] : value_info_fields) {
@@ -907,6 +1236,89 @@ std::optional<MarianExtractedLmHead> TryExtractMarianShortlistLmHead(
   }
   return result;
 }
+
+namespace {
+
+// Probes ORT's CPU `com.microsoft::MatMulNBits` once per process with `accuracy_level=4` to determine
+// whether this CPU/build actually executes INT8 activation quantization or falls back to FP32.
+bool DetectOrtMatMulNBitsInt8Support(OrtEnv& ort_env) {
+  static std::once_flag probe_once;
+  static bool uses_int8 = false;
+  std::call_once(probe_once, [&ort_env]() {
+    try {
+      MarianExtractedLmHead probe_head;
+      probe_head.hidden_state_name = "a";
+      probe_head.hidden_size = 32;
+      probe_head.vocab_size = 1;
+      probe_head.bits = 4;
+      probe_head.block_size = 32;
+      probe_head.accuracy_level = 4;
+      probe_head.onnx_opset = 21;
+      probe_head.ms_opset = 1;
+      probe_head.ir_version = 9;
+
+      // Model fields: ir_version=9, opset ""=21, opset "com.microsoft"=1.
+      AppendVarintField(probe_head.model_other_fields_raw, 1, probe_head.ir_version);
+      std::vector<uint8_t> opset_default;
+      AppendStringField(opset_default, 1, "");
+      AppendVarintField(opset_default, 2, probe_head.onnx_opset);
+      AppendBytesField(probe_head.model_other_fields_raw, 8, opset_default.data(), opset_default.size());
+      std::vector<uint8_t> opset_ms;
+      AppendStringField(opset_ms, 1, "com.microsoft");
+      AppendVarintField(opset_ms, 2, probe_head.ms_opset);
+      AppendBytesField(probe_head.model_other_fields_raw, 8, opset_ms.data(), opset_ms.size());
+
+      // Graph input "a": float[1, 32].
+      auto input_vi = BuildFloat2DValueInfoField(11, "a", "batch", 32);
+      probe_head.stripped_graph_body_raw.insert(
+          probe_head.stripped_graph_body_raw.end(), input_vi.begin(), input_vi.end());
+      probe_head.original_outputs_raw.emplace_back("y", std::vector<uint8_t>{});
+
+      // W = [0, +1, 0, ..., 0] (packed nibbles: w0=0 -> 8, w1=+1 -> 9 => 0x98, rest 0x88), scale = 1.0f.
+      std::vector<uint8_t> w_q4(16, 0x88);
+      w_q4[0] = 0x98;
+      const float scale = 1.0f;
+
+      auto proto_bytes = BuildFusedShortlistedDecoderModelProto(
+          probe_head,
+          "y",
+          /*emit_hidden_state_output=*/false,
+          /*active_n=*/1,
+          w_q4.data(),
+          w_q4.size(),
+          &scale,
+          sizeof(scale),
+          nullptr,
+          0);
+
+      auto opts = OrtSessionOptions::Create();
+      opts->SetIntraOpNumThreads(1);
+      auto sess = OrtSession::Create(ort_env, proto_bytes.data(), proto_bytes.size(), opts.get());
+
+      // A = [127.0, 0.4, 0, ..., 0]: INT8 quantizes 0.4 -> 0 (output 0.0), FP32 computes 0.4.
+      std::array<float, 32> a_data{};
+      a_data[0] = 127.0f;
+      a_data[1] = 0.4f;
+      float y_data = 0.0f;
+      std::array<int64_t, 2> a_shape{1, 32};
+      std::array<int64_t, 2> y_shape{1, 1};
+      auto mem_info = OrtMemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeCPU);
+      auto a_val = OrtValue::CreateTensor<float>(*mem_info, a_data, a_shape);
+      auto y_val = OrtValue::CreateTensor<float>(*mem_info, std::span<float>(&y_data, 1), y_shape);
+      const char* in_names[] = {"a"};
+      const char* out_names[] = {"y"};
+      OrtValue* in_vals[] = {a_val.get()};
+      OrtValue* out_vals[] = {y_val.get()};
+      sess->Run(nullptr, in_names, in_vals, 1, out_names, out_vals, 1);
+      uses_int8 = (std::fabs(y_data) < 0.2f);
+    } catch (...) {
+      uses_int8 = false;
+    }
+  });
+  return uses_int8;
+}
+
+}  // namespace
 
 OrtSession& EnsureMarianShortlistEntrySession(
     const MarianShortlistEntry& entry,
@@ -961,31 +1373,34 @@ OrtSession& EnsureMarianShortlistEntrySession(
       rt.bias_slice.size() * sizeof(float));
 
   auto opts = decoder_session_options.Clone();
-  constexpr const char* kExtDirKey = "session.model_external_initializers_file_folder_path";
-  if (!config.memory_assets_only_ && !config.config_path.string().empty() &&
-      !opts->HasConfigEntry(kExtDirKey)) {
-    const fs::path ext_dir = fs::absolute(config.config_path);
-    opts->AddConfigEntry(kExtDirKey, ext_dir.string().c_str());
-  } else if (config.memory_assets_only_ && !config.external_data_spans_.empty()) {
-    std::vector<fs::path> paths;
-    std::vector<char*> buffers;
-    std::vector<size_t> lengths;
-    paths.reserve(config.external_data_spans_.size());
-    for (const auto& [name, data] : config.external_data_spans_) {
-      paths.emplace_back(name);
-      buffers.push_back(const_cast<char*>(reinterpret_cast<const char*>(data.data())));
-      lengths.push_back(data.size());
-    }
-    std::vector<const ORTCHAR_T*> names;
-    for (const auto& path : paths) names.push_back(path.c_str());
-    Ort::ThrowOnError(Ort::api->AddExternalInitializersFromFilesInMemory(
-        opts.get(), names.data(), buffers.data(), lengths.data(), names.size()));
-    opts->AddConfigEntry("session.use_external_initializer_file_buffers_directly", "1");
-  }
+  ConfigureShortlistSessionExternalData(*opts, config);
 
+  rt.use_int8_activations = (lm_head.accuracy_level >= 4) && DetectOrtMatMulNBitsInt8Support(ort_env);
   rt.full_shortlisted_decoder_session =
       OrtSession::Create(ort_env, proto_bytes.data(), proto_bytes.size(), opts.get());
   return *rt.full_shortlisted_decoder_session;
+}
+
+std::unique_ptr<OrtSession> CreateMarianFullDecoderSessionFromLmHead(
+    const MarianExtractedLmHead& lm_head,
+    const Config& config,
+    OrtEnv& ort_env,
+    const OrtSessionOptions& decoder_session_options) {
+  auto proto_bytes = BuildFusedShortlistedDecoderModelProto(
+      lm_head,
+      config.model.decoder.outputs.logits,
+      /*emit_hidden_state_output=*/false,
+      lm_head.vocab_size,
+      lm_head.weight_q4.data(),
+      lm_head.weight_q4.size(),
+      lm_head.scales.data(),
+      lm_head.scales.size() * sizeof(float),
+      lm_head.bias.empty() ? nullptr : lm_head.bias.data(),
+      lm_head.bias.size() * sizeof(float));
+
+  auto opts = decoder_session_options.Clone();
+  ConfigureShortlistSessionExternalData(*opts, config);
+  return OrtSession::Create(ort_env, proto_bytes.data(), proto_bytes.size(), opts.get());
 }
 
 void EvaluateMarianExtraShortlistRowsCpu(
@@ -993,14 +1408,15 @@ void EvaluateMarianExtraShortlistRowsCpu(
     size_t batch_size,
     const MarianExtractedLmHead& lm_head,
     std::span<const int32_t> extra_token_ids,
-    float* logits_out) {
+    float* logits_out,
+    std::optional<bool> use_int8_activations) {
   if (extra_token_ids.empty() || batch_size == 0) return;
 
   const size_t hidden = static_cast<size_t>(lm_head.hidden_size);
   const size_t vocab = static_cast<size_t>(lm_head.vocab_size);
   const size_t num_blocks = lm_head.NumBlocks();
   const size_t row_q4_bytes = lm_head.Q4RowBytes();
-  const bool use_int8_act = (lm_head.accuracy_level >= 4);
+  const bool use_int8_act = use_int8_activations.value_or(lm_head.accuracy_level >= 4);
 
   std::vector<int8_t> q_a;
   std::vector<float> scale_a;
