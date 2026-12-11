@@ -280,6 +280,10 @@ if((USE_CUDA OR USE_TRT_RTX) AND CMAKE_CUDA_COMPILER)
   target_link_libraries(onnxruntime-genai-cuda PRIVATE cublasLt cublas curand cufft cudart ${CMAKE_DL_LIBS})
   set_target_properties(onnxruntime-genai-cuda PROPERTIES LINKER_LANGUAGE CUDA)
   set_target_properties(onnxruntime-genai-cuda PROPERTIES FOLDER "GenAI")
+  # The built-in Qwen3.8 plane (src/qwen38_plane/qwen38_plane.cu) uses std::atomic_ref, which needs C++20; do not rely on
+  # the toolchain's default CUDA dialect.
+  set_target_properties(onnxruntime-genai-cuda PROPERTIES
+    CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
   add_dependencies(onnxruntime-genai onnxruntime-genai-cuda)
   source_group(TREE ${GENERATORS_ROOT} FILES ${generator_cudalib_srcs})
   list(APPEND ortgenai_embed_libs "$<TARGET_FILE:onnxruntime-genai-cuda>")
@@ -306,7 +310,8 @@ if((USE_CUDA OR USE_TRT_RTX) AND CMAKE_CUDA_COMPILER)
         # Fault-injection and counter exports for test/cpp/engine/qwen38_plane_tests.cpp; packages build with ENABLE_TESTS=OFF.
         target_compile_definitions(qwen38_plane PRIVATE QWEN38_PLANE_TEST_HOOKS)
       endif()
-      set_target_properties(qwen38_plane PROPERTIES FOLDER "GenAI" WINDOWS_EXPORT_ALL_SYMBOLS ON)
+      set_target_properties(qwen38_plane PROPERTIES FOLDER "GenAI" WINDOWS_EXPORT_ALL_SYMBOLS ON
+        CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
     else()
       message(WARNING "ENABLE_QWEN38_PLANE is only supported on Linux and Windows; skipping the qwen38_plane target.")
     endif()
