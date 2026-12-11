@@ -842,6 +842,7 @@ void MtpGenerator::GenerateStepSingle(int32_t t) {
   std::array<int32_t, 2> verify{t, d};
   main_->AppendTokens(cpu_span<const int32_t>(verify));
   stats_.target_forward_passes++;
+  stats_.target_verify_forward_passes++;
 
   // Argmax both verify rows on-device in one launch: row 0 = main's real token after t,
   // row 1 = the free prediction harvested when the draft is accepted.
@@ -860,13 +861,16 @@ void MtpGenerator::GenerateStepSingle(int32_t t) {
       done_ = true;
       return;
     }
-    OrtValue* hidden = main_->state_->GetOutput(main_model_.config_->model.mtp.main_hidden_states.c_str());
     // Next token to commit is argmax(logits@L+1) (harvested above).
     next_token_ = verify_argmax[1];
     // Fuse the post-accept KV-advance (hidden@L, d) and the next step's draft (hidden@L+1,
-    // next_token_) into ONE 2-token MTP forward, and stash the resulting draft for the next step.
-    pending_draft_ = DraftTwo(hidden, d, next_token_);
-    has_pending_draft_ = true;
+    // next_token_). A terminal bonus token will be emitted without consulting the head again.
+    if (sequence_.size() + 1 < static_cast<size_t>(max_length_) &&
+        !contains(main_model_.config_->model.eos_token_id, next_token_)) {
+      OrtValue* hidden = main_->state_->GetOutput(main_model_.config_->model.mtp.main_hidden_states.c_str());
+      pending_draft_ = DraftTwo(hidden, d, next_token_);
+      has_pending_draft_ = true;
+    }
     length_ += 2;
   } else {
     // 2b. Reject. Restore the pre-verify state and decode t alone, even for windowed targets:
@@ -877,6 +881,7 @@ void MtpGenerator::GenerateStepSingle(int32_t t) {
     std::array<int32_t, 1> rerun{t};
     main_->AppendTokens(cpu_span<const int32_t>(rerun));
     stats_.target_forward_passes++;
+    stats_.target_reconciliation_forward_passes++;
     OrtValue* hidden = main_->state_->GetOutput(
         main_model_.config_->model.mtp.main_hidden_states.c_str());
     ArgmaxMainRows(0, 1, &next_token_);
@@ -1000,6 +1005,7 @@ void MtpGenerator::GenerateStepMulti(int32_t t) {
     main_->AppendTokens(cpu_span<const int32_t>(verify_tokens_.data(), prefix + N + 1));
   }
   stats_.target_forward_passes++;
+  stats_.target_verify_forward_passes++;
   ArgmaxMainRows(prefix, N + 1, verify_argmax_.data());
 
   if (device_verify_input) {
@@ -1094,6 +1100,7 @@ void MtpGenerator::GenerateStepMulti(int32_t t) {
     }
     main_->AppendTokens(cpu_span<const int32_t>(verify_tokens_.data(), prefix + a + 1));
     stats_.target_forward_passes++;
+    stats_.target_reconciliation_forward_passes++;
     OrtValue* rhidden = main_->state_->GetOutput(hs_name.c_str());
     ArgmaxMainRows(prefix + a, 1, &next_token_);
     CopyHiddenRow(rhidden, prefix + a, *hidden_slice_);
@@ -1140,6 +1147,7 @@ void MtpGenerator::GenerateStepMultiSample(int32_t t) {
   for (int k = 0; k < N; ++k) verify_tokens_[k + 1] = drafts_[k];
   main_->AppendTokens(cpu_span<const int32_t>(verify_tokens_.data(), N + 1));
   stats_.target_forward_passes++;
+  stats_.target_verify_forward_passes++;
   OrtValue* vhidden = main_->state_->GetOutput(hs_name.c_str());
 
   // Build each verify row's truncated target distribution p_k. Row k is the target's prediction for
@@ -1257,6 +1265,7 @@ void MtpGenerator::GenerateStepMultiSample(int32_t t) {
     for (int k = 0; k < a; ++k) verify_tokens_[k + 1] = drafts_[k];
     main_->AppendTokens(cpu_span<const int32_t>(verify_tokens_.data(), a + 1));
     stats_.target_forward_passes++;
+    stats_.target_reconciliation_forward_passes++;
     OrtValue* rhidden = main_->state_->GetOutput(hs_name.c_str());
     next_token_ = correction;
     CopyHiddenRow(rhidden, a, *hidden_slice_);  // hidden paired with the correction token

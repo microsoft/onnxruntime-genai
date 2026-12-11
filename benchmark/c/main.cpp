@@ -70,6 +70,10 @@ class BenchmarkGenerator {
     return mtp_ ? mtp_->GetSequenceData() : generator_->GetSequenceData(index);
   }
 
+  std::unique_ptr<OgaSpeculativeStats> GetMtpStats() const {
+    return mtp_ ? mtp_->GetSpeculativeStats() : nullptr;
+  }
+
   void RewindTo(size_t new_length) {
     if (!mtp_) {
       generator_->RewindTo(new_length);
@@ -419,6 +423,13 @@ void RunBenchmark(const benchmark::Options& opts) {
   sampling_times.reserve(opts.num_iterations * opts.num_tokens_to_generate);
   size_t generated_tokens = 0;
   size_t decode_tokens = 0;
+  const bool report_mtp_stats = use_mtp && opts.verbose;
+  uint64_t drafts_evaluated = 0;
+  uint64_t drafts_accepted = 0;
+  uint64_t draft_forwards = 0;
+  uint64_t target_forwards = 0;
+  uint64_t target_verifies = 0;
+  uint64_t target_replays = 0;
 
   if (opts.verbose) std::cout << "Running iterations (" << opts.num_iterations << ")...\n";
 
@@ -497,6 +508,15 @@ void RunBenchmark(const benchmark::Options& opts) {
       generated_tokens += final_token_count - prompt_token_count;
       decode_tokens += final_token_count - decode_start_token_count;
     }
+    if (report_mtp_stats) {
+      const auto stats = gen->GetMtpStats();
+      drafts_evaluated += stats->GetCount("draft_tokens_evaluated");
+      drafts_accepted += stats->GetCount("draft_tokens_accepted");
+      draft_forwards += stats->GetCount("draft_forward_passes");
+      target_forwards += stats->GetCount("target_forward_passes");
+      target_verifies += stats->GetCount("target_verify_forward_passes");
+      target_replays += stats->GetCount("target_reconciliation_forward_passes");
+    }
 
 #ifdef _WIN32
     // Capture GPU memory while the generator (and its KV cache) is still alive. When
@@ -553,6 +573,18 @@ void RunBenchmark(const benchmark::Options& opts) {
       WritePerTokenStats("Token sampling", sampling_stats, opts.batch_size);
     }
     WriteE2EStats("E2E generation (entire generation loop)", e2e_gen_stats);
+
+    if (report_mtp_stats) {
+      std::cout << "MTP statistics (timed iterations):"
+                << "\n\taccepted drafts: " << drafts_accepted << " / " << drafts_evaluated;
+      if (drafts_evaluated != 0) {
+        std::cout << " (" << 100.0 * static_cast<double>(drafts_accepted) / static_cast<double>(drafts_evaluated) << "%)";
+      }
+      std::cout << "\n\tdraft forward passes: " << draft_forwards
+                << "\n\ttarget forward passes: " << target_forwards
+                << "\n\ttarget verification passes: " << target_verifies
+                << "\n\ttarget replay passes: " << target_replays << "\n";
+    }
 
     auto human_bytes = [](uint64_t bytes) -> std::string {
       std::ostringstream oss;

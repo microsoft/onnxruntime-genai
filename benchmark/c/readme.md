@@ -26,6 +26,10 @@ Decode throughput excludes the first generated token and its time; end-to-end
 throughput includes prompt processing. Automatic prompt generation is unchanged.
 The option works with both the default and MTP generators.
 
+With `--generator mtp --verbose`, the benchmark also prints pooled draft
+acceptance and forward counts from timed iterations. Target verification and
+replay counts break down target forwards during decoding; they exclude prefill.
+
 To benchmark a locally built plugin EP, pass its shared library path:
 
 ```powershell

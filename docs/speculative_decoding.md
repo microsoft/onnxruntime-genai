@@ -346,6 +346,8 @@ absorbed every token of the forward. `RecurrentState`
 - **Snapshot / restore** — `Snapshot(position)` copies the live conv + recurrent buffers before a
   speculative forward; `RewindTo` restores them in place (in place, so buffer addresses stay stable
   for CUDA-graph replay). Always available, but costs `2 * num_layers` device copies per step.
+  AMDGPU submits those copies as one ORT transfer batch per snapshot or restore so the HIP
+  transfer can synchronize after the batch without changing which state bytes are copied.
 - **Windowed state** — when the model is exported with `state_window = W`, the state
   tensors carry a window axis of `W` per-token states, right-aligned: slot `j` holds the state after
   token `seq_len - W + j`, and slot `W-1` is the one the ops read. `CropToPosition(position)` then
@@ -360,7 +362,9 @@ when a replay or compact-state baseline is required. Legacy windowed states can
 commit directly without the snapshot copies; compact capsules require a saved
 baseline in both greedy and sampling paths. A rejected single-token draft is
 replayed through a single-token target forward to preserve decode-consistent
-numerics for existing Qwen3.5/3.6 models.
+numerics for existing Qwen3.5/3.6 models. In greedy single-draft mode, if the
+accepted draft's bonus token is EOS or fills the sequence, the head skips the
+lookahead forward; the already verified bonus token is still emitted.
 
 Legacy rank-5 recurrent windows remain supported alongside rank-4 recurrent
 state with compact update capsules. Convolution and recurrent window widths
