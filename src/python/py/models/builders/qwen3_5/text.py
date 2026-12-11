@@ -90,6 +90,9 @@ class Qwen35TextModel(Model):
         if not capacity:
             if self.context_length_attrs.get("deferred_state_update", False):
                 raise ValueError("deferred_state_update requires a nonzero state_update_capacity")
+            if "tree_parent_ids" in self.input_names:
+                # Tree commits replay the accepted path from the captured transitions.
+                raise ValueError("tree_verification requires a nonzero state_update_capacity")
             return
 
         self.input_names["state_update.capture_count"] = "state_update_capture_count"

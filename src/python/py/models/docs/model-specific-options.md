@@ -212,6 +212,8 @@ Paged Qwen3.5/3.8 exports can capture compact convolution and GatedDeltaNet tran
 
 Set `deferred_state_update=true` (CUDA only, requires a nonzero capacity) to also export `state_update_pending_count` and per-layer `past_state_update.%d.conv_value` / `past_state_update.%d.recurrent_capsule` inputs shaped like the matching outputs. The Engine then feeds each verify step's captured transitions and the accepted count back into the next step, whose kernels fold that prefix into the stored state before processing new tokens. A row that captures every token keeps the post-pending state as its stored state. This replaces the separate replay pass after each verify round. `genai_config.json` records the `state_update_pending_count`, `past_state_update_conv_value_names`, and `past_state_update_recurrent_capsule_names` input bindings. The flag defaults to `false`.
 
+Set `tree_verification=true` (CUDA only, requires a nonzero capacity) for a target verified by a UBTree draft-tree drafter. The export adds an `int32[num_tokens]` `tree_parent_ids` input, binds it to input 23 of every PagedAttention node and input 13 of every VarlenCausalConvWithState and GatedDeltaNet node, and records it as `model.decoder.inputs.tree_parent_ids` in `genai_config.json`. The capacity bounds the verified tree, including its root, so UBTree targets use `state_update_capacity=32`. The flag defaults to `false`.
+
 ```bash
 # From wheel:
 python -m onnxruntime_genai.models.builder -m model_name -o path_to_output_folder -p bf16 -e cuda -c cache_dir_for_hf_files --extra_options use_paged_attention=true state_update_capacity=3
