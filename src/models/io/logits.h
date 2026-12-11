@@ -13,7 +13,8 @@ struct Logits {
   DeviceSpan<float> Get(bool all_tokens_valid = false);
 
   // Resize logits to [bz, token_count, vocab_size] if necessary.
-  void Update(const DeviceSpan<int32_t>& next_tokens, size_t new_kv_length);
+  void Update(const DeviceSpan<int32_t>& next_tokens, size_t new_kv_length,
+              std::optional<ValidTokenRange> valid_token_range = std::nullopt);
 
  private:
   State& state_;

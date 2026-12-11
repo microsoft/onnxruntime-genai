@@ -1343,40 +1343,110 @@ TEST(WindowedKvCacheEndToEndTest, EvictsOldestEntriesAcrossDecodeToPrefillTransi
   auto lengths = params->p_device->Allocate<int32_t>(1);
   auto state = model->CreateState(lengths, *params);
 
-  auto run_step = [&](std::initializer_list<int32_t> vals, int total_len) {
+  auto run_step = [&](std::initializer_list<int32_t> vals, int total_len, bool is_prefill) {
     auto span = params->p_device->Allocate<int32_t>(vals.size());
     std::copy(vals.begin(), vals.end(), span.CpuSpan().begin());
+    if (is_prefill) {
+      state->PreparePrefill();
+    }
     auto out = state->Run(total_len, span);
     auto cpu = out.CopyDeviceToCpu();
     return std::vector<float>(cpu.begin(), cpu.end());
   };
 
   // Prefill [0, 0, 2, 3, 4, 5] (2 windows of 3, context_length=6): active [2, 3, 4, 5].
-  auto logits1 = run_step({0, 0, 2, 3, 4, 5}, 6);
+  auto logits1 = run_step({0, 0, 2, 3, 4, 5}, 6, /*is_prefill=*/true);
   EXPECT_FLOAT_EQ(logits1[0], 5.0f);
   EXPECT_FLOAT_EQ(logits1[1], 3.0f);
   EXPECT_FLOAT_EQ(logits1[2], 140.0f);
   EXPECT_FLOAT_EQ(logits1[3], 100.0f);
 
   // Decode 11 (evicts first pad) and 13 (evicts second pad): active [2, 3, 4, 5, 11, 13].
-  auto logits2 = run_step({11}, 7);
+  auto logits2 = run_step({11}, 7, /*is_prefill=*/false);
   EXPECT_FLOAT_EQ(logits2[2], 250.0f);
-  auto logits3 = run_step({13}, 8);
+  auto logits3 = run_step({13}, 8, /*is_prefill=*/false);
   EXPECT_FLOAT_EQ(logits3[2], 380.0f);
 
   // Decode-to-prefill [0, 6, 7]: physically evicts [2, 3, 4], retains [5, 11, 13], masks 0, adds [6, 7].
-  auto logits4 = run_step({0, 6, 7}, 11);
+  auto logits4 = run_step({0, 6, 7}, 11, /*is_prefill=*/true);
   EXPECT_FLOAT_EQ(logits4[0], 7.0f);
   EXPECT_FLOAT_EQ(logits4[1], 7.0f);
   EXPECT_FLOAT_EQ(logits4[2], 420.0f);  // 10 * (5 + 11 + 13 + 6 + 7)
   EXPECT_FLOAT_EQ(logits4[3], 300.0f);  // 10 * (4 + 5 + 6 + 7 + 8)
 
   // Post-continuation decode [12]: physically evicts 5, retains [11, 13, 0(masked), 6, 7], adds 12 at pos=8.
-  auto logits5 = run_step({12}, 12);
+  auto logits5 = run_step({12}, 12, /*is_prefill=*/false);
   EXPECT_FLOAT_EQ(logits5[0], 12.0f);
   EXPECT_FLOAT_EQ(logits5[1], 8.0f);
   EXPECT_FLOAT_EQ(logits5[2], 490.0f);  // 10 * (11 + 13 + 6 + 7 + 12)
   EXPECT_FLOAT_EQ(logits5[3], 350.0f);  // 10 * (5 + 6 + 7 + 8 + 9)
+
+  // Real prompt tokens equal to pad_token_id (0) must remain unmasked when Generator adds window padding.
+  {
+    auto gen_right = CreateGenerator(*model, *params);
+    const std::array<int32_t, 2> bos_prompt{0, 5};  // Left-padded to [0(pad), 0(BOS), 5]
+    gen_right->AppendTokens(bos_prompt);
+    auto gen_logits = gen_right->GetLogits().CopyDeviceToCpu();
+    EXPECT_FLOAT_EQ(gen_logits[0], 5.0f);
+    EXPECT_FLOAT_EQ(gen_logits[1], 1.0f);   // BOS got pos 0, token 5 got pos 1
+    EXPECT_FLOAT_EQ(gen_logits[2], 50.0f);  // 10 * (0 + 5)
+    EXPECT_FLOAT_EQ(gen_logits[3], 30.0f);  // 10 * ((0 + 1) + (1 + 1))
+  }
+  {
+    auto left_model = CreateModel(GetOrtEnv(), pkg.path.string().c_str());
+    left_model->config_->model.decoder.sliding_window->alignment = "left";
+    auto left_params = std::make_shared<GeneratorParams>(*left_model);
+    auto gen_left = CreateGenerator(*left_model, *left_params);
+    const std::array<int32_t, 2> eos_prompt{4, 0};  // Right-padded to [4, 0(real), 0(pad)]
+    gen_left->AppendTokens(eos_prompt);
+    auto gen_logits = gen_left->GetLogits().CopyDeviceToCpu();
+    EXPECT_FLOAT_EQ(gen_logits[0], 0.0f);   // Last valid token is 0 at index 1, not 4 at index 0
+    EXPECT_FLOAT_EQ(gen_logits[1], 1.0f);   // Token 4 got pos 0, real token 0 got pos 1
+    EXPECT_FLOAT_EQ(gen_logits[2], 40.0f);  // 10 * (4 + 0)
+    EXPECT_FLOAT_EQ(gen_logits[3], 30.0f);  // 10 * ((0 + 1) + (1 + 1))
+  }
+}
+
+TEST(LogitsAllPadTest, NonPrefillMultiTokenRunSkipsChunkingAndPreservesAllVerifyRows) {
+  auto config = CreateConfig(GetOrtEnv(), MODEL_PATH "engine/dummy-decoder");
+  config->search.chunk_size = 2;
+  auto model = CreateModel(GetOrtEnv(), std::move(config));
+  const size_t vocab_size = static_cast<size_t>(model->config_->model.vocab_size);
+  const int32_t pad_id = model->config_->model.pad_token_id;
+  const std::string& logits_name = model->config_->model.decoder.outputs.logits;
+
+  auto params = std::make_shared<GeneratorParams>(*model);
+  auto lengths = params->p_device->Allocate<int32_t>(1);
+  auto state = model->CreateState(lengths, *params);
+
+  // Explicit prefill of 4 tokens chunks by chunk_size=2, leaving raw logits with width 2.
+  auto prompt = params->p_device->Allocate<int32_t>(4);
+  const std::array<int32_t, 4> prompt_ids{2, 3, 4, 5};
+  std::copy(prompt_ids.begin(), prompt_ids.end(), prompt.CpuSpan().begin());
+  prompt.CopyCpuToDevice();
+  state->PreparePrefill();
+  (void)state->Run(4, prompt);
+  ASSERT_NE(state->GetOutput(logits_name.c_str()), nullptr);
+  EXPECT_EQ(state->GetOutput(logits_name.c_str())->GetTensorTypeAndShapeInfo()->GetShape()[1], 2);
+
+  // Multi-token verification (without PreparePrefill) must not chunk and must retain all 4 rows,
+  // even when the final draft token shares pad_token_id.
+  auto verify = params->p_device->Allocate<int32_t>(4);
+  const std::array<int32_t, 4> verify_ids{6, 7, 8, pad_id};
+  std::copy(verify_ids.begin(), verify_ids.end(), verify.CpuSpan().begin());
+  verify.CopyCpuToDevice();
+  auto last_row = state->Run(8, verify).CopyDeviceToCpu();
+
+  OrtValue* raw_verify = state->GetOutput(logits_name.c_str());
+  ASSERT_NE(raw_verify, nullptr);
+  const auto verify_shape = raw_verify->GetTensorTypeAndShapeInfo()->GetShape();
+  ASSERT_EQ(verify_shape.size(), 3u);
+  EXPECT_EQ(verify_shape[1], 4);
+
+  const float* raw_data = raw_verify->GetTensorData<float>();
+  for (size_t v = 0; v < vocab_size; ++v) {
+    EXPECT_FLOAT_EQ(last_row[v], raw_data[3 * vocab_size + v]);
+  }
 }
 
 }  // namespace

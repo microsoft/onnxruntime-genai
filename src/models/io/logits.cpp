@@ -89,7 +89,8 @@ DeviceSpan<float> Logits::Get(bool all_tokens_valid) {
   return logits_;
 }
 
-void Logits::Update(const DeviceSpan<int32_t>& next_tokens, size_t new_kv_length) {
+void Logits::Update(const DeviceSpan<int32_t>& next_tokens, size_t new_kv_length,
+                    std::optional<ValidTokenRange> valid_token_range) {
   if (trimmed_prefill_logits_) {
     new_kv_length = 1;
   }
@@ -104,27 +105,36 @@ void Logits::Update(const DeviceSpan<int32_t>& next_tokens, size_t new_kv_length
   const bool left_padded_sliding = slide_inputs && sliding_window->alignment != "left";
   const bool right_padded = state_.params_->search.batch_size > 1 ||
                             (slide_inputs && sliding_window->alignment == "left");
-  for (int b = 0; b < state_.params_->search.batch_size; b++) {
-    if (left_padded_sliding) {
-      input_sequence_lengths[b] = static_cast<int>(new_kv_length);
-      continue;
-    }
-    // Find the first non pad token from the end
-    size_t token_index = new_kv_length;
-    bool found_non_pad = false;
-    while (token_index-- > 0) {
-      auto next_token = const_cast<DeviceSpan<int32_t>&>(next_tokens).CpuSpan()[b * new_kv_length + token_index];
-      if (next_token != model_.config_->model.pad_token_id) {
-        found_non_pad = true;
-        break;
-      }
-    }
-    if (found_non_pad) {
-      input_sequence_lengths[b] = static_cast<int>(token_index + 1);
-    } else if (right_padded) {
-      input_sequence_lengths[b] = std::min<int>(1, static_cast<int>(new_kv_length));
+  if (valid_token_range.has_value() && state_.params_->search.batch_size == 1) {
+    if (!valid_token_range->empty()) {
+      input_sequence_lengths[0] = static_cast<int>(std::min(valid_token_range->end, new_kv_length));
     } else {
-      input_sequence_lengths[b] = static_cast<int>(new_kv_length);
+      input_sequence_lengths[0] = right_padded ? std::min<int>(1, static_cast<int>(new_kv_length))
+                                               : static_cast<int>(new_kv_length);
+    }
+  } else {
+    for (int b = 0; b < state_.params_->search.batch_size; b++) {
+      if (left_padded_sliding) {
+        input_sequence_lengths[b] = static_cast<int>(new_kv_length);
+        continue;
+      }
+      // Find the first non pad token from the end
+      size_t token_index = new_kv_length;
+      bool found_non_pad = false;
+      while (token_index-- > 0) {
+        auto next_token = const_cast<DeviceSpan<int32_t>&>(next_tokens).CpuSpan()[b * new_kv_length + token_index];
+        if (next_token != model_.config_->model.pad_token_id) {
+          found_non_pad = true;
+          break;
+        }
+      }
+      if (found_non_pad) {
+        input_sequence_lengths[b] = static_cast<int>(token_index + 1);
+      } else if (right_padded) {
+        input_sequence_lengths[b] = std::min<int>(1, static_cast<int>(new_kv_length));
+      } else {
+        input_sequence_lengths[b] = static_cast<int>(new_kv_length);
+      }
     }
   }
 

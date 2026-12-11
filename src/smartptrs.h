@@ -126,6 +126,20 @@ struct DeviceSpan {
   friend struct DeviceSpan;  // All DeviceSpans are friends
 };
 
+struct ValidTokenRange {
+  size_t begin{};
+  size_t end{};
+
+  constexpr size_t size() const noexcept { return begin < end ? end - begin : 0; }
+  constexpr bool empty() const noexcept { return begin >= end; }
+
+  constexpr ValidTokenRange Slice(size_t offset, size_t width) const noexcept {
+    const size_t start = std::min(std::max(begin, offset), offset + width);
+    const size_t stop = std::min(std::max(end, offset), offset + width);
+    return {start - offset, stop - offset};
+  }
+};
+
 struct PositionInputs {
   virtual ~PositionInputs() = default;
   virtual void Add() = 0;
@@ -133,6 +147,13 @@ struct PositionInputs {
   virtual void RewindTo(size_t index) = 0;
   virtual OrtValue* GetRotaryPositionIds() { return nullptr; }
   virtual void SetRotaryPositionIds(OrtValue* positions) { (void)positions; }
+  virtual void PreparePrefill(size_t /*num_tokens*/, ValidTokenRange /*valid_range*/) {}
+  virtual void UpdatePrefillWindow(DeviceSpan<int32_t> window_tokens,
+                                   ValidTokenRange /*window_valid*/,
+                                   int total_length,
+                                   int new_length) {
+    Update(window_tokens, total_length, new_length);
+  }
 };
 
 struct BatchedSamplerState {

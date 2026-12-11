@@ -209,11 +209,12 @@ void DecoderOnlyPipelineState::SetExtraInputs(const std::vector<ExtraInput>& ext
 }
 
 void DecoderOnlyPipelineState::RunPipeline(int total_length, DeviceSpan<int32_t>& next_tokens,
-                                           DeviceSpan<int32_t> next_indices, bool is_last_chunk) {
+                                           DeviceSpan<int32_t> next_indices, bool run_lm_head,
+                                           size_t post_chunk_kv_width) {
   for (auto& pipeline_state : pipeline_states_) {
     if (first_run_ && !model_.config_->model.decoder.pipeline[pipeline_state->id_].run_on_prompt) {
       continue;
-    } else if (first_run_ && model_.config_->model.decoder.pipeline[pipeline_state->id_].is_lm_head && !is_last_chunk) {
+    } else if (first_run_ && model_.config_->model.decoder.pipeline[pipeline_state->id_].is_lm_head && !run_lm_head) {
       continue;
     } else if (!first_run_ && !model_.config_->model.decoder.pipeline[pipeline_state->id_].run_on_token_gen) {
       continue;
@@ -329,15 +330,15 @@ void DecoderOnlyPipelineState::RunPipeline(int total_length, DeviceSpan<int32_t>
     // Run the intermediate pipeline state
     pipeline_state->Run(total_length, next_tokens, next_indices);
 
-    // If there is any partial KV cache update to start, enqueue it.
+    // Commit this stage's KV cache outputs asynchronously on the worker thread.
     if (partial_kv_cache_update_record) {
       assert(key_value_cache_update_worker_thread_.has_value());
-      auto update_fn = [&key_value_cache = *key_value_cache_.get(),
+      auto commit_fn = [&key_value_cache = *key_value_cache_.get(),
                         layer_indices = partial_kv_cache_update_record->layer_indices,
-                        next_indices, total_length]() {
-        key_value_cache.PartialUpdate(next_indices, total_length, layer_indices);
+                        post_chunk_kv_width]() {
+        key_value_cache.CommitLayers(layer_indices, post_chunk_kv_width);
       };
-      partial_kv_cache_update_record->outstanding_update = key_value_cache_update_worker_thread_->Enqueue(update_fn);
+      partial_kv_cache_update_record->outstanding_update = key_value_cache_update_worker_thread_->Enqueue(commit_fn);
     }
 
     // Transfer ownership of all the non-managed outputs from the current pipeline state to the ortvalue store.
@@ -360,55 +361,110 @@ void DecoderOnlyPipelineState::RunPipeline(int total_length, DeviceSpan<int32_t>
     // This allows e.g. Qwen VL to inject vision embeddings after the embeddings stage.
     OnStageComplete(pipeline_state->id_);
   }
+
+  if (key_value_cache_ && !do_key_value_cache_partial_update_) {
+    key_value_cache_->OnRunComplete();
+  }
+}
+
+void DecoderOnlyPipelineState::WaitForPendingKeyValueCacheUpdates() {
+  for (auto& record : partial_kv_cache_update_records_) {
+    if (record.outstanding_update.valid()) {
+      record.outstanding_update.get();
+    }
+  }
 }
 
 DeviceSpan<float> DecoderOnlyPipelineState::Run(int total_length, DeviceSpan<int32_t>& next_tokens,
                                                 DeviceSpan<int32_t> next_indices) {
   DurationTrace trace{"DecoderOnlyPipelineState::Run"};
 
-  UpdateInputsOutputs(next_tokens, next_indices, total_length);
+  const size_t num_tokens = next_tokens.size();
+  const auto added_padding = std::exchange(prefill_added_padding_, std::nullopt);
+  const bool is_prefill = std::exchange(prefill_pending_, false);
+  first_run_ = is_prefill;
 
-  // first_run_ should be thought of as prompt_processing_run_.
-  // It is true only for the prompt processing part when the provided tokens are more than 1.
-  first_run_ = next_tokens.size() > 1;
-  size_t num_chunks{1};
-  size_t logits_chunk_index{0};
-  if (first_run_ && model_.config_->model.decoder.sliding_window.has_value()) {
-    const size_t window_size = static_cast<size_t>(model_.config_->model.decoder.sliding_window->window_size);
-    num_chunks = (next_tokens.size() + window_size - 1) / window_size;
+  std::optional<ValidTokenRange> valid_range;
+  if (params_->BatchBeamSize() == 1) {
+    valid_range = is_prefill
+                      ? ComputePrefillValidTokenRange(model_, next_tokens, added_padding)
+                      : ValidTokenRange{0, num_tokens};
+  }
+
+  const auto& sliding_window = model_.config_->model.decoder.sliding_window;
+  const bool slide_inputs = sliding_window.has_value() && sliding_window->slide_inputs;
+  const bool slide_prefill = is_prefill && slide_inputs;
+  size_t chunk_size = num_tokens;
+  size_t num_chunks = 1;
+  size_t logits_chunk_index = 0;
+  if (slide_prefill) {
+    chunk_size = static_cast<size_t>(sliding_window->window_size);
+    num_chunks = (num_tokens + chunk_size - 1) / chunk_size;
     logits_chunk_index = num_chunks - 1;
-    if (model_.config_->model.decoder.sliding_window->slide_inputs &&
-        model_.config_->model.decoder.sliding_window->alignment == "left") {
-      auto tokens_cpu = next_tokens.CopyDeviceToCpu();
-      size_t idx = tokens_cpu.size();
-      bool found_non_pad = false;
-      while (idx-- > 0) {
-        if (tokens_cpu[idx] != model_.config_->model.pad_token_id) {
-          found_non_pad = true;
-          break;
-        }
+    if (valid_range.has_value()) {
+      if (!valid_range->empty()) {
+        logits_chunk_index = (valid_range->end - 1) / chunk_size;
+      } else if (sliding_window->alignment == "left") {
+        logits_chunk_index = 0;
       }
-      logits_chunk_index = found_non_pad ? (idx / window_size) : 0;
+    }
+    input_ids_->PreparePrefill(num_tokens);
+    if (valid_range.has_value()) {
+      position_inputs_->PreparePrefill(num_tokens, *valid_range);
     }
   }
 
+  const bool prepare_kv_upfront = is_prefill || num_tokens != 1;
+  if (prepare_kv_upfront) {
+    WaitForPendingKeyValueCacheUpdates();
+  }
+  const bool has_pending_kv_updates =
+      do_key_value_cache_partial_update_ &&
+      std::any_of(partial_kv_cache_update_records_.begin(),
+                  partial_kv_cache_update_records_.end(),
+                  [](const PartialKeyValueCacheUpdateRecord& record) {
+                    return record.outstanding_update.valid();
+                  });
+  if (recurrent_state_) {
+    recurrent_state_->Update();
+  }
+
   DeviceSpan<float> saved_logits{};
+  int chunk_end_length = total_length - static_cast<int>(num_tokens);
   for (size_t i = 0; i < num_chunks; ++i) {
-    RunPipeline(total_length, next_tokens, next_indices, (i == logits_chunk_index));
+    const size_t chunk_offset = i * chunk_size;
+    const size_t current_chunk_size = std::min(chunk_size, num_tokens - chunk_offset);
+    auto chunk_tokens = next_tokens.subspan(chunk_offset, current_chunk_size);
+    const std::optional<ValidTokenRange> chunk_valid =
+        valid_range.has_value()
+            ? std::optional<ValidTokenRange>{valid_range->Slice(chunk_offset, current_chunk_size)}
+            : std::nullopt;
+    chunk_end_length += static_cast<int>(current_chunk_size);
+
+    input_ids_->Update(chunk_tokens, chunk_valid);
+    const size_t new_length = static_cast<size_t>(input_ids_->GetShape()[1]);
+    if (slide_prefill && chunk_valid.has_value()) {
+      position_inputs_->UpdatePrefillWindow(chunk_tokens, *chunk_valid, chunk_end_length, static_cast<int>(new_length));
+    } else {
+      position_inputs_->Update(chunk_tokens, chunk_end_length, static_cast<int>(new_length));
+    }
+    if (key_value_cache_ &&
+        (!do_key_value_cache_partial_update_ || (i == 0 && !has_pending_kv_updates))) {
+      key_value_cache_->Prepare(next_indices, chunk_end_length, new_length);
+    }
+
+    auto next_windowed_tokens = WrapTensor<int32_t>(*model_.p_device_inputs_, *input_ids_->Get());
+    logits_.Update(next_windowed_tokens, new_length, chunk_valid);
+
+    const size_t post_chunk_kv_width = (slide_prefill && i + 1 < num_chunks) ? chunk_size : size_t{1};
+    RunPipeline(chunk_end_length, next_tokens, next_indices,
+                /*run_lm_head=*/(i == logits_chunk_index),
+                post_chunk_kv_width);
 
     if (i == logits_chunk_index && logits_chunk_index + 1 < num_chunks) {
       auto chunk_logits = logits_.Get();
       saved_logits = model_.p_device_logits_->Allocate<float>(chunk_logits.size());
       saved_logits.CopyFrom(chunk_logits);
-    }
-
-    if (model_.config_->model.decoder.sliding_window.has_value() && i < num_chunks - 1) {
-      // Sliding the window over the input_ids, key_cache, and value_cache, position_ids, and attention_mask
-      input_ids_->Update(next_tokens);
-      UpdateKeyValueCache(next_indices, total_length);
-      position_inputs_->Update(next_tokens, total_length, static_cast<int>(input_ids_->GetShape()[1]));
-      logits_.Update(WrapTensor<int32_t>(*model_.p_device_inputs_, *input_ids_->Get()),
-                     static_cast<int>(input_ids_->GetShape()[1]));
     }
   }
 
@@ -428,47 +484,6 @@ DeviceSpan<float> DecoderOnlyPipelineState::Run(int total_length, DeviceSpan<int
   first_run_ = false;
 
   return saved_logits.empty() ? logits_.Get() : saved_logits;
-}
-
-void DecoderOnlyPipelineState::UpdateKeyValueCache(DeviceSpan<int32_t> beam_indices, int total_length) {
-  if (key_value_cache_) {
-    const bool outstanding_key_value_cache_partial_update =
-        do_key_value_cache_partial_update_ &&
-        std::any_of(partial_kv_cache_update_records_.rbegin(),
-                    partial_kv_cache_update_records_.rend(),
-                    [](const PartialKeyValueCacheUpdateRecord& record) {
-                      return record.outstanding_update.valid();
-                    });
-
-    if (outstanding_key_value_cache_partial_update) {
-      // If there is any outstanding partial KV cache update, don't update the KV cache here.
-    } else {
-      key_value_cache_->Update(beam_indices, total_length);
-    }
-  }
-}
-
-void DecoderOnlyPipelineState::UpdateInputsOutputs(DeviceSpan<int32_t>& next_tokens,
-                                                   DeviceSpan<int32_t> beam_indices, int total_length) {
-  input_ids_->Update(next_tokens);
-  size_t new_length = input_ids_->GetShape()[1];
-  position_inputs_->Update(next_tokens, total_length, static_cast<int>(new_length));
-  if (next_tokens.size() > 1 && do_key_value_cache_partial_update_) {
-    // Synchronize pending post-run KV cache updates so multi-token prefill continuations
-    // transition the cache back to window_size before binding pipeline stage tensors.
-    for (auto& record : partial_kv_cache_update_records_) {
-      if (record.outstanding_update.valid()) {
-        record.outstanding_update.get();
-      }
-    }
-  }
-  UpdateKeyValueCache(beam_indices, total_length);
-  if (recurrent_state_) {
-    recurrent_state_->Update();
-  }
-
-  auto next_windowed_tokens = WrapTensor<int32_t>(*model_.p_device_inputs_, *input_ids_->Get());
-  logits_.Update(next_windowed_tokens, new_length);
 }
 
 OrtValue* DecoderOnlyPipelineState::GetOutput(const char* name) {

@@ -662,6 +662,45 @@ State::State(const GeneratorParams& params, const Model& model, DeviceInterface*
   }
 }
 
+ValidTokenRange ComputePrefillValidTokenRange(const Model& model,
+                                              DeviceSpan<int32_t>& next_tokens,
+                                              std::optional<size_t> added_padding,
+                                              bool all_tokens_valid) {
+  const size_t num_tokens = next_tokens.size();
+  if (all_tokens_valid) {
+    return {0, num_tokens};
+  }
+
+  const auto& sliding_window = model.config_->model.decoder.sliding_window;
+  const bool slide_inputs = sliding_window.has_value() && sliding_window->slide_inputs;
+  if (slide_inputs && added_padding.has_value() && *added_padding > 0) {
+    const size_t pad_width = std::min(*added_padding, num_tokens);
+    if (sliding_window->alignment == "left") {
+      return {0, num_tokens - pad_width};
+    }
+    return {pad_width, num_tokens};
+  }
+
+  auto tokens_cpu = next_tokens.CopyDeviceToCpu();
+  const int32_t pad_token_id = model.config_->model.pad_token_id;
+  if (slide_inputs && sliding_window->alignment != "left") {
+    size_t begin = 0;
+    while (begin < num_tokens && tokens_cpu[begin] == pad_token_id) {
+      ++begin;
+    }
+    return {begin, num_tokens};
+  }
+
+  size_t end = num_tokens;
+  while (end > 0 && tokens_cpu[end - 1] == pad_token_id) {
+    --end;
+  }
+  if (end > 0 || slide_inputs) {
+    return {0, end};
+  }
+  return {0, num_tokens};
+}
+
 int State::GraphIdForLength(int graph_capture_length, int graph_capture_variant) {
   // Activation is additive: each successful SetActiveAdapter appends one name.
   // Replaying an older adapter set would bypass the new inputs and kernel selection.

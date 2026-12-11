@@ -43,6 +43,7 @@ struct SpeculativeDecodingState : State {
   void SetActiveAdapter(Adapters* adapters, const std::string& adapter_name) override;
   void SetRunOption(const char* key, const char* value) override;
   void SetExtraInputs(const std::vector<ExtraInput>& extra_inputs) override;
+  void PreparePrefill(std::optional<size_t> added_padding = std::nullopt) override;
 
   // Accessors for the strategy layer.
   const SpeculativeDecodingModel& spec_model() const { return model_; }

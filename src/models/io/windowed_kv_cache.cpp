@@ -184,346 +184,169 @@ void WindowedKeyValueCache::Add() {
   }
 }
 
-void WindowedKeyValueCache::SlideLayer(size_t layer_idx) {
-  const auto& layer_state = per_layer_states_[layer_idx];
-
-  const auto window_size = layer_state.window_size;
-  const auto& key_cache_shape_in = layer_state.key_cache_shape_in;
-  const auto& key_cache_shape_out = layer_state.key_cache_shape_out;
-  const auto& value_cache_shape_in = layer_state.value_cache_shape_in;
-  const auto& value_cache_shape_out = layer_state.value_cache_shape_out;
-
-  uint8_t* key_cache_in_data = key_caches_in_[layer_idx]->GetTensorMutableData<uint8_t>();
-  uint8_t* key_cache_out_data = key_caches_out_[layer_idx]->GetTensorMutableData<uint8_t>();
-
-  int64_t num_key_cache_chunks = key_cache_shape_in[0] * key_cache_shape_in[2];
-  for (int64_t j = 0; j < num_key_cache_chunks; ++j) {
-    {
-      cpu_span<uint8_t> key_cache_dst(key_cache_in_data + j * key_cache_shape_in[3],
-                                      key_cache_shape_in[3] - window_size);
-      cpu_span<uint8_t> key_cache_src(key_cache_in_data + j * key_cache_shape_in[3] + window_size,
-                                      key_cache_shape_in[3] - window_size);
-      std::copy(key_cache_src.begin(), key_cache_src.end(), key_cache_dst.begin());
-    }
-    {
-      cpu_span<uint8_t> key_cache_dst(key_cache_in_data + j * key_cache_shape_in[3] + key_cache_shape_in[3] - window_size,
-                                      window_size);
-      cpu_span<uint8_t> key_cache_src(key_cache_out_data + j * key_cache_shape_out[3],
-                                      window_size);
-      std::copy(key_cache_src.begin(), key_cache_src.end(), key_cache_dst.begin());
-    }
+void WindowedKeyValueCache::PrepareLayer(size_t layer_idx, size_t next_input_width) {
+  assert(layer_idx < layer_count_);
+  if (next_input_width != 1 && next_input_width != configured_window_size_) {
+    throw std::runtime_error("WindowedKeyValueCache only supports window_size or single-token input widths");
   }
-
-  uint8_t* value_cache_in_data = value_caches_in_[layer_idx]->GetTensorMutableData<uint8_t>();
-  uint8_t* value_cache_out_data = value_caches_out_[layer_idx]->GetTensorMutableData<uint8_t>();
-
-  for (int64_t j = 0; j < value_cache_shape_in[0]; ++j) {
-    {
-      cpu_span<uint8_t> value_cache_dst(value_cache_in_data + (j * value_cache_shape_in[2] * value_cache_shape_in[3]),
-                                        (value_cache_shape_in[2] - window_size) * value_cache_shape_in[3]);
-      cpu_span<uint8_t> value_cache_src(value_cache_in_data + (j * value_cache_shape_in[2] * value_cache_shape_in[3]) +
-                                            (window_size * value_cache_shape_in[3]),
-                                        (value_cache_shape_in[2] - window_size) * value_cache_shape_in[3]);
-      std::copy(value_cache_src.begin(), value_cache_src.end(), value_cache_dst.begin());
-    }
-    {
-      cpu_span<uint8_t> value_cache_dst(value_cache_in_data + (j * value_cache_shape_in[2] * value_cache_shape_in[3]) +
-                                            ((value_cache_shape_in[2] - window_size) * value_cache_shape_in[3]),
-                                        window_size * value_cache_shape_in[3]);
-      cpu_span<uint8_t> value_cache_src(value_cache_out_data + (j * value_cache_shape_out[2] * value_cache_shape_out[3]),
-                                        window_size * value_cache_shape_out[3]);
-      std::copy(value_cache_src.begin(), value_cache_src.end(), value_cache_dst.begin());
-    }
-  }
-}
-
-void WindowedKeyValueCache::TransitionLayerToTokenGeneration(size_t layer_idx) {
-  // Transition from prompt processing to token generation.
-  // Concatenate the last window_size elements to the end of the cache
-
-  // key_caches_in = Concat(key_caches_in[:, :, :, 1:], key_caches_out)
-  // [num_key_value_heads, 1, head_size, context_length-1] = [num_key_value_heads, 1, head_size, context_length - window_size_ - 1] +
-  //                                                         [num_key_value_heads, 1, head_size, window_size]
-  // value_cache = Concat(value_caches_in[:, :, 1:, :], value_caches_out)
-  // [num_key_value_heads, 1, context_length - 1, head_size] = [num_key_value_heads, 1, context_length - window_size - 1, head_size] +
-  //                                                           [num_key_value_heads, 1, window_size_, head_size]
 
   auto& layer_state = per_layer_states_[layer_idx];
-
-  const auto window_size = layer_state.window_size;
-  const auto& key_cache_shape_in = layer_state.key_cache_shape_in;
-  const auto& key_cache_shape_out = layer_state.key_cache_shape_out;
-  const auto& value_cache_shape_in = layer_state.value_cache_shape_in;
-  const auto& value_cache_shape_out = layer_state.value_cache_shape_out;
-
-  constexpr int updated_window_size = 1;
-
-  const auto num_key_value_heads = model_.config_->model.decoder.num_key_value_heads;
-  const auto head_size = model_.config_->model.decoder.head_size;
-  const auto context_length = model_.config_->model.context_length;
-
-  const auto updated_key_cache_shape_in = std::array<int64_t, 4>{num_key_value_heads, 1,
-                                                                 head_size,
-                                                                 context_length - updated_window_size};
-
-  const auto updated_value_cache_shape_in = std::array<int64_t, 4>{num_key_value_heads, 1,
-                                                                   context_length - updated_window_size,
-                                                                   head_size};
-
-  const auto updated_key_cache_shape_out = std::array<int64_t, 4>{num_key_value_heads, 1,
-                                                                  head_size,
-                                                                  updated_window_size};
-
-  const auto updated_value_cache_shape_out = std::array<int64_t, 4>{num_key_value_heads, 1,
-                                                                    updated_window_size,
-                                                                    head_size};
-
-  std::unique_ptr<OrtValue> key_cache = OrtValue::CreateTensor(Allocator(), updated_key_cache_shape_in, type_);
-
-  uint8_t* key_cache_data = key_cache->GetTensorMutableData<uint8_t>();
-  uint8_t* key_cache_in_data = key_caches_in_[layer_idx]->GetTensorMutableData<uint8_t>();
-  uint8_t* key_cache_out_data = key_caches_out_[layer_idx]->GetTensorMutableData<uint8_t>();
-
-  int64_t num_key_cache_chunks = updated_key_cache_shape_in[0] * updated_key_cache_shape_in[2];
-  for (int64_t j = 0; j < num_key_cache_chunks; ++j) {
-    {
-      cpu_span<uint8_t> key_cache_dst(key_cache_data + j * updated_key_cache_shape_in[3],
-                                      updated_key_cache_shape_in[3] - updated_window_size);
-      cpu_span<uint8_t> key_cache_src(key_cache_in_data + j * key_cache_shape_in[3] + updated_window_size,
-                                      key_cache_shape_in[3] - updated_window_size);
-      std::copy(key_cache_src.begin(), key_cache_src.end(), key_cache_dst.begin());
-    }
-    {
-      cpu_span<uint8_t> key_cache_dst(key_cache_data + j * updated_key_cache_shape_in[3] +
-                                          key_cache_shape_in[3] - updated_window_size,
-                                      window_size);
-      cpu_span<uint8_t> key_cache_src(key_cache_out_data + j * key_cache_shape_out[3],
-                                      window_size);
-      std::copy(key_cache_src.begin(), key_cache_src.end(), key_cache_dst.begin());
-    }
+  if (!layer_state.has_uncommitted_output && layer_state.window_size == next_input_width) {
+    return;
   }
-
-  key_caches_in_[layer_idx] = std::move(key_cache);
-  key_caches_out_[layer_idx] = OrtValue::CreateTensor(Allocator(), updated_key_cache_shape_out, type_);
-
-  std::unique_ptr<OrtValue> value_cache = OrtValue::CreateTensor(Allocator(), updated_value_cache_shape_in, type_);
-
-  uint8_t* value_cache_data = value_cache->GetTensorMutableData<uint8_t>();
-  uint8_t* value_cache_in_data = value_caches_in_[layer_idx]->GetTensorMutableData<uint8_t>();
-  uint8_t* value_cache_out_data = value_caches_out_[layer_idx]->GetTensorMutableData<uint8_t>();
-
-  for (int64_t j = 0; j < updated_value_cache_shape_in[0]; ++j) {
-    {
-      cpu_span<uint8_t> value_cache_dst(value_cache_data + (j * updated_value_cache_shape_in[2] * updated_value_cache_shape_in[3]),
-                                        (value_cache_shape_in[2] - updated_window_size) * updated_value_cache_shape_in[3]);
-      cpu_span<uint8_t> value_cache_src(value_cache_in_data + (j * value_cache_shape_in[2] * value_cache_shape_in[3]) +
-                                            (updated_window_size * value_cache_shape_in[3]),
-                                        (value_cache_shape_in[2] - updated_window_size) * value_cache_shape_in[3]);
-      std::copy(value_cache_src.begin(), value_cache_src.end(), value_cache_dst.begin());
-    }
-    {
-      cpu_span<uint8_t> value_cache_dst(value_cache_data + (j * updated_value_cache_shape_in[2] * updated_value_cache_shape_in[3]) +
-                                            ((value_cache_shape_in[2] - updated_window_size) * updated_value_cache_shape_in[3]),
-                                        value_cache_shape_out[2] * value_cache_shape_out[3]);
-      cpu_span<uint8_t> value_cache_src(value_cache_out_data + (j * value_cache_shape_out[2] * value_cache_shape_out[3]),
-                                        value_cache_shape_out[2] * value_cache_shape_out[3]);
-      std::copy(value_cache_src.begin(), value_cache_src.end(), value_cache_dst.begin());
-    }
-  }
-
-  value_caches_in_[layer_idx] = std::move(value_cache);
-  value_caches_out_[layer_idx] = OrtValue::CreateTensor(Allocator(), updated_value_cache_shape_out, type_);
-
-  // update values in per-layer state
-  layer_state.window_size = updated_window_size;
-  layer_state.key_cache_shape_in = updated_key_cache_shape_in;
-  layer_state.value_cache_shape_in = updated_value_cache_shape_in;
-  layer_state.key_cache_shape_out = updated_key_cache_shape_out;
-  layer_state.value_cache_shape_out = updated_value_cache_shape_out;
-
-  state_.inputs_[input_index_ + 2 * layer_idx] = key_caches_in_[layer_idx].get();
-  state_.inputs_[input_index_ + 2 * layer_idx + 1] = value_caches_in_[layer_idx].get();
-  state_.outputs_[output_index_ + 2 * layer_idx] = key_caches_out_[layer_idx].get();
-  state_.outputs_[output_index_ + 2 * layer_idx + 1] = value_caches_out_[layer_idx].get();
-}
-
-void WindowedKeyValueCache::TransitionLayerToPrefill(size_t layer_idx) {
-  auto& layer_state = per_layer_states_[layer_idx];
-
-  const auto updated_window_size = static_cast<int64_t>(configured_window_size_);
-  const auto& key_cache_shape_in = layer_state.key_cache_shape_in;
-  const auto& key_cache_shape_out = layer_state.key_cache_shape_out;
-  const auto& value_cache_shape_in = layer_state.value_cache_shape_in;
-  const auto& value_cache_shape_out = layer_state.value_cache_shape_out;
 
   const auto num_key_value_heads = model_.config_->model.decoder.num_key_value_heads;
   const auto head_size = model_.config_->model.decoder.head_size;
   const auto context_length = model_.config_->model.context_length;
   const auto pad_value = static_cast<uint8_t>(model_.config_->model.decoder.sliding_window->pad_value);
 
-  const auto updated_key_cache_shape_in = std::array<int64_t, 4>{
-      num_key_value_heads, 1, head_size, context_length - updated_window_size};
-  const auto updated_value_cache_shape_in = std::array<int64_t, 4>{
-      num_key_value_heads, 1, context_length - updated_window_size, head_size};
-  const auto updated_key_cache_shape_out = std::array<int64_t, 4>{
-      num_key_value_heads, 1, head_size, updated_window_size};
-  const auto updated_value_cache_shape_out = std::array<int64_t, 4>{
-      num_key_value_heads, 1, updated_window_size, head_size};
+  const int64_t in_len = layer_state.key_cache_shape_in[3];
+  const int64_t out_capacity = layer_state.key_cache_shape_out[3];
+  const int64_t out_len = layer_state.has_uncommitted_output ? out_capacity : int64_t{0};
+  const int64_t target_out_len = static_cast<int64_t>(next_input_width);
+  const int64_t target_in_len = context_length - target_out_len;
 
-  // When a post-run pipeline PartialUpdate already folded key_caches_out_ into key_caches_in_,
-  // all resident entries already sit at the tail of key_caches_in_.
-  const int64_t out_width = layer_state.output_committed ? int64_t{0} : key_cache_shape_out[3];
-  const int64_t kept_from_in = updated_key_cache_shape_in[3] - out_width;
-  const int64_t drop_from_in = key_cache_shape_in[3] - kept_from_in;
+  // Keep the newest entries from (key_caches_in_ ++ uncommitted key_caches_out_) that fit in target_in_len.
+  const int64_t available = in_len + out_len;
+  int64_t leading_pad = 0;
+  int64_t kept_from_out = 0;
+  int64_t kept_from_in = 0;
+  int64_t drop_from_in = 0;
+  if (available >= target_in_len) {
+    kept_from_out = std::min(out_len, target_in_len);
+    kept_from_in = target_in_len - kept_from_out;
+    drop_from_in = in_len - kept_from_in;
+  } else {
+    leading_pad = target_in_len - available;
+    kept_from_out = out_len;
+    kept_from_in = in_len;
+  }
 
-  std::unique_ptr<OrtValue> key_cache = OrtValue::CreateTensor(Allocator(), updated_key_cache_shape_in, type_);
-  uint8_t* key_cache_data = key_cache->GetTensorMutableData<uint8_t>();
-  uint8_t* key_cache_in_data = key_caches_in_[layer_idx]->GetTensorMutableData<uint8_t>();
-  uint8_t* key_cache_out_data = key_caches_out_[layer_idx]->GetTensorMutableData<uint8_t>();
+  const bool same_shape = (layer_state.window_size == next_input_width);
+  const CacheTensorShape updated_key_shape_in{num_key_value_heads, 1, head_size, target_in_len};
+  const CacheTensorShape updated_key_shape_out{num_key_value_heads, 1, head_size, target_out_len};
+  const CacheTensorShape updated_val_shape_in{num_key_value_heads, 1, target_in_len, head_size};
+  const CacheTensorShape updated_val_shape_out{num_key_value_heads, 1, target_out_len, head_size};
 
-  const int64_t num_key_cache_chunks = updated_key_cache_shape_in[0] * updated_key_cache_shape_in[2];
-  for (int64_t j = 0; j < num_key_cache_chunks; ++j) {
-    cpu_span<uint8_t> key_dst_prefix(key_cache_data + j * updated_key_cache_shape_in[3], kept_from_in);
-    cpu_span<uint8_t> key_src_prefix(key_cache_in_data + j * key_cache_shape_in[3] + drop_from_in, kept_from_in);
-    std::copy(key_src_prefix.begin(), key_src_prefix.end(), key_dst_prefix.begin());
+  std::unique_ptr<OrtValue> new_key_in;
+  std::unique_ptr<OrtValue> new_val_in;
+  uint8_t* key_in_src = key_caches_in_[layer_idx]->GetTensorMutableData<uint8_t>();
+  uint8_t* key_out_src = key_caches_out_[layer_idx]->GetTensorMutableData<uint8_t>();
+  uint8_t* val_in_src = value_caches_in_[layer_idx]->GetTensorMutableData<uint8_t>();
+  uint8_t* val_out_src = value_caches_out_[layer_idx]->GetTensorMutableData<uint8_t>();
+  uint8_t* key_dst = key_in_src;
+  uint8_t* val_dst = val_in_src;
 
-    if (out_width > 0) {
-      cpu_span<uint8_t> key_dst_suffix(key_cache_data + j * updated_key_cache_shape_in[3] + kept_from_in, out_width);
-      cpu_span<uint8_t> key_src_suffix(key_cache_out_data + j * out_width, out_width);
-      std::copy(key_src_suffix.begin(), key_src_suffix.end(), key_dst_suffix.begin());
+  if (!same_shape) {
+    new_key_in = OrtValue::CreateTensor(Allocator(), updated_key_shape_in, type_);
+    new_val_in = OrtValue::CreateTensor(Allocator(), updated_val_shape_in, type_);
+    key_dst = new_key_in->GetTensorMutableData<uint8_t>();
+    val_dst = new_val_in->GetTensorMutableData<uint8_t>();
+  }
+
+  const int64_t num_key_chunks = num_key_value_heads * head_size;
+  const int64_t out_skip = out_len - kept_from_out;
+  for (int64_t j = 0; j < num_key_chunks; ++j) {
+    uint8_t* dst_row = key_dst + j * target_in_len;
+    if (leading_pad > 0) {
+      std::fill_n(dst_row, leading_pad, pad_value);
+    }
+    if (kept_from_in > 0) {
+      const uint8_t* src_in = key_in_src + j * in_len + drop_from_in;
+      std::copy_n(src_in, kept_from_in, dst_row + leading_pad);
+    }
+    if (kept_from_out > 0) {
+      const uint8_t* src_out = key_out_src + j * out_capacity + out_skip;
+      std::copy_n(src_out, kept_from_out, dst_row + leading_pad + kept_from_in);
     }
   }
 
-  key_caches_in_[layer_idx] = std::move(key_cache);
-  key_caches_out_[layer_idx] = OrtValue::CreateTensor(Allocator(), updated_key_cache_shape_out, type_);
-  std::fill_n(key_caches_out_[layer_idx]->GetTensorMutableData<uint8_t>(),
-              ElementCountFromShape(updated_key_cache_shape_out), pad_value);
-
-  std::unique_ptr<OrtValue> value_cache = OrtValue::CreateTensor(Allocator(), updated_value_cache_shape_in, type_);
-  uint8_t* value_cache_data = value_cache->GetTensorMutableData<uint8_t>();
-  uint8_t* value_cache_in_data = value_caches_in_[layer_idx]->GetTensorMutableData<uint8_t>();
-  uint8_t* value_cache_out_data = value_caches_out_[layer_idx]->GetTensorMutableData<uint8_t>();
-
-  for (int64_t j = 0; j < updated_value_cache_shape_in[0]; ++j) {
-    cpu_span<uint8_t> val_dst_prefix(
-        value_cache_data + j * updated_value_cache_shape_in[2] * updated_value_cache_shape_in[3],
-        kept_from_in * updated_value_cache_shape_in[3]);
-    cpu_span<uint8_t> val_src_prefix(
-        value_cache_in_data + (j * value_cache_shape_in[2] + drop_from_in) * value_cache_shape_in[3],
-        kept_from_in * value_cache_shape_in[3]);
-    std::copy(val_src_prefix.begin(), val_src_prefix.end(), val_dst_prefix.begin());
-
-    if (out_width > 0) {
-      cpu_span<uint8_t> val_dst_suffix(
-          value_cache_data + (j * updated_value_cache_shape_in[2] + kept_from_in) * updated_value_cache_shape_in[3],
-          out_width * updated_value_cache_shape_in[3]);
-      cpu_span<uint8_t> val_src_suffix(
-          value_cache_out_data + j * value_cache_shape_out[2] * value_cache_shape_out[3],
-          out_width * value_cache_shape_out[3]);
-      std::copy(val_src_suffix.begin(), val_src_suffix.end(), val_dst_suffix.begin());
+  for (int64_t j = 0; j < num_key_value_heads; ++j) {
+    uint8_t* dst_head = val_dst + j * target_in_len * head_size;
+    if (leading_pad > 0) {
+      std::fill_n(dst_head, leading_pad * head_size, pad_value);
+    }
+    if (kept_from_in > 0) {
+      const uint8_t* src_in = val_in_src + (j * in_len + drop_from_in) * head_size;
+      std::copy_n(src_in, kept_from_in * head_size, dst_head + leading_pad * head_size);
+    }
+    if (kept_from_out > 0) {
+      const uint8_t* src_out = val_out_src + (j * out_capacity + out_skip) * head_size;
+      std::copy_n(src_out, kept_from_out * head_size, dst_head + (leading_pad + kept_from_in) * head_size);
     }
   }
 
-  value_caches_in_[layer_idx] = std::move(value_cache);
-  value_caches_out_[layer_idx] = OrtValue::CreateTensor(Allocator(), updated_value_cache_shape_out, type_);
-  std::fill_n(value_caches_out_[layer_idx]->GetTensorMutableData<uint8_t>(),
-              ElementCountFromShape(updated_value_cache_shape_out), pad_value);
+  if (!same_shape) {
+    key_caches_in_[layer_idx] = std::move(new_key_in);
+    key_caches_out_[layer_idx] = OrtValue::CreateTensor(Allocator(), updated_key_shape_out, type_);
+    std::fill_n(key_caches_out_[layer_idx]->GetTensorMutableData<uint8_t>(),
+                ElementCountFromShape(updated_key_shape_out), pad_value);
 
-  layer_state.window_size = configured_window_size_;
-  layer_state.key_cache_shape_in = updated_key_cache_shape_in;
-  layer_state.value_cache_shape_in = updated_value_cache_shape_in;
-  layer_state.key_cache_shape_out = updated_key_cache_shape_out;
-  layer_state.value_cache_shape_out = updated_value_cache_shape_out;
+    value_caches_in_[layer_idx] = std::move(new_val_in);
+    value_caches_out_[layer_idx] = OrtValue::CreateTensor(Allocator(), updated_val_shape_out, type_);
+    std::fill_n(value_caches_out_[layer_idx]->GetTensorMutableData<uint8_t>(),
+                ElementCountFromShape(updated_val_shape_out), pad_value);
 
-  state_.inputs_[input_index_ + 2 * layer_idx] = key_caches_in_[layer_idx].get();
-  state_.inputs_[input_index_ + 2 * layer_idx + 1] = value_caches_in_[layer_idx].get();
-  state_.outputs_[output_index_ + 2 * layer_idx] = key_caches_out_[layer_idx].get();
-  state_.outputs_[output_index_ + 2 * layer_idx + 1] = value_caches_out_[layer_idx].get();
+    layer_state.window_size = next_input_width;
+    layer_state.key_cache_shape_in = updated_key_shape_in;
+    layer_state.key_cache_shape_out = updated_key_shape_out;
+    layer_state.value_cache_shape_in = updated_val_shape_in;
+    layer_state.value_cache_shape_out = updated_val_shape_out;
+
+    state_.inputs_[input_index_ + 2 * layer_idx] = key_caches_in_[layer_idx].get();
+    state_.inputs_[input_index_ + 2 * layer_idx + 1] = value_caches_in_[layer_idx].get();
+    state_.outputs_[output_index_ + 2 * layer_idx] = key_caches_out_[layer_idx].get();
+    state_.outputs_[output_index_ + 2 * layer_idx + 1] = value_caches_out_[layer_idx].get();
+  }
+
+  layer_state.has_uncommitted_output = false;
 }
 
-void WindowedKeyValueCache::UpdateLayer(DeviceSpan<int32_t> /*beam_indices*/, int total_length, size_t layer_idx) {
-  assert(layer_idx < layer_count_);
-  if (total_length <= 0) {
-    throw std::runtime_error("WindowedKeyValueCache requires a positive total_length");
-  }
-
-  auto& layer_state = per_layer_states_[layer_idx];
-
-  if (layer_state.is_first_update) {
-    layer_state.is_first_update = false;
-    layer_state.processed_length = total_length;
-    layer_state.output_committed = false;
-    if (total_length == 1) {
-      layer_state.num_windows = 1;
-      layer_state.window_index = 1;
-      TransitionLayerToTokenGeneration(layer_idx);
-      return;
-    }
-    if (static_cast<size_t>(total_length) % configured_window_size_ != 0) {
-      throw std::runtime_error("WindowedKeyValueCache prefill length must be a multiple of sliding_window.window_size");
-    }
-    layer_state.num_windows = static_cast<size_t>(total_length) / configured_window_size_;
-    layer_state.window_index = 1;
+void WindowedKeyValueCache::Prepare(DeviceSpan<int32_t> /*beam_indices*/, int /*total_length*/, size_t next_input_width) {
+  const bool needs_work = std::any_of(per_layer_states_.begin(), per_layer_states_.end(),
+                                      [next_input_width](const LayerState& layer_state) {
+                                        return layer_state.has_uncommitted_output ||
+                                               layer_state.window_size != next_input_width;
+                                      });
+  if (!needs_work) {
     return;
   }
 
-  if (layer_state.window_index < layer_state.num_windows) {
-    SlideLayer(layer_idx);
-    ++layer_state.window_index;
-    layer_state.output_committed = false;
-    return;
-  }
+  ThreadPool thread_pool{layer_count_};
+  thread_pool.Compute([&](size_t layer_idx) {
+    PrepareLayer(layer_idx, next_input_width);
+  });
+}
 
-  const int incoming = total_length - layer_state.processed_length;
-  if (incoming == 0) {
-    if (layer_state.output_committed) {
-      return;
-    }
-    if (layer_state.window_size == configured_window_size_) {
-      TransitionLayerToTokenGeneration(layer_idx);
-    } else {
-      SlideLayer(layer_idx);
-    }
-    layer_state.output_committed = true;
-    return;
+void WindowedKeyValueCache::OnRunComplete() {
+  for (auto& layer_state : per_layer_states_) {
+    layer_state.has_uncommitted_output = true;
   }
-  if (incoming == 1) {
-    layer_state.processed_length = total_length;
-    if (layer_state.window_size == 1) {
-      SlideLayer(layer_idx);
-      ++layer_state.window_index;
-    } else {
-      TransitionLayerToTokenGeneration(layer_idx);
-      layer_state.output_committed = false;
-    }
-    return;
-  }
-  if (incoming > 0 && static_cast<size_t>(incoming) % configured_window_size_ == 0) {
-    layer_state.processed_length = total_length;
-    layer_state.num_windows = static_cast<size_t>(incoming) / configured_window_size_;
-    layer_state.window_index = 1;
-    if (layer_state.window_size == configured_window_size_) {
-      SlideLayer(layer_idx);
-    } else {
-      TransitionLayerToPrefill(layer_idx);
-    }
-    layer_state.output_committed = false;
-    return;
-  }
+}
 
-  throw std::runtime_error("WindowedKeyValueCache received unsupported sequence length step");
+void WindowedKeyValueCache::CommitLayers(std::span<const size_t> layer_indices, size_t next_input_width) {
+  if (layer_indices.empty()) {
+    return;
+  }
+  ThreadPool thread_pool{layer_indices.size()};
+  thread_pool.Compute([&](size_t i) {
+    const size_t layer_idx = layer_indices[i];
+    per_layer_states_[layer_idx].has_uncommitted_output = true;
+    PrepareLayer(layer_idx, next_input_width);
+  });
 }
 
 void WindowedKeyValueCache::Update(DeviceSpan<int32_t> beam_indices, int current_length) {
-  PartialUpdate(beam_indices, current_length, all_layer_indices_);
+  if (current_length <= 0) {
+    throw std::runtime_error("WindowedKeyValueCache requires a positive total_length");
+  }
+  const size_t width = (current_length == 1) ? size_t{1} : configured_window_size_;
+  Prepare(beam_indices, current_length, width);
 }
 
-void WindowedKeyValueCache::PartialUpdate(DeviceSpan<int32_t> beam_indices, int total_length,
+void WindowedKeyValueCache::PartialUpdate(DeviceSpan<int32_t> /*beam_indices*/, int /*total_length*/,
                                           std::span<const size_t> layer_indices) {
-  ThreadPool thread_pool{layer_indices.size()};
-  thread_pool.Compute([&](size_t i) {
-    UpdateLayer(beam_indices, total_length, layer_indices[i]);
-  });
+  CommitLayers(layer_indices, size_t{1});
 }
 
 }  // namespace Generators

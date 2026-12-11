@@ -138,7 +138,7 @@ struct Generator : LeakChecked<Generator> {
 
   bool IsDone();
   size_t TokenCount() const;
-  void AppendTokens(cpu_span<const int32_t> input_ids);
+  void AppendTokens(cpu_span<const int32_t> input_ids, bool is_prefill = true);
   // Internal continuous-decoding path for tokens already resident on the model device.
   void AppendTokens(DeviceSpan<int32_t> input_ids);
   void GenerateNextToken();
@@ -189,7 +189,7 @@ struct Generator : LeakChecked<Generator> {
   GenerationTelemetry generation_telemetry_;
   void LogGeneratorCreate(const GeneratorParams& params);
   size_t PaddedInputIdsSize(size_t input_ids_count) const;
-  DeviceSpan<int32_t> AllocateInputIdsOnDevice(cpu_span<const int32_t> input_ids);
+  DeviceSpan<int32_t> AllocateInputIdsOnDevice(cpu_span<const int32_t> input_ids, bool pad_to_window = true);
   void ComputeLogits(DeviceSpan<int32_t> next_tokens);
   void RunGeneratedToken();
   DeviceSpan<float> RunWithRopeCache(DeviceSpan<int32_t> next_tokens);

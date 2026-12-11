@@ -76,10 +76,13 @@ struct DecoderOnly_State : State {
 
  private:
   DeviceSpan<float> RunWithChunking(int total_length, DeviceSpan<int32_t>& next_tokens,
-                                    DeviceSpan<int32_t> next_indices, size_t chunk_size, bool all_tokens_valid);
+                                    DeviceSpan<int32_t> next_indices, size_t chunk_size,
+                                    std::optional<ValidTokenRange> valid_range,
+                                    bool all_tokens_valid);
 
   void UpdateInputsOutputs(DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> beam_indices, int total_length,
-                           DeviceSpan<int32_t> position_tokens = {});
+                           std::optional<ValidTokenRange> valid_range = std::nullopt,
+                           bool is_sliding_prefill = false);
 
   const DecoderOnly_Model& model_;
 

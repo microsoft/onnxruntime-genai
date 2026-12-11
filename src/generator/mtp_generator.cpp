@@ -280,7 +280,7 @@ int32_t MtpGenerator::DraftHeadStep(int32_t token, bool need_draft) {
   // chained step, and return the greedy draft for the token after `token`.
   std::array<int32_t, 1> tok{token};
   mtp_->state_->SetRotaryPositionIds(main_->state_->GetRotaryPositionIds());
-  mtp_->AppendTokens(cpu_span<const int32_t>(tok));
+  mtp_->AppendTokens(cpu_span<const int32_t>(tok), /*is_prefill=*/false);
   stats_.draft_forward_passes++;
   ++head_len_;
 
@@ -369,7 +369,7 @@ int32_t MtpGenerator::DraftHeadStepMulti(const int32_t* tokens, int count) {
   // `count` tokens to the head KV; only the last row's logits are needed (the draft for the token
   // after tokens[count-1]) -- the earlier rows exist purely to re-materialize the accepted drafts.
   mtp_->state_->SetRotaryPositionIds(main_->state_->GetRotaryPositionIds());
-  mtp_->AppendTokens(cpu_span<const int32_t>(tokens, static_cast<size_t>(count)));
+  mtp_->AppendTokens(cpu_span<const int32_t>(tokens, static_cast<size_t>(count)), /*is_prefill=*/false);
   stats_.draft_forward_passes++;
   head_len_ += static_cast<size_t>(count);
 
@@ -402,7 +402,7 @@ int32_t MtpGenerator::DraftHeadStepSample(int32_t token, int k) {
   // min(1, p(d)/q(d)) acceptance test with a cheap sparse probability lookup.
   std::array<int32_t, 1> tok{token};
   mtp_->state_->SetRotaryPositionIds(main_->state_->GetRotaryPositionIds());
-  mtp_->AppendTokens(cpu_span<const int32_t>(tok));
+  mtp_->AppendTokens(cpu_span<const int32_t>(tok), /*is_prefill=*/false);
   stats_.draft_forward_passes++;
   ++head_len_;
 
@@ -584,7 +584,7 @@ int32_t MtpGenerator::DraftNextToken(OrtValue* /*unused*/, int32_t token, bool n
   mtp_->SetHiddenStates(hidden_slice_);
   std::array<int32_t, 1> tok{token};
   mtp_->state_->SetRotaryPositionIds(main_->state_->GetRotaryPositionIds());
-  mtp_->AppendTokens(cpu_span<const int32_t>(tok));
+  mtp_->AppendTokens(cpu_span<const int32_t>(tok), /*is_prefill=*/false);
   stats_.draft_forward_passes++;
   if (!need_draft) {
     // KV-advance only (e.g. after an accepted draft): skip the full-vocab argmax + stream sync.
@@ -609,7 +609,7 @@ int32_t MtpGenerator::DraftTwo(OrtValue* hidden, int32_t tok0, int32_t tok1) {
   mtp_->SetHiddenStates(hidden_slice2_);
   std::array<int32_t, 2> toks{tok0, tok1};
   mtp_->state_->SetRotaryPositionIds(main_->state_->GetRotaryPositionIds());
-  mtp_->AppendTokens(cpu_span<const int32_t>(toks));
+  mtp_->AppendTokens(cpu_span<const int32_t>(toks), /*is_prefill=*/false);
   stats_.draft_forward_passes++;
   auto logits_span = mtp_->GetLogits();  // fp32, last token, [1, V]
   int32_t draft = 0;
@@ -765,7 +765,7 @@ void MtpGenerator::GenerateStepSingle(int32_t t) {
   // 2. Snapshot the recurrent state at length L, then verify [t, d] in a single main forward.
   main_->SnapshotState();
   std::array<int32_t, 2> verify{t, d};
-  main_->AppendTokens(cpu_span<const int32_t>(verify));
+  main_->AppendTokens(cpu_span<const int32_t>(verify), /*is_prefill=*/false);
   stats_.target_forward_passes++;
 
   // Argmax both verify rows on-device in one launch: row 0 = main's real token after t,
@@ -800,7 +800,7 @@ void MtpGenerator::GenerateStepSingle(int32_t t) {
     stats_.correction_tokens++;
     main_->RewindToLength(length_);
     std::array<int32_t, 1> rerun{t};
-    main_->AppendTokens(cpu_span<const int32_t>(rerun));
+    main_->AppendTokens(cpu_span<const int32_t>(rerun), /*is_prefill=*/false);
     stats_.target_forward_passes++;
     OrtValue* hidden = main_->state_->GetOutput(
         main_model_.config_->model.mtp.main_hidden_states.c_str());
@@ -919,7 +919,7 @@ void MtpGenerator::GenerateStepMulti(int32_t t) {
   } else {
     verify_tokens_[0] = t;
     for (int k = 0; k < N; ++k) verify_tokens_[k + 1] = drafts_[k];
-    main_->AppendTokens(cpu_span<const int32_t>(verify_tokens_.data(), N + 1));
+    main_->AppendTokens(cpu_span<const int32_t>(verify_tokens_.data(), N + 1), /*is_prefill=*/false);
   }
   stats_.target_forward_passes++;
   ArgmaxMainRows(0, N + 1, verify_argmax_.data());  // main's real token after each verify position
@@ -1003,7 +1003,7 @@ void MtpGenerator::GenerateStepMulti(int32_t t) {
     main_->RewindToLength(length_);
     verify_tokens_[0] = t;
     for (int k = 0; k < a; ++k) verify_tokens_[k + 1] = drafts_[k];
-    main_->AppendTokens(cpu_span<const int32_t>(verify_tokens_.data(), a + 1));
+    main_->AppendTokens(cpu_span<const int32_t>(verify_tokens_.data(), a + 1), /*is_prefill=*/false);
     stats_.target_forward_passes++;
     OrtValue* rhidden = main_->state_->GetOutput(hs_name.c_str());
     ArgmaxMainRows(a, 1, &next_token_);         // main's token after the committed prefix
@@ -1048,7 +1048,7 @@ void MtpGenerator::GenerateStepMultiSample(int32_t t) {
   if (!direct_commit || main_->state_->CropRequiresSnapshot()) main_->SnapshotState();
   verify_tokens_[0] = t;
   for (int k = 0; k < N; ++k) verify_tokens_[k + 1] = drafts_[k];
-  main_->AppendTokens(cpu_span<const int32_t>(verify_tokens_.data(), N + 1));
+  main_->AppendTokens(cpu_span<const int32_t>(verify_tokens_.data(), N + 1), /*is_prefill=*/false);
   stats_.target_forward_passes++;
   OrtValue* vhidden = main_->state_->GetOutput(hs_name.c_str());
 
@@ -1128,7 +1128,7 @@ void MtpGenerator::GenerateStepMultiSample(int32_t t) {
     CopyHiddenRows(vhidden, 0, a, hbuf.GetByteSpan());
     mtp_->SetHiddenStates(refeed_multi_[a]);
     mtp_->state_->SetRotaryPositionIds(main_->state_->GetRotaryPositionIds());
-    mtp_->AppendTokens(cpu_span<const int32_t>(drafts_.data(), a));  // d0..d_{a-1} with main hiddens
+    mtp_->AppendTokens(cpu_span<const int32_t>(drafts_.data(), a), /*is_prefill=*/false);  // d0..d_{a-1} with main hiddens
     stats_.draft_forward_passes++;
     head_len_ = head_start + 1 + static_cast<size_t>(a);
   }
@@ -1164,7 +1164,7 @@ void MtpGenerator::GenerateStepMultiSample(int32_t t) {
     main_->RewindToLength(length_);
     verify_tokens_[0] = t;
     for (int k = 0; k < a; ++k) verify_tokens_[k + 1] = drafts_[k];
-    main_->AppendTokens(cpu_span<const int32_t>(verify_tokens_.data(), a + 1));
+    main_->AppendTokens(cpu_span<const int32_t>(verify_tokens_.data(), a + 1), /*is_prefill=*/false);
     stats_.target_forward_passes++;
     OrtValue* rhidden = main_->state_->GetOutput(hs_name.c_str());
     next_token_ = correction;

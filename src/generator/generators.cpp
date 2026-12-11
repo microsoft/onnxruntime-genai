@@ -753,8 +753,8 @@ size_t Generator::PaddedInputIdsSize(size_t input_ids_count) const {
   return (input_ids_count + window_size - 1) / window_size * window_size;
 }
 
-DeviceSpan<int32_t> Generator::AllocateInputIdsOnDevice(cpu_span<const int32_t> input_ids) {
-  const size_t padded_input_ids_size = PaddedInputIdsSize(input_ids.size());
+DeviceSpan<int32_t> Generator::AllocateInputIdsOnDevice(cpu_span<const int32_t> input_ids, bool pad_to_window) {
+  const size_t padded_input_ids_size = pad_to_window ? PaddedInputIdsSize(input_ids.size()) : input_ids.size();
   auto input_ids_device = state_->params_->p_device->Allocate<int32_t>(padded_input_ids_size);
   auto cpu_span = input_ids_device.CpuSpan();
   auto padding_begin = cpu_span.begin();
@@ -774,13 +774,13 @@ void Generator::ThrowIfAppendExceedsMaxLength(size_t input_ids_count) {
     throw std::runtime_error("input_ids size (" + std::to_string(input_ids_count) + ") + current sequence length (" + std::to_string(search_->GetSequenceLength()) + ") exceeds max length (" + std::to_string(state_->params_->search.max_length) + ")");
 }
 
-void Generator::AppendTokens(cpu_span<const int32_t> input_ids) {
+void Generator::AppendTokens(cpu_span<const int32_t> input_ids, bool is_prefill) {
   DurationTrace trace{"Generator::AppendTokens"};
 
   ThrowErrorIfSessionTerminated(state_->session_terminated_);
   if (input_ids.size() == 0)
     throw std::runtime_error("input_ids is empty");
-  ThrowIfAppendExceedsMaxLength(PaddedInputIdsSize(input_ids.size()));
+  ThrowIfAppendExceedsMaxLength(is_prefill ? PaddedInputIdsSize(input_ids.size()) : input_ids.size());
   if (search_->GetSequenceLength() != 0 && state_->params_->search.batch_size > 1)
     throw std::runtime_error("AppendTokens can only be called once for batch_size > 1. To call AppendTokens again, use RewindToLength(0)");
 
@@ -822,10 +822,16 @@ void Generator::AppendTokens(cpu_span<const int32_t> input_ids) {
   strategy_->PrepareForAppend(*this);
   RunGeneratedToken();
   // Running the last generated token can append the tokens the grammar forces after it.
-  ThrowIfAppendExceedsMaxLength(PaddedInputIdsSize(input_ids.size()));
+  const size_t padded_input_ids_size = is_prefill ? PaddedInputIdsSize(input_ids.size()) : input_ids.size();
+  ThrowIfAppendExceedsMaxLength(padded_input_ids_size);
   state_->StartTurn();
+  if (is_prefill) {
+    state_->PreparePrefill(padded_input_ids_size > input_ids.size()
+                               ? std::optional<size_t>{padded_input_ids_size - input_ids.size()}
+                               : std::nullopt);
+  }
 
-  auto input_ids_device = AllocateInputIdsOnDevice(input_ids);
+  auto input_ids_device = AllocateInputIdsOnDevice(input_ids, /*pad_to_window=*/is_prefill);
   computed_logits_ = false;
   if (auto* bolt = dynamic_cast<NemotronBoltState*>(state_.get())) {
     bolt->Prefill(input_ids);
@@ -972,6 +978,10 @@ void Generator::ComputeLogits(DeviceSpan<int32_t> next_tokens) {
       search_->AppendTokens(forced_tokens);
 
       std::span<int32_t> new_next_token_span{ff_tokens};
+      const size_t padded_ff_size = PaddedInputIdsSize(new_next_token_span.size());
+      state_->PreparePrefill(padded_ff_size > new_next_token_span.size()
+                                 ? std::optional<size_t>{padded_ff_size - new_next_token_span.size()}
+                                 : std::nullopt);
       auto new_next_token = AllocateInputIdsOnDevice(new_next_token_span);
       logits = RunWithRopeCache(new_next_token);
       if (g_log.enabled && g_log.model_logits) {
@@ -998,6 +1008,7 @@ DeviceSpan<float> Generator::RunWithRopeCache(DeviceSpan<int32_t> next_tokens) {
   if (replay) {
     // Rebuild only model state: search, sampling, guidance and usage already contain these tokens.
     state_->RewindTo(0);
+    state_->PreparePrefill();
     next_tokens = search_->GetSequence(0);
     next_tokens.CopyDeviceToCpu();
   }

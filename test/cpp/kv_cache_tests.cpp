@@ -377,6 +377,16 @@ TEST(KvCacheTests, DecoderOnlyPipelineDrainsAsyncPartialUpdateAcrossContinuation
       gen->GenerateNextToken();  // 8
       auto seq = gen->GetSequence(0).CopyDeviceToCpu();
       EXPECT_EQ(seq.back(), 8);
+
+      // 4. Real trailing token equal to pad_token_id (0) stays unmasked when Generator adds window padding.
+      auto gen_pad_token = Generators::CreateGenerator(*base_model, *params);
+      const std::array<int32_t, 2> eos_prompt{4, 0};
+      gen_pad_token->AppendTokens(eos_prompt);
+      logits = gen_pad_token->GetLogits().CopyDeviceToCpu();
+      EXPECT_FLOAT_EQ(logits[0], 0.0f);
+      EXPECT_FLOAT_EQ(logits[1], 1.0f);
+      EXPECT_FLOAT_EQ(logits[2], 40.0f);
+      EXPECT_FLOAT_EQ(logits[3], 30.0f);
     }
   };
 

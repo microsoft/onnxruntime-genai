@@ -41,6 +41,19 @@ struct KeyValueCache {
 
   virtual bool IsModelManaged() const { return false; }
 
+  virtual void Prepare(DeviceSpan<int32_t> beam_indices, int total_length, size_t next_input_width) {
+    (void)next_input_width;
+    Update(beam_indices, total_length);
+  }
+
+  virtual void OnRunComplete() {}
+
+  virtual void CommitLayers(std::span<const size_t> layer_indices, size_t next_input_width) {
+    (void)layer_indices;
+    (void)next_input_width;
+    throw std::runtime_error("CommitLayers is not supported.");
+  }
+
   virtual void PartialUpdate(DeviceSpan<int32_t> beam_indices, int total_length,
                              std::span<const size_t> layer_indices_to_update) {
     throw std::runtime_error("PartialUpdate is not supported.");

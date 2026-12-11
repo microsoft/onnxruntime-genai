@@ -231,7 +231,7 @@ void Qwen2_5_VL_PipelineState::SetRunOption(const char* key, const char* value) 
 
 DeviceSpan<float> Qwen2_5_VL_PipelineState::Run(int total_length, DeviceSpan<int32_t>& next_tokens,
                                                 DeviceSpan<int32_t> next_indices) {
-  if (next_tokens.size() > 1) image_feature_offset_ = 0;
+  if (prefill_pending_) image_feature_offset_ = 0;
   return DecoderOnlyPipelineState::Run(total_length, next_tokens, next_indices);
 }
 

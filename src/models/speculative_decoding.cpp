@@ -227,4 +227,10 @@ void SpeculativeDecodingState::SetExtraInputs(const std::vector<ExtraInput>& ext
   draft_state_->SetExtraInputs(extra_inputs);
 }
 
+void SpeculativeDecodingState::PreparePrefill(std::optional<size_t> added_padding) {
+  State::PreparePrefill(added_padding);
+  draft_state_->PreparePrefill(added_padding);
+  target_state_->PreparePrefill(added_padding);
+}
+
 }  // namespace Generators
