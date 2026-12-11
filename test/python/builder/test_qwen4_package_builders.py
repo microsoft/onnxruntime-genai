@@ -1364,6 +1364,85 @@ def test_legacy_base_package_explicit_capacity_is_rejected_before_output_mutatio
     assert snapshot(tmp_path) == before
 
 
+def test_legacy_graph_section_is_normalized_before_capacity_overrides(builders):
+    pkg, rope = builders.pkg, builders.rope
+    cap = rope.ContextCapacity(1048576, "unified")
+    legacy = {
+        "model": {
+            "type": "qwen38_flash_graph",
+            "decoder": {"filename": "model.onnx", "session_options": {}},
+            "qwen38_graph": {"kv_capacity": 33032, "ple_table": "ple_table.txt", "prefill": {"enabled": True}},
+        }
+    }
+    config = copy.deepcopy(legacy)
+    changes = pkg.configure_rc5_genai_config(config, has_int3_layers=True, capacity=cap, prefill_chunk=512)
+    model = config["model"]
+    assert "qwen38_graph" not in model
+    assert model["type"] == "qwen4_graph"
+    assert model["qwen4_graph"]["kv_capacity"] == cap.kv_capacity
+    assert model["qwen4_graph"]["ple_table"] == "ple_table.txt"
+    assert "renamed model.qwen38_graph to model.qwen4_graph" in changes
+
+    both = copy.deepcopy(legacy)
+    both["model"]["qwen4_graph"] = {"kv_capacity": 4096}
+    with pytest.raises(ValueError, match="both qwen4_graph and qwen38_graph"):
+        pkg.configure_rc5_genai_config(both, has_int3_layers=True, capacity=cap, prefill_chunk=512)
+
+
+def test_legacy_explicit_capacity_package_clean_rebuild_emits_one_graph_section(builders, tmp_path):
+    pkg, rope = builders.pkg, builders.rope
+    source, _ = make_synthetic_rc5_base_package(tmp_path)
+    cap = rope.ContextCapacity(1048576, "unified")
+    model = onnx.load(source / "model.onnx", load_external_data=False)
+    pkg.ensure_unified_dynamic_cache_model(model, cap.kv_capacity, cap.state_capacity)
+    props = {p.key: p.value for p in model.metadata_props}
+    props.pop("qwen4.position_config", None)
+    props["qwen38.position_config"] = json.dumps(
+        rope.position_config(rope.RopeConfig(rope_type="yarn", factor=4), cap.positional_rows, cap.positional_rows, cap)
+    )
+    helper.set_model_props(model, props)
+    onnx.save_model(model, source / cap.graph_filename, save_as_external_data=False)
+    config_path = source / "genai_config.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    pkg.configure_rc5_genai_config(config, has_int3_layers=True, capacity=cap, prefill_chunk=512)
+    config["model"]["type"] = "qwen38_flash_graph"
+    config["model"]["qwen38_graph"] = config["model"].pop("qwen4_graph")
+    config["model"]["qwen38_graph"]["kv_capacity"] = 33032
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+
+    out = tmp_path / "clean"
+    assert pkg.main(["--clean-from", str(source), "--out", str(out)]) == 0
+    model_sec = json.loads((out / "genai_config.json").read_text(encoding="utf-8"))["model"]
+    assert "qwen38_graph" not in model_sec
+    assert model_sec["type"] == "qwen4_graph"
+    assert model_sec["decoder"]["filename"] == cap.graph_filename
+    assert model_sec["qwen4_graph"]["kv_capacity"] == cap.kv_capacity
+    assert model_sec["qwen4_graph"]["plane_library"] == ""
+
+
+def test_plane_lib_replacement_is_the_configured_plane_of_a_legacy_base_package(builders, tmp_path):
+    pkg = builders.pkg
+    base_pkg, pool_dir = make_synthetic_rc5_base_package(tmp_path / "src")
+    base_cfg = json.loads((base_pkg / "genai_config.json").read_text(encoding="utf-8"))
+    base_cfg["model"]["type"] = "qwen38_flash_graph"
+    base_cfg["model"]["qwen38_graph"] = base_cfg["model"].pop("qwen4_graph")
+    base_cfg["model"]["qwen38_graph"]["plane_library"] = "provider/libqwen38_plane.so"
+    (base_pkg / "genai_config.json").write_text(json.dumps(base_cfg), encoding="utf-8")
+    (base_pkg / "provider" / "libqwen38_plane.so").write_bytes(b"old plane")
+    replacement = tmp_path / "libqwen4_plane.so"
+    replacement.write_bytes(b"new plane")
+
+    out = tmp_path / "out"
+    argv = ["--base-pkg", str(base_pkg), "--pool-dir", str(pool_dir), "--out", str(out)]
+    argv += ["--qmoe-xyz", "1,1,2", "--kl-mode", "dp23", "--plane-lib", str(replacement)]
+    assert pkg.main(argv) == 0
+    model_sec = json.loads((out / "genai_config.json").read_text(encoding="utf-8"))["model"]
+    assert "qwen38_graph" not in model_sec
+    assert model_sec["qwen4_graph"]["plane_library"] == pkg.PACKAGED_PLANE_LIBRARY == "provider/libqwen4_plane.so"
+    assert (out / "provider" / "libqwen38_plane.so").read_bytes() == b"old plane"
+    assert (out / model_sec["qwen4_graph"]["plane_library"]).read_bytes() == b"new plane"
+
+
 def test_cache_cannot_write_into_reuse_source(builders, tmp_path):
     source, out = tmp_path / "source", tmp_path / "output"
     source.mkdir()
