@@ -533,7 +533,9 @@ PYBIND11_MODULE(onnxruntime_genai, m) {
 
     )pbdoc";
 
-  // Add a cleanup call to happen before global variables are destroyed
+  // Add a cleanup call to happen before global variables are destroyed. It must also come after the last
+  // object of this module is freed (see the end of this function): an object freed after OgaShutdown() frees
+  // its memory through allocators that are gone.
   static int unused{};  // The capsule needs something to reference
   pybind11::capsule cleanup(
       &unused, "cleanup", [](PyObject*) {
@@ -1221,4 +1223,13 @@ PYBIND11_MODULE(onnxruntime_genai, m) {
   m.def("unregister_execution_provider_library", [](const std::string& provider_name) {
     OgaUnregisterExecutionProviderLibrary(provider_name.c_str());
   });
+
+  // At interpreter exit, Python may clear this module before a module that still holds one of its objects
+  // (with torch imported, __main__ is cleared after it), which would free the cleanup capsule first. Every
+  // class of this module keeps the capsule too, and every object keeps its class, so OgaShutdown() runs only
+  // once no object is left. If an object is never freed, the library's own teardown at process exit runs.
+  for (auto item : m.attr("__dict__").cast<pybind11::dict>()) {
+    if (PyType_Check(item.second.ptr()))
+      pybind11::setattr(item.second, "_cleanup", cleanup);
+  }
 }
