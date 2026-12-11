@@ -208,11 +208,15 @@ struct BlockDrafter {
                                          const std::array<float, 3>& cost_ratio) noexcept;
 
   void Release(const Request* request);
+  // Forgets every request and resets the cache. Throws if the cache could not be returned to a known
+  // state, after which the drafter refuses further proposals.
   void ReleaseAll();
+  bool CacheUsable() const noexcept { return cache_usable_; }
 
  private:
   bool fixed_single_request_{};
   bool fixed_padding_enabled_{};
+  bool cache_usable_{true};
   struct RequestState {
     std::vector<int32_t> blocks;
     std::vector<int32_t> spill_blocks;

@@ -69,9 +69,11 @@ class DsparkVmmCachePool {
   // Records a target-empty event before attempting the shrink, allowing an idle retry after release.
   bool NotifyTargetPoolEmpty(bool has_active_requests, size_t target_pool_blocks) noexcept;
 
-  // Resets VMM mappings back to `initial_blocks` and zeroes mapped/eager cache tensors.
+  // Resets VMM mappings back to `initial_blocks` and zeroes mapped/eager cache tensors. Throws without
+  // unmapping or zeroing anything when the device cannot be synchronized, and throws when a page
+  // cannot be unmapped or zeroed; the caller must not reuse the cache after a throw.
   void ResetAndZero(bool uses_target_block_tables, size_t target_pool_blocks,
-                    std::vector<std::unique_ptr<Tensor>>& fallback_caches) noexcept;
+                    std::vector<std::unique_ptr<Tensor>>& fallback_caches);
 
   // Tracks drafter decode arena / CUDA graph capture completion for per-session VMM floor warmup.
   void NoteStepCompleted(bool drafts_wanted, bool graph_capture_enabled, bool capture, int annotation_id) noexcept;
