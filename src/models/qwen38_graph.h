@@ -452,6 +452,17 @@ int Qwen38ArgmaxLogits(const void* row, ONNXTensorElementDataType type, size_t c
 std::optional<std::vector<Qwen38CacheInput>> ReadQwen38OnnxCacheInputs(const std::filesystem::path& model_file);
 std::optional<std::vector<Qwen38CacheInput>> ReadQwen38OnnxCacheInputs(std::span<const std::byte> model_bytes);
 
+// What a target graph was exported to serve, read like ReadQwen38OnnxCacheInputs without touching initializer data:
+// `exported_kv_capacity` is the `experiment.fixed_kv_capacity` model metadata (the DSA total sequence the graph was built
+// for) and `rotary_positions` is the row count of the `model.rotary_emb.cos_cache` initializer. A value the graph does not
+// declare stays 0. Returns nullopt when the model cannot be opened or is not a valid protobuf ONNX graph.
+struct Qwen38GraphLimits {
+  int64_t exported_kv_capacity{0};
+  int64_t rotary_positions{0};
+};
+std::optional<Qwen38GraphLimits> ReadQwen38OnnxGraphLimits(const std::filesystem::path& model_file);
+std::optional<Qwen38GraphLimits> ReadQwen38OnnxGraphLimits(std::span<const std::byte> model_bytes);
+
 // Derives the KV capacity of a loaded target graph from its static past_key_values.<n>.key|value cache length (shape[2]),
 // falling back to past_position_ids (shape[1]) only when no static key/value cache input is present. Single-slot graphs may
 // pad past_position_ids beyond the KV cache (e.g. 33040 positions for 33028 KV rows), so using the KV cache length preserves
@@ -513,20 +524,26 @@ std::unique_ptr<OrtRunOptions> CreateQwen38OffloadWarmupRunOptions(const Qwen38M
 OrtRunOptions* SelectQwen38TargetRunOptions(const Qwen38OrtRunHints& hints, OrtRunOptions* direction_options,
                                             OrtRunOptions* offload_warmup_options, bool& warmup_captured);
 
-// Estimated KV capacity of the Flash-Next package's tier-named target graphs (2k, 8k, 16k, 32k, 64k, 128k, 256k), available
-// before the session exists. These fixed padded capacities are not read from the graph. Other file names fall back to
-// ResolveQwen38TargetBudget for budget estimation. SyncQwen38GraphContext derives the actual capacity, context length
-// and generation budget from the loaded graph; model logging reports a capacity mismatch when adaptive offload is enabled.
+// Estimated KV capacity of the Flash-Next package's tier-named target graphs (2k, 8k, 16k, 32k, 64k, 128k, 256k, 512k,
+// 1m), available before the session exists. These fixed padded capacities are not read from the graph. Other file names
+// fall back to ResolveQwen38TargetBudget for budget estimation. SyncQwen38GraphContext derives the actual capacity, context
+// length and generation budget from the loaded graph; model logging reports a capacity mismatch when adaptive offload is
+// enabled.
 struct Qwen38ContextTier {
-  std::string_view name;  // "2k", "8k", "16k", "32k", "64k", "128k", "256k"
+  std::string_view name;  // "2k", "8k", "16k", "32k", "64k", "128k", "256k", "512k", "1m"
   int kv_capacity{};
 };
 std::optional<Qwen38ContextTier> Qwen38ContextTierForTarget(const std::string& target_filename);
 
 // Resolves the pre-session context tier and KV capacity budget for `target_filename`:
 //  - A tier-named graph (`model_<tier>.onnx`) takes that tier and its padded capacity.
-//  - A non-tier graph (`model.onnx`, `model_dynamic_ctx.onnx`) adopts an explicit `ORT_QWEN38_CONTEXT_LENGTH` tier only
-//    when `target_cache_inputs` confirms symbolic KV cache dimensions (`HasQwen38SymbolicKvCapacity`).
+//  - A graph with symbolic KV cache dimensions (`HasQwen38SymbolicKvCapacity` on `target_cache_inputs`) adopts an explicit
+//    `ORT_QWEN38_CONTEXT_LENGTH` tier only when the graph can serve it: the tier's KV capacity must not exceed the graph's
+//    exported capacity and its context length must not exceed the graph's rotary rows (`target_limits`). Without
+//    `target_limits` the exported capacity is the graph's own tier, or 262,152 (the 256K tier, the largest that symbolic
+//    graphs declaring no limits were exported for). A tier the graph cannot serve throws std::runtime_error instead of
+//    budgeting a context the graph's rotary tables and DSA capacity cannot reach (e.g. `1m` falling back to a 256K
+//    `model.onnx` when `model_1m.onnx` is absent).
 //  - Fixed-graph fallbacks (e.g. `ORT_QWEN38_CONTEXT_LENGTH=2k` falling back to a static 32K `model.onnx`) retain the
 //    graph's actual static capacity when `target_cache_inputs` provides one, or `configured_kv_capacity` otherwise.
 struct Qwen38TargetBudget {
@@ -536,7 +553,7 @@ struct Qwen38TargetBudget {
 Qwen38TargetBudget ResolveQwen38TargetBudget(
     const std::string& target_filename, bool explicit_context_env, const std::string& context_request,
     int configured_kv_capacity, const std::optional<std::vector<Qwen38CacheInput>>& target_cache_inputs,
-    bool has_dynamic_batching_kv = false);
+    bool has_dynamic_batching_kv = false, const std::optional<Qwen38GraphLimits>& target_limits = std::nullopt);
 
 // The fold head graph that matches a 64k target: a head still named mtp.onnx becomes mtp_64k.onnx when the package has it,
 // because the head's cache capacity must equal the target's. Any other head, or another tier, is returned unchanged. The
