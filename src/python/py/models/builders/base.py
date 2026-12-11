@@ -780,6 +780,17 @@ class Model:
         }
         return (self.ep, self.io_dtype) in valid_packed_attn_configurations
 
+    def has_kv_cache(self) -> bool:
+        """Whether the attention layers read past and write present key/value caches.
+
+        Packed `com.microsoft.Attention` cannot serve such a layer: it takes the cache as one tensor of
+        shape (2, batch_size, num_heads, past_sequence_length, head_size) and requires Q, K and V to have
+        the same hidden size when there is a past, while ORT GenAI's caches are separate key and value
+        tensors and grouped-query models have fewer key/value heads. Encoders without a cache override
+        this to return False and keep packed Attention.
+        """
+        return True
+
     def is_packed_matmul_supported(self):
         # Packed MatMul with LoRA/QLoRA is not currently supported
         # use_packed_matmul can be overrided by upstream quantization choice
@@ -854,7 +865,7 @@ class Model:
                 # GQA + Rot.Emb. does not require `position_ids` as input
                 del self.input_names["position_ids"]
 
-        elif self.is_packed_attn_supported():
+        elif self.is_packed_attn_supported() and not self.has_kv_cache():
             # Change model settings for packed Attention
             self.attention_attrs["op_type"] = "Attention"
             self.attention_attrs["use_matmul_in_attn"] = True
@@ -4802,6 +4813,23 @@ class Model:
         )
 
     def make_multi_head_attention(self, name, **kwargs):
+        # MultiHeadAttention is the fallback where GroupQueryAttention has no kernel (e.g. CUDA or DML with fp32).
+        # It has no sliding window, softcap, sinks or rotary embedding, so a layer that needs one would export
+        # and run with different attention.
+        features = {
+            "a sliding window": self.window_size is not None and self.window_size > 0,
+            "an attention softcap": self.attention_attrs["softcap"] != 0.0,
+            "attention sinks": bool(kwargs.get("sinks")),
+            "rotary embeddings inside attention": bool(kwargs.get("cos_cache")),
+        }
+        needed = [feature for feature, used in features.items() if used]
+        if needed:
+            raise NotImplementedError(
+                f"{name} needs {', '.join(needed)}, which MultiHeadAttention does not apply, and {self.ep} with "
+                f"{self.io_dtype} has no GroupQueryAttention. Export with fp16 or bf16 for CUDA, fp16 for DML or "
+                "fp32 for CPU."
+            )
+
         inputs = [
             kwargs["q_path"],
             kwargs["k_path"],

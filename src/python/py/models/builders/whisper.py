@@ -137,6 +137,9 @@ class WhisperEncoder(Model):
         layer.mlp = WhisperEncoderMLP(layer)
         super().make_layer(layer_id, layer)
 
+    def has_kv_cache(self):
+        return False
+
     def make_key_value_cache_names(self, layer_id):
         # Whisper encoder does not use any KV caches
         past_k, past_v, present_k, present_v = "", "", "", ""
