@@ -1189,7 +1189,8 @@ struct CudaInterfaceImplBase : DeviceInterface {
       DriverVmmTable t{};
 #if defined(_WIN32)
       HMODULE mod = GetModuleHandleA("nvcuda.dll");
-      if (!mod) mod = LoadLibraryA("nvcuda.dll");
+      // The driver ships in the system directory; never resolve it through the DLL search path.
+      if (!mod) mod = LoadLibraryExW(L"nvcuda.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
       if (!mod) return t;
       auto sym = [mod](const char* n) -> void* { return reinterpret_cast<void*>(GetProcAddress(mod, n)); };
 #else
