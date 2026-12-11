@@ -324,6 +324,10 @@ std::unique_ptr<Config> CreateBlockDrafterConfig(const Config& config) {
   }
 
   auto projected = std::make_unique<Config>(config);
+  // The projection inherits the target's already-resolved settings. Its runtime profiles describe
+  // the target package, and replaying one while constructing the drafter would let a decoder
+  // filename overlay replace the drafter graph, so the drafter never re-applies them.
+  projected->runtime_profiles.clear();
   auto& decoder = projected->model.decoder;
   decoder.filename = dflash2.filename;
   if (dflash2.session_options) {
