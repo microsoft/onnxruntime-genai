@@ -3837,6 +3837,10 @@ Qwen38GraphModel::Qwen38GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_e
     pool_->AddTo(*session_options_, "target");
   }
 
+  if (!config_->model.embedding.shared_initializers.empty()) {
+    throw std::runtime_error("qwen38_flash_graph: model.embedding.shared_initializers is not supported.");
+  }
+
   // Standard CPU embedding.onnx session (Gather on CPU EP) + zero-copy UVA mapping of embedding.onnx.data for decode graphs.
   if (!config_->model.embedding.filename.empty()) {
     embedding_session_options_ = OrtSessionOptions::Create();

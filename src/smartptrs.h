@@ -252,7 +252,9 @@ struct StateUpdateReplayDesc {
 // A parallel preemption branch used version 22 for different batching and runtime-profile layouts.
 // Version 23: Combines the GGUF mappings and recompute-preemption Config layouts.
 // Version 24: Config records explicit legacy preemption selection for experimental Engine options.
-inline constexpr uint32_t kDeviceInterfaceVersion = 24;
+// Main independently used version 23 for Config::Model::Embedding::shared_initializers.
+// Version 25: Combines shared embedding initializers with the experimental preemption Config layout.
+inline constexpr uint32_t kDeviceInterfaceVersion = 25;
 
 struct DeviceInterface {
   virtual ~DeviceInterface() {}
