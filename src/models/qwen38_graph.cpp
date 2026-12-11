@@ -4098,37 +4098,17 @@ void Qwen38GraphEngine::DraftSampledSlot(int slot, const uint8_t* features, size
   auto& out_tokens = sampled_draft_tokens_[slot];
   auto& out_indices = sampled_draft_dist_indices_[slot];
   auto& out_probs = sampled_draft_dist_probs_[slot];
-  const auto& callbacks = sampled_draft_callbacks_[slot];
-
-  if (proposal == SampledProposal::Lattice) {
-    if (lattices.size() != 1 || lattices[0].Steps() < num_spec || !callbacks.sample_lattice) {
-      throw std::runtime_error("DFlash sampled decode received an incomplete lattice proposal");
+  std::string failure;
+  if (!SampleQwen38DraftProposal(proposal, num_spec, drafts, draft_distributions, lattices, sampled_draft_callbacks_[slot],
+                                 out_tokens, out_indices, out_probs, failure)) {
+    // The drafter already ingested the committed features, so its state stays consistent: only this proposal is dropped,
+    // and the slot's next step (EnqueueSampledStep without drafts) verifies the target row alone.
+    ClearSampledDraftState(slot);
+    if (g_log.enabled && g_log.warning) {
+      Log("warning", "qwen38_graph: slot " + std::to_string(slot) +
+                         " runs its next sampled step target-only: DFlash sampled proposal failed (" + failure + ")");
     }
-    callbacks.sample_lattice(lattices[0].top_k, lattices[0].candidate_ids, lattices[0].scores, num_spec,
-                             out_tokens, out_indices, out_probs);
-  } else if (proposal == SampledProposal::Independent) {
-    if (draft_distributions.size() != 1 || draft_distributions[0].size() < num_spec ||
-        !callbacks.sample_distribution) {
-      throw std::runtime_error("DFlash sampled decode received incomplete independent draft distributions");
-    }
-    out_tokens.reserve(num_spec);
-    out_indices.reserve(num_spec);
-    out_probs.reserve(num_spec);
-    for (size_t i = 0; i < num_spec; ++i) {
-      const auto& dist = draft_distributions[0][i];
-      out_tokens.push_back(callbacks.sample_distribution(dist.indices, dist.probs));
-      out_indices.push_back(dist.indices);
-      out_probs.push_back(dist.probs);
-    }
-  } else {
-    if (drafts.size() != 1 || drafts[0].size() < num_spec) {
-      throw std::runtime_error("DFlash sampled decode received an incomplete greedy-path proposal");
-    }
-    out_tokens.assign(drafts[0].begin(), drafts[0].begin() + static_cast<ptrdiff_t>(num_spec));
-  }
-
-  if (out_tokens.size() != num_spec) {
-    throw std::runtime_error("DFlash sampled decode produced an unexpected draft count");
+    return;
   }
   slot_draft_shared_[slot] = false;
   constexpr int kDraftCtlSlots[7] = {2, 8, 9, 10, 11, 12, 13};
@@ -5191,6 +5171,69 @@ std::string SelectQwen38TierHeadR2Filename(const std::string& head_r2_filename,
 bool ShouldUseQwen38ElasticKv(bool moe_offload_enabled, bool separate_prefill_sessions, int kv_capacity,
                               bool supports_elastic_kv) noexcept {
   return moe_offload_enabled && !separate_prefill_sessions && kv_capacity > 18432 && supports_elastic_kv;
+}
+
+bool SampleQwen38DraftProposal(Config::Model::Dflash2::SampledProposal proposal, size_t num_spec,
+                               std::span<const std::vector<int32_t>> drafts,
+                               std::span<const std::vector<TargetTokenSelection>> distributions,
+                               std::span<const Dflash2Lattice> lattices,
+                               const Qwen38DecodeDevice::SampledDraftCallbacks& callbacks,
+                               std::vector<int32_t>& out_tokens, std::vector<std::vector<int32_t>>& out_indices,
+                               std::vector<std::vector<float>>& out_probs, std::string& failure) {
+  using SampledProposal = Config::Model::Dflash2::SampledProposal;
+  out_tokens.clear();
+  out_indices.clear();
+  out_probs.clear();
+  failure.clear();
+  const auto fail = [&](std::string reason) {
+    out_tokens.clear();
+    out_indices.clear();
+    out_probs.clear();
+    failure = std::move(reason);
+    return false;
+  };
+  try {
+    if (proposal == SampledProposal::Lattice) {
+      if (lattices.size() != 1 || lattices[0].Steps() < num_spec || !callbacks.sample_lattice) {
+        return fail("incomplete lattice proposal");
+      }
+      callbacks.sample_lattice(lattices[0].top_k, lattices[0].candidate_ids, lattices[0].scores, num_spec, out_tokens,
+                               out_indices, out_probs);
+      if (out_indices.size() != out_tokens.size() || out_probs.size() != out_tokens.size()) {
+        return fail("lattice walk returned misaligned draft distributions");
+      }
+    } else if (proposal == SampledProposal::Independent) {
+      if (distributions.size() != 1 || distributions[0].size() < num_spec || !callbacks.sample_distribution) {
+        return fail("incomplete independent draft distributions");
+      }
+      for (size_t i = 0; i < num_spec; ++i) {
+        const auto& dist = distributions[0][i];
+        if (dist.indices.empty() || dist.indices.size() != dist.probs.size()) {
+          return fail("empty or misaligned independent draft distribution at step " + std::to_string(i));
+        }
+      }
+      out_tokens.reserve(num_spec);
+      out_indices.reserve(num_spec);
+      out_probs.reserve(num_spec);
+      for (size_t i = 0; i < num_spec; ++i) {
+        const auto& dist = distributions[0][i];
+        out_tokens.push_back(callbacks.sample_distribution(dist.indices, dist.probs));
+        out_indices.push_back(dist.indices);
+        out_probs.push_back(dist.probs);
+      }
+    } else {
+      if (drafts.size() != 1 || drafts[0].size() < num_spec) {
+        return fail("incomplete greedy-path proposal");
+      }
+      out_tokens.assign(drafts[0].begin(), drafts[0].begin() + static_cast<ptrdiff_t>(num_spec));
+    }
+  } catch (const Qwen38DraftProposalError& e) {
+    return fail(e.what());
+  }
+  if (out_tokens.size() != num_spec) {
+    return fail("expected " + std::to_string(num_spec) + " drafts, got " + std::to_string(out_tokens.size()));
+  }
+  return true;
 }
 
 bool Qwen38PlaneSupportsActiveVerifyRows(const Qwen38Plane& plane) noexcept {

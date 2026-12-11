@@ -258,7 +258,13 @@ token. The device holds `model.qwen38_graph.max_batch_size` slots (default 1), o
   pool hands a mirror out again only after the upload that read it has run, and never waits for the device to do so. A
   single-slot engine keeps one mirror per tensor, as before.
 - `ModelExecutor::ValidateTurn` and `BackendCapabilities` reject, before any Request mutation, what the device loop cannot do:
-  sampling, repetition penalty, no-repeat n-grams, `min_generated_tokens`, seeds and guidance. `MaxDraftTokensPerStep()` is
+  repetition penalty, no-repeat n-grams, `min_generated_tokens`, per-turn seeds and guidance. Sampled turns (`do_sample` with
+  temperature / top-k / top-p) are admitted whenever the device can sample (`SupportsSampling()`; the model's device always
+  can) and draw from the Request's random streams seeded by `search.random_seed`; only a device without sampling rejects
+  them. A sampled DFlash2 proposal that cannot be sampled (an incomplete or malformed lattice, greedy path or set of draft
+  distributions, non-finite scores) is dropped for its slot alone, whose next step then verifies the target row only; the
+  draws it took from the draft random stream stay consumed, and ingestion, device and Request-state errors stay fatal.
+  `MaxDraftTokensPerStep()` is
   zero (the caller cannot attach drafts). `GetCapabilities()` reports the resolved slot count and `max_request_length` =
   KV capacity - reserved tail, clamped to `model.context_length` when that is configured, so it is the smaller of the two.
 - `GetSpeculativeStats()` includes the executor's counters (`ModelExecutor::AddSpeculativeStats`): one round per slot and

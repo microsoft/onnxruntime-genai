@@ -3251,6 +3251,88 @@ TEST(Qwen38ElasticKvPolicyTest, NonOffloadSessionsKeepFullKvAllocation) {
                                        /*supports_elastic_kv=*/true));
 }
 
+TEST(Qwen38SampledDraftProposalTest, RecoverableFailuresDropTheDraftsAndStateErrorsPropagate) {
+  using SampledProposal = Config::Model::Dflash2::SampledProposal;
+  std::vector<int32_t> tokens{99};
+  std::vector<std::vector<int32_t>> indices{{99}};
+  std::vector<std::vector<float>> probs{{1.0f}};
+  std::string failure;
+  int draws = 0;
+  int lattice_walks = 0;
+  Qwen38DecodeDevice::SampledDraftCallbacks callbacks;
+  callbacks.verify_draft = [](std::span<const float>, int32_t token, std::span<const int32_t>, std::span<const float>) {
+    return Qwen38DecodeDevice::SampledDraftVerification{token, true, false};
+  };
+  callbacks.sample_lattice = [&](size_t, std::span<const int32_t>, std::span<const float>, size_t,
+                                 std::vector<int32_t>&, std::vector<std::vector<int32_t>>&,
+                                 std::vector<std::vector<float>>&) { ++lattice_walks; };
+  // The second draw of a proposal meets a distribution the Request cannot sample.
+  callbacks.sample_distribution = [&](std::span<const int32_t> idx, std::span<const float>) -> int32_t {
+    if (++draws == 2) throw Qwen38DraftProposalError{"non-finite draft distribution"};
+    return idx[0];
+  };
+  std::vector<std::vector<TargetTokenSelection>> distributions(1, std::vector<TargetTokenSelection>(3));
+  for (auto& dist : distributions[0]) {
+    dist.indices = {12};
+    dist.probs = {1.0f};
+  }
+  const std::vector<std::vector<int32_t>> no_drafts;
+  const std::vector<std::vector<TargetTokenSelection>> no_distributions;
+  const std::vector<Dflash2Lattice> no_lattices;
+  const auto expect_dropped = [&](const char* fragment) {
+    EXPECT_TRUE(tokens.empty());
+    EXPECT_TRUE(indices.empty());
+    EXPECT_TRUE(probs.empty());
+    EXPECT_NE(failure.find(fragment), std::string::npos) << failure;
+  };
+
+  // A failure part way through drops every draft; the draw already taken stays consumed and is not replayed.
+  EXPECT_FALSE(SampleQwen38DraftProposal(SampledProposal::Independent, 3, no_drafts, distributions, no_lattices, callbacks,
+                                         tokens, indices, probs, failure));
+  expect_dropped("non-finite");
+  EXPECT_EQ(draws, 2);
+
+  // An empty draft distribution is refused before any draw.
+  draws = 0;
+  distributions[0][1].indices.clear();
+  distributions[0][1].probs.clear();
+  EXPECT_FALSE(SampleQwen38DraftProposal(SampledProposal::Independent, 3, no_drafts, distributions, no_lattices, callbacks,
+                                         tokens, indices, probs, failure));
+  expect_dropped("step 1");
+  EXPECT_EQ(draws, 0);
+
+  // A lattice shorter than the verify window is refused before the walk.
+  std::vector<Dflash2Lattice> lattices(1);
+  lattices[0].top_k = 2;
+  lattices[0].candidate_ids = {12, 13};
+  lattices[0].scores = {4.0f, 0.0f, 0.0f, 4.0f};
+  EXPECT_FALSE(SampleQwen38DraftProposal(SampledProposal::Lattice, 3, no_drafts, no_distributions, lattices, callbacks,
+                                         tokens, indices, probs, failure));
+  expect_dropped("lattice");
+  EXPECT_EQ(lattice_walks, 0);
+
+  // A short greedy path is dropped; a complete one is taken as is.
+  std::vector<std::vector<int32_t>> drafts{{12, 13}};
+  EXPECT_FALSE(SampleQwen38DraftProposal(SampledProposal::GreedyPath, 3, drafts, no_distributions, no_lattices, callbacks,
+                                         tokens, indices, probs, failure));
+  expect_dropped("greedy-path");
+  drafts[0].push_back(14);
+  EXPECT_TRUE(SampleQwen38DraftProposal(SampledProposal::GreedyPath, 3, drafts, no_distributions, no_lattices, callbacks,
+                                        tokens, indices, probs, failure));
+  EXPECT_EQ(tokens, (std::vector<int32_t>{12, 13, 14}));
+  EXPECT_TRUE(failure.empty());
+
+  // A Request that no longer runs a sampled turn is not a proposal failure.
+  distributions[0][1].indices = {12};
+  distributions[0][1].probs = {1.0f};
+  callbacks.sample_distribution = [](std::span<const int32_t>, std::span<const float>) -> int32_t {
+    throw std::logic_error("External draft distribution sampling requires an active sampled turn.");
+  };
+  EXPECT_THROW(SampleQwen38DraftProposal(SampledProposal::Independent, 3, no_drafts, distributions, no_lattices, callbacks,
+                                         tokens, indices, probs, failure),
+               std::logic_error);
+}
+
 TEST(Qwen38ActiveVerifyRowsTest, FeedbackUsesSelectedRowCountAndCommittedTokens) {
   // With a cap of 8, selecting 4 rows and accepting all 3 drafts commits 4 tokens (TokenCount() == 4 == selected_rows),
   // which triggers the +2 full-window growth allowance: 4 + margin(1) + 2 = 7.

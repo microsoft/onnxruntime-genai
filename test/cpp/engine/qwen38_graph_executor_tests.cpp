@@ -13,10 +13,12 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -2161,7 +2163,7 @@ TEST_F(Qwen38GraphEngineTest, UnsupportedTurnOptionsAreRejectedBeforeTheRequestC
   sampled.do_sample = true;
   sampled.top_k = 5;
   sampled.temperature = 0.7f;
-  expect_rejected("sampling", sampled, "greedily");
+  expect_rejected("sampling", sampled, "cannot sample on this device");
 
   TurnOptions penalty;
   penalty.repetition_penalty = 1.2f;
@@ -2426,6 +2428,75 @@ TEST_F(Qwen38GraphEngineTest, SampledDraftLatticeAndGreedyPathCallbacksWorkAndRe
   EXPECT_EQ(result.tokens, std::vector<int32_t>(3, 12));  // 1 token already emitted above + 3 remaining
   EXPECT_EQ(engine->GetSpeculativeStats().draft_tokens_accepted, 2u);
   request->Close();
+}
+
+TEST_F(Qwen38GraphEngineTest, SampledTurnsAreAdmittedWhileAPerTurnSeedIsStillRejected) {
+  device_->sampling_supported = true;
+  device_->sampled_logits.assign(model_->config_->model.vocab_size, -1000.0f);
+  device_->sampled_logits[12] = 0.0f;
+  auto engine = MakeEngine();
+  auto request = engine->CreateRequest();
+  TurnOptions seeded = Limit(2);
+  seeded.request = request;
+  seeded.do_sample = true;
+  seeded.top_k = 2;
+  seeded.seed = 7;
+  try {
+    request->BeginTurn(Prompt(4), seeded);
+    ADD_FAILURE() << "a per-turn seed must be rejected";
+  } catch (const std::runtime_error& error) {
+    const std::string message = error.what();
+    EXPECT_NE(message.find("per-turn seed"), std::string::npos) << message;
+    EXPECT_EQ(message.find("cannot sample"), std::string::npos) << message;
+  }
+  EXPECT_TRUE(request->IsAwaitingFirstTurn());
+
+  TurnOptions sampled = Limit(2);
+  sampled.request = request;
+  sampled.do_sample = true;
+  sampled.top_k = 2;
+  ASSERT_NO_THROW(request->BeginTurn(Prompt(4), sampled));
+  EXPECT_EQ(RunToCompletion(*engine, request).tokens, std::vector<int32_t>(2, 12));
+}
+
+TEST_F(Qwen38GraphEngineTest, DraftSamplersReportUnsampleableProposalsAsRecoverable) {
+  device_->SetDrafts(2, {2});
+  device_->sampling_supported = true;
+  device_->sampled_logits.assign(model_->config_->model.vocab_size, -1000.0f);
+  device_->sampled_logits[12] = 5.0f;
+  auto engine = MakeEngine();
+  auto request = engine->CreateRequest();
+  auto options = Limit(4);
+  options.request = request;
+  options.do_sample = true;
+  options.top_k = 2;
+  options.temperature = 1.0f;
+  request->BeginTurn(Prompt(4), options);
+  std::array<EngineEvent, 16> events;
+  ASSERT_GT(engine->Run(events), 0u);
+  const auto callbacks = device_->sampled_draft_callbacks[0];
+  ASSERT_TRUE(callbacks.sample_lattice);
+  ASSERT_TRUE(callbacks.sample_distribution);
+
+  std::vector<int32_t> tokens;
+  std::vector<std::vector<int32_t>> indices;
+  std::vector<std::vector<float>> probs;
+  const std::vector<int32_t> candidates{12, 13, 12, 13};  // [steps=2, top_k=2]
+  // A malformed lattice (top_k 0) and one with non-finite scores are proposal failures the device recovers from.
+  EXPECT_THROW(callbacks.sample_lattice(0, candidates, {}, 2, tokens, indices, probs), Qwen38DraftProposalError);
+  const std::vector<float> nan_scores(8, std::numeric_limits<float>::quiet_NaN());
+  EXPECT_THROW(callbacks.sample_lattice(2, candidates, nan_scores, 2, tokens, indices, probs), Qwen38DraftProposalError);
+
+  // A Request that no longer runs a sampled turn is a state error: it stays fatal (not a proposal failure).
+  ASSERT_EQ(RunToCompletion(*engine, request).failure_flags, 0u);
+  const std::vector<float> scores{4.0f, 0.0f, 0.0f, 4.0f, 4.0f, 0.0f, 0.0f, 4.0f};
+  try {
+    callbacks.sample_lattice(2, candidates, scores, 2, tokens, indices, probs);
+    ADD_FAILURE() << "sampling for a finished turn must fail";
+  } catch (const Qwen38DraftProposalError& error) {
+    ADD_FAILURE() << "a finished turn was reported as a recoverable proposal failure: " << error.what();
+  } catch (const std::logic_error&) {
+  }
 }
 
 TEST_F(Qwen38GraphEngineTest, ADeviceFailureIsFatalAndReportedThroughTheEngineErrorTaxonomy) {

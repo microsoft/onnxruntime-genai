@@ -25,6 +25,15 @@ struct Qwen38PrefixState {
   virtual bool IsResident() const = 0;
 };
 
+// A sampled DFlash2 proposal that cannot be turned into drafts: a malformed or incomplete lattice, greedy path or set of
+// draft distributions, or one with non-finite scores. The draft samplers of Qwen38DecodeDevice::SampledDraftCallbacks
+// throw it for such a proposal. It is recoverable: the device discards that slot's proposal and runs the slot's next step
+// target-only, and the other slots keep their results. Device, ingestion and Request-state errors are not of this type and
+// stay fatal.
+struct Qwen38DraftProposalError : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
 // Graph I/O of the fold model's com.microsoft::SpeculativePrefixCommit node (rc4 contract, ORT PR #33474). The op reads the
 // persistent control state (fold.ctl, fold.ctx_commit) and always writes the updated state to two required outputs. The
 // runtime binds each state output to the device buffer of the matching input (in place), otherwise the update is lost.
