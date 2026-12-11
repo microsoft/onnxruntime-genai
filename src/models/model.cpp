@@ -2062,6 +2062,14 @@ std::shared_ptr<Model> CreateModel(OrtEnv& ort_env, std::unique_ptr<Config> conf
     return std::make_shared<DecoderOnlyPipelineModel>(std::move(config), ort_env);
   if (config->model.type == "marian-ssru")
     return std::make_shared<MarianModel>(std::move(config), ort_env);
+  // Omni export: embedding + decoder, plus the vision and speech encoders when the config names
+  // them. There is no native processor for this type; callers feed pixel_values, audio_embeds,
+  // audio_attention_mask and the num_image_tokens/audio_sizes counts as named tensors.
+  if (config->model.type == "nemotron_h_omni") {
+    const bool has_vision = !config->model.vision.filename.empty();
+    const bool has_speech = !config->model.speech.filename.empty();
+    return std::make_shared<MultiModalLanguageModel>(std::move(config), ort_env, has_vision, has_speech);
+  }
 
   throw std::runtime_error("Unsupported model_type in config.json: " + config->model.type);
 }
