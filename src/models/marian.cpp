@@ -73,8 +73,7 @@ MarianModel::MarianModel(std::unique_ptr<Config> config, OrtEnv& ort_env)
         if (const MarianShortlistEntry* prewarm_entry = ResolveMarianShortlistPrewarmEntry(
                 *vocab_shortlist_, config_->model.decoder.session_options.config_entries)) {
           prewarm_session = &EnsureMarianShortlistEntrySession(
-              *prewarm_entry, *extracted_lm_head_, *config_, ort_env_, *session_options_,
-              /*emit_hidden_state_output=*/true);
+              *prewarm_entry, *extracted_lm_head_, *config_, ort_env_, *session_options_);
         }
       }
     }
@@ -149,6 +148,17 @@ OrtSession& MarianModel::GetFullDecoderSession() const {
         *extracted_lm_head_, *config_, ort_env_, *session_options_);
   }
   return *session_decoder_;
+}
+
+bool MarianModel::ShouldUseShortlistInt8Activations() const {
+  if (!extracted_lm_head_.has_value() || extracted_lm_head_->accuracy_level < 4) {
+    return false;
+  }
+  std::call_once(shortlist_int8_probe_once_, [this]() {
+    shortlist_use_int8_activations_ =
+        DetectMarianMatMulNBitsInt8Support(ort_env_, *session_options_);
+  });
+  return shortlist_use_int8_activations_;
 }
 
 MarianLogits::MarianLogits(State& state)
@@ -450,7 +460,7 @@ DeviceSpan<float> MarianState::Run(int current_length, DeviceSpan<int32_t>& next
         const bool need_hidden_out = !extra_source_token_ids_.empty();
         active_shortlist_session_ = &EnsureMarianShortlistEntrySession(
             *active_shortlist_, *model_.extracted_lm_head_, *model_.config_,
-            model_.ort_env_, *model_.session_options_, need_hidden_out);
+            model_.ort_env_, *model_.session_options_);
 
         const int64_t bsz_i64 = decoder_input_ids_.GetMarianInputsShape()[0];
         shortlist_logits_raw_ = std::make_unique<Tensor>(model_.p_device_inputs_, Ort::TypeToTensorType<float>);
@@ -520,6 +530,7 @@ DeviceSpan<float> MarianState::Run(int current_length, DeviceSpan<int32_t>& next
 OrtValue* MarianState::GetOutput(const char* name) {
   if (active_shortlist_ != nullptr && full_logits_buffer_ != nullptr && name != nullptr &&
       model_.config_->model.decoder.outputs.logits == name) {
+    ThrowErrorIfSessionTerminated(session_terminated_);
     return full_logits_buffer_->GetOrtTensor();
   }
   return State::GetOutput(name);
@@ -552,7 +563,7 @@ DeviceSpan<float> MarianState::ComputeShortlistedLogits() {
         *model_.extracted_lm_head_,
         extra_source_token_ids_,
         dst_logits,
-        active_shortlist_->runtime->use_int8_activations);
+        model_.ShouldUseShortlistInt8Activations());
   }
 
   return full_logits_span_;

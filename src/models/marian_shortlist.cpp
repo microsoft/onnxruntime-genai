@@ -818,7 +818,11 @@ std::vector<uint8_t> BuildFusedShortlistedDecoderModelProto(
   AppendBytesField(graph, 5, w_init.data(), w_init.size());
   AppendBytesField(graph, 5, s_init.data(), s_init.size());
 
+  bool has_hidden_state_output = false;
   for (const auto& [oname, opayload] : lm_head.original_outputs_raw) {
+    if (oname == lm_head.hidden_state_name) {
+      has_hidden_state_output = true;
+    }
     if (oname == logits_output_name) {
       auto logits_vi = BuildFloat2DValueInfoField(12, logits_output_name, "batch_size", active_n);
       graph.insert(graph.end(), logits_vi.begin(), logits_vi.end());
@@ -826,7 +830,7 @@ std::vector<uint8_t> BuildFusedShortlistedDecoderModelProto(
       AppendBytesField(graph, 12, opayload.data(), opayload.size());
     }
   }
-  if (emit_hidden_state_output) {
+  if (emit_hidden_state_output && !has_hidden_state_output) {
     auto hid_vi = BuildFloat2DValueInfoField(12, lm_head.hidden_state_name, "batch_size", lm_head.hidden_size);
     graph.insert(graph.end(), hid_vi.begin(), hid_vi.end());
   }
@@ -911,11 +915,31 @@ bool LoadInitializerBytes(
     }
 
     const fs::path loc(init.ext_location);
-    const fs::path ext_path =
-        std::filesystem::path(init.ext_location).is_absolute() ? loc : (ResolveDecoderExternalDataDir(config) / loc);
+    const std::filesystem::path rel_path(loc.c_str());
+    if (rel_path.has_root_path() ||
+        std::find(rel_path.begin(), rel_path.end(), "..") != rel_path.end()) {
+      return false;
+    }
+    const fs::path ext_dir = ResolveDecoderExternalDataDir(config);
+    const fs::path ext_path = ext_dir / init.ext_location;
+    std::error_code ec;
+    const auto canonical_root = std::filesystem::weakly_canonical(ext_dir.c_str(), ec);
+    if (ec) return false;
+    const auto canonical_target = std::filesystem::weakly_canonical(ext_path.c_str(), ec);
+    if (ec) return false;
+    const auto relative_to_root = canonical_target.lexically_relative(canonical_root);
+    if (relative_to_root.empty() || relative_to_root.has_root_path() ||
+        *relative_to_root.begin() == "..") {
+      return false;
+    }
+    if (init.ext_offset > static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max()) ||
+        expected_bytes > static_cast<size_t>(std::numeric_limits<std::streamsize>::max())) {
+      return false;
+    }
     std::ifstream in = ext_path.open(std::ios::binary);
     if (!in) return false;
     in.seekg(static_cast<std::streamoff>(init.ext_offset));
+    if (!in) return false;
     in.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(expected_bytes));
     return static_cast<size_t>(in.gcount()) == expected_bytes;
   }
@@ -1237,97 +1261,84 @@ std::optional<MarianExtractedLmHead> TryExtractMarianShortlistLmHead(
   return result;
 }
 
-namespace {
+bool DetectMarianMatMulNBitsInt8Support(OrtEnv& ort_env, const OrtSessionOptions& decoder_session_options) {
+  try {
+    MarianExtractedLmHead probe_head;
+    probe_head.hidden_state_name = "a";
+    probe_head.hidden_size = 32;
+    probe_head.vocab_size = 1;
+    probe_head.bits = 4;
+    probe_head.block_size = 32;
+    probe_head.accuracy_level = 4;
+    probe_head.onnx_opset = 21;
+    probe_head.ms_opset = 1;
+    probe_head.ir_version = 9;
 
-// Probes ORT's CPU `com.microsoft::MatMulNBits` once per process with `accuracy_level=4` to determine
-// whether this CPU/build actually executes INT8 activation quantization or falls back to FP32.
-bool DetectOrtMatMulNBitsInt8Support(OrtEnv& ort_env) {
-  static std::once_flag probe_once;
-  static bool uses_int8 = false;
-  std::call_once(probe_once, [&ort_env]() {
-    try {
-      MarianExtractedLmHead probe_head;
-      probe_head.hidden_state_name = "a";
-      probe_head.hidden_size = 32;
-      probe_head.vocab_size = 1;
-      probe_head.bits = 4;
-      probe_head.block_size = 32;
-      probe_head.accuracy_level = 4;
-      probe_head.onnx_opset = 21;
-      probe_head.ms_opset = 1;
-      probe_head.ir_version = 9;
+    // Model fields: ir_version=9, opset ""=21, opset "com.microsoft"=1.
+    AppendVarintField(probe_head.model_other_fields_raw, 1, probe_head.ir_version);
+    std::vector<uint8_t> opset_default;
+    AppendStringField(opset_default, 1, "");
+    AppendVarintField(opset_default, 2, probe_head.onnx_opset);
+    AppendBytesField(probe_head.model_other_fields_raw, 8, opset_default.data(), opset_default.size());
+    std::vector<uint8_t> opset_ms;
+    AppendStringField(opset_ms, 1, "com.microsoft");
+    AppendVarintField(opset_ms, 2, probe_head.ms_opset);
+    AppendBytesField(probe_head.model_other_fields_raw, 8, opset_ms.data(), opset_ms.size());
 
-      // Model fields: ir_version=9, opset ""=21, opset "com.microsoft"=1.
-      AppendVarintField(probe_head.model_other_fields_raw, 1, probe_head.ir_version);
-      std::vector<uint8_t> opset_default;
-      AppendStringField(opset_default, 1, "");
-      AppendVarintField(opset_default, 2, probe_head.onnx_opset);
-      AppendBytesField(probe_head.model_other_fields_raw, 8, opset_default.data(), opset_default.size());
-      std::vector<uint8_t> opset_ms;
-      AppendStringField(opset_ms, 1, "com.microsoft");
-      AppendVarintField(opset_ms, 2, probe_head.ms_opset);
-      AppendBytesField(probe_head.model_other_fields_raw, 8, opset_ms.data(), opset_ms.size());
+    // Graph input "a": float[1, 32].
+    auto input_vi = BuildFloat2DValueInfoField(11, "a", "batch", 32);
+    probe_head.stripped_graph_body_raw.insert(
+        probe_head.stripped_graph_body_raw.end(), input_vi.begin(), input_vi.end());
+    probe_head.original_outputs_raw.emplace_back("y", std::vector<uint8_t>{});
 
-      // Graph input "a": float[1, 32].
-      auto input_vi = BuildFloat2DValueInfoField(11, "a", "batch", 32);
-      probe_head.stripped_graph_body_raw.insert(
-          probe_head.stripped_graph_body_raw.end(), input_vi.begin(), input_vi.end());
-      probe_head.original_outputs_raw.emplace_back("y", std::vector<uint8_t>{});
+    // W = [0, +1, 0, ..., 0] (packed nibbles: w0=0 -> 8, w1=+1 -> 9 => 0x98, rest 0x88), scale = 1.0f.
+    std::vector<uint8_t> w_q4(16, 0x88);
+    w_q4[0] = 0x98;
+    const float scale = 1.0f;
 
-      // W = [0, +1, 0, ..., 0] (packed nibbles: w0=0 -> 8, w1=+1 -> 9 => 0x98, rest 0x88), scale = 1.0f.
-      std::vector<uint8_t> w_q4(16, 0x88);
-      w_q4[0] = 0x98;
-      const float scale = 1.0f;
+    auto proto_bytes = BuildFusedShortlistedDecoderModelProto(
+        probe_head,
+        "y",
+        /*emit_hidden_state_output=*/false,
+        /*active_n=*/1,
+        w_q4.data(),
+        w_q4.size(),
+        &scale,
+        sizeof(scale),
+        nullptr,
+        0);
 
-      auto proto_bytes = BuildFusedShortlistedDecoderModelProto(
-          probe_head,
-          "y",
-          /*emit_hidden_state_output=*/false,
-          /*active_n=*/1,
-          w_q4.data(),
-          w_q4.size(),
-          &scale,
-          sizeof(scale),
-          nullptr,
-          0);
+    auto opts = decoder_session_options.Clone();
+    opts->SetIntraOpNumThreads(1);
+    auto sess = OrtSession::Create(ort_env, proto_bytes.data(), proto_bytes.size(), opts.get());
 
-      auto opts = OrtSessionOptions::Create();
-      opts->SetIntraOpNumThreads(1);
-      auto sess = OrtSession::Create(ort_env, proto_bytes.data(), proto_bytes.size(), opts.get());
-
-      // A = [127.0, 0.4, 0, ..., 0]: INT8 quantizes 0.4 -> 0 (output 0.0), FP32 computes 0.4.
-      std::array<float, 32> a_data{};
-      a_data[0] = 127.0f;
-      a_data[1] = 0.4f;
-      float y_data = 0.0f;
-      std::array<int64_t, 2> a_shape{1, 32};
-      std::array<int64_t, 2> y_shape{1, 1};
-      auto mem_info = OrtMemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeCPU);
-      auto a_val = OrtValue::CreateTensor<float>(*mem_info, a_data, a_shape);
-      auto y_val = OrtValue::CreateTensor<float>(*mem_info, std::span<float>(&y_data, 1), y_shape);
-      const char* in_names[] = {"a"};
-      const char* out_names[] = {"y"};
-      OrtValue* in_vals[] = {a_val.get()};
-      OrtValue* out_vals[] = {y_val.get()};
-      sess->Run(nullptr, in_names, in_vals, 1, out_names, out_vals, 1);
-      uses_int8 = (std::fabs(y_data) < 0.2f);
-    } catch (...) {
-      uses_int8 = false;
-    }
-  });
-  return uses_int8;
+    // A = [127.0, 0.4, 0, ..., 0]: INT8 quantizes 0.4 -> 0 (output 0.0), FP32 computes 0.4.
+    std::array<float, 32> a_data{};
+    a_data[0] = 127.0f;
+    a_data[1] = 0.4f;
+    float y_data = 0.0f;
+    std::array<int64_t, 2> a_shape{1, 32};
+    std::array<int64_t, 2> y_shape{1, 1};
+    auto mem_info = OrtMemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeCPU);
+    auto a_val = OrtValue::CreateTensor<float>(*mem_info, a_data, a_shape);
+    auto y_val = OrtValue::CreateTensor<float>(*mem_info, std::span<float>(&y_data, 1), y_shape);
+    const char* in_names[] = {"a"};
+    const char* out_names[] = {"y"};
+    OrtValue* in_vals[] = {a_val.get()};
+    OrtValue* out_vals[] = {y_val.get()};
+    sess->Run(nullptr, in_names, in_vals, 1, out_names, out_vals, 1);
+    return std::fabs(y_data) < 0.2f;
+  } catch (...) {
+    return false;
+  }
 }
-
-}  // namespace
 
 OrtSession& EnsureMarianShortlistEntrySession(
     const MarianShortlistEntry& entry,
     const MarianExtractedLmHead& lm_head,
     const Config& config,
     OrtEnv& ort_env,
-    const OrtSessionOptions& decoder_session_options,
-    bool emit_hidden_state_output) {
-  (void)emit_hidden_state_output;
+    const OrtSessionOptions& decoder_session_options) {
   auto& rt = *entry.runtime;
   std::lock_guard<std::mutex> lock(rt.session_mutex);
   if (rt.full_shortlisted_decoder_session) {
@@ -1375,7 +1386,6 @@ OrtSession& EnsureMarianShortlistEntrySession(
   auto opts = decoder_session_options.Clone();
   ConfigureShortlistSessionExternalData(*opts, config);
 
-  rt.use_int8_activations = (lm_head.accuracy_level >= 4) && DetectOrtMatMulNBitsInt8Support(ort_env);
   rt.full_shortlisted_decoder_session =
       OrtSession::Create(ort_env, proto_bytes.data(), proto_bytes.size(), opts.get());
   return *rt.full_shortlisted_decoder_session;

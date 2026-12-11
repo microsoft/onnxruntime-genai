@@ -58,11 +58,14 @@ struct MarianModel : Model {
 
   std::unique_ptr<State> CreateState(DeviceSpan<int32_t> sequence_lengths, const GeneratorParams& params) const override;
   OrtSession& GetFullDecoderSession() const;
+  bool ShouldUseShortlistInt8Activations() const;
 
   std::unique_ptr<OrtSessionOptions> encoder_session_options_;
   std::unique_ptr<OrtSession> session_encoder_;  // encoder_decoder_init.onnx
   mutable std::mutex full_decoder_mutex_;
   mutable std::unique_ptr<OrtSession> session_decoder_;  // decoder.onnx (deferred when shortlist is pre-warmed)
+  mutable std::once_flag shortlist_int8_probe_once_;
+  mutable bool shortlist_use_int8_activations_{false};
   std::optional<MarianVocabShortlist> vocab_shortlist_;
   std::optional<MarianExtractedLmHead> extracted_lm_head_;
   OrtEnv& ort_env_;

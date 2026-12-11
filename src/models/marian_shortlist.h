@@ -23,7 +23,6 @@ inline constexpr std::string_view kMarianShortlistPrewarmPrefixConfigKey{
 struct MarianShortlistPrepackedState {
   std::unique_ptr<OrtSession> full_shortlisted_decoder_session;
   std::vector<float> bias_slice;
-  bool use_int8_activations{false};
   std::mutex session_mutex;
 };
 
@@ -93,15 +92,19 @@ std::optional<MarianExtractedLmHead> TryExtractMarianShortlistLmHead(
     const Config& config,
     std::span<const uint8_t> decoder_onnx_bytes);
 
-// Ensures the fused shortlisted decoder `OrtSession` (with or without auxiliary `hidden_state_name` output) is
+// Ensures the fused shortlisted decoder `OrtSession` (exposing auxiliary `hidden_state_name` output) is
 // initialized once and returns a reference to it.
 OrtSession& EnsureMarianShortlistEntrySession(
     const MarianShortlistEntry& entry,
     const MarianExtractedLmHead& lm_head,
     const Config& config,
     OrtEnv& ort_env,
-    const OrtSessionOptions& decoder_session_options,
-    bool emit_hidden_state_output);
+    const OrtSessionOptions& decoder_session_options);
+
+// Probes ORT's CPU `com.microsoft::MatMulNBits` using a clone of `decoder_session_options` (with
+// `intra_op_num_threads = 1`) to determine whether this model's session configuration actually executes
+// INT8 activation quantization or falls back to FP32.
+bool DetectMarianMatMulNBitsInt8Support(OrtEnv& ort_env, const OrtSessionOptions& decoder_session_options);
 
 // Synthesizes a full-vocabulary decoder `OrtSession` from owned `lm_head` buffers.
 // Used to lazily construct the fallback decoder session when a shortlisted session was pre-warmed.
