@@ -54,7 +54,9 @@ chain-of-thought workloads.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
+import functools
 import importlib
 import json
 import logging
@@ -64,12 +66,9 @@ from pathlib import Path
 import numpy as np
 
 logger = logging.getLogger(__name__)
-_WIN_DLL_HANDLES: list = []
 
 
-def _ensure_windows_cuda_dll_dirs(plugin_dll: str = "") -> None:
-    if os.name != "nt":
-        return
+def _windows_cuda_dll_candidates(plugin_dll: str = "") -> list[str]:
     import glob as _glob  # noqa: PLC0415
 
     cand_dirs: list[str] = []
@@ -86,12 +85,22 @@ def _ensure_windows_cuda_dll_dirs(plugin_dll: str = "") -> None:
     for extra in os.environ.get("ORT_GENAI_DLL_DIRS", "").split(os.pathsep):
         if extra:
             cand_dirs.append(extra)
-    for d in cand_dirs:
-        if d and os.path.isdir(d) and hasattr(os, "add_dll_directory"):
-            _WIN_DLL_HANDLES.append(os.add_dll_directory(d))
+    return cand_dirs
 
 
-_ensure_windows_cuda_dll_dirs()
+@contextlib.contextmanager
+def _windows_cuda_dll_directories(plugin_dll: str = ""):
+    """Adds CUDA runtime DLL directories for one calibration session and removes them afterwards."""
+    handles = []
+    try:
+        if os.name == "nt" and hasattr(os, "add_dll_directory"):
+            for directory in _windows_cuda_dll_candidates(plugin_dll):
+                if directory and os.path.isdir(directory):
+                    handles.append(os.add_dll_directory(directory))
+        yield
+    finally:
+        for handle in reversed(handles):
+            handle.close()
 
 # Diverse, long-form corpus spanning MMLU-ish domains (STEM, humanities, social science,
 # reasoning). Passages are concatenated and sliced to TARGET_SEQ tokens so calibration covers
@@ -440,6 +449,42 @@ def is_kv_cache_input(name):
     )
 
 
+def _session_cuda_device_id(session) -> int:
+    """CUDA device ordinal the session's CUDA execution provider runs on (0 when not configured)."""
+    try:
+        options = session.get_provider_options() or {}
+    except Exception:  # sessions without provider option introspection
+        options = {}
+    for provider, provider_options in options.items():
+        device_id = str(provider_options.get("device_id", "")) if isinstance(provider_options, dict) else ""
+        if "CUDA" in provider and device_id.isdigit():
+            return int(device_id)
+    return 0
+
+
+def _usable_torch_cuda(device_id: int):
+    """Returns ``torch`` only when it can allocate and run a kernel on CUDA device ``device_id``.
+
+    A torch import alone does not prove the wheel has CUDA support, sees the same device, or ships
+    kernels for its architecture; callers fall back to ONNX Runtime device buffers otherwise.
+    """
+    try:
+        torch = importlib.import_module("torch")
+    except ImportError:
+        return None
+    try:
+        if not torch.cuda.is_available() or device_id >= torch.cuda.device_count():
+            return None
+        probe = torch.ones(1, device=f"cuda:{device_id}")
+        probe.add_(1)
+        if float(probe.item()) != 2.0:
+            return None
+    except Exception as exc:  # e.g. no kernel image for this GPU architecture
+        logger.debug("PyTorch cannot run on cuda:%d, using ONNX Runtime device buffers: %s", device_id, exc)
+        return None
+    return torch
+
+
 def run_calibration_batch(session, output_names, feeds):
     """Capture floating caches while preserving BF16 bits and paged GPU aliases."""
     input_types = {meta.name: meta.type for meta in session.get_inputs()}
@@ -454,12 +499,8 @@ def run_calibration_batch(session, output_names, feeds):
         if paged and any("CUDA" in p for p in session.get_providers())
         else "cpu"
     )
-    torch_mod = None
-    if cache_device == "cuda":
-        try:
-            torch_mod = importlib.import_module("torch")
-        except ImportError:
-            torch_mod = None
+    device_id = _session_cuda_device_id(session) if cache_device == "cuda" else 0
+    torch_mod = _usable_torch_cuda(device_id) if cache_device == "cuda" else None
     ort = (
         importlib.import_module("onnxruntime")
         if torch_mod is None and (paged or (cache_device == "cuda" and "tensor(bfloat16)" in input_types.values()))
@@ -469,24 +510,24 @@ def run_calibration_batch(session, output_names, feeds):
         if paged and is_kv_cache_input(name):
             dtype = 16 if input_types[name] == "tensor(bfloat16)" else values.dtype
             if torch_mod is not None:
-                t_gpu = torch_mod.from_numpy(values).to("cuda:0")
+                t_gpu = torch_mod.from_numpy(values).to(f"cuda:{device_id}")
                 cache_buffers[name] = t_gpu
-                binding.bind_input(name, "cuda", 0, dtype, values.shape, t_gpu.data_ptr())
+                binding.bind_input(name, "cuda", device_id, dtype, values.shape, t_gpu.data_ptr())
             else:
-                buffer = ort.OrtValue.ortvalue_from_numpy(values, cache_device, 0)
+                buffer = ort.OrtValue.ortvalue_from_numpy(values, cache_device, device_id)
                 cache_buffers[name] = buffer
-                binding.bind_input(name, cache_device, 0, dtype, values.shape, buffer.data_ptr())
+                binding.bind_input(name, cache_device, device_id, dtype, values.shape, buffer.data_ptr())
         elif input_types[name] == "tensor(bfloat16)":
             if torch_mod is not None:
-                t_gpu = torch_mod.from_numpy(values).to("cuda:0")
+                t_gpu = torch_mod.from_numpy(values).to(f"cuda:{device_id}")
                 cache_buffers[name] = t_gpu
-                binding.bind_input(name, "cuda", 0, 16, values.shape, t_gpu.data_ptr())
+                binding.bind_input(name, "cuda", device_id, 16, values.shape, t_gpu.data_ptr())
             elif cache_device == "cpu":
                 binding.bind_input(name, "cpu", 0, 16, values.shape, values.ctypes.data)
             else:
-                buffer = ort.OrtValue.ortvalue_from_numpy(values, cache_device, 0)
+                buffer = ort.OrtValue.ortvalue_from_numpy(values, cache_device, device_id)
                 cache_buffers[name] = buffer
-                binding.bind_input(name, cache_device, 0, 16, values.shape, buffer.data_ptr())
+                binding.bind_input(name, cache_device, device_id, 16, values.shape, buffer.data_ptr())
         else:
             binding.bind_cpu_input(name, values)
     output_aliases = {}
@@ -497,13 +538,13 @@ def run_calibration_batch(session, output_names, feeds):
         if input_name in cache_buffers:
             buffer = cache_buffers[input_name]
             dtype = 16 if input_types[input_name] == "tensor(bfloat16)" else arrays[input_name].dtype
-            binding.bind_output(name, cache_device, 0, dtype, arrays[input_name].shape, buffer.data_ptr())
+            binding.bind_output(name, cache_device, device_id, dtype, arrays[input_name].shape, buffer.data_ptr())
             output_aliases[name] = buffer
         else:
             binding.bind_output(name, "cpu")
     session.run_with_iobinding(binding)
     if torch_mod is not None:
-        torch_mod.cuda.synchronize()
+        torch_mod.cuda.synchronize(device_id)
     else:
         binding.synchronize_outputs()
     outputs = []
@@ -522,11 +563,31 @@ def run_calibration_batch(session, output_names, feeds):
     return outputs
 
 
-def _run_cpu_embedding(embed_sess, input_ids: np.ndarray) -> np.ndarray:
+def _package_bindings(model_path: str) -> dict:
+    """Resolves decoder token-input names and the embedding component from the package's genai_config.json."""
+    model_dir = Path(model_path).parent
+    model_config: dict = {}
+    config_path = model_dir / "genai_config.json"
+    if config_path.is_file():
+        model_config = json.loads(config_path.read_text(encoding="utf-8")).get("model", {})
+    decoder_inputs = model_config.get("decoder", {}).get("inputs", {})
+    embedding = model_config.get("embedding") or {}
+    return {
+        "input_ids": decoder_inputs.get("input_ids", "input_ids"),
+        "inputs_embeds": decoder_inputs.get("inputs_embeds", "inputs_embeds"),
+        "embedding_path": model_dir / embedding.get("filename", "embedding.onnx"),
+        "embedding_input": embedding.get("inputs", {}).get("input_ids", "input_ids"),
+        "embedding_output": embedding.get("outputs", {}).get("inputs_embeds", "inputs_embeds"),
+    }
+
+
+def _run_cpu_embedding(
+    embed_sess, input_ids: np.ndarray, input_name: str = "input_ids", output_name: str = "inputs_embeds"
+) -> np.ndarray:
     flat_ids = input_ids.astype(np.int64, copy=False)
     eb = embed_sess.io_binding()
-    eb.bind_cpu_input("input_ids", flat_ids)
-    eb.bind_output("inputs_embeds", "cpu")
+    eb.bind_cpu_input(input_name, flat_ids)
+    eb.bind_output(output_name, "cpu")
     embed_sess.run_with_iobinding(eb)
     emb_val = eb.get_outputs()[0]
     if emb_val.data_type() == "tensor(bfloat16)":
@@ -536,19 +597,30 @@ def _run_cpu_embedding(embed_sess, input_ids: np.ndarray) -> np.ndarray:
     return emb_val.numpy()
 
 
-def make_paged_calibration_feeds(input_metas, input_ids, block_size=None, embed_sess=None):
-    """Allocate contiguous single-sequence prefill pages and their scheduler metadata."""
+def make_paged_calibration_feeds(
+    input_metas,
+    input_ids,
+    block_size=None,
+    embed=None,
+    *,
+    input_ids_name="input_ids",
+    inputs_embeds_name="inputs_embeds",
+):
+    """Allocate contiguous single-sequence prefill pages and their scheduler metadata.
+
+    ``embed`` maps flat token ids to embeddings for decoders that take ``inputs_embeds``.
+    """
     seq_len = input_ids.size
     feeds = {
         "cumulative_sequence_lengths": np.asarray([0, seq_len], dtype=np.int32),
         "past_sequence_lengths": np.asarray([0], dtype=np.int32),
     }
-    if "input_ids" in input_metas:
-        feeds["input_ids"] = input_ids.reshape(-1).astype(_numpy_dtype(input_metas["input_ids"].type), copy=False)
-    elif "inputs_embeds" in input_metas:
-        if embed_sess is None:
-            raise ValueError("Model requires 'inputs_embeds' but no CPU embedding session was provided.")
-        feeds["inputs_embeds"] = _run_cpu_embedding(embed_sess, input_ids.reshape(-1))
+    if input_ids_name in input_metas:
+        feeds[input_ids_name] = input_ids.reshape(-1).astype(_numpy_dtype(input_metas[input_ids_name].type), copy=False)
+    elif inputs_embeds_name in input_metas:
+        if embed is None:
+            raise ValueError(f"Model requires '{inputs_embeds_name}' but no CPU embedding session was provided.")
+        feeds[inputs_embeds_name] = embed(input_ids.reshape(-1))
     for name, meta in input_metas.items():
         if is_kv_cache_input(name):
             if len(meta.shape) != 4:
@@ -599,6 +671,46 @@ def make_paged_calibration_feeds(input_metas, input_ids, block_size=None, embed_
 
 
 def calibrate_kv_scales(
+    model_path: str,
+    tokenizer_path: str,
+    out_json: str,
+    quant_type: str = "int8_per_channel",
+    method: str = "percentile",
+    percentile: float = 99.99,
+    target_seq: int = 512,
+    num_seqs: int = 24,
+    sample_budget: int = 12288,
+    num_layers: int | None = None,
+    num_kv_heads: int | None = None,
+    head_size: int | None = None,
+    k_rotary_envelope: bool = True,
+    corpus: list[str] | None = None,
+) -> str:
+    """Run the floating-KV baseline and write calibrated symmetric KV scales to ``out_json``.
+
+    See :func:`_calibrate_kv_scales` for the parameters. Process-wide setup such as Windows CUDA DLL
+    directories is scoped to this call.
+    """
+    with _windows_cuda_dll_directories(os.environ.get("ORT_CUDA_PLUGIN_PATH", "")):
+        return _calibrate_kv_scales(
+            model_path,
+            tokenizer_path,
+            out_json,
+            quant_type=quant_type,
+            method=method,
+            percentile=percentile,
+            target_seq=target_seq,
+            num_seqs=num_seqs,
+            sample_budget=sample_budget,
+            num_layers=num_layers,
+            num_kv_heads=num_kv_heads,
+            head_size=head_size,
+            k_rotary_envelope=k_rotary_envelope,
+            corpus=corpus,
+        )
+
+
+def _calibrate_kv_scales(
     model_path: str,
     tokenizer_path: str,
     out_json: str,
@@ -703,14 +815,11 @@ def calibrate_kv_scales(
         or getattr(ort.get_available_providers, "__module__", "").startswith("onnxruntime")
     )
     if allow_cuda_plugin:
-        _ensure_windows_cuda_dll_dirs(plugin_dll)
         try:
             ort.register_execution_provider_library("CUDAExecutionProvider", plugin_dll)
         except Exception as exc:
             if "already registered" not in str(exc):
                 raise
-    elif "CUDAExecutionProvider" in available_providers:
-        _ensure_windows_cuda_dll_dirs()
     ep_devices = (
         [d for d in getattr(ort, "get_ep_devices", lambda: [])() if d.ep_name == "CUDAExecutionProvider"]
         if (allow_cuda_plugin or "CUDAExecutionProvider" in available_providers)
@@ -722,7 +831,8 @@ def calibrate_kv_scales(
         so.add_session_config_entry("session.use_external_initializer_file_buffers_directly", "1")
         so.add_session_config_entry("ep.cuda.fpa_intb_gemm", "1")
     if ep_devices:
-        so.add_provider_for_devices(ep_devices, {})
+        # One device, so cache buffers live on the same device ordinal (0) the session runs on.
+        so.add_provider_for_devices(ep_devices[:1], {})
         sess = ort.InferenceSession(model_path, sess_options=so)
     else:
         providers = [
@@ -799,14 +909,23 @@ def calibrate_kv_scales(
     read_names = [present_keys[i] for i in layer_ids] + [present_values[i] for i in layer_ids]
     channels = num_kv_heads * head_size
 
+    bindings = _package_bindings(model_path)
+    ids_name, embeds_name = bindings["input_ids"], bindings["inputs_embeds"]
     embed_sess = None
-    if "input_ids" not in input_metas and "inputs_embeds" in input_metas:
-        embed_path = Path(model_path).parent / "embedding.onnx"
+    embed = None
+    if ids_name not in input_metas and embeds_name in input_metas:
+        embed_path = bindings["embedding_path"]
         if not embed_path.is_file():
-            raise ValueError(f"Calibration model expects 'inputs_embeds' but '{embed_path}' was not found.")
+            raise ValueError(f"Calibration model expects '{embeds_name}' but '{embed_path}' was not found.")
         embed_sess = ort.InferenceSession(str(embed_path), providers=["CPUExecutionProvider"])
+        embed = functools.partial(
+            _run_cpu_embedding,
+            embed_sess,
+            input_name=bindings["embedding_input"],
+            output_name=bindings["embedding_output"],
+        )
 
-    token_input = "inputs_embeds" if ("inputs_embeds" in input_metas and "input_ids" not in input_metas) else "input_ids"
+    token_input = embeds_name if embed_sess is not None else ids_name
     required_inputs = (token_input, "block_table", "past_sequence_lengths") if paged else (token_input, "attention_mask")
     for required_name in required_inputs:
         if required_name not in input_metas:
@@ -815,7 +934,7 @@ def calibrate_kv_scales(
         meta for meta in input_metas.values()
         if meta.name.startswith(("past_key_values.", "past.")) or (paged and meta.name.startswith(("past_keys_", "past_values_")))
     ]
-    supported_inputs = {"input_ids", "inputs_embeds", "attention_mask", "position_ids", *(meta.name for meta in past_metas)}
+    supported_inputs = {ids_name, embeds_name, "attention_mask", "position_ids", *(meta.name for meta in past_metas)}
     if paged:
         supported_inputs.update({
             "block_table", "block_table_windowed", "cumulative_sequence_lengths", "past_sequence_lengths",
@@ -856,17 +975,24 @@ def calibrate_kv_scales(
         for pi, input_ids in enumerate(seqs):
             seq_len = input_ids.shape[1]
             if paged:
-                feeds = make_paged_calibration_feeds(input_metas, input_ids, paged_block_size, embed_sess)
+                feeds = make_paged_calibration_feeds(
+                    input_metas,
+                    input_ids,
+                    paged_block_size,
+                    embed,
+                    input_ids_name=ids_name,
+                    inputs_embeds_name=embeds_name,
+                )
             else:
                 feeds = {
                     "attention_mask": np.ones(
                         (1, seq_len), dtype=_numpy_dtype(input_metas["attention_mask"].type)
                     ),
                 }
-                if token_input == "inputs_embeds":
-                    feeds["inputs_embeds"] = _run_cpu_embedding(embed_sess, input_ids)
+                if embed is not None:
+                    feeds[token_input] = embed(input_ids)
                 else:
-                    feeds["input_ids"] = input_ids.astype(_numpy_dtype(input_metas["input_ids"].type), copy=False)
+                    feeds[token_input] = input_ids.astype(_numpy_dtype(input_metas[token_input].type), copy=False)
             if rope_context_input is not None:
                 feeds[rope_context_input] = np.asarray(seq_len, dtype=np.int64)
             if "position_ids" in input_metas and not paged:
@@ -917,7 +1043,7 @@ def calibrate_kv_scales(
                     v_buf[i].append(_subsample(v, per_seq_budget).astype(sample_dtype))
             logger.info("[%d/%d] seq_len=%d k_amax<L0>=%.4f v_amax<L0>=%.4f", pi + 1, len(seqs), seq_len, k_amax[0].max(), v_amax[0].max())
     finally:
-        del sess, embed_sess
+        del sess, embed_sess, embed
         if use_cuda:
             try:
                 _torch = importlib.import_module("torch")
