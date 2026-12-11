@@ -3074,23 +3074,25 @@ def test_fuse_dsa_qknorm_rotary_gate_and_precision_preserves_output_gate(builder
     assert dsa.output[0] == "final_out"
 
 
-def test_external_data_consolidation_per_model_minimal_and_ple_64k_alignment(builders, tmp_path):
-    prec = import_precision_options()
-    pkg_dir = tmp_path / "pkg"
+def _make_consolidation_fixture_package(pkg_dir: Path) -> dict[str, bytes]:
+    """Synthetic multi-file package: 2 target .data files, 2 dflash2 .data files, embedding.onnx.data, 2 PLE files.
+
+    `dflash2_lmhead.data` is also referenced by `embedding.onnx` and `weights_pool.txt`, besides the drafter.
+    """
     pkg_dir.mkdir()
     (pkg_dir / "ple").mkdir()
-
-    # Build a synthetic multi-file package: 2 target .data files, 2 dflash2 .data files, embedding.onnx.data, 2 PLE files
-    w_a = bytes(range(64)) * 4
-    w_b = bytes(range(64, 128)) * 4
-    w_df1 = b"\x33" * 256
-    w_df2 = b"\x55" * 192
-    w_emb = b"\x77" * 512
-    (pkg_dir / "dense_a.data").write_bytes(w_a)
-    (pkg_dir / "qmoe_b.data").write_bytes(w_b)
-    (pkg_dir / "dflash2.onnx.data").write_bytes(w_df1)
-    (pkg_dir / "dflash2_lmhead.data").write_bytes(w_df2)
-    (pkg_dir / "embedding.onnx.data").write_bytes(w_emb)
+    blobs = {
+        "wa": bytes(range(64)) * 4,
+        "wb": bytes(range(64, 128)) * 4,
+        "df1": b"\x33" * 256,
+        "df2": b"\x55" * 192,
+        "emb": b"\x77" * 512,
+    }
+    (pkg_dir / "dense_a.data").write_bytes(blobs["wa"])
+    (pkg_dir / "qmoe_b.data").write_bytes(blobs["wb"])
+    (pkg_dir / "dflash2.onnx.data").write_bytes(blobs["df1"])
+    (pkg_dir / "dflash2_lmhead.data").write_bytes(b"\x00" * 64 + blobs["df2"])
+    (pkg_dir / "embedding.onnx.data").write_bytes(blobs["emb"])
 
     def _ext_tensor(name: str, loc: str, off: int, ln: int) -> TensorProto:
         t = TensorProto(name=name, data_type=TensorProto.UINT8, dims=[ln], data_location=TensorProto.EXTERNAL)
@@ -3099,49 +3101,53 @@ def test_external_data_consolidation_per_model_minimal_and_ple_64k_alignment(bui
             e.key, e.value = k, v
         return t
 
-    m_target = helper.make_model(
-        helper.make_graph(
-            [helper.make_node("Identity", ["wa"], ["out"])],
-            "target",
-            [],
-            [],
-            initializer=[_ext_tensor("wa", "dense_a.data", 0, len(w_a)), _ext_tensor("wb", "qmoe_b.data", 0, len(w_b))],
+    def _model(name: str, inits: list[TensorProto]) -> onnx.ModelProto:
+        return helper.make_model(
+            helper.make_graph(
+                [helper.make_node("Identity", [inits[0].name], ["out"])],
+                name,
+                [],
+                [helper.make_tensor_value_info("out", TensorProto.UINT8, ["n"])],
+                initializer=inits,
+            )
         )
+
+    n = {k: len(v) for k, v in blobs.items()}
+    onnx.save(
+        _model("target", [_ext_tensor("wa", "dense_a.data", 0, n["wa"]), _ext_tensor("wb", "qmoe_b.data", 0, n["wb"])]),
+        str(pkg_dir / "model.onnx"),
     )
-    m_df = helper.make_model(
-        helper.make_graph(
-            [helper.make_node("Identity", ["df1"], ["out"])],
+    onnx.save(
+        _model(
             "df",
-            [],
-            [],
-            initializer=[
-                _ext_tensor("df1", "dflash2.onnx.data", 0, len(w_df1)),
-                _ext_tensor("df2", "dflash2_lmhead.data", 0, len(w_df2)),
-                _ext_tensor("shared_wb", "qmoe_b.data", 0, len(w_b)),
+            [
+                _ext_tensor("df1", "dflash2.onnx.data", 0, n["df1"]),
+                _ext_tensor("df2", "dflash2_lmhead.data", 64, n["df2"]),
+                _ext_tensor("shared_wb", "qmoe_b.data", 0, n["wb"]),
             ],
-        )
+        ),
+        str(pkg_dir / "dflash2.onnx"),
     )
-    m_emb = helper.make_model(
-        helper.make_graph(
-            [helper.make_node("Identity", ["emb"], ["out"])],
+    onnx.save(
+        _model(
             "emb",
-            [],
-            [],
-            initializer=[_ext_tensor("emb", "embedding.onnx.data", 0, len(w_emb))],
-        )
+            [
+                _ext_tensor("emb", "embedding.onnx.data", 0, n["emb"]),
+                _ext_tensor("tied_df2", "dflash2_lmhead.data", 64, n["df2"]),
+            ],
+        ),
+        str(pkg_dir / "embedding.onnx"),
     )
-    onnx.save(m_target, str(pkg_dir / "model.onnx"))
-    onnx.save(m_df, str(pkg_dir / "dflash2.onnx"))
-    onnx.save(m_emb, str(pkg_dir / "embedding.onnx"))
     (pkg_dir / "weights_pool.txt").write_text(
-        f"qwen4_weights_pool 1\npool 0 2 0 {len(w_b)} 1 {len(w_b)} qmoe_b.data\nsession target wb 0\n",
+        f"qwen4_weights_pool 1\npool 0 2 0 {n['wb']} 1 {n['wb']} qmoe_b.data\n"
+        f"pool 1 2 64 {n['df2']} 1 {n['df2']} dflash2_lmhead.data\nsession target wb 0\n",
         encoding="utf-8",
     )
 
-    ple0 = bytes(range(128)) * 3  # 3 rows x 128B
-    ple1 = bytes(range(128, 256)) * 2  # 2 rows x 128B
-    (pkg_dir / "ple" / "ple_int8_00.data").write_bytes(ple0)
-    (pkg_dir / "ple" / "ple_int8_01.data").write_bytes(ple1)
+    blobs["ple0"] = bytes(range(128)) * 3  # 3 rows x 128B
+    blobs["ple1"] = bytes(range(128, 256)) * 2  # 2 rows x 128B
+    (pkg_dir / "ple" / "ple_int8_00.data").write_bytes(blobs["ple0"])
+    (pkg_dir / "ple" / "ple_int8_01.data").write_bytes(blobs["ple1"])
     (pkg_dir / "ple_table.txt").write_text(
         "qwen4_ple_table 1\nn_heads 1\nhead_dim 128\nheads_per_ngram 1\neos 0\nscale -0.01\n"
         "mult 1 1 1 0\nvocab 5\noffset 0\n"
@@ -3149,52 +3155,60 @@ def test_external_data_consolidation_per_model_minimal_and_ple_64k_alignment(bui
         "shard ple/ple_int8_01.data 0 2\n",
         encoding="utf-8",
     )
+    return blobs
+
+
+def _ext_locations(model_path: Path) -> dict[str, dict[str, str]]:
+    m = onnx.load(str(model_path), load_external_data=False)
+    return {t.name: {kv.key: kv.value for kv in t.external_data} for t in m.graph.initializer}
+
+
+def test_external_data_consolidation_per_model_and_ple_64k_alignment(builders, tmp_path):
+    prec = import_precision_options()
+    pkg_dir = tmp_path / "pkg"
+    blobs = _make_consolidation_fixture_package(pkg_dir)
 
     # 1. per-model consolidation (default ON): 4 .data files total + 64 KiB aligned PLE shards
-    info_pm = prec.consolidate_package_external_data(
-        pkg_dir, include_bank_metadata=False, include_dflash=False, consolidate_ple=True
-    )
+    info_pm = prec.consolidate_package_external_data(pkg_dir, include_bank_metadata=False, ple_num_files=1)
     assert info_pm["consolidated"] is True
     data_files = sorted(p.relative_to(pkg_dir).as_posix() for p in pkg_dir.rglob("*.data"))
     assert data_files == ["dflash2.onnx.data", "embedding.onnx.data", "model.onnx.data", "ple_int8.data"]
     assert not (pkg_dir / "ple").exists()
+    assert "dflash2_lmhead.data" in info_pm["removed_files"]
 
     # Verify PLE shard 64 KiB alignment and exact byte contents
     ple_blob = (pkg_dir / "ple_int8.data").read_bytes()
     assert len(ple_blob) % prec.PLE_SSD_ALIGN == 0
     shard_lines = [ln.split() for ln in (pkg_dir / "ple_table.txt").read_text().splitlines() if ln.startswith("shard ")]
     assert len(shard_lines) == 2
-    for (_tag, rel, off_s, rows_s), expected in zip(shard_lines, (ple0, ple1), strict=True):
+    for (_tag, rel, off_s, rows_s), expected in zip(shard_lines, (blobs["ple0"], blobs["ple1"]), strict=True):
         off = int(off_s)
         assert rel == "ple_int8.data"
         assert off % prec.PLE_SSD_ALIGN == 0
         assert ple_blob[off : off + int(rows_s) * 128] == expected
 
-    # Verify dflash2_lmhead.data folded into dflash2.onnx.data and shared_wb points to model.onnx.data
-    df_loaded = onnx.load(str(pkg_dir / "dflash2.onnx"), load_external_data=False)
-    df_inits = {t.name: {kv.key: kv.value for kv in t.external_data} for t in df_loaded.graph.initializer}
-    assert df_inits["df1"]["location"] == "dflash2.onnx.data"
-    assert df_inits["df2"]["location"] == "dflash2.onnx.data"
-    assert df_inits["shared_wb"]["location"] == "model.onnx.data"
-    df_blob = (pkg_dir / "dflash2.onnx.data").read_bytes()
-    assert df_blob[int(df_inits["df2"]["offset"]) : int(df_inits["df2"]["offset"]) + len(w_df2)] == w_df2
+    # Each graph keeps its own weights in its own file; shared target weights stay in model.onnx.data.
+    own_files = {
+        "model.onnx": {"wa": "model.onnx.data", "wb": "model.onnx.data"},
+        "dflash2.onnx": {"df1": "dflash2.onnx.data", "df2": "dflash2.onnx.data", "shared_wb": "model.onnx.data"},
+        "embedding.onnx": {"emb": "embedding.onnx.data", "tied_df2": "dflash2.onnx.data"},
+    }
+    expected_values = {**blobs, "shared_wb": blobs["wb"], "tied_df2": blobs["df2"]}
+    for graph_name, locations in own_files.items():
+        assert {k: v["location"] for k, v in _ext_locations(pkg_dir / graph_name).items()} == locations
+        reloaded = onnx.load(str(pkg_dir / graph_name), load_external_data=True)
+        for init in reloaded.graph.initializer:
+            assert numpy_helper.to_array(init).tobytes() == expected_values[init.name], (graph_name, init.name)
 
-    # 2. minimal consolidation: merges dflash2.onnx.data into model.onnx.data -> 3 .data files total
-    info_min = prec.consolidate_package_external_data(
-        pkg_dir, include_bank_metadata=False, include_dflash=True, consolidate_ple=True
-    )
-    assert info_min["consolidated"] is True
-    data_files_min = sorted(p.relative_to(pkg_dir).as_posix() for p in pkg_dir.rglob("*.data"))
-    assert data_files_min == ["embedding.onnx.data", "model.onnx.data", "ple_int8.data"]
-    df_loaded2 = onnx.load(str(pkg_dir / "dflash2.onnx"), load_external_data=False)
-    df_inits2 = {t.name: {kv.key: kv.value for kv in t.external_data} for t in df_loaded2.graph.initializer}
-    assert {v["location"] for v in df_inits2.values()} == {"model.onnx.data"}
-    m_blob = (pkg_dir / "model.onnx.data").read_bytes()
-    assert m_blob[int(df_inits2["df1"]["offset"]) : int(df_inits2["df1"]["offset"]) + len(w_df1)] == w_df1
-    assert m_blob[int(df_inits2["df2"]["offset"]) : int(df_inits2["df2"]["offset"]) + len(w_df2)] == w_df2
-    assert m_blob[int(df_inits2["shared_wb"]["offset"]) : int(df_inits2["shared_wb"]["offset"]) + len(w_b)] == w_b
+    # Every consumer of the folded drafter file, including the weights pool, now points into dflash2.onnx.data.
+    pool_text = (pkg_dir / "weights_pool.txt").read_text()
+    pool_lines = [ln.split() for ln in pool_text.splitlines() if ln.startswith("pool ")]
+    assert {p[-1] for p in pool_lines} == {"model.onnx.data", "dflash2.onnx.data"}
+    df_pool = next(p for p in pool_lines if p[-1] == "dflash2.onnx.data")
+    df_off = int(df_pool[3])
+    assert (pkg_dir / "dflash2.onnx.data").read_bytes()[df_off : df_off + len(blobs["df2"])] == blobs["df2"]
 
-    # 3. Verify default-ON CLI resolution and opt-out flags
+    # 2. Verify default-ON CLI resolution and opt-out flags; the merged drafter layout is gone.
     import argparse
 
     ap = argparse.ArgumentParser()
@@ -3205,17 +3219,88 @@ def test_external_data_consolidation_per_model_minimal_and_ple_64k_alignment(bui
     assert cfg_def.effective_ple_num_files() == 1
     assert cfg_def.wants_consolidation() is True
     assert cfg_def.is_non_default() is False
-
-    cfg_min = prec.resolve_precision_config(ap.parse_args(["--external-data-layout", "minimal"]))
-    assert cfg_min.consolidate_data_files is True
-    assert cfg_min.external_data_layout == "minimal"
-    assert cfg_min.effective_ple_num_files() == 1
+    with pytest.raises(SystemExit):
+        ap.parse_args(["--external-data-layout", "minimal"])
 
     cfg_sep = prec.resolve_precision_config(ap.parse_args(["--no-consolidate-data-files"]))
     assert cfg_sep.consolidate_data_files is False
     assert cfg_sep.external_data_layout == "separate"
     assert cfg_sep.effective_ple_num_files() == 10
     assert cfg_sep.wants_consolidation() is False
+
+    cfg_ple = prec.resolve_precision_config(ap.parse_args(["--ple-num-files", "2"]))
+    assert cfg_ple.effective_ple_num_files() == 2
+    assert prec.resolve_ple_relayout_count(cfg_ple.external_data_layout, cfg_ple.ple_num_files) == 2
+
+
+def test_external_data_consolidation_keeps_existing_data_when_staged_blob_is_corrupt(builders, tmp_path, monkeypatch):
+    prec = import_precision_options()
+    pkg_dir = tmp_path / "pkg"
+    _make_consolidation_fixture_package(pkg_dir)
+    df_data_before = (pkg_dir / "dflash2.onnx.data").read_bytes()
+    lmhead_before = (pkg_dir / "dflash2_lmhead.data").read_bytes()
+    real_append = prec.append_file_range
+
+    def corrupt_lmhead_copy(out_fd, src_path, off, length):
+        if Path(src_path).name == "dflash2_lmhead.data":
+            prec.write_all(out_fd, b"\xee" * length)
+        else:
+            real_append(out_fd, src_path, off, length)
+
+    monkeypatch.setattr(prec, "append_file_range", corrupt_lmhead_copy)
+    with pytest.raises(RuntimeError, match="does not match dflash2_lmhead.data"):
+        prec.consolidate_package_external_data(pkg_dir, include_bank_metadata=False)
+
+    assert (pkg_dir / "dflash2.onnx.data").read_bytes() == df_data_before
+    assert (pkg_dir / "dflash2_lmhead.data").read_bytes() == lmhead_before
+    assert _ext_locations(pkg_dir / "dflash2.onnx")["df2"]["location"] == "dflash2_lmhead.data"
+    assert _ext_locations(pkg_dir / "embedding.onnx")["tied_df2"]["location"] == "dflash2_lmhead.data"
+    assert "dflash2_lmhead.data" in (pkg_dir / "weights_pool.txt").read_text()
+    assert list(pkg_dir.glob("*.tmp.*")) == []
+
+
+@pytest.mark.parametrize("explicit_files", [None, 2, 3])
+def test_ple_num_files_survives_fresh_build_and_clean_export(builders, tmp_path, explicit_files):
+    pkg = builders.pkg
+    prec = import_precision_options()
+    base_pkg, pool_dir = make_synthetic_rc5_base_package(tmp_path / "src_base", num_layers=4, num_experts=8)
+    ple_rows = [bytes([r + 1]) * 128 for r in range(4)]
+    gap = b"\x00" * (65536 - 128)
+    (base_pkg / "ple" / "ple_int8_00.data").write_bytes(ple_rows[0] + gap + ple_rows[1])
+    (base_pkg / "ple" / "ple_int8_01.data").write_bytes(ple_rows[2] + gap + ple_rows[3])
+    (base_pkg / "ple_table.txt").write_text(
+        "qwen4_ple_table 1\nhead_dim 128\n"
+        "shard ple/ple_int8_00.data 0 1\nshard ple/ple_int8_00.data 65536 1\n"
+        "shard ple/ple_int8_01.data 0 1\nshard ple/ple_int8_01.data 65536 1\n",
+        encoding="utf-8",
+    )
+    base_cfg = json.loads((base_pkg / "genai_config.json").read_text(encoding="utf-8"))
+    base_cfg["model"]["qwen4_graph"]["ple_table"] = "ple_table.txt"
+    (base_pkg / "genai_config.json").write_text(json.dumps(base_cfg, indent=2) + "\n", encoding="utf-8")
+
+    ple_args = [] if explicit_files is None else ["--ple-num-files", str(explicit_files)]
+    expected_count = 1 if explicit_files is None else explicit_files
+
+    def assert_ple_layout(pkg_dir: Path) -> None:
+        shards = [ln.split() for ln in (pkg_dir / "ple_table.txt").read_text().splitlines() if ln.startswith("shard ")]
+        files = sorted({s[1] for s in shards})
+        if expected_count == 1:
+            assert files == ["ple_int8.data"]
+        else:
+            assert files == [f"ple/ple_int8_{i:02d}.data" for i in range(expected_count)]
+        for (_tag, rel, off, _rows), expected in zip(shards, ple_rows, strict=True):
+            assert int(off) % prec.PLE_SSD_ALIGN == 0
+            assert (pkg_dir / rel).read_bytes()[int(off) : int(off) + 128] == expected
+
+    fresh = tmp_path / "fresh"
+    build_args = ["--base-pkg", str(base_pkg), "--pool-dir", str(pool_dir), "--qmoe-xyz", "1,1,2", "--kl-mode", "dp23"]
+    assert pkg.main([*build_args, "--out", str(fresh), *ple_args]) == 0
+    assert_ple_layout(fresh)
+
+    exported = tmp_path / "exported"
+    assert pkg.main(["--clean-from", str(fresh), "--out", str(exported), *ple_args]) == 0
+    assert_ple_layout(exported)
+    assert_ple_layout(fresh)
 
 
 def test_clean_package_and_clean_from_strip_optional_files_and_preserve_runtime_profiles(builders, tmp_path):

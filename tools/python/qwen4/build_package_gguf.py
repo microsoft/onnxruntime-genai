@@ -99,8 +99,8 @@ from package_io import (  # noqa: E402
 from package_paths import reject_output_overlap  # noqa: E402
 from precision_options import (  # noqa: E402
     add_precision_cli_args,
+    apply_external_data_layout,
     apply_precision_config_to_package,
-    consolidate_package_external_data,
     precision_config_needs_hf_checkpoint,
     resolve_precision_config,
     validate_gguf_precision_config,
@@ -1482,12 +1482,12 @@ def main(argv: list[str] | None = None) -> int:
                 runtime_profiles_json=args.runtime_profiles,
             )
         elif pcfg.wants_consolidation():
-            consolidate_package_external_data(
+            apply_external_data_layout(
                 out_dir,
-                "model.onnx.data",
+                external_data_layout=pcfg.external_data_layout,
+                consolidate_data_files=bool(pcfg.consolidate_data_files),
+                ple_num_files=pcfg.ple_num_files,
                 include_bank_metadata=not args.clean_package,
-                include_dflash=(pcfg.external_data_layout == "minimal"),
-                consolidate_ple=(pcfg.external_data_layout in ("per-model", "minimal") or pcfg.ple_num_files == 1),
             )
             if args.clean_package:
                 finalize_clean_package_dir(out_dir)

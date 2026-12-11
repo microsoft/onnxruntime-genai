@@ -78,9 +78,8 @@ from precision_options import (
     PLE_SSD_ALIGN,
     PrecisionConfig,
     add_precision_cli_args,
+    apply_external_data_layout,
     apply_precision_config_to_package,
-    consolidate_package_external_data,
-    consolidate_ple_data_files,
     fuse_dsa_qknorm_rotary_gate,
     resolve_precision_config,
 )
@@ -4490,17 +4489,13 @@ def export_clean_package(
             dec_proto = onnx.load(str(dec_onnx), load_external_data=False)
             if fuse_dsa_qknorm_rotary_gate(dec_proto) > 0:
                 save_model_replacing(dec_proto, dec_onnx)
-    want_ple_consolidate = external_data_layout in ("per-model", "minimal") or ple_num_files == 1
-    if consolidate_data_files or external_data_layout in ("per-model", "minimal"):
-        consolidate_package_external_data(
-            out_resolved,
-            "model.onnx.data",
-            include_bank_metadata=False,
-            include_dflash=(external_data_layout == "minimal"),
-            consolidate_ple=want_ple_consolidate,
-        )
-    elif want_ple_consolidate:
-        consolidate_ple_data_files(out_resolved)
+    apply_external_data_layout(
+        out_resolved,
+        external_data_layout=external_data_layout,
+        consolidate_data_files=bool(consolidate_data_files),
+        ple_num_files=ple_num_files,
+        include_bank_metadata=False,
+    )
     finalize_clean_package_dir(out_resolved, tactic_cache_dir=tactic_cache_dir)
     changed = sorted(
         rel for rel, src_p in src_files.items() if (src_p.stat().st_size, src_p.stat().st_mtime_ns) != src_stats[rel]
@@ -5002,17 +4997,13 @@ def main(argv: list[str] | None = None) -> int:
             )
         elif pcfg.wants_consolidation():
             keep_bank_meta = not eff_clean or multi_job_reuse
-            want_ple = pcfg.external_data_layout in ("per-model", "minimal") or pcfg.ple_num_files == 1
-            if pcfg.consolidate_data_files or pcfg.external_data_layout in ("per-model", "minimal"):
-                consolidate_package_external_data(
-                    out_dir,
-                    "model.onnx.data",
-                    include_bank_metadata=keep_bank_meta,
-                    include_dflash=(pcfg.external_data_layout == "minimal"),
-                    consolidate_ple=want_ple,
-                )
-            elif want_ple:
-                consolidate_ple_data_files(out_dir)
+            apply_external_data_layout(
+                out_dir,
+                external_data_layout=pcfg.external_data_layout,
+                consolidate_data_files=bool(pcfg.consolidate_data_files),
+                ple_num_files=pcfg.ple_num_files,
+                include_bank_metadata=keep_bank_meta,
+            )
             if eff_clean and not multi_job_reuse:
                 finalize_clean_package_dir(out_dir, tactic_cache_dir=args.tactic_cache_dir)
         if first_built_out is None:
