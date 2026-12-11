@@ -659,6 +659,7 @@ def test_run_names_every_mismatching_item_up_to_a_limit(mmlu_run, tmp_path):
 # ---------------------------------------------------------------------------
 
 FORCE_REJECT_ENV = "ORT_QWEN4_FORCE_REJECT"
+LEGACY_FORCE_REJECT_ENV = "ORT_QWEN38_FORCE_REJECT"
 GRAPH_PREFIX = "model.qwen4_graph."
 
 
@@ -726,9 +727,15 @@ def test_prefill_chunk_rules_follow_the_engine(section, problem):
 
 @pytest.fixture
 def hook_unset(monkeypatch):
-    """Starts a test without $ORT_QWEN4_FORCE_REJECT; whatever the test or the tool sets is undone afterwards."""
-    monkeypatch.setenv(FORCE_REJECT_ENV, "")
-    monkeypatch.delenv(FORCE_REJECT_ENV)
+    """Starts a test without either force-reject spelling; whatever the test or the tool sets is undone afterwards."""
+    for name in (FORCE_REJECT_ENV, LEGACY_FORCE_REJECT_ENV):
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+
+
+def effective_force_reject():
+    """The force-reject value the engine reads (GetQwen4Env): the canonical spelling, else the legacy one."""
+    return os.environ.get(FORCE_REJECT_ENV) or os.environ.get(LEGACY_FORCE_REJECT_ENV)
 
 
 def fake_engine_stack(seen):
@@ -736,12 +743,12 @@ def fake_engine_stack(seen):
 
     def load_model(package, provider=None, overlay=None):
         seen.overlays.append(overlay)
-        seen.env_at_load.append(os.environ.get(FORCE_REJECT_ENV))
+        seen.env_at_load.append(effective_force_reject())
         return object()
 
     class Engine:
         def __init__(self, model):
-            seen.env_at_engine.append(os.environ.get(FORCE_REJECT_ENV))
+            seen.env_at_engine.append(effective_force_reject())
 
         def create_event_buffer(self, size):
             return object()
@@ -818,6 +825,56 @@ def test_gate_force_reject_replaces_an_inherited_value(tools, tmp_path, monkeypa
     seen, run, _ = run_gate(tools, tmp_path, monkeypatch, "--force-reject")
     assert seen.env_at_engine == ["1"]
     assert run["force_reject"] is True
+
+
+def test_gate_drops_an_inherited_legacy_hook_value_when_the_flag_is_absent(
+    tools, tmp_path, monkeypatch, hook_unset, capsys
+):
+    monkeypatch.setenv(LEGACY_FORCE_REJECT_ENV, "1")
+    seen, run, _ = run_gate(tools, tmp_path, monkeypatch)
+    assert seen.env_at_load == seen.env_at_engine == [None]
+    assert LEGACY_FORCE_REJECT_ENV not in os.environ
+    assert run["force_reject"] is False
+    assert f"ignoring {LEGACY_FORCE_REJECT_ENV}=1" in capsys.readouterr().err
+
+
+def test_force_reject_resolves_both_spellings_with_canonical_precedence(tools, monkeypatch, hook_unset, capsys):
+    util = tools.util
+    monkeypatch.setenv(LEGACY_FORCE_REJECT_ENV, "1")
+    assert util.force_reject_hook() == "1"
+    monkeypatch.setenv(FORCE_REJECT_ENV, "0")
+    assert util.force_reject_hook() == "0"
+    monkeypatch.setenv(FORCE_REJECT_ENV, "")
+    assert util.force_reject_hook() == "1"  # an empty canonical value falls back to the legacy one, as in the engine
+
+    util.set_force_reject(True)
+    assert os.environ[FORCE_REJECT_ENV] == "1"
+    assert LEGACY_FORCE_REJECT_ENV not in os.environ
+    util.set_force_reject(False)
+    assert FORCE_REJECT_ENV not in os.environ and LEGACY_FORCE_REJECT_ENV not in os.environ
+    assert util.force_reject_hook() is None
+    assert f"ignoring {FORCE_REJECT_ENV}=1" in capsys.readouterr().err
+
+
+def test_overlay_and_host_budget_resolve_legacy_spellings_with_canonical_precedence(tools, monkeypatch):
+    util = tools.util
+    for name in (util.OVERLAY_ENV, util.HOST_EXPERT_BYTES_ENV):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(util.LEGACY_ENV_NAMES[name], raising=False)
+    legacy_overlay = {"model": {"qwen4_graph": {"mtp": {"prefill_head": False}}}}
+    monkeypatch.setenv("QWEN38_OVERLAY_JSON", json.dumps(legacy_overlay))
+    monkeypatch.setenv("QWEN38_HOST_EXPERT_BYTES", "4096")
+    assert util.execution_protocol() == {"overlay": legacy_overlay, "host_expert_bytes": 4096}
+
+    canonical_overlay = {"model": {"qwen4_graph": {"mtp": {"prefill_head": True}}}}
+    monkeypatch.setenv(util.OVERLAY_ENV, json.dumps(canonical_overlay))
+    monkeypatch.setenv(util.HOST_EXPERT_BYTES_ENV, "8192")
+    assert util.execution_protocol() == {"overlay": canonical_overlay, "host_expert_bytes": 8192}
+
+    monkeypatch.setenv("QWEN38_HOST_EXPERT_BYTES", "invalid")
+    monkeypatch.delenv(util.HOST_EXPERT_BYTES_ENV)
+    with pytest.raises(ValueError, match="QWEN38_HOST_EXPERT_BYTES must be a positive integer"):
+        util.host_expert_budget()
 
 
 @pytest.mark.parametrize(
@@ -1582,7 +1639,17 @@ def test_lcb_eos_first_records_no_ttft(tools, monkeypatch):
 
 
 @pytest.mark.parametrize("max_context", [1, 2])
-@pytest.mark.parametrize("setting", ["QWEN4_OVERLAY_JSON", FORCE_REJECT_ENV, "QWEN4_HOST_EXPERT_BYTES"])
+@pytest.mark.parametrize(
+    "setting",
+    [
+        "QWEN4_OVERLAY_JSON",
+        FORCE_REJECT_ENV,
+        "QWEN4_HOST_EXPERT_BYTES",
+        "QWEN38_OVERLAY_JSON",
+        LEGACY_FORCE_REJECT_ENV,
+        "QWEN38_HOST_EXPERT_BYTES",
+    ],
+)
 def test_lcb_shard_handles_eos_first_and_checks_budget_before_loading(
     tools, tmp_path, monkeypatch, capsys, max_context, setting
 ):
@@ -1670,11 +1737,14 @@ def test_lcb_shard_handles_eos_first_and_checks_budget_before_loading(
             "QWEN4_OVERLAY_JSON": "overlay",
             FORCE_REJECT_ENV: "force_reject",
             "QWEN4_HOST_EXPERT_BYTES": "host_expert_bytes",
+            "QWEN38_OVERLAY_JSON": "overlay",
+            LEGACY_FORCE_REJECT_ENV: "force_reject",
+            "QWEN38_HOST_EXPERT_BYTES": "host_expert_bytes",
         }[setting]
         protocol = json.loads(args.out.with_suffix(".protocol.json").read_text())
-        assert protocol[metadata_key] == ({} if setting == "QWEN4_OVERLAY_JSON" else None)
+        assert protocol[metadata_key] == ({} if metadata_key == "overlay" else None)
         value = json.dumps({"model": {"qwen4_graph": {"mtp": {"prefill_head": False}}}})
-        monkeypatch.setenv(setting, value if setting == "QWEN4_OVERLAY_JSON" else "1")
+        monkeypatch.setenv(setting, value if metadata_key == "overlay" else "1")
         with pytest.raises(SystemExit, match="protocol mismatch"):
             lcb.run_shard(args)
         assert generated == [1, 1] and warmups == [1]

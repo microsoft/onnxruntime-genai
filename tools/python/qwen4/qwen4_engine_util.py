@@ -52,8 +52,20 @@ EOS_IDS = (248046, 248044)
 
 # Test hook of the qwen4_graph engine process; it is not a genai_config key.
 FORCE_REJECT_ENV = "ORT_QWEN4_FORCE_REJECT"
+OVERLAY_ENV = "QWEN4_OVERLAY_JSON"
 HOST_EXPERT_BYTES_ENV = "QWEN4_HOST_EXPERT_BYTES"
 HOST_EXPERT_BYTES_ENTRY = "session.moe.offload.host_expert_bytes"
+TEXT_POOL_ENV = "QWEN4_TEXT_POOL"
+PROSE_POOL_ENV = "QWEN4_PROSE_POOL"
+# Earlier (qwen38) spellings of the environment settings. As in the engine (GetQwen4Env), the canonical spelling wins when it
+# is set and non-empty, and the legacy spelling is used otherwise.
+LEGACY_ENV_NAMES = {
+    FORCE_REJECT_ENV: "ORT_QWEN38_FORCE_REJECT",
+    OVERLAY_ENV: "QWEN38_OVERLAY_JSON",
+    HOST_EXPERT_BYTES_ENV: "QWEN38_HOST_EXPERT_BYTES",
+    TEXT_POOL_ENV: "QWEN38_TEXT_POOL",
+    PROSE_POOL_ENV: "QWEN38_PROSE_POOL",
+}
 
 # Models and tokenizers can open package assets after load_model returns.
 _BUDGET_PACKAGE_DIRS = []
@@ -63,15 +75,33 @@ _THINKING_ON = "enable_thinking is undefined or enable_thinking is true"
 _THINKING_OFF = "enable_thinking is defined and enable_thinking is false"
 
 
+def env_spellings(name):
+    """The canonical spelling of an environment setting followed by its legacy spelling, if it has one."""
+    legacy = LEGACY_ENV_NAMES.get(name)
+    return (name, legacy) if legacy else (name,)
+
+
+def resolve_env(name):
+    """Returns `(spelling, value)` of the effective value of the setting `name`, or `(None, None)` when it is unset.
+
+    The canonical spelling wins when it is set and non-empty; the legacy spelling is used otherwise, as the engine does.
+    """
+    for spelling in env_spellings(name):
+        value = os.environ.get(spelling)
+        if value:
+            return spelling, value
+    return None, None
+
+
 def add_prompt_arguments(parser):
     parser.add_argument(
         "--text-pool",
-        default=os.environ.get("QWEN4_TEXT_POOL"),
+        default=resolve_env(TEXT_POOL_ENV)[1],
         help="natural text (a text file, or a .npy of token ids; at least ~40k tokens) for the 'text' prompts",
     )
     parser.add_argument(
         "--prose-pool",
-        default=os.environ.get("QWEN4_PROSE_POOL"),
+        default=resolve_env(PROSE_POOL_ENV)[1],
         help="second natural-text pool for the 'prose' prompts (same formats)",
     )
 
@@ -138,43 +168,46 @@ def token_hash(tokens):
 def set_force_reject(enabled):
     """Selects the draft-rejection test hook (every draft is replaced, so the stream is the no-MTP greedy stream).
 
-    The engine reads $ORT_QWEN4_FORCE_REJECT once, when it is constructed, so this has to run before `load_model` and
-    `og.Engine`. A value inherited from the caller's environment is dropped when `enabled` is false: the mode that a run records
-    must be the mode the engine ran in.
+    The engine reads $ORT_QWEN4_FORCE_REJECT (or the legacy $ORT_QWEN38_FORCE_REJECT) once, when it is constructed, so this
+    has to run before `load_model` and `og.Engine`. Both spellings inherited from the caller's environment are cleared first:
+    the mode that a run records must be the mode the engine ran in.
     """
-    inherited = os.environ.get(FORCE_REJECT_ENV)
+    inherited = [(name, os.environ.pop(name)) for name in env_spellings(FORCE_REJECT_ENV) if name in os.environ]
     if enabled:
         os.environ[FORCE_REJECT_ENV] = "1"
-    elif inherited is not None:
-        del os.environ[FORCE_REJECT_ENV]
-        print(
-            f"note: ignoring {FORCE_REJECT_ENV}={inherited}; pass --force-reject to replace every draft",
-            file=sys.stderr,
-        )
+        return
+    for name, value in inherited:
+        print(f"note: ignoring {name}={value}; pass --force-reject to replace every draft", file=sys.stderr)
+
+
+def force_reject_hook():
+    """The effective value of the force-reject test hook the engine will read, or None when it is unset."""
+    return resolve_env(FORCE_REJECT_ENV)[1]
 
 
 def environment_overlay():
-    raw = os.environ.get("QWEN4_OVERLAY_JSON")
+    name, raw = resolve_env(OVERLAY_ENV)
     overlay = json.loads(raw) if raw else {}
     if not isinstance(overlay, dict):
-        raise ValueError("QWEN4_OVERLAY_JSON must be a JSON object")
+        raise ValueError(f"{name} must be a JSON object")
     return overlay
 
 
 def host_expert_budget():
-    raw = os.environ.get(HOST_EXPERT_BYTES_ENV)
+    name, raw = resolve_env(HOST_EXPERT_BYTES_ENV)
     if raw is None:
         return None
     try:
         budget = int(raw)
     except ValueError as exc:
-        raise ValueError(f"{HOST_EXPERT_BYTES_ENV} must be a positive integer byte budget") from exc
+        raise ValueError(f"{name} must be a positive integer byte budget") from exc
     if not 0 < budget < 1 << 64:
-        raise ValueError(f"{HOST_EXPERT_BYTES_ENV} must be a positive integer byte budget below 2**64")
+        raise ValueError(f"{name} must be a positive integer byte budget below 2**64")
     return budget
 
 
 def execution_protocol():
+    """The effective environment inputs of a run (either spelling), as recorded in the resume protocols."""
     return {"overlay": environment_overlay(), "host_expert_bytes": host_expert_budget()}
 
 
