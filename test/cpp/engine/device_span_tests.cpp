@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <utility>
 
 #include <gtest/gtest.h>
@@ -59,6 +60,18 @@ TEST(DeviceInterfaceVersionTest, IsPastTheDeviceBufferRangedUploadLayout) {
 TEST(DeviceInterfaceVersionTest, IsPastTheQwen38GraphMaxBatchSizeConfigLayout) {
   constexpr uint32_t kVersionOfTheMaxBatchSize = 19;
   EXPECT_GE(kDeviceInterfaceVersion, kVersionOfTheMaxBatchSize);
+}
+
+// Config::Model::Qwen38Graph::Prefill gained max_chunk and the runtime-profile model overlay gained qwen38_graph_prefill,
+// moving the offsets of the Config members after them. The host must reject an add-on built before that layout (which
+// reports at most 25) as well as one built after a later bump, and accept only its own version.
+TEST(DeviceInterfaceVersionTest, RejectsAnAddOnFromBeforeOrAfterThePrefillMaxChunkConfigLayout) {
+  constexpr uint32_t kVersionOfThePrefillMaxChunk = 26;
+  EXPECT_GE(kDeviceInterfaceVersion, kVersionOfThePrefillMaxChunk);
+  EXPECT_THROW(CheckDeviceInterfaceVersion(kVersionOfThePrefillMaxChunk - 1), std::runtime_error);
+  EXPECT_THROW(CheckDeviceInterfaceVersion(kDeviceInterfaceVersion - 1), std::runtime_error);
+  EXPECT_THROW(CheckDeviceInterfaceVersion(kDeviceInterfaceVersion + 1), std::runtime_error);
+  EXPECT_NO_THROW(CheckDeviceInterfaceVersion(kDeviceInterfaceVersion));
 }
 
 TEST(DeviceSpanTest, RangeUploadForwardsTheByteRangeOfTheSubspan) {
