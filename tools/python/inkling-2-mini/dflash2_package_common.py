@@ -25,6 +25,7 @@ if str(_THIS_DIR) not in sys.path:
 from build_package_gguf import (  # noqa: E402
     PAGED_BLOCK_SIZE,
     STATE_UPDATE_CAPACITY,
+    TARGET_AUX_TAP_LAYER_IDS,
     ExternalBlobWriter,
 )
 from build_package_int4 import (  # noqa: E402
@@ -53,6 +54,19 @@ def exl3_type(rate: float, experts: bool = False) -> int:
     if float(rate).is_integer() and 1 <= rate <= (6 if experts else 8):
         return 110 + int(rate)
     raise ValueError(f"Unsupported EXL3 {'expert ' if experts else ''}bitrate {rate}")
+
+
+def validate_target_layer_ids(target_layer_ids: list[int]) -> None:
+    """The target emits `aux_hidden_states` for a fixed ordered tap list; the drafter must consume exactly it.
+
+    A drafter with a different ordered list of the same length would pass the aux width check while
+    reading every tap from the wrong layer.
+    """
+    if list(target_layer_ids) != list(TARGET_AUX_TAP_LAYER_IDS):
+        raise ValueError(
+            f"DFlash 2 target_layer_ids {list(target_layer_ids)} do not match the ordered taps the target "
+            f"emits in aux_hidden_states {list(TARGET_AUX_TAP_LAYER_IDS)}"
+        )
 
 
 def build_dflash2_onnx(
@@ -99,6 +113,7 @@ def build_dflash2_onnx(
     if not (0 <= mask_token_id < unpadded_vocab):
         raise ValueError(f"mask_token_id ({mask_token_id}) must be in [0, {unpadded_vocab})")
     target_layer_ids = [int(x) for x in dfl["target_layer_ids"]]
+    validate_target_layer_ids(target_layer_ids)
     aux_hidden_size = hidden * len(target_layer_ids)
     softcap = float(dfl.get("final_logit_softcapping", 0.0))
     softcap_mode = str(dfl.get("selector_softcap_mode", "before_correction"))

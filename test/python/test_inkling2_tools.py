@@ -607,3 +607,217 @@ def test_superbpe_shortlist_vocab_map_and_offline_package_conversion(tmp_path: P
     with pytest.raises(ValueError, match="already has a dspark vocabulary shortlist"):
         dkv.apply_dspark_shortlist_to_package(dst_pkg, tmp_path / "second_conversion", shortlist_vocab=128)
     assert not (tmp_path / "second_conversion").exists()
+
+def test_gguf_export_rejects_outputs_holding_inputs_and_replaces_only_after_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    bpg = _load_tool_module("inkling2_bpg_output_dir", "build_package_gguf.py")
+    monkeypatch.setattr(bpg, "torch", SimpleNamespace())
+    gguf_dir = tmp_path / "gguf"
+    gguf_dir.mkdir()
+    target = gguf_dir / "target.gguf"
+    target.write_bytes(b"gguf")
+    hf = tmp_path / "hf"
+    hf.mkdir()
+    (hf / "config.json").write_text("{}", encoding="utf-8")
+    out = tmp_path / "pkg"
+    out.mkdir()
+    (out / "package_manifest.json").write_text(json.dumps({"variant": "old"}), encoding="utf-8")
+    calibration = out / "kv_scales_int8_per_channel.json"
+    calibration.write_text("{}", encoding="utf-8")
+
+    exports = []
+
+    def fake_contents(variant_name, target_gguf, hf_dir, staging, **kwargs):
+        exports.append(staging)
+        (staging / "package_manifest.json").write_text(json.dumps({"variant": variant_name}), encoding="utf-8")
+        if variant_name == "fail":
+            raise RuntimeError("export failed")
+
+    monkeypatch.setattr(bpg, "_export_variant_contents", fake_contents)
+
+    # Every resolved input is checked before anything is removed: the checkpoint, GGUF, and calibration file.
+    for kwargs in (
+        {"target_gguf": target, "hf_dir": hf, "out_dir": hf},
+        {"target_gguf": target, "hf_dir": hf, "out_dir": gguf_dir},
+        {"target_gguf": target, "hf_dir": hf, "out_dir": tmp_path},
+        {"target_gguf": target, "hf_dir": hf, "out_dir": out, "kv_scales_json": calibration},
+    ):
+        with pytest.raises(ValueError, match="contains input"):
+            bpg.export_variant("new", **{**kwargs, "int8_kv": True})
+    assert not exports
+    assert calibration.read_text(encoding="utf-8") == "{}"
+    assert (hf / "config.json").is_file() and target.read_bytes() == b"gguf"
+
+    # A non-empty directory that is not a previous package is never replaced.
+    foreign = tmp_path / "foreign"
+    foreign.mkdir()
+    (foreign / "notes.txt").write_text("keep", encoding="utf-8")
+    with pytest.raises(ValueError, match="not empty"):
+        bpg.export_variant("new", target, hf, foreign)
+    assert (foreign / "notes.txt").read_text(encoding="utf-8") == "keep"
+
+    # A failed export leaves the recognized package untouched and removes its staging directory.
+    with pytest.raises(RuntimeError, match="export failed"):
+        bpg.export_variant("fail", target, hf, out)
+    assert json.loads((out / "package_manifest.json").read_text(encoding="utf-8")) == {"variant": "old"}
+    assert calibration.is_file()
+    assert not exports[-1].exists()
+
+    # A successful export replaces the package only after it completes.
+    assert bpg.export_variant("new", target, hf, out) == out.resolve()
+    assert json.loads((out / "package_manifest.json").read_text(encoding="utf-8")) == {"variant": "new"}
+    assert not calibration.exists()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["foreign", "gguf", "hf", "pkg"]
+
+
+def test_int4_reuse_requires_matching_checkpoint_quantization_packing_and_scale_provenance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    bpi = _load_tool_module("inkling2_bpi_provenance", "build_package_int4.py")
+    hf = tmp_path / "hf"
+    hf.mkdir()
+    (hf / "config.json").write_text("{}", encoding="utf-8")
+    shard = hf / "model-00001-of-00001.safetensors"
+    shard.write_bytes(b"A" * 64)
+    fingerprint = bpi.checkpoint_fingerprint(hf)
+    shard.write_bytes(b"B" * 64)  # Same size, different weights.
+    other_fingerprint = bpi.checkpoint_fingerprint(hf)
+    assert fingerprint and other_fingerprint and fingerprint != other_fingerprint
+    assert bpi.checkpoint_fingerprint(tmp_path / "missing") is None
+
+    settings = {"moe_quant": "int4", "quant_method": "gptq", "gptq_seqs": 64, "gptq_seq_len": 256}
+    expected = bpi.weights_provenance(other_fingerprint, **settings)
+    cache = tmp_path / "cache"
+    cache.mkdir()
+
+    # A cache that only matches the quantization label is never reused.
+    (cache / "package_manifest.json").write_text(json.dumps({"moe_quant": "int4"}), encoding="utf-8")
+    assert bpi.reusable_weights_provenance(cache, expected) is None
+
+    def record(provenance):
+        bpi.write_provenance(cache, bpi.WEIGHTS_PROVENANCE_FILE, provenance)
+
+    record(bpi.weights_provenance(fingerprint, **settings))
+    assert bpi.reusable_weights_provenance(cache, expected) is None  # Different checkpoint.
+    record(bpi.weights_provenance(other_fingerprint, **{**settings, "gptq_seqs": 32}))
+    assert bpi.reusable_weights_provenance(cache, expected) is None  # Different quantization.
+    record({**expected, "packing": {**bpi.INT4_WEIGHT_PACKING, "version": 0}})
+    assert bpi.reusable_weights_provenance(cache, expected) is None  # Different packing.
+    record({**expected, "moe_scale_source": "mse"})
+    assert bpi.reusable_weights_provenance(cache, expected) is None  # Different scale provenance.
+    record(expected)
+    assert bpi.reusable_weights_provenance(cache, expected) == expected
+    # Without checkpoint weights only the settings can be checked, and the cached fingerprint is kept.
+    assert bpi.reusable_weights_provenance(cache, bpi.weights_provenance(None, **settings)) == expected
+
+    # Export flow: a cache from a different checkpoint and stale KV scales in out_dir are both rebuilt.
+    record(bpi.weights_provenance(fingerprint, **settings))
+    (cache / "model.onnx.data").write_bytes(b"stale weights")
+    (cache / "embedding.onnx").write_bytes(b"stale embedding")
+    (cache / "embedding.onnx.data").write_bytes(b"stale embedding data")
+    (cache / "kv_scales_int8_per_channel.json").write_text('{"from": "cache"}', encoding="utf-8")
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "kv_scales_int8_per_channel.json").write_text('{"from": "stale out"}', encoding="utf-8")
+    bpi.write_provenance(
+        out,
+        bpi.KV_SCALES_PROVENANCE_FILE,
+        bpi.kv_scales_provenance(
+            bpi.weights_provenance(fingerprint, **settings), calib_method="mse", calib_seq_len=1024, calib_num_seqs=24
+        ),
+    )
+
+    weights_sources = []
+
+    def fake_build_target(hf_dir, st, out_dir, device, *, kv_scales, cached_weights_dir, provenance, **kwargs):
+        weights_sources.append(cached_weights_dir)
+        if bpi.reusable_weights_provenance(cached_weights_dir, provenance) is None:
+            (out_dir / "model.onnx.data").write_bytes(b"fresh weights")
+            bpi.write_provenance(out_dir, bpi.WEIGHTS_PROVENANCE_FILE, provenance)
+        return {}, [], {}
+
+    def fake_embedding(st, out_dir):
+        (out_dir / "embedding.onnx").write_bytes(b"fresh embedding")
+        (out_dir / "embedding.onnx.data").write_bytes(b"fresh embedding data")
+
+    calibrations = []
+
+    def fake_calibrate(*, out_json, **kwargs):
+        calibrations.append(kwargs)
+        Path(out_json).write_text('{"from": "calibration"}', encoding="utf-8")
+
+    calibration_module = ModuleType("kv_cache_calibration")
+    calibration_module.calibrate_kv_scales = fake_calibrate
+    monkeypatch.setitem(sys.modules, "onnxruntime_genai.models.quantization.kv_cache_calibration", calibration_module)
+    monkeypatch.setattr(bpi, "torch", SimpleNamespace(device=lambda name: name, cuda=SimpleNamespace(empty_cache=lambda: None)))
+    monkeypatch.setattr(bpi, "verify_gpu_prepacker_once", lambda device: None)
+    monkeypatch.setattr(bpi, "SafetensorsMmap", lambda path: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(bpi, "build_cpu_embedding_onnx", fake_embedding)
+    monkeypatch.setattr(bpi, "build_target_int4_onnx", fake_build_target)
+    monkeypatch.setattr(bpi, "make_int4_genai_config", lambda *args, **kwargs: {})
+    monkeypatch.setattr(bpi, "setup_windows_dlls", lambda *args: None)
+
+    bpi.export_int4_int8kv_package(
+        hf, out, ort_lib_dir="", plugin_dll="", cached_pkg_dir=cache, reuse_kv_scales=True, **settings
+    )
+    assert weights_sources == [out.resolve(), out.resolve()]
+    assert (out / "model.onnx.data").read_bytes() == b"fresh weights"
+    assert (out / "embedding.onnx.data").read_bytes() == b"fresh embedding data"
+    assert len(calibrations) == 1
+    assert json.loads((out / "kv_scales_int8_per_channel.json").read_text(encoding="utf-8")) == {"from": "calibration"}
+    manifest = json.loads((out / "package_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["weights_provenance"] == expected
+    assert manifest["kv_scale_provenance"]["weights"] == expected
+    assert (cache / "model.onnx.data").read_bytes() == b"stale weights"
+
+
+def test_dflash2_rejects_same_width_permuted_target_taps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    torch_stub = ModuleType("torch")
+    torch_stub.__path__ = []
+    torch_nn_stub = ModuleType("torch.nn")
+    torch_nn_functional_stub = ModuleType("torch.nn.functional")
+    safetensors_stub = ModuleType("safetensors")
+    torch_nn_stub.functional = torch_nn_functional_stub
+    torch_stub.nn = torch_nn_stub
+    safetensors_stub.safe_open = None
+    draft = tmp_path / "draft"
+    draft.mkdir()
+
+    def write_config(target_layer_ids):
+        config = {
+            "hidden_size": 8,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 1,
+            "num_key_value_heads": 1,
+            "head_dim": 8,
+            "intermediate_size": 16,
+            "rms_norm_eps": 1e-6,
+            "rope_parameters": {"rope_theta": 10000.0},
+            "dflash_config": {
+                "block_size": 8,
+                "conv_kernel_size": 2,
+                "conv_group_size": 8,
+                "selector_rank": 4,
+                "selector_top_k": 4,
+                "mask_token_id": 1,
+                "target_layer_ids": target_layer_ids,
+            },
+        }
+        (draft / "config.json").write_text(json.dumps(config), encoding="utf-8")
+
+    with monkeypatch.context() as patch:
+        patch.setitem(sys.modules, "torch", torch_stub)
+        patch.setitem(sys.modules, "torch.nn", torch_nn_stub)
+        patch.setitem(sys.modules, "torch.nn.functional", torch_nn_functional_stub)
+        patch.setitem(sys.modules, "safetensors", safetensors_stub)
+        common = _load_tool_module("inkling2_dflash2_common_taps", "dflash2_package_common.py")
+        assert list(common.TARGET_AUX_TAP_LAYER_IDS) == [5, 23, 41, 48]
+        common.validate_target_layer_ids([5, 23, 41, 48])
+        # Same width as the target's aux output, but the taps are read from the wrong layers.
+        write_config([23, 5, 41, 48])
+        with pytest.raises(ValueError, match="do not match the ordered taps"):
+            common.build_dflash2_onnx(draft, {}, None, None, 16, tmp_path / "out", None)
+        with pytest.raises(ValueError, match="do not match the ordered taps"):
+            common.validate_target_layer_ids([5, 23, 41, 47])
+    assert not (tmp_path / "out").exists()

@@ -26,6 +26,7 @@ import math
 import os
 import shutil
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -50,6 +51,11 @@ ALIGN_BYTES = 256
 PAGED_BLOCK_SIZE = 256
 STATE_UPDATE_CAPACITY = 7
 CONV_TOTAL_CHANNELS = 6656  # 1024 (K) + 1024 (V) + 2304 (attn_post) + 2304 (ffn_post)
+# `aux_hidden_states` concatenates, in this order, the residual stream entering these layer visits
+# and then the final-norm hidden state (layer id 48). Drafters must request exactly this ordered list.
+TARGET_AUX_TAP_VISITS = (5, 23, 41)
+TARGET_AUX_FINAL_TAP = 48
+TARGET_AUX_TAP_LAYER_IDS = (*TARGET_AUX_TAP_VISITS, TARGET_AUX_FINAL_TAP)
 _DLL_HANDLES: list[Any] = []
 
 
@@ -100,6 +106,9 @@ class ExternalBlobWriter:
     def __init__(self, out_dir: Path, filename: str) -> None:
         self.filename = filename
         self.path = out_dir / filename
+        # A reused artifact may be a hard link into another package; never truncate shared bytes.
+        if self.path.exists() or self.path.is_symlink():
+            self.path.unlink()
         self._fh = open(self.path, "wb")  # noqa: SIM115
         self.pos = 0
 
@@ -453,7 +462,7 @@ def build_target_onnx(
         blocks: list[str],
         msgs: list[str] | None,
     ) -> str:
-        if visit in (5, 23, 41):
+        if visit in TARGET_AUX_TAP_VISITS:
             aux_taps.append(cur_in)
 
         bp = f"blk.{ip}"
@@ -1604,14 +1613,111 @@ def export_variant(
     target_gguf = target_gguf.resolve()
     hf_dir = hf_dir.resolve()
     out_dir = out_dir.resolve()
+    if kv_scales_json is not None:
+        kv_scales_json = kv_scales_json.resolve()
 
-    if out_dir in (target_gguf.parent, hf_dir):
-        raise ValueError(f"Output directory {out_dir} overlaps an input directory")
+    inputs = [target_gguf, hf_dir] + ([kv_scales_json] if kv_scales_json is not None else [])
+    check_output_dir(out_dir, inputs)
 
+    # Export into a fresh sibling staging directory and swap it in only after the export succeeds,
+    # so a failed export never leaves a half-written or deleted package behind.
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".{out_dir.name}.staging-", dir=out_dir.parent))
+    try:
+        _export_variant_contents(
+            variant_name,
+            target_gguf,
+            hf_dir,
+            staging,
+            cpu_embed=cpu_embed,
+            int8_kv=int8_kv,
+            kv_scales_json=kv_scales_json,
+            calib_method=calib_method,
+            calib_num_seqs=calib_num_seqs,
+            calib_seq_len=calib_seq_len,
+            ort_lib_dir=ort_lib_dir,
+            plugin_dll=plugin_dll,
+            rope_max_positions=rope_max_positions,
+            default_num_blocks=default_num_blocks,
+        )
+        replace_package_dir(staging, out_dir)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    manifest = json.loads((out_dir / "package_manifest.json").read_text(encoding="utf-8"))
+    elapsed = time.perf_counter() - t0
+    print(f"[{variant_name}] Exported ONNX package to {out_dir} in {elapsed:.2f}s: {json.dumps(manifest)}")
+    return out_dir
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    return path == root or root in path.parents
+
+
+def is_recognized_package(path: Path) -> bool:
+    """True when `path` holds a package written by this tool (its manifest names a variant)."""
+    manifest = path / "package_manifest.json"
+    if not manifest.is_file():
+        return False
+    try:
+        return "variant" in json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+
+
+def check_output_dir(out_dir: Path, inputs: list[Path]) -> None:
+    """Rejects an output directory that holds any input or that is not a package this tool can replace.
+
+    Runs before anything is written or removed.
+    """
+    for input_path in inputs:
+        if _is_within(input_path, out_dir):
+            raise ValueError(f"Output directory {out_dir} contains input {input_path}")
     if out_dir.exists():
-        shutil.rmtree(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+        if not out_dir.is_dir():
+            raise ValueError(f"Output path {out_dir} exists and is not a directory")
+        if any(out_dir.iterdir()) and not is_recognized_package(out_dir):
+            raise ValueError(
+                f"Refusing to replace {out_dir}: it is not empty and has no package_manifest.json from a previous export"
+            )
 
+
+def replace_package_dir(staging: Path, out_dir: Path) -> None:
+    """Moves a completed staging package into `out_dir`, replacing only a recognized previous package."""
+    backup: Path | None = None
+    if out_dir.exists():
+        if any(out_dir.iterdir()) and not is_recognized_package(out_dir):
+            raise ValueError(f"Refusing to replace {out_dir}: it is no longer a recognized package")
+        backup = Path(tempfile.mkdtemp(prefix=f".{out_dir.name}.old-", dir=out_dir.parent))
+        backup.rmdir()
+        out_dir.rename(backup)
+    try:
+        staging.rename(out_dir)
+    except BaseException:
+        if backup is not None:
+            backup.rename(out_dir)
+        raise
+    if backup is not None:
+        shutil.rmtree(backup, ignore_errors=True)
+
+
+def _export_variant_contents(
+    variant_name: str,
+    target_gguf: Path,
+    hf_dir: Path,
+    out_dir: Path,
+    *,
+    cpu_embed: bool,
+    int8_kv: bool,
+    kv_scales_json: Path | None,
+    calib_method: str,
+    calib_num_seqs: int,
+    calib_seq_len: int,
+    ort_lib_dir: str,
+    plugin_dll: str,
+    rope_max_positions: int,
+    default_num_blocks: int,
+) -> None:
     target_dst_name = target_gguf.name[:-5] if target_gguf.name.endswith("_file") else target_gguf.name
     link_or_copy_file(target_gguf, out_dir / target_dst_name)
 
@@ -1731,9 +1837,6 @@ def export_variant(
         "small_weights_bytes": (out_dir / "gguf_small_weights.data").stat().st_size,
     }
     (out_dir / "package_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    elapsed = time.perf_counter() - t0
-    print(f"[{variant_name}] Exported ONNX package to {out_dir} in {elapsed:.2f}s: {json.dumps(manifest)}")
-    return out_dir
 
 
 def main() -> None:
