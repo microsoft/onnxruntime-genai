@@ -1540,6 +1540,61 @@ TEST(ConfigTest, FreeMemoryAndIntegratedConditionsMatchTogether) {
   }
 }
 
+TEST(ConfigTest, RuntimeProfileUsesDedicatedDeviceMemoryOnlyWhenItsAvailabilityIsKnown) {
+  // A combined total that counts shared system memory, a smaller dedicated total, and how the selection reads them.
+  struct Case {
+    const char* name;
+    size_t combined_total;
+    size_t combined_free;
+    std::optional<DedicatedDeviceMemory> dedicated;
+    uint64_t expected_total;
+    std::optional<uint64_t> expected_free;
+  };
+  const std::vector<Case> cases = {
+      {"no dedicated memory reported", 200, 150, std::nullopt, 200, 150},
+      {"zero dedicated total", 200, 150, DedicatedDeviceMemory{0, 10}, 200, 150},
+      {"dedicated total not below the combined total", 100, 60, DedicatedDeviceMemory{100, 5}, 100, 60},
+      {"dedicated availability unknown", 200, 190, DedicatedDeviceMemory{100, std::nullopt}, 100, std::nullopt},
+      // The combined usage (150) exceeds the dedicated total, yet the dedicated memory still has room.
+      {"combined usage beyond the dedicated total", 200, 50, DedicatedDeviceMemory{100, 70}, 100, 70},
+      // The combined usage (10) is small, yet the dedicated memory is nearly full.
+      {"combined usage below the dedicated usage", 200, 190, DedicatedDeviceMemory{100, 5}, 100, 5},
+      {"dedicated availability above its total", 200, 190, DedicatedDeviceMemory{100, 150}, 100, 100},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.name);
+    const RuntimeProfileDeviceMemory memory =
+        ResolveRuntimeProfileDeviceMemory(c.combined_free, c.combined_total, c.dedicated);
+    EXPECT_EQ(memory.total_bytes, c.expected_total);
+    EXPECT_EQ(memory.free_bytes, c.expected_free);
+  }
+
+  Config config;
+  OverlayConfig(config, R"({
+    "engine":{"dynamic_batching":{"num_blocks":32}},
+    "runtime_profiles":[
+      {"id":"dedicated-headroom","eligibility":{"minimum_total_device_memory_bytes":100,
+        "maximum_total_device_memory_bytes":100,"minimum_free_device_memory_bytes":60},
+       "overlay":{"engine":{"dynamic_batching":{"num_blocks":64}}}},
+      {"id":"combined","eligibility":{"minimum_total_device_memory_bytes":101},
+       "overlay":{"engine":{"dynamic_batching":{"num_blocks":128}}}}
+    ]
+  })");
+  for (const auto& [dedicated, expected_blocks] : {
+           std::pair{std::optional<DedicatedDeviceMemory>{}, 128u},
+           std::pair{std::optional<DedicatedDeviceMemory>{DedicatedDeviceMemory{100, 70}}, 64u},
+           std::pair{std::optional<DedicatedDeviceMemory>{DedicatedDeviceMemory{100, 5}}, 32u},
+           std::pair{std::optional<DedicatedDeviceMemory>{DedicatedDeviceMemory{100, std::nullopt}}, 32u}}) {
+    auto candidate = config;
+    CountingCudaDevice device;
+    device.state->total_memory_bytes = 200;
+    device.state->free_memory_bytes = 50;
+    device.state->dedicated_memory = dedicated;
+    ApplyRuntimeProfileForSelectedDevice(candidate, device);
+    EXPECT_EQ(*candidate.engine.dynamic_batching->num_blocks, expected_blocks);
+  }
+}
+
 TEST(ConfigTest, RuntimeProfileLogsSelectedAndBaseWithObservedFacts) {
   Config config;
   OverlayConfig(config, R"({
