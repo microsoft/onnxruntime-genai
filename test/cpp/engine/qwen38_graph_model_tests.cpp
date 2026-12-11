@@ -18,8 +18,13 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#include <winerror.h>
+#endif
 
 #include <gtest/gtest.h>
 
@@ -1066,14 +1071,19 @@ TEST(PagedCacheGraphTest, LeavesSymlinkedGraphAndWeightsOnTheFileLoader) {
   ASSERT_GT(std::filesystem::file_size(weights), 0u);
 
   const auto linked_graph = snapshot / "model.onnx";
-  std::error_code ec;
-  std::filesystem::create_symlink(graph, linked_graph, ec);
-  if (ec == std::errc::operation_not_permitted || ec == std::errc::permission_denied ||
-      ec == std::errc::operation_not_supported)
-    GTEST_SKIP() << "Cannot create model symlink: " << ec.message();
-  ASSERT_FALSE(ec) << ec.message();
-  std::filesystem::create_symlink(weights, snapshot / "weights.bin", ec);
-  ASSERT_FALSE(ec) << ec.message();
+  for (const auto& [target, link] :
+       {std::pair{graph, linked_graph}, std::pair{weights, snapshot / "weights.bin"}}) {
+    std::error_code ec;
+    std::filesystem::create_symlink(target, link, ec);
+#ifdef _WIN32
+    if (ec == std::error_code{ERROR_PRIVILEGE_NOT_HELD, std::system_category()})
+      GTEST_SKIP() << "Cannot create symlink " << link << ": " << ec.message();
+#endif
+    if (ec == std::errc::operation_not_permitted || ec == std::errc::permission_denied ||
+        ec == std::errc::operation_not_supported)
+      GTEST_SKIP() << "Cannot create symlink " << link << ": " << ec.message();
+    ASSERT_FALSE(ec) << link << ": " << ec.message();
+  }
 
   EXPECT_FALSE(ReadPagedCacheGraphFile(graph).empty());
   EXPECT_TRUE(ReadPagedCacheGraphFile(linked_graph).empty());
