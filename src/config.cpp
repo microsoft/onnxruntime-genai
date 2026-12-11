@@ -2473,12 +2473,20 @@ struct Embedding_Element : JSON::Element {
     throw JSON::unknown_value_error{};
   }
 
+  Element& OnArray(std::string_view name) override {
+    if (name == "shared_initializers") {
+      return shared_initializers_;
+    }
+    throw JSON::unknown_value_error{};
+  }
+
  private:
   Config::Model::Embedding& v_;
   std::unique_ptr<SessionOptions_Element> session_options_;
   std::unique_ptr<RunOptions_Element> run_options_;
   EmbeddingInputs_Element inputs_{v_.inputs};
   EmbeddingOutputs_Element outputs_{v_.outputs};
+  SharedInitializers_Element shared_initializers_{v_.shared_initializers};
 };
 
 struct EngramInputs_Element : JSON::Element {
@@ -3588,14 +3596,12 @@ struct RuntimeProfiles_Element : JSON::Element {
   std::unique_ptr<RuntimeProfile_Element> element_;
 };
 
-namespace {
-
 // Validates that a config-specified filename/path stays inside the model directory.
 // Throws std::runtime_error if the path is absolute, contains a Windows drive/UNC root,
 // or contains a ".." path traversal component. Empty paths are allowed (no-op). The
 // optional context label is prepended to error messages so callers can identify which
 // config field caused the failure.
-void ValidateConfigPath(const std::string& path, std::string_view context = {}) {
+void ValidateConfigPath(const std::string& path, std::string_view context) {
   if (path.empty()) return;
 
   auto make_error = [&](const std::string& msg) -> std::string {
@@ -3625,8 +3631,6 @@ void ValidateConfigPath(const std::string& path, std::string_view context = {}) 
     }
   }
 }
-
-}  // namespace
 
 template <typename T>
 bool ExactConditionsIntersect(const std::optional<T>& first, const std::optional<T>& second) {
@@ -4212,6 +4216,10 @@ VisionProcessingConfig LoadVisionProcessingConfig(const fs::path& path) {
   return config;
 }
 
+namespace {
+void ValidateModelPaths(const Config& config);
+}  // namespace
+
 void OverlayConfig(Config& config, std::string_view json) {
   Config candidate{config};
   Root_Element root{candidate};
@@ -4221,6 +4229,7 @@ void OverlayConfig(Config& config, std::string_view json) {
   ValidateSpeculativeConfig(candidate);
   ValidateRuntimeProfiles(candidate);
   ModelStateManifest::ValidateConfig(candidate.model.decoder);
+  ValidateModelPaths(candidate);
   ValidateTimestampConfiguration(candidate.model);
   std::swap(config, candidate);
 }
@@ -4413,6 +4422,20 @@ void ValidateModelPaths(const Config& config) {
   }
   validate_gguf(m.dflash2.gguf_initializers, "model.dflash2.gguf_initializers");
   validate_gguf(m.mtp.gguf_initializers, "model.mtp.gguf_initializers");
+
+  auto validate_shared_initializers = [](const std::vector<Config::Model::SharedInitializer>& initializers,
+                                         std::string_view prefix) {
+    for (const auto& init : initializers) {
+      ValidateConfigPath(init.data_file, std::string{prefix} + ".data_file");
+    }
+  };
+  validate_shared_initializers(m.embedding.shared_initializers, "model.embedding.shared_initializers");
+  validate_shared_initializers(m.decoder.shared_initializers, "model.decoder.shared_initializers");
+  if (m.draft) {
+    validate_shared_initializers(m.draft->shared_initializers, "model.draft.shared_initializers");
+  }
+  validate_shared_initializers(m.dflash2.shared_initializers, "model.dflash2.shared_initializers");
+  validate_shared_initializers(m.mtp.shared_initializers, "model.mtp.shared_initializers");
 }
 
 }  // namespace
