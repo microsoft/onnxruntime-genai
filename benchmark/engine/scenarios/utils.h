@@ -32,8 +32,6 @@ struct ScenarioConfig {
   std::string scenario{"decode_baseline"};
   int concurrency{1};
   std::optional<int> prompt_length_k;
-  // Plain-text prompt encoded as-is; when set it replaces the RULER bucket selected by prompt_length_k.
-  std::string prompt_file;
   std::string model_path;
   std::string execution_provider{"cuda"};
   std::string execution_provider_library;
@@ -57,8 +55,10 @@ struct RequestMetrics {
   // False when the request generated fewer tokens than config.generation_tokens.
   bool completed{true};
   std::string role{"request"};
-  // Mean of this request's inter-token gaps; unset for scenarios that do not report it.
-  std::optional<double> inter_token_latency_mean_ms;
+  // Time per output token: the mean of this request's inter-token gaps, which equals
+  // (last token time - first token time) / (generated tokens - 1). Unset for scenarios that do not
+  // report it and for requests that generated fewer than two tokens.
+  std::optional<double> tpot_ms;
 };
 
 struct ScenarioExecutionOutput {

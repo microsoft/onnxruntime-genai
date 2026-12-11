@@ -64,8 +64,8 @@ nlohmann::json ScenarioBase::Run(const ScenarioConfig& config, const BenchmarkCo
                                     {"inter_token_latency_ms", request.inter_token_latency_ms},
                                     {"completed", request.completed},
                                     {"role", request.role}};
-      if (request.inter_token_latency_mean_ms) {
-        raw_request["inter_token_latency_mean_ms"] = *request.inter_token_latency_mean_ms;
+      if (request.tpot_ms) {
+        raw_request["tpot_ms"] = *request.tpot_ms;
       }
       raw_requests.push_back(std::move(raw_request));
       incomplete_count += request.completed ? 0 : 1;

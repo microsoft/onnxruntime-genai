@@ -138,7 +138,6 @@ Each config is a list of scenario entries:
 | `scenario` | `decode_baseline`, `long_prefill`, `mixed_workload`, `capacity_pressure`, or `continuation`. |
 | `concurrency` | Requests issued per run. One of 1, 2, 4, 8; `long_prefill` requires 1. |
 | `prompt_length_k` | RULER prompt length in thousands of tokens; active decode length for `mixed_workload`. Required by scenarios that use it and rejected by `capacity_pressure`, which has a fixed prompt profile. |
-| `prompt_file` | Optional. `decode_baseline` only. Path to a text file whose whole content is tokenized and used as the prompt instead of a RULER prompt. Mutually exclusive with `prompt_length_k`. |
 | `model_path` | Folder containing the ONNX model and `genai_config.json`. |
 | `execution_provider` | e.g. `cuda`. |
 | `execution_provider_library` | Path to the provider plugin. Required for `cuda`, registered once per process. |
@@ -189,6 +188,19 @@ out/
 
 Each result file contains the run status, config metadata, TTFT / inter-token latency percentiles,
 per-request records, and scenario-specific metrics.
+
+`decode_baseline` reports these latency metrics:
+
+- `ttft_ms`: per request, from the start of the run (all requests are submitted together) to the
+  first generated token, so it includes queueing behind other requests' prefill.
+- `inter_token_latency_ms`: every gap between consecutive tokens of a request, pooled over all
+  requests and measured runs, summarized as `p50`, `p95` and `mean`. Tokens that arrive in the same
+  engine step contribute zero-length gaps.
+- `tpot_ms` (per request in `raw_requests`): the mean of that request's gaps, which is
+  `(last token time - first token time) / (generated tokens - 1)`. The first token is excluded.
+- `tokens_per_s` (in `scenario_metrics`, one value per run): all generated tokens divided by the wall
+  time of the run, including prefill. It is not a decode-only rate; `1000 / tpot_ms` gives a
+  request's own decode rate.
 
 Device memory is sampled on a background thread while the scenario runs. NVML is loaded lazily, so
 `peak_device_memory_mb` and `steady_state_device_memory_mb` are 0 on machines without an NVIDIA
