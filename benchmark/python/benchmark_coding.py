@@ -136,12 +136,25 @@ def run_turn(
     }
 
 
+def reference_requests(reference):
+    if not isinstance(reference, dict) or not isinstance(reference.get("warm_process_requests"), list):
+        raise ValueError("Reference must contain a first request and a list of warm-process requests")
+    runs = [reference.get("first_request"), *reference["warm_process_requests"]]
+    for index, run in enumerate(runs, 1):
+        tokens = run.get("tokens") if isinstance(run, dict) else None
+        if not isinstance(tokens, list) or any(
+            type(token) is not int or not 0 <= token <= 2147483647 for token in tokens
+        ):
+            raise ValueError(f"Reference request {index} must contain a list of nonnegative int32 token IDs")
+    return runs
+
+
 def qualify(result, reference):
+    reference_runs = reference_requests(reference)
     for key in ("schema_version", "prompt_sha256", "prompt_tokens", "output_token_cap"):
         if result[key] != reference[key]:
             raise ValueError(f"Reference differs in {key}")
-    expected = reference["first_request"]["tokens"]
-    reference_runs = [reference["first_request"], *reference["warm_process_requests"]]
+    expected = reference_runs[0]["tokens"]
     actual_runs = [result["first_request"], *result["warm_process_requests"]]
     matches = all(run["tokens"] == expected for run in [*reference_runs, *actual_runs])
     return {"token_ids_equal": matches, "reference_run_count": len(reference_runs)}
@@ -149,7 +162,7 @@ def qualify(result, reference):
 
 def matched_decode_windows(result, reference):
     current = [result["first_request"], *result["warm_process_requests"]]
-    baseline = [reference["first_request"], *reference["warm_process_requests"]]
+    baseline = reference_requests(reference)
     for label, runs in (("Current", current), ("Reference", baseline)):
         for index, run in enumerate(runs):
             timestamps = run.get("host_token_seconds")

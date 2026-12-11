@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 from benchmark_coding import (
+    json_digest,
     main,
     matched_decode_windows,
     parse_args,
@@ -283,6 +284,17 @@ def test_qualification_checks_all_outputs():
         qualify(result, reference)
 
 
+@pytest.mark.parametrize("tokens", [[True, 2.0], [-1], [2147483648], {"0": 1}])
+def test_rejects_malformed_reference_tokens_in_every_run(tokens):
+    current = sample_result([1, 2])
+    reference = sample_result([1, 2])
+    reference["warm_process_requests"][0]["tokens"] = tokens
+    with pytest.raises(ValueError, match=r"Reference request 2.*nonnegative int32 token IDs"):
+        qualify(current, reference)
+    with pytest.raises(ValueError, match=r"Reference request 2.*nonnegative int32 token IDs"):
+        matched_decode_windows(current, reference)
+
+
 def test_matched_decode_windows_uses_the_shortest_run_across_both_sides():
     def result(*runs):
         records = [{"tokens": list(range(len(run))), "host_token_seconds": run} for run in runs]
@@ -315,8 +327,8 @@ def test_matched_decode_windows_uses_the_shortest_run_across_both_sides():
         matched_decode_windows(current, result([0.0, 5e-324]))
 
 
-@pytest.mark.parametrize("malformed_reference", [False, True])
-def test_complete_cli_uses_fresh_requests_and_read_only_model(tmp_path, monkeypatch, malformed_reference):
+@pytest.mark.parametrize("reference_error", [None, "invalid_json", "invalid_tokens"])
+def test_complete_cli_uses_fresh_requests_and_read_only_model(tmp_path, monkeypatch, reference_error):
     model_dir = tmp_path / "model"
     model_dir.mkdir()
     model_path = model_dir / "model.onnx"
@@ -374,15 +386,26 @@ def test_complete_cli_uses_fresh_requests_and_read_only_model(tmp_path, monkeypa
         "--warmup",
         "1",
     ]
-    if malformed_reference:
+    if reference_error:
         reference = tmp_path / "reference.json"
-        reference.write_text("{not JSON")
+        if reference_error == "invalid_tokens":
+            invalid = sample_result([42, 42.0])
+            invalid["prompt_sha256"] = json_digest([1, 2])
+            for run in [invalid["first_request"], *invalid["warm_process_requests"]]:
+                run["host_token_seconds"] = [1.0, 2.0]
+            reference.write_text(json.dumps(invalid))
+        else:
+            reference.write_text("{not JSON")
         with pytest.raises(SystemExit, match="Reference comparison failed"):
             main([*args, "--reference", str(reference)])
     else:
         main(args)
     result = json.loads(output.read_text())
-    assert ("reference_error" in result) == malformed_reference
+    assert ("reference_error" in result) == bool(reference_error)
+    if reference_error == "invalid_tokens":
+        assert "nonnegative int32 token IDs" in result["reference_error"]
+        assert "qualification" not in result
+        assert "matched_decode_windows" not in result
     assert overlays[0]["engine"]["dynamic_batching"]["prefix_caching"] is False
     assert result["within_process_token_ids_equal"]
     assert result["model_files"]["model.onnx"]["bytes"] == len(model_path.read_bytes())
