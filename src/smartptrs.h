@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstring>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <type_traits>  // for std::remove_const_t
@@ -252,7 +253,17 @@ struct StateUpdateReplayDesc {
 // Version 23: Config::Model::Embedding gained shared_initializers, changing the layouts of Config::Model and Config.
 // Version 24: DeviceInterface gained CUDA VMM/elastic MoE/integrated-GPU hooks, Search gained CommitTokens, and Config layout expanded for DFlash2/embedding.
 // Version 25: Config::Model::Qwen38Graph layout expanded for multi-GPU stage partitioning and active-row decode.
-inline constexpr uint32_t kDeviceInterfaceVersion = 25;
+// Version 26: Config::Model::Qwen38Graph::Prefill gained max_chunk and Config::RuntimeProfile's model overlay gained
+//             qwen38_graph_prefill, changing the layouts of Config::Model and Config.
+inline constexpr uint32_t kDeviceInterfaceVersion = 26;
+
+// Throws unless a dynamically loaded add-on reports exactly kDeviceInterfaceVersion.
+inline void CheckDeviceInterfaceVersion(uint32_t addon_version) {
+  if (addon_version != kDeviceInterfaceVersion)
+    throw std::runtime_error("CUDA add-on interface version mismatch: expected " +
+                             std::to_string(kDeviceInterfaceVersion) + ", got " + std::to_string(addon_version) +
+                             "; install a matching onnxruntime-genai-cuda package");
+}
 
 struct DeviceInterface {
   virtual ~DeviceInterface() {}
