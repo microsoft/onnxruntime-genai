@@ -15,6 +15,7 @@
 #include <string_view>
 #include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "../logging.h"
@@ -620,6 +621,49 @@ PlaneBuffer& PlaneBuffer::operator=(PlaneBuffer&& other) noexcept {
     other.device_ = -1;
   }
   return *this;
+}
+
+PlaneStream::PlaneStream(Qwen38Plane& plane, int device) : plane_{&plane}, device_{device} {
+  ScopedPlaneDevice dev_guard{plane, device, "cudaSetDevice(PlaneStream)"};
+  plane.Check(plane.stream_create(&stream_), "cudaStreamCreate");
+}
+
+PlaneStream::~PlaneStream() { reset(); }
+
+void PlaneStream::reset() noexcept {
+  if (!stream_ || !plane_) return;
+  int prev_dev = -1;
+  const bool switch_dev = (device_ >= 0 && plane_->get_device && plane_->set_device &&
+                           plane_->get_device(&prev_dev) == 0 && prev_dev != device_);
+  if (switch_dev) (void)plane_->set_device(device_);
+  (void)plane_->stream_destroy(stream_);
+  if (switch_dev) (void)plane_->set_device(prev_dev);
+  stream_ = nullptr;
+}
+
+PlaneStream::PlaneStream(PlaneStream&& other) noexcept
+    : plane_{other.plane_}, stream_{std::exchange(other.stream_, nullptr)}, device_{other.device_} {}
+
+PlaneStream& PlaneStream::operator=(PlaneStream&& other) noexcept {
+  if (this != &other) {
+    reset();
+    plane_ = other.plane_;
+    stream_ = std::exchange(other.stream_, nullptr);
+    device_ = other.device_;
+  }
+  return *this;
+}
+
+void Qwen38PinnedUploadFence::RecordUpload(Qwen38Plane& plane, void* event, void* upload_stream) {
+  plane.Check(plane.event_record(event, upload_stream), "record the pinned staging upload");
+  event_ = event;
+}
+
+void Qwen38PinnedUploadFence::WaitBeforeRefill(Qwen38Plane& plane, void* host_stream) {
+  if (!event_) return;
+  plane.Check(plane.stream_wait_event(host_stream, event_), "wait for the pinned staging upload");
+  plane.Check(plane.stream_sync(host_stream), "synchronize before refilling the pinned staging buffer");
+  event_ = nullptr;
 }
 
 PlaneVmmTensor::PlaneVmmTensor(Qwen38Plane& plane, int device, size_t outer_slices, size_t seq_capacity,

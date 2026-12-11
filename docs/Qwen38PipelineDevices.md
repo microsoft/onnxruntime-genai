@@ -94,8 +94,7 @@ Configure pipeline execution under `model.qwen38_graph`:
   "model": {
     "qwen38_graph": {
       "pipeline_devices": "1,0",
-      "split_layer": 0,
-      "split_model_dir": ""
+      "split_layer": 0
     }
   }
 }
@@ -105,7 +104,9 @@ Configure pipeline execution under `model.qwen38_graph`:
 | --- | --- | --- | --- |
 | `pipeline_devices` | `string` | `""` | `""`, `"off"`, `"none"`, or `"single"` disables pipeline splitting. `"auto"` selects `[secondary_gpu, primary_gpu]` automatically when `>= 2` eligible GPUs exist. `"d0,d1"` (for example `"1,0"`) explicitly assigns Stage 0 to CUDA device `d0` and Stage 1 to CUDA device `d1`. |
 | `split_layer` | `int` | `0` | `0` enables dynamic VRAM- and popularity-guided layer partitioning. `1 .. num_layers - 1` forces an explicit cut before `layers.<split_layer>`. |
-| `split_model_dir` | `string` | `""` | When empty, partitioned Stage 0 and Stage 1 `ModelProto` buffers are loaded directly from memory (`OrtSession::Create` from memory). When non-empty (absolute or relative to the model directory), writes `model_stage0.onnx`, `model_stage1.onnx`, and `split_manifest.json` to that directory for inspection/debugging. |
+
+The partitioned Stage 0 and Stage 1 `ModelProto` buffers are always loaded directly from memory (`OrtSession::Create`
+from memory); loading a package writes no files.
 
 ### Environment overrides
 
@@ -113,7 +114,14 @@ Environment variables take precedence over `genai_config.json` when non-empty:
 
 - `ORT_QWEN38_PIPELINE_DEVICES`: overrides `model.qwen38_graph.pipeline_devices` (`"auto"`, `"1,0"`, `"off"`).
 - `ORT_QWEN38_SPLIT_LAYER`: overrides `model.qwen38_graph.split_layer` (`"auto"`, `"0"`, or `1 .. L - 1`).
-- `ORT_QWEN38_SPLIT_MODEL_DIR`: overrides `model.qwen38_graph.split_model_dir`.
+- `ORT_QWEN38_SPLIT_MODEL_DIR` (diagnostic, no `genai_config.json` equivalent): an absolute directory into which the model
+  also writes `model_stage0.onnx`, `model_stage1.onnx`, and `split_manifest.json` for inspection. A relative path fails the
+  load. Existing files are never overwritten: the dump is then skipped with a warning and the model still loads.
+
+The preflight resolves the pipeline specification once (an `"auto"` that finds fewer than two eligible GPUs resolves to
+no pipeline) and stores the resulting device pair in `model.qwen38_graph.pipeline_devices`; the KV cache policy, the
+session creation and the runtime profiles all follow that stored layout, so a single visible GPU keeps the single-GPU
+elastic KV cache.
 
 When `pipeline_devices` is active, `PreflightQwen38GraphModelConfig` rewrites the primary decoder and `dflash2`
 CUDA provider `device_id` to `stage1_device_id_`, and `ApplyRuntimeProfileForSelectedDevice` permits that

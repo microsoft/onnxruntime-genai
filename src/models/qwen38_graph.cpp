@@ -2595,7 +2595,7 @@ void Qwen38GraphEngine::BuildStage0Target() {
   if (!model_.session_target_stage0_) return;
   auto s0 = std::make_unique<Stage0TargetState>();
   s0->device_id = model_.stage0_device_id_;
-  s0->stream = model_.stage0_stream_;
+  s0->stream = model_.stage0_stream_.get();
   s0->memory_info = model_.stage0_memory_info_.get();
 
   if (!plane_.SupportsMultiGpu()) {
@@ -5665,28 +5665,13 @@ std::unique_ptr<Config> PreflightQwen38GraphModelConfig(std::unique_ptr<Config> 
         if (config->model.dflash2.session_options) set_cuda_dev(*config->model.dflash2.session_options);
       };
       // Store the resolved layout (env overrides included) or nothing for an inactive spec ("off", an "auto" that
-      // found fewer than two eligible GPUs), so later consumers such as the runtime profiles see what will run.
-      if (!pipe_spec.empty()) {
-        config->model.qwen38_graph.pipeline_devices.clear();
-        if (const auto pair = ResolveQwen38PipelineDevices(pipe_spec, visible_gpus)) {
-          config->model.qwen38_graph.pipeline_devices =
-              std::to_string(pair->first) + "," + std::to_string(pair->second);
-          bind_primary_cuda_dev(std::to_string(pair->second));
-        }
-      }
-      if (!par_spec.empty()) {
-        config->model.qwen38_graph.parallel_devices.clear();
-        const auto par_devs = ResolveQwen38ParallelDevices(par_spec, visible_gpus);
-        if (par_devs.size() >= 2) {
-          std::string joined;
-          for (size_t i = 0; i < par_devs.size(); ++i) {
-            if (i > 0) joined += ",";
-            joined += std::to_string(par_devs[i]);
-          }
-          config->model.qwen38_graph.parallel_devices = std::move(joined);
-          bind_primary_cuda_dev(std::to_string(par_devs.front()));
-        }
-      }
+      // found fewer than two eligible GPUs), so later consumers such as the cache policy, the session creation and the
+      // runtime profiles see what will run.
+      const Qwen38MultiGpuLayout layout =
+          StoreResolvedQwen38MultiGpuLayout(pipe_spec, par_spec, visible_gpus, config->model.qwen38_graph.pipeline_devices,
+                                            config->model.qwen38_graph.parallel_devices);
+      if (layout.pipeline) bind_primary_cuda_dev(std::to_string(layout.pipeline->second));
+      if (!layout.parallel.empty()) bind_primary_cuda_dev(std::to_string(layout.parallel.front()));
     }
   }
   return config;
@@ -6054,11 +6039,11 @@ Qwen38GraphModel::Qwen38GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_e
     }
   }
   // A Stage 0 pipeline keeps its KV on two GPUs, which the elastic KV store (one device) does not cover; it uses the
-  // VMM demand-paged KV tensors instead.
-  std::string early_pipe_spec = GetEnv("ORT_QWEN38_PIPELINE_DEVICES");
-  if (early_pipe_spec.empty()) early_pipe_spec = config_->model.qwen38_graph.pipeline_devices;
-  const bool pipeline_requested = early_pipe_spec == "auto" || early_pipe_spec == "AUTO" ||
-                                  ResolveQwen38PipelineDevices(early_pipe_spec, {}).has_value();
+  // VMM demand-paged KV tensors instead. The layout is the one the preflight resolved (environment overrides included),
+  // the same the sessions are created for: an "auto" that found a single GPU keeps the elastic KV store.
+  const Qwen38MultiGpuLayout multi_gpu_layout = ReadResolvedQwen38MultiGpuLayout(
+      config_->model.qwen38_graph.pipeline_devices, config_->model.qwen38_graph.parallel_devices);
+  const bool pipeline_requested = multi_gpu_layout.pipeline.has_value();
   const bool elastic_kv = !pipeline_requested &&
                           ShouldUseQwen38ElasticKv(moe_offload.enabled, separate_prefill_sessions, budget_kv_capacity,
                                                    Qwen38SupportsElasticKv(p_device_->GetDeviceId(nullptr)));
@@ -6185,14 +6170,10 @@ Qwen38GraphModel::Qwen38GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_e
                                      std::to_string(single_gpu_elastic_reclaim_bytes_).c_str());
   }
 
-  std::string pipe_spec = GetEnv("ORT_QWEN38_PIPELINE_DEVICES");
-  if (pipe_spec.empty()) pipe_spec = config_->model.qwen38_graph.pipeline_devices;
-  std::string par_spec = GetEnv("ORT_QWEN38_PARALLEL_DEVICES");
-  if (par_spec.empty()) par_spec = config_->model.qwen38_graph.parallel_devices;
   std::vector<Qwen38GpuDeviceSpec> visible_gpus;
-  if (!pipe_spec.empty() || !par_spec.empty()) visible_gpus = EnumerateQwen38Gpus(*plane_);
-  const auto dual_pair = ResolveQwen38PipelineDevices(pipe_spec, visible_gpus);
-  const auto par_devs = ResolveQwen38ParallelDevices(par_spec, visible_gpus);
+  if (multi_gpu_layout.pipeline || !multi_gpu_layout.parallel.empty()) visible_gpus = EnumerateQwen38Gpus(*plane_);
+  const auto& dual_pair = multi_gpu_layout.pipeline;
+  const auto& par_devs = multi_gpu_layout.parallel;
   if (dual_pair.has_value() && !par_devs.empty()) {
     throw std::invalid_argument(
         "qwen38_graph: cannot enable both pipeline_devices and parallel_devices simultaneously");
@@ -6373,14 +6354,18 @@ Qwen38GraphModel::Qwen38GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_e
             : SplitQwen38OnnxModelFile(root / target_filename, split_plan_.split_layer,
                                        config_->model.decoder.hidden_size, 4);
 
-    std::string dump_dir_str = GetEnv("ORT_QWEN38_SPLIT_MODEL_DIR");
-    if (dump_dir_str.empty()) dump_dir_str = config_->model.qwen38_graph.split_model_dir;
-    if (!dump_dir_str.empty()) {
-      std::filesystem::path dump_dir{dump_dir_str};
-      if (dump_dir.is_relative()) dump_dir = root / dump_dir;
-      WriteQwen38SplitModelsToDirectory(split_models, split_plan_, dump_dir, target_filename);
-      stage0_model_file_ = dump_dir / "model_stage0.onnx";
-      stage1_model_file_ = dump_dir / "model_stage1.onnx";
+    // Dumping the partitioned models is a host-side diagnostic (ORT_QWEN38_SPLIT_MODEL_DIR, an absolute path); a package
+    // never selects a write destination. It never overwrites existing files, and a failed dump does not fail the load:
+    // the sessions are always created from the in-memory partitions.
+    if (const auto dump_dir = ResolveQwen38SplitModelDumpDir(GetEnv("ORT_QWEN38_SPLIT_MODEL_DIR")); !dump_dir.empty()) {
+      try {
+        WriteQwen38SplitModelsToDirectory(split_models, split_plan_, dump_dir, target_filename);
+        if (g_log.enabled) Log("qwen38_graph") << "wrote the split Stage 0 / Stage 1 models to " << dump_dir << std::endl;
+      } catch (const std::exception& e) {
+        if (g_log.enabled && g_log.warning) {
+          Log("warning", std::string{"qwen38_graph: split model dump skipped: "} + e.what());
+        }
+      }
     }
 
     const auto s0_init_set = std::move(split_models.stage0_initializers);
@@ -6389,10 +6374,7 @@ Qwen38GraphModel::Qwen38GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_e
     stage1_model_bytes_ = std::move(split_models.stage1_model_bytes);
 
     // Create dedicated Stage 0 CUDA stream & OrtMemoryInfo on stage0_device_id_.
-    {
-      ScopedPlaneDevice dev_guard{*plane_, stage0_device_id_, "cudaSetDevice(stage0 stream)"};
-      plane_->Check(plane_->stream_create(&stage0_stream_), "cudaStreamCreate(stage0)");
-    }
+    stage0_stream_ = PlaneStream{*plane_, stage0_device_id_};
     stage0_memory_info_ =
         OrtMemoryInfo::Create("Cuda", OrtAllocatorType::OrtDeviceAllocator, stage0_device_id_, OrtMemTypeDefault);
 
@@ -6404,7 +6386,7 @@ Qwen38GraphModel::Qwen38GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_e
                                    /*append_providers=*/false);
     {
       std::ostringstream sv;
-      sv << reinterpret_cast<uintptr_t>(stage0_stream_);
+      sv << reinterpret_cast<uintptr_t>(stage0_stream_.get());
       stage0_session_options_->AddConfigEntry("ep.cudaexecutionprovider.user_compute_stream", sv.str().c_str());
     }
     Config::ProviderOptions s0_po;
@@ -6433,7 +6415,7 @@ Qwen38GraphModel::Qwen38GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_e
         vals.push_back(v.c_str());
       }
       ort_po->Update(keys.data(), vals.data(), keys.size());
-      ort_po->UpdateValue("user_compute_stream", stage0_stream_);
+      ort_po->UpdateValue("user_compute_stream", stage0_stream_.get());
       stage0_session_options_->AppendExecutionProvider_CUDA_V2(*ort_po);
     }
 
@@ -6638,15 +6620,7 @@ Qwen38GraphModel::Qwen38GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_e
 
 Qwen38GraphModel::~Qwen38GraphModel() {
   DestroyDecodeState();
-  if (stage0_stream_ && plane_) {
-    int prev_d = -1;
-    const bool sw = (stage0_device_id_ >= 0 && plane_->get_device && plane_->set_device &&
-                     plane_->get_device(&prev_d) == 0 && prev_d != stage0_device_id_);
-    if (sw) (void)plane_->set_device(stage0_device_id_);
-    plane_->stream_destroy(stage0_stream_);
-    if (sw) (void)plane_->set_device(prev_d);
-    stage0_stream_ = nullptr;
-  }
+  stage0_stream_.reset();
 }
 
 void Qwen38GraphModel::DestroyDecodeState() {

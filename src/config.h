@@ -815,8 +815,7 @@ struct Config {
       // `d0` hosts the dense backbone + KV/GDN + lm_head + dflash2 + Tier-0 MoE; `d1..dN` co-execute disjoint
       // Tier-1..N MoE experts and parallel prefill wave streaming simultaneously across all layers.
       std::string parallel_devices;
-      int split_layer{0};           // 0 selects dynamic VRAM-proportional / profile-guided split; 1..L-1 forces a cut
-      std::string split_model_dir;  // optional directory to write partitioned stage0/stage1 .onnx files before load
+      int split_layer{0};  // 0 selects dynamic VRAM-proportional / profile-guided split; 1..L-1 forces a cut
 
       int kv_capacity{33028};
 

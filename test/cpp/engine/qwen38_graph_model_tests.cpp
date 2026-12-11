@@ -4031,6 +4031,15 @@ TEST(Qwen38DualGpuSplitTest, SplitsSyntheticMultiLayerQwen38OnnxModelAndWritesMa
   EXPECT_TRUE(std::filesystem::is_regular_file(dir / "model_stage0.onnx"));
   EXPECT_TRUE(std::filesystem::is_regular_file(dir / "model_stage1.onnx"));
   EXPECT_TRUE(std::filesystem::is_regular_file(dir / "split_manifest.json"));
+  // A diagnostic dump never overwrites: a second dump into the same directory fails before touching the files.
+  const auto stage0_size = std::filesystem::file_size(dir / "model_stage0.onnx");
+  WriteFile(dir / "split_manifest.json", "keep");
+  EXPECT_THROW(WriteQwen38SplitModelsToDirectory(split, dummy_plan, dir, "model.onnx"), std::runtime_error);
+  EXPECT_EQ(std::filesystem::file_size(dir / "model_stage0.onnx"), stage0_size);
+  {
+    std::ifstream manifest{dir / "split_manifest.json"};
+    EXPECT_EQ(std::string(std::istreambuf_iterator<char>(manifest), {}), "keep");
+  }
 
   const auto s0_outs = ReadQwen38OnnxOutputNames(dir / "model_stage0.onnx");
   const auto s1_outs = ReadQwen38OnnxOutputNames(dir / "model_stage1.onnx");
@@ -4113,6 +4122,202 @@ TEST(Qwen38ParallelDevicesTest, ResolvesAutoAndExplicitParallelGpuListsUpToEight
   Config cfg;
   OverlayConfig(cfg, R"({"model":{"qwen38_graph":{"parallel_devices":"0,1,2,3"}}})");
   EXPECT_EQ(cfg.model.qwen38_graph.parallel_devices, "0,1,2,3");
+}
+
+TEST(Qwen38MultiGpuLayoutTest, AnAutoPipelineOnOneGpuKeepsTheSingleGpuElasticKvCache) {
+  const std::vector<Qwen38GpuDeviceSpec> one_gpu{{0, 14ULL << 30, 16ULL << 30, 36, 2572000, 12, 0, "RTX 5060 Ti"}};
+  // The preflight sees ORT_QWEN38_PIPELINE_DEVICES=auto and finds a single GPU: no pipeline, and the stored layout says so.
+  const ScopedEnvironmentVariable env_pipeline{"ORT_QWEN38_PIPELINE_DEVICES", std::string{"auto"}};
+  std::string pipeline_devices = "auto";
+  std::string parallel_devices;
+  const auto stored =
+      StoreResolvedQwen38MultiGpuLayout("auto", "", one_gpu, pipeline_devices, parallel_devices);
+  EXPECT_FALSE(stored.pipeline.has_value());
+  EXPECT_TRUE(stored.parallel.empty());
+  EXPECT_TRUE(pipeline_devices.empty());
+  EXPECT_TRUE(parallel_devices.empty());
+  // The model reads that stored layout, not the environment or an "auto" spec, so the cache policy is the single-GPU one.
+  const auto read = ReadResolvedQwen38MultiGpuLayout(pipeline_devices, parallel_devices);
+  EXPECT_FALSE(read.pipeline.has_value());
+  EXPECT_FALSE(ReadResolvedQwen38MultiGpuLayout("auto", "auto").pipeline.has_value());
+  EXPECT_TRUE(!read.pipeline && ShouldUseQwen38ElasticKv(/*moe_offload_enabled=*/true, /*separate_prefill_sessions=*/false,
+                                                         131080, /*supports_elastic_kv=*/true));
+
+  // Two eligible GPUs: the explicit pair is stored and read back unchanged.
+  const std::vector<Qwen38GpuDeviceSpec> two_gpus{one_gpu[0], {1, 10ULL << 30, 12ULL << 30, 28, 1777000, 8, 6, "RTX 3060"}};
+  const auto pair = StoreResolvedQwen38MultiGpuLayout("auto", "", two_gpus, pipeline_devices, parallel_devices);
+  ASSERT_TRUE(pair.pipeline.has_value());
+  EXPECT_EQ(pipeline_devices, "1,0");
+  EXPECT_EQ(ReadResolvedQwen38MultiGpuLayout(pipeline_devices, parallel_devices).pipeline, pair.pipeline);
+  const auto parallel = StoreResolvedQwen38MultiGpuLayout("off", "auto", two_gpus, pipeline_devices, parallel_devices);
+  EXPECT_TRUE(pipeline_devices.empty());
+  EXPECT_EQ(parallel_devices, "0,1");
+  EXPECT_EQ(ReadResolvedQwen38MultiGpuLayout(pipeline_devices, parallel_devices).parallel, parallel.parallel);
+  EXPECT_THROW(StoreResolvedQwen38MultiGpuLayout("1,0", "0,1", two_gpus, pipeline_devices, parallel_devices),
+               std::invalid_argument);
+}
+
+TEST(Qwen38SplitModelDumpTest, DumpingIsAnExplicitAbsoluteHostSideDiagnostic) {
+  // No genai_config.json key selects a write destination.
+  Config cfg;
+  EXPECT_ANY_THROW(OverlayConfig(cfg, R"({"model":{"qwen38_graph":{"split_model_dir":"dump"}}})"));
+  EXPECT_TRUE(ResolveQwen38SplitModelDumpDir("").empty());
+  EXPECT_TRUE(ResolveQwen38SplitModelDumpDir("  ").empty());
+  EXPECT_THROW(ResolveQwen38SplitModelDumpDir("dump"), std::invalid_argument);
+  const auto absolute = std::filesystem::temp_directory_path() / "genai_qwen38_split_dump";
+  EXPECT_EQ(ResolveQwen38SplitModelDumpDir(absolute.string()), absolute);
+}
+
+namespace {
+
+struct StreamDeviceRecorder {
+  static inline int current_device = 0;
+  static inline std::vector<std::string> calls;
+  static int GetDevice(int* device) {
+    *device = current_device;
+    return 0;
+  }
+  static int SetDevice(int device) {
+    current_device = device;
+    return 0;
+  }
+  static int StreamCreate(void** stream) {
+    calls.push_back("create@" + std::to_string(current_device));
+    *stream = reinterpret_cast<void*>(uintptr_t{0x50});
+    return 0;
+  }
+  static int StreamDestroy(void*) {
+    calls.push_back("destroy@" + std::to_string(current_device));
+    return 0;
+  }
+  static const char* ErrorString(int) { return "mock error"; }
+};
+
+}  // namespace
+
+TEST(Qwen38PlaneStreamTest, AStage0StreamIsDestroyedOnItsDeviceWhenStage1CreationFails) {
+  Qwen38Plane plane;
+  plane.error_string = &StreamDeviceRecorder::ErrorString;
+  plane.get_device = &StreamDeviceRecorder::GetDevice;
+  plane.set_device = &StreamDeviceRecorder::SetDevice;
+  plane.stream_create = &StreamDeviceRecorder::StreamCreate;
+  plane.stream_destroy = &StreamDeviceRecorder::StreamDestroy;
+  StreamDeviceRecorder::current_device = 0;
+  StreamDeviceRecorder::calls.clear();
+
+  // Mirrors Qwen38GraphModel: the Stage 0 stream is created in the constructor body, then the Stage 1 session fails.
+  struct PipelineModel {
+    PlaneStream stage0_stream;
+    explicit PipelineModel(Qwen38Plane& p) {
+      stage0_stream = PlaneStream{p, 1};
+      throw std::runtime_error("injected Stage 1 session creation failure");
+    }
+  };
+  EXPECT_THROW(PipelineModel{plane}, std::runtime_error);
+  EXPECT_EQ(StreamDeviceRecorder::calls, (std::vector<std::string>{"create@1", "destroy@1"}));
+  EXPECT_EQ(StreamDeviceRecorder::current_device, 0);
+
+  // Moving keeps a single owner; reset() releases it once.
+  StreamDeviceRecorder::calls.clear();
+  {
+    PlaneStream a{plane, 1};
+    PlaneStream b{std::move(a)};
+    EXPECT_EQ(a.get(), nullptr);
+    EXPECT_NE(b.get(), nullptr);
+    b.reset();
+    EXPECT_EQ(b.get(), nullptr);
+  }
+  EXPECT_EQ(StreamDeviceRecorder::calls, (std::vector<std::string>{"create@1", "destroy@1"}));
+  EXPECT_EQ(StreamDeviceRecorder::current_device, 0);
+}
+
+namespace {
+
+// A Stage 0 stream whose host-to-device copies run only when another stream waits for one of its events (or at the end), so
+// its uploads are delayed past the next refill of their pinned source unless something waits for them.
+struct DelayedUploadPlane {
+  static inline void* const kHostStream = reinterpret_cast<void*>(uintptr_t{0x10});
+  static inline void* const kStage0Stream = reinterpret_cast<void*>(uintptr_t{0x20});
+  struct Op {
+    void* dst{};
+    const void* src{};
+    size_t bytes{};
+    void* event{};
+  };
+  static inline std::vector<Op> stage0_queue;
+  static inline int waits = 0;
+
+  // Runs the queued Stage 0 work up to the record of `event` (everything when null).
+  static void RunStage0Until(void* event) {
+    while (!stage0_queue.empty()) {
+      const Op op = stage0_queue.front();
+      stage0_queue.erase(stage0_queue.begin());
+      if (op.event) {
+        if (op.event == event) return;
+        continue;
+      }
+      std::memcpy(op.dst, op.src, op.bytes);
+    }
+  }
+  static int MemcpyH2D(void* dst, const void* src, size_t bytes, void* stream) {
+    if (stream == kStage0Stream) {
+      stage0_queue.push_back({dst, src, bytes, nullptr});
+    } else {
+      std::memcpy(dst, src, bytes);
+    }
+    return 0;
+  }
+  static int EventRecord(void* event, void* stream) {
+    if (stream == kStage0Stream) stage0_queue.push_back({nullptr, nullptr, 0, event});
+    return 0;
+  }
+  static int StreamWaitEvent(void*, void* event) {
+    ++waits;
+    RunStage0Until(event);
+    return 0;
+  }
+  static int StreamSync(void*) { return 0; }
+  static const char* ErrorString(int) { return "mock error"; }
+};
+
+}  // namespace
+
+TEST(Qwen38PinnedUploadFenceTest, EveryChunkOfADelayedStage0UploadReadsItsOwnEmbeddings) {
+  Qwen38Plane plane;
+  plane.error_string = &DelayedUploadPlane::ErrorString;
+  plane.memcpy_h2d = &DelayedUploadPlane::MemcpyH2D;
+  plane.event_record = &DelayedUploadPlane::EventRecord;
+  plane.stream_wait_event = &DelayedUploadPlane::StreamWaitEvent;
+  plane.stream_sync = &DelayedUploadPlane::StreamSync;
+  void* const upload_event = reinterpret_cast<void*>(uintptr_t{0x30});
+
+  constexpr size_t kChunks = 4;
+  constexpr size_t kRowBytes = 32;
+  // The pipelined prefill refills one pinned buffer per chunk, uploads it on the Stage 0 stream and moves on.
+  const auto prefill = [&](bool fenced) {
+    DelayedUploadPlane::stage0_queue.clear();
+    DelayedUploadPlane::waits = 0;
+    std::vector<uint8_t> embeds_host(kRowBytes);
+    std::vector<std::vector<uint8_t>> stage0_embeds(kChunks, std::vector<uint8_t>(kRowBytes));
+    Qwen38PinnedUploadFence fence;
+    for (size_t c = 0; c < kChunks; ++c) {
+      if (fenced) fence.WaitBeforeRefill(plane, DelayedUploadPlane::kHostStream);
+      std::fill(embeds_host.begin(), embeds_host.end(), static_cast<uint8_t>('A' + c));
+      plane.Check(plane.memcpy_h2d(stage0_embeds[c].data(), embeds_host.data(), kRowBytes,
+                                   DelayedUploadPlane::kStage0Stream),
+                  "upload");
+      if (fenced) fence.RecordUpload(plane, upload_event, DelayedUploadPlane::kStage0Stream);
+    }
+    DelayedUploadPlane::RunStage0Until(nullptr);
+    std::vector<uint8_t> first_bytes;
+    for (const auto& row : stage0_embeds) first_bytes.push_back(row.front());
+    return first_bytes;
+  };
+
+  EXPECT_EQ(prefill(/*fenced=*/true), (std::vector<uint8_t>{'A', 'B', 'C', 'D'}));
+  EXPECT_EQ(DelayedUploadPlane::waits, static_cast<int>(kChunks) - 1);
+  // Without the fence every delayed upload reads the last refill: the hazard the fence removes.
+  EXPECT_EQ(prefill(/*fenced=*/false), (std::vector<uint8_t>{'D', 'D', 'D', 'D'}));
 }
 
 TEST(Qwen38QsaConstantsTest, RequiresBothCosAndSinForTargetAndHead) {
