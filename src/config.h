@@ -790,6 +790,7 @@ struct Config {
         std::string present_key_names{Defaults::PresentKeyName};
         std::string present_value_names{Defaults::PresentValueName};
         std::string present_indexer_names;
+        std::string greedy_token_ids;
       } outputs;
 
       bool IsEnabled() const noexcept { return enabled && !filename.empty(); }

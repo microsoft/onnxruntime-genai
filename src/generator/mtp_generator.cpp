@@ -5,6 +5,7 @@
 #include "search.h"
 #include "constrained_logits_processor.h"
 #include "models/model.h"
+#include "models/decoder_only.h"
 #include "mtp_generator.h"
 #include "decoding/speculative_sampling.h"
 
@@ -58,6 +59,16 @@ int32_t ArgmaxRow(const float* row, int vocab_size) {
 }
 
 }  // namespace
+
+std::shared_ptr<Model> CreateMtpModel(const Model& model) {
+  auto config = CreateMtpDecoderConfig(*model.config_);
+  // The head reads token IDs and the main model's hidden states; the main model's embedding and
+  // encoder sessions are not part of it.
+  config->model.embedding = {};
+  config->model.vision = {};
+  config->model.speech = {};
+  return std::make_shared<DecoderOnly_Model>(std::move(config), GetOrtEnv());
+}
 
 MtpGenerator::MtpGenerator(const Model& main_model, const Model& mtp_model, const GeneratorParams& params)
     : main_model_{main_model}, mtp_model_{mtp_model} {

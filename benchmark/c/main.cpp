@@ -216,21 +216,14 @@ void RunBenchmark(const benchmark::Options& opts) {
   std::cout << "Execution provider: " << opts.execution_provider << std::endl;
   const auto model_creation_start = Clock::now();
   const bool use_mtp = opts.generator == "mtp";
-  const auto model_dir = [&](const char* subdir) {
-    return (std::filesystem::path{opts.model_path} / subdir).string();
-  };
-  const auto create_config = [&](const std::string& path) {
-    auto config = OgaConfig::Create(path.c_str());
-    if (opts.execution_provider != "follow_config") {
-      // Clear only the active provider list, retaining options such as graph capture.
-      config->ClearProviders();
-      if (opts.execution_provider != "cpu") {
-        config->AppendProvider(opts.execution_provider.c_str());
-      }
+  auto config = OgaConfig::Create(opts.model_path.c_str());
+  if (opts.execution_provider != "follow_config") {
+    // Clear only the active provider list, retaining options such as graph capture.
+    config->ClearProviders();
+    if (opts.execution_provider != "cpu") {
+      config->AppendProvider(opts.execution_provider.c_str());
     }
-    return config;
-  };
-  auto config = create_config(use_mtp ? model_dir("target") : opts.model_path);
+  }
 
   if (opts.batch_size > 1 && opts.execution_provider == "NvTensorRtRtx") {
     // Use OgaConfig::Overlay instead of RuntimeSettings for cleaner implementation
@@ -247,7 +240,7 @@ void RunBenchmark(const benchmark::Options& opts) {
   auto model = OgaModel::Create(*config);
   std::unique_ptr<OgaModel> mtp_model;
   if (use_mtp) {
-    mtp_model = OgaModel::Create(*create_config(model_dir("head")));
+    mtp_model = model->CreateMtpModel();
   }
   const auto model_creation_latency = Clock::now() - model_creation_start;
 

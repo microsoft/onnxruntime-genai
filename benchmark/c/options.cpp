@@ -60,7 +60,7 @@ namespace {
     << "      Max sequence length (prompt + output). Overrides genai_config.json.\n"
     << "      Default: prompt_length + generation_length. Pass -1 to use config file value.\n"
     << "    --generator <default|mtp>\n"
-    << "      Generator to benchmark. mtp loads <model path>/target and <model path>/head. Default: "
+    << "      Generator to benchmark. mtp uses the head configured by model.mtp. Default: "
     << defaults.generator << "\n"
     << "    --max_draft_tokens <number>\n"
     << "      Maximum MTP draft tokens per round. Default: genai_config.json value.\n"

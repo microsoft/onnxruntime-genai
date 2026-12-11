@@ -26,7 +26,7 @@ struct Options {
   bool reuse_generator{};
   bool use_random_tokens{};
 
-  // "mtp" loads <model path>/target and <model path>/head and runs OgaMtpGenerator.
+  // "mtp" runs OgaMtpGenerator with the head configured by the model's model.mtp section.
   std::string generator{"default"};
   std::optional<int> max_draft_tokens;
   std::optional<double> draft_confidence_threshold;

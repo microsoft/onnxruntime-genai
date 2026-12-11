@@ -397,6 +397,28 @@ TEST(MtpDecoderConfigTest, ClearsInheritedScaleTemplatesForTheUnquantizedHead) {
   EXPECT_EQ(config.model.decoder.outputs.present_value_scale_names, "present.%d.value_scale");
 }
 
+TEST(MtpDecoderConfigTest, ProjectsOnlyTheHeadGreedyTokenOutput) {
+  Config config;
+  auto& decoder = config.model.decoder;
+  decoder.filename = "text.onnx";
+  decoder.num_hidden_layers = 40;
+  decoder.num_key_value_heads = 2;
+  decoder.head_size = 256;
+  decoder.hidden_size = 2048;
+  decoder.outputs.greedy_token_ids = "target_tokens";
+
+  auto& mtp = config.model.mtp;
+  mtp.filename = "mtp.onnx";
+  mtp.num_hidden_layers = 1;
+  mtp.num_key_value_heads = 2;
+  mtp.head_size = 256;
+
+  EXPECT_TRUE(CreateMtpDecoderConfig(config)->model.decoder.outputs.greedy_token_ids.empty());
+  mtp.outputs.greedy_token_ids = "head_tokens";
+  EXPECT_EQ(CreateMtpDecoderConfig(config)->model.decoder.outputs.greedy_token_ids, "head_tokens");
+  EXPECT_EQ(config.model.decoder.outputs.greedy_token_ids, "target_tokens");
+}
+
 TEST(MtpDecoderConfigTest, RejectsInvalidConfiguration) {
   Config config;
   auto& mtp = config.model.mtp;

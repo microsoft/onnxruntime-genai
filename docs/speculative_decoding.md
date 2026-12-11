@@ -284,8 +284,9 @@ snapshot and replays the committed prefix. Under sampling this is a non-issue by
 
 ### Device offloads
 
-Eager greedy MTP can use `model.decoder.outputs.greedy_token_ids` in either
-the target or standalone head configuration to select a graph output by name.
+Eager greedy MTP can use `model.decoder.outputs.greedy_token_ids` in the
+target or standalone head configuration, or `model.mtp.outputs.greedy_token_ids`
+for a head configured inside the target, to select a graph output by name.
 This output is INT64 `[batch, sequence, 1]`
 and contains the first maximum index of each logits row. The MTP state
 requests these IDs instead of the full logits output. Ordinary generation,
@@ -444,6 +445,7 @@ copy, falling back to a host-staged copy only when ORT placed the source on the 
 ### C
 
 ```c
+OgaResult* OgaCreateMtpModel(const OgaModel* model, OgaModel** out);
 OgaResult* OgaCreateMtpGenerator(const OgaModel* main_model, const OgaModel* mtp_model,
                                  const OgaGeneratorParams* params, OgaMtpGenerator** out);
 OgaResult* OgaMtpGenerator_AppendTokens(OgaMtpGenerator*, const int32_t* input_ids, size_t count);
@@ -457,6 +459,12 @@ size_t     OgaMtpGenerator_GetTrialCount(const OgaMtpGenerator*);
 OgaResult* OgaMtpGenerator_GetSpeculativeStats(const OgaMtpGenerator*, OgaSpeculativeStats** out);
 void       OgaDestroyMtpGenerator(OgaMtpGenerator*);
 ```
+
+`OgaCreateMtpModel` builds the head from the main model's `model.mtp` section, so one model
+folder and `genai_config.json` describe both graphs. The head inherits the decoder's session and
+provider options unless `model.mtp.session_options` overrides them. Pass the returned model to
+`OgaCreateMtpGenerator` and release it with `OgaDestroyModel`. In Python, use
+`model.create_mtp_model()`.
 
 Two `OgaGenerator` entry points support building an MTP-style loop by hand:
 

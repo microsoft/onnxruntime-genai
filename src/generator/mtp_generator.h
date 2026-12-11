@@ -18,6 +18,11 @@ struct GeneratorParams;
 struct Tensor;
 struct DeviceInterface;
 
+// Creates the MTP head described by the main model's model.mtp section, so one model folder and
+// genai_config.json describe both graphs. The head shares the main model's provider settings
+// unless model.mtp.session_options overrides them.
+std::shared_ptr<Model> CreateMtpModel(const Model& model);
+
 // In-engine Multi-Token-Prediction (MTP) self-speculative decoder for Qwen3.6-style models.
 //
 // It composes two genai generators on the shared compute stream:
