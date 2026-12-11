@@ -65,7 +65,7 @@ void DefaultInputIDs::Update(DeviceSpan<int32_t> new_tokens,
     if (valid_token_range.has_value()) {
       new_sequence_length = static_cast<int32_t>(valid_token_range->size());
     } else {
-      auto new_tokens_cpu = new_tokens.CopyDeviceToCpu();
+      auto new_tokens_cpu = new_tokens.GetBuffer().p_cpu_ ? new_tokens.CpuSpan() : new_tokens.CopyDeviceToCpu();
       new_sequence_length = get_unpadded_sequence_length(new_tokens_cpu, model_.config_->model.pad_token_id);
     }
     *current_sequence_length_->GetTensorMutableData<int32_t>() += new_sequence_length;

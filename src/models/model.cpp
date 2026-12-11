@@ -681,7 +681,7 @@ ValidTokenRange ComputePrefillValidTokenRange(const Model& model,
     return {pad_width, num_tokens};
   }
 
-  auto tokens_cpu = next_tokens.CopyDeviceToCpu();
+  auto tokens_cpu = next_tokens.GetBuffer().p_cpu_ ? next_tokens.CpuSpan() : next_tokens.CopyDeviceToCpu();
   const int32_t pad_token_id = model.config_->model.pad_token_id;
   if (slide_inputs && sliding_window->alignment != "left") {
     size_t begin = 0;

@@ -1408,7 +1408,7 @@ TEST(WindowedKvCacheEndToEndTest, EvictsOldestEntriesAcrossDecodeToPrefillTransi
 }
 
 TEST(LogitsAllPadTest, NonPrefillMultiTokenRunSkipsChunkingAndPreservesAllVerifyRows) {
-  auto config = CreateConfig(GetOrtEnv(), MODEL_PATH "engine/dummy-decoder");
+  auto config = CreateConfig(GetOrtEnv(), MODEL_PATH "longrope-context-without-metadata");
   config->search.chunk_size = 2;
   auto model = CreateModel(GetOrtEnv(), std::move(config));
   const size_t vocab_size = static_cast<size_t>(model->config_->model.vocab_size);
@@ -1421,7 +1421,7 @@ TEST(LogitsAllPadTest, NonPrefillMultiTokenRunSkipsChunkingAndPreservesAllVerify
 
   // Explicit prefill of 4 tokens chunks by chunk_size=2, leaving raw logits with width 2.
   auto prompt = params->p_device->Allocate<int32_t>(4);
-  const std::array<int32_t, 4> prompt_ids{2, 3, 4, 5};
+  const std::array<int32_t, 4> prompt_ids{0, 1, 0, 1};
   std::copy(prompt_ids.begin(), prompt_ids.end(), prompt.CpuSpan().begin());
   prompt.CopyCpuToDevice();
   state->PreparePrefill();
@@ -1432,7 +1432,7 @@ TEST(LogitsAllPadTest, NonPrefillMultiTokenRunSkipsChunkingAndPreservesAllVerify
   // Multi-token verification (without PreparePrefill) must not chunk and must retain all 4 rows,
   // even when the final draft token shares pad_token_id.
   auto verify = params->p_device->Allocate<int32_t>(4);
-  const std::array<int32_t, 4> verify_ids{6, 7, 8, pad_id};
+  const std::array<int32_t, 4> verify_ids{1, 0, 1, pad_id};
   std::copy(verify_ids.begin(), verify_ids.end(), verify.CpuSpan().begin());
   verify.CopyCpuToDevice();
   auto last_row = state->Run(8, verify).CopyDeviceToCpu();
@@ -1444,6 +1444,7 @@ TEST(LogitsAllPadTest, NonPrefillMultiTokenRunSkipsChunkingAndPreservesAllVerify
   EXPECT_EQ(verify_shape[1], 4);
 
   const float* raw_data = raw_verify->GetTensorData<float>();
+  EXPECT_NE(raw_data[2 * vocab_size], raw_data[3 * vocab_size]);
   for (size_t v = 0; v < vocab_size; ++v) {
     EXPECT_FLOAT_EQ(last_row[v], raw_data[3 * vocab_size + v]);
   }
