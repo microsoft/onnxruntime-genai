@@ -1720,6 +1720,47 @@ def test_runtime_profile_accepts_package_subdirectories(component, filename):
     assert apply_runtime_config(generated, {"runtime_profiles": [profile]})["runtime_profiles"] == [profile]
 
 
+def _qwen38_prefill_profile(prefill):
+    return {
+        "id": "consumer-gpu-32gb",
+        "eligibility": {"minimum_total_device_memory_bytes": 30000000000},
+        "overlay": {"model": {"qwen38_graph": {"prefill": prefill}}},
+    }
+
+
+@pytest.mark.parametrize("prefill", [{"chunk": 4096, "max_chunk": 4096}, {"chunk": 0, "max_chunk": 2**31 - 1}])
+def test_runtime_profile_accepts_qwen38_prefill_chunk_overlay(prefill):
+    generated = {"model": {"type": "qwen38_flash_graph"}}
+    profile = _qwen38_prefill_profile(prefill)
+    assert apply_runtime_config(generated, {"runtime_profiles": [profile]})["runtime_profiles"] == [profile]
+
+
+@pytest.mark.parametrize(
+    ("prefill", "field"),
+    [
+        ({"max_chunk": 0}, "max_chunk"),
+        ({"max_chunk": -1}, "max_chunk"),
+        ({"max_chunk": 2**31}, "max_chunk"),
+        ({"max_chunk": True}, "max_chunk"),
+        ({"max_chunk": 4096.0}, "max_chunk"),
+        ({"chunk": -1}, "chunk"),
+        ({"chunk": 2**31}, "chunk"),
+        ({"min_chunk": 1}, "min_chunk"),
+    ],
+)
+def test_runtime_profile_rejects_qwen38_prefill_chunk_outside_int32(prefill, field):
+    with pytest.raises(ValueError, match=field):
+        apply_runtime_config(
+            {"model": {"type": "qwen38_flash_graph"}}, {"runtime_profiles": [_qwen38_prefill_profile(prefill)]}
+        )
+
+
+@pytest.mark.parametrize("model", [{"type": "qwen3"}, {"type": "llama"}, {}])
+def test_runtime_profile_rejects_qwen38_overlay_for_other_model_types(model):
+    with pytest.raises(ValueError, match="applies only to model.type 'qwen38_flash_graph'"):
+        apply_runtime_config({"model": model}, {"runtime_profiles": [_qwen38_prefill_profile({"max_chunk": 4096})]})
+
+
 def test_runtime_profiles_accept_disjoint_integrated_and_discrete_conditions():
     generated = {"model": {"decoder": {}}, "engine": {"dynamic_batching": {"num_blocks": 32}}}
     profiles = [

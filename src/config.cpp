@@ -3866,6 +3866,12 @@ void ValidateRuntimeProfiles(const Config& config) {
       }
       ValidateConfigPath(*filename, path);
     }
+    if ((profile.overlay.model.qwen38_graph_prefill.chunk || profile.overlay.model.qwen38_graph_prefill.max_chunk) &&
+        config.model.type != "qwen38_flash_graph") {
+      throw std::runtime_error("runtime profile '" + profile.id +
+                               "' model.qwen38_graph applies only to model.type qwen38_flash_graph, not '" +
+                               config.model.type + "'");
+    }
     if (!profile.overlay.model.decoder_filename &&
         !profile.overlay.model.embedding_filename && !profile.overlay.model.dflash2_filename &&
         profile.overlay.model.decoder_session_options.empty() &&
