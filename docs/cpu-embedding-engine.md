@@ -58,6 +58,12 @@ Lazy snapshot allocation, later workspace growth, elastic-cache expansion, or
 allocations by other processes can still consume the remaining headroom.
 `ORTGENAI_GPU_EMBEDDING=0` forces CPU placement; `ORTGENAI_GPU_EMBEDDING=1`
 retains the explicit GPU override regardless of this budget check.
+When the embedding graph is supplied in memory (`OgaConfigAddModelData` or a
+memory asset bundle), deferred promotion is skipped and the embedding stays on
+CPU: the caller-owned graph bytes may be gone by Engine initialization, and
+reloading the package file could load a different graph. Set
+`ORTGENAI_GPU_EMBEDDING=1` before creating the model to place such an embedding
+on CUDA from the in-memory graph.
 
 By default, an embedding that remains on CPU visits every vocabulary row after
 placement is finalized during Engine initialization. This avoids first-use page

@@ -51,7 +51,10 @@ bool ShouldUseGpuEmbedding(Model& model) {
 }
 }  // namespace
 
-CpuEmbedding::CpuEmbedding(Model& model, OrtEnv& env) : config_{model.config_->model.embedding} {
+CpuEmbedding::CpuEmbedding(Model& model, OrtEnv& env)
+    : config_{model.config_->model.embedding},
+      graph_in_memory_{model.config_->memory_assets_only_ ||
+                       model.config_->model_data_spans_.count(config_.filename) != 0} {
   if (!config_.shared_initializers.empty()) {
     throw std::runtime_error("Engine CPU model.embedding does not support shared_initializers.");
   }
@@ -134,7 +137,14 @@ bool CpuEmbedding::TryCreateGpuSession(Model& model, OrtEnv& env, bool is_sessio
 
 void CpuEmbedding::InitializeGpuPlacement(Model& model, OrtEnv& env) {
   std::call_once(gpu_placement_once_, [&] {
-    if (!gpu_device_ && ShouldUseGpuEmbedding(model)) {
+    if (!gpu_device_ && graph_in_memory_) {
+      // Promotion recreates the session after construction, when caller-supplied graph bytes may be
+      // gone; reloading the package file instead could silently swap in a different graph.
+      if (g_log.enabled) {
+        Log("cpu_embedding") << "Embedding graph was supplied in memory; keeping the embedding session on CPU."
+                             << std::endl;
+      }
+    } else if (!gpu_device_ && ShouldUseGpuEmbedding(model)) {
       TryCreateGpuSession(model, env, true);
     }
     if (config_.prefault && !gpu_device_) {
