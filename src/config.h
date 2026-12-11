@@ -606,23 +606,7 @@ struct Config {
           bool strict{true};
           std::vector<FormatOverride> overrides;
         };
-        struct Offload {
-          std::string mode{"off"};              // off|auto|on
-          int64_t device_resident_tokens{0};    // takes precedence over device_kv_bytes when > 0
-          uint64_t device_kv_bytes{0};          // total device bytes budget for streamed layers
-          std::string streamed_layers{"auto"};  // "auto" or integer count; explicit list in streamed_layer_ids
-          std::vector<int> streamed_layer_ids;
-          std::optional<uint64_t> host_pinned_bytes;
-          int64_t min_context_tokens{65536};
-          int64_t hot_cache_tokens{32768};
-          int64_t rewind_slack_tokens{0};    // 0 => auto
-          std::string dense_mode{"staged"};  // staged|zero_copy
-          int32_t zero_copy_max_query_tokens{8};
-          uint64_t stage_bytes{0};  // 0 => auto
-          bool log{false};
-        };
         Format format;
-        Offload offload;
       };
       std::optional<KvCache> kv_cache;
 

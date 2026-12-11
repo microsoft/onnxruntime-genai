@@ -1704,15 +1704,6 @@ DeviceInterface* Model::CreateSessionOptionsFromConfig(
 void Model::CreateSessionOptions() {
   // Inject runtime KV cache format entries into decoder session options before session creation.
   if (config_->model.decoder.kv_cache.has_value()) {
-    // Host-tiered KV streaming makes ORT add <cache>_host / block_table_tiered graph inputs, which the paged
-    // KV cache does not bind yet. Reject it here instead of failing on the first Run. Legacy environment
-    // aliases are ignored so they keep driving only the engines that consume them directly.
-    const auto kv_offload = EffectiveKvOffload(*config_, /*read_env_aliases=*/false);
-    if (kv_offload.mode != "off") {
-      throw std::runtime_error("decoder.kv_cache.offload.mode '" + kv_offload.mode +
-                               "' is not supported yet: host-tiered KV inputs are not bound by the paged KV cache. "
-                               "Use mode 'off'.");
-    }
     const auto kv_entries = BuildKvCacheFormatSessionEntries(*config_);
     auto& target = config_->model.decoder.session_options.config_entries;
     for (const auto& entry : kv_entries) {
@@ -1861,6 +1852,12 @@ std::unique_ptr<OrtSession> Model::CreateSession(OrtEnv& ort_env, const std::str
     ModelStateManifest::ResolveDisabledIndexerCapacity(
         config_->model.decoder, decoder_session_info);
     ModelStateManifest{config_->model.decoder}.ValidateSession(decoder_session_info);
+  }
+
+  if (config_->model.decoder.kv_cache.has_value() && model_filename == config_->model.decoder.filename) {
+    SessionInfo decoder_session_info;
+    decoder_session_info.Add(*session);
+    ValidateEffectiveKvCacheLayouts(*config_, decoder_session_info);
   }
 
   return session;

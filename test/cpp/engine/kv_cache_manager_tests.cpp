@@ -6,33 +6,37 @@
 #include <algorithm>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "../../../src/config.h"
 #include "../../../src/engine/kv_cache_plan.h"
-#include "../../../src/engine/tiered_layer_pool.h"
+#include "../../../src/engine/paged_key_value_cache.h"
 
 namespace Generators {
 namespace {
 
-std::vector<KvLayerGeometry> MakeGptOssLayers(int num_layers, const std::string& preset, int kv_heads = 8, int head_dim = 256) {
-  std::vector<KvLayerGeometry> layers;
-  KvCacheFormatPair pair;
-  std::string err;
-  EXPECT_TRUE(onnxruntime::kv_cache::ParseKvFormatPair(preset, pair, err)) << err;
-  for (int i = 0; i < num_layers; ++i) {
-    KvLayerGeometry g;
-    g.layer_id = i;
-    g.key_input_name = "past_key_values." + std::to_string(i) + ".key";
-    // Alternate sliding (even) and full (odd) layers like gpt-oss.
-    g.kind = (i % 2 == 0) ? KvLayerGeometry::Kind::kSliding : KvLayerGeometry::Kind::kFull;
-    g.op = KvLayerGeometry::Op::kPaged;
-    FillKvSideGeometry(pair.k, kv_heads, head_dim, onnxruntime::kv_cache::kDataTypeBFloat16, g.k);
-    FillKvSideGeometry(pair.v, kv_heads, head_dim, onnxruntime::kv_cache::kDataTypeBFloat16, g.v);
-    layers.push_back(std::move(g));
+class FakeKvMetadata final : public ModelStateMetadata {
+ public:
+  void AddInput(const std::string& name, ONNXTensorElementDataType type, std::vector<int64_t> shape) {
+    inputs_.insert_or_assign(name, std::pair{type, std::move(shape)});
   }
-  return layers;
-}
+  void AddOutput(const std::string& name, ONNXTensorElementDataType type, std::vector<int64_t> shape) {
+    outputs_.insert_or_assign(name, std::pair{type, std::move(shape)});
+  }
+  void RemoveInput(const std::string& name) { inputs_.erase(name); }
+  void RemoveOutput(const std::string& name) { outputs_.erase(name); }
+  bool HasInput(const std::string& name) const override { return inputs_.contains(name); }
+  bool HasOutput(const std::string& name) const override { return outputs_.contains(name); }
+  ONNXTensorElementDataType GetInputDataType(const std::string& name) const override { return inputs_.at(name).first; }
+  ONNXTensorElementDataType GetOutputDataType(const std::string& name) const override { return outputs_.at(name).first; }
+  std::vector<int64_t> GetInputShape(const std::string& name) const override { return inputs_.at(name).second; }
+  std::vector<int64_t> GetOutputShape(const std::string& name) const override { return outputs_.at(name).second; }
+
+ private:
+  std::unordered_map<std::string, std::pair<ONNXTensorElementDataType, std::vector<int64_t>>> inputs_;
+  std::unordered_map<std::string, std::pair<ONNXTensorElementDataType, std::vector<int64_t>>> outputs_;
+};
 
 Config MakeFormatConfig(int num_layers = 4) {
   Config cfg;
@@ -40,63 +44,65 @@ Config MakeFormatConfig(int num_layers = 4) {
   cfg.model.decoder.num_key_value_heads = 2;
   cfg.model.decoder.head_size = 128;
   cfg.model.decoder.inputs.past_key_names = "past_key_values.%d.key";
+  cfg.model.decoder.inputs.past_value_names = "past_key_values.%d.value";
+  cfg.model.decoder.outputs.present_key_names = "present.%d.key";
+  cfg.model.decoder.outputs.present_value_names = "present.%d.value";
   cfg.model.decoder.kv_cache = Config::Model::Decoder::KvCache{};
   return cfg;
 }
 
-TEST(KvCachePlanTest, AllPresetsByteAccountingD256) {
+Config::Model::Decoder::KvCache::FormatOverride MakeOverride(std::vector<int> layers, std::string kind = {}) {
+  Config::Model::Decoder::KvCache::FormatOverride ov;
+  ov.layers = std::move(layers);
+  ov.kind = std::move(kind);
+  ov.preset = "fp8_token_head";
+  return ov;
+}
+
+TEST(KvCachePlanTest, AllPresetsResolveToOrtPhysicalRowLayouts) {
   struct Expected {
     const char* preset;
-    size_t k_payload;
-    size_t k_side;
-    size_t v_payload;
-    size_t v_side;
-    size_t total;
+    size_t k_bytes;
+    size_t v_bytes;
   };
+  // Bytes of one (token, kv_head) row at head_dim 256: payload plus side plane.
   const Expected cases[] = {
-      {"bf16k_fp16v", 512, 0, 512, 0, 1024},
-      {"int8_g64", 256, 8, 256, 8, 528},
-      {"fp8_token_head", 256, 2, 256, 2, 516},
-      {"nvfp4_g16", 128, 16, 128, 16, 288},
-      {"k8v4", 256, 2, 128, 16, 402},
+      {"bf16k_fp16v", 512, 512},
+      {"int8_g64", 256 + 8, 256 + 8},
+      {"fp8_token_head", 256 + 2, 256 + 2},
+      {"nvfp4_g16", 128 + 16, 128 + 16},
+      {"k8v4", 256 + 2, 128 + 16},
   };
   for (const auto& c : cases) {
     SCOPED_TRACE(c.preset);
     KvCacheFormatPair pair;
     std::string err;
     ASSERT_TRUE(onnxruntime::kv_cache::ParseKvFormatPair(c.preset, pair, err)) << err;
-    KvSideGeometry k, v;
-    FillKvSideGeometry(pair.k, 1, 256, onnxruntime::kv_cache::kDataTypeBFloat16, k);
-    FillKvSideGeometry(pair.v, 1, 256, onnxruntime::kv_cache::kDataTypeBFloat16, v);
-    EXPECT_EQ(k.payload_bytes_per_token, c.k_payload);
-    EXPECT_EQ(k.side_bytes_per_token, c.k_side);
-    EXPECT_EQ(v.payload_bytes_per_token, c.v_payload);
-    EXPECT_EQ(v.side_bytes_per_token, c.v_side);
-    EXPECT_EQ(k.payload_bytes_per_token + k.side_bytes_per_token + v.payload_bytes_per_token + v.side_bytes_per_token,
-              c.total);
+    EXPECT_EQ(pair.k.Layout(256, onnxruntime::kv_cache::kDataTypeBFloat16).PhysicalBytes(), c.k_bytes);
+    EXPECT_EQ(pair.v.Layout(256, onnxruntime::kv_cache::kDataTypeBFloat16).PhysicalBytes(), c.v_bytes);
   }
 }
 
-TEST(KvCachePlanTest, ConfiguredSidesSizeExactlyLikeOrt) {
-  // Shorthand int8 has one fp32 scale per (token, kv_head): 128 payload + 4 side bytes per head.
+TEST(KvCachePlanTest, ConfiguredSidesResolveLikeOrt) {
+  // Shorthand int8 has one fp32 scale per (token, kv_head); a per_group:64 granularity gives fp16 group scales.
   Config cfg = MakeFormatConfig();
   cfg.model.decoder.kv_cache->format.k.dtype = "int8";
   cfg.model.decoder.kv_cache->format.v.dtype = "int8";
-  cfg.model.decoder.kv_cache->format.v.granularity = "per_group:64";  // -> Int8Group64 with fp16 scales
-  auto geoms = BuildKvLayerGeometries(cfg);
-  ASSERT_EQ(geoms.size(), 4U);
-  EXPECT_EQ(geoms[0].k.payload_bytes_per_token, 2U * 128U);
-  EXPECT_EQ(geoms[0].k.side_bytes_per_token, 2U * 4U);
-  EXPECT_EQ(geoms[0].v.side_bytes_per_token, 2U * 2U * 2U);  // two fp16 group scales per head
+  cfg.model.decoder.kv_cache->format.v.granularity = "per_group:64";
+  auto pair = ResolveGlobalKvFormat(cfg);
+  EXPECT_EQ(pair.k.Layout(128).side_extent, 1);
+  EXPECT_EQ(pair.k.Layout(128).side_type, onnxruntime::kv_cache::kDataTypeFloat);
+  EXPECT_EQ(pair.v.Layout(128).side_extent, 2);
+  EXPECT_EQ(pair.v.Layout(128).side_type, onnxruntime::kv_cache::kDataTypeFloat16);
 
-  // A canonical spec is honored, and unknown names are an error instead of silently sized as bf16.
+  // A canonical spec is honored, and unknown names are an error instead of silently falling back.
   cfg.model.decoder.kv_cache->format.k = {};
   cfg.model.decoder.kv_cache->format.k.spec = "linear;elem=fp8e4m3;scale=token_head;st=f16;rot=hd";
-  geoms = BuildKvLayerGeometries(cfg);
-  EXPECT_EQ(geoms[0].k.payload_bytes_per_token, 2U * 128U);
-  EXPECT_EQ(geoms[0].k.side_bytes_per_token, 2U * 2U);
+  pair = ResolveGlobalKvFormat(cfg);
+  EXPECT_EQ(pair.k.Layout(128).data_type, onnxruntime::kv_cache::kDataTypeFloat8E4M3FN);
+  EXPECT_EQ(pair.k.Layout(128).side_type, onnxruntime::kv_cache::kDataTypeFloat16);
   cfg.model.decoder.kv_cache->format.preset = "fp8_row";  // renamed to fp8_token_head
-  EXPECT_THROW(BuildKvLayerGeometries(cfg), std::invalid_argument);
+  EXPECT_THROW(BuildKvCacheFormatSessionEntries(cfg), std::invalid_argument);
 }
 
 TEST(KvCachePlanTest, LayerOverridesEmitResolvedPairsPerKey) {
@@ -123,11 +129,6 @@ TEST(KvCachePlanTest, LayerOverridesEmitResolvedPairsPerKey) {
   ASSERT_TRUE(onnxruntime::kv_cache::ResolveKvPreset("int8_g64", global));
   EXPECT_EQ(parsed.k, global.k);
   EXPECT_EQ(parsed.v.element, onnxruntime::kv_cache::KvLogicalType::kFloat8E4M3FN);
-
-  // Sizing uses the per-layer pair too.
-  const auto geoms = BuildKvLayerGeometries(cfg);
-  EXPECT_EQ(geoms[2].v.side_bytes_per_token, 2U * 2U);
-  EXPECT_EQ(geoms[1].v.side_bytes_per_token, 2U * 2U * 2U);
 }
 
 TEST(KvCachePlanTest, RelativeScalesFileResolvesAgainstModelFolder) {
@@ -151,7 +152,7 @@ TEST(KvCachePlanTest, RelativeScalesFileResolvesAgainstModelFolder) {
   EXPECT_EQ(scales_entry(), absolute);
 }
 
-TEST(KvCachePlanTest, GeometryCoversOnlyThePagedStateGroup) {
+TEST(KvCachePlanTest, OverridesCoverOnlyThePagedStateGroup) {
   Config cfg = MakeFormatConfig(6);
   Config::Model::Decoder::StateGroup paged;
   paged.kind = Config::Model::Decoder::StateGroupKind::PagedKeyValue;
@@ -160,138 +161,153 @@ TEST(KvCachePlanTest, GeometryCoversOnlyThePagedStateGroup) {
   recurrent.kind = Config::Model::Decoder::StateGroupKind::FixedRecurrent;
   recurrent.layer_ids = {0, 1, 2, 4};
   cfg.model.decoder.state_groups = std::vector<Config::Model::Decoder::StateGroup>{recurrent, paged};
-  const auto geoms = BuildKvLayerGeometries(cfg);
-  ASSERT_EQ(geoms.size(), 2U);
-  EXPECT_EQ(geoms[0].key_input_name, "past_key_values.3.key");
-  EXPECT_EQ(geoms[1].key_input_name, "past_key_values.5.key");
+  EXPECT_EQ(PagedKeyValueLayerIds(cfg), (std::vector<int>{3, 5}));
+  cfg.model.decoder.kv_cache->format.overrides.push_back(MakeOverride({}, "full"));
+  std::vector<std::string> layer_keys;
+  for (const auto& [k, v] : BuildKvCacheFormatSessionEntries(cfg)) {
+    if (k.rfind("session.kv_cache.layer_format.", 0) == 0) layer_keys.push_back(k);
+  }
+  EXPECT_EQ(layer_keys, (std::vector<std::string>{"session.kv_cache.layer_format.past_key_values.3.key",
+                                                  "session.kv_cache.layer_format.past_key_values.5.key"}));
 }
 
-TEST(KvCachePlanTest, DeviceBytesBudgetDisablesStreamingWhenWindowCoversContext) {
-  Config cfg;
-  cfg.model.decoder.kv_cache = Config::Model::Decoder::KvCache{};
-  cfg.model.decoder.kv_cache->offload.mode = "on";
-  cfg.model.decoder.kv_cache->offload.device_kv_bytes = 1ULL << 30;
-  cfg.model.decoder.kv_cache->offload.host_pinned_bytes = 16ULL << 30;
-  const auto layers = MakeGptOssLayers(4, "bf16", 2, 128);
-  // chunk 256 >= capacity 256 - R: the minimum resident window already covers the context.
-  const auto plan = PlanKvCache(cfg, layers, /*capacity=*/256, /*max_batch=*/1, /*block_size=*/16,
-                                /*chunk_size=*/256, KvHostInfo{64ULL << 30}, /*read_env_aliases=*/false);
-  EXPECT_FALSE(plan.streaming);
+TEST(KvCachePlanTest, StrictOverridesRejectSelectorsThatMatchNoPagedLayer) {
+  Config cfg = MakeFormatConfig(6);
+  Config::Model::Decoder::StateGroup paged;
+  paged.kind = Config::Model::Decoder::StateGroupKind::PagedKeyValue;
+  paged.layer_ids = {3, 5};
+  cfg.model.decoder.state_groups = std::vector<Config::Model::Decoder::StateGroup>{paged};
+  auto& fmt = cfg.model.decoder.kv_cache->format;
+  const auto message = [&] {
+    try {
+      static_cast<void>(BuildKvCacheFormatSessionEntries(cfg));
+    } catch (const std::invalid_argument& error) {
+      return std::string{error.what()};
+    }
+    return std::string{};
+  };
+
+  // A layer outside the paged group would otherwise silently keep the global format.
+  fmt.overrides = {MakeOverride({4})};
+  EXPECT_NE(message().find("selects layer 4, which is not a paged KV cache layer"), std::string::npos) << message();
+  // No sliding layers: the kind selector matches nothing.
+  fmt.overrides = {MakeOverride({}, "sliding")};
+  EXPECT_NE(message().find("overrides[0] matches no paged KV cache layer"), std::string::npos) << message();
+  // An override shadowed by an earlier one never takes effect.
+  fmt.overrides = {MakeOverride({3, 5}), MakeOverride({5})};
+  EXPECT_NE(message().find("overrides[1] matches no paged KV cache layer"), std::string::npos) << message();
+  // Malformed selectors fail regardless of strictness.
+  fmt.overrides = {MakeOverride({}, "global")};
+  EXPECT_NE(message().find("kind must be 'full' or 'sliding'"), std::string::npos) << message();
+  fmt.overrides = {MakeOverride({})};
+  EXPECT_NE(message().find("needs 'layers' or 'kind'"), std::string::npos) << message();
+
+  // Non-strict selection falls back to the global format for the layers it cannot apply to.
+  fmt.strict = false;
+  fmt.overrides = {MakeOverride({4, 5})};
+  std::vector<std::string> layer_keys;
+  for (const auto& [k, v] : BuildKvCacheFormatSessionEntries(cfg)) {
+    if (k.rfind("session.kv_cache.layer_format.", 0) == 0) layer_keys.push_back(k);
+  }
+  EXPECT_EQ(layer_keys, (std::vector<std::string>{"session.kv_cache.layer_format.past_key_values.5.key"}));
 }
 
-TEST(KvCachePlanTest, PrecedenceResidentTokensOverDeviceBytesAndBatchScaling) {
-  Config cfg;
-  cfg.model.decoder.kv_cache = Config::Model::Decoder::KvCache{};
+// Declares the layout ORT's KvCacheLayoutTransformer gives a k8v4 layer at head_size 128: FP8 K with one fp16 scale per
+// (token, head), and packed NVFP4 V (64 bytes) with eight fp8 group-16 scales stored as uint8.
+void AddTransformedK8v4Layer(FakeKvMetadata& metadata, int layer) {
+  const std::string l = std::to_string(layer);
+  metadata.AddInput("past_key_values." + l + ".key", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FN, {-1, 16, 2, 128});
+  metadata.AddInput("past_key_values." + l + ".key_side", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, {-1, 16, 2, 1});
+  metadata.AddInput("past_key_values." + l + ".value", ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, {-1, 16, 2, 64});
+  metadata.AddInput("past_key_values." + l + ".value_side", ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, {-1, 16, 2, 8});
+}
+
+std::string EffectiveLayoutError(const Config& cfg, const FakeKvMetadata& metadata) {
+  try {
+    ValidateEffectiveKvCacheLayouts(cfg, metadata);
+  } catch (const std::runtime_error& error) {
+    return error.what();
+  }
+  return {};
+}
+
+TEST(KvCachePlanTest, StrictFormatChecksTheLayoutTheSessionDeclares) {
+  Config cfg = MakeFormatConfig(2);
   cfg.model.decoder.kv_cache->format.preset = "k8v4";
-  cfg.model.decoder.kv_cache->offload.mode = "on";
-  cfg.model.decoder.kv_cache->offload.device_resident_tokens = 1024;
-  cfg.model.decoder.kv_cache->offload.device_kv_bytes = 1ULL << 20;  // tiny, should be ignored because tokens > 0
-  cfg.model.decoder.kv_cache->offload.host_pinned_bytes = 16ULL << 30;
+  FakeKvMetadata transformed;
+  AddTransformedK8v4Layer(transformed, 0);
+  AddTransformedK8v4Layer(transformed, 1);
+  EXPECT_EQ(EffectiveLayoutError(cfg, transformed), "");
 
-  const auto layers = MakeGptOssLayers(8, "k8v4", /*kv_heads=*/4, /*head_dim=*/256);
-  const KvHostInfo host{64ULL << 30};
-  const auto plan = PlanKvCache(cfg, layers, /*capacity=*/8192, /*max_batch=*/2, /*block_size=*/16,
-                                /*chunk_size=*/256, host, /*read_env_aliases=*/false);
-  ASSERT_TRUE(plan.streaming);
-  EXPECT_EQ(plan.streamed_layers, (std::vector<int>{1, 3, 5, 7}));  // only full layers stream
-  EXPECT_EQ(plan.device_resident_tokens, 1024);
-  EXPECT_EQ(plan.rewind_slack_tokens, 16);
-  // devB = B * (ceil((1024+16)/16) + ceil(256/16) + 1) = 2 * (65 + 16 + 1) = 164
-  EXPECT_EQ(plan.device_blocks_per_layer, 164U);
-  // hostB = B * ceil(8192/16) = 2 * 512 = 1024
-  EXPECT_EQ(plan.host_blocks_per_layer, 1024U);
-  // Verify k8v4 bytes_per_token = 4 * 402 = 1608; 4 streamed layers * 1024 blocks * 16 tok * 1608 B
-  EXPECT_EQ(plan.host_pinned_bytes, 4ULL * 1024ULL * 16ULL * 1608ULL);
+  // An ORT build without runtime formats keeps the exported fp16 cache and adds no side planes.
+  FakeKvMetadata untransformed;
+  for (const std::string name : {"past_key_values.0.key", "past_key_values.0.value", "past_key_values.1.key",
+                                 "past_key_values.1.value"}) {
+    untransformed.AddInput(name, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, {-1, 16, 2, 128});
+  }
+  EXPECT_NE(EffectiveLayoutError(cfg, untransformed).find("declares float16 storage instead of float8e4m3fn"),
+            std::string::npos)
+      << EffectiveLayoutError(cfg, untransformed);
+
+  auto partial = transformed;
+  partial.RemoveInput("past_key_values.1.value_side");
+  EXPECT_NE(EffectiveLayoutError(cfg, partial).find("has no side plane input 'past_key_values.1.value_side'"),
+            std::string::npos);
+  partial = transformed;
+  partial.AddInput("past_key_values.1.value_side", ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, {-1, 16, 2, 4});
+  EXPECT_NE(EffectiveLayoutError(cfg, partial).find("extent 4 instead of 8"), std::string::npos);
+  partial = transformed;
+  partial.AddInput("past_key_values.1.value", ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, {-1, 16, 2, 128});
+  EXPECT_NE(EffectiveLayoutError(cfg, partial).find("head extent 128 instead of 64"), std::string::npos);
+
+  // A layer override is checked per layer; a layer the session has no cache for fails only when named explicitly.
+  cfg.model.decoder.kv_cache->format.preset.clear();
+  cfg.model.decoder.kv_cache->format.overrides = {MakeOverride({1})};
+  cfg.model.decoder.kv_cache->format.overrides[0].preset = "k8v4";
+  FakeKvMetadata layer1_only;
+  AddTransformedK8v4Layer(layer1_only, 1);
+  EXPECT_EQ(EffectiveLayoutError(cfg, layer1_only), "");
+  FakeKvMetadata layer0_only = untransformed;
+  layer0_only.RemoveInput("past_key_values.1.key");
+  layer0_only.RemoveInput("past_key_values.1.value");
+  EXPECT_NE(EffectiveLayoutError(cfg, layer0_only).find("selects layer 1, but the decoder session has no KV cache input"),
+            std::string::npos);
+
+  // Non-strict formats accept ORT's fallback to the exported layout.
+  cfg.model.decoder.kv_cache->format.strict = false;
+  EXPECT_EQ(EffectiveLayoutError(cfg, untransformed), "");
 }
 
-TEST(KvCachePlanTest, DeviceBytesBinarySearchAndLaterLayersFirstWithinHostBudget) {
-  Config cfg;
-  cfg.model.decoder.kv_cache = Config::Model::Decoder::KvCache{};
-  cfg.model.decoder.kv_cache->format.preset = "bf16k_fp16v";
-  cfg.model.decoder.kv_cache->offload.mode = "on";
-  cfg.model.decoder.kv_cache->offload.device_resident_tokens = 0;
+TEST(KvCachePlanTest, SideBindingsRequireBothHalvesAndConfiguredScaleCaches) {
+  Config cfg = MakeFormatConfig(1);
+  auto& decoder = cfg.model.decoder;
+  FakeKvMetadata metadata;
+  metadata.AddInput("past_key_values.0.key_side", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, {-1, 16, 2, 1});
+  metadata.AddOutput("present.0.key_side", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, {-1, 16, 2, 1});
+  const auto side = ResolvePagedKeyValueSideBinding(decoder, metadata, 0, /*is_key=*/true);
+  EXPECT_TRUE(side.present);
+  EXPECT_TRUE(side.is_auto_side);
+  EXPECT_EQ(side.output_name, "present.0.key_side");
+  EXPECT_FALSE(ResolvePagedKeyValueSideBinding(decoder, metadata, 0, /*is_key=*/false).present);
 
-  // 4 full layers (1,3,5,7), each 4 heads * 1024 B = 4096 B/tok -> at 4096 cap, 16 MiB/layer.
-  // Cap host budget at 50 MiB so only the 3 LATEST full layers (3, 5, 7) fit (48 MiB).
-  // Cap device_kv_bytes at 40 MiB so N is solved below capacity.
-  cfg.model.decoder.kv_cache->offload.device_kv_bytes = 40ULL << 20;
-  cfg.model.decoder.kv_cache->offload.host_pinned_bytes = 50ULL << 20;
-  const auto layers = MakeGptOssLayers(8, "bf16k_fp16v", /*kv_heads=*/4, /*head_dim=*/256);
-  const KvHostInfo host{64ULL << 30};
-  const auto plan = PlanKvCache(cfg, layers, /*capacity=*/4096, /*max_batch=*/1, /*block_size=*/16,
-                                /*chunk_size=*/128, host, /*read_env_aliases=*/false);
-  ASSERT_TRUE(plan.streaming);
-  EXPECT_EQ(plan.streamed_layers, (std::vector<int>{3, 5, 7}));
-  EXPECT_LE(plan.host_pinned_bytes, 50ULL << 20);
-  EXPECT_LE(plan.device_kv_bytes + plan.stage_bytes, 40ULL << 20);
-  EXPECT_LT(plan.device_resident_tokens, 4096);
-}
+  // Half of an auto-discovered pair fails at load time, whichever half is missing.
+  metadata.RemoveOutput("present.0.key_side");
+  EXPECT_THROW(ResolvePagedKeyValueSideBinding(decoder, metadata, 0, true), std::runtime_error);
+  metadata.RemoveInput("past_key_values.0.key_side");
+  metadata.AddOutput("present.0.key_side", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, {-1, 16, 2, 1});
+  EXPECT_THROW(ResolvePagedKeyValueSideBinding(decoder, metadata, 0, true), std::runtime_error);
+  metadata.RemoveOutput("present.0.key_side");
 
-TEST(TieredLayerPoolTest, ExclusiveEndCutoffAndVersionMonotonicityAndDeepRewindPromotion) {
-  // block_size=16, Dsz=8, Hsz=8, N=32, R=16 => keep_tokens = 48.
-  TieredLayerPool pool(/*block_size=*/16, /*num_device_blocks=*/8, /*num_host_blocks=*/8);
-  pool.AddSequence(1);
-  // Append 55 tokens -> 4 blocks: [0..16), [16..32), [32..48), [48..55)
-  // cutoff = 55 - 48 = 7 < 16 => NO block migrates (even though block 0 starts at 0 < 55-32!).
-  pool.Append(1, 55);
-  EXPECT_EQ(pool.MigrateAgedBlocks(32, 16), 0U);
-
-  // Append 10 more tokens -> length = 65 -> 5 blocks: [0..16), [16..32), [32..48), [48..64), [64..65).
-  // cutoff = 65 - 48 = 17 => ONLY block 0 (exclusive end 16 <= 17) migrates!
-  pool.Append(1, 10);
-  std::vector<TieredBlockTransfer> recorded;
-  const size_t migrated = pool.MigrateAgedBlocks(32, 16, [&](std::span<const TieredBlockTransfer> ops) {
-    recorded.insert(recorded.end(), ops.begin(), ops.end());
-  });
-  ASSERT_EQ(migrated, 1U);
-  ASSERT_EQ(recorded.size(), 1U);
-  EXPECT_EQ(recorded[0].direction, TieredBlockTransfer::Direction::kDeviceToHost);
-  EXPECT_EQ(recorded[0].new_host_version, 1);
-  const int32_t first_host_id = recorded[0].host_block_id;
-  EXPECT_EQ(pool.SequenceTieredBlocks(1)[0], static_cast<int32_t>(8 + first_host_id));
-  EXPECT_LT(pool.SequenceTieredBlocks(1)[1], 8);  // still on device
-
-  // Append 16 more -> length = 81, cutoff = 33 => block 1 migrates too.
-  pool.Append(1, 16);
-  EXPECT_EQ(pool.MigrateAgedBlocks(32, 16), 1U);
-  EXPECT_GE(pool.SequenceTieredBlocks(1)[0], 8);
-  EXPECT_GE(pool.SequenceTieredBlocks(1)[1], 8);
-
-  // Short rewind within R (81 -> 70): touches device blocks only, zero H2D promotions!
-  std::vector<TieredBlockTransfer> promos;
-  pool.Rewind(1, 70, 32, 16, [&](std::span<const TieredBlockTransfer> ops) {
-    promos.insert(promos.end(), ops.begin(), ops.end());
-  });
-  EXPECT_TRUE(promos.empty());
-  EXPECT_EQ(pool.SequenceLength(1), 70U);
-
-  // Deep rewind into host block 0 (70 -> 10): frees blocks 1..4, promotes host block 0 back to device!
-  pool.Rewind(1, 10, 32, 16, [&](std::span<const TieredBlockTransfer> ops) {
-    promos.insert(promos.end(), ops.begin(), ops.end());
-  });
-  ASSERT_EQ(promos.size(), 1U);
-  EXPECT_EQ(promos[0].direction, TieredBlockTransfer::Direction::kHostToDevice);
-  EXPECT_EQ(promos[0].host_block_id, first_host_id);
-  ASSERT_EQ(pool.SequenceTieredBlocks(1).size(), 1U);
-  EXPECT_LT(pool.SequenceTieredBlocks(1)[0], 8);  // tail is now writable on device!
-
-  // Remove seq 1 and add seq 2: reusing the same host block MUST bump its version (> 1)!
-  pool.Remove(1);
-  pool.AddSequence(2);
-  pool.Append(2, 65);
-  std::vector<TieredBlockTransfer> seq2_ops;
-  ASSERT_EQ(pool.MigrateAgedBlocks(32, 16, [&](std::span<const TieredBlockTransfer> ops) {
-    seq2_ops.insert(seq2_ops.end(), ops.begin(), ops.end());
-  }),
-            1U);
-  EXPECT_GT(pool.HostVersions()[1 + static_cast<size_t>(seq2_ops[0].host_block_id)], 1);
-
-  // Reset increments pool generation host_version_[0].
-  const int32_t gen_before = pool.HostVersions()[0];
-  pool.Reset();
-  EXPECT_EQ(pool.HostVersions()[0], gen_before + 1);
-  EXPECT_EQ(pool.FreeDeviceBlocks(), 8U);
-  EXPECT_EQ(pool.FreeHostBlocks(), 8U);
+  // A configured scale cache the session does not declare is an error, not a silently unbound buffer.
+  decoder.inputs.past_value_scale_names = "past_key_values.%d.value_scale";
+  decoder.outputs.present_value_scale_names = "present.%d.value_scale";
+  EXPECT_THROW(ResolvePagedKeyValueSideBinding(decoder, metadata, 0, false), std::runtime_error);
+  metadata.AddInput("past_key_values.0.value_scale", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, {-1, 16, 2});
+  EXPECT_THROW(ResolvePagedKeyValueSideBinding(decoder, metadata, 0, false), std::runtime_error);
+  metadata.AddOutput("present.0.value_scale", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, {-1, 16, 2});
+  const auto scale = ResolvePagedKeyValueSideBinding(decoder, metadata, 0, false);
+  EXPECT_TRUE(scale.present);
+  EXPECT_FALSE(scale.is_auto_side);
 }
 
 }  // namespace

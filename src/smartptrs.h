@@ -256,7 +256,8 @@ struct StateUpdateReplayDesc {
 // Version 26: Config::Model::Qwen4Graph::Prefill gained max_chunk and Config::RuntimeProfile's model overlay gained
 //             qwen4_graph_prefill, changing the layouts of Config::Model and Config.
 // Version 27: DeviceInterface gained GetDedicatedMemoryInfo, shifting the virtual slots that follow GetAvailableMemory.
-inline constexpr uint32_t kDeviceInterfaceVersion = 27;
+// Version 28: Config::Model::Decoder gained the kv_cache (runtime KV cache format) member, changing Config's layout.
+inline constexpr uint32_t kDeviceInterfaceVersion = 28;
 
 // Dedicated (device-local) memory of a GPU whose combined memory also counts shared system memory, such as a WDDM GPU
 // on Windows. available_bytes is unset when the device-local budget and usage could not be queried.
@@ -456,13 +457,6 @@ struct DeviceInterface {
   // the device's stream is handed to the EP or its allocator is requested. The default does nothing,
   // for devices with no per-ordinal state. Keep last for vtable ABI stability.
   virtual void SelectDevice(int /*device_id*/) {}
-
-  // Allocates pinned, device-mapped host storage (cudaHostAllocMapped | cudaHostAllocPortable) for
-  // tiered KV cache streaming. Returns the host pointer (owned by the shared_ptr) and writes its
-  // device-accessible alias to *out_device_ptr.
-  virtual std::shared_ptr<void> AllocateMappedHost(size_t /*bytes*/, void** /*out_device_ptr*/) {
-    throw std::logic_error("Device does not support mapped pinned host allocation.");
-  }
 };
 
 // A shared_ptr based type that we expose through our C API should inherit from this type.

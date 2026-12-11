@@ -1358,76 +1358,6 @@ struct KvCacheFormat_Element : JSON::Element {
   std::unique_ptr<KvFormatOverrides_Element> overrides_elem_;
 };
 
-struct KvCacheOffload_Element : JSON::Element {
-  explicit KvCacheOffload_Element(Config::Model::Decoder::KvCache::Offload& v) : v_{v} {}
-  void OnValue(std::string_view name, JSON::Value value) override {
-    if (name == "mode") {
-      v_.mode = std::string(JSON::Get<std::string_view>(value));
-    } else if (name == "device_resident_tokens") {
-      v_.device_resident_tokens = static_cast<int64_t>(JSON::Get<double>(value));
-    } else if (name == "device_kv_bytes") {
-      v_.device_kv_bytes = static_cast<uint64_t>(JSON::Get<double>(value));
-    } else if (name == "streamed_layers") {
-      if (std::holds_alternative<std::string_view>(value)) {
-        v_.streamed_layers = std::string(JSON::Get<std::string_view>(value));
-      } else {
-        v_.streamed_layers = std::to_string(static_cast<int>(JSON::Get<double>(value)));
-      }
-    } else if (name == "host_pinned_bytes") {
-      if (std::holds_alternative<std::string_view>(value)) {
-        if (JSON::Get<std::string_view>(value) == "auto")
-          v_.host_pinned_bytes.reset();
-        else
-          throw std::invalid_argument("host_pinned_bytes string must be 'auto'");
-      } else {
-        v_.host_pinned_bytes = static_cast<uint64_t>(JSON::Get<double>(value));
-      }
-    } else if (name == "min_context_tokens") {
-      v_.min_context_tokens = static_cast<int64_t>(JSON::Get<double>(value));
-    } else if (name == "hot_cache_tokens") {
-      v_.hot_cache_tokens = static_cast<int64_t>(JSON::Get<double>(value));
-    } else if (name == "rewind_slack_tokens") {
-      if (std::holds_alternative<std::string_view>(value)) {
-        if (JSON::Get<std::string_view>(value) == "auto")
-          v_.rewind_slack_tokens = 0;
-        else
-          throw std::invalid_argument("rewind_slack_tokens string must be 'auto'");
-      } else {
-        v_.rewind_slack_tokens = static_cast<int64_t>(JSON::Get<double>(value));
-      }
-    } else if (name == "dense_mode") {
-      v_.dense_mode = std::string(JSON::Get<std::string_view>(value));
-    } else if (name == "zero_copy_max_query_tokens") {
-      v_.zero_copy_max_query_tokens = static_cast<int32_t>(JSON::Get<double>(value));
-    } else if (name == "stage_bytes") {
-      if (std::holds_alternative<std::string_view>(value)) {
-        if (JSON::Get<std::string_view>(value) == "auto")
-          v_.stage_bytes = 0;
-        else
-          throw std::invalid_argument("stage_bytes string must be 'auto'");
-      } else {
-        v_.stage_bytes = static_cast<uint64_t>(JSON::Get<double>(value));
-      }
-    } else if (name == "log") {
-      v_.log = JSON::Get<bool>(value);
-    } else {
-      throw JSON::unknown_value_error{};
-    }
-  }
-  Element& OnArray(std::string_view name) override {
-    if (name == "streamed_layers") {
-      v_.streamed_layers = "explicit";
-      ids_elem_ = std::make_unique<IntArray_Element>(v_.streamed_layer_ids);
-      return *ids_elem_;
-    }
-    throw JSON::unknown_value_error{};
-  }
-
- private:
-  Config::Model::Decoder::KvCache::Offload& v_;
-  std::unique_ptr<IntArray_Element> ids_elem_;
-};
-
 struct KvCache_Element : JSON::Element {
   explicit KvCache_Element(std::optional<Config::Model::Decoder::KvCache>& v) : v_{v} {}
   Element& OnObject(std::string_view name) override {
@@ -1436,17 +1366,12 @@ struct KvCache_Element : JSON::Element {
       format_elem_ = std::make_unique<KvCacheFormat_Element>(v_->format);
       return *format_elem_;
     }
-    if (name == "offload") {
-      offload_elem_ = std::make_unique<KvCacheOffload_Element>(v_->offload);
-      return *offload_elem_;
-    }
     throw JSON::unknown_value_error{};
   }
 
  private:
   std::optional<Config::Model::Decoder::KvCache>& v_;
   std::unique_ptr<KvCacheFormat_Element> format_elem_;
-  std::unique_ptr<KvCacheOffload_Element> offload_elem_;
 };
 
 struct Decoder_Element : JSON::Element {

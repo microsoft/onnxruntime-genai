@@ -114,6 +114,23 @@ TEST(ConfigTest, ParsesSelectedLogitsInput) {
   EXPECT_EQ(config.model.decoder.inputs.logits_indices, "selected_rows");
 }
 
+TEST(ConfigTest, ParsesRuntimeKvCacheFormatAndRejectsDeferredOffloadSettings) {
+  Config config;
+  OverlayConfig(config, R"({"model":{"decoder":{"kv_cache":{"format":{
+      "preset":"k8v4","strict":false,"overrides":[{"layers":[3],"v":{"dtype":"fp16"}}]}}}}})");
+  ASSERT_TRUE(config.model.decoder.kv_cache.has_value());
+  EXPECT_EQ(config.model.decoder.kv_cache->format.preset, "k8v4");
+  EXPECT_FALSE(config.model.decoder.kv_cache->format.strict);
+  ASSERT_EQ(config.model.decoder.kv_cache->format.overrides.size(), 1u);
+  EXPECT_EQ(config.model.decoder.kv_cache->format.overrides[0].layers, std::vector<int>{3});
+  EXPECT_EQ(config.model.decoder.kv_cache->format.overrides[0].v.dtype, "fp16");
+
+  // Host-tiered offload has no runtime consumer yet, so its settings are not part of the public config.
+  Config offload;
+  EXPECT_THROW(OverlayConfig(offload, R"({"model":{"decoder":{"kv_cache":{"offload":{"mode":"off"}}}}})"),
+               std::exception);
+}
+
 TEST(ConfigTest, ParsesRotaryHistoryAndIndexerCompressionMetadata) {
   Config config;
   OverlayConfig(config, R"({"model":{

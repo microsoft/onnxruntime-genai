@@ -870,39 +870,6 @@ struct CudaInterfaceImplBase : DeviceInterface {
     });
   }
 
-  std::shared_ptr<void> AllocateMappedHost(size_t bytes, void** out_device_ptr) override {
-    void* host_memory = nullptr;
-    void* dev_alias = nullptr;
-    UseBoundDevice();
-    const size_t alloc_bytes = std::max<size_t>(bytes, 16U);
-    const auto status = ::cudaHostAlloc(&host_memory, alloc_bytes, cudaHostAllocMapped | cudaHostAllocPortable);
-    if (status == cudaErrorMemoryAllocation) {
-      throw std::runtime_error("cudaHostAlloc(Mapped|Portable) failed for " + std::to_string(alloc_bytes) +
-                               " bytes (no silent fallback to pageable memory).");
-    }
-    CUDA_CHECK(status);
-    const auto map_status = ::cudaHostGetDevicePointer(&dev_alias, host_memory, 0);
-    if (map_status != cudaSuccess) {
-      ::cudaFreeHost(host_memory);
-      CUDA_CHECK(map_status);
-    }
-    if (out_device_ptr != nullptr) {
-      *out_device_ptr = dev_alias;
-    }
-    return std::shared_ptr<void>(host_memory, [](void* pointer) noexcept {
-      const auto release_status = ::cudaFreeHost(pointer);
-      if (release_status != cudaSuccess) {
-        try {
-          const auto& log = GetLogItems();
-          if (log.enabled && log.warning) {
-            Log("warning", "Failed to release mapped pinned host storage: %s", ::cudaGetErrorString(release_status));
-          }
-        } catch (...) {
-        }
-      }
-    });
-  }
-
   void CopyDeviceToHost(void* host, const void* device, size_t bytes) override {
     CUDA_CHECK(::cudaMemcpyAsync(host, device, bytes, cudaMemcpyDeviceToHost, GetStream()));
   }
