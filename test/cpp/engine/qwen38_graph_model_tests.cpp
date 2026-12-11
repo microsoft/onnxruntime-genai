@@ -31,6 +31,7 @@
 #include "models/qwen38_decode_device.h"
 #include "models/qwen38_dflash_prompt.h"
 #include "models/qwen38_graph.h"
+#include "models/paged_cache_graph.h"
 #include "models/qwen38_ort_env.h"
 #include "models/qwen38_replay_geometry.h"
 #include "scoped-environment-variable.h"
@@ -1040,8 +1041,54 @@ TEST(Qwen38MultiSlotConfigTest, SeveralSlotsNeedAtLeastThreeVerifyRows) {
   }
 }
 
-// The same check runs on the model file before any weight is uploaded: the output names come from the protobuf framing of the
-// graph, whose initializers are skipped, not parsed.
+TEST(PagedCacheGraphTest, RequiresIsolatedPagedAttentionBindingsAndDirectBlockTable) {
+  const std::array keys{std::pair{std::string{"past.key"}, std::string{"present.key"}}};
+  const std::array values{std::pair{std::string{"past.value"}, std::string{"present.value"}}};
+  const auto node = [](const std::string& table, const std::string& slot_map, const std::string& extra,
+                       const std::string& key = "past.key", const std::string& value = "past.value",
+                       const std::string& present_key = "present.key", const std::string& present_value = "present.value") {
+    std::string bytes = ProtoBytes(4, "PagedAttention") + ProtoBytes(7, "com.microsoft");
+    for (const std::string& input : std::vector<std::string>{
+             "q", "k", "v", key, value, "cumulative", "past_length", table,
+             "", "", slot_map, "", "", "", "", "", "metadata"}) {
+      bytes += ProtoBytes(1, input);
+    }
+    return bytes + ProtoBytes(2, "attention") + ProtoBytes(2, present_key) +
+           ProtoBytes(2, present_value) + extra;
+  };
+  const auto model = [&](const std::string& main_node, const std::string& extra_node = {}) {
+    std::string graph = ProtoBytes(1, main_node);
+    for (const std::string input : {"past.key", "past.value", "block_table", "other_table"})
+      graph += ProtoBytes(11, ProtoValueInfo(input));
+    for (const std::string output : {"attention", "present.key", "present.value"})
+      graph += ProtoBytes(12, ProtoValueInfo(output));
+    if (!extra_node.empty()) graph += ProtoBytes(1, extra_node);
+    return ProtoBytes(7, graph);
+  };
+  const auto accepts = [&](const std::string& bytes) {
+    return HasIsolatedPagedCacheBindings(bytes, "block_table", keys, values);
+  };
+  const auto good = node("block_table", "", "");
+  const auto valid = model(good);
+  EXPECT_TRUE(accepts(valid));
+  EXPECT_FALSE(accepts(model(good, ProtoBytes(4, "Shape") + ProtoBytes(1, "past.key") + ProtoBytes(2, "shape"))));
+  EXPECT_FALSE(accepts(model(good, ProtoBytes(4, "Shape") + ProtoBytes(1, "present.value") + ProtoBytes(2, "shape"))));
+  EXPECT_FALSE(accepts(model(node("other_table", "", ""))));
+  EXPECT_FALSE(accepts(model(node("block_table", "slots", ""))));
+  EXPECT_FALSE(accepts(model(node("block_table", "", ProtoBytes(5, ProtoBytes(6, ""))))));
+  EXPECT_FALSE(accepts(model(node("block_table", "", "", "past.value", "past.key"))));
+  EXPECT_FALSE(accepts(model(node("block_table", "", "", "past.key", "other.value", "present.key", "other.present"),
+                             node("block_table", "", "", "other.key", "past.value", "other.present", "present.value"))));
+  EXPECT_FALSE(accepts(model(good, good)));
+  EXPECT_FALSE(accepts(valid + valid));
+  EXPECT_FALSE(accepts({}));
+  EXPECT_FALSE(accepts(valid.substr(0, valid.size() - 1)));
+  EXPECT_FALSE(accepts(valid + ProtoBytes(20, "")));
+  EXPECT_FALSE(accepts(valid + ProtoBytes(25, "")));
+  EXPECT_FALSE(accepts(valid + "\x08" + std::string(9, '\x80') + "\x02"));
+}
+
+// The output names come from the protobuf framing of the graph, without parsing initializers.
 TEST(Qwen38MultiSlotConfigTest, TheOutputNamesOfTheModelFileAreReadWithoutParsingItsInitializers) {
   const auto dir = MakeScratchDir("onnx_outputs");
   const std::vector<std::string> outputs = {"logits", "present_mid.0.key", "state_update.1.conv_value", "next_tokens"};

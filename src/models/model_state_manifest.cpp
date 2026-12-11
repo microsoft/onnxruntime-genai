@@ -383,6 +383,37 @@ void ValidateStateUpdateSession(std::string_view group_label,
 
 }  // namespace
 
+Config::Model::Decoder::StateGroup ResolvePagedKeyValueGroup(const Config::Model::Decoder& decoder) {
+  if (!decoder.state_groups) {
+    StateGroup group;
+    group.kind = StateGroupKind::PagedKeyValue;
+    group.layer_ids.reserve(decoder.num_hidden_layers);
+    for (int layer_id = 0; layer_id < decoder.num_hidden_layers; ++layer_id) {
+      group.layer_ids.push_back(layer_id);
+    }
+    if (group.layer_ids.empty()) {
+      throw std::runtime_error("Dynamic batching requires at least one paged_kv decoder layer");
+    }
+    return group;
+  }
+
+  const StateGroup* paged_group = nullptr;
+  for (const auto& group : *decoder.state_groups) {
+    if (group.kind != StateGroupKind::PagedKeyValue) continue;
+    if (paged_group) {
+      throw std::runtime_error("Dynamic batching supports only one paged_kv decoder state group");
+    }
+    paged_group = &group;
+  }
+  if (!paged_group) {
+    throw std::runtime_error("Dynamic batching requires one paged_kv decoder state group");
+  }
+  if (paged_group->layer_ids.empty()) {
+    throw std::runtime_error("Dynamic batching requires a non-empty paged_kv decoder state group");
+  }
+  return *paged_group;
+}
+
 bool StateShapesCompatible(const std::vector<int64_t>& left,
                            const std::vector<int64_t>& right) {
   if (left.size() != right.size()) {
