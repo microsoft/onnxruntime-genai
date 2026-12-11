@@ -52,6 +52,8 @@ namespace {
     << "        --use_random_tokens requires --prompt_length.\n"
     << "    -g,--generation_length <number>\n"
     << "      Number of tokens to generate. Default: " << defaults.num_tokens_to_generate << "\n"
+    << "    --allow_eos\n"
+    << "      Allow early EOS in benchmark runs and report actual generated tokens. Requires batch size 1.\n"
     << "    -r,--repetitions <number>\n"
     << "      Number of times to repeat the benchmark. Default: " << defaults.num_iterations << "\n"
     << "    -w,--warmup <number>\n"
@@ -138,6 +140,9 @@ void VerifyOptions(const Options& opts) {
   if (opts.generator == "mtp" && (opts.profile_prefill || opts.profile_generation)) {
     throw std::runtime_error("Profiling is not supported with --generator mtp.");
   }
+  if (opts.allow_eos && opts.batch_size != 1) {
+    throw std::runtime_error("--allow_eos requires batch size 1.");
+  }
 }
 
 }  // namespace
@@ -184,6 +189,8 @@ Options ParseOptionsFromCommandLine(int argc, const char* const* argv) {
         prompt_num_tokens_or_content = ReadFileContent(next_arg(i));
       } else if (arg == "-g" || arg == "--generation_length") {
         opts.num_tokens_to_generate = ParseNumber<size_t>(next_arg(i));
+      } else if (arg == "--allow_eos") {
+        opts.allow_eos = true;
       } else if (arg == "-r" || arg == "--repetitions") {
         opts.num_iterations = ParseNumber<size_t>(next_arg(i));
       } else if (arg == "-w" || arg == "--warmup") {

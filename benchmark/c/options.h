@@ -23,6 +23,7 @@ struct Options {
   size_t num_warmup_iterations{1};
   int64_t max_length{0};
   bool verbose{};
+  bool allow_eos{};
   bool reuse_generator{};
   bool use_random_tokens{};
 

@@ -189,7 +189,20 @@ void WriteE2EStats(std::string_view label,
             << "\n";
 }
 
-static std::unique_ptr<OgaGeneratorParams> MakeGeneratorParams(const benchmark::Options& opts, const OgaModel& model, size_t num_tokens) {
+static void WriteActualThroughput(std::string_view label, const std::vector<Duration>& times, size_t tokens) {
+  const double elapsed_seconds =
+      std::chrono::duration<double>{std::accumulate(times.begin(), times.end(), Duration{0})}.count();
+  std::cout << label << ":\n\tgenerated tokens: " << tokens << "\n\tavg (tokens/s): ";
+  if (elapsed_seconds > 0) {
+    std::cout << static_cast<double>(tokens) / elapsed_seconds;
+  } else {
+    std::cout << "N/A";
+  }
+  std::cout << "\n";
+}
+
+static std::unique_ptr<OgaGeneratorParams> MakeGeneratorParams(const benchmark::Options& opts, const OgaModel& model,
+                                                              size_t num_tokens, bool allow_eos) {
   auto params = OgaGeneratorParams::Create(model);
   if (opts.max_length != -1) {
     auto max_length = num_tokens;
@@ -197,7 +210,9 @@ static std::unique_ptr<OgaGeneratorParams> MakeGeneratorParams(const benchmark::
       max_length = static_cast<size_t>(opts.max_length);
     params->SetSearchOption("max_length", static_cast<double>(max_length));
   }
-  params->SetSearchOption("min_length", static_cast<double>(num_tokens));
+  if (!allow_eos) {
+    params->SetSearchOption("min_length", static_cast<double>(num_tokens));
+  }
   if (opts.max_draft_tokens)
     params->SetSpeculativeNumber("max_draft_tokens", *opts.max_draft_tokens);
   if (opts.draft_confidence_threshold)
@@ -273,20 +288,20 @@ void RunBenchmark(const benchmark::Options& opts) {
   }
 
   const size_t num_tokens = num_prompt_tokens + opts.num_tokens_to_generate;
-  const auto generator_params = MakeGeneratorParams(opts, *model, num_tokens);
+  const auto generator_params = MakeGeneratorParams(opts, *model, num_tokens, opts.allow_eos);
 
   std::optional<Duration> generator_creation_latency;
-  auto make_generator = [&]() {
-    return use_mtp ? std::make_unique<BenchmarkGenerator>(OgaMtpGenerator::Create(*model, *mtp_model, *generator_params))
-                   : std::make_unique<BenchmarkGenerator>(OgaGenerator::Create(*model, *generator_params));
+  auto make_generator = [&](OgaGeneratorParams& params) {
+    return use_mtp ? std::make_unique<BenchmarkGenerator>(OgaMtpGenerator::Create(*model, *mtp_model, params))
+                   : std::make_unique<BenchmarkGenerator>(OgaGenerator::Create(*model, params));
   };
   auto create_generator = [&]() {
     if (generator_creation_latency.has_value()) {
-      return make_generator();
+      return make_generator(*generator_params);
     }
 
     const auto generator_creation_start = Clock::now();
-    auto result = make_generator();
+    auto result = make_generator(*generator_params);
     generator_creation_latency = Clock::now() - generator_creation_start;
     return result;
   };
@@ -296,17 +311,22 @@ void RunBenchmark(const benchmark::Options& opts) {
   // This avoids recreating the generator (and reallocating KV cache) each iteration.
   // Otherwise, create a fresh generator for each iteration.
   std::unique_ptr<BenchmarkGenerator> generator;
-  if (opts.reuse_generator) {
+  if (opts.reuse_generator && !(opts.allow_eos && need_generate_prompt)) {
     generator = create_generator();
   }
 
   if (need_generate_prompt) {
     // Use a generator to produce the prompt
+    std::unique_ptr<OgaGeneratorParams> prompt_params;
     std::unique_ptr<BenchmarkGenerator> temp_gen;
-    if (!opts.reuse_generator) {
+    if (opts.allow_eos) {
+      // Early EOS applies only to the measured workload, not to synthetic prompt construction.
+      prompt_params = MakeGeneratorParams(opts, *model, num_tokens, false);
+      temp_gen = make_generator(*prompt_params);
+    } else if (!opts.reuse_generator) {
       temp_gen = create_generator();
     }
-    auto* gen = opts.reuse_generator ? generator.get() : temp_gen.get();
+    auto* gen = temp_gen ? temp_gen.get() : generator.get();
 
     const char* const base_prompt = "A";
     auto base_prompt_sequences = OgaSequences::Create();
@@ -320,6 +340,9 @@ void RunBenchmark(const benchmark::Options& opts) {
     const auto output_sequence_length = gen->TokenCount();
     const auto* output_sequence_data = gen->GetSequenceData(0);
     prompt = std::string{tokenizer->Decode(output_sequence_data, output_sequence_length)};
+  }
+  if (opts.reuse_generator && !generator) {
+    generator = create_generator();
   }
 
   auto prompt_sequences = OgaSequences::Create();
@@ -390,8 +413,12 @@ void RunBenchmark(const benchmark::Options& opts) {
   // note: be sure to reserve enough to avoid vector reallocations in the measured code
   e2e_gen_times.reserve(opts.num_iterations);
   prompt_processing_times.reserve(opts.num_iterations);
-  token_gen_times.reserve(opts.num_iterations * (opts.num_tokens_to_generate - 1));
+  if (opts.num_tokens_to_generate > 0) {
+    token_gen_times.reserve(opts.num_iterations * (opts.num_tokens_to_generate - 1));
+  }
   sampling_times.reserve(opts.num_iterations * opts.num_tokens_to_generate);
+  size_t generated_tokens = 0;
+  size_t decode_tokens = 0;
 
   if (opts.verbose) std::cout << "Running iterations (" << opts.num_iterations << ")...\n";
 
@@ -429,6 +456,8 @@ void RunBenchmark(const benchmark::Options& opts) {
     const bool profile_prefill_now = profile_this_iter && opts.profile_prefill;
     const bool profile_generation_now = profile_this_iter && opts.profile_generation;
 
+    size_t prompt_token_count;
+    size_t decode_start_token_count;
     {
       Timing e2e_gen_timing{e2e_gen_times};
 
@@ -438,15 +467,20 @@ void RunBenchmark(const benchmark::Options& opts) {
         gen->AppendTokenSequences(*prompt_sequences);
       }
 
-      const size_t target_token_count = gen->TokenCount() + opts.num_tokens_to_generate;
-      bool generator_done = false;
+      prompt_token_count = gen->TokenCount();
+      decode_start_token_count = prompt_token_count;
+      const size_t target_token_count = prompt_token_count + opts.num_tokens_to_generate;
+      bool generator_done = opts.allow_eos && (opts.num_tokens_to_generate == 0 || gen->IsDone());
 
       ScopedProfilingRuntimeOption generation_profile_guard{gen, profile_generation_now, generation_profile_prefix};
 
-      {
+      if (!generator_done) {
         Timing sampling_timing{sampling_times};
         gen->GenerateNextToken();
         generator_done = gen->IsDone();
+      }
+      if (opts.allow_eos) {
+        decode_start_token_count = gen->TokenCount();
       }
 
       while (!generator_done && gen->TokenCount() < target_token_count) {
@@ -457,6 +491,11 @@ void RunBenchmark(const benchmark::Options& opts) {
           generator_done = gen->IsDone();
         }
       }
+    }
+    if (opts.allow_eos) {
+      const size_t final_token_count = gen->TokenCount();
+      generated_tokens += final_token_count - prompt_token_count;
+      decode_tokens += final_token_count - decode_start_token_count;
     }
 
 #ifdef _WIN32
@@ -477,7 +516,8 @@ void RunBenchmark(const benchmark::Options& opts) {
   {
     std::cout << "Batch size: " << opts.batch_size
               << ", prompt tokens: " << num_prompt_tokens
-              << ", tokens to generate: " << opts.num_tokens_to_generate
+              << (opts.allow_eos ? ", max new tokens per iteration: " : ", tokens to generate: ")
+              << opts.num_tokens_to_generate
               << "\n";
 
     using MillisecondsFp = std::chrono::duration<float, std::chrono::milliseconds::period>;
@@ -502,8 +542,16 @@ void RunBenchmark(const benchmark::Options& opts) {
 
     WritePerTokenStats("Prompt processing (time to first token)",
                        prompt_processing_stats, opts.batch_size * num_prompt_tokens);
-    WritePerTokenStats("Token generation", token_gen_stats, opts.batch_size);
-    WritePerTokenStats("Token sampling", sampling_stats, opts.batch_size);
+    if (opts.allow_eos) {
+      WriteActualThroughput("Token generation (excluding first token)", token_gen_times, decode_tokens);
+      if (sampling_stats.n != 0) {
+        WritePerTokenStats("Token sampling", sampling_stats, opts.batch_size);
+      }
+      WriteActualThroughput("E2E throughput", e2e_gen_times, generated_tokens);
+    } else {
+      WritePerTokenStats("Token generation", token_gen_stats, opts.batch_size);
+      WritePerTokenStats("Token sampling", sampling_stats, opts.batch_size);
+    }
     WriteE2EStats("E2E generation (entire generation loop)", e2e_gen_stats);
 
     auto human_bytes = [](uint64_t bytes) -> std::string {
