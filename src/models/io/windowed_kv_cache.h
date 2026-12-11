@@ -77,6 +77,7 @@ struct WindowedKeyValueCache : KeyValueCache {
   std::vector<LayerState> per_layer_states_;
 
   size_t input_index_{~0U}, output_index_{~0U};
+  int last_legacy_update_length_{0};
 
   ONNXTensorElementDataType type_;
 

@@ -392,6 +392,85 @@ TEST(KvCacheTests, DecoderOnlyPipelineDrainsAsyncPartialUpdateAcrossContinuation
 
   run_pipeline_case("right", "right");
   run_pipeline_case("left", "left");
+
+  // 5. Direct WindowedKeyValueCache::Update compatibility across prefill (width=3) -> decode (delta=1).
+  {
+    ScopedDir pkg{std::filesystem::temp_directory_path() / "ortgenai_windowed_kv_legacy_update"};
+    std::error_code ec;
+    std::filesystem::remove_all(pkg.path, ec);
+    std::filesystem::create_directories(pkg.path);
+    {
+      std::ofstream model_out(pkg.path / "backbone.onnx", std::ios::binary);
+      model_out.write(reinterpret_cast<const char*>(kWindowedKvGraph), sizeof(kWindowedKvGraph));
+    }
+    {
+      std::ofstream cfg_out(pkg.path / "genai_config.json", std::ios::binary);
+      cfg_out << R"({
+  "model": {
+    "type": "llama",
+    "vocab_size": 16,
+    "context_length": 6,
+    "pad_token_id": 0,
+    "bos_token_id": 0,
+    "eos_token_id": 15,
+    "decoder": {
+      "filename": "backbone.onnx",
+      "num_hidden_layers": 1,
+      "num_key_value_heads": 2,
+      "head_size": 2,
+      "sliding_window": {
+        "window_size": 3,
+        "pad_value": 0,
+        "alignment": "right",
+        "slide_key_value_cache": true,
+        "slide_inputs": true
+      },
+      "inputs": {
+        "input_ids": "input_ids",
+        "position_ids": "position_ids",
+        "attention_mask": "attention_mask",
+        "past_key_names": "past_key_values.%d.key",
+        "past_value_names": "past_key_values.%d.value"
+      },
+      "outputs": {
+        "logits": "logits",
+        "present_key_names": "present.%d.key",
+        "present_value_names": "present.%d.value"
+      }
+    }
+  },
+  "search": {
+    "do_sample": false,
+    "max_length": 6
+  }
+})";
+    }
+    struct DummyState : Generators::State {
+      using Generators::State::State;
+      Generators::DeviceSpan<float> Run(int, Generators::DeviceSpan<int32_t>&,
+                                        Generators::DeviceSpan<int32_t>) override { return {}; }
+    };
+    auto single_model = Generators::CreateModel(Generators::GetOrtEnv(), pkg.path.string().c_str());
+    auto single_params = std::make_shared<Generators::GeneratorParams>(*single_model);
+    DummyState dummy_state{*single_params, *single_model};
+    Generators::WindowedKeyValueCache cache{dummy_state};
+    cache.Add();
+
+    cache.Update({}, 3);
+    ASSERT_EQ(dummy_state.outputs_[0]->GetTensorTypeAndShapeInfo()->GetShape()[3], 3);
+    auto* out_key = dummy_state.outputs_[0]->GetTensorMutableData<uint8_t>();
+    out_key[0] = 7;
+    out_key[1] = 8;
+    out_key[2] = 9;
+
+    cache.Update({}, 4);
+    EXPECT_EQ(dummy_state.inputs_[0]->GetTensorTypeAndShapeInfo()->GetShape()[3], 5);
+    EXPECT_EQ(dummy_state.outputs_[0]->GetTensorTypeAndShapeInfo()->GetShape()[3], 1);
+    const auto* in_key = dummy_state.inputs_[0]->GetTensorData<uint8_t>();
+    EXPECT_EQ(in_key[2], 7);
+    EXPECT_EQ(in_key[3], 8);
+    EXPECT_EQ(in_key[4], 9);
+  }
 }
 
 }  // namespace

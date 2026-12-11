@@ -303,6 +303,7 @@ void WindowedKeyValueCache::PrepareLayer(size_t layer_idx, size_t next_input_wid
 }
 
 void WindowedKeyValueCache::Prepare(DeviceSpan<int32_t> /*beam_indices*/, int /*total_length*/, size_t next_input_width) {
+  last_legacy_update_length_ = 0;
   const bool needs_work = std::any_of(per_layer_states_.begin(), per_layer_states_.end(),
                                       [next_input_width](const LayerState& layer_state) {
                                         return layer_state.has_uncommitted_output ||
@@ -340,8 +341,17 @@ void WindowedKeyValueCache::Update(DeviceSpan<int32_t> beam_indices, int current
   if (current_length <= 0) {
     throw std::runtime_error("WindowedKeyValueCache requires a positive total_length");
   }
-  const size_t width = (current_length == 1) ? size_t{1} : configured_window_size_;
+  int incoming = current_length;
+  if (last_legacy_update_length_ > 0) {
+    if (current_length < last_legacy_update_length_) {
+      throw std::runtime_error("WindowedKeyValueCache received unsupported sequence length step");
+    }
+    OnRunComplete();
+    incoming = current_length - last_legacy_update_length_;
+  }
+  const size_t width = (incoming == 1) ? size_t{1} : configured_window_size_;
   Prepare(beam_indices, current_length, width);
+  last_legacy_update_length_ = current_length;
 }
 
 void WindowedKeyValueCache::PartialUpdate(DeviceSpan<int32_t> /*beam_indices*/, int /*total_length*/,
