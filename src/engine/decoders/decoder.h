@@ -61,6 +61,17 @@ struct DecoderIO : ModelIO {
   virtual Tensor* AuxHiddenStates() const { return nullptr; }
 
  protected:
+  // A device that cannot perform the cast must fail: continuing would feed an uninitialized
+  // destination buffer to sampling or to the model.
+  static void CastOrThrow(DeviceInterface& device, void* input, void* output,
+                          ONNXTensorElementDataType input_type, ONNXTensorElementDataType output_type,
+                          size_t element_count) {
+    if (!device.Cast(input, output, input_type, output_type, element_count)) {
+      throw std::runtime_error("The model device cannot cast tensor data from element type " +
+                               std::to_string(input_type) + " to " + std::to_string(output_type) + ".");
+    }
+  }
+
   ScheduledRequests& scheduled_requests_;
   std::shared_ptr<CacheManager> cache_manager_;
   std::unique_ptr<Tensor> logits_;

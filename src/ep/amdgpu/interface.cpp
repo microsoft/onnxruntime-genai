@@ -104,7 +104,7 @@ struct GpuMemory final : DeviceBuffer {
     if (!ort_allocator_)
       throw std::runtime_error("AMDGPU allocator not initialized");
 
-    // Opaque handle, so wrap the whole buffer and let CopyTensors do the copy.
+    // Whole-buffer copies map directly onto CopyTensors.
     if (strcmp(source.GetType(), device_label) == 0 && begin_source == 0 && begin_dest == 0) {
       // Full-buffer device-to-device copy.
       int64_t shape_val = static_cast<int64_t>(size_in_bytes);
@@ -127,7 +127,7 @@ struct GpuMemory final : DeviceBuffer {
       const std::vector<OrtValue*> dst_ptrs = {dst_tensor.get()};
       GetOrtEnv().CopyTensors(src_ptrs, dst_ptrs, nullptr);
     } else {
-      // Offset copies can't sub-buffer-view an opaque handle, so stage through CPU.
+      // Offset copies are staged through the CPU.
       CopyThroughCpu(*this, begin_dest, source, begin_source, size_in_bytes);
     }
   }
