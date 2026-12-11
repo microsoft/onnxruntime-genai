@@ -777,3 +777,154 @@ def test_calibrate_longrope_fixture_uses_sample_context(tmp_path, monkeypatch, t
     expected_scale = (target_seq - 1) * (2 if target_seq > 8 else 1) / 128.0
     np.testing.assert_allclose(scales["k_scales"], [[expected_scale]])
     np.testing.assert_allclose(scales["v_scales"], [[expected_scale]])
+
+
+class _FakeEmbeddingOutput:
+    def __init__(self, values):
+        self._values = values
+
+    def data_type(self):
+        return "tensor(float)"
+
+    def numpy(self):
+        return self._values
+
+
+class _FakeEmbeddingSession:
+    """CPU embedding stand-in: row ``i`` of the table is ``[i * 10, i * 10]``."""
+
+    def __init__(self, input_name, output_name):
+        self.input_name = input_name
+        self.output_name = output_name
+
+    def io_binding(self):
+        session = self
+
+        class _Binding:
+            def bind_cpu_input(self, name, values):
+                assert name == session.input_name
+                self.ids = values
+
+            def bind_output(self, name, device):
+                assert (name, device) == (session.output_name, "cpu")
+
+            def get_outputs(self):
+                return [_FakeEmbeddingOutput(np.repeat(self.ids.astype(np.float32)[:, None] * 10, 2, axis=1))]
+
+        return _Binding()
+
+    def run_with_iobinding(self, binding):
+        pass
+
+
+def test_calibrate_resolves_embedding_component_and_bindings_from_package_config(tmp_path, monkeypatch):
+    (tmp_path / "custom_embedding.onnx").write_bytes(b"graph")
+    (tmp_path / "genai_config.json").write_text(json.dumps({
+        "model": {
+            "decoder": {"inputs": {"inputs_embeds": "token_embeds"}},
+            "embedding": {
+                "filename": "custom_embedding.onnx",
+                "inputs": {"input_ids": "ids"},
+                "outputs": {"inputs_embeds": "embs"},
+            },
+        },
+        "engine": {"dynamic_batching": {"block_size": 2}},
+    }))
+    inputs = [
+        _FakeInput("token_embeds", ["tokens", 2], "tensor(float)"),
+        _FakeInput("cumulative_sequence_lengths", [2], "tensor(int32)"),
+        _FakeInput("past_sequence_lengths", [1], "tensor(int32)"),
+        _FakeInput("block_table", [1, "blocks"], "tensor(int32)"),
+        _FakeInput("past_keys_0", ["blocks", 2, 1, 4], "tensor(float)"),
+        _FakeInput("past_values_0", ["blocks", 2, 1, 4], "tensor(float)"),
+    ]
+    outputs = [types.SimpleNamespace(name=name) for name in ("present_keys_0", "present_values_0")]
+    fed_embeddings = []
+
+    def run(output_names, feeds):
+        assert "input_ids" not in feeds and "inputs_embeds" not in feeds
+        fed_embeddings.append(feeds["token_embeds"])
+        keys = np.full((2, 2, 1, 4), 2.0, dtype=np.float32)
+        return [keys, keys * 2]
+
+    decoder = _FakeSession(inputs, outputs, run)
+    opened = []
+
+    def make_session(path, *args, **kwargs):
+        opened.append((Path(path).name, kwargs.get("providers")))
+        return _FakeEmbeddingSession("ids", "embs") if Path(path).name == "custom_embedding.onnx" else decoder
+
+    monkeypatch.setitem(sys.modules, "onnxruntime", types.SimpleNamespace(
+        SessionOptions=types.SimpleNamespace,
+        InferenceSession=make_session,
+        get_available_providers=lambda: ["CPUExecutionProvider"],
+    ))
+    monkeypatch.setitem(sys.modules, "transformers", types.SimpleNamespace(
+        AutoTokenizer=types.SimpleNamespace(from_pretrained=lambda path: _FakeTokenizer()),
+    ))
+    monkeypatch.setattr(kvc, "run_calibration_batch", lambda session, names, feeds: session.run(names, feeds))
+    kvc.calibrate_kv_scales(
+        str(tmp_path / "model.onnx"), "tokenizer", str(tmp_path / "scales.json"), method="minmax",
+        target_seq=3, num_seqs=1, k_rotary_envelope=False,
+    )
+    assert opened[1] == ("custom_embedding.onnx", ["CPUExecutionProvider"])
+    assert len(fed_embeddings) == 1
+    np.testing.assert_array_equal(fed_embeddings[0], [[0, 0], [10, 10], [20, 20]])
+
+
+def test_torch_cache_backend_requires_a_working_device_and_selection_is_scoped(tmp_path, monkeypatch):
+    class _Probe:
+        def __init__(self, fail):
+            self.fail = fail
+            self.value = 1.0
+
+        def add_(self, amount):
+            if self.fail:
+                raise RuntimeError("no kernel image is available for execution on the device")
+            self.value += amount
+
+        def item(self):
+            return self.value
+
+    def fake_torch(available, count, fail_kernel=False):
+        torch = types.ModuleType("torch")
+        torch.cuda = types.SimpleNamespace(is_available=lambda: available, device_count=lambda: count)
+        torch.ones = lambda *args, **kwargs: _Probe(fail_kernel)
+        return torch
+
+    monkeypatch.setitem(sys.modules, "torch", fake_torch(available=False, count=0))
+    assert kvc._usable_torch_cuda(0) is None
+    monkeypatch.setitem(sys.modules, "torch", fake_torch(available=True, count=1))
+    assert kvc._usable_torch_cuda(1) is None  # The session's device is not visible to torch.
+    monkeypatch.setitem(sys.modules, "torch", fake_torch(available=True, count=2, fail_kernel=True))
+    assert kvc._usable_torch_cuda(1) is None  # Imported, but cannot run on this architecture.
+    working = fake_torch(available=True, count=2)
+    monkeypatch.setitem(sys.modules, "torch", working)
+    assert kvc._usable_torch_cuda(1) is working
+
+    session = types.SimpleNamespace(
+        get_provider_options=lambda: {"CUDAExecutionProvider": {"device_id": "1"}, "CPUExecutionProvider": {}}
+    )
+    assert kvc._session_cuda_device_id(session) == 1
+    assert kvc._session_cuda_device_id(types.SimpleNamespace(get_provider_options=dict)) == 0
+
+    # DLL search directories exist only for the duration of one calibration.
+    assert not hasattr(kvc, "_WIN_DLL_HANDLES")
+    handles = []
+
+    class _Handle:
+        closed = False
+
+        def close(self):
+            self.closed = True
+
+    def add_dll_directory(path):
+        handles.append(_Handle())
+        return handles[-1]
+
+    monkeypatch.setattr(kvc.os, "name", "nt")
+    monkeypatch.setattr(kvc.os, "add_dll_directory", add_dll_directory, raising=False)
+    monkeypatch.setattr(kvc, "_windows_cuda_dll_candidates", lambda plugin_dll: [str(tmp_path)])
+    with kvc._windows_cuda_dll_directories():
+        assert len(handles) == 1 and not handles[0].closed
+    assert handles[0].closed
