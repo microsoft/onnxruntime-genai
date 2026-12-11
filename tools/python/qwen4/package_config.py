@@ -72,3 +72,26 @@ def migrate_qwen4_graph_config(qwen: dict) -> list[str]:
 
 
 migrate_qwen38_graph_config = migrate_qwen4_graph_config
+
+GRAPH_SECTION = "qwen4_graph"
+LEGACY_GRAPH_SECTION = "qwen38_graph"
+MODEL_TYPE = "qwen4_graph"
+LEGACY_MODEL_TYPES = ("qwen38_flash_graph", "qwen4_flash_graph")
+
+
+def normalize_qwen4_graph_section(model_sec: dict) -> list[str]:
+    """Renames the legacy `qwen38_graph` section and model types of `model_sec`, a `model` object, in place.
+
+    Builders call this before they set any `qwen4_graph` key, so an output never carries both spellings (the engine rejects
+    that). A `model` object that already has both is rejected rather than resolved by key order.
+    """
+    changes: list[str] = []
+    if LEGACY_GRAPH_SECTION in model_sec:
+        if GRAPH_SECTION in model_sec:
+            raise ValueError(f"model cannot configure both {GRAPH_SECTION} and {LEGACY_GRAPH_SECTION}")
+        model_sec[GRAPH_SECTION] = model_sec.pop(LEGACY_GRAPH_SECTION)
+        changes.append(f"renamed model.{LEGACY_GRAPH_SECTION} to model.{GRAPH_SECTION}")
+    if model_sec.get("type") in LEGACY_MODEL_TYPES:
+        changes.append(f"renamed model.type {model_sec['type']} to {MODEL_TYPE}")
+        model_sec["type"] = MODEL_TYPE
+    return changes

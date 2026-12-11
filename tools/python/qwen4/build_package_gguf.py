@@ -72,7 +72,7 @@ from build_package import (  # noqa: E402
     make_ext_init,
 )
 from gdn_mixer import apply_gdn_mixer_to_package  # noqa: E402
-from package_config import migrate_qwen4_graph_config  # noqa: E402
+from package_config import migrate_qwen4_graph_config, normalize_qwen4_graph_section  # noqa: E402
 from package_io import (  # noqa: E402
     GGML_TYPE_INFO,
     GGUF_DRAFTER_SESSION_OPTIONS,
@@ -263,10 +263,7 @@ def configure_gguf_genai_config(
         draft_so.update(GGUF_DRAFTER_SESSION_OPTIONS)
 
     prefill_chunk_long = int(RC5_PREFILL_CONFIG["chunk"])
-    if "qwen38_graph" in model_sec and "qwen4_graph" not in model_sec:
-        model_sec["qwen4_graph"] = model_sec.pop("qwen38_graph")
-    if model_sec.get("type") in ("qwen38_flash_graph", "qwen4_flash_graph"):
-        model_sec["type"] = "qwen4_graph"
+    normalize_qwen4_graph_section(model_sec)
     qwen = model_sec.get("qwen4_graph")
     if isinstance(qwen, dict):
         migrate_qwen4_graph_config(qwen)

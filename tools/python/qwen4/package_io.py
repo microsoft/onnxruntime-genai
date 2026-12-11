@@ -21,6 +21,7 @@ import numpy as np
 import onnx
 import torch
 from onnx import TensorProto, helper, numpy_helper
+from package_config import normalize_qwen4_graph_section
 from rope import ContextCapacity
 
 ALIGN = 4096
@@ -1670,10 +1671,7 @@ def apply_clean_package_config(config: dict, *, tactic_cache_dir: Path | None = 
       does not write `.matmulnbits_fpa_intb.tsv` or `.tsv.lock` sidecar files into the model package directory.
     """
     model_sec = config.setdefault("model", {})
-    if "qwen38_graph" in model_sec and "qwen4_graph" not in model_sec:
-        model_sec["qwen4_graph"] = model_sec.pop("qwen38_graph")
-    if model_sec.get("type") in ("qwen38_flash_graph", "qwen4_flash_graph"):
-        model_sec["type"] = "qwen4_graph"
+    normalize_qwen4_graph_section(model_sec)
     qwen = model_sec.get("qwen4_graph")
     if isinstance(qwen, dict):
         qwen["plane_library"] = ""

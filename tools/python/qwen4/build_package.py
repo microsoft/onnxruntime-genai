@@ -46,7 +46,7 @@ import numpy as np
 import onnx
 import torch
 from onnx import TensorProto, helper, numpy_helper
-from package_config import migrate_qwen4_graph_config
+from package_config import migrate_qwen4_graph_config, normalize_qwen4_graph_section
 from package_io import (
     ALIGN,
     CONTEXT_TIERS,
@@ -1851,7 +1851,7 @@ def default_base_genai_config(
                 },
             },
             "qwen4_graph": {
-                "plane_library": "provider/libqwen4_plane.so",
+                "plane_library": PACKAGED_PLANE_LIBRARY,
                 "ple_table": "ple_table.txt",
                 "kv_capacity": 33032,
                 "warmup": True,
@@ -2588,6 +2588,8 @@ def configure_rc5_genai_config(
     profiles then do not request one.
     """
     model_sec = config.setdefault("model", {})
+    # Before any qwen4_graph override below: otherwise a legacy qwen38_graph section would survive next to it.
+    changes: list[str] = normalize_qwen4_graph_section(model_sec)
     dec_sec = model_sec.setdefault("decoder", {})
     if arch is not None:
         dec_sec["num_attention_heads"] = arch.num_attention_heads
@@ -2612,12 +2614,7 @@ def configure_rc5_genai_config(
     ):
         model_sec["context_length"] = max_context_length
 
-    if "qwen38_graph" in model_sec and "qwen4_graph" not in model_sec:
-        model_sec["qwen4_graph"] = model_sec.pop("qwen38_graph")
-    if model_sec.get("type") in ("qwen38_flash_graph", "qwen4_flash_graph"):
-        model_sec["type"] = "qwen4_graph"
     qwen = model_sec.get("qwen4_graph")
-    changes: list[str] = []
     if isinstance(qwen, dict):
         changes.extend(migrate_qwen4_graph_config(qwen))
         if parallel_devices is not None:
@@ -2755,6 +2752,8 @@ DEFAULT_ORT_LIB_DIRS: tuple[Path, ...] = (
     Path("/home/tianlei/git/onnxruntime-qmoe-shared-direct/build/Linux/Release"),
 )
 DEFAULT_PLANE_LIB_CANDIDATES: tuple[Path, ...] = ()
+# Where a non-clean package carries the standalone plane (--plane-lib), relative to the package.
+PACKAGED_PLANE_LIBRARY = "provider/libqwen4_plane.so"
 
 
 def _resolve_tokenizer_file(hf_dir: Path | None, filename: str, fallback_dir: Path | None = None) -> Path | None:
@@ -3829,11 +3828,14 @@ def build_rc5_package(
         if provider_lib is not None and provider_lib.is_file():
             shutil.copy2(provider_lib.resolve(), out_pkg / "provider" / provider_lib.name)
         if plane_lib is not None and plane_lib.is_file():
-            shutil.copy2(plane_lib.resolve(), out_pkg / "provider" / "libqwen4_plane.so")
-        elif not (out_pkg / "provider" / "libqwen4_plane.so").exists():
+            shutil.copy2(plane_lib.resolve(), out_pkg / PACKAGED_PLANE_LIBRARY)
+            # A --base-pkg config can name another plane binary (e.g. a legacy libqwen38_plane.so copied along with
+            # provider/*); point it at the replacement that was just emitted.
+            config["model"].setdefault("qwen4_graph", {})["plane_library"] = PACKAGED_PLANE_LIBRARY
+        elif not (out_pkg / PACKAGED_PLANE_LIBRARY).exists():
             for cand_plane in DEFAULT_PLANE_LIB_CANDIDATES:
                 if cand_plane.is_file():
-                    shutil.copy2(cand_plane.resolve(), out_pkg / "provider" / "libqwen4_plane.so")
+                    shutil.copy2(cand_plane.resolve(), out_pkg / PACKAGED_PLANE_LIBRARY)
                     break
 
     if resolved_profile is not None and not (out_pkg / EXPERT_PROFILE_NAME).exists():
@@ -4209,7 +4211,9 @@ def export_clean_package(
         config["model"]["dflash2"] = json.loads(json.dumps(src_model_sec["dflash2"]))
     else:
         config["model"].pop("dflash2", None)
-    src_qwen = src_model_sec.get("qwen4_graph") if isinstance(src_model_sec.get("qwen4_graph"), dict) else src_model_sec.get("qwen38_graph")
+    src_model_sec = json.loads(json.dumps(src_model_sec))
+    normalize_qwen4_graph_section(src_model_sec)
+    src_qwen = src_model_sec.get("qwen4_graph")
     if isinstance(src_qwen, dict):
         config["model"]["qwen4_graph"] = json.loads(json.dumps(src_qwen))
     config["model"]["decoder"]["filename"] = dec_filename
