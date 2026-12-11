@@ -3,6 +3,10 @@
 
 #pragma once
 
+#if defined(__APPLE__) && defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 #include "smartptrs.h"
 
 namespace Generators {
@@ -11,7 +15,8 @@ namespace Generators {
 // Device implementations may stage their views to CPU, call this helper, and copy the completed
 // destination rows back.
 inline void ReplayStateUpdatesOnCpu(
-    const StateUpdateReplayDesc* descriptors, size_t count) {
+    const StateUpdateReplayDesc* descriptors, size_t count,
+    [[maybe_unused]] bool use_arm_simd = false) {
   for (size_t descriptor_index = 0; descriptor_index < count; ++descriptor_index) {
     const auto& descriptor = descriptors[descriptor_index];
     if (descriptor.kind == StateUpdateReplayKind::Snapshot) {
@@ -109,9 +114,34 @@ inline void ReplayStateUpdatesOnCpu(
       const uint64_t key_head =
           value_head * descriptor.key_head_count / descriptor.channel_count;
       for (uint64_t value_index = 0; value_index < descriptor.state_width; ++value_index) {
-        for (uint64_t key_index = 0; key_index < descriptor.key_width; ++key_index) {
-          const uint64_t state_index =
-              (value_head * descriptor.state_width + value_index) * descriptor.key_width + key_index;
+        const uint64_t state_row =
+            (value_head * descriptor.state_width + value_index) * descriptor.key_width;
+        uint64_t key_index = 0;
+#if defined(__APPLE__) && defined(__aarch64__)
+        if (use_arm_simd) {
+          const uint64_t vector_end = descriptor.key_width & ~uint64_t{15};
+          for (; key_index < vector_end; key_index += 16) {
+            auto state = vld1q_f32_x4(source + state_row + key_index);
+            for (uint32_t transition = 0; transition < descriptor.kept_count; ++transition) {
+              const uint64_t transition_head =
+                  static_cast<uint64_t>(transition) * descriptor.channel_count + value_head;
+              const float d = decay[transition_head];
+              const float dv = delta[transition_head * descriptor.state_width + value_index];
+              const uint64_t key_row =
+                  (static_cast<uint64_t>(transition) * descriptor.key_head_count + key_head) *
+                  descriptor.key_width;
+              const auto keys = vld1q_f32_x4(key + key_row + key_index);
+              for (size_t lane_group = 0; lane_group < 4; ++lane_group) {
+                state.val[lane_group] =
+                    vfmaq_n_f32(vmulq_n_f32(state.val[lane_group], d), keys.val[lane_group], dv);
+              }
+            }
+            vst1q_f32_x4(destination + state_row + key_index, state);
+          }
+        }
+#endif
+        for (; key_index < descriptor.key_width; ++key_index) {
+          const uint64_t state_index = state_row + key_index;
           float state = source[state_index];
           for (uint32_t transition = 0; transition < descriptor.kept_count; ++transition) {
             state *= decay[static_cast<uint64_t>(transition) * descriptor.channel_count + value_head];
