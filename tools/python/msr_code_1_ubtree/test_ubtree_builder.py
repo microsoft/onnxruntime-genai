@@ -1,6 +1,6 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
-"""Unit tests for UBTreeBuilder and UBTree package graph patching."""
+"""Unit tests for UBTreeBuilder and UBTree package assembly."""
 
 from __future__ import annotations
 
@@ -22,13 +22,14 @@ sys.path.insert(0, str(REPO_ROOT / "src" / "python" / "py" / "models"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from build_packages_ubtree import (  # noqa: E402
-    GDN_TRANSITION_WIDTH,
+    EXPECTED_TREE_OP_COUNTS,
+    TREE_PARENT_IDS_INPUT_INDEX,
     link_onnx_with_external_data,
     main,
     make_exl3_ubtree_graphs,
     make_ubtree_dflash2_config_section,
-    resize_state_update_capacity,
-    update_decoder_state_capacity,
+    require_tree_target,
+    require_tree_target_config,
     wire_int4_lm_head_onto_ubtree,
 )
 from builders.ubtree import UBTreeBuilder  # noqa: E402
@@ -198,16 +199,21 @@ def test_config_helpers() -> None:
     cfg = {
         "model": {
             "decoder": {
-                "inputs": {},
-                "state_update_capacity": 7,
-                "state_groups": [{"state_update": {"capacity": 7}}],
+                "inputs": {"tree_parent_ids": "tree_parent_ids"},
+                "state_update_capacity": 32,
+                "state_groups": [{"kind": "paged_kv"}, {"state_update": {"capacity": 32}}],
             }
         }
     }
-    update_decoder_state_capacity(cfg, capacity=32)
-    assert cfg["model"]["decoder"]["inputs"]["tree_parent_ids"] == "tree_parent_ids"
-    assert cfg["model"]["decoder"]["state_update_capacity"] == 32
-    assert cfg["model"]["decoder"]["state_groups"][0]["state_update"]["capacity"] == 32
+    require_tree_target_config(cfg)
+    stale = json.loads(json.dumps(cfg))
+    stale["model"]["decoder"]["state_groups"][1]["state_update"]["capacity"] = 7
+    with pytest.raises(ValueError, match="tree_verification=true"):
+        require_tree_target_config(stale)
+    unbound = json.loads(json.dumps(cfg))
+    del unbound["model"]["decoder"]["inputs"]["tree_parent_ids"]
+    with pytest.raises(ValueError, match="tree_parent_ids"):
+        require_tree_target_config(unbound)
 
     sec = make_ubtree_dflash2_config_section("ubtree.onnx", [], tree_budget=15, tree_budget_mb=7)
     assert sec["is_ubtree"] is True
@@ -237,9 +243,12 @@ def _tensor(name: str, array: np.ndarray) -> onnx.TensorProto:
     return numpy_helper.from_array(array, name)
 
 
-def _make_base_ubtree(pkg: Path, rng: np.random.Generator) -> np.ndarray:
+def _make_base_ubtree(
+    pkg: Path, rng: np.random.Generator, io_dtype: int = TensorProto.FLOAT16, own: np.ndarray | None = None
+) -> np.ndarray:
     """Tiny UBTree graph whose LM head still points at unresolved target weight names."""
-    own = rng.standard_normal((4, 4)).astype(np.float32)
+    if own is None:
+        own = rng.standard_normal((4, 4)).astype(np.float32)
     nodes = [
         helper.make_node("MatMul", ["aux_hidden_states", "ubtree.own"], ["h"], name="/ubtree/fc"),
         helper.make_node(
@@ -257,10 +266,10 @@ def _make_base_ubtree(pkg: Path, rng: np.random.Generator) -> np.ndarray:
     model = _make_model(
         nodes,
         [
-            helper.make_tensor_value_info("aux_hidden_states", TensorProto.FLOAT16, ["n", 4]),
-            helper.make_tensor_value_info("inputs_embeds", TensorProto.FLOAT16, ["n", 4]),
+            helper.make_tensor_value_info("aux_hidden_states", io_dtype, ["n", 4]),
+            helper.make_tensor_value_info("inputs_embeds", io_dtype, ["n", 4]),
         ],
-        [helper.make_tensor_value_info("logits", TensorProto.FLOAT16, ["n", 8])],
+        [helper.make_tensor_value_info("logits", io_dtype, ["n", 8])],
         [_tensor("ubtree.own", own)],
     )
     _save_external(model, pkg / "ubtree.onnx", "ubtree.onnx.data")
@@ -273,26 +282,36 @@ def _shared_bytes(pkg: Path, record: dict) -> bytes:
         return f.read(int(record["length"]))
 
 
-def test_resize_state_update_capacity_resizes_deferred_inputs() -> None:
-    graph = helper.make_graph(
-        [],
-        "g",
-        [
-            helper.make_tensor_value_info("past_state_update.0.conv_value", TensorProto.FLOAT16, ["b", 8, 16]),
-            helper.make_tensor_value_info("past_state_update.0.recurrent_capsule", TensorProto.FLOAT, ["b", 8]),
-        ],
-        [
-            helper.make_tensor_value_info("state_update.0.conv_value", TensorProto.FLOAT16, ["b", 8, 16]),
-            helper.make_tensor_value_info("state_update.0.recurrent_capsule", TensorProto.FLOAT, ["b", 8]),
-        ],
-        value_info=[helper.make_tensor_value_info("past_state_update.0.conv_value", TensorProto.FLOAT16, None)],
-    )
-    resize_state_update_capacity(graph, 32)
-    for value in [*graph.input, *graph.output]:
-        dim = value.type.tensor_type.shape.dim[1].dim_value
-        expected = 32 if value.name.endswith(".conv_value") else 32 * GDN_TRANSITION_WIDTH
-        assert dim == expected, value.name
-    assert len(graph.value_info) == 0
+def _tree_target(path: Path, *, capacity: int = 32, unbound_op: str | None = None, tree_input: bool = True) -> Path:
+    nodes = []
+    for op_type, count in EXPECTED_TREE_OP_COUNTS.items():
+        index = TREE_PARENT_IDS_INPUT_INDEX[op_type]
+        for i in range(count):
+            inputs = ["x"] + [""] * (index - 1) + ["tree_parent_ids"]
+            if op_type == unbound_op and i == count - 1:
+                inputs = inputs[:-1]
+            attrs = {} if op_type == "PagedAttention" else {"state_update_capacity": capacity}
+            nodes.append(
+                helper.make_node(
+                    op_type, inputs, [f"{op_type}.{i}"], name=f"/{op_type}/{i}", domain="com.microsoft", **attrs
+                )
+            )
+    inputs = [helper.make_tensor_value_info("x", TensorProto.FLOAT16, ["num_tokens", 4])]
+    if tree_input:
+        inputs.append(helper.make_tensor_value_info("tree_parent_ids", TensorProto.INT32, ["num_tokens"]))
+    outputs = [helper.make_tensor_value_info(node.output[0], TensorProto.FLOAT16, None) for node in nodes]
+    onnx.save_model(_make_model(nodes, inputs, outputs, []), str(path))
+    return path
+
+
+def test_require_tree_target_accepts_builder_export_and_rejects_untreed_graphs(tmp_path) -> None:
+    require_tree_target(_tree_target(tmp_path / "ok.onnx"))
+    with pytest.raises(ValueError, match="tree_verification=true"):
+        require_tree_target(_tree_target(tmp_path / "no_input.onnx", tree_input=False))
+    with pytest.raises(ValueError, match="does not read tree_parent_ids at input 13"):
+        require_tree_target(_tree_target(tmp_path / "unbound.onnx", unbound_op="GatedDeltaNet"))
+    with pytest.raises(ValueError, match="captures 7 state updates"):
+        require_tree_target(_tree_target(tmp_path / "small.onnx", capacity=7))
 
 
 def test_int4_and_exl3_packages_reload_external_tensors(tmp_path) -> None:
@@ -364,12 +383,24 @@ def test_int4_and_exl3_packages_reload_external_tensors(tmp_path) -> None:
         [_tensor("lm_head.trellis", trellis), _tensor("lm_head.suh", suh), _tensor("lm_head.svh", svh)],
     )
     _save_external(exl3_target, exl3 / "model_int8kv.onnx", "exl3_small_weights.data")
-    (exl3 / "ubtree.onnx.data").write_bytes((int4 / "ubtree.onnx.data").read_bytes())
+    # The FP16 drafter keeps the INT4 package's weights; the BF16 drafter is its own BF16-I/O export.
+    (exl3 / "ubtree_fp16.onnx.data").write_bytes((int4 / "ubtree.onnx.data").read_bytes())
+    _make_base_ubtree(exl3, rng, io_dtype=TensorProto.BFLOAT16, own=own)
 
-    exl3_shared = make_exl3_ubtree_graphs(int4 / "ubtree.onnx", exl3 / "model_int8kv.onnx", exl3)
+    with pytest.raises(ValueError, match="aux_hidden_states"):
+        make_exl3_ubtree_graphs(exl3 / "ubtree.onnx", exl3 / "ubtree.onnx", exl3 / "model_int8kv.onnx", exl3)
+    exl3_shared = make_exl3_ubtree_graphs(int4 / "ubtree.onnx", exl3 / "ubtree.onnx", exl3 / "model_int8kv.onnx", exl3)
 
     expected = {"lm_head.trellis": trellis, "lm_head.suh": suh, "lm_head.svh": svh}
-    for name in ("ubtree_fp16.onnx", "ubtree.onnx"):
+    for name, io_dtype, data_file in (
+        ("ubtree_fp16.onnx", TensorProto.FLOAT16, "ubtree_fp16.onnx.data"),
+        ("ubtree.onnx", TensorProto.BFLOAT16, "ubtree.onnx.data"),
+    ):
+        unloaded = onnx.load(str(exl3 / name), load_external_data=False).graph
+        own_init = next(i for i in unloaded.initializer if i.name == "ubtree.own")
+        assert {e.key: e.value for e in own_init.external_data}["location"] == data_file
+        assert {i.name: i.type.tensor_type.elem_type for i in unloaded.input}["aux_hidden_states"] == io_dtype
+        assert not any(n.op_type == "Cast" for n in unloaded.node)
         graph = onnx.load(str(exl3 / name)).graph
         inits = {i.name: numpy_helper.to_array(i) for i in graph.initializer}
         assert not any(n.startswith("lm_head.MatMul.") for n in inits)

@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
-"""Build Qwen3.8-27B / MSR-Code-1 + UBTree ONNX Runtime GenAI model packages."""
+"""Build Qwen3.8-27B / MSR-Code-1 + UBTree ONNX Runtime GenAI model packages.
+
+The source target packages must already be exported for tree verification (model builder options
+``use_paged_attention=true state_update_capacity=32 tree_verification=true``); this tool checks that
+contract, adds the UBTree drafters, and never edits the target graph or its decoder bindings.
+"""
 
 from __future__ import annotations
 
 import argparse
 import copy
+import filecmp
 import json
 import os
 import shutil
@@ -26,11 +32,17 @@ GENAI_PY_MODELS = Path(__file__).resolve().parents[3] / "src" / "python" / "py" 
 if str(GENAI_PY_MODELS) not in sys.path:
     sys.path.insert(0, str(GENAI_PY_MODELS))
 
+from builders.base import TREE_PARENT_IDS_INPUT_INDEX  # noqa: E402
 from builders.ubtree import UBTreeBuilder  # noqa: E402
 from qwen38_flash_next.package_paths import reject_output_overlap  # noqa: E402
 
 STATE_UPDATE_CAPACITY = 32
-GDN_TRANSITION_WIDTH = 48 + 16 * 128 + 48 * 128  # 8240 floats per transition
+# Qwen3.8-27B / MSR-Code-1: 16 full-attention layers and 48 linear-attention layers.
+EXPECTED_TREE_OP_COUNTS = {"PagedAttention": 16, "VarlenCausalConvWithState": 48, "GatedDeltaNet": 48}
+TARGET_EXPORT_HINT = (
+    "export the target with the model builder options "
+    f"use_paged_attention=true state_update_capacity={STATE_UPDATE_CAPACITY} tree_verification=true"
+)
 
 
 def link_or_copy(src: Path, dst: Path) -> None:
@@ -42,18 +54,12 @@ def link_or_copy(src: Path, dst: Path) -> None:
         shutil.copy2(src, dst)
 
 
-def set_int_attr(node: onnx.NodeProto, attr_name: str, val: int) -> None:
-    for a in node.attribute:
-        if a.name == attr_name:
-            a.i = int(val)
-            return
-    node.attribute.append(helper.make_attribute(attr_name, int(val)))
-
-
-def ensure_input_at(node: onnx.NodeProto, idx: int, name: str) -> None:
-    while len(node.input) <= idx:
-        node.input.append("")
-    node.input[idx] = name
+def share_identical_file(path: Path, existing: Path) -> bool:
+    """Replace ``path`` with a link to ``existing`` when both hold the same bytes."""
+    if path.stat().st_size != existing.stat().st_size or not filecmp.cmp(path, existing, shallow=False):
+        return False
+    link_or_copy(existing, path)
+    return True
 
 
 def external_data_info(tensor: onnx.TensorProto) -> dict[str, str]:
@@ -160,69 +166,92 @@ def retarget_lm_head(
     return copied
 
 
-def resize_state_update_capacity(graph: onnx.GraphProto, capacity: int) -> None:
-    """Resize captured ``state_update.*`` outputs and the matching deferred ``past_state_update.*`` inputs."""
-    for value in [*graph.output, *graph.input]:
-        name = value.name
-        if not name.startswith(("state_update.", "past_state_update.")):
+def relocate_external_data(model: onnx.ModelProto, old_location: str, new_location: str) -> None:
+    """Point every initializer stored in ``old_location`` at ``new_location`` instead."""
+    for tensor in model.graph.initializer:
+        if tensor.data_location != TensorProto.EXTERNAL:
             continue
-        dims = value.type.tensor_type.shape.dim
-        if name.endswith(".conv_value") and len(dims) == 3:
-            dims[1].ClearField("dim_param")
-            dims[1].dim_value = capacity
-        elif name.endswith(".recurrent_capsule") and len(dims) == 2:
-            dims[1].ClearField("dim_param")
-            dims[1].dim_value = capacity * GDN_TRANSITION_WIDTH
-
-    # Remove any internal value_info with stale capacity shapes
-    kept_vi = [vi for vi in graph.value_info if not vi.name.startswith(("state_update.", "past_state_update."))]
-    del graph.value_info[:]
-    graph.value_info.extend(kept_vi)
+        for entry in tensor.external_data:
+            if entry.key == "location" and entry.value == old_location:
+                entry.value = new_location
 
 
-def patch_target_onnx(src_onnx: Path, dst_onnx: Path, capacity: int = STATE_UPDATE_CAPACITY) -> None:
-    model = onnx.load(str(src_onnx), load_external_data=False)
-    g = model.graph
+def require_tree_target(onnx_path: Path, capacity: int = STATE_UPDATE_CAPACITY) -> None:
+    """Fail unless the target graph was exported for UBTree tree verification.
 
-    if not any(inp.name == "tree_parent_ids" for inp in g.input):
-        g.input.append(helper.make_tensor_value_info("tree_parent_ids", TensorProto.INT32, ["num_tokens"]))
+    The model builder's ``tree_verification`` option declares ``tree_parent_ids`` and binds it to every
+    tree-aware op; this package tool only checks that contract and never edits the target graph.
+    """
+    graph = onnx.load(str(onnx_path), load_external_data=False).graph
+    tree_input = next((value for value in graph.input if value.name == "tree_parent_ids"), None)
+    if (
+        tree_input is None
+        or tree_input.type.tensor_type.elem_type != TensorProto.INT32
+        or len(tree_input.type.tensor_type.shape.dim) != 1
+    ):
+        raise ValueError(f"{onnx_path}: missing the int32 rank-1 tree_parent_ids input; {TARGET_EXPORT_HINT}")
 
-    n_pa, n_conv, n_gdn = 0, 0, 0
-    for node in g.node:
-        if node.op_type == "PagedAttention":
-            ensure_input_at(node, 23, "tree_parent_ids")
-            n_pa += 1
-        elif node.op_type == "VarlenCausalConvWithState":
-            set_int_attr(node, "state_update_capacity", capacity)
-            ensure_input_at(node, 13, "tree_parent_ids")
-            n_conv += 1
-        elif node.op_type == "GatedDeltaNet":
-            set_int_attr(node, "state_update_capacity", capacity)
-            ensure_input_at(node, 13, "tree_parent_ids")
-            n_gdn += 1
-
-    if (n_pa, n_conv, n_gdn) != (16, 48, 48):
-        raise RuntimeError(f"{src_onnx}: expected (16, 48, 48) ops, got {(n_pa, n_conv, n_gdn)}")
-
-    resize_state_update_capacity(g, capacity)
-
-    onnx.save_model(model, str(dst_onnx), save_as_external_data=False)
-    print(f"  Patched target graph: {dst_onnx.name} (capacity={capacity}, tree_parent_ids wired)")
+    counts = dict.fromkeys(TREE_PARENT_IDS_INPUT_INDEX, 0)
+    for node in graph.node:
+        index = TREE_PARENT_IDS_INPUT_INDEX.get(node.op_type)
+        if index is None:
+            continue
+        counts[node.op_type] += 1
+        if len(node.input) <= index or node.input[index] != "tree_parent_ids":
+            raise ValueError(f"{onnx_path}: {node.name} does not read tree_parent_ids at input {index}")
+        if node.op_type != "PagedAttention":
+            attrs = {attr.name: helper.get_attribute_value(attr) for attr in node.attribute}
+            if attrs.get("state_update_capacity") != capacity:
+                raise ValueError(
+                    f"{onnx_path}: {node.name} captures {attrs.get('state_update_capacity', 0)} state updates, "
+                    f"not {capacity}; {TARGET_EXPORT_HINT}"
+                )
+    if counts != EXPECTED_TREE_OP_COUNTS:
+        raise ValueError(f"{onnx_path}: expected tree-aware ops {EXPECTED_TREE_OP_COUNTS}, got {counts}")
 
 
-def build_ubtree_base_int4(out_dir: Path, ubtree_ckpt: Path, target_bf16_dir: Path, embed_weight) -> None:
+def require_tree_target_config(cfg: dict, capacity: int = STATE_UPDATE_CAPACITY) -> None:
+    """Fail unless the target genai_config binds tree_parent_ids and the UBTree state-update capacity."""
+    decoder = cfg["model"]["decoder"]
+    if decoder.get("inputs", {}).get("tree_parent_ids") != "tree_parent_ids":
+        raise ValueError(f"genai_config.json does not bind model.decoder.inputs.tree_parent_ids; {TARGET_EXPORT_HINT}")
+    capacities = {decoder.get("state_update_capacity")}
+    capacities.update(
+        group["state_update"].get("capacity") for group in decoder.get("state_groups", []) if "state_update" in group
+    )
+    if capacities != {capacity}:
+        raise ValueError(
+            f"genai_config.json state-update capacities {capacities} are not {capacity}; {TARGET_EXPORT_HINT}"
+        )
+
+
+def link_tree_target(src_pkg: Path, dst_pkg: Path, onnx_name: str) -> None:
+    require_tree_target(src_pkg / onnx_name)
+    link_onnx_with_external_data(src_pkg, dst_pkg, onnx_name)
+    print(f"  Linked tree-verification target graph: {onnx_name}")
+
+
+def build_ubtree_drafter(
+    out_dir: Path,
+    ubtree_ckpt: Path,
+    target_bf16_dir: Path,
+    embed_weight,
+    io_dtype: ir.DataType,
+    filename: str = "ubtree.onnx",
+) -> None:
+    """Export the UBTree drafter with ``io_dtype`` I/O; its LM head is wired to the target afterwards."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    for old_f in (out_dir / "ubtree.onnx", out_dir / "ubtree.onnx.data"):
+    for old_f in (out_dir / filename, out_dir / f"{filename}.data"):
         if old_f.exists():
             old_f.unlink()
 
     builder = UBTreeBuilder(
         draft_dir=str(ubtree_ckpt),
         target_dir=str(target_bf16_dir),
-        io_dtype=ir.DataType.FLOAT16,
+        io_dtype=io_dtype,
         paged_block_size=256,
         max_position_embeddings=262144,
-        filename="ubtree.onnx",
+        filename=filename,
         quant={"bits": 4, "block_size": 32, "prepack": 0},
         lm_head_quant={"bits": 4, "block_size": 32, "adopt_target": True},
         ep="cuda",
@@ -234,8 +263,8 @@ def build_ubtree_base_int4(out_dir: Path, ubtree_ckpt: Path, target_bf16_dir: Pa
     builder.cache_dir = str(out_dir / "_tmp_cache")
     os.makedirs(builder.cache_dir, exist_ok=True)
     builder.make_model()
-    # Defer lm_head external-data wiring to wire_int4_lm_head_onto_ubtree so ubtree.onnx.data
-    # stores only UBTree's own weights (~1.28 GB) and points lm_head directly at model.onnx.data.
+    # The LM head is retargeted onto the target's weights after saving, so the drafter data file stores
+    # only UBTree's own weights (~1.28 GB) and the LM head points directly at the target's data file.
     builder.lm_head_adoption = None
     builder.save_model(str(out_dir))
     shutil.rmtree(builder.cache_dir, ignore_errors=True)
@@ -263,60 +292,61 @@ def wire_int4_lm_head_onto_ubtree(ubtree_onnx: Path, target_onnx: Path) -> list[
     return shared_initializer_records(copied)
 
 
-def make_exl3_ubtree_graphs(base_fp16_ubtree_onnx: Path, exl3_target_onnx: Path, dst_dir: Path) -> list[dict]:
-    """Create the EXL3 UBTree graphs and return ``shared_initializers`` records for their LM head."""
+def find_exl3_lm_head(exl3_target_onnx: Path) -> tuple[onnx.ModelProto, onnx.NodeProto]:
     tgt = onnx.load(str(exl3_target_onnx), load_external_data=False)
     tgt_lm_node = next(
         n
         for n in tgt.graph.node
         if n.op_type == "MatMulPacked" and len(n.input) > 1 and n.input[1] == "lm_head.trellis"
     )
+    return tgt, tgt_lm_node
 
-    # 1) ubtree_fp16.onnx: FLOAT16 external I/O (paired with model.onnx FP16 KV)
-    ub_fp16 = onnx.load(str(base_fp16_ubtree_onnx), load_external_data=False)
-    kept_inits = [i for i in ub_fp16.graph.initializer if not i.name.startswith("lm_head.MatMul.")]
-    del ub_fp16.graph.initializer[:]
-    ub_fp16.graph.initializer.extend(kept_inits)
 
-    lm_node = next(n for n in ub_fp16.graph.node if n.name == "/lm_head/MatMul")
+def retarget_exl3_lm_head(ubtree: onnx.ModelProto, tgt: onnx.ModelProto, tgt_lm_node: onnx.NodeProto) -> list:
+    # The INT4 LM head tensors the drafter may still reference are replaced by the EXL3 target's.
+    kept_inits = [i for i in ubtree.graph.initializer if not i.name.startswith("lm_head.MatMul.")]
+    del ubtree.graph.initializer[:]
+    ubtree.graph.initializer.extend(kept_inits)
+    lm_node = next(n for n in ubtree.graph.node if n.name == "/lm_head/MatMul")
     # Reuse the target node's full input list after the activation so optional inputs (e.g. suh/svh
     # at indexes 3/4) keep their positions.
-    copied = retarget_lm_head(ub_fp16, lm_node, tgt, tgt_lm_node)
+    copied = retarget_lm_head(ubtree, lm_node, tgt, tgt_lm_node)
     lm_node.name = "/ubtree/lm_head/MatMulPacked"
+    return copied
 
+
+def require_io_dtype(model: onnx.ModelProto, names: tuple[str, ...], dtype: int, path: Path) -> None:
+    for value in model.graph.input:
+        if value.name in names and value.type.tensor_type.elem_type != dtype:
+            raise ValueError(f"{path}: {value.name} is {value.type.tensor_type.elem_type}, expected {dtype}")
+
+
+def make_exl3_ubtree_graphs(
+    base_fp16_ubtree_onnx: Path, bf16_ubtree_onnx: Path, exl3_target_onnx: Path, dst_dir: Path
+) -> list[dict]:
+    """Wire the EXL3 LM head onto both exported UBTree drafters and return its ``shared_initializers``.
+
+    ``ubtree_fp16.onnx`` reuses the FP16-I/O drafter exported for the INT4 package, with its weights in
+    ``ubtree_fp16.onnx.data`` (paired with the FP16-KV ``model.onnx``). ``ubtree.onnx`` is the drafter
+    exported with BF16 I/O in ``dst_dir`` (paired with the INT8-KV ``model_int8kv.onnx``).
+    """
+    tgt, tgt_lm_node = find_exl3_lm_head(exl3_target_onnx)
+    io_names = ("aux_hidden_states", "inputs_embeds")
+
+    ub_fp16 = onnx.load(str(base_fp16_ubtree_onnx), load_external_data=False)
+    require_io_dtype(ub_fp16, io_names, TensorProto.FLOAT16, base_fp16_ubtree_onnx)
+    relocate_external_data(ub_fp16, "ubtree.onnx.data", "ubtree_fp16.onnx.data")
+    copied = retarget_exl3_lm_head(ub_fp16, tgt, tgt_lm_node)
     onnx.save_model(ub_fp16, str(dst_dir / "ubtree_fp16.onnx"), save_as_external_data=False)
 
-    # 2) ubtree.onnx: BFLOAT16 external I/O (paired with model_int8kv.onnx INT8 KV)
-    ub_bf16 = copy.deepcopy(ub_fp16)
-    for inp in ub_bf16.graph.input:
-        if inp.name in ("aux_hidden_states", "inputs_embeds"):
-            inp.type.tensor_type.elem_type = TensorProto.BFLOAT16
-
-    # Bypass /ubtree/aux/Cast, /ubtree/embed_tokens/Cast, and /lm_head/Cast since external is already BF16!
-    remap = {
-        "/ubtree/aux/Cast/output_0": "aux_hidden_states",
-        "/ubtree/embed_tokens/Cast/output_0": "inputs_embeds",
-        "/lm_head/Cast/output_0": "/ubtree/select/Flatten/output_0",
-    }
-    drop_names = {"/ubtree/aux/Cast", "/ubtree/embed_tokens/Cast", "/lm_head/Cast"}
-    new_nodes = []
-    for node in ub_bf16.graph.node:
-        if node.name in drop_names:
-            continue
-        for idx, inp_name in enumerate(node.input):
-            if inp_name in remap:
-                node.input[idx] = remap[inp_name]
-        new_nodes.append(node)
-    del ub_bf16.graph.node[:]
-    ub_bf16.graph.node.extend(new_nodes)
-
-    kept_vi = [vi for vi in ub_bf16.graph.value_info if vi.name not in remap and vi.name != "/lm_head/MatMul/output_0"]
-    del ub_bf16.graph.value_info[:]
-    ub_bf16.graph.value_info.extend(kept_vi)
+    ub_bf16 = onnx.load(str(bf16_ubtree_onnx), load_external_data=False)
+    require_io_dtype(ub_bf16, io_names, TensorProto.BFLOAT16, bf16_ubtree_onnx)
+    retarget_exl3_lm_head(ub_bf16, tgt, tgt_lm_node)
     onnx.save_model(ub_bf16, str(dst_dir / "ubtree.onnx"), save_as_external_data=False)
+
     for name in ("ubtree_fp16.onnx", "ubtree.onnx"):
         require_external_data_in_package(dst_dir / name)
-    print("  Created EXL3 ubtree.onnx (BF16 I/O) and ubtree_fp16.onnx (FP16 I/O)")
+    print("  Wired EXL3 LM head onto ubtree.onnx (BF16 I/O) and ubtree_fp16.onnx (FP16 I/O)")
     return shared_initializer_records(copied)
 
 
@@ -377,15 +407,6 @@ def make_ubtree_dflash2_config_section(
     }
 
 
-def update_decoder_state_capacity(cfg: dict, capacity: int = STATE_UPDATE_CAPACITY) -> None:
-    dec = cfg["model"]["decoder"]
-    dec["inputs"]["tree_parent_ids"] = "tree_parent_ids"
-    dec["state_update_capacity"] = capacity
-    for grp in dec.get("state_groups", []):
-        if "state_update" in grp:
-            grp["state_update"]["capacity"] = capacity
-
-
 def build_int4_package(
     src_int4_pkg: Path,
     dst_int4_pkg: Path,
@@ -406,13 +427,12 @@ def build_int4_package(
         link_or_copy(src_int4_pkg / fname, dst_int4_pkg / fname)
     link_onnx_with_external_data(src_int4_pkg, dst_int4_pkg, "embedding.onnx")
 
-    patch_target_onnx(src_int4_pkg / "model.onnx", dst_int4_pkg / "model.onnx")
-    require_external_data_in_package(dst_int4_pkg / "model.onnx")
-    build_ubtree_base_int4(dst_int4_pkg, ubtree_ckpt, target_bf16_dir, embed_weight)
+    cfg = json.loads((src_int4_pkg / "genai_config.json").read_text(encoding="utf-8"))
+    require_tree_target_config(cfg)
+    link_tree_target(src_int4_pkg, dst_int4_pkg, "model.onnx")
+    build_ubtree_drafter(dst_int4_pkg, ubtree_ckpt, target_bf16_dir, embed_weight, ir.DataType.FLOAT16)
     lm_head_shared = wire_int4_lm_head_onto_ubtree(dst_int4_pkg / "ubtree.onnx", dst_int4_pkg / "model.onnx")
 
-    cfg = json.loads((src_int4_pkg / "genai_config.json").read_text(encoding="utf-8"))
-    update_decoder_state_capacity(cfg)
     shared_inits = merge_shared_initializers(
         copy.deepcopy(cfg["model"]["decoder"].get("shared_initializers", [])), lm_head_shared
     )
@@ -449,7 +469,14 @@ def build_int4_package(
     print(f"=== Completed {dst_int4_pkg} ===", flush=True)
 
 
-def build_exl3_package(src_exl3_pkg: Path, dst_exl3_pkg: Path, base_int4_pkg: Path) -> None:
+def build_exl3_package(
+    src_exl3_pkg: Path,
+    dst_exl3_pkg: Path,
+    base_int4_pkg: Path,
+    ubtree_ckpt: Path,
+    target_bf16_dir: Path,
+    embed_weight,
+) -> None:
     print(f"\n=== [2/2] Building {dst_exl3_pkg} ===", flush=True)
     dst_exl3_pkg.mkdir(parents=True, exist_ok=True)
     for fname in (
@@ -468,18 +495,22 @@ def build_exl3_package(src_exl3_pkg: Path, dst_exl3_pkg: Path, base_int4_pkg: Pa
     for onnx_name in ("embedding.onnx", "embedding_fp16.onnx"):
         link_onnx_with_external_data(src_exl3_pkg, dst_exl3_pkg, onnx_name)
 
-    patch_target_onnx(src_exl3_pkg / "model.onnx", dst_exl3_pkg / "model.onnx")
-    patch_target_onnx(src_exl3_pkg / "model_int8kv.onnx", dst_exl3_pkg / "model_int8kv.onnx")
+    cfg = json.loads((src_exl3_pkg / "genai_config.json").read_text(encoding="utf-8"))
+    require_tree_target_config(cfg)
     for onnx_name in ("model.onnx", "model_int8kv.onnx"):
+        link_tree_target(src_exl3_pkg, dst_exl3_pkg, onnx_name)
         require_external_data_in_package(dst_exl3_pkg / onnx_name)
 
-    link_or_copy(base_int4_pkg / "ubtree.onnx.data", dst_exl3_pkg / "ubtree.onnx.data")
+    # The FP16-I/O drafter from the INT4 package keeps its weights; the BF16-I/O drafter is exported
+    # with its own I/O dtype rather than derived from the FP16 graph.
+    link_or_copy(base_int4_pkg / "ubtree.onnx.data", dst_exl3_pkg / "ubtree_fp16.onnx.data")
+    build_ubtree_drafter(dst_exl3_pkg, ubtree_ckpt, target_bf16_dir, embed_weight, ir.DataType.BFLOAT16)
     lm_head_shared = make_exl3_ubtree_graphs(
-        base_int4_pkg / "ubtree.onnx", dst_exl3_pkg / "model_int8kv.onnx", dst_exl3_pkg
+        base_int4_pkg / "ubtree.onnx", dst_exl3_pkg / "ubtree.onnx", dst_exl3_pkg / "model_int8kv.onnx", dst_exl3_pkg
     )
+    if share_identical_file(dst_exl3_pkg / "ubtree.onnx.data", dst_exl3_pkg / "ubtree_fp16.onnx.data"):
+        print("  BF16- and FP16-I/O drafters store identical weights; linked ubtree.onnx.data")
 
-    cfg = json.loads((src_exl3_pkg / "genai_config.json").read_text(encoding="utf-8"))
-    update_decoder_state_capacity(cfg)
     shared_inits = merge_shared_initializers(
         copy.deepcopy(cfg["model"]["decoder"].get("shared_initializers", [])), lm_head_shared
     )
@@ -562,7 +593,14 @@ def main() -> None:
         embed_weight = emb_dict["model.language_model.embed_tokens.weight"]
     build_int4_package(args.src_int4_pkg, args.dst_int4_pkg, args.ubtree_ckpt, args.target_bf16_dir, embed_weight)
     if args.src_exl3_pkg and args.dst_exl3_pkg:
-        build_exl3_package(args.src_exl3_pkg, args.dst_exl3_pkg, args.dst_int4_pkg)
+        build_exl3_package(
+            args.src_exl3_pkg,
+            args.dst_exl3_pkg,
+            args.dst_int4_pkg,
+            args.ubtree_ckpt,
+            args.target_bf16_dir,
+            embed_weight,
+        )
     print(f"\nALL PACKAGES BUILT IN {time.perf_counter() - t0:.1f}s!", flush=True)
 
 
