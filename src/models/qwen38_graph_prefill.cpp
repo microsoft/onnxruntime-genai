@@ -1055,14 +1055,35 @@ void Qwen38GraphEngine::FastAppendSlotsBatched(int first_slot,
     return;
   }
 
+  // Batched steps do not prefetch the next chunk's PLE rows; drop the hint a single-slot chunk would consume.
+  pending_prefill_ple_tokens_.clear();
+  size_t max_m = static_cast<size_t>(f.chunk) / static_cast<size_t>(B_p);
+  if (max_m >= 64) {
+    max_m = (max_m / 64) * 64;
+  }
+  for (int b = 0; b < B_p; ++b) {
+    const auto span = chunks[static_cast<size_t>(b)];
+    ValidateQwen38PromptTokens(span, vocab_);
+    slot_ledgers_[first_slot + b].RequireRoom(n, "the prompt", min_room_tail);
+  }
+  EnsureStoreKvCapacity(base + n + static_cast<size_t>(verify_rows_) + 16);
+  const size_t peak_m = std::min(n, max_m) * static_cast<size_t>(B_p);
+  if ((!elastic_store_kv_.empty() || !elastic_shared_index_.empty()) && peak_m >= 1024 &&
+      peak_m > max_warmed_prefill_chunk_) {
+    const uint64_t full_need = (f.chunk <= 2048) ? (1152ULL << 20) : (2304ULL << 20);
+    const uint64_t req_free = (max_warmed_prefill_chunk_ < 1024) ? full_need : (512ULL << 20);
+    Qwen38EnsureMoEPackedFreeVram(model_.p_device_->GetDeviceId(nullptr), req_free);
+  }
+  for (int b = 0; b < B_p; ++b) {
+    EnsureSlotKvPhysicalCapacity(first_slot + b, base + n + static_cast<size_t>(verify_rows_ + 8));
+  }
+
   std::array<size_t, kMaxBatch> total_expected{};
   size_t max_expected = 0;
   std::vector<int64_t> host_tokens(n);
   for (int b = 0; b < B_p; ++b) {
     const int s = first_slot + b;
     const auto span = chunks[static_cast<size_t>(b)];
-    ValidateQwen38PromptTokens(span, vocab_);
-    slot_ledgers_[s].RequireRoom(n, "the prompt", min_room_tail);
     total_expected[static_cast<size_t>(b)] = run_hints_.BeginPromptChunk(static_cast<size_t>(s), base, n);
     max_expected = std::max(max_expected, total_expected[static_cast<size_t>(b)]);
     for (size_t i = 0; i < n; ++i) host_tokens[i] = span[i];
@@ -1070,6 +1091,9 @@ void Qwen38GraphEngine::FastAppendSlotsBatched(int first_slot,
                  "upload batched slot prompt");
     if (s == 0) {
       prompt_tokens_.insert(prompt_tokens_.end(), span.begin(), span.end());
+      if (suffix_lookup_mode_ > 0) {
+        suffix_drafter_.AppendSpan(span);
+      }
     }
   }
   SyncStream();
@@ -1099,10 +1123,6 @@ void Qwen38GraphEngine::FastAppendSlotsBatched(int first_slot,
     return shape;
   };
 
-  size_t max_m = static_cast<size_t>(f.chunk) / static_cast<size_t>(B_p);
-  if (max_m >= 64) {
-    max_m = (max_m / 64) * 64;
-  }
   const size_t batch_status_count = status_count_ + static_cast<size_t>(12 * (B_p - 1));
   size_t last_m = 1;
   Qwen38SlotMask participants = 0;
@@ -1275,6 +1295,12 @@ void Qwen38GraphEngine::FastAppendSlotsBatched(int first_slot,
     }
 
     RunSession(*f.dense, f.run_options.get(), *binding, &prompt_run, participants);
+    const bool is_last_subchunk = (lo + m == n);
+    if (is_last_subchunk) {
+      for (int b = 0; b < B_p; ++b) {
+        SaveSamplingLogits(*binding, static_cast<size_t>(first_slot + b), static_cast<size_t>(b) * tok_rows + tok_rows - 1);
+      }
+    }
     for (int b = 0; b < B_p; ++b) {
       plane_.or_status(stream_, f.scratch.data() + 1024, static_cast<int>(batch_status_count),
                        ctl_slot(first_slot + b));
@@ -1288,11 +1314,12 @@ void Qwen38GraphEngine::FastAppendSlotsBatched(int first_slot,
     }
     SyncStream();
 
-    const bool is_last_subchunk = (lo + m == n);
+    max_warmed_prefill_chunk_ = std::max(max_warmed_prefill_chunk_, total_m);
     if (dflash_) {
       const size_t aux_bytes = m * kDflashWidth * 2;
       for (int b = 0; b < B_p; ++b) {
         const int s = first_slot + b;
+        if (token_samplers_[s] && !SampledDflashActive(s)) continue;
         const uint8_t* slot_aux = f.batch_aux.data() + static_cast<size_t>(b) * aux_bytes;
         const Qwen38DflashPromptFeatures::Chunk produced{pos, m};
         if (const auto ingest =
