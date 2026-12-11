@@ -279,6 +279,41 @@ std::vector<int64_t> ResolveQwen4CacheSlotShape(const std::string& name, std::ve
   return FixedShape(std::move(shape));
 }
 
+Qwen4CacheStateKind ClassifyQwen4CacheState(const std::string& name) {
+  const size_t dot = name.find('.', 16);
+  const std::string suffix = dot == std::string::npos ? std::string{} : name.substr(dot + 1);
+  if (suffix == "key" || suffix == "value" || suffix == "key_side" || suffix == "value_side") {
+    return Qwen4CacheStateKind::kStore;
+  }
+  if (suffix == "index_key") return Qwen4CacheStateKind::kShared;
+  return Qwen4CacheStateKind::kBank;
+}
+
+void RequireQwen4DenseHandoffStore(const std::string& name, ONNXTensorElementDataType store_type,
+                                   const std::vector<int64_t>& store_slot_shape, ONNXTensorElementDataType dense_type,
+                                   const std::vector<int64_t>& dense_shape) {
+  if (name == "past_position_ids" || ClassifyQwen4CacheState(name) != Qwen4CacheStateKind::kStore) return;
+  const auto reject = [&](const std::string& why) {
+    throw std::runtime_error(
+        "qwen4_graph: the dense prefill hand-off (prefill.enabled with a dense session) cannot "
+        "move \"" +
+        name + "\" into the decode store: " + why +
+        ". Runtime KV cache formats with packed or side-plane storage need the unified prefill "
+        "(no dense session) or prefill.enabled=false.");
+  };
+  const std::string suffix = name.substr(name.find('.', 16) + 1);
+  if (suffix == "key_side" || suffix == "value_side") reject("it has no side-plane path");
+  if (store_type != ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 && store_type != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8 &&
+      store_type != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FN) {
+    reject("it writes bfloat16, int8 or float8e4m3fn decode rows only");
+  }
+  if (store_slot_shape.size() != 4 || store_slot_shape[3] != 256) reject("it writes 256-channel decode rows only");
+  if (dense_type != ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 || dense_shape.size() != 4 ||
+      (dense_shape[3] >= 0 && dense_shape[3] != 256)) {
+    reject("it reads 256-channel bfloat16 dense rows only");
+  }
+}
+
 size_t ResolveQwen4MaxBatchSize(const Config& config) {
   constexpr long long kMaxSlots = Config::Model::Qwen4Graph::kMaxBatchSize;
   const auto checked = [&](long long requested, const char* setting) {
@@ -1705,17 +1740,17 @@ void Qwen4GraphEngine::BuildTarget() {
     } else if (name == "past_position_ids") {
       kinds[name] = Kind::kStore;
     } else if (StartsWith(name, "past_key_values.")) {
-      const size_t dot = name.find('.', 16);
-      const std::string suffix = name.substr(dot + 1);
-      // Runtime-format side planes are stores like the caches: their present.<L>.key_side / value_side outputs (ORT
-      // DynamicSparseAttention outputs 4 / 5) bind in place over the same buffer below, so no copy is made.
-      if (suffix == "key" || suffix == "value" || suffix == "key_side" || suffix == "value_side")
-        kinds[name] = Kind::kStore;
-      else if (suffix == "index_key")
-        kinds[name] = Kind::kShared;
-      else {
-        kinds[name] = Kind::kBank;
-        bank_names.push_back(name);
+      switch (ClassifyQwen4CacheState(name)) {
+        case Qwen4CacheStateKind::kStore:
+          kinds[name] = Kind::kStore;
+          break;
+        case Qwen4CacheStateKind::kShared:
+          kinds[name] = Kind::kShared;
+          break;
+        case Qwen4CacheStateKind::kBank:
+          kinds[name] = Kind::kBank;
+          bank_names.push_back(name);
+          break;
       }
     } else {
       kinds[name] = Kind::kRow;
@@ -2770,14 +2805,13 @@ void Qwen4GraphEngine::BuildStage0Target() {
   std::vector<std::string> s0_bank_names;
   for (const auto& name : s0_in_names) {
     if (!StartsWith(name, "past_key_values.")) continue;
-    const size_t dot = name.find('.', 16);
-    const std::string suffix = name.substr(dot + 1);
-    const auto slot_shape =
-        (suffix == "key" || suffix == "value" || suffix == "index_key")
-            ? ResolveQwen4CacheSlotShape(name, s0_info.GetInputShape(name), capacity_)
-            : FixedShape(s0_info.GetInputShape(name));
+    // Stage 0 classifies and sizes its caches exactly like Stage 1, so a runtime-format side plane is an in-place store.
+    const auto kind = ClassifyQwen4CacheState(name);
+    const auto slot_shape = kind != Qwen4CacheStateKind::kBank
+                                ? ResolveQwen4CacheSlotShape(name, s0_info.GetInputShape(name), capacity_)
+                                : FixedShape(s0_info.GetInputShape(name));
     const auto dtype = s0_info.GetInputDataType(name);
-    if (suffix == "key" || suffix == "value") {
+    if (kind == Qwen4CacheStateKind::kStore) {
       s0->store_slot_shape[name] = slot_shape;
       s0->store_slot_bytes[name] = Elements(slot_shape) * Ort::SizeOf(dtype);
       auto batched_shape = with_batch(slot_shape, max_batch_);
@@ -2785,7 +2819,7 @@ void Qwen4GraphEngine::BuildStage0Target() {
       auto* tensor = NewVmmOrDeviceTensor(s0->store, name, std::move(batched_shape), dtype, seq_ax, 1,
                                           *s0->memory_info, s0->stream, s0->device_id, s0->owned);
       tensor->checkpoint_layout = {StateCheckpointLayout::Kind::Sequence, tensor->shape.size() - 2, 1, 0, true};
-    } else if (suffix == "index_key") {
+    } else if (kind == Qwen4CacheStateKind::kShared) {
       s0->shared_slot_shape[name] = slot_shape;
       s0->shared_slot_bytes[name] = Elements(slot_shape) * Ort::SizeOf(dtype);
       auto batched_shape = with_batch(slot_shape, max_batch_);
