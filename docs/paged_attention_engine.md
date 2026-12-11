@@ -1074,6 +1074,11 @@ tokens plus the target correction/bonus token. Because the accepted root-to-node
   compacts `aux_hidden_states` rows for subsequent block-drafter conditioning, followed by
   `CommitPrefix(request_id, step_tokens, accepted_nodes.size())`.
 
+On CUDA, `CompactTableRows` allocates its device descriptor array on the first tree commit, after
+the KV pool has been sized. Automatic sizing therefore reserves the largest array (four descriptors
+per decoder layer plus one for `aux_hidden_states`, rounded up to 2 MiB) before choosing the block
+count; an explicit `num_blocks` pins the pool and must leave that headroom itself.
+
 ### Engine-hosted MTP head: operational contract
 
 `model.mtp` turns the head on automatically for every request the dynamic Engine decodes when
