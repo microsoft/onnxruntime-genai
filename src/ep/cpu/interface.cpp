@@ -4,8 +4,10 @@
 #include "generator/generators.h"
 #include "search.h"
 #include "config_utils.h"
-#include "models/utils.h"
+#include "logging.h"
+#include "models/env_utils.h"
 #include "models/io/kv_cache.h"
+#include "models/utils.h"
 #include "state_update_replay.h"
 #include "interface.h"
 
@@ -200,7 +202,26 @@ struct CpuInterface : DeviceInterface {
   }
 
   void ReplayStateUpdates(const StateUpdateReplayDesc* descriptors, size_t count) override {
+#if defined(__APPLE__) && defined(__aarch64__)
+    static const bool use_arm_simd = [] {
+      bool enabled = false;
+      try {
+        GetEnv("ORTGENAI_ARM_STATE_REPLAY_SIMD", enabled);
+      } catch (const std::exception& error) {
+        if (g_log.enabled && g_log.warning) {
+          Log("warning", std::string{"Ignoring ORTGENAI_ARM_STATE_REPLAY_SIMD; using scalar CPU replay: "} + error.what());
+        }
+        return false;
+      }
+      if (enabled && g_log.enabled) {
+        Log("info", "Apple Arm64 GatedDeltaNet CPU replay SIMD is enabled.");
+      }
+      return enabled;
+    }();
+    ReplayStateUpdatesOnCpu(descriptors, count, use_arm_simd);
+#else
     ReplayStateUpdatesOnCpu(descriptors, count);
+#endif
   }
 
   void Synchronize() override {}  // Nothing to do as CPU is always in sync with itself

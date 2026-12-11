@@ -342,6 +342,16 @@ them. Dense indexers whose `past_sequence_length` is read on the host run
 eagerly, with a warning, instead of replaying a stale cache position; paged
 execution retains CUDA graph support.
 
+On Apple Arm64, `ORTGENAI_ARM_STATE_REPLAY_SIMD=1` opts in to vectorized
+CPU replay of GatedDeltaNet update capsules. It preserves the FP32 update
+order and uses scalar replay for the remaining channels. Convolution,
+snapshot, and other replay kinds are unchanged.
+The setting is read on first CPU replay. Leave it off to use scalar replay;
+an invalid value keeps scalar replay and is reported when GenAI warnings
+are enabled. In two matched-work Qwen3.8 27B runs on Apple Arm64, the
+opt-in increased 4K decode by 9.5% and 17.5%; at 16K the gains were 5.3%
+and 0.4%. These results do not establish a default for other workloads.
+
 ### Qwen3.8 multimodal rotary history
 
 Multimodal decoder and MTP exports use `inputs.rotary_position_ids` for the full

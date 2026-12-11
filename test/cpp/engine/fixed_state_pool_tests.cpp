@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <optional>
@@ -17,9 +18,12 @@
 #include "engine/prefix_cache.h"
 #include "dflash2_drafter.h"
 #include "engine_test_helpers.h"
+#include "logging.h"
 #include "models/model_state_manifest.h"
 #include "models/session_options.h"
 #include "models/utils.h"
+#include "scoped-environment-variable.h"
+#include "state_update_replay.h"
 
 namespace Generators {
 namespace test {
@@ -763,6 +767,70 @@ TEST(FixedStateReplayTest, ValidatesPortableElementWidths) {
     }
   }
 }
+
+#if defined(__APPLE__) && defined(__aarch64__)
+void ExpectGroupedGdnReplayMatchesScalar(bool via_device) {
+  constexpr size_t heads = 4, key_heads = 2, rows = 3, capacity = 7;
+  uint32_t seed = 7;
+  const auto fill = [&seed](std::vector<float>& values) {
+    for (auto& value : values) {
+      seed = seed * 1664525u + 1013904223u;
+      value = static_cast<float>(seed >> 8) / static_cast<float>(1u << 24) - 0.5f;
+    }
+  };
+  for (const size_t width : {size_t{15}, size_t{19}, size_t{128}}) {
+    std::vector<float> state(heads * rows * width), scalar(state.size()), actual(state.size());
+    std::vector<float> decay(capacity * heads), key(capacity * key_heads * width), delta(capacity * heads * rows);
+    for (auto* values : {&state, &decay, &key, &delta}) {
+      fill(*values);
+    }
+    StateUpdateReplayDesc descriptor{};
+    descriptor.kind = StateUpdateReplayKind::GatedDeltaNet;
+    descriptor.source_state = HostReplayBytes(state);
+    descriptor.decay = HostReplayBytes(decay);
+    descriptor.key = HostReplayBytes(key);
+    descriptor.delta = HostReplayBytes(delta);
+    descriptor.channel_count = heads;
+    descriptor.state_width = rows;
+    descriptor.key_width = width;
+    descriptor.key_head_count = key_heads;
+    descriptor.capacity = capacity;
+    descriptor.element_size = sizeof(float);
+    for (uint32_t kept = 1; kept <= capacity; ++kept) {
+      descriptor.kept_count = kept;
+      descriptor.destination_state = HostReplayBytes(scalar);
+      ReplayStateUpdatesOnCpu(&descriptor, 1);
+      descriptor.destination_state = HostReplayBytes(actual);
+      if (via_device) {
+        GetDeviceInterface(DeviceType::CPU)->ReplayStateUpdates(&descriptor, 1);
+      } else {
+        ReplayStateUpdatesOnCpu(&descriptor, 1, true);
+      }
+      ASSERT_EQ(std::memcmp(scalar.data(), actual.data(), scalar.size() * sizeof(float)), 0)
+          << "key width " << width << ", retained transitions " << kept;
+    }
+  }
+}
+
+TEST(FixedStateReplayTest, GroupedGdnArmReplayMatchesScalarAtEveryPrefix) {
+  ExpectGroupedGdnReplayMatchesScalar(false);
+}
+
+TEST(FixedStateReplayDeathTest, CpuReplayHonorsTheProcessOptInAndMatchesScalar) {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  for (const char* value : {"1", "invalid"}) {
+    const char* diagnostic = value[0] == '1' ? "CPU replay SIMD is enabled" : "using scalar CPU replay";
+    const ScopedEnvironmentVariable setting{"ORTGENAI_ARM_STATE_REPLAY_SIMD", value};
+    EXPECT_EXIT(
+        {
+          SetLogBool("enabled", true);
+          ExpectGroupedGdnReplayMatchesScalar(true);
+          std::_Exit(::testing::Test::HasFailure() ? EXIT_FAILURE : EXIT_SUCCESS);
+        },
+        ::testing::ExitedWithCode(EXIT_SUCCESS), diagnostic);
+  }
+}
+#endif
 
 TEST_F(FixedStatePoolTest, SlotReuseGathersZeroAfterRelease) {
   auto pool = MakePool(1);
