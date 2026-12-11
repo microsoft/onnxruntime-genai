@@ -17,13 +17,19 @@ def parser():
     return module
 
 
+@pytest.fixture(scope="module")
+def lookup_tools():
+    path = Path(__file__).resolve().parents[1] / "tool-definitions" / "benchmark-parser.json"
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
 @pytest.mark.parametrize("as_array", [False, True])
-def test_score_nested_tagged_call(parser, as_array):
+def test_score_nested_tagged_call(parser, lookup_tools, as_array):
     arguments = {"items": ["a]b", "c"], "config": {"label": "}"}}
     call = {"name": "lookup", "arguments": arguments}
     case = {
         "name": "lookup_case",
-        "tools": [{"name": "lookup", "parameters": {"properties": {"items": {}, "config": {}}}}],
+        "tools": lookup_tools,
         "expected_function": "lookup",
         "expected_arguments": arguments,
     }
