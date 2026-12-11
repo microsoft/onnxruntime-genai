@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 #include "generator/generators.h"
 #include "marian.h"
+#include "session_options.h"
 
 namespace Generators {
 
@@ -37,32 +38,27 @@ MarianModel::MarianModel(std::unique_ptr<Config> config, OrtEnv& ort_env)
     : Model{std::move(config)} {
   encoder_session_options_ = OrtSessionOptions::Create();
   // Some EPs defensively force encoder graph capture off by default (e.g. AMDGPU, where captured
-  // replay of this control-flow graph is unproven); ask the device rather than hard-coding its type.
-  // DML's default-on capture behavior is intentionally unchanged.
-  const Config::SessionOptions& encoder_session_config =
-      config_->model.encoder.session_options.has_value() ? config_->model.encoder.session_options.value()
-                                                         : config_->model.decoder.session_options;
-  const bool disable_encoder_graph_capture = p_device_ && p_device_->DisablesEncoderGraphCapture();
-  CreateSessionOptionsFromConfig(encoder_session_config, *encoder_session_options_,
-                                 /*is_primary_session_options=*/false,
-                                 /*disable_graph_capture=*/disable_encoder_graph_capture);
-  p_encoder_device_ = p_device_;
+  // replay of this control-flow graph is unproven); ask the resolved encoder device rather than
+  // hard-coding its type. DML's default-on capture behavior is intentionally unchanged.
   if (config_->model.encoder.session_options.has_value()) {
-    // Resolve the encoder's device independently when encoder.session_options overrides providers
-    // (for example, Hybrid WebGPU encoder + CPU decoder).
-    p_encoder_device_ = GetDeviceInterface(DeviceType::CPU);
-    for (const auto& po : encoder_session_config.provider_options) {
-      if (po.name == "WebGPU" || po.name == "webgpu") {
-        p_encoder_device_ = GetDeviceInterface(DeviceType::WEBGPU);
-        break;
-      }
-    }
-    for (const auto& prov : encoder_session_config.providers) {
-      if (prov == "WebGPU" || prov == "webgpu") {
-        p_encoder_device_ = GetDeviceInterface(DeviceType::WEBGPU);
-        break;
-      }
-    }
+    Config::SessionOptions encoder_session_config = config_->model.encoder.session_options.value();
+    NormalizeSessionOptionsProviderNames(encoder_session_config);
+    p_encoder_device_ = ResolveSessionDevice(encoder_session_config,
+                                             /*is_primary_session_options=*/false);
+    const bool disable_encoder_graph_capture =
+        p_encoder_device_ && p_encoder_device_->DisablesEncoderGraphCapture();
+    CreateSessionOptionsFromConfig(encoder_session_config, *encoder_session_options_,
+                                   /*is_primary_session_options=*/false,
+                                   /*disable_graph_capture=*/disable_encoder_graph_capture);
+  } else {
+    p_encoder_device_ = p_device_;
+    const bool disable_encoder_graph_capture =
+        p_encoder_device_ && p_encoder_device_->DisablesEncoderGraphCapture();
+    // Preserve primary-provider filtering when inheriting decoder options so providers cleared via
+    // ClearProviders() are not re-enabled from retained provider_options entries.
+    CreateSessionOptionsFromConfig(config_->model.decoder.session_options, *encoder_session_options_,
+                                   /*is_primary_session_options=*/true,
+                                   /*disable_graph_capture=*/disable_encoder_graph_capture);
   }
   if (p_encoder_device_ && p_encoder_device_->GetType() != p_device_->GetType()) {
     EnsureDeviceOrtInit(*p_encoder_device_, *config_);
