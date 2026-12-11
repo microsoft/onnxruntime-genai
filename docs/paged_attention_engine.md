@@ -165,7 +165,7 @@ and grows in power-of-two buckets, up to the full pool. This is limited to
 file-backed primary decoder ONNX graphs up to 16 MiB that consume each KV pair exclusively
 through validated PagedAttention bindings with a dynamic block axis. External
 weight files are not subject to the graph-size limit. CPU fallback, prefix
-caching, windowed caches, and unsupported graphs retain full bindings. When
+caching, windowed caches, symlinked graphs, and unsupported graphs retain full bindings. When
 GenAI warnings are enabled, an unsupported opt-in is logged at engine creation.
 Invalid flag values are rejected at model load when dynamic batching is configured.
 

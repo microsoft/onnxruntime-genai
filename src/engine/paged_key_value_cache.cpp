@@ -4,7 +4,6 @@
 #include "cache_manager.h"
 
 #include <algorithm>
-#include <bit>
 #include <limits>
 #include <numeric>
 #include <set>
@@ -1819,7 +1818,10 @@ void PagedHostPayloadViews::Bind(std::span<std::pair<OrtValue*, OrtValue*>> cach
   if (blocks > capacity) return;
 
   // Keep physical IDs unchanged and avoid rebinding until the required bucket changes.
-  blocks = std::min(capacity, std::bit_ceil(blocks));
+  size_t bucket = 1;
+  while (bucket < blocks)
+    bucket = bucket > capacity / 2 ? capacity : bucket * 2;
+  blocks = bucket;
   if (blocks != blocks_) {
     std::vector<std::unique_ptr<OrtValue>> views;
     if (blocks != capacity) {

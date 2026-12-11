@@ -5,6 +5,7 @@
 #include "onnx_proto_field_reader.h"
 
 #include <algorithm>
+#include <fstream>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
@@ -47,7 +48,7 @@ bool CheckGraph(std::istream& file, const Field& graph_field, std::string_view b
       }
       if (entry.Failed() || name.empty()) return false;
       if (field.number == 5) {
-        if (bindings.contains(name) || present.contains(name) || name == block_table) return false;
+        if (bindings.count(name) || present.count(name) || name == block_table) return false;
       } else {
         auto& names = field.number == 11 ? inputs : outputs;
         if (!names.insert(std::move(name)).second) return false;
@@ -96,7 +97,7 @@ bool CheckGraph(std::istream& file, const Field& graph_field, std::string_view b
     const Binding* value = nullptr;
     for (size_t i = 0; i < node_inputs.size(); ++i) {
       const auto& name = node_inputs[i];
-      if (present.contains(name)) return false;
+      if (present.count(name)) return false;
       const auto it = bindings.find(name);
       if (it == bindings.end()) continue;
       auto& binding = it->second;
@@ -107,25 +108,41 @@ bool CheckGraph(std::istream& file, const Field& graph_field, std::string_view b
     if ((key || value) && (!key || !value || key->layer != value->layer)) return false;
     for (size_t i = 0; i < node_outputs.size(); ++i) {
       const auto& name = node_outputs[i];
-      if (bindings.contains(name) || name == block_table) return false;
-      if (!present.contains(name)) continue;
+      if (bindings.count(name) || name == block_table) return false;
+      if (!present.count(name)) continue;
       if (!paged || (i != 1 && i != 2)) return false;
       const auto it = bindings.find(node_inputs[i + 2]);
       if (it == bindings.end() || it->second.present != name || it->second.produced) return false;
       it->second.produced = true;
     }
   }
-  return !graph.Failed() && inputs.contains(std::string{block_table}) &&
-         !outputs.contains(std::string{block_table}) &&
+  return !graph.Failed() && inputs.count(std::string{block_table}) &&
+         !outputs.count(std::string{block_table}) &&
          std::all_of(bindings.begin(), bindings.end(), [&](const auto& entry) {
            const auto& [past, b] = entry;
-           return b.consumed && b.produced && inputs.contains(std::string{past}) &&
-                  outputs.contains(std::string{b.present}) && !outputs.contains(std::string{past}) &&
-                  !inputs.contains(std::string{b.present});
+           return b.consumed && b.produced && inputs.count(std::string{past}) &&
+                  outputs.count(std::string{b.present}) && !outputs.count(std::string{past}) &&
+                  !inputs.count(std::string{b.present});
          });
 }
 
 }  // namespace
+
+std::string ReadPagedCacheGraphFile(const std::filesystem::path& path) {
+  // Keep the real graph path for ORT's symlink-aware external weight resolution.
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(path, ec)) || ec) return {};
+
+  // Large inline-weight models keep the normal ORT file loader.
+  constexpr std::streamoff max_graph_bytes = 16 * 1024 * 1024;
+  std::ifstream file(path, std::ios::binary | std::ios::ate);
+  const std::streamoff length = file.tellg();
+  if (!file || length <= 0 || length > max_graph_bytes) return {};
+  std::string bytes(static_cast<size_t>(length), '\0');
+  file.seekg(0);
+  if (!file.read(bytes.data(), static_cast<std::streamsize>(length))) return {};
+  return bytes;
+}
 
 bool HasIsolatedPagedCacheBindings(
     const std::string& model_bytes, std::string_view block_table,
@@ -141,7 +158,7 @@ bool HasIsolatedPagedCacheBindings(
           !bindings.emplace(in, Binding{out, slot, layer}).second || !present.insert(out).second) return false;
     }
   }
-  if (std::any_of(present.begin(), present.end(), [&](std::string_view out) { return bindings.contains(out); }))
+  if (std::any_of(present.begin(), present.end(), [&](std::string_view out) { return bindings.count(out) != 0; }))
     return false;
   std::istringstream file{model_bytes, std::ios::binary};
   ProtoFieldReader model{file, 0, model_bytes.size()};

@@ -1041,6 +1041,46 @@ TEST(Qwen38MultiSlotConfigTest, SeveralSlotsNeedAtLeastThreeVerifyRows) {
   }
 }
 
+TEST(PagedCacheGraphTest, LeavesSymlinkedGraphAndWeightsOnTheFileLoader) {
+  const auto dir = MakeScratchDir("paged_cache_symlink");
+  struct Cleanup {
+    std::filesystem::path dir;
+    ~Cleanup() {
+      std::error_code ec;
+      std::filesystem::remove_all(dir, ec);
+    }
+  } cleanup{dir};
+  const auto blobs = dir / "blobs";
+  const auto snapshot = dir / "snapshots" / "revision";
+  std::filesystem::create_directories(blobs);
+  std::filesystem::create_directories(snapshot);
+  auto options = OrtSessionOptions::Create();
+  options->SetGraphOptimizationLevel(ORT_DISABLE_ALL);
+  const auto graph = blobs / "model";
+  options->SetOptimizedModelFilePath(graph.c_str());
+  options->AddConfigEntry("session.optimized_model_external_initializers_file_name", "weights.bin");
+  options->AddConfigEntry("session.optimized_model_external_initializers_min_size_in_bytes", "0");
+  const fs::path source{MODEL_PATH "hf-internal-testing/tiny-random-gpt2-fp32/past.onnx"};
+  OrtSession::Create(GetOrtEnv(), source.c_str(), options.get());
+  const auto weights = blobs / "weights.bin";
+  ASSERT_GT(std::filesystem::file_size(weights), 0u);
+
+  const auto linked_graph = snapshot / "model.onnx";
+  std::error_code ec;
+  std::filesystem::create_symlink(graph, linked_graph, ec);
+  if (ec == std::errc::operation_not_permitted || ec == std::errc::permission_denied ||
+      ec == std::errc::operation_not_supported)
+    GTEST_SKIP() << "Cannot create model symlink: " << ec.message();
+  ASSERT_FALSE(ec) << ec.message();
+  std::filesystem::create_symlink(weights, snapshot / "weights.bin", ec);
+  ASSERT_FALSE(ec) << ec.message();
+
+  EXPECT_FALSE(ReadPagedCacheGraphFile(graph).empty());
+  EXPECT_TRUE(ReadPagedCacheGraphFile(linked_graph).empty());
+  auto file_options = OrtSessionOptions::Create();
+  EXPECT_NO_THROW(OrtSession::Create(GetOrtEnv(), linked_graph.c_str(), file_options.get()));
+}
+
 TEST(PagedCacheGraphTest, RequiresIsolatedPagedAttentionBindingsAndDirectBlockTable) {
   const std::array keys{std::pair{std::string{"past.key"}, std::string{"present.key"}}};
   const std::array values{std::pair{std::string{"past.value"}, std::string{"present.value"}}};

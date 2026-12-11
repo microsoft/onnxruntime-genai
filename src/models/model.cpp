@@ -90,7 +90,8 @@ std::string SessionConfigValue(const OrtSessionOptions& options, const char* key
 std::string ReadPagedHostViewGraph(const fs::path& path, const Config::Model::Decoder& decoder,
                                    const OrtSessionOptions& options) {
   const auto& config = decoder.session_options;
-  if (!path.string().ends_with(".onnx") ||
+  const std::filesystem::path graph_path{path.c_str()};
+  if (graph_path.extension() != ".onnx" ||
       config.providers.size() != 1 || config.providers.front() != "MLXExecutionProvider" ||
       config.custom_ops_library || !config.custom_ops_libraries.empty() ||
       options.HasConfigEntry("session.load_model_format") ||
@@ -100,14 +101,8 @@ std::string ReadPagedHostViewGraph(const fs::path& path, const Config::Model::De
     return {};
   }
 
-  // Only snapshot small graph files; large inline-weight models keep the normal ORT file loader.
-  constexpr std::streamoff max_graph_bytes = 16 * 1024 * 1024;
-  auto file = path.open(std::ios::binary | std::ios::ate);
-  const std::streamoff length = file.tellg();
-  if (!file || length <= 0 || length > max_graph_bytes) return {};
-  std::string bytes(static_cast<size_t>(length), '\0');
-  file.seekg(0);
-  if (!file.read(bytes.data(), static_cast<std::streamsize>(length))) return {};
+  auto bytes = ReadPagedCacheGraphFile(graph_path);
+  if (bytes.empty()) return {};
 
   std::vector<std::pair<std::string, std::string>> keys, values;
   const auto group = ResolvePagedKeyValueGroup(decoder);

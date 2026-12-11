@@ -5,11 +5,14 @@
 
 #include "span.h"
 
+#include <filesystem>
 #include <string>
 #include <string_view>
 #include <utility>
 
 namespace Generators {
+
+std::string ReadPagedCacheGraphFile(const std::filesystem::path& path);
 
 bool HasIsolatedPagedCacheBindings(
     const std::string& model_bytes, std::string_view block_table,

@@ -482,7 +482,7 @@ TEST_F(PagedKeyValueCacheTest, HostPayloadViewsBucketBothSidesAndAliasTheBacking
   PagedHostPayloadViews views;
   const auto bind = [&](int32_t highest, int64_t expected) {
     const std::array<int32_t, 4> ids{0, -1, highest, -1};
-    std::ranges::copy(ids, table->GetTensorMutableData<int32_t>());
+    std::copy(ids.begin(), ids.end(), table->GetTensorMutableData<int32_t>());
     auto bound = full;
     views.Bind(bound, *table, capacity);
     auto [k, v] = bound[0];
