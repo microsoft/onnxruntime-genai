@@ -312,6 +312,22 @@ if((USE_CUDA OR USE_TRT_RTX) AND CMAKE_CUDA_COMPILER)
       endif()
       set_target_properties(qwen4_plane PROPERTIES FOLDER "GenAI" WINDOWS_EXPORT_ALL_SYMBOLS ON
         CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+      if(ENABLE_QWEN38_PLANE)
+        # Compatibility shim of the deprecated flag: `qwen38_plane` remains a build target, and it emits the library under
+        # its old name (libqwen38_plane.so / qwen38_plane.dll) beside qwen4_plane. Both files are the same qwen4 plane, so
+        # packages and scripts that still name the old file keep loading it. Migrate to ENABLE_QWEN4_PLANE, the qwen4_plane
+        # target and libqwen4_plane.so / qwen4_plane.dll (see tools/python/qwen4/README.md).
+        message(DEPRECATION "ENABLE_QWEN38_PLANE is deprecated; use ENABLE_QWEN4_PLANE and the qwen4_plane target.")
+        set(QWEN38_PLANE_LEGACY_FILE
+            "${CMAKE_SHARED_LIBRARY_PREFIX}qwen38_plane${CMAKE_SHARED_LIBRARY_SUFFIX}")
+        add_custom_target(qwen38_plane ALL
+          COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:qwen4_plane>"
+                  "$<TARGET_FILE_DIR:qwen4_plane>/${QWEN38_PLANE_LEGACY_FILE}"
+          COMMENT "Emitting ${QWEN38_PLANE_LEGACY_FILE} (deprecated name of the qwen4_plane library)"
+          VERBATIM)
+        add_dependencies(qwen38_plane qwen4_plane)
+        set_target_properties(qwen38_plane PROPERTIES FOLDER "GenAI")
+      endif()
     else()
       message(WARNING "ENABLE_QWEN4_PLANE is only supported on Linux and Windows; skipping the qwen4_plane target.")
     endif()

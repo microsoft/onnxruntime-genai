@@ -2296,6 +2296,22 @@ TEST(Qwen4PlaneTest, ALibraryWithoutThePlaneSymbolsIsRejectedByName) {
 }
 #endif
 
+#if !defined(QWEN4_GRAPH_NO_POSIX) && defined(ORTGENAI_TEST_QWEN38_PLANE_LIB_PATH) && \
+    defined(ORTGENAI_TEST_QWEN4_PLANE_LIB_PATH)
+// Compatibility contract of the deprecated ENABLE_QWEN38_PLANE flag: its qwen38_plane target emits the qwen4 plane under the
+// old file name beside the qwen4_plane library, and the loader accepts that file, so packages that name it keep working.
+TEST(Qwen4PlaneTest, TheDeprecatedQwen38PlaneArtifactIsTheQwen4PlaneUnderItsOldName) {
+  const std::filesystem::path legacy{ORTGENAI_TEST_QWEN38_PLANE_LIB_PATH};
+  const std::filesystem::path current{ORTGENAI_TEST_QWEN4_PLANE_LIB_PATH};
+  ASSERT_TRUE(std::filesystem::exists(legacy)) << legacy.string() << " is missing";
+  EXPECT_EQ(legacy.parent_path(), current.parent_path());
+  EXPECT_NE(legacy.filename().string().find("qwen38_plane"), std::string::npos) << legacy.string();
+  EXPECT_EQ(std::filesystem::file_size(legacy), std::filesystem::file_size(current));
+  const Qwen4Plane plane{legacy};
+  EXPECT_EQ(plane.abi_version(), QWEN4_PLANE_ABI_VERSION);
+}
+#endif
+
 #if !defined(QWEN4_GRAPH_NO_POSIX) && !defined(_WIN32)
 // The built-in lookup tries the file beside the module and then the bare name. When both fail, each is reported with the
 // reason of its own attempt: dlerror() describes the latest failed dlopen, so reading it once at the end named the file beside
