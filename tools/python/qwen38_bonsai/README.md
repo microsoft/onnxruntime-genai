@@ -24,6 +24,20 @@ python .\build_package_bonsai_gguf.py `
 The output directory and its `.partial` staging directory must not overlap the
 input GGUF file or tokenizer directory.
 
+## Relationship to the shared model builder
+
+Like the other packaging tools under `tools/python`, this exporter builds its graphs
+directly instead of inheriting the shared `Model` infrastructure in
+`src/python/py/models` (see `DESIGN.md`). The shared builder cannot express this
+package yet: its GGUF loader (`loaders/gguf.py`) only reads float16/float32 GGUF tensors and has
+no `PTQ1_0` (type 143) support, `Model` has no `MatMulPacked`/`GatherPacked`/
+`FastWalshHadamard` emitters or Prism Hadamard folding, and its serialization writes
+its own external data rather than referencing tensors zero-copy inside the `.gguf`
+file. Consequently, fixes to the shared Qwen3.5 attention, recurrent-state, MTP, and
+serialization code do not reach this exporter automatically and must be mirrored here.
+Moving GGUF/`PTQ1_0` parsing into a loader and the packed projections and Hadamard
+transforms into the shared builders is tracked as a follow-up.
+
 ## Unit tests
 
 ```powershell
