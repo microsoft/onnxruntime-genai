@@ -271,7 +271,7 @@ bool DsparkVmmCachePool::NotifyTargetPoolEmpty(bool has_active_requests,
 }
 
 void DsparkVmmCachePool::ResetAndZero(bool uses_target_block_tables, size_t target_pool_blocks,
-                                      std::vector<std::unique_ptr<Tensor>>& fallback_caches) noexcept {
+                                      std::vector<std::unique_ptr<Tensor>>& fallback_caches) {
   if (!vmm_enabled_) {
     target_pool_empty_pending_ = false;
     for (auto& cache : fallback_caches) {
@@ -279,27 +279,21 @@ void DsparkVmmCachePool::ResetAndZero(bool uses_target_block_tables, size_t targ
     }
     return;
   }
-  bool synced = false;
-  try {
-    if (kv_device_) kv_device_->Synchronize();
-    synced = true;
-  } catch (...) {
+  // In-flight drafter work may still target mapped pages; never unmap or zero them unless the
+  // stream has provably drained. A failure here propagates so the caller stops using the cache.
+  if (kv_device_) kv_device_->Synchronize();
+  const size_t tail_pin = uses_target_block_tables ? target_pool_blocks : static_cast<size_t>(-1);
+  for (auto& vc : vmm_caches_) {
+    vc.ShrinkAboveBlocks(initial_vmm_blocks_, tail_pin);
   }
-  if (synced) {
-    const size_t tail_pin = uses_target_block_tables ? target_pool_blocks : static_cast<size_t>(-1);
-    for (auto& vc : vmm_caches_) {
-      vc.ShrinkAboveBlocks(initial_vmm_blocks_, tail_pin);
-      vc.ZeroMappedPages();
-    }
-    mapped_vmm_blocks_ = initial_vmm_blocks_;
-    target_pool_empty_pending_ = false;
-    if (elastic_coordinator_) {
-      elastic_coordinator_->UpdatePoolExpanded(this, false);
-    }
-  } else {
-    for (auto& vc : vmm_caches_) {
-      vc.ZeroMappedPages();
-    }
+  target_pool_empty_pending_ = false;
+  CheckPagesHealthy("resetting the cache");
+  mapped_vmm_blocks_ = initial_vmm_blocks_;
+  if (elastic_coordinator_) {
+    elastic_coordinator_->UpdatePoolExpanded(this, false);
+  }
+  for (auto& vc : vmm_caches_) {
+    vc.ZeroMappedPages();
   }
 }
 

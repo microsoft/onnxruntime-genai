@@ -48,6 +48,20 @@ class ScopedTestEnv {
   std::string old_;
 };
 
+// Device memory whose Zero() fails, modeling a CUDA memset error during drafter cache cleanup.
+struct FailingZeroBuffer final : DeviceBuffer {
+  FailingZeroBuffer(void* memory, size_t size) {
+    p_cpu_ = p_device_ = static_cast<uint8_t*>(memory);
+    size_in_bytes_ = size;
+  }
+  const char* GetType() const override { return "mock_dspark_cuda"; }
+  void AllocateCpu() override {}
+  void CopyDeviceToCpu() override {}
+  void CopyCpuToDevice() override {}
+  void CopyFrom(size_t, DeviceBuffer&, size_t, size_t) override {}
+  void Zero() override { throw std::runtime_error("injected zero failure"); }
+};
+
 struct MockDsparkCudaDevice final : DeviceInterface {
   DeviceType GetType() const override { return DeviceType::CUDA; }
   int GetDeviceId(const ProviderOptions*) override { return 0; }
@@ -63,6 +77,9 @@ struct MockDsparkCudaDevice final : DeviceInterface {
     return GetDeviceInterface(DeviceType::CPU)->AllocateBase(size);
   }
   std::shared_ptr<DeviceBuffer> WrapMemoryBase(void* memory, size_t size) override {
+    if (fail_zero) {
+      return std::make_shared<FailingZeroBuffer>(memory, size);
+    }
     return GetDeviceInterface(DeviceType::CPU)->WrapMemoryBase(memory, size);
   }
   std::unique_ptr<Search> CreateGreedy(const GeneratorParams& params) override {
@@ -72,7 +89,12 @@ struct MockDsparkCudaDevice final : DeviceInterface {
     return std::make_unique<BeamSearch_Cpu>(params);
   }
   std::unique_ptr<KeyValueCache> CreateKeyValueCache(State&) override { return {}; }
-  void Synchronize() override { ++sync_calls; }
+  void Synchronize() override {
+    ++sync_calls;
+    if (fail_sync) {
+      throw std::runtime_error("injected synchronize failure");
+    }
+  }
   void GetAvailableMemory(size_t& free_bytes, size_t& total_bytes) override {
     free_bytes = free_vram;
     total_bytes = total_vram;
@@ -112,6 +134,8 @@ struct MockDsparkCudaDevice final : DeviceInterface {
   size_t gran{4096};
   size_t free_vram{128ULL << 20};
   size_t total_vram{16ULL << 30};
+  bool fail_sync{false};
+  bool fail_zero{false};
   size_t sync_calls{0};
   size_t live_pages{0};
   uint64_t next_handle{1};
@@ -220,6 +244,43 @@ TEST(DsparkDrafterTest, VmmPoolGuardsBudgetModePreservesTargetPrefixAndReleasesP
   ASSERT_FALSE(dev.pages_at_reclaim.empty());
   EXPECT_EQ(dev.pages_at_reclaim.back().first, 0u);
   EXPECT_EQ(dev.pages_at_reclaim.back().second, 0u);
+}
+
+TEST(DsparkDrafterTest, ResetStopsWhenSynchronizeFailsAndSurfacesZeroFailure) {
+  ScopedTestEnv clear_env("ORT_GENAI_PAGED_VMM_KV", nullptr);
+  ScopedTestEnv init_env("ORT_GENAI_PAGED_VMM_INIT_BLOCKS", "4");
+
+  MockDsparkCudaDevice dev;
+  auto cfg = MakeDsparkPoolConfig(/*budget_mode=*/false);
+  DsparkVmmCachePool pool;
+  std::vector<std::string> in_names, out_names;
+  std::vector<std::unique_ptr<Tensor>> caches;
+  pool.Allocate(&dev, cfg, cfg.model.dflash2, /*num_blocks=*/64,
+                /*paged_block_size=*/256, /*ring_blocks=*/0,
+                ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8, in_names, out_names, caches);
+  ASSERT_TRUE(pool.Enabled());
+  pool.EnsureBlocksMapped(/*end_block=*/40, /*cap_blocks=*/64, /*pinned_tail_begin_block=*/64);
+  const size_t expanded_pages = dev.live_pages;
+  auto* key_bytes = caches[0]->GetOrtTensor()->GetTensorMutableData<uint8_t>();
+  key_bytes[0] = 0x5A;
+
+  // A failed synchronize may leave drafter work in flight, so nothing is unmapped or zeroed.
+  dev.fail_sync = true;
+  EXPECT_THROW(pool.ResetAndZero(/*uses_target_block_tables=*/false, 0, caches), std::runtime_error);
+  EXPECT_EQ(dev.live_pages, expanded_pages);
+  EXPECT_GT(pool.MappedBlocks(), pool.InitialBlocks());
+  EXPECT_EQ(key_bytes[0], 0x5A);
+
+  // A failed zero must propagate instead of terminating through a noexcept cleanup path.
+  dev.fail_sync = false;
+  dev.fail_zero = true;
+  EXPECT_THROW(pool.ResetAndZero(/*uses_target_block_tables=*/false, 0, caches), std::runtime_error);
+  EXPECT_EQ(pool.MappedBlocks(), pool.InitialBlocks());
+  EXPECT_LT(dev.live_pages, expanded_pages);
+  dev.fail_zero = false;
+
+  pool.ResetAndZero(/*uses_target_block_tables=*/false, 0, caches);
+  EXPECT_EQ(key_bytes[0], 0);
 }
 
 TEST(DsparkDrafterTest, RingDrafterSessionBindingAdvancesWarmupWithoutOwningVmmPages) {

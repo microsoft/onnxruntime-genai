@@ -557,7 +557,20 @@ void Engine::RecordDflash2Failure(std::exception_ptr error, bool contract_error)
   // are not ingested, and its contiguity check is a contract violation. Forget every in-flight
   // request instead, so the retry budget below is spent on real drafter failures rather than on
   // the bookkeeping gap the first failure left behind.
-  dflash2_drafter_->ReleaseAll();
+  try {
+    dflash2_drafter_->ReleaseAll();
+  } catch (...) {
+    // The drafter cache could not be returned to a known state. Never reuse it, and let the caller
+    // route the cleanup failure through the Engine's error handling.
+    ++speculative_stats_.standard_fallback_steps;
+    ++speculative_stats_.dflash2_failures;
+    if (!dflash2_disabled_) {
+      dflash2_disabled_ = true;
+      ++speculative_stats_.dflash2_disables;
+      dflash2_drafter_->NoteDisabled();
+    }
+    throw;
+  }
   ++speculative_stats_.standard_fallback_steps;
   ++speculative_stats_.dflash2_failures;
   ++dflash2_consecutive_failures_;

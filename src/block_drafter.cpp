@@ -1240,7 +1240,12 @@ void BlockDrafter::ReleaseAll() {
   } else {
     std::iota(free_blocks_.rbegin(), free_blocks_.rend(), int32_t{0});
   }
-  vmm_pool_.ResetAndZero(UsesTargetBlockTables(), target_pool_blocks_, caches_);
+  try {
+    vmm_pool_.ResetAndZero(UsesTargetBlockTables(), target_pool_blocks_, caches_);
+  } catch (...) {
+    cache_usable_ = false;
+    throw;
+  }
 }
 
 bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feeds,
@@ -1262,6 +1267,9 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
   }
   if (feeds.empty()) {
     return false;
+  }
+  if (!cache_usable_) {
+    throw std::runtime_error("The block drafter cache could not be reset after a failure and cannot be reused.");
   }
 
   const size_t block_size = static_cast<size_t>(config_.block_size);
