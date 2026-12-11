@@ -15,7 +15,7 @@ import struct
 import sys
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import numpy as np
 import onnx
@@ -1684,6 +1684,75 @@ def apply_clean_package_config(config: dict, *, tactic_cache_dir: Path | None = 
     return config
 
 
+def iter_model_tensors(model: onnx.ModelProto):
+    """Yield every `TensorProto` of `model`: graph initializers, the values and indices of sparse initializers, and the
+    tensors held by node attributes (`Constant` values and the like), descending into every subgraph and function body."""
+
+    def sparse_parts(sparse: onnx.SparseTensorProto):
+        yield sparse.values
+        yield sparse.indices
+
+    def node_tensors(nodes):
+        for node in nodes:
+            for attr in node.attribute:
+                if attr.HasField("t"):
+                    yield attr.t
+                yield from attr.tensors
+                if attr.HasField("sparse_tensor"):
+                    yield from sparse_parts(attr.sparse_tensor)
+                for sparse in attr.sparse_tensors:
+                    yield from sparse_parts(sparse)
+                if attr.HasField("g"):
+                    yield from graph_tensors(attr.g)
+                for sub in attr.graphs:
+                    yield from graph_tensors(sub)
+
+    def graph_tensors(graph: onnx.GraphProto):
+        yield from graph.initializer
+        for sparse in graph.sparse_initializer:
+            yield from sparse_parts(sparse)
+        yield from node_tensors(graph.node)
+
+    yield from graph_tensors(model.graph)
+    for function in model.functions:
+        yield from node_tensors(function.node)
+
+
+def package_relative_name(name: str, label: str) -> str:
+    """Return `name` as a normalized package-relative POSIX path, refusing empty, absolute, drive-qualified or `..` names,
+    which could name a file outside the package folder (or, joined to another root, the source file itself)."""
+    text = str(name)
+    posix = text.replace("\\", "/")
+    parts = PurePosixPath(posix).parts
+    if not posix or posix.startswith("/") or PureWindowsPath(text).drive or ".." in parts:
+        raise ValueError(f"{label} ({name!r}) must be a package-relative path without '..'")
+    normalized = PurePosixPath(posix).as_posix()
+    if normalized in ("", "."):
+        raise ValueError(f"{label} ({name!r}) must name a file inside the package")
+    return normalized
+
+
+def model_external_data_files(model: onnx.ModelProto, graph_rel: str) -> dict[str, int | None]:
+    """Map each external data file of `model` (stored at package-relative `graph_rel`) to the end of the furthest byte
+    range its tensors reference, or `None` when a tensor reads to the end of the file. External locations are resolved
+    relative to the graph's own folder, as ONNX Runtime does, and every tensor of the model is visited."""
+    graph_dir = PurePosixPath(package_relative_name(graph_rel, "ONNX graph")).parent
+    files: dict[str, int | None] = {}
+    for tensor in iter_model_tensors(model):
+        if tensor.data_location != TensorProto.EXTERNAL:
+            continue
+        ext = {e.key: e.value for e in tensor.external_data}
+        location = ext.get("location", "")
+        if not location:
+            raise ValueError(f"External tensor {tensor.name!r} of {graph_rel} has no location")
+        label = f"external data of {tensor.name!r} in {graph_rel}"
+        rel = package_relative_name((graph_dir / package_relative_name(location, label)).as_posix(), label)
+        end = int(ext.get("offset", 0)) + int(ext["length"]) if "length" in ext else None
+        prev = files.get(rel, 0)
+        files[rel] = None if prev is None or end is None else max(prev, end)
+    return files
+
+
 def finalize_clean_package_dir(pkg_dir: Path, *, tactic_cache_dir: Path | None = None) -> list[str]:
     """Remove optional build/cache/lock/provider artifacts from `pkg_dir` and normalize `genai_config.json`."""
     removed: list[str] = []
@@ -1707,35 +1776,32 @@ def finalize_clean_package_dir(pkg_dir: Path, *, tactic_cache_dir: Path | None =
         apply_clean_package_config(cfg, tactic_cache_dir=tactic_cache_dir)
         write_text_replacing(cfg_path, json.dumps(cfg, indent=2) + "\n")
 
-    # Clean up unreferenced position_tables.data and any unreferenced bank_metadata tail on model.onnx.data
-    onnx_files = sorted(pkg_dir.glob("*.onnx"))
+    # Clean up unreferenced position_tables.data and any unreferenced bank_metadata tail on model.onnx.data. Every graph
+    # of the package counts, in subfolders too, with its external data resolved relative to the graph.
+    onnx_files = sorted(p for p in pkg_dir.rglob("*.onnx") if p.is_file())
     if onnx_files:
         referenced_files: set[str] = set()
-        max_model_data_end = 0
+        max_model_data_end: int | None = 0
         for onnx_p in onnx_files:
             m_proto = onnx.load(str(onnx_p), load_external_data=False)
-            for init_t in m_proto.graph.initializer:
-                if init_t.data_location == TensorProto.EXTERNAL:
-                    ext = {e.key: e.value for e in init_t.external_data}
-                    loc = ext.get("location", "")
-                    if loc:
-                        referenced_files.add(loc)
-                    if loc == "model.onnx.data" and "length" in ext:
-                        max_model_data_end = max(max_model_data_end, int(ext.get("offset", 0)) + int(ext["length"]))
+            for loc, end in model_external_data_files(m_proto, onnx_p.relative_to(pkg_dir).as_posix()).items():
+                referenced_files.add(loc)
+                if loc == "model.onnx.data" and max_model_data_end is not None:
+                    max_model_data_end = None if end is None else max(max_model_data_end, end)
         wp_path = pkg_dir / "weights_pool.txt"
         if wp_path.is_file():
             for ln in wp_path.read_text(encoding="utf-8").splitlines():
                 parts = ln.split()
                 if len(parts) >= 8 and parts[0] == "pool":
                     referenced_files.add(parts[-1])
-                    if parts[-1] == "model.onnx.data":
+                    if parts[-1] == "model.onnx.data" and max_model_data_end is not None:
                         max_model_data_end = max(max_model_data_end, int(parts[3]) + int(parts[4]))
         pos_tbl = pkg_dir / "position_tables.data"
         if (pos_tbl.is_file() or pos_tbl.is_symlink()) and "position_tables.data" not in referenced_files:
             pos_tbl.unlink()
             removed.append("position_tables.data")
         model_data_p = pkg_dir / "model.onnx.data"
-        if max_model_data_end > 0 and model_data_p.is_file() and not model_data_p.is_symlink():
+        if max_model_data_end and model_data_p.is_file() and not model_data_p.is_symlink():
             st = model_data_p.stat()
             aligned_end = ((max_model_data_end + 4095) // 4096) * 4096
             if st.st_nlink == 1 and st.st_size > aligned_end:

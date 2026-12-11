@@ -39,7 +39,7 @@ import shutil
 import struct
 import time
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import graph_builder as gb
 import numpy as np
@@ -66,6 +66,8 @@ from package_io import (
     finalize_clean_package_dir,
     is_clean_package_removable_file,
     make_ext_init,
+    model_external_data_files,
+    package_relative_name,
     qwen38_dflash2_aux_blocks,
     qwen38_num_blocks,
 )
@@ -4016,6 +4018,128 @@ def _infer_qmoe_recipe_from_model(model: onnx.ModelProto) -> tuple[int, int, int
     return x_int4, y_int3, z_int2, bs4, bs3, bs2
 
 
+def _clean_package_inventory(src_root: Path, config: dict, int8kv_filename: str | None) -> tuple[set[str], set[str]]:
+    """Return the package-relative `(linked, copied_text)` assets a clean package exported with `config` needs.
+
+    The inventory covers what the runtime can open under the effective base config and under every runtime profile
+    overlay: the target graphs and their context-tier / multi-draft companions, the embedding, DFlash2 and MTP graphs,
+    the head and fold graphs (with their tier companions), the separate prefill graphs, the weights pool, the QSA
+    constants and the PLE table with the files they name, and the expert popularity files selected by any profile.
+    Every external tensor of every graph is resolved relative to that graph, nested tensors (subgraphs, `Constant`
+    attributes, sparse initializers) included. Every name must be package-relative.
+    """
+    model_views = [config.get("model", {})]
+    for prof_entry in config.get("runtime_profiles", []):
+        model_views.append(prof_entry.get("overlay", {}).get("model", {}))
+
+    def text(value) -> str:
+        return value if isinstance(value, str) else ""
+
+    def section(model_sec: dict, *keys: str) -> dict:
+        node = model_sec
+        for key in keys:
+            node = node.get(key) if isinstance(node, dict) else None
+        return node if isinstance(node, dict) else {}
+
+    graphs: set[str] = set()
+    target_graphs: set[str] = set()
+    embedding_graphs: set[str] = set()
+    manifests: dict[str, set[str]] = {"weights_pool": set(), "constants": set(), "ple_table": set()}
+    popularity_files: set[str] = set()
+    for model_sec in model_views:
+        dec = text(section(model_sec, "decoder").get("filename"))
+        if dec:
+            target_graphs.add(package_relative_name(dec, "model.decoder.filename"))
+        emb = text(section(model_sec, "embedding").get("filename"))
+        if emb:
+            embedding_graphs.add(package_relative_name(emb, "model.embedding.filename"))
+        for keys in (("dflash2",), ("dspark",), ("mtp",), ("qwen38_graph", "fold", "head_r2")):
+            fn = text(section(model_sec, *keys).get("filename"))
+            if fn:
+                graphs.add(package_relative_name(fn, f"model.{'.'.join(keys)}.filename"))
+        head = section(model_sec, "qwen38_graph", "head")
+        for key in ("filename_s1", "filename_s2"):
+            if text(head.get(key)):
+                graphs.add(package_relative_name(head[key], f"model.qwen38_graph.head.{key}"))
+        prefill = section(model_sec, "qwen38_graph", "prefill")
+        for key in ("dense", "head_kv"):
+            fn = text(section(prefill, key).get("filename"))
+            if fn:
+                graphs.add(package_relative_name(fn, f"model.qwen38_graph.prefill.{key}.filename"))
+        for key in ("weights_pool", "constants"):
+            if text(prefill.get(key)):
+                manifests[key].add(package_relative_name(prefill[key], f"model.qwen38_graph.prefill.{key}"))
+        ple = text(section(model_sec, "qwen38_graph").get("ple_table"))
+        if ple:
+            manifests["ple_table"].add(package_relative_name(ple, "model.qwen38_graph.ple_table"))
+        for sec_name in ("decoder", "embedding", "dflash2"):
+            pop = text(section(model_sec, sec_name, "session_options").get("session.moe.offload.popularity_file"))
+            if pop:
+                popularity_files.add(package_relative_name(pop, f"model.{sec_name} popularity_file"))
+    if int8kv_filename is not None:
+        target_graphs.add(int8kv_filename)
+
+    def existing(rel: str) -> bool:
+        return (src_root / rel).is_file()
+
+    # Graphs the runtime picks next to a configured one: context tiers, the dynamic-context fallback and the INT8-KV
+    # variants (model_<tier>.onnx, mtp_64k.onnx, ...), and the multi-draft target graphs (model_s<n>.onnx, target/).
+    tier_suffixes = (*CONTEXT_TIERS, "512k", "1m", "1m_int8kv", "dynamic_ctx", "int8kv")
+    for rel in sorted(target_graphs | graphs):
+        p = PurePosixPath(rel)
+        for suffix in tier_suffixes:
+            companion = (p.parent / f"{p.stem}_{suffix}{p.suffix}").as_posix()
+            if existing(companion):
+                (target_graphs if rel in target_graphs else graphs).add(companion)
+    for rel in sorted(target_graphs):
+        p = PurePosixPath(rel)
+        for drafts in (2, 3, 4):
+            for companion in ((p.parent / f"model_s{drafts}.onnx").as_posix(), f"target/model_s{drafts}.onnx"):
+                if existing(companion):
+                    graphs.add(companion)
+    graphs |= target_graphs | embedding_graphs
+
+    linked: set[str] = set(graphs)
+    copied_text: set[str] = set()
+    for rel in sorted(graphs):
+        graph_src = _resolve_inside_root(src_root, rel, f"ONNX graph {rel}")
+        if not graph_src.is_file():
+            raise FileNotFoundError(f"Missing required ONNX graph in {src_root}: {rel}")
+        m_proto = onnx.load(str(graph_src), load_external_data=False)
+        linked |= set(model_external_data_files(m_proto, rel))
+    for rel in sorted(embedding_graphs):
+        if existing(f"{rel}.data"):
+            linked.add(f"{rel}.data")
+
+    def manifest_lines(rel: str, label: str) -> list[list[str]]:
+        manifest_src = _resolve_inside_root(src_root, rel, label)
+        if not manifest_src.is_file():
+            raise FileNotFoundError(f"Missing {label} file in {src_root}: {rel}")
+        copied_text.add(rel)
+        return [ln.split() for ln in manifest_src.read_text(encoding="utf-8").splitlines()]
+
+    for rel in sorted(manifests["weights_pool"]):
+        for parts in manifest_lines(rel, "weights_pool"):
+            if len(parts) >= 8 and parts[0] == "pool":
+                linked.add(package_relative_name(parts[-1], f"weights_pool {rel} pool file"))
+    for rel in sorted(manifests["constants"]):
+        for parts in manifest_lines(rel, "QSA constants"):
+            if len(parts) >= 2 and parts[0] == "file":
+                linked.add(package_relative_name(parts[1], f"QSA constants {rel} file"))
+    for rel in sorted(manifests["ple_table"]):
+        for parts in manifest_lines(rel, "ple_table"):
+            if len(parts) >= 4 and parts[0] == "shard":
+                linked.add(package_relative_name(parts[1], f"ple_table {rel} shard"))
+
+    linked |= popularity_files
+    if not popularity_files and existing(EXPERT_PROFILE_NAME):
+        linked.add(EXPERT_PROFILE_NAME)
+    for tok_fn in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja"):
+        if existing(tok_fn):
+            linked.add(tok_fn)
+    return linked - copied_text, copied_text
+
+
 def export_clean_package(
     src_pkg: Path,
     out_pkg: Path,
@@ -4187,92 +4311,19 @@ def export_clean_package(
             offload_decoder_filename=int8kv_filename if inferred_capacity is None else None,
         )
 
-    onnx_rel_paths: set[str] = {config["model"]["decoder"]["filename"]}
-    if int8kv_filename is not None:
-        onnx_rel_paths.add(int8kv_filename)
-    for prof_entry in config.get("runtime_profiles", []):
-        ov_fn = prof_entry.get("overlay", {}).get("model", {}).get("decoder", {}).get("filename")
-        if ov_fn:
-            onnx_rel_paths.add(str(ov_fn))
-    for tier in (*CONTEXT_TIERS, "512k", "1m", "1m_int8kv"):
-        tier_fn = f"model_{tier}.onnx"
-        if (src_root / tier_fn).is_file():
-            onnx_rel_paths.add(tier_fn)
-    for section in ("dflash2", "embedding"):
-        sec_fn = config["model"].get(section, {}).get("filename", "")
-        if sec_fn:
-            onnx_rel_paths.add(str(sec_fn))
-
-    linked_rel_paths: set[str] = set(onnx_rel_paths)
-    copied_text_rel_paths: set[str] = set()
-
-    for onnx_rel in sorted(onnx_rel_paths):
-        onnx_src = _resolve_inside_root(src_root, onnx_rel, f"ONNX graph {onnx_rel}")
-        if not onnx_src.is_file():
-            raise FileNotFoundError(f"Missing required ONNX graph in {src_root}: {onnx_rel}")
-        m_proto = model if onnx_src == dec_path else onnx.load(str(onnx_src), load_external_data=False)
-        for init_t in m_proto.graph.initializer:
-            if init_t.data_location == TensorProto.EXTERNAL:
-                ext = {e.key: e.value for e in init_t.external_data}
-                loc = ext.get("location", "")
-                if loc:
-                    linked_rel_paths.add(loc)
-
-    emb_fn = config["model"].get("embedding", {}).get("filename", "")
-    if emb_fn and (src_root / f"{emb_fn}.data").is_file():
-        linked_rel_paths.add(f"{emb_fn}.data")
-
-    qwen_sec = config["model"].get("qwen38_graph", {})
-    weights_pool_rel = qwen_sec.get("prefill", {}).get("weights_pool", "")
-    if weights_pool_rel:
-        wp_src = _resolve_inside_root(src_root, weights_pool_rel, "weights_pool")
-        if not wp_src.is_file():
-            raise FileNotFoundError(f"Missing weights_pool file in {src_root}: {weights_pool_rel}")
-        copied_text_rel_paths.add(weights_pool_rel)
-        for ln in wp_src.read_text(encoding="utf-8").splitlines():
-            parts = ln.split()
-            if len(parts) >= 8 and parts[0] == "pool":
-                linked_rel_paths.add(parts[-1])
-
-    ple_table_rel = qwen_sec.get("ple_table", "")
-    if ple_table_rel:
-        ple_src = _resolve_inside_root(src_root, ple_table_rel, "ple_table")
-        if not ple_src.is_file():
-            raise FileNotFoundError(f"Missing ple_table file in {src_root}: {ple_table_rel}")
-        copied_text_rel_paths.add(ple_table_rel)
-        for ln in ple_src.read_text(encoding="utf-8").splitlines():
-            parts = ln.split()
-            if len(parts) >= 4 and parts[0] == "shard":
-                linked_rel_paths.add(parts[1])
-
-    referenced_popularity_files: set[str] = set()
-    base_pop = config["model"]["decoder"].get("session_options", {}).get("session.moe.offload.popularity_file")
-    if base_pop:
-        referenced_popularity_files.add(str(base_pop))
-    for prof_entry in config.get("runtime_profiles", []):
-        prof_pop = (
-            prof_entry.get("overlay", {})
-            .get("model", {})
-            .get("decoder", {})
-            .get("session_options", {})
-            .get("session.moe.offload.popularity_file")
-        )
-        if prof_pop:
-            referenced_popularity_files.add(str(prof_pop))
-    for pop_rel in sorted(referenced_popularity_files):
-        linked_rel_paths.add(pop_rel)
-    if not referenced_popularity_files and (src_root / EXPERT_PROFILE_NAME).is_file():
-        linked_rel_paths.add(EXPERT_PROFILE_NAME)
-
-    for tok_fn in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja"):
-        if (src_root / tok_fn).is_file():
-            linked_rel_paths.add(tok_fn)
-
-    linked_rel_paths -= copied_text_rel_paths
-    for rel in sorted(linked_rel_paths | copied_text_rel_paths):
-        resolved_src = _resolve_inside_root(src_root, rel, "package asset")
-        if not resolved_src.is_file():
+    linked_rel_paths, copied_text_rel_paths = _clean_package_inventory(src_root, config, int8kv_filename)
+    # Every destination is checked before anything is created or removed: a package-relative name joined to the output
+    # root must stay inside it, and must never be one of the source files it is about to be linked from.
+    src_files = {
+        rel: _resolve_inside_root(src_root, rel, "package asset") for rel in linked_rel_paths | copied_text_rel_paths
+    }
+    for rel, src_p in src_files.items():
+        if not src_p.is_file():
             raise FileNotFoundError(f"Missing required runtime asset in {src_root}: {rel}")
+        dst_p = (out_resolved / rel).resolve()
+        if dst_p == out_resolved or not dst_p.is_relative_to(out_resolved) or dst_p.is_relative_to(src_root):
+            raise ValueError(f"package asset {rel!r} would be written outside {out_resolved}")
+    src_stats = {rel: (src_p.stat().st_size, src_p.stat().st_mtime_ns) for rel, src_p in src_files.items()}
 
     if out_resolved.exists() or out_resolved.is_symlink():
         if out_resolved.is_symlink() or out_resolved.is_file():
@@ -4282,17 +4333,20 @@ def export_clean_package(
     out_resolved.mkdir(parents=True, exist_ok=True)
 
     for rel in sorted(copied_text_rel_paths):
-        src_p = _resolve_inside_root(src_root, rel, "text manifest")
         dst_p = out_resolved / rel
         dst_p.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src_p, dst_p)
+        shutil.copy2(src_files[rel], dst_p)
 
     for rel in sorted(linked_rel_paths):
-        src_p = _resolve_inside_root(src_root, rel, "package asset")
-        link_file(src_p, out_resolved / rel, copy=copy)
+        link_file(src_files[rel], out_resolved / rel, copy=copy)
 
     (out_resolved / "genai_config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
     finalize_clean_package_dir(out_resolved, tactic_cache_dir=tactic_cache_dir)
+    changed = sorted(
+        rel for rel, src_p in src_files.items() if (src_p.stat().st_size, src_p.stat().st_mtime_ns) != src_stats[rel]
+    )
+    if changed:
+        raise RuntimeError(f"Exporting the clean package modified source files in {src_root}: {changed}")
 
     if link_root is not None and link_root.resolve() != out_resolved.parent.resolve():
         link_root.mkdir(parents=True, exist_ok=True)

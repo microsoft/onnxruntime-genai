@@ -559,8 +559,35 @@ def strip_target_only_rotary_from_weights_pool(pkg_dir: Path) -> None:
     write_text_replacing(pool_path, "\n".join(new_lines) + "\n")
 
 
-def extend_dflash2_rope_tables(pkg_dir: Path, draft_rows: int = 1048592) -> bool:
-    """Extend `dflash2.onnx` + `dflash2.onnx.data` standard-RoPE tables to `draft_rows` (repacking without dead bytes)."""
+def _dflash2_rope_theta_of_package(pkg_dir: Path) -> float | None:
+    """The drafter RoPE theta recorded in `bank_metadata.json` (its `position_config` or `dflash_arch`), if any."""
+    meta_path = pkg_dir / "bank_metadata.json"
+    if not meta_path.is_file():
+        return None
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    declared = (meta.get("position_config") or {}).get("dflash_rope_theta")
+    if declared is None:
+        declared = (meta.get("dflash_arch") or {}).get("rope_theta")
+    return float(declared) if declared is not None else None
+
+
+def _read_initializer_bytes(pkg_dir: Path, tensor: TensorProto) -> bytes:
+    if tensor.data_location != TensorProto.EXTERNAL:
+        return bytes(tensor.raw_data)
+    ext = {e.key: e.value for e in tensor.external_data}
+    with open(pkg_dir / ext["location"], "rb") as f:
+        f.seek(int(ext.get("offset", 0)))
+        return f.read(int(ext["length"]))
+
+
+def extend_dflash2_rope_tables(pkg_dir: Path, draft_rows: int = 1048592, *, rope_theta: float | None = None) -> bool:
+    """Extend `dflash2.onnx` + `dflash2.onnx.data` standard-RoPE tables to `draft_rows` (repacking without dead bytes).
+
+    The tables keep the drafter's own RoPE: `rope_theta` (default: the theta recorded in `bank_metadata.json`, else the
+    DFlash2 default 10000), the head dimension implied by the existing tables' width and their element type. The rows the
+    tables already have must be reproduced bit for bit, so a theta that does not match the checkpoint is refused instead of
+    silently rewriting the drafter's existing positions.
+    """
     dflash_path = pkg_dir / "dflash2.onnx"
     dflash_data_path = pkg_dir / "dflash2.onnx.data"
     if not dflash_path.is_file() or not dflash_data_path.is_file():
@@ -572,12 +599,39 @@ def extend_dflash2_rope_tables(pkg_dir: Path, draft_rows: int = 1048592) -> bool
         name in inits and len(inits[name].dims) >= 1 and int(inits[name].dims[0]) >= draft_rows for name in DRAFT_NAMES
     ):
         return False
+    missing = [name for name in DRAFT_NAMES if name not in inits]
+    if len(missing) == len(DRAFT_NAMES):
+        return False
+    if missing:
+        raise ValueError(f"dflash2.onnx has no {missing} to extend")
+    layouts = {(tuple(int(d) for d in inits[name].dims), int(inits[name].data_type)) for name in DRAFT_NAMES}
+    if len(layouts) != 1:
+        raise ValueError(f"dflash2.onnx RoPE tables disagree on shape or dtype: {sorted(layouts)}")
+    (old_dims, table_dtype) = layouts.pop()
+    if len(old_dims) != 2 or old_dims[0] <= 0 or old_dims[1] <= 0:
+        raise ValueError(f"dflash2.onnx RoPE tables have an unexpected shape {list(old_dims)}")
+    if table_dtype not in (TensorProto.BFLOAT16, TensorProto.FLOAT):
+        raise ValueError(f"dflash2.onnx RoPE tables have an unsupported dtype {table_dtype}")
+    width = old_dims[1]
+    if rope_theta is None:
+        rope_theta = _dflash2_rope_theta_of_package(pkg_dir)
+    theta = 10000.0 if rope_theta is None else float(rope_theta)
 
-    df_cos, df_sin = dflash_rope(np.arange(draft_rows, dtype=np.float64))
-    new_draft_bytes = {
-        "dflash2.cos_cache": df_cos.to(torch.bfloat16).view(torch.uint16).numpy().tobytes(),
-        "dflash2.sin_cache": df_sin.to(torch.bfloat16).view(torch.uint16).numpy().tobytes(),
-    }
+    df_cos, df_sin = dflash_rope(np.arange(draft_rows, dtype=np.float64), head_dim=2 * width, theta=theta)
+
+    def _serialize(table: torch.Tensor) -> bytes:
+        if table_dtype == TensorProto.BFLOAT16:
+            return table.to(torch.bfloat16).contiguous().view(torch.uint16).numpy().tobytes()
+        return np.ascontiguousarray(table.to(torch.float32).numpy(), dtype=np.float32).tobytes()
+
+    new_draft_bytes = {"dflash2.cos_cache": _serialize(df_cos), "dflash2.sin_cache": _serialize(df_sin)}
+    for name, raw in new_draft_bytes.items():
+        old = _read_initializer_bytes(pkg_dir, inits[name])
+        if raw[: len(old)] != old:
+            raise ValueError(
+                f"Extending {name} with rope_theta={theta} would change its existing {old_dims[0]} rows; "
+                "pass the drafter checkpoint's rope_theta"
+            )
 
     page_align = 4096
     tmp_data = pkg_dir / f"dflash2.onnx.data.tmp.{os.getpid()}"
@@ -595,9 +649,7 @@ def extend_dflash2_rope_tables(pkg_dir: Path, draft_rows: int = 1048592) -> bool
                     raw = new_draft_bytes[t.name]
                     write_all(out_fd, raw)
                     df_proto.graph.initializer[idx].CopyFrom(
-                        make_ext_init(
-                            t.name, "dflash2.onnx.data", cur_off, len(raw), TensorProto.BFLOAT16, [draft_rows, 64]
-                        )
+                        make_ext_init(t.name, "dflash2.onnx.data", cur_off, len(raw), table_dtype, [draft_rows, width])
                     )
                     cur_off += len(raw)
                 elif t.data_location == TensorProto.EXTERNAL:
@@ -639,9 +691,11 @@ def emit_coexisting_1m_yarn_variant(
     rope_cfg: RopeConfig | None = None,
     context_length: int = 1048576,
     append_to_consolidated_data: bool = False,
+    dflash_rope_theta: float | None = None,
 ) -> str:
     """Emit coexisting `model_1m.onnx` (YaRN-4, unified dynamic cache up to `context_length`) alongside `model.onnx`,
-    extending `dflash2.onnx` standard-RoPE coverage and stripping target-only rotary entries from `weights_pool.txt`.
+    extending `dflash2.onnx` standard-RoPE coverage (with the drafter's own `dflash_rope_theta`, see
+    `extend_dflash2_rope_tables`) and stripping target-only rotary entries from `weights_pool.txt`.
     """
     eff_rope = RopeConfig(rope_type="yarn", factor=4.0) if rope_cfg is None else rope_cfg
     cap = ContextCapacity(context_length, "unified")
@@ -744,7 +798,7 @@ def emit_coexisting_1m_yarn_variant(
     helper.set_model_props(model_1m, props)
     save_model_replacing(model_1m, pkg_dir / out_onnx_name)
 
-    extend_dflash2_rope_tables(pkg_dir, cap.positional_rows)
+    extend_dflash2_rope_tables(pkg_dir, cap.positional_rows, rope_theta=dflash_rope_theta)
     strip_target_only_rotary_from_weights_pool(pkg_dir)
     return out_onnx_name
 

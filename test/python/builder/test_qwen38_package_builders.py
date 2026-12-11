@@ -3040,3 +3040,192 @@ def test_clean_package_and_clean_from_strip_optional_files_and_preserve_runtime_
     assert pkg.main(["--clean-from", str(dirty_pkg), "--out", str(exported_coexist)]) == 0
     assert (exported_coexist / "model.onnx").is_file()
     assert (exported_coexist / "model_1m.onnx").is_file()
+
+
+def test_clean_from_inventories_nested_graph_assets_and_rejects_absolute_names(builders, tmp_path):
+    pkg = builders.pkg
+    po = import_precision_options()
+    base_pkg, pool_dir = make_synthetic_rc5_base_package(tmp_path / "src_base", num_layers=4, num_experts=8)
+    src = tmp_path / "src_pkg"
+    assert (
+        pkg.main(
+            [
+                "--base-pkg",
+                str(base_pkg),
+                "--pool-dir",
+                str(pool_dir),
+                "--out",
+                str(src),
+                "--qmoe-xyz",
+                "1,1,2",
+                "--kl-mode",
+                "dp23",
+            ]
+        )
+        == 0
+    )
+
+    def ext_tensor(name: str, location: str, values: np.ndarray) -> TensorProto:
+        return po.make_ext_init(name, location, 0, values.nbytes, TensorProto.FLOAT, list(values.shape))
+
+    # A fold head graph in a subfolder with its 64k tier companion: an initializer and a Constant attribute tensor
+    # (nested) whose external data sit next to the graph, not at the package root.
+    (src / "heads").mkdir()
+    head_w = np.arange(4, dtype=np.float32)
+    head_c = np.full(2, 7.0, dtype=np.float32)
+    (src / "heads" / "head.data").write_bytes(head_w.tobytes())
+    (src / "heads" / "const.data").write_bytes(head_c.tobytes())
+    for head_name in ("mtp_r2.onnx", "mtp_r2_64k.onnx"):
+        const = helper.make_node("Constant", [], ["c"], value=ext_tensor("c_value", "const.data", head_c))
+        add = helper.make_node("Add", ["w", "w"], ["y"])
+        graph = helper.make_graph(
+            [const, add],
+            "head",
+            [],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [4])],
+            initializer=[ext_tensor("w", "head.data", head_w)],
+        )
+        onnx.save(helper.make_model(graph), str(src / "heads" / head_name))
+    # A separate prefill graph whose only external tensor is the initializer of an If branch (a subgraph).
+    (src / "prefill").mkdir()
+    dense_v = np.ones(3, dtype=np.float32)
+    (src / "prefill" / "dense.data").write_bytes(dense_v.tobytes())
+    branch = helper.make_graph(
+        [helper.make_node("Identity", ["bv"], ["out"])],
+        "branch",
+        [],
+        [helper.make_tensor_value_info("out", TensorProto.FLOAT, [3])],
+        initializer=[ext_tensor("bv", "dense.data", dense_v)],
+    )
+    if_node = helper.make_node("If", ["cond"], ["z"], then_branch=branch, else_branch=branch)
+    dense_graph = helper.make_graph(
+        [if_node],
+        "dense",
+        [helper.make_tensor_value_info("cond", TensorProto.BOOL, [])],
+        [helper.make_tensor_value_info("z", TensorProto.FLOAT, [3])],
+    )
+    onnx.save(helper.make_model(dense_graph), str(src / "prefill" / "dense.onnx"))
+    (src / "qsa_consts.bin").write_bytes(b"\x00" * 16)
+    (src / "qsa_consts.txt").write_text(
+        "qwen38_qsa_consts 1\nfile qsa_consts.bin\nepsilon 1e-6\nwidth 4\n", encoding="utf-8"
+    )
+    cfg = json.loads((src / "genai_config.json").read_text(encoding="utf-8"))
+    qwen = cfg["model"]["qwen38_graph"]
+    qwen.setdefault("fold", {}).setdefault("head_r2", {})["filename"] = "heads/mtp_r2.onnx"
+    qwen.setdefault("prefill", {}).setdefault("dense", {})["filename"] = "prefill/dense.onnx"
+    qwen["prefill"]["constants"] = "qsa_consts.txt"
+    (src / "genai_config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+
+    def snapshot(root: Path) -> dict[str, str]:
+        return {
+            p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(root.rglob("*"))
+            if p.is_file()
+        }
+
+    before = snapshot(src)
+    out = tmp_path / "clean"
+    # --copy gives the cleaned package its own files (ONNX refuses to read hard-linked external data), which also lets the
+    # cleanup trim the copied model.onnx.data: every graph must still reload afterwards.
+    assert pkg.main(["--clean-from", str(src), "--out", str(out), "--copy"]) == 0
+    assert snapshot(src) == before
+    for rel in (
+        "heads/mtp_r2.onnx",
+        "heads/mtp_r2_64k.onnx",
+        "heads/head.data",
+        "heads/const.data",
+        "prefill/dense.onnx",
+        "prefill/dense.data",
+        "qsa_consts.txt",
+        "qsa_consts.bin",
+    ):
+        assert (out / rel).is_file(), rel
+    # Reloading the cleaned package reads every external tensor, the nested ones included.
+    for graph_path in sorted(out.rglob("*.onnx")):
+        onnx.load(str(graph_path), load_external_data=True)
+    reloaded_head = onnx.load(str(out / "heads" / "mtp_r2.onnx"))
+    np.testing.assert_array_equal(numpy_helper.to_array(reloaded_head.graph.initializer[0]), head_w)
+    np.testing.assert_array_equal(numpy_helper.to_array(reloaded_head.graph.node[0].attribute[0].t), head_c)
+    reloaded_dense = onnx.load(str(out / "prefill" / "dense.onnx"))
+    np.testing.assert_array_equal(
+        numpy_helper.to_array(reloaded_dense.graph.node[0].attribute[0].g.initializer[0]), dense_v
+    )
+
+    # A pool entry naming a source file by its absolute path resolves inside the source package, but joined to the output
+    # root it would name the source file itself: refused before anything is created, and the source stays intact.
+    pool_path = src / "weights_pool.txt"
+    pool_path.write_text(
+        pool_path.read_text(encoding="utf-8") + f"pool 99 1 0 4 2 4 1 {(src / 'qsa_consts.bin').resolve()}\n",
+        encoding="utf-8",
+    )
+    before = snapshot(src)
+    out_abs = tmp_path / "clean_abs"
+    with pytest.raises(ValueError, match="package-relative"):
+        pkg.export_clean_package(src, out_abs)
+    assert not out_abs.exists()
+    assert snapshot(src) == before
+    # So is an external tensor location that leaves the graph's folder.
+    pool_lines = pool_path.read_text(encoding="utf-8").splitlines(keepends=True)
+    pool_path.write_text("".join(pool_lines[:-1]), encoding="utf-8")
+    escaped = onnx.load(str(src / "heads" / "mtp_r2.onnx"), load_external_data=False)
+    escaped.graph.initializer[0].CopyFrom(ext_tensor("w", "../qsa_consts.bin", head_w))
+    onnx.save(escaped, str(src / "heads" / "mtp_r2.onnx"))
+    before = snapshot(src)
+    with pytest.raises(ValueError, match="package-relative"):
+        pkg.export_clean_package(src, out_abs)
+    assert not out_abs.exists()
+    assert snapshot(src) == before
+
+
+@pytest.mark.parametrize("table_dtype", [TensorProto.BFLOAT16, TensorProto.FLOAT])
+def test_extend_dflash2_rope_tables_keeps_the_drafter_theta_dims_and_dtype(builders, tmp_path, table_dtype):
+    po = import_precision_options()
+    rope = builders.rope
+    theta, rows, width, new_rows = 1000000.0, 40, 48, 96
+    pkg_dir = tmp_path / "pkg"
+    pkg_dir.mkdir()
+
+    def table_bytes(table: torch.Tensor) -> bytes:
+        if table_dtype == TensorProto.BFLOAT16:
+            return table.to(torch.bfloat16).contiguous().view(torch.uint16).numpy().tobytes()
+        return table.to(torch.float32).numpy().tobytes()
+
+    cos, sin = rope.dflash_rope(np.arange(rows, dtype=np.float64), head_dim=2 * width, theta=theta)
+    other = b"\x05" * 64
+    data = bytearray(other)
+    inits = [po.make_ext_init("dflash2.other", "dflash2.onnx.data", 0, len(other), TensorProto.UINT8, [64])]
+    for name, table in (("dflash2.cos_cache", cos), ("dflash2.sin_cache", sin)):
+        raw = table_bytes(table)
+        inits.append(po.make_ext_init(name, "dflash2.onnx.data", len(data), len(raw), table_dtype, [rows, width]))
+        data += raw
+    (pkg_dir / "dflash2.onnx.data").write_bytes(bytes(data))
+    graph = helper.make_graph([], "dflash2", [], [], initializer=inits)
+    onnx.save(helper.make_model(graph), str(pkg_dir / "dflash2.onnx"))
+    original = {name: (pkg_dir / name).read_bytes() for name in ("dflash2.onnx", "dflash2.onnx.data")}
+
+    # The DFlash2 default theta would rewrite the existing rows of a drafter exported with another theta: refused, and
+    # the package is left untouched.
+    with pytest.raises(ValueError, match="existing 40 rows"):
+        po.extend_dflash2_rope_tables(pkg_dir, new_rows)
+    assert {name: (pkg_dir / name).read_bytes() for name in original} == original
+
+    # The theta recorded in bank_metadata.json extends the tables with the drafter's own frequencies, width and dtype.
+    (pkg_dir / "bank_metadata.json").write_text(json.dumps({"dflash_arch": {"rope_theta": theta}}), encoding="utf-8")
+    assert po.extend_dflash2_rope_tables(pkg_dir, new_rows) is True
+    model = onnx.load(str(pkg_dir / "dflash2.onnx"), load_external_data=False)
+    by_name = {t.name: t for t in model.graph.initializer}
+    full_cos, full_sin = rope.dflash_rope(np.arange(new_rows, dtype=np.float64), head_dim=2 * width, theta=theta)
+    new_data = (pkg_dir / "dflash2.onnx.data").read_bytes()
+    for name, full, old in (("dflash2.cos_cache", full_cos, cos), ("dflash2.sin_cache", full_sin, sin)):
+        t = by_name[name]
+        assert list(t.dims) == [new_rows, width]
+        assert t.data_type == table_dtype
+        ext = {e.key: e.value for e in t.external_data}
+        got = new_data[int(ext["offset"]) : int(ext["offset"]) + int(ext["length"])]
+        assert got == table_bytes(full)
+        assert got[: len(table_bytes(old))] == table_bytes(old)
+    other_ext = {e.key: e.value for e in by_name["dflash2.other"].external_data}
+    assert new_data[int(other_ext["offset"]) : int(other_ext["offset"]) + int(other_ext["length"])] == other
+
+    # Already long enough: nothing to do.
+    assert po.extend_dflash2_rope_tables(pkg_dir, new_rows) is False
