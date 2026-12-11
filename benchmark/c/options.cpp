@@ -52,6 +52,8 @@ namespace {
     << "        --use_random_tokens requires --prompt_length.\n"
     << "    -g,--generation_length <number>\n"
     << "      Number of tokens to generate. Default: " << defaults.num_tokens_to_generate << "\n"
+    << "    --allow_eos\n"
+    << "      Allow early EOS in benchmark runs and report actual generated tokens. Requires batch size 1.\n"
     << "    -r,--repetitions <number>\n"
     << "      Number of times to repeat the benchmark. Default: " << defaults.num_iterations << "\n"
     << "    -w,--warmup <number>\n"
@@ -59,6 +61,15 @@ namespace {
     << "    -ml,--max_length <number>\n"
     << "      Max sequence length (prompt + output). Overrides genai_config.json.\n"
     << "      Default: prompt_length + generation_length. Pass -1 to use config file value.\n"
+    << "    --generator <default|mtp>\n"
+    << "      Generator to benchmark. mtp uses the head configured by model.mtp. Default: "
+    << defaults.generator << "\n"
+    << "    --max_draft_tokens <number>\n"
+    << "      Maximum MTP draft tokens per round. Default: genai_config.json value.\n"
+    << "    --draft_confidence_threshold <number>\n"
+    << "      MTP draft confidence threshold in [0, 1]. Default: genai_config.json value.\n"
+    << "    --defer_target_replay\n"
+    << "      Enable bounded deferred target replay for compatible greedy MTP models.\n"
     << "    --reuse_generator\n"
     << "      Reuse a single generator via RewindTo(0) instead of creating a new one per\n"
     << "      iteration. Disabled by default.\n"
@@ -121,6 +132,22 @@ void VerifyOptions(const Options& opts) {
   if (opts.ep_library_path.empty()) {
     ValidateExecutionProvider(opts.execution_provider);
   }
+
+  if (opts.generator != "default" && opts.generator != "mtp") {
+    throw std::runtime_error("Invalid generator: " + opts.generator + ". Use default or mtp.");
+  }
+  if (opts.generator != "mtp" && (opts.max_draft_tokens || opts.draft_confidence_threshold)) {
+    throw std::runtime_error("--max_draft_tokens and --draft_confidence_threshold require --generator mtp.");
+  }
+  if (opts.generator != "mtp" && opts.defer_target_replay) {
+    throw std::runtime_error("--defer_target_replay requires --generator mtp.");
+  }
+  if (opts.generator == "mtp" && (opts.profile_prefill || opts.profile_generation)) {
+    throw std::runtime_error("Profiling is not supported with --generator mtp.");
+  }
+  if (opts.allow_eos && opts.batch_size != 1) {
+    throw std::runtime_error("--allow_eos requires batch size 1.");
+  }
 }
 
 }  // namespace
@@ -167,12 +194,22 @@ Options ParseOptionsFromCommandLine(int argc, const char* const* argv) {
         prompt_num_tokens_or_content = ReadFileContent(next_arg(i));
       } else if (arg == "-g" || arg == "--generation_length") {
         opts.num_tokens_to_generate = ParseNumber<size_t>(next_arg(i));
+      } else if (arg == "--allow_eos") {
+        opts.allow_eos = true;
       } else if (arg == "-r" || arg == "--repetitions") {
         opts.num_iterations = ParseNumber<size_t>(next_arg(i));
       } else if (arg == "-w" || arg == "--warmup") {
         opts.num_warmup_iterations = ParseNumber<size_t>(next_arg(i));
       } else if (arg == "-ml" || arg == "--max_length") {
         opts.max_length = ParseNumber<int64_t>(next_arg(i));
+      } else if (arg == "--generator") {
+        opts.generator = next_arg(i);
+      } else if (arg == "--max_draft_tokens") {
+        opts.max_draft_tokens = ParseNumber<int>(next_arg(i));
+      } else if (arg == "--draft_confidence_threshold") {
+        opts.draft_confidence_threshold = ParseNumber<double>(next_arg(i));
+      } else if (arg == "--defer_target_replay") {
+        opts.defer_target_replay = true;
       } else if (arg == "--reuse_generator") {
         opts.reuse_generator = true;
       } else if (arg == "--use_random_tokens") {

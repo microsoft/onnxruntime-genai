@@ -704,6 +704,14 @@ OgaResult* OGA_API_CALL OgaCreateMtpGenerator(const OgaModel* main_model, const 
   OGA_CATCH
 }
 
+OgaResult* OGA_API_CALL OgaCreateMtpModel(const OgaModel* model, OgaModel** out) {
+  OGA_TRY
+  auto mtp_model = Generators::CreateMtpModel(*model);
+  *out = ReturnShared<OgaModel>(mtp_model);
+  return nullptr;
+  OGA_CATCH
+}
+
 OgaResult* OGA_API_CALL OgaMtpGenerator_AppendTokens(OgaMtpGenerator* generator, const int32_t* input_ids, size_t input_ids_count) {
   OGA_TRY
   generator->AppendTokens(Generators::cpu_span<const int32_t>(input_ids, input_ids_count));

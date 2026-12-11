@@ -18,6 +18,11 @@ struct GeneratorParams;
 struct Tensor;
 struct DeviceInterface;
 
+// Creates the MTP head described by the main model's model.mtp section, so one model folder and
+// genai_config.json describe both graphs. The head shares the main model's provider settings
+// unless model.mtp.session_options overrides them.
+std::shared_ptr<Model> CreateMtpModel(const Model& model);
+
 // In-engine Multi-Token-Prediction (MTP) self-speculative decoder for Qwen3.6-style models.
 //
 // It composes two genai generators on the shared compute stream:
@@ -65,7 +70,7 @@ struct MtpGenerator {
   // where hidden rows come from `hidden` (a [1,S,H] verify output). Returns the greedy argmax of
   // the last (tok1) position -- the draft for the token after tok1. This fuses the post-accept
   // KV-advance (tok0) and the next step's draft (tok1) into a single 2-token MTP forward.
-  int32_t DraftTwo(OrtValue* hidden, int32_t tok0, int32_t tok1);
+  int32_t DraftTwo(OrtValue* hidden, int first_row, int32_t tok0, int32_t tok1);
   // Copy one [1,1,H] position out of a [1,S,H] hidden_states OrtValue into hidden_slice_ (D2D).
   void ExtractHiddenPosition(OrtValue* hidden, int position);
   // Copy one [1,1,H] row out of a [1,S,H] hidden OrtValue (on `main_model_`'s device) into `dst`.
@@ -126,6 +131,7 @@ struct MtpGenerator {
   // ([1,S,V]), starting at `first_row`, writing the token ids to `out`. Uses the device's
   // on-device Top-K kernel when available (no full-logits host copy); falls back to a host argmax.
   void ArgmaxMainRows(int first_row, int num_rows, int32_t* out);
+  int32_t ArgmaxHeadLastRow(std::span<const int32_t> tokens);
 
   const Model& main_model_;
   const Model& mtp_model_;
@@ -226,6 +232,11 @@ struct MtpGenerator {
   int pending_refeed_count_{-1};
   size_t pending_refeed_head_len_{0};   // head KV length to rewind to before the fused forward
   std::vector<int32_t> merged_tokens_;  // [d0..d_{a-1}, next_token_] for the fused forward
+
+  // The committed suffix not yet materialized in main_'s state. It is re-fed
+  // before the next verify, within the ordinary verify width.
+  int pending_target_rows_{};
+  bool defer_target_replay_{false};
 
   SpeculativeStats stats_{};
 };

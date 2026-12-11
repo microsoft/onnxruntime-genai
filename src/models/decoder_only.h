@@ -90,6 +90,7 @@ struct DecoderOnly_State : State {
   std::unique_ptr<IndexerCache> indexer_cache_;
   std::unique_ptr<PositionInputs> position_inputs_;
   std::unique_ptr<OrtValue> rope_context_length_;
+  std::unique_ptr<OrtValue> standalone_past_length_;
   std::unique_ptr<HiddenStatesInputs> hidden_states_;          // Only for models with a hidden_states input (MTP head).
   std::unique_ptr<HiddenStatesOutputs> hidden_states_output_;  // Only for models that emit a hidden_states output (CUDA-graph-safe).
   std::unique_ptr<EngramState> engram_state_;

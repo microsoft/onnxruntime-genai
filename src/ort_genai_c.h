@@ -695,6 +695,15 @@ typedef struct OgaMtpGenerator OgaMtpGenerator;
  */
 OGA_EXPORT OgaResult* OGA_API_CALL OgaCreateMtpGenerator(const OgaModel* main_model, const OgaModel* mtp_model, const OgaGeneratorParams* params, OgaMtpGenerator** out);
 
+/**
+ * \brief Creates the MTP head described by a main model's model.mtp configuration section, so one
+ *        model folder and genai_config.json hold both graphs. Pass the result to OgaCreateMtpGenerator.
+ * \param[in] model The main decoder; its configuration must enable model.mtp.
+ * \param[out] out The created MTP-head model. Destroy it with OgaDestroyModel.
+ * \return OgaResult containing the error message on failure.
+ */
+OGA_EXPORT OgaResult* OGA_API_CALL OgaCreateMtpModel(const OgaModel* model, OgaModel** out);
+
 /** \brief Seed the prompt (runs the main model's prefill). */
 OGA_EXPORT OgaResult* OGA_API_CALL OgaMtpGenerator_AppendTokens(OgaMtpGenerator* generator, const int32_t* input_ids, size_t input_ids_count);
 /** \brief Produce the next token via the draft/verify loop. */

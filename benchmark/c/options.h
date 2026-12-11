@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <optional>
 #include <string>
 #include <variant>
 
@@ -22,8 +23,15 @@ struct Options {
   size_t num_warmup_iterations{1};
   int64_t max_length{0};
   bool verbose{};
+  bool allow_eos{};
   bool reuse_generator{};
   bool use_random_tokens{};
+
+  // "mtp" runs OgaMtpGenerator with the head configured by the model's model.mtp section.
+  std::string generator{"default"};
+  std::optional<int> max_draft_tokens;
+  std::optional<double> draft_confidence_threshold;
+  bool defer_target_replay{};
 
   // Optional ORT profiling for the "middle" benchmark iteration only.
   // Selected iteration index (0-based) = num_iterations / 2

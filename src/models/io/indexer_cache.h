@@ -48,6 +48,7 @@ struct IndexerCache {
   size_t compress_ratio_{};
   std::vector<size_t> snapshot_rows_;
   DeviceSpan<uint8_t> snapshot_data_;
+  std::vector<DeviceSpan<uint8_t>> snapshot_layers_;
 };
 
 std::unique_ptr<IndexerCache> CreateIndexerCache(State& state);

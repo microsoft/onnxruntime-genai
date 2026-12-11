@@ -172,6 +172,9 @@ std::unique_ptr<Config> CreateMtpDecoderConfig(const Config& config) {
   decoder.outputs.present_key_names = mtp.outputs.present_key_names;
   decoder.outputs.present_value_names = mtp.outputs.present_value_names;
   decoder.outputs.present_indexer_names = mtp.outputs.present_indexer_names;
+  // The target's greedy-ID output must not leak into the head; it names a head graph output only
+  // when model.mtp declares one.
+  decoder.outputs.greedy_token_ids = mtp.outputs.greedy_token_ids;
   decoder.outputs.present_key_scale_names.clear();
   decoder.outputs.present_value_scale_names.clear();
 
@@ -639,6 +642,8 @@ struct DecoderOutputs_Element : JSON::Element {
   void OnValue(std::string_view name, JSON::Value value) override {
     if (name == "logits") {
       v_.logits = JSON::Get<std::string_view>(value);
+    } else if (name == "greedy_token_ids") {
+      v_.greedy_token_ids = JSON::Get<std::string_view>(value);
     } else if (name == "present_key_names") {
       v_.present_key_names = JSON::Get<std::string_view>(value);
     } else if (name == "present_value_names") {
@@ -1354,6 +1359,8 @@ struct MtpOutputs_Element : JSON::Element {
       v_.present_value_names = JSON::Get<std::string_view>(value);
     } else if (name == "present_indexer_names") {
       v_.present_indexer_names = JSON::Get<std::string_view>(value);
+    } else if (name == "greedy_token_ids") {
+      v_.greedy_token_ids = JSON::Get<std::string_view>(value);
     } else if (name == "present_indices") {
       index_share_.indices_output = JSON::Get<std::string_view>(value);
     } else if (name == "present_counts") {
@@ -1376,6 +1383,10 @@ struct Mtp_Element : JSON::Element {
   void OnValue(std::string_view name, JSON::Value value) override {
     if (name == "enabled") {
       v_.enabled = JSON::Get<bool>(value);
+    } else if (name == "defer_target_replay") {
+      v_.defer_target_replay = JSON::Get<bool>(value);
+    } else if (name == "prefill_head") {
+      v_.prefill_head = JSON::Get<bool>(value);
     } else if (name == "filename") {
       v_.filename = JSON::Get<std::string_view>(value);
     } else if (name == "num_hidden_layers") {
