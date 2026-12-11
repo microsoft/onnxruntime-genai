@@ -360,7 +360,14 @@ def load_calibrated_kv_scales(
         )
     scale_path = DEFAULT_KV_SCALE_FILE if kv_scale_file is None else Path(kv_scale_file)
     data = json.loads(scale_path.read_text(encoding="utf-8"))
-    layer_ids = [int(x) for x in data["layer_ids"]]
+    layer_ids = []
+    for x in data["layer_ids"]:
+        if isinstance(x, bool) or not isinstance(x, (int, float)) or not float(x).is_integer():
+            raise ValueError(f"KV scale file {scale_path} has non-integral layer id {x!r}")
+        layer_ids.append(int(x))
+    duplicates = sorted({lid for lid in layer_ids if layer_ids.count(lid) > 1})
+    if duplicates:
+        raise ValueError(f"KV scale file {scale_path} lists layer ids {duplicates} more than once")
     k_map = {lid: np.asarray(s, dtype=np.float32) for lid, s in zip(layer_ids, data["scales"]["k_scales"], strict=True)}
     v_map = {lid: np.asarray(s, dtype=np.float32) for lid, s in zip(layer_ids, data["scales"]["v_scales"], strict=True)}
     missing = [lid for lid in qsa_layers if lid not in k_map or lid not in v_map]
@@ -373,6 +380,10 @@ def load_calibrated_kv_scales(
                 raise ValueError(
                     f"KV scale file {scale_path} layer {lid} {kind}_scales has shape {arr.shape}; "
                     f"expected ({arch.qsa_kv_dim},)"
+                )
+            if not (np.isfinite(arr).all() and (arr > 0).all()):
+                raise ValueError(
+                    f"KV scale file {scale_path} layer {lid} {kind}_scales must be finite and strictly positive"
                 )
             out[f"node_GuardedDSA_{idx}_{kind}_scale"] = arr
     return out
@@ -3122,11 +3133,13 @@ def save_bank_metadata_to_dir(
     *,
     target_arch: TargetArchSpec | None = None,
     dflash_arch: DFlashArchSpec | None = None,
+    dflash_checkpoint_fingerprint: str | None = None,
 ) -> None:
     """Save `bank_metadata.json` so subsequent multi-preset builds can reuse binary `.data` banks without parsing ONNX.
 
     `target_arch` / `dflash_arch` record the architectures the banks were built for, and `linear_bits` the packed
     projection bit width, so reuse can validate the banks without the original checkpoint configs.
+    `checkpoint_fingerprint` / `dflash_checkpoint_fingerprint` record the target / drafter checkpoint weights.
     """
     meta_json = out_dir / "bank_metadata.json"
     prev: dict = json.loads(meta_json.read_text()) if meta_json.is_file() else {}
@@ -3152,6 +3165,13 @@ def save_bank_metadata_to_dir(
     eff_fp = checkpoint_fingerprint if checkpoint_fingerprint is not None else prev.get("checkpoint_fingerprint")
     if eff_fp is not None:
         metadata["checkpoint_fingerprint"] = eff_fp
+    eff_dflash_fp = (
+        dflash_checkpoint_fingerprint
+        if dflash_checkpoint_fingerprint is not None
+        else prev.get("dflash_checkpoint_fingerprint")
+    )
+    if eff_dflash_fp is not None:
+        metadata["dflash_checkpoint_fingerprint"] = eff_dflash_fp
     eff_target = target_arch.to_dict() if target_arch is not None else prev.get("target_arch")
     if eff_target is not None:
         metadata["target_arch"] = eff_target

@@ -3188,8 +3188,13 @@ def _genai_config_arch_fields(pkg_dir: Path) -> tuple[dict, dict]:
     return target, dflash
 
 
-def _bank_arch_fields(bank_src: Path, tensor_locations: dict[str, dict]) -> tuple[dict, dict]:
-    """Return the target / drafter architecture fields recoverable from `genai_config.json` and the bank shapes."""
+def _bank_arch_fields(
+    bank_src: Path, tensor_locations: dict[str, dict], reference: gb.TargetArchSpec = gb.DEFAULT_TARGET_ARCH
+) -> tuple[dict, dict]:
+    """Return the target / drafter architecture fields recoverable from `genai_config.json` and the bank shapes.
+
+    Head counts are recovered from projection widths with the head dimensions of `reference` unless recorded.
+    """
     target, dflash = _genai_config_arch_fields(bank_src)
     lm_head = tensor_locations.get("lm_head.weight_t.qweight")
     if lm_head is not None and len(lm_head.get("dims", ())) == 3:
@@ -3203,9 +3208,9 @@ def _bank_arch_fields(bank_src: Path, tensor_locations: dict[str, dict]) -> tupl
         if len(dims) != 3:
             continue
         if re.fullmatch(r"model\.layers\.\d+\.linear_attn\.out_proj\.weight_t\.qweight", name):
-            target["linear_num_value_heads"] = int(dims[1]) * 32 // gb.DEFAULT_TARGET_ARCH.linear_value_head_dim
+            target["linear_num_value_heads"] = int(dims[1]) * 32 // reference.linear_value_head_dim
         elif re.fullmatch(r"model\.layers\.\d+\.self_attn\.o_proj\.weight_t\.qweight", name):
-            head_dim = target.get("head_dim", gb.DEFAULT_TARGET_ARCH.head_dim)
+            head_dim = target.get("head_dim", reference.head_dim)
             target["num_attention_heads"] = int(dims[1]) * 32 // head_dim
     base_kernel = tensor_locations.get("/dflash2/layers.0/attention_conv/prepare.base_kernel.0")
     if base_kernel is not None and len(base_kernel.get("dims", ())) >= 2:
@@ -3233,18 +3238,60 @@ def _legacy_bank_arch_mismatches(bank_src: Path, tensor_locations: dict[str, dic
     ]
 
 
+_DRAFTER_RUNTIME_FIELDS = frozenset(
+    {"block_size", "num_draft_tokens", "selector_top_k", "mask_token_id", "sliding_window"}
+)
+
+
+def _legacy_bank_dimension_mismatches(
+    bank_src: Path,
+    tensor_locations: dict[str, dict],
+    arch: gb.TargetArchSpec,
+    dflash_arch: gb.DFlashArchSpec,
+    *,
+    check_target: bool,
+    check_drafter: bool,
+) -> list[str]:
+    """List the bank dimensions recoverable from banks without a recorded architecture that differ from `arch` /
+    `dflash_arch` (drafter runtime settings recorded in `genai_config.json` are not bank dimensions)."""
+    target, dflash = _bank_arch_fields(bank_src, tensor_locations, reference=arch)
+    checks = []
+    if check_target:
+        checks.append(("target", target, arch, "--hf-dir"))
+    if check_drafter:
+        dims = {k: v for k, v in dflash.items() if k not in _DRAFTER_RUNTIME_FIELDS}
+        checks.append(("drafter", dims, dflash_arch, "--dflash-dir"))
+    return [
+        f"its {kind} {field}={val} differs from {flag} ({getattr(spec, field)})"
+        for kind, fields, spec, flag in checks
+        for field, val in sorted(fields.items())
+        if val != getattr(spec, field)
+    ]
+
+
+def _recorded_dflash_fingerprint(bank_src: Path) -> str | None:
+    meta_json = bank_src / "bank_metadata.json"
+    if not meta_json.is_file():
+        return None
+    return json.loads(meta_json.read_text(encoding="utf-8")).get("dflash_checkpoint_fingerprint")
+
+
 def _resolve_reused_bank_arch(
     bank_src: Path,
     tensor_locations: dict[str, dict],
     hf_dir: Path | None,
     dflash_dir: Path | None,
     linear_bits: int | None,
+    dflash_fingerprint: str | None = None,
 ) -> tuple[gb.TargetArchSpec, gb.DFlashArchSpec] | None:
     """Return the `(target, drafter)` architectures of the banks in `bank_src`, or None when they must be rebuilt.
 
     The checkpoint configs take precedence when present; otherwise the architectures recorded in `bank_metadata.json`
-    are used. Banks predating recorded architectures are accepted only when they demonstrably are Qwen3.8 banks.
-    The packed projection bit width is read from the bank tensor shapes (or the recorded `linear_bits`).
+    are used. Banks predating recorded architectures are accepted only when they demonstrably are Qwen3.8 banks, and
+    their recoverable dimensions must match the checkpoint configs. The packed projection bit width is read from the
+    bank tensor shapes (or the recorded `linear_bits`). `dflash_fingerprint`, the fingerprint of the `dflash_dir`
+    checkpoint, must equal the drafter fingerprint recorded with the banks: architecture alone cannot tell drafter
+    checkpoints with different weights apart.
     """
     hf_cfg = hf_dir is not None and (hf_dir / "config.json").is_file()
     df_cfg = dflash_dir is not None and (dflash_dir / "config.json").is_file()
@@ -3281,14 +3328,28 @@ def _resolve_reused_bank_arch(
         stale.append("its recorded target architecture differs from --hf-dir")
     if rec_dflash is not None and rec_dflash != dflash_arch:
         stale.append("its recorded drafter architecture differs from --dflash-dir")
+    stale += _legacy_bank_dimension_mismatches(
+        bank_src,
+        tensor_locations,
+        arch,
+        dflash_arch,
+        check_target=rec_arch is None and hf_cfg,
+        check_drafter=rec_dflash is None and df_cfg,
+    )
+    if dflash_fingerprint is not None:
+        recorded_dflash_fp = _recorded_dflash_fingerprint(bank_src)
+        if recorded_dflash_fp is None:
+            stale.append("it records no drafter checkpoint fingerprint to verify against --dflash-dir")
+        elif recorded_dflash_fp != dflash_fingerprint:
+            stale.append("its drafter weights differ from --dflash-dir (checkpoint fingerprint mismatch)")
     if not stale:
         return arch, dflash_arch
     if hf_dir is not None and hf_dir.is_dir() and dflash_dir is not None and dflash_dir.is_dir():
         print(f"Rebuilding banks instead of reusing {bank_src}: {'; '.join(stale)}", flush=True)
         return None
+    hint = f"Pass --linear-bits {bank_bits} to reuse them, or " if bank_bits != req_bits else "Pass "
     raise ValueError(
-        f"Cannot reuse the banks in {bank_src}: {'; '.join(stale)}. Pass --linear-bits {bank_bits} to reuse them, "
-        "or --hf-dir / --dflash-dir to rebuild them."
+        f"Cannot reuse the banks in {bank_src}: {'; '.join(stale)}. {hint}--hf-dir / --dflash-dir to rebuild them."
     )
 
 
@@ -3341,6 +3402,7 @@ def _prepare_procedural_base_assets(
     `linear_bits=None` keeps the projection bit width of reused banks (8 when the banks are built).
     """
     req_ckpt_fp = checkpoint_fingerprint(hf_dir)
+    req_dflash_fp = checkpoint_fingerprint(dflash_dir)
     split_non_qmoe_files = (
         "norm_and_rope.data",
         "attn_consts.data",
@@ -3376,7 +3438,7 @@ def _prepare_procedural_base_assets(
     if can_reuse:
         bank_src = reuse_banks_from.resolve()
         tensor_locations, embedded_weights = gb.load_bank_metadata_from_dir(bank_src)
-        reused = _resolve_reused_bank_arch(bank_src, tensor_locations, hf_dir, dflash_dir, linear_bits)
+        reused = _resolve_reused_bank_arch(bank_src, tensor_locations, hf_dir, dflash_dir, linear_bits, req_dflash_fp)
         if reused is None:
             can_reuse = False
         else:
@@ -3456,6 +3518,7 @@ def _prepare_procedural_base_assets(
             checkpoint_fingerprint=req_ckpt_fp,
             target_arch=arch,
             dflash_arch=dflash_arch,
+            dflash_checkpoint_fingerprint=req_dflash_fp or _recorded_dflash_fingerprint(bank_src),
         )
 
         emb_proto = gb.build_embedding_model_proto(vocab_size=arch.vocab_size, hidden_size=arch.hidden_size)
@@ -3556,6 +3619,7 @@ def _prepare_procedural_base_assets(
             checkpoint_fingerprint=req_ckpt_fp or hf_loader.checkpoint_fingerprint(),
             target_arch=arch,
             dflash_arch=dflash_arch,
+            dflash_checkpoint_fingerprint=req_dflash_fp,
         )
 
         for tok_fn in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "generation_config.json"):

@@ -217,7 +217,8 @@ scales, and the build fails before writing any bank otherwise.
 
 Built and reused packages record the target / drafter architectures and the projection bit width (`--linear-bits`)
 in `bank_metadata.json`. `--reuse-banks-from` and `--base-pkg` recover the architectures from there (legacy packages:
-from `genai_config.json`, the bank shapes, or `--hf-dir` / `--dflash-dir`), and `--linear-bits` defaults to the width
+from `genai_config.json`, the bank shapes, or `--hf-dir` / `--dflash-dir`; the dimensions recoverable from legacy banks
+must match `--hf-dir` / `--dflash-dir` when given, or the banks are rebuilt), and `--linear-bits` defaults to the width
 of the reused banks; requesting another width rebuilds the banks from `--hf-dir`, or fails without a checkpoint.
 
 ---
@@ -403,6 +404,9 @@ SHA-256 over the weight map and the complete contents of every shard, matches.
 Each reuse check rehashes the shards in parallel without a stat-based digest
 cache: writable memory mappings can change checkpoint bytes without updating
 file timestamps. Keep checkpoints unchanged throughout a package build.
+The drafter checkpoint (`--dflash-dir`) is fingerprinted the same way and
+recorded as `dflash_checkpoint_fingerprint`; banks whose drafter fingerprint
+differs, or that record none, are rebuilt (or rejected without `--hf-dir`).
 Banks fingerprinted by earlier builders, which hashed only parts of large
 shards, are rebuilt once. Reuse validates all six source positional tables,
 descriptors and recorded coverage.

@@ -2611,6 +2611,27 @@ def test_qwen4_int8_kv_cache_requires_calibrated_scales(builders, tmp_path):
     assert scales["node_GuardedDSA_13_v_scale"].shape == (512,)
     assert len(gb.load_calibrated_kv_scales()) == 24
 
+    # Correctly shaped but unusable scales must not be baked into the INT8 graph.
+    ids = list(arch.full_attention_layers)
+    for bad_value in (0.0, -0.5, float("nan"), float("inf")):
+        data = json.loads(good.read_text(encoding="utf-8"))
+        data["scales"]["v_scales"][3][7] = bad_value
+        bad_path = tmp_path / "bad_value.json"
+        bad_path.write_text(json.dumps(data), encoding="utf-8")
+        with pytest.raises(ValueError, match=f"layer {ids[3]} v_scales must be finite and strictly positive"):
+            gb.load_calibrated_kv_scales(bad_path, arch=arch)
+    for bad_ids, message in (
+        ([*ids[:-1], ids[0]], rf"layer ids \[{ids[0]}\] more than once"),
+        ([*ids[:-1], ids[-1] + 0.5], "non-integral layer id"),
+        ([*ids[:-1], str(ids[-1])], "non-integral layer id"),
+    ):
+        data = json.loads(good.read_text(encoding="utf-8"))
+        data["layer_ids"] = bad_ids
+        bad_path = tmp_path / "bad_ids.json"
+        bad_path.write_text(json.dumps(data), encoding="utf-8")
+        with pytest.raises(ValueError, match=message):
+            gb.load_calibrated_kv_scales(bad_path, arch=arch)
+
 
 def _qwen4_bank_dir(gb, root: Path, arch, df_arch, *, bits: int = 8, record_arch: bool = True) -> tuple[Path, dict]:
     """Write a tensor-less bank directory whose `bank_metadata.json` mirrors Qwen4 bank shapes."""
@@ -2680,6 +2701,51 @@ def test_legacy_non_qwen38_banks_without_arch_metadata_are_rejected(builders, tm
     with pytest.raises(ValueError, match=r"not a Qwen3\.8 bank.*drafter hidden_size=2048"):
         pkg._resolve_reused_bank_arch(bank, locs, None, None, None)
     assert pkg._resolve_reused_bank_arch(bank, locs, hf_dir, df_dir, None) == (arch, df_arch)
+
+
+def test_legacy_bank_dimensions_are_compared_with_both_checkpoint_configs(builders, tmp_path, capsys):
+    gb, pkg = builders.gb, builders.pkg
+    hf_dir, df_dir = write_qwen4_checkpoint_configs(tmp_path)
+    arch = gb.TargetArchSpec.from_hf_dir(hf_dir, df_dir)
+    df_arch = gb.DFlashArchSpec.from_hf_dir(df_dir)
+
+    # Legacy banks (no recorded architectures) of a deeper target and drafter than the checkpoint configs describe.
+    deeper = dataclasses.replace(arch, num_hidden_layers=48)
+    deeper_df = dataclasses.replace(df_arch, num_hidden_layers=df_arch.num_hidden_layers + 1)
+    bank, locs = _qwen4_bank_dir(gb, tmp_path / "legacy", deeper, deeper_df, record_arch=False)
+    assert gb.load_bank_arch_metadata(bank)[:2] == (None, None)
+    assert pkg._resolve_reused_bank_arch(bank, locs, hf_dir, df_dir, None) is None
+    out = capsys.readouterr().out
+    assert "target num_hidden_layers=48 differs from --hf-dir (40)" in out
+    assert f"drafter num_hidden_layers={deeper_df.num_hidden_layers} differs from --dflash-dir" in out
+
+
+def test_reused_banks_require_the_recorded_drafter_checkpoint(builders, tmp_path, capsys):
+    gb, pkg = builders.gb, builders.pkg
+    hf_dir, df_dir = write_qwen4_checkpoint_configs(tmp_path)
+    arch = gb.TargetArchSpec.from_hf_dir(hf_dir, df_dir)
+    df_arch = gb.DFlashArchSpec.from_hf_dir(df_dir)
+    weight = np.arange(64, dtype=np.uint16)
+    _write_safetensors_file(df_dir / "model.safetensors", {"fc.weight": ("BF16", [64], weight.tobytes())})
+    built_fp = pkg.checkpoint_fingerprint(df_dir)
+    bank, locs = _qwen4_bank_dir(gb, tmp_path, arch, df_arch)
+    gb.save_bank_metadata_to_dir(bank, locs, {}, dflash_checkpoint_fingerprint=built_fp)
+    assert gb.load_bank_arch_metadata(bank) == (arch, df_arch, 8)  # the fingerprint keeps the recorded architectures
+    assert pkg._resolve_reused_bank_arch(bank, locs, hf_dir, df_dir, None, built_fp) == (arch, df_arch)
+
+    # Same architecture, same tensor names and shapes: only the drafter weights change.
+    _write_safetensors_file(df_dir / "model.safetensors", {"fc.weight": ("BF16", [64], (weight ^ 0x8000).tobytes())})
+    changed_fp = pkg.checkpoint_fingerprint(df_dir)
+    assert changed_fp != built_fp and gb.DFlashArchSpec.from_hf_dir(df_dir) == df_arch
+    assert pkg._resolve_reused_bank_arch(bank, locs, hf_dir, df_dir, None, changed_fp) is None
+    assert "drafter weights differ from --dflash-dir" in capsys.readouterr().out
+    with pytest.raises(ValueError, match="drafter weights differ from --dflash-dir"):
+        pkg._resolve_reused_bank_arch(bank, locs, tmp_path / "missing", df_dir, None, changed_fp)
+
+    # Banks that predate drafter fingerprints cannot be verified against a drafter checkpoint either.
+    legacy, legacy_locs = _qwen4_bank_dir(gb, tmp_path / "legacy", arch, df_arch)
+    assert pkg._resolve_reused_bank_arch(legacy, legacy_locs, hf_dir, df_dir, None, changed_fp) is None
+    assert "records no drafter checkpoint fingerprint" in capsys.readouterr().out
 
 
 def test_base_pkg_recovers_qwen4_arch_from_package(builders, tmp_path):
