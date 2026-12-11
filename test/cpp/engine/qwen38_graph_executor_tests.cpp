@@ -672,6 +672,34 @@ TEST_F(Qwen38GraphEngineTest, MultiSlotDecodersOnBothSidesOfAPromptCountSeparate
   EXPECT_EQ(RunToCompletion(*engine, middle).failure_flags, 0u);
 }
 
+// Adjacent slots whose prompt chunks have the same length share one batched prefill call per step, including a short
+// final subchunk and a run that does not start at slot 0; a slot with a different chunk length is prefilled alone.
+TEST_F(Qwen38GraphEngineTest, MultiSlotEqualPromptChunksArePrefilledAsOneContiguousBatch) {
+  device_ = std::make_shared<ScriptedQwen38Device>(/*capacity=*/68, /*mtp=*/true, /*max_batch_size=*/3);
+  device_->dense_prefill = true;
+  device_->preferred_chunk = 8;
+  auto engine = MakeEngine();
+  auto lone = Begin(*engine, Prompt(3), /*max_generated_tokens=*/4);
+  auto left = Begin(*engine, Prompt(20), /*max_generated_tokens=*/4);
+  auto right = Begin(*engine, Prompt(20), /*max_generated_tokens=*/4);
+  const auto results = RunAllToCompletion(*engine, {lone, left, right});
+  ASSERT_EQ(results.size(), 3u);
+  for (const auto& result : results) EXPECT_EQ(result.failure_flags, 0u);
+  EXPECT_EQ(results[0].tokens, Expected(3, 4));
+  EXPECT_EQ(results[1].tokens, Expected(20, 4));
+  EXPECT_EQ(results[2].tokens, Expected(20, 4));
+  EXPECT_EQ(device_->CallCount("prefill_slot:0:3"), 1u);
+  EXPECT_EQ(device_->CallCount("prefill_batch:1:2:8"), 2u) << testing::PrintToString(device_->calls);
+  EXPECT_EQ(device_->CallCount("prefill_batch:1:2:4"), 1u) << testing::PrintToString(device_->calls);
+  EXPECT_EQ(device_->CallCount("prefill_slot:1:8"), 2u);
+  EXPECT_EQ(device_->CallCount("prefill_slot:2:8"), 2u);
+  EXPECT_EQ(device_->CallCount("prefill_slot:1:4"), 1u);
+  EXPECT_EQ(device_->CallCount("prefill_slot:2:4"), 1u);
+  for (const auto& call : device_->calls) {
+    EXPECT_NE(call.rfind("prefill_batch:0:", 0), 0u) << "slot 0's 3-token chunk must not join the 8-token run";
+  }
+}
+
 TEST_F(Qwen38GraphEngineTest, ATurnLimitOnTheCorrectionTokenCountsTheRejectedPositionToo) {
   device_->SetDrafts(3, {1});
   auto engine = MakeEngine();
