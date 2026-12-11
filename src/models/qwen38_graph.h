@@ -367,6 +367,22 @@ inline constexpr int kQwen38IndexKeyRatio = 4;
 bool ShouldUseQwen38ElasticKv(bool moe_offload_enabled, bool separate_prefill_sessions, int kv_capacity,
                               bool supports_elastic_kv) noexcept;
 
+// Turns the sampled DFlash2 proposal of one slot (the drafter output that `proposal` selects: `drafts` for the greedy path,
+// `distributions` for independent sampling, `lattices` for the lattice walk) into `num_spec` drafts through the slot's
+// Request `callbacks`, writing the draft tokens and, for the lattice and independent proposals, their draft distributions.
+// Returns false, with every output cleared and the reason in `failure`, for a recoverable proposal failure: an incomplete or
+// malformed proposal, or a Qwen38DraftProposalError of a callback. The caller then runs the slot's next step target-only.
+// Draws a failed proposal took from the Request's draft random stream stay consumed (they are never replayed) and its
+// target random stream is untouched, so the target-only step samples exactly as a step without drafts. Any other exception
+// (a Request that no longer runs a sampled turn) propagates.
+bool SampleQwen38DraftProposal(Config::Model::Dflash2::SampledProposal proposal, size_t num_spec,
+                               std::span<const std::vector<int32_t>> drafts,
+                               std::span<const std::vector<TargetTokenSelection>> distributions,
+                               std::span<const Dflash2Lattice> lattices,
+                               const Qwen38DecodeDevice::SampledDraftCallbacks& callbacks,
+                               std::vector<int32_t>& out_tokens, std::vector<std::vector<int32_t>>& out_indices,
+                               std::vector<std::vector<float>>& out_probs, std::string& failure);
+
 // Whether the loaded plane library implements the word-14 active verify row protocol (dflash_select + capability bit).
 bool Qwen38PlaneSupportsActiveVerifyRows(const Qwen38Plane& plane) noexcept;
 

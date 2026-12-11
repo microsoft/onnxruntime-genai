@@ -183,7 +183,9 @@ an instantly answering device.
   device-side DFlash/MTP fast path. Sampling skips prefix snapshots so restored argmax predictions cannot
   replace the sampled first token. Model-configured `search.random_seed` controls the request-local RNG
   streams; per-turn seeds remain unsupported. Identical logits reproduce the same draws, but
-  floating-point differences from batching or CPU/GPU placement can change the text.
+  floating-point differences from batching or CPU/GPU placement can change the text. A sampled proposal
+  that cannot be sampled (malformed or incomplete lattice/distributions, non-finite scores) is dropped for
+  that slot only, whose next step verifies the target row alone; other slots keep their drafts.
 * Repetition penalty, no-repeat n-grams, `min_generated_tokens`, per-turn seeds and guidance are rejected by `BeginTurn`.
 * One resident Request per slot (`model.qwen38_graph.max_batch_size`, default 1); further Requests queue behind the resident ones.
   One Engine per model at a time.

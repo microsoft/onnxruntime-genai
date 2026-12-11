@@ -12,6 +12,27 @@
 
 namespace Generators {
 
+namespace {
+
+// Runs one draft-sampling call of a Request for the device. A proposal the Request cannot sample (std::invalid_argument for
+// a malformed lattice, std::runtime_error for non-finite scores) becomes a recoverable Qwen38DraftProposalError, so the
+// device drops that slot's drafts and continues target-only. A std::logic_error that is not std::invalid_argument (the
+// Request no longer runs a sampled turn) is a state error and propagates unchanged.
+template <typename Fn>
+auto RecoverableDraftProposal(Fn&& fn) -> decltype(fn()) {
+  try {
+    return fn();
+  } catch (const Qwen38DraftProposalError&) {
+    throw;
+  } catch (const std::invalid_argument& e) {
+    throw Qwen38DraftProposalError{e.what()};
+  } catch (const std::runtime_error& e) {
+    throw Qwen38DraftProposalError{e.what()};
+  }
+}
+
+}  // namespace
+
 // ------------------------------------------------------------------------------------------------
 // Session
 // ------------------------------------------------------------------------------------------------
@@ -805,9 +826,11 @@ void Qwen38GraphSession::AddStats(SpeculativeStats& stats) const {
 // ------------------------------------------------------------------------------------------------
 void Qwen38GraphExecutor::ValidateTurn(const EffectiveTurnPolicy& policy, const TurnOptions& options) const {
   constexpr const char* prefix = "The qwen38_flash_graph backend ";
+  // Sampled turns (temperature / top-k / top-p with the Request's random streams) are admitted whenever the device can
+  // sample; the per-turn options below stay unsupported for greedy and sampled turns alike.
   if (!policy.IsGreedy() && !session_->SupportsSampling()) {
     throw std::runtime_error(std::string{prefix} +
-                             "decodes greedily only (its device loop verifies drafts by argmax); set do_sample to false for the turn.");
+                             "cannot sample on this device (it verifies drafts by argmax only); set do_sample to false for the turn.");
   }
   if (policy.repetition_penalty != 1.0f) {
     throw std::runtime_error(std::string{prefix} + "does not support repetition_penalty.");
@@ -854,12 +877,14 @@ void Qwen38GraphExecutor::Decode(ScheduledRequests& scheduled_requests, Executio
                   size_t steps_count, std::vector<int32_t>& out_tokens,
                   std::vector<std::vector<int32_t>>& out_dist_indices,
                   std::vector<std::vector<float>>& out_dist_probs) {
-            owner->SampleExternalDraftLattice(top_k, candidate_ids, scores, steps_count,
-                                              out_tokens, out_dist_indices, out_dist_probs);
+            RecoverableDraftProposal([&] {
+              owner->SampleExternalDraftLattice(top_k, candidate_ids, scores, steps_count,
+                                                out_tokens, out_dist_indices, out_dist_probs);
+            });
           };
       step.sampled_draft_callbacks.sample_distribution =
           [owner](std::span<const int32_t> indices, std::span<const float> probs) {
-            return owner->SampleExternalDraftDistribution(indices, probs);
+            return RecoverableDraftProposal([&] { return owner->SampleExternalDraftDistribution(indices, probs); });
           };
       step.sampled_draft_callbacks.verify_draft =
           [owner](std::span<const float> logits, int32_t draft_token,
