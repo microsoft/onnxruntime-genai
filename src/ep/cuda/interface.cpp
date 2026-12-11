@@ -49,6 +49,9 @@
 namespace Generators {
 
 static_assert(std::is_trivially_copyable_v<cuda::StateUpdateReplayDescGpu>);
+// TreeCompactionReservedBytes sizes the lazily allocated device descriptor array from the host
+// descriptor, so the device copy must not be larger.
+static_assert(sizeof(cuda::TableRowCompactionDescGpu) <= sizeof(TableRowCompactionDesc));
 
 GenaiInterface* gp_genai{};
 Ort::Allocator* ort_allocator_{};
