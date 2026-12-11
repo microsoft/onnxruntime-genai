@@ -632,6 +632,35 @@ std::vector<int> ResolveQwen38ParallelDevices(
   return resolved;
 }
 
+Qwen38MultiGpuLayout StoreResolvedQwen38MultiGpuLayout(const std::string& pipeline_spec, const std::string& parallel_spec,
+                                                       const std::vector<Qwen38GpuDeviceSpec>& visible_devices,
+                                                       std::string& pipeline_devices, std::string& parallel_devices) {
+  Qwen38MultiGpuLayout layout;
+  layout.pipeline = ResolveQwen38PipelineDevices(pipeline_spec, visible_devices);
+  layout.parallel = ResolveQwen38ParallelDevices(parallel_spec, visible_devices);
+  if (layout.pipeline && !layout.parallel.empty()) {
+    throw std::invalid_argument(
+        "qwen38_graph: cannot enable both pipeline_devices and parallel_devices simultaneously");
+  }
+  pipeline_devices.clear();
+  if (layout.pipeline) {
+    pipeline_devices = std::to_string(layout.pipeline->first) + "," + std::to_string(layout.pipeline->second);
+  }
+  parallel_devices.clear();
+  for (size_t i = 0; i < layout.parallel.size(); ++i) {
+    if (i > 0) parallel_devices += ",";
+    parallel_devices += std::to_string(layout.parallel[i]);
+  }
+  return layout;
+}
+
+Qwen38MultiGpuLayout ReadResolvedQwen38MultiGpuLayout(const std::string& pipeline_devices,
+                                                      const std::string& parallel_devices) {
+  // No visible devices: an explicit list is taken as is, and an unresolved "auto" stays inactive.
+  return Qwen38MultiGpuLayout{ResolveQwen38PipelineDevices(pipeline_devices, {}),
+                              ResolveQwen38ParallelDevices(parallel_devices, {})};
+}
+
 int ParseQwen38SplitLayerOverride(std::string_view raw) {
   const std::string s = TrimAscii(raw);
   if (s.empty() || s == "0" || s == "auto") return 0;
@@ -1369,11 +1398,32 @@ Qwen38SplitOnnxModels SplitQwen38OnnxModelFile(
   return SplitQwen38OnnxModel(bytes, split_layer, hidden_size, num_branches);
 }
 
+std::filesystem::path ResolveQwen38SplitModelDumpDir(std::string_view env_value) {
+  const auto is_space = [](char c) { return std::isspace(static_cast<unsigned char>(c)) != 0; };
+  while (!env_value.empty() && is_space(env_value.front())) env_value.remove_prefix(1);
+  while (!env_value.empty() && is_space(env_value.back())) env_value.remove_suffix(1);
+  if (env_value.empty()) return {};
+  const std::string value{env_value};
+  std::filesystem::path dir{value};
+  if (!dir.is_absolute()) {
+    throw std::invalid_argument("qwen38_graph: ORT_QWEN38_SPLIT_MODEL_DIR must be an absolute directory, got '" + value +
+                                "'");
+  }
+  return dir;
+}
+
 void WriteQwen38SplitModelsToDirectory(
     const Qwen38SplitOnnxModels& split_models,
     const Qwen38DualGpuSplitPlan& plan,
     const std::filesystem::path& output_dir,
     std::string_view source_model_name) {
+  for (const char* name : {"model_stage0.onnx", "model_stage1.onnx", "split_manifest.json"}) {
+    std::error_code ec;
+    if (std::filesystem::exists(output_dir / name, ec) || ec) {
+      throw std::runtime_error("qwen38_graph_split: refusing to overwrite " + (output_dir / name).string() +
+                               "; choose an empty directory for the split model dump");
+    }
+  }
   std::filesystem::create_directories(output_dir);
   auto write_checked = [](const std::filesystem::path& dst, std::span<const std::byte> data) {
     std::ofstream f(dst, std::ios::binary | std::ios::trunc);

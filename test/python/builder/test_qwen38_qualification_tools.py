@@ -676,7 +676,6 @@ def test_config_description_accepts_a_current_package_config():
         "pipeline_devices": "auto",
         "parallel_devices": "auto",
         "split_layer": 0,
-        "split_model_dir": "",
         "kv_capacity": 262144,
         "max_batch_size": 4,
         "warmup": True,

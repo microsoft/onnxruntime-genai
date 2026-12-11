@@ -1184,6 +1184,9 @@ struct Qwen38GraphEngine final : Qwen38DecodeDevice {
     PlaneBuffer pipe_stage0_bridge_out[2], pipe_stage1_bridge_in[2];
     void* ev_s0_inputs_ready[2]{nullptr, nullptr};
     void* ev_s0_bridge_ready[2]{nullptr, nullptr};
+    // embeds_host is read by the asynchronous Stage 0 embedding upload: it is refilled only after that upload ran.
+    void* ev_s0_embeds_uploaded{nullptr};
+    Qwen38PinnedUploadFence embeds_host_fence;
     std::unique_ptr<OrtRunOptions> stage0_run_options;
     std::mutex s0_worker_mu;
     std::condition_variable s0_worker_cv;
@@ -1317,13 +1320,13 @@ struct Qwen38GraphModel : Model {
   bool dual_gpu_{false};
   int stage0_device_id_{-1};
   int stage1_device_id_{0};
-  void* stage0_stream_{};
+  // Destroyed after the Stage 0 session (declared below), also when the constructor throws after creating it.
+  PlaneStream stage0_stream_;
   std::unique_ptr<OrtMemoryInfo> stage0_memory_info_;
   std::unique_ptr<OrtSessionOptions> stage0_session_options_;
   Qwen38DualGpuSplitPlan split_plan_{};
   std::vector<Qwen38BridgeTensorSpec> bridge_specs_;
   std::vector<std::byte> stage0_model_bytes_, stage1_model_bytes_;
-  std::filesystem::path stage0_model_file_, stage1_model_file_;
   std::unique_ptr<Qwen38WeightPool> pool_;
   std::unique_ptr<Qwen38FileMapping> embed_mapping_;
   bool embed_is_int8_{false};

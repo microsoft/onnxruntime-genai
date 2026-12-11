@@ -219,6 +219,46 @@ struct PlaneBuffer {
   int device_{-1};
 };
 
+// A CUDA stream created on `device` (the thread's current device when negative) and destroyed on that device when the owner
+// goes, so a holder whose constructor throws after creating it (e.g. a model whose Stage 1 session fails to load after the
+// Stage 0 stream exists) does not leak it. The previous device of the thread is restored after both.
+struct PlaneStream {
+  PlaneStream() = default;
+  PlaneStream(Qwen38Plane& plane, int device);
+  ~PlaneStream();
+  PlaneStream(PlaneStream&& other) noexcept;
+  PlaneStream& operator=(PlaneStream&& other) noexcept;
+  PlaneStream(const PlaneStream&) = delete;
+  PlaneStream& operator=(const PlaneStream&) = delete;
+
+  void* get() const noexcept { return stream_; }
+  int device() const noexcept { return device_; }
+  // Destroys the stream now (no-op when there is none).
+  void reset() noexcept;
+
+ private:
+  Qwen38Plane* plane_{};
+  void* stream_{};
+  int device_{-1};
+};
+
+// Guards a pinned host staging buffer that asynchronous uploads on another stream read, such as the Stage 0 embedding upload
+// of the pipelined two-GPU prefill: the Stage 0 worker only reports that its work was submitted, so that upload can still be
+// reading the buffer when the host refills it for the next chunk. RecordUpload() marks the end of an upload enqueued on
+// `upload_stream` with `event` (an event of that stream's device, reused for every upload). When an upload is recorded,
+// WaitBeforeRefill() makes `host_stream` wait for it and synchronizes `host_stream`, so the buffer can be overwritten;
+// uploads on `host_stream` itself are ordered by its own synchronization. Not thread-safe: the host thread that fills the
+// buffer calls both.
+class Qwen38PinnedUploadFence {
+ public:
+  void RecordUpload(Qwen38Plane& plane, void* event, void* upload_stream);
+  void WaitBeforeRefill(Qwen38Plane& plane, void* host_stream);
+  bool pending() const noexcept { return event_ != nullptr; }
+
+ private:
+  void* event_{};
+};
+
 // Demand-paged CUDA Driver VMM device allocation for sequence-strided KV / index-key cache tensors
 // (`[outer_slices, seq_capacity, inner_stride_bytes]`). Reserves the full `seq_capacity` virtual address range up
 // front (`0 B` unmapped tail physical VRAM) so captured CUDA Graphs never change base pointer or stride, while

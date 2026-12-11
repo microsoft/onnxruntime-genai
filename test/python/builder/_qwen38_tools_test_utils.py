@@ -91,7 +91,6 @@ QWEN38_GRAPH_KEYS = {
     "pipeline_devices": None,
     "parallel_devices": None,
     "split_layer": None,
-    "split_model_dir": None,
     "kv_capacity": None,
     "max_batch_size": None,
     "warmup": None,
@@ -125,6 +124,7 @@ REMOVED_QWEN38_GRAPH_KEYS = (
     "target_s2_graph_id",
     "head_s1_graph_id",
     "head_s2_graph_id",
+    "split_model_dir",
 )
 
 

@@ -562,15 +562,14 @@ Unified `qwen38_flash_graph` packages (`RC5`/`RC6` `QMoE` and `GGUF` `MoEPacked`
   "model": {
     "qwen38_graph": {
       "pipeline_devices": "auto",
-      "split_layer": 0,
-      "split_model_dir": ""
+      "split_layer": 0
     }
   }
 }
 ```
 
 - `"pipeline_devices": "auto"` (or explicit `"1,0"`) places Stage 0 (`layers 0 .. split_layer - 1`) on the first-listed / smaller-VRAM GPU and Stage 1 (`layers split_layer .. 47` + `lm_head` + `SpeculativePrefixCommit` + `dflash2`) on the second-listed / larger-VRAM GPU, expanding total resident GPU MoE expert capacity across both devices while keeping CUDA Graphs enabled on both GPUs.
-- `"split_layer": 0` selects the optimal cut dynamically from live GPU VRAM and `expert-profile.bin`; `"split_model_dir"` optionally writes `model_stage0.onnx`, `model_stage1.onnx`, and `split_manifest.json` to disk for inspection (when empty, partitioned `ModelProto` buffers are loaded directly from memory).
+- `"split_layer": 0` selects the optimal cut dynamically from live GPU VRAM and `expert-profile.bin`. The partitioned `ModelProto` buffers are loaded directly from memory; for inspection, the host-side diagnostic `ORT_QWEN38_SPLIT_MODEL_DIR=<absolute dir>` also writes `model_stage0.onnx`, `model_stage1.onnx`, and `split_manifest.json` there (never overwriting existing files).
 - See [`docs/Qwen38ParallelDevices.md`](../../../docs/Qwen38ParallelDevices.md) for the recommended **2–8 GPU parallel MoE co-execution (`"parallel_devices": "auto"` or `ORT_QWEN38_PARALLEL_DEVICES="0,1[,2..7]"`)** mode (zero graph splitting, concurrent decode & prefill across up to 8 GPUs), and [`docs/Qwen38PipelineDevices.md`](../../../docs/Qwen38PipelineDevices.md) for the sequential two-stage pipeline-splitting contract.
 
 ## 7. Long-Context QSA KV Cache Streaming (`>= 64K`)

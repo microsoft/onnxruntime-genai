@@ -568,6 +568,8 @@ void Qwen38GraphEngine::BuildFastPrefill() {
         const size_t max_emb_bytes =
             static_cast<size_t>(fast->chunk) * static_cast<size_t>(model_.config_->model.decoder.hidden_size) * 2;
         fast->stage0_embeds = PlaneBuffer(plane_, max_emb_bytes, stage0_->stream, stage0_->device_id);
+        ScopedPlaneDevice s0_guard{plane_, stage0_->device_id, "cudaSetDevice(s0 embeds upload event)"};
+        plane_.Check(plane_.event_create(&fast->ev_s0_embeds_uploaded), "cudaEventCreate(ev_s0_embeds_uploaded)");
       }
       {
         std::vector<int64_t> ones_h(slots, 1), ar64_h(slots);
@@ -742,6 +744,9 @@ void Qwen38GraphEngine::ShutdownFastPrefillPipeline() noexcept {
       if (stage0_) {
         destroy_event(fast_->ev_s0_bridge_ready[b], stage0_->device_id, "cudaSetDevice(destroy pipe s0 event)");
       }
+    }
+    if (stage0_) {
+      destroy_event(fast_->ev_s0_embeds_uploaded, stage0_->device_id, "cudaSetDevice(destroy s0 embeds upload event)");
     }
   }
 }
@@ -1111,6 +1116,9 @@ void Qwen38GraphEngine::FastAppend(std::span<const int32_t> tokens) {
         };
         plane_.Check(plane_.memcpy_h2d(f.pipe_idx[b].data(), meta32, sizeof(meta32), stream_), "pipe prefill meta");
         if (need_s0_embeds || need_s1_embeds) {
+          // The Stage 0 upload of an earlier chunk may still be reading embeds_host (the worker only reported that its
+          // Run was submitted): wait for it before the buffer is refilled.
+          f.embeds_host_fence.WaitBeforeRefill(plane_, stream_);
           model_.RunCpuEmbedding(chunk.data() + lo_c, m_c, f.embeds_host.data());
           if (need_s1_embeds) {
             plane_.Check(plane_.memcpy_h2d(f.pipe_embeds[b].data(), f.embeds_host.data(), m_c * embed_row_bytes, stream_),
@@ -1121,6 +1129,7 @@ void Qwen38GraphEngine::FastAppend(std::span<const int32_t> tokens) {
             plane_.Check(plane_.memcpy_h2d(f.pipe_stage0_embeds[b].data(), f.embeds_host.data(), m_c * embed_row_bytes,
                                            stage0_->stream),
                          "upload pipe s0 embeds");
+            f.embeds_host_fence.RecordUpload(plane_, f.ev_s0_embeds_uploaded, stage0_->stream);
           }
         }
         plane_.Check(plane_.memcpy_peer(f.pipe_stage0_tokens[b].data(), stage0_->device_id,
@@ -1423,12 +1432,14 @@ void Qwen38GraphEngine::FastAppend(std::span<const int32_t> tokens) {
       }
       if (f.dense_info.HasInput("inputs_embeds") ||
           (stage0_ && f.stage0_dense_info.HasInput("inputs_embeds"))) {
+        f.embeds_host_fence.WaitBeforeRefill(plane_, stream_);
         model_.RunCpuEmbedding(chunk.data() + lo, m, f.embeds_host.data());
         if (stage0_) {
           ScopedPlaneDevice dev_guard{plane_, stage0_->device_id, "cudaSetDevice(stage0 embeds)"};
           plane_.Check(plane_.memcpy_h2d(f.stage0_embeds.data(), f.embeds_host.data(), m * embed_row_bytes,
                                          stage0_->stream),
                        "upload stage0 inputs_embeds");
+          f.embeds_host_fence.RecordUpload(plane_, f.ev_s0_embeds_uploaded, stage0_->stream);
         } else {
           plane_.Check(plane_.memcpy_h2d(f.embeds.data(), f.embeds_host.data(), m * embed_row_bytes, stream_),
                        "upload inputs_embeds");

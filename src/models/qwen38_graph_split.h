@@ -101,6 +101,27 @@ std::vector<int> ResolveQwen38ParallelDevices(
     const std::string& spec,
     const std::vector<Qwen38GpuDeviceSpec>& visible_devices);
 
+// The multi-GPU layout of a qwen38_flash_graph model: a Stage 0 pipeline (Stage 0, Stage 1) or a parallel device list
+// (primary first), at most one of them.
+struct Qwen38MultiGpuLayout {
+  std::optional<std::pair<int, int>> pipeline;
+  std::vector<int> parallel;  // empty or 2..8 devices
+};
+
+// Resolves the pipeline / parallel specifications (the environment overrides or the package values) over `visible_devices`
+// and stores the result in `pipeline_devices` / `parallel_devices` as explicit device lists ("d0,d1", "d0,d1[,...]"), or
+// empty for an inactive specification ("", "off", an "auto" that finds fewer than two eligible GPUs). Every later consumer
+// of those fields (the KV cache policy, the session creation, the runtime profiles) then sees the layout that runs. Throws
+// std::invalid_argument when both resolve to a layout.
+Qwen38MultiGpuLayout StoreResolvedQwen38MultiGpuLayout(const std::string& pipeline_spec, const std::string& parallel_spec,
+                                                       const std::vector<Qwen38GpuDeviceSpec>& visible_devices,
+                                                       std::string& pipeline_devices, std::string& parallel_devices);
+
+// The layout StoreResolvedQwen38MultiGpuLayout stored. It reads the explicit lists only: it never resolves "auto" against
+// the GPUs or rereads the environment, so it cannot disagree with the preflight.
+Qwen38MultiGpuLayout ReadResolvedQwen38MultiGpuLayout(const std::string& pipeline_devices,
+                                                      const std::string& parallel_devices);
+
 // Parses an explicit split-layer override string (e.g. from ORT_QWEN38_SPLIT_LAYER): "", "0", or "auto" -> 0;
 // positive integers -> split_layer; negative or malformed strings throw std::invalid_argument.
 int ParseQwen38SplitLayerOverride(std::string_view raw);
@@ -148,8 +169,14 @@ Qwen38SplitOnnxModels SplitQwen38OnnxModelFile(
     int hidden_size = 2560,
     int num_branches = 4);
 
-// Writes `model_stage0.onnx`, `model_stage1.onnx`, and `split_manifest.json` into `output_dir`, validating I/O
-// completion so partial or stale artifacts are never left silently on disk.
+// The directory ORT_QWEN38_SPLIT_MODEL_DIR (`env_value`) names for the diagnostic dump of the partitioned Stage 0 / Stage 1
+// models, or an empty path when it is unset or empty. Dumping is a host-side opt-in only (no genai_config.json key selects
+// it), and the path must be absolute so it never resolves into the model package; throws std::invalid_argument otherwise.
+std::filesystem::path ResolveQwen38SplitModelDumpDir(std::string_view env_value);
+
+// Writes `model_stage0.onnx`, `model_stage1.onnx`, and `split_manifest.json` into `output_dir` (created when missing),
+// validating I/O completion so partial artifacts are never left silently on disk. Throws std::runtime_error, before writing
+// anything, when any of the three files already exists: a diagnostic dump never overwrites files.
 void WriteQwen38SplitModelsToDirectory(
     const Qwen38SplitOnnxModels& split_models,
     const Qwen38DualGpuSplitPlan& plan,
