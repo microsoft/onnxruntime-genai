@@ -109,3 +109,14 @@ def test_non_powers_of_two_are_rejected(block_size):
 def test_non_positive_block_sizes_are_rejected(block_size):
     with pytest.raises(ValueError, match="paged_block_size must be a positive integer"):
         _check_extra_options({"use_paged_attention": "true", "paged_block_size": block_size})
+
+
+@pytest.mark.parametrize(("paged", "accepted"), [("true", True), ("false", False)])
+def test_tree_verification_requires_paged_attention(paged, accepted):
+    options = {"use_paged_attention": paged, "tree_verification": "true"}
+    if accepted:
+        _check_extra_options(options)
+        assert options["tree_verification"] is True
+    else:
+        with pytest.raises(ValueError, match="tree_verification requires the CUDA EP and use_paged_attention=true"):
+            _check_extra_options(options)
