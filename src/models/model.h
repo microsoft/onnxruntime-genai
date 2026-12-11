@@ -25,10 +25,8 @@ void Cast(OrtValue& input, std::unique_ptr<OrtValue>& output, DeviceInterface& d
 void CheckResult(extError_t error);
 void EnsureDeviceOrtInit(DeviceInterface& device, const Config& config);
 void ApplyRunOption(OrtRunOptions& run_options, const char* key, const char* value);
-ValidTokenRange ComputePrefillValidTokenRange(const Model& model,
-                                              DeviceSpan<int32_t>& next_tokens,
-                                              std::optional<size_t> added_padding = std::nullopt,
-                                              bool all_tokens_valid = false);
+ValidTokenRange InferPrefillValidTokenRangeFromPadId(const Model& model,
+                                                     DeviceSpan<int32_t>& next_tokens);
 void ApplySessionOptionsFromConfig(
     const Config& config,
     const Config::SessionOptions& config_session_options,
@@ -102,9 +100,15 @@ struct State {
   // the state up to date, and StartTurn before it runs the appended tokens. Default no-op.
   virtual void DiscardNextLogits() {}
   virtual void StartTurn() {}
-  virtual void PreparePrefill(std::optional<size_t> added_padding = std::nullopt) {
+  virtual void PreparePrefill(std::optional<ValidTokenRange> valid_range = std::nullopt) {
     prefill_pending_ = true;
-    prefill_added_padding_ = added_padding;
+    prefill_valid_range_ = valid_range;
+    prefill_row_valid_lengths_.clear();
+  }
+  virtual void PreparePrefillBatch(std::vector<size_t> row_valid_lengths) {
+    prefill_pending_ = true;
+    prefill_valid_range_.reset();
+    prefill_row_valid_lengths_ = std::move(row_valid_lengths);
   }
 
   void DumpInputs();
@@ -133,7 +137,8 @@ struct State {
   int GraphIdForLength(int graph_capture_length, int graph_capture_variant);
   bool first_run_{true};
   bool prefill_pending_{false};
-  std::optional<size_t> prefill_added_padding_{};
+  std::optional<ValidTokenRange> prefill_valid_range_{};
+  std::vector<size_t> prefill_row_valid_lengths_{};
 
   std::unique_ptr<OrtRunOptions> run_options_;
 

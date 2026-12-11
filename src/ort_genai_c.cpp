@@ -793,12 +793,12 @@ OgaResult* OGA_API_CALL OgaGenerator_AppendTokenSequences(OgaGenerator* generato
     throw std::runtime_error("input sequences count does not match batch size");
   }
   std::vector<std::span<const int32_t>> span_sequences;
+  span_sequences.reserve(sequences->size());
   for (size_t i = 0; i < sequences->size(); i++) {
     span_sequences.emplace_back((*sequences)[i]);
   }
 
-  auto input_ids = Generators::PadInputs(span_sequences, generator->model_->config_->model.pad_token_id);
-  generator->AppendTokens(input_ids);
+  generator->AppendTokenSequences(span_sequences);
   return nullptr;
   OGA_CATCH
 }

@@ -6,7 +6,8 @@ struct InputIDs {
   virtual ~InputIDs() = default;
   virtual void Add() = 0;
   virtual std::array<int64_t, 2> GetShape() const = 0;
-  virtual void PreparePrefill(size_t /*num_tokens*/) {}
+  virtual void PreparePrefill(size_t /*num_tokens*/,
+                              std::optional<ValidTokenRange> /*valid_token_range*/ = std::nullopt) {}
   virtual void Update(DeviceSpan<int32_t> next_tokens,
                       std::optional<ValidTokenRange> valid_token_range = std::nullopt) = 0;
   virtual OrtValue* Get() = 0;
@@ -59,7 +60,8 @@ struct WindowedInputIDs : public InputIDs {
   WindowedInputIDs& operator=(const WindowedInputIDs&) = delete;
 
   void Add() override;
-  void PreparePrefill(size_t num_tokens) override;
+  void PreparePrefill(size_t num_tokens,
+                      std::optional<ValidTokenRange> valid_token_range = std::nullopt) override;
   void Update(DeviceSpan<int32_t> next_tokens,
               std::optional<ValidTokenRange> valid_token_range = std::nullopt) override;
   std::array<int64_t, 2> GetShape() const override { return shape_; }
@@ -69,11 +71,12 @@ struct WindowedInputIDs : public InputIDs {
   State& state_;
   const Model& model_{state_.model_};
   size_t input_index_{~0U};
+
   size_t window_size_{};
   size_t num_windows_{};
   size_t window_index_{};
   bool prefill_prepared_{false};
-  ValidTokenRange inferred_valid_range_{};
+  std::optional<ValidTokenRange> prepared_valid_range_{};
   const char* name_;
   std::array<int64_t, 2> shape_{};
   ONNXTensorElementDataType type_;

@@ -92,13 +92,14 @@ WindowedKeyValueCache::WindowedKeyValueCache(State& state)
   }
   configured_window_size_ = static_cast<size_t>(initial_window_size);
 
-  const auto num_key_value_heads = model_.config_->model.decoder.num_key_value_heads;
-  const auto head_size = model_.config_->model.decoder.head_size;
-  const auto context_length = model_.config_->model.context_length;
+  const int64_t num_key_value_heads = model_.config_->model.decoder.num_key_value_heads;
+  const int64_t head_size = model_.config_->model.decoder.head_size;
+  const int64_t context_length = model_.config_->model.context_length;
+  const int64_t initial_window_len = initial_window_size;
 
   // SlideLayer requires context_length - window_size to be at least one full window.
   // Reject invalid values before shape arithmetic can underflow.
-  const int64_t minimum_context_length = 2 * static_cast<int64_t>(initial_window_size);
+  const int64_t minimum_context_length = 2 * initial_window_len;
   if (context_length <= 0 ||
       context_length < minimum_context_length) {
     throw std::runtime_error("Invalid sliding window configuration: context_length (" +
@@ -110,16 +111,16 @@ WindowedKeyValueCache::WindowedKeyValueCache(State& state)
   }
 
   const auto initial_key_cache_shape_in =
-      CacheTensorShape{num_key_value_heads, 1, head_size, context_length - initial_window_size};
+      CacheTensorShape{num_key_value_heads, 1, head_size, context_length - initial_window_len};
 
   const auto initial_key_cache_shape_out =
-      CacheTensorShape{num_key_value_heads, 1, head_size, initial_window_size};
+      CacheTensorShape{num_key_value_heads, 1, head_size, initial_window_len};
 
   const auto initial_value_cache_shape_in =
-      CacheTensorShape{num_key_value_heads, 1, context_length - initial_window_size, head_size};
+      CacheTensorShape{num_key_value_heads, 1, context_length - initial_window_len, head_size};
 
   const auto initial_value_cache_shape_out =
-      CacheTensorShape{num_key_value_heads, 1, initial_window_size, head_size};
+      CacheTensorShape{num_key_value_heads, 1, initial_window_len, head_size};
 
   per_layer_states_ = MakeInitialPerLayerStates(layer_count_, static_cast<size_t>(initial_window_size),
                                                 initial_key_cache_shape_in, initial_key_cache_shape_out,
@@ -195,9 +196,9 @@ void WindowedKeyValueCache::PrepareLayer(size_t layer_idx, size_t next_input_wid
     return;
   }
 
-  const auto num_key_value_heads = model_.config_->model.decoder.num_key_value_heads;
-  const auto head_size = model_.config_->model.decoder.head_size;
-  const auto context_length = model_.config_->model.context_length;
+  const int64_t num_key_value_heads = model_.config_->model.decoder.num_key_value_heads;
+  const int64_t head_size = model_.config_->model.decoder.head_size;
+  const int64_t context_length = model_.config_->model.context_length;
   const auto pad_value = static_cast<uint8_t>(model_.config_->model.decoder.sliding_window->pad_value);
 
   const int64_t in_len = layer_state.key_cache_shape_in[3];
@@ -244,7 +245,7 @@ void WindowedKeyValueCache::PrepareLayer(size_t layer_idx, size_t next_input_wid
     val_dst = new_val_in->GetTensorMutableData<uint8_t>();
   }
 
-  const int64_t num_key_chunks = num_key_value_heads * head_size;
+  const int64_t num_key_chunks = static_cast<int64_t>(num_key_value_heads) * head_size;
   const int64_t out_skip = out_len - kept_from_out;
   for (int64_t j = 0; j < num_key_chunks; ++j) {
     uint8_t* dst_row = key_dst + j * target_in_len;

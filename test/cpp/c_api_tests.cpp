@@ -3764,6 +3764,20 @@ TEST(CAPITests, RequestSetDraftTokensRunsProposal) {
 TEST(CAPITests, AllPadPrefillSingleAndBatched) {
   auto model = OgaModel::Create(MODEL_PATH "hf-internal-testing/tiny-random-gpt2-fp32");
   constexpr int32_t kPadTokenId = 98;
+  auto read_int_tensor = [](OgaTensor& tensor) {
+    const auto shape = tensor.Shape();
+    size_t count = 1;
+    for (int64_t dim : shape) count *= static_cast<size_t>(dim);
+    std::vector<int64_t> out(count);
+    if (tensor.Type() == OgaElementType_int64) {
+      const auto* data = reinterpret_cast<const int64_t*>(tensor.Data());
+      std::copy_n(data, count, out.begin());
+    } else {
+      const auto* data = reinterpret_cast<const int32_t*>(tensor.Data());
+      for (size_t i = 0; i < count; ++i) out[i] = data[i];
+    }
+    return out;
+  };
 
   {
     auto params = OgaGeneratorParams::Create(*model);
@@ -3782,6 +3796,7 @@ TEST(CAPITests, AllPadPrefillSingleAndBatched) {
     EXPECT_EQ(seq0_out[2], kPadTokenId);
   }
 
+  // Batched AppendTokenSequences with an explicit empty sequence (row 1 valid length == 0).
   {
     auto params = OgaGeneratorParams::Create(*model);
     params->SetSearchOption("min_length", 5);
@@ -3790,10 +3805,57 @@ TEST(CAPITests, AllPadPrefillSingleAndBatched) {
     auto generator = OgaGenerator::Create(*model, *params);
     auto sequences = OgaSequences::Create();
     const std::array<int32_t, 3> seq0{2, 3, 4};
-    const std::array<int32_t, 3> seq1{kPadTokenId, kPadTokenId, kPadTokenId};
+    sequences->Append(seq0.data(), seq0.size());
+    sequences->Append(nullptr, 0);
+    generator->AppendTokenSequences(*sequences);
+    EXPECT_EQ(read_int_tensor(*generator->GetInput("attention_mask")),
+              (std::vector<int64_t>{1, 1, 1, 0, 0, 0}));
+    EXPECT_EQ(read_int_tensor(*generator->GetInput("position_ids")),
+              (std::vector<int64_t>{0, 1, 2, 0, 0, 0}));
+    generator->GenerateNextToken();
+    generator->GenerateNextToken();
+    EXPECT_EQ(read_int_tensor(*generator->GetInput("position_ids")),
+              (std::vector<int64_t>{3, 0}));
+    ASSERT_EQ(generator->GetSequenceCount(0), 5u);
+    ASSERT_EQ(generator->GetSequenceCount(1), 5u);
+  }
+
+  // Batched AppendTokenSequences preserves real BOS/EOS tokens equal to pad_token_id (98).
+  {
+    auto params = OgaGeneratorParams::Create(*model);
+    params->SetSearchOption("min_length", 4);
+    params->SetSearchOption("max_length", 8);
+    params->SetSearchOption("batch_size", 2);
+    auto generator = OgaGenerator::Create(*model, *params);
+    auto sequences = OgaSequences::Create();
+    const std::array<int32_t, 2> seq0{2, kPadTokenId};
+    const std::array<int32_t, 1> seq1{kPadTokenId};
     sequences->Append(seq0.data(), seq0.size());
     sequences->Append(seq1.data(), seq1.size());
     generator->AppendTokenSequences(*sequences);
+    EXPECT_EQ(read_int_tensor(*generator->GetInput("attention_mask")),
+              (std::vector<int64_t>{1, 1, 1, 0}));
+    EXPECT_EQ(read_int_tensor(*generator->GetInput("position_ids")),
+              (std::vector<int64_t>{0, 1, 0, 0}));
+    generator->GenerateNextToken();
+    generator->GenerateNextToken();
+    EXPECT_EQ(read_int_tensor(*generator->GetInput("position_ids")),
+              (std::vector<int64_t>{2, 1}));
+  }
+
+  // Legacy flat AppendTokens without per-row lengths infers an all-pad row from pad_token_id.
+  {
+    auto params = OgaGeneratorParams::Create(*model);
+    params->SetSearchOption("min_length", 5);
+    params->SetSearchOption("max_length", 8);
+    params->SetSearchOption("batch_size", 2);
+    auto generator = OgaGenerator::Create(*model, *params);
+    const std::array<int32_t, 6> flat_batch{2, 3, 4, kPadTokenId, kPadTokenId, kPadTokenId};
+    generator->AppendTokens(flat_batch.data(), flat_batch.size());
+    EXPECT_EQ(read_int_tensor(*generator->GetInput("attention_mask")),
+              (std::vector<int64_t>{1, 1, 1, 0, 0, 0}));
+    EXPECT_EQ(read_int_tensor(*generator->GetInput("position_ids")),
+              (std::vector<int64_t>{0, 1, 2, 0, 0, 0}));
     generator->GenerateNextToken();
     generator->GenerateNextToken();
     ASSERT_EQ(generator->GetSequenceCount(0), 5u);
@@ -4090,44 +4152,55 @@ TEST(CAPITests, SlidingWindowKvCachePrefillDecodeAndContinuation) {
     generator->GenerateNextToken();  // Samples 4 + ((36 + 8) % 10) = 8
     EXPECT_EQ(generator->GetSequenceData(0)[generator->GetSequenceCount(0) - 1], 8);
 
-    // Left-aligned prompt whose entire final window is trailing right-padding ([2, 3, 4, 0, 0, 0])
-    // preserves logits from the last real token (4 at pos=2) rather than selecting a PAD slot.
-    auto generator_pad_window = OgaGenerator::Create(*model, *params);
-    const std::array<int32_t, 6> trailing_pad_window{2, 3, 4, 0, 0, 0};
-    generator_pad_window->AppendTokens(trailing_pad_window.data(), trailing_pad_window.size());
+    // Exact-window left-aligned prompt ending in token 0 (sharing pad_token_id) keeps all 3 tokens
+    // unmasked when Generator-added padding is zero.
+    auto generator_exact_eos = OgaGenerator::Create(*model, *params);
+    const std::array<int32_t, 3> exact_eos_window{2, 5, 0};
+    generator_exact_eos->AppendTokens(exact_eos_window.data(), exact_eos_window.size());
     {
-      auto logits = generator_pad_window->GetLogits();
+      auto mask_tensor = generator_exact_eos->GetInput("attention_mask");
+      const auto* mask_data = reinterpret_cast<const int64_t*>(mask_tensor->Data());
+      EXPECT_EQ(std::vector<int64_t>(mask_data + 11, mask_data + 14), (std::vector<int64_t>{1, 1, 1}));
+
+      auto pos_tensor = generator_exact_eos->GetInput("position_ids");
+      const auto* pos_data = reinterpret_cast<const int64_t*>(pos_tensor->Data());
+      EXPECT_EQ(std::vector<int64_t>(pos_data, pos_data + 3), (std::vector<int64_t>{0, 1, 2}));
+
+      auto logits = generator_exact_eos->GetLogits();
       const auto* data = reinterpret_cast<const float*>(logits->Data());
-      EXPECT_FLOAT_EQ(data[0], 4.0f);   // Token 4 from Window 0, not PAD=0 from Window 1
+      EXPECT_FLOAT_EQ(data[0], 0.0f);   // Trailing token 0 at index 2
       EXPECT_FLOAT_EQ(data[1], 2.0f);   // Position 2
-      EXPECT_FLOAT_EQ(data[2], 90.0f);  // 10 * (2 + 3 + 4)
+      EXPECT_FLOAT_EQ(data[2], 70.0f);  // 10 * (2 + 5 + 0)
       EXPECT_FLOAT_EQ(data[3], 60.0f);  // 10 * (1 + 2 + 3)
     }
   }
 
-  // 3. Multi-window all-pad prefill keeps KV cache masked to zero and starts decode at position 0.
+  // 3. Right-aligned exact-window prompt starting with BOS==0 (generator-added padding == 0) keeps BOS
+  //    unmasked at position 0, and batched/beam configurations are rejected.
   {
-    ScopedDir pkg{write_package("allpad", "right", 8)};
+    ScopedDir pkg{write_package("exact_bos", "right", 6)};
     auto model = OgaModel::Create(pkg.path.string().c_str());
     auto params = OgaGeneratorParams::Create(*model);
     auto generator = OgaGenerator::Create(*model, *params);
 
-    const std::array<int32_t, 6> all_pad{0, 0, 0, 0, 0, 0};
-    generator->AppendTokens(all_pad.data(), all_pad.size());
+    const std::array<int32_t, 3> exact_bos{0, 5, 6};
+    generator->AppendTokens(exact_bos.data(), exact_bos.size());
     {
+      auto mask_tensor = generator->GetInput("attention_mask");
+      const auto* mask_data = reinterpret_cast<const int64_t*>(mask_tensor->Data());
+      EXPECT_EQ(std::vector<int64_t>(mask_data, mask_data + 6), (std::vector<int64_t>{0, 0, 0, 1, 1, 1}));
+
+      auto pos_tensor = generator->GetInput("position_ids");
+      const auto* pos_data = reinterpret_cast<const int64_t*>(pos_tensor->Data());
+      EXPECT_EQ(std::vector<int64_t>(pos_data, pos_data + 3), (std::vector<int64_t>{0, 1, 2}));
+
       auto logits = generator->GetLogits();
       const auto* data = reinterpret_cast<const float*>(logits->Data());
-      EXPECT_FLOAT_EQ(data[0], 0.0f);
-      EXPECT_FLOAT_EQ(data[1], 0.0f);
-      EXPECT_FLOAT_EQ(data[2], 0.0f);
-      EXPECT_FLOAT_EQ(data[3], 0.0f);
+      EXPECT_FLOAT_EQ(data[0], 6.0f);
+      EXPECT_FLOAT_EQ(data[1], 2.0f);
+      EXPECT_FLOAT_EQ(data[2], 110.0f);
+      EXPECT_FLOAT_EQ(data[3], 60.0f);
     }
-
-    generator->GenerateNextToken();  // Samples 4 + ((0 + 0) % 10) = 4
-    generator->GenerateNextToken();  // Runs 4 at pos=0 (pos+1=1) -> key_sum=40, val_sum=10 -> samples 4 + (4 % 10) = 8
-    ASSERT_EQ(generator->GetSequenceCount(0), 8u);
-    EXPECT_EQ(generator->GetSequenceData(0)[6], 4);
-    EXPECT_EQ(generator->GetSequenceData(0)[7], 8);
 
     // Batched or beam configurations are explicitly rejected for sliding_window inputs.
     auto batched_params = OgaGeneratorParams::Create(*model);
@@ -4183,7 +4256,7 @@ TEST(CAPITests, SlidingWindowKvCachePrefillDecodeAndContinuation) {
   }
 }
 
-TEST(CAPITests, SlidingWindowPipelineSkipsLmHeadOnTrailingPadWindows) {
+TEST(CAPITests, SlidingWindowPipelineSkipsNonTargetLmHeadAndPreservesZeroPadToken) {
   static constexpr uint8_t kPipelineBackboneGraph[] = {
       0x08, 0x08, 0x3a, 0xfd, 0x06, 0x0a, 0x25, 0x0a, 0x09, 0x69, 0x6e, 0x70, 0x75, 0x74, 0x5f, 0x69,
       0x64, 0x73, 0x12, 0x07, 0x74, 0x6f, 0x6b, 0x5f, 0x69, 0x36, 0x34, 0x22, 0x04, 0x43, 0x61, 0x73,
@@ -4327,35 +4400,36 @@ TEST(CAPITests, SlidingWindowPipelineSkipsLmHeadOnTrailingPadWindows) {
   auto params = OgaGeneratorParams::Create(*model);
   auto generator = OgaGenerator::Create(*model, *params);
 
-  // Window 0 [2, 3, 4] runs lm_head; Window 1 [0, 0, 0] skips lm_head and preserves Window 0 logits.
-  const std::array<int32_t, 6> prompt1{2, 3, 4, 0, 0, 0};
+  // Multi-window generator-padded prompt [2, 3, 4, 0] -> [2, 3, 4, 0, 0, 0]:
+  // Window 0 skips lm_head; Window 1 runs lm_head and selects trailing real token 0 (not pad slot 2).
+  const std::array<int32_t, 4> prompt1{2, 3, 4, 0};
   generator->AppendTokens(prompt1.data(), prompt1.size());
   {
     auto logits = generator->GetLogits();
     const auto* data = reinterpret_cast<const float*>(logits->Data());
-    EXPECT_FLOAT_EQ(data[0], 4.0f);  // Last real token ID from Window 0
-    EXPECT_FLOAT_EQ(data[1], 2.0f);  // Position 2
-    EXPECT_FLOAT_EQ(data[2], 3.0f);  // 3 active unmasked slots
+    EXPECT_FLOAT_EQ(data[0], 0.0f);  // Trailing real token 0 at slot 0 of Window 1
+    EXPECT_FLOAT_EQ(data[1], 3.0f);  // Position 3
+    EXPECT_FLOAT_EQ(data[2], 4.0f);  // 4 active unmasked slots
   }
 
-  // Decode after LM-head skip: samples 3 + ((4 + 2) % 10) = 9, then runs 9 at pos=3 (mask_sum=4) -> samples 5.
+  // Decode: samples 3 + ((0 + 3) % 10) = 6, then runs 6 at pos=4 (mask_sum=5) -> samples 3 + ((6 + 4) % 10) = 3.
   generator->GenerateNextToken();
   generator->GenerateNextToken();
   ASSERT_EQ(generator->GetSequenceCount(0), 8u);
-  EXPECT_EQ(generator->GetSequenceData(0)[6], 9);
-  EXPECT_EQ(generator->GetSequenceData(0)[7], 5);
+  EXPECT_EQ(generator->GetSequenceData(0)[6], 6);
+  EXPECT_EQ(generator->GetSequenceData(0)[7], 3);
 
-  // Continuation with another trailing all-pad window ([5, 6, 0, 0, 0, 0]) followed by decode.
-  const std::array<int32_t, 6> prompt2{5, 6, 0, 0, 0, 0};
+  // Exact-window continuation [5, 6, 0] (generator-added padding == 0) keeps trailing token 0 unmasked.
+  const std::array<int32_t, 3> prompt2{5, 6, 0};
   generator->AppendTokens(prompt2.data(), prompt2.size());
   {
     auto logits = generator->GetLogits();
     const auto* data = reinterpret_cast<const float*>(logits->Data());
-    EXPECT_FLOAT_EQ(data[0], 6.0f);  // Last real token ID from Window 0 of continuation
-    EXPECT_FLOAT_EQ(data[1], 6.0f);  // Positions: 0..2 (prompt1), 3 (9), 4 (5), 5..6 (prompt2)
-    EXPECT_FLOAT_EQ(data[2], 7.0f);  // 3 + 2 + 2 = 7 active unmasked slots in context_length=16
+    EXPECT_FLOAT_EQ(data[0], 0.0f);  // Trailing real token 0 at slot 2
+    EXPECT_FLOAT_EQ(data[1], 8.0f);  // Positions: 0..3 (prompt1), 4 (6), 5 (3), 6..8 (prompt2)
+    EXPECT_FLOAT_EQ(data[2], 9.0f);  // 4 + 2 + 3 = 9 active unmasked slots in context_length=16
   }
-  generator->GenerateNextToken();  // Samples 3 + ((6 + 6) % 10) = 5
-  ASSERT_EQ(generator->GetSequenceCount(0), 15u);
-  EXPECT_EQ(generator->GetSequenceData(0)[14], 5);
+  generator->GenerateNextToken();  // Samples 3 + ((0 + 8) % 10) = 11
+  ASSERT_EQ(generator->GetSequenceCount(0), 12u);
+  EXPECT_EQ(generator->GetSequenceData(0)[11], 11);
 }

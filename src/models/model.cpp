@@ -662,25 +662,11 @@ State::State(const GeneratorParams& params, const Model& model, DeviceInterface*
   }
 }
 
-ValidTokenRange ComputePrefillValidTokenRange(const Model& model,
-                                              DeviceSpan<int32_t>& next_tokens,
-                                              std::optional<size_t> added_padding,
-                                              bool all_tokens_valid) {
+ValidTokenRange InferPrefillValidTokenRangeFromPadId(const Model& model,
+                                                     DeviceSpan<int32_t>& next_tokens) {
   const size_t num_tokens = next_tokens.size();
-  if (all_tokens_valid) {
-    return {0, num_tokens};
-  }
-
   const auto& sliding_window = model.config_->model.decoder.sliding_window;
   const bool slide_inputs = sliding_window.has_value() && sliding_window->slide_inputs;
-  if (slide_inputs && added_padding.has_value() && *added_padding > 0) {
-    const size_t pad_width = std::min(*added_padding, num_tokens);
-    if (sliding_window->alignment == "left") {
-      return {0, num_tokens - pad_width};
-    }
-    return {pad_width, num_tokens};
-  }
-
   auto tokens_cpu = next_tokens.GetBuffer().p_cpu_ ? next_tokens.CpuSpan() : next_tokens.CopyDeviceToCpu();
   const int32_t pad_token_id = model.config_->model.pad_token_id;
   if (slide_inputs && sliding_window->alignment != "left") {

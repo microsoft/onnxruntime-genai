@@ -90,7 +90,8 @@ DeviceSpan<float> Logits::Get(bool all_tokens_valid) {
 }
 
 void Logits::Update(const DeviceSpan<int32_t>& next_tokens, size_t new_kv_length,
-                    std::optional<ValidTokenRange> valid_token_range) {
+                    std::optional<ValidTokenRange> valid_token_range,
+                    std::span<const size_t> row_valid_lengths) {
   if (trimmed_prefill_logits_) {
     new_kv_length = 1;
   }
@@ -112,7 +113,21 @@ void Logits::Update(const DeviceSpan<int32_t>& next_tokens, size_t new_kv_length
       input_sequence_lengths[0] = right_padded ? std::min<int>(1, static_cast<int>(new_kv_length))
                                                : static_cast<int>(new_kv_length);
     }
+  } else if (!row_valid_lengths.empty()) {
+    if (row_valid_lengths.size() != static_cast<size_t>(state_.params_->search.batch_size)) {
+      throw std::runtime_error("Logits::Update - row_valid_lengths count mismatch");
+    }
+    for (size_t b = 0; b < row_valid_lengths.size(); ++b) {
+      const size_t valid_len = std::min(row_valid_lengths[b], new_kv_length);
+      if (valid_len > 0) {
+        input_sequence_lengths[b] = static_cast<int>(valid_len);
+      } else {
+        input_sequence_lengths[b] = right_padded ? std::min<int>(1, static_cast<int>(new_kv_length))
+                                                 : static_cast<int>(new_kv_length);
+      }
+    }
   } else {
+    // Legacy fallback: infer valid sequence length by scanning for pad_token_id.
     for (int b = 0; b < state_.params_->search.batch_size; b++) {
       if (left_padded_sliding) {
         input_sequence_lengths[b] = static_cast<int>(new_kv_length);

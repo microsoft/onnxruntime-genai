@@ -380,15 +380,23 @@ DeviceSpan<float> DecoderOnlyPipelineState::Run(int total_length, DeviceSpan<int
   DurationTrace trace{"DecoderOnlyPipelineState::Run"};
 
   const size_t num_tokens = next_tokens.size();
-  const auto added_padding = std::exchange(prefill_added_padding_, std::nullopt);
+  const auto explicit_valid_range = std::exchange(prefill_valid_range_, std::nullopt);
+  auto row_valid_lengths = std::exchange(prefill_row_valid_lengths_, {});
   const bool is_prefill = std::exchange(prefill_pending_, false);
   first_run_ = is_prefill;
 
   std::optional<ValidTokenRange> valid_range;
   if (params_->BatchBeamSize() == 1) {
-    valid_range = is_prefill
-                      ? ComputePrefillValidTokenRange(model_, next_tokens, added_padding)
-                      : ValidTokenRange{0, num_tokens};
+    if (!is_prefill) {
+      valid_range = ValidTokenRange{0, num_tokens};
+    } else if (explicit_valid_range.has_value()) {
+      explicit_valid_range->ValidateForInputSize(num_tokens);
+      valid_range = *explicit_valid_range;
+    } else {
+      valid_range = InferPrefillValidTokenRangeFromPadId(model_, next_tokens);
+    }
+  } else if (!row_valid_lengths.empty()) {
+    position_inputs_->PreparePrefillBatch(row_valid_lengths);
   }
 
   const auto& sliding_window = model_.config_->model.decoder.sliding_window;
@@ -408,7 +416,7 @@ DeviceSpan<float> DecoderOnlyPipelineState::Run(int total_length, DeviceSpan<int
         logits_chunk_index = 0;
       }
     }
-    input_ids_->PreparePrefill(num_tokens);
+    input_ids_->PreparePrefill(num_tokens, valid_range);
     if (valid_range.has_value()) {
       position_inputs_->PreparePrefill(num_tokens, *valid_range);
     }
@@ -454,7 +462,7 @@ DeviceSpan<float> DecoderOnlyPipelineState::Run(int total_length, DeviceSpan<int
     }
 
     auto next_windowed_tokens = WrapTensor<int32_t>(*model_.p_device_inputs_, *input_ids_->Get());
-    logits_.Update(next_windowed_tokens, new_length, chunk_valid);
+    logits_.Update(next_windowed_tokens, new_length, chunk_valid, row_valid_lengths);
 
     const size_t post_chunk_kv_width = (slide_prefill && i + 1 < num_chunks) ? chunk_size : size_t{1};
     RunPipeline(chunk_end_length, next_tokens, next_indices,

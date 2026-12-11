@@ -82,7 +82,8 @@ struct DecoderOnly_State : State {
 
   void UpdateInputsOutputs(DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> beam_indices, int total_length,
                            std::optional<ValidTokenRange> valid_range = std::nullopt,
-                           bool is_sliding_prefill = false);
+                           bool is_sliding_prefill = false,
+                           std::span<const size_t> row_valid_lengths = {});
 
   const DecoderOnly_Model& model_;
 

@@ -378,7 +378,7 @@ TEST(KvCacheTests, DecoderOnlyPipelineDrainsAsyncPartialUpdateAcrossContinuation
       auto seq = gen->GetSequence(0).CopyDeviceToCpu();
       EXPECT_EQ(seq.back(), 8);
 
-      // 4. Real trailing token equal to pad_token_id (0) stays unmasked when Generator adds window padding.
+      // 4. Exact-window and generator-padded vs caller-padded parity on DecoderOnlyPipelineState.
       auto gen_pad_token = Generators::CreateGenerator(*base_model, *params);
       const std::array<int32_t, 2> eos_prompt{4, 0};
       gen_pad_token->AppendTokens(eos_prompt);
@@ -387,6 +387,39 @@ TEST(KvCacheTests, DecoderOnlyPipelineDrainsAsyncPartialUpdateAcrossContinuation
       EXPECT_FLOAT_EQ(logits[1], 1.0f);
       EXPECT_FLOAT_EQ(logits[2], 40.0f);
       EXPECT_FLOAT_EQ(logits[3], 30.0f);
+
+      auto gen_pad_explicit = Generators::CreateGenerator(*base_model, *params);
+      const std::array<int32_t, 3> eos_padded{4, 0, 0};
+      gen_pad_explicit->AppendTokens(eos_padded, Generators::ValidTokenRange{0, 2});
+      auto explicit_logits = gen_pad_explicit->GetLogits().CopyDeviceToCpu();
+      for (size_t i = 0; i < 4; ++i) {
+        EXPECT_FLOAT_EQ(explicit_logits[i], logits[i]);
+      }
+
+      auto gen_eos_exact = Generators::CreateGenerator(*base_model, *params);
+      const std::array<int32_t, 3> eos_exact{2, 5, 0};
+      gen_eos_exact->AppendTokens(eos_exact);
+      auto exact_logits = gen_eos_exact->GetLogits().CopyDeviceToCpu();
+      EXPECT_FLOAT_EQ(exact_logits[0], 0.0f);
+      EXPECT_FLOAT_EQ(exact_logits[1], 2.0f);
+      EXPECT_FLOAT_EQ(exact_logits[2], 70.0f);
+      EXPECT_FLOAT_EQ(exact_logits[3], 60.0f);
+
+      // Caller-padded trailing all-pad window ([2, 3, 4, 0, 0, 0] with ValidTokenRange{0, 3})
+      // preserves logits from Window 0 (token 4 at pos 2) and masks Window 1.
+      auto gen_trailing_window = Generators::CreateGenerator(*base_model, *params);
+      const std::array<int32_t, 6> trailing_window{2, 3, 4, 0, 0, 0};
+      gen_trailing_window->AppendTokens(trailing_window, Generators::ValidTokenRange{0, 3});
+      const auto* mask_ptr = gen_trailing_window->state_->GetInput("attention_mask")->GetTensorData<int64_t>();
+      EXPECT_EQ(std::vector<int64_t>(mask_ptr + 8, mask_ptr + 14),
+                (std::vector<int64_t>{1, 1, 1, 0, 0, 0}));
+      const auto* pos_ptr = gen_trailing_window->state_->GetInput("position_ids")->GetTensorData<int64_t>();
+      EXPECT_EQ(std::vector<int64_t>(pos_ptr, pos_ptr + 3), (std::vector<int64_t>{0, 0, 0}));
+      auto trailing_logits = gen_trailing_window->GetLogits().CopyDeviceToCpu();
+      EXPECT_FLOAT_EQ(trailing_logits[0], 4.0f);
+      EXPECT_FLOAT_EQ(trailing_logits[1], 2.0f);
+      EXPECT_FLOAT_EQ(trailing_logits[2], 90.0f);
+      EXPECT_FLOAT_EQ(trailing_logits[3], 60.0f);
     }
   };
 

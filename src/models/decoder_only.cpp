@@ -217,7 +217,8 @@ DeviceSpan<float> DecoderOnly_State::Run(int total_length, DeviceSpan<int32_t>& 
                                          bool all_tokens_valid) {
   const size_t num_tokens = next_tokens.size();
   const auto& chunk_size_opt = params_->search.chunk_size;
-  const auto added_padding = std::exchange(prefill_added_padding_, std::nullopt);
+  const auto explicit_valid_range = std::exchange(prefill_valid_range_, std::nullopt);
+  auto row_valid_lengths = std::exchange(prefill_row_valid_lengths_, {});
   const bool replaying_rope_cache = all_tokens_valid && rope_context_length_ &&
                                     num_tokens == static_cast<size_t>(total_length);
   const bool is_prefill = std::exchange(prefill_pending_, false) || replaying_rope_cache;
@@ -227,9 +228,16 @@ DeviceSpan<float> DecoderOnly_State::Run(int total_length, DeviceSpan<int32_t>& 
 
   std::optional<ValidTokenRange> valid_range;
   if (params_->BatchBeamSize() == 1) {
-    valid_range = is_prefill
-                      ? ComputePrefillValidTokenRange(model_, next_tokens, added_padding, all_tokens_valid)
-                      : ValidTokenRange{0, num_tokens};
+    if (!is_prefill || all_tokens_valid) {
+      valid_range = ValidTokenRange{0, num_tokens};
+    } else if (explicit_valid_range.has_value()) {
+      explicit_valid_range->ValidateForInputSize(num_tokens);
+      valid_range = *explicit_valid_range;
+    } else {
+      valid_range = InferPrefillValidTokenRangeFromPadId(model_, next_tokens);
+    }
+  } else if (!row_valid_lengths.empty()) {
+    position_inputs_->PreparePrefillBatch(row_valid_lengths);
   }
 
   const auto& sliding_window = model_.config_->model.decoder.sliding_window;
@@ -246,7 +254,8 @@ DeviceSpan<float> DecoderOnly_State::Run(int total_length, DeviceSpan<int32_t>& 
                            chunk_size_opt.value(), valid_range, all_tokens_valid);
   }
 
-  UpdateInputsOutputs(next_tokens, next_indices, total_length, valid_range);
+  UpdateInputsOutputs(next_tokens, next_indices, total_length, valid_range,
+                      /*is_sliding_prefill=*/false, row_valid_lengths);
   if (engram_state_) {
     engram_state_->UpdateInputsOutputs(next_tokens);
     engram_state_->Run(total_length, next_tokens, next_indices);
@@ -303,6 +312,7 @@ DeviceSpan<float> DecoderOnly_State::RunWithChunking(int total_length, DeviceSpa
   const auto& sliding_window = model_.config_->model.decoder.sliding_window;
   const bool slide_inputs = sliding_window.has_value() && sliding_window->slide_inputs;
   if (slide_inputs && valid_range.has_value()) {
+    input_ids_.PreparePrefill(num_tokens, *valid_range);
     position_inputs_->PreparePrefill(num_tokens, *valid_range);
   }
 
@@ -367,7 +377,8 @@ void DecoderOnly_State::ValidateRewindTo(size_t index) const {
 void DecoderOnly_State::RewindTo(size_t index) {
   ValidateRewindTo(index);
   prefill_pending_ = false;
-  prefill_added_padding_.reset();
+  prefill_valid_range_.reset();
+  prefill_row_valid_lengths_.clear();
   if (engram_state_) engram_state_->RewindTo(index);
   position_inputs_->RewindTo(index);
   if (kv_cache_)
@@ -425,7 +436,8 @@ void DecoderOnly_State::CropToAccepted(size_t new_length, size_t recurrent_posit
 
 void DecoderOnly_State::UpdateInputsOutputs(DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> beam_indices,
                                             int total_length, std::optional<ValidTokenRange> valid_range,
-                                            bool is_sliding_prefill) {
+                                            bool is_sliding_prefill,
+                                            std::span<const size_t> row_valid_lengths) {
   input_ids_.Update(next_tokens, valid_range);
   size_t new_length = static_cast<size_t>(input_ids_.GetShape()[1]);
 
@@ -468,7 +480,7 @@ void DecoderOnly_State::UpdateInputsOutputs(DeviceSpan<int32_t>& next_tokens, De
     hidden_states_output_->Update(static_cast<int>(new_length));
   if (recurrent_state_)
     recurrent_state_->SetForwardLength(static_cast<int>(new_length));
-  logits_.Update(next_tokens, new_length, valid_range);
+  logits_.Update(next_tokens, new_length, valid_range, row_valid_lengths);
 }
 
 }  // namespace Generators

@@ -133,6 +133,12 @@ struct ValidTokenRange {
   constexpr size_t size() const noexcept { return begin < end ? end - begin : 0; }
   constexpr bool empty() const noexcept { return begin >= end; }
 
+  constexpr void ValidateForInputSize(size_t num_tokens) const {
+    if (begin > end || end > num_tokens) {
+      throw std::runtime_error("valid_token_range is out of bounds for input_ids");
+    }
+  }
+
   constexpr ValidTokenRange Slice(size_t offset, size_t width) const noexcept {
     const size_t start = std::min(std::max(begin, offset), offset + width);
     const size_t stop = std::min(std::max(end, offset), offset + width);
@@ -148,6 +154,7 @@ struct PositionInputs {
   virtual OrtValue* GetRotaryPositionIds() { return nullptr; }
   virtual void SetRotaryPositionIds(OrtValue* positions) { (void)positions; }
   virtual void PreparePrefill(size_t /*num_tokens*/, ValidTokenRange /*valid_range*/) {}
+  virtual void PreparePrefillBatch(std::span<const size_t> /*row_valid_lengths*/) {}
   virtual void UpdatePrefillWindow(DeviceSpan<int32_t> window_tokens,
                                    ValidTokenRange /*window_valid*/,
                                    int total_length,

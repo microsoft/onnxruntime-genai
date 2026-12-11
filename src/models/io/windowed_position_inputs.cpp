@@ -162,7 +162,7 @@ void WindowedPositionInputs::Update(DeviceSpan<int32_t> next_tokens, int /*total
   }
 
   if (!prefill_prepared_ && window_index_ == 0 && (is_first_update_ || next_tokens.size() > 1)) {
-    PreparePrefill(next_tokens.size(), ComputePrefillValidTokenRange(model_, next_tokens));
+    PreparePrefill(next_tokens.size(), InferPrefillValidTokenRangeFromPadId(model_, next_tokens));
   }
 
   if (window_index_ < num_windows_) {

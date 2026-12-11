@@ -769,18 +769,33 @@ DeviceSpan<int32_t> Generator::AllocateInputIdsOnDevice(cpu_span<const int32_t> 
   return input_ids_device;
 }
 
+ValidTokenRange Generator::MakeSlidingPrefillValidRange(size_t unpadded_count, size_t padded_count) const {
+  const auto& sliding_window = model_->config_->model.decoder.sliding_window;
+  assert(sliding_window.has_value() && sliding_window->slide_inputs);
+  assert(unpadded_count <= padded_count);
+  if (sliding_window->alignment == "left") {
+    return {0, unpadded_count};
+  }
+  return {padded_count - unpadded_count, padded_count};
+}
+
 void Generator::ThrowIfAppendExceedsMaxLength(size_t input_ids_count) {
   if ((input_ids_count / state_->params_->search.batch_size) + search_->GetSequenceLength() > state_->params_->search.max_length)
     throw std::runtime_error("input_ids size (" + std::to_string(input_ids_count) + ") + current sequence length (" + std::to_string(search_->GetSequenceLength()) + ") exceeds max length (" + std::to_string(state_->params_->search.max_length) + ")");
 }
 
-void Generator::AppendTokens(cpu_span<const int32_t> input_ids, bool is_prefill) {
+void Generator::AppendTokensImpl(cpu_span<const int32_t> input_ids,
+                                 bool is_prefill,
+                                 bool pad_to_window,
+                                 size_t telemetry_token_count,
+                                 std::optional<ValidTokenRange> explicit_valid_range,
+                                 std::vector<size_t> explicit_row_valid_lengths) {
   DurationTrace trace{"Generator::AppendTokens"};
 
   ThrowErrorIfSessionTerminated(state_->session_terminated_);
   if (input_ids.size() == 0)
     throw std::runtime_error("input_ids is empty");
-  ThrowIfAppendExceedsMaxLength(is_prefill ? PaddedInputIdsSize(input_ids.size()) : input_ids.size());
+  ThrowIfAppendExceedsMaxLength(pad_to_window ? PaddedInputIdsSize(input_ids.size()) : input_ids.size());
   if (search_->GetSequenceLength() != 0 && state_->params_->search.batch_size > 1)
     throw std::runtime_error("AppendTokens can only be called once for batch_size > 1. To call AppendTokens again, use RewindToLength(0)");
 
@@ -822,19 +837,30 @@ void Generator::AppendTokens(cpu_span<const int32_t> input_ids, bool is_prefill)
   strategy_->PrepareForAppend(*this);
   RunGeneratedToken();
   // Running the last generated token can append the tokens the grammar forces after it.
-  const size_t padded_input_ids_size = is_prefill ? PaddedInputIdsSize(input_ids.size()) : input_ids.size();
+  const size_t padded_input_ids_size = pad_to_window ? PaddedInputIdsSize(input_ids.size()) : input_ids.size();
   ThrowIfAppendExceedsMaxLength(padded_input_ids_size);
   state_->StartTurn();
   if (is_prefill) {
-    state_->PreparePrefill(padded_input_ids_size > input_ids.size()
-                               ? std::optional<size_t>{padded_input_ids_size - input_ids.size()}
-                               : std::nullopt);
+    if (!explicit_row_valid_lengths.empty()) {
+      state_->PreparePrefillBatch(std::move(explicit_row_valid_lengths));
+    } else if (explicit_valid_range.has_value()) {
+      state_->PreparePrefill(*explicit_valid_range);
+    } else {
+      const auto& sliding_window = model_->config_->model.decoder.sliding_window;
+      const bool slide_inputs = sliding_window.has_value() && sliding_window->slide_inputs;
+      state_->PreparePrefill(slide_inputs
+                                 ? std::optional<ValidTokenRange>{MakeSlidingPrefillValidRange(input_ids.size(), padded_input_ids_size)}
+                                 : std::nullopt);
+    }
   }
 
-  auto input_ids_device = AllocateInputIdsOnDevice(input_ids, /*pad_to_window=*/is_prefill);
+  auto input_ids_device = AllocateInputIdsOnDevice(input_ids, pad_to_window);
   computed_logits_ = false;
   if (auto* bolt = dynamic_cast<NemotronBoltState*>(state_.get())) {
-    bolt->Prefill(input_ids);
+    const auto bolt_tokens = explicit_valid_range.has_value()
+                                 ? input_ids.subspan(explicit_valid_range->begin, explicit_valid_range->size())
+                                 : input_ids;
+    bolt->Prefill(bolt_tokens);
     search_->AppendTokens(input_ids_device);
   } else {
     search_->AppendTokens(input_ids_device);
@@ -842,7 +868,64 @@ void Generator::AppendTokens(cpu_span<const int32_t> input_ids, bool is_prefill)
   }
 
   generation_telemetry_.CompleteAppend(
-      input_ids.size(), state_->params_->search.num_beams, append_input_modality);
+      telemetry_token_count, state_->params_->search.num_beams, append_input_modality);
+}
+
+void Generator::AppendTokens(cpu_span<const int32_t> input_ids, bool is_prefill) {
+  AppendTokensImpl(input_ids, is_prefill, /*pad_to_window=*/is_prefill,
+                   input_ids.size(), std::nullopt, {});
+}
+
+void Generator::AppendTokens(cpu_span<const int32_t> padded_input_ids, ValidTokenRange valid_token_range) {
+  ThrowErrorIfSessionTerminated(state_->session_terminated_);
+  if (padded_input_ids.size() == 0)
+    throw std::runtime_error("input_ids is empty");
+  if (state_->params_->search.batch_size != 1)
+    throw std::runtime_error("AppendTokens with ValidTokenRange requires batch_size == 1");
+  valid_token_range.ValidateForInputSize(padded_input_ids.size());
+  const auto& sliding_window = model_->config_->model.decoder.sliding_window;
+  if (sliding_window.has_value() && sliding_window->slide_inputs) {
+    const auto window_size = static_cast<size_t>(sliding_window->window_size);
+    if (padded_input_ids.size() % window_size != 0) {
+      throw std::runtime_error("Caller-padded sliding-window input_ids size must be a multiple of window_size");
+    }
+  }
+  AppendTokensImpl(padded_input_ids, /*is_prefill=*/true, /*pad_to_window=*/false,
+                   valid_token_range.size(), valid_token_range, {});
+}
+
+void Generator::AppendTokenSequences(std::span<std::span<const int32_t>> sequences) {
+  ThrowErrorIfSessionTerminated(state_->session_terminated_);
+  if (sequences.empty())
+    throw std::runtime_error("input sequences are empty");
+  if (sequences.size() != static_cast<size_t>(state_->params_->search.batch_size))
+    throw std::runtime_error("input sequences count does not match batch size");
+
+  if (sequences.size() == 1) {
+    const auto& seq = sequences[0];
+    if (seq.empty())
+      throw std::runtime_error("input_ids is empty");
+    const auto& sliding_window = model_->config_->model.decoder.sliding_window;
+    const bool slide_inputs = sliding_window.has_value() && sliding_window->slide_inputs;
+    cpu_span<const int32_t> seq_span{seq.data(), seq.size()};
+    if (slide_inputs) {
+      AppendTokens(seq_span, /*is_prefill=*/true);
+    } else {
+      AppendTokensImpl(seq_span, /*is_prefill=*/true, /*pad_to_window=*/false,
+                       seq.size(), ValidTokenRange{0, seq.size()}, {});
+    }
+    return;
+  }
+
+  std::vector<size_t> row_valid_lengths(sequences.size());
+  size_t total_valid_tokens = 0;
+  for (size_t i = 0; i < sequences.size(); ++i) {
+    row_valid_lengths[i] = sequences[i].size();
+    total_valid_tokens += sequences[i].size();
+  }
+  auto input_ids = PadInputs(sequences, model_->config_->model.pad_token_id);
+  AppendTokensImpl(cpu_span<const int32_t>{input_ids}, /*is_prefill=*/true, /*pad_to_window=*/false,
+                   total_valid_tokens, std::nullopt, std::move(row_valid_lengths));
 }
 
 void Generator::AppendTokens(DeviceSpan<int32_t> input_ids) {
@@ -979,9 +1062,11 @@ void Generator::ComputeLogits(DeviceSpan<int32_t> next_tokens) {
 
       std::span<int32_t> new_next_token_span{ff_tokens};
       const size_t padded_ff_size = PaddedInputIdsSize(new_next_token_span.size());
-      state_->PreparePrefill(padded_ff_size > new_next_token_span.size()
-                                 ? std::optional<size_t>{padded_ff_size - new_next_token_span.size()}
-                                 : std::nullopt);
+      const auto& sliding_window = model_->config_->model.decoder.sliding_window;
+      const bool slide_inputs = sliding_window.has_value() && sliding_window->slide_inputs;
+      state_->PreparePrefill(slide_inputs
+                                 ? MakeSlidingPrefillValidRange(new_next_token_span.size(), padded_ff_size)
+                                 : ValidTokenRange{0, new_next_token_span.size()});
       auto new_next_token = AllocateInputIdsOnDevice(new_next_token_span);
       logits = RunWithRopeCache(new_next_token);
       if (g_log.enabled && g_log.model_logits) {
@@ -1008,9 +1093,9 @@ DeviceSpan<float> Generator::RunWithRopeCache(DeviceSpan<int32_t> next_tokens) {
   if (replay) {
     // Rebuild only model state: search, sampling, guidance and usage already contain these tokens.
     state_->RewindTo(0);
-    state_->PreparePrefill();
     next_tokens = search_->GetSequence(0);
     next_tokens.CopyDeviceToCpu();
+    state_->PreparePrefill(ValidTokenRange{0, next_tokens.size()});
   }
 
   auto logits = replay ? static_cast<DecoderOnly_State&>(*state_).Run(length, next_tokens, search_->GetNextIndices(), true)
