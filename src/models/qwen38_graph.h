@@ -122,6 +122,16 @@ Config::SessionOptions ResolveQwen38AuxiliarySessionOptions(const Config::Sessio
 // prefill.enabled).
 size_t EffectiveQwen38PrefillChunkTokens(const Config::Model::Qwen38Graph& q);
 
+// Resolves the per-call prompt chunk of the fast prefill path (prefill.enabled), shared by the unified target graph and the
+// separate dense/head-KV sessions so that prefill.max_chunk bounds the buffers sized from the chunk and the chunk each call
+// runs on both. Unified prefill takes an explicit prefill.chunk (else min(effective chunk, 2048)) and clamps it to
+// [1, min(kv_capacity, cap)], where cap is prefill.max_chunk or, when unset, 2048 under elastic MoE offload, 4096 when
+// kv_capacity > 65536 and 8192 otherwise; a positive env_chunk (ORT_QWEN38_PREFILL_CHUNK) replaces the request and lifts the
+// cap to it. Separate prefill takes an explicit prefill.chunk (else min(effective chunk, kv_capacity)) and caps it only by
+// prefill.max_chunk, leaving a chunk above kv_capacity for the caller to reject.
+int ResolveQwen38FastPrefillChunk(const Config::Model::Qwen38Graph& q, int kv_capacity, bool unified,
+                                  bool offload_elastic, int env_chunk);
+
 // Throws a std::runtime_error unless the effective prompt chunk lies in [1, kv_capacity] (dense prefill) or, when the
 // prompt is ingested by the decode graphs (prefill.enabled false), is even so that S=2 pairs stay aligned. The model calls it
 // with the kv_capacity of its configuration, before it has loaded its graph.
