@@ -1987,6 +1987,149 @@ TEST(Dflash2ConfigTest, PadsMultiSlotDecodeAndReusesGraphIds) {
   }
 }
 
+// SetPaddedDecodeSteps (the Qwen3.8 continuous-batching drafter): every decode step whose served requests each ingest
+// 1..block_size rows packs to served * block_size context rows, with or without CUDA graph capture and with a pinned
+// block-table width. Alternating ingest counts ({1, 8} then {8, 1}), distinct auxiliary values, and active batch sizes
+// that change between steps must produce the same anchor mapping, KV-carried state, block rows, and sequence lengths as
+// unpadded execution, and a captured graph must be replayed for every later step of the same batch size.
+TEST(Dflash2ConfigTest, PaddedDecodeStepsMatchUnpaddedProposalsAcrossBatchSizes) {
+  const auto root = WriteAnchorRowIndexDrafterModel(8);
+  auto* device = GetDeviceInterface(DeviceType::CPU);
+  int req_a_id = 0, req_b_id = 0, req_c_id = 0;
+  auto* req_a = reinterpret_cast<Request*>(&req_a_id);
+  auto* req_b = reinterpret_cast<Request*>(&req_b_id);
+  auto* req_c = reinterpret_cast<Request*>(&req_c_id);
+
+  struct StepSpec {
+    std::vector<std::pair<Request*, size_t>> req_counts;
+    int32_t base_anchor;
+  };
+  const std::vector<StepSpec> steps = {
+      {{{req_a, 1}, {req_b, 8}}, 10},              // B=2 (1, 8)
+      {{{req_a, 8}, {req_b, 1}}, 20},              // B=2 (8, 1): replays the B=2 graph
+      {{{req_a, 3}, {req_b, 5}, {req_c, 2}}, 30},  // B=2 -> B=3
+      {{{req_b, 4}}, 40},                          // B=3 -> B=1 (a request other than the first)
+      {{{req_a, 1}, {req_b, 8}, {req_c, 8}}, 50},  // B=1 -> B=3: replays the B=3 graph
+      {{{req_c, 8}, {req_a, 1}}, 60},              // B=2 with the served order changed: replays the B=2 graph
+  };
+
+  struct Mode {
+    bool skip_sanitizer;
+    bool graph;
+    bool padded_steps;
+  };
+  struct RunResult {
+    std::vector<std::vector<std::vector<int32_t>>> drafts_per_step;
+    std::vector<int> graph_ids;
+  };
+
+  auto run_sequence = [&](Mode mode) -> RunResult {
+    auto config = MakeDflash2Config();
+    config.model.context_length = 256;
+    config.config_path = fs::path{root.string()};
+    auto& draft = config.model.dflash2;
+    draft.filename = "dflash2_anchor.onnx";
+    draft.num_hidden_layers = 1;
+    draft.num_key_value_heads = 1;
+    draft.head_size = 1;
+    draft.block_size = 8;
+    draft.num_draft_tokens = 7;
+    draft.selector_top_k = 2;
+    draft.sliding_window = 8;  // context_window_ = 16.
+    draft.inputs.anchor_row_index = "anchor_row_index";
+    draft.session_options.emplace();
+    draft.session_options->config_entries.emplace_back(
+        "session.paged_attention.skip_input_sanitizer", mode.skip_sanitizer ? "1" : "0");
+
+    auto model = std::make_shared<Dflash2Model>(CreateDflash2Config(config), GetOrtEnv());
+    if (mode.graph) {
+      model->config_->model.decoder.session_options.providers.push_back("cuda");
+      model->config_->model.decoder.session_options.provider_options.push_back(
+          Config::ProviderOptions{"cuda", {{"enable_cuda_graph", "1"}}});
+    }
+    Dflash2Drafter drafter{model, /*paged_block_size=*/4,
+                           Dflash2Drafter::PoolBlocks(config, /*paged_block_size=*/4, /*max_batch_size=*/3),
+                           /*max_requests=*/3, /*fixed_single_request=*/false};
+    if (mode.graph) drafter.SetPinnedBlockTableWidth(true);
+    if (mode.padded_steps) drafter.SetPaddedDecodeSteps(true);
+
+    std::unordered_map<Request*, size_t> pos;
+    RunResult out;
+    int step_idx = 0;
+    for (const auto& spec : steps) {
+      ++step_idx;
+      std::vector<float> aux_vals;
+      std::vector<Dflash2Drafter::Feed> feeds;
+      for (size_t i = 0; i < spec.req_counts.size(); ++i) {
+        Request* req = spec.req_counts[i].first;
+        const size_t cnt = spec.req_counts[i].second;
+        const size_t begin = aux_vals.size();
+        for (size_t j = 0; j < cnt; ++j) {
+          aux_vals.push_back(static_cast<float>(step_idx * 1000 + static_cast<int>(i) * 100 + static_cast<int>(j)));
+        }
+        feeds.push_back(Dflash2Drafter::Feed{
+            .request = req,
+            .aux_row_begin = begin,
+            .aux_row_count = cnt,
+            .first_position = pos[req],
+            .anchor_token = spec.base_anchor + static_cast<int32_t>(i),
+            .draft_eligible = true,
+            .wants_drafts = true});
+        pos[req] += cnt;
+      }
+      auto aux = std::make_unique<Tensor>(device, Ort::TypeToTensorType<float>);
+      aux->CreateTensor(std::array<int64_t, 2>{static_cast<int64_t>(aux_vals.size()), 1});
+      aux->GetDeviceSpan<float>().CopyFromCpu(aux_vals);
+      std::vector<std::vector<int32_t>> drafts;
+      EXPECT_TRUE(drafter.Propose(*aux, feeds, drafts)) << "step " << step_idx;
+      out.drafts_per_step.push_back(std::move(drafts));
+      out.graph_ids.push_back(drafter.LastGraphAnnotationId());
+    }
+    return out;
+  };
+
+  const RunResult unpadded = run_sequence({/*skip_sanitizer=*/false, /*graph=*/false, /*padded_steps=*/false});
+  const bool padding_enabled = Ort::runtime_api_version >= 32;
+  for (const bool graph : {false, true}) {
+    SCOPED_TRACE(graph ? "graph" : "eager");
+    const RunResult padded = run_sequence({/*skip_sanitizer=*/true, graph, /*padded_steps=*/true});
+    ASSERT_EQ(padded.drafts_per_step.size(), steps.size());
+    for (size_t s = 0; s < steps.size(); ++s) {
+      const size_t batch = steps[s].req_counts.size();
+      ASSERT_EQ(padded.drafts_per_step[s].size(), batch);
+      ASSERT_EQ(unpadded.drafts_per_step[s].size(), batch);
+      size_t actual_ctx_rows = 0;
+      for (const auto& rc : steps[s].req_counts) actual_ctx_rows += rc.second;
+      const int32_t pad_rows = padding_enabled ? static_cast<int32_t>(batch * 8 - actual_ctx_rows) : 0;
+      const int32_t block_rows = static_cast<int32_t>(batch * 8);
+      for (size_t r = 0; r < batch; ++r) {
+        const auto& pd = padded.drafts_per_step[s][r];
+        const auto& ud = unpadded.drafts_per_step[s][r];
+        ASSERT_EQ(pd.size(), 7u);
+        ASSERT_EQ(ud.size(), 7u);
+        EXPECT_EQ(pd[0], ud[0]) << "step " << s << " req " << r << " anchor_row";
+        EXPECT_EQ(pd[1], ud[1]) << "step " << s << " req " << r << " anchor_aux";
+        EXPECT_EQ(pd[2], ud[2]) << "step " << s << " req " << r << " prev_anchor_aux (KV state)";
+        EXPECT_EQ(pd[3], ud[3] + pad_rows) << "step " << s << " req " << r << " padded q_row_map check";
+        EXPECT_EQ(pd[4], ud[4] + pad_rows * block_rows) << "step " << s << " req " << r << " padded qkv_row_map sum";
+        EXPECT_EQ(pd[5], ud[5]) << "step " << s << " req " << r << " logical block_row_sum";
+        EXPECT_EQ(pd[6], ud[6]) << "step " << s << " req " << r << " seq_check";
+      }
+    }
+    if (graph && padding_enabled) {
+      EXPECT_GT(padded.graph_ids[0], 0);
+      EXPECT_EQ(padded.graph_ids[0], padded.graph_ids[1]) << "B=2 replays must reuse the graph id";
+      EXPECT_EQ(padded.graph_ids[0], padded.graph_ids[5]) << "B=2 replays must reuse the graph id";
+      EXPECT_GT(padded.graph_ids[2], 0);
+      EXPECT_EQ(padded.graph_ids[2], padded.graph_ids[4]) << "B=3 replays must reuse the graph id";
+      EXPECT_GT(padded.graph_ids[3], 0);
+      EXPECT_NE(padded.graph_ids[0], padded.graph_ids[2]);
+      EXPECT_NE(padded.graph_ids[0], padded.graph_ids[3]);
+      EXPECT_NE(padded.graph_ids[2], padded.graph_ids[3]);
+    }
+  }
+}
+
 TEST_P(Dflash2StorageRestoreTest, ExecutesWindowedRestoreAcrossRingWrap) {
   auto config = MakeDflash2Config();
   if (GetParam()) {
