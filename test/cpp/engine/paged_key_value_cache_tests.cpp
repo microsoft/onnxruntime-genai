@@ -3,9 +3,13 @@
 
 #include <array>
 #include <algorithm>
+#include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <limits>
+#include <optional>
 #include <random>
+#include <string>
 #include <utility>
 
 #include <gtest/gtest.h>
@@ -477,6 +481,109 @@ TEST(CpuEmbeddingTest, ActualFreeMemoryMustHaveThreeGiBHeadroom) {
   EXPECT_TRUE(HasGpuEmbeddingHeadroom(3 * gib + 1));
   EXPECT_FALSE(HasGpuEmbeddingHeadroom(8 * gib, /*device_budgeted=*/true));
 }
+
+#if USE_CUDA
+// Serializes a minimal ONNX graph `embeds = Gather(table, input_ids)` with a float [vocab, hidden] table.
+std::string EmbeddingGatherGraph(const std::vector<float>& table, int64_t vocab, int64_t hidden) {
+  const auto varint = [](uint64_t value) {
+    std::string out;
+    while (value >= 0x80u) {
+      out.push_back(static_cast<char>((value & 0x7fu) | 0x80u));
+      value >>= 7;
+    }
+    out.push_back(static_cast<char>(value));
+    return out;
+  };
+  const auto number = [&](uint32_t field, uint64_t value) { return varint(uint64_t{field} << 3) + varint(value); };
+  const auto bytes = [&](uint32_t field, std::string_view value) {
+    return varint((uint64_t{field} << 3) | 2u) + varint(value.size()) + std::string{value};
+  };
+  const auto value_info = [&](std::string_view name, uint64_t elem_type, bool with_hidden) {
+    std::string shape = bytes(1, bytes(2, "num_tokens"));
+    if (with_hidden) shape += bytes(1, number(1, static_cast<uint64_t>(hidden)));
+    return bytes(1, name) + bytes(2, bytes(1, number(1, elem_type) + bytes(2, shape)));
+  };
+  const std::string raw(reinterpret_cast<const char*>(table.data()), table.size() * sizeof(float));
+  const std::string initializer = number(1, static_cast<uint64_t>(vocab)) + number(1, static_cast<uint64_t>(hidden)) +
+                                  number(2, 1) + bytes(8, "table") + bytes(9, raw);
+  const std::string node = bytes(1, "table") + bytes(1, "input_ids") + bytes(2, "embeds") + bytes(4, "Gather");
+  const std::string graph = bytes(1, node) + bytes(2, "embedding") + bytes(5, initializer) +
+                            bytes(11, value_info("input_ids", 7, false)) + bytes(12, value_info("embeds", 1, true));
+  return number(1, 8) + bytes(8, number(2, 17)) + bytes(7, graph);
+}
+
+class ScopedGpuEmbeddingOverride {
+ public:
+  ScopedGpuEmbeddingOverride() {
+    if (const char* value = std::getenv("ORTGENAI_GPU_EMBEDDING")) previous_ = value;
+  }
+  ~ScopedGpuEmbeddingOverride() { Set(previous_ ? previous_->c_str() : ""); }
+  static void Set(const char* value) {
+#ifdef _WIN32
+    _putenv_s("ORTGENAI_GPU_EMBEDDING", value);
+#else
+    setenv("ORTGENAI_GPU_EMBEDDING", value, 1);
+#endif
+  }
+
+ private:
+  std::optional<std::string> previous_;
+};
+
+TEST(CpuEmbeddingTest, DeferredPromotionKeepsTheInMemoryGraphInsteadOfReloadingThePackageFile) {
+  std::shared_ptr<Model> model;
+  try {
+    model = LoadSyntheticPagedCudaModel();
+  } catch (const std::exception& error) {
+    GTEST_SKIP() << "CUDA EP unavailable: " << error.what();
+  }
+  constexpr int64_t vocab = 8;
+  constexpr int64_t hidden = 2;
+  std::vector<float> disk_table(vocab * hidden);
+  std::vector<float> memory_table(vocab * hidden);
+  for (int64_t i = 0; i < vocab * hidden; ++i) {
+    disk_table[i] = 100.0f + static_cast<float>(i);
+    memory_table[i] = static_cast<float>(i);
+  }
+  const auto dir = std::filesystem::temp_directory_path() / "ortgenai_embedding_promotion";
+  std::filesystem::create_directories(dir);
+  {
+    std::ofstream out(dir / "embedding.onnx", std::ios::binary);
+    out << EmbeddingGatherGraph(disk_table, vocab, hidden);
+  }
+  const std::string memory_graph = EmbeddingGatherGraph(memory_table, vocab, hidden);
+
+  auto& config = *model->config_;
+  config.config_path = fs::path{dir.string()};
+  config.model.decoder.hidden_size = static_cast<int>(hidden);
+  config.model.embedding.filename = "embedding.onnx";
+  config.model.embedding.inputs.input_ids = "input_ids";
+  config.model.embedding.outputs.embeddings = "embeds";
+  config.model.embedding.prefault = false;
+  config.model_data_spans_["embedding.onnx"] =
+      std::span<const std::byte>{reinterpret_cast<const std::byte*>(memory_graph.data()), memory_graph.size()};
+
+  ScopedGpuEmbeddingOverride restore_override;
+  ScopedGpuEmbeddingOverride::Set("0");
+  CpuEmbedding embedding{*model, GetOrtEnv()};
+  // Promotion is requested after construction, when caller-owned graph bytes may be gone.
+  ScopedGpuEmbeddingOverride::Set("1");
+  embedding.InitializeGpuPlacement(*model, GetOrtEnv());
+
+  Tensor output{GetDeviceInterface(DeviceType::CPU), Ort::TypeToTensorType<float>};
+  const std::array<int64_t, 2> shape{3, hidden};
+  output.CreateTensor(shape);
+  CpuEmbedding::Workspace workspace;
+  const std::array<int64_t, 3> ids{1, 4, 7};
+  embedding.Run(ids, output, workspace);
+  const float* values = output.GetData<float>();
+  EXPECT_EQ(std::vector<float>(values, values + 3 * hidden), (std::vector<float>{2, 3, 8, 9, 14, 15}));
+
+  config.model_data_spans_.erase("embedding.onnx");
+  std::error_code ignored;
+  std::filesystem::remove_all(dir, ignored);
+}
+#endif
 
 TEST(PagedKeyValueCacheManifestTest, PackedScaleCapacityUsesExactBytes) {
   constexpr size_t payload = 16 * 2 * 256 * 4 * 128;

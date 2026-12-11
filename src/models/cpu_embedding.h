@@ -52,6 +52,8 @@ struct CpuEmbedding {
   bool TryCreateGpuSession(Model& model, OrtEnv& env, bool is_session_recreation);
 
   Config::Model::Embedding config_;
+  // The graph came from caller-owned memory, which deferred GPU promotion cannot reload.
+  bool graph_in_memory_{};
   DeviceInterface* gpu_device_{};
   std::unique_ptr<OrtSession> session_;
   std::unique_ptr<OrtRunOptions> run_options_;
