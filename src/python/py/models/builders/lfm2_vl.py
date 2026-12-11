@@ -477,7 +477,7 @@ class LFM2VLEmbedding(Model):
 
     def resolve_model_loader(self):
         if self.architecture in LFM3Model.MULTIMODAL:
-            return self.resolve_transformers_class(LFM3Model.MULTIMODAL[self.architecture][0])
+            return self.resolve_transformers_class(LFM3Model.MULTIMODAL[self.architecture])
         return super().resolve_model_loader()
 
     def make_session_options(self, decoder_session_options):
