@@ -810,7 +810,7 @@ void Qwen4GraphSession::StepBatch(std::span<const Qwen4StepRequest> requests, st
       continue;
     }
     const size_t limit = std::min(req.token_budget, req.session_budget);
-    const int32_t first = device_->PendingTokenSlot(s);
+    const int32_t first = device_->SelectPendingToken(s);
     const bool want_more = !IsStopToken(first) && limit > 1;
     device_->BeginDecodeSlot(s, want_more);
     if (want_more) {
