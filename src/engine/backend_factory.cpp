@@ -83,6 +83,28 @@ size_t IndexShareScratchBytes(const DecoderOnly_Model& model, size_t max_batch) 
   return CheckedMtpAdd(bytes, CheckedMtpMultiply(stages, state_bytes));
 }
 
+}  // namespace
+
+size_t TreeCompactionReservedBytes(const Model& model) {
+  if (model.config_->model.dflash2.tree_budget <= 0 || !model.p_device_kvcache_ ||
+      model.p_device_kvcache_->GetType() != DeviceType::CUDA) {
+    return 0;
+  }
+  // One commit compacts the key, value, key-scale and value-scale rows of every paged layer plus
+  // the packed auxiliary hidden states. CUDA lazily allocates that descriptor array on the first
+  // commit, after automatic sizing has handed free memory to the KV pool, so the largest array is
+  // reserved up front, rounded up to the 2 MiB driver allocation granularity.
+  constexpr size_t kDriverAllocationGranularity = size_t{2} << 20;
+  const size_t layers = static_cast<size_t>(std::max(0, model.config_->model.decoder.num_hidden_layers));
+  const size_t descriptor_bytes =
+      CheckedMtpMultiply(CheckedMtpAdd(CheckedMtpMultiply(4, layers), 1), sizeof(TableRowCompactionDesc));
+  return CheckedMtpMultiply(
+      CheckedMtpAdd(descriptor_bytes, kDriverAllocationGranularity - 1) / kDriverAllocationGranularity,
+      kDriverAllocationGranularity);
+}
+
+namespace {
+
 EngineDependencies CreateDecoderDependencies(std::shared_ptr<Model> model) {
   const auto* decoder = dynamic_cast<const DecoderOnly_Model*>(model.get());
   if (decoder && !decoder->rope_context_input_.empty()) {
@@ -242,21 +264,8 @@ EngineDependencies CreateDecoderDependencies(std::shared_ptr<Model> model) {
                                        : CheckedMtpMultiply(2, FixedStatePool::StateBankBytes(*mtp_model, max_batch));
       graph_buffer_reserved_bytes = CheckedMtpAdd(graph_buffer_reserved_bytes, scratch_bytes);
     }
-    if (model->config_->model.dflash2.tree_budget > 0) {
-      // Tree commits compact accepted K/V (and K/V scale) rows of every paged layer plus the packed
-      // auxiliary hidden states. The device lazily allocates that descriptor array on the first
-      // commit, after the pool has claimed free memory, so its largest size is reserved here. The
-      // allocation is rounded up to the 2 MiB driver allocation granularity.
-      constexpr size_t kDriverAllocationGranularity = size_t{2} << 20;
-      const size_t layers =
-          static_cast<size_t>(std::max(0, model->config_->model.decoder.num_hidden_layers));
-      const size_t descriptor_bytes = CheckedMtpMultiply(
-          CheckedMtpAdd(CheckedMtpMultiply(4, layers), 1), sizeof(TableRowCompactionDesc));
-      const size_t rounded = CheckedMtpMultiply(
-          (descriptor_bytes + kDriverAllocationGranularity - 1) / kDriverAllocationGranularity,
-          kDriverAllocationGranularity);
-      graph_buffer_reserved_bytes = CheckedMtpAdd(graph_buffer_reserved_bytes, rounded);
-    }
+    graph_buffer_reserved_bytes =
+        CheckedMtpAdd(graph_buffer_reserved_bytes, TreeCompactionReservedBytes(*model));
     if (const auto packed = std::dynamic_pointer_cast<DecoderOnly_Model>(model);
         packed && packed->cpu_embedding_ && model->p_device_ &&
         model->p_device_->GetType() == DeviceType::CUDA) {
