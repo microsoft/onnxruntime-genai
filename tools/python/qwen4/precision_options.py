@@ -32,6 +32,7 @@ from pathlib import Path
 import numpy as np
 import onnx
 import torch
+from gdn_mixer import _topological_sort
 from graph_builder import sync_bank_metadata_from_models
 from onnx import TensorProto, helper, numpy_helper
 from package_io import (
@@ -2293,6 +2294,9 @@ def fuse_dsa_qknorm_rotary_gate(model: onnx.ModelProto) -> int:
             new_nodes.extend(insert_before[idx])
         if idx not in nodes_to_remove:
             new_nodes.append(n)
+    # Legacy graphs emit the output-gate Reshape after the attention node, so the fused node consumes it before it is
+    # produced; restore a topological order.
+    new_nodes = _topological_sort(graph, new_nodes)
     del graph.node[:]
     graph.node.extend(new_nodes)
 

@@ -2961,7 +2961,7 @@ def test_base_pkg_recovers_qwen4_arch_from_package(builders, tmp_path):
     assert pkg._recover_base_pkg_arch(bank, empty_model, None, None) == (arch, df_arch)
 
 
-def test_fuse_dsa_qknorm_rotary_gate_and_precision_preserves_output_gate(builders):
+def test_fuse_dsa_qknorm_rotary_gate_and_precision_preserves_output_gate(builders, tmp_path):
     prec = import_precision_options()
     g = helper.make_graph(
         [
@@ -3012,8 +3012,29 @@ def test_fuse_dsa_qknorm_rotary_gate_and_precision_preserves_output_gate(builder
             helper.make_node("Mul", ["dsa_out", "gate_sig"], ["final_out"], name="node_GuardedDSA_4/SigmoidGateMul/MulGate"),
         ],
         "dsa_fuse_test",
-        [],
-        [],
+        [
+            helper.make_tensor_value_info(name, elem, ["n"])
+            for name, elem in (
+                ("q_gate", TensorProto.FLOAT16),
+                ("k_3d", TensorProto.FLOAT16),
+                ("v_3d", TensorProto.FLOAT16),
+                ("pk", TensorProto.INT8),
+                ("pv", TensorProto.INT8),
+                ("idx", TensorProto.INT32),
+                ("cnt", TensorProto.INT32),
+                ("seqk", TensorProto.INT32),
+                ("tseq", TensorProto.INT32),
+                ("clen", TensorProto.INT32),
+                ("k_sc", TensorProto.FLOAT),
+                ("v_sc", TensorProto.FLOAT),
+                ("position_ids", TensorProto.INT64),
+                ("cos", TensorProto.FLOAT),
+                ("sin", TensorProto.FLOAT),
+                ("q_norm", TensorProto.FLOAT),
+                ("k_norm", TensorProto.FLOAT),
+            )
+        ],
+        [helper.make_tensor_value_info("final_out", TensorProto.FLOAT16, ["n"])],
         initializer=[
             numpy_helper.from_array(np.array([0, 0, 16, 512], dtype=np.int64), name="c_q4d"),
             numpy_helper.from_array(np.array([256, 256], dtype=np.int64), name="c_split"),
@@ -3021,9 +3042,25 @@ def test_fuse_dsa_qknorm_rotary_gate_and_precision_preserves_output_gate(builder
             numpy_helper.from_array(np.array([0, 0, 4096], dtype=np.int64), name="c_3d"),
         ],
     )
-    model = helper.make_model(g)
+    model = helper.make_model(g, opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("com.microsoft", 1)])
+    # The fixture is a legacy graph: the output-gate Reshape is emitted after the attention node.
+    gate_reshape_name = "node_GuardedDSA_4/SigmoidGateMul/ReshapeGate3D"
+    names = [n.name for n in model.graph.node]
+    assert names.index(gate_reshape_name) > names.index("node_GuardedDSA_4")
     fused = prec.fuse_dsa_qknorm_rotary_gate(model)
     assert fused == 1
+    names = [n.name for n in model.graph.node]
+    assert names.index(gate_reshape_name) < names.index("node_GuardedDSA_4")
+    onnx.checker.check_model(model)
+    model_path = tmp_path / "fused.onnx"
+    onnx.save(model, str(model_path))
+    reloaded = onnx.load(str(model_path))
+    onnx.checker.check_model(reloaded)
+    produced = {i.name for i in reloaded.graph.input} | {i.name for i in reloaded.graph.initializer}
+    for node in reloaded.graph.node:
+        assert all(not x or x in produced for x in node.input), node.name
+        produced.update(node.output)
+    model = reloaded
     assert [n for n in model.graph.node if n.op_type in ("RMSNormRotary", "Sigmoid", "Mul")] == []
     assert "c_k4d" not in {i.name for i in model.graph.initializer}
     dsa = next(n for n in model.graph.node if n.op_type == "DynamicSparseAttention")
