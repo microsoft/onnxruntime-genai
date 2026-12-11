@@ -2504,6 +2504,15 @@ void Engine::RunDynamic() {
           nullptr,
           error.what(),
           execution_error);
+    } catch (const StepCapacityDeferredError& error) {
+      // The cache already confirmed its provisional device mappings were rolled back, so the step
+      // can be retried once memory frees up; resident requests keep their committed state.
+      rollback_transaction();
+      ++transaction_metrics_.capacity_deferrals;
+      throw EngineStepError{
+          {StepOutcomeKind::CapacityDeferred, step_plan_.transaction_id, nullptr},
+          error.what(),
+      };
     } catch (...) {
       const auto execution_error = std::current_exception();
       rollback_transaction();
