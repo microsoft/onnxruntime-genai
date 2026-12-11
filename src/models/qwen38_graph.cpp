@@ -381,6 +381,10 @@ void ValidateQwen38BatchedVerifyRows(size_t request_slots, int verify_rows) {
                            "max_batch_size to 1 or export the target with at least 2 draft tokens.");
 }
 
+size_t Qwen38BatchedTargetStatusCount(size_t single_slot_status_count, size_t qsa_layer_count, int batch) {
+  return single_slot_status_count + qsa_layer_count * static_cast<size_t>(std::max(batch, 1) - 1);
+}
+
 std::optional<std::vector<std::string>> ReadQwen38OnnxOutputNames(const std::filesystem::path& model_file) {
   constexpr uint32_t kModelGraph = 7;     // onnx.ModelProto.graph
   constexpr uint32_t kGraphOutput = 12;   // onnx.GraphProto.output
@@ -2519,7 +2523,8 @@ void Qwen38GraphEngine::BuildTarget() {
             }
             d.binding->BindInput(name.c_str(), *t->value);
           }
-          const size_t batch_status_count = status_count_ + static_cast<size_t>(12 * (B - 1));
+          const size_t qsa_layer_count = shared_.empty() ? 12 : shared_.size();
+          const size_t batch_status_count = Qwen38BatchedTargetStatusCount(status_count_, qsa_layer_count, B);
           for (const auto& name : out_names) {
             DevTensor* t = nullptr;
             auto state_for = [&](const std::string& tail, Bank& bank, const std::string& tag) -> DevTensor* {

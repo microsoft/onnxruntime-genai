@@ -1037,6 +1037,27 @@ TEST(Qwen38MultiSlotConfigTest, SeveralSlotsNeedACompactStateTarget) {
   EXPECT_THROW(ValidateQwen38BatchedTargetOutputs(2, {}), std::runtime_error);
 }
 
+// validation.aggregate concatenates a [1] DynamicSparseAttention status and a [batch] indexer state status per QSA layer, so
+// the batched binding must grow by the selected graph's QSA layer count per extra slot, not by Qwen3.8's twelve.
+TEST(Qwen38MultiSlotConfigTest, BatchedStatusWidthFollowsTheGraphsQsaLayers) {
+  const auto aggregate_words = [](size_t qsa_layers, size_t slots) { return qsa_layers * 1 + qsa_layers * slots; };
+  // Qwen4-35B-A3B (40 layers, QSA every 4th): ten index_key inputs and 20 validation_status_names.
+  constexpr size_t kQwen4QsaLayers = 10;
+  const size_t qwen4_single = aggregate_words(kQwen4QsaLayers, 1);
+  ASSERT_EQ(qwen4_single, 20u);
+  EXPECT_EQ(Qwen38BatchedTargetStatusCount(qwen4_single, kQwen4QsaLayers, 1), qwen4_single);
+  // Two concurrent requests: 10 + 2 * 10 = 30 words, where a hard-coded twelve would bind 32.
+  EXPECT_EQ(Qwen38BatchedTargetStatusCount(qwen4_single, kQwen4QsaLayers, 2), aggregate_words(kQwen4QsaLayers, 2));
+  EXPECT_EQ(Qwen38BatchedTargetStatusCount(qwen4_single, kQwen4QsaLayers, 2), 30u);
+  for (int slots = 1; slots <= 8; ++slots) {
+    EXPECT_EQ(Qwen38BatchedTargetStatusCount(qwen4_single, kQwen4QsaLayers, slots),
+              aggregate_words(kQwen4QsaLayers, static_cast<size_t>(slots)))
+        << slots;
+  }
+  // Qwen3.8 keeps twelve QSA layers: 24 words for one slot, 36 for two.
+  EXPECT_EQ(Qwen38BatchedTargetStatusCount(aggregate_words(12, 1), 12, 2), 36u);
+}
+
 // The batched fold inputs of a target that verifies two rows keep the single-slot control and context sizes, which the
 // plane's per-slot layout does not match: several slots are refused for it, and a single slot or a wider verify step is not.
 TEST(Qwen38MultiSlotConfigTest, SeveralSlotsNeedAtLeastThreeVerifyRows) {

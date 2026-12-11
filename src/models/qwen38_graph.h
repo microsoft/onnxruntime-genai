@@ -181,6 +181,11 @@ void ValidateQwen38BatchedTargetOutputs(size_t request_slots, const std::vector<
 // the verify width is known, the only place the exported state_update.* shapes are read.
 void ValidateQwen38BatchedVerifyRows(size_t request_slots, int verify_rows);
 
+// The length of validation.aggregate when the target runs `batch` slots at once. The aggregate concatenates, per QSA layer,
+// one DynamicSparseAttention status word and one indexer state status word per slot, so every slot past the first adds one
+// word per QSA layer of the selected graph (12 for Qwen3.8, 10 for the 40-layer Qwen4-35B-A3B) to the single-slot count.
+size_t Qwen38BatchedTargetStatusCount(size_t single_slot_status_count, size_t qsa_layer_count, int batch);
+
 // The names of the outputs of the graph of the ONNX model file `model_file`, in order, read from its protobuf encoding
 // (ModelProto.graph, GraphProto.output, ValueInfoProto.name) without reading a single initializer, so that they are known
 // before any weight is uploaded. nullopt when the file cannot be opened, is not a protobuf ONNX model (an ORT-format model,
