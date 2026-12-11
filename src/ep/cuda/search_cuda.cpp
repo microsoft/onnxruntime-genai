@@ -340,7 +340,10 @@ void GreedySearch_Cuda::CommitTokens(std::span<const int32_t> tokens) {
       break;
     }
   }
-  if (params_->BatchBeamSize() == 1 && !completion_pending_ && !IsDone() && !any_eos &&
+  // append_next_tokens tracing reads each appended token back from the device slot, which the bulk
+  // store only fills with the last token, so traced commits use the per-token path instead.
+  const bool trace_appends = GetLogItems().enabled && GetLogItems().append_next_tokens;
+  if (params_->BatchBeamSize() == 1 && !completion_pending_ && !IsDone() && !any_eos && !trace_appends &&
       n * sizeof(int32_t) <= cuda::kMaxStoreBytes &&
       cur_len + static_cast<int>(n) <= params_->search.max_length &&
       cur_len + static_cast<int>(n) <= sequences_.max_length_) {
