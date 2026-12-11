@@ -18,6 +18,42 @@
 
 namespace Generators {
 
+PagedSideBinding ResolvePagedKeyValueSideBinding(const Config::Model::Decoder& decoder,
+                                                 const ModelStateMetadata& metadata, int layer_id, bool is_key) {
+  // ORT's KvCacheLayoutTransformer rewires the attention scale slot to "<cache>_side" when a runtime KV format
+  // needs a side plane, leaving any original scale input unused; so an auto side plane wins over the template.
+  const auto cache_in = ComposeKeyValueName(is_key ? decoder.inputs.past_key_names : decoder.inputs.past_value_names, layer_id);
+  const auto cache_out = ComposeKeyValueName(is_key ? decoder.outputs.present_key_names : decoder.outputs.present_value_names, layer_id);
+  const std::string auto_in = cache_in + "_side";
+  const std::string auto_out = cache_out + "_side";
+  const bool has_auto_in = metadata.HasInput(auto_in);
+  const bool has_auto_out = metadata.HasOutput(auto_out);
+  if (has_auto_in && has_auto_out) {
+    return {auto_in, auto_out, true, true};
+  }
+  // The pair shares one Engine-owned buffer, so half of it would leave ORT to allocate (or never read) the other half.
+  if (has_auto_in || has_auto_out) {
+    throw std::runtime_error("Paged KV side plane must be declared as both a past input and a present output: '" +
+                             (has_auto_in ? auto_in : auto_out) + "' has no '" + (has_auto_in ? auto_out : auto_in) +
+                             "' counterpart");
+  }
+  const std::string& in_tmpl = is_key ? decoder.inputs.past_key_scale_names : decoder.inputs.past_value_scale_names;
+  const std::string& out_tmpl = is_key ? decoder.outputs.present_key_scale_names : decoder.outputs.present_value_scale_names;
+  if (in_tmpl.empty()) {
+    return {};
+  }
+  const auto in_name = ComposeKeyValueName(in_tmpl, layer_id);
+  const auto out_name = ComposeKeyValueName(out_tmpl, layer_id);
+  // A configured scale cache the session does not declare would otherwise surface only at the first Run.
+  if (!metadata.HasInput(in_name)) {
+    throw std::runtime_error("Paged scale cache input was not found: " + in_name);
+  }
+  if (!out_tmpl.empty() && !metadata.HasOutput(out_name)) {
+    throw std::runtime_error("Paged scale cache output was not found: " + out_name);
+  }
+  return {in_name, out_name, true, false};
+}
+
 namespace {
 
 using StateGroup = Config::Model::Decoder::StateGroup;
@@ -100,40 +136,6 @@ LayerSideTypes LayerCacheTypes(const std::shared_ptr<Model>& model, int layer_id
                              "' and '" + present_v + "' disagree");
   }
   return {key_dtype, value_dtype};
-}
-
-// Resolves optional per-side scale/side-plane input and output names for a layer.
-// Supports both explicit past_{key,value}_scale_names templates and auto-discovered
-// "<past_key>_side" / "<present_key>_side" bindings injected by ORT KvCacheLayoutTransformer.
-struct ResolvedSideBinding {
-  std::string input_name;
-  std::string output_name;
-  bool present = false;
-  bool is_auto_side = false;
-};
-
-ResolvedSideBinding ResolveLayerSideBinding(const std::shared_ptr<Model>& model, int layer_id, bool is_key) {
-  const auto& decoder = model->config_->model.decoder;
-  const auto& metadata = model->session_info_;
-  // ORT's KvCacheLayoutTransformer rewires the attention scale slot to "<cache>_side" when a runtime KV format
-  // needs a side plane, leaving any original scale input unused; so an auto side plane wins over the template.
-  const auto cache_in = ComposeKeyValueName(is_key ? decoder.inputs.past_key_names : decoder.inputs.past_value_names, layer_id);
-  const auto cache_out = ComposeKeyValueName(is_key ? decoder.outputs.present_key_names : decoder.outputs.present_value_names, layer_id);
-  const std::string auto_in = cache_in + "_side";
-  const std::string auto_out = cache_out + "_side";
-  if (metadata.HasInput(auto_in) && metadata.HasOutput(auto_out)) {
-    return {auto_in, auto_out, true, true};
-  }
-  const std::string& in_tmpl = is_key ? decoder.inputs.past_key_scale_names : decoder.inputs.past_value_scale_names;
-  const std::string& out_tmpl = is_key ? decoder.outputs.present_key_scale_names : decoder.outputs.present_value_scale_names;
-  if (!in_tmpl.empty()) {
-    const auto in_name = ComposeKeyValueName(in_tmpl, layer_id);
-    const auto out_name = ComposeKeyValueName(out_tmpl, layer_id);
-    if (metadata.HasInput(in_name)) {
-      return {in_name, out_name, true, false};
-    }
-  }
-  return {};
 }
 
 bool SupportsTargetMappedPrefix(const Config& config, const BlockDrafter::CacheDescription& drafter) {
@@ -324,7 +326,7 @@ size_t BytesPerBlock(const std::shared_ptr<Model>& model, int layer_id) {
   ValidateScalePairing(decoder.inputs.past_key_scale_names, decoder.outputs.present_key_scale_names, kScaleSideLabels[0]);
   ValidateScalePairing(decoder.inputs.past_value_scale_names, decoder.outputs.present_value_scale_names, kScaleSideLabels[1]);
   for (bool is_key : {true, false}) {
-    const auto binding = ResolveLayerSideBinding(model, layer_id, is_key);
+    const auto binding = ResolvePagedKeyValueSideBinding(decoder, model->session_info_, layer_id, is_key);
     if (!binding.present) continue;
     const auto info = ScaleCacheInfo(model, binding.input_name, binding.output_name,
                                      binding.is_auto_side || decoder.kv_cache.has_value());
@@ -748,7 +750,7 @@ PagedKeyValueCache::PagedKeyValueCache(std::shared_ptr<Model> model,
         ComposeKeyValueName(decoder.outputs.present_key_names, layer_id),
         ComposeKeyValueName(decoder.outputs.present_value_names, layer_id)});
     for (bool is_key : {true, false}) {
-      const auto binding = ResolveLayerSideBinding(model_, layer_id, is_key);
+      const auto binding = ResolvePagedKeyValueSideBinding(decoder, model_->session_info_, layer_id, is_key);
       if (!binding.present) {
         continue;
       }
