@@ -862,6 +862,10 @@ struct Config {
       struct Prefill {
         bool enabled{false};
         int chunk{0};
+        // Optional upper bound on the fast-prefill chunk (unified or separate dense/head-KV sessions). When unset, unified
+        // prefill defaults to 2048 under elastic MoE offload, 4096 when kv_capacity > 65536, and 8192 otherwise, and
+        // separate prefill is bounded only by kv_capacity. Can be overridden per runtime profile.
+        std::optional<int> max_chunk;
         std::string weights_pool;  // text manifest of the shared initializers (qwen38_weights_pool 1)
         std::string constants;     // text index + binary of the QSA hand-off constants (qwen38_qsa_consts 1)
         struct Model {
@@ -1046,6 +1050,10 @@ struct Config {
         std::optional<std::string> embedding_filename;
         std::optional<std::string> dflash2_filename;
         std::map<std::string, std::string> decoder_session_options;
+        struct Qwen38GraphPrefill {
+          std::optional<int> chunk;
+          std::optional<int> max_chunk;
+        } qwen38_graph_prefill;
       } model;
 
       struct DynamicBatching {

@@ -1199,6 +1199,7 @@ def build_target_model_proto(
     verify_rows: int = 8,
     state_update_capacity: int = 7,
     arch: TargetArchSpec = DEFAULT_TARGET_ARCH,
+    dflash_arch: DFlashArchSpec | None = None,
 ) -> onnx.ModelProto:
     """Procedurally construct the unified Qwen3.8/Qwen4 RC5 `model.onnx` target graph.
 
@@ -2158,37 +2159,54 @@ def build_target_model_proto(
             ),
         ]
     )
-    for tap_lid in tap_layers:
-        if tap_lid == n_layers - 1:
-            post_t = "hidden_states"
-        else:
-            post_t = next(
-                n.output[2]
+    use_next_layer_premix = (
+        dflash_arch is not None
+        and getattr(dflash_arch, "is_causal", False)
+        and all(lid < n_layers - 1 for lid in tap_layers)
+    )
+    if use_next_layer_premix:
+        tap_tensors = [
+            next(
+                n.output[0]
                 for n in nodes
                 if n.name
                 == f"model/layers.{tap_lid + 1}/attn_hyper_connection/HcPostBlock/BranchwiseRMSNorm/HyperConnectionLowRankMix"
             )
-        nodes.extend(
-            [
-                helper.make_node(
-                    "Reshape",
-                    [post_t, "dflash_aux_reshape_4d"],
-                    [f"dflash_aux_layer_{tap_lid}_4d"],
-                    name=f"dflash_aux/layer_{tap_lid}/Reshape",
-                ),
-                helper.make_node(
-                    "ReduceMean",
-                    [f"dflash_aux_layer_{tap_lid}_4d", "dflash_aux_reduce_axis"],
-                    [f"dflash_aux_layer_{tap_lid}_mean"],
-                    name=f"dflash_aux/layer_{tap_lid}/ReduceMean",
-                    keepdims=0,
-                ),
-            ]
-        )
+            for tap_lid in tap_layers
+        ]
+    else:
+        for tap_lid in tap_layers:
+            if tap_lid == n_layers - 1:
+                post_t = "hidden_states"
+            else:
+                post_t = next(
+                    n.output[2]
+                    for n in nodes
+                    if n.name
+                    == f"model/layers.{tap_lid + 1}/attn_hyper_connection/HcPostBlock/BranchwiseRMSNorm/HyperConnectionLowRankMix"
+                )
+            nodes.extend(
+                [
+                    helper.make_node(
+                        "Reshape",
+                        [post_t, "dflash_aux_reshape_4d"],
+                        [f"dflash_aux_layer_{tap_lid}_4d"],
+                        name=f"dflash_aux/layer_{tap_lid}/Reshape",
+                    ),
+                    helper.make_node(
+                        "ReduceMean",
+                        [f"dflash_aux_layer_{tap_lid}_4d", "dflash_aux_reduce_axis"],
+                        [f"dflash_aux_layer_{tap_lid}_mean"],
+                        name=f"dflash_aux/layer_{tap_lid}/ReduceMean",
+                        keepdims=0,
+                    ),
+                ]
+            )
+        tap_tensors = [f"dflash_aux_layer_{lid}_mean" for lid in tap_layers]
     nodes.append(
         helper.make_node(
             "Concat",
-            [f"dflash_aux_layer_{lid}_mean" for lid in tap_layers],
+            tap_tensors,
             ["aux_hidden_states"],
             name="dflash_aux/Concat",
             axis=-1,

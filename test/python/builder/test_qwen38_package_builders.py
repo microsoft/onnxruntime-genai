@@ -3229,3 +3229,77 @@ def test_extend_dflash2_rope_tables_keeps_the_drafter_theta_dims_and_dtype(build
 
     # Already long enough: nothing to do.
     assert po.extend_dflash2_rope_tables(pkg_dir, new_rows) is False
+
+
+def _qwen4_tap_fixture(gb):
+    arch = gb.TargetArchSpec(
+        num_hidden_layers=40,
+        hidden_size=2048,
+        num_attention_heads=16,
+        num_key_value_heads=2,
+        head_dim=256,
+        linear_num_value_heads=32,
+        num_experts=256,
+        num_experts_per_tok=8,
+        moe_intermediate_size=512,
+        shared_expert_intermediate_size=512,
+        dflash_tap_layers=(19, 23, 27, 31, 35),
+    )
+    causal_df = gb.DFlashArchSpec(
+        num_hidden_layers=5,
+        hidden_size=2048,
+        intermediate_size=6144,
+        num_attention_heads=16,
+        num_key_value_heads=2,
+        head_dim=128,
+        is_causal=True,
+        rope_theta=10000000.0,
+        target_layer_ids=(19, 23, 27, 31, 35),
+    )
+    # The target graph always stores the sparse-attention K/V cache as INT8, and the embedded calibration covers only
+    # Qwen3.8, so the fixture supplies deterministic per-channel scales for every full-attention layer.
+    kv_scales = {
+        f"node_GuardedDSA_{idx}_{kind}_scale": np.full((arch.qsa_kv_dim,), 0.5, dtype=np.float32)
+        for idx in range(4, 4 + len(arch.full_attention_layers))
+        for kind in ("k", "v")
+    }
+    return arch, causal_df, kv_scales
+
+
+def test_causal_dflash2_aux_taps_the_next_layer_premix(builders):
+    gb = builders.gb
+    arch, causal_df, kv_scales = _qwen4_tap_fixture(gb)
+
+    def hc_post_mix(proto, layer):
+        name = f"model/layers.{layer}/attn_hyper_connection/HcPostBlock/BranchwiseRMSNorm/HyperConnectionLowRankMix"
+        return next(n for n in proto.graph.node if n.name == name)
+
+    def consumers(proto, tensor):
+        return [n for n in proto.graph.node if tensor in n.input]
+
+    causal = gb.build_target_model_proto({}, {}, kv_scales=kv_scales, arch=arch, dflash_arch=causal_df)
+    concat = next(n for n in causal.graph.node if n.name == "dflash_aux/Concat")
+    assert list(concat.output) == ["aux_hidden_states"]
+    assert len(concat.input) == len(arch.dflash_tap_layers)
+    for tap, lid in zip(concat.input, arch.dflash_tap_layers, strict=True):
+        mix = hc_post_mix(causal, lid + 1)
+        # The causal drafter reads the branch-reduced pre-mix that feeds layer lid + 1 (hidden_size wide), not the
+        # hyper-connection streams of layer lid that the non-causal ReduceMean path averages.
+        assert tap == mix.output[0]
+        assert tap.startswith(f"v_model.layers.{lid + 1}.attn_hyper_connection.HyperConnectionPreMix_")
+        assert tap != mix.output[2]
+        assert any(n is not concat for n in consumers(causal, tap)), f"tap {tap} must also feed layer {lid + 1}"
+    assert not any(n.name.startswith("dflash_aux/layer_") for n in causal.graph.node)
+    out_shapes = {o.name: [d.dim_param or d.dim_value for d in o.type.tensor_type.shape.dim] for o in causal.graph.output}
+    assert out_shapes["aux_hidden_states"] == ["batch", "sequence_length", causal_df.aux_hidden_size]
+
+    noncausal = gb.build_target_model_proto({}, {}, kv_scales=kv_scales, arch=arch, dflash_arch=None)
+    concat = next(n for n in noncausal.graph.node if n.name == "dflash_aux/Concat")
+    assert list(concat.input) == [f"dflash_aux_layer_{lid}_mean" for lid in arch.dflash_tap_layers]
+    for lid in arch.dflash_tap_layers:
+        reshape = next(n for n in noncausal.graph.node if n.name == f"dflash_aux/layer_{lid}/Reshape")
+        reduce = next(n for n in noncausal.graph.node if n.name == f"dflash_aux/layer_{lid}/ReduceMean")
+        assert reshape.input[0] == hc_post_mix(noncausal, lid + 1).output[2]
+        assert list(reduce.input) == [reshape.output[0], "dflash_aux_reduce_axis"]
+        assert list(reduce.output) == [f"dflash_aux_layer_{lid}_mean"]
+
