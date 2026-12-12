@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 #include "generator/generators.h"
 #include "marian.h"
+#include "session_options.h"
 
 #include <cfloat>
 #include <fstream>
@@ -41,10 +42,39 @@ MarianModel::MarianModel(std::unique_ptr<Config> config, OrtEnv& ort_env)
     : Model{std::move(config)}, ort_env_{ort_env} {
   encoder_session_options_ = OrtSessionOptions::Create();
   // Some EPs defensively force encoder graph capture off by default (e.g. AMDGPU, where captured
-  // replay of this control-flow graph is unproven); ask the device rather than hard-coding its type.
-  // DML's default-on capture behavior is intentionally unchanged.
-  const bool disable_encoder_graph_capture = p_device_ && p_device_->DisablesEncoderGraphCapture();
-  CreateSessionOptionsFromConfig(config_->model.encoder.session_options.has_value() ? config_->model.encoder.session_options.value() : config_->model.decoder.session_options, *encoder_session_options_, true, /*disable_graph_capture=*/disable_encoder_graph_capture);
+  // replay of this control-flow graph is unproven); ask the resolved encoder device rather than
+  // hard-coding its type. DML's default-on capture behavior is intentionally unchanged.
+  if (config_->model.encoder.session_options.has_value()) {
+    Config::SessionOptions encoder_session_config = config_->model.encoder.session_options.value();
+    NormalizeSessionOptionsProviderNames(encoder_session_config);
+    p_encoder_device_ = ResolveSessionDevice(encoder_session_config,
+                                             /*is_primary_session_options=*/false);
+    const DeviceType encoder_device_type = p_encoder_device_->GetType();
+    const DeviceType decoder_device_type = p_device_->GetType();
+    if (encoder_device_type != decoder_device_type &&
+        !(encoder_device_type == DeviceType::WEBGPU && decoder_device_type == DeviceType::CPU)) {
+      throw std::runtime_error(
+          "Marian only supports mismatched encoder/decoder devices for WebGPU encoder with CPU decoder (got " +
+          to_string(encoder_device_type) + " encoder and " + to_string(decoder_device_type) + " decoder)");
+    }
+    const bool disable_encoder_graph_capture =
+        p_encoder_device_ && p_encoder_device_->DisablesEncoderGraphCapture();
+    CreateSessionOptionsFromConfig(encoder_session_config, *encoder_session_options_,
+                                   /*is_primary_session_options=*/false,
+                                   /*disable_graph_capture=*/disable_encoder_graph_capture);
+  } else {
+    p_encoder_device_ = p_device_;
+    const bool disable_encoder_graph_capture =
+        p_encoder_device_ && p_encoder_device_->DisablesEncoderGraphCapture();
+    // Preserve primary-provider filtering when inheriting decoder options so providers cleared via
+    // ClearProviders() are not re-enabled from retained provider_options entries.
+    CreateSessionOptionsFromConfig(config_->model.decoder.session_options, *encoder_session_options_,
+                                   /*is_primary_session_options=*/true,
+                                   /*disable_graph_capture=*/disable_encoder_graph_capture);
+  }
+  if (p_encoder_device_ && p_encoder_device_->GetType() != p_device_->GetType()) {
+    EnsureDeviceOrtInit(*p_encoder_device_, *config_);
+  }
 
   session_encoder_ = CreateSession(ort_env, config_->model.encoder.filename, encoder_session_options_.get());
 
@@ -170,8 +200,9 @@ MarianLogits::MarianLogits(State& state)
 
 std::unique_ptr<State> MarianModel::CreateState(DeviceSpan<int32_t> sequence_lengths, const GeneratorParams& params) const {
   if (!cached_source_projections_.empty() &&
-      (p_device_->GetType() != DeviceType::CPU || params.search.num_beams != 1 || !params.IsGreedySampling())) {
-    throw std::runtime_error("Marian cached projections support CPU greedy generation with one beam only");
+      ((p_device_->GetType() != DeviceType::CPU && p_device_->GetType() != DeviceType::WEBGPU) ||
+       params.search.num_beams != 1 || !params.IsGreedySampling())) {
+    throw std::runtime_error("Marian cached projections support CPU or WebGPU greedy generation with one beam only");
   }
   return std::make_unique<MarianState>(*this, sequence_lengths, params);
 }
@@ -204,7 +235,9 @@ DeviceSpan<float> MarianLogits::Get() {
 }
 
 void MarianLogits::Update(const DeviceSpan<int32_t>& next_tokens, size_t new_kv_length) {
-  if (output_raw_->ort_tensor_ && static_cast<size_t>(output_raw_->GetShape()[1]) == new_kv_length && new_kv_length == 1) {
+  (void)next_tokens;
+  (void)new_kv_length;
+  if (output_raw_->ort_tensor_) {
     return;
   }
 
@@ -325,7 +358,9 @@ DeviceSpan<float> MarianState::Run(int current_length, DeviceSpan<int32_t>& next
 
     const auto encoder_outputs_type = model_.session_info_.GetOutputDataType(model_.config_->model.encoder.outputs.encoder_outputs.c_str());
     const std::array<int64_t, 3> encoder_outputs_shape{encoder_input_ids_.GetShape()[0], encoder_input_ids_.GetShape()[1], encoder_hidden_size};
-    encoder_outputs_ = OrtValue::CreateTensor(model_.p_device_inputs_->GetAllocator(), encoder_outputs_shape, encoder_outputs_type);
+    DeviceInterface* encoder_device = model_.p_encoder_device_ ? model_.p_encoder_device_ : model_.p_device_kvcache_;
+    auto& enc_alloc = encoder_device->GetAllocator();
+    encoder_outputs_ = OrtValue::CreateTensor(enc_alloc, encoder_outputs_shape, encoder_outputs_type);
 
     output_names_.push_back(model_.config_->model.encoder.outputs.encoder_outputs.c_str());
     outputs_.push_back(encoder_outputs_.get());
@@ -338,7 +373,7 @@ DeviceSpan<float> MarianState::Run(int current_length, DeviceSpan<int32_t>& next
                                    " but the request requires " + ShapeString(shape));
         }
       }
-      cached_source_projections_[i] = OrtValue::CreateTensor(model_.p_device_inputs_->GetAllocator(), shape, projection.type);
+      cached_source_projections_[i] = OrtValue::CreateTensor(enc_alloc, shape, projection.type);
       output_names_.push_back(projection.name.c_str());
       outputs_.push_back(cached_source_projections_[i].get());
     }
@@ -347,6 +382,28 @@ DeviceSpan<float> MarianState::Run(int current_length, DeviceSpan<int32_t>& next
       State::SetRunOptions(model_.config_->model.encoder.run_options.value());
     }
     State::Run(*model_.session_encoder_);
+
+    // When encoder and decoder run on different devices (e.g. WebGPU encoder + CPU decoder),
+    // transfer encoder_outputs and cached_source_projections once per batch onto the decoder's device.
+    if (encoder_device != model_.p_device_kvcache_) {
+      auto& dec_alloc = model_.p_device_kvcache_->GetAllocator();
+      auto dec_enc_out = OrtValue::CreateTensor(dec_alloc, encoder_outputs_shape, encoder_outputs_type);
+      std::vector<const OrtValue*> srcs = {encoder_outputs_.get()};
+      std::vector<OrtValue*> dsts = {dec_enc_out.get()};
+      std::vector<std::unique_ptr<OrtValue>> dec_projs(cached_source_projections_.size());
+      for (size_t i = 0; i < cached_source_projections_.size(); ++i) {
+        const auto& projection = model_.cached_source_projections_[i];
+        const std::array<int64_t, 3> shape{encoder_outputs_shape[0], encoder_outputs_shape[1], projection.shape[2]};
+        dec_projs[i] = OrtValue::CreateTensor(dec_alloc, shape, projection.type);
+        srcs.push_back(cached_source_projections_[i].get());
+        dsts.push_back(dec_projs[i].get());
+      }
+      GetOrtEnv().CopyTensors(srcs, dsts, nullptr);
+      encoder_outputs_ = std::move(dec_enc_out);
+      for (size_t i = 0; i < cached_source_projections_.size(); ++i) {
+        cached_source_projections_[i] = std::move(dec_projs[i]);
+      }
+    }
 
     // Clear inputs and outputs for the decoder
     ClearIO();
@@ -379,29 +436,27 @@ DeviceSpan<float> MarianState::Run(int current_length, DeviceSpan<int32_t>& next
     attention_mask_.Add();
     attention_mask_.Update(extended_tokens, current_length, static_cast<int>(new_length));
 
-    const auto hidden_states_type = model_.session_info_.GetInputDataType(model_.config_->model.decoder.inputs.encoder_hidden_states.c_str());
-    const std::array<int64_t, 3> encoder_hidden_states_shape{decoder_input_ids_.GetMarianInputsShape()[0], encoder_input_ids_.GetShape()[1], encoder_hidden_size};
-    encoder_hidden_states_ = OrtValue::CreateTensor(model_.p_device_inputs_->GetAllocator(), encoder_hidden_states_shape, hidden_states_type);
-
     input_names_.push_back(model_.config_->model.decoder.inputs.encoder_hidden_states.c_str());
     inputs_.push_back(encoder_outputs_.get());
 
     const auto rnn_states_prev_type = model_.session_info_.GetInputDataType(model_.config_->model.decoder.inputs.rnn_prev_states.c_str());
     const std::array<int64_t, 3> rnn_states_prev_shape{3, decoder_input_ids_.GetMarianInputsShape()[0], encoder_hidden_size};
-    rnn_states_prev_ = std::make_unique<Tensor>(model_.p_device_inputs_, rnn_states_prev_type);
+    rnn_states_prev_ = std::make_unique<Tensor>(model_.p_device_kvcache_, rnn_states_prev_type);
     rnn_states_prev_->CreateTensor(rnn_states_prev_shape);
 
+    rnn_states_prev_input_index_ = inputs_.size();
     input_names_.push_back(model_.config_->model.decoder.inputs.rnn_prev_states.c_str());
 
-    auto device_span = rnn_states_prev_->GetDeviceSpan<int32_t>();
+    auto device_span = rnn_states_prev_->GetByteSpan();
     device_span.Zero();
     inputs_.push_back(rnn_states_prev_->GetOrtTensor());
 
     const auto rnn_states_type = model_.session_info_.GetOutputDataType(model_.config_->model.decoder.outputs.rnn_states.c_str());
     const std::array<int64_t, 3> rnn_states_shape{3, decoder_input_ids_.GetMarianInputsShape()[0], encoder_hidden_size};
-    rnn_states_ = std::make_unique<Tensor>(model_.p_device_inputs_, rnn_states_type);
+    rnn_states_ = std::make_unique<Tensor>(model_.p_device_kvcache_, rnn_states_type);
     rnn_states_->CreateTensor(rnn_states_shape);
 
+    rnn_states_output_index_ = outputs_.size();
     output_names_.push_back(model_.config_->model.decoder.outputs.rnn_states.c_str());
     outputs_.push_back(rnn_states_->GetOrtTensor());
     *past_key_values_length_->GetTensorMutableData<int64_t>() += 1;
@@ -573,7 +628,9 @@ DeviceSpan<float> MarianState::ComputeShortlistedLogits() {
 
 void MarianState::UpdateRnnStates(DeviceSpan<int32_t> next_indices) {
   if (next_indices.empty()) {
-    rnn_states_prev_->GetByteSpan().CopyFrom(rnn_states_->GetByteSpan());
+    std::swap(rnn_states_prev_, rnn_states_);
+    inputs_[rnn_states_prev_input_index_] = rnn_states_prev_->GetOrtTensor();
+    outputs_[rnn_states_output_index_] = rnn_states_->GetOrtTensor();
     return;
   }
 

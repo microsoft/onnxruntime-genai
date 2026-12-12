@@ -340,4 +340,53 @@ TEST(CudaStreamBindingOptionsTest, APluginDeviceThatReportsNoIdAddsNothing) {
   EXPECT_EQ(resolved.options.size(), 1u);
 }
 
+TEST(SessionOptionsHybridProviderTest, NormalizesProviderNamesInPlace) {
+  Config::SessionOptions options;
+  options.providers = {"webgpu", "CUDA", "dml"};
+  options.provider_options = {{"webgpu", {{"dawnProcTable", "0x1"}}}, {"CUDA", {}}, {"dml", {}}};
+
+  NormalizeSessionOptionsProviderNames(options);
+
+  EXPECT_EQ(options.providers, (std::vector<std::string>{"WebGPU", "cuda", "DML"}));
+  ASSERT_EQ(options.provider_options.size(), 3u);
+  EXPECT_EQ(options.provider_options[0].name, "WebGPU");
+  EXPECT_EQ(options.provider_options[1].name, "cuda");
+  EXPECT_EQ(options.provider_options[2].name, "DML");
+}
+
+TEST(SessionOptionsHybridProviderTest, PrimaryResolutionHonorsClearedProviders) {
+  Config::SessionOptions options;
+  options.provider_options = {{"WebGPU", {{"dawnProcTable", "0x1"}}}};
+
+  DeviceInterface* primary_device =
+      ResolveSessionDevice(options, /*is_primary_session_options=*/true);
+  ASSERT_NE(primary_device, nullptr);
+  EXPECT_EQ(primary_device->GetType(), DeviceType::CPU);
+}
+
+TEST(SessionOptionsHybridProviderTest, InitProviderOptionsSkipsInactiveDecoderAndMatchesCaseInsensitively) {
+  Config config;
+  config.model.decoder.session_options.provider_options = {
+      {"WebGPU", {{"dawnProcTable", "0xSTALE"}}}};
+  // Decoder providers cleared (e.g. via ClearProviders) — retained decoder options are inactive.
+  config.model.decoder.session_options.providers.clear();
+
+  Config::SessionOptions encoder_options;
+  encoder_options.provider_options = {{"webgpu", {{"dawnProcTable", "0xENCODER"}}}};
+  config.model.encoder.session_options = std::move(encoder_options);
+
+  const Config::ProviderOptions* resolved = FindInitSessionProviderOptions(config, "WebGPU");
+  ASSERT_NE(resolved, nullptr);
+  ASSERT_EQ(resolved->options.size(), 1u);
+  EXPECT_EQ(resolved->options[0].first, "dawnProcTable");
+  EXPECT_EQ(resolved->options[0].second, "0xENCODER");
+
+  // Once WebGPU is active on the decoder, decoder options take precedence.
+  config.model.decoder.session_options.providers = {"webgpu"};
+  resolved = FindInitSessionProviderOptions(config, "WebGPU");
+  ASSERT_NE(resolved, nullptr);
+  ASSERT_EQ(resolved->options.size(), 1u);
+  EXPECT_EQ(resolved->options[0].second, "0xSTALE");
+}
+
 }  // namespace Generators::test
