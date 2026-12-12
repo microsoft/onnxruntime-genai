@@ -88,9 +88,13 @@ def load_tools(*names, stubs=None):
 QWEN38_GRAPH_KEYS = {
     "plane_library": None,
     "ple_table": None,
+    "pipeline_devices": None,
+    "parallel_devices": None,
+    "split_layer": None,
     "kv_capacity": None,
     "max_batch_size": None,
     "warmup": None,
+    "verify_active_rows_margin": None,
     "head": {"filename_s1": None, "filename_s2": None, "session_options": None},
     "mtp": {"enabled": None, "prefill_head": None},
     "fold": {
@@ -120,6 +124,7 @@ REMOVED_QWEN38_GRAPH_KEYS = (
     "target_s2_graph_id",
     "head_s1_graph_id",
     "head_s2_graph_id",
+    "split_model_dir",
 )
 
 

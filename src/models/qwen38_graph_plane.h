@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "../span.h"
 #include "qwen38_plane/qwen38_plane_abi.h"
 #include "qwen38_replay_geometry.h"
 
@@ -103,6 +104,17 @@ struct Qwen38Plane {
   void PrepBatched(void* stream, const void* params, int rows, int batch, const void* ctx_in, void* ctx_out, void* input_ids,
                    void* position_ids, void* committed, void* past_pos, void* ple_out, void* state) const;
 
+  // Returns true when all optional multi-GPU device query, peer copy, and event synchronization exports are present.
+  bool SupportsMultiGpu() const noexcept {
+    return set_device && get_device && get_device_count && get_device_info && memcpy_peer && event_create &&
+           event_destroy && event_record && stream_wait_event;
+  }
+
+  // Returns true when all optional CUDA Driver VMM demand-paged allocation exports are present.
+  bool SupportsVmm() const noexcept {
+    return vmm_granularity && vmm_reserve && vmm_free && vmm_map_page && vmm_unmap_page;
+  }
+
 #define QWEN38_PLANE_DECLARE(ret, name, args) ret(*name) args{};
   QWEN38_PLANE_FUNCTIONS(QWEN38_PLANE_DECLARE)
 #undef QWEN38_PLANE_DECLARE
@@ -112,6 +124,9 @@ struct Qwen38Plane {
   void (*embed_rows)(void* stream, const void* table, const void* ids, void* out, int rows, int width){};
   Qwen38PlaneEmbedGatherFn embed_gather{};
   Qwen38PlanePrepBatchedFn prep_batched{};
+  Qwen38PlanePrepFoldAsyncFn prep_fold_async{};
+  Qwen38PlaneFinishFoldAsyncFn finish_fold_async{};
+  Qwen38PlanePrefetchPleRowsFn prefetch_ple_rows{};
   void (*set_ple_host_params)(const void* params){};
   void (*unset_ple_host_params)(const void* params){};
   // Drops the staged PLE tables of the whole module, i.e. of every loader of the same library file, not just this one.
@@ -119,6 +134,20 @@ struct Qwen38Plane {
   void (*release_ple_workspace)(void){};
   Qwen38PlaneDflashSelectFn dflash_select{};
   Qwen38PlaneReplayStateUpdatesFn replay_state_updates{};
+  Qwen38PlaneGetDeviceFn get_device{};
+  Qwen38PlaneGetDeviceCountFn get_device_count{};
+  Qwen38PlaneGetDeviceInfoFn get_device_info{};
+  Qwen38PlaneEnablePeerAccessFn enable_peer_access{};
+  Qwen38PlaneMemcpyPeerFn memcpy_peer{};
+  Qwen38PlaneEventCreateFn event_create{};
+  Qwen38PlaneEventDestroyFn event_destroy{};
+  Qwen38PlaneEventRecordFn event_record{};
+  Qwen38PlaneStreamWaitEventFn stream_wait_event{};
+  Qwen38PlaneVmmGranularityFn vmm_granularity{};
+  Qwen38PlaneVmmReserveFn vmm_reserve{};
+  Qwen38PlaneVmmFreeFn vmm_free{};
+  Qwen38PlaneVmmMapPageFn vmm_map_page{};
+  Qwen38PlaneVmmUnmapPageFn vmm_unmap_page{};
 
   // The QWEN38_PLANE_CAP_* bits the library reports; 0 for a library that predates qwen38_plane_capabilities.
   unsigned long long capabilities{};
@@ -146,10 +175,33 @@ std::string DescribeQwen38PlaneCapabilities(unsigned long long mask);
 Qwen38StateReplayDesc MakeQwen38ConvReplayDescriptor(const Qwen38Plane& plane, const Qwen38ReplayRequest& request,
                                                      const void* source, void* destination, const void* value);
 
+// RAII guard that selects `target_device` on construction (when non-negative and different from the thread's active
+// CUDA device) and restores the previous CUDA device on scope exit, including stack unwinding on exceptions.
+struct ScopedPlaneDevice {
+  Qwen38Plane* plane{};
+  int prev_device{-1};
+  bool switched{false};
+
+  ScopedPlaneDevice(Qwen38Plane& p, int target_device, const char* what = "cudaSetDevice") : plane{&p} {
+    if (target_device >= 0 && p.get_device && p.set_device &&
+        p.get_device(&prev_device) == 0 && prev_device != target_device) {
+      p.Check(p.set_device(target_device), what);
+      switched = true;
+    }
+  }
+  ~ScopedPlaneDevice() noexcept {
+    if (switched && plane && plane->set_device) {
+      (void)plane->set_device(prev_device);
+    }
+  }
+  ScopedPlaneDevice(const ScopedPlaneDevice&) = delete;
+  ScopedPlaneDevice& operator=(const ScopedPlaneDevice&) = delete;
+};
+
 // Zero-initialised device allocation owned by RAII.
 struct PlaneBuffer {
   PlaneBuffer() = default;
-  PlaneBuffer(Qwen38Plane& plane, size_t bytes, void* stream);
+  PlaneBuffer(Qwen38Plane& plane, size_t bytes, void* stream, int device = -1);
   ~PlaneBuffer();
   PlaneBuffer(PlaneBuffer&& other) noexcept;
   PlaneBuffer& operator=(PlaneBuffer&& other) noexcept;
@@ -158,11 +210,169 @@ struct PlaneBuffer {
 
   uint8_t* data() const { return ptr_; }
   size_t size() const { return bytes_; }
+  int device() const noexcept { return device_; }
 
  private:
   Qwen38Plane* plane_{};
   uint8_t* ptr_{};
   size_t bytes_{};
+  int device_{-1};
+};
+
+// A CUDA stream created on `device` (the thread's current device when negative) and destroyed on that device when the owner
+// goes, so a holder whose constructor throws after creating it (e.g. a model whose Stage 1 session fails to load after the
+// Stage 0 stream exists) does not leak it. The previous device of the thread is restored after both.
+struct PlaneStream {
+  PlaneStream() = default;
+  PlaneStream(Qwen38Plane& plane, int device);
+  ~PlaneStream();
+  PlaneStream(PlaneStream&& other) noexcept;
+  PlaneStream& operator=(PlaneStream&& other) noexcept;
+  PlaneStream(const PlaneStream&) = delete;
+  PlaneStream& operator=(const PlaneStream&) = delete;
+
+  void* get() const noexcept { return stream_; }
+  int device() const noexcept { return device_; }
+  // Destroys the stream now (no-op when there is none).
+  void reset() noexcept;
+
+ private:
+  Qwen38Plane* plane_{};
+  void* stream_{};
+  int device_{-1};
+};
+
+// Guards a pinned host staging buffer that asynchronous uploads on another stream read, such as the Stage 0 embedding upload
+// of the pipelined two-GPU prefill: the Stage 0 worker only reports that its work was submitted, so that upload can still be
+// reading the buffer when the host refills it for the next chunk. RecordUpload() marks the end of an upload enqueued on
+// `upload_stream` with `event` (an event of that stream's device, reused for every upload). When an upload is recorded,
+// WaitBeforeRefill() makes `host_stream` wait for it and synchronizes `host_stream`, so the buffer can be overwritten;
+// uploads on `host_stream` itself are ordered by its own synchronization. Not thread-safe: the host thread that fills the
+// buffer calls both.
+class Qwen38PinnedUploadFence {
+ public:
+  void RecordUpload(Qwen38Plane& plane, void* event, void* upload_stream);
+  void WaitBeforeRefill(Qwen38Plane& plane, void* host_stream);
+  bool pending() const noexcept { return event_ != nullptr; }
+
+ private:
+  void* event_{};
+};
+
+// Demand-paged CUDA Driver VMM device allocation for sequence-strided KV / index-key cache tensors
+// (`[outer_slices, seq_capacity, inner_stride_bytes]`). Reserves the full `seq_capacity` virtual address range up
+// front (`0 B` unmapped tail physical VRAM) so captured CUDA Graphs never change base pointer or stride, while
+// mapping and unmapping 2 MiB physical pages per outer slice as the active sequence watermark grows and resets.
+struct PlaneVmmTensor {
+  PlaneVmmTensor() = default;
+  PlaneVmmTensor(Qwen38Plane& plane, int device, size_t outer_slices, size_t seq_capacity, size_t inner_stride_bytes,
+                 size_t seq_ratio, size_t initial_token_watermark, size_t batch_slots = 1);
+  ~PlaneVmmTensor();
+  PlaneVmmTensor(PlaneVmmTensor&& other) noexcept;
+  PlaneVmmTensor& operator=(PlaneVmmTensor&& other) noexcept;
+  PlaneVmmTensor(const PlaneVmmTensor&) = delete;
+  PlaneVmmTensor& operator=(const PlaneVmmTensor&) = delete;
+
+  bool valid() const noexcept { return ptr_ != nullptr; }
+  uint8_t* data() const noexcept { return ptr_; }
+  size_t mapped_bytes() const noexcept { return mapped_bytes_; }
+  size_t max_va_bytes() const noexcept { return va_bytes_; }
+  size_t granularity() const noexcept { return granularity_; }
+  int device() const noexcept { return device_; }
+
+  size_t BytesForTokenWatermark(size_t token_watermark) const noexcept;
+  size_t BytesForSlotTokenWatermarks(std::span<const size_t> slot_watermarks) const noexcept;
+  void EnsureTokenWatermark(size_t token_watermark);
+  void EnsureSlotTokenWatermarks(std::span<const size_t> slot_watermarks);
+  void ShrinkToTokenWatermark(size_t floor_watermark) noexcept;
+  void ShrinkToSlotTokenWatermarks(std::span<const size_t> slot_watermarks) noexcept;
+  void ClearMappedPages(void* stream);
+  void ClearMappedPagesRange(size_t byte_offset, size_t byte_len, void* stream);
+
+ private:
+  bool PageNeededAtWatermark(size_t page_idx, size_t token_watermark) const noexcept;
+  bool PageNeededForSlots(size_t page_idx, std::span<const size_t> slot_watermarks) const noexcept;
+  void ReleaseAll() noexcept;
+
+  Qwen38Plane* plane_{};
+  int device_{0};
+  uint8_t* ptr_{};
+  size_t granularity_{};  // mapping page size: ~2 MiB rounded up to the device's minimum VMM granularity
+  size_t va_bytes_{};
+  size_t mapped_bytes_{};
+  size_t outer_slices_{};
+  size_t seq_capacity_{};
+  size_t inner_stride_bytes_{};
+  size_t seq_ratio_{1};
+  size_t batch_slots_{1};
+  std::vector<uint64_t> page_handles_;
+};
+
+// Returns true when the CUDA Driver VMM APIs can allocate elastic KV buffers on `device_id` and the loaded CUDA
+// execution provider can release MoEPacked VRAM for them (Qwen38EnsureMoEPackedFreeVram).
+bool Qwen38SupportsElasticKv(int device_id);
+
+// Address of `symbol` exported by the loaded ORT CUDA execution provider (plugin or in-tree build), or null when it is
+// not loaded or does not export it.
+void* Qwen38FindCudaEpSymbol(const char* symbol);
+
+// Whether Qwen38PleTable stages the PLE table (the CPU gathers rows into pinned buffers) instead of registering it for
+// zero-copy GPU reads: the default on Windows (ORT_QWEN38_PIN_PLE=1 pins), and with ORT_QWEN38_PIN_PLE=0 elsewhere.
+bool Qwen38PleTableIsStaged();
+
+// Asks the loaded ORT CUDA provider plugin to release tail VMM MoEPacked slots if free VRAM is below
+// `required_free_bytes`.
+void Qwen38EnsureMoEPackedFreeVram(int device_id, uint64_t required_free_bytes);
+// Asks the loaded ORT CUDA provider plugin to restore previously unmapped VMM MoEPacked slots while keeping
+// `keep_free_bytes` free.
+void Qwen38RestoreMoEPackedVram(int device_id, uint64_t keep_free_bytes);
+
+// CUDA Driver VMM-backed multi-plane KV cache buffer ([batch, kv_heads, capacity, head_dim]): reserves the full virtual
+// address range up front so OrtValue / CUDA graph bindings never change pointer, while mapping physical 2 MiB VRAM pages
+// only for [0, mapped_positions) of each plane [p * plane_stride, p * plane_stride + mapped_positions * row_bytes).
+struct PlaneElasticKvBuffer {
+  PlaneElasticKvBuffer() = default;
+  PlaneElasticKvBuffer(Qwen38Plane& plane, int device_id, size_t num_planes, size_t capacity_positions,
+                       size_t row_bytes, size_t initial_positions, void* stream);
+  ~PlaneElasticKvBuffer();
+  PlaneElasticKvBuffer(PlaneElasticKvBuffer&& other) noexcept;
+  PlaneElasticKvBuffer& operator=(PlaneElasticKvBuffer&& other) noexcept;
+  PlaneElasticKvBuffer(const PlaneElasticKvBuffer&) = delete;
+  PlaneElasticKvBuffer& operator=(const PlaneElasticKvBuffer&) = delete;
+
+  bool valid() const noexcept { return ptr_ != nullptr; }
+  uint8_t* data() const noexcept { return ptr_; }
+  size_t size() const noexcept { return logical_bytes_; }
+  size_t mapped_positions() const noexcept { return mapped_positions_; }
+  size_t AdditionalBytesForPositions(size_t target_positions) const noexcept;
+  void EnsurePositionsMapped(size_t target_positions, void* stream);
+  void ShrinkToPositions(size_t target_positions) noexcept;
+  void ClearPositions(size_t positions, void* stream);
+  void ClearPlanePositions(size_t first_plane, size_t plane_count, size_t positions, void* stream);
+
+ private:
+  struct MappedSpan {
+    size_t va_offset{};
+    size_t length{};
+    unsigned long long handle{};
+  };
+
+  // Unmaps and releases the physical pages and frees the address range; the buffer is then empty.
+  void Release() noexcept;
+
+  Qwen38Plane* plane_{};
+  int device_id_{0};
+  uint8_t* ptr_{};
+  size_t logical_bytes_{};
+  size_t reserved_bytes_{};
+  size_t gran_{};
+  size_t num_planes_{};
+  size_t capacity_positions_{};
+  size_t row_bytes_{};
+  size_t plane_stride_{};
+  size_t mapped_positions_{};
+  std::vector<MappedSpan> spans_;
+  std::vector<uint8_t> page_mapped_;
 };
 
 // Pinned host allocation owned by RAII (the result ring and staging words).

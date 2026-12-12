@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <istream>
 #include <limits>
@@ -13,6 +14,9 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include "../logging.h"
 #include "env_utils.h"
@@ -30,6 +34,9 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <link.h>
+#endif
 #endif
 
 namespace Generators {
@@ -173,10 +180,10 @@ Qwen38Plane::Qwen38Plane(const std::filesystem::path& path) {
         self_mod) {
       wchar_t self_buf[MAX_PATH]{};
       if (GetModuleFileNameW(self_mod, self_buf, MAX_PATH) > 0) {
-        auto candidate = std::filesystem::path(self_buf).parent_path() / built_in_name;
+        const auto beside = std::filesystem::path(self_buf).parent_path() / built_in_name;
         std::error_code ec;
-        if (std::filesystem::exists(candidate, ec)) {
-          actual_path = candidate;
+        if (std::filesystem::exists(beside, ec)) {
+          actual_path = beside;
         }
       }
     }
@@ -217,6 +224,10 @@ Qwen38Plane::Qwen38Plane(const std::filesystem::path& path) {
     embed_rows = reinterpret_cast<decltype(embed_rows)>(GetProcAddress(mod, "qwen38_plane_embed_rows"));
     embed_gather = reinterpret_cast<decltype(embed_gather)>(GetProcAddress(mod, "qwen38_plane_embed_gather"));
     prep_batched = reinterpret_cast<decltype(prep_batched)>(GetProcAddress(mod, "qwen38_plane_prep_batched"));
+    prep_fold_async = reinterpret_cast<decltype(prep_fold_async)>(GetProcAddress(mod, "qwen38_plane_prep_fold_async"));
+    finish_fold_async = reinterpret_cast<decltype(finish_fold_async)>(GetProcAddress(mod, "qwen38_plane_finish_fold_async"));
+    prefetch_ple_rows =
+        reinterpret_cast<decltype(prefetch_ple_rows)>(GetProcAddress(mod, "qwen38_plane_prefetch_ple_rows"));
     set_ple_host_params =
         reinterpret_cast<decltype(set_ple_host_params)>(GetProcAddress(mod, "qwen38_plane_set_ple_host_params"));
     unset_ple_host_params =
@@ -226,6 +237,24 @@ Qwen38Plane::Qwen38Plane(const std::filesystem::path& path) {
     dflash_select = reinterpret_cast<decltype(dflash_select)>(GetProcAddress(mod, "qwen38_plane_dflash_select"));
     replay_state_updates =
         reinterpret_cast<decltype(replay_state_updates)>(GetProcAddress(mod, "qwen38_plane_replay_state_updates"));
+    get_device = reinterpret_cast<decltype(get_device)>(GetProcAddress(mod, "qwen38_plane_get_device"));
+    get_device_count =
+        reinterpret_cast<decltype(get_device_count)>(GetProcAddress(mod, "qwen38_plane_get_device_count"));
+    get_device_info = reinterpret_cast<decltype(get_device_info)>(GetProcAddress(mod, "qwen38_plane_get_device_info"));
+    enable_peer_access =
+        reinterpret_cast<decltype(enable_peer_access)>(GetProcAddress(mod, "qwen38_plane_enable_peer_access"));
+    memcpy_peer = reinterpret_cast<decltype(memcpy_peer)>(GetProcAddress(mod, "qwen38_plane_memcpy_peer"));
+    event_create = reinterpret_cast<decltype(event_create)>(GetProcAddress(mod, "qwen38_plane_event_create"));
+    event_destroy = reinterpret_cast<decltype(event_destroy)>(GetProcAddress(mod, "qwen38_plane_event_destroy"));
+    event_record = reinterpret_cast<decltype(event_record)>(GetProcAddress(mod, "qwen38_plane_event_record"));
+    stream_wait_event =
+        reinterpret_cast<decltype(stream_wait_event)>(GetProcAddress(mod, "qwen38_plane_stream_wait_event"));
+    vmm_granularity =
+        reinterpret_cast<decltype(vmm_granularity)>(GetProcAddress(mod, "qwen38_plane_vmm_granularity"));
+    vmm_reserve = reinterpret_cast<decltype(vmm_reserve)>(GetProcAddress(mod, "qwen38_plane_vmm_reserve"));
+    vmm_free = reinterpret_cast<decltype(vmm_free)>(GetProcAddress(mod, "qwen38_plane_vmm_free"));
+    vmm_map_page = reinterpret_cast<decltype(vmm_map_page)>(GetProcAddress(mod, "qwen38_plane_vmm_map_page"));
+    vmm_unmap_page = reinterpret_cast<decltype(vmm_unmap_page)>(GetProcAddress(mod, "qwen38_plane_vmm_unmap_page"));
     // A library that predates the capabilities export has none: it still loads, for the packages that need none.
     const auto capabilities_export =
         reinterpret_cast<Qwen38PlaneCapabilitiesFn>(GetProcAddress(mod, "qwen38_plane_capabilities"));
@@ -333,6 +362,10 @@ Qwen38Plane::Qwen38Plane(const std::filesystem::path& path) {
     embed_rows = reinterpret_cast<decltype(embed_rows)>(dlsym(handle_, "qwen38_plane_embed_rows"));
     embed_gather = reinterpret_cast<decltype(embed_gather)>(dlsym(handle_, "qwen38_plane_embed_gather"));
     prep_batched = reinterpret_cast<decltype(prep_batched)>(dlsym(handle_, "qwen38_plane_prep_batched"));
+    prep_fold_async = reinterpret_cast<decltype(prep_fold_async)>(dlsym(handle_, "qwen38_plane_prep_fold_async"));
+    finish_fold_async = reinterpret_cast<decltype(finish_fold_async)>(dlsym(handle_, "qwen38_plane_finish_fold_async"));
+    prefetch_ple_rows =
+        reinterpret_cast<decltype(prefetch_ple_rows)>(dlsym(handle_, "qwen38_plane_prefetch_ple_rows"));
     set_ple_host_params =
         reinterpret_cast<decltype(set_ple_host_params)>(dlsym(handle_, "qwen38_plane_set_ple_host_params"));
     unset_ple_host_params =
@@ -342,6 +375,21 @@ Qwen38Plane::Qwen38Plane(const std::filesystem::path& path) {
     dflash_select = reinterpret_cast<decltype(dflash_select)>(dlsym(handle_, "qwen38_plane_dflash_select"));
     replay_state_updates =
         reinterpret_cast<decltype(replay_state_updates)>(dlsym(handle_, "qwen38_plane_replay_state_updates"));
+    get_device = reinterpret_cast<decltype(get_device)>(dlsym(handle_, "qwen38_plane_get_device"));
+    get_device_count = reinterpret_cast<decltype(get_device_count)>(dlsym(handle_, "qwen38_plane_get_device_count"));
+    get_device_info = reinterpret_cast<decltype(get_device_info)>(dlsym(handle_, "qwen38_plane_get_device_info"));
+    enable_peer_access =
+        reinterpret_cast<decltype(enable_peer_access)>(dlsym(handle_, "qwen38_plane_enable_peer_access"));
+    memcpy_peer = reinterpret_cast<decltype(memcpy_peer)>(dlsym(handle_, "qwen38_plane_memcpy_peer"));
+    event_create = reinterpret_cast<decltype(event_create)>(dlsym(handle_, "qwen38_plane_event_create"));
+    event_destroy = reinterpret_cast<decltype(event_destroy)>(dlsym(handle_, "qwen38_plane_event_destroy"));
+    event_record = reinterpret_cast<decltype(event_record)>(dlsym(handle_, "qwen38_plane_event_record"));
+    stream_wait_event = reinterpret_cast<decltype(stream_wait_event)>(dlsym(handle_, "qwen38_plane_stream_wait_event"));
+    vmm_granularity = reinterpret_cast<decltype(vmm_granularity)>(dlsym(handle_, "qwen38_plane_vmm_granularity"));
+    vmm_reserve = reinterpret_cast<decltype(vmm_reserve)>(dlsym(handle_, "qwen38_plane_vmm_reserve"));
+    vmm_free = reinterpret_cast<decltype(vmm_free)>(dlsym(handle_, "qwen38_plane_vmm_free"));
+    vmm_map_page = reinterpret_cast<decltype(vmm_map_page)>(dlsym(handle_, "qwen38_plane_vmm_map_page"));
+    vmm_unmap_page = reinterpret_cast<decltype(vmm_unmap_page)>(dlsym(handle_, "qwen38_plane_vmm_unmap_page"));
     // A library that predates the capabilities export has none: it still loads, for the packages that need none.
     const auto capabilities_export =
         reinterpret_cast<Qwen38PlaneCapabilitiesFn>(dlsym(handle_, "qwen38_plane_capabilities"));
@@ -519,7 +567,9 @@ Qwen38EmbeddingFormat SelectQwen38EmbeddingFormat(const Qwen38Plane& plane, cons
   return Qwen38EmbeddingFormat::kInt8;
 }
 
-PlaneBuffer::PlaneBuffer(Qwen38Plane& plane, size_t bytes, void* stream) : plane_{&plane}, bytes_{bytes} {
+PlaneBuffer::PlaneBuffer(Qwen38Plane& plane, size_t bytes, void* stream, int device)
+    : plane_{&plane}, bytes_{bytes}, device_{device} {
+  ScopedPlaneDevice dev_guard{plane, device, "cudaSetDevice(PlaneBuffer)"};
   void* p = nullptr;
   plane.Check(plane.device_alloc(&p, std::max<size_t>(bytes, 16)), "cudaMalloc");
   ptr_ = static_cast<uint8_t*>(p);
@@ -533,24 +583,752 @@ PlaneBuffer::PlaneBuffer(Qwen38Plane& plane, size_t bytes, void* stream) : plane
 }
 
 PlaneBuffer::~PlaneBuffer() {
-  if (ptr_ && plane_) plane_->device_free(ptr_);
+  if (ptr_ && plane_) {
+    int prev_dev = -1;
+    const bool switch_dev =
+        (device_ >= 0 && plane_->get_device && plane_->set_device &&
+         plane_->get_device(&prev_dev) == 0 && prev_dev != device_);
+    if (switch_dev) (void)plane_->set_device(device_);
+    plane_->device_free(ptr_);
+    if (switch_dev) (void)plane_->set_device(prev_dev);
+  }
 }
 
-PlaneBuffer::PlaneBuffer(PlaneBuffer&& other) noexcept : plane_{other.plane_}, ptr_{other.ptr_}, bytes_{other.bytes_} {
+PlaneBuffer::PlaneBuffer(PlaneBuffer&& other) noexcept
+    : plane_{other.plane_}, ptr_{other.ptr_}, bytes_{other.bytes_}, device_{other.device_} {
   other.ptr_ = nullptr;
   other.bytes_ = 0;
+  other.device_ = -1;
 }
 
 PlaneBuffer& PlaneBuffer::operator=(PlaneBuffer&& other) noexcept {
   if (this != &other) {
-    if (ptr_ && plane_) plane_->device_free(ptr_);
+    if (ptr_ && plane_) {
+      int prev_dev = -1;
+      const bool switch_dev =
+          (device_ >= 0 && plane_->get_device && plane_->set_device &&
+           plane_->get_device(&prev_dev) == 0 && prev_dev != device_);
+      if (switch_dev) (void)plane_->set_device(device_);
+      plane_->device_free(ptr_);
+      if (switch_dev) (void)plane_->set_device(prev_dev);
+    }
     plane_ = other.plane_;
     ptr_ = other.ptr_;
     bytes_ = other.bytes_;
+    device_ = other.device_;
     other.ptr_ = nullptr;
     other.bytes_ = 0;
+    other.device_ = -1;
   }
   return *this;
+}
+
+PlaneStream::PlaneStream(Qwen38Plane& plane, int device) : plane_{&plane}, device_{device} {
+  ScopedPlaneDevice dev_guard{plane, device, "cudaSetDevice(PlaneStream)"};
+  plane.Check(plane.stream_create(&stream_), "cudaStreamCreate");
+}
+
+PlaneStream::~PlaneStream() { reset(); }
+
+void PlaneStream::reset() noexcept {
+  if (!stream_ || !plane_) return;
+  int prev_dev = -1;
+  const bool switch_dev = (device_ >= 0 && plane_->get_device && plane_->set_device &&
+                           plane_->get_device(&prev_dev) == 0 && prev_dev != device_);
+  if (switch_dev) (void)plane_->set_device(device_);
+  (void)plane_->stream_destroy(stream_);
+  if (switch_dev) (void)plane_->set_device(prev_dev);
+  stream_ = nullptr;
+}
+
+PlaneStream::PlaneStream(PlaneStream&& other) noexcept
+    : plane_{other.plane_}, stream_{std::exchange(other.stream_, nullptr)}, device_{other.device_} {}
+
+PlaneStream& PlaneStream::operator=(PlaneStream&& other) noexcept {
+  if (this != &other) {
+    reset();
+    plane_ = other.plane_;
+    stream_ = std::exchange(other.stream_, nullptr);
+    device_ = other.device_;
+  }
+  return *this;
+}
+
+void Qwen38PinnedUploadFence::RecordUpload(Qwen38Plane& plane, void* event, void* upload_stream) {
+  plane.Check(plane.event_record(event, upload_stream), "record the pinned staging upload");
+  event_ = event;
+}
+
+void Qwen38PinnedUploadFence::WaitBeforeRefill(Qwen38Plane& plane, void* host_stream) {
+  if (!event_) return;
+  plane.Check(plane.stream_wait_event(host_stream, event_), "wait for the pinned staging upload");
+  plane.Check(plane.stream_sync(host_stream), "synchronize before refilling the pinned staging buffer");
+  event_ = nullptr;
+}
+
+PlaneVmmTensor::PlaneVmmTensor(Qwen38Plane& plane, int device, size_t outer_slices, size_t seq_capacity,
+                               size_t inner_stride_bytes, size_t seq_ratio, size_t initial_token_watermark,
+                               size_t batch_slots)
+    : plane_{&plane},
+      device_{device >= 0 ? device : 0},
+      outer_slices_{std::max<size_t>(outer_slices, 1)},
+      seq_capacity_{std::max<size_t>(seq_capacity, 1)},
+      inner_stride_bytes_{std::max<size_t>(inner_stride_bytes, 1)},
+      seq_ratio_{std::max<size_t>(seq_ratio, 1)},
+      batch_slots_{std::max<size_t>(batch_slots, 1)} {
+  if (!plane.SupportsVmm()) {
+    throw std::runtime_error("qwen38_graph: plane library lacks CUDA VMM exports");
+  }
+  size_t gran = 0;
+  plane.Check(plane.vmm_granularity(device_, &gran), "cuMemGetAllocationGranularity");
+  if (gran == 0) throw std::runtime_error("qwen38_graph: CUDA VMM granularity unavailable for PlaneVmmTensor");
+  // Map in pages of about 2 MiB (a multiple of the minimum granularity): far fewer driver map calls and handles than
+  // the minimum granularity, which may be as small as 64 KiB on some devices.
+  constexpr size_t kTargetPageBytes = size_t{2} << 20;
+  granularity_ = ((kTargetPageBytes + gran - 1) / gran) * gran;
+  const size_t raw_bytes = outer_slices_ * seq_capacity_ * inner_stride_bytes_;
+  const size_t num_pages = (std::max<size_t>(raw_bytes, 16) + granularity_ - 1) / granularity_;
+  va_bytes_ = num_pages * granularity_;
+  page_handles_.assign(num_pages, 0);
+
+  void* va = nullptr;
+  plane.Check(plane.vmm_reserve(&va, va_bytes_, granularity_), "cuMemAddressReserve(KV)");
+  ptr_ = static_cast<uint8_t*>(va);
+  try {
+    EnsureTokenWatermark(initial_token_watermark);
+  } catch (...) {
+    ReleaseAll();
+    throw;
+  }
+}
+
+PlaneVmmTensor::~PlaneVmmTensor() {
+  ReleaseAll();
+}
+
+PlaneVmmTensor::PlaneVmmTensor(PlaneVmmTensor&& other) noexcept
+    : plane_{other.plane_},
+      device_{other.device_},
+      ptr_{other.ptr_},
+      granularity_{other.granularity_},
+      va_bytes_{other.va_bytes_},
+      mapped_bytes_{other.mapped_bytes_},
+      outer_slices_{other.outer_slices_},
+      seq_capacity_{other.seq_capacity_},
+      inner_stride_bytes_{other.inner_stride_bytes_},
+      seq_ratio_{other.seq_ratio_},
+      batch_slots_{other.batch_slots_},
+      page_handles_{std::move(other.page_handles_)} {
+  other.ptr_ = nullptr;
+  other.va_bytes_ = 0;
+  other.mapped_bytes_ = 0;
+}
+
+PlaneVmmTensor& PlaneVmmTensor::operator=(PlaneVmmTensor&& other) noexcept {
+  if (this != &other) {
+    ReleaseAll();
+    plane_ = other.plane_;
+    device_ = other.device_;
+    ptr_ = other.ptr_;
+    granularity_ = other.granularity_;
+    va_bytes_ = other.va_bytes_;
+    mapped_bytes_ = other.mapped_bytes_;
+    outer_slices_ = other.outer_slices_;
+    seq_capacity_ = other.seq_capacity_;
+    inner_stride_bytes_ = other.inner_stride_bytes_;
+    seq_ratio_ = other.seq_ratio_;
+    batch_slots_ = other.batch_slots_;
+    page_handles_ = std::move(other.page_handles_);
+    other.ptr_ = nullptr;
+    other.va_bytes_ = 0;
+    other.mapped_bytes_ = 0;
+  }
+  return *this;
+}
+
+namespace {
+
+#if !defined(QWEN38_GRAPH_NO_POSIX)
+struct Qwen38CuVmmAllocProp {
+  int type;
+  int requestedHandleTypes;
+  struct {
+    int type;
+    int id;
+  } location;
+  void* win32SecurityAttributes;
+  unsigned char allocFlags[64];
+};
+
+struct Qwen38CuVmmAccessDesc {
+  struct {
+    int type;
+    int id;
+  } location;
+  int flags;
+};
+
+struct Qwen38CuVmmApi {
+  using FnGetGranularity = int (*)(size_t*, const Qwen38CuVmmAllocProp*, int);
+  using FnAddressReserve = int (*)(unsigned long long*, size_t, size_t, unsigned long long, unsigned long long);
+  using FnAddressFree = int (*)(unsigned long long, size_t);
+  using FnCreate = int (*)(unsigned long long*, size_t, const Qwen38CuVmmAllocProp*, unsigned long long);
+  using FnRelease = int (*)(unsigned long long);
+  using FnMap = int (*)(unsigned long long, size_t, size_t, unsigned long long, unsigned long long);
+  using FnUnmap = int (*)(unsigned long long, size_t);
+  using FnSetAccess = int (*)(unsigned long long, size_t, const Qwen38CuVmmAccessDesc*, size_t);
+
+  FnGetGranularity get_granularity{nullptr};
+  FnAddressReserve address_reserve{nullptr};
+  FnAddressFree address_free{nullptr};
+  FnCreate create{nullptr};
+  FnRelease release{nullptr};
+  FnMap map{nullptr};
+  FnUnmap unmap{nullptr};
+  FnSetAccess set_access{nullptr};
+  bool ok{false};
+
+  static const Qwen38CuVmmApi& Instance() {
+    static Qwen38CuVmmApi api = []() {
+      Qwen38CuVmmApi a{};
+#if defined(_WIN32)
+      HMODULE mod = GetModuleHandleA("nvcuda.dll");
+      if (!mod) mod = LoadLibraryA("nvcuda.dll");
+      if (!mod) return a;
+      auto sym = [mod](const char* name) -> void* { return reinterpret_cast<void*>(GetProcAddress(mod, name)); };
+#else
+      void* mod = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+      if (!mod) return a;
+      auto sym = [mod](const char* name) -> void* { return dlsym(mod, name); };
+#endif
+      a.get_granularity = reinterpret_cast<FnGetGranularity>(sym("cuMemGetAllocationGranularity"));
+      a.address_reserve = reinterpret_cast<FnAddressReserve>(sym("cuMemAddressReserve"));
+      a.address_free = reinterpret_cast<FnAddressFree>(sym("cuMemAddressFree"));
+      a.create = reinterpret_cast<FnCreate>(sym("cuMemCreate"));
+      a.release = reinterpret_cast<FnRelease>(sym("cuMemRelease"));
+      a.map = reinterpret_cast<FnMap>(sym("cuMemMap"));
+      a.unmap = reinterpret_cast<FnUnmap>(sym("cuMemUnmap"));
+      a.set_access = reinterpret_cast<FnSetAccess>(sym("cuMemSetAccess"));
+      a.ok = a.get_granularity && a.address_reserve && a.address_free &&
+             a.create && a.release && a.map && a.unmap && a.set_access;
+      return a;
+    }();
+    return api;
+  }
+
+  size_t QueryGranularity(int device_id) const {
+    if (!ok) return 0;
+    Qwen38CuVmmAllocProp prop{};
+    prop.type = 1;           // CU_MEM_ALLOCATION_TYPE_PINNED
+    prop.location.type = 1;  // CU_MEM_LOCATION_TYPE_DEVICE
+    prop.location.id = device_id;
+    size_t gran = 0;
+    if (get_granularity(&gran, &prop, 1 /* CU_MEM_ALLOC_GRANULARITY_RECOMMENDED */) != 0 || gran == 0) {
+      return 0;
+    }
+    return gran;
+  }
+};
+#endif
+
+}  // namespace
+
+bool Qwen38SupportsElasticKv(int device_id) {
+#if defined(QWEN38_GRAPH_NO_POSIX)
+  (void)device_id;
+  return false;
+#else
+  bool enabled = true;
+  GetEnv("ORT_QWEN38_ELASTIC_KV", enabled);
+  if (!enabled) return false;
+  const auto& api = Qwen38CuVmmApi::Instance();
+  // Growing the KV cache needs the VRAM that MoEPacked expert slots hold.
+  return api.QueryGranularity(device_id) > 0 && Qwen38FindCudaEpSymbol("OrtCudaMoEPackedEnsureFreeVram") != nullptr;
+#endif
+}
+
+void* Qwen38FindCudaEpSymbol(const char* symbol) {
+#if defined(QWEN38_GRAPH_NO_POSIX)
+  (void)symbol;
+  return nullptr;
+#elif defined(_WIN32)
+  for (const wchar_t* dll : {L"onnxruntime_providers_cuda_plugin.dll", L"onnxruntime_providers_cuda.dll"}) {
+    if (HMODULE mod = GetModuleHandleW(dll)) {
+      if (FARPROC fn = GetProcAddress(mod, symbol)) return reinterpret_cast<void*>(fn);
+    }
+  }
+  return nullptr;
+#elif defined(__linux__)
+  // ORT loads the provider by path with RTLD_LOCAL, so its symbols are not in the global scope, and a module library
+  // has no soname to find it by file name: look it up among the loaded objects by path instead.
+  std::vector<std::string> paths;
+  dl_iterate_phdr(
+      [](dl_phdr_info* info, size_t, void* data) -> int {
+        const char* name = info->dlpi_name;
+        if (name == nullptr || name[0] == '\0') return 0;
+        const char* slash = std::strrchr(name, '/');
+        const std::string_view base = slash != nullptr ? slash + 1 : name;
+        if (base == "libonnxruntime_providers_cuda_plugin.so" || base == "libonnxruntime_providers_cuda.so") {
+          static_cast<std::vector<std::string>*>(data)->emplace_back(name);
+        }
+        return 0;
+      },
+      &paths);
+  // dlopen outside the iteration, which holds the loader lock.
+  for (const std::string& path : paths) {
+    if (void* module = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD)) {
+      void* fn = dlsym(module, symbol);
+      dlclose(module);  // drops the reference RTLD_NOLOAD added; ORT keeps the provider loaded
+      if (fn != nullptr) return fn;
+    }
+  }
+  return nullptr;
+#else
+  (void)symbol;
+  return nullptr;
+#endif
+}
+
+bool Qwen38PleTableIsStaged() {
+#if defined(_WIN32)
+  bool pin_ple = false;
+  GetEnv("ORT_QMOE_WIN_PIN_PLE", pin_ple);
+#else
+  bool pin_ple = true;
+#endif
+  GetEnv("ORT_QWEN38_PIN_PLE", pin_ple);
+  return !pin_ple;
+}
+
+void Qwen38EnsureMoEPackedFreeVram(int device_id, uint64_t required_free_bytes) {
+  using FnEnsureFreeVram = int (*)(int, uint64_t);
+  if (auto fn = reinterpret_cast<FnEnsureFreeVram>(Qwen38FindCudaEpSymbol("OrtCudaMoEPackedEnsureFreeVram"))) {
+    static_cast<void>(fn(device_id, required_free_bytes));
+  }
+}
+
+void Qwen38RestoreMoEPackedVram(int device_id, uint64_t keep_free_bytes) {
+  using FnRestoreVram = int (*)(int, uint64_t);
+  if (auto fn = reinterpret_cast<FnRestoreVram>(Qwen38FindCudaEpSymbol("OrtCudaMoEPackedRestoreVram"))) {
+    static_cast<void>(fn(device_id, keep_free_bytes));
+  }
+}
+
+PlaneElasticKvBuffer::PlaneElasticKvBuffer(Qwen38Plane& plane, int device_id, size_t num_planes,
+                                           size_t capacity_positions, size_t row_bytes,
+                                           size_t initial_positions, void* stream)
+    : plane_{&plane},
+      device_id_{device_id},
+      logical_bytes_{num_planes * capacity_positions * row_bytes},
+      num_planes_{num_planes},
+      capacity_positions_{capacity_positions},
+      row_bytes_{row_bytes},
+      plane_stride_{capacity_positions * row_bytes} {
+#if defined(QWEN38_GRAPH_NO_POSIX)
+  (void)initial_positions;
+  (void)stream;
+  ThrowUnsupportedPlatform();
+#else
+  const auto& api = Qwen38CuVmmApi::Instance();
+  gran_ = api.QueryGranularity(device_id);
+  if (gran_ == 0 || logical_bytes_ == 0) {
+    throw std::runtime_error("qwen38_graph: CUDA VMM granularity unavailable for PlaneElasticKvBuffer");
+  }
+  const size_t num_pages = (logical_bytes_ + gran_ - 1) / gran_;
+  reserved_bytes_ = num_pages * gran_;
+  unsigned long long dptr = 0;
+  if (api.address_reserve(&dptr, reserved_bytes_, gran_, 0ULL, 0ULL) != 0 || dptr == 0) {
+    throw std::runtime_error("qwen38_graph: cuMemAddressReserve failed for PlaneElasticKvBuffer");
+  }
+  ptr_ = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(dptr));
+  page_mapped_.assign(num_pages, 0);
+  try {
+    EnsurePositionsMapped(initial_positions, stream);
+  } catch (...) {
+    Release();
+    throw;
+  }
+#endif
+}
+
+PlaneElasticKvBuffer::~PlaneElasticKvBuffer() { Release(); }
+
+void PlaneElasticKvBuffer::Release() noexcept {
+#if !defined(QWEN38_GRAPH_NO_POSIX)
+  if (ptr_ != nullptr) {
+    const auto& api = Qwen38CuVmmApi::Instance();
+    const unsigned long long base = static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(ptr_));
+    for (const auto& sp : spans_) {
+      static_cast<void>(api.unmap(base + sp.va_offset, sp.length));
+      static_cast<void>(api.release(sp.handle));
+    }
+    static_cast<void>(api.address_free(base, reserved_bytes_));
+  }
+#endif
+  ptr_ = nullptr;
+  spans_.clear();
+  page_mapped_.clear();
+  logical_bytes_ = 0;
+  reserved_bytes_ = 0;
+  mapped_positions_ = 0;
+}
+
+PlaneElasticKvBuffer::PlaneElasticKvBuffer(PlaneElasticKvBuffer&& other) noexcept
+    : plane_{other.plane_},
+      device_id_{other.device_id_},
+      ptr_{other.ptr_},
+      logical_bytes_{other.logical_bytes_},
+      reserved_bytes_{other.reserved_bytes_},
+      gran_{other.gran_},
+      num_planes_{other.num_planes_},
+      capacity_positions_{other.capacity_positions_},
+      row_bytes_{other.row_bytes_},
+      plane_stride_{other.plane_stride_},
+      mapped_positions_{other.mapped_positions_},
+      spans_{std::move(other.spans_)},
+      page_mapped_{std::move(other.page_mapped_)} {
+  other.ptr_ = nullptr;
+  other.logical_bytes_ = 0;
+  other.reserved_bytes_ = 0;
+  other.mapped_positions_ = 0;
+}
+
+PlaneElasticKvBuffer& PlaneElasticKvBuffer::operator=(PlaneElasticKvBuffer&& other) noexcept {
+  if (this != &other) {
+    Release();
+    plane_ = other.plane_;
+    device_id_ = other.device_id_;
+    ptr_ = other.ptr_;
+    logical_bytes_ = other.logical_bytes_;
+    reserved_bytes_ = other.reserved_bytes_;
+    gran_ = other.gran_;
+    num_planes_ = other.num_planes_;
+    capacity_positions_ = other.capacity_positions_;
+    row_bytes_ = other.row_bytes_;
+    plane_stride_ = other.plane_stride_;
+    mapped_positions_ = other.mapped_positions_;
+    spans_ = std::move(other.spans_);
+    page_mapped_ = std::move(other.page_mapped_);
+    other.ptr_ = nullptr;
+    other.logical_bytes_ = 0;
+    other.reserved_bytes_ = 0;
+    other.mapped_positions_ = 0;
+  }
+  return *this;
+}
+
+size_t PlaneElasticKvBuffer::AdditionalBytesForPositions(size_t target_positions) const noexcept {
+  if (!ptr_ || gran_ == 0) return 0;
+  const size_t clamped = std::min(target_positions, capacity_positions_);
+  if (clamped <= mapped_positions_) return 0;
+  size_t newly_needed = 0;
+  std::vector<uint8_t> seen = page_mapped_;
+  for (size_t p = 0; p < num_planes_; ++p) {
+    const size_t start_byte = p * plane_stride_;
+    const size_t end_byte = start_byte + clamped * row_bytes_;
+    if (end_byte <= start_byte) continue;
+    const size_t first_page = start_byte / gran_;
+    const size_t end_page = std::min(seen.size(), (end_byte + gran_ - 1) / gran_);
+    for (size_t pg = first_page; pg < end_page; ++pg) {
+      if (!seen[pg]) {
+        seen[pg] = 1;
+        newly_needed += gran_;
+      }
+    }
+  }
+  return newly_needed;
+}
+
+void PlaneElasticKvBuffer::EnsurePositionsMapped(size_t target_positions, void* stream) {
+#if !defined(QWEN38_GRAPH_NO_POSIX)
+  if (!ptr_ || gran_ == 0) return;
+  const size_t clamped = std::min(target_positions, capacity_positions_);
+  if (clamped <= mapped_positions_) return;
+  const auto& api = Qwen38CuVmmApi::Instance();
+  Qwen38CuVmmAllocProp prop{};
+  prop.type = 1;
+  prop.location.type = 1;
+  prop.location.id = device_id_;
+  Qwen38CuVmmAccessDesc acc{};
+  acc.location.type = 1;
+  acc.location.id = device_id_;
+  acc.flags = 3;  // CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+
+  std::vector<uint8_t> want = page_mapped_;
+  for (size_t p = 0; p < num_planes_; ++p) {
+    const size_t start_byte = p * plane_stride_;
+    const size_t end_byte = start_byte + clamped * row_bytes_;
+    if (end_byte <= start_byte) continue;
+    const size_t first_page = start_byte / gran_;
+    const size_t end_page = std::min(want.size(), (end_byte + gran_ - 1) / gran_);
+    for (size_t pg = first_page; pg < end_page; ++pg) {
+      want[pg] = 1;
+    }
+  }
+
+  // Allocate each contiguous unmapped page run as a single VMM handle to minimize WDDM residency handles.
+  const unsigned long long base = static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(ptr_));
+  size_t pg = 0;
+  while (pg < want.size()) {
+    if (!want[pg] || page_mapped_[pg]) {
+      ++pg;
+      continue;
+    }
+    size_t run_end = pg + 1;
+    while (run_end < want.size() && want[run_end] && !page_mapped_[run_end]) {
+      ++run_end;
+    }
+    const size_t va_off = pg * gran_;
+    const size_t span_bytes = (run_end - pg) * gran_;
+    unsigned long long h = 0;
+    if (api.create(&h, span_bytes, &prop, 0ULL) != 0) {
+      throw std::runtime_error("qwen38_graph: cuMemCreate failed expanding PlaneElasticKvBuffer");
+    }
+    const unsigned long long va = base + va_off;
+    if (api.map(va, span_bytes, 0, h, 0ULL) != 0) {
+      static_cast<void>(api.release(h));
+      throw std::runtime_error("qwen38_graph: cuMemMap failed expanding PlaneElasticKvBuffer");
+    }
+    if (api.set_access(va, span_bytes, &acc, 1) != 0) {
+      static_cast<void>(api.unmap(va, span_bytes));
+      static_cast<void>(api.release(h));
+      throw std::runtime_error("qwen38_graph: cuMemSetAccess failed expanding PlaneElasticKvBuffer");
+    }
+    spans_.push_back({va_off, span_bytes, h});
+    for (size_t k = pg; k < run_end; ++k) {
+      page_mapped_[k] = 1;
+    }
+    plane_->Check(plane_->device_memset(ptr_ + va_off, 0, span_bytes, stream), "zero elastic kv span");
+    pg = run_end;
+  }
+  mapped_positions_ = clamped;
+#else
+  (void)target_positions;
+  (void)stream;
+#endif
+}
+
+void PlaneElasticKvBuffer::ShrinkToPositions(size_t target_positions) noexcept {
+#if !defined(QWEN38_GRAPH_NO_POSIX)
+  if (!ptr_ || gran_ == 0 || target_positions >= mapped_positions_) return;
+  std::vector<uint8_t> keep(page_mapped_.size(), 0);
+  for (size_t p = 0; p < num_planes_; ++p) {
+    const size_t start_byte = p * plane_stride_;
+    const size_t end_byte = start_byte + target_positions * row_bytes_;
+    if (end_byte <= start_byte) continue;
+    const size_t first_page = start_byte / gran_;
+    const size_t end_page = std::min(keep.size(), (end_byte + gran_ - 1) / gran_);
+    for (size_t pg = first_page; pg < end_page; ++pg) {
+      keep[pg] = 1;
+    }
+  }
+  const auto& api = Qwen38CuVmmApi::Instance();
+  const unsigned long long base = static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(ptr_));
+  std::vector<MappedSpan> remaining;
+  remaining.reserve(spans_.size());
+  for (const auto& sp : spans_) {
+    const size_t pg0 = sp.va_offset / gran_;
+    const size_t pg1 = std::min(keep.size(), (sp.va_offset + sp.length) / gran_);
+    bool needed = false;
+    for (size_t pg = pg0; pg < pg1; ++pg) {
+      if (keep[pg]) {
+        needed = true;
+        break;
+      }
+    }
+    if (needed) {
+      remaining.push_back(sp);
+    } else {
+      static_cast<void>(api.unmap(base + sp.va_offset, sp.length));
+      static_cast<void>(api.release(sp.handle));
+      for (size_t pg = pg0; pg < pg1; ++pg) {
+        page_mapped_[pg] = 0;
+      }
+    }
+  }
+  spans_ = std::move(remaining);
+  mapped_positions_ = target_positions;
+#else
+  (void)target_positions;
+#endif
+}
+
+void PlaneElasticKvBuffer::ClearPositions(size_t positions, void* stream) {
+  ClearPlanePositions(0, num_planes_, positions, stream);
+}
+
+void PlaneElasticKvBuffer::ClearPlanePositions(size_t first_plane, size_t plane_count, size_t positions, void* stream) {
+  if (!ptr_ || !plane_) return;
+  const size_t clear_pos = std::min(positions, mapped_positions_);
+  if (clear_pos == 0) return;
+  const size_t bytes_per_plane = clear_pos * row_bytes_;
+  const size_t end_plane = std::min(num_planes_, first_plane + plane_count);
+  for (size_t p = first_plane; p < end_plane; ++p) {
+    plane_->Check(plane_->device_memset(ptr_ + p * plane_stride_, 0, bytes_per_plane, stream), "clear elastic kv plane");
+  }
+}
+
+bool PlaneVmmTensor::PageNeededForSlots(size_t page_idx, std::span<const size_t> slot_watermarks) const noexcept {
+  if (!ptr_ || granularity_ == 0 || page_idx >= page_handles_.size() || slot_watermarks.empty()) return false;
+  if (batch_slots_ == 0 || (outer_slices_ % batch_slots_) != 0 || slot_watermarks.size() < batch_slots_) {
+    const size_t max_wm = *std::max_element(slot_watermarks.begin(), slot_watermarks.end());
+    return PageNeededAtWatermark(page_idx, max_wm);
+  }
+  const size_t full_slice_bytes = seq_capacity_ * inner_stride_bytes_;
+  if (full_slice_bytes == 0) return false;
+  const size_t slots = batch_slots_;
+  const size_t slices_per_slot = outer_slices_ / slots;
+
+  const size_t p_lo = page_idx * granularity_;
+  const size_t p_hi = p_lo + granularity_;
+  const size_t s_first = p_lo / full_slice_bytes;
+  if (s_first >= outer_slices_) return false;
+  const size_t s_last = std::min<size_t>(outer_slices_ - 1, (p_hi - 1) / full_slice_bytes);
+  for (size_t s = s_first; s <= s_last; ++s) {
+    const size_t slot = std::min<size_t>(slots - 1, s / slices_per_slot);
+    const size_t wm = slot_watermarks[slot];
+    if (wm == 0) continue;
+    const size_t active_positions = std::min<size_t>(seq_capacity_, (wm / seq_ratio_) + 2);
+    const size_t active_slice_bytes = active_positions * inner_stride_bytes_;
+    if (active_slice_bytes == 0) continue;
+    const size_t s_lo = s * full_slice_bytes;
+    const size_t s_active_hi = s_lo + active_slice_bytes;
+    if (std::max(p_lo, s_lo) < std::min(p_hi, s_active_hi)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool PlaneVmmTensor::PageNeededAtWatermark(size_t page_idx, size_t token_watermark) const noexcept {
+  if (!ptr_ || granularity_ == 0 || page_idx >= page_handles_.size()) return false;
+  const size_t full_slice_bytes = seq_capacity_ * inner_stride_bytes_;
+  if (full_slice_bytes == 0) return false;
+  const size_t active_positions = std::min<size_t>(seq_capacity_, (token_watermark / seq_ratio_) + 2);
+  const size_t active_slice_bytes = active_positions * inner_stride_bytes_;
+  if (active_slice_bytes == 0) return false;
+
+  const size_t p_lo = page_idx * granularity_;
+  const size_t p_hi = p_lo + granularity_;
+  const size_t s_first = p_lo / full_slice_bytes;
+  if (s_first >= outer_slices_) return false;
+  const size_t s_last = std::min<size_t>(outer_slices_ - 1, (p_hi - 1) / full_slice_bytes);
+  for (size_t s = s_first; s <= s_last; ++s) {
+    const size_t s_lo = s * full_slice_bytes;
+    const size_t s_active_hi = s_lo + active_slice_bytes;
+    if (std::max(p_lo, s_lo) < std::min(p_hi, s_active_hi)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+size_t PlaneVmmTensor::BytesForSlotTokenWatermarks(std::span<const size_t> slot_watermarks) const noexcept {
+  size_t needed_pages = 0;
+  for (size_t p = 0; p < page_handles_.size(); ++p) {
+    if (PageNeededForSlots(p, slot_watermarks)) ++needed_pages;
+  }
+  return needed_pages * granularity_;
+}
+
+size_t PlaneVmmTensor::BytesForTokenWatermark(size_t token_watermark) const noexcept {
+  size_t needed_pages = 0;
+  for (size_t p = 0; p < page_handles_.size(); ++p) {
+    if (PageNeededAtWatermark(p, token_watermark)) ++needed_pages;
+  }
+  return needed_pages * granularity_;
+}
+
+void PlaneVmmTensor::EnsureSlotTokenWatermarks(std::span<const size_t> slot_watermarks) {
+  if (!ptr_ || !plane_) return;
+  for (size_t p = 0; p < page_handles_.size(); ++p) {
+    if (page_handles_[p] != 0 || !PageNeededForSlots(p, slot_watermarks)) continue;
+    uint64_t h = 0;
+    plane_->Check(plane_->vmm_map_page(ptr_ + p * granularity_, granularity_, device_, &h),
+                  "cuMemCreate+cuMemMap(KV page)");
+    page_handles_[p] = h;
+    mapped_bytes_ += granularity_;
+  }
+}
+
+void PlaneVmmTensor::EnsureTokenWatermark(size_t token_watermark) {
+  if (!ptr_ || !plane_) return;
+  for (size_t p = 0; p < page_handles_.size(); ++p) {
+    if (page_handles_[p] != 0 || !PageNeededAtWatermark(p, token_watermark)) continue;
+    uint64_t h = 0;
+    plane_->Check(plane_->vmm_map_page(ptr_ + p * granularity_, granularity_, device_, &h),
+                  "cuMemCreate+cuMemMap(KV page)");
+    page_handles_[p] = h;
+    mapped_bytes_ += granularity_;
+  }
+}
+
+void PlaneVmmTensor::ShrinkToSlotTokenWatermarks(std::span<const size_t> slot_watermarks) noexcept {
+  if (!ptr_ || !plane_) return;
+  for (size_t p = 0; p < page_handles_.size(); ++p) {
+    if (page_handles_[p] != 0 && !PageNeededForSlots(p, slot_watermarks)) {
+      (void)plane_->vmm_unmap_page(ptr_ + p * granularity_, granularity_, page_handles_[p]);
+      page_handles_[p] = 0;
+      if (mapped_bytes_ >= granularity_) mapped_bytes_ -= granularity_;
+    }
+  }
+}
+
+void PlaneVmmTensor::ShrinkToTokenWatermark(size_t floor_watermark) noexcept {
+  if (!ptr_ || !plane_) return;
+  for (size_t p = 0; p < page_handles_.size(); ++p) {
+    if (page_handles_[p] != 0 && !PageNeededAtWatermark(p, floor_watermark)) {
+      (void)plane_->vmm_unmap_page(ptr_ + p * granularity_, granularity_, page_handles_[p]);
+      page_handles_[p] = 0;
+      if (mapped_bytes_ >= granularity_) mapped_bytes_ -= granularity_;
+    }
+  }
+}
+
+void PlaneVmmTensor::ClearMappedPages(void* stream) {
+  if (!ptr_ || !plane_) return;
+  ScopedPlaneDevice dev_guard{*plane_, device_, "cudaSetDevice(ClearMappedPages)"};
+  for (size_t p = 0; p < page_handles_.size(); ++p) {
+    if (page_handles_[p] != 0) {
+      plane_->Check(plane_->device_memset(ptr_ + p * granularity_, 0, granularity_, stream),
+                    "cudaMemsetAsync(VMM KV page)");
+    }
+  }
+}
+
+void PlaneVmmTensor::ClearMappedPagesRange(size_t byte_offset, size_t byte_len, void* stream) {
+  if (!ptr_ || !plane_ || byte_len == 0 || granularity_ == 0 || page_handles_.empty()) return;
+  const size_t range_end = std::min(va_bytes_, byte_offset + byte_len);
+  if (byte_offset >= range_end) return;
+  ScopedPlaneDevice dev_guard{*plane_, device_, "cudaSetDevice(ClearMappedPagesRange)"};
+  const size_t first_page = byte_offset / granularity_;
+  const size_t last_page = std::min(page_handles_.size() - 1, (range_end - 1) / granularity_);
+  for (size_t p = first_page; p <= last_page; ++p) {
+    if (page_handles_[p] == 0) continue;
+    const size_t p_lo = p * granularity_;
+    const size_t p_hi = p_lo + granularity_;
+    const size_t lo = std::max(p_lo, byte_offset);
+    const size_t hi = std::min(p_hi, range_end);
+    if (lo < hi) {
+      plane_->Check(plane_->device_memset(ptr_ + lo, 0, hi - lo, stream),
+                    "cudaMemsetAsync(VMM KV slot range)");
+    }
+  }
+}
+
+void PlaneVmmTensor::ReleaseAll() noexcept {
+  if (!ptr_ || !plane_) return;
+  for (size_t p = 0; p < page_handles_.size(); ++p) {
+    if (page_handles_[p] != 0) {
+      (void)plane_->vmm_unmap_page(ptr_ + p * granularity_, granularity_, page_handles_[p]);
+      page_handles_[p] = 0;
+    }
+  }
+  page_handles_.clear();
+  (void)plane_->vmm_free(ptr_, va_bytes_);
+  ptr_ = nullptr;
+  va_bytes_ = 0;
+  mapped_bytes_ = 0;
 }
 
 PlaneHostBuffer::PlaneHostBuffer(Qwen38Plane& plane, size_t bytes) : plane_{&plane} {
@@ -1003,25 +1781,45 @@ Qwen38PleTable::Qwen38PleTable(Qwen38Plane& plane, const std::filesystem::path& 
   SYSTEM_INFO si{};
   GetSystemInfo(&si);
   const size_t page = si.dwAllocationGranularity ? static_cast<size_t>(si.dwAllocationGranularity) : 65536u;
-  bool pin_ple = false;
-  GetEnv("ORT_QMOE_WIN_PIN_PLE", pin_ple);
-  GetEnv("ORT_QWEN38_PIN_PLE", pin_ple);
+  const bool pin_ple = !Qwen38PleTableIsStaged();
   // The description's pad_ holds the format of the shards; a table that is not pinned is staged as well.
   if (!pin_ple) params.pad_ |= QWEN38_PLANE_PLE_STAGED;
   const uint64_t row_bytes = Qwen38PleShardRowBytes(description);
   long long first_row = 0;
-#if defined(_M_ARM64)
   bool ple_random_access = false;
-#else
-  bool ple_random_access = true;
-#endif
   GetEnv("ORT_QWEN38_PLE_RANDOM_ACCESS", ple_random_access);
   const DWORD file_flags =
       FILE_ATTRIBUTE_NORMAL | (ple_random_access ? FILE_FLAG_RANDOM_ACCESS : 0);
+  // Coalesce multiple staged shards referencing the same file into a single whole-file MapViewOfFile VAD so Windows
+  // PrefetchVirtualMemory batches across heads do not stall across 128 separate VADs.
+  struct SharedFileView {
+    void* base{nullptr};
+    uint64_t file_size{0};
+  };
+  std::unordered_map<std::wstring, SharedFileView> shared_views;
+  mappings_.reserve(description.shards.size());
   try {
     for (size_t i = 0; i < description.shards.size(); ++i) {
       const auto& shard = description.shards[i];
       const std::filesystem::path full = ResolvePleShardPathWithinRoot(root, shard.path);
+      const uint64_t rows_u64 = static_cast<uint64_t>(shard.rows);
+      if (row_bytes == 0 || rows_u64 > std::numeric_limits<size_t>::max() / row_bytes) {
+        throw std::runtime_error("qwen38_graph: PLE shard byte size overflows for " + full.string());
+      }
+      const size_t bytes = static_cast<size_t>(rows_u64 * row_bytes);
+      if (!pin_ple) {
+        const std::wstring key = full.wstring();
+        auto it = shared_views.find(key);
+        if (it != shared_views.end()) {
+          if (shard.offset > it->second.file_size || static_cast<uint64_t>(bytes) > it->second.file_size - shard.offset) {
+            throw std::runtime_error("qwen38_graph: PLE shard range exceeds file size for " + full.string());
+          }
+          params.shard_ptr[i] = static_cast<const unsigned char*>(it->second.base) + shard.offset;
+          first_row += shard.rows;
+          params.shard_end[i] = first_row;
+          continue;
+        }
+      }
       HANDLE hFile = CreateFileW(full.wstring().c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                                  OPEN_EXISTING, file_flags, nullptr);
       if (hFile == INVALID_HANDLE_VALUE) {
@@ -1033,24 +1831,30 @@ Qwen38PleTable::Qwen38PleTable(Qwen38Plane& plane, const std::filesystem::path& 
         throw std::runtime_error("qwen38_graph: cannot stat the PLE shard file " + full.string());
       }
       const uint64_t file_size = static_cast<uint64_t>(st_size.QuadPart);
-      const uint64_t rows_u64 = static_cast<uint64_t>(shard.rows);
-      if (row_bytes == 0 || rows_u64 > std::numeric_limits<size_t>::max() / row_bytes) {
-        CloseHandle(hFile);
-        throw std::runtime_error("qwen38_graph: PLE shard byte size overflows for " + full.string());
-      }
-      const size_t bytes = static_cast<size_t>(rows_u64 * row_bytes);
       if (shard.offset > file_size || static_cast<uint64_t>(bytes) > file_size - shard.offset) {
         CloseHandle(hFile);
         throw std::runtime_error("qwen38_graph: PLE shard range exceeds file size for " + full.string());
       }
+      HANDLE hMap = CreateFileMappingW(hFile, nullptr, PAGE_READONLY, 0, 0, nullptr);
+      if (!pin_ple && hMap && file_size <= static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        void* whole_base = MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, 0);
+        if (whole_base) {
+          mappings_.push_back(Mapping{whole_base, static_cast<size_t>(file_size), nullptr, hFile, hMap, false});
+          shared_views.emplace(full.wstring(), SharedFileView{whole_base, file_size});
+          params.shard_ptr[i] = static_cast<const unsigned char*>(whole_base) + shard.offset;
+          first_row += shard.rows;
+          params.shard_end[i] = first_row;
+          continue;
+        }
+      }
       const uint64_t aligned = (shard.offset / page) * page;
       const size_t delta = static_cast<size_t>(shard.offset - aligned);
       if (bytes > std::numeric_limits<size_t>::max() - delta) {
+        if (hMap) CloseHandle(hMap);
         CloseHandle(hFile);
         throw std::runtime_error("qwen38_graph: PLE shard mapped length overflows for " + full.string());
       }
       const size_t map_len = bytes + delta;
-      HANDLE hMap = CreateFileMappingW(hFile, nullptr, PAGE_READONLY, 0, 0, nullptr);
       void* base = nullptr;
       if (hMap) {
         base = MapViewOfFile(hMap, FILE_MAP_READ, static_cast<DWORD>(aligned >> 32),
@@ -1215,8 +2019,7 @@ Qwen38PleTable::Qwen38PleTable(Qwen38Plane& plane, const std::filesystem::path& 
   const long page = sysconf(_SC_PAGESIZE);
   const size_t page_sz = page > 0 ? static_cast<size_t>(page) : size_t{4096};
   const uint64_t row_bytes = Qwen38PleShardRowBytes(description);
-  bool pin_ple = true;
-  GetEnv("ORT_QWEN38_PIN_PLE", pin_ple);
+  const bool pin_ple = !Qwen38PleTableIsStaged();
   if (!pin_ple) params.pad_ |= QWEN38_PLANE_PLE_STAGED;
   long long first_row = 0;
   try {

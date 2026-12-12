@@ -10,15 +10,19 @@
 #pragma once
 #include "engine/native-device-memory-budget.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <exception>
 #include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -33,6 +37,7 @@
 #include "qwen38_decode_device.h"
 #include "qwen38_dflash_prompt.h"
 #include "qwen38_graph_plane.h"
+#include "qwen38_graph_split.h"
 #include "qwen38_ort_env.h"
 #include "span.h"
 
@@ -53,9 +58,12 @@ struct DevTensor {
   std::vector<int64_t> shape;
   ONNXTensorElementDataType type{ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED};
   StateCheckpointLayout checkpoint_layout;
+  PlaneVmmTensor vmm;
   std::unique_ptr<OrtValue> value;
   size_t Bytes() const;
 };
+
+using Qwen38OrtSetElasticReclaimFn = uint64_t (*)(int device_id, uint64_t reclaim_bytes);
 
 // Device copy of every initializer that several sessions of the stack have in common (decode/fold, head, dense prefill,
 // head KV prefill): loaded once from the files of a text manifest (weights_pool.txt, written by the package builders in
@@ -63,7 +71,7 @@ struct DevTensor {
 // user supplied initializer in place when it is on the session's device).
 struct Qwen38WeightPool {
   Qwen38WeightPool(Qwen38Plane& plane, const std::filesystem::path& manifest_path, const std::filesystem::path& root,
-                   const OrtMemoryInfo& memory_info, int threads = 8);
+                   const OrtMemoryInfo& memory_info, int threads = 8, bool host_map_embed = false);
   ~Qwen38WeightPool();
   Qwen38WeightPool(const Qwen38WeightPool&) = delete;
   Qwen38WeightPool& operator=(const Qwen38WeightPool&) = delete;
@@ -85,6 +93,7 @@ struct Qwen38WeightPool {
     std::filesystem::path file;
     std::string placement{"device"};
     bool host_mapped{false};
+    bool auto_host_mapped{false};
     // The entry's whole page-aligned range was added to the ranges to register with CUDA. A CPU entry left out of them (a
     // large one under the bounded host cache) is not pinned even when the page it starts on belongs to the range of a
     // neighbour in the same file, so it must not get a device alias: the alias would reach past that range.
@@ -352,10 +361,41 @@ void CheckQwen38DecodeStatus(std::span<const bool> started, const std::function<
 // The packed QSA indexer pools kQwen38IndexKeyRatio tokens into one compressed index key.
 inline constexpr int kQwen38IndexKeyRatio = 4;
 
+// Whether elastic CUDA VMM KV allocation should be used. Elastic KV trades unmapped KV pages with MoEPacked expert VRAM, so
+// non-offloaded sessions keep full upfront KV allocation (preventing VRAM prefix snapshots from consuming space needed by
+// later KV growth).
+bool ShouldUseQwen38ElasticKv(bool moe_offload_enabled, bool separate_prefill_sessions, int kv_capacity,
+                              bool supports_elastic_kv) noexcept;
+
+// Turns the sampled DFlash2 proposal of one slot (the drafter output that `proposal` selects: `drafts` for the greedy path,
+// `distributions` for independent sampling, `lattices` for the lattice walk) into `num_spec` drafts through the slot's
+// Request `callbacks`, writing the draft tokens and, for the lattice and independent proposals, their draft distributions.
+// Returns false, with every output cleared and the reason in `failure`, for a recoverable proposal failure: an incomplete or
+// malformed proposal, or a Qwen38DraftProposalError of a callback. The caller then runs the slot's next step target-only.
+// Draws a failed proposal took from the Request's draft random stream stay consumed (they are never replayed) and its
+// target random stream is untouched, so the target-only step samples exactly as a step without drafts. Any other exception
+// (a Request that no longer runs a sampled turn) propagates.
+bool SampleQwen38DraftProposal(Config::Model::Dflash2::SampledProposal proposal, size_t num_spec,
+                               std::span<const std::vector<int32_t>> drafts,
+                               std::span<const std::vector<TargetTokenSelection>> distributions,
+                               std::span<const Dflash2Lattice> lattices,
+                               const Qwen38DecodeDevice::SampledDraftCallbacks& callbacks,
+                               std::vector<int32_t>& out_tokens, std::vector<std::vector<int32_t>>& out_indices,
+                               std::vector<std::vector<float>>& out_probs, std::string& failure);
+
+// Whether the loaded plane library implements the word-14 active verify row protocol (dflash_select + capability bit).
+bool Qwen38PlaneSupportsActiveVerifyRows(const Qwen38Plane& plane) noexcept;
+
+// Computes the next cycle's active verify row cap from the number of committed tokens (1 + accepted drafts) and the actual
+// row count selected for the cycle that just completed.
+int NextQwen38ActiveVerifyRows(int committed_tokens, int selected_rows, int margin, int floor_rows,
+                               int verify_rows) noexcept;
+
 // A cache input of an exported graph as the graph declares it (dimensions <= 0 are symbolic).
 struct Qwen38CacheInput {
   std::string name;
   std::vector<int64_t> shape;
+  int elem_type{0};
 };
 
 // The engine allocates every KV / position / index-key buffer from the shapes the graphs declare (materializing symbolic
@@ -493,7 +533,8 @@ struct Qwen38TargetBudget {
 };
 Qwen38TargetBudget ResolveQwen38TargetBudget(
     const std::string& target_filename, bool explicit_context_env, const std::string& context_request,
-    int configured_kv_capacity, const std::optional<std::vector<Qwen38CacheInput>>& target_cache_inputs);
+    int configured_kv_capacity, const std::optional<std::vector<Qwen38CacheInput>>& target_cache_inputs,
+    bool has_dynamic_batching_kv = false);
 
 // The fold head graph that matches a 64k target: a head still named mtp.onnx becomes mtp_64k.onnx when the package has it,
 // because the head's cache capacity must equal the target's. Any other head, or another tier, is returned unchanged. The
@@ -516,7 +557,33 @@ std::string SelectQwen38TierHeadR2Filename(const std::string& head_r2_filename,
 // into a valid default or adapted value. The same goes for an expert budget of 0, see Qwen38MoeOffloadSettings.
 std::vector<Config::NamedString> Qwen38MoeOffloadSessionEntries(const Qwen38MoeOffloadSettings& settings,
                                                                 const std::filesystem::path& model_root, int kv_capacity,
-                                                                bool adaptive_context_budget, size_t request_slots = 1);
+                                                                bool adaptive_context_budget, size_t request_slots = 1,
+                                                                bool elastic_kv = false, int kv_hot_cache_tokens = 0,
+                                                                int streamed_qsa_layers = 12, int kv_elem_bytes = 1);
+
+// Computes the effective MoE offload admission KV capacity and adjusts `settings` for 2 MiB VMM physical page alignment
+// when VMM demand-paged KV coordination (`elastic_offload_coord`) is active. Even when `budget_kv_capacity` is at or
+// below `vmm_initial_kv_tokens` (e.g. `ORT_QWEN38_CONTEXT_LENGTH=8k`), `vmm_kv_enabled_` still allocates 2 MiB-aligned
+// `VmmPagedTensor` KV and sparse-indexer slices while `Qwen38MoeOffloadSessionEntries` credits the reduced KV footprint
+// into `device_expert_bytes`, so the 256 MiB VMM page-alignment reserve must still be held back to avoid OOM.
+Qwen38MoeOffloadSettings AdjustQwen38MoeOffloadForVmmKv(Qwen38MoeOffloadSettings settings, int budget_kv_capacity,
+                                                        size_t vmm_initial_kv_tokens, bool elastic_offload_coord,
+                                                        int* out_admission_kv_capacity);
+
+// Resolves the per-layer VRAM hot-cache window (in tokens) for streamed QSA K/V caches; returns 0 when full K/V stays
+// in VRAM. Precedence: explicit `ep.cuda.dsa_kv_hot_cache_tokens` session option > `ORT_QWEN38_KV_STREAMING` /
+// `ORT_DSA_KV_HOT_CACHE_TOKENS` / `ORT_QWEN38_KV_RESIDENT` environment overrides > automatic activation from 64K
+// context (`kv_capacity >= 65536`) when MoE offload is enabled on single-slot unified targets without elastic VMM KV
+// or active prefix caching. Uses cgroup-aware effective host memory when `effective_host_bytes` is unset.
+int ResolveQwen38KvHotCacheTokens(const Config& config, const Qwen38MoeOffloadSettings& offload, int kv_capacity,
+                                  size_t request_slots, bool elastic_kv = false, bool prefix_cache_enabled = false,
+                                  std::optional<uint64_t> effective_host_bytes = std::nullopt);
+
+// Resolves how many of the 12 QSA layers place their authoritative K/V in pinned host RAM (0..12) when KV streaming is
+// active; bounds pinned host KV to ~1/18 of cgroup-aware effective host memory by default on <48 GiB hosts so cold MoE
+// experts retain OS standby cache headroom while >=48 GiB RAM hosts stream all 12 layers.
+int ResolveQwen38StreamedQsaLayers(int kv_capacity, int kv_hot_cache_tokens, int kv_elem_bytes = 1,
+                                   std::optional<uint64_t> effective_host_bytes = std::nullopt);
 
 // The target graph of a package whose decoder offloads experts under a budget (`offload.constrained`), given the graph
 // `target_filename` that ResolveQwen38TargetGraphFilename chose. Every step of such a session reads experts from the host,
@@ -562,34 +629,51 @@ struct Qwen38QsaConstants {
   PlaneBuffer buffer_;
 };
 
-// Prompt & output n-gram suffix lookup drafter for multi-draft / hybrid MTP+lookup speculation.
+// Prompt & output n-gram suffix lookup drafter for multi-draft / hybrid DFlash2+lookup & MTP+lookup speculation.
 struct Qwen38SuffixDrafter {
-  static constexpr size_t kTableSize = 8192;
+  static constexpr size_t kTableSize = 32768;
   static constexpr size_t kTableMask = kTableSize - 1;
 
   Qwen38SuffixDrafter() { Reset(); }
 
   void Reset() noexcept {
     tokens_.clear();
-    ngram3_pos_.fill(-1);
-    ngram3_key_.fill(0);
-    ngram2_pos_.fill(-1);
-    ngram2_key_.fill(0);
+    std::fill(ngram5_pos_.begin(), ngram5_pos_.end(), -1);
+    std::fill(ngram5_key_.begin(), ngram5_key_.end(), uint64_t{0});
+    std::fill(ngram4_pos_.begin(), ngram4_pos_.end(), -1);
+    std::fill(ngram4_key_.begin(), ngram4_key_.end(), uint64_t{0});
+    std::fill(ngram3_pos_.begin(), ngram3_pos_.end(), -1);
+    std::fill(ngram3_key_.begin(), ngram3_key_.end(), uint64_t{0});
+    std::fill(ngram2_pos_.begin(), ngram2_pos_.end(), -1);
+    std::fill(ngram2_key_.begin(), ngram2_key_.end(), uint64_t{0});
   }
 
   void AppendToken(int32_t tok) {
     const int32_t next_pos = static_cast<int32_t>(tokens_.size());
-    if (tokens_.size() >= 2) {
-      const uint64_t k2 = Pack2(tokens_[tokens_.size() - 2], tokens_[tokens_.size() - 1]);
+    const size_t n = tokens_.size();
+    if (n >= 2) {
+      const uint64_t k2 = Pack2(tokens_[n - 2], tokens_[n - 1]);
       const size_t slot2 = Hash64(k2) & kTableMask;
       ngram2_key_[slot2] = k2;
       ngram2_pos_[slot2] = next_pos;
     }
-    if (tokens_.size() >= 3) {
-      const uint64_t k3 = Pack3(tokens_[tokens_.size() - 3], tokens_[tokens_.size() - 2], tokens_[tokens_.size() - 1]);
+    if (n >= 3) {
+      const uint64_t k3 = Pack3(tokens_[n - 3], tokens_[n - 2], tokens_[n - 1]);
       const size_t slot3 = Hash64(k3) & kTableMask;
       ngram3_key_[slot3] = k3;
       ngram3_pos_[slot3] = next_pos;
+    }
+    if (n >= 4) {
+      const uint64_t k4 = Pack4(tokens_[n - 4], tokens_[n - 3], tokens_[n - 2], tokens_[n - 1]);
+      const size_t slot4 = Hash64(k4) & kTableMask;
+      ngram4_key_[slot4] = k4;
+      ngram4_pos_[slot4] = next_pos;
+    }
+    if (n >= 5) {
+      const uint64_t k5 = Pack5(tokens_[n - 5], tokens_[n - 4], tokens_[n - 3], tokens_[n - 2], tokens_[n - 1]);
+      const size_t slot5 = Hash64(k5) & kTableMask;
+      ngram5_key_[slot5] = k5;
+      ngram5_pos_[slot5] = next_pos;
     }
     tokens_.push_back(tok);
   }
@@ -601,24 +685,39 @@ struct Qwen38SuffixDrafter {
 
   int ProposeDrafts(int32_t pending_token, int max_drafts, int32_t* out_drafts, int min_ngram = 3) const noexcept {
     if (max_drafts <= 0 || out_drafts == nullptr || tokens_.empty()) return 0;
+    const size_t n = tokens_.size();
     int32_t match_pos = -1;
-    if (tokens_.size() >= 2) {
-      const uint64_t k3 = Pack3(tokens_[tokens_.size() - 2], tokens_[tokens_.size() - 1], pending_token);
+    if (n >= 4) {
+      const uint64_t k5 = Pack5(tokens_[n - 4], tokens_[n - 3], tokens_[n - 2], tokens_[n - 1], pending_token);
+      const size_t slot5 = Hash64(k5) & kTableMask;
+      if (ngram5_pos_[slot5] >= 0 && ngram5_key_[slot5] == k5) {
+        match_pos = ngram5_pos_[slot5];
+      }
+    }
+    if (match_pos < 0 && min_ngram <= 4 && n >= 3) {
+      const uint64_t k4 = Pack4(tokens_[n - 3], tokens_[n - 2], tokens_[n - 1], pending_token);
+      const size_t slot4 = Hash64(k4) & kTableMask;
+      if (ngram4_pos_[slot4] >= 0 && ngram4_key_[slot4] == k4) {
+        match_pos = ngram4_pos_[slot4];
+      }
+    }
+    if (match_pos < 0 && min_ngram <= 3 && n >= 2) {
+      const uint64_t k3 = Pack3(tokens_[n - 2], tokens_[n - 1], pending_token);
       const size_t slot3 = Hash64(k3) & kTableMask;
       if (ngram3_pos_[slot3] >= 0 && ngram3_key_[slot3] == k3) {
         match_pos = ngram3_pos_[slot3];
       }
     }
     if (match_pos < 0 && min_ngram <= 2 && !tokens_.empty()) {
-      const uint64_t k2 = Pack2(tokens_[tokens_.size() - 1], pending_token);
+      const uint64_t k2 = Pack2(tokens_[n - 1], pending_token);
       const size_t slot2 = Hash64(k2) & kTableMask;
       if (ngram2_pos_[slot2] >= 0 && ngram2_key_[slot2] == k2) {
         match_pos = ngram2_pos_[slot2];
       }
     }
-    if (match_pos < 0 || static_cast<size_t>(match_pos) >= tokens_.size()) return 0;
+    if (match_pos < 0 || static_cast<size_t>(match_pos) >= n) return 0;
     int count = 0;
-    while (count < max_drafts && static_cast<size_t>(match_pos + count) < tokens_.size()) {
+    while (count < max_drafts && static_cast<size_t>(match_pos + count) < n) {
       out_drafts[count] = tokens_[match_pos + count];
       ++count;
     }
@@ -626,6 +725,10 @@ struct Qwen38SuffixDrafter {
   }
 
  private:
+  static uint64_t Mix64(uint64_t h, int32_t v) noexcept {
+    h ^= static_cast<uint64_t>(static_cast<uint32_t>(v)) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    return h;
+  }
   static uint64_t Pack2(int32_t a, int32_t b) noexcept {
     return (static_cast<uint64_t>(static_cast<uint32_t>(a)) << 32) | static_cast<uint32_t>(b);
   }
@@ -633,6 +736,12 @@ struct Qwen38SuffixDrafter {
     return (static_cast<uint64_t>(static_cast<uint32_t>(a) & 0x1FFFFFu) << 42) |
            (static_cast<uint64_t>(static_cast<uint32_t>(b) & 0x1FFFFFu) << 21) |
            static_cast<uint64_t>(static_cast<uint32_t>(c) & 0x1FFFFFu);
+  }
+  static uint64_t Pack4(int32_t a, int32_t b, int32_t c, int32_t d) noexcept {
+    return Mix64(Mix64(Pack2(a, b), c), d);
+  }
+  static uint64_t Pack5(int32_t a, int32_t b, int32_t c, int32_t d, int32_t e) noexcept {
+    return Mix64(Pack4(a, b, c, d), e);
   }
   static size_t Hash64(uint64_t x) noexcept {
     x ^= x >> 33;
@@ -642,10 +751,15 @@ struct Qwen38SuffixDrafter {
   }
 
   std::vector<int32_t> tokens_;
-  std::array<int32_t, kTableSize> ngram3_pos_{};
-  std::array<uint64_t, kTableSize> ngram3_key_{};
-  std::array<int32_t, kTableSize> ngram2_pos_{};
-  std::array<uint64_t, kTableSize> ngram2_key_{};
+  // Heap-backed so the drafter (about 1.5 MiB of tables) can live anywhere, including on a thread's stack.
+  std::vector<int32_t> ngram5_pos_ = std::vector<int32_t>(kTableSize);
+  std::vector<uint64_t> ngram5_key_ = std::vector<uint64_t>(kTableSize);
+  std::vector<int32_t> ngram4_pos_ = std::vector<int32_t>(kTableSize);
+  std::vector<uint64_t> ngram4_key_ = std::vector<uint64_t>(kTableSize);
+  std::vector<int32_t> ngram3_pos_ = std::vector<int32_t>(kTableSize);
+  std::vector<uint64_t> ngram3_key_ = std::vector<uint64_t>(kTableSize);
+  std::vector<int32_t> ngram2_pos_ = std::vector<int32_t>(kTableSize);
+  std::vector<uint64_t> ngram2_key_ = std::vector<uint64_t>(kTableSize);
 };
 
 // Owns every device-side object of one model. Graphs stay captured across Engines (see Qwen38GraphModel::AcquireDevice).
@@ -675,11 +789,20 @@ struct Qwen38GraphEngine final : Qwen38DecodeDevice {
   // of the last token in d_last_hidden_ and its argmax in PendingToken().
   void PrefillChunk(std::span<const int32_t> tokens) override;
   int32_t PendingToken() const override { return pending_; }
+  bool SupportsSampling() const override { return true; }
+  void SetTokenSampler(size_t slot, TokenSampler sampler) override;
+  void SetSampledDraftCallbacks(size_t slot, SampledDraftCallbacks callbacks) override;
+  int32_t SelectPendingToken(size_t slot) override;
   size_t PrefillChunkTokens() const override;
   void ExpectPrefillTokens(size_t total_tokens) override { run_hints_.ExpectPrefillTokens(total_tokens); }
   // The prompt length of the turn of `slot`, kept as the slot's own state and handed to ORT only by the Runs that ingest
   // that slot's prompt chunks (qwen38_ort_env.h).
   void ExpectPrefillTokensSlot(size_t slot, size_t total_tokens) override;
+  void HintNextPrefillPle(std::span<const int32_t> next_tokens, int32_t ctx0, int32_t ctx1) override {
+    pending_prefill_ple_tokens_.assign(next_tokens.begin(), next_tokens.end());
+    pending_prefill_ple_ctx0_ = static_cast<int64_t>(ctx0);
+    pending_prefill_ple_ctx1_ = static_cast<int64_t>(ctx1);
+  }
 
   void BeginDecode(bool run_cycle) override;
   Qwen38CycleRecord WaitCycle() override;
@@ -746,11 +869,36 @@ struct Qwen38GraphEngine final : Qwen38DecodeDevice {
   };
 
   void BuildTarget();
+  void ConfigureActiveVerifyRows();
+  void ClearActiveVerifyRowsAsync();
+  void BuildStage0Target();
   void BuildHead();
   void BuildHeadState();
   void BuildHeadR2();
   void BuildFastPrefill();
+  void ShutdownFastPrefillPipeline() noexcept;
+  void EnsureKvPhysicalCapacity(size_t required_positions);
+  void EnsureSlotKvPhysicalCapacity(int slot, size_t required_positions);
+  void ShrinkKvPhysicalCapacityToFloor();
+  void ClearTensorData(DevTensor& tensor, void* stream);
+  void ClearSlotTensorData(DevTensor& tensor, size_t slot, size_t slot_bytes, void* stream);
   void StepPrefill(std::span<const int32_t> tokens);
+  std::vector<float> ReadLogits(const void* logits, ONNXTensorElementDataType type, size_t row);
+  void ConvertLogitsRow(const uint8_t* raw_row, ONNXTensorElementDataType type, std::vector<float>& out) const;
+  void SaveSamplingLogits(OrtIoBinding& binding, size_t slot, size_t row);
+  bool SampledDflashActive(int slot) const;
+  void ClearSampledDraftState(int slot);
+  void DraftSampledSlot(int slot, const uint8_t* features, size_t rows, size_t position, int32_t anchor);
+  void EnqueueSampledStep(int slot);
+  Qwen38CycleRecord WaitSampledStep(int slot);
+  std::array<TokenSampler, kMaxBatch> token_samplers_;
+  std::array<SampledDraftCallbacks, kMaxBatch> sampled_draft_callbacks_;
+  std::array<std::vector<int32_t>, kMaxBatch> sampled_draft_tokens_;
+  std::array<std::vector<std::vector<int32_t>>, kMaxBatch> sampled_draft_dist_indices_;
+  std::array<std::vector<std::vector<float>>, kMaxBatch> sampled_draft_dist_probs_;
+  std::array<bool, kMaxBatch> sampled_inflight_{};
+  std::array<std::vector<float>, kMaxBatch> sampling_logits_;
+  std::array<PlaneBuffer, kMaxBatch> sampled_logits_device_;
   void FastAppend(std::span<const int32_t> tokens);
   void FastAppendSlot(int slot, std::span<const int32_t> tokens);
   void FastHandoff(size_t slot_idx = 0);
@@ -769,6 +917,10 @@ struct Qwen38GraphEngine final : Qwen38DecodeDevice {
   std::unique_ptr<DevTensor> MakeTensor(void* ptr, std::vector<int64_t> shape, ONNXTensorElementDataType type);
   DevTensor* NewDeviceTensor(std::map<std::string, std::unique_ptr<DevTensor>>& owner, const std::string& name,
                              std::vector<int64_t> shape, ONNXTensorElementDataType type);
+  DevTensor* NewVmmOrDeviceTensor(std::map<std::string, std::unique_ptr<DevTensor>>& owner, const std::string& name,
+                                  std::vector<int64_t> shape, ONNXTensorElementDataType type, size_t seq_axis,
+                                  size_t seq_ratio, OrtMemoryInfo& mem_info, void* stream, int device,
+                                  std::deque<PlaneBuffer>& fallback_owned);
   void Warmup();
   void Draft(const uint8_t* features, size_t rows, size_t position, int32_t anchor, bool propose);
   void DraftSlot(int slot, const uint8_t* features, size_t rows, size_t position, int32_t anchor, bool propose);
@@ -801,6 +953,8 @@ struct Qwen38GraphEngine final : Qwen38DecodeDevice {
   void WriteCtl(int first, std::span<const int64_t> values);
   int64_t ReadCtlSlot(int slot, int index);
   void WriteCtlSlot(int slot, int first, std::span<const int64_t> values);
+  void EnsureStoreKvCapacity(size_t needed_positions);
+  void ShrinkStoreKvCapacityToFloor();
   void SyncStream();
 
   uint8_t* ctl_slot(int slot) const { return ctl_.data() + static_cast<size_t>(slot) * kCtlWordsPerSlot * sizeof(int64_t); }
@@ -838,6 +992,22 @@ struct Qwen38GraphEngine final : Qwen38DecodeDevice {
   bool compact_state_updates_{false};
   int state_update_capacity_{0};
   int verify_rows_{2};  // rows verified per target forward pass (2 = 1 draft, 3 = 2 drafts, 4 = 3 drafts, 8 = 7 drafts)
+  int active_verify_rows_{0};
+  int active_rows_floor_{0};
+  int active_rows_margin_{0};
+  // Per-extra-row verify cost (thousandths of a single-row step) the device draft-length selector trades acceptance
+  // against; 0 keeps the selector's built-in default.
+  static constexpr int kDefaultVerifyRowCostMilli = 120;
+  int active_rows_cost_milli_{0};
+  bool active_rows_inflight_{false};
+  using RegisterHostReadyFn = int (*)(const void* input, const uint32_t* ready);
+  struct UnregisterHostReady {
+    RegisterHostReadyFn set{};
+    void operator()(const void* input) const noexcept { set(input, nullptr); }
+  };
+  PlaneHostBuffer mapped_verify_ple_;
+  std::unique_ptr<const void, UnregisterHostReady> verify_ple_registration_{nullptr, UnregisterHostReady{}};
+  uint32_t* verify_ple_ready_{};
   int num_banks_{Qwen38DecodeLedger::kBanks};
   static constexpr int kBanks = Qwen38DecodeLedger::kBanks;
   static constexpr int kMaxBanks = 5;
@@ -863,6 +1033,42 @@ struct Qwen38GraphEngine final : Qwen38DecodeDevice {
 
   std::unique_ptr<StateCheckpointDescription> state_description_;
   void DescribeState();
+  struct MappedStoreBuffer {
+    Qwen38Plane* plane{};
+    void* host_ptr{};
+    uint8_t* dev_ptr{};
+    size_t bytes{};
+    MappedStoreBuffer() = default;
+    ~MappedStoreBuffer() {
+      if (plane && host_ptr) plane->host_free(host_ptr);
+    }
+    MappedStoreBuffer(MappedStoreBuffer&& o) noexcept
+        : plane{o.plane}, host_ptr{o.host_ptr}, dev_ptr{o.dev_ptr}, bytes{o.bytes} {
+      o.plane = nullptr;
+      o.host_ptr = nullptr;
+      o.dev_ptr = nullptr;
+      o.bytes = 0;
+    }
+    MappedStoreBuffer& operator=(MappedStoreBuffer&& o) noexcept {
+      if (this != &o) {
+        if (plane && host_ptr) plane->host_free(host_ptr);
+        plane = o.plane;
+        host_ptr = o.host_ptr;
+        dev_ptr = o.dev_ptr;
+        bytes = o.bytes;
+        o.plane = nullptr;
+        o.host_ptr = nullptr;
+        o.dev_ptr = nullptr;
+        o.bytes = 0;
+      }
+      return *this;
+    }
+    MappedStoreBuffer(const MappedStoreBuffer&) = delete;
+    MappedStoreBuffer& operator=(const MappedStoreBuffer&) = delete;
+  };
+  // Declared before `store_` so `DevTensor` views release before the pinned host allocations they alias.
+  std::map<std::string, MappedStoreBuffer> store_host_;
+  bool kv_streaming_{false};
   // target state
   std::map<std::string, std::unique_ptr<DevTensor>> store_;                 // in-place KV / positions
   std::map<std::string, std::unique_ptr<DevTensor>> shared_;                // index_key buffers
@@ -890,6 +1096,14 @@ struct Qwen38GraphEngine final : Qwen38DecodeDevice {
   std::vector<std::unique_ptr<DevTensor>> output_tensors_;
   std::vector<std::unique_ptr<DevTensor>> head_views_;
   std::deque<PlaneBuffer> owned_;  // individually allocated tensors
+  std::map<std::string, PlaneElasticKvBuffer> elastic_store_kv_;
+  std::map<std::string, PlaneElasticKvBuffer> elastic_shared_index_;
+  size_t elastic_store_heads_per_slot_{0};
+  size_t initial_kv_positions_{0};
+  size_t mapped_kv_positions_{0};
+  size_t mapped_index_positions_{0};
+  size_t max_dirty_kv_positions_{0};
+  size_t max_warmed_prefill_chunk_{0};
   const Direction* slot_inflight_dirs_[kMaxBatch]{};
   size_t slot_target_group_[kMaxBatch]{};
 
@@ -901,6 +1115,9 @@ struct Qwen38GraphEngine final : Qwen38DecodeDevice {
   int64_t* result_host_{};
   int64_t* stage_host_{};
   std::unique_ptr<Qwen38PleTable> ple_;
+  std::vector<int64_t> pending_prefill_ple_tokens_;
+  int64_t pending_prefill_ple_ctx0_{0};
+  int64_t pending_prefill_ple_ctx1_{0};
   uint8_t* past_pos_{};
 
   // head
@@ -952,8 +1169,91 @@ struct Qwen38GraphEngine final : Qwen38DecodeDevice {
     size_t dense_length{};
     std::unique_ptr<OrtValue> logits;  // logits row of the last chunk
     std::unique_ptr<OrtRunOptions> run_options;
+    // Two-GPU unified prefill stage-0 buffers & bridge
+    OrtSession* stage0_dense{};
+    SessionInfo stage0_dense_info;
+    std::vector<std::string> stage0_inputs, stage0_outputs;
+    PlaneBuffer stage0_tokens, stage0_arange64, stage0_ones, stage0_idx, stage0_ples, stage0_embeds, stage0_scratch;
+    PlaneBuffer stage0_bridge_out, stage1_bridge_in;
+    std::vector<size_t> prefill_bridge_offsets;
+    size_t prefill_bridge_total_bytes{};
+    // Double-buffered inter-chunk two-GPU prefill overlap state (Stage 0 chunk c+1 || Stage 1 chunk c)
+    PlaneBuffer pipe_ple_ctx;
+    PlaneBuffer pipe_idx[2], pipe_ples[2], pipe_embeds[2];
+    PlaneBuffer pipe_stage0_tokens[2], pipe_stage0_idx[2], pipe_stage0_ples[2], pipe_stage0_embeds[2];
+    PlaneBuffer pipe_stage0_bridge_out[2], pipe_stage1_bridge_in[2];
+    void* ev_s0_inputs_ready[2]{nullptr, nullptr};
+    void* ev_s0_bridge_ready[2]{nullptr, nullptr};
+    // embeds_host is read by the asynchronous Stage 0 embedding upload: it is refilled only after that upload ran.
+    void* ev_s0_embeds_uploaded{nullptr};
+    Qwen38PinnedUploadFence embeds_host_fence;
+    std::unique_ptr<OrtRunOptions> stage0_run_options;
+    std::mutex s0_worker_mu;
+    std::condition_variable s0_worker_cv;
+    std::condition_variable s0_done_cv;
+    std::function<void()> s0_task;
+    std::exception_ptr s0_error;
+    bool s0_busy{false};
+    bool s0_stop{false};
+    std::thread s0_worker;
+
+    // Joins the Stage 0 worker, so a state that is dropped (also while an exception unwinds setup) never destroys a
+    // joinable std::thread.
+    void StopWorker() noexcept {
+      if (!s0_worker.joinable()) return;
+      {
+        std::lock_guard<std::mutex> lk(s0_worker_mu);
+        s0_stop = true;
+      }
+      s0_worker_cv.notify_all();
+      s0_worker.join();
+    }
+    FastPrefillState() = default;
+    FastPrefillState(const FastPrefillState&) = delete;
+    FastPrefillState& operator=(const FastPrefillState&) = delete;
+    ~FastPrefillState() { StopWorker(); }
   };
   std::unique_ptr<FastPrefillState> fast_;
+
+  // Optional Stage 0 (first-part GPU) state when model_.dual_gpu_ is enabled.
+  struct Stage0TargetState {
+    int device_id{-1};
+    void* stream{};
+    OrtMemoryInfo* memory_info{};
+    void* ev_inputs_ready{};
+    void* ev_stage0_done{};
+    std::map<std::string, std::unique_ptr<DevTensor>> store;
+    std::map<std::string, std::unique_ptr<DevTensor>> shared;
+    std::map<std::string, std::unique_ptr<DevTensor>> state_update_tensors;
+    std::map<std::string, size_t> store_slot_bytes;
+    std::map<std::string, size_t> shared_slot_bytes;
+    std::map<std::string, size_t> bank_slot_bytes;
+    std::map<std::string, size_t> su_slot_bytes;
+    std::map<std::string, std::vector<int64_t>> store_slot_shape;
+    std::map<std::string, std::vector<int64_t>> shared_slot_shape;
+    std::map<std::string, std::vector<int64_t>> bank_slot_shape;
+    std::map<std::string, std::vector<int64_t>> su_slot_shape;
+    PlaneBuffer slot_replay_descs_dev[2][kMaxBatch];
+    std::vector<int32_t*> slot_index_lengths[kMaxBatch];
+    int replay_fast_count{0};
+    int replay_generic_count{0};
+    int replay_fast_blocks{0};
+    Bank banks[kMaxBanks + 1];
+    RowInputs inputs[kMaxVerifyRows];
+    Direction dirs[kMaxVerifyRows][kMaxBanks];
+    PlaneBuffer row_dyn_arena[kMaxVerifyRows];
+    PlaneBuffer bridge_out_arena[kMaxVerifyRows];
+    PlaneBuffer bridge_in_arena[kMaxVerifyRows];  // allocated on Stage 1 GPU
+    size_t row_dyn_bytes[kMaxVerifyRows]{};
+    size_t bridge_bytes[kMaxVerifyRows]{};
+    std::vector<std::unique_ptr<DevTensor>> output_tensors;
+    std::deque<PlaneBuffer> owned;
+  };
+  std::unique_ptr<Stage0TargetState> stage0_;
+  PlaneBuffer stage1_row_dyn_arena_[kMaxVerifyRows];
+  int stage1_device_id_{0};
+  int active_target_rows_{0};
+  int active_target_phase_{0};
   std::shared_ptr<Dflash2Model> dflash_model_;
   std::unique_ptr<Dflash2Drafter> dflash_;
   PlaneBuffer d_dflash_prompt_;
@@ -974,7 +1274,13 @@ struct Qwen38GraphEngine final : Qwen38DecodeDevice {
   size_t slot_deferred_aux_pos_[kMaxBatch]{};
   bool slot_decode_started_[kMaxBatch]{};
   Qwen38SuffixDrafter suffix_drafter_;
-  int suffix_lookup_mode_{0};  // 0=off, 1=always prefer 3-gram suffix match, 2=fallback on prior draft reject
+  int suffix_lookup_mode_{0};  // 0=off, 1=always prefer suffix match, 2=fallback on prior draft reject, 3=hybrid with DFlash2
+  bool vmm_kv_enabled_{false};
+  size_t vmm_initial_kv_tokens_{8456};
+  size_t mapped_kv_watermark_{0};
+  std::vector<size_t> slot_mapped_kv_watermarks_;
+  size_t baseline_stage1_vmm_bytes_{0};
+  size_t baseline_stage0_vmm_bytes_{0};
   uint64_t seq_{};
   bool inflight_{};
   bool decode_started_{};
@@ -1007,20 +1313,39 @@ struct Qwen38GraphModel : Model {
   // they were given, then the plane library.
   NativeDeviceMemoryBudget memory_budget_;
   std::unique_ptr<Qwen38Plane> plane_;
+  bool vmm_kv_enabled_{false};
+  size_t vmm_initial_kv_tokens_{8456};
+  uint64_t single_gpu_elastic_reclaim_bytes_{0};
+  Qwen38OrtSetElasticReclaimFn ort_set_elastic_reclaim_fn_{nullptr};
+  bool dual_gpu_{false};
+  int stage0_device_id_{-1};
+  int stage1_device_id_{0};
+  // Destroyed after the Stage 0 session (declared below), also when the constructor throws after creating it.
+  PlaneStream stage0_stream_;
+  std::unique_ptr<OrtMemoryInfo> stage0_memory_info_;
+  std::unique_ptr<OrtSessionOptions> stage0_session_options_;
+  Qwen38DualGpuSplitPlan split_plan_{};
+  std::vector<Qwen38BridgeTensorSpec> bridge_specs_;
+  std::vector<std::byte> stage0_model_bytes_, stage1_model_bytes_;
   std::unique_ptr<Qwen38WeightPool> pool_;
   std::unique_ptr<Qwen38FileMapping> embed_mapping_;
   bool embed_is_int8_{false};
   std::vector<std::unique_ptr<OrtValue>> embed_values_;
+  std::vector<std::unique_ptr<OrtValue>> stage0_embed_values_;
   std::unique_ptr<OrtSessionOptions> embedding_session_options_;
   std::unique_ptr<OrtSession> session_embedding_;
   std::unique_ptr<OrtRunOptions> embedding_run_options_;
   std::unique_ptr<Qwen38QsaConstants> qsa_constants_;
+  std::unique_ptr<OrtSession> session_target_stage0_;
+  SessionInfo stage0_session_info_;
   std::unique_ptr<OrtSession> session_target_;
   std::unique_ptr<OrtSessionOptions> head_session_options_;
   std::unique_ptr<OrtSession> session_head_s1_, session_head_s2_;
   std::unique_ptr<OrtSessionOptions> head_r2_session_options_, dense_session_options_, head_kv_session_options_;
   std::unique_ptr<OrtSession> session_head_r2_, session_dense_, session_head_kv_;
   std::optional<int64_t> target_head_rows_;
+  int kv_hot_cache_tokens_{0};
+  int streamed_qsa_layers_{0};
   std::unique_ptr<Qwen38GraphEngine> engine_;
   std::shared_ptr<PrefixSnapshotCache> prefix_snapshot_cache_;
   std::shared_ptr<const std::thread::id> engine_thread_;

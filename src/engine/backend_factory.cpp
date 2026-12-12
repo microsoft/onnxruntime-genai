@@ -378,7 +378,7 @@ BackendCapabilities ResolveBackendCapabilities(
   if (own_tokens) {
     resolved.additional_state = BackendAdditionalState::PrivateBanks;
     resolved.continuation = BackendContinuation::ReplayHistory;
-    resolved.supports_sampling = false;
+    resolved.supports_sampling = executor.SupportsSampling();
     resolved.supports_penalties = false;
     resolved.supports_min_generated_tokens = false;
     resolved.supports_guidance = false;

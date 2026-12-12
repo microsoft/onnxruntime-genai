@@ -118,6 +118,13 @@ token. The device holds `model.qwen38_graph.max_batch_size` slots (default 1), o
   a capacity mismatch, but cannot resize budgets on an already-created session. Different cache layouts/dtypes or padding
   require disabling adaptive budgets and configuring suitable explicit budgets; this estimate does not guarantee that a
   model fits in device memory.
+- With MoE offload and a DFlash drafter (one slot, more than three verify rows), each decode cycle computes only the verify
+  rows the drafter's scores pick, down to two, because every extra row adds cold experts the CPU computes. The ORT CUDA EP
+  must export `OrtCudaDecodeActiveRowsRunConfigKey`: the verify Runs pass the device address of the active-row word in
+  that run config entry, so only their captured graphs read it. `model.qwen38_graph.verify_active_rows_margin` (a non-negative
+  integer) adds an acceptance feedback: the next cycle computes at most the accepted length plus the margin, plus two when
+  the cycle accepted every row it computed; 0 turns the feedback off. Unset, `ORT_QWEN38_VERIFY_ACTIVE_ROWS_MARGIN` applies,
+  and without it the feedback is off. The target still verifies every committed token, so the output does not change.
 - The slot count is an integer in 1..8 (`Config::Model::Qwen38Graph::kMaxBatchSize`): the JSON parser rejects any other
   `max_batch_size` and names the key and the value, and the other settings that can choose the count
   (`engine.dynamic_batching.max_batch_size`, `search.batch_size`) are held to the same range at model creation instead
@@ -251,7 +258,13 @@ token. The device holds `model.qwen38_graph.max_batch_size` slots (default 1), o
   pool hands a mirror out again only after the upload that read it has run, and never waits for the device to do so. A
   single-slot engine keeps one mirror per tensor, as before.
 - `ModelExecutor::ValidateTurn` and `BackendCapabilities` reject, before any Request mutation, what the device loop cannot do:
-  sampling, repetition penalty, no-repeat n-grams, `min_generated_tokens`, seeds and guidance. `MaxDraftTokensPerStep()` is
+  repetition penalty, no-repeat n-grams, `min_generated_tokens`, per-turn seeds and guidance. Sampled turns (`do_sample` with
+  temperature / top-k / top-p) are admitted whenever the device can sample (`SupportsSampling()`; the model's device always
+  can) and draw from the Request's random streams seeded by `search.random_seed`; only a device without sampling rejects
+  them. A sampled DFlash2 proposal that cannot be sampled (an incomplete or malformed lattice, greedy path or set of draft
+  distributions, non-finite scores) is dropped for its slot alone, whose next step then verifies the target row only; the
+  draws it took from the draft random stream stay consumed, and ingestion, device and Request-state errors stay fatal.
+  `MaxDraftTokensPerStep()` is
   zero (the caller cannot attach drafts). `GetCapabilities()` reports the resolved slot count and `max_request_length` =
   KV capacity - reserved tail, clamped to `model.context_length` when that is configured, so it is the smaller of the two.
 - `GetSpeculativeStats()` includes the executor's counters (`ModelExecutor::AddSpeculativeStats`): one round per slot and

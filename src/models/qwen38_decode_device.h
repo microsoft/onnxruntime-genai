@@ -9,10 +9,12 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "span.h"
 
@@ -21,6 +23,15 @@ namespace Generators {
 struct Qwen38PrefixState {
   virtual ~Qwen38PrefixState() = default;
   virtual bool IsResident() const = 0;
+};
+
+// A sampled DFlash2 proposal that cannot be turned into drafts: a malformed or incomplete lattice, greedy path or set of
+// draft distributions, or one with non-finite scores. The draft samplers of Qwen38DecodeDevice::SampledDraftCallbacks
+// throw it for such a proposal. It is recoverable: the device discards that slot's proposal and runs the slot's next step
+// target-only, and the other slots keep their results. Device, ingestion and Request-state errors are not of this type and
+// stay fatal.
+struct Qwen38DraftProposalError : std::runtime_error {
+  using std::runtime_error::runtime_error;
 };
 
 // Graph I/O of the fold model's com.microsoft::SpeculativePrefixCommit node (rc4 contract, ORT PR #33474). The op reads the
@@ -118,7 +129,39 @@ struct Qwen38DecodeStats {
 // The loop the Engine executor drives. Single-threaded: every method runs on the Engine owner thread.
 class Qwen38DecodeDevice {
  public:
+  using TokenSampler = std::function<int32_t(std::span<const float>)>;
+  struct SampledDraftVerification {
+    int32_t token{};
+    bool accepted{};
+    bool is_stop{};
+  };
+  using LatticeDraftSampler = std::function<void(
+      size_t top_k, std::span<const int32_t> candidate_ids, std::span<const float> scores,
+      size_t steps, std::vector<int32_t>& out_tokens,
+      std::vector<std::vector<int32_t>>& out_dist_indices,
+      std::vector<std::vector<float>>& out_dist_probs)>;
+  using DistributionDraftSampler = std::function<int32_t(
+      std::span<const int32_t> indices, std::span<const float> probs)>;
+  using DraftVerifier = std::function<SampledDraftVerification(
+      std::span<const float> logits, int32_t draft_token,
+      std::span<const int32_t> draft_indices, std::span<const float> draft_probs)>;
+  struct SampledDraftCallbacks {
+    LatticeDraftSampler sample_lattice;
+    DistributionDraftSampler sample_distribution;
+    DraftVerifier verify_draft;
+    explicit operator bool() const noexcept { return static_cast<bool>(verify_draft); }
+  };
   virtual ~Qwen38DecodeDevice() = default;
+  virtual bool SupportsSampling() const { return false; }
+  virtual void SetTokenSampler(size_t slot, TokenSampler sampler) {
+    if (sampler) throw std::logic_error("This Qwen device does not support sampling.");
+    (void)slot;
+  }
+  virtual void SetSampledDraftCallbacks(size_t slot, SampledDraftCallbacks callbacks) {
+    (void)slot;
+    (void)callbacks;
+  }
+  virtual int32_t SelectPendingToken(size_t slot) { return PendingTokenSlot(slot); }
 
   // Fatal execution invalidates mutable state across Engine leases; reset does not recover it.
   virtual void MarkContextFailed() noexcept {}
@@ -161,6 +204,13 @@ class Qwen38DecodeDevice {
   virtual void ExpectPrefillTokensSlot(size_t slot, size_t total_tokens) {
     if (slot != 0) throw std::logic_error("Single-slot device only supports slot 0.");
     ExpectPrefillTokens(total_tokens);
+  }
+  // Optional hint providing the next prompt chunk and its two preceding context tokens so staged host PLE
+  // gathering can overlap behind the current chunk's GPU execution.
+  virtual void HintNextPrefillPle(std::span<const int32_t> next_tokens, int32_t ctx0, int32_t ctx1) {
+    (void)next_tokens;
+    (void)ctx0;
+    (void)ctx1;
   }
 
   // Starts decoding after the prompt: hands the prompt state over to the decode state (fast prefill), prepares the head and,

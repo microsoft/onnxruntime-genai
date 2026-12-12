@@ -18,19 +18,38 @@
  *  k_head_prep/post: MTP head launch preparation and draft publication.
  *  k_or_status    : accumulate validation status words (deferred check during prefill).
  */
+#include <cuda.h>
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
 #include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstring>
+#include <deque>
 #include <exception>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -61,18 +80,20 @@ typedef Qwen38PleParams PleParams;
 // forward to CUDA. The hook state is guarded by g_staged_ple_mu like the staged state itself.
 #ifdef QWEN38_PLANE_TEST_HOOKS
 struct StagedTestHooks {
+  std::mutex fault_mu;
   int fault_site = QWEN38_PLANE_FAULT_NONE;
   int fault_skip = 0;
   int fault_error = 0;
-  long long gather_rows = 0;
-  long long staged_launches = 0;
-  long long global_cleanups = 0;
-  long long live_pinned = 0;
-  long long unfenced_drains = 0;
+  std::atomic<long long> gather_rows{0};
+  std::atomic<long long> staged_launches{0};
+  std::atomic<long long> global_cleanups{0};
+  std::atomic<long long> live_pinned{0};
+  std::atomic<long long> unfenced_drains{0};
 };
 static StagedTestHooks g_test_hooks;
 
 static inline cudaError_t hook_fault(int site) {
+  std::lock_guard<std::mutex> lock(g_test_hooks.fault_mu);
   if (g_test_hooks.fault_site != site) return cudaSuccess;
   if (g_test_hooks.fault_skip > 0) {
     --g_test_hooks.fault_skip;
@@ -81,11 +102,11 @@ static inline cudaError_t hook_fault(int site) {
   g_test_hooks.fault_site = QWEN38_PLANE_FAULT_NONE;
   return (cudaError_t)g_test_hooks.fault_error;
 }
-static inline void hook_gather(long long rows = 1) { g_test_hooks.gather_rows += rows; }
-static inline void hook_launch() { ++g_test_hooks.staged_launches; }
-static inline void hook_cleanup() { ++g_test_hooks.global_cleanups; }
-static inline void hook_pinned(int delta) { g_test_hooks.live_pinned += delta; }
-static inline void hook_unfenced_drain() { ++g_test_hooks.unfenced_drains; }
+static inline void hook_gather(long long rows = 1) { g_test_hooks.gather_rows.fetch_add(rows, std::memory_order_relaxed); }
+static inline void hook_launch() { g_test_hooks.staged_launches.fetch_add(1, std::memory_order_relaxed); }
+static inline void hook_cleanup() { g_test_hooks.global_cleanups.fetch_add(1, std::memory_order_relaxed); }
+static inline void hook_pinned(int delta) { g_test_hooks.live_pinned.fetch_add(delta, std::memory_order_relaxed); }
+static inline void hook_unfenced_drain() { g_test_hooks.unfenced_drains.fetch_add(1, std::memory_order_relaxed); }
 #else
 static inline cudaError_t hook_fault(int) { return cudaSuccess; }
 static inline void hook_gather(long long = 1) {}
@@ -236,11 +257,15 @@ class ScopedCurrentDevice {
 
 // Row 0 of a fold keeps the whole state buffer (`ctl`) in StagedPleWorkspace::scalars, with its two context words behind it.
 constexpr size_t kStateWords = QWEN38_PLANE_STATE_MIN_WORDS;
-constexpr size_t kScalarWords = 64;
+constexpr size_t kScalarWords = 256;
 static_assert(kStateWords >= 14, "rows 1..7 of a fold read their draft tokens from words 2 and 8..13 of the state");
 static_assert(kStateWords + 2 <= kScalarWords, "the state and the two context words have to fit in the scalars");
 
+struct PleAsyncFoldJob;
+
 struct StagedPleWorkspace {
+  std::mutex mu;
+  std::atomic<bool> retired{false};
   PleParams params{};
   // The device the workspace is bound to (see staged_bind_device): the one that was current when a call last found it without
   // CUDA resources and staged something in it. Meaningful only while has_cuda_allocations().
@@ -264,24 +289,47 @@ struct StagedPleWorkspace {
   cudaEvent_t prefill_done_event = nullptr;
   cudaStream_t last_prefill_stream = nullptr;
   bool prefill_in_flight = false;
-  // Host PLE n-gram row cache budget per staged workspace: up to kCacheSlots (65,536) rows of kMaxRowBytes (3,264 bytes =
-  // 204 MiB of ngram_cache_data plus 1.56 MiB of key/validity arrays), sized down to kMinCacheSlots (16,384 rows = 51 MiB)
-  // when cudaMemGetInfo reports < 12 GiB free memory, or overridden to a power-of-two in
-  // [kMinOverrideCacheSlots (1,024 rows = 3.2 MiB), kCacheSlots] via ORT_QWEN38_PLE_CACHE_SLOTS.
+  // Host PLE n-gram row cache budget per staged workspace: cache_slots rows of kMaxRowBytes (3,264 bytes) of ngram_cache_data,
+  // kCacheSlots (131,072 rows = 408 MiB) with at least 48 GiB of host RAM, kMidCacheSlots (65,536 rows = 204 MiB) with at
+  // least 28 GiB and kMinCacheSlots (16,384 rows = 51 MiB) below that; ORT_QWEN38_PLE_CACHE_SLOTS overrides it within
+  // [kMinOverrideCacheSlots (1,024 rows), kCacheSlots]. The key and validity arrays (6.3 MiB) are sized for kCacheSlots.
+  // The bigram and trigram halves are independently keyed but share the original cache data budget. Each half's
+  // slot uses only its own span within the row-sized allocation.
   // A slot holds the widest encoded row that a table can have: the 3,072 values that one 1024-thread block gathers (see
   // Qwen38PleParams) as the 96 blocks of 34 bytes of GGUF Q8_0, which is 192 bytes more than the same values take as FP8 or
   // INT8 codes. A row that is wider than a slot is not cached.
-  static constexpr size_t kCacheSlots = 65536;
+  static constexpr size_t kCacheSlots = 131072;
+  static constexpr size_t kMidCacheSlots = 65536;
   static constexpr size_t kMinCacheSlots = 16384;
   static constexpr size_t kMinOverrideCacheSlots = 1024;
   static constexpr size_t kMaxRowValues = 3072;
   static constexpr size_t kMaxRowBytes = kMaxRowValues / 32 * 34;
   static constexpr size_t kPrepRingRows = 64;        // rows of the prep ring (a power of two)
   static constexpr size_t kPrepRingRowBytes = 8192;  // bytes of one row of the prep ring
+  static constexpr int kMaxBatchRows = QWEN38_PLANE_MAX_PREP_BATCH * QWEN38_PLANE_MAX_PREP_ROWS;
+  static constexpr int kMaxBatchHeads = 32;  // ABI limit (see qwen38_plane_abi.h)
+  static constexpr int kMaxBatchMisses = kMaxBatchRows * kMaxBatchHeads;
   size_t cache_slots = kCacheSlots;
   unsigned char* ngram_cache_data = nullptr;
-  i64 ngram_cache_keys[kCacheSlots][3]{};
-  unsigned char ngram_cache_valid[kCacheSlots]{};
+  i64 ngram_cache_keys[2][kCacheSlots][3]{};
+  unsigned char ngram_cache_valid[2][kCacheSlots]{};
+  const unsigned char* batch_miss_srcs[kMaxBatchMisses]{};
+  unsigned char* batch_miss_dsts[kMaxBatchMisses]{};
+#ifdef _WIN32
+  WIN32_MEMORY_RANGE_ENTRY batch_miss_ranges[kMaxBatchMisses]{};
+#endif
+
+  // Next-chunk async prefill PLE prefetch state (populated by qwen38_plane_prefetch_ple_rows while the current
+  // chunk runs on GPU, consumed by qwen38_plane_ple_rows on exact token/context match).
+  std::shared_ptr<PleAsyncFoldJob> prefetch_job;
+  uint64_t prefetch_gen = 0;
+  uint64_t gpu_submit_epoch = 0;
+  std::vector<i64> prefetch_tokens;
+  i64 prefetch_ctx0 = 0;
+  i64 prefetch_ctx1 = 0;
+  int prefetch_n = 0;
+  size_t prefetch_row_bytes = 0;
+  bool prefetch_valid = false;
 
   // `scalars` holds the `ctl` snapshot (kStateWords words) that rows 1..7 of a fold read instead of the device. Whatever else
   // writes `scalars` has to drop the snapshot first, or the next fold row would be prepared from words that are not its own.
@@ -290,8 +338,17 @@ struct StagedPleWorkspace {
     cached_ctx_out_ptr = nullptr;
   }
 
+  void invalidate_prefetch() {
+    ++prefetch_gen;
+    prefetch_valid = false;
+    prefetch_n = 0;
+    prefetch_row_bytes = 0;
+    prefetch_tokens.clear();
+  }
+
   void reset_cache() {
     invalidate_fold_snapshot();
+    invalidate_prefetch();
     cached_c0 = 0;
     cached_c1 = 0;
     memset(ngram_cache_valid, 0, sizeof(ngram_cache_valid));
@@ -304,13 +361,24 @@ struct StagedPleWorkspace {
 
   void release(bool sync_device) {
     // The kernels that read the buffers run on the device that owns them, and the events and buffers are destroyed there; the
-    // device that is current in the calling thread need not be that one.
-    ScopedCurrentDevice on_owner{has_cuda_allocations() ? owner_device : -1};
-    if (sync_device && has_cuda_allocations()) {
+    // device that is current in the calling thread need not be that one. Never hold mu (or g_staged_ple_mu) across
+    // cudaDeviceSynchronize(), which waits for all streams on the device including any other model's verify graph waiting on
+    // its async PLE worker.
+    int dev_to_sync = -1;
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      if (sync_device && has_cuda_allocations()) {
+        dev_to_sync = owner_device;
+      }
+    }
+    if (dev_to_sync >= 0) {
+      ScopedCurrentDevice on_owner{dev_to_sync};
       if (cudaDeviceSynchronize() != cudaSuccess) {
         cudaGetLastError();
       }
     }
+    std::lock_guard<std::mutex> lock(mu);
+    ScopedCurrentDevice on_owner{has_cuda_allocations() ? owner_device : -1};
     if (prep_done_event) {
       if (cudaEventDestroy(prep_done_event) != cudaSuccess) {
         cudaGetLastError();
@@ -354,6 +422,7 @@ struct StagedPleWorkspace {
     prefill_cap_rows = 0;
     prefill_cap_bytes = 0;
     owner_device = -1;
+    prefetch_job.reset();
     reset_cache();
   }
 
@@ -379,7 +448,7 @@ static inline cudaError_t staged_bind_device(StagedPleWorkspace& ws) {
 }
 
 static std::mutex g_staged_ple_mu;
-static std::unordered_map<const void*, std::unique_ptr<StagedPleWorkspace>> g_host_ple_workspaces;
+static std::unordered_map<const void*, std::shared_ptr<StagedPleWorkspace>> g_host_ple_workspaces;
 static std::unordered_map<const void*, const void*> g_dev_to_host_ple;
 static const void* g_last_staged_host_key = nullptr;
 // Loaders (Qwen38Plane objects, possibly several per process) that attach()-ed to this module and have not detached yet.
@@ -440,6 +509,28 @@ static size_t resolve_ple_cache_slots() {
       return pow2;
     }
   }
+  cudaDeviceProp prop{};
+  int cur_dev = 0;
+  const bool is_integrated =
+      (cudaGetDevice(&cur_dev) == cudaSuccess && cudaGetDeviceProperties(&prop, cur_dev) == cudaSuccess && prop.integrated);
+  if (!is_integrated) {
+#ifdef _WIN32
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) {
+      if (ms.ullTotalPhys >= (48ULL << 30)) return StagedPleWorkspace::kCacheSlots;
+      return (ms.ullTotalPhys >= (28ULL << 30)) ? StagedPleWorkspace::kMidCacheSlots : StagedPleWorkspace::kMinCacheSlots;
+    }
+#elif defined(_SC_PHYS_PAGES) && defined(_SC_PAGESIZE)
+    const long pages = sysconf(_SC_PHYS_PAGES);
+    const long psize = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && psize > 0) {
+      const unsigned long long total_ram = (unsigned long long)pages * (unsigned long long)psize;
+      if (total_ram >= (48ULL << 30)) return StagedPleWorkspace::kCacheSlots;
+      return (total_ram >= (28ULL << 30)) ? StagedPleWorkspace::kMidCacheSlots : StagedPleWorkspace::kMinCacheSlots;
+    }
+#endif
+  }
   size_t free_mem = 0, total_mem = 0;
   if (cudaMemGetInfo(&free_mem, &total_mem) == cudaSuccess) {
     if (free_mem < (12ULL << 30)) {
@@ -454,78 +545,132 @@ static size_t resolve_ple_cache_slots() {
 // Gives the workspace the pinned buffers one call needs: the scalar words and the prep ring and, for rows > 0, a token buffer
 // and a mapped FP8 buffer for `rows` rows of `row_bytes` bytes. All or nothing: every new buffer is allocated, and its
 // device alias verified, before any of them is published, so on failure what was allocated is freed and the workspace,
-// including its recorded capacities, is exactly as it was.
-static cudaError_t ensure_staged_buffers(StagedPleWorkspace& ws, size_t rows, size_t row_bytes) {
+// including its recorded capacities, is exactly as it was. Releases registry_lock and ws_lock across cudaDeviceSynchronize()
+// when replacing buffers so other models' async fold workers on the same device cannot deadlock, keeping ws_ref alive and
+// revalidating liveness, prefetch_job, and gpu_submit_epoch after re-acquiring the locks.
+static cudaError_t ensure_staged_buffers(const std::shared_ptr<StagedPleWorkspace>& ws_ref, size_t rows, size_t row_bytes,
+                                         std::unique_lock<std::mutex>& registry_lock,
+                                         std::unique_lock<std::mutex>& ws_lock,
+                                         bool* retry_drain_prefetch = nullptr) {
+  StagedPleWorkspace& ws = *ws_ref;
   constexpr size_t kMinPrefillRows = 4096;
   constexpr size_t kMinPrefillBytes = 4096ULL * 4096ULL;
+  if (retry_drain_prefetch) *retry_drain_prefetch = false;
   if (rows != 0 && row_bytes != 0 && rows > SIZE_MAX / row_bytes) {
     return cudaErrorInvalidValue;
   }
   const size_t need_bytes = rows * row_bytes;
-  PendingStagedBuffers fresh;
-  size_t new_cache_slots = ws.cache_slots;
-  size_t new_rows = ws.prefill_cap_rows;
-  size_t new_bytes = ws.prefill_cap_bytes;
-  bool replaces_buffer = false;
-  cudaError_t err = cudaSuccess;
-  if (!ws.scalars) {
-    err = staged_host_alloc(&fresh.scalars, kScalarWords * sizeof(i64), cudaHostAllocPortable);
-  }
-  if (err == cudaSuccess && !ws.prep_ring) {
-    err = staged_host_alloc(&fresh.prep_ring, StagedPleWorkspace::kPrepRingRows * StagedPleWorkspace::kPrepRingRowBytes,
-                            cudaHostAllocMapped | cudaHostAllocPortable);
-    if (err == cudaSuccess) err = staged_device_alias(&fresh.prep_ring_dev, fresh.prep_ring);
-  }
-  if (err == cudaSuccess && !ws.ngram_cache_data) {
-    new_cache_slots = resolve_ple_cache_slots();
-    err = staged_malloc(&fresh.ngram_cache_data, new_cache_slots * StagedPleWorkspace::kMaxRowBytes);
-  }
-  if (err == cudaSuccess && rows != 0 && (!ws.prefill_tokens || rows > ws.prefill_cap_rows)) {
-    new_rows = rows < kMinPrefillRows ? kMinPrefillRows : rows;
-    err = staged_host_alloc(&fresh.prefill_tokens, new_rows * sizeof(i64), cudaHostAllocPortable);
-    replaces_buffer = replaces_buffer || ws.prefill_tokens != nullptr;
-  }
-  if (err == cudaSuccess && rows != 0 && (!ws.prefill_fp8 || need_bytes > ws.prefill_cap_bytes)) {
-    new_bytes = need_bytes < kMinPrefillBytes ? kMinPrefillBytes : need_bytes;
-    err = staged_host_alloc(&fresh.prefill_fp8, new_bytes, cudaHostAllocMapped | cudaHostAllocPortable);
-    if (err == cudaSuccess) err = staged_device_alias(&fresh.prefill_fp8_dev, fresh.prefill_fp8);
-    replaces_buffer = replaces_buffer || ws.prefill_fp8 != nullptr;
-  }
-  // The buffers being replaced may still be read by kernels of earlier calls: wait for them before they are freed.
-  if (err == cudaSuccess && replaces_buffer) {
-    err = staged_device_sync();
-    if (err == cudaSuccess) {
+  for (;;) {
+    PendingStagedBuffers fresh;
+    size_t new_cache_slots = ws.cache_slots;
+    size_t new_rows = ws.prefill_cap_rows;
+    size_t new_bytes = ws.prefill_cap_bytes;
+    bool replaces_buffer = false;
+    cudaError_t err = cudaSuccess;
+    if (!ws.scalars) {
+      err = staged_host_alloc(&fresh.scalars, kScalarWords * sizeof(i64), cudaHostAllocPortable);
+    }
+    if (err == cudaSuccess && !ws.prep_ring) {
+      err = staged_host_alloc(&fresh.prep_ring, StagedPleWorkspace::kPrepRingRows * StagedPleWorkspace::kPrepRingRowBytes,
+                              cudaHostAllocMapped | cudaHostAllocPortable);
+      if (err == cudaSuccess) err = staged_device_alias(&fresh.prep_ring_dev, fresh.prep_ring);
+    }
+    if (err == cudaSuccess && !ws.ngram_cache_data) {
+      new_cache_slots = resolve_ple_cache_slots();
+      err = staged_malloc(&fresh.ngram_cache_data, new_cache_slots * StagedPleWorkspace::kMaxRowBytes);
+    }
+    if (err == cudaSuccess && rows != 0 && (!ws.prefill_tokens || rows > ws.prefill_cap_rows)) {
+      new_rows = rows < kMinPrefillRows ? kMinPrefillRows : rows;
+      err = staged_host_alloc(&fresh.prefill_tokens, new_rows * sizeof(i64), cudaHostAllocPortable);
+      replaces_buffer = replaces_buffer || ws.prefill_tokens != nullptr;
+    }
+    if (err == cudaSuccess && rows != 0 && (!ws.prefill_fp8 || need_bytes > ws.prefill_cap_bytes)) {
+      new_bytes = need_bytes < kMinPrefillBytes ? kMinPrefillBytes : need_bytes;
+      err = staged_host_alloc(&fresh.prefill_fp8, new_bytes, cudaHostAllocMapped | cudaHostAllocPortable);
+      if (err == cudaSuccess) err = staged_device_alias(&fresh.prefill_fp8_dev, fresh.prefill_fp8);
+      replaces_buffer = replaces_buffer || ws.prefill_fp8 != nullptr;
+    }
+    if (err != cudaSuccess) {
+      fresh.discard();
+      return err;
+    }
+    // The buffers being replaced may still be read by kernels of earlier calls: wait for them outside the locks before
+    // freeing, keeping ws_ref alive and revalidating liveness, prefetch_job, and gpu_submit_epoch afterward.
+    if (replaces_buffer) {
+      const uint64_t sync_epoch = ws.gpu_submit_epoch;
+      ws_lock.unlock();
+      registry_lock.unlock();
+      err = staged_device_sync();
+      registry_lock.lock();
+      ws_lock.lock();
+      if (err != cudaSuccess) {
+        fresh.discard();
+        return err;
+      }
+      if (ws.retired.load(std::memory_order_acquire)) {
+        fresh.discard();
+        return cudaErrorInvalidValue;
+      }
+      if (ws.prefetch_job != nullptr) {
+        fresh.discard();
+        if (retry_drain_prefetch) *retry_drain_prefetch = true;
+        return cudaSuccess;
+      }
+      if (ws.gpu_submit_epoch != sync_epoch) {
+        fresh.discard();
+        continue;
+      }
       ws.prep_in_flight = false;
       ws.prefill_in_flight = false;
     }
-  }
-  if (err != cudaSuccess) {
-    fresh.discard();
-    return err;
-  }
 
-  if (fresh.scalars) ws.scalars = fresh.scalars;
-  if (fresh.prep_ring) {
-    ws.prep_ring = fresh.prep_ring;
-    ws.prep_ring_dev = fresh.prep_ring_dev;
+    if (fresh.scalars) {
+      if (!ws.scalars) {
+        ws.scalars = fresh.scalars;
+      } else {
+        staged_host_free(fresh.scalars);
+      }
+    }
+    if (fresh.prep_ring) {
+      if (!ws.prep_ring) {
+        ws.prep_ring = fresh.prep_ring;
+        ws.prep_ring_dev = fresh.prep_ring_dev;
+      } else {
+        staged_host_free(fresh.prep_ring);
+      }
+    }
+    if (fresh.ngram_cache_data) {
+      if (!ws.ngram_cache_data) {
+        ws.ngram_cache_data = fresh.ngram_cache_data;
+        ws.cache_slots = new_cache_slots;
+        memset(ws.ngram_cache_valid, 0, sizeof(ws.ngram_cache_valid));
+      } else {
+        free(fresh.ngram_cache_data);
+      }
+    }
+    if (fresh.prefill_tokens) {
+      if (!ws.prefill_tokens || new_rows > ws.prefill_cap_rows) {
+        staged_host_free(ws.prefill_tokens);
+        ws.prefill_tokens = fresh.prefill_tokens;
+        ws.prefill_cap_rows = new_rows;
+      } else {
+        staged_host_free(fresh.prefill_tokens);
+      }
+    }
+    if (fresh.prefill_fp8) {
+      if (!ws.prefill_fp8 || new_bytes > ws.prefill_cap_bytes) {
+        ws.invalidate_prefetch();
+        staged_host_free(ws.prefill_fp8);
+        ws.prefill_fp8 = fresh.prefill_fp8;
+        ws.prefill_fp8_dev = fresh.prefill_fp8_dev;
+        ws.prefill_cap_bytes = new_bytes;
+      } else {
+        staged_host_free(fresh.prefill_fp8);
+      }
+    }
+    if (replaces_buffer) ++ws.gpu_submit_epoch;
+    return cudaSuccess;
   }
-  if (fresh.ngram_cache_data) {
-    ws.ngram_cache_data = fresh.ngram_cache_data;
-    ws.cache_slots = new_cache_slots;
-    memset(ws.ngram_cache_valid, 0, sizeof(ws.ngram_cache_valid));
-  }
-  if (fresh.prefill_tokens) {
-    staged_host_free(ws.prefill_tokens);
-    ws.prefill_tokens = fresh.prefill_tokens;
-    ws.prefill_cap_rows = new_rows;
-  }
-  if (fresh.prefill_fp8) {
-    staged_host_free(ws.prefill_fp8);
-    ws.prefill_fp8 = fresh.prefill_fp8;
-    ws.prefill_fp8_dev = fresh.prefill_fp8_dev;
-    ws.prefill_cap_bytes = new_bytes;
-  }
-  return cudaSuccess;
 }
 
 // The pad_ word of a table (qwen38_plane_abi.h) holds whether its rows are gathered on the host and the format of its shards;
@@ -597,15 +742,87 @@ static inline const unsigned char* resolve_ple_head_ptr(const PleParams& HP, int
   return HP.shard_ptr[lo] + (size_t)row_idx * rb;
 }
 
-static inline size_t ple_ngram_cache_slot(const StagedPleWorkspace& ws, i64 tok, i64 c0, i64 c1) {
-  const unsigned long long h =
+static inline size_t ple_ngram_hash(i64 tok, i64 c0, i64 c1) {
+  unsigned long long h =
       ((unsigned long long)tok * 11400714819323198485ULL) ^
       ((unsigned long long)c1 * 14029467366897019727ULL) ^
       ((unsigned long long)c0 * 1609587929392839161ULL);
-  const size_t mask = (ws.cache_slots > 0 && ws.cache_slots <= StagedPleWorkspace::kCacheSlots)
-                          ? (ws.cache_slots - 1)
-                          : (StagedPleWorkspace::kCacheSlots - 1);
-  return (size_t)(h & mask);
+  h ^= h >> 33;
+  h *= 0xff51afd7ed558ccdULL;
+  h ^= h >> 33;
+  h *= 0xc4ceb9fe1a85ec53ULL;
+  h ^= h >> 33;
+  return (size_t)h;
+}
+
+static inline size_t ple_ngram_cache_set_base(const StagedPleWorkspace& ws, size_t h) {
+  const size_t cap = (ws.cache_slots >= 4 && ws.cache_slots <= StagedPleWorkspace::kCacheSlots)
+                         ? ws.cache_slots
+                         : StagedPleWorkspace::kCacheSlots;
+  return h & (cap - 4);
+}
+
+static inline bool ple_ngram_cache_lookup(const StagedPleWorkspace& ws, int group, i64 tok, i64 c0, i64 c1,
+                                          size_t* out_hit_slot, size_t* out_victim_slot) {
+  const size_t h = ple_ngram_hash(tok, c0, c1);
+  const size_t base = ple_ngram_cache_set_base(ws, h);
+  size_t empty_way = (size_t)-1;
+  for (size_t w = 0; w < 4; ++w) {
+    const size_t s = base + w;
+    if (ws.ngram_cache_valid[group][s]) {
+      if (ws.ngram_cache_keys[group][s][0] == tok &&
+          ws.ngram_cache_keys[group][s][1] == c0 &&
+          ws.ngram_cache_keys[group][s][2] == c1) {
+        *out_hit_slot = s;
+        return true;
+      }
+    } else if (empty_way == (size_t)-1) {
+      empty_way = s;
+    }
+  }
+  *out_victim_slot = (empty_way != (size_t)-1) ? empty_way : (base + ((h >> 29) & 3));
+  return false;
+}
+
+struct PleCacheLayout {
+  explicit PleCacheLayout(const StagedPleWorkspace& ws)
+      : row_bytes(ple_head_row_bytes(ws.params.head_dim, ple_format(ws.params.pad_))),
+        heads{0, std::clamp(ws.params.heads_per_ngram, 0, ws.params.n_heads), ws.params.n_heads},
+        enabled(ws.ngram_cache_data && static_cast<size_t>(heads[2]) * row_bytes <= StagedPleWorkspace::kMaxRowBytes) {}
+
+  size_t Offset(int group) const { return static_cast<size_t>(heads[group]) * row_bytes; }
+  size_t Bytes(int group) const { return Offset(group + 1) - Offset(group); }
+  unsigned char* Slot(const StagedPleWorkspace& ws, int group, size_t slot) const {
+    return ws.ngram_cache_data + slot * StagedPleWorkspace::kMaxRowBytes + Offset(group);
+  }
+
+  int row_bytes;
+  int heads[3];
+  bool enabled;
+};
+
+template <typename OnMiss>
+static void visit_ple_cache_misses(const StagedPleWorkspace& ws, const PleCacheLayout& layout,
+                                   i64 tok, i64 c0, i64 c1, unsigned char* dst_row, OnMiss&& on_miss) {
+  for (int group = 0; group < 2; ++group) {
+    if (layout.Bytes(group) == 0) continue;
+    const i64 key_c0 = group == 0 ? 0 : c0;
+    size_t hit = 0, victim = 0;
+    if (layout.enabled && ple_ngram_cache_lookup(ws, group, tok, key_c0, c1, &hit, &victim)) {
+      memcpy(dst_row + layout.Offset(group), layout.Slot(ws, group, hit), layout.Bytes(group));
+    } else {
+      on_miss(group, key_c0, victim);
+    }
+  }
+}
+
+static void ple_ngram_cache_store(StagedPleWorkspace& ws, const PleCacheLayout& layout, int group, size_t slot,
+                                  i64 tok, i64 c0, i64 c1, const unsigned char* src_row) {
+  memcpy(layout.Slot(ws, group, slot), src_row + layout.Offset(group), layout.Bytes(group));
+  ws.ngram_cache_keys[group][slot][0] = tok;
+  ws.ngram_cache_keys[group][slot][1] = c0;
+  ws.ngram_cache_keys[group][slot][2] = c1;
+  ws.ngram_cache_valid[group][slot] = 1;
 }
 
 static inline void host_gather_ple_row(StagedPleWorkspace& ws, i64 tok, i64 s_c0, i64 s_c1, unsigned char* dst_fp8) {
@@ -613,107 +830,18 @@ static inline void host_gather_ple_row(StagedPleWorkspace& ws, i64 tok, i64 s_c0
   const PleParams& HP = ws.params;
   const i64 c1 = s_c1;
   const i64 c0 = (c1 == HP.eos) ? HP.eos : s_c0;
-  const int rb = ple_head_row_bytes(HP.head_dim, ple_format(HP.pad_));
-  const size_t total_bytes = (size_t)HP.n_heads * (size_t)rb;
-  size_t cache_slot = 0;
-  const bool use_cache = (ws.ngram_cache_data != nullptr && total_bytes <= StagedPleWorkspace::kMaxRowBytes);
-  if (use_cache) {
-    cache_slot = ple_ngram_cache_slot(ws, tok, c0, c1);
-    if (ws.ngram_cache_valid[cache_slot] &&
-        ws.ngram_cache_keys[cache_slot][0] == tok &&
-        ws.ngram_cache_keys[cache_slot][1] == c0 &&
-        ws.ngram_cache_keys[cache_slot][2] == c1) {
-      memcpy(dst_fp8, ws.ngram_cache_data + cache_slot * StagedPleWorkspace::kMaxRowBytes, total_bytes);
-      return;
+  const PleCacheLayout layout(ws);
+  visit_ple_cache_misses(ws, layout, tok, c0, c1, dst_fp8, [&](int group, i64 key_c0, size_t victim) {
+    for (int h = layout.heads[group]; h < layout.heads[group + 1]; ++h) {
+      memcpy(dst_fp8 + static_cast<size_t>(h) * layout.row_bytes, resolve_ple_head_ptr(HP, h, tok, c0, c1),
+             layout.row_bytes);
     }
-  }
-  for (int h = 0; h < HP.n_heads; ++h) {
-    memcpy(dst_fp8 + (size_t)h * (size_t)rb, resolve_ple_head_ptr(HP, h, tok, c0, c1), (size_t)rb);
-  }
-  if (use_cache) {
-    memcpy(ws.ngram_cache_data + cache_slot * StagedPleWorkspace::kMaxRowBytes, dst_fp8, total_bytes);
-    ws.ngram_cache_keys[cache_slot][0] = tok;
-    ws.ngram_cache_keys[cache_slot][1] = c0;
-    ws.ngram_cache_keys[cache_slot][2] = c1;
-    ws.ngram_cache_valid[cache_slot] = 1;
-  }
+    if (layout.enabled) ple_ngram_cache_store(ws, layout, group, victim, tok, key_c0, c1, dst_fp8);
+  });
 }
 
-static inline void host_gather_ple_rows_batch(StagedPleWorkspace& ws, int rows, const i64* d_toks, const i64* d_c0s,
-                                              const i64* d_c1s, unsigned char* fp8_base, size_t row_stride) {
-  const PleParams& HP = ws.params;
-  const int rb = ple_head_row_bytes(HP.head_dim, ple_format(HP.pad_));
-  const int nh = HP.n_heads;
-  const size_t total_bytes = (size_t)nh * (size_t)rb;
-  const bool use_cache = (ws.ngram_cache_data != nullptr && total_bytes <= StagedPleWorkspace::kMaxRowBytes);
-  const unsigned char* miss_srcs[256];
-  unsigned char* miss_dsts[256];
-#ifdef _WIN32
-  WIN32_MEMORY_RANGE_ENTRY ranges[256];
-#endif
-  int num_misses = 0;
-  int miss_rows[8];
-  size_t miss_slots[8];
-  i64 miss_c0s[8];
-  int num_miss_rows = 0;
-
-  for (int r = 0; r < rows; ++r) {
-    hook_gather();
-    const i64 tok = d_toks[r];
-    const i64 c1 = d_c1s[r];
-    const i64 c0 = (c1 == HP.eos) ? HP.eos : d_c0s[r];
-    unsigned char* dst_fp8 = fp8_base + (size_t)r * row_stride;
-    size_t cache_slot = 0;
-    if (use_cache) {
-      cache_slot = ple_ngram_cache_slot(ws, tok, c0, c1);
-      if (ws.ngram_cache_valid[cache_slot] &&
-          ws.ngram_cache_keys[cache_slot][0] == tok &&
-          ws.ngram_cache_keys[cache_slot][1] == c0 &&
-          ws.ngram_cache_keys[cache_slot][2] == c1) {
-        memcpy(dst_fp8, ws.ngram_cache_data + cache_slot * StagedPleWorkspace::kMaxRowBytes, total_bytes);
-        continue;
-      }
-    }
-    for (int h = 0; h < nh; ++h) {
-      const unsigned char* src = resolve_ple_head_ptr(HP, h, tok, c0, c1);
-      miss_srcs[num_misses] = src;
-      miss_dsts[num_misses] = dst_fp8 + (size_t)h * (size_t)rb;
-#ifdef _WIN32
-      ranges[num_misses] = {const_cast<unsigned char*>(src), (SIZE_T)rb};
-#endif
-      ++num_misses;
-    }
-    if (use_cache && num_miss_rows < 8) {
-      miss_rows[num_miss_rows] = r;
-      miss_slots[num_miss_rows] = cache_slot;
-      miss_c0s[num_miss_rows] = c0;
-      ++num_miss_rows;
-    }
-  }
-
-  if (num_misses > 0) {
-#ifdef _WIN32
-    // The gathered rows stay in the working set: they are clean file-backed pages that the memory manager trims under memory
-    // pressure, so aging them out with a VirtualUnlock call per row is not worth its cost on every step.
-    if (num_misses > 1) {
-      (void)PrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR)num_misses, ranges, 0);
-    }
-#endif
-    for (int k = 0; k < num_misses; ++k) {
-      memcpy(miss_dsts[k], miss_srcs[k], (size_t)rb);
-    }
-    for (int m = 0; m < num_miss_rows; ++m) {
-      const int r = miss_rows[m];
-      const size_t cache_slot = miss_slots[m];
-      memcpy(ws.ngram_cache_data + cache_slot * StagedPleWorkspace::kMaxRowBytes,
-             fp8_base + (size_t)r * row_stride, total_bytes);
-      ws.ngram_cache_keys[cache_slot][0] = d_toks[r];
-      ws.ngram_cache_keys[cache_slot][1] = miss_c0s[m];
-      ws.ngram_cache_keys[cache_slot][2] = d_c1s[r];
-      ws.ngram_cache_valid[cache_slot] = 1;
-    }
-  }
-}
+struct PleGatherPool;
+static PleGatherPool* get_ple_gather_pool_locked();
 
 struct PleGatherTask {
   StagedPleWorkspace* ws = nullptr;
@@ -721,6 +849,7 @@ struct PleGatherTask {
   i64 ctx0 = 0;
   i64 ctx1 = 0;
   int n = 0;
+  int span = 64;
   size_t row_stride = 0;
   unsigned char* dst_base = nullptr;
   std::atomic<int> next_row{0};
@@ -761,10 +890,9 @@ struct PleGatherPool {
   static void GatherSpans(PleGatherTask* t) {
     StagedPleWorkspace& ws = *t->ws;
     const PleParams& HP = ws.params;
-    const int rb = ple_head_row_bytes(HP.head_dim, ple_format(HP.pad_));
+    const PleCacheLayout layout(ws);
+    const int rb = layout.row_bytes;
     const int nh = HP.n_heads;
-    const size_t total_bytes = (size_t)nh * (size_t)rb;
-    const bool use_cache = (ws.ngram_cache_data != nullptr && total_bytes <= StagedPleWorkspace::kMaxRowBytes);
     // Locals, not thread_local: the caller of the pool is a host thread, and a thread_local with a destructor would leave that
     // destructor, which is code of this module, to run when the host thread exits, perhaps after the module was unloaded.
 #ifdef _WIN32
@@ -772,12 +900,12 @@ struct PleGatherPool {
 #endif
     std::vector<const unsigned char*> miss_srcs;
     std::vector<unsigned char*> miss_dsts;
-    constexpr int kSpan = 32;
+    const int span = t->span;
 
     while (true) {
-      const int i0 = t->next_row.fetch_add(kSpan, std::memory_order_relaxed);
+      const int i0 = t->next_row.fetch_add(span, std::memory_order_relaxed);
       if (i0 >= t->n) break;
-      const int i1 = (i0 + kSpan < t->n) ? (i0 + kSpan) : t->n;
+      const int i1 = (i0 + span < t->n) ? (i0 + span) : t->n;
 #ifdef QWEN38_PLANE_TEST_HOOKS
       if (t->fail_next_scratch.exchange(false)) throw std::bad_alloc();
 #endif
@@ -796,24 +924,16 @@ struct PleGatherPool {
         const i64 c0raw = i >= 2 ? t->h_toks[i - 2] : (i == 1 ? t->ctx1 : t->ctx0);
         const i64 c0 = (c1 == HP.eos) ? HP.eos : c0raw;
         unsigned char* dst_fp8 = t->dst_base + (size_t)i * t->row_stride;
-        if (use_cache) {
-          const size_t cache_slot = ple_ngram_cache_slot(ws, tok, c0, c1);
-          if (ws.ngram_cache_valid[cache_slot] &&
-              ws.ngram_cache_keys[cache_slot][0] == tok &&
-              ws.ngram_cache_keys[cache_slot][1] == c0 &&
-              ws.ngram_cache_keys[cache_slot][2] == c1) {
-            memcpy(dst_fp8, ws.ngram_cache_data + cache_slot * StagedPleWorkspace::kMaxRowBytes, total_bytes);
-            continue;
-          }
-        }
-        for (int h = 0; h < nh; ++h) {
-          const unsigned char* src = resolve_ple_head_ptr(HP, h, tok, c0, c1);
-          miss_srcs.push_back(src);
-          miss_dsts.push_back(dst_fp8 + (size_t)h * (size_t)rb);
+        visit_ple_cache_misses(ws, layout, tok, c0, c1, dst_fp8, [&](int group, i64, size_t) {
+          for (int h = layout.heads[group]; h < layout.heads[group + 1]; ++h) {
+            const unsigned char* src = resolve_ple_head_ptr(HP, h, tok, c0, c1);
+            miss_srcs.push_back(src);
+            miss_dsts.push_back(dst_fp8 + (size_t)h * (size_t)rb);
 #ifdef _WIN32
-          ranges.push_back({const_cast<unsigned char*>(src), (SIZE_T)rb});
+            ranges.push_back({const_cast<unsigned char*>(src), (SIZE_T)rb});
 #endif
-        }
+          }
+        });
       }
 
 #ifdef _WIN32
@@ -840,6 +960,11 @@ struct PleGatherPool {
     t.ctx0 = ctx0;
     t.ctx1 = ctx1;
     t.n = n;
+    const std::string env_span = read_ple_env("ORT_QWEN38_PLE_GATHER_SPAN");
+    if (!env_span.empty()) {
+      const int parsed_span = std::atoi(env_span.c_str());
+      if (parsed_span >= 8 && parsed_span <= 4096) t.span = parsed_span;
+    }
     t.row_stride = row_stride;
     t.dst_base = dst_base;
     t.next_row.store(0, std::memory_order_relaxed);
@@ -851,8 +976,8 @@ struct PleGatherPool {
     if (t.failed.load(std::memory_order_relaxed)) return cudaErrorMemoryAllocation;
 
     const PleParams& HP = ws.params;
-    const size_t total_bytes = (size_t)HP.n_heads * (size_t)ple_head_row_bytes(HP.head_dim, ple_format(HP.pad_));
-    if (ws.ngram_cache_data != nullptr && total_bytes <= StagedPleWorkspace::kMaxRowBytes) {
+    const PleCacheLayout layout(ws);
+    if (layout.enabled) {
       const int max_cache_rows = static_cast<int>(ws.cache_slots / 4);
       const int start_i = (n > max_cache_rows) ? (n - max_cache_rows) : 0;
       for (int i = start_i; i < n; ++i) {
@@ -860,13 +985,15 @@ struct PleGatherPool {
         const i64 c1 = i >= 1 ? h_toks[i - 1] : ctx1;
         const i64 c0raw = i >= 2 ? h_toks[i - 2] : (i == 1 ? ctx1 : ctx0);
         const i64 c0 = (c1 == HP.eos) ? HP.eos : c0raw;
-        const size_t cache_slot = ple_ngram_cache_slot(ws, tok, c0, c1);
-        memcpy(ws.ngram_cache_data + cache_slot * StagedPleWorkspace::kMaxRowBytes, dst_base + (size_t)i * row_stride,
-               total_bytes);
-        ws.ngram_cache_keys[cache_slot][0] = tok;
-        ws.ngram_cache_keys[cache_slot][1] = c0;
-        ws.ngram_cache_keys[cache_slot][2] = c1;
-        ws.ngram_cache_valid[cache_slot] = 1;
+        for (int group = 0; group < 2; ++group) {
+          if (layout.Bytes(group) == 0) continue;
+          const i64 key_c0 = group == 0 ? 0 : c0;
+          size_t hit_slot = 0, victim_slot = 0;
+          if (!ple_ngram_cache_lookup(ws, group, tok, key_c0, c1, &hit_slot, &victim_slot)) {
+            ple_ngram_cache_store(ws, layout, group, victim_slot, tok, key_c0, c1,
+                                  dst_base + static_cast<size_t>(i) * row_stride);
+          }
+        }
       }
     }
     return cudaSuccess;
@@ -890,32 +1017,178 @@ static PleGatherPool* get_ple_gather_pool_locked() {
   return g_ple_gather_pool;
 }
 
-// Stops and joins the gather workers. Caller holds g_staged_ple_mu, which every gather holds for its whole duration, so none is
-// in flight.
-static void stop_ple_gather_pool_locked() {
-  delete g_ple_gather_pool;  // ~ParallelPool() stops and joins the workers
-  g_ple_gather_pool = nullptr;
+#ifdef _WIN32
+// Dedicated small worker pool for decode verify PLE batch misses: avoids waking all prefill workers and
+// preempting the main thread while it launches the Target CUDA graph right after k_prep_fold_staged.
+// Uses a plain std::thread starter (not start_gather_thread) because decode batch gather falls back to
+// single-threaded prefetch on thread-start failure and must not consume QWEN38_PLANE_FAULT_THREAD_START.
+static std::mutex g_ple_decode_pool_mu;
+static std::shared_ptr<qwen38_plane::ParallelPool> g_ple_decode_pool;
+
+static std::shared_ptr<qwen38_plane::ParallelPool> get_ple_decode_pool() {
+  std::lock_guard<std::mutex> lock(g_ple_decode_pool_mu);
+  if (!g_ple_decode_pool) {
+    try {
+      const std::string v = read_ple_env("ORT_QWEN38_PLE_DECODE_WORKERS");
+      const int workers = std::clamp(v.empty() ? 4 : std::atoi(v.c_str()), 1, 12);
+      g_ple_decode_pool = std::make_shared<qwen38_plane::ParallelPool>(workers);
+    } catch (const std::bad_alloc&) {
+      return nullptr;
+    }
+  }
+  return g_ple_decode_pool;
+}
+
+static std::shared_ptr<qwen38_plane::ParallelPool> take_ple_decode_pool() {
+  std::lock_guard<std::mutex> lock(g_ple_decode_pool_mu);
+  return std::move(g_ple_decode_pool);
+}
+#endif
+struct PleBatchMisses {
+  int rows = 0;
+  int heads = 0;
+};
+
+// 4-way set-associative PLE batch gather for decode verify windows (rows <= 8) with batched PrefetchVirtualMemory.
+static PleBatchMisses host_gather_ple_rows_batch(StagedPleWorkspace& ws, int rows, const i64* d_toks, const i64* d_c0s,
+                                                const i64* d_c1s, unsigned char* fp8_base, size_t row_stride) {
+  const PleParams& HP = ws.params;
+  const PleCacheLayout layout(ws);
+  const int rb = layout.row_bytes;
+  constexpr int kMaxBatchRows = StagedPleWorkspace::kMaxBatchRows;
+  constexpr int kMaxBatchMisses = StagedPleWorkspace::kMaxBatchMisses;
+  const unsigned char** miss_srcs = ws.batch_miss_srcs;
+  unsigned char** miss_dsts = ws.batch_miss_dsts;
+#ifdef _WIN32
+  WIN32_MEMORY_RANGE_ENTRY* ranges = ws.batch_miss_ranges;
+#endif
+  int num_misses = 0;
+  struct CacheMiss {
+    int row;
+    int group;
+    i64 key_c0;
+  };
+  CacheMiss unfilled[2 * kMaxBatchRows];
+  int num_unfilled = 0;
+  PleBatchMisses misses;
+
+  for (int r = 0; r < rows; ++r) {
+    hook_gather();
+    const i64 tok = d_toks[r];
+    const i64 c1 = d_c1s[r];
+    const i64 c0 = (c1 == HP.eos) ? HP.eos : d_c0s[r];
+    unsigned char* dst_fp8 = fp8_base + (size_t)r * row_stride;
+    bool row_missed = false;
+    visit_ple_cache_misses(ws, layout, tok, c0, c1, dst_fp8, [&](int group, i64 key_c0, size_t) {
+      row_missed = true;
+      misses.heads += layout.heads[group + 1] - layout.heads[group];
+      for (int h = layout.heads[group]; h < layout.heads[group + 1]; ++h) {
+        const unsigned char* src = resolve_ple_head_ptr(HP, h, tok, c0, c1);
+        unsigned char* dst = dst_fp8 + static_cast<size_t>(h) * rb;
+        if (num_misses < kMaxBatchMisses) {
+          miss_srcs[num_misses] = src;
+          miss_dsts[num_misses] = dst;
+#ifdef _WIN32
+          ranges[num_misses] = {const_cast<unsigned char*>(src), (SIZE_T)rb};
+#endif
+          ++num_misses;
+        } else {
+          memcpy(dst, src, static_cast<size_t>(rb));
+        }
+      }
+      if (layout.enabled) unfilled[num_unfilled++] = {r, group, key_c0};
+    });
+    if (row_missed) ++misses.rows;
+  }
+
+  if (num_misses > 0) {
+    bool gathered_parallel = false;
+#ifdef _WIN32
+    static const int decode_mt_min = [] {
+      const std::string v = read_ple_env("ORT_QWEN38_PLE_DECODE_MT_MIN");
+      return v.empty() ? 16 : std::atoi(v.c_str());
+    }();
+    static const int decode_mt_slices = [] {
+      const std::string v = read_ple_env("ORT_QWEN38_PLE_DECODE_SLICES");
+      const int parsed = v.empty() ? 8 : std::atoi(v.c_str());
+      return std::clamp(parsed, 2, 32);
+    }();
+    if (decode_mt_min > 0 && num_misses >= decode_mt_min) {
+      if (auto pool = get_ple_decode_pool()) {
+        struct DecodeMissBatchCtx {
+          std::atomic<int> next_miss{0};
+          int slice{0};
+          int num_misses{0};
+          int rb{0};
+          WIN32_MEMORY_RANGE_ENTRY* ranges{nullptr};
+          unsigned char** miss_dsts{nullptr};
+          const unsigned char** miss_srcs{nullptr};
+        } ctx;
+        ctx.slice = std::max(4, (num_misses + decode_mt_slices - 1) / decode_mt_slices);
+        ctx.num_misses = num_misses;
+        ctx.rb = rb;
+        ctx.ranges = ranges;
+        ctx.miss_dsts = miss_dsts;
+        ctx.miss_srcs = miss_srcs;
+        const std::error_code ec = pool->Run([&ctx] {
+          while (true) {
+            const int m0 = ctx.next_miss.fetch_add(ctx.slice, std::memory_order_relaxed);
+            if (m0 >= ctx.num_misses) break;
+            const int m1 = std::min(ctx.num_misses, m0 + ctx.slice);
+            if (m1 - m0 > 1) {
+              (void)PrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR)(m1 - m0), ctx.ranges + m0, 0);
+            }
+            for (int k = m0; k < m1; ++k) {
+              memcpy(ctx.miss_dsts[k], ctx.miss_srcs[k], (size_t)ctx.rb);
+            }
+          }
+        });
+        gathered_parallel = !ec;
+      }
+    }
+    if (!gathered_parallel && num_misses > 1) {
+      (void)PrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR)num_misses, ranges, 0);
+    }
+#endif
+    if (!gathered_parallel) {
+      for (int k = 0; k < num_misses; ++k) {
+        memcpy(miss_dsts[k], miss_srcs[k], (size_t)rb);
+      }
+    }
+    for (int m = 0; m < num_unfilled; ++m) {
+      const auto [r, group, key_c0] = unfilled[m];
+      size_t hit = 0, victim = 0;
+      // A prior fill in this batch may have populated the same key or a different way in the same set.
+      if (!ple_ngram_cache_lookup(ws, group, d_toks[r], key_c0, d_c1s[r], &hit, &victim)) {
+        ple_ngram_cache_store(ws, layout, group, victim, d_toks[r], key_c0, d_c1s[r],
+                              fp8_base + static_cast<size_t>(r) * row_stride);
+      }
+    }
+  }
+  return misses;
 }
 
 // Finds the staged workspace of the table `P` (a registered host key or the device copy of its parameters). Returns nullptr
 // for a table that is not staged; *out_unregistered_staged is set when `P` is staged but was never registered, and *out_error
 // when the device parameters could not be read back (or, on a capturing stream, could not be told from a resident table's),
 // in which case nothing may be launched for `P`.
-static StagedPleWorkspace* resolve_staged_ple_workspace(const void* P, cudaStream_t stream, bool allow_sync,
-                                                        bool* out_unregistered_staged, cudaError_t* out_error) {
+static std::shared_ptr<StagedPleWorkspace> resolve_staged_ple_workspace(const void* P, cudaStream_t stream,
+                                                                        bool allow_sync,
+                                                                        bool* out_unregistered_staged,
+                                                                        cudaError_t* out_error) {
   *out_unregistered_staged = false;
   *out_error = cudaSuccess;
   if (P == nullptr) {
     if (g_last_staged_host_key != nullptr) {
       auto it = g_host_ple_workspaces.find(g_last_staged_host_key);
-      if (it != g_host_ple_workspaces.end()) return it->second.get();
+      if (it != g_host_ple_workspaces.end()) return it->second;
     }
     *out_unregistered_staged = true;
     return nullptr;
   }
   auto host_it = g_host_ple_workspaces.find(P);
   if (host_it != g_host_ple_workspaces.end()) {
-    return host_it->second.get();
+    return host_it->second;
   }
   auto dev_it = g_dev_to_host_ple.find(P);
   if (dev_it != g_dev_to_host_ple.end()) {
@@ -925,7 +1198,7 @@ static StagedPleWorkspace* resolve_staged_ple_workspace(const void* P, cudaStrea
     if (!allow_sync || g_host_ple_workspaces.size() == 1) {
       auto ws_it = g_host_ple_workspaces.find(dev_it->second);
       if (ws_it != g_host_ple_workspaces.end()) {
-        return ws_it->second.get();
+        return ws_it->second;
       }
       g_dev_to_host_ple.erase(dev_it);
     }
@@ -950,7 +1223,7 @@ static StagedPleWorkspace* resolve_staged_ple_workspace(const void* P, cudaStrea
     for (auto& kv : g_host_ple_workspaces) {
       if (memcmp(&kv.second->params, &dev_params, sizeof(PleParams)) == 0) {
         g_dev_to_host_ple[P] = kv.first;
-        return kv.second.get();
+        return kv.second;
       }
     }
     if (dev_params.n_shards > 0 && dev_params.n_shards <= 256) {
@@ -959,7 +1232,7 @@ static StagedPleWorkspace* resolve_staged_ple_workspace(const void* P, cudaStrea
         if (hp.n_shards == dev_params.n_shards &&
             memcmp(hp.shard_ptr, dev_params.shard_ptr, (size_t)dev_params.n_shards * sizeof(void*)) == 0) {
           g_dev_to_host_ple[P] = kv.first;
-          return kv.second.get();
+          return kv.second;
         }
       }
     }
@@ -969,7 +1242,7 @@ static StagedPleWorkspace* resolve_staged_ple_workspace(const void* P, cudaStrea
   if (dev_params.n_heads == 0 && dev_params.n_shards == 0 && g_host_ple_workspaces.size() == 1) {
     auto it = g_host_ple_workspaces.begin();
     g_dev_to_host_ple[P] = it->first;
-    return it->second.get();
+    return it->second;
   }
   g_dev_to_host_ple[P] = nullptr;
   return nullptr;
@@ -1060,6 +1333,7 @@ __global__ void k_prep_fold_staged(i64 capacity, int n_heads, int head_dim, floa
     ctx_out[2 * row + 0] = step.c1[row];
     ctx_out[2 * row + 1] = tok;
   }
+  if (ple_out == nullptr) return;
   const int total = n_heads * head_dim;
   const unsigned char* fp8_row = fp8_rows + (size_t)row * StagedPleWorkspace::kPrepRingRowBytes;
   __nv_bfloat16* out_row = ple_out + (size_t)row * total;
@@ -1757,18 +2031,131 @@ __global__ void k_embed_rows_int8(const int8_t* table, const float* row_scales, 
 #define QWEN38_PLANE_EXPORT
 #endif
 
-// Drops every staged table of the module, whichever loader registered it, and stops the gather workers. Caller holds
-// g_staged_ple_mu.
-static void release_all_staged_state_locked() {
-  stop_ple_gather_pool_locked();
-  // Each workspace drains the device that owns it, which may differ from one table to the next, before it frees its buffers.
+static inline uint16_t float_to_bf16_rne_host(float f) {
+  uint32_t u = 0;
+  memcpy(&u, &f, sizeof(u));
+  if ((u & 0x7fffffffU) > 0x7f800000U) return static_cast<uint16_t>((u >> 16) | 0x0040U);
+  u += 0x00007fffU + ((u >> 16) & 1U);
+  return static_cast<uint16_t>(u >> 16);
+}
+
+struct PleAsyncFoldJob {
+  std::mutex mu;
+  std::condition_variable cv;
+  bool done = false;
+  int rc = (int)cudaErrorUnknown;
+
+  void complete(int status) {
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      rc = status;
+      done = true;
+    }
+    cv.notify_all();
+  }
+
+  int wait() {
+    std::unique_lock<std::mutex> lk(mu);
+    cv.wait(lk, [this] { return done; });
+    return rc;
+  }
+};
+
+struct PleAsyncFoldWorker {
+  std::mutex mu;
+  std::condition_variable work_cv;
+  std::atomic<bool> stopping{false};
+  std::deque<std::function<void()>> queue;
+  std::thread worker;
+
+  PleAsyncFoldWorker() : worker(start_gather_thread([this] { loop(); })) {}
+
+  void loop() {
+    while (true) {
+      std::function<void()> task;
+      {
+        std::unique_lock<std::mutex> lk(mu);
+        work_cv.wait(lk, [this] { return !queue.empty() || stopping.load(std::memory_order_relaxed); });
+        if (queue.empty() && stopping.load(std::memory_order_relaxed)) break;
+        task = std::move(queue.front());
+        queue.pop_front();
+      }
+      task();
+    }
+  }
+
+  bool submit(std::function<void()> task) {
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      if (stopping.load(std::memory_order_relaxed)) return false;
+      queue.push_back(std::move(task));
+    }
+    work_cv.notify_one();
+    return true;
+  }
+
+  ~PleAsyncFoldWorker() {
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      stopping.store(true, std::memory_order_release);
+    }
+    work_cv.notify_all();
+    if (worker.joinable()) worker.join();
+  }
+};
+
+static PleAsyncFoldWorker* g_ple_async_worker = nullptr;
+
+static PleAsyncFoldWorker* get_ple_async_worker_locked(int* out_err) {
+  if (g_ple_async_worker == nullptr) {
+    try {
+      g_ple_async_worker = new PleAsyncFoldWorker();
+    } catch (const std::bad_alloc&) {
+      if (out_err) *out_err = (int)cudaErrorMemoryAllocation;
+      return nullptr;
+    } catch (const std::system_error&) {
+      if (out_err) *out_err = (int)cudaErrorOperatingSystem;
+      return nullptr;
+    }
+  }
+  return g_ple_async_worker;
+}
+
+// Detaches every staged table, the async fold worker, and the gather pool from the global registry under g_staged_ple_mu
+// so the caller can stop workers and drain devices without holding the registry lock.
+static void take_all_staged_state_locked(std::vector<std::shared_ptr<StagedPleWorkspace>>& removed,
+                                         PleAsyncFoldWorker*& async_worker_to_stop,
+                                         PleGatherPool*& pool_to_stop) {
+  async_worker_to_stop = g_ple_async_worker;
+  g_ple_async_worker = nullptr;
+  pool_to_stop = g_ple_gather_pool;
+  g_ple_gather_pool = nullptr;
+  removed.reserve(g_host_ple_workspaces.size());
   for (auto& kv : g_host_ple_workspaces) {
-    if (kv.second) kv.second->release(true);
+    if (kv.second) {
+      kv.second->retired.store(true, std::memory_order_release);
+      removed.push_back(std::move(kv.second));
+    }
   }
   g_host_ple_workspaces.clear();
   g_dev_to_host_ple.clear();
   g_last_staged_host_key = nullptr;
   hook_cleanup();
+}
+
+static void finish_release_staged_state_unlocked(std::vector<std::shared_ptr<StagedPleWorkspace>>& removed,
+                                                 PleAsyncFoldWorker* async_worker_to_stop,
+                                                 PleGatherPool* pool_to_stop) {
+  delete async_worker_to_stop;
+#ifdef _WIN32
+  auto decode_pool_to_stop = take_ple_decode_pool();
+  decode_pool_to_stop.reset();
+#endif
+  delete pool_to_stop;  // ~ParallelPool() stops and joins the workers
+  // Each workspace drains the device that owns it, which may differ from one table to the next, before it frees its buffers.
+  for (auto& ws : removed) {
+    if (ws) ws->release(true);
+  }
 }
 
 // A kernel launch that is rejected (bad launch configuration, no kernel image for the device, a failed lazy module load) is
@@ -1867,7 +2254,8 @@ static cudaError_t resolve_staged_ple_geometry(const void* P, cudaStream_t strea
   std::lock_guard<std::mutex> lock(g_staged_ple_mu);
   bool unregistered_staged = false;
   cudaError_t err = cudaSuccess;
-  StagedPleWorkspace* ws = resolve_staged_ple_workspace(P, stream, /*allow_sync=*/true, &unregistered_staged, &err);
+  std::shared_ptr<StagedPleWorkspace> ws =
+      resolve_staged_ple_workspace(P, stream, /*allow_sync=*/true, &unregistered_staged, &err);
   if (err != cudaSuccess) return err;
   if (unregistered_staged) return cudaErrorInvalidValue;
   if (ws != nullptr) {
@@ -1882,31 +2270,90 @@ static cudaError_t resolve_staged_ple_geometry(const void* P, cudaStream_t strea
 // the context in are read back once, as row 0 of the one-row form does; the PLE rows are gathered on the host and one block per
 // row prepares the rest, only row 0 getting the committed length. A step that fails returns its cudaError_t before it gathers
 // or launches anything, and a launch that the runtime rejects returns its error too.
+static void gather_staged_fold_rows(StagedPleWorkspace& ws, const StagedFoldRows& step, const i64* c0,
+                                    int rows, int gather_rows, unsigned char* host_rows) {
+  constexpr size_t kRowBytes = StagedPleWorkspace::kPrepRingRowBytes;
+  static const bool ple_timing = [] {
+    const std::string v = read_ple_env("QWEN38_PLE_TIMING");
+    return !v.empty() && v != "0";
+  }();
+  const auto tg0 = ple_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  const auto misses = host_gather_ple_rows_batch(ws, gather_rows, step.tok, c0, step.c1, host_rows, kRowBytes);
+  if (ple_timing) {
+    static std::mutex timing_mu;
+    static long long t_us = 0, n_calls = 0, n_rows = 0, miss_rows = 0, miss_heads = 0, t_max = 0;
+    const long long us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - tg0).count();
+    std::lock_guard<std::mutex> timing_lock(timing_mu);
+    t_us += us;
+    ++n_calls;
+    n_rows += gather_rows;
+    miss_rows += misses.rows;
+    miss_heads += misses.heads;
+    t_max = std::max(t_max, us);
+    if (n_calls % 128 == 0) {
+      fprintf(stderr, "PLE gather calls=%lld avg_us=%.1f max_us=%lld rows/call=%.2f miss_rows/call=%.2f miss_heads/call=%.2f\n",
+              n_calls, static_cast<double>(t_us) / n_calls, t_max, static_cast<double>(n_rows) / n_calls,
+              static_cast<double>(miss_rows) / n_calls, static_cast<double>(miss_heads) / n_calls);
+      t_us = n_calls = n_rows = miss_rows = miss_heads = t_max = 0;
+    }
+  }
+  if (gather_rows < rows) {
+    memset(host_rows + static_cast<size_t>(gather_rows) * kRowBytes, 0,
+           static_cast<size_t>(rows - gather_rows) * kRowBytes);
+  }
+}
+
 static int prep_staged_fold_rows(cudaStream_t stream, const void* P, int rows, const void* ctx_in, void* ctx_out,
                                  void* input_ids, void* position_ids, void* committed, void* past_pos, void* ple_out,
-                                 void* state) {
+                                 void* state, uint32_t* ready = nullptr, void** job = nullptr) {
   if (rows < 2 || rows > QWEN38_PLANE_MAX_PREP_ROWS) return (int)cudaErrorInvalidValue;
   constexpr int kSlots[QWEN38_PLANE_MAX_PREP_ROWS] = {0, 2, 8, 9, 10, 11, 12, 13};
   constexpr size_t kRowBytes = StagedPleWorkspace::kPrepRingRowBytes;
-  std::lock_guard<std::mutex> lock(g_staged_ple_mu);
+  std::unique_lock<std::mutex> lock(g_staged_ple_mu);
   bool unregistered_staged = false;
   cudaError_t err = cudaSuccess;
-  StagedPleWorkspace* ws = resolve_staged_ple_workspace(P, stream, /*allow_sync=*/true, &unregistered_staged, &err);
+  std::shared_ptr<StagedPleWorkspace> ws =
+      resolve_staged_ple_workspace(P, stream, /*allow_sync=*/true, &unregistered_staged, &err);
   if (err != cudaSuccess) return (int)err;
   if (unregistered_staged || ws == nullptr) return (int)cudaErrorInvalidValue;
-  err = ensure_staged_buffers(*ws, 0, 0);
+  std::unique_lock<std::mutex> ws_lock(ws->mu);
+  if (ws->retired.load(std::memory_order_acquire)) return (int)cudaErrorInvalidValue;
+  const int format = ple_format(ws->params.pad_);
+  if (job && (format != QWEN38_PLANE_PLE_FORMAT_Q8_0 || (ws->params.head_dim % 32) != 0 ||
+              ws->params.n_heads * ple_head_row_bytes(ws->params.head_dim, format) > kRowBytes)) {
+    return (int)cudaErrorNotSupported;
+  }
+  err = staged_bind_device(*ws);
+  if (err == cudaSuccess) err = ensure_staged_buffers(ws, 0, 0, lock, ws_lock);
+  if (err == cudaSuccess) err = staged_ensure_done_event(&ws->prep_done_event);
   if (err != cudaSuccess) return (int)err;
+  if (ws->prep_in_flight && ws->last_prep_stream != stream) {
+    err = cudaEventSynchronize(ws->prep_done_event);
+    if (err != cudaSuccess) {
+      cudaGetLastError();
+      return (int)err;
+    }
+    ws->prep_in_flight = false;
+  }
 
   // The words that the one-row form keeps a snapshot of are overwritten here, so that snapshot, a half-written one included,
   // must not be reused by a row that follows.
   ws->cached_state_ptr = nullptr;
   ws->cached_ctx_out_ptr = nullptr;
-  err = staged_copy_to_host(&ws->scalars[0], state, 14 * sizeof(i64), cudaMemcpyDeviceToHost, stream);
+  // Folded prep reads words 0..14 (including QWEN38_PLANE_CTL_ACTIVE_ROWS_WORD) and the two context-in words behind them.
+  constexpr size_t kFoldWords = QWEN38_PLANE_CTL_ACTIVE_ROWS_WORD + 1;
+  static_assert(kFoldWords == kStateWords && kFoldWords <= QWEN38_PLANE_CTL_WORDS_PER_SLOT,
+                "QWEN38_PLANE_STATE_MIN_WORDS must cover the folded control words through active verify rows");
+  static_assert(kFoldWords + 2 <= kScalarWords, "the control words and the context in must fit in the scalars");
+  err = staged_copy_to_host(&ws->scalars[0], state, kFoldWords * sizeof(i64), cudaMemcpyDeviceToHost, stream);
   if (err == cudaSuccess) {
-    err = staged_copy_to_host(&ws->scalars[14], ctx_in, 2 * sizeof(i64), cudaMemcpyDeviceToHost, stream);
+    err = staged_copy_to_host(&ws->scalars[kFoldWords], ctx_in, 2 * sizeof(i64), cudaMemcpyDeviceToHost, stream);
   }
   if (err == cudaSuccess) err = staged_stream_sync(stream);
   if (err != cudaSuccess) return (int)err;
+  if (ws->prep_in_flight && ws->last_prep_stream == stream) {
+    ws->prep_in_flight = false;
+  }
 
   // The rows of one step are contiguous in the ring. Writing over rows of earlier steps is safe: the wait above has retired
   // every kernel that read them.
@@ -1917,9 +2364,9 @@ static int prep_staged_fold_rows(cudaStream_t stream, const void* P, int rows, c
   const unsigned char* device_rows = ws->prep_ring_dev + first * kRowBytes;
 
   StagedFoldRows step{};
-  i64 h_c0s[8];
-  i64 c0 = ws->scalars[14];
-  i64 c1 = ws->scalars[15];
+  std::array<i64, QWEN38_PLANE_MAX_PREP_ROWS> h_c0s{};
+  i64 c0 = ws->scalars[kFoldWords];
+  i64 c1 = ws->scalars[kFoldWords + 1];
   for (int r = 0; r < rows; ++r) {
     const i64 tok = ws->scalars[kSlots[r]];
     step.tok[r] = tok;
@@ -1928,14 +2375,114 @@ static int prep_staged_fold_rows(cudaStream_t stream, const void* P, int rows, c
     c0 = c1;
     c1 = tok;
   }
-  host_gather_ple_rows_batch(*ws, rows, step.tok, h_c0s, step.c1, host_rows, kRowBytes);
+  const i64 active_cap = ws->scalars[QWEN38_PLANE_CTL_ACTIVE_ROWS_WORD];
+  const int gather_rows = (active_cap > 0 && active_cap < rows) ? static_cast<int>(active_cap) : rows;
+  if (!job) gather_staged_fold_rows(*ws, step, h_c0s.data(), rows, gather_rows, host_rows);
+  ++ws->gpu_submit_epoch;
   hook_launch();
   BeginLaunch();
   k_prep_fold_staged<<<rows, 1024, 0, stream>>>(ws->params.capacity, ws->params.n_heads, ws->params.head_dim,
-                                                ws->params.scale, ple_format(ws->params.pad_), step, ws->scalars[1],
+                                                ws->params.scale, format, step, ws->scalars[1],
                                                 device_rows, (i64*)ctx_out, (i64*)input_ids, (i64*)position_ids,
-                                                (int*)committed, (i64*)past_pos, (__nv_bfloat16*)ple_out, (i64*)state);
-  return LaunchStatus();
+                                                (int*)committed, (i64*)past_pos,
+                                                job ? nullptr : static_cast<__nv_bfloat16*>(ple_out), (i64*)state);
+  const int rc = LaunchStatus();
+  if (rc != 0) return rc;
+  if (!job) {
+    return (int)staged_record_done(ws->prep_done_event, stream, &ws->last_prep_stream, &ws->prep_in_flight);
+  }
+
+  // The stream sync above has retired every consumer of this flag from the previous step.
+  std::atomic_ref<uint32_t>(*ready).store(0, std::memory_order_release);
+  int worker_err = (int)cudaErrorOperatingSystem;
+  PleAsyncFoldWorker* worker = get_ple_async_worker_locked(&worker_err);
+  if (!worker) {
+    std::atomic_ref<uint32_t>(*ready).store(1, std::memory_order_release);
+    return worker_err;
+  }
+  try {
+    auto job_state = std::make_shared<PleAsyncFoldJob>();
+    auto holder = std::make_unique<std::shared_ptr<PleAsyncFoldJob>>(job_state);
+    // Capture ws by shared_ptr and synchronize on ws->mu (never g_staged_ple_mu) so teardown of another model's workspace
+    // cannot deadlock with this worker via cudaDeviceSynchronize().
+    const bool submitted = worker->submit([worker, job_state, ws_ref = ws, step, h_c0s, gather_rows, rows, ready, ple_out]() {
+      int rc = (int)cudaErrorUnknown;
+      struct Notify {
+        uint32_t* word;
+        void signal() noexcept {
+          if (word) {
+            std::atomic_ref<uint32_t>(*word).store(1, std::memory_order_release);
+            word = nullptr;
+          }
+        }
+        ~Notify() { signal(); }
+      } notify{ready};
+      try {
+        std::unique_lock<std::mutex> guard(ws_ref->mu, std::defer_lock);
+        while (!guard.try_lock()) {
+          if (worker->stopping.load(std::memory_order_acquire)) {
+            notify.signal();
+            job_state->complete((int)cudaErrorUnknown);
+            return;
+          }
+          std::this_thread::yield();
+        }
+        if (ws_ref->retired.load(std::memory_order_acquire) || !ws_ref->ngram_cache_data) {
+          guard.unlock();
+          notify.signal();
+          job_state->complete((int)cudaErrorInvalidValue);
+          return;
+        }
+        if (const cudaError_t fault = hook_fault(QWEN38_PLANE_FAULT_GATHER_SCRATCH); fault != cudaSuccess) {
+          guard.unlock();
+          notify.signal();
+          job_state->complete((int)fault);
+          return;
+        }
+        alignas(64) unsigned char staging[QWEN38_PLANE_MAX_PREP_ROWS * kRowBytes];
+        gather_staged_fold_rows(*ws_ref, step, h_c0s.data(), rows, gather_rows, staging);
+        auto* dst16 = static_cast<uint16_t*>(ple_out);
+        const int blocks = ws_ref->params.n_heads * ws_ref->params.head_dim / 32;
+        for (int r = 0; r < rows; ++r) {
+          const auto* src = staging + static_cast<size_t>(r) * kRowBytes;
+          for (int b = 0; b < blocks; ++b, src += 34) {
+            __half_raw h{};
+            h.x = static_cast<uint16_t>(src[0] | (src[1] << 8));
+            const float d = __half2float(__half(h));
+            const auto* qs = reinterpret_cast<const int8_t*>(src + 2);
+            for (int q = 0; q < 32; q += 8) {
+              dst16[0] = float_to_bf16_rne_host(d * static_cast<float>(qs[q + 0]));
+              dst16[1] = float_to_bf16_rne_host(d * static_cast<float>(qs[q + 1]));
+              dst16[2] = float_to_bf16_rne_host(d * static_cast<float>(qs[q + 2]));
+              dst16[3] = float_to_bf16_rne_host(d * static_cast<float>(qs[q + 3]));
+              dst16[4] = float_to_bf16_rne_host(d * static_cast<float>(qs[q + 4]));
+              dst16[5] = float_to_bf16_rne_host(d * static_cast<float>(qs[q + 5]));
+              dst16[6] = float_to_bf16_rne_host(d * static_cast<float>(qs[q + 6]));
+              dst16[7] = float_to_bf16_rne_host(d * static_cast<float>(qs[q + 7]));
+              dst16 += 8;
+            }
+          }
+        }
+        rc = (int)cudaSuccess;
+      } catch (...) {
+        rc = (int)cudaErrorUnknown;
+      }
+      notify.signal();
+      job_state->complete(rc);
+    });
+    if (!submitted) {
+      std::atomic_ref<uint32_t>(*ready).store(1, std::memory_order_release);
+      return (int)cudaErrorOperatingSystem;
+    }
+    *job = holder.release();
+    return (int)cudaSuccess;
+  } catch (const std::bad_alloc&) {
+    std::atomic_ref<uint32_t>(*ready).store(1, std::memory_order_release);
+    return (int)cudaErrorMemoryAllocation;
+  } catch (const std::system_error&) {
+    std::atomic_ref<uint32_t>(*ready).store(1, std::memory_order_release);
+    return (int)cudaErrorOperatingSystem;
+  }
 }
 
 extern "C" {
@@ -1943,6 +2490,24 @@ QWEN38_PLANE_EXPORT int qwen38_plane_abi_version(void) { return QWEN38_PLANE_ABI
 QWEN38_PLANE_EXPORT int qwen38_plane_sizeof_ple_params(void) { return (int)sizeof(PleParams); }
 // Optional export: what this build implements beyond the mandatory symbols (see the capabilities in qwen38_plane_abi.h).
 QWEN38_PLANE_EXPORT unsigned long long qwen38_plane_capabilities(void) { return QWEN38_PLANE_ALL_CAPABILITIES; }
+
+QWEN38_PLANE_EXPORT int qwen38_plane_prep_fold_async(void* s, const void* P, int rows, const void* ctx_in,
+                                                    void* ctx_out, void* input_ids, void* position_ids, void* committed,
+                                                    void* past_pos, void* state, void* mapped_ple, uint32_t* ready,
+                                                    void** job) {
+  if (!s || !P || !ctx_in || !ctx_out || !input_ids || !position_ids || !past_pos ||
+      !state || !mapped_ple || !ready || !job) return (int)cudaErrorInvalidValue;
+  *job = nullptr;
+  return prep_staged_fold_rows(static_cast<cudaStream_t>(s), P, rows, ctx_in, ctx_out, input_ids, position_ids,
+                               committed, past_pos, mapped_ple, state, ready, job);
+}
+
+QWEN38_PLANE_EXPORT int qwen38_plane_finish_fold_async(void* job) {
+  if (!job) return (int)cudaSuccess;
+  std::unique_ptr<std::shared_ptr<PleAsyncFoldJob>> holder(
+      static_cast<std::shared_ptr<PleAsyncFoldJob>*>(job));
+  return (*holder)->wait();
+}
 
 // The staged tables live in this module and the module is shared by every loader of the library file, so the state is
 // released by the last loader to detach, not by whichever loader is destroyed first.
@@ -1952,35 +2517,69 @@ QWEN38_PLANE_EXPORT void qwen38_plane_attach(void) {
 }
 
 QWEN38_PLANE_EXPORT void qwen38_plane_detach(void) {
-  std::lock_guard<std::mutex> lock(g_staged_ple_mu);
-  if (g_attached_loaders > 0 && --g_attached_loaders == 0) {
-    release_all_staged_state_locked();
+  std::vector<std::shared_ptr<StagedPleWorkspace>> removed;
+  PleAsyncFoldWorker* async_worker_to_stop = nullptr;
+  PleGatherPool* pool_to_stop = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(g_staged_ple_mu);
+    if (g_attached_loaders > 0 && --g_attached_loaders == 0) {
+      take_all_staged_state_locked(removed, async_worker_to_stop, pool_to_stop);
+    }
   }
+  finish_release_staged_state_unlocked(removed, async_worker_to_stop, pool_to_stop);
 }
 
 // Explicit teardown of all staged tables of the module (every loader's); loaders do not call it from their destructors.
 QWEN38_PLANE_EXPORT void qwen38_plane_release_ple_workspace(void) {
-  std::lock_guard<std::mutex> lock(g_staged_ple_mu);
-  release_all_staged_state_locked();
+  std::vector<std::shared_ptr<StagedPleWorkspace>> removed;
+  PleAsyncFoldWorker* async_worker_to_stop = nullptr;
+  PleGatherPool* pool_to_stop = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(g_staged_ple_mu);
+    take_all_staged_state_locked(removed, async_worker_to_stop, pool_to_stop);
+  }
+  finish_release_staged_state_unlocked(removed, async_worker_to_stop, pool_to_stop);
 }
 
 QWEN38_PLANE_EXPORT void qwen38_plane_unset_ple_host_params(const void* params) {
   if (params == nullptr) return;
-  std::lock_guard<std::mutex> lock(g_staged_ple_mu);
-  for (auto it = g_dev_to_host_ple.begin(); it != g_dev_to_host_ple.end();) {
-    if (it->first == params || it->second == params) {
-      it = g_dev_to_host_ple.erase(it);
-    } else {
-      ++it;
+  for (;;) {
+    std::shared_ptr<PleAsyncFoldJob> pending_prefetch;
+    std::shared_ptr<StagedPleWorkspace> removed;
+    {
+      std::lock_guard<std::mutex> lock(g_staged_ple_mu);
+      auto it = g_host_ple_workspaces.find(params);
+      if (it != g_host_ple_workspaces.end() && it->second && it->second->prefetch_job) {
+        pending_prefetch = it->second->prefetch_job;
+      } else {
+        for (auto dit = g_dev_to_host_ple.begin(); dit != g_dev_to_host_ple.end();) {
+          if (dit->first == params || dit->second == params) {
+            dit = g_dev_to_host_ple.erase(dit);
+          } else {
+            ++dit;
+          }
+        }
+        if (it != g_host_ple_workspaces.end()) {
+          removed = std::move(it->second);
+          if (removed) removed->retired.store(true, std::memory_order_release);
+          g_host_ple_workspaces.erase(it);
+        }
+        if (g_last_staged_host_key == params) {
+          g_last_staged_host_key = g_host_ple_workspaces.empty() ? nullptr : g_host_ple_workspaces.begin()->first;
+        }
+      }
     }
-  }
-  auto it = g_host_ple_workspaces.find(params);
-  if (it != g_host_ple_workspaces.end()) {
-    if (it->second) it->second->release(true);
-    g_host_ple_workspaces.erase(it);
-  }
-  if (g_last_staged_host_key == params) {
-    g_last_staged_host_key = g_host_ple_workspaces.empty() ? nullptr : g_host_ple_workspaces.begin()->first;
+    if (removed) {
+      removed->release(true);
+      return;
+    }
+    if (!pending_prefetch) return;
+    pending_prefetch->wait();
+    std::lock_guard<std::mutex> lock(g_staged_ple_mu);
+    auto it = g_host_ple_workspaces.find(params);
+    if (it != g_host_ple_workspaces.end() && it->second && it->second->prefetch_job == pending_prefetch) {
+      it->second->prefetch_job.reset();
+    }
   }
 }
 
@@ -1990,24 +2589,48 @@ QWEN38_PLANE_EXPORT void qwen38_plane_set_ple_host_params(const void* params) {
     return;
   }
   const PleParams* hp = static_cast<const PleParams*>(params);
-  std::lock_guard<std::mutex> lock(g_staged_ple_mu);
-  g_dev_to_host_ple.clear();
-  if (ple_is_staged(hp->pad_)) {
-    auto& ws = g_host_ple_workspaces[params];
-    if (!ws) {
-      ws = std::make_unique<StagedPleWorkspace>();
+  for (;;) {
+    std::shared_ptr<PleAsyncFoldJob> pending_prefetch;
+    std::shared_ptr<StagedPleWorkspace> removed;
+    {
+      std::lock_guard<std::mutex> lock(g_staged_ple_mu);
+      auto existing = g_host_ple_workspaces.find(params);
+      if (existing != g_host_ple_workspaces.end() && existing->second && existing->second->prefetch_job) {
+        pending_prefetch = existing->second->prefetch_job;
+      } else {
+        g_dev_to_host_ple.clear();
+        if (ple_is_staged(hp->pad_)) {
+          auto& ws = g_host_ple_workspaces[params];
+          if (!ws) {
+            ws = std::make_shared<StagedPleWorkspace>();
+          }
+          std::lock_guard<std::mutex> ws_lock(ws->mu);
+          ws->params = *hp;
+          ws->reset_cache();
+          ++ws->gpu_submit_epoch;
+          g_last_staged_host_key = params;
+        } else {
+          if (existing != g_host_ple_workspaces.end()) {
+            removed = std::move(existing->second);
+            if (removed) removed->retired.store(true, std::memory_order_release);
+            g_host_ple_workspaces.erase(existing);
+          }
+          if (g_last_staged_host_key == params) {
+            g_last_staged_host_key = g_host_ple_workspaces.empty() ? nullptr : g_host_ple_workspaces.begin()->first;
+          }
+        }
+      }
     }
-    ws->params = *hp;
-    ws->reset_cache();
-    g_last_staged_host_key = params;
-  } else {
+    if (removed) {
+      removed->release(true);
+      return;
+    }
+    if (!pending_prefetch) return;
+    pending_prefetch->wait();
+    std::lock_guard<std::mutex> lock(g_staged_ple_mu);
     auto it = g_host_ple_workspaces.find(params);
-    if (it != g_host_ple_workspaces.end()) {
-      if (it->second) it->second->release(true);
-      g_host_ple_workspaces.erase(it);
-    }
-    if (g_last_staged_host_key == params) {
-      g_last_staged_host_key = g_host_ple_workspaces.empty() ? nullptr : g_host_ple_workspaces.begin()->first;
+    if (it != g_host_ple_workspaces.end() && it->second && it->second->prefetch_job == pending_prefetch) {
+      it->second->prefetch_job.reset();
     }
   }
 }
@@ -2040,12 +2663,13 @@ QWEN38_PLANE_EXPORT int qwen38_plane_prep(void* s, const void* P, const void* to
     return LaunchStatus();
   }
   {
-    std::lock_guard<std::mutex> lock(g_staged_ple_mu);
+    std::unique_lock<std::mutex> lock(g_staged_ple_mu);
     cudaStream_t stream = (cudaStream_t)s;
     const bool allow_sync = !(pos_add >= 1 && pos_add <= 7 && state != nullptr);
     bool unregistered_staged = false;
     cudaError_t err = cudaSuccess;
-    StagedPleWorkspace* ws = resolve_staged_ple_workspace(P, stream, allow_sync, &unregistered_staged, &err);
+    std::shared_ptr<StagedPleWorkspace> ws =
+        resolve_staged_ple_workspace(P, stream, allow_sync, &unregistered_staged, &err);
     if (err != cudaSuccess) {
       return (int)err;
     }
@@ -2053,12 +2677,16 @@ QWEN38_PLANE_EXPORT int qwen38_plane_prep(void* s, const void* P, const void* to
       return (int)cudaErrorInvalidValue;
     }
     if (ws != nullptr) {
+      std::unique_lock<std::mutex> ws_lock(ws->mu);
+      if (ws->retired.load(std::memory_order_acquire)) {
+        return (int)cudaErrorInvalidValue;
+      }
       if (staged_stream_is_capturing(stream)) {
         return (int)cudaErrorStreamCaptureUnsupported;
       }
       err = staged_bind_device(*ws);
       if (err == cudaSuccess) {
-        err = ensure_staged_buffers(*ws, 0, 0);
+        err = ensure_staged_buffers(ws, 0, 0, lock, ws_lock);
       }
       if (err == cudaSuccess) {
         err = staged_ensure_done_event(&ws->prep_done_event);
@@ -2154,6 +2782,7 @@ QWEN38_PLANE_EXPORT int qwen38_plane_prep(void* s, const void* P, const void* to
       if (launch_err != 0) {
         return launch_err;
       }
+      ++ws->gpu_submit_epoch;
       return (int)staged_record_done(ws->prep_done_event, stream, &ws->last_prep_stream, &ws->prep_in_flight);
     }
   }
@@ -2206,90 +2835,272 @@ QWEN38_PLANE_EXPORT void qwen38_plane_or_status(void* s, const void* st, int nst
   ParkLaunchStatus((cudaStream_t)s);
 }
 
+static const void* lookup_staged_host_key_locked(const void* P) {
+  if (P == nullptr) return g_last_staged_host_key;
+  auto it_h = g_host_ple_workspaces.find(P);
+  if (it_h != g_host_ple_workspaces.end() && it_h->second) return it_h->first;
+  auto it_d = g_dev_to_host_ple.find(P);
+  if (it_d != g_dev_to_host_ple.end() && it_d->second != nullptr) return it_d->second;
+  return nullptr;
+}
+
 /* ---- fast prefill kernels: batched PLE rows, dense -> packed state hand-off ---- */
+// Best-effort async prefill host PLE prefetch for the next chunk while the current chunk executes on GPU.
+// Gathers directly into ws->prefill_fp8 once any in-flight k_ple_rows_staged has finished reading it.
+QWEN38_PLANE_EXPORT int qwen38_plane_prefetch_ple_rows(const void* P, const int64_t* host_tokens, int n, int64_t ctx0,
+                                                       int64_t ctx1) {
+  if (!P || !host_tokens || n < 32) return 0;
+  // Drain any previous prefetch job outside g_staged_ple_mu without clearing ws->prefetch_job until wait() completes.
+  for (;;) {
+    std::shared_ptr<PleAsyncFoldJob> prev_job;
+    const void* host_key = nullptr;
+    {
+      std::unique_lock<std::mutex> lock(g_staged_ple_mu);
+      host_key = lookup_staged_host_key_locked(P);
+      if (!host_key) return 0;
+      auto it_ws = g_host_ple_workspaces.find(host_key);
+      if (it_ws == g_host_ple_workspaces.end() || !it_ws->second) return 0;
+      std::shared_ptr<StagedPleWorkspace> ws = it_ws->second;
+      if (ws->prefetch_job) {
+        prev_job = ws->prefetch_job;
+      } else {
+        std::unique_lock<std::mutex> ws_lock(ws->mu);
+        if (ws->retired.load(std::memory_order_acquire)) return 0;
+        const size_t total =
+            (size_t)ws->params.n_heads * (size_t)ple_head_row_bytes(ws->params.head_dim, ple_format(ws->params.pad_));
+        cudaError_t err = staged_bind_device(*ws);
+        bool retry_drain = false;
+        if (err == cudaSuccess) {
+          err = ensure_staged_buffers(ws, (size_t)n, total, lock, ws_lock, &retry_drain);
+        }
+        if (retry_drain) {
+          prev_job = ws->prefetch_job;
+        } else {
+          if (err == cudaSuccess && ws->prefill_in_flight && ws->prefill_done_event) {
+            err = cudaEventSynchronize(ws->prefill_done_event);
+            if (err == cudaSuccess) ws->prefill_in_flight = false;
+          }
+          if (err != cudaSuccess) {
+            cudaGetLastError();
+            return (int)err;
+          }
+          int worker_err = (int)cudaErrorOperatingSystem;
+          PleAsyncFoldWorker* worker = get_ple_async_worker_locked(&worker_err);
+          if (!worker) return worker_err;
+          try {
+            ws->invalidate_prefetch();
+            ws->prefetch_tokens.assign(host_tokens, host_tokens + n);
+            ws->prefetch_ctx0 = ctx0;
+            ws->prefetch_ctx1 = ctx1;
+            ws->prefetch_n = n;
+            ws->prefetch_row_bytes = total;
+            const uint64_t gen = ++ws->prefetch_gen;
+            ++ws->gpu_submit_epoch;
+            auto job = std::make_shared<PleAsyncFoldJob>();
+            ws->prefetch_job = job;
+            const bool submitted = worker->submit([worker, job, host_key, ws_ref = ws, gen, n, ctx0, ctx1, total]() {
+              int rc = (int)cudaErrorUnknown;
+              try {
+                std::unique_lock<std::mutex> guard(g_staged_ple_mu, std::defer_lock);
+                while (!guard.try_lock()) {
+                  if (worker->stopping.load(std::memory_order_acquire)) {
+                    job->complete((int)cudaErrorUnknown);
+                    return;
+                  }
+                  std::this_thread::yield();
+                }
+                const auto it = g_host_ple_workspaces.find(host_key);
+                if (it == g_host_ple_workspaces.end() || it->second != ws_ref) {
+                  job->complete((int)cudaErrorInvalidValue);
+                  return;
+                }
+                std::lock_guard<std::mutex> ws_guard(ws_ref->mu);
+                if (ws_ref->retired.load(std::memory_order_acquire) || ws_ref->prefetch_job != job ||
+                    ws_ref->prefetch_gen != gen || ws_ref->prefetch_n != n || ws_ref->prefetch_row_bytes != total ||
+                    ws_ref->prefetch_ctx0 != ctx0 || ws_ref->prefetch_ctx1 != ctx1 ||
+                    ws_ref->prefetch_tokens.size() != static_cast<size_t>(n) || ws_ref->prefill_fp8 == nullptr) {
+                  job->complete((int)cudaErrorInvalidValue);
+                  return;
+                }
+                PleGatherPool* gather_pool = get_ple_gather_pool_locked();
+                const cudaError_t gerr =
+                    gather_pool != nullptr
+                        ? gather_pool->run(*ws_ref, ws_ref->prefetch_tokens.data(), ctx0, ctx1, n, ws_ref->prefill_fp8,
+                                           total)
+                        : cudaErrorMemoryAllocation;
+                if (gerr == cudaSuccess) {
+                  ws_ref->prefetch_valid = true;
+                } else {
+                  ws_ref->invalidate_prefetch();
+                }
+                rc = (int)gerr;
+              } catch (...) {
+                rc = (int)cudaErrorUnknown;
+              }
+              job->complete(rc);
+            });
+            if (!submitted) {
+              ws->prefetch_job.reset();
+              ws->invalidate_prefetch();
+              return (int)cudaErrorOperatingSystem;
+            }
+            return 0;
+          } catch (const std::bad_alloc&) {
+            ws->prefetch_job.reset();
+            ws->invalidate_prefetch();
+            return (int)cudaErrorMemoryAllocation;
+          }
+        }
+      }
+    }
+    prev_job->wait();
+    std::lock_guard<std::mutex> lock(g_staged_ple_mu);
+    auto it_ws = g_host_ple_workspaces.find(host_key);
+    if (it_ws != g_host_ple_workspaces.end() && it_ws->second && it_ws->second->prefetch_job == prev_job) {
+      it_ws->second->prefetch_job.reset();
+    }
+  }
+}
+
 QWEN38_PLANE_EXPORT int qwen38_plane_ple_rows(void* s, const void* P, const void* tokens, int n, const void* ctx_in, void* ctx_out,
                                               void* ple_out) {
   if (n <= 0) return 0;
-  {
+  for (;;) {
+    std::shared_ptr<PleAsyncFoldJob> pending_prefetch;
+    const void* pending_host_key = nullptr;
+    {
+      std::unique_lock<std::mutex> lock(g_staged_ple_mu);
+      if (const void* host_key = lookup_staged_host_key_locked(P)) {
+        auto it_ws = g_host_ple_workspaces.find(host_key);
+        if (it_ws != g_host_ple_workspaces.end() && it_ws->second && it_ws->second->prefetch_job) {
+          pending_prefetch = it_ws->second->prefetch_job;
+          pending_host_key = host_key;
+        }
+      }
+      if (!pending_prefetch) {
+        cudaStream_t stream = (cudaStream_t)s;
+        bool unregistered_staged = false;
+        cudaError_t err = cudaSuccess;
+        std::shared_ptr<StagedPleWorkspace> ws =
+            resolve_staged_ple_workspace(P, stream, /*allow_sync=*/true, &unregistered_staged, &err);
+        if (err != cudaSuccess) {
+          return (int)err;
+        }
+        if (unregistered_staged) {
+          return (int)cudaErrorInvalidValue;
+        }
+        if (ws != nullptr) {
+          std::unique_lock<std::mutex> ws_lock(ws->mu);
+          if (ws->retired.load(std::memory_order_acquire)) {
+            return (int)cudaErrorInvalidValue;
+          }
+          const void* ws_host_key = lookup_staged_host_key_locked(P);
+          // If P was an uncached device descriptor resolved for the first time above, drain its prefetch_job too.
+          if (ws->prefetch_job) {
+            pending_prefetch = ws->prefetch_job;
+            pending_host_key = ws_host_key;
+          } else {
+            if (staged_stream_is_capturing(stream)) {
+              return (int)cudaErrorStreamCaptureUnsupported;
+            }
+            const size_t total = (size_t)ws->params.n_heads *
+                                 (size_t)ple_head_row_bytes(ws->params.head_dim, ple_format(ws->params.pad_));
+            err = staged_bind_device(*ws);
+            bool retry_drain = false;
+            if (err == cudaSuccess) {
+              err = ensure_staged_buffers(ws, (size_t)n, total, lock, ws_lock, &retry_drain);
+            }
+            if (retry_drain) {
+              pending_prefetch = ws->prefetch_job;
+              pending_host_key = ws_host_key;
+            } else {
+              if (err == cudaSuccess) {
+                err = staged_ensure_done_event(&ws->prefill_done_event);
+              }
+              if (err != cudaSuccess) {
+                return (int)err;
+              }
+              if (ws->prefill_in_flight && ws->last_prefill_stream != stream) {
+                err = cudaEventSynchronize(ws->prefill_done_event);
+                if (err != cudaSuccess) {
+                  cudaGetLastError();
+                  return (int)err;
+                }
+                ws->prefill_in_flight = false;
+              }
+              // The context words land in scalars[2..3], which the snapshot of a fold in progress keeps its draft token in.
+              ws->invalidate_fold_snapshot();
+              err = staged_copy_to_host(ws->prefill_tokens, tokens, (size_t)n * sizeof(i64), cudaMemcpyDeviceToHost, stream);
+              if (err == cudaSuccess) {
+                err = staged_copy_to_host(&ws->scalars[2], ctx_in, 2 * sizeof(i64), cudaMemcpyDeviceToHost, stream);
+              }
+              if (err == cudaSuccess) {
+                err = staged_stream_sync(stream);
+              }
+              if (err != cudaSuccess) {
+                return (int)err;
+              }
+              ws->prefill_in_flight = false;
+              const i64* h_toks = ws->prefill_tokens;
+              const i64 ctx0 = ws->scalars[2];
+              const i64 ctx1 = ws->scalars[3];
+              const bool prefetch_hit =
+                  ws->prefetch_valid && ws->prefetch_n == n && ws->prefetch_row_bytes == total &&
+                  ws->prefetch_ctx0 == ctx0 && ws->prefetch_ctx1 == ctx1 &&
+                  ws->prefetch_tokens.size() == static_cast<size_t>(n) &&
+                  memcmp(ws->prefetch_tokens.data(), h_toks, static_cast<size_t>(n) * sizeof(i64)) == 0;
+              ws->invalidate_prefetch();
+              if (prefetch_hit) {
+                hook_gather(n);
+              } else if (n >= 32) {
+                PleGatherPool* gather_pool = get_ple_gather_pool_locked();
+                err = gather_pool != nullptr ? gather_pool->run(*ws, h_toks, ctx0, ctx1, n, ws->prefill_fp8, total)
+                                             : cudaErrorMemoryAllocation;
+                if (err != cudaSuccess) {
+                  return (int)err;
+                }
+                hook_gather(n);
+              } else {
+                for (int i = 0; i < n; ++i) {
+                  const i64 tok = h_toks[i];
+                  const i64 c1 = i >= 1 ? h_toks[i - 1] : ctx1;
+                  const i64 c0raw = i >= 2 ? h_toks[i - 2] : (i == 1 ? ctx1 : ctx0);
+                  host_gather_ple_row(*ws, tok, c0raw, c1, ws->prefill_fp8 + (size_t)i * total);
+                }
+              }
+              const i64 last_tok = h_toks[n - 1];
+              const i64 last_c1 = n >= 2 ? h_toks[n - 2] : ctx1;
+              hook_launch();
+              BeginLaunch();
+              k_ple_rows_staged<<<n, 1024, 0, stream>>>(ws->params.n_heads, ws->params.head_dim, ws->params.scale,
+                                                        ple_format(ws->params.pad_), ws->prefill_fp8_dev, n, last_c1, last_tok,
+                                                        (i64*)ctx_out, (__nv_bfloat16*)ple_out);
+              const int launch_err = LaunchStatus();
+              if (launch_err != 0) {
+                return launch_err;
+              }
+              ++ws->gpu_submit_epoch;
+              return (int)staged_record_done(ws->prefill_done_event, stream, &ws->last_prefill_stream, &ws->prefill_in_flight);
+            }
+          }
+        } else {
+          break;
+        }
+      }
+    }
+    pending_prefetch->wait();
     std::lock_guard<std::mutex> lock(g_staged_ple_mu);
-    cudaStream_t stream = (cudaStream_t)s;
-    bool unregistered_staged = false;
-    cudaError_t err = cudaSuccess;
-    StagedPleWorkspace* ws = resolve_staged_ple_workspace(P, stream, /*allow_sync=*/true, &unregistered_staged, &err);
-    if (err != cudaSuccess) {
-      return (int)err;
-    }
-    if (unregistered_staged) {
-      return (int)cudaErrorInvalidValue;
-    }
-    if (ws != nullptr) {
-      if (staged_stream_is_capturing(stream)) {
-        return (int)cudaErrorStreamCaptureUnsupported;
+    if (pending_host_key) {
+      auto it_ws = g_host_ple_workspaces.find(pending_host_key);
+      if (it_ws != g_host_ple_workspaces.end() && it_ws->second && it_ws->second->prefetch_job == pending_prefetch) {
+        it_ws->second->prefetch_job.reset();
       }
-      const size_t total =
-          (size_t)ws->params.n_heads * (size_t)ple_head_row_bytes(ws->params.head_dim, ple_format(ws->params.pad_));
-      err = staged_bind_device(*ws);
-      if (err == cudaSuccess) {
-        err = ensure_staged_buffers(*ws, (size_t)n, total);
-      }
-      if (err == cudaSuccess) {
-        err = staged_ensure_done_event(&ws->prefill_done_event);
-      }
-      if (err != cudaSuccess) {
-        return (int)err;
-      }
-      if (ws->prefill_in_flight && ws->last_prefill_stream != stream) {
-        err = cudaEventSynchronize(ws->prefill_done_event);
-        if (err != cudaSuccess) {
-          cudaGetLastError();
-          return (int)err;
-        }
-        ws->prefill_in_flight = false;
-      }
-      // The context words land in scalars[2..3], which the snapshot of a fold in progress keeps its draft token in.
-      ws->invalidate_fold_snapshot();
-      err = staged_copy_to_host(ws->prefill_tokens, tokens, (size_t)n * sizeof(i64), cudaMemcpyDeviceToHost, stream);
-      if (err == cudaSuccess) {
-        err = staged_copy_to_host(&ws->scalars[2], ctx_in, 2 * sizeof(i64), cudaMemcpyDeviceToHost, stream);
-      }
-      if (err == cudaSuccess) {
-        err = staged_stream_sync(stream);
-      }
-      if (err != cudaSuccess) {
-        return (int)err;
-      }
-      ws->prefill_in_flight = false;
-      const i64* h_toks = ws->prefill_tokens;
-      const i64 ctx0 = ws->scalars[2];
-      const i64 ctx1 = ws->scalars[3];
-      if (n >= 32) {
-        PleGatherPool* gather_pool = get_ple_gather_pool_locked();
-        err = gather_pool != nullptr ? gather_pool->run(*ws, h_toks, ctx0, ctx1, n, ws->prefill_fp8, total)
-                                     : cudaErrorMemoryAllocation;
-        if (err != cudaSuccess) {
-          return (int)err;
-        }
-        hook_gather(n);
-      } else {
-        for (int i = 0; i < n; ++i) {
-          const i64 tok = h_toks[i];
-          const i64 c1 = i >= 1 ? h_toks[i - 1] : ctx1;
-          const i64 c0raw = i >= 2 ? h_toks[i - 2] : (i == 1 ? ctx1 : ctx0);
-          host_gather_ple_row(*ws, tok, c0raw, c1, ws->prefill_fp8 + (size_t)i * total);
+    } else {
+      for (auto& kv : g_host_ple_workspaces) {
+        if (kv.second && kv.second->prefetch_job == pending_prefetch) {
+          kv.second->prefetch_job.reset();
         }
       }
-      const i64 last_tok = h_toks[n - 1];
-      const i64 last_c1 = n >= 2 ? h_toks[n - 2] : ctx1;
-      hook_launch();
-      BeginLaunch();
-      k_ple_rows_staged<<<n, 1024, 0, stream>>>(ws->params.n_heads, ws->params.head_dim, ws->params.scale,
-                                                ple_format(ws->params.pad_), ws->prefill_fp8_dev, n, last_c1, last_tok,
-                                                (i64*)ctx_out, (__nv_bfloat16*)ple_out);
-      const int launch_err = LaunchStatus();
-      if (launch_err != 0) {
-        return launch_err;
-      }
-      return (int)staged_record_done(ws->prefill_done_event, stream, &ws->last_prefill_stream, &ws->prefill_in_flight);
     }
   }
   BeginLaunch();
@@ -2379,9 +3190,18 @@ QWEN38_PLANE_EXPORT int qwen38_plane_device_free(void* p) {
   }
   return (int)cudaFree(p);
 }
-QWEN38_PLANE_EXPORT int qwen38_plane_host_alloc(void** p, size_t bytes) { return (int)cudaHostAlloc(p, bytes, cudaHostAllocPortable); }
+QWEN38_PLANE_EXPORT int qwen38_plane_host_alloc(void** p, size_t bytes) {
+  cudaError_t err = cudaHostAlloc(p, bytes, cudaHostAllocMapped | cudaHostAllocPortable);
+  if (err != cudaSuccess) {
+    cudaGetLastError();
+    err = cudaHostAlloc(p, bytes, cudaHostAllocPortable);
+  }
+  return (int)err;
+}
 QWEN38_PLANE_EXPORT int qwen38_plane_host_free(void* p) { return (int)cudaFreeHost(p); }
 QWEN38_PLANE_EXPORT int qwen38_plane_host_register(void* p, size_t bytes, unsigned flags) {
+  // Include cudaHostRegisterPortable whenever mapping host memory so UVA pointers are visible to all CUDA contexts/GPUs.
+  if ((flags & cudaHostRegisterMapped) != 0) flags |= cudaHostRegisterPortable;
   cudaError_t err = cudaHostRegister(p, bytes, flags);
   if (err != cudaSuccess && (flags & 8u) != 0) {
     cudaGetLastError();
@@ -2432,6 +3252,296 @@ QWEN38_PLANE_EXPORT int qwen38_plane_stream_sync(void* s) {
   if (err != cudaSuccess) return (int)err;
   return parked;
 }
+QWEN38_PLANE_EXPORT int qwen38_plane_get_device(int* device) {
+  if (!device) return (int)cudaErrorInvalidValue;
+  return (int)cudaGetDevice(device);
+}
+QWEN38_PLANE_EXPORT int qwen38_plane_get_device_count(int* count) {
+  if (!count) return (int)cudaErrorInvalidValue;
+  return (int)cudaGetDeviceCount(count);
+}
+QWEN38_PLANE_EXPORT int qwen38_plane_get_device_info(int device, size_t* free_bytes, size_t* total_bytes, int* sm_count,
+                                                     int* clock_khz, int* compute_major, int* compute_minor,
+                                                     char* name_buf, size_t name_cap) {
+  // Without `free_bytes` only device properties are read: no CUDA context is created on `device`.
+  const bool query_free = free_bytes != nullptr;
+  int prev_dev = -1;
+  const bool have_prev = query_free && (cudaGetDevice(&prev_dev) == cudaSuccess);
+  cudaError_t err = cudaSuccess;
+  size_t fb = 0, tb = 0;
+  if (query_free) {
+    err = cudaSetDevice(device);
+    if (err != cudaSuccess) {
+      cudaGetLastError();
+      return (int)err;
+    }
+    err = cudaMemGetInfo(&fb, &tb);
+    if (err != cudaSuccess) {
+      cudaGetLastError();
+      if (have_prev && prev_dev != device) (void)cudaSetDevice(prev_dev);
+      return (int)err;
+    }
+    *free_bytes = fb;
+  }
+  cudaDeviceProp prop{};
+  const bool have_prop = cudaGetDeviceProperties(&prop, device) == cudaSuccess;
+  if (!have_prop) {
+    cudaGetLastError();
+    if (!query_free) return (int)cudaErrorInvalidDevice;
+  }
+  if (total_bytes) *total_bytes = query_free ? tb : prop.totalGlobalMem;
+  int sms = 0, khz = 0, maj = 0, minr = 0;
+  (void)cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device);
+  if (cudaDeviceGetAttribute(&khz, cudaDevAttrClockRate, device) != cudaSuccess || khz <= 0) {
+    cudaGetLastError();
+    khz = 1800000;
+  }
+  (void)cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, device);
+  (void)cudaDeviceGetAttribute(&minr, cudaDevAttrComputeCapabilityMinor, device);
+  if (sm_count) *sm_count = sms;
+  if (clock_khz) *clock_khz = khz;
+  if (compute_major) *compute_major = maj;
+  if (compute_minor) *compute_minor = minr;
+  if (name_buf && name_cap > 0) {
+    name_buf[0] = '\0';
+    if (have_prop) {
+      strncpy(name_buf, prop.name, name_cap - 1);
+      name_buf[name_cap - 1] = '\0';
+    }
+  }
+  if (have_prev && prev_dev != device) (void)cudaSetDevice(prev_dev);
+  return 0;
+}
+QWEN38_PLANE_EXPORT int qwen38_plane_enable_peer_access(int device, int peer_device) {
+  if (device < 0 || peer_device < 0 || device == peer_device) return 0;
+  int can_access = 0;
+  if (cudaDeviceCanAccessPeer(&can_access, device, peer_device) != cudaSuccess || can_access == 0) {
+    cudaGetLastError();
+    return 0;
+  }
+  int prev_dev = -1;
+  const bool have_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+  cudaError_t err = cudaSetDevice(device);
+  if (err != cudaSuccess) {
+    cudaGetLastError();
+    return (int)err;
+  }
+  err = cudaDeviceEnablePeerAccess(peer_device, 0);
+  if (err == cudaErrorPeerAccessAlreadyEnabled) {
+    cudaGetLastError();
+    err = cudaSuccess;
+  } else if (err != cudaSuccess) {
+    cudaGetLastError();
+  }
+  if (have_prev && prev_dev != device) (void)cudaSetDevice(prev_dev);
+  return err == cudaSuccess ? 1 : 0;
+}
+QWEN38_PLANE_EXPORT int qwen38_plane_memcpy_peer(void* dst, int dst_device, const void* src, int src_device,
+                                                 size_t bytes, void* s) {
+  if (bytes == 0) return 0;
+  return (int)cudaMemcpyPeerAsync(dst, dst_device, src, src_device, bytes, (cudaStream_t)s);
+}
+QWEN38_PLANE_EXPORT int qwen38_plane_event_create(void** ev) {
+  if (!ev) return (int)cudaErrorInvalidValue;
+  return (int)cudaEventCreateWithFlags((cudaEvent_t*)ev, cudaEventDisableTiming);
+}
+QWEN38_PLANE_EXPORT int qwen38_plane_event_destroy(void* ev) {
+  if (!ev) return 0;
+  return (int)cudaEventDestroy((cudaEvent_t)ev);
+}
+QWEN38_PLANE_EXPORT int qwen38_plane_event_record(void* ev, void* s) {
+  return (int)cudaEventRecord((cudaEvent_t)ev, (cudaStream_t)s);
+}
+QWEN38_PLANE_EXPORT int qwen38_plane_stream_wait_event(void* s, void* ev) {
+  return (int)cudaStreamWaitEvent((cudaStream_t)s, (cudaEvent_t)ev, 0);
+}
+
+namespace {
+struct PlaneDriverVmmTable {
+  using FnCuInit = CUresult(CUDAAPI*)(unsigned int);
+  using FnGetGranularity = CUresult(CUDAAPI*)(size_t*, const CUmemAllocationProp*, CUmemAllocationGranularity_flags);
+  using FnAddressReserve = CUresult(CUDAAPI*)(CUdeviceptr*, size_t, size_t, CUdeviceptr, unsigned long long);
+  using FnAddressFree = CUresult(CUDAAPI*)(CUdeviceptr, size_t);
+  using FnMemCreate = CUresult(CUDAAPI*)(CUmemGenericAllocationHandle*, size_t, const CUmemAllocationProp*,
+                                         unsigned long long);
+  using FnMemRelease = CUresult(CUDAAPI*)(CUmemGenericAllocationHandle);
+  using FnMemMap = CUresult(CUDAAPI*)(CUdeviceptr, size_t, size_t, CUmemGenericAllocationHandle, unsigned long long);
+  using FnMemUnmap = CUresult(CUDAAPI*)(CUdeviceptr, size_t);
+  using FnMemSetAccess = CUresult(CUDAAPI*)(CUdeviceptr, size_t, const CUmemAccessDesc*, size_t);
+
+  FnCuInit cu_init{};
+  FnGetGranularity get_granularity{};
+  FnAddressReserve address_reserve{};
+  FnAddressFree address_free{};
+  FnMemCreate mem_create{};
+  FnMemRelease mem_release{};
+  FnMemMap mem_map{};
+  FnMemUnmap mem_unmap{};
+  FnMemSetAccess mem_set_access{};
+  bool ok{false};
+
+  static const PlaneDriverVmmTable& Get() noexcept {
+    static const PlaneDriverVmmTable tbl = Load();
+    return tbl;
+  }
+
+  static PlaneDriverVmmTable Load() noexcept {
+    PlaneDriverVmmTable t{};
+#if defined(_WIN32)
+    HMODULE mod = GetModuleHandleA("nvcuda.dll");
+    if (!mod) mod = LoadLibraryA("nvcuda.dll");
+    if (!mod) return t;
+    auto sym = [mod](const char* n) -> void* { return reinterpret_cast<void*>(GetProcAddress(mod, n)); };
+#else
+    void* mod = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (!mod) mod = dlopen("libcuda.so", RTLD_LAZY | RTLD_LOCAL);
+    if (!mod) return t;
+    auto sym = [mod](const char* n) -> void* { return dlsym(mod, n); };
+#endif
+    t.cu_init = reinterpret_cast<FnCuInit>(sym("cuInit"));
+    t.get_granularity = reinterpret_cast<FnGetGranularity>(sym("cuMemGetAllocationGranularity"));
+    t.address_reserve = reinterpret_cast<FnAddressReserve>(sym("cuMemAddressReserve"));
+    t.address_free = reinterpret_cast<FnAddressFree>(sym("cuMemAddressFree"));
+    t.mem_create = reinterpret_cast<FnMemCreate>(sym("cuMemCreate"));
+    t.mem_release = reinterpret_cast<FnMemRelease>(sym("cuMemRelease"));
+    t.mem_map = reinterpret_cast<FnMemMap>(sym("cuMemMap"));
+    t.mem_unmap = reinterpret_cast<FnMemUnmap>(sym("cuMemUnmap"));
+    t.mem_set_access = reinterpret_cast<FnMemSetAccess>(sym("cuMemSetAccess"));
+    if (t.cu_init && t.get_granularity && t.address_reserve && t.address_free && t.mem_create && t.mem_release &&
+        t.mem_map && t.mem_unmap && t.mem_set_access && t.cu_init(0) == CUDA_SUCCESS) {
+      t.ok = true;
+    }
+    return t;
+  }
+};
+}  // namespace
+
+QWEN38_PLANE_EXPORT int qwen38_plane_vmm_granularity(int device, size_t* granularity) {
+  if (!granularity || device < 0) return (int)cudaErrorInvalidValue;
+  *granularity = 0;
+  const auto& vmm = PlaneDriverVmmTable::Get();
+  if (!vmm.ok) return (int)cudaErrorNotSupported;
+  CUmemAllocationProp prop{};
+  prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+  prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_NONE;
+  prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+  prop.location.id = device;
+  size_t gran = 0;
+  if (vmm.get_granularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS || gran == 0) {
+    return (int)cudaErrorNotSupported;
+  }
+  *granularity = gran;
+  return 0;
+}
+
+QWEN38_PLANE_EXPORT int qwen38_plane_vmm_reserve(void** ptr, size_t bytes, size_t alignment) {
+  if (!ptr || bytes == 0) return (int)cudaErrorInvalidValue;
+  *ptr = nullptr;
+  const auto& vmm = PlaneDriverVmmTable::Get();
+  if (!vmm.ok) return (int)cudaErrorNotSupported;
+  CUdeviceptr va = 0;
+  if (vmm.address_reserve(&va, bytes, alignment, 0, 0) != CUDA_SUCCESS || va == 0) {
+    return (int)cudaErrorMemoryAllocation;
+  }
+  *ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(va));
+  return 0;
+}
+
+QWEN38_PLANE_EXPORT int qwen38_plane_vmm_free(void* ptr, size_t bytes) {
+  if (!ptr || bytes == 0) return 0;
+  const auto& vmm = PlaneDriverVmmTable::Get();
+  if (!vmm.ok) return (int)cudaErrorNotSupported;
+  return vmm.address_free(static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(ptr)), bytes) == CUDA_SUCCESS
+             ? 0
+             : (int)cudaErrorInvalidValue;
+}
+
+QWEN38_PLANE_EXPORT int qwen38_plane_vmm_map_page(void* page_va, size_t page_bytes, int device, uint64_t* out_handle) {
+  if (!page_va || page_bytes == 0 || device < 0 || !out_handle) return (int)cudaErrorInvalidValue;
+  *out_handle = 0;
+  const auto& vmm = PlaneDriverVmmTable::Get();
+  if (!vmm.ok) return (int)cudaErrorNotSupported;
+
+  int prev_dev = -1;
+  const bool have_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+  if (have_prev && prev_dev != device) {
+    if (cudaSetDevice(device) != cudaSuccess) {
+      cudaGetLastError();
+      return (int)cudaErrorInvalidDevice;
+    }
+  }
+  (void)cudaFree(nullptr);
+
+  CUmemAllocationProp prop{};
+  prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+  prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_NONE;
+  prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+  prop.location.id = device;
+
+  CUmemGenericAllocationHandle h = 0;
+  const CUdeviceptr va = static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(page_va));
+  int rc = 0;
+  if (vmm.mem_create(&h, page_bytes, &prop, 0) != CUDA_SUCCESS || h == 0) {
+    rc = (int)cudaErrorMemoryAllocation;
+  } else if (vmm.mem_map(va, page_bytes, 0, h, 0) != CUDA_SUCCESS) {
+    (void)vmm.mem_release(h);
+    rc = (int)cudaErrorMemoryAllocation;
+  } else {
+    CUmemAccessDesc acc{};
+    acc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    acc.location.id = device;
+    acc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    if (vmm.mem_set_access(va, page_bytes, &acc, 1) != CUDA_SUCCESS) {
+      (void)vmm.mem_unmap(va, page_bytes);
+      (void)vmm.mem_release(h);
+      rc = (int)cudaErrorMemoryAllocation;
+    } else {
+      // The legacy default stream does not order against the engine's non-blocking streams: finish the zero fill
+      // before any of them can touch the page.
+      cudaError_t zerr = cudaMemset(page_va, 0, page_bytes);
+      if (zerr == cudaSuccess) zerr = cudaStreamSynchronize(nullptr);
+      if (zerr != cudaSuccess) {
+        cudaGetLastError();
+        (void)vmm.mem_unmap(va, page_bytes);
+        (void)vmm.mem_release(h);
+        rc = (int)zerr;
+      } else {
+        *out_handle = static_cast<uint64_t>(h);
+      }
+    }
+  }
+  if (have_prev && prev_dev != device) (void)cudaSetDevice(prev_dev);
+  return rc;
+}
+
+QWEN38_PLANE_EXPORT int qwen38_plane_vmm_unmap_page(void* page_va, size_t page_bytes, uint64_t handle) {
+  if (!page_va || page_bytes == 0 || handle == 0) return 0;
+  const auto& vmm = PlaneDriverVmmTable::Get();
+  if (!vmm.ok) return (int)cudaErrorNotSupported;
+  const CUdeviceptr va = static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(page_va));
+  (void)vmm.mem_unmap(va, page_bytes);
+  (void)vmm.mem_release(static_cast<CUmemGenericAllocationHandle>(handle));
+  return 0;
+}
+
+static_assert(std::is_same<decltype(&qwen38_plane_get_device), Qwen38PlaneGetDeviceFn>::value,
+              "qwen38_plane_get_device must match Qwen38PlaneGetDeviceFn");
+static_assert(std::is_same<decltype(&qwen38_plane_get_device_count), Qwen38PlaneGetDeviceCountFn>::value,
+              "qwen38_plane_get_device_count must match Qwen38PlaneGetDeviceCountFn");
+static_assert(std::is_same<decltype(&qwen38_plane_get_device_info), Qwen38PlaneGetDeviceInfoFn>::value,
+              "qwen38_plane_get_device_info must match Qwen38PlaneGetDeviceInfoFn");
+static_assert(std::is_same<decltype(&qwen38_plane_enable_peer_access), Qwen38PlaneEnablePeerAccessFn>::value,
+              "qwen38_plane_enable_peer_access must match Qwen38PlaneEnablePeerAccessFn");
+static_assert(std::is_same<decltype(&qwen38_plane_memcpy_peer), Qwen38PlaneMemcpyPeerFn>::value,
+              "qwen38_plane_memcpy_peer must match Qwen38PlaneMemcpyPeerFn");
+static_assert(std::is_same<decltype(&qwen38_plane_event_create), Qwen38PlaneEventCreateFn>::value,
+              "qwen38_plane_event_create must match Qwen38PlaneEventCreateFn");
+static_assert(std::is_same<decltype(&qwen38_plane_event_destroy), Qwen38PlaneEventDestroyFn>::value,
+              "qwen38_plane_event_destroy must match Qwen38PlaneEventDestroyFn");
+static_assert(std::is_same<decltype(&qwen38_plane_event_record), Qwen38PlaneEventRecordFn>::value,
+              "qwen38_plane_event_record must match Qwen38PlaneEventRecordFn");
+static_assert(std::is_same<decltype(&qwen38_plane_stream_wait_event), Qwen38PlaneStreamWaitEventFn>::value,
+              "qwen38_plane_stream_wait_event must match Qwen38PlaneStreamWaitEventFn");
 
 #ifdef QWEN38_PLANE_TEST_HOOKS
 QWEN38_PLANE_EXPORT int qwen38_plane_test_inject_staged_fault(int site, int skip, int error) {
@@ -2439,7 +3549,7 @@ QWEN38_PLANE_EXPORT int qwen38_plane_test_inject_staged_fault(int site, int skip
   if (site < QWEN38_PLANE_FAULT_NONE || site > QWEN38_PLANE_FAULT_GATHER_SCRATCH || (!disarm && error == 0)) {
     return (int)cudaErrorInvalidValue;
   }
-  std::lock_guard<std::mutex> lock(g_staged_ple_mu);
+  std::lock_guard<std::mutex> lock(g_test_hooks.fault_mu);
   const bool launch = site == QWEN38_PLANE_FAULT_LAUNCH;
   g_test_launch_skip.store(launch ? (skip < 0 ? 0 : skip) : -1);
   g_test_hooks.fault_site = launch ? QWEN38_PLANE_FAULT_NONE : site;
@@ -2455,20 +3565,32 @@ QWEN38_PLANE_EXPORT int qwen38_plane_test_stats(Qwen38PlaneTestStats* stats) {
   long long ple_cache_slots = 0;
   for (const auto& kv : g_host_ple_workspaces) {
     if (kv.second) {
+      std::lock_guard<std::mutex> ws_lock(kv.second->mu);
       capacity_rows += (long long)kv.second->prefill_cap_rows;
       if (kv.second->ngram_cache_data) ple_cache_slots += (long long)kv.second->cache_slots;
     }
   }
-  stats->gather_rows = g_test_hooks.gather_rows;
-  stats->staged_launches = g_test_hooks.staged_launches;
-  stats->global_cleanups = g_test_hooks.global_cleanups;
-  stats->live_pinned_allocations = g_test_hooks.live_pinned;
+  int fault_armed = 0;
+  {
+    std::lock_guard<std::mutex> fault_lock(g_test_hooks.fault_mu);
+    fault_armed = (g_test_hooks.fault_site != QWEN38_PLANE_FAULT_NONE || g_test_launch_skip.load() >= 0) ? 1 : 0;
+  }
+  stats->gather_rows = g_test_hooks.gather_rows.load(std::memory_order_relaxed);
+  stats->staged_launches = g_test_hooks.staged_launches.load(std::memory_order_relaxed);
+  stats->global_cleanups = g_test_hooks.global_cleanups.load(std::memory_order_relaxed);
+  stats->live_pinned_allocations = g_test_hooks.live_pinned.load(std::memory_order_relaxed);
   stats->prefill_capacity_rows = capacity_rows;
   stats->staged_tables = (long long)g_host_ple_workspaces.size();
   stats->attached_loaders = g_attached_loaders;
-  stats->fault_armed = (g_test_hooks.fault_site != QWEN38_PLANE_FAULT_NONE || g_test_launch_skip.load() >= 0) ? 1 : 0;
-  stats->unfenced_drains = g_test_hooks.unfenced_drains;
+  stats->fault_armed = fault_armed;
+  stats->unfenced_drains = g_test_hooks.unfenced_drains.load(std::memory_order_relaxed);
   stats->gather_pool_threads = g_ple_gather_pool != nullptr ? g_ple_gather_pool->pool.ThreadCount() : 0;
+#ifdef _WIN32
+  {
+    std::lock_guard<std::mutex> decode_lock(g_ple_decode_pool_mu);
+    if (g_ple_decode_pool) stats->gather_pool_threads += g_ple_decode_pool->ThreadCount();
+  }
+#endif
   stats->ple_cache_slots = ple_cache_slots;
   return 0;
 }
@@ -2496,6 +3618,143 @@ QWEN38_PLANE_EXPORT int qwen38_plane_test_device_count(void) {
 #endif
 }
 
+static int prep_staged_batched_fold_rows(cudaStream_t stream, const void* P, int rows, int batch, const void* ctx_in,
+                                         void* ctx_out, void* input_ids, void* position_ids, void* committed,
+                                         void* past_pos, void* ple_out, void* state) {
+  if (rows < 2 || rows > QWEN38_PLANE_MAX_PREP_ROWS || batch < 2 || batch > QWEN38_PLANE_MAX_PREP_BATCH) {
+    return (int)cudaErrorInvalidValue;
+  }
+  constexpr int kSlots[QWEN38_PLANE_MAX_PREP_ROWS] = {0, 2, 8, 9, 10, 11, 12, 13};
+  constexpr size_t kRowBytes = StagedPleWorkspace::kPrepRingRowBytes;
+  constexpr size_t kCtlStride = QWEN38_PLANE_CTL_WORDS_PER_SLOT;
+  static_assert(QWEN38_PLANE_MAX_PREP_BATCH * (kCtlStride + 2) <= kScalarWords,
+                "batched fold control words and context-in must fit in ws->scalars");
+  std::unique_lock<std::mutex> lock(g_staged_ple_mu);
+  bool unregistered_staged = false;
+  cudaError_t err = cudaSuccess;
+  std::shared_ptr<StagedPleWorkspace> ws =
+      resolve_staged_ple_workspace(P, stream, /*allow_sync=*/true, &unregistered_staged, &err);
+  if (err != cudaSuccess) return (int)err;
+  if (unregistered_staged || ws == nullptr) return (int)cudaErrorInvalidValue;
+  std::unique_lock<std::mutex> ws_lock(ws->mu);
+  if (ws->retired.load(std::memory_order_acquire)) return (int)cudaErrorInvalidValue;
+  const int format = ple_format(ws->params.pad_);
+  err = staged_bind_device(*ws);
+  if (err == cudaSuccess) err = ensure_staged_buffers(ws, 0, 0, lock, ws_lock);
+  if (err == cudaSuccess) err = staged_ensure_done_event(&ws->prep_done_event);
+  if (err != cudaSuccess) return (int)err;
+  if (ws->prep_in_flight && ws->last_prep_stream != stream) {
+    err = cudaEventSynchronize(ws->prep_done_event);
+    if (err != cudaSuccess) {
+      cudaGetLastError();
+      return (int)err;
+    }
+    ws->prep_in_flight = false;
+  }
+
+  ws->cached_state_ptr = nullptr;
+  ws->cached_ctx_out_ptr = nullptr;
+  const size_t state_words = static_cast<size_t>(batch) * kCtlStride;
+  const size_t ctx_words = static_cast<size_t>(batch) * 2;
+  err = staged_copy_to_host(&ws->scalars[0], state, state_words * sizeof(i64), cudaMemcpyDeviceToHost, stream);
+  if (err == cudaSuccess) {
+    err = staged_copy_to_host(&ws->scalars[state_words], ctx_in, ctx_words * sizeof(i64), cudaMemcpyDeviceToHost, stream);
+  }
+  if (err == cudaSuccess) err = staged_stream_sync(stream);
+  if (err != cudaSuccess) return (int)err;
+  if (ws->prep_in_flight && ws->last_prep_stream == stream) {
+    ws->prep_in_flight = false;
+  }
+
+  const size_t total_rows = static_cast<size_t>(batch) * static_cast<size_t>(rows);
+  size_t first = ws->ring_idx % StagedPleWorkspace::kPrepRingRows;
+  if (first + total_rows > StagedPleWorkspace::kPrepRingRows) first = 0;
+  ws->ring_idx = static_cast<unsigned int>(first + total_rows);
+  unsigned char* host_rows = ws->prep_ring + first * kRowBytes;
+  const unsigned char* device_rows = ws->prep_ring_dev + first * kRowBytes;
+
+  constexpr size_t kMaxBatchRows = QWEN38_PLANE_MAX_PREP_BATCH * QWEN38_PLANE_MAX_PREP_ROWS;
+  std::array<StagedFoldRows, QWEN38_PLANE_MAX_PREP_BATCH> steps{};
+  std::array<i64, QWEN38_PLANE_MAX_PREP_BATCH> base_pos{};
+  std::array<int, QWEN38_PLANE_MAX_PREP_BATCH> slot_gather_rows{};
+  std::array<i64, kMaxBatchRows> all_tok{};
+  std::array<i64, kMaxBatchRows> all_c0{};
+  std::array<i64, kMaxBatchRows> all_c1{};
+  bool any_partial = false;
+  for (int b = 0; b < batch; ++b) {
+    const i64* sb = &ws->scalars[static_cast<size_t>(b) * kCtlStride];
+    const i64* cb = &ws->scalars[state_words + static_cast<size_t>(b) * 2];
+    base_pos[b] = sb[1];
+    const i64 active_cap = sb[QWEN38_PLANE_CTL_ACTIVE_ROWS_WORD];
+    const int gather_rows = (active_cap > 0 && active_cap < rows) ? static_cast<int>(active_cap) : rows;
+    slot_gather_rows[b] = gather_rows;
+    if (gather_rows < rows) any_partial = true;
+    i64 c0 = cb[0];
+    i64 c1 = cb[1];
+    for (int r = 0; r < rows; ++r) {
+      const i64 tok = sb[kSlots[r]];
+      steps[b].tok[r] = tok;
+      steps[b].c1[r] = c1;
+      const size_t flat = static_cast<size_t>(b) * static_cast<size_t>(rows) + static_cast<size_t>(r);
+      all_tok[flat] = tok;
+      all_c0[flat] = c0;
+      all_c1[flat] = c1;
+      c0 = c1;
+      c1 = tok;
+    }
+  }
+
+  // Single batched PrefetchVirtualMemory + parallel multi-threaded PLE gather across all active slots.
+  if (!any_partial) {
+    (void)host_gather_ple_rows_batch(*ws, static_cast<int>(total_rows), all_tok.data(), all_c0.data(), all_c1.data(),
+                                     host_rows, kRowBytes);
+  } else {
+    const size_t row_bytes =
+        static_cast<size_t>(ws->params.n_heads) * static_cast<size_t>(ple_head_row_bytes(ws->params.head_dim, format));
+    for (int b = 0; b < batch; ++b) {
+      unsigned char* slot_host = host_rows + static_cast<size_t>(b) * static_cast<size_t>(rows) * kRowBytes;
+      const size_t flat_base = static_cast<size_t>(b) * static_cast<size_t>(rows);
+      const int g = slot_gather_rows[b];
+      if (g > 0) {
+        (void)host_gather_ple_rows_batch(*ws, g, &all_tok[flat_base], &all_c0[flat_base], &all_c1[flat_base],
+                                         slot_host, kRowBytes);
+      }
+      for (int r = g; r < rows; ++r) {
+        std::memset(slot_host + static_cast<size_t>(r) * kRowBytes, 0, row_bytes);
+      }
+    }
+  }
+  ++ws->gpu_submit_epoch;
+  const size_t row_width = static_cast<size_t>(ws->params.n_heads) * static_cast<size_t>(ws->params.head_dim);
+  const size_t cap = static_cast<size_t>(ws->params.capacity);
+  int launched = 0;
+  for (int b = 0; b < batch; ++b) {
+    i64* state_b = static_cast<i64*>(state) + static_cast<size_t>(b) * kCtlStride;
+    i64* ctx_out_b = static_cast<i64*>(ctx_out) + static_cast<size_t>(b) * QWEN38_PLANE_CTX_WORDS_PER_SLOT;
+    i64* input_ids_b = static_cast<i64*>(input_ids) + static_cast<size_t>(b) * rows;
+    i64* position_ids_b = static_cast<i64*>(position_ids) + static_cast<size_t>(b) * rows;
+    int* committed_b = committed != nullptr ? static_cast<int*>(committed) + b : nullptr;
+    i64* past_pos_b = static_cast<i64*>(past_pos) + static_cast<size_t>(b) * cap;
+    __nv_bfloat16* ple_out_b =
+        static_cast<__nv_bfloat16*>(ple_out) + static_cast<size_t>(b) * static_cast<size_t>(rows) * row_width;
+    const unsigned char* dev_rows_b = device_rows + static_cast<size_t>(b) * static_cast<size_t>(rows) * kRowBytes;
+    hook_launch();
+    BeginLaunch();
+    k_prep_fold_staged<<<rows, 1024, 0, stream>>>(ws->params.capacity, ws->params.n_heads, ws->params.head_dim,
+                                                  ws->params.scale, format, steps[b], base_pos[b], dev_rows_b,
+                                                  ctx_out_b, input_ids_b, position_ids_b, committed_b, past_pos_b,
+                                                  ple_out_b, state_b);
+    if (const int rc = LaunchStatus(); rc != 0) {
+      if (launched > 0) {
+        static_cast<void>(staged_record_done(ws->prep_done_event, stream, &ws->last_prep_stream, &ws->prep_in_flight));
+      }
+      return rc;
+    }
+    ++launched;
+  }
+  return (int)staged_record_done(ws->prep_done_event, stream, &ws->last_prep_stream, &ws->prep_in_flight);
+}
+
 // The graph inputs of the `rows` rows of one folded verify step for each of `batch` request slots
 // (QWEN38_PLANE_CAP_BATCHED_PREP and QWEN38_PLANE_CAP_CTX_SLOT_STRIDE; the contract is in qwen38_plane_abi.h). Both counts are
 // checked before anything is launched.
@@ -2513,9 +3772,11 @@ extern "C" QWEN38_PLANE_EXPORT int qwen38_plane_prep_batched(void* s, const void
   const cudaError_t resolved = resolve_staged_ple_geometry(P, stream, &staged_row_width, &staged_capacity);
   if (resolved != cudaSuccess) return static_cast<int>(resolved);
   if (staged_row_width != 0) {
-    // The host-table gather is per row, so the staged path gathers the rows of one slot on the host and prepares them with one
-    // launch (the plain next-token row, rows == 1, is the one-row prep), slot after slot. Row 0 owns the committed length of
-    // its slot: no other row is handed a committed pointer, so nothing but device memory reaches a kernel.
+    if (rows >= 2 && batch >= 2) {
+      return prep_staged_batched_fold_rows(stream, P, rows, batch, ctx_in, ctx_out, input_ids, position_ids,
+                                           committed, past_pos, ple_out, state);
+    }
+    // Single-slot or single-row fallback.
     for (int b = 0; b < batch; ++b) {
       i64* state_b = static_cast<i64*>(state) + static_cast<size_t>(b) * QWEN38_PLANE_CTL_WORDS_PER_SLOT;
       const i64* ctx_in_b = static_cast<const i64*>(ctx_in) + static_cast<size_t>(b) * 2;
@@ -2545,8 +3806,16 @@ extern "C" QWEN38_PLANE_EXPORT int qwen38_plane_prep_batched(void* s, const void
 __global__ void DflashSelect(const int32_t* candidates, const float* scores, i64* control,
                              int drafts, int top_k) {
   const int slots[] = {2, 8, 9, 10, 11, 12, 13};
+  const i64 raw_req = control[QWEN38_PLANE_CTL_ACTIVE_ROWS_WORD];
+  // Packed request (negated): bits 0..7 cap, 8..15 floor, 16..27 per-row verify cost in thousandths of a row-1 step.
+  const int cost_milli = raw_req < 0 ? static_cast<int>(((-raw_req) >> 16) & 0xFFF) : 0;
+  const float row_cost = cost_milli > 0 ? 0.001f * static_cast<float>(cost_milli) : 0.065f;
   int previous = 0;
   const size_t width = static_cast<size_t>(top_k);
+  float joint = 1.0f;
+  float expected = 1.0f;
+  float best_rate = 1.0f;
+  int score_best_t = 2;
   for (int step = 0; step < drafts; ++step) {
     // The flattened lattice holds drafts * top_k * top_k scores, which exceeds the int range for a large top_k.
     const float* row = scores + (static_cast<size_t>(step) * width + static_cast<size_t>(previous)) * width;
@@ -2554,8 +3823,46 @@ __global__ void DflashSelect(const int32_t* candidates, const float* scores, i64
     for (int index = 1; index < top_k; ++index) {
       if (row[best] < row[index]) best = index;
     }
+    if (raw_req < 0) {
+      const float max_l = row[best];
+      float min_l = max_l;
+      float sum_exp = 0.0f;
+      for (int index = 0; index < top_k; ++index) {
+        const float lv = row[index];
+        if (lv < min_l) min_l = lv;
+        sum_exp += expf(lv - max_l);
+      }
+      // Estimate probability mass beyond top_k using the 16th-ranked logit tail density.
+      sum_exp += 5.0f * expf(min_l - max_l);
+      const float p_step = (sum_exp > 1.0f) ? (1.0f / sum_exp) : 1.0f;
+      joint *= p_step;
+      expected += joint;
+      const int t = step + 2;
+      const float rate = expected / (1.0f + row_cost * static_cast<float>(t - 1));
+      if (rate >= best_rate) {
+        best_rate = rate;
+        score_best_t = t;
+      }
+    }
     control[slots[step]] = candidates[static_cast<size_t>(step) * width + static_cast<size_t>(best)];
     previous = best;
+  }
+  if (raw_req < 0) {
+    const int packed = static_cast<int>(-raw_req);
+    const int max_t = drafts + 1;
+    int floor_t = (packed >> 8) & 0xFF;
+    int cap_t = packed & 0xFF;
+    if (floor_t < 2) floor_t = 2;
+    if (floor_t > max_t) floor_t = max_t;
+    if (cap_t < floor_t) cap_t = floor_t;
+    if (cap_t > max_t) cap_t = max_t;
+    int chosen = floor_t;
+    if (floor_t < cap_t) {
+      chosen = score_best_t;
+      if (chosen < floor_t) chosen = floor_t;
+      if (chosen > cap_t) chosen = cap_t;
+    }
+    control[QWEN38_PLANE_CTL_ACTIVE_ROWS_WORD] = static_cast<i64>(chosen);
   }
 }
 

@@ -4,14 +4,18 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -64,6 +68,19 @@ TEST_F(Qwen38GraphNativeTest, ModelLoadedOnAnotherThreadAdvancesOncePerLiveEngin
 
 TEST_F(Qwen38GraphNativeTest, SameThreadWarmupAdvancesOncePerLiveEngineStep) {
   ExpectOneStateUpdatePerLiveStep(RunTwoLiveSteps(LoadCounterModel()));
+}
+
+TEST_F(Qwen38GraphNativeTest, SampledTurnsReadTheNativeTargetLogits) {
+  auto engine = std::make_shared<Engine>(LoadCounterModel());
+  TurnOptions options;
+  options.max_generated_tokens = 2;
+  options.do_sample = true;
+  options.top_k = 2;
+  options.top_p = 0.01f;
+  options.temperature = 0.7f;
+  const std::array<int32_t, 2> prompt{0, 0};
+  const auto request = CreateRequestWithPrompt(engine, prompt, options);
+  ExpectOneStateUpdatePerLiveStep({RunOne(*engine), RunOne(*engine)});
 }
 
 TEST_F(Qwen38GraphNativeTest, SequentialEngineThreadsAndTheLoadingThreadAdvanceOncePerLiveStep) {
@@ -173,6 +190,312 @@ TEST_F(Qwen38GraphNativeTest, InvalidAdaptiveBudgetEnvironmentValuesFailModelCre
   }
 }
 
+namespace {
+
+std::string EncodeVarint(uint64_t v) {
+  std::string out;
+  do {
+    uint8_t byte = static_cast<uint8_t>(v & 0x7Fu);
+    v >>= 7;
+    if (v != 0) byte |= 0x80u;
+    out.push_back(static_cast<char>(byte));
+  } while (v != 0);
+  return out;
+}
+
+std::string EncodeVarintField(uint32_t field, uint64_t v) {
+  return EncodeVarint((static_cast<uint64_t>(field) << 3) | 0u) + EncodeVarint(v);
+}
+
+std::string EncodeBytesField(uint32_t field, const std::string& bytes) {
+  return EncodeVarint((static_cast<uint64_t>(field) << 3) | 2u) + EncodeVarint(bytes.size()) + bytes;
+}
+
+std::string EncodeValueInfo(const std::string& name, int elem_type, const std::vector<int64_t>& dims) {
+  std::string shape;
+  for (int64_t d : dims) {
+    std::string dim = (d >= 0) ? EncodeVarintField(1, static_cast<uint64_t>(d)) : EncodeBytesField(2, "sequence");
+    shape += EncodeBytesField(1, dim);
+  }
+  const std::string tensor = EncodeVarintField(1, static_cast<uint64_t>(elem_type)) + EncodeBytesField(2, shape);
+  return EncodeBytesField(1, name) + EncodeBytesField(2, EncodeBytesField(1, tensor));
+}
+
+std::string EncodeAttrInt(const std::string& name, int64_t value) {
+  return EncodeBytesField(1, name) + EncodeVarintField(3, static_cast<uint64_t>(value)) + EncodeVarintField(20, 2);
+}
+
+std::string EncodeNode(const std::string& op_type, const std::vector<std::string>& inputs,
+                       const std::vector<std::string>& outputs, const std::vector<std::string>& attrs = {}) {
+  std::string out;
+  for (const auto& in : inputs) out += EncodeBytesField(1, in);
+  for (const auto& o : outputs) out += EncodeBytesField(2, o);
+  out += EncodeBytesField(4, op_type);
+  for (const auto& a : attrs) out += EncodeBytesField(5, a);
+  return out;
+}
+
+std::string EncodeTensorI64(const std::string& name, const std::vector<int64_t>& dims,
+                            const std::vector<int64_t>& vals) {
+  std::string out;
+  for (int64_t d : dims) out += EncodeVarintField(1, static_cast<uint64_t>(d));
+  out += EncodeVarintField(2, 7);  // INT64
+  out += EncodeBytesField(8, name);
+  std::string raw(vals.size() * sizeof(int64_t), '\0');
+  std::memcpy(raw.data(), vals.data(), raw.size());
+  out += EncodeBytesField(9, raw);
+  return out;
+}
+
+std::string EncodeTensorF32(const std::string& name, const std::vector<int64_t>& dims,
+                            const std::vector<float>& vals) {
+  std::string out;
+  for (int64_t d : dims) out += EncodeVarintField(1, static_cast<uint64_t>(d));
+  out += EncodeVarintField(2, 1);  // FLOAT
+  out += EncodeBytesField(8, name);
+  std::string raw(vals.size() * sizeof(float), '\0');
+  std::memcpy(raw.data(), vals.data(), raw.size());
+  out += EncodeBytesField(9, raw);
+  return out;
+}
+
+// Builds a minimal valid 2-layer Qwen38 ONNX target graph whose two QSA KV caches (`past_key_values.{0,1}.key`)
+// increment by +1 on every run and determine the greedy output token (`2` on step 1, `4` on step 2), exposing any
+// host-mapped streaming or Reset() bug across consecutive requests. The counter is read at sequence position
+// `read_position` of the caches (every position holds the same count).
+std::string BuildSyntheticTwoLayerKvOnnx(int kv_elem_type, int64_t read_position = 0) {
+  std::string graph;
+  // Nodes
+  graph += EncodeBytesField(1, EncodeNode("Identity", {"past_position_ids"}, {"present_position_ids"}));
+  graph += EncodeBytesField(1, EncodeNode("Identity", {"past_key_values.0.value"}, {"present.0.value"}));
+  graph += EncodeBytesField(1, EncodeNode("Identity", {"past_key_values.0.index_key"}, {"present.0.index_key"}));
+  graph += EncodeBytesField(1, EncodeNode("Identity", {"past_key_values.1.value"}, {"present.1.value"}));
+  graph += EncodeBytesField(1, EncodeNode("Identity", {"past_key_values.1.index_key"}, {"present.1.index_key"}));
+  graph += EncodeBytesField(1, EncodeNode("Cast", {"past_key_values.0.key"}, {"k0_in_f"}, {EncodeAttrInt("to", 1)}));
+  graph += EncodeBytesField(1, EncodeNode("Add", {"k0_in_f", "one_f"}, {"k0_out_f"}));
+  graph += EncodeBytesField(1, EncodeNode("Cast", {"k0_out_f"}, {"present.0.key"}, {EncodeAttrInt("to", kv_elem_type)}));
+  graph += EncodeBytesField(1, EncodeNode("Cast", {"past_key_values.1.key"}, {"k1_in_f"}, {EncodeAttrInt("to", 1)}));
+  graph += EncodeBytesField(1, EncodeNode("Add", {"k1_in_f", "one_f"}, {"k1_out_f"}));
+  graph += EncodeBytesField(1, EncodeNode("Cast", {"k1_out_f"}, {"present.1.key"}, {EncodeAttrInt("to", kv_elem_type)}));
+  graph += EncodeBytesField(1, EncodeNode("Add", {"k0_out_f", "k1_out_f"}, {"ksum_f"}));
+  graph += EncodeBytesField(1, EncodeNode("Gather", {"ksum_f", "zero_i64"}, {"g1"}, {EncodeAttrInt("axis", 1)}));
+  graph += EncodeBytesField(1, EncodeNode("Gather", {"g1", "read_pos_i64"}, {"g2"}, {EncodeAttrInt("axis", 1)}));
+  graph += EncodeBytesField(1, EncodeNode("Gather", {"g2", "zero_i64"}, {"g3"}, {EncodeAttrInt("axis", 1)}));
+  graph += EncodeBytesField(1, EncodeNode("Reshape", {"g3", "one_shape"}, {"counter_f"}));
+  graph += EncodeBytesField(1, EncodeNode("Cast", {"counter_f"}, {"counter_i64"}, {EncodeAttrInt("to", 7)}));
+  graph += EncodeBytesField(1, EncodeNode("Mul", {"input_ids", "zero_i64"}, {"zero_tokens"}));
+  graph += EncodeBytesField(1, EncodeNode("Add", {"zero_tokens", "counter_i64"}, {"next_tokens"}));
+  graph += EncodeBytesField(1, EncodeNode("Cast", {"next_tokens"}, {"float_tokens"}, {EncodeAttrInt("to", 1)}));
+  graph += EncodeBytesField(1, EncodeNode("Unsqueeze", {"float_tokens", "axis2"}, {"hidden_float"}));
+  graph += EncodeBytesField(1, EncodeNode("Sub", {"vocab_ids", "hidden_float"}, {"dist"}));
+  graph += EncodeBytesField(1, EncodeNode("Mul", {"dist", "dist"}, {"dist_sq"}));
+  graph += EncodeBytesField(1, EncodeNode("Neg", {"dist_sq"}, {"float_logits"}));
+  graph += EncodeBytesField(1, EncodeNode("Cast", {"float_logits"}, {"logits"}, {EncodeAttrInt("to", 16)}));
+  graph += EncodeBytesField(1, EncodeNode("Cast", {"hidden_float"}, {"hidden_states"}, {EncodeAttrInt("to", 16)}));
+  graph += EncodeBytesField(1, EncodeNode("Gather", {"zero_tokens", "zero_i64"}, {"zero_status"}, {EncodeAttrInt("axis", 1)}));
+  graph += EncodeBytesField(1, EncodeNode("Reshape", {"zero_status", "one_shape"}, {"status"}));
+  graph += EncodeBytesField(1, EncodeNode("Cast", {"status"}, {"validation.aggregate"}, {EncodeAttrInt("to", 6)}));
+
+  graph += EncodeBytesField(2, "synthetic-qwen38-kv-stream");
+
+  // Initializers
+  std::vector<float> vocab(128);
+  for (int i = 0; i < 128; ++i) vocab[static_cast<size_t>(i)] = static_cast<float>(i);
+  graph += EncodeBytesField(5, EncodeTensorI64("one_shape", {1}, {1}));
+  graph += EncodeBytesField(5, EncodeTensorI64("zero_i64", {}, {0}));
+  graph += EncodeBytesField(5, EncodeTensorI64("read_pos_i64", {}, {read_position}));
+  graph += EncodeBytesField(5, EncodeTensorI64("axis2", {1}, {2}));
+  graph += EncodeBytesField(5, EncodeTensorF32("one_f", {1}, {1.0f}));
+  graph += EncodeBytesField(5, EncodeTensorF32("vocab_ids", {128}, vocab));
+
+  // Inputs
+  graph += EncodeBytesField(11, EncodeValueInfo("input_ids", 7, {1, -1}));
+  graph += EncodeBytesField(11, EncodeValueInfo("past_position_ids", 7, {1, 32}));
+  graph += EncodeBytesField(11, EncodeValueInfo("past_key_values.0.key", kv_elem_type, {1, 2, 32, 256}));
+  graph += EncodeBytesField(11, EncodeValueInfo("past_key_values.0.value", kv_elem_type, {1, 2, 32, 256}));
+  graph += EncodeBytesField(11, EncodeValueInfo("past_key_values.0.index_key", 1, {1, 8, 128}));
+  graph += EncodeBytesField(11, EncodeValueInfo("past_key_values.1.key", kv_elem_type, {1, 2, 32, 256}));
+  graph += EncodeBytesField(11, EncodeValueInfo("past_key_values.1.value", kv_elem_type, {1, 2, 32, 256}));
+  graph += EncodeBytesField(11, EncodeValueInfo("past_key_values.1.index_key", 1, {1, 8, 128}));
+  graph += EncodeBytesField(11, EncodeValueInfo("ple_embeddings.0", 16, {1, -1, 1}));
+
+  // Outputs
+  graph += EncodeBytesField(12, EncodeValueInfo("present_position_ids", 7, {1, 32}));
+  graph += EncodeBytesField(12, EncodeValueInfo("present.0.key", kv_elem_type, {1, 2, 32, 256}));
+  graph += EncodeBytesField(12, EncodeValueInfo("present.0.value", kv_elem_type, {1, 2, 32, 256}));
+  graph += EncodeBytesField(12, EncodeValueInfo("present.0.index_key", 1, {1, 8, 128}));
+  graph += EncodeBytesField(12, EncodeValueInfo("present.1.key", kv_elem_type, {1, 2, 32, 256}));
+  graph += EncodeBytesField(12, EncodeValueInfo("present.1.value", kv_elem_type, {1, 2, 32, 256}));
+  graph += EncodeBytesField(12, EncodeValueInfo("present.1.index_key", 1, {1, 8, 128}));
+  graph += EncodeBytesField(12, EncodeValueInfo("next_tokens", 7, {1, -1}));
+  graph += EncodeBytesField(12, EncodeValueInfo("logits", 16, {1, -1, 128}));
+  graph += EncodeBytesField(12, EncodeValueInfo("hidden_states", 16, {1, -1, 1}));
+  graph += EncodeBytesField(12, EncodeValueInfo("validation.aggregate", 6, {1}));
+
+  const std::string opset = EncodeBytesField(1, "") + EncodeVarintField(2, 17);
+  const std::string meta = EncodeBytesField(1, "experiment.validation_status_names") +
+                           EncodeBytesField(2, R"(["status"])");
+  return EncodeVarintField(1, 8) + EncodeBytesField(7, graph) + EncodeBytesField(8, opset) + EncodeBytesField(14, meta);
+}
+
+}  // namespace
+
+namespace {
+
+// A unique temporary directory, removed with everything in it when the owner goes (also when a test assertion throws).
+class ScopedTempDir {
+ public:
+  explicit ScopedTempDir(const std::string& prefix) {
+    std::random_device random;
+    for (int attempt = 0; attempt < 64; ++attempt) {
+      auto candidate = std::filesystem::temp_directory_path() /
+                       (prefix + std::to_string(random()) + "_" + std::to_string(random()));
+      std::error_code ec;
+      if (std::filesystem::create_directory(candidate, ec)) {
+        path_ = std::move(candidate);
+        return;
+      }
+    }
+    throw std::runtime_error("could not create a unique temporary directory for " + prefix);
+  }
+  ~ScopedTempDir() {
+    std::error_code ec;
+    std::filesystem::remove_all(path_, ec);
+  }
+  ScopedTempDir(const ScopedTempDir&) = delete;
+  ScopedTempDir& operator=(const ScopedTempDir&) = delete;
+
+  const std::filesystem::path& path() const noexcept { return path_; }
+
+ private:
+  std::filesystem::path path_;
+};
+
+// The synthetic counter package with the decoder `onnx_bytes`.
+void WriteSyntheticKvPackage(const std::filesystem::path& dir, const std::string& onnx_bytes) {
+  const std::filesystem::path src_dir{MODEL_PATH "engine/synthetic-qwen38"};
+  for (const char* name : {"genai_config.json", "ple.txt", "ple.data"}) {
+    std::filesystem::copy_file(src_dir / name, dir / name, std::filesystem::copy_options::overwrite_existing);
+  }
+  std::ofstream out{dir / "decoder.onnx", std::ios::binary};
+  out.write(onnx_bytes.data(), static_cast<std::streamsize>(onnx_bytes.size()));
+}
+
+struct KvMode {
+  const char* label;
+  std::optional<std::string> streaming_env;
+  std::optional<std::string> hot_tokens;
+  std::optional<std::string> layers_env;
+  bool streamed;
+};
+
+const std::array<KvMode, 3>& KvModes() {
+  static const std::array<KvMode, 3> modes{{
+      {"resident", std::string{"off"}, std::nullopt, std::nullopt, false},
+      {"full_streamed", std::nullopt, std::string{"16"}, std::string{"12"}, true},
+      {"partial_streamed", std::nullopt, std::string{"16"}, std::string{"1"}, true},
+  }};
+  return modes;
+}
+
+// Loads the package in `dir` in `mode` and runs `requests` consecutive greedy requests of `prompt_length` tokens that
+// generate `generated` tokens each; returns every request's tokens. `hot_cache_tokens` receives the hot window of the
+// loaded model (0 when it does not stream).
+std::vector<std::vector<int32_t>> RunKvMode(const std::filesystem::path& dir, const KvMode& mode, size_t prompt_length,
+                                            size_t generated, int requests, int& hot_cache_tokens) {
+  const ScopedEnvironmentVariable env_mode{"ORT_QWEN38_KV_STREAMING", mode.streaming_env};
+  const ScopedEnvironmentVariable env_hot{"ORT_DSA_KV_HOT_CACHE_TOKENS", std::nullopt};
+  const ScopedEnvironmentVariable env_res{"ORT_QWEN38_KV_RESIDENT", std::nullopt};
+  const ScopedEnvironmentVariable env_layers{"ORT_QWEN38_KV_STREAM_LAYERS", mode.layers_env};
+
+  auto config = CreateConfig(GetOrtEnv(), dir.string().c_str());
+  config->model.qwen38_graph.warmup = true;
+  if (mode.hot_tokens.has_value()) {
+    config->model.decoder.session_options.config_entries.emplace_back("ep.cuda.dsa_kv_hot_cache_tokens",
+                                                                      *mode.hot_tokens);
+  }
+  auto model = CreateModel(GetOrtEnv(), std::move(config));
+  const auto* qwen38 = dynamic_cast<const Qwen38GraphModel*>(model.get());
+  hot_cache_tokens = qwen38 ? qwen38->kv_hot_cache_tokens_ : -1;
+  auto engine = std::make_shared<Engine>(model);
+
+  std::vector<std::vector<int32_t>> streams;
+  for (int r = 0; r < requests; ++r) {
+    TurnOptions options;
+    options.max_generated_tokens = static_cast<int>(generated);
+    const std::vector<int32_t> prompt(prompt_length, 0);
+    auto request = CreateRequestWithPrompt(engine, prompt, options);
+    std::vector<int32_t> tokens;
+    std::array<EngineEvent, 8> events;
+    for (int run = 0; run < 256 && engine->HasPendingRequests(); ++run) {
+      const size_t count = engine->Run(events);
+      for (size_t i = 0; i < count; ++i) {
+        EXPECT_EQ(events[i].error_code, EngineErrorCode::None);
+        if (events[i].request == request && (events[i].flags & EngineEventFlagToken)) tokens.push_back(events[i].token);
+      }
+    }
+    EXPECT_FALSE(engine->HasPendingRequests());
+    streams.push_back(std::move(tokens));
+    request->Close();
+  }
+  return streams;
+}
+
+}  // namespace
+
+TEST_F(Qwen38GraphNativeTest, StreamedKvMatchesResidentAcrossConsecutiveRequests) {
+  for (int kv_elem_type : {static_cast<int>(ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16),
+                           static_cast<int>(ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8)}) {
+    SCOPED_TRACE(kv_elem_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 ? "FP16" : "INT8");
+    const ScopedTempDir dir{"genai_qwen38_kv_stream_"};
+    WriteSyntheticKvPackage(dir.path(), BuildSyntheticTwoLayerKvOnnx(kv_elem_type));
+    for (const auto& mode : KvModes()) {
+      SCOPED_TRACE(mode.label);
+      int hot_cache_tokens = 0;
+      // Two consecutive requests on the same engine: streamed and resident KV reset identically.
+      const auto streams = RunKvMode(dir.path(), mode, /*prompt_length=*/2, /*generated=*/2, /*requests=*/2,
+                                     hot_cache_tokens);
+      EXPECT_EQ(hot_cache_tokens > 0, mode.streamed);
+      for (const auto& tokens : streams) EXPECT_EQ(tokens, (std::vector<int32_t>{2, 4}));
+    }
+  }
+}
+
+// The counter graph above only reads position 0, inside the hot window. This one reads its KV counter at a position past
+// the configured 16-token hot window, and the requests grow the sequence past that window, so the streamed (host-mapped)
+// cold region must hold exactly what the resident cache holds. The synthetic graph has no QSA attention kernel, so this
+// checks the cold-KV storage and binding, not the EP's hot/cold attention arithmetic.
+TEST_F(Qwen38GraphNativeTest, StreamedKvMatchesResidentPastTheHotWindow) {
+  constexpr int kHotWindow = 16;
+  constexpr int64_t kColdPosition = kHotWindow + 4;
+  constexpr size_t kPromptLength = 18;
+  constexpr size_t kGenerated = 6;
+  static_assert(kPromptLength + kGenerated > static_cast<size_t>(kColdPosition));
+  for (int kv_elem_type : {static_cast<int>(ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16),
+                           static_cast<int>(ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8)}) {
+    SCOPED_TRACE(kv_elem_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 ? "FP16" : "INT8");
+    const ScopedTempDir dir{"genai_qwen38_kv_window_"};
+    WriteSyntheticKvPackage(dir.path(), BuildSyntheticTwoLayerKvOnnx(kv_elem_type, kColdPosition));
+    std::vector<std::vector<int32_t>> resident;
+    for (const auto& mode : KvModes()) {
+      SCOPED_TRACE(mode.label);
+      int hot_cache_tokens = 0;
+      const auto streams = RunKvMode(dir.path(), mode, kPromptLength, kGenerated, /*requests=*/2, hot_cache_tokens);
+      ASSERT_EQ(streams.size(), 2u);
+      for (const auto& tokens : streams) ASSERT_EQ(tokens.size(), kGenerated);
+      if (!mode.streamed) {
+        EXPECT_EQ(hot_cache_tokens, 0);
+        // The counter grows with every target Run, and a second request starts from a reset cache.
+        EXPECT_EQ(streams[0], streams[1]);
+        for (size_t i = 1; i < kGenerated; ++i) EXPECT_GT(streams[0][i], streams[0][i - 1]);
+        resident = streams;
+        continue;
+      }
+      ASSERT_EQ(hot_cache_tokens, kHotWindow);
+      EXPECT_EQ(streams, resident);
+    }
+  }
+}
 }  // namespace
 }  // namespace Generators::test
 
