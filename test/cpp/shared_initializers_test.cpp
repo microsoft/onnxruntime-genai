@@ -8,6 +8,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <numeric>
 #include <span>
 #include <string>
@@ -215,6 +216,39 @@ struct ScopedTempDir {
   std::filesystem::path dir;
 };
 
+struct CountingDeviceBuffer final : Generators::DeviceBuffer {
+  CountingDeviceBuffer(std::shared_ptr<Generators::DeviceBuffer> inner, size_t& copy_from_cpu_calls)
+      : inner_{std::move(inner)}, copy_from_cpu_calls_{copy_from_cpu_calls} {
+    p_device_ = inner_->p_device_;
+    p_cpu_ = inner_->p_cpu_;
+    size_in_bytes_ = inner_->size_in_bytes_;
+  }
+
+  const char* GetType() const override { return inner_->GetType(); }
+  void AllocateCpu() override {
+    inner_->AllocateCpu();
+    p_cpu_ = inner_->p_cpu_;
+  }
+  void CopyDeviceToCpu() override {
+    inner_->CopyDeviceToCpu();
+    p_cpu_ = inner_->p_cpu_;
+  }
+  void CopyCpuToDevice() override { inner_->CopyCpuToDevice(); }
+  void CopyFrom(size_t begin_dest, DeviceBuffer& source, size_t begin_source, size_t size_in_bytes) override {
+    inner_->CopyFrom(begin_dest, source, begin_source, size_in_bytes);
+  }
+  void Zero() override { inner_->Zero(); }
+  void CopyFromCpu(const void* source, size_t size_in_bytes) override {
+    ++copy_from_cpu_calls_;
+    inner_->CopyFromCpu(source, size_in_bytes);
+    p_cpu_ = inner_->p_cpu_;
+  }
+
+ private:
+  std::shared_ptr<Generators::DeviceBuffer> inner_;
+  size_t& copy_from_cpu_calls_;
+};
+
 struct FakeDevice final : Generators::DeviceInterface {
   explicit FakeDevice(Generators::DeviceType type)
       : type_{type}, cpu_{*Generators::GetDeviceInterface(Generators::DeviceType::CPU)} {}
@@ -228,7 +262,7 @@ struct FakeDevice final : Generators::DeviceInterface {
   std::string GetExecutionProviderName() const override { return "Fake"; }
   std::shared_ptr<Generators::DeviceBuffer> AllocateBase(size_t size) override {
     ++allocations;
-    return cpu_.AllocateBase(size);
+    return std::make_shared<CountingDeviceBuffer>(cpu_.AllocateBase(size), copy_from_cpu_calls);
   }
   std::shared_ptr<Generators::DeviceBuffer> WrapMemoryBase(void* memory, size_t size) override {
     return cpu_.WrapMemoryBase(memory, size);
@@ -239,6 +273,7 @@ struct FakeDevice final : Generators::DeviceInterface {
   std::unique_ptr<Generators::KeyValueCache> CreateKeyValueCache(Generators::State&) override { return nullptr; }
 
   size_t allocations{0};
+  size_t copy_from_cpu_calls{0};
 
  private:
   Generators::DeviceType type_;
@@ -373,8 +408,8 @@ TEST(SharedInitializerTests, RejectsOutOfRangeOffsetOrLengthBeforeAllocating) {
     EXPECT_NE(err.find("exceeds file size"), std::string::npos) << err;
   }
   {
-    // 1 TiB length must fail file-size validation before attempting vector allocation.
-    auto desc = model_dir.Range("head", {6}, "0");
+    // 1 TiB length (2^38 floats) must fail file-size validation before attempting vector allocation.
+    auto desc = model_dir.Range("head", {int64_t{1} << 38}, "0");
     desc.length = "1099511627776";
     const std::string err =
         CaptureError([&] { model.AddSharedInitializers({desc}, *options, *model.p_device_); });
@@ -417,6 +452,121 @@ TEST(SharedInitializerTests, CpuEmbeddingRejectsSharedInitializers) {
 
   const std::string err = CaptureError([&] { Generators::CpuEmbedding{model, Generators::GetOrtEnv()}; });
   EXPECT_NE(err.find("shared_initializers"), std::string::npos) << err;
+}
+
+TEST(SharedInitializerTests, RejectsShapeAndDataTypeErrorsBeforeReadingOrAllocating) {
+  ScopedModelDir model_dir;
+  SharedInitializerTestModel model{ConfigFor(nullptr, model_dir.dir)};
+  auto options = OptionsFor(model);
+  FakeDevice fake_cpu{Generators::DeviceType::CPU};
+
+  // Point at a missing file as well as weights.bin to verify validation fails before file I/O or device allocation.
+  const auto expect_rejected = [&](Generators::Config::Model::SharedInitializer desc, std::string_view substr) {
+    for (const char* file : {"weights.bin", "missing.bin"}) {
+      desc.data_file = file;
+      const std::string err = CaptureError([&] { model.AddSharedInitializers({desc}, *options, fake_cpu); });
+      EXPECT_NE(err.find(substr), std::string::npos) << "file=" << file << " err=" << err;
+      EXPECT_EQ(fake_cpu.allocations, 0u);
+      EXPECT_EQ(fake_cpu.copy_from_cpu_calls, 0u);
+    }
+  };
+
+  // Silent truncation: required_bytes (16) < length (24).
+  expect_rejected(model_dir.Range("head", {4}), "Byte size mismatch");
+  // Undersized buffer: required_bytes (32) > length (24).
+  expect_rejected(model_dir.Range("head", {8}), "Byte size mismatch");
+  // Zero-element shape with non-zero length, and non-zero shape with zero length.
+  {
+    auto desc = model_dir.Range("head", {0});
+    desc.length = "4";
+    expect_rejected(desc, "Byte size mismatch");
+  }
+  {
+    auto desc = model_dir.Range("head", {1});
+    desc.length = "0";
+    expect_rejected(desc, "Byte size mismatch");
+  }
+  // Negative dimensions (including after a zero dimension).
+  expect_rejected(model_dir.Range("head", {-6}), "Negative dimension");
+  expect_rejected(model_dir.Range("head", {2, -3}), "Negative dimension");
+  expect_rejected(model_dir.Range("head", {0, -1}), "Negative dimension");
+  // Overflowing shape product and overflowing byte size.
+  expect_rejected(model_dir.Range("head", {std::numeric_limits<int64_t>::max(), 2}), "Byte size overflow");
+  expect_rejected(model_dir.Range("head", {int64_t{1} << 62}), "Byte size overflow");
+  // Unsupported or out-of-range data types.
+  for (int bad_type : {static_cast<int>(ONNX_TENSOR_ELEMENT_DATA_TYPE_STRING), 999, -1}) {
+    auto desc = model_dir.Range("head", {6});
+    desc.data_type = bad_type;
+    expect_rejected(desc, "Unsupported ONNX tensor element data type");
+  }
+}
+
+TEST(SharedInitializerTests, PackedSubByteDataTypesValidateCeilByteSize) {
+  ScopedModelDir model_dir;
+  SharedInitializerTestModel model{ConfigFor(nullptr, model_dir.dir)};
+  auto options = OptionsFor(model);
+  FakeDevice fake_cpu{Generators::DeviceType::CPU};
+
+  // Even (6 uint4 -> 3 bytes) and odd (5 int4 -> ceil(5/2) = 3 bytes) element counts.
+  struct Case {
+    const char* name;
+    ONNXTensorElementDataType dtype;
+    std::vector<int64_t> shape;
+    const char* exact_length;
+    const char* short_length;
+    const char* long_length;
+  };
+  const Case cases[] = {
+      {"u4_even", ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT4, {6}, "3", "2", "4"},
+      {"i4_odd", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT4, {5}, "3", "2", "4"},
+  };
+
+  size_t expected_allocs = 0;
+  for (const auto& c : cases) {
+    for (const char* bad_len : {c.short_length, c.long_length}) {
+      Generators::Config::Model::SharedInitializer bad{c.name, "weights.bin", "0", bad_len, c.dtype, c.shape};
+      const std::string err = CaptureError([&] { model.AddSharedInitializers({bad}, *options, fake_cpu); });
+      EXPECT_NE(err.find("Byte size mismatch"), std::string::npos) << c.name << " len=" << bad_len << " err=" << err;
+      EXPECT_EQ(fake_cpu.allocations, expected_allocs);
+    }
+
+    Generators::Config::Model::SharedInitializer good{c.name, "weights.bin", "0", c.exact_length, c.dtype, c.shape};
+    ASSERT_NO_THROW(model.AddSharedInitializers({good}, *options, fake_cpu));
+    ++expected_allocs;
+    EXPECT_EQ(fake_cpu.allocations, expected_allocs);
+    auto info = model.shared_initializer_views_.back()->GetTensorTypeAndShapeInfo();
+    EXPECT_EQ(info->GetElementType(), c.dtype);
+    EXPECT_EQ(info->GetShape(), c.shape);
+  }
+}
+
+TEST(SharedInitializerTests, ZeroLengthSharedInitializerSkipsCopyFromCpuWithoutUb) {
+  ScopedModelDir model_dir;
+  SharedInitializerTestModel model{ConfigFor(nullptr, model_dir.dir)};
+  auto options_a = OptionsFor(model);
+  auto options_b = OptionsFor(model);
+  FakeDevice fake_cpu{Generators::DeviceType::CPU};
+
+  Generators::Config::Model::SharedInitializer empty_1d{
+      "empty_a", "weights.bin", "8", "0", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {0}};
+  Generators::Config::Model::SharedInitializer empty_2d{
+      "empty_b", "weights.bin", "8", "0", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {2, 0}};
+
+  ASSERT_NO_THROW(model.AddSharedInitializers({empty_1d}, *options_a, fake_cpu));
+  ASSERT_NO_THROW(model.AddSharedInitializers({empty_2d}, *options_b, fake_cpu));
+  EXPECT_EQ(fake_cpu.allocations, 1u);
+  EXPECT_EQ(fake_cpu.copy_from_cpu_calls, 0u);
+  ASSERT_EQ(model.shared_initializer_entries_.size(), 2u);
+  EXPECT_EQ(model.shared_initializer_entries_[0], model.shared_initializer_entries_[1]);
+  ASSERT_EQ(model.shared_initializer_views_.size(), 2u);
+  EXPECT_EQ(model.shared_initializer_views_[0]->GetTensorTypeAndShapeInfo()->GetShape(), (std::vector<int64_t>{0}));
+  EXPECT_EQ(model.shared_initializer_views_[1]->GetTensorTypeAndShapeInfo()->GetShape(), (std::vector<int64_t>{2, 0}));
+
+  // Out-of-bounds offset with length == 0 still fails file-size validation.
+  Generators::Config::Model::SharedInitializer oob_empty{
+      "empty_oob", "weights.bin", "64", "0", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {0}};
+  const std::string err = CaptureError([&] { model.AddSharedInitializers({oob_empty}, *options_a, fake_cpu); });
+  EXPECT_NE(err.find("exceeds file size"), std::string::npos) << err;
 }
 
 }  // namespace
