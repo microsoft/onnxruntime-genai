@@ -45,6 +45,14 @@ MarianModel::MarianModel(std::unique_ptr<Config> config, OrtEnv& ort_env)
     NormalizeSessionOptionsProviderNames(encoder_session_config);
     p_encoder_device_ = ResolveSessionDevice(encoder_session_config,
                                              /*is_primary_session_options=*/false);
+    const DeviceType encoder_device_type = p_encoder_device_->GetType();
+    const DeviceType decoder_device_type = p_device_->GetType();
+    if (encoder_device_type != decoder_device_type &&
+        !(encoder_device_type == DeviceType::WEBGPU && decoder_device_type == DeviceType::CPU)) {
+      throw std::runtime_error(
+          "Marian only supports mismatched encoder/decoder devices for WebGPU encoder with CPU decoder (got " +
+          to_string(encoder_device_type) + " encoder and " + to_string(decoder_device_type) + " decoder)");
+    }
     const bool disable_encoder_graph_capture =
         p_encoder_device_ && p_encoder_device_->DisablesEncoderGraphCapture();
     CreateSessionOptionsFromConfig(encoder_session_config, *encoder_session_options_,
