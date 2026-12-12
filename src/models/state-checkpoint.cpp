@@ -104,9 +104,8 @@ void StateCheckpointDescription::BindTensors(
   groups_.push_back({&tensors, device});
 }
 
-bool StateCheckpointDescription::Capture(
-    const std::shared_ptr<Snapshot>& snapshot, PrefixSnapshotCache& storage,
-    DeviceInterface* device, size_t length, std::string_view component) const {
+std::vector<StateCheckpointDescription::Buffer> StateCheckpointDescription::PrepareSnapshot(
+    const std::shared_ptr<Snapshot>& snapshot, size_t length) const {
   if (!snapshot || snapshot->state != PrefixSnapshotCache::State::Empty || !snapshot->buffers.empty())
     throw std::invalid_argument("State checkpoint must be empty before capture.");
   snapshot->owner = owner_;
@@ -139,6 +138,13 @@ bool StateCheckpointDescription::Capture(
     }
   }
   for (const auto& value : values_) snapshot->values.push_back(value.capture());
+  return sources;
+}
+
+bool StateCheckpointDescription::Capture(
+    const std::shared_ptr<Snapshot>& snapshot, PrefixSnapshotCache& storage,
+    DeviceInterface* device, size_t length, std::string_view component) const {
+  const auto sources = PrepareSnapshot(snapshot, length);
   if (!storage.Allocate(snapshot, device, component)) return false;
   try {
     for (size_t i = 0; i < sources.size(); ++i) {
@@ -306,7 +312,10 @@ std::pair<std::shared_ptr<StateCheckpointCache::Entry>, size_t> StateCheckpointC
   ++metrics_.lookups;
   metrics_.queried_tokens += tokens.size();
   const auto [match, length] = entries_.FindLongestCommonPrefix(tokens, [&](const auto& entry) {
-    return entry.checkpoint->compatibility == compatibility && entry.checkpoint->tokens.size() <= max_entry_tokens;
+    const auto& saved = *entry.checkpoint;
+    return saved.compatibility == compatibility && saved.tokens.size() <= max_entry_tokens &&
+           (!saved.exact_match_only ||
+            (saved.tokens.size() <= tokens.size() && std::equal(saved.tokens.begin(), saved.tokens.end(), tokens.begin())));
   });
   if (!match || length == 0 || length < min_tokens) return {nullptr, 0};
   ++metrics_.matches;

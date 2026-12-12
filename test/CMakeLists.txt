@@ -449,3 +449,29 @@ endif()
 
 add_test(NAME EngineUnitTests COMMAND engine_unit_tests)
 set_tests_properties(EngineUnitTests PROPERTIES LABELS "engine;unit")
+
+add_executable(persistent_prefix_cache_benchmark
+  "${CMAKE_SOURCE_DIR}/benchmark/c/persistent-prefix-cache.cpp")
+# Optional focused runner; these cases also remain in engine_unit_tests.
+add_executable(persistent_prefix_cache_tests EXCLUDE_FROM_ALL
+  "${CMAKE_CURRENT_SOURCE_DIR}/cpp/engine/engine_test_main.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cpp/engine/generator-checkpoint-tests.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cpp/engine/state-checkpoint-tests.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cpp/engine/persistent-prefix-cache-tests.cpp")
+target_link_libraries(persistent_prefix_cache_tests PRIVATE GTest::gtest)
+foreach(prefix_target IN ITEMS persistent_prefix_cache_benchmark persistent_prefix_cache_tests)
+  target_include_directories(${prefix_target} PRIVATE
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/cpp
+    "${nlohmann_json_SOURCE_DIR}/include"
+  )
+  target_link_libraries(${prefix_target} PRIVATE onnxruntime-genai-obj)
+  add_dependencies(${prefix_target} onnxruntime-genai)
+  set_target_properties(${prefix_target} PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "$<TARGET_FILE_DIR:onnxruntime-genai>"
+    FOLDER "Tests"
+  )
+  if(NOT MSVC)
+    target_compile_options(${prefix_target} PRIVATE "-fvisibility=hidden")
+  endif()
+endforeach()

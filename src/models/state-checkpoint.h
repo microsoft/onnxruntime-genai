@@ -100,6 +100,9 @@ class StateCheckpointDescription {
   void Restore(const Snapshot& snapshot, DeviceInterface* device, size_t length = 0) const;
 
  private:
+  friend class StateCheckpointCache;
+  std::vector<Buffer> PrepareSnapshot(const std::shared_ptr<Snapshot>& snapshot, size_t length) const;
+
   struct Binding {
     std::string name;
     std::function<Buffer()> view;
@@ -123,10 +126,14 @@ class StateCheckpointCache {
  public:
   // Prefill policies whose snapshots cannot substitute for each other. The live sequence capacity
   // (max_length) is not part of it: restores copy KV rows at the destination's stride.
-  enum class RopeRegime { kNone, kShort, kLong };  // LongRoPE rotary factors that produced the KV.
+  enum class RopeRegime { kNone,
+                          kShort,
+                          kLong };  // LongRoPE rotary factors that produced the KV.
   struct Compatibility {
-    size_t chunk_size{};
-    RopeRegime rope_regime{RopeRegime::kNone};
+    constexpr Compatibility(size_t chunk = 0, RopeRegime regime = RopeRegime::kNone)
+        : chunk_size{chunk}, rope_regime{regime} {}
+    size_t chunk_size;
+    RopeRegime rope_regime;
     bool operator==(const Compatibility& other) const {
       return chunk_size == other.chunk_size && rope_regime == other.rope_regime;
     }
@@ -134,6 +141,7 @@ class StateCheckpointCache {
   struct Entry : StateCheckpointDescription::Snapshot {
     std::vector<int32_t> tokens;
     Compatibility compatibility{};
+    bool exact_match_only{};
     std::span<const int32_t> Tokens() const { return tokens; }
     bool IsResident() const { return state == PrefixSnapshotCache::State::Resident; }
   };
@@ -152,6 +160,13 @@ class StateCheckpointCache {
   // whole entry. Only the kept KV rows are copied.
   void Restore(const Entry& entry, const StateCheckpointDescription& description, DeviceInterface* device,
                size_t matched_tokens = 0);
+  // Experimental, explicit CPU KV persistence. The caller supplies an identity covering the model,
+  // effective configuration and runtime/build. Records are immutable and imports require the full prefix.
+  bool Save(const std::filesystem::path& directory, std::string_view identity,
+            std::span<const int32_t> tokens, DeviceInterface* device, Compatibility compatibility = {});
+  bool Load(const std::filesystem::path& directory, std::string_view identity,
+            std::span<const int32_t> tokens, const StateCheckpointDescription& description,
+            DeviceInterface* device, size_t max_file_bytes, Compatibility compatibility = {});
   const PrefixCacheMetrics& Metrics() const { return metrics_; }
 
  private:
