@@ -113,6 +113,14 @@ struct FixedStateBinding {
   OrtValue* state_update_value{};
   const char* state_update_capsule_name{};
   OrtValue* state_update_capsule{};
+  // Deferred state updates: transitions captured by the previous step that the operator applies
+  // before this step's tokens. Null when the model does not expose pending inputs.
+  const char* pending_count_name{};
+  OrtValue* pending_count{};
+  const char* pending_value_name{};
+  OrtValue* pending_value{};
+  const char* pending_capsule_name{};
+  OrtValue* pending_capsule{};
 };
 
 enum class FixedStateReservationState {

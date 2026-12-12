@@ -80,6 +80,12 @@ inline std::shared_ptr<Model> LoadSyntheticHybridModel() {
   return CreateModel(GetOrtEnv(), MODEL_PATH "engine/synthetic-hybrid");
 }
 
+// The synthetic hybrid decoder plus deferred state-update inputs (state_update_pending_count and a
+// past_state_update.* input per compact capture output).
+inline std::shared_ptr<Model> LoadSyntheticHybridDeferredModel() {
+  return CreateModel(GetOrtEnv(), MODEL_PATH "engine/synthetic-hybrid-deferred");
+}
+
 inline std::shared_ptr<Model> LoadSyntheticFixedComponentsModel() {
   return CreateModel(GetOrtEnv(), MODEL_PATH "engine/synthetic-fixed-components");
 }

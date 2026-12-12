@@ -88,6 +88,8 @@ class Qwen35TextModel(Model):
 
         capacity = self.context_length_attrs["state_update_capacity"]
         if not capacity:
+            if self.context_length_attrs.get("deferred_state_update", False):
+                raise ValueError("deferred_state_update requires a nonzero state_update_capacity")
             return
 
         self.input_names["state_update.capture_count"] = "state_update_capture_count"
@@ -115,6 +117,22 @@ class Qwen35TextModel(Model):
         }
         self.output_types["state_update.recurrent_capsule"] = ir.DataType.FLOAT
         self.output_shapes["state_update.recurrent_capsule"] = ["batch_size", capsule_width]
+
+        if not self.context_length_attrs.get("deferred_state_update", False):
+            return
+        if self.ep != "cuda" or not self.use_paged_attention:
+            raise ValueError("deferred_state_update requires the CUDA EP and use_paged_attention=true")
+        # Deferred commit: each verify step first applies the accepted prefix of the previous step's captured
+        # transitions (fed back as past_state_update.*) to the stored state, so no separate replay pass runs.
+        self.input_names["state_update.pending_count"] = "state_update_pending_count"
+        self.input_types["state_update.pending_count"] = ir.DataType.INT32
+        self.input_shapes["state_update.pending_count"] = ["batch_size"]
+        for key in ("conv_value", "recurrent_capsule"):
+            self.input_names[f"past_state_update.{key}"] = {
+                layer_id: f"past_{name}" for layer_id, name in self.output_names[f"state_update.{key}"].items()
+            }
+            self.input_types[f"past_state_update.{key}"] = self.output_types[f"state_update.{key}"]
+            self.input_shapes[f"past_state_update.{key}"] = self.output_shapes[f"state_update.{key}"]
 
     def make_inputs_and_outputs(self):
         # Qwen-3.5 uses 3D position_ids
@@ -391,6 +409,7 @@ class Qwen35TextModel(Model):
             "state_update_capture_count": self.input_names["state_update.capture_count"],
             "state_update_value": self.output_names["state_update.conv_value"][layer_id],
             "state_update_value_shape": self.output_shapes["state_update.conv_value"],
+            **self.make_pending_state_update_kwargs("conv_value", layer_id),
         }
 
     def make_recurrent_state_update_kwargs(self, layer_id):
@@ -404,6 +423,16 @@ class Qwen35TextModel(Model):
             "state_update_active": self.input_names["state_update.active"],
             "state_update_capsule": self.output_names["state_update.recurrent_capsule"][layer_id],
             "state_update_capsule_shape": self.output_shapes["state_update.recurrent_capsule"],
+            **self.make_pending_state_update_kwargs("recurrent_capsule", layer_id),
+        }
+
+    def make_pending_state_update_kwargs(self, key, layer_id):
+        """Deferred-commit inputs for this layer, or nothing when deferred_state_update is off."""
+        if "state_update.pending_count" not in self.input_names:
+            return {}
+        return {
+            "pending_state_update": self.input_names[f"past_state_update.{key}"][layer_id],
+            "state_update_pending_count": self.input_names["state_update.pending_count"],
         }
 
     def make_gated_delta_net_layer(self, layer_id, linear_attn, conv_output, b_name, a_name):
