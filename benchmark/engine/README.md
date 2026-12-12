@@ -142,6 +142,7 @@ Each config is a list of scenario entries:
 | `execution_provider` | e.g. `cuda`. |
 | `execution_provider_library` | Path to the provider plugin. Required for `cuda`, registered once per process. |
 | `generation_tokens` | Tokens generated per request. |
+| `force_generation_tokens` | Optional, default `false`. `decode_baseline` only. When `true`, each turn sets a minimum of `generation_tokens` generated tokens, so an end-of-sequence token cannot end a request early. Without it, a request that finishes early fails the run. The execution backend must support a per-turn minimum; otherwise the turn is rejected. |
 
 `long_prefill` and `mixed_workload` truncate a RULER prompt that would leave no room for generation
 within the model-configured session limit, reporting both requested and actual token counts.
@@ -187,6 +188,19 @@ out/
 
 Each result file contains the run status, config metadata, TTFT / inter-token latency percentiles,
 per-request records, and scenario-specific metrics.
+
+`decode_baseline` reports these latency metrics:
+
+- `ttft_ms`: per request, from the start of the run (all requests are submitted together) to the
+  first generated token, so it includes queueing behind other requests' prefill.
+- `inter_token_latency_ms`: every gap between consecutive tokens of a request, pooled over all
+  requests and measured runs, summarized as `p50`, `p95` and `mean`. Tokens that arrive in the same
+  engine step contribute zero-length gaps.
+- `tpot_ms` (per request in `raw_requests`): the mean of that request's gaps, which is
+  `(last token time - first token time) / (generated tokens - 1)`. The first token is excluded.
+- `tokens_per_s` (in `scenario_metrics`, one value per run): all generated tokens divided by the wall
+  time of the run, including prefill. It is not a decode-only rate; `1000 / tpot_ms` gives a
+  request's own decode rate.
 
 Device memory is sampled on a background thread while the scenario runs. NVML is loaded lazily, so
 `peak_device_memory_mb` and `steady_state_device_memory_mb` are 0 on machines without an NVIDIA

@@ -47,11 +47,11 @@ nlohmann::json ScenarioBase::Run(const ScenarioConfig& config, const BenchmarkCo
       {"execution_provider", config.execution_provider},
       {"concurrency", config.concurrency},
       {"generation_tokens", config.generation_tokens},
+      {"force_generation_tokens", config.force_generation_tokens},
       {"measured_runs", config.measured_runs}};
   if (config.prompt_length_k) {
     result["config_metadata"]["prompt_length_k"] = *config.prompt_length_k;
   }
-
   try {
     ValidateConfig(config);
     const ScenarioExecutionOutput output = Execute(config, context);
@@ -59,11 +59,15 @@ nlohmann::json ScenarioBase::Run(const ScenarioConfig& config, const BenchmarkCo
     nlohmann::json raw_requests = nlohmann::json::array();
     int incomplete_count = 0;
     for (const auto& request : output.requests) {
-      raw_requests.push_back({{"request_id", request.request_id},
-                              {"ttft_ms", request.ttft_ms},
-                              {"inter_token_latency_ms", request.inter_token_latency_ms},
-                              {"completed", request.completed},
-                              {"role", request.role}});
+      nlohmann::json raw_request = {{"request_id", request.request_id},
+                                    {"ttft_ms", request.ttft_ms},
+                                    {"inter_token_latency_ms", request.inter_token_latency_ms},
+                                    {"completed", request.completed},
+                                    {"role", request.role}};
+      if (request.tpot_ms) {
+        raw_request["tpot_ms"] = *request.tpot_ms;
+      }
+      raw_requests.push_back(std::move(raw_request));
       incomplete_count += request.completed ? 0 : 1;
     }
 
@@ -77,10 +81,14 @@ nlohmann::json ScenarioBase::Run(const ScenarioConfig& config, const BenchmarkCo
       result["status"] = "success";
       result["error"] = nullptr;
     }
+    nlohmann::json itl_summary = {{"p50", output.inter_token_latency_p50_ms}, {"p95", output.inter_token_latency_p95_ms}};
+    if (output.inter_token_latency_mean_ms) {
+      itl_summary["mean"] = *output.inter_token_latency_mean_ms;
+    }
     result["core_metrics"] = {
         {"summary",
          {{"ttft_ms", {{"p5", output.ttft_p5_ms}, {"p50", output.ttft_p50_ms}, {"p95", output.ttft_p95_ms}}},
-          {"inter_token_latency_ms", {{"p50", output.inter_token_latency_p50_ms}, {"p95", output.inter_token_latency_p95_ms}}},
+          {"inter_token_latency_ms", std::move(itl_summary)},
           {"peak_device_memory_mb", output.peak_device_memory_mb},
           {"steady_state_device_memory_mb", output.steady_state_device_memory_mb}}},
         {"raw_requests", std::move(raw_requests)}};

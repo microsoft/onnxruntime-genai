@@ -55,6 +55,7 @@ std::vector<ScenarioConfig> ParseScenarioConfigs(const nlohmann::json& root) {
       config.generation_tokens = e.value("generation_tokens", config.generation_tokens);
       config.warmup_runs = e.value("warmup_runs", config.warmup_runs);
       config.measured_runs = e.value("measured_runs", config.measured_runs);
+      config.force_generation_tokens = e.value("force_generation_tokens", config.force_generation_tokens);
       configs.push_back(std::move(config));
     }
   } catch (const std::exception&) {
