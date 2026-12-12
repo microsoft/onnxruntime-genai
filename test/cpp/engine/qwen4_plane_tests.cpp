@@ -630,8 +630,11 @@ TEST(Qwen4PleDescriptionTest, RejectsMalformedTables) {
                      "shard ple/a.bin 0 4\n"),
                std::runtime_error);
 
-  // Shards must stay inside the model folder.
-  for (const char* path : {"../a.bin", "ple/../../a.bin", "/etc/a.bin"}) {
+  // Shards may start with at most one leading ".." to reference a shared sibling directory under the model folder's parent.
+  EXPECT_NO_THROW(parse("qwen4_ple_table 1\nn_heads 2\nhead_dim 4\nvocab 2 2\noffset 0 2\n"
+                        "shard ../engram/ple_q8/a.bin 0 4\n"));
+  for (const char* path :
+       {"../../a.bin", "ple/../../a.bin", "../engram/../a.bin", "./../a.bin", "..", "../", "/etc/a.bin", "C:/a.bin"}) {
     EXPECT_THROW(parse(std::string("qwen4_ple_table 1\nn_heads 2\nhead_dim 4\nvocab 2 2\noffset 0 2\nshard ") + path +
                        " 0 4\n"),
                  std::runtime_error)
@@ -642,12 +645,12 @@ TEST(Qwen4PleDescriptionTest, RejectsMalformedTables) {
   for (int i = 0; i < 257; ++i) too_many += "shard ple/a.bin 0 1\n";
   EXPECT_THROW(parse(too_many), std::runtime_error);
 
-  // CRLF lines make neither a wrong header nor a shard outside the model folder acceptable.
+  // CRLF lines make neither a wrong header nor a multi-parent escaping shard acceptable.
   EXPECT_NO_THROW(parse_raw(WithCrlfLines(kValidPleTable)));
   EXPECT_THROW(parse_raw("qwen4_ple_table 2\r\n"), std::runtime_error);
   std::string escaping_shard = kValidPleTable;
   escaping_shard.replace(escaping_shard.find("ple/a.safetensors"), std::string{"ple/a.safetensors"}.size(),
-                         "../a.safetensors");
+                         "../../a.safetensors");
   EXPECT_THROW(parse_raw(WithCrlfLines(escaping_shard)), std::runtime_error);
 
   // Without a format line the scale picks the decoder of the shards (negative: INT8), so a table without a usable one is
@@ -866,6 +869,97 @@ TEST(Qwen4PleTableTest, ValidatesShardFileBoundsAndUsesDevicePointer) {
 
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
+}
+
+TEST(Qwen4PleTableTest, SupportsSiblingExternalPleViaSingleLeadingParent) {
+  const auto model_root = MakeScratchDir("ple_shared_root");
+  const auto variant_1 = model_root / "model_variant_1";
+  const auto variant_2 = model_root / "model_variant_2";
+  const auto engram_q8 = model_root / "engram" / "ple_q8";
+  const auto engram_q4 = model_root / "engram" / "ple_q4";
+  std::filesystem::create_directories(variant_1);
+  std::filesystem::create_directories(variant_2);
+  std::filesystem::create_directories(engram_q8 / "ple_int8");
+  std::filesystem::create_directories(engram_q4 / "ple_int4");
+  WriteFile(engram_q8 / "ple_int8" / "a.safetensors", std::string(128 + 11 * 4, 'a'));
+  WriteFile(engram_q8 / "ple_int8" / "b.safetensors", std::string(13 * 4, 'b'));
+  WriteFile(engram_q4 / "ple_int4" / "a.safetensors", std::string(128 + 11 * 4, 'c'));
+  WriteFile(engram_q4 / "ple_int4" / "b.safetensors", std::string(13 * 4, 'd'));
+
+  // Layout 1: ple_table.txt inside variant_1 referencing sibling shards with a single leading "..".
+  const std::string v1_table_text =
+      "qwen4_ple_table 1\n"
+      "n_heads 2\n"
+      "head_dim 4\n"
+      "heads_per_ngram 1\n"
+      "eos 1\n"
+      "scale 0.5\n"
+      "mult 3 5 7 0\n"
+      "vocab 11 13\n"
+      "offset 0 11\n"
+      "shard ../engram/ple_q8/ple_int8/a.safetensors 128 11\n"
+      "shard ../engram/ple_q8/ple_int8/b.safetensors 0 13\n";
+  const auto v1_table = WriteFile(variant_1 / "ple_table.txt", v1_table_text);
+  {
+    Qwen4Plane plane;
+    InitStubPlane(plane);
+    Qwen4PleTable ple{plane, ResolveQwen4PleTablePath(variant_1, "ple_table.txt"), variant_1, 64};
+    EXPECT_EQ(ple.params.shard_end[0], 11);
+    EXPECT_EQ(ple.params.shard_end[1], 24);
+  }
+  EXPECT_EQ(v1_table, variant_1 / "ple_table.txt");
+
+  // Layout 2: ple_table.txt itself inside ../engram/ple_q4/ with shard paths relative to that table directory.
+  const std::string q4_table_text =
+      "qwen4_ple_table 1\n"
+      "n_heads 2\n"
+      "head_dim 4\n"
+      "heads_per_ngram 1\n"
+      "eos 1\n"
+      "scale 0.5\n"
+      "mult 3 5 7 0\n"
+      "vocab 11 13\n"
+      "offset 0 11\n"
+      "shard ple_int4/a.safetensors 128 11\n"
+      "shard ple_int4/b.safetensors 0 13\n";
+  WriteFile(engram_q4 / "ple_table.txt", q4_table_text);
+  {
+    Qwen4Plane plane;
+    InitStubPlane(plane);
+    const auto resolved_table = ResolveQwen4PleTablePath(variant_2, "../engram/ple_q4/ple_table.txt");
+    Qwen4PleTable ple{plane, resolved_table, variant_2, 64};
+    EXPECT_EQ(ple.params.shard_end[0], 11);
+    EXPECT_EQ(ple.params.shard_end[1], 24);
+  }
+
+  // Reject escaping above model_root via two leading ".." components or a symlink outside model_root.
+  EXPECT_THROW(ResolveQwen4PleTablePath(variant_2, "../../outside.txt"), std::runtime_error);
+  const auto outside_dir = MakeScratchDir("ple_outside_grandparent");
+  const auto outside_file = WriteFile(outside_dir / "escape.safetensors", std::string(256, 'x'));
+  std::error_code sym_ec;
+  std::filesystem::create_symlink(outside_file, engram_q8 / "ple_int8" / "escape.safetensors", sym_ec);
+  if (!sym_ec) {
+    const std::string escape_table =
+        "qwen4_ple_table 1\n"
+        "n_heads 2\n"
+        "head_dim 4\n"
+        "heads_per_ngram 1\n"
+        "eos 1\n"
+        "scale 0.5\n"
+        "mult 3 5 7 0\n"
+        "vocab 11 13\n"
+        "offset 0 11\n"
+        "shard ../engram/ple_q8/ple_int8/a.safetensors 128 11\n"
+        "shard ../engram/ple_q8/ple_int8/escape.safetensors 0 13\n";
+    const auto escape_path = WriteFile(variant_1 / "escape_table.txt", escape_table);
+    Qwen4Plane plane;
+    InitStubPlane(plane);
+    EXPECT_THROW((Qwen4PleTable{plane, escape_path, variant_1, 64}), std::runtime_error);
+  }
+
+  std::error_code ec;
+  std::filesystem::remove_all(outside_dir, ec);
+  std::filesystem::remove_all(model_root, ec);
 }
 
 // The weight pool registers the page-aligned ranges it uses. A registration of the whole file would make each of them fail with

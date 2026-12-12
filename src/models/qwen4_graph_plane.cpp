@@ -1408,6 +1408,94 @@ PlaneHostBuffer& PlaneHostBuffer::operator=(PlaneHostBuffer&& other) noexcept {
 // ------------------------------------------------------------------------------------------------
 // PLE table
 // ------------------------------------------------------------------------------------------------
+namespace {
+
+bool IsAsciiAlpha(char c) {
+  return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+
+// Validates a relative PLE path (ple_table or shard). Rejects absolute/rooted paths and any ".."
+// component except a single leading ".." followed by at least one real path component (for shared
+// sibling PLE directories such as ../engram/ple_q8/ple_int8/...). Returns true iff the path begins
+// with that single leading "..".
+bool ValidatePleRelativePath(const std::string& path, const char* what) {
+  const auto reject = [&](const char* detail) {
+    throw std::runtime_error(std::string("qwen4_graph: ") + what + " " + detail + ": " + path);
+  };
+  if (path.empty() || path[0] == '/' || path[0] == '\\' ||
+      (path.size() >= 2 && IsAsciiAlpha(path[0]) && path[1] == ':') ||
+      std::filesystem::path{path}.has_root_path()) {
+    reject("must be a relative path (may start with at most one '..')");
+  }
+  std::string component;
+  size_t component_index = 0;
+  bool starts_with_parent = false;
+  bool has_child_after_parent = false;
+  for (size_t i = 0; i <= path.size(); ++i) {
+    if (i == path.size() || path[i] == '/' || path[i] == '\\') {
+      if (component == "..") {
+        if (component_index == 0) {
+          starts_with_parent = true;
+        } else {
+          reject("may only start with a single leading '..'");
+        }
+      } else if (starts_with_parent && !component.empty() && component != ".") {
+        has_child_after_parent = true;
+      }
+      if (!component.empty() || i < path.size()) {
+        ++component_index;
+      }
+      component.clear();
+    } else {
+      component += path[i];
+    }
+  }
+  if (starts_with_parent && !has_child_after_parent) {
+    reject("starting with '..' must reference a path beneath the parent directory");
+  }
+  return starts_with_parent;
+}
+
+bool IsCanonicalPathWithinRoot(const std::filesystem::path& candidate, const std::filesystem::path& canonical_root) {
+  auto root_it = canonical_root.begin();
+  auto cand_it = candidate.begin();
+  for (; root_it != canonical_root.end(); ++root_it, ++cand_it) {
+    if (cand_it == candidate.end() || *cand_it != *root_it) return false;
+  }
+  return true;
+}
+
+std::filesystem::path ParentDirectoryOfModelRoot(const std::filesystem::path& canonical_root, const std::string& path) {
+  const std::filesystem::path parent = canonical_root.parent_path();
+  if (parent.empty() || parent == canonical_root) {
+    throw std::runtime_error("qwen4_graph: PLE path cannot traverse above filesystem root: " + path);
+  }
+  return parent;
+}
+
+}  // namespace
+
+std::filesystem::path ResolveQwen4PleTablePath(const std::filesystem::path& model_root,
+                                               const std::string& ple_table_rel_path) {
+  const bool starts_with_parent = ValidatePleRelativePath(ple_table_rel_path, "model.qwen4_graph.ple_table");
+  std::error_code ec;
+  const std::filesystem::path canonical_root = std::filesystem::canonical(model_root, ec);
+  if (ec || canonical_root.empty()) {
+    throw std::runtime_error("qwen4_graph: cannot resolve the model folder " + model_root.string());
+  }
+  const std::filesystem::path allowed_root =
+      starts_with_parent ? ParentDirectoryOfModelRoot(canonical_root, ple_table_rel_path) : canonical_root;
+  const std::filesystem::path full = model_root / ple_table_rel_path;
+  const std::filesystem::path canonical_table = std::filesystem::canonical(full, ec);
+  if (ec || canonical_table.empty()) {
+    throw std::runtime_error("qwen4_graph: cannot open the PLE table " + full.string());
+  }
+  if (!IsCanonicalPathWithinRoot(canonical_table, allowed_root)) {
+    throw std::runtime_error("qwen4_graph: PLE table path resolves outside the allowed directory: " + full.string());
+  }
+  return canonical_table;
+}
+
 Qwen4PleDescription ParseQwen4PleDescription(const std::filesystem::path& table_path) {
   std::ifstream in(table_path);
   if (!in) throw std::runtime_error("qwen4_graph: cannot open the PLE table " + table_path.string());
@@ -1477,13 +1565,7 @@ Qwen4PleDescription ParseQwen4PleDescription(const std::filesystem::path& table_
       fields >> shard.path >> shard.offset >> shard.rows;
       if (fields.fail() || shard.rows <= 0)
         throw std::runtime_error("qwen4_graph: malformed PLE shard line: " + line);
-      const std::filesystem::path shard_path{shard.path};
-      // has_root_path(), not is_absolute(): on Windows "/a.bin" and "C:a.bin" are not absolute but still leave the folder.
-      if (shard_path.has_root_path() || shard.path.find("..") != std::string::npos)
-        throw std::runtime_error(
-            "qwen4_graph: a PLE shard path must be relative to the model folder and must not contain "
-            "'..': " +
-            shard.path);
+      ValidatePleRelativePath(shard.path, "a PLE shard path");
       description.shards.push_back(std::move(shard));
     }
   }
@@ -1586,29 +1668,46 @@ void RequireInsideModelFolder(const std::string& path, const char* what) {
 }
 
 #if !defined(QWEN4_GRAPH_NO_POSIX)
-bool IsCanonicalPathWithinRoot(const std::filesystem::path& candidate, const std::filesystem::path& canonical_root) {
-  auto root_it = canonical_root.begin();
-  auto cand_it = candidate.begin();
-  for (; root_it != canonical_root.end(); ++root_it, ++cand_it) {
-    if (cand_it == candidate.end() || *cand_it != *root_it) return false;
-  }
-  return true;
-}
-
 std::filesystem::path ResolvePleShardPathWithinRoot(const std::filesystem::path& root,
-                                                    const std::string& shard_rel_path) {
+                                                    const std::string& shard_rel_path,
+                                                    const std::filesystem::path& table_path = {}) {
+  const bool starts_with_parent = ValidatePleRelativePath(shard_rel_path, "a PLE shard path");
   std::error_code ec;
   const std::filesystem::path canonical_root = std::filesystem::canonical(root, ec);
   if (ec || canonical_root.empty()) {
     throw std::runtime_error("qwen4_graph: cannot resolve the model folder " + root.string());
   }
-  const std::filesystem::path full = root / shard_rel_path;
+
+  std::filesystem::path base_dir = root;
+  std::filesystem::path allowed_root = canonical_root;
+  if (starts_with_parent) {
+    // Always resolve a leading ".." relative to the model root so it can never chain past one parent level.
+    allowed_root = ParentDirectoryOfModelRoot(canonical_root, shard_rel_path);
+  } else if (!table_path.empty()) {
+    const std::filesystem::path canonical_table = std::filesystem::canonical(table_path, ec);
+    if (!ec && !canonical_table.empty()) {
+      const std::filesystem::path canonical_table_dir = canonical_table.parent_path();
+      if (!IsCanonicalPathWithinRoot(canonical_table_dir, canonical_root)) {
+        const std::filesystem::path canonical_parent = ParentDirectoryOfModelRoot(canonical_root, table_path.string());
+        if (!IsCanonicalPathWithinRoot(canonical_table_dir, canonical_parent)) {
+          throw std::runtime_error("qwen4_graph: PLE table path resolves outside the allowed directory: " +
+                                   table_path.string());
+        }
+        // When ple_table itself lives in a sibling directory (e.g. ../engram/ple_q8/ple_table.txt),
+        // relative shard paths without ".." resolve beside that table and stay confined to its directory.
+        base_dir = canonical_table_dir;
+        allowed_root = canonical_table_dir;
+      }
+    }
+  }
+
+  const std::filesystem::path full = base_dir / shard_rel_path;
   const std::filesystem::path canonical_shard = std::filesystem::canonical(full, ec);
   if (ec || canonical_shard.empty()) {
     throw std::runtime_error("qwen4_graph: cannot open the PLE shard file " + full.string());
   }
-  if (!IsCanonicalPathWithinRoot(canonical_shard, canonical_root)) {
-    throw std::runtime_error("qwen4_graph: PLE shard path resolves outside the model folder: " + full.string());
+  if (!IsCanonicalPathWithinRoot(canonical_shard, allowed_root)) {
+    throw std::runtime_error("qwen4_graph: PLE shard path resolves outside the allowed directory: " + full.string());
   }
   return canonical_shard;
 }
@@ -1852,7 +1951,7 @@ Qwen4PleTable::Qwen4PleTable(Qwen4Plane& plane, const std::filesystem::path& tab
   try {
     for (size_t i = 0; i < description.shards.size(); ++i) {
       const auto& shard = description.shards[i];
-      const std::filesystem::path full = ResolvePleShardPathWithinRoot(root, shard.path);
+      const std::filesystem::path full = ResolvePleShardPathWithinRoot(root, shard.path, table_path);
       const uint64_t rows_u64 = static_cast<uint64_t>(shard.rows);
       if (row_bytes == 0 || rows_u64 > std::numeric_limits<size_t>::max() / row_bytes) {
         throw std::runtime_error("qwen4_graph: PLE shard byte size overflows for " + full.string());
@@ -2076,7 +2175,7 @@ Qwen4PleTable::Qwen4PleTable(Qwen4Plane& plane, const std::filesystem::path& tab
   try {
     for (size_t i = 0; i < description.shards.size(); ++i) {
       const auto& shard = description.shards[i];
-      const std::filesystem::path full = ResolvePleShardPathWithinRoot(root, shard.path);
+      const std::filesystem::path full = ResolvePleShardPathWithinRoot(root, shard.path, table_path);
       const int fd = open(full.c_str(), O_RDONLY);
       if (fd < 0) throw std::runtime_error("qwen4_graph: cannot open the PLE shard file " + full.string());
       struct stat st{};

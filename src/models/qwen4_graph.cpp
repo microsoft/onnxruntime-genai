@@ -1119,7 +1119,8 @@ void Qwen4GraphEngine::Initialize(bool is_session_recreation) {
   ConfigureActiveVerifyRows();
   const auto ple_start = Clock::now();
   const std::filesystem::path model_root{model_.config_->config_path.string()};
-  ple_ = std::make_unique<Qwen4PleTable>(plane_, model_root / q.ple_table, model_root, capacity_, ple_staged_);
+  const std::filesystem::path ple_table_path = ResolveQwen4PleTablePath(model_root, q.ple_table);
+  ple_ = std::make_unique<Qwen4PleTable>(plane_, ple_table_path, model_root, capacity_, ple_staged_);
   ple_register_seconds = SecondsSince(ple_start);
   params_dev_ = PlaneBuffer(plane_, sizeof(Qwen4PleParams), stream_);
   plane_.Check(plane_.memcpy_h2d(params_dev_.data(), &ple_->params, sizeof(Qwen4PleParams), stream_), "PLE params");
@@ -1777,7 +1778,7 @@ void Qwen4GraphEngine::BuildTarget() {
   if (fold_ && !model_.dual_gpu_ && !config.model.dflash2.filename.empty() &&
       plane_.prep_fold_async && plane_.finish_fold_async && GetQwen4Env("PLE_OVERLAP") != "0") {
     const std::filesystem::path root{config.config_path.string()};
-    const auto description = ParseQwen4PleDescription(root / config.model.qwen4_graph.ple_table);
+    const auto description = ParseQwen4PleDescription(ResolveQwen4PleTablePath(root, config.model.qwen4_graph.ple_table));
     // Only a staged Q8_0 table can be gathered on the CPU while the graph runs, and only graphs that read PLE data
     // through CUDA MatMulPacked can wait for it (a shape-only alias is OK).
     if (ple_staged_ && description.format == Qwen4PleFormat::kQ8_0 &&
@@ -5211,7 +5212,7 @@ Qwen4EmbeddingFormat RequireQwen4PackageSupportedByPlane(const Qwen4Plane& plane
     plane.RequireCapabilities(QWEN4_PLANE_CAP_BATCHED_PREP | QWEN4_PLANE_CAP_CTX_SLOT_STRIDE,
                               "several request slots (model.qwen4_graph.max_batch_size > 1)");
   }
-  const std::filesystem::path ple_table_path = model_folder / config.model.qwen4_graph.ple_table;
+  const std::filesystem::path ple_table_path = ResolveQwen4PleTablePath(model_folder, config.model.qwen4_graph.ple_table);
   RequireQwen4PleTableSupported(plane, ParseQwen4PleDescription(ple_table_path), ple_table_path);
   if (config.model.embedding.filename.empty()) return Qwen4EmbeddingFormat::kNone;
   const std::filesystem::path embed_data_path = model_folder / (config.model.embedding.filename + ".data");
@@ -5362,7 +5363,7 @@ Qwen4TargetBudget ResolveQwen4TargetBudget(
                                    : context_tier) {
       const int64_t exported_kv_capacity =
           target_limits && target_limits->exported_kv_capacity > 0 ? target_limits->exported_kv_capacity
-                                                                   : kLegacySymbolicKvCapacity;
+                                                                 : kLegacySymbolicKvCapacity;
       const int64_t rotary_positions = target_limits ? target_limits->rotary_positions : 0;
       const int64_t requested_context = std::max(1, requested->kv_capacity - kQwen4GraphIdMaxRows);
       if (requested->kv_capacity > exported_kv_capacity || (rotary_positions > 0 && requested_context > rotary_positions)) {

@@ -437,11 +437,22 @@ TEST(Qwen4GraphConfigTest, ModelPathsMustStayInsideTheModelFolder) {
   std::error_code ec;
   write_config(R"({"plane_library":"libs/plane.so","ple_table":"ple.txt","head":{"filename_s1":"h1.onnx"}})");
   EXPECT_NO_THROW(Config(fs::path(dir.string()), {}));
-  for (const char* key : {"plane_library", "ple_table"}) {
-    write_config(std::string(R"({")") + key + R"(":"../escape","head":{"filename_s1":"h1.onnx"}})");
-    EXPECT_THROW(Config(fs::path(dir.string()), {}), std::runtime_error) << key;
-    write_config(std::string(R"({")") + key + R"(":"/abs/path","head":{"filename_s1":"h1.onnx"}})");
-    EXPECT_THROW(Config(fs::path(dir.string()), {}), std::runtime_error) << key;
+  // plane_library must stay inside the model folder.
+  write_config(R"({"plane_library":"../escape","head":{"filename_s1":"h1.onnx"}})");
+  EXPECT_THROW(Config(fs::path(dir.string()), {}), std::runtime_error);
+  write_config(R"({"plane_library":"/abs/path","head":{"filename_s1":"h1.onnx"}})");
+  EXPECT_THROW(Config(fs::path(dir.string()), {}), std::runtime_error);
+  // ple_table may start with a single leading ".." to share an external PLE folder under the parent directory.
+  for (const char* valid_ple : {"../engram/ple_q8/ple_table.txt", R"(..\engram\ple_q8\ple_table.txt)"}) {
+    write_config(std::string(R"({"ple_table":")") +
+                 (valid_ple[2] == '\\' ? R"(..\\engram\\ple_q8\\ple_table.txt)" : valid_ple) +
+                 R"(","head":{"filename_s1":"h1.onnx"}})");
+    EXPECT_NO_THROW(Config(fs::path(dir.string()), {})) << valid_ple;
+  }
+  for (const char* bad_ple :
+       {"../../escape", "ple/../../escape", "../engram/../escape", "./../engram/ple.txt", "..", "../", "/abs/path"}) {
+    write_config(std::string(R"({"ple_table":")") + bad_ple + R"(","head":{"filename_s1":"h1.onnx"}})");
+    EXPECT_THROW(Config(fs::path(dir.string()), {}), std::runtime_error) << bad_ple;
   }
   write_config(R"({"head":{"filename_s1":"../h1.onnx"}})");
   EXPECT_THROW(Config(fs::path(dir.string()), {}), std::runtime_error);

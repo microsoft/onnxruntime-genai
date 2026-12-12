@@ -3894,12 +3894,14 @@ struct RuntimeProfiles_Element : JSON::Element {
   std::unique_ptr<RuntimeProfile_Element> element_;
 };
 
-// Validates that a config-specified filename/path stays inside the model directory.
+// Validates that a config-specified filename/path stays inside the model directory
+// (or, when allow_single_parent is true, starts with at most one leading ".." component to
+// reference a shared sibling directory such as ../engram/ple_q8/ple_table.txt).
 // Throws std::runtime_error if the path is absolute, contains a Windows drive/UNC root,
-// or contains a ".." path traversal component. Empty paths are allowed (no-op). The
-// optional context label is prepended to error messages so callers can identify which
+// or contains disallowed ".." path traversal components. Empty paths are allowed (no-op).
+// The optional context label is prepended to error messages so callers can identify which
 // config field caused the failure.
-void ValidateConfigPath(const std::string& path, std::string_view context) {
+void ValidateConfigPath(const std::string& path, std::string_view context, bool allow_single_parent) {
   if (path.empty()) return;
 
   auto make_error = [&](const std::string& msg) -> std::string {
@@ -3916,17 +3918,35 @@ void ValidateConfigPath(const std::string& path, std::string_view context) {
   }
 #endif
 
-  // Reject path traversal ".." components. Split on '/' and '\\' and check each component.
+  // Split on '/' and '\\' and validate ".." components.
   std::string component;
+  size_t component_index = 0;
+  bool starts_with_parent = false;
+  bool has_child_after_parent = false;
   for (size_t i = 0; i <= path.size(); ++i) {
     if (i == path.size() || path[i] == '/' || path[i] == '\\') {
       if (component == "..") {
-        throw std::runtime_error(make_error("Config path must not contain path traversal (..): " + path));
+        if (allow_single_parent && component_index == 0) {
+          starts_with_parent = true;
+        } else {
+          throw std::runtime_error(make_error(
+              allow_single_parent
+                  ? ("Config path may only start with a single leading '..': " + path)
+                  : ("Config path must not contain path traversal (..): " + path)));
+        }
+      } else if (starts_with_parent && !component.empty() && component != ".") {
+        has_child_after_parent = true;
+      }
+      if (!component.empty() || i < path.size()) {
+        ++component_index;
       }
       component.clear();
     } else {
       component += path[i];
     }
+  }
+  if (starts_with_parent && !has_child_after_parent) {
+    throw std::runtime_error(make_error("Config path starting with '..' must reference a path beneath the parent directory: " + path));
   }
 }
 
@@ -4786,7 +4806,7 @@ void ValidateModelPaths(const Config& config) {
   ValidateConfigPath(m.qwen4_graph.prefill.dense.filename, "model.qwen4_graph.prefill.dense.filename");
   ValidateConfigPath(m.qwen4_graph.prefill.head_kv.filename, "model.qwen4_graph.prefill.head_kv.filename");
   ValidateConfigPath(m.qwen4_graph.plane_library, "model.qwen4_graph.plane_library");
-  ValidateConfigPath(m.qwen4_graph.ple_table, "model.qwen4_graph.ple_table");
+  ValidateConfigPath(m.qwen4_graph.ple_table, "model.qwen4_graph.ple_table", /*allow_single_parent=*/true);
 
   ValidateConfigPath(m.decoder.filename, "model.decoder.filename");
   for (const auto& stage : m.decoder.pipeline) {

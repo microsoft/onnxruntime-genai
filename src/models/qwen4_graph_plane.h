@@ -472,9 +472,16 @@ struct Qwen4PleDescription {
 // every block: their scale line is optional and its value is ignored, and their head_dim has to be a multiple of 32, the
 // values of a block.
 // Throws std::runtime_error on a wrong header, a malformed table, a format line that is unknown, repeated or contradicts the
-// scale, a missing, zero or non-finite scale of an FP8 or INT8 table, or a shard path that is absolute or contains "..":
-// shards must live inside the model folder. Lines may end in LF or CRLF, here and in the two parsers below.
+// scale, a missing, zero or non-finite scale of an FP8 or INT8 table, or a shard path that is absolute or contains a
+// disallowed ".." component: shards must be relative and may start with at most one leading ".." to reference a shared
+// sibling PLE directory under the model folder's parent. Lines may end in LF or CRLF, here and in the two parsers below.
 Qwen4PleDescription ParseQwen4PleDescription(const std::filesystem::path& table_path);
+
+// Resolves `ple_table_rel_path` relative to `model_root`, allowing at most one leading ".." component to reference a shared
+// sibling PLE directory under `model_root`'s parent. Verifies canonical containment within `model_root` (when no leading "..")
+// or `model_root.parent_path()` (when starting with a single leading "..").
+std::filesystem::path ResolveQwen4PleTablePath(const std::filesystem::path& model_root,
+                                               const std::string& ple_table_rel_path);
 
 // Throws std::runtime_error, naming the missing capability and the library, when `plane` cannot decode the shards of the table:
 // INT8 shards need int8_ple (a library without it decodes them as FP8), IQ4_NL and Q8_0 shards iq4_nl_ple and q8_0_ple. FP8
