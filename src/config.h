@@ -602,7 +602,6 @@ struct Config {
           std::string preset;
           SideFormat k;
           SideFormat v;
-          std::string scales_file;
           bool strict{true};
           std::vector<FormatOverride> overrides;
         };
@@ -1076,6 +1075,7 @@ struct Config {
         std::optional<std::string> embedding_filename;
         std::optional<std::string> dflash2_filename;
         std::map<std::string, std::string> decoder_session_options;
+        std::optional<Config::Model::Decoder::KvCache> decoder_kv_cache;
         struct Qwen4GraphPrefill {
           std::optional<int> chunk;
           std::optional<int> max_chunk;
