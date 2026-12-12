@@ -148,12 +148,57 @@ def yarn_parameters(config: RopeConfig) -> tuple[torch.Tensor, float]:
     return reference(hf_config, torch.device("cpu"))
 
 
+def native_yarn_parameters(config: RopeConfig) -> tuple[torch.Tensor, float]:
+    """Exact FP32 YaRN inverse-frequency and magnitude computation matching `transformers@598d8ba`."""
+    base = float(config.rope_theta)
+    dim = int(config.head_dim * config.partial_rotary_factor)
+    factor = float(config.factor)
+    if config.attention_factor is not None:
+        attention_factor = float(config.attention_factor)
+    else:
+        attention_factor = 1.0 if factor <= 1.0 else (0.1 * math.log(factor) + 1.0)
+
+    def find_correction_dim(num_rotations: float) -> float:
+        return (dim * math.log(config.original_max_position_embeddings / (num_rotations * 2.0 * math.pi))) / (
+            2.0 * math.log(base)
+        )
+
+    low = max(math.floor(find_correction_dim(float(config.beta_fast))), 0)
+    high = min(math.ceil(find_correction_dim(float(config.beta_slow))), dim - 1)
+    if low == high:
+        high += 0.001
+
+    linear_func = (torch.arange(dim // 2, dtype=torch.float32) - low) / (high - low)
+    ramp_func = torch.clamp(linear_func, 0.0, 1.0)
+    inv_freq_extrapolation_factor = 1.0 - ramp_func
+
+    pos_freqs = base ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim)
+    inv_freq_extrapolation = 1.0 / pos_freqs
+    inv_freq_interpolation = 1.0 / (factor * pos_freqs)
+    inv_freq = (
+        inv_freq_interpolation * (1.0 - inv_freq_extrapolation_factor)
+        + inv_freq_extrapolation * inv_freq_extrapolation_factor
+    )
+    return inv_freq, attention_factor
+
+
 DEFAULT_ROPE = RopeConfig()
 
 
-def target_rope(positions, config: RopeConfig = DEFAULT_ROPE) -> tuple[torch.Tensor, torch.Tensor]:
+def target_rope(
+    positions,
+    config: RopeConfig = DEFAULT_ROPE,
+    *,
+    require_hf_reference: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
     if config.rope_type == "yarn":
-        inv, magnitude = yarn_parameters(config)
+        if require_hf_reference:
+            inv, magnitude = yarn_parameters(config)
+        else:
+            try:
+                inv, magnitude = yarn_parameters(config)
+            except (ImportError, ValueError):
+                inv, magnitude = native_yarn_parameters(config)
     else:
         inv = 1.0 / (config.rope_theta ** (torch.arange(0, 64, 2, dtype=torch.float32) / 64))
         magnitude = 1.0

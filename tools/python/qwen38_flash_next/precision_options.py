@@ -40,11 +40,14 @@ from package_io import (
     AlignedBlobWriter,
     HFCheckpointReader,
     append_file_range,
+    apply_clean_package_config,
     build_context_tier_model,
     compute_gguf_model_weight_stats,
     default_gguf_runtime_profiles,
+    default_qmoe_runtime_profiles,
     ensure_unified_dynamic_cache_model,
     estimate_gguf_peak_vram_and_thresholds,
+    finalize_clean_package_dir,
     format_gguf_ple_table_lines,
     make_ext_init,
     read_gguf_tensor_infos,
@@ -55,7 +58,16 @@ from package_io import (
     write_all,
     write_text_replacing,
 )
-from rope import DEFAULT_ROPE, RopeConfig, target_rope
+from rope import (
+    DEFAULT_ROPE,
+    DRAFT_NAMES,
+    TARGET_NAMES,
+    ContextCapacity,
+    RopeConfig,
+    dflash_rope,
+    position_config,
+    target_rope,
+)
 
 DEFAULT_HF_DIR = Path("/data/tlwu/Qwen3.8-Flash-Next")
 DEFAULT_ENGRAM_Q8_GGUF = Path("/data/tlwu/qwen_flash_next_ggufs/engram/Qwen3.8-Flash-Next-engram-Q8_0.gguf_file")
@@ -76,6 +88,8 @@ class PrecisionConfig:
     small_weights_source: str = "default"  # default | gguf | hf_bf16
     # emit model_int8kv.onnx alongside model.onnx when kv_cache_dtype in ("bf16", "fp16")
     emit_int8kv_variant: bool = False
+    # emit model_1m.onnx (YaRN-4, 1M context capacity) coexisting alongside model.onnx (256K Standard RoPE)
+    emit_1m_yarn_variant: bool = False
     consolidate_data_files: bool = False  # consolidate target .data files into a single model.onnx.data
     engram_gguf_path: Path | None = None
 
@@ -92,6 +106,7 @@ class PrecisionConfig:
             or self.ple_norm_dtype != "bf16"
             or self.small_weights_source not in ("default", "gguf")
             or self.emit_int8kv_variant
+            or self.emit_1m_yarn_variant
             or self.consolidate_data_files
         )
 
@@ -214,6 +229,20 @@ def add_precision_cli_args(ap: argparse.ArgumentParser) -> None:
         help="Disable emitting model_int8kv.onnx alongside model.onnx",
     )
     grp.add_argument(
+        "--emit-1m-yarn-variant",
+        dest="emit_1m_yarn_variant",
+        action="store_true",
+        default=None,
+        help="Emit coexisting model_1m.onnx (YaRN-4, 1,048,576 context) alongside model.onnx (262,144 Standard RoPE)",
+    )
+    grp.add_argument(
+        "--no-emit-1m-yarn-variant",
+        dest="emit_1m_yarn_variant",
+        action="store_false",
+        default=None,
+        help="Disable emitting coexisting model_1m.onnx alongside model.onnx",
+    )
+    grp.add_argument(
         "--consolidate-data-files",
         dest="consolidate_data_files",
         action="store_true",
@@ -309,6 +338,8 @@ def resolve_precision_config(args: argparse.Namespace) -> PrecisionConfig:
         cfg.small_weights_source = args.small_weights_source
     if getattr(args, "emit_int8kv_variant", None) is not None:
         cfg.emit_int8kv_variant = bool(args.emit_int8kv_variant)
+    if getattr(args, "emit_1m_yarn_variant", None) is not None:
+        cfg.emit_1m_yarn_variant = bool(args.emit_1m_yarn_variant)
     if getattr(args, "consolidate_data_files", None) is not None:
         cfg.consolidate_data_files = bool(args.consolidate_data_files)
     if getattr(args, "engram_gguf", None) is not None:
@@ -320,6 +351,8 @@ def resolve_precision_config(args: argparse.Namespace) -> PrecisionConfig:
 def consolidate_package_external_data(
     pkg_dir: Path,
     target_data_name: str = "model.onnx.data",
+    *,
+    include_bank_metadata: bool = True,
 ) -> dict[str, object]:
     """Consolidate all target decoder external `.data` files into a single `4096`-byte page-aligned `model.onnx.data` file,
     leaving only:
@@ -375,7 +408,9 @@ def consolidate_package_external_data(
             add_slice((parts[-1], int(parts[3]), int(parts[4])))
 
     bank_meta_path = pkg_dir / "bank_metadata.json"
-    bank_meta_data = json.loads(bank_meta_path.read_text()) if bank_meta_path.is_file() else None
+    bank_meta_data = (
+        json.loads(bank_meta_path.read_text()) if (include_bank_metadata and bank_meta_path.is_file()) else None
+    )
     if bank_meta_data is not None:
         for meta in bank_meta_data.get("tensor_locations", {}).values():
             loc = str(meta.get("location", ""))
@@ -484,6 +519,290 @@ def compute_f32_rope_caches(
     return cos64.tobytes(), sin64.tobytes(), cos32.tobytes(), sin32.tobytes()
 
 
+def strip_target_only_rotary_from_weights_pool(pkg_dir: Path) -> None:
+    """Remove target-only rotary/indexer pool bindings from `weights_pool.txt` so coexisting `model.onnx` (256K)
+    and `model_1m.onnx` (1M YaRN) each load their own rotary tables without `OrtSessionOptions::AddInitializer`
+    collisions, while retaining cross-session shared weights (`lm_head` / `embed_tokens`).
+    """
+    pool_path = pkg_dir / "weights_pool.txt"
+    if not pool_path.is_file():
+        return
+    raw_lines = pool_path.read_text(encoding="utf-8").splitlines()
+    if not raw_lines or raw_lines[0].strip() != "qwen38_weights_pool 1":
+        return
+
+    target_rotary_names = set(TARGET_NAMES)
+    pools_by_id: dict[int, list[str]] = {}
+    session_entries: list[tuple[str, str, int]] = []
+    for ln in raw_lines[1:]:
+        parts = ln.split()
+        if not parts:
+            continue
+        if parts[0] == "pool" and len(parts) >= 8:
+            pools_by_id[int(parts[1])] = parts
+        elif parts[0] == "session" and len(parts) == 4:
+            sess_label, t_name, pid = parts[1], parts[2], int(parts[3])
+            if sess_label == "target" and t_name in target_rotary_names:
+                continue
+            session_entries.append((sess_label, t_name, pid))
+
+    used_pids = sorted({pid for _, _, pid in session_entries if pid in pools_by_id})
+    old_to_new = {old_pid: new_pid for new_pid, old_pid in enumerate(used_pids)}
+    new_lines = ["qwen38_weights_pool 1"]
+    for old_pid in used_pids:
+        parts = list(pools_by_id[old_pid])
+        parts[1] = str(old_to_new[old_pid])
+        new_lines.append(" ".join(parts))
+    for sess_label, t_name, old_pid in session_entries:
+        if old_pid in old_to_new:
+            new_lines.append(f"session {sess_label} {t_name} {old_to_new[old_pid]}")
+    write_text_replacing(pool_path, "\n".join(new_lines) + "\n")
+
+
+def _dflash2_rope_theta_of_package(pkg_dir: Path) -> float | None:
+    """The drafter RoPE theta recorded in `bank_metadata.json` (its `position_config` or `dflash_arch`), if any."""
+    meta_path = pkg_dir / "bank_metadata.json"
+    if not meta_path.is_file():
+        return None
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    declared = (meta.get("position_config") or {}).get("dflash_rope_theta")
+    if declared is None:
+        declared = (meta.get("dflash_arch") or {}).get("rope_theta")
+    return float(declared) if declared is not None else None
+
+
+def _read_initializer_bytes(pkg_dir: Path, tensor: TensorProto) -> bytes:
+    if tensor.data_location != TensorProto.EXTERNAL:
+        return bytes(tensor.raw_data)
+    ext = {e.key: e.value for e in tensor.external_data}
+    with open(pkg_dir / ext["location"], "rb") as f:
+        f.seek(int(ext.get("offset", 0)))
+        return f.read(int(ext["length"]))
+
+
+def extend_dflash2_rope_tables(pkg_dir: Path, draft_rows: int = 1048592, *, rope_theta: float | None = None) -> bool:
+    """Extend `dflash2.onnx` + `dflash2.onnx.data` standard-RoPE tables to `draft_rows` (repacking without dead bytes).
+
+    The tables keep the drafter's own RoPE: `rope_theta` (default: the theta recorded in `bank_metadata.json`, else the
+    DFlash2 default 10000), the head dimension implied by the existing tables' width and their element type. The rows the
+    tables already have must be reproduced bit for bit, so a theta that does not match the checkpoint is refused instead of
+    silently rewriting the drafter's existing positions.
+    """
+    dflash_path = pkg_dir / "dflash2.onnx"
+    dflash_data_path = pkg_dir / "dflash2.onnx.data"
+    if not dflash_path.is_file() or not dflash_data_path.is_file():
+        return False
+
+    df_proto = onnx.load(str(dflash_path), load_external_data=False)
+    inits = {t.name: t for t in df_proto.graph.initializer}
+    if all(
+        name in inits and len(inits[name].dims) >= 1 and int(inits[name].dims[0]) >= draft_rows for name in DRAFT_NAMES
+    ):
+        return False
+    missing = [name for name in DRAFT_NAMES if name not in inits]
+    if len(missing) == len(DRAFT_NAMES):
+        return False
+    if missing:
+        raise ValueError(f"dflash2.onnx has no {missing} to extend")
+    layouts = {(tuple(int(d) for d in inits[name].dims), int(inits[name].data_type)) for name in DRAFT_NAMES}
+    if len(layouts) != 1:
+        raise ValueError(f"dflash2.onnx RoPE tables disagree on shape or dtype: {sorted(layouts)}")
+    (old_dims, table_dtype) = layouts.pop()
+    if len(old_dims) != 2 or old_dims[0] <= 0 or old_dims[1] <= 0:
+        raise ValueError(f"dflash2.onnx RoPE tables have an unexpected shape {list(old_dims)}")
+    if table_dtype not in (TensorProto.BFLOAT16, TensorProto.FLOAT):
+        raise ValueError(f"dflash2.onnx RoPE tables have an unsupported dtype {table_dtype}")
+    width = old_dims[1]
+    if rope_theta is None:
+        rope_theta = _dflash2_rope_theta_of_package(pkg_dir)
+    theta = 10000.0 if rope_theta is None else float(rope_theta)
+
+    df_cos, df_sin = dflash_rope(np.arange(draft_rows, dtype=np.float64), head_dim=2 * width, theta=theta)
+
+    def _serialize(table: torch.Tensor) -> bytes:
+        if table_dtype == TensorProto.BFLOAT16:
+            return table.to(torch.bfloat16).contiguous().view(torch.uint16).numpy().tobytes()
+        return np.ascontiguousarray(table.to(torch.float32).numpy(), dtype=np.float32).tobytes()
+
+    new_draft_bytes = {"dflash2.cos_cache": _serialize(df_cos), "dflash2.sin_cache": _serialize(df_sin)}
+    for name, raw in new_draft_bytes.items():
+        old = _read_initializer_bytes(pkg_dir, inits[name])
+        if raw[: len(old)] != old:
+            raise ValueError(
+                f"Extending {name} with rope_theta={theta} would change its existing {old_dims[0]} rows; "
+                "pass the drafter checkpoint's rope_theta"
+            )
+
+    page_align = 4096
+    tmp_data = pkg_dir / f"dflash2.onnx.data.tmp.{os.getpid()}"
+    remapped_slices: dict[tuple[int, int], int] = {}
+    cur_off = 0
+    try:
+        with open(tmp_data, "wb") as out_f:
+            out_fd = out_f.fileno()
+            for idx, t in enumerate(df_proto.graph.initializer):
+                if t.name in new_draft_bytes:
+                    pad = (page_align - (cur_off % page_align)) % page_align
+                    if pad:
+                        write_all(out_fd, b"\x00" * pad)
+                        cur_off += pad
+                    raw = new_draft_bytes[t.name]
+                    write_all(out_fd, raw)
+                    df_proto.graph.initializer[idx].CopyFrom(
+                        make_ext_init(t.name, "dflash2.onnx.data", cur_off, len(raw), table_dtype, [draft_rows, width])
+                    )
+                    cur_off += len(raw)
+                elif t.data_location == TensorProto.EXTERNAL:
+                    ext = {e.key: e.value for e in t.external_data}
+                    if ext.get("location") != "dflash2.onnx.data":
+                        continue
+                    old_off = int(ext.get("offset", 0))
+                    ln = int(ext["length"])
+                    key = (old_off, ln)
+                    if key not in remapped_slices:
+                        pad = (page_align - (cur_off % page_align)) % page_align
+                        if pad:
+                            write_all(out_fd, b"\x00" * pad)
+                            cur_off += pad
+                        append_file_range(out_fd, dflash_data_path, old_off, ln)
+                        remapped_slices[key] = cur_off
+                        cur_off += ln
+                    df_proto.graph.initializer[idx].CopyFrom(
+                        make_ext_init(
+                            t.name, "dflash2.onnx.data", remapped_slices[key], ln, int(t.data_type), list(t.dims)
+                        )
+                    )
+            tail_pad = (page_align - (cur_off % page_align)) % page_align
+            if tail_pad:
+                write_all(out_fd, b"\x00" * tail_pad)
+        tmp_data.replace(dflash_data_path)
+    finally:
+        if tmp_data.exists():
+            tmp_data.unlink()
+
+    save_model_replacing(df_proto, dflash_path)
+    return True
+
+
+def emit_coexisting_1m_yarn_variant(
+    pkg_dir: Path,
+    *,
+    model_proto: onnx.ModelProto | None = None,
+    rope_cfg: RopeConfig | None = None,
+    context_length: int = 1048576,
+    append_to_consolidated_data: bool = False,
+    dflash_rope_theta: float | None = None,
+) -> str:
+    """Emit coexisting `model_1m.onnx` (YaRN-4, unified dynamic cache up to `context_length`) alongside `model.onnx`,
+    extending `dflash2.onnx` standard-RoPE coverage (with the drafter's own `dflash_rope_theta`, see
+    `extend_dflash2_rope_tables`) and stripping target-only rotary entries from `weights_pool.txt`.
+    """
+    eff_rope = RopeConfig(rope_type="yarn", factor=4.0) if rope_cfg is None else rope_cfg
+    cap = ContextCapacity(context_length, "unified")
+    out_onnx_name = ContextCapacity(context_length, "fixed").graph_filename
+
+    base_model = (
+        onnx.load(str(pkg_dir / "model.onnx"), load_external_data=False) if model_proto is None else model_proto
+    )
+    model_1m = onnx.ModelProto()
+    model_1m.CopyFrom(base_model)
+    inits_map = {t.name: t for t in model_1m.graph.initializer}
+
+    rotary_dt = (
+        int(inits_map["model.rotary_emb.cos_cache"].data_type)
+        if "model.rotary_emb.cos_cache" in inits_map
+        else TensorProto.FLOAT
+    )
+    indexer_dt = (
+        int(inits_map["capture.indexer_cos_cache.folded"].data_type)
+        if "capture.indexer_cos_cache.folded" in inits_map
+        else TensorProto.FLOAT
+    )
+
+    cos_t, sin_t = target_rope(
+        torch.arange(cap.positional_rows, dtype=torch.float32),
+        eff_rope,
+        require_hf_reference=False,
+    )
+
+    def _serialize_table(tensor: torch.Tensor, dt: int) -> bytes:
+        if dt == TensorProto.BFLOAT16:
+            return tensor.to(torch.bfloat16).contiguous().view(torch.uint16).numpy().tobytes()
+        return np.ascontiguousarray(tensor.to(torch.float32).numpy(), dtype=np.float32).tobytes()
+
+    cos64_t = torch.cat([cos_t, cos_t], dim=-1)
+    sin64_t = torch.cat([sin_t, sin_t], dim=-1)
+    all_table_specs = (
+        ("model.rotary_emb.cos_cache", _serialize_table(cos_t, rotary_dt), rotary_dt, [cap.positional_rows, 32]),
+        ("model.rotary_emb.sin_cache", _serialize_table(sin_t, rotary_dt), rotary_dt, [cap.positional_rows, 32]),
+        (
+            "capture.indexer_cos_cache.folded",
+            _serialize_table(cos64_t, indexer_dt),
+            indexer_dt,
+            [cap.positional_rows, 64],
+        ),
+        (
+            "capture.indexer_sin_cache.folded",
+            _serialize_table(sin64_t, indexer_dt),
+            indexer_dt,
+            [cap.positional_rows, 64],
+        ),
+    )
+    table_specs = tuple(spec for spec in all_table_specs if spec[0] in inits_map)
+
+    cons_data_path = pkg_dir / "model.onnx.data"
+    new_ext_inits: dict[str, TensorProto] = {}
+    if append_to_consolidated_data and cons_data_path.is_file() and cons_data_path.stat().st_nlink == 1:
+        page_align = 4096
+        cur_off = cons_data_path.stat().st_size
+        with open(cons_data_path, "ab") as f_cons:
+            out_fd = f_cons.fileno()
+            for name, raw_bytes, dt, dims in table_specs:
+                pad = (page_align - (cur_off % page_align)) % page_align
+                if pad:
+                    write_all(out_fd, b"\x00" * pad)
+                    cur_off += pad
+                write_all(out_fd, raw_bytes)
+                new_ext_inits[name] = make_ext_init(name, "model.onnx.data", cur_off, len(raw_bytes), dt, dims)
+                cur_off += len(raw_bytes)
+            tail_pad = (page_align - (cur_off % page_align)) % page_align
+            if tail_pad:
+                write_all(out_fd, b"\x00" * tail_pad)
+    else:
+        yarn_writer = AlignedBlobWriter(pkg_dir, "yarn_1m_rope.data")
+        for name, raw_bytes, dt, dims in table_specs:
+            info = yarn_writer.write_raw(raw_bytes, dt, dims)
+            new_ext_inits[name] = make_ext_init(name, *info)
+
+    for idx, t in enumerate(model_1m.graph.initializer):
+        if t.name == "contrib_const_dsa_total_seq":
+            model_1m.graph.initializer[idx].CopyFrom(
+                numpy_helper.from_array(np.array([cap.kv_capacity], dtype=np.int32), name=t.name)
+            )
+        elif t.name in new_ext_inits:
+            model_1m.graph.initializer[idx].CopyFrom(new_ext_inits[t.name])
+
+    for n in model_1m.graph.node:
+        if n.op_type == "PackedSparseAttentionIndexer":
+            for a in n.attribute:
+                if a.name == "state_capacity":
+                    a.i = cap.state_capacity
+
+    ensure_unified_dynamic_cache_model(model_1m, cap.kv_capacity, cap.state_capacity)
+    props = {p.key: p.value for p in model_1m.metadata_props}
+    props["experiment.fixed_kv_capacity"] = str(cap.kv_capacity)
+    props["qwen38.position_config"] = json.dumps(
+        position_config(eff_rope, cap.positional_rows, cap.positional_rows, cap),
+        sort_keys=True,
+    )
+    helper.set_model_props(model_1m, props)
+    save_model_replacing(model_1m, pkg_dir / out_onnx_name)
+
+    extend_dflash2_rope_tables(pkg_dir, cap.positional_rows, rope_theta=dflash_rope_theta)
+    strip_target_only_rotary_from_weights_pool(pkg_dir)
+    return out_onnx_name
+
+
 def write_gguf_ple_table(
     out_dir: Path,
     engram_kind: str,
@@ -547,9 +866,15 @@ def apply_precision_config_to_package(
     pkg_dir: Path,
     pcfg: PrecisionConfig,
     hf_dir: Path = DEFAULT_HF_DIR,
+    *,
+    clean_package: bool = False,
+    tactic_cache_dir: Path | None = None,
+    _defer_clean_finalize: bool = False,
 ) -> dict[str, object]:
     """Apply `pcfg` component precision overrides in-place to a built RC5 or GGUF package at `pkg_dir`."""
     if not pcfg.is_non_default():
+        if clean_package and not _defer_clean_finalize:
+            finalize_clean_package_dir(pkg_dir, tactic_cache_dir=tactic_cache_dir)
         return {"applied": False, "config": pcfg.to_dict()}
     pcfg.validate()
 
@@ -1418,15 +1743,24 @@ def apply_precision_config_to_package(
         emitted_int8kv_onnx = "model_int8kv.onnx"
         save_model_replacing(model_int8kv, pkg_dir / emitted_int8kv_onnx)
 
+    emitted_1m_onnx: str | None = None
+    if pcfg.emit_1m_yarn_variant:
+        emitted_1m_onnx = emit_coexisting_1m_yarn_variant(pkg_dir, model_proto=model)
+
     # 7. Optionally consolidate all target external .data files into model.onnx.data
     consolidation_info = None
-    if pcfg.consolidate_data_files:
-        consolidation_info = consolidate_package_external_data(pkg_dir, "model.onnx.data")
-    elif (pkg_dir / "bank_metadata.json").is_file():
+    keep_bank_meta = not clean_package or _defer_clean_finalize
+    if (pkg_dir / "bank_metadata.json").is_file() and keep_bank_meta:
         sync_bank_metadata_from_models(pkg_dir)
+    if pcfg.consolidate_data_files:
+        consolidation_info = consolidate_package_external_data(
+            pkg_dir,
+            "model.onnx.data",
+            include_bank_metadata=keep_bank_meta,
+        )
 
     # Copy tactic cache TSV for model_int8kv.onnx if model.onnx tactic cache exists
-    if emitted_int8kv_onnx is not None:
+    if emitted_int8kv_onnx is not None and not clean_package:
         src_tsv = pkg_dir / "model.onnx.matmulnbits_fpa_intb.tsv"
         dst_tsv = pkg_dir / f"{emitted_int8kv_onnx}.matmulnbits_fpa_intb.tsv"
         if src_tsv.exists() and not dst_tsv.exists():
@@ -1486,7 +1820,45 @@ def apply_precision_config_to_package(
                 prefill_chunk_long=int(updated_gguf_vram["prefill_chunk_long"]),  # type: ignore[arg-type]
                 popularity_file=(GGUF_EXPERT_PROFILE_NAME if (pkg_dir / GGUF_EXPERT_PROFILE_NAME).is_file() else None),
                 offload_decoder_filename=emitted_int8kv_onnx,
+                clean_package=clean_package,
             )
+        elif not is_gguf_pkg and gcfg.get("runtime_profiles"):
+            if emitted_int8kv_onnx is not None:
+                gcfg["model"]["decoder"]["filename"] = "model.onnx"
+            dec_fname = (
+                None
+                if emitted_int8kv_onnx is not None
+                else gcfg.get("model", {}).get("decoder", {}).get("filename", "model.onnx")
+            )
+            x_int4 = y_int3 = z_int2 = 0
+            bs4, bs3, bs2 = 32, 64, 64
+            for n in final_model.graph.node:
+                if n.domain == "com.microsoft" and n.op_type == "QMoE":
+                    attrs = {a.name: helper.get_attribute_value(a) for a in n.attribute}
+                    bits = int(attrs.get("expert_weight_bits", 4))
+                    bs = int(attrs.get("block_size", 32 if bits == 4 else 64))
+                    if bits == 4:
+                        x_int4 += 1
+                        bs4 = bs
+                    elif bits == 3:
+                        y_int3 += 1
+                        bs3 = bs
+                    elif bits == 2:
+                        z_int2 += 1
+                        bs2 = bs
+            if x_int4 + y_int3 + z_int2 > 0:
+                gcfg["runtime_profiles"] = default_qmoe_runtime_profiles(
+                    dec_fname,
+                    x_int4=x_int4,
+                    y_int3=y_int3,
+                    z_int2=z_int2,
+                    bs4=bs4,
+                    bs3=bs3,
+                    bs2=bs2,
+                    kv_cache_dtype=pcfg.kv_cache_dtype,
+                    offload_decoder_filename=emitted_int8kv_onnx,
+                    clean_package=clean_package,
+                )
         elif emitted_int8kv_onnx is not None:
             gcfg["model"]["decoder"]["filename"] = "model.onnx"
             for prof_entry in gcfg.get("runtime_profiles", []):
@@ -1496,6 +1868,8 @@ def apply_precision_config_to_package(
                     dec_ov["filename"] = emitted_int8kv_onnx
                 elif "filename" in dec_ov:
                     del dec_ov["filename"]
+        if clean_package:
+            apply_clean_package_config(gcfg, tactic_cache_dir=tactic_cache_dir)
         write_text_replacing(cfg_path, json.dumps(gcfg, indent=2) + "\n")
 
     # 9. Update package_manifest.json
@@ -1507,11 +1881,13 @@ def apply_precision_config_to_package(
                 manifest["ops"]["MatMulPacked"] = sum(1 for n in final_model.graph.node if n.op_type == "MatMulPacked")
             if updated_gguf_vram is not None:
                 manifest["vram_and_blocks"] = updated_gguf_vram
-        if emitted_int8kv_onnx is not None:
-            manifest["onnx_variants"] = {
-                f"{pcfg.kv_cache_dtype}_kv": "model.onnx",
-                "int8_kv": emitted_int8kv_onnx,
-            }
+        if emitted_int8kv_onnx is not None or emitted_1m_onnx is not None:
+            variants_dict: dict[str, str] = {f"{pcfg.kv_cache_dtype}_kv": "model.onnx"}
+            if emitted_int8kv_onnx is not None:
+                variants_dict["int8_kv"] = emitted_int8kv_onnx
+            if emitted_1m_onnx is not None:
+                variants_dict[f"{pcfg.kv_cache_dtype}_kv_1m_yarn4"] = emitted_1m_onnx
+            manifest["onnx_variants"] = variants_dict
         if consolidation_info is not None and consolidation_info.get("consolidated"):
             manifest["external_data_files"] = [
                 fname
@@ -1520,10 +1896,14 @@ def apply_precision_config_to_package(
             ]
         write_text_replacing(manifest_path, json.dumps(manifest, indent=2) + "\n")
 
+    if clean_package and not _defer_clean_finalize:
+        finalize_clean_package_dir(pkg_dir, tactic_cache_dir=tactic_cache_dir)
+
     return {
         "applied": True,
         "config": pcfg.to_dict(),
         "emitted_int8kv_onnx": emitted_int8kv_onnx,
+        "emitted_1m_onnx": emitted_1m_onnx,
         "rebuilt_context_tiers": rebuilt_tiers,
         "consolidation": consolidation_info,
     }

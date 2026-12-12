@@ -24,6 +24,7 @@ import importlib
 import json
 import mmap
 import os
+import shutil
 import struct
 import sys
 import time
@@ -486,7 +487,7 @@ def test_config_migration_and_rc5_session_options(builders):
     assert cfg_int3["model"]["context_length"] == 262144
     assert cfg_int3["search"]["max_length"] == 262144
     assert cfg_int3["engine"] == {"dynamic_batching": {"max_batch_size": 1, "max_scheduled_tokens": 8192}}
-    assert len(cfg_int3["runtime_profiles"]) == 11
+    assert len(cfg_int3["runtime_profiles"]) == 17
     assert runtime_profiles_problem(cfg_int3["runtime_profiles"]) is None
     by_id = {p["id"]: p for p in cfg_int3["runtime_profiles"]}
     assert by_id["consumer-gpu-16g"]["overlay"]["search"]["chunk_size"] == 4096
@@ -498,16 +499,22 @@ def test_config_migration_and_rc5_session_options(builders):
         ]
         == "17179869184"
     )
-    p_128k = by_id["gpu-128k"]
-    p_256k = by_id["gpu-256k"]
-    assert p_128k["overlay"]["model"]["decoder"]["filename"] == "model.onnx"
-    assert p_128k["overlay"]["engine"]["dynamic_batching"]["num_blocks"] == 525
-    assert p_256k["overlay"]["model"]["decoder"]["filename"] == "model.onnx"
-    assert p_256k["overlay"]["engine"]["dynamic_batching"]["num_blocks"] == 1037
+    for prof_id, exp_blocks, exp_b in (
+        ("gpu-128k", 525, 1),
+        ("gpu-256k", 1037, 1),
+        ("gpu-256k-b2", 2067, 2),
+        ("gpu-256k-b4", 4127, 4),
+        ("gpu-256k-b8", 8247, 8),
+    ):
+        db = by_id[prof_id]["overlay"]["engine"]["dynamic_batching"]
+        assert db["num_blocks"] == exp_blocks
+        assert db["max_batch_size"] == exp_b
+        assert by_id[prof_id]["overlay"]["model"]["decoder"]["filename"] == "model.onnx"
     assert by_id["integrated-gpu-128k"]["eligibility"]["is_integrated"] is True
     assert by_id["integrated-gpu-128k"]["overlay"]["engine"]["dynamic_batching"]["num_blocks"] == 525
-    assert by_id["integrated-gpu-256k"]["eligibility"]["is_integrated"] is True
-    assert by_id["integrated-gpu-256k"]["overlay"]["engine"]["dynamic_batching"]["num_blocks"] == 1037
+    assert by_id["integrated-gpu-256k-b8"]["eligibility"]["is_integrated"] is True
+    assert by_id["integrated-gpu-256k-b8"]["overlay"]["engine"]["dynamic_batching"]["num_blocks"] == 8247
+    assert by_id["integrated-gpu-256k-b8"]["overlay"]["engine"]["dynamic_batching"]["max_batch_size"] == 8
 
     # Per-model VRAM thresholds scale with QMoE size (2b375 < top08 < top16 < all_int4)
     v_2b375 = pkg.estimate_peak_vram_and_thresholds(2, 14, 32)
@@ -592,13 +599,52 @@ def test_default_runtime_profiles_pass_engine_validation(builders, tmp_path, x_i
             "model/layers.0/mlp/QMoE",
             "model/layers.1/mlp/QMoE",
         ]
-    for tier in ("128k", "256k"):
+    for tier in ("128k", "256k", "256k-b2", "256k-b4", "256k-b8"):
         discrete, integrated = by_id[f"gpu-{tier}"], by_id[f"integrated-gpu-{tier}"]
         # A unified-memory tier is the discrete tier gated on free instead of total device memory.
         assert integrated["overlay"] == discrete["overlay"]
         minimum = discrete["eligibility"]["minimum_total_device_memory_bytes"]
         assert integrated["eligibility"]["minimum_free_device_memory_bytes"] == minimum
         assert integrated["eligibility"]["minimum_total_device_memory_bytes"] == minimum
+
+    if (x_int4, y_int3, z_int2) == (2, 14, 32):
+        fp16_clean = builders.pkg.default_runtime_profiles(
+            None,
+            x_int4=2,
+            y_int3=14,
+            z_int2=32,
+            kv_cache_dtype="fp16",
+            offload_decoder_filename="model_int8kv.onnx",
+            clean_package=True,
+        )
+        assert runtime_profiles_problem(fp16_clean) is None
+        clean_ids = [p["id"] for p in fp16_clean]
+        assert clean_ids == [
+            "consumer-gpu-16g",
+            "consumer-gpu-16g-host-48g",
+            "consumer-gpu-24g",
+            "consumer-gpu-24g-host-64g",
+            "consumer-gpu-32g",
+            "consumer-gpu-32g-host-64g",
+            "gpu-256k",
+            "gpu-256k-b2",
+            "gpu-256k-b4",
+            "gpu-256k-b8",
+            "integrated-gpu-256k",
+            "integrated-gpu-256k-b2",
+            "integrated-gpu-256k-b4",
+            "integrated-gpu-256k-b8",
+        ]
+        fp16_by_id = {p["id"]: p for p in fp16_clean}
+        assert [
+            fp16_by_id[k]["eligibility"]["minimum_total_device_memory_bytes"]
+            for k in ("gpu-256k", "gpu-256k-b2", "gpu-256k-b4", "gpu-256k-b8")
+        ] == [
+            73_000_000_000,
+            76_000_000_000,
+            93_000_000_000,
+            128_000_000_000,
+        ]
 
 
 def test_procedural_graph_builders_emit_complete_onnx_models_without_templates(builders):
@@ -2774,3 +2820,412 @@ def test_base_pkg_recovers_qwen4_arch_from_package(builders, tmp_path):
     # Recorded architectures win.
     gb.save_bank_metadata_to_dir(bank, *gb.load_bank_metadata_from_dir(bank), target_arch=arch, dflash_arch=df_arch)
     assert pkg._recover_base_pkg_arch(bank, empty_model, None, None) == (arch, df_arch)
+
+
+def test_clean_package_and_clean_from_strip_optional_files_and_preserve_runtime_profiles(builders, tmp_path):
+    pkg = builders.pkg
+    base_pkg, pool_dir = make_synthetic_rc5_base_package(tmp_path / "src_base", num_layers=4, num_experts=8)
+    # Seed optional clutter in base_pkg: .tsv, .tsv.lock, bank_metadata.json, generation_config.json, provider/*
+    (base_pkg / "model.onnx.matmulnbits_fpa_intb.tsv").write_text("# cache\n", encoding="utf-8")
+    (base_pkg / "model.onnx.matmulnbits_fpa_intb.tsv.lock").write_bytes(b"")
+    (base_pkg / "dflash2.onnx.matmulnbits_fpa_intb.tsv").write_text("# cache\n", encoding="utf-8")
+    (base_pkg / "dflash2.onnx.matmulnbits_fpa_intb.tsv.lock").write_bytes(b"")
+    (base_pkg / "bank_metadata.json").write_text("{}", encoding="utf-8")
+    (base_pkg / "generation_config.json").write_text('{"do_sample": true}\n', encoding="utf-8")
+    (base_pkg / "tokenizer.json").write_text('{"version": "1.0"}\n', encoding="utf-8")
+    (base_pkg / "tokenizer_config.json").write_text('{"tokenizer_class": "Qwen2Tokenizer"}\n', encoding="utf-8")
+    (base_pkg / "chat_template.jinja").write_text("{{ messages }}", encoding="utf-8")
+    (base_pkg / "ple_table.txt").write_text("qwen38_ple_table 1\nshard ple/ple_int8_00.data 0 1\n", encoding="utf-8")
+    shutil.copy2(base_pkg / "model.onnx", base_pkg / "dflash2.onnx")
+    base_cfg = json.loads((base_pkg / "genai_config.json").read_text(encoding="utf-8"))
+    base_cfg["model"]["qwen38_graph"]["ple_table"] = "ple_table.txt"
+    base_cfg["model"]["qwen38_graph"]["plane_library"] = "provider/libqwen38_plane.so"
+    base_cfg["model"]["dflash2"] = {
+        "filename": "dflash2.onnx",
+        "session_options": {"ep.cuda.gemm_tactic_cache_to_model": "1"},
+    }
+    (base_pkg / "genai_config.json").write_text(json.dumps(base_cfg, indent=2) + "\n", encoding="utf-8")
+
+    # 1. --clean-package rejects --provider-lib / --ort-lib-dir / --plane-lib
+    for bad_opt in ("--provider-lib", "--ort-lib-dir", "--plane-lib"):
+        with pytest.raises(SystemExit):
+            pkg.main(
+                [
+                    "--base-pkg",
+                    str(base_pkg),
+                    "--pool-dir",
+                    str(pool_dir),
+                    "--out",
+                    str(tmp_path / "x"),
+                    "--clean-package",
+                    bad_opt,
+                    str(tmp_path),
+                ]
+            )
+
+    # 2. Build directly with --clean-package
+    clean_built = tmp_path / "clean_built"
+    assert (
+        pkg.main(
+            [
+                "--base-pkg",
+                str(base_pkg),
+                "--pool-dir",
+                str(pool_dir),
+                "--out",
+                str(clean_built),
+                "--qmoe-xyz",
+                "1,1,2",
+                "--kl-mode",
+                "dp23",
+                "--clean-package",
+            ]
+        )
+        == 0
+    )
+    for forbidden in (
+        "provider",
+        "bank_metadata.json",
+        "qmoe_bank_metadata.json",
+        "package_manifest.json",
+        "generation_config.json",
+        "model.onnx.matmulnbits_fpa_intb.tsv",
+        "dflash2.onnx.matmulnbits_fpa_intb.tsv",
+    ):
+        assert not (clean_built / forbidden).exists()
+    assert list(clean_built.rglob("*.tsv")) == []
+    assert list(clean_built.rglob("*.lock")) == []
+    cfg_built = json.loads((clean_built / "genai_config.json").read_text(encoding="utf-8"))
+    assert cfg_built["model"]["qwen38_graph"]["plane_library"] == ""
+    assert cfg_built["model"]["decoder"]["session_options"]["ep.cuda.gemm_tactic_cache_to_model"] == "0"
+    assert cfg_built["model"]["dflash2"]["session_options"]["ep.cuda.gemm_tactic_cache_to_model"] == "0"
+    assert cfg_built["runtime_profiles"]
+    assert runtime_profiles_problem(cfg_built["runtime_profiles"]) is None
+    assert not any("32k" in p["id"] or "128k" in p["id"] for p in cfg_built["runtime_profiles"])
+
+    # 3. Build a dirty dual-ONNX package (with stale runtime_profiles + clutter) and export via --clean-from
+    dirty_pkg = tmp_path / "dirty_dual_pkg"
+    assert (
+        pkg.main(
+            [
+                "--base-pkg",
+                str(base_pkg),
+                "--pool-dir",
+                str(pool_dir),
+                "--out",
+                str(dirty_pkg),
+                "--qmoe-xyz",
+                "1,1,2",
+                "--kl-mode",
+                "dp23",
+            ]
+        )
+        == 0
+    )
+    shutil.copy2(dirty_pkg / "model.onnx", dirty_pkg / "model_int8kv.onnx")
+    (dirty_pkg / "model_int8kv.onnx.matmulnbits_fpa_intb.tsv").write_text("# cache\n", encoding="utf-8")
+    (dirty_pkg / "model.onnx.matmulnbits_fpa_intb.tsv.lock").write_bytes(b"")
+    dirty_cfg = json.loads((dirty_pkg / "genai_config.json").read_text(encoding="utf-8"))
+    dirty_cfg["model"]["decoder"]["num_attention_heads"] = 32
+    dirty_cfg["model"]["decoder"]["session_options"]["ep.cuda.gated_delta_net_bf16_precision"] = "fp32"
+    dirty_cfg["runtime_profiles"] = [
+        {"id": "stale-b8", "eligibility": {"minimum_total_device_memory_bytes": 1}, "overlay": {}}
+    ]
+    (dirty_pkg / "genai_config.json").write_text(json.dumps(dirty_cfg, indent=2) + "\n", encoding="utf-8")
+
+    # Reject in-place overlap (--clean-from X --out X)
+    with pytest.raises(SystemExit):
+        pkg.main(["--clean-from", str(dirty_pkg), "--out", str(dirty_pkg)])
+
+    exported_clean = tmp_path / "exported_clean"
+    assert pkg.main(["--clean-from", str(dirty_pkg), "--out", str(exported_clean)]) == 0
+    for forbidden in (
+        "provider",
+        "bank_metadata.json",
+        "qmoe_bank_metadata.json",
+        "package_manifest.json",
+        "generation_config.json",
+    ):
+        assert not (exported_clean / forbidden).exists()
+    assert list(exported_clean.rglob("*.tsv")) == []
+    assert list(exported_clean.rglob("*.lock")) == []
+    for required in (
+        "genai_config.json",
+        "model.onnx",
+        "model_int8kv.onnx",
+        "expert-profile.bin",
+        "weights_pool.txt",
+        "ple_table.txt",
+        "ple/ple_int8_00.data",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "chat_template.jinja",
+    ):
+        assert (exported_clean / required).is_file()
+
+    exp_cfg = json.loads((exported_clean / "genai_config.json").read_text(encoding="utf-8"))
+    assert exp_cfg["model"]["decoder"]["num_attention_heads"] == 24
+    assert exp_cfg["model"]["decoder"]["filename"] == "model.onnx"
+    assert exp_cfg["model"]["decoder"]["session_options"]["ep.cuda.gated_delta_net_bf16_precision"] == "fp32"
+    assert exp_cfg["model"]["decoder"]["session_options"]["ep.cuda.gemm_tactic_cache_to_model"] == "0"
+    assert exp_cfg["model"]["qwen38_graph"]["plane_library"] == ""
+    assert exp_cfg["runtime_profiles"]
+    assert runtime_profiles_problem(exp_cfg["runtime_profiles"]) is None
+    assert not any("32k" in p["id"] or "128k" in p["id"] for p in exp_cfg["runtime_profiles"])
+    assert len(pkg.default_runtime_profiles("model.onnx", x_int4=2, y_int3=14, z_int2=32, clean_package=True)) == 14
+    for prof in exp_cfg["runtime_profiles"]:
+        dec_ov = prof["overlay"]["model"]["decoder"]
+        if prof["id"].startswith("consumer-gpu-"):
+            assert dec_ov["filename"] == "model_int8kv.onnx"
+            assert dec_ov["session_options"]["session.moe.offload.popularity_file"] == "expert-profile.bin"
+        else:
+            assert "filename" not in dec_ov
+
+    # 4. Verify native_yarn_parameters bit-exactness, rc8_* presets, and coexisting model.onnx + model_1m.onnx
+    rope = builders.rope
+    for factor in (1.0, 2.0, 4.0):
+        ycfg = rope.RopeConfig(rope_type="yarn", factor=factor)
+        inv, mag = rope.native_yarn_parameters(ycfg)
+        freqs = 10000000.0 ** (torch.arange(0, 64, 2, dtype=torch.float32) / 64)
+        ramp = ((torch.arange(32, dtype=torch.float32) - 14) / (22 - 14)).clamp(0, 1)
+        expected_inv = (1.0 / (factor * freqs)) * ramp + (1.0 / freqs) * (1 - ramp)
+        torch.testing.assert_close(inv, expected_inv, rtol=0, atol=0)
+        assert mag == (1.0 if factor == 1.0 else (0.1 * np.log(factor) + 1.0))
+
+    spec_rc8 = pkg.resolve_preset_spec("rc8_2b375")
+    assert spec_rc8["pkg_name"] == "qwen_flash_next_rc8_2b375_fp32"
+    assert spec_rc8["clean_package"] is True
+    assert spec_rc8["emit_1m_yarn_variant"] is True
+    assert spec_rc8["consolidate_data_files"] is True
+
+    po = import_precision_options()
+    coexist_pkg = tmp_path / "coexist_pkg"
+    shutil.copytree(exported_clean, coexist_pkg)
+    # Add a synthetic external rotary cache to model.onnx + model.onnx.data so consolidation merges both 256K and YaRN slices
+    (coexist_pkg / "model.onnx.data").write_bytes(b"\x00" * 4096)
+    m_co = onnx.load(str(coexist_pkg / "model.onnx"), load_external_data=False)
+    m_co.graph.initializer.append(po.make_ext_init("model.rotary_emb.cos_cache", "model.onnx.data", 0, 256, 1, [2, 32]))
+    m_co.graph.node.append(helper.make_node("Identity", ["model.rotary_emb.cos_cache"], ["rot_out"]))
+    po.save_model_replacing(m_co, coexist_pkg / "model.onnx")
+    (coexist_pkg / "weights_pool.txt").write_text(
+        "qwen38_weights_pool 1\n"
+        "pool 0 1 0 256 2 2 32 model.onnx.data\n"
+        "pool 1 2 0 128 2 4 32 model.onnx.data\n"
+        "session target model.rotary_emb.cos_cache 0\n"
+        "session target lm_head.weight_t.qweight 1\n"
+        "session dflash2 lm_head.weight_t.qweight 1\n",
+        encoding="utf-8",
+    )
+    (coexist_pkg / "position_tables.data").write_bytes(b"\x00" * 64)
+    emitted_name = po.emit_coexisting_1m_yarn_variant(
+        coexist_pkg,
+        context_length=4096,
+    )
+    assert emitted_name == "model_4k.onnx"
+    assert (coexist_pkg / "model.onnx").is_file()
+    assert (coexist_pkg / "model_4k.onnx").is_file()
+    po.consolidate_package_external_data(coexist_pkg, "model.onnx.data", include_bank_metadata=False)
+    pkg.finalize_clean_package_dir(coexist_pkg)
+    assert not (coexist_pkg / "yarn_1m_rope.data").exists()
+    assert not (coexist_pkg / "position_tables.data").exists()
+    pool_after = (coexist_pkg / "weights_pool.txt").read_text(encoding="utf-8").splitlines()
+    assert not any("rotary_emb" in ln or "indexer_cos_cache" in ln for ln in pool_after)
+    assert "session target lm_head.weight_t.qweight 0" in pool_after
+    assert "session dflash2 lm_head.weight_t.qweight 0" in pool_after
+
+    # Also verify --clean-from preserves model_1m.onnx when present in source package
+    shutil.copy2(coexist_pkg / "model_4k.onnx", dirty_pkg / "model_1m.onnx")
+    shutil.copy2(coexist_pkg / "model.onnx.data", dirty_pkg / "model.onnx.data")
+    exported_coexist = tmp_path / "exported_coexist"
+    assert pkg.main(["--clean-from", str(dirty_pkg), "--out", str(exported_coexist)]) == 0
+    assert (exported_coexist / "model.onnx").is_file()
+    assert (exported_coexist / "model_1m.onnx").is_file()
+
+
+def test_clean_from_inventories_nested_graph_assets_and_rejects_absolute_names(builders, tmp_path):
+    pkg = builders.pkg
+    po = import_precision_options()
+    base_pkg, pool_dir = make_synthetic_rc5_base_package(tmp_path / "src_base", num_layers=4, num_experts=8)
+    src = tmp_path / "src_pkg"
+    assert (
+        pkg.main(
+            [
+                "--base-pkg",
+                str(base_pkg),
+                "--pool-dir",
+                str(pool_dir),
+                "--out",
+                str(src),
+                "--qmoe-xyz",
+                "1,1,2",
+                "--kl-mode",
+                "dp23",
+            ]
+        )
+        == 0
+    )
+
+    def ext_tensor(name: str, location: str, values: np.ndarray) -> TensorProto:
+        return po.make_ext_init(name, location, 0, values.nbytes, TensorProto.FLOAT, list(values.shape))
+
+    # A fold head graph in a subfolder with its 64k tier companion: an initializer and a Constant attribute tensor
+    # (nested) whose external data sit next to the graph, not at the package root.
+    (src / "heads").mkdir()
+    head_w = np.arange(4, dtype=np.float32)
+    head_c = np.full(2, 7.0, dtype=np.float32)
+    (src / "heads" / "head.data").write_bytes(head_w.tobytes())
+    (src / "heads" / "const.data").write_bytes(head_c.tobytes())
+    for head_name in ("mtp_r2.onnx", "mtp_r2_64k.onnx"):
+        const = helper.make_node("Constant", [], ["c"], value=ext_tensor("c_value", "const.data", head_c))
+        add = helper.make_node("Add", ["w", "w"], ["y"])
+        graph = helper.make_graph(
+            [const, add],
+            "head",
+            [],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [4])],
+            initializer=[ext_tensor("w", "head.data", head_w)],
+        )
+        onnx.save(helper.make_model(graph), str(src / "heads" / head_name))
+    # A separate prefill graph whose only external tensor is the initializer of an If branch (a subgraph).
+    (src / "prefill").mkdir()
+    dense_v = np.ones(3, dtype=np.float32)
+    (src / "prefill" / "dense.data").write_bytes(dense_v.tobytes())
+    branch = helper.make_graph(
+        [helper.make_node("Identity", ["bv"], ["out"])],
+        "branch",
+        [],
+        [helper.make_tensor_value_info("out", TensorProto.FLOAT, [3])],
+        initializer=[ext_tensor("bv", "dense.data", dense_v)],
+    )
+    if_node = helper.make_node("If", ["cond"], ["z"], then_branch=branch, else_branch=branch)
+    dense_graph = helper.make_graph(
+        [if_node],
+        "dense",
+        [helper.make_tensor_value_info("cond", TensorProto.BOOL, [])],
+        [helper.make_tensor_value_info("z", TensorProto.FLOAT, [3])],
+    )
+    onnx.save(helper.make_model(dense_graph), str(src / "prefill" / "dense.onnx"))
+    (src / "qsa_consts.bin").write_bytes(b"\x00" * 16)
+    (src / "qsa_consts.txt").write_text(
+        "qwen38_qsa_consts 1\nfile qsa_consts.bin\nepsilon 1e-6\nwidth 4\n", encoding="utf-8"
+    )
+    cfg = json.loads((src / "genai_config.json").read_text(encoding="utf-8"))
+    qwen = cfg["model"]["qwen38_graph"]
+    qwen.setdefault("fold", {}).setdefault("head_r2", {})["filename"] = "heads/mtp_r2.onnx"
+    qwen.setdefault("prefill", {}).setdefault("dense", {})["filename"] = "prefill/dense.onnx"
+    qwen["prefill"]["constants"] = "qsa_consts.txt"
+    (src / "genai_config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+
+    def snapshot(root: Path) -> dict[str, str]:
+        return {
+            p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(root.rglob("*"))
+            if p.is_file()
+        }
+
+    before = snapshot(src)
+    out = tmp_path / "clean"
+    # --copy gives the cleaned package its own files (ONNX refuses to read hard-linked external data), which also lets the
+    # cleanup trim the copied model.onnx.data: every graph must still reload afterwards.
+    assert pkg.main(["--clean-from", str(src), "--out", str(out), "--copy"]) == 0
+    assert snapshot(src) == before
+    for rel in (
+        "heads/mtp_r2.onnx",
+        "heads/mtp_r2_64k.onnx",
+        "heads/head.data",
+        "heads/const.data",
+        "prefill/dense.onnx",
+        "prefill/dense.data",
+        "qsa_consts.txt",
+        "qsa_consts.bin",
+    ):
+        assert (out / rel).is_file(), rel
+    # Reloading the cleaned package reads every external tensor, the nested ones included.
+    for graph_path in sorted(out.rglob("*.onnx")):
+        onnx.load(str(graph_path), load_external_data=True)
+    reloaded_head = onnx.load(str(out / "heads" / "mtp_r2.onnx"))
+    np.testing.assert_array_equal(numpy_helper.to_array(reloaded_head.graph.initializer[0]), head_w)
+    np.testing.assert_array_equal(numpy_helper.to_array(reloaded_head.graph.node[0].attribute[0].t), head_c)
+    reloaded_dense = onnx.load(str(out / "prefill" / "dense.onnx"))
+    np.testing.assert_array_equal(
+        numpy_helper.to_array(reloaded_dense.graph.node[0].attribute[0].g.initializer[0]), dense_v
+    )
+
+    # A pool entry naming a source file by its absolute path resolves inside the source package, but joined to the output
+    # root it would name the source file itself: refused before anything is created, and the source stays intact.
+    pool_path = src / "weights_pool.txt"
+    pool_path.write_text(
+        pool_path.read_text(encoding="utf-8") + f"pool 99 1 0 4 2 4 1 {(src / 'qsa_consts.bin').resolve()}\n",
+        encoding="utf-8",
+    )
+    before = snapshot(src)
+    out_abs = tmp_path / "clean_abs"
+    with pytest.raises(ValueError, match="package-relative"):
+        pkg.export_clean_package(src, out_abs)
+    assert not out_abs.exists()
+    assert snapshot(src) == before
+    # So is an external tensor location that leaves the graph's folder.
+    pool_lines = pool_path.read_text(encoding="utf-8").splitlines(keepends=True)
+    pool_path.write_text("".join(pool_lines[:-1]), encoding="utf-8")
+    escaped = onnx.load(str(src / "heads" / "mtp_r2.onnx"), load_external_data=False)
+    escaped.graph.initializer[0].CopyFrom(ext_tensor("w", "../qsa_consts.bin", head_w))
+    onnx.save(escaped, str(src / "heads" / "mtp_r2.onnx"))
+    before = snapshot(src)
+    with pytest.raises(ValueError, match="package-relative"):
+        pkg.export_clean_package(src, out_abs)
+    assert not out_abs.exists()
+    assert snapshot(src) == before
+
+
+@pytest.mark.parametrize("table_dtype", [TensorProto.BFLOAT16, TensorProto.FLOAT])
+def test_extend_dflash2_rope_tables_keeps_the_drafter_theta_dims_and_dtype(builders, tmp_path, table_dtype):
+    po = import_precision_options()
+    rope = builders.rope
+    theta, rows, width, new_rows = 1000000.0, 40, 48, 96
+    pkg_dir = tmp_path / "pkg"
+    pkg_dir.mkdir()
+
+    def table_bytes(table: torch.Tensor) -> bytes:
+        if table_dtype == TensorProto.BFLOAT16:
+            return table.to(torch.bfloat16).contiguous().view(torch.uint16).numpy().tobytes()
+        return table.to(torch.float32).numpy().tobytes()
+
+    cos, sin = rope.dflash_rope(np.arange(rows, dtype=np.float64), head_dim=2 * width, theta=theta)
+    other = b"\x05" * 64
+    data = bytearray(other)
+    inits = [po.make_ext_init("dflash2.other", "dflash2.onnx.data", 0, len(other), TensorProto.UINT8, [64])]
+    for name, table in (("dflash2.cos_cache", cos), ("dflash2.sin_cache", sin)):
+        raw = table_bytes(table)
+        inits.append(po.make_ext_init(name, "dflash2.onnx.data", len(data), len(raw), table_dtype, [rows, width]))
+        data += raw
+    (pkg_dir / "dflash2.onnx.data").write_bytes(bytes(data))
+    graph = helper.make_graph([], "dflash2", [], [], initializer=inits)
+    onnx.save(helper.make_model(graph), str(pkg_dir / "dflash2.onnx"))
+    original = {name: (pkg_dir / name).read_bytes() for name in ("dflash2.onnx", "dflash2.onnx.data")}
+
+    # The DFlash2 default theta would rewrite the existing rows of a drafter exported with another theta: refused, and
+    # the package is left untouched.
+    with pytest.raises(ValueError, match="existing 40 rows"):
+        po.extend_dflash2_rope_tables(pkg_dir, new_rows)
+    assert {name: (pkg_dir / name).read_bytes() for name in original} == original
+
+    # The theta recorded in bank_metadata.json extends the tables with the drafter's own frequencies, width and dtype.
+    (pkg_dir / "bank_metadata.json").write_text(json.dumps({"dflash_arch": {"rope_theta": theta}}), encoding="utf-8")
+    assert po.extend_dflash2_rope_tables(pkg_dir, new_rows) is True
+    model = onnx.load(str(pkg_dir / "dflash2.onnx"), load_external_data=False)
+    by_name = {t.name: t for t in model.graph.initializer}
+    full_cos, full_sin = rope.dflash_rope(np.arange(new_rows, dtype=np.float64), head_dim=2 * width, theta=theta)
+    new_data = (pkg_dir / "dflash2.onnx.data").read_bytes()
+    for name, full, old in (("dflash2.cos_cache", full_cos, cos), ("dflash2.sin_cache", full_sin, sin)):
+        t = by_name[name]
+        assert list(t.dims) == [new_rows, width]
+        assert t.data_type == table_dtype
+        ext = {e.key: e.value for e in t.external_data}
+        got = new_data[int(ext["offset"]) : int(ext["offset"]) + int(ext["length"])]
+        assert got == table_bytes(full)
+        assert got[: len(table_bytes(old))] == table_bytes(old)
+    other_ext = {e.key: e.value for e in by_name["dflash2.other"].external_data}
+    assert new_data[int(other_ext["offset"]) : int(other_ext["offset"]) + int(other_ext["length"])] == other
+
+    # Already long enough: nothing to do.
+    assert po.extend_dflash2_rope_tables(pkg_dir, new_rows) is False

@@ -868,6 +868,26 @@ std::string OnnxCacheModelBytes(const std::vector<Qwen38CacheInput>& cache_input
   return ProtoVarintField(1, 9) + ProtoBytes(7, graph);
 }
 
+// A symbolic-cache target graph that declares the limits it was exported for: the `experiment.fixed_kv_capacity` metadata
+// (ModelProto.metadata_props = 14) and a `model.rotary_emb.cos_cache` initializer (TensorProto.{dims = 1, data_type = 2,
+// name = 8}) of `rotary_rows` x 32 with packed dims, next to another initializer with unpacked dims.
+std::string OnnxSymbolicModelWithLimitsBytes(int64_t fixed_kv_capacity, int64_t rotary_rows) {
+  std::string graph;
+  graph += ProtoBytes(2, "main_graph");
+  graph += ProtoBytes(5, ProtoVarintField(1, 4) + ProtoVarintField(2, 1) + ProtoBytes(8, "model.rotary_emb.sin_cache"));
+  graph += ProtoBytes(5, ProtoBytes(1, ProtoVarint(static_cast<uint64_t>(rotary_rows)) + ProtoVarint(32)) +
+                             ProtoVarintField(2, 1) + ProtoBytes(8, "model.rotary_emb.cos_cache") +
+                             ProtoBytes(9, std::string(64, '\x01')));
+  graph += ProtoBytes(11, ProtoValueInfo("input_ids"));
+  graph += ProtoBytes(11, ProtoTensorValueInfo("past_position_ids", {-1, -1}));
+  graph += ProtoBytes(11, ProtoTensorValueInfo("past_key_values.3.key", {-1, 2, -1, 256}));
+  graph += ProtoBytes(12, ProtoValueInfo("logits"));
+  std::string model = ProtoVarintField(1, 9) + ProtoBytes(7, graph);
+  model += ProtoBytes(14, ProtoBytes(1, "producer.note") + ProtoBytes(2, "unrelated"));
+  model += ProtoBytes(14, ProtoBytes(1, "experiment.fixed_kv_capacity") + ProtoBytes(2, std::to_string(fixed_kv_capacity)));
+  return model;
+}
+
 std::string OnnxModelBytes(const std::vector<std::string>& outputs, size_t initializer_bytes = 0) {
   std::string graph;
   graph += ProtoBytes(1, "node payload");
@@ -1349,8 +1369,17 @@ TEST(Qwen38ContextTierTest, TheMtpDraftsHookPicksTheGraphOfThatWidthNextToTheDec
 TEST(Qwen38ContextTierTest, ARequestIsLowerCasedAndTheTierCountsFoldToTheirNames) {
   EXPECT_EQ(NormalizeQwen38ContextTier(""), "");
   const std::vector<std::pair<std::string, std::string>> tiers = {
-      {"2k", "2k"}, {"8K", "8k"}, {"128K", "128k"}, {"256K", "256k"}, {"2048", "2k"}, {"8192", "8k"}, {"16384", "16k"}, {"32768", "32k"}, {"65536", "64k"}, {"131072", "128k"}, {"262144", "256k"}, {"4096", "4096"}, {"Dynamic", "dynamic"}};
+      {"2k", "2k"}, {"8K", "8k"}, {"128K", "128k"}, {"256K", "256k"}, {"512K", "512k"}, {"1M", "1m"}, {"2048", "2k"}, {"8192", "8k"}, {"16384", "16k"}, {"32768", "32k"}, {"65536", "64k"}, {"131072", "128k"}, {"262144", "256k"}, {"524288", "512k"}, {"1048576", "1m"}, {"4096", "4096"}, {"Dynamic", "dynamic"}};
   for (const auto& [request, tier] : tiers) EXPECT_EQ(NormalizeQwen38ContextTier(request), tier) << request;
+
+  const auto dir = MakeScratchDir("tier_1m_coexist");
+  TouchPackageFiles(dir, {"model.onnx", "model_1m.onnx"});
+  EXPECT_EQ(ResolveTarget(dir, "model.onnx", "256k"), "model.onnx");
+  EXPECT_EQ(ResolveTarget(dir, "model.onnx", "512k"), "model_1m.onnx");
+  EXPECT_EQ(ResolveTarget(dir, "model.onnx", "524288"), "model_1m.onnx");
+  EXPECT_EQ(ResolveTarget(dir, "model.onnx", "1m"), "model_1m.onnx");
+  EXPECT_EQ(ResolveTarget(dir, "model.onnx", "1048576"), "model_1m.onnx");
+  RemoveScratchDir(dir);
 
   // A tier becomes part of a file name: nothing that could leave the folder or name another file is accepted.
   for (const char* request : {"../8k", "8 k", "8k\n", "model_8k.onnx", "8k/", "8k\\", "k\xc3\xa9"}) {
@@ -2875,7 +2904,7 @@ TEST(Qwen38MoeOffloadTest, ContextTierFollowsTheTargetFileName) {
   // The tier table includes padding; the shared context rule subtracts the reserved tail. Execution applies that rule
   // to the loaded graph's actual capacity, not to this estimate.
   const std::pair<const char*, int> context_lengths[] = {
-      {"model_256k.onnx", 262144}, {"model_128k.onnx", 133120}, {"model_64k.onnx", 65792}, {"model_32k.onnx", 33024}, {"model_16k.onnx", 16640}, {"model_8k.onnx", 8448}, {"model_2k.onnx", 2304}};
+      {"model_1m.onnx", 1048576}, {"model_512k.onnx", 524288}, {"model_256k.onnx", 262144}, {"model_128k.onnx", 133120}, {"model_64k.onnx", 65792}, {"model_32k.onnx", 33024}, {"model_16k.onnx", 16640}, {"model_8k.onnx", 8448}, {"model_2k.onnx", 2304}};
   for (const auto& [file, context_length] : context_lengths) {
     const auto of_file = Qwen38ContextTierForTarget(file);
     ASSERT_TRUE(of_file.has_value()) << file;
@@ -2974,6 +3003,78 @@ TEST(Qwen38MoeOffloadTest, PreSessionTargetBudgetUsesRequestedTierOnlyForConfirm
         ResolveQwen38TargetBudget("model.onnx", /*explicit_context_env=*/true, requested, 33028, std::nullopt);
     EXPECT_FALSE(unparsed_fallback.context_tier.has_value()) << requested;
     EXPECT_EQ(unparsed_fallback.kv_capacity, 33028) << requested;
+  }
+
+  RemoveScratchDir(dir);
+}
+
+TEST(Qwen38MoeOffloadTest, RequestedLongContextTierMustFitTheSelectedGraphLimits) {
+  const auto dir = MakeScratchDir("onnx_graph_limits");
+  const std::string graph_256k = OnnxSymbolicModelWithLimitsBytes(262152, 262160);
+  const std::string graph_1m = OnnxSymbolicModelWithLimitsBytes(1048584, 1048592);
+  const auto file_256k = WriteFile(dir / "model.onnx", graph_256k);
+  const auto file_1m = WriteFile(dir / "model_1m.onnx", graph_1m);
+
+  const auto inputs_256k = ReadQwen38OnnxCacheInputs(file_256k);
+  ASSERT_TRUE(inputs_256k.has_value());
+  ASSERT_TRUE(HasQwen38SymbolicKvCapacity(*inputs_256k));
+  const auto limits_256k = ReadQwen38OnnxGraphLimits(file_256k);
+  ASSERT_TRUE(limits_256k.has_value());
+  EXPECT_EQ(limits_256k->exported_kv_capacity, 262152);
+  EXPECT_EQ(limits_256k->rotary_positions, 262160);
+  const auto limits_1m = ReadQwen38OnnxGraphLimits(std::span<const std::byte>{
+      reinterpret_cast<const std::byte*>(graph_1m.data()), graph_1m.size()});
+  ASSERT_TRUE(limits_1m.has_value());
+  EXPECT_EQ(limits_1m->exported_kv_capacity, 1048584);
+  EXPECT_EQ(limits_1m->rotary_positions, 1048592);
+  EXPECT_FALSE(ReadQwen38OnnxGraphLimits(dir / "missing.onnx").has_value());
+  EXPECT_FALSE(ReadQwen38OnnxGraphLimits(WriteFile(dir / "invalid.ort", "not a protobuf")).has_value());
+  const auto undeclared = ReadQwen38OnnxGraphLimits(WriteFile(
+      dir / "undeclared.onnx", OnnxCacheModelBytes({{"past_key_values.3.key", {-1, 2, -1, 256}}})));
+  ASSERT_TRUE(undeclared.has_value());
+  EXPECT_EQ(undeclared->exported_kv_capacity, 0);
+  EXPECT_EQ(undeclared->rotary_positions, 0);
+
+  // The 256K symbolic model.onnx serves every tier up to 256K.
+  for (const char* requested : {"128k", "256k", "262144"}) {
+    const Qwen38TargetBudget budget = ResolveQwen38TargetBudget("model.onnx", /*explicit_context_env=*/true, requested,
+                                                                262152, inputs_256k, false, limits_256k);
+    ASSERT_TRUE(budget.context_tier.has_value()) << requested;
+  }
+
+  // When model_1m.onnx is absent, 512k / 1m fall back to model.onnx, which must not be promoted beyond what it exports:
+  // with its declared limits, and without them (a symbolic graph declaring no limits is a 256K export).
+  for (const char* requested : {"512k", "1m", "1048576"}) {
+    for (const auto& limits : {limits_256k, std::optional<Qwen38GraphLimits>{}}) {
+      try {
+        ResolveQwen38TargetBudget("model.onnx", /*explicit_context_env=*/true, requested, 262152, inputs_256k, false,
+                                  limits);
+        FAIL() << requested << " must not be served by the 256K graph";
+      } catch (const std::runtime_error& error) {
+        EXPECT_NE(std::string{error.what()}.find("model.onnx"), std::string::npos) << error.what();
+      }
+    }
+  }
+
+  // A graph whose metadata claims a large capacity is still bounded by its rotary rows.
+  const Qwen38GraphLimits short_rotary{1048584, 262160};
+  EXPECT_THROW(ResolveQwen38TargetBudget("model.onnx", true, "1m", 262152, inputs_256k, false, short_rotary),
+               std::runtime_error);
+
+  // model_1m.onnx serves 512k and 1m, with its declared limits and with only its file name to go by.
+  const auto inputs_1m = ReadQwen38OnnxCacheInputs(file_1m);
+  ASSERT_TRUE(inputs_1m.has_value());
+  for (const auto& limits : {limits_1m, std::optional<Qwen38GraphLimits>{}}) {
+    const Qwen38TargetBudget budget_512k =
+        ResolveQwen38TargetBudget("model_1m.onnx", true, "512k", 262152, inputs_1m, false, limits);
+    ASSERT_TRUE(budget_512k.context_tier.has_value());
+    EXPECT_EQ(budget_512k.context_tier->name, "512k");
+    EXPECT_EQ(budget_512k.kv_capacity, 524296);
+    const Qwen38TargetBudget budget_1m =
+        ResolveQwen38TargetBudget("model_1m.onnx", true, "1m", 262152, inputs_1m, false, limits);
+    ASSERT_TRUE(budget_1m.context_tier.has_value());
+    EXPECT_EQ(budget_1m.context_tier->name, "1m");
+    EXPECT_EQ(budget_1m.kv_capacity, 1048584);
   }
 
   RemoveScratchDir(dir);

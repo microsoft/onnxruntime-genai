@@ -84,10 +84,13 @@ from package_io import (  # noqa: E402
     GGUF_NUM_BLOCKS_64K,
     GGUF_VERIFY_ACTIVE_ROWS_MARGIN,
     CheckpointTensorLoader,
+    apply_clean_package_config,
     compute_gguf_model_weight_stats,
     default_gguf_runtime_profiles,
     estimate_gguf_peak_vram_and_thresholds,
+    finalize_clean_package_dir,
     format_gguf_ple_table_lines,
+    is_clean_package_removable_file,
     parse_gguf_header_stream,
     read_ple_table_spec,
     validate_engram_gguf,
@@ -230,6 +233,8 @@ def configure_gguf_genai_config(
     include_runtime_profiles: bool = True,
     kv_cache_dtype: str = "int8",
     popularity_file: str | None = GGUF_EXPERT_PROFILE_NAME,
+    offload_decoder_filename: str | None = None,
+    clean_package: bool = False,
 ) -> dict:
     """Update `genai_config.json` in place using the canonical RC5 schema and GGUF `runtime_profiles`.
 
@@ -274,7 +279,9 @@ def configure_gguf_genai_config(
     config["engine"] = json.loads(json.dumps(DEFAULT_ENGINE_CONFIG))
     config.setdefault("search", {})["max_length"] = DEFAULT_MAX_CONTEXT_LENGTH
     if include_runtime_profiles:
-        dec_fname = model_sec.get("decoder", {}).get("filename", "model.onnx")
+        dec_fname = (
+            None if offload_decoder_filename is not None else model_sec.get("decoder", {}).get("filename", "model.onnx")
+        )
         config["runtime_profiles"] = default_gguf_runtime_profiles(
             total_weight_bytes,
             dec_fname,
@@ -282,9 +289,13 @@ def configure_gguf_genai_config(
             prefill_chunk_32k=4096,
             prefill_chunk_long=prefill_chunk_long,
             popularity_file=popularity_file,
+            offload_decoder_filename=offload_decoder_filename,
+            clean_package=clean_package,
         )
     else:
         config.pop("runtime_profiles", None)
+    if clean_package:
+        apply_clean_package_config(config)
     return config
 
 
@@ -429,6 +440,8 @@ def build_gguf_package(
     *,
     small_weights_source: str = "gguf",
     hf_dir: Path | None = None,
+    clean_package: bool = False,
+    _defer_clean_finalize: bool = False,
 ) -> dict:
     t0 = time.time()
     gguf_dir = Path(gguf_dir).expanduser()
@@ -512,9 +525,15 @@ def build_gguf_package(
     link_file(engram_gguf, out_dir / engram_dst_name)
     print(f"[{variant_name}] Indexed {len(gguf_tensors)} tensors across {shard_files} + {engram_dst_name}")
 
-    # 2. Copy static model assets only from base_pkg (runtime distributions and standalone plane binaries are excluded)
+    # 2. Copy static model assets only from hf_dir / base_pkg (runtime distributions and standalone plane binaries are excluded)
+    hf_preferred_assets = {"tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "generation_config.json"}
     for fname in BASE_PACKAGE_MODEL_ASSETS:
-        src = base_pkg / fname
+        if clean_package and is_clean_package_removable_file(fname):
+            continue
+        if fname in hf_preferred_assets and hf_dir is not None and (hf_dir / fname).is_file():
+            src = hf_dir / fname
+        else:
+            src = base_pkg / fname
         if src.exists():
             shutil.copy2(src.resolve(), out_dir / fname)
 
@@ -1308,10 +1327,11 @@ def build_gguf_package(
         include_runtime_profiles=True,
         kv_cache_dtype=base_kv_dtype,
         popularity_file=GGUF_EXPERT_PROFILE_NAME if (out_dir / GGUF_EXPERT_PROFILE_NAME).is_file() else None,
+        clean_package=clean_package,
     )
     (out_dir / "genai_config.json").write_text(json.dumps(config, indent=2) + "\n")
 
-    # 9. Write package_manifest.json
+    # 9. Write package_manifest.json (retained during precision override pass if deferred, removed in clean packages)
     manifest = {
         "variant": variant_name,
         "source_gguf_dir": str(gguf_dir),
@@ -1325,7 +1345,10 @@ def build_gguf_package(
         "vram_and_blocks": vram_info,
         "elapsed_seconds": round(time.time() - t0, 2),
     }
-    (out_dir / "package_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    if not clean_package or _defer_clean_finalize:
+        (out_dir / "package_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    if clean_package and not _defer_clean_finalize:
+        finalize_clean_package_dir(out_dir)
     print(f"[{variant_name}] Built package at {out_dir} in {manifest['elapsed_seconds']}s")
     return manifest
 
@@ -1349,6 +1372,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Fuse each Gated DeltaNet mixer (convolution, recurrence and gated norm) into "
         "com.microsoft.GatedDeltaNetMixer. The package then needs an ONNX Runtime CUDA EP with that op.",
+    )
+    ap.add_argument(
+        "--clean-package",
+        action="store_true",
+        help="Output a clean runtime-only model package (omits optional build/cache/lock/generation_config files and sets ep.cuda.gemm_tactic_cache_to_model='0')",
     )
     add_precision_cli_args(ap)
     return ap
@@ -1407,7 +1435,7 @@ def main(argv: list[str] | None = None) -> int:
 
     default_hf_dir = Path.home() / "models" / "Qwen3.8-Flash-Next"
     for pkg_name, v_dir, out_dir in variant_jobs:
-        if eff_small_src == "gguf" and hf_dir == default_hf_dir:
+        if eff_small_src == "gguf" and hf_dir == default_hf_dir and not args.clean_package:
             build_gguf_package(
                 pkg_name,
                 v_dir,
@@ -1424,9 +1452,16 @@ def main(argv: list[str] | None = None) -> int:
                 out_dir,
                 small_weights_source=eff_small_src,
                 hf_dir=hf_dir,
+                clean_package=args.clean_package,
+                _defer_clean_finalize=pcfg.is_non_default(),
             )
         if pcfg.is_non_default():
-            apply_precision_config_to_package(out_dir, pcfg, hf_dir=hf_dir)
+            apply_precision_config_to_package(
+                out_dir,
+                pcfg,
+                hf_dir=hf_dir,
+                clean_package=args.clean_package,
+            )
         if args.gdn_mixer:
             fused = apply_gdn_mixer_to_package(out_dir)
             if fused == 0:
