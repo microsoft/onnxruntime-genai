@@ -922,7 +922,9 @@ def test_torch_cache_backend_requires_a_working_device_and_selection_is_scoped(t
         handles.append(_Handle())
         return handles[-1]
 
-    monkeypatch.setattr(kvc.os, "name", "nt")
+    # Patch the module's platform check rather than os.name: a global os.name of "nt" makes pathlib build WindowsPath
+    # objects, which pytest itself creates (and fails on) outside Windows.
+    monkeypatch.setattr(kvc, "_is_windows", lambda: True)
     monkeypatch.setattr(kvc.os, "add_dll_directory", add_dll_directory, raising=False)
     monkeypatch.setattr(kvc, "_windows_cuda_dll_candidates", lambda plugin_dll: [str(tmp_path)])
     with kvc._windows_cuda_dll_directories():
