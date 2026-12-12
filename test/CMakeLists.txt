@@ -266,6 +266,29 @@ endif()
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/telemetry-shutdown-tests.cmake")
 
+if(ENABLE_TELEMETRY)
+  add_executable(engine_telemetry_tests
+    "${CMAKE_CURRENT_SOURCE_DIR}/cpp/telemetry/engine-telemetry-tests.cpp")
+  target_include_directories(engine_telemetry_tests PRIVATE
+    ${ORT_HEADER_DIR}
+    ${onnxruntime_extensions_SOURCE_DIR}/shared/api
+    ${CMAKE_SOURCE_DIR}/src
+  )
+  target_link_libraries(engine_telemetry_tests PRIVATE
+    onnxruntime-genai-obj
+    GTest::gtest_main
+  )
+  add_dependencies(engine_telemetry_tests onnxruntime-genai)
+  set_target_properties(engine_telemetry_tests PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "$<TARGET_FILE_DIR:onnxruntime-genai>"
+    FOLDER "Tests"
+  )
+  if(NOT MSVC)
+    target_compile_options(engine_telemetry_tests PRIVATE "-fvisibility=hidden")
+  endif()
+  add_test(NAME EngineTelemetryTests COMMAND engine_telemetry_tests)
+endif()
+
 add_executable(kv_cache_unit_tests "${CMAKE_CURRENT_SOURCE_DIR}/cpp/kv_cache_tests.cpp")
 target_include_directories(kv_cache_unit_tests PRIVATE
   ${ORT_HEADER_DIR}

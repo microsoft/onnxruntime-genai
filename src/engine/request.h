@@ -15,6 +15,7 @@
 #include "turn_policy.h"
 #include "media.h"
 #include "../decoding/speculative_sampling.h"
+#include "../telemetry/engine_telemetry.h"
 
 /**
  * @file request.h
@@ -632,6 +633,13 @@ struct Request : std::enable_shared_from_this<Request>,
   friend struct ScheduledRequests;
   friend struct test::EngineRunTestAccess;
   friend struct test::RequestGuidanceTestAccess;
+
+#if defined(_MSC_VER)
+  [[msvc::no_unique_address]]
+#else
+  [[no_unique_address]]
+#endif
+  EngineRequestTelemetry telemetry_;
 
   void CompleteClose() noexcept;
   // Builds the Request's private, Model-derived search parameters. Not caller-created and not
