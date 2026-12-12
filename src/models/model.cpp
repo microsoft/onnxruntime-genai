@@ -241,7 +241,13 @@ bool GetGgmlTypeGeometry(uint32_t ggml_type, size_t& blck_size, size_t& type_siz
   }
 }
 
-size_t OrtElementByteSize(ONNXTensorElementDataType dt) {
+struct OrtTensorElementLayout {
+  size_t bytes_per_element{0};
+  size_t elements_per_byte{1};  // > 1 for packed sub-byte types (e.g. 2 for INT4/UINT4/FLOAT4, 4 for INT2/UINT2)
+};
+
+// Validates `dt` as an int before casting to ONNXTensorElementDataType so out-of-range config values never cause UB.
+OrtTensorElementLayout GetOrtTensorElementLayout(int dt) {
   switch (dt) {
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8:
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8:
@@ -250,23 +256,67 @@ size_t OrtElementByteSize(ONNXTensorElementDataType dt) {
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FNUZ:
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E5M2:
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E5M2FNUZ:
-      return 1;
+#if ORT_API_VERSION >= 30
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E8M0:
+#endif
+      return {1, 1};
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16:
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16:
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16:
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16:
-      return 2;
+      return {2, 1};
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT:
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32:
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32:
-      return 4;
+      return {4, 1};
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE:
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64:
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64:
-      return 8;
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX64:
+      return {8, 1};
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX128:
+      return {16, 1};
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT4:
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT4:
+#if ORT_API_VERSION >= 23
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT4E2M1:
+#endif
+      return {1, 2};
+#if ORT_API_VERSION >= 25
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT2:
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT2:
+      return {1, 4};
+#endif
     default:
       throw std::runtime_error("Unsupported ONNX tensor element data type: " + std::to_string(dt));
   }
+}
+
+size_t ComputeTensorByteSize(int dt, std::span<const int64_t> shape, std::string_view kind, const std::string& name) {
+  const OrtTensorElementLayout layout = GetOrtTensorElementLayout(dt);
+  uint64_t element_count = 1;
+  for (int64_t d : shape) {
+    if (d < 0) {
+      throw std::runtime_error("Negative dimension in " + std::string{kind} + " shape for '" + name + "'.");
+    }
+    const uint64_t dim = static_cast<uint64_t>(d);
+    if (dim > 0 && element_count > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) / dim) {
+      throw std::runtime_error("Byte size overflow in " + std::string{kind} + " shape for '" + name + "'.");
+    }
+    element_count *= dim;
+  }
+  if (element_count == 0) {
+    return 0;
+  }
+  // Packed sub-byte types store `elements_per_byte` logical elements per byte (ceil(N / elements_per_byte)).
+  const uint64_t storage_elements =
+      layout.elements_per_byte == 1
+          ? element_count
+          : (element_count / layout.elements_per_byte) + (element_count % layout.elements_per_byte != 0 ? 1 : 0);
+  if (storage_elements > std::numeric_limits<size_t>::max() / layout.bytes_per_element) {
+    throw std::runtime_error("Byte size overflow in " + std::string{kind} + " shape for '" + name + "'.");
+  }
+  return static_cast<size_t>(storage_elements) * layout.bytes_per_element;
 }
 
 #ifdef _WIN32
@@ -561,11 +611,6 @@ std::string SharedInitializerFileIdentity(const fs::path& path) {
 #endif
 }
 
-// Returns the copy of `length` bytes at `offset` in the file `file_identity` names, as `data_type`, in the memory
-// `memory_info` describes, uploading `read_bytes()` to `device` if no live model holds one. The key is the bytes and
-// where they live, not a shape: graphs that view one range differently (e.g. an embedding table [vocab, hidden / 2]
-// tied to a MatMulNBits LM head [vocab, blocks, block_bytes]) share one copy, as do a shared initializer descriptor and
-// a shared GGUF mapping of the same tensor.
 uint64_t ParseStrictUnsignedDecimal(std::string_view value, std::string_view field_name,
                                     const std::string& initializer_name) {
   if (value.empty()) {
@@ -584,6 +629,11 @@ uint64_t ParseStrictUnsignedDecimal(std::string_view value, std::string_view fie
   return parsed;
 }
 
+// Returns the copy of `length` bytes at `offset` in the file `file_identity` names, as `data_type`, in the memory
+// `memory_info` describes, uploading `read_bytes()` to `device` if no live model holds one. The key is the bytes and
+// where they live, not a shape: graphs that view one range differently (e.g. an embedding table [vocab, hidden / 2]
+// tied to a MatMulNBits LM head [vocab, blocks, block_bytes]) share one copy, as do a shared initializer descriptor and
+// a shared GGUF mapping of the same tensor.
 template <typename ReadBytes>
 std::shared_ptr<SharedInitializerEntry> GetOrUploadSharedInitializer(
     const std::string& file_identity, uint64_t offset, size_t length, ONNXTensorElementDataType data_type,
@@ -605,7 +655,9 @@ std::shared_ptr<SharedInitializerEntry> GetOrUploadSharedInitializer(
   const std::span<const uint8_t> bytes = read_bytes();
   auto entry = std::make_shared<SharedInitializerEntry>();
   entry->device_data = device.Allocate<uint8_t>(length);
-  entry->device_data.CopyFromCpu(bytes);
+  if (length > 0) {
+    entry->device_data.CopyFromCpu(bytes);
+  }
   g_shared_initializers[key.str()] = entry;
   return entry;
 }
@@ -1156,6 +1208,13 @@ void Model::AddSharedInitializers(const std::vector<Config::Model::SharedInitial
       throw std::runtime_error("Shared initializer length out of range for '" + initializer.name + "'.");
     }
     const size_t length = static_cast<size_t>(length_u64);
+    const size_t expected_bytes =
+        ComputeTensorByteSize(initializer.data_type, initializer.shape, "shared initializer", initializer.name);
+    if (expected_bytes != length) {
+      throw std::runtime_error("Byte size mismatch for shared initializer '" + initializer.name + "': expected " +
+                               std::to_string(expected_bytes) + " bytes from shape/type, descriptor length is " +
+                               std::to_string(length) + " bytes.");
+    }
     const auto data_type = static_cast<ONNXTensorElementDataType>(initializer.data_type);
     // Generic CPU-backed providers (including OpenVINO, which allocates via the CPU interface) need not expose
     // device-only memory metadata.
@@ -1297,21 +1356,10 @@ void Model::AddGgufInitializers(OrtSessionOptions& session_options) {
     }
 
     const GgufTensorView tensor = matched_file->Resolve(*matched_info);
-    const auto data_type = mapping.data_type != 0
-                               ? static_cast<ONNXTensorElementDataType>(mapping.data_type)
-                               : tensor.default_dtype;
+    const int raw_data_type = mapping.data_type != 0 ? mapping.data_type : static_cast<int>(tensor.default_dtype);
     const auto& shape = mapping.has_shape || !mapping.shape.empty() ? mapping.shape : tensor.default_shape;
-    size_t expected_bytes = OrtElementByteSize(data_type);
-    for (int64_t d : shape) {
-      if (d < 0) {
-        throw std::runtime_error("Negative dimension in GGUF initializer shape for '" + mapping.onnx_name + "'");
-      }
-      const size_t dim = static_cast<size_t>(d);
-      if (dim > 0 && expected_bytes > std::numeric_limits<size_t>::max() / dim) {
-        throw std::runtime_error("Byte size overflow in GGUF initializer shape for '" + mapping.onnx_name + "'");
-      }
-      expected_bytes *= dim;
-    }
+    const size_t expected_bytes = ComputeTensorByteSize(raw_data_type, shape, "GGUF initializer", mapping.onnx_name);
+    const auto data_type = static_cast<ONNXTensorElementDataType>(raw_data_type);
     if (expected_bytes != tensor.n_bytes) {
       throw std::runtime_error("Byte size mismatch for GGUF initializer '" + mapping.onnx_name + "' -> '" +
                                mapping.gguf_name + "': expected " + std::to_string(expected_bytes) +
