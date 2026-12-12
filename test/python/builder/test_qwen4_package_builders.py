@@ -990,7 +990,9 @@ def test_strp_profile_records_are_layer_expert_pairs(builders, tmp_path):
     plan = pkg.load_expert_profile_plan(prof, num_layers=3, num_experts=8, total_slots=4, min_slots_per_layer=0)
     assert plan == {0: [0, 1], 1: [0], 2: [0]}
 
-    gate_norms = {0: [1.0, 5.0, 3.0, 2.0], 1: [4.0, 0.5, 6.0, 0.1]}
+    # Layer 0 has 10x larger router gate norms than Layer 1; round-robin interleaving keeps cross-layer
+    # allocation balanced while preserving exact descending within-layer expert norm order.
+    gate_norms = {0: [10.0, 50.0, 30.0, 20.0], 1: [4.0, 0.5, 6.0, 0.1]}
 
     class GateLoader:
         def read_tensor(self, name):
@@ -1001,9 +1003,10 @@ def test_strp_profile_records_are_layer_expert_pairs(builders, tmp_path):
     gb.build_expert_profile_from_hf(GateLoader(), written, num_layers=2, num_experts=4)
     assert written.stat().st_size == 24 + 2 * 4 * 4
     ranked = struct.unpack_from("<16H", written.read_bytes(), 24)
-    assert list(zip(ranked[0::2], ranked[1::2], strict=True))[:3] == [(1, 2), (0, 1), (1, 0)]
-    plan = pkg.load_expert_profile_plan(written, num_layers=2, num_experts=4, total_slots=3, min_slots_per_layer=0)
-    assert plan == {0: [1], 1: [0, 2]}
+    pairs = list(zip(ranked[0::2], ranked[1::2], strict=True))
+    assert pairs == [(0, 1), (1, 2), (0, 2), (1, 0), (0, 3), (1, 1), (0, 0), (1, 3)]
+    plan = pkg.load_expert_profile_plan(written, num_layers=2, num_experts=4, total_slots=4, min_slots_per_layer=0)
+    assert plan == {0: [1, 2], 1: [0, 2]}
 
 
 def test_bank_metadata_and_weights_pool_roundtrip(builders, tmp_path):
@@ -3846,8 +3849,16 @@ def test_load_runtime_profiles_from_json_and_qwen4_35b_defaults(builders, tmp_pa
     qwen4_profiles = pkg.load_runtime_profiles_from_json(default_json)
     assert runtime_profiles_problem(qwen4_profiles) is None
     by_id = {p["id"]: p for p in qwen4_profiles}
-    assert len(qwen4_profiles) == 5
+    assert len(qwen4_profiles) == 6
     assert all("is_integrated" not in p["eligibility"] for p in qwen4_profiles)
+    assert by_id["consumer-gpu-12gb"]["eligibility"]["maximum_total_device_memory_bytes"] == 19_999_999_999
+    assert by_id["consumer-gpu-24gb"]["eligibility"]["minimum_total_device_memory_bytes"] == 20_000_000_000
+    assert by_id["consumer-gpu-24gb"]["eligibility"]["maximum_total_device_memory_bytes"] == 30_000_000_000
+    opts24 = by_id["consumer-gpu-24gb"]["overlay"]["model"]["decoder"]["session_options"]
+    assert opts24["ep.cuda.dsa_kv_hot_cache_tokens"] == "16448"
+    assert opts24["ep.cuda.dsa_kv_stream_layers"] == "10"
+    assert opts24["ep.cuda.qwen4_suffix_lookup"] == "1"
+    assert by_id["consumer-gpu-24gb"]["overlay"]["engine"]["dynamic_batching"]["num_blocks"] == 1028
     assert by_id["consumer-gpu-48gb"]["eligibility"]["maximum_total_device_memory_bytes"] == 64_000_000_000
     assert by_id["consumer-gpu-48gb"]["overlay"]["engine"]["dynamic_batching"]["max_batch_size"] == 4
     assert by_id["consumer-gpu-48gb"]["overlay"]["engine"]["dynamic_batching"]["num_blocks"] == 4106
