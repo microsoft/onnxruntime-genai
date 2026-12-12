@@ -4,31 +4,61 @@
 #include "models/model.h"
 #include "models/io/multi_modal_features.h"
 
+#include <algorithm>
+
 namespace Generators {
+
+namespace {
+
+// Computes a zero-element shape matching declared_shape by preserving static leading dimensions
+// and zeroing a dynamic axis (e.g. [-1, 4, 16] -> [0, 4, 16], [1, -1, 16] -> [1, 0, 16],
+// [-1, 16] -> [0, 16]).
+std::vector<int64_t> MakeEmptyFeatureShape(const std::vector<int64_t>& declared_shape,
+                                           bool include_batch_dim,
+                                           int64_t batch_size,
+                                           int64_t feature_width) {
+  if (declared_shape.size() == 3 && include_batch_dim) {
+    if (declared_shape[0] <= 0 && declared_shape[1] > 0) {
+      return {0, declared_shape[1], feature_width};
+    }
+    if (declared_shape[0] > 0 && declared_shape[1] <= 0) {
+      return {declared_shape[0], 0, feature_width};
+    }
+    return {batch_size, 0, feature_width};
+  }
+  return {0, feature_width};
+}
+
+}  // namespace
 
 MultiModalFeatures::MultiModalFeatures(State& state, MultiModalFeatures::Mode mode, const std::string& name,
                                        int64_t batch_size, int64_t num_feature_tokens)
     : state_{state},
+      declared_shape_{mode == MultiModalFeatures::Mode::Input
+                          ? model_.session_info_.GetInputShape(name)
+                          : model_.session_info_.GetOutputShape(name)},
       type_{mode == MultiModalFeatures::Mode::Input
                 ? model_.session_info_.GetInputDataType(name)
                 : model_.session_info_.GetOutputDataType(name)},
       mode_{mode},
       name_{name} {
-  const auto feature_shape = mode_ == MultiModalFeatures::Mode::Input
-                                 ? model_.session_info_.GetInputShape(name)
-                                 : model_.session_info_.GetOutputShape(name);
-  const auto dims = feature_shape.size();
+  const auto dims = declared_shape_.size();
+  const auto feature_width =
+      !declared_shape_.empty() && declared_shape_.back() > 0 ? declared_shape_.back() : model_.config_->model.decoder.hidden_size;
 
   // If the model expects 3 dimensions, add a batch dimension
-  // batch_size <= 0 signals "skip batch dim even if model has 3D output"
-  if (dims == 3 && batch_size > 0) {
-    shape_.push_back(batch_size);
+  // batch_size < 0 signals "skip batch dim even if model has 3D output". A batch of 0 (a prompt
+  // without images) keeps the dimension so the empty tensor still has the rank the model expects.
+  const bool include_batch_dim = dims == 3 && batch_size >= 0;
+  if (num_feature_tokens == 0 || (include_batch_dim && batch_size == 0)) {
+    shape_ = MakeEmptyFeatureShape(declared_shape_, include_batch_dim, batch_size, feature_width);
+  } else {
+    if (include_batch_dim) {
+      shape_.push_back(batch_size);
+    }
+    shape_.push_back(num_feature_tokens);
+    shape_.push_back(feature_width);
   }
-
-  shape_.push_back(num_feature_tokens);
-  const auto feature_width =
-      !feature_shape.empty() && feature_shape.back() > 0 ? feature_shape.back() : model_.config_->model.decoder.hidden_size;
-  shape_.push_back(feature_width);
 
   // There are four cases for MultiModalFeatures:
   // 1) Created as an output for vision or speech model (num_feature_tokens > 0)
@@ -66,8 +96,10 @@ void MultiModalFeatures::Add() {
 void MultiModalFeatures::Update(bool is_prompt) {
   // Initialize empty features tensor for after-prompt input scenarios
   // num_feature_tokens will be 0 when no image is provided
-  if (!is_prompt && shape_[shape_.size() - 2] > 0) {  // if num_image_tokens > 0
-    shape_[shape_.size() - 2] = 0;
+  if (!is_prompt && std::all_of(shape_.begin(), shape_.end(), [](int64_t dim) { return dim > 0; })) {
+    const bool include_batch_dim = shape_.size() == 3;
+    const int64_t batch_size = include_batch_dim ? shape_[0] : -1;
+    shape_ = MakeEmptyFeatureShape(declared_shape_, include_batch_dim, batch_size, shape_.back());
     features_ = OrtValue::CreateTensor(state_.p_session_device_inputs_->GetAllocator(), shape_, type_);
     state_.inputs_[index_] = features_.get();
   }

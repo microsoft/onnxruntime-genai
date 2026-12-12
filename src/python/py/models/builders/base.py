@@ -1527,15 +1527,17 @@ class Model:
             # Compute layer indices that use sliding window attention
             layer_idxs = [layer_id for layer_id in range(self.num_layers) if self.is_local(layer_id)]
 
-            genai_config["model"]["decoder"]["sliding_window"] = {
-                "window_size": self.window_size,
-                "slide_key_value_cache": False,
-                "slide_inputs": False,
-                "layers": layer_idxs,
-                # Positions kept beyond the window so the runtime can size the cache reproducibly.
-                # Unused by trt-rtx, whose EP evicts internally.
-                "cache_slack": self.context_length_attrs["window_kv_cache_slack"],
-            }
+            # An empty layer list means uniform window allocation to the runtime, not full attention.
+            if layer_idxs:
+                genai_config["model"]["decoder"]["sliding_window"] = {
+                    "window_size": self.window_size,
+                    "slide_key_value_cache": False,
+                    "slide_inputs": False,
+                    "layers": layer_idxs,
+                    # Positions kept beyond the window so the runtime can size the cache reproducibly.
+                    # Unused by trt-rtx, whose EP evicts internally.
+                    "cache_slack": self.context_length_attrs["window_kv_cache_slack"],
+                }
 
         self.make_paged_window_config(genai_config)
 
