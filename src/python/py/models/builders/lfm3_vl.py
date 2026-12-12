@@ -56,7 +56,7 @@ class LFM3VLVisionEncoder(LFM2VLVisionEncoder):
         super().make_attention_init(config)
 
     def resolve_model_loader(self):
-        return self.resolve_transformers_class(LFM3Model.MULTIMODAL[self.model_type][0])
+        return self.resolve_transformers_class(LFM3Model.MULTIMODAL[self.model_type])
 
     def make_vision_inputs(self):
         self.input_names = {"pixel_values": "pixel_values", "image_grid_thw": "image_grid_thw"}

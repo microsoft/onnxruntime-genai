@@ -337,37 +337,36 @@ class LFM3Model(LFM2Model):
             )
 
     # VL, Audio, Omni and d1 checkpoints nest the decoder under model.language_model, and their remote code
-    # registers the first auto class rather than AutoModelForCausalLM. With the embedding layer excluded the
-    # decoder is a stage of the second: LFM3VLModel builds lfm3_vl, LFM3AudioModel builds lfm3_audio, and the runtime
-    # does not have lfm3_omni yet.
-    # d1-2B refuses exclude_embeds for now (check_d1_export), so its entry here only names the loader.
-    MULTIMODAL: ClassVar[dict[str, tuple[str, str]]] = {
-        "Lfm3VlForConditionalGeneration": ("AutoModelForImageTextToText", "lfm3_vl"),
-        "Lfm3AudioForConditionalGeneration": ("AutoModelForMultimodalLM", "lfm3_audio"),
-        "Lfm3OmniForConditionalGeneration": ("AutoModelForMultimodalLM", "lfm3_omni"),
-        "D1Model": ("AutoModel", "lfm3_vl"),
+    # registers this auto class rather than AutoModelForCausalLM. With the embedding layer excluded LFM3VLModel and
+    # LFM3AudioModel build the decoder as a stage of lfm3_vl and lfm3_audio; Omni and d1-2B refuse exclude_embeds.
+    MULTIMODAL: ClassVar[dict[str, str]] = {
+        "Lfm3VlForConditionalGeneration": "AutoModelForImageTextToText",
+        "Lfm3AudioForConditionalGeneration": "AutoModelForMultimodalLM",
+        "Lfm3OmniForConditionalGeneration": "AutoModelForMultimodalLM",
+        "D1Model": "AutoModel",
     }
 
     def __init__(self, config, io_dtype, onnx_dtype, ep, cache_dir, extra_options):
         self.architecture = config.architectures[0]
+        if self.architecture == "Lfm3OmniForConditionalGeneration" and extra_options.get("exclude_embeds", False):
+            raise NotImplementedError(
+                "LFM3-Omni with exclude_embeds=true is not supported: the runtime has no lfm3_omni pipeline yet. "
+                "Export without exclude_embeds to get a text model."
+            )
         # LFM3-Audio and LFM3-Omni hand the turn to speech with these tokens; text and VL configs have none.
         self.modality_switch_token_ids = [
             getattr(config, name)
             for name in ("audio_start_token_id", "mixed_start_token_id", "text_end_token_id")
             if getattr(config, name, None) is not None
         ]
-        # Window-sized KV caches run on text and lfm3_vl exports for CPU and CUDA. ConvKeyValueCache refuses them under
-        # graph capture, which reruns the step it captures and so evicts from the window more than once. Decided here
-        # because Model.__init__ calls make_context_length_init before it sets self.ep.
+        # Window-sized KV caches run on text, lfm3_vl and lfm3_audio exports for CPU and CUDA. ConvKeyValueCache refuses
+        # them under graph capture, which reruns the step it captures and so evicts from the window more than once.
+        # Decided here because Model.__init__ calls make_context_length_init before it sets self.ep.
         # TODO: turn them on for TRT-RTX once a windowed export runs there; for WebGPU once its GroupQueryAttention
         # takes sliding_window_cache=1, which also needs webgpu in Model.uses_windowed_kv_cache; for paged exports once
-        # the Engine's window ring has run with conv state; for the lfm3_audio and lfm3_omni decoders once their
-        # pipelines have run with them.
-        _, pipeline = self.MULTIMODAL.get(self.architecture, (None, None))
-        self.keep_max_length_kv_caches = (
-            ep not in {"cpu", "cuda"}
-            or any(extra_options.get(option, False) for option in ("use_paged_attention", "enable_cuda_graph"))
-            or (extra_options.get("exclude_embeds", False) and pipeline != "lfm3_vl")
+        # the Engine's window ring has run with conv state.
+        self.keep_max_length_kv_caches = ep not in {"cpu", "cuda"} or any(
+            extra_options.get(option, False) for option in ("use_paged_attention", "enable_cuda_graph")
         )
         super().__init__(config, io_dtype, onnx_dtype, ep, cache_dir, extra_options)
         # An export cut by num_hidden_layers before its first sliding layer has nothing to window.
@@ -383,8 +382,7 @@ class LFM3Model(LFM2Model):
         self.rope_attrs["create_caches"] = False
 
     def resolve_model_loader(self):
-        loader, _ = self.MULTIMODAL.get(self.architecture, ("AutoModelForCausalLM", None))
-        return self.resolve_transformers_class(loader)
+        return self.resolve_transformers_class(self.MULTIMODAL.get(self.architecture, "AutoModelForCausalLM"))
 
     def update_genai_config(self, genai_config):
         super().update_genai_config(genai_config)
@@ -402,8 +400,8 @@ class LFM3Model(LFM2Model):
         if self.keep_max_length_kv_caches:
             if self.extra_options.get("windowed_kv_cache", False):
                 print(
-                    "Warning: LFM3 ignores windowed_kv_cache=true here: only text and lfm3_vl exports for CPU and "
-                    "CUDA, without paged attention or graph capture, have window-sized KV caches."
+                    "Warning: LFM3 ignores windowed_kv_cache=true here: only exports for CPU and CUDA, without paged "
+                    "attention or graph capture, have window-sized KV caches."
                 )
             self.context_length_attrs["window_kv_cache"] = False
 

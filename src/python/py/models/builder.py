@@ -823,11 +823,9 @@ def create_model(
         # The decoder, embedding and speech models of the lfm3_audio pipeline
         onnx_model = LFM3AudioModel(config, io_dtype, onnx_dtype, execution_provider, cache_dir, extra_options)
     elif config.architectures[0] in LFM3Model.MULTIMODAL:
+        # With its embeddings the decoder is a plain LFM3 text model. Omni and d1-2B refuse exclude_embeds.
         onnx_model = LFM3Model(config, io_dtype, onnx_dtype, execution_provider, cache_dir, extra_options)
-        # With the embedding layer excluded the decoder is one stage of the lfm3_omni pipeline
-        # (which the runtime does not have yet); otherwise a plain LFM3 text model.
-        _, pipeline = LFM3Model.MULTIMODAL[config.architectures[0]]
-        onnx_model.model_type = pipeline if onnx_model.exclude_embeds else "lfm3"
+        onnx_model.model_type = "lfm3"
     elif config.architectures[0] == "LlamaForCausalLM":
         onnx_model = LlamaModel(config, io_dtype, onnx_dtype, execution_provider, cache_dir, extra_options)
     elif config.architectures[0] == "MistralForCausalLM":
@@ -1224,9 +1222,10 @@ def get_args():
                     With paged attention, eligible local layers use a ring of blocks while at least one full-context
                     layer remains. Without paged attention, supported execution providers use their windowed-cache
                     mode. Set to false to give every layer a full-length KV cache for comparison or compatibility.
-                    LFM3 has window-sized KV caches only in text exports for CPU and CUDA without paged attention or
-                    enable_cuda_graph; other exports keep full-length caches. An older onnxruntime-genai fails on
-                    LFM3 exports with window-sized caches on CUDA, and the WebGPU provider does not load them.
+                    LFM3 has window-sized KV caches only in text, LFM3-VL and LFM3-Audio exports for CPU and CUDA
+                    without paged attention or enable_cuda_graph; other exports keep full-length caches. An older
+                    onnxruntime-genai fails on LFM3 exports with window-sized caches on CUDA, and the WebGPU provider
+                    does not load them.
                 gpu_utilization_factor = Fraction of available GPU memory used for the paged KV-cache. Default is 0.6.
                     Must be greater than 0 and at most 1.
                 max_batch_size = Maximum number of requests in a dynamic batch. Default is 100.
