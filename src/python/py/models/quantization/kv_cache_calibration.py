@@ -88,12 +88,16 @@ def _windows_cuda_dll_candidates(plugin_dll: str = "") -> list[str]:
     return cand_dirs
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
 @contextlib.contextmanager
 def _windows_cuda_dll_directories(plugin_dll: str = ""):
     """Adds CUDA runtime DLL directories for one calibration session and removes them afterwards."""
     handles = []
     try:
-        if os.name == "nt" and hasattr(os, "add_dll_directory"):
+        if _is_windows() and hasattr(os, "add_dll_directory"):
             for directory in _windows_cuda_dll_candidates(plugin_dll):
                 if directory and os.path.isdir(directory):
                     handles.append(os.add_dll_directory(directory))
