@@ -2106,6 +2106,7 @@ def build_target_model_proto(
                 name="fold/SpeculativePrefixCommit",
                 domain="com.microsoft",
                 head_rows=verify_rows,
+                use_active_verify_rows=1,
             ),
         ]
     )
@@ -3011,19 +3012,39 @@ def build_expert_profile_from_hf(
     num_layers: int = 48,
     num_experts: int = 512,
 ) -> None:
-    """Synthesize STRP v1 `expert-profile.bin` ranking `(layer, expert)` uint16 pairs from router gate norms."""
-    scores: list[tuple[float, int, int]] = []
+    """Synthesize a layer-balanced STRP v1 `expert-profile.bin` from per-layer router gate norms.
+
+    Experts are ranked descending by router gate L2 norm within each layer and round-robin
+    interleaved across layers (breaking cross-layer ties by `layer_kl_weights` descending,
+    then layer id ascending). This avoids cross-layer norm scale skew starving late layers
+    while preserving exact within-layer expert priority.
+    """
+    per_layer_ranked: list[list[int]] = []
     for lid in range(num_layers):
         g = hf_loader.read_tensor(f"model.language_model.layers.{lid}.mlp.gate.weight").float()
         row_norms = torch.linalg.vector_norm(g, dim=1).tolist()
-        lw = float(layer_kl_weights[lid]) if layer_kl_weights is not None and lid < len(layer_kl_weights) else 1.0
-        for eid, rn in enumerate(row_norms[:num_experts]):
-            scores.append((rn * (1.0 + lw), lid, eid))
-    scores.sort(key=lambda x: (-x[0], x[1], x[2]))
-    n_ranked = len(scores)
+        n = min(num_experts, len(row_norms))
+        ranked_experts = sorted(range(n), key=lambda eid: (-row_norms[eid], eid))
+        per_layer_ranked.append(ranked_experts)
+
+    layer_order = sorted(
+        range(num_layers),
+        key=lambda lid: (
+            -(float(layer_kl_weights[lid]) if layer_kl_weights is not None and lid < len(layer_kl_weights) else 1.0),
+            lid,
+        ),
+    )
+    max_rank = max((len(r) for r in per_layer_ranked), default=0)
+    ordered_pairs: list[tuple[int, int]] = []
+    for rank in range(max_rank):
+        for lid in layer_order:
+            if rank < len(per_layer_ranked[lid]):
+                ordered_pairs.append((lid, per_layer_ranked[lid][rank]))
+
+    n_ranked = len(ordered_pairs)
     header = struct.pack("<6I", STRP_MAGIC, 1, num_layers, num_experts, n_ranked, n_ranked)
     entries = np.zeros((n_ranked, 2), dtype=np.uint16)
-    for idx, (_sc, lid, eid) in enumerate(scores):
+    for idx, (lid, eid) in enumerate(ordered_pairs):
         entries[idx, 0] = lid
         entries[idx, 1] = eid
     out_path.write_bytes(header + entries.tobytes())
