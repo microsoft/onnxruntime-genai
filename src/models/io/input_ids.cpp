@@ -4,9 +4,9 @@
 
 namespace Generators {
 
-DefaultInputIDs::DefaultInputIDs(State& state)
+DefaultInputIDs::DefaultInputIDs(State& state, const char* name)
     : state_{state} {
-  name_ = model_.config_->model.decoder.inputs.input_ids.c_str();
+  name_ = (name && name[0] != '\0') ? name : model_.config_->model.decoder.inputs.input_ids.c_str();
   shape_ = {state_.params_->BatchBeamSize(), 0};
   type_ = model_.session_info_.GetInputDataType(name_);
 
