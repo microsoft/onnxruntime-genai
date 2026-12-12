@@ -139,6 +139,23 @@ TEST(ConfigTest, ParsesSelectedLogitsInput) {
   EXPECT_EQ(config.model.decoder.inputs.logits_indices, "selected_rows");
 }
 
+TEST(ConfigTest, ParsesRuntimeKvCacheFormatAndRejectsDeferredOffloadSettings) {
+  Config config;
+  OverlayConfig(config, R"({"model":{"decoder":{"kv_cache":{"format":{
+      "preset":"k8v4","strict":false,"overrides":[{"layers":[3],"v":{"dtype":"fp16"}}]}}}}})");
+  ASSERT_TRUE(config.model.decoder.kv_cache.has_value());
+  EXPECT_EQ(config.model.decoder.kv_cache->format.preset, "k8v4");
+  EXPECT_FALSE(config.model.decoder.kv_cache->format.strict);
+  ASSERT_EQ(config.model.decoder.kv_cache->format.overrides.size(), 1u);
+  EXPECT_EQ(config.model.decoder.kv_cache->format.overrides[0].layers, std::vector<int>{3});
+  EXPECT_EQ(config.model.decoder.kv_cache->format.overrides[0].v.dtype, "fp16");
+
+  // Host-tiered offload has no runtime consumer yet, so its settings are not part of the public config.
+  Config offload;
+  EXPECT_THROW(OverlayConfig(offload, R"({"model":{"decoder":{"kv_cache":{"offload":{"mode":"off"}}}}})"),
+               std::exception);
+}
+
 TEST(ConfigTest, ParsesRotaryHistoryAndIndexerCompressionMetadata) {
   Config config;
   OverlayConfig(config, R"({"model":{
@@ -310,6 +327,29 @@ TEST(ConfigTest, RuntimeProfileSwitchesPrecisionDependentGraphFilenames) {
   EXPECT_EQ(config.model.decoder.filename, "model_int8kv.onnx");
   EXPECT_EQ(config.model.embedding.filename, "embedding.onnx");
   EXPECT_EQ(config.model.dflash2.filename, "dflash2.onnx");
+}
+
+TEST(ConfigTest, RuntimeProfileAppliesDecoderKvCacheOverlayAndRejectsScalesFile) {
+  Config config;
+  OverlayConfig(config, R"({
+    "model":{"decoder":{"filename":"model_int8kv.onnx"}},
+    "runtime_profiles":[{
+      "id":"gpu-32g-fp16kv","eligibility":{"minimum_total_device_memory_bytes":32212254720},
+      "overlay":{"model":{"decoder":{"kv_cache":{"format":{"preset":"fp16"}}}}}
+    }]
+  })");
+
+  ApplyRuntimeProfile(config, 25769803776ULL);
+  EXPECT_FALSE(config.model.decoder.kv_cache.has_value());
+
+  ApplyRuntimeProfile(config, 34359738368ULL);
+  ASSERT_TRUE(config.model.decoder.kv_cache.has_value());
+  EXPECT_EQ(config.model.decoder.kv_cache->format.preset, "fp16");
+
+  Config bad_config;
+  EXPECT_THROW(
+      OverlayConfig(bad_config, R"({"model":{"decoder":{"kv_cache":{"format":{"scales_file":"scales.safetensors"}}}}})"),
+      std::exception);
 }
 
 TEST(ConfigTest, RuntimeProfileGraphFilenameOverridesAreValidated) {

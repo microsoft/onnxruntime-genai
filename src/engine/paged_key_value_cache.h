@@ -11,6 +11,7 @@
 #include <list>
 
 #include "../cuda_vmm_paged_tensor.h"
+#include "../models/model_state_manifest.h"
 #include "block.h"
 #include "engine_invariants.h"
 #include "paged_cache_reservation.h"
@@ -21,6 +22,18 @@
 namespace Generators {
 
 inline constexpr size_t kMinGraphBlockTableColumns = 8;
+
+// The per-layer key or value side buffer the paged cache binds next to the payload: the "<cache>_side" plane that ORT's
+// KvCacheLayoutTransformer adds for a runtime KV format, or else the configured past/present scale cache. Throws when
+// only one half of a side-plane pair is declared, or when a configured scale cache input or output is missing.
+struct PagedSideBinding {
+  std::string input_name;
+  std::string output_name;
+  bool present = false;
+  bool is_auto_side = false;
+};
+PagedSideBinding ResolvePagedKeyValueSideBinding(const Config::Model::Decoder& decoder,
+                                                 const ModelStateMetadata& metadata, int layer_id, bool is_key);
 
 inline size_t GetGraphBlockTableColumns(size_t max_blocks, size_t max_columns) {
   if (max_columns == 0) {

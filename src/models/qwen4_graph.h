@@ -432,6 +432,22 @@ void ValidateQwen4CacheShapes(const std::vector<Qwen4CacheInput>& inputs, int kv
 // dimension become 1.
 std::vector<int64_t> ResolveQwen4CacheSlotShape(const std::string& name, std::vector<int64_t> shape, int kv_capacity);
 
+// How the target graphs (Stage 1 and the Stage 0 of a two-GPU split alike) hold a past_key_values.<n>.<tail> input:
+// key / value and the key_side / value_side planes of a runtime KV format are in-place stores, bound as both input and
+// present output over one buffer; index_key is shared; every other state lives in the ring banks.
+enum class Qwen4CacheStateKind { kStore,
+                                 kShared,
+                                 kBank };
+Qwen4CacheStateKind ClassifyQwen4CacheState(const std::string& name);
+
+// The non-unified dense prefill hand-off (FastHandoff) reads 256-channel bfloat16 rows of the dense session's cache
+// `name` (`dense_type` / `dense_shape`) and writes them as bfloat16 / int8 / float8e4m3fn rows of 256 channels into the
+// decode store (`store_type` / `store_slot_shape`); it has no side-plane path. Throws a std::runtime_error at load time
+// for any other cache (a packed 4-bit cache or a side plane of a runtime KV format) instead of at the first hand-off.
+void RequireQwen4DenseHandoffStore(const std::string& name, ONNXTensorElementDataType store_type,
+                                   const std::vector<int64_t>& store_slot_shape, ONNXTensorElementDataType dense_type,
+                                   const std::vector<int64_t>& dense_shape);
+
 // Target-cache-equivalent blocks reserved out of `engine.dynamic_batching.num_blocks` for the DFlash 2 drafter's paged KV
 // rings, optional prefix snapshot rings, and embedding scratch across `max_batch` request slots at `block_size` tokens per
 // target block. Returns 0 when `model.dflash2.filename` is empty.

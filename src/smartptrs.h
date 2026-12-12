@@ -256,7 +256,8 @@ struct StateUpdateReplayDesc {
 // Version 26: Config::Model::Qwen4Graph::Prefill gained max_chunk and Config::RuntimeProfile's model overlay gained
 //             qwen4_graph_prefill, changing the layouts of Config::Model and Config.
 // Version 27: DeviceInterface gained GetDedicatedMemoryInfo, shifting the virtual slots that follow GetAvailableMemory.
-inline constexpr uint32_t kDeviceInterfaceVersion = 27;
+// Version 28: Config::Model::Decoder gained the kv_cache (runtime KV cache format) member, changing Config's layout.
+inline constexpr uint32_t kDeviceInterfaceVersion = 28;
 
 // Dedicated (device-local) memory of a GPU whose combined memory also counts shared system memory, such as a WDDM GPU
 // on Windows. available_bytes is unset when the device-local budget and usage could not be queried.

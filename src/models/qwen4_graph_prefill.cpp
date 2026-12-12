@@ -661,6 +661,23 @@ void Qwen4GraphEngine::BuildFastPrefill() {
   if (fast->chunk < 1 || fast->chunk > capacity_) throw std::runtime_error("qwen4_graph: invalid prefill.chunk");
   fast->dense_inputs = fast->dense->GetInputNames();
   fast->dense_outputs = fast->dense->GetOutputNames();
+  for (const auto& name : fast->dense_inputs) {
+    if (name.rfind("past_key_values.", 0) != 0) continue;
+    const auto type = fast->dense_info.GetInputDataType(name);
+    const auto shape = fast->dense_info.GetInputShape(name);
+    const auto it = store_.find(name);
+    if (it != store_.end()) {
+      RequireQwen4DenseHandoffStore(name, it->second->type, store_slot_shape_.at(name), type, shape);
+    } else {
+      RequireQwen4DenseHandoffStore(name, type, shape, type, shape);
+    }
+  }
+  for (const auto& [name, tensor] : store_) {
+    if (name != "past_position_ids" && !fast->dense_info.HasInput(name)) {
+      throw std::runtime_error("qwen4_graph: the dense prefill session has no \"" + name +
+                               "\" input to hand off into the decode store");
+    }
+  }
   if (fast->dense_info.HasOutput("logits")) Qwen4DenseLogitsElementBytes(fast->dense_info.GetOutputDataType("logits"));
 
   const size_t slots = static_cast<size_t>(capacity_) + 8;

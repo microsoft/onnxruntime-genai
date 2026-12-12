@@ -591,7 +591,7 @@ def _make_kv_model(
             else None
         ),
         "bit_width": 4 if kv_cache_quant_type.startswith("int4") else 8,
-        "quant_mode": "PER_TOKEN"
+        "quant_mode": "PER_TOKEN_HEAD"
         if kv_cache_quant_type.endswith("per_token")
         else "PER_CHANNEL"
         if kv_cache_quant_type.endswith("per_channel")
@@ -1244,7 +1244,7 @@ _GQA_BASE_INPUT_COUNT = 12
 
 
 def test_paged_dynamic_int4_node_wires_scale_aliases():
-    model = _make_gqa_model("int4_per_token", "PER_TOKEN", 4)
+    model = _make_gqa_model("int4_per_token", "PER_TOKEN_HEAD", 4)
     model.kv_cache_attrs["rotation"] = "HADAMARD"
     model.input_names = {
         f"past_key_values.{side}_scale": {3: f"past_key_values.3.{side}_scale"} for side in ("key", "value")

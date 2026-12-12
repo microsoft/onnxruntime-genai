@@ -330,6 +330,15 @@ std::unique_ptr<Config> CreateBlockDrafterConfig(const Config& config) {
   projected->runtime_profiles.clear();
   auto& decoder = projected->model.decoder;
   decoder.filename = dflash2.filename;
+  // The drafter binds its own native cache, not the target's runtime format/side planes.
+  decoder.kv_cache.reset();
+  if (!dflash2.session_options) {
+    auto& entries = decoder.session_options.config_entries;
+    entries.erase(std::remove_if(entries.begin(), entries.end(), [](const Config::NamedString& entry) {
+                    return entry.first.rfind("session.kv_cache.", 0) == 0;
+                  }),
+                  entries.end());
+  }
   if (dflash2.session_options) {
     decoder.session_options = *dflash2.session_options;
     InheritProviderOptions(config.model.decoder.session_options,

@@ -912,6 +912,46 @@ TEST(PagedKeyValueCacheManifestTest, RejectsScaleBlockCountMismatch) {
   EXPECT_THROW(MakePagedCache(model), std::runtime_error);
 }
 
+// A configured scale template whose expanded input the session lacks must fail while the cache is built, not leave the
+// scale cache unbound until the first model run.
+TEST(PagedKeyValueCacheManifestTest, RejectsConfiguredScaleCacheMissingFromTheSession) {
+  auto model = CreateModel(GetOrtEnv(), MODEL_PATH "engine/synthetic-paged-scales");
+  model->config_->model.decoder.inputs.past_key_scale_names = "past_key_values.%d.missing_scale";
+  try {
+    static_cast<void>(MakePagedCache(model));
+    FAIL() << "Expected a configured scale cache without a session input to be rejected";
+  } catch (const std::runtime_error& error) {
+    EXPECT_NE(std::string{error.what()}.find("Paged scale cache input was not found: past_key_values.1.missing_scale"),
+              std::string::npos)
+        << error.what();
+  }
+}
+
+// The synthetic graph has no attention operator for ORT's KvCacheLayoutTransformer to rewrite, so the session keeps the
+// exported float32 caches whatever the ORT build: a strict runtime format must reject that layout when the model loads
+// rather than size and bind int8 caches the graph never declared. A non-strict format accepts the fallback.
+TEST(PagedKeyValueCacheManifestTest, StrictRuntimeKvFormatRejectsALayoutTheSessionDidNotApply) {
+  auto config = CreateConfig(GetOrtEnv(), MODEL_PATH "engine/synthetic-paged");
+  config->model.decoder.kv_cache.emplace();
+  config->model.decoder.kv_cache->format.preset = "int8_token_head";
+  try {
+    static_cast<void>(CreateModel(GetOrtEnv(), std::move(config)));
+    FAIL() << "Expected the untransformed session layout to be rejected";
+  } catch (const std::runtime_error& error) {
+    EXPECT_NE(std::string{error.what()}.find("'past_key_values.1.key', but the session declares float32 storage "
+                                             "instead of int8"),
+              std::string::npos)
+        << error.what();
+  }
+
+  config = CreateConfig(GetOrtEnv(), MODEL_PATH "engine/synthetic-paged");
+  config->model.decoder.kv_cache.emplace();
+  config->model.decoder.kv_cache->format.preset = "int8_token_head";
+  config->model.decoder.kv_cache->format.strict = false;
+  auto model = CreateModel(GetOrtEnv(), std::move(config));
+  EXPECT_NO_THROW(static_cast<void>(MakePagedCache(model)));
+}
+
 TEST(PagedKeyValueCacheManifestTest, RejectsMalformedAndDuplicateScaleTemplates) {
   auto model = CreateModel(GetOrtEnv(), MODEL_PATH "engine/synthetic-paged-scales");
   model->config_->model.decoder.inputs.past_key_scale_names = "scale.%s";

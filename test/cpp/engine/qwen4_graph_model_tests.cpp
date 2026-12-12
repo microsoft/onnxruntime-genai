@@ -2680,6 +2680,10 @@ TEST(Qwen4CacheShapeTest, RejectsUnexpectedCacheDimensions) {
   EXPECT_NO_THROW(ValidateQwen4CacheShapes({{"past_position_ids", {-1, -1}}}, 33028, "target", 4));
   EXPECT_NO_THROW(ValidateQwen4CacheShapes({{"past_key_values.0.key", {-1, 2, -1, 256}}}, 33028, "target"));
   EXPECT_NO_THROW(ValidateQwen4CacheShapes({{"past_key_values.0.value", {-1, 2, -1, 256}}}, 33028, "target"));
+  EXPECT_NO_THROW(ValidateQwen4CacheShapes({{"past_key_values.0.key", {-1, 2, -1, 128}}}, 33028, "target"));
+  EXPECT_NO_THROW(ValidateQwen4CacheShapes({{"past_key_values.0.value", {-1, 2, -1, 128}}}, 33028, "target"));
+  EXPECT_NO_THROW(ValidateQwen4CacheShapes({{"past_key_values.0.key_side", {-1, 2, -1, 16}}}, 33028, "target"));
+  EXPECT_NO_THROW(ValidateQwen4CacheShapes({{"past_key_values.0.value_side", {-1, 2, -1, 16}}}, 33028, "target"));
   EXPECT_NO_THROW(ValidateQwen4CacheShapes({{"past_key_values.0.index_key", {-1, -1, 128}}}, 33028, "target"));
   EXPECT_NO_THROW(ValidateQwen4CacheShapes({{"head.past_key_values.0.key", {-1, 2, -1, 256}}}, 33028, "fold head"));
   EXPECT_NO_THROW(ValidateQwen4CacheShapes({{"head.past_key_values.0.index_key", {-1, -1, 128}}}, 33028, "fold head"));
@@ -2691,7 +2695,8 @@ TEST(Qwen4CacheShapeTest, RejectsUnexpectedCacheDimensions) {
   rejects({"past_key_values.0.value", {-1, 2, 32768, 256}});
   rejects({"past_key_values.0.key", {-1, 2, 33028}});
   rejects({"past_key_values.0.key", {-1, 4, 33028, 256}});
-  rejects({"past_key_values.0.value", {-1, 2, 33028, 128}});
+  rejects({"past_key_values.0.value", {-1, 2, 33028, 64}});
+  rejects({"past_key_values.0.key_side", {-1, 2, 33028, 0}});
   rejects({"past_key_values.0.index_key", {-1, 8000, 128}});
   rejects({"past_key_values.0.index_key", {-1, 0, 128}});
   rejects({"past_key_values.0.index_key", {-1, 8257}});
@@ -2700,6 +2705,52 @@ TEST(Qwen4CacheShapeTest, RejectsUnexpectedCacheDimensions) {
   rejects({"head.past_key_values.0.key", {-1, 2, 16384, 256}}, "fold head");
   rejects({"past_key_values.0.key", {-1, 2, 16384, 256}}, "head (S=2)");
   rejects({"past_key_values.0.value", {-1, 2, 16384, 256}}, "head_r2");
+}
+
+TEST(Qwen4CacheShapeTest, DenseHandoffRejectsPackedAndSidePlaneStoresAtLoadTime) {
+  const auto bf16 = ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16;
+  const auto u8 = ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
+  const auto f16 = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
+  const std::vector<int64_t> dense{1, 2, -1, 256};
+  EXPECT_NO_THROW(RequireQwen4DenseHandoffStore("past_key_values.3.key", bf16, {1, 2, 33028, 256}, bf16, dense));
+  EXPECT_NO_THROW(RequireQwen4DenseHandoffStore("past_key_values.3.value", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8,
+                                                {1, 2, 33028, 256}, bf16, dense));
+  EXPECT_NO_THROW(RequireQwen4DenseHandoffStore("past_position_ids", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+                                                {1, 33028}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, {1, -1}));
+  EXPECT_NO_THROW(RequireQwen4DenseHandoffStore("past_key_values.3.conv_state", f16, {1, 6144, 4}, f16, {1, 6144, 4}));
+
+  const auto rejects = [](const std::string& name, ONNXTensorElementDataType store_type,
+                          const std::vector<int64_t>& store_shape, ONNXTensorElementDataType dense_type,
+                          const std::vector<int64_t>& dense_shape, const std::string& why) {
+    try {
+      RequireQwen4DenseHandoffStore(name, store_type, store_shape, dense_type, dense_shape);
+    } catch (const std::runtime_error& e) {
+      const std::string message = e.what();
+      EXPECT_NE(message.find(name), std::string::npos) << message;
+      EXPECT_NE(message.find(why), std::string::npos) << message;
+      return;
+    }
+    ADD_FAILURE() << "accepted " << name;
+  };
+  // A runtime-format side plane, a packed 4-bit decode cache, or a quantized dense cache would be copied as if it held
+  // 256 bf16 channels per row.
+  rejects("past_key_values.3.key_side", f16, {1, 2, 33028, 1}, f16, {1, 2, -1, 1}, "no side-plane path");
+  rejects("past_key_values.3.value", u8, {1, 2, 33028, 128}, bf16, dense, "decode rows only");
+  rejects("past_key_values.3.key", bf16, {1, 2, 33028, 256}, u8, {1, 2, -1, 128}, "bfloat16 dense rows only");
+}
+
+TEST(Qwen4CacheShapeTest, TransformedAttentionLayerStatesAreInPlaceStoresOnEveryStage) {
+  // Stage 1 and Stage 0 share one classification: the side planes of a runtime KV format bind in place like the caches.
+  EXPECT_EQ(ClassifyQwen4CacheState("past_key_values.7.key"), Qwen4CacheStateKind::kStore);
+  EXPECT_EQ(ClassifyQwen4CacheState("past_key_values.7.value"), Qwen4CacheStateKind::kStore);
+  EXPECT_EQ(ClassifyQwen4CacheState("past_key_values.7.key_side"), Qwen4CacheStateKind::kStore);
+  EXPECT_EQ(ClassifyQwen4CacheState("past_key_values.17.value_side"), Qwen4CacheStateKind::kStore);
+  EXPECT_EQ(ClassifyQwen4CacheState("past_key_values.7.index_key"), Qwen4CacheStateKind::kShared);
+  EXPECT_EQ(ClassifyQwen4CacheState("past_key_values.7.conv_state"), Qwen4CacheStateKind::kBank);
+  EXPECT_EQ(ClassifyQwen4CacheState("past_key_values.7.recurrent_state"), Qwen4CacheStateKind::kBank);
+  // A side plane's symbolic cache length materializes from kv_capacity like its cache.
+  EXPECT_EQ(ResolveQwen4CacheSlotShape("past_key_values.7.value_side", {-1, 2, -1, 8}, 262152),
+            (std::vector<int64_t>{1, 2, 262152, 8}));
 }
 
 TEST(Qwen4CacheShapeTest, MaterializesSymbolicCacheDimensionsAndPreservesStaticOnes) {
@@ -4160,6 +4211,11 @@ TEST(Qwen4DualGpuSplitTest, SplitsSyntheticMultiLayerQwen4OnnxModelAndWritesMani
                                      {hc_out0, hc_out1, w_fc1, "", w_fc2}, {moe_out}, "com.microsoft"));
     graph += ProtoBytes(1, make_node("model.layers." + ls + "/kv", "Identity",
                                      {"past_key_values." + ls + ".key"}, {"present." + ls + ".key"}));
+    if (l == 0) {
+      // Layer 0 is a transformed attention layer: a runtime KV format added its key side plane.
+      graph += ProtoBytes(1, make_node("model.layers.0/kv_side", "Identity", {"past_key_values.0.key_side"},
+                                       {"present.0.key_side"}));
+    }
     graph += ProtoBytes(1, make_node("model.layers." + ls + "/su", "Identity",
                                      {"past_key_values." + ls + ".conv_state"},
                                      {"state_update." + ls + ".conv_value"}));
@@ -4192,6 +4248,10 @@ TEST(Qwen4DualGpuSplitTest, SplitsSyntheticMultiLayerQwen4OnnxModelAndWritesMani
     graph += ProtoBytes(11, make_typed_vi("past_key_values." + ls + ".key", 16, {-1, 2, 33032, 256}));
     graph += ProtoBytes(11, make_typed_vi("past_key_values." + ls + ".conv_state", 16, {-1, 6144, 4}));
     graph += ProtoBytes(12, make_typed_vi("present." + ls + ".key", 16, {-1, 2, 33032, 256}));
+    if (l == 0) {
+      graph += ProtoBytes(11, make_typed_vi("past_key_values.0.key_side", 10, {-1, 2, -1, 1}));
+      graph += ProtoBytes(12, make_typed_vi("present.0.key_side", 10, {-1, 2, -1, 1}));
+    }
     graph += ProtoBytes(12, make_typed_vi("state_update." + ls + ".conv_value", 16, {-1, 7, 6144}));
   }
   graph += ProtoBytes(12, make_typed_vi("present_position_ids", 7, {-1, 33032}));
@@ -4266,6 +4326,19 @@ TEST(Qwen4DualGpuSplitTest, SplitsSyntheticMultiLayerQwen4OnnxModelAndWritesMani
   EXPECT_EQ(std::find(s0_outs->begin(), s0_outs->end(), "logits"), s0_outs->end());
   EXPECT_NE(std::find(s1_outs->begin(), s1_outs->end(), "logits"), s1_outs->end());
   EXPECT_NE(std::find(s1_outs->begin(), s1_outs->end(), "present_position_ids"), s1_outs->end());
+
+  // The transformed layer runs on Stage 0, which binds its side plane in place like its cache: Stage 0 shares Stage 1's
+  // classification and cache-length resolution, so the plane is a full-capacity store rather than a ring-bank state.
+  EXPECT_NE(std::find(s0_outs->begin(), s0_outs->end(), "present.0.key_side"), s0_outs->end());
+  EXPECT_EQ(std::find(s1_outs->begin(), s1_outs->end(), "present.0.key_side"), s1_outs->end());
+  const auto s0_caches = ReadQwen4OnnxCacheInputs(dir / "model_stage0.onnx");
+  ASSERT_TRUE(s0_caches.has_value());
+  const auto side = std::find_if(s0_caches->begin(), s0_caches->end(),
+                                 [](const Qwen4CacheInput& input) { return input.name == "past_key_values.0.key_side"; });
+  ASSERT_NE(side, s0_caches->end());
+  EXPECT_EQ(ClassifyQwen4CacheState(side->name), Qwen4CacheStateKind::kStore);
+  EXPECT_NO_THROW(ValidateQwen4CacheShapes(*s0_caches, 33032, "target stage0"));
+  EXPECT_EQ(ResolveQwen4CacheSlotShape(side->name, side->shape, 33032), (std::vector<int64_t>{1, 2, 33032, 1}));
 
   // Malformed / out-of-range inputs are rejected cleanly.
   EXPECT_THROW(SplitQwen4OnnxModel(model_span, 0, 2560, 4), std::invalid_argument);

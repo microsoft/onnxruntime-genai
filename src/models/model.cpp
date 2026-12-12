@@ -39,6 +39,7 @@
 #include "generator/generators.h"
 #include "../search.h"
 #include "../tracing.h"
+#include "../engine/kv_cache_plan.h"
 #include "model.h"
 #include "threadpool.h"
 #include "runtime_profiles.h"
@@ -1696,6 +1697,19 @@ DeviceInterface* Model::CreateSessionOptionsFromConfig(
 }
 
 void Model::CreateSessionOptions() {
+  // Inject runtime KV cache format entries into decoder session options before session creation.
+  if (config_->model.decoder.kv_cache.has_value()) {
+    const auto kv_entries = BuildKvCacheFormatSessionEntries(*config_);
+    auto& target = config_->model.decoder.session_options.config_entries;
+    for (const auto& entry : kv_entries) {
+      auto it = std::find_if(target.begin(), target.end(),
+                             [&](const Config::NamedString& existing) { return existing.first == entry.first; });
+      if (it == target.end()) {
+        target.push_back(entry);
+      }
+    }
+  }
+
   // Start the CUDA EP from the graph-capture switch that IsGraphCaptureEnabled reports for the decoder.
   SyncCudaGraphProviderOption(config_->model.decoder.session_options);
   const auto appended_cuda_graph = GetCudaGraphProviderOption(config_->model.decoder.session_options);
@@ -1833,6 +1847,12 @@ std::unique_ptr<OrtSession> Model::CreateSession(OrtEnv& ort_env, const std::str
     ModelStateManifest::ResolveDisabledIndexerCapacity(
         config_->model.decoder, decoder_session_info);
     ModelStateManifest{config_->model.decoder}.ValidateSession(decoder_session_info);
+  }
+
+  if (config_->model.decoder.kv_cache.has_value() && model_filename == config_->model.decoder.filename) {
+    SessionInfo decoder_session_info;
+    decoder_session_info.Add(*session);
+    ValidateEffectiveKvCacheLayouts(*config_, decoder_session_info);
   }
 
   return session;
