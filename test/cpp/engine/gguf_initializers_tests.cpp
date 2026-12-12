@@ -49,6 +49,7 @@ uint32_t FloatBits(float value) {
 
 struct GgufLoaderModel : Model {
   using Model::AddGgufInitializers;
+  using Model::AddSharedInitializers;
   using Model::Model;
 
   std::unique_ptr<State> CreateState(DeviceSpan<int32_t>, const GeneratorParams&) const override {
@@ -72,6 +73,42 @@ struct DmlTypeOnlyDevice final : DeviceInterface {
 
  private:
   static std::logic_error Unexpected() { return std::logic_error{"Unexpected DML test device call."}; }
+};
+
+// A device that initializers are shared on, backed by CPU memory that CPU sessions can read. Counts its allocations.
+struct CpuBackedSharingDevice final : DeviceInterface {
+  DeviceType GetType() const override { return DeviceType::WEBGPU; }
+  void InitOrt(const OrtApi&, Ort::Allocator&) override { throw Unexpected(); }
+  Ort::Allocator& GetAllocator() override { throw Unexpected(); }
+  std::unique_ptr<OrtMemoryInfo> GetMemoryInfo() const override {
+    return OrtMemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeDefault);
+  }
+  std::string GetExecutionProviderName() const override { throw Unexpected(); }
+  std::shared_ptr<DeviceBuffer> AllocateBase(size_t size) override {
+    ++allocations;
+    return GetDeviceInterface(DeviceType::CPU)->AllocateBase(size);
+  }
+  std::shared_ptr<DeviceBuffer> WrapMemoryBase(void*, size_t) override { throw Unexpected(); }
+  std::unique_ptr<Search> CreateGreedy(const GeneratorParams&) override { throw Unexpected(); }
+  std::unique_ptr<Search> CreateBeam(const GeneratorParams&) override { throw Unexpected(); }
+  std::unique_ptr<KeyValueCache> CreateKeyValueCache(State&) override { throw Unexpected(); }
+  void Synchronize() override {}
+
+  size_t allocations{};
+
+ private:
+  static std::logic_error Unexpected() { return std::logic_error{"Unexpected CPU-backed test device call."}; }
+};
+
+// Points the model at `device` for the test's scope, and back at its own device before it is destroyed.
+struct ScopedModelDevice {
+  ScopedModelDevice(Model& model, DeviceInterface& device)
+      : model_{model}, device_{std::exchange(model.p_device_, &device)} {}
+  ~ScopedModelDevice() { model_.p_device_ = device_; }
+
+ private:
+  Model& model_;
+  DeviceInterface* device_;
 };
 
 #if USE_CUDA
@@ -314,7 +351,7 @@ class GgufInitializersTest : public ::testing::Test {
   static std::vector<float> RunLargeModel(OrtSession& session, size_t count) {
     std::vector<float> input(count, 1.0f);
     const std::vector<int64_t> shape{static_cast<int64_t>(input.size())};
-    auto memory_info = OrtMemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeCPU);
+    auto memory_info = OrtMemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeDefault);
     auto x = OrtValue::CreateTensor(*memory_info, input.data(), input.size() * sizeof(float), shape,
                                     ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
     const char* input_name = "x";
@@ -368,6 +405,11 @@ TEST_F(GgufInitializersTest, DefaultShapesLoadWithoutExternalData) {
   WriteConfig(kDefaultMapping);
   auto model = LoadModel();
   EXPECT_FALSE(model->config_->model.decoder.gguf_initializers.tensors[0].has_shape);
+  ASSERT_EQ(model->gguf_external_values_.size(), 2u);
+  for (const auto& value : model->gguf_external_values_) {
+    EXPECT_EQ(value->GetTensorMemoryInfo().GetMemoryType(), OrtMemTypeDefault);
+    EXPECT_EQ(value->GetTensorMemoryInfo().GetDeviceType(), OrtMemoryInfoDeviceType_CPU);
+  }
   CheckOutputs(*model, *model->session_options_);
 }
 
@@ -569,6 +611,63 @@ TEST_F(GgufInitializersTest, DmlRejectsSharedTensors) {
   }
 }
 
+// A shared_initializers descriptor and a shared GGUF mapping that name the same tensor bytes on one device bind one
+// allocation, so a model can mix the two loaders (e.g. an embedding descriptor into the decoder's GGUF file).
+TEST_F(GgufInitializersTest, DescriptorsAndSharedMappingsOfOneTensorShareAnAllocation) {
+  const auto data_offsets = WriteF32Gguf("weights.gguf", {{"weight", {1.5f}}, {"other_weight", {2.0f, 3.0f}}});
+  WriteConfig(R"({"files":["weights.gguf"],"share":true,"tensors":{"weight":"weight","other_weight":"other_weight"}})");
+  auto model = LoadModel();
+  model->config_->model.decoder.shared_initializers = {
+      {"weight", "weights.gguf", std::to_string(data_offsets[0]), "4", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {1}},
+      {"other_weight", "weights.gguf", std::to_string(data_offsets[1]), "8", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {2}}};
+  CpuBackedSharingDevice device;
+  ScopedModelDevice scoped_device{*model, device};
+
+  const size_t first_descriptor = model->shared_initializer_entries_.size();
+  model->AddSharedInitializers();
+  EXPECT_EQ(device.allocations, 2u);
+
+  auto gguf_options = OrtSessionOptions::Create();
+  model->AddGgufInitializers(*gguf_options);
+  EXPECT_EQ(device.allocations, 2u);
+  // The GGUF loader holds the file, then each mapped tensor.
+  ASSERT_EQ(model->shared_initializer_entries_.size(), first_descriptor + 5);
+  EXPECT_EQ(model->shared_initializer_entries_[first_descriptor + 3],
+            model->shared_initializer_entries_[first_descriptor]);
+  EXPECT_EQ(model->shared_initializer_entries_[first_descriptor + 4],
+            model->shared_initializer_entries_[first_descriptor + 1]);
+
+  // Both sessions read the one allocation, not the mapped file. Constant folding would read the graph's own copy.
+  ASSERT_EQ(model->gguf_shared_device_data_.size(), 2u);
+  const float weight = 4.5f;
+  std::memcpy(model->gguf_shared_device_data_[0].CpuSpan().data(), &weight, sizeof(weight));
+  for (OrtSessionOptions* options : {model->session_options_.get(), gguf_options.get()}) {
+    options->SetGraphOptimizationLevel(ORT_DISABLE_ALL);
+    CheckOutputs(*model, *options, {1}, weight);
+  }
+
+  // Another shape of the same bytes binds the same allocation through its own view; another data type gets its own.
+  auto& mappings = model->config_->model.decoder.gguf_initializers.tensors;
+  auto mapping = std::find_if(mappings.begin(), mappings.end(), [](const auto& m) { return m.onnx_name == "weight"; });
+  ASSERT_NE(mapping, mappings.end());
+  mapping->has_shape = true;
+  mapping->shape = {1, 1};
+  auto reshaped_options = OrtSessionOptions::Create();
+  model->AddGgufInitializers(*reshaped_options);
+  EXPECT_EQ(device.allocations, 2u);
+  const auto& views = model->shared_initializer_views_;
+  EXPECT_TRUE(std::any_of(views.end() - 2, views.end(), [&](const auto& view) {
+    return view->GetTensorTypeAndShapeInfo()->GetShape() == std::vector<int64_t>{1, 1} &&
+           view->GetTensorRawData() == model->gguf_shared_device_data_[0].Span().data();
+  }));
+
+  mapping->shape = {1};
+  mapping->data_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32;
+  auto retyped_options = OrtSessionOptions::Create();
+  model->AddGgufInitializers(*retyped_options);
+  EXPECT_EQ(device.allocations, 3u);
+}
+
 TEST_F(GgufInitializersTest, LargeInitializerMappingOutlivesReleasedModels) {
   // 256 naturally aligned bytes: large enough for ONNX Runtime to borrow the mapped data instead of copying it.
   std::vector<float> weight(64);
@@ -683,14 +782,15 @@ TEST_F(GgufInitializersTest, CudaSharedTensorsUseOneDeviceAllocation) {
   EXPECT_TRUE(register_through(same_device).SameBufferAs(shared));
   EXPECT_EQ(same_device.allocations, 0u);
 
-  // Other layouts of the same bytes, and other device identities, get their own allocations.
+  // Other layouts of the same bytes share the allocation through their own view. Other data types, and other device
+  // identities, get their own allocations.
   mapping.has_shape = true;
   mapping.shape = {8, 8};
-  EXPECT_FALSE(register_through(same_device).SameBufferAs(shared));
+  EXPECT_TRUE(register_through(same_device).SameBufferAs(shared));
   mapping.shape = {64};
   mapping.data_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32;
   EXPECT_FALSE(register_through(same_device).SameBufferAs(shared));
-  EXPECT_EQ(same_device.allocations, 2u);
+  EXPECT_EQ(same_device.allocations, 1u);
 
   mapping.has_shape = false;
   mapping.shape.clear();

@@ -1,0 +1,20 @@
+name: 'Format Lint Check'
+description: >-
+  Downloads and verifies an LLVM release, then checks C/C++ formatting with clang-format on Linux x64.
+  Replaces microsoft/onnxruntime-github-actions/format-lint-check.
+inputs:
+  llvm-version:
+    description: 'LLVM release version, e.g. 20.1.0.'
+    required: true
+  llvm-sha256-hash:
+    description: 'SHA256 of the LLVM-<version>-Linux-X64.tar.xz archive.'
+    required: true
+runs:
+  using: 'composite'
+  steps:
+  - name: Check C/C++ formatting
+    shell: bash
+    env:
+      LLVM_VERSION: ${{ inputs.llvm-version }}
+      LLVM_SHA256: ${{ inputs.llvm-sha256-hash }}
+    run: python3 "$GITHUB_ACTION_PATH/format_lint_check.py"
