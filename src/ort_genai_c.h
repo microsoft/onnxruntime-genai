@@ -793,8 +793,11 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaGenerator_GenerateNextToken(OgaGenerator* 
 OGA_EXPORT OgaResult* OGA_API_CALL OgaGenerator_GetNextTokens(const OgaGenerator* generator, const int32_t** out, size_t* out_count);
 
 /**
- * \brief Set a runtime option's name and value.
- * \param[in] generator The generator to rewind to the given length.
+ * \brief Sets a runtime option with the given key and value on the generator.
+ *        For encoder-decoder models such as Marian, setting "encoder_prefill" to "1" accumulates
+ *        subsequent OgaGenerator_AppendTokens calls into the encoder source prompt until set back
+ *        to "0" or token generation starts; otherwise appends after the initial source go to the decoder.
+ * \param[in] generator The generator on which to set the runtime option.
  * \param[in] key The runtime option's name
  * \param[in] value The runtime option's value
  * \return OgaResult containing the error message if setting the runtime option failed.
@@ -804,6 +807,9 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaGenerator_SetRuntimeOption(OgaGenerator* g
 /**
  * \brief Rewinds the generator to the given length. This is useful when the user wants to rewind the generator to a specific length
  *        and continue generating from that point. Rewinding is not supported with beam search.
+ *        Single-row, non-beam Marian generators restore a decoder snapshot captured with OgaGenerator_SnapshotState,
+ *        or recompute from the retained source when rewinding to zero or into the encoder prompt. A decoder boundary
+ *        without a matching snapshot returns an error without truncating the token history.
  * \param[in] generator The generator to rewind to the given length.
  * \param[in] new_length The desired length in tokens after rewinding.
  * \return OgaResult containing the error message if the rewinding failed.

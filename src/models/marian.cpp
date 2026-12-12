@@ -1,5 +1,6 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
+#include <limits>
 #include "generator/generators.h"
 #include "marian.h"
 
@@ -203,7 +204,20 @@ void MarianInputIDs::Update(DeviceSpan<int32_t> new_tokens) {
 
 DeviceSpan<float> MarianState::Run(int current_length, DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> next_indices) {
   const int64_t encoder_hidden_size = model_.config_->model.encoder.hidden_size;
-  if (first_run_) {
+  if (generation_started_) {
+    append_to_encoder_ = false;
+    if (!first_run_)
+      encoder_prefill_complete_ = true;
+  }
+  if (first_run_ || !encoder_prefill_complete_ || append_to_encoder_) {
+    snapshot_valid_ = false;
+    has_materialized_state_ = false;
+    if (!first_run_) {
+      ClearIO();
+      encoder_input_ids_.RewindTo(0);
+      encoder_attention_mask_.RewindTo(0);
+      attention_mask_.RewindTo(0);
+    }
     // Initialize the encoder and run it once
     encoder_input_ids_.name_ = model_.config_->model.encoder.inputs.input_ids.c_str();
     encoder_input_ids_.Add();
@@ -221,15 +235,21 @@ DeviceSpan<float> MarianState::Run(int current_length, DeviceSpan<int32_t>& next
     const int32_t pad_token_id = model_.config_->model.pad_token_id;
     const int32_t eos_token_id = model_.config_->model.eos_token_id[0];
 
-    auto original_cpu_span = next_tokens.CpuSpan();
-    if (batch_size == 0 || original_cpu_span.size() % batch_size != 0) {
+    auto chunk_cpu_span = next_tokens.CopyDeviceToCpu();
+    if (batch_size == 0 || chunk_cpu_span.size() % batch_size != 0) {
       throw std::runtime_error(
           "MarianState::Run: prompt buffer holds " +
-          std::to_string(original_cpu_span.size()) +
+          std::to_string(chunk_cpu_span.size()) +
           " token(s), which is not a positive multiple of batch_size " +
           std::to_string(batch_size) +
           ". The buffer must be a padded [batch_size, sequence_length] block.");
     }
+    if (first_run_) {
+      encoder_prompt_tokens_.assign(chunk_cpu_span.begin(), chunk_cpu_span.end());
+    } else {
+      encoder_prompt_tokens_.insert(encoder_prompt_tokens_.end(), chunk_cpu_span.begin(), chunk_cpu_span.end());
+    }
+    std::span<const int32_t> original_cpu_span{encoder_prompt_tokens_};
     const size_t src_width = original_cpu_span.size() / batch_size;
     const size_t dst_width = src_width + 1;
 
@@ -351,6 +371,9 @@ DeviceSpan<float> MarianState::Run(int current_length, DeviceSpan<int32_t>& next
     }
     State::Run(*model_.session_decoder_);
     first_run_ = false;
+    encoder_prefill_complete_ = !append_to_encoder_;
+    materialized_length_ = static_cast<size_t>(current_length);
+    has_materialized_state_ = true;
     return logits_.Get();
   }
 
@@ -368,7 +391,78 @@ DeviceSpan<float> MarianState::Run(int current_length, DeviceSpan<int32_t>& next
     State::SetRunOptions(model_.config_->model.decoder.run_options.value());
   }
   State::Run(*model_.session_decoder_);
+  materialized_length_ = static_cast<size_t>(current_length);
+  has_materialized_state_ = true;
   return logits_.Get();
+}
+
+void MarianState::SetRunOption(const char* key, const char* value) {
+  if (key != nullptr && std::strcmp(key, "encoder_prefill") == 0) {
+    if (value == nullptr || (std::strcmp(value, "0") != 0 && std::strcmp(value, "1") != 0))
+      throw std::runtime_error("MarianState::SetRunOption(\"encoder_prefill\"): value must be \"0\" or \"1\".");
+    const bool enable = std::strcmp(value, "1") == 0;
+    if (enable && (generation_started_ ||
+                   (past_key_values_length_ && *past_key_values_length_->GetTensorMutableData<int64_t>() > 0)))
+      throw std::runtime_error(
+          "MarianState::SetRunOption(\"encoder_prefill\", \"1\") cannot be enabled after decoder tokens have been evaluated.");
+    append_to_encoder_ = enable;
+    if (!enable && !first_run_)
+      encoder_prefill_complete_ = true;
+    return;
+  }
+  State::SetRunOption(key, value);
+}
+
+void MarianState::SnapshotState(size_t position) {
+  if (params_->search.batch_size != 1 || params_->search.num_beams != 1)
+    throw std::runtime_error("Marian SnapshotState is only supported when batch_size == 1 and num_beams == 1");
+  if (!has_materialized_state_ || materialized_length_ != position || !rnn_states_ || !past_key_values_length_)
+    throw std::runtime_error("Marian SnapshotState(" + std::to_string(position) +
+                             ") requires a materialized decoder state at the requested length");
+  auto state = rnn_states_->GetByteSpan();
+  if (state.empty())
+    throw std::runtime_error("Marian recurrent state is empty");
+  if (snapshot_state_.size() != state.size())
+    snapshot_state_ = model_.p_device_inputs_->Allocate<uint8_t>(state.size());
+  snapshot_state_.CopyFrom(state);
+  snapshot_position_ = position;
+  snapshot_past_length_ = *past_key_values_length_->GetTensorMutableData<int64_t>();
+  snapshot_valid_ = true;
+}
+
+void MarianState::ValidateRewindTo(size_t index) const {
+  if (index != 0 && index >= encoder_prompt_tokens_.size() &&
+      (!snapshot_valid_ || snapshot_position_ != index))
+    throw std::runtime_error("MarianState::RewindTo(" + std::to_string(index) +
+                             ") requires a matching snapshot; call SnapshotState at the target length first");
+}
+
+void MarianState::RewindTo(size_t index) {
+  ValidateRewindTo(index);
+  if (index != 0 && index >= encoder_prompt_tokens_.size()) {
+    rnn_states_->GetByteSpan().CopyFrom(snapshot_state_);
+    rnn_states_prev_->GetByteSpan().CopyFrom(snapshot_state_);
+    *past_key_values_length_->GetTensorMutableData<int64_t>() = snapshot_past_length_;
+    materialized_length_ = index;
+    has_materialized_state_ = true;
+    encoder_prefill_complete_ = true;
+    append_to_encoder_ = false;
+    generation_started_ = true;
+    return;
+  }
+
+  first_run_ = index == 0;
+  generation_started_ = false;
+  encoder_prefill_complete_ = false;
+  append_to_encoder_ = false;
+  snapshot_valid_ = false;
+  has_materialized_state_ = false;
+  past_key_values_length_.reset();
+  encoder_prompt_tokens_.resize(index);
+  ClearIO();
+  encoder_input_ids_.RewindTo(0);
+  encoder_attention_mask_.RewindTo(0);
+  attention_mask_.RewindTo(0);
 }
 
 void MarianState::UpdateRnnStates(DeviceSpan<int32_t> next_indices) {

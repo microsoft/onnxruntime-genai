@@ -1002,6 +1002,7 @@ DeviceSpan<float> Generator::RunWithRopeCache(DeviceSpan<int32_t> next_tokens) {
     next_tokens.CopyDeviceToCpu();
   }
 
+  state_->generation_started_ = search_->sequences_.HasGeneratedTokens();
   auto logits = replay ? static_cast<DecoderOnly_State&>(*state_).Run(length, next_tokens, search_->GetNextIndices(), true)
                        : state_->Run(length, next_tokens, search_->GetNextIndices());
   rope_cache_length_ = length;
@@ -1021,6 +1022,19 @@ void Generator::SetRuntimeOption(const char* key, const char* value) {
       throw std::runtime_error(std::string("SetRuntimeOption(\"lang_id\"): invalid integer value \"") + value + "\".");
     }
     static_cast<NemotronSpeechState*>(state_.get())->SetLangId(lang_id);
+    return;
+  }
+  if (state_->params_->HasEncoderPromptTokens() && key != nullptr && std::strcmp(key, "encoder_prefill") == 0) {
+    if (value == nullptr || (std::strcmp(value, "0") != 0 && std::strcmp(value, "1") != 0)) {
+      throw std::runtime_error("SetRuntimeOption(\"encoder_prefill\"): value must be \"0\" or \"1\".");
+    }
+    const bool enable = std::strcmp(value, "1") == 0;
+    if (enable && (search_->sequences_.HasGeneratedTokens() || search_->sequences_.GetDecoderPromptLength() > 0)) {
+      throw std::runtime_error(
+          "SetRuntimeOption(\"encoder_prefill\", \"1\") cannot be enabled after decoder tokens have been appended or generated.");
+    }
+    search_->sequences_.SetAppendToEncoder(enable);
+    state_->SetRunOption(key, value);
     return;
   }
   state_->SetRunOption(key, value);
@@ -1172,6 +1186,10 @@ DeviceSpan<float> Generator::GetLogits() {
 
 void Generator::SnapshotState() {
   ThrowErrorIfSessionTerminated(state_->session_terminated_);
+  if (last_action_ == Action::generated && !computed_logits_ && !search_->IsDone() &&
+      search_->GetSequenceLength() < state_->params_->search.max_length) {
+    ComputeLogits(search_->GetNextTokens());
+  }
   state_->SnapshotState(search_->GetSequenceLength());
 }
 

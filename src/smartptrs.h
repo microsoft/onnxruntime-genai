@@ -250,7 +250,8 @@ struct StateUpdateReplayDesc {
 // Version 21: Config::Engine::DynamicBatching gained host/device media budgets, changing Config's layout.
 // Version 22: Config's decoder/drafter layouts gained GGUF initializer mappings.
 // Version 23: Config::Model::Embedding gained shared_initializers, changing the layouts of Config::Model and Config.
-inline constexpr uint32_t kDeviceInterfaceVersion = 23;
+// Version 24: Sequences gained encoder/decoder prompt boundary tracking, changing Search's layout.
+inline constexpr uint32_t kDeviceInterfaceVersion = 24;
 
 struct DeviceInterface {
   virtual ~DeviceInterface() {}

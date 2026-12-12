@@ -73,6 +73,10 @@ struct MarianState : State {
   MarianState(const MarianState&) = delete;
   MarianState& operator=(const MarianState&) = delete;
   DeviceSpan<float> Run(int current_length, DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> next_indices) override;
+  void SetRunOption(const char* key, const char* value) override;
+  void SnapshotState(size_t position) override;
+  void ValidateRewindTo(size_t index) const override;
+  void RewindTo(size_t index) override;
 
  private:
   const MarianModel& model_;
@@ -84,6 +88,7 @@ struct MarianState : State {
   DefaultPositionInputs encoder_attention_mask_;
   std::unique_ptr<OrtValue> encoder_outputs_;
   std::vector<std::unique_ptr<OrtValue>> cached_source_projections_;
+  std::vector<int32_t> encoder_prompt_tokens_;
 
   // Decoder IOs
   MarianInputIDs decoder_input_ids_{*this};
@@ -93,6 +98,14 @@ struct MarianState : State {
   std::unique_ptr<Tensor> rnn_states_prev_;
   std::unique_ptr<OrtValue> past_key_values_length_;
   std::unique_ptr<Tensor> rnn_states_;
+  DeviceSpan<uint8_t> snapshot_state_;
+  size_t snapshot_position_{};
+  int64_t snapshot_past_length_{-1};
+  bool snapshot_valid_{false};
+  size_t materialized_length_{};
+  bool has_materialized_state_{false};
+  bool encoder_prefill_complete_{false};
+  bool append_to_encoder_{false};
   std::vector<std::unique_ptr<OrtValue>> values_;
   MarianLogits logits_{*this};
 };

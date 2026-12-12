@@ -21,7 +21,19 @@ void Sequences::AfterAppendNextTokens(DeviceSpan<int32_t>& next_tokens, size_t b
 }
 
 void Sequences::RewindTo(size_t index) {
+  const bool keeps_encoder_prompt =
+      encoder_prompt_length_ > 0 && index >= static_cast<size_t>(encoder_prompt_length_);
   current_length_ = static_cast<int>(index);
+  if (encoder_prompt_length_ > current_length_)
+    encoder_prompt_length_ = current_length_;
+  if (encoder_prompt_length_ + decoder_prompt_length_ > current_length_)
+    decoder_prompt_length_ = current_length_ - encoder_prompt_length_;
+  append_to_encoder_ = false;
+  if (!keeps_encoder_prompt) {
+    encoder_prefill_complete_ = false;
+    if (current_length_ <= encoder_prompt_length_ + decoder_prompt_length_)
+      has_generated_tokens_ = false;
+  }
   assert(current_length_ >= 0);
 }
 
