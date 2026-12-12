@@ -521,6 +521,7 @@ DeviceSpan<float> DecoderState::Run(int current_length, DeviceSpan<int32_t>& nex
     recurrent_state_->RestoreAfterGraphCapture(graph_id);
   }
   State::Run(*model_.decoder_session_, graph_capture_this_run, seq_len, graph_capture_variant);
+  if (kv_cache_) kv_cache_->OnRunComplete();
   if (recurrent_state_) recurrent_state_->SetForwardLength(seq_len);
   if (ple_state_) ple_state_->SetForwardLength(seq_len);
   return logits_.Get();
@@ -581,7 +582,7 @@ DeviceSpan<float> DecoderState::RunPrefillWithChunking(int current_length, Devic
 
     if (decoder_input_ids_) decoder_input_ids_->Update(chunk_tokens);
     position_inputs_->Update(chunk_tokens, length, static_cast<int>(current_chunk_size));
-    kv_cache_->Update(next_indices, length);
+    kv_cache_->Prepare(next_indices, length, current_chunk_size);
     if (recurrent_state_)
       recurrent_state_->Update();
     if (ple_state_)
@@ -615,6 +616,7 @@ DeviceSpan<float> DecoderState::RunPrefillWithChunking(int current_length, Devic
 
     // Graph capture is disabled during prefill chunking.
     State::Run(*model_.decoder_session_, /*graph_capture_this_run=*/false);
+    if (kv_cache_) kv_cache_->OnRunComplete();
 
     processed_tokens += current_chunk_size;
   }
@@ -690,7 +692,7 @@ void DecoderState::UpdateInputsOutputs(DeviceSpan<int32_t>& next_tokens, int tot
   if (decoder_input_ids_) decoder_input_ids_->Update(next_tokens);
   position_inputs_->Update(next_tokens, total_length, static_cast<int>(new_length));
   if (kv_cache_)
-    kv_cache_->Update(beam_indices, total_length);
+    kv_cache_->Prepare(beam_indices, total_length, new_length);
   if (recurrent_state_)
     recurrent_state_->Update();
   if (ple_state_)
@@ -707,7 +709,7 @@ void DecoderState::UpdateInputsOutputs(DeviceSpan<int32_t>& next_tokens, int tot
 void DecoderState::UpdateInputsOutputs(DeviceSpan<int32_t>& next_tokens, int total_length, DeviceSpan<int32_t> beam_indices, size_t new_length) {
   if (decoder_input_ids_) decoder_input_ids_->Update(next_tokens);
   if (kv_cache_)
-    kv_cache_->Update(beam_indices, total_length);
+    kv_cache_->Prepare(beam_indices, total_length, new_length);
   if (recurrent_state_)
     recurrent_state_->Update();
   if (ple_state_)

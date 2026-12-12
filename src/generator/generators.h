@@ -138,7 +138,11 @@ struct Generator : LeakChecked<Generator> {
 
   bool IsDone();
   size_t TokenCount() const;
-  void AppendTokens(cpu_span<const int32_t> input_ids);
+  void AppendTokens(cpu_span<const int32_t> input_ids, bool is_prefill = true);
+  // Explicitly caller-padded single-sequence prefill input with known valid-token bounds.
+  void AppendTokens(cpu_span<const int32_t> padded_input_ids, ValidTokenRange valid_token_range);
+  // Unpadded per-row sequences; pads shorter batch rows while preserving each row's exact valid length.
+  void AppendTokenSequences(std::span<std::span<const int32_t>> sequences);
   // Internal continuous-decoding path for tokens already resident on the model device.
   void AppendTokens(DeviceSpan<int32_t> input_ids);
   void GenerateNextToken();
@@ -189,7 +193,14 @@ struct Generator : LeakChecked<Generator> {
   GenerationTelemetry generation_telemetry_;
   void LogGeneratorCreate(const GeneratorParams& params);
   size_t PaddedInputIdsSize(size_t input_ids_count) const;
-  DeviceSpan<int32_t> AllocateInputIdsOnDevice(cpu_span<const int32_t> input_ids);
+  ValidTokenRange MakeSlidingPrefillValidRange(size_t unpadded_count, size_t padded_count) const;
+  void AppendTokensImpl(cpu_span<const int32_t> input_ids,
+                        bool is_prefill,
+                        bool pad_to_window,
+                        size_t telemetry_token_count,
+                        std::optional<ValidTokenRange> explicit_valid_range,
+                        std::vector<size_t> explicit_row_valid_lengths);
+  DeviceSpan<int32_t> AllocateInputIdsOnDevice(cpu_span<const int32_t> input_ids, bool pad_to_window = true);
   void ComputeLogits(DeviceSpan<int32_t> next_tokens);
   void RunGeneratedToken();
   DeviceSpan<float> RunWithRopeCache(DeviceSpan<int32_t> next_tokens);

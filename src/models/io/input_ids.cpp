@@ -47,7 +47,8 @@ void DefaultInputIDs::Add() {
   }
 }
 
-void DefaultInputIDs::Update(DeviceSpan<int32_t> new_tokens) {
+void DefaultInputIDs::Update(DeviceSpan<int32_t> new_tokens,
+                             std::optional<ValidTokenRange> valid_token_range) {
   const auto get_unpadded_sequence_length = [](std::span<const int32_t> input_ids, int32_t pad_token_id) {
     for (int32_t i = 0; i < input_ids.size(); i++) {
       if (input_ids[i] == pad_token_id)
@@ -57,11 +58,16 @@ void DefaultInputIDs::Update(DeviceSpan<int32_t> new_tokens) {
   };
 
   if (current_sequence_length_ && past_sequence_length_) {
-    auto new_tokens_cpu = new_tokens.CopyDeviceToCpu();
     if (state_.params_->BatchBeamSize() != 1) {
       throw std::runtime_error("Batch size must be 1 for current_sequence_length and past_sequence_length inputs");
     }
-    auto new_sequence_length = get_unpadded_sequence_length(new_tokens_cpu, model_.config_->model.pad_token_id);
+    int32_t new_sequence_length = 0;
+    if (valid_token_range.has_value()) {
+      new_sequence_length = static_cast<int32_t>(valid_token_range->size());
+    } else {
+      auto new_tokens_cpu = new_tokens.GetBuffer().p_cpu_ ? new_tokens.CpuSpan() : new_tokens.CopyDeviceToCpu();
+      new_sequence_length = get_unpadded_sequence_length(new_tokens_cpu, model_.config_->model.pad_token_id);
+    }
     *current_sequence_length_->GetTensorMutableData<int32_t>() += new_sequence_length;
     *past_sequence_length_->GetTensorMutableData<int32_t>() += new_sequence_length;
   }
@@ -126,6 +132,10 @@ WindowedInputIDs::WindowedInputIDs(State& state) : state_{state} {
     throw std::runtime_error("Batch beam size must be 1 for sliding a window over input_ids.");
   }
 
+  if (model_.config_->model.decoder.sliding_window->window_size <= 0) {
+    throw std::runtime_error("Window size must be greater than 0");
+  }
+
   window_size_ = model_.config_->model.decoder.sliding_window->window_size;
   shape_ = {1, model_.config_->model.decoder.sliding_window->window_size};
   type_ = model_.session_info_.GetInputDataType(name_);
@@ -167,72 +177,81 @@ void WindowedInputIDs::Add() {
   }
 }
 
-void WindowedInputIDs::Update(DeviceSpan<int32_t> new_tokens) {
-  if (new_tokens.size() > 1 && window_index_ == 0) {
-    num_windows_ = (new_tokens.size() + window_size_ - 1) / window_size_;
-    shape_ = {1, static_cast<int64_t>(window_size_)};
+void WindowedInputIDs::PreparePrefill(size_t num_tokens,
+                                      std::optional<ValidTokenRange> valid_token_range) {
+  if (num_tokens < window_size_ || num_tokens % window_size_ != 0) {
+    throw std::runtime_error("WindowedInputIDs::PreparePrefill requires token count to be a positive multiple of window_size.");
+  }
+  num_windows_ = num_tokens / window_size_;
+  window_index_ = 0;
+  prefill_prepared_ = true;
+  prepared_valid_range_ = valid_token_range;
+}
 
-    const auto get_unpadded_sequence_length = [](std::span<const int32_t> tokens,
-                                                 int32_t pad_token_id) {
-      for (int32_t i = 0; i < tokens.size(); i++) {
-        if (tokens[i] == pad_token_id) {
-          return i;
-        }
+void WindowedInputIDs::Update(DeviceSpan<int32_t> new_tokens,
+                              std::optional<ValidTokenRange> valid_token_range) {
+  if (!prefill_prepared_ && window_index_ == 0 && (!value_ || new_tokens.size() > 1)) {
+    PreparePrefill(new_tokens.size(), InferPrefillValidTokenRangeFromPadId(model_, new_tokens));
+  }
+
+  if (window_index_ < num_windows_) {
+    const size_t window_offset = window_index_ * window_size_;
+    if (!valid_token_range.has_value() && !prepared_valid_range_.has_value()) {
+      prepared_valid_range_ = InferPrefillValidTokenRangeFromPadId(model_, new_tokens);
+    }
+    const ValidTokenRange window_valid =
+        valid_token_range.has_value()
+            ? *valid_token_range
+            : prepared_valid_range_->Slice(window_offset, window_size_);
+
+    if (!value_ || shape_[1] != static_cast<int64_t>(window_size_)) {
+      shape_ = {1, static_cast<int64_t>(window_size_)};
+      value_ = OrtValue::CreateTensor<int32_t>(model_.p_device_inputs_->GetAllocator(), shape_);
+      if (type_ == Ort::TypeToTensorType<int64_t>) {
+        cast_value_ = OrtValue::CreateTensor<int64_t>(model_.p_device_inputs_->GetAllocator(), shape_);
       }
-      return static_cast<int32_t>(tokens.size());
-    };
+    }
 
-    historical_num_tokens_ += get_unpadded_sequence_length(new_tokens.CpuSpan(), model_.config_->model.pad_token_id);
+    const size_t src_offset = valid_token_range.has_value() ? size_t{0} : window_offset;
+    if (new_tokens.size() < src_offset + window_size_) {
+      throw std::runtime_error("WindowedInputIDs::Update requires next_tokens to cover the current window.");
+    }
+    std::copy_n(new_tokens.Span().begin() + src_offset, window_size_, value_->GetTensorMutableData<int32_t>());
 
-    value_ = OrtValue::CreateTensor<int32_t>(model_.p_device_inputs_->GetAllocator(), shape_);
+    if (past_sequence_length_) {
+      if (window_index_ == 0) {
+        *past_sequence_length_->GetTensorMutableData<int32_t>() =
+            historical_num_tokens_ - 1 + static_cast<int32_t>(window_size_);
+      } else {
+        *past_sequence_length_->GetTensorMutableData<int32_t>() += static_cast<int32_t>(window_size_);
+      }
+    }
+    historical_num_tokens_ += static_cast<int32_t>(window_valid.size());
 
-    // new_tokens will always be padded so that it's size is a multiple of window_size_
-    // new_tokens -> [0, a, b, c, d, e]
-    // window_size = 3, num_windows = 2, pad_token = 0
-    // window_index = 0, value_ -> [0, a, b]
-    std::copy_n(new_tokens.Span().begin(), window_size_, value_->GetTensorMutableData<int32_t>());
-
-    if (past_sequence_length_)
-      *past_sequence_length_->GetTensorMutableData<int32_t>() += static_cast<int32_t>(window_size_);
-
-    window_index_++;
-  } else if (window_index_ < num_windows_) {
-    // new_tokens -> [a, b, c, d, e]
-    // window_size = 3, num_windows = 2
-    // window_index = 1, value_ -> [c, d, e]
-    std::copy_n(new_tokens.Span().begin() + window_index_ * window_size_, window_size_, value_->GetTensorMutableData<int32_t>());
-
-    if (past_sequence_length_)
-      *past_sequence_length_->GetTensorMutableData<int32_t>() += static_cast<int32_t>(window_size_);
-
-    window_index_++;
+    if (++window_index_ == num_windows_) {
+      window_index_ = 0;
+      num_windows_ = 0;
+      prefill_prepared_ = false;
+      prepared_valid_range_.reset();
+    }
   } else {
     // All prompt token chunks have been processed. Now we process the tokens generated by the model.
     // new_tokens -> [f]
     assert(new_tokens.size() == 1);
-    if (shape_[1] != 1) {
+    if (!value_ || shape_[1] != 1) {
       shape_[1] = 1;
       value_ = OrtValue::CreateTensor<int32_t>(model_.p_device_inputs_->GetAllocator(), shape_);
 
       if (type_ == Ort::TypeToTensorType<int64_t>) {
         cast_value_ = OrtValue::CreateTensor<int64_t>(model_.p_device_inputs_->GetAllocator(), shape_);
       }
-
-      if (past_sequence_length_)
-        *past_sequence_length_->GetTensorMutableData<int32_t>() = historical_num_tokens_;
-    } else {
-      if (past_sequence_length_) {
-        *past_sequence_length_->GetTensorMutableData<int32_t>() += 1;
-        historical_num_tokens_ = *past_sequence_length_->GetTensorMutableData<int32_t>();
-      }
     }
 
-    value_->GetTensorMutableData<int32_t>()[0] = new_tokens.Span()[0];
-  }
+    if (past_sequence_length_)
+      *past_sequence_length_->GetTensorMutableData<int32_t>() = historical_num_tokens_;
+    ++historical_num_tokens_;
 
-  if (window_index_ == num_windows_) {
-    window_index_ = 0;  // Reset for continuous decoding
-    num_windows_ = 0;
+    value_->GetTensorMutableData<int32_t>()[0] = new_tokens.Span()[0];
   }
 
   state_.inputs_[input_index_] = value_.get();

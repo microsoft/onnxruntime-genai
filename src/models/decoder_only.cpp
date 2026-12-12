@@ -147,6 +147,15 @@ DecoderOnly_State::DecoderOnly_State(const DecoderOnly_Model& model, DeviceSpan<
       ple_state_(CreatePleState(*this)),
       indexer_cache_(CreateIndexerCache(*this)),
       position_inputs_{model_.p_device_inputs_->CreatePositionInputs(*this, sequence_lengths_unk, model_.config_->model.decoder.inputs.attention_mask)} {
+  if (model_.config_->model.decoder.sliding_window.has_value() &&
+      model_.config_->model.decoder.sliding_window->slide_inputs) {
+    if (model_.config_->model.decoder.sliding_window->window_size <= 0) {
+      throw std::runtime_error("Window size must be greater than 0");
+    }
+    if (params.BatchBeamSize() != 1) {
+      throw std::runtime_error("Batch beam size must be 1 for sliding a window over input_ids.");
+    }
+  }
   input_ids_.Add();
   position_inputs_->Add();
   const auto& rope_context_name = model_.rope_context_input_;
@@ -206,18 +215,47 @@ DeviceSpan<float> DecoderOnly_State::Run(int total_length, DeviceSpan<int32_t>& 
 
 DeviceSpan<float> DecoderOnly_State::Run(int total_length, DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> next_indices,
                                          bool all_tokens_valid) {
-  size_t num_tokens = next_tokens.size();
+  const size_t num_tokens = next_tokens.size();
   const auto& chunk_size_opt = params_->search.chunk_size;
+  const auto explicit_valid_range = std::exchange(prefill_valid_range_, std::nullopt);
+  auto row_valid_lengths = std::exchange(prefill_row_valid_lengths_, {});
+  const bool replaying_rope_cache = all_tokens_valid && rope_context_length_ &&
+                                    num_tokens == static_cast<size_t>(total_length);
+  const bool is_prefill = std::exchange(prefill_pending_, false) || replaying_rope_cache;
 
   if (rope_context_length_)
     *rope_context_length_->GetTensorMutableData<int64_t>() = total_length;
-  const bool replaying_rope_cache = rope_context_length_ && num_tokens == static_cast<size_t>(total_length);
-  if ((first_run_ || replaying_rope_cache) && chunk_size_opt.has_value() &&
-      chunk_size_opt.value() > 0 && num_tokens > chunk_size_opt.value()) {
-    return RunWithChunking(total_length, next_tokens, next_indices, chunk_size_opt.value(), all_tokens_valid);
+
+  std::optional<ValidTokenRange> valid_range;
+  if (params_->BatchBeamSize() == 1) {
+    if (!is_prefill || all_tokens_valid) {
+      valid_range = ValidTokenRange{0, num_tokens};
+    } else if (explicit_valid_range.has_value()) {
+      explicit_valid_range->ValidateForInputSize(num_tokens);
+      valid_range = *explicit_valid_range;
+    } else {
+      valid_range = InferPrefillValidTokenRangeFromPadId(model_, next_tokens);
+    }
+  } else if (!row_valid_lengths.empty()) {
+    position_inputs_->PreparePrefillBatch(row_valid_lengths);
   }
 
-  UpdateInputsOutputs(next_tokens, next_indices, total_length);
+  const auto& sliding_window = model_.config_->model.decoder.sliding_window;
+  if (is_prefill && sliding_window.has_value() && sliding_window->slide_inputs) {
+    return RunWithChunking(total_length, next_tokens, next_indices,
+                           static_cast<size_t>(sliding_window->window_size),
+                           valid_range, all_tokens_valid);
+  }
+
+  const bool from_sequence_start = (num_tokens == static_cast<size_t>(total_length));
+  if (is_prefill && (first_run_ || from_sequence_start) && chunk_size_opt.has_value() &&
+      chunk_size_opt.value() > 0 && num_tokens > chunk_size_opt.value()) {
+    return RunWithChunking(total_length, next_tokens, next_indices,
+                           chunk_size_opt.value(), valid_range, all_tokens_valid);
+  }
+
+  UpdateInputsOutputs(next_tokens, next_indices, total_length, valid_range,
+                      /*is_sliding_prefill=*/false, row_valid_lengths);
   if (engram_state_) {
     engram_state_->UpdateInputsOutputs(next_tokens);
     engram_state_->Run(total_length, next_tokens, next_indices);
@@ -255,6 +293,7 @@ DeviceSpan<float> DecoderOnly_State::Run(int total_length, DeviceSpan<int32_t>& 
     recurrent_state_->RestoreAfterGraphCapture(graph_id);
   }
   State::Run(*model_.session_decoder_, graph_capture_this_run, seq_len, graph_capture_variant);
+  if (kv_cache_) kv_cache_->OnRunComplete();
   if (recurrent_state_) recurrent_state_->SetForwardLength(seq_len);
   if (ple_state_) ple_state_->SetForwardLength(seq_len);
 
@@ -262,12 +301,31 @@ DeviceSpan<float> DecoderOnly_State::Run(int total_length, DeviceSpan<int32_t>& 
 }
 
 DeviceSpan<float> DecoderOnly_State::RunWithChunking(int total_length, DeviceSpan<int32_t>& next_tokens,
-                                                     DeviceSpan<int32_t> next_indices, size_t chunk_size, bool all_tokens_valid) {
+                                                     DeviceSpan<int32_t> next_indices, size_t chunk_size,
+                                                     std::optional<ValidTokenRange> valid_range,
+                                                     bool all_tokens_valid) {
   // Chunking logic for context phase - process in chunks based on configured chunk_size
-  size_t num_tokens = next_tokens.size();
+  const size_t num_tokens = next_tokens.size();
   size_t processed_tokens = 0;
   int length = total_length - static_cast<int>(num_tokens);
 
+  const auto& sliding_window = model_.config_->model.decoder.sliding_window;
+  const bool slide_inputs = sliding_window.has_value() && sliding_window->slide_inputs;
+  if (slide_inputs && valid_range.has_value()) {
+    input_ids_.PreparePrefill(num_tokens, *valid_range);
+    position_inputs_->PreparePrefill(num_tokens, *valid_range);
+  }
+
+  size_t logits_chunk_start = ((num_tokens - 1) / chunk_size) * chunk_size;
+  if (valid_range.has_value()) {
+    if (!valid_range->empty()) {
+      logits_chunk_start = ((valid_range->end - 1) / chunk_size) * chunk_size;
+    } else if (slide_inputs && sliding_window->alignment == "left") {
+      logits_chunk_start = 0;
+    }
+  }
+
+  DeviceSpan<float> saved_logits{};
   if (model_.config_->model.decoder.run_options.has_value()) {
     State::SetRunOptions(model_.config_->model.decoder.run_options.value());
   }
@@ -276,10 +334,14 @@ DeviceSpan<float> DecoderOnly_State::RunWithChunking(int total_length, DeviceSpa
 
     // Create subspans for current chunk
     auto chunk_tokens = next_tokens.subspan(processed_tokens, current_chunk_size);
+    const std::optional<ValidTokenRange> chunk_valid =
+        valid_range.has_value()
+            ? std::optional<ValidTokenRange>{valid_range->Slice(processed_tokens, current_chunk_size)}
+            : std::nullopt;
     length = length + static_cast<int>(current_chunk_size);
 
     // Process this chunk - fills KV cache progressively
-    UpdateInputsOutputs(chunk_tokens, next_indices, length);
+    UpdateInputsOutputs(chunk_tokens, next_indices, length, chunk_valid, slide_inputs);
     if (engram_state_) {
       engram_state_->UpdateInputsOutputs(chunk_tokens);
       engram_state_->Run(length, chunk_tokens, next_indices);
@@ -290,12 +352,19 @@ DeviceSpan<float> DecoderOnly_State::RunWithChunking(int total_length, DeviceSpa
     // Graph capture is typically disabled during context phase chunking
     bool graph_capture_this_run = false;  // Disable graph capture during chunking
     State::Run(*model_.session_decoder_, graph_capture_this_run);
+    if (kv_cache_) kv_cache_->OnRunComplete();
+
+    if (processed_tokens == logits_chunk_start && processed_tokens + current_chunk_size < num_tokens) {
+      auto chunk_logits = logits_.Get(all_tokens_valid);
+      saved_logits = model_.p_device_logits_->Allocate<float>(chunk_logits.size());
+      saved_logits.CopyFrom(chunk_logits);
+    }
 
     processed_tokens += current_chunk_size;
   }
 
-  // Return logits from the last chunk for potential sampling
-  return logits_.Get(all_tokens_valid);
+  // Return logits from the target chunk for potential sampling
+  return saved_logits.empty() ? logits_.Get(all_tokens_valid) : saved_logits;
 }
 
 void DecoderOnly_State::ValidateRewindTo(size_t index) const {
@@ -307,6 +376,9 @@ void DecoderOnly_State::ValidateRewindTo(size_t index) const {
 
 void DecoderOnly_State::RewindTo(size_t index) {
   ValidateRewindTo(index);
+  prefill_pending_ = false;
+  prefill_valid_range_.reset();
+  prefill_row_valid_lengths_.clear();
   if (engram_state_) engram_state_->RewindTo(index);
   position_inputs_->RewindTo(index);
   if (kv_cache_)
@@ -362,32 +434,40 @@ void DecoderOnly_State::CropToAccepted(size_t new_length, size_t recurrent_posit
     indexer_cache_->CommitAcceptedPrefix(recurrent_position + 1);
 }
 
-void DecoderOnly_State::UpdateInputsOutputs(DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> beam_indices, int total_length) {
-  input_ids_.Update(next_tokens);
+void DecoderOnly_State::UpdateInputsOutputs(DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> beam_indices,
+                                            int total_length, std::optional<ValidTokenRange> valid_range,
+                                            bool is_sliding_prefill,
+                                            std::span<const size_t> row_valid_lengths) {
+  input_ids_.Update(next_tokens, valid_range);
   size_t new_length = static_cast<size_t>(input_ids_.GetShape()[1]);
 
   // Determine effective lengths for position_ids and KV cache based on sliding window config
   int position_length = total_length;
   int kv_cache_length = total_length;
 
-  if (model_.config_->model.decoder.sliding_window.has_value() &&
-      model_.config_->model.decoder.sliding_window->window_size > 0) {
-    const int window_size = model_.config_->model.decoder.sliding_window->window_size;
+  const auto& sliding_window = model_.config_->model.decoder.sliding_window;
+  if (sliding_window.has_value() && sliding_window->window_size > 0) {
+    const int window_size = sliding_window->window_size;
 
     // Position IDs are clamped when slide_inputs is true
-    if (model_.config_->model.decoder.sliding_window->slide_inputs) {
+    if (sliding_window->slide_inputs) {
       position_length = std::min(total_length, window_size);
     }
 
-    // KV cache is clamped when slide_key_value_cache is true
-    if (model_.config_->model.decoder.sliding_window->slide_key_value_cache) {
+    // KV cache is clamped when slide_key_value_cache is true on EP-managed sliding caches
+    if (sliding_window->slide_key_value_cache &&
+        !UsesNonRewindableWindowedKeyValueCache(model_, model_.config_->model.decoder)) {
       kv_cache_length = std::min(total_length, window_size);
     }
   }
 
-  position_inputs_->Update(next_tokens, position_length, static_cast<int>(new_length));
+  if (is_sliding_prefill && valid_range.has_value()) {
+    position_inputs_->UpdatePrefillWindow(next_tokens, *valid_range, position_length, static_cast<int>(new_length));
+  } else {
+    position_inputs_->Update(next_tokens, position_length, static_cast<int>(new_length));
+  }
   if (kv_cache_)
-    kv_cache_->Update(beam_indices, kv_cache_length);
+    kv_cache_->Prepare(beam_indices, kv_cache_length, new_length);
   if (recurrent_state_)
     recurrent_state_->Update();
   if (ple_state_)
@@ -400,7 +480,7 @@ void DecoderOnly_State::UpdateInputsOutputs(DeviceSpan<int32_t>& next_tokens, De
     hidden_states_output_->Update(static_cast<int>(new_length));
   if (recurrent_state_)
     recurrent_state_->SetForwardLength(static_cast<int>(new_length));
-  logits_.Update(next_tokens, new_length);
+  logits_.Update(next_tokens, new_length, valid_range, row_valid_lengths);
 }
 
 }  // namespace Generators

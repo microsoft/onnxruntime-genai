@@ -310,10 +310,54 @@ void StaticCacheManager::Step() {
           [](const std::shared_ptr<Request>& a, const std::shared_ptr<Request>& b) {
             return a->CurrentSequenceLength() < b->CurrentSequenceLength();
           });
+  auto request_with_max_scheduled_tokens =
+      std::max_element(
+          cache_allocated_requests_.begin(), cache_allocated_requests_.end(),
+          [](const std::shared_ptr<Request>& a, const std::shared_ptr<Request>& b) {
+            return a->ScheduledTokenCount() < b->ScheduledTokenCount();
+          });
 
   const int64_t max_sequence_length = (*request_with_max_sequence_length)->CurrentSequenceLength();
+  const size_t max_scheduled_tokens = (*request_with_max_scheduled_tokens)->ScheduledTokenCount();
+  if (max_scheduled_tokens == 0) {
+    key_value_cache_->Update({}, static_cast<int>(max_sequence_length));
+    return;
+  }
 
-  key_value_cache_->Update({}, static_cast<int>(max_sequence_length));
+  key_value_cache_->Prepare({}, static_cast<int>(max_sequence_length), max_scheduled_tokens);
+}
+
+void StaticCacheManager::PrepareStep(
+    const std::vector<std::shared_ptr<Request>>& requests,
+    ExecutionContext&) {
+  const auto& source_requests = requests.empty() ? cache_allocated_requests_ : requests;
+  auto request_with_max_sequence_length =
+      std::max_element(
+          cache_allocated_requests_.begin(), cache_allocated_requests_.end(),
+          [](const std::shared_ptr<Request>& a, const std::shared_ptr<Request>& b) {
+            return a->CurrentSequenceLength() < b->CurrentSequenceLength();
+          });
+  auto request_with_max_scheduled_tokens =
+      std::max_element(
+          source_requests.begin(), source_requests.end(),
+          [](const std::shared_ptr<Request>& a, const std::shared_ptr<Request>& b) {
+            return a->ScheduledTokenCount() < b->ScheduledTokenCount();
+          });
+
+  const int64_t max_sequence_length = (*request_with_max_sequence_length)->CurrentSequenceLength();
+  const size_t max_scheduled_tokens = (*request_with_max_scheduled_tokens)->ScheduledTokenCount();
+  if (max_scheduled_tokens == 0) {
+    key_value_cache_->Update({}, static_cast<int>(max_sequence_length));
+    return;
+  }
+
+  key_value_cache_->Prepare({}, static_cast<int>(max_sequence_length), max_scheduled_tokens);
+}
+
+void StaticCacheManager::OnDecodeComplete() {
+  if (key_value_cache_) {
+    key_value_cache_->OnRunComplete();
+  }
 }
 
 void StaticCacheManager::Deallocate(std::vector<std::shared_ptr<Request>>& requests) {

@@ -28,7 +28,23 @@ Gpt_State::Gpt_State(const Gpt_Model& model, DeviceSpan<int32_t> sequence_length
 }
 
 DeviceSpan<float> Gpt_State::Run(int total_length, DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> next_indices) {
-  UpdateInputsOutputs(next_tokens, next_indices, total_length);
+  const auto explicit_valid_range = std::exchange(prefill_valid_range_, std::nullopt);
+  auto row_valid_lengths = std::exchange(prefill_row_valid_lengths_, {});
+  const bool is_prefill = std::exchange(prefill_pending_, false);
+
+  std::optional<ValidTokenRange> valid_range;
+  if (params_->BatchBeamSize() == 1) {
+    if (!is_prefill) {
+      valid_range = ValidTokenRange{0, next_tokens.size()};
+    } else if (explicit_valid_range.has_value()) {
+      explicit_valid_range->ValidateForInputSize(next_tokens.size());
+      valid_range = *explicit_valid_range;
+    }
+  } else if (!row_valid_lengths.empty()) {
+    position_inputs_.PreparePrefillBatch(row_valid_lengths);
+  }
+
+  UpdateInputsOutputs(next_tokens, next_indices, total_length, valid_range, row_valid_lengths);
 
   State::Run(*model_.session_decoder_);
 
@@ -36,16 +52,21 @@ DeviceSpan<float> Gpt_State::Run(int total_length, DeviceSpan<int32_t>& next_tok
 }
 
 void Gpt_State::RewindTo(size_t index) {
+  prefill_pending_ = false;
+  prefill_valid_range_.reset();
+  prefill_row_valid_lengths_.clear();
   position_inputs_.RewindTo(index);
   kv_cache_.RewindTo(index);
 }
 
-void Gpt_State::UpdateInputsOutputs(DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> beam_indices, int total_length) {
-  input_ids_.Update(next_tokens);
+void Gpt_State::UpdateInputsOutputs(DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> beam_indices,
+                                    int total_length, std::optional<ValidTokenRange> valid_range,
+                                    std::span<const size_t> row_valid_lengths) {
+  input_ids_.Update(next_tokens, valid_range);
   size_t new_length = static_cast<size_t>(input_ids_.GetShape()[1]);
   position_inputs_.Update(next_tokens, total_length, static_cast<int>(new_length));
   kv_cache_.Update(beam_indices, total_length);
-  logits_.Update(next_tokens, new_length);
+  logits_.Update(next_tokens, new_length, valid_range, row_valid_lengths);
 }
 
 }  // namespace Generators

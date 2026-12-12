@@ -72,15 +72,20 @@ void DefaultPositionInputs::Add() {
   }
 }
 
+void DefaultPositionInputs::PreparePrefillBatch(std::span<const size_t> row_valid_lengths) {
+  prefill_row_valid_lengths_.assign(row_valid_lengths.begin(), row_valid_lengths.end());
+}
+
 void DefaultPositionInputs::Update(DeviceSpan<int32_t> next_tokens, int total_length, int new_length) {
+  const auto row_valid_lengths = std::exchange(prefill_row_valid_lengths_, {});
   if (has_posid_input_) {
     // Initialize on first update
     if (is_first_update_) {
       position_ids_shape_[1] = new_length;
       if (type_ == Ort::TypeToTensorType<int32_t>)
-        CreateAndInitializePositionIDs<int32_t>(next_tokens, position_ids_shape_);
+        CreateAndInitializePositionIDs<int32_t>(next_tokens, position_ids_shape_, row_valid_lengths);
       else
-        CreateAndInitializePositionIDs<int64_t>(next_tokens, position_ids_shape_);
+        CreateAndInitializePositionIDs<int64_t>(next_tokens, position_ids_shape_, row_valid_lengths);
     } else {
       UpdatePositionIDs(total_length, new_length);
     }
@@ -90,9 +95,9 @@ void DefaultPositionInputs::Update(DeviceSpan<int32_t> next_tokens, int total_le
     if (is_first_update_) {
       attention_mask_shape_[1] = new_length;
       if (type_ == Ort::TypeToTensorType<int32_t>)
-        CreateAndInitializeAttentionMask<int32_t>(next_tokens, attention_mask_shape_);
+        CreateAndInitializeAttentionMask<int32_t>(next_tokens, attention_mask_shape_, row_valid_lengths);
       else
-        CreateAndInitializeAttentionMask<int64_t>(next_tokens, attention_mask_shape_);
+        CreateAndInitializeAttentionMask<int64_t>(next_tokens, attention_mask_shape_, row_valid_lengths);
     } else {
       UpdateAttentionMask(total_length, new_length);
     }
@@ -101,6 +106,7 @@ void DefaultPositionInputs::Update(DeviceSpan<int32_t> next_tokens, int total_le
 }
 
 void DefaultPositionInputs::RewindTo(size_t index) {
+  prefill_row_valid_lengths_.clear();
   // Reset the state of the position inputs
   if (index == 0) {
     is_first_update_ = true;
@@ -150,6 +156,9 @@ void DefaultPositionInputs::UpdatePositionIDs(int total_length, int new_kv_lengt
     position_ids_shape_[1] = new_kv_length;
     CreateNextPositionIDsTensor();
     state_.inputs_[posid_input_index_] = position_ids_->GetOrtTensor();
+  } else if (position_ids_next_ && position_ids_shape_[0] > 1 && position_ids_shape_[1] == 1) {
+    position_ids_->GetByteSpan().CopyFrom(position_ids_next_->GetByteSpan());
+    position_ids_next_ = nullptr;
   }
   // Try to update position ids on the device. If it fails, copy to CPU, update there, and copy back to device.
   if (!model_.p_device_inputs_->UpdatePositionIds(position_ids_->GetMutableRawData(), static_cast<int>(position_ids_shape_[0]), total_length, new_kv_length, type_)) {
@@ -168,7 +177,8 @@ void DefaultPositionInputs::UpdateAttentionMask(int total_length, int new_kv_len
 }
 
 template <typename T>
-void DefaultPositionInputs::CreateAndInitializePositionIDs(DeviceSpan<int32_t> next_tokens, std::array<int64_t, 2> shape) {
+void DefaultPositionInputs::CreateAndInitializePositionIDs(DeviceSpan<int32_t> next_tokens, std::array<int64_t, 2> shape,
+                                                           std::span<const size_t> row_valid_lengths) {
   // Set attention mask to be 0 for pad tokens, and 1 for all other tokens.
   // Set position id to be 0 for pad tokens, and accumulated sum of mask in a batch for other tokens
   auto position_ids = OrtValue::CreateTensor(model_.allocator_cpu_, shape, type_);
@@ -181,7 +191,21 @@ void DefaultPositionInputs::CreateAndInitializePositionIDs(DeviceSpan<int32_t> n
       position_data[i] = static_cast<T>(i);
     }
     position_data_next[0] = static_cast<T>(shape[1]) - 1;
-    // Otherwise we iterate backwards as to not misinterpret any right pad tokens
+  } else if (!row_valid_lengths.empty()) {
+    if (row_valid_lengths.size() != static_cast<size_t>(shape[0])) {
+      throw std::runtime_error("DefaultPositionInputs::CreateAndInitializePositionIDs - row_valid_lengths count mismatch");
+    }
+    const size_t width = static_cast<size_t>(shape[1]);
+    for (size_t i = 0; i < row_valid_lengths.size(); ++i) {
+      const size_t valid_len = std::min(row_valid_lengths[i], width);
+      auto* row_positions = position_data + i * width;
+      for (size_t j = 0; j < valid_len; ++j) {
+        row_positions[j] = static_cast<T>(j);
+      }
+      std::fill_n(row_positions + valid_len, width - valid_len, T{0});
+      position_data_next[i] = valid_len == 0 ? static_cast<T>(-1) : static_cast<T>(valid_len - 1);
+    }
+    // Legacy fallback: iterate backwards to infer right-padding from pad_token_id
   } else {
     const auto* word_id = const_cast<DeviceSpan<int32_t>&>(next_tokens).CpuSpan().data() + shape[0] * shape[1] - 1;
     auto* position = position_data + shape[0] * shape[1] - 1;
@@ -204,6 +228,9 @@ void DefaultPositionInputs::CreateAndInitializePositionIDs(DeviceSpan<int32_t> n
         }
         abs_position--;
       }
+      if (!found_first_non_pad) {
+        position_data_next[i] = static_cast<T>(-1);
+      }
     }
   }
 
@@ -215,7 +242,8 @@ void DefaultPositionInputs::CreateAndInitializePositionIDs(DeviceSpan<int32_t> n
 }
 
 template <typename T>
-void DefaultPositionInputs::CreateAndInitializeAttentionMask(DeviceSpan<int32_t> next_tokens, std::array<int64_t, 2> shape) {
+void DefaultPositionInputs::CreateAndInitializeAttentionMask(DeviceSpan<int32_t> next_tokens, std::array<int64_t, 2> shape,
+                                                             std::span<const size_t> row_valid_lengths) {
   // Set attention mask to be 0 for pad tokens, and 1 for all other tokens.
   // Set position id to be 0 for pad tokens, and accumulated sum of mask in a batch for other tokens
   auto attention_mask = OrtValue::CreateTensor(model_.allocator_cpu_, shape, type_);
@@ -225,7 +253,18 @@ void DefaultPositionInputs::CreateAndInitializeAttentionMask(DeviceSpan<int32_t>
     for (int i = 0; i < shape[1]; ++i) {
       mask_data[i] = 1;
     }
-    // Otherwise we iterate backwards as to not misinterpret any right pad tokens
+  } else if (!row_valid_lengths.empty()) {
+    if (row_valid_lengths.size() != static_cast<size_t>(shape[0])) {
+      throw std::runtime_error("DefaultPositionInputs::CreateAndInitializeAttentionMask - row_valid_lengths count mismatch");
+    }
+    const size_t width = static_cast<size_t>(shape[1]);
+    for (size_t i = 0; i < row_valid_lengths.size(); ++i) {
+      const size_t valid_len = std::min(row_valid_lengths[i], width);
+      auto* row_mask = mask_data + i * width;
+      std::fill_n(row_mask, valid_len, T{1});
+      std::fill_n(row_mask + valid_len, width - valid_len, T{0});
+    }
+    // Legacy fallback: iterate backwards to infer right-padding from pad_token_id
   } else {
     auto* mask = mask_data + shape[0] * shape[1] - 1;
     const auto* word_id = const_cast<DeviceSpan<int32_t>&>(next_tokens).CpuSpan().data() + shape[0] * shape[1] - 1;

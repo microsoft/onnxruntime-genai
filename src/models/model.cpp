@@ -662,6 +662,31 @@ State::State(const GeneratorParams& params, const Model& model, DeviceInterface*
   }
 }
 
+ValidTokenRange InferPrefillValidTokenRangeFromPadId(const Model& model,
+                                                     DeviceSpan<int32_t>& next_tokens) {
+  const size_t num_tokens = next_tokens.size();
+  const auto& sliding_window = model.config_->model.decoder.sliding_window;
+  const bool slide_inputs = sliding_window.has_value() && sliding_window->slide_inputs;
+  auto tokens_cpu = next_tokens.GetBuffer().p_cpu_ ? next_tokens.CpuSpan() : next_tokens.CopyDeviceToCpu();
+  const int32_t pad_token_id = model.config_->model.pad_token_id;
+  if (slide_inputs && sliding_window->alignment != "left") {
+    size_t begin = 0;
+    while (begin < num_tokens && tokens_cpu[begin] == pad_token_id) {
+      ++begin;
+    }
+    return {begin, num_tokens};
+  }
+
+  size_t end = num_tokens;
+  while (end > 0 && tokens_cpu[end - 1] == pad_token_id) {
+    --end;
+  }
+  if (end > 0 || slide_inputs) {
+    return {0, end};
+  }
+  return {0, num_tokens};
+}
+
 int State::GraphIdForLength(int graph_capture_length, int graph_capture_variant) {
   // Activation is additive: each successful SetActiveAdapter appends one name.
   // Replaying an older adapter set would bypass the new inputs and kernel selection.

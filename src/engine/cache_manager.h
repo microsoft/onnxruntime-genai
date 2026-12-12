@@ -70,6 +70,8 @@ struct CacheManager {
     Step();
   }
 
+  virtual void OnDecodeComplete() {}
+
   KeyValueCacheState* Cache() { return key_value_cache_state_.get(); };
 
   virtual void Deallocate(std::vector<std::shared_ptr<Request>>& requests) = 0;
@@ -187,6 +189,11 @@ struct StaticCacheManager : CacheManager {
   void Allocate(const std::vector<std::shared_ptr<Request>>& requests) override;
 
   void Step() override;
+
+  void PrepareStep(const std::vector<std::shared_ptr<Request>>& requests,
+                   ExecutionContext& context) override;
+
+  void OnDecodeComplete() override;
 
   void Deallocate(std::vector<std::shared_ptr<Request>>& requests) override;
 

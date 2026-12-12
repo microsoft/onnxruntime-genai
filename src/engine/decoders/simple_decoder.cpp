@@ -242,6 +242,7 @@ void SimpleDecoder::Decode(ScheduledRequests& scheduled_requests,
                decoder_state->output_names_.data(),
                decoder_state->outputs_.data(),
                decoder_state->output_names_.size());
+  cache_manager_->OnDecodeComplete();
   decoder_state->DumpOutputs();
 
   scheduled_requests.AddDecoderState(std::move(decoder_state));

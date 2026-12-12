@@ -126,6 +126,26 @@ struct DeviceSpan {
   friend struct DeviceSpan;  // All DeviceSpans are friends
 };
 
+struct ValidTokenRange {
+  size_t begin{};
+  size_t end{};
+
+  constexpr size_t size() const noexcept { return begin < end ? end - begin : 0; }
+  constexpr bool empty() const noexcept { return begin >= end; }
+
+  constexpr void ValidateForInputSize(size_t num_tokens) const {
+    if (begin > end || end > num_tokens) {
+      throw std::runtime_error("valid_token_range is out of bounds for input_ids");
+    }
+  }
+
+  constexpr ValidTokenRange Slice(size_t offset, size_t width) const noexcept {
+    const size_t start = std::min(std::max(begin, offset), offset + width);
+    const size_t stop = std::min(std::max(end, offset), offset + width);
+    return {start - offset, stop - offset};
+  }
+};
+
 struct PositionInputs {
   virtual ~PositionInputs() = default;
   virtual void Add() = 0;
@@ -133,6 +153,14 @@ struct PositionInputs {
   virtual void RewindTo(size_t index) = 0;
   virtual OrtValue* GetRotaryPositionIds() { return nullptr; }
   virtual void SetRotaryPositionIds(OrtValue* positions) { (void)positions; }
+  virtual void PreparePrefill(size_t /*num_tokens*/, ValidTokenRange /*valid_range*/) {}
+  virtual void PreparePrefillBatch(std::span<const size_t> /*row_valid_lengths*/) {}
+  virtual void UpdatePrefillWindow(DeviceSpan<int32_t> window_tokens,
+                                   ValidTokenRange /*window_valid*/,
+                                   int total_length,
+                                   int new_length) {
+    Update(window_tokens, total_length, new_length);
+  }
 };
 
 struct BatchedSamplerState {
@@ -238,9 +266,9 @@ struct StateUpdateReplayDesc {
 
 // Increment whenever a layout the add-on boundary depends on changes: DeviceInterface's virtual
 // layout, or the virtual or data layout of any type constructed by, passed to, or returned across
-// that boundary (DeviceBuffer, Search, BatchedSampler, BatchedSamplerState, GeneratorParams, or Config).
-// Dynamically loaded add-ons must report this exact version before the host can safely call through
-// the C++ interface.
+// that boundary (DeviceBuffer, Search, BatchedSampler, BatchedSamplerState, GeneratorParams, Config,
+// State, PositionInputs, or KeyValueCache). Dynamically loaded add-ons must report this exact version
+// before the host can safely call through the C++ interface.
 // Version 15: DeviceInterface gained AllocatePinnedHost, CopyDeviceToHost and CopyHostToDevice.
 // Version 16: DeviceInterface gained SelectDevice.
 // Version 17: Config::Model gained the qwen38_graph member, which changed the layouts of Config::Model and Config.
@@ -250,7 +278,8 @@ struct StateUpdateReplayDesc {
 // Version 21: Config::Engine::DynamicBatching gained host/device media budgets, changing Config's layout.
 // Version 22: Config's decoder/drafter layouts gained GGUF initializer mappings.
 // Version 23: Config::Model::Embedding gained shared_initializers, changing the layouts of Config::Model and Config.
-inline constexpr uint32_t kDeviceInterfaceVersion = 23;
+// Version 24: State, PositionInputs, and KeyValueCache gained explicit prefill and windowed cache lifecycle methods.
+inline constexpr uint32_t kDeviceInterfaceVersion = 24;
 
 struct DeviceInterface {
   virtual ~DeviceInterface() {}

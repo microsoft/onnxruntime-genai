@@ -227,4 +227,16 @@ void SpeculativeDecodingState::SetExtraInputs(const std::vector<ExtraInput>& ext
   draft_state_->SetExtraInputs(extra_inputs);
 }
 
+void SpeculativeDecodingState::PreparePrefill(std::optional<ValidTokenRange> valid_range) {
+  State::PreparePrefill(valid_range);
+  draft_state_->PreparePrefill(valid_range);
+  target_state_->PreparePrefill(valid_range);
+}
+
+void SpeculativeDecodingState::PreparePrefillBatch(std::vector<size_t> row_valid_lengths) {
+  draft_state_->PreparePrefillBatch(row_valid_lengths);
+  target_state_->PreparePrefillBatch(row_valid_lengths);
+  State::PreparePrefillBatch(std::move(row_valid_lengths));
+}
+
 }  // namespace Generators
