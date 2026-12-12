@@ -1168,6 +1168,10 @@ std::optional<MarianExtractedLmHead> TryExtractMarianShortlistLmHead(
     const std::string& mm_out = in1_init ? tail_node.inputs[0] : tail_node.inputs[1];
     bias_init_name = in1_init ? tail_node.inputs[1] : tail_node.inputs[0];
     if (consumer_count[mm_out] != 1) return std::nullopt;
+    if (std::any_of(outputs.begin(), outputs.end(),
+                    [&](const auto& out) { return out.first == mm_out; })) {
+      return std::nullopt;
+    }
     auto mmit = producer_idx.find(mm_out);
     if (mmit == producer_idx.end()) return std::nullopt;
     add_idx = tail_it->second;

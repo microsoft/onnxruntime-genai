@@ -446,7 +446,7 @@ DeviceSpan<float> MarianState::Run(int current_length, DeviceSpan<int32_t>& next
           for (size_t b = 0; b < batch_size; ++b) {
             const auto row_src = extended_cpu_span.subspan(b * dst_width, dst_width);
             for (int32_t tok : row_src) {
-              if (tok < 0 || static_cast<int64_t>(tok) >= sl.vocab_size) continue;
+              if (tok < 0 || tok == pad_token_id || static_cast<int64_t>(tok) >= sl.vocab_size) continue;
               const size_t byte_i = static_cast<size_t>(tok) >> 3u;
               const uint8_t bit_m = static_cast<uint8_t>(1u << (static_cast<uint32_t>(tok) & 7u));
               if ((active_shortlist_->bitset[byte_i] & bit_m) == 0 && seen_extra.insert(tok).second) {
@@ -484,8 +484,10 @@ DeviceSpan<float> MarianState::Run(int current_length, DeviceSpan<int32_t>& next
         if (model_.config_->model.decoder.run_options.has_value()) {
           State::SetRunOptions(model_.config_->model.decoder.run_options.value());
         }
+        // Reset first_run_ after encoder ClearIO() so ExtraOutputs::Add() re-anchors
+        // extra_outputs_start_ after the shortlisted decoder's bound outputs.
+        first_run_ = true;
         State::Run(*active_shortlist_session_);
-        first_run_ = false;
         return ComputeShortlistedLogits();
       }
     }
