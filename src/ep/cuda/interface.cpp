@@ -19,6 +19,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <dxgi1_4.h>
 #include <psapi.h>
 #else
 #include <dlfcn.h>
@@ -1155,6 +1156,64 @@ struct CudaInterfaceImplBase : DeviceInterface {
   void GetAvailableMemory(size_t& free_bytes, size_t& total_bytes) override {
     UseBoundDevice();
     CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+  }
+
+  std::optional<DedicatedDeviceMemory> GetDedicatedMemoryInfo() noexcept override {
+#if defined(_WIN32)
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, EffectiveDeviceId()) != cudaSuccess || prop.luidDeviceNodeMask == 0) {
+      static_cast<void>(cudaGetLastError());
+      return std::nullopt;
+    }
+    LUID luid{};
+    static_assert(sizeof(prop.luid) == sizeof(luid));
+    std::memcpy(&luid, prop.luid, sizeof(luid));
+
+    HMODULE dxgi_mod = LoadLibraryW(L"dxgi.dll");
+    if (!dxgi_mod) return std::nullopt;
+    struct ModuleGuard {
+      HMODULE h;
+      ~ModuleGuard() {
+        if (h) FreeLibrary(h);
+      }
+    } mod_guard{dxgi_mod};
+
+    using FnCreateDXGIFactory1 = HRESULT(WINAPI*)(REFIID, void**);
+    auto create_factory = reinterpret_cast<FnCreateDXGIFactory1>(GetProcAddress(dxgi_mod, "CreateDXGIFactory1"));
+    if (!create_factory) return std::nullopt;
+
+    IDXGIFactory4* factory = nullptr;
+    if (FAILED(create_factory(__uuidof(IDXGIFactory4), reinterpret_cast<void**>(&factory))) || !factory) {
+      return std::nullopt;
+    }
+    IDXGIAdapter1* adapter = nullptr;
+    std::optional<DedicatedDeviceMemory> dedicated;
+    if (SUCCEEDED(factory->EnumAdapterByLuid(luid, __uuidof(IDXGIAdapter1), reinterpret_cast<void**>(&adapter))) &&
+        adapter) {
+      DXGI_ADAPTER_DESC1 desc{};
+      if (SUCCEEDED(adapter->GetDesc1(&desc)) && desc.DedicatedVideoMemory > 0) {
+        dedicated = DedicatedDeviceMemory{static_cast<size_t>(desc.DedicatedVideoMemory), std::nullopt};
+        // cudaMemGetInfo's usage spans local and shared memory, so the free dedicated memory is the OS budget of the
+        // device-local segment minus its current usage, and stays unknown if that segment cannot be queried.
+        IDXGIAdapter3* adapter3 = nullptr;
+        if (SUCCEEDED(adapter->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&adapter3))) &&
+            adapter3) {
+          DXGI_QUERY_VIDEO_MEMORY_INFO local{};
+          if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local))) {
+            const uint64_t free_local = local.Budget > local.CurrentUsage ? local.Budget - local.CurrentUsage : 0;
+            dedicated->available_bytes =
+                static_cast<size_t>(std::min<uint64_t>(free_local, desc.DedicatedVideoMemory));
+          }
+          adapter3->Release();
+        }
+      }
+      adapter->Release();
+    }
+    factory->Release();
+    return dedicated;
+#else
+    return std::nullopt;
+#endif
   }
 
   struct DriverVmmTable {

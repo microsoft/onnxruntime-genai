@@ -1765,48 +1765,16 @@ def build_target_model_proto(
                         axis=-1,
                     ),
                     helper.make_node(
-                        "RMSNormRotary",
-                        [
-                            f"node_GuardedDSA_{dsa_idx}/QsaProjPrep/q_4d/q_only_4d",
-                            f"v_model.layers.{i}.self_attn.q_norm.Add_{base + 47}.folded",
-                            "position_ids",
-                            "model.rotary_emb.cos_cache",
-                            "model.rotary_emb.sin_cache",
-                        ],
-                        [f"v_model.layers.{i}.self_attn.RotaryEmbedding_{base + 73}"],
-                        name=f"node_GuardedDSA_{dsa_idx}/QsaProjPrep/RMSNormRotaryQ",
-                        domain="com.microsoft",
-                        epsilon=1e-6,
-                        flatten_batch=0,
-                        input_start=0,
-                        input_width=qsa_dh,
-                        rotary_embedding_dim=64,
-                        use_fp32_arithmetic=1,
+                        "Reshape",
+                        [f"node_GuardedDSA_{dsa_idx}/QsaProjPrep/q_4d/q_only_4d", "const_attn_6144_shape"],
+                        [f"node_GuardedDSA_{dsa_idx}/QsaProjPrep/q_only_3d"],
+                        name=f"node_GuardedDSA_{dsa_idx}/QsaProjPrep/ReshapeQ3D",
                     ),
                     helper.make_node(
                         "Reshape",
-                        [f"merged_proj.{mp_base}.out.k_{qsa_kv_dim}", "contrib_const_k_4d"],
-                        [f"node_GuardedDSA_{dsa_idx}/QsaProjPrep/k_4d"],
-                        name=f"node_GuardedDSA_{dsa_idx}/QsaProjPrep/ReshapeK4D",
-                    ),
-                    helper.make_node(
-                        "RMSNormRotary",
-                        [
-                            f"node_GuardedDSA_{dsa_idx}/QsaProjPrep/k_4d",
-                            f"v_model.layers.{i}.self_attn.k_norm.Add_{base + 61}.folded",
-                            "position_ids",
-                            "model.rotary_emb.cos_cache",
-                            "model.rotary_emb.sin_cache",
-                        ],
-                        [f"v_model.layers.{i}.self_attn.RotaryEmbedding_{base + 74}"],
-                        name=f"node_GuardedDSA_{dsa_idx}/QsaProjPrep/RMSNormRotaryK",
-                        domain="com.microsoft",
-                        epsilon=1e-6,
-                        flatten_batch=0,
-                        input_start=0,
-                        input_width=qsa_dh,
-                        rotary_embedding_dim=64,
-                        use_fp32_arithmetic=1,
+                        [f"node_GuardedDSA_{dsa_idx}/QsaProjPrep/q_4d/gate_only_4d", "const_attn_6144_shape"],
+                        [f"node_GuardedDSA_{dsa_idx}/SigmoidGateMul/gate_3d"],
+                        name=f"node_GuardedDSA_{dsa_idx}/SigmoidGateMul/ReshapeGate3D",
                     ),
                     helper.make_node(
                         "Reshape",
@@ -1859,8 +1827,8 @@ def build_target_model_proto(
                     helper.make_node(
                         "DynamicSparseAttention",
                         [
-                            f"v_model.layers.{i}.self_attn.RotaryEmbedding_{base + 73}",
-                            f"v_model.layers.{i}.self_attn.RotaryEmbedding_{base + 74}",
+                            f"node_GuardedDSA_{dsa_idx}/QsaProjPrep/q_only_3d",
+                            f"merged_proj.{mp_base}.out.k_{qsa_kv_dim}",
                             v_out,
                             f"past_key_values.{i}.key",
                             f"past_key_values.{i}.value",
@@ -1870,48 +1838,30 @@ def build_target_model_proto(
                             f"capture.{i}.selected_counts",
                             "capture.seqlens_k",
                             "contrib_const_dsa_total_seq",
-                            "",
-                            "",
-                            "",
-                            "",
-                            "",
+                            "model.rotary_emb.cos_cache",
+                            "model.rotary_emb.sin_cache",
+                            "position_ids",
+                            f"v_model.layers.{i}.self_attn.q_norm.Add_{base + 47}.folded",
+                            f"v_model.layers.{i}.self_attn.k_norm.Add_{base + 61}.folded",
                             "",
                             "committed_length",
                             f"node_GuardedDSA_{dsa_idx}_k_scale",
                             f"node_GuardedDSA_{dsa_idx}_v_scale",
+                            f"node_GuardedDSA_{dsa_idx}/SigmoidGateMul/gate_3d",
                         ],
                         [
-                            f"v_model.layers.{i}.self_attn.DynamicSparseAttention_{base + 95}_0",
+                            f"v_model.layers.{i}.self_attn.Mul_{base + 98}",
                             f"present.{i}.key",
                             f"present.{i}.value",
                             f"validation.{val_idx}.present.{i}.key",
                         ],
                         name=f"node_GuardedDSA_{dsa_idx}",
                         domain="com.microsoft",
+                        do_rotary=1,
                         kv_num_heads=qsa_hkv,
                         num_heads=qsa_hq,
+                        qk_norm_epsilon=1e-6,
                         scale=qsa_scale,
-                    ),
-                    helper.make_node(
-                        "Reshape",
-                        [f"node_GuardedDSA_{dsa_idx}/QsaProjPrep/q_4d/gate_only_4d", "const_attn_6144_shape"],
-                        [f"node_GuardedDSA_{dsa_idx}/SigmoidGateMul/gate_3d"],
-                        name=f"node_GuardedDSA_{dsa_idx}/SigmoidGateMul/ReshapeGate3D",
-                    ),
-                    helper.make_node(
-                        "Sigmoid",
-                        [f"node_GuardedDSA_{dsa_idx}/SigmoidGateMul/gate_3d"],
-                        [f"node_GuardedDSA_{dsa_idx}/SigmoidGateMul/gate_sig"],
-                        name=f"node_GuardedDSA_{dsa_idx}/SigmoidGateMul/SigmoidGate",
-                    ),
-                    helper.make_node(
-                        "Mul",
-                        [
-                            f"v_model.layers.{i}.self_attn.DynamicSparseAttention_{base + 95}_0",
-                            f"node_GuardedDSA_{dsa_idx}/SigmoidGateMul/gate_sig",
-                        ],
-                        [f"v_model.layers.{i}.self_attn.Mul_{base + 98}"],
-                        name=f"node_GuardedDSA_{dsa_idx}/SigmoidGateMul/MulGate",
                     ),
                     helper.make_node(
                         "MatMulNBits",
@@ -2407,7 +2357,6 @@ def build_target_model_proto(
         numpy_helper.from_array(np.array([-1, idx_qk_dim], dtype=np.int64), name="capture.indexer_qk_shape"),
         numpy_helper.from_array(np.array([hc_dim, h_dim], dtype=np.int64), name="skinny_gemm/4.0/split_lengths"),
         numpy_helper.from_array(np.array([0, 0, qsa_hq, 2 * qsa_dh], dtype=np.int64), name="contrib_const_q_4d"),
-        numpy_helper.from_array(np.array([0, 0, qsa_hkv, qsa_dh], dtype=np.int64), name="contrib_const_k_4d"),
         numpy_helper.from_array(np.array([eff_dsa_total_seq], dtype=np.int32), name="contrib_const_dsa_total_seq"),
         numpy_helper.from_array(
             np.array([gdn_qkv_dim, gdn_z_dim, gdn_hv, gdn_hv], dtype=np.int64), name="contrib_const_split_gdn"
@@ -2547,10 +2496,19 @@ def build_ple_int8_from_hf(
     *,
     arch: TargetArchSpec = DEFAULT_TARGET_ARCH,
     ple_scale: float | None = None,
+    num_files: int = 1,
+    shard_align: int = 65536,
 ) -> None:
-    """Quantize all 128 PLE n-gram shards from `hf_loader` to `ple/ple_int8_00..09.data` and write `ple_table.txt`."""
-    ple_dir = out_dir / "ple"
-    ple_dir.mkdir(parents=True, exist_ok=True)
+    """Quantize all 128 PLE n-gram shards from `hf_loader` to INT8 `.data` file(s) and write `ple_table.txt`.
+
+    Defaults to a single 64 KiB-aligned `ple_int8.data` file (`num_files=1`, `shard_align=65536`) for optimal
+    Windows `MapViewOfFile` / Linux page / NVMe SSD read alignment. Pass `num_files=10` for the legacy
+    `ple/ple_int8_00..09.data` layout.
+    """
+    if not (1 <= num_files <= 128):
+        raise ValueError(f"num_files must be between 1 and 128, got {num_files}")
+    if num_files > 1:
+        (out_dir / "ple").mkdir(parents=True, exist_ok=True)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     ple_layer = arch.ple_layer_id
     ple_pfx = f"model.language_model.layers.{ple_layer}.ple.ple_embedding"
@@ -2591,7 +2549,8 @@ def build_ple_int8_from_hf(
         "offset " + " ".join(str(x) for x in offsets),
     ]
 
-    shards_per_file = [13] * 8 + [12] * 2
+    base_count, rem = divmod(128, num_files)
+    shards_per_file = [base_count + (1 if idx < rem else 0) for idx in range(num_files)]
     file_idx = 0
     in_file_count = 0
     cur_f = None
@@ -2602,7 +2561,7 @@ def build_ple_int8_from_hf(
     try:
         for s in range(128):
             if cur_f is None:
-                cur_rel = f"ple/ple_int8_{file_idx:02d}.data"
+                cur_rel = "ple_int8.data" if num_files == 1 else f"ple/ple_int8_{file_idx:02d}.data"
                 cur_f = open(out_dir / cur_rel, "wb")  # noqa: SIM115
                 cur_off = 0
                 in_file_count = 0
@@ -2614,11 +2573,21 @@ def build_ple_int8_from_hf(
             rows, _width = int(t.shape[0]), int(t.shape[1])
             q_i8 = torch.round(t.float() * inv_scale).clamp(-127.0, 127.0).to(torch.int8).cpu().numpy()
             raw_bytes = q_i8.tobytes()
+            if shard_align > 1:
+                pad = (shard_align - (cur_off % shard_align)) % shard_align
+                if pad > 0:
+                    cur_f.write(b"\x00" * pad)
+                    cur_off += pad
             cur_f.write(raw_bytes)
             lines.append(f"shard {cur_rel} {cur_off} {rows}")
             cur_off += len(raw_bytes)
             in_file_count += 1
             if in_file_count == shards_per_file[file_idx]:
+                if shard_align > 1:
+                    tail_pad = (shard_align - (cur_off % shard_align)) % shard_align
+                    if tail_pad > 0:
+                        cur_f.write(b"\x00" * tail_pad)
+                        cur_off += tail_pad
                 cur_f.close()
                 cur_f = None
                 file_idx += 1

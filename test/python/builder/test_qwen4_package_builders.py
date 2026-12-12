@@ -668,9 +668,11 @@ def test_procedural_graph_builders_emit_complete_onnx_models_without_templates(b
     assert len(df_m.graph.node) == 310
     assert [o.name for o in df_m.graph.output[:2]] == ["draft_candidate_ids", "draft_scores"]
 
-    # 3. Procedural 48-layer model.onnx
+    # 3. Procedural 48-layer model.onnx (12 QSA layers emit fused DSA directly, -48 nodes vs unfused 958)
     target_m = gb.build_target_model_proto({}, {})
-    assert len(target_m.graph.node) == 958
+    assert len(target_m.graph.node) == 910
+    assert sum(n.op_type == "DynamicSparseAttention" for n in target_m.graph.node) == 12
+    assert sum(n.op_type == "RMSNormRotary" for n in target_m.graph.node) == 0
     assert len(builders.pkg.qmoe_nodes(target_m)) == 48
     assert sum(n.op_type == "RouterGateUpProj" for n in target_m.graph.node) == 48
     assert any(n.op_type == "SpeculativePrefixCommit" for n in target_m.graph.node)
@@ -1922,6 +1924,8 @@ def test_precision_build_from_base_package_keeps_its_bank_metadata_intact(builde
             "dp23",
             "--rotary-cache-dtype",
             "fp32",
+            "--external-data-layout",
+            "separate",
         ]
     )
     assert rc == 0
@@ -2495,7 +2499,7 @@ def test_precision_conversion_updates_bank_metadata_and_supports_fp32_position_r
             )
     _write_safetensors_file(hf_dir / "model.safetensors", idx_tensors)
 
-    pcfg = po.PrecisionConfig(indexer_dtype="fp32", rotary_cache_dtype="fp32")
+    pcfg = po.PrecisionConfig(indexer_dtype="fp32", rotary_cache_dtype="fp32", external_data_layout="separate")
     po.apply_precision_config_to_package(pkg_dir, pcfg, hf_dir=hf_dir)
 
     reloaded_locs, reloaded_emb = gb.load_bank_metadata_from_dir(pkg_dir)
@@ -2692,6 +2696,20 @@ def test_qwen4_35b_a3b_arch_spec_and_graph_shapes(builders, tmp_path):
     assert all(helper.get_attribute_value(next(a for a in n.attribute if a.name == "k")) == 8 for n in qmoe_list)
     assert len(dsa_list) == 10
     assert all(helper.get_attribute_value(next(a for a in n.attribute if a.name == "num_heads")) == 16 for n in dsa_list)
+    assert [n for n in target_proto.graph.node if n.op_type == "RMSNormRotary"] == []
+    assert [n for n in target_proto.graph.node if n.name.endswith("/SigmoidGate")] == []
+    assert [n for n in target_proto.graph.node if n.name.endswith("/MulGate") and "GuardedDSA" in n.name] == []
+    for dsa in dsa_list:
+        attrs = {a.name: helper.get_attribute_value(a) for a in dsa.attribute}
+        assert attrs["do_rotary"] == 1
+        assert abs(attrs["qk_norm_epsilon"] - 1e-6) < 1e-12
+        assert len(dsa.input) == 21
+        assert dsa.input[11] == "model.rotary_emb.cos_cache"
+        assert dsa.input[12] == "model.rotary_emb.sin_cache"
+        assert dsa.input[13] == "position_ids"
+        assert dsa.input[14].endswith(".folded") and "q_norm" in dsa.input[14]
+        assert dsa.input[15].endswith(".folded") and "k_norm" in dsa.input[15]
+        assert dsa.input[20].endswith("/SigmoidGateMul/gate_3d")
     out_shapes = {
         o.name: [d.dim_param or d.dim_value for d in o.type.tensor_type.shape.dim] for o in target_proto.graph.output
     }
@@ -2943,6 +2961,348 @@ def test_base_pkg_recovers_qwen4_arch_from_package(builders, tmp_path):
     assert pkg._recover_base_pkg_arch(bank, empty_model, None, None) == (arch, df_arch)
 
 
+def test_fuse_dsa_qknorm_rotary_gate_and_precision_preserves_output_gate(builders, tmp_path):
+    prec = import_precision_options()
+    g = helper.make_graph(
+        [
+            helper.make_node("Reshape", ["q_gate", "c_q4d"], ["q_4d"], name="node_GuardedDSA_4/QsaProjPrep/ReshapeQ4D"),
+            helper.make_node(
+                "Split",
+                ["q_4d", "c_split"],
+                ["q_only_4d", "gate_only_4d"],
+                name="node_GuardedDSA_4/QsaProjPrep/ReshapeQ4D/SplitQGate",
+                axis=-1,
+            ),
+            helper.make_node(
+                "RMSNormRotary",
+                ["q_only_4d", "q_norm", "position_ids", "cos", "sin"],
+                ["q_rot"],
+                name="node_GuardedDSA_4/QsaProjPrep/RMSNormRotaryQ",
+                domain="com.microsoft",
+                epsilon=1e-6,
+                rotary_embedding_dim=64,
+            ),
+            helper.make_node("Reshape", ["k_3d", "c_k4d"], ["k_4d"], name="node_GuardedDSA_4/QsaProjPrep/ReshapeK4D"),
+            helper.make_node(
+                "RMSNormRotary",
+                ["k_4d", "k_norm", "position_ids", "cos", "sin"],
+                ["k_rot"],
+                name="node_GuardedDSA_4/QsaProjPrep/RMSNormRotaryK",
+                domain="com.microsoft",
+                epsilon=1e-6,
+                rotary_embedding_dim=64,
+            ),
+            helper.make_node(
+                "DynamicSparseAttention",
+                [
+                    "q_rot", "k_rot", "v_3d", "pk", "pv", "", "", "idx", "cnt", "seqk", "tseq",
+                    "", "", "", "", "", "", "clen", "k_sc", "v_sc",
+                ],
+                ["dsa_out", "prk", "prv", "val"],
+                name="node_GuardedDSA_4",
+                domain="com.microsoft",
+                kv_num_heads=2,
+                num_heads=16,
+                scale=0.0625,
+            ),
+            helper.make_node(
+                "Reshape", ["gate_only_4d", "c_3d"], ["gate_3d"], name="node_GuardedDSA_4/SigmoidGateMul/ReshapeGate3D"
+            ),
+            helper.make_node("Sigmoid", ["gate_3d"], ["gate_sig"], name="node_GuardedDSA_4/SigmoidGateMul/SigmoidGate"),
+            helper.make_node("Mul", ["dsa_out", "gate_sig"], ["final_out"], name="node_GuardedDSA_4/SigmoidGateMul/MulGate"),
+        ],
+        "dsa_fuse_test",
+        [
+            helper.make_tensor_value_info(name, elem, ["n"])
+            for name, elem in (
+                ("q_gate", TensorProto.FLOAT16),
+                ("k_3d", TensorProto.FLOAT16),
+                ("v_3d", TensorProto.FLOAT16),
+                ("pk", TensorProto.INT8),
+                ("pv", TensorProto.INT8),
+                ("idx", TensorProto.INT32),
+                ("cnt", TensorProto.INT32),
+                ("seqk", TensorProto.INT32),
+                ("tseq", TensorProto.INT32),
+                ("clen", TensorProto.INT32),
+                ("k_sc", TensorProto.FLOAT),
+                ("v_sc", TensorProto.FLOAT),
+                ("position_ids", TensorProto.INT64),
+                ("cos", TensorProto.FLOAT),
+                ("sin", TensorProto.FLOAT),
+                ("q_norm", TensorProto.FLOAT),
+                ("k_norm", TensorProto.FLOAT),
+            )
+        ],
+        [helper.make_tensor_value_info("final_out", TensorProto.FLOAT16, ["n"])],
+        initializer=[
+            numpy_helper.from_array(np.array([0, 0, 16, 512], dtype=np.int64), name="c_q4d"),
+            numpy_helper.from_array(np.array([256, 256], dtype=np.int64), name="c_split"),
+            numpy_helper.from_array(np.array([0, 0, 2, 256], dtype=np.int64), name="c_k4d"),
+            numpy_helper.from_array(np.array([0, 0, 4096], dtype=np.int64), name="c_3d"),
+        ],
+    )
+    model = helper.make_model(g, opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("com.microsoft", 1)])
+    # The fixture is a legacy graph: the output-gate Reshape is emitted after the attention node.
+    gate_reshape_name = "node_GuardedDSA_4/SigmoidGateMul/ReshapeGate3D"
+    names = [n.name for n in model.graph.node]
+    assert names.index(gate_reshape_name) > names.index("node_GuardedDSA_4")
+    fused = prec.fuse_dsa_qknorm_rotary_gate(model)
+    assert fused == 1
+    names = [n.name for n in model.graph.node]
+    assert names.index(gate_reshape_name) < names.index("node_GuardedDSA_4")
+    onnx.checker.check_model(model)
+    model_path = tmp_path / "fused.onnx"
+    onnx.save(model, str(model_path))
+    reloaded = onnx.load(str(model_path))
+    onnx.checker.check_model(reloaded)
+    produced = {i.name for i in reloaded.graph.input} | {i.name for i in reloaded.graph.initializer}
+    for node in reloaded.graph.node:
+        assert all(not x or x in produced for x in node.input), node.name
+        produced.update(node.output)
+    model = reloaded
+    assert [n for n in model.graph.node if n.op_type in ("RMSNormRotary", "Sigmoid", "Mul")] == []
+    assert "c_k4d" not in {i.name for i in model.graph.initializer}
+    dsa = next(n for n in model.graph.node if n.op_type == "DynamicSparseAttention")
+    attrs = {a.name: helper.get_attribute_value(a) for a in dsa.attribute}
+    assert attrs["do_rotary"] == 1
+    assert abs(attrs["qk_norm_epsilon"] - 1e-6) < 1e-12
+    assert list(dsa.input) == [
+        "node_GuardedDSA_4/QsaProjPrep/q_only_3d", "k_3d", "v_3d", "pk", "pv", "", "", "idx", "cnt", "seqk", "tseq",
+        "cos", "sin", "position_ids", "q_norm", "k_norm", "", "clen", "k_sc", "v_sc", "gate_3d",
+    ]
+    assert dsa.output[0] == "final_out"
+
+
+def _make_consolidation_fixture_package(pkg_dir: Path) -> dict[str, bytes]:
+    """Synthetic multi-file package: 2 target .data files, 2 dflash2 .data files, embedding.onnx.data, 2 PLE files.
+
+    `dflash2_lmhead.data` is also referenced by `embedding.onnx` and `weights_pool.txt`, besides the drafter.
+    """
+    pkg_dir.mkdir()
+    (pkg_dir / "ple").mkdir()
+    blobs = {
+        "wa": bytes(range(64)) * 4,
+        "wb": bytes(range(64, 128)) * 4,
+        "df1": b"\x33" * 256,
+        "df2": b"\x55" * 192,
+        "emb": b"\x77" * 512,
+    }
+    (pkg_dir / "dense_a.data").write_bytes(blobs["wa"])
+    (pkg_dir / "qmoe_b.data").write_bytes(blobs["wb"])
+    (pkg_dir / "dflash2.onnx.data").write_bytes(blobs["df1"])
+    (pkg_dir / "dflash2_lmhead.data").write_bytes(b"\x00" * 64 + blobs["df2"])
+    (pkg_dir / "embedding.onnx.data").write_bytes(blobs["emb"])
+
+    def _ext_tensor(name: str, loc: str, off: int, ln: int) -> TensorProto:
+        t = TensorProto(name=name, data_type=TensorProto.UINT8, dims=[ln], data_location=TensorProto.EXTERNAL)
+        for k, v in (("location", loc), ("offset", str(off)), ("length", str(ln))):
+            e = t.external_data.add()
+            e.key, e.value = k, v
+        return t
+
+    def _model(name: str, inits: list[TensorProto]) -> onnx.ModelProto:
+        return helper.make_model(
+            helper.make_graph(
+                [helper.make_node("Identity", [inits[0].name], ["out"])],
+                name,
+                [],
+                [helper.make_tensor_value_info("out", TensorProto.UINT8, ["n"])],
+                initializer=inits,
+            )
+        )
+
+    n = {k: len(v) for k, v in blobs.items()}
+    onnx.save(
+        _model("target", [_ext_tensor("wa", "dense_a.data", 0, n["wa"]), _ext_tensor("wb", "qmoe_b.data", 0, n["wb"])]),
+        str(pkg_dir / "model.onnx"),
+    )
+    onnx.save(
+        _model(
+            "df",
+            [
+                _ext_tensor("df1", "dflash2.onnx.data", 0, n["df1"]),
+                _ext_tensor("df2", "dflash2_lmhead.data", 64, n["df2"]),
+                _ext_tensor("shared_wb", "qmoe_b.data", 0, n["wb"]),
+            ],
+        ),
+        str(pkg_dir / "dflash2.onnx"),
+    )
+    onnx.save(
+        _model(
+            "emb",
+            [
+                _ext_tensor("emb", "embedding.onnx.data", 0, n["emb"]),
+                _ext_tensor("tied_df2", "dflash2_lmhead.data", 64, n["df2"]),
+            ],
+        ),
+        str(pkg_dir / "embedding.onnx"),
+    )
+    (pkg_dir / "weights_pool.txt").write_text(
+        f"qwen4_weights_pool 1\npool 0 2 0 {n['wb']} 1 {n['wb']} qmoe_b.data\n"
+        f"pool 1 2 64 {n['df2']} 1 {n['df2']} dflash2_lmhead.data\nsession target wb 0\n",
+        encoding="utf-8",
+    )
+
+    blobs["ple0"] = bytes(range(128)) * 3  # 3 rows x 128B
+    blobs["ple1"] = bytes(range(128, 256)) * 2  # 2 rows x 128B
+    (pkg_dir / "ple" / "ple_int8_00.data").write_bytes(blobs["ple0"])
+    (pkg_dir / "ple" / "ple_int8_01.data").write_bytes(blobs["ple1"])
+    (pkg_dir / "ple_table.txt").write_text(
+        "qwen4_ple_table 1\nn_heads 1\nhead_dim 128\nheads_per_ngram 1\neos 0\nscale -0.01\n"
+        "mult 1 1 1 0\nvocab 5\noffset 0\n"
+        "shard ple/ple_int8_00.data 0 3\n"
+        "shard ple/ple_int8_01.data 0 2\n",
+        encoding="utf-8",
+    )
+    return blobs
+
+
+def _ext_locations(model_path: Path) -> dict[str, dict[str, str]]:
+    m = onnx.load(str(model_path), load_external_data=False)
+    return {t.name: {kv.key: kv.value for kv in t.external_data} for t in m.graph.initializer}
+
+
+def test_external_data_consolidation_per_model_and_ple_64k_alignment(builders, tmp_path):
+    prec = import_precision_options()
+    pkg_dir = tmp_path / "pkg"
+    blobs = _make_consolidation_fixture_package(pkg_dir)
+
+    # 1. per-model consolidation (default ON): 4 .data files total + 64 KiB aligned PLE shards
+    info_pm = prec.consolidate_package_external_data(pkg_dir, include_bank_metadata=False, ple_num_files=1)
+    assert info_pm["consolidated"] is True
+    data_files = sorted(p.relative_to(pkg_dir).as_posix() for p in pkg_dir.rglob("*.data"))
+    assert data_files == ["dflash2.onnx.data", "embedding.onnx.data", "model.onnx.data", "ple_int8.data"]
+    assert not (pkg_dir / "ple").exists()
+    assert "dflash2_lmhead.data" in info_pm["removed_files"]
+
+    # Verify PLE shard 64 KiB alignment and exact byte contents
+    ple_blob = (pkg_dir / "ple_int8.data").read_bytes()
+    assert len(ple_blob) % prec.PLE_SSD_ALIGN == 0
+    shard_lines = [ln.split() for ln in (pkg_dir / "ple_table.txt").read_text().splitlines() if ln.startswith("shard ")]
+    assert len(shard_lines) == 2
+    for (_tag, rel, off_s, rows_s), expected in zip(shard_lines, (blobs["ple0"], blobs["ple1"]), strict=True):
+        off = int(off_s)
+        assert rel == "ple_int8.data"
+        assert off % prec.PLE_SSD_ALIGN == 0
+        assert ple_blob[off : off + int(rows_s) * 128] == expected
+
+    # Each graph keeps its own weights in its own file; shared target weights stay in model.onnx.data.
+    own_files = {
+        "model.onnx": {"wa": "model.onnx.data", "wb": "model.onnx.data"},
+        "dflash2.onnx": {"df1": "dflash2.onnx.data", "df2": "dflash2.onnx.data", "shared_wb": "model.onnx.data"},
+        "embedding.onnx": {"emb": "embedding.onnx.data", "tied_df2": "dflash2.onnx.data"},
+    }
+    expected_values = {**blobs, "shared_wb": blobs["wb"], "tied_df2": blobs["df2"]}
+    for graph_name, locations in own_files.items():
+        assert {k: v["location"] for k, v in _ext_locations(pkg_dir / graph_name).items()} == locations
+        reloaded = onnx.load(str(pkg_dir / graph_name), load_external_data=True)
+        for init in reloaded.graph.initializer:
+            assert numpy_helper.to_array(init).tobytes() == expected_values[init.name], (graph_name, init.name)
+
+    # Every consumer of the folded drafter file, including the weights pool, now points into dflash2.onnx.data.
+    pool_text = (pkg_dir / "weights_pool.txt").read_text()
+    pool_lines = [ln.split() for ln in pool_text.splitlines() if ln.startswith("pool ")]
+    assert {p[-1] for p in pool_lines} == {"model.onnx.data", "dflash2.onnx.data"}
+    df_pool = next(p for p in pool_lines if p[-1] == "dflash2.onnx.data")
+    df_off = int(df_pool[3])
+    assert (pkg_dir / "dflash2.onnx.data").read_bytes()[df_off : df_off + len(blobs["df2"])] == blobs["df2"]
+
+    # 2. Verify default-ON CLI resolution and opt-out flags; the merged drafter layout is gone.
+    import argparse
+
+    ap = argparse.ArgumentParser()
+    prec.add_precision_cli_args(ap)
+    cfg_def = prec.resolve_precision_config(ap.parse_args([]))
+    assert cfg_def.consolidate_data_files is True
+    assert cfg_def.external_data_layout == "per-model"
+    assert cfg_def.effective_ple_num_files() == 1
+    assert cfg_def.wants_consolidation() is True
+    assert cfg_def.is_non_default() is False
+    with pytest.raises(SystemExit):
+        ap.parse_args(["--external-data-layout", "minimal"])
+
+    cfg_sep = prec.resolve_precision_config(ap.parse_args(["--no-consolidate-data-files"]))
+    assert cfg_sep.consolidate_data_files is False
+    assert cfg_sep.external_data_layout == "separate"
+    assert cfg_sep.effective_ple_num_files() == 10
+    assert cfg_sep.wants_consolidation() is False
+
+    cfg_ple = prec.resolve_precision_config(ap.parse_args(["--ple-num-files", "2"]))
+    assert cfg_ple.effective_ple_num_files() == 2
+    assert prec.resolve_ple_relayout_count(cfg_ple.external_data_layout, cfg_ple.ple_num_files) == 2
+
+
+def test_external_data_consolidation_keeps_existing_data_when_staged_blob_is_corrupt(builders, tmp_path, monkeypatch):
+    prec = import_precision_options()
+    pkg_dir = tmp_path / "pkg"
+    _make_consolidation_fixture_package(pkg_dir)
+    df_data_before = (pkg_dir / "dflash2.onnx.data").read_bytes()
+    lmhead_before = (pkg_dir / "dflash2_lmhead.data").read_bytes()
+    real_append = prec.append_file_range
+
+    def corrupt_lmhead_copy(out_fd, src_path, off, length):
+        if Path(src_path).name == "dflash2_lmhead.data":
+            prec.write_all(out_fd, b"\xee" * length)
+        else:
+            real_append(out_fd, src_path, off, length)
+
+    monkeypatch.setattr(prec, "append_file_range", corrupt_lmhead_copy)
+    with pytest.raises(RuntimeError, match="does not match dflash2_lmhead.data"):
+        prec.consolidate_package_external_data(pkg_dir, include_bank_metadata=False)
+
+    assert (pkg_dir / "dflash2.onnx.data").read_bytes() == df_data_before
+    assert (pkg_dir / "dflash2_lmhead.data").read_bytes() == lmhead_before
+    assert _ext_locations(pkg_dir / "dflash2.onnx")["df2"]["location"] == "dflash2_lmhead.data"
+    assert _ext_locations(pkg_dir / "embedding.onnx")["tied_df2"]["location"] == "dflash2_lmhead.data"
+    assert "dflash2_lmhead.data" in (pkg_dir / "weights_pool.txt").read_text()
+    assert list(pkg_dir.glob("*.tmp.*")) == []
+
+
+@pytest.mark.parametrize("explicit_files", [None, 2, 3])
+def test_ple_num_files_survives_fresh_build_and_clean_export(builders, tmp_path, explicit_files):
+    pkg = builders.pkg
+    prec = import_precision_options()
+    base_pkg, pool_dir = make_synthetic_rc5_base_package(tmp_path / "src_base", num_layers=4, num_experts=8)
+    ple_rows = [bytes([r + 1]) * 128 for r in range(4)]
+    gap = b"\x00" * (65536 - 128)
+    (base_pkg / "ple" / "ple_int8_00.data").write_bytes(ple_rows[0] + gap + ple_rows[1])
+    (base_pkg / "ple" / "ple_int8_01.data").write_bytes(ple_rows[2] + gap + ple_rows[3])
+    (base_pkg / "ple_table.txt").write_text(
+        "qwen4_ple_table 1\nhead_dim 128\n"
+        "shard ple/ple_int8_00.data 0 1\nshard ple/ple_int8_00.data 65536 1\n"
+        "shard ple/ple_int8_01.data 0 1\nshard ple/ple_int8_01.data 65536 1\n",
+        encoding="utf-8",
+    )
+    base_cfg = json.loads((base_pkg / "genai_config.json").read_text(encoding="utf-8"))
+    base_cfg["model"]["qwen4_graph"]["ple_table"] = "ple_table.txt"
+    (base_pkg / "genai_config.json").write_text(json.dumps(base_cfg, indent=2) + "\n", encoding="utf-8")
+
+    ple_args = [] if explicit_files is None else ["--ple-num-files", str(explicit_files)]
+    expected_count = 1 if explicit_files is None else explicit_files
+
+    def assert_ple_layout(pkg_dir: Path) -> None:
+        shards = [ln.split() for ln in (pkg_dir / "ple_table.txt").read_text().splitlines() if ln.startswith("shard ")]
+        files = sorted({s[1] for s in shards})
+        if expected_count == 1:
+            assert files == ["ple_int8.data"]
+        else:
+            assert files == [f"ple/ple_int8_{i:02d}.data" for i in range(expected_count)]
+        for (_tag, rel, off, _rows), expected in zip(shards, ple_rows, strict=True):
+            assert int(off) % prec.PLE_SSD_ALIGN == 0
+            assert (pkg_dir / rel).read_bytes()[int(off) : int(off) + 128] == expected
+
+    fresh = tmp_path / "fresh"
+    build_args = ["--base-pkg", str(base_pkg), "--pool-dir", str(pool_dir), "--qmoe-xyz", "1,1,2", "--kl-mode", "dp23"]
+    assert pkg.main([*build_args, "--out", str(fresh), *ple_args]) == 0
+    assert_ple_layout(fresh)
+
+    exported = tmp_path / "exported"
+    assert pkg.main(["--clean-from", str(fresh), "--out", str(exported), *ple_args]) == 0
+    assert_ple_layout(exported)
+    assert_ple_layout(fresh)
+
+
 def test_clean_package_and_clean_from_strip_optional_files_and_preserve_runtime_profiles(builders, tmp_path):
     pkg = builders.pkg
     base_pkg, pool_dir = make_synthetic_rc5_base_package(tmp_path / "src_base", num_layers=4, num_experts=8)
@@ -3122,16 +3482,16 @@ def test_clean_package_and_clean_from_strip_optional_files_and_preserve_runtime_
     po = import_precision_options()
     coexist_pkg = tmp_path / "coexist_pkg"
     shutil.copytree(exported_clean, coexist_pkg)
-    # Add a synthetic external rotary cache to model.onnx + model.onnx.data so consolidation merges both 256K and YaRN slices
-    (coexist_pkg / "model.onnx.data").write_bytes(b"\x00" * 4096)
+    # Add a synthetic external rotary cache to model.onnx in a separate file so consolidation merges both 256K and YaRN slices
+    (coexist_pkg / "rotary_syn.data").write_bytes(b"\x00" * 4096)
     m_co = onnx.load(str(coexist_pkg / "model.onnx"), load_external_data=False)
-    m_co.graph.initializer.append(po.make_ext_init("model.rotary_emb.cos_cache", "model.onnx.data", 0, 256, 1, [2, 32]))
+    m_co.graph.initializer.append(po.make_ext_init("model.rotary_emb.cos_cache", "rotary_syn.data", 0, 256, 1, [2, 32]))
     m_co.graph.node.append(helper.make_node("Identity", ["model.rotary_emb.cos_cache"], ["rot_out"]))
     po.save_model_replacing(m_co, coexist_pkg / "model.onnx")
     (coexist_pkg / "weights_pool.txt").write_text(
         "qwen4_weights_pool 1\n"
-        "pool 0 1 0 256 2 2 32 model.onnx.data\n"
-        "pool 1 2 0 128 2 4 32 model.onnx.data\n"
+        "pool 0 1 0 256 2 2 32 rotary_syn.data\n"
+        "pool 1 2 0 128 2 4 32 rotary_syn.data\n"
         "session target model.rotary_emb.cos_cache 0\n"
         "session target lm_head.weight_t.qweight 1\n"
         "session dflash2 lm_head.weight_t.qweight 1\n",
@@ -3472,4 +3832,109 @@ def test_qwen4_graph_profile_overlay_accepts_legacy_alias_and_migrates_clean_con
     assert legacy_pkg_cfg["model"]["type"] == "qwen4_graph"
     assert "qwen38_graph" not in legacy_pkg_cfg["model"]
     assert legacy_pkg_cfg["model"]["qwen4_graph"]["plane_library"] == ""
+
+
+def test_load_runtime_profiles_from_json_and_qwen4_35b_defaults(builders, tmp_path):
+    """JSON runtime_profiles loader accepts genai_config.json objects or arrays, and Qwen4-35B-A3B defaults pass validation."""
+    import build_package_gguf as gguf
+
+    pkg = builders.pkg
+
+    # 1. Bundled Qwen4-35B-A3B JSON profiles are valid and mutually non-overlapping.
+    default_json = pkg.DEFAULT_QWEN4_35B_RUNTIME_PROFILES_JSON
+    assert default_json.is_file()
+    qwen4_profiles = pkg.load_runtime_profiles_from_json(default_json)
+    assert runtime_profiles_problem(qwen4_profiles) is None
+    by_id = {p["id"]: p for p in qwen4_profiles}
+    assert len(qwen4_profiles) == 5
+    assert all("is_integrated" not in p["eligibility"] for p in qwen4_profiles)
+    assert by_id["consumer-gpu-48gb"]["eligibility"]["maximum_total_device_memory_bytes"] == 64_000_000_000
+    assert by_id["consumer-gpu-48gb"]["overlay"]["engine"]["dynamic_batching"]["max_batch_size"] == 4
+    assert by_id["consumer-gpu-48gb"]["overlay"]["engine"]["dynamic_batching"]["num_blocks"] == 4106
+    assert by_id["consumer-gpu-64gb"]["eligibility"]["minimum_total_device_memory_bytes"] == 64_000_000_001
+    assert by_id["consumer-gpu-64gb"]["overlay"]["model"]["decoder"]["filename"] == "model_int8kv.onnx"
+    assert by_id["consumer-gpu-64gb"]["overlay"]["engine"]["dynamic_batching"]["max_batch_size"] == 8
+    assert by_id["consumer-gpu-64gb"]["overlay"]["engine"]["dynamic_batching"]["num_blocks"] == 8209
+
+    # 2. Loader supports both genai_config.json wrapper dict and bare JSON list, and rejects invalid inputs.
+    wrapped_path = tmp_path / "genai_config_example.json"
+    wrapped_path.write_text(json.dumps({"model": {"type": "qwen4_graph"}, "runtime_profiles": qwen4_profiles}))
+    list_path = tmp_path / "profiles_list.json"
+    list_path.write_text(json.dumps(qwen4_profiles))
+    assert pkg.load_runtime_profiles_from_json(wrapped_path) == qwen4_profiles
+    assert pkg.load_runtime_profiles_from_json(list_path) == qwen4_profiles
+
+    bad_missing = tmp_path / "missing_key.json"
+    bad_missing.write_text(json.dumps({"model": {}}))
+    with pytest.raises(ValueError, match="runtime_profiles"):
+        pkg.load_runtime_profiles_from_json(bad_missing)
+
+    bad_dup = tmp_path / "dup.json"
+    bad_dup.write_text(json.dumps([qwen4_profiles[0], qwen4_profiles[0]]))
+    with pytest.raises(ValueError, match="Duplicate"):
+        pkg.load_runtime_profiles_from_json(bad_dup)
+
+    # 3. configure_rc5_genai_config and configure_gguf_genai_config honor explicit runtime_profiles without regenerating.
+    custom = [
+        {
+            "id": "custom-spark-4x256k",
+            "eligibility": {
+                "minimum_total_device_memory_bytes": 48_000_000_001,
+                "is_integrated": True,
+            },
+            "overlay": {
+                "engine": {
+                    "dynamic_batching": {
+                        "num_blocks": 4112,
+                        "max_batch_size": 4,
+                        "max_scheduled_tokens": 8192,
+                    }
+                }
+            },
+        }
+    ]
+    cfg = pkg.default_base_genai_config()
+    pkg.configure_rc5_genai_config(cfg, has_int3_layers=False, runtime_profiles=custom)
+    assert cfg["runtime_profiles"] == custom
+
+    gcfg = pkg.default_base_genai_config()
+    gguf.configure_gguf_genai_config(gcfg, total_weight_bytes=30_000_000_000, runtime_profiles=custom)
+    assert gcfg["runtime_profiles"] == custom
+
+    # 4. Qwen4-35B-A3B arch defaults to the bundled JSON profiles instead of 80B auto-generated profiles.
+    qwen4_arch = builders.gb.TargetArchSpec(
+        vocab_size=248320,
+        hidden_size=2048,
+        num_hidden_layers=40,
+        num_attention_heads=16,
+        num_key_value_heads=2,
+        head_dim=256,
+        hc_count=4,
+        hc_lowrank=256,
+        linear_num_key_heads=16,
+        linear_key_head_dim=128,
+        linear_num_value_heads=32,
+        linear_value_head_dim=128,
+        num_experts=256,
+        num_experts_per_tok=8,
+        moe_intermediate_size=512,
+        shared_expert_intermediate_size=512,
+        ple_layer_id=1,
+        ple_embed_dim=2048,
+        ple_n_heads=16,
+        ple_head_dim=128,
+        ple_heads_per_ngram=8,
+        dflash_tap_layers=(20, 24, 28, 32, 36),
+        eos_token_id=248044,
+    )
+    cfg_35b = pkg.default_base_genai_config(arch=qwen4_arch)
+    pkg.configure_rc5_genai_config(cfg_35b, has_int3_layers=False, arch=qwen4_arch)
+    assert [p["id"] for p in cfg_35b["runtime_profiles"]] == [p["id"] for p in qwen4_profiles]
+
+    # 5. CLI parsers accept --runtime-profiles.
+    parsed_rc5 = pkg.build_parser().parse_args(["--runtime-profiles", str(wrapped_path)])
+    assert parsed_rc5.runtime_profiles == wrapped_path
+    parsed_gguf = gguf.build_arg_parser().parse_args(["--runtime-profiles", str(list_path)])
+    assert parsed_gguf.runtime_profiles == list_path
+
 

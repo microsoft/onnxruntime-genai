@@ -351,6 +351,18 @@ void QueryHostMemoryFacts(std::optional<uint64_t>& effective_host_bytes,
   ResolveHostMemoryFacts(readings, effective_host_bytes, available_host_bytes);
 }
 
+RuntimeProfileDeviceMemory ResolveRuntimeProfileDeviceMemory(
+    size_t free_bytes, size_t total_bytes, const std::optional<DedicatedDeviceMemory>& dedicated) noexcept {
+  if (!dedicated || dedicated->total_bytes == 0 || dedicated->total_bytes >= total_bytes) {
+    return {total_bytes, free_bytes};
+  }
+  RuntimeProfileDeviceMemory memory{dedicated->total_bytes, std::nullopt};
+  if (dedicated->available_bytes) {
+    memory.free_bytes = std::min<uint64_t>(*dedicated->available_bytes, dedicated->total_bytes);
+  }
+  return memory;
+}
+
 void ApplyRuntimeProfileForSelectedDevice(Config& config, DeviceInterface& device) {
   if (config.runtime_profiles.empty()) return;
   if (device.GetType() != DeviceType::CUDA) {
@@ -385,6 +397,8 @@ void ApplyRuntimeProfileForSelectedDevice(Config& config, DeviceInterface& devic
   size_t available_device_memory_bytes{};
   size_t total_device_memory_bytes{};
   device.GetAvailableMemory(available_device_memory_bytes, total_device_memory_bytes);
+  const RuntimeProfileDeviceMemory device_memory = ResolveRuntimeProfileDeviceMemory(
+      available_device_memory_bytes, total_device_memory_bytes, device.GetDedicatedMemoryInfo());
   std::optional<bool> is_integrated;
   // A forced profile is selected whatever the device facts are, so it does not need the integrated-device query, and a
   // failure of that query must not drop it.
@@ -406,9 +420,9 @@ void ApplyRuntimeProfileForSelectedDevice(Config& config, DeviceInterface& devic
   std::optional<uint64_t> available_host_bytes;
   QueryHostMemoryFacts(effective_host_bytes, available_host_bytes);
   ApplyRuntimeProfile(config, RuntimeProfileDeviceFacts{
-                                  total_device_memory_bytes,
+                                  device_memory.total_bytes,
                                   is_integrated,
-                                  available_device_memory_bytes,
+                                  device_memory.free_bytes,
                                   effective_host_bytes,
                                   available_host_bytes});
   config.runtime_profiles.clear();

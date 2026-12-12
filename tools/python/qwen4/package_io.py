@@ -1647,6 +1647,49 @@ def default_qmoe_runtime_profiles(
     ]
 
 
+def load_runtime_profiles_from_json(path: Path) -> list[dict]:
+    """Load `runtime_profiles` from a JSON file.
+
+    Accepts either a JSON object containing a `"runtime_profiles"` list (such as a `genai_config.json` or a
+    dedicated wrapper JSON file) or a top-level JSON list of runtime profile objects.
+    """
+    src = Path(path).expanduser()
+    if not src.is_file():
+        raise FileNotFoundError(f"Runtime profiles JSON file not found: {src}")
+    data = json.loads(src.read_text(encoding="utf-8"))
+    if isinstance(data, dict):
+        if "runtime_profiles" not in data:
+            raise ValueError(f"Runtime profiles JSON {src} is missing top-level 'runtime_profiles' key")
+        profiles = data["runtime_profiles"]
+    elif isinstance(data, list):
+        profiles = data
+    else:
+        raise ValueError(f"Runtime profiles JSON {src} must be a JSON object or array, got {type(data).__name__}")
+    if not isinstance(profiles, list):
+        raise ValueError(f"'runtime_profiles' in {src} must be a JSON array, got {type(profiles).__name__}")
+    seen_ids: set[str] = set()
+    validated: list[dict] = []
+    for idx, entry in enumerate(profiles):
+        if not isinstance(entry, dict):
+            raise ValueError(f"runtime_profiles[{idx}] in {src} must be a JSON object")
+        prof_id = entry.get("id")
+        if not isinstance(prof_id, str) or not prof_id.strip():
+            raise ValueError(f"runtime_profiles[{idx}] in {src} is missing a non-empty string 'id'")
+        if prof_id in seen_ids:
+            raise ValueError(f"Duplicate runtime profile id {prof_id!r} in {src}")
+        seen_ids.add(prof_id)
+        elig = entry.get("eligibility")
+        if not isinstance(elig, dict) or "minimum_total_device_memory_bytes" not in elig:
+            raise ValueError(
+                f"runtime_profiles[{idx}] ({prof_id!r}) in {src} must have an 'eligibility' object with "
+                "'minimum_total_device_memory_bytes'"
+            )
+        if not isinstance(entry.get("overlay"), dict):
+            raise ValueError(f"runtime_profiles[{idx}] ({prof_id!r}) in {src} must have an 'overlay' object")
+        validated.append(json.loads(json.dumps(entry)))
+    return validated
+
+
 CLEAN_PACKAGE_REMOVABLE_DIRS: tuple[str, ...] = ("provider",)
 CLEAN_PACKAGE_REMOVABLE_FILES: tuple[str, ...] = (
     "bank_metadata.json",
