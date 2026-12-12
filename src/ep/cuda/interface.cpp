@@ -10,6 +10,24 @@
 #include "kernels.h"
 #include "cuda_topk.h"
 #include "models/io/kv_cache.h"
+#include <cuda.h>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <psapi.h>
+#else
+#include <dlfcn.h>
+#if defined(__linux__)
+#include <link.h>
+#elif defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
+#endif
 #include <algorithm>
 #include <atomic>
 #include <cassert>
@@ -1139,6 +1157,269 @@ struct CudaInterfaceImplBase : DeviceInterface {
     CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
   }
 
+  struct DriverVmmTable {
+    using FnCuInit = CUresult(CUDAAPI*)(unsigned int);
+    using FnGetGranularity = CUresult(CUDAAPI*)(size_t*, const CUmemAllocationProp*, CUmemAllocationGranularity_flags);
+    using FnAddressReserve = CUresult(CUDAAPI*)(CUdeviceptr*, size_t, size_t, CUdeviceptr, unsigned long long);
+    using FnAddressFree = CUresult(CUDAAPI*)(CUdeviceptr, size_t);
+    using FnMemCreate = CUresult(CUDAAPI*)(CUmemGenericAllocationHandle*, size_t, const CUmemAllocationProp*,
+                                           unsigned long long);
+    using FnMemRelease = CUresult(CUDAAPI*)(CUmemGenericAllocationHandle);
+    using FnMemMap = CUresult(CUDAAPI*)(CUdeviceptr, size_t, size_t, CUmemGenericAllocationHandle, unsigned long long);
+    using FnMemUnmap = CUresult(CUDAAPI*)(CUdeviceptr, size_t);
+    using FnMemSetAccess = CUresult(CUDAAPI*)(CUdeviceptr, size_t, const CUmemAccessDesc*, size_t);
+
+    FnCuInit cu_init{};
+    FnGetGranularity get_granularity{};
+    FnAddressReserve address_reserve{};
+    FnAddressFree address_free{};
+    FnMemCreate mem_create{};
+    FnMemRelease mem_release{};
+    FnMemMap mem_map{};
+    FnMemUnmap mem_unmap{};
+    FnMemSetAccess mem_set_access{};
+    bool ok{false};
+
+    static const DriverVmmTable& Get() noexcept {
+      static const DriverVmmTable tbl = Load();
+      return tbl;
+    }
+
+    static DriverVmmTable Load() noexcept {
+      DriverVmmTable t{};
+#if defined(_WIN32)
+      HMODULE mod = GetModuleHandleA("nvcuda.dll");
+      // The driver ships in the system directory; never resolve it through the DLL search path.
+      if (!mod) mod = LoadLibraryExW(L"nvcuda.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+      if (!mod) return t;
+      auto sym = [mod](const char* n) -> void* { return reinterpret_cast<void*>(GetProcAddress(mod, n)); };
+#else
+      void* mod = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+      if (!mod) mod = dlopen("libcuda.so", RTLD_LAZY | RTLD_LOCAL);
+      if (!mod) return t;
+      auto sym = [mod](const char* n) -> void* { return dlsym(mod, n); };
+#endif
+      t.cu_init = reinterpret_cast<FnCuInit>(sym("cuInit"));
+      t.get_granularity = reinterpret_cast<FnGetGranularity>(sym("cuMemGetAllocationGranularity"));
+      t.address_reserve = reinterpret_cast<FnAddressReserve>(sym("cuMemAddressReserve"));
+      t.address_free = reinterpret_cast<FnAddressFree>(sym("cuMemAddressFree"));
+      t.mem_create = reinterpret_cast<FnMemCreate>(sym("cuMemCreate"));
+      t.mem_release = reinterpret_cast<FnMemRelease>(sym("cuMemRelease"));
+      t.mem_map = reinterpret_cast<FnMemMap>(sym("cuMemMap"));
+      t.mem_unmap = reinterpret_cast<FnMemUnmap>(sym("cuMemUnmap"));
+      t.mem_set_access = reinterpret_cast<FnMemSetAccess>(sym("cuMemSetAccess"));
+      if (t.cu_init && t.get_granularity && t.address_reserve && t.address_free && t.mem_create && t.mem_release &&
+          t.mem_map && t.mem_unmap && t.mem_set_access && t.cu_init(0) == CUDA_SUCCESS) {
+        t.ok = true;
+      }
+      return t;
+    }
+  };
+
+  virtual int EffectiveDeviceId() const noexcept {
+    return device_id_;
+  }
+
+  size_t GetVmmGranularity() const noexcept override {
+    const auto& vmm = DriverVmmTable::Get();
+    const int dev = EffectiveDeviceId();
+    if (!vmm.ok || dev < 0) return 0;
+    CUmemAllocationProp prop{};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_NONE;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id = dev;
+    size_t min_gran = 0;
+    if (vmm.get_granularity(&min_gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS || min_gran == 0) {
+      return 0;
+    }
+    size_t rec_gran = 0;
+    if (vmm.get_granularity(&rec_gran, &prop, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED) != CUDA_SUCCESS || rec_gran == 0) {
+      rec_gran = min_gran;
+    }
+    size_t gran = ((std::max(min_gran, rec_gran) + min_gran - 1) / min_gran) * min_gran;
+    constexpr size_t kPreferredPageBytes = 2ULL << 20;  // 2 MiB
+    if (gran < kPreferredPageBytes) {
+      gran = ((kPreferredPageBytes + gran - 1) / gran) * gran;
+    }
+    return gran;
+  }
+
+  void* VmmReserve(size_t bytes, size_t alignment) override {
+    const auto& vmm = DriverVmmTable::Get();
+    if (!vmm.ok || bytes == 0) return nullptr;
+    CUdeviceptr va = 0;
+    if (vmm.address_reserve(&va, bytes, alignment, 0, 0) != CUDA_SUCCESS || va == 0) {
+      return nullptr;
+    }
+    return reinterpret_cast<void*>(static_cast<uintptr_t>(va));
+  }
+
+  void VmmFree(void* va, size_t bytes) noexcept override {
+    if (!va || bytes == 0) return;
+    const auto& vmm = DriverVmmTable::Get();
+    if (!vmm.ok) return;
+    static_cast<void>(vmm.address_free(static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(va)), bytes));
+  }
+
+  bool VmmMapPage(void* page_va, size_t page_bytes, uint64_t& out_handle) override {
+    out_handle = 0;
+    const int dev = EffectiveDeviceId();
+    if (!page_va || page_bytes == 0 || dev < 0) return false;
+    const auto& vmm = DriverVmmTable::Get();
+    if (!vmm.ok) return false;
+    UseBoundDevice();
+    if (cudaSetDevice(dev) != cudaSuccess) {
+      static_cast<void>(cudaGetLastError());
+      return false;
+    }
+    static_cast<void>(cudaFree(nullptr));
+
+    CUmemAllocationProp prop{};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_NONE;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id = dev;
+
+    CUmemGenericAllocationHandle h = 0;
+    const CUdeviceptr va = static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(page_va));
+    if (vmm.mem_create(&h, page_bytes, &prop, 0) != CUDA_SUCCESS || h == 0) {
+      return false;
+    }
+    if (vmm.mem_map(va, page_bytes, 0, h, 0) != CUDA_SUCCESS) {
+      static_cast<void>(vmm.mem_release(h));
+      return false;
+    }
+    CUmemAccessDesc acc{};
+    acc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    acc.location.id = dev;
+    acc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    if (vmm.mem_set_access(va, page_bytes, &acc, 1) != CUDA_SUCCESS) {
+      static_cast<void>(vmm.mem_unmap(va, page_bytes));
+      static_cast<void>(vmm.mem_release(h));
+      return false;
+    }
+    cudaStream_t stream = GetStream();
+    if (cudaMemsetAsync(page_va, 0, page_bytes, stream) != cudaSuccess) {
+      static_cast<void>(cudaGetLastError());
+      static_cast<void>(vmm.mem_unmap(va, page_bytes));
+      static_cast<void>(vmm.mem_release(h));
+      return false;
+    }
+    out_handle = static_cast<uint64_t>(h);
+    return true;
+  }
+
+  bool VmmUnmapPage(void* page_va, size_t page_bytes, uint64_t handle) noexcept override {
+    if (!page_va || page_bytes == 0 || handle == 0) return false;
+    const auto& vmm = DriverVmmTable::Get();
+    if (!vmm.ok) return false;
+    const CUdeviceptr va = static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(page_va));
+    if (vmm.mem_unmap(va, page_bytes) != CUDA_SUCCESS) return false;
+    return vmm.mem_release(static_cast<CUmemGenericAllocationHandle>(handle)) == CUDA_SUCCESS;
+  }
+
+  using FnSetReclaim = uint64_t (*)(int, uint64_t);
+
+  static FnSetReclaim ResolveElasticMoeReclaimFn() noexcept {
+    FnSetReclaim fn = nullptr;
+#if defined(_WIN32)
+    for (const char* env_var : {"ORT_CUDA_PLUGIN_EP_PATH", "ORT_CUDA_PLUGIN_PATH"}) {
+      if (const char* env_path = std::getenv(env_var); env_path && *env_path) {
+        if (HMODULE mod = GetModuleHandleA(env_path)) {
+          if (auto p = reinterpret_cast<FnSetReclaim>(GetProcAddress(mod, "OrtCudaMoeSetDeviceElasticReclaimBytes"))) {
+            return p;
+          }
+        }
+      }
+    }
+    for (const char* mod_name :
+         {"onnxruntime_providers_cuda.dll", "onnxruntime_providers_cuda_plugin.dll", "onnxruntime.dll"}) {
+      if (HMODULE mod = GetModuleHandleA(mod_name)) {
+        if (auto p = reinterpret_cast<FnSetReclaim>(GetProcAddress(mod, "OrtCudaMoeSetDeviceElasticReclaimBytes"))) {
+          return p;
+        }
+      }
+    }
+    // Scan all loaded modules in the process so custom `--plugin` DLL filenames are also resolved.
+    DWORD needed = 0;
+    HANDLE proc = GetCurrentProcess();
+    if (K32EnumProcessModules(proc, nullptr, 0, &needed) && needed > 0) {
+      std::vector<HMODULE> mods(needed / sizeof(HMODULE) + 16);
+      DWORD actual = 0;
+      if (K32EnumProcessModules(proc, mods.data(), static_cast<DWORD>(mods.size() * sizeof(HMODULE)), &actual)) {
+        const size_t count = std::min(mods.size(), static_cast<size_t>(actual / sizeof(HMODULE)));
+        for (size_t i = 0; i < count; ++i) {
+          if (!mods[i]) continue;
+          if (auto p = reinterpret_cast<FnSetReclaim>(
+                  GetProcAddress(mods[i], "OrtCudaMoeSetDeviceElasticReclaimBytes"))) {
+            return p;
+          }
+        }
+      }
+    }
+#else
+    for (const char* env_var : {"ORT_CUDA_PLUGIN_EP_PATH", "ORT_CUDA_PLUGIN_PATH"}) {
+      if (const char* env_path = std::getenv(env_var); env_path && *env_path) {
+        if (void* mod = dlopen(env_path, RTLD_LAZY | RTLD_NOLOAD)) {
+          fn = reinterpret_cast<FnSetReclaim>(dlsym(mod, "OrtCudaMoeSetDeviceElasticReclaimBytes"));
+          dlclose(mod);
+          if (fn) return fn;
+        }
+      }
+    }
+    fn = reinterpret_cast<FnSetReclaim>(dlsym(RTLD_DEFAULT, "OrtCudaMoeSetDeviceElasticReclaimBytes"));
+    if (fn) return fn;
+    for (const char* soname :
+         {"libonnxruntime_providers_cuda.so", "libonnxruntime_providers_cuda_plugin.so",
+          "libonnxruntime_providers_cuda.dylib", "libonnxruntime_providers_cuda_plugin.dylib"}) {
+      if (void* mod = dlopen(soname, RTLD_LAZY | RTLD_NOLOAD)) {
+        fn = reinterpret_cast<FnSetReclaim>(dlsym(mod, "OrtCudaMoeSetDeviceElasticReclaimBytes"));
+        dlclose(mod);
+        if (fn) return fn;
+      }
+    }
+#if defined(__linux__)
+    dl_iterate_phdr(
+        [](struct dl_phdr_info* info, size_t /*size*/, void* data) -> int {
+          if (!info || !info->dlpi_name || !*info->dlpi_name) return 0;
+          if (void* mod = dlopen(info->dlpi_name, RTLD_LAZY | RTLD_NOLOAD)) {
+            auto sym = reinterpret_cast<FnSetReclaim>(dlsym(mod, "OrtCudaMoeSetDeviceElasticReclaimBytes"));
+            dlclose(mod);
+            if (sym) {
+              *static_cast<FnSetReclaim*>(data) = sym;
+              return 1;
+            }
+          }
+          return 0;
+        },
+        &fn);
+#elif defined(__APPLE__)
+    const uint32_t img_count = _dyld_image_count();
+    for (uint32_t i = 0; i < img_count && !fn; ++i) {
+      if (const char* name = _dyld_get_image_name(i); name && *name) {
+        if (void* mod = dlopen(name, RTLD_LAZY | RTLD_NOLOAD)) {
+          fn = reinterpret_cast<FnSetReclaim>(dlsym(mod, "OrtCudaMoeSetDeviceElasticReclaimBytes"));
+          dlclose(mod);
+        }
+      }
+    }
+#endif
+#endif
+    return fn;
+  }
+
+  bool HasElasticMoeReclaimApi() const noexcept override {
+    return ResolveElasticMoeReclaimFn() != nullptr;
+  }
+
+  uint64_t SetElasticMoeReclaimBytes(uint64_t reclaim_bytes) noexcept override {
+    const int dev = EffectiveDeviceId();
+    if (dev < 0) return 0;
+    const FnSetReclaim fn = ResolveElasticMoeReclaimFn();
+    return fn ? fn(dev, reclaim_bytes) : 0;
+  }
+
   // Cached working set for the on-device ArgMax (Top-K, k=1) path.
   std::mutex topk_mutex_;
   std::unique_ptr<cuda::TopkData> topk_data_;
@@ -1160,6 +1441,16 @@ struct CudaInterfaceImplBase : DeviceInterface {
 
 struct CudaInterfaceImpl final : CudaInterfaceImplBase {
   DeviceType GetType() const override { return DeviceType::CUDA; }
+  int EffectiveDeviceId() const noexcept override {
+    const int bound = g_stream_device_id.load(std::memory_order_acquire);
+    if (bound >= 0) return bound;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+      static_cast<void>(cudaGetLastError());
+      return 0;
+    }
+    return dev;
+  }
   std::optional<bool> GetIsIntegrated(std::string& error) override {
     int integrated{};
     const auto result = cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, 0);

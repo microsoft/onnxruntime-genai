@@ -8,6 +8,7 @@
 #include "../models/preprocessing/genai_tokenizer.h"
 #include "../models/preprocessing/multi_modal_processor.h"
 #include "../models/preprocessing/processor.h"
+#include "../models/cpu_embedding.h"
 #include "../stop_string_controller.h"
 #include "../stop_string_matcher.h"
 #include "decoders/varlen_decoder_io.h"
@@ -263,6 +264,10 @@ Engine::Engine(std::shared_ptr<Model> model, EngineDependencies dependencies)
     dflash2_rng_checkpoints_.reserve(max_batch_size);
   }
   WarnOnClampedDraftWidth();
+  if (auto decoder_model = std::dynamic_pointer_cast<DecoderOnly_Model>(model_);
+      decoder_model && decoder_model->cpu_embedding_) {
+    decoder_model->cpu_embedding_->InitializeGpuPlacement(*decoder_model, GetOrtEnv());
+  }
 }
 
 void Engine::WarnOnClampedDraftWidth() const {
@@ -384,6 +389,31 @@ void Engine::PrepareDflash2Feeds(const StepPlan& plan,
     // The committed length this step ends at: the accepted prefix plus the token just sampled.
     const int64_t length_after_step = static_cast<int64_t>(first_position + valid_rows) +
                                       (results[i].token_appended ? 1 : 0);
+    // For a windowed ring drafter without prefix checkpoints, prefill rows earlier than
+    // (prompt_end - context_window) will be completely overwritten in the ring before the first
+    // draft proposal; skip or trim them so multi-chunk prompts only ingest the final window.
+    // Only a draft-eligible request of a drafter that can rejoin mid-sequence is released here:
+    // any other request could not be admitted again at the trimmed position.
+    const size_t win = dflash2_drafter_->RejoinContextWindow();
+    if (feed.draft_eligible && win > 0 && !results[i].token_appended &&
+        !dflash2_prefix_checkpoints_enabled_ && !feed.prefix_checkpoint &&
+        !dflash2_drafter_->UsesTargetBlockTables()) {
+      const size_t prompt_end = static_cast<size_t>(
+          std::max<int64_t>(0, entry.request->CurrentSequenceLength()));
+      if (prompt_end >= first_position + valid_rows && prompt_end - first_position > win) {
+        const size_t window_start = prompt_end - win;
+        if (first_position + valid_rows <= window_start) {
+          dflash2_drafter_->Release(feed.request);
+          feed.draft_eligible = false;
+        } else if (window_start > first_position) {
+          dflash2_drafter_->Release(feed.request);
+          const size_t drop = window_start - first_position;
+          feed.first_position += drop;
+          feed.aux_row_begin += drop;
+          feed.aux_row_count -= drop;
+        }
+      }
+    }
     const size_t sequence_limit = entry.request->MaxSessionTokens();
     const size_t remaining_turn_tokens = entry.request->RemainingTurnTokenBudget();
     const size_t remaining_turn_tokens_after_step =
@@ -397,6 +427,9 @@ void Engine::PrepareDflash2Feeds(const StepPlan& plan,
     feed.wants_drafts = drafts_enabled && width > 0 &&
                         results[i].token_appended && !results[i].done &&
                         !entry.request->DraftTokenValidationError();
+    feed.adaptive_draft_width =
+        feed.wants_drafts && BlockDrafter::IsAdaptiveDraftEnabled(model_->config_->model.dflash2,
+                                                                  plan.requests.size(), greedy, width);
     feed.anchor_token = results[i].token;
     dflash2_feeds_.push_back(feed);
     dflash2_draft_widths_.push_back(width);
@@ -524,7 +557,20 @@ void Engine::RecordDflash2Failure(std::exception_ptr error, bool contract_error)
   // are not ingested, and its contiguity check is a contract violation. Forget every in-flight
   // request instead, so the retry budget below is spent on real drafter failures rather than on
   // the bookkeeping gap the first failure left behind.
-  dflash2_drafter_->ReleaseAll();
+  try {
+    dflash2_drafter_->ReleaseAll();
+  } catch (...) {
+    // The drafter cache could not be returned to a known state. Never reuse it, and let the caller
+    // route the cleanup failure through the Engine's error handling.
+    ++speculative_stats_.standard_fallback_steps;
+    ++speculative_stats_.dflash2_failures;
+    if (!dflash2_disabled_) {
+      dflash2_disabled_ = true;
+      ++speculative_stats_.dflash2_disables;
+      dflash2_drafter_->NoteDisabled();
+    }
+    throw;
+  }
   ++speculative_stats_.standard_fallback_steps;
   ++speculative_stats_.dflash2_failures;
   ++dflash2_consecutive_failures_;
@@ -533,6 +579,9 @@ void Engine::RecordDflash2Failure(std::exception_ptr error, bool contract_error)
   dflash2_disabled_ = disable_dflash2;
   if (disable_dflash2) {
     ++speculative_stats_.dflash2_disables;
+    if (dflash2_drafter_) {
+      dflash2_drafter_->NoteDisabled();
+    }
   }
   if (dflash2_consecutive_failures_ != 1 && !disable_dflash2) {
     return;
@@ -2438,6 +2487,7 @@ void Engine::RunDynamic() {
       }
     };
 
+    const auto step_wall_t0 = std::chrono::steady_clock::now();
     try {
       // Sampling mutates each request's Search state. Checkpoint it before the model run so failures
       // in execution or post-processing can discard the whole batch rather than partially advancing
@@ -2467,6 +2517,15 @@ void Engine::RunDynamic() {
           nullptr,
           error.what(),
           execution_error);
+    } catch (const StepCapacityDeferredError& error) {
+      // The cache already confirmed its provisional device mappings were rolled back, so the step
+      // can be retried once memory frees up; resident requests keep their committed state.
+      rollback_transaction();
+      ++transaction_metrics_.capacity_deferrals;
+      throw EngineStepError{
+          {StepOutcomeKind::CapacityDeferred, step_plan_.transaction_id, nullptr},
+          error.what(),
+      };
     } catch (...) {
       const auto execution_error = std::current_exception();
       rollback_transaction();
@@ -2658,6 +2717,13 @@ void Engine::RunDynamic() {
         try {
           PublishDflash2Drafts(scheduled_requests);
           dflash2_consecutive_failures_ = 0;
+          // Sampled proposals and truncated tails do not measure steady adaptive greedy costs.
+          if (dflash2_feeds_.size() == 1 && dflash2_feeds_[0].adaptive_draft_width &&
+              !step_plan_.requests[0].is_prefill) {
+            const float step_ms =
+                std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - step_wall_t0).count();
+            dflash2_drafter_->RecordVerifyStepLatency(step_plan_.requests[0].unprocessed_token_count, step_ms);
+          }
         } catch (...) {
           const auto dflash2_error = std::current_exception();
           bool contract_error = false;

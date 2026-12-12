@@ -115,6 +115,11 @@ struct Search : LeakChecked<Search> {
   // bookkeeping. Used by speculative decoding, which chooses the token itself (there is no logits
   // row to sample). Default asserts: only the greedy searches implement it.
   virtual void CommitToken(int32_t /*token*/) { assert(false); }
+  virtual void CommitTokens(std::span<const int32_t> tokens) {
+    for (int32_t token : tokens) {
+      CommitToken(token);
+    }
+  }
   // Ends the search without adding a token, as a stop token does. Default asserts: only the greedy
   // searches implement it.
   virtual void MarkDone() { assert(false); }

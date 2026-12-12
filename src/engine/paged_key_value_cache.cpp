@@ -10,7 +10,7 @@
 #include <string_view>
 #include <unordered_set>
 
-#include "../dflash2_drafter.h"
+#include "../block_drafter.h"
 #include "../models/model_state_manifest.h"
 #include "prefix_snapshot_cache.h"
 #include "sequence_positions.h"
@@ -117,8 +117,8 @@ ONNXTensorElementDataType KeyValueCacheType(const std::shared_ptr<Model>& model,
   return *common;
 }
 
-bool SupportsTargetMappedPrefix(const Config& config, const Dflash2Drafter::CacheDescription& drafter) {
-  return drafter.prefix_reuse == Dflash2Drafter::CacheDescription::PrefixReuse::TargetBlocks &&
+bool SupportsTargetMappedPrefix(const Config& config, const BlockDrafter::CacheDescription& drafter) {
+  return drafter.prefix_reuse == BlockDrafter::CacheDescription::PrefixReuse::TargetBlocks &&
          !config.model.mtp.IsEnabled() &&
          !ModelStateManifest{config.model.decoder}.HasFixedStateGroups();
 }
@@ -151,7 +151,7 @@ std::set<int> WindowedLayers(const std::shared_ptr<Model>& model,
   if (!layers.empty() && decoder.sliding_window->window_size <= 0) {
     throw std::runtime_error("Sliding-window size must be greater than zero.");
   }
-  const auto drafter = Dflash2Drafter::DescribeCache(*model->config_);
+  const auto drafter = BlockDrafter::DescribeCache(*model->config_);
   // A mapped drafter checkpoint restores the rings; legacy prefix retention keeps every layer.
   if (model->config_->engine.dynamic_batching->prefix_caching.value_or(false) &&
       !SupportsTargetMappedPrefix(*model->config_, drafter)) {
@@ -536,7 +536,7 @@ bool ResolvePrefixCachingEnabled(const std::shared_ptr<Model>& model,
   const auto paged_group =
       ResolvePagedKeyValueGroup(model->config_->model.decoder);
   const auto windowed = WindowedLayers(model, paged_group);
-  const auto drafter = Dflash2Drafter::DescribeCache(*model->config_);
+  const auto drafter = BlockDrafter::DescribeCache(*model->config_);
   const char* unsupported_layout = drafter.unsupported_prefix_reason;
   if (!unsupported_layout && auxiliary_bytes_per_block != 0 &&
       !SupportsTargetMappedPrefix(*model->config_, drafter)) {
@@ -628,24 +628,64 @@ PagedKeyValueCache::PagedKeyValueCache(std::shared_ptr<Model> model,
   }
 
   auto& allocator = model->p_device_kvcache_->GetAllocator();
+  const auto elastic_policy =
+      ElasticKvMoeCoordinator::ResolveConfigPolicy(model->config_->model.decoder.session_options.config_entries);
+  if (elastic_policy.reclaim_required &&
+      model->p_device_kvcache_->GetType() == DeviceType::CUDA &&
+      !model->p_device_kvcache_->HasElasticMoeReclaimApi()) {
+    throw std::runtime_error(
+        "Elastic MoE offload is required (session.moe.offload.elastic_reclaim_bytes > 0), "
+        "but OrtCudaMoeSetDeviceElasticReclaimBytes is unavailable in the loaded CUDA execution provider.");
+  }
+  const size_t vmm_gran = model->p_device_kvcache_->GetVmmGranularity();
+  initial_vmm_blocks_ = ElasticKvMoeCoordinator::InitialBlocksFromEnv(num_blocks);
+  vmm_enabled_ =
+      elastic_policy.vmm_enabled &&
+      !model->config_->engine.dynamic_batching->device_memory_budget_bytes &&
+      model->p_device_kvcache_->GetType() == DeviceType::CUDA &&
+      vmm_gran > 0 &&
+      num_blocks > initial_vmm_blocks_;
+  const bool session_needs_drafter =
+      !model->config_->model.dflash2.filename.empty() &&
+      model->config_->model.dflash2.num_draft_tokens > 0 &&
+      model->config_->speculative.max_draft_tokens > 0;
+  if (vmm_enabled_) {
+    mapped_vmm_blocks_ = initial_vmm_blocks_;
+    vmm_tensors_.reserve(num_full_layers * 2);
+  }
   const auto create_payload = [&](const std::vector<int64_t>& shape,
+                                  bool use_vmm,
                                   std::unique_ptr<void, Ort::AllocatorDeleter>& storage) {
-    if (!model->config_->engine.dynamic_batching->device_memory_budget_bytes) {
-      return OrtValue::CreateTensor(allocator, shape, dtype);
+    if (use_vmm && vmm_enabled_) {
+      size_t bytes = Ort::SizeOf(dtype);
+      for (const auto dimension : shape) {
+        bytes = CheckedMultiply(bytes, static_cast<size_t>(dimension), "VMM paged cache allocation");
+      }
+      const size_t blocks_dim = static_cast<size_t>(shape.front());
+      const size_t per_block = bytes / blocks_dim;
+      vmm_tensors_.emplace_back(model->p_device_kvcache_, blocks_dim, per_block, initial_vmm_blocks_);
+      return OrtValue::CreateTensor(allocator.GetInfo(), vmm_tensors_.back().Ptr(), bytes, shape, dtype);
     }
     if (!allocator.Reserve) {
-      throw std::runtime_error("device_memory_budget_bytes requires allocator Reserve support.");
+      if (model->config_->engine.dynamic_batching->device_memory_budget_bytes) {
+        throw std::runtime_error("device_memory_budget_bytes requires allocator Reserve support.");
+      }
+      return OrtValue::CreateTensor(allocator, shape, dtype);
     }
     size_t bytes = Ort::SizeOf(dtype);
     for (const auto dimension : shape) {
-      bytes = CheckedMultiply(bytes, static_cast<size_t>(dimension), "Budgeted paged cache allocation");
+      bytes = CheckedMultiply(bytes, static_cast<size_t>(dimension), "Paged cache allocation");
+    }
+    if (bytes == 0) {
+      return OrtValue::CreateTensor(allocator, shape, dtype);
     }
     storage.reset(allocator.Reserve(&allocator, bytes));
     if (!storage) throw std::bad_alloc();
     return OrtValue::CreateTensor(allocator.GetInfo(), storage.get(), bytes, shape, dtype);
   };
   for (const int layer_id : paged_group.layer_ids) {
-    const auto blocks = windowed.count(layer_id) != 0 ? num_window_blocks : num_blocks;
+    const bool is_windowed_layer = windowed.count(layer_id) != 0;
+    const auto blocks = is_windowed_layer ? num_window_blocks : num_blocks;
     const auto key_name = ComposeKeyValueName(decoder.inputs.past_key_names, layer_id);
     const auto value_name = ComposeKeyValueName(decoder.inputs.past_value_names, layer_id);
     const std::vector<int64_t> key_shape_per_layer{static_cast<int64_t>(blocks),
@@ -656,8 +696,8 @@ PagedKeyValueCache::PagedKeyValueCache(std::shared_ptr<Model> model,
     value_shape_per_layer.back() = static_cast<int64_t>(CacheHeadSize(model, value_name));
     std::unique_ptr<void, Ort::AllocatorDeleter> key_storage(nullptr, Ort::AllocatorDeleter(&allocator));
     std::unique_ptr<void, Ort::AllocatorDeleter> value_storage(nullptr, Ort::AllocatorDeleter(&allocator));
-    auto key_cache = create_payload(key_shape_per_layer, key_storage);
-    auto value_cache = create_payload(value_shape_per_layer, value_storage);
+    auto key_cache = create_payload(key_shape_per_layer, !is_windowed_layer, key_storage);
+    auto value_cache = create_payload(value_shape_per_layer, !is_windowed_layer, value_storage);
     if (windowed.count(layer_id) != 0) window_cache_indices_.push_back(cache_.size());
     cache_.push_back(LayerCache{
         std::move(key_storage),
@@ -739,6 +779,152 @@ PagedKeyValueCache::PagedKeyValueCache(std::shared_ptr<Model> model,
           std::vector<int64_t>{static_cast<int64_t>(max_block_table_rows_),
                                static_cast<int64_t>(max_block_table_columns_)},
           /*make_static=*/true);
+    }
+  }
+  if (vmm_enabled_) {
+    elastic_coordinator_ = ElasticKvMoeCoordinator::ForDevice(model->p_device_kvcache_);
+    elastic_coordinator_->RegisterPool(this, elastic_policy.reclaim_required, model.get(), session_needs_drafter);
+    block_pool_->SetHighWaterObserver([this](size_t high_water) {
+      OnHighWaterBlocksChanged(high_water);
+    });
+  }
+}
+
+PagedKeyValueCache::~PagedKeyValueCache() {
+  if (block_pool_) {
+    block_pool_->SetHighWaterObserver({});
+  }
+  // Release mapped physical VMM pages before notifying the coordinator so reclaimed MoE slabs
+  // see the freed VRAM immediately when re-expanding.
+  vmm_tensors_.clear();
+  if (elastic_coordinator_) {
+    elastic_coordinator_->UnregisterPool(this);
+  }
+}
+
+void PagedKeyValueCache::EnsureVmmBlocksMapped(size_t end_block) {
+  if (!vmm_enabled_ || vmm_tensors_.empty()) return;
+  end_block = std::min(end_block, block_pool_->Capacity());
+  if (end_block <= mapped_vmm_blocks_) return;
+  if (vmm_unhealthy_) {
+    throw std::runtime_error(
+        "The VMM paged KV cache could not restore its page accounting after an earlier failure and cannot grow.");
+  }
+  constexpr size_t kStep = ElasticKvMoeCoordinator::kGrowStepBlocks;
+  const size_t rounded_blocks = std::min(
+      block_pool_->Capacity(),
+      std::max(initial_vmm_blocks_, ((end_block + kStep - 1) / kStep) * kStep));
+  // Hold the device-wide lease across reclaim, mapping, and rollback so no other pool on this device
+  // can consume the VRAM this growth reclaimed or observe a partially mapped tail.
+  std::unique_lock<std::recursive_mutex> lease;
+  if (elastic_coordinator_) {
+    lease = elastic_coordinator_->AcquireReclaimLease();
+  }
+  if (TryMapVmmBlocks(rounded_blocks)) return;
+  // Rounding only amortizes future growth; retry with exactly the pages this step touches.
+  if (end_block < rounded_blocks && TryMapVmmBlocks(end_block)) return;
+  throw StepCapacityDeferredError(
+      "Not enough device memory to map the paged KV cache pages this step needs; the step was deferred.");
+}
+
+bool PagedKeyValueCache::TryMapVmmBlocks(size_t target_blocks) {
+  if (target_blocks <= mapped_vmm_blocks_) return true;
+  size_t delta_bytes = 0;
+  for (const auto& vt : vmm_tensors_) {
+    delta_bytes += vt.BytesNeededToMapBlocks(target_blocks);
+  }
+  if (elastic_coordinator_ && delta_bytes > 0) {
+    elastic_coordinator_->BeforeMapBytes(delta_bytes, target_blocks, /*pinned=*/false, this);
+  }
+  const size_t prev_mapped = mapped_vmm_blocks_;
+  try {
+    for (auto& vt : vmm_tensors_) {
+      vt.EnsureBlocksMapped(target_blocks);
+    }
+  } catch (const std::bad_alloc&) {
+    RollbackVmmMapping(prev_mapped);
+    return false;
+  } catch (...) {
+    RollbackVmmMapping(prev_mapped);
+    throw;
+  }
+  mapped_vmm_blocks_ = target_blocks;
+  if (mapped_vmm_blocks_ > initial_vmm_blocks_) {
+    vmm_grown_since_empty_ = true;
+  }
+  if (elastic_coordinator_) {
+    elastic_coordinator_->UpdatePoolExpanded(this, mapped_vmm_blocks_ > initial_vmm_blocks_);
+  }
+  return true;
+}
+
+void PagedKeyValueCache::RollbackVmmMapping(size_t keep_blocks) {
+  bool synced = false;
+  try {
+    model_->p_device_kvcache_->Synchronize();
+    synced = true;
+  } catch (...) {
+  }
+  if (synced) {
+    for (auto& vt : vmm_tensors_) {
+      vt.ShrinkAboveBlocks(keep_blocks);
+    }
+  }
+  const bool consistent =
+      synced && std::all_of(vmm_tensors_.begin(), vmm_tensors_.end(),
+                            [](const VmmPagedTensor& vt) { return vt.Healthy(); });
+  if (!consistent) {
+    // Pages above `keep_blocks` may still be mapped (and must not be freed while in-flight zeroing
+    // can touch them), so keep reporting the pool as expanded and refuse to grow it again.
+    vmm_unhealthy_ = true;
+    if (elastic_coordinator_) {
+      elastic_coordinator_->UpdatePoolExpanded(this, true);
+    }
+    throw std::runtime_error(
+        synced ? "The driver refused to unmap paged KV cache pages while rolling back a failed growth."
+               : "Device synchronization failed while rolling back a failed paged KV cache growth.");
+  }
+  if (elastic_coordinator_) {
+    elastic_coordinator_->UpdatePoolExpanded(this, keep_blocks > initial_vmm_blocks_);
+  }
+}
+
+void PagedKeyValueCache::OnHighWaterBlocksChanged(size_t high_water_blocks) noexcept {
+  if (!vmm_enabled_ || vmm_tensors_.empty() || vmm_unhealthy_) return;
+  // `high_water_blocks` is one past the highest block the pool still holds, including retained
+  // prefix blocks, while mapped_vmm_blocks_ is how far pages were ever grown. Release only the tail
+  // between them, rounded to the growth step so steady allocation does not remap page by page.
+  constexpr size_t kStep = ElasticKvMoeCoordinator::kGrowStepBlocks;
+  const size_t keep_blocks =
+      high_water_blocks == 0
+          ? initial_vmm_blocks_
+          : std::max(initial_vmm_blocks_, ((high_water_blocks + kStep - 1) / kStep) * kStep);
+  if (keep_blocks < mapped_vmm_blocks_) {
+    bool synced = false;
+    try {
+      model_->p_device_kvcache_->Synchronize();
+      synced = true;
+    } catch (...) {
+    }
+    if (!synced) return;
+    for (auto& vt : vmm_tensors_) {
+      vt.ShrinkAboveBlocks(keep_blocks);
+    }
+    if (!std::all_of(vmm_tensors_.begin(), vmm_tensors_.end(),
+                     [](const VmmPagedTensor& vt) { return vt.Healthy(); })) {
+      // Pages the driver kept stay counted by their tensors; the next growth surfaces the failure.
+      vmm_unhealthy_ = true;
+      return;
+    }
+    mapped_vmm_blocks_ = keep_blocks;
+    if (elastic_coordinator_) {
+      elastic_coordinator_->UpdatePoolExpanded(this, mapped_vmm_blocks_ > initial_vmm_blocks_);
+    }
+  }
+  if (high_water_blocks == 0 && vmm_grown_since_empty_) {
+    vmm_grown_since_empty_ = false;
+    if (elastic_coordinator_) {
+      elastic_coordinator_->NotifyTargetPoolEmpty(model_.get());
     }
   }
 }
@@ -841,6 +1027,24 @@ void PagedKeyValueCache::AppendTokens(std::shared_ptr<Request> request) {
   block_table_it->blocks_.reserve(
       block_table_it->blocks_.size() + new_block_count);
   auto allocated_blocks = block_pool_->AllocateBlocks(new_slots);
+  if (vmm_enabled_) {
+    // Back every block this step writes with physical pages before publishing any occupancy, so a
+    // mapping failure leaves the request's block table exactly as it was.
+    const size_t existing_count = block_table_it->blocks_.size();
+    const size_t touched_count =
+        std::min(existing_count + allocated_blocks.size(), block_pool_->BlocksNeeded(required_slots));
+    size_t max_end = 0;
+    for (size_t i = 0; i < touched_count; ++i) {
+      const auto& block = i < existing_count ? block_table_it->blocks_[i] : allocated_blocks[i - existing_count];
+      max_end = std::max(max_end, block->Id() + 1);
+    }
+    try {
+      EnsureVmmBlocksMapped(max_end);
+    } catch (...) {
+      block_pool_->RollbackReservedBlocks(allocated_blocks);
+      throw;
+    }
+  }
 
   size_t num_slots = growth - new_slots;
   size_t block_index = used_slots / block_pool_->BlockSize();
@@ -1656,15 +1860,26 @@ void PagedKeyValueCache::FillBlockTables(const std::vector<std::shared_ptr<Reque
 
 std::pair<OrtValue*, const char*> PagedKeyValueCache::BlockTables(const std::vector<std::shared_ptr<Request>>& requests) {
   size_t max_blocks = 0;
+  size_t max_touched_end = 0;
   for (auto& block_table : block_tables_) {
     if (std::find_if(requests.begin(), requests.end(),
                      [&block_table](const std::shared_ptr<Request>& request) {
                        return request.get() == block_table.request_id_;
                      }) != requests.end()) {
       max_blocks = std::max(max_blocks, block_table.blocks_.size());
+      if (vmm_enabled_) {
+        const size_t touched_count =
+            std::min(block_table.blocks_.size(), block_pool_->BlocksNeeded(block_table.committed_slots_));
+        for (size_t j = 0; j < touched_count; ++j) {
+          max_touched_end = std::max(max_touched_end, block_table.blocks_[j]->Id() + 1);
+        }
+      }
     } else {
       throw std::runtime_error("Given request is not found in the cache. Please add it before requesting block tables.");
     }
+  }
+  if (vmm_enabled_ && max_touched_end > 0) {
+    EnsureVmmBlocksMapped(max_touched_end);
   }
 
   std::vector<int64_t> shape = {static_cast<int64_t>(requests.size()), static_cast<int64_t>(max_blocks)};
@@ -1710,6 +1925,17 @@ std::pair<OrtValue*, const char*> PagedKeyValueCache::BlockTables(
     throw std::runtime_error("Proposed block table is narrower than the cache reservation.");
   }
 
+  std::vector<const void*> request_ids;
+  request_ids.reserve(requests.size());
+  for (const auto& request : requests) {
+    request_ids.push_back(request.get());
+  }
+  // Map before touching any block-table buffer so a deferred mapping leaves this step's tables as
+  // they were.
+  if (vmm_enabled_) {
+    EnsureVmmBlocksMapped(reservation.MaxStepTouchedBlockEnd(request_ids));
+  }
+
   std::vector<int64_t> shape{
       static_cast<int64_t>(requests.size()),
       static_cast<int64_t>(columns),
@@ -1731,11 +1957,6 @@ std::pair<OrtValue*, const char*> PagedKeyValueCache::BlockTables(
     block_table_data = block_tables_value_->GetTensorMutableData<int32_t>();
   }
 
-  std::vector<const void*> request_ids;
-  request_ids.reserve(requests.size());
-  for (const auto& request : requests) {
-    request_ids.push_back(request.get());
-  }
   reservation.FillBlockTable(
       request_ids,
       columns,

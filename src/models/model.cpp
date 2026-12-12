@@ -1635,52 +1635,66 @@ DeviceInterface* Model::CreateSessionOptionsFromConfig(
 }
 
 void Model::CreateSessionOptions() {
-  session_options_ = OrtSessionOptions::Create();
+  // Start the CUDA EP from the graph-capture switch that IsGraphCaptureEnabled reports for the decoder.
+  SyncCudaGraphProviderOption(config_->model.decoder.session_options);
+  const auto appended_cuda_graph = GetCudaGraphProviderOption(config_->model.decoder.session_options);
 
-  CreateSessionOptionsFromConfig(config_->model.decoder.session_options,
-                                 *session_options_,
-                                 true,    // is_primary_session_options
-                                 false,   // disable_graph_capture
-                                 false,   // cloned_from_parent
-                                 false);  // append_providers. Note: providers are only appended to the main options after
-                                          //                         (potentially) cloning it for the pipeline models.
+  const auto build_session_options = [this]() {
+    session_options_ = OrtSessionOptions::Create();
+    pipeline_session_options_.clear();
 
-  for (auto& pipeline_model : config_->model.decoder.pipeline) {
-    if (pipeline_model.session_options.has_value()) {
-      Config::SessionOptions session_options = *pipeline_model.session_options;
-      if (pipeline_model.inherit_session_options) {
-        // Update config ProviderOptions for pipeline model with values from top-level options
-        InheritParentProviderOptions(config_->model.decoder.session_options.provider_options,
-                                     session_options.provider_options);
+    CreateSessionOptionsFromConfig(config_->model.decoder.session_options,
+                                   *session_options_,
+                                   true,    // is_primary_session_options
+                                   false,   // disable_graph_capture
+                                   false,   // cloned_from_parent
+                                   false);  // append_providers. Note: providers are only appended to the main options
+                                            //                    after (potentially) cloning it for the pipeline models.
+
+    for (auto& pipeline_model : config_->model.decoder.pipeline) {
+      if (pipeline_model.session_options.has_value()) {
+        Config::SessionOptions session_options = *pipeline_model.session_options;
+        if (pipeline_model.inherit_session_options) {
+          // Update config ProviderOptions for pipeline model with values from top-level options
+          InheritParentProviderOptions(config_->model.decoder.session_options.provider_options,
+                                       session_options.provider_options);
+        }
+
+        // When inheriting, clone the main OrtSessionOptions to use as the base, then overlay the options explicitly
+        // set for this pipeline model on top of it. Otherwise start from a fresh set of options.
+        auto emplaced = pipeline_model.inherit_session_options
+                            ? pipeline_session_options_.emplace(pipeline_model.model_id, session_options_->Clone())
+                            : pipeline_session_options_.emplace(pipeline_model.model_id, OrtSessionOptions::Create());
+        CreateSessionOptionsFromConfig(session_options,
+                                       *emplaced.first->second,
+                                       false,  // is_primary_session_options
+                                       false,  // disable_graph_capture
+                                       pipeline_model.inherit_session_options,
+                                       true);  // append_providers
       }
-
-      // When inheriting, clone the main OrtSessionOptions to use as the base, then overlay the options explicitly set
-      // for this pipeline model on top of it. Otherwise start from a fresh set of options.
-      auto emplaced = pipeline_model.inherit_session_options
-                          ? pipeline_session_options_.emplace(pipeline_model.model_id, session_options_->Clone())
-                          : pipeline_session_options_.emplace(pipeline_model.model_id, OrtSessionOptions::Create());
-      CreateSessionOptionsFromConfig(session_options,
-                                     *emplaced.first->second,
-                                     false,  // is_primary_session_options
-                                     false,  // disable_graph_capture
-                                     pipeline_model.inherit_session_options,
-                                     true);  // append_providers
     }
-  }
 
-  // Append providers to the main session options only after cloning it for pipeline components, so that inheriting
-  // components do not get the top level providers appended twice.
-  AppendSessionProviders(*this, config_->model.decoder.session_options, *session_options_, true);
+    // Append providers to the main session options only after cloning it for pipeline components, so that inheriting
+    // components do not get the top level providers appended twice.
+    AppendSessionProviders(*this, config_->model.decoder.session_options, *session_options_, true);
 
-  // Fallback to CPU if no provider specific interface was set
-  if (!p_device_)
-    p_device_ = GetDeviceInterface(DeviceType::CPU);
+    // Fallback to CPU if no provider specific interface was set
+    if (!p_device_)
+      p_device_ = GetDeviceInterface(DeviceType::CPU);
+  };
+  build_session_options();
 
   // The runtime profile merges its session options into the decoder config entries, updating an entry in place or
   // appending a new one. Apply only the entries it changed or added to the primary session options, resolved like the
   // rest of the config. Replaying the others would undo that resolution and the provider setup above.
   const auto entries_before_profile = config_->model.decoder.session_options.config_entries;
   ApplyRuntimeProfileForSelectedDevice(*config_, *p_device_);
+  if (GetCudaGraphProviderOption(config_->model.decoder.session_options) != appended_cuda_graph) {
+    // The profile changed enable_cuda_graph after the CUDA EP was appended, and the provider-bridge EP reads it only
+    // when appended, so append the providers again from the profiled config. The profile's entries are still replayed
+    // below so they take precedence over the provider setup, as when nothing is rebuilt.
+    build_session_options();
+  }
   const auto& entries = config_->model.decoder.session_options.config_entries;
   for (size_t i = 0; i < entries.size(); ++i) {
     if (i >= entries_before_profile.size() || entries[i] != entries_before_profile[i]) {

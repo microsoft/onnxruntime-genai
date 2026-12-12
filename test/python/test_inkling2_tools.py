@@ -1,0 +1,823 @@
+# Copyright (c) Microsoft Corporation. All rights reserved.
+# Licensed under the MIT License.
+
+from __future__ import annotations
+
+import builtins
+import importlib.util
+import json
+import os
+import sys
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+
+import pytest
+
+TOOLS_DIR = Path(__file__).resolve().parents[2] / "tools" / "python" / "inkling-2-mini"
+
+
+def _load_tool_module(name: str, filename: str):
+    spec = importlib.util.spec_from_file_location(name, TOOLS_DIR / filename)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_optional_torch_fails_explicitly_without_touching_packages(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    real_import = builtins.__import__
+
+    def missing_torch(name, *args, **kwargs):
+        if name == "torch":
+            raise ModuleNotFoundError("No module named 'torch'", name="torch")
+        return real_import(name, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(builtins, "__import__", missing_torch)
+        gguf = _load_tool_module("inkling2_gguf_no_torch", "gguf_utils.py")
+    with pytest.raises(RuntimeError, match="PyTorch is required"):
+        gguf.dequant_gguf_bytes_torch(b"", 0, (1,))
+
+    def broken_torch(name, *args, **kwargs):
+        if name == "torch":
+            raise ImportError("broken PyTorch extension")
+        return real_import(name, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(builtins, "__import__", broken_torch)
+        with pytest.raises(ImportError, match="broken PyTorch extension"):
+            _load_tool_module("inkling2_gguf_broken_torch", "gguf_utils.py")
+
+    bpg = _load_tool_module("inkling2_bpg_no_torch", "build_package_gguf.py")
+    bpi = _load_tool_module("inkling2_bpi_no_torch", "build_package_int4.py")
+    dkv = _load_tool_module("inkling2_dkv_no_torch", "dspark_kv_calibration.py")
+    for module in (bpg, bpi, dkv):
+        monkeypatch.setattr(module, "torch", None)
+    out = tmp_path / "existing"
+    out.mkdir()
+    marker = out / "keep"
+    marker.write_text("unchanged", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="PyTorch is required"):
+        bpg.export_variant("test", tmp_path / "target.gguf", tmp_path / "hf", out)
+    with pytest.raises(RuntimeError, match="PyTorch is required"):
+        bpi.export_int4_int8kv_package(tmp_path / "hf", out, ort_lib_dir="", plugin_dll="")
+    with pytest.raises(RuntimeError, match="PyTorch is required"):
+        dkv.calibrate_dspark_kv_scales(out)
+    assert marker.read_text(encoding="utf-8") == "unchanged"
+
+
+def test_int4_256k_config_preserves_target_capacity():
+    bpi = _load_tool_module("inkling2_build_package_int4_cfg", "build_package_int4.py")
+
+    cfg = bpi.make_int4_genai_config(
+        swa_visits=[0, 1],
+        target_info={"unpadded_vocab": 1024, "head_dim": 128, "hidden_size": 2048, "num_heads": 16, "num_kv_heads": 8, "sliding_window": 1024},
+        use_int8_kv=True,
+        max_context_length=262144,
+    )
+    assert cfg["engine"]["dynamic_batching"]["num_blocks"] == 1410
+    assert "dflash2" not in cfg["model"]
+    assert "speculative" not in cfg
+    p24 = next(p for p in cfg["runtime_profiles"] if p["id"].startswith("gpu-24g-"))
+    assert p24["id"] == "gpu-24g-256k"
+    assert p24["overlay"]["engine"]["dynamic_batching"]["num_blocks"] == 1410
+
+
+def test_dflash2_rope_positions_cover_fixed_context_and_draft_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    torch_stub = ModuleType("torch")
+    torch_stub.__path__ = []
+    torch_nn_stub = ModuleType("torch.nn")
+    torch_nn_functional_stub = ModuleType("torch.nn.functional")
+    safetensors_stub = ModuleType("safetensors")
+    torch_nn_stub.functional = torch_nn_functional_stub
+    torch_stub.nn = torch_nn_stub
+    safetensors_stub.safe_open = None
+    out_dir = tmp_path / "output"
+    with monkeypatch.context() as patch:
+        patch.setitem(sys.modules, "torch", torch_stub)
+        patch.setitem(sys.modules, "torch.nn", torch_nn_stub)
+        patch.setitem(sys.modules, "torch.nn.functional", torch_nn_functional_stub)
+        patch.setitem(sys.modules, "safetensors", safetensors_stub)
+        builder = _load_tool_module("inkling2_build_gguf_dflash2_rope", "build_package_gguf_dflash2.py")
+        builder.validate_rope_max_positions(builder.DEFAULT_ROPE_MAX_POS)
+        with pytest.raises(ValueError, match="draft-query RoPE allowance"):
+            builder.validate_rope_max_positions(builder.DEFAULT_ROPE_MAX_POS - 1)
+        patch.setattr(
+            sys,
+            "argv",
+            [
+                "build_package_gguf_dflash2.py",
+                "--gguf",
+                str(tmp_path / "model.gguf"),
+                "--dflash2-dir",
+                str(tmp_path / "draft"),
+                "--base-hf-dir",
+                str(tmp_path / "hf"),
+                "--kv-scales",
+                str(tmp_path / "scales.json"),
+                "--output",
+                str(out_dir),
+                "--rope-max-positions",
+                "8192",
+            ],
+        )
+        with pytest.raises(ValueError, match="draft-query RoPE allowance"):
+            builder.main()
+    assert not out_dir.exists()
+
+
+def test_validate_and_bench_session_cap_and_profile_resolution():
+    vb = _load_tool_module("inkling2_validate_and_bench", "validate_and_bench.py")
+
+    recorded_caps: list[int] = []
+
+    class FakeReqOpts:
+        def set_max_session_tokens(self, n: int) -> None:
+            recorded_caps.append(n)
+
+    class FakeTurnOpts:
+        def __init__(self, _req) -> None:
+            pass
+
+        def set_do_sample(self, _v: bool) -> None:
+            pass
+
+        def set_max_generated_tokens(self, _n: int) -> None:
+            pass
+
+    class FakeReq:
+        def begin_turn(self, _ids, _turn) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    class FakeEngine:
+        def __init__(self, cap: int) -> None:
+            self._cap = cap
+            self._done = False
+
+        def get_capabilities(self):
+            return SimpleNamespace(max_request_length=self._cap)
+
+        def create_request(self, options):
+            return FakeReq()
+
+        def get_speculative_stats(self):
+            return {}
+
+        def create_event_buffer(self, _n: int):
+            return []
+
+        def has_pending_requests(self) -> bool:
+            if not self._done:
+                self._done = True
+                return True
+            return False
+
+        def run(self, _ev):
+            return [SimpleNamespace(flags=1, request=True, token=42, error_code=0)]
+
+    fake_og = SimpleNamespace(
+        RequestOptions=FakeReqOpts,
+        TurnOptions=FakeTurnOpts,
+        EngineEventFlags=SimpleNamespace(FAILED=2, TOKEN=1),
+    )
+
+    # Oversized prompt + max_new_tokens must raise ValueError rather than silently truncating
+    with pytest.raises(ValueError, match="max_request_length"):
+        vb.run_engine_single(FakeEngine(100), fake_og, [1] * 80, 32, spec_enabled=False)
+
+    # Fits prompt + max_new_tokens, clamping only the +16 headroom to max_request_length
+    res = vb.run_engine_single(FakeEngine(100), fake_og, [1] * 70, 20, spec_enabled=False)
+    assert recorded_caps[-1] == 100
+    assert res["generated"] == [42]
+
+    # KLD decoder session options inherit the matching runtime profile's overlay
+    gcfg = {
+        "model": {
+            "decoder": {
+                "session_options": {
+                    "session.moe.offload.reserve_device_bytes": "3758096384",
+                    "ep.cuda.enable_gemm_auto_tune": "1",
+                }
+            }
+        },
+        "runtime_profiles": [
+            {
+                "id": "gpu-16g-256k",
+                "eligibility": {
+                    "is_integrated": False,
+                    "minimum_total_device_memory_bytes": 15_000_000_000,
+                    "maximum_total_device_memory_bytes": 23_999_999_999,
+                },
+                "overlay": {
+                    "model": {
+                        "decoder": {
+                            "session_options": {
+                                "session.moe.offload.reserve_device_bytes": "8053063680",
+                            }
+                        }
+                    }
+                },
+            }
+        ],
+    }
+    eff = vb.resolve_effective_decoder_session_options(
+        gcfg,
+        device_facts={"total_device_memory_bytes": 17_000_000_000, "is_integrated": False},
+    )
+    assert eff["session.moe.offload.reserve_device_bytes"] == "8053063680"
+    assert eff["ep.cuda.enable_gemm_auto_tune"] == "1"
+
+
+def test_12g_non_int8_blocks_pci_bus_nvml_and_cli_spec_precedence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    bpi = _load_tool_module("inkling2_build_package_int4_9", "build_package_int4.py")
+    vb = _load_tool_module("inkling2_validate_and_bench_9", "validate_and_bench.py")
+
+    # 1. Non-INT8 gpu-12g-16k profile uses 90 blocks so 16K context fits after DSpark split
+    profiles_bf16 = bpi.make_int4_runtime_profiles(use_int8_kv=False, max_context_length=262144)
+    p12_bf16 = next(p for p in profiles_bf16 if p["id"] == "gpu-12g-16k")
+    assert p12_bf16["overlay"]["engine"]["dynamic_batching"]["num_blocks"] == 90
+
+    # 2. _find_cudart exists and PeakMemory resolves CUDA device 0 via PCI bus ID before index fallback
+    assert callable(vb._find_cudart)
+    queried_pci_ids: list[str] = []
+
+    class FakeCudart:
+        class _Fn:
+            argtypes = None
+            restype = None
+
+            def __call__(self, buf, length: int, dev: int) -> int:
+                assert dev == 0 and length >= 16
+                buf.value = b"0000:41:00.0"
+                return 0
+
+        cudaDeviceGetPCIBusId = _Fn()
+
+    fake_nvml = SimpleNamespace(
+        nvmlInit=lambda: None,
+        nvmlShutdown=lambda: None,
+        nvmlDeviceGetHandleByPciBusId=lambda bus_id: (queried_pci_ids.append(str(bus_id)) or "pci_handle"),
+        nvmlDeviceGetHandleByIndex=lambda idx: f"idx_{idx}",
+        nvmlDeviceGetMemoryInfo=lambda h: SimpleNamespace(used=2048 * (1 << 20)) if h == "pci_handle" else SimpleNamespace(used=0),
+    )
+    import sys
+
+    monkeypatch.setitem(sys.modules, "pynvml", fake_nvml)
+    monkeypatch.setattr(vb, "_find_cudart", lambda: FakeCudart())
+    pm = vb.PeakMemory(period=0.5)
+    try:
+        assert queried_pci_ids == ["0000:41:00.0"]
+        assert pm.used_mib() == 2048
+    finally:
+        pm.stop()
+
+    # 3. Explicit --spec takes precedence over 12g/16g runtime_profiles while retaining profile offload options
+    pkg_dir = tmp_path / "pkg"
+    pkg_dir.mkdir()
+    (pkg_dir / "dummy.onnx").write_bytes(b"onnx")
+    orig_cfg = {
+        "model": {"decoder": {"session_options": {"keep": "base"}}},
+        "speculative": {"max_draft_tokens": 7},
+        "runtime_profiles": [
+            {
+                "id": "gpu-16g-128k",
+                "eligibility": {"is_integrated": False, "minimum_total_device_memory_bytes": 15_000_000_000},
+                "overlay": {
+                    "model": {"decoder": {"session_options": {"session.moe.offload.mode": "required"}}},
+                    "engine": {"dynamic_batching": {"num_blocks": 705}},
+                    "speculative": {"max_draft_tokens": 4},
+                },
+            }
+        ],
+    }
+    (pkg_dir / "genai_config.json").write_text(json.dumps(orig_cfg), encoding="utf-8")
+
+    class InspectableConfig:
+        def __init__(self, path: str) -> None:
+            self.path = Path(path)
+            self.doc = json.loads((self.path / "genai_config.json").read_text(encoding="utf-8"))
+            self.overlays: list[dict] = []
+
+        def clear_providers(self) -> None:
+            pass
+
+        def append_provider(self, _p: str) -> None:
+            pass
+
+        def overlay(self, raw: str) -> None:
+            self.overlays.append(json.loads(raw))
+
+    fake_og = SimpleNamespace(Config=InspectableConfig)
+    with vb.prepare_model_config(fake_og, pkg_dir, spec=6) as cfg_explicit:
+        rp = cfg_explicit.doc["runtime_profiles"][0]
+        assert rp["overlay"]["speculative"]["max_draft_tokens"] == 6
+        assert rp["overlay"]["model"]["decoder"]["session_options"]["session.moe.offload.mode"] == "required"
+        assert rp["overlay"]["engine"]["dynamic_batching"]["num_blocks"] == 705
+        assert (cfg_explicit.path / "dummy.onnx").read_bytes() == b"onnx"
+    # Original package genai_config.json remains untouched, and omitting --spec keeps profile width 4
+    assert json.loads((pkg_dir / "genai_config.json").read_text(encoding="utf-8")) == orig_cfg
+    with vb.prepare_model_config(fake_og, pkg_dir, spec=None) as cfg_default:
+        assert cfg_default.path == pkg_dir.resolve()
+        assert cfg_default.doc["runtime_profiles"][0]["overlay"]["speculative"]["max_draft_tokens"] == 4
+
+
+def test_runtime_profiles_cuda_graph_and_pure_gpu_48g():
+    bpg = _load_tool_module("inkling2_bpg_perf", "build_package_gguf.py")
+    bpi = _load_tool_module("inkling2_bpi_perf", "build_package_int4.py")
+
+    gguf_profiles = bpg.make_runtime_profiles(
+        is_iq4_xs=False,
+        blocks_12g=355,
+        label_12g="64k",
+        blocks_16g=705,
+        label_16g="128k",
+        blocks_24g=1410,
+        label_24g="256k",
+        offload_12g_opts={"session.moe.offload.mode": "required"},
+        offload_24g_opts={"session.moe.offload.mode": "required"},
+        offload_32g_opts={"session.moe.offload.mode": "required"},
+    )
+    int4_profiles = bpi.make_int4_runtime_profiles(use_int8_kv=True, max_context_length=262144)
+
+    for profiles in (gguf_profiles, int4_profiles):
+        by_id = {p["id"]: p for p in profiles}
+        for low_vram_id in ("gpu-12g-64k", "gpu-16g-128k"):
+            sopts = by_id[low_vram_id]["overlay"]["model"]["decoder"]["session_options"]
+            assert sopts["session.moe.offload.mode"] == "required"
+            assert sopts["ep.cuda.enable_cuda_graph"] == "0"
+
+        for mid_id in ("gpu-24g-256k", "gpu-32g-256k", "integrated-gpu-24g-256k", "integrated-gpu-32g-256k"):
+            sopts = by_id[mid_id]["overlay"]["model"]["decoder"]["session_options"]
+            assert sopts["session.moe.offload.mode"] == "required"
+            # Graphs stay on from the base config; a profile "1" would override a user's enable_cuda_graph=0.
+            assert "ep.cuda.enable_cuda_graph" not in sopts
+
+        for pure_id in ("gpu-48g-256k", "integrated-gpu-48g-256k"):
+            sopts = by_id[pure_id]["overlay"]["model"]["decoder"]["session_options"]
+            assert sopts["session.moe.offload.mode"] == "disabled"
+            assert "ep.cuda.enable_cuda_graph" not in sopts
+            assert by_id[pure_id]["overlay"]["search"]["chunk_size"] == 4096
+
+        def select_discrete_48g(profiles, free_bytes):
+            eligible = []
+            for profile in profiles:
+                e = profile["eligibility"]
+                if e.get("is_integrated") is not False:
+                    continue
+                if not (e["minimum_total_device_memory_bytes"] <= 50_000_000_000 <= e.get(
+                    "maximum_total_device_memory_bytes", 2**64 - 1
+                )):
+                    continue
+                if free_bytes is None and (
+                    "minimum_free_device_memory_bytes" in e or "maximum_free_device_memory_bytes" in e
+                ):
+                    continue
+                if free_bytes is not None and not (
+                    e.get("minimum_free_device_memory_bytes", 0)
+                    <= free_bytes
+                    <= e.get("maximum_free_device_memory_bytes", 2**64 - 1)
+                ):
+                    continue
+                eligible.append(profile)
+            assert len(eligible) <= 1
+            return eligible[0] if eligible else None
+
+        assert select_discrete_48g(profiles, 46_000_000_000)["id"] == "gpu-48g-256k"
+        fallback = select_discrete_48g(profiles, 45_999_999_999)
+        assert fallback["id"] == "gpu-48g-offload-256k"
+        assert fallback["overlay"]["model"]["decoder"]["session_options"]["session.moe.offload.mode"] == "required"
+        assert select_discrete_48g(profiles, None) is None
+
+    no_offload = bpg.make_runtime_profiles(
+        is_iq4_xs=True, blocks_12g=10, blocks_16g=48, label_16g="8k", blocks_24g=442, label_24g="80k"
+    )
+    for profile in no_offload:
+        if profile["id"] in ("gpu-12g-64k", "gpu-16g-8k"):
+            assert "model" not in profile["overlay"]
+    # Without offload on the 24g/32g profiles, a >= 46 GB GPU with less free memory runs fully resident as well.
+    fallback = next(p for p in no_offload if p["id"] == "gpu-48g-offload-80k")
+    assert "model" not in fallback["overlay"]
+
+    target_info = {
+        "unpadded_vocab": 1024,
+        "head_dim": 128,
+        "hidden_size": 2048,
+        "num_heads": 16,
+        "num_kv_heads": 8,
+        "sliding_window": 1024,
+    }
+    for variant, expected_graph in (("UD-IQ4_XS", None), ("UD-IQ2_XXS", "0")):
+        config = bpg.make_genai_config(
+            {}, [0, 1], target_info,
+            variant_name=variant, target_gguf_bytes=13_000_000_000, cpu_embed=True, use_int8_kv=True,
+        )
+        assert "dflash2" not in config["model"]
+        assert "speculative" not in config
+        cuda_opts = config["model"]["decoder"]["session_options"]["provider_options"][0]["cuda"]
+        assert cuda_opts["enable_cuda_graph"] == "1"
+        by_id = {p["id"]: p for p in config["runtime_profiles"]}
+        for profile_id in ("gpu-12g-64k", "gpu-16g-128k"):
+            sopts = by_id[profile_id]["overlay"]["model"]["decoder"]["session_options"]
+            assert sopts["session.moe.offload.cpu_execution"] == "auto"
+            assert sopts.get("ep.cuda.enable_cuda_graph") == expected_graph
+
+    no_hybrid = bpg.make_runtime_profiles(
+        is_iq4_xs=True, blocks_12g=10, blocks_16g=10, label_16g="8k", blocks_24g=10, label_24g="8k",
+        offload_12g_opts={"session.moe.offload.cpu_execution": "disabled"},
+        offload_16g_opts={"session.moe.offload.cpu_execution": "disabled"},
+    )
+    for profile in no_hybrid:
+        if profile["id"] in ("gpu-12g-64k", "gpu-16g-8k"):
+            assert profile["overlay"]["model"]["decoder"]["session_options"]["ep.cuda.enable_cuda_graph"] == "0"
+
+
+def test_superbpe_shortlist_vocab_map_and_offline_package_conversion(tmp_path: Path):
+    import numpy as np
+    import onnx
+    from onnx import TensorProto, helper, numpy_helper
+
+    bpg = _load_tool_module("inkling2_bpg_shortlist", "build_package_gguf.py")
+    dkv = _load_tool_module("inkling2_dkv_shortlist", "dspark_kv_calibration.py")
+
+    # Create synthetic SuperBPE multi-stage tokenizer with stage resets at 0, 200, 500
+    vocab_size = 768
+    vocab: dict[str, int] = {}
+    for tid in range(vocab_size):
+        if tid in (0, 200, 500):
+            tok = {0: "a", 200: "b", 500: " c"}[tid]
+        elif tid < 200:
+            tok = f"s0_{'x' * (1 + (tid // 25))}_{tid}"
+        elif tid < 500:
+            tok = f"s1_{'y' * (1 + ((tid - 200) // 30))}_{tid}"
+        else:
+            # Leading-space SuperBPE multi-word stage
+            tok = f" {'z' * (1 + ((tid - 500) // 30))}_{tid}"
+        vocab[tok] = tid
+    src_pkg = tmp_path / "src_pkg"
+    src_pkg.mkdir()
+    (src_pkg / "tokenizer.json").write_text(json.dumps({"model": {"vocab": vocab}}), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="multiple of 64"):
+        bpg.build_dspark_shortlist_vocab_map(src_pkg, vocab_size, 100)
+
+    smallest = bpg.build_dspark_shortlist_vocab_map(src_pkg, vocab_size, 64)
+    np.testing.assert_array_equal(smallest, np.arange(vocab_size - 64, vocab_size))
+    (src_pkg / "tokenizer.json").write_text(
+        json.dumps({"model": {"vocab": vocab}, "added_tokens": [{"id": 5}]}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="cannot include all 65 special token IDs"):
+        bpg.build_dspark_shortlist_vocab_map(src_pkg, vocab_size, 64)
+    larger = bpg.build_dspark_shortlist_vocab_map(src_pkg, vocab_size, 128)
+    assert 5 in larger
+    assert set(range(vocab_size - 64, vocab_size)).issubset(larger)
+
+    vmap = bpg.build_dspark_shortlist_vocab_map(src_pkg, vocab_size, 256)
+    assert vmap.shape == (256,)
+    assert vmap.dtype == np.int32
+    assert np.all(np.diff(vmap) > 0), "vocab_map must be strictly sorted ascending"
+    # Must include early high-frequency tokens from all 3 SuperBPE stages (including stage >= 500!)
+    assert np.any(vmap < 200)
+    assert np.any((vmap >= 200) & (vmap < 500))
+    assert np.any(vmap >= 500)
+
+    # Build a minimal external-data GGUF-style dspark.onnx package and convert offline to shortlist=256
+    blob = bpg.ExternalBlobWriter(src_pkg, "dspark.onnx.data")
+    lm_raw = (np.arange(vocab_size * 34, dtype=np.uint8)).reshape(vocab_size, 34)
+    fold_q8_raw = (np.arange(vocab_size * 34, dtype=np.uint8)[::-1]).reshape(vocab_size, 34)
+    fold_b_raw = np.linspace(-1.0, 1.0, vocab_size, dtype=np.float32)
+    inits = [
+        blob.write_raw(lm_raw.tobytes(), TensorProto.UINT8, [vocab_size, 34], "model.lm_head.weight"),
+        blob.write_raw(fold_q8_raw.tobytes(), TensorProto.UINT8, [vocab_size, 34], "dspark.fold_weight.q8"),
+        blob.write_f32(fold_b_raw, "dspark.fold_bias"),
+        numpy_helper.from_array(np.array([vocab_size], dtype=np.int64), "const.s_vocab"),
+        numpy_helper.from_array(np.array([0], dtype=np.int64), "const.s0"),
+        numpy_helper.from_array(np.array([1], dtype=np.int64), "const.ax1"),
+    ]
+    blob.close()
+
+    nodes = [
+        helper.make_node(
+            "MatMulPacked",
+            ["dspark.head_2d", "model.lm_head.weight"],
+            ["dspark.base_logits_padded"],
+            name="/dspark/lm_head/MatMul",
+            domain="com.microsoft",
+            K=32,
+            N=vocab_size,
+            packed_type=8,
+        ),
+        helper.make_node(
+            "Slice",
+            ["dspark.base_logits_padded", "const.s0", "const.s_vocab", "const.ax1"],
+            ["dspark.base_logits"],
+            name="/dspark/lm_head/SliceUnpadded",
+        ),
+        helper.make_node(
+            "InklingMarkovHead",
+            [
+                "dspark.base_logits",
+                "dspark.ctx_proj",
+                "input_ids",
+                "dspark.markov_w1",
+                "dspark.rnn_w_state_prev",
+                "dspark.fold_weight.q8",
+                "dspark.fold_bias",
+            ],
+            ["draft_candidate_ids", "draft_scores"],
+            name="/dspark/InklingMarkovHead",
+            domain="com.microsoft",
+            block_size=8,
+            num_draft_tokens=7,
+            top_k=16,
+            markov_rank=32,
+            unpadded_vocab_size=vocab_size,
+            fold_packed_type=8,
+            softcap=30.0,
+        ),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        "dspark",
+        [
+            helper.make_tensor_value_info("dspark.head_2d", TensorProto.BFLOAT16, [1, 32]),
+            helper.make_tensor_value_info("dspark.ctx_proj", TensorProto.FLOAT, [1, 7, 96]),
+            helper.make_tensor_value_info("input_ids", TensorProto.INT64, [8]),
+            helper.make_tensor_value_info("dspark.markov_w1", TensorProto.BFLOAT16, [vocab_size, 32]),
+            helper.make_tensor_value_info("dspark.rnn_w_state_prev", TensorProto.FLOAT, [96, 64]),
+        ],
+        [
+            helper.make_tensor_value_info("draft_candidate_ids", TensorProto.INT32, [1, 7, 16]),
+            helper.make_tensor_value_info("draft_scores", TensorProto.FLOAT, [1, 7, 16, 16]),
+        ],
+        initializer=inits,
+        value_info=[
+            helper.make_tensor_value_info("dspark.base_logits_padded", TensorProto.BFLOAT16, [1, vocab_size]),
+            helper.make_tensor_value_info("dspark.base_logits", TensorProto.BFLOAT16, [1, vocab_size]),
+        ],
+    )
+    onnx.save_model(
+        helper.make_model(graph, opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)]),
+        str(src_pkg / "dspark.onnx"),
+    )
+    (src_pkg / "genai_config.json").write_text(
+        json.dumps({"speculative": {"shared_initializers": [{"model_initializer": "model.lm_head.weight"}]}}),
+        encoding="utf-8",
+    )
+
+    dst_pkg = tmp_path / "dst_pkg"
+    dst_pkg.mkdir()
+    generated_names = ("dspark.onnx", "dspark.onnx.data", "genai_config.json")
+    source_bytes = {name: (src_pkg / name).read_bytes() for name in generated_names}
+    for name in generated_names:
+        os.link(src_pkg / name, dst_pkg / name)
+        assert os.path.samefile(src_pkg / name, dst_pkg / name)
+    dkv.apply_dspark_shortlist_to_package(src_pkg, dst_pkg, shortlist_vocab=256)
+    for name in generated_names:
+        assert (src_pkg / name).read_bytes() == source_bytes[name]
+        assert not os.path.samefile(src_pkg / name, dst_pkg / name)
+
+    conv_model = onnx.load(str(dst_pkg / "dspark.onnx"), load_external_data=True)
+    conv_inits = {tp.name: numpy_helper.to_array(tp) for tp in conv_model.graph.initializer}
+    assert np.array_equal(conv_inits["dspark.vocab_map"], vmap)
+    assert np.array_equal(conv_inits["dspark.lm_head.shortlist_weight"], lm_raw[vmap])
+    assert np.array_equal(conv_inits["dspark.fold_weight.q8"], fold_q8_raw[vmap])
+    assert np.allclose(conv_inits["dspark.fold_bias"], fold_b_raw[vmap])
+
+    mp_node = next(n for n in conv_model.graph.node if n.op_type == "MatMulPacked")
+    assert mp_node.output[0] == "dspark.base_logits"
+    assert next(a.i for a in mp_node.attribute if a.name == "N") == 256
+    assert not any(n.name == "/dspark/lm_head/SliceUnpadded" for n in conv_model.graph.node)
+    logits_info = next(v for v in conv_model.graph.value_info if v.name == "dspark.base_logits")
+    assert logits_info.type.tensor_type.shape.dim[-1].dim_value == 256
+    assert not any(v.name == "dspark.base_logits_padded" for v in conv_model.graph.value_info)
+    onnx.checker.check_model(str(dst_pkg / "dspark.onnx"))
+
+    mh_node = next(n for n in conv_model.graph.node if n.op_type == "InklingMarkovHead")
+    assert list(mh_node.input)[7] == "dspark.vocab_map"
+    assert next(a.i for a in mh_node.attribute if a.name == "unpadded_vocab_size") == 256
+
+    conv_cfg = json.loads((dst_pkg / "genai_config.json").read_text(encoding="utf-8"))
+    assert conv_cfg["speculative"]["shared_initializers"] == []
+
+    with pytest.raises(ValueError, match="already has a dspark vocabulary shortlist"):
+        dkv.apply_dspark_shortlist_to_package(dst_pkg, tmp_path / "second_conversion", shortlist_vocab=128)
+    assert not (tmp_path / "second_conversion").exists()
+
+def test_gguf_export_rejects_outputs_holding_inputs_and_replaces_only_after_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    bpg = _load_tool_module("inkling2_bpg_output_dir", "build_package_gguf.py")
+    monkeypatch.setattr(bpg, "torch", SimpleNamespace())
+    gguf_dir = tmp_path / "gguf"
+    gguf_dir.mkdir()
+    target = gguf_dir / "target.gguf"
+    target.write_bytes(b"gguf")
+    hf = tmp_path / "hf"
+    hf.mkdir()
+    (hf / "config.json").write_text("{}", encoding="utf-8")
+    out = tmp_path / "pkg"
+    out.mkdir()
+    (out / "package_manifest.json").write_text(json.dumps({"variant": "old"}), encoding="utf-8")
+    calibration = out / "kv_scales_int8_per_channel.json"
+    calibration.write_text("{}", encoding="utf-8")
+
+    exports = []
+
+    def fake_contents(variant_name, target_gguf, hf_dir, staging, **kwargs):
+        exports.append(staging)
+        (staging / "package_manifest.json").write_text(json.dumps({"variant": variant_name}), encoding="utf-8")
+        if variant_name == "fail":
+            raise RuntimeError("export failed")
+
+    monkeypatch.setattr(bpg, "_export_variant_contents", fake_contents)
+
+    # Every resolved input is checked before anything is removed: the checkpoint, GGUF, and calibration file.
+    for kwargs in (
+        {"target_gguf": target, "hf_dir": hf, "out_dir": hf},
+        {"target_gguf": target, "hf_dir": hf, "out_dir": gguf_dir},
+        {"target_gguf": target, "hf_dir": hf, "out_dir": tmp_path},
+        {"target_gguf": target, "hf_dir": hf, "out_dir": out, "kv_scales_json": calibration},
+    ):
+        with pytest.raises(ValueError, match="contains input"):
+            bpg.export_variant("new", **{**kwargs, "int8_kv": True})
+    assert not exports
+    assert calibration.read_text(encoding="utf-8") == "{}"
+    assert (hf / "config.json").is_file() and target.read_bytes() == b"gguf"
+
+    # A non-empty directory that is not a previous package is never replaced.
+    foreign = tmp_path / "foreign"
+    foreign.mkdir()
+    (foreign / "notes.txt").write_text("keep", encoding="utf-8")
+    with pytest.raises(ValueError, match="not empty"):
+        bpg.export_variant("new", target, hf, foreign)
+    assert (foreign / "notes.txt").read_text(encoding="utf-8") == "keep"
+
+    # A failed export leaves the recognized package untouched and removes its staging directory.
+    with pytest.raises(RuntimeError, match="export failed"):
+        bpg.export_variant("fail", target, hf, out)
+    assert json.loads((out / "package_manifest.json").read_text(encoding="utf-8")) == {"variant": "old"}
+    assert calibration.is_file()
+    assert not exports[-1].exists()
+
+    # A successful export replaces the package only after it completes.
+    assert bpg.export_variant("new", target, hf, out) == out.resolve()
+    assert json.loads((out / "package_manifest.json").read_text(encoding="utf-8")) == {"variant": "new"}
+    assert not calibration.exists()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["foreign", "gguf", "hf", "pkg"]
+
+
+def test_int4_reuse_requires_matching_checkpoint_quantization_packing_and_scale_provenance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    bpi = _load_tool_module("inkling2_bpi_provenance", "build_package_int4.py")
+    hf = tmp_path / "hf"
+    hf.mkdir()
+    (hf / "config.json").write_text("{}", encoding="utf-8")
+    shard = hf / "model-00001-of-00001.safetensors"
+    shard.write_bytes(b"A" * 64)
+    fingerprint = bpi.checkpoint_fingerprint(hf)
+    shard.write_bytes(b"B" * 64)  # Same size, different weights.
+    other_fingerprint = bpi.checkpoint_fingerprint(hf)
+    assert fingerprint and other_fingerprint and fingerprint != other_fingerprint
+    assert bpi.checkpoint_fingerprint(tmp_path / "missing") is None
+
+    settings = {"moe_quant": "int4", "quant_method": "gptq", "gptq_seqs": 64, "gptq_seq_len": 256}
+    expected = bpi.weights_provenance(other_fingerprint, **settings)
+    cache = tmp_path / "cache"
+    cache.mkdir()
+
+    # A cache that only matches the quantization label is never reused.
+    (cache / "package_manifest.json").write_text(json.dumps({"moe_quant": "int4"}), encoding="utf-8")
+    assert bpi.reusable_weights_provenance(cache, expected) is None
+
+    def record(provenance):
+        bpi.write_provenance(cache, bpi.WEIGHTS_PROVENANCE_FILE, provenance)
+
+    record(bpi.weights_provenance(fingerprint, **settings))
+    assert bpi.reusable_weights_provenance(cache, expected) is None  # Different checkpoint.
+    record(bpi.weights_provenance(other_fingerprint, **{**settings, "gptq_seqs": 32}))
+    assert bpi.reusable_weights_provenance(cache, expected) is None  # Different quantization.
+    record({**expected, "packing": {**bpi.INT4_WEIGHT_PACKING, "version": 0}})
+    assert bpi.reusable_weights_provenance(cache, expected) is None  # Different packing.
+    record({**expected, "moe_scale_source": "mse"})
+    assert bpi.reusable_weights_provenance(cache, expected) is None  # Different scale provenance.
+    record(expected)
+    assert bpi.reusable_weights_provenance(cache, expected) == expected
+    # Without checkpoint weights only the settings can be checked, and the cached fingerprint is kept.
+    assert bpi.reusable_weights_provenance(cache, bpi.weights_provenance(None, **settings)) == expected
+
+    # Export flow: a cache from a different checkpoint and stale KV scales in out_dir are both rebuilt.
+    record(bpi.weights_provenance(fingerprint, **settings))
+    (cache / "model.onnx.data").write_bytes(b"stale weights")
+    (cache / "embedding.onnx").write_bytes(b"stale embedding")
+    (cache / "embedding.onnx.data").write_bytes(b"stale embedding data")
+    (cache / "kv_scales_int8_per_channel.json").write_text('{"from": "cache"}', encoding="utf-8")
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "kv_scales_int8_per_channel.json").write_text('{"from": "stale out"}', encoding="utf-8")
+    bpi.write_provenance(
+        out,
+        bpi.KV_SCALES_PROVENANCE_FILE,
+        bpi.kv_scales_provenance(
+            bpi.weights_provenance(fingerprint, **settings), calib_method="mse", calib_seq_len=1024, calib_num_seqs=24
+        ),
+    )
+
+    weights_sources = []
+
+    def fake_build_target(hf_dir, st, out_dir, device, *, kv_scales, cached_weights_dir, provenance, **kwargs):
+        weights_sources.append(cached_weights_dir)
+        if bpi.reusable_weights_provenance(cached_weights_dir, provenance) is None:
+            (out_dir / "model.onnx.data").write_bytes(b"fresh weights")
+            bpi.write_provenance(out_dir, bpi.WEIGHTS_PROVENANCE_FILE, provenance)
+        return {}, [], {}
+
+    def fake_embedding(st, out_dir):
+        (out_dir / "embedding.onnx").write_bytes(b"fresh embedding")
+        (out_dir / "embedding.onnx.data").write_bytes(b"fresh embedding data")
+
+    calibrations = []
+
+    def fake_calibrate(*, out_json, **kwargs):
+        calibrations.append(kwargs)
+        Path(out_json).write_text('{"from": "calibration"}', encoding="utf-8")
+
+    calibration_module = ModuleType("kv_cache_calibration")
+    calibration_module.calibrate_kv_scales = fake_calibrate
+    monkeypatch.setitem(sys.modules, "onnxruntime_genai.models.quantization.kv_cache_calibration", calibration_module)
+    monkeypatch.setattr(bpi, "torch", SimpleNamespace(device=lambda name: name, cuda=SimpleNamespace(empty_cache=lambda: None)))
+    monkeypatch.setattr(bpi, "verify_gpu_prepacker_once", lambda device: None)
+    monkeypatch.setattr(bpi, "SafetensorsMmap", lambda path: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(bpi, "build_cpu_embedding_onnx", fake_embedding)
+    monkeypatch.setattr(bpi, "build_target_int4_onnx", fake_build_target)
+    monkeypatch.setattr(bpi, "make_int4_genai_config", lambda *args, **kwargs: {})
+    monkeypatch.setattr(bpi, "setup_windows_dlls", lambda *args: None)
+
+    bpi.export_int4_int8kv_package(
+        hf, out, ort_lib_dir="", plugin_dll="", cached_pkg_dir=cache, reuse_kv_scales=True, **settings
+    )
+    assert weights_sources == [out.resolve(), out.resolve()]
+    assert (out / "model.onnx.data").read_bytes() == b"fresh weights"
+    assert (out / "embedding.onnx.data").read_bytes() == b"fresh embedding data"
+    assert len(calibrations) == 1
+    assert json.loads((out / "kv_scales_int8_per_channel.json").read_text(encoding="utf-8")) == {"from": "calibration"}
+    manifest = json.loads((out / "package_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["weights_provenance"] == expected
+    assert manifest["kv_scale_provenance"]["weights"] == expected
+    assert (cache / "model.onnx.data").read_bytes() == b"stale weights"
+
+
+def test_dflash2_rejects_same_width_permuted_target_taps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    torch_stub = ModuleType("torch")
+    torch_stub.__path__ = []
+    torch_nn_stub = ModuleType("torch.nn")
+    torch_nn_functional_stub = ModuleType("torch.nn.functional")
+    safetensors_stub = ModuleType("safetensors")
+    torch_nn_stub.functional = torch_nn_functional_stub
+    torch_stub.nn = torch_nn_stub
+    safetensors_stub.safe_open = None
+    draft = tmp_path / "draft"
+    draft.mkdir()
+
+    def write_config(target_layer_ids):
+        config = {
+            "hidden_size": 8,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 1,
+            "num_key_value_heads": 1,
+            "head_dim": 8,
+            "intermediate_size": 16,
+            "rms_norm_eps": 1e-6,
+            "rope_parameters": {"rope_theta": 10000.0},
+            "dflash_config": {
+                "block_size": 8,
+                "conv_kernel_size": 2,
+                "conv_group_size": 8,
+                "selector_rank": 4,
+                "selector_top_k": 4,
+                "mask_token_id": 1,
+                "target_layer_ids": target_layer_ids,
+            },
+        }
+        (draft / "config.json").write_text(json.dumps(config), encoding="utf-8")
+
+    with monkeypatch.context() as patch:
+        patch.setitem(sys.modules, "torch", torch_stub)
+        patch.setitem(sys.modules, "torch.nn", torch_nn_stub)
+        patch.setitem(sys.modules, "torch.nn.functional", torch_nn_functional_stub)
+        patch.setitem(sys.modules, "safetensors", safetensors_stub)
+        common = _load_tool_module("inkling2_dflash2_common_taps", "dflash2_package_common.py")
+        assert list(common.TARGET_AUX_TAP_LAYER_IDS) == [5, 23, 41, 48]
+        common.validate_target_layer_ids([5, 23, 41, 48])
+        # Same width as the target's aux output, but the taps are read from the wrong layers.
+        write_config([23, 5, 41, 48])
+        with pytest.raises(ValueError, match="do not match the ordered taps"):
+            common.build_dflash2_onnx(draft, {}, None, None, 16, tmp_path / "out", None)
+        with pytest.raises(ValueError, match="do not match the ordered taps"):
+            common.validate_target_layer_ids([5, 23, 41, 47])
+    assert not (tmp_path / "out").exists()
