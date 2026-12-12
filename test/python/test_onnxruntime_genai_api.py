@@ -10,6 +10,8 @@ import logging
 import os
 import re
 import shutil
+import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -396,6 +398,41 @@ def test_log_filename(test_data_path):
 
     og.set_log_options(enabled=False, filename="")
     og.set_log_callback(None)
+
+
+def test_every_class_keeps_the_shutdown_until_its_objects_are_freed():
+    # OgaShutdown() runs when the module's cleanup capsule is freed. An object keeps its class, so a class that
+    # keeps the capsule keeps the shutdown until its last object is freed.
+    extension = sys.modules["onnxruntime_genai.onnxruntime_genai"]
+    classes = [value for value in vars(extension).values() if isinstance(value, type)]
+    assert og.Generator in classes and og.Model in classes
+    assert all(cls._cleanup is extension._cleanup for cls in classes)
+
+
+def test_objects_alive_at_interpreter_exit_are_freed_before_shutdown(test_data_path):
+    # At exit, Python may clear onnxruntime_genai before a module that still holds one of its objects. Keeping
+    # __main__ referenced from sys makes that happen every time (importing torch did it too). OgaShutdown() then
+    # ran first: it reported the generator as leaked, and freeing it afterwards crashed the process. A build with
+    # pybind11 2 hid it: clearing the module did not free the capsule there.
+    model_path = os.fspath(Path(test_data_path) / "models" / "hf-internal-testing" / "tiny-random-gpt2-fp32")
+    script = f"""
+import sys
+
+sys._keep_main = sys.modules[__name__]
+
+import onnxruntime_genai as og
+
+og.set_log_options(enabled=True)
+model = og.Model({model_path!r})
+params = og.GeneratorParams(model)
+params.set_search_options(max_length=10)
+generator = og.Generator(model, params)
+generator.append_tokens([0, 0, 0, 52])
+generator.generate_next_token()
+"""
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=300, check=False)
+    assert result.returncode == 0, result.stderr
+    assert "leaked" not in result.stderr, result.stderr
 
 
 def test_named_tensors():
