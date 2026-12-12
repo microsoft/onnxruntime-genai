@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <limits>
 #include "config_utils.h"
 #include "models/preprocessing/genai_tokenizer.h"
 #include "models/postprocessing/asr_post_processor.h"
@@ -618,6 +619,21 @@ std::mt19937 CreateRandomGenerator(int random_seed) {
   return std::mt19937{seed_sequence};
 }
 
+size_t GetPaddedInputIdsSize(size_t input_ids_size, int window_size) {
+  if (window_size <= 0)
+    throw std::runtime_error("sliding window size must be greater than 0");
+
+  const size_t window = static_cast<size_t>(window_size);
+  const size_t remainder = input_ids_size % window;
+  if (remainder == 0)
+    return input_ids_size;
+
+  const size_t padding = window - remainder;
+  if (input_ids_size > std::numeric_limits<size_t>::max() - padding)
+    throw std::runtime_error("padded input_ids size overflows size_t");
+  return input_ids_size + padding;
+}
+
 Generator::Generator(const Model& model, const GeneratorParams& params)
     : model_{model.shared_from_this()},
       generation_telemetry_{model.telemetry_session_id_, ModelType::IsTransducer(model.config_->model.type)},
@@ -749,8 +765,7 @@ size_t Generator::PaddedInputIdsSize(size_t input_ids_count) const {
   const auto& sliding_window = model_->config_->model.decoder.sliding_window;
   if (!sliding_window.has_value() || !sliding_window->slide_inputs)
     return input_ids_count;
-  const auto window_size = static_cast<size_t>(sliding_window->window_size);
-  return (input_ids_count + window_size - 1) / window_size * window_size;
+  return GetPaddedInputIdsSize(input_ids_count, sliding_window->window_size);
 }
 
 DeviceSpan<int32_t> Generator::AllocateInputIdsOnDevice(cpu_span<const int32_t> input_ids) {
@@ -770,7 +785,14 @@ DeviceSpan<int32_t> Generator::AllocateInputIdsOnDevice(cpu_span<const int32_t> 
 }
 
 void Generator::ThrowIfAppendExceedsMaxLength(size_t input_ids_count) {
-  if ((input_ids_count / state_->params_->search.batch_size) + search_->GetSequenceLength() > state_->params_->search.max_length)
+  const size_t batch_size = static_cast<size_t>(state_->params_->search.batch_size);
+  if (input_ids_count % batch_size != 0)
+    throw std::runtime_error("input_ids size must be divisible by batch_size");
+
+  const size_t input_count_per_batch = input_ids_count / batch_size;
+  const size_t current_length = search_->GetSequenceLength();
+  const size_t max_length = static_cast<size_t>(state_->params_->search.max_length);
+  if (current_length > max_length || input_count_per_batch > max_length - current_length)
     throw std::runtime_error("input_ids size (" + std::to_string(input_ids_count) + ") + current sequence length (" + std::to_string(search_->GetSequenceLength()) + ") exceeds max length (" + std::to_string(state_->params_->search.max_length) + ")");
 }
 
@@ -971,9 +993,7 @@ void Generator::ComputeLogits(DeviceSpan<int32_t> next_tokens) {
       auto forced_tokens = AllocateInputIdsOnDevice(forced_tokens_span);
       search_->AppendTokens(forced_tokens);
 
-      std::span<int32_t> new_next_token_span{ff_tokens};
-      auto new_next_token = AllocateInputIdsOnDevice(new_next_token_span);
-      logits = RunWithRopeCache(new_next_token);
+      logits = RunWithRopeCache(forced_tokens);
       if (g_log.enabled && g_log.model_logits) {
         auto& stream_ = Log("model_logits");
         DumpValues(stream_, Ort::TypeToTensorType<float>, logits.CopyDeviceToCpu().data(), logits.size());
