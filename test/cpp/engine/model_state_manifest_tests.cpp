@@ -234,7 +234,8 @@ TEST(ModelStateManifestTest, DisabledIndexerCapacityRejectsMalformedSessionWitho
     if (malformed == 1)
       metadata.AddOutput("state_update.1.indexer", half, {-1, -1, 128});
     if (malformed == 2)
-      metadata.AddOutput("state_update.1.indexer", half, {-1, 9, 128});
+      metadata.AddOutput("state_update.1.indexer", half,
+                         {-1, Config::Model::Decoder::MaxStateUpdateCapacity + 1, 128});
     if (malformed == 3)
       metadata.AddOutput("state_update.1.indexer", half, {-1, 4});
     if (malformed == 4)

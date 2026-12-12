@@ -168,6 +168,7 @@ An MTP graph has no such split: it consumes the decoder hidden state directly, s
 - `aux_hidden_state_layers`: ordered target tap indices. For supported block drafters, infer them from checkpoint `target_layer_ids + 1` when omitted. An explicit list must match exactly and be in range.
 - `state_update_capacity`: target recurrent-state capture/rollback capacity. This changes target graph outputs and must not be placed under the drafter or changed by a runtime-only overlay.
 - `deferred_state_update`: boolean, default `false`. Adds pending state-update inputs to the target graph so that each verify step commits the accepted prefix of the previous step's captures instead of running a separate replay pass. Requires a nonzero `state_update_capacity` and the CUDA EP.
+- `tree_verification`: boolean, default `false`. Adds the `int32[num_tokens]` `tree_parent_ids` input that UBTree draft-tree verification feeds to every PagedAttention, causal-convolution, and GatedDeltaNet node, and binds it as `model.decoder.inputs.tree_parent_ids`. Requires paged attention and the CUDA EP; hybrid targets also require a nonzero `state_update_capacity`, which bounds the tree size.
 
 Resolve checkpoint-dependent requirements before building the target graph. DFlash2/DSpark require a compatible paged target and shared page size; target KV quantization does not imply drafter KV quantization.
 
@@ -197,6 +198,10 @@ Allow supported settings under:
 - `engine.dynamic_batching.dflash2_max_snapshots`, an integer from `0` through `2147483647` (default `1`). `0` disables windowed DFlash 2 prefix snapshots without disabling target prefix caching. The runtime caps the effective count by its cache memory budget and target checkpoint capacity (`max_batch_size`). This is runtime resource policy, not a graph property. The selected runtime profile overrides the base value before Engine construction.
 - `model.<existing-component>.session_options` and `run_options`, including supported provider, allocator, threading, and profiling options.
 - `runtime_profiles`, for typed CUDA memory-class overlays applied before model and Engine construction.
+
+`max_draft_tokens` is an integer from `1` through `31`, subject to the exported drafter and target state capacity.
+For UBTree, a positive `tree_budget` is the drafter limit instead of `num_draft_tokens`, and the root uses one
+slot of the target state capacity.
 
 When every memory class uses the same ONNX graphs, place `runtime_profiles` directly inside `runtime_config`. Model Builder validates and writes the array to `genai_config.json` in the first export pass. No post-processing pass is needed. A profile overlay may change `engine.dynamic_batching`, `search.chunk_size`, and `speculative.max_draft_tokens`. Profiles cannot override `search.max_length`; the Engine derives each GPU's request ceiling from the profile's cache allocation.
 

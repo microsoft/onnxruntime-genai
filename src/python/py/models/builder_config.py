@@ -1131,7 +1131,9 @@ def flatten_drafter_options(
 
 def flatten_speculative_options(options: dict[str, Any], flattened: dict[str, Any]):
     check_fields(
-        options, {"aux_hidden_state_layers", "state_update_capacity", "deferred_state_update"}, "speculative_options"
+        options,
+        {"aux_hidden_state_layers", "state_update_capacity", "deferred_state_update", "tree_verification"},
+        "speculative_options",
     )
     if "aux_hidden_state_layers" in options:
         layers = options["aux_hidden_state_layers"]
@@ -1148,6 +1150,10 @@ def flatten_speculative_options(options: dict[str, Any], flattened: dict[str, An
         if not isinstance(options["deferred_state_update"], bool):
             raise ValueError("speculative_options.deferred_state_update must be a boolean")
         flattened["deferred_state_update"] = options["deferred_state_update"]
+    if "tree_verification" in options:
+        if not isinstance(options["tree_verification"], bool):
+            raise ValueError("speculative_options.tree_verification must be a boolean")
+        flattened["tree_verification"] = options["tree_verification"]
 
 
 def normalize_builder_config(
@@ -1419,18 +1425,24 @@ def validate_runtime_config(runtime_config: dict[str, Any], generated_config: di
         if (
             isinstance(max_draft_tokens, bool)
             or not isinstance(max_draft_tokens, int)
-            or not 1 <= max_draft_tokens <= 16
+            or not 1 <= max_draft_tokens <= 31
         ):
-            raise ValueError("runtime_config.speculative.max_draft_tokens must be an integer between 1 and 16")
+            raise ValueError("runtime_config.speculative.max_draft_tokens must be an integer between 1 and 31")
         generated_model = generated_config.get("model", {})
-        capacities = [
-            component["num_draft_tokens"]
-            for component in generated_model.values()
-            if isinstance(component, dict) and isinstance(component.get("num_draft_tokens"), int)
-        ]
+        capacities = []
+        tree_mode = False
+        for name, component in generated_model.items():
+            if not isinstance(component, dict):
+                continue
+            tree_budget = component.get("tree_budget")
+            if name in {"dflash2", "ubtree"} and type(tree_budget) is int and tree_budget > 0:
+                capacities.append(tree_budget)
+                tree_mode = True
+            elif isinstance(component.get("num_draft_tokens"), int):
+                capacities.append(component["num_draft_tokens"])
         decoder_capacity = generated_model.get("decoder", {}).get("state_update_capacity")
         if isinstance(decoder_capacity, int) and decoder_capacity > 0:
-            capacities.append(decoder_capacity)
+            capacities.append(decoder_capacity - 1 if tree_mode else decoder_capacity)
         has_dynamic_mtp = isinstance(generated_model.get("mtp"), dict)
         if not capacities and not has_dynamic_mtp:
             raise ValueError("runtime_config references absent speculative configuration")

@@ -279,6 +279,19 @@ struct RecordingCacheManager : CacheManager {
         cache_.prefix_commits.push_back({row, request_id, step_tokens, kept_tokens});
       }
 
+      void CommitTreePath(size_t row, const void* request_id,
+                          size_t past_slots, size_t step_tokens,
+                          std::span<const int32_t> accepted_nodes,
+                          Tensor* /*aux_hidden_states*/,
+                          size_t /*aux_packed_offset*/) override {
+        if (committed_) {
+          throw std::logic_error("Recording cache reservation is already committed.");
+        }
+        cache_.tree_commits.push_back(
+            {row, request_id, past_slots, step_tokens,
+             std::vector<int32_t>(accepted_nodes.begin(), accepted_nodes.end())});
+      }
+
       void Commit() override {
         if (committed_) {
           throw std::logic_error("Recording cache reservation can only commit once.");
@@ -395,6 +408,15 @@ struct RecordingCacheManager : CacheManager {
     size_t kept_tokens{};
   };
   std::vector<PrefixCommit> prefix_commits;
+
+  struct TreeCommit {
+    size_t row{};
+    const void* request_id{};
+    size_t past_slots{};
+    size_t step_tokens{};
+    std::vector<int32_t> accepted_nodes;
+  };
+  std::vector<TreeCommit> tree_commits;
 
   // Recorded call counts.
   mutable int can_allocate_calls{0};
@@ -624,6 +646,10 @@ struct RecordingModelExecutor : ModelExecutor {
     verify_row_logits_ = std::move(logits);
   }
   bool SupportsDraftVerification() const override {
+    return supports_draft_verification_;
+  }
+  // The recording executor fabricates verify rows, so it accepts trees whenever it verifies drafts.
+  bool SupportsDraftTreeVerification() const override {
     return supports_draft_verification_;
   }
   void SetSupportsDraftVerification(bool supported) {

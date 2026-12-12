@@ -7,7 +7,7 @@
 
 namespace Generators {
 
-inline constexpr size_t kSpeculativeAcceptanceLengthBins = 8;
+inline constexpr size_t kSpeculativeAcceptanceLengthBins = 32;
 
 // Separates draft work from output delivery and exposes the speedup formula terms.
 // Target-dependent formula fields are zero without a baseline or when guidance is active.

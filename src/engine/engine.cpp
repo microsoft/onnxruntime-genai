@@ -9,6 +9,7 @@
 #include "../models/preprocessing/multi_modal_processor.h"
 #include "../models/preprocessing/processor.h"
 #include "../models/cpu_embedding.h"
+#include "../models/env_utils.h"
 #include "../stop_string_controller.h"
 #include "../stop_string_matcher.h"
 #include "decoders/varlen_decoder_io.h"
@@ -233,6 +234,13 @@ Engine::Engine(std::shared_ptr<Model> model, EngineDependencies dependencies)
   }
   backend_capabilities_ = ResolveBackendCapabilities(
       *model_, *cache_manager_, *scheduler_, *model_executor_, dependencies.backend_capabilities);
+  if (dflash2_drafter_ && model_->config_->model.dflash2.tree_budget > 0 &&
+      MaxDraftTreeTokensPerStep() == 0) {
+    throw std::runtime_error(
+        "UBTree tree verification (model.ubtree.tree_budget > 0) requires a target with a rank-1 int32 "
+        "tree_parent_ids input and fixed state that supports tree replay (causal conv and gated delta "
+        "net only); set tree_budget to 0 for this target.");
+  }
   fatal_contract_fallback_error_ =
       MakeFatalFallbackError(StepOutcomeKind::ExecutionContractFailure);
   fatal_execution_fallback_error_ =
@@ -347,7 +355,8 @@ EngineDependencies Engine::CreateDependencies(std::shared_ptr<Model> model) {
 
 void Engine::PrepareDflash2Feeds(const StepPlan& plan,
                                  const std::vector<RequestStepResult>& results) {
-  const size_t max_drafts = std::min(MaxDraftTokensPerStep(), dflash2_drafter_->NumDraftTokens());
+  const auto& dflash2_cfg = model_->config_->model.dflash2;
+  const bool tree_mode = dflash2_cfg.tree_budget > 0;
   dflash2_feeds_.clear();
   dflash2_feeds_.reserve(plan.requests.size());
   dflash2_draft_widths_.clear();
@@ -358,10 +367,11 @@ void Engine::PrepareDflash2Feeds(const StepPlan& plan,
     using Proposal = Config::Model::Dflash2::SampledProposal;
     const Proposal sampled_proposal =
         greedy ? Proposal::None : model_->config_->model.dflash2.sampled_proposal;
-    const bool independent_sampling = sampled_proposal == Proposal::Independent;
-    // A sampled turn without a positive top_k fails draft validation, so it should not take a slot.
+    const bool independent_sampling = !tree_mode && sampled_proposal == Proposal::Independent;
+    // A sampled turn without a positive top_k fails draft validation unless UBTree tree verify is active.
     const bool drafts_enabled =
-        greedy || (sampled_proposal != Proposal::None && entry.request->TurnPolicy().top_k > 0);
+        greedy || (sampled_proposal != Proposal::None &&
+                   (tree_mode || entry.request->TurnPolicy().top_k > 0));
     const size_t accepted = entry.request->AcceptedDraftTokenCount();
     if (accepted > entry.draft_token_count) {
       throw std::logic_error("DFlash 2 observed more accepted drafts than the target planned.");
@@ -384,7 +394,7 @@ void Engine::PrepareDflash2Feeds(const StepPlan& plan,
     feed.first_position = first_position;
     feed.draft_eligible = drafts_enabled;
     feed.wants_independent_sampling = independent_sampling;
-    feed.wants_lattice = sampled_proposal == Proposal::Lattice;
+    feed.wants_lattice = tree_mode || sampled_proposal == Proposal::Lattice;
 
     // The committed length this step ends at: the accepted prefix plus the token just sampled.
     const int64_t length_after_step = static_cast<int64_t>(first_position + valid_rows) +
@@ -420,13 +430,21 @@ void Engine::PrepareDflash2Feeds(const StepPlan& plan,
         results[i].visible_token_count < remaining_turn_tokens
             ? remaining_turn_tokens - results[i].visible_token_count
             : 0;
+    const size_t effective_turn_budget =
+        tree_mode && remaining_turn_tokens_after_step > 1
+            ? std::numeric_limits<size_t>::max()
+            : remaining_turn_tokens_after_step;
+    const size_t req_cfg_cap =
+        tree_mode ? EffectiveUbTreeDraftCap(*model_->config_, plan.requests.size(), length_after_step)
+                  : dflash2_drafter_->NumDraftTokens();
+    const size_t req_max_drafts = std::min(MaxDraftTokensPerStep(), req_cfg_cap);
     const size_t width = Dflash2DraftWidth(
-        max_drafts, static_cast<size_t>(entry.request->SpeculativeOptions().max_draft_tokens),
+        req_max_drafts, static_cast<size_t>(entry.request->SpeculativeOptions().max_draft_tokens),
         static_cast<size_t>(length_after_step), sequence_limit,
-        remaining_turn_tokens_after_step);
+        effective_turn_budget);
     feed.wants_drafts = drafts_enabled && width > 0 &&
                         results[i].token_appended && !results[i].done &&
-                        !entry.request->DraftTokenValidationError();
+                        !entry.request->DraftTokenValidationError(tree_mode);
     feed.adaptive_draft_width =
         feed.wants_drafts && BlockDrafter::IsAdaptiveDraftEnabled(model_->config_->model.dflash2,
                                                                   plan.requests.size(), greedy, width);
@@ -515,6 +533,42 @@ void Engine::PublishDflash2DraftResults() {
         continue;
       }
       Request& request = *dflash2_feeds_[i].request;
+      const auto& dflash2_cfg = model_->config_->model.dflash2;
+      if (dflash2_cfg.tree_budget > 0 && lattice) {
+        std::vector<int32_t> tree_parents;
+        std::vector<int32_t> tree_depths;
+        const auto& policy = request.TurnPolicy();
+        static const bool sampled_ubtree_enabled = []() {
+          bool enabled = true;
+          GetEnv("ORTGENAI_UBTREE_SAMPLED_DRAFT", enabled);
+          return enabled;
+        }();
+        // greedy_path verifies a deterministic tree by sampling the target and matching, so only the
+        // lattice proposal samples the tree from the drafter distribution.
+        const bool sample_tree = !policy.IsGreedy() && sampled_ubtree_enabled &&
+                                 dflash2_cfg.sampled_proposal ==
+                                     Config::Model::Dflash2::SampledProposal::Lattice;
+        if (sample_tree) {
+          dflash2_rng_checkpoints_.emplace_back(&request, request.draft_rng_);
+          SampleUbTreeProposal(*lattice, dflash2_feeds_[i].anchor_token, dflash2_draft_widths_[i],
+                               static_cast<size_t>(dflash2_cfg.supertree_width),
+                               dflash2_cfg.tree_depth_bonus,
+                               policy.temperature, policy.top_k, policy.top_p,
+                               request.draft_rng_, drafts, tree_parents, tree_depths,
+                               distributions);
+          if (!drafts.empty()) {
+            request.SetDraftTree(drafts, tree_parents, tree_depths, distributions);
+          } else {
+            request.SetDraftTokens({});
+          }
+          continue;
+        }
+        BuildUbTreeProposal(*lattice, dflash2_feeds_[i].anchor_token, dflash2_draft_widths_[i],
+                            static_cast<size_t>(dflash2_cfg.supertree_width),
+                            dflash2_cfg.tree_depth_bonus, drafts, tree_parents, tree_depths);
+        request.SetDraftTree(drafts, tree_parents, tree_depths);
+        continue;
+      }
       if (lattice) {
         dflash2_rng_checkpoints_.emplace_back(&request, request.draft_rng_);
         const auto& policy = request.TurnPolicy();
@@ -2554,10 +2608,20 @@ void Engine::RunDynamic() {
         if (entry.draft_token_count == 0) {
           continue;
         }
-        reservation->CommitPrefix(
-            i, entry.request_id, entry.unprocessed_token_count,
-            entry.unprocessed_token_count - entry.draft_token_count +
-                entry.request->AcceptedDraftTokenCount());
+        if (entry.request->WasTreeVerified()) {
+          reservation->CommitTreePath(
+              i, entry.request_id,
+              static_cast<size_t>(entry.request->ProcessedSequenceLength()),
+              entry.unprocessed_token_count,
+              entry.request->AcceptedTreeNodes(),
+              scheduled_requests.AuxHiddenStates(),
+              entry.packed_token_offset);
+        } else {
+          reservation->CommitPrefix(
+              i, entry.request_id, entry.unprocessed_token_count,
+              entry.unprocessed_token_count - entry.draft_token_count +
+                  entry.request->AcceptedDraftTokenCount());
+        }
       }
       // MTP drafting is optional acceleration inside a mandatory target transaction. A recoverable
       // head failure (cache pressure, shape mismatch, binding or session error) must not roll the
@@ -3037,6 +3101,14 @@ size_t Engine::MaxDraftTokensPerStep() const {
   return backend_capabilities_.UsesTransactions() &&
                  model_executor_->SupportsDraftVerification()
              ? cache_manager_->MaxDraftTokensPerStep()
+             : 0;
+}
+
+size_t Engine::MaxDraftTreeTokensPerStep() const {
+  ValidateOwnerThread();
+  return backend_capabilities_.UsesTransactions() &&
+                 model_executor_->SupportsDraftTreeVerification()
+             ? cache_manager_->MaxDraftTreeTokensPerStep()
              : 0;
 }
 

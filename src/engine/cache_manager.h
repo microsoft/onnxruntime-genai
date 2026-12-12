@@ -33,6 +33,13 @@ struct CacheStepReservation {
                             size_t /*step_tokens*/, size_t /*kept_tokens*/) {
     throw std::logic_error("Cache step reservation cannot commit a partial step.");
   }
+  virtual void CommitTreePath(size_t /*row*/, const void* /*request_id*/,
+                              size_t /*past_slots*/, size_t /*step_tokens*/,
+                              std::span<const int32_t> /*accepted_nodes*/,
+                              Tensor* /*aux_hidden_states*/ = nullptr,
+                              size_t /*aux_packed_offset*/ = 0) {
+    throw std::logic_error("Cache step reservation cannot commit a tree path.");
+  }
   virtual void ValidateCommit() const {}
   virtual void PrepareCommit() { ValidateCommit(); }
   virtual void Commit() = 0;
@@ -130,6 +137,7 @@ struct CacheManager {
   // roll a rejected draft back. A verify step runs 1 + drafts tokens, so a model with recurrent
   // state is capped by its checkpoint window.
   virtual size_t MaxDraftTokensPerStep() const { return 0; }
+  virtual size_t MaxDraftTreeTokensPerStep() const { return MaxDraftTokensPerStep(); }
   virtual bool PrefixCachingEnabled() const { return false; }
   virtual std::shared_ptr<const PrefixCacheMatch> MatchPrefix(const Request&) {
     return nullptr;
@@ -272,6 +280,7 @@ struct PagedCacheManager : CacheManager {
   size_t MaxQueryTokensPerRequest() const override;
 
   size_t MaxDraftTokensPerStep() const override;
+  size_t MaxDraftTreeTokensPerStep() const override;
   bool PrefixCachingEnabled() const override { return key_value_cache_->PrefixCachingEnabled(); }
   std::shared_ptr<const PrefixCacheMatch> MatchPrefix(
       const Request& request) override;
@@ -310,6 +319,8 @@ struct PagedCacheManager : CacheManager {
                ? std::optional<FixedStatePoolSnapshot>{fixed_state_pool_->Snapshot()}
                : std::nullopt;
   }
+
+  PagedKeyValueCache& KeyValueCacheForTesting() { return *key_value_cache_; }
 
   StepPlanningResult PlanStepResources(StepPlan& plan) const override;
 

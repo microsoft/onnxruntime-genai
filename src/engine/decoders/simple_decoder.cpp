@@ -184,8 +184,12 @@ void SimpleDecoder::Decode(ScheduledRequests& scheduled_requests,
   size_t steady_verify_tokens = 1;
   if (!model_->config_->model.dflash2.filename.empty() &&
       model_->config_->model.dflash2.num_draft_tokens > 0 && scheduled_requests.size() > 0) {
+    const int64_t seq_len =
+        scheduled_requests.size() == 1 ? scheduled_requests[0]->ProcessedSequenceLength() : 0;
+    const size_t cfg_draft_cap =
+        EffectiveUbTreeDraftCap(*model_->config_, scheduled_requests.size(), seq_len);
     const size_t steady_drafts = std::min({cache_manager_->MaxDraftTokensPerStep(),
-                                           static_cast<size_t>(model_->config_->model.dflash2.num_draft_tokens),
+                                           cfg_draft_cap,
                                            static_cast<size_t>(scheduled_requests[0]->SpeculativeOptions().max_draft_tokens)});
     steady_verify_tokens = steady_drafts + 1;
     const size_t sched_cap = model_->config_->engine.dynamic_batching

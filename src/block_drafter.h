@@ -80,6 +80,23 @@ void BlockDrafterSampleLatticePath(const BlockDrafterLattice& lattice, size_t st
                                    std::vector<int32_t>& tokens,
                                    std::vector<TargetTokenSelection>& distributions);
 
+void BuildUbTreeProposal(const BlockDrafterLattice& lattice, int32_t anchor_token, size_t budget,
+                         size_t supertree_width, float depth_bonus,
+                         std::vector<int32_t>& out_tokens,
+                         std::vector<int32_t>& out_parent_ids,
+                         std::vector<int32_t>& out_depths);
+
+size_t EffectiveUbTreeDraftCap(const Config& config, size_t batch_size, int64_t committed_seq_len);
+
+void SampleUbTreeProposal(const BlockDrafterLattice& lattice, int32_t anchor_token, size_t budget,
+                          size_t supertree_width, float depth_bonus,
+                          float temperature, int top_k, float top_p,
+                          std::mt19937& rng,
+                          std::vector<int32_t>& out_tokens,
+                          std::vector<int32_t>& out_parent_ids,
+                          std::vector<int32_t>& out_depths,
+                          std::vector<TargetTokenSelection>& out_distributions);
+
 /**
  * @brief Hosts a DFlash 2 or DSpark block-drafter ONNX session.
  */
@@ -165,7 +182,10 @@ struct BlockDrafter {
   static size_t EmbeddingReservedBytes(size_t max_batch_size, size_t query_block_size,
                                        size_t hidden_size, ONNXTensorElementDataType type);
 
-  size_t NumDraftTokens() const { return static_cast<size_t>(config_.num_draft_tokens); }
+  size_t NumDraftTokens() const {
+    return config_.tree_budget > 0 ? static_cast<size_t>(config_.tree_budget)
+                                   : static_cast<size_t>(config_.num_draft_tokens);
+  }
   size_t AuxHiddenSize() const { return aux_hidden_size_; }
   ONNXTensorElementDataType AuxType() const { return aux_type_; }
   void SetFreshStagingMirrors(bool fresh) noexcept { staging_.SetFreshMirrorPerUpload(fresh); }
@@ -173,7 +193,9 @@ struct BlockDrafter {
   size_t ContextWindow() const noexcept { return context_window_; }
   // Window from which a new or released request may join at a non-zero position; 0 when every
   // request must ingest its context from position 0 (full-attention and DSpark drafters).
-  size_t RejoinContextWindow() const noexcept { return config_.is_dspark ? 0 : context_window_; }
+  size_t RejoinContextWindow() const noexcept {
+    return (config_.is_dspark || config_.is_ubtree) ? 0 : context_window_;
+  }
 
   static size_t PrefixCheckpointBytes(const Config& config, size_t paged_block_size,
                                       ONNXTensorElementDataType cache_type);

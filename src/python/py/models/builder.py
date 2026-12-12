@@ -221,6 +221,7 @@ def check_extra_options(
         "exclude_mtp",
         "use_device_allocator_for_initializers",
         "deferred_state_update",
+        "tree_verification",
     ]
 
     for key in bools:
@@ -247,7 +248,7 @@ def check_extra_options(
         # The kernel packs every captured transition into one fixed-width capsule per layer, so the
         # number of tokens a single forward can record is bounded by that capsule. Keep this limit
         # synchronized with kMaxStateUpdateCapacity in src/config.cpp and the model-builder README.
-        max_state_update_capacity = 8
+        max_state_update_capacity = 32
         message = f"state_update_capacity must be an integer from 0 through {max_state_update_capacity}."
         try:
             state_update_capacity = int(extra_options["state_update_capacity"])
@@ -259,13 +260,18 @@ def check_extra_options(
             raise ValueError("state_update_capacity requires use_paged_attention=true.")
         extra_options["state_update_capacity"] = state_update_capacity
 
+    if extra_options.get("tree_verification", False) and (
+        execution_provider != "cuda" or not extra_options.get("use_paged_attention", False)
+    ):
+        raise ValueError("tree_verification requires the CUDA EP and use_paged_attention=true.")
+
     if "max_draft_tokens" in extra_options:
-        message = "max_draft_tokens must be an integer between 1 and 16."
+        message = "max_draft_tokens must be an integer between 1 and 31."
         try:
             max_draft_tokens = int(str(extra_options["max_draft_tokens"]).strip())
         except (TypeError, ValueError) as e:
             raise ValueError(message) from e
-        if not 1 <= max_draft_tokens <= 16:
+        if not 1 <= max_draft_tokens <= 31:
             raise ValueError(message)
         extra_options["max_draft_tokens"] = max_draft_tokens
 
@@ -1181,6 +1187,10 @@ def get_args():
                 deferred_state_update = Let the next verify step commit the accepted prefix of the previous step's
                     compact state updates (pending_state_update / pending_count inputs) instead of a separate
                     replay pass. Default is false. Requires a nonzero state_update_capacity and the CUDA EP.
+                tree_verification = Export the int32 `tree_parent_ids` input that UBTree draft-tree verification
+                    feeds to every PagedAttention, VarlenCausalConvWithState, and GatedDeltaNet node, and bind it
+                    in genai_config.json. Default is false. Requires the CUDA EP and use_paged_attention=true;
+                    hybrid models also require a nonzero state_update_capacity.
                 state_window = Configure hybrid Qwen recurrent/conv state history. Default is 0 (disabled).
                     Must be a non-negative integer. For MTP verification, W must be at least num_speculative_tokens + 1.
                     GatedDeltaNet accepts 0 or 2..9. A nonzero window sets state_update_capacity=W-1;

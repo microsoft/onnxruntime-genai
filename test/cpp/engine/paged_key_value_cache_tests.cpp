@@ -2692,6 +2692,67 @@ TEST(PagedKeyValueCacheAllocationTest, ThrowsBadAllocAndReleasesPriorSlabsWhenRe
   }
 }
 
+TEST(PagedKeyValueCacheManifestTest, TreeCompactionUsesWindowRingBlockIdsForSlidingKvAndScales) {
+  auto model = CreateModel(GetOrtEnv(), MODEL_PATH "engine/synthetic-paged-scales");
+  auto& batching = *model->config_->engine.dynamic_batching;
+  batching.prefix_caching = false;
+  // synthetic-paged-scales declares 128 blocks on both full and windowed scale inputs (64 two-block rings).
+  batching.max_batch_size = 64;
+  auto& decoder = model->config_->model.decoder;
+  decoder.sliding_window.emplace();
+  decoder.sliding_window->window_size = 4;
+  decoder.sliding_window->layers = {4};
+  decoder.inputs.block_table_windowed = decoder.inputs.block_table;
+  model->config_->search.chunk_size = 4;
+
+  auto assign_target = MakeDoublesEngine(model, /*capacity=*/2, EosToken(*model)).engine;
+  auto cache = MakePagedCache(model);
+
+  // Commit 8 prompt tokens across two 4-token blocks so past_slots = 8 wraps the 2-block
+  // sliding-window ring (column 2 -> ring column 0, while full-attention column 2 -> block 2).
+  auto request = CreateRequestWithPrompt(
+      assign_target, std::array<int32_t, 8>{2, 3, 4, 5, 6, 7, 8, 9});
+  cache->Add(request);
+  cache->AppendTokens(request);
+
+  const void* req_id = request.get();
+  std::array<PagedCacheReservationRequest, 1> reqs{
+      PagedCacheReservationRequest{req_id, /*target_slots=*/11, /*newly_admitted=*/false, /*whole_sequence_slots=*/11}};
+  auto reservation = cache->Reserve(reqs);
+  const size_t cols = reservation.RequiredBlockTableColumns();
+  ASSERT_EQ(cols, 3u);
+
+  std::vector<int32_t> full_blocks(cols, -1);
+  std::vector<int32_t> win_blocks(cols, -1);
+  reservation.FillBlockTable(std::span<const void* const>{&req_id, 1}, cols, full_blocks);
+  reservation.FillWindowBlockTable(std::span<const void* const>{&req_id, 1}, cols, win_blocks);
+  ASSERT_NE(full_blocks[2], win_blocks[2]);
+
+  std::vector<TableRowCompactionDesc> descs;
+  const std::array<int32_t, 2> accepted_nodes{0, 2};
+  cache->AppendTreeCompactionDescs(req_id, /*past_slots=*/8, accepted_nodes, reservation, descs);
+
+  // 2 layers * (K + V) + 2 layers * (K_scale + V_scale) = 8 descriptors:
+  //   [0, 1] = layer 1 full K/V, [2, 3] = layer 4 window K/V,
+  //   [4, 5] = layer 1 full K/V scales, [6, 7] = layer 4 window K/V scales.
+  ASSERT_EQ(descs.size(), 8u);
+  const uint32_t expected_full_dst = static_cast<uint32_t>(full_blocks[2] * 4 + 1);
+  const uint32_t expected_full_src = static_cast<uint32_t>(full_blocks[2] * 4 + 2);
+  const uint32_t expected_win_dst = static_cast<uint32_t>(win_blocks[2] * 4 + 1);
+  const uint32_t expected_win_src = static_cast<uint32_t>(win_blocks[2] * 4 + 2);
+
+  for (const size_t idx : {size_t{0}, size_t{1}, size_t{4}, size_t{5}}) {
+    EXPECT_EQ(descs[idx].pair_count, 1u);
+    EXPECT_EQ(descs[idx].dst_rows[0], expected_full_dst) << "idx=" << idx;
+    EXPECT_EQ(descs[idx].src_rows[0], expected_full_src) << "idx=" << idx;
+  }
+  for (const size_t idx : {size_t{2}, size_t{3}, size_t{6}, size_t{7}}) {
+    EXPECT_EQ(descs[idx].pair_count, 1u);
+    EXPECT_EQ(descs[idx].dst_rows[0], expected_win_dst) << "idx=" << idx;
+    EXPECT_EQ(descs[idx].src_rows[0], expected_win_src) << "idx=" << idx;
+  }
+}
+
 }  // namespace
 }  // namespace test
 }  // namespace Generators

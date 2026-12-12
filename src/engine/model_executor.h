@@ -58,6 +58,8 @@ struct ModelExecutor {
 
   virtual bool SupportsDraftVerification() const { return false; }
 
+  /** @brief True when Decode can verify a draft tree, which needs a target tree_parent_ids input. */
+  virtual bool SupportsDraftTreeVerification() const { return false; }
   /**
    * @brief True when Decode chooses the next tokens itself instead of attaching decoder state with logits.
    *
@@ -109,6 +111,7 @@ struct DecoderModelExecutor : ModelExecutor {
               ExecutionContext& context) override;
 
   bool SupportsDraftVerification() const override;
+  bool SupportsDraftTreeVerification() const override;
 
  private:
   std::shared_ptr<Model> model_;

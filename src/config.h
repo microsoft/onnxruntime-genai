@@ -601,7 +601,7 @@ struct Config {
         Indexer,
       };
 
-      static constexpr int MaxStateUpdateCapacity = 8;
+      static constexpr int MaxStateUpdateCapacity = 32;
 
       struct StateUpdate {
         int capacity{};
@@ -680,6 +680,7 @@ struct Config {
 
         // Parakeet TDT decoder (prediction network) extra inputs
         std::string targets_length;
+        std::string tree_parent_ids;
       } inputs;
 
       struct Outputs {
@@ -888,6 +889,7 @@ struct Config {
     struct Dflash2 {
       std::string filename;  // e.g. "dflash2.onnx"
       bool is_dspark{};      // True when parsed from the model.dspark alias.
+      bool is_ubtree{};      // True when parsed from the model.ubtree alias or tree_budget > 0.
       std::optional<bool> configured_alias_is_dspark;
       std::optional<SessionOptions> session_options;
       std::optional<RunOptions> run_options;
@@ -898,10 +900,15 @@ struct Config {
       int num_key_value_heads{};
       int head_size{};
       int block_size{};        // Query rows per request.
-      int num_draft_tokens{};  // DFlash 2: block_size - 1; DSpark: block_size.
+      int num_draft_tokens{};  // DFlash 2 / UBTree: block_size - 1; DSpark: block_size.
       int selector_top_k{};
       int mask_token_id{};
       int sliding_window{-1};
+      int tree_budget{0};               // Non-root UBTree verification nodes (0 = linear lattice walk).
+      int tree_budget_multibatch{0};    // Optional smaller tree_budget when active batch > 1.
+      int tree_budget_long_context{0};  // Optional tree_budget cap at long context (>= 16K); 0 = auto.
+      int supertree_width{12};          // UBTree beam width per depth.
+      float tree_depth_bonus{0.0f};     // Non-positive UBTree depth bonus.
       // How a sampled (non-greedy) turn drafts. Greedy turns always walk the lattice greedily.
       enum class SampledProposal {
         None,         // Sampled turns decode without block drafts.
@@ -979,6 +986,9 @@ struct Config {
   } search;
 
   struct Speculative {
+    static constexpr int kMaxDraftTokens = 31;
+    // Standalone draft-model and n-gram strategies verify at most this many drafts per round.
+    static constexpr int kMaxStandaloneDraftTokens = 16;
     // Fixed proposal width when min_adaptive_k is 0. Four conservatively amortizes target
     // verification without excessive draft work; the best value depends on acceptance and EP cost.
     int max_draft_tokens{4};
