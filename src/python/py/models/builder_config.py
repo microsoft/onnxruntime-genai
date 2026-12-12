@@ -88,6 +88,8 @@ SESSION_OPTION_INTEGER_FIELDS = (
     "log_verbosity_level",
 )
 SESSION_OPTION_BOOLEAN_FIELDS = ("enable_cpu_mem_arena", "enable_mem_pattern")
+# model.type values served by the qwen4_graph runtime (see src/models/model_type.h), including legacy spellings.
+QWEN4_GRAPH_MODEL_TYPES = ("qwen4_graph", "qwen4_flash_graph", "qwen38_flash_graph")
 GRAPH_OPTIMIZATION_LEVELS = (
     "ORT_DISABLE_ALL",
     "ORT_ENABLE_BASIC",
@@ -1701,7 +1703,9 @@ def validate_runtime_profiles(runtime_profiles: Any, generated_config: dict[str,
         model = overlay.get("model", {})
         if not isinstance(model, dict):
             raise ValueError(f"{path}.overlay.model must be an object")
-        check_fields(model, {"decoder", "embedding", "dflash2", "qwen38_graph"}, f"{path}.overlay.model")
+        check_fields(model, {"decoder", "embedding", "dflash2", "qwen4_graph", "qwen38_graph"}, f"{path}.overlay.model")
+        if "qwen4_graph" in model and "qwen38_graph" in model:
+            raise ValueError(f"{path}.overlay.model cannot configure both qwen4_graph and qwen38_graph")
         decoder = model.get("decoder", {})
         if not isinstance(decoder, dict):
             raise ValueError(f"{path}.overlay.model.decoder must be an object")
@@ -1721,28 +1725,29 @@ def validate_runtime_profiles(runtime_profiles: Any, generated_config: dict[str,
                 windows_path = PureWindowsPath(filename)
                 if windows_path.drive or windows_path.root or PurePosixPath(filename).is_absolute() or ".." in windows_path.parts:
                     raise ValueError(f"{component_path}.filename must be package-relative without '..' components")
-        if "qwen38_graph" in model:
-            q38 = model["qwen38_graph"]
-            q38_path = f"{path}.overlay.model.qwen38_graph"
-            if not isinstance(q38, dict):
-                raise ValueError(f"{q38_path} must be an object")
-            model_type = generated_config.get("model", {}).get("type")
-            if q38 and model_type != "qwen38_flash_graph":
-                raise ValueError(f"{q38_path} applies only to model.type 'qwen38_flash_graph', not {model_type!r}")
-            check_fields(q38, {"prefill"}, q38_path)
-            if "prefill" in q38:
-                pf = q38["prefill"]
-                pf_path = f"{q38_path}.prefill"
-                if not isinstance(pf, dict):
-                    raise ValueError(f"{pf_path} must be an object")
-                check_fields(pf, {"chunk", "max_chunk"}, pf_path)
-                int32_max = 2**31 - 1
-                for field_name, minimum in (("chunk", 0), ("max_chunk", 1)):
-                    if field_name not in pf:
-                        continue
-                    value = pf[field_name]
-                    if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= int32_max:
-                        raise ValueError(f"{pf_path}.{field_name} must be an integer in [{minimum}, {int32_max}]")
+        for graph_key in ("qwen4_graph", "qwen38_graph"):
+            if graph_key in model:
+                qg = model[graph_key]
+                qg_path = f"{path}.overlay.model.{graph_key}"
+                if not isinstance(qg, dict):
+                    raise ValueError(f"{qg_path} must be an object")
+                model_type = generated_config.get("model", {}).get("type")
+                if qg and model_type not in QWEN4_GRAPH_MODEL_TYPES:
+                    raise ValueError(f"{qg_path} applies only to model.type 'qwen4_graph' (or a legacy alias), not {model_type!r}")
+                check_fields(qg, {"prefill"}, qg_path)
+                if "prefill" in qg:
+                    pf = qg["prefill"]
+                    pf_path = f"{qg_path}.prefill"
+                    if not isinstance(pf, dict):
+                        raise ValueError(f"{pf_path} must be an object")
+                    check_fields(pf, {"chunk", "max_chunk"}, pf_path)
+                    int32_max = 2**31 - 1
+                    for field_name, minimum in (("chunk", 0), ("max_chunk", 1)):
+                        if field_name not in pf:
+                            continue
+                        value = pf[field_name]
+                        if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= int32_max:
+                            raise ValueError(f"{pf_path}.{field_name} must be an integer in [{minimum}, {int32_max}]")
 
         engine = overlay.get("engine", {})
         if not isinstance(engine, dict):

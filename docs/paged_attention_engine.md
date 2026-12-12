@@ -2577,7 +2577,7 @@ A static backend may select and verify tokens internally rather than return logi
 
 Such a backend owns its fixed-state, replay and device-lifetime contracts; it does not inherit dynamic paging or transactional rollback. Capabilities determine supported policies and request limits. Known device failures must be reported before a slot is reset or reused, and an unsafe failure poisons the shared execution context.
 
-See the [backend-specific documentation](../src/python/py/models/docs/qwen3_8.md#static-backend-that-selects-its-own-tokens) for concrete graph, slot and deployment requirements.
+See the [backend-specific documentation](../src/python/py/models/docs/qwen4.md#static-backend-that-selects-its-own-tokens) for concrete graph, slot and deployment requirements.
 
 ## Experimental low-level public API shape
 

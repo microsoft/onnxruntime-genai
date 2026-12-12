@@ -1,20 +1,19 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
+"""Deprecated import path of the :mod:`..qwen4` builder package.
 
-from .embedding import Qwen4ExpEmbeddingModel
-from .engram import Qwen4ExpEngramModel
-from .graph import Qwen4ExpGraphModel
-from .model import Qwen4ExpModel
-from .mtp import Qwen4ExpMTPTextModel
-from .text import Qwen4ExpTextModel
-from .vision import Qwen4ExpVisionModel
+`builders.qwen3_8` and its submodules (`builders.qwen3_8.model`, `.text`, ...) are the `builders.qwen4` modules themselves, so
+existing imports keep working. Migrate them to `builders.qwen4`.
+"""
 
-__all__ = [
-    "Qwen4ExpEmbeddingModel",
-    "Qwen4ExpEngramModel",
-    "Qwen4ExpGraphModel",
-    "Qwen4ExpMTPTextModel",
-    "Qwen4ExpModel",
-    "Qwen4ExpTextModel",
-    "Qwen4ExpVisionModel",
-]
+import importlib
+import sys
+
+from ..qwen4 import *  # noqa: F403
+from ..qwen4 import __all__  # noqa: F401
+
+for _submodule in ("embedding", "engram", "graph", "model", "mtp", "text", "vision"):
+    _module = importlib.import_module(f"..qwen4.{_submodule}", __package__)
+    sys.modules[f"{__name__}.{_submodule}"] = _module
+    globals()[_submodule] = _module
+del _module, _submodule

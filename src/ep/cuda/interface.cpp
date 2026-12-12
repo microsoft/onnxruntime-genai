@@ -752,7 +752,7 @@ struct CudaInterfaceImplBase : DeviceInterface {
   CudaInterfaceImplBase() = default;
 
   // The stream and the allocator pointer belong to this interface. The library is not always unloaded when the interface is
-  // destroyed (the qwen38 plane built into it keeps a reference on it, see Qwen38Plane), so it must not be entered again
+  // destroyed (the qwen4 plane built into it keeps a reference on it, see Qwen4Plane), so it must not be entered again
   // with them still set.
   ~CudaInterfaceImplBase() {
     ort_allocator_ = nullptr;
@@ -1721,7 +1721,7 @@ Generators::DeviceInterface* GetInterface(GenaiInterface* p_genai, const char* d
   // Ensure Ort::api is initialized in this shared library (onnxruntime-genai-cuda add-on) immediately. Delaying the
   // initialization to CudaInterfaceImplBase::InitOrt would be inadequate, as GetMemoryInfo runs before InitOrt.
   Ort::api = ort_api;
-  // A library that is still mapped from an earlier init (OgaShutdown() does not unload it while a qwen38 plane built into it
+  // A library that is still mapped from an earlier init (OgaShutdown() does not unload it while a qwen4 plane built into it
   // is loaded) still holds that init's interface. Destroy it first: it releases the stream and the allocator pointer that the
   // new interface takes over.
   Generators::g_cuda_device.reset();

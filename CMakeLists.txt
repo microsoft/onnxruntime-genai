@@ -280,7 +280,7 @@ if((USE_CUDA OR USE_TRT_RTX) AND CMAKE_CUDA_COMPILER)
   target_link_libraries(onnxruntime-genai-cuda PRIVATE cublasLt cublas curand cufft cudart ${CMAKE_DL_LIBS})
   set_target_properties(onnxruntime-genai-cuda PROPERTIES LINKER_LANGUAGE CUDA)
   set_target_properties(onnxruntime-genai-cuda PROPERTIES FOLDER "GenAI")
-  # The built-in Qwen3.8 plane (src/qwen38_plane/qwen38_plane.cu) uses std::atomic_ref, which needs C++20; do not rely on
+  # The built-in Qwen3.8 plane (src/qwen4_plane/qwen4_plane.cu) uses std::atomic_ref, which needs C++20; do not rely on
   # the toolchain's default CUDA dialect.
   set_target_properties(onnxruntime-genai-cuda PROPERTIES
     CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
@@ -297,23 +297,39 @@ if((USE_CUDA OR USE_TRT_RTX) AND CMAKE_CUDA_COMPILER)
     message(FATAL_ERROR "${target} unknown platform, need to specify shared library exports for it")
   endif()
 
-  # CUDA data plane of the "qwen38_flash_graph" model type. The sources are compiled into onnxruntime-genai-cuda (see
-  # cmake/check_cuda.cmake), which the model uses unless model.qwen38_graph.plane_library names an existing library inside the
-  # model folder. ENABLE_QWEN38_PLANE additionally builds that standalone library (on Windows only for the tests, which load
+  # CUDA data plane of the "qwen4_graph" model type. The sources are compiled into onnxruntime-genai-cuda (see
+  # cmake/check_cuda.cmake), which the model uses unless model.qwen4_graph.plane_library names an existing library inside the
+  # model folder. ENABLE_QWEN4_PLANE additionally builds that standalone library (on Windows only for the tests, which load
   # it; packages use the built-in plane); it is dlopen-ed, never linked into GenAI, so the core library keeps no cudart
   # dependency.
-  if(ENABLE_QWEN38_PLANE AND (NOT WIN32 OR ENABLE_TESTS))
+  if((ENABLE_QWEN4_PLANE OR ENABLE_QWEN38_PLANE) AND (NOT WIN32 OR ENABLE_TESTS))
     if((UNIX AND NOT APPLE) OR WIN32)
-      add_library(qwen38_plane SHARED "${GENERATORS_ROOT}/qwen38_plane/qwen38_plane.cu")
-      target_link_libraries(qwen38_plane PRIVATE cudart)
+      add_library(qwen4_plane SHARED "${GENERATORS_ROOT}/qwen4_plane/qwen4_plane.cu")
+      target_link_libraries(qwen4_plane PRIVATE cudart)
       if(ENABLE_TESTS)
-        # Fault-injection and counter exports for test/cpp/engine/qwen38_plane_tests.cpp; packages build with ENABLE_TESTS=OFF.
-        target_compile_definitions(qwen38_plane PRIVATE QWEN38_PLANE_TEST_HOOKS)
+        # Fault-injection and counter exports for test/cpp/engine/qwen4_plane_tests.cpp; packages build with ENABLE_TESTS=OFF.
+        target_compile_definitions(qwen4_plane PRIVATE QWEN4_PLANE_TEST_HOOKS)
       endif()
-      set_target_properties(qwen38_plane PROPERTIES FOLDER "GenAI" WINDOWS_EXPORT_ALL_SYMBOLS ON
+      set_target_properties(qwen4_plane PROPERTIES FOLDER "GenAI" WINDOWS_EXPORT_ALL_SYMBOLS ON
         CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+      if(ENABLE_QWEN38_PLANE)
+        # Compatibility shim of the deprecated flag: `qwen38_plane` remains a build target, and it emits the library under
+        # its old name (libqwen38_plane.so / qwen38_plane.dll) beside qwen4_plane. Both files are the same qwen4 plane, so
+        # packages and scripts that still name the old file keep loading it. Migrate to ENABLE_QWEN4_PLANE, the qwen4_plane
+        # target and libqwen4_plane.so / qwen4_plane.dll (see tools/python/qwen4/README.md).
+        message(DEPRECATION "ENABLE_QWEN38_PLANE is deprecated; use ENABLE_QWEN4_PLANE and the qwen4_plane target.")
+        set(QWEN38_PLANE_LEGACY_FILE
+            "${CMAKE_SHARED_LIBRARY_PREFIX}qwen38_plane${CMAKE_SHARED_LIBRARY_SUFFIX}")
+        add_custom_target(qwen38_plane ALL
+          COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:qwen4_plane>"
+                  "$<TARGET_FILE_DIR:qwen4_plane>/${QWEN38_PLANE_LEGACY_FILE}"
+          COMMENT "Emitting ${QWEN38_PLANE_LEGACY_FILE} (deprecated name of the qwen4_plane library)"
+          VERBATIM)
+        add_dependencies(qwen38_plane qwen4_plane)
+        set_target_properties(qwen38_plane PROPERTIES FOLDER "GenAI")
+      endif()
     else()
-      message(WARNING "ENABLE_QWEN38_PLANE is only supported on Linux and Windows; skipping the qwen38_plane target.")
+      message(WARNING "ENABLE_QWEN4_PLANE is only supported on Linux and Windows; skipping the qwen4_plane target.")
     endif()
   endif()
 endif()

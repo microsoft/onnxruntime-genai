@@ -138,7 +138,7 @@ def load_bailing_visual(config, text_hidden_size, model_name_or_path, **kwargs):
     return visual
 
 
-class Qwen38VisionLoader:
+class Qwen4VisionLoader:
     def load_visual(self):
         from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpVisionConfig  # noqa: PLC0415
         from transformers.models.qwen4_exp.modeling_qwen4_exp import (  # noqa: PLC0415

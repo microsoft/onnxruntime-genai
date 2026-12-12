@@ -357,12 +357,12 @@ void ApplyRuntimeProfileForSelectedDevice(Config& config, DeviceInterface& devic
     throw std::runtime_error(
         "runtime_profiles require CUDA to be the primary execution provider");
   }
-  // The Qwen38 preflight leaves pipeline_devices / parallel_devices non-empty only for a resolved multi-GPU layout
+  // The Qwen4 preflight leaves pipeline_devices / parallel_devices non-empty only for a resolved multi-GPU layout
   // (explicit device lists, after env overrides, "off" and an "auto" that falls back to one GPU are normalized away);
   // only that layout may run on a primary GPU other than device 0.
   const auto is_multi_gpu_list = [](const std::string& spec) { return spec.find(',') != std::string::npos; };
-  if (!is_multi_gpu_list(config.model.qwen38_graph.pipeline_devices) &&
-      !is_multi_gpu_list(config.model.qwen38_graph.parallel_devices)) {
+  if (!is_multi_gpu_list(config.model.qwen4_graph.pipeline_devices) &&
+      !is_multi_gpu_list(config.model.qwen4_graph.parallel_devices)) {
     for (const auto& provider : config.model.decoder.session_options.provider_options) {
       if (provider.name != "cuda") continue;
       if (provider.device_filtering_options && provider.device_filtering_options->hardware_device_id) {

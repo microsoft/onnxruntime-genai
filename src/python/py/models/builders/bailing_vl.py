@@ -20,7 +20,7 @@ from transformers import PretrainedConfig
 from .bailing import BailingMoeV3Model
 from .base import Model
 from .expansions.standard import Standard
-from .qwen3_8.vision import Qwen4ExpVisionModel, save_image_processor
+from .qwen4.vision import Qwen4ExpVisionModel, save_image_processor
 
 
 class BailingVLModel(Model):

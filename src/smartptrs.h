@@ -244,17 +244,17 @@ struct StateUpdateReplayDesc {
 // the C++ interface.
 // Version 15: DeviceInterface gained AllocatePinnedHost, CopyDeviceToHost and CopyHostToDevice.
 // Version 16: DeviceInterface gained SelectDevice.
-// Version 17: Config::Model gained the qwen38_graph member, which changed the layouts of Config::Model and Config.
+// Version 17: Config::Model gained the qwen4_graph member, which changed the layouts of Config::Model and Config.
 // Version 18: DeviceBuffer::CopyCpuRangeToDevice shifted the virtual slots that follow CopyCpuToDevice.
-// Version 19: Config::Model::Qwen38Graph gained max_batch_size, which changed the layouts of Config::Model and Config.
+// Version 19: Config::Model::Qwen4Graph gained max_batch_size, which changed the layouts of Config::Model and Config.
 // Version 20: Config gained memory budget/headroom settings; DeviceInterface gained sampler startup-byte sizing.
 // Version 21: Config::Engine::DynamicBatching gained host/device media budgets, changing Config's layout.
 // Version 22: Config's decoder/drafter layouts gained GGUF initializer mappings.
 // Version 23: Config::Model::Embedding gained shared_initializers, changing the layouts of Config::Model and Config.
 // Version 24: DeviceInterface gained CUDA VMM/elastic MoE/integrated-GPU hooks, Search gained CommitTokens, and Config layout expanded for DFlash2/embedding.
-// Version 25: Config::Model::Qwen38Graph layout expanded for multi-GPU stage partitioning and active-row decode.
-// Version 26: Config::Model::Qwen38Graph::Prefill gained max_chunk and Config::RuntimeProfile's model overlay gained
-//             qwen38_graph_prefill, changing the layouts of Config::Model and Config.
+// Version 25: Config::Model::Qwen4Graph layout expanded for multi-GPU stage partitioning and active-row decode.
+// Version 26: Config::Model::Qwen4Graph::Prefill gained max_chunk and Config::RuntimeProfile's model overlay gained
+//             qwen4_graph_prefill, changing the layouts of Config::Model and Config.
 inline constexpr uint32_t kDeviceInterfaceVersion = 26;
 
 // Throws unless a dynamically loaded add-on reports exactly kDeviceInterfaceVersion.

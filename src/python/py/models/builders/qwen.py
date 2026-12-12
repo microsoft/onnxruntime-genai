@@ -19,7 +19,7 @@ from .qwen3_5 import (
     Qwen35MTPModel,
     Qwen35TextModel,
 )
-from .qwen3_8 import (
+from .qwen4 import (
     Qwen4ExpEmbeddingModel,
     Qwen4ExpEngramModel,
     Qwen4ExpModel,

@@ -11,8 +11,8 @@ import pytest
 import torch
 
 from models.builders.base import Model
-from models.builders.qwen3_8 import Qwen4ExpEngramModel
-from models.builders.qwen3_8.graph import Qwen4ExpGraphModel
+from models.builders.qwen4 import Qwen4ExpEngramModel
+from models.builders.qwen4.graph import Qwen4ExpGraphModel
 
 
 @pytest.fixture

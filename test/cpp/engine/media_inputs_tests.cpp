@@ -238,7 +238,7 @@ TEST(MediaInputsTest, RejectsCombinedBufferBytesBeforeInspectingEitherBuffer) {
 }
 
 TEST(MediaInputsTest, TextOnlyModelTypesRejectVisionComponents) {
-  for (const char* type : {"bailing_hybrid", "qwen3_5_text", "qwen3_5_moe_text", "qwen4_exp_text", "qwen38_flash_graph", "gpt2"}) {
+  for (const char* type : {"bailing_hybrid", "qwen3_5_text", "qwen3_5_moe_text", "qwen4_exp_text", "qwen4_graph", "gpt2"}) {
     auto config = CreateConfig(GetOrtEnv(), MODEL_PATH "engine/dummy-decoder");
     config->model.type = type;
     config->model.vision.filename = "vision.onnx";

@@ -1,6 +1,6 @@
 # Model-specific Export Options
 
-These options and workflows apply to particular model families and speculative drafters. See the [Model Builder README](../README.md) for shared configuration, quantization, and export options, and [Qwen3.8 design](qwen3_8.md) for component ownership.
+These options and workflows apply to particular model families and speculative drafters. See the [Model Builder README](../README.md) for shared configuration, quantization, and export options, and [Qwen3.8 design](qwen4.md) for component ownership.
 
 ## Bailing MoE V3 (Ling-3.0-tiny)
 
