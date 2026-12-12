@@ -10,3 +10,7 @@ pytest
 onnx>=1.21.0
 onnx_ir==1.1.0
 transformers==5.23.0
+# The E2E benchmark regression invokes benchmark/python/benchmark_e2e.py.
+pandas
+psutil
+tqdm
