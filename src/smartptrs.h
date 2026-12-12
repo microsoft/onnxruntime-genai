@@ -249,8 +249,12 @@ struct StateUpdateReplayDesc {
 // Version 20: Config gained memory budget/headroom settings; DeviceInterface gained sampler startup-byte sizing.
 // Version 21: Config::Engine::DynamicBatching gained host/device media budgets, changing Config's layout.
 // Version 22: Config's decoder/drafter layouts gained GGUF initializer mappings.
-// Version 23: Config::Model::Embedding gained shared_initializers, changing the layouts of Config::Model and Config.
-inline constexpr uint32_t kDeviceInterfaceVersion = 23;
+// A parallel preemption branch used version 22 for different batching and runtime-profile layouts.
+// Version 23: Combines the GGUF mappings and recompute-preemption Config layouts.
+// Version 24: Config records explicit legacy preemption selection for experimental Engine options.
+// Main independently used version 23 for Config::Model::Embedding::shared_initializers.
+// Version 25: Combines shared embedding initializers with the experimental preemption Config layout.
+inline constexpr uint32_t kDeviceInterfaceVersion = 25;
 
 struct DeviceInterface {
   virtual ~DeviceInterface() {}

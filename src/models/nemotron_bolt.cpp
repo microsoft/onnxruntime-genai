@@ -232,6 +232,9 @@ void ValidateNemotronBoltGraphCapture(const Config::SessionOptions& options, boo
 
 NemotronBoltModel::NemotronBoltModel(std::unique_ptr<Config> config, OrtEnv& env)
     : Model{std::move(config)}, memory_budget_{*this} {
+  Require(!config_->engine.dynamic_batching ||
+              !config_->engine.dynamic_batching->enable_recompute_preemption,
+          "recompute preemption is unsupported for model-managed caches");
   Require(config_->speculative.max_draft_tokens == 0 ||
               config_->speculative.max_draft_tokens == 7,
           "speculative.max_draft_tokens must be 0 or 7");
