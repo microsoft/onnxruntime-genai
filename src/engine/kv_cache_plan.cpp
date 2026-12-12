@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <cctype>
-#include <filesystem>
 #include <set>
 #include <stdexcept>
 
@@ -37,15 +36,6 @@ std::set<int> SlidingLayers(const Config& config) {
 
 std::string SideValue(const Config::Model::Decoder::KvCache::SideFormat& sf) {
   return !sf.spec.empty() ? sf.spec : sf.dtype;
-}
-
-// ORT opens the scales file relative to the process working directory, so anchor relative paths at the model folder
-// like the other package files.
-std::string ResolveScalesFile(const Config& config, const std::string& file) {
-  if (file.empty() || config.config_path.string().empty() || std::filesystem::path(fs::path(file).c_str()).is_absolute()) {
-    return file;
-  }
-  return config.ResolvePath(file).string();
 }
 
 // Applies one configured side on top of `base` with the same rules as ORT ParseKvCacheLayoutConfig:
@@ -243,7 +233,6 @@ std::vector<Config::NamedString> BuildKvCacheFormatSessionEntries(const Config& 
   push("session.kv_cache.format_v", SideValue(fmt.v));
   push("session.kv_cache.granularity_k", fmt.k.granularity);
   push("session.kv_cache.granularity_v", fmt.v.granularity);
-  push("session.kv_cache.scales_file", ResolveScalesFile(config, fmt.scales_file));
   if (!fmt.strict) {
     entries.push_back({"session.kv_cache.strict", "0"});
   }

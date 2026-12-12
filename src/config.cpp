@@ -1324,8 +1324,6 @@ struct KvCacheFormat_Element : JSON::Element {
       const auto s = std::string(JSON::Get<std::string_view>(value));
       v_.k.granularity = s;
       v_.v.granularity = s;
-    } else if (name == "scales_file") {
-      v_.scales_file = std::string(JSON::Get<std::string_view>(value));
     } else if (name == "strict") {
       v_.strict = JSON::Get<bool>(value);
     } else {
@@ -3680,12 +3678,18 @@ struct RuntimeProfileDecoder_Element : JSON::Element {
     if (name == "session_options") {
       return session_options_;
     }
+    if (name == "kv_cache") {
+      v_.decoder_kv_cache = Config::Model::Decoder::KvCache{};
+      kv_cache_ = std::make_unique<KvCache_Element>(v_.decoder_kv_cache);
+      return *kv_cache_;
+    }
     throw JSON::unknown_value_error{};
   }
 
  private:
   Config::RuntimeProfile::Overlay::Model& v_;
   RuntimeProfileSessionOptions_Element session_options_;
+  std::unique_ptr<KvCache_Element> kv_cache_;
 };
 
 struct RuntimeProfileFilename_Element : JSON::Element {
@@ -4046,6 +4050,7 @@ void ValidateRuntimeProfiles(const Config& config) {
     if (!profile.overlay.model.decoder_filename &&
         !profile.overlay.model.embedding_filename && !profile.overlay.model.dflash2_filename &&
         profile.overlay.model.decoder_session_options.empty() &&
+        !profile.overlay.model.decoder_kv_cache &&
         !profile.overlay.model.qwen4_graph_prefill.chunk &&
         !profile.overlay.model.qwen4_graph_prefill.max_chunk &&
         !batching.num_blocks && !batching.device_memory_headroom_bytes && !batching.max_batch_size &&
@@ -4645,6 +4650,9 @@ void ApplyRuntimeProfile(Config& config, RuntimeProfileDeviceFacts device) {
   Config candidate{config};
   if (selected->overlay.model.decoder_filename) {
     candidate.model.decoder.filename = *selected->overlay.model.decoder_filename;
+  }
+  if (selected->overlay.model.decoder_kv_cache) {
+    candidate.model.decoder.kv_cache = *selected->overlay.model.decoder_kv_cache;
   }
   if (selected->overlay.model.embedding_filename) {
     candidate.model.embedding.filename = *selected->overlay.model.embedding_filename;

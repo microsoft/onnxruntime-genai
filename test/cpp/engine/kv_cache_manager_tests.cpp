@@ -131,27 +131,6 @@ TEST(KvCachePlanTest, LayerOverridesEmitResolvedPairsPerKey) {
   EXPECT_EQ(parsed.v.element, onnxruntime::kv_cache::KvLogicalType::kFloat8E4M3FN);
 }
 
-TEST(KvCachePlanTest, RelativeScalesFileResolvesAgainstModelFolder) {
-  Config cfg = MakeFormatConfig();
-  cfg.config_path = fs::path(std::string("model_dir"));
-  auto& fmt = cfg.model.decoder.kv_cache->format;
-  const auto scales_entry = [&] {
-    for (const auto& [k, v] : BuildKvCacheFormatSessionEntries(cfg)) {
-      if (k == "session.kv_cache.scales_file") return v;
-    }
-    return std::string{};
-  };
-  fmt.scales_file = "kv_scales.safetensors";
-  EXPECT_EQ(scales_entry(), (fs::path(std::string("model_dir")) / "kv_scales.safetensors").string());
-#if defined(_WIN32)
-  const std::string absolute = "C:\\scales\\kv_scales.safetensors";
-#else
-  const std::string absolute = "/scales/kv_scales.safetensors";
-#endif
-  fmt.scales_file = absolute;
-  EXPECT_EQ(scales_entry(), absolute);
-}
-
 TEST(KvCachePlanTest, OverridesCoverOnlyThePagedStateGroup) {
   Config cfg = MakeFormatConfig(6);
   Config::Model::Decoder::StateGroup paged;

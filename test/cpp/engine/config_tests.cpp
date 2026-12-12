@@ -304,6 +304,29 @@ TEST(ConfigTest, RuntimeProfileSwitchesPrecisionDependentGraphFilenames) {
   EXPECT_EQ(config.model.dflash2.filename, "dflash2.onnx");
 }
 
+TEST(ConfigTest, RuntimeProfileAppliesDecoderKvCacheOverlayAndRejectsScalesFile) {
+  Config config;
+  OverlayConfig(config, R"({
+    "model":{"decoder":{"filename":"model_int8kv.onnx"}},
+    "runtime_profiles":[{
+      "id":"gpu-32g-fp16kv","eligibility":{"minimum_total_device_memory_bytes":32212254720},
+      "overlay":{"model":{"decoder":{"kv_cache":{"format":{"preset":"fp16"}}}}}
+    }]
+  })");
+
+  ApplyRuntimeProfile(config, 25769803776ULL);
+  EXPECT_FALSE(config.model.decoder.kv_cache.has_value());
+
+  ApplyRuntimeProfile(config, 34359738368ULL);
+  ASSERT_TRUE(config.model.decoder.kv_cache.has_value());
+  EXPECT_EQ(config.model.decoder.kv_cache->format.preset, "fp16");
+
+  Config bad_config;
+  EXPECT_THROW(
+      OverlayConfig(bad_config, R"({"model":{"decoder":{"kv_cache":{"format":{"scales_file":"scales.safetensors"}}}}})"),
+      std::exception);
+}
+
 TEST(ConfigTest, RuntimeProfileGraphFilenameOverridesAreValidated) {
   for (const auto* component : {"embedding", "dflash2"}) {
     for (const auto* filename : {"", "../outside.onnx", "/absolute.onnx"}) {
