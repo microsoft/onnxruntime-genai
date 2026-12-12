@@ -503,10 +503,16 @@ int Qwen38ArgmaxLogits(const void* row, ONNXTensorElementDataType type, size_t c
   return best;
 }
 
+bool Qwen38GraphEngine::CanUseDevicePrefillEmbedding() const noexcept {
+  return (plane_.embed_gather != nullptr || (!model_.embed_is_int8_ && plane_.embed_rows != nullptr)) &&
+         model_.embed_mapping_ != nullptr;
+}
+
 void Qwen38GraphEngine::BuildFastPrefill() {
   const auto& q = model_.config_->model.qwen38_graph;
   const int configured_chunk = static_cast<int>(EffectiveQwen38PrefillChunkTokens(q));
   auto fast = std::make_unique<FastPrefillState>();
+  const bool device_prefill_embed = CanUseDevicePrefillEmbedding();
   if (!model_.session_dense_) {
     const bool dflash = !model_.config_->model.dflash2.filename.empty();
     if (!model_.session_target_ || (!dflash && !model_.session_head_r2_))
@@ -532,26 +538,36 @@ void Qwen38GraphEngine::BuildFastPrefill() {
     if (fast->chunk < 1 || fast->chunk > capacity_) throw std::runtime_error("qwen38_graph: invalid prefill.chunk");
     fast->dense_inputs = fast->dense->GetInputNames();
     fast->dense_outputs = fast->dense->GetOutputNames();
-    const size_t slots = static_cast<size_t>(capacity_) + 8;
+    const size_t slots = std::max<size_t>(static_cast<size_t>(capacity_) + 8, static_cast<size_t>(fast->chunk));
     {
       std::vector<int64_t> ones(slots, 1);
       fast->ones = PlaneBuffer(plane_, slots * 8, stream_);
       plane_.Check(plane_.memcpy_h2d(fast->ones.data(), ones.data(), slots * 8, stream_), "ones");
       SyncStream();
     }
-    fast->idx = PlaneBuffer(plane_, 64, stream_);
+    fast->idx = PlaneBuffer(plane_, 256, stream_);
     fast->ples = PlaneBuffer(plane_, static_cast<size_t>(fast->chunk) * ple_width_ * 2, stream_);
     fast->scratch = PlaneBuffer(plane_, 4096, stream_);
+    if (max_batch_ > 1) {
+      fast->batch_ids = PlaneBuffer(plane_, static_cast<size_t>(fast->chunk) * sizeof(int64_t), stream_);
+      fast->batch_pos = PlaneBuffer(plane_, static_cast<size_t>(fast->chunk) * sizeof(int64_t), stream_);
+      fast->batch_stage = PlaneHostBuffer(plane_, 128 * sizeof(int64_t));
+      if (dflash) {
+        fast->batch_aux = PlaneBuffer(plane_, static_cast<size_t>(fast->chunk) * kDflashWidth * 2, stream_);
+      }
+    }
     const bool any_inputs_embeds =
         fast->dense_info.HasInput("inputs_embeds") ||
         (model_.dual_gpu_ && model_.stage0_session_info_.HasInput("inputs_embeds")) ||
         (fast->head_kv && fast->head_kv_info.HasInput("inputs_embeds"));
     if (any_inputs_embeds) {
-      RequireCpuEmbeddingSession(model_);
       const size_t max_emb_bytes =
           static_cast<size_t>(fast->chunk) * static_cast<size_t>(model_.config_->model.decoder.hidden_size) * 2;
       fast->embeds = PlaneBuffer(plane_, max_emb_bytes, stream_);
-      fast->embeds_host = PlaneHostBuffer(plane_, max_emb_bytes);
+      if (!device_prefill_embed) {
+        RequireCpuEmbeddingSession(model_);
+        fast->embeds_host = PlaneHostBuffer(plane_, max_emb_bytes);
+      }
     }
     if (stage0_) {
       fast->stage0_dense = model_.session_target_stage0_.get();
@@ -825,11 +841,18 @@ void Qwen38GraphEngine::FastAppendSlot(int slot, std::span<const int32_t> tokens
         0,
         static_cast<int32_t>(m),
     };
-    plane_.Check(plane_.memcpy_h2d(f.idx.data(), meta32, sizeof(meta32), stream_), "unified slot prefill meta");
+    std::memcpy(stage_host_ + 8, meta32, sizeof(meta32));
+    plane_.Check(plane_.memcpy_h2d(f.idx.data(), stage_host_ + 8, sizeof(meta32), stream_), "unified slot prefill meta");
     if (f.dense_info.HasInput("inputs_embeds")) {
-      model_.RunCpuEmbedding(chunk.data() + lo, m, f.embeds_host.data());
-      plane_.Check(plane_.memcpy_h2d(f.embeds.data(), f.embeds_host.data(), m * embed_row_bytes, stream_),
-                   "upload slot inputs_embeds");
+      if (CanUseDevicePrefillEmbedding()) {
+        plane_.EmbedRows(stream_, model_.EmbeddingTable(), d_tokens_slot(slot) + 8 * pos, f.embeds.data(),
+                         static_cast<int>(m));
+      } else {
+        model_.RunCpuEmbedding(chunk.data() + lo, m, f.embeds_host.data());
+        plane_.Check(plane_.memcpy_h2d(f.embeds.data(), f.embeds_host.data(), m * embed_row_bytes, stream_),
+                     "upload slot inputs_embeds");
+        SyncStream();
+      }
     }
     SyncStream();
     // Overlap the next prefill chunk's host PLE gather behind this chunk's GPU execution.
@@ -988,6 +1011,346 @@ void Qwen38GraphEngine::FastAppendSlot(int slot, std::span<const int32_t> tokens
   if (slot == 0) {
     ledger_ = slot_ledgers_[0];
     pending_ = slot_pending_[0];
+  }
+}
+
+void Qwen38GraphEngine::FastAppendSlotsBatched(int first_slot,
+                                               std::span<const std::span<const int32_t>> chunks) {
+  const int B_p = static_cast<int>(chunks.size());
+  if (B_p <= 1 || !fast_ || !fast_->unified) {
+    for (int i = 0; i < B_p; ++i) {
+      PrefillChunkSlot(static_cast<size_t>(first_slot + i), chunks[static_cast<size_t>(i)]);
+    }
+    return;
+  }
+  FastPrefillState& f = *fast_;
+  const size_t n = chunks[0].size();
+  const size_t base = slot_ledgers_[first_slot].Length();
+  const int cur_bank = slot_ledgers_[first_slot].Bank();
+  const size_t min_room_tail = static_cast<size_t>(verify_rows_ + 1);
+  bool can_batch = n > 0 && static_cast<size_t>(f.chunk) >= static_cast<size_t>(B_p);
+  if (can_batch) {
+    for (int b = 0; b < B_p; ++b) {
+      const int s = first_slot + b;
+      const auto span = chunks[static_cast<size_t>(b)];
+      if (slot_decode_started_[s] || span.size() != n || slot_ledgers_[s].Length() != base ||
+          slot_ledgers_[s].Bank() != cur_bank ||
+          base + n + min_room_tail > static_cast<size_t>(capacity_)) {
+        can_batch = false;
+        break;
+      }
+      for (int32_t tok : span) {
+        if (tok < 0 || tok >= vocab_) {
+          can_batch = false;
+          break;
+        }
+      }
+      if (!can_batch) break;
+    }
+  }
+  if (!can_batch) {
+    for (int b = 0; b < B_p; ++b) {
+      PrefillChunkSlot(static_cast<size_t>(first_slot + b), chunks[static_cast<size_t>(b)]);
+    }
+    return;
+  }
+
+  // Batched steps do not prefetch the next chunk's PLE rows; drop the hint a single-slot chunk would consume.
+  pending_prefill_ple_tokens_.clear();
+  size_t max_m = static_cast<size_t>(f.chunk) / static_cast<size_t>(B_p);
+  if (max_m >= 64) {
+    max_m = (max_m / 64) * 64;
+  }
+  for (int b = 0; b < B_p; ++b) {
+    const auto span = chunks[static_cast<size_t>(b)];
+    ValidateQwen38PromptTokens(span, vocab_);
+    slot_ledgers_[first_slot + b].RequireRoom(n, "the prompt", min_room_tail);
+  }
+  EnsureStoreKvCapacity(base + n + static_cast<size_t>(verify_rows_) + 16);
+  const size_t peak_m = std::min(n, max_m) * static_cast<size_t>(B_p);
+  if ((!elastic_store_kv_.empty() || !elastic_shared_index_.empty()) && peak_m >= 1024 &&
+      peak_m > max_warmed_prefill_chunk_) {
+    const uint64_t full_need = (f.chunk <= 2048) ? (1152ULL << 20) : (2304ULL << 20);
+    const uint64_t req_free = (max_warmed_prefill_chunk_ < 1024) ? full_need : (512ULL << 20);
+    Qwen38EnsureMoEPackedFreeVram(model_.p_device_->GetDeviceId(nullptr), req_free);
+  }
+  for (int b = 0; b < B_p; ++b) {
+    EnsureSlotKvPhysicalCapacity(first_slot + b, base + n + static_cast<size_t>(verify_rows_ + 8));
+  }
+
+  std::array<size_t, kMaxBatch> total_expected{};
+  size_t max_expected = 0;
+  std::vector<int64_t> host_tokens(n);
+  for (int b = 0; b < B_p; ++b) {
+    const int s = first_slot + b;
+    const auto span = chunks[static_cast<size_t>(b)];
+    total_expected[static_cast<size_t>(b)] = run_hints_.BeginPromptChunk(static_cast<size_t>(s), base, n);
+    max_expected = std::max(max_expected, total_expected[static_cast<size_t>(b)]);
+    for (size_t i = 0; i < n; ++i) host_tokens[i] = span[i];
+    plane_.Check(plane_.memcpy_h2d(d_tokens_slot(s) + 8 * base, host_tokens.data(), n * 8, stream_),
+                 "upload batched slot prompt");
+    if (s == 0) {
+      prompt_tokens_.insert(prompt_tokens_.end(), span.begin(), span.end());
+      if (suffix_lookup_mode_ > 0) {
+        suffix_drafter_.AppendSpan(span);
+      }
+    }
+  }
+  SyncStream();
+
+  if (dflash_) {
+    for (int b = 0; b < B_p; ++b) {
+      const int s = first_slot + b;
+      if (const auto saved = slot_dflash_prompt_[s].BeginCall(total_expected[static_cast<size_t>(b)])) {
+        DraftSlot(s, d_dflash_prompt_slot(s), saved->rows, saved->position, 0, false);
+      }
+    }
+  }
+  for (int b = 0; b < B_p; ++b) {
+    MutedPrefillSlot(first_slot + b, true);
+  }
+
+  const int scratch_bank = (cur_bank + 1) % num_banks_;
+  const int embed_width = model_.config_->model.decoder.hidden_size;
+  const size_t embed_row_bytes = static_cast<size_t>(embed_width) * 2;
+  const auto i64 = ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+  const auto i32 = ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32;
+  const auto bf16 = ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16;
+  const std::string ple_name = "ple_embeddings." + std::to_string(ple_layer_);
+  const bool device_embed = CanUseDevicePrefillEmbedding();
+  auto with_batch = [](std::vector<int64_t> shape, int batch) {
+    if (!shape.empty()) shape[0] = batch;
+    return shape;
+  };
+
+  const size_t batch_status_count = status_count_ + static_cast<size_t>(12 * (B_p - 1));
+  size_t last_m = 1;
+  Qwen38SlotMask participants = 0;
+  for (int b = 0; b < B_p; ++b) {
+    participants |= Qwen38SlotBit(static_cast<size_t>(first_slot + b));
+  }
+
+  for (size_t lo = 0; lo < n;) {
+    const size_t pos = base + lo;
+    const size_t m = std::min(max_m, n - lo);
+    const size_t total_m = static_cast<size_t>(B_p) * m;
+    last_m = m;
+    const Qwen38PromptRunHints prompt_run{max_expected, PromptChunkCompactExperts(pos, total_m)};
+
+    for (int b = 0; b < B_p; ++b) {
+      const int s = first_slot + b;
+      const uint8_t* slot_tok_ptr = d_tokens_slot(s) + 8 * pos;
+      plane_.Check(plane_.memcpy_d2d(f.batch_ids.data() + static_cast<size_t>(b) * m * 8, slot_tok_ptr, m * 8, stream_),
+                   "pack batched prefill ids");
+      plane_.Check(plane_.memcpy_d2d(f.batch_pos.data() + static_cast<size_t>(b) * m * 8, d_arange64_.data() + 8 * pos,
+                                     m * 8, stream_),
+                   "pack batched prefill pos");
+      plane_.Check(plane_.ple_rows(stream_, params_dev_.data(), slot_tok_ptr, static_cast<int>(m),
+                                   ctx_commit_slot(s), ctx_b_slot(s),
+                                   f.ples.data() + static_cast<size_t>(b) * m * static_cast<size_t>(ple_width_) * 2),
+                   "batched slot ple_rows");
+      plane_.Check(plane_.memcpy_d2d(ctx_commit_slot(s), ctx_b_slot(s), 16, stream_), "batched slot ctx commit");
+      plane_.Check(plane_.memcpy_d2d(past_pos_slot(s) + 8 * pos, d_arange64_.data() + 8 * pos, m * 8, stream_),
+                   "batched slot past_pos");
+    }
+
+    auto* meta_i32 = reinterpret_cast<int32_t*>(f.batch_stage.data());
+    // [0..7]: committed_length[B_p], [8]: seq_minus_one[1], [16..24]: cu_seqlens[B_p+1], [32..39]: capture_count[B_p]
+    std::memset(meta_i32, 0, 48 * sizeof(int32_t));
+    for (int b = 0; b < B_p; ++b) {
+      meta_i32[b] = static_cast<int32_t>(pos);
+      meta_i32[16 + b] = static_cast<int32_t>(static_cast<size_t>(b) * m);
+    }
+    meta_i32[8] = static_cast<int32_t>(m - 1);
+    meta_i32[16 + B_p] = static_cast<int32_t>(total_m);
+    plane_.Check(plane_.memcpy_h2d(f.idx.data(), meta_i32, 48 * sizeof(int32_t), stream_),
+                 "batched unified prefill meta");
+
+    if (f.dense_info.HasInput("inputs_embeds")) {
+      if (device_embed) {
+        plane_.EmbedRows(stream_, model_.EmbeddingTable(), f.batch_ids.data(), f.embeds.data(),
+                         static_cast<int>(total_m));
+      } else {
+        for (int b = 0; b < B_p; ++b) {
+          const auto span = chunks[static_cast<size_t>(b)];
+          for (size_t i = 0; i < m; ++i) host_tokens[i] = span[lo + i];
+          model_.RunCpuEmbedding(host_tokens.data(), m,
+                                 reinterpret_cast<uint8_t*>(f.embeds_host.data()) +
+                                     static_cast<size_t>(b) * m * embed_row_bytes);
+        }
+        plane_.Check(plane_.memcpy_h2d(f.embeds.data(), f.embeds_host.data(), total_m * embed_row_bytes, stream_),
+                     "upload batched inputs_embeds");
+        SyncStream();
+      }
+    }
+
+    auto binding = OrtIoBinding::Create(*f.dense);
+    std::vector<std::unique_ptr<OrtValue>> views;
+    auto view = [&](void* ptr, std::vector<int64_t> shape, ONNXTensorElementDataType type) -> OrtValue& {
+      size_t count = 1;
+      for (int64_t d : shape) count *= static_cast<size_t>(d);
+      views.push_back(OrtValue::CreateTensor(*memory_info_, ptr, count * Ort::SizeOf(type), shape, type));
+      return *views.back();
+    };
+    for (const auto& name : f.dense_inputs) {
+      if (name == "input_ids")
+        binding->BindInput(name.c_str(), view(f.batch_ids.data(), {B_p, int64_t(m)}, i64));
+      else if (name == "inputs_embeds")
+        binding->BindInput(name.c_str(), view(f.embeds.data(), {B_p, int64_t(m), embed_width}, bf16));
+      else if (name == "attention_mask")
+        binding->BindInput(name.c_str(), view(f.ones.data(), {B_p, int64_t(m)}, i64));
+      else if (name == "position_ids")
+        binding->BindInput(name.c_str(), view(f.batch_pos.data(), {B_p, int64_t(m)}, i64));
+      else if (name == "committed_length")
+        binding->BindInput(name.c_str(), view(f.idx.data() + 0, {B_p}, i32));
+      else if (name == "sequence_length_minus_one")
+        binding->BindInput(name.c_str(), view(f.idx.data() + 8 * sizeof(int32_t), {1}, i32));
+      else if (name == "cumulative_sequence_lengths")
+        binding->BindInput(name.c_str(), view(f.idx.data() + 16 * sizeof(int32_t), {B_p + 1}, i32));
+      else if (name == "state_update_capture_count")
+        binding->BindInput(name.c_str(), view(f.idx.data() + 32 * sizeof(int32_t), {B_p}, i32));
+      else if (name == ple_name)
+        binding->BindInput(name.c_str(), view(f.ples.data(), {B_p, int64_t(m), ple_width_}, bf16));
+      else if (name == kQwen38FoldCtl)
+        binding->BindInput(name.c_str(), view(ctl_slot(first_slot), {B_p * kFoldCtlWords}, i64));
+      else if (name == kQwen38FoldCtxCommit)
+        binding->BindInput(name.c_str(), view(ctx_commit_slot(first_slot), {B_p * kFoldCtxCommitWords}, i64));
+      else if (name == kQwen38FoldCtxA)
+        binding->BindInput(name.c_str(), view(ctx_a_slot(first_slot), {B_p * kFoldCtxAWords}, i64));
+      else if (name == "fold.ptrs")
+        binding->BindInput(name.c_str(),
+                           view(fold_ptrs_.data() + static_cast<size_t>(first_slot) * 2 * sizeof(int64_t), {2}, i64));
+      else if (fold_tensors_.count(name))
+        binding->BindInput(name.c_str(), *fold_tensors_.at(name)->value);
+      else if (store_.count(name))
+        binding->BindInput(
+            name.c_str(),
+            view(store_.at(name)->ptr + static_cast<size_t>(first_slot) * store_slot_bytes_.at(name),
+                 with_batch(store_slot_shape_.at(name), B_p), store_.at(name)->type));
+      else if (shared_.count(name))
+        binding->BindInput(
+            name.c_str(),
+            view(shared_.at(name)->ptr + static_cast<size_t>(first_slot) * shared_slot_bytes_.at(name),
+                 with_batch(shared_slot_shape_.at(name), B_p), shared_.at(name)->type));
+      else if (banks_[cur_bank].tensors.count(name))
+        binding->BindInput(
+            name.c_str(),
+            view(banks_[cur_bank].tensors.at(name)->ptr + static_cast<size_t>(first_slot) * bank_slot_bytes_.at(name),
+                 with_batch(bank_slot_shape_.at(name), B_p), banks_[cur_bank].tensors.at(name)->type));
+      else
+        throw std::runtime_error("qwen38_graph: unsupported unified batched prefill input " + name);
+    }
+
+    const size_t tok_rows = std::min<size_t>(m, static_cast<size_t>(verify_rows_));
+    for (const auto& name : f.dense_outputs) {
+      if (name == "hidden_states" || name == "hidden_states_out")
+        binding->BindOutput(name.c_str(), view(d_prompt_hidden_.data(), {B_p, int64_t(m), hidden_width_}, bf16));
+      else if (name == "aux_hidden_states") {
+        if (!dflash_) throw std::runtime_error("Unexpected DFlash auxiliary prefill output");
+        binding->BindOutput(name.c_str(), view(f.batch_aux.data(), {B_p, int64_t(m), int64_t(kDflashWidth)}, bf16));
+      } else if (name == "next_tokens")
+        binding->BindOutput(name.c_str(), view(f.scratch.data(), {B_p, int64_t(tok_rows)}, i64));
+      else if (name == "fold.tail_done")
+        binding->BindOutput(name.c_str(), view(f.scratch.data() + 512, {B_p}, i32));
+      else if (name == kQwen38FoldCtlOut)
+        binding->BindOutput(name.c_str(), view(ctl_slot(first_slot), {B_p * kFoldCtlWords}, i64));
+      else if (name == kQwen38FoldCtxCommitOut)
+        binding->BindOutput(name.c_str(), view(ctx_commit_slot(first_slot), {B_p * kFoldCtxCommitWords}, i64));
+      else if (name == "validation.aggregate")
+        binding->BindOutput(name.c_str(), view(f.scratch.data() + 1024, {int64_t(batch_status_count)}, i32));
+      else if (name == "present_position_ids")
+        binding->BindOutput(
+            name.c_str(),
+            view(store_.at("past_position_ids")->ptr +
+                     static_cast<size_t>(first_slot) * store_slot_bytes_.at("past_position_ids"),
+                 with_batch(store_slot_shape_.at("past_position_ids"), B_p),
+                 store_.at("past_position_ids")->type));
+      else if (name.rfind("state_update.", 0) == 0) {
+        binding->BindOutput(
+            name.c_str(),
+            view(state_update_tensors_.at(name)->ptr + static_cast<size_t>(first_slot) * su_slot_bytes_.at(name),
+                 with_batch(su_slot_shape_.at(name), B_p), state_update_tensors_.at(name)->type));
+      } else if (name.rfind("present.", 0) == 0) {
+        const std::string in_n = "past_key_values." + name.substr(8);
+        if (store_.count(in_n)) {
+          binding->BindOutput(
+              name.c_str(),
+              view(store_.at(in_n)->ptr + static_cast<size_t>(first_slot) * store_slot_bytes_.at(in_n),
+                   with_batch(store_slot_shape_.at(in_n), B_p), store_.at(in_n)->type));
+        } else if (shared_.count(in_n)) {
+          binding->BindOutput(
+              name.c_str(),
+              view(shared_.at(in_n)->ptr + static_cast<size_t>(first_slot) * shared_slot_bytes_.at(in_n),
+                   with_batch(shared_slot_shape_.at(in_n), B_p), shared_.at(in_n)->type));
+        } else {
+          binding->BindOutput(
+              name.c_str(),
+              view(banks_[scratch_bank].tensors.at(in_n)->ptr +
+                       static_cast<size_t>(first_slot) * bank_slot_bytes_.at(in_n),
+                   with_batch(bank_slot_shape_.at(in_n), B_p), banks_[scratch_bank].tensors.at(in_n)->type));
+        }
+      } else {
+        binding->BindOutput(name.c_str(), *memory_info_);
+      }
+    }
+
+    RunSession(*f.dense, f.run_options.get(), *binding, &prompt_run, participants);
+    const bool is_last_subchunk = (lo + m == n);
+    if (is_last_subchunk) {
+      for (int b = 0; b < B_p; ++b) {
+        SaveSamplingLogits(*binding, static_cast<size_t>(first_slot + b), static_cast<size_t>(b) * tok_rows + tok_rows - 1);
+      }
+    }
+    for (int b = 0; b < B_p; ++b) {
+      plane_.or_status(stream_, f.scratch.data() + 1024, static_cast<int>(batch_status_count),
+                       ctl_slot(first_slot + b));
+    }
+    for (const auto& [bname, t_dst] : banks_[cur_bank].tensors) {
+      const size_t sb = bank_slot_bytes_.at(bname);
+      const uint8_t* src_ptr = banks_[scratch_bank].tensors.at(bname)->ptr + static_cast<size_t>(first_slot) * sb;
+      plane_.Check(plane_.memcpy_d2d(t_dst->ptr + static_cast<size_t>(first_slot) * sb, src_ptr,
+                                     static_cast<size_t>(B_p) * sb, stream_),
+                   "commit unified batched slot banks");
+    }
+    SyncStream();
+
+    max_warmed_prefill_chunk_ = std::max(max_warmed_prefill_chunk_, total_m);
+    if (dflash_) {
+      const size_t aux_bytes = m * kDflashWidth * 2;
+      for (int b = 0; b < B_p; ++b) {
+        const int s = first_slot + b;
+        if (token_samplers_[s] && !SampledDflashActive(s)) continue;
+        const uint8_t* slot_aux = f.batch_aux.data() + static_cast<size_t>(b) * aux_bytes;
+        const Qwen38DflashPromptFeatures::Chunk produced{pos, m};
+        if (const auto ingest =
+                slot_dflash_prompt_[s].ChunkDone(produced, is_last_subchunk, total_expected[static_cast<size_t>(b)])) {
+          DraftSlot(s, slot_aux, ingest->rows, ingest->position, 0, false);
+        } else if (is_last_subchunk) {
+          plane_.Check(plane_.memcpy_d2d(d_dflash_prompt_slot(s), slot_aux, aux_bytes, stream_),
+                       "save batched slot dflash prompt aux");
+        }
+      }
+    }
+    if (first_slot == 0) f.dense_length += m;
+    lo += m;
+  }
+
+  const size_t tok_rows = std::min<size_t>(last_m, static_cast<size_t>(verify_rows_));
+  const size_t last_tok_idx = tok_rows - 1;
+  int64_t* next_tok_host = f.batch_stage.data() + 64;
+  plane_.Check(plane_.memcpy_d2h(next_tok_host, f.scratch.data(), static_cast<size_t>(B_p) * tok_rows * 8, stream_),
+               "read batched slot predictions");
+  SyncStream();
+  for (int b = 0; b < B_p; ++b) {
+    const int s = first_slot + b;
+    slot_ledgers_[s].AdvancePrompt(n);
+    if (ReadCtlSlot(s, 5) != 0) CheckDeviceStatus("unified prefill", nullptr);
+    slot_pending_[s] = static_cast<int32_t>(next_tok_host[static_cast<size_t>(b) * tok_rows + last_tok_idx]);
+    MutedPrefillSlot(s, false);
+    if (s == 0) {
+      ledger_ = slot_ledgers_[0];
+      pending_ = slot_pending_[0];
+    }
   }
 }
 
@@ -1426,7 +1789,8 @@ void Qwen38GraphEngine::FastAppend(std::span<const int32_t> tokens) {
           0,
           static_cast<int32_t>(m),
       };
-      plane_.Check(plane_.memcpy_h2d(f.idx.data(), meta32, sizeof(meta32), stream_), "unified prefill meta");
+      std::memcpy(stage_host_ + 8, meta32, sizeof(meta32));
+      plane_.Check(plane_.memcpy_h2d(f.idx.data(), stage_host_ + 8, sizeof(meta32), stream_), "unified prefill meta");
       if (auto it = head_banks_[0].tensors.find("past_key_values.0.index_lengths"); it != head_banks_[0].tensors.end()) {
         plane_.Check(plane_.device_memset(it->second->ptr, 0, it->second->Bytes(), stream_), "zero muted head len");
       }

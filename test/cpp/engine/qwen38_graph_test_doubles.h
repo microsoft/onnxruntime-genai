@@ -343,6 +343,13 @@ class ScriptedQwen38Device final : public Qwen38DecodeDevice {
     }
   }
 
+  // Records one entry per batched contiguous run, then ingests every slot like PrefillChunkSlot.
+  void PrefillChunksContiguous(size_t first_slot, std::span<const std::span<const int32_t>> chunks) override {
+    calls.push_back("prefill_batch:" + std::to_string(first_slot) + ":" + std::to_string(chunks.size()) + ":" +
+                    std::to_string(chunks.empty() ? 0 : chunks[0].size()));
+    Qwen38DecodeDevice::PrefillChunksContiguous(first_slot, chunks);
+  }
+
   int32_t PendingToken() const override { return pending_; }
   int32_t PendingTokenSlot(size_t slot_idx) const override { return slot_pending_.at(slot_idx); }
   size_t PrefillChunkTokens() const override { return preferred_chunk; }

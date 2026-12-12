@@ -4027,6 +4027,163 @@ __global__ void k_replay_generic(const Qwen38StateReplayDesc* __restrict__ descs
   }
 }
 
+struct BatchedReplayParams {
+  const Qwen38StateReplayDesc* descs[QWEN38_PLANE_MAX_PREP_BATCH];
+  int kept[QWEN38_PLANE_MAX_PREP_BATCH];
+};
+
+__device__ __forceinline__ Qwen38StateReplayDesc LoadReplayDescReadOnly(const Qwen38StateReplayDesc* ptr) {
+  Qwen38StateReplayDesc d;
+  static_assert(sizeof(Qwen38StateReplayDesc) % sizeof(uint2) == 0,
+                "Qwen38StateReplayDesc must be 8-byte divisible");
+  const auto* src = reinterpret_cast<const uint2*>(ptr);
+  auto* dst = reinterpret_cast<uint2*>(&d);
+#pragma unroll
+  for (size_t i = 0; i < sizeof(Qwen38StateReplayDesc) / sizeof(uint2); ++i) {
+    dst[i] = __ldg(src + i);
+  }
+  return d;
+}
+
+__global__ void __launch_bounds__(kPlaneReplayThreads) k_replay_gdn_batched(
+    BatchedReplayParams batch_params, int generic_offset) {
+  (void)generic_offset;
+  __shared__ float key_tile[kPlaneMaxReplayTransitions * kPlaneMaxReplayKeyWidth];
+  __shared__ float delta_tile[kPlaneMaxReplayTransitions * kPlaneReplayRows];
+  __shared__ float decay_tile[kPlaneMaxReplayTransitions];
+
+  const int slot = static_cast<int>(blockIdx.z);
+  const Qwen38StateReplayDesc d = LoadReplayDescReadOnly(batch_params.descs[slot] + blockIdx.y);
+  const int value_width = static_cast<int>(d.state_width);
+  const int key_width = static_cast<int>(d.key_width);
+  const int heads = static_cast<int>(d.channel_count);
+  const int key_heads = static_cast<int>(d.key_head_count);
+  const int kept = batch_params.kept[slot];
+  const int chunks = QWEN38_PLANE_REPLAY_BLOCKS_PER_HEAD(value_width);
+  const int head = blockIdx.x / chunks;
+  if (head >= heads) return;
+  const int first_row = (blockIdx.x - head * chunks) * kPlaneReplayRows;
+  const int key_head = head / (heads / key_heads);
+
+  for (int i = threadIdx.x; i < kept * key_width; i += blockDim.x) {
+    const int t = i / key_width;
+    const int k = i - t * key_width;
+    key_tile[t * key_width + k] =
+        __ldg(&d.key[(static_cast<size_t>(t) * key_heads + key_head) * key_width + k]);
+  }
+  for (int i = threadIdx.x; i < kept * kPlaneReplayRows; i += blockDim.x) {
+    const int t = i / kPlaneReplayRows;
+    const int r = i - t * kPlaneReplayRows;
+    const int v = first_row + r;
+    delta_tile[i] = v < value_width
+                        ? __ldg(&d.delta[(static_cast<size_t>(t) * heads + head) * value_width + v])
+                        : 0.0f;
+  }
+  if (static_cast<int>(threadIdx.x) < kept) {
+    decay_tile[threadIdx.x] = __ldg(&d.decay[static_cast<size_t>(threadIdx.x) * heads + head]);
+  }
+  __syncthreads();
+
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const auto* __restrict__ source = static_cast<const float*>(d.source_state);
+  auto* __restrict__ destination = static_cast<float*>(d.destination_state);
+  for (int r = warp; r < kPlaneReplayRows; r += kPlaneReplayThreads / 32) {
+    const int v = first_row + r;
+    if (v >= value_width) break;
+    const size_t row = (static_cast<size_t>(head) * value_width + v) * key_width;
+    for (int k = lane * 4; k < key_width; k += 128) {
+      float4 s = __ldg(reinterpret_cast<const float4*>(source + row + k));
+      for (int t = 0; t < kept; ++t) {
+        const float decay = decay_tile[t];
+        const float delta = delta_tile[t * kPlaneReplayRows + r];
+        const float* key = key_tile + t * key_width + k;
+        s.x = __fmaf_rn(key[0], delta, __fmul_rn(s.x, decay));
+        s.y = __fmaf_rn(key[1], delta, __fmul_rn(s.y, decay));
+        s.z = __fmaf_rn(key[2], delta, __fmul_rn(s.z, decay));
+        s.w = __fmaf_rn(key[3], delta, __fmul_rn(s.w, decay));
+      }
+      *reinterpret_cast<float4*>(destination + row + k) = s;
+    }
+  }
+}
+
+__global__ void __launch_bounds__(kPlaneReplayThreads) k_replay_generic_batched(
+    BatchedReplayParams batch_params, int fast_count) {
+  const int slot = static_cast<int>(blockIdx.z);
+  const Qwen38StateReplayDesc descriptor =
+      LoadReplayDescReadOnly(batch_params.descs[slot] + fast_count + blockIdx.y);
+  const uint32_t kept_count = static_cast<uint32_t>(batch_params.kept[slot]);
+  const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+  const uint64_t start = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+
+  if (descriptor.kind == 4) {
+    const int32_t old_key_length = __ldg(&descriptor.source_lengths[0]);
+    const int32_t old_buffer_length = __ldg(&descriptor.source_lengths[1]);
+    const uint64_t new_block_count =
+        (static_cast<uint64_t>(old_buffer_length) + kept_count) / descriptor.compress_ratio;
+    const uint64_t new_buffer_length =
+        (static_cast<uint64_t>(old_buffer_length) + kept_count) % descriptor.compress_ratio;
+    for (uint64_t index = start; index < descriptor.aux_capacity * descriptor.state_width; index += stride) {
+      const uint64_t entry = index / descriptor.state_width;
+      const uint64_t component = index % descriptor.state_width;
+      uint64_t source_index = index;
+      const void* source = descriptor.source_aux_state;
+      if (entry < new_buffer_length) {
+        const uint64_t virtual_position = new_block_count * descriptor.compress_ratio + entry;
+        const bool from_old_buffer = virtual_position < static_cast<uint64_t>(old_buffer_length);
+        source_index =
+            (from_old_buffer ? virtual_position : virtual_position - old_buffer_length) *
+                descriptor.state_width +
+            component;
+        source = from_old_buffer ? descriptor.source_aux_state : descriptor.value;
+      }
+      if (descriptor.element_size == 2) {
+        static_cast<uint16_t*>(descriptor.destination_aux_state)[index] =
+            __ldg(&static_cast<const uint16_t*>(source)[source_index]);
+      } else {
+        static_cast<uint32_t*>(descriptor.destination_aux_state)[index] =
+            __ldg(&static_cast<const uint32_t*>(source)[source_index]);
+      }
+    }
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+      descriptor.destination_lengths[0] = old_key_length + static_cast<int32_t>(new_block_count);
+      descriptor.destination_lengths[1] = static_cast<int32_t>(new_buffer_length);
+    }
+    return;
+  }
+
+  if (descriptor.kind == 1) {
+    const uint64_t channel_count = descriptor.channel_count;
+    const uint64_t state_width = descriptor.state_width;
+    const bool history_first = descriptor.layout == QWEN38_PLANE_CONV_STATE_HISTORY_FIRST;
+    const uint64_t state_elements = channel_count * state_width;
+    for (uint64_t state_index = start; state_index < state_elements; state_index += stride) {
+      const uint64_t channel = history_first ? state_index % channel_count : state_index / state_width;
+      const uint64_t position = history_first ? state_index / channel_count : state_index % state_width;
+      const uint64_t shifted_position = position + kept_count;
+      const bool from_state = shifted_position < state_width;
+      uint64_t source_index;
+      if (!from_state) {
+        source_index = (shifted_position - state_width) * channel_count + channel;
+      } else if (history_first) {
+        source_index = shifted_position * channel_count + channel;
+      } else {
+        source_index = channel * state_width + shifted_position;
+      }
+      if (descriptor.element_size == 2) {
+        const auto* source = from_state ? static_cast<const uint16_t*>(descriptor.source_state)
+                                        : static_cast<const uint16_t*>(descriptor.value);
+        static_cast<uint16_t*>(descriptor.destination_state)[state_index] = __ldg(&source[source_index]);
+      } else if (descriptor.element_size == 4) {
+        const auto* source = from_state ? static_cast<const uint32_t*>(descriptor.source_state)
+                                        : static_cast<const uint32_t*>(descriptor.value);
+        static_cast<uint32_t*>(descriptor.destination_state)[state_index] = __ldg(&source[source_index]);
+      }
+    }
+  }
+}
+
 }  // namespace
 
 extern "C" QWEN38_PLANE_EXPORT int qwen38_plane_replay_state_updates(
@@ -4054,3 +4211,39 @@ extern "C" QWEN38_PLANE_EXPORT int qwen38_plane_replay_state_updates(
 }
 static_assert(std::is_same<decltype(&qwen38_plane_replay_state_updates), Qwen38PlaneReplayStateUpdatesFn>::value,
               "qwen38_plane_replay_state_updates must match Qwen38PlaneReplayStateUpdatesFn");
+
+extern "C" QWEN38_PLANE_EXPORT int qwen38_plane_replay_state_updates_batched(
+    void* stream, const void* const* descs_per_slot, const int* kept_per_slot, int slot_count,
+    int fast_count, int generic_count, int fast_blocks_per_descriptor) {
+  if (!descs_per_slot || !kept_per_slot || slot_count < 1 || slot_count > QWEN38_PLANE_MAX_PREP_BATCH ||
+      fast_count < 0 || generic_count < 0 || (fast_count > 0 && fast_blocks_per_descriptor < 1)) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  BatchedReplayParams params{};
+  for (int s = 0; s < slot_count; ++s) {
+    if (!descs_per_slot[s] || kept_per_slot[s] < 1 || kept_per_slot[s] > kPlaneMaxReplayTransitions) {
+      return static_cast<int>(cudaErrorInvalidValue);
+    }
+    params.descs[s] = static_cast<const Qwen38StateReplayDesc*>(descs_per_slot[s]);
+    params.kept[s] = kept_per_slot[s];
+  }
+  cudaStream_t cu_stream = static_cast<cudaStream_t>(stream);
+  BeginLaunch();
+  if (fast_count > 0) {
+    const dim3 grid(static_cast<unsigned>(fast_blocks_per_descriptor), static_cast<unsigned>(fast_count),
+                    static_cast<unsigned>(slot_count));
+    k_replay_gdn_batched<<<grid, kPlaneReplayThreads, 0, cu_stream>>>(params, 0);
+    if (const int status = LaunchStatus()) return status;
+  }
+  if (generic_count > 0) {
+    constexpr unsigned kPlaneGenericBatchedBlocksPerDesc = 16;
+    const dim3 grid(kPlaneGenericBatchedBlocksPerDesc, static_cast<unsigned>(generic_count),
+                    static_cast<unsigned>(slot_count));
+    k_replay_generic_batched<<<grid, kPlaneReplayThreads, 0, cu_stream>>>(params, fast_count);
+    if (const int status = LaunchStatus()) return status;
+  }
+  return 0;
+}
+static_assert(
+    std::is_same<decltype(&qwen38_plane_replay_state_updates_batched), Qwen38PlaneReplayStateUpdatesBatchedFn>::value,
+    "qwen38_plane_replay_state_updates_batched must match Qwen38PlaneReplayStateUpdatesBatchedFn");

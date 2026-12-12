@@ -5337,6 +5337,71 @@ TEST_F(Qwen38PlaneReplayTest, OneLaunchReplaysConvolutionStatesOfBothLayoutsAmon
   }
 }
 
+TEST_F(Qwen38PlaneReplayTest, BatchedReplayUpdatesMultipleSlotsWithDistinctKeptCountsInOneLaunch) {
+  ASSERT_TRUE(plane_->replay_state_updates_batched != nullptr)
+      << "the plane library has no replay_state_updates_batched";
+  KernelTestDevice device{*plane_};
+  constexpr int kCapacity = 7;
+  constexpr int kSlots = 4;
+  const std::array<int, kSlots> kept_per_slot{1, 3, 5, 7};
+
+  std::vector<std::unique_ptr<GatedDeltaNetState>> gdn_slots;
+  std::vector<std::unique_ptr<IndexerState>> idx_slots;
+  std::vector<std::unique_ptr<ConvolutionState>> conv_cf_slots;
+  std::vector<std::unique_ptr<ConvolutionState>> conv_hf_slots;
+  std::vector<PlaneBuffer> slot_desc_buffers;
+  std::array<const void*, kSlots> desc_ptrs{};
+  int fast_blocks = 0;
+
+  for (int s = 0; s < kSlots; ++s) {
+    gdn_slots.push_back(std::make_unique<GatedDeltaNetState>(
+        device, GatedDeltaNetShape{4, 2, 100, 132, kCapacity}, 100 + 10 * s));
+    idx_slots.push_back(std::make_unique<IndexerState>(
+        device, IndexerShape{7, 128, kCapacity, 2, kQwen38IndexKeyRatio, 21, 2}, 101 + 10 * s));
+    conv_cf_slots.push_back(std::make_unique<ConvolutionState>(
+        device, ConvStateLayout::kChannelFirst, ConvolutionShape{64, 4, kCapacity, 2}, 102 + 10 * s));
+    conv_hf_slots.push_back(std::make_unique<ConvolutionState>(
+        device, ConvStateLayout::kHistoryFirst, ConvolutionShape{64, 4, kCapacity, 4}, 103 + 10 * s));
+
+    fast_blocks = std::max(fast_blocks, gdn_slots.back()->Blocks());
+    gdn_slots.back()->ResetDestination();
+    idx_slots.back()->ResetDestination();
+    conv_cf_slots.back()->ResetDestination();
+    conv_hf_slots.back()->ResetDestination();
+
+    std::vector<Qwen38StateReplayDesc> descs = {
+        gdn_slots.back()->Descriptor(),
+        idx_slots.back()->Descriptor(),
+        conv_cf_slots.back()->Descriptor(),
+        conv_hf_slots.back()->Descriptor(),
+    };
+    slot_desc_buffers.push_back(device.Upload(descs));
+    desc_ptrs[static_cast<size_t>(s)] = slot_desc_buffers.back().data();
+  }
+
+  EXPECT_EQ(plane_->replay_state_updates_batched(device.stream(), nullptr, kept_per_slot.data(), kSlots, 1, 3,
+                                                 fast_blocks),
+            kCudaErrorInvalidValue);
+  EXPECT_EQ(plane_->replay_state_updates_batched(device.stream(), desc_ptrs.data(), kept_per_slot.data(), 0, 1, 3,
+                                                 fast_blocks),
+            kCudaErrorInvalidValue);
+  EXPECT_EQ(plane_->replay_state_updates_batched(device.stream(), desc_ptrs.data(), kept_per_slot.data(),
+                                                 QWEN38_PLANE_MAX_PREP_BATCH + 1, 1, 3, fast_blocks),
+            kCudaErrorInvalidValue);
+
+  ASSERT_EQ(plane_->replay_state_updates_batched(device.stream(), desc_ptrs.data(), kept_per_slot.data(), kSlots, 1, 3,
+                                                 fast_blocks),
+            0);
+  for (int s = 0; s < kSlots; ++s) {
+    SCOPED_TRACE("slot " + std::to_string(s) + " kept " + std::to_string(kept_per_slot[static_cast<size_t>(s)]));
+    const int kept = kept_per_slot[static_cast<size_t>(s)];
+    gdn_slots[static_cast<size_t>(s)]->ExpectReplayedAfter(kept);
+    idx_slots[static_cast<size_t>(s)]->ExpectReplayedAfter(kept);
+    conv_cf_slots[static_cast<size_t>(s)]->ExpectReplayedAfter(kept);
+    conv_hf_slots[static_cast<size_t>(s)]->ExpectReplayedAfter(kept);
+  }
+}
+
 namespace {
 
 // The value of an FP8 E4M3 code that is not NaN: a sign, four exponent bits (bias 7) and three mantissa bits, where exponent 0

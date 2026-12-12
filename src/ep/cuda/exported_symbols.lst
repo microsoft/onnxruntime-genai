@@ -59,3 +59,4 @@ qwen38_plane_vmm_reserve
 qwen38_plane_vmm_free
 qwen38_plane_vmm_map_page
 qwen38_plane_vmm_unmap_page
+qwen38_plane_replay_state_updates_batched

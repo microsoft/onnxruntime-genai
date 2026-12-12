@@ -255,6 +255,8 @@ Qwen38Plane::Qwen38Plane(const std::filesystem::path& path) {
     vmm_free = reinterpret_cast<decltype(vmm_free)>(GetProcAddress(mod, "qwen38_plane_vmm_free"));
     vmm_map_page = reinterpret_cast<decltype(vmm_map_page)>(GetProcAddress(mod, "qwen38_plane_vmm_map_page"));
     vmm_unmap_page = reinterpret_cast<decltype(vmm_unmap_page)>(GetProcAddress(mod, "qwen38_plane_vmm_unmap_page"));
+    replay_state_updates_batched = reinterpret_cast<decltype(replay_state_updates_batched)>(
+        GetProcAddress(mod, "qwen38_plane_replay_state_updates_batched"));
     // A library that predates the capabilities export has none: it still loads, for the packages that need none.
     const auto capabilities_export =
         reinterpret_cast<Qwen38PlaneCapabilitiesFn>(GetProcAddress(mod, "qwen38_plane_capabilities"));
@@ -390,6 +392,8 @@ Qwen38Plane::Qwen38Plane(const std::filesystem::path& path) {
     vmm_free = reinterpret_cast<decltype(vmm_free)>(dlsym(handle_, "qwen38_plane_vmm_free"));
     vmm_map_page = reinterpret_cast<decltype(vmm_map_page)>(dlsym(handle_, "qwen38_plane_vmm_map_page"));
     vmm_unmap_page = reinterpret_cast<decltype(vmm_unmap_page)>(dlsym(handle_, "qwen38_plane_vmm_unmap_page"));
+    replay_state_updates_batched = reinterpret_cast<decltype(replay_state_updates_batched)>(
+        dlsym(handle_, "qwen38_plane_replay_state_updates_batched"));
     // A library that predates the capabilities export has none: it still loads, for the packages that need none.
     const auto capabilities_export =
         reinterpret_cast<Qwen38PlaneCapabilitiesFn>(dlsym(handle_, "qwen38_plane_capabilities"));

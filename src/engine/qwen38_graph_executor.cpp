@@ -748,6 +748,9 @@ void Qwen38GraphSession::StepBatch(std::span<const Qwen38StepRequest> requests, 
   }
 
   // Phase 2: prefill any slot that has not entered decoding yet.
+  const size_t num_slots = MaxBatchSize();
+  std::vector<std::span<const int32_t>> slot_chunks(num_slots);
+  std::vector<uint8_t> slot_has_prefill(num_slots, 0);
   for (size_t r = 0; r < requests.size(); ++r) {
     const auto& req = requests[r];
     const size_t s = req.slot;
@@ -770,30 +773,56 @@ void Qwen38GraphSession::StepBatch(std::span<const Qwen38StepRequest> requests, 
         device_->HintNextPrefillPle(req.tokens.subspan(next_lo, next_chunk),
                                     req.tokens[next_lo - 2], req.tokens[next_lo - 1]);
       }
-      device_->PrefillChunkSlot(s, req.tokens.subspan(st.prefilled, chunk));
-      st.prefilled += chunk;
-      ++work_metrics_.work_records;
-      work_metrics_.prefill_tokens += chunk;
-      results[r].prompt_tokens_processed = chunk;
-      results[r].prompt_complete = st.prefilled == req.tokens.size();
-      if (st.prefilled < req.tokens.size()) {
-        continue;
-      }
-      const size_t limit = std::min(req.token_budget, req.session_budget);
-      const int32_t first = device_->SelectPendingToken(s);
-      const bool want_more = !IsStopToken(first) && limit > 1;
-      device_->BeginDecodeSlot(s, want_more);
-      if (want_more) {
-        status_checked_ = false;
-      }
-      st.decoding = true;
-      st.want_more = want_more;
-      results[r].tokens[0] = first;
-      results[r].count = 1;
-      st.pending = PendingStep{/*active=*/true, /*is_decode_cycle=*/false, /*mtp=*/false,
-                               /*proposed=*/0, /*draft_forwards=*/0, /*accepted=*/0, /*produced=*/1,
-                               /*count_forward_pass=*/false};
+      slot_chunks[s] = req.tokens.subspan(st.prefilled, chunk);
+      slot_has_prefill[s] = 1;
     }
+  }
+  for (size_t first = 0; first < num_slots;) {
+    if (!slot_has_prefill[first]) {
+      ++first;
+      continue;
+    }
+    size_t end = first + 1;
+    while (end < num_slots && slot_has_prefill[end] &&
+           slot_chunks[end].size() == slot_chunks[first].size()) {
+      ++end;
+    }
+    if (end - first == 1) {
+      device_->PrefillChunkSlot(first, slot_chunks[first]);
+    } else {
+      device_->PrefillChunksContiguous(
+          first, std::span<const std::span<const int32_t>>{slot_chunks.data() + first, end - first});
+    }
+    first = end;
+  }
+  for (size_t r = 0; r < requests.size(); ++r) {
+    const auto& req = requests[r];
+    const size_t s = req.slot;
+    if (!slot_has_prefill[s]) continue;
+    SlotState& st = slot_states_.at(s);
+    const size_t chunk = slot_chunks[s].size();
+    st.prefilled += chunk;
+    ++work_metrics_.work_records;
+    work_metrics_.prefill_tokens += chunk;
+    results[r].prompt_tokens_processed = chunk;
+    results[r].prompt_complete = st.prefilled == req.tokens.size();
+    if (st.prefilled < req.tokens.size()) {
+      continue;
+    }
+    const size_t limit = std::min(req.token_budget, req.session_budget);
+    const int32_t first = device_->SelectPendingToken(s);
+    const bool want_more = !IsStopToken(first) && limit > 1;
+    device_->BeginDecodeSlot(s, want_more);
+    if (want_more) {
+      status_checked_ = false;
+    }
+    st.decoding = true;
+    st.want_more = want_more;
+    results[r].tokens[0] = first;
+    results[r].count = 1;
+    st.pending = PendingStep{/*active=*/true, /*is_decode_cycle=*/false, /*mtp=*/false,
+                             /*proposed=*/0, /*draft_forwards=*/0, /*accepted=*/0, /*produced=*/1,
+                             /*count_forward_pass=*/false};
   }
 
   EnqueueDecodeCycle(requests);
