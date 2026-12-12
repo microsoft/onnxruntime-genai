@@ -73,13 +73,13 @@ struct MarianState : State {
   MarianState(const MarianState&) = delete;
   MarianState& operator=(const MarianState&) = delete;
   DeviceSpan<float> Run(int current_length, DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> next_indices) override;
+  void SnapshotState(size_t position) override;
   void ValidateRewindTo(size_t index) const override;
   void RewindTo(size_t index) override;
 
  private:
   const MarianModel& model_;
   void UpdateRnnStates(DeviceSpan<int32_t> next_indices);
-  void SaveDecoderCheckpoint(size_t sequence_length);
   void UpdateInputsOutputs(DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> next_indices, int current_length, bool search_buffers);
 
   // Encoder IOs
@@ -97,9 +97,12 @@ struct MarianState : State {
   std::unique_ptr<Tensor> rnn_states_prev_;
   std::unique_ptr<OrtValue> past_key_values_length_;
   std::unique_ptr<Tensor> rnn_states_;
-  std::vector<DeviceSpan<uint8_t>> decoder_checkpoints_;
-  size_t decoder_checkpoint_bytes_{};
-  std::vector<int64_t> decoder_checkpoint_positions_;
+  DeviceSpan<uint8_t> snapshot_state_;
+  size_t snapshot_position_{};
+  int64_t snapshot_past_length_{-1};
+  bool snapshot_valid_{false};
+  size_t materialized_length_{};
+  bool has_materialized_state_{false};
   std::vector<std::unique_ptr<OrtValue>> values_;
   MarianLogits logits_{*this};
 };

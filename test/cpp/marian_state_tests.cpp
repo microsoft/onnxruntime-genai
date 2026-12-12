@@ -18,6 +18,8 @@ namespace {
 
 struct CopyStats {
   size_t largest_allocation{};
+  size_t allocation_count{};
+  size_t whole_copies{};
   size_t partial_copies{};
 };
 
@@ -45,6 +47,7 @@ struct MirroredBuffer final : DeviceBuffer {
   }
   void CopyFrom(size_t dest, DeviceBuffer& source, size_t begin, size_t bytes) override {
     if (dest == 0 && begin == 0 && bytes == size_in_bytes_ && bytes == source.size_in_bytes_) {
+      ++stats_.whole_copies;
       std::memcpy(p_device_, source.p_device_, bytes);
     } else {
       ++stats_.partial_copies;
@@ -68,6 +71,7 @@ class MirroredDevice final : public DeviceInterface {
   std::string GetExecutionProviderName() const override { return cpu_.GetExecutionProviderName(); }
   std::shared_ptr<DeviceBuffer> AllocateBase(size_t size) override {
     stats.largest_allocation = std::max(stats.largest_allocation, size);
+    ++stats.allocation_count;
     return std::make_shared<MirroredBuffer>(cpu_.AllocateBase(size), stats);
   }
   std::shared_ptr<DeviceBuffer> WrapMemoryBase(void* memory, size_t size) override {
@@ -123,7 +127,35 @@ TEST(MarianStateTests, EncoderRewindReadsDeviceTokenRatherThanStaleCpuMirror) {
   EXPECT_EQ(actual, CopyLogits(reference->Run(3, prefix)));
 }
 
-TEST(MarianStateTests, CheckpointsCopyOnlyWholeIndependentStateBuffers) {
+TEST(MarianStateTests, SingleRowDecodeWithoutSnapshotDoesNotAllocateOrCopyCheckpoints) {
+  auto model = LoadRecurrentModel();
+  MirroredDevice device;
+  model->p_device_inputs_ = &device;
+  auto params = CreateGeneratorParams(*model);
+  params->search.max_length = 64;
+  auto lengths = params->p_device->Allocate<int32_t>(1);
+  auto state = model->CreateState(lengths, *params);
+  const std::array<int32_t, 4> source{2, 3, 4, 5};
+  auto input = Tokens(*params->p_device, source);
+  state->Run(4, input);
+  state->generation_started_ = true;
+  const size_t allocations_after_prefill = device.stats.allocation_count;
+  const size_t copies_after_prefill = device.stats.whole_copies;
+
+  const std::array<int32_t, 1> token{42};
+  auto next = Tokens(*params->p_device, token);
+  for (int length = 5; length <= 10; ++length)
+    state->Run(length, next);
+
+  // Without SnapshotState, decoding allocates zero checkpoint buffers and performs only the two
+  // baseline per-step copies (decoder_input_ids_.Update and UpdateRnnStates).
+  EXPECT_EQ(device.stats.allocation_count, allocations_after_prefill);
+  EXPECT_EQ(device.stats.largest_allocation, (source.size() + 1) * sizeof(int32_t));
+  EXPECT_EQ(device.stats.whole_copies - copies_after_prefill, 12U);
+  EXPECT_EQ(device.stats.partial_copies, 0U);
+}
+
+TEST(MarianStateTests, SnapshotCopiesSingleReusedWholeStateBuffer) {
   auto model = LoadRecurrentModel();
   MirroredDevice device;
   model->p_device_inputs_ = &device;
@@ -137,10 +169,22 @@ TEST(MarianStateTests, CheckpointsCopyOnlyWholeIndependentStateBuffers) {
   state->generation_started_ = true;
   const std::array<int32_t, 1> token{42};
   auto next = Tokens(*params->p_device, token);
-  for (int length = 5; length <= 8; ++length)
+  for (int length = 5; length <= 6; ++length)
+    state->Run(length, next);
+
+  const size_t allocations_before_snapshot = device.stats.allocation_count;
+  state->SnapshotState(6);
+  EXPECT_EQ(device.stats.allocation_count, allocations_before_snapshot + 1);
+
+  for (int length = 7; length <= 8; ++length)
     state->Run(length, next);
   state->RewindTo(6);
   state->Run(7, next);
+
+  // Updating the snapshot at a later position reuses the existing buffer without reallocating.
+  state->SnapshotState(7);
+  EXPECT_EQ(device.stats.allocation_count, allocations_before_snapshot + 1);
+
   const auto state_bytes = state->GetOutput(model->config_->model.decoder.outputs.rnn_states.c_str())
                                ->GetTensorTypeAndShapeInfo()
                                ->GetElementCount() *
@@ -200,13 +244,14 @@ TEST(MarianStateTests, BeamPrefillPreservesEachRowAndRejectsOverflow) {
   check_history();
 }
 
-TEST(MarianStateTests, CheckpointRejectsMissingStateWithoutChangingGenerator) {
+TEST(MarianStateTests, RewindRejectsMissingOrStaleSnapshotWithoutChangingGenerator) {
   auto model = LoadRecurrentModel();
   auto params = CreateGeneratorParams(*model);
   params->search.max_length = 64;
   auto generator = CreateGenerator(*model, *params);
   const std::array<int32_t, 4> source{2, 3, 4, 5};
   generator->AppendTokens(source);
+  generator->SnapshotState();  // snapshot at source.size() == 4
   generator->GenerateNextToken();
   auto injected = params->p_device->Allocate<float>(model->config_->model.vocab_size);
   auto injected_cpu = injected.CpuSpan();
@@ -223,6 +268,13 @@ TEST(MarianStateTests, CheckpointRejectsMissingStateWithoutChangingGenerator) {
   ASSERT_EQ(after_span.size(), history.size());
   EXPECT_TRUE(std::equal(history.begin(), history.end(), after_span.begin()));
   EXPECT_EQ(CopyLogits(generator->GetLogits()), expected);
+
+  // Rewinding into the encoder prompt invalidates the old decoder snapshot from the prior prompt.
+  generator->RewindToLength(2);
+  const std::array<int32_t, 2> tail{8, 9};
+  generator->AppendTokens(tail);
+  generator->GenerateNextToken();
+  EXPECT_THROW(generator->RewindToLength(source.size()), std::runtime_error);
 }
 
 }  // namespace

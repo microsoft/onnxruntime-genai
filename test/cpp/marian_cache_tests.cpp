@@ -215,7 +215,7 @@ TEST(MarianCacheTests, BeamPrefillChunksPreserveHistoryAndLogits) {
   }
 }
 
-TEST(MarianCacheTests, CheckpointRestoresDecoderStateAndPosition) {
+TEST(MarianCacheTests, SnapshotRestoresDecoderStateAndPosition) {
   auto model = LoadMarianCacheModel("recurrent");
   const std::vector<int32_t> source{2, 3, 4, 5};
   for (bool chunked : {false, true}) {
@@ -225,7 +225,9 @@ TEST(MarianCacheTests, CheckpointRestoresDecoderStateAndPosition) {
       auto reference = CreateRecurrentGenerator(*model, source);
       auto generator = CreateRecurrentGenerator(*model, source, chunked);
       GenerateSteps(*reference, retained + 1);
-      GenerateSteps(*generator, retained + 8);
+      GenerateSteps(*generator, retained);
+      generator->SnapshotState();
+      GenerateSteps(*generator, 8);
       generator->RewindTo(source.size() + retained);
       EXPECT_EQ(CopyMarianLogits(*generator), CopyMarianLogits(*reference));
       for (size_t step = 0; step < 3; ++step) {
@@ -237,25 +239,41 @@ TEST(MarianCacheTests, CheckpointRestoresDecoderStateAndPosition) {
   }
 }
 
-TEST(MarianCacheTests, CheckpointRepeatedRewindsDiscardChangedFuture) {
+TEST(MarianCacheTests, SnapshotRepeatedRollbacksAndUpdatedSnapshots) {
   auto model = LoadMarianCacheModel("recurrent");
   const std::vector<int32_t> source{2, 3, 4, 5};
   auto generator = CreateRecurrentGenerator(*model, source);
-  GenerateSteps(*generator, 10);
-  for (size_t retained : {4U, 1U, 3U, 0U}) {
-    SCOPED_TRACE(retained);
+  GenerateSteps(*generator, 2);
+  generator->SnapshotState();  // snapshot at source.size() + 2
+  GenerateSteps(*generator, 6);
+
+  // Roll back to the same snapshot twice, including after a diverged continuation.
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    SCOPED_TRACE(attempt);
     const auto* data = generator->GetSequenceData(0);
     const std::vector<int32_t> history(data, data + generator->GetSequenceCount(0));
     auto reference = CreateRecurrentGenerator(*model, source);
-    for (size_t index = 0; index <= retained; ++index)
+    for (size_t index = 0; index <= 2U; ++index)
       ForceMarianToken(*reference, history[source.size() + index]);
-    generator->RewindTo(source.size() + retained);
+    generator->RewindTo(source.size() + 2);
     EXPECT_EQ(CopyMarianLogits(*generator), CopyMarianLogits(*reference));
-    ForceMarianToken(*generator, 42);
-    ForceMarianToken(*reference, 42);
+    ForceMarianToken(*generator, 42 + attempt);
+    ForceMarianToken(*reference, 42 + attempt);
     EXPECT_EQ(CopyMarianLogits(*generator), CopyMarianLogits(*reference));
-    GenerateSteps(*generator, 8);
+    GenerateSteps(*generator, 4);
   }
+
+  // Advance and overwrite the snapshot at a later position.
+  const size_t new_target = generator->TokenCount();
+  generator->SnapshotState();
+  GenerateSteps(*generator, 4);
+  const auto* data = generator->GetSequenceData(0);
+  const std::vector<int32_t> history(data, data + generator->GetSequenceCount(0));
+  auto reference = CreateRecurrentGenerator(*model, source);
+  for (size_t pos = source.size(); pos <= new_target; ++pos)
+    ForceMarianToken(*reference, history[pos]);
+  generator->RewindTo(new_target);
+  EXPECT_EQ(CopyMarianLogits(*generator), CopyMarianLogits(*reference));
 }
 
 TEST(MarianCacheTests, CheckpointEncoderRewindRecomputesRetainedSource) {
@@ -278,11 +296,12 @@ TEST(MarianCacheTests, CheckpointEncoderRewindRecomputesRetainedSource) {
   }
 }
 
-TEST(MarianCacheTests, CheckpointMaterializesGeneratedTokenBeforeContinuation) {
+TEST(MarianCacheTests, SnapshotMaterializesGeneratedTokenBeforeContinuation) {
   auto model = LoadMarianCacheModel("recurrent");
   const std::vector<int32_t> source{2, 3, 4, 5};
   auto generator = CreateRecurrentGenerator(*model, source);
   generator->GenerateNextToken();
+  generator->SnapshotState();
   const int32_t continuation = 42;
   generator->AppendTokens(&continuation, 1);
   GenerateSteps(*generator, 4);
@@ -292,11 +311,6 @@ TEST(MarianCacheTests, CheckpointMaterializesGeneratedTokenBeforeContinuation) {
   reference_with_continuation->AppendTokens(&continuation, 1);
   generator->RewindTo(source.size() + 1);
   EXPECT_EQ(CopyMarianLogits(*generator), CopyMarianLogits(*reference_with_continuation));
-
-  auto reference_generated = CreateRecurrentGenerator(*model, source);
-  GenerateSteps(*reference_generated, 1);
-  generator->RewindTo(source.size());
-  EXPECT_EQ(CopyMarianLogits(*generator), CopyMarianLogits(*reference_generated));
 }
 
 TEST(MarianCacheTests, CheckpointResetNoOpAndContinuationMatchFreshGenerator) {
@@ -317,13 +331,15 @@ TEST(MarianCacheTests, CheckpointResetNoOpAndContinuationMatchFreshGenerator) {
   const int32_t continuation = 42;
   generator->AppendTokens(&continuation, 1);
   reference->AppendTokens(&continuation, 1);
-  GenerateSteps(*generator, 8);
+  GenerateSteps(*generator, 1);
+  generator->SnapshotState();
+  GenerateSteps(*generator, 7);
   GenerateSteps(*reference, 2);
   generator->RewindTo(replacement.size() + 6);
   EXPECT_EQ(CopyMarianLogits(*generator), CopyMarianLogits(*reference));
 }
 
-TEST(MarianCacheTests, CheckpointPreservesDecoderNgramHistory) {
+TEST(MarianCacheTests, SnapshotPreservesDecoderNgramHistory) {
   auto model = LoadMarianCacheModel("recurrent");
   auto params = OgaGeneratorParams::Create(*model);
   params->SetSearchOption("max_length", 32);
@@ -331,6 +347,7 @@ TEST(MarianCacheTests, CheckpointPreservesDecoderNgramHistory) {
   auto generator = OgaGenerator::Create(*model, *params);
   const std::array<int32_t, 2> source{3, 3};
   generator->AppendTokens(source.data(), source.size());
+  generator->SnapshotState();
   ForceMarianToken(*generator, 3, 42);
   ForceMarianToken(*generator, 3, 42);
   std::ignore = generator->GetLogits();
@@ -367,14 +384,16 @@ TEST(MarianCacheTests, CheckpointBatchResetAndNoOpPreserveState) {
   EXPECT_EQ(CopyMarianLogits(*generator), CopyMarianLogits(*reference));
 }
 
-TEST(MarianCacheTests, CheckpointAtMaximumLengthCanBeReplayed) {
+TEST(MarianCacheTests, SnapshotAtMaximumLengthCanBeReplayed) {
   auto model = LoadMarianCacheModel("recurrent");
   auto params = OgaGeneratorParams::Create(*model);
   params->SetSearchOption("max_length", 12);
   auto generator = OgaGenerator::Create(*model, *params);
   const std::array<int32_t, 4> source{2, 3, 4, 5};
   generator->AppendTokens(source.data(), source.size());
-  GenerateSteps(*generator, 8);
+  GenerateSteps(*generator, 7);
+  generator->SnapshotState();
+  generator->GenerateNextToken();
   const auto expected = CopyMarianLogits(*generator);
   generator->RewindTo(11);
   EXPECT_EQ(CopyMarianLogits(*generator), expected);

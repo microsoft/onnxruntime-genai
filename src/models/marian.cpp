@@ -205,7 +205,8 @@ void MarianInputIDs::Update(DeviceSpan<int32_t> new_tokens) {
 DeviceSpan<float> MarianState::Run(int current_length, DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> next_indices) {
   const int64_t encoder_hidden_size = model_.config_->model.encoder.hidden_size;
   if (first_run_ || !generation_started_) {
-    std::fill(decoder_checkpoint_positions_.begin(), decoder_checkpoint_positions_.end(), -1);
+    snapshot_valid_ = false;
+    has_materialized_state_ = false;
     if (!first_run_) {
       ClearIO();
       encoder_input_ids_.RewindTo(0);
@@ -365,7 +366,8 @@ DeviceSpan<float> MarianState::Run(int current_length, DeviceSpan<int32_t>& next
     }
     State::Run(*model_.session_decoder_);
     first_run_ = false;
-    SaveDecoderCheckpoint(static_cast<size_t>(current_length));
+    materialized_length_ = static_cast<size_t>(current_length);
+    has_materialized_state_ = true;
     return logits_.Get();
   }
 
@@ -383,65 +385,56 @@ DeviceSpan<float> MarianState::Run(int current_length, DeviceSpan<int32_t>& next
     State::SetRunOptions(model_.config_->model.decoder.run_options.value());
   }
   State::Run(*model_.session_decoder_);
-  SaveDecoderCheckpoint(static_cast<size_t>(current_length));
+  materialized_length_ = static_cast<size_t>(current_length);
+  has_materialized_state_ = true;
   return logits_.Get();
 }
 
-void MarianState::SaveDecoderCheckpoint(size_t sequence_length) {
+void MarianState::SnapshotState(size_t position) {
   if (params_->search.batch_size != 1 || params_->search.num_beams != 1)
-    return;
+    throw std::runtime_error("Marian SnapshotState is only supported when batch_size == 1 and num_beams == 1");
+  if (!has_materialized_state_ || materialized_length_ != position || !rnn_states_ || !past_key_values_length_)
+    throw std::runtime_error("Marian SnapshotState(" + std::to_string(position) +
+                             ") requires a materialized decoder state at the requested length");
   auto state = rnn_states_->GetByteSpan();
-  const size_t max_length = static_cast<size_t>(params_->search.max_length);
-  if (state.empty() || max_length == std::numeric_limits<size_t>::max() ||
-      max_length + 1 > std::numeric_limits<size_t>::max() / state.size())
-    throw std::runtime_error("Marian decoder checkpoint capacity exceeds the addressable size");
-  if (sequence_length > max_length)
-    throw std::runtime_error("Marian decoder checkpoint exceeds max_length");
-  if (decoder_checkpoints_.empty()) {
-    decoder_checkpoints_.resize(max_length + 1);
-    decoder_checkpoint_bytes_ = state.size();
-    decoder_checkpoint_positions_.assign(max_length + 1, -1);
-  }
-  if (sequence_length >= decoder_checkpoint_positions_.size())
-    throw std::runtime_error("Marian decoder checkpoint exceeds the allocated capacity");
-  if (state.size() != decoder_checkpoint_bytes_)
-    throw std::runtime_error("Marian recurrent state size changed after checkpoint allocation");
-  auto& checkpoint = decoder_checkpoints_[sequence_length];
-  if (checkpoint.empty())
-    checkpoint = model_.p_device_inputs_->Allocate<uint8_t>(decoder_checkpoint_bytes_);
-  checkpoint.CopyFrom(state);
-  decoder_checkpoint_positions_[sequence_length] = *past_key_values_length_->GetTensorMutableData<int64_t>();
+  if (state.empty())
+    throw std::runtime_error("Marian recurrent state is empty");
+  if (snapshot_state_.size() != state.size())
+    snapshot_state_ = model_.p_device_inputs_->Allocate<uint8_t>(state.size());
+  snapshot_state_.CopyFrom(state);
+  snapshot_position_ = position;
+  snapshot_past_length_ = *past_key_values_length_->GetTensorMutableData<int64_t>();
+  snapshot_valid_ = true;
 }
 
 void MarianState::ValidateRewindTo(size_t index) const {
   if (index != 0 && index >= encoder_prompt_tokens_.size() &&
-      (index >= decoder_checkpoint_positions_.size() || decoder_checkpoint_positions_[index] < 0))
-    throw std::runtime_error("Marian rewind requires a materialized decoder state at the requested length");
+      (!snapshot_valid_ || snapshot_position_ != index))
+    throw std::runtime_error("MarianState::RewindTo(" + std::to_string(index) +
+                             ") requires a matching snapshot; call SnapshotState at the target length first");
 }
 
 void MarianState::RewindTo(size_t index) {
   ValidateRewindTo(index);
   if (index != 0 && index >= encoder_prompt_tokens_.size()) {
-    const auto& saved = decoder_checkpoints_[index];
-    rnn_states_->GetByteSpan().CopyFrom(saved);
-    rnn_states_prev_->GetByteSpan().CopyFrom(saved);
-    *past_key_values_length_->GetTensorMutableData<int64_t>() = decoder_checkpoint_positions_[index];
-    std::fill(decoder_checkpoint_positions_.begin() + index + 1, decoder_checkpoint_positions_.end(), -1);
-    std::fill(decoder_checkpoints_.begin() + index + 1, decoder_checkpoints_.end(), DeviceSpan<uint8_t>{});
+    rnn_states_->GetByteSpan().CopyFrom(snapshot_state_);
+    rnn_states_prev_->GetByteSpan().CopyFrom(snapshot_state_);
+    *past_key_values_length_->GetTensorMutableData<int64_t>() = snapshot_past_length_;
+    materialized_length_ = index;
+    has_materialized_state_ = true;
     generation_started_ = true;
     return;
   }
 
   first_run_ = index == 0;
   generation_started_ = false;
+  snapshot_valid_ = false;
+  has_materialized_state_ = false;
   encoder_prompt_tokens_.resize(index);
   ClearIO();
   encoder_input_ids_.RewindTo(0);
   encoder_attention_mask_.RewindTo(0);
   attention_mask_.RewindTo(0);
-  decoder_checkpoints_.clear();
-  decoder_checkpoint_bytes_ = 0;
-  decoder_checkpoint_positions_.clear();
 }
 
 void MarianState::UpdateRnnStates(DeviceSpan<int32_t> next_indices) {

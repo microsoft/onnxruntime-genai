@@ -1173,6 +1173,10 @@ DeviceSpan<float> Generator::GetLogits() {
 
 void Generator::SnapshotState() {
   ThrowErrorIfSessionTerminated(state_->session_terminated_);
+  if (last_action_ == Action::generated && !computed_logits_ && !search_->IsDone() &&
+      search_->GetSequenceLength() < state_->params_->search.max_length) {
+    ComputeLogits(search_->GetNextTokens());
+  }
   state_->SnapshotState(search_->GetSequenceLength());
 }
 
