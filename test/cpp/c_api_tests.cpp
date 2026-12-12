@@ -3869,6 +3869,25 @@ TEST(CAPITests, AllPadPrefillSingleAndBatched) {
     EXPECT_EQ(seq0_out[2], 4);
     EXPECT_EQ(seq1_out[0], kPadTokenId);
   }
+
+  // Single-sequence beam search AppendTokenSequences preserves a trailing token equal to pad_token_id.
+  {
+    auto params = OgaGeneratorParams::Create(*model);
+    params->SetSearchOption("max_length", 8);
+    params->SetSearchOption("num_beams", 2);
+    auto generator = OgaGenerator::Create(*model, *params);
+    auto sequences = OgaSequences::Create();
+    const std::array<int32_t, 3> seq0{2, 3, kPadTokenId};
+    sequences->Append(seq0.data(), seq0.size());
+    generator->AppendTokenSequences(*sequences);
+
+    auto raw_logits = generator->GetOutput("logits");
+    const auto* raw_data = reinterpret_cast<const float*>(raw_logits->Data());
+    auto sliced_logits = generator->GetLogits();
+    const auto* sliced_data = reinterpret_cast<const float*>(sliced_logits->Data());
+    constexpr size_t kVocabSize = 1000;
+    EXPECT_FLOAT_EQ(sliced_data[0], raw_data[2 * kVocabSize]);
+  }
 }
 
 TEST(CAPITests, SlidingWindowKvCachePrefillDecodeAndContinuation) {

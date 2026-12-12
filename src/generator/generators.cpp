@@ -880,15 +880,16 @@ void Generator::AppendTokens(cpu_span<const int32_t> padded_input_ids, ValidToke
   ThrowErrorIfSessionTerminated(state_->session_terminated_);
   if (padded_input_ids.size() == 0)
     throw std::runtime_error("input_ids is empty");
-  if (state_->params_->search.batch_size != 1)
-    throw std::runtime_error("AppendTokens with ValidTokenRange requires batch_size == 1");
-  valid_token_range.ValidateForInputSize(padded_input_ids.size());
   const auto& sliding_window = model_->config_->model.decoder.sliding_window;
-  if (sliding_window.has_value() && sliding_window->slide_inputs) {
-    const auto window_size = static_cast<size_t>(sliding_window->window_size);
-    if (padded_input_ids.size() % window_size != 0) {
-      throw std::runtime_error("Caller-padded sliding-window input_ids size must be a multiple of window_size");
-    }
+  if (!sliding_window.has_value() || !sliding_window->slide_inputs) {
+    throw std::runtime_error("AppendTokens with ValidTokenRange requires sliding_window.slide_inputs");
+  }
+  if (state_->params_->BatchBeamSize() != 1)
+    throw std::runtime_error("AppendTokens with ValidTokenRange requires BatchBeamSize() == 1");
+  valid_token_range.ValidateForInputSize(padded_input_ids.size());
+  const auto window_size = static_cast<size_t>(sliding_window->window_size);
+  if (padded_input_ids.size() % window_size != 0) {
+    throw std::runtime_error("Caller-padded sliding-window input_ids size must be a multiple of window_size");
   }
   AppendTokensImpl(padded_input_ids, /*is_prefill=*/true, /*pad_to_window=*/false,
                    valid_token_range.size(), valid_token_range, {});
@@ -910,9 +911,12 @@ void Generator::AppendTokenSequences(std::span<std::span<const int32_t>> sequenc
     cpu_span<const int32_t> seq_span{seq.data(), seq.size()};
     if (slide_inputs) {
       AppendTokens(seq_span, /*is_prefill=*/true);
-    } else {
+    } else if (state_->params_->BatchBeamSize() == 1) {
       AppendTokensImpl(seq_span, /*is_prefill=*/true, /*pad_to_window=*/false,
                        seq.size(), ValidTokenRange{0, seq.size()}, {});
+    } else {
+      AppendTokensImpl(seq_span, /*is_prefill=*/true, /*pad_to_window=*/false,
+                       seq.size(), std::nullopt, std::vector<size_t>{seq.size()});
     }
     return;
   }
