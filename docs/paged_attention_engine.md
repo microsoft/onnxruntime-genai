@@ -2315,7 +2315,8 @@ Nemotron Bolt and Qwen3.8 graph executors, always receive all seven drafts.
 The corresponding three-, five-, and eight-row target verification buckets can reuse CUDA
 graphs. Set `ORTGENAI_DFLASH2_ADAPTIVE_DRAFT=0` or `ORTGENAI_DSPARK_ADAPTIVE_DRAFT=0`
 before process startup to disable the respective controller. DFlash 2 confidence calibration
-uses exponent 1.25, overridable with `ORTGENAI_DFLASH2_ADAPTIVE_GAMMA`.
+uses exponent 1.25 below 16K context and 1.0 at or above 16K; `ORTGENAI_DFLASH2_ADAPTIVE_GAMMA`
+overrides the exponent at every context length.
 Online bucket costs exclude sampled requests and budget-truncated tails, whose execution
 paths do not represent steady adaptive greedy verification. Sampled and batched partial
 steps do not gain adaptive-bucket graph eligibility merely because the model enables it.

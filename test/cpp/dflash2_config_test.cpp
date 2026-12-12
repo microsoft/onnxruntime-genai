@@ -3805,9 +3805,16 @@ TEST(Dflash2ConfigTest, AdaptiveDraftWidthSelectsBucketByConfidenceAndCost) {
   const std::array<float, 7> high_conf{0.97f, 0.96f, 0.95f, 0.95f, 0.94f, 0.94f, 0.93f};
   const std::array<float, 7> mid_conf{0.95f, 0.92f, 0.88f, 0.85f, 0.35f, 0.25f, 0.20f};
   const std::array<float, 7> low_conf{0.55f, 0.45f, 0.35f, 0.30f, 0.25f, 0.20f, 0.15f};
-  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(high_conf, /*is_dspark=*/false, spark_cost), 7u);
-  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(mid_conf, /*is_dspark=*/false, spark_cost), 4u);
-  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(low_conf, /*is_dspark=*/false, spark_cost), 2u);
+  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(high_conf, /*is_dspark=*/false, spark_cost, 8192), 7u);
+  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(mid_conf, /*is_dspark=*/false, spark_cost, 8192), 4u);
+  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(low_conf, /*is_dspark=*/false, spark_cost, 8192), 2u);
+}
+
+TEST(Dflash2ConfigTest, AdaptiveDraftWidthUsesLongContextCalibration) {
+  const std::array<float, 3> relative_cost{1.0f, 1.3f, 1.6f};
+  const std::array<float, 7> medium_conf{0.8f, 0.8f, 0.8f, 0.8f, 0.8f, 0.8f, 0.8f};
+  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(medium_conf, /*is_dspark=*/false, relative_cost, 8192), 4u);
+  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(medium_conf, /*is_dspark=*/false, relative_cost, 32768), 7u);
 }
 
 TEST(Dflash2ConfigTest, AdaptiveDraftingRequiresASingleFullWidthGreedyRequest) {

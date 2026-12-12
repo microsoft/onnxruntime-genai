@@ -227,7 +227,8 @@ struct BlockDrafter {
   static bool IsAdaptiveDraftEnabled(const Config::Model::Dflash2& config, size_t request_count,
                                      bool greedy, size_t max_draft_tokens) noexcept;
   static size_t SelectAdaptiveDraftWidth(std::span<const float> step_conf, bool is_dspark,
-                                         const std::array<float, 3>& cost_ratio) noexcept;
+                                         const std::array<float, 3>& cost_ratio,
+                                         size_t context_length) noexcept;
 
   void Release(const Request* request);
   // Forgets every request and resets the cache. Throws if the cache could not be returned to a known
