@@ -251,7 +251,8 @@ struct StateUpdateReplayDesc {
 // Version 20: Config gained memory budget/headroom settings; DeviceInterface gained sampler startup-byte sizing.
 // Version 21: Config::Engine::DynamicBatching gained host/device media budgets, changing Config's layout.
 // Version 22: Config's decoder/drafter layouts gained GGUF initializer mappings.
-// Version 23: State, KeyValueCache, and PositionInputs gained checkpoint hooks.
+// Version 23: Config::Model::Embedding gained shared_initializers, changing the layouts of Config::Model and Config.
+// Version 24: State, KeyValueCache, and PositionInputs gained checkpoint hooks.
 inline constexpr uint32_t kDeviceInterfaceVersion = 23;
 
 struct DeviceInterface {

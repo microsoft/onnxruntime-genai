@@ -636,7 +636,10 @@ def test_lfm3_cuda_graph_capture_needs_full_length_kv_caches(tmp_path):
         ("cuda", ir.DataType.FLOAT16, "Lfm3ForCausalLM", {"use_paged_attention": True}, False),
         ("webgpu", ir.DataType.FLOAT16, "Lfm3ForCausalLM", {}, False),
         ("trt-rtx", ir.DataType.FLOAT16, "Lfm3ForCausalLM", {}, False),
-        ("cpu", ir.DataType.FLOAT, "Lfm3VlForConditionalGeneration", {"exclude_embeds": True}, False),
+        # The decoder of the lfm3_vl pipeline
+        ("cpu", ir.DataType.FLOAT, "Lfm3VlForConditionalGeneration", {"exclude_embeds": True}, True),
+        ("cuda", ir.DataType.FLOAT16, "Lfm3VlForConditionalGeneration", {"exclude_embeds": True}, True),
+        ("webgpu", ir.DataType.FLOAT16, "Lfm3VlForConditionalGeneration", {"exclude_embeds": True}, False),
         ("cpu", ir.DataType.FLOAT, "Lfm3AudioForConditionalGeneration", {"exclude_embeds": True}, False),
         ("cpu", ir.DataType.FLOAT, "Lfm3OmniForConditionalGeneration", {"exclude_embeds": True}, False),
     ],
@@ -693,7 +696,7 @@ def test_lfm3_export_cut_before_its_first_sliding_layer_has_no_window(tmp_path):
         ("webgpu", ir.DataType.FLOAT16, "Lfm3ForCausalLM", {}),
         ("cuda", ir.DataType.FLOAT16, "Lfm3ForCausalLM", {"enable_cuda_graph": True}),
         ("cuda", ir.DataType.FLOAT16, "Lfm3ForCausalLM", {"use_paged_attention": True}),
-        ("cpu", ir.DataType.FLOAT, "Lfm3VlForConditionalGeneration", {"exclude_embeds": True}),
+        ("cpu", ir.DataType.FLOAT, "Lfm3AudioForConditionalGeneration", {"exclude_embeds": True}),
     ],
 )
 def test_lfm3_warns_when_it_ignores_windowed_kv_cache(capsys, ep, io_dtype, architecture, extra_options):
@@ -707,9 +710,18 @@ def test_lfm3_warns_when_it_ignores_windowed_kv_cache(capsys, ep, io_dtype, arch
     assert "ignores windowed_kv_cache" not in capsys.readouterr().out
 
 
-def test_lfm3_takes_windowed_kv_cache_where_it_has_run(capsys):
+@pytest.mark.parametrize(
+    "architecture,extra_options",
+    [("Lfm3ForCausalLM", {}), ("Lfm3VlForConditionalGeneration", {"exclude_embeds": True})],
+)
+def test_lfm3_takes_windowed_kv_cache_where_it_has_run(capsys, architecture, extra_options):
     model = LFM3Model(
-        _stand_in_config(), ir.DataType.FLOAT, ir.DataType.FLOAT, "cpu", None, {"windowed_kv_cache": True}
+        _stand_in_config(architecture),
+        ir.DataType.FLOAT,
+        ir.DataType.FLOAT,
+        "cpu",
+        None,
+        {**extra_options, "windowed_kv_cache": True},
     )
 
     assert model.uses_windowed_kv_cache()
@@ -903,6 +915,7 @@ def test_d1_export_reads_later_tokens_where_a_causal_export_cannot(tmp_path):
         ("dml", ir.DataType.FLOAT16, {}, "causal=0, which ONNX Runtime has on CPU and CUDA, not dml"),
         ("trt-rtx", ir.DataType.FLOAT16, {}, "causal=0, which ONNX Runtime has on CPU and CUDA, not trt-rtx"),
         ("cuda", ir.DataType.FLOAT16, {"use_paged_attention": True}, "PagedAttention"),
+        ("cpu", ir.DataType.FLOAT, {"exclude_embeds": True}, "exclude_embeds=true is not supported"),
         # The same refusals as LFM3 text.
         ("cuda", ir.DataType.FLOAT, {}, "selects Attention"),
         ("cpu", ir.DataType.FLOAT16, {}, "selects MultiHeadAttention"),
@@ -968,10 +981,9 @@ def _load_builder_entrypoint_module():
         # builder.py leaves the architecture as the model type of a text checkpoint, which the genai config
         # shortens to "lfm3".
         ("Lfm3ForCausalLM", "AutoModelForCausalLM", "Lfm3ForCausalLM", "Lfm3ForCausalLM"),
-        ("Lfm3VlForConditionalGeneration", "AutoModelForImageTextToText", "lfm3", "lfm3_vl"),
-        ("Lfm3AudioForConditionalGeneration", "AutoModelForMultimodalLM", "lfm3", "lfm3_audio"),
         ("Lfm3OmniForConditionalGeneration", "AutoModelForMultimodalLM", "lfm3", "lfm3_omni"),
-        ("D1Model", "AutoModel", "lfm3", "lfm3_vl"),
+        # d1-2B refuses exclude_embeds until the builder writes its vision and embedding models.
+        ("D1Model", "AutoModel", "lfm3", None),
     ],
 )
 def test_lfm3_architectures_pick_the_loader_and_the_model_type(
@@ -990,7 +1002,10 @@ def test_lfm3_architectures_pick_the_loader_and_the_model_type(
 
     monkeypatch.setattr(builder_module, "LFM3Model", RecordingLFM3Model)
     config = _stand_in_config(architecture)
-    for exclude_embeds in (False, True):
+    model_types = {False: text_type}
+    if pipeline_type:
+        model_types[True] = pipeline_type
+    for exclude_embeds in model_types:
         builder_module.create_model(
             config._name_or_path,
             str(tmp_path / "input"),
@@ -1003,7 +1018,7 @@ def test_lfm3_architectures_pick_the_loader_and_the_model_type(
             hf_details={"extra_kwargs": {}, "hf_name": config._name_or_path, "hf_config": config},
         )
 
-    assert captured == {False: (loader, text_type), True: (loader, pipeline_type)}
+    assert captured == {mode: (loader, model_type) for mode, model_type in model_types.items()}
 
 
 @pytest.mark.parametrize(

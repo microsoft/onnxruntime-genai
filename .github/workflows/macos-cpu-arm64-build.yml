@@ -1,0 +1,196 @@
+name: "macOS CPU ARM64 Build"
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - rel-*
+    paths-ignore:
+      - docs/**
+      - README.md
+      - CONTRIBUTING.md
+      - BUILD.md
+  pull_request:
+    branches:
+      - main
+      - rel-*
+    paths-ignore:
+      - docs/**
+      - README.md
+      - CONTRIBUTING.md
+      - BUILD.md
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  macos-cpu-arm64-build:
+    runs-on: macos-latest # arm64
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      BUILD_DIR: build/cpu/osx-arm64
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 2G
+      ORT_BUILD_VERSION: "1.26.0"
+      ORT_RUNTIME_VERSION: "1.31.0"
+      ORT_BUILD_SOURCE: "https://aiinfra.pkgs.visualstudio.com/PublicPackages/_packaging/ORT-Nightly/nuget/v3/index.json"
+      ORT_RUNTIME_SOURCE: "https://api.nuget.org/v3/index.json"
+      ORT_PACKAGE_NAME: "Microsoft.ML.OnnxRuntime"
+    steps:
+      - name: Checkout ONNX Runtime GenAI
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+          architecture: arm64
+
+      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+        with:
+          java-version: '17'
+          distribution: temurin
+          architecture: aarch64
+          cache: gradle
+
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        with:
+          dotnet-version: |
+            8.0.x
+            9.0.x
+
+      - name: Install build tools
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          brew install ccache
+          python -m pip install cmake==3.31.6 -r requirements-dev.txt
+          rustup toolchain install 1.86.0 --profile minimal --component rust-src
+          rustup override set 1.86.0
+
+      - name: Cache ccache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-macos-arm64-${{ hashFiles('.github/workflows/macos-cpu-arm64-build.yml', 'build.py', '**/CMakeLists.txt', 'cmake/**/*.cmake') }}-${{ github.sha }}
+          restore-keys: ccache-macos-arm64-
+
+      - name: Download build-time and runtime ONNX Runtime
+        run: |
+          packages="$RUNNER_TEMP/ort-packages"
+          dotnet new console --no-restore --output "$RUNNER_TEMP/ort-download"
+          (
+            cd "$RUNNER_TEMP/ort-download"
+            dotnet add package "$ORT_PACKAGE_NAME" --version "$ORT_BUILD_VERSION" --source "$ORT_BUILD_SOURCE" --package-directory "$packages"
+            dotnet add package "$ORT_PACKAGE_NAME" --version "$ORT_RUNTIME_VERSION" --source "$ORT_RUNTIME_SOURCE" --package-directory "$packages"
+          )
+          ort_build="$packages/microsoft.ml.onnxruntime/$ORT_BUILD_VERSION"
+          ort_runtime="$packages/microsoft.ml.onnxruntime/$ORT_RUNTIME_VERSION"
+          mkdir -p ort-build/lib ort/lib
+          cp -R "$ort_build/build/native/include" ort-build/
+          cp -P "$ort_build"/runtimes/osx-arm64/native/* ort-build/lib/
+          cp -P "$ort_runtime"/runtimes/osx-arm64/native/* ort/lib/
+
+      - name: Build native libraries, Java bindings, and Python wheel
+        env:
+          CC: clang
+          CXX: clang++
+          CMAKE_BUILD_PARALLEL_LEVEL: '3'
+          RUSTFLAGS: '-C link-arg=-Wl,-undefined,dynamic_lookup -C link-arg=-Wl,-no_dead_strip_inits_and_terms'
+        run: |
+          export MACOSX_DEPLOYMENT_TARGET
+          MACOSX_DEPLOYMENT_TARGET="$(sw_vers -productVersion | cut -d. -f1,2)"
+          ccache --zero-stats
+          python build.py \
+            --config Release \
+            --build_dir "$BUILD_DIR" \
+            --cmake_generator 'Unix Makefiles' \
+            --build_java \
+            --ort_home "$GITHUB_WORKSPACE/ort-build" \
+            --use_guidance \
+            --update --build \
+            --skip_examples \
+            --cmake_extra_defines \
+              CMAKE_OSX_ARCHITECTURES=arm64 \
+              CMAKE_C_COMPILER_LAUNCHER=ccache \
+              CMAKE_CXX_COMPILER_LAUNCHER=ccache \
+              'CMAKE_C_FLAGS=-O3 -pipe' \
+              'CMAKE_CXX_FLAGS=-O3 -pipe'
+          ccache --show-stats
+
+      - name: Build the C examples
+        run: |
+          cmake -S examples/c -B examples/c/build \
+            -DMODEL_QA=ON -DMODEL_CHAT=ON -DMODEL_MM=ON -DWHISPER=ON -DMODEL_ASR=ON \
+            -DORT_INCLUDE_DIR="$GITHUB_WORKSPACE/ort-build/include" \
+            -DORT_LIB_DIR="$GITHUB_WORKSPACE/ort-build/lib" \
+            -DOGA_INCLUDE_DIR="$GITHUB_WORKSPACE/src" \
+            -DOGA_LIB_DIR="$GITHUB_WORKSPACE/$BUILD_DIR/Release"
+          cmake --build examples/c/build --config Release
+
+      - name: Run the Java tests
+        env:
+          # Java loads ORT before GenAI, so select the runtime package at that point.
+          JAVA_TOOL_OPTIONS: '-Donnxruntime-genai.native.onnxruntime.path=${{ github.workspace }}/ort/lib/libonnxruntime.dylib'
+        run: ctest --test-dir "$BUILD_DIR/Release/src/java" --build-config Release --verbose --no-tests=error
+
+      - name: Install the Python wheel and run the Python tests
+        env:
+          ORTGENAI_LOG_ORT_LIB: '1'
+        run: |
+          python -m venv "$RUNNER_TEMP/genai-venv"
+          source "$RUNNER_TEMP/genai-venv/bin/activate"
+          python -m pip install -r test/python/requirements.txt requests
+          python -m pip install -r test/python/macos/torch/requirements.txt
+          python -m pip install -r test/python/macos/ort/requirements.txt
+          python -m pip install "$BUILD_DIR"/Release/wheel/onnxruntime_genai*.whl --no-deps
+          python test/python/test_onnxruntime_genai.py --cwd test/python --test_models test/models
+
+      - name: Build the C# API and run the C# tests
+        working-directory: test/csharp
+        env:
+          ORTGENAI_LOG_ORT_LIB: '1'
+          ORT_LIB_PATH: ${{ github.workspace }}/ort/lib/libonnxruntime.dylib
+        run: |
+          dotnet test -c Release \
+            /p:NativeBuildOutputDir="$GITHUB_WORKSPACE/$BUILD_DIR/Release" \
+            /p:OrtLibDir="$GITHUB_WORKSPACE/ort/lib" \
+            /p:RestoreSources="$ORT_RUNTIME_SOURCE" --verbosity normal
+
+      - name: Build the C# examples
+        run: |
+          dotnet build examples/csharp/ModelChat -c Release /p:RestoreSources="$ORT_RUNTIME_SOURCE"
+          dotnet build examples/csharp/ModelMM -c Release /p:RestoreSources="$ORT_RUNTIME_SOURCE"
+
+      - name: Test the C# LLM example with tool calling
+        env:
+          ORTGENAI_LOG_ORT_LIB: '1'
+        run: |
+          model_dir=test/models/qwen-2.5-0.5b/int4/cpu
+          python test/python/special_tokens.py -p "$model_dir/tokenizer.json" -s '<tool_call>' -e '</tool_call>'
+          ./examples/csharp/ModelChat/bin/Release/net8.0/ModelChat \
+            -m "$model_dir" -e cpu --response_format lark_grammar \
+            --tools_file test/models/tool-definitions/weather.json \
+            --tool_call_start '<tool_call>' --tool_call_end '</tool_call>' \
+            --user_prompt 'What is the weather in Redmond, WA?' --tool_output --non_interactive --verbose
+
+      - name: Run native unit tests
+        env:
+          ORTGENAI_LOG_ORT_LIB: '1'
+          ORT_LIB_PATH: ${{ github.workspace }}/ort/lib/libonnxruntime.dylib
+          DYLD_LIBRARY_PATH: ${{ github.workspace }}/ort/lib:${{ github.workspace }}/${{ env.BUILD_DIR }}/Release
+        run: '"$BUILD_DIR/Release/unit_tests"'
+
+      - name: Verify build artifacts
+        if: always()
+        continue-on-error: true
+        run: ls -l "$BUILD_DIR/Release" "$BUILD_DIR/Release/wheel"
