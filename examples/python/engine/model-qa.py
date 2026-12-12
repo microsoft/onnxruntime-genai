@@ -115,7 +115,7 @@ if __name__ == "__main__":
         "--execution_provider",
         type=str,
         required=True,
-        choices=["cpu", "cuda", "webgpu"],
+        choices=["cpu", "cuda", "webgpu", "AMDGPU"],
         help="Execution provider to run ONNX model with",
     )
     parser.add_argument("--debug", action="store_true", help="Enable debug logging")
