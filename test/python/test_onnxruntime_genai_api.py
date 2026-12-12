@@ -1378,6 +1378,68 @@ def test_images_from_pixels_accepts_views_and_batches(phi3v_processor):
     assert _phi3v_outputs(phi3v_processor, og.Images.from_pixels(red, blue), 2) == expected
 
 
+def test_images_from_pixels_without_codecs(phi3v_processor):
+    # Exercises pixel-to-processor preprocessing without calling open_bytes or decoding PNGs.
+    rgba = np.random.default_rng(7).integers(0, 256, (17, 33, 4), dtype=np.uint8)
+    rgba[0, 0, 3] = 0  # alpha is dropped, so RGB under transparent pixels survives too
+    rgb = np.ascontiguousarray(rgba[..., :3])
+
+    rgb_images = og.Images.from_pixels(rgb, format="RGB8")
+    raw_outputs = phi3v_processor(
+        "<|user|>\n<|image_1|>\nDescribe.\n<|end|>\n<|assistant|>\n",
+        images=rgb_images,
+    )
+    output_names = set(raw_outputs.keys())
+    assert "pixel_values" in output_names
+    pixel_values = raw_outputs["pixel_values"].as_numpy()
+    assert pixel_values.size > 0
+    assert pixel_values.shape[0] == 1
+    assert np.isfinite(pixel_values).all()
+    image_sizes = raw_outputs["image_sizes"].as_numpy()
+    assert image_sizes.shape == (1, 2)
+    assert np.all(image_sizes > 0)
+
+    expected = _phi3v_outputs(phi3v_processor, rgb_images)
+
+    for pixel_format, source in [("RGBA8", rgba), ("BGRA8", rgba[..., [2, 1, 0, 3]])]:
+        padded = np.zeros((rgba.shape[0], rgba.shape[1] + 5, 4), dtype=np.uint8)
+        padded[:, : rgba.shape[1]] = source
+        images = og.Images.from_pixels(padded[:, : rgba.shape[1]], format=pixel_format)
+        padded.fill(0)  # the images own a copy
+        assert _phi3v_outputs(phi3v_processor, images) == expected
+
+    for view in [rgb[::-1], rgb.transpose(1, 0, 2)]:
+        contiguous = np.ascontiguousarray(view)
+        assert _phi3v_outputs(phi3v_processor, og.Images.from_pixels(view, format="RGB8")) == _phi3v_outputs(
+            phi3v_processor, og.Images.from_pixels(contiguous, format="RGB8")
+        )
+
+    rgba2 = np.random.default_rng(8).integers(0, 256, (19, 11, 4), dtype=np.uint8)
+    rgba2[0, :, 3] = 0
+    rgb2 = np.ascontiguousarray(rgba2[..., :3])
+    batch_rgb = og.Images.from_pixels(rgb, rgb2, format="RGB8")
+    batch_outputs = phi3v_processor(
+        "<|user|>\n<|image_1|>\n<|image_2|>\nDescribe.\n<|end|>\n<|assistant|>\n",
+        images=batch_rgb,
+    )
+    batch_pixels = batch_outputs["pixel_values"].as_numpy()
+    assert batch_pixels.size > 0
+    assert batch_pixels.shape[0] == 2
+    assert np.isfinite(batch_pixels).all()
+    assert batch_outputs["image_sizes"].as_numpy().shape == (2, 2)
+
+    batch_expected = _phi3v_outputs(phi3v_processor, batch_rgb, 2)
+    assert _phi3v_outputs(phi3v_processor, og.Images.from_pixels(rgba, rgba2, format="RGBA8"), 2) == batch_expected
+    assert (
+        _phi3v_outputs(
+            phi3v_processor,
+            og.Images.from_pixels(rgba[..., [2, 1, 0, 3]], rgba2[..., [2, 1, 0, 3]], format="BGRA8"),
+            2,
+        )
+        == batch_expected
+    )
+
+
 def test_images_from_pixels_checks_limits_before_copying_views():
     # Broadcast views store one pixel but describe whole images; none may be copied before the limits are checked.
     pixel = np.zeros(3, dtype=np.uint8)
