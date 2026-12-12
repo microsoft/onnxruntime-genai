@@ -378,10 +378,11 @@ TEST(KvCacheTests, DecoderOnlyPipelineDrainsAsyncPartialUpdateAcrossContinuation
       auto seq = gen->GetSequence(0).CopyDeviceToCpu();
       EXPECT_EQ(seq.back(), 8);
 
-      // 4. Exact-window and generator-padded vs caller-padded parity on DecoderOnlyPipelineState.
+      // 4. Exact-window and known-length vs caller-padded parity on DecoderOnlyPipelineState.
       auto gen_pad_token = Generators::CreateGenerator(*base_model, *params);
       const std::array<int32_t, 2> eos_prompt{4, 0};
-      gen_pad_token->AppendTokens(eos_prompt);
+      std::array<std::span<const int32_t>, 1> eos_prompt_seqs{std::span<const int32_t>{eos_prompt}};
+      gen_pad_token->AppendTokenSequences(eos_prompt_seqs);
       logits = gen_pad_token->GetLogits().CopyDeviceToCpu();
       EXPECT_FLOAT_EQ(logits[0], 0.0f);
       EXPECT_FLOAT_EQ(logits[1], 1.0f);
@@ -396,9 +397,19 @@ TEST(KvCacheTests, DecoderOnlyPipelineDrainsAsyncPartialUpdateAcrossContinuation
         EXPECT_FLOAT_EQ(explicit_logits[i], logits[i]);
       }
 
+      // Flat AppendTokens([4, 0, 0]) preserves caller-supplied right-padding inference (selects token 4).
+      auto gen_flat_prepadded = Generators::CreateGenerator(*base_model, *params);
+      gen_flat_prepadded->AppendTokens(eos_padded);
+      auto flat_prepadded_logits = gen_flat_prepadded->GetLogits().CopyDeviceToCpu();
+      EXPECT_FLOAT_EQ(flat_prepadded_logits[0], 4.0f);
+      EXPECT_FLOAT_EQ(flat_prepadded_logits[1], 0.0f);
+      EXPECT_FLOAT_EQ(flat_prepadded_logits[2], 40.0f);
+      EXPECT_FLOAT_EQ(flat_prepadded_logits[3], 10.0f);
+
       auto gen_eos_exact = Generators::CreateGenerator(*base_model, *params);
       const std::array<int32_t, 3> eos_exact{2, 5, 0};
-      gen_eos_exact->AppendTokens(eos_exact);
+      std::array<std::span<const int32_t>, 1> eos_exact_seqs{std::span<const int32_t>{eos_exact}};
+      gen_eos_exact->AppendTokenSequences(eos_exact_seqs);
       auto exact_logits = gen_eos_exact->GetLogits().CopyDeviceToCpu();
       EXPECT_FLOAT_EQ(exact_logits[0], 0.0f);
       EXPECT_FLOAT_EQ(exact_logits[1], 2.0f);

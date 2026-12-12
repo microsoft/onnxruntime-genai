@@ -1003,20 +1003,33 @@ TEST(CAPITests, EndToEndPhiEOSPAD) {
   auto out_string = tokenizer->Decode(generator->GetSequenceData(0), generator->GetSequenceCount(0));
   std::cout << "Decoded string:" << out_string << std::endl;
 
-  // Verify outputs match expected outputs
-  std::vector<int32_t> expected_output{
-      1212, 318, 257, 1332, 13, 50256, 198, 198, 198, 198, 4010, 4420, 43168, 15666,
-      10503, 82, 26268, 11451, 12735, 82, 19445, 427, 278, 49292, 3087, 26762, 5101,
-      14453, 5421, 278, 829, 319, 8378, 8378, 10257, 82, 1028, 1028, 16219, 263};
-
   const auto sequence_length = generator->GetSequenceCount(0);
   const auto* sequence_data = generator->GetSequenceData(0);
 
-  ASSERT_LE(sequence_length, 40);
+  ASSERT_EQ(sequence_length, 40u);
   ASSERT_EQ(static_cast<int>(generator->TokenCount()), static_cast<int>(generator->GetSequenceCount(0)));
 
-  const auto* expected_output_start = &expected_output[0];
-  EXPECT_TRUE(0 == std::memcmp(expected_output_start, sequence_data, sequence_length * sizeof(int32_t)));
+  // AppendTokenSequences passes exact unpadded bounds, so trailing <|endoftext|> (50256 == pad_token_id)
+  // remains valid for both positions/mask and next-token logits rather than falling back to '.' (13 -> 198).
+  const std::array<int32_t, 6> expected_prompt{1212, 318, 257, 1332, 13, 50256};
+  EXPECT_TRUE(0 == std::memcmp(expected_prompt.data(), sequence_data, expected_prompt.size() * sizeof(int32_t)));
+  EXPECT_NE(sequence_data[expected_prompt.size()], 198);
+  EXPECT_EQ(std::string(out_string).rfind("This is a test.Illustrationesse", 0), 0u);
+
+  // Flat AppendTokens preserves the legacy pad-token scan when padding provenance is unknown.
+  auto flat_generator = OgaGenerator::Create(*model, *params);
+  flat_generator->AppendTokens(input_sequence->SequenceData(0), input_sequence->SequenceCount(0));
+  while (!flat_generator->IsDone()) {
+    flat_generator->GenerateNextToken();
+  }
+  std::vector<int32_t> legacy_flat_expected_output{
+      1212, 318, 257, 1332, 13, 50256, 198, 198, 198, 198, 4010, 4420, 43168, 15666,
+      10503, 82, 26268, 11451, 12735, 82, 19445, 427, 278, 49292, 3087, 26762, 5101,
+      14453, 5421, 278, 829, 319, 8378, 8378, 10257, 82, 1028, 1028, 16219, 263};
+  const auto flat_length = flat_generator->GetSequenceCount(0);
+  const auto* flat_data = flat_generator->GetSequenceData(0);
+  ASSERT_LE(flat_length, legacy_flat_expected_output.size());
+  EXPECT_TRUE(0 == std::memcmp(legacy_flat_expected_output.data(), flat_data, flat_length * sizeof(int32_t)));
 #endif
 }
 
@@ -4171,11 +4184,48 @@ TEST(CAPITests, SlidingWindowKvCachePrefillDecodeAndContinuation) {
     generator->GenerateNextToken();  // Samples 4 + ((36 + 8) % 10) = 8
     EXPECT_EQ(generator->GetSequenceData(0)[generator->GetSequenceCount(0) - 1], 8);
 
-    // Exact-window left-aligned prompt ending in token 0 (sharing pad_token_id) keeps all 3 tokens
-    // unmasked when Generator-added padding is zero.
+    // Public flat AppendTokens preserves caller-supplied right-padding ([2, 0, 0]): masks out both pad
+    // slots, assigns position 0 to pad slots, and selects token 2 for next-token logits.
+    auto generator_prepadded = OgaGenerator::Create(*model, *params);
+    const std::array<int32_t, 3> prepadded_window{2, 0, 0};
+    generator_prepadded->AppendTokens(prepadded_window.data(), prepadded_window.size());
+    {
+      auto mask_tensor = generator_prepadded->GetInput("attention_mask");
+      const auto* mask_data = reinterpret_cast<const int64_t*>(mask_tensor->Data());
+      EXPECT_EQ(std::vector<int64_t>(mask_data + 11, mask_data + 14), (std::vector<int64_t>{1, 0, 0}));
+
+      auto pos_tensor = generator_prepadded->GetInput("position_ids");
+      const auto* pos_data = reinterpret_cast<const int64_t*>(pos_tensor->Data());
+      EXPECT_EQ(std::vector<int64_t>(pos_data, pos_data + 3), (std::vector<int64_t>{0, 0, 0}));
+
+      auto logits = generator_prepadded->GetLogits();
+      const auto* data = reinterpret_cast<const float*>(logits->Data());
+      EXPECT_FLOAT_EQ(data[0], 2.0f);   // Selects token 2 rather than trailing pad 0
+      EXPECT_FLOAT_EQ(data[1], 0.0f);   // Position 0
+      EXPECT_FLOAT_EQ(data[2], 20.0f);  // 10 * 2
+      EXPECT_FLOAT_EQ(data[3], 10.0f);  // 10 * (0 + 1)
+    }
+
+    // Multi-window caller-padded prompt ([2, 3, 4, 0, 0, 0]) on flat AppendTokens preserves logits from Window 0.
+    auto generator_pad_window = OgaGenerator::Create(*model, *params);
+    const std::array<int32_t, 6> trailing_pad_window{2, 3, 4, 0, 0, 0};
+    generator_pad_window->AppendTokens(trailing_pad_window.data(), trailing_pad_window.size());
+    {
+      auto logits = generator_pad_window->GetLogits();
+      const auto* data = reinterpret_cast<const float*>(logits->Data());
+      EXPECT_FLOAT_EQ(data[0], 4.0f);
+      EXPECT_FLOAT_EQ(data[1], 2.0f);
+      EXPECT_FLOAT_EQ(data[2], 90.0f);
+      EXPECT_FLOAT_EQ(data[3], 60.0f);
+    }
+
+    // Exact-window left-aligned prompt ending in token 0 (sharing pad_token_id) on known-length
+    // AppendTokenSequences keeps all 3 tokens unmasked when Generator-added padding is zero.
     auto generator_exact_eos = OgaGenerator::Create(*model, *params);
     const std::array<int32_t, 3> exact_eos_window{2, 5, 0};
-    generator_exact_eos->AppendTokens(exact_eos_window.data(), exact_eos_window.size());
+    auto eos_sequences = OgaSequences::Create();
+    eos_sequences->Append(exact_eos_window.data(), exact_eos_window.size());
+    generator_exact_eos->AppendTokenSequences(*eos_sequences);
     {
       auto mask_tensor = generator_exact_eos->GetInput("attention_mask");
       const auto* mask_data = reinterpret_cast<const int64_t*>(mask_tensor->Data());
@@ -4194,20 +4244,23 @@ TEST(CAPITests, SlidingWindowKvCachePrefillDecodeAndContinuation) {
     }
   }
 
-  // 3. Right-aligned exact-window prompt starting with BOS==0 (generator-added padding == 0) keeps BOS
-  //    unmasked at position 0, and batched/beam configurations are rejected.
+  // 3. Right-aligned exact-window prompt starting with BOS==0 on known-length AppendTokenSequences keeps BOS
+  //    unmasked at position 0, while flat AppendTokens preserves caller-padded inference, and batched/beam
+  //    configurations are rejected.
   {
-    ScopedDir pkg{write_package("exact_bos", "right", 6)};
+    ScopedDir pkg{write_package("exact_bos", "right", 8)};
     auto model = OgaModel::Create(pkg.path.string().c_str());
     auto params = OgaGeneratorParams::Create(*model);
     auto generator = OgaGenerator::Create(*model, *params);
 
     const std::array<int32_t, 3> exact_bos{0, 5, 6};
-    generator->AppendTokens(exact_bos.data(), exact_bos.size());
+    auto bos_sequences = OgaSequences::Create();
+    bos_sequences->Append(exact_bos.data(), exact_bos.size());
+    generator->AppendTokenSequences(*bos_sequences);
     {
       auto mask_tensor = generator->GetInput("attention_mask");
       const auto* mask_data = reinterpret_cast<const int64_t*>(mask_tensor->Data());
-      EXPECT_EQ(std::vector<int64_t>(mask_data, mask_data + 6), (std::vector<int64_t>{0, 0, 0, 1, 1, 1}));
+      EXPECT_EQ(std::vector<int64_t>(mask_data, mask_data + 8), (std::vector<int64_t>{0, 0, 0, 0, 0, 1, 1, 1}));
 
       auto pos_tensor = generator->GetInput("position_ids");
       const auto* pos_data = reinterpret_cast<const int64_t*>(pos_tensor->Data());
@@ -4220,6 +4273,16 @@ TEST(CAPITests, SlidingWindowKvCachePrefillDecodeAndContinuation) {
       EXPECT_FLOAT_EQ(data[2], 110.0f);
       EXPECT_FLOAT_EQ(data[3], 60.0f);
     }
+
+    // Multi-window all-pad prefill on flat AppendTokens keeps KV cache masked to zero and starts decode at pos 0.
+    auto generator_all_pad = OgaGenerator::Create(*model, *params);
+    const std::array<int32_t, 6> all_pad{0, 0, 0, 0, 0, 0};
+    generator_all_pad->AppendTokens(all_pad.data(), all_pad.size());
+    generator_all_pad->GenerateNextToken();  // Samples 4 + ((0 + 0) % 10) = 4
+    generator_all_pad->GenerateNextToken();  // Runs 4 at pos=0 -> samples 8
+    ASSERT_EQ(generator_all_pad->GetSequenceCount(0), 8u);
+    EXPECT_EQ(generator_all_pad->GetSequenceData(0)[6], 4);
+    EXPECT_EQ(generator_all_pad->GetSequenceData(0)[7], 8);
 
     // Batched or beam configurations are explicitly rejected for sliding_window inputs.
     auto batched_params = OgaGeneratorParams::Create(*model);
@@ -4419,10 +4482,12 @@ TEST(CAPITests, SlidingWindowPipelineSkipsNonTargetLmHeadAndPreservesZeroPadToke
   auto params = OgaGeneratorParams::Create(*model);
   auto generator = OgaGenerator::Create(*model, *params);
 
-  // Multi-window generator-padded prompt [2, 3, 4, 0] -> [2, 3, 4, 0, 0, 0]:
+  // Known-length AppendTokenSequences prompt [2, 3, 4, 0] -> [2, 3, 4, 0, 0, 0]:
   // Window 0 skips lm_head; Window 1 runs lm_head and selects trailing real token 0 (not pad slot 2).
   const std::array<int32_t, 4> prompt1{2, 3, 4, 0};
-  generator->AppendTokens(prompt1.data(), prompt1.size());
+  auto seq1 = OgaSequences::Create();
+  seq1->Append(prompt1.data(), prompt1.size());
+  generator->AppendTokenSequences(*seq1);
   {
     auto logits = generator->GetLogits();
     const auto* data = reinterpret_cast<const float*>(logits->Data());
@@ -4438,9 +4503,11 @@ TEST(CAPITests, SlidingWindowPipelineSkipsNonTargetLmHeadAndPreservesZeroPadToke
   EXPECT_EQ(generator->GetSequenceData(0)[6], 6);
   EXPECT_EQ(generator->GetSequenceData(0)[7], 3);
 
-  // Exact-window continuation [5, 6, 0] (generator-added padding == 0) keeps trailing token 0 unmasked.
+  // Exact-window continuation [5, 6, 0] on AppendTokenSequences keeps trailing token 0 unmasked.
   const std::array<int32_t, 3> prompt2{5, 6, 0};
-  generator->AppendTokens(prompt2.data(), prompt2.size());
+  auto seq2 = OgaSequences::Create();
+  seq2->Append(prompt2.data(), prompt2.size());
+  generator->AppendTokenSequences(*seq2);
   {
     auto logits = generator->GetLogits();
     const auto* data = reinterpret_cast<const float*>(logits->Data());
@@ -4451,4 +4518,16 @@ TEST(CAPITests, SlidingWindowPipelineSkipsNonTargetLmHeadAndPreservesZeroPadToke
   generator->GenerateNextToken();  // Samples 3 + ((0 + 8) % 10) = 11
   ASSERT_EQ(generator->GetSequenceCount(0), 12u);
   EXPECT_EQ(generator->GetSequenceData(0)[11], 11);
+
+  // Caller-padded flat AppendTokens([2, 3, 4, 0, 0, 0]) skips lm_head on the trailing all-pad window.
+  auto flat_generator = OgaGenerator::Create(*model, *params);
+  const std::array<int32_t, 6> flat_padded{2, 3, 4, 0, 0, 0};
+  flat_generator->AppendTokens(flat_padded.data(), flat_padded.size());
+  {
+    auto logits = flat_generator->GetLogits();
+    const auto* data = reinterpret_cast<const float*>(logits->Data());
+    EXPECT_FLOAT_EQ(data[0], 4.0f);  // Last real token ID from Window 0
+    EXPECT_FLOAT_EQ(data[1], 2.0f);  // Position 2
+    EXPECT_FLOAT_EQ(data[2], 3.0f);  // 3 active unmasked slots
+  }
 }

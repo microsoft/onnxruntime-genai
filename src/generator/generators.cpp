@@ -846,11 +846,7 @@ void Generator::AppendTokensImpl(cpu_span<const int32_t> input_ids,
     } else if (explicit_valid_range.has_value()) {
       state_->PreparePrefill(*explicit_valid_range);
     } else {
-      const auto& sliding_window = model_->config_->model.decoder.sliding_window;
-      const bool slide_inputs = sliding_window.has_value() && sliding_window->slide_inputs;
-      state_->PreparePrefill(slide_inputs
-                                 ? std::optional<ValidTokenRange>{MakeSlidingPrefillValidRange(input_ids.size(), padded_input_ids_size)}
-                                 : std::nullopt);
+      state_->PreparePrefill(std::nullopt);
     }
   }
 
@@ -910,7 +906,9 @@ void Generator::AppendTokenSequences(std::span<std::span<const int32_t>> sequenc
     const bool slide_inputs = sliding_window.has_value() && sliding_window->slide_inputs;
     cpu_span<const int32_t> seq_span{seq.data(), seq.size()};
     if (slide_inputs) {
-      AppendTokens(seq_span, /*is_prefill=*/true);
+      const size_t padded_size = PaddedInputIdsSize(seq.size());
+      AppendTokensImpl(seq_span, /*is_prefill=*/true, /*pad_to_window=*/true,
+                       seq.size(), MakeSlidingPrefillValidRange(seq.size(), padded_size), {});
     } else if (state_->params_->BatchBeamSize() == 1) {
       AppendTokensImpl(seq_span, /*is_prefill=*/true, /*pad_to_window=*/false,
                        seq.size(), ValidTokenRange{0, seq.size()}, {});
