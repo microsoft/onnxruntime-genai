@@ -1024,6 +1024,19 @@ void Generator::SetRuntimeOption(const char* key, const char* value) {
     static_cast<NemotronSpeechState*>(state_.get())->SetLangId(lang_id);
     return;
   }
+  if (state_->params_->HasEncoderPromptTokens() && key != nullptr && std::strcmp(key, "encoder_prefill") == 0) {
+    if (value == nullptr || (std::strcmp(value, "0") != 0 && std::strcmp(value, "1") != 0)) {
+      throw std::runtime_error("SetRuntimeOption(\"encoder_prefill\"): value must be \"0\" or \"1\".");
+    }
+    const bool enable = std::strcmp(value, "1") == 0;
+    if (enable && (search_->sequences_.HasGeneratedTokens() || search_->sequences_.GetDecoderPromptLength() > 0)) {
+      throw std::runtime_error(
+          "SetRuntimeOption(\"encoder_prefill\", \"1\") cannot be enabled after decoder tokens have been appended or generated.");
+    }
+    search_->sequences_.SetAppendToEncoder(enable);
+    state_->SetRunOption(key, value);
+    return;
+  }
   state_->SetRunOption(key, value);
 }
 

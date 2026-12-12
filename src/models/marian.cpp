@@ -204,7 +204,9 @@ void MarianInputIDs::Update(DeviceSpan<int32_t> new_tokens) {
 
 DeviceSpan<float> MarianState::Run(int current_length, DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> next_indices) {
   const int64_t encoder_hidden_size = model_.config_->model.encoder.hidden_size;
-  if (first_run_ || !generation_started_) {
+  if (generation_started_)
+    append_to_encoder_ = false;
+  if (first_run_ || !encoder_prefill_complete_ || append_to_encoder_) {
     snapshot_valid_ = false;
     has_materialized_state_ = false;
     if (!first_run_) {
@@ -366,6 +368,7 @@ DeviceSpan<float> MarianState::Run(int current_length, DeviceSpan<int32_t>& next
     }
     State::Run(*model_.session_decoder_);
     first_run_ = false;
+    encoder_prefill_complete_ = !append_to_encoder_;
     materialized_length_ = static_cast<size_t>(current_length);
     has_materialized_state_ = true;
     return logits_.Get();
@@ -388,6 +391,23 @@ DeviceSpan<float> MarianState::Run(int current_length, DeviceSpan<int32_t>& next
   materialized_length_ = static_cast<size_t>(current_length);
   has_materialized_state_ = true;
   return logits_.Get();
+}
+
+void MarianState::SetRunOption(const char* key, const char* value) {
+  if (key != nullptr && std::strcmp(key, "encoder_prefill") == 0) {
+    if (value == nullptr || (std::strcmp(value, "0") != 0 && std::strcmp(value, "1") != 0))
+      throw std::runtime_error("MarianState::SetRunOption(\"encoder_prefill\"): value must be \"0\" or \"1\".");
+    const bool enable = std::strcmp(value, "1") == 0;
+    if (enable && (generation_started_ ||
+                   (past_key_values_length_ && *past_key_values_length_->GetTensorMutableData<int64_t>() > 0)))
+      throw std::runtime_error(
+          "MarianState::SetRunOption(\"encoder_prefill\", \"1\") cannot be enabled after decoder tokens have been evaluated.");
+    append_to_encoder_ = enable;
+    if (!enable && !first_run_)
+      encoder_prefill_complete_ = true;
+    return;
+  }
+  State::SetRunOption(key, value);
 }
 
 void MarianState::SnapshotState(size_t position) {
@@ -422,12 +442,15 @@ void MarianState::RewindTo(size_t index) {
     *past_key_values_length_->GetTensorMutableData<int64_t>() = snapshot_past_length_;
     materialized_length_ = index;
     has_materialized_state_ = true;
+    encoder_prefill_complete_ = true;
+    append_to_encoder_ = false;
     generation_started_ = true;
     return;
   }
 
   first_run_ = index == 0;
   generation_started_ = false;
+  encoder_prefill_complete_ = false;
   snapshot_valid_ = false;
   has_materialized_state_ = false;
   encoder_prompt_tokens_.resize(index);

@@ -55,7 +55,7 @@ def create_model(
         helper.make_node("Tile", ["expanded_ids", "hidden_repeats"], ["encoder_outputs"]),
     ]
     projection_ids = "expanded_ids"
-    if ragged:
+    if ragged or recurrent:
         constants["source_axis"] = np.array([1], np.int64)
         nodes[2:2] = [
             helper.make_node("Cast", ["attention_mask"], ["float_mask"], to=float_type),
@@ -204,11 +204,35 @@ def create_model(
             ]
         )
         sums.append(f"weighted_sum_{i}")
+    step_length_input = "past_key_values_length"
+    if recurrent:
+        # MarianState allocates past_key_values_length in CPU memory (like real Marian Slice/index
+        # control inputs). Bridge it onto the execution provider's device via Slice, whose starts/ends/axes
+        # inputs declare OrtMemTypeCPUInput on CUDA EP, so downstream elementwise ops stay on device.
+        constants["step_table"] = np.arange(1024, dtype=np.int64)
+        constants["slice_end_1024"] = np.array([1024], np.int64)
+        constants["slice_zero"] = np.array([0], np.int64)
+        constants["slice_one"] = np.array([1], np.int64)
+        nodes.extend(
+            [
+                helper.make_node(
+                    "Slice",
+                    ["step_table", "past_key_values_length", "slice_end_1024", "slice_zero"],
+                    ["step_tail"],
+                ),
+                helper.make_node(
+                    "Slice",
+                    ["step_tail", "slice_zero", "slice_one", "slice_zero"],
+                    ["device_past_length"],
+                ),
+            ]
+        )
+        step_length_input = "device_past_length"
     nodes.extend(
         [
             helper.make_node("Sum", sums, ["cache_sum"]),
             helper.make_node("Cast", ["cache_sum"], ["cache_sum_int"], to=TensorProto.INT64),
-            helper.make_node("Add", ["cache_sum_int", "past_key_values_length"], ["step_sum"]),
+            helper.make_node("Add", ["cache_sum_int", step_length_input], ["step_sum"]),
             helper.make_node("Mod", ["step_sum", "modulus"], ["token_mod"]),
             helper.make_node("Add", ["token_mod", "one"], ["token"]),
             helper.make_node("OneHot", ["token", "vocab", "one_hot_values"], ["logits"], axis=-1),
@@ -259,7 +283,7 @@ def main():
     parser.add_argument("--output-dir", type=Path, required=True)
     root = parser.parse_args().output_dir
     create_model(root / "dynamic")
-    create_model(root / "recurrent", recurrent=True)
+    create_model(root / "recurrent", count=0, recurrent=True)
     create_model(root / "static", fixed=True)
     create_model(root / "fp16", count=3, dtype=TensorProto.FLOAT16, width=2)
     create_model(root / "unsupported-type", dtype=TensorProto.INT32)

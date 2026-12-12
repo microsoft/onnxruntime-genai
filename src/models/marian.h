@@ -73,6 +73,7 @@ struct MarianState : State {
   MarianState(const MarianState&) = delete;
   MarianState& operator=(const MarianState&) = delete;
   DeviceSpan<float> Run(int current_length, DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> next_indices) override;
+  void SetRunOption(const char* key, const char* value) override;
   void SnapshotState(size_t position) override;
   void ValidateRewindTo(size_t index) const override;
   void RewindTo(size_t index) override;
@@ -103,6 +104,8 @@ struct MarianState : State {
   bool snapshot_valid_{false};
   size_t materialized_length_{};
   bool has_materialized_state_{false};
+  bool encoder_prefill_complete_{false};
+  bool append_to_encoder_{false};
   std::vector<std::unique_ptr<OrtValue>> values_;
   MarianLogits logits_{*this};
 };

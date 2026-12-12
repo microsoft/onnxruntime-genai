@@ -41,16 +41,30 @@ struct Sequences {
   }
   int GetDecoderSequenceLength() const { return current_length_ - encoder_prompt_length_; }
 
+  void SetAppendToEncoder(bool enable) {
+    append_to_encoder_ = enable;
+    if (!enable && encoder_prompt_length_ > 0)
+      encoder_prefill_complete_ = true;
+  }
+  bool AppendToEncoder() const { return append_to_encoder_; }
+
   void RecordPromptLength(bool is_encoder_prompt) {
     if (has_generated_tokens_)
       return;
-    if (is_encoder_prompt) {
+    if (is_encoder_prompt && (!encoder_prefill_complete_ || append_to_encoder_)) {
       encoder_prompt_length_ = current_length_;
+      if (!append_to_encoder_)
+        encoder_prefill_complete_ = true;
     } else {
       decoder_prompt_length_ = current_length_ - encoder_prompt_length_;
     }
   }
-  void MarkGenerationStarted() { has_generated_tokens_ = true; }
+  void MarkGenerationStarted() {
+    has_generated_tokens_ = true;
+    append_to_encoder_ = false;
+    if (encoder_prompt_length_ > 0)
+      encoder_prefill_complete_ = true;
+  }
   bool HasGeneratedTokens() const { return has_generated_tokens_; }
 
   // After tokens are appended, this function must be called to update the state & log the tokens
@@ -72,6 +86,8 @@ struct Sequences {
   int encoder_prompt_length_{0};
   int decoder_prompt_length_{0};
   bool has_generated_tokens_{false};
+  bool encoder_prefill_complete_{false};
+  bool append_to_encoder_{false};
 };
 
 }  // namespace Generators

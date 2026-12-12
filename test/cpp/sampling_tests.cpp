@@ -656,14 +656,29 @@ TEST(SamplingTests, NoRepeatNgramEncoderDecoderIgnoresPromptTokensCpu) {
   single_generator->GenerateNextToken();
   EXPECT_EQ(single_generator->GetNextTokens()[0], 42);
 
-  // Also verify encoder-side multi-chunk prefill: appending two encoder chunks
-  // of length 3 before generation starts must accumulate the full encoder
-  // boundary (6 tokens) so neither chunk is scanned by ApplyNoRepeatNgram.
+  // Also verify before-first-sample decoder prefix appends: without enabling
+  // "encoder_prefill", a second AppendTokens call before sampling feeds the
+  // decoder and remains part of GetDecoderSequence() for ApplyNoRepeatNgram.
+  auto prefix_generator = OgaGenerator::Create(*dynamic_model, *single_params);
+  const std::array<int32_t, 2> clean_source{5, 6};
+  const std::array<int32_t, 1> decoder_prefix{3};
+  prefix_generator->AppendTokens(clean_source.data(), clean_source.size());
+  prefix_generator->AppendTokens(decoder_prefix.data(), decoder_prefix.size());
+  prefix_generator->AppendTokens(decoder_prefix.data(), decoder_prefix.size());
+  prefix_generator->SetLogits(*OgaTensor::Create(logits_cpu.data(), logits_shape));
+  prefix_generator->GenerateNextToken();
+  EXPECT_EQ(prefix_generator->GetNextTokens()[0], 42);
+
+  // Also verify explicit encoder-side multi-chunk prefill: setting "encoder_prefill"
+  // to "1" accumulates multiple AppendTokens calls into the encoder boundary (6 tokens)
+  // so neither chunk is scanned by ApplyNoRepeatNgram.
   auto chunked_generator = OgaGenerator::Create(*dynamic_model, *single_params);
+  chunked_generator->SetRuntimeOption("encoder_prefill", "1");
   const std::array<int32_t, 3> enc_chunk1{5, 3, 3};
   const std::array<int32_t, 3> enc_chunk2{4, 3, 3};
   chunked_generator->AppendTokens(enc_chunk1.data(), enc_chunk1.size());
   chunked_generator->AppendTokens(enc_chunk2.data(), enc_chunk2.size());
+  chunked_generator->SetRuntimeOption("encoder_prefill", "0");
   ASSERT_EQ(chunked_generator->TokenCount(), 6U);
 
   // Step 1: generates first decoder token (3).

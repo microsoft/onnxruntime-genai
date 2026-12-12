@@ -152,8 +152,10 @@ auto CreateRecurrentGenerator(OgaModel& model, const std::vector<int32_t>& sourc
   params->SetSearchOption("max_length", 64);
   auto generator = OgaGenerator::Create(model, *params);
   if (chunked) {
+    generator->SetRuntimeOption("encoder_prefill", "1");
     generator->AppendTokens(source.data(), 2);
     generator->AppendTokens(source.data() + 2, source.size() - 2);
+    generator->SetRuntimeOption("encoder_prefill", "0");
   } else {
     generator->AppendTokens(source.data(), source.size());
   }
@@ -184,19 +186,20 @@ void ForceMarianToken(OgaGenerator& generator, int32_t token, int32_t fallback =
   generator.GenerateNextToken();
 }
 
-TEST(MarianCacheTests, BeamPrefillChunksPreserveHistoryAndLogits) {
-  auto model = LoadMarianCacheModel("uncached");
-  auto params = OgaGeneratorParams::Create(*model);
+void VerifyBeamPrefillChunksPreserveHistoryAndLogits(OgaModel& model) {
+  auto params = OgaGeneratorParams::Create(model);
   params->SetSearchOption("max_length", 12);
   params->SetSearchOption("num_beams", 2);
   params->SetSearchOption("num_return_sequences", 2);
   const std::array<int32_t, 4> source{2, 3, 4, 5};
-  auto reference = OgaGenerator::Create(*model, *params);
+  auto reference = OgaGenerator::Create(model, *params);
   reference->AppendTokens(source.data(), source.size());
-  auto chunked = OgaGenerator::Create(*model, *params);
+  auto chunked = OgaGenerator::Create(model, *params);
+  chunked->SetRuntimeOption("encoder_prefill", "1");
   chunked->AppendTokens(source.data(), 2);
   chunked->AppendTokens(source.data() + 2, 1);
   chunked->AppendTokens(source.data() + 3, 1);
+  chunked->SetRuntimeOption("encoder_prefill", "0");
   EXPECT_EQ(CopyMarianLogits(*chunked), CopyMarianLogits(*reference));
   while (!reference->IsDone()) {
     ASSERT_FALSE(chunked->IsDone());
@@ -214,6 +217,41 @@ TEST(MarianCacheTests, BeamPrefillChunksPreserveHistoryAndLogits) {
     EXPECT_TRUE(std::equal(history.begin(), history.end(), chunked->GetSequenceData(beam)));
   }
 }
+
+TEST(MarianCacheTests, BeamPrefillChunksPreserveHistoryAndLogits) {
+  auto model = LoadMarianCacheModel("recurrent");
+  VerifyBeamPrefillChunksPreserveHistoryAndLogits(*model);
+}
+
+#if USE_CUDA
+TEST(MarianCacheTests, BeamPrefillChunksPreserveHistoryAndLogitsCuda) {
+  auto config = OgaConfig::Create(MODEL_PATH "marian-cache/recurrent");
+  config->ClearProviders();
+  config->AppendProvider("cuda");
+  auto model = OgaModel::Create(*config);
+  VerifyBeamPrefillChunksPreserveHistoryAndLogits(*model);
+}
+
+TEST(MarianCacheTests, EncoderRewindWithCudaMatchesFreshSource) {
+  auto config = OgaConfig::Create(MODEL_PATH "marian-cache/recurrent");
+  config->ClearProviders();
+  config->AppendProvider("cuda");
+  auto model = OgaModel::Create(*config);
+  const std::vector<int32_t> source{2, 3, 4, 5, 6, 7};
+  for (size_t retained : {1U, 3U, 5U}) {
+    SCOPED_TRACE(retained);
+    auto generator = CreateRecurrentGenerator(*model, source);
+    GenerateSteps(*generator, 8);
+    generator->RewindTo(retained);
+    const std::vector<int32_t> prefix(source.begin(), source.begin() + retained + 1);
+    auto reference = CreateRecurrentGenerator(*model, prefix);
+    EXPECT_EQ(CopyMarianLogits(*generator), CopyMarianLogits(*reference));
+    GenerateSteps(*generator, 2);
+    GenerateSteps(*reference, 2);
+    EXPECT_EQ(generator->GetNextTokens()[0], reference->GetNextTokens()[0]);
+  }
+}
+#endif
 
 TEST(MarianCacheTests, SnapshotRestoresDecoderStateAndPosition) {
   auto model = LoadMarianCacheModel("recurrent");
@@ -291,6 +329,27 @@ TEST(MarianCacheTests, CheckpointEncoderRewindRecomputesRetainedSource) {
       EXPECT_EQ(CopyMarianLogits(*generator), CopyMarianLogits(*reference));
       GenerateSteps(*generator, 2);
       GenerateSteps(*reference, 2);
+      EXPECT_EQ(generator->GetNextTokens()[0], reference->GetNextTokens()[0]);
+    }
+  }
+}
+
+TEST(MarianCacheTests, DecoderPrefixAppendBeforeFirstSampleMatchesForcedDecode) {
+  auto model = LoadMarianCacheModel("recurrent");
+  const std::vector<int32_t> source{2, 3, 4, 5};
+  const int32_t prefix = 42;
+  for (bool chunked : {false, true}) {
+    SCOPED_TRACE(chunked);
+    auto generator = CreateRecurrentGenerator(*model, source, chunked);
+    generator->AppendTokens(&prefix, 1);
+
+    auto reference = CreateRecurrentGenerator(*model, source);
+    ForceMarianToken(*reference, prefix);
+    EXPECT_EQ(CopyMarianLogits(*generator), CopyMarianLogits(*reference));
+
+    for (size_t step = 0; step < 3; ++step) {
+      generator->GenerateNextToken();
+      reference->GenerateNextToken();
       EXPECT_EQ(generator->GetNextTokens()[0], reference->GetNextTokens()[0]);
     }
   }
