@@ -204,8 +204,11 @@ void MarianInputIDs::Update(DeviceSpan<int32_t> new_tokens) {
 
 DeviceSpan<float> MarianState::Run(int current_length, DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> next_indices) {
   const int64_t encoder_hidden_size = model_.config_->model.encoder.hidden_size;
-  if (generation_started_)
+  if (generation_started_) {
     append_to_encoder_ = false;
+    if (!first_run_)
+      encoder_prefill_complete_ = true;
+  }
   if (first_run_ || !encoder_prefill_complete_ || append_to_encoder_) {
     snapshot_valid_ = false;
     has_materialized_state_ = false;
@@ -451,8 +454,10 @@ void MarianState::RewindTo(size_t index) {
   first_run_ = index == 0;
   generation_started_ = false;
   encoder_prefill_complete_ = false;
+  append_to_encoder_ = false;
   snapshot_valid_ = false;
   has_materialized_state_ = false;
+  past_key_values_length_.reset();
   encoder_prompt_tokens_.resize(index);
   ClearIO();
   encoder_input_ids_.RewindTo(0);

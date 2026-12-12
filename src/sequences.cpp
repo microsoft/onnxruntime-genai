@@ -28,12 +28,11 @@ void Sequences::RewindTo(size_t index) {
     encoder_prompt_length_ = current_length_;
   if (encoder_prompt_length_ + decoder_prompt_length_ > current_length_)
     decoder_prompt_length_ = current_length_ - encoder_prompt_length_;
+  append_to_encoder_ = false;
   if (!keeps_encoder_prompt) {
     encoder_prefill_complete_ = false;
     if (current_length_ <= encoder_prompt_length_ + decoder_prompt_length_)
       has_generated_tokens_ = false;
-  } else {
-    append_to_encoder_ = false;
   }
   assert(current_length_ >= 0);
 }

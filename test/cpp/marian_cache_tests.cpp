@@ -355,6 +355,50 @@ TEST(MarianCacheTests, DecoderPrefixAppendBeforeFirstSampleMatchesForcedDecode) 
   }
 }
 
+TEST(MarianCacheTests, EncoderPrefillImplicitDecodeTransitionAndRewindReentry) {
+  auto model = LoadMarianCacheModel("recurrent");
+  const std::vector<int32_t> source{2, 3, 4, 5};
+  auto params = OgaGeneratorParams::Create(*model);
+  params->SetSearchOption("max_length", 64);
+
+  // Start generation directly without explicitly setting encoder_prefill back to "0".
+  auto generator = OgaGenerator::Create(*model, *params);
+  generator->SetRuntimeOption("encoder_prefill", "1");
+  generator->AppendTokens(source.data(), 2);
+  generator->AppendTokens(source.data() + 2, source.size() - 2);
+  auto reference = CreateRecurrentGenerator(*model, source);
+  for (size_t step = 0; step < 4; ++step) {
+    generator->GenerateNextToken();
+    reference->GenerateNextToken();
+    EXPECT_EQ(generator->GetNextTokens()[0], reference->GetNextTokens()[0]);
+    EXPECT_EQ(CopyMarianLogits(*generator), CopyMarianLogits(*reference));
+  }
+
+  // Rewind to zero after decoding and re-enable encoder_prefill for a replacement multi-chunk source.
+  const std::vector<int32_t> replacement{6, 7, 8, 9};
+  generator->RewindTo(0);
+  generator->SetRuntimeOption("encoder_prefill", "1");
+  generator->AppendTokens(replacement.data(), 2);
+  generator->AppendTokens(replacement.data() + 2, replacement.size() - 2);
+  auto replacement_ref = CreateRecurrentGenerator(*model, replacement);
+  EXPECT_EQ(CopyMarianLogits(*generator), CopyMarianLogits(*replacement_ref));
+  for (size_t step = 0; step < 3; ++step) {
+    generator->GenerateNextToken();
+    replacement_ref->GenerateNextToken();
+    EXPECT_EQ(generator->GetNextTokens()[0], replacement_ref->GetNextTokens()[0]);
+  }
+
+  // Rewind into an encoder prefix after decoding and append additional source chunks via encoder_prefill.
+  generator->RewindTo(2);
+  generator->SetRuntimeOption("encoder_prefill", "1");
+  const std::array<int32_t, 2> tail{10, 11};
+  generator->AppendTokens(tail.data(), 1);
+  generator->AppendTokens(tail.data() + 1, 1);
+  const std::vector<int32_t> combined{6, 7, 10, 11};
+  auto combined_ref = CreateRecurrentGenerator(*model, combined);
+  EXPECT_EQ(CopyMarianLogits(*generator), CopyMarianLogits(*combined_ref));
+}
+
 TEST(MarianCacheTests, SnapshotMaterializesGeneratedTokenBeforeContinuation) {
   auto model = LoadMarianCacheModel("recurrent");
   const std::vector<int32_t> source{2, 3, 4, 5};
