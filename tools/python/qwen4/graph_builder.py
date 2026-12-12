@@ -2106,6 +2106,7 @@ def build_target_model_proto(
                 name="fold/SpeculativePrefixCommit",
                 domain="com.microsoft",
                 head_rows=verify_rows,
+                use_active_verify_rows=1,
             ),
         ]
     )
