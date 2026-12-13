@@ -16,6 +16,11 @@ struct EngineBackendBundle {
 // collaborators for that already-selected model and leases its execution context.
 EngineBackendBundle CreateEngineBackend(std::shared_ptr<Model> model);
 
+// Device bytes automatic KV pool sizing sets aside for the descriptor array a UBTree tree commit
+// allocates on the first CompactTableRows call: zero unless model.dflash2.tree_budget > 0 on CUDA.
+// An explicit num_blocks pins the pool, so this is not deducted from it.
+size_t TreeCompactionReservedBytes(const Model& model);
+
 // Compatibility for injected collaborators. Explicit descriptors are checked against the actual
 // execution interfaces; old test/custom bundles can omit one and retain their existing behavior.
 BackendCapabilities ResolveBackendCapabilities(

@@ -545,6 +545,8 @@ TEST(FixedStatePoolComponentsTest, ReplaysPleAndIndexerUpdatesAcrossBlockBoundar
   FixedStatePool pool{model, 1};
   EXPECT_TRUE(pool.SupportsStateUpdates());
   EXPECT_EQ(pool.StateUpdateCapacity(), 7u);
+  // PLE and indexer replay consume a contiguous prefix, not tree node indices.
+  EXPECT_FALSE(pool.SupportsTreeReplay());
 
   {
     auto reservation = pool.Reserve(One(kRequestA, 8, 7));
@@ -2377,6 +2379,7 @@ TEST_F(FixedStatePoolTest, BindsCompactOutputsOnlyWhenCaptureIsRequested) {
   auto pool = MakePool(1);
   EXPECT_TRUE(pool->SupportsStateUpdates());
   EXPECT_EQ(pool->StateUpdateCapacity(), 3u);
+  EXPECT_TRUE(pool->SupportsTreeReplay());
 
   {
     auto reservation = pool->Reserve(One(kRequestA));
@@ -2430,6 +2433,49 @@ TEST_F(FixedStatePoolTest, CompactPartialAcceptanceReplaysConvAndGdn) {
   EXPECT_EQ(pool->CommittedTokens(pool->HandleFor(kRequestA)), 2u);
   auto reservation = pool->Reserve(One(kRequestA, 2));
   const std::array<float, 6> expected_conv{4.0f, 10.0f, 20.0f, 4.0f, 11.0f, 21.0f};
+  const std::array<float, 8> expected_gdn{
+      24.0f, 30.0f, 30.0f, 38.0f, 31.5f, 40.0f, 36.5f, 46.5f};
+  ExpectInputRow(reservation.Bindings()[0], 0, expected_conv);
+  ExpectInputRow(reservation.Bindings()[1], 0, expected_conv);
+  ExpectInputRow(reservation.Bindings()[2], 0, expected_gdn);
+  ExpectInputRow(reservation.Bindings()[3], 0, expected_gdn);
+}
+
+TEST_F(FixedStatePoolTest, TreePathAcceptanceReplaysNonContiguousConvAndGdn) {
+  auto pool = MakePool(1);
+  MakeResident(*pool, kRequestA, 4.0f);
+  {
+    auto reservation = pool->Reserve(
+        std::array<FixedStateReservationRequest, 1>{
+            FixedStateReservationRequest{kRequestA, /*target_tokens=*/4, /*capture_count=*/3, {}, /*tree_verify=*/true}});
+    ASSERT_TRUE(reservation.UsesDirectBindings());
+    FillStagedRows(reservation, 0, 99.0f);
+    // Slot 0 = {10, 11}, Slot 1 (rejected branch) = {20, 21}, Slot 2 (accepted child of 0) = {30, 31}.
+    const std::array<float, 6> conv_values{10.0f, 11.0f, 20.0f, 21.0f, 30.0f, 31.0f};
+    const std::array<float, 6> decay{0.5f, 0.25f, 0.1f, 0.1f, 1.0f, 0.5f};
+    const std::array<float, 6> key{2.0f, 3.0f, 9.0f, 9.0f, 4.0f, 5.0f};
+    const std::array<float, 12> delta{
+        1.0f, 2.0f, 3.0f, 4.0f,
+        9.0f, 9.0f, 9.0f, 9.0f,
+        5.0f, 6.0f, 7.0f, 8.0f};
+    for (const auto& binding : reservation.Bindings()) {
+      if (binding.state_update_kind ==
+          Config::Model::Decoder::StateUpdateKind::CausalConv) {
+        FillConvUpdates(binding, 0, conv_values);
+      } else {
+        FillGdnUpdates(binding, 0, decay, key, delta);
+      }
+    }
+    const std::array<int32_t, 2> accepted_nodes{0, 2};
+    reservation.CommitTreePath(0, /*step_tokens=*/3, accepted_nodes);
+    reservation.Commit();
+  }
+
+  EXPECT_EQ(pool->CommittedTokens(pool->HandleFor(kRequestA)), 3u);
+  auto reservation = pool->Reserve(One(kRequestA, 3));
+  // CausalConv shifts by kept=2 using slots {0, 2}: {initial[2]=4, slot0=10, slot2=30} and {4, 11, 31}.
+  const std::array<float, 6> expected_conv{4.0f, 10.0f, 30.0f, 4.0f, 11.0f, 31.0f};
+  // GDN replays transitions {0, 2}, skipping slot 1 completely (matching CompactPartialAcceptance values when slot 2 == old slot 1).
   const std::array<float, 8> expected_gdn{
       24.0f, 30.0f, 30.0f, 38.0f, 31.5f, 40.0f, 36.5f, 46.5f};
   ExpectInputRow(reservation.Bindings()[0], 0, expected_conv);
@@ -2556,6 +2602,169 @@ TEST_F(FixedStatePoolTest, DirectBindingsMixPartialAndFullAcceptance) {
   ExpectInputRow(reservation.Bindings()[0], 0, expected_conv);
   ExpectInputRow(reservation.Bindings()[2], 0, expected_gdn);
   ExpectInputRows(reservation, 1, 77.0f);
+}
+
+class DeferredFixedStatePoolTest : public FixedStatePoolTest {
+ protected:
+  void SetUp() override { model_ = LoadSyntheticHybridDeferredModel(); }
+
+  // Runs one deferred verify step for a resident request: the operators would leave the
+  // post-pending state (`state`) in the output and capture `draft_count + 1` transitions.
+  void RunDeferredVerify(FixedStatePool& pool, const void* request_id, size_t committed,
+                         size_t draft_count, float state, size_t kept_tokens) {
+    auto reservation = pool.Reserve(One(request_id, committed + draft_count + 1, draft_count));
+    ASSERT_TRUE(reservation.UsesDirectBindings());
+    for (const auto& binding : reservation.Bindings()) {
+      ASSERT_NE(binding.pending_count, nullptr);
+      EXPECT_EQ(binding.state_update_capture_count->GetTensorData<int32_t>()[0],
+                static_cast<int32_t>(draft_count + 1));
+    }
+    FillStagedRows(reservation, 0, state);
+    FillCaptures(reservation);
+    if (kept_tokens != 0) {
+      reservation.CommitPrefix(0, draft_count + 1, kept_tokens);
+    }
+    reservation.Commit();
+  }
+
+  static void FillCaptures(FixedStateReservation& reservation) {
+    for (const auto& binding : reservation.Bindings()) {
+      if (binding.state_update_kind == Config::Model::Decoder::StateUpdateKind::CausalConv) {
+        FillConvUpdates(binding, 0, kConvValues);
+      } else {
+        FillGdnUpdates(binding, 0, kDecay, kKey, kDelta);
+      }
+    }
+  }
+
+  static constexpr std::array<float, 6> kConvValues{10.0f, 11.0f, 20.0f, 21.0f, 30.0f, 31.0f};
+  static constexpr std::array<float, 6> kDecay{0.5f, 0.25f, 1.0f, 0.5f, 1.0f, 1.0f};
+  static constexpr std::array<float, 6> kKey{2.0f, 3.0f, 4.0f, 5.0f, 1.0f, 1.0f};
+  static constexpr std::array<float, 12> kDelta{
+      1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  // State 4.0 after the first two captured transitions above.
+  static constexpr std::array<float, 6> kTwoStepConv{4.0f, 10.0f, 20.0f, 4.0f, 11.0f, 21.0f};
+  static constexpr std::array<float, 8> kTwoStepGdn{
+      24.0f, 30.0f, 30.0f, 38.0f, 31.5f, 40.0f, 36.5f, 46.5f};
+};
+
+TEST_F(DeferredFixedStatePoolTest, VerifyLeavesAcceptedPrefixPendingForTheNextStep) {
+  auto pool = MakePool(1);
+  MakeResident(*pool, kRequestA, 1.0f);
+  RunDeferredVerify(*pool, kRequestA, /*committed=*/1, /*draft_count=*/2, /*state=*/4.0f,
+                    /*kept_tokens=*/2);
+  EXPECT_EQ(pool->CommittedTokens(pool->HandleFor(kRequestA)), 3u);
+
+  // The next step reads the stored post-pending state plus the accepted prefix to fold in.
+  auto reservation = pool->Reserve(One(kRequestA, 4));
+  ASSERT_TRUE(reservation.UsesDirectBindings());
+  ExpectInputRows(reservation, 0, 4.0f);
+  for (const auto& binding : reservation.Bindings()) {
+    EXPECT_EQ(binding.pending_count->GetTensorData<int32_t>()[0], 2);
+    if (binding.state_update_kind == Config::Model::Decoder::StateUpdateKind::CausalConv) {
+      ASSERT_NE(binding.pending_value, nullptr);
+      const auto* pending = binding.pending_value->GetTensorData<float>();
+      EXPECT_TRUE(std::equal(kConvValues.begin(), kConvValues.end(), pending));
+    } else {
+      ASSERT_NE(binding.pending_capsule, nullptr);
+      const auto* pending = binding.pending_capsule->GetTensorData<float>();
+      EXPECT_TRUE(std::equal(kDecay.begin(), kDecay.end(), pending));
+      EXPECT_TRUE(std::equal(kDelta.begin(), kDelta.end(), pending + kDecay.size() + kKey.size()));
+    }
+  }
+}
+
+TEST_F(DeferredFixedStatePoolTest, FullAcceptanceLeavesEveryCaptureAndPlainCommitClearsIt) {
+  auto pool = MakePool(1);
+  MakeResident(*pool, kRequestA, 1.0f);
+  RunDeferredVerify(*pool, kRequestA, 1, 2, 4.0f, /*kept_tokens=*/0);
+  EXPECT_EQ(pool->CommittedTokens(pool->HandleFor(kRequestA)), 4u);
+  {
+    auto reservation = pool->Reserve(One(kRequestA, 5));
+    EXPECT_EQ(reservation.Bindings()[0].pending_count->GetTensorData<int32_t>()[0], 3);
+    // An ordinary step folds the pending transitions itself, so its output is the full state.
+    FillStagedRows(reservation, 0, 9.0f);
+    reservation.Commit();
+  }
+  auto reservation = pool->Reserve(One(kRequestA, 6));
+  EXPECT_EQ(reservation.Bindings()[0].pending_count->GetTensorData<int32_t>()[0], 0);
+  ExpectInputRows(reservation, 0, 9.0f);
+}
+
+// A capturing step that cannot defer replays from its input at commit, so the pool materializes the
+// pending prefix into that input first.
+TEST_F(DeferredFixedStatePoolTest, NonDeferredCaptureMaterializesPendingInput) {
+  auto pool = MakePool(1);
+  MakeResident(*pool, kRequestA, 1.0f);
+  RunDeferredVerify(*pool, kRequestA, 1, 2, 4.0f, 2);
+  // draft_count + 1 exceeds the capture capacity, so this verify is not deferred.
+  auto reservation = pool->Reserve(One(kRequestA, 7, 3));
+  ASSERT_TRUE(reservation.UsesDirectBindings());
+  EXPECT_EQ(reservation.Bindings()[0].state_update_capture_count->GetTensorData<int32_t>()[0], 3);
+  for (const auto& binding : reservation.Bindings()) {
+    EXPECT_EQ(binding.pending_count->GetTensorData<int32_t>()[0], 0);
+  }
+  ExpectInputRow(reservation.Bindings()[0], 0, kTwoStepConv);
+  ExpectInputRow(reservation.Bindings()[1], 0, kTwoStepConv);
+  ExpectInputRow(reservation.Bindings()[2], 0, kTwoStepGdn);
+  ExpectInputRow(reservation.Bindings()[3], 0, kTwoStepGdn);
+}
+
+TEST_F(DeferredFixedStatePoolTest, PrefixCheckpointIncludesPendingTransitions) {
+  FixedStatePool pool{model_, /*capacity=*/2, /*prefix_checkpoint_capacity=*/1};
+  MakeResident(pool, kRequestA, 1.0f);
+  RunDeferredVerify(pool, kRequestA, 1, 2, 4.0f, 2);
+  auto checkpoint = pool.CapturePrefixCheckpoint(kRequestA);
+  ASSERT_NE(checkpoint, nullptr);
+  const std::array<FixedStateReservationRequest, 1> requests{
+      FixedStateReservationRequest{kRequestB, /*target_tokens=*/4, /*capture_count=*/0, checkpoint}};
+  auto reservation = pool.Reserve(requests);
+  ExpectInputRow(reservation.Bindings()[0], 0, kTwoStepConv);
+  ExpectInputRow(reservation.Bindings()[2], 0, kTwoStepGdn);
+  for (const auto& binding : reservation.Bindings()) {
+    EXPECT_EQ(binding.pending_count->GetTensorData<int32_t>()[0], 0);
+  }
+}
+
+TEST_F(DeferredFixedStatePoolTest, MixedBankNormalizationMaterializesMinorityPendingRow) {
+  auto pool = MakePool(3);
+  MakeResident(*pool, kRequestA, 11.0f);
+  MakeResident(*pool, kRequestB, 22.0f);
+  MakeResident(*pool, kRequestC, 1.0f);
+  // The deferred verify flips only C's bank, leaving it the pending minority of the A/B/C cohort.
+  RunDeferredVerify(*pool, kRequestC, 1, 2, 4.0f, 2);
+
+  const std::array<Request, 3> requests{Request{kRequestA, 2}, Request{kRequestB, 2},
+                                        Request{kRequestC, 4}};
+  const auto expect_cohort = [&](const FixedStateReservation& reservation) {
+    ASSERT_TRUE(reservation.UsesDirectBindings());
+    ASSERT_EQ(reservation.Bindings().size(), 4u);
+    for (const auto& binding : reservation.Bindings()) {
+      ExpectInputRow(binding, 0, 11.0f);
+      ExpectInputRow(binding, 1, 22.0f);
+      const auto* pending = binding.pending_count->GetTensorData<int32_t>();
+      EXPECT_EQ(pending[0], 0);
+      EXPECT_EQ(pending[1], 0);
+      EXPECT_EQ(pending[2], 0);
+    }
+    ExpectInputRow(reservation.Bindings()[0], 2, kTwoStepConv);
+    ExpectInputRow(reservation.Bindings()[1], 2, kTwoStepConv);
+    ExpectInputRow(reservation.Bindings()[2], 2, kTwoStepGdn);
+    ExpectInputRow(reservation.Bindings()[3], 2, kTwoStepGdn);
+  };
+  {
+    auto reservation = pool->Reserve(requests);
+    expect_cohort(reservation);
+    reservation.Discard();
+  }
+
+  // Normalization only moved C's committed state into the cohort bank, so aborting the reservation
+  // leaves every request's logically committed state and token count intact.
+  EXPECT_EQ(pool->CommittedTokens(pool->HandleFor(kRequestA)), 1u);
+  EXPECT_EQ(pool->CommittedTokens(pool->HandleFor(kRequestB)), 1u);
+  EXPECT_EQ(pool->CommittedTokens(pool->HandleFor(kRequestC)), 3u);
+  auto reservation = pool->Reserve(requests);
+  expect_cohort(reservation);
 }
 
 TEST_F(FixedStatePoolTest, DirectBindingStorageOutlivesPool) {
@@ -3233,6 +3442,127 @@ TEST(CudaFixedStatePoolTest, AdversarialReplayPreservesRequestState) {
   ClearProviders(*config);
   SetProviderOption(*config, "cuda", {}, {});
   RunDeviceAdversarialReplay(CreateModel(GetOrtEnv(), std::move(config)));
+}
+
+TEST(CudaFixedStatePoolTest, TreeIndexedReplayAndTableCompactionMatchHostReference) {
+  auto config = CreateConfig(GetOrtEnv(), MODEL_PATH "engine/synthetic-hybrid");
+  ClearProviders(*config);
+  SetProviderOption(*config, "cuda", {}, {});
+  auto model = CreateModel(GetOrtEnv(), std::move(config));
+  auto& device = *model->p_device_kvcache_;
+
+  // 1. Verify both fast (key_width=128) and generic (key_width=6) GDN replay with non-contiguous tree indices {0, 3, 7, 11}.
+  const std::array<uint8_t, kMaxStateUpdateReplayIndices> tree_indices{0, 3, 7, 11};
+  constexpr size_t kKept = 4;
+  constexpr size_t kCapacity = 14;
+  struct Geometry {
+    size_t heads, key_heads, value_width, key_width;
+  };
+  const std::array<Geometry, 2> geometries{{
+      {4, 2, 40, 128},
+      {3, 3, 5, 6},
+  }};
+  uint32_t seed = 99;
+  const auto next = [&seed] {
+    seed = seed * 1664525u + 1013904223u;
+    return static_cast<float>(seed >> 8) / static_cast<float>(1u << 24) - 0.5f;
+  };
+  for (const auto& g : geometries) {
+    const size_t state_count = g.heads * g.value_width * g.key_width;
+    const size_t capsule_count =
+        kCapacity * (g.heads + g.key_heads * g.key_width + g.heads * g.value_width);
+    std::vector<float> state(state_count), capsule(capsule_count);
+    for (auto& v : state) v = next();
+    for (auto& v : capsule) v = next();
+    const float* decay = capsule.data();
+    const float* key = decay + kCapacity * g.heads;
+    const float* delta = key + kCapacity * g.key_heads * g.key_width;
+
+    std::vector<float> expected = state;
+    for (size_t h = 0; h < g.heads; ++h) {
+      const size_t kh = h * g.key_heads / g.heads;
+      for (size_t v = 0; v < g.value_width; ++v) {
+        for (size_t k = 0; k < g.key_width; ++k) {
+          float s = expected[(h * g.value_width + v) * g.key_width + k];
+          for (size_t t = 0; t < kKept; ++t) {
+            const size_t src_t = tree_indices[t];
+            const volatile float scaled = s * decay[src_t * g.heads + h];
+            s = std::fma(key[(src_t * g.key_heads + kh) * g.key_width + k],
+                         delta[(src_t * g.heads + h) * g.value_width + v], scaled);
+          }
+          expected[(h * g.value_width + v) * g.key_width + k] = s;
+        }
+      }
+    }
+
+    auto src_dev = device.Allocate<float>(state_count);
+    auto dst_dev = device.Allocate<float>(state_count);
+    auto cap_dev = device.Allocate<float>(capsule_count);
+    src_dev.CopyFromCpu(state);
+    cap_dev.CopyFromCpu(capsule);
+    auto src_bytes = device.WrapMemory<uint8_t>(
+        {reinterpret_cast<uint8_t*>(src_dev.Span().data()), state_count * sizeof(float)});
+    auto dst_bytes = device.WrapMemory<uint8_t>(
+        {reinterpret_cast<uint8_t*>(dst_dev.Span().data()), state_count * sizeof(float)});
+    auto cap_bytes = device.WrapMemory<uint8_t>(
+        {reinterpret_cast<uint8_t*>(cap_dev.Span().data()), capsule_count * sizeof(float)});
+    const size_t decay_bytes = kCapacity * g.heads * sizeof(float);
+    const size_t key_bytes = kCapacity * g.key_heads * g.key_width * sizeof(float);
+    const size_t delta_bytes = kCapacity * g.heads * g.value_width * sizeof(float);
+    StateUpdateReplayDesc desc{
+        src_bytes,
+        dst_bytes,
+        {},
+        cap_bytes.subspan(0, decay_bytes),
+        cap_bytes.subspan(decay_bytes, key_bytes),
+        cap_bytes.subspan(decay_bytes + key_bytes, delta_bytes),
+        g.heads,
+        g.value_width,
+        g.key_width,
+        g.key_heads,
+        static_cast<uint32_t>(kCapacity),
+        static_cast<uint32_t>(kKept),
+        static_cast<uint32_t>(sizeof(float)),
+        StateUpdateReplayKind::GatedDeltaNet,
+    };
+    desc.use_accepted_indices = 1;
+    desc.accepted_indices = tree_indices;
+    device.ReplayStateUpdates(&desc, 1);
+    device.Synchronize();
+    const auto actual = dst_dev.CopyDeviceToCpu();
+    for (size_t i = 0; i < state_count; ++i) {
+      ASSERT_EQ(actual[i], expected[i]) << "key_width=" << g.key_width << " i=" << i;
+    }
+  }
+
+  // 2. Verify CompactTableRows for both 16-byte-aligned rows (128 bytes) and unaligned rows (20 bytes).
+  for (const size_t row_floats : {size_t{32}, size_t{5}}) {
+    constexpr size_t kRows = 12;
+    std::vector<float> table(kRows * row_floats);
+    for (size_t r = 0; r < kRows; ++r) {
+      for (size_t c = 0; c < row_floats; ++c) {
+        table[r * row_floats + c] = static_cast<float>(r * 100 + c);
+      }
+    }
+    auto dev_table = device.Allocate<float>(table.size());
+    dev_table.CopyFromCpu(table);
+    TableRowCompactionDesc comp{};
+    comp.base = dev_table.Span().data();
+    comp.row_bytes = row_floats * sizeof(float);
+    comp.pair_count = 3;
+    comp.dst_rows = {1, 2, 3};
+    comp.src_rows = {3, 7, 11};
+    device.CompactTableRows(&comp, 1);
+    device.Synchronize();
+    const auto compacted = dev_table.CopyDeviceToCpu();
+    const std::array<size_t, 4> expected_src_rows{0, 3, 7, 11};
+    for (size_t r = 0; r < expected_src_rows.size(); ++r) {
+      for (size_t c = 0; c < row_floats; ++c) {
+        ASSERT_EQ(compacted[r * row_floats + c],
+                  static_cast<float>(expected_src_rows[r] * 100 + c));
+      }
+    }
+  }
 }
 #endif
 

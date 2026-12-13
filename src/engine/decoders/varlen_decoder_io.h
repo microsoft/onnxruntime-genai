@@ -135,6 +135,7 @@ struct VarlenGraphBuffers {
   std::unique_ptr<Tensor> hidden_states;
   // Null unless the model exposes auxiliary hidden states for a DFlash 2 drafter.
   std::unique_ptr<Tensor> aux_hidden_states;
+  std::unique_ptr<Tensor> tree_parent_ids;
   size_t max_batch_size{};
   // Largest per-request token count a captured step may carry, and the largest packed row count the
   // buffers above can hold.
@@ -186,6 +187,7 @@ struct VarlenDecoderIO : DecoderIO {
  private:
   void PrepareInputIds(std::shared_ptr<DecoderOnly_Model> model, ScheduledRequests& scheduled_requests);
   void PreparePositionIds(std::shared_ptr<DecoderOnly_Model> model, ScheduledRequests& scheduled_requests);
+  void PrepareTreeParentIds(std::shared_ptr<DecoderOnly_Model> model, ScheduledRequests& scheduled_requests);
   void PrepareRotaryPositionIds(std::shared_ptr<DecoderOnly_Model> model, ScheduledRequests& scheduled_requests);
   void PrepareAttentionMetadata(std::shared_ptr<DecoderOnly_Model> model, ScheduledRequests& scheduled_requests);
   void PrepareHiddenStatesInput(std::shared_ptr<DecoderOnly_Model> model, ScheduledRequests& scheduled_requests);

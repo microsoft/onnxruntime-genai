@@ -403,8 +403,16 @@ StepPlanningResult DynamicBatchScheduler::PlanStep(StepPlan& plan) {
     throw StepPlanningConsistencyError(error.what());
   }
 
+  const bool batch_has_prefill = std::any_of(
+      plan.requests.begin(), plan.requests.end(),
+      [](const RequestStepPlan& e) { return e.is_prefill; });
   for (size_t index = 0; index < plan.requests.size(); ++index) {
     auto& entry = plan.requests[index];
+    if (batch_has_prefill && !entry.is_prefill && entry.request && entry.request->HasDraftTree()) {
+      // Do not mix irregular tree verification with a wide prefill chunk in the same step,
+      // because prefill kernels (>64 query tokens) assume linear causal positions.
+      token_counts[index] = 1;
+    }
     if (entry.is_prefill && !entry.request->Media().empty() &&
         cache_manager_->PrefixCachingEnabled()) {
       // Use the furthest complete block within the actual budget, retaining progress when no

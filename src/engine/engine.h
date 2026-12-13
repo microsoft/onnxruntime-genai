@@ -201,6 +201,7 @@ struct Engine : std::enable_shared_from_this<Engine>,
    * @return Zero when this Engine cannot verify and roll back draft tokens.
    */
   size_t MaxDraftTokensPerStep() const;
+  size_t MaxDraftTreeTokensPerStep() const;
 
   /**
    * @brief Returns cumulative speculative-decoding work and acceptance statistics.

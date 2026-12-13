@@ -83,6 +83,28 @@ size_t IndexShareScratchBytes(const DecoderOnly_Model& model, size_t max_batch) 
   return CheckedMtpAdd(bytes, CheckedMtpMultiply(stages, state_bytes));
 }
 
+}  // namespace
+
+size_t TreeCompactionReservedBytes(const Model& model) {
+  if (model.config_->model.dflash2.tree_budget <= 0 || !model.p_device_kvcache_ ||
+      model.p_device_kvcache_->GetType() != DeviceType::CUDA) {
+    return 0;
+  }
+  // One commit compacts the key, value, key-scale and value-scale rows of every paged layer plus
+  // the packed auxiliary hidden states. CUDA lazily allocates that descriptor array on the first
+  // commit, after automatic sizing has handed free memory to the KV pool, so the largest array is
+  // reserved up front, rounded up to the 2 MiB driver allocation granularity.
+  constexpr size_t kDriverAllocationGranularity = size_t{2} << 20;
+  const size_t layers = static_cast<size_t>(std::max(0, model.config_->model.decoder.num_hidden_layers));
+  const size_t descriptor_bytes =
+      CheckedMtpMultiply(CheckedMtpAdd(CheckedMtpMultiply(4, layers), 1), sizeof(TableRowCompactionDesc));
+  return CheckedMtpMultiply(
+      CheckedMtpAdd(descriptor_bytes, kDriverAllocationGranularity - 1) / kDriverAllocationGranularity,
+      kDriverAllocationGranularity);
+}
+
+namespace {
+
 EngineDependencies CreateDecoderDependencies(std::shared_ptr<Model> model) {
   const auto* decoder = dynamic_cast<const DecoderOnly_Model*>(model.get());
   if (decoder && !decoder->rope_context_input_.empty()) {
@@ -230,8 +252,9 @@ EngineDependencies CreateDecoderDependencies(std::shared_ptr<Model> model) {
       if (!decoder || !IsGraphCaptureEnabled(decoder->config_->model.decoder.session_options)) {
         return 0;
       }
+      const bool tree_mode = decoder->config_->model.dflash2.tree_budget > 0;
       return VarlenGraphBufferBytes(*decoder, PackedPositionIdPlanes(*decoder),
-                                    kMaxDraftTokensPerStep + 1);
+                                    MaxDraftTokensPerStepCeiling(tree_mode) + 1);
     };
     graph_buffer_reserved_bytes = reserve_for(model) + reserve_for(mtp_model);
     if (mtp_model) {
@@ -241,6 +264,8 @@ EngineDependencies CreateDecoderDependencies(std::shared_ptr<Model> model) {
                                        : CheckedMtpMultiply(2, FixedStatePool::StateBankBytes(*mtp_model, max_batch));
       graph_buffer_reserved_bytes = CheckedMtpAdd(graph_buffer_reserved_bytes, scratch_bytes);
     }
+    graph_buffer_reserved_bytes =
+        CheckedMtpAdd(graph_buffer_reserved_bytes, TreeCompactionReservedBytes(*model));
     if (const auto packed = std::dynamic_pointer_cast<DecoderOnly_Model>(model);
         packed && packed->cpu_embedding_ && model->p_device_ &&
         model->p_device_->GetType() == DeviceType::CUDA) {

@@ -211,6 +211,9 @@ enum class StateUpdateReplayKind : uint32_t {
   Indexer = 4,
 };
 
+inline constexpr size_t kMaxStateUpdateReplayIndices = 32;
+inline constexpr size_t kMaxTableRowCompactionPairs = 32;
+
 struct StateUpdateReplayDesc {
   // DeviceSpan preserves the backing-buffer identity, byte offset, byte length, and lifetime
   // without assuming that the device exposes an addressable pointer.
@@ -235,6 +238,16 @@ struct StateUpdateReplayDesc {
   uint64_t state_capacity;
   uint64_t aux_capacity;
   uint32_t compress_ratio;
+  uint8_t use_accepted_indices{};
+  std::array<uint8_t, kMaxStateUpdateReplayIndices> accepted_indices{};
+};
+
+struct TableRowCompactionDesc {
+  void* base{};
+  uint64_t row_bytes{};
+  uint32_t pair_count{};
+  std::array<uint32_t, kMaxTableRowCompactionPairs> dst_rows{};
+  std::array<uint32_t, kMaxTableRowCompactionPairs> src_rows{};
 };
 
 // Increment whenever a layout the add-on boundary depends on changes: DeviceInterface's virtual
@@ -257,7 +270,9 @@ struct StateUpdateReplayDesc {
 //             qwen4_graph_prefill, changing the layouts of Config::Model and Config.
 // Version 27: DeviceInterface gained GetDedicatedMemoryInfo, shifting the virtual slots that follow GetAvailableMemory.
 // Version 28: Config::Model::Decoder gained the kv_cache (runtime KV cache format) member, changing Config's layout.
-inline constexpr uint32_t kDeviceInterfaceVersion = 28;
+// Version 29: Config::Model::Decoder::Inputs gained deferred state-update input names, and UBTree speculative tree
+//             support added StateUpdateReplayDesc accepted_indices, CompactTableRows, and Config members.
+inline constexpr uint32_t kDeviceInterfaceVersion = 29;
 
 // Dedicated (device-local) memory of a GPU whose combined memory also counts shared system memory, such as a WDDM GPU
 // on Windows. available_bytes is unset when the device-local budget and usage could not be queried.
@@ -457,6 +472,18 @@ struct DeviceInterface {
   // the device's stream is handed to the EP or its allocator is requested. The default does nothing,
   // for devices with no per-ordinal state. Keep last for vtable ABI stability.
   virtual void SelectDevice(int /*device_id*/) {}
+  virtual void CompactTableRows(const TableRowCompactionDesc* descs, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+      const auto& d = descs[i];
+      auto* bytes = static_cast<uint8_t*>(d.base);
+      for (uint32_t p = 0; p < d.pair_count; ++p) {
+        if (d.dst_rows[p] == d.src_rows[p]) continue;
+        std::memmove(bytes + static_cast<size_t>(d.dst_rows[p]) * d.row_bytes,
+                     bytes + static_cast<size_t>(d.src_rows[p]) * d.row_bytes,
+                     static_cast<size_t>(d.row_bytes));
+      }
+    }
+  }
 };
 
 // A shared_ptr based type that we expose through our C API should inherit from this type.

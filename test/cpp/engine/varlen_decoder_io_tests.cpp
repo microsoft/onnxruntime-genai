@@ -720,6 +720,55 @@ TEST(VarlenDecoderIOTest, RejectsGraphBoundsOutsideInt32Range) {
                std::runtime_error);
 }
 
+TEST(VarlenDecoderIOTest, RejectsDraftTreeWhenTargetLacksTreeParentIds) {
+  auto base_model = LoadSyntheticPagedPerTokenModel();
+  auto model = std::dynamic_pointer_cast<DecoderOnly_Model>(base_model);
+  ASSERT_NE(model, nullptr);
+  ASSERT_FALSE(model->session_info_.HasInput(model->config_->model.decoder.inputs.tree_parent_ids));
+
+  auto engine = MakeDoublesEngine(base_model, /*capacity=*/4, EosToken(*base_model) == 5 ? 6 : 5);
+  engine.cache->SetMaxDraftTokensPerStep(3);
+  auto request = CreateRequestWithPrompt(engine.engine, std::array<int32_t, 2>{2, 3});
+  ASSERT_EQ(RunOne(*engine.engine).request, request);
+
+  auto cache = std::make_shared<RecordingCacheManager>(base_model, /*capacity=*/4);
+  cache->Allocate({request});
+
+  const std::array<int32_t, 2> drafts{11, 12};
+  const std::array<int32_t, 3> parents{-1, 0, 0};
+  const std::array<int32_t, 3> depths{0, 1, 1};
+  request->SetDraftTree(drafts, parents, depths);
+  const int64_t seq_before = request->CurrentSequenceLength();
+  request->AppendDraftsForTransaction(2);
+
+  StepPlan plan;
+  RequestStepPlan entry;
+  entry.request = request;
+  entry.request_id = request.get();
+  entry.sequence_length_before = seq_before;
+  entry.unprocessed_token_count = 3;
+  entry.draft_token_count = 2;
+  entry.packed_token_offset = 0;
+  entry.logits_row_index = 2;
+  entry.target_cache_slots = static_cast<size_t>(request->ProcessedSequenceLength()) + 3;
+  plan.token_count = 3;
+  plan.requests.push_back(entry);
+
+  ScheduledRequests scheduled{plan, base_model, nullptr, nullptr};
+  ExecutionContext context{&plan};
+  EXPECT_THROW(
+      {
+        try {
+          VarlenDecoderIO io(model, scheduled, cache, &context);
+        } catch (const std::runtime_error& error) {
+          EXPECT_NE(std::string{error.what()}.find("tree_parent_ids"), std::string::npos)
+              << error.what();
+          throw;
+        }
+      },
+      std::runtime_error);
+}
+
 }  // namespace
 }  // namespace test
 }  // namespace Generators
