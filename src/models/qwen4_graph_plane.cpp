@@ -897,6 +897,16 @@ void* Qwen4FindCudaEpSymbol(const char* symbol) {
 bool Qwen4PleTableIsStaged() {
 #if defined(_WIN32)
   bool pin_ple = false;
+  // Auto-pin the PLE table on Windows when the host has ample free physical RAM (>= 36 GiB total and >= 24 GiB
+  // available), eliminating per-round CPU PLE page-fault stalls during decode and prefill (matches Linux/Basalt
+  // --ple-io ram). Smaller-RAM hosts remain staged unless ORT_QWEN4_PIN_PLE=1 is set explicitly.
+  MEMORYSTATUSEX ms{};
+  ms.dwLength = sizeof(ms);
+  if (GlobalMemoryStatusEx(&ms) &&
+      ms.ullTotalPhys >= (36ULL << 30) &&
+      ms.ullAvailPhys >= (24ULL << 30)) {
+    pin_ple = true;
+  }
   GetEnv("ORT_QMOE_WIN_PIN_PLE", pin_ple);
 #else
   bool pin_ple = true;

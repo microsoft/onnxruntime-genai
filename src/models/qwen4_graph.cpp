@@ -6379,6 +6379,15 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
            kv_hot_cache_tokens_, streamed_qsa_layers_, kv_elem_bytes, total_qsa_layers)) {
     session_options_->AddConfigEntry(key.c_str(), value.c_str());
   }
+  {
+    const auto& cfg_entries = config_->model.decoder.session_options.config_entries;
+    const bool has_w8a8_cfg =
+        std::any_of(cfg_entries.begin(), cfg_entries.end(),
+                    [](const auto& kv) { return kv.first == "ep.cuda.matmul_nbits_w8a8_prefill"; });
+    if (!has_w8a8_cfg) {
+      session_options_->AddConfigEntry("ep.cuda.matmul_nbits_w8a8_prefill", "1");
+    }
+  }
   if (elastic_offload_coord) {
     constexpr uint64_t kMinVmmElasticReclaimBytes = 512ULL << 20;
     uint64_t reclaim_budget = kMinVmmElasticReclaimBytes;

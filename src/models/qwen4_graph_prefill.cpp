@@ -1436,20 +1436,27 @@ void Qwen4GraphEngine::FastAppend(std::span<const int32_t> tokens) {
       }
       if (f.dense_info.HasInput("inputs_embeds") ||
           (stage0_ && f.stage0_dense_info.HasInput("inputs_embeds"))) {
-        f.embeds_host_fence.WaitBeforeRefill(plane_, stream_);
-        model_.RunCpuEmbedding(chunk.data() + lo, m, f.embeds_host.data());
-        if (stage0_) {
-          ScopedPlaneDevice dev_guard{plane_, stage0_->device_id, "cudaSetDevice(stage0 embeds)"};
-          plane_.Check(plane_.memcpy_h2d(f.stage0_embeds.data(), f.embeds_host.data(), m * embed_row_bytes,
-                                         stage0_->stream),
-                       "upload stage0 inputs_embeds");
-          f.embeds_host_fence.RecordUpload(plane_, f.ev_s0_embeds_uploaded, stage0_->stream);
+        if (!stage0_ && model_.EmbeddingTable().data != nullptr) {
+          plane_.EmbedRows(stream_, model_.EmbeddingTable(), d_tokens_.data() + 8 * pos, f.embeds.data(),
+                           static_cast<int>(m));
         } else {
-          plane_.Check(plane_.memcpy_h2d(f.embeds.data(), f.embeds_host.data(), m * embed_row_bytes, stream_),
-                       "upload inputs_embeds");
+          f.embeds_host_fence.WaitBeforeRefill(plane_, stream_);
+          model_.RunCpuEmbedding(chunk.data() + lo, m, f.embeds_host.data());
+          if (stage0_) {
+            ScopedPlaneDevice dev_guard{plane_, stage0_->device_id, "cudaSetDevice(stage0 embeds)"};
+            plane_.Check(plane_.memcpy_h2d(f.stage0_embeds.data(), f.embeds_host.data(), m * embed_row_bytes,
+                                           stage0_->stream),
+                         "upload stage0 inputs_embeds");
+            f.embeds_host_fence.RecordUpload(plane_, f.ev_s0_embeds_uploaded, stage0_->stream);
+          } else {
+            plane_.Check(plane_.memcpy_h2d(f.embeds.data(), f.embeds_host.data(), m * embed_row_bytes, stream_),
+                         "upload inputs_embeds");
+          }
         }
       }
-      SyncStream();
+      if (stage0_ || model_.EmbeddingTable().data == nullptr) {
+        SyncStream();
+      }
       // Overlap the next prefill chunk's host PLE gather behind this chunk's GPU execution.
       if (plane_.prefetch_ple_rows) {
         bool prefill_ple_prefetch = true;
@@ -1696,7 +1703,9 @@ void Qwen4GraphEngine::FastAppend(std::span<const int32_t> tokens) {
       plane_.or_status(stream_, f.scratch.data() + 64, static_cast<int>(status_count_), ctl_.data());
       plane_.Check(plane_.memcpy_d2d(banks_[0].arena.data(), banks_[1].arena.data(), banks_[0].arena.size(), stream_),
                    "commit unified bank 0");
-      SyncStream();
+      if (stage0_ || lo + m == n) {
+        SyncStream();
+      }
       f.dense_length += m;
       max_warmed_prefill_chunk_ = std::max(max_warmed_prefill_chunk_, m);
       if (dflash_ && (!token_samplers_[0] || SampledDflashActive(0))) {
