@@ -340,6 +340,7 @@ RequestTurnCounters Request::CompleteCancelFromEngine(
   assert(IsExecutable(status_));
   status_ = RequestStatus::TurnComplete;
   finish_reason_ = GenerationFinishReason::Canceled;
+  telemetry_.OnCanceled();
   // A cancellation replaces any undelivered result and becomes the sole terminal outcome, so any
   // previously staged/committed stop match no longer applies.
   matched_stop_string_index_ = -1;
@@ -349,6 +350,10 @@ RequestTurnCounters Request::CompleteCancelFromEngine(
 
 void Request::MarkClosedFromEngine(const Engine& engine) noexcept {
   assert(BelongsTo(engine));
+  if (ExternalReferencesAbandoned()) {
+    telemetry_.OnAbandoned();
+  }
+  telemetry_.OnRemoved(false);
   status_ = RequestStatus::Closed;
   needs_replay_after_rewind_ = false;
   guidance_transaction_checkpoint_.reset();
@@ -371,6 +376,7 @@ void Request::CompleteCloseFromEngine(const Engine& engine) noexcept {
 
 void Request::MarkFailedFromEngine(const Engine& engine) noexcept {
   assert(BelongsTo(engine));
+  telemetry_.OnFailed();
   finish_reason_ = GenerationFinishReason::Failed;
   needs_replay_after_rewind_ = false;
   // A fatal failure replaces any undelivered result and becomes the sole terminal outcome.
@@ -380,6 +386,7 @@ void Request::MarkFailedFromEngine(const Engine& engine) noexcept {
 void Request::CompleteFailedTurnFromEngine(const Engine& engine) noexcept {
   assert(BelongsTo(engine));
   assert(IsExecutable(status_));
+  telemetry_.OnFailed();
   status_ = RequestStatus::TurnComplete;
   finish_reason_ = GenerationFinishReason::Failed;
   needs_replay_after_rewind_ = false;
@@ -428,6 +435,7 @@ void Request::Schedule() {
   }
 
   status_ = RequestStatus::Active;
+  telemetry_.OnScheduled();
 }
 
 void Request::Close() {
@@ -453,6 +461,7 @@ bool Request::Cancel(uint64_t turn_id) {
 }
 
 void Request::CompleteClose() noexcept {
+  telemetry_.OnRemoved(false);
   engine_.reset();
   engine_identity_ = nullptr;
   status_ = RequestStatus::Closed;

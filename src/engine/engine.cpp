@@ -263,6 +263,9 @@ Engine::Engine(std::shared_ptr<Model> model, EngineDependencies dependencies)
     dflash2_rng_checkpoints_.reserve(max_batch_size);
   }
   WarnOnClampedDraftWidth();
+#if defined(ORTGENAI_ENABLE_TELEMETRY)
+  telemetry_id_ = AllocateEngineTelemetryId();
+#endif
 }
 
 void Engine::WarnOnClampedDraftWidth() const {
@@ -1753,7 +1756,13 @@ uint64_t Engine::AdmitTurn(const std::shared_ptr<Request>& request, std::span<co
       scheduler_->AddRequest(request);
       added_to_scheduler = first_turn;
     }
-    return request->CommitTurnAdmission(options, admission);
+    const auto turn_id = request->CommitTurnAdmission(options, admission);
+#if defined(ORTGENAI_ENABLE_TELEMETRY)
+    request->telemetry_.Begin(model_->telemetry_session_id_, telemetry_id_,
+                              cache_manager_->SupportsDynamicBatching(),
+                              static_cast<int64_t>(request->TurnPromptTokens()));
+#endif
+    return turn_id;
   } catch (...) {
     const auto append_error = std::current_exception();
     try {
@@ -1988,6 +1997,7 @@ void Engine::DetachRequestForTeardown(
             return event.request == request;
           }),
       staged_events_.end());
+  request->telemetry_.OnAbandoned();
   request->CompleteCloseFromEngine(*this);
 }
 
@@ -2202,6 +2212,9 @@ void Engine::RunStatic() {
     // parameters, host tokens, and length metadata only until that shared allocation is gone;
     // finish their physical close before executing the replacement batch.
     CompleteNonresidentClosedRequests();
+    const size_t active_batch_size = std::count_if(
+        scheduled_requests.begin(), scheduled_requests.end(),
+        [](const auto& request) { return IsExecutable(request->status_); });
 
     try {
       scheduled_requests.SetBackendLimits(backend_capabilities_.max_slots, backend_capabilities_.max_result_tokens);
@@ -2225,9 +2238,15 @@ void Engine::RunStatic() {
 
     staged_events_.clear();
     for (size_t i = 0; i < scheduled_requests.size(); ++i) {
-      if (!IsClosed(scheduled_requests[i]->status_) &&
-          (step_results_[i].visible_token_count != 0 ||
-           step_results_[i].done)) {
+      if (IsClosed(scheduled_requests[i]->status_)) {
+        continue;
+      }
+      if (IsExecutable(scheduled_requests[i]->status_) || step_results_[i].done) {
+        scheduled_requests[i]->telemetry_.OnStep(
+            static_cast<int64_t>(scheduled_requests[i]->TurnGeneratedTokens()),
+            active_batch_size, step_results_[i].done);
+      }
+      if (step_results_[i].visible_token_count != 0 || step_results_[i].done) {
         AppendEventsFromStep(scheduled_requests[i], step_results_[i]);
       }
     }
@@ -2684,6 +2703,11 @@ void Engine::RunDynamic() {
     scheduled_requests.ScheduleGuidanceMasks();
 
     staged_events_.clear();
+    for (size_t i = 0; i < step_plan_.requests.size(); ++i) {
+      const auto& request = step_plan_.requests[i].request;
+      request->telemetry_.OnStep(static_cast<int64_t>(request->TurnGeneratedTokens()),
+                                 step_plan_.requests.size(), step_results_[i].done);
+    }
     for (size_t i : staged_event_order_) {
       AppendEventsFromStep(
           step_plan_.requests[i].request, step_results_[i]);

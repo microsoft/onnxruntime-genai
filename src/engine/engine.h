@@ -6,6 +6,7 @@
 #include "request.h"
 #include "model_executor.h"
 #include "scheduler.h"
+#include "../telemetry/engine_telemetry.h"
 #include "backend_capabilities.h"
 #include "../decoding/speculative_stats.h"
 #include "../dflash2_drafter.h"
@@ -231,6 +232,9 @@ struct Engine : std::enable_shared_from_this<Engine>,
 
  private:
   friend struct test::EngineRunTestAccess;
+#if defined(ORTGENAI_ENABLE_TELEMETRY)
+  uint32_t telemetry_id_{};
+#endif
   uint64_t AdmitTurn(const std::shared_ptr<Request>& request, std::span<const int32_t> tokens,
                      const TurnOptions& options);
   void DetachRequestForTeardown(
