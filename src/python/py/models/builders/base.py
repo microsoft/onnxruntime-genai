@@ -1826,6 +1826,9 @@ class Model:
                 customized_weight_config["/model/layers." + str(i) + "/attn/qkv_proj/MatMul"] = {"bits": bits}
                 customized_weight_config["/model/layers." + str(i) + "/attn/v_proj/MatMul"] = {"bits": bits}
                 customized_weight_config["/model/layers." + str(i) + "/mlp/down_proj/MatMul"] = {"bits": bits}
+                # LFM2/LFM3 conv layers have no attention projections; promote the conv projections instead.
+                customized_weight_config["/model/layers." + str(i) + "/conv/in_proj/MatMul"] = {"bits": bits}
+                customized_weight_config["/model/layers." + str(i) + "/conv/out_proj/MatMul"] = {"bits": bits}
 
         linear_attn = placement.get("linear_attn")
         if linear_attn and hasattr(self, "layer_types"):
