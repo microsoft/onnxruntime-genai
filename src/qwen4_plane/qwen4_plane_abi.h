@@ -152,6 +152,11 @@ _Static_assert(sizeof(void*) != 8 || offsetof(Qwen4StateReplayDesc, layout) == 1
 // chosen before it); a tie takes the first of the best. drafts has to be in [1, 7], top_k at least 1, no pointer null.
 typedef int (*Qwen4PlaneDflashSelectFn)(void* stream, const void* candidates, const void* scores, void* control, int drafts,
                                         int top_k);
+// Extended dflash_select that passes the adaptive active-verify-row request directly as a kernel argument
+// (packed_req < 0 selects rows on device, packed_req > 0 clears control word 14 to 0, packed_req == 0 reads word 14),
+// avoiding per-round H2D memcpys.
+typedef int (*Qwen4PlaneDflashSelectReqFn)(void* stream, const void* candidates, const void* scores, void* control,
+                                           int drafts, int top_k, int64_t packed_req);
 
 // replay_state_updates keeps the first kept_count (1 .. QWEN4_PLANE_MAX_REPLAY_TRANSITIONS) transitions of the state updates
 // of a verify step. descs holds fast_count GatedDeltaNet descriptors (kind 2) followed by generic_count descriptors of the

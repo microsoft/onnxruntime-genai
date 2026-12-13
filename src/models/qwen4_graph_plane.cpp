@@ -241,6 +241,7 @@ Qwen4Plane::Qwen4Plane(const std::filesystem::path& path) {
     load_opt(unset_ple_host_params, "unset_ple_host_params");
     load_opt(release_ple_workspace, "release_ple_workspace");
     load_opt(dflash_select, "dflash_select");
+    load_opt(dflash_select_req, "dflash_select_req");
     load_opt(replay_state_updates, "replay_state_updates");
     load_opt(get_device, "get_device");
     load_opt(get_device_count, "get_device_count");
@@ -380,6 +381,7 @@ Qwen4Plane::Qwen4Plane(const std::filesystem::path& path) {
     load_opt(unset_ple_host_params, "unset_ple_host_params");
     load_opt(release_ple_workspace, "release_ple_workspace");
     load_opt(dflash_select, "dflash_select");
+    load_opt(dflash_select_req, "dflash_select_req");
     load_opt(replay_state_updates, "replay_state_updates");
     load_opt(get_device, "get_device");
     load_opt(get_device_count, "get_device_count");
@@ -928,8 +930,8 @@ bool Qwen4PleTableIsStaged() {
 #if defined(_WIN32)
   bool pin_ple = false;
   // Auto-pin the PLE table on Windows when the host has ample free physical RAM (>= 36 GiB total and >= 24 GiB
-  // available), eliminating per-round CPU PLE page-fault stalls during decode and prefill (matches Linux/Basalt
-  // --ple-io ram). Smaller-RAM hosts remain staged unless ORT_QWEN4_PIN_PLE=1 is set explicitly.
+  // available), eliminating per-round CPU PLE page-fault stalls during decode and prefill (matching Linux).
+  // Smaller-RAM hosts remain staged unless ORT_QWEN4_PIN_PLE=1 is set explicitly.
   MEMORYSTATUSEX ms{};
   ms.dwLength = sizeof(ms);
   if (GlobalMemoryStatusEx(&ms) &&
