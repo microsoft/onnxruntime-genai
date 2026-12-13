@@ -18,3 +18,8 @@ reload and a failed handoff retry on the same model.
 An exited-loader-to-new-worker case also overwrites path-backed graph buffers
 after model creation, checking that session recreation uses package files rather
 than the no-longer-valid borrowed data.
+
+CI runs four telemetry smoke tests. Run the complete regression suite with
+`python -m pytest -q test_telemetry.py`, or pass `--telemetry-tests full` to
+`test_onnxruntime_genai.py`. Manual Windows/Linux CPU x64 workflows and the
+macOS CPU pipeline expose the same `telemetry_tests` selection.
