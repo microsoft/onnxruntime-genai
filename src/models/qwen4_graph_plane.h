@@ -157,6 +157,7 @@ struct Qwen4Plane {
   // The destructor does not call it: it detaches from the module, which releases that state when the last loader goes.
   void (*release_ple_workspace)(void){};
   Qwen4PlaneDflashSelectFn dflash_select{};
+  Qwen4PlaneDflashSelectReqFn dflash_select_req{};
   Qwen4PlaneReplayStateUpdatesFn replay_state_updates{};
   Qwen4PlaneGetDeviceFn get_device{};
   Qwen4PlaneGetDeviceCountFn get_device_count{};

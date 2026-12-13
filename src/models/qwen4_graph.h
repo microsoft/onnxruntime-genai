@@ -1046,6 +1046,7 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   // Per-extra-row verify cost (thousandths of a single-row step) the device draft-length selector trades acceptance
   // against; 0 keeps the selector's built-in default.
   static constexpr int kDefaultVerifyRowCostMilli = 120;
+  static constexpr int kDefaultFullGpuVerifyRowCostMilli = 50;
   int active_rows_cost_milli_{0};
   bool active_rows_inflight_{false};
   using RegisterHostReadyFn = int (*)(const void* input, const uint32_t* ready);

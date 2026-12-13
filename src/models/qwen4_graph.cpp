@@ -1663,8 +1663,9 @@ void Qwen4GraphEngine::ConfigureActiveVerifyRows() {
   int floor_rows = 0;
   int margin = 2;
   const std::string cost_env = GetQwen4Env("VERIFY_ROW_COST");
+  const bool auto_full_gpu = !offload_enabled && plane_.dflash_select_req != nullptr;
   if (lower.empty() || lower == "auto") {
-    if (!offload_enabled && cost_env.empty()) return;
+    if (!offload_enabled && !auto_full_gpu && cost_env.empty()) return;
     // Every extra verify row adds distinct experts to read from VRAM/DRAM, so the score-based selector
     // may trim a window down when the drafter is unsure.
     floor_rows = 2;
@@ -1675,14 +1676,14 @@ void Qwen4GraphEngine::ConfigureActiveVerifyRows() {
     if (floor_rows < 2 || floor_rows >= verify_rows_) return;
   }
   const auto& configured_margin = model_.config_->model.qwen4_graph.verify_active_rows_margin;
-  if (configured_margin.has_value()) {
-    margin = *configured_margin;
-  } else if (const std::string margin_env = GetQwen4Env("VERIFY_ACTIVE_ROWS_MARGIN"); !margin_env.empty()) {
+  if (const std::string margin_env = GetQwen4Env("VERIFY_ACTIVE_ROWS_MARGIN"); !margin_env.empty()) {
     margin = std::max(0, std::atoi(margin_env.c_str()));
+  } else if (offload_enabled && configured_margin.has_value()) {
+    margin = *configured_margin;
   }
   // A margin of verify_rows_ already lifts the cap; a larger one could only overflow the feedback sum.
   margin = std::min(margin, verify_rows_);
-  active_rows_cost_milli_ = offload_enabled ? kDefaultVerifyRowCostMilli : 0;
+  active_rows_cost_milli_ = offload_enabled ? kDefaultVerifyRowCostMilli : kDefaultFullGpuVerifyRowCostMilli;
   if (!cost_env.empty()) {
     active_rows_cost_milli_ = std::clamp(static_cast<int>(std::atof(cost_env.c_str()) * 1000.0 + 0.5), 0, 4095);
   }
@@ -4154,7 +4155,7 @@ void Qwen4GraphEngine::EnqueueFold() {
   if (force_reject_) ForceRejectDraft();
   ledger_.RequireRoom(verify_rows_, "the next verify step");
   EnsureStoreKvCapacity(ledger_.Length() + static_cast<size_t>(verify_rows_) + 16);
-  if (active_rows_inflight_) {
+  if (active_rows_inflight_ && active_rows_margin_ > 0) {
     // Capture the final selected row count (after dflash_select and any suffix-draft override) before RunTarget
     // publishes the cycle record so WaitCycleSlot reads the actual selected count without an extra sync stall.
     plane_.Check(plane_.memcpy_d2h(stage_host_ + 16,
@@ -4489,7 +4490,26 @@ void Qwen4GraphEngine::DraftSlot(int slot, const uint8_t* features, size_t rows,
   if (propose) {
     slot_draft_shared_[slot] = false;
     if (plane_.dflash_select) {
-      if (slot == 0 && active_verify_rows_ > 0 && !run_hints_.InWarmup() && !force_reject_) {
+      const bool want_adaptive = (slot == 0 && active_verify_rows_ > 0 && !run_hints_.InWarmup() && !force_reject_);
+      if (plane_.dflash_select_req) {
+        int64_t packed_req = 0;
+        if (want_adaptive) {
+          packed_req = -((static_cast<int64_t>(active_rows_cost_milli_ & 0xFFF) << 16) |
+                         static_cast<int64_t>((active_rows_floor_ << 8) | (active_verify_rows_ & 0xFF)));
+          if (active_rows_margin_ > 0) stage_host_[16] = 0;
+          active_rows_inflight_ = true;
+        } else if (slot == 0 && active_rows_inflight_) {
+          packed_req = 1;
+          active_rows_inflight_ = false;
+        }
+        plane_.Check(plane_.dflash_select_req(stream_, dflash_->CandidateIds().GetRawData(),
+                                              dflash_->Scores().GetRawData(), ctl_slot(slot),
+                                              verify_rows_ - 1, model_.config_->model.dflash2.selector_top_k,
+                                              packed_req),
+                     "select DFlash drafts on device");
+        return;
+      }
+      if (want_adaptive) {
         const int64_t packed_req = -((static_cast<int64_t>(active_rows_cost_milli_ & 0xFFF) << 16) |
                                      static_cast<int64_t>((active_rows_floor_ << 8) | (active_verify_rows_ & 0xFF)));
         stage_host_[15] = packed_req;
@@ -4505,6 +4525,7 @@ void Qwen4GraphEngine::DraftSlot(int slot, const uint8_t* features, size_t rows,
                    "select DFlash drafts on device");
       return;
     }
+    if (slot == 0 && active_rows_inflight_) ClearActiveVerifyRowsAsync();
     if (drafts.size() != 1 || drafts[0].size() != size_t(verify_rows_ - 1))
       throw std::runtime_error("DFlash experiment returned an incomplete proposal");
     constexpr int slots[7] = {2, 8, 9, 10, 11, 12, 13};
@@ -4512,6 +4533,8 @@ void Qwen4GraphEngine::DraftSlot(int slot, const uint8_t* features, size_t rows,
       const int64_t d = drafts[0][i];
       WriteCtlSlot(slot, slots[i], {&d, 1});
     }
+  } else if (slot == 0 && active_rows_inflight_) {
+    ClearActiveVerifyRowsAsync();
   }
 }
 
@@ -4608,9 +4631,9 @@ Qwen4CycleRecord Qwen4GraphEngine::WaitCycleSlot(int slot_idx) {
     }
   }
   std::atomic_thread_fence(std::memory_order_acquire);
-  const bool had_active_rows = (slot_idx == 0) && active_rows_inflight_;
+  const bool had_active_rows = (slot_idx == 0) && active_rows_inflight_ && (active_rows_margin_ > 0);
   const int64_t selected_raw = had_active_rows ? *static_cast<volatile const int64_t*>(stage_host_ + 16) : 0;
-  if (slot_idx == 0) ClearActiveVerifyRowsAsync();
+  if (slot_idx == 0 && !plane_.dflash_select_req) ClearActiveVerifyRowsAsync();
   Qwen4CycleRecord result;
   const uint64_t raw1 = static_cast<uint64_t>(record[1]);
   const uint64_t raw2 = static_cast<uint64_t>(record[2]);

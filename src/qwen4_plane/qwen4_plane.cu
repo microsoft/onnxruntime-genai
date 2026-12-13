@@ -3817,9 +3817,11 @@ extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_prep_batched(void* s, const void* 
 }
 
 __global__ void DflashSelect(const int32_t* candidates, const float* scores, i64* control,
-                             int drafts, int top_k) {
+                             int drafts, int top_k, i64 packed_req) {
   const int slots[] = {2, 8, 9, 10, 11, 12, 13};
-  const i64 raw_req = control[QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD];
+  const i64 raw_req = (packed_req < 0)
+                          ? packed_req
+                          : (packed_req == 0 ? control[QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD] : static_cast<i64>(0));
   // Packed request (negated): bits 0..7 cap, 8..15 floor, 16..27 per-row verify cost in thousandths of a row-1 step.
   const int cost_milli = raw_req < 0 ? static_cast<int>(((-raw_req) >> 16) & 0xFFF) : 0;
   const float row_cost = cost_milli > 0 ? 0.001f * static_cast<float>(cost_milli) : 0.065f;
@@ -3876,19 +3878,29 @@ __global__ void DflashSelect(const int32_t* candidates, const float* scores, i64
       if (chosen > cap_t) chosen = cap_t;
     }
     control[QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD] = static_cast<i64>(chosen);
+  } else if (packed_req > 0) {
+    control[QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD] = 0;
   }
 }
 
-extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_dflash_select(
+extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_dflash_select_req(
     void* stream, const void* candidates, const void* scores,
-    void* control, int drafts, int top_k) {
+    void* control, int drafts, int top_k, int64_t packed_req) {
   if (!candidates || !scores || !control || drafts < 1 || drafts > 7 || top_k < 1)
     return static_cast<int>(cudaErrorInvalidValue);
   BeginLaunch();
   DflashSelect<<<1, 1, 0, static_cast<cudaStream_t>(stream)>>>(
       static_cast<const int32_t*>(candidates), static_cast<const float*>(scores),
-      static_cast<i64*>(control), drafts, top_k);
+      static_cast<i64*>(control), drafts, top_k, static_cast<i64>(packed_req));
   return LaunchStatus();
+}
+static_assert(std::is_same<decltype(&qwen4_plane_dflash_select_req), Qwen4PlaneDflashSelectReqFn>::value,
+              "qwen4_plane_dflash_select_req must match Qwen4PlaneDflashSelectReqFn");
+
+extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_dflash_select(
+    void* stream, const void* candidates, const void* scores,
+    void* control, int drafts, int top_k) {
+  return qwen4_plane_dflash_select_req(stream, candidates, scores, control, drafts, top_k, 0);
 }
 static_assert(std::is_same<decltype(&qwen4_plane_dflash_select), Qwen4PlaneDflashSelectFn>::value,
               "qwen4_plane_dflash_select must match Qwen4PlaneDflashSelectFn");

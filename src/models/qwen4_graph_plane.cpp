@@ -241,6 +241,7 @@ Qwen4Plane::Qwen4Plane(const std::filesystem::path& path) {
     load_opt(unset_ple_host_params, "unset_ple_host_params");
     load_opt(release_ple_workspace, "release_ple_workspace");
     load_opt(dflash_select, "dflash_select");
+    load_opt(dflash_select_req, "dflash_select_req");
     load_opt(replay_state_updates, "replay_state_updates");
     load_opt(get_device, "get_device");
     load_opt(get_device_count, "get_device_count");
@@ -380,6 +381,7 @@ Qwen4Plane::Qwen4Plane(const std::filesystem::path& path) {
     load_opt(unset_ple_host_params, "unset_ple_host_params");
     load_opt(release_ple_workspace, "release_ple_workspace");
     load_opt(dflash_select, "dflash_select");
+    load_opt(dflash_select_req, "dflash_select_req");
     load_opt(replay_state_updates, "replay_state_updates");
     load_opt(get_device, "get_device");
     load_opt(get_device_count, "get_device_count");
