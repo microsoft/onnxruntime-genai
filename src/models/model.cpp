@@ -939,15 +939,10 @@ void EnsureDeviceOrtInit(DeviceInterface& device, const Config& config) {
   Config::ProviderOptions init_session_provider_options{provider_name, {}};
 
   // Look up the user-supplied provider options entry for this provider (if any),
-  // then let the EP shape the trivial-model init session options. Most EPs use
-  // the default no-op; WebGPU forwards global/singleton options and QNN injects
-  // the QnnHtpShared allocator gating option.
-  const auto& user_provider_options_list = config.model.decoder.session_options.provider_options;
-  const auto user_provider_options_it = std::find_if(
-      user_provider_options_list.begin(), user_provider_options_list.end(),
-      [&provider_name](const Config::ProviderOptions& po) { return po.name == provider_name; });
+  // preferring decoder session_options only while that provider is active there
+  // and falling back to encoder session_options for hybrid encoder-decoder models.
   const Config::ProviderOptions* user_provider_options =
-      user_provider_options_it != user_provider_options_list.end() ? &*user_provider_options_it : nullptr;
+      FindInitSessionProviderOptions(config, provider_name);
   if (user_provider_options)
     init_session_provider_options.device_filtering_options = user_provider_options->device_filtering_options;
 
@@ -1291,7 +1286,7 @@ void Model::AddGgufInitializers(OrtSessionOptions& session_options) {
     }
   }
 
-  auto cpu_memory_info = OrtMemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeCPU);
+  auto cpu_memory_info = OrtMemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeDefault);
   std::vector<std::string> ext_names;
   ext_names.reserve(gguf_cfg.tensors.size());
   std::vector<std::unique_ptr<OrtValue>> ext_values;
