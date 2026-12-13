@@ -829,8 +829,8 @@ def test_lfm3_refuses_configs_it_cannot_export(config_kwargs, error, message):
         ("cpu", ir.DataType.FLOAT, None),
         ("cuda", ir.DataType.FLOAT16, None),
         ("webgpu", ir.DataType.FLOAT16, None),
-        ("cuda", ir.DataType.FLOAT, "selects Attention"),
-        ("dml", ir.DataType.FLOAT, "selects Attention"),
+        ("cuda", ir.DataType.FLOAT, "selects MultiHeadAttention"),
+        ("dml", ir.DataType.FLOAT, "selects MultiHeadAttention"),
         ("cpu", ir.DataType.FLOAT16, "selects MultiHeadAttention"),
         # DML's GroupQueryAttention ignores local_window_size.
         ("dml", ir.DataType.FLOAT16, "DML"),
@@ -917,7 +917,7 @@ def test_d1_export_reads_later_tokens_where_a_causal_export_cannot(tmp_path):
         ("cuda", ir.DataType.FLOAT16, {"use_paged_attention": True}, "PagedAttention"),
         ("cpu", ir.DataType.FLOAT, {"exclude_embeds": True}, "exclude_embeds=true is not supported"),
         # The same refusals as LFM3 text.
-        ("cuda", ir.DataType.FLOAT, {}, "selects Attention"),
+        ("cuda", ir.DataType.FLOAT, {}, "selects MultiHeadAttention"),
         ("cpu", ir.DataType.FLOAT16, {}, "selects MultiHeadAttention"),
     ],
 )

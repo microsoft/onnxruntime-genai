@@ -59,6 +59,10 @@ class LFM3AudioEncoder(LFM2Model):
     def make_causal_conv_state_at_last_real_token(self, name, **kwargs):
         pass
 
+    def has_kv_cache(self):
+        # The encoder reads no past and nothing reads its presents, so packed Attention may serve it.
+        return False
+
     def make_key_value_cache_names(self, layer_id):
         # Unread, but CUDA's GroupQueryAttention requires the presents and on CPU they select the tiled kernel
         present = f"/model/layers.{layer_id}/attn/present"
