@@ -986,6 +986,9 @@ struct Config {
       size_t max_scheduled_tokens{2048};                     // Maximum tokens in one dynamically batched model run.
       std::optional<bool> prefix_caching;
       std::optional<size_t> max_snapshots;  // Optional shared Engine-wide snapshot count limit.
+      // Token granularity of the Generator API prompt prefix cache; defaults to block_size. The Engine's
+      // paged prefix cache always shares whole blocks.
+      std::optional<size_t> prefix_cache_granularity;
       struct SnapshotCache {
         size_t vram_bytes{};
         size_t ram_bytes{};

@@ -5,11 +5,13 @@
 #include <any>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "../engine/prefix_snapshot_cache.h"
@@ -74,6 +76,8 @@ class StateCheckpointDescription {
 
   explicit StateCheckpointDescription(const void* owner) : owner_{owner} {}
   void BindBuffer(std::string name, std::function<Buffer()> view);
+  void BindTensor(std::string name, std::function<OrtValue*()> tensor,
+                  StateCheckpointLayout layout = {});
   void BindTensors(std::map<std::string, std::unique_ptr<OrtValue>>& tensors, DeviceInterface* device);
 
   template <typename T>
@@ -90,9 +94,15 @@ class StateCheckpointDescription {
 
   bool Capture(const std::shared_ptr<Snapshot>& snapshot, PrefixSnapshotCache& storage,
                DeviceInterface* device, size_t length, std::string_view component) const;
-  void Restore(const Snapshot& snapshot, DeviceInterface* device) const;
+  // Plain sequence buffers (KV caches) may have a different sequence capacity than at capture; their rows
+  // are copied at the destination's stride. A nonzero `length` copies only the sequence rows before that
+  // position, for a caller that rewinds the state to `length` right after the restore.
+  void Restore(const Snapshot& snapshot, DeviceInterface* device, size_t length = 0) const;
 
  private:
+  friend class StateCheckpointCache;
+  std::vector<Buffer> PrepareSnapshot(const std::shared_ptr<Snapshot>& snapshot, size_t length) const;
+
   struct Binding {
     std::string name;
     std::function<Buffer()> view;
@@ -114,17 +124,49 @@ class StateCheckpointDescription {
 
 class StateCheckpointCache {
  public:
+  // Prefill policies whose snapshots cannot substitute for each other. The live sequence capacity
+  // (max_length) is not part of it: restores copy KV rows at the destination's stride.
+  enum class RopeRegime { kNone,
+                          kShort,
+                          kLong };  // LongRoPE rotary factors that produced the KV.
+  struct Compatibility {
+    constexpr Compatibility(size_t chunk = 0, RopeRegime regime = RopeRegime::kNone)
+        : chunk_size{chunk}, rope_regime{regime} {}
+    size_t chunk_size;
+    RopeRegime rope_regime;
+    bool operator==(const Compatibility& other) const {
+      return chunk_size == other.chunk_size && rope_regime == other.rope_regime;
+    }
+  };
   struct Entry : StateCheckpointDescription::Snapshot {
     std::vector<int32_t> tokens;
+    Compatibility compatibility{};
+    bool exact_match_only{};
     std::span<const int32_t> Tokens() const { return tokens; }
     bool IsResident() const { return state == PrefixSnapshotCache::State::Resident; }
   };
   StateCheckpointCache(std::shared_ptr<PrefixSnapshotCache> storage, size_t granularity,
                        std::string component = "native");
-  std::shared_ptr<Entry> Find(std::span<const int32_t> tokens);
+  size_t Granularity() const { return granularity_; }
+  std::shared_ptr<Entry> Find(std::span<const int32_t> tokens, Compatibility compatibility = {});
+  // Returns the entry sharing the longest common prefix with `tokens` (at least `min_tokens`) and that length.
+  // Entries longer than `max_entry_tokens` are skipped, so their restored control state fits the destination.
+  std::pair<std::shared_ptr<Entry>, size_t> FindLongestCommonPrefix(
+      std::span<const int32_t> tokens, Compatibility compatibility, size_t min_tokens,
+      size_t max_entry_tokens = std::numeric_limits<size_t>::max());
   void Capture(std::span<const int32_t> tokens, const StateCheckpointDescription& description,
-               DeviceInterface* device);
-  void Restore(const Entry& entry, const StateCheckpointDescription& description, DeviceInterface* device);
+               DeviceInterface* device, Compatibility compatibility = {});
+  // `matched_tokens` counts the restored tokens the caller keeps (it must rewind to them); zero means the
+  // whole entry. Only the kept KV rows are copied.
+  void Restore(const Entry& entry, const StateCheckpointDescription& description, DeviceInterface* device,
+               size_t matched_tokens = 0);
+  // Experimental, explicit CPU KV persistence. The caller supplies an identity covering the model,
+  // effective configuration and runtime/build. Records are immutable and imports require the full prefix.
+  bool Save(const std::filesystem::path& directory, std::string_view identity,
+            std::span<const int32_t> tokens, DeviceInterface* device, Compatibility compatibility = {});
+  bool Load(const std::filesystem::path& directory, std::string_view identity,
+            std::span<const int32_t> tokens, const StateCheckpointDescription& description,
+            DeviceInterface* device, size_t max_file_bytes, Compatibility compatibility = {});
   const PrefixCacheMetrics& Metrics() const { return metrics_; }
 
  private:

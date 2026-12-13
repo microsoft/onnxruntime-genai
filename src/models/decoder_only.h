@@ -42,6 +42,9 @@ struct DecoderOnly_Model : Model {
   std::once_flag cpu_engram_init_;
   std::string rope_context_input_;
   int original_context_length_{};
+  // Total length from which LongRoPE exports use their long rotary factors (0: one regime). Exports without
+  // the explicit rope context input select the regime from each run's attention-mask length.
+  int rope_switch_length_{};
 };
 
 struct DecoderOnly_State : State {
@@ -53,11 +56,14 @@ struct DecoderOnly_State : State {
   DeviceSpan<float> Run(int total_length, DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> next_indices) override;
   DeviceSpan<float> Run(int total_length, DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> next_indices,
                         bool all_tokens_valid);
+  void RunPrefill(int total_length, DeviceSpan<int32_t>& next_tokens) override;
 
   void RewindTo(size_t index) override;
   void ValidateRewindTo(size_t index) const override;
 
   void SnapshotState(size_t position) override;
+  std::unique_ptr<StateCheckpointDescription> DescribeCheckpoint() override;
+  bool SupportsCheckpointRewind() const override { return !recurrent_state_ && !ple_state_; }
 
   bool HasCroppableRecurrentState() const override;
   bool CropRequiresSnapshot() const override {
@@ -72,11 +78,17 @@ struct DecoderOnly_State : State {
   // e.g. the MTP self-speculative head). No-op if the model has no hidden_states input.
   void SetHiddenStates(OrtValue* hidden_states) override;
   OrtValue* GetRotaryPositionIds() override { return position_inputs_->GetRotaryPositionIds(); }
+  // Rope context for runs of an explicit-contract LongRoPE prompt that end before it does, so each run uses
+  // the regime of the whole prompt; 0 uses each run's own total length.
+  void SetPrefillRopeContext(int length) { prefill_rope_context_ = length; }
   void SetRotaryPositionIds(OrtValue* positions) override { position_inputs_->SetRotaryPositionIds(positions); }
 
  private:
+  DeviceSpan<float> RunImpl(int total_length, DeviceSpan<int32_t>& next_tokens,
+                            DeviceSpan<int32_t> next_indices, bool all_tokens_valid, bool extract_logits);
   DeviceSpan<float> RunWithChunking(int total_length, DeviceSpan<int32_t>& next_tokens,
-                                    DeviceSpan<int32_t> next_indices, size_t chunk_size, bool all_tokens_valid);
+                                    DeviceSpan<int32_t> next_indices, size_t chunk_size, bool all_tokens_valid,
+                                    bool extract_logits);
 
   void UpdateInputsOutputs(DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> beam_indices, int total_length);
 
@@ -95,6 +107,8 @@ struct DecoderOnly_State : State {
   std::unique_ptr<EngramState> engram_state_;
   std::unique_ptr<Embeddings> engram_embeddings_;
   ExtraInputs extra_inputs_{*this};
+  bool checkpoint_extra_inputs_{};
+  int prefill_rope_context_{};
 };
 
 }  // namespace Generators

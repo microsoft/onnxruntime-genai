@@ -23,15 +23,41 @@ class PrefixCheckpointIndex {
  public:
   // Borrowed until the next index mutation. Lookup neither leases nor touches storage.
   const Entry* Find(std::span<const int32_t> tokens) const {
+    return Find(tokens, [](const Entry&) { return true; });
+  }
+
+  template <typename Compatible>
+  const Entry* Find(std::span<const int32_t> tokens, Compatible&& compatible) const {
     const Entry* best = nullptr;
     for (const auto& entry : entries_) {
       const auto prefix = entry.Tokens();
-      if (entry.IsResident() && !prefix.empty() && prefix.size() <= tokens.size() &&
+      if (entry.IsResident() && compatible(entry) && !prefix.empty() && prefix.size() <= tokens.size() &&
           (!best || prefix.size() > best->Tokens().size()) &&
           std::equal(prefix.begin(), prefix.end(), tokens.begin()))
         best = &entry;
     }
     return best;
+  }
+
+  // Returns the compatible entry sharing the most leading tokens with `tokens`, and that count. Unlike Find,
+  // the entry may extend past the divergence point; callers must discard the state beyond the returned count.
+  template <typename Compatible>
+  std::pair<const Entry*, size_t> FindLongestCommonPrefix(std::span<const int32_t> tokens,
+                                                          Compatible&& compatible) const {
+    const Entry* best = nullptr;
+    size_t best_length = 0;
+    for (const auto& entry : entries_) {
+      if (!entry.IsResident() || !compatible(entry)) continue;
+      const auto prefix = entry.Tokens();
+      const size_t limit = std::min(prefix.size(), tokens.size());
+      const size_t length = static_cast<size_t>(
+          std::mismatch(prefix.begin(), prefix.begin() + limit, tokens.begin()).first - prefix.begin());
+      if (length > best_length) {
+        best = &entry;
+        best_length = length;
+      }
+    }
+    return {best, best_length};
   }
 
   size_t Prune() {

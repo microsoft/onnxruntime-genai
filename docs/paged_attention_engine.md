@@ -612,6 +612,51 @@ bounded-pool checks on the intended GPU stack, see
 compares exact greedy output against cache-disabled references and checks
 post-release reuse progress independently of timing.
 
+### Generator prompt prefix cache
+
+The classic `Generator` reuses prompt prefixes through a Model-scoped `StateCheckpointCache` when
+`prefix_caching` and a snapshot policy are configured under `engine.dynamic_batching`. On a fresh
+prompt it captures the decoder state at the last cache boundary before the final prompt token and,
+for rewindable KV states, restores the longest cached common prefix of a later prompt (at least
+`min(32, granularity)` tokens, leaving the final token to compute logits) before prefilling the rest.
+
+```json
+{
+  "engine": {
+    "dynamic_batching": {
+      "prefix_caching": true,
+      "max_snapshots": 8,
+      "prefix_cache_granularity": 64,
+      "snapshot_cache": {"ram_bytes": 1073741824}
+    }
+  }
+}
+```
+
+`prefix_cache_granularity` sets the capture boundary and defaults to `block_size`, so the Engine page
+size is unchanged when it is tuned. Prompts no longer than the granularity are not cached. A smaller
+value reuses finer prefixes and caches shorter prompts, but each unique prompt copies its state into
+a snapshot and evicts sooner from the same count and byte budgets; a larger value captures less often
+and leaves up to one granularity of a shared prefix to recompute. The value is read when the Model's
+cache is first created.
+
+Entries are shared across `search.max_length`: a restore copies the cached rows into the live buffer
+whatever its capacity, and skips entries longer than that capacity. `search.chunk_size` only splits
+the arithmetic of rewindable KV states, so their entries are shared across chunk sizes; recurrent or
+non-rewindable states keep entries per chunk size. Different chunking can still change floating-point
+rounding, so qualify bitwise parity on the target package rather than assuming it.
+
+Phi3 LongRoPE models key entries by rotary regime: prompts of at least the switch length (4,097 tokens
+for `phi3`/`phimoe`, 8,193 for `phi3small`, `original_context_length + 1` for exports with an explicit
+`rope_context_length` input) use the long factors, shorter prompts the short ones, and neither reuses
+the other's KV. Exports with the explicit input receive the full prompt length as the rope context of
+every prefill run. Older exports select the regime from each run's total length, so in the long regime
+no prefill run ends before the switch; a cache boundary below the switch is captured by computing to
+the switch and rewinding. Chunked prefill of such prompts likewise extends the first chunk to the
+switch. A short prompt that decodes past the switch is still replayed from position zero. For older
+exports that replay is a long-regime prompt, so it can restore and capture long-regime entries; the
+explicit-input replay bypasses the cache.
+
 Without dynamic batching, the engine uses the older static batching path. Static batching allocates and advances a batch as a unit. It does not use the transaction flow described below.
 
 ## Decoder state manifest

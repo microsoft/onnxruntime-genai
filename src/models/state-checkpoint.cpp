@@ -24,7 +24,24 @@ std::unique_ptr<OrtValue> ByteView(DeviceInterface* device, void* address, size_
       std::array<int64_t, 1>{static_cast<int64_t>(bytes)}, ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8);
 }
 
+// One row per position, so a prefix of rows is a prefix of positions in any capacity.
+bool IsResizableSequence(const StateCheckpointLayout& layout) {
+  return layout.kind == StateCheckpointLayout::Kind::Sequence && layout.compression == 1 &&
+         layout.extra_rows == 0 && !layout.clamp;
+}
+
+bool SameShapeExceptAxis(std::span<const int64_t> left, std::span<const int64_t> right, size_t axis) {
+  if (left.size() != right.size() || axis >= left.size()) return false;
+  for (size_t i = 0; i < left.size(); ++i)
+    if (i != axis && left[i] != right[i]) return false;
+  return true;
+}
+
 }  // namespace
+
+std::unique_ptr<StateCheckpointDescription> State::DescribeCheckpoint() {
+  return nullptr;
+}
 
 std::vector<PrefixSnapshotCache::Entry::Range> StateCheckpointLayout::Ranges(
     std::span<const int64_t> shape, size_t element_bytes, size_t tensor_bytes,
@@ -69,14 +86,26 @@ void StateCheckpointDescription::BindBuffer(std::string name, std::function<Buff
   bindings_.push_back({std::move(name), std::move(view)});
 }
 
+void StateCheckpointDescription::BindTensor(
+    std::string name, std::function<OrtValue*()> tensor, StateCheckpointLayout layout) {
+  BindBuffer(std::move(name), [tensor = std::move(tensor), layout] {
+    auto* value = tensor();
+    if (!value) throw std::runtime_error("Checkpoint tensor is not allocated.");
+    const auto info = value->GetTensorTypeAndShapeInfo();
+    const auto type = info->GetElementType();
+    return Buffer{static_cast<uint8_t*>(value->GetTensorMutableRawData()),
+                  Multiply(info->GetElementCount(), Ort::SizeOf(type)),
+                  info->GetShape(), type, layout};
+  });
+}
+
 void StateCheckpointDescription::BindTensors(
     std::map<std::string, std::unique_ptr<OrtValue>>& tensors, DeviceInterface* device) {
   groups_.push_back({&tensors, device});
 }
 
-bool StateCheckpointDescription::Capture(
-    const std::shared_ptr<Snapshot>& snapshot, PrefixSnapshotCache& storage,
-    DeviceInterface* device, size_t length, std::string_view component) const {
+std::vector<StateCheckpointDescription::Buffer> StateCheckpointDescription::PrepareSnapshot(
+    const std::shared_ptr<Snapshot>& snapshot, size_t length) const {
   if (!snapshot || snapshot->state != PrefixSnapshotCache::State::Empty || !snapshot->buffers.empty())
     throw std::invalid_argument("State checkpoint must be empty before capture.");
   snapshot->owner = owner_;
@@ -109,6 +138,13 @@ bool StateCheckpointDescription::Capture(
     }
   }
   for (const auto& value : values_) snapshot->values.push_back(value.capture());
+  return sources;
+}
+
+bool StateCheckpointDescription::Capture(
+    const std::shared_ptr<Snapshot>& snapshot, PrefixSnapshotCache& storage,
+    DeviceInterface* device, size_t length, std::string_view component) const {
+  const auto sources = PrepareSnapshot(snapshot, length);
   if (!storage.Allocate(snapshot, device, component)) return false;
   try {
     for (size_t i = 0; i < sources.size(); ++i) {
@@ -125,7 +161,7 @@ bool StateCheckpointDescription::Capture(
   return true;
 }
 
-void StateCheckpointDescription::Restore(const Snapshot& snapshot, DeviceInterface* device) const {
+void StateCheckpointDescription::Restore(const Snapshot& snapshot, DeviceInterface* device, size_t length) const {
   if (snapshot.owner != owner_ || snapshot.state != PrefixSnapshotCache::State::Resident ||
       snapshot.values.size() != values_.size() || snapshot.binding_count != bindings_.size() ||
       snapshot.group_count != groups_.size())
@@ -171,10 +207,29 @@ void StateCheckpointDescription::Restore(const Snapshot& snapshot, DeviceInterfa
                                       [&](const Binding& candidate) { return candidate.name == saved.name; });
     if (binding == bindings_.end()) throw std::runtime_error("Missing checkpoint state binding.");
     auto buffer = binding->view();
-    if (buffer.shape != saved.shape || buffer.type != saved.type ||
-        buffer.bytes != saved.bytes || !(buffer.layout == saved.layout) ||
+    if (buffer.type != saved.type || !(buffer.layout == saved.layout) ||
         !buffer.address || buffer.first_position < saved.first_position)
       throw std::runtime_error("Incompatible checkpoint state buffer.");
+    const bool resizable = IsResizableSequence(buffer.layout) && buffer.first_position == saved.first_position;
+    size_t rows = saved.rows;
+    if (resizable && length != 0)
+      rows = std::min(rows, length > saved.first_position ? length - saved.first_position : 0);
+    if (buffer.shape != saved.shape || buffer.bytes != saved.bytes || rows != saved.rows) {
+      if (!resizable || !SameShapeExceptAxis(buffer.shape, saved.shape, buffer.layout.axis))
+        throw std::runtime_error("Incompatible checkpoint state buffer.");
+      if (rows > static_cast<size_t>(buffer.shape[buffer.layout.axis]))
+        throw std::runtime_error("Checkpoint state exceeds the destination's sequence capacity.");
+      // The snapshot packs each outer row's prefix contiguously, independent of the source capacity.
+      const auto target = buffer.layout.Ranges(buffer.shape, Ort::SizeOf(buffer.type), buffer.bytes, rows);
+      if (target.size() != saved.ranges.size())
+        throw std::runtime_error("Incompatible checkpoint state buffer.");
+      std::vector<PrefixSnapshotCache::Entry::Range> ranges;
+      ranges.reserve(target.size());
+      for (size_t i = 0; i < target.size(); ++i)
+        ranges.push_back({saved.ranges[i].offset, target[i].tensor_offset, target[i].bytes});
+      destinations.push_back({std::move(buffer), std::move(ranges)});
+      continue;
+    }
     for (const auto& range : saved.ranges)
       if (range.tensor_offset > buffer.bytes || range.bytes > buffer.bytes - range.tensor_offset)
         throw std::runtime_error("Checkpoint state exceeds its destination.");
@@ -214,24 +269,32 @@ StateCheckpointCache::StateCheckpointCache(std::shared_ptr<PrefixSnapshotCache> 
   if (!storage_ || granularity_ == 0) throw std::invalid_argument("Invalid checkpoint cache policy.");
 }
 
-std::shared_ptr<StateCheckpointCache::Entry> StateCheckpointCache::Find(std::span<const int32_t> tokens) {
+std::shared_ptr<StateCheckpointCache::Entry> StateCheckpointCache::Find(
+    std::span<const int32_t> tokens, Compatibility compatibility) {
   metrics_.evictions += entries_.Prune();
   ++metrics_.lookups;
   metrics_.queried_tokens += tokens.size() / granularity_ * granularity_;
-  const auto* match = entries_.Find(tokens);
+  const auto* match = entries_.Find(tokens, [compatibility](const auto& entry) {
+    return entry.checkpoint->compatibility == compatibility;
+  });
   if (match) ++metrics_.matches;
   return match ? match->checkpoint : nullptr;
 }
 
 void StateCheckpointCache::Capture(std::span<const int32_t> tokens,
-                                   const StateCheckpointDescription& description, DeviceInterface* device) {
+                                   const StateCheckpointDescription& description, DeviceInterface* device,
+                                   Compatibility compatibility) {
   if (tokens.empty() || tokens.size() % granularity_ != 0)
     throw std::runtime_error("Invalid committed checkpoint boundary.");
   device->Synchronize();
   metrics_.evictions += entries_.Prune();
-  if (const auto* existing = entries_.Find(tokens); existing && existing->Tokens().size() == tokens.size()) return;
+  const auto* existing = entries_.Find(tokens, [compatibility](const auto& entry) {
+    return entry.checkpoint->compatibility == compatibility;
+  });
+  if (existing && existing->Tokens().size() == tokens.size()) return;
   entries_.TryPublish(metrics_, [&]() -> std::optional<IndexedEntry> {
     auto entry = std::make_shared<Entry>();
+    entry->compatibility = compatibility;
     entry->tokens.assign(tokens.begin(), tokens.end());
     if (!description.Capture(entry, *storage_, device, tokens.size(), component_)) {
       ++metrics_.retention_refusals;
@@ -243,13 +306,29 @@ void StateCheckpointCache::Capture(std::span<const int32_t> tokens,
   });
 }
 
+std::pair<std::shared_ptr<StateCheckpointCache::Entry>, size_t> StateCheckpointCache::FindLongestCommonPrefix(
+    std::span<const int32_t> tokens, Compatibility compatibility, size_t min_tokens, size_t max_entry_tokens) {
+  metrics_.evictions += entries_.Prune();
+  ++metrics_.lookups;
+  metrics_.queried_tokens += tokens.size();
+  const auto [match, length] = entries_.FindLongestCommonPrefix(tokens, [&](const auto& entry) {
+    const auto& saved = *entry.checkpoint;
+    return saved.compatibility == compatibility && saved.tokens.size() <= max_entry_tokens &&
+           (!saved.exact_match_only ||
+            (saved.tokens.size() <= tokens.size() && std::equal(saved.tokens.begin(), saved.tokens.end(), tokens.begin())));
+  });
+  if (!match || length == 0 || length < min_tokens) return {nullptr, 0};
+  ++metrics_.matches;
+  return {match->checkpoint, length};
+}
+
 void StateCheckpointCache::Restore(const Entry& entry, const StateCheckpointDescription& description,
-                                   DeviceInterface* device) {
-  description.Restore(entry, device);
+                                   DeviceInterface* device, size_t matched_tokens) {
+  description.Restore(entry, device, matched_tokens);
   device->Synchronize();
   storage_->Touch(entry);
   ++metrics_.hits;
-  metrics_.matched_tokens += entry.tokens.size();
+  metrics_.matched_tokens += matched_tokens == 0 ? entry.tokens.size() : std::min(matched_tokens, entry.tokens.size());
 }
 
 }  // namespace Generators

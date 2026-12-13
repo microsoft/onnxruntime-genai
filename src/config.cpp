@@ -3256,6 +3256,10 @@ struct DynamicBatching_Element : JSON::Element {
       const auto parsed_value = SafeDoubleToInt(JSON::Get<double>(value), name);
       if (parsed_value < 0) throw std::out_of_range("max_snapshots must be >= 0");
       v_->max_snapshots = static_cast<size_t>(parsed_value);
+    } else if (name == "prefix_cache_granularity") {
+      const auto parsed_value = SafeDoubleToInt(JSON::Get<double>(value), name);
+      if (parsed_value <= 0) throw std::out_of_range("prefix_cache_granularity must be > 0");
+      v_->prefix_cache_granularity = static_cast<size_t>(parsed_value);
     } else if (name == "dflash2_max_snapshots") {
       const auto parsed_value = SafeDoubleToInt(JSON::Get<double>(value), name);
       if (parsed_value < 0)
