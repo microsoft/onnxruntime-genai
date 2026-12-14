@@ -393,13 +393,15 @@ StepPlanningResult DynamicBatchScheduler::PlanStep(StepPlan& plan) {
   std::vector<size_t> selected_processed_lengths;
   selected_candidates.reserve(plan.requests.size());
   selected_processed_lengths.reserve(plan.requests.size());
-  for (const auto& entry : plan.requests) {
+  for (size_t index = 0; index < plan.requests.size(); ++index) {
+    auto& entry = plan.requests[index];
     const auto candidate_index_value =
         candidate_index.Find(entry.request_id);
     if (!candidate_index_value)
       throw StepPlanningConsistencyError(
           "Cache planning selected an unknown request.");
     const auto& candidate = candidates[*candidate_index_value];
+    entry.scheduling_order = index;
     selected_candidates.push_back(candidate.budget);
     selected_processed_lengths.push_back(
         candidate.processed_sequence_length);
@@ -414,6 +416,7 @@ StepPlanningResult DynamicBatchScheduler::PlanStep(StepPlan& plan) {
   }
   std::vector<size_t> token_counts;
   std::vector<bool> chunk_service;
+  // Also runs after capacity planning drops drafts, so both allocations keep the media boundary.
   const auto allocate_token_budget = [&] {
     try {
       token_counts = AllocateDecodeFirstTokenBudget(
@@ -421,21 +424,24 @@ StepPlanningResult DynamicBatchScheduler::PlanStep(StepPlan& plan) {
     } catch (const std::invalid_argument& error) {
       throw StepPlanningConsistencyError(error.what());
     }
+    for (const auto& entry : plan.requests) {
+      if (entry.is_prefill && !entry.request->Media().empty() &&
+          cache_manager_->PrefixCachingEnabled()) {
+        // Use the furthest complete block within the actual budget, retaining progress when no
+        // boundary fits. Hybrid targets can then publish a checkpoint without block-sized forwards.
+        const auto start = selected_processed_lengths[entry.scheduling_order];
+        auto& token_count = token_counts[entry.scheduling_order];
+        const auto end = start + token_count;
+        const auto boundary = end - end % dynamic_batching.block_size;
+        if (boundary > start)
+          token_count = boundary - start;
+      }
+    }
   };
   allocate_token_budget();
 
   for (size_t index = 0; index < plan.requests.size(); ++index) {
     auto& entry = plan.requests[index];
-    if (entry.is_prefill && !entry.request->Media().empty() &&
-        cache_manager_->PrefixCachingEnabled()) {
-      // Use the furthest complete block within the actual budget, retaining progress when no
-      // boundary fits. Hybrid targets can then publish a checkpoint without block-sized forwards.
-      const auto end = selected_processed_lengths[index] + token_counts[index];
-      const auto boundary = end - end % dynamic_batching.block_size;
-      if (boundary > selected_processed_lengths[index])
-        token_counts[index] = boundary - selected_processed_lengths[index];
-    }
-    entry.scheduling_order = index;
     entry.unprocessed_token_count = token_counts[index];
     entry.draft_token_count =
         std::min(token_counts[index] - 1, selected_candidates[index].decode_extra_token_count);
