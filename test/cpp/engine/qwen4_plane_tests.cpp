@@ -1796,7 +1796,7 @@ class Qwen4TestPackage {
     WriteFile(embedding_path(), std::string(embedding_table_bytes, '\0'));
   }
 
-  std::filesystem::path ple_path() const { return dir_ / "ple_table.txt"; }
+  std::filesystem::path ple_path() const { return std::filesystem::canonical(dir_) / "ple_table.txt"; }
   std::filesystem::path embedding_path() const { return dir_ / "embedding.onnx.data"; }
   std::filesystem::path plane_path() const { return dir_ / "plane.so"; }
   // The library file the model loads from the package: Windows resolves `plane.so` to its `.dll` sibling.
