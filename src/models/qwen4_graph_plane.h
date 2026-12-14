@@ -360,7 +360,9 @@ bool Qwen4SupportsElasticKv(int device_id);
 void* Qwen4FindCudaEpSymbol(const char* symbol);
 
 // Whether Qwen4PleTable stages the PLE table (the CPU gathers rows into pinned buffers) instead of registering it for
-// zero-copy GPU reads: the default on Windows (ORT_QWEN4_PIN_PLE=1 pins), and with ORT_QWEN4_PIN_PLE=0 elsewhere.
+// zero-copy GPU reads: staged on smaller-RAM Windows hosts unless ORT_QWEN4_PIN_PLE=1 / ORT_QMOE_WIN_PIN_PLE=1 is set
+// (auto-pinned on Windows hosts with >= 36 GiB total and >= 24 GiB available RAM), and pinned elsewhere unless
+// ORT_QWEN4_PIN_PLE=0.
 bool Qwen4PleTableIsStaged();
 
 // Asks the loaded ORT CUDA provider plugin to release tail VMM MoEPacked slots if free VRAM is below
@@ -575,9 +577,10 @@ Qwen4QsaConstantsDescription ParseQwen4QsaConstantsIndex(const std::filesystem::
 // each is mapped read-only and registered with the CUDA driver so that the gather kernel reads it zero-copy over PCIe.
 struct Qwen4PleTable {
   // `table_path` is the description file, `root` the model folder that relative shard paths resolve against (and may not
-  // leave), `capacity` the KV capacity (positions the kernels may write).
+  // leave), `capacity` the KV capacity (positions the kernels may write), `staged` whether the CPU gathers rows into
+  // staged buffers rather than registering shards for zero-copy GPU reads.
   Qwen4PleTable(Qwen4Plane& plane, const std::filesystem::path& table_path, const std::filesystem::path& root,
-                int capacity);
+                int capacity, bool staged = Qwen4PleTableIsStaged());
   ~Qwen4PleTable();
   Qwen4PleTable(const Qwen4PleTable&) = delete;
   Qwen4PleTable& operator=(const Qwen4PleTable&) = delete;

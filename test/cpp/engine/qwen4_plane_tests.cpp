@@ -756,6 +756,27 @@ TEST(Qwen4PleTableTest, Q8_0ShardsUsePackedRowSizesAndRequireCapabilityBeforeMap
       EXPECT_NE(table.params.shard_ptr[1], nullptr);
     }
     EXPECT_TRUE(StubPlaneState::unregistered_ptrs.empty());
+
+    // An explicit staging policy passed by the caller overrides the ambient environment so a single engine decision
+    // governs both binding setup and table allocation.
+    InitCurrentStubPlane(current);
+    {
+      Qwen4PleTable table{current, table_path, dir, 64, /*staged=*/false};
+      EXPECT_EQ(table.params.pad_, QWEN4_PLANE_PLE_PAD_OF_FORMAT(QWEN4_PLANE_PLE_FORMAT_Q8_0));
+      EXPECT_EQ(StubPlaneState::registered_ptrs.size(), 2u);
+    }
+    EXPECT_EQ(StubPlaneState::unregistered_ptrs, StubPlaneState::registered_ptrs);
+  }
+  {
+    ScopedEnvironmentVariable force_pin{"ORT_QWEN4_PIN_PLE", "1"};
+    InitCurrentStubPlane(current);
+    {
+      Qwen4PleTable table{current, table_path, dir, 64, /*staged=*/true};
+      EXPECT_EQ(table.params.pad_,
+                QWEN4_PLANE_PLE_PAD_OF_FORMAT(QWEN4_PLANE_PLE_FORMAT_Q8_0) | QWEN4_PLANE_PLE_STAGED);
+      EXPECT_TRUE(StubPlaneState::registered_ptrs.empty());
+    }
+    EXPECT_TRUE(StubPlaneState::unregistered_ptrs.empty());
   }
 
   std::error_code ec;
@@ -1963,6 +1984,7 @@ TEST_F(Qwen4LegacyPlaneLibraryTest, LoadsWithoutTheOptionalExportsAndReportsNoCa
   EXPECT_EQ(plane_->abi_version(), QWEN4_PLANE_ABI_VERSION);
   EXPECT_EQ(plane_->capabilities, 0ull);
   EXPECT_TRUE(plane_->embed_gather == nullptr);
+  EXPECT_TRUE(plane_->dflash_select_req == nullptr);
   EXPECT_TRUE(plane_->embed_rows != nullptr);
   EXPECT_FALSE(plane_->SupportsMultiGpu());
   EXPECT_EQ(std::filesystem::path{plane_->library_path}, library_path_);
@@ -2592,6 +2614,7 @@ TEST(Qwen4PlaneTest, LoadsBuiltInGenaiCudaLibraryWhenPathIsEmpty) {
   EXPECT_NE(plane->unset_ple_host_params, nullptr);
   EXPECT_NE(plane->release_ple_workspace, nullptr);
   EXPECT_NE(plane->dflash_select, nullptr);
+  EXPECT_NE(plane->dflash_select_req, nullptr);
   EXPECT_NE(plane->replay_state_updates, nullptr);
   EXPECT_TRUE(plane->SupportsMultiGpu());
   EXPECT_NE(plane->enable_peer_access, nullptr);
@@ -7789,6 +7812,190 @@ TEST_F(Qwen4PlaneDflashSelectTest, HighConfidenceScoresStillRespectTheRequestedC
   EXPECT_EQ(run_request(2, 4), 4);
   // When cap allows the full window (floor=2, cap=8), the same peaked scores select all 8 rows.
   EXPECT_EQ(run_request(2, 8), 8);
+}
+
+TEST_F(Qwen4PlaneDflashSelectTest, ScalarRequestsOverrideStaleWord14WithFloorCapAndCost) {
+  ASSERT_TRUE(plane_->dflash_select_req != nullptr) << "the plane library has no dflash_select_req";
+  ASSERT_NE(plane_->capabilities & QWEN4_PLANE_CAP_ACTIVE_VERIFY_ROWS, 0ull);
+  KernelTestDevice device{*plane_};
+  constexpr int kDrafts = 7;
+  constexpr int kTopK = 2;
+  const auto pack_req = [](int floor_rows, int cap_rows, int cost_milli) -> int64_t {
+    return -((static_cast<int64_t>(cost_milli & 0xFFF) << 16) |
+             static_cast<int64_t>(((floor_rows & 0xFF) << 8) | (cap_rows & 0xFF)));
+  };
+
+  std::vector<int32_t> candidate_ids(kDrafts * kTopK);
+  for (int i = 0; i < kDrafts * kTopK; ++i) candidate_ids[i] = 200 + i;
+
+  std::vector<float> peaked_scores(kDrafts * kTopK * kTopK, -20.0f);
+  std::vector<float> moderate_scores(kDrafts * kTopK * kTopK, 0.0f);
+  for (int step = 0; step < kDrafts; ++step) {
+    for (int prev = 0; prev < kTopK; ++prev) {
+      peaked_scores[(step * kTopK + prev) * kTopK + 0] = 20.0f;
+      moderate_scores[(step * kTopK + prev) * kTopK + 0] = 2.5f;
+    }
+  }
+  const DflashLattice peaked{kDrafts, kTopK, candidate_ids, peaked_scores};
+  const DflashLattice moderate{kDrafts, kTopK, candidate_ids, moderate_scores};
+  const PlaneBuffer candidates_dev = device.Upload(candidate_ids);
+  const PlaneBuffer peaked_dev = device.Upload(peaked.scores);
+  const PlaneBuffer moderate_dev = device.Upload(moderate.scores);
+
+  auto run_over_stale = [&](const DflashLattice& lattice, const PlaneBuffer& scores_dev, int64_t stale_word14,
+                            int64_t packed_req, const std::string& what) -> int64_t {
+    std::vector<int64_t> init = DflashControlSentinels();
+    init[QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD] = stale_word14;
+    const PlaneBuffer control = device.Upload(init);
+    EXPECT_EQ(plane_->dflash_select_req(device.stream(), candidates_dev.data(), scores_dev.data(), control.data(),
+                                        lattice.drafts, lattice.top_k, packed_req),
+              0)
+        << what;
+    std::vector<int64_t> words = device.Download<int64_t>(control, kDflashControlWords);
+    const int64_t chosen = words[QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD];
+    words[QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD] = 0;
+    EXPECT_EQ(words, SelectOnTheHost(lattice)) << what;
+    return chosen;
+  };
+
+  // Negative scalar requests override both stale positive row counts and stale negative legacy requests in word 14.
+  for (const int64_t stale : {int64_t{7}, pack_req(6, 6, 0)}) {
+    EXPECT_EQ(run_over_stale(peaked, peaked_dev, stale, pack_req(3, 3, 50), "exact floor=cap=3"), 3);
+    EXPECT_EQ(run_over_stale(peaked, peaked_dev, stale, pack_req(2, 4, 50), "cap=4 on peaked"), 4);
+    EXPECT_EQ(run_over_stale(peaked, peaked_dev, stale, pack_req(2, 8, 50), "cap=8 on peaked"), 8);
+    // On moderate confidence (p_step ~ 0.67), packed cost_milli bits 16..27 trade verify cost against expected tokens.
+    const int64_t low_cost = run_over_stale(moderate, moderate_dev, stale, pack_req(2, 8, 10), "low cost_milli=10");
+    const int64_t mid_cost = run_over_stale(moderate, moderate_dev, stale, pack_req(2, 8, 100), "mid cost_milli=100");
+    const int64_t high_cost = run_over_stale(moderate, moderate_dev, stale, pack_req(2, 8, 1000), "high cost_milli=1000");
+    EXPECT_EQ(low_cost, 8);
+    EXPECT_GT(mid_cost, 2);
+    EXPECT_LT(mid_cost, 8);
+    EXPECT_EQ(high_cost, 2);
+  }
+}
+
+TEST_F(Qwen4PlaneDflashSelectTest, PositiveScalarRequestsClearWord14AndZeroRetainsLegacyBehavior) {
+  ASSERT_TRUE(plane_->dflash_select_req != nullptr) << "the plane library has no dflash_select_req";
+  ASSERT_NE(plane_->capabilities & QWEN4_PLANE_CAP_ACTIVE_VERIFY_ROWS, 0ull);
+  KernelTestDevice device{*plane_};
+  constexpr int kDrafts = 7;
+  constexpr int kTopK = 2;
+  const auto pack_req = [](int floor_rows, int cap_rows, int cost_milli) -> int64_t {
+    return -((static_cast<int64_t>(cost_milli & 0xFFF) << 16) |
+             static_cast<int64_t>(((floor_rows & 0xFF) << 8) | (cap_rows & 0xFF)));
+  };
+
+  std::vector<int32_t> candidate_ids(kDrafts * kTopK);
+  for (int i = 0; i < kDrafts * kTopK; ++i) candidate_ids[i] = 300 + i;
+  std::vector<float> peaked_scores(kDrafts * kTopK * kTopK, -20.0f);
+  for (int step = 0; step < kDrafts; ++step) {
+    for (int prev = 0; prev < kTopK; ++prev) {
+      peaked_scores[(step * kTopK + prev) * kTopK + 0] = 20.0f;
+    }
+  }
+  const DflashLattice lattice{kDrafts, kTopK, candidate_ids, peaked_scores};
+  const PlaneBuffer candidates_dev = device.Upload(lattice.candidates);
+  const PlaneBuffer scores_dev = device.Upload(lattice.scores);
+
+  auto run_with = [&](int64_t init_word14, int64_t packed_req, const std::string& what) -> int64_t {
+    std::vector<int64_t> init = DflashControlSentinels();
+    init[QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD] = init_word14;
+    const PlaneBuffer control = device.Upload(init);
+    EXPECT_EQ(plane_->dflash_select_req(device.stream(), candidates_dev.data(), scores_dev.data(), control.data(),
+                                        lattice.drafts, lattice.top_k, packed_req),
+              0)
+        << what;
+    std::vector<int64_t> words = device.Download<int64_t>(control, kDflashControlWords);
+    const int64_t result_word14 = words[QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD];
+    words[QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD] = 0;
+    EXPECT_EQ(words, SelectOnTheHost(lattice)) << what;
+    return result_word14;
+  };
+
+  // Positive scalar requests clear word 14 to 0 regardless of its previous content.
+  EXPECT_EQ(run_with(7, 1, "clear positive word14 with packed_req=1"), 0);
+  EXPECT_EQ(run_with(pack_req(4, 6, 50), 42, "clear negative word14 with packed_req=42"), 0);
+
+  // packed_req == 0 retains legacy behavior: reads negative requests from word 14 and leaves non-negative words alone.
+  EXPECT_EQ(run_with(pack_req(2, 4, 50), 0, "legacy negative word14"), 4);
+  EXPECT_EQ(run_with(5, 0, "legacy positive word14 left untouched"), 5);
+  EXPECT_EQ(run_with(0, 0, "legacy zero word14 left untouched"), 0);
+
+  // Invalid arguments are rejected without modifying control words.
+  const PlaneBuffer untouched = device.Upload(DflashControlSentinels());
+  void* stream = device.stream();
+  EXPECT_EQ(plane_->dflash_select_req(stream, nullptr, scores_dev.data(), untouched.data(), 3, 2, -1),
+            kCudaErrorInvalidValue);
+  EXPECT_EQ(plane_->dflash_select_req(stream, candidates_dev.data(), nullptr, untouched.data(), 3, 2, 1),
+            kCudaErrorInvalidValue);
+  EXPECT_EQ(plane_->dflash_select_req(stream, candidates_dev.data(), scores_dev.data(), nullptr, 3, 2, 0),
+            kCudaErrorInvalidValue);
+  EXPECT_EQ(plane_->dflash_select_req(stream, candidates_dev.data(), scores_dev.data(), untouched.data(), 0, 2, -1),
+            kCudaErrorInvalidValue);
+  EXPECT_EQ(plane_->dflash_select_req(stream, candidates_dev.data(), scores_dev.data(), untouched.data(), 8, 2, 1),
+            kCudaErrorInvalidValue);
+  EXPECT_EQ(plane_->dflash_select_req(stream, candidates_dev.data(), scores_dev.data(), untouched.data(), 3, 0, -1),
+            kCudaErrorInvalidValue);
+  EXPECT_EQ(device.Download<int64_t>(untouched, kDflashControlWords), DflashControlSentinels());
+}
+
+TEST_F(Qwen4PlaneDflashSelectTest, ConsecutiveScalarRequestsOperateWithoutHostReseeding) {
+  ASSERT_TRUE(plane_->dflash_select_req != nullptr) << "the plane library has no dflash_select_req";
+  ASSERT_NE(plane_->capabilities & QWEN4_PLANE_CAP_ACTIVE_VERIFY_ROWS, 0ull);
+  KernelTestDevice device{*plane_};
+  constexpr int kDrafts = 7;
+  constexpr int kTopK = 2;
+  const auto pack_req = [](int floor_rows, int cap_rows, int cost_milli) -> int64_t {
+    return -((static_cast<int64_t>(cost_milli & 0xFFF) << 16) |
+             static_cast<int64_t>(((floor_rows & 0xFF) << 8) | (cap_rows & 0xFF)));
+  };
+
+  std::vector<int32_t> cand_a(kDrafts * kTopK);
+  std::vector<int32_t> cand_b(kDrafts * kTopK);
+  for (int i = 0; i < kDrafts * kTopK; ++i) {
+    cand_a[i] = 400 + i;
+    cand_b[i] = 500 + i;
+  }
+  std::vector<float> scores_a(kDrafts * kTopK * kTopK, -20.0f);
+  std::vector<float> scores_b(kDrafts * kTopK * kTopK, 0.0f);
+  for (int step = 0; step < kDrafts; ++step) {
+    for (int prev = 0; prev < kTopK; ++prev) {
+      scores_a[(step * kTopK + prev) * kTopK + 0] = 20.0f;
+      scores_b[(step * kTopK + prev) * kTopK + 1] = 2.5f;
+    }
+  }
+  const DflashLattice lattice_a{kDrafts, kTopK, cand_a, scores_a};
+  const DflashLattice lattice_b{kDrafts, kTopK, cand_b, scores_b};
+  const PlaneBuffer cand_a_dev = device.Upload(lattice_a.candidates);
+  const PlaneBuffer scores_a_dev = device.Upload(lattice_a.scores);
+  const PlaneBuffer cand_b_dev = device.Upload(lattice_b.candidates);
+  const PlaneBuffer scores_b_dev = device.Upload(lattice_b.scores);
+
+  // One device control buffer reused across consecutive calls with no host writes to word 14 in between.
+  const PlaneBuffer control = device.Upload(DflashControlSentinels());
+  auto step_and_check = [&](const DflashLattice& lattice, const PlaneBuffer& cands, const PlaneBuffer& scores,
+                            int64_t packed_req, const std::string& what) -> int64_t {
+    EXPECT_EQ(plane_->dflash_select_req(device.stream(), cands.data(), scores.data(), control.data(), lattice.drafts,
+                                        lattice.top_k, packed_req),
+              0)
+        << what;
+    std::vector<int64_t> words = device.Download<int64_t>(control, kDflashControlWords);
+    const int64_t word14 = words[QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD];
+    words[QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD] = 0;
+    EXPECT_EQ(words, SelectOnTheHost(lattice)) << what;
+    return word14;
+  };
+
+  EXPECT_EQ(step_and_check(lattice_a, cand_a_dev, scores_a_dev, pack_req(2, 4, 10), "round 1 cap=4"), 4);
+  EXPECT_EQ(step_and_check(lattice_b, cand_b_dev, scores_b_dev, pack_req(2, 8, 10), "round 2 low cost overrides 4"), 8);
+  const int64_t round3 =
+      step_and_check(lattice_b, cand_b_dev, scores_b_dev, pack_req(2, 8, 100), "round 3 mid cost overrides 8");
+  EXPECT_GT(round3, 2);
+  EXPECT_LT(round3, 8);
+  EXPECT_EQ(step_and_check(lattice_b, cand_b_dev, scores_b_dev, pack_req(2, 8, 1000), "round 4 high cost trims to 2"),
+            2);
+  EXPECT_EQ(step_and_check(lattice_a, cand_a_dev, scores_a_dev, 1, "round 5 positive clears 2 -> 0"), 0);
+  EXPECT_EQ(step_and_check(lattice_b, cand_b_dev, scores_b_dev, 0, "round 6 zero keeps cleared 0"), 0);
 }
 
 // The error of an earlier call that nobody read (here a memset of a null pointer) is not the error of the selection that follows.

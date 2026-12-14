@@ -929,6 +929,7 @@ void* Qwen4FindCudaEpSymbol(const char* symbol) {
 bool Qwen4PleTableIsStaged() {
 #if defined(_WIN32)
   bool pin_ple = false;
+#if !defined(QWEN4_GRAPH_NO_POSIX)
   // Auto-pin the PLE table on Windows when the host has ample free physical RAM (>= 36 GiB total and >= 24 GiB
   // available), eliminating per-round CPU PLE page-fault stalls during decode and prefill (matching Linux).
   // Smaller-RAM hosts remain staged unless ORT_QWEN4_PIN_PLE=1 is set explicitly.
@@ -939,6 +940,7 @@ bool Qwen4PleTableIsStaged() {
       ms.ullAvailPhys >= (24ULL << 30)) {
     pin_ple = true;
   }
+#endif
   GetEnv("ORT_QMOE_WIN_PIN_PLE", pin_ple);
 #else
   bool pin_ple = true;
@@ -1706,7 +1708,7 @@ Qwen4FileMapping::Qwen4FileMapping(Qwen4Plane& plane, const std::filesystem::pat
 Qwen4FileMapping::~Qwen4FileMapping() = default;
 void Qwen4FileMapping::PrepareNumaRange(size_t, size_t) { ThrowUnsupportedPlatform(); }
 
-Qwen4PleTable::Qwen4PleTable(Qwen4Plane& plane, const std::filesystem::path&, const std::filesystem::path&, int)
+Qwen4PleTable::Qwen4PleTable(Qwen4Plane& plane, const std::filesystem::path&, const std::filesystem::path&, int, bool)
     : plane_{plane} {
   ThrowUnsupportedPlatform();
 }
@@ -1820,7 +1822,7 @@ Qwen4FileMapping::~Qwen4FileMapping() {
 }
 
 Qwen4PleTable::Qwen4PleTable(Qwen4Plane& plane, const std::filesystem::path& table_path,
-                             const std::filesystem::path& root, int capacity)
+                             const std::filesystem::path& root, int capacity, bool staged)
     : plane_{plane} {
   Qwen4PleDescription description = ParseQwen4PleDescription(table_path);
   RequireQwen4PleTableSupported(plane, description, table_path);
@@ -1830,7 +1832,7 @@ Qwen4PleTable::Qwen4PleTable(Qwen4Plane& plane, const std::filesystem::path& tab
   SYSTEM_INFO si{};
   GetSystemInfo(&si);
   const size_t page = si.dwAllocationGranularity ? static_cast<size_t>(si.dwAllocationGranularity) : 65536u;
-  const bool pin_ple = !Qwen4PleTableIsStaged();
+  const bool pin_ple = !staged;
   // The description's pad_ holds the format of the shards; a table that is not pinned is staged as well.
   if (!pin_ple) params.pad_ |= QWEN4_PLANE_PLE_STAGED;
   const uint64_t row_bytes = Qwen4PleShardRowBytes(description);
@@ -2058,7 +2060,7 @@ Qwen4FileMapping::~Qwen4FileMapping() {
 }
 
 Qwen4PleTable::Qwen4PleTable(Qwen4Plane& plane, const std::filesystem::path& table_path,
-                             const std::filesystem::path& root, int capacity)
+                             const std::filesystem::path& root, int capacity, bool staged)
     : plane_{plane} {
   Qwen4PleDescription description = ParseQwen4PleDescription(table_path);
   RequireQwen4PleTableSupported(plane, description, table_path);
@@ -2068,7 +2070,7 @@ Qwen4PleTable::Qwen4PleTable(Qwen4Plane& plane, const std::filesystem::path& tab
   const long page = sysconf(_SC_PAGESIZE);
   const size_t page_sz = page > 0 ? static_cast<size_t>(page) : size_t{4096};
   const uint64_t row_bytes = Qwen4PleShardRowBytes(description);
-  const bool pin_ple = !Qwen4PleTableIsStaged();
+  const bool pin_ple = !staged;
   if (!pin_ple) params.pad_ |= QWEN4_PLANE_PLE_STAGED;
   long long first_row = 0;
   try {

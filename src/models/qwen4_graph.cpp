@@ -1114,11 +1114,12 @@ void Qwen4GraphEngine::Initialize(bool is_session_recreation) {
   ctx_a_ = PlaneBuffer(plane_, static_cast<size_t>(max_batch_) * kFoldCtxAWords * sizeof(int64_t), stream_);
   ctx_b_ = PlaneBuffer(plane_, static_cast<size_t>(max_batch_) * 2 * sizeof(int64_t), stream_);
   if (fold_) BuildHeadState();  // the fold model binds the head state
+  ple_staged_ = Qwen4PleTableIsStaged();
   BuildTarget();
   ConfigureActiveVerifyRows();
   const auto ple_start = Clock::now();
   const std::filesystem::path model_root{model_.config_->config_path.string()};
-  ple_ = std::make_unique<Qwen4PleTable>(plane_, model_root / q.ple_table, model_root, capacity_);
+  ple_ = std::make_unique<Qwen4PleTable>(plane_, model_root / q.ple_table, model_root, capacity_, ple_staged_);
   ple_register_seconds = SecondsSince(ple_start);
   params_dev_ = PlaneBuffer(plane_, sizeof(Qwen4PleParams), stream_);
   plane_.Check(plane_.memcpy_h2d(params_dev_.data(), &ple_->params, sizeof(Qwen4PleParams), stream_), "PLE params");
@@ -1779,7 +1780,7 @@ void Qwen4GraphEngine::BuildTarget() {
     const auto description = ParseQwen4PleDescription(root / config.model.qwen4_graph.ple_table);
     // Only a staged Q8_0 table can be gathered on the CPU while the graph runs, and only graphs that read PLE data
     // through CUDA MatMulPacked can wait for it (a shape-only alias is OK).
-    if (Qwen4PleTableIsStaged() && description.format == Qwen4PleFormat::kQ8_0 &&
+    if (ple_staged_ && description.format == Qwen4PleFormat::kQ8_0 &&
         session.GetModelMetadata()->LookupCustomMetadataMap("com.microsoft.genai.ple_matmul_packed_input") == ple_name) {
       set_ple_ready = reinterpret_cast<RegisterHostReadyFn>(Qwen4FindCudaEpSymbol("OrtCudaMatMulPackedSetHostReady"));
     }

@@ -1032,6 +1032,7 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   int hidden_width_{};
   int ple_width_{};
   int ple_layer_{};
+  bool ple_staged_{false};
   size_t status_count_{};
   std::vector<std::string> status_labels_;
   bool mtp_enabled_{};
