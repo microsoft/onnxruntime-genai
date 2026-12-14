@@ -220,6 +220,7 @@ struct VarlenDecoderIO : DecoderIO {
   Tensor* active_aux_hidden_states_{};
   bool logits_are_per_token_{true};
   bool logits_are_selected_{};
+  bool skip_prefill_logits_{};
 };
 
 }  // namespace Generators

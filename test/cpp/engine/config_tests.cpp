@@ -67,6 +67,18 @@ TEST(ConfigTest, ParsesDeterministicCompute) {
                std::exception);
 }
 
+TEST(ConfigTest, ParsesAllowZeroSelectedLogits) {
+  Config config;
+  EXPECT_FALSE(config.model.decoder.allow_zero_selected_logits);
+  OverlayConfig(config, R"({"model":{"decoder":{"allow_zero_selected_logits":true}}})");
+  EXPECT_TRUE(config.model.decoder.allow_zero_selected_logits);
+  OverlayConfig(config, R"({"model":{"decoder":{"allow_zero_selected_logits":false}}})");
+  EXPECT_FALSE(config.model.decoder.allow_zero_selected_logits);
+  EXPECT_THROW(OverlayConfig(config,
+                             R"({"model":{"decoder":{"allow_zero_selected_logits":"true"}}})"),
+               std::exception);
+}
+
 TEST(ConfigTest, ParsesTimestampConfiguration) {
   Config config;
 

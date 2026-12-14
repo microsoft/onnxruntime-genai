@@ -4,12 +4,15 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <span>
 #include <vector>
 
 #include <gtest/gtest.h>
 
 #include "engine/decoders/varlen_decoder_io.h"
+#include "engine/model_executor.h"
 #include "engine/paged_key_value_cache.h"
+#include "engine/scheduler.h"
 #include "engine/step_plan.h"
 #include "engine_test_doubles.h"
 #include "engine_test_helpers.h"
@@ -441,6 +444,254 @@ TEST(VarlenDecoderIOTest, SelectedLogitsModelGetsAPersistentIndicesBuffer) {
   EXPECT_EQ(selected_buffers.logits_indices->GetShape(),
             (std::vector<int64_t>{static_cast<int64_t>(selected_buffers.max_token_rows)}));
   EXPECT_EQ(per_token_buffers.logits_indices, nullptr);
+}
+
+TEST(VarlenDecoderIOTest, SkipsOnlyIntermediateSelectedPrefillLogitsWhenDeclared) {
+  auto model = std::dynamic_pointer_cast<DecoderOnly_Model>(LoadSyntheticPagedSelectedLogitsModel());
+  ASSERT_TRUE(model);
+  auto cache = std::shared_ptr<CacheManager>{CacheManager::Create(model)};
+  auto engine = MakeDoublesEngine(model, 1, EosToken(*model)).engine;
+  auto request = CreateRequestWithPrompt(engine, std::array<int32_t, 4>{2, 3, 4, 5});
+  request->Schedule();
+
+  const auto check = [&](bool declared_safe, size_t count, int64_t expected_rows) {
+    model->config_->model.decoder.allow_zero_selected_logits = declared_safe;
+    StepPlan plan;
+    plan.token_count = count;
+    auto& entry = plan.requests.emplace_back();
+    entry.request = request;
+    entry.request_id = request.get();
+    entry.sequence_length_before = request->CurrentSequenceLength();
+    entry.is_prefill = true;
+    entry.unprocessed_token_count = count;
+    entry.logits_row_index = count - 1;
+    entry.target_cache_slots = count;
+    ScheduledRequests scheduled{plan, model, nullptr, nullptr};
+    ExecutionContext context{&plan};
+    VarlenDecoderIO io{model, scheduled, cache, &context, nullptr, PackedPositionIdPlanes(*model)};
+
+    const auto indices_it = std::find_if(io.input_names_.begin(), io.input_names_.end(), [&](const char* name) {
+      return model->config_->model.decoder.inputs.logits_indices == name;
+    });
+    ASSERT_NE(indices_it, io.input_names_.end());
+    auto* indices = io.inputs_[indices_it - io.input_names_.begin()];
+    EXPECT_EQ(indices->GetTensorTypeAndShapeInfo()->GetShape(), (std::vector<int64_t>{expected_rows}));
+
+    const auto logits_it = std::find_if(io.output_names_.begin(), io.output_names_.end(), [&](const char* name) {
+      return model->config_->model.decoder.outputs.logits == name;
+    });
+    ASSERT_NE(logits_it, io.output_names_.end());
+    auto* logits_tensor = io.outputs_[logits_it - io.output_names_.begin()];
+    EXPECT_EQ(logits_tensor->GetTensorTypeAndShapeInfo()->GetShape(),
+              (std::vector<int64_t>{expected_rows, model->config_->model.vocab_size}));
+
+    if (expected_rows == 0) {
+      const auto logits = io.ProcessLogits();
+      ASSERT_EQ(logits.size(), 1u);
+      EXPECT_TRUE(logits.front().empty());
+    } else {
+      EXPECT_EQ(indices->GetTensorData<int32_t>()[0], static_cast<int32_t>(count - 1));
+    }
+  };
+  // Without explicit model declaration, dynamic shapes must still retain 1 row.
+  check(false, 2, 1);
+  check(true, 2, 0);
+  check(true, 4, 1);
+}
+
+TEST(VarlenDecoderIOTest, RetainsSelectedLogitsForDecodeAndMultiRequestIntermediatePrefill) {
+  auto model = std::dynamic_pointer_cast<DecoderOnly_Model>(LoadSyntheticPagedSelectedLogitsModel());
+  ASSERT_TRUE(model);
+  model->config_->model.decoder.allow_zero_selected_logits = true;
+  auto cache = std::shared_ptr<CacheManager>{CacheManager::Create(model)};
+  auto engine = MakeDoublesEngine(model, 4, EosToken(*model)).engine;
+  const int64_t vocab_size = model->config_->model.vocab_size;
+
+  const auto assert_retained_logits = [&](const StepPlan& plan,
+                                          std::span<const int32_t> expected_indices) {
+    ScheduledRequests scheduled{plan, model, nullptr, nullptr};
+    ExecutionContext context{&plan};
+    VarlenDecoderIO io{model, scheduled, cache, &context, nullptr, PackedPositionIdPlanes(*model)};
+
+    const auto indices_it = std::find_if(io.input_names_.begin(), io.input_names_.end(), [&](const char* name) {
+      return model->config_->model.decoder.inputs.logits_indices == name;
+    });
+    ASSERT_NE(indices_it, io.input_names_.end());
+    auto* indices = io.inputs_[indices_it - io.input_names_.begin()];
+    EXPECT_EQ(indices->GetTensorTypeAndShapeInfo()->GetShape(),
+              (std::vector<int64_t>{static_cast<int64_t>(expected_indices.size())}));
+    const auto* index_data = indices->GetTensorData<int32_t>();
+    for (size_t i = 0; i < expected_indices.size(); ++i) {
+      EXPECT_EQ(index_data[i], expected_indices[i]);
+    }
+
+    const auto logits_it = std::find_if(io.output_names_.begin(), io.output_names_.end(), [&](const char* name) {
+      return model->config_->model.decoder.outputs.logits == name;
+    });
+    ASSERT_NE(logits_it, io.output_names_.end());
+    auto* logits_tensor = io.outputs_[logits_it - io.output_names_.begin()];
+    EXPECT_EQ(logits_tensor->GetTensorTypeAndShapeInfo()->GetShape(),
+              (std::vector<int64_t>{static_cast<int64_t>(expected_indices.size()), vocab_size}));
+
+    const auto logits = io.ProcessLogits();
+    ASSERT_EQ(logits.size(), expected_indices.size());
+    for (const auto& span : logits) {
+      EXPECT_FALSE(span.empty());
+      EXPECT_EQ(span.size(), static_cast<size_t>(vocab_size));
+    }
+  };
+
+  // Single-request decode retains its logits row even with allow_zero_selected_logits enabled.
+  {
+    auto decode_request = CreateRequestWithPrompt(engine, std::array<int32_t, 4>{2, 3, 4, 5});
+    decode_request->Schedule();
+    RequestStepPlan prefill_step;
+    prefill_step.request = decode_request;
+    prefill_step.request_id = decode_request.get();
+    prefill_step.is_prefill = true;
+    prefill_step.sequence_length_before = decode_request->CurrentSequenceLength();
+    prefill_step.unprocessed_token_count = 4;
+    prefill_step.logits_row_index = 3;
+    prefill_step.target_cache_slots = 4;
+    PrepareRequestStep(model, prefill_step);
+    auto logits_buffer = model->p_device_->Allocate<float>(static_cast<size_t>(vocab_size));
+    std::fill(logits_buffer.CpuSpan().begin(), logits_buffer.CpuSpan().end(), 0.0f);
+    const int32_t next_token = EosToken(*model) == 2 ? 3 : 2;
+    logits_buffer.CpuSpan()[static_cast<size_t>(next_token)] = 10.0f;
+    logits_buffer.CopyCpuToDevice();
+    decode_request->SaveStateForTransaction();
+    const auto prefill_result = decode_request->ApplyLogitsForTransaction(logits_buffer);
+    ASSERT_FALSE(prefill_result.done);
+    decode_request->CommitStateForTransaction();
+    decode_request->CommitStep(prefill_step, prefill_result);
+
+    StepPlan decode_plan;
+    decode_plan.token_count = 1;
+    auto& entry = decode_plan.requests.emplace_back();
+    entry.request = decode_request;
+    entry.request_id = decode_request.get();
+    entry.sequence_length_before = decode_request->CurrentSequenceLength();
+    entry.is_prefill = false;
+    entry.unprocessed_token_count = 1;
+    entry.logits_row_index = 0;
+    entry.target_cache_slots = static_cast<size_t>(decode_request->ProcessedSequenceLength()) + 1;
+    assert_retained_logits(decode_plan, std::array<int32_t, 1>{0});
+    decode_request->Close();
+  }
+
+  // Explicitly guard the `is_prefill` check even when the request has remaining tokens.
+  {
+    auto non_prefill_request = CreateRequestWithPrompt(engine, std::array<int32_t, 4>{2, 3, 4, 5});
+    non_prefill_request->Schedule();
+    StepPlan plan;
+    plan.token_count = 2;
+    auto& entry = plan.requests.emplace_back();
+    entry.request = non_prefill_request;
+    entry.request_id = non_prefill_request.get();
+    entry.sequence_length_before = non_prefill_request->CurrentSequenceLength();
+    entry.is_prefill = false;
+    entry.unprocessed_token_count = 2;
+    entry.logits_row_index = 1;
+    entry.target_cache_slots = 2;
+    assert_retained_logits(plan, std::array<int32_t, 1>{1});
+    non_prefill_request->Close();
+  }
+
+  // A two-request batch with intermediate prefill retains one non-empty logits span per request.
+  {
+    auto request_a = CreateRequestWithPrompt(engine, std::array<int32_t, 4>{2, 3, 4, 5});
+    auto request_b = CreateRequestWithPrompt(engine, std::array<int32_t, 4>{6, 7, 8, 9});
+    request_a->Schedule();
+    request_b->Schedule();
+    StepPlan batch_plan;
+    batch_plan.token_count = 4;
+    auto& entry_a = batch_plan.requests.emplace_back();
+    entry_a.request = request_a;
+    entry_a.request_id = request_a.get();
+    entry_a.sequence_length_before = request_a->CurrentSequenceLength();
+    entry_a.is_prefill = true;
+    entry_a.unprocessed_token_count = 2;
+    entry_a.packed_token_offset = 0;
+    entry_a.logits_row_index = 1;
+    entry_a.target_cache_slots = 2;
+    auto& entry_b = batch_plan.requests.emplace_back();
+    entry_b.request = request_b;
+    entry_b.request_id = request_b.get();
+    entry_b.sequence_length_before = request_b->CurrentSequenceLength();
+    entry_b.is_prefill = true;
+    entry_b.unprocessed_token_count = 2;
+    entry_b.packed_token_offset = 2;
+    entry_b.logits_row_index = 3;
+    entry_b.target_cache_slots = 2;
+    assert_retained_logits(batch_plan, std::array<int32_t, 2>{1, 3});
+    request_a->Close();
+    request_b->Close();
+  }
+}
+
+TEST(VarlenDecoderIOTest, IntermediateZeroSelectedLogitsPreservesFinalChunkStateAndLogits) {
+  auto run_chunked_prefill = [](bool allow_zero_selected_logits, std::vector<float>& final_logits) {
+    final_logits.clear();
+    auto config = CreateConfig(GetOrtEnv(), MODEL_PATH "engine/synthetic-paged-selected-logits");
+    config->search.chunk_size = 2;
+    config->model.decoder.allow_zero_selected_logits = allow_zero_selected_logits;
+    auto model = CreateModel(GetOrtEnv(), std::move(config));
+    auto cache = std::shared_ptr<CacheManager>{CacheManager::Create(model)};
+    auto scheduler = Scheduler::Create(model, cache);
+    auto executor = ModelExecutor::Create(model, cache);
+    auto assign_target = MakeDoublesEngine(model, /*capacity=*/8, EosToken(*model)).engine;
+    auto request = CreateRequestWithPrompt(assign_target, std::array<int32_t, 4>{2, 3, 4, 5});
+    scheduler->AddRequest(request);
+
+    // Chunk 1: intermediate prefill (2 of 4 prompt tokens).
+    {
+      StepPlan plan;
+      ASSERT_TRUE(scheduler->PlanStep(plan).executable);
+      ASSERT_EQ(plan.requests.size(), 1u);
+      ASSERT_EQ(plan.requests[0].unprocessed_token_count, 2u);
+      auto reservation = cache->ReserveStep(plan);
+      auto scheduled = scheduler->CreateScheduledRequests(plan);
+      ExecutionContext context{&plan};
+      context.cache_reservation = reservation->PagedReservation();
+      scheduled.BeginTransaction();
+      executor->Decode(scheduled, context);
+      auto logits = scheduled.ProcessLogits();
+      ASSERT_EQ(logits.size(), 1u);
+      EXPECT_EQ(logits[0].empty(), allow_zero_selected_logits);
+      scheduled.CommitStateForTransaction();
+      reservation->Commit();
+      request->CommitStep(plan.requests[0], RequestStepResult{});
+    }
+
+    // Chunk 2: final prefill chunk must emit identical logits regardless of chunk 1 row count.
+    {
+      StepPlan plan;
+      ASSERT_TRUE(scheduler->PlanStep(plan).executable);
+      ASSERT_EQ(plan.requests.size(), 1u);
+      ASSERT_EQ(plan.requests[0].unprocessed_token_count, 2u);
+      auto reservation = cache->ReserveStep(plan);
+      auto scheduled = scheduler->CreateScheduledRequests(plan);
+      ExecutionContext context{&plan};
+      context.cache_reservation = reservation->PagedReservation();
+      scheduled.BeginTransaction();
+      executor->Decode(scheduled, context);
+      auto logits = scheduled.ProcessLogits();
+      ASSERT_EQ(logits.size(), 1u);
+      ASSERT_FALSE(logits[0].empty());
+      auto span = logits[0].CopyDeviceToCpu();
+      final_logits.assign(span.begin(), span.end());
+      scheduled.CommitStateForTransaction();
+      reservation->Commit();
+      request->CommitStep(plan.requests[0], RequestStepResult{});
+    }
+  };
+
+  std::vector<float> baseline;
+  std::vector<float> skipped;
+  ASSERT_NO_FATAL_FAILURE(run_chunked_prefill(/*allow_zero_selected_logits=*/false, baseline));
+  ASSERT_NO_FATAL_FAILURE(run_chunked_prefill(/*allow_zero_selected_logits=*/true, skipped));
+  ASSERT_FALSE(baseline.empty());
+  EXPECT_EQ(skipped, baseline);
 }
 
 TEST(VarlenDecoderIOTest, RejectsLogitsIndicesOnAPerRequestLogitsModel) {

@@ -287,7 +287,8 @@ struct StateUpdateReplayDesc {
 // Version 27: DeviceInterface gained GetDedicatedMemoryInfo, shifting the virtual slots that follow GetAvailableMemory.
 // Version 28: Config::Model::Decoder gained the kv_cache (runtime KV cache format) member, changing Config's layout.
 // Version 29: State, PositionInputs, and KeyValueCache gained explicit prefill and windowed cache lifecycle methods.
-inline constexpr uint32_t kDeviceInterfaceVersion = 29;
+// Version 30: Config::Model::Decoder gained allow_zero_selected_logits, changing Config's layout.
+inline constexpr uint32_t kDeviceInterfaceVersion = 30;
 
 // Dedicated (device-local) memory of a GPU whose combined memory also counts shared system memory, such as a WDDM GPU
 // on Windows. available_bytes is unset when the device-local budget and usage could not be queried.
