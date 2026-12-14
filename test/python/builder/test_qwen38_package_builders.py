@@ -3606,3 +3606,12 @@ def test_causal_dflash2_aux_taps_the_next_layer_premix(builders):
         assert list(reduce.input) == [reshape.output[0], "dflash_aux_reduce_axis"]
         assert list(reduce.output) == [f"dflash_aux_layer_{lid}_mean"]
 
+
+def test_causal_dflash2_rejects_final_layer_tap_instead_of_changing_every_tap(builders):
+    gb = builders.gb
+    arch, causal_df, kv_scales = _qwen4_tap_fixture(gb)
+    taps = (19, 23, 27, 31, 39)
+    arch = dataclasses.replace(arch, dflash_tap_layers=taps)
+    causal_df = dataclasses.replace(causal_df, target_layer_ids=taps)
+    with pytest.raises(ValueError, match=r"Causal DFlash2.*final layer"):
+        gb.build_target_model_proto({}, {}, kv_scales=kv_scales, arch=arch, dflash_arch=causal_df)

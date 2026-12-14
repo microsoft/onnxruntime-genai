@@ -3647,7 +3647,10 @@ void ValidateQwen38PrefillChunkShape(const Config::Model::Qwen38Graph& q) {
 
 void ValidateQwen38PrefillChunk(const Config::Model::Qwen38Graph& q) {
   ValidateQwen38PrefillChunkShape(q);
-  if (q.prefill.enabled && EffectiveQwen38PrefillChunkTokens(q) > static_cast<size_t>(std::max(q.kv_capacity, 0)))
+  size_t chunk = EffectiveQwen38PrefillChunkTokens(q);
+  if (q.prefill.max_chunk)
+    chunk = std::min(chunk, static_cast<size_t>(*q.prefill.max_chunk));
+  if (q.prefill.enabled && chunk > static_cast<size_t>(std::max(q.kv_capacity, 0)))
     throw std::runtime_error("model.qwen38_graph.prefill.chunk must be in [1, kv_capacity]");
 }
 

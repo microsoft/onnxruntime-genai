@@ -1255,6 +1255,8 @@ def build_target_model_proto(
     lin_bits = arch.linear_bits
     qsa_layers = arch.full_attention_layers
     tap_layers = arch.dflash_tap_layers
+    if dflash_arch is not None and dflash_arch.is_causal and any(lid >= n_layers - 1 for lid in tap_layers):
+        raise ValueError("Causal DFlash2 auxiliary taps require a next target layer; the final layer is unsupported")
     aux_dim = arch.aux_hidden_size
     vocab_size = arch.vocab_size
 
@@ -2168,11 +2170,7 @@ def build_target_model_proto(
             ),
         ]
     )
-    use_next_layer_premix = (
-        dflash_arch is not None
-        and getattr(dflash_arch, "is_causal", False)
-        and all(lid < n_layers - 1 for lid in tap_layers)
-    )
+    use_next_layer_premix = dflash_arch is not None and dflash_arch.is_causal
     if use_next_layer_premix:
         tap_tensors = [
             next(

@@ -738,6 +738,23 @@ TEST(Qwen38GraphConfigTest, PrefillChunkValidation) {
   EXPECT_NO_THROW(ValidateQwen38PrefillChunkShape(config.model.qwen38_graph));
 }
 
+TEST(Qwen38GraphConfigTest, PrefillPreflightValidatesTheCappedChunk) {
+  Config config;
+  auto& q = config.model.qwen38_graph;
+  q.kv_capacity = 4096;
+  q.prefill.enabled = true;
+  q.prefill.chunk = 8192;
+  q.prefill.max_chunk = 4096;
+  EXPECT_NO_THROW(ValidateQwen38PrefillChunk(q));
+  EXPECT_EQ(ResolveQwen38FastPrefillChunk(q, 4096, false, false, 0), 4096);
+  EXPECT_EQ(ResolveQwen38FastPrefillChunk(q, 4096, true, false, 0), 4096);
+  q.prefill.max_chunk = 4097;
+  EXPECT_THROW(ValidateQwen38PrefillChunk(q), std::runtime_error);
+  q.prefill.chunk = 0;
+  q.prefill.max_chunk = 4096;
+  EXPECT_NO_THROW(ValidateQwen38PrefillChunk(q));
+}
+
 // The documented slot range is enforced where the key is parsed, with the key and the value in the message, not by a later
 // resolution that would map the value to one slot or clamp it.
 TEST(Qwen38GraphConfigTest, MaxBatchSizeMustLieInTheDocumentedSlotRange) {
