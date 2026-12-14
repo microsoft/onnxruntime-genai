@@ -164,10 +164,10 @@ struct EmbeddingState : State {
   int64_t num_image_tokens_;
   int64_t num_audio_tokens_;
 
-  DefaultInputIDs input_ids_{*this};                          // Model input
-  std::unique_ptr<MultiModalFeatures> image_features_;        // Optional model input
-  std::unique_ptr<MultiModalFeatures> audio_features_;        // Optional model input
-  Embeddings inputs_embeds_{*this, Embeddings::Mode::Output,  // Model output
+  DefaultInputIDs input_ids_{*this, model_.config_->model.embedding.inputs.input_ids.c_str()};  // Model input
+  std::unique_ptr<MultiModalFeatures> image_features_;                                          // Optional model input
+  std::unique_ptr<MultiModalFeatures> audio_features_;                                          // Optional model input
+  Embeddings inputs_embeds_{*this, Embeddings::Mode::Output,                                    // Model output
                             model_.config_->model.embedding.outputs.embeddings};
   std::unique_ptr<Embeddings> per_layer_inputs_;  // Optional model output (Gemma4)
 };
@@ -232,6 +232,8 @@ struct MultiModalPipelineState : State {
   void SetExtraInputs(const std::vector<ExtraInput>& extra_inputs) override;
   void DiscardNextLogits() override { discard_next_logits_ = true; }
   void StartTurn() override { new_turn_ = true; }
+  // LoRA weights are decoder inputs, so the adapter is activated on the decoder's runs.
+  void SetActiveAdapter(Adapters* adapters, const std::string& adapter_name) override;
 
   DeviceSpan<float> Run(int current_length, DeviceSpan<int32_t>& next_tokens,
                         DeviceSpan<int32_t> next_indices) override;
