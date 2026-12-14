@@ -1151,6 +1151,11 @@ void Generator::RewindToLength(size_t new_length) {
   generation_telemetry_.OnRewind(rewound_token_count);
 }
 
+void Generator::ReplayRewoundNextTokens(DeviceSpan<int32_t> next_tokens) {
+  state_->ValidateRewindReplay();
+  search_->AppendTokens(next_tokens);
+}
+
 DeviceSpan<float> Generator::GetLogits() {
   DeviceSpan<float> strategy_logits;
   if (strategy_->TryGetExternalLogits(*this, strategy_logits)) {
@@ -1163,7 +1168,7 @@ DeviceSpan<float> Generator::GetLogits() {
         throw std::runtime_error(
             "GetLogits called with no prior state. Please call AppendTokens, SetLogits, or SetInputs "
             "before calling GetLogits.");
-      search_->AppendTokens(next_tokens);
+      ReplayRewoundNextTokens(next_tokens);
     }
     ComputeLogits(next_tokens);
   }

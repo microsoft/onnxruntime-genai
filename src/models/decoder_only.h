@@ -56,6 +56,7 @@ struct DecoderOnly_State : State {
 
   void RewindTo(size_t index) override;
   void ValidateRewindTo(size_t index) const override;
+  void ValidateRewindReplay() const override;
 
   void SnapshotState(size_t position) override;
 

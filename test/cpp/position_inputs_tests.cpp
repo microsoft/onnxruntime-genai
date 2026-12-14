@@ -9,6 +9,7 @@
 #include <gtest/gtest.h>
 
 #include "models/io/default_position_inputs.h"
+#include "models/io/windowed_position_inputs.h"
 
 namespace Generators {
 namespace {
@@ -676,6 +677,72 @@ TEST(PositionInputsCapacityTest, UsesExplicitCapacityAndRejectsOverflow) {
   inputs.Update(tokens.subspan(0, 1), 8, 1);
   EXPECT_THROW(inputs.Update(tokens.subspan(0, 1), 9, 1), std::runtime_error);
   EXPECT_THROW(inputs.RewindTo(9), std::runtime_error);
+}
+
+TEST(WindowedPositionInputsTest, PreservesPerSlotMaskForSlidingKvAndCompactedMaskForSharedKv) {
+  auto read_i32 = [](OrtValue& tensor) {
+    const auto count = tensor.GetTensorTypeAndShapeInfo()->GetElementCount();
+    const auto* data = tensor.GetTensorData<int32_t>();
+    return std::vector<int32_t>(data, data + count);
+  };
+
+  // 1. Physically sliding KV cache (slide_key_value_cache=true, left-aligned): current window occupies
+  //    slots [8..15] with per-slot pad awareness, and decode shifts left by 1.
+  {
+    auto model = std::make_shared<PositionTestModel>(false, 1, 1);
+    model->config_->model.context_length = 16;
+    Config::Model::Decoder::SlidingWindow sw{};
+    sw.window_size = 8;
+    sw.alignment = "left";
+    sw.slide_key_value_cache = true;
+    sw.slide_inputs = true;
+    model->config_->model.decoder.sliding_window = sw;
+    auto params = std::make_shared<GeneratorParams>(*model);
+    PositionTestState state{*params, *model};
+    WindowedPositionInputs inputs{state};
+    inputs.Add();
+
+    const std::vector<int32_t> padded_prompt{2, 4, 6, 0, 0, 0, 0, 0};
+    auto prompt_tokens = params->p_device->Allocate<int32_t>(padded_prompt.size());
+    std::copy(padded_prompt.begin(), padded_prompt.end(), prompt_tokens.CpuSpan().begin());
+    inputs.Update(prompt_tokens, 8, 8);
+    EXPECT_EQ(read_i32(*state.GetInput("mask32")),
+              (std::vector<int32_t>{0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0}));
+    EXPECT_EQ(read_i32(*state.GetInput("pos32")), (std::vector<int32_t>{0, 1, 2, 0, 0, 0, 0, 0}));
+
+    auto gen_tok = params->p_device->Allocate<int32_t>(1);
+    gen_tok.CpuSpan()[0] = 9;
+    inputs.Update(gen_tok, 9, 1);
+    EXPECT_EQ(read_i32(*state.GetInput("mask32")),
+              (std::vector<int32_t>{0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 1}));
+    EXPECT_EQ(read_i32(*state.GetInput("pos32")), (std::vector<int32_t>{3}));
+  }
+
+  // 2. Non-sliding shared KV cache (slide_key_value_cache=false, left-aligned): compacted mask + RewindTo.
+  {
+    auto model = std::make_shared<PositionTestModel>(false, 1, 1);
+    model->config_->model.context_length = 8;
+    Config::Model::Decoder::SlidingWindow sw{};
+    sw.window_size = 4;
+    sw.alignment = "left";
+    sw.slide_key_value_cache = false;
+    sw.slide_inputs = true;
+    model->config_->model.decoder.sliding_window = sw;
+    auto params = std::make_shared<GeneratorParams>(*model);
+    PositionTestState state{*params, *model};
+    WindowedPositionInputs inputs{state};
+    inputs.Add();
+
+    const std::vector<int32_t> padded_prompt{2, 4, 6, 0};
+    auto prompt_tokens = params->p_device->Allocate<int32_t>(padded_prompt.size());
+    std::copy(padded_prompt.begin(), padded_prompt.end(), prompt_tokens.CpuSpan().begin());
+    inputs.Update(prompt_tokens, 4, 4);
+    EXPECT_EQ(read_i32(*state.GetInput("mask32")), (std::vector<int32_t>{0, 0, 0, 0, 0, 1, 1, 1}));
+
+    inputs.RewindTo(2);
+    EXPECT_EQ(read_i32(*state.GetInput("mask32")), (std::vector<int32_t>{0, 0, 0, 0, 0, 0, 1, 1}));
+    EXPECT_EQ(read_i32(*state.GetInput("pos32")), (std::vector<int32_t>{1}));
+  }
 }
 
 }  // namespace

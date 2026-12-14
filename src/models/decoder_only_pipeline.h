@@ -67,6 +67,7 @@ struct DecoderOnlyPipelineState : State {
 
   bool SupportsRewind() const override;
   void ValidateRewindTo(size_t index) const override;
+  void ValidateRewindReplay() const override;
   void RewindTo(size_t index) override;
 
   OrtValue* GetOutput(const char* name) override;

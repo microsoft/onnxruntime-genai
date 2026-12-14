@@ -157,7 +157,7 @@ void SpeculativeDecodingStrategy::Step(Generator& g) {
       if (!g.computed_logits_) {
         auto next_tokens = g.search_->GetNextTokens();
         if (g.last_action_ == Generator::Action::rewound)
-          g.search_->AppendTokens(next_tokens);
+          g.ReplayRewoundNextTokens(next_tokens);
         g.ComputeLogits(next_tokens);
       }
       // As below, the guided standard step cannot read logits once the generation has ended.
@@ -182,7 +182,7 @@ void SpeculativeDecodingStrategy::Step(Generator& g) {
             "AppendTokens, SetLogits, or SetInputs before calling GenerateNextToken.");
       auto next_tokens = g.search_->GetNextTokens();
       if (g.last_action_ == Generator::Action::rewound)
-        g.search_->AppendTokens(next_tokens);
+        g.ReplayRewoundNextTokens(next_tokens);
       g.ComputeLogits(next_tokens);
     }
     // Forced tokens, here or in a rejected append, or a rewind replay can end the generation, as in DrainOne.

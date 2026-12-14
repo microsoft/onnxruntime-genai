@@ -8,6 +8,7 @@ struct InputIDs {
   virtual std::array<int64_t, 2> GetShape() const = 0;
   virtual void Update(DeviceSpan<int32_t> next_tokens) = 0;
   virtual void ValidateRewindTo(size_t /*index*/) const {}
+  virtual void ValidateRewindReplay() const {}
   virtual void RewindTo(size_t /*index*/) {}
   virtual OrtValue* Get() = 0;
 };
@@ -61,6 +62,7 @@ struct WindowedInputIDs : public InputIDs {
   void Add() override;
   void Update(DeviceSpan<int32_t> next_tokens) override;
   void ValidateRewindTo(size_t index) const override;
+  void ValidateRewindReplay() const override;
   void RewindTo(size_t index) override;
   std::array<int64_t, 2> GetShape() const override { return shape_; }
   OrtValue* Get() override { return value_.get(); }

@@ -18,7 +18,7 @@ void RunStandardDecodingStep(Generator& g) {
   if (!g.computed_logits_) {
     auto next_tokens = g.search_->GetNextTokens();
     if (g.last_action_ == Generator::Action::rewound)
-      g.search_->AppendTokens(next_tokens);
+      g.ReplayRewoundNextTokens(next_tokens);
     g.ComputeLogits(next_tokens);
   }
   if (g.guidance_logits_processor_) {

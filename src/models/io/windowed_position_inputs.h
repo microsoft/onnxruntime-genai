@@ -57,7 +57,8 @@ struct WindowedPositionInputs : PositionInputs {
   void Add() override;
   void Update(DeviceSpan<int32_t> next_tokens, int total_length, int new_length) override;
   void RewindTo(size_t index) override;
-  void ValidateRewindTo(size_t index) const;
+  void ValidateRewindTo(size_t index) const override;
+  void ValidateRewindReplay() const override;
 
  private:
   State& state_;
@@ -77,7 +78,9 @@ struct WindowedPositionInputs : PositionInputs {
   size_t num_windows_{};
   size_t window_index_{};
   int32_t committed_kv_len_{};
+  int32_t next_position_id_{};
   std::vector<int32_t> seq_to_kv_len_{0};
+  bool rewound_before_pad_slot_{false};
 };
 
 }  // namespace Generators

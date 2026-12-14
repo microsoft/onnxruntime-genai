@@ -508,20 +508,18 @@ TEST(DecoderPipelineRewindTest, RewindToZeroAndPrefixPreservesExactKvStateAndGen
   EXPECT_EQ(CollectGeneratedTokens(*gen, 4), expected_turn2_tokens);
 
   // Rewind to exact end of real prompt (index 3 of padded [2, 4, 6, PAD...]) succeeds for multi-turn
-  // AppendTokens, rejects direct GenerateNextToken (which would otherwise replay a pad token), and
-  // rewinding into a pad slot (index 4) throws cleanly without corrupting state.
+  // AppendTokens, rejects direct GenerateNextToken/GetLogits before mutating search state so a subsequent
+  // AppendTokens still succeeds cleanly, and rewinding into a pad slot (index 4) throws cleanly.
   gen->RewindTo(0);
   gen->AppendTokens(turn1_prompt.data(), turn1_prompt.size());
   gen->GenerateNextToken();
   gen->GenerateNextToken();
   EXPECT_THROW(gen->RewindTo(4), std::runtime_error);
-  EXPECT_NO_THROW(gen->RewindTo(3));
-  EXPECT_THROW(gen->GenerateNextToken(), std::runtime_error);
-
-  gen->RewindTo(0);
-  gen->AppendTokens(turn1_prompt.data(), turn1_prompt.size());
-  gen->GenerateNextToken();
   ASSERT_NO_THROW(gen->RewindTo(3));
+  EXPECT_THROW(gen->GenerateNextToken(), std::runtime_error);
+  EXPECT_THROW(gen->GetLogits(), std::runtime_error);
+  EXPECT_EQ(gen->GetSequenceCount(0), 3U);
+
   gen->AppendTokens(user_turn2.data(), user_turn2.size());
   const std::vector<int32_t> full_chat{2, 4, 6, 9, 11, 3};
   auto chat_ref_gen = OgaGenerator::Create(*model, *ref_params);
@@ -533,6 +531,14 @@ TEST(DecoderPipelineRewindTest, RewindToZeroAndPrefixPreservesExactKvStateAndGen
   non_shared_params->SetSearchOptionBool("past_present_share_buffer", false);
   auto non_shared_gen = OgaGenerator::Create(*model, *non_shared_params);
   EXPECT_THROW(non_shared_gen->RewindTo(0), std::runtime_error);
+
+  // ConvKeyValueCache (non-empty decoder.layer_types) is rejected upfront by SupportsRewind().
+  auto conv_cfg = OgaConfig::Create(model_dir.path.string().c_str());
+  conv_cfg->Overlay(R"({"model": {"decoder": {"layer_types": ["full_attention"]}}})");
+  auto conv_model = OgaModel::Create(*conv_cfg);
+  auto conv_params = OgaGeneratorParams::Create(*conv_model);
+  auto conv_gen = OgaGenerator::Create(*conv_model, *conv_params);
+  EXPECT_THROW(conv_gen->RewindTo(0), std::runtime_error);
 }
 
 }  // namespace Generators::test

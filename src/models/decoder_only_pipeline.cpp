@@ -5,6 +5,7 @@
 #include "../logging.h"
 #include "../tracing.h"
 #include "decoder_only_pipeline.h"
+#include "io/conv_kv_cache.h"
 #include "io/shared_kv_cache.h"
 #include "io/windowed_kv_cache.h"
 #include "io/windowed_position_inputs.h"
@@ -443,7 +444,7 @@ void DecoderOnlyPipelineState::UpdateInputsOutputs(DeviceSpan<int32_t>& next_tok
 }
 
 bool DecoderOnlyPipelineState::SupportsRewind() const {
-  if (do_key_value_cache_partial_update_) {
+  if (do_key_value_cache_partial_update_ || HasConvKeyValueCache(model_)) {
     return false;
   }
   if (key_value_cache_ && key_value_cache_->IsModelManaged()) {
@@ -472,12 +473,15 @@ void DecoderOnlyPipelineState::ValidateRewindTo(size_t index) const {
     throw std::runtime_error("RewindTo is not supported for this decoder-pipeline configuration.");
   }
   input_ids_->ValidateRewindTo(index);
-  if (const auto* windowed_pos = dynamic_cast<const WindowedPositionInputs*>(position_inputs_.get())) {
-    windowed_pos->ValidateRewindTo(index);
-  }
+  position_inputs_->ValidateRewindTo(index);
   if (recurrent_state_) {
     recurrent_state_->ValidateRewindTo(index);
   }
+}
+
+void DecoderOnlyPipelineState::ValidateRewindReplay() const {
+  input_ids_->ValidateRewindReplay();
+  position_inputs_->ValidateRewindReplay();
 }
 
 void DecoderOnlyPipelineState::RewindTo(size_t index) {

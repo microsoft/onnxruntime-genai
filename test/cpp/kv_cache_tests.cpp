@@ -159,9 +159,9 @@ TEST(KvCacheTests, AllocatesFullAndSlidingCachesWithGraphDerivedHeadShapes) {
   }
 }
 
-TEST(KvCacheTests, QnnSkipsRedundantKvZeroingWhileCpuPreservesDefaultZeroPolicy) {
+TEST(KvCacheTests, PreservesDefaultZeroPolicyOnCpuAndQnnDevices) {
   EXPECT_TRUE(Generators::GetDeviceInterface(Generators::DeviceType::CPU)->ShouldZeroKeyValueCacheTensors());
-  EXPECT_FALSE(Generators::GetDeviceInterface(Generators::DeviceType::QnnHtp)->ShouldZeroKeyValueCacheTensors());
+  EXPECT_TRUE(Generators::GetDeviceInterface(Generators::DeviceType::QnnHtp)->ShouldZeroKeyValueCacheTensors());
 }
 
 }  // namespace
