@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <span>
 #include <string>
 #include <vector>
 
@@ -41,8 +42,13 @@ std::vector<Config::NamedString> BuildKvCacheFormatSessionEntries(const Config& 
 // Checks the KV cache layout the decoder session actually declares against the strict runtime format: storage dtype
 // and head extent of every paged past key/value input, and the dtype and extent of its "<cache>_side" plane. An ORT
 // build without runtime KV formats ignores the session entries and keeps the exported layout, so this is where a
-// strict request that did not take effect is rejected. Layers whose cache the session does not declare are skipped
-// unless an override names them explicitly. Throws std::runtime_error naming the first mismatch.
+// strict request with an incompatible layout is rejected. This does not prove codec semantics (for example rotation):
+// ORT exposes tensor metadata here, not the effective attention codec. Layers whose cache the session does not declare
+// are skipped unless an override names them explicitly. Throws std::runtime_error naming the first mismatch.
 void ValidateEffectiveKvCacheLayouts(const Config& config, const ModelStateMetadata& metadata);
+
+// Validates only the paged layers owned by a decoder partition.
+void ValidateEffectiveKvCacheLayouts(const Config& config, const ModelStateMetadata& metadata,
+                                    std::span<const int> layer_ids);
 
 }  // namespace Generators

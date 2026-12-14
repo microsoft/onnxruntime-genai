@@ -12,6 +12,7 @@
 #include "../../../src/config.h"
 #include "../../../src/engine/kv_cache_plan.h"
 #include "../../../src/engine/paged_key_value_cache.h"
+#include "engine_test_helpers.h"
 
 namespace Generators {
 namespace {
@@ -81,6 +82,34 @@ TEST(KvCachePlanTest, AllPresetsResolveToOrtPhysicalRowLayouts) {
     EXPECT_EQ(pair.k.Layout(256, onnxruntime::kv_cache::kDataTypeBFloat16).PhysicalBytes(), c.k_bytes);
     EXPECT_EQ(pair.v.Layout(256, onnxruntime::kv_cache::kDataTypeBFloat16).PhysicalBytes(), c.v_bytes);
   }
+}
+
+TEST(KvCachePlanTest, GeneratedSessionEntriesReachInheritingPipelineOptions) {
+  auto config = CreateConfig(GetOrtEnv(), MODEL_PATH "engine/dummy-decoder");
+  config->model.decoder.kv_cache.emplace();
+  config->model.decoder.kv_cache->format.preset = "fp16";
+  config->model.decoder.kv_cache->format.strict = false;
+  for (const char* id : {"inherited", "overridden", "independent"}) {
+    auto& pipeline = config->model.decoder.pipeline.emplace_back();
+    pipeline.model_id = id;
+    pipeline.session_options.emplace();
+    pipeline.inherit_session_options = pipeline.model_id != "independent";
+    if (pipeline.model_id == "overridden")
+      pipeline.session_options->config_entries.emplace_back("session.kv_cache.preset", "bf16");
+  }
+  const auto model = CreateModel(GetOrtEnv(), std::move(config));
+  const auto read_preset = [](OrtSessionOptions* options) {
+    size_t size = 0;
+    Ort::ThrowOnError(Ort::api->GetSessionConfigEntry(options, "session.kv_cache.preset", nullptr, &size));
+    std::string value(size, '\0');
+    Ort::ThrowOnError(Ort::api->GetSessionConfigEntry(options, "session.kv_cache.preset", value.data(), &size));
+    if (!value.empty() && value.back() == '\0') value.pop_back();
+    return value;
+  };
+  EXPECT_EQ(read_preset(model->session_options_.get()), "fp16");
+  EXPECT_EQ(read_preset(model->GetSessionOptions("inherited")), "fp16");
+  EXPECT_EQ(read_preset(model->GetSessionOptions("overridden")), "bf16");
+  EXPECT_FALSE(model->GetSessionOptions("independent")->HasConfigEntry("session.kv_cache.preset"));
 }
 
 TEST(KvCachePlanTest, ConfiguredSidesResolveLikeOrt) {
@@ -255,6 +284,39 @@ TEST(KvCachePlanTest, StrictFormatChecksTheLayoutTheSessionDeclares) {
   // Non-strict formats accept ORT's fallback to the exported layout.
   cfg.model.decoder.kv_cache->format.strict = false;
   EXPECT_EQ(EffectiveLayoutError(cfg, untransformed), "");
+}
+
+TEST(KvCachePlanTest, DecoderPartitionsValidateOnlyTheirOwnLayers) {
+  Config cfg = MakeFormatConfig(2);
+  cfg.model.decoder.kv_cache->format.overrides = {MakeOverride({0, 1})};
+  cfg.model.decoder.kv_cache->format.overrides[0].preset = "k8v4";
+  FakeKvMetadata stage0, stage1;
+  AddTransformedK8v4Layer(stage0, 0);
+  AddTransformedK8v4Layer(stage1, 1);
+  const std::vector<int> layers0{0}, layers1{1};
+  EXPECT_NO_THROW(ValidateEffectiveKvCacheLayouts(cfg, stage0, layers0));
+  EXPECT_NO_THROW(ValidateEffectiveKvCacheLayouts(cfg, stage1, layers1));
+  EXPECT_THROW(ValidateEffectiveKvCacheLayouts(cfg, stage0), std::runtime_error);
+  EXPECT_THROW(ValidateEffectiveKvCacheLayouts(cfg, stage1), std::runtime_error);
+  stage0.AddInput("past_key_values.0.key", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, {-1, 16, 2, 128});
+  EXPECT_THROW(ValidateEffectiveKvCacheLayouts(cfg, stage0, layers0), std::runtime_error);
+  EXPECT_NO_THROW(ValidateEffectiveKvCacheLayouts(cfg, stage1, layers1));
+}
+
+TEST(KvCachePlanTest, StrictLayoutValidationCannotDistinguishRotationCodecs) {
+  Config cfg = MakeFormatConfig(1);
+  auto& format = cfg.model.decoder.kv_cache->format;
+  format.preset = "int8_g64";
+  FakeKvMetadata metadata;
+  for (const std::string side : {"key", "value"}) {
+    metadata.AddInput("past_key_values.0." + side, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8, {-1, 16, 2, 128});
+    metadata.AddInput("past_key_values.0." + side + "_side", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, {-1, 16, 2, 2});
+  }
+  EXPECT_NO_THROW(ValidateEffectiveKvCacheLayouts(cfg, metadata));
+  auto unrotated = ResolveGlobalKvFormat(cfg).k;
+  unrotated.rotation = onnxruntime::kv_cache::KvRotation::kNone;
+  format.k.spec = onnxruntime::kv_cache::KvFormatToString(unrotated);
+  EXPECT_NO_THROW(ValidateEffectiveKvCacheLayouts(cfg, metadata));
 }
 
 TEST(KvCachePlanTest, SideBindingsRequireBothHalvesAndConfiguredScaleCaches) {

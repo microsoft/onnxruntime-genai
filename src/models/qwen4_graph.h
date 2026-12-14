@@ -1404,6 +1404,7 @@ struct Qwen4GraphModel : Model {
   void DestroyDecodeState();
   void InitializeDecodeState(bool is_session_recreation = false);
   void RecreateCapturedSessions();
+  void ValidateTargetKvCacheLayouts() const;
   std::string target_filename_, head_s1_filename_, head_s2_filename_, head_r2_filename_;
   std::atomic<bool> leased_{false};
   std::atomic<bool> context_healthy_{true};

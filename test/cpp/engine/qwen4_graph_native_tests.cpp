@@ -461,6 +461,40 @@ TEST_F(Qwen4GraphNativeTest, StreamedKvMatchesResidentAcrossConsecutiveRequests)
   }
 }
 
+TEST_F(Qwen4GraphNativeTest, StrictKvLayoutChecksTheSelectedTargetGraph) {
+  const ScopedTempDir dir{"genai_qwen4_strict_selected_"};
+  WriteSyntheticKvPackage(dir.path(), BuildSyntheticTwoLayerKvOnnx(ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16));
+  std::filesystem::copy_file(dir.path() / "decoder.onnx", dir.path() / "model_s2.onnx");
+  for (const std::string drafts : {"0", "1"}) {
+    SCOPED_TRACE(drafts);
+    const ScopedEnvironmentVariable env{"ORT_QWEN4_MTP_DRAFTS", drafts};
+    auto config = CreateConfig(GetOrtEnv(), dir.path().string().c_str());
+    config->model.decoder.num_hidden_layers = 2;
+    config->model.decoder.head_size = 256;
+    config->model.decoder.kv_cache.emplace();
+    config->model.decoder.kv_cache->format.preset = "int8_token_head";
+    try {
+      static_cast<void>(CreateModel(GetOrtEnv(), std::move(config)));
+      FAIL() << "The selected graph's untransformed layout must be rejected";
+    } catch (const std::runtime_error& error) {
+      EXPECT_NE(std::string{error.what()}.find("declares float16 storage instead of int8"), std::string::npos)
+          << error.what();
+    }
+  }
+}
+
+TEST_F(Qwen4GraphNativeTest, RuntimeProfileKvFormatReachesSessionOptions) {
+  const ScopedEnvironmentVariable profile{"ORTGENAI_ENABLE_RUNTIME_PROFILE", "kv-profile"};
+  auto config = CreateConfig(GetOrtEnv(), MODEL_PATH "engine/synthetic-qwen4");
+  OverlayConfig(*config, R"({"runtime_profiles":[{
+    "id":"kv-profile","eligibility":{"minimum_total_device_memory_bytes":0},
+    "overlay":{"model":{"decoder":{"kv_cache":{"format":{"preset":"fp16","strict":false}}}}}
+  }]})");
+  auto model = CreateModel(GetOrtEnv(), std::move(config));
+  EXPECT_TRUE(model->session_options_->HasConfigEntry("session.kv_cache.preset"));
+  EXPECT_TRUE(model->session_options_->HasConfigEntry("session.kv_cache.strict"));
+}
+
 // The counter graph above only reads position 0, inside the hot window. This one reads its KV counter at a position past
 // the configured 16-token hot window, and the requests grow the sequence past that window, so the streamed (host-mapped)
 // cold region must hold exactly what the resident cache holds. The synthetic graph has no QSA attention kernel, so this

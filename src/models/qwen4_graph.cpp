@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 //
 // Qwen3.8-Flash-Next NVFP4 CUDA-graph decode + MTP(1): model and device engine. See qwen4_graph.h.
+#include "engine/kv_cache_plan.h"
 #include "engine/step_plan.h"
 #include "env_utils.h"
 #include "generator/generators.h"
@@ -6751,6 +6752,7 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
     session_target_ = CreateSession(ort_env, target_filename, session_options_.get());
   }
   session_info_.Add(*session_target_);
+  ValidateTargetKvCacheLayouts();
   // The outputs of the session are authoritative (the model file may not be a protobuf one): refuse a ring-bank target for
   // several slots before anything else is built.
   ValidateQwen4BatchedTargetOutputs(ResolveQwen4MaxBatchSize(*config_), session_target_->GetOutputNames());
@@ -6916,6 +6918,7 @@ void Qwen4GraphModel::RecreateCapturedSessions() {
     } else {
       session_target_ = CreateSession(env, target_filename_, session_options_.get(), true);
     }
+    ValidateTargetKvCacheLayouts();
     if (head_session_options_) {
       session_head_s1_ = CreateSession(env, head_s1_filename_, head_session_options_.get(), true);
       session_head_s2_ = CreateSession(env, head_s2_filename_, head_session_options_.get(), true);
@@ -6927,6 +6930,25 @@ void Qwen4GraphModel::RecreateCapturedSessions() {
     DestroyDecodeState();
     throw;
   }
+}
+
+void Qwen4GraphModel::ValidateTargetKvCacheLayouts() const {
+  if (!config_->model.decoder.kv_cache)
+    return;
+  const auto paged_layers = PagedKeyValueLayerIds(*config_);
+  const auto validate = [&](OrtSession& session, bool stage0) {
+    std::vector<int> layers;
+    for (const int layer : paged_layers) {
+      if (!dual_gpu_ || (layer < split_plan_.split_layer) == stage0)
+        layers.push_back(layer);
+    }
+    SessionInfo info;
+    info.Add(session);
+    ValidateEffectiveKvCacheLayouts(*config_, info, layers);
+  };
+  if (dual_gpu_)
+    validate(*session_target_stage0_, true);
+  validate(*session_target_, false);
 }
 
 Qwen4EmbeddingTable Qwen4GraphModel::EmbeddingTable() const {

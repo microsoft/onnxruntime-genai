@@ -256,11 +256,16 @@ std::vector<Config::NamedString> BuildKvCacheFormatSessionEntries(const Config& 
 }
 
 void ValidateEffectiveKvCacheLayouts(const Config& config, const ModelStateMetadata& metadata) {
+  ValidateEffectiveKvCacheLayouts(config, metadata, PagedKeyValueLayerIds(config));
+}
+
+void ValidateEffectiveKvCacheLayouts(const Config& config, const ModelStateMetadata& metadata,
+                                    std::span<const int> layer_ids) {
   const auto& decoder = config.model.decoder;
   if (!decoder.kv_cache.has_value() || !decoder.kv_cache->format.strict) return;
   const KvCacheFormatPair global = ResolveGlobalKvFormat(config);
   const std::set<int> sliding = SlidingLayers(config);
-  for (const int lid : PagedKeyValueLayerIds(config)) {
+  for (const int lid : layer_ids) {
     const bool is_sliding = sliding.count(lid) > 0;
     const auto* ov = FindKvFormatOverride(config, lid, is_sliding);
     const bool explicitly_selected = ov != nullptr && std::find(ov->layers.begin(), ov->layers.end(), lid) != ov->layers.end();

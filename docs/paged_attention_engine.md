@@ -10,6 +10,16 @@ The `Engine` can use either static batching or dynamic batching. This document f
 
 The dynamic path manages paged KV decoder state together with per-request search and sampler state. When the decoder manifest also declares `fixed_conv` or `fixed_recurrent` state groups, `PagedCacheManager` owns a `FixedStatePool` and reserves, stages, and commits its per-request slots inside the same transaction as the paged blocks. `HybridDecoderIO` binds those fixed tensors alongside the existing packed variable-length contract. Execution is selected from manifest capabilities rather than model names, and every Engine-owned mutable state participates in the same transaction boundary.
 
+`model.decoder.kv_cache.format` is resolved after automatic runtime-profile selection.
+With `strict=true` (the default), session creation checks the effective tensor storage
+types, packed head extents, and side-plane types and extents. Qwen4 checks the selected
+target graph, including both dual-GPU partitions and recreated sessions, against each
+partition's own paged layers. These are **layout checks, not codec attestation**: ORT's
+session tensor metadata does not expose the effective attention codec or rotation,
+so equal-layout codecs such as rotated and unrotated INT8 cannot be distinguished.
+Use an ORT build supporting the requested codec and validate inference numerically;
+`strict=false` additionally permits fallback to an incompatible exported layout.
+
 > **Experimental low-level API:** An Engine creates model-bound Requests. `BeginTurn()` queues both
 > initial input and later continuation input and snapshots an opaque `TurnOptions` object. Request
 > creation can also snapshot a prompt-plus-generated session-token limit. Successful Turns receive
