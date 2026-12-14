@@ -190,6 +190,10 @@ typedef uint32_t OgaErrorCode;
  */
 OGA_EXPORT void OGA_API_CALL OgaShutdown();
 
+/** Initialize ONNX Runtime before first use. A non-null path selects the library on
+ * dynamic-loading builds. Once initialized, the runtime cannot be changed. */
+OGA_EXPORT OgaResult* OGA_API_CALL OgaInitializeOrt(const char* library_path);
+
 /**
  * \brief Enable or disable non-essential telemetry event collection.
  *

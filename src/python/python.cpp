@@ -522,6 +522,14 @@ void SetLogCallback(std::optional<const pybind11::function> callback) {
 }
 
 PYBIND11_MODULE(onnxruntime_genai, m) {
+  m.def("_initialize_ort", [](const std::string& path) {
+    try {
+      OgaCheckResult(OgaInitializeOrt(path.c_str()));
+    } catch (const std::runtime_error& error) {
+      throw pybind11::import_error("Failed to initialize ONNX Runtime from " + path + ": " + error.what());
+    }
+  });
+
   m.doc() = R"pbdoc(
         Ort Generators library
         ----------------------

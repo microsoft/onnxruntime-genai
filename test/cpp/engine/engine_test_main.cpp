@@ -27,6 +27,7 @@
 #include "telemetry_test_environment.h"
 
 int main(int argc, char** argv) {
+  Ort::InitApi();
   // Suppress telemetry before any genai symbol runs, matching the other native test binaries.
   Generators::test::SuppressTelemetryForTests();
 

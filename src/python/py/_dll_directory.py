@@ -1,6 +1,8 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License
 
+from __future__ import annotations
+
 import ctypes
 import glob
 import importlib.util
@@ -20,14 +22,12 @@ def _is_macos():
     return sys.platform.startswith("darwin")
 
 
-def add_onnxruntime_dependency(package_id: str):
+def add_onnxruntime_dependency() -> str | None:
     """Add the onnxruntime shared library dependency.
 
     On Windows, this function adds the onnxruntime DLL directory to the DLL search path.
-    On Linux, this function loads the onnxruntime shared library and its dependencies
-    so that they can be found by the dynamic linker.
-    On Linux and macOS, an explicit ORT_LIB_PATH selects the runtime instead of
-    the installed onnxruntime package. Empty or unloadable overrides raise an error.
+    On Linux and macOS, return the path to load in native code. An explicit
+    ORT_LIB_PATH selects the runtime instead of the installed onnxruntime package.
     """
     if _is_windows():
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -61,15 +61,12 @@ def add_onnxruntime_dependency(package_id: str):
         if target_lib_path is not None:
             if not target_lib_path:
                 raise ImportError("ORT_LIB_PATH must not be empty.")
-            _ = ctypes.CDLL(target_lib_path)
-            return
+            return target_lib_path
 
         ort_package = importlib.util.find_spec("onnxruntime")
         if not ort_package:
             raise ImportError("Could not find the onnxruntime package.")
 
-        # Load the onnxruntime shared library here since we can find the path in python with ease.
-        # This avoids needing to know the exact path of the shared library from native code.
         ort_package_path = ort_package.submodule_search_locations[0]
         if _is_linux():
             ort_lib_path = glob.glob(os.path.join(ort_package_path, "capi", "libonnxruntime.so*"))
@@ -78,10 +75,9 @@ def add_onnxruntime_dependency(package_id: str):
         if not ort_lib_path:
             raise ImportError("Could not find the onnxruntime shared library.")
 
-        target_lib_path = ort_lib_path[0]
-        os.environ["ORT_LIB_PATH"] = target_lib_path
+        return ort_lib_path[0]
 
-        _ = ctypes.CDLL(target_lib_path)
+    return None
 
 
 def add_cuda_dependency():

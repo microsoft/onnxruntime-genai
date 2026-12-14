@@ -67,6 +67,7 @@ p_session_->Run(nullptr, input_names, inputs, std::size(inputs), output_names, o
 #pragma once
 #include <charconv>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -189,13 +190,13 @@ inline std::string GetCurrentModuleDir() {
   return module_directory;
 }
 
-inline void* LoadDynamicLibraryIfExists(const std::string& path) {
+inline void* LoadDynamicLibraryIfExists(const std::string& path, bool search_module_directory = true) {
   LOG_INFO("Attempting to dlopen %s", path.c_str());
   void* ort_lib_handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
   if (ort_lib_handle == nullptr) {
     char* err = dlerror();
     LOG_WARN("Error while dlopen: %s", (err != nullptr ? err : "Unknown"));
-    if (path.front() != '/') {
+    if (search_module_directory && path.front() != '/') {
       // If not absolute path, try search for current dir
       std::string current_module_dir = GetCurrentModuleDir();
       std::string local_path{current_module_dir + "/" + path};
@@ -269,12 +270,7 @@ inline void InitApiWithDynamicFn(OrtApiBaseFn ort_api_base_fn) {
 }
 #endif
 
-inline void InitApi() {
-  if (api) {
-    // api was already set.
-    return;
-  }
-
+inline void InitApiImpl(const char* library_path) {
   bool ort_lib = false;
   Generators::GetEnv("ORTGENAI_LOG_ORT_LIB", ort_lib);
   if (ort_lib) {
@@ -307,9 +303,15 @@ inline void InitApi() {
   //
 
   void* ort_lib_handle = nullptr;
-  const char* ort_lib_path = std::getenv("ORT_LIB_PATH");
-  if (ort_lib_path) {
-    ort_lib_handle = LoadDynamicLibraryIfExists(ort_lib_path);
+  const char* ort_lib_path = library_path ? library_path : std::getenv("ORT_LIB_PATH");
+  if (library_path && !*library_path) {
+    throw std::runtime_error("ONNX Runtime library path must not be empty");
+  }
+  if (ort_lib_path && *ort_lib_path) {
+    ort_lib_handle = LoadDynamicLibraryIfExists(ort_lib_path, library_path == nullptr);
+  }
+  if (library_path && !ort_lib_handle) {
+    throw std::runtime_error("Could not load the requested ONNX Runtime library");
   }
 
 #if defined(__linux__)
@@ -359,14 +361,20 @@ inline void InitApi() {
     throw std::runtime_error(std::string("Failed to load onnxruntime. Set ORTGENAI_LOG_ORT_LIB envvar to enable detailed logging."));
   }
 
-  ort_api_base_fn = (OrtApiBaseFn)dlsym(ort_lib_handle, "OrtGetApiBase");
+  auto close_library = [](void* handle) { dlclose(handle); };
+  std::unique_ptr<void, decltype(close_library)> handle{ort_lib_handle, close_library};
+  ort_api_base_fn = (OrtApiBaseFn)dlsym(handle.get(), "OrtGetApiBase");
   if (ort_api_base_fn == nullptr) {
     char* err = dlerror();
     throw std::runtime_error(std::string("Failed to load symbol OrtGetApiBase: ") + (err != nullptr ? err : "Unknown"));
   }
 
   InitApiWithDynamicFn(ort_api_base_fn);
+  handle.release();  // The negotiated function table is used for the lifetime of GenAI.
 #else   // defined(__linux__) || defined(MACOS_USE_DLOPEN)
+  if (library_path) {
+    throw std::runtime_error("Explicit ONNX Runtime loading is not supported on this platform");
+  }
   ort_api_base_fn = &OrtGetApiBase;
   api = ort_api_base_fn()->GetApi(ORT_API_VERSION);
   if (!api)
@@ -377,6 +385,11 @@ inline void InitApi() {
 #endif  // defined(__linux__) || defined(MACOS_USE_DLOPEN)
 
   LOG_INFO("ORT Version: %s. %s", ort_api_base_fn()->GetVersionString(), api->GetBuildInfoString());
+}
+
+inline void InitApi(const char* library_path = nullptr) {
+  static std::once_flag initialized;
+  std::call_once(initialized, InitApiImpl, library_path);
 }
 
 /** \brief All C++ methods that can fail will throw an exception of this type
