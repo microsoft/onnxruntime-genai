@@ -160,13 +160,20 @@ def attention_package(model_path, monkeypatch):
 
 
 def _attention_tokens(package, monkeypatch, capfd, *, streamed=False, pipeline="", overlay=None):
+    onnx = pytest.importorskip("onnx")
+
+    package_config = json.loads((package / "genai_config.json").read_text())
+    decoder_graph = onnx.load(package / package_config["model"]["decoder"]["filename"], load_external_data=False)
+    attention_layers = sum(node.op_type == "DynamicSparseAttention" for node in decoder_graph.graph.node)
+    assert attention_layers > 0
+    monkeypatch.setenv("ORTGENAI_ENABLE_RUNTIME_PROFILE", "none")
     # Three unequal chunks exercise delayed Stage 0 embedding uploads as well as recurrent/KV handoffs.
     chunk, prompt_length, generated = 128, 293, 32
     hot_tokens = 64
     assert prompt_length > chunk * 2 and prompt_length > hot_tokens
     monkeypatch.setenv("ORT_QWEN4_PIPELINE_DEVICES", pipeline)
     monkeypatch.setenv("ORT_QWEN4_KV_STREAMING", "on" if streamed else "off")
-    monkeypatch.setenv("ORT_QWEN4_KV_STREAM_LAYERS", "12" if streamed else "0")
+    monkeypatch.setenv("ORT_QWEN4_KV_STREAM_LAYERS", str(attention_layers) if streamed else "0")
     if pipeline:
         # A bad optional diagnostic setting must not prevent pipeline session creation.
         monkeypatch.setenv("ORT_QWEN4_SPLIT_MODEL_DIR", "relative-diagnostic-path")
@@ -183,9 +190,13 @@ def _attention_tokens(package, monkeypatch, capfd, *, streamed=False, pipeline="
                     },
                     "decoder": {
                         "session_options": {
-                            "ep.cuda.dsa_kv_hot_cache_tokens": str(hot_tokens if streamed else 0)
+                            "ep.cuda.dsa_kv_hot_cache_tokens": str(hot_tokens if streamed else 0),
+                            "ep.cuda.gemm_tactic_cache_to_model": "0",
+                            "session.moe.offload.mode": "required",
+                            "session.moe.offload.device_expert_bytes": str(4 << 30),
                         }
                     },
+                    "dflash2": {"session_options": {"ep.cuda.gemm_tactic_cache_to_model": "0"}},
                 },
                 "engine": {"dynamic_batching": {"max_batch_size": 1, "prefix_caching": False}},
             }
@@ -228,7 +239,7 @@ def _attention_tokens(package, monkeypatch, capfd, *, streamed=False, pipeline="
         log = logs.out + logs.err
         assert "fast_prefill=1" in log
         if streamed:
-            assert "hot_cache_tokens=64, streamed_qsa_layers=12/12" in log
+            assert f"hot_cache_tokens=64, streamed_qsa_layers={attention_layers}/{attention_layers}" in log
         else:
             assert "QSA KV streaming enabled" not in log
         assert ("dual-gpu pipeline:" in log) == bool(pipeline)
