@@ -631,8 +631,9 @@ TEST(Qwen4PleDescriptionTest, RejectsMalformedTables) {
                std::runtime_error);
 
   // Shards may start with at most one leading ".." to reference a shared sibling directory under the model folder's parent.
-  EXPECT_NO_THROW(parse("qwen4_ple_table 1\nn_heads 2\nhead_dim 4\nvocab 2 2\noffset 0 2\n"
-                        "shard ../engram/ple_q8/a.bin 0 4\n"));
+  EXPECT_NO_THROW(parse(
+      "qwen4_ple_table 1\nn_heads 2\nhead_dim 4\nvocab 2 2\noffset 0 2\n"
+      "shard ../engram/ple_q8/a.bin 0 4\n"));
   for (const char* path :
        {"../../a.bin", "ple/../../a.bin", "../engram/../a.bin", "./../a.bin", "..", "../", "/etc/a.bin", "C:/a.bin"}) {
     EXPECT_THROW(parse(std::string("qwen4_ple_table 1\nn_heads 2\nhead_dim 4\nvocab 2 2\noffset 0 2\nshard ") + path +
