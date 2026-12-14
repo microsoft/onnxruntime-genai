@@ -23,10 +23,9 @@ struct RuntimeProfileDeviceMemory {
 };
 
 // Derives the device memory facts for runtime profile selection from the device's reported free/total memory and, when
-// the device has one, its dedicated memory. When the dedicated memory is smaller than the reported total (a WDDM GPU
-// whose total also counts shared system memory), the dedicated total is used, and the free memory is the dedicated
-// memory's own availability: the reported usage spans local and shared memory and says nothing about how much of the
-// dedicated memory is in use, so the free memory stays unknown if the dedicated availability is.
+// the device has one, its dedicated memory. Cap both facts by the dedicated total and local availability, even when
+// the totals agree. Reported usage may span local and shared memory, so free memory stays unknown if local availability
+// is unknown.
 RuntimeProfileDeviceMemory ResolveRuntimeProfileDeviceMemory(
     size_t free_bytes, size_t total_bytes, const std::optional<DedicatedDeviceMemory>& dedicated) noexcept;
 

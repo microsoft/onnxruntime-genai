@@ -72,7 +72,7 @@ from package_io import (
     package_relative_name,
     qwen4_dflash2_aux_blocks,
     qwen4_num_blocks,
-    save_model_replacing,
+    resolve_runtime_profile_graphs,
 )
 from package_paths import reject_output_overlap
 from precision_options import (
@@ -81,7 +81,6 @@ from precision_options import (
     add_precision_cli_args,
     apply_external_data_layout,
     apply_precision_config_to_package,
-    fuse_dsa_qknorm_rotary_gate,
     resolve_precision_config,
 )
 from rope import DEFAULT_ROPE, ContextCapacity, RopeConfig, position_config, validate_reused_positions, yarn_parameters
@@ -3961,6 +3960,7 @@ def build_rc5_package(
         onnx.save_model(m_tier, str(out_pkg / f"model_{t_norm}.onnx"), save_as_external_data=False)
         built_tiers.append(t_norm)
 
+    resolve_runtime_profile_graphs(config, {p.name for p in out_pkg.glob("*.onnx")})
     (out_pkg / "genai_config.json").write_text(json.dumps(config, indent=2) + "\n")
 
     sz_info = compute_package_referenced_size(out_pkg, target_filename)
@@ -4387,55 +4387,11 @@ def export_clean_package(
             load_runtime_profiles_from_json(runtime_profiles_json) if runtime_profiles_json is not None else None
         )
         src_dec = src_model_sec.get("decoder", {})
-        inferred_arch: gb.TargetArchSpec | None = None
-        inferred_df_arch: gb.DFlashArchSpec | None = None
         is_qwen4_35b = int(src_dec.get("num_hidden_layers", 48)) == 40 and int(src_dec.get("hidden_size", 2560)) == 2048
         if is_qwen4_35b and loaded_profiles is None and DEFAULT_QWEN4_35B_RUNTIME_PROFILES_JSON.is_file():
             loaded_profiles = load_runtime_profiles_from_json(DEFAULT_QWEN4_35B_RUNTIME_PROFILES_JSON)
         if int8kv_filename is not None and inferred_capacity is None and loaded_profiles is None:
             config["model"]["decoder"]["filename"] = "model.onnx"
-        if is_qwen4_35b:
-            inferred_arch = gb.TargetArchSpec(
-                vocab_size=int(src_model_sec.get("vocab_size", 248320)),
-                hidden_size=2048,
-                num_hidden_layers=40,
-                num_attention_heads=int(src_dec.get("num_attention_heads", 16)),
-                num_key_value_heads=int(src_dec.get("num_key_value_heads", 2)),
-                head_dim=int(src_dec.get("head_size", 256)),
-                hc_count=4,
-                hc_lowrank=256,
-                linear_num_key_heads=16,
-                linear_key_head_dim=128,
-                linear_num_value_heads=32,
-                linear_value_head_dim=128,
-                num_experts=256,
-                num_experts_per_tok=8,
-                moe_intermediate_size=512,
-                shared_expert_intermediate_size=512,
-                ple_layer_id=1,
-                ple_embed_dim=2048,
-                ple_n_heads=16,
-                ple_head_dim=128,
-                ple_heads_per_ngram=8,
-                dflash_tap_layers=(20, 24, 28, 32, 36),
-                eos_token_id=int(src_model_sec.get("bos_token_id", 248044)),
-            )
-            src_df = src_model_sec.get("dflash2", {})
-            inferred_df_arch = gb.DFlashArchSpec(
-                vocab_size=int(src_model_sec.get("vocab_size", 248320)),
-                hidden_size=2048,
-                num_hidden_layers=int(src_df.get("num_hidden_layers", 5)),
-                num_attention_heads=int(src_dec.get("num_attention_heads", 16)),
-                num_key_value_heads=int(src_df.get("num_key_value_heads", 2)),
-                head_dim=int(src_df.get("head_size", 128)),
-                block_size=int(src_df.get("block_size", 8)),
-                num_draft_tokens=int(src_df.get("num_draft_tokens", 7)),
-                selector_top_k=int(src_df.get("selector_top_k", 16)),
-                sliding_window=int(src_df.get("sliding_window", 2048)),
-                is_causal=True,
-                rope_theta=10000000.0,
-                target_layer_ids=(20, 24, 28, 32, 36),
-            )
         configure_rc5_genai_config(
             config,
             has_int3_layers=y_int3 > 0,
@@ -4479,6 +4435,7 @@ def export_clean_package(
         json.loads(json.dumps(p)) for p in src_cfg.get("runtime_profiles", []) if p.get("id") not in standard_ids
     )
     apply_clean_package_config(config, tactic_cache_dir=tactic_cache_dir)
+    resolve_runtime_profile_graphs(config, {p.name for p in src_root.glob("*.onnx")})
     linked_rel_paths, copied_text_rel_paths = _clean_package_inventory(src_root, config, int8kv_filename)
     # Every destination is checked before anything is created or removed: a package-relative name joined to the output
     # root must stay inside it, and must never be one of the source files it is about to be linked from.
@@ -4509,11 +4466,6 @@ def export_clean_package(
         link_file(src_files[rel], out_resolved / rel, copy=copy)
 
     (out_resolved / "genai_config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
-    for dec_onnx in [out_resolved / "model.onnx", *sorted(out_resolved.glob("model_*.onnx"))]:
-        if dec_onnx.is_file():
-            dec_proto = onnx.load(str(dec_onnx), load_external_data=False)
-            if fuse_dsa_qknorm_rotary_gate(dec_proto) > 0:
-                save_model_replacing(dec_proto, dec_onnx)
     apply_external_data_layout(
         out_resolved,
         external_data_layout=external_data_layout,

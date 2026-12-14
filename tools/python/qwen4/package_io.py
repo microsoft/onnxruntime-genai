@@ -1766,6 +1766,16 @@ def apply_clean_package_config(config: dict, *, tactic_cache_dir: Path | None = 
     return config
 
 
+def resolve_runtime_profile_graphs(config: dict, graph_names: set[str]) -> None:
+    """Resolve the bundled optional INT8-KV decoder to the base graph when that variant was not emitted."""
+    base = config.get("model", {}).get("decoder", {}).get("filename", "model.onnx")
+    if "model_int8kv.onnx" not in graph_names and base in graph_names:
+        for profile in config.get("runtime_profiles", []):
+            decoder = profile.get("overlay", {}).get("model", {}).get("decoder", {})
+            if decoder.get("filename") == "model_int8kv.onnx":
+                decoder["filename"] = base
+
+
 def iter_model_tensors(model: onnx.ModelProto):
     """Yield every `TensorProto` of `model`: graph initializers, the values and indices of sparse initializers, and the
     tensors held by node attributes (`Constant` values and the like), descending into every subgraph and function body."""

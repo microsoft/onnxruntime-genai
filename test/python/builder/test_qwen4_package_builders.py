@@ -1888,7 +1888,8 @@ def test_consolidated_precision_build_rewrites_every_graph_and_keeps_base_packag
     assert not (out_pkg / "qmoe_scales.data").exists()
     for gname in ("model.onnx", "model_2k.onnx", "model_8k.onnx", "dflash2.onnx"):
         locs = external_locations(out_pkg / gname)
-        assert locs and {e["location"] for e in locs.values()} == {"model.onnx.data"}, gname
+        expected = "dflash2.onnx.data" if gname == "dflash2.onnx" else "model.onnx.data"
+        assert locs and {e["location"] for e in locs.values()} == {expected}, gname
     assert external_locations(out_pkg / "model_2k.onnx") == external_locations(out_pkg / "model.onnx")
     assert external_locations(base_pkg / "dflash2.onnx")["dflash2.shared_scales"]["location"] == "qmoe_scales.data"
 
@@ -3104,6 +3105,19 @@ def test_fuse_dsa_qknorm_rotary_gate_and_precision_preserves_output_gate(builder
         ],
     )
     model = helper.make_model(g, opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("com.microsoft", 1)])
+    for exposed in ("q_rot", "k_rot", "k_4d", "gate_sig", "dsa_out"):
+        observable = copy.deepcopy(model)
+        observable.graph.output.append(helper.make_tensor_value_info(exposed, TensorProto.FLOAT16, ["n"]))
+        before = observable.SerializeToString()
+        assert prec.fuse_dsa_qknorm_rotary_gate(observable) == 0
+        assert observable.SerializeToString() == before
+    for norm_name in ("RMSNormRotaryQ", "RMSNormRotaryK"):
+        converted = copy.deepcopy(model)
+        norm = next(n for n in converted.graph.node if n.name.endswith(norm_name))
+        norm.attribute.append(helper.make_attribute("output_fp16", 1))
+        before = converted.SerializeToString()
+        assert prec.fuse_dsa_qknorm_rotary_gate(converted) == 0
+        assert converted.SerializeToString() == before
     # The fixture is a legacy graph: the output-gate Reshape is emitted after the attention node.
     gate_reshape_name = "node_GuardedDSA_4/SigmoidGateMul/ReshapeGate3D"
     names = [n.name for n in model.graph.node]
@@ -3133,6 +3147,183 @@ def test_fuse_dsa_qknorm_rotary_gate_and_precision_preserves_output_gate(builder
         "cos", "sin", "position_ids", "q_norm", "k_norm", "", "clen", "k_sc", "v_sc", "gate_3d",
     ]
     assert dsa.output[0] == "final_out"
+
+
+def test_kv_fp16_precision_keeps_fused_query_and_key_types_equal(builders, tmp_path, monkeypatch):
+    po = import_precision_options()
+    monkeypatch.setattr(
+        po,
+        "HFCheckpointReader",
+        lambda *args, **kwargs: types.SimpleNamespace(
+            read_bf16_tensor=lambda name: torch.ones((2, 4), dtype=torch.bfloat16)
+        ),
+    )
+    inputs = [
+        "query",
+        "key",
+        "value",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "cos",
+        "sin",
+        "pos",
+        "qn",
+        "kn",
+        "",
+        "",
+        "",
+        "",
+        "gate",
+    ]
+    model = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node(
+                    "DynamicSparseAttention",
+                    inputs,
+                    ["out"],
+                    name="node_GuardedDSA_4",
+                    domain="com.microsoft",
+                    do_rotary=1,
+                )
+            ],
+            "fused",
+            [
+                helper.make_tensor_value_info(name, dtype, [1, 1, 4])
+                for name, dtype in (
+                    ("query", TensorProto.BFLOAT16),
+                    ("key", TensorProto.FLOAT16),
+                    ("value", TensorProto.FLOAT16),
+                )
+            ],
+            [],
+            initializer=[numpy_helper.from_array(np.ones((8, 32), dtype=np.float32), "model.rotary_emb.cos_cache")],
+        )
+    )
+    onnx.save(model, str(tmp_path / "model.onnx"))
+    po.apply_precision_config_to_package(
+        tmp_path,
+        po.PrecisionConfig(qsa_qkv_dtype="kv_fp16", indexer_dtype="fp32", external_data_layout="separate"),
+    )
+    reloaded = onnx.load(str(tmp_path / "model.onnx"), load_external_data=False)
+    dsa = next(n for n in reloaded.graph.node if n.op_type == "DynamicSparseAttention")
+    cast = next(n for n in reloaded.graph.node if list(n.output) == [dsa.input[0]])
+    assert cast.op_type == "Cast" and list(cast.input) == ["query"]
+    assert helper.get_attribute_value(next(a for a in cast.attribute if a.name == "to")) == TensorProto.FLOAT16
+    assert dsa.input[1] == "key"
+    assert dsa.input[20] == "gate"
+
+
+def test_fused_dsa_matches_unfused_ort_outputs(builders, tmp_path):
+    import onnxruntime as ort  # noqa: PLC0415
+    from onnxruntime.capi._pybind_state import get_all_operator_schema  # noqa: PLC0415
+
+    if "CUDAExecutionProvider" not in ort.get_available_providers():
+        pytest.skip("DSA parity requires the CUDA execution provider")
+    schema = next(s for s in get_all_operator_schema() if s.name == "DynamicSparseAttention")
+    if not any(i.name == "output_gate" for i in schema.inputs):
+        pytest.skip("DSA parity requires ORT with the fused output_gate ABI (ORT #34462)")
+    po = import_precision_options()
+    rng = np.random.default_rng(42)
+    batch, seq, heads, kv_heads, dim = 1, 2, 16, 2, 256
+    arrays = {
+        "q_gate": rng.normal(0, 0.3, (batch, seq, heads * dim * 2)),
+        "k_3d": rng.normal(0, 0.3, (batch, seq, kv_heads * dim)),
+        "v_3d": rng.normal(0, 0.3, (batch, seq, kv_heads * dim)),
+        "pk": np.zeros((batch, kv_heads, 4, dim)),
+        "pv": np.zeros((batch, kv_heads, 4, dim)),
+    }
+    inits = []
+    for name, array in arrays.items():
+        tensor = TensorProto(name=name, data_type=TensorProto.BFLOAT16, dims=list(array.shape))
+        tensor.raw_data = torch.tensor(array, dtype=torch.bfloat16).view(torch.uint16).numpy().tobytes()
+        inits.append(tensor)
+    angles = np.arange(seq)[:, None] * np.power(10000.0, -np.arange(32)[None, :] / 32)
+    constants = {
+        "q_shape": np.array([batch, seq, heads, 2 * dim], dtype=np.int64),
+        "k_shape": np.array([batch, seq, kv_heads, dim], dtype=np.int64),
+        "flat_shape": np.array([batch, seq, heads * dim], dtype=np.int64),
+        "split": np.array([dim, dim], dtype=np.int64),
+        "position_ids": np.arange(seq, dtype=np.int64).reshape(batch, seq),
+        "cos": np.cos(angles).astype(np.float32),
+        "sin": np.sin(angles).astype(np.float32),
+        "q_norm": rng.uniform(0.75, 1.25, dim).astype(np.float32),
+        "k_norm": rng.uniform(0.75, 1.25, dim).astype(np.float32),
+        "indices": np.array([[0, 0], [0, 1]], dtype=np.int32),
+        "counts": np.array([1, 2], dtype=np.int32),
+        "seqlens": np.array([seq - 1], dtype=np.int32),
+        "total": np.array(seq, dtype=np.int32),
+    }
+    inits.extend(numpy_helper.from_array(array, name) for name, array in constants.items())
+    nodes = [
+        helper.make_node("Reshape", ["q_gate", "q_shape"], ["qg4d"]),
+        helper.make_node("Split", ["qg4d", "split"], ["q4d", "gate4d"], axis=-1),
+        helper.make_node(
+            "RMSNormRotary",
+            ["q4d", "q_norm", "position_ids", "cos", "sin"],
+            ["q_rot"],
+            domain="com.microsoft",
+            rotary_embedding_dim=64,
+            epsilon=1e-6,
+        ),
+        helper.make_node("Reshape", ["k_3d", "k_shape"], ["k4d"]),
+        helper.make_node(
+            "RMSNormRotary",
+            ["k4d", "k_norm", "position_ids", "cos", "sin"],
+            ["k_rot"],
+            domain="com.microsoft",
+            rotary_embedding_dim=64,
+            epsilon=1e-6,
+        ),
+        helper.make_node(
+            "DynamicSparseAttention",
+            ["q_rot", "k_rot", "v_3d", "pk", "pv", "", "", "indices", "counts", "seqlens", "total"],
+            ["attn", "present_k", "present_v"],
+            name="dsa",
+            domain="com.microsoft",
+            num_heads=heads,
+            kv_num_heads=kv_heads,
+            scale=dim**-0.5,
+            attention_mode="selected_only",
+            selected_kv_source="main",
+            is_causal=1,
+        ),
+        helper.make_node("Reshape", ["gate4d", "flat_shape"], ["gate3d"]),
+        helper.make_node("Sigmoid", ["gate3d"], ["gate_sig"]),
+        helper.make_node("Mul", ["attn", "gate_sig"], ["gated"]),
+    ]
+    outputs = []
+    for name, shape in (
+        ("gated", [batch, seq, heads * dim]),
+        ("present_k", [batch, kv_heads, 4, dim]),
+        ("present_v", [batch, kv_heads, 4, dim]),
+    ):
+        nodes.append(helper.make_node("Cast", [name], [f"{name}_fp32"], to=TensorProto.FLOAT))
+        outputs.append(helper.make_tensor_value_info(f"{name}_fp32", TensorProto.FLOAT, shape))
+    unfused = helper.make_model(
+        helper.make_graph(nodes, "parity", [], outputs, initializer=inits),
+        opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("com.microsoft", 1)],
+    )
+    unfused.ir_version = 10
+    fused = copy.deepcopy(unfused)
+    assert po.fuse_dsa_qknorm_rotary_gate(fused) == 1
+    results = []
+    for name, model in (("unfused", unfused), ("fused", fused)):
+        onnx.checker.check_model(model)
+        path = tmp_path / f"{name}.onnx"
+        onnx.save(model, str(path))
+        options = ort.SessionOptions()
+        options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+        session = ort.InferenceSession(str(path), options, providers=["CUDAExecutionProvider"])
+        results.append(session.run(None, {}))
+    for expected, actual in zip(*results, strict=True):
+        np.testing.assert_allclose(actual, expected, rtol=0.03, atol=0.03)
 
 
 def _make_consolidation_fixture_package(pkg_dir: Path) -> dict[str, bytes]:
@@ -3251,7 +3442,7 @@ def test_external_data_consolidation_per_model_and_ple_64k_alignment(builders, t
     # Each graph keeps its own weights in its own file; shared target weights stay in model.onnx.data.
     own_files = {
         "model.onnx": {"wa": "model.onnx.data", "wb": "model.onnx.data"},
-        "dflash2.onnx": {"df1": "dflash2.onnx.data", "df2": "dflash2.onnx.data", "shared_wb": "model.onnx.data"},
+        "dflash2.onnx": {"df1": "dflash2.onnx.data", "df2": "dflash2.onnx.data", "shared_wb": "dflash2.onnx.data"},
         "embedding.onnx": {"emb": "embedding.onnx.data", "tied_df2": "dflash2.onnx.data"},
     }
     expected_values = {**blobs, "shared_wb": blobs["wb"], "tied_df2": blobs["df2"]}
@@ -3318,6 +3509,116 @@ def test_external_data_consolidation_keeps_existing_data_when_staged_blob_is_cor
     assert _ext_locations(pkg_dir / "embedding.onnx")["tied_df2"]["location"] == "dflash2_lmhead.data"
     assert "dflash2_lmhead.data" in (pkg_dir / "weights_pool.txt").read_text()
     assert list(pkg_dir.glob("*.tmp.*")) == []
+
+
+@pytest.mark.parametrize("failure", [None, "reload", "replace"])
+def test_consolidation_visits_recursive_tensors_and_is_transactional(builders, tmp_path, monkeypatch, failure):
+    po = import_precision_options()
+    pkg_dir = tmp_path / "recursive"
+    pkg_dir.mkdir()
+    raw = bytes(range(16)) + np.array([0], dtype=np.int64).tobytes() + b"function"
+    (pkg_dir / "shared.data").write_bytes(raw)
+
+    def tensor(name, offset, length, dtype=TensorProto.UINT8):
+        return builders.pkg.make_ext_init(
+            name, "shared.data", offset, length, dtype, [1 if dtype == TensorProto.INT64 else length]
+        )
+
+    branch = helper.make_graph([], "branch", [], [], initializer=[tensor("nested", 8, 4)])
+    sparse = helper.make_sparse_tensor(tensor("sparse", 12, 4), tensor("indices", 16, 8, TensorProto.INT64), [4])
+    graph = helper.make_graph(
+        [
+            helper.make_node("Constant", [], ["constant"], value=tensor("attribute", 4, 4)),
+            helper.make_node("If", ["condition"], [], then_branch=branch, else_branch=copy.deepcopy(branch)),
+        ],
+        "recursive",
+        [],
+        [],
+        initializer=[tensor("top", 0, 4)],
+        sparse_initializer=[sparse],
+    )
+    model = helper.make_model(graph)
+    model.functions.append(
+        helper.make_function(
+            "test",
+            "F",
+            [],
+            ["out"],
+            [helper.make_node("Constant", [], ["out"], value=tensor("function", 24, 8))],
+            [helper.make_opsetid("", 17)],
+        )
+    )
+    onnx.save(model, str(pkg_dir / "model.onnx"))
+    before = snapshot(pkg_dir)
+    if failure == "reload":
+        real_load = po.onnx.load
+
+        def fail_reload(path, *args, **kwargs):
+            loaded = real_load(path, *args, **kwargs)
+            if ".consolidate." in str(path) and any(
+                e.key == "location" and e.value == "model.onnx.data"
+                for t in po.iter_model_tensors(loaded)
+                for e in t.external_data
+            ):
+                raise RuntimeError("injected reload failure")
+            return loaded
+
+        monkeypatch.setattr(po.onnx, "load", fail_reload)
+    elif failure == "replace":
+        real_replace = Path.replace
+
+        def fail_replace(path, target):
+            if ".consolidate." in path.parent.name and path.name == "model.onnx" and Path(target).parent == pkg_dir:
+                raise RuntimeError("injected replace failure")
+            return real_replace(path, target)
+
+        monkeypatch.setattr(Path, "replace", fail_replace)
+    if failure:
+        with pytest.raises(RuntimeError, match=f"injected {failure} failure"):
+            po.consolidate_package_external_data(pkg_dir)
+        assert snapshot(pkg_dir) == before
+    else:
+        po.consolidate_package_external_data(pkg_dir)
+        assert not (pkg_dir / "shared.data").exists()
+        loaded = onnx.load(str(pkg_dir / "model.onnx"), load_external_data=False)
+        expected = {
+            "top": raw[:4],
+            "attribute": raw[4:8],
+            "nested": raw[8:12],
+            "sparse": raw[12:16],
+            "indices": raw[16:24],
+            "function": raw[24:],
+        }
+        for t in po.iter_model_tensors(loaded):
+            assert {e.key: e.value for e in t.external_data}["location"] == "model.onnx.data"
+            onnx.external_data_helper.load_external_data_for_tensor(t, str(pkg_dir))
+            assert t.raw_data == expected[t.name]
+    assert not list(tmp_path.glob(".*.consolidate.*"))
+
+
+def test_clean_export_migrates_inherited_drafter_data_without_rewriting_attention(builders, tmp_path):
+    base, _pool = make_synthetic_rc5_base_package(tmp_path)
+    data = b"private drafter weights"
+    (base / "model.onnx.data").write_bytes(data)
+    inherited = builders.pkg.make_ext_init("draft", "model.onnx.data", 0, len(data), TensorProto.UINT8, [len(data)])
+    onnx.save(
+        helper.make_model(helper.make_graph([], "draft", [], [], initializer=[inherited])), str(base / "dflash2.onnx")
+    )
+    cfg_path = base / "genai_config.json"
+    cfg = json.loads(cfg_path.read_text())
+    cfg["model"]["dflash2"] = {"filename": "dflash2.onnx"}
+    cfg_path.write_text(json.dumps(cfg))
+    before = snapshot(base)
+    out = tmp_path / "clean"
+    builders.pkg.export_clean_package(base, out, copy=True)
+    assert snapshot(base) == before
+    assert _ext_locations(out / "dflash2.onnx")["draft"]["location"] == "dflash2.onnx.data"
+    isolated = tmp_path / "draft_only"
+    isolated.mkdir()
+    for name in ("dflash2.onnx", "dflash2.onnx.data"):
+        shutil.copy2(out / name, isolated / name)
+    loaded = onnx.load(str(isolated / "dflash2.onnx"), load_external_data=True)
+    assert loaded.graph.initializer[0].raw_data == data
 
 
 @pytest.mark.parametrize("explicit_files", [None, 2, 3])
@@ -4252,3 +4553,52 @@ def test_load_runtime_profiles_from_json_and_qwen4_35b_defaults(builders, tmp_pa
     assert parsed_rc5.runtime_profiles == wrapped_path
     parsed_gguf = gguf.build_arg_parser().parse_args(["--runtime-profiles", str(list_path)])
     assert parsed_gguf.runtime_profiles == list_path
+
+
+@pytest.mark.parametrize("with_int8_variant", [False, True])
+def test_bundled_profiles_reference_emitted_graphs_fresh_precision_and_clean(builders, tmp_path, with_int8_variant):
+    pkg = builders.pkg
+    po = import_precision_options()
+    base, pool = make_synthetic_rc5_base_package(tmp_path)
+    out = tmp_path / "fresh"
+    assert (
+        pkg.main(
+            [
+                "--base-pkg",
+                str(base),
+                "--pool-dir",
+                str(pool),
+                "--out",
+                str(out),
+                "--qmoe-xyz",
+                "4,0,0",
+                "--runtime-profiles",
+                str(pkg.DEFAULT_QWEN4_35B_RUNTIME_PROFILES_JSON),
+            ]
+        )
+        == 0
+    )
+
+    def profile_graphs(directory):
+        cfg = json.loads((directory / "genai_config.json").read_text())
+        return {p["overlay"]["model"]["decoder"]["filename"] for p in cfg["runtime_profiles"]}
+
+    assert profile_graphs(out) == {"model.onnx"}
+    model = onnx.load(str(out / "model.onnx"), load_external_data=False)
+    model.graph.initializer.append(
+        numpy_helper.from_array(np.ones((8, 32), dtype=np.float32), "model.rotary_emb.cos_cache")
+    )
+    onnx.save(model, str(out / "model.onnx"))
+    if with_int8_variant:
+        shutil.copy2(out / "model.onnx", out / "model_int8kv.onnx")
+    cfg = json.loads((out / "genai_config.json").read_text())
+    cfg["model"]["decoder"].update(num_hidden_layers=40, hidden_size=2048)
+    cfg["runtime_profiles"] = pkg.load_runtime_profiles_from_json(pkg.DEFAULT_QWEN4_35B_RUNTIME_PROFILES_JSON)
+    (out / "genai_config.json").write_text(json.dumps(cfg))
+    po.apply_precision_config_to_package(out, po.PrecisionConfig(kv_cache_dtype="bf16"))
+    expected = {"model_int8kv.onnx"} if with_int8_variant else {"model.onnx"}
+    assert profile_graphs(out) == expected
+    clean = tmp_path / "clean"
+    pkg.export_clean_package(out, clean, copy=True)
+    assert profile_graphs(clean) == expected
+    assert all((clean / name).is_file() for name in profile_graphs(clean))

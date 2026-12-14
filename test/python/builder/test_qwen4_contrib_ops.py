@@ -42,6 +42,7 @@ def record_calls(model, method_names):
 def make_sparse_model(paged):
     model = object.__new__(Qwen4ExpTextModel)
     model.use_paged_attention = paged
+    model.ep = "cuda"
     model.hidden_rows_dim = "num_tokens"
     model.io_dtype = ir.DataType.FLOAT16
     model.num_attn_heads = 8
@@ -62,6 +63,7 @@ def make_sparse_model(paged):
         "q_path": "query",
         "k_path": "key",
         "v_path": "value",
+        "gate_path": "output_gate",
         "scale": 0.25,
         "softcap": None,
         "qk_norm_epsilon": 1e-6,
@@ -93,6 +95,8 @@ def make_sparse_model(paged):
             "make_reshape",
             "make_cast",
             "make_gather",
+            "make_sigmoid",
+            "make_mul",
             "make_node",
             "make_value",
         ],
@@ -114,7 +118,6 @@ def make_sparse_model(paged):
         lambda self, layer_id: ("past_key", "past_value", "present_key", "present_value"), model
     )
     model.make_selected_counts = MethodType(lambda self, layer_id, selected, capacity, packed: "selected_counts", model)
-    model.make_attention_output_proj = MethodType(lambda self, layer_id, attention, root_input: None, model)
     return model
 
 
@@ -125,7 +128,7 @@ def make_attention():
         q_layernorm=norm,
         k_layernorm=norm,
     )
-    return SimpleNamespace(q_norm=norm, k_norm=norm, indexer=indexer)
+    return SimpleNamespace(q_norm=norm, k_norm=norm, indexer=indexer, o_proj=SimpleNamespace(bias=None))
 
 
 def test_dense_cuda_indexer_cache_shapes_are_symbolic(monkeypatch):
@@ -1159,6 +1162,8 @@ def test_dense_qwen_sparse_attention_emits_indexer_and_dynamic_executor():
     ]
     assert attention["inputs"][11:13] == ["cos_cache", "sin_cache"]
     assert attention["inputs"][13] == "/model/layers.3/attn/DynamicSparseAttention/position_ids/Gather/output_0"
+    assert attention["inputs"][20] == "output_gate"
+    assert not any(method in ("make_sigmoid", "make_mul") for method, _, _ in model.calls)
     position_gather = next(
         call
         for call in model.calls
@@ -1175,6 +1180,17 @@ def test_dense_qwen_sparse_attention_emits_indexer_and_dynamic_executor():
     assert attention["is_causal"] == 1
     assert attention["attention_mode"] == "selected_only"
     assert attention["selected_kv_source"] == "main"
+
+
+def test_dense_sparse_attention_keeps_unfused_gate_on_other_providers():
+    model = make_sparse_model(paged=False)
+    model.ep = "cpu"
+    model.make_qwen_sparse_attention(3, make_attention(), "hidden_states")
+    attention = next(kwargs for op_type, kwargs in emitted_nodes(model) if op_type == "DynamicSparseAttention")
+    assert len(attention["inputs"]) == 17
+    gate = next(args for method, args, _ in model.calls if method == "make_sigmoid")
+    assert gate[1] == "output_gate"
+    assert any(method == "make_mul" for method, _, _ in model.calls)
 
 
 def test_paged_qwen_sparse_attention_emits_packed_indexer_and_shared_attention_schema():

@@ -353,12 +353,12 @@ void QueryHostMemoryFacts(std::optional<uint64_t>& effective_host_bytes,
 
 RuntimeProfileDeviceMemory ResolveRuntimeProfileDeviceMemory(
     size_t free_bytes, size_t total_bytes, const std::optional<DedicatedDeviceMemory>& dedicated) noexcept {
-  if (!dedicated || dedicated->total_bytes == 0 || dedicated->total_bytes >= total_bytes) {
+  if (!dedicated || dedicated->total_bytes == 0) {
     return {total_bytes, free_bytes};
   }
-  RuntimeProfileDeviceMemory memory{dedicated->total_bytes, std::nullopt};
+  RuntimeProfileDeviceMemory memory{std::min(dedicated->total_bytes, total_bytes), std::nullopt};
   if (dedicated->available_bytes) {
-    memory.free_bytes = std::min<uint64_t>(*dedicated->available_bytes, dedicated->total_bytes);
+    memory.free_bytes = std::min<uint64_t>({free_bytes, *dedicated->available_bytes, memory.total_bytes});
   }
   return memory;
 }

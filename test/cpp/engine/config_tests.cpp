@@ -22,6 +22,7 @@
 #include "config.h"
 #include "engine_test_doubles.h"
 #include "json.h"
+#include "ep/cuda/dedicated_memory.h"
 #include "models/model_type.h"
 #include "models/runtime_profiles.h"
 #include "models/session_options.h"
@@ -1578,10 +1579,12 @@ TEST(ConfigTest, RuntimeProfileUsesDedicatedDeviceMemoryOnlyWhenItsAvailabilityI
   const std::vector<Case> cases = {
       {"no dedicated memory reported", 200, 150, std::nullopt, 200, 150},
       {"zero dedicated total", 200, 150, DedicatedDeviceMemory{0, 10}, 200, 150},
-      {"dedicated total not below the combined total", 100, 60, DedicatedDeviceMemory{100, 5}, 100, 60},
+      {"equal totals still use the local budget", 100, 60, DedicatedDeviceMemory{100, 5}, 100, 5},
+      {"dedicated total above CUDA total", 100, 60, DedicatedDeviceMemory{200, 5}, 100, 5},
+      {"CUDA free is the tighter bound", 100, 5, DedicatedDeviceMemory{100, 60}, 100, 5},
       {"dedicated availability unknown", 200, 190, DedicatedDeviceMemory{100, std::nullopt}, 100, std::nullopt},
       // The combined usage (150) exceeds the dedicated total, yet the dedicated memory still has room.
-      {"combined usage beyond the dedicated total", 200, 50, DedicatedDeviceMemory{100, 70}, 100, 70},
+      {"combined usage beyond the dedicated total", 200, 50, DedicatedDeviceMemory{100, 70}, 100, 50},
       // The combined usage (10) is small, yet the dedicated memory is nearly full.
       {"combined usage below the dedicated usage", 200, 190, DedicatedDeviceMemory{100, 5}, 100, 5},
       {"dedicated availability above its total", 200, 190, DedicatedDeviceMemory{100, 150}, 100, 100},
@@ -1607,7 +1610,7 @@ TEST(ConfigTest, RuntimeProfileUsesDedicatedDeviceMemoryOnlyWhenItsAvailabilityI
   })");
   for (const auto& [dedicated, expected_blocks] : {
            std::pair{std::optional<DedicatedDeviceMemory>{}, 128u},
-           std::pair{std::optional<DedicatedDeviceMemory>{DedicatedDeviceMemory{100, 70}}, 64u},
+           std::pair{std::optional<DedicatedDeviceMemory>{DedicatedDeviceMemory{100, 70}}, 32u},
            std::pair{std::optional<DedicatedDeviceMemory>{DedicatedDeviceMemory{100, 5}}, 32u},
            std::pair{std::optional<DedicatedDeviceMemory>{DedicatedDeviceMemory{100, std::nullopt}}, 32u}}) {
     auto candidate = config;
@@ -1618,6 +1621,21 @@ TEST(ConfigTest, RuntimeProfileUsesDedicatedDeviceMemoryOnlyWhenItsAvailabilityI
     ApplyRuntimeProfileForSelectedDevice(candidate, device);
     EXPECT_EQ(*candidate.engine.dynamic_batching->num_blocks, expected_blocks);
   }
+}
+
+TEST(ConfigTest, DedicatedMemoryQueriesCudaNodesRatherThanNodeZero) {
+  std::vector<uint32_t> queried;
+  const auto query = [&](uint32_t node) -> std::optional<size_t> {
+    queried.push_back(node);
+    return node == 2 ? 80 : 40;
+  };
+  EXPECT_EQ(QueryCudaNodeMemory(1u << 2, query), 80u);
+  EXPECT_EQ(queried, (std::vector<uint32_t>{2}));
+  queried.clear();
+  EXPECT_EQ(QueryCudaNodeMemory((1u << 2) | (1u << 4), query), 40u);
+  EXPECT_EQ(queried, (std::vector<uint32_t>{2, 4}));
+  EXPECT_EQ(QueryCudaNodeMemory(1u << 2, [](uint32_t) -> std::optional<size_t> { return std::nullopt; }), std::nullopt);
+  EXPECT_EQ(QueryCudaNodeMemory(0, query), std::nullopt);
 }
 
 TEST(ConfigTest, RuntimeProfileLogsSelectedAndBaseWithObservedFacts) {

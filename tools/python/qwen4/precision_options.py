@@ -51,10 +51,14 @@ from package_io import (
     existing_popularity_file,
     finalize_clean_package_dir,
     format_gguf_ple_table_lines,
+    iter_model_tensors,
     load_runtime_profiles_from_json,
     make_ext_init,
+    model_external_data_files,
+    package_relative_name,
     read_gguf_tensor_infos,
     read_ple_table_spec,
+    resolve_runtime_profile_graphs,
     save_model_replacing,
     set_inline_f32,
     validate_engram_gguf,
@@ -577,6 +581,80 @@ def consolidate_package_external_data(
     include_bank_metadata: bool = True,
     ple_num_files: int | None = None,
 ) -> dict[str, object]:
+    """Stage the complete per-model relayout, reload every graph, and roll back replacement failures."""
+    stage = pkg_dir.with_name(f".{pkg_dir.name}.consolidate.{os.getpid()}")
+    stage.mkdir()
+    backup = stage / ".originals"
+    moved: list[Path] = []
+    installed: list[Path] = []
+    retain_backup = False
+    try:
+        originals = {p.relative_to(pkg_dir) for p in pkg_dir.rglob("*") if p.is_file()}
+        for rel in originals:
+            dst = stage / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.link((pkg_dir / rel).resolve(), dst)
+            except OSError:
+                shutil.copy2(pkg_dir / rel, dst)
+        result = consolidate_package_external_data_staged(
+            stage, target_data_name, include_bank_metadata=include_bank_metadata, ple_num_files=ple_num_files
+        )
+        if not result.get("consolidated"):
+            return result
+        for graph in stage.rglob("*.onnx"):
+            model = onnx.load(str(graph), load_external_data=False)
+            # The slices were byte-verified while writing. Reload the serialized references and check every range
+            # without materializing a complete 35B decoder (or rejecting the package's intentional hard links).
+            for loc, end in model_external_data_files(model, graph.relative_to(stage).as_posix()).items():
+                data = stage / loc
+                if not data.is_file() or (end is not None and data.stat().st_size < end):
+                    raise RuntimeError(f"Staged graph {graph.name} references missing or truncated data: {loc}")
+        finished = {p.relative_to(stage) for p in stage.rglob("*") if p.is_file()}
+        changed = {
+            rel
+            for rel in originals | finished
+            if rel not in originals or rel not in finished or not (pkg_dir / rel).samefile(stage / rel)
+        }
+        backup.mkdir()
+        try:
+            for rel in sorted(changed):
+                if rel in originals:
+                    old = backup / rel
+                    old.parent.mkdir(parents=True, exist_ok=True)
+                    (pkg_dir / rel).replace(old)
+                    moved.append(rel)
+                if rel in finished:
+                    dst = pkg_dir / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    (stage / rel).replace(dst)
+                    installed.append(rel)
+        except BaseException:
+            try:
+                for rel in reversed(installed):
+                    (pkg_dir / rel).unlink()
+                for rel in reversed(moved):
+                    (backup / rel).replace(pkg_dir / rel)
+            except BaseException as error:
+                retain_backup = True
+                raise RuntimeError(f"Could not restore the package; original files retained in {backup}") from error
+            raise
+        for directory in sorted(pkg_dir.rglob("*"), reverse=True):
+            if directory.is_dir() and not any(directory.iterdir()):
+                directory.rmdir()
+        return result
+    finally:
+        if not retain_backup:
+            shutil.rmtree(stage)
+
+
+def consolidate_package_external_data_staged(
+    pkg_dir: Path,
+    target_data_name: str = "model.onnx.data",
+    *,
+    include_bank_metadata: bool = True,
+    ple_num_files: int | None = None,
+) -> dict[str, object]:
     """Consolidate external `.data` files in `pkg_dir` into `4096`-byte page-aligned per-model blobs.
 
     - Merges all target decoder `.data` files (of `model.onnx` and every `model_*.onnx` variant) into `model.onnx.data`.
@@ -594,8 +672,9 @@ def consolidate_package_external_data(
         return {"consolidated": False}
     dflash_path = pkg_dir / "dflash2.onnx"
     dflash_data_name = "dflash2.onnx.data"
-    other_paths = sorted(p for p in pkg_dir.glob("*.onnx") if p not in decoder_paths)
+    other_paths = sorted(p for p in pkg_dir.rglob("*.onnx") if p not in decoder_paths)
     graphs = {p: onnx.load(str(p), load_external_data=False) for p in decoder_paths + other_paths}
+    graph_paths = {id(model): path for path, model in graphs.items()}
 
     pool_path = pkg_dir / "weights_pool.txt"
     pool_lines = pool_path.read_text().splitlines() if pool_path.exists() else []
@@ -606,9 +685,14 @@ def consolidate_package_external_data(
     page_align = 4096
 
     def external_inits(m_proto: onnx.ModelProto):
-        for t in m_proto.graph.initializer:
+        for t in iter_model_tensors(m_proto):
             if t.data_location == TensorProto.EXTERNAL:
-                yield t, {kv.key: kv.value for kv in t.external_data}
+                ext = {kv.key: kv.value for kv in t.external_data}
+                location = package_relative_name(ext.get("location", ""), f"external data of {t.name}")
+                ext["location"] = (graph_paths[id(m_proto)].parent.relative_to(pkg_dir) / location).as_posix()
+                if "length" not in ext:
+                    ext["length"] = str((pkg_dir / ext["location"]).stat().st_size - int(ext.get("offset", 0)))
+                yield t, ext
 
     def is_mergeable(loc: str, keep: set[str]) -> bool:
         return bool(loc) and loc not in keep and not loc.endswith(".gguf") and "/" not in loc
@@ -640,8 +724,12 @@ def consolidate_package_external_data(
                             )
                         remaining -= n
 
-    def merge_files_into(src_files: set[str], dst_name: str, primary_paths: list[Path]) -> tuple[int, list[str]]:
+    def merge_files_into(
+        src_files: set[str], dst_name: str, primary_paths: list[Path], *, primary_only: bool = False
+    ) -> tuple[int, list[str]]:
         """Merge every slice of `src_files` any consumer references into `dst_name` and rewrite all consumers."""
+        if (pkg_dir / dst_name).exists():
+            src_files = src_files | {dst_name}
         slices_ordered: list[tuple[str, int, int]] = []
         seen_slices: set[tuple[str, int, int]] = set()
 
@@ -650,19 +738,25 @@ def consolidate_package_external_data(
                 seen_slices.add(key)
                 slices_ordered.append(key)
 
-        for p in [*primary_paths, *(p for p in graphs if p not in primary_paths)]:
+        consumer_paths = [*primary_paths, *(p for p in graphs if p not in primary_paths)]
+        for p in consumer_paths:
             for _t, ext in external_inits(graphs[p]):
                 loc = ext.get("location", "")
-                if loc in src_files:
+                if loc in src_files and (not primary_only or p in primary_paths or loc == dst_name):
                     add_slice((loc, int(ext.get("offset", 0)), int(ext["length"])))
         for ln in pool_lines:
             parts = ln.split()
-            if len(parts) >= 8 and parts[0] == "pool" and parts[-1] in src_files:
+            if (
+                len(parts) >= 8
+                and parts[0] == "pool"
+                and parts[-1] in src_files
+                and (not primary_only or parts[-1] == dst_name)
+            ):
                 add_slice((parts[-1], int(parts[3]), int(parts[4])))
         if bank_meta_data is not None:
             for meta in bank_meta_data.get("tensor_locations", {}).values():
                 loc = str(meta.get("location", ""))
-                if loc in src_files and (pkg_dir / loc).is_file():
+                if loc in src_files and (pkg_dir / loc).is_file() and (not primary_only or loc == dst_name):
                     add_slice((loc, int(meta.get("offset", 0)), int(meta.get("length", 0))))
 
         tmp_data_path = pkg_dir / f"{dst_name}.tmp.{os.getpid()}"
@@ -693,11 +787,16 @@ def consolidate_package_external_data(
             changed = False
             for t, ext in external_inits(m_proto):
                 loc = ext.get("location", "")
-                if loc not in src_files:
+                if loc not in src_files or (primary_only and p not in primary_paths and loc != dst_name):
                     continue
                 key = (loc, int(ext.get("offset", 0)), int(ext["length"]))
                 del t.external_data[:]
-                for k, v in (("location", dst_name), ("offset", str(slice_new_offset[key])), ("length", str(key[2]))):
+                new_location = os.path.relpath(pkg_dir / dst_name, p.parent).replace("\\", "/")
+                for k, v in (
+                    ("location", new_location),
+                    ("offset", str(slice_new_offset[key])),
+                    ("length", str(key[2])),
+                ):
                     entry = t.external_data.add()
                     entry.key = k
                     entry.value = v
@@ -708,7 +807,12 @@ def consolidate_package_external_data(
         if any(len(ln.split()) >= 8 and ln.split()[0] == "pool" and ln.split()[-1] in src_files for ln in pool_lines):
             for i, ln in enumerate(pool_lines):
                 parts = ln.split()
-                if len(parts) >= 8 and parts[0] == "pool" and parts[-1] in src_files:
+                if (
+                    len(parts) >= 8
+                    and parts[0] == "pool"
+                    and parts[-1] in src_files
+                    and (not primary_only or parts[-1] == dst_name)
+                ):
                     key = (parts[-1], int(parts[3]), int(parts[4]))
                     parts[3] = str(slice_new_offset[key])
                     parts[-1] = dst_name
@@ -718,7 +822,7 @@ def consolidate_package_external_data(
         if bank_meta_data is not None:
             for meta in bank_meta_data.get("tensor_locations", {}).values():
                 loc = str(meta.get("location", ""))
-                if loc in src_files:
+                if loc in src_files and (not primary_only or loc == dst_name):
                     key = (loc, int(meta.get("offset", 0)), int(meta.get("length", 0)))
                     if key in slice_new_offset:
                         meta["location"] = dst_name
@@ -752,6 +856,11 @@ def consolidate_package_external_data(
     # Fold the drafter's auxiliary .data files (e.g. `dflash2_lmhead_int4_sm80.data`) into `dflash2.onnx.data`.
     did_dflash_merge = False
     if dflash_path in graphs:
+        inherited_files = {
+            ext.get("location", "")
+            for _t, ext in external_inits(graphs[dflash_path])
+            if ext.get("location", "") in {target_data_name, "embedding.onnx.data"}
+        }
         df_files = {
             ext.get("location", "")
             for _t, ext in external_inits(graphs[dflash_path])
@@ -759,6 +868,12 @@ def consolidate_package_external_data(
         }
         if df_files - {dflash_data_name}:
             _df_bytes, removed = merge_files_into(df_files, dflash_data_name, [dflash_path])
+            removed_files.extend(removed)
+            did_dflash_merge = True
+        if inherited_files:
+            _df_bytes, removed = merge_files_into(
+                inherited_files | {dflash_data_name}, dflash_data_name, [dflash_path], primary_only=True
+            )
             removed_files.extend(removed)
             did_dflash_merge = True
 
@@ -1540,6 +1655,15 @@ def apply_precision_config_to_package(
                     dsa_inputs = list(n.input[:18])
             else:
                 dsa_inputs = list(n.input)
+            if pcfg.qsa_qkv_dtype == "kv_fp16" and len(dsa_inputs) > 14 and dsa_inputs[14]:
+                # The unfused RMSNormRotary converted BF16 Q to FP16. Fused DSA shares TQuery for Q and K.
+                q_fp16 = f"{dsa_inputs[0]}.fp16"
+                new_nodes.append(
+                    helper.make_node(
+                        "Cast", [dsa_inputs[0]], [q_fp16], name=f"{n.name}/CastQueryF16", to=TensorProto.FLOAT16
+                    )
+                )
+                dsa_inputs[0] = q_fp16
             dsa_attrs = {a.name: helper.get_attribute_value(a) for a in n.attribute}
             dsa_attrs.setdefault("kv_num_heads", 2)
             dsa_attrs.setdefault("num_heads", 24)
@@ -2244,6 +2368,7 @@ def apply_precision_config_to_package(
                     del dec_ov["filename"]
         if clean_package:
             apply_clean_package_config(gcfg, tactic_cache_dir=tactic_cache_dir)
+        resolve_runtime_profile_graphs(gcfg, {p.name for p in pkg_dir.glob("*.onnx")})
         write_text_replacing(cfg_path, json.dumps(gcfg, indent=2) + "\n")
 
     # 9. Update package_manifest.json
@@ -2354,6 +2479,8 @@ def fuse_dsa_qknorm_rotary_gate(model: onnx.ModelProto) -> int:
         eps_k = float(_get_attr(pk, "epsilon", 1e-6))
         if abs(eps_q - eps_k) > 1e-9:
             continue
+        if _get_attr(pq, "output_fp16", 0) or _get_attr(pk, "output_fp16", 0):
+            continue
 
         gate_3d = sig_node.input[0]
         gate_reshape = producer.get(gate_3d)
@@ -2365,6 +2492,11 @@ def fuse_dsa_qknorm_rotary_gate(model: onnx.ModelProto) -> int:
 
         pk_src = producer.get(pk.input[0])
         if pk_src is None or pk_src.op_type != "Reshape" or len(consumers.get(pk.input[0], [])) != 1:
+            continue
+        graph_outputs = {out.name for out in graph.output}
+        if any(out in graph_outputs for node in (pq, pk, pk_src, sig_node) for out in node.output):
+            continue
+        if dsa.output[0] in graph_outputs:
             continue
         k_3d_name = pk_src.input[0]
 

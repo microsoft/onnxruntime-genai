@@ -5,6 +5,7 @@
 #include "config_utils.h"
 #include "ort_genai_c.h"  // For OGA_EXPORT
 #include "interface.h"
+#include "dedicated_memory.h"
 #include "search.h"
 #include "search_cuda.h"
 #include "kernels.h"
@@ -1198,12 +1199,15 @@ struct CudaInterfaceImplBase : DeviceInterface {
         IDXGIAdapter3* adapter3 = nullptr;
         if (SUCCEEDED(adapter->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&adapter3))) &&
             adapter3) {
-          DXGI_QUERY_VIDEO_MEMORY_INFO local{};
-          if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local))) {
-            const uint64_t free_local = local.Budget > local.CurrentUsage ? local.Budget - local.CurrentUsage : 0;
-            dedicated->available_bytes =
-                static_cast<size_t>(std::min<uint64_t>(free_local, desc.DedicatedVideoMemory));
-          }
+          dedicated->available_bytes =
+              QueryCudaNodeMemory(prop.luidDeviceNodeMask, [&](uint32_t node) -> std::optional<size_t> {
+                DXGI_QUERY_VIDEO_MEMORY_INFO local{};
+                if (FAILED(adapter3->QueryVideoMemoryInfo(node, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local))) {
+                  return std::nullopt;
+                }
+                const uint64_t free_local = local.Budget > local.CurrentUsage ? local.Budget - local.CurrentUsage : 0;
+                return static_cast<size_t>(std::min<uint64_t>(free_local, desc.DedicatedVideoMemory));
+              });
           adapter3->Release();
         }
       }
