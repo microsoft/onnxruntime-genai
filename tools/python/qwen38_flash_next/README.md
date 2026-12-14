@@ -237,13 +237,18 @@ automatic context profiles and Engine dynamic batching (see section 4).
 
 The target graph stores its sparse-attention K/V cache as INT8. The builder embeds calibrated per-channel scales for
 Qwen3.8-Flash-Next only; other architectures (for example Qwen4-35B-A3B) must pass `--kv-scale-file` with calibrated
-scales, and the build fails before writing any bank otherwise.
+scales, and the build fails before writing any bank otherwise. A calibration file's
+`qmax` is respected when converting scales to INT8 (for example INT4 scales with
+`qmax=8` are multiplied by `8/128`); omitted `qmax` means scales already match INT8.
 
 Built and reused packages record the target / drafter architectures and the projection bit width (`--linear-bits`)
 in `bank_metadata.json`. `--reuse-banks-from` and `--base-pkg` recover the architectures from there (legacy packages:
 from `genai_config.json`, the bank shapes, or `--hf-dir` / `--dflash-dir`; the dimensions recoverable from legacy banks
 must match `--hf-dir` / `--dflash-dir` when given, or the banks are rebuilt), and `--linear-bits` defaults to the width
 of the reused banks; requesting another width rebuilds the banks from `--hf-dir`, or fails without a checkpoint.
+When target checkpoint weights are available, reuse also requires their recorded
+content fingerprint to match. A bank with no target fingerprint is rebuilt, not
+relabelled as verified merely because its architecture matches.
 
 ---
 
