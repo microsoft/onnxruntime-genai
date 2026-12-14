@@ -298,7 +298,7 @@ void SpeculativeDecodingStrategy::PrepareForSetLogits(Generator& g, bool record_
     throw std::runtime_error("Speculative decoding logits are not available at the current generation state.");
 
   auto next_tokens = g.search_->GetNextTokens();
-  g.search_->AppendTokens(next_tokens);
+  g.ReplayRewoundNextTokens(next_tokens);
   g.ComputeLogits(next_tokens);
 }
 
