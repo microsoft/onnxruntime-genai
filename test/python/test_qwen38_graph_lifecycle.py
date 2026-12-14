@@ -183,7 +183,7 @@ def _attention_tokens(package, monkeypatch, capfd, *, streamed=False, pipeline="
                     },
                     "decoder": {
                         "session_options": {
-                            "config_entries": {"ep.cuda.dsa_kv_hot_cache_tokens": str(hot_tokens if streamed else 0)}
+                            "ep.cuda.dsa_kv_hot_cache_tokens": str(hot_tokens if streamed else 0)
                         }
                     },
                 },
