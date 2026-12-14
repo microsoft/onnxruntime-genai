@@ -2,15 +2,38 @@
 // Licensed under the MIT License.
 
 #include "media_codec.h"
+#include "json.h"
 #include "models/decoder_only.h"
 #include "models/preprocessing/genai_tokenizer.h"
 #include "models/preprocessing/multi_modal_processor.h"
 #include "models/preprocessing/processor.h"
 
 #include <algorithm>
+#include <sstream>
 
 namespace Generators {
 namespace {
+
+// The defaults match the image transform's own, so a configuration that omits an attribute is bounded the same way
+// the transform pads its output.
+struct ImageTransformLimits : JSON::Element {
+  int64_t patch_size{16}, max_soft_tokens{280}, pooling_kernel_size{3};
+
+  Element& OnObject(std::string_view) override { return *this; }
+  Element& OnArray(std::string_view) override { return *this; }
+  void OnValue(std::string_view name, JSON::Value value) override {
+    if (name == "patch_size") {
+      patch_size = SafeDoubleToInt(JSON::Get<double>(value), name);
+    } else if (name == "max_soft_tokens") {
+      max_soft_tokens = SafeDoubleToInt(JSON::Get<double>(value), name);
+    } else if (name == "pooling_kernel_size") {
+      pooling_kernel_size = SafeDoubleToInt(JSON::Get<double>(value), name);
+    }
+  }
+};
+
+constexpr size_t kImageChannels = 3;
+constexpr size_t kPositionCoordinates = 2;
 
 // Gemma4: each image is a variable-length run of image tokens between begin/end-of-image markers that the
 // prompt formatter has already placed. The processor returns per-image patches plus patch coordinates, the
@@ -21,6 +44,28 @@ class Gemma4MediaCodec final : public MediaCodec {
     const auto& tokenizer = *model_.vision_->processor->tokenizer_;
     boi_token_ = tokenizer.TokenToTokenId("<|image>");
     eoi_token_ = tokenizer.TokenToTokenId("<image|>");
+
+    const auto& vision = model_.config_->model.vision;
+    auto file = (model_.config_->config_path / fs::path(vision.config_filename)).open(std::ios::binary);
+    if (!file) throw std::runtime_error("Cannot read the packed vision processor configuration.");
+    std::ostringstream document;
+    document << file.rdbuf();
+    ImageTransformLimits limits;
+    JSON::Parse(limits, document.str());
+    if (limits.patch_size <= 0 || limits.max_soft_tokens <= 0 || limits.pooling_kernel_size <= 0)
+      throw std::runtime_error("Packed vision requires positive Gemma4 image transform limits.");
+    const size_t pooled = MediaMultiplyBytes(static_cast<size_t>(limits.pooling_kernel_size),
+                                             static_cast<size_t>(limits.pooling_kernel_size));
+    padded_patches_ = MediaMultiplyBytes(static_cast<size_t>(limits.max_soft_tokens), pooled);
+    patch_dim_ = MediaMultiplyBytes(MediaMultiplyBytes(static_cast<size_t>(limits.patch_size),
+                                                       static_cast<size_t>(limits.patch_size)),
+                                    kImageChannels);
+    // A statically shaped encoder input fixes the retained patch count; otherwise the processor keeps the padded count.
+    const auto pixel_shape = model_.vision_->session_info.GetInputShape(vision.inputs.pixel_values);
+    if (pixel_shape.size() >= 2 && pixel_shape[pixel_shape.size() - 2] > 0)
+      retained_patches_ = static_cast<size_t>(pixel_shape[pixel_shape.size() - 2]);
+    else
+      retained_patches_ = padded_patches_;
   }
 
   void ValidateTextTokens(std::span<const int32_t> tokens) const override {
@@ -50,6 +95,29 @@ class Gemma4MediaCodec final : public MediaCodec {
       return {std::vector<int32_t>{raw_tokens.begin(), raw_tokens.end()}, {}};
     }
     if (markers != count) throw std::invalid_argument("Image marker count does not match the ordered image inputs.");
+    if (images->info_.size() != count) throw std::invalid_argument("Image header metadata is unavailable.");
+
+    // Charge the retained copies and the preprocessing temporaries before any pixel is decoded. The retained part
+    // bounds what Intern takes from the reservation. Output tensors are padded to a configured patch count, so
+    // only the decoded source image depends on the input.
+    const size_t pixel_element = Ort::SizeOf(model_.cpu_embedding_->type_);
+    const size_t retained_per_image = MediaAddBytes(
+        MediaMultiplyBytes(MediaMultiplyBytes(retained_patches_, patch_dim_), pixel_element),
+        MediaAddBytes(MediaMultiplyBytes(MediaMultiplyBytes(retained_patches_, kPositionCoordinates), sizeof(int64_t)),
+                      sizeof(MediaItem) + sizeof(std::shared_ptr<MediaItem>)));
+    // Padded float32 pixels plus the float32 resize target, padded positions, and the trimmed or converted copies.
+    const size_t temporary_per_image = MediaAddBytes(
+        MediaMultiplyBytes(MediaMultiplyBytes(padded_patches_, patch_dim_), 2 * sizeof(float)),
+        MediaAddBytes(MediaMultiplyBytes(MediaMultiplyBytes(padded_patches_, kPositionCoordinates), sizeof(int64_t)),
+                      MediaMultiplyBytes(MediaMultiplyBytes(retained_patches_, patch_dim_), sizeof(float) + pixel_element)));
+    size_t estimate = MediaMultiplyBytes(prompt.size(), 16);
+    for (const auto& info : images->info_) {
+      if (info.width == 0 || info.height == 0)
+        throw std::invalid_argument("Packed vision requires PNG or JPEG dimensions before preprocessing.");
+      const size_t decoded = MediaMultiplyBytes(MediaMultiplyBytes(info.width, info.height), kImageChannels);
+      estimate = MediaAddBytes(estimate, MediaAddBytes(decoded, MediaAddBytes(retained_per_image, temporary_per_image)));
+    }
+    auto reservation = store.Reserve(estimate);
 
     auto processed = model_.vision_->processor->Process(prompt, images, nullptr);
     const auto ids = processed->at(std::string{Config::Defaults::InputIdsName});
@@ -82,14 +150,11 @@ class Gemma4MediaCodec final : public MediaCodec {
                                                         Ort::SizeOf(model_.cpu_embedding_->type_));
     const int64_t* soft = soft_tokens->GetData<int64_t>();
 
-    size_t estimate = 0;
     for (size_t image = 0; image < count; ++image) {
       if (soft[image] <= 0) throw std::runtime_error("Gemma4 image token counts must be positive.");
       if (MediaMultiplyBytes(static_cast<size_t>(soft[image]), feature_row_bytes) > store.device_limit())
         throw std::invalid_argument("An image cannot fit the configured device media budget.");
-      estimate = MediaAddBytes(estimate, MediaAddBytes(pixel_bytes, MediaAddBytes(position_bytes, sizeof(MediaItem) + sizeof(std::shared_ptr<MediaItem>))));
     }
-    auto reservation = store.Reserve(estimate);
 
     size_t image_index = 0;
     for (size_t index = 0; index < result.tokens.size(); ++index) {
@@ -140,6 +205,9 @@ class Gemma4MediaCodec final : public MediaCodec {
   DecoderOnly_Model& model_;
   int32_t boi_token_{};
   int32_t eoi_token_{};
+  size_t padded_patches_{};
+  size_t patch_dim_{};
+  size_t retained_patches_{};
 };
 
 }  // namespace

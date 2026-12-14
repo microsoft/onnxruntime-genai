@@ -218,6 +218,57 @@ TEST(MediaInputsTest, LingAdmissionRejectsExactCapacityBeforePixelDecoding) {
   }
 }
 
+TEST(MediaInputsTest, Gemma4AdmissionReservesPreprocessingMemoryBeforePixelDecoding) {
+  const char* model_path = std::getenv("GENAI_NATIVE_CAPTURE_MODEL");
+  if (!model_path || !*model_path)
+    GTEST_SKIP() << "Set GENAI_NATIVE_CAPTURE_MODEL to a real Gemma4 packed-vision package.";
+  auto config = CreateConfig(GetOrtEnv(), model_path);
+  if (config->model.type != "gemma4")
+    GTEST_SKIP() << "This admission regression requires the Gemma4 media codec.";
+  const char* overlay = std::getenv("GENAI_NATIVE_CAPTURE_CONFIG_OVERLAY");
+  if (overlay && *overlay)
+    OverlayConfig(*config, overlay);
+  auto model = CreateModel(GetOrtEnv(), std::move(config));
+  ASSERT_NE(dynamic_cast<DecoderOnly_Model*>(model.get()), nullptr);
+  auto engine = std::make_shared<Engine>(model);
+  const std::string jpeg_path = std::string{MODEL_PATH} + "../images/cars.jpg";
+  const std::array paths{jpeg_path.c_str()};
+  auto images = LoadImages(paths);
+
+  // A PNG header that declares a very large canvas, with no pixel payload: the decoded image alone would exceed
+  // the media host budget, and reaching the decoder would fail with a different error.
+  const auto big_endian = [](uint32_t value) {
+    return std::array<uint8_t, 4>{uint8_t(value >> 24), uint8_t(value >> 16), uint8_t(value >> 8), uint8_t(value)};
+  };
+  std::vector<uint8_t> header{137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 'I', 'H', 'D', 'R'};
+  for (const uint32_t dimension : {60000u, 60000u}) {
+    const auto bytes = big_endian(dimension);
+    header.insert(header.end(), bytes.begin(), bytes.end());
+  }
+  std::array<const void*, 1> buffers{header.data()};
+  const std::array<size_t, 1> sizes{header.size()};
+  auto oversized = LoadImagesFromBuffers(buffers, sizes);
+
+  TurnOptions options;
+  options.do_sample = false;
+  options.min_generated_tokens = 1;
+  options.max_generated_tokens = 1;
+  const std::string prompt = "<|image>";
+  auto request = CreateEngineRequest(engine, 2048);
+  const auto turn = request->CurrentTurnId();
+  try {
+    request->BeginTurn(prompt, options, oversized.get());
+    FAIL() << "An image beyond the media host budget reached successful admission.";
+  } catch (const std::exception& error) {
+    const std::string message{error.what()};
+    EXPECT_NE(message.find("media_host_bytes"), std::string::npos) << message;
+    EXPECT_EQ(message.find("[ImageDecoder]"), std::string::npos) << message;
+  }
+  EXPECT_EQ(request->CurrentTurnId(), turn);
+  EXPECT_EQ(request->BeginTurn(prompt, options, images.get()), turn + 1);
+  engine->CloseRequest(request);
+}
+
 TEST(MediaInputsTest, RejectsInvalidImageBufferBeforeCopying) {
   std::array<const void*, 1> buffers{nullptr};
   const std::array<size_t, 1> sizes{1};
