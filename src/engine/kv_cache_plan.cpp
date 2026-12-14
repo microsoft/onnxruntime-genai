@@ -5,8 +5,11 @@
 
 #include <algorithm>
 #include <cctype>
+#include <optional>
 #include <set>
 #include <stdexcept>
+
+#include "../models/onnxruntime_api.h"
 
 namespace Generators {
 
@@ -287,6 +290,89 @@ void ValidateEffectiveKvCacheLayouts(const Config& config, const ModelStateMetad
     };
     validate(pair.k, decoder.inputs.past_key_names);
     validate(pair.v, decoder.inputs.past_value_names);
+  }
+}
+
+namespace {
+
+std::optional<std::string> TryGetSessionConfigEntry(const OrtSessionOptions& options, const std::string& key) {
+  if (!options.HasConfigEntry(key.c_str())) return std::nullopt;
+  size_t size = 0;
+  Ort::ThrowOnError(Ort::api->GetSessionConfigEntry(&options, key.c_str(), nullptr, &size));
+  std::string value(size, '\0');
+  Ort::ThrowOnError(Ort::api->GetSessionConfigEntry(&options, key.c_str(), value.data(), &size));
+  if (!value.empty() && value.back() == '\0') value.pop_back();
+  return value;
+}
+
+bool IsStrictKvCacheEnabled(const OrtSessionOptions& options) {
+  const auto strict_entry = TryGetSessionConfigEntry(options, "session.kv_cache.strict");
+  if (!strict_entry.has_value()) return true;
+  const std::string lower = ToLower(*strict_entry);
+  return lower != "0" && lower != "false" && lower != "off" && lower != "no";
+}
+
+}  // namespace
+
+bool HasStrictKvCacheSessionEntry(const OrtSessionOptions& session_options, const std::string& key) {
+  if (!IsStrictKvCacheEnabled(session_options)) return false;
+  const auto value = TryGetSessionConfigEntry(session_options, key);
+  return value.has_value() && !value->empty();
+}
+
+void ValidateEffectiveKvCacheLayouts(const Config& config, const ModelStateMetadata& metadata,
+                                     std::span<const int> layer_ids,
+                                     const OrtSessionOptions& session_options) {
+  if (!IsStrictKvCacheEnabled(session_options)) return;
+
+  KvCacheFormatPair global;
+  std::string err;
+  if (const auto preset = TryGetSessionConfigEntry(session_options, "session.kv_cache.preset");
+      preset.has_value() && !preset->empty()) {
+    if (!onnxruntime::kv_cache::ParseKvFormatPair(*preset, global, err)) {
+      throw std::invalid_argument("Invalid session.kv_cache.preset '" + *preset + "': " + err);
+    }
+  }
+  Config::Model::Decoder::KvCache::SideFormat k_side;
+  if (const auto fk = TryGetSessionConfigEntry(session_options, "session.kv_cache.format_k"); fk.has_value()) {
+    k_side.dtype = *fk;
+  }
+  if (const auto gk = TryGetSessionConfigEntry(session_options, "session.kv_cache.granularity_k"); gk.has_value()) {
+    k_side.granularity = *gk;
+  }
+  ApplySide(k_side, "k", global.k);
+
+  Config::Model::Decoder::KvCache::SideFormat v_side;
+  if (const auto fv = TryGetSessionConfigEntry(session_options, "session.kv_cache.format_v"); fv.has_value()) {
+    v_side.dtype = *fv;
+  }
+  if (const auto gv = TryGetSessionConfigEntry(session_options, "session.kv_cache.granularity_v"); gv.has_value()) {
+    v_side.granularity = *gv;
+  }
+  ApplySide(v_side, "v", global.v);
+
+  const auto& decoder = config.model.decoder;
+  for (const int lid : layer_ids) {
+    const std::string key_name = FormatKeyInputName(decoder.inputs.past_key_names, lid);
+    const std::string val_name = FormatKeyInputName(decoder.inputs.past_value_names, lid);
+    KvCacheFormatPair pair = global;
+    if (const auto layer_entry =
+            TryGetSessionConfigEntry(session_options, "session.kv_cache.layer_format." + key_name);
+        layer_entry.has_value() && !layer_entry->empty()) {
+      if (!onnxruntime::kv_cache::ParseKvFormatPair(*layer_entry, pair, err)) {
+        throw std::invalid_argument("Invalid session.kv_cache.layer_format." + key_name + " '" + *layer_entry +
+                                    "': " + err);
+      }
+    }
+    const auto validate = [&](const KvFormat& fmt, const std::string& name) {
+      if (!metadata.HasInput(name) || fmt.IsAuto()) return;
+      if (decoder.head_size <= 0) {
+        throw std::runtime_error("decoder.kv_cache.format needs decoder.head_size to check the layout of '" + name + "'");
+      }
+      ValidateEffectiveSide(fmt, name, decoder.head_size, metadata);
+    };
+    validate(pair.k, key_name);
+    validate(pair.v, val_name);
   }
 }
 

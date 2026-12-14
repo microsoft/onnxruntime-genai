@@ -155,10 +155,22 @@ std::unique_ptr<Config> CreateMtpDecoderConfig(const Config& config) {
   auto projected = std::make_unique<Config>(config);
   auto& decoder = projected->model.decoder;
   decoder.filename = mtp.filename;
+  // The MTP head binds its own native unquantized cache, not the target's runtime KV format or overrides.
+  decoder.kv_cache.reset();
+  const auto strip_kv_cache_entries = [](std::vector<Config::NamedString>& entries) {
+    entries.erase(std::remove_if(entries.begin(), entries.end(),
+                                 [](const Config::NamedString& entry) {
+                                   return entry.first.rfind("session.kv_cache.", 0) == 0;
+                                 }),
+                  entries.end());
+  };
   if (mtp.session_options) {
+    Config::SessionOptions inherited_parent = config.model.decoder.session_options;
+    strip_kv_cache_entries(inherited_parent.config_entries);
     decoder.session_options = *mtp.session_options;
-    InheritSessionOptions(config.model.decoder.session_options,
-                          decoder.session_options);
+    InheritSessionOptions(inherited_parent, decoder.session_options);
+  } else {
+    strip_kv_cache_entries(decoder.session_options.config_entries);
   }
   if (mtp.run_options) {
     decoder.run_options = *mtp.run_options;

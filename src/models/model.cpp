@@ -1849,7 +1849,9 @@ std::unique_ptr<OrtSession> Model::CreateSession(OrtEnv& ort_env, const std::str
     ModelStateManifest{config_->model.decoder}.ValidateSession(decoder_session_info);
   }
 
-  if (config_->model.decoder.kv_cache.has_value() && model_filename == config_->model.decoder.filename) {
+  if (config_->model.decoder.kv_cache.has_value() &&
+      config_->model.decoder.pipeline.empty() &&
+      model_filename == config_->model.decoder.filename) {
     SessionInfo decoder_session_info;
     decoder_session_info.Add(*session);
     ValidateEffectiveKvCacheLayouts(*config_, decoder_session_info);

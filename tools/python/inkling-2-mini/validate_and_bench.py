@@ -307,6 +307,42 @@ def run_engine_single(
     }
 
 
+def _spec_failure_counts(spec: dict[str, Any]) -> dict[str, int]:
+    failures = int(spec.get("dflash2_failures", 0))
+    disables = int(spec.get("dflash2_disables", 0))
+    fallbacks = int(spec.get("standard_fallback_steps", 0))
+    return {
+        "dflash2_failures": failures,
+        "dflash2_disables": disables,
+        "standard_fallback_steps": fallbacks,
+        "drafter_failures_or_fallbacks": failures + disables + fallbacks,
+    }
+
+
+def _validate_spec_run(
+    stage: str, res: dict[str, Any], cumulative_stats: dict[str, Any] | None = None
+) -> dict[str, int]:
+    counts = _spec_failure_counts(res.get("spec", {}))
+    if counts["drafter_failures_or_fallbacks"] > 0:
+        raise RuntimeError(f"Speculative drafter failed or fell back during {stage}: {res.get('spec', {})}")
+    if cumulative_stats is not None:
+        cum_counts = _spec_failure_counts(cumulative_stats)
+        if cum_counts["drafter_failures_or_fallbacks"] > 0:
+            raise RuntimeError(
+                f"Speculative drafter reported cumulative failures or disablement after {stage}: {cumulative_stats}"
+            )
+    gen_cnt = len(res.get("generated", []))
+    if gen_cnt > 1 and (
+        int(res.get("spec", {}).get("rounds", 0)) <= 0
+        or int(res.get("spec", {}).get("draft_tokens_evaluated", 0)) <= 0
+    ):
+        raise RuntimeError(
+            f"Speculative drafter produced no speculative rounds during {stage} "
+            f"(generated={gen_cnt}, spec={res.get('spec', {})})"
+        )
+    return counts
+
+
 def _query_host_memory_bytes() -> tuple[int | None, int | None]:
     if os.name == "nt":
         class _MEMORYSTATUSEX(ctypes.Structure):
@@ -822,7 +858,9 @@ def cmd_mmlu(args: argparse.Namespace) -> None:
     # Warmup
     w_msgs, _ = parse_qwen_mmlu_row(selected[0])
     w_prompt = tokenizer.apply_chat_template(messages=json.dumps(w_msgs), tools="", add_generation_prompt=True, template_str=tpl)
-    run_engine_single(engine, og, list(tokenizer.encode(w_prompt)), 32, not args.no_drafter)
+    warm_res = run_engine_single(engine, og, list(tokenizer.encode(w_prompt)), 32, not args.no_drafter)
+    if not args.no_drafter:
+        _validate_spec_run("mmlu warmup", warm_res, dict(engine.get_speculative_stats()))
 
     t_suite = time.perf_counter()
     with open(out_path, "a", encoding="utf-8") as sink:
@@ -979,8 +1017,20 @@ def cmd_bench(args: argparse.Namespace) -> None:
             # Warmup prefill + decode (pre-populate 256/512/2048 M-bucket tactic caches & both ping-pong FixedConv CUDA graphs)
             for warm_ctx in sorted({256, min(512, max(contexts)), min(2560, max(256, max_req - 128))}):
                 warm_ids = make_bench_prompt(tokenizer, all_rows, tpl, warm_ctx, 7)
-                run_engine_single(engine, og, warm_ids, 64 if warm_ctx == 256 else 16, use_spec)
-            run_engine_single(engine, og, make_bench_prompt(tokenizer, all_rows, tpl, 256, 7), 64, use_spec)
+                warm_res = run_engine_single(engine, og, warm_ids, 64 if warm_ctx == 256 else 16, use_spec)
+                if use_spec:
+                    _validate_spec_run(
+                        f"bench warmup ({arm_name}, ctx={warm_ctx})",
+                        warm_res,
+                        dict(engine.get_speculative_stats()),
+                    )
+            warm_res = run_engine_single(engine, og, make_bench_prompt(tokenizer, all_rows, tpl, 256, 7), 64, use_spec)
+            if use_spec:
+                _validate_spec_run(
+                    f"bench warmup ({arm_name}, ctx=256)",
+                    warm_res,
+                    dict(engine.get_speculative_stats()),
+                )
 
             for ctx in contexts:
                 prompt_ids = make_bench_prompt(tokenizer, all_rows, tpl, ctx, args.offset)
@@ -990,6 +1040,9 @@ def cmd_bench(args: argparse.Namespace) -> None:
                 steps = res["spec"].get("rounds", 0) if use_spec else max(gen_cnt - 1, 1)
                 eval_toks = res["spec"].get("draft_tokens_evaluated", 0)
                 acc_toks = res["spec"].get("draft_tokens_accepted", 0)
+                cumulative_spec = dict(engine.get_speculative_stats()) if use_spec else {}
+                spec_counts = _spec_failure_counts(res["spec"]) if use_spec else _spec_failure_counts({})
+                cumulative_counts = _spec_failure_counts(cumulative_spec) if use_spec else _spec_failure_counts({})
                 rec = {
                     "model": Path(args.model).name,
                     "arm": arm_name,
@@ -1004,11 +1057,20 @@ def cmd_bench(args: argparse.Namespace) -> None:
                     "tokens_per_step": round(max(gen_cnt - 1, 1) / max(steps, 1), 3),
                     "step_ms": round(1000.0 * res["decode_s"] / max(steps, 1), 3),
                     "acceptance_rate": round(acc_toks / eval_toks, 4) if eval_toks else None,
+                    "draft_tokens_evaluated": eval_toks,
+                    "draft_tokens_accepted": acc_toks,
+                    "dflash2_failures": spec_counts["dflash2_failures"],
+                    "dflash2_disables": spec_counts["dflash2_disables"],
+                    "standard_fallback_steps": spec_counts["standard_fallback_steps"],
+                    "drafter_failures_or_fallbacks": spec_counts["drafter_failures_or_fallbacks"],
+                    "cumulative_drafter_failures_or_fallbacks": cumulative_counts["drafter_failures_or_fallbacks"],
                     "peak_mib": mem.peak,
                     "generated_sha256": hashlib.sha256(np.asarray(res["generated"], dtype="<i4").tobytes()).hexdigest(),
                 }
                 results.append(rec)
                 print(json.dumps(rec), flush=True)
+                if use_spec:
+                    _validate_spec_run(f"bench measurement ({arm_name}, ctx={ctx})", res, cumulative_spec)
             del engine, tokenizer, model
             import gc
             gc.collect()

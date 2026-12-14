@@ -13,6 +13,8 @@ import sys
 import time
 from pathlib import Path
 
+NATIVE_LIBRARY_PATTERNS = ("*.dll", "*.pyd", "*.so", "*.so.*", "*.dylib")
+
 
 def sha256(path: Path) -> str:
     digest = hashlib.sha256()
@@ -20,6 +22,56 @@ def sha256(path: Path) -> str:
         for chunk in iter(lambda: source.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def collect_runtime_binaries(runtime_dir: Path) -> dict[str, str]:
+    roots = [runtime_dir / "onnxruntime" / "capi", runtime_dir / "onnxruntime_genai"]
+    roots.extend(path for path in runtime_dir.glob("*.libs") if path.is_dir())
+    binary_paths = sorted(
+        {
+            path
+            for root in roots
+            if root.is_dir()
+            for pattern in NATIVE_LIBRARY_PATTERNS
+            for path in root.rglob(pattern)
+            if path.is_file()
+        }
+    )
+    if not binary_paths:
+        raise RuntimeError(f"No native ONNX Runtime or GenAI libraries found under {runtime_dir}")
+    return {path.relative_to(runtime_dir).as_posix(): sha256(path) for path in binary_paths}
+
+
+def collect_package_graphs(packages: dict[str, str]) -> dict[str, dict[str, str]]:
+    graphs: dict[str, dict[str, str]] = {}
+    for variant, package in sorted(packages.items()):
+        package_dir = Path(package)
+        onnx_files = sorted(path for path in package_dir.rglob("*.onnx") if path.is_file())
+        if not onnx_files:
+            raise RuntimeError(f"No ONNX graph files found for variant {variant!r} under {package_dir}")
+        graphs[variant] = {path.relative_to(package_dir).as_posix(): sha256(path) for path in onnx_files}
+    return graphs
+
+
+def validate_bench_results(records: list[dict], expected_contexts: list[int], result: Path) -> None:
+    if len(records) != len(expected_contexts):
+        raise RuntimeError(
+            f"Incomplete bench evaluation ({len(records)}/{len(expected_contexts)} contexts): {result}"
+        )
+    for rec in records:
+        for key in (
+            "dflash2_failures",
+            "dflash2_disables",
+            "standard_fallback_steps",
+            "drafter_failures_or_fallbacks",
+            "cumulative_drafter_failures_or_fallbacks",
+        ):
+            if key not in rec:
+                raise RuntimeError(f"Bench output missing speculative counter '{key}': {result}")
+            if rec[key]:
+                raise RuntimeError(f"Speculative failures/fallbacks in bench output ({key}={rec[key]}): {result}")
+        if rec.get("generated_tokens", 0) > 1 and (not rec.get("steps") or rec.get("acceptance_rate") is None):
+            raise RuntimeError(f"Bench output recorded no speculative decoding activity: {result}")
 
 
 def run_logged(command: list[str], log: Path, env: dict[str, str]) -> dict:
@@ -67,21 +119,16 @@ def main() -> None:
     env = os.environ.copy()
     env["PYTHONPATH"] = str(args.runtime.resolve())
     env["PYTHONUNBUFFERED"] = "1"
-    env["ORTGENAI_ENABLE_RUNTIME_PROFILE"] = "0"
+    env["ORTGENAI_ENABLE_RUNTIME_PROFILE"] = "none"
     ort_dir = args.runtime / "onnxruntime" / "capi"
-    binary_paths = (
-        list(ort_dir.glob("*.dll"))
-        + list(ort_dir.glob("*.pyd"))
-        + list((args.runtime / "onnxruntime_genai").glob("*.dll"))
-        + list((args.runtime / "onnxruntime_genai").glob("*.pyd"))
-    )
     protocol = {
         "prompts_sha256": sha256(args.prompts),
         "validator_sha256": sha256(args.validator),
-        "binaries_sha256": {str(p): sha256(p) for p in binary_paths},
+        "binaries_sha256": collect_runtime_binaries(args.runtime),
         "package_configs_sha256": {
-            variant: sha256(Path(package) / "genai_config.json") for variant, package in packages.items()
+            variant: sha256(Path(package) / "genai_config.json") for variant, package in sorted(packages.items())
         },
+        "package_graphs_sha256": collect_package_graphs(packages),
         "samples": 200,
         "sample_selection": "source[(i * 800) // 200] for i in range(200)",
         "max_new_tokens": 4096,
@@ -126,7 +173,11 @@ def main() -> None:
         (args.out / f"{args.phase}_{variant}.telemetry.json").write_text(
             json.dumps(telemetry, indent=2) + "\n", encoding="utf-8"
         )
-        if args.phase != "bench":
+        if args.phase == "bench":
+            expected_contexts = [int(x) for x in args.contexts.split(",") if x.strip()]
+            bench_records = json.loads(result.read_text(encoding="utf-8"))
+            validate_bench_results(bench_records, expected_contexts, result)
+        else:
             summary = json.loads(result.with_suffix(".summary.json").read_text(encoding="utf-8"))
             if summary["samples"] != (1 if args.phase == "smoke" else 200):
                 raise RuntimeError(f"Incomplete evaluation: {result}")

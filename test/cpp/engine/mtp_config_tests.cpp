@@ -17,6 +17,7 @@
 
 #include "config.h"
 #include "engine/engine.h"
+#include "engine/kv_cache_plan.h"
 
 namespace Generators::test {
 namespace {
@@ -447,6 +448,49 @@ TEST(MtpDecoderConfigTest, ClearsInheritedScaleTemplatesForTheUnquantizedHead) {
   // The target's own configuration is untouched: only the projected copy is unquantized.
   EXPECT_EQ(config.model.decoder.inputs.past_key_scale_names, "past_key_values.%d.key_scale");
   EXPECT_EQ(config.model.decoder.outputs.present_value_scale_names, "present.%d.value_scale");
+}
+
+TEST(MtpDecoderConfigTest, ClearsTargetKvCacheFormatAndInheritedSessionEntries) {
+  Config config;
+  auto& decoder = config.model.decoder;
+  decoder.num_hidden_layers = 4;
+  decoder.num_key_value_heads = 2;
+  decoder.head_size = 64;
+  decoder.hidden_size = 2048;
+  decoder.kv_cache.emplace();
+  decoder.kv_cache->format.preset = "k8v4";
+  decoder.kv_cache->format.strict = true;
+  Config::Model::Decoder::KvCache::FormatOverride ov;
+  ov.layers = {3};
+  ov.v.dtype = "fp16";
+  decoder.kv_cache->format.overrides.push_back(std::move(ov));
+  decoder.session_options.config_entries = {
+      {"keep_entry", "1"},
+      {"session.kv_cache.preset", "k8v4"},
+      {"session.kv_cache.layer_format.past_key_values.3.key", "linear;elem=int8;bits=8;scale=token_head;st=f32"},
+  };
+
+  auto& mtp = config.model.mtp;
+  mtp.filename = "mtp.onnx";
+  mtp.num_hidden_layers = 1;
+  mtp.num_key_value_heads = 2;
+  mtp.head_size = 64;
+
+  const auto check_projected = [](const Config& projected, const std::vector<Config::NamedString>& expected_entries) {
+    EXPECT_FALSE(projected.model.decoder.kv_cache.has_value());
+    EXPECT_EQ(projected.model.decoder.session_options.config_entries, expected_entries);
+    EXPECT_TRUE(BuildKvCacheFormatSessionEntries(projected).empty());
+  };
+
+  check_projected(*CreateMtpDecoderConfig(config), {{"keep_entry", "1"}});
+
+  mtp.session_options.emplace();
+  mtp.session_options->config_entries = {{"mtp_only", "yes"}};
+  check_projected(*CreateMtpDecoderConfig(config), {{"mtp_only", "yes"}, {"keep_entry", "1"}});
+
+  // Target configuration remains untouched.
+  ASSERT_TRUE(config.model.decoder.kv_cache.has_value());
+  EXPECT_EQ(config.model.decoder.kv_cache->format.overrides.size(), 1u);
 }
 
 TEST(MtpDecoderConfigTest, RejectsInvalidConfiguration) {

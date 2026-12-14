@@ -51,4 +51,13 @@ void ValidateEffectiveKvCacheLayouts(const Config& config, const ModelStateMetad
 void ValidateEffectiveKvCacheLayouts(const Config& config, const ModelStateMetadata& metadata,
                                      std::span<const int> layer_ids);
 
+// Validates `layer_ids` against the effective `session.kv_cache.*` entries on `session_options`
+// (for example, a decoder pipeline stage's inherited, overridden, or independent session options).
+void ValidateEffectiveKvCacheLayouts(const Config& config, const ModelStateMetadata& metadata,
+                                     std::span<const int> layer_ids,
+                                     const OrtSessionOptions& session_options);
+
+// Returns true when `session_options` carries `layer_format_key` without disabling strict KV format checks.
+bool HasStrictKvCacheSessionEntry(const OrtSessionOptions& session_options, const std::string& key);
+
 }  // namespace Generators
