@@ -19,19 +19,11 @@ std::string ComposeIndexerName(const std::string& name_template, int layer_index
 IndexerCache::IndexerCache(State& state) : state_{state} {
   const auto& inputs = model_.config_->model.decoder.inputs;
   const auto& outputs = model_.config_->model.decoder.outputs;
-  const auto placeholder = inputs.past_indexer_names.find("%d");
-  if (placeholder == std::string::npos) return;
-
-  const auto prefix = inputs.past_indexer_names.substr(0, placeholder);
-  const auto suffix = inputs.past_indexer_names.substr(placeholder + 2);
-  for (const auto& name : model_.session_info_.GetInputNames()) {
-    if (name.size() > prefix.size() + suffix.size() &&
-        name.compare(0, prefix.size(), prefix) == 0 &&
-        name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0) {
-      layer_indices_.push_back(std::stoi(name.substr(prefix.size(), name.size() - prefix.size() - suffix.size())));
-    }
-  }
-  std::sort(layer_indices_.begin(), layer_indices_.end());
+  ValidateIndexedNameTemplate(outputs.present_indexer_names, "indexer cache name");
+  ValidateIndexedNameTemplate(outputs.state_update_indexer_value_names, "indexer cache name");
+  ValidateIndexedNameTemplate(outputs.state_update_indexer_row_names, "indexer cache name");
+  layer_indices_ = DiscoverIndexedNameLayers(
+      inputs.past_indexer_names, model_.session_info_.GetInputNames(), "indexer cache name");
   if (layer_indices_.empty()) return;
   compress_ratio_ = model_.config_->model.decoder.indexer_compress_ratio;
   if (model_.config_->model.decoder.state_groups) {

@@ -33,19 +33,11 @@ void FixAndValidateBatchDimension(
 PleState::PleState(State& state) : state_{state} {
   const auto& inputs = model_.config_->model.decoder.inputs;
   const auto& outputs = model_.config_->model.decoder.outputs;
-  const auto placeholder = inputs.past_ple_token_names.find("%d");
-  if (placeholder == std::string::npos) return;
-
-  const auto prefix = inputs.past_ple_token_names.substr(0, placeholder);
-  const auto suffix = inputs.past_ple_token_names.substr(placeholder + 2);
-  for (const auto& name : model_.session_info_.GetInputNames()) {
-    if (name.size() > prefix.size() + suffix.size() &&
-        name.compare(0, prefix.size(), prefix) == 0 &&
-        name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0) {
-      layer_indices_.push_back(std::stoi(name.substr(prefix.size(), name.size() - prefix.size() - suffix.size())));
-    }
-  }
-  std::sort(layer_indices_.begin(), layer_indices_.end());
+  ValidateIndexedNameTemplate(inputs.past_ple_conv_names, "PLE state name");
+  ValidateIndexedNameTemplate(outputs.present_ple_token_names, "PLE state name");
+  ValidateIndexedNameTemplate(outputs.present_ple_conv_names, "PLE state name");
+  layer_indices_ = DiscoverIndexedNameLayers(
+      inputs.past_ple_token_names, model_.session_info_.GetInputNames(), "PLE state name");
   if (layer_indices_.empty()) return;
   if (model_.config_->model.decoder.ple_token_pad_id < 0)
     throw std::runtime_error("PleState requires model.decoder.ple_token_pad_id");

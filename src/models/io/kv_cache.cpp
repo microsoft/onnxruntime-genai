@@ -17,22 +17,123 @@
 
 namespace Generators {
 
-std::string ComposeKeyValueName(const std::string& template_string, int index,
-                                size_t max_length, std::string_view name_kind) {
-  const auto placeholder = template_string.find("%d");
-  if (placeholder == std::string::npos ||
-      template_string.find('%') != placeholder ||
-      template_string.find('%', placeholder + 2) != std::string::npos) {
+namespace {
+
+struct IndexedNameTemplate {
+  std::string prefix;
+  std::string suffix;
+  bool has_index{};
+  bool zero_pad{};
+  size_t width{};
+};
+
+[[noreturn]] void ThrowMalformedTemplate(std::string_view template_string, std::string_view name_kind,
+                                         std::string_view reason) {
+  throw std::runtime_error("Unable to compose " + std::string{name_kind} + " from malformed template " +
+                           std::string{template_string} + "; " + std::string{reason} + ".");
+}
+
+bool IsDecimalDigit(char c) { return c >= '0' && c <= '9'; }
+
+IndexedNameTemplate ParseIndexedNameTemplate(std::string_view template_string, std::string_view name_kind) {
+  // Metadata lookup uses the whole string but session binding uses a C string, so a NUL would split them.
+  if (template_string.find('\0') != std::string_view::npos) {
     throw std::runtime_error("Unable to compose " + std::string{name_kind} +
-                             " from malformed template " + template_string +
-                             "; expected exactly one %d.");
+                             " from a template containing an embedded NUL character.");
   }
 
-  std::string result;
-  result.reserve(template_string.size() + 10);
-  result.append(template_string, 0, placeholder);
-  result.append(std::to_string(index));
-  result.append(template_string, placeholder + 2);
+  constexpr size_t max_width = 255;
+  IndexedNameTemplate parsed;
+  std::string* literal = &parsed.prefix;
+  for (size_t i = 0; i < template_string.size(); ++i) {
+    if (template_string[i] != '%') {
+      literal->push_back(template_string[i]);
+      continue;
+    }
+    if (++i == template_string.size())
+      ThrowMalformedTemplate(template_string, name_kind, "it ends with an incomplete '%' sequence");
+    if (template_string[i] == '%') {
+      literal->push_back('%');
+      continue;
+    }
+    if (parsed.has_index)
+      ThrowMalformedTemplate(template_string, name_kind, "expected at most one integer placeholder");
+    for (; i < template_string.size() && template_string[i] == '0'; ++i)
+      parsed.zero_pad = true;
+    for (; i < template_string.size() && IsDecimalDigit(template_string[i]); ++i) {
+      parsed.width = parsed.width * 10 + static_cast<size_t>(template_string[i] - '0');
+      if (parsed.width > max_width)
+        ThrowMalformedTemplate(template_string, name_kind, "the placeholder width is too large");
+    }
+    if (i == template_string.size() || (template_string[i] != 'd' && template_string[i] != 'i'))
+      ThrowMalformedTemplate(template_string, name_kind, "only %d, %i, and %% are supported");
+    parsed.has_index = true;
+    literal = &parsed.suffix;
+  }
+  return parsed;
+}
+
+std::string FormatIndex(const IndexedNameTemplate& parsed, int index) {
+  std::string digits = std::to_string(index);
+  if (digits.size() >= parsed.width)
+    return digits;
+  const size_t padding = parsed.width - digits.size();
+  if (!parsed.zero_pad)
+    return std::string(padding, ' ') + digits;
+  digits.insert(index < 0 ? 1 : 0, padding, '0');
+  return digits;
+}
+
+}  // namespace
+
+void ValidateIndexedNameTemplate(std::string_view template_string, std::string_view name_kind) {
+  if (!template_string.empty())
+    ParseIndexedNameTemplate(template_string, name_kind);
+}
+
+std::vector<int> DiscoverIndexedNameLayers(std::string_view template_string,
+                                           const std::vector<std::string>& names,
+                                           std::string_view name_kind) {
+  std::vector<int> layers;
+  if (template_string.empty())
+    return layers;
+  const auto parsed = ParseIndexedNameTemplate(template_string, name_kind);
+  if (!parsed.has_index)
+    return layers;
+
+  const auto& prefix = parsed.prefix;
+  const auto& suffix = parsed.suffix;
+  for (const auto& name : names) {
+    if (name.size() <= prefix.size() + suffix.size() ||
+        name.compare(0, prefix.size(), prefix) != 0 ||
+        name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0)
+      continue;
+    const std::string_view field{name.data() + prefix.size(), name.size() - prefix.size() - suffix.size()};
+    const auto first_digit = field.find_first_not_of(' ');
+    if (first_digit == std::string_view::npos || field.size() - first_digit > 9)
+      continue;
+    int index = 0;
+    bool is_decimal = true;
+    for (size_t i = first_digit; i < field.size() && is_decimal; ++i) {
+      is_decimal = IsDecimalDigit(field[i]);
+      if (is_decimal)
+        index = index * 10 + (field[i] - '0');
+    }
+    // Require an exact round trip so the discovered name is the one later composed and bound.
+    if (is_decimal && FormatIndex(parsed, index) == field)
+      layers.push_back(index);
+  }
+  std::sort(layers.begin(), layers.end());
+  return layers;
+}
+
+std::string ComposeKeyValueName(const std::string& template_string, int index,
+                                size_t max_length, std::string_view name_kind) {
+  const auto parsed = ParseIndexedNameTemplate(template_string, name_kind);
+  std::string result = parsed.prefix;
+  if (parsed.has_index)
+    result += FormatIndex(parsed, index);
+  result += parsed.suffix;
   if (result.size() >= max_length) {
     throw std::runtime_error("Unable to compose " + std::string{name_kind} +
                              " from template " + template_string +
