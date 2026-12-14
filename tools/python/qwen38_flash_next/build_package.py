@@ -3283,6 +3283,7 @@ def _resolve_reused_bank_arch(
     dflash_dir: Path | None,
     linear_bits: int | None,
     dflash_fingerprint: str | None = None,
+    target_fingerprint: str | None = None,
 ) -> tuple[gb.TargetArchSpec, gb.DFlashArchSpec] | None:
     """Return the `(target, drafter)` architectures of the banks in `bank_src`, or None when they must be rebuilt.
 
@@ -3322,6 +3323,17 @@ def _resolve_reused_bank_arch(
         arch = dataclasses.replace(arch, dflash_tap_layers=dflash_arch.target_layer_ids)
 
     stale = []
+    if target_fingerprint is not None:
+        meta_path = bank_src / "bank_metadata.json"
+        recorded_target_fp = (
+            json.loads(meta_path.read_text(encoding="utf-8")).get("checkpoint_fingerprint")
+            if meta_path.is_file()
+            else None
+        )
+        if recorded_target_fp is None:
+            stale.append("it records no target checkpoint fingerprint to verify against --hf-dir")
+        elif recorded_target_fp != target_fingerprint:
+            stale.append("its target weights differ from --hf-dir (checkpoint fingerprint mismatch)")
     if bank_bits != req_bits:
         stale.append(f"its projection banks are {bank_bits}-bit but --linear-bits {req_bits} was requested")
     if rec_arch is not None and dataclasses.replace(rec_arch, linear_bits=req_bits) != arch:
@@ -3426,19 +3438,14 @@ def _prepare_procedural_base_assets(
         )
         and (reuse_banks_from / "ple").is_dir()
     )
-    if can_reuse and req_ckpt_fp is not None and (reuse_banks_from / "bank_metadata.json").is_file():
-        recorded_fp = json.loads((reuse_banks_from / "bank_metadata.json").read_text(encoding="utf-8")).get(
-            "checkpoint_fingerprint"
-        )
-        if recorded_fp is not None and recorded_fp != req_ckpt_fp:
-            can_reuse = False
-
     arch: gb.TargetArchSpec | None = None
     dflash_arch: gb.DFlashArchSpec | None = None
     if can_reuse:
         bank_src = reuse_banks_from.resolve()
         tensor_locations, embedded_weights = gb.load_bank_metadata_from_dir(bank_src)
-        reused = _resolve_reused_bank_arch(bank_src, tensor_locations, hf_dir, dflash_dir, linear_bits, req_dflash_fp)
+        reused = _resolve_reused_bank_arch(
+            bank_src, tensor_locations, hf_dir, dflash_dir, linear_bits, req_dflash_fp, req_ckpt_fp
+        )
         if reused is None:
             can_reuse = False
         else:

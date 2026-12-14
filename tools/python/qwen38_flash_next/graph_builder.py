@@ -16,6 +16,7 @@ import json
 import math
 import re
 import struct
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,6 +27,11 @@ import torch
 from onnx import TensorProto, helper, numpy_helper
 from package_io import CheckpointTensorLoader, write_text_replacing
 from rope import DEFAULT_ROPE, DRAFT_NAMES, TARGET_NAMES, RopeConfig, dflash_rope, target_rope
+
+MODEL_BUILDER_DIR = Path(__file__).resolve().parents[3] / "src" / "python" / "py" / "models"
+if str(MODEL_BUILDER_DIR) not in sys.path:
+    sys.path.append(str(MODEL_BUILDER_DIR))
+from quantization.quant_config import kv_cache_calibration_factor  # noqa: E402
 
 ALIGN = 4096
 PLE_INT8_SCALE = 0.000703105776
@@ -360,6 +366,7 @@ def load_calibrated_kv_scales(
         )
     scale_path = DEFAULT_KV_SCALE_FILE if kv_scale_file is None else Path(kv_scale_file)
     data = json.loads(scale_path.read_text(encoding="utf-8"))
+    factor = kv_cache_calibration_factor(data.get("qmax"), "int8_per_channel")
     layer_ids = []
     for x in data["layer_ids"]:
         if isinstance(x, bool) or not isinstance(x, (int, float)) or not float(x).is_integer():
@@ -375,7 +382,9 @@ def load_calibrated_kv_scales(
         raise ValueError(f"KV scale file {scale_path} has no scales for full-attention layers {missing}")
     out = {}
     for idx, lid in enumerate(qsa_layers, start=4):
-        for kind, arr in (("k", k_map[lid]), ("v", v_map[lid])):
+        for kind, source in (("k", k_map[lid]), ("v", v_map[lid])):
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                arr = (source.astype(np.float64) * factor).astype(np.float32)
             if arr.shape != (arch.qsa_kv_dim,):
                 raise ValueError(
                     f"KV scale file {scale_path} layer {lid} {kind}_scales has shape {arr.shape}; "

@@ -2633,6 +2633,29 @@ def test_qwen4_int8_kv_cache_requires_calibrated_scales(builders, tmp_path):
             gb.load_calibrated_kv_scales(bad_path, arch=arch)
 
 
+@pytest.mark.parametrize("qmax,expected", [(8, 0.03125), (128, 0.5), (None, 0.5)])
+def test_qwen4_int8_kv_scales_respect_calibration_qmax(builders, tmp_path, qmax, expected):
+    gb = builders.gb
+    arch = gb.TargetArchSpec.from_hf_dir(*write_qwen4_checkpoint_configs(tmp_path))
+    path = _write_kv_scale_file(tmp_path / "kv.json", list(arch.full_attention_layers), arch.qsa_kv_dim)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["qmax"] = qmax
+    path.write_text(json.dumps(data), encoding="utf-8")
+    scales = gb.load_calibrated_kv_scales(path, arch)
+    assert all(arr.dtype == np.float32 and np.all(arr == expected) for arr in scales.values())
+
+
+@pytest.mark.parametrize("qmax", [0, -8, True, "8", float("nan"), float("inf")])
+def test_qwen4_int8_kv_scales_reject_invalid_calibration_qmax(builders, tmp_path, qmax):
+    gb = builders.gb
+    path = _write_kv_scale_file(tmp_path / "kv.json", list(gb.DEFAULT_TARGET_ARCH.full_attention_layers), 512)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["qmax"] = qmax
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="qmax must be"):
+        gb.load_calibrated_kv_scales(path)
+
+
 def _qwen4_bank_dir(gb, root: Path, arch, df_arch, *, bits: int = 8, record_arch: bool = True) -> tuple[Path, dict]:
     """Write a tensor-less bank directory whose `bank_metadata.json` mirrors Qwen4 bank shapes."""
     bank = root / "bank"
@@ -2746,6 +2769,40 @@ def test_reused_banks_require_the_recorded_drafter_checkpoint(builders, tmp_path
     legacy, legacy_locs = _qwen4_bank_dir(gb, tmp_path / "legacy", arch, df_arch)
     assert pkg._resolve_reused_bank_arch(legacy, legacy_locs, hf_dir, df_dir, None, changed_fp) is None
     assert "records no drafter checkpoint fingerprint" in capsys.readouterr().out
+
+
+def test_reused_banks_require_verified_target_weights(builders, tmp_path, capsys):
+    gb, pkg = builders.gb, builders.pkg
+    hf_dir, df_dir = write_qwen4_checkpoint_configs(tmp_path)
+    arch = gb.TargetArchSpec.from_hf_dir(hf_dir, df_dir)
+    df_arch = gb.DFlashArchSpec.from_hf_dir(df_dir)
+    weight = np.arange(64, dtype=np.uint16)
+    checkpoint = hf_dir / "model.safetensors"
+    _write_safetensors_file(checkpoint, {"model.weight": ("BF16", [64], weight.tobytes())})
+    original_fp = pkg.checkpoint_fingerprint(hf_dir)
+    bank, locs = _qwen4_bank_dir(gb, tmp_path, arch, df_arch)
+
+    assert pkg._resolve_reused_bank_arch(
+        bank, locs, hf_dir, df_dir, None, target_fingerprint=original_fp
+    ) is None
+    assert "records no target checkpoint fingerprint" in capsys.readouterr().out
+    gb.save_bank_metadata_to_dir(bank, locs, {}, checkpoint_fingerprint=original_fp)
+    assert pkg._resolve_reused_bank_arch(
+        bank, locs, hf_dir, df_dir, None, target_fingerprint=original_fp
+    ) == (arch, df_arch)
+
+    _write_safetensors_file(checkpoint, {"model.weight": ("BF16", [64], (weight ^ 0x8000).tobytes())})
+    changed_fp = pkg.checkpoint_fingerprint(hf_dir)
+    assert changed_fp != original_fp
+    assert gb.TargetArchSpec.from_hf_dir(hf_dir, df_dir) == arch
+    assert pkg._resolve_reused_bank_arch(
+        bank, locs, hf_dir, df_dir, None, target_fingerprint=changed_fp
+    ) is None
+    assert "target weights differ from --hf-dir" in capsys.readouterr().out
+    with pytest.raises(ValueError, match="target weights differ from --hf-dir"):
+        pkg._resolve_reused_bank_arch(
+            bank, locs, tmp_path / "missing", df_dir, None, target_fingerprint=changed_fp
+        )
 
 
 def test_base_pkg_recovers_qwen4_arch_from_package(builders, tmp_path):
