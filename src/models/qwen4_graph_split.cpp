@@ -1421,7 +1421,7 @@ void WriteQwen4SplitModelsToDirectory(
     std::string_view source_model_name) {
   std::filesystem::create_directories(output_dir);
   auto write_checked = [](const std::filesystem::path& dst, std::span<const std::byte> data) {
-    // C11 exclusive creation is one operation: concurrent dumps and symlinks cannot overwrite an existing file.
+  // C11 exclusive creation is one operation: concurrent dumps and symlinks cannot overwrite an existing file.
 #ifdef _WIN32
     FILE* opened = nullptr;
     (void)_wfopen_s(&opened, dst.c_str(), L"wbx");

@@ -497,7 +497,7 @@ class ScriptedQwen4Device final : public Qwen4DecodeDevice {
   // the next entry of `accepted_counts` (cycled) of the drafts, or the legacy single draft named by `accept_pattern`
   // when there are none. The slots of a batched cycle build theirs from their own length and cycle count.
   Qwen4CycleRecord ScriptedRecord(size_t length, size_t cycle, const std::vector<int>& accepted_counts,
-                                   size_t slot = 0) const {
+                                  size_t slot = 0) const {
     Qwen4CycleRecord record;
     const auto sampler = samplers.find(slot);
     if (sampler != samplers.end() && sampler->second) {

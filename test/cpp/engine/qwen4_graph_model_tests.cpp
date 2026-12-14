@@ -2149,7 +2149,7 @@ TEST(Qwen4GraphIdTest, IdsAreDerivedFromTheRunAndAreDistinct) {
     for (int rows = 1; rows <= kQwen4GraphIdMaxRows; ++rows) {
       for (int phase = 0; phase < kQwen4GraphIdMaxPhases; ++phase) {
         const int id = Qwen4GraphAnnotationId(run, rows, phase);
-        EXPECT_GT(id, 0);                                          // 0 is ORT's default annotation, -1 disables capture
+        EXPECT_GT(id, 0);                                         // 0 is ORT's default annotation, -1 disables capture
         EXPECT_EQ(id, Qwen4GraphAnnotationId(run, rows, phase));  // a pure function of its arguments
         EXPECT_TRUE(seen.insert(id).second) << "duplicate id " << id;
       }
@@ -2336,7 +2336,7 @@ TEST(Qwen4GraphConfigTest, AdjustMoeOffloadForVmmKvReservesAlignmentAtAndBelowIn
   // must still be applied to prevent CUDA graph capture OOM on 16 GiB GPUs.
   int admission_8k = 0;
   const auto adj_8k = AdjustQwen4MoeOffloadForVmmKv(base, /*budget_kv_capacity=*/8456, /*vmm_initial_kv_tokens=*/8456,
-                                                     /*elastic_offload_coord=*/true, &admission_8k);
+                                                    /*elastic_offload_coord=*/true, &admission_8k);
   EXPECT_EQ(admission_8k, 8456);
   EXPECT_EQ(adj_8k.device_expert_bytes, base.device_expert_bytes - kAlignBytes);
   EXPECT_EQ(adj_8k.reserve_device_bytes, base.reserve_device_bytes + kAlignBytes);
@@ -2345,7 +2345,7 @@ TEST(Qwen4GraphConfigTest, AdjustMoeOffloadForVmmKvReservesAlignmentAtAndBelowIn
   // rather than inflating to 8456, and still applies the VMM page-alignment reserve.
   int admission_2k = 0;
   const auto adj_2k = AdjustQwen4MoeOffloadForVmmKv(base, /*budget_kv_capacity=*/2312, /*vmm_initial_kv_tokens=*/8456,
-                                                     /*elastic_offload_coord=*/true, &admission_2k);
+                                                    /*elastic_offload_coord=*/true, &admission_2k);
   EXPECT_EQ(admission_2k, 2312);
   EXPECT_EQ(adj_2k.device_expert_bytes, base.device_expert_bytes - kAlignBytes);
   EXPECT_EQ(adj_2k.reserve_device_bytes, base.reserve_device_bytes + kAlignBytes);
@@ -2353,8 +2353,8 @@ TEST(Qwen4GraphConfigTest, AdjustMoeOffloadForVmmKvReservesAlignmentAtAndBelowIn
   // 64K context (65800 > 8456): admission KV capacity uses initial VMM window (8456) and applies alignment reserve.
   int admission_64k = 0;
   const auto adj_64k = AdjustQwen4MoeOffloadForVmmKv(base, /*budget_kv_capacity=*/65800,
-                                                      /*vmm_initial_kv_tokens=*/8456,
-                                                      /*elastic_offload_coord=*/true, &admission_64k);
+                                                     /*vmm_initial_kv_tokens=*/8456,
+                                                     /*elastic_offload_coord=*/true, &admission_64k);
   EXPECT_EQ(admission_64k, 8456);
   EXPECT_EQ(adj_64k.device_expert_bytes, base.device_expert_bytes - kAlignBytes);
   EXPECT_EQ(adj_64k.reserve_device_bytes, base.reserve_device_bytes + kAlignBytes);
@@ -2362,8 +2362,8 @@ TEST(Qwen4GraphConfigTest, AdjustMoeOffloadForVmmKvReservesAlignmentAtAndBelowIn
   // When VMM coordination is inactive, neither capacity nor budgets are altered.
   int admission_off = 0;
   const auto adj_off = AdjustQwen4MoeOffloadForVmmKv(base, /*budget_kv_capacity=*/8456,
-                                                      /*vmm_initial_kv_tokens=*/8456,
-                                                      /*elastic_offload_coord=*/false, &admission_off);
+                                                     /*vmm_initial_kv_tokens=*/8456,
+                                                     /*elastic_offload_coord=*/false, &admission_off);
   EXPECT_EQ(admission_off, 8456);
   EXPECT_EQ(adj_off.device_expert_bytes, base.device_expert_bytes);
   EXPECT_EQ(adj_off.reserve_device_bytes, base.reserve_device_bytes);
@@ -3063,7 +3063,7 @@ TEST(Qwen4MoeOffloadTest, PreSessionTargetBudgetUsesRequestedTierOnlyForConfirme
     EXPECT_EQ(budget_64k.context_tier->name, "64k");
     EXPECT_EQ(budget_64k.kv_capacity, 65800);
     EXPECT_EQ(SelectQwen4TierHeadR2Filename("mtp.onnx", budget_64k.context_tier,
-                                             [](const std::string& f) { return f == "mtp_64k.onnx"; }),
+                                            [](const std::string& f) { return f == "mtp_64k.onnx"; }),
               "mtp_64k.onnx");
 
     // Without explicit ORT_QWEN4_CONTEXT_LENGTH (e.g. dynamic_batching.num_blocks), symbolic model.onnx keeps the
@@ -3083,7 +3083,7 @@ TEST(Qwen4MoeOffloadTest, PreSessionTargetBudgetUsesRequestedTierOnlyForConfirme
     EXPECT_FALSE(fixed_fallback.context_tier.has_value()) << requested;
     EXPECT_EQ(fixed_fallback.kv_capacity, 33032) << requested;
     EXPECT_EQ(SelectQwen4TierHeadR2Filename("mtp.onnx", fixed_fallback.context_tier,
-                                             [](const std::string& f) { return f == "mtp_64k.onnx"; }),
+                                            [](const std::string& f) { return f == "mtp_64k.onnx"; }),
               "mtp.onnx");
 
     const Qwen4TargetBudget unparsed_fallback =
@@ -3125,7 +3125,7 @@ TEST(Qwen4MoeOffloadTest, RequestedLongContextTierMustFitTheSelectedGraphLimits)
   // The 256K symbolic model.onnx serves every tier up to 256K.
   for (const char* requested : {"128k", "256k", "262144"}) {
     const Qwen4TargetBudget budget = ResolveQwen4TargetBudget("model.onnx", /*explicit_context_env=*/true, requested,
-                                                                262152, inputs_256k, false, limits_256k);
+                                                              262152, inputs_256k, false, limits_256k);
     ASSERT_TRUE(budget.context_tier.has_value()) << requested;
   }
 
@@ -3135,7 +3135,7 @@ TEST(Qwen4MoeOffloadTest, RequestedLongContextTierMustFitTheSelectedGraphLimits)
     for (const auto& limits : {limits_256k, std::optional<Qwen4GraphLimits>{}}) {
       try {
         ResolveQwen4TargetBudget("model.onnx", /*explicit_context_env=*/true, requested, 262152, inputs_256k, false,
-                                  limits);
+                                 limits);
         FAIL() << requested << " must not be served by the 256K graph";
       } catch (const std::runtime_error& error) {
         EXPECT_NE(std::string{error.what()}.find("model.onnx"), std::string::npos) << error.what();
@@ -3274,15 +3274,15 @@ TEST(Qwen4MoeOffloadTest, SessionEntriesDefaultTheSourceRootAndReserve) {
                                               {"session.moe.offload.reserve_device_bytes", "6442450944"}}));
 
   const auto configured = ParseQwen4MoeOffloadSettings({{"session.moe.offload.mode", "required"},
-                                                         {"session.moe.offload.source_root", "/elsewhere"},
-                                                         {"session.moe.offload.reserve_device_bytes", "1073741824"}});
+                                                        {"session.moe.offload.source_root", "/elsewhere"},
+                                                        {"session.moe.offload.reserve_device_bytes", "1073741824"}});
   EXPECT_TRUE(Qwen4MoeOffloadSessionEntries(configured, "/models/pkg", 33032, false).empty());
 }
 
 TEST(Qwen4MoeOffloadTest, AdaptiveBudgetMovesWithTheKvCapacity) {
   const auto settings = ParseQwen4MoeOffloadSettings({{"session.moe.offload.mode", "required"},
-                                                       {"session.moe.offload.source_root", "/models/pkg"},
-                                                       {"session.moe.offload.device_expert_bytes", "21474836480"}});
+                                                      {"session.moe.offload.source_root", "/models/pkg"},
+                                                      {"session.moe.offload.device_expert_bytes", "21474836480"}});
   const auto budget = [&](const Qwen4MoeOffloadSettings& s, int kv_capacity, bool adaptive) {
     return Qwen4MoeOffloadSessionEntries(s, "/models/pkg", kv_capacity, adaptive);
   };
@@ -3306,19 +3306,19 @@ TEST(Qwen4MoeOffloadTest, AdaptiveBudgetMovesWithTheKvCapacity) {
 
   // Without an explicit expert budget only the reserve is adapted.
   const auto reserve_only = ParseQwen4MoeOffloadSettings({{"session.moe.offload.mode", "required"},
-                                                           {"session.moe.offload.source_root", "/models/pkg"}});
+                                                          {"session.moe.offload.source_root", "/models/pkg"}});
   EXPECT_EQ(budget(reserve_only, 133128, true),
             (std::vector<Config::NamedString>{{"session.moe.offload.reserve_device_bytes", "8082423808"}}));
 
   // The adaptation never takes the budgets below 1 GB (experts) and 2 GiB (reserve); a budget configured below them is not
   // lifted either (TheFloorsOnlyStopTheAdaptationAndNeverLiftABudget).
   const auto small_experts = ParseQwen4MoeOffloadSettings({{"session.moe.offload.mode", "required"},
-                                                            {"session.moe.offload.source_root", "/models/pkg"},
-                                                            {"session.moe.offload.device_expert_bytes", "1500000000"}});
+                                                           {"session.moe.offload.source_root", "/models/pkg"},
+                                                           {"session.moe.offload.device_expert_bytes", "1500000000"}});
   EXPECT_EQ(budget(small_experts, 133128, true), entries("1000000000", "8082423808"));
   const auto small_reserve = ParseQwen4MoeOffloadSettings({{"session.moe.offload.mode", "required"},
-                                                            {"session.moe.offload.source_root", "/models/pkg"},
-                                                            {"session.moe.offload.reserve_device_bytes", "2200000000"}});
+                                                           {"session.moe.offload.source_root", "/models/pkg"},
+                                                           {"session.moe.offload.reserve_device_bytes", "2200000000"}});
   EXPECT_EQ(budget(small_reserve, 2312, true),
             (std::vector<Config::NamedString>{{"session.moe.offload.reserve_device_bytes", "2147483648"}}));
 }
@@ -3328,18 +3328,18 @@ TEST(Qwen4MoeOffloadTest, ElasticKvOptOutPreservesExplicitBudgets) {
   // (ORT_QWEN4_ADAPTIVE_CTX_BUDGET=0) must leave both explicit budgets untouched even when elastic_kv=true.
   const auto explicit_256k =
       ParseQwen4MoeOffloadSettings({{"session.moe.offload.mode", "required"},
-                                     {"session.moe.offload.source_root", "/models/pkg"},
-                                     {"session.moe.offload.device_expert_bytes", "14495514624"},
-                                     {"session.moe.offload.reserve_device_bytes", "7516192768"}});
+                                    {"session.moe.offload.source_root", "/models/pkg"},
+                                    {"session.moe.offload.device_expert_bytes", "14495514624"},
+                                    {"session.moe.offload.reserve_device_bytes", "7516192768"}});
   EXPECT_TRUE(Qwen4MoeOffloadSessionEntries(explicit_256k, "/models/pkg", 262152, /*adaptive_context_budget=*/false,
-                                             /*request_slots=*/1, /*elastic_kv=*/true)
+                                            /*request_slots=*/1, /*elastic_kv=*/true)
                   .empty());
 
   // With adaptive_context_budget=true and elastic_kv=true, unmapped KV headroom is reclaimed down to the elastic reserve
   // floor and shifted into device_expert_bytes.
   const auto adapted = Qwen4MoeOffloadSessionEntries(explicit_256k, "/models/pkg", 262152,
-                                                      /*adaptive_context_budget=*/true, /*request_slots=*/1,
-                                                      /*elastic_kv=*/true);
+                                                     /*adaptive_context_budget=*/true, /*request_slots=*/1,
+                                                     /*elastic_kv=*/true);
   ASSERT_EQ(adapted.size(), 2u);
   EXPECT_EQ(adapted[0].first, "session.moe.offload.device_expert_bytes");
   EXPECT_GT(std::stoull(adapted[0].second), 14495514624ULL);
@@ -3349,9 +3349,9 @@ TEST(Qwen4MoeOffloadTest, ElasticKvOptOutPreservesExplicitBudgets) {
   // With QSA KV streaming also active alongside elastic index_key, the reserve floor accounts for the fixed VRAM hot
   // cache and shared single-layer prefill stage above the 18K initial elastic KV floor.
   const auto elastic_stream = Qwen4MoeOffloadSessionEntries(explicit_256k, "/models/pkg", 262152,
-                                                             /*adaptive_context_budget=*/true, /*request_slots=*/1,
-                                                             /*elastic_kv=*/true, /*kv_hot_cache_tokens=*/16448,
-                                                             /*streamed_qsa_layers=*/12, /*kv_elem_bytes=*/2);
+                                                            /*adaptive_context_budget=*/true, /*request_slots=*/1,
+                                                            /*elastic_kv=*/true, /*kv_hot_cache_tokens=*/16448,
+                                                            /*streamed_qsa_layers=*/12, /*kv_elem_bytes=*/2);
   ASSERT_EQ(elastic_stream.size(), 2u);
   EXPECT_EQ(elastic_stream[1].first, "session.moe.offload.reserve_device_bytes");
   EXPECT_GT(std::stoull(elastic_stream[1].second), 2791728742ULL);
@@ -3364,8 +3364,8 @@ TEST(Qwen4MoeOffloadTest, StreamedKvHotCachePreservesExpertBudgetAtLongContext) 
   const ScopedEnvironmentVariable env_layers{"ORT_QWEN4_KV_STREAM_LAYERS", std::nullopt};
 
   const auto settings = ParseQwen4MoeOffloadSettings({{"session.moe.offload.mode", "required"},
-                                                       {"session.moe.offload.source_root", "/models/pkg"},
-                                                       {"session.moe.offload.device_expert_bytes", "10351538176"}});
+                                                      {"session.moe.offload.source_root", "/models/pkg"},
+                                                      {"session.moe.offload.device_expert_bytes", "10351538176"}});
   // Without elastic VMM KV, full-VRAM KV at 128K deducts ~1.51 GiB from device_expert_bytes, whereas streamed KV
   // (hot=16448, 12/12 INT8 layers) keeps only the fixed hot-block cache + index_key + 1-layer staging in VRAM
   // (unclamped delta_kv_bytes = (hot + idx_and_stage) - ref_vram_bytes, with no artificial prefill-chunk credit).
@@ -3397,21 +3397,21 @@ TEST(Qwen4MoeOffloadTest, StreamedKvHotCachePreservesExpertBudgetAtLongContext) 
   cfg.model.qwen4_graph.prefill.enabled = true;
   // Elastic VMM, prefix caching, small/unresolved container memory (< 20 GiB) keep auto streaming off.
   EXPECT_EQ(ResolveQwen4KvHotCacheTokens(cfg, settings, 132104, 1, /*elastic_kv=*/true,
-                                          /*prefix_cache_enabled=*/false, uint64_t{64} << 30),
+                                         /*prefix_cache_enabled=*/false, uint64_t{64} << 30),
             0);
   EXPECT_EQ(ResolveQwen4KvHotCacheTokens(cfg, settings, 132104, 1, /*elastic_kv=*/false,
-                                          /*prefix_cache_enabled=*/true, uint64_t{64} << 30),
+                                         /*prefix_cache_enabled=*/true, uint64_t{64} << 30),
             0);
   EXPECT_EQ(ResolveQwen4KvHotCacheTokens(cfg, settings, 132104, 1, /*elastic_kv=*/false,
-                                          /*prefix_cache_enabled=*/false, uint64_t{16} << 30),
+                                         /*prefix_cache_enabled=*/false, uint64_t{16} << 30),
             0);
   EXPECT_EQ(ResolveQwen4KvHotCacheTokens(cfg, settings, 132104, 1, /*elastic_kv=*/false,
-                                          /*prefix_cache_enabled=*/false, uint64_t{64} << 30),
+                                         /*prefix_cache_enabled=*/false, uint64_t{64} << 30),
             32768);
   // Explicit session config overrides elastic/prefix-cache auto-off while still rejecting invalid capacities/batches.
   cfg.model.decoder.session_options.config_entries.emplace_back("ep.cuda.dsa_kv_hot_cache_tokens", "16448");
   EXPECT_EQ(ResolveQwen4KvHotCacheTokens(cfg, settings, 132104, 1, /*elastic_kv=*/true,
-                                          /*prefix_cache_enabled=*/true, uint64_t{16} << 30),
+                                         /*prefix_cache_enabled=*/true, uint64_t{16} << 30),
             16448);
   EXPECT_EQ(ResolveQwen4KvHotCacheTokens(cfg, settings, 16448, 1, /*elastic_kv=*/true), 0);
   EXPECT_EQ(ResolveQwen4KvHotCacheTokens(cfg, settings, 132104, 2, /*elastic_kv=*/true), 0);
@@ -3436,13 +3436,13 @@ TEST(Qwen4MoeOffloadTest, StreamedKvHotCachePreservesExpertBudgetAtLongContext) 
   // Dynamic QSA layer count (e.g. Qwen4 10 QSA layers) and RAM safety cap on package-configured stream layers:
   // 16 GiB RAM caps 128K FP16 layers to floor((16 GiB / 8) / 270.5 MiB) = 7; 30 GiB and 64 GiB allow all 10.
   EXPECT_EQ(ResolveQwen4StreamedQsaLayers(132104, 16448, /*kv_elem_bytes=*/2, uint64_t{16} << 30,
-                                           /*total_qsa_layers=*/10, /*configured_stream_layers=*/10),
+                                          /*total_qsa_layers=*/10, /*configured_stream_layers=*/10),
             7);
   EXPECT_EQ(ResolveQwen4StreamedQsaLayers(132104, 16448, /*kv_elem_bytes=*/2, uint64_t{30} << 30,
-                                           /*total_qsa_layers=*/10, /*configured_stream_layers=*/10),
+                                          /*total_qsa_layers=*/10, /*configured_stream_layers=*/10),
             10);
   EXPECT_EQ(ResolveQwen4StreamedQsaLayers(132104, 16448, /*kv_elem_bytes=*/2, uint64_t{64} << 30,
-                                           /*total_qsa_layers=*/10, /*configured_stream_layers=*/12),
+                                          /*total_qsa_layers=*/10, /*configured_stream_layers=*/12),
             10);
   // Full 10/10 streaming on a 10-QSA-layer model must not charge 2 phantom unstreamed layers:
   // hot = 10 * 16448 * (2048 + 86) = 351,000,320; unstreamed = 0; idx_and_stage = 132104 * 4096 = 541,097,984;
@@ -3457,7 +3457,7 @@ TEST(Qwen4MoeOffloadTest, StreamedKvHotCachePreservesExpertBudgetAtLongContext) 
   const std::vector<Qwen4CacheInput> sym_kv{{"past_key_values.3.key", {-1, 2, -1, 256}, 10}};
   const Qwen4TargetBudget dyn_budget =
       ResolveQwen4TargetBudget("model_64k.onnx", /*explicit_context_env=*/false, "", 262152, sym_kv,
-                                /*has_dynamic_batching_kv=*/true);
+                               /*has_dynamic_batching_kv=*/true);
   EXPECT_EQ(dyn_budget.kv_capacity, 262152);
 
   // Dtype-aware ONNX cache input parsing (INT8, FP16, BF16, and missing elem_type) across file and memory inputs.
@@ -3485,15 +3485,15 @@ TEST(Qwen4MoeOffloadTest, StreamedKvHotCachePreservesExpertBudgetAtLongContext) 
 
 TEST(Qwen4ElasticKvPolicyTest, NonOffloadSessionsKeepFullKvAllocation) {
   EXPECT_FALSE(ShouldUseQwen4ElasticKv(/*moe_offload_enabled=*/false, /*separate_prefill_sessions=*/false, 131080,
-                                        /*supports_elastic_kv=*/true));
-  EXPECT_FALSE(ShouldUseQwen4ElasticKv(/*moe_offload_enabled=*/true, /*separate_prefill_sessions=*/true, 131080,
-                                        /*supports_elastic_kv=*/true));
-  EXPECT_FALSE(ShouldUseQwen4ElasticKv(/*moe_offload_enabled=*/true, /*separate_prefill_sessions=*/false, 18432,
-                                        /*supports_elastic_kv=*/true));
-  EXPECT_FALSE(ShouldUseQwen4ElasticKv(/*moe_offload_enabled=*/true, /*separate_prefill_sessions=*/false, 131080,
-                                        /*supports_elastic_kv=*/false));
-  EXPECT_TRUE(ShouldUseQwen4ElasticKv(/*moe_offload_enabled=*/true, /*separate_prefill_sessions=*/false, 131080,
                                        /*supports_elastic_kv=*/true));
+  EXPECT_FALSE(ShouldUseQwen4ElasticKv(/*moe_offload_enabled=*/true, /*separate_prefill_sessions=*/true, 131080,
+                                       /*supports_elastic_kv=*/true));
+  EXPECT_FALSE(ShouldUseQwen4ElasticKv(/*moe_offload_enabled=*/true, /*separate_prefill_sessions=*/false, 18432,
+                                       /*supports_elastic_kv=*/true));
+  EXPECT_FALSE(ShouldUseQwen4ElasticKv(/*moe_offload_enabled=*/true, /*separate_prefill_sessions=*/false, 131080,
+                                       /*supports_elastic_kv=*/false));
+  EXPECT_TRUE(ShouldUseQwen4ElasticKv(/*moe_offload_enabled=*/true, /*separate_prefill_sessions=*/false, 131080,
+                                      /*supports_elastic_kv=*/true));
 }
 
 TEST(Qwen4SampledDraftProposalTest, RecoverableFailuresDropTheDraftsAndStateErrorsPropagate) {
@@ -3533,7 +3533,7 @@ TEST(Qwen4SampledDraftProposalTest, RecoverableFailuresDropTheDraftsAndStateErro
 
   // A failure part way through drops every draft; the draw already taken stays consumed and is not replayed.
   EXPECT_FALSE(SampleQwen4DraftProposal(SampledProposal::Independent, 3, no_drafts, distributions, no_lattices, callbacks,
-                                         tokens, indices, probs, failure));
+                                        tokens, indices, probs, failure));
   expect_dropped("non-finite");
   EXPECT_EQ(draws, 2);
 
@@ -3542,7 +3542,7 @@ TEST(Qwen4SampledDraftProposalTest, RecoverableFailuresDropTheDraftsAndStateErro
   distributions[0][1].indices.clear();
   distributions[0][1].probs.clear();
   EXPECT_FALSE(SampleQwen4DraftProposal(SampledProposal::Independent, 3, no_drafts, distributions, no_lattices, callbacks,
-                                         tokens, indices, probs, failure));
+                                        tokens, indices, probs, failure));
   expect_dropped("step 1");
   EXPECT_EQ(draws, 0);
 
@@ -3552,18 +3552,18 @@ TEST(Qwen4SampledDraftProposalTest, RecoverableFailuresDropTheDraftsAndStateErro
   lattices[0].candidate_ids = {12, 13};
   lattices[0].scores = {4.0f, 0.0f, 0.0f, 4.0f};
   EXPECT_FALSE(SampleQwen4DraftProposal(SampledProposal::Lattice, 3, no_drafts, no_distributions, lattices, callbacks,
-                                         tokens, indices, probs, failure));
+                                        tokens, indices, probs, failure));
   expect_dropped("lattice");
   EXPECT_EQ(lattice_walks, 0);
 
   // A short greedy path is dropped; a complete one is taken as is.
   std::vector<std::vector<int32_t>> drafts{{12, 13}};
   EXPECT_FALSE(SampleQwen4DraftProposal(SampledProposal::GreedyPath, 3, drafts, no_distributions, no_lattices, callbacks,
-                                         tokens, indices, probs, failure));
+                                        tokens, indices, probs, failure));
   expect_dropped("greedy-path");
   drafts[0].push_back(14);
   EXPECT_TRUE(SampleQwen4DraftProposal(SampledProposal::GreedyPath, 3, drafts, no_distributions, no_lattices, callbacks,
-                                        tokens, indices, probs, failure));
+                                       tokens, indices, probs, failure));
   EXPECT_EQ(tokens, (std::vector<int32_t>{12, 13, 14}));
   EXPECT_TRUE(failure.empty());
 
@@ -3574,7 +3574,7 @@ TEST(Qwen4SampledDraftProposalTest, RecoverableFailuresDropTheDraftsAndStateErro
     throw std::logic_error("External draft distribution sampling requires an active sampled turn.");
   };
   EXPECT_THROW(SampleQwen4DraftProposal(SampledProposal::Independent, 3, no_drafts, distributions, no_lattices, callbacks,
-                                         tokens, indices, probs, failure),
+                                        tokens, indices, probs, failure),
                std::logic_error);
 }
 
@@ -3606,19 +3606,19 @@ TEST(Qwen4ActiveVerifyRowsTest, FeedbackUsesSelectedRowCountAndCommittedTokens) 
   // With a cap of 8, selecting 4 rows and accepting all 3 drafts commits 4 tokens (TokenCount() == 4 == selected_rows),
   // which triggers the +2 full-window growth allowance: 4 + margin(1) + 2 = 7.
   EXPECT_EQ(NextQwen4ActiveVerifyRows(/*committed_tokens=*/4, /*selected_rows=*/4, /*margin=*/1, /*floor_rows=*/2,
-                                       /*verify_rows=*/8),
+                                      /*verify_rows=*/8),
             7);
   // Accepting 2 of 3 drafts commits 3 tokens (< selected_rows 4): no +2 bonus, 3 + 1 = 4.
   EXPECT_EQ(NextQwen4ActiveVerifyRows(/*committed_tokens=*/3, /*selected_rows=*/4, /*margin=*/1, /*floor_rows=*/2,
-                                       /*verify_rows=*/8),
+                                      /*verify_rows=*/8),
             4);
   // Accepting 0 drafts commits 1 token: 1 + 1 = 2 (clamped to floor 2).
   EXPECT_EQ(NextQwen4ActiveVerifyRows(/*committed_tokens=*/1, /*selected_rows=*/4, /*margin=*/1, /*floor_rows=*/2,
-                                       /*verify_rows=*/8),
+                                      /*verify_rows=*/8),
             2);
   // Accepting all 7 drafts on an 8-row window clamps to verify_rows (8).
   EXPECT_EQ(NextQwen4ActiveVerifyRows(/*committed_tokens=*/8, /*selected_rows=*/8, /*margin=*/1, /*floor_rows=*/2,
-                                       /*verify_rows=*/8),
+                                      /*verify_rows=*/8),
             8);
 }
 
@@ -3906,7 +3906,7 @@ TEST(Qwen4MoeOffloadTest, OffloadDecisionsAgreeWithTheFinalNativeSessionOptions)
     EXPECT_EQ(options->HasConfigEntry(kRoot), enabled);
     EXPECT_EQ(CreateQwen4OffloadWarmupRunOptions(settings) != nullptr, enabled);
     EXPECT_EQ(SelectQwen4OffloadTargetGraph("model.onnx", settings, "", "", false, 1,
-                                             [](const std::string& file) { return file == "model_s4.onnx"; }),
+                                            [](const std::string& file) { return file == "model_s4.onnx"; }),
               enabled ? "model_s4.onnx" : "model.onnx");
   }
 }
@@ -4142,7 +4142,7 @@ TEST(Qwen4DualGpuSplitTest, ResolvesPipelineDevicesAndPlansDynamicVramPartition)
     WriteFile(dir / "expert-profile.bin", strp_bytes);
   }
   const auto strp_plan = PlanQwen4DualGpuSplit(rtx3060, rtx5060ti, fp, /*has_dflash=*/true, /*prefill_chunk=*/4096,
-                                                dir / "expert-profile.bin");
+                                               dir / "expert-profile.bin");
   EXPECT_GE(strp_plan.split_layer, 14);
   EXPECT_LE(strp_plan.split_layer, 28);
   EXPECT_GT(strp_plan.estimated_held_mass, 0.0);
@@ -4410,7 +4410,7 @@ TEST(Qwen4MultiGpuLayoutTest, AnAutoPipelineOnOneGpuKeepsTheSingleGpuElasticKvCa
   EXPECT_FALSE(read.pipeline.has_value());
   EXPECT_FALSE(ReadResolvedQwen4MultiGpuLayout("auto", "auto").pipeline.has_value());
   EXPECT_TRUE(!read.pipeline && ShouldUseQwen4ElasticKv(/*moe_offload_enabled=*/true, /*separate_prefill_sessions=*/false,
-                                                         131080, /*supports_elastic_kv=*/true));
+                                                        131080, /*supports_elastic_kv=*/true));
 
   // Two eligible GPUs: the explicit pair is stored and read back unchanged.
   const std::vector<Qwen4GpuDeviceSpec> two_gpus{one_gpu[0], {1, 10ULL << 30, 12ULL << 30, 28, 1777000, 8, 6, "RTX 3060"}};
