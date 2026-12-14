@@ -54,6 +54,7 @@ struct DecoderOnly_State : State {
   DeviceSpan<float> Run(int total_length, DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> next_indices,
                         bool all_tokens_valid);
 
+  void StartTurn() override;
   void RewindTo(size_t index) override;
   void ValidateRewindTo(size_t index) const override;
   void ValidateRewindReplay() const override;

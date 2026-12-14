@@ -75,10 +75,12 @@ void WindowedPositionInputs::Update(DeviceSpan<int32_t> next_tokens, int total_l
     rewound_before_pad_slot_ = false;
     num_windows_ = (next_tokens.size() + window_size_ - 1) / window_size_;
     const int32_t base_kv_len = committed_kv_len_;
-    const int32_t unpadded_len =
+    prompt_padded_len_ = next_tokens.size();
+    prompt_unpadded_len_ =
         CountWindowUnpaddedTokens(tokens_cpu, model_.config_->model.pad_token_id, left_aligned);
-    AppendWindowSequenceToKvMapping(seq_to_kv_len_, base_kv_len, next_tokens.size(), unpadded_len, left_aligned);
-    committed_kv_len_ = base_kv_len + unpadded_len;
+    AppendWindowSequenceToKvMapping(seq_to_kv_len_, base_kv_len, prompt_padded_len_, prompt_unpadded_len_,
+                                    left_aligned);
+    committed_kv_len_ = base_kv_len + prompt_unpadded_len_;
     next_position_id_ = base_kv_len;
 
     position_ids_shape_ = {1, static_cast<int64_t>(window_size_)};
@@ -88,7 +90,7 @@ void WindowedPositionInputs::Update(DeviceSpan<int32_t> next_tokens, int total_l
       auto fill_first_window = [&](auto* position_ids_data) {
         using T = std::remove_pointer_t<decltype(position_ids_data)>;
         for (size_t i = 0; i < window_size_; i++) {
-          if (tokens_cpu[i] == model_.config_->model.pad_token_id) {
+          if (IsWindowPadSlot(i, prompt_padded_len_, prompt_unpadded_len_, left_aligned)) {
             position_ids_data[i] = T{0};
           } else {
             position_ids_data[i] = static_cast<T>(next_position_id_++);
@@ -109,16 +111,18 @@ void WindowedPositionInputs::Update(DeviceSpan<int32_t> next_tokens, int total_l
       auto fill_first_mask = [&](auto* attention_mask_data) {
         using T = std::remove_pointer_t<decltype(attention_mask_data)>;
         const size_t mask_len = static_cast<size_t>(attention_mask_shape_[1]);
-        const size_t first_chunk_valid = static_cast<size_t>(
-            CountWindowUnpaddedTokens(tokens_cpu.subspan(0, window_size_),
-                                      model_.config_->model.pad_token_id,
-                                      left_aligned));
+        size_t first_chunk_valid = 0;
+        for (size_t i = 0; i < window_size_; ++i) {
+          if (!IsWindowPadSlot(i, prompt_padded_len_, prompt_unpadded_len_, left_aligned)) {
+            ++first_chunk_valid;
+          }
+        }
         const size_t active_tokens = static_cast<size_t>(base_kv_len) + first_chunk_valid;
         if (slides_kv_cache || (base_kv_len == 0 && !left_aligned)) {
           std::fill_n(attention_mask_data, mask_len - window_size_, T{0});
           for (size_t i = 0; i < window_size_; i++) {
             attention_mask_data[mask_len - window_size_ + i] =
-                tokens_cpu[i] == model_.config_->model.pad_token_id ? T{0} : T{1};
+                IsWindowPadSlot(i, prompt_padded_len_, prompt_unpadded_len_, left_aligned) ? T{0} : T{1};
           }
           attention_mask_backward_offset_ = mask_len > 0 ? mask_len - 1 : 0;
           for (size_t i = 0; i < window_size_; i++) {
@@ -142,12 +146,12 @@ void WindowedPositionInputs::Update(DeviceSpan<int32_t> next_tokens, int total_l
     }
     window_index_++;
   } else if (window_index_ < num_windows_) {
-    const auto chunk_tokens = tokens_cpu.subspan(window_index_ * window_size_, window_size_);
+    const size_t chunk_base = window_index_ * window_size_;
     if (has_posid_input_) {
       auto fill_next_window = [&](auto* position_ids_data) {
         using T = std::remove_pointer_t<decltype(position_ids_data)>;
         for (size_t i = 0; i < window_size_; ++i) {
-          if (chunk_tokens[i] == model_.config_->model.pad_token_id) {
+          if (IsWindowPadSlot(chunk_base + i, prompt_padded_len_, prompt_unpadded_len_, left_aligned)) {
             position_ids_data[i] = T{0};
           } else {
             position_ids_data[i] = static_cast<T>(next_position_id_++);
@@ -168,12 +172,16 @@ void WindowedPositionInputs::Update(DeviceSpan<int32_t> next_tokens, int total_l
           std::move(attention_mask_data + window_size_, attention_mask_data + mask_len, attention_mask_data);
           for (size_t i = 0; i < window_size_; i++) {
             attention_mask_data[mask_len - window_size_ + i] =
-                chunk_tokens[i] == model_.config_->model.pad_token_id ? T{0} : T{1};
+                IsWindowPadSlot(chunk_base + i, prompt_padded_len_, prompt_unpadded_len_, left_aligned) ? T{0} : T{1};
           }
           return;
         }
-        const size_t valid_in_chunk = static_cast<size_t>(
-            CountWindowUnpaddedTokens(chunk_tokens, model_.config_->model.pad_token_id, left_aligned));
+        size_t valid_in_chunk = 0;
+        for (size_t i = 0; i < window_size_; ++i) {
+          if (!IsWindowPadSlot(chunk_base + i, prompt_padded_len_, prompt_unpadded_len_, left_aligned)) {
+            ++valid_in_chunk;
+          }
+        }
         const size_t step = left_aligned ? valid_in_chunk : window_size_;
         if (step > 0 && attention_mask_backward_offset_ != ~size_t{0}) {
           const size_t write_count = std::min(step, attention_mask_backward_offset_ + 1);
@@ -234,6 +242,8 @@ void WindowedPositionInputs::Update(DeviceSpan<int32_t> next_tokens, int total_l
   if (window_index_ == num_windows_) {
     window_index_ = 0;
     num_windows_ = 0;
+    prompt_padded_len_ = 0;
+    prompt_unpadded_len_ = 0;
   }
 
   if (has_posid_input_) {
@@ -249,11 +259,14 @@ void WindowedPositionInputs::ValidateRewindTo(size_t index) const {
   if (!has_posid_input_ && !has_mask_input_) {
     return;
   }
+  if (!model_.config_->model.decoder.sliding_window.has_value() ||
+      model_.config_->model.decoder.sliding_window->slide_key_value_cache) {
+    throw std::runtime_error("WindowedPositionInputs does not support RewindTo when slide_key_value_cache is true.");
+  }
   if (index == 0) {
     return;
   }
-  if (!model_.config_->model.decoder.sliding_window.has_value() ||
-      model_.config_->model.decoder.sliding_window->alignment != "left") {
+  if (model_.config_->model.decoder.sliding_window->alignment != "left") {
     throw std::runtime_error(
         "WindowedPositionInputs only supports partial RewindTo when sliding_window.alignment is 'left'.");
   }
@@ -279,6 +292,8 @@ void WindowedPositionInputs::RewindTo(size_t index) {
 
   window_index_ = 0;
   num_windows_ = 0;
+  prompt_padded_len_ = 0;
+  prompt_unpadded_len_ = 0;
   rewound_before_pad_slot_ =
       index > 0 && index + 1 < seq_to_kv_len_.size() && seq_to_kv_len_[index + 1] == seq_to_kv_len_[index];
 

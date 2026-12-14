@@ -716,9 +716,12 @@ TEST(WindowedPositionInputsTest, PreservesPerSlotMaskForSlidingKvAndCompactedMas
     EXPECT_EQ(read_i32(*state.GetInput("mask32")),
               (std::vector<int32_t>{0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 1}));
     EXPECT_EQ(read_i32(*state.GetInput("pos32")), (std::vector<int32_t>{3}));
+    EXPECT_THROW(inputs.ValidateRewindTo(0), std::runtime_error);
+    EXPECT_THROW(inputs.RewindTo(0), std::runtime_error);
   }
 
-  // 2. Non-sliding shared KV cache (slide_key_value_cache=false, left-aligned): compacted mask + RewindTo.
+  // 2. Non-sliding shared KV cache (slide_key_value_cache=false, left-aligned): compacted mask,
+  //    multi-window prompt containing an internal token equal to pad_token_id, and RewindTo.
   {
     auto model = std::make_shared<PositionTestModel>(false, 1, 1);
     model->config_->model.context_length = 8;
@@ -733,11 +736,22 @@ TEST(WindowedPositionInputsTest, PreservesPerSlotMaskForSlidingKvAndCompactedMas
     WindowedPositionInputs inputs{state};
     inputs.Add();
 
-    const std::vector<int32_t> padded_prompt{2, 4, 6, 0};
-    auto prompt_tokens = params->p_device->Allocate<int32_t>(padded_prompt.size());
-    std::copy(padded_prompt.begin(), padded_prompt.end(), prompt_tokens.CpuSpan().begin());
-    inputs.Update(prompt_tokens, 4, 4);
-    EXPECT_EQ(read_i32(*state.GetInput("mask32")), (std::vector<int32_t>{0, 0, 0, 0, 0, 1, 1, 1}));
+    const std::vector<int32_t> multi_window_prompt{0, 4, 6, 8, 10, 0, 0, 0};
+    auto prompt_tokens = params->p_device->Allocate<int32_t>(multi_window_prompt.size());
+    std::copy(multi_window_prompt.begin(), multi_window_prompt.end(), prompt_tokens.CpuSpan().begin());
+    inputs.Update(prompt_tokens, 8, 4);
+    EXPECT_EQ(read_i32(*state.GetInput("pos32")), (std::vector<int32_t>{0, 1, 2, 3}));
+    EXPECT_EQ(read_i32(*state.GetInput("mask32")), (std::vector<int32_t>{0, 0, 0, 0, 1, 1, 1, 1}));
+
+    inputs.Update(prompt_tokens, 8, 4);
+    EXPECT_EQ(read_i32(*state.GetInput("pos32")), (std::vector<int32_t>{4, 0, 0, 0}));
+    EXPECT_EQ(read_i32(*state.GetInput("mask32")), (std::vector<int32_t>{0, 0, 0, 1, 1, 1, 1, 1}));
+
+    auto gen_tok = params->p_device->Allocate<int32_t>(1);
+    gen_tok.CpuSpan()[0] = 12;
+    inputs.Update(gen_tok, 9, 1);
+    EXPECT_EQ(read_i32(*state.GetInput("pos32")), (std::vector<int32_t>{5}));
+    EXPECT_EQ(read_i32(*state.GetInput("mask32")), (std::vector<int32_t>{0, 0, 1, 1, 1, 1, 1, 1}));
 
     inputs.RewindTo(2);
     EXPECT_EQ(read_i32(*state.GetInput("mask32")), (std::vector<int32_t>{0, 0, 0, 0, 0, 0, 1, 1}));

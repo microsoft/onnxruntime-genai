@@ -443,6 +443,11 @@ void DecoderOnlyPipelineState::UpdateInputsOutputs(DeviceSpan<int32_t>& next_tok
   logits_.Update(next_windowed_tokens, new_length);
 }
 
+void DecoderOnlyPipelineState::StartTurn() {
+  input_ids_->StartTurn();
+  position_inputs_->StartTurn();
+}
+
 bool DecoderOnlyPipelineState::SupportsRewind() const {
   if (do_key_value_cache_partial_update_ || HasConvKeyValueCache(model_)) {
     return false;
@@ -451,11 +456,11 @@ bool DecoderOnlyPipelineState::SupportsRewind() const {
     return false;
   }
   if (model_.config_->model.decoder.sliding_window.has_value()) {
-    if (model_.config_->model.decoder.sliding_window->slide_key_value_cache) {
+    if (model_.config_->model.decoder.sliding_window->slide_key_value_cache ||
+        !model_.config_->model.decoder.sliding_window->slide_inputs) {
       return false;
     }
-    if (model_.config_->model.decoder.sliding_window->slide_inputs &&
-        key_value_cache_ &&
+    if (key_value_cache_ &&
         dynamic_cast<const SharedKeyValueCache*>(key_value_cache_.get()) == nullptr) {
       return false;
     }
@@ -474,6 +479,9 @@ void DecoderOnlyPipelineState::ValidateRewindTo(size_t index) const {
   }
   input_ids_->ValidateRewindTo(index);
   position_inputs_->ValidateRewindTo(index);
+  if (key_value_cache_) {
+    key_value_cache_->ValidateRewindTo(index);
+  }
   if (recurrent_state_) {
     recurrent_state_->ValidateRewindTo(index);
   }

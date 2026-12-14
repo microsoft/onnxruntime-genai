@@ -58,11 +58,15 @@ void DefaultInputIDs::Update(DeviceSpan<int32_t> new_tokens) {
   };
 
   if (current_sequence_length_ && past_sequence_length_) {
+    ValidateRewindReplay();
     auto new_tokens_cpu = new_tokens.CopyDeviceToCpu();
     if (state_.params_->BatchBeamSize() != 1) {
       throw std::runtime_error("Batch size must be 1 for current_sequence_length and past_sequence_length inputs");
     }
+    const int32_t base_kv_len = *current_sequence_length_->GetTensorMutableData<int32_t>();
     auto new_sequence_length = get_unpadded_sequence_length(new_tokens_cpu, model_.config_->model.pad_token_id);
+    AppendWindowSequenceToKvMapping(seq_to_kv_len_, base_kv_len, new_tokens_cpu.size(), new_sequence_length,
+                                    /*left_aligned=*/true);
     *current_sequence_length_->GetTensorMutableData<int32_t>() += new_sequence_length;
     *past_sequence_length_->GetTensorMutableData<int32_t>() += new_sequence_length;
   }
@@ -110,11 +114,32 @@ void DefaultInputIDs::Update(DeviceSpan<int32_t> new_tokens) {
   is_prompt_ = false;
 }
 
+void DefaultInputIDs::ValidateRewindTo(size_t index) const {
+  if (current_sequence_length_ && past_sequence_length_ && index > 0) {
+    if (index >= seq_to_kv_len_.size() || seq_to_kv_len_[index] == seq_to_kv_len_[index - 1]) {
+      throw std::runtime_error("DefaultInputIDs cannot rewind into padded positions.");
+    }
+  }
+}
+
+void DefaultInputIDs::ValidateRewindReplay() const {
+  if (current_sequence_length_ && past_sequence_length_ && rewound_before_pad_slot_) {
+    throw std::runtime_error(
+        "DefaultInputIDs cannot resume token generation directly at a padded prompt boundary; "
+        "call AppendTokens first.");
+  }
+}
+
 void DefaultInputIDs::RewindTo(size_t index) {
+  ValidateRewindTo(index);
   is_prompt_ = (index == 0);
   if (current_sequence_length_ && past_sequence_length_) {
-    *current_sequence_length_->GetTensorMutableData<int32_t>() = static_cast<int32_t>(index);
-    *past_sequence_length_->GetTensorMutableData<int32_t>() = static_cast<int32_t>(index) - 1;
+    rewound_before_pad_slot_ =
+        index > 0 && index + 1 < seq_to_kv_len_.size() && seq_to_kv_len_[index + 1] == seq_to_kv_len_[index];
+    const int32_t target_kv_len = index == 0 ? 0 : seq_to_kv_len_[index];
+    seq_to_kv_len_.resize(index + 1);
+    *current_sequence_length_->GetTensorMutableData<int32_t>() = target_kv_len;
+    *past_sequence_length_->GetTensorMutableData<int32_t>() = target_kv_len - 1;
   }
 }
 
@@ -228,6 +253,11 @@ void WindowedInputIDs::Update(DeviceSpan<int32_t> new_tokens) {
     seq_to_kv_len_.push_back(historical_num_tokens_);
 
     value_->GetTensorMutableData<int32_t>()[0] = new_tokens.Span()[0];
+  }
+
+  if (window_index_ == num_windows_) {
+    window_index_ = 0;
+    num_windows_ = 0;
   }
 
   if (window_index_ == num_windows_) {

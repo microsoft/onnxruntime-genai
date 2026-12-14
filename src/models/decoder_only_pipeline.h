@@ -65,6 +65,7 @@ struct DecoderOnlyPipelineState : State {
   DeviceSpan<float> Run(int total_length, DeviceSpan<int32_t>& next_tokens,
                         DeviceSpan<int32_t> next_indices) override;
 
+  void StartTurn() override;
   bool SupportsRewind() const override;
   void ValidateRewindTo(size_t index) const override;
   void ValidateRewindReplay() const override;

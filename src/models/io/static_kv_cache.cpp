@@ -372,10 +372,18 @@ DefaultKeyValueCacheBase::DefaultKeyValueCacheBase(State& state)
     }
   }
 
+  const auto& decoder_inputs = model_.config_->model.decoder.inputs;
+  const bool attention_uses_past_seq_len =
+      !decoder_inputs.past_sequence_length.empty() &&
+      model_.session_info_.HasInput(decoder_inputs.past_sequence_length) &&
+      ((model_.config_->model.decoder.sliding_window.has_value() &&
+        model_.config_->model.decoder.sliding_window->slide_inputs &&
+        !decoder_inputs.total_sequence_length.empty() &&
+        model_.session_info_.HasInput(decoder_inputs.total_sequence_length)) ||
+       (!decoder_inputs.current_sequence_length.empty() &&
+        model_.session_info_.HasInput(decoder_inputs.current_sequence_length)));
   const bool skip_host_zero_for_bounded_past_seq_len =
-      past_present_share_buffer_ && Device().IsHostAccessible() &&
-      !model_.config_->model.decoder.inputs.past_sequence_length.empty() &&
-      model_.session_info_.HasInput(model_.config_->model.decoder.inputs.past_sequence_length);
+      past_present_share_buffer_ && Device().IsHostAccessible() && attention_uses_past_seq_len;
 
   try {
     // Allocate KV cache tensors - 2 per layer (key and value)

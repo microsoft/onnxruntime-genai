@@ -526,6 +526,17 @@ TEST(DecoderPipelineRewindTest, RewindToZeroAndPrefixPreservesExactKvStateAndGen
   chat_ref_gen->AppendTokens(full_chat.data(), full_chat.size());
   EXPECT_EQ(CollectGeneratedTokens(*gen, 4), CollectGeneratedTokens(*chat_ref_gen, 4));
 
+  // Multi-turn AppendTokens without an intervening RewindTo resets window_index_ cleanly after the
+  // first prompt window and matches a single-turn generator over the concatenated unpadded conversation.
+  gen->RewindTo(0);
+  gen->AppendTokens(turn1_prompt.data(), turn1_prompt.size());
+  gen->GenerateNextToken();
+  gen->AppendTokens(user_turn2.data(), user_turn2.size());
+  const std::vector<int32_t> cont_chat{2, 4, 6, turn1_tokens[0], 9, 11, 3};
+  auto cont_ref_gen = OgaGenerator::Create(*model, *ref_params);
+  cont_ref_gen->AppendTokens(cont_chat.data(), cont_chat.size());
+  EXPECT_EQ(CollectGeneratedTokens(*gen, 3), CollectGeneratedTokens(*cont_ref_gen, 3));
+
   // Non-shared KV caches cannot rewind when slide_inputs pads sequence lengths independently of KV length.
   auto non_shared_params = OgaGeneratorParams::Create(*model);
   non_shared_params->SetSearchOptionBool("past_present_share_buffer", false);

@@ -298,8 +298,15 @@ DeviceSpan<float> DecoderOnly_State::RunWithChunking(int total_length, DeviceSpa
   return logits_.Get(all_tokens_valid);
 }
 
+void DecoderOnly_State::StartTurn() {
+  input_ids_.StartTurn();
+  position_inputs_->StartTurn();
+}
+
 void DecoderOnly_State::ValidateRewindTo(size_t index) const {
+  input_ids_.ValidateRewindTo(index);
   position_inputs_->ValidateRewindTo(index);
+  if (kv_cache_) kv_cache_->ValidateRewindTo(index);
   if (indexer_cache_) indexer_cache_->ValidateRewindTo(index);
   if (recurrent_state_) recurrent_state_->ValidateRewindTo(index);
   if (ple_state_) ple_state_->ValidateRewindTo(index);
@@ -307,6 +314,7 @@ void DecoderOnly_State::ValidateRewindTo(size_t index) const {
 }
 
 void DecoderOnly_State::ValidateRewindReplay() const {
+  input_ids_.ValidateRewindReplay();
   position_inputs_->ValidateRewindReplay();
 }
 

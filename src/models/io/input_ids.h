@@ -7,6 +7,7 @@ struct InputIDs {
   virtual void Add() = 0;
   virtual std::array<int64_t, 2> GetShape() const = 0;
   virtual void Update(DeviceSpan<int32_t> next_tokens) = 0;
+  virtual void StartTurn() {}
   virtual void ValidateRewindTo(size_t /*index*/) const {}
   virtual void ValidateRewindReplay() const {}
   virtual void RewindTo(size_t /*index*/) {}
@@ -24,6 +25,9 @@ struct DefaultInputIDs : InputIDs {
   // Resize input_ids based on size of next_tokens.
   // Update value with next_tokens.
   void Update(DeviceSpan<int32_t> next_tokens) override;
+  void StartTurn() override { rewound_before_pad_slot_ = false; }
+  void ValidateRewindTo(size_t index) const override;
+  void ValidateRewindReplay() const override;
   void RewindTo(size_t index) override;
 
   std::array<int64_t, 2> GetShape() const override { return shape_; }
@@ -45,6 +49,8 @@ struct DefaultInputIDs : InputIDs {
 
   std::unique_ptr<OrtValue> current_sequence_length_;
   std::unique_ptr<OrtValue> past_sequence_length_;
+  std::vector<int32_t> seq_to_kv_len_{0};
+  bool rewound_before_pad_slot_{false};
 };
 
 // Certain models can only process a fixed number of tokens at a time.
@@ -61,6 +67,7 @@ struct WindowedInputIDs : public InputIDs {
 
   void Add() override;
   void Update(DeviceSpan<int32_t> next_tokens) override;
+  void StartTurn() override { rewound_before_pad_slot_ = false; }
   void ValidateRewindTo(size_t index) const override;
   void ValidateRewindReplay() const override;
   void RewindTo(size_t index) override;

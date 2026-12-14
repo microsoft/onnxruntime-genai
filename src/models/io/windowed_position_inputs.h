@@ -27,6 +27,15 @@ inline int32_t CountWindowUnpaddedTokens(std::span<const int32_t> tokens,
   return static_cast<int32_t>(tokens.size() - pad_prefix);
 }
 
+inline bool IsWindowPadSlot(size_t prompt_offset,
+                            size_t padded_count,
+                            int32_t unpadded_count,
+                            bool left_aligned) {
+  const size_t real_count = static_cast<size_t>(std::max<int32_t>(0, unpadded_count));
+  const size_t pad_count = padded_count >= real_count ? padded_count - real_count : 0;
+  return left_aligned ? (prompt_offset >= real_count) : (prompt_offset < pad_count);
+}
+
 inline void AppendWindowSequenceToKvMapping(std::vector<int32_t>& seq_to_kv_len,
                                             int32_t base_kv_len,
                                             size_t padded_count,
@@ -56,6 +65,7 @@ struct WindowedPositionInputs : PositionInputs {
 
   void Add() override;
   void Update(DeviceSpan<int32_t> next_tokens, int total_length, int new_length) override;
+  void StartTurn() override { rewound_before_pad_slot_ = false; }
   void RewindTo(size_t index) override;
   void ValidateRewindTo(size_t index) const override;
   void ValidateRewindReplay() const override;
@@ -77,6 +87,8 @@ struct WindowedPositionInputs : PositionInputs {
   size_t window_size_{};
   size_t num_windows_{};
   size_t window_index_{};
+  size_t prompt_padded_len_{};
+  int32_t prompt_unpadded_len_{};
   int32_t committed_kv_len_{};
   int32_t next_position_id_{};
   std::vector<int32_t> seq_to_kv_len_{0};
