@@ -31,6 +31,13 @@ std::string ShapeString(std::span<const int64_t> shape) {
   }
   return result + "]";
 }
+
+auto GetMoonshineFloatOutputInfo(std::string_view name, const OrtValue& output) {
+  auto info = output.GetTensorTypeAndShapeInfo();
+  if (info->GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT)
+    throw std::runtime_error(std::string{name} + " must be float32");
+  return info;
+}
 }  // namespace
 
 ONNXTensorElementDataType ValidateMoonshineFloatType(std::span<const ONNXTensorElementDataType> types) {
@@ -103,6 +110,24 @@ void ValidateMoonshineCrossKvOutputShape(std::string_view name,
   }
   if (element_count != expected_count)
     throw std::runtime_error(std::string{name} + " element count does not match its expected shape");
+}
+
+size_t GetMoonshineLastLogitsRowOffset(std::span<const int64_t> shape, size_t element_count) {
+  if ((shape.size() != 2 && shape.size() != 3) || shape[0] != 1 ||
+      shape.back() <= 0 || shape.back() > std::numeric_limits<int>::max() ||
+      (shape.size() == 3 && shape[1] <= 0)) {
+    throw std::runtime_error("Moonshine decoder logits must be nonempty with shape [1, vocab] "
+                             "or [1, sequence, vocab], got " + ShapeString(shape));
+  }
+
+  const auto vocab = static_cast<size_t>(shape.back());
+  const auto sequence = static_cast<uint64_t>(shape.size() == 3 ? shape[1] : 1);
+  if (sequence > std::numeric_limits<size_t>::max() / vocab ||
+      element_count != static_cast<size_t>(sequence) * vocab) {
+    throw std::runtime_error("Moonshine decoder logits element count does not match its shape");
+  }
+
+  return element_count - vocab;
 }
 
 void MoonshineConfig::PopulateFromConfig(const Config& config) {
@@ -720,7 +745,7 @@ void MoonshineStreamingState::RunFrontendAndAccumulate(const float* audio, size_
     frontend_state_->frame_count_ = AdoptOutput(frontend_state_->outputs_[5]);
     frontend_state_->UpdateStateInputs();
 
-    auto feature_info = features->GetTensorTypeAndShapeInfo();
+    auto feature_info = GetMoonshineFloatOutputInfo("Moonshine frontend output", *features);
     const int new_features = ValidateMoonshineSequenceOutputShape(
         "Moonshine frontend output", feature_info->GetShape(),
         feature_info->GetElementCount(), encoder_dim);
@@ -760,7 +785,7 @@ void MoonshineStreamingState::RunFrontendAndAccumulate(const float* audio, size_
   auto encoded = AdoptOutput(encoder_state_->outputs_[0]);
 
   // Slice [:, start_idx : start_idx + new_frames] from encoded - remove lookahead.
-  auto encoded_info = encoded->GetTensorTypeAndShapeInfo();
+  auto encoded_info = GetMoonshineFloatOutputInfo("Moonshine encoder output", *encoded);
   const int encoded_frames = ValidateMoonshineSequenceOutputShape(
       "Moonshine encoder output", encoded_info->GetShape(),
       encoded_info->GetElementCount(), encoder_dim);
@@ -783,7 +808,7 @@ void MoonshineStreamingState::RunFrontendAndAccumulate(const float* audio, size_
   auto memory_tensor = AdoptOutput(adapter_state_->outputs_[0]);
 
   // Append adapter output to the running buffer.
-  auto memory_info = memory_tensor->GetTensorTypeAndShapeInfo();
+  auto memory_info = GetMoonshineFloatOutputInfo("Moonshine adapter output", *memory_tensor);
   const int produced_frames = ValidateMoonshineSequenceOutputShape(
       "Moonshine adapter output", memory_info->GetShape(),
       memory_info->GetElementCount(), decoder_dim);
@@ -827,7 +852,7 @@ void MoonshineStreamingState::RefreshCrossKv() {
   const int H = config_.num_decoder_heads;
   const int D = config_.decoder_head_size;
   const auto validate_cross_kv = [&](std::string_view name, const OrtValue& value, int frames) {
-    auto info = value.GetTensorTypeAndShapeInfo();
+    auto info = GetMoonshineFloatOutputInfo(name, value);
     ValidateMoonshineCrossKvOutputShape(name, info->GetShape(), info->GetElementCount(),
                                         L, H, frames, D);
   };
@@ -1019,10 +1044,11 @@ int MoonshineStreamingState::RunDecoderAndArgmax() {
   auto v_cross_out_owner = AdoptOutput(decoder_kv_state_->outputs_[4]);
 
   // Greedy argmax over the LAST position's logits (predicting token N).
-  auto lshape = logits->GetTensorTypeAndShapeInfo()->GetShape();
-  const int64_t seq = (lshape.size() >= 3) ? lshape[1] : 1;
-  const int64_t vocab = lshape.back();
-  const float* ldata = logits->GetTensorData<float>() + (seq - 1) * vocab;
+  auto logits_info = GetMoonshineFloatOutputInfo("Moonshine decoder logits", *logits);
+  const size_t element_count = logits_info->GetElementCount();
+  const size_t last_row_offset = GetMoonshineLastLogitsRowOffset(logits_info->GetShape(), element_count);
+  const size_t vocab = element_count - last_row_offset;
+  const float* ldata = logits->GetTensorData<float>() + last_row_offset;
   return static_cast<int>(std::max_element(ldata, ldata + vocab) - ldata);
 }
 

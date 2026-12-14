@@ -8,7 +8,8 @@
 // Float I/O types are discovered from the ONNX sessions at model load time
 // (`ValidateMoonshineFloatType`) and rejected if not fp32 — the runtime
 // data paths (memset with `sizeof(float)`, `GetTensorMutableData<float>()`)
-// assume fp32. Device-aware allocation + KV concat and fp16 support are
+// assume fp32. Outputs read as floats are also checked at runtime.
+// Device-aware allocation + KV concat and fp16 support are
 // deferred until there is an accelerator target that beats CPU here.
 //
 // Sub-states (each a State wrapping one session):
@@ -190,6 +191,8 @@ void ValidateMoonshineCrossKvOutputShape(std::string_view name,
                                          int heads,
                                          int frames,
                                          int head_size);
+
+size_t GetMoonshineLastLogitsRowOffset(std::span<const int64_t> shape, size_t element_count);
 
 /// frontend: audio to new feature frames + updated causal state buffers.
 struct MoonshineFrontendSubState : State {

@@ -33,6 +33,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -75,6 +76,27 @@ inline void ValidateParakeetJoinerOutputSize(size_t element_count, int vocab_siz
     throw std::runtime_error("Joiner output must contain " + std::to_string(expected_count) +
                              " elements, got " + std::to_string(element_count));
   }
+}
+
+inline int SelectParakeetDuration(std::span<const int> durations, std::span<const float> logits, bool is_blank) {
+  size_t best_index = durations.size();
+  float best_score = -std::numeric_limits<float>::infinity();
+  for (size_t i = 0; i < durations.size(); ++i) {
+    // A blank cannot emit a token or trigger the per-frame symbol cap.
+    if (is_blank && durations[i] <= 0)
+      continue;
+
+    if (best_index == durations.size())
+      best_index = i;
+    if (logits[i] > best_score) {
+      best_score = logits[i];
+      best_index = i;
+    }
+  }
+
+  if (best_index == durations.size())
+    throw std::runtime_error("Parakeet blank decoding requires a positive TDT duration");
+  return durations[best_index];
 }
 
 inline void ValidateParakeetDecoderOutputShape(const std::vector<int64_t>& dec_output_shape, int64_t dec_dim) {
