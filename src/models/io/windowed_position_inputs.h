@@ -41,7 +41,10 @@ inline void AppendWindowSequenceToKvMapping(std::vector<int32_t>& seq_to_kv_len,
                                             size_t padded_count,
                                             int32_t unpadded_count,
                                             bool left_aligned) {
-  seq_to_kv_len.reserve(seq_to_kv_len.size() + padded_count);
+  const size_t target_size = seq_to_kv_len.size() + padded_count;
+  if (target_size > seq_to_kv_len.capacity()) {
+    seq_to_kv_len.reserve(std::max(target_size, seq_to_kv_len.capacity() * 2));
+  }
   const size_t real_count = static_cast<size_t>(std::max<int32_t>(0, unpadded_count));
   const size_t pad_count = padded_count >= real_count ? padded_count - real_count : 0;
   if (left_aligned) {
