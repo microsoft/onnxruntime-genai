@@ -245,7 +245,7 @@ def _attention_tokens(package, monkeypatch, capfd, *, streamed=False, pipeline="
         assert ("dual-gpu pipeline:" in log) == bool(pipeline)
         if pipeline:
             assert "split model dump skipped:" in log
-        assert streams[0] == streams[1]
+        assert streams[0] == streams[1], [tokenizer.decode(tokens) for tokens in streams]
         return streams
     finally:
         if request is not None:
