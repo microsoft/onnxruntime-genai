@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -15,6 +16,32 @@
 
 namespace Generators {
 namespace {
+
+TEST(CpuArgMaxTest, PreservesFirstMaximumAndNaNBehavior) {
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const float infinity = std::numeric_limits<float>::infinity();
+  std::vector<float> buffer(200030, -infinity);
+  std::span<float> logits = std::span{buffer}.subspan(1);
+
+  EXPECT_EQ(ArgMax(logits), 0);
+  logits[1] = nan;
+  logits[18] = infinity;
+  logits[32] = infinity;
+  logits.back() = infinity;
+  EXPECT_EQ(ArgMax(logits), 18);
+
+  logits[0] = nan;
+  EXPECT_EQ(ArgMax(logits), 0);
+
+  std::fill(logits.begin(), logits.end(), -infinity);
+  logits[31] = -0.0f;
+  logits[32] = 0.0f;
+  EXPECT_EQ(ArgMax(logits), 31);
+
+  logits.back() = 1.0f;
+  EXPECT_EQ(ArgMax(logits), logits.size() - 1);
+  EXPECT_THROW(ArgMax(std::span<const float>{}), std::runtime_error);
+}
 
 struct CpuSearchCheckpointTest : testing::Test {
   CpuSearchCheckpointTest() {

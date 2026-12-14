@@ -58,6 +58,10 @@ struct DecoderOnly_State : State {
   void RewindTo(size_t index) override;
   void ValidateRewindTo(size_t index) const override;
   bool SupportsExplicitPrefillLengths() const override;
+  bool SupportsGreedyBlock() const;
+  OrtValue* GetRawLogitsTensor(ONNXTensorElementDataType& out_type) const;
+  OrtValue* PrepareGreedyBlockInputIds(ONNXTensorElementDataType& out_type);
+  OrtValue* RunGreedyBlockStep(int total_length, ONNXTensorElementDataType& out_logits_type);
 
   void SnapshotState(size_t position) override;
 

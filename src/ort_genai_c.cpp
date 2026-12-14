@@ -866,6 +866,17 @@ OgaResult* OGA_API_CALL OgaGenerator_GenerateNextToken(OgaGenerator* generator) 
   OGA_CATCH
 }
 
+OgaResult* OGA_API_CALL OgaGenerator_GenerateGreedyBlock(OgaGenerator* generator, size_t max_tokens, size_t* out_count) {
+  OGA_TRY
+  if (!generator)
+    throw std::invalid_argument("generator must not be null.");
+  if (!out_count)
+    throw std::invalid_argument("out_count must not be null.");
+  *out_count = generator->GenerateGreedyBlock(max_tokens);
+  return nullptr;
+  OGA_CATCH
+}
+
 OgaResult* OGA_API_CALL OgaGenerator_GetNextTokens(const OgaGenerator* generator, const int32_t** out, size_t* out_count) {
   OGA_TRY
   // Transducer models (RNNT, TDT) bypass the standard search; return tokens

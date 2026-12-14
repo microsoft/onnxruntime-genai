@@ -5,9 +5,68 @@
 #include "beam_search_scorer.h"
 #include <queue>
 #include <algorithm>
+#include <cmath>
 #include <limits>
 
+#if defined(_M_X64) || defined(__x86_64__)
+#include <xmmintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+#endif
+
 namespace Generators {
+
+int32_t ArgMax(std::span<const float> values) {
+#if defined(_M_X64) || defined(__x86_64__)
+  constexpr size_t lanes = 4;
+  constexpr size_t block_size = 4 * lanes;
+  if (values.size() >= block_size) {
+    const float first = values.front();
+    if (std::isnan(first))
+      return 0;
+
+    auto max_first = _mm_set1_ps(first);
+    auto max_second = max_first;
+    auto max_third = max_first;
+    auto max_fourth = max_first;
+    size_t offset = 0;
+    for (; offset + block_size <= values.size(); offset += block_size) {
+      const float* block = values.data() + offset;
+      max_first = _mm_max_ps(_mm_loadu_ps(block), max_first);
+      max_second = _mm_max_ps(_mm_loadu_ps(block + lanes), max_second);
+      max_third = _mm_max_ps(_mm_loadu_ps(block + 2 * lanes), max_third);
+      max_fourth = _mm_max_ps(_mm_loadu_ps(block + 3 * lanes), max_fourth);
+    }
+    const auto maxima = _mm_max_ps(_mm_max_ps(max_first, max_second), _mm_max_ps(max_third, max_fourth));
+    float lane_maxima[lanes];
+    _mm_storeu_ps(lane_maxima, maxima);
+    float maximum = *std::max_element(lane_maxima, lane_maxima + lanes);
+    for (; offset < values.size(); ++offset)
+      maximum = std::max(maximum, values[offset]);
+
+    const auto target = _mm_set1_ps(maximum);
+    offset = 0;
+    for (; offset + lanes <= values.size(); offset += lanes) {
+      const auto mask = static_cast<unsigned>(_mm_movemask_ps(_mm_cmpeq_ps(_mm_loadu_ps(values.data() + offset), target)));
+      if (mask != 0) {
+#if defined(_MSC_VER)
+        unsigned long bit_index = 0;
+        _BitScanForward(&bit_index, mask);
+        return static_cast<int32_t>(offset + bit_index);
+#else
+        return static_cast<int32_t>(offset + static_cast<size_t>(__builtin_ctz(mask)));
+#endif
+      }
+    }
+    for (; offset < values.size(); ++offset) {
+      if (values[offset] == maximum)
+        return static_cast<int32_t>(offset);
+    }
+  }
+#endif
+  return ArgMax<float>(values);
+}
 
 Search_Cpu::Search_Cpu(const GeneratorParams& params)
     : Search{params},
@@ -182,8 +241,8 @@ void GreedySearch_Cpu::SelectTop() {
       continue;
     }
 
-    std::span<float> const scores = next_token_scores_.CpuSpan().subspan(batch_id * params_->config.model.vocab_size, params_->config.model.vocab_size);
-    auto const token = ArgMax<float>(scores);
+    std::span<const float> const scores = next_token_scores_.CpuSpan().subspan(batch_id * params_->config.model.vocab_size, params_->config.model.vocab_size);
+    auto const token = ArgMax(scores);
     SetNextToken(batch_id, token);
   }
 

@@ -25,6 +25,8 @@ struct DefaultInputIDs : InputIDs {
   // Update value with next_tokens.
   void Update(DeviceSpan<int32_t> next_tokens,
               std::optional<ValidTokenRange> valid_token_range = std::nullopt) override;
+  // Ensures the 1-token input_ids buffer is allocated/bound and returns it for direct device writes.
+  OrtValue* PrepareSingleTokenInput(ONNXTensorElementDataType& out_type);
 
   std::array<int64_t, 2> GetShape() const override { return shape_; }
   const char* name_;

@@ -135,7 +135,7 @@ void Logits::Update(const DeviceSpan<int32_t>& next_tokens, size_t new_kv_length
                                                  : static_cast<int>(new_kv_length);
       }
     }
-  } else {
+  } else if (new_kv_length > 1) {
     // Legacy fallback: infer valid sequence length by scanning for pad_token_id.
     for (int b = 0; b < state_.params_->search.batch_size; b++) {
       if (left_padded_sliding) {

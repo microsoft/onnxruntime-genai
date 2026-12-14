@@ -3,16 +3,21 @@
 
 #include "generator/generators.h"
 #include "config_utils.h"
+#include "logging.h"
+#include "models/env_utils.h"
 #include "search.h"
 #include "interface.h"
 #include "models/graph_builder.h"
 #include "models/graph_executor.h"
 #include "models/io/kv_cache.h"
 #include "state_update_replay.h"
+#include "tracing.h"
 
 #include <charconv>
 #include <limits>
+#include <map>
 #include <mutex>
+#include <tuple>
 #include <unordered_map>
 
 namespace Generators {
@@ -178,10 +183,49 @@ struct WebGPUMemory final : DeviceBuffer {
   const OrtMemoryInfo* ort_memory_info_;
 };
 
-struct InterfaceImpl : DeviceInterface {
-  InterfaceImpl() {
+struct InterfaceImpl;
+
+using GreedyBlockStepFn = std::function<WebGPUGreedyBlockRawStep(int)>;
+
+class GreedySearch_WebGPU final : public GreedySearch_Cpu {
+ public:
+  GreedySearch_WebGPU(const GeneratorParams& params, InterfaceImpl& device)
+      : GreedySearch_Cpu(params), device_(device) {}
+
+  void SetLogits(DeviceSpan<float> logits) override {
+    logits_on_device_ = false;
+    GreedySearch_Cpu::SetLogits(logits);
   }
 
+  bool TrySetGreedyLogits(DeviceSpan<float> logits) {
+    if (logits.size() >= 4096 && logits.size() == params_->config.model.vocab_size && logits.ByteOffset() == 0 &&
+        logits.GetBuffer().GetType() == device_label) {
+      next_token_scores_ = logits;
+      logits_on_device_ = true;
+      return true;
+    }
+    return false;
+  }
+
+  void SelectTop() override;
+  bool SupportsGreedyBlock() const { return params_->config.model.vocab_size >= 4096; }
+  DeviceSpan<float> GetDeviceGreedyLogits() const {
+    return logits_on_device_ ? next_token_scores_ : DeviceSpan<float>{};
+  }
+  std::span<const int32_t> SelectGreedyBlock(int count, const GreedyBlockStepFn& run_step);
+
+ private:
+  static constexpr size_t kMaxGreedyBlockCapacity = 64;
+
+  InterfaceImpl& device_;
+  bool logits_on_device_{};
+  DeviceSpan<int32_t> block_history_;
+  DeviceSpan<int32_t> block_previous_;
+  DeviceSpan<int32_t> block_selected_;
+  DeviceSpan<int32_t> block_index_;
+};
+
+struct InterfaceImpl : DeviceInterface {
   DeviceType GetType() const override { return DeviceType::WEBGPU; }
 
   void InitOrt(const OrtApi& /*api*/, Ort::Allocator& allocator) override {
@@ -191,14 +235,45 @@ struct InterfaceImpl : DeviceInterface {
     ort_memory_info_ = &ort_allocator_->GetInfo();
   }
 
+  bool IsGreedySelectionEnabled() const { return enable_gpu_argmax_; }
+
  private:
+  struct GreedyBlockKey {
+    std::vector<int32_t> eos_ids;
+    ONNXTensorElementDataType logits_type;
+    ONNXTensorElementDataType input_ids_type;
+    bool operator<(const GreedyBlockKey& other) const {
+      return std::tie(eos_ids, logits_type, input_ids_type) <
+             std::tie(other.eos_ids, other.logits_type, other.input_ids_type);
+    }
+  };
+
+  struct GreedyBlockRunner {
+    std::unique_ptr<OrtSession> session;
+    std::unique_ptr<OrtRunOptions> run_options[2];
+    const void* captured_logits_device{};
+    size_t captured_logits_size{};
+    const void* captured_history_device{};
+    const void* captured_previous_device[2]{};
+    const void* captured_selected_device[2]{};
+    const void* captured_index_device{};
+    const void* captured_input_ids_device{};
+    bool graph_captured[2]{};
+  };
+
   Ort::Allocator* ort_allocator_{};
   const OrtMemoryInfo* ort_memory_info_{};
   std::mutex replay_mutex_;
   std::unique_ptr<OrtSession> replay_session_;
+  std::mutex argmax_mutex_;
+  std::unique_ptr<OrtSession> argmax_session_;
+  std::map<GreedyBlockKey, std::unique_ptr<GreedyBlockRunner>> greedy_block_runners_;
+  bool argmax_unavailable_{};
+  const bool enable_gpu_argmax_ = GetEnv("ORTGENAI_ENABLE_WEBGPU_GREEDY_SELECTION", 8) == "1";
   // Reusable CPU staging buffers for UpdateAttentionMask, pre-filled with 1s.
   // Content is always all 1s so sharing across generators is safe; only upload_bytes
   // worth of data is copied each call, regardless of buffer capacity.
+  std::mutex mask_staging_mutex_;
   std::vector<int32_t> mask_staging_buffer_i32_;
   std::vector<int64_t> mask_staging_buffer_i64_;
 
@@ -235,7 +310,267 @@ struct InterfaceImpl : DeviceInterface {
     return std::make_shared<WebGPUMemory>(p, size, ort_allocator_, ort_memory_info_);
   }
 
-  std::unique_ptr<Search> CreateGreedy(const GeneratorParams& params) override { return std::make_unique<GreedySearch_Cpu>(params); }
+  std::unique_ptr<Search> CreateGreedy(const GeneratorParams& params) override {
+    if (enable_gpu_argmax_ && params.search.batch_size == 1) {
+      return std::make_unique<GreedySearch_WebGPU>(params, *this);
+    }
+    return std::make_unique<GreedySearch_Cpu>(params);
+  }
+
+  bool TryArgMax(DeviceSpan<float> logits, int32_t& token) {
+    DurationTrace trace{"GreedySearch_WebGPU::ArgMax"};
+    std::lock_guard<std::mutex> lock(argmax_mutex_);
+    if (!argmax_session_ && !argmax_unavailable_) {
+      const auto& init_options =
+          GetOrtGlobals()->device_allocators_[static_cast<int>(DeviceType::WEBGPU)].session_options_;
+      if (!init_options) {
+        return false;
+      }
+      try {
+        ModelConfig config("ArgMax");
+        config.inputs.emplace_back("logits", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, std::vector<int64_t>{-1});
+        config.outputs.emplace_back("token", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, std::vector<int64_t>{1});
+        config.attributes.emplace_back(AttributeValue::Int("axis", 0));
+        auto model = GraphBuilder::Build(config);
+        auto options = init_options->Clone();
+        options->SetIntraOpNumThreads(1);
+        options->AddConfigEntry("ep.webgpuexecutionprovider.enableGraphCapture", "0");
+        options->AddConfigEntry("session.disable_cpu_ep_fallback", "1");
+        OrtSession* session = nullptr;
+        Ort::ThrowOnError(Ort::GetModelEditorApi().CreateSessionFromModel(
+            &GetOrtEnv(), model.get(), options.get(), &session));
+        argmax_session_.reset(session);
+      } catch (const Ort::Exception&) {
+        argmax_unavailable_ = true;
+      }
+    }
+    if (!argmax_session_) {
+      return false;
+    }
+
+    const std::array<int64_t, 1> input_shape{static_cast<int64_t>(logits.size())};
+    auto input = OrtValue::CreateTensor(*ort_memory_info_, logits.GetBuffer().p_device_, logits.size() * sizeof(float),
+                                        input_shape, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
+    static constexpr std::array<int64_t, 1> output_shape{1};
+    static const auto cpu_memory_info = OrtMemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeDefault);
+    int64_t selected_index = -1;
+    auto output = OrtValue::CreateTensor(*cpu_memory_info, &selected_index, sizeof(selected_index),
+                                         output_shape, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64);
+    const char* input_name = "logits";
+    const char* output_name = "token";
+    const OrtValue* input_value = input.get();
+    OrtValue* output_value = output.get();
+    argmax_session_->Run(nullptr, &input_name, &input_value, 1, &output_name, &output_value, 1);
+    if (selected_index < 0 || static_cast<size_t>(selected_index) >= logits.size()) {
+      throw std::runtime_error("WebGPU ArgMax returned an invalid token index");
+    }
+    token = static_cast<int32_t>(selected_index);
+    if (g_log.enabled && g_log.generate_next_token) {
+      Log("generate_next_token") << "WebGPU ArgMax selected token " << token << std::endl;
+    }
+    return true;
+  }
+
+  GreedyBlockRunner& GetGreedyBlockRunnerLocked(const GreedyBlockKey& key) {
+    if (const auto it = greedy_block_runners_.find(key); it != greedy_block_runners_.end())
+      return *it->second;
+
+    const auto& eos_ids = key.eos_ids;
+    const bool write_int64_input_ids = key.input_ids_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+    auto graph = OrtGraph::Create();
+    const auto value_info = [](const char* name, ONNXTensorElementDataType type, int64_t length) {
+      auto info = OrtTensorTypeAndShapeInfo::Create();
+      info->SetElementType(type);
+      info->SetDimensions(&length, 1);
+      return OrtValueInfo::Create(name, info.get());
+    };
+    auto logits_info = value_info("logits", key.logits_type, -1);
+    auto previous_info = value_info("previous", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32, 1);
+    auto index_info = value_info("index", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32, 1);
+    auto history_info = value_info("history", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32, -1);
+    auto token_info = value_info("token", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32, 1);
+    auto updated_info = value_info("updated_history", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32, -1);
+    auto next_input_info = value_info("next_input_ids", key.input_ids_type, 1);
+    OrtValueInfo* inputs[]{logits_info.get(), previous_info.get(), index_info.get(), history_info.get()};
+    std::vector<OrtValueInfo*> outputs{token_info.get(), updated_info.get()};
+    if (write_int64_input_ids) {
+      outputs.push_back(next_input_info.get());
+    }
+    graph->SetInputs(inputs, std::size(inputs));
+    logits_info.release();
+    previous_info.release();
+    index_info.release();
+    history_info.release();
+    graph->SetOutputs(outputs.data(), outputs.size());
+    token_info.release();
+    updated_info.release();
+    if (write_int64_input_ids) {
+      next_input_info.release();
+    }
+
+    const auto add_node = [&](const char* op, std::initializer_list<const char*> names, const char* output,
+                              std::unique_ptr<OrtOpAttr> attr = {}) {
+      std::vector<const char*> input_names(names);
+      auto* attr_ptr = attr.get();
+      auto node = OrtNode::Create(op, "", output, input_names.data(), input_names.size(), &output, 1, &attr_ptr, attr ? 1 : 0);
+      attr.release();
+      graph->AddNode(node.get());
+      node.release();
+    };
+    const int64_t axis = 0;
+    add_node("ArgMax", {"logits"}, "selected", OrtOpAttr::Create("axis", &axis, 1, ORT_OP_ATTR_INT));
+    const int64_t int32_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32;
+    add_node("Cast", {"selected"}, eos_ids.empty() ? "token" : "candidate",
+             OrtOpAttr::Create("to", &int32_type, 1, ORT_OP_ATTR_INT));
+    std::string finished;
+    for (size_t index = 0; index < eos_ids.size(); ++index) {
+      const auto suffix = std::to_string(index);
+      const auto eos_name = "eos_" + suffix;
+      const auto matches = "matches_" + suffix;
+      const std::array<int64_t, 1> shape{1};
+      auto eos = OrtValue::CreateTensor<int32_t>(GetDeviceInterface(DeviceType::CPU)->GetAllocator(), shape);
+      *eos->GetTensorMutableData<int32_t>() = eos_ids[index];
+      Ort::ThrowOnError(Ort::GetModelEditorApi().AddInitializerToGraph(graph.get(), eos_name.c_str(), eos.get(), false));
+      eos.release();
+      add_node("Equal", {"previous", eos_name.c_str()}, matches.c_str());
+      if (finished.empty()) {
+        finished = matches;
+      } else {
+        const auto either = "finished_" + suffix;
+        add_node("Or", {finished.c_str(), matches.c_str()}, either.c_str());
+        finished = either;
+      }
+    }
+    if (!finished.empty())
+      add_node("Where", {finished.c_str(), "previous", "candidate"}, "token");
+    add_node("ScatterElements", {"history", "index", "token"}, "updated_history");
+    if (write_int64_input_ids) {
+      // Cast the selected token directly into the decoder's int64 input_ids buffer in the same captured pass.
+      const int64_t int64_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+      add_node("Cast", {"token"}, "next_input_ids", OrtOpAttr::Create("to", &int64_type, 1, ORT_OP_ATTR_INT));
+    }
+
+    const char* domain = "";
+    const int opset = 21;
+    auto model = OrtModel::Create(&domain, &opset, 1);
+    model->AddGraph(graph.get());
+    graph.release();
+    const auto& init_options =
+        GetOrtGlobals()->device_allocators_[static_cast<int>(DeviceType::WEBGPU)].session_options_;
+    if (!init_options) {
+      throw std::runtime_error("WebGPU allocator session options are not initialized");
+    }
+    auto options = init_options->Clone();
+    options->SetIntraOpNumThreads(1);
+    options->AddConfigEntry("ep.webgpuexecutionprovider.enableGraphCapture", "1");
+    options->AddConfigEntry("ep.webgpuexecutionprovider.graphReplayDispatches", "256");
+    options->AddConfigEntry("ep.webgpuexecutionprovider.enableInt64", "1");
+    options->AddConfigEntry("session.disable_cpu_ep_fallback", "1");
+    OrtSession* session = nullptr;
+    Ort::ThrowOnError(Ort::GetModelEditorApi().CreateSessionFromModel(
+        &GetOrtEnv(), model.get(), options.get(), &session));
+    auto runner = std::make_unique<GreedyBlockRunner>();
+    runner->session.reset(session);
+    for (int slot = 0; slot < 2; ++slot) {
+      runner->run_options[slot] = OrtRunOptions::Create();
+      runner->run_options[slot]->AddConfigEntry("gpu_graph_id", slot == 0 ? "1" : "2");
+    }
+    return *greedy_block_runners_.emplace(key, std::move(runner)).first->second;
+  }
+
+  void RunGreedyBlockStep(const std::vector<int32_t>& eos_ids,
+                          int32_t step,
+                          void* logits_device_ptr,
+                          size_t vocab_size,
+                          ONNXTensorElementDataType logits_type,
+                          OrtValue* next_input_ids,
+                          ONNXTensorElementDataType input_ids_type,
+                          DeviceSpan<int32_t> previous,
+                          DeviceSpan<int32_t> selected,
+                          DeviceSpan<int32_t> index,
+                          DeviceSpan<int32_t> history,
+                          OrtValue& previous_tensor,
+                          OrtValue& selected_tensor,
+                          OrtValue& index_tensor,
+                          OrtValue& history_tensor) {
+    std::lock_guard<std::mutex> lock(argmax_mutex_);
+    const int slot = step & 1;
+    const bool write_int64 = input_ids_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+    const GreedyBlockKey key{eos_ids, logits_type, input_ids_type};
+    auto& runner = GetGreedyBlockRunnerLocked(key);
+    void* input_ids_dev = next_input_ids ? next_input_ids->GetTensorMutableRawData() : nullptr;
+    const void* history_dev = history.GetBuffer().p_device_;
+    const void* prev_dev = previous.GetBuffer().p_device_;
+    const void* sel_dev = selected.GetBuffer().p_device_;
+    const void* idx_dev = index.GetBuffer().p_device_;
+    const bool shared_changed =
+        (runner.graph_captured[0] || runner.graph_captured[1]) &&
+        (logits_device_ptr != runner.captured_logits_device || vocab_size != runner.captured_logits_size ||
+         history_dev != runner.captured_history_device || idx_dev != runner.captured_index_device ||
+         (write_int64 && input_ids_dev != runner.captured_input_ids_device));
+    const bool slot_changed =
+        runner.graph_captured[slot] &&
+        (prev_dev != runner.captured_previous_device[slot] || sel_dev != runner.captured_selected_device[slot]);
+    if (shared_changed || slot_changed) {
+#if ORT_API_VERSION >= 27
+      for (int id : {1, 2}) {
+        runner.session->ReleaseCapturedGraph(id);
+      }
+#endif
+      runner.graph_captured[0] = false;
+      runner.graph_captured[1] = false;
+    }
+    runner.captured_logits_device = logits_device_ptr;
+    runner.captured_logits_size = vocab_size;
+    runner.captured_history_device = history_dev;
+    runner.captured_previous_device[slot] = prev_dev;
+    runner.captured_selected_device[slot] = sel_dev;
+    runner.captured_index_device = idx_dev;
+    runner.captured_input_ids_device = write_int64 ? input_ids_dev : nullptr;
+
+    const std::array<int64_t, 1> logits_shape{static_cast<int64_t>(vocab_size)};
+    auto logits_tensor = OrtValue::CreateTensor(*ort_memory_info_, logits_device_ptr,
+                                                vocab_size * Ort::SizeOf(logits_type), logits_shape, logits_type);
+    const char* input_names[]{"logits", "previous", "index", "history"};
+    const OrtValue* inputs[]{logits_tensor.get(), &previous_tensor, &index_tensor, &history_tensor};
+    if (write_int64) {
+      if (!next_input_ids) {
+        throw std::invalid_argument("Greedy block requires next_input_ids tensor for int64 input_ids");
+      }
+      const std::array<int64_t, 1> id_shape{1};
+      auto next_id_1d = OrtValue::CreateTensor(*ort_memory_info_, input_ids_dev, sizeof(int64_t), id_shape,
+                                               ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64);
+      const char* output_names[]{"token", "updated_history", "next_input_ids"};
+      OrtValue* outputs[]{&selected_tensor, &history_tensor, next_id_1d.get()};
+      runner.session->Run(runner.run_options[slot].get(), input_names, inputs, std::size(inputs),
+                          output_names, outputs, std::size(outputs));
+    } else {
+      const char* output_names[]{"token", "updated_history"};
+      OrtValue* outputs[]{&selected_tensor, &history_tensor};
+      runner.session->Run(runner.run_options[slot].get(), input_names, inputs, std::size(inputs),
+                          output_names, outputs, std::size(outputs));
+      if (next_input_ids && input_ids_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32) {
+        const std::array<int64_t, 1> copy_shape{sizeof(int32_t)};
+        auto src_bytes = OrtValue::CreateTensor(*ort_memory_info_, selected.GetBuffer().p_device_, sizeof(int32_t),
+                                                copy_shape, ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8);
+        auto dst_bytes = OrtValue::CreateTensor(*ort_memory_info_, input_ids_dev, sizeof(int32_t),
+                                                copy_shape, ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8);
+        const std::vector<const OrtValue*> src_ptrs{src_bytes.get()};
+        const std::vector<OrtValue*> dst_ptrs{dst_bytes.get()};
+        GetOrtEnv().CopyTensors(src_ptrs, dst_ptrs, nullptr);
+      }
+    }
+    runner.graph_captured[slot] = true;
+  }
+
+  template <typename T>
+  std::unique_ptr<OrtValue> AsTensor(DeviceSpan<T> span) {
+    if (span.empty() || span.ByteOffset() != 0 || span.GetBuffer().GetType() != device_label)
+      throw std::invalid_argument("Greedy block tensors must reside on WebGPU");
+    const std::array<int64_t, 1> shape{static_cast<int64_t>(span.size())};
+    return OrtValue::CreateTensor(*ort_memory_info_, span.GetBuffer().p_device_, span.size() * sizeof(T), shape,
+                                  Ort::TypeToTensorType<T>);
+  }
   std::unique_ptr<Search> CreateBeam(const GeneratorParams& params) override { return std::make_unique<BeamSearch_Cpu>(params); }
   std::unique_ptr<KeyValueCache> CreateKeyValueCache(State& state) override {
     return CreateStandardKeyValueCache(state);
@@ -297,6 +632,7 @@ struct InterfaceImpl : DeviceInterface {
     }
     // For batch_beam_size == 1 with static mask (update_only=true, no padding),
     // the mask is always all 1s for attended positions.
+    std::lock_guard<std::mutex> lock(mask_staging_mutex_);
     size_t num_elements = static_cast<size_t>(total_length);
     size_t upload_bytes;
     void* staging_data;
@@ -628,10 +964,104 @@ struct InterfaceImpl : DeviceInterface {
   }
 };
 
+void GreedySearch_WebGPU::SelectTop() {
+  if (logits_on_device_) {
+    logits_on_device_ = false;
+    if (PadIfAlreadyEOS(0)) {
+      if (!done_) {
+        AppendNextTokensToSequences();
+      }
+      return;
+    }
+    int32_t token;
+    if (device_.TryArgMax(next_token_scores_, token)) {
+      CommitToken(token);
+      return;
+    }
+    next_token_scores_.CopyDeviceToCpu();
+  }
+  GreedySearch_Cpu::SelectTop();
+}
+
+std::span<const int32_t> GreedySearch_WebGPU::SelectGreedyBlock(int count, const GreedyBlockStepFn& run_step) {
+  DurationTrace trace{"GreedySearch_WebGPU::SelectGreedyBlock"};
+  if (block_history_.empty()) {
+    block_history_ = device_.Allocate<int32_t>(kMaxGreedyBlockCapacity);
+    block_history_.Zero();
+    block_previous_ = device_.Allocate<int32_t>(1);
+    block_selected_ = device_.Allocate<int32_t>(1);
+    block_index_ = device_.Allocate<int32_t>(1);
+  }
+  auto history = device_.AsTensor(block_history_);
+  auto previous = block_previous_;
+  auto selected = block_selected_;
+  const int32_t not_eos = -1;
+  previous.CopyFromCpu({&not_eos, 1});
+  auto previous_tensor = device_.AsTensor(previous);
+  auto selected_tensor = device_.AsTensor(selected);
+  auto index_tensor = device_.AsTensor(block_index_);
+  const size_t vocab_size = static_cast<size_t>(params_->config.model.vocab_size);
+  for (int32_t index = 0; index < count; ++index) {
+    auto step_io = run_step(index);
+    void* logits_ptr = nullptr;
+    ONNXTensorElementDataType logits_type = step_io.logits_type;
+    if (step_io.logits) {
+      const auto elem_count = step_io.logits->GetTensorTypeAndShapeInfo()->GetElementCount();
+      if (elem_count != vocab_size)
+        throw std::runtime_error("Greedy block requires one logits row per step");
+      logits_ptr = step_io.logits->GetTensorMutableRawData();
+    } else if (logits_on_device_ && next_token_scores_.size() == vocab_size) {
+      logits_ptr = next_token_scores_.GetBuffer().p_device_;
+      logits_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+    } else {
+      throw std::runtime_error("Greedy block requires WebGPU logits tensor");
+    }
+    block_index_.CopyFromCpu({&index, 1});
+    device_.RunGreedyBlockStep(params_->config.model.eos_token_id, index, logits_ptr, vocab_size, logits_type,
+                               step_io.next_input_ids, step_io.input_ids_type,
+                               previous, selected, block_index_, block_history_,
+                               *previous_tensor, *selected_tensor, *index_tensor, *history);
+    std::swap(previous, selected);
+    std::swap(previous_tensor, selected_tensor);
+  }
+  auto tokens = block_history_.CopyDeviceToCpu().subspan(0, static_cast<size_t>(count));
+  logits_on_device_ = false;
+  return tokens;
+}
+
 }  // namespace WebGPU
 
 std::unique_ptr<DeviceInterface> CreateWebGPUInterface() {
   return std::make_unique<WebGPU::InterfaceImpl>();
+}
+
+bool IsWebGPUGreedySelectionEnabled(const DeviceInterface& device) {
+  const auto* webgpu = dynamic_cast<const WebGPU::InterfaceImpl*>(&device);
+  return webgpu && webgpu->IsGreedySelectionEnabled();
+}
+
+bool TrySetWebGPUGreedyLogits(Search& search, DeviceSpan<float> logits) {
+  auto* webgpu = dynamic_cast<WebGPU::GreedySearch_WebGPU*>(&search);
+  return webgpu && webgpu->TrySetGreedyLogits(logits);
+}
+
+bool SupportsWebGPUGreedyBlock(const Search& search) {
+  const auto* webgpu = dynamic_cast<const WebGPU::GreedySearch_WebGPU*>(&search);
+  return webgpu && webgpu->SupportsGreedyBlock();
+}
+
+DeviceSpan<float> GetWebGPUGreedyLogits(const Search& search) {
+  const auto* webgpu = dynamic_cast<const WebGPU::GreedySearch_WebGPU*>(&search);
+  return webgpu ? webgpu->GetDeviceGreedyLogits() : DeviceSpan<float>{};
+}
+
+std::span<const int32_t> SelectWebGPUGreedyBlock(
+    Search& search, int count, const std::function<WebGPUGreedyBlockRawStep(int)>& run_step) {
+  auto* webgpu = dynamic_cast<WebGPU::GreedySearch_WebGPU*>(&search);
+  if (!webgpu) {
+    throw std::logic_error("Greedy block selection is not supported");
+  }
+  return webgpu->SelectGreedyBlock(count, run_step);
 }
 
 }  // namespace Generators
