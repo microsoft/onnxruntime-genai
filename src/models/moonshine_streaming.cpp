@@ -116,8 +116,10 @@ size_t GetMoonshineLastLogitsRowOffset(std::span<const int64_t> shape, size_t el
   if ((shape.size() != 2 && shape.size() != 3) || shape[0] != 1 ||
       shape.back() <= 0 || shape.back() > std::numeric_limits<int>::max() ||
       (shape.size() == 3 && shape[1] <= 0)) {
-    throw std::runtime_error("Moonshine decoder logits must be nonempty with shape [1, vocab] "
-                             "or [1, sequence, vocab], got " + ShapeString(shape));
+    throw std::runtime_error(
+        "Moonshine decoder logits must be nonempty with shape [1, vocab] "
+        "or [1, sequence, vocab], got " +
+        ShapeString(shape));
   }
 
   const auto vocab = static_cast<size_t>(shape.back());
