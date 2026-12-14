@@ -4076,6 +4076,21 @@ void ValidateSpeculativeConfig(const Config& config) {
     throw std::runtime_error("speculative.max_draft_tokens must be between 1 and 16. Got: 0.");
 }
 
+namespace {
+
+void ValidateSlidingWindow(const Config::Model& model) {
+  const auto& window = model.decoder.sliding_window;
+  if (!window)
+    return;
+  if (window->window_size <= 0)
+    throw std::runtime_error("model.decoder.sliding_window.window_size must be greater than 0");
+  if ((window->slide_inputs || window->slide_key_value_cache) &&
+      model.context_length > 0 && window->window_size > model.context_length)
+    throw std::runtime_error("model.decoder.sliding_window.window_size cannot exceed model.context_length");
+}
+
+}  // namespace
+
 void ParseConfig(const fs::path& filename, std::string_view json_overlay, Config& config,
                  std::optional<std::string_view> memory_json) {
   std::vector<char> buffer;
@@ -4222,6 +4237,7 @@ void OverlayConfig(Config& config, std::string_view json) {
   ValidateRuntimeProfiles(candidate);
   ModelStateManifest::ValidateConfig(candidate.model.decoder);
   ValidateTimestampConfiguration(candidate.model);
+  ValidateSlidingWindow(candidate.model);
   std::swap(config, candidate);
 }
 
@@ -4459,15 +4475,7 @@ Config::Config(const fs::path& path, std::string_view json_overlay,
     throw std::runtime_error("model context_length is 0 or was not set. It must be greater than 0");
   }
 
-  if (model.decoder.sliding_window.has_value()) {
-    const int window_size = model.decoder.sliding_window->window_size;
-    if (window_size <= 0)
-      throw std::runtime_error("model.decoder.sliding_window.window_size must be greater than 0");
-    if ((model.decoder.sliding_window->slide_inputs ||
-         model.decoder.sliding_window->slide_key_value_cache) &&
-        model.context_length > 0 && window_size > model.context_length)
-      throw std::runtime_error("model.decoder.sliding_window.window_size cannot exceed model.context_length");
-  }
+  ValidateSlidingWindow(model);
 
   if (search.max_length == 0) {
     search.max_length = model.context_length;

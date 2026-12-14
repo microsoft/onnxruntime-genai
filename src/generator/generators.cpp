@@ -802,7 +802,10 @@ void Generator::AppendTokens(cpu_span<const int32_t> input_ids) {
   ThrowErrorIfSessionTerminated(state_->session_terminated_);
   if (input_ids.size() == 0)
     throw std::runtime_error("input_ids is empty");
-  ThrowIfAppendExceedsMaxLength(PaddedInputIdsSize(input_ids.size()));
+  if (input_ids.size() % static_cast<size_t>(state_->params_->search.batch_size) != 0)
+    throw std::runtime_error("input_ids size must be divisible by batch_size");
+  const size_t padded_input_ids_size = PaddedInputIdsSize(input_ids.size());
+  ThrowIfAppendExceedsMaxLength(padded_input_ids_size);
   if (search_->GetSequenceLength() != 0 && state_->params_->search.batch_size > 1)
     throw std::runtime_error("AppendTokens can only be called once for batch_size > 1. To call AppendTokens again, use RewindToLength(0)");
 
@@ -844,7 +847,7 @@ void Generator::AppendTokens(cpu_span<const int32_t> input_ids) {
   strategy_->PrepareForAppend(*this);
   RunGeneratedToken();
   // Running the last generated token can append the tokens the grammar forces after it.
-  ThrowIfAppendExceedsMaxLength(PaddedInputIdsSize(input_ids.size()));
+  ThrowIfAppendExceedsMaxLength(padded_input_ids_size);
   state_->StartTurn();
 
   auto input_ids_device = AllocateInputIdsOnDevice(input_ids);

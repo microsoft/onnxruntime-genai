@@ -511,7 +511,7 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaConfigClearDecoderProviderOptionsHardwareV
  * \brief Overlay JSON on top of config file
  * \param[in] config The config to overlay the JSON on.
  * \param[in] json The JSON to overlay on the config.
- * \return OgaResult containing the error message if the overlaying of the JSON failed.
+ * \return OgaResult containing the error message if the overlay failed. The config is unchanged on failure.
  */
 OGA_EXPORT OgaResult* OGA_API_CALL OgaConfigOverlay(OgaConfig* config, const char* json);
 

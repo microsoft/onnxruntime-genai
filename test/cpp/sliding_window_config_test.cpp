@@ -101,6 +101,22 @@ TEST(SlidingWindowConfigTest, RejectsWindowSizeBeyondContextLength) {
   EXPECT_NE(message.find("window_size cannot exceed model.context_length"), std::string::npos) << message;
 }
 
+TEST(SlidingWindowConfigTest, RejectsInvalidOverlayWithoutReplacingOriginalConfig) {
+  const auto root = WriteConfigWithSlidingWindow("overlay", R"({"window_size":128})");
+  auto config = OgaConfig::Create(root.string().c_str());
+  const std::string message = CaptureThrowMessage([&] {
+    config->Overlay(R"({"model":{"decoder":{"sliding_window":{"window_size":257}}}})");
+  });
+  EXPECT_NE(message.find("window_size cannot exceed model.context_length"), std::string::npos) << message;
+
+  EXPECT_NO_THROW(config->Overlay(R"({"model":{"context_length":128}})"));
+  const std::string smaller_context = CaptureThrowMessage([&] {
+    config->Overlay(R"({"model":{"context_length":127}})");
+  });
+  EXPECT_NE(smaller_context.find("window_size cannot exceed model.context_length"), std::string::npos)
+      << smaller_context;
+}
+
 TEST(SlidingWindowConfigTest, RejectsMisspelledCacheSlack) {
   // Guards against a typo silently falling back to the default slack.
   const auto root = WriteConfigWithSlidingWindow("typo", "{ \"window_size\": 128, \"cache_slak\": 256 }");
