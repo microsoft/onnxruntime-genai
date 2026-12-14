@@ -67,7 +67,10 @@ struct WindowedInputIDs : public InputIDs {
 
   void Add() override;
   void Update(DeviceSpan<int32_t> next_tokens) override;
-  void StartTurn() override { rewound_before_pad_slot_ = false; }
+  void StartTurn() override {
+    rewound_before_pad_slot_ = false;
+    is_prompt_turn_ = true;
+  }
   void ValidateRewindTo(size_t index) const override;
   void ValidateRewindReplay() const override;
   void RewindTo(size_t index) override;
@@ -91,6 +94,7 @@ struct WindowedInputIDs : public InputIDs {
   std::unique_ptr<OrtValue> past_sequence_length_;
   int32_t historical_num_tokens_{};
   std::vector<int32_t> seq_to_kv_len_{0};
+  bool is_prompt_turn_{true};
   bool rewound_before_pad_slot_{false};
 };
 

@@ -65,7 +65,10 @@ struct WindowedPositionInputs : PositionInputs {
 
   void Add() override;
   void Update(DeviceSpan<int32_t> next_tokens, int total_length, int new_length) override;
-  void StartTurn() override { rewound_before_pad_slot_ = false; }
+  void StartTurn() override {
+    rewound_before_pad_slot_ = false;
+    is_prompt_turn_ = true;
+  }
   void RewindTo(size_t index) override;
   void ValidateRewindTo(size_t index) const override;
   void ValidateRewindReplay() const override;
@@ -92,6 +95,7 @@ struct WindowedPositionInputs : PositionInputs {
   int32_t committed_kv_len_{};
   int32_t next_position_id_{};
   std::vector<int32_t> seq_to_kv_len_{0};
+  bool is_prompt_turn_{true};
   bool rewound_before_pad_slot_{false};
 };
 

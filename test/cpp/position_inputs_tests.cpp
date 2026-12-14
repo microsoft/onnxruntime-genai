@@ -757,6 +757,39 @@ TEST(WindowedPositionInputsTest, PreservesPerSlotMaskForSlidingKvAndCompactedMas
     EXPECT_EQ(read_i32(*state.GetInput("mask32")), (std::vector<int32_t>{0, 0, 0, 0, 0, 0, 1, 1}));
     EXPECT_EQ(read_i32(*state.GetInput("pos32")), (std::vector<int32_t>{1}));
   }
+
+  // 3. Single-token prompt with window_size == 1 initializes attention_mask_ cleanly on first run and after RewindTo(0).
+  {
+    auto model = std::make_shared<PositionTestModel>(false, 1, 1);
+    model->config_->model.context_length = 4;
+    Config::Model::Decoder::SlidingWindow sw{};
+    sw.window_size = 1;
+    sw.alignment = "left";
+    sw.slide_key_value_cache = false;
+    sw.slide_inputs = true;
+    model->config_->model.decoder.sliding_window = sw;
+    auto params = std::make_shared<GeneratorParams>(*model);
+    PositionTestState state{*params, *model};
+    WindowedPositionInputs inputs{state};
+    inputs.Add();
+
+    auto prompt_tok = params->p_device->Allocate<int32_t>(1);
+    prompt_tok.CpuSpan()[0] = 5;
+    inputs.Update(prompt_tok, 1, 1);
+    EXPECT_EQ(read_i32(*state.GetInput("pos32")), (std::vector<int32_t>{0}));
+    EXPECT_EQ(read_i32(*state.GetInput("mask32")), (std::vector<int32_t>{0, 0, 0, 1}));
+
+    auto gen_tok = params->p_device->Allocate<int32_t>(1);
+    gen_tok.CpuSpan()[0] = 7;
+    inputs.Update(gen_tok, 2, 1);
+    EXPECT_EQ(read_i32(*state.GetInput("pos32")), (std::vector<int32_t>{1}));
+    EXPECT_EQ(read_i32(*state.GetInput("mask32")), (std::vector<int32_t>{0, 0, 1, 1}));
+
+    inputs.RewindTo(0);
+    inputs.Update(prompt_tok, 1, 1);
+    EXPECT_EQ(read_i32(*state.GetInput("pos32")), (std::vector<int32_t>{0}));
+    EXPECT_EQ(read_i32(*state.GetInput("mask32")), (std::vector<int32_t>{0, 0, 0, 1}));
+  }
 }
 
 }  // namespace

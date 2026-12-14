@@ -71,7 +71,7 @@ void WindowedPositionInputs::Update(DeviceSpan<int32_t> next_tokens, int total_l
   const bool slides_kv_cache = model_.config_->model.decoder.sliding_window->slide_key_value_cache;
   const auto tokens_cpu = next_tokens.CpuSpan();
 
-  if (next_tokens.size() > 1 && window_index_ == 0) {
+  if (window_index_ == 0 && (next_tokens.size() > 1 || is_prompt_turn_)) {
     rewound_before_pad_slot_ = false;
     num_windows_ = (next_tokens.size() + window_size_ - 1) / window_size_;
     const int32_t base_kv_len = committed_kv_len_;
@@ -221,15 +221,17 @@ void WindowedPositionInputs::Update(DeviceSpan<int32_t> next_tokens, int total_l
       }
       auto fill_generated_mask = [&](auto* data) {
         using T = std::remove_pointer_t<decltype(data)>;
+        const size_t mask_len = static_cast<size_t>(attention_mask_shape_[1]);
         if (slides_kv_cache) {
-          const size_t mask_len = static_cast<size_t>(attention_mask_shape_[1]);
           std::move(data + 1, data + mask_len, data);
           data[mask_len - 1] = T{1};
           return;
         }
-        data[attention_mask_backward_offset_] = T{1};
-        if (attention_mask_backward_offset_ > 0) {
-          attention_mask_backward_offset_ -= 1;
+        if (attention_mask_backward_offset_ < mask_len) {
+          data[attention_mask_backward_offset_] = T{1};
+          if (attention_mask_backward_offset_ > 0) {
+            attention_mask_backward_offset_ -= 1;
+          }
         }
       };
       if (attention_mask_type_ == Ort::TypeToTensorType<int64_t>)
@@ -244,6 +246,7 @@ void WindowedPositionInputs::Update(DeviceSpan<int32_t> next_tokens, int total_l
     num_windows_ = 0;
     prompt_padded_len_ = 0;
     prompt_unpadded_len_ = 0;
+    is_prompt_turn_ = false;
   }
 
   if (has_posid_input_) {
@@ -294,6 +297,7 @@ void WindowedPositionInputs::RewindTo(size_t index) {
   num_windows_ = 0;
   prompt_padded_len_ = 0;
   prompt_unpadded_len_ = 0;
+  is_prompt_turn_ = (index == 0);
   rewound_before_pad_slot_ =
       index > 0 && index + 1 < seq_to_kv_len_.size() && seq_to_kv_len_[index + 1] == seq_to_kv_len_[index];
 

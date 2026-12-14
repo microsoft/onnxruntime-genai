@@ -61,6 +61,11 @@ TEST(DeviceInterfaceVersionTest, IsPastTheQwen38GraphMaxBatchSizeConfigLayout) {
   EXPECT_GE(kDeviceInterfaceVersion, kVersionOfTheMaxBatchSize);
 }
 
+TEST(DeviceInterfaceVersionTest, IsPastThePositionInputsRewindValidationLayout) {
+  constexpr uint32_t kVersionOfPositionInputsRewindValidation = 24;
+  EXPECT_GE(kDeviceInterfaceVersion, kVersionOfPositionInputsRewindValidation);
+}
+
 TEST(DeviceSpanTest, RangeUploadForwardsTheByteRangeOfTheSubspan) {
   auto buffer = std::make_shared<RangeUploadRecorder>(16 * sizeof(int32_t));
   auto* recorder = buffer.get();
