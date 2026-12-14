@@ -436,7 +436,7 @@ def measure(scenario, wall_seconds, tokenizer, peer_reference):
             for turn in peers
             for earlier, later in zip(turn.token_times, turn.token_times[1:], strict=False)
         ],
-        "peer_run_calls_to_first_token": [turn.run_calls_to_first_token for turn in peers],
+        "peer_run_calls_to_first_token": [turn.run_calls_to_first_token for turn in peers if turn.tokens],
         "guided_run_calls_to_first_token": [turn.run_calls_to_first_token for turn in guided if turn.tokens],
         "peer_first_token_ms": [(turn.token_times[0] - turn.arrived_at) * 1000 for turn in peers if turn.tokens],
         "peer_reference_first_diff": [
