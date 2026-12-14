@@ -954,6 +954,18 @@ def estimate_gguf_peak_vram_and_thresholds(
     }
 
 
+def set_runtime_profiles_popularity_file(profiles: list[dict] | None, popularity_file: str | None) -> None:
+    key = "session.moe.offload.popularity_file"
+    for profile in profiles or []:
+        options = profile.get("overlay", {}).get("model", {}).get("decoder", {}).get("session_options")
+        if not isinstance(options, dict) or (key not in options and options.get("session.moe.offload.mode") != "required"):
+            continue
+        if popularity_file:
+            options[key] = popularity_file
+        else:
+            options.pop(key, None)
+
+
 def existing_popularity_file(pkg_dir: Path, config: dict, default: str = "expert-profile.bin") -> str | None:
     """Find an existing package-relative popularity file without making an optional asset mandatory."""
     key = "session.moe.offload.popularity_file"

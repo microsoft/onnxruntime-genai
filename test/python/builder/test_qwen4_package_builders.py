@@ -4272,6 +4272,18 @@ def test_qwen4_profiles_and_clean_export_keep_architecture_and_optional_populari
     qwen4_cfg = pkg.default_base_genai_config(arch, df_arch)
     for section in ("decoder", "dflash2"):
         cfg["model"].setdefault(section, {}).update(qwen4_cfg["model"][section])
+    expected = pkg.default_runtime_profiles(
+        x_int4=4,
+        num_experts=arch.num_experts,
+        hidden_size=arch.hidden_size,
+        inter_size=arch.moe_intermediate_size,
+        reserved_blocks=pkg.compute_dflash2_reserved_blocks(arch, df_arch),
+        reserved_blocks_by_batch={
+            b: pkg.compute_dflash2_reserved_blocks(arch, df_arch, max_batch=b) for b in (1, 2, 4, 8)
+        },
+        popularity_file=popularity_filename,
+    )
+    cfg["runtime_profiles"] = expected
     onnx.save(helper.make_model(helper.make_graph([], "draft", [], [])), str(source / "dflash2.onnx"))
     if popularity_filename:
         (source / popularity_filename).parent.mkdir()
@@ -4293,7 +4305,7 @@ def test_qwen4_profiles_and_clean_export_keep_architecture_and_optional_populari
             p["overlay"]["model"]["decoder"]["session_options"]["session.moe.offload.popularity_file"]
             == popularity_filename
             for p in clean_cfg["runtime_profiles"]
-            if p["id"].startswith("consumer-")
+            if p["overlay"]["model"]["decoder"]["session_options"].get("session.moe.offload.mode") == "required"
         )
     else:
         assert "popularity_file" not in json.dumps(clean_cfg)
@@ -4306,17 +4318,6 @@ def test_qwen4_profiles_and_clean_export_keep_architecture_and_optional_populari
     po = import_precision_options()
     po.apply_precision_config_to_package(source, po.PrecisionConfig(consolidate_data_files=True))
     precision_cfg = json.loads((source / "genai_config.json").read_text(encoding="utf-8"))
-    expected = pkg.default_runtime_profiles(
-        x_int4=4,
-        num_experts=arch.num_experts,
-        hidden_size=arch.hidden_size,
-        inter_size=arch.moe_intermediate_size,
-        reserved_blocks=pkg.compute_dflash2_reserved_blocks(arch, df_arch),
-        reserved_blocks_by_batch={
-            b: pkg.compute_dflash2_reserved_blocks(arch, df_arch, max_batch=b) for b in (1, 2, 4, 8)
-        },
-        popularity_file=popularity_filename,
-    )
     assert precision_cfg["runtime_profiles"] == expected
 
 

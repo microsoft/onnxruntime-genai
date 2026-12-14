@@ -73,6 +73,7 @@ from package_io import (
     qwen4_dflash2_aux_blocks,
     qwen4_num_blocks,
     resolve_runtime_profile_graphs,
+    set_runtime_profiles_popularity_file,
 )
 from package_paths import reject_output_overlap
 from precision_options import (
@@ -1805,19 +1806,6 @@ def default_runtime_profiles(
     )
     set_runtime_profiles_popularity_file(profiles, popularity_file)
     return profiles
-
-
-def set_runtime_profiles_popularity_file(profiles: list[dict] | None, popularity_file: str | None) -> None:
-    """Point every profile overlay that names a popularity file at `popularity_file`, or drop it when None."""
-    key = OFFLOAD_OPTION_PREFIX + "popularity_file"
-    for profile in profiles or []:
-        sopts = profile.get("overlay", {}).get("model", {}).get("decoder", {}).get("session_options")
-        if not isinstance(sopts, dict) or key not in sopts:
-            continue
-        if popularity_file:
-            sopts[key] = popularity_file
-        else:
-            del sopts[key]
 
 
 def default_base_genai_config(

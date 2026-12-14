@@ -59,6 +59,7 @@ from package_io import (
     read_gguf_tensor_infos,
     read_ple_table_spec,
     resolve_runtime_profile_graphs,
+    set_runtime_profiles_popularity_file,
     save_model_replacing,
     set_inline_f32,
     validate_engram_gguf,
@@ -582,6 +583,8 @@ def consolidate_package_external_data(
     ple_num_files: int | None = None,
 ) -> dict[str, object]:
     """Stage the complete per-model relayout, reload every graph, and roll back replacement failures."""
+    if not (pkg_dir / "model.onnx").is_file() and not any(pkg_dir.glob("model_*.onnx")):
+        return {"consolidated": False}
     stage = pkg_dir.with_name(f".{pkg_dir.name}.consolidate.{os.getpid()}")
     stage.mkdir()
     backup = stage / ".originals"
@@ -2369,6 +2372,7 @@ def apply_precision_config_to_package(
         if clean_package:
             apply_clean_package_config(gcfg, tactic_cache_dir=tactic_cache_dir)
         resolve_runtime_profile_graphs(gcfg, {p.name for p in pkg_dir.glob("*.onnx")})
+        set_runtime_profiles_popularity_file(gcfg.get("runtime_profiles"), existing_popularity_file(pkg_dir, gcfg))
         write_text_replacing(cfg_path, json.dumps(gcfg, indent=2) + "\n")
 
     # 9. Update package_manifest.json
