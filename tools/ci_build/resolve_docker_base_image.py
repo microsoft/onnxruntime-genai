@@ -18,6 +18,8 @@ from pathlib import Path
 
 DOCKER_DIR = Path(__file__).resolve().parent / "github" / "linux" / "docker"
 MANIFEST_PATH = DOCKER_DIR / "base-images.json"
+# Base images are pulled anonymously from public GHCR; no registry login or ACR access is used.
+REPOSITORY_PREFIX = "ghcr.io/microsoft/onnxruntime/base/"
 
 
 def load_manifest():
@@ -27,6 +29,10 @@ def load_manifest():
         repository, digest, tag = (image.get(field) for field in ("repository", "digest", "tag"))
         if not isinstance(repository, str) or not re.fullmatch(r"[a-z0-9._/-]+", repository):
             raise ValueError(f"Invalid repository for image family {family!r}")
+        name = repository.removeprefix(REPOSITORY_PREFIX)
+        # Docker repository path grammar: no empty, leading/trailing-separator or '..' components.
+        if name == repository or not re.fullmatch(r"[a-z0-9]+(?:(?:[._/]|__|-+)[a-z0-9]+)*", name):
+            raise ValueError(f"Repository for image family {family!r} must start with {REPOSITORY_PREFIX!r}")
         if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
             raise ValueError(f"Invalid digest for image family {family!r}")
         if not isinstance(tag, str) or not re.fullmatch(r"[\w][\w.-]{0,127}", tag, flags=re.ASCII):

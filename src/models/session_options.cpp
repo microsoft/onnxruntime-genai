@@ -202,6 +202,90 @@ void AppendExecutionProviderV1(OrtSessionOptions& session_options,
                                           values.data(), keys.size());
 }
 
+void NormalizeSessionOptionsProviderNames(Config::SessionOptions& session_options) {
+  for (auto& provider : session_options.providers) {
+    provider = std::string(NormalizeProviderName(provider));
+  }
+  for (auto& provider_options : session_options.provider_options) {
+    provider_options.name = std::string(NormalizeProviderName(provider_options.name));
+  }
+}
+
+const Config::ProviderOptions* FindInitSessionProviderOptions(const Config& config,
+                                                              std::string_view provider_name) {
+  const auto normalized_provider = NormalizeProviderName(provider_name);
+  auto find_in_session_options = [&normalized_provider](
+                                     const Config::SessionOptions& options,
+                                     bool require_active_provider) -> const Config::ProviderOptions* {
+    if (require_active_provider) {
+      const bool is_active = std::any_of(
+          options.providers.begin(), options.providers.end(),
+          [&normalized_provider](const std::string& p) {
+            return NormalizeProviderName(p) == normalized_provider;
+          });
+      if (!is_active) {
+        return nullptr;
+      }
+    }
+    const auto it = std::find_if(
+        options.provider_options.begin(), options.provider_options.end(),
+        [&normalized_provider](const Config::ProviderOptions& po) {
+          return NormalizeProviderName(po.name) == normalized_provider;
+        });
+    return it != options.provider_options.end() ? &*it : nullptr;
+  };
+
+  if (const auto* decoder_options = find_in_session_options(
+          config.model.decoder.session_options, /*require_active_provider=*/true)) {
+    return decoder_options;
+  }
+  if (config.model.encoder.session_options.has_value()) {
+    return find_in_session_options(*config.model.encoder.session_options,
+                                   /*require_active_provider=*/false);
+  }
+  return nullptr;
+}
+
+DeviceInterface* ResolveSessionDevice(const Config::SessionOptions& session_options,
+                                      bool is_primary_session_options) {
+  std::vector<std::string> providers_list;
+  providers_list.reserve(session_options.providers.size() +
+                         (is_primary_session_options ? 0 : session_options.provider_options.size()));
+  for (const auto& provider : session_options.providers) {
+    providers_list.emplace_back(NormalizeProviderName(provider));
+  }
+  if (!is_primary_session_options) {
+    for (const auto& provider_options : session_options.provider_options) {
+      std::string normalized(NormalizeProviderName(provider_options.name));
+      if (std::find(providers_list.begin(), providers_list.end(), normalized) == providers_list.end()) {
+        providers_list.push_back(std::move(normalized));
+      }
+    }
+  }
+
+  DeviceInterface* device{};
+  for (const auto& provider : providers_list) {
+    DeviceInterface* candidate{};
+    if (provider == "AMDGPU") {
+      candidate = GetDeviceInterface(DeviceType::AMDGPU);
+    } else if (provider == "cuda") {
+      candidate = GetDeviceInterface(DeviceType::CUDA);
+    } else if (provider == "DML") {
+      candidate = GetDeviceInterface(DeviceType::DML);
+    } else if (provider == "NvTensorRtRtx") {
+      candidate = GetDeviceInterface(DeviceType::NvTensorRtRtx);
+    } else if (provider == "OpenVINO") {
+      candidate = GetDeviceInterface(DeviceType::OpenVINO);
+    } else if (provider == "RyzenAI") {
+      candidate = GetDeviceInterface(DeviceType::RyzenAI);
+    } else if (provider == "WebGPU") {
+      candidate = GetDeviceInterface(DeviceType::WEBGPU);
+    }
+    device = SelectPrimarySessionDevice(device, candidate);
+  }
+  return device ? device : GetDeviceInterface(DeviceType::CPU);
+}
+
 DeviceInterface* SelectPrimarySessionDevice(DeviceInterface* selected_device,
                                             DeviceInterface* candidate_device) {
   return selected_device ? selected_device : candidate_device;

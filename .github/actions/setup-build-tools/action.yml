@@ -1,0 +1,40 @@
+name: 'Setup Build Tools'
+description: >-
+  Downloads, verifies and caches CMake and vcpkg from their GitHub releases, adds CMake to PATH and sets
+  VCPKG_INSTALLATION_ROOT. Replaces microsoft/onnxruntime-github-actions/setup-build-tools.
+inputs:
+  cmake-version:
+    description: 'CMake release version, e.g. 3.31.6.'
+    required: true
+  cmake-hash:
+    description: 'SHA512 of the platform CMake archive.'
+    required: true
+  vcpkg-version:
+    description: 'vcpkg release tag, e.g. 2025.03.19.'
+    required: true
+  vcpkg-hash:
+    description: 'SHA512 of the vcpkg tag source archive.'
+    required: true
+runs:
+  using: 'composite'
+  steps:
+  # python3 is not guaranteed on Windows runners, so invoke 'python' there.
+  - name: Install build tools (Windows)
+    if: runner.os == 'Windows'
+    shell: pwsh
+    env:
+      CMAKE_VERSION: ${{ inputs.cmake-version }}
+      CMAKE_HASH: ${{ inputs.cmake-hash }}
+      VCPKG_VERSION: ${{ inputs.vcpkg-version }}
+      VCPKG_HASH: ${{ inputs.vcpkg-hash }}
+    run: python "$env:GITHUB_ACTION_PATH/install_build_tools.py"
+
+  - name: Install build tools
+    if: runner.os != 'Windows'
+    shell: bash
+    env:
+      CMAKE_VERSION: ${{ inputs.cmake-version }}
+      CMAKE_HASH: ${{ inputs.cmake-hash }}
+      VCPKG_VERSION: ${{ inputs.vcpkg-version }}
+      VCPKG_HASH: ${{ inputs.vcpkg-hash }}
+    run: python3 "$GITHUB_ACTION_PATH/install_build_tools.py"
