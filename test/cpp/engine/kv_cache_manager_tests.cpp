@@ -73,6 +73,7 @@ TEST(KvCachePlanTest, AllPresetsResolveToOrtPhysicalRowLayouts) {
       {"fp8_token_head", 256 + 2, 256 + 2},
       {"nvfp4_g16", 128 + 16, 128 + 16},
       {"k8v4", 256 + 2, 128 + 16},
+      {"k4v4_cptc", 128 + 12, 128 + 12},
   };
   for (const auto& c : cases) {
     SCOPED_TRACE(c.preset);

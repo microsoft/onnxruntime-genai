@@ -6333,9 +6333,25 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
     }
   }
   const int total_qsa_layers = (detected_qsa_layers > 0) ? detected_qsa_layers : 12;
-  const int requested_hot_cache_tokens = ResolveQwen4KvHotCacheTokens(
-      *config_, moe_offload, budget_kv_capacity, request_slots, elastic_kv || vmm_kv_enabled_,
-      prefix_snapshot_cache_ != nullptr);
+  bool has_runtime_kv_format = config_->model.decoder.kv_cache.has_value();
+  if (!has_runtime_kv_format) {
+    for (const auto& [k, v] : config_->model.decoder.session_options.config_entries) {
+      if ((k == "session.kv_cache.preset" || k == "session.kv_cache.format_k" ||
+           k == "session.kv_cache.format_v" || k.rfind("session.kv_cache.layer_format.", 0) == 0) &&
+          !v.empty() && v != "auto") {
+        has_runtime_kv_format = true;
+        break;
+      }
+    }
+  }
+  const int requested_hot_cache_tokens =
+      has_runtime_kv_format
+          ? 0
+          : ResolveQwen4KvHotCacheTokens(*config_, moe_offload, budget_kv_capacity, request_slots,
+                                         elastic_kv || vmm_kv_enabled_, prefix_snapshot_cache_ != nullptr);
+  if (has_runtime_kv_format) {
+    session_options_->AddConfigEntry("ep.cuda.dsa_kv_hot_cache_tokens", "0");
+  }
   if (requested_hot_cache_tokens > 0 && kv_elem_bytes <= 0) {
     if (g_log.enabled && g_log.warning) {
       Log("warning",

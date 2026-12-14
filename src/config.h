@@ -598,7 +598,7 @@ struct Config {
           SideFormat v;
         };
         struct Format {
-          // preset (bf16k_fp16v|int8_g64|fp8_token_head|nvfp4_g16|k8v4|...) or shorthand (int8|fp8|bf16|...)
+          // preset (bf16k_fp16v|int8_g64|fp8_token_head|nvfp4_g16|k8v4|k4v4_cptc|...) or shorthand (int8|fp8|bf16|...)
           std::string preset;
           SideFormat k;
           SideFormat v;
