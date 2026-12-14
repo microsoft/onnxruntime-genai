@@ -184,7 +184,7 @@ def test_gguf_runtime_profiles_and_block_counts(package_builder, weight_bytes, e
     }
     # The profiles of GPUs that hold the whole model keep the default kernels.
     assert all(
-        "session_options" not in p["overlay"]["model"]["decoder"]
+        p["overlay"]["model"]["decoder"]["session_options"] == {"session.moe.offload.mode": "disabled"}
         for p in cfg["runtime_profiles"]
         if not p["id"].startswith("consumer-gpu-")
     )
@@ -2425,3 +2425,12 @@ def test_precision_overrides_recalculate_gguf_vram_and_runtime_profiles(
         "integrated-gpu-256k-b4",
         "integrated-gpu-256k-b8",
     ]
+    # A clean re-export must not invent a dependency on the optional popularity file.
+    build_package = importlib.import_module("build_package")
+    (v2_clean / "expert-profile.bin").unlink()
+    reexported = tmp_path / "reexported"
+    build_package.export_clean_package(v2_clean, reexported, copy=True)
+    reexport_cfg = json.loads((reexported / "genai_config.json").read_text())
+    assert "popularity_file" not in json.dumps(reexport_cfg)
+    for path in reexported.rglob("*.onnx"):
+        onnx.load(str(path), load_external_data=True)

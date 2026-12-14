@@ -5268,13 +5268,13 @@ Qwen38TargetBudget ResolveQwen38TargetBudget(
       target_cache_inputs.has_value() ? ResolveQwen38GraphKvCapacity(*target_cache_inputs) : 0;
   const bool symbolic_kv =
       target_cache_inputs.has_value() && HasQwen38SymbolicKvCapacity(*target_cache_inputs);
-  if (explicit_context_env && symbolic_kv) {
-    if (const auto requested =
-            Qwen38ContextTierForTarget("model_" + NormalizeQwen38ContextTier(context_request) + ".onnx")) {
+  if ((explicit_context_env || context_tier) && symbolic_kv) {
+    if (const auto requested = explicit_context_env
+                                   ? Qwen38ContextTierForTarget("model_" + NormalizeQwen38ContextTier(context_request) + ".onnx")
+                                   : context_tier) {
       const int64_t exported_kv_capacity =
           target_limits && target_limits->exported_kv_capacity > 0 ? target_limits->exported_kv_capacity
-          : context_tier                                           ? context_tier->kv_capacity
-                                                                   : kLegacySymbolicKvCapacity;
+                                                                 : kLegacySymbolicKvCapacity;
       const int64_t rotary_positions = target_limits ? target_limits->rotary_positions : 0;
       const int64_t requested_context = std::max(1, requested->kv_capacity - kQwen38GraphIdMaxRows);
       if (requested->kv_capacity > exported_kv_capacity || (rotary_positions > 0 && requested_context > rotary_positions)) {

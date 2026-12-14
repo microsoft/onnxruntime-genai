@@ -63,6 +63,7 @@ from package_io import (
     default_qmoe_runtime_profiles,
     ensure_unified_dynamic_cache_model,
     estimate_qmoe_peak_vram_and_thresholds,
+    existing_popularity_file,
     finalize_clean_package_dir,
     is_clean_package_removable_file,
     make_ext_init,
@@ -548,23 +549,10 @@ def compute_dflash2_reserved_blocks(
     max_batch: int = 1,
     dflash2_max_snapshots: int = 1,
 ) -> int:
-    """Mirror C++ ResolveQwen38DflashReservedBlocks so num_blocks gives exact target context lengths."""
-    t_arch = arch or gb.DEFAULT_TARGET_ARCH
-    d_arch = dflash_arch or gb.DEFAULT_DFLASH_ARCH
-    drafter_page_size = 128
-    positions = int(d_arch.sliding_window) + 2 * int(d_arch.block_size)
-    ring_blocks = (positions + drafter_page_size - 1) // drafter_page_size + 1
-    drafter_bytes_per_block = (
-        int(d_arch.num_hidden_layers) * 2 * drafter_page_size * int(d_arch.num_key_value_heads) * int(d_arch.head_dim) * 2
+    return gb.compute_dflash2_reserved_blocks(
+        arch, dflash_arch, block_size=block_size, max_batch=max_batch, dflash2_max_snapshots=dflash2_max_snapshots
     )
-    active_pools = max(1, int(max_batch))
-    pools = active_pools + min(max(0, int(dflash2_max_snapshots)), active_pools)
-    embed_bytes = active_pools * int(d_arch.block_size) * int(t_arch.hidden_size) * 2 * 3
-    aux_bytes = pools * ring_blocks * drafter_bytes_per_block + embed_bytes
-    qsa_layers = max(1, int(t_arch.num_hidden_layers) // 4)
-    target_bytes_per_token = qsa_layers * (2 * int(t_arch.num_key_value_heads) * int(t_arch.head_dim) * 2 + 128 * 4)
-    target_block_bytes = int(block_size) * target_bytes_per_token
-    return (aux_bytes + target_block_bytes - 1) // target_block_bytes
+
 
 INT3_DEQUANT_SESSION_OPTIONS = {
     "ep.cuda.qmoe_int_dequant_max_scratch_bytes": "2147483648",
@@ -1768,6 +1756,7 @@ def default_runtime_profiles(
     hidden_size: int = 2560,
     inter_size: int = 640,
     reserved_blocks: int = DFLASH2_RESERVED_BLOCKS,
+    reserved_blocks_by_batch: dict[int, int] | None = None,
     kv_cache_dtype: str = "int8",
     offload_decoder_filename: str | None = None,
     clean_package: bool = False,
@@ -1785,6 +1774,7 @@ def default_runtime_profiles(
         hidden_size=hidden_size,
         inter_size=inter_size,
         reserved_blocks=reserved_blocks,
+        reserved_blocks_by_batch=reserved_blocks_by_batch,
         kv_cache_dtype=kv_cache_dtype,
         offload_decoder_filename=offload_decoder_filename,
         popularity_file=popularity_file,
@@ -1948,6 +1938,10 @@ def default_base_genai_config(
             num_experts=arch.num_experts,
             hidden_size=arch.hidden_size,
             inter_size=arch.moe_intermediate_size,
+            reserved_blocks=reserved_blocks,
+            reserved_blocks_by_batch={
+                b: compute_dflash2_reserved_blocks(arch, dflash_arch, max_batch=b) for b in (1, 2, 4, 8)
+            },
         ),
     }
 
@@ -2715,6 +2709,9 @@ def configure_rc5_genai_config(
             hidden_size=eff_arch.hidden_size,
             inter_size=eff_arch.moe_intermediate_size,
             reserved_blocks=reserved_blocks,
+            reserved_blocks_by_batch={
+                b: compute_dflash2_reserved_blocks(arch, dflash_arch, max_batch=b) for b in (1, 2, 4, 8)
+            },
             kv_cache_dtype=kv_cache_dtype,
             offload_decoder_filename=offload_decoder_filename,
             clean_package=clean_package,
@@ -4200,7 +4197,9 @@ def export_clean_package(
     is_gguf = any(n.op_type in ("MoEPacked", "MatMulPacked", "GatherPacked") for n in model.graph.node)
     int8kv_filename = "model_int8kv.onnx" if (src_root / "model_int8kv.onnx").is_file() else None
 
-    config = default_base_genai_config()
+    arch, dflash_arch = _recover_base_pkg_arch(src_root, model, None, None)
+    popularity_file = existing_popularity_file(src_root, src_cfg)
+    config = default_base_genai_config(arch, dflash_arch)
     for top_key in ("bos_token_id", "eos_token_id", "pad_token_id", "vocab_size", "context_length"):
         if top_key in src_model_sec:
             config["model"][top_key] = json.loads(json.dumps(src_model_sec[top_key]))
@@ -4224,7 +4223,6 @@ def export_clean_package(
     if is_gguf:
         for token_key, token_val in PROTOCOL_BOUNDARY_TOKEN_IDS.items():
             config["model"][token_key] = token_val
-        config["model"]["decoder"]["num_attention_heads"] = 24
         config["model"]["decoder"]["session_options"].pop("ep.cuda.qmoe_int_dequant_max_scratch_bytes", None)
         config["model"]["decoder"]["session_options"].pop("ep.cuda.qmoe_row_tile_size", None)
         qwen = config["model"].setdefault("qwen38_graph", {})
@@ -4263,6 +4261,7 @@ def export_clean_package(
             prefill_chunk_long=prefill_chunk_long,
             offload_decoder_filename=int8kv_filename,
             clean_package=True,
+            popularity_file=popularity_file,
         )
         apply_clean_package_config(config, tactic_cache_dir=tactic_cache_dir)
     else:
@@ -4316,8 +4315,30 @@ def export_clean_package(
             clean_package=True,
             kv_cache_dtype=kv_dtype,
             offload_decoder_filename=int8kv_filename if inferred_capacity is None else None,
+            arch=arch,
+            dflash_arch=dflash_arch,
+            popularity_file=popularity_file,
         )
 
+    # Rebuild standard tiers, but retain caller-defined profiles before collecting their graph/data assets.
+    standard_ids = {
+        f"{prefix}-{tier}"
+        for prefix in ("gpu", "integrated-gpu")
+        for tier in ("32k", "64k", "128k", "256k", "256k-b2", "256k-b4", "256k-b8")
+    } | {
+        "consumer-gpu-16g",
+        "consumer-gpu-16g-host-48g",
+        "consumer-gpu-24g",
+        "consumer-gpu-24g-host-64g",
+        "consumer-gpu-30g-ram-48g-32k",
+        "consumer-gpu-30g-ram-48g-32k-full",
+        "consumer-gpu-32g",
+        "consumer-gpu-32g-host-64g",
+    }
+    config["runtime_profiles"].extend(
+        json.loads(json.dumps(p)) for p in src_cfg.get("runtime_profiles", []) if p.get("id") not in standard_ids
+    )
+    apply_clean_package_config(config, tactic_cache_dir=tactic_cache_dir)
     linked_rel_paths, copied_text_rel_paths = _clean_package_inventory(src_root, config, int8kv_filename)
     # Every destination is checked before anything is created or removed: a package-relative name joined to the output
     # root must stay inside it, and must never be one of the source files it is about to be linked from.

@@ -952,6 +952,26 @@ def estimate_gguf_peak_vram_and_thresholds(
     }
 
 
+def existing_popularity_file(pkg_dir: Path, config: dict, default: str = "expert-profile.bin") -> str | None:
+    """Find an existing package-relative popularity file without making an optional asset mandatory."""
+    key = "session.moe.offload.popularity_file"
+    decoders = [config.get("model", {}).get("decoder", {})] + [
+        p.get("overlay", {}).get("model", {}).get("decoder", {}) for p in config.get("runtime_profiles", [])
+    ]
+    candidates = [d.get("session_options", {}).get(key) for d in decoders] + [default]
+    root = pkg_dir.resolve()
+    for candidate in candidates:
+        if not candidate:
+            continue
+        name = package_relative_name(candidate, key)
+        path = (root / name).resolve()
+        if not path.is_relative_to(root):
+            raise ValueError(f"{key} must resolve inside {root}")
+        if path.is_file():
+            return name
+    return None
+
+
 def default_gguf_runtime_profiles(
     total_weight_bytes: int,
     decoder_filename: str | None = "model.onnx",
@@ -987,11 +1007,18 @@ def default_gguf_runtime_profiles(
     t_256k_b8 = t_256k_b4 + 4 * slot_256k_gb
 
     def make_overlay(
-        num_blocks: int, max_scheduled: int, *, max_batch_size: int = 1, chunk_size: int | None = None
+        num_blocks: int,
+        max_scheduled: int,
+        *,
+        max_batch_size: int = 1,
+        chunk_size: int | None = None,
+        session_options: dict[str, str] | None = None,
+        decoder_override: str | None = None,
     ) -> dict:
         dec_ov: dict[str, object] = {"session_options": {"session.moe.offload.mode": "disabled"}}
-        if decoder_filename:
-            dec_ov["filename"] = decoder_filename
+        dec_ov["session_options"].update(session_options or {})
+        if decoder_override or decoder_filename:
+            dec_ov["filename"] = decoder_override or decoder_filename
         ov: dict[str, object] = {
             "model": {"decoder": dec_ov},
             "engine": {
@@ -1174,7 +1201,7 @@ def default_gguf_runtime_profiles(
         integrated_profiles.append({"id": f"integrated-gpu-{suffix}", "eligibility": elig_int, "overlay": ov})
 
     return [
-        *offload_profiles,
+        *profiles,
         *discrete_profiles,
         # Unified-memory GPUs report host RAM as total device memory, so their tiers are gated on free device memory.
         # The engine requires minimum_total_device_memory_bytes on every profile; free memory never exceeds total memory.
@@ -1249,6 +1276,7 @@ def default_qmoe_runtime_profiles(
     hidden_size: int = 2560,
     inter_size: int = 640,
     reserved_blocks: int | None = None,
+    reserved_blocks_by_batch: dict[int, int] | None = None,
     kv_cache_dtype: str = "int8",
     offload_decoder_filename: str | None = None,
     popularity_file: str | None = "expert-profile.bin",
@@ -1269,6 +1297,7 @@ def default_qmoe_runtime_profiles(
     res_b1 = GGUF_NUM_BLOCKS_32K - 129 if reserved_blocks is None else int(reserved_blocks)
     nb_128k = 512 + res_b1
     nb_256k = 1024 + res_b1
+    reservations = reserved_blocks_by_batch or {b: qwen38_dflash2_aux_blocks(b) for b in (1, 2, 4, 8)}
     min_128k = vram_info["min_vram_128k_bytes"]
     min_256k = vram_info["min_vram_256k_bytes"]
     weight_delta = min_128k - 57_000_000_000
@@ -1614,9 +1643,9 @@ def default_qmoe_runtime_profiles(
     tier_specs.extend(
         [
             ("256k", t_256k, t_256k_b2 - 1, make_gpu_overlay(nb_256k, 1)),
-            ("256k-b2", t_256k_b2, t_256k_b4 - 1, make_gpu_overlay(GGUF_NUM_BLOCKS_256K_B2, 2)),
-            ("256k-b4", t_256k_b4, t_256k_b8 - 1, make_gpu_overlay(GGUF_NUM_BLOCKS_256K_B4, 4)),
-            ("256k-b8", t_256k_b8, None, make_gpu_overlay(GGUF_NUM_BLOCKS_256K_B8, 8)),
+            ("256k-b2", t_256k_b2, t_256k_b4 - 1, make_gpu_overlay(2048 + reservations[2], 2)),
+            ("256k-b4", t_256k_b4, t_256k_b8 - 1, make_gpu_overlay(4096 + reservations[4], 4)),
+            ("256k-b8", t_256k_b8, None, make_gpu_overlay(8192 + reservations[8], 8)),
         ]
     )
 
@@ -1638,11 +1667,18 @@ def default_qmoe_runtime_profiles(
         discrete_profiles.append({"id": f"gpu-{suffix}", "eligibility": elig_disc, "overlay": ov})
         integrated_profiles.append({"id": f"integrated-gpu-{suffix}", "eligibility": elig_int, "overlay": ov})
 
-    return [
+    result = [
         *capped_consumer_profiles,
         *discrete_profiles,
         *integrated_profiles,
     ]
+    for profile in result:
+        overlay = profile["overlay"]
+        if profile["id"].startswith("consumer-"):
+            overlay["engine"]["dynamic_batching"]["num_blocks"] = 129 + res_b1
+        if not popularity_file:
+            overlay["model"]["decoder"]["session_options"].pop("session.moe.offload.popularity_file", None)
+    return result
 
 
 CLEAN_PACKAGE_REMOVABLE_DIRS: tuple[str, ...] = ("provider",)

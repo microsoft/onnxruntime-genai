@@ -3063,17 +3063,27 @@ TEST(Qwen38MoeOffloadTest, RequestedLongContextTierMustFitTheSelectedGraphLimits
   EXPECT_THROW(ResolveQwen38TargetBudget("model.onnx", true, "1m", 262152, inputs_256k, false, short_rotary),
                std::runtime_error);
 
-  // model_1m.onnx serves 512k and 1m, with its declared limits and with only its file name to go by.
+  // Renaming a legacy symbolic graph must not grant it long-context capacity.
+  for (const char* renamed : {"model_512k.onnx", "model_1m.onnx"}) {
+    for (const auto& limits : {undeclared, std::optional<Qwen38GraphLimits>{}}) {
+      EXPECT_THROW(ResolveQwen38TargetBudget(renamed, true, "512k", 262152, inputs_256k, false, limits),
+                   std::runtime_error);
+      EXPECT_THROW(ResolveQwen38TargetBudget(renamed, false, "", 262152, inputs_256k, false, limits),
+                   std::runtime_error);
+    }
+  }
+
+  // model_1m.onnx serves 512k and 1m only with capacity evidence from the graph.
   const auto inputs_1m = ReadQwen38OnnxCacheInputs(file_1m);
   ASSERT_TRUE(inputs_1m.has_value());
-  for (const auto& limits : {limits_1m, std::optional<Qwen38GraphLimits>{}}) {
+  {
     const Qwen38TargetBudget budget_512k =
-        ResolveQwen38TargetBudget("model_1m.onnx", true, "512k", 262152, inputs_1m, false, limits);
+        ResolveQwen38TargetBudget("model_1m.onnx", true, "512k", 262152, inputs_1m, false, limits_1m);
     ASSERT_TRUE(budget_512k.context_tier.has_value());
     EXPECT_EQ(budget_512k.context_tier->name, "512k");
     EXPECT_EQ(budget_512k.kv_capacity, 524296);
     const Qwen38TargetBudget budget_1m =
-        ResolveQwen38TargetBudget("model_1m.onnx", true, "1m", 262152, inputs_1m, false, limits);
+        ResolveQwen38TargetBudget("model_1m.onnx", true, "1m", 262152, inputs_1m, false, limits_1m);
     ASSERT_TRUE(budget_1m.context_tier.has_value());
     EXPECT_EQ(budget_1m.context_tier->name, "1m");
     EXPECT_EQ(budget_1m.kv_capacity, 1048584);

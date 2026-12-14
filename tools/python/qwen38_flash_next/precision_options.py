@@ -32,11 +32,10 @@ from pathlib import Path
 import numpy as np
 import onnx
 import torch
-from graph_builder import sync_bank_metadata_from_models
+from graph_builder import compute_dflash2_reserved_blocks, recover_profile_arch, sync_bank_metadata_from_models
 from onnx import TensorProto, helper, numpy_helper
 from package_io import (
     CONTEXT_TIERS,
-    GGUF_EXPERT_PROFILE_NAME,
     AlignedBlobWriter,
     HFCheckpointReader,
     append_file_range,
@@ -47,6 +46,7 @@ from package_io import (
     default_qmoe_runtime_profiles,
     ensure_unified_dynamic_cache_model,
     estimate_gguf_peak_vram_and_thresholds,
+    existing_popularity_file,
     finalize_clean_package_dir,
     format_gguf_ple_table_lines,
     make_ext_init,
@@ -681,6 +681,14 @@ def extend_dflash2_rope_tables(pkg_dir: Path, draft_rows: int = 1048592, *, rope
             tmp_data.unlink()
 
     save_model_replacing(df_proto, dflash_path)
+    meta_path = pkg_dir / "bank_metadata.json"
+    if meta_path.is_file():
+        sync_bank_metadata_from_models(pkg_dir)
+        metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+        if isinstance(metadata.get("position_config"), dict):
+            metadata["position_config"]["draft_rows"] = draft_rows
+            metadata["position_config"]["dflash_rope_theta"] = theta
+        write_text_replacing(meta_path, json.dumps(metadata, indent=2) + "\n")
     return True
 
 
@@ -1818,7 +1826,7 @@ def apply_precision_config_to_package(
                 kv_cache_dtype=pcfg.kv_cache_dtype,
                 prefill_chunk_32k=int(updated_gguf_vram["prefill_chunk_32k"]),  # type: ignore[arg-type]
                 prefill_chunk_long=int(updated_gguf_vram["prefill_chunk_long"]),  # type: ignore[arg-type]
-                popularity_file=(GGUF_EXPERT_PROFILE_NAME if (pkg_dir / GGUF_EXPERT_PROFILE_NAME).is_file() else None),
+                popularity_file=existing_popularity_file(pkg_dir, gcfg),
                 offload_decoder_filename=emitted_int8kv_onnx,
                 clean_package=clean_package,
             )
@@ -1847,6 +1855,7 @@ def apply_precision_config_to_package(
                         z_int2 += 1
                         bs2 = bs
             if x_int4 + y_int3 + z_int2 > 0:
+                arch, dflash_arch = recover_profile_arch(pkg_dir, final_model)
                 gcfg["runtime_profiles"] = default_qmoe_runtime_profiles(
                     dec_fname,
                     x_int4=x_int4,
@@ -1855,6 +1864,14 @@ def apply_precision_config_to_package(
                     bs4=bs4,
                     bs3=bs3,
                     bs2=bs2,
+                    hidden_size=arch.hidden_size,
+                    inter_size=arch.moe_intermediate_size,
+                    num_experts=arch.num_experts,
+                    reserved_blocks=compute_dflash2_reserved_blocks(arch, dflash_arch),
+                    reserved_blocks_by_batch={
+                        b: compute_dflash2_reserved_blocks(arch, dflash_arch, max_batch=b) for b in (1, 2, 4, 8)
+                    },
+                    popularity_file=existing_popularity_file(pkg_dir, gcfg),
                     kv_cache_dtype=pcfg.kv_cache_dtype,
                     offload_decoder_filename=emitted_int8kv_onnx,
                     clean_package=clean_package,
