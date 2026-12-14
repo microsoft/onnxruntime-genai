@@ -1116,15 +1116,6 @@ void Qwen38GraphEngine::FastAppend(std::span<const int32_t> tokens) {
             f.embeds_host_fence.RecordUpload(plane_, f.ev_s0_embeds_uploaded, stage0_->stream);
           }
         }
-        plane_.Check(plane_.memcpy_peer(f.pipe_stage0_tokens[b].data(), stage0_->device_id,
-                                        d_tokens_.data() + 8 * pos_c, stage1_device_id_, m_c * 8, stream_),
-                     "peer pipe tokens");
-        plane_.Check(plane_.memcpy_peer(f.pipe_stage0_idx[b].data(), stage0_->device_id, f.pipe_idx[b].data(),
-                                        stage1_device_id_, 16, stream_),
-                     "peer pipe idx");
-        plane_.Check(plane_.memcpy_peer(f.pipe_stage0_ples[b].data(), stage0_->device_id, f.pipe_ples[b].data(),
-                                        stage1_device_id_, m_c * static_cast<size_t>(ple_width_) * 2, stream_),
-                     "peer pipe ples");
         plane_.Check(plane_.event_record(f.ev_s0_inputs_ready[b], stream_), "record pipe ev_s0_inputs_ready");
       };
 
@@ -1145,6 +1136,18 @@ void Qwen38GraphEngine::FastAppend(std::span<const int32_t> tokens) {
             ScopedPlaneDevice s0_guard{plane_, stage0_->device_id, "cudaSetDevice(stage0 pipe prefill)"};
             plane_.Check(plane_.stream_wait_event(stage0_->stream, f.ev_s0_inputs_ready[b]),
                          "stage0 wait pipe prefill inputs");
+            plane_.Check(plane_.memcpy_peer(f.pipe_stage0_tokens[b].data(), stage0_->device_id,
+                                            d_tokens_.data() + 8 * pos_c, stage1_device_id_, m_c * 8, stage0_->stream),
+                         "peer pipe tokens");
+            plane_.Check(plane_.memcpy_peer(f.pipe_stage0_idx[b].data(), stage0_->device_id, f.pipe_idx[b].data(),
+                                            stage1_device_id_, 16, stage0_->stream),
+                         "peer pipe idx");
+            plane_.Check(plane_.memcpy_peer(f.pipe_stage0_ples[b].data(), stage0_->device_id, f.pipe_ples[b].data(),
+                                            stage1_device_id_, m_c * static_cast<size_t>(ple_width_) * 2,
+                                            stage0_->stream),
+                         "peer pipe ples");
+            // Host fence before the Stage 0 Run (on this worker thread, so Stage 1 keeps overlapping); see RunTarget.
+            plane_.Check(plane_.stream_sync(stage0_->stream), "stage0 pipe prefill inputs landed");
             std::unordered_map<std::string, size_t> br_offsets;
             const size_t br_bytes = compute_bridge_layout(m_c, br_offsets);
 
@@ -1460,20 +1463,22 @@ void Qwen38GraphEngine::FastAppend(std::span<const int32_t> tokens) {
         chunk_bridge_bytes = ((std::max<size_t>(chunk_bridge_bytes, 256) + 255) & ~size_t{255});
 
         // Copy chunk tokens, metadata, and PLE embeddings from Stage 1 GPU -> Stage 0 GPU, then run Stage 0 prefill.
-        plane_.Check(plane_.memcpy_peer(f.stage0_tokens.data(), stage0_->device_id, d_tokens_.data() + 8 * pos,
-                                        stage1_device_id_, m * 8, stream_),
-                     "peer prefill tokens");
-        plane_.Check(plane_.memcpy_peer(f.stage0_idx.data(), stage0_->device_id, f.idx.data(),
-                                        stage1_device_id_, 16, stream_),
-                     "peer prefill idx");
-        plane_.Check(plane_.memcpy_peer(f.stage0_ples.data(), stage0_->device_id, f.ples.data(),
-                                        stage1_device_id_, m * static_cast<size_t>(ple_width_) * 2, stream_),
-                     "peer prefill ples");
         plane_.Check(plane_.event_record(stage0_->ev_inputs_ready, stream_), "record prefill ev_inputs_ready");
 
         {
           ScopedPlaneDevice s0_guard{plane_, stage0_->device_id, "cudaSetDevice(stage0 prefill)"};
           plane_.Check(plane_.stream_wait_event(stage0_->stream, stage0_->ev_inputs_ready), "stage0 wait prefill inputs");
+          plane_.Check(plane_.memcpy_peer(f.stage0_tokens.data(), stage0_->device_id, d_tokens_.data() + 8 * pos,
+                                          stage1_device_id_, m * 8, stage0_->stream),
+                       "peer prefill tokens");
+          plane_.Check(plane_.memcpy_peer(f.stage0_idx.data(), stage0_->device_id, f.idx.data(), stage1_device_id_, 16,
+                                          stage0_->stream),
+                       "peer prefill idx");
+          plane_.Check(plane_.memcpy_peer(f.stage0_ples.data(), stage0_->device_id, f.ples.data(), stage1_device_id_,
+                                          m * static_cast<size_t>(ple_width_) * 2, stage0_->stream),
+                       "peer prefill ples");
+          // Host fence before the Stage 0 Run; see RunTarget.
+          plane_.Check(plane_.stream_sync(stage0_->stream), "stage0 prefill inputs landed");
 
           auto s0_binding = OrtIoBinding::Create(*f.stage0_dense);
           std::vector<std::unique_ptr<OrtValue>> s0_views;

@@ -3390,17 +3390,20 @@ void Qwen38GraphEngine::RunTarget(Direction& direction, const Qwen38PromptRunHin
                                  0, kMaxVerifyRows - 1);
     const int p_idx = active_target_phase_ % num_banks_;
     Direction& s0_dir = stage0_->dirs[r_idx][p_idx];
-    // 1. Asynchronously transfer prepared dynamic row inputs from Stage 1 GPU -> Stage 0 GPU and record event.
-    plane_.Check(plane_.memcpy_peer(stage0_->row_dyn_arena[r_idx].data(), stage0_->device_id,
-                                    stage1_row_dyn_arena_[r_idx].data(), stage1_device_id_,
-                                    stage0_->row_dyn_bytes[r_idx], stream_),
-                 "peer copy row inputs -> stage0");
+    // 1. Mark the prepared Stage 1 row inputs ready, then pull them to Stage 0 on the Stage 0 stream.
     plane_.Check(plane_.event_record(stage0_->ev_inputs_ready, stream_), "record ev_inputs_ready");
 
     // 2. On Stage 0 GPU stream: wait for row inputs, run Stage 0 session, peer-copy bridge tensors -> Stage 1, record event.
     {
       ScopedPlaneDevice s0_guard{plane_, stage0_->device_id, "cudaSetDevice(stage0 RunTarget)"};
       plane_.Check(plane_.stream_wait_event(stage0_->stream, stage0_->ev_inputs_ready), "stage0 wait inputs");
+      plane_.Check(plane_.memcpy_peer(stage0_->row_dyn_arena[r_idx].data(), stage0_->device_id,
+                                      stage1_row_dyn_arena_[r_idx].data(), stage1_device_id_,
+                                      stage0_->row_dyn_bytes[r_idx], stage0_->stream),
+                   "peer copy row inputs -> stage0");
+      // Host fence: the Stage 0 Run must not start before its inputs have landed. Device-side ordering alone was
+      // observed to race on split pipelines (nondeterministic Stage 0 output on a non-P2P pair).
+      plane_.Check(plane_.stream_sync(stage0_->stream), "stage0 inputs landed");
       OrtRunOptions* s0_options = SelectQwen38TargetRunOptions(
           run_hints_, s0_dir.run_options.get(), offload_warmup_run_options_.get(), s0_dir.warmup_captured);
       RunSession(*model_.session_target_stage0_, s0_options, *s0_dir.binding, prompt, participants);
