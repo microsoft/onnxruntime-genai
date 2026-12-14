@@ -1299,7 +1299,7 @@ def default_qmoe_runtime_profiles(
     res_b1 = GGUF_NUM_BLOCKS_32K - 129 if reserved_blocks is None else int(reserved_blocks)
     nb_128k = 512 + res_b1
     nb_256k = 1024 + res_b1
-    reservations = reserved_blocks_by_batch or {b: qwen38_dflash2_aux_blocks(b) for b in (1, 2, 4, 8)}
+    reservations = reserved_blocks_by_batch or {b: qwen4_dflash2_aux_blocks(b) for b in (1, 2, 4, 8)}
     min_128k = vram_info["min_vram_128k_bytes"]
     min_256k = vram_info["min_vram_256k_bytes"]
     weight_delta = min_128k - 57_000_000_000
