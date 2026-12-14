@@ -586,6 +586,37 @@ TEST(CpuEmbeddingTest, DeferredPromotionKeepsTheInMemoryGraphInsteadOfReloadingT
 }
 #endif
 
+std::vector<int64_t> LayerKeyShape(PagedKeyValueCache& cache, size_t layer) {
+  return cache.Cache()[layer].first->GetTensorTypeAndShapeInfo()->GetShape();
+}
+
+TEST(PagedKeyValueCacheManifestTest, AllocationTakesEachLayersHeadCountFromItsDeclaredShape) {
+  // The configured head count is one; the second paged layer declares two.
+  auto model = CreateModel(GetOrtEnv(), MODEL_PATH "engine/synthetic-paged-mixed-heads");
+  ASSERT_EQ(model->config_->model.decoder.num_key_value_heads, 1);
+  auto cache = MakePagedCache(model);
+  ASSERT_EQ(cache->Cache().size(), 2u);
+  EXPECT_EQ(LayerKeyShape(*cache, 0), std::vector<int64_t>({128, 4, 1, 1}));
+  EXPECT_EQ(LayerKeyShape(*cache, 1), std::vector<int64_t>({128, 4, 2, 1}));
+  EXPECT_EQ(cache->Cache()[1].second->GetTensorTypeAndShapeInfo()->GetShape(), LayerKeyShape(*cache, 1));
+  // block_size * heads * (key width + value width) * sizeof(float), summed over the two layers.
+  EXPECT_EQ(PagedKeyValueCacheBytesPerBlock(model), 4u * 1 * 2 * 4 + 4u * 2 * 2 * 4);
+}
+
+TEST(PagedKeyValueCacheManifestTest, AllocationFallsBackToConfiguredHeadsOnlyForSymbolicDimensions) {
+  // The first paged layer declares one head; the second declares a symbolic head dimension.
+  auto model = CreateModel(GetOrtEnv(), MODEL_PATH "engine/synthetic-paged-symbolic-heads");
+  ASSERT_EQ(model->config_->model.decoder.num_key_value_heads, 2);
+  for (const int heads : {2, 3}) {
+    SCOPED_TRACE(heads);
+    model->config_->model.decoder.num_key_value_heads = heads;
+    auto cache = MakePagedCache(model);
+    EXPECT_EQ(LayerKeyShape(*cache, 0), std::vector<int64_t>({128, 4, 1, 1}));
+    EXPECT_EQ(LayerKeyShape(*cache, 1), std::vector<int64_t>({128, 4, heads, 1}));
+    EXPECT_EQ(PagedKeyValueCacheBytesPerBlock(model), 4u * 1 * 2 * 4 + 4u * heads * 2 * 4);
+  }
+}
+
 TEST(PagedKeyValueCacheManifestTest, PackedScaleCapacityUsesExactBytes) {
   constexpr size_t payload = 16 * 2 * 256 * 4 * 128;
   constexpr size_t scales = 16 * 2 * 256 * 4 * 2;
