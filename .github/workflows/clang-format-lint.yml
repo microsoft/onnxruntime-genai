@@ -36,8 +36,9 @@ jobs:
           verify: ${{ github.event_name == 'schedule' }}
 
   lint-cpp:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ort-genai-github-linux-16-amd-wcus-ss
+    # Fork pull requests must not use the self-hosted runner, so they run the same formatter check on a
+    # GitHub-hosted runner under the same job name instead of skipping it.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || 'ort-genai-github-linux-16-amd-wcus-ss' }}
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

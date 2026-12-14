@@ -32,6 +32,8 @@ variables:
 jobs:
 - job: mac_cpu_arm64_build
   displayName: 'MacOS CPU ARM64 Build'
+  # Fork pull requests must not run on the shared self-hosted macOS pool.
+  condition: and(succeeded(), ne(variables['System.PullRequest.IsFork'], 'True'))
   timeoutInMinutes: 180
   pool:
     name: AcesShared
