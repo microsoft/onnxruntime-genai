@@ -1655,12 +1655,13 @@ def _is_within(path: Path, root: Path) -> bool:
 
 
 def is_recognized_package(path: Path) -> bool:
-    """True when `path` holds a package written by this tool (its manifest names a variant)."""
+    """True for a package written by the standalone or combined GGUF exporter."""
     manifest = path / "package_manifest.json"
     if not manifest.is_file():
         return False
     try:
-        return "variant" in json.loads(manifest.read_text(encoding="utf-8"))
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        return isinstance(data, dict) and ("variant" in data or data.get("format") == "inkling2_gguf_dflash2")
     except (OSError, ValueError):
         return False
 

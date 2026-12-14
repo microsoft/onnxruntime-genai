@@ -1262,8 +1262,8 @@ struct CudaInterfaceImplBase : DeviceInterface {
     static_cast<void>(vmm.address_free(static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(va)), bytes));
   }
 
-  bool VmmMapPage(void* page_va, size_t page_bytes, uint64_t& out_handle) override {
-    out_handle = 0;
+  bool VmmMapPage(void* page_va, size_t page_bytes, VmmPage& page) override {
+    page = {};
     const int dev = EffectiveDeviceId();
     if (!page_va || page_bytes == 0 || dev < 0) return false;
     const auto& vmm = DriverVmmTable::Get();
@@ -1286,37 +1286,39 @@ struct CudaInterfaceImplBase : DeviceInterface {
     if (vmm.mem_create(&h, page_bytes, &prop, 0) != CUDA_SUCCESS || h == 0) {
       return false;
     }
+    page.handle = static_cast<uint64_t>(h);
     if (vmm.mem_map(va, page_bytes, 0, h, 0) != CUDA_SUCCESS) {
-      static_cast<void>(vmm.mem_release(h));
+      VmmUnmapPage(page_va, page_bytes, page);
       return false;
     }
+    page.mapped = true;
     CUmemAccessDesc acc{};
     acc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
     acc.location.id = dev;
     acc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     if (vmm.mem_set_access(va, page_bytes, &acc, 1) != CUDA_SUCCESS) {
-      static_cast<void>(vmm.mem_unmap(va, page_bytes));
-      static_cast<void>(vmm.mem_release(h));
+      VmmUnmapPage(page_va, page_bytes, page);
       return false;
     }
     cudaStream_t stream = GetStream();
     if (cudaMemsetAsync(page_va, 0, page_bytes, stream) != cudaSuccess) {
       static_cast<void>(cudaGetLastError());
-      static_cast<void>(vmm.mem_unmap(va, page_bytes));
-      static_cast<void>(vmm.mem_release(h));
+      VmmUnmapPage(page_va, page_bytes, page);
       return false;
     }
-    out_handle = static_cast<uint64_t>(h);
     return true;
   }
 
-  bool VmmUnmapPage(void* page_va, size_t page_bytes, uint64_t handle) noexcept override {
-    if (!page_va || page_bytes == 0 || handle == 0) return false;
+  bool VmmUnmapPage(void* page_va, size_t page_bytes, VmmPage& page) noexcept override {
+    if (!page_va || page_bytes == 0) return false;
     const auto& vmm = DriverVmmTable::Get();
     if (!vmm.ok) return false;
     const CUdeviceptr va = static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(page_va));
-    if (vmm.mem_unmap(va, page_bytes) != CUDA_SUCCESS) return false;
-    return vmm.mem_release(static_cast<CUmemGenericAllocationHandle>(handle)) == CUDA_SUCCESS;
+    return ReleaseVmmPage(
+        page, [&] { return vmm.mem_unmap(va, page_bytes) == CUDA_SUCCESS; },
+        [&](uint64_t handle) {
+          return vmm.mem_release(static_cast<CUmemGenericAllocationHandle>(handle)) == CUDA_SUCCESS;
+        });
   }
 
   using FnSetReclaim = uint64_t (*)(int, uint64_t);

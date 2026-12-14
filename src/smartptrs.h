@@ -16,6 +16,7 @@
 #include "span.h"
 #include "models/onnxruntime_api.h"  // for ONNXTensorElementDataType
 #include "provider_options.h"        // for ProviderOptions
+#include "vmm_page.h"
 namespace Ort {
 struct Allocator;
 }
@@ -315,9 +316,10 @@ struct DeviceInterface {
   virtual size_t GetVmmGranularity() const noexcept { return 0; }
   virtual void* VmmReserve(size_t /* bytes */, size_t /* alignment */) { return nullptr; }
   virtual void VmmFree(void* /* va */, size_t /* bytes */) noexcept {}
-  virtual bool VmmMapPage(void* /* page_va */, size_t /* page_bytes */, uint64_t& /* out_handle */) { return false; }
-  // Returns true only when the page was both unmapped and its physical handle released.
-  virtual bool VmmUnmapPage(void* /* page_va */, size_t /* page_bytes */, uint64_t /* handle */) noexcept { return false; }
+  // On failure, retains any incompletely cleaned allocation in page. Only an empty page is retryable OOM.
+  virtual bool VmmMapPage(void* /* page_va */, size_t /* page_bytes */, VmmPage& /* page */) { return false; }
+  // Returns true only when unmapped and released, clearing page. On failure, updates each completed phase.
+  virtual bool VmmUnmapPage(void* /* page_va */, size_t /* page_bytes */, VmmPage& /* page */) noexcept { return false; }
   virtual bool HasElasticMoeReclaimApi() const noexcept { return false; }
   virtual uint64_t SetElasticMoeReclaimBytes(uint64_t /* reclaim_bytes */) noexcept { return 0; }
   virtual std::optional<bool> GetIsIntegrated(std::string& error) {

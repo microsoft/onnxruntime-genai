@@ -2,6 +2,8 @@
 // Licensed under the MIT License.
 
 #include <cstdlib>
+#include <future>
+#include <chrono>
 #include <cstring>
 #include <memory>
 #include <set>
@@ -109,26 +111,28 @@ struct FakeVmmDevice final : DeviceInterface {
     }
   }
 
-  bool VmmMapPage(void* page_va, size_t page_bytes, uint64_t& out_handle) override {
+  bool VmmMapPage(void* page_va, size_t page_bytes, VmmPage& page) override {
     if ((fail_on_map_call > 0 && map_calls + 1 == fail_on_map_call) ||
         (max_live_pages > 0 && live_mapped_pages >= max_live_pages)) {
       ++map_calls;
       ++failed_map_calls;
-      out_handle = 0;
+      page = {};
       return false;
     }
     ++map_calls;
     ++live_mapped_pages;
     live_page_vas.insert(page_va);
     std::memset(page_va, 0, page_bytes);
-    out_handle = next_handle++;
+    page = {next_handle++, true};
+    if (fail_map_cleanup) return false;
     return true;
   }
 
-  bool VmmUnmapPage(void* page_va, size_t page_bytes, uint64_t handle) noexcept override {
-    if (handle == 0) return false;
-    if (fail_unmap) {
+  bool VmmUnmapPage(void* page_va, size_t page_bytes, VmmPage& page) noexcept override {
+    if (page.handle == 0) return false;
+    if (fail_unmap || (fail_on_unmap_call != 0 && unmap_calls + 1 == fail_on_unmap_call)) {
       ++failed_unmap_calls;
+      fail_on_unmap_call = 0;
       return false;
     }
     unmap_sync_snapshot.push_back(sync_calls);
@@ -137,6 +141,7 @@ struct FakeVmmDevice final : DeviceInterface {
     live_page_vas.erase(page_va);
     // A real unmap drops the physical contents; poison them so a test can detect a lost page.
     std::memset(page_va, 0xEE, page_bytes);
+    page = {};
     return true;
   }
 
@@ -156,6 +161,8 @@ struct FakeVmmDevice final : DeviceInterface {
   size_t fail_on_map_call{0};
   size_t max_live_pages{0};  // Non-zero models device OOM once this many pages are mapped.
   bool fail_unmap{false};
+  bool fail_map_cleanup{false};
+  size_t fail_on_unmap_call{0};
 
   size_t sync_calls{0};
   size_t map_calls{0};
@@ -215,6 +222,107 @@ TEST(VmmPagedTensorTest, ReportsUnavailableReclaimApiWhenElasticOffloadRequired)
   auto coord = ElasticKvMoeCoordinator::ForDevice(&dev);
   int dummy_owner = 0;
   EXPECT_THROW(coord->RegisterPool(&dummy_owner, /*reclaim_required=*/true), std::runtime_error);
+}
+
+TEST(VmmPagedTensorTest, CleanupRetriesOnlyTheIncompletePhase) {
+  for (const bool fail_unmap : {true, false}) {
+    VmmPage page{42, true};
+    int unmaps = 0, releases = 0;
+    bool failing = true;
+    auto cleanup = [&] {
+      return ReleaseVmmPage(page, [&] {
+        ++unmaps;
+        return !(failing && fail_unmap); }, [&](uint64_t handle) {
+        EXPECT_EQ(handle, 42u);
+        ++releases;
+        return !(failing && !fail_unmap); });
+    };
+    EXPECT_FALSE(cleanup());
+    EXPECT_EQ(page.handle, 42u);
+    EXPECT_EQ(page.mapped, fail_unmap);
+    failing = false;
+    EXPECT_TRUE(cleanup());
+    EXPECT_EQ(unmaps, fail_unmap ? 2 : 1);
+    EXPECT_EQ(releases, fail_unmap ? 1 : 2);
+    EXPECT_EQ(page.handle, 0u);
+  }
+}
+
+TEST(VmmPagedTensorTest, FailedMapCleanupIsFatalAndRetainsPageForTeardown) {
+  FakeVmmDevice dev;
+  dev.vmm_granularity = 64;
+  VmmPagedTensor tensor(&dev, 8, 64, 1);
+  dev.fail_map_cleanup = true;
+  try {
+    tensor.EnsureBlocksMapped(2);
+    ADD_FAILURE();
+  } catch (const std::bad_alloc&) {
+    ADD_FAILURE() << "Incomplete cleanup must not become retryable OOM";
+  } catch (const std::runtime_error&) {
+  }
+  EXPECT_FALSE(tensor.Healthy());
+  EXPECT_EQ(tensor.MappedBytes(), 128u);
+  EXPECT_EQ(dev.live_mapped_pages, 2u);
+  tensor.ReleaseAll();
+  EXPECT_EQ(dev.live_mapped_pages, 0u);
+}
+
+TEST(VmmPagedTensorTest, ReclaimFloorCannotDropUntilMappingLeaseFinishes) {
+  ScopedEnvVar floor_env("ORT_GENAI_VMM_FREE_FLOOR_MIB", "1792");
+  for (const bool unregister : {false, true}) {
+    FakeVmmDevice dev;
+    auto coord = ElasticKvMoeCoordinator::ForDevice(&dev);
+    int owner;
+    coord->RegisterPool(&owner);
+    auto lease = coord->AcquireReclaimLease();
+    coord->BeforeMapBytes(128ULL << 20, 100, false, &owner);
+    const auto floor = dev.last_reclaim_bytes;
+    ASSERT_GT(floor, 0u);
+    std::promise<void> started;
+    auto lowering = std::async(std::launch::async, [&] {
+      started.set_value();
+      if (unregister)
+        coord->UnregisterPool(&owner);
+      else
+        coord->UpdatePoolExpanded(&owner, false);
+    });
+    started.get_future().wait();
+    EXPECT_EQ(lowering.wait_for(std::chrono::milliseconds(30)), std::future_status::timeout);
+    EXPECT_EQ(dev.last_reclaim_bytes, floor);
+    lease.unlock();
+    lowering.get();
+    EXPECT_EQ(dev.last_reclaim_bytes, 0u);
+    coord->UnregisterPool(&owner);
+  }
+}
+
+TEST(VmmPagedTensorTest, RemovingCallbackWaitsForInFlightNotification) {
+  FakeVmmDevice dev;
+  auto coord = ElasticKvMoeCoordinator::ForDevice(&dev);
+  int owner, target;
+  coord->RegisterPool(&owner);
+  std::promise<void> entered, release, clearing;
+  auto released = release.get_future().share();
+  size_t calls = 0;
+  coord->SetTargetEmptyCallback(&owner, &target, [&] {
+    ++calls;
+    entered.set_value();
+    released.wait();
+  });
+  auto notify = std::async(std::launch::async, [&] { coord->NotifyTargetPoolEmpty(&target); });
+  entered.get_future().wait();
+  auto clear = std::async(std::launch::async, [&] {
+    clearing.set_value();
+    coord->ClearTargetEmptyCallback(&owner);
+  });
+  clearing.get_future().wait();
+  EXPECT_EQ(clear.wait_for(std::chrono::milliseconds(30)), std::future_status::timeout);
+  release.set_value();
+  notify.get();
+  clear.get();
+  coord->NotifyTargetPoolEmpty(&target);
+  EXPECT_EQ(calls, 1u);
+  coord->UnregisterPool(&owner);
 }
 
 TEST(VmmPagedTensorTest, DestroyingExpandedPoolRestoresRemainingPinnedFloor) {
@@ -633,6 +741,70 @@ TEST(VmmPagedTensorTest, TrimReleasesOnlyTheUnusedTailAboveARetainedPrefix) {
   ASSERT_EQ(match.token_count, prefix.size());
   ASSERT_EQ(match.blocks.size(), 1u);
   EXPECT_EQ(match.blocks.front()->Id(), 0u);
+}
+
+TEST(VmmPagedTensorTest, PartialTrimFailureRejectsEvenAShortNextRequest) {
+  ScopedEnvVar enabled("ORT_GENAI_PAGED_VMM_KV", "1");
+  ScopedEnvVar initial("ORT_GENAI_PAGED_VMM_INIT_BLOCKS", "4");
+  FakeVmmDevice dev;
+  dev.vmm_granularity = 16;
+  auto model = LoadDummyDecoderModel();
+  model->p_device_kvcache_ = &dev;
+  Config::Engine::DynamicBatching batching;
+  batching.block_size = 4;
+  batching.num_blocks = 64;
+  batching.max_batch_size = 1;
+  model->config_->engine.dynamic_batching = batching;
+  auto engine = MakeDoublesEngine(model, 1, EosToken(*model));
+  PagedKeyValueCache cache(model);
+  std::vector<int32_t> prompt(80, 2);
+  auto large = CreateRequestWithPrompt(engine.engine, prompt);
+  cache.Add(large);
+  cache.AppendTokens(large);
+  const auto mapped = dev.live_mapped_pages;
+  dev.fail_on_unmap_call = dev.unmap_calls + 2;
+  cache.Remove(large);
+  EXPECT_LT(dev.live_mapped_pages, mapped);
+  EXPECT_FALSE(cache.VmmHealthy());
+  auto small = CreateRequestWithPrompt(engine.engine, std::array<int32_t, 4>{2, 3, 4, 5});
+  cache.Add(small);
+  EXPECT_THROW(cache.AppendTokens(small), std::runtime_error);
+}
+
+TEST(VmmPagedTensorTest, EnginesSharingModelHaveDistinctTargetPoolNotifications) {
+  ScopedEnvVar enabled("ORT_GENAI_PAGED_VMM_KV", "1");
+  ScopedEnvVar initial("ORT_GENAI_PAGED_VMM_INIT_BLOCKS", "4");
+  FakeVmmDevice dev;
+  dev.vmm_granularity = 16;
+  auto model = LoadDummyDecoderModel();
+  model->p_device_kvcache_ = &dev;
+  Config::Engine::DynamicBatching batching;
+  batching.block_size = 4;
+  batching.num_blocks = 64;
+  batching.max_batch_size = 1;
+  model->config_->engine.dynamic_batching = batching;
+  auto first = MakeCompositeDoublesEngine(model, EosToken(*model));
+  auto second = MakeCompositeDoublesEngine(model, EosToken(*model));
+  auto* cache1 = first.cache;
+  auto* cache2 = second.cache;
+  ASSERT_NE(cache1->TargetCachePoolKey(), cache2->TargetCachePoolKey());
+  auto coord = ElasticKvMoeCoordinator::ForDevice(&dev);
+  int drafter1, drafter2;
+  size_t calls1 = 0, calls2 = 0;
+  coord->RegisterPool(&drafter1);
+  coord->RegisterPool(&drafter2);
+  coord->SetTargetEmptyCallback(&drafter1, cache1->TargetCachePoolKey(), [&] { ++calls1; });
+  coord->SetTargetEmptyCallback(&drafter2, cache2->TargetCachePoolKey(), [&] { ++calls2; });
+  std::vector<int32_t> prompt(80, 2);
+  auto request = CreateRequestWithPrompt(first.engine, prompt);
+  cache1->Allocate({request});
+  cache1->Step();
+  std::vector<std::shared_ptr<Request>> requests{request};
+  cache1->Deallocate(requests);
+  EXPECT_EQ(calls1, 1u);
+  EXPECT_EQ(calls2, 0u);
+  coord->UnregisterPool(&drafter1);
+  coord->UnregisterPool(&drafter2);
 }
 
 TEST(VmmPagedTensorTest, PerSessionColdAndWarmFloorsIsolateConcurrentSessionsAndTargetOnly) {

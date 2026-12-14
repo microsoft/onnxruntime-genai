@@ -819,6 +819,7 @@ BlockDrafter::BlockDrafter(std::shared_ptr<BlockDrafterModel> model, size_t page
 }
 
 BlockDrafter::~BlockDrafter() {
+  vmm_pool_.ClearTargetEmptyCallback();
   ReleaseCapturedGraphs();
 }
 

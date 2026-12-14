@@ -53,7 +53,7 @@ class VmmPagedTensor {
       throw std::overflow_error("VmmPagedTensor: virtual address span overflows size_t.");
     }
     va_bytes_ = num_pages * granularity_;
-    page_handles_.assign(num_pages, 0);
+    page_handles_.resize(num_pages);
 
     ptr_ = static_cast<uint8_t*>(device_->VmmReserve(va_bytes_, granularity_));
     if (!ptr_) {
@@ -125,7 +125,7 @@ class VmmPagedTensor {
     const size_t end_page = std::min(page_handles_.size(), (end_byte + granularity_ - 1) / granularity_);
     size_t unmapped_pages = 0;
     for (size_t p = 0; p < end_page; ++p) {
-      if (page_handles_[p] == 0) ++unmapped_pages;
+      if (page_handles_[p].handle == 0) ++unmapped_pages;
     }
     return unmapped_pages * granularity_;
   }
@@ -137,7 +137,7 @@ class VmmPagedTensor {
     const size_t end_page = std::min(page_handles_.size(), (end_byte + granularity_ - 1) / granularity_);
     size_t unmapped_pages = 0;
     for (size_t p = first_page; p < end_page; ++p) {
-      if (page_handles_[p] == 0) ++unmapped_pages;
+      if (page_handles_[p].handle == 0) ++unmapped_pages;
     }
     return unmapped_pages * granularity_;
   }
@@ -155,12 +155,16 @@ class VmmPagedTensor {
     const size_t end_byte = std::min(end_block, num_blocks_) * bytes_per_block_;
     const size_t end_page = std::min(page_handles_.size(), (end_byte + granularity_ - 1) / granularity_);
     for (size_t p = first_page; p < end_page; ++p) {
-      if (page_handles_[p] != 0) continue;
-      uint64_t handle = 0;
-      if (!device_->VmmMapPage(ptr_ + p * granularity_, granularity_, handle) || handle == 0) {
+      auto& page = page_handles_[p];
+      if (page.handle != 0) continue;
+      if (!device_->VmmMapPage(ptr_ + p * granularity_, granularity_, page) || page.handle == 0) {
+        if (page.handle != 0) {
+          mapped_bytes_ += granularity_;
+          healthy_ = false;
+          throw std::runtime_error("VmmPagedTensor: page mapping failed and allocation cleanup is incomplete.");
+        }
         throw std::bad_alloc();
       }
-      page_handles_[p] = handle;
       mapped_bytes_ += granularity_;
     }
   }
@@ -178,12 +182,11 @@ class VmmPagedTensor {
     size_t freed = 0;
     for (size_t p = keep_pages; p < page_handles_.size(); ++p) {
       if (p >= tail_first_page) break;
-      if (page_handles_[p] != 0) {
+      if (page_handles_[p].handle != 0) {
         if (!device_->VmmUnmapPage(ptr_ + p * granularity_, granularity_, page_handles_[p])) {
           healthy_ = false;
           continue;
         }
-        page_handles_[p] = 0;
         if (mapped_bytes_ >= granularity_) mapped_bytes_ -= granularity_;
         freed += granularity_;
       }
@@ -194,7 +197,7 @@ class VmmPagedTensor {
   void ZeroMappedPages() {
     if (!ptr_ || !device_ || granularity_ == 0) return;
     for (size_t p = 0; p < page_handles_.size(); ++p) {
-      if (page_handles_[p] != 0) {
+      if (page_handles_[p].mapped) {
         DeviceSpan<uint8_t> span = device_->WrapMemory<uint8_t>(std::span<uint8_t>(ptr_ + p * granularity_, granularity_));
         span.Zero();
       }
@@ -215,13 +218,12 @@ class VmmPagedTensor {
     }
     bool all_unmapped = true;
     for (size_t p = 0; p < page_handles_.size(); ++p) {
-      if (page_handles_[p] != 0) {
+      if (page_handles_[p].handle != 0) {
         if (!device_->VmmUnmapPage(ptr_ + p * granularity_, granularity_, page_handles_[p])) {
           healthy_ = false;
           all_unmapped = false;
           continue;
         }
-        page_handles_[p] = 0;
         if (mapped_bytes_ >= granularity_) mapped_bytes_ -= granularity_;
       }
     }
@@ -246,7 +248,7 @@ class VmmPagedTensor {
   size_t num_blocks_{};
   size_t bytes_per_block_{};
   bool healthy_{true};
-  std::vector<uint64_t> page_handles_;
+  std::vector<VmmPage> page_handles_;
 };
 
 class ElasticKvMoeCoordinator {
@@ -454,6 +456,7 @@ class ElasticKvMoeCoordinator {
 
   void UpdatePoolExpanded(const void* pool_owner, bool expanded_above_initial) noexcept {
     if (!device_ || !pool_owner) return;
+    auto lease = AcquireReclaimLease();
     std::lock_guard<std::mutex> lk(mu_);
     pools_[pool_owner].expanded = expanded_above_initial;
     if (!expanded_above_initial) {
@@ -464,15 +467,33 @@ class ElasticKvMoeCoordinator {
   void SetTargetEmptyCallback(const void* pool_owner, const void* target_key,
                               std::function<void()> on_target_empty) {
     if (!device_ || !pool_owner || !target_key) return;
+    ClearTargetEmptyCallback(pool_owner);
     std::lock_guard<std::mutex> lk(mu_);
     auto& st = pools_[pool_owner];
     st.target_key = target_key;
-    st.on_target_empty = std::move(on_target_empty);
+    st.on_target_empty = std::make_shared<TargetEmptyCallback>(std::move(on_target_empty));
+  }
+
+  // Detach first, then wait for any snapshot already executing to finish before its owner dies.
+  void ClearTargetEmptyCallback(const void* pool_owner) noexcept {
+    auto lease = AcquireReclaimLease();
+    std::shared_ptr<TargetEmptyCallback> callback;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (auto it = pools_.find(pool_owner); it != pools_.end()) {
+        callback = std::move(it->second.on_target_empty);
+      }
+    }
+    if (callback) {
+      std::lock_guard<std::mutex> lk(callback->mu);
+      callback->invoke = {};
+    }
   }
 
   void NotifyTargetPoolEmpty(const void* target_key) noexcept {
     if (!device_ || !target_key) return;
-    std::vector<std::function<void()>> callbacks;
+    auto lease = AcquireReclaimLease();
+    std::vector<std::shared_ptr<TargetEmptyCallback>> callbacks;
     {
       std::lock_guard<std::mutex> lk(mu_);
       for (const auto& [owner, st] : pools_) {
@@ -484,7 +505,8 @@ class ElasticKvMoeCoordinator {
     }
     for (const auto& cb : callbacks) {
       try {
-        cb();
+        std::lock_guard<std::mutex> lk(cb->mu);
+        if (cb->invoke) cb->invoke();
       } catch (...) {
       }
     }
@@ -492,6 +514,8 @@ class ElasticKvMoeCoordinator {
 
   void UnregisterPool(const void* pool_owner) noexcept {
     if (!device_ || !pool_owner) return;
+    ClearTargetEmptyCallback(pool_owner);
+    auto lease = AcquireReclaimLease();
     std::lock_guard<std::mutex> lk(mu_);
     if (auto it = pools_.find(pool_owner); it != pools_.end()) {
       if (it->second.session_key) {
@@ -524,13 +548,19 @@ class ElasticKvMoeCoordinator {
   }
 
  private:
+  struct TargetEmptyCallback {
+    explicit TargetEmptyCallback(std::function<void()> callback) : invoke{std::move(callback)} {}
+    std::mutex mu;
+    std::function<void()> invoke;
+  };
+
   struct PoolState {
     bool expanded{false};
     bool reclaim_required{false};
     uint64_t pinned_reclaim_bytes{0};
     const void* session_key{nullptr};
     const void* target_key{nullptr};
-    std::function<void()> on_target_empty;
+    std::shared_ptr<TargetEmptyCallback> on_target_empty;
   };
 
   struct SessionState {

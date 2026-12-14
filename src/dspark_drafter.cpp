@@ -11,11 +11,18 @@
 namespace Generators {
 
 DsparkVmmCachePool::~DsparkVmmCachePool() {
+  ClearTargetEmptyCallback();
   // Free physical VMM pages before unregistering from ElasticKvMoeCoordinator so reclaimed MoE slabs
   // immediately observe the released VRAM.
   vmm_caches_.clear();
   if (elastic_coordinator_ && registered_with_coordinator_) {
     elastic_coordinator_->UnregisterPool(this);
+  }
+}
+
+void DsparkVmmCachePool::ClearTargetEmptyCallback() noexcept {
+  if (elastic_coordinator_) {
+    elastic_coordinator_->ClearTargetEmptyCallback(this);
   }
 }
 
@@ -116,10 +123,11 @@ void DsparkVmmCachePool::CheckPagesHealthy(const char* operation) {
 
 void DsparkVmmCachePool::EnsureBlocksMapped(size_t end_block, size_t cap_blocks,
                                             size_t pinned_tail_begin_block) {
-  if (!vmm_enabled_ || vmm_caches_.empty() || end_block <= mapped_vmm_blocks_) return;
+  if (!vmm_enabled_ || vmm_caches_.empty()) return;
   if (unhealthy_) {
     throw std::runtime_error("DSpark drafter VMM cache is unhealthy after a failed page unmap.");
   }
+  if (end_block <= mapped_vmm_blocks_) return;
   constexpr size_t kStep = ElasticKvMoeCoordinator::kGrowStepBlocks;
   const size_t target_blocks = std::min(
       cap_blocks, std::max(initial_vmm_blocks_, ((end_block + kStep - 1) / kStep) * kStep));

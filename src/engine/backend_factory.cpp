@@ -328,7 +328,8 @@ EngineDependencies CreateDecoderDependencies(std::shared_ptr<Model> model) {
   cache_manager->InitializeSnapshotCache(snapshot_cache);
   if (dflash2_drafter && dflash2_cache.prefix_reuse == DraftPrefixReuse::TargetBlocks &&
       cache_manager->PrefixCachingEnabled()) {
-    dflash2_drafter->UseTargetBlockTables(cache_manager->Snapshot().total_blocks, model.get());
+    dflash2_drafter->UseTargetBlockTables(
+        cache_manager->Snapshot().total_blocks, cache_manager->TargetCachePoolKey());
     dflash2_prefix_checkpoints_enabled = true;
   }
   auto scheduler = Scheduler::Create(model, cache_manager);

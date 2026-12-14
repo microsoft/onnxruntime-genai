@@ -6,6 +6,8 @@ Export Unsloth Inkling-2-Mini GGUF models (`UD-Q3_K_XL`, `UD-IQ4_XS`, `UD-Q4_K_M
 the DFlash 2 speculative drafter (`Inkling-2-Mini-DFlash2`), dual FP16/INT8 KV target graphs,
 standalone `embedding.onnx` (`GatherPacked` on CPU/GPU via GenAI deferred placement), and
 hardware-adaptive 256K (`262,144`) runtime profiles matching `build_package_exl3.py`.
+Exports are staged beside the destination; the previous package is replaced only after both
+targets, embedding, drafter, and metadata succeed. Outputs containing inputs are rejected.
 """
 
 from __future__ import annotations
@@ -15,6 +17,7 @@ import json
 import shutil
 import sys
 import time
+import uuid
 from pathlib import Path
 
 import torch
@@ -27,7 +30,9 @@ from build_package_gguf import (  # noqa: E402
     _shared_init_descriptor,
     build_cpu_embedding_onnx,
     build_target_onnx,
+    check_output_dir,
     link_or_copy_file,
+    replace_package_dir,
 )
 from dflash2_package_common import (  # noqa: E402
     DEFAULT_ROPE_MAX_POS,
@@ -54,13 +59,30 @@ def main() -> None:
     parser.add_argument("--rope-max-positions", type=int, default=DEFAULT_ROPE_MAX_POS)
     args = parser.parse_args()
     validate_rope_max_positions(args.rope_max_positions)
+    export_package(args)
 
-    t0 = time.perf_counter()
+
+def export_package(args) -> Path:
     out_dir = args.output.resolve()
+    inputs = [args.gguf.resolve(), args.dflash2_dir.resolve(), args.base_hf_dir.resolve(), args.kv_scales.resolve()]
+    if args.expert_profile is not None:
+        inputs.append(args.expert_profile.resolve())
+    check_output_dir(out_dir, inputs)
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    staging = out_dir.parent / f".{out_dir.name}.staging-{uuid.uuid4().hex}"
+    staging.mkdir()
+    try:
+        _export_contents(args, staging)
+        replace_package_dir(staging, out_dir)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    return out_dir
+
+
+def _export_contents(args, out_dir: Path) -> None:
+    t0 = time.perf_counter()
     gguf_src = args.gguf.resolve()
-    if out_dir in (gguf_src.parent, args.dflash2_dir.resolve(), args.base_hf_dir.resolve()):
-        raise ValueError(f"Output directory {out_dir} overlaps an input directory")
-    out_dir.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     gguf_name = gguf_src.name
@@ -166,6 +188,7 @@ def main() -> None:
     )
 
     manifest = {
+        "variant": "inkling2_gguf_dflash2",
         "format": "inkling2_gguf_dflash2",
         "gguf": gguf_name,
         "dflash2_dir": str(args.dflash2_dir.resolve()),

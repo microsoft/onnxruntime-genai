@@ -6,6 +6,9 @@ Follows recipe `Qwen-Qwen3.8-27B_cuda_q4_int8kv_cpu_embed_dflash2_int4.json`:
   - `model.onnx`: prepacked INT4 `MatMulNBits` (`block_size=32, weight_prepacked=1`, fused QKVRG),
     prepacked INT4 `QMoE` (`block_size=32, weights_prepacked=1, swiglu_fusion=1, activation_type="situ", routing_type="sigmoid"`),
     shared prepacked INT4 `lm_head`, and calibrated `INT8` per-channel KV cache (`kv_scales_int8_per_channel.json`).
+
+KV-scale reuse requires identical weight provenance, tokenizer assets, and requested calibration
+method, sequence length, and sequence count, including with --reuse-kv-scales.
 """
 
 from __future__ import annotations
@@ -127,12 +130,24 @@ def reusable_weights_provenance(package_dir: Path | None, expected: dict[str, An
     return cached if cached == expected else None
 
 
+def tokenizer_fingerprint(tokenizer_dir: Path) -> str:
+    digest = hashlib.sha256()
+    for name in ("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "added_tokens.json"):
+        path = tokenizer_dir / name
+        digest.update(name.encode("utf-8") + b"\0")
+        digest.update(path.read_bytes() if path.is_file() else b"<missing>")
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
 def kv_scales_provenance(
-    weights: dict[str, Any], *, calib_method: str, calib_seq_len: int, calib_num_seqs: int
+    weights: dict[str, Any], *, calib_method: str, calib_seq_len: int, calib_num_seqs: int,
+    tokenizer_hash: str | None = None,
 ) -> dict[str, Any]:
     return {
         "weights": weights,
         "quant_type": "int8_per_channel",
+        "tokenizer_fingerprint": tokenizer_hash,
         "calibration": {"method": calib_method, "seq_len": calib_seq_len, "num_seqs": calib_num_seqs},
     }
 
@@ -1711,7 +1726,8 @@ def export_int4_int8kv_package(
 
     weights_now = read_provenance(out_dir, WEIGHTS_PROVENANCE_FILE, "weights_provenance")
     expected_kv = kv_scales_provenance(
-        weights_now, calib_method=calib_method, calib_seq_len=calib_seq_len, calib_num_seqs=calib_num_seqs
+        weights_now, calib_method=calib_method, calib_seq_len=calib_seq_len, calib_num_seqs=calib_num_seqs,
+        tokenizer_hash=tokenizer_fingerprint(out_dir),
     )
     scales_path = out_dir / "kv_scales_int8_per_channel.json"
     # KV scales are calibrated against specific weights; reuse them only when that provenance matches.
@@ -1722,14 +1738,12 @@ def export_int4_int8kv_package(
         cached_kv = read_provenance(cached_pkg, KV_SCALES_PROVENANCE_FILE, "kv_scale_provenance")
         if (
             (cached_pkg / scales_path.name).is_file()
-            and isinstance(cached_kv, dict)
-            and cached_kv.get("weights") == weights_now
-            and cached_kv.get("quant_type") == expected_kv["quant_type"]
+            and cached_kv == expected_kv
         ):
             shutil.copy2(cached_pkg / scales_path.name, scales_path)
             kv_provenance = cached_kv
         else:
-            print(f"Not reusing KV scales from {cached_pkg}: they were calibrated for different weights", flush=True)
+            print(f"Not reusing KV scales from {cached_pkg}: weights, tokenizer, or calibration settings differ", flush=True)
     if kv_provenance is None:
         scales_path.unlink(missing_ok=True)
         print(f"=== Step 2/3: Calibrating INT8 per-channel KV scales ({calib_method}, {calib_num_seqs}x{calib_seq_len}) ===", flush=True)

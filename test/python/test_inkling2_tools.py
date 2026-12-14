@@ -671,13 +671,15 @@ def test_gguf_export_rejects_outputs_holding_inputs_and_replaces_only_after_succ
     assert sorted(p.name for p in tmp_path.iterdir()) == ["foreign", "gguf", "hf", "pkg"]
 
 
+@pytest.mark.parametrize("change", ["unchanged", "tokenizer", "method", "seq_len", "num_seqs"])
 def test_int4_reuse_requires_matching_checkpoint_quantization_packing_and_scale_provenance(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str,
 ):
     bpi = _load_tool_module("inkling2_bpi_provenance", "build_package_int4.py")
     hf = tmp_path / "hf"
     hf.mkdir()
     (hf / "config.json").write_text("{}", encoding="utf-8")
+    (hf / "tokenizer.json").write_text('{"model": {"vocab": {"a": 0}}}', encoding="utf-8")
     shard = hf / "model-00001-of-00001.safetensors"
     shard.write_bytes(b"A" * 64)
     fingerprint = bpi.checkpoint_fingerprint(hf)
@@ -732,9 +734,8 @@ def test_int4_reuse_requires_matching_checkpoint_quantization_packing_and_scale_
 
     def fake_build_target(hf_dir, st, out_dir, device, *, kv_scales, cached_weights_dir, provenance, **kwargs):
         weights_sources.append(cached_weights_dir)
-        if bpi.reusable_weights_provenance(cached_weights_dir, provenance) is None:
-            (out_dir / "model.onnx.data").write_bytes(b"fresh weights")
-            bpi.write_provenance(out_dir, bpi.WEIGHTS_PROVENANCE_FILE, provenance)
+        (out_dir / "model.onnx.data").write_bytes(b"fresh weights")
+        bpi.write_provenance(out_dir, bpi.WEIGHTS_PROVENANCE_FILE, provenance)
         return {}, [], {}
 
     def fake_embedding(st, out_dir):
@@ -770,6 +771,81 @@ def test_int4_reuse_requires_matching_checkpoint_quantization_packing_and_scale_
     assert manifest["weights_provenance"] == expected
     assert manifest["kv_scale_provenance"]["weights"] == expected
     assert (cache / "model.onnx.data").read_bytes() == b"stale weights"
+
+    # Cache and local-output reuse must both compare the complete calibration identity.
+    bpi.write_provenance(cache, bpi.KV_SCALES_PROVENANCE_FILE, manifest["kv_scale_provenance"])
+    calibration_settings = {}
+    if change == "tokenizer":
+        (hf / "tokenizer.json").write_text('{"model": {"vocab": {"b": 0}}}', encoding="utf-8")
+    elif change == "method":
+        calibration_settings["calib_method"] = "percentile"
+    elif change == "seq_len":
+        calibration_settings["calib_seq_len"] = 512
+    elif change == "num_seqs":
+        calibration_settings["calib_num_seqs"] = 12
+    for local in (False, True):
+        if not local:
+            (out / "kv_scales_int8_per_channel.json").unlink()
+        else:
+            bpi.write_provenance(out, bpi.KV_SCALES_PROVENANCE_FILE, manifest["kv_scale_provenance"])
+        before = len(calibrations)
+        bpi.export_int4_int8kv_package(
+            hf, out, ort_lib_dir="", plugin_dll="", cached_pkg_dir=cache, reuse_kv_scales=True,
+            **settings, **calibration_settings,
+        )
+        assert len(calibrations) == before + (change != "unchanged")
+
+
+def test_dflash2_export_publishes_target_and_drafter_transactionally(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    pytest.importorskip("torch")
+    safetensors_stub = ModuleType("safetensors")
+    safetensors_stub.safe_open = None
+    monkeypatch.setitem(sys.modules, "safetensors", safetensors_stub)
+    tool = _load_tool_module("inkling2_gguf_dflash2_transaction", "build_package_gguf_dflash2.py")
+    out = tmp_path / "package"
+    out.mkdir()
+    (out / "package_manifest.json").write_text('{"format": "inkling2_gguf_dflash2"}', encoding="utf-8")
+    (out / "model.onnx").write_bytes(b"old target")
+    (out / "dflash2.onnx").write_bytes(b"old drafter")
+    hf = tmp_path / "hf"
+    draft = tmp_path / "draft"
+    hf.mkdir()
+    draft.mkdir()
+    args = SimpleNamespace(
+        output=out, gguf=tmp_path / "target.gguf", base_hf_dir=hf, dflash2_dir=draft,
+        kv_scales=tmp_path / "scales.json", expert_profile=None,
+    )
+    args.gguf.write_bytes(b"gguf")
+    args.kv_scales.write_text("{}", encoding="utf-8")
+    writes = []
+
+    def contents(options, staging):
+        writes.append(staging)
+        (staging / "model.onnx").write_bytes(b"new target")
+        if fail:
+            raise RuntimeError("drafter failed")
+        (staging / "dflash2.onnx").write_bytes(b"new drafter")
+        (staging / "package_manifest.json").write_text('{"variant": "inkling2_gguf_dflash2"}', encoding="utf-8")
+
+    monkeypatch.setattr(tool, "_export_contents", contents)
+    for input_path in (args.gguf, hf, draft, args.kv_scales):
+        original = args.output
+        args.output = input_path if input_path.is_dir() else input_path.parent
+        with pytest.raises(ValueError, match="contains input"):
+            tool.export_package(args)
+        args.output = original
+    assert not writes
+    fail = True
+    with pytest.raises(RuntimeError, match="drafter failed"):
+        tool.export_package(args)
+    assert (out / "model.onnx").read_bytes() == b"old target"
+    assert (out / "dflash2.onnx").read_bytes() == b"old drafter"
+    assert not writes[-1].exists()
+    fail = False
+    assert tool.export_package(args) == out.resolve()
+    assert (out / "model.onnx").read_bytes() == b"new target"
+    assert (out / "dflash2.onnx").read_bytes() == b"new drafter"
+    assert not writes[-1].exists()
 
 
 def test_dflash2_rejects_same_width_permuted_target_taps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

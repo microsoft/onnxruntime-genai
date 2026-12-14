@@ -49,6 +49,7 @@ class DsparkVmmCachePool {
   // Associates this drafter (whether VMM-backed full-attention or ring-backed) with the target
   // session's ElasticKvMoeCoordinator readiness state.
   void BindSession(DeviceInterface* kv_device, const void* session_key);
+  void ClearTargetEmptyCallback() noexcept;
 
   // Grows VMM physical mappings in 32-block increments up to `end_block` (clamped to `cap_blocks`),
   // synchronizing the device stream before rolling back on allocation failure.

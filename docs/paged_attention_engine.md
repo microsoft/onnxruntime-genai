@@ -107,6 +107,17 @@ sampling continues from the Request's current CPU or device stream.
 
 The paged KV cache makes this practical. A request does not need one large contiguous cache allocation sized for its maximum sequence length. It owns a block table that points to smaller physical KV-cache blocks. Blocks are added as the sequence grows and returned to the pool when the request leaves the engine.
 
+CUDA VMM demand-paged pools fail closed after an incomplete trim, including when a later
+request fits below the previously mapped block count. Target and DSpark pools both check health
+before reusing that count. Failed mapping cleanup is fatal, not retryable capacity pressure:
+the pool retains each allocation's handle and mapped/unmapped cleanup phase until release
+succeeds. Teardown can retry a handle release without unmapping its address twice.
+
+Elastic reclaim-floor reductions and pool removal take the same device-wide lease as mapping,
+so expert memory cannot expand into memory another pool is still mapping. Target-empty
+notifications identify the Engine's cache pool, not its shared Model. Drafter teardown detaches
+its notification and waits for in-flight callbacks before destroying callback-accessible state.
+
 At a high level, one dynamic engine step is:
 
 ```text

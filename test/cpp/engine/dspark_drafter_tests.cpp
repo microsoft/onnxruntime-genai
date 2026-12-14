@@ -114,14 +114,16 @@ struct MockDsparkCudaDevice final : DeviceInterface {
       }
     }
   }
-  bool VmmMapPage(void* /*va*/, size_t /*bytes*/, uint64_t& out_handle) override {
+  bool VmmMapPage(void* /*va*/, size_t /*bytes*/, VmmPage& page) override {
     ++live_pages;
-    out_handle = next_handle++;
+    page = {next_handle++, true};
     return true;
   }
-  bool VmmUnmapPage(void* /*va*/, size_t /*bytes*/, uint64_t h) noexcept override {
-    if (h == 0) return false;
+  bool VmmUnmapPage(void* /*va*/, size_t /*bytes*/, VmmPage& page) noexcept override {
+    if (page.handle == 0) return false;
+    if (fail_unmap || ++unmap_calls == fail_on_unmap_call) return false;
     if (live_pages > 0) --live_pages;
+    page = {};
     return true;
   }
   bool HasElasticMoeReclaimApi() const noexcept override { return true; }
@@ -136,6 +138,9 @@ struct MockDsparkCudaDevice final : DeviceInterface {
   size_t total_vram{16ULL << 30};
   bool fail_sync{false};
   bool fail_zero{false};
+  bool fail_unmap{false};
+  size_t unmap_calls{0};
+  size_t fail_on_unmap_call{0};
   size_t sync_calls{0};
   size_t live_pages{0};
   uint64_t next_handle{1};
@@ -281,6 +286,26 @@ TEST(DsparkDrafterTest, ResetStopsWhenSynchronizeFailsAndSurfacesZeroFailure) {
 
   pool.ResetAndZero(/*uses_target_block_tables=*/false, 0, caches);
   EXPECT_EQ(key_bytes[0], 0);
+}
+
+TEST(DsparkDrafterTest, FailedTrimRejectsRequestsBelowPreviousMappedCount) {
+  ScopedTestEnv enabled("ORT_GENAI_PAGED_VMM_KV", "1");
+  ScopedTestEnv initial("ORT_GENAI_PAGED_VMM_INIT_BLOCKS", "4");
+  MockDsparkCudaDevice dev;
+  auto cfg = MakeDsparkPoolConfig();
+  DsparkVmmCachePool pool;
+  std::vector<std::string> inputs, outputs;
+  std::vector<std::unique_ptr<Tensor>> caches;
+  pool.Allocate(&dev, cfg, cfg.model.dflash2, 64, 256, 0,
+                ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8, inputs, outputs, caches);
+  pool.EnsureBlocksMapped(40, 64, 64);
+  const auto expanded = dev.live_pages;
+  dev.fail_on_unmap_call = dev.unmap_calls + 2;
+  pool.ShrinkOnLastRequestClosed(false);
+  EXPECT_LT(dev.live_pages, expanded);
+  ASSERT_FALSE(pool.Healthy());
+  EXPECT_THROW(pool.EnsureBlocksMapped(4, 64, 64), std::runtime_error);
+  dev.fail_unmap = false;
 }
 
 TEST(DsparkDrafterTest, RingDrafterSessionBindingAdvancesWarmupWithoutOwningVmmPages) {

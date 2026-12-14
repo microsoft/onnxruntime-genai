@@ -805,11 +805,11 @@ PagedKeyValueCache::~PagedKeyValueCache() {
 void PagedKeyValueCache::EnsureVmmBlocksMapped(size_t end_block) {
   if (!vmm_enabled_ || vmm_tensors_.empty()) return;
   end_block = std::min(end_block, block_pool_->Capacity());
-  if (end_block <= mapped_vmm_blocks_) return;
   if (vmm_unhealthy_) {
     throw std::runtime_error(
         "The VMM paged KV cache could not restore its page accounting after an earlier failure and cannot grow.");
   }
+  if (end_block <= mapped_vmm_blocks_) return;
   constexpr size_t kStep = ElasticKvMoeCoordinator::kGrowStepBlocks;
   const size_t rounded_blocks = std::min(
       block_pool_->Capacity(),
@@ -924,7 +924,7 @@ void PagedKeyValueCache::OnHighWaterBlocksChanged(size_t high_water_blocks) noex
   if (high_water_blocks == 0 && vmm_grown_since_empty_) {
     vmm_grown_since_empty_ = false;
     if (elastic_coordinator_) {
-      elastic_coordinator_->NotifyTargetPoolEmpty(model_.get());
+      elastic_coordinator_->NotifyTargetPoolEmpty(this);
     }
   }
 }
