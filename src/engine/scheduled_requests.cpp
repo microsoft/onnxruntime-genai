@@ -20,11 +20,74 @@
 #include <numeric>
 #include <sstream>
 
+#if defined(__APPLE__) && defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 namespace Generators {
 
 ScheduledRequests::~ScheduledRequests() = default;
 ScheduledRequests::ScheduledRequests(ScheduledRequests&&) noexcept = default;
 ScheduledRequests& ScheduledRequests::operator=(ScheduledRequests&&) noexcept = default;
+
+int32_t HostVerificationArgMax(std::span<const float> scores) {
+  if (scores.empty()) {
+    return 0;
+  }
+#if defined(__APPLE__) && defined(__aarch64__)
+  if (scores.size() >= 16) {
+    // Keep the first maximum, including signed-zero ties, and match the scalar `best < x` NaN
+    // rules: if scores[0] is NaN then no subsequent comparison is true, so index 0 wins.
+    if (std::isnan(scores[0])) {
+      return 0;
+    }
+    const float32x4_t initial = vdupq_n_f32(scores[0]);
+    float32x4_t a = initial, b = initial, c = initial, d = initial;
+    const auto select_larger = [](float32x4_t best, const float* values) {
+      const auto next = vld1q_f32(values);
+      return vbslq_f32(vcgtq_f32(next, best), next, best);
+    };
+    const size_t vector_end = (scores.size() / 16) * 16;
+    for (size_t i = 0; i < vector_end; i += 16) {
+      a = select_larger(a, scores.data() + i);
+      b = select_larger(b, scores.data() + i + 4);
+      c = select_larger(c, scores.data() + i + 8);
+      d = select_larger(d, scores.data() + i + 12);
+    }
+    float maximum = vmaxnmvq_f32(vmaxnmq_f32(vmaxnmq_f32(a, b), vmaxnmq_f32(c, d)));
+    for (size_t i = vector_end; i < scores.size(); ++i) {
+      if (scores[i] > maximum) {
+        maximum = scores[i];
+      }
+    }
+    const float32x4_t broadcast = vdupq_n_f32(maximum);
+    for (size_t i = 0; i < vector_end; i += 4) {
+      const auto equal = vceqq_f32(vld1q_f32(scores.data() + i), broadcast);
+      if (vmaxvq_u32(equal) != 0) {
+        for (size_t lane = 0; lane < 4; ++lane) {
+          if (scores[i + lane] == maximum) {
+            return static_cast<int32_t>(i + lane);
+          }
+        }
+      }
+    }
+    return static_cast<int32_t>(
+        std::find(scores.begin() + static_cast<std::ptrdiff_t>(vector_end), scores.end(), maximum) -
+        scores.begin());
+  }
+#endif
+  // Explicit `best < x` scan rather than std::max_element so NaN inputs have well-defined
+  // behavior across all STL implementations (strict weak ordering is violated by NaN).
+  size_t best_index = 0;
+  float best_value = scores[0];
+  for (size_t i = 1; i < scores.size(); ++i) {
+    if (best_value < scores[i]) {
+      best_value = scores[i];
+      best_index = i;
+    }
+  }
+  return static_cast<int32_t>(best_index);
+}
 
 TargetTokenSelection BuildTopKTargetSelection(
     std::span<const int32_t> tokens, std::span<const float> scores,
@@ -475,9 +538,7 @@ std::vector<DeviceSpan<float>> ScheduledRequests::SelectSampledRows(
       const auto row_values = rows_share_buffer
                                   ? verify_rows[row].CpuSpan()
                                   : verify_rows[row].CopyDeviceToCpu();
-      row_argmax[row] = static_cast<int32_t>(
-          std::max_element(row_values.begin(), row_values.end()) -
-          row_values.begin());
+      row_argmax[row] = HostVerificationArgMax(row_values);
     }
     verification_rows_downloaded = true;
   }
