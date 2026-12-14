@@ -5294,7 +5294,7 @@ Qwen38TargetBudget ResolveQwen38TargetBudget(
                                    : context_tier) {
       const int64_t exported_kv_capacity =
           target_limits && target_limits->exported_kv_capacity > 0 ? target_limits->exported_kv_capacity
-                                                                 : kLegacySymbolicKvCapacity;
+                                                                   : kLegacySymbolicKvCapacity;
       const int64_t rotary_positions = target_limits ? target_limits->rotary_positions : 0;
       const int64_t requested_context = std::max(1, requested->kv_capacity - kQwen38GraphIdMaxRows);
       if (requested->kv_capacity > exported_kv_capacity || (rotary_positions > 0 && requested_context > rotary_positions)) {
