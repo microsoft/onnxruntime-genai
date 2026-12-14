@@ -24,6 +24,7 @@ class ThreadPool;
 void Cast(OrtValue& input, std::unique_ptr<OrtValue>& output, DeviceInterface& device, ONNXTensorElementDataType type);
 void CheckResult(extError_t error);
 void EnsureDeviceOrtInit(DeviceInterface& device, const Config& config);
+void ApplyRunOption(OrtRunOptions& run_options, const char* key, const char* value);
 void ApplySessionOptionsFromConfig(
     const Config& config,
     const Config::SessionOptions& config_session_options,
@@ -120,7 +121,7 @@ struct State {
 
  protected:
   void Run(OrtSession& session, bool graph_capture_this_run = false, int graph_capture_length = 1,
-           int graph_capture_variant = 0);
+           int graph_capture_variant = 0, OrtIoBinding* binding = nullptr);
   int GraphIdForLength(int graph_capture_length, int graph_capture_variant);
   bool first_run_{true};
 
@@ -171,6 +172,7 @@ struct Model : std::enable_shared_from_this<Model>, LeakChecked<Model>, External
   std::shared_ptr<MultiModalProcessor> CreateMultiModalProcessor() const;
 
   virtual std::unique_ptr<State> CreateState(DeviceSpan<int32_t> sequence_lengths, const GeneratorParams& params) const = 0;
+  virtual OrtSession* GetVisionSession() const { return nullptr; }
 
   std::unique_ptr<OrtValue> ExpandInputs(std::unique_ptr<OrtValue>& input, int num_beams) const;
 
@@ -185,7 +187,17 @@ struct Model : std::enable_shared_from_this<Model>, LeakChecked<Model>, External
 
   std::unique_ptr<Config> config_;
   std::unique_ptr<OrtSessionOptions> session_options_;
+  // The shared allocations this model holds: one per shared initializer descriptor, in the order the sessions add
+  // them (the decoder's first), each shared with every model naming the same file range; and GGUF files and tensors.
   std::vector<std::shared_ptr<void>> shared_initializer_entries_;
+  // Each descriptor's and shared GGUF mapping's view of its allocation, with the shape its own session declares (ORT
+  // keeps a pointer to it).
+  std::vector<std::unique_ptr<OrtValue>> shared_initializer_views_;
+  std::vector<std::unique_ptr<OrtValue>> gguf_external_values_;
+  // Device allocations of GGUF tensors registered with "share": true. Models on the same device that map the same
+  // tensor bytes as the same data type hold the same allocation, as do shared initializer descriptors of those bytes.
+  std::vector<DeviceSpan<uint8_t>> gguf_shared_device_data_;
+  std::optional<size_t> device_memory_budget_initial_free_bytes_;
 
   DeviceInterface* p_device_{};          // The device we're running on (matches device_type_) used for things that work the same on all devices
   DeviceInterface* p_device_inputs_{};   // For some model inputs, the device might be the CPU device (all but KV cache currently for WebGPU and DML)
@@ -222,7 +234,12 @@ struct Model : std::enable_shared_from_this<Model>, LeakChecked<Model>, External
  protected:
   std::shared_ptr<ThreadPool> GetOrCreatePreprocessingThreadPool() const;
   void CreateSessionOptions();
-  void AddSharedInitializers();
+  void AddSharedInitializers();  // The decoder's, on the model's device
+  // Points the named initializers of the session built from `session_options` at one copy of their bytes on
+  // `device`, shared by every session (of any model in the process) that names the same file range.
+  void AddSharedInitializers(const std::vector<Config::Model::SharedInitializer>& initializers,
+                             OrtSessionOptions& session_options, DeviceInterface& device);
+  void AddGgufInitializers(OrtSessionOptions& session_options);
 
   std::map<std::string, std::unique_ptr<OrtSessionOptions>> pipeline_session_options_;
 };

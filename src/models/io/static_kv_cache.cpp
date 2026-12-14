@@ -90,6 +90,18 @@ int64_t DetectAndConfigureFixedKvShape(const SessionInfo& session_info,
 int GetWindowedKeyValueCacheSize(const Model& model, const Config::Search& search, int max_length) {
   if (!CanUseTopLevelDeviceKeyValueCachePolicy(model))
     return 0;
+
+  // A window that is at least as long as the model's context can never evict anything, so the graph
+  // attends over the whole sequence. The builder exports such models as full attention (see
+  // test_phi3_window_longer_than_the_context_uses_full_attention), and newer exports omit
+  // sliding_window entirely. Packages exported earlier still carry it (e.g. Phi-4-mini with
+  // window_size 262144 and no layers), and sizing their cache to the window rather than to
+  // max_length would allocate hundreds of thousands of slots per layer. Treat them as unwindowed.
+  const auto& sliding_window = model.config_->model.decoder.sliding_window;
+  const int context_length = model.config_->model.context_length;
+  if (sliding_window.has_value() && context_length > 0 && sliding_window->window_size >= context_length)
+    return 0;
+
   return model.p_device_kvcache_->GetWindowedKeyValueCacheSize(
       model.config_->model.decoder, search, max_length);
 }
@@ -336,10 +348,13 @@ DefaultKeyValueCacheBase::DefaultKeyValueCacheBase(State& state)
         }
       }
       // Set shape_[2] to max of all layer shapes for RewindTo bounds checking
-      shape_[2] = max_length;
+      shape_[2] = std::max(max_length, windowed_cache_size);
     } else {
       // Uniform sliding window allocation (backward compatibility)
       shape_[2] = windowed_cache_size;
+      for (auto& layer_shape : layer_shapes_) {
+        layer_shape[2] = windowed_cache_size;
+      }
     }
   } else if (past_present_share_buffer_) {
     // For fixed kv-cache models the cache size comes from the model graph,

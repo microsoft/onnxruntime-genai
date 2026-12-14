@@ -4,12 +4,17 @@
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import json
 import logging
 import os
 import re
 import shutil
+import struct
+import sys
 import tempfile
+import tracemalloc
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -76,6 +81,160 @@ def test_requested_timestamps_reject_invalid_model_config(test_data_path, model_
     config = og.Config(model_path)
     with pytest.raises(RuntimeError, match=reason):
         config.overlay(json.dumps({"model": {"type": model_type, "timestamp_level": "word", **timing}}))
+
+
+@pytest.fixture
+def asr_example(monkeypatch):
+    examples_path = Path(__file__).resolve().parents[2] / "examples" / "python"
+    monkeypatch.syspath_prepend(os.fspath(examples_path))
+    spec = importlib.util.spec_from_file_location("model_asr_example", examples_path / "model-asr.py")
+    assert spec is not None and spec.loader is not None
+    example = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(example)
+    return example
+
+
+@pytest.mark.parametrize("use_segments", [False, True])
+def test_asr_example_formats_empty_results(test_data_path, asr_example, use_segments):
+    model_path = os.fspath(Path(test_data_path) / "models" / "hf-internal-testing" / "tiny-random-gpt2-fp32")
+    model = og.Model(model_path)
+    generator = og.Generator(model, og.GeneratorParams(model))
+    postprocessor = og.ASRPostProcessor(generator)
+    postprocessor.finalize()
+    result = postprocessor.get_next_results()[0]
+    assert isinstance(result, og.ASRPostProcessorResult)
+    assert asr_example.format_timestamp_records(result, use_segments) == ""
+    postprocessor.reset()
+    postprocessor.finalize()
+    for result in postprocessor.get_next_results():
+        assert asr_example.format_timestamp_records(result, use_segments) == ""
+
+
+def test_asr_example_decodes_all_generated_results(test_data_path, asr_example, capsys):
+    model_path = os.fspath(Path(test_data_path) / "models" / "hf-internal-testing" / "tiny-random-gpt2-fp32")
+    model = og.Model(model_path)
+    params = og.GeneratorParams(model)
+    params.set_search_options(max_length=10)
+    generator = og.Generator(model, params)
+    prompt = np.array([[0, 0, 0, 52]], dtype=np.int32)
+    generator.append_tokens(prompt)
+    postprocessor = og.ASRPostProcessor(generator)
+    transcript = asr_example.decode_tokens(generator, postprocessor, "off", [])
+    tokenizer = og.Tokenizer(model)
+    plain = tokenizer.create_stream()
+    expected = "".join(plain.decode(int(token_id)) for token_id in generator.get_sequence(0)[prompt.size:])
+    assert transcript == expected
+    assert capsys.readouterr().out == expected
+
+
+@pytest.mark.parametrize(
+    "timestamp_level,use_vad",
+    [("off", False), ("word", False), ("segment", False), ("all", False), ("all", True)],
+)
+def test_asr_example_formats_speech_timestamps(test_data_path, asr_example, timestamp_level, use_vad):
+    model_path = os.getenv("NEMOTRON_STREAMING_MODEL_PATH") or os.fspath(
+        Path(test_data_path) / "models" / "nemotron-speech-streaming"
+    )
+    audio_path = Path(test_data_path) / "audios" / "jfk.flac"
+    if not Path(model_path).is_dir() or not audio_path.is_file():
+        pytest.skip("Nemotron streaming model and JFK audio are required")
+
+    config = og.Config(model_path)
+    config.clear_providers()
+    config.overlay(
+        json.dumps(
+            {
+                "model": {
+                    "timestamp_level": timestamp_level,
+                    "encoder": {"session_options": {"provider_options": []}},
+                    "decoder": {"session_options": {"provider_options": []}},
+                    "joiner": {"session_options": {"provider_options": []}},
+                }
+            }
+        )
+    )
+    model = og.Model(config)
+    processor = og.StreamingProcessor(model)
+    processor.set_option("use_vad", "true" if use_vad else "false")
+    tokenizer = og.Tokenizer(model)
+    plain_stream = tokenizer.create_stream()
+    generator = og.Generator(model, og.GeneratorParams(model))
+    postprocessor = og.ASRPostProcessor(generator)
+    sample_rate, chunk_samples, _ = asr_example.load_config(model_path)
+    audio = asr_example.load_audio(audio_path, sample_rate)[: 2 * sample_rate]
+    if use_vad:
+        audio = np.concatenate((np.zeros(4 * sample_rate, dtype=np.float32), audio))
+
+    words = []
+    segments = []
+    word_start_times = []
+    text_fragments = []
+    skipped_chunks = 0
+
+    def process_result(result):
+        timestamps = result.timestamp_result
+        if timestamp_level == "off":
+            assert timestamps is None
+            assert asr_example.format_timestamp_records(result, False) == ""
+            assert asr_example.format_timestamp_records(result, True) == ""
+            return
+        word_records = timestamps.words
+        segment_records = timestamps.segments
+        for record in [*word_records, *segment_records]:
+            assert all(isinstance(bound, int) for bound in record.time_interval)
+        assert asr_example.format_timestamp_records(result, False) == "".join(
+            f"[{word.time_interval[0]} - {word.time_interval[1]}]{word.text.strip()} "
+            for word in word_records
+        )
+        assert asr_example.format_timestamp_records(result, True) == "".join(
+            f"[{segment.time_interval[0]} - {segment.time_interval[1]}]"
+            f"{'' if segment.text[:1].isspace() else ' '}{segment.text}"
+            for segment in segment_records
+        )
+        words.extend(word.text for word in word_records)
+        segments.extend(segment.text for segment in segment_records)
+        word_start_times.extend(word.time_interval[0] for word in word_records)
+
+    def decode_inputs(inputs):
+        generator.set_inputs(inputs)
+        while not generator.is_done():
+            generator.generate_next_token()
+            text = "".join(plain_stream.decode(int(token_id)) for token_id in generator.get_next_tokens())
+            postprocessor.process_next()
+            step_results = postprocessor.get_next_results()
+            assert "".join(result.text for result in step_results) == text
+            text_fragments.append(text)
+            for result in step_results:
+                process_result(result)
+
+    for offset in range(0, len(audio), chunk_samples):
+        inputs = processor.process(audio[offset : offset + chunk_samples])
+        if inputs is None:
+            skipped_chunks += 1
+            continue
+        decode_inputs(inputs)
+
+    inputs = processor.flush()
+    if inputs is not None:
+        decode_inputs(inputs)
+
+    postprocessor.finalize()
+    for result in postprocessor.get_next_results():
+        assert result.text == ""
+        process_result(result)
+    transcript = "".join(text_fragments)
+    assert transcript.strip()
+    if timestamp_level in ("word", "all"):
+        assert "".join(words) == transcript
+    if timestamp_level in ("segment", "all"):
+        assert "".join(segments) == transcript
+    if use_vad:
+        assert skipped_chunks > 0
+        assert word_start_times[0] >= 3000
+    postprocessor.finalize()
+    for result in postprocessor.get_next_results():
+        assert asr_example.format_timestamp_records(result, False) == ""
+        assert asr_example.format_timestamp_records(result, True) == ""
 
 
 def test_asr_postprocessor_results_are_borrowed_and_reads_are_repeatable(test_data_path):
@@ -467,6 +626,22 @@ def test_rewind(test_data_path, relative_model_path):
     assert np.array_equal(expected_sequence, generator.get_sequence(0))
 
 
+def test_rewind_into_full_prompt(test_data_path):
+    model = og.Model(os.fspath(Path(test_data_path) / "models" / "hf-internal-testing" / "tiny-random-gpt2-fp32"))
+    search_params = og.GeneratorParams(model)
+    search_params.set_search_options(do_sample=False, max_length=10)
+    generator = og.Generator(model, search_params)
+    prompt = np.array([0, 0, 195, 731, 731, 114, 114, 114, 114, 114], dtype=np.int32)
+    generator.append_tokens(prompt[np.newaxis, :])
+    assert generator.is_done()
+    generator.rewind_to(9)
+
+    # Replaying the last prompt token fills the sequence again, so the token sampled after it is not added.
+    generator.generate_next_token()
+    assert generator.is_done()
+    assert np.array_equal(prompt, generator.get_sequence(0))
+
+
 @pytest.mark.parametrize("stop_at_eos", [False, True])
 @pytest.mark.parametrize(
     "relative_model_path",
@@ -541,6 +716,180 @@ def test_append_tokens_after_generation_with_guidance(test_data_path):
         generator.generate_next_token()
     answer = tokenizer.decode(generator.get_sequence(0)[prompt.shape[1] :])
     assert re.fullmatch(pattern, answer), answer
+
+
+def _new_ff_tokens_generator(test_data_path, device, pattern):
+    # The CUDA copies of the tiny GPT-2 model have no tokenizer files, which guidance needs.
+    config = og.Config(os.fspath(Path(test_data_path) / "models" / "hf-internal-testing" / "tiny-random-gpt2-fp32"))
+    config.clear_providers()
+    if device != "cpu":
+        config.append_provider(device)
+    model = og.Model(config)
+    search_params = og.GeneratorParams(model)
+    search_params.set_search_options(do_sample=False, max_length=10)
+    search_params.set_guidance("regex", pattern, enable_ff_tokens=True)
+    try:
+        generator = og.Generator(model, search_params)
+    except RuntimeError as error:
+        if "guidance is unavailable" in str(error).lower():
+            pytest.skip("ONNX Runtime GenAI was built without guidance support")
+        raise
+    generator.append_tokens(np.array([[0, 0, 195, 731]], dtype=np.int32))
+    # The first step picks the digit; committing it to the grammar forces the words after it.
+    generator.generate_next_token()
+    return og.Tokenizer(model), generator
+
+
+ff_tokens_devices = ["cpu", "cuda"] if og.is_cuda_available() else ["cpu"]
+
+
+@pytest.mark.parametrize("device", ff_tokens_devices)
+@pytest.mark.parametrize("next_call", ["generate_next_token", "get_logits"])
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        # The forced words run past max_length.
+        r"[0-9] to the and of in is on that for it",
+        # The forced words fill the sequence, and the grammar still wants a digit after them.
+        r"[0-9] to the and of in[0-9]",
+    ],
+)
+def test_guidance_ff_tokens_stop_at_max_length(test_data_path, device, next_call, pattern):
+    tokenizer, generator = _new_ff_tokens_generator(test_data_path, device, pattern)
+    getattr(generator, next_call)()
+    assert generator.is_done()
+    sequence = generator.get_sequence(0)
+    assert len(sequence) == 10
+    assert re.fullmatch(r"[0-9] to the and of in", tokenizer.decode(sequence[4:]))
+
+
+@pytest.mark.parametrize("device", ff_tokens_devices)
+def test_guidance_ff_tokens_leave_no_room_for_append(test_data_path, device):
+    _, generator = _new_ff_tokens_generator(test_data_path, device, r"[0-9] to the and of in is on that for it")
+    # The append first runs the digit, and the words the grammar forces after it fill the sequence.
+    with pytest.raises(RuntimeError, match="exceeds max length"):
+        generator.append_tokens(np.array([[52]], dtype=np.int32))
+    assert generator.is_done()
+    assert len(generator.get_sequence(0)) == 10
+
+
+def _new_sliding_window_generator(directory, test_data_path, device, max_length, pattern=None):
+    # slide_inputs, as in Qualcomm AI Hub exports, pads every input to whole windows, here of 4 tokens.
+    source = Path(test_data_path) / "models" / "hf-internal-testing" / "tiny-random-gpt2-fp32"
+    config = json.loads((source / "genai_config.json").read_text())
+    vocab_size = config["model"]["vocab_size"]
+    window = {"window_size": 4, "slide_inputs": True}
+    config["model"].update(type="llama", decoder={"filename": "model.onnx", "sliding_window": window})
+    (directory / "genai_config.json").write_text(json.dumps(config))
+    for name in ("tokenizer.json", "tokenizer_config.json"):
+        shutil.copy(source / name, directory)
+    # The logits ignore the input and pick token 0 unless guidance masks it.
+    graph = onnx.helper.make_graph(
+        [
+            onnx.helper.make_node("Shape", ["input_ids"], ["input_shape"]),
+            onnx.helper.make_node("Concat", ["input_shape", "vocab_size"], ["logits_shape"], axis=0),
+            onnx.helper.make_node("Expand", ["row", "logits_shape"], ["logits"]),
+        ],
+        "sliding_window",
+        [onnx.helper.make_tensor_value_info("input_ids", onnx.TensorProto.INT32, ["batch", "sequence"])],
+        [onnx.helper.make_tensor_value_info("logits", onnx.TensorProto.FLOAT, ["batch", "sequence", vocab_size])],
+        [
+            onnx.helper.make_tensor("row", onnx.TensorProto.FLOAT, [vocab_size], np.eye(1, vocab_size)[0]),
+            onnx.helper.make_tensor("vocab_size", onnx.TensorProto.INT64, [1], [vocab_size]),
+        ],
+    )
+    opset = [onnx.helper.make_opsetid("", 17)]
+    onnx.save(onnx.helper.make_model(graph, opset_imports=opset, ir_version=10), directory / "model.onnx")
+
+    model_config = og.Config(os.fspath(directory))
+    model_config.clear_providers()
+    if device != "cpu":
+        model_config.append_provider(device)
+    model = og.Model(model_config)
+    search_params = og.GeneratorParams(model)
+    search_params.set_search_options(do_sample=False, max_length=max_length)
+    if pattern:
+        search_params.set_guidance("regex", pattern, enable_ff_tokens=True)
+    try:
+        return og.Tokenizer(model), og.Generator(model, search_params)
+    except RuntimeError as error:
+        if "guidance is unavailable" in str(error).lower():
+            pytest.skip("ONNX Runtime GenAI was built without guidance support")
+        raise
+
+
+@pytest.mark.parametrize("device", ff_tokens_devices)
+def test_sliding_window_append_counts_padding(tmp_path, test_data_path, device):
+    _, generator = _new_sliding_window_generator(tmp_path, test_data_path, device, 10)
+    with pytest.raises(RuntimeError, match="exceeds max length"):
+        generator.append_tokens(np.arange(1, 10, dtype=np.int32)[np.newaxis, :])  # padded to 12
+    assert len(generator.get_sequence(0)) == 0
+
+    generator.append_tokens(np.arange(1, 6, dtype=np.int32)[np.newaxis, :])  # padded to 8
+    while not generator.is_done():
+        generator.generate_next_token()
+    assert list(generator.get_sequence(0)[3:]) == [1, 2, 3, 4, 5, 0, 0]
+
+
+@pytest.mark.parametrize("device", ff_tokens_devices)
+@pytest.mark.parametrize("next_call", ["generate_next_token", "get_logits", "append_tokens"])
+@pytest.mark.parametrize(
+    "pattern,max_length,kept",
+    [
+        # The ten forced words pad to 12 with 7 slots left, so one window of four words is kept.
+        (r"[0-9] to the and of in is on that for it", 12, " to the and of"),
+        # " in" is dropped, so the digit the grammar wants after it must not be generated.
+        (r"[0-9] to the and of in[0-9]", 12, " to the and of"),
+        # With 3 slots left no window fits, and the append fails before the last token runs.
+        (r"[0-9] to the and of in is on that for it", 8, ""),
+    ],
+    ids=["ten-words", "words-then-digit", "no-window-left"],
+)
+def test_guidance_ff_tokens_stop_at_padded_max_length(
+    tmp_path, test_data_path, device, next_call, pattern, max_length, kept
+):
+    tokenizer, generator = _new_sliding_window_generator(tmp_path, test_data_path, device, max_length, pattern)
+    generator.append_tokens(np.array([[1, 2, 3, 4]], dtype=np.int32))
+    generator.generate_next_token()
+    if next_call == "append_tokens":
+        with pytest.raises(RuntimeError, match="exceeds max length"):
+            generator.append_tokens(np.array([[1]], dtype=np.int32))
+    else:
+        getattr(generator, next_call)()
+    sequence = generator.get_sequence(0)
+    if next_call != "generate_next_token":
+        # Dropped forced words end the generation like a stop token, so one more step adds nothing.
+        assert not generator.is_done()
+        generator.generate_next_token()
+        assert len(generator.get_sequence(0)) == len(sequence)
+    assert generator.is_done()
+    assert len(sequence) <= max_length
+    assert re.fullmatch("[0-9]" + kept, tokenizer.decode(sequence[4:]))
+
+
+@pytest.mark.parametrize("device", ff_tokens_devices)
+def test_guidance_append_counts_padding_before_running_last_token(tmp_path, test_data_path, device):
+    pattern = r"[0-9] to the and of in is on that for it"
+    _, generator = _new_sliding_window_generator(tmp_path, test_data_path, device, 12, pattern)
+    generator.append_tokens(np.array([[1, 2, 3, 4]], dtype=np.int32))
+    generator.generate_next_token()
+    # Five tokens pad to 8, which does not fit after 5, so the last token and its forced words stay out.
+    with pytest.raises(RuntimeError, match="exceeds max length"):
+        generator.append_tokens(np.arange(1, 6, dtype=np.int32)[np.newaxis, :])
+    assert len(generator.get_sequence(0)) == 5
+
+
+@pytest.mark.parametrize("device", ff_tokens_devices)
+def test_guidance_ff_tokens_fit_with_padding(tmp_path, test_data_path, device):
+    pattern = r"[0-9] to the and of in is on that for it"
+    tokenizer, generator = _new_sliding_window_generator(tmp_path, test_data_path, device, 20, pattern)
+    generator.append_tokens(np.array([[1, 2, 3, 4]], dtype=np.int32))
+    while not generator.is_done():
+        generator.generate_next_token()
+    # The ten forced words fill three windows after two pad tokens.
+    sequence = generator.get_sequence(0)
+    assert len(sequence) == 17
+    assert tokenizer.decode(sequence[7:]) == " to the and of in is on that for it"
 
 
 # Test Model Loading with No Chat Template
@@ -945,6 +1294,189 @@ def test_phi3v_preprocessing_multiple_images(test_data_path, relative_model_path
 
     prompt += " What is shown in this two images?\n<|end|>\n<|assistant|>\n"
     _ = processor(prompt, images=images)
+
+
+def _png(pixels):
+    """Encodes an (height, width, 3 or 4) uint8 array as a PNG, keeping alpha straight."""
+    height, width, channels = pixels.shape
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 2 if channels == 3 else 6, 0, 0, 0)
+    rows = b"".join(b"\x00" + pixels[y].tobytes() for y in range(height))
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
+
+
+def _phi3v_outputs(processor, images, count=1):
+    image_tags = "".join(f"<|image_{i + 1}|>\n" for i in range(count))
+    outputs = processor(f"<|user|>\n{image_tags}Describe.\n<|end|>\n<|assistant|>\n", images=images)
+    names = outputs.keys()
+    return {name: (outputs[name].as_numpy().shape, outputs[name].as_numpy().tobytes()) for name in names}
+
+
+@pytest.fixture(scope="module")
+def phi3v_processor(request):
+    model_path = Path(request.config.getoption("--test_models")).parent / "models" / "phi3-v"
+    return og.Model(os.fspath(model_path)).create_multimodal_processor()
+
+
+@pytest.mark.parametrize("size", [(1, 1), (17, 33), (33, 17), (481, 641)])
+@pytest.mark.parametrize(
+    "pixel_format, alpha", [("RGB8", None), ("RGBA8", "straight"), ("BGRA8", "straight"), ("BGRA8", "opaque")]
+)
+def test_images_from_pixels_match_png(phi3v_processor, size, pixel_format, alpha):
+    rng = np.random.default_rng(sum(size))
+    rgba = rng.integers(0, 256, (*size, 4), dtype=np.uint8)
+    rgba[0, 0, 3] = 0  # alpha is dropped, so RGB under transparent pixels survives too
+    if alpha == "opaque":
+        rgba[..., 3] = 255
+    # The reference is an opaque PNG of the colour channels, which every PNG decoder reads the same way.
+    expected = _phi3v_outputs(phi3v_processor, og.Images.open_bytes(_png(np.ascontiguousarray(rgba[..., :3]))))
+
+    source = {"RGB8": rgba[..., :3], "RGBA8": rgba, "BGRA8": rgba[..., [2, 1, 0, 3]]}[pixel_format]
+    padded = np.zeros((size[0], size[1] + 5, source.shape[2]), dtype=np.uint8)
+    padded[:, : size[1]] = source
+    images = og.Images.from_pixels(padded[:, : size[1]], format=pixel_format)
+    padded.fill(0)  # the images own a copy
+
+    assert _phi3v_outputs(phi3v_processor, images) == expected
+    assert _phi3v_outputs(phi3v_processor, images) == expected
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"),
+    reason="Linux always decodes PNGs with libpng, which drops alpha like the pixel loader. WIC and ImageIO "
+    "(the default on Windows and macOS) may not: ImageIO draws into a premultiplied buffer, so RGB under "
+    "transparent pixels becomes black.",
+)
+@pytest.mark.parametrize("pixel_format", ["RGBA8", "BGRA8"])
+def test_images_from_pixels_match_transparent_png_with_libpng(phi3v_processor, pixel_format):
+    rgba = np.random.default_rng(1).integers(0, 256, (33, 17, 4), dtype=np.uint8)
+    rgba[0, :, 3] = 0
+    expected = _phi3v_outputs(phi3v_processor, og.Images.open_bytes(_png(rgba)))
+    source = rgba if pixel_format == "RGBA8" else rgba[..., [2, 1, 0, 3]]
+    assert _phi3v_outputs(phi3v_processor, og.Images.from_pixels(source, format=pixel_format)) == expected
+
+
+def test_images_from_pixels_accepts_views_and_batches(phi3v_processor):
+    rgb = np.random.default_rng(0).integers(0, 256, (19, 23, 3), dtype=np.uint8)
+    views = [
+        rgb[3][None],  # one row, stride 0 on the height axis
+        rgb[:, 5][:, None],  # one column, stride 0 on the width axis
+        rgb[::-1],  # negative row stride
+        rgb.transpose(1, 0, 2),  # not row major, copied first
+        rgb.astype(np.dtype(np.uint8, metadata={"source": "test"})),
+    ]
+    for view in views:
+        expected = _phi3v_outputs(phi3v_processor, og.Images.open_bytes(_png(np.ascontiguousarray(view))))
+        assert _phi3v_outputs(phi3v_processor, og.Images.from_pixels(view)) == expected
+
+    red = np.full((13, 17, 3), [255, 0, 0], dtype=np.uint8)
+    blue = np.full((19, 11, 3), [0, 0, 255], dtype=np.uint8)
+    expected = _phi3v_outputs(phi3v_processor, og.Images.open_bytes(_png(red), _png(blue)), 2)
+    assert _phi3v_outputs(phi3v_processor, og.Images.from_pixels(red, blue), 2) == expected
+
+
+def test_images_from_pixels_without_codecs(phi3v_processor):
+    # Exercises pixel-to-processor preprocessing without calling open_bytes or decoding PNGs.
+    rgba = np.random.default_rng(7).integers(0, 256, (17, 33, 4), dtype=np.uint8)
+    rgba[0, 0, 3] = 0  # alpha is dropped, so RGB under transparent pixels survives too
+    rgb = np.ascontiguousarray(rgba[..., :3])
+
+    rgb_images = og.Images.from_pixels(rgb, format="RGB8")
+    raw_outputs = phi3v_processor(
+        "<|user|>\n<|image_1|>\nDescribe.\n<|end|>\n<|assistant|>\n",
+        images=rgb_images,
+    )
+    output_names = set(raw_outputs.keys())
+    assert "pixel_values" in output_names
+    pixel_values = raw_outputs["pixel_values"].as_numpy()
+    assert pixel_values.size > 0
+    assert pixel_values.shape[0] == 1
+    assert np.isfinite(pixel_values).all()
+    image_sizes = raw_outputs["image_sizes"].as_numpy()
+    assert image_sizes.shape == (1, 2)
+    assert np.all(image_sizes > 0)
+
+    expected = _phi3v_outputs(phi3v_processor, rgb_images)
+
+    for pixel_format, source in [("RGBA8", rgba), ("BGRA8", rgba[..., [2, 1, 0, 3]])]:
+        padded = np.zeros((rgba.shape[0], rgba.shape[1] + 5, 4), dtype=np.uint8)
+        padded[:, : rgba.shape[1]] = source
+        images = og.Images.from_pixels(padded[:, : rgba.shape[1]], format=pixel_format)
+        padded.fill(0)  # the images own a copy
+        assert _phi3v_outputs(phi3v_processor, images) == expected
+
+    for view in [rgb[::-1], rgb.transpose(1, 0, 2)]:
+        contiguous = np.ascontiguousarray(view)
+        assert _phi3v_outputs(phi3v_processor, og.Images.from_pixels(view, format="RGB8")) == _phi3v_outputs(
+            phi3v_processor, og.Images.from_pixels(contiguous, format="RGB8")
+        )
+
+    rgba2 = np.random.default_rng(8).integers(0, 256, (19, 11, 4), dtype=np.uint8)
+    rgba2[0, :, 3] = 0
+    rgb2 = np.ascontiguousarray(rgba2[..., :3])
+    batch_rgb = og.Images.from_pixels(rgb, rgb2, format="RGB8")
+    batch_outputs = phi3v_processor(
+        "<|user|>\n<|image_1|>\n<|image_2|>\nDescribe.\n<|end|>\n<|assistant|>\n",
+        images=batch_rgb,
+    )
+    batch_pixels = batch_outputs["pixel_values"].as_numpy()
+    assert batch_pixels.size > 0
+    assert batch_pixels.shape[0] == 2
+    assert np.isfinite(batch_pixels).all()
+    assert batch_outputs["image_sizes"].as_numpy().shape == (2, 2)
+
+    batch_expected = _phi3v_outputs(phi3v_processor, batch_rgb, 2)
+    assert _phi3v_outputs(phi3v_processor, og.Images.from_pixels(rgba, rgba2, format="RGBA8"), 2) == batch_expected
+    assert (
+        _phi3v_outputs(
+            phi3v_processor,
+            og.Images.from_pixels(rgba[..., [2, 1, 0, 3]], rgba2[..., [2, 1, 0, 3]], format="BGRA8"),
+            2,
+        )
+        == batch_expected
+    )
+
+
+def test_images_from_pixels_checks_limits_before_copying_views():
+    # Broadcast views store one pixel but describe whole images; none may be copied before the limits are checked.
+    pixel = np.zeros(3, dtype=np.uint8)
+    cases = [
+        [np.broadcast_to(pixel, (16385, 100, 3))],  # a side over 16384
+        [np.broadcast_to(pixel, (10000, 10000, 3))] * 2,  # over 512 MiB of RGB together
+        [np.broadcast_to(pixel, (1000, 1000, 3)), np.zeros((0, 1, 3), dtype=np.uint8)],  # a later image is invalid
+    ]
+    for arrays in cases:
+        tracemalloc.start()
+        try:
+            with pytest.raises((ValueError, RuntimeError)):
+                og.Images.from_pixels(*arrays)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert peak < 1_000_000, [array.shape for array in arrays]
+
+
+@pytest.mark.parametrize(
+    "arrays, kwargs",
+    [
+        ([], {}),
+        ([b"pixels"], {}),
+        ([np.zeros((2, 2, 3), dtype=np.float32)], {}),
+        ([np.zeros((2, 2, 3), dtype=np.int8)], {}),
+        ([np.zeros((2, 2), dtype=np.uint8)], {}),
+        ([np.zeros((0, 2, 3), dtype=np.uint8)], {}),
+        ([np.zeros((2, 2, 4), dtype=np.uint8)], {}),
+        ([np.zeros((2, 2, 3), dtype=np.uint8)], {"format": "BGRA8"}),
+        ([np.zeros((1, 1, 3), dtype=np.uint8)], {"format": "BGR8"}),
+        ([np.zeros((16385, 1, 3), dtype=np.uint8)], {}),
+    ],
+)
+def test_images_from_pixels_rejects_invalid_input(arrays, kwargs):
+    with pytest.raises((TypeError, ValueError, RuntimeError)):
+        og.Images.from_pixels(*arrays, **kwargs)
 
 
 @pytest.mark.parametrize("device", devices)

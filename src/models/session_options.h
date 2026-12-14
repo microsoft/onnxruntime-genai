@@ -13,6 +13,22 @@ namespace Generators {
 std::vector<const OrtEpDevice*> ApplyDeviceFiltering(const Config::ProviderOptions& provider_options,
                                                      const std::vector<const OrtEpDevice*>& devices);
 
+// True when provider_options sets at least one hardware filtering criterion.
+bool HasDeviceFiltering(const Config::ProviderOptions& provider_options);
+
+// Returns EpMetadata["cuda_device_id"], falling back to the plugin's EpOptions["device_id"].
+// Returns an empty string when neither reports the CUDA ordinal.
+std::string GetCudaDeviceIdMetadata(const OrtEpDevice* device);
+
+// Returns the index of the CUDA EP device a session must use. |cuda_device_ids| lists the CUDA ordinals of the
+// devices that survived hardware filtering, in enumeration order (which need not be CUDA device_id order).
+// Hardware filtering takes precedence: an explicit |requested_id| selects only among the surviving devices and throws
+// std::runtime_error, naming the requested and the available ids, when none matches. Without a requested id the CUDA
+// default device "0" is used when it survived, otherwise the first surviving device.
+size_t SelectCudaDeviceIndex(const std::vector<std::string>& cuda_device_ids,
+                             const std::optional<std::string>& requested_id,
+                             bool hardware_filtered);
+
 // Returns all OrtEpDevice instances whose EP name matches |ep_name|.
 // Returns an empty vector if the provider is not registered as a plugin.
 std::vector<const OrtEpDevice*> FindRegisteredEpDevices(const std::string& ep_name);
@@ -29,6 +45,21 @@ bool AppendExecutionProviderV2(OrtSessionOptions& session_options,
 // Appends an execution provider using the legacy V1 API (key/value string pairs).
 void AppendExecutionProviderV1(OrtSessionOptions& session_options,
                                const Config::ProviderOptions& provider_options);
+
+// Normalizes provider names in both providers and provider_options to their canonical
+// dispatch-table casing (for example, "webgpu" -> "WebGPU").
+void NormalizeSessionOptionsProviderNames(Config::SessionOptions& session_options);
+
+// Looks up user-supplied provider options for |provider_name| (matched case-insensitively),
+// preferring decoder.session_options only while that provider is active there and otherwise
+// falling back to encoder.session_options.
+const Config::ProviderOptions* FindInitSessionProviderOptions(const Config& config,
+                                                              std::string_view provider_name);
+
+// Resolves the execution device for a session using the same provider-selection order
+// as SetProviderSessionOptions (falling back to CPU when no device-backed EP is named).
+DeviceInterface* ResolveSessionDevice(const Config::SessionOptions& session_options,
+                                      bool is_primary_session_options);
 
 // Keeps the first provider-specific device selected for the primary session.
 DeviceInterface* SelectPrimarySessionDevice(DeviceInterface* selected_device,

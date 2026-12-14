@@ -736,7 +736,7 @@ struct OgaASRPostProcessorTimestampRecord : OgaAbstract {
   std::pair<int64_t, int64_t> GetFrameInterval() const {
     return {OgaASRPostProcessorTimestampRecordGetStartFrame(this), OgaASRPostProcessorTimestampRecordGetStopFrame(this)};
   }
-  std::pair<double, double> GetTimestampInterval() const {
+  std::pair<int64_t, int64_t> GetTimestampInterval() const {
     return {OgaASRPostProcessorTimestampRecordGetStartTime(this), OgaASRPostProcessorTimestampRecordGetStopTime(this)};
   }
 };
@@ -894,6 +894,15 @@ struct OgaImages : OgaAbstract {
   static std::unique_ptr<OgaImages> Load(const void** image_data, const size_t* image_data_sizes, size_t count) {
     OgaImages* p;
     OgaCheckResult(OgaLoadImagesFromBuffers(image_data, image_data_sizes, count, &p));
+    return std::unique_ptr<OgaImages>(p);
+  }
+
+  static std::unique_ptr<OgaImages> LoadFromPixels(const void** pixel_data, const size_t* pixel_data_sizes,
+                                                   const uint32_t* widths, const uint32_t* heights,
+                                                   const size_t* row_strides, size_t count, const char* pixel_format) {
+    OgaImages* p{};
+    OgaCheckResult(
+        OgaLoadImagesFromPixels(pixel_data, pixel_data_sizes, widths, heights, row_strides, count, pixel_format, &p));
     return std::unique_ptr<OgaImages>(p);
   }
 
@@ -1116,6 +1125,12 @@ struct OgaEngineEvent : OgaAbstract {
     return value;
   }
 
+  std::optional<int32_t> TerminalTokenId() const {
+    int32_t value{};
+    OgaCheckResult(OgaEngineEventGetTerminalTokenId(this, &value));
+    return value < 0 ? std::nullopt : std::optional<int32_t>{value};
+  }
+
   /** Index into the turn's stop-string list that completed a match, or std::nullopt unless
    *  FinishReason() == OgaFinishReason_StopString. */
   std::optional<int32_t> MatchedStopStringIndex() const {
@@ -1263,6 +1278,13 @@ struct OgaTurnOptions : OgaAbstract {
 };
 
 struct OgaRequest : OgaAbstract {
+  uint64_t BeginTurn(const char* formatted_prompt, const OgaTurnOptions* options = nullptr,
+                     const OgaImages* images = nullptr) {
+    uint64_t turn_id{};
+    OgaCheckResult(OgaRequestBeginTurnWithImages(this, options, formatted_prompt, images, &turn_id));
+    return turn_id;
+  }
+
   uint64_t BeginTurn(const int32_t* input_ids, size_t input_ids_count,
                      const OgaTurnOptions* options = nullptr) {
     uint64_t turn_id{};

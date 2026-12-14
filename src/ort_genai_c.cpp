@@ -323,6 +323,24 @@ OgaResult* OGA_API_CALL OgaLoadImagesFromBuffers(const void** image_data, const 
   OGA_CATCH
 }
 
+OgaResult* OGA_API_CALL OgaLoadImagesFromPixels(const void** pixel_data, const size_t* pixel_data_sizes,
+                                                const uint32_t* widths, const uint32_t* heights,
+                                                const size_t* row_strides, size_t count, const char* pixel_format,
+                                                OgaImages** images) {
+  OGA_TRY
+  if (!images)
+    throw std::invalid_argument("images must not be null");
+  *images = nullptr;
+  if (!pixel_data || !pixel_data_sizes || !widths || !heights || !row_strides)
+    throw std::invalid_argument("Pixel data, sizes, widths, heights and row strides must not be null");
+  // Extensions checks the format name with the rest of the input.
+  *images = ReturnUnique<OgaImages>(Generators::LoadImagesFromPixels(
+      {pixel_data, count}, {pixel_data_sizes, count}, {widths, count}, {heights, count}, {row_strides, count},
+      pixel_format));
+  return nullptr;
+  OGA_CATCH
+}
+
 OgaResult* OGA_API_CALL OgaLoadAudio(const char* audio_path, OgaAudios** audios) {
   OGA_TRY
   const std::vector<const char*> audio_paths_vector{audio_path};
@@ -1360,8 +1378,8 @@ const OgaASRPostProcessorTimestampRecord* OGA_API_CALL OgaASRPostProcessorTimest
 const char* OGA_API_CALL OgaASRPostProcessorTimestampRecordGetText(const OgaASRPostProcessorTimestampRecord* record) { return record ? record->text.c_str() : nullptr; }
 int64_t OGA_API_CALL OgaASRPostProcessorTimestampRecordGetStartFrame(const OgaASRPostProcessorTimestampRecord* record) { return record ? record->frame_interval.first : 0; }
 int64_t OGA_API_CALL OgaASRPostProcessorTimestampRecordGetStopFrame(const OgaASRPostProcessorTimestampRecord* record) { return record ? record->frame_interval.second : 0; }
-double OGA_API_CALL OgaASRPostProcessorTimestampRecordGetStartTime(const OgaASRPostProcessorTimestampRecord* record) { return record ? record->time_interval.first : 0; }
-double OGA_API_CALL OgaASRPostProcessorTimestampRecordGetStopTime(const OgaASRPostProcessorTimestampRecord* record) { return record ? record->time_interval.second : 0; }
+int64_t OGA_API_CALL OgaASRPostProcessorTimestampRecordGetStartTime(const OgaASRPostProcessorTimestampRecord* record) { return record ? record->time_interval.first : 0; }
+int64_t OGA_API_CALL OgaASRPostProcessorTimestampRecordGetStopTime(const OgaASRPostProcessorTimestampRecord* record) { return record ? record->time_interval.second : 0; }
 
 OgaResult* OGA_API_CALL OgaCreateTokenizerStreamFromProcessor(const OgaMultiModalProcessor* p, OgaTokenizerStream** out) {
   OGA_TRY
@@ -1386,7 +1404,7 @@ OgaResult* OGA_API_CALL OgaTokenizerStreamReset(OgaTokenizerStream* stream) {
 
 OgaResult* OGA_API_CALL OgaCreateTensorFromBuffer(void* data, const int64_t* shape_dims, size_t shape_dims_count, OgaElementType element_type, OgaTensor** out) {
   OGA_TRY
-  auto p_memory_info = OrtMemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeCPU);
+  auto p_memory_info = OrtMemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeDefault);
   auto ort_element_type = static_cast<ONNXTensorElementDataType>(element_type);
   size_t byte_count = Ort::SizeOf(ort_element_type);
   if (shape_dims_count > 0 && shape_dims == nullptr)
@@ -1822,6 +1840,25 @@ OgaResult* OgaEngineEventGetToken(
     throw std::runtime_error("event must not be null.");
   }
   *out = event->token;
+  return nullptr;
+  OGA_CATCH
+}
+
+OgaResult* OgaEngineEventGetTerminalTokenId(
+    const OgaEngineEvent* event,
+    int32_t* out) {
+  OGA_TRY
+  if (!out) {
+    throw std::runtime_error("out must not be null.");
+  }
+  *out = -1;
+  if (!event) {
+    throw std::runtime_error("event must not be null.");
+  }
+  if ((event->flags & Generators::EngineEventFlagTurnFinished) &&
+      event->finish_reason == Generators::GenerationFinishReason::EosToken) {
+    *out = event->terminal_token_id;
+  }
   return nullptr;
   OGA_CATCH
 }
@@ -2300,6 +2337,26 @@ OgaResult* OgaRequestBeginTurn(
       std::span<const int32_t>{
           input_ids, static_cast<size_t>(input_ids_count)},
       options);
+  return nullptr;
+  OGA_CATCH
+}
+
+OgaResult* OgaRequestBeginTurnWithImages(
+    OgaRequest* request, const OgaTurnOptions* turn_options,
+    const char* formatted_prompt, const OgaImages* images, uint64_t* out_turn_id) {
+  OGA_TRY
+  if (!request || !out_turn_id || !formatted_prompt)
+    throw std::invalid_argument("request, formatted_prompt, and out_turn_id must not be null.");
+  *out_turn_id = 0;
+  request->ValidateOwnerThread();
+  Generators::TurnOptions options;
+  if (turn_options) {
+    const auto owner = turn_options->request.lock();
+    if (!owner || owner.get() != request)
+      throw std::invalid_argument("Turn options belong to a different or destroyed Request.");
+    options = *turn_options;
+  }
+  *out_turn_id = request->BeginTurn(formatted_prompt, options, images);
   return nullptr;
   OGA_CATCH
 }

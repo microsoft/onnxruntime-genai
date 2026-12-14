@@ -10,6 +10,9 @@
 namespace Generators {
 
 CpuEmbedding::CpuEmbedding(Model& model, OrtEnv& env) : config_{model.config_->model.embedding} {
+  if (!config_.shared_initializers.empty()) {
+    throw std::runtime_error("Engine CPU model.embedding does not support shared_initializers.");
+  }
   auto options = OrtSessionOptions::Create();
   Config::SessionOptions cpu_options = config_.session_options.value_or(Config::SessionOptions{});
   if (!cpu_options.provider_options.empty() || !cpu_options.providers.empty()) {

@@ -48,7 +48,7 @@ NOTE: The std::unique_ptr<t>s could just be 'auto', it's expanded for clarity
 Ort::InitApi();
 std::unique_ptr<OrtEnv> p_env=OrtEnv::Create(ORT_LOGGING_LEVEL_WARNING, "test");
 
-std::unique_ptr<OrtMemoryInfo> p_memory_info = OrtMemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeCPU);
+std::unique_ptr<OrtMemoryInfo> p_memory_info = OrtMemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeDefault);
 std::unique_ptr<OrtValue> p_input_tensor = OrtValue::CreateTensor<float>(*p_memory_info, input_image_.data(), input_image_.size(), input_shape_.data(), input_shape_.size());
 std::unique_ptr<OrtValue> p_output_tensor = OrtValue::CreateTensor<float>(*p_memory_info, results_.data(), results_.size(), output_shape_.data(), output_shape_.size());
 
@@ -65,8 +65,10 @@ p_session_->Run(nullptr, input_names, inputs, std::size(inputs), output_names, o
 */
 
 #pragma once
+#include <charconv>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <unordered_map>
 #include <array>
@@ -129,7 +131,36 @@ using OrtApiBaseFn = const OrtApiBase* (*)(void);
 
 /// Before using this C++ wrapper API, you MUST call Ort::InitApi to set the below 'api' variable
 inline const OrtApi* api{};
+/// OrtApi function-table version negotiated by InitApi (at most ORT_API_VERSION of the build headers).
+/// Gate calls to OrtApi functions on this.
 inline uint32_t api_version{};
+/// Minor version of the loaded onnxruntime library, parsed from GetVersionString() (1.33.x -> 33; 0 if
+/// unparseable). Not capped by the build headers. Gate on this for behavior fixed inside ORT itself.
+inline uint32_t runtime_api_version{};
+
+inline uint32_t ParseRuntimeApiVersion(std::string_view version) {
+  std::array<uint32_t, 3> components{};
+  for (size_t i = 0; i < components.size(); ++i) {
+    if (version.empty()) return 0;
+    const auto [end, error] = std::from_chars(
+        version.data(), version.data() + version.size(), components[i]);
+    if (error != std::errc{}) return 0;
+    const size_t digits = static_cast<size_t>(end - version.data());
+    if (digits > 1 && version.front() == '0') return 0;
+    version.remove_prefix(digits);
+    if (i + 1 < components.size()) {
+      if (version.empty() || version.front() != '.') return 0;
+      version.remove_prefix(1);
+    }
+  }
+  if (!version.empty() &&
+      (version.size() == 1 || (version.front() != '.' && version.front() != '-' && version.front() != '+') ||
+       version.find_first_not_of("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz.-+", 1) !=
+           std::string_view::npos)) {
+    return 0;
+  }
+  return components[0] == 1 ? components[1] : 0;
+}
 
 /// <summary>
 /// This returns a reference to the ORT C Model Editor API. Used if building or augmenting a model at runtime.
@@ -233,6 +264,8 @@ inline void InitApiWithDynamicFn(OrtApiBaseFn ort_api_base_fn) {
              ORT_API_VERSION, genai_min_ort_api_version);
     throw std::runtime_error("Failed to load onnxruntime. Please make sure you installed the correct version");
   }
+  const char* runtime_version = ort_api_base->GetVersionString();
+  runtime_api_version = ParseRuntimeApiVersion(runtime_version ? runtime_version : "");
 }
 #endif
 
@@ -339,6 +372,8 @@ inline void InitApi() {
   if (!api)
     throw std::runtime_error("Onnxruntime is installed but is too old, please install a newer version");
   api_version = ORT_API_VERSION;
+  const char* runtime_version = ort_api_base_fn()->GetVersionString();
+  runtime_api_version = ParseRuntimeApiVersion(runtime_version ? runtime_version : "");
 #endif  // defined(__linux__) || defined(MACOS_USE_DLOPEN)
 
   LOG_INFO("ORT Version: %s. %s", ort_api_base_fn()->GetVersionString(), api->GetBuildInfoString());
@@ -1008,6 +1043,17 @@ struct OrtValue {
    */
   static std::unique_ptr<OrtValue> CreateTensor(const OrtMemoryInfo& info, void* p_data, size_t p_data_byte_count, std::span<const int64_t> shape,
                                                 ONNXTensorElementDataType type);
+
+  // Borrows a byte range with this tensor's memory info. The caller must keep the source buffer alive
+  // and ensure the range and shape fit within it.
+  //
+  // The view is formed by adding byte_offset to the tensor's raw data pointer, so the source must be
+  // byte-addressable (host memory or a CUDA-style device pointer). Providers that return an opaque
+  // buffer handle instead of an address, such as WebGPU, cannot be viewed this way: offsetting the
+  // handle does not produce a valid tensor. Callers that may run on such providers need a
+  // provider-aware slice or copy.
+  std::unique_ptr<OrtValue> CreateTensorView(size_t byte_offset, size_t byte_count,
+                                             std::span<const int64_t> shape, ONNXTensorElementDataType type);
 
   /** \brief Creates a tensor using a supplied OrtAllocator. Wraps OrtApi::CreateTensorAsOrtValue.
    * \tparam T The numeric datatype. This API is not suitable for strings.

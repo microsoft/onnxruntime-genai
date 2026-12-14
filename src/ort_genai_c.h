@@ -121,8 +121,9 @@ OGA_EXPORT const OgaASRPostProcessorTimestampRecord* OGA_API_CALL OgaASRPostProc
 OGA_EXPORT const char* OGA_API_CALL OgaASRPostProcessorTimestampRecordGetText(const OgaASRPostProcessorTimestampRecord* record);
 OGA_EXPORT int64_t OGA_API_CALL OgaASRPostProcessorTimestampRecordGetStartFrame(const OgaASRPostProcessorTimestampRecord* record);
 OGA_EXPORT int64_t OGA_API_CALL OgaASRPostProcessorTimestampRecordGetStopFrame(const OgaASRPostProcessorTimestampRecord* record);
-OGA_EXPORT double OGA_API_CALL OgaASRPostProcessorTimestampRecordGetStartTime(const OgaASRPostProcessorTimestampRecord* record);
-OGA_EXPORT double OGA_API_CALL OgaASRPostProcessorTimestampRecordGetStopTime(const OgaASRPostProcessorTimestampRecord* record);
+/** Time bounds are signed 64-bit milliseconds, with an exclusive stop. */
+OGA_EXPORT int64_t OGA_API_CALL OgaASRPostProcessorTimestampRecordGetStartTime(const OgaASRPostProcessorTimestampRecord* record);
+OGA_EXPORT int64_t OGA_API_CALL OgaASRPostProcessorTimestampRecordGetStopTime(const OgaASRPostProcessorTimestampRecord* record);
 
 typedef struct OgaNonGenerativeSession OgaNonGenerativeSession;
 
@@ -180,7 +181,9 @@ typedef uint32_t OgaErrorCode;
  *
  * \note Re-initialization: OgaShutdown() is a full teardown -- it destroys GenAI's ONNX Runtime environment and unloads
  *       GenAI's add-on libraries. GenAI may be used again after OgaShutdown(); the next GenAI call re-initializes with a
- *       fresh environment.
+ *       fresh environment. The one add-on that is not unloaded is the CUDA add-on of a process that has loaded a
+ *       qwen38_flash_graph model with the plane built into it: that plane is never unloaded, so the add-on stays mapped
+ *       (the next call enters it again). A host that has to replace the add-on file has to restart the process.
  *
  * \note If a host registered execution provider libraries directly on its own OrtEnv reference, it should unregister
  *       them (on that reference) and release the reference after OgaShutdown(), once all GenAI usage is finished.
@@ -313,6 +316,37 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaLoadImages(const OgaStringArray* image_pat
  * \return OgaResult containing the error message if the loading of the images failed.
  */
 OGA_EXPORT OgaResult* OGA_API_CALL OgaLoadImagesFromBuffers(const void** image_data, const size_t* image_data_sizes, size_t count, OgaImages** images);
+
+/**
+ * \brief Load images from decoded pixels in memory, so they don't need encoding as PNG or JPEG first.
+ *
+ * Image i is a top-down buffer of interleaved 8-bit pixels, widths[i] pixels wide and heights[i] rows high.
+ * pixel_format names the byte order of every pixel in the batch: "RGB8" (R, G, B), "RGBA8" (R, G, B, A) or
+ * "BGRA8" (B, G, R, A, as in Skia's kBGRA_8888 or Windows' 32 bit DIBs). row_strides[i] is the distance
+ * between rows in bytes, at least widths[i] * 3 for RGB8 or widths[i] * 4 otherwise, so rows can be padded.
+ * pixel_data_sizes[i] must cover (heights[i] - 1) * row_strides[i] plus one row of pixels; the last row's
+ * padding isn't read. Images can be up to 16384 pixels per side and 100 million pixels, the decoders'
+ * limits, and the batch up to 512 MiB of RGB.
+ *
+ * Alpha is dropped without compositing, as the libpng decoder does, so pixels must be straight (not
+ * premultiplied) or opaque: convert premultiplied pixels first. No color management, orientation or
+ * resizing is applied. The pixels are copied, so the caller can free them on return. The images are
+ * then processed like encoded ones, by OgaProcessorProcessImages and the other processor functions.
+ *
+ * \param[in] pixel_data Array of count pixel buffers.
+ * \param[in] pixel_data_sizes Array of count buffer sizes in bytes.
+ * \param[in] widths Array of count widths in pixels.
+ * \param[in] heights Array of count heights in pixels.
+ * \param[in] row_strides Array of count row strides in bytes.
+ * \param[in] count Number of images, at least one.
+ * \param[in] pixel_format "RGB8", "RGBA8" or "BGRA8", for every image.
+ * \param[out] images The loaded images, or null on failure. Destroy with OgaDestroyImages.
+ * \return OgaResult containing the error message if the images are invalid.
+ */
+OGA_EXPORT OgaResult* OGA_API_CALL OgaLoadImagesFromPixels(const void** pixel_data, const size_t* pixel_data_sizes,
+                                                           const uint32_t* widths, const uint32_t* heights,
+                                                           const size_t* row_strides, size_t count,
+                                                           const char* pixel_format, OgaImages** images);
 
 OGA_EXPORT void OGA_API_CALL OgaDestroyImages(OgaImages* images);
 
@@ -743,6 +777,7 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaGenerator_SetModelInput(OgaGenerator* gene
 
 /**
  * \brief For additional model inputs that genai does not handle, this lets the user set their values.
+ * Images or audio with a num_image_tokens or audio_sizes count are refused after a SetInputs or AppendTokens call.
  * \param[in] generator The generator to add the inputs to.
  * \param[in] named_tensors The named tensors to set the inputs as.
  */
@@ -1454,6 +1489,10 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaEngineEventGetTurnId(
     const OgaEngineEvent* event, uint64_t* out);
 OGA_EXPORT OgaResult* OGA_API_CALL OgaEngineEventGetToken(
     const OgaEngineEvent* event, int32_t* out);
+/** \brief Returns the sampled EOS token that ended the turn, or -1 for other events.
+ * This is completion metadata, not an appended sequence token. */
+OGA_EXPORT OgaResult* OGA_API_CALL OgaEngineEventGetTerminalTokenId(
+    const OgaEngineEvent* event, int32_t* out);
 OGA_EXPORT OgaResult* OGA_API_CALL OgaEngineEventGetFinishReason(
     const OgaEngineEvent* event, OgaFinishReason* out);
 /**
@@ -1661,6 +1700,18 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaRequestBeginTurn(
     OgaRequest* request, const OgaTurnOptions* turn_options,
     const int32_t* input_ids, uint64_t input_ids_count,
     uint64_t* out_turn_id);
+
+/**
+ * \brief Begins a Turn from an already formatted incremental UTF-8 prompt and ordered images.
+ *
+ * images may be null for text-only input. The model's image markers must match the supplied
+ * images in order. CPU preprocessing completes before return; neural encoding is scheduled by
+ * OgaEngineRun. The caller may release images after success. No chat template is applied.
+ * Invalid input leaves the Request's prior history and Turn ID unchanged.
+ */
+OGA_EXPORT OgaResult* OGA_API_CALL OgaRequestBeginTurnWithImages(
+    OgaRequest* request, const OgaTurnOptions* turn_options,
+    const char* formatted_prompt, const OgaImages* images, uint64_t* out_turn_id);
 
 /**
  * \brief Cancels the named queued or active Turn.
