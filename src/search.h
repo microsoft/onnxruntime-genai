@@ -29,6 +29,8 @@ int32_t ArgMax(std::span<const T> values) {
   return ArgMax(values, [](T value, size_t) { return value; });
 }
 
+int32_t ArgMax(std::span<const float> values);
+
 struct Search : LeakChecked<Search> {
   Search(const GeneratorParams& params) : params_{params.shared_from_this()}, sequences_{*params_} {}
   virtual ~Search() = default;

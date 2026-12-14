@@ -667,6 +667,12 @@ struct OgaGenerator : OgaAbstract {
     OgaCheckResult(OgaGenerator_GenerateNextToken(this));
   }
 
+  size_t GenerateGreedyBlock(size_t max_tokens) {
+    size_t count = 0;
+    OgaCheckResult(OgaGenerator_GenerateGreedyBlock(this, max_tokens, &count));
+    return count;
+  }
+
 #if OGA_USE_SPAN
   std::span<const int32_t> GetNextTokens() {
     const int32_t* out;
