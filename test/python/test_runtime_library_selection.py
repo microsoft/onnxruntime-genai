@@ -7,9 +7,8 @@ import importlib.util
 import os
 import subprocess
 import sys
-import unittest
 from pathlib import Path
-from unittest import mock
+from unittest import TestCase, main, mock, skipUnless
 
 SOURCE = Path(__file__).resolve().parents[2] / "src/python/py/_dll_directory.py"
 SPEC = importlib.util.spec_from_file_location("genai_dll_directory", SOURCE)
@@ -17,7 +16,7 @@ LOADER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(LOADER)
 
 
-class RuntimeLibrarySelectionTest(unittest.TestCase):
+class RuntimeLibrarySelectionTest(TestCase):
     def test_explicit_runtime_takes_precedence(self):
         for platform in ("linux", "darwin"):
             with (
@@ -59,11 +58,11 @@ class RuntimeLibrarySelectionTest(unittest.TestCase):
             self.assertNotIn("ORT_LIB_PATH", os.environ)
 
 
-@unittest.skipUnless(
+@skipUnless(
     sys.platform.startswith("linux") and os.environ.get("GENAI_TEST_NATIVE_IMPORT") == "1",
     "requires the installed Linux wheels",
 )
-class NativeRuntimeImportTest(unittest.TestCase):
+class NativeRuntimeImportTest(TestCase):
     def run_import(self, script, path=None):
         env = os.environ.copy()
         env.pop("ORT_LIB_PATH", None)
@@ -119,4 +118,4 @@ else:
 
 
 if __name__ == "__main__":
-    unittest.main()
+    main()
