@@ -1413,6 +1413,7 @@ void Request::StageForcedTokens(RequestStepResult& result, size_t limit) {
       if (search_->IsDone() && contains(params_->config.model.eos_token_id, forced_token)) {
         result.done = true;
         result.finish_reason = GenerationFinishReason::EosToken;
+        result.forced_eos_token = forced_token;
         return;
       }
       throw std::logic_error(

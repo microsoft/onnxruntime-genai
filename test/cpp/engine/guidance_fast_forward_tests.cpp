@@ -492,9 +492,30 @@ TEST_F(GuidanceFastForwardTest, ForcedEosEndsTheTurnWithoutBeingEmitted) {
   EXPECT_EQ(EventTokens(std::span{storage}.first(events)), (std::vector<int32_t>{11, 12}));
   EXPECT_NE(storage[1].flags & EngineEventFlagTurnFinished, 0u);
   EXPECT_EQ(storage[1].finish_reason, GenerationFinishReason::EosToken);
+  EXPECT_EQ(storage[1].terminal_token_id, EosToken(*model_));
   EXPECT_EQ(request->TurnGeneratedTokens(), 2u);
   const auto tokens = request->TokensCpu();
   EXPECT_EQ(std::vector<int32_t>(tokens.begin(), tokens.end()), Concat(Prompt(), {11, 12}));
+  EXPECT_TRUE(ValidateRequestInvariants(request->Snapshot()).empty());
+}
+
+// A forced EOS the first step could not publish ends the turn in the step that publishes the rest of
+// the span; that step samples nothing, and the event still reports the EOS token.
+TEST_F(GuidanceFastForwardTest, ForcedEosInALaterStepIsReportedAsTheTerminalToken) {
+  auto engine = MakeDoublesEngine(model_, /*capacity=*/8, /*forced_token=*/11);
+  auto request = CreateEngineRequest(engine.engine);
+  request->BeginTurn(Prompt());
+  const int32_t eos = EosToken(*model_);
+  InstallForcingGrammar(*request, /*trigger=*/11, {12, 13, 14, 15, 16, 17, 18, 19, eos, 20});
+
+  std::array<EngineEvent, 16> storage;
+  ASSERT_EQ(engine.engine->Run(storage), 8u);  // samples 11, publishes 12 to 18
+  ASSERT_EQ(engine.engine->Run(storage), 1u);  // publishes 19, then the forced EOS ends the turn
+  EXPECT_EQ(storage[0].token, 19);
+  EXPECT_NE(storage[0].flags & EngineEventFlagTurnFinished, 0u);
+  EXPECT_EQ(storage[0].finish_reason, GenerationFinishReason::EosToken);
+  EXPECT_EQ(storage[0].terminal_token_id, eos);
+  EXPECT_EQ(GeneratedTokens(*request), (std::vector<int32_t>{11, 12, 13, 14, 15, 16, 17, 18, 19}));
   EXPECT_TRUE(ValidateRequestInvariants(request->Snapshot()).empty());
 }
 

@@ -2727,7 +2727,7 @@ void Engine::AppendEventsFromStep(
     event.flags |= EngineEventFlagTurnFinished;
     event.finish_reason = result.finish_reason;
     if (result.finish_reason == GenerationFinishReason::EosToken) {
-      event.terminal_token_id = result.token;
+      event.terminal_token_id = result.forced_eos_token.value_or(result.token);
     }
     event.matched_stop_string_index = result.matched_stop_string_index;
     event.usage = {

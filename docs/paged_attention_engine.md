@@ -1415,7 +1415,8 @@ the grammar; the next unguided turn is draft-eligible again. Guidance and stop s
 enabled together.
 
 `OgaTurnOptionsSetGuidanceFastForward` lets whole-turn guidance append the tokens its grammar forces
-after a sampled token. They pass the same stop-string, EOS, and length checks as sampled tokens. A
+after a sampled token. They pass the same stop-string, EOS, and length checks as sampled tokens; a
+forced EOS is not emitted, and `OgaEngineEventGetTerminalTokenId` reports it as for a sampled EOS. A
 step publishes at most `kMaxGeneratedTokensPerStep` tokens per Request, counting the sampled token;
 the rest of the forced span stays private to the Request, which publishes up to that many more of
 it, instead of sampling, on each later step that reads to its tail. The cap does not bound

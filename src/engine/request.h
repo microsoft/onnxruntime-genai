@@ -98,6 +98,9 @@ struct RequestStepResult {
   // Internal commit feedback, independent of stop buffering and caller event-drain rate.
   size_t candidates_consumed{};
   size_t tokens_appended{};
+  // A grammar-forced EOS that ended the turn. `token` cannot carry it: the step may already have
+  // appended its sampled token there.
+  std::optional<int32_t> forced_eos_token;
 };
 
 struct RequestTurnAdmission {
