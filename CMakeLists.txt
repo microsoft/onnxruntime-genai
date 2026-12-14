@@ -315,7 +315,8 @@ if((USE_CUDA OR USE_TRT_RTX) AND CMAKE_CUDA_COMPILER)
       if(ENABLE_QWEN38_PLANE)
         # Compatibility shim of the deprecated flag: `qwen38_plane` remains a build target, and it emits the library under
         # its old name (libqwen38_plane.so / qwen38_plane.dll) beside qwen4_plane. Both files are the same qwen4 plane, so
-        # packages and scripts that still name the old file keep loading it. Migrate to ENABLE_QWEN4_PLANE, the qwen4_plane
+        # packages with the renamed core can keep the old filename; old qwen38 cores cannot load its qwen4 exports.
+        # Migrate to ENABLE_QWEN4_PLANE, the qwen4_plane
         # target and libqwen4_plane.so / qwen4_plane.dll (see tools/python/qwen4/README.md).
         message(DEPRECATION "ENABLE_QWEN38_PLANE is deprecated; use ENABLE_QWEN4_PLANE and the qwen4_plane target.")
         set(QWEN38_PLANE_LEGACY_FILE

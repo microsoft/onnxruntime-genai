@@ -1474,8 +1474,12 @@ def test_qwen4_legacy_entry_points_reexport_the_model_builder_and_loader_modules
         from models.loaders.qwen4 import Qwen4ModeloptModel
         assert old.__all__ == new.__all__
         assert all(getattr(old, name) is getattr(new, name) for name in new.__all__)
-        assert text is new.text and Qwen4ExpModel is new.Qwen4ExpModel
-        assert sys.modules["models.builders.qwen3_8.model"] is sys.modules["models.builders.qwen4.model"]
+        assert text.Qwen4ExpTextModel is new.Qwen4ExpTextModel and Qwen4ExpModel is new.Qwen4ExpModel
+        import importlib
+        for module_name in ("embedding", "engram", "graph", "model", "mtp", "text", "vision"):
+            old_module = importlib.import_module("models.builders.qwen3_8." + module_name)
+            new_module = importlib.import_module("models.builders.qwen4." + module_name)
+            assert all(getattr(old_module, name) is getattr(new_module, name) for name in old_module.__all__)
         assert Qwen38ModeloptModel is Qwen4ModeloptModel and Qwen38EngramLoader is Qwen4EngramLoader
         """
     )
