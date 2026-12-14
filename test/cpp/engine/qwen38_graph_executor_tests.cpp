@@ -2495,8 +2495,7 @@ TEST_F(Qwen38GraphEngineTest, DraftSamplersReportUnsampleableProposalsAsRecovera
   EXPECT_THROW(callbacks.sample_lattice(3, wide_candidates, mixed_scores, 2, tokens, indices, probs),
                Qwen38DraftProposalError);
   for (const auto& invalid : std::vector<std::vector<float>>{
-           {0.0f, 0.0f}, {-1.0f, 2.0f}, {1.0f, std::numeric_limits<float>::quiet_NaN()},
-           {1.0f, std::numeric_limits<float>::infinity()}}) {
+           {0.0f, 0.0f}, {-1.0f, 2.0f}, {1.0f, std::numeric_limits<float>::quiet_NaN()}, {1.0f, std::numeric_limits<float>::infinity()}}) {
     EXPECT_THROW(callbacks.sample_distribution(std::array<int32_t, 2>{12, 13}, invalid), Qwen38DraftProposalError);
   }
   EXPECT_THROW(callbacks.sample_distribution({}, {}), Qwen38DraftProposalError);
@@ -2523,7 +2522,7 @@ TEST_F(Qwen38GraphEngineTest, InvalidDraftDistributionFallsBackOnlyItsLiveSlot) 
   device_->sampled_logits[12] = 5.0f;
   std::array<size_t, 2> proposals{};
   device_->sample_proposal = [&](size_t slot, const Qwen38DecodeDevice::SampledDraftCallbacks& callbacks,
-                                  auto& tokens, auto& indices, auto& probs) {
+                                 auto& tokens, auto& indices, auto& probs) {
     std::vector<std::vector<TargetTokenSelection>> distributions(1, std::vector<TargetTokenSelection>(2));
     for (auto& row : distributions[0]) {
       row.indices = {12};

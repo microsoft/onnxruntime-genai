@@ -3353,8 +3353,7 @@ TEST(Qwen38SampledDraftProposalTest, InvalidProbabilitiesAreRejectedBeforeDrawin
   std::mt19937 rng{42};
   const auto before = rng;
   for (const auto& probabilities : std::vector<std::array<float, 2>>{
-           {0.0f, 0.0f}, {-1.0f, 2.0f}, {1.0f, std::numeric_limits<float>::quiet_NaN()},
-           {1.0f, std::numeric_limits<float>::infinity()}}) {
+           {0.0f, 0.0f}, {-1.0f, 2.0f}, {1.0f, std::numeric_limits<float>::quiet_NaN()}, {1.0f, std::numeric_limits<float>::infinity()}}) {
     EXPECT_THROW(SampleSparseToken(candidates, probabilities, rng), std::runtime_error);
     EXPECT_EQ(rng, before);
   }
@@ -4304,8 +4303,7 @@ TEST(Qwen38PlaneEventTest, PartialStage0AndPrefillSetupReleaseTheFirstEventOnIts
       state.inputs_ready = (PlaneEvent{plane, 1});
       if (failure == 0) throw std::bad_alloc{};
       plane.event_create = [](void**) { return 1; };
-      state.stage0_done = (PlaneEvent{plane, 0});
-    }, std::exception);
+      state.stage0_done = (PlaneEvent{plane, 0}); }, std::exception);
     plane.event_create = &StreamDeviceRecorder::StreamCreate;
     EXPECT_EQ(StreamDeviceRecorder::calls, (std::vector<std::string>{"create@1", "destroy@1"}));
     EXPECT_EQ(StreamDeviceRecorder::current_device, 0);

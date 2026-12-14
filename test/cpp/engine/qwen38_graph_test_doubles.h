@@ -74,7 +74,8 @@ class ScriptedQwen38Device final : public Qwen38DecodeDevice {
   std::vector<std::vector<int32_t>> sampled_draft_dist_indices;
   std::vector<std::vector<float>> sampled_draft_dist_probs;
   std::function<void(size_t, const SampledDraftCallbacks&, std::vector<int32_t>&,
-                     std::vector<std::vector<int32_t>>&, std::vector<std::vector<float>>&)> sample_proposal;
+                     std::vector<std::vector<int32_t>>&, std::vector<std::vector<float>>&)>
+      sample_proposal;
   std::map<size_t, TokenSampler> samplers;
   std::map<size_t, SampledDraftCallbacks> sampled_draft_callbacks;
   bool SupportsSampling() const override { return sampling_supported; }
