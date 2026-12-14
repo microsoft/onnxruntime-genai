@@ -226,14 +226,14 @@ void ValidateScaleBindings(const Config::Model::Decoder& decoder, const StateGro
   }
 }
 
+// kv_heads is the head count of the layer's key cache, which the scale tensor must follow.
 ONNXTensorElementDataType ScaleCacheType(const std::shared_ptr<Model>& model,
                                          const std::string& input_name,
-                                         const std::string& output_name) {
+                                         const std::string& output_name, size_t kv_heads) {
   const auto& metadata = model->session_info_;
   const auto shape = metadata.GetInputShape(input_name);
   const auto dtype = metadata.GetInputDataType(input_name);
   const auto block_size = model->config_->engine.dynamic_batching->block_size;
-  const auto kv_heads = static_cast<int64_t>(model->config_->model.decoder.num_key_value_heads);
   // One scale per (block, slot, kv head), so the block table addresses this tensor exactly the way
   // it addresses the key and value caches and only the trailing head-width dimension is dropped. A
   // negative dimension is symbolic; the allocation resolves it from the configured geometry.
@@ -247,7 +247,7 @@ ONNXTensorElementDataType ScaleCacheType(const std::shared_ptr<Model>& model,
         "Paged scale cache block-size dimension must be " + std::to_string(block_size) + ", got " +
         std::to_string(shape[1]) + ": " + input_name);
   }
-  if (shape[2] >= 0 && shape[2] != kv_heads) {
+  if (shape[2] >= 0 && shape[2] != static_cast<int64_t>(kv_heads)) {
     throw std::runtime_error(
         "Paged scale cache head dimension must be " + std::to_string(kv_heads) + ", got " +
         std::to_string(shape[2]) + ": " + input_name);
@@ -302,10 +302,11 @@ size_t BytesPerBlock(const std::shared_ptr<Model>& model, int layer_id) {
     }
     const auto input_name = ComposeKeyValueName(input_template, layer_id);
     const auto output_name = ComposeKeyValueName(output_template, layer_id);
-    const auto scale_type = ScaleCacheType(model, input_name, output_name);
+    const auto kv_heads = CacheKvHeads(model, key_name);
+    const auto scale_type = ScaleCacheType(model, input_name, output_name, kv_heads);
     const auto scale_bytes = CheckedMultiply(
         CheckedMultiply(model->config_->engine.dynamic_batching->block_size,
-                        CacheKvHeads(model, key_name), "Paged scale bytes"),
+                        kv_heads, "Paged scale bytes"),
         Ort::SizeOf(scale_type), "Paged scale bytes");
     if (scale_bytes > std::numeric_limits<size_t>::max() - bytes) {
       throw std::overflow_error("Paged cache and scale bytes overflow size_t");
@@ -688,7 +689,8 @@ PagedKeyValueCache::PagedKeyValueCache(std::shared_ptr<Model> model,
       }
       const auto input_name = ComposeKeyValueName(input_template, layer_id);
       const auto output_name = ComposeKeyValueName(output_template, layer_id);
-      const auto scale_type = ScaleCacheType(model, input_name, output_name);
+      const auto scale_type = ScaleCacheType(model, input_name, output_name,
+                                             static_cast<size_t>(key_shape_per_layer[2]));
       auto scale_shape = key_shape_per_layer;
       scale_shape.pop_back();
       const auto declared_shape = model->session_info_.GetInputShape(input_name);

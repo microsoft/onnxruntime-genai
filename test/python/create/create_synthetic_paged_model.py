@@ -60,6 +60,7 @@ def _decoder_graph(
     selected_logits=False,
     num_blocks=NUM_BLOCKS,
     head_layout="uniform",
+    scale_head_dim=None,
 ):
     i64 = lambda v: np.asarray(v, dtype=np.int64)  # noqa: E731
     _, paged_layers = _layers(head_layout)
@@ -200,7 +201,9 @@ def _decoder_graph(
             for side in ("key", "value"):
                 input_name = f"past_key_values.{layer}.{side}_scale"
                 output_name = f"present.{layer}.{side}_scale"
-                shape = [num_blocks, BLOCK_SIZE, 1]
+                # scale_head_dim overrides the passthrough layer's scale head dimension to build a mismatch.
+                heads = scale_head_dim if scale_head_dim and layer == passthrough_layer else _heads(layer, head_layout)
+                shape = [num_blocks, BLOCK_SIZE, heads]
                 inputs.append(helper.make_tensor_value_info(input_name, TensorProto.FLOAT16, shape))
                 outputs.append(helper.make_tensor_value_info(output_name, TensorProto.FLOAT16, shape))
                 node("Identity", [input_name], [output_name])
@@ -214,9 +217,10 @@ def create_decoder(
     selected_logits=False,
     num_blocks=NUM_BLOCKS,
     head_layout="uniform",
+    scale_head_dim=None,
 ):
     model = helper.make_model(
-        _decoder_graph(logits_per_token, scale_caches, selected_logits, num_blocks, head_layout),
+        _decoder_graph(logits_per_token, scale_caches, selected_logits, num_blocks, head_layout, scale_head_dim),
         opset_imports=[helper.make_operatorsetid("", 17)],
         ir_version=9,
         producer_name="onnxruntime-genai",
@@ -310,11 +314,17 @@ def main():
     parser.add_argument("--scale_caches", action="store_true")
     parser.add_argument("--selected_logits", action="store_true")
     parser.add_argument("--head_layout", choices=HEAD_LAYOUTS, default="uniform")
+    parser.add_argument("--scale_head_dim", type=int, default=None)
     args = parser.parse_args()
     output_dir = os.path.normpath(args.output_dir)
     os.makedirs(output_dir, exist_ok=True)
     create_decoder(
-        output_dir, args.logits_per_token, args.scale_caches, args.selected_logits, head_layout=args.head_layout
+        output_dir,
+        args.logits_per_token,
+        args.scale_caches,
+        args.selected_logits,
+        head_layout=args.head_layout,
+        scale_head_dim=args.scale_head_dim,
     )
     create_config(output_dir, args.scale_caches, args.selected_logits, head_layout=args.head_layout)
 
