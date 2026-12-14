@@ -371,7 +371,7 @@ inline void InitApiImpl(const char* library_path) {
 
   InitApiWithDynamicFn(ort_api_base_fn);
   handle.release();  // The negotiated function table is used for the lifetime of GenAI.
-#else   // defined(__linux__) || defined(MACOS_USE_DLOPEN)
+#else                // defined(__linux__) || defined(MACOS_USE_DLOPEN)
   if (library_path) {
     throw std::runtime_error("Explicit ONNX Runtime loading is not supported on this platform");
   }
@@ -382,7 +382,7 @@ inline void InitApiImpl(const char* library_path) {
   api_version = ORT_API_VERSION;
   const char* runtime_version = ort_api_base_fn()->GetVersionString();
   runtime_api_version = ParseRuntimeApiVersion(runtime_version ? runtime_version : "");
-#endif  // defined(__linux__) || defined(MACOS_USE_DLOPEN)
+#endif               // defined(__linux__) || defined(MACOS_USE_DLOPEN)
 
   LOG_INFO("ORT Version: %s. %s", ort_api_base_fn()->GetVersionString(), api->GetBuildInfoString());
 }
