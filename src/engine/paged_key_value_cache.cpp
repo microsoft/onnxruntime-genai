@@ -253,15 +253,17 @@ struct ScaleSideInfo {
   bool rank4 = false;
 };
 
+// kv_heads is the head count of the layer's key cache, which the scale tensor must follow.
 ScaleSideInfo ScaleCacheInfo(const std::shared_ptr<Model>& model,
                              const std::string& input_name,
                              const std::string& output_name,
-                             bool allow_rank4_side) {
+                             bool allow_rank4_side,
+                             size_t kv_heads_of_layer) {
   const auto& metadata = model->session_info_;
   const auto shape = metadata.GetInputShape(input_name);
   const auto dtype = metadata.GetInputDataType(input_name);
   const auto block_size = model->config_->engine.dynamic_batching->block_size;
-  const auto kv_heads = static_cast<int64_t>(model->config_->model.decoder.num_key_value_heads);
+  const auto kv_heads = static_cast<int64_t>(kv_heads_of_layer);
   if (!allow_rank4_side && shape.size() != 3) {
     throw std::runtime_error(
         "Paged scale cache must have rank three [num_blocks, block_size, kv_heads], got rank " +
@@ -340,7 +342,8 @@ size_t BytesPerBlock(const std::shared_ptr<Model>& model, int layer_id) {
     const auto binding = ResolvePagedKeyValueSideBinding(decoder, model->session_info_, layer_id, is_key);
     if (!binding.present) continue;
     const auto info = ScaleCacheInfo(model, binding.input_name, binding.output_name,
-                                     binding.is_auto_side || decoder.kv_cache.has_value());
+                                     binding.is_auto_side || decoder.kv_cache.has_value(),
+                                     CacheKvHeads(model, key_name));
     const auto scale_bytes = CheckedMultiply(
         CheckedMultiply(block_heads, static_cast<size_t>(info.trailing_extent), "Paged side bytes"),
         Ort::SizeOf(info.dtype), "Paged side bytes");
@@ -768,10 +771,11 @@ PagedKeyValueCache::PagedKeyValueCache(std::shared_ptr<Model> model,
       const auto& input_name = binding.input_name;
       const auto& output_name = binding.output_name;
       const auto scale_info = ScaleCacheInfo(model, input_name, output_name,
-                                             binding.is_auto_side || decoder.kv_cache.has_value());
+                                             binding.is_auto_side || decoder.kv_cache.has_value(),
+                                             static_cast<size_t>(key_shape_per_layer[2]));
       std::vector<int64_t> scale_shape{static_cast<int64_t>(blocks),
                                        static_cast<int64_t>(block_size),
-                                       static_cast<int64_t>(decoder.num_key_value_heads)};
+                                       key_shape_per_layer[2]};
       if (scale_info.rank4) {
         scale_shape.push_back(scale_info.trailing_extent);
       }

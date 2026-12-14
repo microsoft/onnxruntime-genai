@@ -8,6 +8,7 @@
 #include <fstream>
 #include <limits>
 #include <optional>
+#include <map>
 #include <random>
 #include <string>
 #include <utility>
@@ -1110,16 +1111,59 @@ TEST(PagedKeyValueCacheManifestTest, ReportsScaleGeometryMismatchPerDimension) {
     }
   }
   {
-    auto model = CreateModel(GetOrtEnv(), MODEL_PATH "engine/synthetic-paged-scales");
-    model->config_->model.decoder.num_key_value_heads = 2;
+    // The second layer's scale tensor declares two heads against a one-head key cache.
+    auto model = CreateModel(GetOrtEnv(), MODEL_PATH "engine/synthetic-paged-scales-head-mismatch");
     try {
       static_cast<void>(MakePagedCache(model));
       FAIL() << "Expected a head-count mismatch to be rejected";
     } catch (const std::runtime_error& error) {
-      EXPECT_NE(std::string{error.what()}.find("head dimension"), std::string::npos)
+      EXPECT_NE(std::string{error.what()}.find("head dimension must be 1, got 2"), std::string::npos)
           << error.what();
     }
   }
+}
+
+std::map<std::string, std::vector<int64_t>> ScaleShapes(PagedKeyValueCache& cache, const std::shared_ptr<Model>& model) {
+  auto params = CreateGeneratorParams(*model);
+  ModelIO state(*params, *model);
+  cache.UpdateState(state, {});
+  std::map<std::string, std::vector<int64_t>> shapes;
+  for (size_t index = 0; index < state.inputs_.size(); ++index) {
+    const std::string name{state.input_names_[index]};
+    if (name.find("_scale") != std::string::npos)
+      shapes[name] = state.inputs_[index]->GetTensorTypeAndShapeInfo()->GetShape();
+  }
+  return shapes;
+}
+
+TEST(PagedKeyValueCacheManifestTest, ScaleCacheFollowsEachLayersKeyHeadCount) {
+  // The configured head count is one; the second layer declares two heads for its key cache and scale tensors.
+  auto model = CreateModel(GetOrtEnv(), MODEL_PATH "engine/synthetic-paged-mixed-heads-scales");
+  ASSERT_EQ(model->config_->model.decoder.num_key_value_heads, 1);
+  auto cache = MakePagedCache(model);
+  EXPECT_EQ(LayerKeyShape(*cache, 0), std::vector<int64_t>({128, 4, 1, 1}));
+  EXPECT_EQ(LayerKeyShape(*cache, 1), std::vector<int64_t>({128, 4, 2, 1}));
+  const auto shapes = ScaleShapes(*cache, model);
+  ASSERT_EQ(shapes.size(), 4u);
+  for (const char* side : {"key", "value"}) {
+    EXPECT_EQ(shapes.at(std::string{"past_key_values.0."} + side + "_scale"), std::vector<int64_t>({128, 4, 1}));
+    EXPECT_EQ(shapes.at(std::string{"past_key_values.1."} + side + "_scale"), std::vector<int64_t>({128, 4, 2}));
+  }
+  // Payload as in the two-layer mixed-head model, plus one fp16 scale per (slot, head) for each side:
+  // block_size * heads * sizeof(fp16) * two sides, summed over the two layers.
+  EXPECT_EQ(PagedKeyValueCacheBytesPerBlock(model),
+            (4u * 1 * 2 * 4 + 4u * 2 * 2 * 4) + (2u * 4 * 1 * 2 + 2u * 4 * 2 * 2));
+}
+
+TEST(PagedKeyValueCacheManifestTest, ScaleCacheValidationDoesNotUseTheConfiguredHeadCount) {
+  // Every layer declares its head count, so the configured value is not consulted for the key or the scale cache.
+  auto model = CreateModel(GetOrtEnv(), MODEL_PATH "engine/synthetic-paged-scales");
+  model->config_->model.decoder.num_key_value_heads = 2;
+  auto cache = MakePagedCache(model);
+  EXPECT_EQ(LayerKeyShape(*cache, 0), std::vector<int64_t>({128, 4, 1, 1}));
+  for (const auto& [name, shape] : ScaleShapes(*cache, model))
+    EXPECT_EQ(shape, std::vector<int64_t>({128, 4, 1})) << name;
+  EXPECT_EQ(PagedKeyValueCacheBytesPerBlock(model), 96u);
 }
 
 // The scale shape check must use the same wildcard-tolerant comparison the state manifest applies
