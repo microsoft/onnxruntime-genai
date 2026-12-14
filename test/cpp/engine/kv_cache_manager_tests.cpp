@@ -74,6 +74,7 @@ TEST(KvCachePlanTest, AllPresetsResolveToOrtPhysicalRowLayouts) {
       {"nvfp4_g16", 128 + 16, 128 + 16},
       {"k8v4", 256 + 2, 128 + 16},
       {"k4v4_cptc", 128 + 12, 128 + 12},
+      {"k4v2_cptc", 128 + 12, 64 + 12},
   };
   for (const auto& c : cases) {
     SCOPED_TRACE(c.preset);

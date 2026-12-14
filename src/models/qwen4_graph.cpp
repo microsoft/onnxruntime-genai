@@ -245,9 +245,9 @@ void ValidateQwen4CacheShapes(const std::vector<Qwen4CacheInput>& inputs, int kv
                         " request slots dimension 1 must be exactly kv_capacity: the slots' rows lie kv_capacity apart");
       }
     } else if (is_cache && (tail == "key" || tail == "value")) {
-      if (shape.size() != 4) fail(input, "expected [batch, 2, kv_capacity, 256|128]");
-      if (shape[1] != 2 || (shape[3] != 256 && shape[3] != 128))
-        fail(input, "the hand-off copies 2 KV heads of 256 channels (or 128 packed 4-bit bytes)");
+      if (shape.size() != 4) fail(input, "expected [batch, 2, kv_capacity, 256|128|64]");
+      if (shape[1] != 2 || (shape[3] != 256 && shape[3] != 128 && shape[3] != 64))
+        fail(input, "the hand-off copies 2 KV heads of 256 channels (or 128 packed 4-bit / 64 packed 2-bit bytes)");
       if (shape[2] >= 0 && shape[2] != kv_capacity)
         fail(input, "dimension 2 (the cache length) must be static and kv_capacity long");
     } else if (is_cache && (tail == "key_side" || tail == "value_side")) {
