@@ -623,6 +623,36 @@ PlaneBuffer& PlaneBuffer::operator=(PlaneBuffer&& other) noexcept {
   return *this;
 }
 
+PlaneEvent::PlaneEvent(Qwen38Plane& plane, int device) : plane_{&plane}, device_{device} {
+  ScopedPlaneDevice guard{plane, device, "cudaSetDevice(PlaneEvent)"};
+  plane.Check(plane.event_create(&event_), "cudaEventCreate");
+}
+
+PlaneEvent::~PlaneEvent() { reset(); }
+
+void PlaneEvent::reset() noexcept {
+  if (!event_) return;
+  try {
+    ScopedPlaneDevice guard{*plane_, device_, "cudaSetDevice(destroy event)"};
+    (void)plane_->event_destroy(event_);
+  } catch (...) {
+  }
+  event_ = nullptr;
+}
+
+PlaneEvent::PlaneEvent(PlaneEvent&& other) noexcept
+    : plane_{other.plane_}, event_{std::exchange(other.event_, nullptr)}, device_{other.device_} {}
+
+PlaneEvent& PlaneEvent::operator=(PlaneEvent&& other) noexcept {
+  if (this != &other) {
+    reset();
+    plane_ = other.plane_;
+    event_ = std::exchange(other.event_, nullptr);
+    device_ = other.device_;
+  }
+  return *this;
+}
+
 PlaneStream::PlaneStream(Qwen38Plane& plane, int device) : plane_{&plane}, device_{device} {
   ScopedPlaneDevice dev_guard{plane, device, "cudaSetDevice(PlaneStream)"};
   plane.Check(plane.stream_create(&stream_), "cudaStreamCreate");

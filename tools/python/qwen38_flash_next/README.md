@@ -10,6 +10,11 @@ support for this model type.
 
 ## Build
 
+CUDA builds require a toolkit with C++20 support and a host standard library providing `std::atomic_ref`
+(GCC 11+ with libstdc++, or Visual Studio 2022). GCC 8/9 are not supported, including when selected separately
+as nvcc's host compiler. Configuration probes this feature through the CUDA compiler for both the built-in
+and standalone plane.
+
 ```bash
 cmake ... -DUSE_CUDA=ON                                  # Linux + CUDA; the plane is compiled into onnxruntime-genai-cuda
 make onnxruntime-genai onnxruntime-genai-cuda python
@@ -22,6 +27,25 @@ GenAI itself never links the CUDA runtime for it. `-DENABLE_QWEN38_PLANE=ON` add
 missing file selects the built-in plane). The model needs the plugin CUDA EP (`og.register_execution_provider_library`) and an ORT
 whose CUDA provider supports the S=2 target graphs and `arena_extend_strategy=kSameAsRequested`, plus the custom-op libraries of
 the export (all listed in `session_options.custom_ops_libraries`, resolved inside the model folder).
+
+### Real-plugin regression gates
+
+`test/python/test_qwen38_graph_lifecycle.py` includes opt-in attention parity gates, not just synthetic KV storage tests.
+Use a unified-prefill exported package containing `DynamicSparseAttention`, a matching GenAI build from this tree,
+and its CUDA Plugin/custom-op libraries. Set `ORT_QWEN38_TEST_MODEL` and `ORT_QWEN38_TEST_CUDA_PLUGIN`;
+set `ORT_QWEN38_TEST_PIPELINE_DEVICES=1,0` for the two-GPU gate (Stage 0 on GPU 1, Stage 1 on GPU 0).
+
+```bash
+python -m pytest test/python/test_qwen38_graph_lifecycle.py -k "cold_cache_attention or multichunk_prefill" -v
+```
+
+The gates compare greedy output across two consecutive requests, with a 293-token prompt split into three chunks
+(128/128/37), then 32 generated tokens. The cold-cache gate compares all-device KV with a 64-token resident window
+and verifies that all 12 QSA layers stream; the pipeline gate compares one GPU with two GPUs with prefill overlap
+enabled. Runtime logs must confirm the selected paths, so silently disabling streaming/pipelining cannot pass.
+These tests load the real package sequentially and need exclusive GPU capacity; unset variables skip the corresponding
+gate. Missing/incompatible artifacts after opting in are failures, not passes. Diagnostic split dumps use atomic
+create-new files and remain best-effort, including when their environment path is invalid.
 
 ## External artifacts
 

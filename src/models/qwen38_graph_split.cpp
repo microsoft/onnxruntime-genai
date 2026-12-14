@@ -6,9 +6,11 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 
@@ -1417,24 +1419,21 @@ void WriteQwen38SplitModelsToDirectory(
     const Qwen38DualGpuSplitPlan& plan,
     const std::filesystem::path& output_dir,
     std::string_view source_model_name) {
-  for (const char* name : {"model_stage0.onnx", "model_stage1.onnx", "split_manifest.json"}) {
-    std::error_code ec;
-    if (std::filesystem::exists(output_dir / name, ec) || ec) {
-      throw std::runtime_error("qwen38_graph_split: refusing to overwrite " + (output_dir / name).string() +
-                               "; choose an empty directory for the split model dump");
-    }
-  }
   std::filesystem::create_directories(output_dir);
   auto write_checked = [](const std::filesystem::path& dst, std::span<const std::byte> data) {
-    std::ofstream f(dst, std::ios::binary | std::ios::trunc);
+    // C11 exclusive creation is one operation: concurrent dumps and symlinks cannot overwrite an existing file.
+#ifdef _WIN32
+    FILE* opened = nullptr;
+    (void)_wfopen_s(&opened, dst.c_str(), L"wbx");
+    std::unique_ptr<FILE, decltype(&std::fclose)> f{opened, &std::fclose};
+#else
+    std::unique_ptr<FILE, decltype(&std::fclose)> f{std::fopen(dst.c_str(), "wbx"), &std::fclose};
+#endif
     if (!f) {
-      throw std::runtime_error("qwen38_graph_split: failed to open output file for writing: " + dst.string());
+      throw std::runtime_error("qwen38_graph_split: refusing to overwrite or unable to create output file: " + dst.string());
     }
-    if (!data.empty()) {
-      f.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
-    }
-    f.flush();
-    if (!f) {
+    if ((!data.empty() && std::fwrite(data.data(), 1, data.size(), f.get()) != data.size()) ||
+        std::fflush(f.get()) != 0) {
       throw std::runtime_error("qwen38_graph_split: failed while writing output file: " + dst.string());
     }
   };

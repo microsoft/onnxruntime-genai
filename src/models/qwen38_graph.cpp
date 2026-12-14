@@ -1182,14 +1182,8 @@ void Qwen38GraphEngine::ReleaseBindings() {
   if (stage0_) {
     for (auto& row : stage0_->dirs)
       for (auto& d : row) d.binding.reset();
-    if (stage0_->ev_inputs_ready && plane_.event_destroy) {
-      plane_.event_destroy(stage0_->ev_inputs_ready);
-      stage0_->ev_inputs_ready = nullptr;
-    }
-    if (stage0_->ev_stage0_done && plane_.event_destroy) {
-      plane_.event_destroy(stage0_->ev_stage0_done);
-      stage0_->ev_stage0_done = nullptr;
-    }
+    stage0_->ev_inputs_ready.reset();
+    stage0_->ev_stage0_done.reset();
   }
   for (auto& row : dirs_)
     for (auto& d : row) d.binding.reset();
@@ -2603,11 +2597,11 @@ void Qwen38GraphEngine::BuildStage0Target() {
   }
   {
     ScopedPlaneDevice s1_guard{plane_, stage1_device_id_, "cudaSetDevice(stage1 event)"};
-    plane_.Check(plane_.event_create(&s0->ev_inputs_ready), "cudaEventCreate(ev_inputs_ready)");
+    s0->ev_inputs_ready = PlaneEvent{plane_, stage1_device_id_};
   }
   {
     ScopedPlaneDevice s0_guard{plane_, s0->device_id, "cudaSetDevice(stage0 event)"};
-    plane_.Check(plane_.event_create(&s0->ev_stage0_done), "cudaEventCreate(ev_stage0_done)");
+    s0->ev_stage0_done = PlaneEvent{plane_, s0->device_id};
   }
 
   auto make_s0_tensor = [&](void* ptr, std::vector<int64_t> shp, ONNXTensorElementDataType tp) {
@@ -6357,14 +6351,14 @@ Qwen38GraphModel::Qwen38GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_e
     // Dumping the partitioned models is a host-side diagnostic (ORT_QWEN38_SPLIT_MODEL_DIR, an absolute path); a package
     // never selects a write destination. It never overwrites existing files, and a failed dump does not fail the load:
     // the sessions are always created from the in-memory partitions.
-    if (const auto dump_dir = ResolveQwen38SplitModelDumpDir(GetEnv("ORT_QWEN38_SPLIT_MODEL_DIR")); !dump_dir.empty()) {
-      try {
+    try {
+      if (const auto dump_dir = ResolveQwen38SplitModelDumpDir(GetEnv("ORT_QWEN38_SPLIT_MODEL_DIR")); !dump_dir.empty()) {
         WriteQwen38SplitModelsToDirectory(split_models, split_plan_, dump_dir, target_filename);
         if (g_log.enabled) Log("qwen38_graph") << "wrote the split Stage 0 / Stage 1 models to " << dump_dir << std::endl;
-      } catch (const std::exception& e) {
-        if (g_log.enabled && g_log.warning) {
-          Log("warning", std::string{"qwen38_graph: split model dump skipped: "} + e.what());
-        }
+      }
+    } catch (const std::exception& e) {
+      if (g_log.enabled && g_log.warning) {
+        Log("warning", std::string{"qwen38_graph: split model dump skipped: "} + e.what());
       }
     }
 

@@ -1522,9 +1522,8 @@ void Request::SampleExternalDraftLattice(size_t top_k, std::span<const int32_t> 
 
 int32_t Request::SampleExternalDraftDistribution(std::span<const int32_t> indices,
                                                  std::span<const float> probs) {
-  if (turn_policy_.IsGreedy() || !IsExecuting(status_) ||
-      indices.empty() || indices.size() != probs.size()) {
-    throw std::logic_error("External draft distribution sampling requires an active sampled turn and aligned non-empty spans.");
+  if (turn_policy_.IsGreedy() || !IsExecuting(status_)) {
+    throw std::logic_error("External draft distribution sampling requires an active sampled turn.");
   }
   return SampleSparseToken(indices, probs, draft_rng_);
 }

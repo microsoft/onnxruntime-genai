@@ -115,8 +115,9 @@ Environment variables take precedence over `genai_config.json` when non-empty:
 - `ORT_QWEN38_PIPELINE_DEVICES`: overrides `model.qwen38_graph.pipeline_devices` (`"auto"`, `"1,0"`, `"off"`).
 - `ORT_QWEN38_SPLIT_LAYER`: overrides `model.qwen38_graph.split_layer` (`"auto"`, `"0"`, or `1 .. L - 1`).
 - `ORT_QWEN38_SPLIT_MODEL_DIR` (diagnostic, no `genai_config.json` equivalent): an absolute directory into which the model
-  also writes `model_stage0.onnx`, `model_stage1.onnx`, and `split_manifest.json` for inspection. A relative path fails the
-  load. Existing files are never overwritten: the dump is then skipped with a warning and the model still loads.
+  also writes `model_stage0.onnx`, `model_stage1.onnx`, and `split_manifest.json` for inspection. Invalid paths (including
+  relative paths) skip the best-effort dump with a warning, not model loading. Each file is opened atomically in
+  create-new mode: an existing file or a concurrent writer can never be overwritten.
 
 The preflight resolves the pipeline specification once (an `"auto"` that finds fewer than two eligible GPUs resolves to
 no pipeline) and stores the resulting device pair in `model.qwen38_graph.pipeline_devices`; the KV cache policy, the
@@ -287,6 +288,8 @@ sequenceDiagram
   `stage0_->stream` and `stream_`; `Reset` and `ResetSlot` zero KV/shared stores, recurrent banks, and muted
   indexer lengths on both GPUs; `DestroyDecodeState` releases Stage 0 and Stage 1 `OrtIoBinding`s and CUDA events
   before destroying `session_target_stage0_` and `session_target_`.
+  Stage 0 and prefill events have move-only `PlaneEvent` owners from creation, so a later setup failure also releases
+  every earlier event on its creating device, even before the partially initialized state is published to the engine.
 
 ## Current limitations and error contracts
 

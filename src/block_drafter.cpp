@@ -103,6 +103,8 @@ TargetTokenSelection BuildIndependentDraftDistribution(
   if (top_k == 0) {
     return distribution;
   }
+  if (std::any_of(logits, logits + top_k, [](float score) { return std::isnan(score); }))
+    return {};  // An unusable proposal row, not a failure of committed-feature ingestion.
   std::vector<size_t> sorted_indices(top_k);
   std::iota(sorted_indices.begin(), sorted_indices.end(), 0);
   std::stable_sort(sorted_indices.begin(), sorted_indices.end(),
@@ -118,6 +120,8 @@ TargetTokenSelection BuildIndependentDraftDistribution(
     probabilities[i] = probability;
     sum += probability;
   }
+  if (!(sum > 0.0f) || !std::isfinite(sum))
+    return {};
 
   float cumulative = 0.0f;
   for (size_t i = 0; i < top_k; ++i) {
@@ -132,6 +136,8 @@ TargetTokenSelection BuildIndependentDraftDistribution(
   }
   const float kept_sum = std::accumulate(
       distribution.probs.begin(), distribution.probs.end(), 0.0f);
+  if (!(kept_sum > 0.0f) || !std::isfinite(kept_sum))
+    return {};
   for (float& probability : distribution.probs) {
     probability /= kept_sum;
   }
@@ -219,6 +225,8 @@ void BlockDrafterSampleLatticePath(const BlockDrafterLattice& lattice, size_t st
   for (size_t step = 0; step < steps; ++step) {
     const float* row = lattice.scores.data() + (step * width + previous) * width;
     const int32_t* candidates = lattice.candidate_ids.data() + step * width;
+    if (std::any_of(row, row + width, [](float score) { return std::isnan(score); }))
+      throw std::runtime_error("A DFlash 2 lattice row has NaN scores.");
     std::iota(order.begin(), order.end(), size_t{0});
     std::stable_sort(order.begin(), order.end(),
                      [row](size_t left, size_t right) { return row[left] > row[right]; });
@@ -242,6 +250,8 @@ void BlockDrafterSampleLatticePath(const BlockDrafterLattice& lattice, size_t st
       weights.push_back(probability);
     }
     const float kept = std::accumulate(weights.begin(), weights.end(), 0.0f);
+    if (!(kept > 0.0f) || !std::isfinite(kept))
+      throw std::runtime_error("A DFlash 2 lattice row has an invalid probability total.");
     std::discrete_distribution<size_t> draw(weights.begin(), weights.end());
     const size_t chosen = draw(rng);
 

@@ -25,8 +25,25 @@ if(USE_CUDA OR USE_TRT_RTX)
   endif()
 endif()
 
-if("${CMAKE_C_COMPILER_ID}" STREQUAL "GNU" AND CMAKE_C_COMPILER_VERSION VERSION_LESS 8)
-  message(FATAL_ERROR "GCC version must be greater than or equal to 8")
+# The plane is built into every CUDA library. Probe through nvcc, not just CXX: CUDA_HOST_COMPILER may select a
+# different compiler/standard library, and accepting C++20 syntax alone does not guarantee std::atomic_ref.
+if(USE_CUDA)
+  function(check_qwen38_plane_atomics)
+    include(CheckSourceCompiles)
+    set(CMAKE_CUDA_STANDARD 20)
+    set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+    check_source_compiles(CUDA "
+      #include <atomic>
+      int main() {
+        alignas(std::atomic_ref<unsigned>::required_alignment) unsigned ready = 0;
+        std::atomic_ref<unsigned>(ready).store(1, std::memory_order_release);
+        return ready != 1;
+      }" QWEN38_CUDA_HAS_ATOMIC_REF)
+    if(NOT QWEN38_CUDA_HAS_ATOMIC_REF)
+      message(FATAL_ERROR "The CUDA Qwen3.8 plane requires C++20 std::atomic_ref in the CUDA host standard library. Use a supported CUDA toolkit and GCC 11+ (libstdc++) or Visual Studio 2022; GCC 8/9 are not supported.")
+    endif()
+  endfunction()
+  check_qwen38_plane_atomics()
 endif()
 
 # CUDA Being enabled will make it not a debug build without this option, so all of the C++ headers will complain

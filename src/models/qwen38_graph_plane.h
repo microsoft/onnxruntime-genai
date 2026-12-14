@@ -198,6 +198,24 @@ struct ScopedPlaneDevice {
   ScopedPlaneDevice& operator=(const ScopedPlaneDevice&) = delete;
 };
 
+// Events own their device as well as their handle, including during partial pipeline setup.
+struct PlaneEvent {
+  PlaneEvent() = default;
+  PlaneEvent(Qwen38Plane& plane, int device);
+  ~PlaneEvent();
+  PlaneEvent(PlaneEvent&& other) noexcept;
+  PlaneEvent& operator=(PlaneEvent&& other) noexcept;
+  PlaneEvent(const PlaneEvent&) = delete;
+  PlaneEvent& operator=(const PlaneEvent&) = delete;
+  operator void*() const noexcept { return event_; }
+  void reset() noexcept;
+
+ private:
+  Qwen38Plane* plane_{};
+  void* event_{};
+  int device_{-1};
+};
+
 // Zero-initialised device allocation owned by RAII.
 struct PlaneBuffer {
   PlaneBuffer() = default;

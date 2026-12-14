@@ -73,6 +73,8 @@ class ScriptedQwen38Device final : public Qwen38DecodeDevice {
   std::vector<int32_t> sampled_draft_tokens;
   std::vector<std::vector<int32_t>> sampled_draft_dist_indices;
   std::vector<std::vector<float>> sampled_draft_dist_probs;
+  std::function<void(size_t, const SampledDraftCallbacks&, std::vector<int32_t>&,
+                     std::vector<std::vector<int32_t>>&, std::vector<std::vector<float>>&)> sample_proposal;
   std::map<size_t, TokenSampler> samplers;
   std::map<size_t, SampledDraftCallbacks> sampled_draft_callbacks;
   bool SupportsSampling() const override { return sampling_supported; }
@@ -499,19 +501,24 @@ class ScriptedQwen38Device final : public Qwen38DecodeDevice {
     const auto sampler = samplers.find(slot);
     if (sampler != samplers.end() && sampler->second) {
       const auto cb = sampled_draft_callbacks.find(slot);
-      if (!sampled_draft_tokens.empty() && cb != sampled_draft_callbacks.end() && cb->second) {
-        const size_t k = std::min<size_t>(sampled_draft_tokens.size(), 7);
+      auto draft_tokens = sampled_draft_tokens;
+      auto draft_indices = sampled_draft_dist_indices;
+      auto draft_probs = sampled_draft_dist_probs;
+      if (sample_proposal && cb != sampled_draft_callbacks.end() && cb->second)
+        sample_proposal(slot, cb->second, draft_tokens, draft_indices, draft_probs);
+      if (!draft_tokens.empty() && cb != sampled_draft_callbacks.end() && cb->second) {
+        const size_t k = std::min<size_t>(draft_tokens.size(), 7);
         std::array<int64_t, 8> preds{};
         int accepted = 0;
         bool ended_early = false;
         for (size_t j = 0; j < k; ++j) {
           std::span<const int32_t> qi;
           std::span<const float> qp;
-          if (j < sampled_draft_dist_indices.size() && j < sampled_draft_dist_probs.size()) {
-            qi = sampled_draft_dist_indices[j];
-            qp = sampled_draft_dist_probs[j];
+          if (j < draft_indices.size() && j < draft_probs.size()) {
+            qi = draft_indices[j];
+            qp = draft_probs[j];
           }
-          const auto v = cb->second.verify_draft(sampled_logits, sampled_draft_tokens[j], qi, qp);
+          const auto v = cb->second.verify_draft(sampled_logits, draft_tokens[j], qi, qp);
           preds[j] = v.token;
           if (!v.accepted || v.is_stop) {
             ended_early = true;

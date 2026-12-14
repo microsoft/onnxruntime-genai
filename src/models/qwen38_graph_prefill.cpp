@@ -569,7 +569,7 @@ void Qwen38GraphEngine::BuildFastPrefill() {
             static_cast<size_t>(fast->chunk) * static_cast<size_t>(model_.config_->model.decoder.hidden_size) * 2;
         fast->stage0_embeds = PlaneBuffer(plane_, max_emb_bytes, stage0_->stream, stage0_->device_id);
         ScopedPlaneDevice s0_guard{plane_, stage0_->device_id, "cudaSetDevice(s0 embeds upload event)"};
-        plane_.Check(plane_.event_create(&fast->ev_s0_embeds_uploaded), "cudaEventCreate(ev_s0_embeds_uploaded)");
+        fast->ev_s0_embeds_uploaded = PlaneEvent{plane_, stage0_->device_id};
       }
       {
         std::vector<int64_t> ones_h(slots, 1), ar64_h(slots);
@@ -618,11 +618,11 @@ void Qwen38GraphEngine::BuildFastPrefill() {
           }
           {
             ScopedPlaneDevice s1_guard{plane_, stage1_device_id_, "cudaSetDevice(pipe s1 event)"};
-            plane_.Check(plane_.event_create(&fast->ev_s0_inputs_ready[b]), "cudaEventCreate(ev_s0_inputs_ready)");
+            fast->ev_s0_inputs_ready[b] = PlaneEvent{plane_, stage1_device_id_};
           }
           {
             ScopedPlaneDevice s0_guard{plane_, stage0_->device_id, "cudaSetDevice(pipe s0 event)"};
-            plane_.Check(plane_.event_create(&fast->ev_s0_bridge_ready[b]), "cudaEventCreate(ev_s0_bridge_ready)");
+            fast->ev_s0_bridge_ready[b] = PlaneEvent{plane_, stage0_->device_id};
           }
         }
         fast->stage0_run_options = OrtRunOptions::Create();
@@ -728,27 +728,11 @@ void Qwen38GraphEngine::BuildFastPrefill() {
 void Qwen38GraphEngine::ShutdownFastPrefillPipeline() noexcept {
   if (!fast_) return;
   fast_->StopWorker();
-  if (plane_.event_destroy) {
-    // ScopedPlaneDevice throws when cudaSetDevice fails; this cleanup is noexcept, so each event is released on its own.
-    auto destroy_event = [&](void*& ev, int device_id, const char* what) noexcept {
-      if (!ev) return;
-      try {
-        ScopedPlaneDevice guard{plane_, device_id, what};
-        (void)plane_.event_destroy(ev);
-      } catch (...) {
-      }
-      ev = nullptr;
-    };
-    for (int b = 0; b < 2; ++b) {
-      destroy_event(fast_->ev_s0_inputs_ready[b], stage1_device_id_, "cudaSetDevice(destroy pipe s1 event)");
-      if (stage0_) {
-        destroy_event(fast_->ev_s0_bridge_ready[b], stage0_->device_id, "cudaSetDevice(destroy pipe s0 event)");
-      }
-    }
-    if (stage0_) {
-      destroy_event(fast_->ev_s0_embeds_uploaded, stage0_->device_id, "cudaSetDevice(destroy s0 embeds upload event)");
-    }
+  for (int b = 0; b < 2; ++b) {
+    fast_->ev_s0_inputs_ready[b].reset();
+    fast_->ev_s0_bridge_ready[b].reset();
   }
+  fast_->ev_s0_embeds_uploaded.reset();
 }
 
 void Qwen38GraphEngine::FastReset() {

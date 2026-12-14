@@ -10,11 +10,13 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <iterator>
 #include <limits>
 #include <map>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -3333,6 +3335,31 @@ TEST(Qwen38SampledDraftProposalTest, RecoverableFailuresDropTheDraftsAndStateErr
                std::logic_error);
 }
 
+TEST(Qwen38SampledDraftProposalTest, InvalidIndependentScoresProduceAnUnusableProposalNotAnIngestionFailure) {
+  const std::array<int32_t, 2> candidates{12, 13};
+  for (const auto& scores : std::vector<std::array<float, 2>>{
+           {4.0f, std::numeric_limits<float>::quiet_NaN()},
+           {-std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()},
+           {std::numeric_limits<float>::infinity(), 0.0f}}) {
+    const auto distribution = BlockDrafterIndependentDraftDistribution(
+        candidates.data(), scores.data(), candidates.size(), 1.0f, 1.0f, 0.0f);
+    EXPECT_TRUE(distribution.indices.empty());
+    EXPECT_TRUE(distribution.probs.empty());
+  }
+}
+
+TEST(Qwen38SampledDraftProposalTest, InvalidProbabilitiesAreRejectedBeforeDrawing) {
+  const std::array<int32_t, 2> candidates{12, 13};
+  std::mt19937 rng{42};
+  const auto before = rng;
+  for (const auto& probabilities : std::vector<std::array<float, 2>>{
+           {0.0f, 0.0f}, {-1.0f, 2.0f}, {1.0f, std::numeric_limits<float>::quiet_NaN()},
+           {1.0f, std::numeric_limits<float>::infinity()}}) {
+    EXPECT_THROW(SampleSparseToken(candidates, probabilities, rng), std::runtime_error);
+    EXPECT_EQ(rng, before);
+  }
+}
+
 TEST(Qwen38ActiveVerifyRowsTest, FeedbackUsesSelectedRowCountAndCommittedTokens) {
   // With a cap of 8, selecting 4 rows and accepting all 3 drafts commits 4 tokens (TokenCount() == 4 == selected_rows),
   // which triggers the +2 full-window growth allowance: 4 + margin(1) + 2 = 7.
@@ -4168,6 +4195,32 @@ TEST(Qwen38SplitModelDumpTest, DumpingIsAnExplicitAbsoluteHostSideDiagnostic) {
   EXPECT_EQ(ResolveQwen38SplitModelDumpDir(absolute.string()), absolute);
 }
 
+TEST(Qwen38SplitModelDumpTest, ConcurrentWritersCreateEachFileExclusively) {
+  const auto dir = MakeScratchDir("split_dump_race");
+  std::atomic<int> ready{0};
+  auto dump = [&](char value) {
+    Qwen38SplitOnnxModels split;
+    split.stage0_model_bytes.assign(4096, static_cast<std::byte>(value));
+    split.stage1_model_bytes = split.stage0_model_bytes;
+    ++ready;
+    while (ready.load() != 2) std::this_thread::yield();
+    try {
+      WriteQwen38SplitModelsToDirectory(split, {}, dir, std::string(1, value));
+      return true;
+    } catch (const std::runtime_error&) {
+      return false;
+    }
+  };
+  auto first = std::async(std::launch::async, dump, 'A');
+  auto second = std::async(std::launch::async, dump, 'B');
+  const bool first_won = first.get();
+  EXPECT_NE(first_won, second.get());
+  for (const char* name : {"model_stage0.onnx", "model_stage1.onnx"}) {
+    std::ifstream file{dir / name, std::ios::binary};
+    EXPECT_EQ(std::string(std::istreambuf_iterator<char>(file), {}), std::string(4096, first_won ? 'A' : 'B'));
+  }
+}
+
 namespace {
 
 struct StreamDeviceRecorder {
@@ -4229,6 +4282,34 @@ TEST(Qwen38PlaneStreamTest, AStage0StreamIsDestroyedOnItsDeviceWhenStage1Creatio
   }
   EXPECT_EQ(StreamDeviceRecorder::calls, (std::vector<std::string>{"create@1", "destroy@1"}));
   EXPECT_EQ(StreamDeviceRecorder::current_device, 0);
+}
+
+TEST(Qwen38PlaneEventTest, PartialStage0AndPrefillSetupReleaseTheFirstEventOnItsDevice) {
+  Qwen38Plane plane;
+  plane.error_string = &StreamDeviceRecorder::ErrorString;
+  plane.get_device = &StreamDeviceRecorder::GetDevice;
+  plane.set_device = &StreamDeviceRecorder::SetDevice;
+  plane.event_create = &StreamDeviceRecorder::StreamCreate;
+  plane.event_destroy = &StreamDeviceRecorder::StreamDestroy;
+  // Both state holders allocate events before further fallible allocations.
+  struct PipelineState {
+    PlaneEvent inputs_ready;
+    PlaneEvent stage0_done;
+  };
+  for (int failure : {0, 1}) {
+    StreamDeviceRecorder::current_device = 0;
+    StreamDeviceRecorder::calls.clear();
+    EXPECT_THROW({
+      PipelineState state;
+      state.inputs_ready = (PlaneEvent{plane, 1});
+      if (failure == 0) throw std::bad_alloc{};
+      plane.event_create = [](void**) { return 1; };
+      state.stage0_done = (PlaneEvent{plane, 0});
+    }, std::exception);
+    plane.event_create = &StreamDeviceRecorder::StreamCreate;
+    EXPECT_EQ(StreamDeviceRecorder::calls, (std::vector<std::string>{"create@1", "destroy@1"}));
+    EXPECT_EQ(StreamDeviceRecorder::current_device, 0);
+  }
 }
 
 namespace {

@@ -1182,10 +1182,10 @@ struct Qwen38GraphEngine final : Qwen38DecodeDevice {
     PlaneBuffer pipe_idx[2], pipe_ples[2], pipe_embeds[2];
     PlaneBuffer pipe_stage0_tokens[2], pipe_stage0_idx[2], pipe_stage0_ples[2], pipe_stage0_embeds[2];
     PlaneBuffer pipe_stage0_bridge_out[2], pipe_stage1_bridge_in[2];
-    void* ev_s0_inputs_ready[2]{nullptr, nullptr};
-    void* ev_s0_bridge_ready[2]{nullptr, nullptr};
+    PlaneEvent ev_s0_inputs_ready[2];
+    PlaneEvent ev_s0_bridge_ready[2];
     // embeds_host is read by the asynchronous Stage 0 embedding upload: it is refilled only after that upload ran.
-    void* ev_s0_embeds_uploaded{nullptr};
+    PlaneEvent ev_s0_embeds_uploaded;
     Qwen38PinnedUploadFence embeds_host_fence;
     std::unique_ptr<OrtRunOptions> stage0_run_options;
     std::mutex s0_worker_mu;
@@ -1220,8 +1220,8 @@ struct Qwen38GraphEngine final : Qwen38DecodeDevice {
     int device_id{-1};
     void* stream{};
     OrtMemoryInfo* memory_info{};
-    void* ev_inputs_ready{};
-    void* ev_stage0_done{};
+    PlaneEvent ev_inputs_ready;
+    PlaneEvent ev_stage0_done;
     std::map<std::string, std::unique_ptr<DevTensor>> store;
     std::map<std::string, std::unique_ptr<DevTensor>> shared;
     std::map<std::string, std::unique_ptr<DevTensor>> state_update_tensors;

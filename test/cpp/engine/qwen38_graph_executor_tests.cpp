@@ -30,6 +30,7 @@
 #include "engine_test_doubles.h"
 #include "engine_test_helpers.h"
 #include "models/qwen38_ort_env.h"
+#include "models/qwen38_graph.h"
 #include "qwen38_graph_test_doubles.h"
 
 namespace Generators::test {
@@ -2486,6 +2487,21 @@ TEST_F(Qwen38GraphEngineTest, DraftSamplersReportUnsampleableProposalsAsRecovera
   EXPECT_THROW(callbacks.sample_lattice(0, candidates, {}, 2, tokens, indices, probs), Qwen38DraftProposalError);
   const std::vector<float> nan_scores(8, std::numeric_limits<float>::quiet_NaN());
   EXPECT_THROW(callbacks.sample_lattice(2, candidates, nan_scores, 2, tokens, indices, probs), Qwen38DraftProposalError);
+  // Even a NaN outside the kept top-k must be rejected before the sort comparator sees it.
+  const std::vector<int32_t> wide_candidates{12, 13, 14, 12, 13, 14};
+  std::vector<float> mixed_scores(18, 0.0f);
+  mixed_scores[0] = 4.0f;
+  mixed_scores[2] = std::numeric_limits<float>::quiet_NaN();
+  EXPECT_THROW(callbacks.sample_lattice(3, wide_candidates, mixed_scores, 2, tokens, indices, probs),
+               Qwen38DraftProposalError);
+  for (const auto& invalid : std::vector<std::vector<float>>{
+           {0.0f, 0.0f}, {-1.0f, 2.0f}, {1.0f, std::numeric_limits<float>::quiet_NaN()},
+           {1.0f, std::numeric_limits<float>::infinity()}}) {
+    EXPECT_THROW(callbacks.sample_distribution(std::array<int32_t, 2>{12, 13}, invalid), Qwen38DraftProposalError);
+  }
+  EXPECT_THROW(callbacks.sample_distribution({}, {}), Qwen38DraftProposalError);
+  EXPECT_THROW(callbacks.sample_distribution(std::array<int32_t, 2>{12, 13}, std::array<float, 1>{1.0f}),
+               Qwen38DraftProposalError);
 
   // A Request that no longer runs a sampled turn is a state error: it stays fatal (not a proposal failure).
   ASSERT_EQ(RunToCompletion(*engine, request).failure_flags, 0u);
@@ -2497,6 +2513,49 @@ TEST_F(Qwen38GraphEngineTest, DraftSamplersReportUnsampleableProposalsAsRecovera
     ADD_FAILURE() << "a finished turn was reported as a recoverable proposal failure: " << error.what();
   } catch (const std::logic_error&) {
   }
+}
+
+TEST_F(Qwen38GraphEngineTest, InvalidDraftDistributionFallsBackOnlyItsLiveSlot) {
+  device_ = std::make_shared<ScriptedQwen38Device>(68, true, 2);
+  device_->SetDrafts(2, {2});
+  device_->sampling_supported = true;
+  device_->sampled_logits.assign(model_->config_->model.vocab_size, -1000.0f);
+  device_->sampled_logits[12] = 5.0f;
+  std::array<size_t, 2> proposals{};
+  device_->sample_proposal = [&](size_t slot, const Qwen38DecodeDevice::SampledDraftCallbacks& callbacks,
+                                  auto& tokens, auto& indices, auto& probs) {
+    std::vector<std::vector<TargetTokenSelection>> distributions(1, std::vector<TargetTokenSelection>(2));
+    for (auto& row : distributions[0]) {
+      row.indices = {12};
+      row.probs = {slot == 0 ? 0.0f : 1.0f};
+    }
+    std::string failure;
+    const bool sampled = SampleQwen38DraftProposal(Config::Model::Dflash2::SampledProposal::Independent, 2,
+                                                   {}, distributions, {}, callbacks, tokens, indices, probs, failure);
+    ++proposals[slot];
+    EXPECT_EQ(sampled, slot != 0);
+    EXPECT_EQ(tokens.size(), slot == 0 ? 0u : 2u);
+    EXPECT_EQ(failure.empty(), slot != 0);
+  };
+  auto engine = MakeEngine();
+  std::vector<std::shared_ptr<Request>> requests;
+  for (int slot = 0; slot < 2; ++slot) {
+    auto request = engine->CreateRequest();
+    auto options = Limit(8);
+    options.request = request;
+    options.do_sample = true;
+    options.top_k = 2;
+    request->BeginTurn(Prompt(4), options);
+    requests.push_back(std::move(request));
+  }
+  const auto results = RunAllToCompletion(*engine, requests);
+  for (const auto& result : results) {
+    EXPECT_EQ(result.failure_flags, 0u);
+    EXPECT_EQ(result.tokens, std::vector<int32_t>(8, 12));
+  }
+  EXPECT_GT(proposals[0], 0u);
+  EXPECT_GT(proposals[1], 0u);
+  EXPECT_GT(engine->GetSpeculativeStats().draft_tokens_accepted, 0u);
 }
 
 TEST_F(Qwen38GraphEngineTest, ADeviceFailureIsFatalAndReportedThroughTheEngineErrorTaxonomy) {
