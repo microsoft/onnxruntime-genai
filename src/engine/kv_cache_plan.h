@@ -49,6 +49,6 @@ void ValidateEffectiveKvCacheLayouts(const Config& config, const ModelStateMetad
 
 // Validates only the paged layers owned by a decoder partition.
 void ValidateEffectiveKvCacheLayouts(const Config& config, const ModelStateMetadata& metadata,
-                                    std::span<const int> layer_ids);
+                                     std::span<const int> layer_ids);
 
 }  // namespace Generators

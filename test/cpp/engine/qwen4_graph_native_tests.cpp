@@ -1,9 +1,11 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -20,10 +22,56 @@
 #include <gtest/gtest.h>
 
 #include "engine_test_helpers.h"
+#include "models/preprocessing/genai_tokenizer.h"
 #include "models/qwen4_graph.h"
 #include "scoped-environment-variable.h"
 
 #if USE_CUDA
+
+namespace Generators {
+
+struct Qwen4GraphEngineTestPeer {
+  struct SidePlane {
+    std::string name;
+    void* input{};
+    std::vector<void*> outputs;
+    std::vector<uint8_t> data;
+  };
+
+  static std::vector<SidePlane> Stage0SidePlanes(Qwen4GraphEngine& engine) {
+    engine.SyncStream();
+    auto& stage = *engine.stage0_;
+    std::vector<SidePlane> result;
+    for (const auto& [name, tensor] : stage.store) {
+      if (!name.ends_with("_side")) continue;
+      SidePlane plane;
+      plane.name = name;
+      plane.input = tensor->value->GetTensorMutableRawData();
+      const auto output_name = "present." + name.substr(std::string{"past_key_values."}.size());
+      for (int phase = 0; phase < engine.num_banks_; ++phase) {
+        const auto& binding = stage.dirs[engine.verify_rows_ - 1][phase].binding;
+        const auto names = binding->GetOutputNames();
+        const auto values = binding->GetOutputValues();
+        const auto found = std::find(names.begin(), names.end(), output_name);
+        plane.outputs.push_back(values.at(static_cast<size_t>(found - names.begin()))->GetTensorMutableRawData());
+      }
+      // Only inspect the mapped first-head prefix, not uncommitted VMM pages.
+      const size_t rows = std::min<int64_t>(512, tensor->shape.at(2));
+      plane.data.resize(rows * static_cast<size_t>(tensor->shape.at(3)) * Ort::SizeOf(tensor->type));
+      result.push_back(std::move(plane));
+    }
+    engine.plane_.Check(engine.plane_.set_device(stage.device_id), "select Stage 0 for side-plane inspection");
+    for (auto& plane : result) {
+      engine.plane_.Check(engine.plane_.memcpy_d2h(plane.data.data(), plane.input, plane.data.size(), stage.stream),
+                          "read Stage 0 side plane");
+    }
+    engine.plane_.Check(engine.plane_.stream_sync(stage.stream), "synchronize Stage 0 side-plane inspection");
+    engine.plane_.Check(engine.plane_.set_device(engine.stage1_device_id_), "restore Stage 1 after side-plane inspection");
+    return result;
+  }
+};
+
+}  // namespace Generators
 
 namespace Generators::test {
 namespace {
@@ -493,6 +541,66 @@ TEST_F(Qwen4GraphNativeTest, RuntimeProfileKvFormatReachesSessionOptions) {
   auto model = CreateModel(GetOrtEnv(), std::move(config));
   EXPECT_TRUE(model->session_options_->HasConfigEntry("session.kv_cache.preset"));
   EXPECT_TRUE(model->session_options_->HasConfigEntry("session.kv_cache.strict"));
+}
+
+TEST_F(Qwen4GraphNativeTest, CudaPluginStage0AttentionUpdatesTheNextDecodeSidePlaneInput) {
+  const char* package = std::getenv("ORT_QWEN4_TEST_MODEL");
+  const char* devices = std::getenv("ORT_QWEN4_TEST_PIPELINE_DEVICES");
+  if (!package || !devices) GTEST_SKIP() << "Set a real QSA package and ORT_QWEN4_TEST_PIPELINE_DEVICES=1,0";
+  const ScopedEnvironmentVariable profile{"ORTGENAI_ENABLE_RUNTIME_PROFILE", "none"};
+  const ScopedEnvironmentVariable pipeline{"ORT_QWEN4_PIPELINE_DEVICES", devices};
+  const ScopedEnvironmentVariable streaming{"ORT_QWEN4_KV_STREAMING", "off"};
+  // Isolate the binding from speculative acceptance while still running successive target decodes.
+  const ScopedEnvironmentVariable reject{"ORT_QWEN4_FORCE_REJECT", "1"};
+  auto config = CreateConfig(GetOrtEnv(), package);
+  OverlayConfig(*config, R"({
+    "model": {
+      "decoder": {
+        "kv_cache": {"format": {"preset": "k8v4", "strict": true}},
+        "session_options": {
+          "ep.cuda.gemm_tactic_cache_to_model": "0",
+          "session.moe.offload.mode": "required",
+          "session.moe.offload.device_expert_bytes": "4294967296"
+        }
+      },
+      "qwen4_graph": {
+        "max_batch_size": 1,
+        "prefill": {"enabled": true, "chunk": 128, "warmup_lengths": [128]}
+      },
+      "dflash2": {"session_options": {"ep.cuda.gemm_tactic_cache_to_model": "0"}}
+    },
+    "engine": {"dynamic_batching": {"max_batch_size": 1, "prefix_caching": false}}
+  })");
+  auto model = CreateModel(GetOrtEnv(), std::move(config));
+  auto* qwen = dynamic_cast<Qwen4GraphModel*>(model.get());
+  ASSERT_NE(qwen, nullptr);
+  ASSERT_TRUE(qwen->dual_gpu_);
+  auto before = Qwen4GraphEngineTestPeer::Stage0SidePlanes(*qwen->engine_);
+  ASSERT_FALSE(before.empty()) << "The CUDA Plugin must transform real Stage 0 attention and emit side planes";
+  const auto text = model->CreateTokenizer()->Encode("The quick brown fox visits a different city every day. ");
+  ASSERT_FALSE(text.empty());
+  std::vector<int32_t> prompt(293);
+  for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = text[i % text.size()];
+  auto engine = std::make_shared<Engine>(model);
+  TurnOptions options;
+  options.max_generated_tokens = 8;
+  const auto request = CreateRequestWithPrompt(engine, prompt, options);
+  for (int step = 0; step < 3; ++step) {
+    SCOPED_TRACE(step);
+    const auto event = RunOne(*engine);
+    ASSERT_EQ(event.error_code, EngineErrorCode::None);
+    ASSERT_NE(event.flags & EngineEventFlagToken, 0u);
+    auto after = Qwen4GraphEngineTestPeer::Stage0SidePlanes(*qwen->engine_);
+    ASSERT_EQ(after.size(), before.size());
+    for (size_t i = 0; i < after.size(); ++i) {
+      SCOPED_TRACE(after[i].name);
+      EXPECT_EQ(after[i].input, before[i].input);
+      ASSERT_FALSE(after[i].outputs.empty());
+      for (void* output : after[i].outputs) EXPECT_EQ(output, after[i].input);
+      EXPECT_NE(after[i].data, before[i].data) << "Attention must update the input reused by the next decode";
+    }
+    before = std::move(after);
+  }
 }
 
 // The counter graph above only reads position 0, inside the hot window. This one reads its KV counter at a position past

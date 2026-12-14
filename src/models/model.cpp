@@ -1757,7 +1757,7 @@ void Model::CreateSessionOptions() {
     auto& target = config_->model.decoder.session_options.config_entries;
     for (const auto& entry : kv_entries) {
       auto it = std::find_if(target.begin(), target.end(),
-                            [&](const Config::NamedString& existing) { return existing.first == entry.first; });
+                             [&](const Config::NamedString& existing) { return existing.first == entry.first; });
       if (it == target.end()) {
         target.push_back(entry);
         kv_cache_entries_added = true;

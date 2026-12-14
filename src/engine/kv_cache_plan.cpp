@@ -260,7 +260,7 @@ void ValidateEffectiveKvCacheLayouts(const Config& config, const ModelStateMetad
 }
 
 void ValidateEffectiveKvCacheLayouts(const Config& config, const ModelStateMetadata& metadata,
-                                    std::span<const int> layer_ids) {
+                                     std::span<const int> layer_ids) {
   const auto& decoder = config.model.decoder;
   if (!decoder.kv_cache.has_value() || !decoder.kv_cache->format.strict) return;
   const KvCacheFormatPair global = ResolveGlobalKvFormat(config);

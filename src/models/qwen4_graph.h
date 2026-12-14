@@ -873,6 +873,7 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   double ple_register_seconds{};
 
  private:
+  friend struct Qwen4GraphEngineTestPeer;
   struct PrefixState;
   static constexpr int kMaxBatch = Config::Model::Qwen4Graph::kMaxBatchSize;
   // The int64 control words of one request slot in ctl_ (the `state` of the plane's prep): the slots lie this far apart for

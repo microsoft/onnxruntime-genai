@@ -20,6 +20,11 @@ so equal-layout codecs such as rotated and unrotated INT8 cannot be distinguishe
 Use an ORT build supporting the requested codec and validate inference numerically;
 `strict=false` additionally permits fallback to an incompatible exported layout.
 
+Qwen4 runtime-format side planes are in-place stores, including on Stage 0 of a
+dual-GPU target. Each side-plane output shares its corresponding input allocation
+across ring phases and subsequent decode calls; it does not rotate with recurrent
+state banks.
+
 > **Experimental low-level API:** An Engine creates model-bound Requests. `BeginTurn()` queues both
 > initial input and later continuation input and snapshots an opaque `TurnOptions` object. Request
 > creation can also snapshot a prompt-plus-generated session-token limit. Successful Turns receive
