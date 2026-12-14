@@ -27,6 +27,7 @@ import json
 import os
 import re
 import shutil
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -709,12 +710,18 @@ def emit_coexisting_1m_yarn_variant(
     cap = ContextCapacity(context_length, "unified")
     out_onnx_name = ContextCapacity(context_length, "fixed").graph_filename
 
-    base_model = (
-        onnx.load(str(pkg_dir / "model.onnx"), load_external_data=False) if model_proto is None else model_proto
-    )
-    model_1m = onnx.ModelProto()
-    model_1m.CopyFrom(base_model)
-    inits_map = {t.name: t for t in model_1m.graph.initializer}
+    # Use the same source-tree import convention as the package graph builder, without requiring an installed SDK.
+    models_dir = Path(__file__).resolve().parents[3] / "src" / "python" / "py" / "models"
+    if str(models_dir) not in sys.path:
+        sys.path.insert(0, str(models_dir))
+    import onnx_ir as ir  # noqa: PLC0415
+    from builders.onnx_source import OnnxSourceModel  # noqa: PLC0415
+
+    base_model = onnx.load(str(pkg_dir / "model.onnx"), load_external_data=False)
+    if model_proto is not None and model_proto != base_model:
+        raise ValueError("YaRN source must match the saved model.onnx; export the source before building its variant")
+    source = OnnxSourceModel.load_source(pkg_dir / "model.onnx")
+    inits_map = {t.name: t for t in base_model.graph.initializer}
 
     rotary_dt = (
         int(inits_map["model.rotary_emb.cos_cache"].data_type)
@@ -760,7 +767,12 @@ def emit_coexisting_1m_yarn_variant(
 
     cons_data_path = pkg_dir / "model.onnx.data"
     new_ext_inits: dict[str, TensorProto] = {}
-    if append_to_consolidated_data and cons_data_path.is_file() and cons_data_path.stat().st_nlink == 1:
+    if (
+        append_to_consolidated_data
+        and cons_data_path.is_file()
+        and not cons_data_path.is_symlink()
+        and cons_data_path.stat().st_nlink == 1
+    ):
         page_align = 4096
         cur_off = cons_data_path.stat().st_size
         with open(cons_data_path, "ab") as f_cons:
@@ -777,34 +789,69 @@ def emit_coexisting_1m_yarn_variant(
             if tail_pad:
                 write_all(out_fd, b"\x00" * tail_pad)
     else:
-        yarn_writer = AlignedBlobWriter(pkg_dir, "yarn_1m_rope.data")
+        # A previous variant or a hard-linked companion may still own an existing rotary shard.
+        yarn_filename = "yarn_1m_rope.data"
+        suffix = 1
+        while (pkg_dir / yarn_filename).exists() or (pkg_dir / yarn_filename).is_symlink():
+            yarn_filename = f"yarn_1m_rope_{suffix}.data"
+            suffix += 1
+        yarn_writer = AlignedBlobWriter(pkg_dir, yarn_filename)
         for name, raw_bytes, dt, dims in table_specs:
             info = yarn_writer.write_raw(raw_bytes, dt, dims)
             new_ext_inits[name] = make_ext_init(name, *info)
 
-    for idx, t in enumerate(model_1m.graph.initializer):
-        if t.name == "contrib_const_dsa_total_seq":
-            model_1m.graph.initializer[idx].CopyFrom(
-                numpy_helper.from_array(np.array([cap.kv_capacity], dtype=np.int32), name=t.name)
-            )
-        elif t.name in new_ext_inits:
-            model_1m.graph.initializer[idx].CopyFrom(new_ext_inits[t.name])
+    initializers = {}
+    for name, tensor in new_ext_inits.items():
+        ext = {e.key: e.value for e in tensor.external_data}
+        initializers[name] = ir.ExternalTensor(
+            ext["location"],
+            int(ext["offset"]),
+            int(ext["length"]),
+            ir.DataType(tensor.data_type),
+            shape=ir.Shape(tensor.dims),
+            name=name,
+            base_dir=str(pkg_dir.resolve()),
+        )
+    if "contrib_const_dsa_total_seq" in inits_map:
+        initializers["contrib_const_dsa_total_seq"] = ir.tensor(np.array([cap.kv_capacity], dtype=np.int32))
 
-    for n in model_1m.graph.node:
-        if n.op_type == "PackedSparseAttentionIndexer":
-            for a in n.attribute:
-                if a.name == "state_capacity":
-                    a.i = cap.state_capacity
-
-    ensure_unified_dynamic_cache_model(model_1m, cap.kv_capacity, cap.state_capacity)
-    props = {p.key: p.value for p in model_1m.metadata_props}
+    value_shapes = {}
+    for value in [*base_model.graph.input, *base_model.graph.output, *base_model.graph.value_info]:
+        if not value.type.HasField("tensor_type") or not value.type.tensor_type.HasField("shape"):
+            continue
+        shape = [
+            d.dim_param or (d.dim_value if d.HasField("dim_value") else None)
+            for d in value.type.tensor_type.shape.dim
+        ]
+        if value.name in ("past_position_ids", "present_position_ids") and len(shape) == 2:
+            shape[1] = "kv_capacity"
+        elif value.name.endswith((".key", ".value")) and len(shape) == 4:
+            shape[2] = "kv_capacity"
+        elif value.name.endswith(".index_key") and len(shape) == 3:
+            shape[1] = "state_capacity"
+        else:
+            continue
+        value_shapes[value.name] = shape
+    node_attributes = {
+        index: {"state_capacity": cap.state_capacity}
+        for index, node in enumerate(base_model.graph.node)
+        if node.op_type == "PackedSparseAttentionIndexer" and any(a.name == "state_capacity" for a in node.attribute)
+    }
+    props = {p.key: p.value for p in base_model.metadata_props}
     props["experiment.fixed_kv_capacity"] = str(cap.kv_capacity)
     props["qwen38.position_config"] = json.dumps(
         position_config(eff_rope, cap.positional_rows, cap.positional_rows, cap),
         sort_keys=True,
     )
-    helper.set_model_props(model_1m, props)
-    save_model_replacing(model_1m, pkg_dir / out_onnx_name)
+    variant = OnnxSourceModel(
+        source,
+        extra_options={"filename": out_onnx_name},
+        initializers=initializers,
+        value_shapes=value_shapes,
+        node_attributes=node_attributes,
+        metadata_props=props,
+    )
+    variant.save_model(pkg_dir, preserve_external_data=True)
 
     extend_dflash2_rope_tables(pkg_dir, cap.positional_rows, rope_theta=dflash_rope_theta)
     strip_target_only_rotary_from_weights_pool(pkg_dir)

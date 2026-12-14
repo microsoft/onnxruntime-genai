@@ -3070,6 +3070,11 @@ def test_clean_package_and_clean_from_strip_optional_files_and_preserve_runtime_
     m_co = onnx.load(str(coexist_pkg / "model.onnx"), load_external_data=False)
     m_co.graph.initializer.append(po.make_ext_init("model.rotary_emb.cos_cache", "model.onnx.data", 0, 256, 1, [2, 32]))
     m_co.graph.node.append(helper.make_node("Identity", ["model.rotary_emb.cos_cache"], ["rot_out"]))
+    # The package-only fixture's prefix-commit node has placeholder operands; source construction requires valid inputs.
+    defined = {v.name for v in m_co.graph.input} | {t.name for t in m_co.graph.initializer}
+    defined.update(output for node in m_co.graph.node for output in node.output)
+    for name in sorted({name for node in m_co.graph.node for name in node.input if name and name not in defined}):
+        m_co.graph.input.append(helper.make_tensor_value_info(name, TensorProto.INT64, [1]))
     po.save_model_replacing(m_co, coexist_pkg / "model.onnx")
     (coexist_pkg / "weights_pool.txt").write_text(
         "qwen38_weights_pool 1\n"
@@ -3347,7 +3352,22 @@ def test_yarn_variant_loads_and_reads_last_rotary_row_in_ort(builders, tmp_path)
         ],
     )
     model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=10)
+    graph_inputs = [
+        ("past_position_ids", TensorProto.INT64, [1, rows]),
+        ("past_key_values.0.key", TensorProto.FLOAT16, [1, 2, rows, 4]),
+        ("past_key_values.0.index_key", TensorProto.FLOAT16, [1, rows // 4 + 1, 8]),
+    ]
+    for name, dtype, shape in graph_inputs:
+        model.graph.input.append(helper.make_tensor_value_info(name, dtype, shape))
+    model.graph.initializer.append(
+        numpy_helper.from_array(np.array([rows], dtype=np.int32), name="contrib_const_dsa_total_seq")
+    )
+    model.graph.node.append(helper.make_node("Identity", ["contrib_const_dsa_total_seq"], ["capacity"]))
+    model.graph.output.append(helper.make_tensor_value_info("capacity", TensorProto.INT32, [1]))
     onnx.save(model, str(root / "model.onnx"))
+    (root / "yarn_1m_rope.data").write_bytes(b"owned by an earlier component")
+    companion = root / "model_4k.onnx.data"
+    companion.write_bytes(b"owned by another component")
     variant = po.emit_coexisting_1m_yarn_variant(root, context_length=4096)
     cap = builders.rope.ContextCapacity(4096, "unified")
     expected, _ = builders.rope.target_rope(
@@ -3356,9 +3376,44 @@ def test_yarn_variant_loads_and_reads_last_rotary_row_in_ort(builders, tmp_path)
         require_hf_reference=False,
     )
     session = ort.InferenceSession(str(root / variant), providers=["CPUExecutionProvider"])
-    result = session.run(None, {"position": np.array(cap.positional_rows - 1, dtype=np.int64)})[0]
+    result, capacity = session.run(
+        None,
+        {
+            "position": np.array(cap.positional_rows - 1, dtype=np.int64),
+            "past_position_ids": np.zeros((1, 1), dtype=np.int64),
+            "past_key_values.0.key": np.zeros((1, 2, 1, 4), dtype=np.float16),
+            "past_key_values.0.index_key": np.zeros((1, 1, 8), dtype=np.float16),
+        },
+    )
     np.testing.assert_array_equal(result, expected.numpy()[0])
+    assert capacity.tolist() == [cap.kv_capacity]
     assert onnx.load(str(root / "model.onnx"), load_external_data=False) == model
+    assert (root / "rotary.data").read_bytes() == raw
+    assert (root / "yarn_1m_rope.data").read_bytes() == b"owned by an earlier component"
+    assert companion.read_bytes() == b"owned by another component"
+    exported = onnx.load(str(root / variant), load_external_data=False)
+    by_name = {v.name: v for v in exported.graph.input}
+    assert by_name["past_position_ids"].type.tensor_type.shape.dim[1].dim_param == "kv_capacity"
+    assert by_name["past_key_values.0.key"].type.tensor_type.shape.dim[2].dim_param == "kv_capacity"
+    assert by_name["past_key_values.0.index_key"].type.tensor_type.shape.dim[1].dim_param == "state_capacity"
+    # Check custom-op construction separately; the CPU session above does not claim to execute this CUDA kernel.
+    model.opset_import.append(helper.make_opsetid("com.microsoft", 1))
+    model.graph.node.append(
+        helper.make_node(
+            "PackedSparseAttentionIndexer", ["position"], ["indexer"], domain="com.microsoft", state_capacity=9,
+        )
+    )
+    model.graph.output.append(helper.make_tensor_value_info("indexer", TensorProto.INT64, []))
+    onnx.save(model, str(root / "model.onnx"))
+    po.emit_coexisting_1m_yarn_variant(root, context_length=4096)
+    constructed = onnx.load(str(root / variant), load_external_data=False)
+    indexer = next(n for n in constructed.graph.node if n.op_type == "PackedSparseAttentionIndexer")
+    assert (
+        helper.get_attribute_value(next(a for a in indexer.attribute if a.name == "state_capacity"))
+        == cap.state_capacity
+    )
+    assert (root / "yarn_1m_rope.data").read_bytes() == b"owned by an earlier component"
+    assert companion.read_bytes() == b"owned by another component"
 
 
 def test_extended_drafter_position_banks_pass_reuse_validation(builders, tmp_path):
