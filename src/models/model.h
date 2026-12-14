@@ -187,10 +187,15 @@ struct Model : std::enable_shared_from_this<Model>, LeakChecked<Model>, External
 
   std::unique_ptr<Config> config_;
   std::unique_ptr<OrtSessionOptions> session_options_;
+  // The shared allocations this model holds: one per shared initializer descriptor, in the order the sessions add
+  // them (the decoder's first), each shared with every model naming the same file range; and GGUF files and tensors.
   std::vector<std::shared_ptr<void>> shared_initializer_entries_;
+  // Each descriptor's and shared GGUF mapping's view of its allocation, with the shape its own session declares (ORT
+  // keeps a pointer to it).
+  std::vector<std::unique_ptr<OrtValue>> shared_initializer_views_;
   std::vector<std::unique_ptr<OrtValue>> gguf_external_values_;
   // Device allocations of GGUF tensors registered with "share": true. Models on the same device that map the same
-  // tensor with the same layout hold the same allocation.
+  // tensor bytes as the same data type hold the same allocation, as do shared initializer descriptors of those bytes.
   std::vector<DeviceSpan<uint8_t>> gguf_shared_device_data_;
   std::optional<size_t> device_memory_budget_initial_free_bytes_;
 
@@ -229,7 +234,11 @@ struct Model : std::enable_shared_from_this<Model>, LeakChecked<Model>, External
  protected:
   std::shared_ptr<ThreadPool> GetOrCreatePreprocessingThreadPool() const;
   void CreateSessionOptions();
-  void AddSharedInitializers();
+  void AddSharedInitializers();  // The decoder's, on the model's device
+  // Points the named initializers of the session built from `session_options` at one copy of their bytes on
+  // `device`, shared by every session (of any model in the process) that names the same file range.
+  void AddSharedInitializers(const std::vector<Config::Model::SharedInitializer>& initializers,
+                             OrtSessionOptions& session_options, DeviceInterface& device);
   void AddGgufInitializers(OrtSessionOptions& session_options);
 
   std::map<std::string, std::unique_ptr<OrtSessionOptions>> pipeline_session_options_;

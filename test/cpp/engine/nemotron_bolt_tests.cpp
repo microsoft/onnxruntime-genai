@@ -1449,11 +1449,12 @@ TEST(NemotronBoltGPU, SequentialGeneratorsResetAndPublicBoundaries) {
     const auto draft_memory = bolt.drafter_model_->p_device_->GetMemoryInfo();
     const bool same_region = same_file && offset(target.offset) == offset(draft.offset) &&
                              std::stoull(target.length) == std::stoull(draft.length) &&
-                             target.data_type == draft.data_type && target.shape == draft.shape &&
+                             target.data_type == draft.data_type &&
                              target_memory->GetAllocatorName() == draft_memory->GetAllocatorName() &&
                              target_memory->GetDeviceType() == draft_memory->GetDeviceType() &&
                              target_memory->GetDeviceId() == draft_memory->GetDeviceId();
-    // Split data files contain copies; registry sharing follows the source region, not equal values.
+    // Split data files contain copies; registry sharing follows the source region, not equal values. The shape
+    // isn't part of the region: each session views the shared bytes with its own.
     if (same_region)
       EXPECT_EQ(bolt.shared_initializer_entries_[i].get(),
                 bolt.drafter_model_->shared_initializer_entries_[i].get());
