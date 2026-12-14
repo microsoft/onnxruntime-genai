@@ -3,7 +3,7 @@
 
 #include <gtest/gtest.h>
 
-#include "models/io/static_kv_cache.h"
+#include "models/io/dynamic_kv_cache.h"
 #include "models/io/logits.h"
 #include "telemetry_test_environment.h"
 
@@ -73,37 +73,73 @@ TEST(KvCacheTests, BFloat16BeamReorderPreservesValues) {
   }
 }
 
-TEST(KvCacheTests, BFloat16RewindCopiesUniformAndPerLayerRows) {
-  auto& device = *Generators::GetDeviceInterface(Generators::DeviceType::CPU);
-  const std::array<int64_t, 1> source_shape{12};
-  auto source = OrtValue::CreateTensor(
-      device.GetAllocator(), source_shape, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
-  auto* source_data = source->GetTensorMutableData<Ort::BFloat16_t>();
-  for (uint16_t i = 0; i < 12; ++i)
-    source_data[i] = Ort::BFloat16_t{static_cast<uint16_t>(i + 1)};
-  auto source_span = Generators::KeyValueCacheDetail::WrapKvCacheTensor<Ort::BFloat16_t>(
-      device, *source, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
+TEST(KvCacheTests, RewindPreservesUint16RowsInUncappedLayers) {
+  // Metadata-only ONNX graph: UINT16 inputs k.0 [1,2,s,2] and k.1 [1,1,s,3].
+  constexpr uint8_t graph[]{
+      0x08, 0x08, 0x3a, 0x84, 0x01, 0x12, 0x02, 0x6b, 0x76,
+      0x5a, 0x1e, 0x0a, 0x03, 0x6b, 0x2e, 0x30, 0x12, 0x17, 0x0a, 0x15, 0x08, 0x04, 0x12, 0x11,
+      0x0a, 0x02, 0x08, 0x01, 0x0a, 0x02, 0x08, 0x02, 0x0a, 0x03, 0x12, 0x01, 0x73, 0x0a, 0x02, 0x08, 0x02,
+      0x5a, 0x1e, 0x0a, 0x03, 0x6b, 0x2e, 0x31, 0x12, 0x17, 0x0a, 0x15, 0x08, 0x04, 0x12, 0x11,
+      0x0a, 0x02, 0x08, 0x01, 0x0a, 0x02, 0x08, 0x01, 0x0a, 0x03, 0x12, 0x01, 0x73, 0x0a, 0x02, 0x08, 0x03,
+      0x62, 0x1e, 0x0a, 0x03, 0x6b, 0x2e, 0x30, 0x12, 0x17, 0x0a, 0x15, 0x08, 0x04, 0x12, 0x11,
+      0x0a, 0x02, 0x08, 0x01, 0x0a, 0x02, 0x08, 0x02, 0x0a, 0x03, 0x12, 0x01, 0x73, 0x0a, 0x02, 0x08, 0x02,
+      0x62, 0x1e, 0x0a, 0x03, 0x6b, 0x2e, 0x31, 0x12, 0x17, 0x0a, 0x15, 0x08, 0x04, 0x12, 0x11,
+      0x0a, 0x02, 0x08, 0x01, 0x0a, 0x02, 0x08, 0x01, 0x0a, 0x03, 0x12, 0x01, 0x73, 0x0a, 0x02, 0x08, 0x03,
+      0x42, 0x04, 0x0a, 0x00, 0x10, 0x11};
 
-  auto uniform = OrtValue::CreateTensor(
-      device.GetAllocator(), std::array<int64_t, 1>{6}, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
-  auto uniform_span = Generators::KeyValueCacheDetail::WrapKvCacheTensor<Ort::BFloat16_t>(
-      device, *uniform, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
-  Generators::KeyValueCacheDetail::CopyRows(uniform_span, source_span, 2, 6, 3);
-  const auto* uniform_data = uniform->GetTensorData<Ort::BFloat16_t>();
-  for (size_t i = 0; i < 3; ++i) {
-    EXPECT_EQ(uniform_data[i], source_data[i]);
-    EXPECT_EQ(uniform_data[i + 3], source_data[i + 6]);
+  auto model = std::make_shared<CacheTestModel>(false);
+  auto& config = *model->config_;
+  config.model.decoder.sliding_window.reset();
+  config.model.decoder.num_hidden_layers = 2;
+  config.model.decoder.num_key_value_heads = 2;
+  config.model.decoder.head_size = 2;
+  config.model.decoder.inputs.past_key_names = "k.%d";
+  config.model.decoder.inputs.past_value_names = "v.%d";
+  config.model.decoder.outputs.present_key_names = "pk.%d";
+  config.model.decoder.outputs.present_value_names = "pv.%d";
+  config.search.batch_size = 1;
+  config.search.num_beams = 1;
+  config.search.past_present_share_buffer = false;
+  auto session = OrtSession::Create(Generators::GetOrtEnv(), graph, sizeof(graph), model->session_options_.get());
+  model->session_info_.Add(*session);
+
+  struct CacheTestState : Generators::State {
+    using State::State;
+    Generators::DeviceSpan<float> Run(int, Generators::DeviceSpan<int32_t>&,
+                                      Generators::DeviceSpan<int32_t>) override { return {}; }
+  };
+  auto params = std::make_shared<Generators::GeneratorParams>(*model);
+  CacheTestState state{*params, *model};
+  Generators::DynamicKeyValueCache cache{state};
+  cache.Add();
+  cache.Update({}, 4);
+
+  auto& presents = cache.GetPresents();
+  ASSERT_EQ(presents.size(), 4u);
+  for (size_t tensor = 0; tensor < presents.size(); ++tensor) {
+    auto& present = *presents[tensor];
+    auto* data = present.GetTensorMutableData<uint16_t>();
+    auto count = present.GetTensorTypeAndShapeInfo()->GetElementCount();
+    for (size_t i = 0; i < count; ++i)
+      data[i] = static_cast<uint16_t>(0x8100 + tensor * 0x10 + i);
   }
 
-  auto per_layer = OrtValue::CreateTensor(
-      device.GetAllocator(), std::array<int64_t, 1>{4}, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
-  auto per_layer_span = Generators::KeyValueCacheDetail::WrapKvCacheTensor<Ort::BFloat16_t>(
-      device, *per_layer, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
-  Generators::KeyValueCacheDetail::CopyRows(per_layer_span, source_span, 2, 4, 2);
-  const auto* per_layer_data = per_layer->GetTensorData<Ort::BFloat16_t>();
-  for (size_t i = 0; i < 2; ++i) {
-    EXPECT_EQ(per_layer_data[i], source_data[i]);
-    EXPECT_EQ(per_layer_data[i + 2], source_data[i + 4]);
+  EXPECT_THROW(cache.RewindTo(4), std::runtime_error);
+  cache.RewindTo(2);
+  const std::array<const char*, 4> names{"k.0", "v.0", "k.1", "v.1"};
+  for (size_t tensor = 0; tensor < names.size(); ++tensor) {
+    const auto* past = state.GetInput(names[tensor]);
+    ASSERT_NE(past, nullptr);
+    auto info = past->GetTensorTypeAndShapeInfo();
+    ASSERT_EQ(info->GetShape(), (tensor < 2 ? std::vector<int64_t>{1, 2, 2, 2}
+                                            : std::vector<int64_t>{1, 1, 2, 3}));
+    EXPECT_EQ(info->GetElementType(), ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16);
+    auto* data = past->GetTensorData<uint16_t>();
+    const auto base = static_cast<uint16_t>(0x8100 + tensor * 0x10);
+    for (size_t i = 0; i < info->GetElementCount(); ++i) {
+      const auto source_index = tensor < 2 && i >= 4 ? i + 4 : i;
+      EXPECT_EQ(data[i], static_cast<uint16_t>(base + source_index));
+    }
   }
 }
 

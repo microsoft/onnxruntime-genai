@@ -46,11 +46,10 @@ void DynamicKeyValueCache::Update(DeviceSpan<int32_t> beam_indices, int total_le
 }
 
 void DynamicKeyValueCache::RewindTo(size_t index) {
-  if (shape_[2] <= static_cast<int>(index)) {
-    throw std::runtime_error("Requested length of rewind is greater than the current length.");
+  if (index != 0 && (current_length_ <= 0 || index >= static_cast<size_t>(current_length_))) {
+    throw std::runtime_error("Requested rewind length must be less than the current length.");
   }
 
-  is_first_update_ = true;
   if (index == 0) {
     for (int i = 0; i < layer_count_ * 2; i++) {
       pasts_[i] = nullptr;
@@ -60,81 +59,33 @@ void DynamicKeyValueCache::RewindTo(size_t index) {
         state_.inputs_[input_index_ + i] = empty_past_.get();
       }
     }
-  } else if (type_ == Ort::TypeToTensorType<float>) {
-    RewindPastTensorsTo<float>(index);
-  } else if (type_ == Ort::TypeToTensorType<int8_t>) {
-    RewindPastTensorsTo<int8_t>(index);
-  } else if (type_ == Ort::TypeToTensorType<uint8_t> || type_ == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FN) {
-    RewindPastTensorsTo<uint8_t>(index);
-  } else if (type_ == Ort::TypeToTensorType<Ort::Float16_t>) {
-    RewindPastTensorsTo<Ort::Float16_t>(index);
-  } else if (type_ == Ort::TypeToTensorType<Ort::BFloat16_t>) {
-    RewindPastTensorsTo<Ort::BFloat16_t>(index);
   } else {
-    throw std::runtime_error("Unsupported KV cache tensor type during rewind");
-  }
-}
-
-template <typename T>
-void DefaultKeyValueCacheBase::RewindPastTensorsTo(size_t index) {
-  assert(index > 0 && !past_present_share_buffer_);
-
-  if (!layer_shapes_.empty()) {
-    const int max_length = static_cast<int>(shape_[2]);
-    if (static_cast<int>(index) > max_length) {
-      throw std::runtime_error("Requested rewind length exceeds max_length.");
-    }
-
+    assert(!past_present_share_buffer_);
+    const auto element_bytes = Ort::SizeOf(type_);
+    const auto rewind_length = static_cast<int64_t>(index);
     for (int i = 0; i < layer_count_ * 2; i++) {
-      const int layer_idx = i / 2;
-      const std::array<int64_t, 4> layer_shape = layer_shapes_[layer_idx];
-      const int layer_max_cache = static_cast<int>(layer_shape[2]);
-      const int actual_rewind_length = std::min(static_cast<int>(index), layer_max_cache);
-
-      std::array<int64_t, 4> new_shape = layer_shape;
-      new_shape[2] = actual_rewind_length;
-      const auto batch_x_num_heads = new_shape[0] * new_shape[1];
-      const auto new_length_x_head_size = new_shape[2] * new_shape[3];
-
       OrtValue& present = *presents_[i];
       const auto present_shape = present.GetTensorTypeAndShapeInfo()->GetShape();
-      const auto old_length_x_head_size = present_shape[2] * new_shape[3];
+      const auto capacity = layer_shapes_.empty() ? 0 : layer_shapes_[i / 2][2];
+      auto new_shape = present_shape;
+      new_shape[2] = capacity > 0 ? std::min(rewind_length, capacity) : rewind_length;
+      const auto rows = static_cast<size_t>(new_shape[0]) * static_cast<size_t>(new_shape[1]);
+      const auto bytes_per_token = static_cast<size_t>(new_shape[3]) * element_bytes;
 
-      std::unique_ptr<OrtValue> past = OrtValue::CreateTensor(Allocator(), new_shape, type_);
-      auto past_span = KeyValueCacheDetail::WrapKvCacheTensor<T>(Device(), *past, type_);
-      auto present_span = KeyValueCacheDetail::WrapKvCacheTensor<T>(Device(), present, type_);
-
+      auto past = OrtValue::CreateTensor(Allocator(), new_shape, type_);
+      auto past_span = ByteWrapTensor(Device(), *past);
+      auto present_span = ByteWrapTensor(Device(), present);
       KeyValueCacheDetail::CopyRows(past_span, present_span,
-                                    static_cast<size_t>(batch_x_num_heads),
-                                    static_cast<size_t>(old_length_x_head_size),
-                                    static_cast<size_t>(new_length_x_head_size));
-      pasts_[i] = std::move(past);
-      state_.inputs_[input_index_ + i] = pasts_[i].get();
-    }
-  } else {
-    assert(shape_[2] >= static_cast<int64_t>(index));
-    std::array<int64_t, 4> new_shape = shape_;
-    new_shape[2] = static_cast<int>(index);
-    auto batch_x_num_heads = new_shape[0] * new_shape[1];
-    auto new_length_x_head_size = new_shape[2] * new_shape[3];
-    auto old_length_x_head_size = shape_[2] * new_shape[3];
-    shape_[2] = new_shape[2];
-
-    for (int i = 0; i < layer_count_ * 2; i++) {
-      OrtValue& present = *presents_[i];
-      std::unique_ptr<OrtValue> past = OrtValue::CreateTensor(Allocator(), shape_, type_);
-
-      auto past_span = KeyValueCacheDetail::WrapKvCacheTensor<T>(Device(), *past, type_);
-      auto present_span = KeyValueCacheDetail::WrapKvCacheTensor<T>(Device(), present, type_);
-
-      KeyValueCacheDetail::CopyRows(past_span, present_span,
-                                    static_cast<size_t>(batch_x_num_heads),
-                                    static_cast<size_t>(old_length_x_head_size),
-                                    static_cast<size_t>(new_length_x_head_size));
+                                    rows, static_cast<size_t>(present_shape[2]) * bytes_per_token,
+                                    static_cast<size_t>(new_shape[2]) * bytes_per_token);
       pasts_[i] = std::move(past);
       state_.inputs_[input_index_ + i] = pasts_[i].get();
     }
   }
+  if (layer_shapes_.empty())
+    shape_[2] = static_cast<int64_t>(index);
+  current_length_ = static_cast<int>(index);
+  is_first_update_ = true;
 }
 
 }  // namespace Generators

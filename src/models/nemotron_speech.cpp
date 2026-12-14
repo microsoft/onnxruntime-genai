@@ -579,29 +579,34 @@ void NemotronSpeechState::RunEncoder() {
   // Grab encoder outputs. Each session.Run allocates a fresh OrtValue per output slot,
   // so the State owns them and must release every slot it doesn't otherwise move out
   // (otherwise the next Run overwrites the pointer and leaks the previous tensor).
-  encoded_output_.reset(encoder_state_->outputs_[0]);
-  encoder_state_->outputs_[0] = nullptr;
+  std::array<std::unique_ptr<OrtValue>, 5> outputs;
+  for (size_t i = 0; i < outputs.size(); ++i) {
+    outputs[i].reset(encoder_state_->outputs_[i]);
+    encoder_state_->outputs_[i] = nullptr;
+  }
 
-  // encoded_len is int64[1]. ORT may place output on device; copy to CPU before reading.
-  std::unique_ptr<OrtValue> encoded_len_owner{encoder_state_->outputs_[1]};
-  encoder_state_->outputs_[1] = nullptr;
+  auto& encoded_len = outputs[1];
+  if (!encoded_len || !encoded_len->IsTensor())
+    throw std::runtime_error("Encoder output_lengths must be a tensor containing exactly one int64.");
+  auto len_info = encoded_len->GetTensorTypeAndShapeInfo();
+  ValidateNemotronInt64Type("Encoder output_lengths", len_info->GetElementType());
+  if (len_info->GetElementCount() != 1)
+    throw std::runtime_error("Encoder output_lengths must contain exactly one int64.");
+
+  // ORT may place output on device; copy to CPU before reading.
   auto& cpu_dev = *GetDeviceInterface(DeviceType::CPU);
   auto& cpu_alloc = cpu_dev.GetAllocator();
   auto len_shape = std::array<int64_t, 1>{1};
   auto encoded_len_cpu = OrtValue::CreateTensor(cpu_alloc, len_shape,
                                                 ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64);
   ByteWrapTensor(cpu_dev, *encoded_len_cpu)
-      .CopyFrom(ByteWrapTensor(DeviceFor(*encoded_len_owner, *model_.p_device_inputs_), *encoded_len_owner));
+      .CopyFrom(ByteWrapTensor(DeviceFor(*encoded_len, *model_.p_device_inputs_), *encoded_len));
   encoded_len_ = *encoded_len_cpu->GetTensorData<int64_t>();
 
-  encoder_state_->cache_.cache_last_channel.reset(encoder_state_->outputs_[2]);
-  encoder_state_->outputs_[2] = nullptr;
-  encoder_state_->cache_.cache_last_time.reset(encoder_state_->outputs_[3]);
-  encoder_state_->outputs_[3] = nullptr;
-
-  // cache_last_channel_len is a tiny int64[1] scalar; let ORT manage it.
-  encoder_state_->cache_.cache_last_channel_len.reset(encoder_state_->outputs_[4]);
-  encoder_state_->outputs_[4] = nullptr;
+  encoded_output_ = std::move(outputs[0]);
+  encoder_state_->cache_.cache_last_channel = std::move(outputs[2]);
+  encoder_state_->cache_.cache_last_time = std::move(outputs[3]);
+  encoder_state_->cache_.cache_last_channel_len = std::move(outputs[4]);
 
   current_mel_.reset();
 }
