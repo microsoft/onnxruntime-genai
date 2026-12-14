@@ -1394,8 +1394,9 @@ void Request::CommitGuidanceToken(const RequestStepResult& result) {
 // context checks. Reaching `limit` leaves the rest for a later step; a check that ends the turn
 // releases the cursor and drops the unpublished rest of the span.
 void Request::StageForcedTokens(RequestStepResult& result, size_t limit) {
+  const size_t pending_offset = published_forced_token_count_ + staged_forced_token_count_;
   const auto pending = std::span<const int32_t>{forced_tokens_}.subspan(
-      published_forced_token_count_ + staged_forced_token_count_);
+      pending_offset, forced_tokens_.size() - pending_offset);
   if (pending.empty()) {
     return;
   }
