@@ -689,7 +689,8 @@ def test_int4_reuse_requires_matching_checkpoint_quantization_packing_and_scale_
     assert bpi.checkpoint_fingerprint(tmp_path / "missing") is None
 
     settings = {"moe_quant": "int4", "quant_method": "gptq", "gptq_seqs": 64, "gptq_seq_len": 256}
-    expected = bpi.weights_provenance(other_fingerprint, **settings)
+    provenance_settings = {**settings, "gptq_tokenizer_hash": bpi.tokenizer_fingerprint(hf)}
+    expected = bpi.weights_provenance(other_fingerprint, **provenance_settings)
     cache = tmp_path / "cache"
     cache.mkdir()
 
@@ -700,9 +701,9 @@ def test_int4_reuse_requires_matching_checkpoint_quantization_packing_and_scale_
     def record(provenance):
         bpi.write_provenance(cache, bpi.WEIGHTS_PROVENANCE_FILE, provenance)
 
-    record(bpi.weights_provenance(fingerprint, **settings))
+    record(bpi.weights_provenance(fingerprint, **provenance_settings))
     assert bpi.reusable_weights_provenance(cache, expected) is None  # Different checkpoint.
-    record(bpi.weights_provenance(other_fingerprint, **{**settings, "gptq_seqs": 32}))
+    record(bpi.weights_provenance(other_fingerprint, **{**provenance_settings, "gptq_seqs": 32}))
     assert bpi.reusable_weights_provenance(cache, expected) is None  # Different quantization.
     record({**expected, "packing": {**bpi.INT4_WEIGHT_PACKING, "version": 0}})
     assert bpi.reusable_weights_provenance(cache, expected) is None  # Different packing.
@@ -710,23 +711,25 @@ def test_int4_reuse_requires_matching_checkpoint_quantization_packing_and_scale_
     assert bpi.reusable_weights_provenance(cache, expected) is None  # Different scale provenance.
     record(expected)
     assert bpi.reusable_weights_provenance(cache, expected) == expected
-    # Without checkpoint weights only the settings can be checked, and the cached fingerprint is kept.
-    assert bpi.reusable_weights_provenance(cache, bpi.weights_provenance(None, **settings)) == expected
+    # Without checkpoint weights the remaining provenance is checked, and the cached fingerprint is kept.
+    assert bpi.reusable_weights_provenance(cache, bpi.weights_provenance(None, **provenance_settings)) == expected
+    assert bpi.reusable_weights_provenance(cache, bpi.weights_provenance(None, **settings)) is None
 
     # Export flow: a cache from a different checkpoint and stale KV scales in out_dir are both rebuilt.
-    record(bpi.weights_provenance(fingerprint, **settings))
+    record(bpi.weights_provenance(fingerprint, **provenance_settings))
     (cache / "model.onnx.data").write_bytes(b"stale weights")
     (cache / "embedding.onnx").write_bytes(b"stale embedding")
     (cache / "embedding.onnx.data").write_bytes(b"stale embedding data")
     (cache / "kv_scales_int8_per_channel.json").write_text('{"from": "cache"}', encoding="utf-8")
     out = tmp_path / "out"
     out.mkdir()
+    (out / "package_manifest.json").write_text('{"variant": "previous"}', encoding="utf-8")
     (out / "kv_scales_int8_per_channel.json").write_text('{"from": "stale out"}', encoding="utf-8")
     bpi.write_provenance(
         out,
         bpi.KV_SCALES_PROVENANCE_FILE,
         bpi.kv_scales_provenance(
-            bpi.weights_provenance(fingerprint, **settings), calib_method="mse", calib_seq_len=1024, calib_num_seqs=24
+            bpi.weights_provenance(fingerprint, **provenance_settings), calib_method="mse", calib_seq_len=1024, calib_num_seqs=24
         ),
     )
 
@@ -734,13 +737,18 @@ def test_int4_reuse_requires_matching_checkpoint_quantization_packing_and_scale_
 
     def fake_build_target(hf_dir, st, out_dir, device, *, kv_scales, cached_weights_dir, provenance, **kwargs):
         weights_sources.append(cached_weights_dir)
-        (out_dir / "model.onnx.data").write_bytes(b"fresh weights")
-        bpi.write_provenance(out_dir, bpi.WEIGHTS_PROVENANCE_FILE, provenance)
+        if cached_weights_dir is not None:
+            inits = bpi.reuse_target_weights(cached_weights_dir, out_dir, provenance)
+            init = inits["weight"]
+        else:
+            init = _write_int4_test_data(bpi, out_dir, "model.onnx", b"fresh weights")
+            bpi.write_target_weight_metadata(out_dir, {"weight": init}, provenance)
+        _write_int4_test_graph(bpi, out_dir, "model.onnx", init, int8=kv_scales is not None)
         return {}, [], {}
 
     def fake_embedding(st, out_dir):
-        (out_dir / "embedding.onnx").write_bytes(b"fresh embedding")
-        (out_dir / "embedding.onnx.data").write_bytes(b"fresh embedding data")
+        init = _write_int4_test_data(bpi, out_dir, "embedding.onnx", b"fresh embedding data")
+        _write_int4_test_graph(bpi, out_dir, "embedding.onnx", init)
 
     calibrations = []
 
@@ -756,13 +764,14 @@ def test_int4_reuse_requires_matching_checkpoint_quantization_packing_and_scale_
     monkeypatch.setattr(bpi, "SafetensorsMmap", lambda path: SimpleNamespace(close=lambda: None))
     monkeypatch.setattr(bpi, "build_cpu_embedding_onnx", fake_embedding)
     monkeypatch.setattr(bpi, "build_target_int4_onnx", fake_build_target)
-    monkeypatch.setattr(bpi, "make_int4_genai_config", lambda *args, **kwargs: {})
+    monkeypatch.setattr(bpi, "make_int4_genai_config", _int4_test_config)
     monkeypatch.setattr(bpi, "setup_windows_dlls", lambda *args: None)
 
     bpi.export_int4_int8kv_package(
         hf, out, ort_lib_dir="", plugin_dll="", cached_pkg_dir=cache, reuse_kv_scales=True, **settings
     )
-    assert weights_sources == [out.resolve(), out.resolve()]
+    assert weights_sources[0] is None
+    assert weights_sources[1].parent == out.parent and weights_sources[1] != out
     assert (out / "model.onnx.data").read_bytes() == b"fresh weights"
     assert (out / "embedding.onnx.data").read_bytes() == b"fresh embedding data"
     assert len(calibrations) == 1
@@ -794,6 +803,113 @@ def test_int4_reuse_requires_matching_checkpoint_quantization_packing_and_scale_
             **settings, **calibration_settings,
         )
         assert len(calibrations) == before + (change != "unchanged")
+
+
+def _write_int4_test_data(tool, path, name, data):
+    (path / f"{name}.data").write_bytes(data)
+    return tool.make_ext_init("weight", f"{name}.data", 0, 1, tool.TensorProto.UINT8, [1])
+
+
+def _write_int4_test_graph(tool, path, name, init, *, int8=False):
+    dtype = tool.TensorProto.INT8 if int8 else tool.TensorProto.BFLOAT16
+    kv_inputs = [tool.helper.make_tensor_value_info("past_key_values.0.key", dtype, [1])] if name == "model.onnx" else []
+    graph = tool.helper.make_graph([], name, kv_inputs, [], [init])
+    tool.onnx.save(tool.helper.make_model(graph), str(path / name))
+
+
+def _int4_test_config(*args, **kwargs):
+    return {"model": {"decoder": {"filename": "model.onnx"}, "embedding": {"filename": "embedding.onnx"}}}
+
+
+@pytest.mark.parametrize("failure", ["calibration", "validation"])
+def test_int4_failed_export_preserves_published_package(tmp_path, monkeypatch, failure):
+    bpi = _load_tool_module("inkling2_bpi_staging", "build_package_int4.py")
+    hf, out = tmp_path / "hf", tmp_path / "package"
+    hf.mkdir()
+    out.mkdir()
+    (hf / "tokenizer.json").write_text("{}", encoding="utf-8")
+    (hf / "model-00001-of-00001.safetensors").write_bytes(b"checkpoint")
+    (out / "package_manifest.json").write_text('{"variant": "published"}', encoding="utf-8")
+    for name in ("model.onnx", "model.onnx.data", "genai_config.json", bpi.WEIGHTS_INDEX_FILE):
+        (out / name).write_bytes(f"original {name}".encode())
+    old_files = {file.name: file.read_bytes() for file in out.iterdir()}
+
+    def fake_build_target(hf_dir, st, staging, device, *, kv_scales, provenance, **kwargs):
+        assert staging != out and staging.parent == out.parent
+        init = _write_int4_test_data(bpi, staging, "model.onnx", b"new weights")
+        bpi.write_target_weight_metadata(staging, {"weight": init}, provenance)
+        # Leave the baseline BF16 input in place to trigger final package validation.
+        _write_int4_test_graph(bpi, staging, "model.onnx", init)
+        return {}, [], {}
+
+    def fake_embedding(st, staging):
+        init = _write_int4_test_data(bpi, staging, "embedding.onnx", b"new embedding")
+        _write_int4_test_graph(bpi, staging, "embedding.onnx", init)
+
+    def fake_calibrate(*, model_path, out_json, **kwargs):
+        assert Path(model_path).parent != out
+        assert {file.name: file.read_bytes() for file in out.iterdir()} == old_files
+        if failure == "calibration":
+            raise RuntimeError("injected calibration failure")
+        Path(out_json).write_text("{}", encoding="utf-8")
+
+    calibration_module = ModuleType("kv_cache_calibration")
+    calibration_module.calibrate_kv_scales = fake_calibrate
+    monkeypatch.setitem(sys.modules, "onnxruntime_genai.models.quantization.kv_cache_calibration", calibration_module)
+    monkeypatch.setattr(bpi, "torch", SimpleNamespace(device=lambda name: name, cuda=SimpleNamespace(empty_cache=lambda: None)))
+    monkeypatch.setattr(bpi, "verify_gpu_prepacker_once", lambda device: None)
+    monkeypatch.setattr(bpi, "SafetensorsMmap", lambda path: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(bpi, "build_cpu_embedding_onnx", fake_embedding)
+    monkeypatch.setattr(bpi, "build_target_int4_onnx", fake_build_target)
+    monkeypatch.setattr(bpi, "make_int4_genai_config", _int4_test_config)
+    monkeypatch.setattr(bpi, "setup_windows_dlls", lambda *args: None)
+
+    error = (RuntimeError, "injected calibration failure") if failure == "calibration" else (ValueError, "INT8 KV inputs")
+    with pytest.raises(error[0], match=error[1]):
+        bpi.export_int4_int8kv_package(hf, out, ort_lib_dir="", plugin_dll="", quant_method="mse")
+    assert {file.name: file.read_bytes() for file in out.iterdir()} == old_files
+    assert not list(tmp_path.glob(".package.*"))
+
+
+@pytest.mark.parametrize("graph_only", [False, True])
+def test_int4_weight_import_overwrites_existing_index_with_matching_offsets(tmp_path, graph_only):
+    bpi = _load_tool_module("inkling2_bpi_weight_import", "build_package_int4.py")
+    source, staging = tmp_path / "source", tmp_path / "staging"
+    source.mkdir()
+    staging.mkdir()
+    stale_init = _write_int4_test_data(bpi, staging, "model.onnx", b"old weight data")
+    bpi.write_target_weight_metadata(staging, {"weight": stale_init}, {"checkpoint_fingerprint": "old"})
+    (source / "model.onnx.data").write_bytes(b"new weight data")
+    new_init = bpi.make_ext_init("weight", "model.onnx.data", 4, 1, bpi.TensorProto.UINT8, [1])
+    provenance = {"checkpoint_fingerprint": "new"}
+    if graph_only:
+        _write_int4_test_graph(bpi, source, "model.onnx", new_init)
+    else:
+        bpi.write_target_weight_metadata(source, {"weight": new_init}, provenance)
+
+    bpi.reuse_target_weights(source, staging, provenance)
+    assert (staging / "model.onnx.data").read_bytes() == b"new weight data"
+    assert bpi.read_weight_index(staging) == [bpi._shared_init_descriptor(new_init)]
+    assert bpi.read_provenance(staging, bpi.WEIGHTS_PROVENANCE_FILE, "weights_provenance") == provenance
+
+
+@pytest.mark.parametrize("asset", ["tokenizer.json", "chat_template.jinja"])
+def test_int4_gptq_tokenizer_and_template_changes_invalidate_weight_reuse(tmp_path, asset):
+    bpi = _load_tool_module("inkling2_bpi_gptq_tokenizer", "build_package_int4.py")
+    (tmp_path / asset).write_text("before", encoding="utf-8")
+
+    def provenance(method):
+        return bpi.weights_provenance(
+            "checkpoint", moe_quant="int4", quant_method=method, gptq_seqs=64, gptq_seq_len=256,
+            gptq_tokenizer_hash=bpi.tokenizer_fingerprint(tmp_path),
+        )
+
+    before_mse = provenance("mse")
+    bpi.write_provenance(tmp_path, bpi.WEIGHTS_PROVENANCE_FILE, provenance("gptq"))
+    assert bpi.reusable_weights_provenance(tmp_path, provenance("gptq")) is not None
+    (tmp_path / asset).write_text("after", encoding="utf-8")
+    assert bpi.reusable_weights_provenance(tmp_path, provenance("gptq")) is None
+    assert provenance("mse") == before_mse
 
 
 def test_dflash2_export_publishes_target_and_drafter_transactionally(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

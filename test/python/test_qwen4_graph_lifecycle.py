@@ -15,7 +15,15 @@ import pytest
 
 
 @pytest.fixture(scope="module")
-def model_path():
+def cuda_plugin():
+    plugin = os.environ.get("ORT_QWEN4_TEST_CUDA_PLUGIN")
+    if plugin:
+        og.register_execution_provider_library("CUDAExecutionProvider", plugin)
+    return plugin
+
+
+@pytest.fixture(scope="module")
+def model_path(cuda_plugin):
     path = os.environ.get("ORT_QWEN4_TEST_MODEL")
     if not path:
         pytest.skip("ORT_QWEN4_TEST_MODEL not provided")
@@ -25,9 +33,6 @@ def model_path():
     assert config["model"]["qwen4_graph"].get("warmup", True), "ownership tests require graph warmup"
     providers = config["model"]["decoder"]["session_options"]["provider_options"]
     assert any(str(provider.get("cuda", {}).get("enable_cuda_graph")) == "1" for provider in providers)
-    plugin = os.environ.get("ORT_QWEN4_TEST_CUDA_PLUGIN")
-    if plugin:
-        og.register_execution_provider_library("CUDAExecutionProvider", plugin)
     return path
 
 
@@ -134,8 +139,8 @@ def test_failed_warmup_discards_captures_before_retry(model_path, monkeypatch):
 
 
 @pytest.fixture
-def attention_package(model_path, monkeypatch):
-    if not os.environ.get("ORT_QWEN4_TEST_CUDA_PLUGIN"):
+def attention_package(model_path, cuda_plugin, monkeypatch):
+    if not cuda_plugin:
         pytest.skip("attention parity requires an explicitly registered CUDA Plugin")
     onnx = pytest.importorskip("onnx")
     config = json.loads((model_path / "genai_config.json").read_text())
@@ -268,3 +273,80 @@ def test_cuda_plugin_multichunk_prefill_matches_one_and_two_gpus(attention_packa
     single_gpu = _attention_tokens(attention_package, monkeypatch, capfd)
     two_gpus = _attention_tokens(attention_package, monkeypatch, capfd, pipeline=devices)
     assert two_gpus == single_gpu
+
+
+def test_cuda_plugin_batched_status_binding_on_exported_40_layer_model(cuda_plugin, monkeypatch):
+    package = os.environ.get("ORT_QWEN4_TEST_BATCH_MODEL")
+    if not package or not cuda_plugin:
+        pytest.skip("set ORT_QWEN4_TEST_BATCH_MODEL to a 40-layer two-slot export and configure the CUDA Plugin")
+    onnx = pytest.importorskip("onnx")
+    package = Path(package)
+    decoder = json.loads((package / "genai_config.json").read_text())["model"]["decoder"]
+    assert decoder["num_hidden_layers"] == 40
+    graph = onnx.load(package / decoder["filename"], load_external_data=False)
+    assert sum(node.op_type == "DynamicSparseAttention" for node in graph.graph.node) == 10
+    monkeypatch.setenv("ORTGENAI_ENABLE_RUNTIME_PROFILE", "none")
+    monkeypatch.setenv("ORT_QWEN4_MAX_BATCH_SIZE", "2")
+    monkeypatch.setenv("ORT_QWEN4_PIPELINE_DEVICES", "")
+    monkeypatch.setenv("ORT_QWEN4_PARALLEL_DEVICES", "")
+    config = og.Config(str(package))
+    config.overlay(
+        json.dumps(
+            {
+                "model": {
+                    "qwen4_graph": {
+                        "max_batch_size": 2,
+                        "pipeline_devices": "",
+                        "parallel_devices": "",
+                        "prefill": {"enabled": True, "chunk": 128, "warmup_lengths": [128]},
+                    },
+                    "decoder": {"session_options": {"ep.cuda.gemm_tactic_cache_to_model": "0"}},
+                    "dflash2": {"session_options": {"ep.cuda.gemm_tactic_cache_to_model": "0"}},
+                },
+                "engine": {"dynamic_batching": {"max_batch_size": 2, "prefix_caching": False}},
+            }
+        )
+    )
+    model = og.Model(config)
+    engine = og.Engine(model)
+    assert engine.get_capabilities().configured_max_batch_size == 2
+    tokenizer = og.Tokenizer(model)
+    prompts = [
+        tokenizer.encode("Write the integers from one to fifty separated by commas."),
+        tokenizer.encode("Write the letters of the alphabet separated by commas."),
+    ]
+
+    def decode(rows):
+        requests, outputs = [], [[] for _ in rows]
+        co_scheduled = False
+        try:
+            for ids in rows:
+                request = engine.create_request()
+                requests.append(request)
+                turn = og.TurnOptions(request)
+                turn.set_do_sample(False)
+                turn.set_max_generated_tokens(16)
+                request.begin_turn(np.asarray(ids, dtype=np.int32), turn)
+            events = engine.create_event_buffer(32)
+            for _ in range(256):
+                if not engine.has_pending_requests():
+                    break
+                token_rows = set()
+                for event in engine.run(events):
+                    assert not event.flags & og.EngineEventFlags.FAILED, event.error_code
+                    if event.flags & og.EngineEventFlags.TOKEN:
+                        row = next(i for i, request in enumerate(requests) if event.request is request)
+                        outputs[row].append(int(event.token))
+                        token_rows.add(row)
+                co_scheduled |= len(token_rows) == 2
+            assert not engine.has_pending_requests()
+            assert all(len(tokens) == 16 for tokens in outputs)
+            return outputs, co_scheduled
+        finally:
+            for request in requests:
+                request.close()
+
+    baseline = [decode([prompt])[0][0] for prompt in prompts]
+    concurrent, co_scheduled = decode(prompts)
+    assert co_scheduled, "both requests must emit tokens during the same Engine.run"
+    assert concurrent == baseline

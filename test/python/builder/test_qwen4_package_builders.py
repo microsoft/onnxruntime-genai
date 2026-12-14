@@ -2998,6 +2998,69 @@ def test_reused_banks_require_verified_target_weights(builders, tmp_path, capsys
         )
 
 
+def test_offline_bank_reuse_preserves_fingerprints_and_rejects_unverifiable_checkpoints(
+    builders, tmp_path, monkeypatch
+):
+    gb, pkg = builders.gb, builders.pkg
+    hf_dir, df_dir = write_qwen4_checkpoint_configs(tmp_path)
+    arch = gb.TargetArchSpec.from_hf_dir(hf_dir, df_dir)
+    df_arch = gb.DFlashArchSpec.from_hf_dir(df_dir)
+    bank, locs = _qwen4_bank_dir(gb, tmp_path, arch, df_arch)
+    kernels = bytes(2 * df_arch.hidden_size)
+    for lid in range(df_arch.num_hidden_layers):
+        for kind in ("attention_conv", "mlp_conv"):
+            for suffix in (
+                "prepare.base_kernel.0",
+                "prepare.base_kernel.1",
+                "finish.base_kernel.0",
+                "finish.base_kernel.1",
+            ):
+                locs[f"/dflash2/layers.{lid}/{kind}/{suffix}"] = {
+                    "location": "dflash2.onnx.data",
+                    "offset": 0,
+                    "length": len(kernels),
+                    "dtype": TensorProto.BFLOAT16,
+                    "dims": [1, df_arch.num_conv_groups, df_arch.conv_group_size],
+                }
+    (bank / "dflash2.onnx.data").write_bytes(kernels)
+    for name in (
+        "embedding.onnx.data",
+        "ple_table.txt",
+        "ple_int8.data",
+        "weights_pool.txt",
+        "norm_and_rope.data",
+        "attn_consts.data",
+        "contrib_weights.data",
+        "matmul_int8.data",
+        "matmul_scales.data",
+    ):
+        (bank / name).touch()
+    gb.save_bank_metadata_to_dir(
+        bank, locs, {}, checkpoint_fingerprint="recorded-target", dflash_checkpoint_fingerprint="recorded-drafter"
+    )
+    stub_graph = helper.make_model(helper.make_graph([], "g", [], []))
+    monkeypatch.setattr(pkg, "validate_reused_positions", lambda *_: None)
+    monkeypatch.setattr(gb, "load_calibrated_kv_scales", lambda *_, **__: None)
+    monkeypatch.setattr(gb, "build_reused_position_tables", lambda *_, **__: None)
+    monkeypatch.setattr(gb, "write_weights_pool_txt", lambda *_: None)
+    for name in ("build_embedding_model_proto", "build_dflash2_model_proto", "build_target_model_proto"):
+        monkeypatch.setattr(gb, name, lambda *_, **__: stub_graph)
+    out = tmp_path / "offline"
+    out.mkdir()
+    pkg._prepare_procedural_base_assets(out, None, None, reuse_banks_from=bank, copy=True)
+    metadata = json.loads((out / "bank_metadata.json").read_text())
+    assert metadata["checkpoint_fingerprint"] == "recorded-target"
+    assert metadata["dflash_checkpoint_fingerprint"] == "recorded-drafter"
+
+    before = snapshot(out)
+    with pytest.raises(ValueError, match="Cannot verify checkpoint supplied with --hf-dir"):
+        pkg._prepare_procedural_base_assets(out, hf_dir, None, reuse_banks_from=bank)
+    (df_dir / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"weight": "missing.safetensors"}}))
+    with pytest.raises(ValueError, match=r"--dflash-dir: .*missing checkpoint shard"):
+        pkg._prepare_procedural_base_assets(out, None, df_dir, reuse_banks_from=bank)
+    assert snapshot(out) == before
+
+
 def test_base_pkg_recovers_qwen4_arch_from_package(builders, tmp_path):
     gb, pkg = builders.gb, builders.pkg
     hf_dir, df_dir = write_qwen4_checkpoint_configs(tmp_path)
@@ -3514,6 +3577,38 @@ def test_external_data_consolidation_keeps_existing_data_when_staged_blob_is_cor
     assert list(pkg_dir.glob("*.tmp.*")) == []
 
 
+def test_ple_only_relayout_restores_shards_and_table_after_failed_replacement(tmp_path, monkeypatch):
+    prec = import_precision_options()
+    pkg_dir = tmp_path / "pkg"
+    _make_consolidation_fixture_package(pkg_dir)
+    # The new single-file layout will overwrite a shard that the old table already references.
+    shard = pkg_dir / "ple_int8.data"
+    (pkg_dir / "ple" / "ple_int8_00.data").replace(shard)
+    table = pkg_dir / "ple_table.txt"
+    table.write_text(table.read_text().replace("ple/ple_int8_00.data", shard.name))
+    before = snapshot(pkg_dir)
+    old_shard_size = shard.stat().st_size
+    real_replace = prec.os.replace
+
+    def fail_table_install(path, target):
+        if Path(target) == table and Path(path).parent.name != ".originals":
+            assert shard.stat().st_size > old_shard_size
+            raise OSError("injected PLE table replacement failure")
+        return real_replace(path, target)
+
+    monkeypatch.setattr(prec.os, "replace", fail_table_install)
+    options = dict(
+        external_data_layout="separate", consolidate_data_files=False, ple_num_files=1, include_bank_metadata=False
+    )
+    with pytest.raises(OSError, match="injected PLE table replacement failure"):
+        prec.apply_external_data_layout(pkg_dir, **options)
+    assert snapshot(pkg_dir) == before
+    monkeypatch.undo()
+    assert prec.apply_external_data_layout(pkg_dir, **options)["consolidated"]
+    assert shard.stat().st_size > old_shard_size
+    assert not list(pkg_dir.glob("ple/*.data"))
+
+
 @pytest.mark.parametrize("failure", [None, "reload", "replace"])
 def test_consolidation_visits_recursive_tensors_and_is_transactional(builders, tmp_path, monkeypatch, failure):
     po = import_precision_options()
@@ -3981,7 +4076,7 @@ def test_clean_from_inventories_nested_graph_assets_and_rejects_absolute_names(b
     )
     custom_profile = {
         "id": "my-custom-profile",
-        "eligibility": {"minimum_total_device_memory_bytes": 1},
+        "eligibility": {"minimum_total_device_memory_bytes": 3, "maximum_total_device_memory_bytes": 3},
         "overlay": {"model": {"decoder": {"filename": "heads/custom.onnx"}}},
     }
     cfg["runtime_profiles"].append(custom_profile)
@@ -4061,7 +4156,9 @@ def test_clean_from_inventories_nested_graph_assets_and_rejects_absolute_names(b
 
 
 @pytest.mark.parametrize("table_dtype", [TensorProto.BFLOAT16, TensorProto.FLOAT])
-def test_extend_dflash2_rope_tables_keeps_the_drafter_theta_dims_and_dtype(builders, tmp_path, table_dtype):
+def test_extend_dflash2_rope_tables_keeps_the_drafter_theta_dims_and_dtype(
+    builders, tmp_path, monkeypatch, table_dtype
+):
     po = import_precision_options()
     rope = builders.rope
     theta, rows, width, new_rows = 1000000.0, 40, 48, 96
@@ -4096,6 +4193,19 @@ def test_extend_dflash2_rope_tables_keeps_the_drafter_theta_dims_and_dtype(build
     (pkg_dir / "bank_metadata.json").write_text(
         json.dumps({"dflash_arch": {"rope_theta": theta}, "position_config": {"draft_rows": rows}}), encoding="utf-8"
     )
+    if table_dtype == TensorProto.BFLOAT16:
+        before = snapshot(pkg_dir)
+        expected = [t.raw_data for t in onnx.load(str(pkg_dir / "dflash2.onnx")).graph.initializer]
+
+        def fail_graph_save(*_):
+            raise OSError("injected drafter graph save failure")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(po, "save_model_replacing", fail_graph_save)
+            with pytest.raises(OSError, match="injected drafter graph save failure"):
+                po.extend_dflash2_rope_tables(pkg_dir, new_rows)
+        assert snapshot(pkg_dir) == before
+        assert [t.raw_data for t in onnx.load(str(pkg_dir / "dflash2.onnx")).graph.initializer] == expected
     assert po.extend_dflash2_rope_tables(pkg_dir, new_rows) is True
     model = onnx.load(str(pkg_dir / "dflash2.onnx"), load_external_data=False)
     by_name = {t.name: t for t in model.graph.initializer}
@@ -4568,7 +4678,10 @@ def test_load_runtime_profiles_from_json_and_qwen4_35b_defaults(builders, tmp_pa
 
 
 @pytest.mark.parametrize("with_int8_variant", [False, True])
-def test_bundled_profiles_reference_emitted_graphs_fresh_precision_and_clean(builders, tmp_path, with_int8_variant):
+@pytest.mark.parametrize("legacy_profiles", [False, True])
+def test_bundled_profiles_reference_emitted_graphs_fresh_precision_and_clean(
+    builders, tmp_path, with_int8_variant, legacy_profiles
+):
     pkg = builders.pkg
     po = import_precision_options()
     base, pool = make_synthetic_rc5_base_package(tmp_path)
@@ -4610,7 +4723,37 @@ def test_bundled_profiles_reference_emitted_graphs_fresh_precision_and_clean(bui
     po.apply_precision_config_to_package(out, po.PrecisionConfig(kv_cache_dtype="bf16"))
     expected = {"model_int8kv.onnx"} if with_int8_variant else {"model.onnx"}
     assert profile_graphs(out) == expected
+    cfg_path = out / "genai_config.json"
+    cfg = json.loads(cfg_path.read_text())
+    bundled_ids = [profile["id"] for profile in cfg["runtime_profiles"]]
+    legacy_id = "consumer-gpu-70gb"
+    if legacy_profiles:
+        # Older bundled profiles had a 70 GB tier and no 24 GB tier. A stale shared ID must not override its new graph.
+        cfg["runtime_profiles"] = [p for p in cfg["runtime_profiles"] if p["id"] != "consumer-gpu-24gb"]
+        for profile in cfg["runtime_profiles"]:
+            if profile["id"] == "consumer-gpu-64gb":
+                profile["id"] = legacy_id
+                profile["eligibility"]["minimum_total_device_memory_bytes"] = 70_000_000_001
+            elif profile["id"] == "consumer-gpu-48gb":
+                profile["eligibility"]["maximum_total_device_memory_bytes"] = 70_000_000_000
+            elif profile["id"] == "consumer-gpu-12gb":
+                profile["eligibility"]["maximum_total_device_memory_bytes"] = 30_000_000_000
+                profile["overlay"]["model"]["decoder"]["filename"] = "stale_model.onnx"
+        assert runtime_profiles_problem(cfg["runtime_profiles"]) is None
+    if not with_int8_variant:
+        decoder = out / "decoder"
+        decoder.mkdir()
+        (out / "model.onnx").replace(decoder / "model.onnx")
+        model = onnx.load(str(decoder / "model.onnx"), load_external_data=False)
+        for location in po.model_external_data_files(model, "model.onnx"):
+            shutil.copy2(out / location, decoder / location)
+        cfg["model"]["decoder"]["filename"] = "decoder/model.onnx"
+        expected = {"decoder/model.onnx"}
+    cfg_path.write_text(json.dumps(cfg))
     clean = tmp_path / "clean"
     pkg.export_clean_package(out, clean, copy=True)
     assert profile_graphs(clean) == expected
     assert all((clean / name).is_file() for name in profile_graphs(clean))
+    clean_profiles = json.loads((clean / "genai_config.json").read_text())["runtime_profiles"]
+    assert [p["id"] for p in clean_profiles] == bundled_ids
+    assert runtime_profiles_problem(clean_profiles) is None

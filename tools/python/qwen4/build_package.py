@@ -2906,11 +2906,26 @@ def _legacy_bank_dimension_mismatches(
     ]
 
 
-def _recorded_dflash_fingerprint(bank_src: Path) -> str | None:
+def _recorded_checkpoint_fingerprint(bank_src: Path, key: str) -> str | None:
     meta_json = bank_src / "bank_metadata.json"
     if not meta_json.is_file():
         return None
-    return json.loads(meta_json.read_text(encoding="utf-8")).get("dflash_checkpoint_fingerprint")
+    return json.loads(meta_json.read_text(encoding="utf-8")).get(key)
+
+
+def _requested_checkpoint_fingerprint(path: Path | None, flag: str) -> str | None:
+    if path is None:
+        return None
+    try:
+        reader = HFCheckpointReader(path, require_checkpoint=True)
+        if not reader.weight_map:
+            raise ValueError("checkpoint has no weights")
+        for shard in sorted(set(reader.weight_map.values())):
+            if not (path / shard).is_file():
+                raise FileNotFoundError(f"missing checkpoint shard {shard}")
+        return reader.checkpoint_fingerprint()
+    except (OSError, ValueError, KeyError, TypeError, struct.error) as error:
+        raise ValueError(f"Cannot verify checkpoint supplied with {flag}: {path}: {error}") from error
 
 
 def _resolve_reused_bank_arch(
@@ -2961,12 +2976,7 @@ def _resolve_reused_bank_arch(
 
     stale = []
     if target_fingerprint is not None:
-        meta_path = bank_src / "bank_metadata.json"
-        recorded_target_fp = (
-            json.loads(meta_path.read_text(encoding="utf-8")).get("checkpoint_fingerprint")
-            if meta_path.is_file()
-            else None
-        )
+        recorded_target_fp = _recorded_checkpoint_fingerprint(bank_src, "checkpoint_fingerprint")
         if recorded_target_fp is None:
             stale.append("it records no target checkpoint fingerprint to verify against --hf-dir")
         elif recorded_target_fp != target_fingerprint:
@@ -2986,7 +2996,7 @@ def _resolve_reused_bank_arch(
         check_drafter=rec_dflash is None and df_cfg,
     )
     if dflash_fingerprint is not None:
-        recorded_dflash_fp = _recorded_dflash_fingerprint(bank_src)
+        recorded_dflash_fp = _recorded_checkpoint_fingerprint(bank_src, "dflash_checkpoint_fingerprint")
         if recorded_dflash_fp is None:
             stale.append("it records no drafter checkpoint fingerprint to verify against --dflash-dir")
         elif recorded_dflash_fp != dflash_fingerprint:
@@ -3034,8 +3044,8 @@ def _recover_base_pkg_arch(
 
 def _prepare_procedural_base_assets(
     out_pkg: Path,
-    hf_dir: Path,
-    dflash_dir: Path,
+    hf_dir: Path | None,
+    dflash_dir: Path | None,
     *,
     reuse_banks_from: Path | None = None,
     kv_scale_file: Path | None = None,
@@ -3051,9 +3061,10 @@ def _prepare_procedural_base_assets(
     and the initial target `model.onnx` `ModelProto` directly from `hf_dir` and `dflash_dir`.
 
     `linear_bits=None` keeps the projection bit width of reused banks (8 when the banks are built).
+    When a checkpoint is omitted during reuse, its recorded fingerprint is carried forward.
     """
-    req_ckpt_fp = checkpoint_fingerprint(hf_dir)
-    req_dflash_fp = checkpoint_fingerprint(dflash_dir)
+    req_ckpt_fp = _requested_checkpoint_fingerprint(hf_dir, "--hf-dir")
+    req_dflash_fp = _requested_checkpoint_fingerprint(dflash_dir, "--dflash-dir")
     split_non_qmoe_files = (
         "norm_and_rope.data",
         "attn_consts.data",
@@ -3189,10 +3200,11 @@ def _prepare_procedural_base_assets(
             tensor_locations,
             embedded_weights,
             positions,
-            checkpoint_fingerprint=req_ckpt_fp,
+            checkpoint_fingerprint=req_ckpt_fp or _recorded_checkpoint_fingerprint(bank_src, "checkpoint_fingerprint"),
             target_arch=arch,
             dflash_arch=dflash_arch,
-            dflash_checkpoint_fingerprint=req_dflash_fp or _recorded_dflash_fingerprint(bank_src),
+            dflash_checkpoint_fingerprint=req_dflash_fp
+            or _recorded_checkpoint_fingerprint(bank_src, "dflash_checkpoint_fingerprint"),
         )
 
         emb_proto = gb.build_embedding_model_proto(vocab_size=arch.vocab_size, hidden_size=arch.hidden_size)
@@ -4210,6 +4222,27 @@ def _clean_package_inventory(src_root: Path, config: dict, int8kv_filename: str 
     return linked - copied_text, copied_text
 
 
+def _profile_eligibilities_intersect(a: dict, b: dict) -> bool:
+    """Match the runtime's profile eligibility checks, including physically possible memory combinations."""
+
+    def lower(key: str) -> int:
+        return max(a.get(key, 0), b.get(key, 0))
+
+    def upper(key: str) -> int:
+        return min(a.get(key, 2**64 - 1), b.get(key, 2**64 - 1))
+
+    minimum_free = lower("minimum_free_device_memory_bytes")
+    minimum_host = max(lower("minimum_effective_host_memory_bytes"), lower("minimum_available_host_memory_bytes"))
+    maximum_total = upper("maximum_total_device_memory_bytes")
+    integrated = (a.get("is_integrated"), b.get("is_integrated"))
+    return (
+        lower("minimum_total_device_memory_bytes") <= maximum_total
+        and minimum_free <= min(upper("maximum_free_device_memory_bytes"), maximum_total)
+        and minimum_host <= upper("maximum_effective_host_memory_bytes")
+        and (None in integrated or integrated[0] == integrated[1])
+    )
+
+
 def export_clean_package(
     src_pkg: Path,
     out_pkg: Path,
@@ -4232,6 +4265,7 @@ def export_clean_package(
 
     Retains only runtime-required graphs, weight/PLE shards, shared weight/PLE manifests, `expert-profile.bin`,
     tokenizer/chat-template assets, and a normalized `genai_config.json` with full `runtime_profiles`.
+    Export profiles take precedence over source profiles with duplicate IDs or overlapping eligibility.
     Excludes `provider/*`, `*.tsv`, `*.lock`, `bank_metadata.json`, `qmoe_bank_metadata.json`,
     `package_manifest.json`, and `generation_config.json`.
     """
@@ -4258,7 +4292,9 @@ def export_clean_package(
         raise FileNotFoundError(f"Missing genai_config.json in {src_root}")
     src_cfg = json.loads(src_cfg_path.read_text(encoding="utf-8"))
     src_model_sec = src_cfg.get("model", {})
-    dec_filename = src_model_sec.get("decoder", {}).get("filename", "model.onnx")
+    dec_filename = package_relative_name(
+        src_model_sec.get("decoder", {}).get("filename", "model.onnx"), "model.decoder.filename"
+    )
     dec_path = _resolve_inside_root(src_root, dec_filename, "model.decoder.filename")
     if not dec_path.is_file():
         raise FileNotFoundError(f"Missing target decoder graph in {src_root}: {dec_filename}")
@@ -4404,26 +4440,20 @@ def export_clean_package(
             popularity_file=popularity_file,
         )
 
-    # Rebuild standard tiers, but retain caller-defined profiles before collecting their graph/data assets.
-    standard_ids = {
-        f"{prefix}-{tier}"
-        for prefix in ("gpu", "integrated-gpu")
-        for tier in ("32k", "64k", "128k", "256k", "256k-b2", "256k-b4", "256k-b8")
-    } | {
-        "consumer-gpu-16g",
-        "consumer-gpu-16g-host-48g",
-        "consumer-gpu-24g",
-        "consumer-gpu-24g-host-64g",
-        "consumer-gpu-30g-ram-48g-32k",
-        "consumer-gpu-30g-ram-48g-32k-full",
-        "consumer-gpu-32g",
-        "consumer-gpu-32g-host-64g",
-    }
-    config["runtime_profiles"].extend(
-        json.loads(json.dumps(p)) for p in src_cfg.get("runtime_profiles", []) if p.get("id") not in standard_ids
-    )
+    # Explicit, bundled, or generated profiles for this export win; retain compatible source-only IDs.
+    profiles = {p["id"]: p for p in config["runtime_profiles"]}
+    for profile in src_cfg.get("runtime_profiles", []):
+        if profile["id"] not in profiles and not any(
+            _profile_eligibilities_intersect(profile["eligibility"], current["eligibility"])
+            for current in profiles.values()
+        ):
+            profiles[profile["id"]] = profile
+    config["runtime_profiles"] = list(profiles.values())
     apply_clean_package_config(config, tactic_cache_dir=tactic_cache_dir)
-    resolve_runtime_profile_graphs(config, {p.name for p in src_root.glob("*.onnx")})
+    available_graphs = {dec_filename}
+    if int8kv_filename is not None:
+        available_graphs.add(int8kv_filename)
+    resolve_runtime_profile_graphs(config, available_graphs)
     linked_rel_paths, copied_text_rel_paths = _clean_package_inventory(src_root, config, int8kv_filename)
     # Every destination is checked before anything is created or removed: a package-relative name joined to the output
     # root must stay inside it, and must never be one of the source files it is about to be linked from.

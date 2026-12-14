@@ -28,6 +28,7 @@ import os
 import re
 import shutil
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -439,8 +440,25 @@ def relayout_ple_data_files(
     One file is named `single_file_name`; several are `ple/ple_int8_00..{N-1:02d}.data`, with the shards distributed in
     table order like the builder does. Default alignment is `65536` bytes (64 KiB) to match Windows `MapViewOfFile`
     allocation granularity, Linux 4 KiB / 64 KiB pages, and NVMe SSD direct-read boundaries. A table that already uses
-    `num_files` files is left untouched, as are `.gguf`-backed tables.
+    `num_files` files is left untouched, as are `.gguf`-backed tables. The shards and table are staged together.
     """
+    if not (1 <= int(num_files) <= 128):
+        raise ValueError(f"PLE file count must be between 1 and 128 (got {num_files})")
+    if not (pkg_dir / "ple_table.txt").is_file():
+        return {"consolidated": False}
+    with _staged_package_update(pkg_dir) as stage:
+        return _relayout_ple_data_files_staged(
+            stage, num_files, shard_align=shard_align, single_file_name=single_file_name
+        )
+
+
+def _relayout_ple_data_files_staged(
+    pkg_dir: Path,
+    num_files: int,
+    *,
+    shard_align: int = PLE_SSD_ALIGN,
+    single_file_name: str = "ple_int8.data",
+) -> dict[str, object]:
     if not (1 <= int(num_files) <= 128):
         raise ValueError(f"PLE file count must be between 1 and 128 (got {num_files})")
     ple_table_path = pkg_dir / "ple_table.txt"
@@ -585,6 +603,15 @@ def consolidate_package_external_data(
     """Stage the complete per-model relayout, reload every graph, and roll back replacement failures."""
     if not (pkg_dir / "model.onnx").is_file() and not any(pkg_dir.glob("model_*.onnx")):
         return {"consolidated": False}
+    with _staged_package_update(pkg_dir) as stage:
+        return consolidate_package_external_data_staged(
+            stage, target_data_name, include_bank_metadata=include_bank_metadata, ple_num_files=ple_num_files
+        )
+
+
+@contextmanager
+def _staged_package_update(pkg_dir: Path):
+    """Prepare replacements against a hard-linked snapshot; writers must replace files, never edit them in place."""
     stage = pkg_dir.with_name(f".{pkg_dir.name}.consolidate.{os.getpid()}")
     stage.mkdir()
     backup = stage / ".originals"
@@ -592,19 +619,25 @@ def consolidate_package_external_data(
     installed: list[Path] = []
     retain_backup = False
     try:
-        originals = {p.relative_to(pkg_dir) for p in pkg_dir.rglob("*") if p.is_file()}
-        for rel in originals:
+        originals = {}
+        for src in (p for p in pkg_dir.rglob("*") if p.is_file()):
+            rel = src.relative_to(pkg_dir)
             dst = stage / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             try:
-                os.link((pkg_dir / rel).resolve(), dst)
+                os.link(src.resolve(), dst)
             except OSError:
-                shutil.copy2(pkg_dir / rel, dst)
-        result = consolidate_package_external_data_staged(
-            stage, target_data_name, include_bank_metadata=include_bank_metadata, ple_num_files=ple_num_files
-        )
-        if not result.get("consolidated"):
-            return result
+                shutil.copy2(src, dst)
+            originals[rel] = dst.stat()
+        yield stage
+        finished = {p.relative_to(stage) for p in stage.rglob("*") if p.is_file()}
+        changed = {
+            rel
+            for rel in originals.keys() | finished
+            if rel not in originals or rel not in finished or not os.path.samestat(originals[rel], (stage / rel).stat())
+        }
+        if not changed:
+            return
         for graph in stage.rglob("*.onnx"):
             model = onnx.load(str(graph), load_external_data=False)
             # The slices were byte-verified while writing. Reload the serialized references and check every range
@@ -613,12 +646,6 @@ def consolidate_package_external_data(
                 data = stage / loc
                 if not data.is_file() or (end is not None and data.stat().st_size < end):
                     raise RuntimeError(f"Staged graph {graph.name} references missing or truncated data: {loc}")
-        finished = {p.relative_to(stage) for p in stage.rglob("*") if p.is_file()}
-        changed = {
-            rel
-            for rel in originals | finished
-            if rel not in originals or rel not in finished or not (pkg_dir / rel).samefile(stage / rel)
-        }
         backup.mkdir()
         try:
             for rel in sorted(changed):
@@ -645,7 +672,6 @@ def consolidate_package_external_data(
         for directory in sorted(pkg_dir.rglob("*"), reverse=True):
             if directory.is_dir() and not any(directory.iterdir()):
                 directory.rmdir()
-        return result
     finally:
         if not retain_backup:
             shutil.rmtree(stage)
@@ -882,7 +908,7 @@ def consolidate_package_external_data_staged(
 
     ple_info: dict[str, object] = {"consolidated": False}
     if ple_num_files is not None:
-        ple_info = relayout_ple_data_files(pkg_dir, ple_num_files)
+        ple_info = _relayout_ple_data_files_staged(pkg_dir, ple_num_files)
         if ple_info.get("consolidated"):
             removed_files.extend(ple_info.get("removed_files", []))
 
@@ -1028,7 +1054,23 @@ def extend_dflash2_rope_tables(pkg_dir: Path, draft_rows: int = 1048592, *, rope
                 "pass the drafter checkpoint's rope_theta"
             )
 
+    with _staged_package_update(pkg_dir) as stage:
+        _rewrite_dflash2_rope_tables_staged(stage, df_proto, new_draft_bytes, table_dtype, draft_rows, width, theta)
+    return True
+
+
+def _rewrite_dflash2_rope_tables_staged(
+    pkg_dir: Path,
+    df_proto: onnx.ModelProto,
+    new_draft_bytes: dict[str, bytes],
+    table_dtype: int,
+    draft_rows: int,
+    width: int,
+    theta: float,
+) -> None:
     page_align = 4096
+    dflash_path = pkg_dir / "dflash2.onnx"
+    dflash_data_path = pkg_dir / "dflash2.onnx.data"
     tmp_data = pkg_dir / f"dflash2.onnx.data.tmp.{os.getpid()}"
     remapped_slices: dict[tuple[int, int], int] = {}
     cur_off = 0
@@ -1084,7 +1126,6 @@ def extend_dflash2_rope_tables(pkg_dir: Path, draft_rows: int = 1048592, *, rope
             metadata["position_config"]["draft_rows"] = draft_rows
             metadata["position_config"]["dflash_rope_theta"] = theta
         write_text_replacing(meta_path, json.dumps(metadata, indent=2) + "\n")
-    return True
 
 
 def emit_coexisting_1m_yarn_variant(

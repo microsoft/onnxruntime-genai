@@ -677,7 +677,8 @@ std::optional<std::vector<std::string>> ReadQwen4OnnxOutputNames(const std::file
   return names;
 }
 
-std::optional<int64_t> ReadQwen4OnnxSpeculativePrefixCommitHeadRows(const std::filesystem::path& model_file) {
+static std::optional<int64_t> ReadQwen4OnnxPrefixCommitAttribute(std::istream& stream, uint64_t size,
+                                                                 std::string_view attribute) {
   constexpr uint32_t kModelGraph = 7;     // onnx.ModelProto.graph
   constexpr uint32_t kGraphNode = 1;      // onnx.GraphProto.node
   constexpr uint32_t kNodeOpType = 4;     // onnx.NodeProto.op_type
@@ -686,17 +687,11 @@ std::optional<int64_t> ReadQwen4OnnxSpeculativePrefixCommitHeadRows(const std::f
   constexpr uint32_t kAttrInt = 3;        // onnx.AttributeProto.i
   constexpr uint64_t kMaxNodeBytes = uint64_t{1} << 20;
 
-  std::ifstream file(model_file, std::ios::binary);
-  if (!file) return std::nullopt;
-  file.seekg(0, std::ios::end);
-  const std::streamoff file_size = file.tellg();
-  if (!file || file_size <= 0) return std::nullopt;
-
-  ProtoFieldReader model(file, 0, static_cast<uint64_t>(file_size));
+  ProtoFieldReader model(stream, 0, size);
   ProtoFieldReader::Field field;
   while (model.Next(field)) {
     if (field.number != kModelGraph || !field.length_delimited) continue;
-    ProtoFieldReader graph(file, field.payload_begin, field.payload_begin + field.payload_size);
+    ProtoFieldReader graph(stream, field.payload_begin, field.payload_begin + field.payload_size);
     ProtoFieldReader::Field node_field;
     while (graph.Next(node_field)) {
       if (node_field.number != kGraphNode || !node_field.length_delimited) continue;
@@ -706,7 +701,7 @@ std::optional<int64_t> ReadQwen4OnnxSpeculativePrefixCommitHeadRows(const std::f
       ProtoFieldReader node(node_stream, 0, node_bytes.size());
       ProtoFieldReader::Field nf;
       std::string op_type;
-      std::optional<int64_t> head_rows;
+      std::optional<int64_t> value;
       while (node.Next(nf)) {
         if (nf.number == kNodeOpType && nf.length_delimited) {
           if (!node.ReadPayload(nf, op_type)) return std::nullopt;
@@ -726,19 +721,37 @@ std::optional<int64_t> ReadQwen4OnnxSpeculativePrefixCommitHeadRows(const std::f
             }
           }
           if (attr.Failed()) return std::nullopt;
-          if (attr_name == "head_rows" && attr_int.has_value()) {
-            head_rows = attr_int;
+          if (attr_name == attribute && attr_int.has_value()) {
+            value = attr_int;
           }
         }
       }
       if (node.Failed()) return std::nullopt;
-      if (op_type == "SpeculativePrefixCommit" && head_rows.has_value()) {
-        return head_rows;
+      if (op_type == "SpeculativePrefixCommit") {
+        return value;
       }
     }
     if (graph.Failed()) return std::nullopt;
   }
   return std::nullopt;
+}
+
+static std::optional<int64_t> ReadQwen4OnnxPrefixCommitAttribute(const std::filesystem::path& model_file,
+                                                                 std::string_view attribute) {
+  std::ifstream file(model_file, std::ios::binary);
+  if (!file) return std::nullopt;
+  file.seekg(0, std::ios::end);
+  const std::streamoff file_size = file.tellg();
+  if (!file || file_size <= 0) return std::nullopt;
+  return ReadQwen4OnnxPrefixCommitAttribute(file, static_cast<uint64_t>(file_size), attribute);
+}
+
+std::optional<int64_t> ReadQwen4OnnxSpeculativePrefixCommitHeadRows(const std::filesystem::path& model_file) {
+  return ReadQwen4OnnxPrefixCommitAttribute(model_file, "head_rows");
+}
+
+bool Qwen4OnnxPrefixCommitUsesActiveRows(const std::filesystem::path& model_file) {
+  return ReadQwen4OnnxPrefixCommitAttribute(model_file, "use_active_verify_rows") == 1;
 }
 
 void ValidateQwen4FoldHeadRows(std::optional<int64_t> head_rows, int verify_rows) {
@@ -1198,6 +1211,13 @@ std::optional<std::vector<Qwen4KvCacheLayerFormat>> ReadQwen4OnnxKvCacheLayerFor
   return ReadQwen4OnnxKvCacheLayerFormatsFromStream(stream, static_cast<uint64_t>(model_bytes.size()));
 }
 
+static bool Qwen4OnnxPrefixCommitUsesActiveRows(std::span<const std::byte> model_bytes) {
+  if (model_bytes.empty()) return false;
+  MemoryReadBuf buf(reinterpret_cast<const char*>(model_bytes.data()), model_bytes.size());
+  std::istream stream(&buf);
+  return ReadQwen4OnnxPrefixCommitAttribute(stream, model_bytes.size(), "use_active_verify_rows") == 1;
+}
+
 int64_t ResolveQwen4GraphKvCapacity(const std::vector<Qwen4CacheInput>& inputs) {
   int64_t pos_rows = 0;
   for (const auto& input : inputs) {
@@ -1442,7 +1462,7 @@ void Qwen4GraphEngine::Initialize(bool is_session_recreation) {
   ple_register_seconds = SecondsSince(ple_start);
   ple_staged_ = (ple_->params.pad_ & QWEN4_PLANE_PLE_STAGED) != 0;
   BuildTarget();
-  ConfigureActiveVerifyRows();
+  ConfigureActiveVerifyRows(is_session_recreation);
   params_dev_ = PlaneBuffer(plane_, sizeof(Qwen4PleParams), stream_);
   plane_.Check(plane_.memcpy_h2d(params_dev_.data(), &ple_->params, sizeof(Qwen4PleParams), stream_), "PLE params");
   SyncStream();  // ple_->params stays alive; the copy above is complete once the stream drains
@@ -1974,48 +1994,54 @@ void Qwen4GraphEngine::ShrinkStoreKvCapacityToFloor() {
   Qwen4RestoreMoEPackedVram(model_.p_device_->GetDeviceId(nullptr), keep_free);
 }
 
-void Qwen4GraphEngine::ConfigureActiveVerifyRows() {
-  active_verify_rows_ = 0;
-  active_rows_floor_ = 0;
-  active_rows_margin_ = 0;
-  active_rows_inflight_ = false;
-  if (!fold_ || max_batch_ != 1 || verify_rows_ <= 3 || model_.config_->model.dflash2.filename.empty() ||
-      !Qwen4PlaneSupportsActiveVerifyRows(plane_)) {
-    return;
+std::optional<Qwen4ActiveVerifyRowPolicy> ResolveQwen4ActiveVerifyRowPolicy(
+    std::string_view mode, std::string_view margin_env, std::optional<int> package_margin, int verify_rows,
+    bool offload_enabled, bool has_scalar_selector, bool has_row_cost_override) {
+  std::string lower{mode};
+  for (char& ch : lower) {
+    if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
   }
-  const bool offload_enabled =
-      ParseQwen4MoeOffloadSettings(model_.config_->model.decoder.session_options.config_entries).enabled;
-  const std::string raw = GetQwen4Env("VERIFY_ACTIVE_ROWS");
-  auto to_lower = [](std::string s) {
-    for (char& ch : s) {
-      if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
-    }
-    return s;
-  };
-  const std::string lower = to_lower(raw);
+  const bool automatic = lower.empty() || lower == "auto";
   int floor_rows = 0;
   int margin = 2;
-  const std::string cost_env = GetQwen4Env("VERIFY_ROW_COST");
-  const bool auto_full_gpu = !offload_enabled && plane_.dflash_select_req != nullptr;
-  if (lower.empty() || lower == "auto") {
-    if (!offload_enabled && !auto_full_gpu && cost_env.empty()) return;
+  if (automatic) {
+    if (!offload_enabled && !has_scalar_selector && !has_row_cost_override) return std::nullopt;
     // Every extra verify row adds distinct experts to read from VRAM/DRAM, so the score-based selector
     // may trim a window down when the drafter is unsure.
     floor_rows = 2;
     margin = 0;
   } else {
-    if (lower == "0" || lower == "off" || lower == "false") return;
-    floor_rows = std::atoi(raw.c_str());
-    if (floor_rows < 2 || floor_rows >= verify_rows_) return;
+    if (lower == "0" || lower == "off" || lower == "false") return std::nullopt;
+    floor_rows = std::atoi(lower.c_str());
+    if (floor_rows < 2 || floor_rows >= verify_rows) return std::nullopt;
   }
-  const auto& configured_margin = model_.config_->model.qwen4_graph.verify_active_rows_margin;
-  if (const std::string margin_env = GetQwen4Env("VERIFY_ACTIVE_ROWS_MARGIN"); !margin_env.empty()) {
-    margin = std::max(0, std::atoi(margin_env.c_str()));
-  } else if (offload_enabled && configured_margin.has_value()) {
-    margin = *configured_margin;
+  if (!margin_env.empty()) {
+    margin = std::max(0, std::atoi(std::string(margin_env).c_str()));
+  } else if (offload_enabled && package_margin.has_value()) {
+    margin = *package_margin;
   }
-  // A margin of verify_rows_ already lifts the cap; a larger one could only overflow the feedback sum.
-  margin = std::min(margin, verify_rows_);
+  // A margin of verify_rows already lifts the cap; a larger one could only overflow the feedback sum.
+  margin = std::min(margin, verify_rows);
+  return Qwen4ActiveVerifyRowPolicy{floor_rows, margin, automatic || margin > 0 ? verify_rows : floor_rows};
+}
+
+void Qwen4GraphEngine::ConfigureActiveVerifyRows(bool is_session_recreation) {
+  active_verify_rows_ = 0;
+  active_rows_floor_ = 0;
+  active_rows_margin_ = 0;
+  active_rows_inflight_ = false;
+  if (!fold_ || max_batch_ != 1 || verify_rows_ <= 3 || model_.config_->model.dflash2.filename.empty() ||
+      !Qwen4PlaneSupportsActiveVerifyRows(plane_) || !model_.TargetCommitUsesActiveRows(is_session_recreation)) {
+    return;
+  }
+  const bool offload_enabled =
+      ParseQwen4MoeOffloadSettings(model_.config_->model.decoder.session_options.config_entries).enabled;
+  const std::string cost_env = GetQwen4Env("VERIFY_ROW_COST");
+  const auto policy = ResolveQwen4ActiveVerifyRowPolicy(
+      GetQwen4Env("VERIFY_ACTIVE_ROWS"), GetQwen4Env("VERIFY_ACTIVE_ROWS_MARGIN"),
+      model_.config_->model.qwen4_graph.verify_active_rows_margin, verify_rows_, offload_enabled,
+      plane_.dflash_select_req != nullptr, !cost_env.empty());
+  if (!policy) return;
   active_rows_cost_milli_ = offload_enabled ? kDefaultVerifyRowCostMilli : kDefaultFullGpuVerifyRowCostMilli;
   if (!cost_env.empty()) {
     active_rows_cost_milli_ = std::clamp(static_cast<int>(std::atof(cost_env.c_str()) * 1000.0 + 0.5), 0, 4095);
@@ -2026,9 +2052,9 @@ void Qwen4GraphEngine::ConfigureActiveVerifyRows() {
   if (!active_rows_key) {
     return;
   }
-  active_rows_floor_ = floor_rows;
-  active_rows_margin_ = margin;
-  active_verify_rows_ = (raw.empty() || lower == "auto" || margin > 0) ? verify_rows_ : floor_rows;
+  active_rows_floor_ = policy->floor;
+  active_rows_margin_ = policy->margin;
+  active_verify_rows_ = policy->initial_cap;
   // The verify graphs capture the device address of the active-row word; it lives as long as ctl_, which outlives them.
   const auto* active_rows_word = reinterpret_cast<const int64_t*>(ctl_.data()) + QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD;
   const std::string address = std::to_string(reinterpret_cast<uintptr_t>(active_rows_word));
@@ -6609,7 +6635,6 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
       target_head_rows_ = ReadQwen4OnnxSpeculativePrefixCommitHeadRows(root / target_filename);
     }
   }
-
   // Device copy of the initializers several sessions have in common (optional)
   if (!q.prefill.weights_pool.empty()) {
     bool host_map_embed = moe_offload.enabled;
@@ -6938,15 +6963,9 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
            kv_hot_cache_tokens_, streamed_qsa_layers_, kv_elem_bytes, total_qsa_layers)) {
     session_options_->AddConfigEntry(key.c_str(), value.c_str());
   }
-  {
-    const auto& cfg_entries = config_->model.decoder.session_options.config_entries;
-    const bool has_w8a8_cfg =
-        std::any_of(cfg_entries.begin(), cfg_entries.end(),
-                    [](const auto& kv) { return kv.first == "ep.cuda.matmul_nbits_w8a8_prefill"; });
-    if (!has_w8a8_cfg) {
-      session_options_->AddConfigEntry("ep.cuda.matmul_nbits_w8a8_prefill", "1");
-    }
-  }
+  constexpr auto kW8A8Prefill = "ep.cuda.matmul_nbits_w8a8_prefill";
+  if (!session_options_->HasConfigEntry(kW8A8Prefill))
+    session_options_->AddConfigEntry(kW8A8Prefill, "1");
   if (elastic_offload_coord) {
     constexpr uint64_t kMinVmmElasticReclaimBytes = 512ULL << 20;
     uint64_t reclaim_budget = kMinVmmElasticReclaimBytes;
@@ -7204,6 +7223,8 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
       stage0_session_options_->AddConfigEntry("session.kv_cache.hot_cache_tokens", "0");
       stage0_session_options_->AddConfigEntry("ep.cuda.dsa_kv_stream_layers", "0");
     }
+    if (!stage0_session_options_->HasConfigEntry(kW8A8Prefill))
+      stage0_session_options_->AddConfigEntry(kW8A8Prefill, "1");
     {
       std::ostringstream sv;
       sv << reinterpret_cast<uintptr_t>(stage0_stream_.get());
@@ -7514,11 +7535,22 @@ void Qwen4GraphModel::ValidateTargetKvCacheLayouts() const {
     }
     SessionInfo info;
     info.Add(session);
-    ValidateEffectiveKvCacheLayouts(*config_, info, layers);
+    ValidateEffectiveKvCacheLayouts(*config_, info, layers, stage0 ? *stage0_session_options_ : *session_options_);
   };
   if (dual_gpu_)
     validate(*session_target_stage0_, true);
   validate(*session_target_, false);
+}
+
+bool Qwen4GraphModel::TargetCommitUsesActiveRows(bool is_session_recreation) const {
+  if (dual_gpu_)
+    return Qwen4OnnxPrefixCommitUsesActiveRows(std::span<const std::byte>{stage1_model_bytes_});
+  if (const auto graph = config_->model_data_spans_.find(target_filename_);
+      (config_->memory_assets_only_ || !is_session_recreation) && graph != config_->model_data_spans_.end()) {
+    return Qwen4OnnxPrefixCommitUsesActiveRows(graph->second);
+  }
+  return !config_->memory_assets_only_ &&
+         Qwen4OnnxPrefixCommitUsesActiveRows(std::filesystem::path{config_->config_path.string()} / target_filename_);
 }
 
 Qwen4EmbeddingTable Qwen4GraphModel::EmbeddingTable() const {

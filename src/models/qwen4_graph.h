@@ -239,6 +239,7 @@ std::optional<std::vector<std::string>> ReadQwen4OnnxOutputNames(const std::file
 // reading any initializer. Returns nullopt when the file cannot be read or contains no `SpeculativePrefixCommit` node with an
 // integer `head_rows` attribute.
 std::optional<int64_t> ReadQwen4OnnxSpeculativePrefixCommitHeadRows(const std::filesystem::path& model_file);
+bool Qwen4OnnxPrefixCommitUsesActiveRows(const std::filesystem::path& model_file);
 
 // Throws std::runtime_error if a fold target's `SpeculativePrefixCommit` node declares a `head_rows` attribute that does not
 // match the target's inferred `verify_rows`.
@@ -430,6 +431,14 @@ bool SampleQwen4DraftProposal(Config::Model::Dflash2::SampledProposal proposal, 
 
 // Whether the loaded plane library implements the word-14 active verify row protocol (dflash_select + capability bit).
 bool Qwen4PlaneSupportsActiveVerifyRows(const Qwen4Plane& plane) noexcept;
+struct Qwen4ActiveVerifyRowPolicy {
+  int floor;
+  int margin;
+  int initial_cap;
+};
+std::optional<Qwen4ActiveVerifyRowPolicy> ResolveQwen4ActiveVerifyRowPolicy(
+    std::string_view mode, std::string_view margin_env, std::optional<int> package_margin, int verify_rows,
+    bool offload_enabled, bool has_scalar_selector, bool has_row_cost_override);
 
 // Computes the next cycle's active verify row cap from the number of committed tokens (1 + accepted drafts) and the actual
 // row count selected for the cycle that just completed.
@@ -963,7 +972,7 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   };
 
   void BuildTarget();
-  void ConfigureActiveVerifyRows();
+  void ConfigureActiveVerifyRows(bool is_session_recreation);
   void ClearActiveVerifyRowsAsync();
   void BuildStage0Target();
   void BuildHead();
@@ -1406,6 +1415,7 @@ struct Qwen4GraphModel : Model {
   void PoisonExecutionContext() noexcept { context_healthy_.store(false); }
   bool IsExecutionContextHealthy() const noexcept { return context_healthy_.load(); }
   const BackendCapabilities& ResolvedBackendCapabilities() const noexcept { return resolved_capabilities_; }
+  bool TargetCommitUsesActiveRows(bool is_session_recreation) const;
 
   // The CPU embedding table that PrepRow gathers rows from (data is null when the model has none; see embed_mapping_).
   Qwen4EmbeddingTable EmbeddingTable() const;

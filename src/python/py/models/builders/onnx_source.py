@@ -10,21 +10,21 @@ from loaders.component import ComponentModelLoader
 from .base import Model
 
 
+def _validate_source(source):
+    if source.functions or any(
+        attribute.type in {ir.AttributeType.GRAPH, ir.AttributeType.GRAPHS}
+        for node in source.graph
+        for attribute in node.attributes.values()
+    ):
+        raise ValueError("ONNX source export requires a flat graph without local functions.")
+    node_names = [node.name for node in source.graph if node.name]
+    if len(node_names) != len(set(node_names)):
+        raise ValueError("ONNX source node names must be unique.")
+    return set(node_names)
+
+
 class OnnxSourceModel(Model):
     """Emit source operations through Model, applying overrides only while constructing the new graph."""
-
-    @staticmethod
-    def validate_source(source):
-        if source.functions or any(
-            attribute.type in {ir.AttributeType.GRAPH, ir.AttributeType.GRAPHS}
-            for node in source.graph
-            for attribute in node.attributes.values()
-        ):
-            raise ValueError("ONNX source export requires a flat graph without local functions.")
-        node_names = [node.name for node in source.graph if node.name]
-        if len(node_names) != len(set(node_names)):
-            raise ValueError("ONNX source node names must be unique.")
-        return set(node_names)
 
     def __init__(
         self,
@@ -63,7 +63,7 @@ class OnnxSourceModel(Model):
         scheme = options.get("kv_cache_quant_scheme", "none")
         if scheme not in {"none", "int8_per_channel"}:
             raise ValueError("ONNX source export supports only none or int8_per_channel KV caches.")
-        reserved_node_names = self.validate_source(source)
+        reserved_node_names = _validate_source(source)
         super().__init__(
             graph_name=source.graph.name or "main_graph", graph_opset=source.graph.opset_imports.get("", 20)
         )
@@ -213,7 +213,7 @@ class OnnxSourceModel(Model):
         source = loader.load(reject_sparse_initializers=True)
         loader.validate(allow_ort_extensions=True)
         ir.external_data.set_base_dir(source.graph, str(path.parent))
-        cls.validate_source(source)
+        _validate_source(source)
         return source
 
     @classmethod
