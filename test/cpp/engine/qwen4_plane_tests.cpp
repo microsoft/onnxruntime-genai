@@ -21,6 +21,9 @@
 #include <vector>
 
 #include <gtest/gtest.h>
+#if defined(ORTGENAI_TEST_CUDA_GRAPHS)
+#include <cuda_runtime_api.h>
+#endif
 
 #include "config.h"
 #include "logging.h"
@@ -102,6 +105,7 @@ struct StubPlaneState {
   static inline std::vector<void*> registered_ptrs;
   static inline std::vector<void*> unregistered_ptrs;
   static inline bool fail_get_device_pointer = false;
+  static inline bool fail_second_shard_registration = false;
   static constexpr uintptr_t kDeviceOffset = 0x100000u;
 
   // The embedding exports record their calls; the gather returns gather_error.
@@ -120,6 +124,7 @@ struct StubPlaneState {
     registered_ptrs.clear();
     unregistered_ptrs.clear();
     fail_get_device_pointer = false;
+    fail_second_shard_registration = false;
     gather_calls.clear();
     legacy_gather_calls.clear();
     gather_error = 0;
@@ -127,6 +132,7 @@ struct StubPlaneState {
 
   static const char* ErrorString(int) { return "stub error"; }
   static int HostRegister(void* ptr, size_t, unsigned) {
+    if (fail_second_shard_registration && !registered_ptrs.empty()) return 1;
     registered_ptrs.push_back(ptr);
     return 0;
   }
@@ -867,6 +873,35 @@ TEST(Qwen4PleTableTest, ValidatesShardFileBoundsAndUsesDevicePointer) {
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
 }
+
+#if defined(_WIN32)
+TEST(Qwen4PleTableTest, AutomaticPinFailureRollsBackBeforeStagedReads) {
+  const auto dir = MakeScratchDir("ple_pin_fallback");
+  std::filesystem::create_directories(dir / "ple");
+  const auto table = WriteFile(dir / "ple_table.txt", kValidPleTable);
+  WriteFile(dir / "ple" / "a.safetensors", std::string(172, 'a'));
+  WriteFile(dir / "ple" / "b.safetensors", std::string(52, 'b'));
+
+  Qwen4Plane plane;
+  InitStubPlane(plane);
+  StubPlaneState::fail_second_shard_registration = true;
+  {
+    const auto ple = Qwen4PleTable::Load(plane, table, dir, 64, false, true);
+    EXPECT_NE(ple->params.pad_ & QWEN4_PLANE_PLE_STAGED, 0);
+    EXPECT_EQ(ple->params.shard_ptr[0][0], 'a');
+    EXPECT_EQ(ple->params.shard_ptr[1][0], 'b');
+    ASSERT_EQ(StubPlaneState::registered_ptrs.size(), 1u);
+    EXPECT_EQ(StubPlaneState::unregistered_ptrs, StubPlaneState::registered_ptrs);
+  }
+  StubPlaneState::Reset();
+  StubPlaneState::fail_second_shard_registration = true;
+  EXPECT_THROW(Qwen4PleTable::Load(plane, table, dir, 64, false, false), std::runtime_error);
+  EXPECT_EQ(StubPlaneState::unregistered_ptrs, StubPlaneState::registered_ptrs);
+
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+}
+#endif
 
 // The weight pool registers the page-aligned ranges it uses. A registration of the whole file would make each of them fail with
 // cudaErrorHostMemoryAlreadyRegistered, so a mapping that is not asked to register itself registers nothing, whatever the
@@ -7997,6 +8032,48 @@ TEST_F(Qwen4PlaneDflashSelectTest, ConsecutiveScalarRequestsOperateWithoutHostRe
   EXPECT_EQ(step_and_check(lattice_a, cand_a_dev, scores_a_dev, 1, "round 5 positive clears 2 -> 0"), 0);
   EXPECT_EQ(step_and_check(lattice_b, cand_b_dev, scores_b_dev, 0, "round 6 zero keeps cleared 0"), 0);
 }
+
+#if defined(ORTGENAI_TEST_CUDA_GRAPHS)
+TEST_F(Qwen4PlaneDflashSelectTest, GraphReplaysReplaceStaleActiveRowsWithoutHostSynchronization) {
+  ASSERT_NE(plane_->dflash_select_req, nullptr);
+  KernelTestDevice device{*plane_};
+  const DflashLattice lattice{3, 2, {11, 12, 21, 22, 31, 32}, std::vector<float>(12, 0.0f)};
+  const auto candidates = device.Upload(lattice.candidates);
+  const auto scores = device.Upload(lattice.scores);
+  const auto control = device.Upload(DflashControlSentinels());
+  constexpr size_t kRoundBytes = kDflashControlWords * sizeof(int64_t);
+  PlaneBuffer snapshots{*plane_, 3 * kRoundBytes, device.stream()};
+  const auto stream = static_cast<cudaStream_t>(device.stream());
+  const std::array<int64_t, 3> requests{-((3 << 8) | 3), 1, -((2 << 8) | 2)};
+  std::array<std::unique_ptr<CUgraphExec_st, decltype(&cudaGraphExecDestroy)>, 3> execs{{{nullptr, cudaGraphExecDestroy}, {nullptr, cudaGraphExecDestroy}, {nullptr, cudaGraphExecDestroy}}};
+  for (size_t i = 0; i < requests.size(); ++i) {
+    ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), cudaSuccess);
+    const int select = plane_->dflash_select_req(device.stream(), candidates.data(), scores.data(), control.data(),
+                                                 lattice.drafts, lattice.top_k, requests[i]);
+    const int copy = plane_->memcpy_d2d(snapshots.data() + i * kRoundBytes, control.data(), kRoundBytes, device.stream());
+    cudaGraph_t captured{};
+    const auto end_capture = cudaStreamEndCapture(stream, &captured);
+    const std::unique_ptr<CUgraph_st, decltype(&cudaGraphDestroy)> graph{captured, cudaGraphDestroy};
+    ASSERT_EQ(end_capture, cudaSuccess);
+    ASSERT_EQ(select, 0);
+    ASSERT_EQ(copy, 0);
+    cudaGraphExec_t executable{};
+    ASSERT_EQ(cudaGraphInstantiate(&executable, graph.get(), 0), cudaSuccess);
+    execs[i].reset(executable);
+  }
+  for (const auto& executable : execs) {
+    ASSERT_EQ(cudaGraphLaunch(executable.get(), stream), cudaSuccess);
+  }
+  const auto words = device.Download<int64_t>(snapshots, requests.size() * kDflashControlWords);
+  auto expected = SelectOnTheHost(lattice);
+  const std::array<int64_t, 3> rows{3, 0, 2};
+  for (size_t i = 0; i < rows.size(); ++i) {
+    SCOPED_TRACE(i);
+    expected[QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD] = rows[i];
+    EXPECT_TRUE(std::equal(expected.begin(), expected.end(), words.begin() + i * kDflashControlWords));
+  }
+}
+#endif
 
 // The error of an earlier call that nobody read (here a memset of a null pointer) is not the error of the selection that follows.
 TEST_F(Qwen4PlaneDflashSelectTest, AnErrorAnEarlierCallLeftUnreadDoesNotFailTheLaunch) {

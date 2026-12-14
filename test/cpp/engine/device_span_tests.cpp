@@ -84,6 +84,11 @@ TEST(DeviceInterfaceVersionTest, RejectsAnAddOnBuiltBeforeTheDecoderKvCacheConfi
   EXPECT_NO_THROW(CheckDeviceInterfaceVersion(kDeviceInterfaceVersion));
 }
 
+TEST(DeviceInterfaceVersionTest, RejectsTheOlderVmmUnmapSignature) {
+  // Early DSpark stack add-ons used version 24 for the handle-by-value signature.
+  EXPECT_THROW(CheckDeviceInterfaceVersion(24), std::runtime_error);
+}
+
 TEST(DeviceSpanTest, RangeUploadForwardsTheByteRangeOfTheSubspan) {
   auto buffer = std::make_shared<RangeUploadRecorder>(16 * sizeof(int32_t));
   auto* recorder = buffer.get();

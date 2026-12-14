@@ -356,16 +356,23 @@ void ValidateEffectiveKvCacheLayouts(const Config& config, const ModelStateMetad
     const std::string key_name = FormatKeyInputName(decoder.inputs.past_key_names, lid);
     const std::string val_name = FormatKeyInputName(decoder.inputs.past_value_names, lid);
     KvCacheFormatPair pair = global;
-    if (const auto layer_entry =
-            TryGetSessionConfigEntry(session_options, "session.kv_cache.layer_format." + key_name);
-        layer_entry.has_value() && !layer_entry->empty()) {
+    const auto layer_entry = TryGetSessionConfigEntry(session_options, "session.kv_cache.layer_format." + key_name);
+    const bool explicitly_selected = layer_entry.has_value() && !layer_entry->empty();
+    if (explicitly_selected) {
       if (!onnxruntime::kv_cache::ParseKvFormatPair(*layer_entry, pair, err)) {
         throw std::invalid_argument("Invalid session.kv_cache.layer_format." + key_name + " '" + *layer_entry +
                                     "': " + err);
       }
     }
     const auto validate = [&](const KvFormat& fmt, const std::string& name) {
-      if (!metadata.HasInput(name) || fmt.IsAuto()) return;
+      if (!metadata.HasInput(name)) {
+        if (explicitly_selected) {
+          throw std::runtime_error("kv_cache.format.overrides selects layer " + std::to_string(lid) +
+                                   ", but the decoder session has no KV cache input '" + name + "'");
+        }
+        return;
+      }
+      if (fmt.IsAuto()) return;
       if (decoder.head_size <= 0) {
         throw std::runtime_error("decoder.kv_cache.format needs decoder.head_size to check the layout of '" + name + "'");
       }

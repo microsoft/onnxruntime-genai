@@ -115,6 +115,7 @@ struct MockDsparkCudaDevice final : DeviceInterface {
     }
   }
   bool VmmMapPage(void* /*va*/, size_t /*bytes*/, VmmPage& page) override {
+    if (++map_calls == fail_on_map_call) return false;
     ++live_pages;
     page = {next_handle++, true};
     return true;
@@ -139,6 +140,8 @@ struct MockDsparkCudaDevice final : DeviceInterface {
   bool fail_sync{false};
   bool fail_zero{false};
   bool fail_unmap{false};
+  size_t map_calls{0};
+  size_t fail_on_map_call{0};
   size_t unmap_calls{0};
   size_t fail_on_unmap_call{0};
   size_t sync_calls{0};
@@ -306,6 +309,62 @@ TEST(DsparkDrafterTest, FailedTrimRejectsRequestsBelowPreviousMappedCount) {
   ASSERT_FALSE(pool.Healthy());
   EXPECT_THROW(pool.EnsureBlocksMapped(4, 64, 64), std::runtime_error);
   dev.fail_unmap = false;
+}
+
+TEST(DsparkDrafterTest, FailedGrowthRollbackRetainsPinnedTailAndAllowsRetry) {
+  ScopedTestEnv enabled("ORT_GENAI_PAGED_VMM_KV", "1");
+  ScopedTestEnv initial("ORT_GENAI_PAGED_VMM_INIT_BLOCKS", "4");
+  MockDsparkCudaDevice dev;
+  auto cfg = MakeDsparkPoolConfig();
+  DsparkVmmCachePool pool;
+  std::vector<std::string> inputs, outputs;
+  std::vector<std::unique_ptr<Tensor>> caches;
+  pool.Allocate(&dev, cfg, cfg.model.dflash2, 64, 256, 0,
+                ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8, inputs, outputs, caches);
+  pool.PinTailSpan(60, 64, nullptr, {});
+  const size_t pinned_pages = dev.live_pages;
+  dev.fail_on_map_call = dev.map_calls + 2;
+  EXPECT_THROW(pool.EnsureBlocksMapped(40, 60, 60), std::bad_alloc);
+  EXPECT_TRUE(pool.Healthy());
+  EXPECT_EQ(dev.live_pages, pinned_pages);
+  EXPECT_EQ(pool.MappedBlocks(), pool.InitialBlocks());
+  EXPECT_NO_THROW(pool.EnsureBlocksMapped(40, 60, 60));
+}
+
+TEST(DsparkDrafterTest, FailedMappingRollbackPoisonsCacheAndRetainsReclaim) {
+  ScopedTestEnv enabled("ORT_GENAI_PAGED_VMM_KV", "1");
+  ScopedTestEnv initial("ORT_GENAI_PAGED_VMM_INIT_BLOCKS", "4");
+  for (const bool pin_tail : {false, true}) {
+    for (const bool fail_sync : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "pin_tail=" << pin_tail << ", fail_sync=" << fail_sync);
+      MockDsparkCudaDevice dev;
+      auto cfg = MakeDsparkPoolConfig();
+      DsparkVmmCachePool pool;
+      std::vector<std::string> inputs, outputs;
+      std::vector<std::unique_ptr<Tensor>> caches;
+      pool.Allocate(&dev, cfg, cfg.model.dflash2, 64, 256, 0,
+                    ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8, inputs, outputs, caches);
+      ASSERT_TRUE(pool.Enabled());
+      const size_t initial_pages = dev.live_pages;
+      dev.fail_on_map_call = dev.map_calls + 2;
+      dev.fail_sync = fail_sync;
+      dev.fail_on_unmap_call = fail_sync ? 0 : dev.unmap_calls + 1;
+      if (pin_tail) {
+        EXPECT_THROW(pool.PinTailSpan(60, 64, nullptr, {}), std::runtime_error);
+      } else {
+        EXPECT_THROW(pool.EnsureBlocksMapped(40, 60, 60), std::runtime_error);
+      }
+      EXPECT_FALSE(pool.Healthy());
+      EXPECT_EQ(dev.live_pages, initial_pages + 1);
+      EXPECT_EQ(dev.unmap_calls, fail_sync ? 0u : 1u);
+      EXPECT_GT(dev.last_reclaim, 0u);
+      dev.fail_sync = false;
+      EXPECT_THROW(pool.EnsureBlocksMapped(4, 60, 60), std::runtime_error);
+      EXPECT_THROW(pool.PinTailSpan(60, 64, nullptr, {}), std::runtime_error);
+      EXPECT_THROW(pool.ResetAndZero(pin_tail, 60, caches), std::runtime_error);
+      EXPECT_EQ(dev.live_pages, initial_pages + 1);
+    }
+  }
 }
 
 TEST(DsparkDrafterTest, RingDrafterSessionBindingAdvancesWarmupWithoutOwningVmmPages) {

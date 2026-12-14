@@ -951,6 +951,12 @@ TEST(PagedKeyValueCacheManifestTest, StrictRuntimeKvFormatRejectsALayoutTheSessi
   config->model.decoder.kv_cache->format.strict = false;
   auto model = CreateModel(GetOrtEnv(), std::move(config));
   EXPECT_NO_THROW(static_cast<void>(MakePagedCache(model)));
+
+  config = CreateConfig(GetOrtEnv(), MODEL_PATH "engine/synthetic-paged");
+  config->model.decoder.kv_cache.emplace();
+  config->model.decoder.kv_cache->format.preset = "int8_token_head";
+  config->model.decoder.session_options.config_entries.emplace_back("session.kv_cache.strict", "0");
+  EXPECT_NO_THROW(static_cast<void>(CreateModel(GetOrtEnv(), std::move(config))));
 }
 
 TEST(PagedKeyValueCacheManifestTest, StrictRuntimeKvFormatValidatesPipelineStagesRegardlessOfFilename) {

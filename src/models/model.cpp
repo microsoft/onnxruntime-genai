@@ -1854,7 +1854,7 @@ std::unique_ptr<OrtSession> Model::CreateSession(OrtEnv& ort_env, const std::str
       model_filename == config_->model.decoder.filename) {
     SessionInfo decoder_session_info;
     decoder_session_info.Add(*session);
-    ValidateEffectiveKvCacheLayouts(*config_, decoder_session_info);
+    ValidateEffectiveKvCacheLayouts(*config_, decoder_session_info, PagedKeyValueLayerIds(*config_), *session_options);
   }
 
   return session;
