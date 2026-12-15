@@ -219,8 +219,6 @@ static std::unique_ptr<OgaGeneratorParams> MakeGeneratorParams(
   }
   if (opts.max_draft_tokens)
     params->SetSpeculativeNumber("max_draft_tokens", *opts.max_draft_tokens);
-  if (opts.draft_confidence_threshold)
-    params->SetSpeculativeNumber("mtp_draft_confidence_threshold", *opts.draft_confidence_threshold);
   return params;
 }
 

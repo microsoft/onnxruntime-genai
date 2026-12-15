@@ -30,7 +30,6 @@ struct Options {
   // "mtp" runs OgaMtpGenerator with the head configured by the model's model.mtp section.
   std::string generator{"default"};
   std::optional<int> max_draft_tokens;
-  std::optional<double> draft_confidence_threshold;
   bool defer_target_replay{};
 
   // Optional ORT profiling for the "middle" benchmark iteration only.
