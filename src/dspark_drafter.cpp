@@ -16,8 +16,7 @@ DsparkVmmCachePool::~DsparkVmmCachePool() {
   // immediately observe the released VRAM. Pages the driver refuses to unmap stay counted.
   bool pages_released = true;
   for (auto& vc : vmm_caches_) {
-    vc.ReleaseAll();
-    pages_released = pages_released && !vc.Valid();
+    pages_released = vc.ReleaseOrAbandon() && pages_released;
   }
   vmm_caches_.clear();
   if (elastic_coordinator_ && registered_with_coordinator_) {

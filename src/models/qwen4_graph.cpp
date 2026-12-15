@@ -7281,7 +7281,7 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
       stage0_session_options_->AppendExecutionProvider_CUDA_V2(*ort_po);
     }
 
-    const std::string ext_folder = std::filesystem::absolute(root).string();
+    const std::string ext_folder = Qwen4SplitExternalInitializersFolder(root, target_filename).string();
     stage0_session_options_->AddConfigEntry("session.model_external_initializers_file_folder_path", ext_folder.c_str());
     session_options_->AddConfigEntry("session.model_external_initializers_file_folder_path", ext_folder.c_str());
 

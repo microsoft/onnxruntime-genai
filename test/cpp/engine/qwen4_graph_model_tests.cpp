@@ -4825,6 +4825,12 @@ TEST(Qwen4SplitModelDumpTest, DumpingIsAnExplicitAbsoluteHostSideDiagnostic) {
   EXPECT_EQ(ResolveQwen4SplitModelDumpDir(absolute.string()), absolute);
 }
 
+TEST(Qwen4SplitModelDumpTest, SplitSessionsResolveExternalDataFromTheSelectedGraphsDirectory) {
+  const auto root = std::filesystem::temp_directory_path() / "genai_qwen4_pkg";
+  EXPECT_EQ(Qwen4SplitExternalInitializersFolder(root, "model.onnx"), std::filesystem::absolute(root));
+  EXPECT_EQ(Qwen4SplitExternalInitializersFolder(root, "decoder/model.onnx"), std::filesystem::absolute(root / "decoder"));
+}
+
 TEST(Qwen4SplitModelDumpTest, ConcurrentWritersCreateEachFileExclusively) {
   const auto dir = MakeScratchDir("split_dump_race");
   std::atomic<int> ready{0};

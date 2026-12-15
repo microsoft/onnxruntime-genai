@@ -174,6 +174,11 @@ Qwen4SplitOnnxModels SplitQwen4OnnxModelFile(
 // it), and the path must be absolute so it never resolves into the model package; throws std::invalid_argument otherwise.
 std::filesystem::path ResolveQwen4SplitModelDumpDir(std::string_view env_value);
 
+// The folder the split Stage 0 / Stage 1 sessions resolve external initializers from: the selected graph's own
+// directory, so a nested decoder such as `decoder/model.onnx` finds the data its locations are relative to.
+std::filesystem::path Qwen4SplitExternalInitializersFolder(const std::filesystem::path& package_root,
+                                                          const std::string& target_filename);
+
 // Writes `model_stage0.onnx`, `model_stage1.onnx`, and `split_manifest.json` into `output_dir` (created when missing),
 // validating I/O completion so partial artifacts are never left silently on disk. Throws std::runtime_error, before writing
 // anything, when any of the three files already exists: a diagnostic dump never overwrites files.

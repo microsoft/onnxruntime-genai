@@ -3073,7 +3073,29 @@ def test_offline_bank_reuse_preserves_fingerprints_and_rejects_unverifiable_chec
     (df_dir / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"weight": "missing.safetensors"}}))
     with pytest.raises(ValueError, match=r"--dflash-dir: .*missing checkpoint shard"):
         pkg.main([*argv, "--dflash-dir", str(df_dir)])
+    # Indexed shards that exist but are empty, truncated, or lack an indexed tensor also fail before any reset.
+    (df_dir / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"weight": "shard.safetensors"}}))
+    header = json.dumps({"weight": {"dtype": "F32", "shape": [4], "data_offsets": [0, 16]}}).encode()
+    full_shard = struct.pack("<Q", len(header)) + header + b"\x00" * 16
+    other_header = json.dumps({"other": {"dtype": "F32", "shape": [4], "data_offsets": [0, 16]}}).encode()
+    for broken in (b"", full_shard[:-1], struct.pack("<Q", len(other_header)) + other_header + b"\x00" * 16):
+        (df_dir / "shard.safetensors").write_bytes(broken)
+        with pytest.raises(ValueError, match=r"Cannot verify checkpoint supplied with --dflash-dir"):
+            pkg.main([*argv, "--dflash-dir", str(df_dir)])
     assert snapshot(out) == before
+
+    # Offline reuse keeps the reused target, so a same-shaped shared-pool bank of another checkpoint is rejected.
+    shared = tmp_path / "shared_pool"
+    shared.mkdir()
+    for name in ("qmoe_int4.data", "qmoe_scales.data"):
+        (bank / name).replace(shared / name)
+    pool_argv = [*argv, "--pool-dir", str(shared)]
+    pool_argv[pool_argv.index("--out") + 1] = str(tmp_path / "offline_pool")
+    (shared / "bank_metadata.json").write_text(json.dumps({"checkpoint_fingerprint": "other-target"}))
+    with pytest.raises(FileNotFoundError, match="Pass --hf-dir"):
+        pkg.main(pool_argv)
+    (shared / "bank_metadata.json").write_text(json.dumps({"checkpoint_fingerprint": "recorded-target"}))
+    assert pkg.main(pool_argv) == 0
 
 
 def test_fresh_export_writes_target_and_draft_tables_with_lookahead_rows(builders, tmp_path, monkeypatch):
@@ -4845,3 +4867,75 @@ def test_bundled_profiles_reference_emitted_graphs_fresh_precision_and_clean(
     clean_profiles = json.loads((clean / "genai_config.json").read_text())["runtime_profiles"]
     assert [p["id"] for p in clean_profiles] == bundled_ids
     assert runtime_profiles_problem(clean_profiles) is None
+
+
+def test_clean_export_keeps_a_nested_decoder_beside_a_root_int8_variant_and_relays_ple(builders, tmp_path):
+    pkg = builders.pkg
+    po = import_precision_options()
+    base, pool = make_synthetic_rc5_base_package(tmp_path / "base", num_layers=4, num_experts=8)
+    rows = [bytes([r + 1]) * 128 for r in range(4)]
+    (base / "ple" / "ple_int8_00.data").write_bytes(b"".join(rows))
+    (base / "ple_table.txt").write_text(
+        "qwen4_ple_table 1\nhead_dim 128\n" + "".join(f"shard ple/ple_int8_00.data {r * 128} 1\n" for r in range(4)),
+        encoding="utf-8",
+    )
+    base_cfg = json.loads((base / "genai_config.json").read_text(encoding="utf-8"))
+    base_cfg["model"]["qwen4_graph"]["ple_table"] = "ple_table.txt"
+    (base / "genai_config.json").write_text(json.dumps(base_cfg), encoding="utf-8")
+    src = tmp_path / "src"
+    assert pkg.main(["--base-pkg", str(base), "--pool-dir", str(pool), "--out", str(src), "--qmoe-xyz", "4,0,0"]) == 0
+    shutil.copy2(src / "model.onnx", src / "model_int8kv.onnx")
+    decoder = src / "decoder"
+    decoder.mkdir()
+    (src / "model.onnx").replace(decoder / "model.onnx")
+    model = onnx.load(str(decoder / "model.onnx"), load_external_data=False)
+    for location in po.model_external_data_files(model, "model.onnx"):
+        shutil.copy2(src / location, decoder / location)
+    cfg = json.loads((src / "genai_config.json").read_text(encoding="utf-8"))
+    cfg["model"]["decoder"]["filename"] = "decoder/model.onnx"
+    cfg.pop("runtime_profiles", None)
+    (src / "genai_config.json").write_text(json.dumps(cfg), encoding="utf-8")
+
+    clean = tmp_path / "clean"
+    pkg.export_clean_package(src, clean, copy=True, ple_num_files=2)
+    clean_cfg = json.loads((clean / "genai_config.json").read_text(encoding="utf-8"))
+    # Full-device profiles keep the configured nested decoder instead of a missing root `model.onnx`.
+    assert clean_cfg["model"]["decoder"]["filename"] == "decoder/model.onnx"
+    assert not (clean / "model.onnx").exists()
+    # An explicit PLE layout is honored even though the package has no root target graph to merge.
+    shards = [ln.split() for ln in (clean / "ple_table.txt").read_text().splitlines() if ln.startswith("shard ")]
+    assert sorted({s[1] for s in shards}) == ["ple/ple_int8_00.data", "ple/ple_int8_01.data"]
+    for (_tag, rel, off, _rows), expected in zip(shards, rows, strict=True):
+        assert (clean / rel).read_bytes()[int(off) : int(off) + 128] == expected
+
+
+def test_clean_export_reports_source_profiles_it_omits_for_overlapping_eligibility(builders, tmp_path, capsys):
+    pkg = builders.pkg
+    base, pool = make_synthetic_rc5_base_package(tmp_path / "base", num_layers=4, num_experts=8)
+    src = tmp_path / "src"
+    assert pkg.main(["--base-pkg", str(base), "--pool-dir", str(pool), "--out", str(src), "--qmoe-xyz", "4,0,0"]) == 0
+    cfg = json.loads((src / "genai_config.json").read_text(encoding="utf-8"))
+    cfg["runtime_profiles"] = [
+        {"id": "custom-everywhere", "eligibility": {"minimum_total_device_memory_bytes": 1}, "overlay": {}},
+        {
+            "id": "custom-unified-only",
+            "eligibility": {"is_integrated_device": True, "minimum_total_device_memory_bytes": 1},
+            "overlay": {},
+        },
+    ]
+    (src / "genai_config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    capsys.readouterr()
+    result = pkg.export_clean_package(src, tmp_path / "clean", copy=True)
+    exported_ids = set(result["runtime_profiles"])
+    assert "custom-everywhere" in result["omitted_source_profiles"]
+    assert set(result["omitted_source_profiles"]["custom-everywhere"]) <= exported_ids
+    assert result["omitted_source_profiles"]["custom-everywhere"]
+    assert "Omitting source runtime profile 'custom-everywhere'" in capsys.readouterr().out
+
+
+def test_profile_overlap_honors_the_is_integrated_device_alias(builders):
+    intersect = builders.pkg._profile_eligibilities_intersect
+    discrete = {"is_integrated": False}
+    assert not intersect({"is_integrated_device": True}, discrete)
+    assert not intersect(discrete, {"is_integrated_device": True})
+    assert intersect({"is_integrated_device": False}, discrete)

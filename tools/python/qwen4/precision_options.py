@@ -615,7 +615,9 @@ def consolidate_package_external_data(
     ple_num_files: int | None = None,
 ) -> dict[str, object]:
     """Stage the complete per-model relayout, reload every graph, and roll back replacement failures."""
-    if not (pkg_dir / "model.onnx").is_file() and not any(pkg_dir.glob("model_*.onnx")):
+    # A package whose only decoder is nested (e.g. `decoder/model.onnx`) has no root graph to merge, but an
+    # explicit PLE relayout still applies.
+    if ple_num_files is None and not (pkg_dir / "model.onnx").is_file() and not any(pkg_dir.glob("model_*.onnx")):
         return {"consolidated": False}
     with _staged_package_update(pkg_dir) as stage:
         return consolidate_package_external_data_staged(
@@ -718,7 +720,7 @@ def consolidate_package_external_data_staged(
       `relayout_ple_data_files`).
     """
     decoder_paths = [p for p in [pkg_dir / "model.onnx", *sorted(pkg_dir.glob("model_*.onnx"))] if p.exists()]
-    if not decoder_paths:
+    if not decoder_paths and ple_num_files is None:
         return {"consolidated": False}
     dflash_path = pkg_dir / "dflash2.onnx"
     dflash_data_name = "dflash2.onnx.data"

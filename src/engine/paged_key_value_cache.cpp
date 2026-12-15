@@ -842,8 +842,7 @@ PagedKeyValueCache::~PagedKeyValueCache() {
   // see the freed VRAM immediately when re-expanding. Pages the driver refuses to unmap stay counted.
   bool pages_released = true;
   for (auto& tensor : vmm_tensors_) {
-    tensor.ReleaseAll();
-    pages_released = pages_released && !tensor.Valid();
+    pages_released = tensor.ReleaseOrAbandon() && pages_released;
   }
   vmm_tensors_.clear();
   if (elastic_coordinator_) {

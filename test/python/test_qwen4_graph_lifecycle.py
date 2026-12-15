@@ -3,8 +3,9 @@
 
 """Real CUDA Plugin tests (set ORT_QWEN4_TEST_MODEL and ORT_QWEN4_TEST_CUDA_PLUGIN).
 
-Scheduled hardware jobs should also set ORT_QWEN4_TEST_REQUIRE_HARDWARE=1 so missing models, plugins, or GPUs
-fail the run instead of silently skipping it.
+Scheduled hardware jobs should also set ORT_QWEN4_TEST_REQUIRE_HARDWARE=1 so missing models, plugins, GPUs, or
+the onnx package fail the run instead of silently skipping it. The two-GPU pipeline test is included; deselect it
+explicitly (-k "not one_and_two_gpus") on single-GPU hosts.
 """
 
 import gc
@@ -23,6 +24,14 @@ def _skip(reason):
     if os.environ.get("ORT_QWEN4_TEST_REQUIRE_HARDWARE") == "1":
         pytest.fail(f"required hardware test cannot run: {reason}")
     pytest.skip(reason)
+
+
+def _import_onnx():
+    try:
+        import onnx  # noqa: PLC0415
+    except ImportError:
+        _skip("the onnx package is not installed")
+    return onnx
 
 
 @pytest.fixture(scope="module")
@@ -153,7 +162,7 @@ def test_failed_warmup_discards_captures_before_retry(model_path, monkeypatch):
 def attention_package(model_path, cuda_plugin, monkeypatch):
     if not cuda_plugin:
         _skip("attention parity requires an explicitly registered CUDA Plugin")
-    onnx = pytest.importorskip("onnx")
+    onnx = _import_onnx()
     config = json.loads((model_path / "genai_config.json").read_text())
     qwen = config["model"]["qwen4_graph"]
     assert not qwen.get("prefill", {}).get("dense", {}).get("filename"), "a unified prefill package is required"
@@ -176,7 +185,7 @@ def attention_package(model_path, cuda_plugin, monkeypatch):
 
 
 def _attention_tokens(package, monkeypatch, capfd, *, streamed=False, pipeline="", overlay=None):
-    onnx = pytest.importorskip("onnx")
+    onnx = _import_onnx()
 
     package_config = json.loads((package / "genai_config.json").read_text())
     decoder_graph = onnx.load(package / package_config["model"]["decoder"]["filename"], load_external_data=False)
@@ -280,7 +289,7 @@ def test_cuda_plugin_cold_cache_attention_matches_all_device(attention_package, 
 def test_cuda_plugin_multichunk_prefill_matches_one_and_two_gpus(attention_package, monkeypatch, capfd):
     devices = os.environ.get("ORT_QWEN4_TEST_PIPELINE_DEVICES")
     if not devices:
-        pytest.skip("set ORT_QWEN4_TEST_PIPELINE_DEVICES=1,0 on a two-GPU host")
+        _skip("set ORT_QWEN4_TEST_PIPELINE_DEVICES=1,0 on a two-GPU host")
     single_gpu = _attention_tokens(attention_package, monkeypatch, capfd)
     two_gpus = _attention_tokens(attention_package, monkeypatch, capfd, pipeline=devices)
     assert two_gpus == single_gpu
@@ -298,7 +307,7 @@ def test_cuda_plugin_batched_status_binding_on_exported_40_layer_model(cuda_plug
     package = os.environ.get("ORT_QWEN4_TEST_BATCH_MODEL")
     if not package or not cuda_plugin:
         _skip("set ORT_QWEN4_TEST_BATCH_MODEL to a 40-layer two-slot export and configure the CUDA Plugin")
-    onnx = pytest.importorskip("onnx")
+    onnx = _import_onnx()
     package = Path(package)
     decoder = json.loads((package / "genai_config.json").read_text())["model"]["decoder"]
     assert decoder["num_hidden_layers"] == 40

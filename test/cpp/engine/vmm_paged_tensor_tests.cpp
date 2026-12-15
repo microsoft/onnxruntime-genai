@@ -56,6 +56,7 @@ class ScopedEnvVar {
 };
 
 struct FakeVmmDevice final : DeviceInterface {
+  ~FakeVmmDevice() { ElasticKvMoeCoordinator::ForgetDevice(this); }
   DeviceType GetType() const override { return DeviceType::CUDA; }
   int GetDeviceId(const ProviderOptions*) override { return 0; }
   void InitOrt(const OrtApi&, Ort::Allocator&) override {}
