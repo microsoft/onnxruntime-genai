@@ -51,6 +51,7 @@ WindowedPositionInputs::WindowedPositionInputs(State& state)
           std::to_string(context_length) + ")].");
     }
     window_size_ = static_cast<size_t>(window_size);
+    uses_compacted_shared_kv_ = UsesCompactedSharedKvCache(state_);
   }
 
   if (has_posid_input_) {
@@ -92,7 +93,7 @@ void WindowedPositionInputs::Update(DeviceSpan<int32_t> next_tokens, int total_l
   }
 
   const bool left_aligned = model_.config_->model.decoder.sliding_window->alignment == "left";
-  const bool uses_compacted_shared_kv = UsesCompactedSharedKvCache(state_);
+  const bool uses_compacted_shared_kv = uses_compacted_shared_kv_;
   const auto mask_capacity = static_cast<size_t>(attention_mask_shape_[1]);
   const auto tokens_cpu = next_tokens.CpuSpan();
   const bool is_prompt_start = window_index_ == 0 && (next_tokens.size() > 1 || is_prompt_turn_);
@@ -307,7 +308,7 @@ void WindowedPositionInputs::ValidateRewindTo(size_t index) const {
   if (index == 0) {
     return;
   }
-  if (!UsesCompactedSharedKvCache(state_)) {
+  if (!uses_compacted_shared_kv_) {
     throw std::runtime_error("WindowedPositionInputs requires a shared KV cache for partial RewindTo.");
   }
   if (model_.config_->model.decoder.sliding_window->alignment != "left") {

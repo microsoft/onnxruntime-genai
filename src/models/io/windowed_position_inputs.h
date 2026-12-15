@@ -101,6 +101,7 @@ struct WindowedPositionInputs : PositionInputs {
   std::vector<int32_t> seq_to_kv_len_{0};
   bool is_prompt_turn_{true};
   bool rewound_before_pad_slot_{false};
+  bool uses_compacted_shared_kv_{false};
 };
 
 }  // namespace Generators
