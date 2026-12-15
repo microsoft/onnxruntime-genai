@@ -7,7 +7,7 @@ __version__ = "@VERSION_INFO@"
 __commit__ = "@GENAI_COMMIT@"
 __id__ = "@TARGET_NAME@"
 
-_dll_directory.add_onnxruntime_dependency(__id__)
+_ort_lib_path = _dll_directory.add_onnxruntime_dependency()
 
 try:
     from onnxruntime_genai.@PACKAGE_DIR_NAME@ import *
@@ -21,5 +21,10 @@ except ImportError as e:
         from onnxruntime_genai.@PACKAGE_DIR_NAME@ import *
     else:
         raise e
+
+if _ort_lib_path is not None:
+    from onnxruntime_genai.@PACKAGE_DIR_NAME@ import _initialize_ort
+
+    _initialize_ort(_ort_lib_path)
 
 from .non_generative import NonGenerativeSession

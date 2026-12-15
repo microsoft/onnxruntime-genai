@@ -66,7 +66,9 @@ void ThrowErrorIfSessionTerminated(bool is_session_terminated) {
 
 namespace Generators {
 
+#if !defined(__linux__) && !defined(MACOS_USE_DLOPEN)
 static bool _ = (Ort::InitApi(), false);
+#endif
 
 bool SupportsContinuousDecoding(DeviceType device_type) noexcept {
   // Some models fall back to CPU attention, where continuation is valid because their KV cache is
@@ -133,6 +135,7 @@ struct EnsureShutdown {
 };
 
 std::unique_ptr<OrtGlobals>& GetOrtGlobals() {
+  Ort::InitApi();
   // Registered once; its destructor runs at process exit (before g_ort_globals is destroyed) and
   // performs the final Shutdown().
   static EnsureShutdown ensure_shutdown;

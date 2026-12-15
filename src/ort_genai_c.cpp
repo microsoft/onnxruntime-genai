@@ -208,6 +208,13 @@ static_assert(sizeof(OgaErrorCode) == sizeof(uint32_t));
 
 extern "C" {
 
+OgaResult* OGA_API_CALL OgaInitializeOrt(const char* library_path) {
+  OGA_TRY
+  Ort::InitApi(library_path);
+  return nullptr;
+  OGA_CATCH
+}
+
 void OGA_API_CALL OgaShutdown() {
   if (!Generators::GenAiTelemetry::IsDestroyed()) {
     Generators::GenAiTelemetry::Instance().Shutdown();
@@ -1404,6 +1411,7 @@ OgaResult* OGA_API_CALL OgaTokenizerStreamReset(OgaTokenizerStream* stream) {
 
 OgaResult* OGA_API_CALL OgaCreateTensorFromBuffer(void* data, const int64_t* shape_dims, size_t shape_dims_count, OgaElementType element_type, OgaTensor** out) {
   OGA_TRY
+  Ort::InitApi();
   auto p_memory_info = OrtMemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeDefault);
   auto ort_element_type = static_cast<ONNXTensorElementDataType>(element_type);
   size_t byte_count = Ort::SizeOf(ort_element_type);
@@ -1513,6 +1521,7 @@ OgaResult* OGA_API_CALL OgaNamedTensorsGetNames(const OgaNamedTensors* named_ten
 
 OGA_EXPORT OgaResult* OGA_API_CALL OgaSetCurrentGpuDeviceId(int device_id) {
   OGA_TRY
+  Ort::InitApi();
   Ort::SetCurrentGpuDeviceId(device_id);
   return nullptr;
   OGA_CATCH
@@ -1520,6 +1529,7 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaSetCurrentGpuDeviceId(int device_id) {
 
 OGA_EXPORT OgaResult* OGA_API_CALL OgaGetCurrentGpuDeviceId(int* device_id) {
   OGA_TRY
+  Ort::InitApi();
   *device_id = Ort::GetCurrentGpuDeviceId();
   return nullptr;
   OGA_CATCH

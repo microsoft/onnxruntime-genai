@@ -566,6 +566,7 @@ TEST(ReInitTests, DmlInterfaceNotCachedAcrossReload) {
 #endif  // USE_DML
 
 int main(int argc, char** argv) {
+  Ort::InitApi();
   // Suppress telemetry before any Oga call, including across each re-initialization cycle.
   Generators::test::SuppressTelemetryForTests();
 

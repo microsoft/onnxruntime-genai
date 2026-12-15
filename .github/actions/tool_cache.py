@@ -88,6 +88,20 @@ def extract(archive, destination):
         run("tar", "-xf", archive, "-C", destination)
 
 
+def publish_tool(root, tool_dir):
+    source, destination = long_path(root), long_path(tool_dir)
+    for attempt in range(1, 6):
+        try:
+            os.replace(source, destination)
+            return
+        except PermissionError as e:
+            # Windows can briefly lock the extracted directory after a tool bootstrap.
+            if not IS_WINDOWS or e.winerror not in (5, 32, 33) or attempt == 5:
+                raise
+            print(f"::warning::Tool cache publish attempt {attempt} failed: {e}. Retrying...")
+            time.sleep(attempt)
+
+
 def cache_tool(tool, version, arch, url, algorithm, expected_hash, root_name, prepare=None):
     """Return the cached tool directory, downloading and verifying the archive on a cache miss."""
     tool_dir = Path(os.environ["RUNNER_TOOL_CACHE"]) / tool / version / arch
@@ -108,7 +122,7 @@ def cache_tool(tool, version, arch, url, algorithm, expected_hash, root_name, pr
         if tool_dir.exists():
             shutil.rmtree(long_path(tool_dir))
         marker.unlink(missing_ok=True)
-        os.replace(long_path(root), long_path(tool_dir))
+        publish_tool(root, tool_dir)
         marker.write_text("")
     finally:
         archive.unlink(missing_ok=True)

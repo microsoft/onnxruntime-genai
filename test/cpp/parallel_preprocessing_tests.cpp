@@ -14,6 +14,7 @@
 #include <thread>
 #include <vector>
 
+#include "models/onnxruntime_api.h"
 #include "models/preprocessing/nemotron_streaming_processor.h"
 #include "models/preprocessing/qwen2_5_vl_image_processor.h"
 #include "models/preprocessing/videochat_flash_processor.h"
@@ -532,6 +533,7 @@ TEST(ParallelPreprocessingTests, NemotronCacheUpdateWrapsAcrossChunks) {
 }  // namespace Generators
 
 int main(int argc, char** argv) {
+  Ort::InitApi();
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
 }

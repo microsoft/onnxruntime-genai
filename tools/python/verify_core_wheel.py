@@ -79,17 +79,33 @@ def verify_native_loading(wheel_path: Path, ort_home: Path):
                 sys.executable,
                 "-I",
                 "-c",
-                (
-                    "import ctypes, pathlib, sys; "
-                    "sys.path.insert(0, sys.argv[1]); "
-                    "import onnxruntime_genai_core; "
-                    "core = pathlib.Path(onnxruntime_genai_core.__file__).parent / 'bin' / 'libonnxruntime-genai.so'; "
-                    "library = ctypes.CDLL(str(core)); "
-                    "library.OgaShutdown.argtypes = []; "
-                    "library.OgaShutdown.restype = None; "
-                    "library.OgaShutdown(); "
-                    "print('Installed core wheel imports and loads with externally supplied ORT')"
-                ),
+                """
+import ctypes
+import os
+import pathlib
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import onnxruntime_genai_core
+
+core = pathlib.Path(onnxruntime_genai_core.__file__).parent / "bin" / "libonnxruntime-genai.so"
+library = ctypes.CDLL(str(core))
+library.OgaInitializeOrt.argtypes = [ctypes.c_char_p]
+library.OgaInitializeOrt.restype = ctypes.c_void_p
+library.OgaResultGetError.argtypes = [ctypes.c_void_p]
+library.OgaResultGetError.restype = ctypes.c_char_p
+library.OgaDestroyResult.argtypes = [ctypes.c_void_p]
+library.OgaDestroyResult.restype = None
+result = library.OgaInitializeOrt(os.fsencode(os.environ["ORT_LIB_PATH"]))
+if result:
+    message = library.OgaResultGetError(result)
+    library.OgaDestroyResult(result)
+    raise RuntimeError(message.decode())
+library.OgaShutdown.argtypes = []
+library.OgaShutdown.restype = None
+library.OgaShutdown()
+print("Installed core wheel imports and loads with externally supplied ORT")
+""",
                 directory,
             ],
             env=environment,

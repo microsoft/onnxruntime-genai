@@ -159,6 +159,41 @@ class ToolCacheTest(unittest.TestCase):
         self.assertFalse((tool_dir / "partial").exists())
         self.assertTrue((tool_dir / "bin" / "tool.txt").exists())
 
+    @unittest.skipUnless(os.name == "nt", "Requires Windows cache paths")
+    def test_windows_cache_publish_retries_access_denied(self):
+        replace = os.replace
+        denied = PermissionError(13, "Access is denied", None, 5)
+
+        def replace_after_lock(source, destination):
+            if move.call_count == 1:
+                raise denied
+            replace(source, destination)
+
+        with (
+            mock.patch.object(tool_cache.os, "replace", side_effect=replace_after_lock) as move,
+            mock.patch.object(tool_cache.time, "sleep") as sleep,
+        ):
+            tool_dir = tool_cache.cache_tool("tool", "1.0", "x64", self.url, "sha512", self.sha512, "tool-1.0")
+
+        self.assertEqual(move.call_count, 2)
+        sleep.assert_called_once_with(1)
+        self.assertTrue((tool_dir / "bin" / "tool.txt").is_file())
+        self.assertTrue((tool_dir.parent / "x64.complete").is_file())
+
+    @unittest.skipUnless(os.name == "nt", "Requires Windows cache paths")
+    def test_windows_cache_publish_failure_does_not_mark_cache_complete(self):
+        denied = PermissionError(13, "Access is denied", None, 5)
+        with (
+            mock.patch.object(tool_cache.os, "replace", side_effect=denied) as move,
+            mock.patch.object(tool_cache.time, "sleep"),
+            self.assertRaises(PermissionError),
+        ):
+            tool_cache.cache_tool("tool", "1.0", "x64", self.url, "sha512", self.sha512, "tool-1.0")
+
+        self.assertEqual(move.call_count, 5)
+        version_dir = Path(os.environ["RUNNER_TOOL_CACHE"]) / "tool" / "1.0"
+        self.assertFalse((version_dir / "x64.complete").exists())
+
 
 class InstallBuildToolsTest(unittest.TestCase):
     INSTALLER = ACTIONS_DIR / "setup-build-tools" / "install_build_tools.py"
