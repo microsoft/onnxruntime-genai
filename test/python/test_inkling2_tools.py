@@ -723,7 +723,9 @@ def test_int4_reuse_requires_matching_checkpoint_quantization_packing_and_scale_
     (cache / "kv_scales_int8_per_channel.json").write_text('{"from": "cache"}', encoding="utf-8")
     out = tmp_path / "out"
     out.mkdir()
-    (out / "package_manifest.json").write_text('{"variant": "previous"}', encoding="utf-8")
+    (out / "package_manifest.json").write_text(
+        '{"variant": "INT4_QMoE_INT4_MatMulNBits_INT8KV_CpuEmbed"}', encoding="utf-8"
+    )
     (out / "kv_scales_int8_per_channel.json").write_text('{"from": "stale out"}', encoding="utf-8")
     bpi.write_provenance(
         out,
@@ -821,6 +823,26 @@ def _int4_test_config(*args, **kwargs):
     return {"model": {"decoder": {"filename": "model.onnx"}, "embedding": {"filename": "embedding.onnx"}}}
 
 
+@pytest.mark.parametrize(
+    ("variant", "extra_file"),
+    [
+        ("inkling2_gguf_dflash2", "dflash2.onnx"),
+        ("INT4_QMoE_INT4_MatMulNBits_INT8KV_CpuEmbed", "custom.txt"),
+    ],
+)
+def test_int4_export_preserves_files_it_does_not_own(tmp_path, monkeypatch, variant, extra_file):
+    bpi = _load_tool_module("inkling2_bpi_ownership", "build_package_int4.py")
+    monkeypatch.setattr(bpi, "torch", object())
+    out = tmp_path / "package"
+    out.mkdir()
+    (out / "package_manifest.json").write_text(json.dumps({"variant": variant}), encoding="utf-8")
+    (out / extra_file).write_bytes(b"keep this file")
+    with pytest.raises(ValueError, match="Refusing to replace"):
+        bpi.export_int4_int8kv_package(tmp_path / "hf", out, ort_lib_dir="", plugin_dll="")
+    assert (out / extra_file).read_bytes() == b"keep this file"
+    assert not list(tmp_path.glob(".package.*"))
+
+
 @pytest.mark.parametrize("failure", ["calibration", "validation"])
 def test_int4_failed_export_preserves_published_package(tmp_path, monkeypatch, failure):
     bpi = _load_tool_module("inkling2_bpi_staging", "build_package_int4.py")
@@ -829,7 +851,9 @@ def test_int4_failed_export_preserves_published_package(tmp_path, monkeypatch, f
     out.mkdir()
     (hf / "tokenizer.json").write_text("{}", encoding="utf-8")
     (hf / "model-00001-of-00001.safetensors").write_bytes(b"checkpoint")
-    (out / "package_manifest.json").write_text('{"variant": "published"}', encoding="utf-8")
+    (out / "package_manifest.json").write_text(
+        '{"variant": "INT4_QMoE_INT4_MatMulNBits_INT8KV_CpuEmbed"}', encoding="utf-8"
+    )
     for name in ("model.onnx", "model.onnx.data", "genai_config.json", bpi.WEIGHTS_INDEX_FILE):
         (out / name).write_bytes(f"original {name}".encode())
     old_files = {file.name: file.read_bytes() for file in out.iterdir()}

@@ -265,9 +265,10 @@ in `bank_metadata.json`. `--reuse-banks-from` and `--base-pkg` recover the archi
 from `genai_config.json`, the bank shapes, or `--hf-dir` / `--dflash-dir`; the dimensions recoverable from legacy banks
 must match `--hf-dir` / `--dflash-dir` when given, or the banks are rebuilt), and `--linear-bits` defaults to the width
 of the reused banks; requesting another width rebuilds the banks from `--hf-dir`, or fails without a checkpoint.
-When target checkpoint weights are available, reuse also requires their recorded
-content fingerprint to match. A bank with no target fingerprint is rebuilt, not
-relabelled as verified merely because its architecture matches.
+With `--reuse-banks-from`, omitted checkpoint paths are left unset, so compatible banks can be reused offline.
+Explicit checkpoint paths are verified before the old output is replaced. Their recorded fingerprints must match for
+reuse; a bank with no verifiable fingerprint is rebuilt when both checkpoints are available, not relabelled as verified
+merely because its architecture matches.
 
 ---
 
@@ -321,7 +322,7 @@ python tools/python/qwen4/build_package.py \
   - With `--external-data-layout {per-model,separate}` (**default: `per-model`**, ON by default; `--consolidate-data-files` / `--no-consolidate-data-files` remain as compatible aliases) and `--ple-num-files <N>`:
     - `per-model` (default): merges all target decoder `.data` files into a single `4096`-byte aligned `model.onnx.data`, folds any extra drafter `.data` files (such as `dflash2_lmhead_*.data`) into `dflash2.onnx.data`, keeps `embedding.onnx.data` separate (required for zero-copy UVA exact-size mapping), and emits/merges INT8 PLE shards into a single **`65536`-byte (64 KiB) aligned `ple_int8.data`** (matching Windows `MapViewOfFile` granularity, Linux 4K/64K pages, and NVMe SSD read blocks) — **4 `.data` files total**. Clean export also copies inherited target-owned drafter tensors into the drafter's own file. Consolidation visits tensor attributes, sparse tensors and nested graphs, stages and byte-verifies the data, reloads every graph's external references before publishing, and rolls back replacement failures.
     - Every graph keeps its own weights in its own `.data` file (the drafter is never merged into `model.onnx.data`), every graph and `weights_pool.txt` that references a merged file is rewritten, and each merged blob is staged and verified against its sources before it replaces existing data.
-    - An explicit `--ple-num-files <N>` is kept: fresh builds emit `N` 64 KiB-aligned files and `--clean-from` exports rewrite the source package's PLE shards into `N` files (`N = 1` gives `ple_int8.data`, otherwise `ple/ple_int8_00..{N-1}.data`).
+    - An explicit `--ple-num-files <N>` is kept: fresh builds emit `N` 64 KiB-aligned files and `--clean-from` exports rewrite the source package's PLE shards into `N` files (`N = 1` gives `ple_int8.data`, otherwise `ple/ple_int8_00..{N-1}.data`). A PLE-only relayout skips unchanged layouts and stages only the PLE table and affected shard files.
     - `separate` (`--no-consolidate-data-files`): keeps separate per-bank `.data` files and `10` `ple/ple_int8_00..09.data` shards.
 
 Bundled Qwen4-35B runtime profiles select `model_int8kv.onnx` only when that graph exists; fresh builds, precision conversion and clean export use the base decoder otherwise. Clean export preserves attention operations rather than fusing a saved graph. New CUDA exports emit the fused DSA Q/K normalization, rotary inputs and output gate during graph construction and require ORT's fused `output_gate` ABI (ORT #34462).

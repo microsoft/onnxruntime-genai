@@ -3042,6 +3042,18 @@ def _recover_base_pkg_arch(
     return arch, dflash_arch
 
 
+def _reset_package_output(out_pkg: Path, *, provider: bool, ple: bool) -> None:
+    if out_pkg.is_symlink() or out_pkg.is_file():
+        out_pkg.unlink()
+    elif out_pkg.exists():
+        shutil.rmtree(out_pkg)
+    out_pkg.mkdir(parents=True)
+    if provider:
+        (out_pkg / "provider").mkdir()
+    if ple:
+        (out_pkg / "ple").mkdir()
+
+
 def _prepare_procedural_base_assets(
     out_pkg: Path,
     hf_dir: Path | None,
@@ -3108,6 +3120,10 @@ def _prepare_procedural_base_assets(
         else:
             arch, dflash_arch = reused
     if not can_reuse:
+        if hf_dir is None or not hf_dir.is_dir():
+            raise FileNotFoundError(f"Valid --hf-dir checkpoint directory is required, got {hf_dir}")
+        if dflash_dir is None or not dflash_dir.is_dir():
+            raise FileNotFoundError(f"Valid --dflash-dir checkpoint directory is required, got {dflash_dir}")
         arch = gb.TargetArchSpec.from_hf_dir(hf_dir, dflash_dir, linear_bits=linear_bits or 8)
         dflash_arch = gb.DFlashArchSpec.from_hf_dir(dflash_dir)
     # Fail before any bank is linked or built when the INT8 K/V cache has no calibrated scales.
@@ -3120,6 +3136,9 @@ def _prepare_procedural_base_assets(
 
     if can_reuse:
         validate_reused_positions(bank_src, tensor_locations)
+    _reset_package_output(out_pkg, provider=not clean_package, ple=ple_num_files != 1)
+
+    if can_reuse:
         for fn in common_non_qmoe_files:
             if fn in ("weights_pool.txt", "ple_table.txt"):
                 shutil.copy2(bank_src / fn, out_pkg / fn)
@@ -3268,11 +3287,6 @@ def _prepare_procedural_base_assets(
             )
             prof_path = out_pkg / EXPERT_PROFILE_NAME
     else:
-        if hf_dir is None or not hf_dir.is_dir():
-            raise FileNotFoundError(f"Valid --hf-dir checkpoint directory is required, got {hf_dir}")
-        if dflash_dir is None or not dflash_dir.is_dir():
-            raise FileNotFoundError(f"Valid --dflash-dir checkpoint directory is required, got {dflash_dir}")
-
         hf_loader = gb.CheckpointTensorLoader(hf_dir)
         emb_locs = gb.build_embedding_from_hf(
             hf_loader, out_pkg, vocab_size=arch.vocab_size, hidden_size=arch.hidden_size
@@ -3467,6 +3481,9 @@ def build_rc5_package(
         yarn_parameters(rope_config)
     if capacity is not None and tactic_cache_dir is None:
         tactic_cache_dir = out_pkg.parent / f"{out_pkg.name}-cache"
+    if base_pkg is None and reuse_banks_from is None:
+        hf_dir = hf_dir or DEFAULT_HF_DIR
+        dflash_dir = dflash_dir or DEFAULT_DFLASH_DIR
     if tactic_cache_dir is not None:
         cache = tactic_cache_dir.resolve()
         for model_path in (out_pkg, base_pkg, reuse_banks_from, hf_dir, dflash_dir):
@@ -3517,33 +3534,18 @@ def build_rc5_package(
                     f"{src_model_path} contains legacy QMoEOffload nodes; rebuild with standard com.microsoft::QMoE nodes"
                 )
 
-    if out_pkg.exists() or out_pkg.is_symlink():
-        if out_pkg.is_symlink() or out_pkg.is_file():
-            out_pkg.unlink()
-        else:
-            shutil.rmtree(out_pkg)
-    out_pkg.mkdir(parents=True, exist_ok=True)
-    for subdir in ("provider", "ple"):
-        if clean_package and subdir == "provider":
-            continue
-        if subdir == "ple" and base_pkg_resolved is None and ple_num_files == 1:
-            continue
-        if base_pkg_resolved is None or (base_pkg_resolved / subdir).exists() or subdir == "provider":
-            (out_pkg / subdir).mkdir(exist_ok=True)
-
     procedural_prof: Path | None = None
     if base_pkg_resolved is not None:
         arch, dflash_arch = _recover_base_pkg_arch(base_pkg_resolved, model, hf_dir, dflash_dir)
         ensure_rc5_speculative_prefix_commit(model)
         fused_routers = fuse_router_gate_up_proj(model)
         ensure_unified_dynamic_cache_model(model, 262152, 8259)
+        _reset_package_output(out_pkg, provider=not clean_package, ple=(base_pkg_resolved / "ple").exists())
     else:
-        eff_hf_dir = hf_dir or DEFAULT_HF_DIR
-        eff_dflash_dir = dflash_dir or DEFAULT_DFLASH_DIR
         model, procedural_prof, arch, dflash_arch = _prepare_procedural_base_assets(
             out_pkg,
-            eff_hf_dir,
-            eff_dflash_dir,
+            hf_dir,
+            dflash_dir,
             reuse_banks_from=reuse_resolved,
             kv_scale_file=kv_scale_file,
             expert_profile=expert_profile,
@@ -3583,8 +3585,7 @@ def build_rc5_package(
     bank_search_dirs = [d for d in (base_pkg_resolved, reuse_resolved) if d is not None]
     default_pool_parent = (base_pkg_resolved or reuse_resolved or out_pkg.resolve()).parent
     effective_pool_dir = (pool_dir or (default_pool_parent / "_qmoe_lowbit_shared_banks")).resolve()
-    eff_hf_for_qmoe = hf_dir or (DEFAULT_HF_DIR if base_pkg_resolved is None else None)
-    req_ckpt_fp = checkpoint_fingerprint(eff_hf_for_qmoe)
+    req_ckpt_fp = checkpoint_fingerprint(hf_dir)
 
     int4_fc1_w_sz = num_experts * hidden_size * (2 * inter_size // 2)
     int4_fc2_w_sz = num_experts * inter_size * (hidden_size // 2)
@@ -3621,7 +3622,7 @@ def build_rc5_package(
         if not has_int4_bank:
             ensure_qmoe_int4_bank(
                 effective_pool_dir,
-                hf_dir=eff_hf_for_qmoe,
+                hf_dir=hf_dir,
                 num_layers=num_layers,
                 num_experts=num_experts,
                 hidden_size=hidden_size,
@@ -3708,7 +3709,7 @@ def build_rc5_package(
             ):
                 missing_in_base.append(spec)
         if missing_in_base:
-            ensure_qmoe_banks(effective_pool_dir, missing_in_base, hf_dir=eff_hf_for_qmoe, num_layers=num_layers)
+            ensure_qmoe_banks(effective_pool_dir, missing_in_base, hf_dir=hf_dir, num_layers=num_layers)
 
     _layer_recipe, needed_banks = rewrite_qmoe_layers(model, layers_4, layers_3, layers_2, bs4=bs4, bs3=bs3, bs2=bs2)
     offload_check = prepare_qmoe_for_offload(model)
@@ -4826,10 +4827,11 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(str(exc))
         return 0
 
+    build_hf_dir, build_dflash_dir = args.hf_dir, args.dflash_dir
     if args.base_pkg is None and args.reuse_banks_from is None:
-        eff_hf = args.hf_dir or DEFAULT_HF_DIR
-        eff_df = args.dflash_dir or DEFAULT_DFLASH_DIR
-        if not eff_hf.exists() or not eff_df.exists():
+        build_hf_dir = build_hf_dir or DEFAULT_HF_DIR
+        build_dflash_dir = build_dflash_dir or DEFAULT_DFLASH_DIR
+        if not build_hf_dir.exists() or not build_dflash_dir.exists():
             parser.error(
                 "Provide --hf-dir and --dflash-dir (or --base-pkg / --from-package) to build the ONNX model package"
             )
@@ -4947,8 +4949,8 @@ def main(argv: list[str] | None = None) -> int:
             kl_mode=eff_kl_mode,
             study_json=args.kl_study_json,
             pool_dir=args.pool_dir,
-            hf_dir=args.hf_dir,
-            dflash_dir=args.dflash_dir,
+            hf_dir=build_hf_dir,
+            dflash_dir=build_dflash_dir,
             reuse_banks_from=eff_reuse,
             kv_scale_file=args.kv_scale_file,
             expert_profile=args.expert_profile,

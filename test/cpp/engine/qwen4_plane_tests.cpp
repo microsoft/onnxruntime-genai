@@ -951,6 +951,20 @@ TEST(Qwen4PleTableTest, AutomaticPinFailureRollsBackBeforeStagedReads) {
     EXPECT_NE(std::string_view(error.what()).find("cudaHostUnregister"), std::string_view::npos);
   }
   EXPECT_EQ(StubPlaneState::unregistered_ptrs, StubPlaneState::registered_ptrs);
+#if defined(_WIN32)
+  ASSERT_EQ(StubPlaneState::registered_ptrs.size(), 1u);
+  MEMORY_BASIC_INFORMATION memory{};
+  ASSERT_NE(VirtualQuery(StubPlaneState::registered_ptrs.front(), &memory, sizeof(memory)), 0u);
+  EXPECT_EQ(memory.State, static_cast<DWORD>(MEM_COMMIT));
+  if (memory.State == MEM_COMMIT) {
+    // The test stub never actually registers the view with CUDA.
+    if (memory.Type == MEM_MAPPED) {
+      EXPECT_TRUE(UnmapViewOfFile(memory.AllocationBase));
+    } else {
+      EXPECT_TRUE(VirtualFree(memory.AllocationBase, 0, MEM_RELEASE));
+    }
+  }
+#endif
 
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
