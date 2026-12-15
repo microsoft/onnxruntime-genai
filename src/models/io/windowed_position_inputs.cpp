@@ -1,8 +1,12 @@
 #include "windowed_position_inputs.h"
 
+#include "conv_kv_cache.h"
+#include "ep/openvino/interface.h"
+#include "ep/qnn/interface.h"
 #include "generator/generators.h"
 #include "models/model.h"
 #include "models/model_type.h"
+#include "static_kv_cache.h"
 
 #include <algorithm>
 #include <cmath>
@@ -11,6 +15,22 @@
 #include <vector>
 
 namespace Generators {
+
+namespace {
+
+bool UsesCompactedSharedKvCache(State& state) {
+  const auto& decoder = state.model_.config_->model.decoder;
+  if (!decoder.sliding_window.has_value() || decoder.sliding_window->slide_key_value_cache) {
+    return false;
+  }
+  if (HasConvKeyValueCache(state.model_) || IsQNNStatefulModel(state.model_) ||
+      IsOpenVINOStatefulModel(state.model_)) {
+    return false;
+  }
+  return ShouldUseSharedPastPresentKeyValueCache(state);
+}
+
+}  // namespace
 
 // TODO: SlidingWindow does not support graph capture
 WindowedPositionInputs::WindowedPositionInputs(State& state)
@@ -72,7 +92,7 @@ void WindowedPositionInputs::Update(DeviceSpan<int32_t> next_tokens, int total_l
   }
 
   const bool left_aligned = model_.config_->model.decoder.sliding_window->alignment == "left";
-  const bool slides_kv_cache = model_.config_->model.decoder.sliding_window->slide_key_value_cache;
+  const bool uses_compacted_shared_kv = UsesCompactedSharedKvCache(state_);
   const auto mask_capacity = static_cast<size_t>(attention_mask_shape_[1]);
   const auto tokens_cpu = next_tokens.CpuSpan();
   const bool is_prompt_start = window_index_ == 0 && (next_tokens.size() > 1 || is_prompt_turn_);
@@ -123,12 +143,35 @@ void WindowedPositionInputs::Update(DeviceSpan<int32_t> next_tokens, int total_l
     }
 
     if (has_mask_input_) {
+      const bool has_existing_mask = (attention_mask_ != nullptr);
       if (!attention_mask_) {
         attention_mask_ = OrtValue::CreateTensor(model_.allocator_cpu_, attention_mask_shape_, attention_mask_type_);
       }
 
       auto fill_first_mask = [&](auto* attention_mask_data) {
         using T = std::remove_pointer_t<decltype(attention_mask_data)>;
+        if (!uses_compacted_shared_kv) {
+          const size_t window_start = mask_capacity - window_size_;
+          if (has_existing_mask) {
+            extend_mask_or_throw(window_size_);
+            std::move(attention_mask_data + window_size_, attention_mask_data + mask_capacity, attention_mask_data);
+            for (size_t i = 0; i < window_size_; i++) {
+              const bool unmasked = !IsWindowPadSlot(i, prompt_padded_len_, prompt_unpadded_len_, left_aligned);
+              attention_mask_data[window_start + i] = unmasked ? T{1} : T{0};
+            }
+          } else {
+            attention_mask_write_end_.reset();
+            std::fill_n(attention_mask_data, window_start, T{0});
+            for (size_t i = 0; i < window_size_; i++) {
+              const bool unmasked = !IsWindowPadSlot(i, prompt_padded_len_, prompt_unpadded_len_, left_aligned);
+              attention_mask_data[window_start + i] = unmasked ? T{1} : T{0};
+              if (unmasked && !attention_mask_write_end_) {
+                attention_mask_write_end_ = window_start + i;
+              }
+            }
+          }
+          return;
+        }
         size_t first_chunk_valid = 0;
         for (size_t i = 0; i < window_size_; ++i) {
           if (!IsWindowPadSlot(i, prompt_padded_len_, prompt_unpadded_len_, left_aligned)) {
@@ -136,35 +179,13 @@ void WindowedPositionInputs::Update(DeviceSpan<int32_t> next_tokens, int total_l
           }
         }
         const size_t active_tokens = static_cast<size_t>(base_kv_len) + first_chunk_valid;
-        if (slides_kv_cache && left_aligned) {
-          const size_t window_start = mask_capacity - window_size_;
-          std::fill_n(attention_mask_data, window_start, T{0});
-          for (size_t i = 0; i < window_size_; i++) {
-            attention_mask_data[window_start + i] =
-                IsWindowPadSlot(i, prompt_padded_len_, prompt_unpadded_len_, left_aligned) ? T{0} : T{1};
-          }
-          attention_mask_write_end_ =
-              first_chunk_valid > 0 ? std::optional<size_t>{mask_capacity - first_chunk_valid} : std::nullopt;
-        } else if (slides_kv_cache) {
-          const size_t window_start = mask_capacity - window_size_;
-          attention_mask_write_end_.reset();
-          std::fill_n(attention_mask_data, window_start, T{0});
-          for (size_t i = 0; i < window_size_; i++) {
-            const bool unmasked = !IsWindowPadSlot(i, prompt_padded_len_, prompt_unpadded_len_, left_aligned);
-            attention_mask_data[window_start + i] = unmasked ? T{1} : T{0};
-            if (unmasked && !attention_mask_write_end_) {
-              attention_mask_write_end_ = window_start + i;
-            }
-          }
-        } else {
-          if (active_tokens > mask_capacity) {
-            throw std::runtime_error("Windowed attention mask update exceeds its capacity");
-          }
-          std::fill_n(attention_mask_data, mask_capacity - active_tokens, T{0});
-          std::fill_n(attention_mask_data + (mask_capacity - active_tokens), active_tokens, T{1});
-          attention_mask_write_end_ =
-              active_tokens > 0 ? std::optional<size_t>{mask_capacity - active_tokens} : std::nullopt;
+        if (active_tokens > mask_capacity) {
+          throw std::runtime_error("Windowed attention mask update exceeds its capacity");
         }
+        std::fill_n(attention_mask_data, mask_capacity - active_tokens, T{0});
+        std::fill_n(attention_mask_data + (mask_capacity - active_tokens), active_tokens, T{1});
+        attention_mask_write_end_ =
+            active_tokens > 0 ? std::optional<size_t>{mask_capacity - active_tokens} : std::nullopt;
       };
       if (attention_mask_type_ == Ort::TypeToTensorType<int64_t>)
         fill_first_mask(attention_mask_->GetTensorMutableData<int64_t>());
@@ -194,22 +215,24 @@ void WindowedPositionInputs::Update(DeviceSpan<int32_t> next_tokens, int total_l
     if (has_mask_input_) {
       auto fill_next_mask = [&](auto* attention_mask_data) {
         using T = std::remove_pointer_t<decltype(attention_mask_data)>;
+        if (!uses_compacted_shared_kv) {
+          const size_t window_start = mask_capacity - window_size_;
+          extend_mask_or_throw(window_size_);
+          std::move(attention_mask_data + window_size_, attention_mask_data + mask_capacity, attention_mask_data);
+          for (size_t i = 0; i < window_size_; i++) {
+            const bool unmasked =
+                !IsWindowPadSlot(chunk_base + i, prompt_padded_len_, prompt_unpadded_len_, left_aligned);
+            attention_mask_data[window_start + i] = unmasked ? T{1} : T{0};
+          }
+          return;
+        }
         size_t valid_in_chunk = 0;
         for (size_t i = 0; i < window_size_; ++i) {
           if (!IsWindowPadSlot(chunk_base + i, prompt_padded_len_, prompt_unpadded_len_, left_aligned)) {
             ++valid_in_chunk;
           }
         }
-        if (slides_kv_cache && left_aligned) {
-          extend_mask_or_throw(valid_in_chunk);
-          std::move(attention_mask_data + window_size_, attention_mask_data + mask_capacity, attention_mask_data);
-          for (size_t i = 0; i < window_size_; i++) {
-            attention_mask_data[mask_capacity - window_size_ + i] =
-                IsWindowPadSlot(chunk_base + i, prompt_padded_len_, prompt_unpadded_len_, left_aligned) ? T{0} : T{1};
-          }
-          return;
-        }
-        const size_t step = (!slides_kv_cache && left_aligned) ? valid_in_chunk : window_size_;
+        const size_t step = left_aligned ? valid_in_chunk : window_size_;
         extend_mask_or_throw(step);
         std::fill_n(attention_mask_data + *attention_mask_write_end_, step, T{1});
       };
@@ -242,7 +265,7 @@ void WindowedPositionInputs::Update(DeviceSpan<int32_t> next_tokens, int total_l
       auto fill_generated_mask = [&](auto* data) {
         using T = std::remove_pointer_t<decltype(data)>;
         extend_mask_or_throw(1);
-        if (slides_kv_cache && left_aligned) {
+        if (!uses_compacted_shared_kv) {
           std::move(data + 1, data + mask_capacity, data);
           data[mask_capacity - 1] = T{1};
           return;
@@ -283,6 +306,9 @@ void WindowedPositionInputs::ValidateRewindTo(size_t index) const {
   }
   if (index == 0) {
     return;
+  }
+  if (!UsesCompactedSharedKvCache(state_)) {
+    throw std::runtime_error("WindowedPositionInputs requires a shared KV cache for partial RewindTo.");
   }
   if (model_.config_->model.decoder.sliding_window->alignment != "left") {
     throw std::runtime_error(

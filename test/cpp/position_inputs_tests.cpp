@@ -791,8 +791,8 @@ TEST(WindowedPositionInputsTest, PreservesPerSlotMaskForSlidingKvAndCompactedMas
     EXPECT_THROW(inputs.RewindTo(0), std::runtime_error);
   }
 
-  // 2. Non-sliding shared KV cache (slide_key_value_cache=false, left-aligned): compacted mask,
-  //    multi-window prompt containing an internal token equal to pad_token_id, and RewindTo.
+  // 2. Non-sliding shared KV cache (slide_key_value_cache=false, past_present_share_buffer=true, left-aligned):
+  //    compacted mask, multi-window prompt containing an internal token equal to pad_token_id, and RewindTo.
   {
     auto model = std::make_shared<PositionTestModel>(false, 1, 1);
     model->config_->model.context_length = 8;
@@ -803,6 +803,7 @@ TEST(WindowedPositionInputsTest, PreservesPerSlotMaskForSlidingKvAndCompactedMas
     sw.slide_inputs = true;
     model->config_->model.decoder.sliding_window = sw;
     auto params = std::make_shared<GeneratorParams>(*model);
+    params->search.past_present_share_buffer = true;
     PositionTestState state{*params, *model};
     WindowedPositionInputs inputs{state};
     inputs.Add();
@@ -829,7 +830,8 @@ TEST(WindowedPositionInputsTest, PreservesPerSlotMaskForSlidingKvAndCompactedMas
     EXPECT_EQ(read_i32(*state.GetInput("pos32")), (std::vector<int32_t>{1}));
   }
 
-  // 3. Single-token prompt with window_size == 1 initializes attention_mask_ cleanly on first run and after RewindTo(0).
+  // 3. Single-token prompt with window_size == 1 on shared KV cache initializes attention_mask_ cleanly on first run
+  //    and after RewindTo(0).
   {
     auto model = std::make_shared<PositionTestModel>(false, 1, 1);
     model->config_->model.context_length = 4;
@@ -840,6 +842,7 @@ TEST(WindowedPositionInputsTest, PreservesPerSlotMaskForSlidingKvAndCompactedMas
     sw.slide_inputs = true;
     model->config_->model.decoder.sliding_window = sw;
     auto params = std::make_shared<GeneratorParams>(*model);
+    params->search.past_present_share_buffer = true;
     PositionTestState state{*params, *model};
     WindowedPositionInputs inputs{state};
     inputs.Add();
@@ -860,6 +863,54 @@ TEST(WindowedPositionInputsTest, PreservesPerSlotMaskForSlidingKvAndCompactedMas
     inputs.Update(prompt_tok, 1, 1);
     EXPECT_EQ(read_i32(*state.GetInput("pos32")), (std::vector<int32_t>{0}));
     EXPECT_EQ(read_i32(*state.GetInput("mask32")), (std::vector<int32_t>{0, 0, 0, 1}));
+  }
+
+  // 4. Non-shared dynamic KV cache (slide_key_value_cache=false, past_present_share_buffer=false, left-aligned):
+  //    preserves per-slot masks on initial prompt (including context_length == window_size == 8) and decode updates,
+  //    and rejects partial RewindTo.
+  {
+    auto model_eq = std::make_shared<PositionTestModel>(false, 1, 1);
+    model_eq->config_->model.context_length = 8;
+    Config::Model::Decoder::SlidingWindow sw_eq{};
+    sw_eq.window_size = 8;
+    sw_eq.alignment = "left";
+    sw_eq.slide_key_value_cache = false;
+    sw_eq.slide_inputs = true;
+    model_eq->config_->model.decoder.sliding_window = sw_eq;
+    auto params_eq = std::make_shared<GeneratorParams>(*model_eq);
+    params_eq->search.past_present_share_buffer = false;
+    PositionTestState state_eq{*params_eq, *model_eq};
+    WindowedPositionInputs inputs_eq{state_eq};
+    inputs_eq.Add();
+
+    const std::vector<int32_t> padded_prompt{2, 4, 6, 0, 0, 0, 0, 0};
+    auto prompt_tokens = params_eq->p_device->Allocate<int32_t>(padded_prompt.size());
+    std::copy(padded_prompt.begin(), padded_prompt.end(), prompt_tokens.CpuSpan().begin());
+    inputs_eq.Update(prompt_tokens, 8, 8);
+    EXPECT_EQ(read_i32(*state_eq.GetInput("mask32")), (std::vector<int32_t>{1, 1, 1, 0, 0, 0, 0, 0}));
+    EXPECT_EQ(read_i32(*state_eq.GetInput("pos32")), (std::vector<int32_t>{0, 1, 2, 0, 0, 0, 0, 0}));
+
+    auto model = std::make_shared<PositionTestModel>(false, 1, 1);
+    model->config_->model.context_length = 16;
+    model->config_->model.decoder.sliding_window = sw_eq;
+    auto params = std::make_shared<GeneratorParams>(*model);
+    params->search.past_present_share_buffer = false;
+    PositionTestState state{*params, *model};
+    WindowedPositionInputs inputs{state};
+    inputs.Add();
+
+    inputs.Update(prompt_tokens, 8, 8);
+    EXPECT_EQ(read_i32(*state.GetInput("mask32")),
+              (std::vector<int32_t>{0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0}));
+
+    auto gen_tok = params->p_device->Allocate<int32_t>(1);
+    gen_tok.CpuSpan()[0] = 9;
+    inputs.Update(gen_tok, 9, 1);
+    EXPECT_EQ(read_i32(*state.GetInput("mask32")),
+              (std::vector<int32_t>{0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 1}));
+    EXPECT_EQ(read_i32(*state.GetInput("pos32")), (std::vector<int32_t>{3}));
+    EXPECT_THROW(inputs.ValidateRewindTo(2), std::runtime_error);
+    EXPECT_THROW(inputs.RewindTo(2), std::runtime_error);
   }
 }
 }  // namespace

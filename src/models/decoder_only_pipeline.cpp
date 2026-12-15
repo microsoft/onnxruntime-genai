@@ -418,8 +418,6 @@ DeviceSpan<float> DecoderOnlyPipelineState::Run(int total_length, DeviceSpan<int
                                                 DeviceSpan<int32_t> next_indices) {
   DurationTrace trace{"DecoderOnlyPipelineState::Run"};
 
-  UpdateInputsOutputs(next_tokens, next_indices, total_length);
-
   // first_run_ should be thought of as prompt_processing_run_.
   // It is true when multiple tokens are provided, or on a prompt turn with window_size == 1.
   const bool single_token_window_prompt =
@@ -427,19 +425,26 @@ DeviceSpan<float> DecoderOnlyPipelineState::Run(int total_length, DeviceSpan<int
       model_.config_->model.decoder.sliding_window->window_size == 1;
   first_run_ = next_tokens.size() > 1 || single_token_window_prompt;
   size_t num_chunks{1};
+  int chunk_total_length = total_length;
   if (first_run_ && model_.config_->model.decoder.sliding_window.has_value()) {
-    int window_size = model_.config_->model.decoder.sliding_window->window_size;
+    const int window_size = model_.config_->model.decoder.sliding_window->window_size;
     num_chunks = (next_tokens.size() + window_size - 1) / window_size;
+    chunk_total_length =
+        std::min(total_length, total_length - static_cast<int>(next_tokens.size()) + window_size);
   }
 
+  UpdateInputsOutputs(next_tokens, next_indices, chunk_total_length);
+
   for (size_t i = 0; i < num_chunks; ++i) {
-    RunPipeline(total_length, next_tokens, next_indices, (i == num_chunks - 1));
+    RunPipeline(chunk_total_length, next_tokens, next_indices, (i == num_chunks - 1));
 
     if (model_.config_->model.decoder.sliding_window.has_value() && i < num_chunks - 1) {
+      chunk_total_length = std::min(
+          total_length, chunk_total_length + model_.config_->model.decoder.sliding_window->window_size);
       // Sliding the window over the input_ids, key_cache, and value_cache, position_ids, and attention_mask
       input_ids_->Update(next_tokens);
-      UpdateKeyValueCache(next_indices, total_length);
-      position_inputs_->Update(next_tokens, total_length, static_cast<int>(input_ids_->GetShape()[1]));
+      UpdateKeyValueCache(next_indices, chunk_total_length);
+      position_inputs_->Update(next_tokens, chunk_total_length, static_cast<int>(input_ids_->GetShape()[1]));
       logits_.Update(WrapTensor<int32_t>(*model_.p_device_inputs_, *input_ids_->Get()),
                      static_cast<int>(input_ids_->GetShape()[1]));
     }
