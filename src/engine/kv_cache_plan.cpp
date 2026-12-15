@@ -174,6 +174,11 @@ KvCacheFormatPair ResolveGlobalKvFormat(const Config& config) {
   }
   ApplySide(fmt.k, "k", pair.k);
   ApplySide(fmt.v, "v", pair.v);
+  if (pair.window.has_value() &&
+      (pair.k.encoding != onnxruntime::kv_cache::KvEncoding::kCptc ||
+       pair.v.encoding != onnxruntime::kv_cache::KvEncoding::kCptc)) {
+    pair.window.reset();
+  }
   return pair;
 }
 
@@ -201,6 +206,11 @@ KvCacheFormatPair ResolveLayerKvFormat(const Config& config, int layer_id, bool 
   }
   if (SideConfigured(ov->k)) ApplySide(ov->k, "overrides.k", pair.k);
   if (SideConfigured(ov->v)) ApplySide(ov->v, "overrides.v", pair.v);
+  if (pair.window.has_value() &&
+      (pair.k.encoding != onnxruntime::kv_cache::KvEncoding::kCptc ||
+       pair.v.encoding != onnxruntime::kv_cache::KvEncoding::kCptc)) {
+    pair.window.reset();
+  }
   return pair;
 }
 

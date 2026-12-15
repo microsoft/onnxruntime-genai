@@ -353,5 +353,31 @@ TEST(KvCachePlanTest, SideBindingsRequireBothHalvesAndConfiguredScaleCaches) {
   EXPECT_FALSE(scale.is_auto_side);
 }
 
+TEST(KvCachePlanTest, NonCptcSideOverrideClearsInheritedRecentWindow) {
+  Config cfg = MakeFormatConfig(2);
+  cfg.model.decoder.kv_cache->format.preset = "k4v4_cptc";
+  auto ov = MakeOverride({0});
+  ov.k.dtype = "bf16";
+  ov.v.dtype = "bf16";
+  cfg.model.decoder.kv_cache->format.overrides = {ov};
+
+  const auto global = ResolveGlobalKvFormat(cfg);
+  ASSERT_TRUE(global.window.has_value());
+  const auto layer0 = ResolveLayerKvFormat(cfg, 0, /*is_sliding=*/false, global);
+  EXPECT_FALSE(layer0.window.has_value());
+  const auto layer1 = ResolveLayerKvFormat(cfg, 1, /*is_sliding=*/false, global);
+  EXPECT_TRUE(layer1.window.has_value());
+
+  const auto entries = BuildKvCacheFormatSessionEntries(cfg);
+  bool checked_layer0 = false;
+  for (const auto& [k, v] : entries) {
+    if (k == "session.kv_cache.layer_format.past_key_values.0.key") {
+      EXPECT_EQ(v.find("|window="), std::string::npos) << v;
+      checked_layer0 = true;
+    }
+  }
+  EXPECT_TRUE(checked_layer0);
+}
+
 }  // namespace
 }  // namespace Generators

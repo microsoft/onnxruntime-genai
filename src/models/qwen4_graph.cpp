@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 //
 // Qwen3.8-Flash-Next NVFP4 CUDA-graph decode + MTP(1): model and device engine. See qwen4_graph.h.
+#include "engine/kv_cache_format.h"
 #include "engine/kv_cache_plan.h"
 #include "engine/step_plan.h"
 #include "env_utils.h"
@@ -368,6 +369,129 @@ bool Qwen4HasSeparatePrefillSessions(const Config& config) {
   return q.prefill.enabled && !q.prefill.dense.filename.empty() && q.prefill.dense.filename != config.model.decoder.filename;
 }
 
+Qwen4KvFormatFeatures ResolveQwen4KvFormatFeatures(const Config& config) {
+  namespace kvc = onnxruntime::kv_cache;
+  Qwen4KvFormatFeatures out;
+  std::vector<kvc::KvCacheFormatPair> pairs;
+
+  auto parse_pair_tolerant = [&](const std::string& spec, kvc::KvCacheFormatPair& p) -> bool {
+    std::string err;
+    return kvc::ParseKvFormatPair(spec, p, err);
+  };
+
+  if (config.model.decoder.kv_cache.has_value()) {
+    try {
+      const auto global = ResolveGlobalKvFormat(config);
+      if (!global.IsAuto()) pairs.push_back(global);
+      for (const auto& ov : config.model.decoder.kv_cache->format.overrides) {
+        kvc::KvCacheFormatPair p = global;
+        if (!ov.preset.empty()) {
+          parse_pair_tolerant(ov.preset, p);
+        }
+        // Apply overrides via ResolveLayerKvFormat if a representative layer exists.
+        if (!ov.layers.empty()) {
+          p = ResolveLayerKvFormat(config, ov.layers.front(), /*is_sliding=*/ov.kind == "sliding", global);
+        } else if (ov.kind == "sliding" || ov.kind == "full") {
+          p = ResolveLayerKvFormat(config, 0, /*is_sliding=*/ov.kind == "sliding", global);
+        }
+        if (!p.IsAuto()) pairs.push_back(p);
+      }
+    } catch (...) {
+      // Malformed specs will be surfaced with full diagnostics by ORT / ValidateEffectiveKvCacheLayouts.
+      out.disables_host_streaming = true;
+    }
+  }
+
+  // Also inspect raw session.kv_cache.* entries (used by config overlays and direct session options).
+  kvc::KvCacheFormatPair sess_pair;
+  std::string gran_k, gran_v;
+  bool has_sess_kv = false;
+  for (const auto& [k, v] : config.model.decoder.session_options.config_entries) {
+    if (k == "session.kv_cache.preset" && !v.empty()) {
+      has_sess_kv = true;
+      if (!parse_pair_tolerant(v, sess_pair)) out.disables_host_streaming = true;
+    } else if (k == "session.kv_cache.format_k" && !v.empty()) {
+      has_sess_kv = true;
+      std::string err;
+      if (!kvc::ParseKvFormat(v, sess_pair.k, err)) out.disables_host_streaming = true;
+    } else if (k == "session.kv_cache.format_v" && !v.empty()) {
+      has_sess_kv = true;
+      std::string err;
+      if (!kvc::ParseKvFormat(v, sess_pair.v, err)) out.disables_host_streaming = true;
+    } else if (k == "session.kv_cache.granularity_k" && !v.empty()) {
+      has_sess_kv = true;
+      gran_k = v;
+    } else if (k == "session.kv_cache.granularity_v" && !v.empty()) {
+      has_sess_kv = true;
+      gran_v = v;
+    } else if (k == "session.kv_cache.window" && !v.empty()) {
+      has_sess_kv = true;
+      kvc::KvRecentWindow w;
+      std::string err;
+      if (kvc::ParseKvWindow(v, w, err)) {
+        sess_pair.window = w;
+      } else {
+        out.disables_host_streaming = true;
+        out.uses_cptc_or_window = true;
+      }
+    } else if (k.rfind("session.kv_cache.layer_format.", 0) == 0 && !v.empty()) {
+      kvc::KvCacheFormatPair lp;
+      if (parse_pair_tolerant(v, lp)) {
+        if (!lp.IsAuto()) pairs.push_back(lp);
+      } else {
+        out.disables_host_streaming = true;
+      }
+    }
+  }
+  if (has_sess_kv) {
+    std::string err;
+    if (!gran_k.empty() && !kvc::ApplyKvGranularityOverride(sess_pair.k, gran_k, err)) out.disables_host_streaming = true;
+    if (!gran_v.empty() && !kvc::ApplyKvGranularityOverride(sess_pair.v, gran_v, err)) out.disables_host_streaming = true;
+    if (!sess_pair.IsAuto()) pairs.push_back(sess_pair);
+  }
+
+  auto side_is_streamable = [](const kvc::KvFormat& f, int& elem_bytes_out) -> bool {
+    if (f.IsAuto()) return true;
+    const auto c = kvc::ClassifyKvSideCodec(f, kvc::kDataTypeBFloat16);
+    if (c.kind == kvc::KvSideCodecKind::kUnsupported || c.rotate_hadamard || c.rotate_rht) return false;
+    if (c.kind == kvc::KvSideCodecKind::kFp16 || c.kind == kvc::KvSideCodecKind::kBf16) {
+      elem_bytes_out = 2;
+      return true;
+    }
+    if (c.kind == kvc::KvSideCodecKind::kInt8StaticFp32 && c.static_per_channel) {
+      elem_bytes_out = 1;
+      return true;
+    }
+    return false;
+  };
+
+  int uniform_bytes = 0;
+  bool uniform_valid = true;
+  for (const auto& p : pairs) {
+    if (p.window.has_value() || p.k.encoding == kvc::KvEncoding::kCptc || p.v.encoding == kvc::KvEncoding::kCptc) {
+      out.uses_cptc_or_window = true;
+      out.disables_host_streaming = true;
+    }
+    int kb = 0, vb = 0;
+    if (!side_is_streamable(p.k, kb) || !side_is_streamable(p.v, vb)) {
+      out.disables_host_streaming = true;
+      uniform_valid = false;
+    } else {
+      for (int b : {kb, vb}) {
+        if (b <= 0) continue;
+        if (uniform_bytes == 0)
+          uniform_bytes = b;
+        else if (uniform_bytes != b)
+          uniform_valid = false;
+      }
+    }
+  }
+  if (!out.disables_host_streaming && uniform_valid && uniform_bytes > 0) {
+    out.resolved_elem_bytes = uniform_bytes;
+  }
+  return out;
+}
+
 void ValidateQwen4MultiSlotConfig(const Config& config) {
   const size_t slots = ResolveQwen4MaxBatchSize(config);
   if (slots <= 1) return;
@@ -375,6 +499,13 @@ void ValidateQwen4MultiSlotConfig(const Config& config) {
   const std::string needs = "qwen4_graph: " + std::to_string(slots) +
                             " request slots (model.qwen4_graph.max_batch_size, engine.dynamic_batching.max_batch_size "
                             "or search.batch_size) need ";
+  if (ResolveQwen4KvFormatFeatures(config).uses_cptc_or_window) {
+    throw std::runtime_error(
+        "qwen4_graph: " + std::to_string(slots) +
+        " request slots are not supported with CPTC / recent-window KV cache formats (k4v4_cptc, k4v2_cptc): "
+        "ORT's DynamicSparseAttention keeps sink/ring state per local batch index, which cannot be sliced across "
+        "independent request slots. Set max_batch_size to 1 or use a stateless KV format (fp16, int8, k8v4, nvfp4_g16).");
+  }
   if (!q.fold.enabled) {
     throw std::runtime_error(needs +
                              "the folded verify path (model.qwen4_graph.fold.enabled): every other decode path runs one "
@@ -3120,6 +3251,14 @@ void Qwen4GraphEngine::BuildHeadState() {
                     ResolveQwen4CacheSlotShape(input_name, info.GetInputShape(input_name), capacity_),
                     info.GetInputDataType(input_name));
   }
+  for (const char* tail : {"key_side", "value_side"}) {
+    const std::string input_name = prefix + tail;
+    if (info.HasInput(input_name)) {
+      NewDeviceTensor(head_store_, std::string("past_key_values.0.") + tail,
+                      ResolveQwen4CacheSlotShape(input_name, info.GetInputShape(input_name), capacity_),
+                      info.GetInputDataType(input_name));
+    }
+  }
   const int banks = fold_ ? kMaxBanks : 2;
   for (int b = 0; b < banks; ++b) {
     for (const char* tail : {"index_buffer", "index_lengths"})
@@ -3223,7 +3362,7 @@ void Qwen4GraphEngine::DescribeState() {
 }
 
 bool Qwen4GraphEngine::PrefixCachingEnabled() const {
-  return !kv_streaming_ && max_batch_ == 1 && model_.prefix_snapshot_cache_ != nullptr;
+  return !kv_streaming_ && !model_.cptc_kv_cache_ && max_batch_ == 1 && model_.prefix_snapshot_cache_ != nullptr;
 }
 
 bool Qwen4GraphEngine::ShouldCapturePrefix(size_t remaining) const {
@@ -6333,24 +6472,27 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
     }
   }
   const int total_qsa_layers = (detected_qsa_layers > 0) ? detected_qsa_layers : 12;
-  bool has_runtime_kv_format = config_->model.decoder.kv_cache.has_value();
-  if (!has_runtime_kv_format) {
-    for (const auto& [k, v] : config_->model.decoder.session_options.config_entries) {
-      if ((k == "session.kv_cache.preset" || k == "session.kv_cache.format_k" ||
-           k == "session.kv_cache.format_v" || k.rfind("session.kv_cache.layer_format.", 0) == 0) &&
-          !v.empty() && v != "auto") {
-        has_runtime_kv_format = true;
-        break;
-      }
-    }
+  const Qwen4KvFormatFeatures kv_features = ResolveQwen4KvFormatFeatures(*config_);
+  cptc_kv_cache_ = kv_features.uses_cptc_or_window;
+  if (cptc_kv_cache_ && prefix_snapshot_cache_ != nullptr && g_log.enabled && g_log.warning) {
+    Log("warning",
+        "Native Qwen prefix caching disabled: CPTC / recent-window KV formats maintain kernel-private sink/ring state.");
   }
-  const int requested_hot_cache_tokens =
-      has_runtime_kv_format
-          ? 0
-          : ResolveQwen4KvHotCacheTokens(*config_, moe_offload, budget_kv_capacity, request_slots,
-                                         elastic_kv || vmm_kv_enabled_, prefix_snapshot_cache_ != nullptr);
-  if (has_runtime_kv_format) {
+  if (!kv_features.disables_host_streaming && kv_features.resolved_elem_bytes > 0) {
+    kv_elem_bytes = kv_features.resolved_elem_bytes;
+  }
+  const int resolved_hot_cache_tokens =
+      ResolveQwen4KvHotCacheTokens(*config_, moe_offload, budget_kv_capacity, request_slots,
+                                   elastic_kv || vmm_kv_enabled_, prefix_snapshot_cache_ != nullptr);
+  const int requested_hot_cache_tokens = kv_features.disables_host_streaming ? 0 : resolved_hot_cache_tokens;
+  if (kv_features.disables_host_streaming) {
+    if (resolved_hot_cache_tokens > 0 && g_log.enabled && g_log.warning) {
+      Log("warning",
+          "QSA host-mapped KV cache streaming disabled: dynamic/rotated/packed/CPTC KV formats require device-resident caches.");
+    }
     session_options_->AddConfigEntry("ep.cuda.dsa_kv_hot_cache_tokens", "0");
+    session_options_->AddConfigEntry("session.kv_cache.hot_cache_tokens", "0");
+    session_options_->AddConfigEntry("ep.cuda.dsa_kv_stream_layers", "0");
   }
   if (requested_hot_cache_tokens > 0 && kv_elem_bytes <= 0) {
     if (g_log.enabled && g_log.warning) {
@@ -6681,6 +6823,11 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
     CreateSessionOptionsFromConfig(s0_cfg_opts, *stage0_session_options_, /*is_primary=*/false,
                                    /*disable_graph_capture=*/false, /*cloned_from_parent=*/false,
                                    /*append_providers=*/false);
+    if (kv_features.disables_host_streaming) {
+      stage0_session_options_->AddConfigEntry("ep.cuda.dsa_kv_hot_cache_tokens", "0");
+      stage0_session_options_->AddConfigEntry("session.kv_cache.hot_cache_tokens", "0");
+      stage0_session_options_->AddConfigEntry("ep.cuda.dsa_kv_stream_layers", "0");
+    }
     {
       std::ostringstream sv;
       sv << reinterpret_cast<uintptr_t>(stage0_stream_.get());

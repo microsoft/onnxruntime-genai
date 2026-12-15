@@ -2701,6 +2701,7 @@ TEST(Qwen4CacheShapeTest, RejectsUnexpectedCacheDimensions) {
   EXPECT_NO_THROW(ValidateQwen4CacheShapes({{"past_key_values.0.value", {-1, 2, -1, 256}}}, 33028, "target"));
   EXPECT_NO_THROW(ValidateQwen4CacheShapes({{"past_key_values.0.key", {-1, 2, -1, 128}}}, 33028, "target"));
   EXPECT_NO_THROW(ValidateQwen4CacheShapes({{"past_key_values.0.value", {-1, 2, -1, 128}}}, 33028, "target"));
+  EXPECT_NO_THROW(ValidateQwen4CacheShapes({{"past_key_values.0.value", {-1, 2, -1, 64}}}, 33028, "target"));
   EXPECT_NO_THROW(ValidateQwen4CacheShapes({{"past_key_values.0.key_side", {-1, 2, -1, 16}}}, 33028, "target"));
   EXPECT_NO_THROW(ValidateQwen4CacheShapes({{"past_key_values.0.value_side", {-1, 2, -1, 16}}}, 33028, "target"));
   EXPECT_NO_THROW(ValidateQwen4CacheShapes({{"past_key_values.0.index_key", {-1, -1, 128}}}, 33028, "target"));
@@ -2714,7 +2715,8 @@ TEST(Qwen4CacheShapeTest, RejectsUnexpectedCacheDimensions) {
   rejects({"past_key_values.0.value", {-1, 2, 32768, 256}});
   rejects({"past_key_values.0.key", {-1, 2, 33028}});
   rejects({"past_key_values.0.key", {-1, 4, 33028, 256}});
-  rejects({"past_key_values.0.value", {-1, 2, 33028, 64}});
+  rejects({"past_key_values.0.value", {-1, 2, 33028, 32}});
+  rejects({"past_key_values.0.value", {-1, 2, 33028, 512}});
   rejects({"past_key_values.0.key_side", {-1, 2, 33028, 0}});
   rejects({"past_key_values.0.index_key", {-1, 8000, 128}});
   rejects({"past_key_values.0.index_key", {-1, 0, 128}});
@@ -2724,6 +2726,62 @@ TEST(Qwen4CacheShapeTest, RejectsUnexpectedCacheDimensions) {
   rejects({"head.past_key_values.0.key", {-1, 2, 16384, 256}}, "fold head");
   rejects({"past_key_values.0.key", {-1, 2, 16384, 256}}, "head (S=2)");
   rejects({"past_key_values.0.value", {-1, 2, 16384, 256}}, "head_r2");
+}
+
+TEST(Qwen4CacheShapeTest, KvFormatFeaturesAndMultiSlotGuards) {
+  auto make_cfg = [](const std::string& preset, int max_batch) {
+    Config cfg;
+    cfg.model.qwen4_graph.fold.enabled = true;
+    cfg.model.qwen4_graph.prefill.enabled = true;
+    cfg.model.qwen4_graph.max_batch_size = max_batch;
+    if (!preset.empty()) {
+      cfg.model.decoder.session_options.config_entries.emplace_back("session.kv_cache.preset", preset);
+    }
+    return cfg;
+  };
+
+  // Auto, native fp16/bf16, and static per-channel int8 keep host-mapped QSA streaming eligible.
+  {
+    const auto f_auto = ResolveQwen4KvFormatFeatures(make_cfg("auto", 1));
+    EXPECT_FALSE(f_auto.disables_host_streaming);
+    EXPECT_FALSE(f_auto.uses_cptc_or_window);
+
+    const auto f_fp16 = ResolveQwen4KvFormatFeatures(make_cfg("fp16", 1));
+    EXPECT_FALSE(f_fp16.disables_host_streaming);
+    EXPECT_FALSE(f_fp16.uses_cptc_or_window);
+    EXPECT_EQ(f_fp16.resolved_elem_bytes, 2);
+
+    Config cfg_int8 = make_cfg("", 1);
+    cfg_int8.model.decoder.session_options.config_entries.emplace_back(
+        "session.kv_cache.format_k", "linear;elem=int8;scale=channel;st=f32");
+    cfg_int8.model.decoder.session_options.config_entries.emplace_back(
+        "session.kv_cache.format_v", "linear;elem=int8;scale=channel;st=f32");
+    const auto f_int8 = ResolveQwen4KvFormatFeatures(cfg_int8);
+    EXPECT_FALSE(f_int8.disables_host_streaming);
+    EXPECT_FALSE(f_int8.uses_cptc_or_window);
+    EXPECT_EQ(f_int8.resolved_elem_bytes, 1);
+  }
+
+  // Stateless dynamic KV formats disable host streaming but allow multi-slot batching.
+  for (const char* p : {"k8v4", "nvfp4_g16"}) {
+    SCOPED_TRACE(p);
+    const auto cfg = make_cfg(p, 4);
+    const auto f = ResolveQwen4KvFormatFeatures(cfg);
+    EXPECT_TRUE(f.disables_host_streaming);
+    EXPECT_FALSE(f.uses_cptc_or_window);
+    EXPECT_NO_THROW(ValidateQwen4MultiSlotConfig(cfg));
+  }
+
+  // SealKV CPTC formats disable host streaming, flag kernel-private window state, and reject max_batch_size > 1.
+  for (const char* p : {"k4v4_cptc", "k4v2_cptc"}) {
+    SCOPED_TRACE(p);
+    const auto cfg1 = make_cfg(p, 1);
+    const auto f = ResolveQwen4KvFormatFeatures(cfg1);
+    EXPECT_TRUE(f.disables_host_streaming);
+    EXPECT_TRUE(f.uses_cptc_or_window);
+    EXPECT_NO_THROW(ValidateQwen4MultiSlotConfig(cfg1));
+    EXPECT_THROW(ValidateQwen4MultiSlotConfig(make_cfg(p, 2)), std::runtime_error);
+  }
 }
 
 TEST(Qwen4CacheShapeTest, DenseHandoffRejectsPackedAndSidePlaneStoresAtLoadTime) {

@@ -174,6 +174,15 @@ bool Qwen4HasSeparatePrefillSessions(const Config& config);
 // configuration that asks for several request slots (ResolveQwen4MaxBatchSize > 1) on a decode stack that cannot serve
 // them: slots are decoded by the batched fold target (model.qwen4_graph.fold.enabled) and their prompts are ingested chunk by
 // chunk through it (unified fast prefill: prefill.enabled without a separate dense graph). A single slot has no restriction.
+struct Qwen4KvFormatFeatures {
+  bool disables_host_streaming{false};  // true for dynamic/rotated/packed/windowed KV formats (k8v4, nvfp4, CPTC)
+  bool uses_cptc_or_window{false};      // true for CPTC or KvRecentWindow (kernel-private sink/ring state)
+  int resolved_elem_bytes{0};           // non-zero when a uniform native/static format overrides storage element width
+};
+
+// Classifies the effective runtime KV format configured via decoder.kv_cache and decoder.session_options.
+Qwen4KvFormatFeatures ResolveQwen4KvFormatFeatures(const Config& config);
+
 void ValidateQwen4MultiSlotConfig(const Config& config);
 
 // Throws a std::runtime_error unless a target graph with these outputs can be run for `request_slots` slots at once: every slot
@@ -1397,6 +1406,7 @@ struct Qwen4GraphModel : Model {
   std::optional<int64_t> target_head_rows_;
   int kv_hot_cache_tokens_{0};
   int streamed_qsa_layers_{0};
+  bool cptc_kv_cache_{false};
   std::unique_ptr<Qwen4GraphEngine> engine_;
   std::shared_ptr<PrefixSnapshotCache> prefix_snapshot_cache_;
   std::shared_ptr<const std::thread::id> engine_thread_;
