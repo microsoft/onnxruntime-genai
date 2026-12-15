@@ -404,37 +404,23 @@ Qwen4KvFormatFeatures ResolveQwen4KvFormatFeatures(const Config& config) {
 
   // Also inspect raw session.kv_cache.* entries (used by config overlays and direct session options).
   kvc::KvCacheFormatPair sess_pair;
-  std::string gran_k, gran_v;
-  bool has_sess_kv = false;
+  std::string preset, format_k, format_v, gran_k, gran_v, window;
   for (const auto& [k, v] : config.model.decoder.session_options.config_entries) {
-    if (k == "session.kv_cache.preset" && !v.empty()) {
-      has_sess_kv = true;
-      if (!parse_pair_tolerant(v, sess_pair)) out.disables_host_streaming = true;
-    } else if (k == "session.kv_cache.format_k" && !v.empty()) {
-      has_sess_kv = true;
-      std::string err;
-      if (!kvc::ParseKvFormat(v, sess_pair.k, err)) out.disables_host_streaming = true;
-    } else if (k == "session.kv_cache.format_v" && !v.empty()) {
-      has_sess_kv = true;
-      std::string err;
-      if (!kvc::ParseKvFormat(v, sess_pair.v, err)) out.disables_host_streaming = true;
-    } else if (k == "session.kv_cache.granularity_k" && !v.empty()) {
-      has_sess_kv = true;
+    if (v.empty()) continue;
+    // Entries are collected first because ORT resolves the preset before sides and the window, whatever their order.
+    if (k == "session.kv_cache.preset") {
+      preset = v;
+    } else if (k == "session.kv_cache.format_k") {
+      format_k = v;
+    } else if (k == "session.kv_cache.format_v") {
+      format_v = v;
+    } else if (k == "session.kv_cache.granularity_k") {
       gran_k = v;
-    } else if (k == "session.kv_cache.granularity_v" && !v.empty()) {
-      has_sess_kv = true;
+    } else if (k == "session.kv_cache.granularity_v") {
       gran_v = v;
-    } else if (k == "session.kv_cache.window" && !v.empty()) {
-      has_sess_kv = true;
-      kvc::KvRecentWindow w;
-      std::string err;
-      if (kvc::ParseKvWindow(v, w, err)) {
-        sess_pair.window = w;
-      } else {
-        out.disables_host_streaming = true;
-        out.uses_cptc_or_window = true;
-      }
-    } else if (k.rfind("session.kv_cache.layer_format.", 0) == 0 && !v.empty()) {
+    } else if (k == "session.kv_cache.window") {
+      window = v;
+    } else if (k.rfind("session.kv_cache.layer_format.", 0) == 0) {
       kvc::KvCacheFormatPair lp;
       if (parse_pair_tolerant(v, lp)) {
         if (!lp.IsAuto()) pairs.push_back(lp);
@@ -443,8 +429,22 @@ Qwen4KvFormatFeatures ResolveQwen4KvFormatFeatures(const Config& config) {
       }
     }
   }
+  const bool has_sess_kv = !preset.empty() || !format_k.empty() || !format_v.empty() || !gran_k.empty() ||
+                           !gran_v.empty() || !window.empty();
   if (has_sess_kv) {
     std::string err;
+    if (!preset.empty() && !parse_pair_tolerant(preset, sess_pair)) out.disables_host_streaming = true;
+    if (!format_k.empty() && !kvc::ParseKvFormat(format_k, sess_pair.k, err)) out.disables_host_streaming = true;
+    if (!format_v.empty() && !kvc::ParseKvFormat(format_v, sess_pair.v, err)) out.disables_host_streaming = true;
+    if (!window.empty()) {
+      kvc::KvRecentWindow w;
+      if (kvc::ParseKvWindow(window, w, err)) {
+        sess_pair.window = w;
+      } else {
+        out.disables_host_streaming = true;
+        out.uses_cptc_or_window = true;
+      }
+    }
     if (!gran_k.empty() && !kvc::ApplyKvGranularityOverride(sess_pair.k, gran_k, err)) out.disables_host_streaming = true;
     if (!gran_v.empty() && !kvc::ApplyKvGranularityOverride(sess_pair.v, gran_v, err)) out.disables_host_streaming = true;
     if (!sess_pair.IsAuto()) pairs.push_back(sess_pair);

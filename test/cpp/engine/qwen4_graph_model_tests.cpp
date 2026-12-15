@@ -26,6 +26,7 @@
 #include <gtest/gtest.h>
 
 #include "config.h"
+#include "engine/kv_cache_format.h"
 #include "engine_test_helpers.h"
 #include "models/io/kv_cache.h"
 #include "models/model_state_manifest.h"
@@ -2781,6 +2782,23 @@ TEST(Qwen4CacheShapeTest, KvFormatFeaturesAndMultiSlotGuards) {
     EXPECT_TRUE(f.uses_cptc_or_window);
     EXPECT_NO_THROW(ValidateQwen4MultiSlotConfig(cfg1));
     EXPECT_THROW(ValidateQwen4MultiSlotConfig(make_cfg(p, 2)), std::runtime_error);
+  }
+
+  // ORT resolves the preset before the sides, so CPTC sides listed before preset=auto still select CPTC.
+  {
+    namespace kvc = onnxruntime::kv_cache;
+    kvc::KvCacheFormatPair cptc;
+    std::string err;
+    ASSERT_TRUE(kvc::ParseKvFormatPair("k4v4_cptc", cptc, err)) << err;
+    Config cfg = make_cfg("", 2);
+    auto& entries = cfg.model.decoder.session_options.config_entries;
+    entries.emplace_back("session.kv_cache.format_k", kvc::KvFormatToString(cptc.k));
+    entries.emplace_back("session.kv_cache.format_v", kvc::KvFormatToString(cptc.v));
+    entries.emplace_back("session.kv_cache.preset", "auto");
+    const auto f = ResolveQwen4KvFormatFeatures(cfg);
+    EXPECT_TRUE(f.disables_host_streaming);
+    EXPECT_TRUE(f.uses_cptc_or_window);
+    EXPECT_THROW(ValidateQwen4MultiSlotConfig(cfg), std::runtime_error);
   }
 }
 

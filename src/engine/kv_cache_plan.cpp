@@ -241,11 +241,19 @@ std::vector<Config::NamedString> BuildKvCacheFormatSessionEntries(const Config& 
 
   // Validate the global request up front (throws with a precise message) so ORT and GenAI never disagree.
   const KvCacheFormatPair global = ResolveGlobalKvFormat(config);
-  push("session.kv_cache.preset", fmt.preset);
-  push("session.kv_cache.format_k", SideValue(fmt.k));
-  push("session.kv_cache.format_v", SideValue(fmt.v));
-  push("session.kv_cache.granularity_k", fmt.k.granularity);
-  push("session.kv_cache.granularity_v", fmt.v.granularity);
+  KvCacheFormatPair preset_pair;
+  std::string preset_err;
+  onnxruntime::kv_cache::ParseKvFormatPair(fmt.preset, preset_pair, preset_err);
+  if (preset_pair.window.has_value() && !global.window.has_value()) {
+    // Side overrides dropped the preset's CPTC window. ORT would keep it, so send the resolved pair instead.
+    push("session.kv_cache.preset", onnxruntime::kv_cache::KvFormatPairToString(global));
+  } else {
+    push("session.kv_cache.preset", fmt.preset);
+    push("session.kv_cache.format_k", SideValue(fmt.k));
+    push("session.kv_cache.format_v", SideValue(fmt.v));
+    push("session.kv_cache.granularity_k", fmt.k.granularity);
+    push("session.kv_cache.granularity_v", fmt.v.granularity);
+  }
   if (!fmt.strict) {
     entries.push_back({"session.kv_cache.strict", "0"});
   }

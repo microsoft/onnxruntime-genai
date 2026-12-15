@@ -379,5 +379,28 @@ TEST(KvCachePlanTest, NonCptcSideOverrideClearsInheritedRecentWindow) {
   EXPECT_TRUE(checked_layer0);
 }
 
+TEST(KvCachePlanTest, GlobalNonCptcSidesSendTheResolvedPairWithoutTheWindow) {
+  Config cfg = MakeFormatConfig(2);
+  cfg.model.decoder.kv_cache->format.preset = "k4v4_cptc";
+  cfg.model.decoder.kv_cache->format.k.dtype = "bf16";
+  cfg.model.decoder.kv_cache->format.v.dtype = "bf16";
+
+  const auto global = ResolveGlobalKvFormat(cfg);
+  ASSERT_FALSE(global.window.has_value());
+  const auto entries = BuildKvCacheFormatSessionEntries(cfg);
+  std::string preset;
+  for (const auto& [k, v] : entries) {
+    EXPECT_NE(k, "session.kv_cache.format_k");
+    EXPECT_NE(k, "session.kv_cache.format_v");
+    if (k == "session.kv_cache.preset") preset = v;
+  }
+  // ORT parses the preset it receives; it must yield the same pair GenAI planned, with no CPTC window.
+  onnxruntime::kv_cache::KvCacheFormatPair sent;
+  std::string err;
+  ASSERT_TRUE(onnxruntime::kv_cache::ParseKvFormatPair(preset, sent, err)) << err;
+  EXPECT_FALSE(sent.window.has_value()) << preset;
+  EXPECT_EQ(onnxruntime::kv_cache::KvFormatPairToString(sent), onnxruntime::kv_cache::KvFormatPairToString(global));
+}
+
 }  // namespace
 }  // namespace Generators
