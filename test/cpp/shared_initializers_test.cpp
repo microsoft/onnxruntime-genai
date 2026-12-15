@@ -501,6 +501,30 @@ TEST(SharedInitializerTests, RejectsShapeAndDataTypeErrorsBeforeReadingOrAllocat
   }
 }
 
+TEST(SharedInitializerTests, RejectsComplexDataTypesBeforeReadingOrAllocating) {
+  ScopedModelDir model_dir;
+  SharedInitializerTestModel model{ConfigFor(nullptr, model_dir.dir)};
+  auto options = OptionsFor(model);
+  FakeDevice fake_cpu{Generators::DeviceType::CPU};
+
+  // Shapes whose byte sizes would match length if complex types were accepted (3 * 8 = 24, 1 * 16 = 16),
+  // verifying ORT-unsupported complex dtypes fail in validation before file I/O or device allocation.
+  const Generators::Config::Model::SharedInitializer cases[] = {
+      {"c64", "weights.bin", "8", "24", ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX64, {3}},
+      {"c128", "weights.bin", "8", "16", ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX128, {1}},
+  };
+  for (auto desc : cases) {
+    for (const char* file : {"weights.bin", "missing.bin"}) {
+      desc.data_file = file;
+      const std::string err = CaptureError([&] { model.AddSharedInitializers({desc}, *options, fake_cpu); });
+      EXPECT_NE(err.find("Unsupported ONNX tensor element data type"), std::string::npos)
+          << "name=" << desc.name << " file=" << file << " err=" << err;
+      EXPECT_EQ(fake_cpu.allocations, 0u);
+      EXPECT_EQ(fake_cpu.copy_from_cpu_calls, 0u);
+    }
+  }
+}
+
 TEST(SharedInitializerTests, PackedSubByteDataTypesValidateCeilByteSize) {
   ScopedModelDir model_dir;
   SharedInitializerTestModel model{ConfigFor(nullptr, model_dir.dir)};
