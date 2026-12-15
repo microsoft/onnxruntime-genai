@@ -561,7 +561,7 @@ def _with_graph_capture(model_dir, capture):
 
 
 def _replayed_runs(capfd):
-    # On Windows ONNX Runtime logs through std::wclog, which puts UTF-16 on stderr.
+    # Under Python on Windows, ONNX Runtime's log reaches stderr as UTF-16.
     return capfd.readouterr().err.replace("\x00", "").count("Replaying the captured")
 
 
