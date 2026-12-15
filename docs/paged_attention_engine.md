@@ -10,6 +10,23 @@ The `Engine` can use either static batching or dynamic batching. This document f
 
 The dynamic path manages paged KV decoder state together with per-request search and sampler state. When the decoder manifest also declares `fixed_conv` or `fixed_recurrent` state groups, `PagedCacheManager` owns a `FixedStatePool` and reserves, stages, and commits its per-request slots inside the same transaction as the paged blocks. `HybridDecoderIO` binds those fixed tensors alongside the existing packed variable-length contract. Execution is selected from manifest capabilities rather than model names, and every Engine-owned mutable state participates in the same transaction boundary.
 
+`model.decoder.kv_cache.format` is resolved after automatic runtime-profile selection.
+With `strict=true` (the default), session creation checks the effective tensor storage
+types, packed head extents, and side-plane types and extents. Qwen4 checks the selected
+target graph, including both dual-GPU partitions and recreated sessions, against each
+partition's own paged layers. These are **layout checks, not codec attestation**: ORT's
+session tensor metadata does not expose the effective attention codec or rotation,
+so equal-layout codecs such as rotated and unrotated INT8 cannot be distinguished.
+Use an ORT build supporting the requested codec and validate inference numerically;
+`strict=false` additionally permits fallback to an incompatible exported layout.
+
+Qwen4 runtime-format side planes are in-place stores, including on Stage 0 of a
+dual-GPU target. Each side-plane output shares its corresponding input allocation
+across ring phases and subsequent decode calls; it does not rotate with recurrent
+state banks. Separate dense prefill (`FastHandoff`) does not support packed or
+side-plane KV caches and rejects them at load time; use unified prefill or set
+`prefill.enabled=false` instead.
+
 > **Experimental low-level API:** An Engine creates model-bound Requests. `BeginTurn()` queues both
 > initial input and later continuation input and snapshots an opaque `TurnOptions` object. Request
 > creation can also snapshot a prompt-plus-generated session-token limit. Successful Turns receive
@@ -638,7 +655,7 @@ Configuration loading rejects unknown kinds, malformed decoder templates, duplic
 
 When an explicit manifest is present, model loading resolves each group's decoder templates, expands every name, and verifies that its decoder input and output exist with compatible dtype and shape. Paged tensors must also have compatible rank-four geometry throughout their group.
 
-The dynamic Engine requires exactly one `paged_kv` group. It allocates cache tensors only for that group's logical layer IDs, expands their exact binding names without renumbering, and sizes an automatic block pool using the number of participating full-attention layers after reserving storage for participating sliding-window layers. The cache element type is resolved by requiring every key/value binding of every participating layer — past input and present output alike — to report the same type; a disagreement is rejected at construction. This is checked in the cache itself rather than delegated to manifest validation, because byte accounting reads the type per layer while allocation commits to one type for the whole pool, and a mismatch would silently size the pool for one element width and allocate another. Every configured sliding-window layer must belong to the paged group. Multiple paged groups are rejected because the Engine currently owns one shared paged pool. The synthesized legacy group preserves dense sequential behavior when no explicit manifest exists.
+The dynamic Engine requires exactly one `paged_kv` group. It allocates cache tensors only for that group's logical layer IDs, expands their exact binding names without renumbering, and sizes an automatic block pool using the number of participating full-attention layers after reserving storage for participating sliding-window layers. Key and value caches are sized and allocated independently per layer and side, so K and V (and layers with per-layer format overrides) may use different element types and physical head widths (for example, BF16 K / FP16 V or INT8 K / packed NVFP4 V). Within each layer and side, the past input and its corresponding present output must still report the same element type so in-place binding aliases them safely; a past/present disagreement on either side is rejected at construction, and side-plane or scale caches likewise require matching past/present pairs. Every configured sliding-window layer must belong to the paged group. Multiple paged groups are rejected because the Engine currently owns one shared paged pool. The synthesized legacy group preserves dense sequential behavior when no explicit manifest exists.
 
 `fixed_conv` and `fixed_recurrent` groups may accompany the required `paged_kv` group. `ValidateDynamicEngineCompatibility` accepts them (it still rejects any configuration without exactly one `paged_kv` group), and `PagedCacheManager` constructs a `FixedStatePool` with `max_batch_size` slots when at least one fixed group is present. The composite manager reserves and commits fixed slots together with the paged blocks (see "Fixed request-state pools" below), while `HybridDecoderIO` binds either direct bank views or gathered/staged fallback tensors alongside the packed variable-length inputs. Expanded fixed bindings must resolve to real session inputs and outputs; the pool rejects absent or incompatible bindings.
 

@@ -584,6 +584,31 @@ struct Config {
       };
       std::optional<SlidingWindow> sliding_window;
 
+      struct KvCache {
+        struct SideFormat {
+          std::string dtype;        // auto|fp16|bf16|fp8_e4m3|int8|int4|nvfp4
+          std::string granularity;  // auto|none|per_tensor|per_channel|per_token_head|per_group:<N>
+          std::string spec;         // optional full canonical KvFormat spec string
+        };
+        struct FormatOverride {
+          std::vector<int> layers;
+          std::string kind;  // "full" | "sliding"
+          std::string preset;
+          SideFormat k;
+          SideFormat v;
+        };
+        struct Format {
+          // preset (bf16k_fp16v|int8_g64|fp8_token_head|nvfp4_g16|k8v4|...) or shorthand (int8|fp8|bf16|...)
+          std::string preset;
+          SideFormat k;
+          SideFormat v;
+          bool strict{true};
+          std::vector<FormatOverride> overrides;
+        };
+        Format format;
+      };
+      std::optional<KvCache> kv_cache;
+
       enum class StateGroupKind {
         Invalid,
         PagedKeyValue,
@@ -1050,6 +1075,7 @@ struct Config {
         std::optional<std::string> embedding_filename;
         std::optional<std::string> dflash2_filename;
         std::map<std::string, std::string> decoder_session_options;
+        std::optional<Config::Model::Decoder::KvCache> decoder_kv_cache;
         struct Qwen4GraphPrefill {
           std::optional<int> chunk;
           std::optional<int> max_chunk;

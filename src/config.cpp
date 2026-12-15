@@ -155,10 +155,22 @@ std::unique_ptr<Config> CreateMtpDecoderConfig(const Config& config) {
   auto projected = std::make_unique<Config>(config);
   auto& decoder = projected->model.decoder;
   decoder.filename = mtp.filename;
+  // The MTP head binds its own native unquantized cache, not the target's runtime KV format or overrides.
+  decoder.kv_cache.reset();
+  const auto strip_kv_cache_entries = [](std::vector<Config::NamedString>& entries) {
+    entries.erase(std::remove_if(entries.begin(), entries.end(),
+                                 [](const Config::NamedString& entry) {
+                                   return entry.first.rfind("session.kv_cache.", 0) == 0;
+                                 }),
+                  entries.end());
+  };
   if (mtp.session_options) {
+    Config::SessionOptions inherited_parent = config.model.decoder.session_options;
+    strip_kv_cache_entries(inherited_parent.config_entries);
     decoder.session_options = *mtp.session_options;
-    InheritSessionOptions(config.model.decoder.session_options,
-                          decoder.session_options);
+    InheritSessionOptions(inherited_parent, decoder.session_options);
+  } else {
+    strip_kv_cache_entries(decoder.session_options.config_entries);
   }
   if (mtp.run_options) {
     decoder.run_options = *mtp.run_options;
@@ -1230,6 +1242,148 @@ struct Encoder_Element : JSON::Element {
   EncoderOutputs_Element outputs_{v_.outputs};
 };
 
+struct KvSideFormat_Element : JSON::Element {
+  explicit KvSideFormat_Element(Config::Model::Decoder::KvCache::SideFormat& v) : v_{v} {}
+  void OnValue(std::string_view name, JSON::Value value) override {
+    if (name == "dtype") {
+      v_.dtype = std::string(JSON::Get<std::string_view>(value));
+    } else if (name == "granularity") {
+      v_.granularity = std::string(JSON::Get<std::string_view>(value));
+    } else if (name == "spec") {
+      v_.spec = std::string(JSON::Get<std::string_view>(value));
+    } else {
+      throw JSON::unknown_value_error{};
+    }
+  }
+
+ private:
+  Config::Model::Decoder::KvCache::SideFormat& v_;
+};
+
+struct KvFormatOverride_Element : JSON::Element {
+  explicit KvFormatOverride_Element(Config::Model::Decoder::KvCache::FormatOverride& v) : v_{v} {}
+  void OnValue(std::string_view name, JSON::Value value) override {
+    if (name == "kind") {
+      v_.kind = std::string(JSON::Get<std::string_view>(value));
+    } else if (name == "preset") {
+      v_.preset = std::string(JSON::Get<std::string_view>(value));
+    } else if (name == "k") {
+      v_.k.dtype = std::string(JSON::Get<std::string_view>(value));
+    } else if (name == "v") {
+      v_.v.dtype = std::string(JSON::Get<std::string_view>(value));
+    } else if (name == "kv") {
+      const auto s = std::string(JSON::Get<std::string_view>(value));
+      v_.k.dtype = s;
+      v_.v.dtype = s;
+    } else {
+      throw JSON::unknown_value_error{};
+    }
+  }
+  Element& OnObject(std::string_view name) override {
+    if (name == "k") {
+      k_elem_ = std::make_unique<KvSideFormat_Element>(v_.k);
+      return *k_elem_;
+    }
+    if (name == "v") {
+      v_elem_ = std::make_unique<KvSideFormat_Element>(v_.v);
+      return *v_elem_;
+    }
+    throw JSON::unknown_value_error{};
+  }
+  Element& OnArray(std::string_view name) override {
+    if (name == "layers") {
+      layers_elem_ = std::make_unique<IntArray_Element>(v_.layers);
+      return *layers_elem_;
+    }
+    throw JSON::unknown_value_error{};
+  }
+
+ private:
+  Config::Model::Decoder::KvCache::FormatOverride& v_;
+  std::unique_ptr<KvSideFormat_Element> k_elem_;
+  std::unique_ptr<KvSideFormat_Element> v_elem_;
+  std::unique_ptr<IntArray_Element> layers_elem_;
+};
+
+struct KvFormatOverrides_Element : JSON::Element {
+  explicit KvFormatOverrides_Element(std::vector<Config::Model::Decoder::KvCache::FormatOverride>& v) : v_{v} {}
+  Element& OnObject(std::string_view name) override {
+    if (!name.empty()) throw JSON::unknown_value_error{};
+    v_.emplace_back();
+    elem_ = std::make_unique<KvFormatOverride_Element>(v_.back());
+    return *elem_;
+  }
+
+ private:
+  std::vector<Config::Model::Decoder::KvCache::FormatOverride>& v_;
+  std::unique_ptr<KvFormatOverride_Element> elem_;
+};
+
+struct KvCacheFormat_Element : JSON::Element {
+  explicit KvCacheFormat_Element(Config::Model::Decoder::KvCache::Format& v) : v_{v} {}
+  void OnValue(std::string_view name, JSON::Value value) override {
+    if (name == "preset") {
+      v_.preset = std::string(JSON::Get<std::string_view>(value));
+    } else if (name == "k") {
+      v_.k.dtype = std::string(JSON::Get<std::string_view>(value));
+    } else if (name == "v") {
+      v_.v.dtype = std::string(JSON::Get<std::string_view>(value));
+    } else if (name == "kv") {
+      const auto s = std::string(JSON::Get<std::string_view>(value));
+      v_.k.dtype = s;
+      v_.v.dtype = s;
+    } else if (name == "granularity") {
+      const auto s = std::string(JSON::Get<std::string_view>(value));
+      v_.k.granularity = s;
+      v_.v.granularity = s;
+    } else if (name == "strict") {
+      v_.strict = JSON::Get<bool>(value);
+    } else {
+      throw JSON::unknown_value_error{};
+    }
+  }
+  Element& OnObject(std::string_view name) override {
+    if (name == "k") {
+      k_elem_ = std::make_unique<KvSideFormat_Element>(v_.k);
+      return *k_elem_;
+    }
+    if (name == "v") {
+      v_elem_ = std::make_unique<KvSideFormat_Element>(v_.v);
+      return *v_elem_;
+    }
+    throw JSON::unknown_value_error{};
+  }
+  Element& OnArray(std::string_view name) override {
+    if (name == "overrides") {
+      overrides_elem_ = std::make_unique<KvFormatOverrides_Element>(v_.overrides);
+      return *overrides_elem_;
+    }
+    throw JSON::unknown_value_error{};
+  }
+
+ private:
+  Config::Model::Decoder::KvCache::Format& v_;
+  std::unique_ptr<KvSideFormat_Element> k_elem_;
+  std::unique_ptr<KvSideFormat_Element> v_elem_;
+  std::unique_ptr<KvFormatOverrides_Element> overrides_elem_;
+};
+
+struct KvCache_Element : JSON::Element {
+  explicit KvCache_Element(std::optional<Config::Model::Decoder::KvCache>& v) : v_{v} {}
+  Element& OnObject(std::string_view name) override {
+    if (!v_) v_ = Config::Model::Decoder::KvCache{};
+    if (name == "format") {
+      format_elem_ = std::make_unique<KvCacheFormat_Element>(v_->format);
+      return *format_elem_;
+    }
+    throw JSON::unknown_value_error{};
+  }
+
+ private:
+  std::optional<Config::Model::Decoder::KvCache>& v_;
+  std::unique_ptr<KvCacheFormat_Element> format_elem_;
+};
+
 struct Decoder_Element : JSON::Element {
   explicit Decoder_Element(Config::Model::Decoder& v) : v_{v} {}
 
@@ -1292,6 +1446,11 @@ struct Decoder_Element : JSON::Element {
       v_.sliding_window = Config::Model::Decoder::SlidingWindow{};
       return sliding_window_;
     }
+    if (name == "kv_cache") {
+      v_.kv_cache = Config::Model::Decoder::KvCache{};
+      kv_cache_ = std::make_unique<KvCache_Element>(v_.kv_cache);
+      return *kv_cache_;
+    }
     if (name == "gguf_initializers") {
       return gguf_initializers_;
     }
@@ -1330,6 +1489,7 @@ struct Decoder_Element : JSON::Element {
   DecoderOutputs_Element outputs_{v_.outputs};
   Pipeline_Element pipeline_{v_.pipeline};
   SlidingWindow_Element sliding_window_{v_.sliding_window};
+  std::unique_ptr<KvCache_Element> kv_cache_;
   std::unique_ptr<PipelineModelObject_Element> pipeline_object_;  // object-style pipeline support
   std::unique_ptr<StringArray_Element> layer_types_;
   SharedInitializers_Element shared_initializers_{v_.shared_initializers};
@@ -3530,12 +3690,18 @@ struct RuntimeProfileDecoder_Element : JSON::Element {
     if (name == "session_options") {
       return session_options_;
     }
+    if (name == "kv_cache") {
+      v_.decoder_kv_cache = Config::Model::Decoder::KvCache{};
+      kv_cache_ = std::make_unique<KvCache_Element>(v_.decoder_kv_cache);
+      return *kv_cache_;
+    }
     throw JSON::unknown_value_error{};
   }
 
  private:
   Config::RuntimeProfile::Overlay::Model& v_;
   RuntimeProfileSessionOptions_Element session_options_;
+  std::unique_ptr<KvCache_Element> kv_cache_;
 };
 
 struct RuntimeProfileFilename_Element : JSON::Element {
@@ -3896,6 +4062,7 @@ void ValidateRuntimeProfiles(const Config& config) {
     if (!profile.overlay.model.decoder_filename &&
         !profile.overlay.model.embedding_filename && !profile.overlay.model.dflash2_filename &&
         profile.overlay.model.decoder_session_options.empty() &&
+        !profile.overlay.model.decoder_kv_cache &&
         !profile.overlay.model.qwen4_graph_prefill.chunk &&
         !profile.overlay.model.qwen4_graph_prefill.max_chunk &&
         !batching.num_blocks && !batching.device_memory_headroom_bytes && !batching.max_batch_size &&
@@ -4495,6 +4662,9 @@ void ApplyRuntimeProfile(Config& config, RuntimeProfileDeviceFacts device) {
   Config candidate{config};
   if (selected->overlay.model.decoder_filename) {
     candidate.model.decoder.filename = *selected->overlay.model.decoder_filename;
+  }
+  if (selected->overlay.model.decoder_kv_cache) {
+    candidate.model.decoder.kv_cache = *selected->overlay.model.decoder_kv_cache;
   }
   if (selected->overlay.model.embedding_filename) {
     candidate.model.embedding.filename = *selected->overlay.model.embedding_filename;

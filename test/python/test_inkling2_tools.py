@@ -897,3 +897,123 @@ def test_dflash2_rejects_same_width_permuted_target_taps(tmp_path: Path, monkeyp
         with pytest.raises(ValueError, match="do not match the ordered taps"):
             common.validate_target_layer_ids([5, 23, 41, 47])
     assert not (tmp_path / "out").exists()
+
+
+def test_evaluate_kv_packages_protocol_profile_and_bench_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    ekp = _load_tool_module("inkling2_evaluate_kv_packages", "evaluate_kv_packages.py")
+    vb = _load_tool_module("inkling2_validate_and_bench_kv", "validate_and_bench.py")
+
+    # 1. Native library discovery includes Linux (.so/.so.*) and macOS (.dylib) as well as Windows.
+    rt = tmp_path / "runtime"
+    (rt / "onnxruntime" / "capi").mkdir(parents=True)
+    (rt / "onnxruntime_genai").mkdir(parents=True)
+    ort_so = rt / "onnxruntime" / "capi" / "libonnxruntime.so.1.24"
+    genai_dylib = rt / "onnxruntime_genai" / "libonnxruntime-genai.dylib"
+    ort_so.write_bytes(b"ort-v1")
+    genai_dylib.write_bytes(b"genai-v1")
+    bins_v1 = ekp.collect_runtime_binaries(rt)
+    assert set(bins_v1) == {
+        "onnxruntime/capi/libonnxruntime.so.1.24",
+        "onnxruntime_genai/libonnxruntime-genai.dylib",
+    }
+    ort_so.write_bytes(b"ort-v2")
+    assert ekp.collect_runtime_binaries(rt) != bins_v1
+
+    # 2. Package graph hashes detect ONNX graph replacement even when genai_config.json is unchanged.
+    pkg = tmp_path / "pkg_k8v4"
+    pkg.mkdir()
+    (pkg / "genai_config.json").write_text("{}", encoding="utf-8")
+    graph = pkg / "model.onnx"
+    graph.write_bytes(b"graph-v1")
+    graphs_v1 = ekp.collect_package_graphs({"k8v4": str(pkg)})
+    assert set(graphs_v1["k8v4"]) == {"model.onnx"}
+    graph.write_bytes(b"graph-v2")
+    assert ekp.collect_package_graphs({"k8v4": str(pkg)}) != graphs_v1
+
+    # 3. Validator rejects drafter failures, disables, fallbacks, and silent zero-round speculation.
+    ok_res = {
+        "generated": [1, 2, 3],
+        "spec": {
+            "rounds": 2,
+            "draft_tokens_evaluated": 4,
+            "dflash2_failures": 0,
+            "dflash2_disables": 0,
+            "standard_fallback_steps": 0,
+        },
+    }
+    assert vb._validate_spec_run("bench warmup", ok_res, ok_res["spec"])["drafter_failures_or_fallbacks"] == 0
+    with pytest.raises(RuntimeError, match="failed or fell back"):
+        vb._validate_spec_run(
+            "bench warmup",
+            {"generated": [1, 2], "spec": {"rounds": 1, "draft_tokens_evaluated": 1, "dflash2_disables": 1}},
+        )
+    with pytest.raises(RuntimeError, match="cumulative failures or disablement"):
+        vb._validate_spec_run("bench measurement", ok_res, {"dflash2_disables": 1})
+    with pytest.raises(RuntimeError, match="no speculative rounds"):
+        vb._validate_spec_run(
+            "bench measurement", {"generated": [1, 2, 3], "spec": {"rounds": 0, "draft_tokens_evaluated": 0}}
+        )
+
+    # 4. Bench validation in evaluate_kv_packages rejects fallback/missing counters and accepts clean output.
+    good_bench_rec = {
+        "generated_tokens": 128,
+        "steps": 40,
+        "acceptance_rate": 0.65,
+        "dflash2_failures": 0,
+        "dflash2_disables": 0,
+        "standard_fallback_steps": 0,
+        "drafter_failures_or_fallbacks": 0,
+        "cumulative_drafter_failures_or_fallbacks": 0,
+    }
+    ekp.validate_bench_results([good_bench_rec], [512], tmp_path / "bench.json")
+    with pytest.raises(RuntimeError, match="Speculative failures/fallbacks"):
+        ekp.validate_bench_results([{**good_bench_rec, "dflash2_disables": 1}], [512], tmp_path / "bench.json")
+    with pytest.raises(RuntimeError, match="missing speculative counter"):
+        ekp.validate_bench_results(
+            [{"generated_tokens": 128, "steps": 40, "acceptance_rate": 0.5}], [512], tmp_path / "bench.json"
+        )
+
+    # 5. evaluate_kv_packages sets ORTGENAI_ENABLE_RUNTIME_PROFILE=none and writes package_graphs_sha256.
+    prompts = tmp_path / "prompts.jsonl"
+    prompts.write_text("{}\n", encoding="utf-8")
+    validator = tmp_path / "validator.py"
+    validator.write_text("# stub\n", encoding="utf-8")
+    packages_json = tmp_path / "packages.json"
+    packages_json.write_text(json.dumps({"k8v4": str(pkg)}), encoding="utf-8")
+    out_dir = tmp_path / "out"
+    captured_env: dict[str, str] = {}
+
+    def fake_run_logged(command, log, env):
+        captured_env.update(env)
+        out_file = Path(command[command.index("--out") + 1])
+        out_file.write_text(json.dumps([good_bench_rec]), encoding="utf-8")
+        return {"process_wall_seconds": 0.1, "peak_system_vram_mib_sampled_1s": 100}
+
+    monkeypatch.setattr(ekp, "run_logged", fake_run_logged)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "evaluate_kv_packages.py",
+            "--packages",
+            str(packages_json),
+            "--runtime",
+            str(rt),
+            "--validator",
+            str(validator),
+            "--prompts",
+            str(prompts),
+            "--out",
+            str(out_dir),
+            "--phase",
+            "bench",
+            "--contexts",
+            "512",
+        ],
+    )
+    ekp.main()
+    assert captured_env["ORTGENAI_ENABLE_RUNTIME_PROFILE"] == "none"
+    proto = json.loads((out_dir / "protocol.json").read_text(encoding="utf-8"))
+    assert "package_graphs_sha256" in proto
+    assert "k8v4" in proto["package_graphs_sha256"]
+    assert "onnxruntime/capi/libonnxruntime.so.1.24" in proto["binaries_sha256"]

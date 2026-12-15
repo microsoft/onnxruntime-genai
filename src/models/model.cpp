@@ -39,6 +39,7 @@
 #include "generator/generators.h"
 #include "../search.h"
 #include "../tracing.h"
+#include "../engine/kv_cache_plan.h"
 #include "model.h"
 #include "threadpool.h"
 #include "runtime_profiles.h"
@@ -1750,10 +1751,23 @@ void Model::CreateSessionOptions() {
   // rest of the config. Replaying the others would undo that resolution and the provider setup above.
   const auto entries_before_profile = config_->model.decoder.session_options.config_entries;
   ApplyRuntimeProfileForSelectedDevice(*config_, *p_device_);
-  if (GetCudaGraphProviderOption(config_->model.decoder.session_options) != appended_cuda_graph) {
-    // The profile changed enable_cuda_graph after the CUDA EP was appended, and the provider-bridge EP reads it only
-    // when appended, so append the providers again from the profiled config. The profile's entries are still replayed
-    // below so they take precedence over the provider setup, as when nothing is rebuilt.
+  bool kv_cache_entries_added = false;
+  if (config_->model.decoder.kv_cache.has_value()) {
+    const auto kv_entries = BuildKvCacheFormatSessionEntries(*config_);
+    auto& target = config_->model.decoder.session_options.config_entries;
+    for (const auto& entry : kv_entries) {
+      auto it = std::find_if(target.begin(), target.end(),
+                             [&](const Config::NamedString& existing) { return existing.first == entry.first; });
+      if (it == target.end()) {
+        target.push_back(entry);
+        kv_cache_entries_added = true;
+      }
+    }
+  }
+  if (kv_cache_entries_added ||
+      GetCudaGraphProviderOption(config_->model.decoder.session_options) != appended_cuda_graph) {
+    // Rebuild inheriting pipeline options with generated cache entries and let the CUDA EP see the profile's capture
+    // setting when appended. Replay the profile's entries below so they retain precedence over provider setup.
     build_session_options();
   }
   const auto& entries = config_->model.decoder.session_options.config_entries;
@@ -1833,6 +1847,14 @@ std::unique_ptr<OrtSession> Model::CreateSession(OrtEnv& ort_env, const std::str
     ModelStateManifest::ResolveDisabledIndexerCapacity(
         config_->model.decoder, decoder_session_info);
     ModelStateManifest{config_->model.decoder}.ValidateSession(decoder_session_info);
+  }
+
+  if (config_->model.decoder.kv_cache.has_value() &&
+      config_->model.decoder.pipeline.empty() &&
+      model_filename == config_->model.decoder.filename) {
+    SessionInfo decoder_session_info;
+    decoder_session_info.Add(*session);
+    ValidateEffectiveKvCacheLayouts(*config_, decoder_session_info);
   }
 
   return session;
