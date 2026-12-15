@@ -774,6 +774,31 @@ TEST(DecoderPipelineRewindTest, PreservesPerSlotAttentionMaskForNonSharedInferen
   auto dyn_multi_gen = OgaGenerator::Create(*dyn_model, *dyn_params);
   dyn_multi_gen->AppendTokens(multi_window_prompt.data(), multi_window_prompt.size());
   EXPECT_EQ(CollectGeneratedTokens(*dyn_multi_gen, 2), expected_multi_tokens);
+
+  // 3. SetLogits followed by repeated GenerateNextToken calls on fresh generators with window_size > 1
+  //    enters the single-token decode path without out-of-bounds reads or null mask dereferences.
+  std::vector<float> forced_logits(16, -100.0f);
+  forced_logits[9] = 10.0f;
+  const std::vector<int64_t> logits_shape{1, 16};
+  const std::vector<int32_t> single_tok_prompt{9};
+  auto single_ref_gen = OgaGenerator::Create(*ref_model, *ref_params);
+  single_ref_gen->AppendTokens(single_tok_prompt.data(), single_tok_prompt.size());
+  const auto expected_from_tok9 = CollectGeneratedTokens(*single_ref_gen, 3);
+
+  auto set_logits_shared_gen = OgaGenerator::Create(*ref_model, *ref_params);
+  set_logits_shared_gen->SetLogits(*OgaTensor::Create(forced_logits.data(), logits_shape));
+  set_logits_shared_gen->GenerateNextToken();  // selects token 9 via forced_logits
+  EXPECT_EQ(CollectGeneratedTokens(*set_logits_shared_gen, 2),
+            (std::vector<int32_t>{expected_from_tok9[0], expected_from_tok9[1]}));
+  ASSERT_NO_THROW(set_logits_shared_gen->RewindTo(1));
+  EXPECT_EQ(CollectGeneratedTokens(*set_logits_shared_gen, 2),
+            (std::vector<int32_t>{expected_from_tok9[1], expected_from_tok9[2]}));
+
+  auto set_logits_dyn_gen = OgaGenerator::Create(*dyn_model, *dyn_params);
+  set_logits_dyn_gen->SetLogits(*OgaTensor::Create(forced_logits.data(), logits_shape));
+  set_logits_dyn_gen->GenerateNextToken();  // selects token 9 via forced_logits
+  EXPECT_EQ(CollectGeneratedTokens(*set_logits_dyn_gen, 2),
+            (std::vector<int32_t>{expected_from_tok9[0], expected_from_tok9[1]}));
 }
 
 }  // namespace Generators::test
