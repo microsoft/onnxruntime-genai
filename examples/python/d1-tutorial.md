@@ -272,7 +272,7 @@ An export without `causal=0` gives the same top answer on only 44 of the 49, wit
 
 ### d1-2B with images
 
-To answer questions about images, build d1-2B with `exclude_embeds=true`. The builder then writes the `lfm3_vl` pipeline of the [LFM3-VL tutorial](lfm3-vl-tutorial.md): the decoder, the vision model, the embedding model and `processor_config.json`. The vision and embedding models are not quantized: they are float32 in the CPU exports and float16 in the CUDA one. Running this export needs an onnxruntime-genai newer than 0.19.0, so until the next release build it from this repository.
+To answer questions about images, build d1-2B with `exclude_embeds=true`. The builder then writes the `lfm3_vl` pipeline of the [LFM3-VL tutorial](lfm3-vl-tutorial.md): the decoder, the vision model, the embedding model and `processor_config.json`. The vision and embedding models are not quantized: they are float32 in the CPU exports and float16 in the CUDA one. onnxruntime-genai 0.20.0 and earlier cannot load this export, so for now build onnxruntime-genai from this repository.
 
 ```bash
 # CPU
