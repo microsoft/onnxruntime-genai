@@ -268,8 +268,10 @@ void WindowedInputIDs::Add() {
 }
 
 void WindowedInputIDs::Update(DeviceSpan<int32_t> new_tokens) {
+  const bool prompt_turn = is_prompt_turn_;
+  is_prompt_turn_ = false;
   const bool is_prompt_start =
-      window_index_ == 0 && (new_tokens.size() > 1 || (is_prompt_turn_ && window_size_ == 1 && !new_tokens.empty()));
+      window_index_ == 0 && (new_tokens.size() > 1 || (prompt_turn && window_size_ == 1 && !new_tokens.empty()));
   if (is_prompt_start) {
     if (new_tokens.size() < window_size_) {
       throw std::runtime_error("Windowed input_ids require a full first token window");
@@ -372,7 +374,7 @@ void WindowedInputIDs::RewindTo(size_t index) {
   window_index_ = 0;
   num_windows_ = 0;
   shape_ = {1, 0};
-  is_prompt_turn_ = (index == 0);
+  is_prompt_turn_ = false;
   rewound_before_pad_slot_ =
       index > 0 && index + 1 < seq_to_kv_len_.size() && seq_to_kv_len_[index + 1] == seq_to_kv_len_[index];
 

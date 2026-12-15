@@ -231,7 +231,20 @@ struct MultiModalPipelineState : State {
 
   void SetExtraInputs(const std::vector<ExtraInput>& extra_inputs) override;
   void DiscardNextLogits() override { discard_next_logits_ = true; }
-  void StartTurn() override { new_turn_ = true; }
+  void StartTurn() override {
+    new_turn_ = true;
+    if (embedding_state_) {
+      embedding_state_->input_ids_.StartTurn();
+    }
+    if (decoder_state_) {
+      if (decoder_state_->decoder_input_ids_) {
+        decoder_state_->decoder_input_ids_->StartTurn();
+      }
+      if (decoder_state_->position_inputs_) {
+        decoder_state_->position_inputs_->StartTurn();
+      }
+    }
+  }
   // LoRA weights are decoder inputs, so the adapter is activated on the decoder's runs.
   void SetActiveAdapter(Adapters* adapters, const std::string& adapter_name) override;
 

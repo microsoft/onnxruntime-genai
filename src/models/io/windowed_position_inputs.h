@@ -99,7 +99,7 @@ struct WindowedPositionInputs : PositionInputs {
   int32_t committed_kv_len_{};
   int32_t next_position_id_{};
   std::vector<int32_t> seq_to_kv_len_{0};
-  bool is_prompt_turn_{true};
+  bool is_prompt_turn_{false};
   bool rewound_before_pad_slot_{false};
   bool uses_compacted_shared_kv_{false};
 };

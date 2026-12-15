@@ -842,8 +842,9 @@ TEST(WindowedPositionInputsTest, PreservesPerSlotMaskForSlidingKvAndCompactedMas
     EXPECT_EQ(read_i32(*state.GetInput("pos32")), (std::vector<int32_t>{1}));
   }
 
-  // 3. Single-token prompt with window_size == 1 on shared KV cache initializes attention_mask_ cleanly on first run
-  //    and after RewindTo(0).
+  // 3. Single-token prompt with window_size == 1 on shared KV cache initializes attention_mask_ cleanly when
+  //    StartTurn() marks a prompt turn, while SetLogits-seeded decode (no StartTurn(), even when token == pad_token_id)
+  //    stays on the decode path on fresh state and after RewindTo(0).
   {
     auto model = std::make_shared<PositionTestModel>(false, 1, 1);
     model->config_->model.context_length = 4;
@@ -859,6 +860,8 @@ TEST(WindowedPositionInputsTest, PreservesPerSlotMaskForSlidingKvAndCompactedMas
     WindowedPositionInputs inputs{state};
     inputs.Add();
 
+    // Prompt path (StartTurn called by AppendTokens):
+    inputs.StartTurn();
     auto prompt_tok = params->p_device->Allocate<int32_t>(1);
     prompt_tok.CpuSpan()[0] = 5;
     inputs.Update(prompt_tok, 1, 1);
@@ -871,7 +874,21 @@ TEST(WindowedPositionInputsTest, PreservesPerSlotMaskForSlidingKvAndCompactedMas
     EXPECT_EQ(read_i32(*state.GetInput("pos32")), (std::vector<int32_t>{1}));
     EXPECT_EQ(read_i32(*state.GetInput("mask32")), (std::vector<int32_t>{0, 0, 1, 1}));
 
+    // After RewindTo(0), SetLogits-seeded decode (no StartTurn) with token == pad_token_id (0) must NOT strip
+    // the sampled token as prompt padding, and subsequent decode must extend the mask cleanly.
     inputs.RewindTo(0);
+    auto pad_id_tok = params->p_device->Allocate<int32_t>(1);
+    pad_id_tok.CpuSpan()[0] = model->config_->model.pad_token_id;
+    inputs.Update(pad_id_tok, 1, 1);
+    EXPECT_EQ(read_i32(*state.GetInput("pos32")), (std::vector<int32_t>{0}));
+    EXPECT_EQ(read_i32(*state.GetInput("mask32")), (std::vector<int32_t>{0, 0, 0, 1}));
+    inputs.Update(gen_tok, 2, 1);
+    EXPECT_EQ(read_i32(*state.GetInput("pos32")), (std::vector<int32_t>{1}));
+    EXPECT_EQ(read_i32(*state.GetInput("mask32")), (std::vector<int32_t>{0, 0, 1, 1}));
+
+    // Prompt after RewindTo(0) (StartTurn called):
+    inputs.RewindTo(0);
+    inputs.StartTurn();
     inputs.Update(prompt_tok, 1, 1);
     EXPECT_EQ(read_i32(*state.GetInput("pos32")), (std::vector<int32_t>{0}));
     EXPECT_EQ(read_i32(*state.GetInput("mask32")), (std::vector<int32_t>{0, 0, 0, 1}));

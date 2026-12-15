@@ -88,6 +88,8 @@ void WindowedPositionInputs::Add() {
 void WindowedPositionInputs::Update(DeviceSpan<int32_t> next_tokens, int total_length, int new_length) {
   (void)total_length;
   (void)new_length;
+  const bool prompt_turn = is_prompt_turn_;
+  is_prompt_turn_ = false;
   if (!has_posid_input_ && !has_mask_input_) {
     return;
   }
@@ -97,7 +99,7 @@ void WindowedPositionInputs::Update(DeviceSpan<int32_t> next_tokens, int total_l
   const auto mask_capacity = static_cast<size_t>(attention_mask_shape_[1]);
   const auto tokens_cpu = next_tokens.CpuSpan();
   const bool is_prompt_start =
-      window_index_ == 0 && (next_tokens.size() > 1 || (is_prompt_turn_ && window_size_ == 1 && !next_tokens.empty()));
+      window_index_ == 0 && (next_tokens.size() > 1 || (prompt_turn && window_size_ == 1 && !next_tokens.empty()));
 
   auto extend_mask_or_throw = [&](size_t step) {
     if (!attention_mask_write_end_) {
@@ -113,12 +115,34 @@ void WindowedPositionInputs::Update(DeviceSpan<int32_t> next_tokens, int total_l
     if (next_tokens.size() < window_size_) {
       throw std::runtime_error("Windowed position inputs require a full first token window");
     }
-    rewound_before_pad_slot_ = false;
-    num_windows_ = (next_tokens.size() + window_size_ - 1) / window_size_;
     const int32_t base_kv_len = committed_kv_len_;
-    prompt_padded_len_ = next_tokens.size();
-    prompt_unpadded_len_ =
+    const size_t new_prompt_padded_len = next_tokens.size();
+    const int32_t new_prompt_unpadded_len =
         CountWindowUnpaddedTokens(tokens_cpu, model_.config_->model.pad_token_id, left_aligned);
+    if (has_mask_input_) {
+      if (uses_compacted_shared_kv) {
+        size_t first_chunk_valid = 0;
+        for (size_t i = 0; i < window_size_; ++i) {
+          if (!IsWindowPadSlot(i, new_prompt_padded_len, new_prompt_unpadded_len, left_aligned)) {
+            ++first_chunk_valid;
+          }
+        }
+        if (static_cast<size_t>(base_kv_len) + first_chunk_valid > mask_capacity) {
+          throw std::runtime_error("Windowed attention mask update exceeds its capacity");
+        }
+      } else if (attention_mask_ != nullptr) {
+        if (!attention_mask_write_end_) {
+          throw std::runtime_error("Cannot extend a windowed attention mask after an all-padding first window");
+        }
+        if (*attention_mask_write_end_ > mask_capacity || window_size_ > *attention_mask_write_end_) {
+          throw std::runtime_error("Windowed attention mask update exceeds its capacity");
+        }
+      }
+    }
+    rewound_before_pad_slot_ = false;
+    num_windows_ = (new_prompt_padded_len + window_size_ - 1) / window_size_;
+    prompt_padded_len_ = new_prompt_padded_len;
+    prompt_unpadded_len_ = new_prompt_unpadded_len;
     AppendWindowSequenceToKvMapping(seq_to_kv_len_, base_kv_len, prompt_padded_len_, prompt_unpadded_len_,
                                     left_aligned);
     committed_kv_len_ = base_kv_len + prompt_unpadded_len_;
@@ -344,6 +368,7 @@ void WindowedPositionInputs::ValidateRewindReplay() const {
 }
 
 void WindowedPositionInputs::RewindTo(size_t index) {
+  is_prompt_turn_ = false;
   if (!has_posid_input_ && !has_mask_input_) {
     return;
   }
@@ -353,7 +378,6 @@ void WindowedPositionInputs::RewindTo(size_t index) {
   num_windows_ = 0;
   prompt_padded_len_ = 0;
   prompt_unpadded_len_ = 0;
-  is_prompt_turn_ = (index == 0);
   rewound_before_pad_slot_ =
       index > 0 && index + 1 < seq_to_kv_len_.size() && seq_to_kv_len_[index + 1] == seq_to_kv_len_[index];
 

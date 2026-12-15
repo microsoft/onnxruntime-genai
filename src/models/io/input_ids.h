@@ -108,7 +108,7 @@ struct WindowedInputIDs : public InputIDs {
   std::unique_ptr<OrtValue> past_sequence_length_;
   int32_t historical_num_tokens_{};
   std::vector<int32_t> seq_to_kv_len_{0};
-  bool is_prompt_turn_{true};
+  bool is_prompt_turn_{false};
   bool rewound_before_pad_slot_{false};
 };
 

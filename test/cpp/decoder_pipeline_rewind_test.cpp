@@ -814,6 +814,27 @@ TEST(DecoderPipelineRewindTest, PreservesPerSlotAttentionMaskForNonSharedInferen
   set_logits_dyn_gen->GenerateNextToken();  // selects token 9 via forced_logits
   EXPECT_EQ(CollectGeneratedTokens(*set_logits_dyn_gen, 2),
             (std::vector<int32_t>{expected_from_tok9[0], expected_from_tok9[1]}));
+
+  // 4. With window_size == 1, SetLogits seeding token 0 (== pad_token_id) on a fresh generator and after
+  //    RewindTo(0) stays on the decode path rather than stripping the sampled token as prompt padding.
+  auto win1_cfg = OgaConfig::Create(ref_dir.path.string().c_str());
+  win1_cfg->Overlay(R"({"model": {"decoder": {"sliding_window": {"window_size": 1, "pad_value": 0, "alignment": "left", "slide_key_value_cache": false, "slide_inputs": true}}}})");
+  auto win1_model = OgaModel::Create(*win1_cfg);
+  auto win1_params = OgaGeneratorParams::Create(*win1_model);
+  std::vector<float> forced_pad_id_logits(16, -100.0f);
+  forced_pad_id_logits[0] = 10.0f;
+
+  auto win1_gen = OgaGenerator::Create(*win1_model, *win1_params);
+  win1_gen->SetLogits(*OgaTensor::Create(forced_pad_id_logits.data(), logits_shape));
+  win1_gen->GenerateNextToken();  // selects token 0 (== pad_token_id)
+  ASSERT_NO_THROW(win1_gen->GenerateNextToken());
+  EXPECT_NO_THROW(win1_gen->RewindTo(1));
+
+  win1_gen->RewindTo(0);
+  win1_gen->SetLogits(*OgaTensor::Create(forced_pad_id_logits.data(), logits_shape));
+  win1_gen->GenerateNextToken();
+  ASSERT_NO_THROW(win1_gen->GenerateNextToken());
+  EXPECT_NO_THROW(win1_gen->RewindTo(1));
 }
 
 // clang-format off

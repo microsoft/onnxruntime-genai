@@ -421,9 +421,10 @@ DeviceSpan<float> DecoderOnlyPipelineState::Run(int total_length, DeviceSpan<int
   // first_run_ should be thought of as prompt_processing_run_.
   // It is true when multiple tokens are provided, or on a prompt turn with window_size == 1.
   const bool single_token_window_prompt =
-      first_run_ && model_.config_->model.decoder.sliding_window.has_value() &&
+      is_prompt_turn_ && model_.config_->model.decoder.sliding_window.has_value() &&
       model_.config_->model.decoder.sliding_window->window_size == 1;
   first_run_ = next_tokens.size() > 1 || single_token_window_prompt;
+  is_prompt_turn_ = false;
   size_t num_chunks{1};
   int chunk_total_length = total_length;
   if (first_run_ && model_.config_->model.decoder.sliding_window.has_value()) {
@@ -502,6 +503,7 @@ void DecoderOnlyPipelineState::UpdateInputsOutputs(DeviceSpan<int32_t>& next_tok
 
 void DecoderOnlyPipelineState::StartTurn() {
   first_run_ = true;
+  is_prompt_turn_ = true;
   input_ids_->StartTurn();
   position_inputs_->StartTurn();
 }
@@ -572,6 +574,7 @@ void DecoderOnlyPipelineState::RewindTo(size_t index) {
     pipeline_state->ClearIO();
   }
   first_run_ = (index == 0);
+  is_prompt_turn_ = false;
   input_ids_->RewindTo(index);
   position_inputs_->RewindTo(index);
   if (key_value_cache_) {
