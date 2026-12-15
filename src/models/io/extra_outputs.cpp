@@ -16,7 +16,7 @@ void ExtraOutputs::Add(const std::vector<std::string>& all_output_names) {
   extra_outputs_start_ = state_.output_names_.size();
   const auto& decoder_outputs = state_.model_.config_->model.decoder.outputs;
   const auto& unused_output = state_.params_->mtp_use_graph_tokens ? decoder_outputs.logits
-                                                                  : decoder_outputs.greedy_token_ids;
+                                                                   : decoder_outputs.greedy_token_ids;
   for (const auto& output_name : all_output_names_) {
     if (output_name == unused_output)
       continue;  // Only bind the selected representation of the decoder scores.

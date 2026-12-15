@@ -339,14 +339,16 @@ int32_t MtpGenerator::DraftHeadStep(int32_t token, bool need_draft) {
 
 void MtpGenerator::CaptureDraftToDevice(DeviceSpan<int32_t> draft) {
   auto logits_span = mtp_->GetLogits();  // fp32, last token, [1, V]
-  if (mtp_model_.p_device_logits_->ArgMaxDevice(logits_span.Span().data(), Ort::TypeToTensorType<float>, 1,
-                                               vocab_size_, draft)) {
+  if (mtp_model_.p_device_logits_->ArgMaxDevice(
+          logits_span.Span().data(), Ort::TypeToTensorType<float>, 1,
+          vocab_size_, draft)) {
     return;
   }
 
   int32_t host_draft = 0;
-  if (!mtp_model_.p_device_logits_->ArgMax(logits_span.Span().data(), Ort::TypeToTensorType<float>, 1,
-                                          vocab_size_, &host_draft)) {
+  if (!mtp_model_.p_device_logits_->ArgMax(
+          logits_span.Span().data(), Ort::TypeToTensorType<float>, 1,
+          vocab_size_, &host_draft)) {
     auto logits = logits_span.CopyDeviceToCpu();
     host_draft = ArgmaxRow(logits.data(), vocab_size_);
   }
@@ -629,8 +631,9 @@ int32_t MtpGenerator::ArgmaxHeadLastRow(std::span<const int32_t> tokens) {
   }
   auto logits_span = mtp_->GetLogits();
   int32_t draft = 0;
-  if (mtp_model_.p_device_logits_->ArgMax(logits_span.Span().data(), Ort::TypeToTensorType<float>, 1,
-                                         vocab_size_, &draft))
+  if (mtp_model_.p_device_logits_->ArgMax(
+          logits_span.Span().data(), Ort::TypeToTensorType<float>, 1,
+          vocab_size_, &draft))
     return draft;
   auto logits = logits_span.CopyDeviceToCpu();
   return ArgmaxRow(logits.data(), vocab_size_);
@@ -842,7 +845,8 @@ void MtpGenerator::GenerateStepSingle(int32_t t) {
   const size_t anchor = length_ - static_cast<size_t>(prefix);
   if (prefix == 0) main_->SnapshotState();
   std::array<int32_t, 3> verify{prefix ? sequence_[anchor] : 0, t, d};
-  const auto rows = std::span<const int32_t>{verify}.subspan(static_cast<size_t>(1 - prefix));
+  const auto rows = std::span<const int32_t>{verify}.subspan(
+      static_cast<size_t>(1 - prefix), static_cast<size_t>(prefix + 2));
   main_->AppendTokens(cpu_span<const int32_t>{rows});
   stats_.target_forward_passes++;
   stats_.target_verify_forward_passes++;

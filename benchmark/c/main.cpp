@@ -205,8 +205,8 @@ static void WriteActualThroughput(std::string_view label, const std::vector<Dura
   std::cout << "\n";
 }
 
-static std::unique_ptr<OgaGeneratorParams> MakeGeneratorParams(const benchmark::Options& opts, const OgaModel& model,
-                                                              size_t num_tokens, bool allow_eos) {
+static std::unique_ptr<OgaGeneratorParams> MakeGeneratorParams(
+    const benchmark::Options& opts, const OgaModel& model, size_t num_tokens, bool allow_eos) {
   auto params = OgaGeneratorParams::Create(model);
   if (opts.max_length != -1) {
     auto max_length = num_tokens;

@@ -135,7 +135,7 @@ void Logits::Add() {
 
   state_.output_names_.push_back(
       state_.params_->mtp_use_graph_tokens ? model_.config_->model.decoder.outputs.greedy_token_ids.c_str()
-                                         : model_.config_->model.decoder.outputs.logits.c_str());
+                                           : model_.config_->model.decoder.outputs.logits.c_str());
   state_.outputs_.push_back(output_raw_->GetOrtTensor());
 }
 
