@@ -104,6 +104,7 @@ jobs:
         env:
           CC: clang
           CXX: clang++
+          CMAKE_BUILD_PARALLEL_LEVEL: '3'
           RUSTFLAGS: '-C link-arg=-Wl,-undefined,dynamic_lookup -C link-arg=-Wl,-no_dead_strip_inits_and_terms'
         run: |
           export MACOSX_DEPLOYMENT_TARGET
@@ -113,7 +114,6 @@ jobs:
             --config Release \
             --build_dir "$BUILD_DIR" \
             --cmake_generator 'Unix Makefiles' \
-            --parallel \
             --build_java \
             --ort_home "$GITHUB_WORKSPACE/ort-build" \
             --use_guidance \
