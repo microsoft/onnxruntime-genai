@@ -1600,5 +1600,49 @@ TEST(LogitsAllPadTest, NonPrefillMultiTokenRunSkipsChunkingAndPreservesAllVerify
   }
 }
 
+TEST_P(WindowedPositionInputsTest, FillsNonSlidingMaskToCapacityAndRejectsFurtherDecode) {
+  auto non_sliding_model = std::make_shared<PositionTestModel>(GetParam(), 1, 1);
+  auto& sliding_window = non_sliding_model->config_->model.decoder.sliding_window.emplace();
+  sliding_window.window_size = non_sliding_model->config_->model.context_length;
+  sliding_window.slide_inputs = true;
+  sliding_window.slide_key_value_cache = false;
+  auto non_sliding_params = std::make_shared<GeneratorParams>(*non_sliding_model);
+  PositionTestState non_sliding_state{*non_sliding_params, *non_sliding_model};
+
+  WindowedPositionInputs non_sliding_inputs{non_sliding_state};
+  non_sliding_inputs.Add();
+  auto tokens = non_sliding_params->p_device->Allocate<int32_t>(static_cast<size_t>(sliding_window.window_size));
+  auto values = tokens.CpuSpan();
+  std::fill(values.begin(), values.end(), 2);
+  values[0] = non_sliding_model->config_->model.pad_token_id;
+  non_sliding_inputs.Update(tokens, sliding_window.window_size, sliding_window.window_size);
+
+  const auto& mask_name = non_sliding_model->config_->model.decoder.inputs.attention_mask;
+  auto read_mask0 = [&]() -> int64_t {
+    const auto* tensor = non_sliding_state.GetInput(mask_name.c_str());
+    return GetParam() ? tensor->GetTensorData<int64_t>()[0] : tensor->GetTensorData<int32_t>()[0];
+  };
+  EXPECT_EQ(read_mask0(), 0);
+  non_sliding_inputs.Update(tokens.subspan(1, 1), sliding_window.window_size, 1);
+  EXPECT_EQ(read_mask0(), 1);
+  EXPECT_THROW(non_sliding_inputs.Update(tokens.subspan(1, 1), sliding_window.window_size + 1, 1),
+               std::runtime_error);
+
+  auto multi_window_model = std::make_shared<PositionTestModel>(GetParam(), 1, 1);
+  auto& multi_sw = multi_window_model->config_->model.decoder.sliding_window.emplace();
+  multi_sw.window_size = 3;
+  multi_sw.slide_inputs = true;
+  multi_sw.slide_key_value_cache = false;
+  auto multi_params = std::make_shared<GeneratorParams>(*multi_window_model);
+  PositionTestState multi_state{*multi_params, *multi_window_model};
+  WindowedPositionInputs multi_inputs{multi_state};
+  multi_inputs.Add();
+  auto nine_tokens = multi_params->p_device->Allocate<int32_t>(9);
+  std::fill(nine_tokens.CpuSpan().begin(), nine_tokens.CpuSpan().end(), 2);
+  multi_inputs.Update(nine_tokens, 9, 3);
+  multi_inputs.Update(nine_tokens, 9, 3);
+  EXPECT_THROW(multi_inputs.Update(nine_tokens, 9, 3), std::runtime_error);
+}
+
 }  // namespace
 }  // namespace Generators

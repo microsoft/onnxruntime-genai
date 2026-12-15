@@ -7,11 +7,13 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 
 #include <gtest/gtest.h>
 
 #include "config.h"
 #include "engine_test_helpers.h"
+#include "models/session_options.h"
 
 namespace Generators::test {
 
@@ -66,6 +68,43 @@ TEST(SessionOptionPathsTest, OtherConfigEntriesAreAppliedAsWritten) {
             std::optional<std::string>{"1"});
 }
 
+TEST(SessionOptionPathsTest, ClampMoeOffloadCpuThreadsHandlesBoundsAndSpecialValues) {
+  EXPECT_EQ(ClampMoeOffloadCpuThreads("20", 8), "8");
+  EXPECT_EQ(ClampMoeOffloadCpuThreads("20", 20), "20");
+  EXPECT_EQ(ClampMoeOffloadCpuThreads("12", 24), "12");
+  EXPECT_EQ(ClampMoeOffloadCpuThreads(" 20 ", 8), "8");
+  EXPECT_EQ(ClampMoeOffloadCpuThreads("20", 0), "20");
+  EXPECT_EQ(ClampMoeOffloadCpuThreads("0", 8), "0");
+  EXPECT_EQ(ClampMoeOffloadCpuThreads("-4", 8), "-4");
+  EXPECT_EQ(ClampMoeOffloadCpuThreads("auto", 8), "auto");
+  EXPECT_EQ(ClampMoeOffloadCpuThreads("20x", 8), "20x");
+  EXPECT_EQ(ClampMoeOffloadCpuThreads("", 8), "");
+}
+
+TEST(SessionOptionPathsTest, MoeOffloadCpuThreadsIsClampedToHardwareConcurrency) {
+  const unsigned int hw = std::thread::hardware_concurrency();
+  if (hw == 0) GTEST_SKIP() << "hardware_concurrency() returned 0";
+
+  auto config = CreateConfig(GetOrtEnv(), MODEL_PATH "engine/dummy-decoder");
+  OverlayConfig(*config, R"({"model":{"decoder":{"session_options":{"session.moe.offload.cpu_threads":"999999"}}}})");
+  auto model = CreateModel(GetOrtEnv(), std::move(config));
+
+  EXPECT_EQ(ReadSessionConfigEntry(*model->GetSessionOptions(""), "session.moe.offload.cpu_threads"),
+            std::optional<std::string>{std::to_string(hw)});
+}
+
+TEST(SessionOptionPathsTest, MoeOffloadCpuThreadsWithinHardwareConcurrencyIsPreserved) {
+  const unsigned int hw = std::thread::hardware_concurrency();
+  if (hw == 0) GTEST_SKIP() << "hardware_concurrency() returned 0";
+
+  auto config = CreateConfig(GetOrtEnv(), MODEL_PATH "engine/dummy-decoder");
+  OverlayConfig(*config, R"({"model":{"decoder":{"session_options":{"session.moe.offload.cpu_threads":"1"}}}})");
+  auto model = CreateModel(GetOrtEnv(), std::move(config));
+
+  EXPECT_EQ(ReadSessionConfigEntry(*model->GetSessionOptions(""), "session.moe.offload.cpu_threads"),
+            std::optional<std::string>{"1"});
+}
+
 #if USE_CUDA
 namespace {
 
@@ -113,6 +152,16 @@ TEST(SessionOptionPathsTest, RuntimeProfileLeavesTheOtherEntriesAsConfigured) {
   EXPECT_EQ(ReadSessionConfigEntry(session_options, kEpContextFilePath),
             UnderModelDirectory(*model, "ctx/base.onnx"));
   EXPECT_EQ(ReadSessionConfigEntry(session_options, "session.disable_prepacking"), std::optional<std::string>{"1"});
+}
+
+TEST(SessionOptionPathsTest, RuntimeProfileMoeOffloadCpuThreadsIsClamped) {
+  const unsigned int hw = std::thread::hardware_concurrency();
+  if (hw == 0) GTEST_SKIP() << "hardware_concurrency() returned 0";
+
+  auto model = LoadCudaModelWithProfile("", R"({"session.moe.offload.cpu_threads":"999999"})");
+
+  EXPECT_EQ(ReadSessionConfigEntry(*model->GetSessionOptions(""), "session.moe.offload.cpu_threads"),
+            std::optional<std::string>{std::to_string(hw)});
 }
 #endif
 
