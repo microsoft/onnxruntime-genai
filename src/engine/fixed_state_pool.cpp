@@ -1829,6 +1829,7 @@ void FixedStatePool::PrepareCommit(FixedStateReservation& reservation) {
   // indexer keys are append-only and remain bounded by separately double-buffered lengths, so data
   // written past the committed length is not visible before publication.
   try {
+    const bool flushed_replay = !impl_->deferred_replay.empty();
     impl_->FlushDeferredReplay();
     auto& views = *storage.views;
     std::vector<StateUpdateReplayDesc> replay_descriptors;
@@ -1975,7 +1976,10 @@ void FixedStatePool::PrepareCommit(FixedStateReservation& reservation) {
         });
       }
     }
-    impl_->device->Synchronize();
+    if (!storage.uses_direct_bindings || impl_->device->GetType() != DeviceType::CUDA ||
+        flushed_replay) {
+      impl_->device->Synchronize();
+    }
     // The replay reads only this step's inputs and captured updates, which stay untouched until the
     // next reservation, and writes only inactive banks. It is launched by the next pool operation
     // (see FlushDeferredReplay) so the device runs it while the host prepares that step.

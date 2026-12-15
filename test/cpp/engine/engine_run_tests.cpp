@@ -3309,6 +3309,47 @@ TEST_F(EngineRunTest, SpeculativeMinimumPersistsCpuMasksForDeviceBackedRows) {
   }
 }
 
+TEST_F(EngineRunTest, SpeculativeArgmaxOnlyRunsForGreedyDrafts) {
+  CountingCudaDevice inputs;
+  struct RestoreInputDevice {
+    Model& model;
+    DeviceInterface* original;
+    ~RestoreInputDevice() { model.p_device_inputs_ = original; }
+  } restore{*model_, model_->p_device_inputs_};
+  model_->p_device_inputs_ = &inputs;
+  const int32_t eos = EosToken(*model_);
+  for (int scenario = 0; scenario < 4; ++scenario) {
+    SCOPED_TRACE(scenario);
+    auto engine = MakeDoublesEngine(model_, /*capacity=*/8, eos == 5 ? 6 : 5);
+    engine.cache->SetMaxDraftTokensPerStep(2);
+    auto first_options = scenario == 2 ? TurnOptions{} : SampledTurnOptions();
+    auto second_options = scenario == 0 ? SampledTurnOptions() : TurnOptions{};
+    auto first = CreateRequestWithPrompt(engine.engine, Prompt(10), first_options);
+    auto second = CreateRequestWithPrompt(engine.engine, Prompt(20), second_options);
+    std::array<EngineEvent, 2> prefill;
+    ASSERT_EQ(engine.engine->Run(prefill), 2u);
+    first->SetDraftTokens(std::vector<int32_t>{11, 12});
+    if (scenario != 3)
+      second->SetDraftTokens(std::vector<int32_t>{14});
+    engine.executor->SetVerifyRowTokens(
+        scenario == 3 ? std::vector<int32_t>{11, 21, 22, 14}
+                      : std::vector<int32_t>{11, 21, 22, 14, 25});
+    const auto argmax_before = inputs.state->host_argmax_calls;
+    std::array<EngineEvent, 4> events;
+    ASSERT_EQ(engine.engine->Run(events), scenario == 3 ? 3u : 4u);
+    EXPECT_EQ(inputs.state->host_argmax_calls - argmax_before,
+              scenario == 1 || scenario == 2 ? 1u : 0u);
+    EXPECT_EQ(events[0].request, first);
+    EXPECT_EQ(events[0].token, 11);
+    EXPECT_EQ(events[1].request, first);
+    EXPECT_EQ(events[1].token, 21);
+    EXPECT_EQ(events[2].request, second);
+    EXPECT_EQ(events[2].token, 14);
+    if (scenario != 3)
+      EXPECT_EQ(events[3].token, 25);
+  }
+}
+
 TEST_F(EngineRunTest, SampledSpeculativeRunKeepsAcceptedPrefixAndCorrection) {
   const int32_t eos = EosToken(*model_);
   const int32_t filler = eos == 5 ? 6 : 5;

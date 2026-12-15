@@ -15,24 +15,28 @@
 namespace Generators {
 
 struct ModelType {
+  inline static bool IsQwen4Graph(const std::string& model_type) {
+    return model_type == "qwen4_graph" || model_type == "qwen4_flash_graph" || model_type == "qwen38_flash_graph";
+  }
+
   inline static bool IsLLM(const std::string& model_type) {
     if (model_type == "nemotron_bolt")
       return true;
     // Large-language model (LLM)
-    static constexpr std::array<std::string_view, 39> LLM = {"bailing", "bailing_hybrid", "chatglm", "decoder", "ernie4_5", "gemma", "gemma2", "gemma3_text", "gemma3_vl_text", "gemma4_text", "gpt2", "gptoss", "granite", "granitemoehybrid", "hunyuandensev1", "internlm2", "lfm2", "lfm2_audio_text", "lfm2_moe", "lfm2_vl_text", "lfm3", "llama", "mistral", "mistral3_text", "nemotron", "olmo", "phi", "phimoe", "phi3", "phi3small", "qwen2", "qwen2_5_vl_text", "qwen3", "qwen3_vl_text", "qwen3_5_moe_text", "qwen3_5_text", "qwen4_exp_text", "qwen38_flash_graph", "smollm3"};
+    static constexpr std::array<std::string_view, 43> LLM = {"bailing", "bailing_hybrid", "chatglm", "decoder", "ernie4_5", "gemma", "gemma2", "gemma3_text", "gemma3_vl_text", "gemma4_text", "gpt2", "gptoss", "granite", "granitemoehybrid", "hunyuandensev1", "inkling2_loop_text", "inkling2_text", "internlm2", "lfm2", "lfm2_audio_text", "lfm2_moe", "lfm2_vl_text", "lfm3", "llama", "mistral", "mistral3_text", "nemotron", "olmo", "phi", "phimoe", "phi3", "phi3small", "qwen2", "qwen2_5_vl_text", "qwen3", "qwen3_vl_text", "qwen3_5_moe_text", "qwen3_5_text", "qwen4_exp_text", "qwen4_graph", "qwen4_flash_graph", "qwen38_flash_graph", "smollm3"};
     return std::find(LLM.begin(), LLM.end(), model_type) != LLM.end();
   }
 
   inline static bool IsVLM(const std::string& model_type) {
     // Vision-language model (VLM)
-    static constexpr std::array<std::string_view, 14> VLM = {"bailing_moe_v3_vl", "fara", "gemma3", "lfm2_vl", "lfm3_vl", "mistral3", "nemotron_parse", "phi3v", "qwen2_5_vl", "qwen3_vl", "qwen3_5", "qwen3_5_moe", "qwen4_exp", "videochat_flash_qwen"};
+    static constexpr std::array<std::string_view, 15> VLM = {"bailing_moe_v3_vl", "fara", "gemma3", "lfm2_vl", "lfm3_vl", "llava", "mistral3", "nemotron_parse", "phi3v", "qwen2_5_vl", "qwen3_vl", "qwen3_5", "qwen3_5_moe", "qwen4_exp", "videochat_flash_qwen"};
     return std::find(VLM.begin(), VLM.end(), model_type) != VLM.end();
   }
 
   inline static bool IsALM(const std::string& model_type) {
-    // Audio-language model (ALM): audio in, text out. "lfm2_audio" runs the multi-modal pipeline
-    // (speech encoder -> embedding -> LFM2 decoder), "whisper" its own encoder-decoder model.
-    static constexpr std::array<std::string_view, 2> ALM = {"lfm2_audio", "whisper"};
+    // Audio-language model (ALM): audio in, text out. "lfm2_audio" and "lfm3_audio" run the multi-modal
+    // pipeline (speech encoder -> embedding -> decoder), "whisper" its own encoder-decoder model.
+    static constexpr std::array<std::string_view, 3> ALM = {"lfm2_audio", "lfm3_audio", "whisper"};
     return std::find(ALM.begin(), ALM.end(), model_type) != ALM.end();
   }
 

@@ -32,8 +32,7 @@ inline float GetSparseTokenProbability(std::span<const int32_t> indices,
 inline int32_t SampleSparseToken(std::span<const int32_t> indices,
                                  std::span<const float> probs,
                                  std::mt19937& rng) {
-  std::discrete_distribution<int> distribution(probs.begin(), probs.end());
-  return indices[static_cast<size_t>(distribution(rng))];
+  return SampleCategoricalToken(indices, probs, rng);
 }
 
 inline int32_t SampleCorrectionToken(std::span<const int32_t> target_indices,

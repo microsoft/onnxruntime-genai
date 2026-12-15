@@ -5,6 +5,7 @@
 // Portions of this file consist of AI generated content.
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <climits>
 #include <cstdint>
 #include <filesystem>
@@ -38,13 +39,14 @@
 #include "generator/generators.h"
 #include "../search.h"
 #include "../tracing.h"
+#include "../engine/kv_cache_plan.h"
 #include "model.h"
 #include "threadpool.h"
 #include "runtime_profiles.h"
 #include "model_package.h"
 #include "gpt.h"
 #include "decoder_only.h"
-#include "qwen38_graph.h"
+#include "qwen4_graph.h"
 #include "speculative_decoding.h"
 #include "whisper.h"
 #include "parakeet.h"
@@ -55,7 +57,7 @@
 #include "lfm2.h"
 #include "marian.h"
 #include "decoder_only_pipeline.h"
-#include "qwen38_graph_plane.h"
+#include "qwen4_graph_plane.h"
 #include "qwen_vl_model.h"
 #include "ep/amdgpu/interface.h"
 #include "ep/dml/interface.h"
@@ -72,9 +74,10 @@ constexpr const char* kOrtSessionOptionsModelExternalInitializersFileFolderPath 
     "session.model_external_initializers_file_folder_path";
 constexpr const char* kOrtSessionOptionEpContextFilePath = "ep.context_file_path";
 
+// One device copy of a file range, shared by the shared initializer descriptors and shared GGUF mappings that name
+// those bytes (see GetOrUploadSharedInitializer). Each session binds its own view of it, with its graph's shape.
 struct SharedInitializerEntry {
   DeviceSpan<uint8_t> device_data;
-  std::unique_ptr<OrtValue> shared_view;
 };
 
 std::mutex g_shared_initializers_mutex;
@@ -559,6 +562,55 @@ std::string SharedInitializerFileIdentity(const fs::path& path) {
 #endif
 }
 
+// Returns the copy of `length` bytes at `offset` in the file `file_identity` names, as `data_type`, in the memory
+// `memory_info` describes, uploading `read_bytes()` to `device` if no live model holds one. The key is the bytes and
+// where they live, not a shape: graphs that view one range differently (e.g. an embedding table [vocab, hidden / 2]
+// tied to a MatMulNBits LM head [vocab, blocks, block_bytes]) share one copy, as do a shared initializer descriptor and
+// a shared GGUF mapping of the same tensor.
+uint64_t ParseStrictUnsignedDecimal(std::string_view value, std::string_view field_name,
+                                    const std::string& initializer_name) {
+  if (value.empty()) {
+    throw std::runtime_error("Invalid shared initializer " + std::string{field_name} + " for '" +
+                             initializer_name + "': value must not be empty.");
+  }
+  uint64_t parsed = 0;
+  const char* begin = value.data();
+  const char* end = begin + value.size();
+  const auto [ptr, ec] = std::from_chars(begin, end, parsed, 10);
+  if (ec != std::errc{} || ptr != end) {
+    throw std::runtime_error("Invalid shared initializer " + std::string{field_name} + " '" +
+                             std::string{value} + "' for '" + initializer_name +
+                             "': expected an unsigned base-10 integer.");
+  }
+  return parsed;
+}
+
+template <typename ReadBytes>
+std::shared_ptr<SharedInitializerEntry> GetOrUploadSharedInitializer(
+    const std::string& file_identity, uint64_t offset, size_t length, ONNXTensorElementDataType data_type,
+    const OrtMemoryInfo& memory_info, DeviceInterface& device, ReadBytes read_bytes) {
+  // ~Model closes the global DML allocator while shared entries (possibly held by other models) are still alive.
+  if (device.GetType() == DeviceType::DML) {
+    throw std::runtime_error("Shared initializers are not supported on DML.");
+  }
+  std::ostringstream key;
+  key << file_identity << ':' << offset << ':' << length << ':' << static_cast<int>(data_type) << ':'
+      << memory_info.GetAllocatorName() << ':' << memory_info.GetDeviceType() << ':' << memory_info.GetDeviceId();
+
+  std::lock_guard lock{g_shared_initializers_mutex};
+  if (auto it = g_shared_initializers.find(key.str()); it != g_shared_initializers.end()) {
+    if (auto entry = it->second.lock()) {
+      return entry;
+    }
+  }
+  const std::span<const uint8_t> bytes = read_bytes();
+  auto entry = std::make_shared<SharedInitializerEntry>();
+  entry->device_data = device.Allocate<uint8_t>(length);
+  entry->device_data.CopyFromCpu(bytes);
+  g_shared_initializers[key.str()] = entry;
+  return entry;
+}
+
 std::mutex g_gguf_files_mutex;
 std::unordered_map<std::string, std::weak_ptr<GgufFileEntry>> g_gguf_files;
 
@@ -863,15 +915,10 @@ void EnsureDeviceOrtInit(DeviceInterface& device, const Config& config) {
   Config::ProviderOptions init_session_provider_options{provider_name, {}};
 
   // Look up the user-supplied provider options entry for this provider (if any),
-  // then let the EP shape the trivial-model init session options. Most EPs use
-  // the default no-op; WebGPU forwards global/singleton options and QNN injects
-  // the QnnHtpShared allocator gating option.
-  const auto& user_provider_options_list = config.model.decoder.session_options.provider_options;
-  const auto user_provider_options_it = std::find_if(
-      user_provider_options_list.begin(), user_provider_options_list.end(),
-      [&provider_name](const Config::ProviderOptions& po) { return po.name == provider_name; });
+  // preferring decoder session_options only while that provider is active there
+  // and falling back to encoder session_options for hybrid encoder-decoder models.
   const Config::ProviderOptions* user_provider_options =
-      user_provider_options_it != user_provider_options_list.end() ? &*user_provider_options_it : nullptr;
+      FindInitSessionProviderOptions(config, provider_name);
   if (user_provider_options)
     init_session_provider_options.device_filtering_options = user_provider_options->device_filtering_options;
 
@@ -1074,70 +1121,97 @@ Model::Model(std::unique_ptr<Config> config) : config_{std::move(config)} {
 }
 
 void Model::AddSharedInitializers() {
-  if (config_->memory_assets_only_ && !config_->model.decoder.shared_initializers.empty()) {
+  AddSharedInitializers(config_->model.decoder.shared_initializers, *session_options_, *p_device_);
+}
+
+void Model::AddSharedInitializers(const std::vector<Config::Model::SharedInitializer>& initializers,
+                                  OrtSessionOptions& session_options, DeviceInterface& device) {
+  if (initializers.empty()) {
+    return;
+  }
+  if (config_->memory_assets_only_) {
     throw std::runtime_error("Memory-only loading does not support shared initializer descriptors.");
   }
+  // ~Model closes the global DML allocator while shared entries (possibly held by other models) are still alive.
+  if (device.GetType() == DeviceType::DML) {
+    throw std::runtime_error("Shared initializers are not supported on DML.");
+  }
 
-  for (const auto& initializer : config_->model.decoder.shared_initializers) {
+  for (const auto& initializer : initializers) {
     if (initializer.name.empty() || initializer.data_file.empty() || initializer.length.empty() ||
         initializer.shape.empty() || initializer.data_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED) {
       throw std::runtime_error("Invalid shared initializer metadata for '" + initializer.name + "'.");
     }
 
+    ValidateConfigPath(initializer.data_file, "shared_initializers.data_file");
     const fs::path data_path = config_->ResolvePath(initializer.data_file);
     const std::string data_path_string = data_path.string();
-    const uint64_t offset = initializer.offset.empty() ? 0 : std::stoull(initializer.offset);
-    const size_t length = static_cast<size_t>(std::stoull(initializer.length));
+    const uint64_t offset =
+        initializer.offset.empty() ? 0 : ParseStrictUnsignedDecimal(initializer.offset, "offset", initializer.name);
+    const uint64_t length_u64 = ParseStrictUnsignedDecimal(initializer.length, "length", initializer.name);
+    if (offset > static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max())) {
+      throw std::runtime_error("Shared initializer offset out of range for '" + initializer.name + "'.");
+    }
+    if (length_u64 > std::numeric_limits<size_t>::max() ||
+        length_u64 > static_cast<uint64_t>(std::numeric_limits<std::streamsize>::max())) {
+      throw std::runtime_error("Shared initializer length out of range for '" + initializer.name + "'.");
+    }
+    const size_t length = static_cast<size_t>(length_u64);
     const auto data_type = static_cast<ONNXTensorElementDataType>(initializer.data_type);
-    // Generic CPU-backed providers need not expose device-only memory metadata.
-    auto memory_info = p_device_->GetType() == DeviceType::CPU
+    // Generic CPU-backed providers (including OpenVINO, which allocates via the CPU interface) need not expose
+    // device-only memory metadata.
+    auto memory_info = (device.GetType() == DeviceType::CPU || device.GetType() == DeviceType::OpenVINO)
                            ? OrtMemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault)
-                           : p_device_->GetMemoryInfo();
+                           : device.GetMemoryInfo();
 
-    std::ostringstream key;
-    key << SharedInitializerFileIdentity(data_path) << ':' << offset << ':' << length << ':'
-        << initializer.data_type << ':'
-        << memory_info->GetAllocatorName() << ':'
-        << memory_info->GetDeviceType() << ':' << memory_info->GetDeviceId();
-    for (int64_t dimension : initializer.shape) {
-      key << ':' << dimension;
-    }
+    std::vector<uint8_t> bytes;
+    auto entry = GetOrUploadSharedInitializer(
+        SharedInitializerFileIdentity(data_path), offset, length, data_type, *memory_info, device,
+        [&]() -> std::span<const uint8_t> {
+          // Opened by the path's wide form on Windows: the UTF-8 string would be read in the ANSI code page, which
+          // fails for a model under a non-ASCII directory (e.g. a user profile).
+          std::ifstream input = data_path.open(std::ios::binary | std::ios::ate);
+          if (!input) {
+            throw std::runtime_error("Failed to open shared initializer data file: " + data_path_string);
+          }
+          const std::streampos end_pos = input.tellg();
+          if (end_pos < 0) {
+            throw std::runtime_error("Failed to determine size of shared initializer data file: " + data_path_string);
+          }
+          const uint64_t file_size = static_cast<uint64_t>(end_pos);
+          if (offset > file_size || length > file_size - offset) {
+            throw std::runtime_error("Shared initializer '" + initializer.name + "' range [" + std::to_string(offset) +
+                                     ", " + std::to_string(offset) + "+" + std::to_string(length) +
+                                     ") exceeds file size (" + std::to_string(file_size) + " bytes) of " +
+                                     data_path_string);
+          }
+          input.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+          if (!input) {
+            throw std::runtime_error("Failed to seek to shared initializer '" + initializer.name + "' in " +
+                                     data_path_string);
+          }
+          bytes.resize(length);
+          if (length > 0) {
+            input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(length));
+            if (input.gcount() != static_cast<std::streamsize>(length)) {
+              throw std::runtime_error("Failed to read shared initializer '" + initializer.name + "' from " +
+                                       data_path_string);
+            }
+          }
+          return bytes;
+        });
 
-    std::shared_ptr<SharedInitializerEntry> entry;
-    {
-      std::lock_guard lock{g_shared_initializers_mutex};
-      if (auto it = g_shared_initializers.find(key.str()); it != g_shared_initializers.end()) {
-        entry = it->second.lock();
-      }
-
-      if (!entry) {
-        std::ifstream input{data_path_string, std::ios::binary};
-        if (!input) {
-          throw std::runtime_error("Failed to open shared initializer data file: " + data_path_string);
-        }
-        input.seekg(static_cast<std::streamoff>(offset));
-        std::vector<uint8_t> bytes(length);
-        input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(length));
-        if (input.gcount() != static_cast<std::streamsize>(length)) {
-          throw std::runtime_error("Failed to read shared initializer '" + initializer.name + "' from " +
-                                   data_path_string);
-        }
-
-        entry = std::make_shared<SharedInitializerEntry>();
-        entry->device_data = p_device_->Allocate<uint8_t>(length);
-        entry->device_data.CopyFromCpu(bytes);
-        entry->shared_view = OrtValue::CreateTensor(
-            *memory_info, entry->device_data.Span().data(), length, initializer.shape, data_type);
-        g_shared_initializers[key.str()] = entry;
-      }
-    }
-
-    session_options_->AddInitializer(initializer.name.c_str(), *entry->shared_view);
+    // ORT keeps a pointer to the view, so it lives as long as the model, like the buffer it points into.
+    auto view = OrtValue::CreateTensor(
+        *memory_info, entry->device_data.Span().data(), length, initializer.shape, data_type);
+    session_options.AddInitializer(initializer.name.c_str(), *view);
+    shared_initializer_views_.push_back(std::move(view));
     shared_initializer_entries_.push_back(std::move(entry));
   }
 }
 
-void Model::AddGgufInitializers(OrtSessionOptions& session_options) {
+void Model::AddGgufInitializers(OrtSessionOptions& session_options,
+                                const std::unordered_set<std::string>* filter_onnx_names) {
   auto gguf_cfg = config_->model.decoder.gguf_initializers;
   if (!gguf_cfg.config_file.empty()) {
     if (config_->memory_assets_only_) {
@@ -1189,7 +1263,7 @@ void Model::AddGgufInitializers(OrtSessionOptions& session_options) {
     }
   }
 
-  auto cpu_memory_info = OrtMemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeCPU);
+  auto cpu_memory_info = OrtMemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeDefault);
   std::vector<std::string> ext_names;
   ext_names.reserve(gguf_cfg.tensors.size());
   std::vector<std::unique_ptr<OrtValue>> ext_values;
@@ -1198,6 +1272,9 @@ void Model::AddGgufInitializers(OrtSessionOptions& session_options) {
   for (const auto& mapping : gguf_cfg.tensors) {
     if (mapping.onnx_name.empty() || mapping.gguf_name.empty()) {
       throw std::runtime_error("Invalid GGUF tensor mapping: onnx_name and gguf_name must be non-empty.");
+    }
+    if (filter_onnx_names != nullptr && filter_onnx_names->find(mapping.onnx_name) == filter_onnx_names->end()) {
+      continue;
     }
     const GgufFileEntry* matched_file = nullptr;
     const GgufTensorInfo* matched_info = nullptr;
@@ -1253,49 +1330,91 @@ void Model::AddGgufInitializers(OrtSessionOptions& session_options) {
     ext_values.push_back(std::move(cpu_view));
 
     const bool share_tensor = mapping.has_share ? mapping.share : gguf_cfg.share;
-    if (share_tensor && p_device_ && p_device_->GetType() != DeviceType::CPU) {
+    if (share_tensor && p_device_ && p_device_->GetType() != DeviceType::CPU &&
+        p_device_->GetType() != DeviceType::OpenVINO) {
       // ~Model closes the global DML allocator while these entries (possibly held by other models) are still alive.
       if (p_device_->GetType() == DeviceType::DML) {
         throw std::runtime_error("GGUF initializer '" + mapping.onnx_name +
                                  "' cannot use \"share\": true because device sharing is not supported on DML.");
       }
       auto memory_info = p_device_->GetMemoryInfo();
-      std::ostringstream key;
-      key << matched_file->identity << ':' << tensor.data_offset << ':' << tensor.n_bytes << ':'
-          << static_cast<int>(data_type) << ':' << memory_info->GetAllocatorName() << ':'
-          << memory_info->GetDeviceType() << ':' << memory_info->GetDeviceId();
-      for (int64_t dimension : shape) {
-        key << ':' << dimension;
-      }
-
-      std::shared_ptr<SharedInitializerEntry> shared_entry;
-      {
-        std::lock_guard lock{g_shared_initializers_mutex};
-        if (auto it = g_shared_initializers.find(key.str()); it != g_shared_initializers.end()) {
-          shared_entry = it->second.lock();
-        }
-        if (!shared_entry) {
-          shared_entry = std::make_shared<SharedInitializerEntry>();
-          shared_entry->device_data = p_device_->Allocate<uint8_t>(tensor.n_bytes);
-          // Uploads straight from the mapped file; device buffers keep no host staging copy afterwards.
-          shared_entry->device_data.CopyFromCpu(
-              std::span<const uint8_t>(static_cast<const uint8_t*>(tensor_ptr), tensor.n_bytes));
-          shared_entry->shared_view = OrtValue::CreateTensor(
-              *memory_info, shared_entry->device_data.Span().data(), tensor.n_bytes, shape, data_type);
-          g_shared_initializers[key.str()] = shared_entry;
-        }
-      }
-      session_options.AddInitializer(mapping.onnx_name.c_str(), *shared_entry->shared_view);
+      // Uploads straight from the mapped file; device buffers keep no host staging copy afterwards.
+      auto shared_entry = GetOrUploadSharedInitializer(
+          matched_file->identity, tensor.data_offset, tensor.n_bytes, data_type, *memory_info, *p_device_, [&] {
+            return std::span<const uint8_t>(static_cast<const uint8_t*>(tensor_ptr), tensor.n_bytes);
+          });
+      // Binds its own view: a descriptor or another mapping may have uploaded these bytes with another shape.
+      auto view = OrtValue::CreateTensor(
+          *memory_info, shared_entry->device_data.Span().data(), tensor.n_bytes, shape, data_type);
+      session_options.AddInitializer(mapping.onnx_name.c_str(), *view);
+      shared_initializer_views_.push_back(std::move(view));
       gguf_shared_device_data_.push_back(shared_entry->device_data);
       shared_initializer_entries_.push_back(std::move(shared_entry));
     }
   }
 
   session_options.AddConfigEntry("session.use_external_initializer_file_buffers_directly", "1");
-  session_options.AddExternalInitializers(ext_names, ext_values);
+  if (!ext_names.empty()) {
+    session_options.AddExternalInitializers(ext_names, ext_values);
+  }
   for (auto& value : ext_values) {
     gguf_external_values_.push_back(std::move(value));
   }
+}
+
+std::unordered_map<std::string, uint64_t> Model::GetGgufInitializerByteSizes() const {
+  std::unordered_map<std::string, uint64_t> sizes;
+  auto gguf_cfg = config_->model.decoder.gguf_initializers;
+  if (!gguf_cfg.config_file.empty()) {
+    if (config_->memory_assets_only_) return sizes;
+    const fs::path cfg_path = config_->ResolvePath(gguf_cfg.config_file);
+    Config::Model::GgufInitializers loaded;
+    LoadGgufInitializersConfig(cfg_path, loaded);
+    loaded.files.insert(loaded.files.end(), gguf_cfg.files.begin(), gguf_cfg.files.end());
+    loaded.tensors.insert(loaded.tensors.end(), gguf_cfg.tensors.begin(), gguf_cfg.tensors.end());
+    gguf_cfg = std::move(loaded);
+  }
+  if (gguf_cfg.tensors.empty() || config_->memory_assets_only_) return sizes;
+
+  std::unordered_map<std::string, std::shared_ptr<GgufFileEntry>> opened_files;
+  std::vector<std::shared_ptr<GgufFileEntry>> ordered_files;
+  auto open_file = [&](const std::string& rel_file) -> std::shared_ptr<GgufFileEntry> {
+    if (auto it = opened_files.find(rel_file); it != opened_files.end()) return it->second;
+    auto entry = GetOrOpenGgufFile(config_->ResolvePath(rel_file));
+    opened_files.emplace(rel_file, entry);
+    return entry;
+  };
+  for (const auto& f : gguf_cfg.files) {
+    auto entry = open_file(f);
+    if (std::find(ordered_files.begin(), ordered_files.end(), entry) == ordered_files.end()) {
+      ordered_files.push_back(std::move(entry));
+    }
+  }
+  sizes.reserve(gguf_cfg.tensors.size());
+  for (const auto& mapping : gguf_cfg.tensors) {
+    if (mapping.onnx_name.empty() || mapping.gguf_name.empty()) continue;
+    const GgufFileEntry* matched_file = nullptr;
+    const GgufTensorInfo* matched_info = nullptr;
+    if (!mapping.file.empty()) {
+      auto file_entry = open_file(mapping.file);
+      if (auto it = file_entry->tensors.find(mapping.gguf_name); it != file_entry->tensors.end()) {
+        matched_file = file_entry.get();
+        matched_info = &it->second;
+      }
+    } else {
+      for (const auto& file_entry : ordered_files) {
+        if (auto it = file_entry->tensors.find(mapping.gguf_name); it != file_entry->tensors.end()) {
+          matched_file = file_entry.get();
+          matched_info = &it->second;
+          break;
+        }
+      }
+    }
+    if (matched_file && matched_info) {
+      sizes[mapping.onnx_name] = static_cast<uint64_t>(matched_file->Resolve(*matched_info).n_bytes);
+    }
+  }
+  return sizes;
 }
 
 Model::~Model() {
@@ -1322,6 +1441,7 @@ Model::~Model() {
     session_options_.reset();
     gguf_external_values_.clear();
     gguf_shared_device_data_.clear();
+    shared_initializer_views_.clear();
     shared_initializer_entries_.clear();
     CloseAMDGPUInterface();
   }
@@ -1577,52 +1697,79 @@ DeviceInterface* Model::CreateSessionOptionsFromConfig(
 }
 
 void Model::CreateSessionOptions() {
-  session_options_ = OrtSessionOptions::Create();
+  // Start the CUDA EP from the graph-capture switch that IsGraphCaptureEnabled reports for the decoder.
+  SyncCudaGraphProviderOption(config_->model.decoder.session_options);
+  const auto appended_cuda_graph = GetCudaGraphProviderOption(config_->model.decoder.session_options);
 
-  CreateSessionOptionsFromConfig(config_->model.decoder.session_options,
-                                 *session_options_,
-                                 true,    // is_primary_session_options
-                                 false,   // disable_graph_capture
-                                 false,   // cloned_from_parent
-                                 false);  // append_providers. Note: providers are only appended to the main options after
-                                          //                         (potentially) cloning it for the pipeline models.
+  const auto build_session_options = [this]() {
+    session_options_ = OrtSessionOptions::Create();
+    pipeline_session_options_.clear();
 
-  for (auto& pipeline_model : config_->model.decoder.pipeline) {
-    if (pipeline_model.session_options.has_value()) {
-      Config::SessionOptions session_options = *pipeline_model.session_options;
-      if (pipeline_model.inherit_session_options) {
-        // Update config ProviderOptions for pipeline model with values from top-level options
-        InheritParentProviderOptions(config_->model.decoder.session_options.provider_options,
-                                     session_options.provider_options);
+    CreateSessionOptionsFromConfig(config_->model.decoder.session_options,
+                                   *session_options_,
+                                   true,    // is_primary_session_options
+                                   false,   // disable_graph_capture
+                                   false,   // cloned_from_parent
+                                   false);  // append_providers. Note: providers are only appended to the main options
+                                            //                    after (potentially) cloning it for the pipeline models.
+
+    for (auto& pipeline_model : config_->model.decoder.pipeline) {
+      if (pipeline_model.session_options.has_value()) {
+        Config::SessionOptions session_options = *pipeline_model.session_options;
+        if (pipeline_model.inherit_session_options) {
+          // Update config ProviderOptions for pipeline model with values from top-level options
+          InheritParentProviderOptions(config_->model.decoder.session_options.provider_options,
+                                       session_options.provider_options);
+        }
+
+        // When inheriting, clone the main OrtSessionOptions to use as the base, then overlay the options explicitly
+        // set for this pipeline model on top of it. Otherwise start from a fresh set of options.
+        auto emplaced = pipeline_model.inherit_session_options
+                            ? pipeline_session_options_.emplace(pipeline_model.model_id, session_options_->Clone())
+                            : pipeline_session_options_.emplace(pipeline_model.model_id, OrtSessionOptions::Create());
+        CreateSessionOptionsFromConfig(session_options,
+                                       *emplaced.first->second,
+                                       false,  // is_primary_session_options
+                                       false,  // disable_graph_capture
+                                       pipeline_model.inherit_session_options,
+                                       true);  // append_providers
       }
-
-      // When inheriting, clone the main OrtSessionOptions to use as the base, then overlay the options explicitly set
-      // for this pipeline model on top of it. Otherwise start from a fresh set of options.
-      auto emplaced = pipeline_model.inherit_session_options
-                          ? pipeline_session_options_.emplace(pipeline_model.model_id, session_options_->Clone())
-                          : pipeline_session_options_.emplace(pipeline_model.model_id, OrtSessionOptions::Create());
-      CreateSessionOptionsFromConfig(session_options,
-                                     *emplaced.first->second,
-                                     false,  // is_primary_session_options
-                                     false,  // disable_graph_capture
-                                     pipeline_model.inherit_session_options,
-                                     true);  // append_providers
     }
-  }
 
-  // Append providers to the main session options only after cloning it for pipeline components, so that inheriting
-  // components do not get the top level providers appended twice.
-  AppendSessionProviders(*this, config_->model.decoder.session_options, *session_options_, true);
+    // Append providers to the main session options only after cloning it for pipeline components, so that inheriting
+    // components do not get the top level providers appended twice.
+    AppendSessionProviders(*this, config_->model.decoder.session_options, *session_options_, true);
 
-  // Fallback to CPU if no provider specific interface was set
-  if (!p_device_)
-    p_device_ = GetDeviceInterface(DeviceType::CPU);
+    // Fallback to CPU if no provider specific interface was set
+    if (!p_device_)
+      p_device_ = GetDeviceInterface(DeviceType::CPU);
+  };
+  build_session_options();
 
   // The runtime profile merges its session options into the decoder config entries, updating an entry in place or
   // appending a new one. Apply only the entries it changed or added to the primary session options, resolved like the
   // rest of the config. Replaying the others would undo that resolution and the provider setup above.
   const auto entries_before_profile = config_->model.decoder.session_options.config_entries;
   ApplyRuntimeProfileForSelectedDevice(*config_, *p_device_);
+  bool kv_cache_entries_added = false;
+  if (config_->model.decoder.kv_cache.has_value()) {
+    const auto kv_entries = BuildKvCacheFormatSessionEntries(*config_);
+    auto& target = config_->model.decoder.session_options.config_entries;
+    for (const auto& entry : kv_entries) {
+      auto it = std::find_if(target.begin(), target.end(),
+                             [&](const Config::NamedString& existing) { return existing.first == entry.first; });
+      if (it == target.end()) {
+        target.push_back(entry);
+        kv_cache_entries_added = true;
+      }
+    }
+  }
+  if (kv_cache_entries_added ||
+      GetCudaGraphProviderOption(config_->model.decoder.session_options) != appended_cuda_graph) {
+    // Rebuild inheriting pipeline options with generated cache entries and let the CUDA EP see the profile's capture
+    // setting when appended. Replay the profile's entries below so they retain precedence over provider setup.
+    build_session_options();
+  }
   const auto& entries = config_->model.decoder.session_options.config_entries;
   for (size_t i = 0; i < entries.size(); ++i) {
     if (i >= entries_before_profile.size() || entries[i] != entries_before_profile[i]) {
@@ -1700,6 +1847,14 @@ std::unique_ptr<OrtSession> Model::CreateSession(OrtEnv& ort_env, const std::str
     ModelStateManifest::ResolveDisabledIndexerCapacity(
         config_->model.decoder, decoder_session_info);
     ModelStateManifest{config_->model.decoder}.ValidateSession(decoder_session_info);
+  }
+
+  if (config_->model.decoder.kv_cache.has_value() &&
+      config_->model.decoder.pipeline.empty() &&
+      model_filename == config_->model.decoder.filename) {
+    SessionInfo decoder_session_info;
+    decoder_session_info.Add(*session);
+    ValidateEffectiveKvCacheLayouts(*config_, decoder_session_info);
   }
 
   return session;
@@ -1782,8 +1937,8 @@ std::shared_ptr<Model> CreateModel(OrtEnv& ort_env, std::unique_ptr<Config> conf
     return std::make_shared<LFM2_Model>(std::move(config), ort_env);
   if (config->model.type == "gpt2")
     return std::make_shared<Gpt_Model>(std::move(config), ort_env);
-  if (config->model.type == "qwen38_flash_graph")
-    return std::make_shared<Qwen38GraphModel>(std::move(config), ort_env);
+  if (ModelType::IsQwen4Graph(config->model.type))
+    return std::make_shared<Qwen4GraphModel>(std::move(config), ort_env);
   if (text_only)
     return std::make_shared<DecoderOnly_Model>(std::move(config), ort_env);
   if (ModelType::IsVLM(config->model.type) && config->engine.dynamic_batching) {
@@ -1798,7 +1953,7 @@ std::shared_ptr<Model> CreateModel(OrtEnv& ort_env, std::unique_ptr<Config> conf
     return std::make_shared<MoonshineStreamingModel>(std::move(config), ort_env);
   if (ModelType::IsTDT(config->model.type))
     return std::make_shared<ParakeetTdtModel>(std::move(config), ort_env);
-  if (config->model.type == "lfm2_audio")
+  if (config->model.type == "lfm2_audio" || config->model.type == "lfm3_audio")
     return std::make_shared<MultiModalLanguageModel>(std::move(config), ort_env, /*vision=*/false, /*speech=*/true);
   if (ModelType::IsALM(config->model.type))
     return std::make_shared<WhisperModel>(std::move(config), ort_env);
