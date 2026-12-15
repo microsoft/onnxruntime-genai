@@ -240,6 +240,9 @@ std::optional<std::vector<std::string>> ReadQwen4OnnxOutputNames(const std::file
 // integer `head_rows` attribute.
 std::optional<int64_t> ReadQwen4OnnxSpeculativePrefixCommitHeadRows(const std::filesystem::path& model_file);
 bool Qwen4OnnxPrefixCommitUsesActiveRows(const std::filesystem::path& model_file);
+bool Qwen4OnnxPrefixCommitUsesActiveRows(std::span<const std::byte> model_bytes);
+// Reads the whole model file so a session can be created from exactly the bytes whose attributes were inspected.
+std::vector<std::byte> ReadQwen4ModelFileBytes(const std::filesystem::path& model_file);
 
 // Throws std::runtime_error if a fold target's `SpeculativePrefixCommit` node declares a `head_rows` attribute that does not
 // match the target's inferred `verify_rows`.
@@ -972,7 +975,7 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   };
 
   void BuildTarget();
-  void ConfigureActiveVerifyRows(bool is_session_recreation);
+  void ConfigureActiveVerifyRows();
   void ClearActiveVerifyRowsAsync();
   void BuildStage0Target();
   void BuildHead();
@@ -1107,6 +1110,7 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   static constexpr int kDefaultFullGpuVerifyRowCostMilli = 50;
   int active_rows_cost_milli_{0};
   bool active_rows_inflight_{false};
+  bool log_live_batch_runs_{false};
   using RegisterHostReadyFn = int (*)(const void* input, const uint32_t* ready);
   struct UnregisterHostReady {
     RegisterHostReadyFn set{};
@@ -1415,7 +1419,7 @@ struct Qwen4GraphModel : Model {
   void PoisonExecutionContext() noexcept { context_healthy_.store(false); }
   bool IsExecutionContextHealthy() const noexcept { return context_healthy_.load(); }
   const BackendCapabilities& ResolvedBackendCapabilities() const noexcept { return resolved_capabilities_; }
-  bool TargetCommitUsesActiveRows(bool is_session_recreation) const;
+  bool TargetCommitUsesActiveRows() const noexcept { return target_commit_uses_active_rows_; }
 
   // The CPU embedding table that PrepRow gathers rows from (data is null when the model has none; see embed_mapping_).
   Qwen4EmbeddingTable EmbeddingTable() const;
@@ -1469,6 +1473,10 @@ struct Qwen4GraphModel : Model {
   void InitializeDecodeState(bool is_session_recreation = false);
   void RecreateCapturedSessions();
   void ValidateTargetKvCacheLayouts() const;
+  // Creates the single-GPU target session and records the SpeculativePrefixCommit opt-in of the exact graph it loaded.
+  std::unique_ptr<OrtSession> CreateTargetSession(OrtEnv& ort_env, const std::string& filename,
+                                                  bool is_session_recreation);
+  bool target_commit_uses_active_rows_{false};
   std::string target_filename_, head_s1_filename_, head_s2_filename_, head_r2_filename_;
   std::atomic<bool> leased_{false};
   std::atomic<bool> context_healthy_{true};

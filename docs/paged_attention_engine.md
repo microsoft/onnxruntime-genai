@@ -129,6 +129,10 @@ request fits below the previously mapped block count. Target and DSpark pools bo
 before reusing that count. Failed mapping cleanup is fatal, not retryable capacity pressure:
 the pool retains each allocation's handle and mapped/unmapped cleanup phase until release
 succeeds. Teardown can retry a handle release without unmapping its address twice.
+When cleanup fails, the Engine stops using that pool: later growth, tail pins, and resets
+throw instead of mapping more pages, so the Engine must be closed. Closing the Engine retries
+the release; any pages the driver still refuses to unmap keep the elastic reclaim target in
+effect for the lifetime of the device's coordinator, because that VRAM is still in use.
 
 Elastic reclaim-floor reductions and pool removal take the same device-wide lease as mapping,
 so expert memory cannot expand into memory another pool is still mapping. Target-empty

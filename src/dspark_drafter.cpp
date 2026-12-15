@@ -13,10 +13,15 @@ namespace Generators {
 DsparkVmmCachePool::~DsparkVmmCachePool() {
   ClearTargetEmptyCallback();
   // Free physical VMM pages before unregistering from ElasticKvMoeCoordinator so reclaimed MoE slabs
-  // immediately observe the released VRAM.
+  // immediately observe the released VRAM. Pages the driver refuses to unmap stay counted.
+  bool pages_released = true;
+  for (auto& vc : vmm_caches_) {
+    vc.ReleaseAll();
+    pages_released = pages_released && !vc.Valid();
+  }
   vmm_caches_.clear();
   if (elastic_coordinator_ && registered_with_coordinator_) {
-    elastic_coordinator_->UnregisterPool(this);
+    elastic_coordinator_->UnregisterPool(this, pages_released);
   }
 }
 

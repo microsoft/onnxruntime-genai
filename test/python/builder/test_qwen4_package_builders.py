@@ -3076,6 +3076,48 @@ def test_offline_bank_reuse_preserves_fingerprints_and_rejects_unverifiable_chec
     assert snapshot(out) == before
 
 
+def test_fresh_export_writes_target_and_draft_tables_with_lookahead_rows(builders, tmp_path, monkeypatch):
+    gb, rope = builders.gb, builders.rope
+    hf_dir, df_dir = write_qwen4_checkpoint_configs(tmp_path)
+    arch = gb.TargetArchSpec.from_hf_dir(hf_dir, df_dir)
+    df_arch = gb.DFlashArchSpec.from_hf_dir(df_dir)
+    rows = rope.ContextCapacity(256).positional_rows
+    assert rows == 256 + 16
+
+    class FakeCheckpoint:
+        def __init__(self, *_):
+            pass
+
+        def read_tensor(self, name):
+            if name.endswith(".base_kernel"):
+                return torch.zeros(2, 2, df_arch.num_conv_groups, df_arch.conv_group_size)
+            return torch.zeros(2, 2)
+
+    def fake_quant(weight, **_):
+        return torch.zeros(1, dtype=torch.uint8), torch.zeros(1, dtype=torch.bfloat16)
+
+    monkeypatch.setattr(gb, "CheckpointTensorLoader", FakeCheckpoint)
+    out = tmp_path / "fresh"
+    out.mkdir()
+    locations, _ = gb.build_target_non_qmoe_from_hf(
+        FakeCheckpoint(), out, fake_quant, max_rotary_rows=rows, rope_config=rope.DEFAULT_ROPE, arch=arch
+    )
+    embed = {"location": "embedding.onnx.data", "offset": 0, "length": 2, "dtype": TensorProto.BFLOAT16, "dims": [1]}
+    shared = {
+        "model.embed_tokens.weight": embed,
+        "model.embed_tokens.weight.row_scales": embed,
+        **{name: locations[name] for name in ("lm_head.weight_t.qweight", "lm_head.weight_t.scales")},
+    }
+    locations.update(gb.build_dflash2_from_hf(df_dir, out, shared, fake_quant, max_position=rows, dflash_arch=df_arch))
+    gb.save_bank_metadata_to_dir(
+        out, locations, {}, rope.position_config(rope.DEFAULT_ROPE, rows, rows, None, df_arch.rope_theta)
+    )
+
+    # validate_reused_positions compares every row of the exported bytes with the reference RoPE values.
+    positions = rope.validate_reused_positions(out, locations)
+    assert positions["target_rows"] == positions["draft_rows"] == rows
+
+
 def test_base_pkg_recovers_qwen4_arch_from_package(builders, tmp_path):
     gb, pkg = builders.gb, builders.pkg
     hf_dir, df_dir = write_qwen4_checkpoint_configs(tmp_path)

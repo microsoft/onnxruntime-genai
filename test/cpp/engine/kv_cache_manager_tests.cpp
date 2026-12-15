@@ -12,6 +12,7 @@
 #include "../../../src/config.h"
 #include "../../../src/engine/kv_cache_plan.h"
 #include "../../../src/engine/paged_key_value_cache.h"
+#include "../../../src/models/onnxruntime_api.h"
 #include "engine_test_helpers.h"
 
 namespace Generators {
@@ -287,6 +288,36 @@ TEST(KvCachePlanTest, StrictFormatChecksTheLayoutTheSessionDeclares) {
   // Non-strict formats accept ORT's fallback to the exported layout.
   cfg.model.decoder.kv_cache->format.strict = false;
   EXPECT_EQ(EffectiveLayoutError(cfg, untransformed), "");
+}
+
+TEST(KvCachePlanTest, SessionEntriesRequireCacheInputsOnlyForNamedLayers) {
+  const auto session_error = [](const Config& cfg, const FakeKvMetadata& metadata) {
+    auto options = OrtSessionOptions::Create();
+    for (const auto& [key, value] : BuildKvCacheFormatSessionEntries(cfg)) {
+      options->AddConfigEntry(key.c_str(), value.c_str());
+    }
+    try {
+      ValidateEffectiveKvCacheLayouts(cfg, metadata, PagedKeyValueLayerIds(cfg), *options);
+    } catch (const std::runtime_error& error) {
+      return std::string{error.what()};
+    }
+    return std::string{};
+  };
+  Config cfg = MakeFormatConfig(2);
+  FakeKvMetadata layer0_only;
+  AddTransformedK8v4Layer(layer0_only, 0);
+
+  // A rule by kind writes a per-layer entry for every full layer, but layer 1 was never named.
+  cfg.model.decoder.kv_cache->format.overrides = {MakeOverride({}, "full")};
+  cfg.model.decoder.kv_cache->format.overrides[0].preset = "k8v4";
+  EXPECT_EQ(session_error(cfg, layer0_only), "");
+
+  // Naming layer 1 still requires its cache input.
+  cfg.model.decoder.kv_cache->format.overrides = {MakeOverride({0, 1})};
+  cfg.model.decoder.kv_cache->format.overrides[0].preset = "k8v4";
+  EXPECT_NE(session_error(cfg, layer0_only).find("selects layer 1, but the decoder session has no KV cache input"),
+            std::string::npos)
+      << session_error(cfg, layer0_only);
 }
 
 TEST(KvCachePlanTest, DecoderPartitionsValidateOnlyTheirOwnLayers) {

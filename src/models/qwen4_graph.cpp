@@ -1211,11 +1211,25 @@ std::optional<std::vector<Qwen4KvCacheLayerFormat>> ReadQwen4OnnxKvCacheLayerFor
   return ReadQwen4OnnxKvCacheLayerFormatsFromStream(stream, static_cast<uint64_t>(model_bytes.size()));
 }
 
-static bool Qwen4OnnxPrefixCommitUsesActiveRows(std::span<const std::byte> model_bytes) {
+bool Qwen4OnnxPrefixCommitUsesActiveRows(std::span<const std::byte> model_bytes) {
   if (model_bytes.empty()) return false;
   MemoryReadBuf buf(reinterpret_cast<const char*>(model_bytes.data()), model_bytes.size());
   std::istream stream(&buf);
   return ReadQwen4OnnxPrefixCommitAttribute(stream, model_bytes.size(), "use_active_verify_rows") == 1;
+}
+
+std::vector<std::byte> ReadQwen4ModelFileBytes(const std::filesystem::path& model_file) {
+  std::ifstream file(model_file, std::ios::binary);
+  if (!file) throw std::runtime_error("qwen4_graph: cannot open target graph " + model_file.string());
+  file.seekg(0, std::ios::end);
+  const std::streamoff size = file.tellg();
+  if (!file || size <= 0) throw std::runtime_error("qwen4_graph: cannot read target graph " + model_file.string());
+  std::vector<std::byte> bytes(static_cast<size_t>(size));
+  file.seekg(0, std::ios::beg);
+  if (!file.read(reinterpret_cast<char*>(bytes.data()), size)) {
+    throw std::runtime_error("qwen4_graph: cannot read target graph " + model_file.string());
+  }
+  return bytes;
 }
 
 int64_t ResolveQwen4GraphKvCapacity(const std::vector<Qwen4CacheInput>& inputs) {
@@ -1462,7 +1476,7 @@ void Qwen4GraphEngine::Initialize(bool is_session_recreation) {
   ple_register_seconds = SecondsSince(ple_start);
   ple_staged_ = (ple_->params.pad_ & QWEN4_PLANE_PLE_STAGED) != 0;
   BuildTarget();
-  ConfigureActiveVerifyRows(is_session_recreation);
+  ConfigureActiveVerifyRows();
   params_dev_ = PlaneBuffer(plane_, sizeof(Qwen4PleParams), stream_);
   plane_.Check(plane_.memcpy_h2d(params_dev_.data(), &ple_->params, sizeof(Qwen4PleParams), stream_), "PLE params");
   SyncStream();  // ple_->params stays alive; the copy above is complete once the stream drains
@@ -1679,6 +1693,8 @@ void Qwen4GraphEngine::Initialize(bool is_session_recreation) {
   if (const std::string fail = GetQwen4Env("TEST_FAIL_AFTER_WARMUP"); fail == "1") {
     throw std::runtime_error("qwen4_graph: injected initialization failure after warmup");
   }
+  // Set after warmup so only live target runs are reported.
+  log_live_batch_runs_ = GetQwen4Env("TEST_LOG_BATCH_TARGET_RUNS") == "1";
   if (PrefixCachingEnabled()) DescribeState();
   if (g_log.enabled)
     Log("qwen4_graph") << "engine ready: ple register " << ple_register_seconds << " s, warmup " << warmup_seconds
@@ -2025,13 +2041,13 @@ std::optional<Qwen4ActiveVerifyRowPolicy> ResolveQwen4ActiveVerifyRowPolicy(
   return Qwen4ActiveVerifyRowPolicy{floor_rows, margin, automatic || margin > 0 ? verify_rows : floor_rows};
 }
 
-void Qwen4GraphEngine::ConfigureActiveVerifyRows(bool is_session_recreation) {
+void Qwen4GraphEngine::ConfigureActiveVerifyRows() {
   active_verify_rows_ = 0;
   active_rows_floor_ = 0;
   active_rows_margin_ = 0;
   active_rows_inflight_ = false;
   if (!fold_ || max_batch_ != 1 || verify_rows_ <= 3 || model_.config_->model.dflash2.filename.empty() ||
-      !Qwen4PlaneSupportsActiveVerifyRows(plane_) || !model_.TargetCommitUsesActiveRows(is_session_recreation)) {
+      !Qwen4PlaneSupportsActiveVerifyRows(plane_) || !model_.TargetCommitUsesActiveRows()) {
     return;
   }
   const bool offload_enabled =
@@ -5217,6 +5233,11 @@ void Qwen4GraphEngine::EnqueueBatchDecode(std::span<const size_t> active_slots) 
       if (active[s]) mask |= Qwen4SlotBit(static_cast<size_t>(s));
     }
     RunTarget(d, nullptr, mask);
+    if (log_live_batch_runs_ && g_log.enabled) {
+      Log("qwen4_graph") << "live target run: first_slot=" << first << " slots=" << batch
+                         << " active_mask=" << mask << " status_count=" << d.status_count
+                         << " single_slot_status_count=" << status_count_ << std::endl;
+    }
     if (async_prep.job) {
       plane_.Check(plane_.finish_fold_async(std::exchange(async_prep.job, nullptr)), "finish the staged fold rows");
     }
@@ -7341,8 +7362,10 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
       session_target_ = OrtSession::Create(ort_env, stage1_model_bytes_.data(), stage1_model_bytes_.size(),
                                            session_options_.get());
     }
+    target_commit_uses_active_rows_ =
+        Qwen4OnnxPrefixCommitUsesActiveRows(std::span<const std::byte>{stage1_model_bytes_});
   } else {
-    session_target_ = CreateSession(ort_env, target_filename, session_options_.get());
+    session_target_ = CreateTargetSession(ort_env, target_filename, false);
   }
   session_info_.Add(*session_target_);
   ValidateTargetKvCacheLayouts();
@@ -7506,8 +7529,10 @@ void Qwen4GraphModel::RecreateCapturedSessions() {
         session_target_ = OrtSession::Create(env, stage1_model_bytes_.data(), stage1_model_bytes_.size(),
                                              session_options_.get());
       }
+      target_commit_uses_active_rows_ =
+          Qwen4OnnxPrefixCommitUsesActiveRows(std::span<const std::byte>{stage1_model_bytes_});
     } else {
-      session_target_ = CreateSession(env, target_filename_, session_options_.get(), true);
+      session_target_ = CreateTargetSession(env, target_filename_, true);
     }
     ValidateTargetKvCacheLayouts();
     if (head_session_options_) {
@@ -7542,15 +7567,23 @@ void Qwen4GraphModel::ValidateTargetKvCacheLayouts() const {
   validate(*session_target_, false);
 }
 
-bool Qwen4GraphModel::TargetCommitUsesActiveRows(bool is_session_recreation) const {
-  if (dual_gpu_)
-    return Qwen4OnnxPrefixCommitUsesActiveRows(std::span<const std::byte>{stage1_model_bytes_});
-  if (const auto graph = config_->model_data_spans_.find(target_filename_);
-      (config_->memory_assets_only_ || !is_session_recreation) && graph != config_->model_data_spans_.end()) {
-    return Qwen4OnnxPrefixCommitUsesActiveRows(graph->second);
+std::unique_ptr<OrtSession> Qwen4GraphModel::CreateTargetSession(OrtEnv& ort_env, const std::string& filename,
+                                                                  bool is_session_recreation) {
+  if (const auto graph = config_->model_data_spans_.find(filename);
+      graph != config_->model_data_spans_.end() && (config_->memory_assets_only_ || !is_session_recreation)) {
+    target_commit_uses_active_rows_ = Qwen4OnnxPrefixCommitUsesActiveRows(graph->second);
+    return CreateSession(ort_env, filename, session_options_.get(), is_session_recreation);
   }
-  return !config_->memory_assets_only_ &&
-         Qwen4OnnxPrefixCommitUsesActiveRows(std::filesystem::path{config_->config_path.string()} / target_filename_);
+  if (config_->memory_assets_only_) {
+    target_commit_uses_active_rows_ = false;
+    return CreateSession(ort_env, filename, session_options_.get(), is_session_recreation);
+  }
+  // Read the graph once and load the session from those bytes, so a file replaced after the session loaded cannot
+  // change the setting this session runs with.
+  const auto bytes = ReadQwen4ModelFileBytes(std::filesystem::path{config_->config_path.string()} / filename);
+  auto session = CreateSession(ort_env, filename, session_options_.get(), is_session_recreation, bytes);
+  target_commit_uses_active_rows_ = Qwen4OnnxPrefixCommitUsesActiveRows(std::span<const std::byte>{bytes});
+  return session;
 }
 
 Qwen4EmbeddingTable Qwen4GraphModel::EmbeddingTable() const {

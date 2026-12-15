@@ -1236,6 +1236,16 @@ TEST(Qwen4ActiveVerifyRowsTest, RequiresSelectedGraphToOptInToActiveRowCommits) 
   EXPECT_FALSE(Qwen4OnnxPrefixCommitUsesActiveRows(write_graph("disabled.onnx", opt_in(0))));
   EXPECT_TRUE(Qwen4OnnxPrefixCommitUsesActiveRows(write_graph("fresh.onnx", opt_in(1))));
 
+  // The session is created from the bytes whose setting was read: replacing the file after the load does not change
+  // the loaded graph's setting, and a recreated session reads the replacement.
+  const auto swapped = write_graph("swapped.onnx", opt_in(1));
+  const auto loaded = ReadQwen4ModelFileBytes(swapped);
+  write_graph("swapped.onnx", opt_in(0));
+  EXPECT_TRUE(Qwen4OnnxPrefixCommitUsesActiveRows(std::span<const std::byte>{loaded}));
+  const auto recreated = ReadQwen4ModelFileBytes(swapped);
+  EXPECT_FALSE(Qwen4OnnxPrefixCommitUsesActiveRows(std::span<const std::byte>{recreated}));
+  EXPECT_THROW(ReadQwen4ModelFileBytes(dir / "missing.onnx"), std::runtime_error);
+
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
 }
