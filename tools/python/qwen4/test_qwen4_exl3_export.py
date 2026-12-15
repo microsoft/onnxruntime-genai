@@ -12,9 +12,12 @@ import onnx
 from onnx import TensorProto, helper
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from qwen38_flash_next import build_package_exl3
-from qwen38_flash_next.build_package_exl3 import (
+from qwen4 import build_package_exl3
+from qwen4.build_package_exl3 import (
+    FLASH_NEXT_ARCH,
     MUL1,
+    QWEN4_35B_ARCH,
+    ConsolidatedBlobWriter,
     Exl3Checkpoint,
     GraphRewriter,
     SmallWeights,
@@ -22,7 +25,11 @@ from qwen38_flash_next.build_package_exl3 import (
     decode_exl3_trellis,
     exl3_type,
     fwht_blocks,
+    infer_merged_proj_layers,
     moe_slab_row_bytes,
+    parse_ple_assets,
+    rewrite_pool,
+    validate_checkpoint,
 )
 
 
@@ -130,17 +137,56 @@ class Exl3ExporterHelpersTest(unittest.TestCase):
         np.testing.assert_allclose(got, expected, rtol=2e-4, atol=2e-5)
 
     def test_small_weights_accept_bf16_and_f32_names(self):
-        cp = SimpleNamespace(read=lambda _: np.arange(6, dtype=np.float32).reshape(2, 3),
-                             dequant=lambda _: np.arange(6, dtype=np.float32).reshape(2, 3))
+        def fake_read(name):
+            if name.endswith("in_proj_a.weight"):
+                return np.full((2, 3), 1.0, dtype=np.float32)
+            if name.endswith("in_proj_b.weight"):
+                return np.full((2, 3), 2.0, dtype=np.float32)
+            return np.arange(6, dtype=np.float32).reshape(2, 3)
+
+        cp = SimpleNamespace(read=fake_read, dequant=lambda _: np.arange(6, dtype=np.float32).reshape(2, 3))
         weights = SmallWeights(cp, Path("."))
         for name in ("linear_attn.alpha.weight_t", "linear_attn.beta.weight_t", "self_attn.indexer_qk.weight_t"):
             plain = weights.value("model.layers.0." + name)
             self.assertIsNotNone(plain)
             np.testing.assert_array_equal(plain, weights.value("model.layers.0." + name + ".f32"))
+            np.testing.assert_array_equal(plain, weights.value("model.layers.0." + name + ".bf16"))
+        ab = weights.value("model.layers.0.linear_attn.ab_fused.weight_t.bf16")
+        self.assertEqual(ab.shape, (3, 4))
+        np.testing.assert_array_equal(ab[:, :2], np.full((3, 2), 2.0, dtype=np.float32))
+        np.testing.assert_array_equal(ab[:, 2:], np.full((3, 2), 1.0, dtype=np.float32))
+        v = weights.value("model.layers.3.self_attn.v.rc5_deq.fp16")
+        self.assertIsNotNone(v)
+        np.testing.assert_array_equal(v, np.arange(6, dtype=np.float32).reshape(2, 3))
+
+    def test_validate_checkpoint_accepts_flash_next_and_qwen4_35b(self):
+        for arch in (FLASH_NEXT_ARCH, QWEN4_35B_ARCH):
+            cp = SimpleNamespace(config={"text_config": dict(arch),
+                                         "quantization_config": {"quant_method": "exl3", "codebook": "mul1"}})
+            self.assertEqual(validate_checkpoint(cp), arch)
+
+    def test_infer_merged_proj_layers_and_linear_source_trellis(self):
+        nodes = [
+            helper.make_node("RouterGateUpProj", ["v_model.layers.0.mlp_hyper_connection.PreMix", "merged_proj.1.weight_t"],
+                             ["r0", "s0"], domain="com.microsoft"),
+            helper.make_node("RouterGateUpProj", ["v_model.layers.1.mlp_hyper_connection.PreMix", "merged_proj.4.weight_t"],
+                             ["r1", "s1"], domain="com.microsoft"),
+        ]
+        model = helper.make_model(helper.make_graph(nodes, "g", [], []))
+        self.assertEqual(infer_merged_proj_layers(model, 40), {1: 0, 4: 1})
+        self.assertEqual(GraphRewriter._linear_source("lm_head.trellis"), "lm_head")
+        self.assertEqual(
+            GraphRewriter._linear_source("model.layers.3.self_attn.q_proj.trellis"),
+            "model.language_model.layers.3.self_attn.q_proj",
+        )
+        self.assertEqual(
+            GraphRewriter._linear_source("model.layers.1.ple.key_proj.trellis"),
+            "model.language_model.layers.1.ple.key_proj",
+        )
 
     def test_only_template_rotary_caches_may_reuse_small_blob(self):
-        def model_with(name):
-            tensor = build_package_exl3.make_ext_init(name, "gguf_small_weights.data", 0, 4, TensorProto.FLOAT, [1])
+        def model_with(name, loc="gguf_small_weights.data"):
+            tensor = build_package_exl3.make_ext_init(name, loc, 0, 4, TensorProto.FLOAT, [1])
             return helper.make_model(helper.make_graph([helper.make_node("Identity", [name], ["y"])], "g", [], [], [tensor]))
 
         rewriter = GraphRewriter(SimpleNamespace(), None)
@@ -148,16 +194,104 @@ class Exl3ExporterHelpersTest(unittest.TestCase):
             model = model_with(name)
             inits = rewriter.rewrite(model, target=True)
             self.assertEqual(inits[name].external_data[0].value, "gguf_small_weights.data")
-        with self.assertRaisesRegex(ValueError, "no checkpoint mapping"):
-            rewriter.rewrite(model_with("model.layers.0.unknown"), target=True)
+        for loc in ("gguf_small_weights.data", "model.onnx.data"):
+            with self.assertRaisesRegex(ValueError, "no checkpoint mapping"):
+                rewriter.rewrite(model_with("model.layers.0.unknown", loc=loc), target=True)
+
+    def test_consolidated_rewrite_copies_caches_and_rewrites_matmul_nbits_shared_down(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base, out = root / "base", root / "out"
+            base.mkdir()
+            out.mkdir()
+            cache_bytes = np.array([1.5, -2.0], dtype=np.float32).tobytes()
+            (base / "model.onnx.data").write_bytes(cache_bytes)
+            cache_t = build_package_exl3.make_ext_init(
+                "model.rotary_emb.cos_cache", "model.onnx.data", 0, len(cache_bytes), TensorProto.FLOAT, [2]
+            )
+            qw_t = build_package_exl3.make_ext_init(
+                "model.layers.0.mlp.shared_expert.down_proj.qweight", "model.onnx.data", 0, 4, TensorProto.UINT8, [1]
+            )
+            sc_t = build_package_exl3.make_ext_init(
+                "model.layers.0.mlp.shared_expert.down_proj.scales", "model.onnx.data", 0, 4, TensorProto.BFLOAT16, [1]
+            )
+            nodes = [
+                helper.make_node("Identity", ["model.rotary_emb.cos_cache"], ["c"]),
+                helper.make_node(
+                    "MatMulNBits",
+                    ["x", qw_t.name, sc_t.name],
+                    ["y"],
+                    name="model/layers.0/mlp/shared_down/MatMulNBits",
+                    domain="com.microsoft",
+                    K=128,
+                    N=128,
+                    bits=8,
+                    block_size=32,
+                    weight_prepacked=1,
+                ),
+            ]
+            model = helper.make_model(helper.make_graph(nodes, "g", [], [], [cache_t, qw_t, sc_t]))
+            src = "model.language_model.layers.0.mlp.shared_expert.down_proj"
+            trellis_raw = np.zeros(128 * 112, dtype=np.uint8)
+            cp = SimpleNamespace(
+                quant={"tensor_storage": {src: {"quant_format": "exl3", "bits_per_weight": 7}}},
+                exl3=lambda s: (7.0, 128, 128),
+                raw=lambda s: trellis_raw,
+                read=lambda s: np.ones(128, dtype=np.float32),
+            )
+            writer = ConsolidatedBlobWriter(out, "model.onnx.data")
+            try:
+                rewriter = GraphRewriter(cp, writer, consolidate=True, base_pkg=base)
+                inits = rewriter.rewrite(model, target=True)
+            finally:
+                writer.close()
+            self.assertEqual(model.graph.node[1].op_type, "MatMulPacked")
+            self.assertNotIn(qw_t.name, inits)
+            self.assertIn(src + ".trellis", inits)
+            self.assertEqual(
+                {e.key: e.value for e in inits["model.rotary_emb.cos_cache"].external_data}["location"],
+                "model.onnx.data",
+            )
+            self.assertEqual(rewriter.counts["exl3_7"], 1)
+
+    def test_parse_ple_assets_and_rewrite_pool(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base, out = root / "base", root / "out"
+            base.mkdir()
+            out.mkdir()
+            (base / "ple_iq4_nl.data").write_bytes(b"0")
+            (base / "ple_table.txt").write_text("qwen38_ple_table 1\nshard ple_iq4_nl.data 0 10\nshard ple_iq4_nl.data 16 10\n")
+            self.assertEqual(parse_ple_assets(base), ["ple_iq4_nl.data"])
+
+            (base / "weights_pool.txt").write_text(
+                "qwen38_weights_pool 1\n"
+                "pool 0 1 0 8 1 2 model.onnx.data\n"
+                "pool 4 2 8 16 2 4 4 model.onnx.data\n"
+                "session target model.rotary_emb.cos_cache 0\n"
+                "session target lm_head.trellis 4\n"
+            )
+            cos = build_package_exl3.make_ext_init("model.rotary_emb.cos_cache", "model.onnx.data", 65536, 8, TensorProto.FLOAT, [2])
+            head = build_package_exl3.make_ext_init("lm_head.trellis", "model.onnx.data", 131072, 32, TensorProto.UINT8, [4, 8])
+            rewrite_pool(base, out, {cos.name: cos, head.name: head}, lm_head=head)
+            lines = (out / "weights_pool.txt").read_text().splitlines()
+            self.assertEqual(lines[0], "qwen4_weights_pool 1")
+            self.assertEqual(lines[1], "pool 0 1 65536 8 1 2 model.onnx.data")
+            self.assertEqual(lines[2], "pool 4 2 131072 32 2 4 8 model.onnx.data")
 
     def test_rejects_fp16_qsa_template_projections(self):
-        for name in ("v.rc5_deq", "kv.weight_t", "qkv.weight_t", "o_proj.weight_t"):
+        for name in ("kv.weight_t", "qkv.weight_t", "o_proj.weight_t"):
             weight = "model.layers.3.self_attn." + name + ".fp16"
             model = helper.make_model(helper.make_graph([helper.make_node("MatMul", ["x", weight], ["y"])],
                                                          "g", [], []))
             with self.subTest(weight=weight), self.assertRaisesRegex(ValueError, "FP16 QSA template"):
                 build_package_exl3.validate_template_projections(model)
+        # Per-layer dequantized v.rc5_deq.fp16 is supported and regenerated from EXL3 v_proj.
+        v_model = helper.make_model(
+            helper.make_graph([helper.make_node("MatMul", ["x", "model.layers.3.self_attn.v.rc5_deq.fp16"], ["y"])],
+                              "g", [], [])
+        )
+        build_package_exl3.validate_template_projections(v_model)
 
     def test_sampling_validation_does_not_replace_existing_package(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -177,7 +311,7 @@ class Exl3ExporterHelpersTest(unittest.TestCase):
             (source / "generation_config.json").write_text('{"do_sample":false}')
             cp = SimpleNamespace(config={}, shards=[])
             with unittest.mock.patch.object(build_package_exl3, "Exl3Checkpoint", return_value=cp), \
-                 unittest.mock.patch.object(build_package_exl3, "validate_checkpoint"):
+                 unittest.mock.patch.object(build_package_exl3, "validate_checkpoint", return_value=FLASH_NEXT_ARCH):
                 with self.assertRaisesRegex(ValueError, "does not enable sampling"):
                     build_package_exl3.build(source, base, out, sampling=True)
                 self.assertEqual(sentinel.read_text(), "unchanged")
@@ -195,18 +329,22 @@ class Exl3ExporterHelpersTest(unittest.TestCase):
                 d.mkdir()
             sentinel = out / "keep"
             sentinel.write_text("unchanged")
-            for name in ("dflash2.onnx", "embedding.onnx", "weights_pool.txt", "engram.gguf", "dflash2.onnx.data"):
+            empty = helper.make_model(helper.make_graph([], "g", [], []))
+            for name in ("dflash2.onnx", "embedding.onnx"):
+                onnx.save(empty, base / name)
+            for name in ("weights_pool.txt", "engram.gguf"):
                 (base / name).write_bytes(b"")
             (base / "genai_config.json").write_text('{"model":{"eos_token_id":1}}')
             (base / "ple_table.txt").write_text("engram.gguf")
-            # A --consolidate-data-files template has model.onnx.data instead of attn_consts.data.
-            onnx.save(helper.make_model(helper.make_graph([], "g", [], [])), base / "model.onnx")
+            # Missing referenced external data must fail before replacing out.
+            onnx.save(empty, base / "model.onnx")
             cp = SimpleNamespace(config={}, shards=[])
             with unittest.mock.patch.object(build_package_exl3, "Exl3Checkpoint", return_value=cp), \
-                 unittest.mock.patch.object(build_package_exl3, "validate_checkpoint"):
-                with self.assertRaisesRegex(FileNotFoundError, "attn_consts.data.*consolidate-data-files"):
+                 unittest.mock.patch.object(build_package_exl3, "validate_checkpoint", return_value=FLASH_NEXT_ARCH):
+                with self.assertRaisesRegex(FileNotFoundError, "dflash2\\.onnx\\.data"):
                     build_package_exl3.build(source, base, out)
                 self.assertEqual(sentinel.read_text(), "unchanged")
+                (base / "dflash2.onnx.data").write_bytes(b"")
                 (base / "attn_consts.data").write_bytes(b"")
                 mixer = helper.make_node("GatedDeltaNetMixer", ["x"], ["y"], name="/model/layers.0/linear_attn/"
                                          "GatedDeltaNetMixer", domain="com.microsoft")

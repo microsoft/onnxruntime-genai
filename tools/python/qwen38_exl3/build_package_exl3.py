@@ -25,7 +25,7 @@ import onnx
 from onnx import TensorProto, helper
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from qwen38_flash_next.package_paths import reject_output_overlap  # noqa: E402
+from qwen4.package_paths import reject_output_overlap
 
 ALIGN_BYTES = 256
 

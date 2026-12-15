@@ -643,41 +643,44 @@ python tools/python/qwen4/build_package_gguf.py \
 
 ## 6. Exporting Native EXL3 Model Packages (`build_package_exl3.py`)
 
-`tools/python/qwen38_flash_next/build_package_exl3.py` exports a native EXL3 checkpoint (for example
-`turboderp/Qwen3.8-Flash-Next-exl3`, revision `2.68bpw_h6_ng8`) to a `qwen38_flash_graph` package with the DFlash2
-drafter. A finished `build_package_gguf.py` package is the template: it supplies the graph topology, the DFlash2 weights,
-the engram PLE table, the RoPE and indexer caches, and the runtime configuration. Every target weight comes from the
-EXL3 checkpoint:
+`tools/python/qwen4/build_package_exl3.py` exports a native EXL3 Qwen4 checkpoint (for example `Qwen4-35B-A3B-exl3` or
+`turboderp/Qwen3.8-Flash-Next-exl3`) to a `qwen4_graph` package with the DFlash2 drafter. A finished `qwen4_graph`
+package (either a consolidated package such as `cptc_var_3.1bpw_dflash2` or a GGUF package from `build_package_gguf.py`)
+is the template: it supplies the graph topology, the DFlash2 weights, the engram/PLE table, the RoPE and indexer caches,
+and the runtime configuration. Every target weight comes from the EXL3 checkpoint:
 
-The template must use `--qsa-qkv-dtype default`; FP16 QSA projection templates
-are rejected because their projections cannot currently be rewritten to EXL3.
-Templates built with `--gdn-mixer` or `--consolidate-data-files` are also rejected.
-Sampling defaults and template compatibility are checked before replacing an
-existing output package.
+Templates with fused `--gdn-mixer` layers or fused FP16 QSA projections (`kv.weight_t.fp16`, `qkv.weight_t.fp16`,
+`o_proj.weight_t.fp16`) are rejected; per-layer `v.rc5_deq.fp16` is regenerated from EXL3 `v_proj`. Sampling defaults
+and template compatibility are checked before replacing an existing output package.
 
-- Routed experts: `MoEPacked` with EXL3 type IDs, one contiguous slab per expert (trellis, `suh`, `svh`) in
-  `exl3_experts.data`. MoE offload works as for GGUF: cold experts run on the CPU (AVX2 trellis kernel when available).
-- Dense projections and the LM head: EXL3 `MatMulPacked` reading the trellis in place from the linked safetensors shards.
-- Token embedding: BF16 `GatherPacked` reading the safetensors shard in place.
-- Small weights come from the checkpoint's F16/BF16 tensors and are checked against the template values.
+- Routed experts: `MoEPacked` with EXL3 type IDs, one contiguous slab per expert (trellis, `suh`, `svh`). MoE offload
+  works as for GGUF: cold experts run on the CPU (AVX2 trellis kernel when available).
+- Dense projections (`MatMulPacked`, plus `MatMulNBits` `shared_expert.down_proj` when present) and the LM head:
+  EXL3 `MatMulPacked` (or F16 `MatMulPacked` for dense F16 PLE projections). Consolidated templates write all target
+  weights into a single 64 KiB-aligned `model.onnx.data`; non-consolidated GGUF templates read trellises in place from
+  linked safetensors shards and write `exl3_experts.data` + `exl3_small_weights.data`.
+- Token embedding & drafter: rewritten when the template uses inline `GatherPacked` / shared `lm_head` and the
+  checkpoint provides dense BF16 `embed_tokens.weight`; otherwise standalone `embedding.onnx` and dedicated
+  `dflash2.onnx` are reused directly from the template.
+- Small weights come from the checkpoint's F16/BF16 (or decoded EXL3) tensors and are checked against the template values.
 
 ```bash
-python tools/python/qwen38_flash_next/build_package_exl3.py \
-  --exl3-dir ~/models/Qwen3.8-Flash-Next-exl3_2.68bpw_h6_ng8 \
-  --base-pkg ~/models/qwen_flash_next_gguf_ud_iq3_xxs_q8_engram_fp32_fp16kv \
-  --output ~/models/qwen_flash_next_exl3_2.68bpw_dflash2
+python tools/python/qwen4/build_package_exl3.py \
+  --exl3-dir ~/models/Qwen4-35B-A3B-exl3-3.17bpw \
+  --base-pkg ~/models/Qwen4-35B-A3B-ONNX/cptc_var_3.1bpw_dflash2 \
+  --output ~/models/Qwen4-35B-A3B-ONNX/exl3_3.17bpw_dflash2
 ```
 
 The package needs an ONNX Runtime with EXL3 `GatherPacked`, `MatMulPacked`, and `MoEPacked` support.
-Dense projections may use 1..8 bpw (the `3.18bpw_h6_ng8` revision stores them at 7 bpw, type 117); routed experts
-must be 1..6, 2.5, or 3.5 bpw because `MoEPacked` does not accept types 117 and 118.
+Dense projections may use 1..8 bpw (for example 7 bpw, type 117); routed experts must be 1..6, 2.5, or 3.5 bpw because
+`MoEPacked` does not accept types 117 and 118.
 
 `--sampling` writes the checkpoint's `generation_config.json` sampling defaults (`do_sample`, `temperature`, `top_k`,
 `top_p`) into the package `search` section instead of the template's greedy settings. Parameters the file omits take
 the Hugging Face defaults (`temperature` 1.0, `top_k` 50, `top_p` 1.0).
 
-`test_qwen38_flash_exl3_export.py` checks the EXL3 type IDs, the expert slab layout, the Hadamard helper, and the trellis
-decoder against a bit-by-bit reference (`python -m unittest test_qwen38_flash_exl3_export`).
+`test_qwen4_exl3_export.py` checks the EXL3 type IDs, the expert slab layout, the Hadamard helper, and the trellis
+decoder against a bit-by-bit reference (`python -m unittest test_qwen4_exl3_export`).
 
 ## 7. Two-GPU Pipeline Execution (`pipeline_devices`)
 
