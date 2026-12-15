@@ -21,7 +21,7 @@ import re
 import shutil
 import warnings
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 import onnx_ir as ir
@@ -1701,13 +1701,26 @@ def validate_runtime_profiles(runtime_profiles: Any, generated_config: dict[str,
         model = overlay.get("model", {})
         if not isinstance(model, dict):
             raise ValueError(f"{path}.overlay.model must be an object")
-        check_fields(model, {"decoder"}, f"{path}.overlay.model")
+        check_fields(model, {"decoder", "embedding", "dflash2"}, f"{path}.overlay.model")
         decoder = model.get("decoder", {})
         if not isinstance(decoder, dict):
             raise ValueError(f"{path}.overlay.model.decoder must be an object")
         check_fields(decoder, {"filename"}, f"{path}.overlay.model.decoder")
-        if "filename" in decoder and (not isinstance(decoder["filename"], str) or not decoder["filename"]):
-            raise ValueError(f"{path}.overlay.model.decoder.filename must be a non-empty string")
+        for name in ("decoder", "embedding", "dflash2"):
+            component = model.get(name, {})
+            component_path = f"{path}.overlay.model.{name}"
+            if not isinstance(component, dict):
+                raise ValueError(f"{component_path} must be an object")
+            check_fields(component, {"filename"}, component_path)
+            if component and name not in generated_config.get("model", {}):
+                raise ValueError(f"{component_path} references absent model component '{name}'")
+            if "filename" in component:
+                filename = component["filename"]
+                if not isinstance(filename, str) or not filename:
+                    raise ValueError(f"{component_path}.filename must be a non-empty string")
+                windows_path = PureWindowsPath(filename)
+                if windows_path.drive or windows_path.root or PurePosixPath(filename).is_absolute() or ".." in windows_path.parts:
+                    raise ValueError(f"{component_path}.filename must be package-relative without '..' components")
 
         engine = overlay.get("engine", {})
         if not isinstance(engine, dict):
@@ -1749,7 +1762,7 @@ def validate_runtime_profiles(runtime_profiles: Any, generated_config: dict[str,
         except ValueError as error:
             raise ValueError(f"{path}.overlay: {error}") from error
 
-        if not (decoder or dynamic_batching or search or speculative):
+        if not (any(model.values()) or dynamic_batching or search or speculative):
             raise ValueError(f"{path}.overlay must contain at least one overlay field")
 
     for index, (minimum, maximum, minimum_free, maximum_free, integrated, profile_id) in enumerate(ranges):

@@ -3,9 +3,13 @@
 
 #include <array>
 #include <algorithm>
+#include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <limits>
+#include <optional>
 #include <random>
+#include <string>
 #include <utility>
 
 #include <gtest/gtest.h>
@@ -17,6 +21,7 @@
 #include "engine_test_helpers.h"
 #include "models/io/kv_cache.h"
 #include "models/model_state_manifest.h"
+#include "models/cpu_embedding.h"
 #include "logging.h"
 #include "dflash2_drafter.h"
 
@@ -467,6 +472,118 @@ TEST(PagedKeyValueCacheManifestTest, AllocationUsesPhysicalHeadWidth) {
     EXPECT_EQ(values.second->GetTensorTypeAndShapeInfo()->GetShape().back(), 1);
   }
 }
+
+TEST(CpuEmbeddingTest, ActualFreeMemoryMustHaveThreeGiBHeadroom) {
+  constexpr size_t gib = size_t{1} << 30;
+  EXPECT_FALSE(HasGpuEmbeddingHeadroom(0));
+  EXPECT_FALSE(HasGpuEmbeddingHeadroom(3 * gib - 1));
+  EXPECT_TRUE(HasGpuEmbeddingHeadroom(3 * gib));
+  EXPECT_TRUE(HasGpuEmbeddingHeadroom(3 * gib + 1));
+  EXPECT_FALSE(HasGpuEmbeddingHeadroom(8 * gib, /*device_budgeted=*/true));
+}
+
+#if USE_CUDA
+// Serializes a minimal ONNX graph `embeds = Gather(table, input_ids)` with a float [vocab, hidden] table.
+std::string EmbeddingGatherGraph(const std::vector<float>& table, int64_t vocab, int64_t hidden) {
+  const auto varint = [](uint64_t value) {
+    std::string out;
+    while (value >= 0x80u) {
+      out.push_back(static_cast<char>((value & 0x7fu) | 0x80u));
+      value >>= 7;
+    }
+    out.push_back(static_cast<char>(value));
+    return out;
+  };
+  const auto number = [&](uint32_t field, uint64_t value) { return varint(uint64_t{field} << 3) + varint(value); };
+  const auto bytes = [&](uint32_t field, std::string_view value) {
+    return varint((uint64_t{field} << 3) | 2u) + varint(value.size()) + std::string{value};
+  };
+  const auto value_info = [&](std::string_view name, uint64_t elem_type, bool with_hidden) {
+    std::string shape = bytes(1, bytes(2, "num_tokens"));
+    if (with_hidden) shape += bytes(1, number(1, static_cast<uint64_t>(hidden)));
+    return bytes(1, name) + bytes(2, bytes(1, number(1, elem_type) + bytes(2, shape)));
+  };
+  const std::string raw(reinterpret_cast<const char*>(table.data()), table.size() * sizeof(float));
+  const std::string initializer = number(1, static_cast<uint64_t>(vocab)) + number(1, static_cast<uint64_t>(hidden)) +
+                                  number(2, 1) + bytes(8, "table") + bytes(9, raw);
+  const std::string node = bytes(1, "table") + bytes(1, "input_ids") + bytes(2, "embeds") + bytes(4, "Gather");
+  const std::string graph = bytes(1, node) + bytes(2, "embedding") + bytes(5, initializer) +
+                            bytes(11, value_info("input_ids", 7, false)) + bytes(12, value_info("embeds", 1, true));
+  return number(1, 8) + bytes(8, number(2, 17)) + bytes(7, graph);
+}
+
+class ScopedGpuEmbeddingOverride {
+ public:
+  ScopedGpuEmbeddingOverride() {
+    if (const char* value = std::getenv("ORTGENAI_GPU_EMBEDDING")) previous_ = value;
+  }
+  ~ScopedGpuEmbeddingOverride() { Set(previous_ ? previous_->c_str() : ""); }
+  static void Set(const char* value) {
+#ifdef _WIN32
+    _putenv_s("ORTGENAI_GPU_EMBEDDING", value);
+#else
+    setenv("ORTGENAI_GPU_EMBEDDING", value, 1);
+#endif
+  }
+
+ private:
+  std::optional<std::string> previous_;
+};
+
+TEST(CpuEmbeddingTest, DeferredPromotionKeepsTheInMemoryGraphInsteadOfReloadingThePackageFile) {
+  std::shared_ptr<Model> model;
+  try {
+    model = LoadSyntheticPagedCudaModel();
+  } catch (const std::exception& error) {
+    GTEST_SKIP() << "CUDA EP unavailable: " << error.what();
+  }
+  constexpr int64_t vocab = 8;
+  constexpr int64_t hidden = 2;
+  std::vector<float> disk_table(vocab * hidden);
+  std::vector<float> memory_table(vocab * hidden);
+  for (int64_t i = 0; i < vocab * hidden; ++i) {
+    disk_table[i] = 100.0f + static_cast<float>(i);
+    memory_table[i] = static_cast<float>(i);
+  }
+  const auto dir = std::filesystem::temp_directory_path() / "ortgenai_embedding_promotion";
+  std::filesystem::create_directories(dir);
+  {
+    std::ofstream out(dir / "embedding.onnx", std::ios::binary);
+    out << EmbeddingGatherGraph(disk_table, vocab, hidden);
+  }
+  const std::string memory_graph = EmbeddingGatherGraph(memory_table, vocab, hidden);
+
+  auto& config = *model->config_;
+  config.config_path = fs::path{dir.string()};
+  config.model.decoder.hidden_size = static_cast<int>(hidden);
+  config.model.embedding.filename = "embedding.onnx";
+  config.model.embedding.inputs.input_ids = "input_ids";
+  config.model.embedding.outputs.embeddings = "embeds";
+  config.model.embedding.prefault = false;
+  config.model_data_spans_["embedding.onnx"] =
+      std::span<const std::byte>{reinterpret_cast<const std::byte*>(memory_graph.data()), memory_graph.size()};
+
+  ScopedGpuEmbeddingOverride restore_override;
+  ScopedGpuEmbeddingOverride::Set("0");
+  CpuEmbedding embedding{*model, GetOrtEnv()};
+  // Promotion is requested after construction, when caller-owned graph bytes may be gone.
+  ScopedGpuEmbeddingOverride::Set("1");
+  embedding.InitializeGpuPlacement(*model, GetOrtEnv());
+
+  Tensor output{GetDeviceInterface(DeviceType::CPU), Ort::TypeToTensorType<float>};
+  const std::array<int64_t, 2> shape{3, hidden};
+  output.CreateTensor(shape);
+  CpuEmbedding::Workspace workspace;
+  const std::array<int64_t, 3> ids{1, 4, 7};
+  embedding.Run(ids, output, workspace);
+  const float* values = output.GetData<float>();
+  EXPECT_EQ(std::vector<float>(values, values + 3 * hidden), (std::vector<float>{2, 3, 8, 9, 14, 15}));
+
+  config.model_data_spans_.erase("embedding.onnx");
+  std::error_code ignored;
+  std::filesystem::remove_all(dir, ignored);
+}
+#endif
 
 TEST(PagedKeyValueCacheManifestTest, PackedScaleCapacityUsesExactBytes) {
   constexpr size_t payload = 16 * 2 * 256 * 4 * 128;
@@ -1789,6 +1906,70 @@ TEST_P(Dflash2SnapshotEngineTest, ReusesMultiplePromptsWithFullLeasedPoolAndCanc
 
 INSTANTIATE_TEST_SUITE_P(SnapshotLimits, Dflash2SnapshotEngineTest, ::testing::Values(0u, 1u, 2u, 3u));
 
+TEST_F(Dflash2SnapshotEngineTest, SkipsDeadWindowedPrefillChunksWithoutPrefixCaching) {
+  // sliding_window=8 and block_size=4 give context_window=12, and every step prefills 4 tokens.
+  // A 20-token prompt skips [0, 4) and [4, 8), which end at window_start = 8. An 18-token prompt
+  // skips [0, 4) and trims [4, 8) to the window tail [6, 8).
+  struct Case {
+    size_t prompt_length;
+    size_t skipped_chunks;
+  };
+  const std::array<int32_t, 20> tokens{
+      5, 9, 13, 7, 8, 7, 2, 20, 4, 6, 3, 8, 2, 15, 6, 11, 12, 13, 14, 15};
+  for (const Case c : {Case{20, 2}, Case{18, 1}}) {
+    SCOPED_TRACE(c.prompt_length);
+    const std::span<const int32_t> prompt{tokens.data(), c.prompt_length};
+    // Drafter prefix checkpoints need every prefill row, so a prefix-caching run is the reference
+    // that ingests every chunk.
+    auto run = [&](bool prefix_caching, std::vector<int32_t>& output, SpeculativeStats& stats) {
+      auto model = LoadModel(true);
+      model->config_->engine.dynamic_batching->prefix_caching = prefix_caching;
+      model->config_->engine.dynamic_batching->max_scheduled_tokens = 4;
+      auto dependencies = Engine::CreateDependencies(model);
+      ASSERT_NE(dependencies.dflash2_drafter, nullptr);
+      ASSERT_EQ(dependencies.dflash2_drafter->ContextWindow(), 12u);
+      ASSERT_EQ(dependencies.dflash2_prefix_checkpoints_enabled, prefix_caching);
+      auto* drafter = dependencies.dflash2_drafter.get();
+      auto engine = std::make_shared<Engine>(model, std::move(dependencies));
+      auto request = Submit(engine, prompt);
+      if (!prefix_caching) {
+        std::array<EngineEvent, 32> events;
+        for (size_t chunk = 0; chunk < c.skipped_chunks; ++chunk) {
+          EXPECT_EQ(engine->Run(events), 0u);
+          EXPECT_EQ(engine->GetSpeculativeStats().draft_forward_passes, 0u);
+        }
+      }
+      std::vector<std::vector<int32_t>> outputs;
+      std::vector<GenerationFinishReason> reasons;
+      Drain(*engine, {request}, outputs, reasons);
+      ASSERT_FALSE(HasFatalFailure());
+      output = outputs[0];
+      stats = engine->GetSpeculativeStats();
+      EXPECT_EQ(drafter->AdmissionMisses(), 0u);
+      request->Close();
+    };
+
+    std::vector<int32_t> reference_output;
+    SpeculativeStats reference;
+    run(/*prefix_caching=*/true, reference_output, reference);
+    ASSERT_FALSE(HasFatalFailure());
+    std::vector<int32_t> output;
+    SpeculativeStats stats;
+    run(/*prefix_caching=*/false, output, stats);
+    ASSERT_FALSE(HasFatalFailure());
+
+    ASSERT_FALSE(output.empty());
+    EXPECT_EQ(output, reference_output);
+    // The drafter still holds the whole window it reads, so it proposes exactly as the reference
+    // does, from the first decode step on; only the skipped chunks' forward passes disappear.
+    EXPECT_GT(stats.draft_tokens_proposed, 0u);
+    EXPECT_EQ(stats.draft_tokens_proposed, reference.draft_tokens_proposed);
+    EXPECT_EQ(stats.draft_tokens_accepted, reference.draft_tokens_accepted);
+    EXPECT_EQ(stats.draft_forward_passes + c.skipped_chunks, reference.draft_forward_passes);
+    EXPECT_EQ(stats.dflash2_failures, 0u);
+  }
+}
+
 class Dflash2MappedPrefixTestBase : public ::testing::Test {
  protected:
   static std::shared_ptr<Model> LoadModel(bool windowed) {
@@ -2319,6 +2500,195 @@ TEST(PagedKeyValueCacheManifestTest, MappedDflashReservesOnlyWholeWindowSnapshot
     batching.snapshot_cache.vram_bytes = bytes + bytes / 2;
     cache = CacheManager::Create(model, 1);
     EXPECT_EQ(cache->DraftCheckpointVramBytes(), bytes);
+  }
+}
+
+struct ScopedAllocatorHooks {
+  struct Record {
+    std::vector<std::pair<void*, size_t>> reserve_calls;
+    std::vector<std::pair<void*, size_t>> alloc_calls;
+    std::vector<void*> free_calls;
+    size_t fail_reserve_at_call = 0;
+  };
+
+  explicit ScopedAllocatorHooks(Ort::Allocator& target)
+      : allocator(target),
+        original_alloc(allocator.Alloc),
+        original_free(allocator.Free),
+        original_reserve(allocator.Reserve) {
+    active = this;
+    allocator.Alloc = &ScopedAllocatorHooks::HookAlloc;
+    allocator.Free = &ScopedAllocatorHooks::HookFree;
+    allocator.Reserve = &ScopedAllocatorHooks::HookReserve;
+  }
+
+  ScopedAllocatorHooks(const ScopedAllocatorHooks&) = delete;
+  ScopedAllocatorHooks& operator=(const ScopedAllocatorHooks&) = delete;
+
+  ~ScopedAllocatorHooks() {
+    allocator.Alloc = original_alloc;
+    allocator.Free = original_free;
+    allocator.Reserve = original_reserve;
+    active = nullptr;
+  }
+
+  static void* ORT_API_CALL HookAlloc(OrtAllocator* alloc, size_t size) {
+    void* ptr = active->original_alloc(alloc, size);
+    active->record.alloc_calls.emplace_back(ptr, size);
+    return ptr;
+  }
+
+  static void* ORT_API_CALL HookReserve(OrtAllocator* alloc, size_t size) {
+    const size_t call_index = active->record.reserve_calls.size() + 1;
+    if (active->record.fail_reserve_at_call != 0 &&
+        call_index >= active->record.fail_reserve_at_call) {
+      active->record.reserve_calls.emplace_back(nullptr, size);
+      return nullptr;
+    }
+    void* ptr = active->original_reserve
+                    ? active->original_reserve(alloc, size)
+                    : active->original_alloc(alloc, size);
+    active->record.reserve_calls.emplace_back(ptr, size);
+    return ptr;
+  }
+
+  static void ORT_API_CALL HookFree(OrtAllocator* alloc, void* ptr) {
+    if (ptr != nullptr) {
+      active->record.free_calls.push_back(ptr);
+    }
+    active->original_free(alloc, ptr);
+  }
+
+  OrtAllocator& allocator;
+  decltype(OrtAllocator::Alloc) original_alloc;
+  decltype(OrtAllocator::Free) original_free;
+  decltype(OrtAllocator::Reserve) original_reserve;
+  Record record;
+  static inline thread_local ScopedAllocatorHooks* active = nullptr;
+};
+
+TEST(PagedKeyValueCacheAllocationTest, UnbudgetedCacheReservesStaticKeyValueSlabsAndFreesOnDestruction) {
+  auto model = LoadSyntheticPagedModel();
+  auto& batching = *model->config_->engine.dynamic_batching;
+  batching.device_memory_budget_bytes.reset();
+  batching.block_size = 4;
+  batching.num_blocks = 5;
+
+  const size_t total_kv_bytes = *batching.num_blocks * PagedKeyValueCacheBytesPerBlock(model);
+  ASSERT_GT(total_kv_bytes, 0u);
+  ASSERT_EQ(total_kv_bytes % 4, 0u);
+  const size_t expected_slab_bytes = total_kv_bytes / 4;
+
+  ScopedAllocatorHooks hooks(model->p_device_kvcache_->GetAllocator());
+  auto cache = MakePagedCache(model);
+
+  EXPECT_TRUE(hooks.record.alloc_calls.empty());
+  ASSERT_EQ(hooks.record.reserve_calls.size(), 4u);
+  std::vector<void*> reserved_ptrs;
+  for (const auto& [ptr, bytes] : hooks.record.reserve_calls) {
+    EXPECT_NE(ptr, nullptr);
+    EXPECT_EQ(bytes, expected_slab_bytes);
+    reserved_ptrs.push_back(ptr);
+  }
+
+  const auto layers = cache->Cache();
+  ASSERT_EQ(layers.size(), 2u);
+  EXPECT_EQ(layers[0].first->GetTensorRawData(), hooks.record.reserve_calls[0].first);
+  EXPECT_EQ(layers[0].second->GetTensorRawData(), hooks.record.reserve_calls[1].first);
+  EXPECT_EQ(layers[1].first->GetTensorRawData(), hooks.record.reserve_calls[2].first);
+  EXPECT_EQ(layers[1].second->GetTensorRawData(), hooks.record.reserve_calls[3].first);
+  EXPECT_TRUE(hooks.record.free_calls.empty());
+
+  cache.reset();
+  ASSERT_EQ(hooks.record.free_calls.size(), 4u);
+  auto freed_ptrs = hooks.record.free_calls;
+  std::sort(reserved_ptrs.begin(), reserved_ptrs.end());
+  std::sort(freed_ptrs.begin(), freed_ptrs.end());
+  EXPECT_EQ(freed_ptrs, reserved_ptrs);
+}
+
+TEST(PagedKeyValueCacheAllocationTest, UnbudgetedCacheFallsBackToAllocWhenReserveIsNull) {
+  auto model = LoadSyntheticPagedModel();
+  auto& batching = *model->config_->engine.dynamic_batching;
+  batching.device_memory_budget_bytes.reset();
+  batching.block_size = 4;
+  batching.num_blocks = 5;
+
+  const size_t total_kv_bytes = *batching.num_blocks * PagedKeyValueCacheBytesPerBlock(model);
+  ASSERT_GT(total_kv_bytes, 0u);
+  const size_t expected_slab_bytes = total_kv_bytes / 4;
+
+  ScopedAllocatorHooks hooks(model->p_device_kvcache_->GetAllocator());
+  hooks.allocator.Reserve = nullptr;
+  auto cache = MakePagedCache(model);
+
+  EXPECT_TRUE(hooks.record.reserve_calls.empty());
+  ASSERT_EQ(hooks.record.alloc_calls.size(), 4u);
+  std::vector<void*> allocated_ptrs;
+  for (const auto& [ptr, bytes] : hooks.record.alloc_calls) {
+    EXPECT_NE(ptr, nullptr);
+    EXPECT_EQ(bytes, expected_slab_bytes);
+    allocated_ptrs.push_back(ptr);
+  }
+
+  const auto layers = cache->Cache();
+  ASSERT_EQ(layers.size(), 2u);
+  EXPECT_EQ(layers[0].first->GetTensorRawData(), hooks.record.alloc_calls[0].first);
+  EXPECT_EQ(layers[0].second->GetTensorRawData(), hooks.record.alloc_calls[1].first);
+  EXPECT_EQ(layers[1].first->GetTensorRawData(), hooks.record.alloc_calls[2].first);
+  EXPECT_EQ(layers[1].second->GetTensorRawData(), hooks.record.alloc_calls[3].first);
+  EXPECT_TRUE(hooks.record.free_calls.empty());
+
+  cache.reset();
+  ASSERT_EQ(hooks.record.free_calls.size(), 4u);
+  auto freed_ptrs = hooks.record.free_calls;
+  std::sort(allocated_ptrs.begin(), allocated_ptrs.end());
+  std::sort(freed_ptrs.begin(), freed_ptrs.end());
+  EXPECT_EQ(freed_ptrs, allocated_ptrs);
+}
+
+TEST(PagedKeyValueCacheAllocationTest, BudgetedCacheRequiresAllocatorReserveSupport) {
+  auto model = LoadSyntheticPagedModel();
+  auto& batching = *model->config_->engine.dynamic_batching;
+  batching.block_size = 4;
+  batching.num_blocks = 5;
+  batching.device_memory_budget_bytes = 64 * 1024 * 1024;
+
+  ScopedAllocatorHooks hooks(model->p_device_kvcache_->GetAllocator());
+  hooks.allocator.Reserve = nullptr;
+  EXPECT_THROW(
+      {
+        try {
+          auto cache = MakePagedCache(model);
+        } catch (const std::runtime_error& error) {
+          EXPECT_NE(std::string{error.what()}.find(
+                        "device_memory_budget_bytes requires allocator Reserve support."),
+                    std::string::npos)
+              << error.what();
+          throw;
+        }
+      },
+      std::runtime_error);
+  EXPECT_TRUE(hooks.record.reserve_calls.empty());
+  EXPECT_TRUE(hooks.record.alloc_calls.empty());
+}
+
+TEST(PagedKeyValueCacheAllocationTest, ThrowsBadAllocAndReleasesPriorSlabsWhenReserveReturnsNull) {
+  for (const size_t fail_call : {size_t{1}, size_t{3}}) {
+    SCOPED_TRACE(fail_call);
+    auto model = LoadSyntheticPagedModel();
+    auto& batching = *model->config_->engine.dynamic_batching;
+    batching.device_memory_budget_bytes.reset();
+    batching.block_size = 4;
+    batching.num_blocks = 5;
+
+    ScopedAllocatorHooks hooks(model->p_device_kvcache_->GetAllocator());
+    hooks.record.fail_reserve_at_call = fail_call;
+    EXPECT_THROW(MakePagedCache(model), std::bad_alloc);
+    EXPECT_TRUE(hooks.record.alloc_calls.empty());
+    ASSERT_EQ(hooks.record.reserve_calls.size(), fail_call);
+    EXPECT_EQ(hooks.record.reserve_calls.back().first, nullptr);
+    ASSERT_EQ(hooks.record.free_calls.size(), fail_call - 1);
   }
 }
 

@@ -107,6 +107,17 @@ sampling continues from the Request's current CPU or device stream.
 
 The paged KV cache makes this practical. A request does not need one large contiguous cache allocation sized for its maximum sequence length. It owns a block table that points to smaller physical KV-cache blocks. Blocks are added as the sequence grows and returned to the pool when the request leaves the engine.
 
+CUDA VMM demand-paged pools fail closed after an incomplete trim, including when a later
+request fits below the previously mapped block count. Target and DSpark pools both check health
+before reusing that count. Failed mapping cleanup is fatal, not retryable capacity pressure:
+the pool retains each allocation's handle and mapped/unmapped cleanup phase until release
+succeeds. Teardown can retry a handle release without unmapping its address twice.
+
+Elastic reclaim-floor reductions and pool removal take the same device-wide lease as mapping,
+so expert memory cannot expand into memory another pool is still mapping. Target-empty
+notifications identify the Engine's cache pool, not its shared Model. Drafter teardown detaches
+its notification and waits for in-flight callbacks before destroying callback-accessible state.
+
 At a high level, one dynamic engine step is:
 
 ```text
@@ -2265,6 +2276,20 @@ named by `model.dflash2.main_aux_hidden_states` or `model.dspark.main_aux_hidden
 appear in one configuration. DFlash 2 uses `block_size - 1` draft rows because its first row is an
 anchor; DSpark predicts from all `block_size` rows.
 
+For a single greedy Engine request whose next proposal may use all seven configured draft
+tokens, adaptive drafting selects two, four, or seven proposals; DFlash 2 additionally
+requires `selector_top_k >= 8`. Requests limited to fewer drafts, sampled requests
+(including `sampled_proposal: "greedy_path"`), and batches keep the full-width proposal.
+The Engine opts each proposal in explicitly, so other block-drafter hosts, such as the
+Nemotron Bolt and Qwen3.8 graph executors, always receive all seven drafts.
+The corresponding three-, five-, and eight-row target verification buckets can reuse CUDA
+graphs. Set `ORTGENAI_DFLASH2_ADAPTIVE_DRAFT=0` or `ORTGENAI_DSPARK_ADAPTIVE_DRAFT=0`
+before process startup to disable the respective controller. DFlash 2 confidence calibration
+uses exponent 1.25, overridable with `ORTGENAI_DFLASH2_ADAPTIVE_GAMMA`.
+Online bucket costs exclude sampled requests and budget-truncated tails, whose execution
+paths do not represent steady adaptive greedy verification. Sampled and batched partial
+steps do not gain adaptive-bucket graph eligibility merely because the model enables it.
+
 Target decode steps bind that auxiliary output through persistent graph buffers and remain eligible
 for CUDA graph capture, including the uniform-width verify steps a block drafter produces; only
 prefill stays eager. Engine
@@ -2306,6 +2331,9 @@ in how many drafts the target accepts.
 | `greedy_path` | The same greedy lattice path a greedy turn drafts. | Sample the target row and accept while it matches the draft. |
 | `independent` | Each slot samples independently from its own sparse top-k distribution. | $\min(1, p(x) / q(x))$, residual on rejection. |
 | `none` | Sampled turns do not draft. | - |
+
+Sampled-only draft verification computes target top-k scores without a separate argmax
+or its host readback. Mixed batches still compute argmax when a greedy turn has drafts.
 
 With `none`, a request joins on its position-zero step only when the current turn is greedy; with
 any other mode, a sampled turn also joins, provided its top-k is positive (draft validation rejects
