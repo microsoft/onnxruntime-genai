@@ -3,9 +3,9 @@
 #include <algorithm>
 #include <cstdint>
 #include <optional>
-#include <span>
 #include <vector>
 
+#include "../../span.h"
 #include "position_inputs.h"
 
 namespace Generators {
