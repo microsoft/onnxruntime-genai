@@ -773,6 +773,7 @@ void Generator::ThrowIfAppendExceedsMaxLength(size_t input_ids_count) {
 void Generator::AppendTokens(cpu_span<const int32_t> input_ids) {
   DurationTrace trace{"Generator::AppendTokens"};
 
+  ThrowIfReplayFailed();
   ThrowErrorIfSessionTerminated(state_->session_terminated_);
   if (input_ids.size() == 0)
     throw std::runtime_error("input_ids is empty");
@@ -838,6 +839,7 @@ void Generator::AppendTokens(cpu_span<const int32_t> input_ids) {
 void Generator::AppendTokens(DeviceSpan<int32_t> input_ids) {
   DurationTrace trace{"Generator::AppendTokensDevice"};
 
+  ThrowIfReplayFailed();
   ThrowErrorIfSessionTerminated(state_->session_terminated_);
   if (input_ids.empty())
     throw std::runtime_error("input_ids is empty");
@@ -886,6 +888,7 @@ void Generator::RunGeneratedToken() {
 }
 
 void Generator::SetInputs(const NamedTensors& named_tensors) {
+  ThrowIfReplayFailed();
   const auto& model_type = model_->config_->model.type;
   if (ModelType::IsLLM(model_type) ||
       (ModelType::IsPipe(model_type) && !ModelType::IsVLM(model_type) && !ModelType::IsMMM(model_type))) {
@@ -1029,6 +1032,9 @@ size_t Generator::TokenCount() const {
 }
 
 bool Generator::IsDone() {
+  if (replay_failed_) {
+    return false;
+  }
   ThrowErrorIfSessionTerminated(state_->session_terminated_);
 
   if (transducer_state_) {
@@ -1059,6 +1065,7 @@ bool Generator::IsSessionTerminated() const {
 }
 
 void Generator::SetLogits(DeviceSpan<float> logits) {
+  ThrowIfReplayFailed();
   if (model_->config_->model.type == "nemotron_bolt")
     throw std::runtime_error("nemotron_bolt: SetLogits is unsupported");
   search_->SetLogits(logits);
@@ -1066,11 +1073,13 @@ void Generator::SetLogits(DeviceSpan<float> logits) {
 }
 
 void Generator::PrepareForSetLogits() {
+  ThrowIfReplayFailed();
   strategy_->PrepareForSetLogits(*this);
 }
 
 void Generator::GenerateNextToken() {
   DurationTrace trace{"Generator::GenerateNextToken"};
+  ThrowIfReplayFailed();
   ThrowErrorIfSessionTerminated(state_->session_terminated_);
 
   if (!transducer_state_ &&
@@ -1120,10 +1129,12 @@ void Generator::RewindToLength(size_t new_length) {
       ModelType::IsLFM2(model_type) || model_type == "lfm2_vl" || model_type == "lfm3_vl" ||
       model_type == "lfm2_audio" || model_type == "lfm3_audio")
     throw std::runtime_error("RewindTo is currently not supported for " + model_type + ".");
+  if (new_length != 0)
+    ThrowIfReplayFailed();
   const size_t current_length = search_->GetSequenceLength();
   if (new_length > current_length)
     throw std::runtime_error("Cannot rewind to a length greater than the current sequence length");
-  if (new_length == current_length)
+  if (new_length == current_length && !replay_failed_)
     return;
   size_t batch_size = search_->params_->search.batch_size;
   if (batch_size > 1 && new_length != 0)
@@ -1136,6 +1147,7 @@ void Generator::RewindToLength(size_t new_length) {
   state_->ValidateRewindTo(new_length);
   search_->RewindTo(new_length);
   state_->RewindTo(new_length);
+  replay_failed_ = false;
   if (new_length == 0)
     rope_cache_length_ = 0;
   if (guidance_logits_processor_) {
@@ -1147,7 +1159,15 @@ void Generator::RewindToLength(size_t new_length) {
   generation_telemetry_.OnRewind(rewound_token_count);
 }
 
+void Generator::ThrowIfReplayFailed() const {
+  if (replay_failed_) {
+    throw std::runtime_error(
+        "Generator state is invalid after a failed rewind replay; call RewindTo(0) to reset.");
+  }
+}
+
 void Generator::ReplayRewoundNextTokensAndComputeLogits(DeviceSpan<int32_t> next_tokens) {
+  ThrowIfReplayFailed();
   if (last_action_ != Action::rewound) {
     ComputeLogits(next_tokens);
     return;
@@ -1165,16 +1185,14 @@ void Generator::ReplayRewoundNextTokensAndComputeLogits(DeviceSpan<int32_t> next
     ComputeLogits(next_tokens);
   } catch (...) {
     search_->RewindTo(rewound_length);
-    try {
-      state_->RewindTo(rewound_length);
-    } catch (...) {
-    }
     last_action_ = Action::rewound;
+    replay_failed_ = true;
     throw;
   }
 }
 
 DeviceSpan<float> Generator::GetLogits() {
+  ThrowIfReplayFailed();
   DeviceSpan<float> strategy_logits;
   if (strategy_->TryGetExternalLogits(*this, strategy_logits)) {
     return strategy_logits;
@@ -1191,6 +1209,7 @@ DeviceSpan<float> Generator::GetLogits() {
 }
 
 void Generator::SnapshotState() {
+  ThrowIfReplayFailed();
   ThrowErrorIfSessionTerminated(state_->session_terminated_);
   state_->SnapshotState(search_->GetSequenceLength());
 }
@@ -1204,6 +1223,7 @@ int64_t Generator::RecurrentStateWindow() const {
 }
 
 void Generator::CropToAccepted(size_t new_length, size_t recurrent_position) {
+  ThrowIfReplayFailed();
   ThrowErrorIfSessionTerminated(state_->session_terminated_);
   if (new_length > search_->GetSequenceLength())
     throw std::runtime_error("CropToAccepted: new_length exceeds current sequence length");
@@ -1218,6 +1238,7 @@ void Generator::CropToAccepted(size_t new_length, size_t recurrent_position) {
 }
 
 void Generator::SetHiddenStates(std::shared_ptr<Tensor> hidden_states) {
+  ThrowIfReplayFailed();
   ThrowErrorIfSessionTerminated(state_->session_terminated_);
   hidden_states_input_ = std::move(hidden_states);  // keep alive until the feeder copies it
   state_->SetHiddenStates(hidden_states_input_ ? hidden_states_input_->GetOrtTensor() : nullptr);

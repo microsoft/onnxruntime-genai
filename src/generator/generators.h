@@ -156,6 +156,7 @@ struct Generator : LeakChecked<Generator> {
   void PrepareForSetLogits();
   void SetRuntimeOption(const char* key, const char* value);
   bool IsSessionTerminated() const;
+  void ThrowIfReplayFailed() const;
   void LogAdapterActivated() { generation_telemetry_.LogAdapterActivated(); }
 
   DeviceSpan<int32_t> GetSequence(size_t index) const;
@@ -198,6 +199,7 @@ struct Generator : LeakChecked<Generator> {
   int rope_context_threshold_{};
   void ThrowIfAppendExceedsMaxLength(size_t input_ids_count);
   Action last_action_{Action::standard};
+  bool replay_failed_{false};
 
   // Pre-computed per-token decisions: avoid repeated checks each token
   // Non-null when the model is a transducer (RNNT, TDT); points into state_.

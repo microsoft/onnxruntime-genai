@@ -57,11 +57,13 @@ void DynamicKeyValueCache::RewindTo(size_t index) {
   if (index == 0) {
     for (int i = 0; i < layer_count_ * 2; i++) {
       pasts_[i] = nullptr;
+      presents_[i] = nullptr;
       if (!empty_pasts_.empty()) {
         state_.inputs_[input_index_ + i] = empty_pasts_[i / 2].get();
       } else {
         state_.inputs_[input_index_ + i] = empty_past_.get();
       }
+      state_.outputs_[output_index_ + i] = nullptr;
     }
   } else {
     assert(!past_present_share_buffer_);
