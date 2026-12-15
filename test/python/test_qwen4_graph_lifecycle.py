@@ -29,9 +29,11 @@ def _skip(reason):
 def _import_onnx():
     try:
         import onnx  # noqa: PLC0415
+
+        return onnx
     except ImportError:
         _skip("the onnx package is not installed")
-    return onnx
+        raise
 
 
 @pytest.fixture(scope="module")
