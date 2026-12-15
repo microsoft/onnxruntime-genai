@@ -86,7 +86,7 @@ TEST(KvCacheTests, BFloat16BeamReorderPreservesValues) {
   }
 }
 
-TEST(KvCacheTests, RewindPreservesUint16RowsInUncappedLayers) {
+TEST(KvCacheTests, BeamReorderAndRewindPreserveUint16RowsInUncappedLayers) {
   // Metadata-only ONNX graph: UINT16 inputs k.0 [1,2,s,2] and k.1 [1,1,s,3].
   constexpr uint8_t graph[]{
       0x08, 0x08, 0x3a, 0x84, 0x01, 0x12, 0x02, 0x6b, 0x76,
@@ -111,7 +111,7 @@ TEST(KvCacheTests, RewindPreservesUint16RowsInUncappedLayers) {
   config.model.decoder.outputs.present_key_names = "pk.%d";
   config.model.decoder.outputs.present_value_names = "pv.%d";
   config.search.batch_size = 1;
-  config.search.num_beams = 1;
+  config.search.num_beams = 2;
   config.search.past_present_share_buffer = false;
   auto session = OrtSession::Create(Generators::GetOrtEnv(), graph, sizeof(graph), model->session_options_.get());
   model->session_info_.Add(*session);
@@ -133,25 +133,85 @@ TEST(KvCacheTests, RewindPreservesUint16RowsInUncappedLayers) {
     auto& present = *presents[tensor];
     auto* data = present.GetTensorMutableData<uint16_t>();
     auto count = present.GetTensorTypeAndShapeInfo()->GetElementCount();
-    for (size_t i = 0; i < count; ++i)
-      data[i] = static_cast<uint16_t>(0x8100 + tensor * 0x10 + i);
+    const size_t elements_per_beam = count / 2;
+    for (size_t beam = 0; beam < 2; ++beam) {
+      for (size_t i = 0; i < elements_per_beam; ++i) {
+        data[beam * elements_per_beam + i] =
+            static_cast<uint16_t>(0x8100 + tensor * 0x100 + beam * 0x40 + i);
+      }
+    }
   }
 
   EXPECT_THROW(cache.RewindTo(4), std::runtime_error);
-  cache.RewindTo(2);
+  auto& cpu_device = *Generators::GetDeviceInterface(Generators::DeviceType::CPU);
+  const std::array<int64_t, 1> beam_indices_shape{2};
+  auto beam_indices_value = OrtValue::CreateTensor(
+      cpu_device.GetAllocator(), beam_indices_shape, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32);
+  auto* beam_indices_data = beam_indices_value->GetTensorMutableData<int32_t>();
+  beam_indices_data[0] = 1;
+  beam_indices_data[1] = 0;
+  auto beam_indices = Generators::WrapTensor<int32_t>(cpu_device, *beam_indices_value);
+  cache.Update(beam_indices, 4);
+
   const std::array<const char*, 4> names{"k.0", "v.0", "k.1", "v.1"};
+  for (size_t tensor = 0; tensor < names.size(); ++tensor) {
+    const auto* reordered_past = state.GetInput(names[tensor]);
+    ASSERT_NE(reordered_past, nullptr);
+    auto info = reordered_past->GetTensorTypeAndShapeInfo();
+    ASSERT_EQ(info->GetShape(), (tensor < 2 ? std::vector<int64_t>{2, 2, 4, 2}
+                                            : std::vector<int64_t>{2, 1, 4, 3}));
+    EXPECT_EQ(info->GetElementType(), ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16);
+    const auto* data = reordered_past->GetTensorData<uint16_t>();
+    const size_t elements_per_beam = info->GetElementCount() / 2;
+    for (size_t beam = 0; beam < 2; ++beam) {
+      const size_t source_beam = 1 - beam;
+      const auto expected_base = static_cast<uint16_t>(
+          0x8100 + tensor * 0x100 + source_beam * 0x40);
+      for (size_t i = 0; i < elements_per_beam; ++i) {
+        EXPECT_EQ(data[beam * elements_per_beam + i],
+                  static_cast<uint16_t>(expected_base + i));
+      }
+    }
+  }
+
+  for (size_t tensor = 0; tensor < presents.size(); ++tensor) {
+    auto& present = *presents[tensor];
+    auto* data = present.GetTensorMutableData<uint16_t>();
+    const auto count = present.GetTensorTypeAndShapeInfo()->GetElementCount();
+    const size_t elements_per_beam = count / 2;
+    for (size_t beam = 0; beam < 2; ++beam) {
+      for (size_t i = 0; i < elements_per_beam; ++i) {
+        data[beam * elements_per_beam + i] =
+            static_cast<uint16_t>(0x9100 + tensor * 0x100 + beam * 0x40 + i);
+      }
+    }
+  }
+
+  cache.RewindTo(2);
   for (size_t tensor = 0; tensor < names.size(); ++tensor) {
     const auto* past = state.GetInput(names[tensor]);
     ASSERT_NE(past, nullptr);
     auto info = past->GetTensorTypeAndShapeInfo();
-    ASSERT_EQ(info->GetShape(), (tensor < 2 ? std::vector<int64_t>{1, 2, 2, 2}
-                                            : std::vector<int64_t>{1, 1, 2, 3}));
+    ASSERT_EQ(info->GetShape(), (tensor < 2 ? std::vector<int64_t>{2, 2, 2, 2}
+                                            : std::vector<int64_t>{2, 1, 2, 3}));
     EXPECT_EQ(info->GetElementType(), ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16);
-    auto* data = past->GetTensorData<uint16_t>();
-    const auto base = static_cast<uint16_t>(0x8100 + tensor * 0x10);
-    for (size_t i = 0; i < info->GetElementCount(); ++i) {
-      const auto source_index = tensor < 2 && i >= 4 ? i + 4 : i;
-      EXPECT_EQ(data[i], static_cast<uint16_t>(base + source_index));
+    const auto* data = past->GetTensorData<uint16_t>();
+    const size_t head_count = tensor < 2 ? 2 : 1;
+    const size_t head_size = tensor < 2 ? 2 : 3;
+    const size_t target_elements_per_beam = head_count * 2 * head_size;
+    for (size_t beam = 0; beam < 2; ++beam) {
+      const auto base = static_cast<uint16_t>(0x9100 + tensor * 0x100 + beam * 0x40);
+      for (size_t head = 0; head < head_count; ++head) {
+        for (size_t token = 0; token < 2; ++token) {
+          for (size_t feature = 0; feature < head_size; ++feature) {
+            const size_t target_index =
+                beam * target_elements_per_beam + head * 2 * head_size + token * head_size + feature;
+            const size_t source_index =
+                head * 4 * head_size + token * head_size + feature;
+            EXPECT_EQ(data[target_index], static_cast<uint16_t>(base + source_index));
+          }
+        }
+      }
     }
   }
 }

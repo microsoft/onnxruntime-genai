@@ -34,8 +34,6 @@ struct DefaultKeyValueCacheBase : KeyValueCache {
   auto& GetPresents() { return presents_; }
 
  protected:
-  template <typename ScoreType>
-  void PickPastState(DeviceSpan<int32_t> beam_indices, int index);
   void PickPastState(DeviceSpan<int32_t> beam_indices, int index);
 
   DeviceInterface& Device() { return *model_.p_device_kvcache_; }
