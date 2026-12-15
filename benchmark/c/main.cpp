@@ -419,7 +419,9 @@ void RunBenchmark(const benchmark::Options& opts) {
   e2e_gen_times.reserve(opts.num_iterations);
   prompt_processing_times.reserve(opts.num_iterations);
   if (opts.num_tokens_to_generate > 0) {
-    token_gen_times.reserve(opts.num_iterations * (opts.num_tokens_to_generate - 1));
+    const size_t token_gen_calls_per_iteration =
+        opts.num_tokens_to_generate - ((opts.allow_eos && use_mtp) ? 0 : 1);
+    token_gen_times.reserve(opts.num_iterations * token_gen_calls_per_iteration);
   }
   sampling_times.reserve(opts.num_iterations * opts.num_tokens_to_generate);
   size_t generated_tokens = 0;
@@ -487,11 +489,18 @@ void RunBenchmark(const benchmark::Options& opts) {
       ScopedProfilingRuntimeOption generation_profile_guard{gen, profile_generation_now, generation_profile_prefix};
 
       if (!generator_done) {
-        Timing sampling_timing{sampling_times};
-        gen->GenerateNextToken();
+        if (opts.allow_eos && use_mtp) {
+          // The first MTP call performs a speculative round, so include its work
+          // in decode timing rather than treating it as single-token sampling.
+          Timing token_gen_timing{token_gen_times};
+          gen->GenerateNextToken();
+        } else {
+          Timing sampling_timing{sampling_times};
+          gen->GenerateNextToken();
+        }
         generator_done = gen->IsDone();
       }
-      if (opts.allow_eos) {
+      if (opts.allow_eos && !use_mtp) {
         decode_start_token_count = gen->TokenCount();
       }
 
@@ -564,7 +573,9 @@ void RunBenchmark(const benchmark::Options& opts) {
     WritePerTokenStats("Prompt processing (time to first token)",
                        prompt_processing_stats, opts.batch_size * num_prompt_tokens);
     if (opts.allow_eos) {
-      WriteActualThroughput("Token generation (excluding first token)", token_gen_times, decode_tokens);
+      WriteActualThroughput(use_mtp ? "Token generation (including initial speculative round)"
+                                    : "Token generation (excluding first token)",
+                            token_gen_times, decode_tokens);
       if (sampling_stats.n != 0) {
         WritePerTokenStats("Token sampling", sampling_stats, opts.batch_size);
       }
