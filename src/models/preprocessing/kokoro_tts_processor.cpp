@@ -1,0 +1,74 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+#include "kokoro_tts_processor.h"
+
+#include <algorithm>
+#include <filesystem>
+
+#include "c_api_utils.hpp"
+#include "models/spacy_pos_tagger.h"
+#include "op_def_struct.h"
+
+namespace Generators {
+
+KokoroTTSProcessor::KokoroTTSProcessor(
+    std::shared_ptr<const Model> model, const SpacyPosTagger& pos_tagger)
+    : model_{std::move(model)}, pos_tagger_{pos_tagger} {
+  if (!model_) {
+    throw std::runtime_error("KokoroTTSProcessor requires an owning model.");
+  }
+  const auto& config = *model_->config_;
+  const auto& kokoro = config.model.kokoro;
+  if (kokoro.g2p_resources.empty() || kokoro.vocab_config.empty() || kokoro.inputs.tokens.empty()) {
+    throw std::runtime_error("KokoroTTSProcessor requires G2P resources, vocabulary configuration, and a tokens input name.");
+  }
+  ort_extensions::G2PTokenizerOptions options;
+  options.british = kokoro.british;
+  const auto status = g2p_tokenizer_.Init(
+      ort_extensions::G2PLanguage::English,
+      std::filesystem::u8path(config.ResolvePath(kokoro.g2p_resources).string()),
+      std::filesystem::u8path(config.ResolvePath(kokoro.vocab_config).string()), options);
+  if (!status.IsOk()) {
+    throw std::runtime_error("KokoroTTSProcessor initialization: " + status.ToString());
+  }
+  model_->config_->AddMapping("tokens", kokoro.inputs.tokens);
+}
+
+std::unique_ptr<NamedTensors> KokoroTTSProcessor::Process(const Payload& payload) const {
+  if (payload.images || payload.audios) {
+    throw std::runtime_error("KokoroTTSProcessor accepts text only.");
+  }
+  std::string_view text = payload.prompt;
+  if (!payload.prompts.empty()) {
+    if (payload.prompts.size() != 1 || !payload.prompts[0] || !payload.prompt.empty()) {
+      throw std::runtime_error("KokoroTTSProcessor requires exactly one text prompt.");
+    }
+    text = payload.prompts[0];
+  }
+
+  ort_extensions::G2PPreparedInput prepared;
+  Ort::Custom::Tensor<int64_t> features(&ort_extensions::CppAllocator::Instance());
+  auto status = g2p_tokenizer_.PreparePOSFeatures(text, prepared, features);
+  if (!status.IsOk()) {
+    throw std::runtime_error("KokoroTTSProcessor feature preparation: " + status.ToString());
+  }
+  auto pos_state = pos_tagger_.Run(features);
+  const auto& scores = pos_state->GetPOSScores();
+  // The Extensions view constructor takes mutable storage; Compute only reads the scores.
+  Ort::Custom::Tensor<float> score_view(
+      scores.GetTensorTypeAndShapeInfo()->GetShape(),
+      const_cast<float*>(scores.GetTensorData<float>()));
+  Ort::Custom::Tensor<int64_t> input_ids(&ort_extensions::CppAllocator::Instance());
+  status = g2p_tokenizer_.Compute(prepared, score_view, input_ids);
+  if (!status.IsOk()) {
+    throw std::runtime_error("KokoroTTSProcessor pronunciation: " + status.ToString());
+  }
+  auto tokens = OrtValue::CreateTensor<int64_t>(model_->allocator_cpu_, input_ids.Shape());
+  std::copy_n(input_ids.Data(), input_ids.NumberOfElement(), tokens->GetTensorMutableData<int64_t>());
+  auto result = std::make_unique<NamedTensors>();
+  result->emplace("tokens", std::make_shared<Tensor>(std::move(tokens)));
+  return result;
+}
+
+}  // namespace Generators

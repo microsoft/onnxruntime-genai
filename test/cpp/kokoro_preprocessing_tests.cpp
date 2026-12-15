@@ -1,0 +1,311 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+#include <algorithm>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <future>
+
+#include <gsl/util>
+#include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
+
+#include "c_api_utils.hpp"
+#include "models/preprocessing/kokoro_tts_processor.h"
+#include "models/preprocessing/multi_modal_processor.h"
+#include "models/spacy_pos_tagger.h"
+#include "op_def_struct.h"
+
+namespace Generators::test {
+namespace {
+
+using Json = nlohmann::json;
+
+const std::filesystem::path kAssets{MODEL_PATH "kokoro-g2p"};
+
+Json ReadJson(const std::filesystem::path& path) {
+  std::ifstream input(path);
+  if (!input) throw std::runtime_error("Missing test fixture: " + path.string());
+  return Json::parse(input);
+}
+
+struct PosTestModel final : Model {
+  explicit PosTestModel(std::unique_ptr<Config> config) : Model{std::move(config)} {}
+
+  std::unique_ptr<State> CreateState(DeviceSpan<int32_t>, const GeneratorParams&) const override {
+    throw std::runtime_error("The preprocessing fixture has no synthesis model.");
+  }
+
+  std::shared_ptr<MultiModalProcessor> CreateMultiModalProcessor() const override {
+    return std::make_shared<MultiModalProcessor>(
+        std::make_shared<KokoroTTSProcessor>(shared_from_this(), *pos_tagger));
+  }
+
+  std::unique_ptr<SpacyPosTagger> pos_tagger;
+};
+
+std::shared_ptr<PosTestModel> MakeModel(bool british = false) {
+  auto config = std::make_unique<Config>();
+  config->config_path = fs::path{kAssets.string()};
+  config->model.pos_tagger.filename = (fs::path{"g2p"} / "tagger.onnx").string();
+  config->model.pos_tagger.session_options = Config::SessionOptions{};
+  config->model.pos_tagger.session_options->intra_op_num_threads = 1;
+  config->model.kokoro.g2p_resources = "g2p";
+  config->model.kokoro.vocab_config = "kokoro_config.json";
+  config->model.kokoro.british = british;
+  auto model = std::make_shared<PosTestModel>(std::move(config));
+  model->pos_tagger = std::make_unique<SpacyPosTagger>(*model);
+  return model;
+}
+
+std::vector<int64_t> TokenIds(const NamedTensors& tensors) {
+  const auto& tokens = *tensors.at("tokens");
+  EXPECT_EQ(tensors.size(), 1);
+  EXPECT_EQ(tokens.GetType(), ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64);
+  EXPECT_EQ(tokens.GetShape().size(), 2);
+  EXPECT_EQ(tokens.GetShape()[0], 1);
+  const auto* data = tokens.GetData<int64_t>();
+  return {data, data + tokens.GetElementCount()};
+}
+
+std::vector<int64_t> ReferenceIds(const Json& fixture, const Json& vocab) {
+  std::string phonemes;
+  for (const auto& token : fixture.at("tokens")) {
+    if (!token.at("phonemes").is_null()) phonemes += token.at("phonemes").get<std::string>();
+    if (!token.at("whitespace").get<std::string>().empty()) phonemes += ' ';
+  }
+  const auto first = phonemes.find_first_not_of(' ');
+  phonemes = first == std::string::npos
+                 ? std::string{}
+                 : phonemes.substr(first, phonemes.find_last_not_of(' ') - first + 1);
+  std::vector<int64_t> result{0};
+  for (size_t offset = 0; offset < phonemes.size();) {
+    bool found = false;
+    for (const auto& entry : vocab.items()) {
+      if (phonemes.compare(offset, entry.key().size(), entry.key()) == 0) {
+        result.push_back(entry.value().get<int64_t>());
+        offset += entry.key().size();
+        found = true;
+        break;
+      }
+    }
+    if (!found) ++offset;
+  }
+  result.push_back(0);
+  return result;
+}
+
+class KokoroPreprocessing : public testing::Test {
+ protected:
+  void SetUp() override {
+    if (!std::filesystem::exists(kAssets / "g2p" / "tagger.onnx")) {
+      GTEST_SKIP() << "Prepare test/models/kokoro-g2p as described in docs/kokoro-pos.md.";
+    }
+  }
+};
+
+TEST_F(KokoroPreprocessing, PosLabelsAndIndependentRequestStorageMatchTheReference) {
+  auto model = MakeModel();
+  const auto fixtures = ReadJson(kAssets / "g2p" / "us.fixtures.json");
+  const auto labels = ReadJson(kAssets / "g2p" / "tokenizer.json").at("labels");
+  for (size_t index = 0; index < std::min<size_t>(fixtures.size(), 8); ++index) {
+    const auto& fixture = fixtures.at(index);
+    SCOPED_TRACE(fixture.at("input").get<std::string>());
+    const auto count = static_cast<int64_t>(fixture.at("features").size());
+    Ort::Custom::Tensor<int64_t> features(&ort_extensions::CppAllocator::Instance());
+    auto* data = features.Allocate({count, 6, 4});
+    for (const auto& token : fixture.at("features"))
+      for (const auto& column : token)
+        for (const auto& bucket : column) *data++ = bucket.get<int64_t>();
+    auto request = model->pos_tagger->Run(features);
+    const auto& scores = request->GetPOSScores();
+    EXPECT_EQ(scores.GetTensorTypeAndShapeInfo()->GetShape(), (std::vector<int64_t>{count, 50}));
+    EXPECT_EQ(scores.GetTensorMemoryInfo().GetDeviceType(), OrtMemoryInfoDeviceType_CPU);
+    const auto* values = scores.GetTensorData<float>();
+    std::vector<float> original;
+    if (count != 0) original.assign(values, values + count * 50);
+    for (int64_t row = 0; row < count; ++row) {
+      const auto* begin = values + row * 50;
+      const auto label = static_cast<size_t>(std::max_element(begin, begin + 50) - begin);
+      EXPECT_EQ(labels.at(label), fixture.at("spacy").at(row).at("tag"));
+    }
+    auto other = model->pos_tagger->Run(features);
+    EXPECT_EQ(request->GetPOSScores().GetTensorData<float>(), values);
+    if (count != 0) {
+      EXPECT_EQ(std::vector<float>(values, values + count * 50), original);
+      EXPECT_NE(other->GetPOSScores().GetTensorData<float>(), values);
+    }
+  }
+}
+
+TEST_F(KokoroPreprocessing, EmptyFeaturesSkipInferenceAndBadFeaturesAreRejected) {
+  auto model = MakeModel();
+  Ort::Custom::Tensor<int64_t> empty(&ort_extensions::CppAllocator::Instance());
+  empty.Allocate({0, 6, 4});
+  auto result = model->pos_tagger->Run(empty);
+  EXPECT_EQ(result->GetPOSScores().GetTensorTypeAndShapeInfo()->GetShape(),
+            (std::vector<int64_t>{0, 50}));
+  Ort::Custom::Tensor<int64_t> missing(&ort_extensions::CppAllocator::Instance());
+  EXPECT_THROW(model->pos_tagger->Run(missing), std::runtime_error);
+  int64_t data[24]{};
+  for (const auto& shape : {std::vector<int64_t>{1, 24}, std::vector<int64_t>{1, 4, 6}}) {
+    Ort::Custom::Tensor<int64_t> malformed(shape, data);
+    EXPECT_THROW(model->pos_tagger->Run(malformed), std::runtime_error);
+  }
+}
+
+TEST_F(KokoroPreprocessing, SessionOverridesAndRunErrorsAreNotIgnored) {
+  auto model = MakeModel();
+  model->config_->model.decoder.session_options.providers = {"MissingTestProvider"};
+  model->config_->model.pos_tagger.session_options.reset();
+  EXPECT_THROW(SpacyPosTagger{*model}, std::runtime_error);
+  model->config_->model.pos_tagger.session_options = Config::SessionOptions{};
+  EXPECT_NO_THROW(SpacyPosTagger{*model});
+  model->config_->model.pos_tagger.run_options = Config::RunOptions{{"terminate_session", "1"}};
+  int64_t data[24]{};
+  Ort::Custom::Tensor<int64_t> features({1, 6, 4}, data);
+  EXPECT_THROW(model->pos_tagger->Run(features), std::runtime_error);
+  model->config_->model.pos_tagger.run_options.reset();
+  model->config_->model.pos_tagger.filename = "missing.onnx";
+  EXPECT_THROW(SpacyPosTagger{*model}, Ort::Exception);
+  model->config_->model.pos_tagger.filename = "kokoro_config.json";
+  EXPECT_THROW(SpacyPosTagger{*model}, Ort::Exception);
+  const std::filesystem::path decoder{MODEL_PATH "engine/dummy-decoder"};
+  model->config_->config_path = fs::path{decoder.string()};
+  model->config_->model.pos_tagger.filename =
+      ReadJson(decoder / "genai_config.json").at("model").at("decoder").at("filename").get<std::string>();
+  EXPECT_THROW(SpacyPosTagger{*model}, std::runtime_error);
+}
+
+class SpacyPosProviderTests : public KokoroPreprocessing,
+                              public testing::WithParamInterface<const char*> {};
+
+TEST_P(SpacyPosProviderTests, ReturnsCpuReadableScores) {
+  auto model = MakeModel();
+  const auto fixture = ReadJson(kAssets / "g2p" / "us.fixtures.json").at(0);
+  const auto count = static_cast<int64_t>(fixture.at("features").size());
+  Ort::Custom::Tensor<int64_t> features(&ort_extensions::CppAllocator::Instance());
+  auto* data = features.Allocate({count, 6, 4});
+  for (const auto& token : fixture.at("features"))
+    for (const auto& column : token)
+      for (const auto& bucket : column) *data++ = bucket.get<int64_t>();
+  const auto cpu = model->pos_tagger->Run(features);
+  Config::ProviderOptions provider;
+  provider.name = GetParam();
+  auto& options = *model->config_->model.pos_tagger.session_options;
+  options.providers = {provider.name};
+  options.provider_options = {provider};
+  SpacyPosTagger accelerator{*model};
+  const auto actual = accelerator.Run(features);
+  EXPECT_EQ(actual->GetPOSScores().GetTensorMemoryInfo().GetDeviceType(), OrtMemoryInfoDeviceType_CPU);
+  const auto* expected_data = cpu->GetPOSScores().GetTensorData<float>();
+  const auto* actual_data = actual->GetPOSScores().GetTensorData<float>();
+  for (int64_t index = 0; index < count * 50; ++index) {
+    EXPECT_NEAR(actual_data[index], expected_data[index], 1e-3f);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ExecutionProviders, SpacyPosProviderTests, testing::Values("cuda", "WebGPU"),
+    [](const testing::TestParamInfo<const char*>& info) {
+      return std::string_view{info.param} == "cuda" ? "CUDA" : "WebGPU";
+    });
+
+TEST_F(KokoroPreprocessing, BothAccentsMatchIndependentReferenceTokenIds) {
+  const auto vocab = ReadJson(kAssets / "kokoro_config.json").at("vocab");
+  for (const bool british : {false, true}) {
+    auto model = MakeModel(british);
+    auto processor = model->CreateMultiModalProcessor();
+    EXPECT_THROW(processor->GetTokenizer(), std::runtime_error);
+    for (const auto& fixture : ReadJson(kAssets / "g2p" / (british ? "gb.fixtures.json" : "us.fixtures.json"))) {
+      if (!fixture.at("version").is_null() || !fixture.at("preprocess").get<bool>()) continue;
+      const auto text = fixture.at("input").get<std::string>();
+      SCOPED_TRACE(std::string(british ? "GB: " : "US: ") + text);
+      EXPECT_EQ(TokenIds(*processor->Process(text, nullptr, nullptr)), ReferenceIds(fixture, vocab));
+    }
+  }
+}
+
+TEST_F(KokoroPreprocessing, TextOnlyDispatchHandlesEmptyListsErrorsAndConcurrentRequests) {
+  auto model = MakeModel();
+  model->config_->model.kokoro.inputs.tokens = "input_ids";
+  auto processor = model->CreateMultiModalProcessor();
+  const auto expected = TokenIds(*processor->Process("The apple.", nullptr, nullptr));
+  EXPECT_EQ(model->config_->GetGraphName("tokens").first, "input_ids");
+  EXPECT_EQ(TokenIds(*processor->Process("", nullptr, nullptr)), (std::vector<int64_t>{0, 0}));
+  const char* one[]{"The apple."};
+  EXPECT_EQ(TokenIds(*processor->Process(std::span<const char*>{one}, nullptr, nullptr)), expected);
+  const char* two[]{"The apple.", "The banana."};
+  EXPECT_THROW(processor->Process(std::span<const char*>{two}, nullptr, nullptr), std::runtime_error);
+  EXPECT_THROW(processor->Process(std::span<const char*>{}, nullptr, nullptr), std::runtime_error);
+  const char* missing[]{nullptr};
+  EXPECT_THROW(processor->Process(std::span<const char*>{missing}, nullptr, nullptr), std::runtime_error);
+  Audios audio{ort_extensions::OrtxObjectPtr<OrtxRawAudios>{}, 0};
+  EXPECT_THROW(processor->Process("text", nullptr, &audio), std::runtime_error);
+  EXPECT_THROW(processor->Process(std::string("\xc0\xaf", 2), nullptr, nullptr), std::runtime_error);
+  auto first = std::async(std::launch::async, [&] {
+    return TokenIds(*processor->Process("The apple.", nullptr, nullptr));
+  });
+  auto second = std::async(std::launch::async, [&] {
+    return TokenIds(*processor->Process("The apple.", nullptr, nullptr));
+  });
+  EXPECT_EQ(first.get(), expected);
+  EXPECT_EQ(second.get(), expected);
+}
+
+TEST_F(KokoroPreprocessing, ExecutionStateKeepsItsModelAliveWithoutCreatingAnOwnershipCycle) {
+  auto model = MakeModel();
+  std::weak_ptr<Model> weak = model;
+  int64_t data[24]{};
+  Ort::Custom::Tensor<int64_t> features({1, 6, 4}, data);
+  auto state = model->pos_tagger->Run(features);
+  model.reset();
+  EXPECT_FALSE(weak.expired());
+  EXPECT_EQ(state->GetPOSScores().GetTensorTypeAndShapeInfo()->GetShape(),
+            (std::vector<int64_t>{1, 50}));
+  state.reset();
+  EXPECT_TRUE(weak.expired());
+}
+
+TEST(KokoroProcessorConfiguration, ParsesTheNewSectionsAndRejectsUnsafeResourcePaths) {
+  const auto directory = std::filesystem::temp_directory_path() /
+                         ("ortgenai_kokoro_config_" +
+                          std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  ASSERT_TRUE(std::filesystem::create_directory(directory));
+  auto cleanup = gsl::finally([&] {
+    std::filesystem::remove(directory / "genai_config.json");
+    std::filesystem::remove(directory);
+  });
+  Json value{
+      {"model",
+       {{"type", "test"}, {"context_length", 512}, {"pos_tagger", {{"filename", "g2p/tagger.onnx"}, {"session_options", {{"intra_op_num_threads", 1}}}, {"run_options", {{"terminate_session", "0"}}}}}, {"kokoro", {{"g2p_resources", "g2p"}, {"vocab_config", "kokoro_config.json"}, {"british", true}, {"inputs", {{"tokens", "text"}}}}}}},
+      {"search", Json::object()}};
+  auto write = [&] {
+    std::ofstream output(directory / "genai_config.json");
+    output << value.dump();
+  };
+  write();
+  Config config{fs::path{directory.string()}, ""};
+  EXPECT_EQ(config.model.pos_tagger.filename, "g2p/tagger.onnx");
+  EXPECT_EQ(config.model.pos_tagger.session_options->intra_op_num_threads, 1);
+  EXPECT_TRUE(config.model.kokoro.british);
+  EXPECT_EQ(config.model.kokoro.inputs.tokens, "text");
+  for (const auto* key : {"g2p_resources", "vocab_config"}) {
+    const auto previous = value["model"]["kokoro"][key];
+    value["model"]["kokoro"][key] = "../outside";
+    write();
+    EXPECT_THROW((Config{fs::path{directory.string()}, ""}), std::runtime_error);
+    value["model"]["kokoro"][key] = previous;
+  }
+  value["model"]["pos_tagger"]["filename"] = "../outside.onnx";
+  write();
+  EXPECT_THROW((Config{fs::path{directory.string()}, ""}), std::runtime_error);
+}
+
+TEST(KokoroProcessorConfiguration, TokenizerFreeWrapperRejectsMissingProcessors) {
+  EXPECT_THROW(MultiModalProcessor{std::shared_ptr<Processor>{}}, std::runtime_error);
+}
+
+}  // namespace
+}  // namespace Generators::test

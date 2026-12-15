@@ -431,6 +431,21 @@ struct Config {
       std::optional<RunOptions> run_options;
     } vad;
 
+    struct PosTagger {
+      std::string filename;
+      std::optional<SessionOptions> session_options;
+      std::optional<RunOptions> run_options;
+    } pos_tagger;
+
+    struct Kokoro {
+      std::string g2p_resources;
+      std::string vocab_config{"config.json"};
+      bool british{false};
+      struct Inputs {
+        std::string tokens{"tokens"};
+      } inputs;
+    } kokoro;
+
     struct Moonshine {
       std::string frontend_filename;
       std::string encoder_filename;

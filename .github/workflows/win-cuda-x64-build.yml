@@ -256,3 +256,5 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & .\$env:binaryDir\Release\engine_unit_tests.exe --ep_dir "$env:GITHUB_WORKSPACE\ort\ep"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\$env:binaryDir\Release\kokoro_preprocessing_tests.exe --ep_dir "$env:GITHUB_WORKSPACE\ort\ep" --gtest_filter="KokoroPreprocessing.*:KokoroProcessorConfiguration.*:ExecutionProviders/SpacyPosProviderTests.ReturnsCpuReadableScores/CUDA"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -1296,7 +1296,7 @@ OgaResult* OGA_API_CALL OgaTokenizerDecodeBatch(const OgaTokenizer* tokenizer, c
 
 OgaResult* OGA_API_CALL OgaProcessorDecode(const OgaMultiModalProcessor* processor, const int32_t* tokens, size_t token_count, const char** out_string) {
   OGA_TRY
-  *out_string = AllocOgaString(processor->tokenizer_->Decode({tokens, token_count}));
+  *out_string = AllocOgaString(processor->GetTokenizer().Decode({tokens, token_count}));
   return nullptr;
   OGA_CATCH
 }
@@ -1383,7 +1383,7 @@ int64_t OGA_API_CALL OgaASRPostProcessorTimestampRecordGetStopTime(const OgaASRP
 
 OgaResult* OGA_API_CALL OgaCreateTokenizerStreamFromProcessor(const OgaMultiModalProcessor* p, OgaTokenizerStream** out) {
   OGA_TRY
-  *out = ReturnUnique<OgaTokenizerStream>(p->tokenizer_->CreateStream());
+  *out = ReturnUnique<OgaTokenizerStream>(p->GetTokenizer().CreateStream());
   return nullptr;
   OGA_CATCH
 }

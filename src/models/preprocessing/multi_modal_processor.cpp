@@ -98,14 +98,31 @@ MultiModalProcessor::MultiModalProcessor(Config& config, const SessionInfo& sess
   }
 }
 
+MultiModalProcessor::MultiModalProcessor(std::shared_ptr<Processor> processor)
+    : processor_{std::move(processor)} {
+  if (!processor_) {
+    throw std::runtime_error("MultiModalProcessor requires an input processor.");
+  }
+}
+
+const Tokenizer& MultiModalProcessor::GetTokenizer() const {
+  if (!tokenizer_) {
+    throw std::runtime_error("This processor does not use a text tokenizer.");
+  }
+  return *tokenizer_;
+}
+
 std::unique_ptr<NamedTensors> MultiModalProcessor::Process(const std::string& prompt, const Images* images, const Audios* audios) const {
   Payload payload{prompt, {}, images, audios};
-  return processor_->Process(*tokenizer_, payload);
+  return tokenizer_ ? processor_->Process(*tokenizer_, payload) : processor_->Process(payload);
 }
 
 std::unique_ptr<NamedTensors> MultiModalProcessor::Process(std::span<const char*> prompts, const Images* images, const Audios* audios) const {
+  if (!tokenizer_ && prompts.empty()) {
+    throw std::runtime_error("A prompt list must contain at least one text prompt.");
+  }
   Payload payload{"", prompts, images, audios};
-  return processor_->Process(*tokenizer_, payload);
+  return tokenizer_ ? processor_->Process(*tokenizer_, payload) : processor_->Process(payload);
 }
 
 }  // namespace Generators

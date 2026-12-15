@@ -18,6 +18,7 @@ list(REMOVE_ITEM test_srcs "${CMAKE_CURRENT_SOURCE_DIR}/cpp/cpu_cast_test.cpp")
 list(REMOVE_ITEM test_srcs "${CMAKE_CURRENT_SOURCE_DIR}/cpp/dflash2_config_test.cpp")
 list(REMOVE_ITEM test_srcs "${CMAKE_CURRENT_SOURCE_DIR}/cpp/environment-tests.cpp")
 list(REMOVE_ITEM test_srcs "${CMAKE_CURRENT_SOURCE_DIR}/cpp/kv_cache_tests.cpp")
+list(REMOVE_ITEM test_srcs "${CMAKE_CURRENT_SOURCE_DIR}/cpp/kokoro_preprocessing_tests.cpp")
 list(REMOVE_ITEM test_srcs "${CMAKE_CURRENT_SOURCE_DIR}/cpp/lfm2_audio_frames_test.cpp")
 list(REMOVE_ITEM test_srcs "${CMAKE_CURRENT_SOURCE_DIR}/cpp/position_inputs_tests.cpp")
 list(REMOVE_ITEM test_srcs "${CMAKE_CURRENT_SOURCE_DIR}/cpp/lfm2_vl_image_geometry_test.cpp")
@@ -349,6 +350,25 @@ endif()
 # runs the graph, so the suite still needs no GPU and no real inference.
 # Extensions populates JSON without adding its CMake subdirectory or target.
 FetchContent_GetProperties(nlohmann_json)
+
+add_executable(kokoro_preprocessing_tests
+  "${CMAKE_CURRENT_SOURCE_DIR}/cpp/main.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cpp/kokoro_preprocessing_tests.cpp")
+target_include_directories(kokoro_preprocessing_tests PRIVATE
+  ${CMAKE_SOURCE_DIR}/src
+  "${nlohmann_json_SOURCE_DIR}/include")
+target_link_libraries(kokoro_preprocessing_tests PRIVATE
+  onnxruntime-genai-obj
+  GTest::gtest)
+add_dependencies(kokoro_preprocessing_tests onnxruntime-genai)
+set_target_properties(kokoro_preprocessing_tests PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "$<TARGET_FILE_DIR:onnxruntime-genai>"
+  FOLDER "Tests")
+if(NOT MSVC)
+  target_compile_options(kokoro_preprocessing_tests PRIVATE "-fvisibility=hidden")
+endif()
+add_test(NAME KokoroPreprocessingTests COMMAND kokoro_preprocessing_tests
+  "--gtest_filter=KokoroPreprocessing.*:KokoroProcessorConfiguration.*")
 
 file(GLOB engine_unit_test_srcs CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/cpp/engine/*.h"
