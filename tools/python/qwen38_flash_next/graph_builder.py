@@ -3239,6 +3239,77 @@ def sync_bank_metadata_from_models(pkg_dir: Path) -> None:
     save_bank_metadata_to_dir(pkg_dir, tensor_locations, embedded_weights)
 
 
+def recover_profile_arch(pkg_dir: Path, model: onnx.ModelProto) -> tuple[TargetArchSpec, DFlashArchSpec]:
+    """Recover the target geometry and drafter settings needed to size runtime profiles, without checkpoint access."""
+    arch, dflash_arch, _ = load_bank_arch_metadata(pkg_dir)
+    cfg_path = pkg_dir / "genai_config.json"
+    model_cfg = json.loads(cfg_path.read_text(encoding="utf-8")).get("model", {}) if cfg_path.is_file() else {}
+    if arch is None:
+        dec = model_cfg.get("decoder", {})
+        fields = {
+            key: int(dec[key])
+            for key in ("hidden_size", "num_hidden_layers", "num_attention_heads", "num_key_value_heads")
+            if key in dec
+        }
+        if "head_size" in dec:
+            fields["head_dim"] = int(dec["head_size"])
+        inits = {t.name: t for t in model.graph.initializer}
+        for node in model.graph.node:
+            if node.op_type == "QMoE" and len(node.input) > 6:
+                s1, s2 = inits.get(node.input[3]), inits.get(node.input[6])
+                if s1 is not None and s2 is not None and len(s1.dims) == len(s2.dims) == 3:
+                    fields.update(
+                        num_experts=int(s1.dims[0]),
+                        hidden_size=int(s2.dims[1]),
+                        moe_intermediate_size=int(s1.dims[1]) // 2,
+                    )
+                    break
+        arch = dataclasses.replace(DEFAULT_TARGET_ARCH, **fields)
+    if dflash_arch is None:
+        dec = model_cfg.get("dflash2", {})
+        fields = {
+            key: int(dec[key])
+            for key in ("num_hidden_layers", "num_key_value_heads", "block_size", "sliding_window")
+            if key in dec
+        }
+        if "head_size" in dec:
+            fields["head_dim"] = int(dec["head_size"])
+        dflash_arch = dataclasses.replace(DEFAULT_DFLASH_ARCH, **fields)
+    return arch, dflash_arch
+
+
+def compute_dflash2_reserved_blocks(
+    arch: TargetArchSpec | None = None,
+    dflash_arch: DFlashArchSpec | None = None,
+    *,
+    block_size: int = 256,
+    max_batch: int = 1,
+    dflash2_max_snapshots: int = 1,
+) -> int:
+    """Mirror C++ ResolveQwen38DflashReservedBlocks for exact architecture-specific target capacities."""
+    t_arch = arch or DEFAULT_TARGET_ARCH
+    d_arch = dflash_arch or DEFAULT_DFLASH_ARCH
+    drafter_page_size = 128
+    positions = int(d_arch.sliding_window) + 2 * int(d_arch.block_size)
+    ring_blocks = (positions + drafter_page_size - 1) // drafter_page_size + 1
+    drafter_bytes_per_block = (
+        int(d_arch.num_hidden_layers)
+        * 2
+        * drafter_page_size
+        * int(d_arch.num_key_value_heads)
+        * int(d_arch.head_dim)
+        * 2
+    )
+    active_pools = max(1, int(max_batch))
+    pools = active_pools + min(max(0, int(dflash2_max_snapshots)), active_pools)
+    embed_bytes = active_pools * int(d_arch.block_size) * int(t_arch.hidden_size) * 2 * 3
+    aux_bytes = pools * ring_blocks * drafter_bytes_per_block + embed_bytes
+    qsa_layers = max(1, int(t_arch.num_hidden_layers) // 4)
+    target_bytes_per_token = qsa_layers * (2 * int(t_arch.num_key_value_heads) * int(t_arch.head_dim) * 2 + 128 * 4)
+    target_block_bytes = int(block_size) * target_bytes_per_token
+    return (aux_bytes + target_block_bytes - 1) // target_block_bytes
+
+
 def build_reused_position_tables(
     out_dir: Path,
     tensor_locations: dict[str, dict],

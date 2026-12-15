@@ -355,7 +355,8 @@ value does not match a profile with free-memory bounds.
 Setting `ORTGENAI_ENABLE_RUNTIME_PROFILE=<id>` applies the profile with that `id` and skips
 eligibility matching, so the profile of a smaller GPU can be tried on a larger one. An id that is
 not in `runtime_profiles` fails Model creation instead of falling back to the base settings; an
-empty value is ignored. The override only takes effect for models that declare `runtime_profiles`.
+empty value is ignored. The value `none` selects the base settings and skips every profile, unless a
+profile is actually named `none`, in which case that profile is applied like any other id. The override only takes effect for models that declare `runtime_profiles`.
 The forced profile's overlay is applied as written, even if the device is too small for it, and the
 integrated-status query is skipped, so a device that cannot report it does not drop the forced profile.
 
