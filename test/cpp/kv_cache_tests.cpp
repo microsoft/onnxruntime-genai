@@ -137,6 +137,12 @@ TEST(KvCacheTests, IndexedNameDiscoveryMatchesComposedNames) {
   }
 }
 
+TEST(KvCacheTests, IndexedNameDiscoveryAcceptsWideZeroPaddedLayerIndices) {
+  EXPECT_EQ(Generators::DiscoverIndexedNameLayers(
+                "past.%010d.key", {"past.0000000002.key", "past.9999999999.key"}, "test name"),
+            (std::vector<int>{2}));
+}
+
 TEST(KvCacheTests, ComposeKeyValueNamePreservesLengthLimits) {
   EXPECT_EQ(Generators::ComposeKeyValueName(std::string(62, 'a') + "%d", 3).size(), 63u);
   EXPECT_THROW(

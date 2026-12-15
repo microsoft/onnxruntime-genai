@@ -19,6 +19,7 @@ std::string ComposeIndexerName(const std::string& name_template, int layer_index
 IndexerCache::IndexerCache(State& state) : state_{state} {
   const auto& inputs = model_.config_->model.decoder.inputs;
   const auto& outputs = model_.config_->model.decoder.outputs;
+  ValidateIndexedNameTemplate(inputs.past_indexer_names, "indexer cache name");
   ValidateIndexedNameTemplate(outputs.present_indexer_names, "indexer cache name");
   ValidateIndexedNameTemplate(outputs.state_update_indexer_value_names, "indexer cache name");
   ValidateIndexedNameTemplate(outputs.state_update_indexer_row_names, "indexer cache name");

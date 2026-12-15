@@ -14,6 +14,7 @@
 #include "static_kv_cache.h"
 #include "windowed_kv_cache.h"
 #include <algorithm>
+#include <limits>
 
 namespace Generators {
 
@@ -110,14 +111,21 @@ std::vector<int> DiscoverIndexedNameLayers(std::string_view template_string,
       continue;
     const std::string_view field{name.data() + prefix.size(), name.size() - prefix.size() - suffix.size()};
     const auto first_digit = field.find_first_not_of(' ');
-    if (first_digit == std::string_view::npos || field.size() - first_digit > 9)
+    if (first_digit == std::string_view::npos)
       continue;
     int index = 0;
     bool is_decimal = true;
-    for (size_t i = first_digit; i < field.size() && is_decimal; ++i) {
-      is_decimal = IsDecimalDigit(field[i]);
-      if (is_decimal)
-        index = index * 10 + (field[i] - '0');
+    for (size_t i = first_digit; i < field.size(); ++i) {
+      if (!IsDecimalDigit(field[i])) {
+        is_decimal = false;
+        break;
+      }
+      const int digit = field[i] - '0';
+      if (index > (std::numeric_limits<int>::max() - digit) / 10) {
+        is_decimal = false;
+        break;
+      }
+      index = index * 10 + digit;
     }
     // Require an exact round trip so the discovered name is the one later composed and bound.
     if (is_decimal && FormatIndex(parsed, index) == field)

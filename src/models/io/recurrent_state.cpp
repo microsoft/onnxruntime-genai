@@ -18,6 +18,7 @@ RecurrentState::RecurrentState(State& state, bool graph_capture_variants_support
     : state_{state} {
   const auto& inputs = model_.config_->model.decoder.inputs;
   const auto& outputs = model_.config_->model.decoder.outputs;
+  ValidateIndexedNameTemplate(inputs.past_recurrent_names, "cache name");
   ValidateIndexedNameTemplate(inputs.past_conv_names, "cache name");
   ValidateIndexedNameTemplate(outputs.present_conv_names, "cache name");
   ValidateIndexedNameTemplate(outputs.present_recurrent_names, "cache name");

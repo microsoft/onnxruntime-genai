@@ -33,6 +33,7 @@ void FixAndValidateBatchDimension(
 PleState::PleState(State& state) : state_{state} {
   const auto& inputs = model_.config_->model.decoder.inputs;
   const auto& outputs = model_.config_->model.decoder.outputs;
+  ValidateIndexedNameTemplate(inputs.past_ple_token_names, "PLE state name");
   ValidateIndexedNameTemplate(inputs.past_ple_conv_names, "PLE state name");
   ValidateIndexedNameTemplate(outputs.present_ple_token_names, "PLE state name");
   ValidateIndexedNameTemplate(outputs.present_ple_conv_names, "PLE state name");
