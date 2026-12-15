@@ -34,7 +34,7 @@ from builders import bailing
 from builders.bailing import BailingMoeV3Model
 from builders.bailing_vl import BailingVLModel, BailingVLTextModel, BailingVLVisualModel
 from builders.expansions.standard import Standard
-from builders.qwen3_8.vision import save_image_processor
+from builders.qwen4.vision import save_image_processor
 from loaders import bailing as bailing_loader
 from loaders.bailing import BailingModel
 from loaders.base import QuantizedDecoderLayer, QuantizedExperts, TensorModule

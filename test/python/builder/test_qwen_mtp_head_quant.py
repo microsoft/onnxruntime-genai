@@ -16,7 +16,7 @@ from loaders.qwen import Qwen4ExpMTPModel, QwenMTPModel
 from safetensors.torch import save_file
 
 from models.builders.qwen import Qwen4ExpModel, Qwen35DenseMTPModel, Qwen35Model, Qwen35MoEModel
-from models.builders.qwen3_8 import vision as qwen_vision
+from models.builders.qwen4 import vision as qwen_vision
 
 
 def _resolve(extra_options, main_onnx_dtype=ir.DataType.INT4):
