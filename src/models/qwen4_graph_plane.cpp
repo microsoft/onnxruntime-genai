@@ -1988,39 +1988,13 @@ Qwen4PleTable::Qwen4PleTable(Qwen4Plane& plane, const std::filesystem::path& tab
       params.shard_end[i] = first_row;
     }
   } catch (...) {
-    for (auto& mapping : mappings_) {
-      if (mapping.registered) plane_.host_unregister(mapping.registered);
-      if (mapping.base) {
-        if (mapping.virtual_alloc) {
-          VirtualFree(mapping.base, 0, MEM_RELEASE);
-        } else {
-          UnmapViewOfFile(mapping.base);
-        }
-      }
-      if (mapping.map_handle) CloseHandle(static_cast<HANDLE>(mapping.map_handle));
-      if (mapping.file_handle) CloseHandle(static_cast<HANDLE>(mapping.file_handle));
+    if (const int error = ReleaseMappings(); error != 0) {
+      plane_.Check(error, "cudaHostUnregister(PLE shard) during load rollback");
     }
-    mappings_.clear();
     throw;
   }
   if (plane.set_ple_host_params) plane.set_ple_host_params(&params);
   register_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-}
-
-Qwen4PleTable::~Qwen4PleTable() {
-  if (plane_.unset_ple_host_params) plane_.unset_ple_host_params(&params);
-  for (auto& mapping : mappings_) {
-    if (mapping.registered) plane_.host_unregister(mapping.registered);
-    if (mapping.base) {
-      if (mapping.virtual_alloc) {
-        VirtualFree(mapping.base, 0, MEM_RELEASE);
-      } else {
-        UnmapViewOfFile(mapping.base);
-      }
-    }
-    if (mapping.map_handle) CloseHandle(static_cast<HANDLE>(mapping.map_handle));
-    if (mapping.file_handle) CloseHandle(static_cast<HANDLE>(mapping.file_handle));
-  }
 }
 
 #else
@@ -2161,25 +2135,51 @@ Qwen4PleTable::Qwen4PleTable(Qwen4Plane& plane, const std::filesystem::path& tab
       params.shard_end[i] = first_row;
     }
   } catch (...) {
-    for (auto& mapping : mappings_) {
-      if (mapping.registered) plane_.host_unregister(mapping.registered);
-      if (mapping.base) munmap(mapping.base, mapping.length);
+    if (const int error = ReleaseMappings(); error != 0) {
+      plane_.Check(error, "cudaHostUnregister(PLE shard) during load rollback");
     }
-    mappings_.clear();
     throw;
   }
   if (plane.set_ple_host_params) plane.set_ple_host_params(&params);
   register_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 }
 
-Qwen4PleTable::~Qwen4PleTable() {
-  if (plane_.unset_ple_host_params) plane_.unset_ple_host_params(&params);
-  for (auto& mapping : mappings_) {
-    if (mapping.registered) plane_.host_unregister(mapping.registered);
-    if (mapping.base) munmap(mapping.base, mapping.length);
+#endif
+
+#if !defined(QWEN4_GRAPH_NO_POSIX)
+int Qwen4PleTable::ReleaseMappings() noexcept {
+  int first_error = 0;
+  for (const auto& mapping : mappings_) {
+    const int error = mapping.registered ? plane_.host_unregister(mapping.registered) : 0;
+    if (first_error == 0) first_error = error;
+    // A view whose CUDA registration could not be removed must remain mapped.
+    if (error == 0 && mapping.base) {
+#if defined(_WIN32)
+      if (mapping.virtual_alloc) {
+        VirtualFree(mapping.base, 0, MEM_RELEASE);
+      } else {
+        UnmapViewOfFile(mapping.base);
+      }
+#else
+      munmap(mapping.base, mapping.length);
+#endif
+    }
+#if defined(_WIN32)
+    if (mapping.map_handle) CloseHandle(static_cast<HANDLE>(mapping.map_handle));
+    if (mapping.file_handle) CloseHandle(static_cast<HANDLE>(mapping.file_handle));
+#endif
   }
+  mappings_.clear();
+  return first_error;
 }
 
+Qwen4PleTable::~Qwen4PleTable() {
+  if (plane_.unset_ple_host_params) plane_.unset_ple_host_params(&params);
+  if (const int error = ReleaseMappings(); error != 0 && g_log.enabled && g_log.warning) {
+    Log("warning") << "cudaHostUnregister(PLE shard) during destruction: "
+                   << plane_.error_string(error) << "; leaving the registered view mapped." << std::endl;
+  }
+}
 #endif
 
 }  // namespace Generators

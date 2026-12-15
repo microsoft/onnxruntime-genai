@@ -78,6 +78,23 @@ KV_SCALES_PROVENANCE_FILE = "_kv_scales_provenance.json"
 TOKENIZER_ASSETS = (
     "chat_template.jinja", "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "added_tokens.json",
 )
+INT4_VARIANTS = {f"{q}_QMoE_INT4_MatMulNBits_INT8KV_CpuEmbed" for q in ("INT4", "NVFP4")}
+INT4_OUTPUT_FILES = {
+    "model.onnx", "model.onnx.data", "embedding.onnx", "embedding.onnx.data", "genai_config.json",
+    "package_manifest.json", "generation_config.json", "kv_scales_int8_per_channel.json", *TOKENIZER_ASSETS,
+    WEIGHTS_PROVENANCE_FILE, WEIGHTS_INDEX_FILE, KV_SCALES_PROVENANCE_FILE,
+}
+
+
+def _is_replaceable_int4_package(path: Path) -> bool:
+    if any(entry.name not in INT4_OUTPUT_FILES or entry.is_symlink() or not entry.is_file()
+           for entry in path.iterdir()):
+        return False
+    try:
+        manifest = json.loads((path / "package_manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(manifest, dict) and any(manifest.get("variant") == variant for variant in INT4_VARIANTS)
 
 
 def checkpoint_fingerprint(hf_dir: Path) -> str | None:
@@ -1700,7 +1717,7 @@ def export_int4_int8kv_package(
     inputs = [hf_dir]
     if cached_pkg is not None and cached_pkg != out_dir:
         inputs.append(cached_pkg)
-    check_output_dir(out_dir, inputs)
+    check_output_dir(out_dir, inputs, can_replace=_is_replaceable_int4_package)
     out_dir.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=f".{out_dir.name}.staging-", dir=out_dir.parent) as tmp:
         staging = Path(tmp)
@@ -1714,7 +1731,7 @@ def export_int4_int8kv_package(
         )
         validate_final_package(staging, manifest)
         (staging / "package_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-        replace_package_dir(staging, out_dir)
+        replace_package_dir(staging, out_dir, can_replace=_is_replaceable_int4_package)
     print(f"Exported INT4+INT8KV package to {out_dir} in {time.perf_counter() - t0:.2f}s:\n{json.dumps(manifest, indent=2)}", flush=True)
     return out_dir
 

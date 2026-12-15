@@ -601,6 +601,7 @@ struct Qwen4PleTable {
     void* map_handle{};
     bool virtual_alloc{};
   };
+  int ReleaseMappings() noexcept;
   Qwen4Plane& plane_;
   std::vector<Mapping> mappings_;
 };

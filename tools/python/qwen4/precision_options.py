@@ -442,22 +442,18 @@ def relayout_ple_data_files(
     allocation granularity, Linux 4 KiB / 64 KiB pages, and NVMe SSD direct-read boundaries. A table that already uses
     `num_files` files is left untouched, as are `.gguf`-backed tables. The shards and table are staged together.
     """
-    if not (1 <= int(num_files) <= 128):
-        raise ValueError(f"PLE file count must be between 1 and 128 (got {num_files})")
-    if not (pkg_dir / "ple_table.txt").is_file():
-        return {"consolidated": False}
-    with _staged_package_update(pkg_dir) as stage:
-        return _relayout_ple_data_files_staged(
-            stage, num_files, shard_align=shard_align, single_file_name=single_file_name
-        )
+    return _relayout_ple_data_files(
+        pkg_dir, num_files, shard_align=shard_align, single_file_name=single_file_name, already_staged=False
+    )
 
 
-def _relayout_ple_data_files_staged(
+def _relayout_ple_data_files(
     pkg_dir: Path,
     num_files: int,
     *,
     shard_align: int = PLE_SSD_ALIGN,
     single_file_name: str = "ple_int8.data",
+    already_staged: bool,
 ) -> dict[str, object]:
     if not (1 <= int(num_files) <= 128):
         raise ValueError(f"PLE file count must be between 1 and 128 (got {num_files})")
@@ -497,10 +493,27 @@ def _relayout_ple_data_files_staged(
     else:
         row_bytes = head_dim
 
-    base_count, rem = divmod(len(shard_entries), num_files)
     dst_names = [single_file_name] if num_files == 1 else [f"ple/ple_int8_{i:02d}.data" for i in range(num_files)]
-    if num_files > 1:
-        (pkg_dir / "ple").mkdir(exist_ok=True)
+    paths = {Path(p) for p in (*src_files, *dst_names, "ple_table.txt")}
+    if any(p.anchor or ".." in p.parts for p in paths):
+        raise ValueError("PLE relayout requires package-local shard and destination paths")
+    if already_staged:
+        return _rewrite_ple_shards(pkg_dir, dst_names, raw_lines, shard_entries, src_files, row_bytes, shard_align)
+    with _staged_package_update(pkg_dir, paths) as stage:
+        return _rewrite_ple_shards(stage, dst_names, raw_lines, shard_entries, src_files, row_bytes, shard_align)
+
+
+def _rewrite_ple_shards(
+    pkg_dir: Path,
+    dst_names: list[str],
+    raw_lines: list[str],
+    shard_entries: list[tuple[int, str, int, int]],
+    src_files: set[str],
+    row_bytes: int,
+    shard_align: int,
+) -> dict[str, object]:
+    num_files = len(dst_names)
+    base_count, rem = divmod(len(shard_entries), num_files)
 
     # Destination names may coincide with source shards, so every file is staged before any source is replaced.
     staged: list[tuple[Path, Path]] = []
@@ -510,6 +523,7 @@ def _relayout_ple_data_files_staged(
     try:
         for file_idx, dst_name in enumerate(dst_names):
             tmp_path = pkg_dir / f"{dst_name}.tmp.{os.getpid()}"
+            tmp_path.parent.mkdir(parents=True, exist_ok=True)
             staged.append((tmp_path, pkg_dir / dst_name))
             cur_off = 0
             with open(tmp_path, "wb") as out_f:
@@ -537,7 +551,7 @@ def _relayout_ple_data_files_staged(
             if tmp_path.exists():
                 tmp_path.unlink()
 
-    write_text_replacing(ple_table_path, "\n".join(new_lines) + "\n")
+    write_text_replacing(pkg_dir / "ple_table.txt", "\n".join(new_lines) + "\n")
 
     removed_files: list[str] = []
     for rel in sorted(src_files - set(dst_names)):
@@ -610,7 +624,7 @@ def consolidate_package_external_data(
 
 
 @contextmanager
-def _staged_package_update(pkg_dir: Path):
+def _staged_package_update(pkg_dir: Path, paths: set[Path] | None = None):
     """Prepare replacements against a hard-linked snapshot; writers must replace files, never edit them in place."""
     stage = pkg_dir.with_name(f".{pkg_dir.name}.consolidate.{os.getpid()}")
     stage.mkdir()
@@ -620,7 +634,8 @@ def _staged_package_update(pkg_dir: Path):
     retain_backup = False
     try:
         originals = {}
-        for src in (p for p in pkg_dir.rglob("*") if p.is_file()):
+        candidates = pkg_dir.rglob("*") if paths is None else (pkg_dir / rel for rel in paths)
+        for src in (p for p in candidates if p.is_file()):
             rel = src.relative_to(pkg_dir)
             dst = stage / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
@@ -638,12 +653,13 @@ def _staged_package_update(pkg_dir: Path):
         }
         if not changed:
             return
-        for graph in stage.rglob("*.onnx"):
+        graph_root = stage if paths is None else pkg_dir
+        for graph in graph_root.rglob("*.onnx"):
             model = onnx.load(str(graph), load_external_data=False)
             # The slices were byte-verified while writing. Reload the serialized references and check every range
             # without materializing a complete 35B decoder (or rejecting the package's intentional hard links).
-            for loc, end in model_external_data_files(model, graph.relative_to(stage).as_posix()).items():
-                data = stage / loc
+            for loc, end in model_external_data_files(model, graph.relative_to(graph_root).as_posix()).items():
+                data = stage / loc if paths is None or Path(loc) in changed else pkg_dir / loc
                 if not data.is_file() or (end is not None and data.stat().st_size < end):
                     raise RuntimeError(f"Staged graph {graph.name} references missing or truncated data: {loc}")
         backup.mkdir()
@@ -669,7 +685,12 @@ def _staged_package_update(pkg_dir: Path):
                 retain_backup = True
                 raise RuntimeError(f"Could not restore the package; original files retained in {backup}") from error
             raise
-        for directory in sorted(pkg_dir.rglob("*"), reverse=True):
+        directories = (
+            pkg_dir.rglob("*")
+            if paths is None
+            else {pkg_dir / parent for rel in changed for parent in rel.parents if parent != Path(".")}
+        )
+        for directory in sorted(directories, reverse=True):
             if directory.is_dir() and not any(directory.iterdir()):
                 directory.rmdir()
     finally:
@@ -908,7 +929,7 @@ def consolidate_package_external_data_staged(
 
     ple_info: dict[str, object] = {"consolidated": False}
     if ple_num_files is not None:
-        ple_info = _relayout_ple_data_files_staged(pkg_dir, ple_num_files)
+        ple_info = _relayout_ple_data_files(pkg_dir, ple_num_files, already_staged=True)
         if ple_info.get("consolidated"):
             removed_files.extend(ple_info.get("removed_files", []))
 

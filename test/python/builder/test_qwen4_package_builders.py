@@ -3047,8 +3047,12 @@ def test_offline_bank_reuse_preserves_fingerprints_and_rejects_unverifiable_chec
     for name in ("build_embedding_model_proto", "build_dflash2_model_proto", "build_target_model_proto"):
         monkeypatch.setattr(gb, name, lambda *_, **__: stub_graph)
     out = tmp_path / "offline"
-    out.mkdir()
-    pkg._prepare_procedural_base_assets(out, None, None, reuse_banks_from=bank, copy=True)
+    argv = ["--reuse-banks-from", str(bank), "--out", str(out), "--copy", "--qmoe-xyz", "48,0,0"]
+    monkeypatch.setattr(pkg, "DEFAULT_HF_DIR", tmp_path / "unavailable-target")
+    monkeypatch.setattr(pkg, "DEFAULT_DFLASH_DIR", tmp_path / "unavailable-drafter")
+    # These synthetic banks exercise CLI reuse through graph construction, not QMoE quantization.
+    with pytest.raises(ValueError, match="Target model has no com.microsoft::QMoE nodes"):
+        pkg.main(argv)
     metadata = json.loads((out / "bank_metadata.json").read_text())
     assert metadata["checkpoint_fingerprint"] == "recorded-target"
     assert metadata["dflash_checkpoint_fingerprint"] == "recorded-drafter"
@@ -3060,10 +3064,10 @@ def test_offline_bank_reuse_preserves_fingerprints_and_rejects_unverifiable_chec
 
     before = snapshot(out)
     with pytest.raises(ValueError, match="Cannot verify checkpoint supplied with --hf-dir"):
-        pkg._prepare_procedural_base_assets(out, hf_dir, None, reuse_banks_from=bank)
+        pkg.main([*argv, "--hf-dir", str(hf_dir)])
     (df_dir / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"weight": "missing.safetensors"}}))
     with pytest.raises(ValueError, match=r"--dflash-dir: .*missing checkpoint shard"):
-        pkg._prepare_procedural_base_assets(out, None, df_dir, reuse_banks_from=bank)
+        pkg.main([*argv, "--dflash-dir", str(df_dir)])
     assert snapshot(out) == before
 
 
@@ -3723,6 +3727,37 @@ def test_clean_export_migrates_inherited_drafter_data_without_rewriting_attentio
         shutil.copy2(out / name, isolated / name)
     loaded = onnx.load(str(isolated / "dflash2.onnx"), load_external_data=True)
     assert loaded.graph.initializer[0].raw_data == data
+
+
+@pytest.mark.parametrize("requested_count", [1, 2])
+def test_ple_only_relayout_does_not_stage_unrelated_weights(tmp_path, monkeypatch, requested_count):
+    prec = import_precision_options()
+    (tmp_path / "model.onnx.data").write_bytes(b"unrelated weights")
+    (tmp_path / "ple_int8.data").write_bytes(b"abcdefgh")
+    (tmp_path / "ple_table.txt").write_text(
+        "head_dim 4\nshard ple_int8.data 0 1\nshard ple_int8.data 4 1\n", encoding="utf-8"
+    )
+    copied = []
+    copy2 = prec.shutil.copy2
+
+    def deny_hardlink(*_):
+        raise OSError("hard links unavailable")
+
+    def copy_and_record(src, dst):
+        copied.append(src.name)
+        return copy2(src, dst)
+
+    monkeypatch.setattr(prec.os, "link", deny_hardlink)
+    monkeypatch.setattr(prec.shutil, "copy2", copy_and_record)
+    info = prec.relayout_ple_data_files(tmp_path, requested_count, shard_align=4)
+    assert (tmp_path / "model.onnx.data").read_bytes() == b"unrelated weights"
+    if requested_count == 1:
+        assert not info["consolidated"]
+        assert copied == []
+    else:
+        assert set(copied) == {"ple_table.txt", "ple_int8.data"}
+        assert [(tmp_path / name).read_bytes() for name in info["ple_files"]] == [b"abcd", b"efgh"]
+        assert not (tmp_path / "ple_int8.data").exists()
 
 
 @pytest.mark.parametrize("explicit_files", [None, 2, 3])

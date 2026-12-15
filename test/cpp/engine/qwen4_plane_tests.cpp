@@ -106,6 +106,7 @@ struct StubPlaneState {
   static inline std::vector<void*> unregistered_ptrs;
   static inline bool fail_get_device_pointer = false;
   static inline bool fail_second_shard_registration = false;
+  static inline bool fail_unregister = false;
   static constexpr uintptr_t kDeviceOffset = 0x100000u;
 
   // The embedding exports record their calls; the gather returns gather_error.
@@ -125,6 +126,7 @@ struct StubPlaneState {
     unregistered_ptrs.clear();
     fail_get_device_pointer = false;
     fail_second_shard_registration = false;
+    fail_unregister = false;
     gather_calls.clear();
     legacy_gather_calls.clear();
     gather_error = 0;
@@ -138,7 +140,7 @@ struct StubPlaneState {
   }
   static int HostUnregister(void* ptr) {
     unregistered_ptrs.push_back(ptr);
-    return 0;
+    return fail_unregister ? 1 : 0;
   }
   static int HostGetDevicePointer(void** dev_ptr, void* host_ptr, unsigned) {
     if (fail_get_device_pointer) {
@@ -897,6 +899,29 @@ TEST(Qwen4PleTableTest, AutomaticPinFailureRollsBackBeforeStagedReads) {
   StubPlaneState::fail_second_shard_registration = true;
   EXPECT_THROW(Qwen4PleTable::Load(plane, table, dir, 64, false, false), std::runtime_error);
   EXPECT_EQ(StubPlaneState::unregistered_ptrs, StubPlaneState::registered_ptrs);
+
+  StubPlaneState::Reset();
+  StubPlaneState::fail_second_shard_registration = true;
+  StubPlaneState::fail_unregister = true;
+  try {
+    Qwen4PleTable::Load(plane, table, dir, 64, false, true);
+    ADD_FAILURE() << "Staged fallback must not run after failed unregister";
+  } catch (const std::runtime_error& error) {
+    EXPECT_NE(std::string_view(error.what()).find("cudaHostUnregister"), std::string_view::npos);
+  }
+  EXPECT_EQ(StubPlaneState::unregistered_ptrs, StubPlaneState::registered_ptrs);
+  ASSERT_EQ(StubPlaneState::registered_ptrs.size(), 1u);
+  MEMORY_BASIC_INFORMATION memory{};
+  ASSERT_NE(VirtualQuery(StubPlaneState::registered_ptrs.front(), &memory, sizeof(memory)), 0u);
+  EXPECT_EQ(memory.State, static_cast<DWORD>(MEM_COMMIT));
+  if (memory.State == MEM_COMMIT) {
+    // The test stub never actually registers the view with CUDA.
+    if (memory.Type == MEM_MAPPED) {
+      EXPECT_TRUE(UnmapViewOfFile(memory.AllocationBase));
+    } else {
+      EXPECT_TRUE(VirtualFree(memory.AllocationBase, 0, MEM_RELEASE));
+    }
+  }
 
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
