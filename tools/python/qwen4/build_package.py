@@ -2112,8 +2112,12 @@ def ensure_qmoe_int4_bank(
     hidden_size: int = 2560,
     inter_size: int = 640,
     bs4: int = 32,
+    ckpt_fp: str | None = None,
 ) -> None:
-    """Verify that `qmoe_int4.data` and `qmoe_scales.data` exist in `pool_dir`, quantizing from `hf_dir` if missing."""
+    """Verify that `qmoe_int4.data` and `qmoe_scales.data` exist in `pool_dir`, quantizing from `hf_dir` if missing.
+
+    `ckpt_fp` is the target fingerprint the banks must match when it is known without `hf_dir` (offline reuse).
+    """
     w_p = pool_dir / "qmoe_int4.data"
     s_p = pool_dir / "qmoe_scales.data"
     fc1_w_sz = num_experts * hidden_size * (2 * inter_size // 2)
@@ -2122,7 +2126,7 @@ def ensure_qmoe_int4_bank(
     fc2_s_sz = num_experts * hidden_size * (inter_size // bs4) * 2
     exp_w_sz = num_layers * (fc1_w_sz + fc2_w_sz)
     exp_s_sz = num_layers * (fc1_s_sz + fc2_s_sz)
-    req_ckpt_fp = checkpoint_fingerprint(hf_dir)
+    req_ckpt_fp = ckpt_fp if ckpt_fp is not None else checkpoint_fingerprint(hf_dir)
     req_meta = _int4_bank_meta_entry(
         num_layers=num_layers,
         num_experts=num_experts,
@@ -2209,9 +2213,10 @@ def ensure_qmoe_banks(
     needed_specs: list[tuple[str, int, int, str, bool, str, str, list[int], list[int]]],
     hf_dir: Path | None = None,
     num_layers: int = 48,
+    ckpt_fp: str | None = None,
 ) -> None:
     """Verify that all required low-bit QMoE bank files exist in `pool_dir`, quantizing from `hf_dir` if missing."""
-    req_ckpt_fp = checkpoint_fingerprint(hf_dir)
+    req_ckpt_fp = ckpt_fp if ckpt_fp is not None else checkpoint_fingerprint(hf_dir)
     need_build = []
     for spec in needed_specs:
         _proj, _bits, _bs, _mode, _sm80, w_fn, s_fn, w_sh, s_sh = spec
@@ -2923,6 +2928,19 @@ def _requested_checkpoint_fingerprint(path: Path | None, flag: str) -> str | Non
         for shard in sorted(set(reader.weight_map.values())):
             if not (path / shard).is_file():
                 raise FileNotFoundError(f"missing checkpoint shard {shard}")
+            # Validate before anything (bank-reuse fallback included) resets the output: an empty or truncated shard
+            # must fail here, not after the previous package was deleted.
+            size = (path / shard).stat().st_size
+            base_off, header = reader._get_header(shard)
+            for name, info in header.items():
+                if name == "__metadata__":
+                    continue
+                start, end = info["data_offsets"]
+                if not 0 <= start <= end or base_off + end > size:
+                    raise ValueError(f"checkpoint shard {shard} is truncated: {name} ends past its {size} bytes")
+        missing = sorted(name for name, shard in reader.weight_map.items() if name not in reader._get_header(shard)[1])
+        if missing:
+            raise ValueError(f"checkpoint index names tensors missing from their shards: {', '.join(missing[:5])}")
         return reader.checkpoint_fingerprint()
     except (OSError, ValueError, KeyError, TypeError, struct.error) as error:
         raise ValueError(f"Cannot verify checkpoint supplied with {flag}: {path}: {error}") from error
@@ -3586,6 +3604,9 @@ def build_rc5_package(
     default_pool_parent = (base_pkg_resolved or reuse_resolved or out_pkg.resolve()).parent
     effective_pool_dir = (pool_dir or (default_pool_parent / "_qmoe_lowbit_shared_banks")).resolve()
     req_ckpt_fp = checkpoint_fingerprint(hf_dir)
+    if req_ckpt_fp is None and reuse_resolved is not None:
+        # Offline reuse keeps the reused package's target weights, so shared-pool banks must match its fingerprint.
+        req_ckpt_fp = _recorded_checkpoint_fingerprint(reuse_resolved, "checkpoint_fingerprint")
 
     int4_fc1_w_sz = num_experts * hidden_size * (2 * inter_size // 2)
     int4_fc2_w_sz = num_experts * inter_size * (hidden_size // 2)
@@ -3628,6 +3649,7 @@ def build_rc5_package(
                 hidden_size=hidden_size,
                 inter_size=inter_size,
                 bs4=bs4,
+                ckpt_fp=req_ckpt_fp,
             )
 
     needed_bank_specs: list[tuple[str, int, int, str, bool, str, str, list[int], list[int]]] = []
@@ -3709,7 +3731,9 @@ def build_rc5_package(
             ):
                 missing_in_base.append(spec)
         if missing_in_base:
-            ensure_qmoe_banks(effective_pool_dir, missing_in_base, hf_dir=hf_dir, num_layers=num_layers)
+            ensure_qmoe_banks(
+                effective_pool_dir, missing_in_base, hf_dir=hf_dir, num_layers=num_layers, ckpt_fp=req_ckpt_fp
+            )
 
     _layer_recipe, needed_banks = rewrite_qmoe_layers(model, layers_4, layers_3, layers_2, bs4=bs4, bs3=bs3, bs2=bs2)
     offload_check = prepare_qmoe_for_offload(model)
@@ -4232,15 +4256,19 @@ def _profile_eligibilities_intersect(a: dict, b: dict) -> bool:
     def upper(key: str) -> int:
         return min(a.get(key, 2**64 - 1), b.get(key, 2**64 - 1))
 
+    def integrated(eligibility: dict):
+        # The runtime accepts `is_integrated_device` as an alias of `is_integrated`.
+        return eligibility.get("is_integrated", eligibility.get("is_integrated_device"))
+
     minimum_free = lower("minimum_free_device_memory_bytes")
     minimum_host = max(lower("minimum_effective_host_memory_bytes"), lower("minimum_available_host_memory_bytes"))
     maximum_total = upper("maximum_total_device_memory_bytes")
-    integrated = (a.get("is_integrated"), b.get("is_integrated"))
+    integrated_pair = (integrated(a), integrated(b))
     return (
         lower("minimum_total_device_memory_bytes") <= maximum_total
         and minimum_free <= min(upper("maximum_free_device_memory_bytes"), maximum_total)
         and minimum_host <= upper("maximum_effective_host_memory_bytes")
-        and (None in integrated or integrated[0] == integrated[1])
+        and (None in integrated_pair or integrated_pair[0] == integrated_pair[1])
     )
 
 
@@ -4303,6 +4331,9 @@ def export_clean_package(
     model = onnx.load(str(dec_path), load_external_data=False)
     is_gguf = any(n.op_type in ("MoEPacked", "MatMulPacked", "GatherPacked") for n in model.graph.node)
     int8kv_filename = "model_int8kv.onnx" if (src_root / "model_int8kv.onnx").is_file() else None
+    # Full-device profiles keep the configured decoder (which may be nested); only a source whose default decoder is
+    # the INT8-KV offload variant falls back to the root FP decoder.
+    base_dec_filename = "model.onnx" if dec_filename == int8kv_filename else dec_filename
 
     arch, dflash_arch = _recover_base_pkg_arch(src_root, model, None, None)
     popularity_file = existing_popularity_file(src_root, src_cfg)
@@ -4365,7 +4396,7 @@ def export_clean_package(
             config["runtime_profiles"] = load_runtime_profiles_from_json(runtime_profiles_json)
         else:
             if int8kv_filename is not None:
-                config["model"]["decoder"]["filename"] = "model.onnx"
+                config["model"]["decoder"]["filename"] = base_dec_filename
             config["runtime_profiles"] = default_gguf_runtime_profiles(
                 total_weight_bytes,
                 None if int8kv_filename is not None else dec_filename,
@@ -4416,7 +4447,7 @@ def export_clean_package(
         if is_qwen4_35b and loaded_profiles is None and DEFAULT_QWEN4_35B_RUNTIME_PROFILES_JSON.is_file():
             loaded_profiles = load_runtime_profiles_from_json(DEFAULT_QWEN4_35B_RUNTIME_PROFILES_JSON)
         if int8kv_filename is not None and inferred_capacity is None and loaded_profiles is None:
-            config["model"]["decoder"]["filename"] = "model.onnx"
+            config["model"]["decoder"]["filename"] = base_dec_filename
         configure_rc5_genai_config(
             config,
             has_int3_layers=y_int3 > 0,
@@ -4443,11 +4474,23 @@ def export_clean_package(
 
     # Explicit, bundled, or generated profiles for this export win; retain compatible source-only IDs.
     profiles = {p["id"]: p for p in config["runtime_profiles"]}
+    omitted_source_profiles: dict[str, list[str]] = {}
     for profile in src_cfg.get("runtime_profiles", []):
-        if profile["id"] not in profiles and not any(
-            _profile_eligibilities_intersect(profile["eligibility"], current["eligibility"])
-            for current in profiles.values()
-        ):
+        if profile["id"] in profiles:
+            continue
+        conflicts = [
+            current_id
+            for current_id, current in profiles.items()
+            if _profile_eligibilities_intersect(profile["eligibility"], current["eligibility"])
+        ]
+        if conflicts:
+            omitted_source_profiles[profile["id"]] = conflicts
+            print(
+                f"Omitting source runtime profile {profile['id']!r}: its eligibility overlaps "
+                f"export profile(s) {', '.join(repr(c) for c in conflicts)}",
+                flush=True,
+            )
+        else:
             profiles[profile["id"]] = profile
     config["runtime_profiles"] = list(profiles.values())
     apply_clean_package_config(config, tactic_cache_dir=tactic_cache_dir)
@@ -4521,6 +4564,7 @@ def export_clean_package(
         "clean_package": True,
         "files": kept_files,
         "runtime_profiles": [p["id"] for p in config.get("runtime_profiles", [])],
+        "omitted_source_profiles": omitted_source_profiles,
     }
 
 

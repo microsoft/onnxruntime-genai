@@ -238,6 +238,17 @@ class VmmPagedTensor {
     mapped_bytes_ = 0;
   }
 
+  // Final teardown: releases every page or, if any cannot be released now, abandons the reservation
+  // and the pages it still backs so the destructor cannot retry later. Returns true when all were released.
+  bool ReleaseOrAbandon() noexcept {
+    ReleaseAll();
+    if (!ptr_) return true;
+    ptr_ = nullptr;
+    va_bytes_ = 0;
+    page_handles_.clear();
+    return false;
+  }
+
  private:
   DeviceInterface* device_{};
   uint8_t* ptr_{};
@@ -319,8 +330,18 @@ class ElasticKvMoeCoordinator {
       return existing;
     }
     auto created = std::shared_ptr<ElasticKvMoeCoordinator>(new ElasticKvMoeCoordinator(device));
+    // Pages a closed pool could not unmap outlive its coordinator, so their reclaim floor is restored.
+    created->retained_reclaim_bytes_ = RetainedReclaimBytes(device);
+    created->reclaim_target_bytes_ = created->retained_reclaim_bytes_;
     reg[device] = created;
     return created;
+  }
+
+  // Device teardown: the device's pages are gone, so nothing retained remains to account for.
+  static void ForgetDevice(DeviceInterface* device) noexcept {
+    auto& retained = RetainedReclaimRegistry();
+    std::lock_guard<std::mutex> lk(retained.mu);
+    retained.bytes.erase(device);
   }
 
   void RegisterPool(const void* pool_owner, bool reclaim_required = false,
@@ -521,6 +542,10 @@ class ElasticKvMoeCoordinator {
     std::lock_guard<std::mutex> lk(mu_);
     if (!pages_released) {
       retained_reclaim_bytes_ = std::max(retained_reclaim_bytes_, reclaim_target_bytes_);
+      auto& retained = RetainedReclaimRegistry();
+      std::lock_guard<std::mutex> retained_lk(retained.mu);
+      auto& bytes = retained.bytes[device_];
+      bytes = std::max(bytes, retained_reclaim_bytes_);
     }
     if (auto it = pools_.find(pool_owner); it != pools_.end()) {
       if (it->second.session_key) {
@@ -576,6 +601,23 @@ class ElasticKvMoeCoordinator {
   };
 
   explicit ElasticKvMoeCoordinator(DeviceInterface* device) : device_{device} {}
+
+  struct RetainedReclaimState {
+    std::mutex mu;
+    std::unordered_map<const DeviceInterface*, uint64_t> bytes;
+  };
+
+  static RetainedReclaimState& RetainedReclaimRegistry() noexcept {
+    static RetainedReclaimState state;
+    return state;
+  }
+
+  static uint64_t RetainedReclaimBytes(const DeviceInterface* device) noexcept {
+    auto& retained = RetainedReclaimRegistry();
+    std::lock_guard<std::mutex> lk(retained.mu);
+    const auto it = retained.bytes.find(device);
+    return it == retained.bytes.end() ? 0 : it->second;
+  }
 
   bool IsSessionWarmLocked(const void* session_key) const noexcept {
     if (!session_key) return false;

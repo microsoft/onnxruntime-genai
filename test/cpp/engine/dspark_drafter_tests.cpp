@@ -63,6 +63,7 @@ struct FailingZeroBuffer final : DeviceBuffer {
 };
 
 struct MockDsparkCudaDevice final : DeviceInterface {
+  ~MockDsparkCudaDevice() { ElasticKvMoeCoordinator::ForgetDevice(this); }
   DeviceType GetType() const override { return DeviceType::CUDA; }
   int GetDeviceId(const ProviderOptions*) override { return 0; }
   void InitOrt(const OrtApi&, Ort::Allocator&) override {}
@@ -370,8 +371,9 @@ TEST(DsparkDrafterTest, FailedMappingRollbackPoisonsCacheAndRetainsReclaim) {
 TEST(DsparkDrafterTest, ClosingPoolKeepsReclaimCountedUntilPagesAreReleased) {
   ScopedTestEnv enabled("ORT_GENAI_PAGED_VMM_KV", "1");
   ScopedTestEnv initial("ORT_GENAI_PAGED_VMM_INIT_BLOCKS", "4");
-  for (const bool unmap_succeeds_on_close : {true, false}) {
-    SCOPED_TRACE(::testing::Message() << "unmap_succeeds_on_close=" << unmap_succeeds_on_close);
+  enum class CloseUnmap { Succeeds, AlwaysFails, FailsOnce };
+  for (const auto close_unmap : {CloseUnmap::Succeeds, CloseUnmap::AlwaysFails, CloseUnmap::FailsOnce}) {
+    SCOPED_TRACE(::testing::Message() << "close_unmap=" << static_cast<int>(close_unmap));
     MockDsparkCudaDevice dev;
     auto coord = ElasticKvMoeCoordinator::ForDevice(&dev);
     auto cfg = MakeDsparkPoolConfig();
@@ -388,10 +390,14 @@ TEST(DsparkDrafterTest, ClosingPoolKeepsReclaimCountedUntilPagesAreReleased) {
     const uint64_t reclaim = coord->CurrentReclaimTargetBytes();
     ASSERT_GT(reclaim, 0u);
 
-    dev.fail_unmap = !unmap_succeeds_on_close;
+    dev.fail_unmap = close_unmap == CloseUnmap::AlwaysFails;
+    // A failure on the first close attempt must be final: no hidden destructor retry may free the
+    // pages after the pool already reported them to the coordinator as retained.
+    dev.fail_on_unmap_call = close_unmap == CloseUnmap::FailsOnce ? dev.unmap_calls + 1 : 0;
     caches.clear();
     pool.reset();
-    if (unmap_succeeds_on_close) {
+    dev.fail_unmap = false;
+    if (close_unmap == CloseUnmap::Succeeds) {
       EXPECT_EQ(dev.live_pages, 0u);
       EXPECT_EQ(coord->CurrentReclaimTargetBytes(), 0u);
       EXPECT_EQ(dev.last_reclaim, 0u);
@@ -399,8 +405,17 @@ TEST(DsparkDrafterTest, ClosingPoolKeepsReclaimCountedUntilPagesAreReleased) {
       EXPECT_GT(dev.live_pages, 0u);
       EXPECT_EQ(coord->CurrentReclaimTargetBytes(), reclaim);
       EXPECT_EQ(dev.last_reclaim, reclaim);
+      // The leaked pages outlive the last coordinator reference, and so does their reclaim floor.
+      coord.reset();
+      coord = ElasticKvMoeCoordinator::ForDevice(&dev);
+      EXPECT_EQ(coord->CurrentReclaimTargetBytes(), reclaim);
+      int other_pool = 0;
+      coord->RegisterPool(&other_pool);
+      coord->UpdatePoolExpanded(&other_pool, false);
+      coord->UnregisterPool(&other_pool);
+      EXPECT_EQ(coord->CurrentReclaimTargetBytes(), reclaim);
     }
-    dev.fail_unmap = false;
+    coord.reset();
   }
 }
 
