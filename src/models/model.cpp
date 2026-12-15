@@ -635,12 +635,23 @@ bool IsPathValuedSessionOption(std::string_view key) {
          key == kOrtSessionOptionEpContextFilePath;
 }
 
-// Adds a string-valued session config entry, resolving the value of a path-valued key against the model root.
+constexpr std::string_view kMoeOffloadCpuThreadsOption = "session.moe.offload.cpu_threads";
+
+// Adds a string-valued session config entry, resolving path-valued keys against the model root and
+// clamping session.moe.offload.cpu_threads to the host CPU's logical concurrency to avoid oversubscription.
 void AddSessionConfigEntry(const Config& config, OrtSessionOptions& session_options, const std::string& key,
                            const std::string& value) {
   if (!value.empty() && IsPathValuedSessionOption(key)) {
     const std::string resolved = config.ResolvePath(value).string();
     session_options.AddConfigEntry(key.c_str(), resolved.c_str());
+  } else if (key == kMoeOffloadCpuThreadsOption) {
+    const unsigned int hw_threads = std::thread::hardware_concurrency();
+    const std::string clamped = ClampMoeOffloadCpuThreads(value, hw_threads);
+    if (clamped != value && g_log.enabled) {
+      Log("info") << "Clamped " << key << " from " << value << " to " << clamped
+                  << " (hardware_concurrency=" << hw_threads << ")" << std::endl;
+    }
+    session_options.AddConfigEntry(key.c_str(), clamped.c_str());
   } else {
     session_options.AddConfigEntry(key.c_str(), value.c_str());
   }
