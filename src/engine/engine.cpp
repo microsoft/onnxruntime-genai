@@ -436,7 +436,7 @@ void Engine::PrepareDflash2Feeds(const StepPlan& plan,
   }
 }
 
-void Engine::PublishDflash2Drafts(ScheduledRequests& scheduled_requests) {
+void Engine::RunDflash2Proposal(ScheduledRequests& scheduled_requests) {
   if (dflash2_feeds_.empty()) {
     return;
   }
@@ -456,7 +456,10 @@ void Engine::PublishDflash2Drafts(ScheduledRequests& scheduled_requests) {
   }
   ReleaseConsumedDflash2Checkpoints();
   PublishDflash2DraftResults();
-  if (!dflash2_prefix_checkpoints_enabled_) {
+}
+
+void Engine::PublishDflash2PrefixCheckpoints() {
+  if (!dflash2_prefix_checkpoints_enabled_ || dflash2_feeds_.empty()) {
     return;
   }
   for (size_t i = 0; i < dflash2_feeds_.size(); ++i) {
@@ -2720,18 +2723,7 @@ void Engine::RunDynamic() {
         PublishMtpDrafts(*mtp_step);
       }
       if (dflash2_feeds_ready) {
-        try {
-          PublishDflash2Drafts(scheduled_requests);
-          dflash2_consecutive_failures_ = 0;
-          // Sampled proposals and truncated tails do not measure steady adaptive greedy costs.
-          if (dflash2_feeds_.size() == 1 && dflash2_feeds_[0].adaptive_draft_width &&
-              !step_plan_.requests[0].is_prefill) {
-            const float step_ms =
-                std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - step_wall_t0).count();
-            dflash2_drafter_->RecordVerifyStepLatency(step_plan_.requests[0].unprocessed_token_count, step_ms);
-          }
-        } catch (...) {
-          const auto dflash2_error = std::current_exception();
+        const auto handle_dflash2_error = [&](std::exception_ptr dflash2_error) {
           bool contract_error = false;
           try {
             std::rethrow_exception(dflash2_error);
@@ -2740,6 +2732,38 @@ void Engine::RunDynamic() {
           } catch (...) {
           }
           RecordDflash2Failure(dflash2_error, contract_error);
+        };
+        bool proposal_succeeded = false;
+        const auto run_proposal = [&] {
+          try {
+            RunDflash2Proposal(scheduled_requests);
+            proposal_succeeded = true;
+          } catch (...) {
+            handle_dflash2_error(std::current_exception());
+          }
+        };
+        auto* fixed = reservation->FixedReservation();
+        if (fixed &&
+            step_plan_.requests.size() == 1 && !step_plan_.requests[0].is_prefill &&
+            dflash2_feeds_.size() == 1 && dflash2_feeds_[0].wants_drafts) {
+          fixed->ReplayAlongsideDraft(run_proposal);
+        } else {
+          run_proposal();
+        }
+        if (proposal_succeeded) {
+          try {
+            PublishDflash2PrefixCheckpoints();
+            dflash2_consecutive_failures_ = 0;
+            // Sampled proposals and truncated tails do not measure steady adaptive greedy costs.
+            if (dflash2_feeds_.size() == 1 && dflash2_feeds_[0].adaptive_draft_width &&
+                !step_plan_.requests[0].is_prefill) {
+              const float step_ms =
+                  std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - step_wall_t0).count();
+              dflash2_drafter_->RecordVerifyStepLatency(step_plan_.requests[0].unprocessed_token_count, step_ms);
+            }
+          } catch (...) {
+            handle_dflash2_error(std::current_exception());
+          }
         }
       }
     } catch (...) {
