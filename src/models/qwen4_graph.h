@@ -180,10 +180,34 @@ struct Qwen4KvFormatFeatures {
   int resolved_elem_bytes{0};           // non-zero when a uniform native/static format overrides storage element width
 };
 
-// Classifies the effective runtime KV format configured via decoder.kv_cache and decoder.session_options.
-Qwen4KvFormatFeatures ResolveQwen4KvFormatFeatures(const Config& config);
+// One KV cache layer of an exported graph: its past key input and the k_cache_format / v_cache_format attributes of the
+// nodes that read it (empty when the graph sets none). ORT keeps these formats for a side that no runtime setting overrides.
+struct Qwen4KvCacheLayerFormat {
+  std::string key_input;  // e.g. "past_key_values.3.key" or "head.past_key_values.0.key"
+  std::string k_cache_format;
+  std::string v_cache_format;
+};
 
-void ValidateQwen4MultiSlotConfig(const Config& config);
+// The KV cache layers of a graph (top-level nodes consuming a "*past_key_values.N.key|value" input), or nullopt when the
+// model cannot be read.
+std::optional<std::vector<Qwen4KvCacheLayerFormat>> ReadQwen4OnnxKvCacheLayerFormats(const std::filesystem::path& model_file);
+std::optional<std::vector<Qwen4KvCacheLayerFormat>> ReadQwen4OnnxKvCacheLayerFormats(std::span<const std::byte> model_bytes);
+
+// Classifies the effective KV format of every cache layer: the session.kv_cache.* entries (explicit entries win over the
+// ones generated from decoder.kv_cache, a layer_format entry replaces the global pair for its layer), and, for a side no
+// runtime setting names, the graph's own k_cache_format / v_cache_format attribute. Without `layers` (graph unread) every
+// configured format is assumed to reach some layer.
+Qwen4KvFormatFeatures ResolveQwen4KvFormatFeatures(const Config& config, std::span<const Qwen4KvCacheLayerFormat> layers = {});
+
+void ValidateQwen4MultiSlotConfig(const Config& config, std::span<const Qwen4KvCacheLayerFormat> layers = {});
+
+// Number of ORT sessions that read and write the MTP head KV cache: the S=1 and S=2 head sessions without the fold stack;
+// with it the fold target plus head_r2 and the separate head-KV prefill graph when they are used. 0 without MTP.
+int Qwen4MtpHeadKvSessionCount(const Config& config);
+
+// Throws when the MTP head KV cache uses CPTC / a recent window while several sessions share it: each ORT session keeps the
+// sink/ring state of a CPTC cache privately, so a session that did not write the history would read it missing or stale.
+void ValidateQwen4MtpHeadKvFormat(const Config& config, bool head_kv_uses_cptc_or_window);
 
 // Throws a std::runtime_error unless a target graph with these outputs can be run for `request_slots` slots at once: every slot
 // keeps its own accepted prefix of the verify rows, which the batched run restores per slot from the compact state_update.*

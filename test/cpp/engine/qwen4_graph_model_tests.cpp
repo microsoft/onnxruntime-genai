@@ -2802,6 +2802,136 @@ TEST(Qwen4CacheShapeTest, KvFormatFeaturesAndMultiSlotGuards) {
   }
 }
 
+// Without a runtime override ORT keeps the k_cache_format / v_cache_format the graph was exported with, so a CPTC graph
+// under preset=auto (or no preset) still keeps kernel-private sink/ring state.
+TEST(Qwen4CacheShapeTest, ExportedCptcGraphFormatsCountWithoutARuntimeOverride) {
+  namespace kvc = onnxruntime::kv_cache;
+  kvc::KvCacheFormatPair cptc;
+  std::string err;
+  ASSERT_TRUE(kvc::ParseKvFormatPair("k4v4_cptc", cptc, err)) << err;
+  const auto attr = [](const std::string& name, const std::string& value) {
+    return ProtoBytes(1, name) + ProtoBytes(4, value) + ProtoVarintField(20, 3);
+  };
+  const std::string cptc_node = ProtoBytes(1, "query") + ProtoBytes(1, "past_key_values.3.key") +
+                                ProtoBytes(1, "past_key_values.3.value") + ProtoBytes(4, "DynamicSparseAttention") +
+                                ProtoBytes(5, attr("k_cache_format", kvc::KvFormatToString(cptc.k))) +
+                                ProtoBytes(5, attr("v_cache_format", kvc::KvFormatToString(cptc.v)));
+  const std::string plain_node = ProtoBytes(1, "past_key_values.7.key") + ProtoBytes(1, "past_key_values.7.value") +
+                                 ProtoBytes(4, "DynamicSparseAttention");
+  const std::string graph = ProtoBytes(1, cptc_node) + ProtoBytes(1, plain_node) + ProtoBytes(12, ProtoValueInfo("logits"));
+  const auto dir = MakeScratchDir("onnx_kv_formats");
+  const auto file = WriteFile(dir / "cptc.onnx", ProtoVarintField(1, 9) + ProtoBytes(7, graph));
+  const auto layers = ReadQwen4OnnxKvCacheLayerFormats(file);
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  ASSERT_TRUE(layers.has_value());
+  ASSERT_EQ(layers->size(), 2u);
+  EXPECT_EQ((*layers)[0].key_input, "past_key_values.3.key");
+  EXPECT_EQ((*layers)[0].k_cache_format, kvc::KvFormatToString(cptc.k));
+  EXPECT_EQ((*layers)[0].v_cache_format, kvc::KvFormatToString(cptc.v));
+  EXPECT_EQ((*layers)[1].key_input, "past_key_values.7.key");
+  EXPECT_TRUE((*layers)[1].k_cache_format.empty());
+
+  for (const char* preset : {"", "auto"}) {
+    SCOPED_TRACE(preset);
+    Config cfg;
+    cfg.model.qwen4_graph.fold.enabled = true;
+    cfg.model.qwen4_graph.prefill.enabled = true;
+    cfg.model.qwen4_graph.max_batch_size = 2;
+    if (*preset) cfg.model.decoder.session_options.config_entries.emplace_back("session.kv_cache.preset", preset);
+    const auto f = ResolveQwen4KvFormatFeatures(cfg, *layers);
+    EXPECT_TRUE(f.uses_cptc_or_window);
+    EXPECT_TRUE(f.disables_host_streaming);
+    EXPECT_THROW(ValidateQwen4MultiSlotConfig(cfg, *layers), std::runtime_error);
+
+    // A runtime format replaces the exported one.
+    cfg.model.decoder.session_options.config_entries.emplace_back("session.kv_cache.preset", "fp16");
+    EXPECT_FALSE(ResolveQwen4KvFormatFeatures(cfg, *layers).uses_cptc_or_window);
+    EXPECT_NO_THROW(ValidateQwen4MultiSlotConfig(cfg, *layers));
+  }
+}
+
+// A global CPTC preset that per-layer overrides replace on every cache layer of the graph reaches no layer.
+TEST(Qwen4CacheShapeTest, GlobalCptcPresetCountsOnlyOnTheLayersThatInheritIt) {
+  Config cfg;
+  cfg.model.qwen4_graph.fold.enabled = true;
+  cfg.model.qwen4_graph.prefill.enabled = true;
+  cfg.model.qwen4_graph.max_batch_size = 2;
+  cfg.model.dflash2.filename = "dflash2.onnx";
+  cfg.model.decoder.num_hidden_layers = 8;
+  cfg.model.decoder.kv_cache.emplace();
+  auto& fmt = cfg.model.decoder.kv_cache->format;
+  fmt.preset = "k4v4_cptc";
+  Config::Model::Decoder::KvCache::FormatOverride bf16;
+  bf16.layers = {3, 7};
+  bf16.preset = "bf16";
+  fmt.overrides.push_back(bf16);
+  const std::vector<Qwen4KvCacheLayerFormat> layers = {{"past_key_values.3.key", "", ""},
+                                                       {"past_key_values.7.key", "", ""}};
+
+  const auto f = ResolveQwen4KvFormatFeatures(cfg, layers);
+  EXPECT_FALSE(f.uses_cptc_or_window);
+  EXPECT_FALSE(f.disables_host_streaming);
+  EXPECT_NO_THROW(ValidateQwen4MultiSlotConfig(cfg, layers));
+
+  // A layer the overrides leave out inherits the global CPTC preset.
+  const std::vector<Qwen4KvCacheLayerFormat> with_inheriting_layer = {
+      {"past_key_values.3.key", "", ""}, {"past_key_values.5.key", "", ""}, {"past_key_values.7.key", "", ""}};
+  EXPECT_TRUE(ResolveQwen4KvFormatFeatures(cfg, with_inheriting_layer).uses_cptc_or_window);
+  EXPECT_THROW(ValidateQwen4MultiSlotConfig(cfg, with_inheriting_layer), std::runtime_error);
+
+  // An explicit session entry wins over the one generated from decoder.kv_cache.
+  cfg.model.decoder.session_options.config_entries.emplace_back("session.kv_cache.layer_format.past_key_values.7.key",
+                                                                "k4v2_cptc");
+  EXPECT_TRUE(ResolveQwen4KvFormatFeatures(cfg, layers).uses_cptc_or_window);
+  EXPECT_THROW(ValidateQwen4MultiSlotConfig(cfg, layers), std::runtime_error);
+}
+
+// Each ORT session keeps the sink/ring state of a CPTC cache privately, so a CPTC MTP head cache cannot be shared by
+// several sessions.
+TEST(Qwen4CacheShapeTest, CptcMtpHeadCacheIsRefusedWhenSeveralSessionsShareIt) {
+  Config cfg;
+  cfg.model.qwen4_graph.mtp.enabled = false;
+  EXPECT_EQ(Qwen4MtpHeadKvSessionCount(cfg), 0);
+  EXPECT_NO_THROW(ValidateQwen4MtpHeadKvFormat(cfg, true));
+
+  cfg.model.qwen4_graph.mtp.enabled = true;  // the S=1 and S=2 head sessions
+  EXPECT_EQ(Qwen4MtpHeadKvSessionCount(cfg), 2);
+  EXPECT_THROW(ValidateQwen4MtpHeadKvFormat(cfg, true), std::runtime_error);
+  EXPECT_NO_THROW(ValidateQwen4MtpHeadKvFormat(cfg, false));
+
+  cfg.model.qwen4_graph.fold.enabled = true;  // the fold target alone binds the head state
+  cfg.model.qwen4_graph.prefill.enabled = true;
+  EXPECT_EQ(Qwen4MtpHeadKvSessionCount(cfg), 1);
+  EXPECT_NO_THROW(ValidateQwen4MtpHeadKvFormat(cfg, true));
+
+  cfg.model.qwen4_graph.fold.head_r2.filename = "mtp.onnx";
+  EXPECT_EQ(Qwen4MtpHeadKvSessionCount(cfg), 2);
+  try {
+    ValidateQwen4MtpHeadKvFormat(cfg, true);
+    ADD_FAILURE() << "a CPTC head cache shared with fold.head_r2 was accepted";
+  } catch (const std::runtime_error& e) {
+    EXPECT_NE(std::string(e.what()).find("sink/ring state"), std::string::npos) << e.what();
+  }
+  cfg.model.dflash2.filename = "dflash2.onnx";  // the DFlash2 drafter replaces head_r2
+  EXPECT_EQ(Qwen4MtpHeadKvSessionCount(cfg), 1);
+
+  cfg.model.decoder.filename = "model.onnx";
+  cfg.model.qwen4_graph.prefill.dense.filename = "dense.onnx";
+  cfg.model.qwen4_graph.prefill.head_kv.filename = "head_kv.onnx";
+  EXPECT_EQ(Qwen4MtpHeadKvSessionCount(cfg), 2);
+  EXPECT_THROW(ValidateQwen4MtpHeadKvFormat(cfg, true), std::runtime_error);
+
+  // A head cache given a stateless format by its own layer entry is not CPTC under a global CPTC preset.
+  Config head_cfg;
+  auto& entries = head_cfg.model.decoder.session_options.config_entries;
+  entries.emplace_back("session.kv_cache.preset", "k4v4_cptc");
+  const std::vector<Qwen4KvCacheLayerFormat> head_layers = {{"head.past_key_values.0.key", "", ""}};
+  EXPECT_TRUE(ResolveQwen4KvFormatFeatures(head_cfg, head_layers).uses_cptc_or_window);
+  entries.emplace_back("session.kv_cache.layer_format.head.past_key_values.0.key", "bf16");
+  EXPECT_FALSE(ResolveQwen4KvFormatFeatures(head_cfg, head_layers).uses_cptc_or_window);
+}
+
 TEST(Qwen4CacheShapeTest, DenseHandoffRejectsPackedAndSidePlaneStoresAtLoadTime) {
   const auto bf16 = ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16;
   const auto u8 = ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;

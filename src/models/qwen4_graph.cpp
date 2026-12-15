@@ -24,6 +24,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <new>
 #include <random>
 #include <sstream>
@@ -369,7 +370,7 @@ bool Qwen4HasSeparatePrefillSessions(const Config& config) {
   return q.prefill.enabled && !q.prefill.dense.filename.empty() && q.prefill.dense.filename != config.model.decoder.filename;
 }
 
-Qwen4KvFormatFeatures ResolveQwen4KvFormatFeatures(const Config& config) {
+Qwen4KvFormatFeatures ResolveQwen4KvFormatFeatures(const Config& config, std::span<const Qwen4KvCacheLayerFormat> layers) {
   namespace kvc = onnxruntime::kv_cache;
   Qwen4KvFormatFeatures out;
   std::vector<kvc::KvCacheFormatPair> pairs;
@@ -379,22 +380,15 @@ Qwen4KvFormatFeatures ResolveQwen4KvFormatFeatures(const Config& config) {
     return kvc::ParseKvFormatPair(spec, p, err);
   };
 
+  // The entries the sessions are given: explicit session.kv_cache.* entries win over the ones generated from
+  // decoder.kv_cache, which fill only the keys left unset (as Model::CreateSessionOptions merges them).
+  std::vector<Config::NamedString> entries = config.model.decoder.session_options.config_entries;
   if (config.model.decoder.kv_cache.has_value()) {
     try {
-      const auto global = ResolveGlobalKvFormat(config);
-      if (!global.IsAuto()) pairs.push_back(global);
-      for (const auto& ov : config.model.decoder.kv_cache->format.overrides) {
-        kvc::KvCacheFormatPair p = global;
-        if (!ov.preset.empty()) {
-          parse_pair_tolerant(ov.preset, p);
-        }
-        // Apply overrides via ResolveLayerKvFormat if a representative layer exists.
-        if (!ov.layers.empty()) {
-          p = ResolveLayerKvFormat(config, ov.layers.front(), /*is_sliding=*/ov.kind == "sliding", global);
-        } else if (ov.kind == "sliding" || ov.kind == "full") {
-          p = ResolveLayerKvFormat(config, 0, /*is_sliding=*/ov.kind == "sliding", global);
-        }
-        if (!p.IsAuto()) pairs.push_back(p);
+      for (auto& entry : BuildKvCacheFormatSessionEntries(config)) {
+        const bool present = std::any_of(entries.begin(), entries.end(),
+                                         [&](const Config::NamedString& e) { return e.first == entry.first; });
+        if (!present) entries.push_back(std::move(entry));
       }
     } catch (...) {
       // Malformed specs will be surfaced with full diagnostics by ORT / ValidateEffectiveKvCacheLayouts.
@@ -402,10 +396,10 @@ Qwen4KvFormatFeatures ResolveQwen4KvFormatFeatures(const Config& config) {
     }
   }
 
-  // Also inspect raw session.kv_cache.* entries (used by config overlays and direct session options).
   kvc::KvCacheFormatPair sess_pair;
   std::string preset, format_k, format_v, gran_k, gran_v, window;
-  for (const auto& [k, v] : config.model.decoder.session_options.config_entries) {
+  std::map<std::string, std::string> layer_formats;  // past key input name -> pair spec (the last entry wins, as in ORT)
+  for (const auto& [k, v] : entries) {
     if (v.empty()) continue;
     // Entries are collected first because ORT resolves the preset before sides and the window, whatever their order.
     if (k == "session.kv_cache.preset") {
@@ -421,17 +415,10 @@ Qwen4KvFormatFeatures ResolveQwen4KvFormatFeatures(const Config& config) {
     } else if (k == "session.kv_cache.window") {
       window = v;
     } else if (k.rfind("session.kv_cache.layer_format.", 0) == 0) {
-      kvc::KvCacheFormatPair lp;
-      if (parse_pair_tolerant(v, lp)) {
-        if (!lp.IsAuto()) pairs.push_back(lp);
-      } else {
-        out.disables_host_streaming = true;
-      }
+      layer_formats[k.substr(std::string_view("session.kv_cache.layer_format.").size())] = v;
     }
   }
-  const bool has_sess_kv = !preset.empty() || !format_k.empty() || !format_v.empty() || !gran_k.empty() ||
-                           !gran_v.empty() || !window.empty();
-  if (has_sess_kv) {
+  {
     std::string err;
     if (!preset.empty() && !parse_pair_tolerant(preset, sess_pair)) out.disables_host_streaming = true;
     if (!format_k.empty() && !kvc::ParseKvFormat(format_k, sess_pair.k, err)) out.disables_host_streaming = true;
@@ -447,7 +434,43 @@ Qwen4KvFormatFeatures ResolveQwen4KvFormatFeatures(const Config& config) {
     }
     if (!gran_k.empty() && !kvc::ApplyKvGranularityOverride(sess_pair.k, gran_k, err)) out.disables_host_streaming = true;
     if (!gran_v.empty() && !kvc::ApplyKvGranularityOverride(sess_pair.v, gran_v, err)) out.disables_host_streaming = true;
+  }
+
+  auto layer_pair = [&](const std::string& spec, kvc::KvCacheFormatPair& p) {
+    if (!parse_pair_tolerant(spec, p)) {
+      out.disables_host_streaming = true;
+      return false;
+    }
+    return true;
+  };
+
+  if (layers.empty()) {
+    // The cache layers are unknown: any configured format may reach one of them.
     if (!sess_pair.IsAuto()) pairs.push_back(sess_pair);
+    for (const auto& [name, spec] : layer_formats) {
+      kvc::KvCacheFormatPair p;
+      if (layer_pair(spec, p) && !p.IsAuto()) pairs.push_back(p);
+    }
+  } else {
+    for (const auto& layer : layers) {
+      kvc::KvCacheFormatPair p = sess_pair;
+      if (const auto it = layer_formats.find(layer.key_input); it != layer_formats.end()) {
+        if (!layer_pair(it->second, p)) continue;
+      }
+      // A side no runtime setting names keeps the format the graph was exported with.
+      const auto graph_side = [&](const std::string& spec, kvc::KvFormat& side) {
+        if (!side.IsAuto() || spec.empty()) return;
+        std::string err;
+        if (!kvc::ParseKvFormat(spec, side, err)) {
+          // ORT rejects the graph; until it does, assume the format keeps kernel-private state.
+          out.disables_host_streaming = true;
+          out.uses_cptc_or_window = true;
+        }
+      };
+      graph_side(layer.k_cache_format, p.k);
+      graph_side(layer.v_cache_format, p.v);
+      if (!p.IsAuto()) pairs.push_back(p);
+    }
   }
 
   auto side_is_streamable = [](const kvc::KvFormat& f, int& elem_bytes_out) -> bool {
@@ -492,14 +515,14 @@ Qwen4KvFormatFeatures ResolveQwen4KvFormatFeatures(const Config& config) {
   return out;
 }
 
-void ValidateQwen4MultiSlotConfig(const Config& config) {
+void ValidateQwen4MultiSlotConfig(const Config& config, std::span<const Qwen4KvCacheLayerFormat> layers) {
   const size_t slots = ResolveQwen4MaxBatchSize(config);
   if (slots <= 1) return;
   const auto& q = config.model.qwen4_graph;
   const std::string needs = "qwen4_graph: " + std::to_string(slots) +
                             " request slots (model.qwen4_graph.max_batch_size, engine.dynamic_batching.max_batch_size "
                             "or search.batch_size) need ";
-  if (ResolveQwen4KvFormatFeatures(config).uses_cptc_or_window) {
+  if (ResolveQwen4KvFormatFeatures(config, layers).uses_cptc_or_window) {
     throw std::runtime_error(
         "qwen4_graph: " + std::to_string(slots) +
         " request slots are not supported with CPTC / recent-window KV cache formats (k4v4_cptc, k4v2_cptc): "
@@ -526,6 +549,31 @@ void ValidateQwen4MultiSlotConfig(const Config& config) {
                              "slot-addressed, so only the DFlash2 drafter proposes drafts for several slots. Set "
                              "max_batch_size to 1 or configure model.dflash2.");
   }
+}
+
+int Qwen4MtpHeadKvSessionCount(const Config& config) {
+  const auto& q = config.model.qwen4_graph;
+  if (!q.mtp.enabled) return 0;
+  if (!q.fold.enabled) return 2;  // the S=1 and S=2 head sessions
+  int sessions = 1;               // the fold target binds the head state
+  if (!q.fold.head_r2.filename.empty() && config.model.dflash2.filename.empty()) ++sessions;
+  if (Qwen4HasSeparatePrefillSessions(config) && !q.prefill.head_kv.filename.empty()) ++sessions;
+  return sessions;
+}
+
+void ValidateQwen4MtpHeadKvFormat(const Config& config, bool head_kv_uses_cptc_or_window) {
+  const int sessions = Qwen4MtpHeadKvSessionCount(config);
+  if (!head_kv_uses_cptc_or_window || sessions <= 1) return;
+  throw std::runtime_error(
+      "qwen4_graph: the MTP head KV cache is shared by " + std::to_string(sessions) +
+      " ORT sessions (" + (config.model.qwen4_graph.fold.enabled
+                               ? std::string("the fold target with fold.head_r2 and/or the separate prefill.head_kv graph")
+                               : std::string("the S=1 and S=2 head sessions")) +
+      "), which is not supported with CPTC / recent-window KV cache formats (k4v4_cptc, k4v2_cptc): each session keeps "
+      "the cache's sink/ring state privately, so a session that did not write the head history would read it missing or "
+      "stale. Give the head caches a stateless KV format (e.g. a session.kv_cache.layer_format entry or a "
+      "kv_cache.format.overrides entry for them, or a stateless global preset), or use the fold stack with a unified "
+      "prefill and no fold.head_r2.");
 }
 
 void ValidateQwen4BatchedTargetOutputs(size_t request_slots, const std::vector<std::string>& output_names) {
@@ -992,6 +1040,87 @@ std::optional<Qwen4GraphLimits> ReadQwen4OnnxGraphLimitsFromStream(std::istream&
   return limits;
 }
 
+std::optional<std::vector<Qwen4KvCacheLayerFormat>> ReadQwen4OnnxKvCacheLayerFormatsFromStream(std::istream& stream,
+                                                                                                uint64_t size) {
+  constexpr uint32_t kModelGraph = 7;     // onnx.ModelProto.graph
+  constexpr uint32_t kGraphNode = 1;      // onnx.GraphProto.node
+  constexpr uint32_t kNodeInput = 1;      // onnx.NodeProto.input
+  constexpr uint32_t kNodeAttribute = 5;  // onnx.NodeProto.attribute
+  constexpr uint32_t kAttrName = 1;       // onnx.AttributeProto.name
+  constexpr uint32_t kAttrString = 4;     // onnx.AttributeProto.s
+  constexpr uint64_t kMaxNodeBytes = uint64_t{1} << 20;
+  constexpr std::string_view kCacheMarker = "past_key_values.";
+
+  std::vector<Qwen4KvCacheLayerFormat> layers;
+  std::map<std::string, size_t> index;  // past key input name -> layers entry
+  bool has_graph = false;
+  ProtoFieldReader model(stream, 0, size);
+  ProtoFieldReader::Field field;
+  while (model.Next(field)) {
+    if (field.number != kModelGraph || !field.length_delimited) continue;
+    if (has_graph) return std::nullopt;
+    has_graph = true;
+    ProtoFieldReader graph(stream, field.payload_begin, field.payload_begin + field.payload_size);
+    ProtoFieldReader::Field node_field;
+    while (graph.Next(node_field)) {
+      // A node too large to be an attention node (a Constant holding a tensor) is skipped, not read.
+      if (node_field.number != kGraphNode || !node_field.length_delimited || node_field.payload_size > kMaxNodeBytes) {
+        continue;
+      }
+      std::string node_bytes;
+      if (!graph.ReadPayload(node_field, node_bytes)) return std::nullopt;
+      MemoryReadBuf node_buf(node_bytes.data(), node_bytes.size());
+      std::istream node_stream(&node_buf);
+      ProtoFieldReader node(node_stream, 0, node_bytes.size());
+      ProtoFieldReader::Field nf;
+      std::vector<std::string> key_inputs;
+      std::string k_format, v_format;
+      while (node.Next(nf)) {
+        if (!nf.length_delimited) continue;
+        if (nf.number == kNodeInput) {
+          std::string input;
+          if (!node.ReadPayload(nf, input)) return std::nullopt;
+          if (input.find(kCacheMarker) == std::string::npos) continue;
+          for (const std::string_view tail : {std::string_view(".key"), std::string_view(".value")}) {
+            if (input.size() > tail.size() && input.compare(input.size() - tail.size(), tail.size(), tail) == 0) {
+              key_inputs.push_back(input.substr(0, input.size() - tail.size()) + ".key");
+            }
+          }
+        } else if (nf.number == kNodeAttribute) {
+          std::string attr_bytes;
+          if (!node.ReadPayload(nf, attr_bytes)) return std::nullopt;
+          MemoryReadBuf attr_buf(attr_bytes.data(), attr_bytes.size());
+          std::istream attr_stream(&attr_buf);
+          ProtoFieldReader attr(attr_stream, 0, attr_bytes.size());
+          ProtoFieldReader::Field af;
+          std::string attr_name, attr_value;
+          while (attr.Next(af)) {
+            if (af.number == kAttrName && af.length_delimited) {
+              if (!attr.ReadPayload(af, attr_name)) return std::nullopt;
+            } else if (af.number == kAttrString && af.length_delimited) {
+              if (!attr.ReadPayload(af, attr_value)) return std::nullopt;
+            }
+          }
+          if (attr.Failed()) return std::nullopt;
+          if (attr_name == "k_cache_format") k_format = attr_value;
+          if (attr_name == "v_cache_format") v_format = attr_value;
+        }
+      }
+      if (node.Failed()) return std::nullopt;
+      for (const auto& key_input : key_inputs) {
+        auto [it, inserted] = index.emplace(key_input, layers.size());
+        if (inserted) layers.push_back(Qwen4KvCacheLayerFormat{key_input, {}, {}});
+        auto& layer = layers[it->second];
+        if (!k_format.empty()) layer.k_cache_format = k_format;
+        if (!v_format.empty()) layer.v_cache_format = v_format;
+      }
+    }
+    if (graph.Failed()) return std::nullopt;
+  }
+  if (model.Failed() || !has_graph) return std::nullopt;
+  return layers;
+}
+
 }  // namespace
 
 std::optional<std::vector<Qwen4CacheInput>> ReadQwen4OnnxCacheInputs(const std::filesystem::path& model_file) {
@@ -1024,6 +1153,22 @@ std::optional<Qwen4GraphLimits> ReadQwen4OnnxGraphLimits(std::span<const std::by
   MemoryReadBuf buf(reinterpret_cast<const char*>(model_bytes.data()), model_bytes.size());
   std::istream stream(&buf);
   return ReadQwen4OnnxGraphLimitsFromStream(stream, static_cast<uint64_t>(model_bytes.size()));
+}
+
+std::optional<std::vector<Qwen4KvCacheLayerFormat>> ReadQwen4OnnxKvCacheLayerFormats(const std::filesystem::path& model_file) {
+  std::ifstream file(model_file, std::ios::binary);
+  if (!file) return std::nullopt;
+  file.seekg(0, std::ios::end);
+  const std::streamoff file_size = file.tellg();
+  if (!file || file_size <= 0) return std::nullopt;
+  return ReadQwen4OnnxKvCacheLayerFormatsFromStream(file, static_cast<uint64_t>(file_size));
+}
+
+std::optional<std::vector<Qwen4KvCacheLayerFormat>> ReadQwen4OnnxKvCacheLayerFormats(std::span<const std::byte> model_bytes) {
+  if (model_bytes.empty()) return std::nullopt;
+  MemoryReadBuf buf(reinterpret_cast<const char*>(model_bytes.data()), model_bytes.size());
+  std::istream stream(&buf);
+  return ReadQwen4OnnxKvCacheLayerFormatsFromStream(stream, static_cast<uint64_t>(model_bytes.size()));
 }
 
 int64_t ResolveQwen4GraphKvCapacity(const std::vector<Qwen4CacheInput>& inputs) {
@@ -6231,8 +6376,6 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
       q.prefill.dense.filename != config_->model.decoder.filename;
   if (!p_device_ || p_device_->GetType() != DeviceType::CUDA)
     throw std::runtime_error("qwen4_graph requires the CUDA execution provider");
-  // Several request slots need the fold stack and the unified prefill: refuse the rest here, not at the first decode.
-  ValidateQwen4MultiSlotConfig(*config_);
 
   // Token selection is done by the device loop; the Engine's Search only does bookkeeping (EOS, max length), on the CPU so
   // that committing a token never synchronises the CUDA stream the look-ahead cycle runs on.
@@ -6307,6 +6450,19 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
     Log("qwen4_graph") << "the decoder offloads experts under a budget: target graph " << target_filename << " instead of "
                        << resolved_filename << " (ORT_QWEN4_MTP_DRAFTS=0 keeps " << resolved_filename << ")" << std::endl;
   }
+  // The KV cache layers of a graph with the formats it was exported with (nullopt when it cannot be read).
+  const auto read_kv_layers = [&](const std::string& file) -> std::optional<std::vector<Qwen4KvCacheLayerFormat>> {
+    if (const auto it = config_->model_data_spans_.find(file); it != config_->model_data_spans_.end() && !it->second.empty()) {
+      return ReadQwen4OnnxKvCacheLayerFormats(it->second);
+    }
+    if (config_->memory_assets_only_) return std::nullopt;
+    return ReadQwen4OnnxKvCacheLayerFormats(root / file);
+  };
+  const auto target_kv_layers = read_kv_layers(target_filename);
+  const auto no_kv_layers = std::span<const Qwen4KvCacheLayerFormat>{};
+  // Several request slots need the fold stack and the unified prefill, and no layer with a CPTC / recent-window format
+  // (the graph's own k_cache_format / v_cache_format included): refuse the rest here, not at the first decode.
+  ValidateQwen4MultiSlotConfig(*config_, target_kv_layers.has_value() ? std::span(*target_kv_layers) : no_kv_layers);
   if (!config_->memory_assets_only_ && config_->model_data_spans_.count(target_filename) == 0) {
     ValidateQwen4TargetModelFile(request_slots, root / target_filename);
     if (q.fold.enabled) {
@@ -6472,7 +6628,69 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
     }
   }
   const int total_qsa_layers = (detected_qsa_layers > 0) ? detected_qsa_layers : 12;
-  const Qwen4KvFormatFeatures kv_features = ResolveQwen4KvFormatFeatures(*config_);
+  // Every cache layer the model runs: the target's and those of the head graphs that run as sessions of their own. Without
+  // one of these graphs every configured format is assumed to reach some layer.
+  std::vector<Qwen4KvCacheLayerFormat> model_kv_layers;
+  bool model_kv_layers_known = target_kv_layers.has_value();
+  if (target_kv_layers.has_value()) model_kv_layers = *target_kv_layers;
+  const bool uses_head_r2 = q.fold.enabled && !head_r2_filename.empty() && config_->model.dflash2.filename.empty();
+  const bool uses_head_kv = q.fold.enabled && separate_prefill_sessions && !q.prefill.head_kv.filename.empty();
+  const bool uses_head_s12 = !q.fold.enabled && q.mtp.enabled;
+  std::optional<std::vector<Qwen4KvCacheLayerFormat>> head_r2_kv_layers, head_kv_kv_layers, head_s1_kv_layers,
+      head_s2_kv_layers;
+  if (uses_head_r2) head_r2_kv_layers = read_kv_layers(head_r2_filename);
+  if (uses_head_kv) head_kv_kv_layers = read_kv_layers(q.prefill.head_kv.filename);
+  if (uses_head_s12) {
+    head_s1_kv_layers = read_kv_layers(head_s1_filename);
+    head_s2_kv_layers = read_kv_layers(head_s2_filename);
+  }
+  for (const auto& [used, layers] : {std::pair{uses_head_r2, &head_r2_kv_layers}, std::pair{uses_head_kv, &head_kv_kv_layers},
+                                     std::pair{uses_head_s12, &head_s1_kv_layers}, std::pair{uses_head_s12, &head_s2_kv_layers}}) {
+    if (!used) continue;
+    if (!layers->has_value()) {
+      model_kv_layers_known = false;
+    } else {
+      model_kv_layers.insert(model_kv_layers.end(), (*layers)->begin(), (*layers)->end());
+    }
+  }
+  if (!model_kv_layers_known) model_kv_layers.clear();
+
+  // Each ORT session keeps the sink/ring state of a CPTC cache privately: refuse a CPTC head cache that several share.
+  if (Qwen4MtpHeadKvSessionCount(*config_) > 1) {
+    const auto head_uses_cptc = [](const Config& config, const std::optional<std::vector<Qwen4KvCacheLayerFormat>>& layers) {
+      return ResolveQwen4KvFormatFeatures(config, layers.has_value() ? std::span(*layers) : std::span<const Qwen4KvCacheLayerFormat>{})
+          .uses_cptc_or_window;
+    };
+    const auto auxiliary_config = [&](const std::optional<Config::SessionOptions>& configured, bool inherit) {
+      Config aux = *config_;
+      aux.model.decoder.session_options =
+          ResolveQwen4AuxiliarySessionOptions(config_->model.decoder.session_options, configured, inherit);
+      if (!inherit) aux.model.decoder.kv_cache.reset();
+      return aux;
+    };
+    bool head_cptc = false;
+    if (q.fold.enabled) {
+      // The fold target's head caches; a target without them (a DFlash2 stack) binds no head state.
+      std::optional<std::vector<Qwen4KvCacheLayerFormat>> fold_head_layers;
+      if (target_kv_layers.has_value()) {
+        fold_head_layers.emplace();
+        for (const auto& layer : *target_kv_layers) {
+          if (StartsWith(layer.key_input, "head.")) fold_head_layers->push_back(layer);
+        }
+      }
+      if (!fold_head_layers.has_value() || !fold_head_layers->empty()) head_cptc = head_uses_cptc(*config_, fold_head_layers);
+      if (uses_head_r2) head_cptc = head_cptc || head_uses_cptc(auxiliary_config(q.fold.head_r2.session_options, true), head_r2_kv_layers);
+      if (uses_head_kv) {
+        head_cptc = head_cptc || head_uses_cptc(auxiliary_config(q.prefill.head_kv.session_options, false), head_kv_kv_layers);
+      }
+    } else {
+      const Config head_config = auxiliary_config(q.head.session_options, true);
+      head_cptc = head_uses_cptc(head_config, head_s1_kv_layers) || head_uses_cptc(head_config, head_s2_kv_layers);
+    }
+    ValidateQwen4MtpHeadKvFormat(*config_, head_cptc);
+  }
+
+  const Qwen4KvFormatFeatures kv_features = ResolveQwen4KvFormatFeatures(*config_, model_kv_layers);
   cptc_kv_cache_ = kv_features.uses_cptc_or_window;
   if (cptc_kv_cache_ && prefix_snapshot_cache_ != nullptr && g_log.enabled && g_log.warning) {
     Log("warning",
