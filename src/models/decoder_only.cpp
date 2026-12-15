@@ -220,9 +220,10 @@ DeviceSpan<float> DecoderOnly_State::Run(int total_length, DeviceSpan<int32_t>& 
     return RunWithChunking(total_length, next_tokens, next_indices, chunk_size_opt.value(), all_tokens_valid);
   }
 
-  UpdateInputsOutputs(next_tokens, next_indices, total_length,
-                      all_tokens_valid ? std::optional<int32_t>{static_cast<int32_t>(num_tokens)} : std::nullopt,
-                      all_tokens_valid);
+  if (all_tokens_valid && input_ids_.HasSequenceLengthInputs()) {
+    input_ids_.PrepareSequenceLengthUpdate(next_tokens.CopyDeviceToCpu(), /*replay_from_prev_mapping=*/true);
+  }
+  UpdateInputsOutputs(next_tokens, next_indices, total_length);
   if (engram_state_) {
     engram_state_->UpdateInputsOutputs(next_tokens);
     engram_state_->Run(total_length, next_tokens, next_indices);
@@ -273,17 +274,8 @@ DeviceSpan<float> DecoderOnly_State::RunWithChunking(int total_length, DeviceSpa
   size_t processed_tokens = 0;
   int length = total_length - static_cast<int>(num_tokens);
 
-  size_t valid_start = 0;
-  size_t valid_end = num_tokens;
-  const bool compute_chunk_padding = !all_tokens_valid && input_ids_.HasSequenceLengthInputs();
-  if (compute_chunk_padding) {
-    const size_t total_unpadded =
-        static_cast<size_t>(input_ids_.ComputePromptUnpaddedLength(next_tokens.CopyDeviceToCpu()));
-    const bool left_aligned =
-        !model_.config_->model.decoder.sliding_window.has_value() ||
-        model_.config_->model.decoder.sliding_window->alignment == "left";
-    valid_start = left_aligned ? 0 : (num_tokens - total_unpadded);
-    valid_end = left_aligned ? total_unpadded : num_tokens;
+  if (input_ids_.HasSequenceLengthInputs()) {
+    input_ids_.PrepareSequenceLengthUpdate(next_tokens.CopyDeviceToCpu(), all_tokens_valid);
   }
 
   if (model_.config_->model.decoder.run_options.has_value()) {
@@ -296,19 +288,8 @@ DeviceSpan<float> DecoderOnly_State::RunWithChunking(int total_length, DeviceSpa
     auto chunk_tokens = next_tokens.subspan(processed_tokens, current_chunk_size);
     length = length + static_cast<int>(current_chunk_size);
 
-    std::optional<int32_t> chunk_unpadded;
-    if (all_tokens_valid) {
-      chunk_unpadded = static_cast<int32_t>(current_chunk_size);
-    } else if (compute_chunk_padding) {
-      const size_t chunk_start = processed_tokens;
-      const size_t chunk_end = processed_tokens + current_chunk_size;
-      const size_t overlap_start = std::max(chunk_start, valid_start);
-      const size_t overlap_end = std::min(chunk_end, valid_end);
-      chunk_unpadded = static_cast<int32_t>(overlap_end > overlap_start ? overlap_end - overlap_start : 0);
-    }
-
     // Process this chunk - fills KV cache progressively
-    UpdateInputsOutputs(chunk_tokens, next_indices, length, chunk_unpadded, all_tokens_valid);
+    UpdateInputsOutputs(chunk_tokens, next_indices, length);
     if (engram_state_) {
       engram_state_->UpdateInputsOutputs(chunk_tokens);
       engram_state_->Run(length, chunk_tokens, next_indices);
@@ -406,9 +387,8 @@ void DecoderOnly_State::CropToAccepted(size_t new_length, size_t recurrent_posit
 }
 
 void DecoderOnly_State::UpdateInputsOutputs(DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> beam_indices,
-                                            int total_length, std::optional<int32_t> explicit_unpadded_length,
-                                            bool replay_from_prev_mapping) {
-  input_ids_.Update(next_tokens, explicit_unpadded_length, replay_from_prev_mapping);
+                                            int total_length) {
+  input_ids_.Update(next_tokens);
   size_t new_length = static_cast<size_t>(input_ids_.GetShape()[1]);
 
   // Determine effective lengths for position_ids and KV cache based on sliding window config

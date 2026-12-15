@@ -48,40 +48,73 @@ void DefaultInputIDs::Add() {
   }
 }
 
-int32_t DefaultInputIDs::ComputePromptUnpaddedLength(std::span<const int32_t> tokens) const {
+void DefaultInputIDs::PrepareSequenceLengthUpdate(std::span<const int32_t> full_tokens,
+                                                  bool replay_from_prev_mapping) {
+  if (!HasSequenceLengthInputs()) {
+    return;
+  }
   const bool left_aligned =
       !model_.config_->model.decoder.sliding_window.has_value() ||
       model_.config_->model.decoder.sliding_window->alignment == "left";
-  return CountWindowUnpaddedTokens(tokens, model_.config_->model.pad_token_id, left_aligned);
+  if (replay_from_prev_mapping) {
+    staged_seq_to_kv_len_.assign(1, 0);
+    const size_t prev_tokens = prev_seq_to_kv_len_.empty() ? 0 : prev_seq_to_kv_len_.size() - 1;
+    const size_t prefix_count = std::min(prev_tokens, full_tokens.size());
+    if (prefix_count > 0) {
+      staged_seq_to_kv_len_.insert(staged_seq_to_kv_len_.end(), prev_seq_to_kv_len_.begin() + 1,
+                                   prev_seq_to_kv_len_.begin() + 1 + prefix_count);
+    }
+    if (prefix_count < full_tokens.size()) {
+      const auto suffix = full_tokens.subspan(prefix_count, full_tokens.size() - prefix_count);
+      const bool suffix_has_padding =
+          prev_was_prompt_turn_ ||
+          (model_.config_->model.decoder.sliding_window.has_value() &&
+           model_.config_->model.decoder.sliding_window->slide_inputs && suffix.size() > 1);
+      const int32_t suffix_unpadded =
+          suffix_has_padding ? CountWindowUnpaddedTokens(suffix, model_.config_->model.pad_token_id, left_aligned)
+                             : static_cast<int32_t>(suffix.size());
+      AppendWindowSequenceToKvMapping(staged_seq_to_kv_len_, staged_seq_to_kv_len_.back(), suffix.size(),
+                                      suffix_unpadded, left_aligned);
+    }
+  } else {
+    staged_seq_to_kv_len_ = seq_to_kv_len_;
+    const int32_t base_kv_len = *current_sequence_length_->GetTensorMutableData<int32_t>();
+    const int32_t unpadded =
+        (is_prompt_turn_ || full_tokens.size() > 1)
+            ? CountWindowUnpaddedTokens(full_tokens, model_.config_->model.pad_token_id, left_aligned)
+            : static_cast<int32_t>(full_tokens.size());
+    AppendWindowSequenceToKvMapping(staged_seq_to_kv_len_, base_kv_len, full_tokens.size(), unpadded, left_aligned);
+  }
 }
 
-void DefaultInputIDs::Update(DeviceSpan<int32_t> new_tokens,
-                             std::optional<int32_t> explicit_unpadded_length,
-                             bool replay_from_prev_mapping) {
+void DefaultInputIDs::Update(DeviceSpan<int32_t> new_tokens) {
   if (current_sequence_length_ && past_sequence_length_) {
     ValidateRewindReplay();
     if (state_.params_->BatchBeamSize() != 1) {
       throw std::runtime_error("Batch size must be 1 for current_sequence_length and past_sequence_length inputs");
     }
-    if (replay_from_prev_mapping &&
-        seq_to_kv_len_.size() + new_tokens.size() <= prev_seq_to_kv_len_.size()) {
+    if (!staged_seq_to_kv_len_.empty() &&
+        seq_to_kv_len_.size() + new_tokens.size() <= staged_seq_to_kv_len_.size()) {
       const size_t start = seq_to_kv_len_.size();
-      seq_to_kv_len_.insert(seq_to_kv_len_.end(), prev_seq_to_kv_len_.begin() + start,
-                            prev_seq_to_kv_len_.begin() + start + new_tokens.size());
+      seq_to_kv_len_.insert(seq_to_kv_len_.end(), staged_seq_to_kv_len_.begin() + start,
+                            staged_seq_to_kv_len_.begin() + start + new_tokens.size());
       const int32_t target_kv_len = seq_to_kv_len_.back();
       *current_sequence_length_->GetTensorMutableData<int32_t>() = target_kv_len;
       *past_sequence_length_->GetTensorMutableData<int32_t>() = target_kv_len - 1;
+      if (seq_to_kv_len_.size() == staged_seq_to_kv_len_.size()) {
+        staged_seq_to_kv_len_.clear();
+      }
     } else {
+      staged_seq_to_kv_len_.clear();
       auto new_tokens_cpu = new_tokens.CopyDeviceToCpu();
       const bool left_aligned =
           !model_.config_->model.decoder.sliding_window.has_value() ||
           model_.config_->model.decoder.sliding_window->alignment == "left";
       const int32_t base_kv_len = *current_sequence_length_->GetTensorMutableData<int32_t>();
       const int32_t new_sequence_length =
-          explicit_unpadded_length.value_or(
-              (is_prompt_turn_ || new_tokens_cpu.size() > 1)
-                  ? CountWindowUnpaddedTokens(new_tokens_cpu, model_.config_->model.pad_token_id, left_aligned)
-                  : static_cast<int32_t>(new_tokens_cpu.size()));
+          (is_prompt_turn_ || new_tokens_cpu.size() > 1)
+              ? CountWindowUnpaddedTokens(new_tokens_cpu, model_.config_->model.pad_token_id, left_aligned)
+              : static_cast<int32_t>(new_tokens_cpu.size());
       AppendWindowSequenceToKvMapping(seq_to_kv_len_, base_kv_len, new_tokens_cpu.size(), new_sequence_length,
                                       left_aligned);
       *current_sequence_length_->GetTensorMutableData<int32_t>() += new_sequence_length;
@@ -155,13 +188,17 @@ void DefaultInputIDs::ValidateRewindReplay() const {
 
 void DefaultInputIDs::RewindTo(size_t index) {
   ValidateRewindTo(index);
+  const bool was_prompt_turn = is_prompt_turn_;
   is_prompt_ = (index == 0);
   is_prompt_turn_ = false;
   if (current_sequence_length_ && past_sequence_length_) {
+    staged_seq_to_kv_len_.clear();
     if (index == 0) {
       prev_seq_to_kv_len_ = seq_to_kv_len_;
+      prev_was_prompt_turn_ = was_prompt_turn;
     } else {
       prev_seq_to_kv_len_.clear();
+      prev_was_prompt_turn_ = false;
     }
     rewound_before_pad_slot_ =
         index > 0 && index + 1 < seq_to_kv_len_.size() && seq_to_kv_len_[index + 1] == seq_to_kv_len_[index];

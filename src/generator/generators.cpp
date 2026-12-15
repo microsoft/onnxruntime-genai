@@ -999,13 +999,20 @@ DeviceSpan<float> Generator::RunWithRopeCache(DeviceSpan<int32_t> next_tokens) {
                       (rope_cache_length_ >= rope_context_threshold_) != (length >= rope_context_threshold_);
   if (replay) {
     // Rebuild only model state: search, sampling, guidance and usage already contain these tokens.
-    state_->RewindTo(0);
-    next_tokens = search_->GetSequence(0);
-    next_tokens.CopyDeviceToCpu();
+    try {
+      state_->RewindTo(0);
+      next_tokens = search_->GetSequence(0);
+      next_tokens.CopyDeviceToCpu();
+      auto logits = static_cast<DecoderOnly_State&>(*state_).Run(length, next_tokens, search_->GetNextIndices(), true);
+      rope_cache_length_ = length;
+      return logits;
+    } catch (...) {
+      replay_failed_ = true;
+      throw;
+    }
   }
 
-  auto logits = replay ? static_cast<DecoderOnly_State&>(*state_).Run(length, next_tokens, search_->GetNextIndices(), true)
-                       : state_->Run(length, next_tokens, search_->GetNextIndices());
+  auto logits = state_->Run(length, next_tokens, search_->GetNextIndices());
   rope_cache_length_ = length;
   return logits;
 }

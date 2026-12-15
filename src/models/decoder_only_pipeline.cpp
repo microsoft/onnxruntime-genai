@@ -536,8 +536,10 @@ bool DecoderOnlyPipelineState::SupportsQnnContinuousDecoding() const {
   if (kv_device != DeviceType::QnnHtp && kv_device != DeviceType::QnnGpu) {
     return false;
   }
-  if (!SupportsRewind() || recurrent_state_ ||
-      !model_.config_->model.decoder.sliding_window.has_value() ||
+  if (!SupportsRewind() || recurrent_state_) {
+    return false;
+  }
+  if (model_.config_->model.decoder.sliding_window.has_value() &&
       model_.config_->model.decoder.sliding_window->alignment != "left") {
     return false;
   }

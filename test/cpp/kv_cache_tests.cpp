@@ -1034,14 +1034,27 @@ TEST(KvCacheTests, AllowsQnnSharedPipelineContinuationAndRejectsUnsupportedQnnCo
   };
 
   auto make_pipeline_model = [&](const std::string& alignment, bool share_buffer, bool conv_layers,
-                                 bool slide_kv_cache = false) {
+                                 bool slide_kv_cache = false, bool include_sliding_window = true) {
     ScopedDir dir;
     dir.Write("model.onnx", kTinyEmbOnnx, sizeof(kTinyEmbOnnx));
-    dir.Write("context_0.onnx", kBoundedKvStageOnnx, sizeof(kBoundedKvStageOnnx));
-    dir.Write("iterator_0.onnx", kBoundedKvStageOnnx, sizeof(kBoundedKvStageOnnx));
+    if (include_sliding_window) {
+      dir.Write("context_0.onnx", kBoundedKvStageOnnx, sizeof(kBoundedKvStageOnnx));
+      dir.Write("iterator_0.onnx", kBoundedKvStageOnnx, sizeof(kBoundedKvStageOnnx));
+    } else {
+      dir.Write("context_0.onnx", kMaskOnlyKvStageOnnx, sizeof(kMaskOnlyKvStageOnnx));
+      dir.Write("iterator_0.onnx", kMaskOnlyKvStageOnnx, sizeof(kMaskOnlyKvStageOnnx));
+    }
     const std::string stage_inputs =
-        R"(["hidden_states", "past_seq_len", "total_seq_len", "past_key_values.0.key", "past_key_values.0.value"])";
+        include_sliding_window
+            ? R"(["hidden_states", "past_seq_len", "total_seq_len", "past_key_values.0.key", "past_key_values.0.value"])"
+            : R"(["hidden_states", "attention_mask", "past_key_values.0.key", "past_key_values.0.value"])";
     const std::string layer_types_json = conv_layers ? R"("layer_types": ["full_attention"],)" : "";
+    const std::string sliding_window_json =
+        include_sliding_window
+            ? (R"("sliding_window": {"window_size": 4, "pad_value": 0, "alignment": ")" + alignment +
+               R"(", "slide_key_value_cache": )" + (slide_kv_cache ? "true" : "false") +
+               R"(, "slide_inputs": true},)")
+            : "";
     const std::string cfg_json = R"({
       "model": {
         "bos_token_id": 1,
@@ -1072,16 +1085,8 @@ TEST(KvCacheTests, AllowsQnnSharedPipelineContinuationAndRejectsUnsupportedQnnCo
             "present_key_names": "present.%d.key",
             "present_value_names": "present.%d.value"
           },
-          "sliding_window": {
-            "window_size": 4,
-            "pad_value": 0,
-            "alignment": ")" + alignment +
-                                 R"(",
-            "slide_key_value_cache": )" +
-                                 (slide_kv_cache ? "true" : "false") +
-                                 R"(,
-            "slide_inputs": true
-          },
+          )" + sliding_window_json +
+                                 R"(
           "pipeline": [{
             "embeddings": {
               "filename": "model.onnx",
@@ -1143,6 +1148,25 @@ TEST(KvCacheTests, AllowsQnnSharedPipelineContinuationAndRejectsUnsupportedQnnCo
       EXPECT_NO_THROW(gen->AppendTokens(turn2));
     }
     model->p_device_kvcache_ = orig_kv_device;
+
+    // 1b. Non-sliding-window shared-KV QNN pipeline (where SupportsRewind() is also true) supports
+    //     RewindToLength + AppendTokens prefix reuse.
+    auto no_sw_model = make_pipeline_model("left", /*share_buffer=*/true, /*conv_layers=*/false,
+                                           /*slide_kv_cache=*/false, /*include_sliding_window=*/false);
+    orig_kv_device = no_sw_model->p_device_kvcache_;
+    no_sw_model->p_device_kvcache_ = &qnn_device;
+    {
+      auto params = std::make_shared<Generators::GeneratorParams>(*no_sw_model);
+      params->search.max_length = 2;
+      auto gen = Generators::CreateGenerator(*no_sw_model, *params);
+      const std::array<int32_t, 1> prompt{2};
+      const std::array<int32_t, 1> cont{6};
+      gen->AppendTokens(prompt);
+      gen->GenerateNextToken();
+      gen->RewindToLength(1);
+      EXPECT_NO_THROW(gen->AppendTokens(cont));
+    }
+    no_sw_model->p_device_kvcache_ = orig_kv_device;
 
     auto expect_continuation_rejected = [](Generators::Generator& gen, Generators::cpu_span<const int32_t> cont) {
       try {
@@ -1354,6 +1378,55 @@ TEST(KvCacheTests, DefaultInputIdsLongRopeReplayPreservesGeneratedPadToken) {
   EXPECT_EQ(past, 2);
   // Rewinding to index 3 (the generated token 0) must succeed rather than misclassifying it as prompt padding.
   EXPECT_NO_THROW(gen->RewindToLength(3));
+
+  // Subcase B: Padded prompt [2, 4, 0, 0] + newly sampled token 7 crossing LongRoPE threshold (threshold = 5)
+  // preserves the 2-token prompt KV mapping and adds +1 for the sampled token (cur = 3, past = 2, not 5/4).
+  model->original_context_length_ = 4;
+  auto padded_gen = Generators::CreateGenerator(*model, *params);
+  const std::array<int32_t, 4> padded_prompt{2, 4, 0, 0};
+  padded_gen->AppendTokens(padded_prompt);
+  auto forced_logits = params->p_device->Allocate<float>(16);
+  std::fill(forced_logits.CpuSpan().begin(), forced_logits.CpuSpan().end(), -10.0f);
+  forced_logits.CpuSpan()[7] = 10.0f;
+  padded_gen->SetLogits(forced_logits);
+  padded_gen->GenerateNextToken();  // appends sampled token 7 (sequence length becomes 5 >= threshold 5)
+  padded_gen->GenerateNextToken();  // triggers RunWithRopeCache on [2, 4, 0, 0, 7]
+
+  EXPECT_EQ(*padded_gen->state_->GetInput("current_seq_len")->GetTensorData<int32_t>(), 3);
+  EXPECT_EQ(*padded_gen->state_->GetInput("past_seq_len")->GetTensorData<int32_t>(), 2);
+  EXPECT_THROW(padded_gen->RewindToLength(3), std::runtime_error);
+  EXPECT_THROW(padded_gen->RewindToLength(4), std::runtime_error);
+  EXPECT_NO_THROW(padded_gen->RewindToLength(5));
+
+  // Subcase C: Padded prompt [2, 4, 0, 0] + caller-padded AppendTokens [9, 11, 0, 0] crossing threshold 5
+  // preserves prefix padding AND strips trailing padding in the new prompt suffix (cur = 4, past = 3).
+  auto append_gen = Generators::CreateGenerator(*model, *params);
+  append_gen->AppendTokens(padded_prompt);
+  const std::array<int32_t, 4> padded_turn2{9, 11, 0, 0};
+  append_gen->AppendTokens(padded_turn2);
+  EXPECT_EQ(*append_gen->state_->GetInput("current_seq_len")->GetTensorData<int32_t>(), 4);
+  EXPECT_EQ(*append_gen->state_->GetInput("past_seq_len")->GetTensorData<int32_t>(), 3);
+  append_gen->GenerateNextToken();
+  EXPECT_THROW(append_gen->RewindToLength(7), std::runtime_error);
+  EXPECT_NO_THROW(append_gen->RewindToLength(6));
+
+  // Subcase D: Mid-inference failure inside RunWithRopeCache (after state_->RewindTo(0) has wiped
+  // KV/mapping state) invalidates the generator until full reset RewindToLength(0).
+  auto fail_params = std::make_shared<Generators::GeneratorParams>(*model);
+  fail_params->search.chunk_size = 2;
+  auto fail_gen = Generators::CreateGenerator(*model, *fail_params);
+  fail_gen->AppendTokens(padded_prompt);
+  fail_gen->SetLogits(forced_logits);
+  fail_gen->GenerateNextToken();
+  auto bad_session = OrtSession::Create(Generators::GetOrtEnv(), kTinyEmbOnnx, sizeof(kTinyEmbOnnx),
+                                        model->session_options_.get());
+  std::swap(model->session_decoder_, bad_session);
+  EXPECT_THROW(fail_gen->GenerateNextToken(), Ort::Exception);
+  std::swap(model->session_decoder_, bad_session);
+  EXPECT_THROW(fail_gen->GenerateNextToken(), std::runtime_error);
+  ASSERT_NO_THROW(fail_gen->RewindToLength(0));
+  fail_gen->AppendTokens(padded_prompt);
+  EXPECT_EQ(*fail_gen->state_->GetInput("current_seq_len")->GetTensorData<int32_t>(), 2);
 }
 
 }  // namespace

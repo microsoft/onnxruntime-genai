@@ -1,7 +1,6 @@
 #pragma once
 
-#include <optional>
-#include <span>
+#include "span.h"
 
 namespace Generators {
 
@@ -27,15 +26,15 @@ struct DefaultInputIDs : InputIDs {
   void Add() override;
   // Resize input_ids based on size of next_tokens.
   // Update value with next_tokens.
-  void Update(DeviceSpan<int32_t> next_tokens) override { Update(next_tokens, std::nullopt, false); }
-  void Update(DeviceSpan<int32_t> next_tokens, std::optional<int32_t> explicit_unpadded_length,
-              bool replay_from_prev_mapping = false);
+  void Update(DeviceSpan<int32_t> next_tokens) override;
   bool HasSequenceLengthInputs() const { return current_sequence_length_ && past_sequence_length_; }
-  int32_t ComputePromptUnpaddedLength(std::span<const int32_t> tokens) const;
+  void PrepareSequenceLengthUpdate(std::span<const int32_t> full_tokens, bool replay_from_prev_mapping);
   void StartTurn() override {
     rewound_before_pad_slot_ = false;
     is_prompt_turn_ = true;
     prev_seq_to_kv_len_.clear();
+    staged_seq_to_kv_len_.clear();
+    prev_was_prompt_turn_ = false;
   }
   void ValidateRewindTo(size_t index) const override;
   void ValidateRewindReplay() const override;
@@ -62,8 +61,10 @@ struct DefaultInputIDs : InputIDs {
   std::unique_ptr<OrtValue> past_sequence_length_;
   std::vector<int32_t> seq_to_kv_len_{0};
   std::vector<int32_t> prev_seq_to_kv_len_;
+  std::vector<int32_t> staged_seq_to_kv_len_;
   bool rewound_before_pad_slot_{false};
   bool is_prompt_turn_{false};
+  bool prev_was_prompt_turn_{false};
 };
 
 // Certain models can only process a fixed number of tokens at a time.
