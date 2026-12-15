@@ -3,11 +3,13 @@
 
 #include "backend_factory.h"
 #include "../logging.h"
+#include "../models/env_utils.h"
 #include "../models/model_state_manifest.h"
-#include "../models/qwen38_graph.h"
+#include "../models/model_type.h"
+#include "../models/qwen4_graph.h"
 #include "../models/nemotron_bolt.h"
 #include "nemotron_bolt_executor.h"
-#include "qwen38_graph_executor.h"
+#include "qwen4_graph_executor.h"
 #include "decoders/varlen_decoder_io.h"
 
 #include <algorithm>
@@ -151,8 +153,25 @@ EngineDependencies CreateDecoderDependencies(std::shared_ptr<Model> model, const
     const size_t paged_block_size = static_cast<size_t>(batching.block_size);
     dflash2_max_batch_size = static_cast<size_t>(batching.max_batch_size);
     auto decoder_model = std::dynamic_pointer_cast<DecoderOnly_Model>(model);
+    auto dflash2_config = CreateDflash2Config(*model->config_);
+    // A windowed DFlash 2 drafter builds well-formed ring metadata, so it skips the PagedAttention
+    // input sanitizer by default: logical row counts are preserved, which lets multi-slot decode
+    // steps pad to one captured graph. ORT_PAGED_ATTENTION_SKIP_SANITIZER=0 or an explicit session
+    // entry overrides this; full-attention and DSpark drafters keep ONNX Runtime's default.
+    if (Ort::runtime_api_version >= 32 && dflash2_cache.layout == DraftCacheLayout::Ring &&
+        !dflash2.is_dspark) {
+      bool skip_sanitizer = true;
+      GetEnv("ORT_PAGED_ATTENTION_SKIP_SANITIZER", skip_sanitizer);
+      auto& entries = dflash2_config->model.decoder.session_options.config_entries;
+      constexpr std::string_view kLengthPolicy = "session.paged_attention.skip_input_sanitizer";
+      if (skip_sanitizer &&
+          std::none_of(entries.begin(), entries.end(),
+                       [&](const auto& option) { return option.first == kLengthPolicy; })) {
+        entries.emplace_back(std::string{kLengthPolicy}, "1");
+      }
+    }
     dflash2_model = std::make_shared<Dflash2Model>(
-        CreateDflash2Config(*model->config_), GetOrtEnv(),
+        std::move(dflash2_config), GetOrtEnv(),
         decoder_model ? decoder_model->cpu_embedding_ : nullptr);
     const auto dflash2_cache_type = ValidateDflash2ModelCompatibility(
         *model->config_, model->session_info_, dflash2_model->session_info_, paged_block_size);
@@ -224,6 +243,21 @@ EngineDependencies CreateDecoderDependencies(std::shared_ptr<Model> model, const
                                        : CheckedMtpMultiply(2, FixedStatePool::StateBankBytes(*mtp_model, max_batch));
       graph_buffer_reserved_bytes = CheckedMtpAdd(graph_buffer_reserved_bytes, scratch_bytes);
     }
+    if (const auto packed = std::dynamic_pointer_cast<DecoderOnly_Model>(model);
+        packed && packed->cpu_embedding_ && model->p_device_ &&
+        model->p_device_->GetType() == DeviceType::CUDA) {
+      const size_t target_max_tokens = std::max<size_t>(
+          256, model->config_->engine.dynamic_batching->max_scheduled_tokens);
+      size_t embed_ids_bytes = CheckedMtpMultiply(target_max_tokens, sizeof(int64_t));
+      if (dflash2_model && dflash2_model->cpu_embedding_) {
+        const size_t drafter_rows = std::max<size_t>(
+            256, CheckedMtpMultiply(dflash2_max_batch_size,
+                                    static_cast<size_t>(model->config_->model.dflash2.block_size)));
+        embed_ids_bytes = CheckedMtpAdd(embed_ids_bytes,
+                                        CheckedMtpMultiply(drafter_rows, sizeof(int64_t)));
+      }
+      graph_buffer_reserved_bytes = CheckedMtpAdd(graph_buffer_reserved_bytes, embed_ids_bytes);
+    }
   }
   if (model->config_->engine.dynamic_batching &&
       model->config_->engine.dynamic_batching->device_memory_budget_bytes) {
@@ -291,10 +325,14 @@ EngineDependencies CreateDecoderDependencies(std::shared_ptr<Model> model, const
           dflash2_max_batch_size);
     }
   }
+  if (dflash2_drafter) {
+    dflash2_drafter->SetElasticSessionKey(model.get());
+  }
   cache_manager->InitializeSnapshotCache(snapshot_cache);
   if (dflash2_drafter && dflash2_cache.prefix_reuse == DraftPrefixReuse::TargetBlocks &&
       cache_manager->PrefixCachingEnabled()) {
-    dflash2_drafter->UseTargetBlockTables(cache_manager->Snapshot().total_blocks);
+    dflash2_drafter->UseTargetBlockTables(
+        cache_manager->Snapshot().total_blocks, cache_manager->TargetCachePoolKey());
     dflash2_prefix_checkpoints_enabled = true;
   }
   auto scheduler = Scheduler::Create(model, cache_manager, preemption);
@@ -327,7 +365,7 @@ void ValidateRecomputePreemptionModel(const Config& config) {
 
 bool SupportsRecomputePreemptionModel(const Config& config) {
   return config.engine.dynamic_batching &&
-         config.model.type != "qwen38_flash_graph" &&
+         !ModelType::IsQwen4Graph(config.model.type) &&
          config.model.type != "nemotron_bolt" &&
          !ModelStateManifest{config.model.decoder}.HasFixedStateGroups() &&
          !config.model.decoder.sliding_window &&
@@ -366,7 +404,7 @@ BackendCapabilities ResolveBackendCapabilities(
   if (own_tokens) {
     resolved.additional_state = BackendAdditionalState::PrivateBanks;
     resolved.continuation = BackendContinuation::ReplayHistory;
-    resolved.supports_sampling = false;
+    resolved.supports_sampling = executor.SupportsSampling();
     resolved.supports_penalties = false;
     resolved.supports_min_generated_tokens = false;
     resolved.supports_guidance = false;
@@ -453,7 +491,7 @@ EngineBackendBundle CreateEngineBackend(std::shared_ptr<Model> model, const Expe
   ValidateRecomputePreemptionModel(*model->config_, preemption);
   auto& batching = model->config_->engine.dynamic_batching;
   if (batching && batching->device_memory_budget_bytes &&
-      !std::dynamic_pointer_cast<Qwen38GraphModel>(model) &&
+      !std::dynamic_pointer_cast<Qwen4GraphModel>(model) &&
       !std::dynamic_pointer_cast<NemotronBoltModel>(model)) {
     if (model->p_device_kvcache_->GetType() != DeviceType::CUDA ||
         !std::dynamic_pointer_cast<DecoderOnly_Model>(model)) {
@@ -474,9 +512,9 @@ EngineBackendBundle CreateEngineBackend(std::shared_ptr<Model> model, const Expe
   }
   EngineDependencies dependencies;
   std::optional<BackendCapabilities> declared;
-  if (auto graph_model = std::dynamic_pointer_cast<Qwen38GraphModel>(model)) {
+  if (auto graph_model = std::dynamic_pointer_cast<Qwen4GraphModel>(model)) {
     declared = graph_model->ResolvedBackendCapabilities();
-    dependencies = CreateQwen38GraphDependencies(std::move(graph_model));
+    dependencies = CreateQwen4GraphDependencies(std::move(graph_model));
   } else if (auto bolt_model = std::dynamic_pointer_cast<NemotronBoltModel>(model)) {
     dependencies = CreateNemotronBoltDependencies(std::move(bolt_model));
   } else {

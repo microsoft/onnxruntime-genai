@@ -11,14 +11,10 @@ from .base import Model
 
 
 class OnnxSourceModel(Model):
-    def __init__(self, source, decoder_config=None, extra_options=None):
-        options = extra_options or {}
-        unsupported = set(options) - {"filename", "kv_cache_quant_scheme", "kv_cache_scale_file"}
-        if unsupported:
-            raise ValueError(f"ONNX source export does not support options {sorted(unsupported)}.")
-        scheme = options.get("kv_cache_quant_scheme", "none")
-        if scheme not in {"none", "int8_per_channel"}:
-            raise ValueError("ONNX source export supports only none or int8_per_channel KV caches.")
+    """Emit source operations through Model, applying overrides only while constructing the new graph."""
+
+    @staticmethod
+    def validate_source(source):
         if source.functions or any(
             attribute.type in {ir.AttributeType.GRAPH, ir.AttributeType.GRAPHS}
             for node in source.graph
@@ -28,13 +24,53 @@ class OnnxSourceModel(Model):
         node_names = [node.name for node in source.graph if node.name]
         if len(node_names) != len(set(node_names)):
             raise ValueError("ONNX source node names must be unique.")
-        reserved_node_names = set(node_names)
+        return set(node_names)
+
+    def __init__(
+        self,
+        source,
+        decoder_config=None,
+        extra_options=None,
+        *,
+        initializers=None,
+        value_shapes=None,
+        node_attributes=None,
+        metadata_props=None,
+    ):
+        self.source_initializers = initializers or {}
+        self.source_value_shapes = value_shapes or {}
+        node_attributes = node_attributes or {}
+        unknown_initializers = self.source_initializers.keys() - source.graph.initializers.keys()
+        source_values = {
+            value.name
+            for value in [
+                *source.graph.inputs,
+                *source.graph.initializers.values(),
+                *(output for node in source.graph for output in node.outputs),
+            ]
+        }
+        unknown_shapes = self.source_value_shapes.keys() - source_values
+        if unknown_initializers or unknown_shapes:
+            raise ValueError(
+                f"ONNX source overrides name unknown values: {sorted(unknown_initializers | unknown_shapes)}."
+            )
+        if any(type(index) is not int or not 0 <= index < len(source.graph) for index in node_attributes):
+            raise ValueError("ONNX source attribute overrides require valid source node indices.")
+        options = extra_options or {}
+        unsupported = set(options) - {"filename", "kv_cache_quant_scheme", "kv_cache_scale_file"}
+        if unsupported:
+            raise ValueError(f"ONNX source export does not support options {sorted(unsupported)}.")
+        scheme = options.get("kv_cache_quant_scheme", "none")
+        if scheme not in {"none", "int8_per_channel"}:
+            raise ValueError("ONNX source export supports only none or int8_per_channel KV caches.")
+        reserved_node_names = self.validate_source(source)
         super().__init__(
             graph_name=source.graph.name or "main_graph", graph_opset=source.graph.opset_imports.get("", 20)
         )
         self.graph.opset_imports.update(source.graph.opset_imports)
         self.model.ir_version = source.ir_version
         self.model.metadata_props.update(source.metadata_props)
+        self.model.metadata_props.update(metadata_props or {})
         self.model.doc_string = source.doc_string
         self.graph.doc_string = source.graph.doc_string
         self.graph.metadata_props.update(source.graph.metadata_props)
@@ -72,7 +108,7 @@ class OnnxSourceModel(Model):
             raise ValueError("Unquantized ONNX source export does not use a KV scale file.")
 
         for value in source.graph.initializers.values():
-            self.make_initializer(value.const_value, value.name)
+            self.make_initializer(self.source_initializers.get(value.name, value.const_value), value.name)
         if scheme != "none":
             for layer_id in self.input_names["past_key_values.key"]:
                 if any(name in self.graph.initializers for name in self.get_kv_cache_scale_names(layer_id)):
@@ -85,6 +121,7 @@ class OnnxSourceModel(Model):
                 self.make_source_value(value, cache_names)
             inputs = [value.name if value is not None else "" for value in node.inputs]
             attributes = dict(node.attributes)
+            attributes.update(node_attributes.get(index, {}))
             if scheme != "none" and node.domain == "com.microsoft" and node.op_type == "PagedAttention":
                 if len(inputs) < 5 or inputs[3] not in layer_by_key:
                     raise ValueError("ONNX source attention does not match its decoder cache bindings.")
@@ -169,29 +206,67 @@ class OnnxSourceModel(Model):
         }
 
     @classmethod
-    def from_pretrained(cls, model_path, decoder_config=None, extra_options=None):
+    def load_source(cls, model_path):
+        """Validate a source before allocating or writing any replacement weight data."""
         path = Path(model_path).resolve()
         loader = ComponentModelLoader(path, "ONNX source")
         source = loader.load(reject_sparse_initializers=True)
         loader.validate(allow_ort_extensions=True)
         ir.external_data.set_base_dir(source.graph, str(path.parent))
-        return cls(source, decoder_config, {"filename": path.name, **(extra_options or {})})
+        cls.validate_source(source)
+        return source
+
+    @classmethod
+    def from_pretrained(cls, model_path, decoder_config=None, extra_options=None, **construction_options):
+        path = Path(model_path).resolve()
+        source = cls.load_source(path)
+        return cls(source, decoder_config, {"filename": path.name, **(extra_options or {})}, **construction_options)
 
     def make_source_value(self, value, cache_names):
+        initializer = self.source_initializers.get(value.name)
         emitted = self.make_value(
             value.name,
-            ir.DataType.INT8 if value.name in cache_names else None,
-            value.shape,
+            ir.DataType.INT8 if value.name in cache_names else (initializer.dtype if initializer is not None else None),
+            self.source_value_shapes.get(value.name, initializer.shape if initializer is not None else value.shape),
             value_type=value.type,
         )
         emitted.doc_string = value.doc_string
         emitted.metadata_props.update(value.metadata_props)
         return emitted
 
-    def save_model(self, out_dir):
+    def save_model(self, out_dir, *, preserve_external_data=False):
+        """Save private weights by default, or preserve validated same-package external slices without touching them."""
         directory = Path(out_dir)
         directory.mkdir(parents=True, exist_ok=True)
         self.graph.sort()
         path = directory / self.filename
-        self.save_onnx_model(self.model, path, inline_small_initializers=True)
+        if preserve_external_data:
+            loader = ComponentModelLoader(path, "ONNX source export")
+            tensors = list(loader.iter_external_tensors(ir.serde.serialize_model(self.model)))
+            files = loader.external_data_files(tensors)
+            source_tensors = [value.const_value for value in self.graph.initializers.values()]
+            for node in self.graph:
+                for attribute in node.attributes.values():
+                    if not attribute.is_ref() and attribute.type == ir.AttributeType.TENSOR:
+                        source_tensors.append(attribute.as_tensor())
+                    elif not attribute.is_ref() and attribute.type == ir.AttributeType.TENSORS:
+                        source_tensors.extend(attribute.as_tensors())
+            for tensor in source_tensors:
+                if (
+                    isinstance(tensor, ir.ExternalTensor)
+                    and Path(tensor.base_dir or "").resolve() != directory.resolve()
+                ):
+                    raise ValueError(
+                        "Preserving external data requires source and output in the same package directory."
+                    )
+            if any(source == path.resolve() for _, source in files):
+                raise ValueError("An ONNX source graph cannot overwrite one of its external data files.")
+            staged = path.with_name(path.name + ".saving")
+            try:
+                ir.save(self.model, staged, format="protobuf")
+                staged.replace(path)
+            finally:
+                staged.unlink(missing_ok=True)
+        else:
+            self.save_onnx_model(self.model, path, inline_small_initializers=True)
         return path

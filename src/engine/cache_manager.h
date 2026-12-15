@@ -120,6 +120,7 @@ struct CacheManager {
   // Immutable target-cache geometry after profile selection, automatic sizing, and auxiliary
   // cache deductions. Non-paged caches return zero.
   virtual size_t TargetBlockCount() const { return 0; }
+  virtual const void* TargetCachePoolKey() const { return nullptr; }
   virtual size_t TargetBlockSize() const { return 0; }
   virtual std::span<const std::shared_ptr<Block>> RequestBlocks(const void*) const { return {}; }
   virtual void InitializeSnapshotCache(std::shared_ptr<PrefixSnapshotCache>) {}
@@ -279,6 +280,7 @@ struct PagedCacheManager : CacheManager {
       StepPlan& plan, std::span<const std::shared_ptr<Request>> requests) const override;
   void CommitPreemption(const std::shared_ptr<Request>& request) noexcept override;
   size_t TargetBlockCount() const override { return key_value_cache_->MaxRequestBlockCount(); }
+  const void* TargetCachePoolKey() const override { return key_value_cache_.get(); }
   size_t TargetBlockSize() const override { return key_value_cache_->BlockSize(); }
   std::span<const std::shared_ptr<Block>> RequestBlocks(const void* request_id) const override {
     return key_value_cache_->RequestBlocks(request_id);

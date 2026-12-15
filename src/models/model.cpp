@@ -39,13 +39,14 @@
 #include "generator/generators.h"
 #include "../search.h"
 #include "../tracing.h"
+#include "../engine/kv_cache_plan.h"
 #include "model.h"
 #include "threadpool.h"
 #include "runtime_profiles.h"
 #include "model_package.h"
 #include "gpt.h"
 #include "decoder_only.h"
-#include "qwen38_graph.h"
+#include "qwen4_graph.h"
 #include "speculative_decoding.h"
 #include "whisper.h"
 #include "parakeet.h"
@@ -56,7 +57,7 @@
 #include "lfm2.h"
 #include "marian.h"
 #include "decoder_only_pipeline.h"
-#include "qwen38_graph_plane.h"
+#include "qwen4_graph_plane.h"
 #include "qwen_vl_model.h"
 #include "ep/amdgpu/interface.h"
 #include "ep/dml/interface.h"
@@ -1209,7 +1210,8 @@ void Model::AddSharedInitializers(const std::vector<Config::Model::SharedInitial
   }
 }
 
-void Model::AddGgufInitializers(OrtSessionOptions& session_options) {
+void Model::AddGgufInitializers(OrtSessionOptions& session_options,
+                                const std::unordered_set<std::string>* filter_onnx_names) {
   auto gguf_cfg = config_->model.decoder.gguf_initializers;
   if (!gguf_cfg.config_file.empty()) {
     if (config_->memory_assets_only_) {
@@ -1270,6 +1272,9 @@ void Model::AddGgufInitializers(OrtSessionOptions& session_options) {
   for (const auto& mapping : gguf_cfg.tensors) {
     if (mapping.onnx_name.empty() || mapping.gguf_name.empty()) {
       throw std::runtime_error("Invalid GGUF tensor mapping: onnx_name and gguf_name must be non-empty.");
+    }
+    if (filter_onnx_names != nullptr && filter_onnx_names->find(mapping.onnx_name) == filter_onnx_names->end()) {
+      continue;
     }
     const GgufFileEntry* matched_file = nullptr;
     const GgufTensorInfo* matched_info = nullptr;
@@ -1349,10 +1354,67 @@ void Model::AddGgufInitializers(OrtSessionOptions& session_options) {
   }
 
   session_options.AddConfigEntry("session.use_external_initializer_file_buffers_directly", "1");
-  session_options.AddExternalInitializers(ext_names, ext_values);
+  if (!ext_names.empty()) {
+    session_options.AddExternalInitializers(ext_names, ext_values);
+  }
   for (auto& value : ext_values) {
     gguf_external_values_.push_back(std::move(value));
   }
+}
+
+std::unordered_map<std::string, uint64_t> Model::GetGgufInitializerByteSizes() const {
+  std::unordered_map<std::string, uint64_t> sizes;
+  auto gguf_cfg = config_->model.decoder.gguf_initializers;
+  if (!gguf_cfg.config_file.empty()) {
+    if (config_->memory_assets_only_) return sizes;
+    const fs::path cfg_path = config_->ResolvePath(gguf_cfg.config_file);
+    Config::Model::GgufInitializers loaded;
+    LoadGgufInitializersConfig(cfg_path, loaded);
+    loaded.files.insert(loaded.files.end(), gguf_cfg.files.begin(), gguf_cfg.files.end());
+    loaded.tensors.insert(loaded.tensors.end(), gguf_cfg.tensors.begin(), gguf_cfg.tensors.end());
+    gguf_cfg = std::move(loaded);
+  }
+  if (gguf_cfg.tensors.empty() || config_->memory_assets_only_) return sizes;
+
+  std::unordered_map<std::string, std::shared_ptr<GgufFileEntry>> opened_files;
+  std::vector<std::shared_ptr<GgufFileEntry>> ordered_files;
+  auto open_file = [&](const std::string& rel_file) -> std::shared_ptr<GgufFileEntry> {
+    if (auto it = opened_files.find(rel_file); it != opened_files.end()) return it->second;
+    auto entry = GetOrOpenGgufFile(config_->ResolvePath(rel_file));
+    opened_files.emplace(rel_file, entry);
+    return entry;
+  };
+  for (const auto& f : gguf_cfg.files) {
+    auto entry = open_file(f);
+    if (std::find(ordered_files.begin(), ordered_files.end(), entry) == ordered_files.end()) {
+      ordered_files.push_back(std::move(entry));
+    }
+  }
+  sizes.reserve(gguf_cfg.tensors.size());
+  for (const auto& mapping : gguf_cfg.tensors) {
+    if (mapping.onnx_name.empty() || mapping.gguf_name.empty()) continue;
+    const GgufFileEntry* matched_file = nullptr;
+    const GgufTensorInfo* matched_info = nullptr;
+    if (!mapping.file.empty()) {
+      auto file_entry = open_file(mapping.file);
+      if (auto it = file_entry->tensors.find(mapping.gguf_name); it != file_entry->tensors.end()) {
+        matched_file = file_entry.get();
+        matched_info = &it->second;
+      }
+    } else {
+      for (const auto& file_entry : ordered_files) {
+        if (auto it = file_entry->tensors.find(mapping.gguf_name); it != file_entry->tensors.end()) {
+          matched_file = file_entry.get();
+          matched_info = &it->second;
+          break;
+        }
+      }
+    }
+    if (matched_file && matched_info) {
+      sizes[mapping.onnx_name] = static_cast<uint64_t>(matched_file->Resolve(*matched_info).n_bytes);
+    }
+  }
+  return sizes;
 }
 
 Model::~Model() {
@@ -1635,52 +1697,79 @@ DeviceInterface* Model::CreateSessionOptionsFromConfig(
 }
 
 void Model::CreateSessionOptions() {
-  session_options_ = OrtSessionOptions::Create();
+  // Start the CUDA EP from the graph-capture switch that IsGraphCaptureEnabled reports for the decoder.
+  SyncCudaGraphProviderOption(config_->model.decoder.session_options);
+  const auto appended_cuda_graph = GetCudaGraphProviderOption(config_->model.decoder.session_options);
 
-  CreateSessionOptionsFromConfig(config_->model.decoder.session_options,
-                                 *session_options_,
-                                 true,    // is_primary_session_options
-                                 false,   // disable_graph_capture
-                                 false,   // cloned_from_parent
-                                 false);  // append_providers. Note: providers are only appended to the main options after
-                                          //                         (potentially) cloning it for the pipeline models.
+  const auto build_session_options = [this]() {
+    session_options_ = OrtSessionOptions::Create();
+    pipeline_session_options_.clear();
 
-  for (auto& pipeline_model : config_->model.decoder.pipeline) {
-    if (pipeline_model.session_options.has_value()) {
-      Config::SessionOptions session_options = *pipeline_model.session_options;
-      if (pipeline_model.inherit_session_options) {
-        // Update config ProviderOptions for pipeline model with values from top-level options
-        InheritParentProviderOptions(config_->model.decoder.session_options.provider_options,
-                                     session_options.provider_options);
+    CreateSessionOptionsFromConfig(config_->model.decoder.session_options,
+                                   *session_options_,
+                                   true,    // is_primary_session_options
+                                   false,   // disable_graph_capture
+                                   false,   // cloned_from_parent
+                                   false);  // append_providers. Note: providers are only appended to the main options
+                                            //                    after (potentially) cloning it for the pipeline models.
+
+    for (auto& pipeline_model : config_->model.decoder.pipeline) {
+      if (pipeline_model.session_options.has_value()) {
+        Config::SessionOptions session_options = *pipeline_model.session_options;
+        if (pipeline_model.inherit_session_options) {
+          // Update config ProviderOptions for pipeline model with values from top-level options
+          InheritParentProviderOptions(config_->model.decoder.session_options.provider_options,
+                                       session_options.provider_options);
+        }
+
+        // When inheriting, clone the main OrtSessionOptions to use as the base, then overlay the options explicitly
+        // set for this pipeline model on top of it. Otherwise start from a fresh set of options.
+        auto emplaced = pipeline_model.inherit_session_options
+                            ? pipeline_session_options_.emplace(pipeline_model.model_id, session_options_->Clone())
+                            : pipeline_session_options_.emplace(pipeline_model.model_id, OrtSessionOptions::Create());
+        CreateSessionOptionsFromConfig(session_options,
+                                       *emplaced.first->second,
+                                       false,  // is_primary_session_options
+                                       false,  // disable_graph_capture
+                                       pipeline_model.inherit_session_options,
+                                       true);  // append_providers
       }
-
-      // When inheriting, clone the main OrtSessionOptions to use as the base, then overlay the options explicitly set
-      // for this pipeline model on top of it. Otherwise start from a fresh set of options.
-      auto emplaced = pipeline_model.inherit_session_options
-                          ? pipeline_session_options_.emplace(pipeline_model.model_id, session_options_->Clone())
-                          : pipeline_session_options_.emplace(pipeline_model.model_id, OrtSessionOptions::Create());
-      CreateSessionOptionsFromConfig(session_options,
-                                     *emplaced.first->second,
-                                     false,  // is_primary_session_options
-                                     false,  // disable_graph_capture
-                                     pipeline_model.inherit_session_options,
-                                     true);  // append_providers
     }
-  }
 
-  // Append providers to the main session options only after cloning it for pipeline components, so that inheriting
-  // components do not get the top level providers appended twice.
-  AppendSessionProviders(*this, config_->model.decoder.session_options, *session_options_, true);
+    // Append providers to the main session options only after cloning it for pipeline components, so that inheriting
+    // components do not get the top level providers appended twice.
+    AppendSessionProviders(*this, config_->model.decoder.session_options, *session_options_, true);
 
-  // Fallback to CPU if no provider specific interface was set
-  if (!p_device_)
-    p_device_ = GetDeviceInterface(DeviceType::CPU);
+    // Fallback to CPU if no provider specific interface was set
+    if (!p_device_)
+      p_device_ = GetDeviceInterface(DeviceType::CPU);
+  };
+  build_session_options();
 
   // The runtime profile merges its session options into the decoder config entries, updating an entry in place or
   // appending a new one. Apply only the entries it changed or added to the primary session options, resolved like the
   // rest of the config. Replaying the others would undo that resolution and the provider setup above.
   const auto entries_before_profile = config_->model.decoder.session_options.config_entries;
   ApplyRuntimeProfileForSelectedDevice(*config_, *p_device_);
+  bool kv_cache_entries_added = false;
+  if (config_->model.decoder.kv_cache.has_value()) {
+    const auto kv_entries = BuildKvCacheFormatSessionEntries(*config_);
+    auto& target = config_->model.decoder.session_options.config_entries;
+    for (const auto& entry : kv_entries) {
+      auto it = std::find_if(target.begin(), target.end(),
+                             [&](const Config::NamedString& existing) { return existing.first == entry.first; });
+      if (it == target.end()) {
+        target.push_back(entry);
+        kv_cache_entries_added = true;
+      }
+    }
+  }
+  if (kv_cache_entries_added ||
+      GetCudaGraphProviderOption(config_->model.decoder.session_options) != appended_cuda_graph) {
+    // Rebuild inheriting pipeline options with generated cache entries and let the CUDA EP see the profile's capture
+    // setting when appended. Replay the profile's entries below so they retain precedence over provider setup.
+    build_session_options();
+  }
   const auto& entries = config_->model.decoder.session_options.config_entries;
   for (size_t i = 0; i < entries.size(); ++i) {
     if (i >= entries_before_profile.size() || entries[i] != entries_before_profile[i]) {
@@ -1758,6 +1847,14 @@ std::unique_ptr<OrtSession> Model::CreateSession(OrtEnv& ort_env, const std::str
     ModelStateManifest::ResolveDisabledIndexerCapacity(
         config_->model.decoder, decoder_session_info);
     ModelStateManifest{config_->model.decoder}.ValidateSession(decoder_session_info);
+  }
+
+  if (config_->model.decoder.kv_cache.has_value() &&
+      config_->model.decoder.pipeline.empty() &&
+      model_filename == config_->model.decoder.filename) {
+    SessionInfo decoder_session_info;
+    decoder_session_info.Add(*session);
+    ValidateEffectiveKvCacheLayouts(*config_, decoder_session_info);
   }
 
   return session;
@@ -1840,8 +1937,8 @@ std::shared_ptr<Model> CreateModel(OrtEnv& ort_env, std::unique_ptr<Config> conf
     return std::make_shared<LFM2_Model>(std::move(config), ort_env);
   if (config->model.type == "gpt2")
     return std::make_shared<Gpt_Model>(std::move(config), ort_env);
-  if (config->model.type == "qwen38_flash_graph")
-    return std::make_shared<Qwen38GraphModel>(std::move(config), ort_env);
+  if (ModelType::IsQwen4Graph(config->model.type))
+    return std::make_shared<Qwen4GraphModel>(std::move(config), ort_env);
   if (text_only)
     return std::make_shared<DecoderOnly_Model>(std::move(config), ort_env);
   if (ModelType::IsVLM(config->model.type) && config->engine.dynamic_batching) {

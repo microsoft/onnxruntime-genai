@@ -10,6 +10,23 @@ The `Engine` can use either static batching or dynamic batching. This document f
 
 The dynamic path manages paged KV decoder state together with per-request search and sampler state. When the decoder manifest also declares `fixed_conv` or `fixed_recurrent` state groups, `PagedCacheManager` owns a `FixedStatePool` and reserves, stages, and commits its per-request slots inside the same transaction as the paged blocks. `HybridDecoderIO` binds those fixed tensors alongside the existing packed variable-length contract. Execution is selected from manifest capabilities rather than model names, and every Engine-owned mutable state participates in the same transaction boundary.
 
+`model.decoder.kv_cache.format` is resolved after automatic runtime-profile selection.
+With `strict=true` (the default), session creation checks the effective tensor storage
+types, packed head extents, and side-plane types and extents. Qwen4 checks the selected
+target graph, including both dual-GPU partitions and recreated sessions, against each
+partition's own paged layers. These are **layout checks, not codec attestation**: ORT's
+session tensor metadata does not expose the effective attention codec or rotation,
+so equal-layout codecs such as rotated and unrotated INT8 cannot be distinguished.
+Use an ORT build supporting the requested codec and validate inference numerically;
+`strict=false` additionally permits fallback to an incompatible exported layout.
+
+Qwen4 runtime-format side planes are in-place stores, including on Stage 0 of a
+dual-GPU target. Each side-plane output shares its corresponding input allocation
+across ring phases and subsequent decode calls; it does not rotate with recurrent
+state banks. Separate dense prefill (`FastHandoff`) does not support packed or
+side-plane KV caches and rejects them at load time; use unified prefill or set
+`prefill.enabled=false` instead.
+
 > **Experimental low-level API:** An Engine creates model-bound Requests. `BeginTurn()` queues both
 > initial input and later continuation input and snapshots an opaque `TurnOptions` object. Request
 > creation can also snapshot a prompt-plus-generated session-token limit. Successful Turns receive
@@ -106,6 +123,17 @@ not record per-token random-stream checkpoints and does not restore sampling sta
 sampling continues from the Request's current CPU or device stream.
 
 The paged KV cache makes this practical. A request does not need one large contiguous cache allocation sized for its maximum sequence length. It owns a block table that points to smaller physical KV-cache blocks. Blocks are added as the sequence grows and returned to the pool when the request leaves the engine.
+
+CUDA VMM demand-paged pools fail closed after an incomplete trim, including when a later
+request fits below the previously mapped block count. Target and DSpark pools both check health
+before reusing that count. Failed mapping cleanup is fatal, not retryable capacity pressure:
+the pool retains each allocation's handle and mapped/unmapped cleanup phase until release
+succeeds. Teardown can retry a handle release without unmapping its address twice.
+
+Elastic reclaim-floor reductions and pool removal take the same device-wide lease as mapping,
+so expert memory cannot expand into memory another pool is still mapping. Target-empty
+notifications identify the Engine's cache pool, not its shared Model. Drafter teardown detaches
+its notification and waits for in-flight callbacks before destroying callback-accessible state.
 
 At a high level, one dynamic engine step is:
 
@@ -642,7 +670,7 @@ Configuration loading rejects unknown kinds, malformed decoder templates, duplic
 
 When an explicit manifest is present, model loading resolves each group's decoder templates, expands every name, and verifies that its decoder input and output exist with compatible dtype and shape. Paged tensors must also have compatible rank-four geometry throughout their group.
 
-The dynamic Engine requires exactly one `paged_kv` group. It allocates cache tensors only for that group's logical layer IDs, expands their exact binding names without renumbering, and sizes an automatic block pool using the number of participating full-attention layers after reserving storage for participating sliding-window layers. The cache element type is resolved by requiring every key/value binding of every participating layer — past input and present output alike — to report the same type; a disagreement is rejected at construction. This is checked in the cache itself rather than delegated to manifest validation, because byte accounting reads the type per layer while allocation commits to one type for the whole pool, and a mismatch would silently size the pool for one element width and allocate another. Every configured sliding-window layer must belong to the paged group. Multiple paged groups are rejected because the Engine currently owns one shared paged pool. The synthesized legacy group preserves dense sequential behavior when no explicit manifest exists.
+The dynamic Engine requires exactly one `paged_kv` group. It allocates cache tensors only for that group's logical layer IDs, expands their exact binding names without renumbering, and sizes an automatic block pool using the number of participating full-attention layers after reserving storage for participating sliding-window layers. Key and value caches are sized and allocated independently per layer and side, so K and V (and layers with per-layer format overrides) may use different element types and physical head widths (for example, BF16 K / FP16 V or INT8 K / packed NVFP4 V). Within each layer and side, the past input and its corresponding present output must still report the same element type so in-place binding aliases them safely; a past/present disagreement on either side is rejected at construction, and side-plane or scale caches likewise require matching past/present pairs. Every configured sliding-window layer must belong to the paged group. Multiple paged groups are rejected because the Engine currently owns one shared paged pool. The synthesized legacy group preserves dense sequential behavior when no explicit manifest exists.
 
 `fixed_conv` and `fixed_recurrent` groups may accompany the required `paged_kv` group. `ValidateDynamicEngineCompatibility` accepts them (it still rejects any configuration without exactly one `paged_kv` group), and `PagedCacheManager` constructs a `FixedStatePool` with `max_batch_size` slots when at least one fixed group is present. The composite manager reserves and commits fixed slots together with the paged blocks (see "Fixed request-state pools" below), while `HybridDecoderIO` binds either direct bank views or gathered/staged fallback tensors alongside the packed variable-length inputs. Expanded fixed bindings must resolve to real session inputs and outputs; the pool rejects absent or incompatible bindings.
 
@@ -2309,6 +2337,20 @@ named by `model.dflash2.main_aux_hidden_states` or `model.dspark.main_aux_hidden
 appear in one configuration. DFlash 2 uses `block_size - 1` draft rows because its first row is an
 anchor; DSpark predicts from all `block_size` rows.
 
+For a single greedy Engine request whose next proposal may use all seven configured draft
+tokens, adaptive drafting selects two, four, or seven proposals; DFlash 2 additionally
+requires `selector_top_k >= 8`. Requests limited to fewer drafts, sampled requests
+(including `sampled_proposal: "greedy_path"`), and batches keep the full-width proposal.
+The Engine opts each proposal in explicitly, so other block-drafter hosts, such as the
+Nemotron Bolt and Qwen3.8 graph executors, always receive all seven drafts.
+The corresponding three-, five-, and eight-row target verification buckets can reuse CUDA
+graphs. Set `ORTGENAI_DFLASH2_ADAPTIVE_DRAFT=0` or `ORTGENAI_DSPARK_ADAPTIVE_DRAFT=0`
+before process startup to disable the respective controller. DFlash 2 confidence calibration
+uses exponent 1.25, overridable with `ORTGENAI_DFLASH2_ADAPTIVE_GAMMA`.
+Online bucket costs exclude sampled requests and budget-truncated tails, whose execution
+paths do not represent steady adaptive greedy verification. Sampled and batched partial
+steps do not gain adaptive-bucket graph eligibility merely because the model enables it.
+
 Target decode steps bind that auxiliary output through persistent graph buffers and remain eligible
 for CUDA graph capture, including the uniform-width verify steps a block drafter produces; only
 prefill stays eager. Engine
@@ -2350,6 +2392,9 @@ in how many drafts the target accepts.
 | `greedy_path` | The same greedy lattice path a greedy turn drafts. | Sample the target row and accept while it matches the draft. |
 | `independent` | Each slot samples independently from its own sparse top-k distribution. | $\min(1, p(x) / q(x))$, residual on rejection. |
 | `none` | Sampled turns do not draft. | - |
+
+Sampled-only draft verification computes target top-k scores without a separate argmax
+or its host readback. Mixed batches still compute argmax when a greedy turn has drafts.
 
 With `none`, a request joins on its position-zero step only when the current turn is greedy; with
 any other mode, a sampled turn also joins, provided its top-k is positive (draft validation rejects
@@ -2574,8 +2619,8 @@ it. Target graph-capture buffers remain part of automatic memory sizing but are 
 decoder state and do not disable preemption. Those unsupported layouts retain their existing
 behavior when the feature is disabled.
 
-Native Bolt rejects an enabled legacy preemption setting during model loading, before its
-dynamic-batching settings are normalized to model-managed caches. An omitted or explicitly
+Native Bolt and Qwen4 graph reject an enabled legacy preemption setting during model loading,
+before dynamic-batching settings are normalized to model-managed caches. An omitted or explicitly
 disabled setting retains the existing native behavior; runtime `AgeBasedRecovery` is unsupported.
 
 ### Plan, validate, then publish
@@ -2825,7 +2870,7 @@ The opt-in is rejected before dynamic-batching settings are mapped or cleared fo
 
 Such a backend owns its fixed-state, replay and device-lifetime contracts; it does not inherit dynamic paging or transactional rollback. Capabilities determine supported policies and request limits. Known device failures must be reported before a slot is reset or reused, and an unsafe failure poisons the shared execution context.
 
-See the [backend-specific documentation](../src/python/py/models/docs/qwen3_8.md#static-backend-that-selects-its-own-tokens) for concrete graph, slot and deployment requirements.
+See the [backend-specific documentation](../src/python/py/models/docs/qwen4.md#static-backend-that-selects-its-own-tokens) for concrete graph, slot and deployment requirements.
 
 ## Experimental low-level public API shape
 

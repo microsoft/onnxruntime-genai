@@ -324,6 +324,45 @@ void GreedySearch_Cuda::MarkDoneAtMaxLength() {
   }
 }
 
+void GreedySearch_Cuda::CommitTokens(std::span<const int32_t> tokens) {
+  if (tokens.empty()) return;
+  if (tokens.size() == 1) {
+    CommitToken(tokens[0]);
+    return;
+  }
+  const auto& eos_token_ids = params_->config.model.eos_token_id;
+  const size_t n = tokens.size();
+  const int cur_len = sequences_.GetSequenceLength();
+  bool any_eos = false;
+  for (int32_t tok : tokens) {
+    if (std::find(eos_token_ids.begin(), eos_token_ids.end(), tok) != eos_token_ids.end()) {
+      any_eos = true;
+      break;
+    }
+  }
+  // append_next_tokens tracing reads each appended token back from the device slot, which the bulk
+  // store only fills with the last token, so traced commits use the per-token path instead.
+  const bool trace_appends = GetLogItems().enabled && GetLogItems().append_next_tokens;
+  if (params_->BatchBeamSize() == 1 && !completion_pending_ && !IsDone() && !any_eos && !trace_appends &&
+      n * sizeof(int32_t) <= cuda::kMaxStoreBytes &&
+      cur_len + static_cast<int>(n) <= params_->search.max_length &&
+      cur_len + static_cast<int>(n) <= sequences_.max_length_) {
+    const int32_t last = tokens.back();
+    cuda::LaunchStoreBytes(next_tokens_.data(), &last, sizeof(int32_t), GetStream());
+    int32_t* destination = sequences_.GetSequences().Span().data() + cur_len;
+    cuda::LaunchStoreBytes(destination, tokens.data(), n * sizeof(int32_t), GetStream());
+    for (int32_t tok : tokens) {
+      next_tokens_buffer_.CpuSpan()[0] = tok;
+      sequences_.AfterAppendNextTokens(next_tokens_buffer_, params_->BatchBeamSize());
+    }
+    MarkDoneAtMaxLength();
+    return;
+  }
+  for (int32_t tok : tokens) {
+    CommitToken(tok);
+  }
+}
+
 void GreedySearch_Cuda::CommitToken(int32_t token) {
   // The caller already selected this generated token, so skip sampling but retain generated-token
   // EOS, padding, and max-length behavior. Speculative decoding only calls this with batch_size 1.

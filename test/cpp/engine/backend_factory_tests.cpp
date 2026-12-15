@@ -81,22 +81,24 @@ TEST(EngineBackendFactoryTest, RejectsPreemptionAuxiliaryStateBeforeDependencyMu
 TEST(EngineBackendFactoryTest, RuntimeAgeRejectsUnsupportedLayoutsBeforeDependencyMutation) {
   ExperimentalEngineOptions options;
   options.SetPolicy(ExperimentalEnginePolicy::AgeBasedRecovery);
-  for (const auto* unsupported : {"auxiliary", "sliding_window", "qwen38_flash_graph", "nemotron_bolt", "ngram"}) {
+  for (const std::string_view unsupported : {"auxiliary", "sliding_window", "qwen4_graph", "qwen4_flash_graph",
+                                             "qwen38_flash_graph", "nemotron_bolt", "ngram"}) {
+    SCOPED_TRACE(unsupported);
     auto model = LoadSyntheticPagedModel();
     const auto blocks = model->config_->engine.dynamic_batching->num_blocks;
     const auto output = model->config_->model.decoder.outputs.aux_hidden_states;
-    if (std::string_view{unsupported} == "auxiliary") {
+    if (unsupported == "auxiliary") {
       model->config_->model.dflash2.filename = "not-loaded.onnx";
       model->config_->model.dflash2.main_aux_hidden_states = "must-not-be-published";
-    } else if (std::string_view{unsupported} == "sliding_window") {
+    } else if (unsupported == "sliding_window") {
       model->config_->model.decoder.sliding_window.emplace();
-    } else if (std::string_view{unsupported} == "qwen38_flash_graph" ||
-               std::string_view{unsupported} == "nemotron_bolt") {
-      model->config_->model.type = unsupported;
-    } else {
+    } else if (unsupported == "ngram") {
       model->config_->speculative.ngram_size = 3;
+    } else {
+      model->config_->model.type = unsupported;
     }
-    EXPECT_THROW(CreateEngineBackend(model, options), std::runtime_error) << unsupported;
+    EXPECT_FALSE(SupportsRecomputePreemptionModel(*model->config_));
+    EXPECT_THROW(CreateEngineBackend(model, options), std::runtime_error);
     EXPECT_EQ(model->config_->engine.dynamic_batching->num_blocks, blocks);
     EXPECT_FALSE(model->config_->engine.dynamic_batching->enable_recompute_preemption);
     EXPECT_EQ(model->config_->model.decoder.outputs.aux_hidden_states, output);

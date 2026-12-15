@@ -28,7 +28,7 @@ from onnxruntime.quantization.matmul_nbits_quantizer import (
     QuantFormat,
     RTNWeightOnlyQuantConfig,
 )
-from quantization import KV_CACHE_CALIBRATION_QMAX, CudaQuantizer, QuantConfig, resolve_dtype
+from quantization import CudaQuantizer, QuantConfig, kv_cache_calibration_factor, resolve_dtype
 from tqdm import tqdm
 from transformers import AutoTokenizer, GenerationConfig
 
@@ -405,6 +405,10 @@ class Model:
         self.make_attention_init(config)
 
         # KV-cache specific variables
+        # kv_cache_quant_scheme bakes one KV cache format into the exported graph. With CUDA PagedAttention,
+        # a model exported with an unquantized (fp16/bf16) cache can instead choose its KV cache format at
+        # runtime by preset (e.g. int8_g64, fp8_token_head, nvfp4_g16, k8v4) through
+        # model.decoder.kv_cache.format.preset in genai_config.json, so trying another format needs no re-export.
         quant_scheme = extra_options.get("kv_cache_quant_scheme", "none")
         quant_type = (
             ir.DataType.INT8
@@ -416,7 +420,7 @@ class Model:
             else None
         )
         bit_width = 4 if quant_type == ir.DataType.INT4 else 8 if quant_type is not None else 0
-        quant_mode = "PER_TOKEN" if quant_scheme.endswith("per_token") else "PER_CHANNEL" if quant_scheme.endswith("per_channel") else "PER_TENSOR"
+        quant_mode = "PER_TOKEN_HEAD" if quant_scheme.endswith("per_token") else "PER_CHANNEL" if quant_scheme.endswith("per_channel") else "PER_TENSOR"
         self.kv_cache_attrs = {
             "quant_scheme": quant_scheme,                                 # Quantization scheme for key-value caches
             "quant_type": quant_type,                                     # Quantization type for key-value caches
@@ -874,7 +878,7 @@ class Model:
                 raise ValueError("Hadamard KV rotation requires head_size in {16, 32, 64, 128, 256}.")
             if self.kv_cache_attrs["quant_mode"] == "PER_CHANNEL":
                 raise ValueError("Hadamard KV rotation does not support per-channel scales.")
-        if self.kv_cache_attrs["quant_mode"] == "PER_TOKEN":
+        if self.kv_cache_attrs["quant_mode"] == "PER_TOKEN_HEAD":
             if self.ep != "cuda" or not self.use_paged_attention:
                 raise ValueError("Per-token KV quantization requires CUDA PagedAttention.")
             if self.kv_cache_attrs["scales_path"]:
@@ -922,7 +926,7 @@ class Model:
         self.past_present_share_buffer = self.ep == "cuda"
 
         # Save calibrated scales for quantized KV caches
-        if self.kv_cache_attrs["quant_mode"] == "PER_TOKEN":
+        if self.kv_cache_attrs["quant_mode"] == "PER_TOKEN_HEAD":
             self.make_kv_cache_scale_io()
         else:
             self.make_kv_cache_scale_initializers()
@@ -952,19 +956,7 @@ class Model:
         )
 
     def get_kv_cache_calibration_factor(self, file_qmax):
-        # A calibrated scale is threshold / qmax, so a file that records the qmax it was
-        # calibrated against can be retargeted to this model's bit width by the ratio of the
-        # two divisors (an int8 file reused for int4 scales up by 128/8). Files that omit
-        # `qmax` are taken as already matching the requested scheme.
-        if file_qmax is None:
-            return 1.0
-        if not isinstance(file_qmax, (int, float)) or isinstance(file_qmax, bool):
-            raise ValueError("kv_cache_scale_file qmax must be a number.")
-        if not np.isfinite(file_qmax) or file_qmax <= 0:
-            raise ValueError("kv_cache_scale_file qmax must be finite and positive.")
-        bit_width_name = self.kv_cache_attrs["quant_scheme"].split("_", 1)[0]
-        target_qmax = KV_CACHE_CALIBRATION_QMAX[bit_width_name]
-        return float(file_qmax) / target_qmax
+        return kv_cache_calibration_factor(file_qmax, self.kv_cache_attrs["quant_scheme"])
 
     def make_kv_cache_scale_initializers(self):
         per_channel = self.kv_cache_attrs["quant_mode"] == "PER_CHANNEL"
@@ -4850,7 +4842,7 @@ class Model:
     def get_kv_cache_scale_inputs(self, **kwargs):
         # Shared by GroupQueryAttention and PagedAttention: returns the per-layer k/v scale
         # initializer names, or empty placeholders when the KV cache is not quantized.
-        if self.kv_cache_attrs["quant_scheme"] == "none" or self.kv_cache_attrs["quant_mode"] == "PER_TOKEN":
+        if self.kv_cache_attrs["quant_scheme"] == "none" or self.kv_cache_attrs["quant_mode"] == "PER_TOKEN_HEAD":
             return "", ""
         layer_id = kwargs.get("layer_id")
         if layer_id is None:
@@ -5187,7 +5179,7 @@ class Model:
         rotation = self.kv_cache_attrs.get("rotation", "NONE")
         if rotation != "NONE":
             attributes.update(qk_rotation=rotation, v_rotation=rotation)
-        if self.kv_cache_attrs.get("quant_mode") == "PER_TOKEN":
+        if self.kv_cache_attrs.get("quant_mode") == "PER_TOKEN_HEAD":
             layer_id = kwargs["layer_id"]
             inputs.extend([""] * (17 - len(inputs)))
             inputs.extend(self.input_names[f"past_key_values.{side}_scale"][layer_id] for side in ("key", "value"))
