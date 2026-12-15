@@ -531,6 +531,19 @@ bool DecoderOnlyPipelineState::SupportsRewind() const {
   return true;
 }
 
+bool DecoderOnlyPipelineState::SupportsQnnContinuousDecoding() const {
+  const auto kv_device = model_.p_device_kvcache_->GetType();
+  if (kv_device != DeviceType::QnnHtp && kv_device != DeviceType::QnnGpu) {
+    return false;
+  }
+  if (!SupportsRewind() || recurrent_state_ ||
+      !model_.config_->model.decoder.sliding_window.has_value() ||
+      model_.config_->model.decoder.sliding_window->alignment != "left") {
+    return false;
+  }
+  return dynamic_cast<const SharedKeyValueCache*>(key_value_cache_.get()) != nullptr;
+}
+
 void DecoderOnlyPipelineState::ValidateRewindTo(size_t index) const {
   if (!SupportsRewind()) {
     throw std::runtime_error("RewindTo is not supported for this decoder-pipeline configuration.");

@@ -69,6 +69,7 @@ struct DecoderOnlyPipelineState : State {
 
   void StartTurn() override;
   bool SupportsRewind() const override;
+  bool SupportsQnnContinuousDecoding() const;
   void ValidateRewindTo(size_t index) const override;
   void ValidateRewindReplay() const override;
   void RewindTo(size_t index) override;

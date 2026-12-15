@@ -80,7 +80,9 @@ struct DecoderOnly_State : State {
   DeviceSpan<float> RunWithChunking(int total_length, DeviceSpan<int32_t>& next_tokens,
                                     DeviceSpan<int32_t> next_indices, size_t chunk_size, bool all_tokens_valid);
 
-  void UpdateInputsOutputs(DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> beam_indices, int total_length);
+  void UpdateInputsOutputs(DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> beam_indices, int total_length,
+                           std::optional<int32_t> explicit_unpadded_length = std::nullopt,
+                           bool replay_from_prev_mapping = false);
 
   const DecoderOnly_Model& model_;
 

@@ -12,6 +12,7 @@
 
 #include <gtest/gtest.h>
 
+#include "models/decoder_only.h"
 #include "models/decoder_only_pipeline.h"
 #include "models/io/conv_kv_cache.h"
 #include "models/io/dynamic_kv_cache.h"
@@ -983,6 +984,376 @@ TEST(KvCacheTests, ValidateRewindToRejectsUnsupportedCachesBeforeMutation) {
   CacheTestState state{*params, model};
   Generators::ConvKeyValueCache conv_cache{state};
   EXPECT_THROW(conv_cache.ValidateRewindTo(0), std::runtime_error);
+}
+
+TEST(KvCacheTests, AllowsQnnSharedPipelineContinuationAndRejectsUnsupportedQnnContinuation) {
+  struct ScopedDir {
+    std::filesystem::path path;
+    ScopedDir() {
+      const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+      path = std::filesystem::temp_directory_path() / ("oga_qnn_cont_test_" + std::to_string(stamp));
+      std::filesystem::create_directories(path);
+    }
+    ~ScopedDir() {
+      std::error_code ec;
+      std::filesystem::remove_all(path, ec);
+    }
+    void Write(const char* name, const void* data, size_t size) const {
+      std::ofstream out(path / name, std::ios::binary);
+      out.write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
+    }
+  };
+
+  struct MockQnnKvDevice final : Generators::DeviceInterface {
+    explicit MockQnnKvDevice(Generators::DeviceType type) : type_{type} {}
+    Generators::DeviceInterface* base{Generators::GetDeviceInterface(Generators::DeviceType::CPU)};
+    Generators::DeviceType type_;
+
+    Generators::DeviceType GetType() const override { return type_; }
+    bool IsHostAccessible() const override { return false; }
+    void InitOrt(const OrtApi&, Ort::Allocator&) override {}
+    Ort::Allocator& GetAllocator() override { return base->GetAllocator(); }
+    std::unique_ptr<OrtMemoryInfo> GetMemoryInfo() const override { return base->GetMemoryInfo(); }
+    std::string GetExecutionProviderName() const override { return "QNNExecutionProvider"; }
+    std::shared_ptr<Generators::DeviceBuffer> AllocateBase(size_t size) override {
+      return base->AllocateBase(size);
+    }
+    std::shared_ptr<Generators::DeviceBuffer> WrapMemoryBase(void* p, size_t size) override {
+      return base->WrapMemoryBase(p, size);
+    }
+    std::unique_ptr<Generators::Search> CreateGreedy(const Generators::GeneratorParams& p) override {
+      return base->CreateGreedy(p);
+    }
+    std::unique_ptr<Generators::Search> CreateBeam(const Generators::GeneratorParams& p) override {
+      return base->CreateBeam(p);
+    }
+    std::unique_ptr<Generators::KeyValueCache> CreateKeyValueCache(Generators::State& s) override {
+      return base->CreateKeyValueCache(s);
+    }
+    void Synchronize() override {}
+  };
+
+  auto make_pipeline_model = [&](const std::string& alignment, bool share_buffer, bool conv_layers,
+                                 bool slide_kv_cache = false) {
+    ScopedDir dir;
+    dir.Write("model.onnx", kTinyEmbOnnx, sizeof(kTinyEmbOnnx));
+    dir.Write("context_0.onnx", kBoundedKvStageOnnx, sizeof(kBoundedKvStageOnnx));
+    dir.Write("iterator_0.onnx", kBoundedKvStageOnnx, sizeof(kBoundedKvStageOnnx));
+    const std::string stage_inputs =
+        R"(["hidden_states", "past_seq_len", "total_seq_len", "past_key_values.0.key", "past_key_values.0.value"])";
+    const std::string layer_types_json = conv_layers ? R"("layer_types": ["full_attention"],)" : "";
+    const std::string cfg_json = R"({
+      "model": {
+        "bos_token_id": 1,
+        "context_length": 16,
+        "eos_token_id": 15,
+        "pad_token_id": 0,
+        "type": "decoder-pipeline",
+        "vocab_size": 16,
+        "decoder": {
+          )" + layer_types_json +
+                                 R"(
+          "head_size": 4,
+          "hidden_size": 4,
+          "num_attention_heads": 1,
+          "num_hidden_layers": 1,
+          "num_key_value_heads": 1,
+          "session_options": {"provider_options": []},
+          "inputs": {
+            "input_ids": "input_ids",
+            "attention_mask": "attention_mask",
+            "past_key_names": "past_key_values.%d.key",
+            "past_value_names": "past_key_values.%d.value",
+            "past_sequence_length": "past_seq_len",
+            "total_sequence_length": "total_seq_len"
+          },
+          "outputs": {
+            "logits": "logits",
+            "present_key_names": "present.%d.key",
+            "present_value_names": "present.%d.value"
+          },
+          "sliding_window": {
+            "window_size": 4,
+            "pad_value": 0,
+            "alignment": ")" + alignment +
+                                 R"(",
+            "slide_key_value_cache": )" +
+                                 (slide_kv_cache ? "true" : "false") +
+                                 R"(,
+            "slide_inputs": true
+          },
+          "pipeline": [{
+            "embeddings": {
+              "filename": "model.onnx",
+              "inputs": ["input_ids"],
+              "outputs": ["hidden_states"],
+              "session_options": {"provider_options": []}
+            },
+            "context_0": {
+              "filename": "context_0.onnx",
+              "inputs": )" + stage_inputs +
+                                 R"(,
+              "outputs": ["logits", "present.0.key", "present.0.value"],
+              "run_on_token_gen": false,
+              "is_lm_head": true
+            },
+            "iterator_0": {
+              "filename": "iterator_0.onnx",
+              "inputs": )" + stage_inputs +
+                                 R"(,
+              "outputs": ["logits", "present.0.key", "present.0.value"],
+              "run_on_prompt": false,
+              "is_lm_head": true
+            }
+          }]
+        }
+      },
+      "search": {
+        "do_sample": false,
+        "max_length": 16,
+        "num_beams": 1,
+        "past_present_share_buffer": )" +
+                                 (share_buffer ? "true" : "false") + R"(
+      }
+    })";
+    dir.Write("genai_config.json", cfg_json.data(), cfg_json.size());
+    auto config = std::make_unique<Generators::Config>(::fs::path(dir.path.string()), "");
+    return std::make_shared<Generators::DecoderOnlyPipelineModel>(std::move(config), Generators::GetOrtEnv());
+  };
+
+  for (const auto qnn_type : {Generators::DeviceType::QnnHtp, Generators::DeviceType::QnnGpu}) {
+    MockQnnKvDevice qnn_device{qnn_type};
+
+    // 1. Safe left-aligned shared-KV windowed QNN pipeline supports both RewindToLength + AppendTokens
+    //    prefix reuse and multi-turn AppendTokens continuation.
+    auto model = make_pipeline_model("left", /*share_buffer=*/true, /*conv_layers=*/false);
+    auto* orig_kv_device = model->p_device_kvcache_;
+    model->p_device_kvcache_ = &qnn_device;
+    {
+      auto params = std::make_shared<Generators::GeneratorParams>(*model);
+      auto gen = Generators::CreateGenerator(*model, *params);
+      const std::array<int32_t, 2> prompt{2, 4};
+      const std::array<int32_t, 2> cont{6, 8};
+      const std::array<int32_t, 1> turn2{3};
+      gen->AppendTokens(prompt);
+      gen->GenerateNextToken();
+      gen->RewindToLength(1);
+      EXPECT_NO_THROW(gen->AppendTokens(cont));
+      EXPECT_NO_THROW(gen->GenerateNextToken());
+      EXPECT_NO_THROW(gen->AppendTokens(turn2));
+    }
+    model->p_device_kvcache_ = orig_kv_device;
+
+    auto expect_continuation_rejected = [](Generators::Generator& gen, Generators::cpu_span<const int32_t> cont) {
+      try {
+        gen.AppendTokens(cont);
+        FAIL() << "Expected AppendTokens continuation to be rejected";
+      } catch (const std::runtime_error& e) {
+        EXPECT_NE(std::string(e.what()).find("Continuous decoding is not supported"), std::string::npos)
+            << e.what();
+      }
+    };
+
+    // 2. Right-aligned QNN pipeline remains rejected on continuation AppendTokens.
+    auto right_model = make_pipeline_model("right", /*share_buffer=*/true, /*conv_layers=*/false);
+    orig_kv_device = right_model->p_device_kvcache_;
+    right_model->p_device_kvcache_ = &qnn_device;
+    {
+      auto params = std::make_shared<Generators::GeneratorParams>(*right_model);
+      auto gen = Generators::CreateGenerator(*right_model, *params);
+      const std::array<int32_t, 2> prompt{2, 4};
+      const std::array<int32_t, 1> cont{6};
+      gen->AppendTokens(prompt);
+      expect_continuation_rejected(*gen, cont);
+    }
+    right_model->p_device_kvcache_ = orig_kv_device;
+
+    // 3. ConvKeyValueCache QNN pipeline remains rejected on continuation AppendTokens.
+    auto conv_model = make_pipeline_model("left", /*share_buffer=*/true, /*conv_layers=*/true);
+    orig_kv_device = conv_model->p_device_kvcache_;
+    conv_model->p_device_kvcache_ = &qnn_device;
+    {
+      auto params = std::make_shared<Generators::GeneratorParams>(*conv_model);
+      auto gen = Generators::CreateGenerator(*conv_model, *params);
+      const std::array<int32_t, 2> prompt{2, 4};
+      const std::array<int32_t, 1> cont{6};
+      gen->AppendTokens(prompt);
+      expect_continuation_rejected(*gen, cont);
+    }
+    conv_model->p_device_kvcache_ = orig_kv_device;
+
+    // 4. Sliding WindowedKeyValueCache (slide_key_value_cache = true) QNN pipeline remains rejected.
+    auto slide_kv_model = make_pipeline_model("left", /*share_buffer=*/true, /*conv_layers=*/false,
+                                              /*slide_kv_cache=*/true);
+    orig_kv_device = slide_kv_model->p_device_kvcache_;
+    slide_kv_model->p_device_kvcache_ = &qnn_device;
+    {
+      auto params = std::make_shared<Generators::GeneratorParams>(*slide_kv_model);
+      auto gen = Generators::CreateGenerator(*slide_kv_model, *params);
+      const std::array<int32_t, 2> prompt{2, 4};
+      const std::array<int32_t, 1> cont{6};
+      gen->AppendTokens(prompt);
+      expect_continuation_rejected(*gen, cont);
+    }
+    slide_kv_model->p_device_kvcache_ = orig_kv_device;
+
+    // 5. Non-shared DynamicKeyValueCache QNN pipeline remains rejected on continuation AppendTokens.
+    auto dyn_model = make_pipeline_model("left", /*share_buffer=*/false, /*conv_layers=*/false);
+    orig_kv_device = dyn_model->p_device_kvcache_;
+    dyn_model->p_device_kvcache_ = &qnn_device;
+    {
+      auto params = std::make_shared<Generators::GeneratorParams>(*dyn_model);
+      auto gen = Generators::CreateGenerator(*dyn_model, *params);
+      auto logits = params->p_device->Allocate<float>(16);
+      std::fill(logits.CpuSpan().begin(), logits.CpuSpan().end(), 0.0f);
+      logits.CpuSpan()[2] = 5.0f;
+      gen->SetLogits(logits);
+      gen->GenerateNextToken();
+      const std::array<int32_t, 1> cont{6};
+      expect_continuation_rejected(*gen, cont);
+    }
+    dyn_model->p_device_kvcache_ = orig_kv_device;
+  }
+}
+
+// clang-format off
+constexpr uint8_t kSeqLenProbeDecoderOnnx[] = {
+    0x08, 0x08, 0x3a, 0xcb, 0x06, 0x0a, 0x1c, 0x0a, 0x09, 0x69, 0x6e, 0x70, 0x75, 0x74, 0x5f, 0x69,
+    0x64, 0x73, 0x12, 0x08, 0x69, 0x6e, 0x5f, 0x73, 0x68, 0x61, 0x70, 0x65, 0x22, 0x05, 0x53, 0x68,
+    0x61, 0x70, 0x65, 0x0a, 0x2c, 0x0a, 0x08, 0x69, 0x6e, 0x5f, 0x73, 0x68, 0x61, 0x70, 0x65, 0x0a,
+    0x02, 0x63, 0x31, 0x12, 0x07, 0x73, 0x65, 0x71, 0x5f, 0x6c, 0x65, 0x6e, 0x22, 0x06, 0x47, 0x61,
+    0x74, 0x68, 0x65, 0x72, 0x2a, 0x0b, 0x0a, 0x04, 0x61, 0x78, 0x69, 0x73, 0x18, 0x00, 0xa0, 0x01,
+    0x02, 0x0a, 0x2c, 0x0a, 0x02, 0x63, 0x31, 0x0a, 0x07, 0x73, 0x65, 0x71, 0x5f, 0x6c, 0x65, 0x6e,
+    0x0a, 0x02, 0x63, 0x31, 0x12, 0x04, 0x72, 0x65, 0x70, 0x73, 0x22, 0x06, 0x43, 0x6f, 0x6e, 0x63,
+    0x61, 0x74, 0x2a, 0x0b, 0x0a, 0x04, 0x61, 0x78, 0x69, 0x73, 0x18, 0x00, 0xa0, 0x01, 0x02, 0x0a,
+    0x25, 0x0a, 0x0b, 0x62, 0x61, 0x73, 0x65, 0x5f, 0x6c, 0x6f, 0x67, 0x69, 0x74, 0x73, 0x0a, 0x04,
+    0x72, 0x65, 0x70, 0x73, 0x12, 0x0a, 0x6c, 0x6f, 0x67, 0x69, 0x74, 0x73, 0x5f, 0x72, 0x61, 0x77,
+    0x22, 0x04, 0x54, 0x69, 0x6c, 0x65, 0x0a, 0x23, 0x0a, 0x08, 0x72, 0x6f, 0x70, 0x65, 0x5f, 0x63,
+    0x74, 0x78, 0x12, 0x06, 0x72, 0x6f, 0x70, 0x65, 0x5f, 0x66, 0x22, 0x04, 0x43, 0x61, 0x73, 0x74,
+    0x2a, 0x09, 0x0a, 0x02, 0x74, 0x6f, 0x18, 0x01, 0xa0, 0x01, 0x02, 0x0a, 0x25, 0x0a, 0x06, 0x72,
+    0x6f, 0x70, 0x65, 0x5f, 0x66, 0x0a, 0x0b, 0x62, 0x61, 0x73, 0x65, 0x5f, 0x6c, 0x6f, 0x67, 0x69,
+    0x74, 0x73, 0x12, 0x09, 0x72, 0x6f, 0x70, 0x65, 0x5f, 0x7a, 0x65, 0x72, 0x6f, 0x22, 0x03, 0x4d,
+    0x75, 0x6c, 0x0a, 0x24, 0x0a, 0x0a, 0x6c, 0x6f, 0x67, 0x69, 0x74, 0x73, 0x5f, 0x72, 0x61, 0x77,
+    0x0a, 0x09, 0x72, 0x6f, 0x70, 0x65, 0x5f, 0x7a, 0x65, 0x72, 0x6f, 0x12, 0x06, 0x6c, 0x6f, 0x67,
+    0x69, 0x74, 0x73, 0x22, 0x03, 0x41, 0x64, 0x64, 0x0a, 0x30, 0x0a, 0x15, 0x70, 0x61, 0x73, 0x74,
+    0x5f, 0x6b, 0x65, 0x79, 0x5f, 0x76, 0x61, 0x6c, 0x75, 0x65, 0x73, 0x2e, 0x30, 0x2e, 0x6b, 0x65,
+    0x79, 0x12, 0x0d, 0x70, 0x72, 0x65, 0x73, 0x65, 0x6e, 0x74, 0x2e, 0x30, 0x2e, 0x6b, 0x65, 0x79,
+    0x22, 0x08, 0x49, 0x64, 0x65, 0x6e, 0x74, 0x69, 0x74, 0x79, 0x0a, 0x34, 0x0a, 0x17, 0x70, 0x61,
+    0x73, 0x74, 0x5f, 0x6b, 0x65, 0x79, 0x5f, 0x76, 0x61, 0x6c, 0x75, 0x65, 0x73, 0x2e, 0x30, 0x2e,
+    0x76, 0x61, 0x6c, 0x75, 0x65, 0x12, 0x0f, 0x70, 0x72, 0x65, 0x73, 0x65, 0x6e, 0x74, 0x2e, 0x30,
+    0x2e, 0x76, 0x61, 0x6c, 0x75, 0x65, 0x22, 0x08, 0x49, 0x64, 0x65, 0x6e, 0x74, 0x69, 0x74, 0x79,
+    0x12, 0x0d, 0x73, 0x65, 0x71, 0x5f, 0x6c, 0x65, 0x6e, 0x5f, 0x70, 0x72, 0x6f, 0x62, 0x65, 0x2a,
+    0x57, 0x08, 0x01, 0x08, 0x01, 0x08, 0x10, 0x10, 0x01, 0x42, 0x0b, 0x62, 0x61, 0x73, 0x65, 0x5f,
+    0x6c, 0x6f, 0x67, 0x69, 0x74, 0x73, 0x4a, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2a, 0x12, 0x08, 0x01, 0x10, 0x07, 0x42, 0x02,
+    0x63, 0x31, 0x4a, 0x08, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x5a, 0x22, 0x0a, 0x09,
+    0x69, 0x6e, 0x70, 0x75, 0x74, 0x5f, 0x69, 0x64, 0x73, 0x12, 0x15, 0x0a, 0x13, 0x08, 0x07, 0x12,
+    0x0f, 0x0a, 0x02, 0x08, 0x01, 0x0a, 0x09, 0x12, 0x07, 0x73, 0x65, 0x71, 0x5f, 0x6c, 0x65, 0x6e,
+    0x5a, 0x12, 0x0a, 0x08, 0x72, 0x6f, 0x70, 0x65, 0x5f, 0x63, 0x74, 0x78, 0x12, 0x06, 0x0a, 0x04,
+    0x08, 0x07, 0x12, 0x00, 0x5a, 0x1d, 0x0a, 0x0f, 0x63, 0x75, 0x72, 0x72, 0x65, 0x6e, 0x74, 0x5f,
+    0x73, 0x65, 0x71, 0x5f, 0x6c, 0x65, 0x6e, 0x12, 0x0a, 0x0a, 0x08, 0x08, 0x06, 0x12, 0x04, 0x0a,
+    0x02, 0x08, 0x01, 0x5a, 0x1e, 0x0a, 0x0c, 0x70, 0x61, 0x73, 0x74, 0x5f, 0x73, 0x65, 0x71, 0x5f,
+    0x6c, 0x65, 0x6e, 0x12, 0x0e, 0x0a, 0x0c, 0x08, 0x06, 0x12, 0x08, 0x0a, 0x02, 0x08, 0x01, 0x0a,
+    0x02, 0x08, 0x01, 0x5a, 0x2f, 0x0a, 0x15, 0x70, 0x61, 0x73, 0x74, 0x5f, 0x6b, 0x65, 0x79, 0x5f,
+    0x76, 0x61, 0x6c, 0x75, 0x65, 0x73, 0x2e, 0x30, 0x2e, 0x6b, 0x65, 0x79, 0x12, 0x16, 0x0a, 0x14,
+    0x08, 0x01, 0x12, 0x10, 0x0a, 0x02, 0x08, 0x01, 0x0a, 0x02, 0x08, 0x01, 0x0a, 0x02, 0x08, 0x10,
+    0x0a, 0x02, 0x08, 0x04, 0x5a, 0x31, 0x0a, 0x17, 0x70, 0x61, 0x73, 0x74, 0x5f, 0x6b, 0x65, 0x79,
+    0x5f, 0x76, 0x61, 0x6c, 0x75, 0x65, 0x73, 0x2e, 0x30, 0x2e, 0x76, 0x61, 0x6c, 0x75, 0x65, 0x12,
+    0x16, 0x0a, 0x14, 0x08, 0x01, 0x12, 0x10, 0x0a, 0x02, 0x08, 0x01, 0x0a, 0x02, 0x08, 0x01, 0x0a,
+    0x02, 0x08, 0x10, 0x0a, 0x02, 0x08, 0x04, 0x62, 0x23, 0x0a, 0x06, 0x6c, 0x6f, 0x67, 0x69, 0x74,
+    0x73, 0x12, 0x19, 0x0a, 0x17, 0x08, 0x01, 0x12, 0x13, 0x0a, 0x02, 0x08, 0x01, 0x0a, 0x09, 0x12,
+    0x07, 0x73, 0x65, 0x71, 0x5f, 0x6c, 0x65, 0x6e, 0x0a, 0x02, 0x08, 0x10, 0x62, 0x27, 0x0a, 0x0d,
+    0x70, 0x72, 0x65, 0x73, 0x65, 0x6e, 0x74, 0x2e, 0x30, 0x2e, 0x6b, 0x65, 0x79, 0x12, 0x16, 0x0a,
+    0x14, 0x08, 0x01, 0x12, 0x10, 0x0a, 0x02, 0x08, 0x01, 0x0a, 0x02, 0x08, 0x01, 0x0a, 0x02, 0x08,
+    0x10, 0x0a, 0x02, 0x08, 0x04, 0x62, 0x29, 0x0a, 0x0f, 0x70, 0x72, 0x65, 0x73, 0x65, 0x6e, 0x74,
+    0x2e, 0x30, 0x2e, 0x76, 0x61, 0x6c, 0x75, 0x65, 0x12, 0x16, 0x0a, 0x14, 0x08, 0x01, 0x12, 0x10,
+    0x0a, 0x02, 0x08, 0x01, 0x0a, 0x02, 0x08, 0x01, 0x0a, 0x02, 0x08, 0x10, 0x0a, 0x02, 0x08, 0x04,
+    0x42, 0x04, 0x0a, 0x00, 0x10, 0x11,
+};
+// clang-format on
+
+TEST(KvCacheTests, DefaultInputIdsLongRopeReplayPreservesGeneratedPadToken) {
+  const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+  const auto dir = std::filesystem::temp_directory_path() / ("oga_longrope_pad_" + std::to_string(stamp));
+  std::filesystem::create_directories(dir);
+  struct Cleanup {
+    std::filesystem::path p;
+    ~Cleanup() {
+      std::error_code ec;
+      std::filesystem::remove_all(p, ec);
+    }
+  } cleanup{dir};
+
+  {
+    std::ofstream out(dir / "model.onnx", std::ios::binary);
+    out.write(reinterpret_cast<const char*>(kSeqLenProbeDecoderOnnx), sizeof(kSeqLenProbeDecoderOnnx));
+  }
+  constexpr std::string_view kCfg = R"({
+    "model": {
+      "bos_token_id": 1,
+      "context_length": 16,
+      "eos_token_id": 15,
+      "pad_token_id": 0,
+      "type": "llama",
+      "vocab_size": 16,
+      "decoder": {
+        "filename": "model.onnx",
+        "head_size": 4,
+        "hidden_size": 4,
+        "num_attention_heads": 1,
+        "num_hidden_layers": 1,
+        "num_key_value_heads": 1,
+        "session_options": {"provider_options": []},
+        "inputs": {
+          "input_ids": "input_ids",
+          "current_sequence_length": "current_seq_len",
+          "past_sequence_length": "past_seq_len",
+          "past_key_names": "past_key_values.%d.key",
+          "past_value_names": "past_key_values.%d.value"
+        },
+        "outputs": {
+          "logits": "logits",
+          "present_key_names": "present.%d.key",
+          "present_value_names": "present.%d.value"
+        }
+      }
+    },
+    "search": {
+      "do_sample": false,
+      "max_length": 16,
+      "num_beams": 1,
+      "past_present_share_buffer": true
+    }
+  })";
+  {
+    std::ofstream out(dir / "genai_config.json", std::ios::binary);
+    out.write(kCfg.data(), static_cast<std::streamsize>(kCfg.size()));
+  }
+
+  auto config = std::make_unique<Generators::Config>(::fs::path(dir.string()), "");
+  auto model = std::make_shared<Generators::DecoderOnly_Model>(std::move(config), Generators::GetOrtEnv());
+  // Trigger Generator::RunWithRopeCache replay when sequence length crosses threshold 3 (= original_context_length_ + 1).
+  model->rope_context_input_ = "rope_ctx";
+  model->original_context_length_ = 2;
+
+  auto params = std::make_shared<Generators::GeneratorParams>(*model);
+  auto gen = Generators::CreateGenerator(*model, *params);
+  const std::array<int32_t, 2> prompt{2, 4};
+  gen->AppendTokens(prompt);
+  // All-zero logits select token 0 (== pad_token_id) at index 2 (sequence length becomes 3 >= threshold 3).
+  gen->GenerateNextToken();
+  // Next GenerateNextToken runs RunWithRopeCache, which calls RewindTo(0) and replays [2, 4, 0] with all_tokens_valid=true.
+  gen->GenerateNextToken();
+
+  const int32_t cur = *gen->state_->GetInput("current_seq_len")->GetTensorData<int32_t>();
+  const int32_t past = *gen->state_->GetInput("past_seq_len")->GetTensorData<int32_t>();
+  EXPECT_EQ(cur, 3);
+  EXPECT_EQ(past, 2);
+  // Rewinding to index 3 (the generated token 0) must succeed rather than misclassifying it as prompt padding.
+  EXPECT_NO_THROW(gen->RewindToLength(3));
 }
 
 }  // namespace

@@ -20,6 +20,7 @@
 #include "models/model.h"
 #include "models/model_type.h"
 #include "models/decoder_only.h"
+#include "models/decoder_only_pipeline.h"
 #include "models/io/kv_cache.h"
 #include "models/io/position_inputs.h"
 #include "decoding/decoding_strategy.h"
@@ -781,8 +782,10 @@ void Generator::AppendTokens(cpu_span<const int32_t> input_ids) {
   if (search_->GetSequenceLength() != 0 && state_->params_->search.batch_size > 1)
     throw std::runtime_error("AppendTokens can only be called once for batch_size > 1. To call AppendTokens again, use RewindToLength(0)");
 
+  const auto* pipeline_state = dynamic_cast<const DecoderOnlyPipelineState*>(state_.get());
   if (search_->GetSequenceLength() != 0 &&
-      !SupportsContinuousDecoding(state_->model_.p_device_kvcache_->GetType()))
+      !SupportsContinuousDecoding(state_->model_.p_device_kvcache_->GetType()) &&
+      !(pipeline_state && pipeline_state->SupportsQnnContinuousDecoding()))
     // Support for continuous decoding should be based on the type of device used for KV cache
     throw std::runtime_error("Continuous decoding is not supported on the selected device type (" + to_string(state_->model_.p_device_kvcache_->GetType()) +
                              "). Please recreate the generator instance to avoid using continuous decoding.");

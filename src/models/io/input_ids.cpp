@@ -48,27 +48,45 @@ void DefaultInputIDs::Add() {
   }
 }
 
-void DefaultInputIDs::Update(DeviceSpan<int32_t> new_tokens) {
-  const auto get_unpadded_sequence_length = [](std::span<const int32_t> input_ids, int32_t pad_token_id) {
-    for (int32_t i = 0; i < input_ids.size(); i++) {
-      if (input_ids[i] == pad_token_id)
-        return i;
-    }
-    return static_cast<int32_t>(input_ids.size());
-  };
+int32_t DefaultInputIDs::ComputePromptUnpaddedLength(std::span<const int32_t> tokens) const {
+  const bool left_aligned =
+      !model_.config_->model.decoder.sliding_window.has_value() ||
+      model_.config_->model.decoder.sliding_window->alignment == "left";
+  return CountWindowUnpaddedTokens(tokens, model_.config_->model.pad_token_id, left_aligned);
+}
 
+void DefaultInputIDs::Update(DeviceSpan<int32_t> new_tokens,
+                             std::optional<int32_t> explicit_unpadded_length,
+                             bool replay_from_prev_mapping) {
   if (current_sequence_length_ && past_sequence_length_) {
     ValidateRewindReplay();
-    auto new_tokens_cpu = new_tokens.CopyDeviceToCpu();
     if (state_.params_->BatchBeamSize() != 1) {
       throw std::runtime_error("Batch size must be 1 for current_sequence_length and past_sequence_length inputs");
     }
-    const int32_t base_kv_len = *current_sequence_length_->GetTensorMutableData<int32_t>();
-    auto new_sequence_length = get_unpadded_sequence_length(new_tokens_cpu, model_.config_->model.pad_token_id);
-    AppendWindowSequenceToKvMapping(seq_to_kv_len_, base_kv_len, new_tokens_cpu.size(), new_sequence_length,
-                                    /*left_aligned=*/true);
-    *current_sequence_length_->GetTensorMutableData<int32_t>() += new_sequence_length;
-    *past_sequence_length_->GetTensorMutableData<int32_t>() += new_sequence_length;
+    if (replay_from_prev_mapping &&
+        seq_to_kv_len_.size() + new_tokens.size() <= prev_seq_to_kv_len_.size()) {
+      const size_t start = seq_to_kv_len_.size();
+      seq_to_kv_len_.insert(seq_to_kv_len_.end(), prev_seq_to_kv_len_.begin() + start,
+                            prev_seq_to_kv_len_.begin() + start + new_tokens.size());
+      const int32_t target_kv_len = seq_to_kv_len_.back();
+      *current_sequence_length_->GetTensorMutableData<int32_t>() = target_kv_len;
+      *past_sequence_length_->GetTensorMutableData<int32_t>() = target_kv_len - 1;
+    } else {
+      auto new_tokens_cpu = new_tokens.CopyDeviceToCpu();
+      const bool left_aligned =
+          !model_.config_->model.decoder.sliding_window.has_value() ||
+          model_.config_->model.decoder.sliding_window->alignment == "left";
+      const int32_t base_kv_len = *current_sequence_length_->GetTensorMutableData<int32_t>();
+      const int32_t new_sequence_length =
+          explicit_unpadded_length.value_or(
+              (is_prompt_turn_ || new_tokens_cpu.size() > 1)
+                  ? CountWindowUnpaddedTokens(new_tokens_cpu, model_.config_->model.pad_token_id, left_aligned)
+                  : static_cast<int32_t>(new_tokens_cpu.size()));
+      AppendWindowSequenceToKvMapping(seq_to_kv_len_, base_kv_len, new_tokens_cpu.size(), new_sequence_length,
+                                      left_aligned);
+      *current_sequence_length_->GetTensorMutableData<int32_t>() += new_sequence_length;
+      *past_sequence_length_->GetTensorMutableData<int32_t>() += new_sequence_length;
+    }
   }
 
   // For beam search, resize input_ids shape based on new_tokens
@@ -112,10 +130,15 @@ void DefaultInputIDs::Update(DeviceSpan<int32_t> new_tokens) {
   }
 
   is_prompt_ = false;
+  is_prompt_turn_ = false;
 }
 
 void DefaultInputIDs::ValidateRewindTo(size_t index) const {
   if (current_sequence_length_ && past_sequence_length_ && index > 0) {
+    if (model_.config_->model.decoder.sliding_window.has_value() &&
+        model_.config_->model.decoder.sliding_window->alignment != "left") {
+      throw std::runtime_error("DefaultInputIDs only supports partial RewindTo when sliding_window.alignment is 'left'.");
+    }
     if (index >= seq_to_kv_len_.size() || seq_to_kv_len_[index] == seq_to_kv_len_[index - 1]) {
       throw std::runtime_error("DefaultInputIDs cannot rewind into padded positions.");
     }
@@ -133,7 +156,13 @@ void DefaultInputIDs::ValidateRewindReplay() const {
 void DefaultInputIDs::RewindTo(size_t index) {
   ValidateRewindTo(index);
   is_prompt_ = (index == 0);
+  is_prompt_turn_ = false;
   if (current_sequence_length_ && past_sequence_length_) {
+    if (index == 0) {
+      prev_seq_to_kv_len_ = seq_to_kv_len_;
+    } else {
+      prev_seq_to_kv_len_.clear();
+    }
     rewound_before_pad_slot_ =
         index > 0 && index + 1 < seq_to_kv_len_.size() && seq_to_kv_len_[index + 1] == seq_to_kv_len_[index];
     const int32_t target_kv_len = index == 0 ? 0 : seq_to_kv_len_[index];
