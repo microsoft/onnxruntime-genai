@@ -1836,6 +1836,64 @@ def package_relative_name(name: str, label: str) -> str:
     return normalized
 
 
+def is_parent_relative_name(name: str) -> bool:
+    """Return True for a `../sibling/...` name, which the runtime resolves against the package folder's parent."""
+    parts = PurePosixPath(str(name).replace("\\", "/")).parts
+    return len(parts) > 1 and parts[0] == ".."
+
+
+def shared_ple_assets(src_root: Path, ple_table: str) -> tuple[str, str, dict[str, Path]] | None:
+    """Plan copying a shared PLE table (`../engram/ple_table.txt`, or a table with `../` shards) into a package.
+
+    Returns `(table name, table text, {package-relative shard name: source file})`, where the rewritten table names every
+    shard by its package-relative destination, or `None` when the table and every shard already live in `src_root`.
+    Paths are resolved like the runtime does: a `../` name against `src_root`'s parent, any other shard name beside an
+    external table, or against `src_root` for an in-package table. A shard keeps its path below that parent, so shared
+    shards land under e.g. `engram/` and in-package shards keep their name.
+    """
+    src_root = Path(os.path.normpath(Path(src_root).absolute()))
+    parent = src_root.parent
+
+    def resolve(base: Path, rel: str, allowed: Path, label: str) -> Path:
+        path = Path(os.path.normpath(base / rel.replace("\\", "/")))
+        if path == allowed or not path.is_relative_to(allowed) or not path.is_file():
+            raise FileNotFoundError(f"{label} ({rel!r}) must name a file inside {allowed}")
+        return path
+
+    table_external = is_parent_relative_name(ple_table)
+    if table_external:
+        table_src = resolve(src_root, ple_table, parent, "model.qwen4_graph.ple_table")
+    else:
+        table_src = resolve(
+            src_root, package_relative_name(ple_table, "model.qwen4_graph.ple_table"), src_root, "ple_table"
+        )
+    shards: dict[str, Path] = {}
+    lines = []
+    any_external = table_external
+    for line in table_src.read_text(encoding="utf-8").splitlines():
+        parts = line.split()
+        if len(parts) >= 4 and parts[0] == "shard":
+            if is_parent_relative_name(parts[1]):
+                any_external = True
+                src = resolve(src_root, parts[1], parent, f"ple_table shard of {ple_table}")
+                dst = src.relative_to(parent).as_posix()
+            elif table_external:
+                rel = package_relative_name(parts[1], f"ple_table shard of {ple_table}")
+                src = resolve(table_src.parent, rel, table_src.parent, f"ple_table shard of {ple_table}")
+                dst = src.relative_to(parent).as_posix()
+            else:
+                dst = package_relative_name(parts[1], f"ple_table shard of {ple_table}")
+                src = resolve(src_root, dst, src_root, f"ple_table shard of {ple_table}")
+            shards[dst] = src
+            lines.append(" ".join(["shard", dst, *parts[2:]]))
+        else:
+            lines.append(line)
+    if not any_external:
+        return None
+    table_dst = "ple_table.txt" if table_external else package_relative_name(ple_table, "ple_table")
+    return table_dst, "\n".join(lines) + "\n", shards
+
+
 def model_external_data_files(model: onnx.ModelProto, graph_rel: str) -> dict[str, int | None]:
     """Map each external data file of `model` (stored at package-relative `graph_rel`) to the end of the furthest byte
     range its tensors reference, or `None` when a tensor reads to the end of the file. External locations are resolved

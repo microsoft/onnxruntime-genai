@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import random
+import shutil
 import sys
 import tempfile
 import time
@@ -269,6 +270,29 @@ def _needs_windows_builtin_plane_overlay(package: Path, package_config: dict, *o
     return True
 
 
+def _shared_ple_table(package: Path, *configs: dict | None) -> str | None:
+    """Return the effective `ple_table` when it, or a shard it names, is a `../...` path resolved against the package's
+    parent (a shared sibling PLE folder such as `../engram/ple_table.txt`), else `None`."""
+    table = None
+    for doc in configs:
+        if isinstance(doc, dict):
+            value = (doc.get("model", {}).get("qwen4_graph") or {}).get("ple_table")
+            if isinstance(value, str) and value:
+                table = value
+    if table is None:
+        return None
+    parts = Path(table.replace("\\", "/")).parts
+    if parts[:1] == ("..",):
+        return table
+    path = package / Path(*parts)
+    if path.is_file():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            fields = line.split()
+            if len(fields) >= 2 and fields[0] == "shard" and Path(fields[1].replace("\\", "/")).parts[:1] == ("..",):
+                return table
+    return None
+
+
 def load_model(package, provider=None, overlay=None):
     """Registers the plugin CUDA EP (`provider` path, default $QWEN_PROVIDER or <package>/provider/libonnxruntime_providers_cuda.so) and loads the package."""
     package = Path(package).resolve()
@@ -310,10 +334,19 @@ def load_model(package, provider=None, overlay=None):
         config_package = package
         if budget is not None:
             # Config.overlay appends runtime profiles; patch the base profiles before loading, without changing the package.
-            directory = tempfile.TemporaryDirectory(prefix="qwen4_ram_budget_")
+            # A shared `../engram/...` PLE path resolves against the view's parent, so that view is a sibling of the
+            # package, and an in-package table naming `../` shards is copied: a link would resolve outside the view.
+            shared_ple = _shared_ple_table(package, package_config, win_plane_overlay, env_overlay, overlay)
+            directory = tempfile.TemporaryDirectory(
+                prefix="qwen4_ram_budget_", dir=package.parent if shared_ple is not None else None
+            )
             config_package = Path(directory.name)
             for asset in package.iterdir():
-                if asset.name != "genai_config.json":
+                if asset.name == "genai_config.json":
+                    continue
+                if shared_ple is not None and asset.name == shared_ple and asset.is_file():
+                    shutil.copy2(asset, config_package / asset.name)
+                else:
                     _link_package_asset(config_package / asset.name, asset)
             (config_package / "genai_config.json").write_text(
                 json.dumps(with_host_expert_budget(package_config, budget)), encoding="utf-8"

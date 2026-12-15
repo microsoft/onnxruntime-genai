@@ -963,6 +963,33 @@ TEST(Qwen4PleTableTest, SupportsSiblingExternalPleViaSingleLeadingParent) {
   std::filesystem::remove_all(model_root, ec);
 }
 
+// The validators accept '\\' separators, so the table and its shards must resolve with them on every platform.
+TEST(Qwen4PleTableTest, ResolvesSiblingExternalPleWithBackslashSeparators) {
+  const auto model_root = MakeScratchDir("ple_shared_backslash");
+  const auto variant = model_root / "model_variant";
+  const auto engram = model_root / "engram" / "ple_q8";
+  std::filesystem::create_directories(variant);
+  std::filesystem::create_directories(engram / "ple_int8");
+  WriteFile(engram / "ple_int8" / "a.safetensors", std::string(128 + 11 * 4, 'a'));
+  WriteFile(engram / "ple_int8" / "b.safetensors", std::string(13 * 4, 'b'));
+  const auto engram_table = WriteFile(engram / "ple_table.txt",
+                                      "qwen4_ple_table 1\nn_heads 2\nhead_dim 4\nheads_per_ngram 1\neos 1\nscale 0.5\n"
+                                      "mult 3 5 7 0\nvocab 11 13\noffset 0 11\n"
+                                      "shard ple_int8\\a.safetensors 128 11\n"
+                                      "shard ..\\engram\\ple_q8\\ple_int8\\b.safetensors 0 13\n");
+  const auto resolved_table = ResolveQwen4PleTablePath(variant, "..\\engram\\ple_q8\\ple_table.txt");
+  EXPECT_EQ(resolved_table, std::filesystem::canonical(engram_table));
+  {
+    Qwen4Plane plane;
+    InitStubPlane(plane);
+    Qwen4PleTable ple{plane, resolved_table, variant, 64};
+    EXPECT_EQ(ple.params.shard_end[0], 11);
+    EXPECT_EQ(ple.params.shard_end[1], 24);
+  }
+  std::error_code ec;
+  std::filesystem::remove_all(model_root, ec);
+}
+
 // The weight pool registers the page-aligned ranges it uses. A registration of the whole file would make each of them fail with
 // cudaErrorHostMemoryAlreadyRegistered, so a mapping that is not asked to register itself registers nothing, whatever the
 // environment says.

@@ -504,7 +504,7 @@ def relayout_ple_data_files(
                         write_all(out_fd, b"\x00" * pad)
                         cur_off += pad
                     nbytes = rows * row_bytes
-                    append_file_range(out_fd, pkg_dir / rel, off, nbytes)
+                    append_file_range(out_fd, pkg_dir / rel.replace("\\", "/"), off, nbytes)
                     new_lines[line_idx] = f"shard {dst_name} {cur_off} {rows}"
                     cur_off += nbytes
                 tail_pad = (shard_align - (cur_off % shard_align)) % shard_align
@@ -523,7 +523,10 @@ def relayout_ple_data_files(
 
     removed_files: list[str] = []
     for rel in sorted(src_files - set(dst_names)):
-        p_old = pkg_dir / rel
+        # Shared `../engram/...` shards belong to other packages too; only shards inside this package are removed.
+        if ".." in Path(rel.replace("\\", "/")).parts:
+            continue
+        p_old = pkg_dir / rel.replace("\\", "/")
         if p_old.exists() or p_old.is_symlink():
             p_old.unlink()
             removed_files.append(rel)

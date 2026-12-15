@@ -3668,6 +3668,85 @@ def test_ple_num_files_survives_fresh_build_and_clean_export(builders, tmp_path,
     assert_ple_layout(fresh)
 
 
+def _write_shared_ple_package(root: Path, layout: str) -> tuple[Path, Path, list[bytes]]:
+    """Make a base package under `root` whose PLE lives in the sibling `root/engram/ple_q8` folder."""
+    base_pkg, pool_dir = make_synthetic_rc5_base_package(root, num_layers=4, num_experts=8)
+    engram = root / "engram" / "ple_q8"
+    engram.mkdir(parents=True)
+    rows = [bytes([r + 1]) * 128 for r in range(2)]
+    (engram / "ple_int8_00.data").write_bytes(rows[0])
+    (engram / "ple_int8_01.data").write_bytes(rows[1])
+    header = "qwen4_ple_table 1\nhead_dim 128\n"
+    if layout == "sibling_table":
+        (engram / "ple_table.txt").write_text(
+            header + "shard ple_int8_00.data 0 1\nshard ..\\engram\\ple_q8\\ple_int8_01.data 0 1\n", encoding="utf-8"
+        )
+        ple_table = "../engram/ple_q8/ple_table.txt"
+    else:
+        (base_pkg / "ple_table.txt").write_text(
+            header + "shard ../engram/ple_q8/ple_int8_00.data 0 1\nshard ../engram/ple_q8/ple_int8_01.data 0 1\n",
+            encoding="utf-8",
+        )
+        ple_table = "ple_table.txt"
+    cfg = json.loads((base_pkg / "genai_config.json").read_text(encoding="utf-8"))
+    cfg["model"]["qwen4_graph"]["ple_table"] = ple_table
+    (base_pkg / "genai_config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    return base_pkg, pool_dir, rows
+
+
+def _assert_self_contained_ple(pkg_dir: Path, rows: list[bytes]) -> None:
+    cfg = json.loads((pkg_dir / "genai_config.json").read_text(encoding="utf-8"))
+    assert cfg["model"]["qwen4_graph"]["ple_table"] == "ple_table.txt"
+    shards = [ln.split() for ln in (pkg_dir / "ple_table.txt").read_text().splitlines() if ln.startswith("shard ")]
+    for (_tag, rel, off, _rows), expected in zip(shards, rows, strict=True):
+        assert ".." not in Path(rel).parts
+        assert (pkg_dir / rel).read_bytes()[int(off) : int(off) + 128] == expected
+
+
+@pytest.mark.parametrize("layout", ["sibling_table", "sibling_shards"])
+def test_base_pkg_rebuild_under_another_parent_materializes_shared_ple(builders, tmp_path, layout):
+    base_pkg, pool_dir, rows = _write_shared_ple_package(tmp_path / "shared", layout)
+    engram_before = snapshot(tmp_path / "shared" / "engram")
+    out = tmp_path / "elsewhere" / "variant"
+    build_args = ["--base-pkg", str(base_pkg), "--pool-dir", str(pool_dir), "--qmoe-xyz", "1,1,2", "--kl-mode", "dp23"]
+    assert builders.pkg.main([*build_args, "--out", str(out)]) == 0
+    _assert_self_contained_ple(out, rows)
+    assert snapshot(tmp_path / "shared" / "engram") == engram_before
+
+
+@pytest.mark.parametrize("layout", ["sibling_table", "sibling_shards"])
+def test_clean_export_materializes_shared_ple(builders, tmp_path, layout):
+    base_pkg, _pool_dir, rows = _write_shared_ple_package(tmp_path / "shared", layout)
+    engram_before = snapshot(tmp_path / "shared" / "engram")
+    out = tmp_path / "elsewhere" / "clean"
+    builders.pkg.export_clean_package(base_pkg, out, copy=True)
+    _assert_self_contained_ple(out, rows)
+    assert snapshot(tmp_path / "shared" / "engram") == engram_before
+
+
+def test_ple_relayout_never_removes_shared_sibling_shards(builders, tmp_path):
+    prec = import_precision_options()
+    pkg_dir = tmp_path / "variant"
+    engram = tmp_path / "engram"
+    pkg_dir.mkdir()
+    engram.mkdir()
+    rows = [bytes([r + 1]) * 128 for r in range(2)]
+    (engram / "a.data").write_bytes(rows[0])
+    (engram / "b.data").write_bytes(rows[1])
+    (pkg_dir / "ple_table.txt").write_text(
+        "qwen4_ple_table 1\nhead_dim 128\nshard ../engram/a.data 0 1\nshard ..\\engram\\b.data 0 1\n", encoding="utf-8"
+    )
+    info = prec.relayout_ple_data_files(pkg_dir, 1)
+    assert info["consolidated"] is True
+    assert info["removed_files"] == []
+    assert [(engram / n).read_bytes() for n in ("a.data", "b.data")] == rows
+    shards = [ln.split() for ln in (pkg_dir / "ple_table.txt").read_text().splitlines() if ln.startswith("shard ")]
+    blob = (pkg_dir / "ple_int8.data").read_bytes()
+    for (_tag, rel, off, _rows), expected in zip(shards, rows, strict=True):
+        assert rel == "ple_int8.data"
+        assert blob[int(off) : int(off) + 128] == expected
+
+
 def test_clean_package_and_clean_from_strip_optional_files_and_preserve_runtime_profiles(builders, tmp_path):
     pkg = builders.pkg
     base_pkg, pool_dir = make_synthetic_rc5_base_package(tmp_path / "src_base", num_layers=4, num_experts=8)

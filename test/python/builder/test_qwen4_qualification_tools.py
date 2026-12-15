@@ -1301,6 +1301,42 @@ def test_host_budget_overrides_package_and_overlay_runtime_profiles(tools, tmp_p
     assert util.execution_protocol() == {"overlay": inherited, "host_expert_bytes": budget}
 
 
+@pytest.mark.parametrize("layout", ["sibling_table", "sibling_shards"])
+def test_host_budget_config_view_keeps_shared_ple_sibling_layout(tools, tmp_path, monkeypatch, layout):
+    util = tools.util
+    package = tmp_path / "variant"
+    engram = tmp_path / "engram"
+    package.mkdir()
+    engram.mkdir()
+    (engram / "a.data").write_bytes(b"shared row")
+    if layout == "sibling_table":
+        (engram / "ple_table.txt").write_text("qwen4_ple_table 1\nshard a.data 0 1\n")
+        ple_table = "../engram/ple_table.txt"
+    else:
+        (package / "ple_table.txt").write_text("qwen4_ple_table 1\nshard ../engram/a.data 0 1\n")
+        ple_table = "ple_table.txt"
+    (package / "genai_config.json").write_text(json.dumps({"model": {"qwen4_graph": {"ple_table": ple_table}}}))
+    monkeypatch.setenv(util.HOST_EXPERT_BYTES_ENV, str(56 * (1 << 30)))
+    seen = {}
+
+    def config(path):
+        view = Path(path)
+        table = view / ple_table
+        seen["view"] = view
+        # Like the engine: the table, and the `..` shards resolved against the view, stay under the view's parent.
+        seen["table"] = table.resolve().relative_to(view.resolve().parent).as_posix()
+        seen["shard"] = (view / "../engram/a.data").resolve().read_bytes()
+        return types.SimpleNamespace(overlay=lambda raw: None)
+
+    monkeypatch.setattr(util.og, "Config", config, raising=False)
+    monkeypatch.setattr(util.og, "Model", lambda config: config, raising=False)
+    util.load_model(package)
+    assert seen["view"] != package and seen["view"].parent == package.parent
+    expected_table = "engram/ple_table.txt" if layout == "sibling_table" else f"{seen['view'].name}/ple_table.txt"
+    assert seen["table"] == expected_table
+    assert seen["shard"] == b"shared row"
+
+
 @pytest.mark.parametrize("raw", ["0", "-1", "invalid", str(1 << 64)])
 def test_host_budget_rejects_invalid_byte_counts_before_native_loading(tools, tmp_path, monkeypatch, raw):
     (tmp_path / "genai_config.json").write_text('{"model": {}}')

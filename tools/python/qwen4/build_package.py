@@ -74,6 +74,8 @@ from package_io import (
     qwen4_num_blocks,
     resolve_runtime_profile_graphs,
     set_runtime_profiles_popularity_file,
+    shared_ple_assets,
+    write_text_replacing,
 )
 from package_paths import reject_output_overlap
 from precision_options import (
@@ -3857,6 +3859,18 @@ def build_rc5_package(
                 if p.is_file():
                     link_file(p, out_pkg / "ple" / p.name, copy=copy)
 
+        # A shared `../engram/...` PLE table or shard would resolve beside the output instead; copy it in.
+        qwen_cfg = config.get("model", {}).get("qwen4_graph")
+        if isinstance(qwen_cfg, dict) and isinstance(qwen_cfg.get("ple_table"), str) and qwen_cfg["ple_table"]:
+            shared_ple = shared_ple_assets(base_pkg_resolved, qwen_cfg["ple_table"])
+            if shared_ple is not None:
+                ple_rel, ple_text, ple_shards = shared_ple
+                for rel, src in sorted(ple_shards.items()):
+                    link_file(src, out_pkg / rel, copy=copy)
+                (out_pkg / ple_rel).parent.mkdir(parents=True, exist_ok=True)
+                write_text_replacing(out_pkg / ple_rel, ple_text)
+                qwen_cfg["ple_table"] = ple_rel
+
     if not clean_package:
         src_prov_dir = (
             (base_pkg_resolved / "provider")
@@ -4088,7 +4102,9 @@ def _infer_qmoe_recipe_from_model(model: onnx.ModelProto) -> tuple[int, int, int
     return x_int4, y_int3, z_int2, bs4, bs3, bs2
 
 
-def _clean_package_inventory(src_root: Path, config: dict, int8kv_filename: str | None) -> tuple[set[str], set[str]]:
+def _clean_package_inventory(
+    src_root: Path, config: dict, int8kv_filename: str | None, shared_ple_tables: frozenset[str] = frozenset()
+) -> tuple[set[str], set[str]]:
     """Return the package-relative `(linked, copied_text)` assets a clean package exported with `config` needs.
 
     The inventory covers what the runtime can open under the effective base config and under every runtime profile
@@ -4096,7 +4112,8 @@ def _clean_package_inventory(src_root: Path, config: dict, int8kv_filename: str 
     the head and fold graphs (with their tier companions), the separate prefill graphs, the weights pool, the QSA
     constants and the PLE table with the files they name, and the expert popularity files selected by any profile.
     Every external tensor of every graph is resolved relative to that graph, nested tensors (subgraphs, `Constant`
-    attributes, sparse initializers) included. Every name must be package-relative.
+    attributes, sparse initializers) included. Every name must be package-relative. PLE tables named in
+    `shared_ple_tables` are materialized from a shared folder by the caller and are skipped here.
     """
     model_views = [config.get("model", {})]
     for prof_entry in config.get("runtime_profiles", []):
@@ -4140,7 +4157,7 @@ def _clean_package_inventory(src_root: Path, config: dict, int8kv_filename: str 
             if text(prefill.get(key)):
                 manifests[key].add(package_relative_name(prefill[key], f"model.qwen4_graph.prefill.{key}"))
         ple = text(section(model_sec, "qwen4_graph").get("ple_table"))
-        if ple:
+        if ple and ple not in shared_ple_tables:
             manifests["ple_table"].add(package_relative_name(ple, "model.qwen4_graph.ple_table"))
         for sec_name in ("decoder", "embedding", "dflash2"):
             pop = text(section(model_sec, sec_name, "session_options").get("session.moe.offload.popularity_file"))
@@ -4424,7 +4441,23 @@ def export_clean_package(
     )
     apply_clean_package_config(config, tactic_cache_dir=tactic_cache_dir)
     resolve_runtime_profile_graphs(config, {p.name for p in src_root.glob("*.onnx")})
-    linked_rel_paths, copied_text_rel_paths = _clean_package_inventory(src_root, config, int8kv_filename)
+    # Shared `../engram/...` PLE tables and shards are copied in, so the clean package does not depend on its parent.
+    shared_ple: dict[str, tuple[str, dict[str, Path]]] = {}
+    for model_sec in [
+        config.get("model", {}),
+        *(p.get("overlay", {}).get("model", {}) for p in config.get("runtime_profiles", [])),
+    ]:
+        qwen = model_sec.get("qwen4_graph") if isinstance(model_sec, dict) else None
+        if isinstance(qwen, dict) and isinstance(qwen.get("ple_table"), str) and qwen["ple_table"]:
+            plan = shared_ple_assets(src_root, qwen["ple_table"])
+            if plan is not None:
+                ple_rel, ple_text, ple_shards = plan
+                if shared_ple.setdefault(ple_rel, (ple_text, ple_shards)) != (ple_text, ple_shards):
+                    raise ValueError(f"Runtime profiles name different shared PLE tables that would both be {ple_rel}")
+                qwen["ple_table"] = ple_rel
+    linked_rel_paths, copied_text_rel_paths = _clean_package_inventory(
+        src_root, config, int8kv_filename, frozenset(shared_ple)
+    )
     # Every destination is checked before anything is created or removed: a package-relative name joined to the output
     # root must stay inside it, and must never be one of the source files it is about to be linked from.
     src_files = {
@@ -4452,6 +4485,12 @@ def export_clean_package(
 
     for rel in sorted(linked_rel_paths):
         link_file(src_files[rel], out_resolved / rel, copy=copy)
+
+    for ple_rel, (ple_text, ple_shards) in sorted(shared_ple.items()):
+        for rel, src in sorted(ple_shards.items()):
+            link_file(src, out_resolved / rel, copy=copy)
+        (out_resolved / ple_rel).parent.mkdir(parents=True, exist_ok=True)
+        (out_resolved / ple_rel).write_text(ple_text, encoding="utf-8")
 
     (out_resolved / "genai_config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
     apply_external_data_layout(

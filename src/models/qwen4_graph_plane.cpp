@@ -1473,6 +1473,13 @@ std::filesystem::path ParentDirectoryOfModelRoot(const std::filesystem::path& ca
   return parent;
 }
 
+// The validators accept both '/' and '\\' separators; POSIX would treat '\\' as part of a file name when joining.
+std::filesystem::path PleRelativePath(const std::string& path) {
+  std::string generic = path;
+  std::replace(generic.begin(), generic.end(), '\\', '/');
+  return std::filesystem::path{generic};
+}
+
 }  // namespace
 
 std::filesystem::path ResolveQwen4PleTablePath(const std::filesystem::path& model_root,
@@ -1485,7 +1492,7 @@ std::filesystem::path ResolveQwen4PleTablePath(const std::filesystem::path& mode
   }
   const std::filesystem::path allowed_root =
       starts_with_parent ? ParentDirectoryOfModelRoot(canonical_root, ple_table_rel_path) : canonical_root;
-  const std::filesystem::path full = model_root / ple_table_rel_path;
+  const std::filesystem::path full = model_root / PleRelativePath(ple_table_rel_path);
   const std::filesystem::path canonical_table = std::filesystem::canonical(full, ec);
   if (ec || canonical_table.empty()) {
     throw std::runtime_error("qwen4_graph: cannot open the PLE table " + full.string());
@@ -1701,7 +1708,7 @@ std::filesystem::path ResolvePleShardPathWithinRoot(const std::filesystem::path&
     }
   }
 
-  const std::filesystem::path full = base_dir / shard_rel_path;
+  const std::filesystem::path full = base_dir / PleRelativePath(shard_rel_path);
   const std::filesystem::path canonical_shard = std::filesystem::canonical(full, ec);
   if (ec || canonical_shard.empty()) {
     throw std::runtime_error("qwen4_graph: cannot open the PLE shard file " + full.string());
