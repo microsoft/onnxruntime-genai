@@ -512,11 +512,16 @@ class ElasticKvMoeCoordinator {
     }
   }
 
-  void UnregisterPool(const void* pool_owner) noexcept {
+  // `pages_released` is false when the pool could not unmap all of its pages (for example after a failed
+  // rollback). Those pages still occupy VRAM, so the reclaim target in effect at that point stays counted.
+  void UnregisterPool(const void* pool_owner, bool pages_released = true) noexcept {
     if (!device_ || !pool_owner) return;
     ClearTargetEmptyCallback(pool_owner);
     auto lease = AcquireReclaimLease();
     std::lock_guard<std::mutex> lk(mu_);
+    if (!pages_released) {
+      retained_reclaim_bytes_ = std::max(retained_reclaim_bytes_, reclaim_target_bytes_);
+    }
     if (auto it = pools_.find(pool_owner); it != pools_.end()) {
       if (it->second.session_key) {
         DecrementSessionRefLocked(it->second.session_key);
@@ -525,9 +530,9 @@ class ElasticKvMoeCoordinator {
     }
     if (pools_.empty()) {
       sessions_.clear();
-      if (reclaim_target_bytes_ > 0) {
-        reclaim_target_bytes_ = 0;
-        device_->SetElasticMoeReclaimBytes(0);
+      if (reclaim_target_bytes_ > retained_reclaim_bytes_) {
+        reclaim_target_bytes_ = retained_reclaim_bytes_;
+        device_->SetElasticMoeReclaimBytes(reclaim_target_bytes_);
       }
       return;
     }
@@ -591,7 +596,7 @@ class ElasticKvMoeCoordinator {
 
   void ReconcileReclaimFloorLocked() noexcept {
     bool any_expanded = false;
-    uint64_t max_pinned = 0;
+    uint64_t max_pinned = retained_reclaim_bytes_;
     for (const auto& [owner, st] : pools_) {
       (void)owner;
       if (st.expanded) {
@@ -609,6 +614,7 @@ class ElasticKvMoeCoordinator {
   std::recursive_mutex lease_mu_;
   std::mutex mu_;
   uint64_t reclaim_target_bytes_{0};
+  uint64_t retained_reclaim_bytes_{0};
   std::unordered_map<const void*, PoolState> pools_;
   std::unordered_map<const void*, SessionState> sessions_;
 };

@@ -1,17 +1,28 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
 
-"""Real CUDA Plugin tests (set ORT_QWEN4_TEST_MODEL and ORT_QWEN4_TEST_CUDA_PLUGIN)."""
+"""Real CUDA Plugin tests (set ORT_QWEN4_TEST_MODEL and ORT_QWEN4_TEST_CUDA_PLUGIN).
+
+Scheduled hardware jobs should also set ORT_QWEN4_TEST_REQUIRE_HARDWARE=1 so missing models, plugins, or GPUs
+fail the run instead of silently skipping it.
+"""
 
 import gc
 import json
 import os
+import re
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
 import onnxruntime_genai as og
 import pytest
+
+
+def _skip(reason):
+    if os.environ.get("ORT_QWEN4_TEST_REQUIRE_HARDWARE") == "1":
+        pytest.fail(f"required hardware test cannot run: {reason}")
+    pytest.skip(reason)
 
 
 @pytest.fixture(scope="module")
@@ -26,7 +37,7 @@ def cuda_plugin():
 def model_path(cuda_plugin):
     path = os.environ.get("ORT_QWEN4_TEST_MODEL")
     if not path:
-        pytest.skip("ORT_QWEN4_TEST_MODEL not provided")
+        _skip("ORT_QWEN4_TEST_MODEL not provided")
     path = Path(path)
     assert path.is_dir()
     config = json.loads((path / "genai_config.json").read_text())
@@ -141,7 +152,7 @@ def test_failed_warmup_discards_captures_before_retry(model_path, monkeypatch):
 @pytest.fixture
 def attention_package(model_path, cuda_plugin, monkeypatch):
     if not cuda_plugin:
-        pytest.skip("attention parity requires an explicitly registered CUDA Plugin")
+        _skip("attention parity requires an explicitly registered CUDA Plugin")
     onnx = pytest.importorskip("onnx")
     config = json.loads((model_path / "genai_config.json").read_text())
     qwen = config["model"]["qwen4_graph"]
@@ -275,17 +286,24 @@ def test_cuda_plugin_multichunk_prefill_matches_one_and_two_gpus(attention_packa
     assert two_gpus == single_gpu
 
 
-def test_cuda_plugin_batched_status_binding_on_exported_40_layer_model(cuda_plugin, monkeypatch):
+def _live_batch_runs(log):
+    pattern = r"live target run: first_slot=(\d+) slots=(\d+) status_count=(\d+) single_slot_status_count=(\d+)"
+    return [tuple(int(value) for value in match.groups()) for match in re.finditer(pattern, log)]
+
+
+def test_cuda_plugin_batched_status_binding_on_exported_40_layer_model(cuda_plugin, monkeypatch, capfd):
     package = os.environ.get("ORT_QWEN4_TEST_BATCH_MODEL")
     if not package or not cuda_plugin:
-        pytest.skip("set ORT_QWEN4_TEST_BATCH_MODEL to a 40-layer two-slot export and configure the CUDA Plugin")
+        _skip("set ORT_QWEN4_TEST_BATCH_MODEL to a 40-layer two-slot export and configure the CUDA Plugin")
     onnx = pytest.importorskip("onnx")
     package = Path(package)
     decoder = json.loads((package / "genai_config.json").read_text())["model"]["decoder"]
     assert decoder["num_hidden_layers"] == 40
     graph = onnx.load(package / decoder["filename"], load_external_data=False)
-    assert sum(node.op_type == "DynamicSparseAttention" for node in graph.graph.node) == 10
+    qsa_layers = sum(node.op_type == "DynamicSparseAttention" for node in graph.graph.node)
+    assert qsa_layers == 10
     monkeypatch.setenv("ORTGENAI_ENABLE_RUNTIME_PROFILE", "none")
+    monkeypatch.setenv("ORT_QWEN4_TEST_LOG_BATCH_TARGET_RUNS", "1")
     monkeypatch.setenv("ORT_QWEN4_MAX_BATCH_SIZE", "2")
     monkeypatch.setenv("ORT_QWEN4_PIPELINE_DEVICES", "")
     monkeypatch.setenv("ORT_QWEN4_PARALLEL_DEVICES", "")
@@ -346,7 +364,59 @@ def test_cuda_plugin_batched_status_binding_on_exported_40_layer_model(cuda_plug
             for request in requests:
                 request.close()
 
-    baseline = [decode([prompt])[0][0] for prompt in prompts]
-    concurrent, co_scheduled = decode(prompts)
+    capfd.readouterr()
+    og.set_log_options(enabled=True, warning=True)
+    try:
+        baseline = [decode([prompt])[0][0] for prompt in prompts]
+        serial_runs = _live_batch_runs("".join(capfd.readouterr()))
+        concurrent, co_scheduled = decode(prompts)
+        batch_runs = _live_batch_runs("".join(capfd.readouterr()))
+    finally:
+        og.set_log_options(enabled=False, warning=False)
+
+    # Requests decoded one at a time never share a target run, so this check fails if the GPU runs them separately.
+    assert not [run for run in serial_runs if run[1] > 1], serial_runs
     assert co_scheduled, "both requests must emit tokens during the same Engine.run"
+    shared = [run for run in batch_runs if run[1] == 2]
+    assert shared, f"no live target run handled both requests: {batch_runs}"
+    for first_slot, _, status_count, single_slot_status_count in shared:
+        assert first_slot == 0, shared
+        assert status_count == single_slot_status_count + qsa_layers, shared
     assert concurrent == baseline
+
+
+def test_cuda_plugin_generates_every_token_up_to_the_context_limit(cuda_plugin, monkeypatch):
+    package = os.environ.get("ORT_QWEN4_TEST_BOUNDARY_MODEL")
+    if not package or not cuda_plugin:
+        _skip("set ORT_QWEN4_TEST_BOUNDARY_MODEL to an export built with a small --max-context-length")
+    package = Path(package)
+    context_length = json.loads((package / "genai_config.json").read_text())["search"]["max_length"]
+    generated = 48
+    monkeypatch.setenv("ORTGENAI_ENABLE_RUNTIME_PROFILE", "none")
+    config = og.Config(str(package))
+    config.overlay(json.dumps({"engine": {"dynamic_batching": {"max_batch_size": 1, "prefix_caching": False}}}))
+    model = og.Model(config)
+    engine = og.Engine(model)
+    tokenizer = og.Tokenizer(model)
+    text = tokenizer.encode("Count upward from one without stopping: 1, 2, 3, ")
+    # The final verify windows read positions past the context limit, which only the extra table rows cover.
+    prompt = np.resize(np.asarray(text, dtype=np.int32), context_length - generated)
+    request = engine.create_request()
+    try:
+        turn = og.TurnOptions(request)
+        turn.set_do_sample(False)
+        turn.set_max_generated_tokens(generated)
+        request.begin_turn(prompt, turn)
+        events = engine.create_event_buffer(32)
+        tokens = []
+        for _ in range(4 * generated):
+            if not engine.has_pending_requests():
+                break
+            for event in engine.run(events):
+                assert not event.flags & og.EngineEventFlags.FAILED, event.error_code
+                if event.flags & og.EngineEventFlags.TOKEN:
+                    tokens.append(int(event.token))
+        assert not engine.has_pending_requests()
+    finally:
+        request.close()
+    assert len(tokens) == generated

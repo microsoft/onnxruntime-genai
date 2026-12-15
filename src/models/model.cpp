@@ -1789,7 +1789,8 @@ OrtSessionOptions* Model::GetSessionOptions(const std::string& model_id) const {
 }
 
 std::unique_ptr<OrtSession> Model::CreateSession(OrtEnv& ort_env, const std::string& model_filename,
-                                                 OrtSessionOptions* session_options, bool is_session_recreation) {
+                                                 OrtSessionOptions* session_options, bool is_session_recreation,
+                                                 std::span<const std::byte> model_file_bytes) {
   std::unique_ptr<OrtSession> session;
   if (config_->memory_assets_only_) {
     auto graph = config_->model_data_spans_.find(model_filename);
@@ -1835,6 +1836,13 @@ std::unique_ptr<OrtSession> Model::CreateSession(OrtEnv& ort_env, const std::str
                                       external_initializers_path.string().c_str());
     }
     session = OrtSession::Create(ort_env, model_data_it->second.data(), model_data_it->second.size(), session_options);
+  } else if (!model_file_bytes.empty()) {
+    if (!session_options->HasConfigEntry(kOrtSessionOptionsModelExternalInitializersFileFolderPath)) {
+      const fs::path model_folder = fs::absolute(config_->config_path / fs::path(model_filename)).parent_path();
+      session_options->AddConfigEntry(kOrtSessionOptionsModelExternalInitializersFileFolderPath,
+                                      model_folder.string().c_str());
+    }
+    session = OrtSession::Create(ort_env, model_file_bytes.data(), model_file_bytes.size(), session_options);
   } else {
     session = OrtSession::Create(ort_env, (config_->config_path / fs::path(model_filename)).c_str(), session_options);
   }

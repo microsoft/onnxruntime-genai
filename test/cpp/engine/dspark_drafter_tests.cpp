@@ -367,6 +367,43 @@ TEST(DsparkDrafterTest, FailedMappingRollbackPoisonsCacheAndRetainsReclaim) {
   }
 }
 
+TEST(DsparkDrafterTest, ClosingPoolKeepsReclaimCountedUntilPagesAreReleased) {
+  ScopedTestEnv enabled("ORT_GENAI_PAGED_VMM_KV", "1");
+  ScopedTestEnv initial("ORT_GENAI_PAGED_VMM_INIT_BLOCKS", "4");
+  for (const bool unmap_succeeds_on_close : {true, false}) {
+    SCOPED_TRACE(::testing::Message() << "unmap_succeeds_on_close=" << unmap_succeeds_on_close);
+    MockDsparkCudaDevice dev;
+    auto coord = ElasticKvMoeCoordinator::ForDevice(&dev);
+    auto cfg = MakeDsparkPoolConfig();
+    auto pool = std::make_unique<DsparkVmmCachePool>();
+    std::vector<std::string> inputs, outputs;
+    std::vector<std::unique_ptr<Tensor>> caches;
+    pool->Allocate(&dev, cfg, cfg.model.dflash2, 64, 256, 0,
+                   ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8, inputs, outputs, caches);
+    ASSERT_TRUE(pool->Enabled());
+    dev.fail_on_map_call = dev.map_calls + 2;
+    dev.fail_on_unmap_call = dev.unmap_calls + 1;
+    EXPECT_THROW(pool->EnsureBlocksMapped(40, 60, 60), std::runtime_error);
+    ASSERT_FALSE(pool->Healthy());
+    const uint64_t reclaim = coord->CurrentReclaimTargetBytes();
+    ASSERT_GT(reclaim, 0u);
+
+    dev.fail_unmap = !unmap_succeeds_on_close;
+    caches.clear();
+    pool.reset();
+    if (unmap_succeeds_on_close) {
+      EXPECT_EQ(dev.live_pages, 0u);
+      EXPECT_EQ(coord->CurrentReclaimTargetBytes(), 0u);
+      EXPECT_EQ(dev.last_reclaim, 0u);
+    } else {
+      EXPECT_GT(dev.live_pages, 0u);
+      EXPECT_EQ(coord->CurrentReclaimTargetBytes(), reclaim);
+      EXPECT_EQ(dev.last_reclaim, reclaim);
+    }
+    dev.fail_unmap = false;
+  }
+}
+
 TEST(DsparkDrafterTest, RingDrafterSessionBindingAdvancesWarmupWithoutOwningVmmPages) {
   MockDsparkCudaDevice dev;
   auto coord = ElasticKvMoeCoordinator::ForDevice(&dev);
