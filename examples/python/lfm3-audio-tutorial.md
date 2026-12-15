@@ -14,7 +14,7 @@ The runtime computes the log-mel input itself (128 mel bands, a 400-sample windo
 
 ## 1. Set up
 
-onnxruntime-genai 0.19.0 and earlier cannot load `lfm3_audio` models. Until the next release, build the Python package from this repository ([build instructions](https://onnxruntime.ai/docs/genai/howto/build-from-source.html)) and install the wheel it writes.
+onnxruntime-genai 0.20.0 and earlier cannot load `lfm3_audio` models. Until the next release, build the Python package from this repository ([build instructions](https://onnxruntime.ai/docs/genai/howto/build-from-source.html)) and install the wheel it writes.
 
 ```bash
 python3 -m venv lfm3-audio-venv

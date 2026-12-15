@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <algorithm>
 #include <array>
 #include <filesystem>
 #include <fstream>
@@ -16,6 +17,7 @@
 
 #include "config.h"
 #include "engine/engine.h"
+#include "engine/kv_cache_plan.h"
 
 namespace Generators::test {
 namespace {
@@ -149,6 +151,57 @@ TEST(MtpDecoderConfigTest, SingleModelIndexShareUsesMtpFilenameForEveryBudget) {
   }
   mtp.index_share.base_capacity = std::numeric_limits<int>::max();
   EXPECT_THROW(CreateMtpDecoderConfig(config), std::runtime_error);
+}
+
+TEST(MtpDecoderConfigTest, ChildCudaGraphOverridesProfileInEitherRepresentation) {
+  for (const bool parent_graph : {false, true}) {
+    for (const bool child_uses_entry : {false, true}) {
+      Config config;
+      auto& decoder = config.model.decoder;
+      decoder.hidden_size = 16;
+      decoder.session_options.providers = {"cuda"};
+      decoder.session_options.provider_options.push_back({"cuda", {{"enable_cuda_graph", "0"}}});
+      const auto profile = std::string{
+                               R"({"runtime_profiles":[{"id":"graph","eligibility":{"minimum_total_device_memory_bytes":1},)"
+                               R"("overlay":{"model":{"decoder":{"session_options":{"ep.cuda.enable_cuda_graph":")"} +
+                           (parent_graph ? "1" : "0") + R"("}}}}}]})";
+      OverlayConfig(config, profile);
+      ApplyRuntimeProfile(config, 1);
+
+      auto& mtp = config.model.mtp;
+      mtp.filename = "mtp.onnx";
+      mtp.num_key_value_heads = 1;
+      mtp.head_size = 16;
+      auto& child = mtp.session_options.emplace();
+      const char* child_value = parent_graph ? "0" : "1";
+      if (child_uses_entry) {
+        child.config_entries.emplace_back("ep.cuda.enable_cuda_graph", child_value);
+      } else {
+        child.provider_options.push_back({"cuda", {{"enable_cuda_graph", child_value}}});
+      }
+
+      const auto projected = CreateMtpDecoderConfig(config);
+      const auto& options = projected->model.decoder.session_options;
+      EXPECT_EQ(IsGraphCaptureEnabled(options), !parent_graph);
+      ASSERT_EQ(options.provider_options.size(), 1u);
+      const auto& provider_options = options.provider_options[0].options;
+      const auto graph_option = std::find_if(provider_options.begin(), provider_options.end(), [](const auto& option) {
+        return option.first == "enable_cuda_graph";
+      });
+      ASSERT_NE(graph_option, provider_options.end());
+      EXPECT_EQ(graph_option->second, child_value);
+      const auto graph_entry = std::find_if(options.config_entries.begin(), options.config_entries.end(),
+                                            [](const auto& entry) {
+                                              return entry.first == "ep.cuda.enable_cuda_graph";
+                                            });
+      if (child_uses_entry) {
+        ASSERT_NE(graph_entry, options.config_entries.end());
+        EXPECT_EQ(graph_entry->second, child_value);
+      } else {
+        EXPECT_EQ(graph_entry, options.config_entries.end());
+      }
+    }
+  }
 }
 
 TEST(MtpDecoderConfigTest, ProjectsPagedDecoderWithoutMainFixedState) {
@@ -395,6 +448,49 @@ TEST(MtpDecoderConfigTest, ClearsInheritedScaleTemplatesForTheUnquantizedHead) {
   // The target's own configuration is untouched: only the projected copy is unquantized.
   EXPECT_EQ(config.model.decoder.inputs.past_key_scale_names, "past_key_values.%d.key_scale");
   EXPECT_EQ(config.model.decoder.outputs.present_value_scale_names, "present.%d.value_scale");
+}
+
+TEST(MtpDecoderConfigTest, ClearsTargetKvCacheFormatAndInheritedSessionEntries) {
+  Config config;
+  auto& decoder = config.model.decoder;
+  decoder.num_hidden_layers = 4;
+  decoder.num_key_value_heads = 2;
+  decoder.head_size = 64;
+  decoder.hidden_size = 2048;
+  decoder.kv_cache.emplace();
+  decoder.kv_cache->format.preset = "k8v4";
+  decoder.kv_cache->format.strict = true;
+  Config::Model::Decoder::KvCache::FormatOverride ov;
+  ov.layers = {3};
+  ov.v.dtype = "fp16";
+  decoder.kv_cache->format.overrides.push_back(std::move(ov));
+  decoder.session_options.config_entries = {
+      {"keep_entry", "1"},
+      {"session.kv_cache.preset", "k8v4"},
+      {"session.kv_cache.layer_format.past_key_values.3.key", "linear;elem=int8;bits=8;scale=token_head;st=f32"},
+  };
+
+  auto& mtp = config.model.mtp;
+  mtp.filename = "mtp.onnx";
+  mtp.num_hidden_layers = 1;
+  mtp.num_key_value_heads = 2;
+  mtp.head_size = 64;
+
+  const auto check_projected = [](const Config& projected, const std::vector<Config::NamedString>& expected_entries) {
+    EXPECT_FALSE(projected.model.decoder.kv_cache.has_value());
+    EXPECT_EQ(projected.model.decoder.session_options.config_entries, expected_entries);
+    EXPECT_TRUE(BuildKvCacheFormatSessionEntries(projected).empty());
+  };
+
+  check_projected(*CreateMtpDecoderConfig(config), {{"keep_entry", "1"}});
+
+  mtp.session_options.emplace();
+  mtp.session_options->config_entries = {{"mtp_only", "yes"}};
+  check_projected(*CreateMtpDecoderConfig(config), {{"mtp_only", "yes"}, {"keep_entry", "1"}});
+
+  // Target configuration remains untouched.
+  ASSERT_TRUE(config.model.decoder.kv_cache.has_value());
+  EXPECT_EQ(config.model.decoder.kv_cache->format.overrides.size(), 1u);
 }
 
 TEST(MtpDecoderConfigTest, RejectsInvalidConfiguration) {

@@ -29,6 +29,7 @@ env:
 
 jobs:
   linux-cuda-x64-build:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     permissions:
       contents: read
     env:
@@ -142,7 +143,7 @@ jobs:
                 --cmake_extra_defines \
                   MANYLINUX=ON \
                   PYTHON_EXECUTABLE=${{ env.PYTHON_EXECUTABLE }} \
-                  ENABLE_QWEN38_PLANE=ON \
+                  ENABLE_QWEN4_PLANE=ON \
                   TEST_PHI2=False \
                   TEST_QWEN_2_5=True \
                   'CMAKE_CUDA_ARCHITECTURES=60-real;70-real;75-real;80-real;86-real;89-real;90-real;100-real;120' \

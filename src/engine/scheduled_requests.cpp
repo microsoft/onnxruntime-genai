@@ -422,17 +422,19 @@ std::vector<DeviceSpan<float>> ScheduledRequests::SelectSampledRows(
   // sampling, or no stop-enabled request among them never allocates or grows this at all.
   rng_checkpoints.clear();
 
-  // Verification only needs each draft row's argmax. Reading a whole vocabulary row back to the host
+  // Greedy verification only needs each draft row's argmax. Reading a whole vocabulary row back to the host
   // costs about a megabyte and a stream synchronization per draft, which on a large-vocabulary model
   // is comparable to the step itself, so ask the device for the token ids in one launch instead.
   const bool step_has_drafts = std::any_of(draft_token_counts_.begin(), draft_token_counts_.end(),
                                            [](size_t count) { return count != 0; });
+  bool step_has_greedy_drafts = false;
   if (step_has_drafts) {
     size_t first_row = 0;
     for (size_t i = 0; i < requests_.size(); ++i) {
       const size_t draft_count = draft_token_counts_[i];
       auto& request = requests_[i];
       if (draft_count != 0) {
+        step_has_greedy_drafts |= request->TurnPolicy().IsGreedy();
         const int eos_floor = request->TurnEosFloor();
         const int64_t committed_length = request->CommittedSequenceLength();
         for (size_t offset = 0; offset <= draft_count; ++offset) {
@@ -455,10 +457,10 @@ std::vector<DeviceSpan<float>> ScheduledRequests::SelectSampledRows(
     }
   }
   std::vector<int32_t> row_argmax =
-      step_has_drafts ? TryDeviceArgmaxPerRow(*model_->p_device_inputs_, verify_rows)
-                      : std::vector<int32_t>{};
+      step_has_greedy_drafts ? TryDeviceArgmaxPerRow(*model_->p_device_inputs_, verify_rows)
+                             : std::vector<int32_t>{};
   bool verification_rows_downloaded = false;
-  if (step_has_drafts && row_argmax.empty()) {
+  if (step_has_greedy_drafts && row_argmax.empty()) {
     row_argmax.resize(verify_rows.size());
     const bool rows_share_buffer =
         !verify_rows.empty() &&

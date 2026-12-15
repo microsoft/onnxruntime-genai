@@ -8,6 +8,7 @@
 #include "scheduler.h"
 #include "backend_capabilities.h"
 #include "../decoding/speculative_stats.h"
+#include "../block_drafter.h"
 #include "../dflash2_drafter.h"
 
 #include <algorithm>
