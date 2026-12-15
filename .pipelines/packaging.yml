@@ -78,6 +78,8 @@ resources:
       ref: refs/tags/release
 
 trigger: none
+# Without a pr key, Azure Pipelines validates pull requests (including forks) on every branch.
+pr: none
 
 variables:
 - template: lotus-feed-variables.yml
