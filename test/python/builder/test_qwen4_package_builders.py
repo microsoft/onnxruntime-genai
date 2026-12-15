@@ -3038,21 +3038,26 @@ def test_offline_bank_reuse_preserves_fingerprints_and_rejects_unverifiable_chec
     gb.save_bank_metadata_to_dir(
         bank, locs, {}, checkpoint_fingerprint="recorded-target", dflash_checkpoint_fingerprint="recorded-drafter"
     )
+    synthetic, _ = make_synthetic_rc5_base_package(tmp_path / "synthetic")
+    for name in ("qmoe_int4.data", "qmoe_scales.data"):
+        shutil.copy2(synthetic / name, bank / name)
+    target_graph = onnx.load(str(synthetic / "model.onnx"), load_external_data=False)
     stub_graph = helper.make_model(helper.make_graph([], "g", [], []))
     monkeypatch.setattr(pkg, "validate_reused_positions", lambda *_: None)
     monkeypatch.setattr(gb, "load_calibrated_kv_scales", lambda *_, **__: None)
     context_length = 256
     monkeypatch.setattr(pkg, "DEFAULT_MAX_CONTEXT_LENGTH", context_length)
     monkeypatch.setattr(gb, "write_weights_pool_txt", lambda *_: None)
-    for name in ("build_embedding_model_proto", "build_dflash2_model_proto", "build_target_model_proto"):
+    for name in ("build_embedding_model_proto", "build_dflash2_model_proto"):
         monkeypatch.setattr(gb, name, lambda *_, **__: stub_graph)
+    monkeypatch.setattr(gb, "build_target_model_proto", lambda *_, **__: target_graph)
     out = tmp_path / "offline"
-    argv = ["--reuse-banks-from", str(bank), "--out", str(out), "--copy", "--qmoe-xyz", "48,0,0"]
+    argv = ["--reuse-banks-from", str(bank), "--out", str(out), "--copy", "--qmoe-xyz", "4,0,0", "--bs4", "32"]
     monkeypatch.setattr(pkg, "DEFAULT_HF_DIR", tmp_path / "unavailable-target")
     monkeypatch.setattr(pkg, "DEFAULT_DFLASH_DIR", tmp_path / "unavailable-drafter")
-    # These synthetic banks exercise CLI reuse through graph construction, not QMoE quantization.
-    with pytest.raises(ValueError, match="Target model has no com.microsoft::QMoE nodes"):
-        pkg.main(argv)
+    assert pkg.main(argv) == 0
+    assert (out / "model.onnx").is_file()
+    assert (out / "genai_config.json").is_file()
     metadata = json.loads((out / "bank_metadata.json").read_text())
     assert metadata["checkpoint_fingerprint"] == "recorded-target"
     assert metadata["dflash_checkpoint_fingerprint"] == "recorded-drafter"
