@@ -100,7 +100,17 @@ void DefaultPositionInputs::Update(DeviceSpan<int32_t> next_tokens, int total_le
   is_first_update_ = false;
 }
 
+void DefaultPositionInputs::ValidateRewindTo(size_t index) const {
+  if (index > 0 && has_mask_input_) {
+    if (attention_mask_shape_[0] != 1) {
+      throw std::runtime_error("DefaultPositionInputs::RewindTo - Unsupported batch size");
+    }
+    mask_buffer_->ValidateRewind(index);
+  }
+}
+
 void DefaultPositionInputs::RewindTo(size_t index) {
+  ValidateRewindTo(index);
   // Reset the state of the position inputs
   if (index == 0) {
     is_first_update_ = true;
@@ -111,10 +121,7 @@ void DefaultPositionInputs::RewindTo(size_t index) {
       position_ids_next_ = std::make_unique<Tensor>(model_.p_device_inputs_, type_);
     // Rewind the mask input to a previous state
   } else if (has_mask_input_) {
-    if (attention_mask_shape_[0] == 1) {
-      mask_buffer_->Rewind(*attention_mask_, attention_mask_shape_, index);
-    } else
-      throw std::runtime_error("DefaultPositionInputs::RewindTo - Unsupported batch size");
+    mask_buffer_->Rewind(*attention_mask_, attention_mask_shape_, index);
   }
 }
 

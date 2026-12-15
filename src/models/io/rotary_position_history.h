@@ -56,19 +56,31 @@ class RotaryPositionHistory {
     }
   }
 
-  void Forecast(size_t length) {
+  void ValidateForecast(size_t length) const {
     if (length > capacity_) {
       throw std::runtime_error("Rotary history rewind exceeds its capacity");
     }
+    if (length == 0) {
+      return;
+    }
+    for (size_t row = 0; row < batch_size_; ++row) {
+      for (size_t plane = 0; plane < 3; ++plane) {
+        auto begin = values_.begin() + (plane * batch_size_ + row) * capacity_;
+        if (*std::max_element(begin, begin + length) == std::numeric_limits<int64_t>::max()) {
+          throw std::runtime_error("Rotary coordinates exceed the supported integer range");
+        }
+      }
+    }
+  }
+
+  void Forecast(size_t length) {
+    ValidateForecast(length);
     for (size_t row = 0; row < batch_size_; ++row) {
       int64_t next = 0;
       if (length != 0) {
         for (size_t plane = 0; plane < 3; ++plane) {
           auto begin = values_.begin() + (plane * batch_size_ + row) * capacity_;
           const int64_t maximum = *std::max_element(begin, begin + length);
-          if (maximum == std::numeric_limits<int64_t>::max()) {
-            throw std::runtime_error("Rotary coordinates exceed the supported integer range");
-          }
           next = std::max(next, maximum + 1);
         }
       }

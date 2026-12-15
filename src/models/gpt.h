@@ -23,6 +23,7 @@ struct Gpt_State : State {
 
   DeviceSpan<float> Run(int current_length, DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> next_indices) override;
 
+  void ValidateRewindTo(size_t index) const override;
   void RewindTo(size_t index) override;
 
  private:

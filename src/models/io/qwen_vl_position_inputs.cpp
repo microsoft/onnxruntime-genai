@@ -448,7 +448,20 @@ void Qwen2VLPositionInputs::Update(DeviceSpan<int32_t> next_tokens, int total_le
   is_first_update_ = false;
 }
 
+void Qwen2VLPositionInputs::ValidateRewindTo(size_t index) const {
+  if (index == 0) {
+    return;
+  }
+  if (has_mask_input_) {
+    mask_buffer_->ValidateRewind(index);
+  }
+  if (rotary_history_) {
+    rotary_history_->ValidateForecast(index);
+  }
+}
+
 void Qwen2VLPositionInputs::RewindTo(size_t index) {
+  ValidateRewindTo(index);
   if (index == 0) {
     is_first_update_ = true;
     position_ids_shape_[1] = state_.params_->search.batch_size;

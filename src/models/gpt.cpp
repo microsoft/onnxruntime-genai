@@ -35,7 +35,15 @@ DeviceSpan<float> Gpt_State::Run(int total_length, DeviceSpan<int32_t>& next_tok
   return logits_.Get();
 }
 
+void Gpt_State::ValidateRewindTo(size_t index) const {
+  input_ids_.ValidateRewindTo(index);
+  position_inputs_.ValidateRewindTo(index);
+  kv_cache_.ValidateRewindTo(index);
+}
+
 void Gpt_State::RewindTo(size_t index) {
+  ValidateRewindTo(index);
+  input_ids_.RewindTo(index);
   position_inputs_.RewindTo(index);
   kv_cache_.RewindTo(index);
 }

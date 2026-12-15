@@ -625,6 +625,21 @@ TEST(DecoderPipelineRewindTest, RewindToZeroAndPrefixPreservesExactKvStateAndGen
   cont_ref_gen->AppendTokens(cont_chat.data(), cont_chat.size());
   EXPECT_EQ(CollectGeneratedTokens(*gen, 3), CollectGeneratedTokens(*cont_ref_gen, 3));
 
+  // Failed post-rewind replay (e.g. session termination during GetLogits) rolls back both search and
+  // pipeline input/KV state so retrying after clearing termination produces exact tokens.
+  gen->RewindTo(0);
+  gen->AppendTokens(turn1_prompt.data(), turn1_prompt.size());
+  gen->GenerateNextToken();
+  gen->RewindTo(2);
+  gen->SetRuntimeOption("terminate_session", "1");
+  EXPECT_THROW(gen->GetLogits(), std::runtime_error);
+  EXPECT_EQ(gen->GetSequenceCount(0), 2U);
+  gen->SetRuntimeOption("terminate_session", "0");
+  const std::vector<int32_t> prefix2{2, 4, 6};
+  auto prefix2_ref = OgaGenerator::Create(*model, *ref_params);
+  prefix2_ref->AppendTokens(prefix2.data(), prefix2.size());
+  EXPECT_EQ(CollectGeneratedTokens(*gen, 2), CollectGeneratedTokens(*prefix2_ref, 2));
+
   // Non-shared KV caches cannot rewind when slide_inputs pads sequence lengths independently of KV length.
   auto non_shared_params = OgaGeneratorParams::Create(*model);
   non_shared_params->SetSearchOptionBool("past_present_share_buffer", false);

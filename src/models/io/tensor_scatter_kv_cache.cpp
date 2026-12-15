@@ -144,9 +144,13 @@ void TensorScatterKeyValueCache::Commit(int total_length) {
   current_length_ = total_length;
 }
 
-void TensorScatterKeyValueCache::RewindTo(size_t) {
+void TensorScatterKeyValueCache::ValidateRewindTo(size_t) const {
   throw std::runtime_error(
       "TensorScatterKeyValueCache does not support rewind");
+}
+
+void TensorScatterKeyValueCache::RewindTo(size_t index) {
+  ValidateRewindTo(index);
 }
 
 }  // namespace Generators

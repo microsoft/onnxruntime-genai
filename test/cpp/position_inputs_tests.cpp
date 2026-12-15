@@ -676,7 +676,19 @@ TEST(PositionInputsCapacityTest, UsesExplicitCapacityAndRejectsOverflow) {
   EXPECT_EQ(state.GetInput(name.c_str())->GetTensorTypeAndShapeInfo()->GetShape()[1], 8);
   inputs.Update(tokens.subspan(0, 1), 8, 1);
   EXPECT_THROW(inputs.Update(tokens.subspan(0, 1), 9, 1), std::runtime_error);
+  EXPECT_THROW(inputs.ValidateRewindTo(9), std::runtime_error);
   EXPECT_THROW(inputs.RewindTo(9), std::runtime_error);
+
+  auto batched_params = std::make_shared<GeneratorParams>(*model);
+  batched_params->search.batch_size = 2;
+  PositionTestState batched_state{*batched_params, *model};
+  auto batched_lengths = batched_params->p_device->Allocate<int32_t>(2);
+  DefaultPositionInputs batched_inputs{*model, batched_state, batched_lengths, name, 8};
+  batched_inputs.Add();
+  auto batched_tokens = batched_params->p_device->Allocate<int32_t>(4);
+  std::fill(batched_tokens.CpuSpan().begin(), batched_tokens.CpuSpan().end(), 2);
+  batched_inputs.Update(batched_tokens, 2, 2);
+  EXPECT_THROW(batched_inputs.ValidateRewindTo(1), std::runtime_error);
 }
 
 TEST(WindowedPositionInputsTest, RejectsWindowOutsideContextLength) {

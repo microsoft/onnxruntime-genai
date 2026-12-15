@@ -50,6 +50,7 @@ struct Qwen2VLPositionInputs : PositionInputs {
 
   void Add() override;
   void Update(DeviceSpan<int32_t> next_tokens, int total_length, int new_length) override;
+  void ValidateRewindTo(size_t index) const override;
   void RewindTo(size_t index) override;
   OrtValue* GetRotaryPositionIds() override { return rotary_history_value_.get(); }
   void SetRotaryPositionIds(OrtValue* positions) override { rotary_source_ = positions; }

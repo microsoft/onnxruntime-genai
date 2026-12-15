@@ -25,6 +25,7 @@ struct TensorScatterKeyValueCache final : KeyValueCache {
   void Add() override;
   void Update(DeviceSpan<int32_t> beam_indices, int total_length) override;
   void Commit(int total_length);
+  void ValidateRewindTo(size_t index) const override;
   void RewindTo(size_t index) override;
 
  private:

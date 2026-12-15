@@ -8,9 +8,11 @@
 #include "windowed_kv_cache.h"
 #include "../../config_utils.h"
 #include "../../logging.h"
+#include "../decoder_only_pipeline.h"
 #include "../model.h"
 
 #include <algorithm>
+#include <optional>
 #include <sstream>
 #include <unordered_map>
 
@@ -373,18 +375,89 @@ DefaultKeyValueCacheBase::DefaultKeyValueCacheBase(State& state)
     }
   }
 
-  const auto& decoder_inputs = model_.config_->model.decoder.inputs;
-  const bool attention_uses_past_seq_len =
-      !decoder_inputs.past_sequence_length.empty() &&
-      model_.session_info_.HasInput(decoder_inputs.past_sequence_length) &&
-      ((model_.config_->model.decoder.sliding_window.has_value() &&
-        model_.config_->model.decoder.sliding_window->slide_inputs &&
-        !decoder_inputs.total_sequence_length.empty() &&
-        model_.session_info_.HasInput(decoder_inputs.total_sequence_length)) ||
-       (!decoder_inputs.current_sequence_length.empty() &&
-        model_.session_info_.HasInput(decoder_inputs.current_sequence_length)));
+  const auto has_bounded_past_seq_without_mask = [&](const auto& has_bound_input,
+                                                     const auto& has_any_input) {
+    const auto& decoder = model_.config_->model.decoder;
+    const auto& inputs = decoder.inputs;
+    if (!inputs.attention_mask.empty() && has_any_input(inputs.attention_mask)) {
+      return false;
+    }
+    if (inputs.past_sequence_length.empty() || !has_bound_input(inputs.past_sequence_length)) {
+      return false;
+    }
+    const bool has_windowed_total_len =
+        decoder.sliding_window.has_value() &&
+        decoder.sliding_window->slide_inputs &&
+        !inputs.total_sequence_length.empty() &&
+        has_bound_input(inputs.total_sequence_length);
+    const bool has_current_len =
+        !inputs.current_sequence_length.empty() &&
+        has_bound_input(inputs.current_sequence_length);
+    return has_windowed_total_len || has_current_len;
+  };
+
+  const auto all_kv_consumers_use_bounded_past_seq_len = [&]() {
+    const auto& decoder = model_.config_->model.decoder;
+    if (decoder.pipeline.empty()) {
+      const auto session_has_input = [&](const std::string& name) {
+        return model_.session_info_.HasInput(name);
+      };
+      return has_bounded_past_seq_without_mask(session_has_input, session_has_input);
+    }
+
+    const auto* pipeline_model = dynamic_cast<const DecoderOnlyPipelineModel*>(&model_);
+    if (pipeline_model && pipeline_model->sessions_.size() != decoder.pipeline.size()) {
+      return false;
+    }
+
+    bool saw_kv_consumer = false;
+    for (size_t stage_idx = 0; stage_idx < decoder.pipeline.size(); ++stage_idx) {
+      const auto& stage = decoder.pipeline[stage_idx];
+      const auto config_has_input = [&](const std::string& name) {
+        return std::find(stage.inputs.begin(), stage.inputs.end(), name) != stage.inputs.end();
+      };
+
+      std::optional<SessionInfo> stage_session_info;
+      if (pipeline_model) {
+        if (!pipeline_model->sessions_[stage_idx]) {
+          return false;
+        }
+        stage_session_info.emplace();
+        stage_session_info->Add(*pipeline_model->sessions_[stage_idx]);
+      }
+
+      const bool consumes_kv = std::any_of(
+          input_name_strings_.begin(), input_name_strings_.end(), [&](const std::string& kv_name) {
+            return config_has_input(kv_name) ||
+                   (stage_session_info.has_value() && stage_session_info->HasInput(kv_name));
+          });
+      if (!consumes_kv) {
+        continue;
+      }
+      saw_kv_consumer = true;
+
+      const auto stage_has_bound_input = [&](const std::string& name) {
+        if (!config_has_input(name)) {
+          return false;
+        }
+        return stage_session_info.has_value() ? stage_session_info->HasInput(name)
+                                              : model_.session_info_.HasInput(name);
+      };
+      const auto stage_has_any_input = [&](const std::string& name) {
+        return config_has_input(name) ||
+               (stage_session_info.has_value() ? stage_session_info->HasInput(name)
+                                               : model_.session_info_.HasInput(name));
+      };
+      if (!has_bounded_past_seq_without_mask(stage_has_bound_input, stage_has_any_input)) {
+        return false;
+      }
+    }
+    return saw_kv_consumer;
+  };
+
   const bool skip_host_zero_for_bounded_past_seq_len =
-      past_present_share_buffer_ && Device().IsHostAccessible() && attention_uses_past_seq_len;
+      past_present_share_buffer_ && Device().IsHostAccessible() &&
+      all_kv_consumers_use_bounded_past_seq_len();
 
   try {
     // Allocate KV cache tensors - 2 per layer (key and value)

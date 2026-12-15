@@ -40,9 +40,13 @@ struct StaticAttentionMaskBuffer : AttentionMaskBuffer {
     UpdateMaskOnDevice(tensor, nullptr, shape, total_length, new_length, max_length_);
   }
 
-  void Rewind(Tensor& tensor, std::array<int64_t, 2>& shape, size_t index) override {
+  void ValidateRewind(size_t index) const override {
     if (index > static_cast<size_t>(max_length_))
       throw std::runtime_error("Attention mask rewind exceeds max_length");
+  }
+
+  void Rewind(Tensor& tensor, std::array<int64_t, 2>& shape, size_t index) override {
+    ValidateRewind(index);
     auto span = tensor.GetByteSpan();
     auto data = span.CopyDeviceToCpu();
     const size_t row_bytes = max_length_ * Ort::SizeOf(tensor.GetType());

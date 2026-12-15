@@ -1152,6 +1152,7 @@ void Generator::ReplayRewoundNextTokensAndComputeLogits(DeviceSpan<int32_t> next
     ComputeLogits(next_tokens);
     return;
   }
+  ThrowErrorIfSessionTerminated(state_->session_terminated_);
   const size_t rewound_length = static_cast<size_t>(search_->GetSequenceLength());
   if (rewound_length == 0) {
     throw std::runtime_error(
@@ -1164,6 +1165,10 @@ void Generator::ReplayRewoundNextTokensAndComputeLogits(DeviceSpan<int32_t> next
     ComputeLogits(next_tokens);
   } catch (...) {
     search_->RewindTo(rewound_length);
+    try {
+      state_->RewindTo(rewound_length);
+    } catch (...) {
+    }
     last_action_ = Action::rewound;
     throw;
   }

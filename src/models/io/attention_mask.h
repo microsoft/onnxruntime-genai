@@ -19,6 +19,7 @@ struct AttentionMaskBuffer {
   virtual void Initialize(Tensor& tensor, std::unique_ptr<OrtValue>& values, int num_beams,
                           std::array<int64_t, 2>& shape) = 0;
   virtual void Update(Tensor& tensor, std::array<int64_t, 2>& shape, int total_length, int new_length) = 0;
+  virtual void ValidateRewind(size_t index) const = 0;
   virtual void Rewind(Tensor& tensor, std::array<int64_t, 2>& shape, size_t index) = 0;
 
  protected:

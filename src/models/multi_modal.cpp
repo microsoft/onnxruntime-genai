@@ -627,6 +627,8 @@ DeviceSpan<float> DecoderState::RunPrefillWithChunking(int current_length, Devic
 }
 
 void DecoderState::ValidateRewindTo(size_t index) const {
+  position_inputs_->ValidateRewindTo(index);
+  if (kv_cache_) kv_cache_->ValidateRewindTo(index);
   if (indexer_cache_) indexer_cache_->ValidateRewindTo(index);
   if (recurrent_state_) recurrent_state_->ValidateRewindTo(index);
   if (ple_state_) ple_state_->ValidateRewindTo(index);

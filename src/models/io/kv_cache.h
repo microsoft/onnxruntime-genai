@@ -52,7 +52,7 @@ struct KeyValueCache {
 
   virtual void Update(DeviceSpan<int32_t> beam_indices, int total_length) = 0;
 
-  virtual void ValidateRewindTo(size_t /*index*/) const {}
+  virtual void ValidateRewindTo(size_t index) const = 0;
 
   virtual void RewindTo(size_t index) = 0;
 

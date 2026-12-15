@@ -36,6 +36,8 @@ struct DynamicAttentionMaskBuffer : AttentionMaskBuffer {
     tensor.ort_tensor_ = std::move(next.ort_tensor_);
   }
 
+  void ValidateRewind(size_t) const override {}
+
   void Rewind(Tensor&, std::array<int64_t, 2>& shape, size_t index) override {
     shape[1] = static_cast<int64_t>(index);
   }
