@@ -33,6 +33,7 @@
 #else
 #include <dlfcn.h>
 #endif
+#include <cstring>
 #include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>

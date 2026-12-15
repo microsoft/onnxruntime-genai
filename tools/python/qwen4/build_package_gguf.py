@@ -91,6 +91,7 @@ from package_io import (  # noqa: E402
     finalize_clean_package_dir,
     format_gguf_ple_table_lines,
     is_clean_package_removable_file,
+    load_runtime_profiles_from_json,
     parse_gguf_header_stream,
     read_ple_table_spec,
     validate_engram_gguf,
@@ -98,6 +99,7 @@ from package_io import (  # noqa: E402
 from package_paths import reject_output_overlap  # noqa: E402
 from precision_options import (  # noqa: E402
     add_precision_cli_args,
+    apply_external_data_layout,
     apply_precision_config_to_package,
     precision_config_needs_hf_checkpoint,
     resolve_precision_config,
@@ -235,6 +237,7 @@ def configure_gguf_genai_config(
     popularity_file: str | None = GGUF_EXPERT_PROFILE_NAME,
     offload_decoder_filename: str | None = None,
     clean_package: bool = False,
+    runtime_profiles: list[dict] | None = None,
 ) -> dict:
     """Update `genai_config.json` in place using the canonical RC5 schema and GGUF `runtime_profiles`.
 
@@ -280,19 +283,22 @@ def configure_gguf_genai_config(
     config["engine"] = json.loads(json.dumps(DEFAULT_ENGINE_CONFIG))
     config.setdefault("search", {})["max_length"] = DEFAULT_MAX_CONTEXT_LENGTH
     if include_runtime_profiles:
-        dec_fname = (
-            None if offload_decoder_filename is not None else model_sec.get("decoder", {}).get("filename", "model.onnx")
-        )
-        config["runtime_profiles"] = default_gguf_runtime_profiles(
-            total_weight_bytes,
-            dec_fname,
-            kv_cache_dtype=kv_cache_dtype,
-            prefill_chunk_32k=4096,
-            prefill_chunk_long=prefill_chunk_long,
-            popularity_file=popularity_file,
-            offload_decoder_filename=offload_decoder_filename,
-            clean_package=clean_package,
-        )
+        if runtime_profiles is not None:
+            config["runtime_profiles"] = json.loads(json.dumps(runtime_profiles))
+        else:
+            dec_fname = (
+                None if offload_decoder_filename is not None else model_sec.get("decoder", {}).get("filename", "model.onnx")
+            )
+            config["runtime_profiles"] = default_gguf_runtime_profiles(
+                total_weight_bytes,
+                dec_fname,
+                kv_cache_dtype=kv_cache_dtype,
+                prefill_chunk_32k=4096,
+                prefill_chunk_long=prefill_chunk_long,
+                popularity_file=popularity_file,
+                offload_decoder_filename=offload_decoder_filename,
+                clean_package=clean_package,
+            )
     else:
         config.pop("runtime_profiles", None)
     if clean_package:
@@ -443,6 +449,7 @@ def build_gguf_package(
     hf_dir: Path | None = None,
     clean_package: bool = False,
     _defer_clean_finalize: bool = False,
+    runtime_profiles_json: Path | None = None,
 ) -> dict:
     t0 = time.time()
     gguf_dir = Path(gguf_dir).expanduser()
@@ -1329,6 +1336,9 @@ def build_gguf_package(
         kv_cache_dtype=base_kv_dtype,
         popularity_file=GGUF_EXPERT_PROFILE_NAME if (out_dir / GGUF_EXPERT_PROFILE_NAME).is_file() else None,
         clean_package=clean_package,
+        runtime_profiles=(
+            load_runtime_profiles_from_json(runtime_profiles_json) if runtime_profiles_json is not None else None
+        ),
     )
     (out_dir / "genai_config.json").write_text(json.dumps(config, indent=2) + "\n")
 
@@ -1378,6 +1388,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--clean-package",
         action="store_true",
         help="Output a clean runtime-only model package (omits optional build/cache/lock/generation_config files and sets ep.cuda.gemm_tactic_cache_to_model='0')",
+    )
+    ap.add_argument(
+        "--runtime-profiles",
+        type=Path,
+        default=None,
+        help="JSON file providing runtime_profiles (either a JSON array or an object/genai_config.json with a top-level 'runtime_profiles' array) instead of auto-generating them",
     )
     add_precision_cli_args(ap)
     return ap
@@ -1436,7 +1452,7 @@ def main(argv: list[str] | None = None) -> int:
 
     default_hf_dir = Path.home() / "models" / "Qwen3.8-Flash-Next"
     for pkg_name, v_dir, out_dir in variant_jobs:
-        if eff_small_src == "gguf" and hf_dir == default_hf_dir and not args.clean_package:
+        if eff_small_src == "gguf" and hf_dir == default_hf_dir and not args.clean_package and args.runtime_profiles is None:
             build_gguf_package(
                 pkg_name,
                 v_dir,
@@ -1454,7 +1470,8 @@ def main(argv: list[str] | None = None) -> int:
                 small_weights_source=eff_small_src,
                 hf_dir=hf_dir,
                 clean_package=args.clean_package,
-                _defer_clean_finalize=pcfg.is_non_default(),
+                _defer_clean_finalize=(pcfg.is_non_default() or pcfg.wants_consolidation()),
+                runtime_profiles_json=args.runtime_profiles,
             )
         if pcfg.is_non_default():
             apply_precision_config_to_package(
@@ -1462,7 +1479,18 @@ def main(argv: list[str] | None = None) -> int:
                 pcfg,
                 hf_dir=hf_dir,
                 clean_package=args.clean_package,
+                runtime_profiles_json=args.runtime_profiles,
             )
+        elif pcfg.wants_consolidation():
+            apply_external_data_layout(
+                out_dir,
+                external_data_layout=pcfg.external_data_layout,
+                consolidate_data_files=bool(pcfg.consolidate_data_files),
+                ple_num_files=pcfg.ple_num_files,
+                include_bank_metadata=not args.clean_package,
+            )
+            if args.clean_package:
+                finalize_clean_package_dir(out_dir)
         if args.gdn_mixer:
             fused = apply_gdn_mixer_to_package(out_dir)
             if fused == 0:

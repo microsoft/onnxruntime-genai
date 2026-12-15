@@ -1112,6 +1112,8 @@ class Qwen4ExpTextModel(Qwen35MoETextModel):
                 "" if multimodal else k_norm_weight,
                 "",
             ]
+            if self.ep == "cuda":
+                inputs.extend(["", "", "", self.attention_attrs["gate_path"]])
         outputs = [
             f"{name}/output_0",
             present_k,
@@ -1144,7 +1146,10 @@ class Qwen4ExpTextModel(Qwen35MoETextModel):
             self.make_hidden_state_shape(last_dim=self.num_attn_heads * self.head_size),
         )
         self.attention_attrs["o_path"] = f"{name}/output_0"
-        self.make_attention_output_proj(layer_id, attention, root_input)
+        if not self.use_paged_attention and self.ep == "cuda":
+            Model.make_attention_output_proj(self, layer_id, attention, root_input)
+        else:
+            self.make_attention_output_proj(layer_id, attention, root_input)
 
     def make_sparse_mrope_projections(self, layer_id, attention, cos_cache, sin_cache):
         """Normalize and rotate current Q/K using all three coordinate streams."""

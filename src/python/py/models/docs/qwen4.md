@@ -12,6 +12,8 @@ Qwen3.8 builders live in the [`builders/qwen4/`](../builders/qwen4/) package. Th
 
 Component loaders remain in `loaders/`. Shared standard-ONNX decompositions are registered from `builders/expansions/standard.py`; model-specific graph emission remains in the owning builder.
 
+Non-paged CUDA sparse attention emits Q/K normalization, rotary inputs and the pre-sigmoid output gate directly on `DynamicSparseAttention`, using the fused `output_gate` ABI from ORT #34462. The shared output projection consumes that gated result without a second Sigmoid/Mul. Paged attention and other providers retain their separate output gate. Clean package export does not rewrite legacy attention graphs.
+
 ## Index Sharing
 
 Paged MTP graphs declare index-sharing inputs and outputs during initialization. Sparse attention emits the projection-row Gather, index merge, packed indexer, and status output directly. Index sharing is not a separate graph or a conversion pass over a serialized model.
