@@ -17,7 +17,7 @@ namespace Generators {
 // A mirror may be rewritten only once the upload that reads it has run. A small upload carries its bytes in the launch; a
 // larger one is read from the mirror when the device reaches it, which can be well after the host queued it. A drafter whose
 // steps end in a synchronizing read-back drains its uploads there and keeps one mirror per tensor. One that proposes for a
-// request after the other without waiting for the device (the multi-slot engine of qwen38_flash_graph drafts slot after slot)
+// request after the other without waiting for the device (the multi-slot engine of qwen4_graph drafts slot after slot)
 // must not: the second proposal would rewrite the mirror the first is still being uploaded from and hand it another request's
 // block table. It takes a fresh mirror per upload instead, which a device that recycles mirrors only after their upload has
 // run (DeviceInterface::RecyclesHostMirrorsAfterUpload) hands out again once it is safe, without waiting for the device.

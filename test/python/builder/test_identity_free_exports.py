@@ -10,7 +10,7 @@ import onnxruntime as ort
 import pytest
 
 from models.builders.base import Model
-from models.builders.qwen3_8 import Qwen4ExpGraphModel
+from models.builders.qwen4 import Qwen4ExpGraphModel
 
 
 def test_model_builder_does_not_emit_identity_nodes():
