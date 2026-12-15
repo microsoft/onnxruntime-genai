@@ -3112,8 +3112,8 @@ def _prepare_procedural_base_assets(
         dflash_arch = gb.DFlashArchSpec.from_hf_dir(dflash_dir)
     # Fail before any bank is linked or built when the INT8 K/V cache has no calibrated scales.
     kv_scales = gb.load_calibrated_kv_scales(kv_scale_file, arch=arch)
-    target_rows = capacity.positional_rows if capacity else 262144
-    draft_rows = capacity.positional_rows if capacity else 262148
+    position_capacity = capacity if capacity is not None else ContextCapacity(DEFAULT_MAX_CONTEXT_LENGTH)
+    target_rows = draft_rows = position_capacity.positional_rows
     positions = position_config(
         rope_config, target_rows, draft_rows, capacity, dflash_rope_theta=dflash_arch.rope_theta
     )

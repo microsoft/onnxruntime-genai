@@ -450,6 +450,11 @@ attention scaling. QSA tables duplicate the target's 32 columns to 64.
 Coverage includes verification and speculative lookahead. DFlash2 uses its own
 standard RoPE (head 128, theta 10000), computed in FP64 then converted to FP32
 and BF16. It receives the extended row count, **not target YaRN scaling**.
+Default 256K procedural exports also reserve the 16 lookahead rows for both
+graphs without changing the configured context length or cache layout. Older
+exports may have only 256K target rotary rows and fail validation near the end
+of a full-context decode. Rebuild those exports from the checkpoints or verified
+weight banks; converting or cleaning an existing graph does not add the rows.
 
 `--cache-layout fixed` constructs numeric cache dimensions directly and emits
 only the selected target, `model_1m.onnx` for this example. The config explicitly

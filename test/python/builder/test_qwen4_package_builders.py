@@ -3041,7 +3041,8 @@ def test_offline_bank_reuse_preserves_fingerprints_and_rejects_unverifiable_chec
     stub_graph = helper.make_model(helper.make_graph([], "g", [], []))
     monkeypatch.setattr(pkg, "validate_reused_positions", lambda *_: None)
     monkeypatch.setattr(gb, "load_calibrated_kv_scales", lambda *_, **__: None)
-    monkeypatch.setattr(gb, "build_reused_position_tables", lambda *_, **__: None)
+    context_length = 256
+    monkeypatch.setattr(pkg, "DEFAULT_MAX_CONTEXT_LENGTH", context_length)
     monkeypatch.setattr(gb, "write_weights_pool_txt", lambda *_: None)
     for name in ("build_embedding_model_proto", "build_dflash2_model_proto", "build_target_model_proto"):
         monkeypatch.setattr(gb, name, lambda *_, **__: stub_graph)
@@ -3051,6 +3052,11 @@ def test_offline_bank_reuse_preserves_fingerprints_and_rejects_unverifiable_chec
     metadata = json.loads((out / "bank_metadata.json").read_text())
     assert metadata["checkpoint_fingerprint"] == "recorded-target"
     assert metadata["dflash_checkpoint_fingerprint"] == "recorded-drafter"
+    # Default exports keep a full verify window and additional positional lookahead at the context limit.
+    locations, _ = gb.load_bank_metadata_from_dir(out)
+    positions = builders.rope.validate_reused_positions(out, locations)
+    assert positions["capacity"] is None  # The extra rows do not opt into an explicit cache layout.
+    assert positions["target_rows"] == positions["draft_rows"] == context_length + 16
 
     before = snapshot(out)
     with pytest.raises(ValueError, match="Cannot verify checkpoint supplied with --hf-dir"):
