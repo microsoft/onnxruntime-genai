@@ -11,7 +11,7 @@ struct InputIDs {
 };
 
 struct DefaultInputIDs : InputIDs {
-  DefaultInputIDs(State& state);
+  DefaultInputIDs(State& state, const char* name = nullptr);
   DefaultInputIDs(const DefaultInputIDs&) = delete;
   DefaultInputIDs& operator=(const DefaultInputIDs&) = delete;
 

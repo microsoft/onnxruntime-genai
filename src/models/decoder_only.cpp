@@ -93,6 +93,9 @@ std::unique_ptr<State> DecoderOnly_Model::CreateState(DeviceSpan<int32_t> sequen
   if (cpu_embedding_) {
     throw std::runtime_error("Decoder-only CPU embedding requires Engine rather than Generator.");
   }
+  if (config_->model.type == "inkling2_loop_text" || config_->model.type == "inkling2_text") {
+    throw std::runtime_error("Inkling2 models require Engine rather than Generator.");
+  }
   return std::make_unique<DecoderOnly_State>(*this, sequence_lengths_unk, params);
 }
 

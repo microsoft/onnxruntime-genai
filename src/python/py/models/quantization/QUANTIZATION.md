@@ -108,7 +108,7 @@ For now, the QMoE quantizer helper is carried in onnxruntime-genai and mirrored 
 Upgrades the last MatMul (e.g. `/lm_head/MatMul`). The LM head is the single largest weight and is output-sensitive, so `int8` here costs ~0.27 GiB but is cheap relative to the body. Combinable with any base method.
 
 ### `mixed_layers` (legacy `k_quant_mixed`)
-Promotes the most quantization-sensitive MatMuls, following llama.cpp's mixed strategy: for the first and last eighth of layers, plus every third layer, the `attn/qkv_proj`, `attn/v_proj`, and `mlp/down_proj` MatMuls are upgraded. Qwen3.5/3.8 keeps Q/K/V separate in those layers so only `v_proj` is upgraded.
+Promotes the most quantization-sensitive MatMuls, following llama.cpp's mixed strategy: for the first and last eighth of layers, plus every third layer, the `attn/qkv_proj`, `attn/v_proj`, and `mlp/down_proj` MatMuls are upgraded, and for LFM2/LFM3 conv layers the `conv/in_proj` and `conv/out_proj` MatMuls. Qwen3.5/3.8 keeps Q/K/V separate in those layers so only `v_proj` is upgraded.
 
 ### `linear_attn` (legacy `k_quant_linear`)
 For hybrid attention models (e.g. Qwen3.5), promotes the linear-attention projections (`in_proj_*`, `out_proj`) and their MLP (`gate_proj`, `up_proj`, `down_proj`). Linear-attention recurrence accumulates quantization error across the sequence (no softmax normalization), so a higher-precision quant type helps there.

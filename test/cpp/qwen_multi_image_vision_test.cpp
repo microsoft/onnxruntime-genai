@@ -2,10 +2,12 @@
 // Licensed under the MIT License.
 
 #include <array>
+#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -198,6 +200,68 @@ TEST(QwenVisionMultiImageTest, RejectsOverflowingPaddedPatchViews) {
   EXPECT_THROW(temporal_layout.ImagePatchCount(8, 2, 2), std::runtime_error);
   const Generators::QwenPatchLayout stride_layout{.padded_image_stride = max / 2 + 1};
   EXPECT_THROW(stride_layout.ImagePatchOffset(2, 0), std::runtime_error);
+}
+
+// Two images of different sizes cannot be batched by the vision encoder, so QwenVisionState::Run
+// slices pixel_values, image_grid_thw and image_features per image. On the CUDA plugin EP that path
+// used to abort the process ("Invalid memory type: -1"), and it handed the session GPU feature
+// pointers described as host memory. This needs a CUDA-targeted Qwen-VL package, so it only runs when
+// ORT_GENAI_QWEN_VL_CUDA_MODEL_PATH points at one.
+//
+// Limitation: through the public API this proves the per-image path runs without aborting and is
+// deterministic; it cannot compare image_features against single-image runs. Doing that, which would
+// also catch a wrong output offset, needs a test hook that exposes QwenVisionState's features.
+TEST(QwenVisionMultiImageTest, CudaMixedSizeImagesRunPerImagePath) {
+  const char* cuda_model_path = std::getenv("ORT_GENAI_QWEN_VL_CUDA_MODEL_PATH");
+  if (!cuda_model_path || !*cuda_model_path) {
+    GTEST_SKIP() << "Set ORT_GENAI_QWEN_VL_CUDA_MODEL_PATH to a Qwen-VL package that targets the CUDA plugin EP.";
+  }
+
+  const std::array<std::string, 2> image_path_storage{
+      std::string(MODEL_PATH) + "../images/australia.jpg",
+      std::string(MODEL_PATH) + "../images/landscape.jpg",
+  };
+  const std::array<const char*, 2> image_paths{image_path_storage[0].c_str(), image_path_storage[1].c_str()};
+
+  auto model = OgaModel::Create(cuda_model_path);
+  auto processor = OgaMultiModalProcessor::Create(*model);
+  auto images = OgaImages::Load(image_paths);
+
+  const char* prompt =
+      "<|vision_start|><|image_pad|><|vision_end|>"
+      "<|vision_start|><|image_pad|><|vision_end|>"
+      "Describe these images";
+
+  // Generate greedily so that two runs of the same prompt must agree.
+  auto generate = [&](std::vector<int32_t>& tokens) {
+    auto inputs = processor->ProcessImages(prompt, images.get());
+
+    // The per-image path only runs when the images have different grids; make sure these do.
+    auto grid = inputs->Get("image_grid_thw");
+    const auto shape = grid->Shape();
+    ASSERT_EQ(shape.size(), 2U);
+    ASSERT_EQ(shape[0], 2);
+    ASSERT_EQ(shape[1], 3);
+    const auto* grid_data = static_cast<const int64_t*>(grid->Data());
+    ASSERT_FALSE(grid_data[0] == grid_data[3] && grid_data[1] == grid_data[4] && grid_data[2] == grid_data[5])
+        << "Test images must have different grid sizes to exercise per-image slicing";
+
+    auto params = OgaGeneratorParams::Create(*model);
+    params->SetSearchOption("max_length", 1024);
+    auto generator = OgaGenerator::Create(*model, *params);
+    generator->SetInputs(*inputs);
+    for (int step = 0; step < 8 && !generator->IsDone(); ++step) {
+      generator->GenerateNextToken();
+      const auto next = generator->GetNextTokens();
+      tokens.insert(tokens.end(), next.begin(), next.end());
+    }
+  };
+
+  std::vector<int32_t> first, second;
+  ASSERT_NO_THROW(generate(first));
+  ASSERT_NO_THROW(generate(second));
+  EXPECT_FALSE(first.empty());
+  EXPECT_EQ(first, second);
 }
 
 TEST(QwenVisionMultiImageTest, RejectsOverflowingAggregateGridCount) {

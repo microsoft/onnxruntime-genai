@@ -323,6 +323,24 @@ OgaResult* OGA_API_CALL OgaLoadImagesFromBuffers(const void** image_data, const 
   OGA_CATCH
 }
 
+OgaResult* OGA_API_CALL OgaLoadImagesFromPixels(const void** pixel_data, const size_t* pixel_data_sizes,
+                                                const uint32_t* widths, const uint32_t* heights,
+                                                const size_t* row_strides, size_t count, const char* pixel_format,
+                                                OgaImages** images) {
+  OGA_TRY
+  if (!images)
+    throw std::invalid_argument("images must not be null");
+  *images = nullptr;
+  if (!pixel_data || !pixel_data_sizes || !widths || !heights || !row_strides)
+    throw std::invalid_argument("Pixel data, sizes, widths, heights and row strides must not be null");
+  // Extensions checks the format name with the rest of the input.
+  *images = ReturnUnique<OgaImages>(Generators::LoadImagesFromPixels(
+      {pixel_data, count}, {pixel_data_sizes, count}, {widths, count}, {heights, count}, {row_strides, count},
+      pixel_format));
+  return nullptr;
+  OGA_CATCH
+}
+
 OgaResult* OGA_API_CALL OgaLoadAudio(const char* audio_path, OgaAudios** audios) {
   OGA_TRY
   const std::vector<const char*> audio_paths_vector{audio_path};
@@ -1394,7 +1412,7 @@ OgaResult* OGA_API_CALL OgaTokenizerStreamReset(OgaTokenizerStream* stream) {
 
 OgaResult* OGA_API_CALL OgaCreateTensorFromBuffer(void* data, const int64_t* shape_dims, size_t shape_dims_count, OgaElementType element_type, OgaTensor** out) {
   OGA_TRY
-  auto p_memory_info = OrtMemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeCPU);
+  auto p_memory_info = OrtMemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeDefault);
   auto ort_element_type = static_cast<ONNXTensorElementDataType>(element_type);
   size_t byte_count = Ort::SizeOf(ort_element_type);
   if (shape_dims_count > 0 && shape_dims == nullptr)

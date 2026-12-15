@@ -9,12 +9,25 @@
 #include <string_view>
 
 #include "config.h"
+#include "smartptrs.h"
 
 namespace Generators {
 
 struct DeviceInterface;
 
 void ApplyRuntimeProfileForSelectedDevice(Config& config, DeviceInterface& device);
+
+struct RuntimeProfileDeviceMemory {
+  uint64_t total_bytes{};
+  std::optional<uint64_t> free_bytes;  // unset when unknown
+};
+
+// Derives the device memory facts for runtime profile selection from the device's reported free/total memory and, when
+// the device has one, its dedicated memory. Cap both facts by the dedicated total and local availability, even when
+// the totals agree. Reported usage may span local and shared memory, so free memory stays unknown if local availability
+// is unknown.
+RuntimeProfileDeviceMemory ResolveRuntimeProfileDeviceMemory(
+    size_t free_bytes, size_t total_bytes, const std::optional<DedicatedDeviceMemory>& dedicated) noexcept;
 
 // The memory bounds that the cgroup v2 hierarchy puts on the calling process.
 struct CgroupMemoryLimits {
@@ -43,6 +56,10 @@ struct HostMemoryReadings {
 // process may use.
 void ResolveHostMemoryFacts(const HostMemoryReadings& readings, std::optional<uint64_t>& effective_host_bytes,
                             std::optional<uint64_t>& available_host_bytes) noexcept;
+
+// Queries physical and (on Linux) cgroup-v2-bounded host memory facts for the calling process.
+void QueryHostMemoryFacts(std::optional<uint64_t>& effective_host_bytes,
+                          std::optional<uint64_t>& available_host_bytes) noexcept;
 
 enum class HostFileStatus {
   kRead,        // `HostFile::text` holds the content

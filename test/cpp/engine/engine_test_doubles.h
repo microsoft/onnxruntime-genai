@@ -670,9 +670,11 @@ struct CountingCudaDeviceState {
   size_t device_id_queries{};
   size_t total_memory_bytes{};
   std::optional<size_t> free_memory_bytes;
+  std::optional<DedicatedDeviceMemory> dedicated_memory;
   std::optional<bool> is_integrated{false};
   int device_id{};
   bool fail_memory_query{};
+  size_t host_argmax_calls{};
   std::vector<int> argmax_rows;
 };
 
@@ -761,12 +763,18 @@ struct CountingCudaDevice final : DeviceInterface {
     free_bytes = state->free_memory_bytes.value_or(state->total_memory_bytes);
     total_bytes = state->total_memory_bytes;
   }
+  std::optional<DedicatedDeviceMemory> GetDedicatedMemoryInfo() noexcept override { return state->dedicated_memory; }
   std::optional<bool> GetIsIntegrated(std::string& error) override {
     ++state->integrated_queries;
     if (!state->is_integrated) {
       error = "test integrated-device query failed";
     }
     return state->is_integrated;
+  }
+
+  bool ArgMax(const void*, ONNXTensorElementDataType, int, int, int32_t*) override {
+    ++state->host_argmax_calls;
+    return false;
   }
 
   bool ArgMaxDevice(const void* logits, ONNXTensorElementDataType logits_type,

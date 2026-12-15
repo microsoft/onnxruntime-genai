@@ -9,6 +9,14 @@
 
 namespace Generators {
 
+void ValidateLogitsType(ONNXTensorElementDataType type) {
+  if (type != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT &&
+      type != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 &&
+      type != ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16) {
+    throw std::runtime_error("Logits output must use float32, float16, or bfloat16");
+  }
+}
+
 Logits::Logits(State& state)
     : state_{state},
       shape_{static_cast<int64_t>(state_.params_->BatchBeamSize()), 0,
@@ -16,6 +24,8 @@ Logits::Logits(State& state)
       type_{model_.session_info_.GetOutputDataType(
           state_.params_->mtp_use_graph_tokens ? model_.config_->model.decoder.outputs.greedy_token_ids
                                                : model_.config_->model.decoder.outputs.logits)} {
+  if (!state_.params_->mtp_use_graph_tokens)
+    ValidateLogitsType(type_);
   auto* device = state_.params_->mtp_use_graph_tokens ? GetDeviceInterface(DeviceType::CPU) : model_.p_device_logits_;
   output_raw_ = std::make_unique<Tensor>(device, type_);
 

@@ -133,6 +133,8 @@ def test_cpu_embedding_engine_synthetic(tmp_path, device, monkeypatch):
         max_position_embeddings=128,
         architectures=["LlamaForCausalLM"],
     )
+    if getattr(builder_config, "rope_scaling", None) is None:
+        builder_config.rope_scaling = {}
     builder = Model(
         builder_config,
         ir.DataType.FLOAT16,
@@ -190,6 +192,146 @@ def test_cpu_embedding_engine_synthetic(tmp_path, device, monkeypatch):
 
     expected = run(original)
     assert run(exported) == expected
+
+    if device == "cuda":
+        initial_gpu_embedding = os.environ.get("ORTGENAI_GPU_EMBEDDING")
+        logs = []
+        og.set_log_callback(logs.append)
+        og.set_log_options(enabled=True, warning=True, graph_capture=True)
+
+        def stream_tokens(engine):
+            buffer = engine.create_event_buffer(8)
+            requests = []
+            for prompt in ([5, 9, 13], [7, 2, 20, 4]):
+                request = engine.create_request()
+                turn = og.TurnOptions(request)
+                turn.set_max_generated_tokens(16)
+                request.begin_turn(np.asarray(prompt, dtype=np.int32), turn)
+                requests.append(request)
+            streams = {request: [] for request in requests}
+            while engine.has_pending_requests():
+                for event in engine.run(buffer):
+                    assert not (event.flags & og.EngineEventFlags.FAILED), event.error_code
+                    if event.flags & og.EngineEventFlags.TOKEN:
+                        streams[event.request].append(event.token)
+            tokens = [streams[request] for request in requests]
+            for request in requests:
+                request.close()
+            return tokens
+
+        try:
+            # The in-memory embedding graph differs from the package file: it reverses the table.
+            memory_graph = onnx.load(exported / embedding.filename)
+            table = next(init for init in memory_graph.graph.initializer if list(init.dims) == [64, 1])
+            table.CopyFrom(onnx.numpy_helper.from_array(onnx.numpy_helper.to_array(table)[::-1].copy(), table.name))
+            memory_bytes = memory_graph.SerializeToString()
+            reversed_package = tmp_path / "reversed"
+            shutil.copytree(exported, reversed_package)
+            (reversed_package / embedding.filename).write_bytes(memory_bytes)
+            monkeypatch.setenv("ORTGENAI_GPU_EMBEDDING", "0")
+            expected_reversed = run(reversed_package)[0]
+            assert expected_reversed != expected[0]
+
+            logs.clear()
+            model_data = np.frombuffer(memory_bytes, dtype=np.uint8).copy()
+            deferred_config = og.Config(str(exported))
+            deferred_config.clear_providers()
+            deferred_config.append_provider("cuda")
+            deferred_config.add_model_data(embedding.filename, model_data)
+            deferred_model = og.Model(deferred_config)
+            assert not any("Prefaulting CPU embedding" in line for line in logs)
+            model_data[:] = 0  # The initial graph buffer is no longer valid for deferred session creation.
+            monkeypatch.setenv("ORTGENAI_GPU_EMBEDDING", "1")
+            deferred_engine = og.Engine(deferred_model)
+            # Promotion would reload the package file, so the in-memory graph keeps serving on CPU.
+            assert any("Embedding graph was supplied in memory" in line for line in logs)
+            assert not any("Embedding session placed on CUDA" in line for line in logs)
+            assert any("Prefaulting CPU embedding" in line for line in logs)
+            assert stream_tokens(deferred_engine) == expected_reversed
+            del deferred_engine, deferred_model, deferred_config
+            gc.collect()
+
+            logs.clear()
+            monkeypatch.delenv("ORTGENAI_GPU_EMBEDDING")
+            budget_config = og.Config(str(exported))
+            budget_config.clear_providers()
+            budget_config.append_provider("cuda")
+            budget_config.overlay(json.dumps({"engine": {"dynamic_batching": {
+                "device_memory_budget_bytes": 256 * 1024 * 1024,
+                "device_memory_headroom_bytes": 32 * 1024 * 1024,
+            }}}))
+            budget_model = og.Model(budget_config)
+            assert not any("Prefaulting CPU embedding" in line for line in logs)
+            budget_engine = og.Engine(budget_model)
+            assert any("device=CPU" in line and "budgeted=1" in line for line in logs)
+            assert any("Prefaulting CPU embedding" in line for line in logs)
+            assert not any("Embedding session placed on CUDA" in line for line in logs)
+            del budget_engine, budget_model, budget_config
+            gc.collect()
+
+            logs.clear()
+            monkeypatch.setenv("ORTGENAI_GPU_EMBEDDING", "1")
+            profile_cg_config = og.Config(str(exported))
+            profile_cg_config.clear_providers()
+            profile_cg_config.append_provider("cuda")
+            profile_cg_config.overlay(json.dumps({
+                "runtime_profiles": [{
+                    "id": "profile-ep-cuda-graph",
+                    "eligibility": {"minimum_total_device_memory_bytes": 1},
+                    "overlay": {"model": {"decoder": {"session_options": {"ep.cuda.enable_cuda_graph": "1"}}}},
+                }]
+            }))
+            profile_cg_model = og.Model(profile_cg_config)
+            profile_cg_engine = og.Engine(profile_cg_model)
+            assert any("Embedding session placed on CUDA" in line for line in logs)
+            buf_cg = profile_cg_engine.create_event_buffer(8)
+            reqs_cg = []
+            for prompt in ([5, 9, 13], [7, 2, 20, 4]):
+                r_cg = profile_cg_engine.create_request()
+                t_cg = og.TurnOptions(r_cg)
+                t_cg.set_max_generated_tokens(16)
+                r_cg.begin_turn(np.asarray(prompt, dtype=np.int32), t_cg)
+                reqs_cg.append(r_cg)
+            streams_cg = {r_cg: [] for r_cg in reqs_cg}
+            while profile_cg_engine.has_pending_requests():
+                for ev_cg in profile_cg_engine.run(buf_cg):
+                    assert not (ev_cg.flags & og.EngineEventFlags.FAILED), ev_cg.error_code
+                    if ev_cg.flags & og.EngineEventFlags.TOKEN:
+                        streams_cg[ev_cg.request].append(ev_cg.token)
+            assert [streams_cg[r_cg] for r_cg in reqs_cg] == expected[0]
+            assert any("graph id " in line for line in logs)
+            for r_cg in reqs_cg:
+                r_cg.close()
+            del buf_cg, profile_cg_engine, profile_cg_model, profile_cg_config, reqs_cg, streams_cg
+            gc.collect()
+
+            logs.clear()
+            monkeypatch.setenv("ORTGENAI_GPU_EMBEDDING", "0")
+            fallback_config = og.Config(str(exported))
+            fallback_config.clear_providers()
+            fallback_config.append_provider("cuda")
+            fallback_model = og.Model(fallback_config)
+            embedding_path = exported / embedding.filename
+            saved_graph = embedding_path.read_bytes()
+            embedding_path.unlink()
+            try:
+                monkeypatch.setenv("ORTGENAI_GPU_EMBEDDING", "1")
+                fallback_engine = og.Engine(fallback_model)
+                assert any("GPU embedding load failed" in line for line in logs)
+                assert any("Prefaulting CPU embedding" in line for line in logs)
+                del fallback_engine
+            finally:
+                embedding_path.write_bytes(saved_graph)
+            del fallback_model, fallback_config
+            gc.collect()
+        finally:
+            og.set_log_options(enabled=False, warning=False, graph_capture=False)
+            og.set_log_callback(None)
+            if initial_gpu_embedding is None:
+                monkeypatch.delenv("ORTGENAI_GPU_EMBEDDING", raising=False)
+            else:
+                monkeypatch.setenv("ORTGENAI_GPU_EMBEDDING", initial_gpu_embedding)
+
     vision_config = og.Config(str(exported))
     vision_config.clear_providers()
     if device == "cuda":

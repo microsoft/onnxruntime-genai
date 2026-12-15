@@ -123,6 +123,7 @@ class PagedCacheReservation {
     return adopted_blocks_;
   }
   size_t RequiredBlockTableColumns() const;
+  size_t MaxStepTouchedBlockEnd(std::span<const void* const> request_ids) const;
   const std::vector<PagedCacheReservationDelta>& Deltas() const { return deltas_; }
 
   void FillBlockTable(std::span<const void* const> request_ids,

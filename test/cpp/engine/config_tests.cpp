@@ -21,12 +21,38 @@
 
 #include "config.h"
 #include "engine_test_doubles.h"
+#include "json.h"
+#include "ep/cuda/dedicated_memory.h"
 #include "models/model_type.h"
 #include "models/runtime_profiles.h"
 #include "models/session_options.h"
 #include "scoped-environment-variable.h"
 
 namespace Generators::test {
+
+TEST(ConfigTest, LimitsJsonNestingDepth) {
+  struct RecursiveElement : JSON::Element {
+    void OnValue(std::string_view, JSON::Value) override {}
+    Element& OnArray(std::string_view) override { return *this; }
+    Element& OnObject(std::string_view) override { return *this; }
+  } element;
+
+  const auto nested_array = [](size_t depth) {
+    return std::string(depth, '[') + "null" + std::string(depth, ']');
+  };
+  const auto nested_object = [](size_t depth) {
+    std::string json;
+    for (size_t i = 0; i < depth; ++i)
+      json += R"({"value":)";
+    json += "null";
+    json.append(depth, '}');
+    return json;
+  };
+  EXPECT_NO_THROW(JSON::Parse(element, nested_array(64)));
+  EXPECT_THROW(JSON::Parse(element, nested_array(65)), std::runtime_error);
+  EXPECT_NO_THROW(JSON::Parse(element, nested_object(64)));
+  EXPECT_THROW(JSON::Parse(element, nested_object(65)), std::runtime_error);
+}
 
 TEST(ConfigTest, ParsesDeterministicCompute) {
   Config config;
@@ -112,6 +138,23 @@ TEST(ConfigTest, ParsesSelectedLogitsInput) {
   OverlayConfig(config, R"({"model":{"decoder":{"inputs":{"logits_indices":"selected_rows"}}}})");
 
   EXPECT_EQ(config.model.decoder.inputs.logits_indices, "selected_rows");
+}
+
+TEST(ConfigTest, ParsesRuntimeKvCacheFormatAndRejectsDeferredOffloadSettings) {
+  Config config;
+  OverlayConfig(config, R"({"model":{"decoder":{"kv_cache":{"format":{
+      "preset":"k8v4","strict":false,"overrides":[{"layers":[3],"v":{"dtype":"fp16"}}]}}}}})");
+  ASSERT_TRUE(config.model.decoder.kv_cache.has_value());
+  EXPECT_EQ(config.model.decoder.kv_cache->format.preset, "k8v4");
+  EXPECT_FALSE(config.model.decoder.kv_cache->format.strict);
+  ASSERT_EQ(config.model.decoder.kv_cache->format.overrides.size(), 1u);
+  EXPECT_EQ(config.model.decoder.kv_cache->format.overrides[0].layers, std::vector<int>{3});
+  EXPECT_EQ(config.model.decoder.kv_cache->format.overrides[0].v.dtype, "fp16");
+
+  // Host-tiered offload has no runtime consumer yet, so its settings are not part of the public config.
+  Config offload;
+  EXPECT_THROW(OverlayConfig(offload, R"({"model":{"decoder":{"kv_cache":{"offload":{"mode":"off"}}}}})"),
+               std::exception);
 }
 
 TEST(ConfigTest, ParsesRotaryHistoryAndIndexerCompressionMetadata) {
@@ -265,6 +308,72 @@ TEST(ConfigTest, RuntimeProfileUsesBaseWhenNoRangeMatches) {
   EXPECT_EQ(*config.engine.dynamic_batching->num_blocks, 32u);
 }
 
+TEST(ConfigTest, RuntimeProfileSwitchesPrecisionDependentGraphFilenames) {
+  Config config;
+  OverlayConfig(config, R"({
+    "model":{"decoder":{"filename":"model.onnx"},
+             "embedding":{"filename":"embedding_fp16.onnx"},
+             "dflash2":{"filename":"dflash2_fp16.onnx"}},
+    "runtime_profiles":[{
+      "id":"int8-kv","eligibility":{"minimum_total_device_memory_bytes":100},
+      "overlay":{"model":{"decoder":{"filename":"model_int8kv.onnx"},
+                          "embedding":{"filename":"embedding.onnx"},
+                          "dflash2":{"filename":"dflash2.onnx"}}}
+    }]
+  })");
+  ApplyRuntimeProfile(config, 99);
+  EXPECT_EQ(config.model.embedding.filename, "embedding_fp16.onnx");
+  EXPECT_EQ(config.model.dflash2.filename, "dflash2_fp16.onnx");
+  ApplyRuntimeProfile(config, 100);
+  EXPECT_EQ(config.model.decoder.filename, "model_int8kv.onnx");
+  EXPECT_EQ(config.model.embedding.filename, "embedding.onnx");
+  EXPECT_EQ(config.model.dflash2.filename, "dflash2.onnx");
+}
+
+TEST(ConfigTest, RuntimeProfileAppliesDecoderKvCacheOverlayAndRejectsScalesFile) {
+  Config config;
+  OverlayConfig(config, R"({
+    "model":{"decoder":{"filename":"model_int8kv.onnx"}},
+    "runtime_profiles":[{
+      "id":"gpu-32g-fp16kv","eligibility":{"minimum_total_device_memory_bytes":32212254720},
+      "overlay":{"model":{"decoder":{"kv_cache":{"format":{"preset":"fp16"}}}}}
+    }]
+  })");
+
+  ApplyRuntimeProfile(config, 25769803776ULL);
+  EXPECT_FALSE(config.model.decoder.kv_cache.has_value());
+
+  ApplyRuntimeProfile(config, 34359738368ULL);
+  ASSERT_TRUE(config.model.decoder.kv_cache.has_value());
+  EXPECT_EQ(config.model.decoder.kv_cache->format.preset, "fp16");
+
+  Config bad_config;
+  EXPECT_THROW(
+      OverlayConfig(bad_config, R"({"model":{"decoder":{"kv_cache":{"format":{"scales_file":"scales.safetensors"}}}}})"),
+      std::exception);
+}
+
+TEST(ConfigTest, RuntimeProfileGraphFilenameOverridesAreValidated) {
+  for (const auto* component : {"embedding", "dflash2"}) {
+    for (const auto* filename : {"", "../outside.onnx", "/absolute.onnx"}) {
+      Config config;
+      const std::string overlay = std::string{R"({"runtime_profiles":[{
+        "id":"invalid","eligibility":{"minimum_total_device_memory_bytes":0},
+        "overlay":{"model":{")"} + component +
+                                  R"(":{"filename":")" + filename + R"("}}}}]})";
+      EXPECT_THROW(OverlayConfig(config, overlay), std::exception);
+      EXPECT_TRUE(config.runtime_profiles.empty());
+    }
+    Config config;
+    const std::string overlay = std::string{R"({"runtime_profiles":[{
+      "id":"component-only","eligibility":{"minimum_total_device_memory_bytes":0},
+      "overlay":{"model":{")"} + component +
+                                R"(":{"filename":"variant.onnx"}}}}]})";
+    EXPECT_NO_THROW(OverlayConfig(config, overlay));
+    EXPECT_NO_THROW(ApplyRuntimeProfile(config, 0));
+  }
+}
+
 namespace {
 
 constexpr const char* kForcedRuntimeProfileConfig = R"({
@@ -319,6 +428,37 @@ TEST(ConfigTest, RuntimeProfileEnvOverrideIgnoredWhenEmptyOrUnset) {
 
     EXPECT_EQ(*config.engine.dynamic_batching->num_blocks, 128u);
   }
+}
+
+TEST(ConfigTest, RuntimeProfileEnvNoneSkipsAutomaticSelection) {
+  Config config;
+  OverlayConfig(config, kForcedRuntimeProfileConfig);
+
+  ScopedEnvironmentVariable forced{"ORTGENAI_ENABLE_RUNTIME_PROFILE", "none"};
+  ApplyRuntimeProfile(config, kDatacenterTotalDeviceMemoryBytes);
+
+  EXPECT_EQ(*config.engine.dynamic_batching->num_blocks, 32u);
+}
+
+TEST(ConfigTest, RuntimeProfileEnvNoneSelectsAProfileNamedNone) {
+  Config config;
+  OverlayConfig(config, R"({
+  "engine":{"dynamic_batching":{"num_blocks":32}},
+  "runtime_profiles":[
+    {"id":"none",
+     "eligibility":{"minimum_total_device_memory_bytes":0,
+                    "maximum_total_device_memory_bytes":25769803776},
+     "overlay":{"engine":{"dynamic_batching":{"num_blocks":24}}}},
+    {"id":"datacenter-gpu",
+     "eligibility":{"minimum_total_device_memory_bytes":85899345920},
+     "overlay":{"engine":{"dynamic_batching":{"num_blocks":128}}}}
+  ]
+})");
+
+  ScopedEnvironmentVariable forced{"ORTGENAI_ENABLE_RUNTIME_PROFILE", "none"};
+  ApplyRuntimeProfile(config, kDatacenterTotalDeviceMemoryBytes);
+
+  EXPECT_EQ(*config.engine.dynamic_batching->num_blocks, 24u);
 }
 
 TEST(ConfigTest, Dflash2SnapshotsDefaultToOneAndAllowZeroOrLargerPools) {
@@ -1466,6 +1606,78 @@ TEST(ConfigTest, FreeMemoryAndIntegratedConditionsMatchTogether) {
   }
 }
 
+TEST(ConfigTest, RuntimeProfileUsesDedicatedDeviceMemoryOnlyWhenItsAvailabilityIsKnown) {
+  // A combined total that counts shared system memory, a smaller dedicated total, and how the selection reads them.
+  struct Case {
+    const char* name;
+    size_t combined_total;
+    size_t combined_free;
+    std::optional<DedicatedDeviceMemory> dedicated;
+    uint64_t expected_total;
+    std::optional<uint64_t> expected_free;
+  };
+  const std::vector<Case> cases = {
+      {"no dedicated memory reported", 200, 150, std::nullopt, 200, 150},
+      {"zero dedicated total", 200, 150, DedicatedDeviceMemory{0, 10}, 200, 150},
+      {"equal totals still use the local budget", 100, 60, DedicatedDeviceMemory{100, 5}, 100, 5},
+      {"dedicated total above CUDA total", 100, 60, DedicatedDeviceMemory{200, 5}, 100, 5},
+      {"CUDA free is the tighter bound", 100, 5, DedicatedDeviceMemory{100, 60}, 100, 5},
+      {"dedicated availability unknown", 200, 190, DedicatedDeviceMemory{100, std::nullopt}, 100, std::nullopt},
+      // The combined usage (150) exceeds the dedicated total, yet the dedicated memory still has room.
+      {"combined usage beyond the dedicated total", 200, 50, DedicatedDeviceMemory{100, 70}, 100, 50},
+      // The combined usage (10) is small, yet the dedicated memory is nearly full.
+      {"combined usage below the dedicated usage", 200, 190, DedicatedDeviceMemory{100, 5}, 100, 5},
+      {"dedicated availability above its total", 200, 190, DedicatedDeviceMemory{100, 150}, 100, 100},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.name);
+    const RuntimeProfileDeviceMemory memory =
+        ResolveRuntimeProfileDeviceMemory(c.combined_free, c.combined_total, c.dedicated);
+    EXPECT_EQ(memory.total_bytes, c.expected_total);
+    EXPECT_EQ(memory.free_bytes, c.expected_free);
+  }
+
+  Config config;
+  OverlayConfig(config, R"({
+    "engine":{"dynamic_batching":{"num_blocks":32}},
+    "runtime_profiles":[
+      {"id":"dedicated-headroom","eligibility":{"minimum_total_device_memory_bytes":100,
+        "maximum_total_device_memory_bytes":100,"minimum_free_device_memory_bytes":60},
+       "overlay":{"engine":{"dynamic_batching":{"num_blocks":64}}}},
+      {"id":"combined","eligibility":{"minimum_total_device_memory_bytes":101},
+       "overlay":{"engine":{"dynamic_batching":{"num_blocks":128}}}}
+    ]
+  })");
+  for (const auto& [dedicated, expected_blocks] : {
+           std::pair{std::optional<DedicatedDeviceMemory>{}, 128u},
+           std::pair{std::optional<DedicatedDeviceMemory>{DedicatedDeviceMemory{100, 70}}, 32u},
+           std::pair{std::optional<DedicatedDeviceMemory>{DedicatedDeviceMemory{100, 5}}, 32u},
+           std::pair{std::optional<DedicatedDeviceMemory>{DedicatedDeviceMemory{100, std::nullopt}}, 32u}}) {
+    auto candidate = config;
+    CountingCudaDevice device;
+    device.state->total_memory_bytes = 200;
+    device.state->free_memory_bytes = 50;
+    device.state->dedicated_memory = dedicated;
+    ApplyRuntimeProfileForSelectedDevice(candidate, device);
+    EXPECT_EQ(*candidate.engine.dynamic_batching->num_blocks, expected_blocks);
+  }
+}
+
+TEST(ConfigTest, DedicatedMemoryQueriesCudaNodesRatherThanNodeZero) {
+  std::vector<uint32_t> queried;
+  const auto query = [&](uint32_t node) -> std::optional<size_t> {
+    queried.push_back(node);
+    return node == 2 ? 80 : 40;
+  };
+  EXPECT_EQ(QueryCudaNodeMemory(1u << 2, query), 80u);
+  EXPECT_EQ(queried, (std::vector<uint32_t>{2}));
+  queried.clear();
+  EXPECT_EQ(QueryCudaNodeMemory((1u << 2) | (1u << 4), query), 40u);
+  EXPECT_EQ(queried, (std::vector<uint32_t>{2, 4}));
+  EXPECT_EQ(QueryCudaNodeMemory(1u << 2, [](uint32_t) -> std::optional<size_t> { return std::nullopt; }), std::nullopt);
+  EXPECT_EQ(QueryCudaNodeMemory(0, query), std::nullopt);
+}
+
 TEST(ConfigTest, RuntimeProfileLogsSelectedAndBaseWithObservedFacts) {
   Config config;
   OverlayConfig(config, R"({
@@ -1728,6 +1940,82 @@ TEST(ConfigTest, AppliesChunkSizeOnlyRuntimeProfileWithoutDynamicBatching) {
   ApplyRuntimeProfile(config, 1);
 
   EXPECT_EQ(config.search.chunk_size, 256u);
+}
+
+TEST(ConfigTest, RuntimeProfileEpCudaGraphUpdatesGraphCaptureState) {
+  constexpr const char* kProfileJson = R"({
+    "model":{
+      "decoder":{
+        "session_options":{
+          "provider_options":[{"cuda":{"enable_cuda_graph":"1"}}]
+        }
+      }
+    },
+    "runtime_profiles":[
+      {
+        "id":"low-vram-adaptive",
+        "eligibility":{"minimum_total_device_memory_bytes":1,"maximum_total_device_memory_bytes":16},
+        "overlay":{"model":{"decoder":{"session_options":{"ep.cuda.enable_cuda_graph":"0"}}}}
+      },
+      {
+        "id":"high-vram-static",
+        "eligibility":{"minimum_total_device_memory_bytes":17},
+        "overlay":{"model":{"decoder":{"session_options":{"ep.cuda.enable_cuda_graph":"1"}}}}
+      }
+    ]
+  })";
+
+  Config low_vram;
+  OverlayConfig(low_vram, kProfileJson);
+  low_vram.model.decoder.session_options.providers = {"cuda"};
+  ASSERT_TRUE(IsGraphCaptureEnabled(low_vram.model.decoder.session_options));
+  ApplyRuntimeProfile(low_vram, 12);
+  EXPECT_FALSE(IsGraphCaptureEnabled(low_vram.model.decoder.session_options));
+  EXPECT_EQ(GetCudaGraphProviderOption(low_vram.model.decoder.session_options), "0");
+
+  Config high_vram;
+  OverlayConfig(high_vram, kProfileJson);
+  high_vram.model.decoder.session_options.providers = {"cuda"};
+  // Even if base provider_options started at "0", profile "1" enables graph capture.
+  high_vram.model.decoder.session_options.provider_options[0].options[0].second = "0";
+  ASSERT_FALSE(IsGraphCaptureEnabled(high_vram.model.decoder.session_options));
+  ApplyRuntimeProfile(high_vram, 24);
+  EXPECT_TRUE(IsGraphCaptureEnabled(high_vram.model.decoder.session_options));
+
+  SetProviderOption(high_vram, "cuda", "enable_cuda_graph", "0");
+  EXPECT_FALSE(IsGraphCaptureEnabled(high_vram.model.decoder.session_options));
+  const auto& entries = high_vram.model.decoder.session_options.config_entries;
+  const auto graph_entry = std::find_if(entries.begin(), entries.end(), [](const auto& entry) {
+    return entry.first == "ep.cuda.enable_cuda_graph";
+  });
+  ASSERT_NE(graph_entry, entries.end());
+  EXPECT_EQ(graph_entry->second, "0");
+}
+
+TEST(ConfigTest, SyncCudaGraphProviderOptionFollowsLastConfigEntry) {
+  Config config;
+  OverlayConfig(config, R"({"model":{"decoder":{"session_options":{
+    "provider_options":[{"cuda":{"enable_cuda_graph":"1"}}]}}}})");
+  auto& session_options = config.model.decoder.session_options;
+  session_options.providers = {"cuda"};
+  EXPECT_FALSE(SyncCudaGraphProviderOption(session_options));
+  EXPECT_EQ(GetCudaGraphProviderOption(session_options), "1");
+
+  // A config entry overrides the provider option in IsGraphCaptureEnabled, so the provider option (all the
+  // provider-bridge CUDA EP reads) must follow the last entry before the EP is appended.
+  session_options.config_entries.emplace_back("ep.cuda.enable_cuda_graph", "1");
+  session_options.config_entries.emplace_back("ep.cuda.enable_cuda_graph", "0");
+  ASSERT_FALSE(IsGraphCaptureEnabled(session_options));
+  EXPECT_TRUE(SyncCudaGraphProviderOption(session_options));
+  EXPECT_EQ(GetCudaGraphProviderOption(session_options), "0");
+  EXPECT_FALSE(SyncCudaGraphProviderOption(session_options));
+
+  Config no_option;
+  OverlayConfig(no_option, R"({"model":{"decoder":{"session_options":{"provider_options":[{"cuda":{}}]}}}})");
+  EXPECT_EQ(GetCudaGraphProviderOption(no_option.model.decoder.session_options), std::nullopt);
+  no_option.model.decoder.session_options.config_entries.emplace_back("ep.cuda.enable_cuda_graph", "1");
+  EXPECT_TRUE(SyncCudaGraphProviderOption(no_option.model.decoder.session_options));
+  EXPECT_EQ(GetCudaGraphProviderOption(no_option.model.decoder.session_options), "1");
 }
 
 TEST(ConfigTest, RejectsRuntimeProfileMaxLengthOverride) {

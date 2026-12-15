@@ -4,6 +4,8 @@
 #include "session_options.h"
 
 #include <algorithm>
+#include <charconv>
+#include <cstdint>
 #include <functional>
 #include <unordered_map>
 
@@ -202,6 +204,90 @@ void AppendExecutionProviderV1(OrtSessionOptions& session_options,
                                           values.data(), keys.size());
 }
 
+void NormalizeSessionOptionsProviderNames(Config::SessionOptions& session_options) {
+  for (auto& provider : session_options.providers) {
+    provider = std::string(NormalizeProviderName(provider));
+  }
+  for (auto& provider_options : session_options.provider_options) {
+    provider_options.name = std::string(NormalizeProviderName(provider_options.name));
+  }
+}
+
+const Config::ProviderOptions* FindInitSessionProviderOptions(const Config& config,
+                                                              std::string_view provider_name) {
+  const auto normalized_provider = NormalizeProviderName(provider_name);
+  auto find_in_session_options = [&normalized_provider](
+                                     const Config::SessionOptions& options,
+                                     bool require_active_provider) -> const Config::ProviderOptions* {
+    if (require_active_provider) {
+      const bool is_active = std::any_of(
+          options.providers.begin(), options.providers.end(),
+          [&normalized_provider](const std::string& p) {
+            return NormalizeProviderName(p) == normalized_provider;
+          });
+      if (!is_active) {
+        return nullptr;
+      }
+    }
+    const auto it = std::find_if(
+        options.provider_options.begin(), options.provider_options.end(),
+        [&normalized_provider](const Config::ProviderOptions& po) {
+          return NormalizeProviderName(po.name) == normalized_provider;
+        });
+    return it != options.provider_options.end() ? &*it : nullptr;
+  };
+
+  if (const auto* decoder_options = find_in_session_options(
+          config.model.decoder.session_options, /*require_active_provider=*/true)) {
+    return decoder_options;
+  }
+  if (config.model.encoder.session_options.has_value()) {
+    return find_in_session_options(*config.model.encoder.session_options,
+                                   /*require_active_provider=*/false);
+  }
+  return nullptr;
+}
+
+DeviceInterface* ResolveSessionDevice(const Config::SessionOptions& session_options,
+                                      bool is_primary_session_options) {
+  std::vector<std::string> providers_list;
+  providers_list.reserve(session_options.providers.size() +
+                         (is_primary_session_options ? 0 : session_options.provider_options.size()));
+  for (const auto& provider : session_options.providers) {
+    providers_list.emplace_back(NormalizeProviderName(provider));
+  }
+  if (!is_primary_session_options) {
+    for (const auto& provider_options : session_options.provider_options) {
+      std::string normalized(NormalizeProviderName(provider_options.name));
+      if (std::find(providers_list.begin(), providers_list.end(), normalized) == providers_list.end()) {
+        providers_list.push_back(std::move(normalized));
+      }
+    }
+  }
+
+  DeviceInterface* device{};
+  for (const auto& provider : providers_list) {
+    DeviceInterface* candidate{};
+    if (provider == "AMDGPU") {
+      candidate = GetDeviceInterface(DeviceType::AMDGPU);
+    } else if (provider == "cuda") {
+      candidate = GetDeviceInterface(DeviceType::CUDA);
+    } else if (provider == "DML") {
+      candidate = GetDeviceInterface(DeviceType::DML);
+    } else if (provider == "NvTensorRtRtx") {
+      candidate = GetDeviceInterface(DeviceType::NvTensorRtRtx);
+    } else if (provider == "OpenVINO") {
+      candidate = GetDeviceInterface(DeviceType::OpenVINO);
+    } else if (provider == "RyzenAI") {
+      candidate = GetDeviceInterface(DeviceType::RyzenAI);
+    } else if (provider == "WebGPU") {
+      candidate = GetDeviceInterface(DeviceType::WEBGPU);
+    }
+    device = SelectPrimarySessionDevice(device, candidate);
+  }
+  return device ? device : GetDeviceInterface(DeviceType::CPU);
+}
+
 DeviceInterface* SelectPrimarySessionDevice(DeviceInterface* selected_device,
                                             DeviceInterface* candidate_device) {
   return selected_device ? selected_device : candidate_device;
@@ -286,6 +372,31 @@ DeviceInterface* SetProviderSessionOptions(OrtSessionOptions& session_options,
   }
 
   return device;
+}
+
+std::string ClampMoeOffloadCpuThreads(std::string_view value, unsigned int max_cpu_threads) {
+  if (max_cpu_threads == 0) {
+    return std::string{value};
+  }
+  auto is_ws = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+  size_t begin = 0;
+  size_t end = value.size();
+  while (begin < end && is_ws(value[begin])) ++begin;
+  while (end > begin && is_ws(value[end - 1])) --end;
+  if (begin == end) {
+    return std::string{value};
+  }
+  int64_t requested = 0;
+  const char* first = value.data() + begin;
+  const char* last = value.data() + end;
+  const auto [ptr, ec] = std::from_chars(first, last, requested);
+  if (ec != std::errc{} || ptr != last || requested <= 0) {
+    return std::string{value};
+  }
+  if (static_cast<uint64_t>(requested) > static_cast<uint64_t>(max_cpu_threads)) {
+    return std::to_string(max_cpu_threads);
+  }
+  return std::string{value};
 }
 
 }  // namespace Generators

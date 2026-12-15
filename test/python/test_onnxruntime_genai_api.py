@@ -10,7 +10,11 @@ import logging
 import os
 import re
 import shutil
+import struct
+import sys
 import tempfile
+import tracemalloc
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -1290,6 +1294,189 @@ def test_phi3v_preprocessing_multiple_images(test_data_path, relative_model_path
 
     prompt += " What is shown in this two images?\n<|end|>\n<|assistant|>\n"
     _ = processor(prompt, images=images)
+
+
+def _png(pixels):
+    """Encodes an (height, width, 3 or 4) uint8 array as a PNG, keeping alpha straight."""
+    height, width, channels = pixels.shape
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 2 if channels == 3 else 6, 0, 0, 0)
+    rows = b"".join(b"\x00" + pixels[y].tobytes() for y in range(height))
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
+
+
+def _phi3v_outputs(processor, images, count=1):
+    image_tags = "".join(f"<|image_{i + 1}|>\n" for i in range(count))
+    outputs = processor(f"<|user|>\n{image_tags}Describe.\n<|end|>\n<|assistant|>\n", images=images)
+    names = outputs.keys()
+    return {name: (outputs[name].as_numpy().shape, outputs[name].as_numpy().tobytes()) for name in names}
+
+
+@pytest.fixture(scope="module")
+def phi3v_processor(request):
+    model_path = Path(request.config.getoption("--test_models")).parent / "models" / "phi3-v"
+    return og.Model(os.fspath(model_path)).create_multimodal_processor()
+
+
+@pytest.mark.parametrize("size", [(1, 1), (17, 33), (33, 17), (481, 641)])
+@pytest.mark.parametrize(
+    "pixel_format, alpha", [("RGB8", None), ("RGBA8", "straight"), ("BGRA8", "straight"), ("BGRA8", "opaque")]
+)
+def test_images_from_pixels_match_png(phi3v_processor, size, pixel_format, alpha):
+    rng = np.random.default_rng(sum(size))
+    rgba = rng.integers(0, 256, (*size, 4), dtype=np.uint8)
+    rgba[0, 0, 3] = 0  # alpha is dropped, so RGB under transparent pixels survives too
+    if alpha == "opaque":
+        rgba[..., 3] = 255
+    # The reference is an opaque PNG of the colour channels, which every PNG decoder reads the same way.
+    expected = _phi3v_outputs(phi3v_processor, og.Images.open_bytes(_png(np.ascontiguousarray(rgba[..., :3]))))
+
+    source = {"RGB8": rgba[..., :3], "RGBA8": rgba, "BGRA8": rgba[..., [2, 1, 0, 3]]}[pixel_format]
+    padded = np.zeros((size[0], size[1] + 5, source.shape[2]), dtype=np.uint8)
+    padded[:, : size[1]] = source
+    images = og.Images.from_pixels(padded[:, : size[1]], format=pixel_format)
+    padded.fill(0)  # the images own a copy
+
+    assert _phi3v_outputs(phi3v_processor, images) == expected
+    assert _phi3v_outputs(phi3v_processor, images) == expected
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"),
+    reason="Linux always decodes PNGs with libpng, which drops alpha like the pixel loader. WIC and ImageIO "
+    "(the default on Windows and macOS) may not: ImageIO draws into a premultiplied buffer, so RGB under "
+    "transparent pixels becomes black.",
+)
+@pytest.mark.parametrize("pixel_format", ["RGBA8", "BGRA8"])
+def test_images_from_pixels_match_transparent_png_with_libpng(phi3v_processor, pixel_format):
+    rgba = np.random.default_rng(1).integers(0, 256, (33, 17, 4), dtype=np.uint8)
+    rgba[0, :, 3] = 0
+    expected = _phi3v_outputs(phi3v_processor, og.Images.open_bytes(_png(rgba)))
+    source = rgba if pixel_format == "RGBA8" else rgba[..., [2, 1, 0, 3]]
+    assert _phi3v_outputs(phi3v_processor, og.Images.from_pixels(source, format=pixel_format)) == expected
+
+
+def test_images_from_pixels_accepts_views_and_batches(phi3v_processor):
+    rgb = np.random.default_rng(0).integers(0, 256, (19, 23, 3), dtype=np.uint8)
+    views = [
+        rgb[3][None],  # one row, stride 0 on the height axis
+        rgb[:, 5][:, None],  # one column, stride 0 on the width axis
+        rgb[::-1],  # negative row stride
+        rgb.transpose(1, 0, 2),  # not row major, copied first
+        rgb.astype(np.dtype(np.uint8, metadata={"source": "test"})),
+    ]
+    for view in views:
+        expected = _phi3v_outputs(phi3v_processor, og.Images.open_bytes(_png(np.ascontiguousarray(view))))
+        assert _phi3v_outputs(phi3v_processor, og.Images.from_pixels(view)) == expected
+
+    red = np.full((13, 17, 3), [255, 0, 0], dtype=np.uint8)
+    blue = np.full((19, 11, 3), [0, 0, 255], dtype=np.uint8)
+    expected = _phi3v_outputs(phi3v_processor, og.Images.open_bytes(_png(red), _png(blue)), 2)
+    assert _phi3v_outputs(phi3v_processor, og.Images.from_pixels(red, blue), 2) == expected
+
+
+def test_images_from_pixels_without_codecs(phi3v_processor):
+    # Exercises pixel-to-processor preprocessing without calling open_bytes or decoding PNGs.
+    rgba = np.random.default_rng(7).integers(0, 256, (17, 33, 4), dtype=np.uint8)
+    rgba[0, 0, 3] = 0  # alpha is dropped, so RGB under transparent pixels survives too
+    rgb = np.ascontiguousarray(rgba[..., :3])
+
+    rgb_images = og.Images.from_pixels(rgb, format="RGB8")
+    raw_outputs = phi3v_processor(
+        "<|user|>\n<|image_1|>\nDescribe.\n<|end|>\n<|assistant|>\n",
+        images=rgb_images,
+    )
+    output_names = set(raw_outputs.keys())
+    assert "pixel_values" in output_names
+    pixel_values = raw_outputs["pixel_values"].as_numpy()
+    assert pixel_values.size > 0
+    assert pixel_values.shape[0] == 1
+    assert np.isfinite(pixel_values).all()
+    image_sizes = raw_outputs["image_sizes"].as_numpy()
+    assert image_sizes.shape == (1, 2)
+    assert np.all(image_sizes > 0)
+
+    expected = _phi3v_outputs(phi3v_processor, rgb_images)
+
+    for pixel_format, source in [("RGBA8", rgba), ("BGRA8", rgba[..., [2, 1, 0, 3]])]:
+        padded = np.zeros((rgba.shape[0], rgba.shape[1] + 5, 4), dtype=np.uint8)
+        padded[:, : rgba.shape[1]] = source
+        images = og.Images.from_pixels(padded[:, : rgba.shape[1]], format=pixel_format)
+        padded.fill(0)  # the images own a copy
+        assert _phi3v_outputs(phi3v_processor, images) == expected
+
+    for view in [rgb[::-1], rgb.transpose(1, 0, 2)]:
+        contiguous = np.ascontiguousarray(view)
+        assert _phi3v_outputs(phi3v_processor, og.Images.from_pixels(view, format="RGB8")) == _phi3v_outputs(
+            phi3v_processor, og.Images.from_pixels(contiguous, format="RGB8")
+        )
+
+    rgba2 = np.random.default_rng(8).integers(0, 256, (19, 11, 4), dtype=np.uint8)
+    rgba2[0, :, 3] = 0
+    rgb2 = np.ascontiguousarray(rgba2[..., :3])
+    batch_rgb = og.Images.from_pixels(rgb, rgb2, format="RGB8")
+    batch_outputs = phi3v_processor(
+        "<|user|>\n<|image_1|>\n<|image_2|>\nDescribe.\n<|end|>\n<|assistant|>\n",
+        images=batch_rgb,
+    )
+    batch_pixels = batch_outputs["pixel_values"].as_numpy()
+    assert batch_pixels.size > 0
+    assert batch_pixels.shape[0] == 2
+    assert np.isfinite(batch_pixels).all()
+    assert batch_outputs["image_sizes"].as_numpy().shape == (2, 2)
+
+    batch_expected = _phi3v_outputs(phi3v_processor, batch_rgb, 2)
+    assert _phi3v_outputs(phi3v_processor, og.Images.from_pixels(rgba, rgba2, format="RGBA8"), 2) == batch_expected
+    assert (
+        _phi3v_outputs(
+            phi3v_processor,
+            og.Images.from_pixels(rgba[..., [2, 1, 0, 3]], rgba2[..., [2, 1, 0, 3]], format="BGRA8"),
+            2,
+        )
+        == batch_expected
+    )
+
+
+def test_images_from_pixels_checks_limits_before_copying_views():
+    # Broadcast views store one pixel but describe whole images; none may be copied before the limits are checked.
+    pixel = np.zeros(3, dtype=np.uint8)
+    cases = [
+        [np.broadcast_to(pixel, (16385, 100, 3))],  # a side over 16384
+        [np.broadcast_to(pixel, (10000, 10000, 3))] * 2,  # over 512 MiB of RGB together
+        [np.broadcast_to(pixel, (1000, 1000, 3)), np.zeros((0, 1, 3), dtype=np.uint8)],  # a later image is invalid
+    ]
+    for arrays in cases:
+        tracemalloc.start()
+        try:
+            with pytest.raises((ValueError, RuntimeError)):
+                og.Images.from_pixels(*arrays)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert peak < 1_000_000, [array.shape for array in arrays]
+
+
+@pytest.mark.parametrize(
+    "arrays, kwargs",
+    [
+        ([], {}),
+        ([b"pixels"], {}),
+        ([np.zeros((2, 2, 3), dtype=np.float32)], {}),
+        ([np.zeros((2, 2, 3), dtype=np.int8)], {}),
+        ([np.zeros((2, 2), dtype=np.uint8)], {}),
+        ([np.zeros((0, 2, 3), dtype=np.uint8)], {}),
+        ([np.zeros((2, 2, 4), dtype=np.uint8)], {}),
+        ([np.zeros((2, 2, 3), dtype=np.uint8)], {"format": "BGRA8"}),
+        ([np.zeros((1, 1, 3), dtype=np.uint8)], {"format": "BGR8"}),
+        ([np.zeros((16385, 1, 3), dtype=np.uint8)], {}),
+    ],
+)
+def test_images_from_pixels_rejects_invalid_input(arrays, kwargs):
+    with pytest.raises((TypeError, ValueError, RuntimeError)):
+        og.Images.from_pixels(*arrays, **kwargs)
 
 
 @pytest.mark.parametrize("device", devices)

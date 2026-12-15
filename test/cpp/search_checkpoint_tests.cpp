@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <array>
+#include <sstream>
+#include <string>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -391,6 +393,48 @@ TEST_F(CudaSearchCheckpointTest, CommitTokenAppendsNonEosTokensUntilMaxLength) {
   EXPECT_TRUE(single_search->IsDone());
   EXPECT_EQ(single_search->GetSequenceLength(), 4);
   EXPECT_EQ(single_search->GetNextTokens().CopyDeviceToCpu()[0], 1);
+  const auto sequence = single_search->GetSequence(0).CopyDeviceToCpu();
+  EXPECT_EQ(std::vector<int32_t>(sequence.begin(), sequence.begin() + 4),
+            std::vector<int32_t>({1, 2, 0, 1}));
+}
+
+TEST_F(CudaSearchCheckpointTest, TracedBulkCommitLogsEveryAcceptedToken) {
+  static std::string captured;
+  captured.clear();
+  const LogItems previous = g_log;
+  g_log.enabled = true;
+  g_log.append_next_tokens = true;
+  SetLogCallback([](const char* text, size_t length) { captured.append(text, length); });
+
+  auto single_params = CreateGeneratorParams(*model);
+  single_params->search.batch_size = 1;
+  single_params->search.max_length = 8;
+  auto single_search = CreateSearch(*single_params);
+  auto input = single_params->p_device->Allocate<int32_t>(1);
+  input.CpuSpan()[0] = 1;
+  input.CopyCpuToDevice();
+  single_search->AppendTokens(input);
+  const std::array<int32_t, 3> accepted{2, 0, 1};
+  single_search->CommitTokens(accepted);
+
+  SetLogCallback(nullptr);
+  g_log = previous;
+
+  std::vector<std::string> logged;
+  std::istringstream lines{captured};
+  for (std::string line; std::getline(lines, line);) {
+    if (line.find("append_next_tokens") == std::string::npos) {
+      continue;
+    }
+    std::istringstream words{line};
+    std::string last;
+    for (std::string word; words >> word;) {
+      last = word;
+    }
+    logged.push_back(last);
+  }
+  EXPECT_EQ(logged, (std::vector<std::string>{"1", "2", "0", "1"}));
+  EXPECT_EQ(single_search->GetSequenceLength(), 4);
   const auto sequence = single_search->GetSequence(0).CopyDeviceToCpu();
   EXPECT_EQ(std::vector<int32_t>(sequence.begin(), sequence.begin() + 4),
             std::vector<int32_t>({1, 2, 0, 1}));
