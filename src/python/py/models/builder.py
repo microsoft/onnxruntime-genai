@@ -1072,7 +1072,7 @@ def get_args():
                     matmul_mixed_precision=last_matmul:int8,mixed_layers:int8,linear_attn:int4
                     Selectors:
                     - last_matmul = the last MatMul (e.g. /lm_head/MatMul), the single largest, output-sensitive weight.
-                    - mixed_layers = the most quantization-sensitive MatMuls (llama.cpp mixed strategy: first/last eighth of layers plus every third layer's qkv_proj/v_proj/down_proj).
+                    - mixed_layers = the most quantization-sensitive MatMuls (llama.cpp mixed strategy: first/last eighth of layers plus every third layer's qkv_proj/v_proj/down_proj, and conv in_proj/out_proj for LFM2/LFM3 conv layers).
                     - linear_attn = linear-attention projections and their MLPs (for hybrid attention models like Qwen3.5).
                     Quant types:
                     - 'int4'

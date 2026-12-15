@@ -899,7 +899,7 @@ python builder.py -m model_name -o path_to_output_folder -p int4 -e execution_pr
 `matmul_mixed_precision` is a comma-separated list of `selector:quant_type` pairs. Supported selectors are:
 
 - `last_matmul`: The last MatMul, such as `/lm_head/MatMul` (the single largest, output-sensitive weight).
-- `mixed_layers`: The most quantization-sensitive layers, using the mixed strategy from llama.cpp.
+- `mixed_layers`: The most quantization-sensitive layers, using the mixed strategy from llama.cpp: the first and last eighth of layers plus every third layer, promoting their `qkv_proj`/`v_proj`/`down_proj` MatMuls, and `in_proj`/`out_proj` for LFM2/LFM3 conv layers.
 - `linear_attn`: Linear-attention projections and their MLPs, for hybrid attention models.
 
 Supported quant types are `int4` and `int8`. Using a quant-type name (rather than a bare bit count) lets new schemes such as `fp8`/`fp4` be added without introducing a new option. `matmul_mixed_precision` is orthogonal to `algo_config` and can be combined with any base method.
