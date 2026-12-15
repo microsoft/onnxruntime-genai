@@ -170,14 +170,23 @@ def dflash_rope(positions, head_dim: int = 128, theta: float = 10000.0) -> tuple
     return tuple(torch.from_numpy(fn(phase).astype(np.float32)) for fn in (np.cos, np.sin))
 
 
-def position_config(rope: RopeConfig, target_rows: int, draft_rows: int, capacity: ContextCapacity | None) -> dict:
-    return {
+def position_config(
+    rope: RopeConfig,
+    target_rows: int,
+    draft_rows: int,
+    capacity: ContextCapacity | None,
+    dflash_rope_theta: float = 10000.0,
+) -> dict:
+    cfg = {
         "rope": rope.to_dict(),
         "target_rows": target_rows,
         "draft_rows": draft_rows,
         "capacity": capacity.to_dict() if capacity else None,
         "yarn_reference_revision": HF_YARN_REVISION if rope.rope_type == "yarn" else None,
     }
+    if dflash_rope_theta != 10000.0:
+        cfg["dflash_rope_theta"] = float(dflash_rope_theta)
+    return cfg
 
 
 def validate_reused_positions(root: Path, locations: dict[str, dict]) -> dict:
@@ -185,6 +194,7 @@ def validate_reused_positions(root: Path, locations: dict[str, dict]) -> dict:
     meta_path = root / "bank_metadata.json"
     declared = json.loads(meta_path.read_text()).get("position_config") if meta_path.is_file() else None
     rope = RopeConfig.from_dict(declared["rope"]) if declared else RopeConfig()
+    dflash_theta = float(declared.get("dflash_rope_theta", 10000.0)) if declared else 10000.0
     if declared and rope.rope_type == "yarn" and declared.get("yarn_reference_revision") != HF_YARN_REVISION:
         raise ValueError("Unqualified reused YaRN reference revision")
     rows_by_group = {}
@@ -218,7 +228,11 @@ def validate_reused_positions(root: Path, locations: dict[str, dict]) -> dict:
             actual = np.memmap(path, mode="r", dtype=np_dtype, offset=offset, shape=tuple(dims))
             for start in range(0, dims[0], 4096):
                 positions = np.arange(start, min(start + 4096, dims[0]))
-                values = target_rope(positions, rope) if names == TARGET_NAMES else dflash_rope(positions)
+                values = (
+                    target_rope(positions, rope)
+                    if names == TARGET_NAMES
+                    else dflash_rope(positions, theta=dflash_theta)
+                )
                 expected = values[index % 2]
                 if dtype_id == 16:
                     expected = expected.to(torch.bfloat16)

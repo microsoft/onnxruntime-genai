@@ -235,6 +235,21 @@ The default standard-RoPE export with unified caches supports:
 Opt-in fixed-capacity exports instead select one target graph and disable
 automatic context profiles and Engine dynamic batching (see section 4).
 
+The target graph stores its sparse-attention K/V cache as INT8. The builder embeds calibrated per-channel scales for
+Qwen3.8-Flash-Next only; other architectures (for example Qwen4-35B-A3B) must pass `--kv-scale-file` with calibrated
+scales, and the build fails before writing any bank otherwise. A calibration file's
+`qmax` is respected when converting scales to INT8 (for example INT4 scales with
+`qmax=8` are multiplied by `8/128`); omitted `qmax` means scales already match INT8.
+
+Built and reused packages record the target / drafter architectures and the projection bit width (`--linear-bits`)
+in `bank_metadata.json`. `--reuse-banks-from` and `--base-pkg` recover the architectures from there (legacy packages:
+from `genai_config.json`, the bank shapes, or `--hf-dir` / `--dflash-dir`; the dimensions recoverable from legacy banks
+must match `--hf-dir` / `--dflash-dir` when given, or the banks are rebuilt), and `--linear-bits` defaults to the width
+of the reused banks; requesting another width rebuilds the banks from `--hf-dir`, or fails without a checkpoint.
+When target checkpoint weights are available, reuse also requires their recorded
+content fingerprint to match. A bank with no target fingerprint is rebuilt, not
+relabelled as verified merely because its architecture matches.
+
 ---
 
 ## 1. Building Predefined RC5 Packages from the Hugging Face Checkpoints
@@ -418,6 +433,9 @@ SHA-256 over the weight map and the complete contents of every shard, matches.
 Each reuse check rehashes the shards in parallel without a stat-based digest
 cache: writable memory mappings can change checkpoint bytes without updating
 file timestamps. Keep checkpoints unchanged throughout a package build.
+The drafter checkpoint (`--dflash-dir`) is fingerprinted the same way and
+recorded as `dflash_checkpoint_fingerprint`; banks whose drafter fingerprint
+differs, or that record none, are rebuilt (or rejected without `--hf-dir`).
 Banks fingerprinted by earlier builders, which hashed only parts of large
 shards, are rebuilt once. Reuse validates all six source positional tables,
 descriptors and recorded coverage.

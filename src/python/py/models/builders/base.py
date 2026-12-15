@@ -28,7 +28,7 @@ from onnxruntime.quantization.matmul_nbits_quantizer import (
     QuantFormat,
     RTNWeightOnlyQuantConfig,
 )
-from quantization import KV_CACHE_CALIBRATION_QMAX, CudaQuantizer, QuantConfig, resolve_dtype
+from quantization import CudaQuantizer, QuantConfig, kv_cache_calibration_factor, resolve_dtype
 from tqdm import tqdm
 from transformers import AutoTokenizer, GenerationConfig
 
@@ -952,19 +952,7 @@ class Model:
         )
 
     def get_kv_cache_calibration_factor(self, file_qmax):
-        # A calibrated scale is threshold / qmax, so a file that records the qmax it was
-        # calibrated against can be retargeted to this model's bit width by the ratio of the
-        # two divisors (an int8 file reused for int4 scales up by 128/8). Files that omit
-        # `qmax` are taken as already matching the requested scheme.
-        if file_qmax is None:
-            return 1.0
-        if not isinstance(file_qmax, (int, float)) or isinstance(file_qmax, bool):
-            raise ValueError("kv_cache_scale_file qmax must be a number.")
-        if not np.isfinite(file_qmax) or file_qmax <= 0:
-            raise ValueError("kv_cache_scale_file qmax must be finite and positive.")
-        bit_width_name = self.kv_cache_attrs["quant_scheme"].split("_", 1)[0]
-        target_qmax = KV_CACHE_CALIBRATION_QMAX[bit_width_name]
-        return float(file_qmax) / target_qmax
+        return kv_cache_calibration_factor(file_qmax, self.kv_cache_attrs["quant_scheme"])
 
     def make_kv_cache_scale_initializers(self):
         per_channel = self.kv_cache_attrs["quant_mode"] == "PER_CHANNEL"
