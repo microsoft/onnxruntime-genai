@@ -115,9 +115,11 @@ std::vector<std::shared_ptr<Block>> BlockPool::AllocateBlocks(size_t num_slots, 
   }
 
   // Publish only after every allocation succeeds. Until this loop, an exception leaves the pool
-  // unchanged and the local handles clean themselves up.
+  // unchanged and the local handles clean themselves up. Physical VMM mapping is driven lazily by
+  // the block IDs touched by the active step rather than whole-prompt reservations.
   for (const auto& block : allocated_blocks) {
     blocks_[block->Id()] = block;
+    highest_allocated_block_count_ = std::max(highest_allocated_block_count_, block->Id() + 1);
   }
   if (!allocated_blocks.empty()) {
     ++mutation_generation_;
@@ -183,9 +185,18 @@ void BlockPool::Release(const std::shared_ptr<Block>& block) {
     reference_observer_->OnBlockBecameReclaimable(
         *block, block->reference_observer_cookie_);
   } else if (remaining_references == 0) {
+    const size_t freed_id = block->Id();
     block->ClearIdentity();
-    blocks_[block->Id()].reset();
+    blocks_[freed_id].reset();
+    if (freed_id + 1 == highest_allocated_block_count_) {
+      while (highest_allocated_block_count_ > 0 && blocks_[highest_allocated_block_count_ - 1] == nullptr) {
+        --highest_allocated_block_count_;
+      }
+    }
     ++mutation_generation_;
+    if (high_water_observer_) {
+      high_water_observer_(highest_allocated_block_count_);
+    }
   }
 }
 
@@ -273,12 +284,19 @@ void BlockPool::FreeValidated(
       reference_observer_->OnBlockBecameReclaimable(
           *block, block->reference_observer_cookie_);
     } else if (remaining_references == 0) {
+      const size_t freed_id = block->Id();
       block->ClearIdentity();
-      blocks_[block->Id()].reset();
+      blocks_[freed_id].reset();
     }
   }
   if (!blocks.empty()) {
+    while (highest_allocated_block_count_ > 0 && blocks_[highest_allocated_block_count_ - 1] == nullptr) {
+      --highest_allocated_block_count_;
+    }
     ++mutation_generation_;
+    if (high_water_observer_) {
+      high_water_observer_(highest_allocated_block_count_);
+    }
   }
 }
 
@@ -317,8 +335,18 @@ void BlockPool::RollbackReservedBlocks(
     }
   }
   if (released) {
+    while (highest_allocated_block_count_ > 0 && blocks_[highest_allocated_block_count_ - 1] == nullptr) {
+      --highest_allocated_block_count_;
+    }
     ++mutation_generation_;
+    if (high_water_observer_) {
+      high_water_observer_(highest_allocated_block_count_);
+    }
   }
+}
+
+size_t BlockPool::HighestAllocatedBlockCount() const noexcept {
+  return highest_allocated_block_count_;
 }
 
 std::vector<std::shared_ptr<Block>> BlockPool::OwnedBlocks() const {

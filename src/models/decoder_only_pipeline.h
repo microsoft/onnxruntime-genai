@@ -27,6 +27,8 @@ struct DecoderOnlyPipelineModel : Model {
   std::unique_ptr<State> CreateState(DeviceSpan<int32_t> sequence_lengths,
                                      const GeneratorParams& params) const override;
 
+  void ValidateStageKvCacheLayout(const Config::Model::Decoder::PipelineModel& stage, OrtSession& session) const;
+
   std::vector<std::unique_ptr<OrtSession>> sessions_;
   OrtEnv& ort_env_;
 };
