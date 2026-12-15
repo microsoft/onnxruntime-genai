@@ -28,6 +28,7 @@ from pathlib import Path
 
 import numpy as np
 import onnx_ir as ir
+import onnxruntime as ort
 import pytest
 
 MODELS_DIR = Path(__file__).parents[3] / "src" / "python" / "py" / "models"
@@ -62,6 +63,103 @@ builder_module = _load_builder_entrypoint_module()
 Model = base_module.Model
 Qwen35TextModel = importlib.import_module("models.builders.qwen").Qwen35TextModel
 OnnxSourceModel = importlib.import_module("models.builders.onnx_source").OnnxSourceModel
+
+
+def test_onnx_source_constructs_overrides_and_preserves_owned_weight_slices(tmp_path, monkeypatch):
+    source = Model(graph_name="source")
+    source.make_initializer(np.arange(-128, 128, dtype=np.float32), "w")
+    source.make_initializer(np.arange(512, dtype=np.int32), "shared")
+    source.make_node("LeakyRelu", ["w"], ["y"], name="activation", alpha=0.1)
+    source.make_node("Identity", ["shared"], ["z"], name="shared_identity")
+    source.graph.outputs.extend(
+        [
+            source.make_value("y", ir.DataType.FLOAT, [256]),
+            source.make_value("z", ir.DataType.INT32, [512]),
+        ]
+    )
+    source_path = tmp_path / "source.onnx"
+    source.save_onnx_model(source.model, source_path)
+    imported = OnnxSourceModel.load_source(source_path)
+    original_proto = ir.serde.serialize_model(imported)
+    source_bytes = source_path.read_bytes()
+    weights_before = (tmp_path / "source.onnx.data").read_bytes()
+    values = np.arange(-256, 256, dtype=np.float32)
+    (tmp_path / "replacement.data").write_bytes(values.tobytes())
+    # This file belongs to another component, not the new header.
+    companion = tmp_path / "variant.onnx.data"
+    companion.write_bytes(b"another component owns this file")
+    seen = []
+    make_node = Model.make_node
+
+    def record_node(self, op_type, inputs, outputs, **kwargs):
+        seen.append((op_type, kwargs))
+        return make_node(self, op_type, inputs, outputs, **kwargs)
+
+    monkeypatch.setattr(Model, "make_node", record_node)
+    variant = OnnxSourceModel(
+        imported,
+        extra_options={"filename": "variant.onnx"},
+        initializers={
+            "w": ir.ExternalTensor(
+                "replacement.data",
+                0,
+                values.nbytes,
+                ir.DataType.FLOAT,
+                shape=ir.Shape([512]),
+                name="w",
+                base_dir=str(tmp_path),
+            )
+        },
+        value_shapes={"y": [512]},
+        node_attributes={0: {"alpha": 0.5}},
+        metadata_props={"variant": "construction-time"},
+    )
+    output = variant.save_model(tmp_path, preserve_external_data=True)
+    assert seen[0][0] == "LeakyRelu" and seen[0][1]["alpha"] == 0.5
+    assert source_path.read_bytes() == source_bytes
+    assert (tmp_path / "source.onnx.data").read_bytes() == weights_before
+    assert companion.read_bytes() == b"another component owns this file"
+    assert ir.serde.serialize_model(imported) == original_proto
+    exported = ir.load(output)
+    assert exported.metadata_props["variant"] == "construction-time"
+    old_shared = imported.graph.initializers["shared"].const_value
+    shared = exported.graph.initializers["shared"].const_value
+    assert (shared.location, shared.offset, shared.length) == (
+        old_shared.location,
+        old_shared.offset,
+        old_shared.length,
+    )
+    session = ort.InferenceSession(str(output), providers=["CPUExecutionProvider"])
+    y, z = session.run(None, {})
+    np.testing.assert_array_equal(y, np.where(values < 0, values * 0.5, values))
+    np.testing.assert_array_equal(z, np.arange(512, dtype=np.int32))
+
+
+def test_onnx_source_reference_preservation_rejects_relocation(tmp_path, paged_onnx_source):
+    source_path, _ = paged_onnx_source
+    model = OnnxSourceModel.from_pretrained(source_path, extra_options={"filename": "variant.onnx"})
+    other = tmp_path / "other"
+    other.mkdir()
+    # Even identically named shards in another directory are not the source component's owned files.
+    (other / "model.onnx.data").write_bytes(source_path.with_suffix(".onnx.data").read_bytes())
+    with pytest.raises(ValueError, match="same package directory"):
+        model.save_model(other, preserve_external_data=True)
+    assert not (other / "variant.onnx").exists()
+    assert not (other / "variant.onnx.data").exists()
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"initializers": {"missing": ir.tensor(np.ones(1, dtype=np.float32))}},
+        {"value_shapes": {"missing": [1]}},
+        {"node_attributes": {1000: {"axis": 0}}},
+    ],
+)
+def test_onnx_source_rejects_unknown_construction_overrides(paged_onnx_source, overrides):
+    source_path, _ = paged_onnx_source
+    with pytest.raises(ValueError, match=r"unknown values|valid source node indices"):
+        OnnxSourceModel.from_pretrained(source_path, **overrides)
 
 
 @pytest.fixture
@@ -591,7 +689,7 @@ def _make_kv_model(
             else None
         ),
         "bit_width": 4 if kv_cache_quant_type.startswith("int4") else 8,
-        "quant_mode": "PER_TOKEN"
+        "quant_mode": "PER_TOKEN_HEAD"
         if kv_cache_quant_type.endswith("per_token")
         else "PER_CHANNEL"
         if kv_cache_quant_type.endswith("per_channel")
@@ -1244,7 +1342,7 @@ _GQA_BASE_INPUT_COUNT = 12
 
 
 def test_paged_dynamic_int4_node_wires_scale_aliases():
-    model = _make_gqa_model("int4_per_token", "PER_TOKEN", 4)
+    model = _make_gqa_model("int4_per_token", "PER_TOKEN_HEAD", 4)
     model.kv_cache_attrs["rotation"] = "HADAMARD"
     model.input_names = {
         f"past_key_values.{side}_scale": {3: f"past_key_values.3.{side}_scale"} for side in ("key", "value")

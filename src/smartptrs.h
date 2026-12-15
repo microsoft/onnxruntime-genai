@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstring>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <type_traits>  // for std::remove_const_t
@@ -16,6 +17,7 @@
 #include "span.h"
 #include "models/onnxruntime_api.h"  // for ONNXTensorElementDataType
 #include "provider_options.h"        // for ProviderOptions
+#include "vmm_page.h"
 namespace Ort {
 struct Allocator;
 }
@@ -243,14 +245,35 @@ struct StateUpdateReplayDesc {
 // the C++ interface.
 // Version 15: DeviceInterface gained AllocatePinnedHost, CopyDeviceToHost and CopyHostToDevice.
 // Version 16: DeviceInterface gained SelectDevice.
-// Version 17: Config::Model gained the qwen38_graph member, which changed the layouts of Config::Model and Config.
+// Version 17: Config::Model gained the qwen4_graph member, which changed the layouts of Config::Model and Config.
 // Version 18: DeviceBuffer::CopyCpuRangeToDevice shifted the virtual slots that follow CopyCpuToDevice.
-// Version 19: Config::Model::Qwen38Graph gained max_batch_size, which changed the layouts of Config::Model and Config.
+// Version 19: Config::Model::Qwen4Graph gained max_batch_size, which changed the layouts of Config::Model and Config.
 // Version 20: Config gained memory budget/headroom settings; DeviceInterface gained sampler startup-byte sizing.
 // Version 21: Config::Engine::DynamicBatching gained host/device media budgets, changing Config's layout.
 // Version 22: Config's decoder/drafter layouts gained GGUF initializer mappings.
 // Version 23: Config::Model::Embedding gained shared_initializers, changing the layouts of Config::Model and Config.
-inline constexpr uint32_t kDeviceInterfaceVersion = 23;
+// Version 24: DeviceInterface gained CUDA VMM/elastic MoE/integrated-GPU hooks, Search gained CommitTokens, and Config layout expanded for DFlash2/embedding.
+// Version 25: Config::Model::Qwen4Graph layout expanded for multi-GPU stage partitioning and active-row decode.
+// Version 26: Config::Model::Qwen4Graph::Prefill gained max_chunk and Config::RuntimeProfile's model overlay gained
+//             qwen4_graph_prefill, changing the layouts of Config::Model and Config.
+// Version 27: DeviceInterface gained GetDedicatedMemoryInfo, shifting the virtual slots that follow GetAvailableMemory.
+// Version 28: Config::Model::Decoder gained the kv_cache (runtime KV cache format) member, changing Config's layout.
+inline constexpr uint32_t kDeviceInterfaceVersion = 28;
+
+// Dedicated (device-local) memory of a GPU whose combined memory also counts shared system memory, such as a WDDM GPU
+// on Windows. available_bytes is unset when the device-local budget and usage could not be queried.
+struct DedicatedDeviceMemory {
+  size_t total_bytes{};
+  std::optional<size_t> available_bytes;
+};
+
+// Throws unless a dynamically loaded add-on reports exactly kDeviceInterfaceVersion.
+inline void CheckDeviceInterfaceVersion(uint32_t addon_version) {
+  if (addon_version != kDeviceInterfaceVersion)
+    throw std::runtime_error("CUDA add-on interface version mismatch: expected " +
+                             std::to_string(kDeviceInterfaceVersion) + ", got " + std::to_string(addon_version) +
+                             "; install a matching onnxruntime-genai-cuda package");
+}
 
 struct DeviceInterface {
   virtual ~DeviceInterface() {}
@@ -311,6 +334,16 @@ struct DeviceInterface {
   virtual void FinalizeCrossQK(int /*iteration_number*/, int /*context_decoding_len*/, int /*batch_size*/, int /*num_beams*/, int /*max_length*/, int /*num_alignment_heads*/, int /*frames_of_k*/, const float* /*cross_qk_buffer_data*/, float* /*cross_qk_output*/, int /*num_return_sequences*/, const int* /*cache_indir_data*/) { assert(false); }
   virtual void FinalizeCrossQK(int /*iteration_number*/, int /*context_decoding_len*/, int /*batch_size*/, int /*num_beams*/, int /*max_length*/, int /*num_alignment_heads*/, int /*frames_of_k*/, const Ort::Float16_t* /*cross_qk_buffer_data*/, Ort::Float16_t* /*cross_qk_output*/, int /*num_return_sequences*/, const int* /*cache_indir_data*/) { assert(false); }
   virtual void GetAvailableMemory(size_t& /* free_bytes */, size_t& /* total_bytes */) { assert(false); }
+  virtual std::optional<DedicatedDeviceMemory> GetDedicatedMemoryInfo() noexcept { return std::nullopt; }
+  virtual size_t GetVmmGranularity() const noexcept { return 0; }
+  virtual void* VmmReserve(size_t /* bytes */, size_t /* alignment */) { return nullptr; }
+  virtual void VmmFree(void* /* va */, size_t /* bytes */) noexcept {}
+  // On failure, retains any incompletely cleaned allocation in page. Only an empty page is retryable OOM.
+  virtual bool VmmMapPage(void* /* page_va */, size_t /* page_bytes */, VmmPage& /* page */) { return false; }
+  // Returns true only when unmapped and released, clearing page. On failure, updates each completed phase.
+  virtual bool VmmUnmapPage(void* /* page_va */, size_t /* page_bytes */, VmmPage& /* page */) noexcept { return false; }
+  virtual bool HasElasticMoeReclaimApi() const noexcept { return false; }
+  virtual uint64_t SetElasticMoeReclaimBytes(uint64_t /* reclaim_bytes */) noexcept { return 0; }
   virtual std::optional<bool> GetIsIntegrated(std::string& error) {
     error = "CUDA integrated-device detection is unavailable";
     return std::nullopt;

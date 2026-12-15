@@ -182,7 +182,7 @@ typedef uint32_t OgaErrorCode;
  * \note Re-initialization: OgaShutdown() is a full teardown -- it destroys GenAI's ONNX Runtime environment and unloads
  *       GenAI's add-on libraries. GenAI may be used again after OgaShutdown(); the next GenAI call re-initializes with a
  *       fresh environment. The one add-on that is not unloaded is the CUDA add-on of a process that has loaded a
- *       qwen38_flash_graph model with the plane built into it: that plane is never unloaded, so the add-on stays mapped
+ *       qwen4_graph model with the plane built into it: that plane is never unloaded, so the add-on stays mapped
  *       (the next call enters it again). A host that has to replace the add-on file has to restart the process.
  *
  * \note If a host registered execution provider libraries directly on its own OrtEnv reference, it should unregister
@@ -316,6 +316,37 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaLoadImages(const OgaStringArray* image_pat
  * \return OgaResult containing the error message if the loading of the images failed.
  */
 OGA_EXPORT OgaResult* OGA_API_CALL OgaLoadImagesFromBuffers(const void** image_data, const size_t* image_data_sizes, size_t count, OgaImages** images);
+
+/**
+ * \brief Load images from decoded pixels in memory, so they don't need encoding as PNG or JPEG first.
+ *
+ * Image i is a top-down buffer of interleaved 8-bit pixels, widths[i] pixels wide and heights[i] rows high.
+ * pixel_format names the byte order of every pixel in the batch: "RGB8" (R, G, B), "RGBA8" (R, G, B, A) or
+ * "BGRA8" (B, G, R, A, as in Skia's kBGRA_8888 or Windows' 32 bit DIBs). row_strides[i] is the distance
+ * between rows in bytes, at least widths[i] * 3 for RGB8 or widths[i] * 4 otherwise, so rows can be padded.
+ * pixel_data_sizes[i] must cover (heights[i] - 1) * row_strides[i] plus one row of pixels; the last row's
+ * padding isn't read. Images can be up to 16384 pixels per side and 100 million pixels, the decoders'
+ * limits, and the batch up to 512 MiB of RGB.
+ *
+ * Alpha is dropped without compositing, as the libpng decoder does, so pixels must be straight (not
+ * premultiplied) or opaque: convert premultiplied pixels first. No color management, orientation or
+ * resizing is applied. The pixels are copied, so the caller can free them on return. The images are
+ * then processed like encoded ones, by OgaProcessorProcessImages and the other processor functions.
+ *
+ * \param[in] pixel_data Array of count pixel buffers.
+ * \param[in] pixel_data_sizes Array of count buffer sizes in bytes.
+ * \param[in] widths Array of count widths in pixels.
+ * \param[in] heights Array of count heights in pixels.
+ * \param[in] row_strides Array of count row strides in bytes.
+ * \param[in] count Number of images, at least one.
+ * \param[in] pixel_format "RGB8", "RGBA8" or "BGRA8", for every image.
+ * \param[out] images The loaded images, or null on failure. Destroy with OgaDestroyImages.
+ * \return OgaResult containing the error message if the images are invalid.
+ */
+OGA_EXPORT OgaResult* OGA_API_CALL OgaLoadImagesFromPixels(const void** pixel_data, const size_t* pixel_data_sizes,
+                                                           const uint32_t* widths, const uint32_t* heights,
+                                                           const size_t* row_strides, size_t count,
+                                                           const char* pixel_format, OgaImages** images);
 
 OGA_EXPORT void OGA_API_CALL OgaDestroyImages(OgaImages* images);
 

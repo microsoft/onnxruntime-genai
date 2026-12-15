@@ -4,6 +4,8 @@
 #include "session_options.h"
 
 #include <algorithm>
+#include <charconv>
+#include <cstdint>
 #include <functional>
 #include <unordered_map>
 
@@ -370,6 +372,31 @@ DeviceInterface* SetProviderSessionOptions(OrtSessionOptions& session_options,
   }
 
   return device;
+}
+
+std::string ClampMoeOffloadCpuThreads(std::string_view value, unsigned int max_cpu_threads) {
+  if (max_cpu_threads == 0) {
+    return std::string{value};
+  }
+  auto is_ws = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+  size_t begin = 0;
+  size_t end = value.size();
+  while (begin < end && is_ws(value[begin])) ++begin;
+  while (end > begin && is_ws(value[end - 1])) --end;
+  if (begin == end) {
+    return std::string{value};
+  }
+  int64_t requested = 0;
+  const char* first = value.data() + begin;
+  const char* last = value.data() + end;
+  const auto [ptr, ec] = std::from_chars(first, last, requested);
+  if (ec != std::errc{} || ptr != last || requested <= 0) {
+    return std::string{value};
+  }
+  if (static_cast<uint64_t>(requested) > static_cast<uint64_t>(max_cpu_threads)) {
+    return std::to_string(max_cpu_threads);
+  }
+  return std::string{value};
 }
 
 }  // namespace Generators
