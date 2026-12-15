@@ -46,6 +46,21 @@ bool AppendExecutionProviderV2(OrtSessionOptions& session_options,
 void AppendExecutionProviderV1(OrtSessionOptions& session_options,
                                const Config::ProviderOptions& provider_options);
 
+// Normalizes provider names in both providers and provider_options to their canonical
+// dispatch-table casing (for example, "webgpu" -> "WebGPU").
+void NormalizeSessionOptionsProviderNames(Config::SessionOptions& session_options);
+
+// Looks up user-supplied provider options for |provider_name| (matched case-insensitively),
+// preferring decoder.session_options only while that provider is active there and otherwise
+// falling back to encoder.session_options.
+const Config::ProviderOptions* FindInitSessionProviderOptions(const Config& config,
+                                                              std::string_view provider_name);
+
+// Resolves the execution device for a session using the same provider-selection order
+// as SetProviderSessionOptions (falling back to CPU when no device-backed EP is named).
+DeviceInterface* ResolveSessionDevice(const Config::SessionOptions& session_options,
+                                      bool is_primary_session_options);
+
 // Keeps the first provider-specific device selected for the primary session.
 DeviceInterface* SelectPrimarySessionDevice(DeviceInterface* selected_device,
                                             DeviceInterface* candidate_device);

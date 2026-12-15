@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -143,6 +144,8 @@ struct BlockPool {
 
   size_t BlocksNeeded(size_t num_slots);
   std::vector<std::shared_ptr<Block>> OwnedBlocks() const;
+  size_t HighestAllocatedBlockCount() const noexcept;
+  void SetHighWaterObserver(std::function<void(size_t)> observer) { high_water_observer_ = std::move(observer); }
 
  private:
   friend class PagedCacheReservation;
@@ -166,7 +169,9 @@ struct BlockPool {
   mutable std::vector<size_t> validation_counts_;
   mutable uint64_t validation_epoch_{};
   uint64_t mutation_generation_{};
+  size_t highest_allocated_block_count_{};
   BlockReferenceObserver* reference_observer_{};
+  std::function<void(size_t)> high_water_observer_;
 };
 
 }  // namespace Generators

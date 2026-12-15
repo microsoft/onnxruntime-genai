@@ -270,11 +270,24 @@ struct Config {
       } outputs;
     } encoder;
 
+    // An initializer whose bytes the sessions take from one device buffer (OrtApi::AddInitializer) instead of
+    // each loading its own copy. Entries naming the same file range and data type share that buffer even when
+    // their shapes differ, so a graph can view the bytes with the shape it declares.
+    struct SharedInitializer {
+      std::string name;
+      std::string data_file;
+      std::string offset;
+      std::string length;
+      int data_type{};
+      std::vector<int64_t> shape;
+    };
+
     struct Embedding {
       std::string filename;
       std::optional<SessionOptions> session_options;
       std::optional<RunOptions> run_options;
       bool prefault{true};
+      std::vector<SharedInitializer> shared_initializers;  // Read by the multimodal pipeline, e.g. a table tied to the LM head
 
       struct Inputs {
         std::string input_ids{Defaults::InputIdsName};
@@ -512,15 +525,6 @@ struct Config {
       } decoder_kv;
     } moonshine;
 
-    struct SharedInitializer {
-      std::string name;
-      std::string data_file;
-      std::string offset;
-      std::string length;
-      int data_type{};
-      std::vector<int64_t> shape;
-    };
-
     struct GgufTensorMapping {
       std::string onnx_name;
       std::string gguf_name;
@@ -579,6 +583,31 @@ struct Config {
         int cache_slack{0};
       };
       std::optional<SlidingWindow> sliding_window;
+
+      struct KvCache {
+        struct SideFormat {
+          std::string dtype;        // auto|fp16|bf16|fp8_e4m3|int8|int4|nvfp4
+          std::string granularity;  // auto|none|per_tensor|per_channel|per_token_head|per_group:<N>
+          std::string spec;         // optional full canonical KvFormat spec string
+        };
+        struct FormatOverride {
+          std::vector<int> layers;
+          std::string kind;  // "full" | "sliding"
+          std::string preset;
+          SideFormat k;
+          SideFormat v;
+        };
+        struct Format {
+          // preset (bf16k_fp16v|int8_g64|fp8_token_head|nvfp4_g16|k8v4|...) or shorthand (int8|fp8|bf16|...)
+          std::string preset;
+          SideFormat k;
+          SideFormat v;
+          bool strict{true};
+          std::vector<FormatOverride> overrides;
+        };
+        Format format;
+      };
+      std::optional<KvCache> kv_cache;
 
       enum class StateGroupKind {
         Invalid,
@@ -793,29 +822,42 @@ struct Config {
     } mtp;
 
     // Qwen3.8-Flash CUDA-graph decode stack with a built-in MTP(1) self-speculative loop
-    // (model.type "qwen38_flash_graph", served by the Engine). The target session is model.decoder; the head sessions,
+    // (model.type "qwen4_graph", served by the Engine). The target session is model.decoder; the head sessions,
     // the CUDA data-plane library and the PLE table are described here. All paths are relative to the model folder.
-    struct Qwen38Graph {
+    struct Qwen4Graph {
       struct Head {
         std::string filename_s1;  // S=1 draft graph
         std::string filename_s2;  // S=2 refeed graph
         std::optional<SessionOptions> session_options;
       } head;
 
-      std::string plane_library;  // optional libqwen38_plane.so in the model folder; empty or missing uses onnxruntime-genai-cuda
+      std::string plane_library;  // optional libqwen4_plane.so in the model folder; empty or missing uses onnxruntime-genai-cuda
       std::string ple_table;      // description of the host-registered FP8 PLE shards
+
+      // Optional two-GPU pipeline execution: "d0,d1" (e.g. "1,0" runs stage 0 on GPU 1 and stage 1 on GPU 0) or "auto".
+      std::string pipeline_devices;
+      // Optional multi-GPU parallel execution (2..8 GPUs): "d0,d1[,d2,...]" (e.g. "0,1" or "0,1,2,3") or "auto".
+      // `d0` hosts the dense backbone + KV/GDN + lm_head + dflash2 + Tier-0 MoE; `d1..dN` co-execute disjoint
+      // Tier-1..N MoE experts and parallel prefill wave streaming simultaneously across all layers.
+      std::string parallel_devices;
+      int split_layer{0};  // 0 selects dynamic VRAM-proportional / profile-guided split; 1..L-1 forces a cut
 
       int kv_capacity{33028};
 
       bool warmup{true};  // Capture graphs at model creation and before use on a new Engine thread
 
+      // With expert offload, the acceptance feedback caps the verify rows of the next decode cycle at the accepted length
+      // plus this margin (two more when the cycle accepted every row it computed); 0 turns the feedback off. Unset:
+      // ORT_QWEN4_VERIFY_ACTIVE_ROWS_MARGIN, else off with the automatic row floor and 2 with a fixed one.
+      std::optional<int> verify_active_rows_margin;
+
       // Concurrent request slots of the Engine-hosted decode device, in [1, kMaxBatchSize]. Values above 1 need the fold
-      // stack with unified fast prefill (see ValidateQwen38MultiSlotConfig).
+      // stack with unified fast prefill (see ValidateQwen4MultiSlotConfig).
       static constexpr int kMaxBatchSize{8};
       int max_batch_size{1};
       // Set when engine.dynamic_batching resolved to one slot and was cleared for the static Engine path, so
-      // ResolveQwen38MaxBatchSize preserves that authoritative single-slot choice over model.qwen38_graph.max_batch_size,
-      // search.batch_size, and ORT_QWEN38_MAX_BATCH_SIZE.
+      // ResolveQwen4MaxBatchSize preserves that authoritative single-slot choice over model.qwen4_graph.max_batch_size,
+      // search.batch_size, and ORT_QWEN4_MAX_BATCH_SIZE.
       std::optional<int> resolved_max_batch_size;
 
       struct Mtp {
@@ -840,13 +882,17 @@ struct Config {
       // Engine step (an even number, so S=2 pairs stay aligned). With `enabled` it is ingested by the dense chunked
       // prefill session, `chunk` tokens per call, and its state is handed over to the packed decode state + a batched
       // KV-only head prefill. The dense/head_kv/decode sessions share one device copy of every identical initializer
-      // (weights_pool, written by the package builders in tools/qwen38_graph/, e.g. build_package_engine_v12b.py).
+      // (weights_pool, written by the package builders in tools/qwen4_graph/, e.g. build_package_engine_v12b.py).
       // `chunk` 0 selects the default of the path in use: 2048 tokens per step, 8192 per dense chunk.
       struct Prefill {
         bool enabled{false};
         int chunk{0};
-        std::string weights_pool;  // text manifest of the shared initializers (qwen38_weights_pool 1)
-        std::string constants;     // text index + binary of the QSA hand-off constants (qwen38_qsa_consts 1)
+        // Optional upper bound on the fast-prefill chunk (unified or separate dense/head-KV sessions). When unset, unified
+        // prefill defaults to 2048 under elastic MoE offload, 4096 when kv_capacity > 65536, and 8192 otherwise, and
+        // separate prefill is bounded only by kv_capacity. Can be overridden per runtime profile.
+        std::optional<int> max_chunk;
+        std::string weights_pool;  // text manifest of the shared initializers (qwen4_weights_pool 1)
+        std::string constants;     // text index + binary of the QSA hand-off constants (qwen4_qsa_consts 1)
         struct Model {
           std::string filename;
           std::optional<SessionOptions> session_options;
@@ -857,7 +903,7 @@ struct Config {
       bool IsConfigured() const noexcept {
         return !head.filename_s1.empty() || !fold.head_r2.filename.empty() || fold.enabled;
       }
-    } qwen38_graph;
+    } qwen4_graph;
 
     // DFlash 2/DSpark block-drafter metadata. Unlike MTP the drafter is not decoder-shaped: it
     // reads the main model's auxiliary hidden states, predicts a whole block of tokens at once,
@@ -1026,7 +1072,14 @@ struct Config {
     struct Overlay {
       struct Model {
         std::optional<std::string> decoder_filename;
+        std::optional<std::string> embedding_filename;
+        std::optional<std::string> dflash2_filename;
         std::map<std::string, std::string> decoder_session_options;
+        std::optional<Config::Model::Decoder::KvCache> decoder_kv_cache;
+        struct Qwen4GraphPrefill {
+          std::optional<int> chunk;
+          std::optional<int> max_chunk;
+        } qwen4_graph_prefill;
       } model;
 
       struct DynamicBatching {
@@ -1091,6 +1144,7 @@ void InheritSessionOptionsFromParent(const Config::SessionOptions& parent, Confi
 void ClearProviders(Config& config);
 void SetProviderOption(Config& config, std::string_view provider_name, std::string_view option_name, std::string_view option_value);
 void OverlayConfig(Config& config, std::string_view json);
+void ValidateConfigPath(const std::string& path, std::string_view context = {});
 struct RuntimeProfileDeviceFacts {
   uint64_t total_device_memory_bytes{};
   std::optional<bool> is_integrated;
@@ -1117,6 +1171,12 @@ void WarnOnClampedDraftWidth(const Config& config);
 // "CUDAExecutionProvider") to the canonical dispatch-table name; unknown names pass through.
 std::string_view NormalizeProviderName(std::string_view name);
 bool IsGraphCaptureEnabled(const Config::SessionOptions& session_options);
+// Makes the cuda provider option enable_cuda_graph follow the last ep.cuda.enable_cuda_graph config entry, the value
+// IsGraphCaptureEnabled honors. The provider-bridge CUDA EP reads only the provider option, and only when it is
+// appended. Returns true if an option changed.
+bool SyncCudaGraphProviderOption(Config::SessionOptions& session_options);
+// The cuda provider option enable_cuda_graph, or nullopt when no cuda provider options set it.
+std::optional<std::string> GetCudaGraphProviderOption(const Config::SessionOptions& session_options);
 bool IsMultiProfileEnabled(const Config::SessionOptions& session_options);
 
 void SetDecoderProviderOptionsHardwareDeviceType(Config& config, std::string_view provider_name, std::string_view hardware_device_type);

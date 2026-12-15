@@ -1,5 +1,9 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
+"""Deprecated import path of the :mod:`..qwen4` builder package.
+
+Supported builder classes are explicitly forwarded to `builders.qwen4`.
+"""
 
 from .embedding import Qwen4ExpEmbeddingModel
 from .engram import Qwen4ExpEngramModel

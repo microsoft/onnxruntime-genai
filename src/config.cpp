@@ -72,6 +72,21 @@ void InheritProviderOptions(const Config::SessionOptions& parent,
 
 void InheritSessionOptions(const Config::SessionOptions& parent,
                            Config::SessionOptions& child) {
+  std::optional<std::string> child_cuda_graph_entry;
+  for (auto it = child.config_entries.rbegin(); it != child.config_entries.rend(); ++it) {
+    if (it->first == "ep.cuda.enable_cuda_graph") {
+      child_cuda_graph_entry = it->second;
+      break;
+    }
+  }
+  const bool child_cuda_graph_option = std::any_of(
+      child.provider_options.begin(), child.provider_options.end(), [](const Config::ProviderOptions& provider) {
+        return provider.name == "cuda" &&
+               std::any_of(provider.options.begin(), provider.options.end(), [](const Config::NamedString& option) {
+                 return option.first == "enable_cuda_graph";
+               });
+      });
+
   if (!child.intra_op_num_threads) child.intra_op_num_threads = parent.intra_op_num_threads;
   if (!child.inter_op_num_threads) child.inter_op_num_threads = parent.inter_op_num_threads;
   if (!child.enable_cpu_mem_arena) child.enable_cpu_mem_arena = parent.enable_cpu_mem_arena;
@@ -91,6 +106,26 @@ void InheritSessionOptions(const Config::SessionOptions& parent,
   if (!child.graph_optimization_level) child.graph_optimization_level = parent.graph_optimization_level;
   InheritNamedStrings(parent.config_entries, child.config_entries);
   InheritProviderOptions(parent, child);
+  if (child_cuda_graph_option && !child_cuda_graph_entry) {
+    child.config_entries.erase(
+        std::remove_if(child.config_entries.begin(), child.config_entries.end(),
+                       [](const Config::NamedString& entry) {
+                         return entry.first == "ep.cuda.enable_cuda_graph";
+                       }),
+        child.config_entries.end());
+  } else if (child_cuda_graph_entry && !child_cuda_graph_option) {
+    for (auto& provider : child.provider_options) {
+      if (provider.name != "cuda") continue;
+      bool found = false;
+      for (auto& option : provider.options) {
+        if (option.first == "enable_cuda_graph") {
+          option.second = *child_cuda_graph_entry;
+          found = true;
+        }
+      }
+      if (!found) provider.options.emplace_back("enable_cuda_graph", *child_cuda_graph_entry);
+    }
+  }
 }
 
 }  // namespace
@@ -120,10 +155,22 @@ std::unique_ptr<Config> CreateMtpDecoderConfig(const Config& config) {
   auto projected = std::make_unique<Config>(config);
   auto& decoder = projected->model.decoder;
   decoder.filename = mtp.filename;
+  // The MTP head binds its own native unquantized cache, not the target's runtime KV format or overrides.
+  decoder.kv_cache.reset();
+  const auto strip_kv_cache_entries = [](std::vector<Config::NamedString>& entries) {
+    entries.erase(std::remove_if(entries.begin(), entries.end(),
+                                 [](const Config::NamedString& entry) {
+                                   return entry.first.rfind("session.kv_cache.", 0) == 0;
+                                 }),
+                  entries.end());
+  };
   if (mtp.session_options) {
+    Config::SessionOptions inherited_parent = config.model.decoder.session_options;
+    strip_kv_cache_entries(inherited_parent.config_entries);
     decoder.session_options = *mtp.session_options;
-    InheritSessionOptions(config.model.decoder.session_options,
-                          decoder.session_options);
+    InheritSessionOptions(inherited_parent, decoder.session_options);
+  } else {
+    strip_kv_cache_entries(decoder.session_options.config_entries);
   }
   if (mtp.run_options) {
     decoder.run_options = *mtp.run_options;
@@ -1195,6 +1242,148 @@ struct Encoder_Element : JSON::Element {
   EncoderOutputs_Element outputs_{v_.outputs};
 };
 
+struct KvSideFormat_Element : JSON::Element {
+  explicit KvSideFormat_Element(Config::Model::Decoder::KvCache::SideFormat& v) : v_{v} {}
+  void OnValue(std::string_view name, JSON::Value value) override {
+    if (name == "dtype") {
+      v_.dtype = std::string(JSON::Get<std::string_view>(value));
+    } else if (name == "granularity") {
+      v_.granularity = std::string(JSON::Get<std::string_view>(value));
+    } else if (name == "spec") {
+      v_.spec = std::string(JSON::Get<std::string_view>(value));
+    } else {
+      throw JSON::unknown_value_error{};
+    }
+  }
+
+ private:
+  Config::Model::Decoder::KvCache::SideFormat& v_;
+};
+
+struct KvFormatOverride_Element : JSON::Element {
+  explicit KvFormatOverride_Element(Config::Model::Decoder::KvCache::FormatOverride& v) : v_{v} {}
+  void OnValue(std::string_view name, JSON::Value value) override {
+    if (name == "kind") {
+      v_.kind = std::string(JSON::Get<std::string_view>(value));
+    } else if (name == "preset") {
+      v_.preset = std::string(JSON::Get<std::string_view>(value));
+    } else if (name == "k") {
+      v_.k.dtype = std::string(JSON::Get<std::string_view>(value));
+    } else if (name == "v") {
+      v_.v.dtype = std::string(JSON::Get<std::string_view>(value));
+    } else if (name == "kv") {
+      const auto s = std::string(JSON::Get<std::string_view>(value));
+      v_.k.dtype = s;
+      v_.v.dtype = s;
+    } else {
+      throw JSON::unknown_value_error{};
+    }
+  }
+  Element& OnObject(std::string_view name) override {
+    if (name == "k") {
+      k_elem_ = std::make_unique<KvSideFormat_Element>(v_.k);
+      return *k_elem_;
+    }
+    if (name == "v") {
+      v_elem_ = std::make_unique<KvSideFormat_Element>(v_.v);
+      return *v_elem_;
+    }
+    throw JSON::unknown_value_error{};
+  }
+  Element& OnArray(std::string_view name) override {
+    if (name == "layers") {
+      layers_elem_ = std::make_unique<IntArray_Element>(v_.layers);
+      return *layers_elem_;
+    }
+    throw JSON::unknown_value_error{};
+  }
+
+ private:
+  Config::Model::Decoder::KvCache::FormatOverride& v_;
+  std::unique_ptr<KvSideFormat_Element> k_elem_;
+  std::unique_ptr<KvSideFormat_Element> v_elem_;
+  std::unique_ptr<IntArray_Element> layers_elem_;
+};
+
+struct KvFormatOverrides_Element : JSON::Element {
+  explicit KvFormatOverrides_Element(std::vector<Config::Model::Decoder::KvCache::FormatOverride>& v) : v_{v} {}
+  Element& OnObject(std::string_view name) override {
+    if (!name.empty()) throw JSON::unknown_value_error{};
+    v_.emplace_back();
+    elem_ = std::make_unique<KvFormatOverride_Element>(v_.back());
+    return *elem_;
+  }
+
+ private:
+  std::vector<Config::Model::Decoder::KvCache::FormatOverride>& v_;
+  std::unique_ptr<KvFormatOverride_Element> elem_;
+};
+
+struct KvCacheFormat_Element : JSON::Element {
+  explicit KvCacheFormat_Element(Config::Model::Decoder::KvCache::Format& v) : v_{v} {}
+  void OnValue(std::string_view name, JSON::Value value) override {
+    if (name == "preset") {
+      v_.preset = std::string(JSON::Get<std::string_view>(value));
+    } else if (name == "k") {
+      v_.k.dtype = std::string(JSON::Get<std::string_view>(value));
+    } else if (name == "v") {
+      v_.v.dtype = std::string(JSON::Get<std::string_view>(value));
+    } else if (name == "kv") {
+      const auto s = std::string(JSON::Get<std::string_view>(value));
+      v_.k.dtype = s;
+      v_.v.dtype = s;
+    } else if (name == "granularity") {
+      const auto s = std::string(JSON::Get<std::string_view>(value));
+      v_.k.granularity = s;
+      v_.v.granularity = s;
+    } else if (name == "strict") {
+      v_.strict = JSON::Get<bool>(value);
+    } else {
+      throw JSON::unknown_value_error{};
+    }
+  }
+  Element& OnObject(std::string_view name) override {
+    if (name == "k") {
+      k_elem_ = std::make_unique<KvSideFormat_Element>(v_.k);
+      return *k_elem_;
+    }
+    if (name == "v") {
+      v_elem_ = std::make_unique<KvSideFormat_Element>(v_.v);
+      return *v_elem_;
+    }
+    throw JSON::unknown_value_error{};
+  }
+  Element& OnArray(std::string_view name) override {
+    if (name == "overrides") {
+      overrides_elem_ = std::make_unique<KvFormatOverrides_Element>(v_.overrides);
+      return *overrides_elem_;
+    }
+    throw JSON::unknown_value_error{};
+  }
+
+ private:
+  Config::Model::Decoder::KvCache::Format& v_;
+  std::unique_ptr<KvSideFormat_Element> k_elem_;
+  std::unique_ptr<KvSideFormat_Element> v_elem_;
+  std::unique_ptr<KvFormatOverrides_Element> overrides_elem_;
+};
+
+struct KvCache_Element : JSON::Element {
+  explicit KvCache_Element(std::optional<Config::Model::Decoder::KvCache>& v) : v_{v} {}
+  Element& OnObject(std::string_view name) override {
+    if (!v_) v_ = Config::Model::Decoder::KvCache{};
+    if (name == "format") {
+      format_elem_ = std::make_unique<KvCacheFormat_Element>(v_->format);
+      return *format_elem_;
+    }
+    throw JSON::unknown_value_error{};
+  }
+
+ private:
+  std::optional<Config::Model::Decoder::KvCache>& v_;
+  std::unique_ptr<KvCacheFormat_Element> format_elem_;
+};
+
 struct Decoder_Element : JSON::Element {
   explicit Decoder_Element(Config::Model::Decoder& v) : v_{v} {}
 
@@ -1257,6 +1446,11 @@ struct Decoder_Element : JSON::Element {
       v_.sliding_window = Config::Model::Decoder::SlidingWindow{};
       return sliding_window_;
     }
+    if (name == "kv_cache") {
+      v_.kv_cache = Config::Model::Decoder::KvCache{};
+      kv_cache_ = std::make_unique<KvCache_Element>(v_.kv_cache);
+      return *kv_cache_;
+    }
     if (name == "gguf_initializers") {
       return gguf_initializers_;
     }
@@ -1295,6 +1489,7 @@ struct Decoder_Element : JSON::Element {
   DecoderOutputs_Element outputs_{v_.outputs};
   Pipeline_Element pipeline_{v_.pipeline};
   SlidingWindow_Element sliding_window_{v_.sliding_window};
+  std::unique_ptr<KvCache_Element> kv_cache_;
   std::unique_ptr<PipelineModelObject_Element> pipeline_object_;  // object-style pipeline support
   std::unique_ptr<StringArray_Element> layer_types_;
   SharedInitializers_Element shared_initializers_{v_.shared_initializers};
@@ -2473,12 +2668,20 @@ struct Embedding_Element : JSON::Element {
     throw JSON::unknown_value_error{};
   }
 
+  Element& OnArray(std::string_view name) override {
+    if (name == "shared_initializers") {
+      return shared_initializers_;
+    }
+    throw JSON::unknown_value_error{};
+  }
+
  private:
   Config::Model::Embedding& v_;
   std::unique_ptr<SessionOptions_Element> session_options_;
   std::unique_ptr<RunOptions_Element> run_options_;
   EmbeddingInputs_Element inputs_{v_.inputs};
   EmbeddingOutputs_Element outputs_{v_.outputs};
+  SharedInitializers_Element shared_initializers_{v_.shared_initializers};
 };
 
 struct EngramInputs_Element : JSON::Element {
@@ -2556,8 +2759,8 @@ struct Engram_Element : JSON::Element {
   EngramOutputs_Element outputs_{v_.outputs};
 };
 
-struct Qwen38GraphHead_Element : JSON::Element {
-  explicit Qwen38GraphHead_Element(Config::Model::Qwen38Graph::Head& v) : v_{v} {}
+struct Qwen4GraphHead_Element : JSON::Element {
+  explicit Qwen4GraphHead_Element(Config::Model::Qwen4Graph::Head& v) : v_{v} {}
 
   void OnValue(std::string_view name, JSON::Value value) override {
     if (name == "filename_s1") {
@@ -2579,12 +2782,12 @@ struct Qwen38GraphHead_Element : JSON::Element {
   }
 
  private:
-  Config::Model::Qwen38Graph::Head& v_;
+  Config::Model::Qwen4Graph::Head& v_;
   std::unique_ptr<SessionOptions_Element> session_options_;
 };
 
-struct Qwen38GraphMtp_Element : JSON::Element {
-  explicit Qwen38GraphMtp_Element(Config::Model::Qwen38Graph::Mtp& v) : v_{v} {}
+struct Qwen4GraphMtp_Element : JSON::Element {
+  explicit Qwen4GraphMtp_Element(Config::Model::Qwen4Graph::Mtp& v) : v_{v} {}
 
   void OnValue(std::string_view name, JSON::Value value) override {
     if (name == "enabled") {
@@ -2597,11 +2800,11 @@ struct Qwen38GraphMtp_Element : JSON::Element {
   }
 
  private:
-  Config::Model::Qwen38Graph::Mtp& v_;
+  Config::Model::Qwen4Graph::Mtp& v_;
 };
 
-struct Qwen38GraphFoldHeadR2_Element : JSON::Element {
-  explicit Qwen38GraphFoldHeadR2_Element(Config::Model::Qwen38Graph::Fold::HeadR2& v) : v_{v} {}
+struct Qwen4GraphFoldHeadR2_Element : JSON::Element {
+  explicit Qwen4GraphFoldHeadR2_Element(Config::Model::Qwen4Graph::Fold::HeadR2& v) : v_{v} {}
 
   void OnValue(std::string_view name, JSON::Value value) override {
     if (name == "filename") {
@@ -2625,12 +2828,12 @@ struct Qwen38GraphFoldHeadR2_Element : JSON::Element {
   }
 
  private:
-  Config::Model::Qwen38Graph::Fold::HeadR2& v_;
+  Config::Model::Qwen4Graph::Fold::HeadR2& v_;
   std::unique_ptr<SessionOptions_Element> session_options_;
 };
 
-struct Qwen38GraphFold_Element : JSON::Element {
-  explicit Qwen38GraphFold_Element(Config::Model::Qwen38Graph::Fold& v) : v_{v} {}
+struct Qwen4GraphFold_Element : JSON::Element {
+  explicit Qwen4GraphFold_Element(Config::Model::Qwen4Graph::Fold& v) : v_{v} {}
 
   void OnValue(std::string_view name, JSON::Value value) override {
     if (name == "enabled") {
@@ -2660,12 +2863,12 @@ struct Qwen38GraphFold_Element : JSON::Element {
   }
 
  private:
-  Config::Model::Qwen38Graph::Fold& v_;
-  Qwen38GraphFoldHeadR2_Element head_r2_{v_.head_r2};
+  Config::Model::Qwen4Graph::Fold& v_;
+  Qwen4GraphFoldHeadR2_Element head_r2_{v_.head_r2};
 };
 
-struct Qwen38GraphPrefillModel_Element : JSON::Element {
-  explicit Qwen38GraphPrefillModel_Element(Config::Model::Qwen38Graph::Prefill::Model& v) : v_{v} {}
+struct Qwen4GraphPrefillModel_Element : JSON::Element {
+  explicit Qwen4GraphPrefillModel_Element(Config::Model::Qwen4Graph::Prefill::Model& v) : v_{v} {}
 
   void OnValue(std::string_view name, JSON::Value value) override {
     if (name == "filename") {
@@ -2685,12 +2888,12 @@ struct Qwen38GraphPrefillModel_Element : JSON::Element {
   }
 
  private:
-  Config::Model::Qwen38Graph::Prefill::Model& v_;
+  Config::Model::Qwen4Graph::Prefill::Model& v_;
   std::unique_ptr<SessionOptions_Element> session_options_;
 };
 
-struct Qwen38GraphPrefill_Element : JSON::Element {
-  explicit Qwen38GraphPrefill_Element(Config::Model::Qwen38Graph::Prefill& v) : v_{v} {}
+struct Qwen4GraphPrefill_Element : JSON::Element {
+  explicit Qwen4GraphPrefill_Element(Config::Model::Qwen4Graph::Prefill& v) : v_{v} {}
 
   void OnValue(std::string_view name, JSON::Value value) override {
     if (name == "enabled") {
@@ -2698,6 +2901,10 @@ struct Qwen38GraphPrefill_Element : JSON::Element {
     } else if (name == "chunk") {
       v_.chunk = SafeDoubleToInt(JSON::Get<double>(value), name);
       if (v_.chunk < 0) throw std::runtime_error("prefill.chunk must not be negative (0 selects the default)");
+    } else if (name == "max_chunk") {
+      const int max_chunk = SafeDoubleToInt(JSON::Get<double>(value), name);
+      if (max_chunk <= 0) throw std::out_of_range("prefill.max_chunk must be > 0");
+      v_.max_chunk = max_chunk;
     } else if (name == "weights_pool") {
       v_.weights_pool = JSON::Get<std::string_view>(value);
     } else if (name == "constants") {
@@ -2722,31 +2929,46 @@ struct Qwen38GraphPrefill_Element : JSON::Element {
   }
 
  private:
-  Config::Model::Qwen38Graph::Prefill& v_;
-  Qwen38GraphPrefillModel_Element dense_{v_.dense};
-  Qwen38GraphPrefillModel_Element head_kv_{v_.head_kv};
+  Config::Model::Qwen4Graph::Prefill& v_;
+  Qwen4GraphPrefillModel_Element dense_{v_.dense};
+  Qwen4GraphPrefillModel_Element head_kv_{v_.head_kv};
   Int_Array_Element warmup_lengths_{v_.warmup_lengths};
 };
 
-struct Qwen38Graph_Element : JSON::Element {
-  explicit Qwen38Graph_Element(Config::Model::Qwen38Graph& v) : v_{v} {}
+struct Qwen4Graph_Element : JSON::Element {
+  explicit Qwen4Graph_Element(Config::Model::Qwen4Graph& v) : v_{v} {}
 
   void OnValue(std::string_view name, JSON::Value value) override {
     if (name == "plane_library") {
       v_.plane_library = JSON::Get<std::string_view>(value);
     } else if (name == "ple_table") {
       v_.ple_table = JSON::Get<std::string_view>(value);
+    } else if (name == "pipeline_devices") {
+      v_.pipeline_devices = JSON::Get<std::string_view>(value);
+    } else if (name == "parallel_devices") {
+      v_.parallel_devices = JSON::Get<std::string_view>(value);
+    } else if (name == "split_layer") {
+      v_.split_layer = SafeDoubleToInt(JSON::Get<double>(value), name);
+      if (v_.split_layer < 0) {
+        throw std::out_of_range("split_layer must be non-negative, got " + std::to_string(v_.split_layer));
+      }
     } else if (name == "kv_capacity") {
       v_.kv_capacity = SafeDoubleToInt(JSON::Get<double>(value), name);
     } else if (name == "max_batch_size") {
       v_.max_batch_size = SafeDoubleToInt(JSON::Get<double>(value), name);
-      if (v_.max_batch_size < 1 || v_.max_batch_size > Config::Model::Qwen38Graph::kMaxBatchSize) {
+      if (v_.max_batch_size < 1 || v_.max_batch_size > Config::Model::Qwen4Graph::kMaxBatchSize) {
         throw std::out_of_range("max_batch_size must be in [1, " +
-                                std::to_string(Config::Model::Qwen38Graph::kMaxBatchSize) + "], got " +
+                                std::to_string(Config::Model::Qwen4Graph::kMaxBatchSize) + "], got " +
                                 std::to_string(v_.max_batch_size));
       }
     } else if (name == "warmup") {
       v_.warmup = JSON::Get<bool>(value);
+    } else if (name == "verify_active_rows_margin") {
+      const int margin = SafeDoubleToInt(JSON::Get<double>(value), name);
+      if (margin < 0) {
+        throw std::out_of_range("verify_active_rows_margin must be >= 0, got " + std::to_string(margin));
+      }
+      v_.verify_active_rows_margin = margin;
     } else {
       throw JSON::unknown_value_error{};
     }
@@ -2761,16 +2983,28 @@ struct Qwen38Graph_Element : JSON::Element {
   }
 
  private:
-  Config::Model::Qwen38Graph& v_;
-  Qwen38GraphHead_Element head_{v_.head};
-  Qwen38GraphMtp_Element mtp_{v_.mtp};
-  Qwen38GraphFold_Element fold_{v_.fold};
-  Qwen38GraphPrefill_Element prefill_{v_.prefill};
+  Config::Model::Qwen4Graph& v_;
+  Qwen4GraphHead_Element head_{v_.head};
+  Qwen4GraphMtp_Element mtp_{v_.mtp};
+  Qwen4GraphFold_Element fold_{v_.fold};
+  Qwen4GraphPrefill_Element prefill_{v_.prefill};
 };
+
+// Accepts the legacy "qwen38_graph" spelling of the qwen4_graph section, but not both spellings in one JSON object, where
+// key order would silently decide which values win. `seen` is reset when that object completes.
+static void CheckQwen4GraphSpelling(std::optional<std::string>& seen, std::string_view name, std::string_view path) {
+  if (seen && *seen != name) {
+    throw std::runtime_error("Only one of " + std::string(path) + ".qwen4_graph and " + std::string(path) +
+                             ".qwen38_graph may be configured");
+  }
+  seen = std::string(name);
+}
 
 struct Model_Element : JSON::Element {
   explicit Model_Element(Config::Model& v)
       : v_{v}, block_drafter_alias_{v_.dflash2.configured_alias_is_dspark} {}
+
+  void OnComplete(bool /*empty*/) override { graph_spelling_.reset(); }
 
   void OnValue(std::string_view name, JSON::Value value) override {
     if (name == "type") {
@@ -2926,8 +3160,9 @@ struct Model_Element : JSON::Element {
     if (name == "mtp") {
       return mtp_;
     }
-    if (name == "qwen38_graph") {
-      return qwen38_graph_;
+    if (name == "qwen4_graph" || name == "qwen38_graph") {
+      CheckQwen4GraphSpelling(graph_spelling_, name, "model");
+      return qwen4_graph_;
     }
     if (name == "dflash2" || name == "dspark") {
       // DSpark replaces DFlash's candidate selector with a Markov head but emits the same lattice.
@@ -2960,9 +3195,11 @@ struct Model_Element : JSON::Element {
   VAD_Element vad_{v_.vad};
   Moonshine_Element moonshine_{v_.moonshine};
   Mtp_Element mtp_{v_.mtp};
-  Qwen38Graph_Element qwen38_graph_{v_.qwen38_graph};
+  Qwen4Graph_Element qwen4_graph_{v_.qwen4_graph};
   Dflash2_Element dflash2_{v_.dflash2};
   std::optional<bool> block_drafter_alias_;
+  // Spelling of the graph section seen in the current "model" object; distinct documents may use different spellings.
+  std::optional<std::string> graph_spelling_;
 };
 
 // Throws std::runtime_error (rather than std::overflow_error/std::invalid_argument) on failure.
@@ -3453,24 +3690,93 @@ struct RuntimeProfileDecoder_Element : JSON::Element {
     if (name == "session_options") {
       return session_options_;
     }
+    if (name == "kv_cache") {
+      v_.decoder_kv_cache = Config::Model::Decoder::KvCache{};
+      kv_cache_ = std::make_unique<KvCache_Element>(v_.decoder_kv_cache);
+      return *kv_cache_;
+    }
     throw JSON::unknown_value_error{};
   }
 
  private:
   Config::RuntimeProfile::Overlay::Model& v_;
   RuntimeProfileSessionOptions_Element session_options_;
+  std::unique_ptr<KvCache_Element> kv_cache_;
 };
 
-struct RuntimeProfileModel_Element : JSON::Element {
-  explicit RuntimeProfileModel_Element(Config::RuntimeProfile::Overlay::Model& v) : decoder_{v} {}
+struct RuntimeProfileFilename_Element : JSON::Element {
+  explicit RuntimeProfileFilename_Element(std::optional<std::string>& filename) : filename_{filename} {}
+
+  void OnValue(std::string_view name, JSON::Value value) override {
+    if (name != "filename") throw JSON::unknown_value_error{};
+    filename_ = JSON::Get<std::string_view>(value);
+  }
+
+ private:
+  std::optional<std::string>& filename_;
+};
+
+struct RuntimeProfileQwen4GraphPrefill_Element : JSON::Element {
+  explicit RuntimeProfileQwen4GraphPrefill_Element(Config::RuntimeProfile::Overlay::Model::Qwen4GraphPrefill& v)
+      : v_{v} {}
+
+  void OnValue(std::string_view name, JSON::Value value) override {
+    if (name == "chunk") {
+      const int chunk = SafeDoubleToInt(JSON::Get<double>(value), name);
+      if (chunk < 0) throw std::runtime_error("prefill.chunk must not be negative (0 selects the default)");
+      v_.chunk = chunk;
+    } else if (name == "max_chunk") {
+      const int max_chunk = SafeDoubleToInt(JSON::Get<double>(value), name);
+      if (max_chunk <= 0) throw std::out_of_range("prefill.max_chunk must be > 0");
+      v_.max_chunk = max_chunk;
+    } else {
+      throw JSON::unknown_value_error{};
+    }
+  }
+
+ private:
+  Config::RuntimeProfile::Overlay::Model::Qwen4GraphPrefill& v_;
+};
+
+struct RuntimeProfileQwen4Graph_Element : JSON::Element {
+  explicit RuntimeProfileQwen4Graph_Element(Config::RuntimeProfile::Overlay::Model::Qwen4GraphPrefill& v)
+      : prefill_{v} {}
 
   Element& OnObject(std::string_view name) override {
-    if (name == "decoder") return decoder_;
+    if (name == "prefill") return prefill_;
     throw JSON::unknown_value_error{};
   }
 
  private:
+  RuntimeProfileQwen4GraphPrefill_Element prefill_;
+};
+
+struct RuntimeProfileModel_Element : JSON::Element {
+  explicit RuntimeProfileModel_Element(Config::RuntimeProfile::Overlay::Model& v)
+      : decoder_{v},
+        embedding_{v.embedding_filename},
+        dflash2_{v.dflash2_filename},
+        qwen4_graph_{v.qwen4_graph_prefill} {}
+
+  Element& OnObject(std::string_view name) override {
+    if (name == "decoder") return decoder_;
+    if (name == "embedding") return embedding_;
+    if (name == "dflash2") return dflash2_;
+    if (name == "qwen4_graph" || name == "qwen38_graph") {
+      CheckQwen4GraphSpelling(graph_spelling_, name, "overlay.model");
+      return qwen4_graph_;
+    }
+    throw JSON::unknown_value_error{};
+  }
+
+  void OnComplete(bool /*empty*/) override { graph_spelling_.reset(); }
+
+ private:
   RuntimeProfileDecoder_Element decoder_;
+  RuntimeProfileFilename_Element embedding_;
+  RuntimeProfileFilename_Element dflash2_;
+  RuntimeProfileQwen4Graph_Element qwen4_graph_;
+  std::optional<std::string> graph_spelling_;
 };
 
 struct RuntimeProfileEngine_Element : JSON::Element {
@@ -3588,14 +3894,12 @@ struct RuntimeProfiles_Element : JSON::Element {
   std::unique_ptr<RuntimeProfile_Element> element_;
 };
 
-namespace {
-
 // Validates that a config-specified filename/path stays inside the model directory.
 // Throws std::runtime_error if the path is absolute, contains a Windows drive/UNC root,
 // or contains a ".." path traversal component. Empty paths are allowed (no-op). The
 // optional context label is prepended to error messages so callers can identify which
 // config field caused the failure.
-void ValidateConfigPath(const std::string& path, std::string_view context = {}) {
+void ValidateConfigPath(const std::string& path, std::string_view context) {
   if (path.empty()) return;
 
   auto make_error = [&](const std::string& msg) -> std::string {
@@ -3625,8 +3929,6 @@ void ValidateConfigPath(const std::string& path, std::string_view context = {}) 
     }
   }
 }
-
-}  // namespace
 
 template <typename T>
 bool ExactConditionsIntersect(const std::optional<T>& first, const std::optional<T>& second) {
@@ -3741,8 +4043,28 @@ void ValidateRuntimeProfiles(const Config& config) {
       ValidateConfigPath(*profile.overlay.model.decoder_filename,
                          "runtime profile '" + profile.id + "' model.decoder.filename");
     }
+    for (const auto& [filename, field] : {
+             std::pair{profile.overlay.model.embedding_filename, "embedding"},
+             std::pair{profile.overlay.model.dflash2_filename, "dflash2"}}) {
+      if (!filename) continue;
+      const std::string path = "runtime profile '" + profile.id + "' model." + field + ".filename";
+      if (filename->empty()) {
+        throw std::runtime_error(path + " must be non-empty");
+      }
+      ValidateConfigPath(*filename, path);
+    }
+    if ((profile.overlay.model.qwen4_graph_prefill.chunk || profile.overlay.model.qwen4_graph_prefill.max_chunk) &&
+        !ModelType::IsQwen4Graph(config.model.type)) {
+      throw std::runtime_error("runtime profile '" + profile.id +
+                               "' model.qwen4_graph applies only to model.type qwen4_graph, not '" +
+                               config.model.type + "'");
+    }
     if (!profile.overlay.model.decoder_filename &&
+        !profile.overlay.model.embedding_filename && !profile.overlay.model.dflash2_filename &&
         profile.overlay.model.decoder_session_options.empty() &&
+        !profile.overlay.model.decoder_kv_cache &&
+        !profile.overlay.model.qwen4_graph_prefill.chunk &&
+        !profile.overlay.model.qwen4_graph_prefill.max_chunk &&
         !batching.num_blocks && !batching.device_memory_headroom_bytes && !batching.max_batch_size &&
         !batching.max_scheduled_tokens && !batching.prefix_caching &&
         !batching.max_snapshots && !batching.snapshot_cache && !search.chunk_size &&
@@ -3887,6 +4209,11 @@ void SetProviderOption(Config& config, std::string_view provider_name, std::stri
 
   ProviderOptionsArray_Element element{config.model.decoder.session_options.provider_options};
   JSON::Parse(element, json.str());
+  if (normalized_provider == "cuda" && option_name == "enable_cuda_graph") {
+    for (auto& entry : config.model.decoder.session_options.config_entries) {
+      if (entry.first == "ep.cuda.enable_cuda_graph") entry.second = option_value;
+    }
+  }
 }
 
 bool IsGraphCaptureEnabled(const Config::SessionOptions& session_options) {
@@ -3898,6 +4225,11 @@ bool IsGraphCaptureEnabled(const Config::SessionOptions& session_options) {
                                                });
     if (provider_options != session_options.provider_options.end()) {
       if (provider_options->name == "cuda") {
+        for (auto it = session_options.config_entries.rbegin(); it != session_options.config_entries.rend(); ++it) {
+          if (it->first == "ep.cuda.enable_cuda_graph") {
+            return it->second == "1";
+          }
+        }
         for (const auto& value : provider_options->options) {
           if (value.first == "enable_cuda_graph" && value.second == "1") {
             return true;
@@ -3947,6 +4279,40 @@ bool IsGraphCaptureEnabled(const Config::SessionOptions& session_options) {
   }
 
   return false;
+}
+
+bool SyncCudaGraphProviderOption(Config::SessionOptions& session_options) {
+  const auto entry = std::find_if(session_options.config_entries.rbegin(), session_options.config_entries.rend(),
+                                  [](const auto& e) { return e.first == "ep.cuda.enable_cuda_graph"; });
+  if (entry == session_options.config_entries.rend()) return false;
+  bool changed = false;
+  for (auto& po : session_options.provider_options) {
+    if (po.name != "cuda") continue;
+    bool found = false;
+    for (auto& opt : po.options) {
+      if (opt.first == "enable_cuda_graph") {
+        changed = changed || opt.second != entry->second;
+        opt.second = entry->second;
+        found = true;
+      }
+    }
+    if (!found) {
+      po.options.emplace_back("enable_cuda_graph", entry->second);
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+std::optional<std::string> GetCudaGraphProviderOption(const Config::SessionOptions& session_options) {
+  std::optional<std::string> value;
+  for (const auto& po : session_options.provider_options) {
+    if (po.name != "cuda") continue;
+    for (const auto& opt : po.options) {
+      if (opt.first == "enable_cuda_graph") value = opt.second;
+    }
+  }
+  return value;
 }
 
 bool IsMultiProfileEnabled(const Config::SessionOptions& session_options) {
@@ -4212,6 +4578,10 @@ VisionProcessingConfig LoadVisionProcessingConfig(const fs::path& path) {
   return config;
 }
 
+namespace {
+void ValidateModelPaths(const Config& config);
+}  // namespace
+
 void OverlayConfig(Config& config, std::string_view json) {
   Config candidate{config};
   Root_Element root{candidate};
@@ -4221,6 +4591,7 @@ void OverlayConfig(Config& config, std::string_view json) {
   ValidateSpeculativeConfig(candidate);
   ValidateRuntimeProfiles(candidate);
   ModelStateManifest::ValidateConfig(candidate.model.decoder);
+  ValidateModelPaths(candidate);
   ValidateTimestampConfiguration(candidate.model);
   std::swap(config, candidate);
 }
@@ -4245,11 +4616,18 @@ void ApplyRuntimeProfile(Config& config, RuntimeProfileDeviceFacts device) {
   ValidateRuntimeProfiles(config);
   const Config::RuntimeProfile* selected = nullptr;
   // ORTGENAI_ENABLE_RUNTIME_PROFILE=<id> applies that profile whatever the device facts are, to try the profile of a
-  // smaller GPU on a larger one.
+  // smaller GPU on a larger one. A profile that is actually named "none" is resolved first; only when no profile has that
+  // id does "none" skip the runtime profiles and keep the base config.
   const std::string forced_id = GetEnv("ORTGENAI_ENABLE_RUNTIME_PROFILE");
   if (!forced_id.empty()) {
     const auto forced = std::find_if(config.runtime_profiles.begin(), config.runtime_profiles.end(),
                                      [&](const Config::RuntimeProfile& profile) { return profile.id == forced_id; });
+    if (forced == config.runtime_profiles.end() && forced_id == "none") {
+      if (!config.runtime_profiles.empty()) {
+        LogRuntimeProfileSelection("base config (forced by ORTGENAI_ENABLE_RUNTIME_PROFILE=none)", device);
+      }
+      return;
+    }
     if (forced == config.runtime_profiles.end()) {
       throw std::runtime_error("ORTGENAI_ENABLE_RUNTIME_PROFILE='" + forced_id + "' not found in runtime_profiles");
     }
@@ -4285,6 +4663,21 @@ void ApplyRuntimeProfile(Config& config, RuntimeProfileDeviceFacts device) {
   if (selected->overlay.model.decoder_filename) {
     candidate.model.decoder.filename = *selected->overlay.model.decoder_filename;
   }
+  if (selected->overlay.model.decoder_kv_cache) {
+    candidate.model.decoder.kv_cache = *selected->overlay.model.decoder_kv_cache;
+  }
+  if (selected->overlay.model.embedding_filename) {
+    candidate.model.embedding.filename = *selected->overlay.model.embedding_filename;
+  }
+  if (selected->overlay.model.dflash2_filename) {
+    candidate.model.dflash2.filename = *selected->overlay.model.dflash2_filename;
+  }
+  if (selected->overlay.model.qwen4_graph_prefill.chunk) {
+    candidate.model.qwen4_graph.prefill.chunk = *selected->overlay.model.qwen4_graph_prefill.chunk;
+  }
+  if (selected->overlay.model.qwen4_graph_prefill.max_chunk) {
+    candidate.model.qwen4_graph.prefill.max_chunk = *selected->overlay.model.qwen4_graph_prefill.max_chunk;
+  }
   for (const auto& [k, v] : selected->overlay.model.decoder_session_options) {
     // Overlays append to config_entries, so one key can appear more than once. Update every occurrence so that a stale
     // duplicate cannot override the profile value.
@@ -4300,6 +4693,7 @@ void ApplyRuntimeProfile(Config& config, RuntimeProfileDeviceFacts device) {
       entries.emplace_back(k, v);
     }
   }
+  SyncCudaGraphProviderOption(candidate.model.decoder.session_options);
   if (has_batching_overlay) {
     auto& effective = *candidate.engine.dynamic_batching;
     if (batching.num_blocks) effective.num_blocks = batching.num_blocks;
@@ -4384,15 +4778,15 @@ void ValidateModelPaths(const Config& config) {
   ValidateConfigPath(m.moonshine.cross_kv_filename, "model.moonshine.cross_kv_filename");
   ValidateConfigPath(m.moonshine.decoder_kv_filename, "model.moonshine.decoder_kv_filename");
 
-  ValidateConfigPath(m.qwen38_graph.head.filename_s1, "model.qwen38_graph.head.filename_s1");
-  ValidateConfigPath(m.qwen38_graph.head.filename_s2, "model.qwen38_graph.head.filename_s2");
-  ValidateConfigPath(m.qwen38_graph.fold.head_r2.filename, "model.qwen38_graph.fold.head_r2.filename");
-  ValidateConfigPath(m.qwen38_graph.prefill.weights_pool, "model.qwen38_graph.prefill.weights_pool");
-  ValidateConfigPath(m.qwen38_graph.prefill.constants, "model.qwen38_graph.prefill.constants");
-  ValidateConfigPath(m.qwen38_graph.prefill.dense.filename, "model.qwen38_graph.prefill.dense.filename");
-  ValidateConfigPath(m.qwen38_graph.prefill.head_kv.filename, "model.qwen38_graph.prefill.head_kv.filename");
-  ValidateConfigPath(m.qwen38_graph.plane_library, "model.qwen38_graph.plane_library");
-  ValidateConfigPath(m.qwen38_graph.ple_table, "model.qwen38_graph.ple_table");
+  ValidateConfigPath(m.qwen4_graph.head.filename_s1, "model.qwen4_graph.head.filename_s1");
+  ValidateConfigPath(m.qwen4_graph.head.filename_s2, "model.qwen4_graph.head.filename_s2");
+  ValidateConfigPath(m.qwen4_graph.fold.head_r2.filename, "model.qwen4_graph.fold.head_r2.filename");
+  ValidateConfigPath(m.qwen4_graph.prefill.weights_pool, "model.qwen4_graph.prefill.weights_pool");
+  ValidateConfigPath(m.qwen4_graph.prefill.constants, "model.qwen4_graph.prefill.constants");
+  ValidateConfigPath(m.qwen4_graph.prefill.dense.filename, "model.qwen4_graph.prefill.dense.filename");
+  ValidateConfigPath(m.qwen4_graph.prefill.head_kv.filename, "model.qwen4_graph.prefill.head_kv.filename");
+  ValidateConfigPath(m.qwen4_graph.plane_library, "model.qwen4_graph.plane_library");
+  ValidateConfigPath(m.qwen4_graph.ple_table, "model.qwen4_graph.ple_table");
 
   ValidateConfigPath(m.decoder.filename, "model.decoder.filename");
   for (const auto& stage : m.decoder.pipeline) {
@@ -4413,6 +4807,20 @@ void ValidateModelPaths(const Config& config) {
   }
   validate_gguf(m.dflash2.gguf_initializers, "model.dflash2.gguf_initializers");
   validate_gguf(m.mtp.gguf_initializers, "model.mtp.gguf_initializers");
+
+  auto validate_shared_initializers = [](const std::vector<Config::Model::SharedInitializer>& initializers,
+                                         std::string_view prefix) {
+    for (const auto& init : initializers) {
+      ValidateConfigPath(init.data_file, std::string{prefix} + ".data_file");
+    }
+  };
+  validate_shared_initializers(m.embedding.shared_initializers, "model.embedding.shared_initializers");
+  validate_shared_initializers(m.decoder.shared_initializers, "model.decoder.shared_initializers");
+  if (m.draft) {
+    validate_shared_initializers(m.draft->shared_initializers, "model.draft.shared_initializers");
+  }
+  validate_shared_initializers(m.dflash2.shared_initializers, "model.dflash2.shared_initializers");
+  validate_shared_initializers(m.mtp.shared_initializers, "model.mtp.shared_initializers");
 }
 
 }  // namespace
@@ -4478,14 +4886,14 @@ Config::Config(const fs::path& path, std::string_view json_overlay,
     }
   }
 
-  if (model.qwen38_graph.head.session_options.has_value()) {
-    for (const auto& provider_option : model.qwen38_graph.head.session_options->provider_options) {
-      model.qwen38_graph.head.session_options->providers.push_back(provider_option.name);
+  if (model.qwen4_graph.head.session_options.has_value()) {
+    for (const auto& provider_option : model.qwen4_graph.head.session_options->provider_options) {
+      model.qwen4_graph.head.session_options->providers.push_back(provider_option.name);
     }
   }
 
-  for (auto* extra : {&model.qwen38_graph.fold.head_r2.session_options, &model.qwen38_graph.prefill.dense.session_options,
-                      &model.qwen38_graph.prefill.head_kv.session_options}) {
+  for (auto* extra : {&model.qwen4_graph.fold.head_r2.session_options, &model.qwen4_graph.prefill.dense.session_options,
+                      &model.qwen4_graph.prefill.head_kv.session_options}) {
     if (extra->has_value()) {
       for (const auto& provider_option : (*extra)->provider_options) {
         (*extra)->providers.push_back(provider_option.name);
