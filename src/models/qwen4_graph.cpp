@@ -1114,11 +1114,12 @@ void Qwen4GraphEngine::Initialize(bool is_session_recreation) {
   ctx_a_ = PlaneBuffer(plane_, static_cast<size_t>(max_batch_) * kFoldCtxAWords * sizeof(int64_t), stream_);
   ctx_b_ = PlaneBuffer(plane_, static_cast<size_t>(max_batch_) * 2 * sizeof(int64_t), stream_);
   if (fold_) BuildHeadState();  // the fold model binds the head state
+  ple_staged_ = Qwen4PleTableIsStaged();
   BuildTarget();
   ConfigureActiveVerifyRows();
   const auto ple_start = Clock::now();
   const std::filesystem::path model_root{model_.config_->config_path.string()};
-  ple_ = std::make_unique<Qwen4PleTable>(plane_, model_root / q.ple_table, model_root, capacity_);
+  ple_ = std::make_unique<Qwen4PleTable>(plane_, model_root / q.ple_table, model_root, capacity_, ple_staged_);
   ple_register_seconds = SecondsSince(ple_start);
   params_dev_ = PlaneBuffer(plane_, sizeof(Qwen4PleParams), stream_);
   plane_.Check(plane_.memcpy_h2d(params_dev_.data(), &ple_->params, sizeof(Qwen4PleParams), stream_), "PLE params");
@@ -1658,8 +1659,9 @@ void Qwen4GraphEngine::ConfigureActiveVerifyRows() {
   int floor_rows = 0;
   int margin = 2;
   const std::string cost_env = GetQwen4Env("VERIFY_ROW_COST");
+  const bool auto_full_gpu = !offload_enabled && plane_.dflash_select_req != nullptr;
   if (lower.empty() || lower == "auto") {
-    if (!offload_enabled && cost_env.empty()) return;
+    if (!offload_enabled && !auto_full_gpu && cost_env.empty()) return;
     // Every extra verify row adds distinct experts to read from VRAM/DRAM, so the score-based selector
     // may trim a window down when the drafter is unsure.
     floor_rows = 2;
@@ -1670,14 +1672,14 @@ void Qwen4GraphEngine::ConfigureActiveVerifyRows() {
     if (floor_rows < 2 || floor_rows >= verify_rows_) return;
   }
   const auto& configured_margin = model_.config_->model.qwen4_graph.verify_active_rows_margin;
-  if (configured_margin.has_value()) {
-    margin = *configured_margin;
-  } else if (const std::string margin_env = GetQwen4Env("VERIFY_ACTIVE_ROWS_MARGIN"); !margin_env.empty()) {
+  if (const std::string margin_env = GetQwen4Env("VERIFY_ACTIVE_ROWS_MARGIN"); !margin_env.empty()) {
     margin = std::max(0, std::atoi(margin_env.c_str()));
+  } else if (offload_enabled && configured_margin.has_value()) {
+    margin = *configured_margin;
   }
   // A margin of verify_rows_ already lifts the cap; a larger one could only overflow the feedback sum.
   margin = std::min(margin, verify_rows_);
-  active_rows_cost_milli_ = offload_enabled ? kDefaultVerifyRowCostMilli : 0;
+  active_rows_cost_milli_ = offload_enabled ? kDefaultVerifyRowCostMilli : kDefaultFullGpuVerifyRowCostMilli;
   if (!cost_env.empty()) {
     active_rows_cost_milli_ = std::clamp(static_cast<int>(std::atof(cost_env.c_str()) * 1000.0 + 0.5), 0, 4095);
   }
@@ -1778,7 +1780,7 @@ void Qwen4GraphEngine::BuildTarget() {
     const auto description = ParseQwen4PleDescription(root / config.model.qwen4_graph.ple_table);
     // Only a staged Q8_0 table can be gathered on the CPU while the graph runs, and only graphs that read PLE data
     // through CUDA MatMulPacked can wait for it (a shape-only alias is OK).
-    if (Qwen4PleTableIsStaged() && description.format == Qwen4PleFormat::kQ8_0 &&
+    if (ple_staged_ && description.format == Qwen4PleFormat::kQ8_0 &&
         session.GetModelMetadata()->LookupCustomMetadataMap("com.microsoft.genai.ple_matmul_packed_input") == ple_name) {
       set_ple_ready = reinterpret_cast<RegisterHostReadyFn>(Qwen4FindCudaEpSymbol("OrtCudaMatMulPackedSetHostReady"));
     }
@@ -4155,7 +4157,7 @@ void Qwen4GraphEngine::EnqueueFold() {
   if (force_reject_) ForceRejectDraft();
   ledger_.RequireRoom(verify_rows_, "the next verify step");
   EnsureStoreKvCapacity(ledger_.Length() + static_cast<size_t>(verify_rows_) + 16);
-  if (active_rows_inflight_) {
+  if (active_rows_inflight_ && active_rows_margin_ > 0) {
     // Capture the final selected row count (after dflash_select and any suffix-draft override) before RunTarget
     // publishes the cycle record so WaitCycleSlot reads the actual selected count without an extra sync stall.
     plane_.Check(plane_.memcpy_d2h(stage_host_ + 16,
@@ -4490,7 +4492,26 @@ void Qwen4GraphEngine::DraftSlot(int slot, const uint8_t* features, size_t rows,
   if (propose) {
     slot_draft_shared_[slot] = false;
     if (plane_.dflash_select) {
-      if (slot == 0 && active_verify_rows_ > 0 && !run_hints_.InWarmup() && !force_reject_) {
+      const bool want_adaptive = (slot == 0 && active_verify_rows_ > 0 && !run_hints_.InWarmup() && !force_reject_);
+      if (plane_.dflash_select_req) {
+        int64_t packed_req = 0;
+        if (want_adaptive) {
+          packed_req = -((static_cast<int64_t>(active_rows_cost_milli_ & 0xFFF) << 16) |
+                         static_cast<int64_t>((active_rows_floor_ << 8) | (active_verify_rows_ & 0xFF)));
+          if (active_rows_margin_ > 0) stage_host_[16] = 0;
+          active_rows_inflight_ = true;
+        } else if (slot == 0 && active_rows_inflight_) {
+          packed_req = 1;
+          active_rows_inflight_ = false;
+        }
+        plane_.Check(plane_.dflash_select_req(stream_, dflash_->CandidateIds().GetRawData(),
+                                              dflash_->Scores().GetRawData(), ctl_slot(slot),
+                                              verify_rows_ - 1, model_.config_->model.dflash2.selector_top_k,
+                                              packed_req),
+                     "select DFlash drafts on device");
+        return;
+      }
+      if (want_adaptive) {
         const int64_t packed_req = -((static_cast<int64_t>(active_rows_cost_milli_ & 0xFFF) << 16) |
                                      static_cast<int64_t>((active_rows_floor_ << 8) | (active_verify_rows_ & 0xFF)));
         stage_host_[15] = packed_req;
@@ -4506,6 +4527,7 @@ void Qwen4GraphEngine::DraftSlot(int slot, const uint8_t* features, size_t rows,
                    "select DFlash drafts on device");
       return;
     }
+    if (slot == 0 && active_rows_inflight_) ClearActiveVerifyRowsAsync();
     if (drafts.size() != 1 || drafts[0].size() != size_t(verify_rows_ - 1))
       throw std::runtime_error("DFlash experiment returned an incomplete proposal");
     constexpr int slots[7] = {2, 8, 9, 10, 11, 12, 13};
@@ -4513,6 +4535,8 @@ void Qwen4GraphEngine::DraftSlot(int slot, const uint8_t* features, size_t rows,
       const int64_t d = drafts[0][i];
       WriteCtlSlot(slot, slots[i], {&d, 1});
     }
+  } else if (slot == 0 && active_rows_inflight_) {
+    ClearActiveVerifyRowsAsync();
   }
 }
 
@@ -4609,9 +4633,9 @@ Qwen4CycleRecord Qwen4GraphEngine::WaitCycleSlot(int slot_idx) {
     }
   }
   std::atomic_thread_fence(std::memory_order_acquire);
-  const bool had_active_rows = (slot_idx == 0) && active_rows_inflight_;
+  const bool had_active_rows = (slot_idx == 0) && active_rows_inflight_ && (active_rows_margin_ > 0);
   const int64_t selected_raw = had_active_rows ? *static_cast<volatile const int64_t*>(stage_host_ + 16) : 0;
-  if (slot_idx == 0) ClearActiveVerifyRowsAsync();
+  if (slot_idx == 0 && !plane_.dflash_select_req) ClearActiveVerifyRowsAsync();
   Qwen4CycleRecord result;
   const uint64_t raw1 = static_cast<uint64_t>(record[1]);
   const uint64_t raw2 = static_cast<uint64_t>(record[2]);
@@ -6379,6 +6403,15 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
            adj_offload, root, offload_admission_kv_capacity, adaptive_budget, request_slots, elastic_kv,
            kv_hot_cache_tokens_, streamed_qsa_layers_, kv_elem_bytes, total_qsa_layers)) {
     session_options_->AddConfigEntry(key.c_str(), value.c_str());
+  }
+  {
+    const auto& cfg_entries = config_->model.decoder.session_options.config_entries;
+    const bool has_w8a8_cfg =
+        std::any_of(cfg_entries.begin(), cfg_entries.end(),
+                    [](const auto& kv) { return kv.first == "ep.cuda.matmul_nbits_w8a8_prefill"; });
+    if (!has_w8a8_cfg) {
+      session_options_->AddConfigEntry("ep.cuda.matmul_nbits_w8a8_prefill", "1");
+    }
   }
   if (elastic_offload_coord) {
     constexpr uint64_t kMinVmmElasticReclaimBytes = 512ULL << 20;
