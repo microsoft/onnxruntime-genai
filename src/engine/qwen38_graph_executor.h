@@ -32,6 +32,8 @@ struct Qwen38StepRequest {
   std::span<const int32_t> tokens;  // the Request's whole token history (prompt of every turn plus generated tokens)
   size_t token_budget{};            // generated tokens the turn may still produce
   size_t session_budget{};          // tokens the session may still hold
+  Qwen38DecodeDevice::TokenSampler sampler;
+  Qwen38DecodeDevice::SampledDraftCallbacks sampled_draft_callbacks;
 };
 
 struct Qwen38StepResult {
@@ -63,6 +65,7 @@ class Qwen38GraphSession : public FixedSlotSession {
 
   // Maximum number of concurrent requests the device can hold.
   size_t MaxBatchSize() const override;
+  bool SupportsSampling() const { return device_->SupportsSampling(); }
 
   // A new owner or turn announces its authoritative history length before bounded ingestion.
 
@@ -188,6 +191,7 @@ struct Qwen38GraphExecutor final : ModelExecutor {
 
   void Decode(ScheduledRequests& scheduled_requests, ExecutionContext& context) override;
   bool SelectsOwnTokens() const override { return true; }
+  bool SupportsSampling() const override { return session_->SupportsSampling(); }
   void ValidateTurn(const EffectiveTurnPolicy& policy, const TurnOptions& options) const override;
   void AddSpeculativeStats(SpeculativeStats& stats) const override { session_->AddStats(stats); }
   void OnExecutionFailure() noexcept override { session_->Poison(); }

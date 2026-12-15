@@ -2779,6 +2779,15 @@ struct Qwen38Graph_Element : JSON::Element {
       v_.plane_library = JSON::Get<std::string_view>(value);
     } else if (name == "ple_table") {
       v_.ple_table = JSON::Get<std::string_view>(value);
+    } else if (name == "pipeline_devices") {
+      v_.pipeline_devices = JSON::Get<std::string_view>(value);
+    } else if (name == "parallel_devices") {
+      v_.parallel_devices = JSON::Get<std::string_view>(value);
+    } else if (name == "split_layer") {
+      v_.split_layer = SafeDoubleToInt(JSON::Get<double>(value), name);
+      if (v_.split_layer < 0) {
+        throw std::out_of_range("split_layer must be non-negative, got " + std::to_string(v_.split_layer));
+      }
     } else if (name == "kv_capacity") {
       v_.kv_capacity = SafeDoubleToInt(JSON::Get<double>(value), name);
     } else if (name == "max_batch_size") {
@@ -2790,6 +2799,12 @@ struct Qwen38Graph_Element : JSON::Element {
       }
     } else if (name == "warmup") {
       v_.warmup = JSON::Get<bool>(value);
+    } else if (name == "verify_active_rows_margin") {
+      const int margin = SafeDoubleToInt(JSON::Get<double>(value), name);
+      if (margin < 0) {
+        throw std::out_of_range("verify_active_rows_margin must be >= 0, got " + std::to_string(margin));
+      }
+      v_.verify_active_rows_margin = margin;
     } else {
       throw JSON::unknown_value_error{};
     }

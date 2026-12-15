@@ -17,7 +17,8 @@ Key capabilities:
    partition QMoE layers.
 3. Single-package support for BOTH pure GPU execution and QMoE CPU/GPU hybrid offload:
    - Standard `com.microsoft::QMoE` nodes with `router_weights` (input 14) cleared (`swiglu_fusion=1`, `normalize_routing_weights=1`).
-   - Built-in `runtime_profiles` in `genai_config.json` (`consumer-gpu-24g`, `consumer-gpu-24g-host-64g`,
+   - Built-in `runtime_profiles` in `genai_config.json` (`consumer-gpu-16g`, `consumer-gpu-16g-host-48g`,
+     `consumer-gpu-24g`, `consumer-gpu-24g-host-64g`,
      `consumer-gpu-30g-ram-48g-32k`, `consumer-gpu-30g-ram-48g-32k-full`, `consumer-gpu-32g`) plus `expert-profile.bin`
      (STRP v1 popularity profile), so datacenter GPUs (`> 36.5 GB` VRAM) run full-HBM GPU mode automatically while 20-36.5 GB
      GPUs (or `ORTGENAI_ENABLE_RUNTIME_PROFILE` / `ORT_QMOE_DEVICE_BUDGET_MB`) run QMoE hybrid offload on the exact same model folder.
@@ -1607,6 +1608,8 @@ def offload_session_options(
     host_expert_bytes: str | None = None,
     popularity_file: str | None = None,
     node_overrides: str | None = None,
+    peer_device_ids: str | None = None,
+    peer_device_expert_bytes: str | None = None,
 ) -> dict[str, str]:
     if mode not in OFFLOAD_MODES:
         raise ValueError(f"offload mode {mode!r} is not one of {OFFLOAD_MODES}")
@@ -1618,6 +1621,8 @@ def offload_session_options(
         "host_expert_bytes": host_expert_bytes,
         "popularity_file": popularity_file,
         "node_overrides": node_overrides,
+        "peer_device_ids": peer_device_ids,
+        "peer_device_expert_bytes": peer_device_expert_bytes,
     }
     options.update({key: value for key, value in optional.items() if value})
     return {OFFLOAD_OPTION_PREFIX + key: value for key, value in options.items()}
@@ -1701,12 +1706,85 @@ def default_runtime_profiles(
     bs4: int = 32,
     bs3: int = 64,
     bs2: int = 64,
+    popularity_file: str | None = EXPERT_PROFILE_NAME,
 ) -> list[dict]:
-    """Hardware-matched `runtime_profiles` sizing `num_blocks` and VRAM thresholds to the model's footprint."""
+    """Hardware-matched `runtime_profiles` sizing `num_blocks` and VRAM thresholds to the model's footprint.
+
+    `popularity_file` names the packaged expert popularity profile, or None when the package has none.
+    """
     vram_info = estimate_peak_vram_and_thresholds(x_int4, y_int3, z_int2, bs4=bs4, bs3=bs3, bs2=bs2)
     min_128k = vram_info["min_vram_128k_bytes"]
     min_256k = vram_info["min_vram_256k_bytes"]
-    return [
+    profiles = [
+        {
+            "id": "consumer-gpu-16g",
+            "eligibility": {
+                "minimum_total_device_memory_bytes": 15032385536,
+                "maximum_total_device_memory_bytes": 21474836479,
+                "minimum_effective_host_memory_bytes": 64424509440,
+                "is_integrated": False,
+            },
+            "overlay": {
+                "model": {
+                    "decoder": {
+                        "filename": decoder_filename,
+                        "session_options": {
+                            "session.moe.offload.mode": "required",
+                            "session.moe.offload.placement": "adaptive",
+                            "session.moe.offload.cpu_execution": "auto",
+                            "session.moe.offload.device_expert_bytes": "10351538176",
+                            "session.moe.offload.popularity_file": EXPERT_PROFILE_NAME,
+                        },
+                    }
+                },
+                "search": {
+                    "chunk_size": 4096,
+                },
+                "engine": {
+                    "dynamic_batching": {
+                        "num_blocks": NUM_BLOCKS_32K,
+                        "max_batch_size": 1,
+                        "max_scheduled_tokens": 4096,
+                        "max_snapshots": 0,
+                    }
+                },
+            },
+        },
+        {
+            "id": "consumer-gpu-16g-host-48g",
+            "eligibility": {
+                "minimum_total_device_memory_bytes": 15032385536,
+                "maximum_total_device_memory_bytes": 21474836479,
+                "maximum_effective_host_memory_bytes": 64424509439,
+                "is_integrated": False,
+            },
+            "overlay": {
+                "model": {
+                    "decoder": {
+                        "filename": decoder_filename,
+                        "session_options": {
+                            "session.moe.offload.mode": "required",
+                            "session.moe.offload.placement": "adaptive",
+                            "session.moe.offload.cpu_execution": "auto",
+                            "session.moe.offload.device_expert_bytes": "10351538176",
+                            "session.moe.offload.host_expert_bytes": "17179869184",
+                            "session.moe.offload.popularity_file": EXPERT_PROFILE_NAME,
+                        },
+                    }
+                },
+                "search": {
+                    "chunk_size": 4096,
+                },
+                "engine": {
+                    "dynamic_batching": {
+                        "num_blocks": NUM_BLOCKS_32K,
+                        "max_batch_size": 1,
+                        "max_scheduled_tokens": 4096,
+                        "max_snapshots": 0,
+                    }
+                },
+            },
+        },
         {
             "id": "consumer-gpu-24g",
             "eligibility": {
@@ -1962,6 +2040,21 @@ def default_runtime_profiles(
             },
         },
     ]
+    set_runtime_profiles_popularity_file(profiles, popularity_file)
+    return profiles
+
+
+def set_runtime_profiles_popularity_file(profiles: list[dict] | None, popularity_file: str | None) -> None:
+    """Point every profile overlay that names a popularity file at `popularity_file`, or drop it when None."""
+    key = OFFLOAD_OPTION_PREFIX + "popularity_file"
+    for profile in profiles or []:
+        sopts = profile.get("overlay", {}).get("model", {}).get("decoder", {}).get("session_options")
+        if not isinstance(sopts, dict) or key not in sopts:
+            continue
+        if popularity_file:
+            sopts[key] = popularity_file
+        else:
+            del sopts[key]
 
 
 def default_base_genai_config() -> dict:
@@ -2708,6 +2801,7 @@ def configure_rc5_genai_config(
     stop_token_ids: list[int] | None = None,
     include_runtime_profiles: bool = True,
     offload_entries: dict[str, str] | None = None,
+    parallel_devices: str | None = None,
     max_context_length: int | None = DEFAULT_MAX_CONTEXT_LENGTH,
     x_int4: int = 48,
     y_int3: int = 0,
@@ -2717,8 +2811,13 @@ def configure_rc5_genai_config(
     bs2: int = 64,
     capacity: ContextCapacity | None = None,
     tactic_cache_dir: Path | None = None,
+    popularity_file: str | None = EXPERT_PROFILE_NAME,
 ) -> list[str]:
-    """Update `genai_config.json` in place for RC5 GPU + QMoE offload compatibility and return migration notes."""
+    """Update `genai_config.json` in place for RC5 GPU + QMoE offload compatibility and return migration notes.
+
+    `popularity_file` names the packaged expert popularity profile, or None when the package has none: the runtime
+    profiles then do not request one.
+    """
     model_sec = config.setdefault("model", {})
     model_sec.setdefault("decoder", {})["num_attention_heads"] = 24
     if capacity is not None:
@@ -2740,6 +2839,11 @@ def configure_rc5_genai_config(
     changes: list[str] = []
     if isinstance(qwen, dict):
         changes.extend(migrate_qwen38_graph_config(qwen))
+        if parallel_devices is not None:
+            if parallel_devices:
+                qwen["parallel_devices"] = parallel_devices
+            else:
+                qwen.pop("parallel_devices", None)
         prefill = qwen.setdefault("prefill", {})
         if prefill.get("enabled", True):
             chunk = RC5_PREFILL_CONFIG["chunk"] if prefill_chunk is None else prefill_chunk
@@ -2816,8 +2920,16 @@ def configure_rc5_genai_config(
         eff_y = y_int3 if (x_int4 != 48 or y_int3 != 0 or z_int2 != 0) else (1 if has_int3_layers else 0)
         eff_x = x_int4 if (x_int4 != 48 or y_int3 != 0 or z_int2 != 0) else (47 if has_int3_layers else 48)
         config["runtime_profiles"] = default_runtime_profiles(
-            dec_file, x_int4=eff_x, y_int3=eff_y, z_int2=z_int2, bs4=bs4, bs3=bs3, bs2=bs2
+            dec_file,
+            x_int4=eff_x,
+            y_int3=eff_y,
+            z_int2=z_int2,
+            bs4=bs4,
+            bs3=bs3,
+            bs2=bs2,
+            popularity_file=popularity_file,
         )
+    set_runtime_profiles_popularity_file(config.get("runtime_profiles"), popularity_file)
     if tactic_cache_dir is not None:
         for section in ("decoder", "dflash2"):
             opts = model_sec.setdefault(section, {}).setdefault("session_options", {})
@@ -3127,6 +3239,9 @@ def build_rc5_package(
     offload_placement: str = "adaptive",
     device_expert_bytes: str | None = None,
     host_expert_bytes: str | None = None,
+    peer_device_ids: str | None = None,
+    peer_device_expert_bytes: str | None = None,
+    parallel_devices: str | None = None,
     target_resident_slots: int | None = None,
     total_resident_slots: int | None = None,
     min_slots_per_layer: int | None = None,
@@ -3437,13 +3552,26 @@ def build_rc5_package(
             host_expert_bytes=host_expert_bytes,
             popularity_file=EXPERT_PROFILE_NAME if resolved_profile is not None else None,
             node_overrides=node_overrides_str,
+            peer_device_ids=peer_device_ids,
+            peer_device_expert_bytes=peer_device_expert_bytes,
         )
-    elif device_expert_bytes is not None or host_expert_bytes is not None:
+    elif (
+        device_expert_bytes is not None
+        or host_expert_bytes is not None
+        or peer_device_ids is not None
+        or peer_device_expert_bytes is not None
+    ):
         explicit_offload_entries = {}
         if device_expert_bytes is not None:
             explicit_offload_entries["session.moe.offload.device_expert_bytes"] = str(budget_bytes(device_expert_bytes))
         if host_expert_bytes is not None:
             explicit_offload_entries["session.moe.offload.host_expert_bytes"] = str(budget_bytes(host_expert_bytes))
+        if peer_device_ids is not None:
+            explicit_offload_entries["session.moe.offload.peer_device_ids"] = peer_device_ids
+        if peer_device_expert_bytes is not None:
+            explicit_offload_entries["session.moe.offload.peer_device_expert_bytes"] = str(
+                budget_bytes(peer_device_expert_bytes)
+            )
 
     if base_pkg_resolved is not None and (base_pkg_resolved / "genai_config.json").is_file():
         config = json.loads((base_pkg_resolved / "genai_config.json").read_text())
@@ -3457,6 +3585,7 @@ def build_rc5_package(
         stop_token_ids=stop_token_ids,
         include_runtime_profiles=True,
         offload_entries=explicit_offload_entries,
+        parallel_devices=parallel_devices,
         x_int4=len(layers_4),
         y_int3=len(layers_3),
         z_int2=len(layers_2),
@@ -3465,6 +3594,7 @@ def build_rc5_package(
         bs2=bs2,
         capacity=capacity,
         tactic_cache_dir=tactic_cache_dir,
+        popularity_file=EXPERT_PROFILE_NAME if resolved_profile is not None else None,
     )
 
     if base_pkg_resolved is not None:
@@ -3846,6 +3976,24 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--host-expert-bytes", type=budget_bytes, default=None, help="session.moe.offload.host_expert_bytes"
     )
+    ap.add_argument(
+        "--peer-device-ids",
+        type=str,
+        default=None,
+        help="Optional session.moe.offload.peer_device_ids ('auto', 'disabled', or 'd1[,d2,...,d7]')",
+    )
+    ap.add_argument(
+        "--peer-device-expert-bytes",
+        type=budget_bytes,
+        default=None,
+        help="Optional session.moe.offload.peer_device_expert_bytes",
+    )
+    ap.add_argument(
+        "--parallel-devices",
+        type=str,
+        default=None,
+        help="Optional model.qwen38_graph.parallel_devices ('auto' or 'd0,d1[,...,d7]')",
+    )
     ap.add_argument("--target-resident-slots", type=int, default=None, help="Per-layer resident expert slot cap")
     ap.add_argument(
         "--total-resident-slots", type=int, default=None, help="Total resident expert slots across all layers"
@@ -4028,6 +4176,9 @@ def main(argv: list[str] | None = None) -> int:
             offload_placement=args.offload_placement,
             device_expert_bytes=args.device_expert_bytes,
             host_expert_bytes=args.host_expert_bytes,
+            peer_device_ids=args.peer_device_ids,
+            peer_device_expert_bytes=args.peer_device_expert_bytes,
+            parallel_devices=args.parallel_devices,
             target_resident_slots=args.target_resident_slots,
             total_resident_slots=args.total_resident_slots,
             min_slots_per_layer=args.min_slots_per_layer,

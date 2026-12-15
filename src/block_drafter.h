@@ -63,6 +63,7 @@ Tensor& BlockDrafterStepTensor(std::unique_ptr<Tensor>& slot, DeviceInterface* d
 
 bool BlockDrafterCanJoin(bool draft_eligible, size_t first_position, size_t context_window = 0) noexcept;
 
+// Invalid scores yield an empty proposal row; committed-feature ingestion and other request slots remain valid.
 TargetTokenSelection BlockDrafterIndependentDraftDistribution(
     const int32_t* candidate_ids, const float* logits, size_t top_k,
     float temperature, float top_p, float min_p);

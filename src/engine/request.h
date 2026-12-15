@@ -249,6 +249,23 @@ struct Request : std::enable_shared_from_this<Request>,
    * @brief The generation policy the currently admitted turn resolved to.
    */
   const EffectiveTurnPolicy& TurnPolicy() const noexcept { return turn_policy_; }
+  int32_t SampleExternalLogits(std::span<const float> logits);
+
+  struct ExternalDraftVerification {
+    int32_t token{};
+    bool accepted{};
+    bool is_stop{};
+  };
+  void SampleExternalDraftLattice(size_t top_k, std::span<const int32_t> candidate_ids,
+                                  std::span<const float> scores, size_t steps,
+                                  std::vector<int32_t>& out_tokens,
+                                  std::vector<std::vector<int32_t>>& out_dist_indices,
+                                  std::vector<std::vector<float>>& out_dist_probs);
+  int32_t SampleExternalDraftDistribution(std::span<const int32_t> indices,
+                                          std::span<const float> probs);
+  ExternalDraftVerification VerifyExternalSampledDraftRow(
+      std::span<const float> logits, int32_t draft_token,
+      std::span<const int32_t> draft_indices, std::span<const float> draft_probs);
 
   /**
    * @brief Model/Engine-configured prefill chunk size, or nothing when chunking is disabled.

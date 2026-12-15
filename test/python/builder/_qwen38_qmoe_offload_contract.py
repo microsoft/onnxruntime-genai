@@ -143,6 +143,32 @@ def _auto_or_uint64(key: str, value: str) -> int | None:
     return parsed
 
 
+def parse_peer_device_ids(raw: str) -> tuple[bool, list[int]]:
+    """``TryParsePeerDeviceList``: 'auto', 'disabled'/'off'/'none'/'-1', or 1..7 distinct non-negative GPU ordinals."""
+    v = raw.strip(C_WHITESPACE).lower()
+    if not v or v in ("disabled", "off", "none", "-1"):
+        return False, []
+    if v == "auto":
+        return True, []
+    invalid = ContractError(
+        f"Invalid {OFFLOAD_PREFIX}peer_device_ids value '{raw}'; expected 'auto', 'disabled', '-1', "
+        "or 1..7 distinct non-negative GPU ordinals (e.g. '1,2,3')."
+    )
+    parts = v.split(",")
+    ids: list[int] = []
+    for part in parts:
+        tok = part.strip(C_WHITESPACE)
+        if not tok:
+            raise invalid
+        parsed = _int32(tok)
+        if parsed is None or parsed < 0 or parsed in ids:
+            raise invalid
+        ids.append(parsed)
+        if len(ids) > 7:
+            raise invalid
+    return False, ids
+
+
 def parse_session_entries(entries: Mapping[str, str], model_dir: Path | None = None) -> dict:
     """``MoeOffloadSessionPolicy::ParseFromConfigOptions``: the policy, or ContractError for an entry it rejects."""
     policy = {
@@ -172,8 +198,23 @@ def parse_session_entries(entries: Mapping[str, str], model_dir: Path | None = N
             policy["placement"] = _choice(
                 key, value, {"static": "static", "adaptive": "adaptive"}, "'static' or 'adaptive'"
             )
-        elif name in ("device_expert_bytes", "host_expert_bytes", "pinned_bytes", "reserve_device_bytes"):
-            policy[name] = _auto_or_uint64(key, value)
+        elif name in (
+            "device_expert_bytes",
+            "host_expert_bytes",
+            "pinned_bytes",
+            "reserve_device_bytes",
+            "peer_device_expert_bytes",
+            "peer_reserve_device_bytes",
+        ):
+            policy[name] = _auto_or_uint64(key, value.strip(C_WHITESPACE))
+        elif name == "elastic_reclaim_bytes":
+            if _uint64(value) is None:
+                raise ContractError(f"Invalid {key} value '{value}'; expected non-negative integer bytes.")
+            policy[name] = int(value)
+        elif name == "peer_device_ids":
+            auto_peers, peer_ids = parse_peer_device_ids(value)
+            policy["peer_devices_auto"] = auto_peers
+            policy["peer_device_ids"] = peer_ids
         elif name in ("device_working_bytes", "host_working_bytes"):
             if not _uint64(value):
                 raise ContractError(f"Invalid {key} value '{value}'; expected positive integer bytes.")

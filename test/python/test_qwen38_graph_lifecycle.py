@@ -1,7 +1,7 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
 
-"""Real CUDA graph ownership tests (set ORT_QWEN38_TEST_MODEL to an exported package)."""
+"""Real CUDA Plugin tests (set ORT_QWEN38_TEST_MODEL and ORT_QWEN38_TEST_CUDA_PLUGIN)."""
 
 import gc
 import json
@@ -131,3 +131,129 @@ def test_failed_warmup_discards_captures_before_retry(model_path, monkeypatch):
     finally:
         del model
         gc.collect()
+
+
+@pytest.fixture
+def attention_package(model_path, monkeypatch):
+    if not os.environ.get("ORT_QWEN38_TEST_CUDA_PLUGIN"):
+        pytest.skip("attention parity requires an explicitly registered CUDA Plugin")
+    onnx = pytest.importorskip("onnx")
+    config = json.loads((model_path / "genai_config.json").read_text())
+    qwen = config["model"]["qwen38_graph"]
+    assert not qwen.get("prefill", {}).get("dense", {}).get("filename"), "a unified prefill package is required"
+    graph = onnx.load(model_path / config["model"]["decoder"]["filename"], load_external_data=False)
+    assert any(node.op_type == "DynamicSparseAttention" for node in graph.graph.node), (
+        "this gate must execute real QSA attention, not the synthetic counter graph"
+    )
+    for key in (
+        "ORT_QWEN38_PIPELINE_DEVICES",
+        "ORT_QWEN38_PARALLEL_DEVICES",
+        "ORT_QWEN38_SPLIT_LAYER",
+        "ORT_QWEN38_SPLIT_MODEL_DIR",
+        "ORT_QWEN38_KV_RESIDENT",
+        "ORT_DSA_KV_HOT_CACHE_TOKENS",
+        "ORT_QWEN38_KV_STREAM_LAYERS",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("ORT_QWEN38_PIPELINE_PREFILL", "1")
+    return model_path
+
+
+def _attention_tokens(package, monkeypatch, capfd, *, streamed=False, pipeline="", overlay=None):
+    # Three unequal chunks exercise delayed Stage 0 embedding uploads as well as recurrent/KV handoffs.
+    chunk, prompt_length, generated = 128, 293, 32
+    hot_tokens = 64
+    assert prompt_length > chunk * 2 and prompt_length > hot_tokens
+    monkeypatch.setenv("ORT_QWEN38_PIPELINE_DEVICES", pipeline)
+    monkeypatch.setenv("ORT_QWEN38_KV_STREAMING", "on" if streamed else "off")
+    monkeypatch.setenv("ORT_QWEN38_KV_STREAM_LAYERS", "12" if streamed else "0")
+    if pipeline:
+        # A bad optional diagnostic setting must not prevent pipeline session creation.
+        monkeypatch.setenv("ORT_QWEN38_SPLIT_MODEL_DIR", "relative-diagnostic-path")
+    config = og.Config(str(package))
+    config.overlay(
+        json.dumps(
+            {
+                "model": {
+                    "qwen38_graph": {
+                        "pipeline_devices": pipeline,
+                        "parallel_devices": "",
+                        "max_batch_size": 1,
+                        "prefill": {"enabled": True, "chunk": chunk, "warmup_lengths": [chunk]},
+                    },
+                    "decoder": {
+                        "session_options": {
+                            "ep.cuda.dsa_kv_hot_cache_tokens": str(hot_tokens if streamed else 0)
+                        }
+                    },
+                },
+                "engine": {"dynamic_batching": {"max_batch_size": 1, "prefix_caching": False}},
+            }
+        )
+    )
+    if overlay is not None:
+        config.overlay(json.dumps(overlay))
+    capfd.readouterr()
+    og.set_log_options(enabled=True, warning=True)
+    model = engine = request = None
+    try:
+        model = og.Model(config)
+        tokenizer = og.Tokenizer(model)
+        text = tokenizer.encode("The quick brown fox visits a different city every day. ")
+        prompt = np.resize(np.asarray(text, dtype=np.int32), prompt_length)
+        engine = og.Engine(model)
+        # Repeat on the same live engine to catch stale cold cache and worker/event state after Reset.
+        streams = []
+        for _ in range(2):
+            request = engine.create_request()
+            turn = og.TurnOptions(request)
+            turn.set_do_sample(False)
+            turn.set_max_generated_tokens(generated)
+            request.begin_turn(prompt, turn)
+            events = engine.create_event_buffer(16)
+            tokens = []
+            for _run in range(1024):
+                if not engine.has_pending_requests():
+                    break
+                for event in engine.run(events):
+                    assert not event.flags & og.EngineEventFlags.FAILED, event.error_code
+                    if event.flags & og.EngineEventFlags.TOKEN:
+                        tokens.append(int(event.token))
+            assert not engine.has_pending_requests()
+            assert len(tokens) == generated, "parity must compare a full non-EOS decode, not empty/truncated output"
+            streams.append(tokens)
+            request.close()
+            request = None
+        logs = capfd.readouterr()
+        log = logs.out + logs.err
+        assert "fast_prefill=1" in log
+        if streamed:
+            assert "hot_cache_tokens=64, streamed_qsa_layers=12/12" in log
+        else:
+            assert "QSA KV streaming enabled" not in log
+        assert ("dual-gpu pipeline:" in log) == bool(pipeline)
+        if pipeline:
+            assert "split model dump skipped:" in log
+        assert streams[0] == streams[1]
+        return streams
+    finally:
+        if request is not None:
+            request.close()
+        del request, engine, model
+        gc.collect()
+        og.set_log_options(enabled=False, warning=False)
+
+
+def test_cuda_plugin_cold_cache_attention_matches_all_device(attention_package, monkeypatch, capfd):
+    resident = _attention_tokens(attention_package, monkeypatch, capfd)
+    streamed = _attention_tokens(attention_package, monkeypatch, capfd, streamed=True)
+    assert streamed == resident
+
+
+def test_cuda_plugin_multichunk_prefill_matches_one_and_two_gpus(attention_package, monkeypatch, capfd):
+    devices = os.environ.get("ORT_QWEN38_TEST_PIPELINE_DEVICES")
+    if not devices:
+        pytest.skip("set ORT_QWEN38_TEST_PIPELINE_DEVICES=1,0 on a two-GPU host")
+    single_gpu = _attention_tokens(attention_package, monkeypatch, capfd)
+    two_gpus = _attention_tokens(attention_package, monkeypatch, capfd, pipeline=devices)
+    assert two_gpus == single_gpu

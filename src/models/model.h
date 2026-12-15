@@ -12,6 +12,8 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <unordered_map>
+#include <unordered_set>
 #include "models/io/adapters.h"
 #include "models/io/extra_outputs.h"
 
@@ -239,7 +241,9 @@ struct Model : std::enable_shared_from_this<Model>, LeakChecked<Model>, External
   // `device`, shared by every session (of any model in the process) that names the same file range.
   void AddSharedInitializers(const std::vector<Config::Model::SharedInitializer>& initializers,
                              OrtSessionOptions& session_options, DeviceInterface& device);
-  void AddGgufInitializers(OrtSessionOptions& session_options);
+  void AddGgufInitializers(OrtSessionOptions& session_options,
+                           const std::unordered_set<std::string>* filter_onnx_names = nullptr);
+  std::unordered_map<std::string, uint64_t> GetGgufInitializerByteSizes() const;
 
   std::map<std::string, std::unique_ptr<OrtSessionOptions>> pipeline_session_options_;
 };

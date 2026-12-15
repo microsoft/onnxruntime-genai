@@ -36,6 +36,7 @@ from graph_builder import sync_bank_metadata_from_models
 from onnx import TensorProto, helper, numpy_helper
 from package_io import (
     CONTEXT_TIERS,
+    GGUF_EXPERT_PROFILE_NAME,
     AlignedBlobWriter,
     HFCheckpointReader,
     append_file_range,
@@ -1470,6 +1471,8 @@ def apply_precision_config_to_package(
                 kv_cache_dtype=pcfg.kv_cache_dtype,
                 prefill_chunk_32k=int(updated_gguf_vram["prefill_chunk_32k"]),  # type: ignore[arg-type]
                 prefill_chunk_long=int(updated_gguf_vram["prefill_chunk_long"]),  # type: ignore[arg-type]
+                popularity_file=(GGUF_EXPERT_PROFILE_NAME if (pkg_dir / GGUF_EXPERT_PROFILE_NAME).is_file() else None),
+                offload_decoder_filename=emitted_int8kv_onnx,
             )
         elif emitted_int8kv_onnx is not None:
             gcfg["model"]["decoder"]["filename"] = "model.onnx"

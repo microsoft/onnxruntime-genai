@@ -750,6 +750,65 @@ GGUF_NUM_BLOCKS_128K = GGUF_MIN_NUM_BLOCKS_128K  # 525
 GGUF_MIN_NUM_BLOCKS_256K = 1024 + GGUF_DFLASH2_RESERVED_BLOCKS  # 1037
 GGUF_NUM_BLOCKS_256K = GGUF_MIN_NUM_BLOCKS_256K  # 1037
 
+GGUF_EXPERT_PROFILE_NAME = "expert-profile.bin"
+# Bytes that a 16-bit KV cache adds per position over the INT8 one: 12 QSA layers x K and V x 2 heads x 256 channels.
+GGUF_FP16_KV_EXTRA_BYTES_PER_TOKEN = 12_288
+
+# `consumer-gpu-32g`: discrete GPUs with more than 25 GiB and at most 34 GiB of device memory (RTX 5090) and at least
+# 60 GiB of host memory keep the hottest MoEPacked experts on the device and run the others on the CPU. The budgets were
+# measured on an RTX 5090 with 64 GB of host memory.
+GGUF_CONSUMER_32G_MIN_TOTAL_DEVICE_MEMORY_BYTES = (25 << 30) + 1
+GGUF_CONSUMER_32G_MAX_TOTAL_DEVICE_MEMORY_BYTES = 34 << 30
+GGUF_CONSUMER_32G_MIN_EFFECTIVE_HOST_MEMORY_BYTES = 60 << 30
+GGUF_CONSUMER_32G_DEVICE_EXPERT_BYTES = 14_495_514_624  # 13.5 GiB
+# Device memory kept free after the target session loads, for an INT8 KV cache. A 16-bit KV cache adds its extra bytes
+# for all 262,144 positions (3 GiB).
+GGUF_CONSUMER_32G_RESERVE_DEVICE_BYTES = 4 << 30
+
+# Opt-in CUDA EP decode kernels that the MoE offload profiles enable for the target model. Each one changes results
+# slightly and falls back to the default kernel where its hardware or shape conditions do not hold.
+GGUF_OFFLOAD_DECODE_SESSION_OPTIONS: dict[str, str] = {
+    # MoEPacked experts that run on the CPU take Q8_0 activations, which also lets prefill run them on the CPU.
+    "ep.cuda.moe_packed_cpu_q8_dot": "1",
+    # HyperConnectionLowRankMix weights as INT8 with one FP16 scale per 32 rows (568 MiB less device memory).
+    "ep.cuda.hyper_connection_hc8": "1",
+    # INT8 shared-expert columns in RouterGateUpProj, used by its fused kernel on sm_90 and newer.
+    "ep.cuda.router_gate_up_shexp_q8": "1",
+    # Thread-block cluster GEMV for 16-bit MatMuls with a constant weight and at most 8 rows (sm_90 and newer).
+    "ep.cuda.small_m_cluster_gemv": "1",
+}
+# MoEPacked expert offload settings of the MoE offload profiles, measured on an RTX 5090 desktop. They decide where and
+# when experts move and how the CPU expert pool runs; they approximate nothing.
+GGUF_OFFLOAD_RUNTIME_SESSION_OPTIONS: dict[str, str] = {
+    # A CPU expert that three to eight rows route to decodes its weights once for all of them.
+    "ep.cuda.moe_packed_cpu_wide_rows": "1",
+    # Promotions can move hot experts into slots that other layers lend, with the layers' spare host slots pooled.
+    "ep.cuda.moe_packed_cross_layer": "1",
+    "ep.cuda.moe_packed_slot_policy": "pooled",
+    # Up to 32 expert promotions per decode step, 4 per layer (defaults 16 and 2).
+    "ep.cuda.moe_packed_promo_max": "32",
+    "ep.cuda.moe_packed_promo_per_layer": "4",
+    # Reads in the host expert pages ahead of decode, so the CPU experts do not page-fault.
+    "ep.cuda.moe_packed_host_vmm_prefault": "1",
+    # Idle CPU expert workers spin 10 ms (default 2 ms) and stay awake between decode cycles.
+    "ep.cuda.moe_packed_cpu_spin_us": "10000",
+    # Prefetches the next dense weights into L2 while the GPU waits for the CPU experts.
+    "ep.cuda.moe_packed_l2_prefetch": "1",
+    # The CPU expert threads run at THREAD_PRIORITY_HIGHEST on Windows (default normal), so other threads do not preempt
+    # them on their cores: decode rounds took 9% less time in an A/B on the RTX 5090 desktop.
+    "ep.cuda.moe_packed_cpu_thread_priority": "highest",
+}
+# The acceptance feedback of the verify rows (`model.qwen38_graph.verify_active_rows_margin`); only applies with MoE
+# offload, where every verify row adds cold experts.
+GGUF_VERIFY_ACTIVE_ROWS_MARGIN = 1
+# Runtime profiles only overlay the target decoder's session options, so the drafter's opt-in kernels go to
+# `model.dflash2.session_options`. They change the drafts only, never the verified tokens.
+GGUF_DRAFTER_SESSION_OPTIONS: dict[str, str] = {
+    "ep.cuda.small_m_cluster_gemv": "1",
+    # BF16/INT4 MatMulNBits short GEMM for up to 16 rows (sm_12x).
+    "ep.cuda.fpa_intb_short_gemm": "1",
+}
+
 
 def compute_gguf_model_weight_stats(model: onnx.ModelProto) -> dict[str, int]:
     """Compute referenced external weight byte totals (`gguf_bytes`, `non_gguf_bytes`, `moe_bytes`) for `model`."""
@@ -801,7 +860,7 @@ def estimate_gguf_peak_vram_and_thresholds(
     for final KV cache element width (`fp16`/`bf16` adds 12,288 bytes/token across 12 QSA layers, ~3.00 GiB at 256K)
     and configured prefill chunk sizes.
     """
-    kv_extra_per_token = 12_288 if kv_cache_dtype in ("fp16", "bf16") else 0
+    kv_extra_per_token = GGUF_FP16_KV_EXTRA_BYTES_PER_TOKEN if kv_cache_dtype in ("fp16", "bf16") else 0
     chunk_32k_extra = max(0, ((prefill_chunk_32k - 4096) * 2_190_000_000) // 4096)
     chunk_long_extra = max(0, ((prefill_chunk_long - 8192) * 2_190_000_000) // 4096)
 
@@ -863,8 +922,16 @@ def default_gguf_runtime_profiles(
     kv_cache_dtype: str = "int8",
     prefill_chunk_32k: int = 4096,
     prefill_chunk_long: int = 8192,
+    popularity_file: str | None = GGUF_EXPERT_PROFILE_NAME,
+    offload_decoder_filename: str | None = None,
 ) -> list[dict]:
-    """Hardware-matched `runtime_profiles` sizing `num_blocks` (`32K`/`64K`/`128K`/`256K`) to the GGUF model's VRAM footprint."""
+    """Hardware-matched `runtime_profiles` sizing `num_blocks` (`32K`/`64K`/`128K`/`256K`) to the GGUF model's VRAM footprint.
+
+    GPUs that cannot hold the model use the `consumer-gpu-*` MoE offload tiers when they are in their memory class.
+    `popularity_file` names the package's expert popularity profile, or None when it has none.
+    `offload_decoder_filename` names the decoder the offload tiers load (for example `model_int8kv.onnx` in a dual-ONNX
+    package); the full-VRAM tiers keep `decoder_filename`.
+    """
     vram_info = estimate_gguf_peak_vram_and_thresholds(
         total_weight_bytes,
         kv_cache_dtype=kv_cache_dtype,
@@ -876,10 +943,21 @@ def default_gguf_runtime_profiles(
     min_128k = vram_info["min_vram_128k_bytes"]
     min_256k = vram_info["min_vram_256k_bytes"]
 
-    def make_overlay(num_blocks: int, max_scheduled: int, chunk_size: int | None = None) -> dict:
+    def make_overlay(
+        num_blocks: int,
+        max_scheduled: int,
+        chunk_size: int | None = None,
+        session_options: dict[str, str] | None = None,
+        decoder_override: str | None = None,
+    ) -> dict:
         ov: dict[str, object] = {}
-        if decoder_filename:
-            ov["model"] = {"decoder": {"filename": decoder_filename}}
+        decoder: dict[str, object] = {}
+        if decoder_override or decoder_filename:
+            decoder["filename"] = decoder_override or decoder_filename
+        if session_options:
+            decoder["session_options"] = dict(session_options)
+        if decoder:
+            ov["model"] = {"decoder": decoder}
         ov["engine"] = {
             "dynamic_batching": {
                 "num_blocks": num_blocks,
@@ -891,7 +969,123 @@ def default_gguf_runtime_profiles(
             ov["search"] = {"chunk_size": chunk_size}
         return ov
 
+    eff_offload_decoder = offload_decoder_filename or decoder_filename or "model.onnx"
+
+    def make_offload_overlay(
+        device_expert_bytes: str,
+        max_scheduled: int,
+        *,
+        host_expert_bytes: str | None = None,
+        chunk_size: int | None = None,
+        disable_snapshots: bool = False,
+    ) -> dict:
+        sopts: dict[str, str] = {
+            "session.moe.offload.mode": "required",
+            "session.moe.offload.placement": "adaptive",
+            "session.moe.offload.cpu_execution": "auto",
+            "session.moe.offload.device_expert_bytes": device_expert_bytes,
+            "ep.cuda.moe_packed_cpu_q8_dot": "1",
+        }
+        if popularity_file:
+            sopts["session.moe.offload.popularity_file"] = popularity_file
+        if host_expert_bytes is not None:
+            sopts["session.moe.offload.host_expert_bytes"] = host_expert_bytes
+        db: dict[str, object] = {
+            "num_blocks": GGUF_NUM_BLOCKS_32K,
+            "max_batch_size": 1,
+            "max_scheduled_tokens": max_scheduled,
+        }
+        if disable_snapshots:
+            db["max_snapshots"] = 0
+        ov: dict[str, object] = {
+            "model": {"decoder": {"filename": eff_offload_decoder, "session_options": sopts}},
+            "engine": {"dynamic_batching": db},
+        }
+        if chunk_size is not None:
+            ov["search"] = {"chunk_size": chunk_size}
+        return ov
+
+    profiles: list[dict] = []
+    consumer_specs = (
+        (
+            "consumer-gpu-16g",
+            15032385536,
+            21474836479,
+            {"minimum_effective_host_memory_bytes": 64424509440},
+            make_offload_overlay("10039486054", 4096, chunk_size=4096, disable_snapshots=True),
+        ),
+        (
+            "consumer-gpu-16g-host-48g",
+            15032385536,
+            21474836479,
+            {"maximum_effective_host_memory_bytes": 64424509439},
+            make_offload_overlay(
+                "10039486054", 4096, host_expert_bytes="17179869184", chunk_size=4096, disable_snapshots=True
+            ),
+        ),
+        (
+            "consumer-gpu-24g",
+            21474836480,
+            26843545600,
+            {"minimum_effective_host_memory_bytes": 64424509440},
+            make_offload_overlay("11408506880", prefill_chunk_long),
+        ),
+        (
+            "consumer-gpu-24g-host-64g",
+            21474836480,
+            26843545600,
+            {"maximum_effective_host_memory_bytes": 64424509439},
+            make_offload_overlay("11408506880", prefill_chunk_long, host_expert_bytes="17179869184"),
+        ),
+    )
+    for prof_id, lo_vram, hi_vram, host_bounds, ov in consumer_specs:
+        capped_hi = min(hi_vram, min_32k - 1)
+        if lo_vram <= capped_hi:
+            elig: dict[str, object] = {
+                "minimum_total_device_memory_bytes": lo_vram,
+                "maximum_total_device_memory_bytes": capped_hi,
+                "is_integrated": False,
+            }
+            elig.update(host_bounds)
+            profiles.append({"id": prof_id, "eligibility": elig, "overlay": ov})
+
+    # A GPU that holds the model at 32K uses gpu-32k instead.
+    consumer_max_total = min(GGUF_CONSUMER_32G_MAX_TOTAL_DEVICE_MEMORY_BYTES, min_32k - 1)
+    if consumer_max_total >= GGUF_CONSUMER_32G_MIN_TOTAL_DEVICE_MEMORY_BYTES:
+        reserve_device_bytes = GGUF_CONSUMER_32G_RESERVE_DEVICE_BYTES
+        if not offload_decoder_filename and kv_cache_dtype in ("fp16", "bf16"):
+            reserve_device_bytes += 262_144 * GGUF_FP16_KV_EXTRA_BYTES_PER_TOKEN
+        offload_options = {
+            "session.moe.offload.mode": "required",
+            "session.moe.offload.placement": "adaptive",
+            "session.moe.offload.cpu_execution": "auto",
+            "session.moe.offload.device_expert_bytes": str(GGUF_CONSUMER_32G_DEVICE_EXPERT_BYTES),
+            "session.moe.offload.reserve_device_bytes": str(reserve_device_bytes),
+        }
+        if popularity_file:
+            offload_options["session.moe.offload.popularity_file"] = popularity_file
+        offload_options.update(GGUF_OFFLOAD_DECODE_SESSION_OPTIONS)
+        offload_options.update(GGUF_OFFLOAD_RUNTIME_SESSION_OPTIONS)
+        profiles.append(
+            {
+                "id": "consumer-gpu-32g",
+                "eligibility": {
+                    "minimum_total_device_memory_bytes": GGUF_CONSUMER_32G_MIN_TOTAL_DEVICE_MEMORY_BYTES,
+                    "maximum_total_device_memory_bytes": consumer_max_total,
+                    "minimum_effective_host_memory_bytes": GGUF_CONSUMER_32G_MIN_EFFECTIVE_HOST_MEMORY_BYTES,
+                    "is_integrated": False,
+                },
+                "overlay": make_overlay(
+                    GGUF_NUM_BLOCKS_256K,
+                    prefill_chunk_long,
+                    session_options=offload_options,
+                    decoder_override=offload_decoder_filename,
+                ),
+            }
+        )
+
     return [
+        *profiles,
         {
             "id": "gpu-32k",
             "eligibility": {

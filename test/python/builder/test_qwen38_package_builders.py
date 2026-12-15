@@ -34,6 +34,7 @@ import onnx
 import pytest
 import torch
 from _qwen38_qmoe_offload_contract import (
+    ContractError,
     parse_node_overrides,
     simulate_session_creation,
     validate_popularity_file,
@@ -484,9 +485,18 @@ def test_config_migration_and_rc5_session_options(builders):
     assert cfg_int3["model"]["context_length"] == 262144
     assert cfg_int3["search"]["max_length"] == 262144
     assert cfg_int3["engine"] == {"dynamic_batching": {"max_batch_size": 1, "max_scheduled_tokens": 8192}}
-    assert len(cfg_int3["runtime_profiles"]) == 9
+    assert len(cfg_int3["runtime_profiles"]) == 11
     assert runtime_profiles_problem(cfg_int3["runtime_profiles"]) is None
     by_id = {p["id"]: p for p in cfg_int3["runtime_profiles"]}
+    assert by_id["consumer-gpu-16g"]["overlay"]["search"]["chunk_size"] == 4096
+    assert by_id["consumer-gpu-16g"]["overlay"]["engine"]["dynamic_batching"]["max_scheduled_tokens"] == 4096
+    assert by_id["consumer-gpu-16g"]["overlay"]["engine"]["dynamic_batching"]["max_snapshots"] == 0
+    assert (
+        by_id["consumer-gpu-16g-host-48g"]["overlay"]["model"]["decoder"]["session_options"][
+            "session.moe.offload.host_expert_bytes"
+        ]
+        == "17179869184"
+    )
     p_128k = by_id["gpu-128k"]
     p_256k = by_id["gpu-256k"]
     assert p_128k["overlay"]["model"]["decoder"]["filename"] == "model.onnx"
@@ -526,12 +536,61 @@ def test_config_migration_and_rc5_session_options(builders):
     assert cfg_int4_only["model"]["qwen38_graph"]["prefill"]["chunk"] == 4096
     assert cfg_int4_only["model"]["eos_token_id"] == [248319]
 
+    popularity_key = "session.moe.offload.popularity_file"
+
+    def profile_popularity_files(cfg):
+        return [
+            p["overlay"]["model"]["decoder"]["session_options"].get(popularity_key)
+            for p in cfg["runtime_profiles"]
+            if "session_options" in p.get("overlay", {}).get("model", {}).get("decoder", {})
+        ]
+
+    assert pkg.EXPERT_PROFILE_NAME in profile_popularity_files(cfg_int4_only)
+    cfg_no_profile = copy.deepcopy(cfg_int3)
+    pkg.configure_rc5_genai_config(cfg_no_profile, has_int3_layers=False, popularity_file=None)
+    assert profile_popularity_files(cfg_no_profile)
+    assert all(value is None for value in profile_popularity_files(cfg_no_profile))
+
 
 @pytest.mark.parametrize("x_int4, y_int3, z_int2", [(2, 14, 32), (8, 40, 0), (16, 32, 0), (48, 0, 0)])
-def test_default_runtime_profiles_pass_engine_validation(builders, x_int4, y_int3, z_int2):
+def test_default_runtime_profiles_pass_engine_validation(builders, tmp_path, x_int4, y_int3, z_int2):
+    base_pkg, pool_dir = make_synthetic_rc5_base_package(tmp_path, num_layers=2, num_experts=8)
+    out_pkg = tmp_path / "built_pkg"
+    rc = builders.pkg.main(
+        [
+            "--base-pkg",
+            str(base_pkg),
+            "--pool-dir",
+            str(pool_dir),
+            "--out",
+            str(out_pkg),
+            "--qmoe-xyz",
+            "1,1,0",
+            "--kl-mode",
+            "dp23",
+            "--context-tiers",
+            "8k",
+            "--offload-mode",
+            "required",
+        ]
+    )
+    assert rc == 0
+    m_main = onnx.load(str(out_pkg / "model.onnx"), load_external_data=False)
     profiles = builders.pkg.default_runtime_profiles("model.onnx", x_int4=x_int4, y_int3=y_int3, z_int2=z_int2)
     assert runtime_profiles_problem(profiles) is None
     by_id = {p["id"]: p for p in profiles}
+    for prof_id in (
+        "consumer-gpu-16g",
+        "consumer-gpu-16g-host-48g",
+        "consumer-gpu-24g",
+        "consumer-gpu-24g-host-64g",
+        "consumer-gpu-32g",
+    ):
+        sopts = by_id[prof_id]["overlay"]["model"]["decoder"]["session_options"]
+        assert simulate_session_creation(m_main, sopts, model_dir=out_pkg) == [
+            "model/layers.0/mlp/QMoE",
+            "model/layers.1/mlp/QMoE",
+        ]
     for tier in ("128k", "256k"):
         discrete, integrated = by_id[f"gpu-{tier}"], by_id[f"integrated-gpu-{tier}"]
         # A unified-memory tier is the discrete tier gated on free instead of total device memory.
@@ -2329,3 +2388,14 @@ def test_explicit_device_and_host_expert_budget_overrides_without_offload_mode(b
     sopts2 = out_cfg2["model"]["decoder"]["session_options"]
     assert "session.moe.offload.mode" not in sopts2
     assert sopts2["session.moe.offload.device_expert_bytes"] == str(6 * 1024**3)
+
+    # Case 3: multi-GPU peer_device_ids is accepted by the offload contract; singular peer_device_id is rejected
+    peer_opts = pkg.offload_session_options("required", peer_device_ids="1,2", peer_device_expert_bytes="auto")
+    assert peer_opts["session.moe.offload.peer_device_ids"] == "1,2"
+    assert peer_opts["session.moe.offload.peer_device_expert_bytes"] == "auto"
+    m_out = onnx.load(str(out_with_offload / "model.onnx"), load_external_data=False)
+    assert len(simulate_session_creation(m_out, peer_opts, model_dir=out_with_offload)) == 4
+    bad_singular = dict(peer_opts)
+    bad_singular["session.moe.offload.peer_device_id"] = "1"
+    with pytest.raises(ContractError, match="Unknown session.moe.offload"):
+        simulate_session_creation(m_out, bad_singular, model_dir=out_with_offload)

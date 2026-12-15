@@ -1067,8 +1067,9 @@ TEST(Qwen38PlaneCapabilityTest, DescribesCapabilitiesByName) {
   EXPECT_EQ(DescribeQwen38PlaneCapabilities(QWEN38_PLANE_CAP_CTX_SLOT_STRIDE), "ctx_slot_stride");
   EXPECT_EQ(DescribeQwen38PlaneCapabilities(QWEN38_PLANE_CAP_IQ4_NL_PLE), "iq4_nl_ple");
   EXPECT_EQ(DescribeQwen38PlaneCapabilities(QWEN38_PLANE_CAP_Q8_0_PLE), "q8_0_ple");
+  EXPECT_EQ(DescribeQwen38PlaneCapabilities(QWEN38_PLANE_CAP_ACTIVE_VERIFY_ROWS), "active_verify_rows");
   EXPECT_EQ(DescribeQwen38PlaneCapabilities(QWEN38_PLANE_ALL_CAPABILITIES),
-            "int8_embedding, int8_ple, negative_pos_add_batch, batched_prep, conv_history_first_replay, ctx_slot_stride, iq4_nl_ple, q8_0_ple");
+            "int8_embedding, int8_ple, negative_pos_add_batch, batched_prep, conv_history_first_replay, ctx_slot_stride, iq4_nl_ple, q8_0_ple, active_verify_rows");
   // A bit that this build has no name for is reported, not dropped.
   EXPECT_EQ(DescribeQwen38PlaneCapabilities(QWEN38_PLANE_CAP_INT8_PLE | (1ull << 40)), "int8_ple, unknown bits 0x10000000000");
 }
@@ -1101,7 +1102,8 @@ TEST(Qwen38PlaneCapabilityTest, RequireCapabilitiesNamesTheMissingCapabilityWhat
   } catch (const std::runtime_error& error) {
     const std::string message = error.what();
     EXPECT_NE(message.find("the fold package requires the plane capability int8_embedding, negative_pos_add_batch, "
-                           "batched_prep, conv_history_first_replay, ctx_slot_stride, iq4_nl_ple, q8_0_ple, which"),
+                           "batched_prep, conv_history_first_replay, ctx_slot_stride, iq4_nl_ple, q8_0_ple, "
+                           "active_verify_rows, which"),
               std::string::npos)
         << message;
   }
@@ -1109,6 +1111,28 @@ TEST(Qwen38PlaneCapabilityTest, RequireCapabilitiesNamesTheMissingCapabilityWhat
   plane.capabilities = 0;  // a library that predates the capabilities export reports none
   ExpectMissingCapability([&] { plane.RequireCapabilities(QWEN38_PLANE_CAP_INT8_PLE, "the INT8 PLE table"); }, "int8_ple",
                           "the INT8 PLE table", "model/libqwen38_plane.so");
+}
+
+TEST(Qwen38PlaneCapabilityTest, TheActiveVerifyRowsCapabilityHasTheBitAndGatesSetup) {
+  EXPECT_EQ(QWEN38_PLANE_CAP_ACTIVE_VERIFY_ROWS, 0x100ull);
+  EXPECT_NE(QWEN38_PLANE_ALL_CAPABILITIES & QWEN38_PLANE_CAP_ACTIVE_VERIFY_ROWS, 0ull);
+  EXPECT_EQ(DescribeQwen38PlaneCapabilities(QWEN38_PLANE_CAP_ACTIVE_VERIFY_ROWS), "active_verify_rows");
+  EXPECT_EQ(QWEN38_PLANE_STATE_MIN_WORDS, QWEN38_PLANE_CTL_ACTIVE_ROWS_WORD + 1);
+
+  auto dummy_select = +[](void*, const void*, const void*, void*, int, int) -> int { return 0; };
+  Qwen38Plane legacy_with_select;
+  legacy_with_select.dflash_select = dummy_select;
+  legacy_with_select.capabilities = QWEN38_PLANE_ALL_CAPABILITIES & ~QWEN38_PLANE_CAP_ACTIVE_VERIFY_ROWS;
+  EXPECT_FALSE(Qwen38PlaneSupportsActiveVerifyRows(legacy_with_select));
+
+  Qwen38Plane missing_select;
+  missing_select.capabilities = QWEN38_PLANE_ALL_CAPABILITIES;
+  EXPECT_FALSE(Qwen38PlaneSupportsActiveVerifyRows(missing_select));
+
+  Qwen38Plane capable;
+  capable.dflash_select = dummy_select;
+  capable.capabilities = QWEN38_PLANE_ALL_CAPABILITIES;
+  EXPECT_TRUE(Qwen38PlaneSupportsActiveVerifyRows(capable));
 }
 
 TEST(Qwen38PlaneCapabilityTest, TheSlotStrideCapabilityHasTheBitAndTheNameOfItsContract) {
@@ -1940,6 +1964,7 @@ TEST_F(Qwen38LegacyPlaneLibraryTest, LoadsWithoutTheOptionalExportsAndReportsNoC
   EXPECT_EQ(plane_->capabilities, 0ull);
   EXPECT_TRUE(plane_->embed_gather == nullptr);
   EXPECT_TRUE(plane_->embed_rows != nullptr);
+  EXPECT_FALSE(plane_->SupportsMultiGpu());
   EXPECT_EQ(std::filesystem::path{plane_->library_path}, library_path_);
 }
 
@@ -1982,7 +2007,9 @@ TEST_F(Qwen38LegacyPlaneLibraryTest, ModelPackagesAreCheckedAgainstTheLibraryAtM
   ExpectMissingCapability([&] { package.Require(*plane_); }, "int8_ple", package.ple_path().string(),
                           library_path_.string());
   // Also cover the real Qwen38GraphModel constructor: preflight must fail with the missing-capability diagnostic before
-  // Model::Model runs EnsureDeviceOrtInit or AddSharedInitializers.
+  // Model::Model runs EnsureDeviceOrtInit or AddSharedInitializers. The model prefers the built-in plane when that one supports
+  // the package, so the packaged library is forced here.
+  Generators::test::ScopedEnvironmentVariable packaged_plane{"ORT_QWEN38_USE_PACKAGED_PLANE", std::string{"1"}};
   ExpectMissingCapability(
       [&] { Qwen38GraphModel model{package.MakeConfigWithLibrary(library_path_), GetOrtEnv()}; }, "int8_ple",
       package.ple_path().filename().string(), package.loaded_plane_path().filename().string());
@@ -2550,8 +2577,207 @@ TEST(Qwen38PlaneTest, LoadsBuiltInGenaiCudaLibraryWhenPathIsEmpty) {
   EXPECT_NE(plane->release_ple_workspace, nullptr);
   EXPECT_NE(plane->dflash_select, nullptr);
   EXPECT_NE(plane->replay_state_updates, nullptr);
+  EXPECT_TRUE(plane->SupportsMultiGpu());
+  EXPECT_NE(plane->enable_peer_access, nullptr);
   EXPECT_EQ(plane->capabilities, QWEN38_PLANE_ALL_CAPABILITIES);
 #endif
+}
+
+TEST(Qwen38PlaneTest, MultiGpuDeviceQueryScopedDeviceAndPeerEventRoundTrip) {
+  const std::filesystem::path plane_lib = GetBuiltPlaneLibraryPath();
+  if (!std::filesystem::exists(plane_lib)) {
+    GTEST_SKIP() << plane_lib.string() << " not present";
+  }
+  Qwen38Plane plane{plane_lib};
+  ASSERT_TRUE(plane.SupportsMultiGpu());
+
+  int dev_count = 0;
+  if (plane.get_device_count(&dev_count) != 0 || dev_count <= 0) {
+    GTEST_SKIP() << "No CUDA devices available";
+  }
+  ASSERT_EQ(plane.set_device(0), 0);
+  int cur_dev = -1;
+  ASSERT_EQ(plane.get_device(&cur_dev), 0);
+  EXPECT_EQ(cur_dev, 0);
+
+  size_t free_b = 0, total_b = 0;
+  int sms = 0, khz = 0, maj = 0, minr = 0;
+  char name_buf[128]{};
+  ASSERT_EQ(plane.get_device_info(0, &free_b, &total_b, &sms, &khz, &maj, &minr, name_buf, sizeof(name_buf)), 0);
+  EXPECT_GT(total_b, 0u);
+  EXPECT_GT(sms, 0);
+  EXPECT_GE(maj, 1);
+  EXPECT_NE(std::strlen(name_buf), 0u);
+
+  // Without free_bytes only the device properties are read (no context is created on the device).
+  size_t props_total_b = 0;
+  int props_sms = 0;
+  ASSERT_EQ(plane.get_device_info(0, nullptr, &props_total_b, &props_sms, nullptr, nullptr, nullptr, nullptr, 0), 0);
+  EXPECT_GT(props_total_b, 0u);
+  EXPECT_EQ(props_sms, sms);
+
+  if (dev_count >= 2) {
+    {
+      ScopedPlaneDevice guard{plane, 1};
+      int inside_dev = -1;
+      ASSERT_EQ(plane.get_device(&inside_dev), 0);
+      EXPECT_EQ(inside_dev, 1);
+    }
+    int restored_dev = -1;
+    ASSERT_EQ(plane.get_device(&restored_dev), 0);
+    EXPECT_EQ(restored_dev, 0);
+
+    void *s0 = nullptr, *s1 = nullptr, *ev = nullptr;
+    ASSERT_EQ(plane.stream_create(&s0), 0);
+    ASSERT_EQ(plane.event_create(&ev), 0);
+    {
+      ScopedPlaneDevice guard{plane, 1};
+      ASSERT_EQ(plane.stream_create(&s1), 0);
+    }
+    const std::vector<int64_t> src_host = {11, 22, 33, 44, 55, 66, 77, 88};
+    const size_t bytes = src_host.size() * sizeof(int64_t);
+    PlaneBuffer buf0{plane, bytes, s0, 0};
+    PlaneBuffer buf1{plane, bytes, s1, 1};
+    plane.Check(plane.memcpy_h2d(buf0.data(), src_host.data(), bytes, s0), "h2d gpu0");
+    plane.Check(plane.memcpy_peer(buf1.data(), 1, buf0.data(), 0, bytes, s0), "peer 0->1");
+    plane.Check(plane.event_record(ev, s0), "record ev on gpu0");
+
+    std::vector<int64_t> dst_host(src_host.size(), 0);
+    {
+      ScopedPlaneDevice guard{plane, 1};
+      plane.Check(plane.stream_wait_event(s1, ev), "wait ev on gpu1");
+      plane.Check(plane.memcpy_d2h(dst_host.data(), buf1.data(), bytes, s1), "d2h gpu1");
+      plane.Check(plane.stream_sync(s1), "sync gpu1");
+      plane.stream_destroy(s1);
+    }
+    plane.Check(plane.stream_sync(s0), "sync gpu0");
+    plane.event_destroy(ev);
+    plane.stream_destroy(s0);
+    EXPECT_EQ(dst_host, src_host);
+  }
+
+  ASSERT_TRUE(plane.SupportsVmm());
+  size_t gran = 0;
+  if (plane.vmm_granularity(0, &gran) != 0 || gran == 0) {
+    GTEST_SKIP() << "CUDA VMM is not supported on device 0";
+  }
+
+  // [2 heads, 65800 capacity, 512 bytes/pos] -> ~64.26 MiB VA, but 8K initial watermark maps <= 12 MiB physical VRAM!
+  void* s_vmm = nullptr;
+  ASSERT_EQ(plane.stream_create(&s_vmm), 0);
+  PlaneVmmTensor vmm_kv{plane, /*device=*/0, /*outer_slices=*/2, /*seq_capacity=*/65800,
+                        /*inner_stride_bytes=*/512, /*seq_ratio=*/1, /*initial_token_watermark=*/8456};
+  ASSERT_TRUE(vmm_kv.valid());
+  uint8_t* const base_va = vmm_kv.data();
+  const size_t init_mapped = vmm_kv.mapped_bytes();
+  EXPECT_GT(init_mapped, 0u);
+  EXPECT_LT(init_mapped, vmm_kv.max_va_bytes() / 3);
+
+  // Write sentinel values into Head 0 pos 100 and Head 1 pos 100 (both inside the initial 8K watermark).
+  const size_t head_stride = size_t{65800} * 512;
+  const uint64_t h0_val = 0x1122334455667788ULL;
+  const uint64_t h1_val = 0xAABBCCDDEEFF0011ULL;
+  plane.Check(plane.memcpy_h2d(base_va + 100 * 512, &h0_val, sizeof(h0_val), s_vmm), "write h0");
+  plane.Check(plane.memcpy_h2d(base_va + head_stride + 100 * 512, &h1_val, sizeof(h1_val), s_vmm), "write h1");
+  plane.Check(plane.stream_sync(s_vmm), "sync init writes");
+
+  // Demand-expand watermark to 48K tokens without changing base virtual address; verify Head 0 & Head 1 data survive!
+  vmm_kv.EnsureTokenWatermark(49152);
+  EXPECT_EQ(vmm_kv.data(), base_va);
+  EXPECT_GT(vmm_kv.mapped_bytes(), init_mapped);
+  const uint64_t h1_far = 0xCAFEBABEDEADBEEFULL;
+  plane.Check(plane.memcpy_h2d(base_va + head_stride + 40000 * 512, &h1_far, sizeof(h1_far), s_vmm), "write far h1");
+  uint64_t r0 = 0, r1 = 0, r_far = 0;
+  plane.Check(plane.memcpy_d2h(&r0, base_va + 100 * 512, sizeof(r0), s_vmm), "read h0");
+  plane.Check(plane.memcpy_d2h(&r1, base_va + head_stride + 100 * 512, sizeof(r1), s_vmm), "read h1");
+  plane.Check(plane.memcpy_d2h(&r_far, base_va + head_stride + 40000 * 512, sizeof(r_far), s_vmm), "read far");
+  plane.Check(plane.stream_sync(s_vmm), "sync expand reads");
+  EXPECT_EQ(r0, h0_val);
+  EXPECT_EQ(r1, h1_val);
+  EXPECT_EQ(r_far, h1_far);
+
+  // Shrink back to 8K floor and clear mapped pages.
+  vmm_kv.ShrinkToTokenWatermark(8456);
+  EXPECT_EQ(vmm_kv.mapped_bytes(), init_mapped);
+  EXPECT_EQ(vmm_kv.data(), base_va);
+  vmm_kv.ClearMappedPages(s_vmm);
+  plane.Check(plane.memcpy_d2h(&r0, base_va + 100 * 512, sizeof(r0), s_vmm), "read cleared h0");
+  plane.Check(plane.stream_sync(s_vmm), "sync clear");
+  EXPECT_EQ(r0, 0ULL);
+  plane.stream_destroy(s_vmm);
+}
+
+TEST(Qwen38PlaneTest, PlaneVmmTensorPerSlotWatermarksAndRangeClear) {
+  const std::filesystem::path plane_lib = GetBuiltPlaneLibraryPath();
+  if (!std::filesystem::exists(plane_lib)) {
+    GTEST_SKIP() << plane_lib.string() << " not present";
+  }
+  Qwen38Plane plane{plane_lib};
+  if (plane.set_device(0) != 0) {
+    GTEST_SKIP() << "No CUDA device available";
+  }
+  if (!plane.SupportsVmm()) {
+    GTEST_SKIP() << "CUDA VMM is not supported on device 0";
+  }
+  size_t gran = 0;
+  if (plane.vmm_granularity(0, &gran) != 0 || gran == 0) {
+    GTEST_SKIP() << "CUDA VMM granularity unavailable";
+  }
+
+  // [4 slots * 2 heads = 8 outer slices, 65800 capacity, 512 bytes/pos].
+  void* stream = nullptr;
+  ASSERT_EQ(plane.stream_create(&stream), 0);
+  constexpr size_t kSlots = 4;
+  constexpr size_t kHeads = 2;
+  constexpr size_t kCap = 65800;
+  constexpr size_t kInner = 512;
+  constexpr size_t kFloor = 8456;
+  PlaneVmmTensor vmm{plane, /*device=*/0, /*outer_slices=*/kSlots * kHeads, /*seq_capacity=*/kCap,
+                     /*inner_stride_bytes=*/kInner, /*seq_ratio=*/1, /*initial_token_watermark=*/kFloor,
+                     /*batch_slots=*/kSlots};
+  ASSERT_TRUE(vmm.valid());
+  uint8_t* const base_va = vmm.data();
+  const size_t init_mapped = vmm.mapped_bytes();
+  const size_t slot_stride = kHeads * kCap * kInner;
+  const size_t head_stride = kCap * kInner;
+
+  // Grow only slot 1 to 48K tokens; verify only slot 1's pages are mapped (much less than growing all 4 slots).
+  const std::array<size_t, kSlots> grow_slot1 = {kFloor, 49152, kFloor, kFloor};
+  const std::array<size_t, kSlots> grow_all = {49152, 49152, 49152, 49152};
+  vmm.EnsureSlotTokenWatermarks(grow_slot1);
+  EXPECT_EQ(vmm.data(), base_va);
+  const size_t mapped_one = vmm.mapped_bytes();
+  EXPECT_GT(mapped_one, init_mapped);
+  EXPECT_LT(mapped_one, vmm.BytesForSlotTokenWatermarks(grow_all));
+
+  // Write sentinels to slot 0 (pos 100) and slot 1 (pos 100 and far pos 40000).
+  const uint64_t s0_val = 0x1010101010101010ULL;
+  const uint64_t s1_near = 0x2020202020202020ULL;
+  const uint64_t s1_far = 0xCAFEBABE12345678ULL;
+  plane.Check(plane.memcpy_h2d(base_va + 100 * kInner, &s0_val, sizeof(s0_val), stream), "write s0");
+  plane.Check(plane.memcpy_h2d(base_va + slot_stride + 100 * kInner, &s1_near, sizeof(s1_near), stream), "write s1 near");
+  plane.Check(plane.memcpy_h2d(base_va + slot_stride + head_stride + 40000 * kInner, &s1_far, sizeof(s1_far), stream),
+              "write s1 far");
+  plane.Check(plane.stream_sync(stream), "sync writes");
+
+  // Clear only slot 0's mapped byte range and verify slot 1 is completely untouched.
+  vmm.ClearMappedPagesRange(/*byte_offset=*/0, /*byte_len=*/slot_stride, stream);
+  uint64_t r0 = 0, r1_near = 0, r1_far = 0;
+  plane.Check(plane.memcpy_d2h(&r0, base_va + 100 * kInner, sizeof(r0), stream), "read s0");
+  plane.Check(plane.memcpy_d2h(&r1_near, base_va + slot_stride + 100 * kInner, sizeof(r1_near), stream), "read s1 near");
+  plane.Check(plane.memcpy_d2h(&r1_far, base_va + slot_stride + head_stride + 40000 * kInner, sizeof(r1_far), stream),
+              "read s1 far");
+  plane.Check(plane.stream_sync(stream), "sync range clear reads");
+  EXPECT_EQ(r0, 0ULL);
+  EXPECT_EQ(r1_near, s1_near);
+  EXPECT_EQ(r1_far, s1_far);
+
+  // Shrink slot 1 back to floor and confirm mapped bytes return to the initial floor.
+  const std::array<size_t, kSlots> floor_all = {kFloor, kFloor, kFloor, kFloor};
+  vmm.ShrinkToSlotTokenWatermarks(floor_all);
+  EXPECT_EQ(vmm.mapped_bytes(), init_mapped);
+  EXPECT_EQ(vmm.data(), base_va);
+  plane.stream_destroy(stream);
 }
 
 TEST(Qwen38PlaneTest, PlaneKernelsHandleEmptyAndNonMultipleOf32Dimensions) {
@@ -2966,10 +3192,13 @@ class StagedPleRig {
                 d_ctx_out_.data());
   }
 
-  // prep for the `rows` rows of a fold step in one call, which a negative pos_add asks for: row r takes its token from the
-  // state word of row r (kFoldTokenWords) and runs at position state[1] + r.
+  // prep for the `rows` rows of a fold step in one call, which a negative pos_add asks for: row r takes its token from
+  // the state word of row r (kFoldTokenWords) and runs at position state[1] + r. A fold reads the whole control block of
+  // its slot; word 14, the active verify row count, is zero here: every row is prepared.
   int PrepFoldStep(const std::array<int64_t, kStateWords>& state, int rows, const void* params = nullptr) {
-    Upload(d_state_, state.data(), sizeof(state));
+    std::array<int64_t, QWEN38_PLANE_CTL_WORDS_PER_SLOT> slot{};
+    std::copy(state.begin(), state.end(), slot.begin());
+    Upload(d_state_, slot.data(), sizeof(slot));
     return Prep(params, d_state_.data(), d_state_.data() + sizeof(int64_t), -rows, d_ctx_in_.data());
   }
 
@@ -3062,7 +3291,7 @@ class StagedPleRig {
         d_out_{plane, kMaxTokens * kRowWidth * sizeof(uint16_t), stream_.get()},
         d_tok_{plane, sizeof(int64_t), stream_.get()},
         d_pos_{plane, sizeof(int64_t), stream_.get()},
-        d_state_{plane, kStateWords * sizeof(int64_t), stream_.get()},
+        d_state_{plane, QWEN38_PLANE_CTL_WORDS_PER_SLOT * sizeof(int64_t), stream_.get()},
         d_input_ids_{plane, kMaxFoldRows * sizeof(int64_t), stream_.get()},
         d_position_ids_{plane, kMaxFoldRows * sizeof(int64_t), stream_.get()},
         d_committed_{plane, sizeof(int), stream_.get()},
@@ -3520,20 +3749,21 @@ TEST_F(Qwen38PlaneStagedPleTest, PleCacheSlotsHonorsClampedOverridesAndFallsBack
     return Stats().ple_cache_slots;
   };
 
-  // Positive values below 1024 clamp to the 1024-slot floor instead of the 65536-slot ceiling.
+  // Positive values below 1024 clamp to the 1024-slot floor instead of the 131072-slot ceiling.
   EXPECT_EQ(slots_for("1"), 1024);
   EXPECT_EQ(slots_for("512"), 1024);
   EXPECT_EQ(slots_for("1024"), 1024);
-  // Larger positive values round down to a power of two in [1024, 65536].
+  // Larger positive values round down to a power of two in [1024, 131072].
   EXPECT_EQ(slots_for("2048"), 2048);
   EXPECT_EQ(slots_for("3000"), 2048);
   EXPECT_EQ(slots_for("16384"), 16384);
   EXPECT_EQ(slots_for("65536"), 65536);
-  EXPECT_EQ(slots_for("131072"), 65536);
+  EXPECT_EQ(slots_for("131072"), 131072);
+  EXPECT_EQ(slots_for("262144"), 131072);
 
-  // Empty, non-numeric, or non-positive values fall back to the normal free-memory heuristic.
+  // Empty, non-numeric, or non-positive values fall back to the normal memory heuristic.
   const long long heuristic_slots = slots_for(std::nullopt);
-  EXPECT_TRUE(heuristic_slots == 16384 || heuristic_slots == 65536) << heuristic_slots;
+  EXPECT_TRUE(heuristic_slots == 16384 || heuristic_slots == 65536 || heuristic_slots == 131072) << heuristic_slots;
   for (const char* invalid : {"", "abc", "1024x", "0", "-512"}) {
     EXPECT_EQ(slots_for(invalid), heuristic_slots) << invalid;
   }
@@ -5237,7 +5467,8 @@ class HashedPleTable {
     device_params_ = device.UploadBytes(&params_, sizeof(params_));
     if (staged_) plane_.set_ple_host_params(&params_);
 
-    state_ = device.Filled(StagedPleRig::kStateWords * sizeof(int64_t), 0);
+    // A fold reads the whole control block of its slot; word 14, the active verify row count, stays zero: every row.
+    state_ = device.Filled(QWEN38_PLANE_CTL_WORDS_PER_SLOT * sizeof(int64_t), 0);
     context_in_ = device.Filled(sizeof(FoldContext), 0);
     input_ids_ = device.Filled(kMaxRows * sizeof(int64_t), 0);
     position_ids_ = device.Filled(kMaxRows * sizeof(int64_t), 0);
@@ -5370,6 +5601,34 @@ class HashedPleTable {
     return Read();
   }
 
+  // Starts qwen38_plane_prep_fold_async on the same device buffers used by PrepInOneCall, writing BF16 PLE rows into
+  // `mapped_ple` and releasing `*ready` to 1. Returns the submission status and populates `*job`.
+  int StartFoldAsync(const FoldState& state, const FoldContext& context, int rows, std::vector<uint16_t>& mapped_ple,
+                     uint32_t* ready, void** job, bool with_committed = true) {
+    Reset(state, context);
+    mapped_ple.assign(kMaxRows * row_values_, 0xABAB);
+    return plane_.prep_fold_async(device_.stream(), device_params_.data(), rows, context_in_.data(), contexts_.data(),
+                                  input_ids_.data(), position_ids_.data(), with_committed ? committed_.data() : nullptr,
+                                  past_pos_.data(), state_.data(), mapped_ple.data(), ready, job);
+  }
+
+  // Reads the device-side outputs and copies the host-written mapped PLE rows into a FoldPrepOutputs for comparison.
+  FoldPrepOutputs ReadAsyncOutputs(const std::vector<uint16_t>& mapped_ple) {
+    FoldPrepOutputs outputs = Read();
+    outputs.ple = mapped_ple;
+    return outputs;
+  }
+
+  const void* device_params() const { return device_params_.data(); }
+  const void* context_in() const { return context_in_.data(); }
+  void* contexts() const { return contexts_.data(); }
+  void* input_ids() const { return input_ids_.data(); }
+  void* position_ids() const { return position_ids_.data(); }
+  void* committed() const { return committed_.data(); }
+  void* past_pos() const { return past_pos_.data(); }
+  void* state() const { return state_.data(); }
+  size_t row_values() const { return row_values_; }
+
   // prep called with `pos_add`, whatever it asks for: the error it returns and what it left in the buffers that Reset filled
   // with 0xAB (which is Expected() of no rows when it wrote nothing).
   std::pair<int, FoldPrepOutputs> PrepWithPosAdd(const FoldState& state, const FoldContext& context, int pos_add) {
@@ -5449,6 +5708,82 @@ class HashedPleTable {
         EXPECT_EQ(control_out[b * kCtlWords + word], kSpareWord) << "control word " << word << " of slot " << b;
       }
       slot.committed = with_committed ? committed_out[b] : static_cast<int32_t>(0xABABABABu);
+    }
+    return slots;
+  }
+
+  struct PendingBatchedPrep {
+    size_t batch{};
+    int rows{};
+    int status{};
+    PlaneBuffer state;
+    PlaneBuffer ctx_in;
+    PlaneBuffer ctx_out;
+    PlaneBuffer input_ids;
+    PlaneBuffer position_ids;
+    PlaneBuffer committed;
+    PlaneBuffer past_pos;
+    PlaneBuffer ple;
+  };
+
+  PendingBatchedPrep LaunchBatchedOnStream(void* stream, const std::vector<FoldState>& states,
+                                           const std::vector<FoldContext>& contexts, int rows) {
+    const size_t batch = states.size();
+    const size_t n = static_cast<size_t>(rows);
+    std::vector<int64_t> control(batch * kCtlWords, kSpareWord);
+    std::vector<int64_t> context_in(batch * 2);
+    for (size_t b = 0; b < batch; ++b) {
+      std::copy(states[b].begin(), states[b].end(), control.begin() + static_cast<std::ptrdiff_t>(b * kCtlWords));
+      std::copy(contexts[b].begin(), contexts[b].end(), context_in.begin() + static_cast<std::ptrdiff_t>(b * 2));
+    }
+    PendingBatchedPrep out{
+        batch,
+        rows,
+        0,
+        device_.Upload(control),
+        device_.Upload(context_in),
+        device_.Filled(batch * kCtxWords * sizeof(int64_t), 0xAB),
+        device_.Filled(batch * n * sizeof(int64_t), 0xAB),
+        device_.Filled(batch * n * sizeof(int64_t), 0xAB),
+        device_.Filled(batch * sizeof(int32_t), 0xAB),
+        device_.Filled(batch * StagedPleRig::kPositions * sizeof(int64_t), 0xAB),
+        device_.Filled(batch * n * row_values_ * sizeof(uint16_t), 0xAB),
+    };
+    plane_.Check(plane_.stream_sync(device_.stream()), "sync uploads before cross-stream prep_batched");
+    out.status = plane_.prep_batched(stream, device_params_.data(), rows, static_cast<int>(batch), out.ctx_in.data(),
+                                     out.ctx_out.data(), out.input_ids.data(), out.position_ids.data(),
+                                     out.committed.data(), out.past_pos.data(), out.ple.data(), out.state.data());
+    return out;
+  }
+
+  std::vector<FoldPrepOutputs> CollectBatchedOnStream(void* stream, const PendingBatchedPrep& run) {
+    plane_.Check(plane_.stream_sync(stream), "sync cross-stream prep_batched");
+    const size_t batch = run.batch;
+    const size_t n = static_cast<size_t>(run.rows);
+    const auto contexts_out = device_.Download<int64_t>(run.ctx_out, batch * kCtxWords);
+    const auto ids = device_.Download<int64_t>(run.input_ids, batch * n);
+    const auto positions = device_.Download<int64_t>(run.position_ids, batch * n);
+    const auto committed_out = device_.Download<int32_t>(run.committed, batch);
+    const auto past = device_.Download<int64_t>(run.past_pos, batch * StagedPleRig::kPositions);
+    const auto ple_out = device_.Download<uint16_t>(run.ple, batch * n * row_values_);
+    const auto control_out = device_.Download<int64_t>(run.state, batch * kCtlWords);
+    const int64_t filled = static_cast<int64_t>(0xABABABABABABABABull);
+    std::vector<FoldPrepOutputs> slots(batch);
+    for (size_t b = 0; b < batch; ++b) {
+      FoldPrepOutputs& slot = slots[b];
+      slot.input_ids.assign(kMaxRows, filled);
+      slot.position_ids.assign(kMaxRows, filled);
+      slot.contexts.assign(2 * kMaxRows, filled);
+      slot.ple.assign(kMaxRows * row_values_, 0xABAB);
+      std::copy_n(ids.begin() + static_cast<std::ptrdiff_t>(b * n), n, slot.input_ids.begin());
+      std::copy_n(positions.begin() + static_cast<std::ptrdiff_t>(b * n), n, slot.position_ids.begin());
+      std::copy_n(contexts_out.begin() + static_cast<std::ptrdiff_t>(b * kCtxWords), kCtxWords, slot.contexts.begin());
+      std::copy_n(ple_out.begin() + static_cast<std::ptrdiff_t>(b * n * row_values_), n * row_values_, slot.ple.begin());
+      slot.past_pos.assign(past.begin() + static_cast<std::ptrdiff_t>(b * StagedPleRig::kPositions),
+                           past.begin() + static_cast<std::ptrdiff_t>((b + 1) * StagedPleRig::kPositions));
+      slot.state.assign(control_out.begin() + static_cast<std::ptrdiff_t>(b * kCtlWords),
+                        control_out.begin() + static_cast<std::ptrdiff_t>(b * kCtlWords + StagedPleRig::kStateWords));
+      slot.committed = committed_out[b];
     }
     return slots;
   }
@@ -5713,6 +6048,228 @@ TEST_F(Qwen38PlaneFoldPrepTest, FusedPrepMatchesEveryRowSeparatelyForAQ8_0Staged
   ExpectTheFusedPrepToMatchEveryRowSeparately(/*staged=*/true, QWEN38_PLANE_PLE_FORMAT_Q8_0);
 }
 
+TEST_F(Qwen38PlaneFoldPrepTest, AsyncFoldPrepMatchesSyncPrepForStagedQ8_0IncludingZeroedInactiveRows) {
+  if ((plane_->capabilities & QWEN38_PLANE_CAP_Q8_0_PLE) == 0) GTEST_SKIP() << "the plane library has no Q8_0 PLE";
+  ASSERT_NE(plane_->prep_fold_async, nullptr);
+  ASSERT_NE(plane_->finish_fold_async, nullptr);
+
+  struct AsyncJobGuard {
+    Qwen38PlaneFinishFoldAsyncFn finish{};
+    void* job{};
+    int Finish() {
+      if (!job) return 0;
+      void* handle = job;
+      job = nullptr;
+      return finish(handle);
+    }
+    ~AsyncJobGuard() { static_cast<void>(Finish()); }
+  };
+
+  KernelTestDevice device{*plane_};
+  HashedPleTable table{*plane_, device, QWEN38_PLANE_PLE_FORMAT_Q8_0, /*staged=*/true};
+  std::vector<uint16_t> mapped_ple;
+
+  for (const FoldScenario& scenario : FoldScenarios()) {
+    for (int rows : {2, 4, 8}) {
+      const std::string what = std::string(scenario.name) + ", " + std::to_string(rows) + " rows";
+      const FoldPrepOutputs sync = table.PrepInOneCall(scenario.state, scenario.context, rows);
+      uint32_t ready = 99;
+      AsyncJobGuard guard{plane_->finish_fold_async, nullptr};
+      ASSERT_EQ(table.StartFoldAsync(scenario.state, scenario.context, rows, mapped_ple, &ready, &guard.job), 0)
+          << what;
+      ASSERT_NE(guard.job, nullptr) << what;
+      ASSERT_EQ(guard.Finish(), 0) << what;
+      EXPECT_EQ(ready, 1u) << what;
+      ExpectSameFoldPrepOutputs(sync, table.ReadAsyncOutputs(mapped_ple), what + " (async vs sync)");
+    }
+  }
+
+  // Active row cap smaller than the fold row count: active rows match sync prep, and inactive rows are zeroed in both.
+  FoldState capped = FoldScenarios().front().state;
+  const FoldContext context = FoldScenarios().front().context;
+  capped[QWEN38_PLANE_CTL_ACTIVE_ROWS_WORD] = 3;
+  const FoldPrepOutputs sync_capped = table.PrepInOneCall(capped, context, 8);
+  uint32_t ready = 99;
+  AsyncJobGuard guard{plane_->finish_fold_async, nullptr};
+  ASSERT_EQ(table.StartFoldAsync(capped, context, 8, mapped_ple, &ready, &guard.job), 0);
+  ASSERT_NE(guard.job, nullptr);
+  ASSERT_EQ(guard.Finish(), 0);
+  EXPECT_EQ(ready, 1u);
+  const FoldPrepOutputs async_capped = table.ReadAsyncOutputs(mapped_ple);
+  ExpectSameFoldPrepOutputs(sync_capped, async_capped, "capped active rows (async vs sync)");
+  const size_t row_values = table.row_values();
+  bool any_active_nonzero = false;
+  for (size_t i = 0; i < 3 * row_values; ++i) {
+    if (async_capped.ple[i] != 0) any_active_nonzero = true;
+  }
+  EXPECT_TRUE(any_active_nonzero);
+  for (size_t r = 3; r < 8; ++r) {
+    for (size_t c = 0; c < row_values; ++c) {
+      EXPECT_EQ(async_capped.ple[r * row_values + c], 0u) << "row " << r << " col " << c;
+      EXPECT_EQ(sync_capped.ple[r * row_values + c], 0u) << "row " << r << " col " << c;
+    }
+  }
+}
+
+TEST_F(Qwen38PlaneFoldPrepTest, AsyncFoldPrepRejectsUnsupportedFormatsAndInvalidArguments) {
+  ASSERT_NE(plane_->prep_fold_async, nullptr);
+  ASSERT_NE(plane_->finish_fold_async, nullptr);
+  EXPECT_EQ(plane_->finish_fold_async(nullptr), 0);
+
+  constexpr int kCudaErrorNotSupported = 801;
+  KernelTestDevice device{*plane_};
+  const FoldScenario& scenario = FoldScenarios().front();
+  std::vector<uint16_t> mapped_ple;
+
+  // Staged FP8, INT8, and IQ4_NL tables are rejected as unsupported; job stays null.
+  {
+    HashedPleTable fp8{*plane_, device, 0.3f, /*staged=*/true};
+    uint32_t ready = 7;
+    void* job = reinterpret_cast<void*>(0x1);
+    EXPECT_EQ(fp8.StartFoldAsync(scenario.state, scenario.context, 4, mapped_ple, &ready, &job),
+              kCudaErrorNotSupported);
+    EXPECT_EQ(job, nullptr);
+    EXPECT_EQ(ready, 7u);
+  }
+  if ((plane_->capabilities & QWEN38_PLANE_CAP_INT8_PLE) != 0) {
+    HashedPleTable int8{*plane_, device, -0.0123f, /*staged=*/true};
+    uint32_t ready = 7;
+    void* job = reinterpret_cast<void*>(0x1);
+    EXPECT_EQ(int8.StartFoldAsync(scenario.state, scenario.context, 4, mapped_ple, &ready, &job),
+              kCudaErrorNotSupported);
+    EXPECT_EQ(job, nullptr);
+  }
+  if ((plane_->capabilities & QWEN38_PLANE_CAP_IQ4_NL_PLE) != 0) {
+    HashedPleTable iq4{*plane_, device, QWEN38_PLANE_PLE_FORMAT_IQ4_NL, /*staged=*/true};
+    uint32_t ready = 7;
+    void* job = reinterpret_cast<void*>(0x1);
+    EXPECT_EQ(iq4.StartFoldAsync(scenario.state, scenario.context, 4, mapped_ple, &ready, &job),
+              kCudaErrorNotSupported);
+    EXPECT_EQ(job, nullptr);
+  }
+  if ((plane_->capabilities & QWEN38_PLANE_CAP_Q8_0_PLE) != 0) {
+    // Resident (non-staged) Q8_0 table is invalid for the staged async fold entry.
+    HashedPleTable resident{*plane_, device, QWEN38_PLANE_PLE_FORMAT_Q8_0, /*staged=*/false};
+    uint32_t ready = 7;
+    void* job = reinterpret_cast<void*>(0x1);
+    EXPECT_EQ(resident.StartFoldAsync(scenario.state, scenario.context, 4, mapped_ple, &ready, &job),
+              kCudaErrorInvalidValue);
+    EXPECT_EQ(job, nullptr);
+
+    // Invalid row counts and null pointers are refused with cudaErrorInvalidValue.
+    HashedPleTable staged{*plane_, device, QWEN38_PLANE_PLE_FORMAT_Q8_0, /*staged=*/true};
+    for (int bad_rows : {0, 1, 9}) {
+      job = reinterpret_cast<void*>(0x1);
+      EXPECT_EQ(staged.StartFoldAsync(scenario.state, scenario.context, bad_rows, mapped_ple, &ready, &job),
+                kCudaErrorInvalidValue)
+          << "rows=" << bad_rows;
+      EXPECT_EQ(job, nullptr);
+    }
+    EXPECT_EQ(plane_->prep_fold_async(nullptr, staged.device_params(), 4, staged.context_in(), staged.contexts(),
+                                      staged.input_ids(), staged.position_ids(), staged.committed(), staged.past_pos(),
+                                      staged.state(), mapped_ple.data(), &ready, &job),
+              kCudaErrorInvalidValue);
+    EXPECT_EQ(plane_->prep_fold_async(device.stream(), staged.device_params(), 4, staged.context_in(), staged.contexts(),
+                                      staged.input_ids(), staged.position_ids(), staged.committed(), staged.past_pos(),
+                                      staged.state(), mapped_ple.data(), nullptr, &job),
+              kCudaErrorInvalidValue);
+    EXPECT_EQ(plane_->prep_fold_async(device.stream(), staged.device_params(), 4, staged.context_in(), staged.contexts(),
+                                      staged.input_ids(), staged.position_ids(), staged.committed(), staged.past_pos(),
+                                      staged.state(), mapped_ple.data(), &ready, nullptr),
+              kCudaErrorInvalidValue);
+  }
+}
+
+TEST_F(Qwen38PlaneFoldPrepTest, AsyncFoldPrepFailurePathsReleaseReadyAndReportError) {
+  if ((plane_->capabilities & QWEN38_PLANE_CAP_Q8_0_PLE) == 0) GTEST_SKIP() << "the plane library has no Q8_0 PLE";
+  ASSERT_NE(plane_->prep_fold_async, nullptr);
+  ASSERT_NE(plane_->finish_fold_async, nullptr);
+  PlaneModuleReference module{GetBuiltPlaneLibraryPath()};
+  if (!module.HasHooks()) GTEST_SKIP() << "the plane library has no test hooks";
+  struct DisarmOnExit {
+    const PlaneModuleReference& mod;
+    ~DisarmOnExit() { mod.Disarm(); }
+  } disarm{module};
+
+  struct AsyncJobGuard {
+    Qwen38PlaneFinishFoldAsyncFn finish{};
+    void* job{};
+    int Finish() {
+      if (!job) return 0;
+      void* handle = job;
+      job = nullptr;
+      return finish(handle);
+    }
+    ~AsyncJobGuard() { static_cast<void>(Finish()); }
+  };
+
+  constexpr int kCudaErrorOperatingSystem = 304;
+  KernelTestDevice device{*plane_};
+  const FoldScenario& scenario = FoldScenarios().front();
+  std::vector<uint16_t> mapped_ple;
+
+  // Worker spawn failure (with no persistent async worker running yet) restores ready to 1 (so any target gate is
+  // released) and returns cudaErrorOperatingSystem.
+  {
+    plane_->release_ple_workspace();
+    HashedPleTable fresh{*plane_, device, QWEN38_PLANE_PLE_FORMAT_Q8_0, /*staged=*/true};
+    module.Arm(QWEN38_PLANE_FAULT_THREAD_START, 0, kCudaErrorMemoryAllocation);
+    uint32_t ready = 99;
+    AsyncJobGuard guard{plane_->finish_fold_async, reinterpret_cast<void*>(0x1)};
+    EXPECT_EQ(fresh.StartFoldAsync(scenario.state, scenario.context, 4, mapped_ple, &ready, &guard.job),
+              kCudaErrorOperatingSystem);
+    EXPECT_EQ(guard.job, nullptr);
+    EXPECT_EQ(ready, 1u);
+  }
+
+  HashedPleTable table{*plane_, device, QWEN38_PLANE_PLE_FORMAT_Q8_0, /*staged=*/true};
+
+  // Prime the workspace once so descriptors and buffers are bound.
+  {
+    uint32_t ready = 0;
+    AsyncJobGuard guard{plane_->finish_fold_async, nullptr};
+    ASSERT_EQ(table.StartFoldAsync(scenario.state, scenario.context, 4, mapped_ple, &ready, &guard.job), 0);
+    ASSERT_NE(guard.job, nullptr);
+    ASSERT_EQ(guard.Finish(), 0);
+    EXPECT_EQ(ready, 1u);
+  }
+
+  // Pre-launch copy failure returns the injected error and leaves job null.
+  {
+    module.Arm(QWEN38_PLANE_FAULT_COPY, 0, kCudaErrorMemoryAllocation);
+    uint32_t ready = 5;
+    AsyncJobGuard guard{plane_->finish_fold_async, reinterpret_cast<void*>(0x1)};
+    EXPECT_EQ(table.StartFoldAsync(scenario.state, scenario.context, 4, mapped_ple, &ready, &guard.job),
+              kCudaErrorMemoryAllocation);
+    EXPECT_EQ(guard.job, nullptr);
+    EXPECT_EQ(ready, 5u);
+  }
+
+  // Worker-body failure still releases ready to 1 before finish_fold_async returns the error.
+  {
+    module.Arm(QWEN38_PLANE_FAULT_GATHER_SCRATCH, 0, kCudaErrorMemoryAllocation);
+    uint32_t ready = 99;
+    AsyncJobGuard guard{plane_->finish_fold_async, nullptr};
+    ASSERT_EQ(table.StartFoldAsync(scenario.state, scenario.context, 4, mapped_ple, &ready, &guard.job), 0);
+    ASSERT_NE(guard.job, nullptr);
+    EXPECT_EQ(guard.Finish(), kCudaErrorMemoryAllocation);
+    EXPECT_EQ(ready, 1u);
+  }
+
+  // Tearing down another workspace concurrently while an async fold job runs must complete without deadlock.
+  {
+    auto other = std::make_unique<HashedPleTable>(*plane_, device, QWEN38_PLANE_PLE_FORMAT_Q8_0, /*staged=*/true);
+    static_cast<void>(other->PrepInOneCall(scenario.state, scenario.context, 4));
+    uint32_t ready = 99;
+    AsyncJobGuard guard{plane_->finish_fold_async, nullptr};
+    ASSERT_EQ(table.StartFoldAsync(scenario.state, scenario.context, 8, mapped_ple, &ready, &guard.job), 0);
+    ASSERT_NE(guard.job, nullptr);
+    other.reset();  // invokes unset_ple_host_params + cudaDeviceSynchronize() on the other workspace
+    EXPECT_EQ(guard.Finish(), 0);
+    EXPECT_EQ(ready, 1u);
+  }
+}
+
 // ple_rows against the host decoder: the kernel of a device table and, for a staged table, the gather of fewer than 32 tokens
 // on the calling thread and of 32 or more by the worker threads, and the same tokens again, whose rows the n-gram cache holds.
 class Qwen38PlanePleRowsTest : public PlaneKernelFixture<::testing::Test> {
@@ -5834,9 +6391,10 @@ TEST_F(Qwen38PlanePleRowsTest, TheNgramCacheHoldsRowsOfTheWidestQ8_0Table) {
     std::vector<int64_t> tokens(count);
     for (int64_t& token : tokens) token = static_cast<int64_t>(words.Next() % 262144);
     const FoldContext context{{11, 13}};
-    const auto gather = [&] {
+    const FoldContext changed_context{{17, 13}};
+    const auto gather = [&](const FoldContext& context_in_tokens) {
       const PlaneBuffer tokens_in = device.Upload(tokens);
-      const PlaneBuffer context_in = device.UploadBytes(context.data(), sizeof(context));
+      const PlaneBuffer context_in = device.UploadBytes(context_in_tokens.data(), sizeof(context_in_tokens));
       const PlaneBuffer context_out = device.Filled(sizeof(context), 0xAB);
       const PlaneBuffer ple = device.Filled(count * kRowValues * sizeof(uint16_t), 0xAB);
       EXPECT_EQ(plane_->ple_rows(device.stream(), device_params.data(), tokens_in.data(), static_cast<int>(count),
@@ -5845,18 +6403,174 @@ TEST_F(Qwen38PlanePleRowsTest, TheNgramCacheHoldsRowsOfTheWidestQ8_0Table) {
       return device.Download<uint16_t>(ple, count * kRowValues);
     };
 
-    const std::vector<uint16_t> first = gather();
+    const std::vector<uint16_t> first = gather(context);
     for (size_t block = 0; block < table.size() / kBlockBytes; ++block) table[block * kBlockBytes + 1] ^= 0x80;
-    ExpectSameElements(first, gather(), "the rows of the second gather, after the table was changed");
+    ExpectSameElements(first, gather(context), "the rows of the second gather, after the table was changed");
+
+    // Changing only the older context token must miss on the first row's trigram heads but reuse its bigram heads.
+    const std::vector<uint16_t> partially_cached = gather(changed_context);
 
     // Registering the table again empties the cache: the rows are read from the changed table, and each of them differs.
     plane_->unset_ple_host_params(&params);
     plane_->set_ple_host_params(&params);
-    const std::vector<uint16_t> changed = gather();
+    const std::vector<uint16_t> changed = gather(context);
+    const std::vector<uint16_t> uncached = gather(changed_context);
+    constexpr size_t kBigramValues = kHeads / 2 * kHeadDim;
+    std::vector<uint16_t> expected = first;
+    std::copy(uncached.begin() + kBigramValues, uncached.begin() + kRowValues, expected.begin() + kBigramValues);
+    ExpectSameElements(expected, partially_cached, "only the first row's trigram heads should be read again");
     size_t same = 0;
     for (size_t i = 0; i < first.size(); ++i) same += first[i] == changed[i] ? 1 : 0;
     EXPECT_EQ(same, 0u) << same << " of " << first.size() << " values did not change with the table";
   }
+}
+
+TEST_F(Qwen38PlanePleRowsTest, PrepFoldAsyncMatchesSyncPrepAcrossRepeatedAndConcurrentSteps) {
+  if ((plane_->capabilities & QWEN38_PLANE_CAP_Q8_0_PLE) == 0 || !plane_->prep_fold_async || !plane_->finish_fold_async) {
+    GTEST_SKIP() << "the plane library lacks Q8_0 async fold prep";
+  }
+  constexpr int kHeads = 8;
+  constexpr int kHeadDim = 64;
+  constexpr size_t kBlockBytes = 34;
+  constexpr size_t kHeadBytes = kHeadDim / 32 * kBlockBytes;
+  constexpr size_t kRowValues = kHeads * kHeadDim;
+  constexpr size_t kRowsPerHead = 16;
+  constexpr int kFoldRows = 8;
+
+  std::vector<uint8_t> table(kHeads * kRowsPerHead * kHeadBytes);
+  for (size_t block = 0; block < table.size() / kBlockBytes; ++block) {
+    uint8_t* bytes = table.data() + block * kBlockBytes;
+    const unsigned scale = (5u + block % 6u) << 10 | static_cast<unsigned>((29 * block) & 0x3FF);
+    bytes[0] = static_cast<uint8_t>(scale & 0xFF);
+    bytes[1] = static_cast<uint8_t>(scale >> 8);
+    for (size_t j = 0; j < 32; ++j) bytes[2 + j] = static_cast<uint8_t>(static_cast<int8_t>((7 * j + 11 * block) - 128));
+  }
+
+  Qwen38PleParams params{};
+  params.n_heads = kHeads;
+  params.head_dim = kHeadDim;
+  params.heads_per_ngram = kHeads / 2;
+  params.n_shards = 1;
+  params.mult[0] = static_cast<long long>(0x9E3779B97F4A7C15ull);
+  params.mult[1] = static_cast<long long>(0xC2B2AE3D27D4EB4Full);
+  params.mult[2] = static_cast<long long>(0x165667B19E3779F9ull);
+  for (int head = 0; head < kHeads; ++head) {
+    params.vocab[head] = static_cast<long long>(kRowsPerHead);
+    params.offset[head] = static_cast<long long>(head * kRowsPerHead);
+  }
+  params.shard_end[0] = static_cast<long long>(kHeads * kRowsPerHead);
+  params.shard_ptr[0] = table.data();
+  params.scale = 1.0f;
+  params.pad_ = QWEN38_PLANE_PLE_PAD_OF_FORMAT(QWEN38_PLANE_PLE_FORMAT_Q8_0) | QWEN38_PLANE_PLE_STAGED;
+  params.eos = 1 << 30;
+  params.capacity = 64;
+
+  KernelTestDevice device{*plane_};
+  const PlaneBuffer device_params = device.UploadBytes(&params, sizeof(params));
+  plane_->set_ple_host_params(&params);
+  struct Registration {
+    Qwen38Plane& plane;
+    Qwen38PleParams& params;
+    ~Registration() { plane.unset_ple_host_params(&params); }
+  } registration{*plane_, params};
+
+  // Also verify ORT_QWEN38_PLE_GATHER_SPAN runtime override produces identical prefill rows.
+  {
+    std::vector<int64_t> toks(65);
+    for (size_t i = 0; i < toks.size(); ++i) toks[i] = static_cast<int64_t>((i * 19 + 3) % 1024);
+    const FoldContext ctx{{5, 9}};
+    auto run_span = [&](const char* span_val) {
+      // Clear the n-gram cache before each run so both spans exercise table-miss and prefetch paths.
+      plane_->set_ple_host_params(&params);
+      Generators::test::ScopedEnvironmentVariable span_env{"ORT_QWEN38_PLE_GATHER_SPAN", span_val};
+      const PlaneBuffer d_toks = device.Upload(toks);
+      const PlaneBuffer d_ctx_in = device.UploadBytes(ctx.data(), sizeof(ctx));
+      const PlaneBuffer d_ctx_out = device.Filled(sizeof(ctx), 0xAB);
+      const PlaneBuffer d_ple = device.Filled(toks.size() * kRowValues * sizeof(uint16_t), 0xAB);
+      EXPECT_EQ(plane_->ple_rows(device.stream(), device_params.data(), d_toks.data(), static_cast<int>(toks.size()),
+                                 d_ctx_in.data(), d_ctx_out.data(), d_ple.data()),
+                0);
+      return device.Download<uint16_t>(d_ple, toks.size() * kRowValues);
+    };
+    ExpectSameElements(run_span("16"), run_span("128"), "gather span override");
+  }
+
+  std::array<int64_t, QWEN38_PLANE_CTL_WORDS_PER_SLOT> ctl1{};
+  ctl1[0] = 3;
+  ctl1[1] = 10;
+  ctl1[2] = 7;
+  for (int i = 0; i < 6; ++i) ctl1[8 + i] = 11 + i;
+  std::array<int64_t, QWEN38_PLANE_CTL_WORDS_PER_SLOT> ctl2 = ctl1;
+  ctl2[0] = 5;
+  ctl2[1] = 20;
+  const FoldContext ctx_in{{2, 4}};
+
+  auto run_sync = [&](const auto& ctl) {
+    const PlaneBuffer d_ctl = device.UploadBytes(ctl.data(), sizeof(ctl));
+    const PlaneBuffer d_ctx_in = device.UploadBytes(ctx_in.data(), sizeof(ctx_in));
+    const PlaneBuffer d_ctx_out = device.Filled(2 * kFoldRows * sizeof(int64_t), 0xAB);
+    const PlaneBuffer d_ids = device.Filled(kFoldRows * sizeof(int64_t), 0xAB);
+    const PlaneBuffer d_pos = device.Filled(kFoldRows * sizeof(int64_t), 0xAB);
+    const PlaneBuffer d_com = device.Filled(sizeof(int), 0xAB);
+    const PlaneBuffer d_past = device.Filled(64 * sizeof(int64_t), 0xAB);
+    const PlaneBuffer d_ple = device.Filled(kFoldRows * kRowValues * sizeof(uint16_t), 0xAB);
+    EXPECT_EQ(plane_->prep(device.stream(), device_params.data(), d_ctl.data(), d_ctl.data() + sizeof(int64_t),
+                           -kFoldRows, d_ctx_in.data(), d_ctx_out.data(), d_ids.data(), d_pos.data(),
+                           d_com.data(), d_past.data(), d_ple.data(), d_ctl.data()),
+              0);
+    return device.Download<uint16_t>(d_ple, kFoldRows * kRowValues);
+  };
+
+  const PlaneBuffer d_ctx_in = device.UploadBytes(ctx_in.data(), sizeof(ctx_in));
+  const PlaneBuffer d_ctl1 = device.UploadBytes(ctl1.data(), sizeof(ctl1));
+  const PlaneBuffer d_ctl2 = device.UploadBytes(ctl2.data(), sizeof(ctl2));
+  const PlaneBuffer d_ctx_out1 = device.Filled(2 * kFoldRows * sizeof(int64_t), 0xAB);
+  const PlaneBuffer d_ctx_out2 = device.Filled(2 * kFoldRows * sizeof(int64_t), 0xAB);
+  const PlaneBuffer d_ids1 = device.Filled(kFoldRows * sizeof(int64_t), 0xAB);
+  const PlaneBuffer d_ids2 = device.Filled(kFoldRows * sizeof(int64_t), 0xAB);
+  const PlaneBuffer d_pos1 = device.Filled(kFoldRows * sizeof(int64_t), 0xAB);
+  const PlaneBuffer d_pos2 = device.Filled(kFoldRows * sizeof(int64_t), 0xAB);
+  const PlaneBuffer d_com1 = device.Filled(sizeof(int), 0xAB);
+  const PlaneBuffer d_com2 = device.Filled(sizeof(int), 0xAB);
+  const PlaneBuffer d_past1 = device.Filled(64 * sizeof(int64_t), 0xAB);
+  const PlaneBuffer d_past2 = device.Filled(64 * sizeof(int64_t), 0xAB);
+
+  std::vector<uint16_t> mapped_ple1(kFoldRows * kRowValues, 0xFFFFu);
+  std::vector<uint16_t> mapped_ple2(kFoldRows * kRowValues, 0xEEEEu);
+  uint32_t ready1 = 0;
+  uint32_t ready2 = 0;
+  struct AsyncJobGuard {
+    Qwen38Plane& plane;
+    void* handle{nullptr};
+    int Finish() {
+      void* h = std::exchange(handle, nullptr);
+      return h ? plane.finish_fold_async(h) : 0;
+    }
+    ~AsyncJobGuard() {
+      if (handle) static_cast<void>(plane.finish_fold_async(handle));
+    }
+  };
+  AsyncJobGuard job1{*plane_};
+  AsyncJobGuard job2{*plane_};
+
+  // Submit two async fold jobs back-to-back before finishing either, exercising per-job completion state.
+  ASSERT_EQ(plane_->prep_fold_async(device.stream(), device_params.data(), kFoldRows, d_ctx_in.data(),
+                                    d_ctx_out1.data(), d_ids1.data(), d_pos1.data(), d_com1.data(),
+                                    d_past1.data(), d_ctl1.data(), mapped_ple1.data(), &ready1, &job1.handle),
+            0);
+  ASSERT_NE(job1.handle, nullptr);
+  ASSERT_EQ(plane_->prep_fold_async(device.stream(), device_params.data(), kFoldRows, d_ctx_in.data(),
+                                    d_ctx_out2.data(), d_ids2.data(), d_pos2.data(), d_com2.data(),
+                                    d_past2.data(), d_ctl2.data(), mapped_ple2.data(), &ready2, &job2.handle),
+            0);
+  ASSERT_NE(job2.handle, nullptr);
+
+  EXPECT_EQ(job1.Finish(), 0);
+  EXPECT_EQ(job2.Finish(), 0);
+  EXPECT_EQ(ready1, 1u);
+  EXPECT_EQ(ready2, 1u);
+  ExpectSameElements(run_sync(ctl1), mapped_ple1, "async fold job 1 vs sync prep");
+  ExpectSameElements(run_sync(ctl2), mapped_ple2, "async fold job 2 vs sync prep");
 }
 
 // The prep of one row skips the committed length when it is given no place for it, and so does the prep of a whole step.
@@ -6272,6 +6986,79 @@ TEST_F(Qwen38PlaneStagedBatchedPrepTest, ABatchOfAStagedTableIsGatheredOnTheHost
   }
 }
 
+TEST_F(Qwen38PlaneStagedBatchedPrepTest, PartialActiveRowsSkipsTailGatherAndZeroesTail) {
+  ASSERT_TRUE(plane_->prep_batched != nullptr) << "the plane library has no qwen38_plane_prep_batched";
+  KernelTestDevice device{*plane_};
+  HashedPleTable table{*plane_, device, 0.3f, /*staged=*/true};
+  constexpr int kRows = 8;
+  constexpr size_t kBatch = 3;
+  constexpr int kSlot1Active = 3;
+  BatchedFoldSlots slots = MakeBatchedFoldSlots(kBatch, kRows);
+  slots.states[1][QWEN38_PLANE_CTL_ACTIVE_ROWS_WORD] = kSlot1Active;
+  const Qwen38PlaneTestStats before = Stats();
+  const std::vector<FoldPrepOutputs> prepared = table.PrepBatched(slots.states, slots.contexts, kRows);
+  const Qwen38PlaneTestStats after = Stats();
+  EXPECT_EQ(after.gather_rows, before.gather_rows + kRows + kSlot1Active + kRows);
+  EXPECT_EQ(after.staged_launches, before.staged_launches + static_cast<long long>(kBatch));
+  ASSERT_EQ(prepared.size(), kBatch);
+  ExpectSameFoldPrepOutputs(table.Expected(slots.states[0], slots.contexts[0], kRows), prepared[0], "slot 0");
+  ExpectSameFoldPrepOutputs(table.Expected(slots.states[2], slots.contexts[2], kRows), prepared[2], "slot 2");
+  FoldPrepOutputs expected_slot1 = table.Expected(slots.states[1], slots.contexts[1], kRows);
+  const size_t row_elems = expected_slot1.ple.size() / kRows;
+  std::fill(expected_slot1.ple.begin() + kSlot1Active * row_elems, expected_slot1.ple.end(), uint16_t{0});
+  ExpectSameFoldPrepOutputs(expected_slot1, prepared[1], "slot 1 partial active rows");
+}
+
+TEST_F(Qwen38PlaneStagedBatchedPrepTest, CrossStreamPrepRingReuseFencesReadersOnSuccessAndPartialFailure) {
+  ASSERT_TRUE(plane_->prep_batched != nullptr) << "the plane library has no qwen38_plane_prep_batched";
+  KernelTestDevice device{*plane_};
+  HashedPleTable table{*plane_, device, 0.3f, /*staged=*/true};
+  PlaneStream stream_a{*plane_};
+  PlaneStream stream_b{*plane_};
+
+  // Full 8x8 = 64-row batch fills the entire shared prep ring on stream_a; an immediate 8x8 batch on stream_b
+  // recycles the exact same ring rows and must fence stream_a's readers first.
+  const BatchedFoldSlots slots_a = MakeBatchedFoldSlots(8, 8);
+  BatchedFoldSlots slots_b = MakeBatchedFoldSlots(8, 8);
+  for (size_t b = 0; b < 8; ++b) {
+    for (size_t word : StagedPleRig::kFoldTokenWords) {
+      slots_b.states[b][word] = slots_b.states[b][word] + 17 + static_cast<int64_t>(b);
+    }
+  }
+  auto run_a = table.LaunchBatchedOnStream(stream_a.get(), slots_a.states, slots_a.contexts, 8);
+  ASSERT_EQ(run_a.status, 0);
+  auto run_b = table.LaunchBatchedOnStream(stream_b.get(), slots_b.states, slots_b.contexts, 8);
+  ASSERT_EQ(run_b.status, 0);
+  const auto out_a = table.CollectBatchedOnStream(stream_a.get(), run_a);
+  const auto out_b = table.CollectBatchedOnStream(stream_b.get(), run_b);
+  for (size_t b = 0; b < 8; ++b) {
+    ExpectSameFoldPrepOutputs(table.Expected(slots_a.states[b], slots_a.contexts[b], 8), out_a[b],
+                              "cross-stream success stream_a slot " + std::to_string(b));
+    ExpectSameFoldPrepOutputs(table.Expected(slots_b.states[b], slots_b.contexts[b], 8), out_b[b],
+                              "cross-stream success stream_b slot " + std::to_string(b));
+  }
+
+  // Partial launch failure: slots 0..1 launch on stream_a, slot 2 fails via QWEN38_PLANE_FAULT_LAUNCH.
+  // The already-submitted slots 0..1 must still be fenced before stream_b overwrites the prep ring.
+  const BatchedFoldSlots slots_partial = MakeBatchedFoldSlots(4, 4);
+  Arm(QWEN38_PLANE_FAULT_LAUNCH, /*skip=*/2, /*error=*/1);
+  auto run_partial = table.LaunchBatchedOnStream(stream_a.get(), slots_partial.states, slots_partial.contexts, 4);
+  Arm(QWEN38_PLANE_FAULT_NONE, 0, 0);
+  ASSERT_NE(run_partial.status, 0);
+  auto run_after_fail = table.LaunchBatchedOnStream(stream_b.get(), slots_b.states, slots_b.contexts, 8);
+  ASSERT_EQ(run_after_fail.status, 0);
+  const auto out_partial = table.CollectBatchedOnStream(stream_a.get(), run_partial);
+  const auto out_after_fail = table.CollectBatchedOnStream(stream_b.get(), run_after_fail);
+  for (size_t b = 0; b < 2; ++b) {
+    ExpectSameFoldPrepOutputs(table.Expected(slots_partial.states[b], slots_partial.contexts[b], 4), out_partial[b],
+                              "partial-failure fenced slot " + std::to_string(b));
+  }
+  for (size_t b = 0; b < 8; ++b) {
+    ExpectSameFoldPrepOutputs(table.Expected(slots_b.states[b], slots_b.contexts[b], 8), out_after_fail[b],
+                              "post-failure stream_b slot " + std::to_string(b));
+  }
+}
+
 // A launch that the CUDA runtime rejects (a bad launch configuration, no kernel image for the device) is recorded only as the last
 // error of the calling thread and the stream stays healthy, so an export that returns the status of its launch has to read it,
 // and one that gets it from a helper has to pass it on: a status that is lost leaves the outputs stale and reports success.
@@ -6557,14 +7344,167 @@ TEST_F(Qwen38PlaneGatherPoolTest, AThreadThatCannotAllocateItsScratchFailsThePre
   EXPECT_EQ(rig.ReadPle(second.size()), rig.ExpectedPle(second));
 }
 
-// What the draft selector reads and writes: the candidates and scores of up to 7 drafts, and the control words that receive the
-// chosen candidates. A sentinel word marks every word of the control state that the selector does not write.
+TEST_F(Qwen38PlaneGatherPoolTest, PrefetchPleRowsReuseFallbackInvalidationAndTeardown) {
+  ASSERT_NE(plane_->prefetch_ple_rows, nullptr);
+
+  constexpr int kHeads = 8;
+  constexpr int kHeadDim = 32;
+  constexpr size_t kBlockBytes = 34;
+  constexpr size_t kHeadBytes = kHeadDim / 32 * kBlockBytes;
+  constexpr size_t kRowValues = kHeads * kHeadDim;
+  constexpr size_t kRowsPerHead = 16;
+
+  std::vector<uint8_t> table(kHeads * kRowsPerHead * kHeadBytes);
+  auto fill_table = [&](uint8_t salt) {
+    for (size_t block = 0; block < table.size() / kBlockBytes; ++block) {
+      uint8_t* bytes = table.data() + block * kBlockBytes;
+      const unsigned scale = (5u + (block + salt) % 6u) << 10 | static_cast<unsigned>((29 * block + salt) & 0x3FF);
+      bytes[0] = static_cast<uint8_t>(scale & 0xFF);
+      bytes[1] = static_cast<uint8_t>(scale >> 8);
+      for (size_t j = 0; j < 32; ++j) {
+        bytes[2 + j] = static_cast<uint8_t>(static_cast<int8_t>(((7 * j + 11 * block + salt) % 251) - 125));
+      }
+    }
+  };
+  fill_table(0);
+
+  Qwen38PleParams params{};
+  params.n_heads = kHeads;
+  params.head_dim = kHeadDim;
+  params.heads_per_ngram = kHeads / 2;
+  params.n_shards = 1;
+  params.mult[0] = static_cast<long long>(0x9E3779B97F4A7C15ull);
+  params.mult[1] = static_cast<long long>(0xC2B2AE3D27D4EB4Full);
+  params.mult[2] = static_cast<long long>(0x165667B19E3779F9ull);
+  for (int head = 0; head < kHeads; ++head) {
+    params.vocab[head] = static_cast<long long>(kRowsPerHead);
+    params.offset[head] = static_cast<long long>(head * kRowsPerHead);
+  }
+  params.shard_end[0] = static_cast<long long>(kHeads * kRowsPerHead);
+  params.shard_ptr[0] = table.data();
+  params.scale = 1.0f;
+  params.pad_ = QWEN38_PLANE_PLE_PAD_OF_FORMAT(QWEN38_PLANE_PLE_FORMAT_Q8_0) | QWEN38_PLANE_PLE_STAGED;
+  params.eos = 1 << 30;
+  params.capacity = 64;
+
+  KernelTestDevice device{*plane_};
+  const PlaneBuffer device_params = device.UploadBytes(&params, sizeof(params));
+  plane_->set_ple_host_params(&params);
+  struct Registration {
+    Qwen38Plane& plane;
+    Qwen38PleParams& params;
+    bool registered{true};
+    void Unset() {
+      if (registered) {
+        registered = false;
+        plane.unset_ple_host_params(&params);
+      }
+    }
+    ~Registration() { Unset(); }
+  } registration{*plane_, params};
+
+  auto run_ple = [&](const std::vector<int64_t>& toks, const FoldContext& ctx, FoldContext* ctx_out_host = nullptr) {
+    const PlaneBuffer d_toks = device.Upload(toks);
+    const PlaneBuffer d_ctx_in = device.UploadBytes(ctx.data(), sizeof(ctx));
+    const PlaneBuffer d_ctx_out = device.Filled(sizeof(ctx), 0xAB);
+    const PlaneBuffer d_ple = device.Filled(toks.size() * kRowValues * sizeof(uint16_t), 0xAB);
+    EXPECT_EQ(plane_->ple_rows(device.stream(), device_params.data(), d_toks.data(), static_cast<int>(toks.size()),
+                               d_ctx_in.data(), d_ctx_out.data(), d_ple.data()),
+              0);
+    if (ctx_out_host) {
+      const auto out_words = device.Download<int64_t>(d_ctx_out, 2);
+      (*ctx_out_host)[0] = out_words[0];
+      (*ctx_out_host)[1] = out_words[1];
+    }
+    return device.Download<uint16_t>(d_ple, toks.size() * kRowValues);
+  };
+
+  std::vector<int64_t> toks_a(65), toks_b(65);
+  for (size_t i = 0; i < toks_a.size(); ++i) {
+    toks_a[i] = static_cast<int64_t>((i * 19 + 3) % 1024);
+    toks_b[i] = static_cast<int64_t>((i * 23 + 7) % 1024);
+  }
+  const FoldContext ctx_a{{5, 9}};
+  const FoldContext ctx_b{{13, 17}};
+
+  // 1. Baseline sync gather (also establishes device_params -> host_key mapping).
+  FoldContext ref_ctx_a{};
+  const auto ref_a = run_ple(toks_a, ctx_a, &ref_ctx_a);
+  const auto ref_b = run_ple(toks_b, ctx_b);
+
+  // 2. Matching prefetch reuse: outputs and updated context must match sync gather exactly.
+  ASSERT_EQ(plane_->prefetch_ple_rows(device_params.data(), toks_a.data(), static_cast<int>(toks_a.size()),
+                                      ctx_a[0], ctx_a[1]),
+            0);
+  FoldContext hit_ctx_a{};
+  const auto hit_a = run_ple(toks_a, ctx_a, &hit_ctx_a);
+  ExpectSameElements(ref_a, hit_a, "matching prefetch reuse");
+  EXPECT_EQ(hit_ctx_a, ref_ctx_a);
+
+  // 3. Mismatch fallback (different tokens and different context): falls back to sync gather cleanly.
+  ASSERT_EQ(plane_->prefetch_ple_rows(device_params.data(), toks_a.data(), static_cast<int>(toks_a.size()),
+                                      ctx_a[0], ctx_a[1]),
+            0);
+  ExpectSameElements(ref_b, run_ple(toks_b, ctx_b), "token mismatch fallback");
+
+  ASSERT_EQ(plane_->prefetch_ple_rows(device_params.data(), toks_a.data(), static_cast<int>(toks_a.size()),
+                                      ctx_a[0], ctx_a[1]),
+            0);
+  const auto ref_a_ctx_b = run_ple(toks_a, ctx_b);
+  ASSERT_EQ(plane_->prefetch_ple_rows(device_params.data(), toks_a.data(), static_cast<int>(toks_a.size()),
+                                      ctx_a[0], ctx_a[1]),
+            0);
+  ExpectSameElements(ref_a_ctx_b, run_ple(toks_a, ctx_b), "context mismatch fallback");
+
+  // 4. Failure fallback: a prefetch gather failure invalidates the prefetch so ple_rows falls back to sync gather.
+  Arm(QWEN38_PLANE_FAULT_GATHER_SCRATCH, /*skip=*/0, 5000);
+  ASSERT_EQ(plane_->prefetch_ple_rows(device_params.data(), toks_a.data(), static_cast<int>(toks_a.size()),
+                                      ctx_a[0], ctx_a[1]),
+            0);
+  ExpectSameElements(ref_a, run_ple(toks_a, ctx_a), "prefetch failure fallback");
+  Arm(QWEN38_PLANE_FAULT_NONE, 0, 0);
+
+  // 5. Buffer growth invalidation (> 4096 rows triggers unlocked ensure_staged_buffers reallocation).
+  std::vector<int64_t> large_toks(4100);
+  for (size_t i = 0; i < large_toks.size(); ++i) large_toks[i] = static_cast<int64_t>((i * 31 + 11) % 1024);
+  const auto ref_large = run_ple(large_toks, ctx_a);
+  ASSERT_EQ(plane_->prefetch_ple_rows(device_params.data(), toks_a.data(), static_cast<int>(toks_a.size()),
+                                      ctx_a[0], ctx_a[1]),
+            0);
+  std::vector<int64_t> larger_toks(4200);
+  for (size_t i = 0; i < larger_toks.size(); ++i) larger_toks[i] = static_cast<int64_t>((i * 37 + 13) % 1024);
+  const auto grown_out = run_ple(larger_toks, ctx_b);
+  ExpectSameElements(grown_out, run_ple(larger_toks, ctx_b), "buffer growth invalidation");
+  EXPECT_EQ(ref_large.size(), large_toks.size() * kRowValues);
+
+  // 6. Re-registration invalidation: updated table contents must not be shadowed by an earlier prefetch.
+  ASSERT_EQ(plane_->prefetch_ple_rows(device_params.data(), toks_a.data(), static_cast<int>(toks_a.size()),
+                                      ctx_a[0], ctx_a[1]),
+            0);
+  fill_table(17);
+  plane_->set_ple_host_params(&params);
+  const auto updated_a = run_ple(toks_a, ctx_a);
+  EXPECT_NE(updated_a, ref_a) << "re-registration must invalidate previously prefetched rows";
+  ExpectSameElements(updated_a, run_ple(toks_a, ctx_a), "re-registration updated rows");
+
+  // 7. Teardown with pending prefetch work drains cleanly without crash or leak.
+  ASSERT_EQ(plane_->prefetch_ple_rows(device_params.data(), large_toks.data(), static_cast<int>(large_toks.size()),
+                                      ctx_a[0], ctx_a[1]),
+            0);
+  registration.Unset();
+}
+
+// What the draft selector reads and writes: the candidates and scores of up to 7 drafts, and the control words that
+// receive the chosen candidates. A sentinel word marks every word of the control state that the selector does not write.
+// Word 14 is the active verify row request (QWEN38_PLANE_CTL_ACTIVE_ROWS_WORD): zero asks for none, so the selector
+// leaves it.
 constexpr std::array<size_t, 7> kDflashDraftSlots = {2, 8, 9, 10, 11, 12, 13};
 constexpr size_t kDflashControlWords = 16;
 
 std::vector<int64_t> DflashControlSentinels() {
   std::vector<int64_t> control(kDflashControlWords);
   for (size_t i = 0; i < control.size(); ++i) control[i] = -1000 - static_cast<int64_t>(i);
+  control[QWEN38_PLANE_CTL_ACTIVE_ROWS_WORD] = 0;
   return control;
 }
 
@@ -6757,6 +7697,82 @@ TEST_F(Qwen38PlaneDflashSelectTest, WritesOnlyTheWordsOfTheRequestedDraftsAndRej
   EXPECT_EQ(plane_->dflash_select(stream, candidates.data(), scores.data(), words.data(), 8, 2), kCudaErrorInvalidValue);
   EXPECT_EQ(plane_->dflash_select(stream, candidates.data(), scores.data(), words.data(), 3, 0), kCudaErrorInvalidValue);
   EXPECT_EQ(device.Download<int64_t>(words, kDflashControlWords), DflashControlSentinels());
+}
+
+// A negated request in QWEN38_PLANE_CTL_ACTIVE_ROWS_WORD is answered with a row count: the floor when the floor and the
+// cap meet (a cap below the floor is raised to it), and otherwise a count from the floor up to one row per draft plus
+// one. The draft words are those of the plain selection.
+TEST_F(Qwen38PlaneDflashSelectTest, AnswersAnActiveRowRequestWithARowCountWithinItsBounds) {
+  ASSERT_TRUE(plane_->dflash_select != nullptr) << "the plane library has no dflash_select";
+  KernelTestDevice device{*plane_};
+  const DflashLattice lattice{
+      5, 2, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, {0, 1, 2, 0, 5, 3, 1, 1, 0, 4, 2, 2, 7, 1, 0, 3, 1, 6, 2, 2}};
+  const PlaneBuffer candidates = device.Upload(lattice.candidates);
+  const PlaneBuffer scores = device.Upload(lattice.scores);
+  const int64_t max_rows = lattice.drafts + 1;
+  struct Case {
+    int floor_rows;
+    int cap_rows;
+    int64_t low;
+    int64_t high;
+  };
+  for (const Case& c : {Case{3, 3, 3, 3}, Case{4, 2, 4, 4}, Case{0, 2, 2, 2}, Case{2, 255, 2, max_rows}}) {
+    const std::string what = "floor " + std::to_string(c.floor_rows) + ", cap " + std::to_string(c.cap_rows);
+    std::vector<int64_t> request = DflashControlSentinels();
+    request[QWEN38_PLANE_CTL_ACTIVE_ROWS_WORD] = -static_cast<int64_t>((c.floor_rows << 8) | c.cap_rows);
+    const PlaneBuffer control = device.Upload(request);
+    ASSERT_EQ(plane_->dflash_select(device.stream(), candidates.data(), scores.data(), control.data(), lattice.drafts,
+                                    lattice.top_k),
+              0)
+        << what;
+    std::vector<int64_t> words = device.Download<int64_t>(control, kDflashControlWords);
+    const int64_t rows = words[QWEN38_PLANE_CTL_ACTIVE_ROWS_WORD];
+    EXPECT_GE(rows, c.low) << what;
+    EXPECT_LE(rows, c.high) << what;
+    words[QWEN38_PLANE_CTL_ACTIVE_ROWS_WORD] = 0;
+    EXPECT_EQ(words, SelectOnTheHost(lattice)) << what;
+  }
+}
+
+// Even when scores are strongly peaked across all seven drafts (high confidence), the selector must never exceed the host's
+// requested cap in bits 0..7 of word 14.
+TEST_F(Qwen38PlaneDflashSelectTest, HighConfidenceScoresStillRespectTheRequestedCap) {
+  ASSERT_TRUE(plane_->dflash_select != nullptr) << "the plane library has no dflash_select";
+  ASSERT_NE(plane_->capabilities & QWEN38_PLANE_CAP_ACTIVE_VERIFY_ROWS, 0ull);
+  KernelTestDevice device{*plane_};
+  constexpr int kDrafts = 7;
+  constexpr int kTopK = 2;
+  std::vector<int32_t> candidate_ids(kDrafts * kTopK);
+  for (int i = 0; i < kDrafts * kTopK; ++i) candidate_ids[i] = 100 + i;
+  // Strongly peaked scores: candidate 0 has logit +20, candidate 1 has logit -20 at every step (joint_step2 ~ 1.0).
+  std::vector<float> peaked_scores(kDrafts * kTopK * kTopK, -20.0f);
+  for (int step = 0; step < kDrafts; ++step) {
+    for (int prev = 0; prev < kTopK; ++prev) {
+      peaked_scores[(step * kTopK + prev) * kTopK + 0] = 20.0f;
+    }
+  }
+  const DflashLattice lattice{kDrafts, kTopK, candidate_ids, peaked_scores};
+  const PlaneBuffer candidates = device.Upload(lattice.candidates);
+  const PlaneBuffer scores = device.Upload(lattice.scores);
+
+  auto run_request = [&](int floor_rows, int cap_rows) -> int64_t {
+    std::vector<int64_t> request = DflashControlSentinels();
+    request[QWEN38_PLANE_CTL_ACTIVE_ROWS_WORD] = -static_cast<int64_t>((floor_rows << 8) | cap_rows);
+    const PlaneBuffer control = device.Upload(request);
+    EXPECT_EQ(plane_->dflash_select(device.stream(), candidates.data(), scores.data(), control.data(), lattice.drafts,
+                                    lattice.top_k),
+              0);
+    std::vector<int64_t> words = device.Download<int64_t>(control, kDflashControlWords);
+    const int64_t chosen = words[QWEN38_PLANE_CTL_ACTIVE_ROWS_WORD];
+    words[QWEN38_PLANE_CTL_ACTIVE_ROWS_WORD] = 0;
+    EXPECT_EQ(words, SelectOnTheHost(lattice));
+    return chosen;
+  };
+
+  // Cap below window (floor=2, cap=4) must stay bounded at 4, not expand to 8.
+  EXPECT_EQ(run_request(2, 4), 4);
+  // When cap allows the full window (floor=2, cap=8), the same peaked scores select all 8 rows.
+  EXPECT_EQ(run_request(2, 8), 8);
 }
 
 // The error of an earlier call that nobody read (here a memset of a null pointer) is not the error of the selection that follows.
