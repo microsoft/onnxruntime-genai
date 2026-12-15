@@ -4,7 +4,7 @@
       "id": "consumer-gpu-12gb",
       "eligibility": {
         "minimum_total_device_memory_bytes": 12000000000,
-        "maximum_total_device_memory_bytes": 30000000000
+        "maximum_total_device_memory_bytes": 19999999999
       },
       "overlay": {
         "model": {
@@ -16,6 +16,38 @@
               "session.moe.offload.cpu_execution": "auto",
               "session.moe.offload.device_expert_bytes": "auto",
               "session.moe.offload.popularity_file": "expert-profile.bin"
+            }
+          }
+        },
+        "engine": {
+          "dynamic_batching": {
+            "num_blocks": 1028,
+            "max_batch_size": 1,
+            "max_scheduled_tokens": 2048
+          }
+        }
+      }
+    },
+    {
+      "id": "consumer-gpu-24gb",
+      "eligibility": {
+        "minimum_total_device_memory_bytes": 20000000000,
+        "maximum_total_device_memory_bytes": 30000000000
+      },
+      "overlay": {
+        "model": {
+          "decoder": {
+            "filename": "model_int8kv.onnx",
+            "session_options": {
+              "session.moe.offload.mode": "required",
+              "session.moe.offload.placement": "adaptive",
+              "session.moe.offload.cpu_execution": "auto",
+              "session.moe.offload.device_expert_bytes": "auto",
+              "session.moe.offload.reserve_device_bytes": "2576980378",
+              "session.moe.offload.popularity_file": "expert-profile.bin",
+              "ep.cuda.dsa_kv_hot_cache_tokens": "16448",
+              "ep.cuda.dsa_kv_stream_layers": "10",
+              "ep.cuda.qwen4_suffix_lookup": "1"
             }
           }
         },
