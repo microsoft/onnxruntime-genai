@@ -425,6 +425,21 @@ void RecurrentState::ZeroStates(std::vector<std::unique_ptr<OrtValue>>& states) 
 void RecurrentState::CopyStates(const std::vector<std::unique_ptr<OrtValue>>& src,
                                 std::vector<std::unique_ptr<OrtValue>>& dst) {
   auto& device = *model_.p_device_kvcache_;
+  if (device.GetType() == DeviceType::AMDGPU) {
+    // Submit whole tensors together so the HIP transfer can synchronize once
+    // after the batch instead of synchronizing each conv and recurrent buffer.
+    std::vector<const OrtValue*> sources;
+    std::vector<OrtValue*> destinations;
+    sources.reserve(src.size());
+    destinations.reserve(src.size());
+    for (size_t i = 0; i < src.size(); ++i) {
+      sources.push_back(src[i].get());
+      destinations.push_back(dst[i].get());
+    }
+    GetOrtEnv().CopyTensors(sources, destinations, nullptr);
+    return;
+  }
+
   for (size_t i = 0; i < src.size(); ++i) {
     ByteWrapTensor(device, *dst[i]).CopyFrom(ByteWrapTensor(device, *src[i]));
   }

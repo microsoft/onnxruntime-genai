@@ -340,6 +340,12 @@ struct OgaModel : OgaAbstract {
     OgaCheckResult(OgaCreateModelFromConfig(&config, &p));
     return std::unique_ptr<OgaModel>(p);
   }
+  // The MTP head described by this model's model.mtp section.
+  std::unique_ptr<OgaModel> CreateMtpModel() const {
+    OgaModel* p;
+    OgaCheckResult(OgaCreateMtpModel(this, &p));
+    return std::unique_ptr<OgaModel>(p);
+  }
 
   OgaString GetType() const {
     const char* p;

@@ -288,6 +288,18 @@ void IndexerCache::Snapshot(size_t position) {
   const size_t total_bytes =
       layer_indices_.size() * snapshot_rows_.size() * snapshot_row_bytes_;
   auto& device = *model_.p_device_kvcache_;
+  // AMDGPU offset copies stage the entire source and destination through the
+  // host. Snapshot each layer with one device-to-device copy instead.
+  if (device.GetType() == DeviceType::AMDGPU) {
+    for (size_t layer = 0; layer < empty_pasts_.size(); ++layer) {
+      auto cache = ByteWrapTensor(device, *empty_pasts_[layer]);
+      if (layer == snapshot_layers_.size())
+        snapshot_layers_.push_back(device.Allocate<uint8_t>(cache.size()));
+      snapshot_layers_[layer].CopyFrom(cache);
+    }
+    snapshot_position_ = position;
+    return;
+  }
   if (snapshot_data_.size() != total_bytes) {
     snapshot_data_ = device.Allocate<uint8_t>(total_bytes);
   }
@@ -329,6 +341,10 @@ void IndexerCache::RewindTo(size_t index) {
       auto& device = *model_.p_device_kvcache_;
       for (size_t layer = 0; layer < empty_pasts_.size(); ++layer) {
         auto cache = ByteWrapTensor(device, *empty_pasts_[layer]);
+        if (!snapshot_layers_.empty()) {
+          cache.CopyFrom(snapshot_layers_[layer]);
+          continue;
+        }
         for (size_t row_index = 0; row_index < snapshot_rows_.size(); ++row_index) {
           cache
               .subspan(

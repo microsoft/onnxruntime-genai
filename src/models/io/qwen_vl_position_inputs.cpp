@@ -493,26 +493,27 @@ void Qwen2VLPositionInputs::UpdateRotaryHistory(OrtValue& positions, size_t star
 }
 
 void Qwen2VLPositionInputs::UpdateFromRotarySource(int total_length, int new_length) {
-  if (!rotary_history_ || total_length < new_length || new_length <= 0) {
-    throw std::runtime_error("MTP rotary positions require a configured history and a valid step length");
+  if (total_length < new_length || new_length <= 0 || total_length > state_.params_->search.max_length) {
+    throw std::runtime_error("MTP rotary positions require a valid step length");
   }
   auto info = rotary_source_->GetTensorTypeAndShapeInfo();
   const auto shape = info->GetShape();
   if (rotary_source_->GetTensorMemoryInfo().GetDeviceType() != OrtMemoryInfoDeviceType_CPU ||
       info->GetElementType() != Ort::TypeToTensorType<int64_t> ||
-      shape.size() != 3 || shape[0] != 3 || shape[1] != state_.params_->BatchBeamSize() || shape[2] <= 0) {
+      shape.size() != 3 || shape[0] != 3 || shape[1] != state_.params_->BatchBeamSize() || shape[2] < total_length) {
     throw std::runtime_error("Main rotary position history must be a CPU int64 [3, batch, history] tensor");
   }
-  rotary_history_->CopyFrom({rotary_source_->GetTensorData<int64_t>(), info->GetElementCount()}, shape[2]);
-  if (total_length > state_.params_->search.max_length) {
-    throw std::runtime_error("MTP step exceeds rotary history capacity");
-  }
+  const std::span<const int64_t> history{rotary_source_->GetTensorData<int64_t>(), info->GetElementCount()};
+  // A head may consume only the current T/H/W coordinates, without a separate
+  // rotary-history input. Slice the target's forecast directly in either case.
+  if (rotary_history_)
+    rotary_history_->CopyFrom(history, shape[2]);
   position_ids_shape_[1] = shape[1];
   auto positions = OrtValue::CreateTensor(model_.allocator_cpu_, position_ids_shape_, Ort::TypeToTensorType<int64_t>);
   auto* data = positions->GetTensorMutableData<int64_t>();
-  const size_t capacity = state_.params_->search.max_length;
+  const size_t stride = static_cast<size_t>(shape[2]);
   for (size_t row = 0; row < static_cast<size_t>(3 * shape[1]); ++row) {
-    const auto source = rotary_history_->Values().subspan(row * capacity + total_length - new_length, new_length);
+    const auto source = history.subspan(row * stride + total_length - new_length, new_length);
     std::copy(source.begin(), source.end(), data + row * new_length);
   }
   if (state_.params_->use_graph_capture && new_length <= state_.params_->max_graph_capture_length) {
@@ -530,7 +531,8 @@ void Qwen2VLPositionInputs::UpdateFromRotarySource(int total_length, int new_len
     position_ids_->ort_tensor_ = model_.ExpandInputs(positions, 1);
     state_.inputs_[posid_input_index_] = position_ids_->GetOrtTensor();
   }
-  PublishRotaryHistory();
+  if (rotary_history_)
+    PublishRotaryHistory();
 }
 
 }  // namespace Generators
