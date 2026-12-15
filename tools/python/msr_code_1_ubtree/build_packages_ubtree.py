@@ -34,7 +34,7 @@ if str(GENAI_PY_MODELS) not in sys.path:
 
 from builders.base import TREE_PARENT_IDS_INPUT_INDEX  # noqa: E402
 from builders.ubtree import UBTreeBuilder  # noqa: E402
-from qwen38_flash_next.package_paths import reject_output_overlap  # noqa: E402
+from qwen4.package_paths import reject_output_overlap  # noqa: E402
 
 STATE_UPDATE_CAPACITY = 32
 # Qwen3.8-27B / MSR-Code-1: 16 full-attention layers and 48 linear-attention layers.
