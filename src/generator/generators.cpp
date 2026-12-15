@@ -1151,9 +1151,26 @@ void Generator::RewindToLength(size_t new_length) {
   generation_telemetry_.OnRewind(rewound_token_count);
 }
 
-void Generator::ReplayRewoundNextTokens(DeviceSpan<int32_t> next_tokens) {
+void Generator::ReplayRewoundNextTokensAndComputeLogits(DeviceSpan<int32_t> next_tokens) {
+  if (last_action_ != Action::rewound) {
+    ComputeLogits(next_tokens);
+    return;
+  }
+  const size_t rewound_length = static_cast<size_t>(search_->GetSequenceLength());
+  if (rewound_length == 0) {
+    throw std::runtime_error(
+        "Cannot replay rewound tokens with no prior state. Please call AppendTokens, SetLogits, or "
+        "SetInputs first.");
+  }
   state_->ValidateRewindReplay();
   search_->AppendTokens(next_tokens);
+  try {
+    ComputeLogits(next_tokens);
+  } catch (...) {
+    search_->RewindTo(rewound_length);
+    last_action_ = Action::rewound;
+    throw;
+  }
 }
 
 DeviceSpan<float> Generator::GetLogits() {
@@ -1163,14 +1180,11 @@ DeviceSpan<float> Generator::GetLogits() {
   }
   if (!computed_logits_) {
     auto next_tokens = search_->GetNextTokens();
-    if (last_action_ == Action::rewound) {
-      if (search_->GetSequenceLength() == 0)
-        throw std::runtime_error(
-            "GetLogits called with no prior state. Please call AppendTokens, SetLogits, or SetInputs "
-            "before calling GetLogits.");
-      ReplayRewoundNextTokens(next_tokens);
-    }
-    ComputeLogits(next_tokens);
+    if (last_action_ == Action::rewound && search_->GetSequenceLength() == 0)
+      throw std::runtime_error(
+          "GetLogits called with no prior state. Please call AppendTokens, SetLogits, or SetInputs "
+          "before calling GetLogits.");
+    ReplayRewoundNextTokensAndComputeLogits(next_tokens);
   }
   return search_->GetLogits();
 }

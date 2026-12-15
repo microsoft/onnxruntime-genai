@@ -172,7 +172,27 @@ DeviceSpan<float> SpeculativeDecodingState::Run(int total_length,
   return target_state_->Run(total_length, next_tokens, next_indices);
 }
 
+void SpeculativeDecodingState::StartTurn() {
+  target_state_->StartTurn();
+  draft_state_->StartTurn();
+}
+
+bool SpeculativeDecodingState::SupportsRewind() const {
+  return target_state_->SupportsRewind() && draft_state_->SupportsRewind();
+}
+
+void SpeculativeDecodingState::ValidateRewindTo(size_t index) const {
+  target_state_->ValidateRewindTo(index);
+  draft_state_->ValidateRewindTo(index);
+}
+
+void SpeculativeDecodingState::ValidateRewindReplay() const {
+  target_state_->ValidateRewindReplay();
+  draft_state_->ValidateRewindReplay();
+}
+
 void SpeculativeDecodingState::RewindTo(size_t index) {
+  ValidateRewindTo(index);
   target_state_->RewindTo(index);
   draft_state_->RewindTo(index);
   // draft_pending_logits_ is stale after a rewind and must not seed the next proposal.

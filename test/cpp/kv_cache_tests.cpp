@@ -1,11 +1,14 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <cstdint>
+#include <cstring>
 #include <filesystem>
 
 #include <gtest/gtest.h>
 
 #include "models/io/shared_kv_cache.h"
+#include "search.h"
 #include "telemetry_test_environment.h"
 
 namespace {
@@ -162,6 +165,100 @@ TEST(KvCacheTests, AllocatesFullAndSlidingCachesWithGraphDerivedHeadShapes) {
 TEST(KvCacheTests, PreservesDefaultZeroPolicyOnCpuAndQnnDevices) {
   EXPECT_TRUE(Generators::GetDeviceInterface(Generators::DeviceType::CPU)->ShouldZeroKeyValueCacheTensors());
   EXPECT_TRUE(Generators::GetDeviceInterface(Generators::DeviceType::QnnHtp)->ShouldZeroKeyValueCacheTensors());
+}
+
+TEST(KvCacheTests, ZerosUnboundedSharedCachesAndSkipsBoundedPastSeqLenCaches) {
+  struct ZeroCountingBuffer final : Generators::DeviceBuffer {
+    ZeroCountingBuffer(void* p, size_t size, size_t& zero_calls) : zero_calls_{zero_calls} {
+      size_in_bytes_ = size;
+      p_cpu_ = p_device_ = static_cast<uint8_t*>(p);
+    }
+    const char* GetType() const override { return "cpu-counting"; }
+    void AllocateCpu() override {}
+    void CopyDeviceToCpu() override {}
+    void CopyCpuToDevice() override {}
+    void CopyFrom(size_t, Generators::DeviceBuffer&, size_t, size_t) override {}
+    void Zero() override {
+      ++zero_calls_;
+      std::memset(p_device_, 0, size_in_bytes_);
+    }
+    size_t& zero_calls_;
+  };
+
+  struct ZeroCountingDevice final : Generators::DeviceInterface {
+    Generators::DeviceInterface* base{Generators::GetDeviceInterface(Generators::DeviceType::CPU)};
+    size_t zero_calls{};
+
+    Generators::DeviceType GetType() const override { return Generators::DeviceType::CPU; }
+    bool IsHostAccessible() const override { return true; }
+    void InitOrt(const OrtApi&, Ort::Allocator&) override {}
+    Ort::Allocator& GetAllocator() override { return base->GetAllocator(); }
+    std::unique_ptr<OrtMemoryInfo> GetMemoryInfo() const override { return base->GetMemoryInfo(); }
+    std::string GetExecutionProviderName() const override { return base->GetExecutionProviderName(); }
+    std::shared_ptr<Generators::DeviceBuffer> AllocateBase(size_t size) override {
+      return base->AllocateBase(size);
+    }
+    std::shared_ptr<Generators::DeviceBuffer> WrapMemoryBase(void* p, size_t size) override {
+      return std::make_shared<ZeroCountingBuffer>(p, size, zero_calls);
+    }
+    std::unique_ptr<Generators::Search> CreateGreedy(const Generators::GeneratorParams& p) override {
+      return base->CreateGreedy(p);
+    }
+    std::unique_ptr<Generators::Search> CreateBeam(const Generators::GeneratorParams& p) override {
+      return base->CreateBeam(p);
+    }
+    std::unique_ptr<Generators::KeyValueCache> CreateKeyValueCache(Generators::State& s) override {
+      return base->CreateKeyValueCache(s);
+    }
+    void Synchronize() override {}
+  };
+
+  // dummy_text.onnx declares inputs: inputs_embeds, attention_mask, position_ids, past_key_values.0.{key,value}.
+  auto count_zero_calls = [&](std::string past_seq_name,
+                              std::string total_seq_name,
+                              std::string current_seq_name,
+                              bool slide_inputs) {
+    CacheTestModel model{true};
+    auto& decoder = model.config_->model.decoder;
+    decoder.num_hidden_layers = 1;
+    decoder.num_key_value_heads = 1;
+    decoder.head_size = 128;
+    decoder.inputs.past_sequence_length = std::move(past_seq_name);
+    decoder.inputs.total_sequence_length = std::move(total_seq_name);
+    decoder.inputs.current_sequence_length = std::move(current_seq_name);
+    if (slide_inputs) {
+      decoder.sliding_window->slide_inputs = true;
+      decoder.sliding_window->slide_key_value_cache = false;
+    } else {
+      decoder.sliding_window.reset();
+    }
+
+    auto session = OrtSession::Create(
+        Generators::GetOrtEnv(), std::filesystem::path{MODEL_PATH "gemma4/dummy_text.onnx"}.c_str(),
+        model.session_options_.get());
+    model.session_info_.Add(*session);
+
+    ZeroCountingDevice counting_device;
+    model.p_device_kvcache_ = &counting_device;
+
+    auto params = std::make_shared<Generators::GeneratorParams>(*model.config_);
+    params->search.max_length = 16;
+    params->search.past_present_share_buffer = true;
+    CacheTestState state{*params, model};
+    Generators::SharedKeyValueCache cache{state};
+    return counting_device.zero_calls;
+  };
+
+  // 1. Standard attention_mask-only model zeros both K and V tensors.
+  EXPECT_EQ(count_zero_calls("past_sequence_length", "total_sequence_length", "", false), 2U);
+  // 2. Unpaired past_sequence_length (e.g. IndexerCache) still zeros attention KV tensors.
+  EXPECT_EQ(count_zero_calls("position_ids", "total_sequence_length", "", false), 2U);
+  // 3. past_sequence_length + total_sequence_length without slide_inputs still zeros attention KV tensors.
+  EXPECT_EQ(count_zero_calls("position_ids", "attention_mask", "", false), 2U);
+  // 4. Windowed slide_inputs with past_sequence_length + total_sequence_length skips redundant host Zero().
+  EXPECT_EQ(count_zero_calls("position_ids", "attention_mask", "", true), 0U);
+  // 5. DefaultInputIDs-style past_sequence_length + current_sequence_length skips redundant host Zero().
+  EXPECT_EQ(count_zero_calls("position_ids", "total_sequence_length", "attention_mask", false), 0U);
 }
 
 }  // namespace
