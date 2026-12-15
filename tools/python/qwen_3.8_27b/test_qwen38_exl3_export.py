@@ -1,6 +1,7 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
 
+import importlib.util
 import json
 import struct
 import sys
@@ -11,9 +12,24 @@ from pathlib import Path
 import numpy as np
 from onnx import TensorProto, helper
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from qwen38_exl3 import build_package_exl3
-from qwen38_exl3.build_package_exl3 import Checkpoint, ExternalBlobWriter, apply_num_blocks, rewrite_graph
+
+def _load_exporter():
+    module_name = "qwen_3_8_27b_build_package_exl3"
+    path = Path(__file__).resolve().with_name("build_package_exl3.py")
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+build_package_exl3 = _load_exporter()
+Checkpoint = build_package_exl3.Checkpoint
+ExternalBlobWriter = build_package_exl3.ExternalBlobWriter
+apply_num_blocks = build_package_exl3.apply_num_blocks
+rewrite_graph = build_package_exl3.rewrite_graph
 
 
 class TestExl3Export(unittest.TestCase):
