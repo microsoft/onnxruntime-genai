@@ -1614,10 +1614,11 @@ void Qwen38GraphEngine::ConfigureActiveVerifyRows() {
   const std::string lower = to_lower(raw);
   int floor_rows = 0;
   int margin = 2;
+  const std::string cost_env = GetEnv("ORT_QWEN38_VERIFY_ROW_COST");
   if (lower.empty() || lower == "auto") {
-    if (!offload_enabled) return;
-    // Every extra verify row adds distinct cold experts the CPU must stream from DRAM, so the score-based selector
-    // may trim a window down to a single draft when the drafter is unsure.
+    if (!offload_enabled && cost_env.empty()) return;
+    // Every extra verify row adds distinct experts to read from VRAM/DRAM, so the score-based selector
+    // may trim a window down when the drafter is unsure.
     floor_rows = 2;
     margin = 0;
   } else {
@@ -1634,7 +1635,6 @@ void Qwen38GraphEngine::ConfigureActiveVerifyRows() {
   // A margin of verify_rows_ already lifts the cap; a larger one could only overflow the feedback sum.
   margin = std::min(margin, verify_rows_);
   active_rows_cost_milli_ = offload_enabled ? kDefaultVerifyRowCostMilli : 0;
-  const std::string cost_env = GetEnv("ORT_QWEN38_VERIFY_ROW_COST");
   if (!cost_env.empty()) {
     active_rows_cost_milli_ = std::clamp(static_cast<int>(std::atof(cost_env.c_str()) * 1000.0 + 0.5), 0, 4095);
   }
@@ -3618,6 +3618,23 @@ size_t EffectiveQwen38PrefillChunkTokens(const Config::Model::Qwen38Graph& q) {
   return static_cast<size_t>(q.prefill.enabled ? kDenseChunk : kStepChunk);
 }
 
+int ResolveQwen38FastPrefillChunk(const Config::Model::Qwen38Graph& q, int kv_capacity, bool unified,
+                                  bool offload_elastic, int env_chunk) {
+  const int configured_chunk = static_cast<int>(EffectiveQwen38PrefillChunkTokens(q));
+  if (!unified) {
+    const int chunk = (q.prefill.chunk > 0) ? configured_chunk : std::min(configured_chunk, kv_capacity);
+    return q.prefill.max_chunk ? std::min(chunk, *q.prefill.max_chunk) : chunk;
+  }
+  int requested_chunk = (q.prefill.chunk > 0) ? configured_chunk : std::min(configured_chunk, 2048);
+  const int default_max_chunk = offload_elastic ? 2048 : ((kv_capacity > 65536) ? 4096 : 8192);
+  int max_chunk = q.prefill.max_chunk.value_or(default_max_chunk);
+  if (env_chunk > 0) {
+    requested_chunk = env_chunk;
+    max_chunk = std::max(max_chunk, env_chunk);
+  }
+  return std::clamp(requested_chunk, 1, std::max(1, std::min(kv_capacity, max_chunk)));
+}
+
 void ValidateQwen38PrefillChunkShape(const Config::Model::Qwen38Graph& q) {
   if (q.prefill.chunk < 0)
     throw std::runtime_error("model.qwen38_graph.prefill.chunk must not be negative (0 selects the default)");
@@ -3630,7 +3647,10 @@ void ValidateQwen38PrefillChunkShape(const Config::Model::Qwen38Graph& q) {
 
 void ValidateQwen38PrefillChunk(const Config::Model::Qwen38Graph& q) {
   ValidateQwen38PrefillChunkShape(q);
-  if (q.prefill.enabled && EffectiveQwen38PrefillChunkTokens(q) > static_cast<size_t>(std::max(q.kv_capacity, 0)))
+  size_t chunk = EffectiveQwen38PrefillChunkTokens(q);
+  if (q.prefill.max_chunk)
+    chunk = std::min(chunk, static_cast<size_t>(*q.prefill.max_chunk));
+  if (q.prefill.enabled && chunk > static_cast<size_t>(std::max(q.kv_capacity, 0)))
     throw std::runtime_error("model.qwen38_graph.prefill.chunk must be in [1, kv_capacity]");
 }
 
