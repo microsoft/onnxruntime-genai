@@ -631,9 +631,11 @@ python -m onnxruntime_genai.models.builder -i path_to_target -o path_to_output -
 python builder.py -i path_to_target -o path_to_output -p fp16 -e cuda --extra_options use_paged_attention=true deferred_state_update=true state_update_capacity=4 max_draft_tokens=3
 ```
 
-To export a text-only Qwen3.8 target for the standalone UBTree package tool, enable
-`tree_verification` on CUDA with paged attention. Set `state_update_capacity=32`
-to cover the verify tree, including its root. Keep the target LM head in the export.
+To export a tree-capable text-only Qwen3.8 decoder, enable `tree_verification` on CUDA
+with paged attention. Set `state_update_capacity=32` to cover the verify tree, including
+its root. Keep the target LM head in the export. The standalone UBTree package tool
+also requires a separate shared token embedding graph configured as
+`model.embedding.filename`; the commands below configure tree verification only.
 
 ```bash
 # From wheel:

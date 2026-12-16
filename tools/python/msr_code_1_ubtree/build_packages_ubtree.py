@@ -379,6 +379,8 @@ def inspect_target_package(src: Path) -> TargetPackage:
     for name in REQUIRED_METADATA_FILES:
         package_file(src, name, name)
     decoders = configured_graphs(cfg, "decoder", "model.onnx")
+    if not cfg["model"].get("embedding", {}).get("filename"):
+        raise ValueError(f"{src}: UBTree requires model.embedding.filename for the shared token embedding")
     embeddings = configured_graphs(cfg, "embedding", None)
     aux_name = cfg["model"]["decoder"].get("outputs", {}).get("aux_hidden_states", "aux_hidden_states")
     decoder_dtypes = {}

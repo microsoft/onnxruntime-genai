@@ -586,15 +586,13 @@ class UBTreeBuilder(BlockDrafterBuilder):
             copied.const_value = value.const_value
             self.graph.register_initializer(copied)
             inputs.append(copied)
-        node.op_type = packed.op_type
-        node.domain = packed.domain
-        node.resize_inputs(len(inputs))
-        for index, value in enumerate(inputs):
-            node.replace_input_with(index, value)
-        for attribute_name in list(node.attributes):
-            del node.attributes[attribute_name]
-        for attribute_name, attribute in packed.attributes.items():
-            node.attributes[attribute_name] = attribute
+        replacement = ir.Node(
+            packed.domain, packed.op_type, inputs, packed.attributes, num_outputs=len(node.outputs), name=node.name
+        )
+        ir.convenience.replace_nodes_and_values(self.graph, node, [node], [replacement], node.outputs, replacement.outputs)
+        adoption["node"] = replacement
+        for output in replacement.outputs:
+            self.values[output.name] = output
 
     def genai_config_section(self):
         section = super().genai_config_section()
