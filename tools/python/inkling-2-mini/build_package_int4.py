@@ -22,7 +22,6 @@ import math
 import os
 import shutil
 import sys
-import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -445,8 +444,12 @@ def build_target_int4_onnx(
     gptq_seqs: int = 64,
     gptq_seq_len: int = 256,
     provenance: dict[str, Any] | None = None,
+    gptq_tokenizer_dir: Path | None = None,
 ) -> tuple[dict[str, TensorProto], list[int], dict[str, Any]]:
-    """Build `model.onnx` + `model.onnx.data` using prepacked INT4 `MatMulNBits`, `MatMulPacked`, `VarlenCausalConvWithState`, `PagedAttention`, `QMoE`, and optional INT8 KV."""
+    """Build `model.onnx` + `model.onnx.data` using prepacked INT4 `MatMulNBits`, `MatMulPacked`, `VarlenCausalConvWithState`, `PagedAttention`, `QMoE`, and optional INT8 KV.
+
+    `gptq_tokenizer_dir` holds the tokenizer and chat template used for GPTQ calibration (defaults to `hf_dir`).
+    """
     cfg_path = hf_dir / "config.json"
     tcfg = json.loads(cfg_path.read_text(encoding="utf-8"))["text_config"] if cfg_path.is_file() else dict(DEFAULT_INKLING2_TEXT_CONFIG)
     qcfg_path = hf_dir / "hf_quant_config.json"
@@ -678,6 +681,7 @@ def build_target_int4_onnx(
                 moe_quant=moe_quant,
                 n_seqs=gptq_seqs,
                 seq_len=gptq_seq_len,
+                tokenizer_dir=gptq_tokenizer_dir,
             )
         else:
             unembed_full = st.tensor("model.llm.unembed.weight", device=device).float()[:unpadded_vocab]
@@ -1719,8 +1723,13 @@ def export_int4_int8kv_package(
         inputs.append(cached_pkg)
     check_output_dir(out_dir, inputs, can_replace=_is_replaceable_int4_package)
     out_dir.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=f".{out_dir.name}.staging-", dir=out_dir.parent) as tmp:
-        staging = Path(tmp)
+    # A TemporaryDirectory is created with mode 0o700 and would be published with it; a plain mkdir honors the umask,
+    # and a replaced package keeps its previous permissions.
+    staging = out_dir.parent / f".{out_dir.name}.staging-{os.getpid()}-{os.urandom(4).hex()}"
+    staging.mkdir()
+    try:
+        if out_dir.is_dir():
+            shutil.copymode(out_dir, staging)
         manifest = _export_int4_contents(
             hf_dir, staging, out_dir, cached_pkg,
             ort_lib_dir=ort_lib_dir or os.environ.get("ORT_LIB_DIR", ""),
@@ -1732,6 +1741,8 @@ def export_int4_int8kv_package(
         validate_final_package(staging, manifest)
         (staging / "package_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         replace_package_dir(staging, out_dir, can_replace=_is_replaceable_int4_package)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
     print(f"Exported INT4+INT8KV package to {out_dir} in {time.perf_counter() - t0:.2f}s:\n{json.dumps(manifest, indent=2)}", flush=True)
     return out_dir
 
@@ -1817,6 +1828,7 @@ def _export_int4_contents(
             gptq_seqs=gptq_seqs,
             gptq_seq_len=gptq_seq_len,
             provenance=expected_weights,
+            gptq_tokenizer_dir=asset_src_dir,
         )
         base_cfg = make_int4_genai_config(
             swa_visits, target_info, use_int8_kv=False, max_context_length=max_context_length
@@ -1881,6 +1893,7 @@ def _export_int4_contents(
         gptq_seqs=gptq_seqs,
         gptq_seq_len=gptq_seq_len,
         provenance=expected_weights,
+        gptq_tokenizer_dir=asset_src_dir,
     )
 
     final_cfg = make_int4_genai_config(
