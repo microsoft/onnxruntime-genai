@@ -349,6 +349,11 @@ class ElasticKvMoeCoordinator {
     retained.bytes.erase(device);
   }
 
+  static void InitializeRegistries() noexcept {
+    (void)CoordinatorRegistry();
+    (void)RetainedReclaimRegistry();
+  }
+
   // Process-level teardown (OgaShutdown / OrtGlobals destruction) destroys every device interface, so all per-device
   // state is retired. A later init starts from a clean registry even if a new interface reuses an old address.
   static void ForgetAllDevices() noexcept {
