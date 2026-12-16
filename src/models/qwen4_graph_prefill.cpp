@@ -1113,7 +1113,8 @@ void Qwen4GraphEngine::FastAppendSlotsBatched(int first_slot,
     return shape;
   };
 
-  const size_t batch_status_count = status_count_ + static_cast<size_t>(12 * (B_p - 1));
+  const size_t qsa_layer_count = shared_.empty() ? 12 : shared_.size();
+  const size_t batch_status_count = Qwen4BatchedTargetStatusCount(status_count_, qsa_layer_count, B_p);
   size_t last_m = 1;
   Qwen4SlotMask participants = 0;
   for (int b = 0; b < B_p; ++b) {
