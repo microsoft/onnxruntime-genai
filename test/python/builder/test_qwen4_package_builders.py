@@ -22,6 +22,7 @@ import dataclasses
 import hashlib
 import importlib
 import json
+import math
 import mmap
 import os
 import shutil
@@ -3102,6 +3103,37 @@ def test_offline_bank_reuse_preserves_fingerprints_and_rejects_unverifiable_chec
         (df_dir / "shard.safetensors").write_bytes(broken)
         with pytest.raises(ValueError, match=r"Cannot verify checkpoint supplied with --dflash-dir"):
             pkg.main([*argv, "--dflash-dir", str(df_dir)])
+
+    (df_dir / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": dict.fromkeys(("weight", "weight_scale_inv"), "shard.safetensors")})
+    )
+
+    def write_indexed_pair(dtype, weight_shape, scale_shape):
+        weight_end = math.prod(weight_shape) * (1 if dtype == "F8_E4M3" else 2)
+        scale_end = weight_end + math.prod(scale_shape) * 4
+        header = json.dumps(
+            {
+                "weight": {"dtype": dtype, "shape": weight_shape, "data_offsets": [0, weight_end]},
+                "weight_scale_inv": {"dtype": "F32", "shape": scale_shape, "data_offsets": [weight_end, scale_end]},
+            }
+        ).encode()
+        (df_dir / "shard.safetensors").write_bytes(struct.pack("<Q", len(header)) + header + bytes(scale_end))
+
+    for dtype, weight_shape, scale_shape, error in (
+        ("F8_E4M3", [4, 4], [1], "incompatible FP8 weight/scale geometry"),
+        ("F8_E4M3", [4, 4], [3, 2], "incompatible FP8 weight/scale geometry"),
+        ("F8_E4M3", [2, 4, 4], [3, 2, 2], "incompatible FP8 weight/scale geometry"),
+        ("BF16", [4, 4], [2, 2], "expected F8_E4M3"),
+    ):
+        write_indexed_pair(dtype, weight_shape, scale_shape)
+        with pytest.raises(ValueError, match=error):
+            pkg.main([*argv, "--dflash-dir", str(df_dir)])
+        assert snapshot(out) == before
+
+    write_indexed_pair("F8_E4M3", [2, 4, 4], [1, 2, 2])
+    assert pkg._requested_checkpoint_fingerprint(df_dir, "--dflash-dir")
+    assert pkg.HFCheckpointReader(df_dir).read_tensor("weight").shape == (2, 4, 4)
+
     # A recipe that does not cover the reused target fails before the previous package is deleted.
     with pytest.raises(ValueError, match="covers 48 layers but the target has 40"):
         pkg.main([*argv, "--qmoe-xyz", "48,0,0"])

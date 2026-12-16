@@ -3038,17 +3038,30 @@ _READABLE_SAFETENSORS_DTYPES = frozenset(("BF16", "F32", "I64"))
 _FP8_SCALE_DTYPES = frozenset(("BF16", "F32"))
 
 
-def _check_readable_dtype(
-    shard: str, name: str, dtype: str, weight_map: dict[str, str], dtypes: dict[str, str]
-) -> None:
+def _check_readable_tensor(shard: str, name: str, info: dict, indexed: dict[str, dict]) -> None:
     """Raise ValueError unless `HFCheckpointReader.read_tensor` can decode the tensor `name`."""
+    dtype = info["dtype"]
+    scale_name = f"{name}_scale_inv"
+    scale = indexed.get(scale_name)
     if dtype == "F8_E4M3":
-        scale = dtypes.get(f"{name}_scale_inv")
         if scale is None:
-            raise ValueError(f"checkpoint shard {shard}: F8_E4M3 tensor {name} has no {name}_scale_inv")
-        if scale not in _FP8_SCALE_DTYPES:
-            raise ValueError(f"checkpoint shard {shard}: {name}_scale_inv has unsupported dtype {scale!r}")
-    elif name.endswith("_scale_inv") and name[: -len("_scale_inv")] in weight_map:
+            raise ValueError(f"checkpoint shard {shard}: F8_E4M3 tensor {name} has no {scale_name}")
+        if scale["dtype"] not in _FP8_SCALE_DTYPES:
+            raise ValueError(f"checkpoint shard {shard}: {scale_name} has unsupported dtype {scale['dtype']!r}")
+        shape, scale_shape = info["shape"], scale["shape"]
+        if (
+            len(shape) not in (2, 3)
+            or len(scale_shape) != len(shape)
+            or any(dim == 0 for dim in (*shape, *scale_shape))
+            or (len(shape) == 3 and scale_shape[0] not in (1, shape[0]))
+            or any(size % blocks for size, blocks in zip(shape[-2:], scale_shape[-2:], strict=True))
+        ):
+            raise ValueError(
+                f"checkpoint shard {shard}: incompatible FP8 weight/scale geometry for {name}: {shape} and {scale_shape}"
+            )
+    elif scale is not None:
+        raise ValueError(f"checkpoint shard {shard}: {name} has dtype {dtype!r} with {scale_name}; expected F8_E4M3")
+    elif name.endswith("_scale_inv") and name[: -len("_scale_inv")] in indexed:
         if dtype not in _FP8_SCALE_DTYPES:
             raise ValueError(f"checkpoint shard {shard}: {name} has unsupported dtype {dtype!r}")
     elif dtype not in _READABLE_SAFETENSORS_DTYPES:
@@ -3081,11 +3094,11 @@ def _requested_checkpoint_fingerprint(path: Path | None, flag: str) -> str | Non
         missing = sorted(name for name, shard in reader.weight_map.items() if name not in headers[shard])
         if missing:
             raise ValueError(f"checkpoint index names tensors missing from their shards: {', '.join(missing[:5])}")
-        dtypes = {name: headers[shard][name]["dtype"] for name, shard in reader.weight_map.items()}
+        indexed = {name: headers[shard][name] for name, shard in reader.weight_map.items()}
         for shard, header in headers.items():
             for name, info in header.items():
                 if name != "__metadata__":
-                    _check_readable_dtype(shard, name, info["dtype"], reader.weight_map, dtypes)
+                    _check_readable_tensor(shard, name, info, indexed)
         return reader.checkpoint_fingerprint()
     except (OSError, ValueError, KeyError, TypeError, struct.error) as error:
         raise ValueError(f"Cannot verify checkpoint supplied with {flag}: {path}: {error}") from error
