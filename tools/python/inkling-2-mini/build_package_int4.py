@@ -501,7 +501,9 @@ def build_target_int4_onnx(
             quant_method=quant_method,
             gptq_seqs=gptq_seqs,
             gptq_seq_len=gptq_seq_len,
-            gptq_tokenizer_hash=tokenizer_fingerprint(hf_dir) if quant_method == "gptq" else None,
+            gptq_tokenizer_hash=(
+                tokenizer_fingerprint(gptq_tokenizer_dir or hf_dir) if quant_method == "gptq" else None
+            ),
         )
     reused_provenance = reusable_weights_provenance(cached_weights_dir, provenance)
     if cached_weights_dir is not None and reused_provenance is not None and cache_has_weights(cached_weights_dir):
