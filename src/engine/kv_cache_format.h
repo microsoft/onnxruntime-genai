@@ -237,7 +237,8 @@ struct KvFormat {
 };
 
 struct KvRecentWindow {
-  enum class Validation : uint8_t { kTag = 0, kLifecycle = 1 };
+  enum class Validation : uint8_t { kTag = 0,
+                                    kLifecycle = 1 };
 
   int32_t sink_tokens = 0;    // protected prefix tokens kept in copy_format (e.g. 128 for k4v4_cptc)
   int32_t ring_tokens = 0;    // recent ring-buffer tokens kept in copy_format (e.g. 256 for k4v4_cptc)
@@ -1040,13 +1041,15 @@ inline bool ResolveKvPreset(std::string_view preset_name, KvCacheFormatPair& out
     out.v = nvfp4_p.v;
     return true;
   }
-  if (p == "k4v4_cptc" || p == "sealkv_k4v4" || p == "k4v2_cptc" || p == "sealkv_k4v2") {
-    // SealKV CPTC: seed-0 RHT + 16-token INT4 BMS + L=10 CPTC (K=4-bit, V=4-bit or 2-bit) +
+  if (p == "k4v4_cptc" || p == "sealkv_k4v4" || p == "k4v2_cptc" || p == "sealkv_k4v2" ||
+      p == "k2v2_cptc" || p == "sealkv_k2v2") {
+    // SealKV CPTC: seed-0 RHT + 16-token INT4 BMS + L=10 CPTC (K=4/2-bit, V=4/2-bit) +
     // per-(token, head) FP16 scale with protected 128-token BF16 sink and 256-token BF16 ring (seal margin 224).
-    const bool v2 = (p == "k4v2_cptc" || p == "sealkv_k4v2");
+    const bool k2 = (p == "k2v2_cptc" || p == "sealkv_k2v2");
+    const bool v2 = k2 || (p == "k4v2_cptc" || p == "sealkv_k4v2");
     out.k.encoding = KvEncoding::kCptc;
-    out.k.element = KvLogicalType::kInt4;
-    out.k.bits_per_value = 4;
+    out.k.element = k2 ? KvLogicalType::kDefault : KvLogicalType::kInt4;
+    out.k.bits_per_value = k2 ? 2 : 4;
     out.k.rotation = KvRotation::kRandomizedHadamard;
     out.k.rotation_seed = 0;
     out.k.trellis_window = 10;

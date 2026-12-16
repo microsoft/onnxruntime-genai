@@ -2774,7 +2774,7 @@ TEST(Qwen4CacheShapeTest, KvFormatFeaturesAndMultiSlotGuards) {
   }
 
   // SealKV CPTC formats disable host streaming, flag kernel-private window state, and reject max_batch_size > 1.
-  for (const char* p : {"k4v4_cptc", "k4v2_cptc"}) {
+  for (const char* p : {"k4v4_cptc", "k4v2_cptc", "k2v2_cptc"}) {
     SCOPED_TRACE(p);
     const auto cfg1 = make_cfg(p, 1);
     const auto f = ResolveQwen4KvFormatFeatures(cfg1);
