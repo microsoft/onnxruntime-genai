@@ -15,7 +15,7 @@ plain autoregressive decoding.
 The continuous-batching Engine has a separate lower-level interface for caller-supplied greedy
 drafts. It does not run either proposer described here and does not use this `Generator` round state
 machine. See [Speculative decoding: Engine caller-supplied proposals](SpeculativeDecoding.md#engine-caller-supplied-proposals)
-and [Paged Attention Engine](paged_attention_engine.md#caller-supplied-speculative-drafts).
+and [Paged Attention Engine](paged_attention_engine.md#speculative-drafts).
 
 ---
 
