@@ -2459,11 +2459,21 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
                          : (ref_ms * (prior[bi] / ref_prior));
         }
       }
-      const size_t context_length = CheckedAdd(
+      const size_t aux_end = CheckedAdd(
           feeds[feed_index].first_position, feeds[feed_index].aux_row_count,
           "DFlash 2 adaptive draft context length");
+      const size_t context_length = CheckedAdd(aux_end, 1, "DFlash 2 adaptive draft anchor position");
+      static const float dflash2_gamma_override = []() {
+        const char* v = std::getenv("ORTGENAI_DFLASH2_ADAPTIVE_GAMMA");
+        if (v != nullptr) {
+          const float parsed = std::strtof(v, nullptr);
+          if (parsed > 0.1f && parsed < 10.0f) return parsed;
+        }
+        return 0.0f;
+      }();
       const size_t best_k = SelectAdaptiveDraftWidth(
-          std::span<const float>(step_conf.data(), num_spec), config_.is_dspark, cost, context_length);
+          std::span<const float>(step_conf.data(), num_spec), config_.is_dspark, cost, context_length,
+          dflash2_gamma_override);
       out.resize(best_k);
     }
   }
@@ -2511,18 +2521,10 @@ void BlockDrafter::RecordVerifyStepLatency(size_t verify_tokens, float step_ms) 
 
 size_t BlockDrafter::SelectAdaptiveDraftWidth(std::span<const float> step_conf, bool is_dspark,
                                               const std::array<float, 3>& cost_ratio,
-                                              size_t context_length) noexcept {
+                                              size_t context_length, float dflash2_gamma_override) noexcept {
   constexpr std::array<size_t, 3> kBuckets{2, 4, 7};
   constexpr size_t kLongContextThreshold = 16 * 1024;
   if (step_conf.size() < 7) return step_conf.size();
-  static const float dflash2_gamma_override = []() {
-    const char* v = std::getenv("ORTGENAI_DFLASH2_ADAPTIVE_GAMMA");
-    if (v != nullptr) {
-      const float parsed = std::strtof(v, nullptr);
-      if (parsed > 0.1f && parsed < 10.0f) return parsed;
-    }
-    return 0.0f;
-  }();
   // The lower exponent improves 32K verifier throughput but regresses the 8K case.
   const float dflash2_gamma =
       (dflash2_gamma_override > 0.0f)

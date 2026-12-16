@@ -3969,8 +3969,10 @@ TEST(Dflash2ConfigTest, AdaptiveDraftWidthSelectsBucketByConfidenceAndCost) {
 TEST(Dflash2ConfigTest, AdaptiveDraftWidthUsesLongContextCalibration) {
   const std::array<float, 3> relative_cost{1.0f, 1.3f, 1.6f};
   const std::array<float, 7> medium_conf{0.8f, 0.8f, 0.8f, 0.8f, 0.8f, 0.8f, 0.8f};
-  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(medium_conf, /*is_dspark=*/false, relative_cost, 8192), 4u);
-  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(medium_conf, /*is_dspark=*/false, relative_cost, 32768), 7u);
+  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(medium_conf, /*is_dspark=*/false, relative_cost, 16383), 4u);
+  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(medium_conf, /*is_dspark=*/false, relative_cost, 16384), 7u);
+  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(medium_conf, /*is_dspark=*/false, relative_cost, 16383, 1.25f), 4u);
+  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(medium_conf, /*is_dspark=*/false, relative_cost, 16384, 1.25f), 4u);
 }
 
 TEST(Dflash2ConfigTest, AdaptiveDraftingRequiresASingleFullWidthGreedyRequest) {
