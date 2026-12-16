@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest.mock
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import onnx
@@ -19,7 +20,10 @@ _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
+import build_package_exl3  # noqa: E402
 from build_package_exl3 import (
+    ARTIFACTS,
+    artifact_provenance,
     build_dflash2_onnx,
     copy_kv_scales,
     exl3_type,
@@ -27,6 +31,8 @@ from build_package_exl3 import (
     main,
     make_ext_init,
     moe_slab_row_bytes,
+    reuse_artifact,
+    write_provenance,
 )
 from build_package_gguf import link_or_copy_file
 from dflash2_package_common import DEFAULT_ROPE_MAX_POS, build_runtime_profiles
@@ -148,6 +154,97 @@ class TestInklingExl3Dflash2Export(unittest.TestCase):
             bad[3][5] = bad_value
             with self.subTest(value=bad_value), self.assertRaisesRegex(ValueError, "non-finite or non-positive"):
                 kv_scale_initializers({"scales": {"k_scales": good, "v_scales": bad}}, 2, 4)
+
+    def _published_package(self, root: Path) -> tuple[list[str], Path]:
+        exl3_dir, dflash2_dir, out = root / "exl3", root / "dflash2", root / "out"
+        for d in (exl3_dir, dflash2_dir, out):
+            d.mkdir()
+        (out / "package_manifest.json").write_text('{"format": "inkling2_exl3_dflash2"}', encoding="utf-8")
+        (out / "model.onnx").write_text("published", encoding="utf-8")
+        args = ["--exl3-dir", str(exl3_dir), "--dflash2-dir", str(dflash2_dir), "--output", str(out)]
+        return args, out
+
+    def _fake_checkpoint(self, root: Path) -> SimpleNamespace:
+        return SimpleNamespace(
+            directory=root / "exl3",
+            config={
+                "text_config": {"num_key_value_heads": 2, "head_dim": 4},
+                "quantization_config": {"quant_method": "exl3", "codebook": "mul1"},
+            },
+            close=lambda: None,
+        )
+
+    def test_bad_kv_scales_are_rejected_before_the_output_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            args, out = self._published_package(root)
+            scales = root / "kv_scales_int8_per_channel.json"
+            export = unittest.mock.MagicMock()
+            with (
+                unittest.mock.patch.object(build_package_exl3, "Exl3Checkpoint", return_value=self._fake_checkpoint(root)),
+                unittest.mock.patch.object(build_package_exl3, "checkpoint_fingerprint", return_value="fp"),
+                unittest.mock.patch.object(build_package_exl3, "_export_contents", export),
+            ):
+                for content, error in (
+                    ("{not json", "Cannot read INT8 KV scales"),
+                    ('{"k_scales": []}', "expected"),
+                    (json.dumps({"scales": {"k_scales": [[1.0] * 8] * 47, "v_scales": [[1.0] * 8] * 47}}), "Expected 48"),
+                    (json.dumps({"scales": {"k_scales": [[1.0] * 8] * 48, "v_scales": [[0.0] * 8] * 48}}), "non-positive"),
+                ):
+                    scales.write_text(content, encoding="utf-8")
+                    with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+                        main([*args, "--kv-scales", str(scales)])
+                    self.assertEqual((out / "model.onnx").read_text(encoding="utf-8"), "published")
+                    self.assertEqual(sorted(p.name for p in root.iterdir()), ["dflash2", "exl3", scales.name, "out"])
+            export.assert_not_called()
+
+    def test_failed_export_keeps_the_published_package(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            args, out = self._published_package(root)
+            scales = root / "kv_scales_int8_per_channel.json"
+            scales.write_text(json.dumps({"scales": {"k_scales": [[1.0] * 8] * 48, "v_scales": [[1.0] * 8] * 48}}))
+
+            def failing_export(_args, _cp, _tcfg, _qc, stage, *_):
+                (stage / "model.onnx").write_text("partial", encoding="utf-8")
+                raise RuntimeError("drafter failed")
+
+            def good_export(_args, _cp, _tcfg, _qc, stage, *_):
+                (stage / "package_manifest.json").write_text('{"format": "inkling2_exl3_dflash2"}', encoding="utf-8")
+                (stage / "model.onnx").write_text("new", encoding="utf-8")
+
+            with (
+                unittest.mock.patch.object(build_package_exl3, "Exl3Checkpoint", return_value=self._fake_checkpoint(root)),
+                unittest.mock.patch.object(build_package_exl3, "checkpoint_fingerprint", return_value="fp"),
+            ):
+                with (
+                    unittest.mock.patch.object(build_package_exl3, "_export_contents", side_effect=failing_export),
+                    self.assertRaisesRegex(RuntimeError, "drafter failed"),
+                ):
+                    main([*args, "--kv-scales", str(scales)])
+                self.assertEqual((out / "model.onnx").read_text(encoding="utf-8"), "published")
+                self.assertEqual(sorted(p.name for p in root.iterdir()), ["dflash2", "exl3", scales.name, "out"])
+                with unittest.mock.patch.object(build_package_exl3, "_export_contents", side_effect=good_export):
+                    main([*args, "--kv-scales", str(scales)])
+                self.assertEqual((out / "model.onnx").read_text(encoding="utf-8"), "new")
+                self.assertEqual(sorted(p.name for p in root.iterdir()), ["dflash2", "exl3", scales.name, "out"])
+
+    def test_reused_artifacts_must_come_from_the_same_checkpoint(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            previous, stage = Path(td) / "previous", Path(td) / "stage"
+            previous.mkdir()
+            stage.mkdir()
+            files, provenance_file = ARTIFACTS["experts"]
+            for name in files:
+                (previous / name).write_text(name, encoding="utf-8")
+            # Artifacts without recorded provenance are regenerated.
+            self.assertFalse(reuse_artifact(previous, stage, "experts", artifact_provenance("experts", "a")))
+            write_provenance(previous, provenance_file, artifact_provenance("experts", "a"))
+            self.assertFalse(reuse_artifact(previous, stage, "experts", artifact_provenance("experts", "b")))
+            self.assertFalse(reuse_artifact(previous, stage, "experts", artifact_provenance("experts", None)))
+            self.assertEqual(list(stage.iterdir()), [])
+            self.assertTrue(reuse_artifact(previous, stage, "experts", artifact_provenance("experts", "a")))
+            self.assertEqual(sorted(p.name for p in stage.iterdir()), sorted([*files, provenance_file]))
 
     def test_same_file_link_and_kv_scales_copy_keep_source(self) -> None:
         with tempfile.TemporaryDirectory() as td:

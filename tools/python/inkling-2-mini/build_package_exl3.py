@@ -37,16 +37,23 @@ speculative drafter (`Inkling-2-Mini-DFlash2`) to an ONNX Runtime GenAI model pa
       * Base config: FP16 KV (`model.onnx`), 256K (`262,144`) context (`num_blocks = 1410`)
       * `runtime_profiles`: selects INT8 KV (`model_int8kv.onnx`) and enables elastic MoE offload
         when GPU memory is limited, and FP16 KV (`model.onnx`) when GPU memory is plentiful.
+
+The INT8 KV scales are validated before anything is written. The package is built in a sibling staging directory and
+replaces `--output` only after both targets and the drafter are complete. `--skip-experts`, `--skip-small-weights`,
+and `--skip-embed` reuse an artifact of the previous package only when its recorded source checkpoint fingerprint
+matches; otherwise the artifact is regenerated.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import shutil
 import struct
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -67,9 +74,13 @@ from build_package_gguf import (
     ExternalBlobWriter,
     _shared_init_descriptor,
     align_up,
+    check_output_dir,
+    is_recognized_package,
     link_or_copy_file,
     make_ext_init,
+    replace_package_dir,
 )
+from build_package_int4 import checkpoint_fingerprint, read_provenance, write_provenance  # noqa: E402
 from dflash2_package_common import (
     build_dflash2_onnx,
     copy_kv_scales,
@@ -94,6 +105,12 @@ EXPERT_META = "exl3_experts_meta.json"
 DEFAULT_CONTEXT_LEN = 262144
 DEFAULT_ROPE_MAX_POS = 262400
 DEFAULT_NUM_BLOCKS_256K = 1410
+# Files of each artifact that --skip-* may reuse from the previous package, and the file recording its source.
+ARTIFACTS: dict[str, tuple[tuple[str, ...], str]] = {
+    "embedding": (("embedding.onnx", "embedding.onnx.data"), "_exl3_embedding_provenance.json"),
+    "experts": ((EXPERT_BLOB, EXPERT_META), "_exl3_experts_provenance.json"),
+    "small_weights": ((SMALL_BLOB, SMALL_META), "_exl3_small_weights_provenance.json"),
+}
 
 
 def exl3_type(rate: float, experts: bool = False) -> int:
@@ -1231,7 +1248,53 @@ def build_target_onnx(
     return swa_visits
 
 
-def main() -> None:
+def load_kv_scales(path: Path) -> dict[str, Any]:
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Cannot read INT8 KV scales {path}: {exc}") from exc
+    scales = obj.get("scales") if isinstance(obj, dict) else None
+    if not isinstance(scales, dict) or not all(isinstance(scales.get(k), list) for k in ("k_scales", "v_scales")):
+        raise ValueError(f"{path}: expected {{\"scales\": {{\"k_scales\": [...], \"v_scales\": [...]}}}}")
+    return obj
+
+
+def artifact_provenance(kind: str, fingerprint: str | None, **source: Any) -> dict[str, Any]:
+    return {"artifact": kind, "checkpoint_fingerprint": fingerprint, **source}
+
+
+def embedding_provenance(fingerprint: str | None, base_hf_dir: Path | None) -> dict[str, Any]:
+    """Identifies the source of `embedding.onnx`: the base HF BF16 tensor when present, else the EXL3 n-gram table."""
+    st_path = base_hf_dir / "model-00001-of-00001.safetensors" if base_hf_dir is not None else None
+    if st_path is None or not st_path.is_file():
+        return artifact_provenance("embedding", fingerprint, source="exl3_ngram_dequant_bf16")
+    with SafetensorsMmap(st_path) as st:
+        o0, o1 = st.header["model.llm.embed.weight"]["data_offsets"]
+        digest = hashlib.sha256(st._mm[st.data_start + o0 : st.data_start + o1]).hexdigest()
+    return artifact_provenance("embedding", fingerprint, source="base_hf_bf16", base_hf_embedding_sha256=digest)
+
+
+def reuse_artifact(previous: Path | None, out_dir: Path, kind: str, expected: dict[str, Any]) -> bool:
+    """Links an artifact of the previous package into `out_dir` only when its recorded source equals `expected`.
+
+    Artifacts without a recorded source, or whose source cannot be identified, are regenerated.
+    """
+    files, provenance_file = ARTIFACTS[kind]
+    if previous is None or not all((previous / name).is_file() for name in files):
+        print(f"  [{kind}] No previous artifact to reuse; regenerating", flush=True)
+        return False
+    recorded = read_provenance(previous, provenance_file, f"{kind}_provenance")
+    if any(v is None for v in expected.values()) or recorded != expected:
+        print(f"  [{kind}] Previous artifact in {previous} was built from a different source; regenerating",
+              flush=True)
+        return False
+    for name in (*files, provenance_file):
+        link_or_copy_file(previous / name, out_dir / name)
+    print(f"  [{kind}] Reused {', '.join(files)} from {previous}", flush=True)
+    return True
+
+
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Export Inkling-2-Mini EXL3 + DFlash2 ONNX Runtime GenAI package")
     parser.add_argument("--exl3-dir", type=Path, required=True, help="Downloaded EXL3 checkpoint directory")
     parser.add_argument("--dflash2-dir", type=Path, required=True, help="Downloaded Inkling-2-Mini-DFlash2 directory")
@@ -1260,12 +1323,22 @@ def main() -> None:
     parser.add_argument(
         "--rope-max-positions", type=int, default=DEFAULT_ROPE_MAX_POS, help="DFlash2 RoPE cache length"
     )
-    parser.add_argument("--skip-experts", action="store_true", help="Reuse existing exl3_experts.data in --output")
     parser.add_argument(
-        "--skip-small-weights", action="store_true", help="Reuse existing exl3_small_weights.data in --output"
+        "--skip-experts",
+        action="store_true",
+        help="Reuse exl3_experts.data from the package in --output when it was built from the same checkpoint",
     )
-    parser.add_argument("--skip-embed", action="store_true", help="Reuse existing embedding.onnx in --output")
-    args = parser.parse_args()
+    parser.add_argument(
+        "--skip-small-weights",
+        action="store_true",
+        help="Reuse exl3_small_weights.data from the package in --output when it was built from the same checkpoint",
+    )
+    parser.add_argument(
+        "--skip-embed",
+        action="store_true",
+        help="Reuse embedding.onnx from the package in --output when it was built from the same source",
+    )
+    args = parser.parse_args(argv)
 
     t_start = time.perf_counter()
     out_dir = args.output.resolve()
@@ -1274,140 +1347,178 @@ def main() -> None:
         input_dirs.add(args.base_hf_dir.resolve())
     if out_dir in input_dirs:
         raise ValueError(f"Output directory {out_dir} overlaps an input directory")
-    out_dir.mkdir(parents=True, exist_ok=True)
+    # Load and validate the KV scales before anything is written; the package is built in a sibling staging
+    # directory and replaces --output only after both targets and the drafter are complete.
+    kv_scales_obj = load_kv_scales(args.kv_scales)
+    check_output_dir(out_dir, sorted(input_dirs))
+    previous = out_dir if out_dir.is_dir() and is_recognized_package(out_dir) else None
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     cp = Exl3Checkpoint(args.exl3_dir)
+    staging: Path | None = None
     try:
         tcfg = cp.config["text_config"]
         qc = cp.config["quantization_config"]
         if qc.get("quant_method") != "exl3" or qc.get("codebook") != "mul1":
             raise ValueError(f"Expected EXL3 mul1 checkpoint, got {qc}")
+        kv_scale_initializers(kv_scales_obj, int(tcfg["num_key_value_heads"]), int(tcfg["head_dim"]))
 
         print(f"=== Exporting Inkling-2-Mini EXL3 ({qc.get('bits')} bpw) + DFlash2 -> {out_dir} ===", flush=True)
+        t_fp = time.perf_counter()
+        fingerprint = checkpoint_fingerprint(cp.directory)
+        print(f"  [Checkpoint] Fingerprinted {cp.directory} in {time.perf_counter() - t_fp:.1f}s", flush=True)
 
-        # 1. Hardlink safetensors shards
-        for sh in cp.shards:
-            link_or_copy_file(cp.directory / sh, out_dir / sh)
-
-        # 2. Standalone embedding.onnx
-        if args.skip_embed and (out_dir / "embedding.onnx").is_file() and (out_dir / "embedding.onnx.data").is_file():
-            emb_meta = {"source": "reused"}
-            print("  [Embedding] Reused existing embedding.onnx + embedding.onnx.data", flush=True)
-        else:
-            emb_meta = build_embedding_onnx(cp, args.base_hf_dir, out_dir, int(tcfg["hidden_size"]), device)
-
-        # 3. Repack MoE expert slabs
-        expert_banks = write_or_load_expert_banks(
-            cp,
-            out_dir,
-            int(tcfg["num_hidden_layers"]),
-            int(tcfg["n_routed_experts"]),
-            skip_experts=args.skip_experts,
-        )
-        expert_bytes_total = (out_dir / EXPERT_BLOB).stat().st_size
-
-        # 4. Small weights + EXL3 suh/svh + direct safetensors initializers
-        base_inits, exl3_proj_info = write_or_load_small_weights(
-            cp, out_dir, tcfg, skip_small_weights=args.skip_small_weights
-        )
-
-        # 5. Build FP16-KV target (`model.onnx`)
-        swa_visits = build_target_onnx(
-            tcfg,
-            base_inits,
-            exl3_proj_info,
-            expert_banks,
-            out_dir / "model.onnx",
-            kv_mode="fp16",
-        )
-
-        # 6. Build INT8-KV target (`model_int8kv.onnx`) selected by the low-VRAM runtime profiles
-        kv_scales_obj = json.loads(args.kv_scales.read_text(encoding="utf-8"))
-        copy_kv_scales(args.kv_scales, out_dir)
-        build_target_onnx(
-            tcfg,
-            base_inits,
-            exl3_proj_info,
-            expert_banks,
-            out_dir / "model_int8kv.onnx",
-            kv_mode="int8",
-            kv_scales=kv_scales_obj,
-        )
-
-        # 7. Build DFlash 2 drafter (`dflash2.onnx`)
-        embed_norm_f32 = cp.read_f32("model.llm.embed_norm.weight")
-        dflash2_info = build_dflash2_onnx(
-            args.dflash2_dir.resolve(),
-            base_inits,
-            exl3_proj_info,
-            embed_norm_f32,
-            int(tcfg["unpadded_vocab_size"]),
-            out_dir,
-            device,
-            rope_max_positions=args.rope_max_positions,
-            quant_mode=args.dflash2_quant,
-            apply_embed_norm=args.dflash2_embed_norm,
-        )
-
-        # 8. Copy tokenizer, chat template, and optional expert-profile.bin
-        asset_src = args.base_hf_dir if (args.base_hf_dir is not None and args.base_hf_dir.is_dir()) else cp.directory
-        for fname in (
-            "tokenizer.json",
-            "tokenizer_config.json",
-            "special_tokens_map.json",
-            "chat_template.jinja",
-            "generation_config.json",
-        ):
-            src_f = asset_src / fname
-            if not src_f.is_file():
-                src_f = cp.directory / fname
-            if src_f.is_file():
-                if fname == "chat_template.jinja":
-                    # Make Inkling's chat_template.jinja compatible with GenAI's minja template parser
-                    tpl = src_f.read_text(encoding="utf-8")
-                    tpl = tpl.replace("{%- set num = eff | float -%}", "{%- set num = eff -%}")
-                    tpl = tpl.replace(
-                        '"type": (tool.type if tool.type is defined and tool.type else "function"),',
-                        '"type": (tool.type if tool.type is defined and tool.type else "function")',
-                    )
-                    (out_dir / fname).write_text(tpl, encoding="utf-8")
-                else:
-                    shutil.copy2(src_f, out_dir / fname)
-        if args.expert_profile is not None and args.expert_profile.is_file():
-            shutil.copy2(args.expert_profile, out_dir / "expert-profile.bin")
-
-        # 9. Write genai_config.json & package_manifest.json
-        shared_lm_inits = [
-            _shared_init_descriptor(base_inits["lm_head.trellis"]),
-            _shared_init_descriptor(base_inits["lm_head.suh"]),
-            _shared_init_descriptor(base_inits["lm_head.svh"]),
-        ]
-        write_genai_config(
-            out_dir,
-            tcfg,
-            swa_visits,
-            dflash2_info,
-            shared_lm_inits,
-            expert_bytes_total,
-            eos_token_id=int(cp.config.get("eos_token_id", 200006)),
-        )
-        manifest = {
-            "format": "inkling2_exl3_dflash2",
-            "bits": qc.get("bits"),
-            "exl3_dir": str(cp.directory),
-            "dflash2_dir": str(args.dflash2_dir.resolve()),
-            "embedding": emb_meta,
-            "expert_bytes": expert_bytes_total,
-            "expert_gate_type": int(expert_banks[0]["gate_type"]),
-            "has_fp16_kv": True,
-            "has_int8_kv": True,
-            "dflash2": dflash2_info,
-        }
-        (out_dir / "package_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        out_dir.parent.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(prefix=f".{out_dir.name}.staging-", dir=out_dir.parent))
+        _export_contents(args, cp, tcfg, qc, staging, previous, fingerprint, kv_scales_obj, device)
+        cp.close()
+        replace_package_dir(staging, out_dir)
+        staging = None
         print(f"=== Export complete in {time.perf_counter() - t_start:.1f}s: {out_dir} ===", flush=True)
     finally:
         cp.close()
+        if staging is not None:
+            shutil.rmtree(staging, ignore_errors=True)
+
+
+def _export_contents(
+    args: argparse.Namespace,
+    cp: Exl3Checkpoint,
+    tcfg: dict[str, Any],
+    qc: dict[str, Any],
+    out_dir: Path,
+    previous: Path | None,
+    fingerprint: str | None,
+    kv_scales_obj: dict[str, Any],
+    device: torch.device,
+) -> None:
+    """Writes the complete package into the empty staging directory `out_dir`."""
+    # 1. Hardlink safetensors shards
+    for sh in cp.shards:
+        link_or_copy_file(cp.directory / sh, out_dir / sh)
+
+    # 2. Standalone embedding.onnx
+    emb_provenance = embedding_provenance(fingerprint, args.base_hf_dir)
+    if args.skip_embed and reuse_artifact(previous, out_dir, "embedding", emb_provenance):
+        emb_meta = {"source": "reused", **emb_provenance}
+    else:
+        emb_meta = build_embedding_onnx(cp, args.base_hf_dir, out_dir, int(tcfg["hidden_size"]), device)
+        write_provenance(out_dir, ARTIFACTS["embedding"][1], emb_provenance)
+
+    # 3. Repack MoE expert slabs
+    experts_provenance = artifact_provenance("experts", fingerprint)
+    reuse_experts = args.skip_experts and reuse_artifact(previous, out_dir, "experts", experts_provenance)
+    expert_banks = write_or_load_expert_banks(
+        cp,
+        out_dir,
+        int(tcfg["num_hidden_layers"]),
+        int(tcfg["n_routed_experts"]),
+        skip_experts=reuse_experts,
+    )
+    if not reuse_experts:
+        write_provenance(out_dir, ARTIFACTS["experts"][1], experts_provenance)
+    expert_bytes_total = (out_dir / EXPERT_BLOB).stat().st_size
+
+    # 4. Small weights + EXL3 suh/svh + direct safetensors initializers
+    small_provenance = artifact_provenance("small_weights", fingerprint)
+    reuse_small = args.skip_small_weights and reuse_artifact(previous, out_dir, "small_weights", small_provenance)
+    base_inits, exl3_proj_info = write_or_load_small_weights(cp, out_dir, tcfg, skip_small_weights=reuse_small)
+    if not reuse_small:
+        write_provenance(out_dir, ARTIFACTS["small_weights"][1], small_provenance)
+
+    # 5. Build FP16-KV target (`model.onnx`)
+    swa_visits = build_target_onnx(
+        tcfg,
+        base_inits,
+        exl3_proj_info,
+        expert_banks,
+        out_dir / "model.onnx",
+        kv_mode="fp16",
+    )
+
+    # 6. Build INT8-KV target (`model_int8kv.onnx`) selected by the low-VRAM runtime profiles
+    copy_kv_scales(args.kv_scales, out_dir)
+    build_target_onnx(
+        tcfg,
+        base_inits,
+        exl3_proj_info,
+        expert_banks,
+        out_dir / "model_int8kv.onnx",
+        kv_mode="int8",
+        kv_scales=kv_scales_obj,
+    )
+
+    # 7. Build DFlash 2 drafter (`dflash2.onnx`)
+    embed_norm_f32 = cp.read_f32("model.llm.embed_norm.weight")
+    dflash2_info = build_dflash2_onnx(
+        args.dflash2_dir.resolve(),
+        base_inits,
+        exl3_proj_info,
+        embed_norm_f32,
+        int(tcfg["unpadded_vocab_size"]),
+        out_dir,
+        device,
+        rope_max_positions=args.rope_max_positions,
+        quant_mode=args.dflash2_quant,
+        apply_embed_norm=args.dflash2_embed_norm,
+    )
+
+    # 8. Copy tokenizer, chat template, and optional expert-profile.bin
+    asset_src = args.base_hf_dir if (args.base_hf_dir is not None and args.base_hf_dir.is_dir()) else cp.directory
+    for fname in (
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "special_tokens_map.json",
+        "chat_template.jinja",
+        "generation_config.json",
+    ):
+        src_f = asset_src / fname
+        if not src_f.is_file():
+            src_f = cp.directory / fname
+        if src_f.is_file():
+            if fname == "chat_template.jinja":
+                # Make Inkling's chat_template.jinja compatible with GenAI's minja template parser
+                tpl = src_f.read_text(encoding="utf-8")
+                tpl = tpl.replace("{%- set num = eff | float -%}", "{%- set num = eff -%}")
+                tpl = tpl.replace(
+                    '"type": (tool.type if tool.type is defined and tool.type else "function"),',
+                    '"type": (tool.type if tool.type is defined and tool.type else "function")',
+                )
+                (out_dir / fname).write_text(tpl, encoding="utf-8")
+            else:
+                shutil.copy2(src_f, out_dir / fname)
+    if args.expert_profile is not None and args.expert_profile.is_file():
+        shutil.copy2(args.expert_profile, out_dir / "expert-profile.bin")
+
+    # 9. Write genai_config.json & package_manifest.json
+    shared_lm_inits = [
+        _shared_init_descriptor(base_inits["lm_head.trellis"]),
+        _shared_init_descriptor(base_inits["lm_head.suh"]),
+        _shared_init_descriptor(base_inits["lm_head.svh"]),
+    ]
+    write_genai_config(
+        out_dir,
+        tcfg,
+        swa_visits,
+        dflash2_info,
+        shared_lm_inits,
+        expert_bytes_total,
+        eos_token_id=int(cp.config.get("eos_token_id", 200006)),
+    )
+    manifest = {
+        "format": "inkling2_exl3_dflash2",
+        "bits": qc.get("bits"),
+        "exl3_dir": str(cp.directory),
+        "exl3_checkpoint_fingerprint": fingerprint,
+        "dflash2_dir": str(args.dflash2_dir.resolve()),
+        "embedding": emb_meta,
+        "expert_bytes": expert_bytes_total,
+        "expert_gate_type": int(expert_banks[0]["gate_type"]),
+        "has_fp16_kv": True,
+        "has_int8_kv": True,
+        "dflash2": dflash2_info,
+    }
+    (out_dir / "package_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":
