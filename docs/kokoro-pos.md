@@ -15,10 +15,20 @@ the main model implementation exists.
   through `GetPOSScores()`, and passes them to Extensions' `Compute`.
 
 The future Kokoro model should own the tagger and override
-`Model::CreateMultiModalProcessor()` to return a wrapper constructed from a
-`KokoroTTSProcessor`. The processor keeps the model alive; the tagger borrows it.
+`Model::CreateMultiModalProcessor()` to pass a pre-created `KokoroTTSProcessor`
+as the optional processor argument to the existing `MultiModalProcessor`
+constructor. The processor keeps the model alive; the tagger borrows it.
 Request parameters are not stored in the model-owned helper, avoiding an
 ownership cycle.
+
+The neural network's layers, learned weights, and tensor shapes are defined in
+`tagger.onnx`, exported by Extensions' `tools/g2p/prepare.py::export_tagger`.
+`SpacyPosTagger::Initialize()` loads that graph and validates its I/O contract;
+it does not rebuild the network in C++. `CreateGeneratorParams()` creates only
+execution settings. The actual forward pass is
+`SpacyPosTaggerState::Run()` -> `State::Run(pos_session_)` -> ORT session execution.
+VAD uses the same approach: its C++ shapes describe audio and recurrent-state
+buffers, not manually implemented network layers.
 
 ## Configuration
 
@@ -76,9 +86,17 @@ The processor accepts one prompt string or a one-element prompt list. It rejects
 media inputs, batching, malformed text, and missing/incompatible resources.
 There is no heuristic POS fallback, chunking, or truncation.
 
-The ordinary GenAI text tokenizer is not constructed for this path.
-Tokenizer-dependent decoding APIs report an error rather than dereferencing a
-missing tokenizer. Existing processors retain their original dispatch.
+The ordinary GenAI tokenizer object is retained, but `model.type = "kokoro"`
+leaves its backend unloaded. It does not read tokenizer files or allocate
+vocabulary tables. `KokoroTTSProcessor` implements the existing
+`Process(const Tokenizer&, const Payload&)` interface and ignores the unused
+tokenizer. There is no tokenizer-free constructor or processing overload.
+Nonempty text encoding/decoding and tokenizer-stream creation report errors
+instead of silently pretending to tokenize. Existing processors retain their
+original dispatch.
+
+An empty prompt list follows the existing wrapper convention and is treated
+as empty text, producing the same boundary IDs as an empty prompt string.
 
 The returned nominal key is always `tokens`, mapped to `model.kokoro.inputs.tokens`.
 It is not the reserved `input_ids` key, whose existing generator handling expects
@@ -101,8 +119,8 @@ them into the ignored GenAI model-data tree:
 New-Item -ItemType Directory -Force test\models\kokoro-g2p\g2p
 Copy-Item C:\onnxruntime-extensions\test\data\g2p_english\* test\models\kokoro-g2p\g2p -Recurse -Force
 Copy-Item C:\onnxruntime-extensions\test\data\kokoro_config.json test\models\kokoro-g2p -Force
-cmake --build build --config Release --target kokoro_preprocessing_tests
-ctest --test-dir build -C Release -R "^KokoroPreprocessingTests$" --output-on-failure
+cmake --build build --config Release --target engine_unit_tests
+.\build\Release\engine_unit_tests.exe --gtest_filter="KokoroPreprocessing.*:KokoroProcessorConfiguration.*"
 ```
 
 The focused tests compare real POS labels and both accents' final IDs against
@@ -110,16 +128,17 @@ independent reference fixtures, and check request isolation, ownership, empty an
 invalid inputs, session/run overrides, and configuration path validation.
 Real-model cases explicitly skip when the prepared assets are missing.
 
-The test binary uses the shared native harness, including `--ep_dir` plugin
-registration. CTest selects the CPU cases locally. CUDA and WebGPU cases are
-always compiled and registered, regardless of build flags; GPU CI selects the
-appropriate case explicitly:
+These white-box tests run in the existing `engine_unit_tests` executable. Its
+shared harness registers EP plugins from `--ep_dir` before running tests.
+The score/readback test exercises CPU plus every registered CUDA/WebGPU plugin,
+without build-flag skips or a separate executable. CI's existing Engine test
+invocations therefore run the matching providers:
 
 ```powershell
-.\build\Release\kokoro_preprocessing_tests.exe --ep_dir .\ort\ep --gtest_filter="ExecutionProviders/SpacyPosProviderTests.ReturnsCpuReadableScores/CUDA"
-.\build\Release\kokoro_preprocessing_tests.exe --ep_dir .\ort\ep --gtest_filter="ExecutionProviders/SpacyPosProviderTests.ReturnsCpuReadableScores/WebGPU"
+.\build\Release\engine_unit_tests.exe --ep_dir .\ort\ep --gtest_filter="KokoroPreprocessing.*:KokoroProcessorConfiguration.*"
 ```
 
-Selecting a provider case with staged model data but an unavailable or broken EP
-fails the test; it does not skip or switch to the other provider. Missing model
-data retains the same prerequisite-skip convention as the existing VAD tests.
+Each exercised provider is recorded in the test result properties. Once a plugin
+is registered, its session or inference failures fail the test rather than
+retrying on another provider. Missing model data retains the same
+prerequisite-skip convention as the existing VAD tests.

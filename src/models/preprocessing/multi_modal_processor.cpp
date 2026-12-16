@@ -57,8 +57,10 @@ std::shared_ptr<MultiModalProcessor> Model::CreateMultiModalProcessor() const {
 }
 
 MultiModalProcessor::MultiModalProcessor(Config& config, const SessionInfo& session_info,
-                                         std::shared_ptr<ThreadPool> thread_pool, OrtSession* vision_session)
+                                         std::shared_ptr<ThreadPool> thread_pool, OrtSession* vision_session,
+                                         std::shared_ptr<Processor> input_processor)
     : tokenizer_{std::make_shared<Tokenizer>(config)},
+      processor_{std::move(input_processor)},
       thread_pool_{std::move(thread_pool)},
       processor_factory_{
           {"bailing_moe_v3_vl", Processor::Create<LingImageProcessor>},
@@ -83,6 +85,10 @@ MultiModalProcessor::MultiModalProcessor(Config& config, const SessionInfo& sess
           {"qwen4_exp", Processor::Create<QwenImageProcessor>},
           {"nemotron_parse", Processor::Create<NemotronParseProcessor>},
           {"videochat_flash_qwen", Processor::Create<VideoChatFlashProcessor>}} {
+  if (processor_) {
+    processor_->ConfigureTokenizer(*tokenizer_);
+    return;
+  }
   if (config.model.type == "gemma4" && vision_session) {
     SessionInfo vision_info;
     vision_info.Add(*vision_session);
@@ -98,31 +104,14 @@ MultiModalProcessor::MultiModalProcessor(Config& config, const SessionInfo& sess
   }
 }
 
-MultiModalProcessor::MultiModalProcessor(std::shared_ptr<Processor> processor)
-    : processor_{std::move(processor)} {
-  if (!processor_) {
-    throw std::runtime_error("MultiModalProcessor requires an input processor.");
-  }
-}
-
-const Tokenizer& MultiModalProcessor::GetTokenizer() const {
-  if (!tokenizer_) {
-    throw std::runtime_error("This processor does not use a text tokenizer.");
-  }
-  return *tokenizer_;
-}
-
 std::unique_ptr<NamedTensors> MultiModalProcessor::Process(const std::string& prompt, const Images* images, const Audios* audios) const {
   Payload payload{prompt, {}, images, audios};
-  return tokenizer_ ? processor_->Process(*tokenizer_, payload) : processor_->Process(payload);
+  return processor_->Process(*tokenizer_, payload);
 }
 
 std::unique_ptr<NamedTensors> MultiModalProcessor::Process(std::span<const char*> prompts, const Images* images, const Audios* audios) const {
-  if (!tokenizer_ && prompts.empty()) {
-    throw std::runtime_error("A prompt list must contain at least one text prompt.");
-  }
   Payload payload{"", prompts, images, audios};
-  return tokenizer_ ? processor_->Process(*tokenizer_, payload) : processor_->Process(payload);
+  return processor_->Process(*tokenizer_, payload);
 }
 
 }  // namespace Generators

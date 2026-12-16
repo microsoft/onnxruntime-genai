@@ -143,14 +143,9 @@ jobs:
           copy $env:GITHUB_WORKSPACE\ort\lib\* .\$env:binaryDir\Release
           & .\$env:binaryDir\Release\unit_tests.exe --ep_dir $env:GITHUB_WORKSPACE\ort\ep
 
-      - name: Run POS preprocessing and WebGPU inference tests
-        run: |
-          & .\$env:binaryDir\Release\kokoro_preprocessing_tests.exe --ep_dir "$env:GITHUB_WORKSPACE\ort\ep" --gtest_filter="KokoroPreprocessing.*:KokoroProcessorConfiguration.*:ExecutionProviders/SpacyPosProviderTests.ReturnsCpuReadableScores/WebGPU"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
       - name: Run required WebGPU Engine tests
         run: |
-          & .\$env:binaryDir\Release\engine_unit_tests.exe --ep_dir $env:GITHUB_WORKSPACE\ort\ep --gtest_filter="DeviceSpanTest.*:GraphBuilderTest.*:BackingOwners/WebGpuStateReplayTest.*:WebGpuFixedStatePoolTest.*:FixedStatePoolTest.DeferredReplayFailurePoisonsPool:VarlenDecoderIOTest.PacksThreePlanePositionsInScheduledRequestOrder:SharedInitializerTests.*" --gtest_output="xml:webgpu-engine-tests.xml"
+          & .\$env:binaryDir\Release\engine_unit_tests.exe --ep_dir $env:GITHUB_WORKSPACE\ort\ep --gtest_filter="DeviceSpanTest.*:GraphBuilderTest.*:BackingOwners/WebGpuStateReplayTest.*:WebGpuFixedStatePoolTest.*:FixedStatePoolTest.DeferredReplayFailurePoisonsPool:VarlenDecoderIOTest.PacksThreePlanePositionsInScheduledRequestOrder:SharedInitializerTests.*:KokoroPreprocessing.*:KokoroProcessorConfiguration.*" --gtest_output="xml:webgpu-engine-tests.xml"
           if ($LASTEXITCODE -ne 0) { throw "WebGPU Engine tests failed: $LASTEXITCODE" }
           [xml]$results = Get-Content webgpu-engine-tests.xml
           $required = @(

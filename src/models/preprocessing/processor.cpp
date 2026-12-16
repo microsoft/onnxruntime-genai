@@ -12,16 +12,6 @@
 
 namespace Generators {
 
-Processor::~Processor() = default;
-
-std::unique_ptr<NamedTensors> Processor::Process(const Tokenizer&, const Payload& payload) const {
-  return Process(payload);
-}
-
-std::unique_ptr<NamedTensors> Processor::Process(const Payload&) const {
-  throw std::runtime_error("This processor requires a text tokenizer.");
-}
-
 namespace {
 
 void ValidateEncodedImageBytes(std::span<const size_t> sizes) {

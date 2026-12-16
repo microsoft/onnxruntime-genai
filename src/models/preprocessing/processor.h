@@ -88,7 +88,6 @@ void EmplaceProcessedTensor(ThreadPool* thread_pool, NamedTensors& tensors,
 
 struct Processor {
   explicit Processor(ThreadPool* thread_pool = nullptr) : thread_pool_{thread_pool} {}
-  virtual ~Processor() = 0;
   Processor(const Processor&) = delete;
   Processor& operator=(const Processor&) = delete;
 
@@ -101,8 +100,7 @@ struct Processor {
   }
 
   virtual void ConfigureTokenizer(Tokenizer&) const {}
-  virtual std::unique_ptr<NamedTensors> Process(const Tokenizer& tokenizer, const Payload& payload) const;
-  virtual std::unique_ptr<NamedTensors> Process(const Payload& payload) const;
+  virtual std::unique_ptr<NamedTensors> Process(const Tokenizer& tokenizer, const Payload& payload) const = 0;
   virtual std::vector<int32_t> ExpandImagePrompt(const Tokenizer&, const std::string&, std::span<const int64_t>) const {
     throw std::runtime_error("This processor does not support packed image prompts.");
   }

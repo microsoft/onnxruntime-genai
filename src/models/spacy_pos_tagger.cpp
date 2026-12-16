@@ -12,6 +12,38 @@
 
 namespace Generators {
 
+void SpacyPosTagger::Initialize() {
+  const auto& config = model_.config_->model.pos_tagger;
+  if (config.filename.empty()) {
+    throw std::runtime_error("SpacyPosTagger: model.pos_tagger.filename is required.");
+  }
+  const auto& options = config.session_options
+                            ? *config.session_options
+                            : model_.config_->model.decoder.session_options;
+  session_options_ = OrtSessionOptions::Create();
+  model_.CreateSessionOptionsFromConfig(options, *session_options_, false, true);
+  session_device_ = ResolveSessionDevice(options, false);
+  session_ = model_.CreateSession(GetOrtEnv(), config.filename, session_options_.get());
+  if (session_->GetInputNames() != std::vector<std::string>{"features"} ||
+      session_->GetOutputNames() != std::vector<std::string>{"scores"}) {
+    throw std::runtime_error("SpacyPosTagger: expected one input 'features' and one output 'scores'.");
+  }
+  SessionInfo info;
+  info.Add(*session_);
+  const auto input_shape = info.GetInputShape("features");
+  const auto output_shape = info.GetOutputShape("scores");
+  if (info.GetInputDataType("features") != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 ||
+      info.GetOutputDataType("scores") != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
+      input_shape.size() != 3 || input_shape[0] >= 0 || input_shape[1] != 6 || input_shape[2] != 4 ||
+      output_shape.size() != 2 || output_shape[0] >= 0 || output_shape[1] != 50) {
+    throw std::runtime_error("SpacyPosTagger: expected int64[N, 6, 4] features and float32[N, 50] scores with dynamic N.");
+  }
+}
+
+SpacyPosTagger::SpacyPosTagger(Model& model) : model_{model} {
+  Initialize();
+}
+
 SpacyPosTaggerState::SpacyPosTaggerState(
     const Model& model, const GeneratorParams& params, OrtSession& session,
     DeviceInterface& session_device, std::unique_ptr<OrtValue> features)
@@ -78,38 +110,6 @@ const OrtValue& SpacyPosTaggerState::GetPOSScores() const {
     throw std::runtime_error("SpacyPosTagger: Run must succeed before GetPOSScores.");
   }
   return *scores_;
-}
-
-SpacyPosTagger::SpacyPosTagger(Model& model) : model_{model} {
-  Initialize();
-}
-
-void SpacyPosTagger::Initialize() {
-  const auto& config = model_.config_->model.pos_tagger;
-  if (config.filename.empty()) {
-    throw std::runtime_error("SpacyPosTagger: model.pos_tagger.filename is required.");
-  }
-  const auto& options = config.session_options
-                            ? *config.session_options
-                            : model_.config_->model.decoder.session_options;
-  session_options_ = OrtSessionOptions::Create();
-  model_.CreateSessionOptionsFromConfig(options, *session_options_, false, true);
-  session_device_ = ResolveSessionDevice(options, false);
-  session_ = model_.CreateSession(GetOrtEnv(), config.filename, session_options_.get());
-  if (session_->GetInputNames() != std::vector<std::string>{"features"} ||
-      session_->GetOutputNames() != std::vector<std::string>{"scores"}) {
-    throw std::runtime_error("SpacyPosTagger: expected one input 'features' and one output 'scores'.");
-  }
-  SessionInfo info;
-  info.Add(*session_);
-  const auto input_shape = info.GetInputShape("features");
-  const auto output_shape = info.GetOutputShape("scores");
-  if (info.GetInputDataType("features") != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 ||
-      info.GetOutputDataType("scores") != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
-      input_shape.size() != 3 || input_shape[0] >= 0 || input_shape[1] != 6 || input_shape[2] != 4 ||
-      output_shape.size() != 2 || output_shape[0] >= 0 || output_shape[1] != 50) {
-    throw std::runtime_error("SpacyPosTagger: expected int64[N, 6, 4] features and float32[N, 50] scores with dynamic N.");
-  }
 }
 
 std::unique_ptr<SpacyPosTaggerState> SpacyPosTagger::Run(

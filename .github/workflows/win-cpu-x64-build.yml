@@ -171,8 +171,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & .\$env:binaryDir\Release\engine_unit_tests.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & .\$env:binaryDir\Release\kokoro_preprocessing_tests.exe --gtest_filter="KokoroPreprocessing.*:KokoroProcessorConfiguration.*"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4.39.1

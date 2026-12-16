@@ -35,7 +35,7 @@ KokoroTTSProcessor::KokoroTTSProcessor(
   model_->config_->AddMapping("tokens", kokoro.inputs.tokens);
 }
 
-std::unique_ptr<NamedTensors> KokoroTTSProcessor::Process(const Payload& payload) const {
+std::unique_ptr<NamedTensors> KokoroTTSProcessor::Process(const Tokenizer& /*tokenizer*/, const Payload& payload) const {
   if (payload.images || payload.audios) {
     throw std::runtime_error("KokoroTTSProcessor accepts text only.");
   }

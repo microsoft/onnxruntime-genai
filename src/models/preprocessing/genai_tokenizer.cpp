@@ -68,6 +68,9 @@ Tokenizer::Tokenizer(const Config& config) : bos_token_id_{config.model.bos_toke
                                              eot_token_id_{config.model.eot_token_id},
                                              bor_token_id_{config.model.bor_token_id},
                                              eor_token_id_{config.model.eor_token_id} {
+  // Kokoro uses G2P instead; keep the framework's tokenizer object without loading a backend.
+  if (config.model.type == "kokoro") return;
+
   // Default tokenizer options
   const char* keys[] = {"add_special_tokens", "skip_special_tokens"};
   const char* values[] = {"false", "true"};
@@ -116,6 +119,9 @@ int32_t Tokenizer::GetEorTokenId() const {
 }
 
 std::unique_ptr<TokenizerStream> Tokenizer::CreateStream() const {
+  if (!tokenizer_) {
+    throw std::runtime_error("This model does not use a text tokenizer.");
+  }
   return std::make_unique<TokenizerStream>(*this);
 }
 

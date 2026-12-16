@@ -12,8 +12,7 @@ struct SpacyPosTagger;
 struct KokoroTTSProcessor final : Processor {
   KokoroTTSProcessor(std::shared_ptr<const Model> model, const SpacyPosTagger& pos_tagger);
 
-  using Processor::Process;
-  std::unique_ptr<NamedTensors> Process(const Payload& payload) const override;
+  std::unique_ptr<NamedTensors> Process(const Tokenizer& tokenizer, const Payload& payload) const override;
 
  private:
   std::shared_ptr<const Model> model_;
