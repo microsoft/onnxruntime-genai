@@ -895,6 +895,55 @@ def test_int4_failed_export_preserves_published_package(tmp_path, monkeypatch, f
     assert not list(tmp_path.glob(".package.*"))
 
 
+def test_int4_gptq_export_uses_cached_tokenizer_and_keeps_package_permissions(tmp_path, monkeypatch):
+    bpi = _load_tool_module("inkling2_bpi_gptq_tokenizer", "build_package_int4.py")
+    hf, cache, out = tmp_path / "hf", tmp_path / "cache", tmp_path / "package"
+    for path in (hf, cache, out):
+        path.mkdir()
+    (hf / "model-00001-of-00001.safetensors").write_bytes(b"checkpoint")
+    # The checkpoint has no tokenizer assets, so GPTQ calibration must tokenize with the cached package's.
+    (cache / "tokenizer.json").write_text('{"model": {"vocab": {"a": 0}}}', encoding="utf-8")
+    (out / "package_manifest.json").write_text(
+        '{"variant": "INT4_QMoE_INT4_MatMulNBits_INT8KV_CpuEmbed"}', encoding="utf-8"
+    )
+    out.chmod(0o755)
+    out_mode = out.stat().st_mode
+
+    tokenizer_dirs = []
+
+    def fake_build_target(hf_dir, st, staging, device, *, kv_scales, provenance, gptq_tokenizer_dir, **kwargs):
+        tokenizer_dirs.append(gptq_tokenizer_dir)
+        init = _write_int4_test_data(bpi, staging, "model.onnx", b"new weights")
+        bpi.write_target_weight_metadata(staging, {"weight": init}, provenance)
+        _write_int4_test_graph(bpi, staging, "model.onnx", init, int8=kv_scales is not None)
+        return {}, [], {}
+
+    def fake_embedding(st, staging):
+        init = _write_int4_test_data(bpi, staging, "embedding.onnx", b"new embedding")
+        _write_int4_test_graph(bpi, staging, "embedding.onnx", init)
+
+    def fake_calibrate(*, out_json, **kwargs):
+        Path(out_json).write_text("{}", encoding="utf-8")
+
+    calibration_module = ModuleType("kv_cache_calibration")
+    calibration_module.calibrate_kv_scales = fake_calibrate
+    monkeypatch.setitem(sys.modules, "onnxruntime_genai.models.quantization.kv_cache_calibration", calibration_module)
+    monkeypatch.setattr(bpi, "torch", SimpleNamespace(device=lambda name: name, cuda=SimpleNamespace(empty_cache=lambda: None)))
+    monkeypatch.setattr(bpi, "verify_gpu_prepacker_once", lambda device: None)
+    monkeypatch.setattr(bpi, "SafetensorsMmap", lambda path: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(bpi, "build_cpu_embedding_onnx", fake_embedding)
+    monkeypatch.setattr(bpi, "build_target_int4_onnx", fake_build_target)
+    monkeypatch.setattr(bpi, "make_int4_genai_config", _int4_test_config)
+    monkeypatch.setattr(bpi, "setup_windows_dlls", lambda *args: None)
+
+    bpi.export_int4_int8kv_package(hf, out, ort_lib_dir="", plugin_dll="", cached_pkg_dir=cache)
+    assert tokenizer_dirs == [cache, cache]
+    assert (out / "tokenizer.json").read_bytes() == (cache / "tokenizer.json").read_bytes()
+    # The published directory is not the 0o700 mode of a TemporaryDirectory.
+    assert out.stat().st_mode == out_mode
+    assert not list(tmp_path.glob(".package.*"))
+
+
 @pytest.mark.parametrize("graph_only", [False, True])
 def test_int4_weight_import_overwrites_existing_index_with_matching_offsets(tmp_path, graph_only):
     bpi = _load_tool_module("inkling2_bpi_weight_import", "build_package_int4.py")

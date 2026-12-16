@@ -663,10 +663,12 @@ def run_sequential_gptq_target_export(
     n_seqs: int = 64,
     seq_len: int = 256,
     damp_pct: float = 0.08,
+    tokenizer_dir: Path | None = None,
 ) -> None:
     """
     Execute full sequential layer-by-layer + 3-pass looped-core GPTQ across all 24 layers + shared `lm_head`.
     Calls `reg_mnb_packed_fn`, `reg_moe_packed_fn`, and `reg_layer_misc_fn` to stream directly into `model.onnx.data`.
+    Calibration text is tokenized with the tokenizer assets in `tokenizer_dir` (defaults to `hf_dir`).
     """
     t0 = time.perf_counter()
     cfg = json.loads((hf_dir / "config.json").read_text(encoding="utf-8"))
@@ -699,7 +701,7 @@ def run_sequential_gptq_target_export(
     core_start, core_end, n_passes = int(loop_cfg["core_start"]), int(loop_cfg["core_end"]), int(loop_cfg["num_passes"])
 
     print(f"  [GPTQ] Building {n_seqs}x{seq_len} ({n_seqs * seq_len} tokens) diverse calibration batch...", flush=True)
-    cal_ids = build_gptq_calibration_tokens(hf_dir, n_seqs=n_seqs, seq_len=seq_len)
+    cal_ids = build_gptq_calibration_tokens(tokenizer_dir or hf_dir, n_seqs=n_seqs, seq_len=seq_len)
     m_tot = n_seqs * seq_len
     pos_1d = torch.arange(seq_len, device=device, dtype=torch.float32)
     tau = (1.0 + alpha * torch.log(torch.clamp(pos_1d / n_floor, min=1.0))).repeat(n_seqs).view(m_tot, 1, 1)
