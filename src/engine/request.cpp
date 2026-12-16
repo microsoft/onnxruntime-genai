@@ -7,6 +7,7 @@
 
 #include "engine.h"
 #include "sequence_positions.h"
+#include "../block_drafter.h"
 #include "../constrained_logits_processor.h"
 #include "../search.h"
 #include "../stop_string_controller.h"
@@ -735,6 +736,34 @@ void Request::CommitAcceptedDraftsForTransaction(size_t accepted_count) {
   accepted_draft_count_ = 0;
   evaluated_draft_count_ = 0;
   draft_verification_.Reset();
+
+  if (accepted_count > 1 && !guidance_logits_processor_ && !stop_controller_ &&
+      !search_->IsDone() &&
+      (!turn_policy_.max_generated_tokens ||
+       turn_generated_tokens_ + accepted_count < *turn_policy_.max_generated_tokens) &&
+      committed_length + accepted_count < static_cast<size_t>(params_->search.max_length) &&
+      committed_length + accepted_count < max_session_tokens_) {
+    bool any_eos = false;
+    for (size_t offset = 0; offset < accepted_count; ++offset) {
+      if (IsStopToken(draft_tokens_[offset])) {
+        any_eos = true;
+        break;
+      }
+    }
+    if (!any_eos) {
+      const std::span<const int32_t> accepted_span{draft_tokens_.data(), accepted_count};
+      const int64_t seq_before = CurrentSequenceLength();
+      search_->CommitTokens(accepted_span);
+      if (CurrentSequenceLength() != seq_before + static_cast<int64_t>(accepted_count)) {
+        throw std::logic_error("Committing accepted drafts produced an invalid sequence transition.");
+      }
+      tokens_host_.insert(tokens_host_.end(), accepted_span.begin(), accepted_span.end());
+      staged_draft_count_ = accepted_count;
+      accepted_draft_count_ = accepted_count;
+      evaluated_draft_count_ = accepted_count + (accepted_count < proposed_count ? 1 : 0);
+      return;
+    }
+  }
 
   for (size_t offset = 0; offset < accepted_count; ++offset) {
     // Every iteration examines exactly one proposed draft position's target acceptance, whether or
@@ -1579,6 +1608,78 @@ RequestStepResult Request::CompleteGeneration() {
   };
   StageVisibleTokens(result, new_token_count, std::nullopt);
   return result;
+}
+
+int32_t Request::SampleExternalLogits(std::span<const float> logits) {
+  if (turn_policy_.IsGreedy() || !IsExecuting(status_) ||
+      logits.size() != static_cast<size_t>(params_->config.model.vocab_size)) {
+    throw std::logic_error("External sampling requires an active sampled turn and one vocabulary-sized logits row.");
+  }
+  SampledCategorical distribution;
+  ComputeSampledCategorical(logits, turn_policy_.top_k, turn_policy_.top_p,
+                            turn_policy_.temperature, distribution);
+  return SampleCategoricalToken(distribution.indices, distribution.probs, rng_);
+}
+
+void Request::SampleExternalDraftLattice(size_t top_k, std::span<const int32_t> candidate_ids,
+                                         std::span<const float> scores, size_t steps,
+                                         std::vector<int32_t>& out_tokens,
+                                         std::vector<std::vector<int32_t>>& out_dist_indices,
+                                         std::vector<std::vector<float>>& out_dist_probs) {
+  if (turn_policy_.IsGreedy() || !IsExecuting(status_)) {
+    throw std::logic_error("External draft lattice sampling requires an active sampled turn.");
+  }
+  BlockDrafterLattice lattice;
+  lattice.top_k = top_k;
+  lattice.candidate_ids.assign(candidate_ids.begin(), candidate_ids.end());
+  lattice.scores.assign(scores.begin(), scores.end());
+  std::vector<TargetTokenSelection> distributions;
+  BlockDrafterSampleLatticePath(lattice, steps, turn_policy_.temperature, turn_policy_.top_k,
+                                turn_policy_.top_p, draft_rng_, out_tokens, distributions);
+  out_dist_indices.clear();
+  out_dist_probs.clear();
+  out_dist_indices.reserve(distributions.size());
+  out_dist_probs.reserve(distributions.size());
+  for (auto& dist : distributions) {
+    out_dist_indices.push_back(std::move(dist.indices));
+    out_dist_probs.push_back(std::move(dist.probs));
+  }
+}
+
+int32_t Request::SampleExternalDraftDistribution(std::span<const int32_t> indices,
+                                                 std::span<const float> probs) {
+  if (turn_policy_.IsGreedy() || !IsExecuting(status_)) {
+    throw std::logic_error("External draft distribution sampling requires an active sampled turn.");
+  }
+  return SampleSparseToken(indices, probs, draft_rng_);
+}
+
+Request::ExternalDraftVerification Request::VerifyExternalSampledDraftRow(
+    std::span<const float> logits, int32_t draft_token,
+    std::span<const int32_t> draft_indices, std::span<const float> draft_probs) {
+  if (turn_policy_.IsGreedy() || !IsExecuting(status_) ||
+      logits.size() != static_cast<size_t>(params_->config.model.vocab_size)) {
+    throw std::logic_error("External sampled draft verification requires an active sampled turn and one vocabulary-sized logits row.");
+  }
+  SampledCategorical distribution;
+  ComputeSampledCategorical(logits, turn_policy_.top_k, turn_policy_.top_p,
+                            turn_policy_.temperature, distribution);
+  ExternalDraftVerification out{};
+  if (!draft_indices.empty() && draft_indices.size() == draft_probs.size()) {
+    const float p_target = GetSparseTokenProbability(distribution.indices, distribution.probs, draft_token);
+    const float p_draft = GetSparseTokenProbability(draft_indices, draft_probs, draft_token);
+    std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
+    out.accepted = uniform(rng_) < ComputeAcceptProb(p_target, p_draft);
+    out.token = out.accepted
+                    ? draft_token
+                    : SampleCorrectionToken(distribution.indices, distribution.probs,
+                                            draft_indices, draft_probs, rng_);
+  } else {
+    out.token = SampleCategoricalToken(distribution.indices, distribution.probs, rng_);
+    out.accepted = (out.token == draft_token);
+  }
+  out.is_stop = IsStopToken(out.token);
+  return out;
 }
 
 RequestStepResult Request::CommitExternalTokens(std::span<const int32_t> tokens) {

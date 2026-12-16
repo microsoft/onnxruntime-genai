@@ -299,6 +299,13 @@ effective host memory, a `minimum_available_host_memory_bytes` above another pro
 `overlay` is typed and may contain any subset of these fields:
 
 - `model.decoder.filename`
+- `model.embedding.filename`
+- `model.dflash2.filename`
+
+  Embedding and DFlash2 filename overrides select matching graphs when a decoder
+  variant changes activation precision. Their other base configuration fields,
+  including shared initializers and tensor bindings, remain unchanged. Filenames
+  must be non-empty package-relative paths; these overrides do not disable components.
 - `model.decoder.session_options`: an object of string-valued ORT session config entries (for example
   `"session.moe.offload.mode": "required"`) that replace or add to the entries of the same name in
   the base `model.decoder.session_options`. A path-valued entry is resolved the same way as in the base
@@ -348,7 +355,8 @@ value does not match a profile with free-memory bounds.
 Setting `ORTGENAI_ENABLE_RUNTIME_PROFILE=<id>` applies the profile with that `id` and skips
 eligibility matching, so the profile of a smaller GPU can be tried on a larger one. An id that is
 not in `runtime_profiles` fails Model creation instead of falling back to the base settings; an
-empty value is ignored. The override only takes effect for models that declare `runtime_profiles`.
+empty value is ignored. The value `none` selects the base settings and skips every profile, unless a
+profile is actually named `none`, in which case that profile is applied like any other id. The override only takes effect for models that declare `runtime_profiles`.
 The forced profile's overlay is applied as written, even if the device is too small for it, and the
 integrated-status query is skipped, so a device that cannot report it does not drop the forced profile.
 
