@@ -354,6 +354,25 @@ TEST(VmmPagedTensorTest, DestroyingExpandedPoolRestoresRemainingPinnedFloor) {
   coord->UnregisterPool(&pool_idle);
 }
 
+TEST(VmmPagedTensorTest, ProcessTeardownRetiresRetainedReclaimFloor) {
+  FakeVmmDevice dev;
+  dev.free_vram_bytes = 512ULL << 20;  // Below floor -> triggers reclaim
+  int pool = 1;
+  {
+    auto coord = ElasticKvMoeCoordinator::ForDevice(&dev);
+    coord->RegisterPool(&pool, false);
+    coord->BeforeMapBytes(128ULL << 20, /*target_end_block=*/600, /*pinned=*/false, &pool);
+    ASSERT_GT(coord->CurrentReclaimTargetBytes(), 0u);
+    // Pages the pool could not unmap keep their floor for the next coordinator on this device.
+    coord->UnregisterPool(&pool, /*pages_released=*/false);
+  }
+  EXPECT_GT(ElasticKvMoeCoordinator::ForDevice(&dev)->CurrentReclaimTargetBytes(), 0u);
+
+  // Production teardown (OrtGlobals destruction) retires the state of every device it destroys.
+  ElasticKvMoeCoordinator::ForgetAllDevices();
+  EXPECT_EQ(ElasticKvMoeCoordinator::ForDevice(&dev)->CurrentReclaimTargetBytes(), 0u);
+}
+
 TEST(VmmPagedTensorTest, ReleaseAllLeavesPagesMappedWhenSynchronizeFails) {
   FakeVmmDevice dev;
   dev.vmm_granularity = 4096;

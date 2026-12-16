@@ -38,6 +38,7 @@
 #include "ep/amdgpu/interface.h"
 #include "ep/amdgpu/session_options.h"
 #include "engine/engine.h"
+#include "cuda_vmm_paged_tensor.h"
 
 #if defined(_WIN32)
 EXTERN_C IMAGE_DOS_HEADER __ImageBase;
@@ -340,6 +341,8 @@ OrtGlobals::~OrtGlobals() {
     }
   }
   cuda_library_.reset();
+  // The elastic KV/MoE reclaim state is keyed by the interfaces destroyed above; retire it with them.
+  ElasticKvMoeCoordinator::ForgetAllDevices();
 
   // 3. The trivial-session env-derived allocators, now unreferenced by any interface. Within each
   //    entry session_ is declared before allocator_, so ~allocator_ runs first.

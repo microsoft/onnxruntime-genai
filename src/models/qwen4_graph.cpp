@@ -7281,9 +7281,13 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
       stage0_session_options_->AppendExecutionProvider_CUDA_V2(*ort_po);
     }
 
+    // An explicitly configured external-initializers folder takes precedence, as in the single-session path
+    // (Model::CreateSession); the split graph's own directory is only the default.
     const std::string ext_folder = Qwen4SplitExternalInitializersFolder(root, target_filename).string();
-    stage0_session_options_->AddConfigEntry("session.model_external_initializers_file_folder_path", ext_folder.c_str());
-    session_options_->AddConfigEntry("session.model_external_initializers_file_folder_path", ext_folder.c_str());
+    for (OrtSessionOptions* stage_options : {stage0_session_options_.get(), session_options_.get()}) {
+      if (!stage_options->HasConfigEntry("session.model_external_initializers_file_folder_path"))
+        stage_options->AddConfigEntry("session.model_external_initializers_file_folder_path", ext_folder.c_str());
+    }
 
     AddGgufInitializers(*stage0_session_options_, &s0_init_set);
     if (embed_mapping_ && !embed_values_.empty() && s0_init_set.count("model.embed_tokens.weight")) {
@@ -7560,7 +7564,8 @@ void Qwen4GraphModel::ValidateTargetKvCacheLayouts() const {
     }
     SessionInfo info;
     info.Add(session);
-    ValidateEffectiveKvCacheLayouts(*config_, info, layers, stage0 ? *stage0_session_options_ : *session_options_);
+    ValidateEffectiveKvCacheLayouts(*config_, info, layers, stage0 ? *stage0_session_options_ : *session_options_,
+                                    kv_cache_kind_only_layer_entries_);
   };
   if (dual_gpu_)
     validate(*session_target_stage0_, true);
@@ -7568,7 +7573,7 @@ void Qwen4GraphModel::ValidateTargetKvCacheLayouts() const {
 }
 
 std::unique_ptr<OrtSession> Qwen4GraphModel::CreateTargetSession(OrtEnv& ort_env, const std::string& filename,
-                                                                  bool is_session_recreation) {
+                                                                 bool is_session_recreation) {
   if (const auto graph = config_->model_data_spans_.find(filename);
       graph != config_->model_data_spans_.end() && (config_->memory_assets_only_ || !is_session_recreation)) {
     target_commit_uses_active_rows_ = Qwen4OnnxPrefixCommitUsesActiveRows(graph->second);
@@ -7580,9 +7585,13 @@ std::unique_ptr<OrtSession> Qwen4GraphModel::CreateTargetSession(OrtEnv& ort_env
   }
   // Read the graph once and load the session from those bytes, so a file replaced after the session loaded cannot
   // change the setting this session runs with.
-  const auto bytes = ReadQwen4ModelFileBytes(std::filesystem::path{config_->config_path.string()} / filename);
+  // An ORT-format session created with session.use_ort_model_bytes_directly=1 borrows these bytes, so they are kept in
+  // target_model_bytes_ for the session's lifetime. Moving the vector keeps its buffer address. The previous target
+  // session (if any) is destroyed before recreation, so replacing the previous bytes cannot strand a live session.
+  auto bytes = ReadQwen4ModelFileBytes(std::filesystem::path{config_->config_path.string()} / filename);
   auto session = CreateSession(ort_env, filename, session_options_.get(), is_session_recreation, bytes);
   target_commit_uses_active_rows_ = Qwen4OnnxPrefixCommitUsesActiveRows(std::span<const std::byte>{bytes});
+  target_model_bytes_ = std::move(bytes);
   return session;
 }
 

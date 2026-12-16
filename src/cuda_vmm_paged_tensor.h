@@ -323,8 +323,7 @@ class ElasticKvMoeCoordinator {
 
   static std::shared_ptr<ElasticKvMoeCoordinator> ForDevice(DeviceInterface* device) {
     if (!device) return nullptr;
-    static std::mutex reg_mu;
-    static std::unordered_map<DeviceInterface*, std::weak_ptr<ElasticKvMoeCoordinator>> reg;
+    auto& [reg_mu, reg] = CoordinatorRegistry();
     std::lock_guard<std::mutex> lk(reg_mu);
     if (auto existing = reg[device].lock()) {
       return existing;
@@ -337,11 +336,30 @@ class ElasticKvMoeCoordinator {
     return created;
   }
 
-  // Device teardown: the device's pages are gone, so nothing retained remains to account for.
+  // Device teardown: the device's pages are gone, so nothing retained remains to account for. The state is keyed by
+  // the interface address, so it must be retired before that interface is destroyed and the address can be reused.
   static void ForgetDevice(DeviceInterface* device) noexcept {
+    {
+      auto& [reg_mu, reg] = CoordinatorRegistry();
+      std::lock_guard<std::mutex> lk(reg_mu);
+      reg.erase(device);
+    }
     auto& retained = RetainedReclaimRegistry();
     std::lock_guard<std::mutex> lk(retained.mu);
     retained.bytes.erase(device);
+  }
+
+  // Process-level teardown (OgaShutdown / OrtGlobals destruction) destroys every device interface, so all per-device
+  // state is retired. A later init starts from a clean registry even if a new interface reuses an old address.
+  static void ForgetAllDevices() noexcept {
+    {
+      auto& [reg_mu, reg] = CoordinatorRegistry();
+      std::lock_guard<std::mutex> lk(reg_mu);
+      reg.clear();
+    }
+    auto& retained = RetainedReclaimRegistry();
+    std::lock_guard<std::mutex> lk(retained.mu);
+    retained.bytes.clear();
   }
 
   void RegisterPool(const void* pool_owner, bool reclaim_required = false,
@@ -610,6 +628,12 @@ class ElasticKvMoeCoordinator {
   static RetainedReclaimState& RetainedReclaimRegistry() noexcept {
     static RetainedReclaimState state;
     return state;
+  }
+
+  using CoordinatorMap = std::unordered_map<const DeviceInterface*, std::weak_ptr<ElasticKvMoeCoordinator>>;
+  static std::pair<std::mutex, CoordinatorMap>& CoordinatorRegistry() noexcept {
+    static std::pair<std::mutex, CoordinatorMap> registry;
+    return registry;
   }
 
   static uint64_t RetainedReclaimBytes(const DeviceInterface* device) noexcept {

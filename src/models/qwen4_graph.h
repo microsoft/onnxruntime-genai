@@ -1442,6 +1442,9 @@ struct Qwen4GraphModel : Model {
   Qwen4DualGpuSplitPlan split_plan_{};
   std::vector<Qwen4BridgeTensorSpec> bridge_specs_;
   std::vector<std::byte> stage0_model_bytes_, stage1_model_bytes_;
+  // The single-GPU target graph bytes the target session was created from. Declared before session_target_ so it
+  // outlives the session: with session.use_ort_model_bytes_directly=1 an ORT-format session borrows this buffer.
+  std::vector<std::byte> target_model_bytes_;
   std::unique_ptr<Qwen4WeightPool> pool_;
   std::unique_ptr<Qwen4FileMapping> embed_mapping_;
   bool embed_is_int8_{false};

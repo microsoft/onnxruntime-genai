@@ -1835,6 +1835,7 @@ void Model::CreateSessionOptions() {
   bool kv_cache_entries_added = false;
   if (config_->model.decoder.kv_cache.has_value()) {
     const auto kv_entries = BuildKvCacheFormatSessionEntries(*config_);
+    const auto kind_only_entries = KindOnlyKvCacheLayerFormatEntries(*config_);
     auto& target = config_->model.decoder.session_options.config_entries;
     for (const auto& entry : kv_entries) {
       auto it = std::find_if(target.begin(), target.end(),
@@ -1842,6 +1843,8 @@ void Model::CreateSessionOptions() {
       if (it == target.end()) {
         target.push_back(entry);
         kv_cache_entries_added = true;
+        if (const auto kind_only = kind_only_entries.find(entry.first); kind_only != kind_only_entries.end())
+          kv_cache_kind_only_layer_entries_.insert(*kind_only);
       }
     }
   }
@@ -1943,7 +1946,8 @@ std::unique_ptr<OrtSession> Model::CreateSession(OrtEnv& ort_env, const std::str
       model_filename == config_->model.decoder.filename) {
     SessionInfo decoder_session_info;
     decoder_session_info.Add(*session);
-    ValidateEffectiveKvCacheLayouts(*config_, decoder_session_info, PagedKeyValueLayerIds(*config_), *session_options);
+    ValidateEffectiveKvCacheLayouts(*config_, decoder_session_info, PagedKeyValueLayerIds(*config_), *session_options,
+                                    kv_cache_kind_only_layer_entries_);
   }
 
   return session;

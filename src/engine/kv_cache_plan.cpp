@@ -276,6 +276,23 @@ std::vector<Config::NamedString> BuildKvCacheFormatSessionEntries(const Config& 
   return entries;
 }
 
+std::unordered_map<std::string, std::string> KindOnlyKvCacheLayerFormatEntries(const Config& config) {
+  std::unordered_map<std::string, std::string> entries;
+  if (!config.model.decoder.kv_cache.has_value() || config.model.decoder.kv_cache->format.overrides.empty()) {
+    return entries;
+  }
+  const KvCacheFormatPair global = ResolveGlobalKvFormat(config);
+  const std::set<int> sliding = SlidingLayers(config);
+  for (int lid : PagedKeyValueLayerIds(config)) {
+    const bool is_sliding = sliding.count(lid) > 0;
+    const auto* ov = FindKvFormatOverride(config, lid, is_sliding);
+    if (ov == nullptr || std::find(ov->layers.begin(), ov->layers.end(), lid) != ov->layers.end()) continue;
+    entries.emplace("session.kv_cache.layer_format." + FormatKeyInputName(config.model.decoder.inputs.past_key_names, lid),
+                    onnxruntime::kv_cache::KvFormatPairToString(ResolveLayerKvFormat(config, lid, is_sliding, global)));
+  }
+  return entries;
+}
+
 void ValidateEffectiveKvCacheLayouts(const Config& config, const ModelStateMetadata& metadata) {
   ValidateEffectiveKvCacheLayouts(config, metadata, PagedKeyValueLayerIds(config));
 }
@@ -340,7 +357,8 @@ bool HasStrictKvCacheSessionEntry(const OrtSessionOptions& session_options, cons
 
 void ValidateEffectiveKvCacheLayouts(const Config& config, const ModelStateMetadata& metadata,
                                      std::span<const int> layer_ids,
-                                     const OrtSessionOptions& session_options) {
+                                     const OrtSessionOptions& session_options,
+                                     const std::unordered_map<std::string, std::string>& kind_only_layer_entries) {
   if (!IsStrictKvCacheEnabled(session_options)) return;
 
   KvCacheFormatPair global;
@@ -370,19 +388,19 @@ void ValidateEffectiveKvCacheLayouts(const Config& config, const ModelStateMetad
   ApplySide(v_side, "v", global.v);
 
   const auto& decoder = config.model.decoder;
-  const std::set<int> sliding = SlidingLayers(config);
   for (const int lid : layer_ids) {
     const std::string key_name = FormatKeyInputName(decoder.inputs.past_key_names, lid);
     const std::string val_name = FormatKeyInputName(decoder.inputs.past_value_names, lid);
     KvCacheFormatPair pair = global;
-    const auto layer_entry = TryGetSessionConfigEntry(session_options, "session.kv_cache.layer_format." + key_name);
+    const std::string layer_key = "session.kv_cache.layer_format." + key_name;
+    const auto layer_entry = TryGetSessionConfigEntry(session_options, layer_key);
     const bool has_layer_entry = layer_entry.has_value() && !layer_entry->empty();
-    // BuildKvCacheFormatSessionEntries also writes per-layer entries for layers matched only by a
-    // `kind` rule; those layers were not named, so a session without their cache inputs stays valid.
-    const auto* config_override = FindKvFormatOverride(config, lid, sliding.count(lid) > 0);
-    const bool selected_by_kind_only =
-        config_override != nullptr &&
-        std::find(config_override->layers.begin(), config_override->layers.end(), lid) == config_override->layers.end();
+    // BuildKvCacheFormatSessionEntries also writes per-layer entries for layers matched only by a `kind` rule; those
+    // layers were not named, so a session without their cache inputs stays valid. A layer entry the config supplied
+    // directly (or with another value) names its layer, even when a `kind` rule also matches it.
+    const auto generated = kind_only_layer_entries.find(layer_key);
+    const bool selected_by_kind_only = generated != kind_only_layer_entries.end() && has_layer_entry &&
+                                       *layer_entry == generated->second;
     const bool explicitly_selected = has_layer_entry && !selected_by_kind_only;
     if (has_layer_entry) {
       if (!onnxruntime::kv_cache::ParseKvFormatPair(*layer_entry, pair, err)) {

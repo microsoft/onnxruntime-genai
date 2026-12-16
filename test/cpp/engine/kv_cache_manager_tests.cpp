@@ -291,13 +291,23 @@ TEST(KvCachePlanTest, StrictFormatChecksTheLayoutTheSessionDeclares) {
 }
 
 TEST(KvCachePlanTest, SessionEntriesRequireCacheInputsOnlyForNamedLayers) {
-  const auto session_error = [](const Config& cfg, const FakeKvMetadata& metadata) {
+  const auto session_error = [](const Config& cfg, const FakeKvMetadata& metadata,
+                                const std::vector<Config::NamedString>& user_entries = {}) {
     auto options = OrtSessionOptions::Create();
-    for (const auto& [key, value] : BuildKvCacheFormatSessionEntries(cfg)) {
+    // Like Model::CreateSessionOptions: config-supplied entries win, and only the entries GenAI adds itself can be
+    // kind-only.
+    std::unordered_map<std::string, std::string> kind_only;
+    const auto generated_kind_only = KindOnlyKvCacheLayerFormatEntries(cfg);
+    for (const auto& [key, value] : user_entries) {
       options->AddConfigEntry(key.c_str(), value.c_str());
     }
+    for (const auto& [key, value] : BuildKvCacheFormatSessionEntries(cfg)) {
+      if (options->HasConfigEntry(key.c_str())) continue;
+      options->AddConfigEntry(key.c_str(), value.c_str());
+      if (const auto it = generated_kind_only.find(key); it != generated_kind_only.end()) kind_only.insert(*it);
+    }
     try {
-      ValidateEffectiveKvCacheLayouts(cfg, metadata, PagedKeyValueLayerIds(cfg), *options);
+      ValidateEffectiveKvCacheLayouts(cfg, metadata, PagedKeyValueLayerIds(cfg), *options, kind_only);
     } catch (const std::runtime_error& error) {
       return std::string{error.what()};
     }
@@ -311,6 +321,14 @@ TEST(KvCachePlanTest, SessionEntriesRequireCacheInputsOnlyForNamedLayers) {
   cfg.model.decoder.kv_cache->format.overrides = {MakeOverride({}, "full")};
   cfg.model.decoder.kv_cache->format.overrides[0].preset = "k8v4";
   EXPECT_EQ(session_error(cfg, layer0_only), "");
+
+  // A layer entry the config supplies directly names its layer, even with the value the kind rule would write.
+  const auto kind_entries = KindOnlyKvCacheLayerFormatEntries(cfg);
+  const auto layer1_entry = kind_entries.find("session.kv_cache.layer_format.past_key_values.1.key");
+  ASSERT_NE(layer1_entry, kind_entries.end());
+  EXPECT_NE(session_error(cfg, layer0_only, {{layer1_entry->first, layer1_entry->second}})
+                .find("selects layer 1, but the decoder session has no KV cache input"),
+            std::string::npos);
 
   // Naming layer 1 still requires its cache input.
   cfg.model.decoder.kv_cache->format.overrides = {MakeOverride({0, 1})};
