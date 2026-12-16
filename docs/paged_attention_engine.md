@@ -1075,8 +1075,10 @@ tree in a single target pass. UBTree verification is enabled either when `Reques
 stages an explicit tree (`tokens`, topological `parent_ids` with root `-1` at node `0`, positive
 child `depths`, and optional per-node `TargetTokenSelection` distributions for sampled ratio
 verification) or automatically when `model.dflash2.tree_budget > 0` builds a top-scoring supertree
-from the DFlash 2 candidate lattice (`BuildUbTreeProposal` for greedy turns,
-`SampleUbTreeProposal` for sampled turns).
+from the DFlash 2 candidate lattice. Greedy turns and sampled turns in `greedy_path` mode use
+a deterministic tree from `BuildUbTreeProposal`. Sampled turns in `lattice` mode use
+`SampleUbTreeProposal` for a stochastic tree when sampled UBTree proposals are enabled.
+These are tree proposal modes, distinct from the linear DFlash 2 paths below.
 
 Target verification requires the decoder graph to expose the `int32[total_tokens]`
 `model.decoder.inputs.tree_parent_ids` tensor (`-1` at a tree root, `0..W-2` for intra-request
@@ -1086,6 +1088,13 @@ falling back to linear prefix semantics. Each request's verification tree is bou
 **32 packed nodes** (`kMaxDraftTokensPerStep + 1`: the request's mandatory anchor token at node `0`
 plus up to 31 draft nodes), matching the 32-bit ancestor-mask capacity of the CUDA tree attention,
 causal-conv, and GatedDeltaNet kernels.
+The effective draft limit is also at most `state_update_capacity - 1` for fixed-state targets
+and at most the paged KV per-request query limit minus one when that limit is nonzero. Both
+limits count the mandatory anchor in the target query.
+
+With CUDA GatedDeltaNet kernels that select tree mode whenever `tree_parent_ids` is bound,
+tree-enabled hybrid targets use sequential recurrence even for linear prefill rows and do not
+use the chunked GatedDeltaNet prefill path.
 
 Verification walks from root node `0` down child edges (`parent_ids[child] == cur`), accepting
 matching greedy children or performing multi-draft residual rejection sampling across sibling

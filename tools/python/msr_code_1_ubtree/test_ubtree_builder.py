@@ -556,6 +556,18 @@ def test_exl3_package_adopts_matmul_packed_head_per_decoder_dtype(tmp_path) -> N
     assert _matching_profiles(cfg["runtime_profiles"], 34 * GIB) == ["30-to-less-than-40-gib"]
 
 
+def test_target_without_shared_embedding_is_rejected(tmp_path) -> None:
+    src = tmp_path / "src"
+    _write_target_package(src)
+    config_path = src / "genai_config.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    del config["model"]["embedding"]
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+
+    with pytest.raises(ValueError, match=r"UBTree requires model\.embedding\.filename"):
+        inspect_target_package(src)
+
+
 def test_multimodal_target_is_rejected_before_output(tmp_path, monkeypatch) -> None:
     src = tmp_path / "src"
     _write_target_package(src, model_extra={"vision": {"filename": "vision.onnx"}})

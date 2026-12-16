@@ -735,6 +735,12 @@ def test_webgpu_accepts_compact_state_updates(monkeypatch, capacity):
     assert options["state_update_capacity"] == int(capacity)
 
 
+def test_webgpu_rejects_compact_state_capacity_above_eight(monkeypatch):
+    options = {"use_paged_attention": "true", "num_blocks": "8", "state_update_capacity": "9"}
+    with pytest.raises(ValueError, match="0 through 8"):
+        _run_check_extra_options(monkeypatch, options, precision="fp16", execution_provider="webgpu")
+
+
 def test_webgpu_allows_disabled_compact_state_updates(monkeypatch):
     options = {"use_paged_attention": "true", "num_blocks": "8", "state_update_capacity": "0"}
 
