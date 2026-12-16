@@ -398,7 +398,7 @@ fs_std::path WriteIncompleteBlockDrafterConfig() {
 // placeholder block for the next step to observe. Each step offers `top_k` candidates, the reported
 // token first and zeros after it, with uniform scores unless calibration is requested.
 fs_std::path WriteAnchorRowIndexDrafterModel(int64_t block_size = 4, int64_t top_k = 2,
-                                             bool calibrated_scores = false) {
+                                             bool calibrated_scores = false, fs_std::path root = {}) {
   auto varint = [](uint64_t v) {
     std::string out;
     while (v >= 0x80u) {
@@ -558,12 +558,13 @@ fs_std::path WriteAnchorRowIndexDrafterModel(int64_t block_size = 4, int64_t top
   }
 
   const std::string model_bytes = vf(1, 8) + bf(7, graph) + bf(8, bf(1, "") + vf(2, 17));
-  const auto root = fs_std::temp_directory_path() /
-                    ("ortgenai_dflash_anchor_drafter_b" + std::to_string(block_size) + "_k" +
-                     std::to_string(top_k) + (calibrated_scores ? "_calibrated" : ""));
-  std::error_code error;
-  fs_std::remove_all(root, error);
-  fs_std::create_directories(root);
+  if (root.empty()) {
+    root = fs_std::temp_directory_path() /
+           ("ortgenai_dflash_anchor_drafter_b" + std::to_string(block_size) + "_k" + std::to_string(top_k));
+    std::error_code error;
+    fs_std::remove_all(root, error);
+    fs_std::create_directories(root);
+  }
   std::ofstream out(root / "dflash2_anchor.onnx", std::ios::binary);
   out.write(model_bytes.data(), static_cast<std::streamsize>(model_bytes.size()));
   return root;
@@ -4109,15 +4110,20 @@ TEST(Dflash2ConfigTest, ProposalsKeepEveryDraftUnlessTheFeedOptsIntoAdaptiveWidt
 }
 
 TEST(Dflash2ConfigTest, AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold) {
-  bool expect_override = false;
-  if (const char* override = std::getenv("ORTGENAI_DFLASH2_ADAPTIVE_GAMMA")) {
-    const float gamma = std::strtof(override, nullptr);
-    if (gamma > 0.1f && gamma < 10.0f) {
-      if (gamma != 1.25f) GTEST_SKIP() << "This test covers the default and the 1.25 runtime override.";
-      expect_override = true;
-    }
+  const char* mode = std::getenv("ORTGENAI_TEST_DFLASH2_GAMMA_MODE");
+  if (!mode) {
+    GTEST_SKIP() << "Run the default and override CTests to configure the process environment.";
   }
-  const auto root = WriteAnchorRowIndexDrafterModel(8, 8, /*calibrated_scores=*/true);
+  const bool expect_override = std::string_view{mode} == "override";
+  ASSERT_TRUE(expect_override || std::string_view{mode} == "default");
+  const char* override = std::getenv("ORTGENAI_DFLASH2_ADAPTIVE_GAMMA");
+  if (expect_override) {
+    ASSERT_STREQ(override, "1.25");
+  } else {
+    ASSERT_EQ(override, nullptr);
+  }
+  ScopedSnapshotDirectory directory{"ortgenai-dflash-gamma"};
+  const auto root = WriteAnchorRowIndexDrafterModel(8, 8, /*calibrated_scores=*/true, directory.Path());
   auto config = MakeDflash2Config();
   config.config_path = fs::path{root.string()};
   config.model.context_length = 32768;

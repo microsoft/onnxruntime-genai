@@ -471,10 +471,17 @@ endif()
 add_test(NAME EngineUnitTests COMMAND engine_unit_tests)
 set_tests_properties(EngineUnitTests PROPERTIES LABELS "engine;unit")
 
-add_test(NAME DFlash2AdaptiveGammaOverride
-    COMMAND engine_unit_tests --gtest_filter=Dflash2ConfigTest.AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold)
+foreach(mode IN ITEMS Default Override)
+  string(TOLOWER "${mode}" gamma_mode)
+  add_test(NAME DFlash2AdaptiveGamma${mode}
+      COMMAND engine_unit_tests --gtest_filter=Dflash2ConfigTest.AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold)
+  set_tests_properties(DFlash2AdaptiveGamma${mode} PROPERTIES
+      LABELS "engine;unit"
+      ENVIRONMENT "ORTGENAI_TEST_DFLASH2_GAMMA_MODE=${gamma_mode}"
+      FAIL_REGULAR_EXPRESSION "\\[  SKIPPED \\]"
+  )
+endforeach()
+set_tests_properties(DFlash2AdaptiveGammaDefault PROPERTIES
+    ENVIRONMENT_MODIFICATION "ORTGENAI_DFLASH2_ADAPTIVE_GAMMA=unset:")
 set_tests_properties(DFlash2AdaptiveGammaOverride PROPERTIES
-    LABELS "engine;unit"
-    ENVIRONMENT "ORTGENAI_DFLASH2_ADAPTIVE_GAMMA=1.25"
-)
-set_tests_properties(EngineUnitTests DFlash2AdaptiveGammaOverride PROPERTIES RESOURCE_LOCK dflash2_calibration_fixture)
+    ENVIRONMENT_MODIFICATION "ORTGENAI_DFLASH2_ADAPTIVE_GAMMA=set:1.25")
