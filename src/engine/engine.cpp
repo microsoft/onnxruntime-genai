@@ -1675,7 +1675,8 @@ uint64_t Engine::AdmitTurn(const std::shared_ptr<Request>& request, std::span<co
        (policy.repetition_penalty != 1.0f || policy.no_repeat_ngram_size != 0)) ||
       (!backend_capabilities_.supports_min_generated_tokens && policy.min_generated_tokens != 0) ||
       (!backend_capabilities_.supports_guidance &&
-       (!options.guidance_type.empty() || !options.guidance_data.empty() || options.delimited_guidance))) {
+       (!options.guidance_type.empty() || !options.guidance_data.empty() || options.delimited_guidance ||
+        options.guidance_fast_forward))) {
     throw std::runtime_error("The selected execution backend does not support the requested turn policy.");
   }
   // Static batching completes generation through a non-transactional path (RunStatic) that cannot
