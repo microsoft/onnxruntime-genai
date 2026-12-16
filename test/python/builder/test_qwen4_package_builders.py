@@ -3003,7 +3003,9 @@ def test_offline_bank_reuse_preserves_fingerprints_and_rejects_unverifiable_chec
 ):
     gb, pkg = builders.gb, builders.pkg
     hf_dir, df_dir = write_qwen4_checkpoint_configs(tmp_path)
-    arch = gb.TargetArchSpec.from_hf_dir(hf_dir, df_dir)
+    arch = dataclasses.replace(
+        gb.TargetArchSpec.from_hf_dir(hf_dir, df_dir), num_experts=8, hidden_size=64, moe_intermediate_size=64
+    )
     df_arch = gb.DFlashArchSpec.from_hf_dir(df_dir)
     bank, locs = _qwen4_bank_dir(gb, tmp_path, arch, df_arch)
     kernels = bytes(2 * df_arch.hidden_size)
@@ -3085,6 +3087,9 @@ def test_offline_bank_reuse_preserves_fingerprints_and_rejects_unverifiable_chec
     # Well-formed tensors the checkpoint reader cannot decode (F16, or FP8 without its scale) fail as well.
     f16_header = json.dumps({"weight": {"dtype": "F16", "shape": [8], "data_offsets": [0, 16]}}).encode()
     fp8_header = json.dumps({"weight": {"dtype": "F8_E4M3", "shape": [16], "data_offsets": [0, 16]}}).encode()
+    unindexed_scale = json.loads(fp8_header)
+    unindexed_scale["weight_scale_inv"] = {"dtype": "F32", "shape": [1], "data_offsets": [16, 20]}
+    unindexed_scale_header = json.dumps(unindexed_scale).encode()
     for broken in (
         b"",
         full_shard[:-1],
@@ -3092,6 +3097,7 @@ def test_offline_bank_reuse_preserves_fingerprints_and_rejects_unverifiable_chec
         struct.pack("<Q", len(short_header)) + short_header + b"\x00" * 16,
         struct.pack("<Q", len(f16_header)) + f16_header + b"\x00" * 16,
         struct.pack("<Q", len(fp8_header)) + fp8_header + b"\x00" * 16,
+        struct.pack("<Q", len(unindexed_scale_header)) + unindexed_scale_header + b"\x00" * 20,
     ):
         (df_dir / "shard.safetensors").write_bytes(broken)
         with pytest.raises(ValueError, match=r"Cannot verify checkpoint supplied with --dflash-dir"):
@@ -3113,12 +3119,17 @@ def test_offline_bank_reuse_preserves_fingerprints_and_rejects_unverifiable_chec
         pkg.main(pool_argv)
     (shared / "bank_metadata.json").write_text(json.dumps({"checkpoint_fingerprint": "recorded-target"}))
     assert pkg.main(pool_argv) == 0
+    published = snapshot(tmp_path / "offline_pool")
+    (shared / "bank_metadata.json").write_text(json.dumps({"checkpoint_fingerprint": "other-target"}))
+    with pytest.raises(FileNotFoundError, match="Pass --hf-dir"):
+        pkg.main(pool_argv)
+    assert snapshot(tmp_path / "offline_pool") == published
+    (shared / "bank_metadata.json").write_text(json.dumps({"checkpoint_fingerprint": "recorded-target"}))
     # A legacy reused target records no fingerprint, so no shared-pool bank can be verified against it. The missing banks
     # (INT4, or the INT3/INT2 ones of another recipe) are rejected before the previously published package is reset.
     legacy_meta = json.loads((bank / "bank_metadata.json").read_text())
     legacy_meta.pop("checkpoint_fingerprint")
     (bank / "bank_metadata.json").write_text(json.dumps(legacy_meta))
-    published = snapshot(tmp_path / "offline_pool")
     with pytest.raises(FileNotFoundError, match="records no target checkpoint fingerprint"):
         pkg.main(pool_argv)
     with pytest.raises(FileNotFoundError, match=r"Missing QMoE bank files .*int2.*records no target"):

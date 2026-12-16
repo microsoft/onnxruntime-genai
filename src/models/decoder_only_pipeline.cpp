@@ -27,7 +27,15 @@ void DecoderOnlyPipelineModel::ValidateStageKvCacheLayout(const Config::Model::D
     }
   }
   if (owned_layers.empty()) return;
-  ValidateEffectiveKvCacheLayouts(*config_, stage_info, owned_layers, *options, kv_cache_kind_only_layer_entries_);
+  auto generated_entries = kv_cache_kind_only_layer_entries_;
+  if (stage.session_options) {
+    if (!stage.inherit_session_options) {
+      generated_entries.clear();
+    } else {
+      for (const auto& entry : stage.session_options->config_entries) generated_entries.erase(entry.first);
+    }
+  }
+  ValidateEffectiveKvCacheLayouts(*config_, stage_info, owned_layers, *options, generated_entries);
 }
 
 DecoderOnlyPipelineModel::DecoderOnlyPipelineModel(std::unique_ptr<Config> config, OrtEnv& ort_env)

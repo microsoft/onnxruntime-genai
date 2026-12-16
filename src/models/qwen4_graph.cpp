@@ -7283,10 +7283,19 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
 
     // An explicitly configured external-initializers folder takes precedence, as in the single-session path
     // (Model::CreateSession); the split graph's own directory is only the default.
-    const std::string ext_folder = Qwen4SplitExternalInitializersFolder(root, target_filename).string();
+    constexpr const char* ext_folder_key = "session.model_external_initializers_file_folder_path";
+    const auto& config_entries = config_->model.decoder.session_options.config_entries;
+    const auto configured_folder = std::find_if(config_entries.rbegin(), config_entries.rend(),
+                                                [=](const auto& entry) { return entry.first == ext_folder_key; });
+    std::string ext_folder;
+    if (configured_folder == config_entries.rend()) {
+      ext_folder = Qwen4SplitExternalInitializersFolder(root, target_filename).string();
+    } else if (!configured_folder->second.empty()) {
+      ext_folder = config_->ResolvePath(configured_folder->second).string();
+    }
     for (OrtSessionOptions* stage_options : {stage0_session_options_.get(), session_options_.get()}) {
-      if (!stage_options->HasConfigEntry("session.model_external_initializers_file_folder_path"))
-        stage_options->AddConfigEntry("session.model_external_initializers_file_folder_path", ext_folder.c_str());
+      if (!stage_options->HasConfigEntry(ext_folder_key))
+        stage_options->AddConfigEntry(ext_folder_key, ext_folder.c_str());
     }
 
     AddGgufInitializers(*stage0_session_options_, &s0_init_set);

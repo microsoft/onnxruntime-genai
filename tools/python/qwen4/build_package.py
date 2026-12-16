@@ -3038,7 +3038,9 @@ _READABLE_SAFETENSORS_DTYPES = frozenset(("BF16", "F32", "I64"))
 _FP8_SCALE_DTYPES = frozenset(("BF16", "F32"))
 
 
-def _check_readable_dtype(shard: str, name: str, dtype: str, weight_map: dict[str, str], dtypes: dict[str, str]) -> None:
+def _check_readable_dtype(
+    shard: str, name: str, dtype: str, weight_map: dict[str, str], dtypes: dict[str, str]
+) -> None:
     """Raise ValueError unless `HFCheckpointReader.read_tensor` can decode the tensor `name`."""
     if dtype == "F8_E4M3":
         scale = dtypes.get(f"{name}_scale_inv")
@@ -3050,7 +3052,9 @@ def _check_readable_dtype(shard: str, name: str, dtype: str, weight_map: dict[st
         if dtype not in _FP8_SCALE_DTYPES:
             raise ValueError(f"checkpoint shard {shard}: {name} has unsupported dtype {dtype!r}")
     elif dtype not in _READABLE_SAFETENSORS_DTYPES:
-        raise ValueError(f"checkpoint shard {shard}: {name} has dtype {dtype!r}, which the checkpoint reader cannot load")
+        raise ValueError(
+            f"checkpoint shard {shard}: {name} has dtype {dtype!r}, which the checkpoint reader cannot load"
+        )
 
 
 def _requested_checkpoint_fingerprint(path: Path | None, flag: str) -> str | None:
@@ -3074,16 +3078,14 @@ def _requested_checkpoint_fingerprint(path: Path | None, flag: str) -> str | Non
                     continue
                 _check_safetensors_entry(shard, name, info, base_off, size)
             headers[shard] = header
-        dtypes = {
-            name: info["dtype"] for header in headers.values() for name, info in header.items() if name != "__metadata__"
-        }
+        missing = sorted(name for name, shard in reader.weight_map.items() if name not in headers[shard])
+        if missing:
+            raise ValueError(f"checkpoint index names tensors missing from their shards: {', '.join(missing[:5])}")
+        dtypes = {name: headers[shard][name]["dtype"] for name, shard in reader.weight_map.items()}
         for shard, header in headers.items():
             for name, info in header.items():
                 if name != "__metadata__":
                     _check_readable_dtype(shard, name, info["dtype"], reader.weight_map, dtypes)
-        missing = sorted(name for name, shard in reader.weight_map.items() if name not in reader._get_header(shard)[1])
-        if missing:
-            raise ValueError(f"checkpoint index names tensors missing from their shards: {', '.join(missing[:5])}")
         return reader.checkpoint_fingerprint()
     except (OSError, ValueError, KeyError, TypeError, struct.error) as error:
         raise ValueError(f"Cannot verify checkpoint supplied with {flag}: {path}: {error}") from error
@@ -3730,10 +3732,31 @@ def build_rc5_package(
     )
 
     def _require_offline_banks(num_layers: int, num_experts: int, hidden_size: int, inter_size: int) -> None:
-        # Without a verifiable pool the banks can only come from the reused / base packages, and nothing can quantize
-        # replacements, so a missing bank must fail before the previous package is reset.
-        if not pool_unverifiable:
+        # Nothing can quantize replacements in offline mode, so check every eligible source before resetting output.
+        if hf_dir is not None:
             return
+        candidates = [*bank_search_dirs, *pool_candidates]
+        hint = (
+            unverifiable_pool_hint
+            if pool_unverifiable
+            else f"No compatible banks in {candidates}. Pass --hf-dir to quantize them from the checkpoint."
+        )
+
+        def has_bank(w: str, s: str, w_sz: int, s_sz: int, meta: dict) -> bool:
+            return any(
+                _is_valid_qmoe_bank_pair(
+                    d,
+                    w,
+                    s,
+                    w_sz,
+                    s_sz,
+                    req_meta=meta,
+                    req_ckpt_fp=req_ckpt_fp,
+                    require_fp=(d == effective_pool_dir and req_ckpt_fp is not None),
+                )
+                for d in candidates
+            )
+
         if needs_int4:
             w_sz, s_sz = _int4_bank_sizes(num_layers, num_experts, hidden_size, inter_size, bs4)
             meta = _int4_bank_meta_entry(
@@ -3746,11 +3769,8 @@ def build_rc5_package(
                 exp_s_sz=s_sz,
                 ckpt_fp=req_ckpt_fp,
             )
-            if not any(
-                _is_valid_qmoe_bank_pair(d, "qmoe_int4.data", "qmoe_scales.data", w_sz, s_sz, req_meta=meta)
-                for d in bank_search_dirs
-            ):
-                raise FileNotFoundError(f"Missing qmoe_int4.data / qmoe_scales.data: {unverifiable_pool_hint}")
+            if not has_bank("qmoe_int4.data", "qmoe_scales.data", w_sz, s_sz, meta):
+                raise FileNotFoundError(f"Missing qmoe_int4.data / qmoe_scales.data: {hint}")
         specs = _lowbit_bank_specs(
             int3=needs_int3,
             int2=needs_int2,
@@ -3763,21 +3783,17 @@ def build_rc5_package(
         missing = [
             spec
             for spec in specs
-            if not any(
-                _is_valid_qmoe_bank_pair(
-                    d,
-                    spec[5],
-                    spec[6],
-                    num_layers * int(np.prod(spec[7])),
-                    num_layers * int(np.prod(spec[8])) * 2,
-                    req_meta=_lowbit_bank_meta_entry(spec, num_layers=num_layers, ckpt_fp=req_ckpt_fp),
-                )
-                for d in bank_search_dirs
+            if not has_bank(
+                spec[5],
+                spec[6],
+                num_layers * int(np.prod(spec[7])),
+                num_layers * int(np.prod(spec[8])) * 2,
+                _lowbit_bank_meta_entry(spec, num_layers=num_layers, ckpt_fp=req_ckpt_fp),
             )
         ]
         if missing:
             missing_names = sorted({spec[5] for spec in missing} | {spec[6] for spec in missing})
-            raise FileNotFoundError(f"Missing QMoE bank files {missing_names}: {unverifiable_pool_hint}")
+            raise FileNotFoundError(f"Missing QMoE bank files {missing_names}: {hint}")
 
     if base_pkg_resolved is not None:
         arch, dflash_arch = _recover_base_pkg_arch(base_pkg_resolved, model, hf_dir, dflash_dir)

@@ -56,9 +56,11 @@ class ScopedEnvVar {
 };
 
 struct FakeVmmDevice final : DeviceInterface {
+  explicit FakeVmmDevice(int ordinal = 0) : ordinal_{ordinal} {}
   ~FakeVmmDevice() { ElasticKvMoeCoordinator::ForgetDevice(this); }
   DeviceType GetType() const override { return DeviceType::CUDA; }
-  int GetDeviceId(const ProviderOptions*) override { return 0; }
+  int GetDeviceId(const ProviderOptions*) override { return ordinal_; }
+  const int ordinal_;
   void InitOrt(const OrtApi&, Ort::Allocator&) override {}
   Ort::Allocator& GetAllocator() override {
     return GetDeviceInterface(DeviceType::CPU)->GetAllocator();
@@ -374,6 +376,8 @@ TEST(VmmPagedTensorTest, ProcessTeardownKeepsRetainedReclaimFloorForReinitialize
     // Production teardown (OrtGlobals destruction) retires every interface's coordinator, but the abandoned pages still
     // occupy the CUDA context, so an interface created after reinitialization keeps their floor.
     ElasticKvMoeCoordinator::ForgetAllDevices();
+    FakeVmmDevice other_gpu(1);
+    EXPECT_EQ(ElasticKvMoeCoordinator::ForDevice(&other_gpu)->CurrentReclaimTargetBytes(), 0u);
     FakeVmmDevice reinitialized;
     EXPECT_EQ(ElasticKvMoeCoordinator::ForDevice(&reinitialized)->CurrentReclaimTargetBytes(), retained_floor);
   }
