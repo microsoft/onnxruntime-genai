@@ -39,6 +39,7 @@ import re
 import shutil
 import struct
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 
@@ -2056,6 +2057,79 @@ def _lowbit_bank_meta_entry(
     return entry
 
 
+def _int4_bank_sizes(num_layers: int, num_experts: int, hidden_size: int, inter_size: int, bs4: int) -> tuple[int, int]:
+    """Return the expected `(qmoe_int4.data, qmoe_scales.data)` byte sizes."""
+    fc1_w = num_experts * hidden_size * (2 * inter_size // 2)
+    fc2_w = num_experts * inter_size * (hidden_size // 2)
+    fc1_s = num_experts * (2 * inter_size) * (hidden_size // bs4) * 2
+    fc2_s = num_experts * hidden_size * (inter_size // bs4) * 2
+    return num_layers * (fc1_w + fc2_w), num_layers * (fc1_s + fc2_s)
+
+
+def _lowbit_bank_specs(
+    *, int3: bool, int2: bool, bs3: int, bs2: int, num_experts: int, hidden_size: int, inter_size: int
+) -> list[tuple[str, int, int, str, bool, str, str, list[int], list[int]]]:
+    """Return the INT3 / INT2 QMoE bank specs (`ensure_qmoe_banks` layout) needed by the requested recipe."""
+    fc1_n, fc1_k = 2 * inter_size, hidden_size
+    fc2_n, fc2_k = hidden_size, inter_size
+    specs: list[tuple[str, int, int, str, bool, str, str, list[int], list[int]]] = []
+    if int3:
+        specs.extend(
+            [
+                (
+                    "fc1",
+                    3,
+                    bs3,
+                    "mse",
+                    False,
+                    f"qmoe_fc1_int3_b{bs3}.data",
+                    f"qmoe_fc1_int3_b{bs3}_scales.data",
+                    [num_experts, fc1_n, fc1_k * 3 // 8],
+                    [num_experts, fc1_n, fc1_k // bs3],
+                ),
+                (
+                    "fc2",
+                    3,
+                    bs3,
+                    "mse",
+                    False,
+                    f"qmoe_fc2_int3_b{bs3}.data",
+                    f"qmoe_fc2_int3_b{bs3}_scales.data",
+                    [num_experts, fc2_n, fc2_k * 3 // 8],
+                    [num_experts, fc2_n, fc2_k // bs3],
+                ),
+            ]
+        )
+    if int2:
+        specs.extend(
+            [
+                (
+                    "fc1",
+                    2,
+                    bs2,
+                    "mse",
+                    True,
+                    f"qmoe_fc1_int2_b{bs2}_sm80.data",
+                    f"qmoe_fc1_int2_b{bs2}_scales.data",
+                    [num_experts, fc1_k, fc1_n // 4],
+                    [num_experts, fc1_n, fc1_k // bs2],
+                ),
+                (
+                    "fc2",
+                    2,
+                    bs2,
+                    "mse",
+                    True,
+                    f"qmoe_fc2_int2_b{bs2}_sm80.data",
+                    f"qmoe_fc2_int2_b{bs2}_scales.data",
+                    [num_experts, fc2_k, fc2_n // 4],
+                    [num_experts, fc2_n, fc2_k // bs2],
+                ),
+            ]
+        )
+    return specs
+
+
 def _is_valid_qmoe_bank_pair(
     cand_dir: Path,
     w_fn: str,
@@ -2959,6 +3033,26 @@ def _check_safetensors_entry(shard: str, name: str, info: dict, base_off: int, s
         )
 
 
+# `HFCheckpointReader.read_tensor` decodes these directly, and F8_E4M3 weights through their BF16/F32 `_scale_inv`.
+_READABLE_SAFETENSORS_DTYPES = frozenset(("BF16", "F32", "I64"))
+_FP8_SCALE_DTYPES = frozenset(("BF16", "F32"))
+
+
+def _check_readable_dtype(shard: str, name: str, dtype: str, weight_map: dict[str, str], dtypes: dict[str, str]) -> None:
+    """Raise ValueError unless `HFCheckpointReader.read_tensor` can decode the tensor `name`."""
+    if dtype == "F8_E4M3":
+        scale = dtypes.get(f"{name}_scale_inv")
+        if scale is None:
+            raise ValueError(f"checkpoint shard {shard}: F8_E4M3 tensor {name} has no {name}_scale_inv")
+        if scale not in _FP8_SCALE_DTYPES:
+            raise ValueError(f"checkpoint shard {shard}: {name}_scale_inv has unsupported dtype {scale!r}")
+    elif name.endswith("_scale_inv") and name[: -len("_scale_inv")] in weight_map:
+        if dtype not in _FP8_SCALE_DTYPES:
+            raise ValueError(f"checkpoint shard {shard}: {name} has unsupported dtype {dtype!r}")
+    elif dtype not in _READABLE_SAFETENSORS_DTYPES:
+        raise ValueError(f"checkpoint shard {shard}: {name} has dtype {dtype!r}, which the checkpoint reader cannot load")
+
+
 def _requested_checkpoint_fingerprint(path: Path | None, flag: str) -> str | None:
     if path is None:
         return None
@@ -2966,18 +3060,27 @@ def _requested_checkpoint_fingerprint(path: Path | None, flag: str) -> str | Non
         reader = HFCheckpointReader(path, require_checkpoint=True)
         if not reader.weight_map:
             raise ValueError("checkpoint has no weights")
+        headers = {}
         for shard in sorted(set(reader.weight_map.values())):
             if not (path / shard).is_file():
                 raise FileNotFoundError(f"missing checkpoint shard {shard}")
             # Validate before anything (bank-reuse fallback included) resets the output: an empty or truncated shard,
-            # or a tensor whose range does not match its dtype and shape, must fail here, not after the previous
-            # package was deleted.
+            # a tensor whose range does not match its dtype and shape, or one the reader cannot decode must fail here,
+            # not after the previous package was deleted.
             size = (path / shard).stat().st_size
             base_off, header = reader._get_header(shard)
             for name, info in header.items():
                 if name == "__metadata__":
                     continue
                 _check_safetensors_entry(shard, name, info, base_off, size)
+            headers[shard] = header
+        dtypes = {
+            name: info["dtype"] for header in headers.values() for name, info in header.items() if name != "__metadata__"
+        }
+        for shard, header in headers.items():
+            for name, info in header.items():
+                if name != "__metadata__":
+                    _check_readable_dtype(shard, name, info["dtype"], reader.weight_map, dtypes)
         missing = sorted(name for name, shard in reader.weight_map.items() if name not in reader._get_header(shard)[1])
         if missing:
             raise ValueError(f"checkpoint index names tensors missing from their shards: {', '.join(missing[:5])}")
@@ -3127,6 +3230,7 @@ def _prepare_procedural_base_assets(
     clean_package: bool = False,
     ple_num_files: int = 1,
     qmoe_layer_count: int | None = None,
+    before_reset: Callable[[gb.TargetArchSpec], None] | None = None,
 ) -> tuple[onnx.ModelProto, Path | None, gb.TargetArchSpec, gb.DFlashArchSpec]:
     """Procedurally build or link non-QMoE `.data` / `ple/` banks and construct `embedding.onnx`, `dflash2.onnx`,
     and the initial target `model.onnx` `ModelProto` directly from `hf_dir` and `dflash_dir`.
@@ -3134,6 +3238,7 @@ def _prepare_procedural_base_assets(
     `linear_bits=None` keeps the projection bit width of reused banks (8 when the banks are built).
     When a checkpoint is omitted during reuse, its recorded fingerprint is carried forward.
     `qmoe_layer_count`, when given, must equal the resolved target layer count before the output is reset.
+    `before_reset`, when given, validates the resolved target architecture before the output is reset.
     """
     req_ckpt_fp = _requested_checkpoint_fingerprint(hf_dir, "--hf-dir")
     req_dflash_fp = _requested_checkpoint_fingerprint(dflash_dir, "--dflash-dir")
@@ -3201,6 +3306,8 @@ def _prepare_procedural_base_assets(
             f"The QMoE recipe covers {qmoe_layer_count} layers but the target has {arch.num_hidden_layers}; "
             "pass --qmoe-xyz / -x -y -z values that sum to the target layer count"
         )
+    if before_reset is not None:
+        before_reset(arch)
     _reset_package_output(out_pkg, provider=not clean_package, ple=ple_num_files != 1)
 
     if can_reuse:
@@ -3602,8 +3709,76 @@ def build_rc5_package(
     procedural_prof: Path | None = None
     if int4_layers is not None and int3_layers is not None and int2_layers is not None:
         requested_layers = len(int4_layers) + len(int3_layers) + len(int2_layers)
+        needs_int4, needs_int3, needs_int2 = bool(int4_layers), bool(int3_layers), bool(int2_layers)
     else:
         requested_layers = x_int4 + y_int3 + z_int2
+        needs_int4, needs_int3, needs_int2 = x_int4 > 0, y_int3 > 0, z_int2 > 0
+
+    bank_search_dirs = [d for d in (base_pkg_resolved, reuse_resolved) if d is not None]
+    default_pool_parent = (base_pkg_resolved or reuse_resolved or out_pkg.resolve()).parent
+    effective_pool_dir = (pool_dir or (default_pool_parent / "_qmoe_lowbit_shared_banks")).resolve()
+    req_ckpt_fp = checkpoint_fingerprint(hf_dir)
+    if req_ckpt_fp is None and reuse_resolved is not None:
+        # Offline reuse keeps the reused package's target weights, so shared-pool banks must match its fingerprint.
+        req_ckpt_fp = _recorded_checkpoint_fingerprint(reuse_resolved, "checkpoint_fingerprint")
+    # A reused target without a recorded fingerprint cannot prove which checkpoint shared-pool banks came from.
+    pool_unverifiable = req_ckpt_fp is None and reuse_resolved is not None
+    pool_candidates = [] if pool_unverifiable else [effective_pool_dir]
+    unverifiable_pool_hint = (
+        f"--reuse-banks-from {reuse_resolved} records no target checkpoint fingerprint, so banks in the shared pool "
+        f"{effective_pool_dir} cannot be verified against its weights. Pass --hf-dir to quantize them from the checkpoint."
+    )
+
+    def _require_offline_banks(num_layers: int, num_experts: int, hidden_size: int, inter_size: int) -> None:
+        # Without a verifiable pool the banks can only come from the reused / base packages, and nothing can quantize
+        # replacements, so a missing bank must fail before the previous package is reset.
+        if not pool_unverifiable:
+            return
+        if needs_int4:
+            w_sz, s_sz = _int4_bank_sizes(num_layers, num_experts, hidden_size, inter_size, bs4)
+            meta = _int4_bank_meta_entry(
+                num_layers=num_layers,
+                num_experts=num_experts,
+                hidden_size=hidden_size,
+                inter_size=inter_size,
+                bs4=bs4,
+                exp_w_sz=w_sz,
+                exp_s_sz=s_sz,
+                ckpt_fp=req_ckpt_fp,
+            )
+            if not any(
+                _is_valid_qmoe_bank_pair(d, "qmoe_int4.data", "qmoe_scales.data", w_sz, s_sz, req_meta=meta)
+                for d in bank_search_dirs
+            ):
+                raise FileNotFoundError(f"Missing qmoe_int4.data / qmoe_scales.data: {unverifiable_pool_hint}")
+        specs = _lowbit_bank_specs(
+            int3=needs_int3,
+            int2=needs_int2,
+            bs3=bs3,
+            bs2=bs2,
+            num_experts=num_experts,
+            hidden_size=hidden_size,
+            inter_size=inter_size,
+        )
+        missing = [
+            spec
+            for spec in specs
+            if not any(
+                _is_valid_qmoe_bank_pair(
+                    d,
+                    spec[5],
+                    spec[6],
+                    num_layers * int(np.prod(spec[7])),
+                    num_layers * int(np.prod(spec[8])) * 2,
+                    req_meta=_lowbit_bank_meta_entry(spec, num_layers=num_layers, ckpt_fp=req_ckpt_fp),
+                )
+                for d in bank_search_dirs
+            )
+        ]
+        if missing:
+            missing_names = sorted({spec[5] for spec in missing} | {spec[6] for spec in missing})
+            raise FileNotFoundError(f"Missing QMoE bank files {missing_names}: {unverifiable_pool_hint}")
+
     if base_pkg_resolved is not None:
         arch, dflash_arch = _recover_base_pkg_arch(base_pkg_resolved, model, hf_dir, dflash_dir)
         if requested_layers != len(qmoe_nodes(model)):
@@ -3614,6 +3789,7 @@ def build_rc5_package(
         ensure_rc5_speculative_prefix_commit(model)
         fused_routers = fuse_router_gate_up_proj(model)
         ensure_unified_dynamic_cache_model(model, 262152, 8259)
+        _require_offline_banks(len(qmoe_nodes(model)), *_infer_qmoe_geometry(model))
         _reset_package_output(out_pkg, provider=not clean_package, ple=(base_pkg_resolved / "ple").exists())
     else:
         model, procedural_prof, arch, dflash_arch = _prepare_procedural_base_assets(
@@ -3630,6 +3806,9 @@ def build_rc5_package(
             clean_package=clean_package,
             ple_num_files=ple_num_files,
             qmoe_layer_count=requested_layers,
+            before_reset=lambda target: _require_offline_banks(
+                target.num_hidden_layers, target.num_experts, target.hidden_size, target.moe_intermediate_size
+            ),
         )
         fused_routers = arch.num_hidden_layers
 
@@ -3654,30 +3833,8 @@ def build_rc5_package(
         )
 
     num_experts, hidden_size, inter_size = _infer_qmoe_geometry(model)
-    fc1_n, fc1_k = 2 * inter_size, hidden_size
-    fc2_n, fc2_k = hidden_size, inter_size
 
-    bank_search_dirs = [d for d in (base_pkg_resolved, reuse_resolved) if d is not None]
-    default_pool_parent = (base_pkg_resolved or reuse_resolved or out_pkg.resolve()).parent
-    effective_pool_dir = (pool_dir or (default_pool_parent / "_qmoe_lowbit_shared_banks")).resolve()
-    req_ckpt_fp = checkpoint_fingerprint(hf_dir)
-    if req_ckpt_fp is None and reuse_resolved is not None:
-        # Offline reuse keeps the reused package's target weights, so shared-pool banks must match its fingerprint.
-        req_ckpt_fp = _recorded_checkpoint_fingerprint(reuse_resolved, "checkpoint_fingerprint")
-    # A reused target without a recorded fingerprint cannot prove which checkpoint shared-pool banks came from.
-    pool_unverifiable = req_ckpt_fp is None and reuse_resolved is not None
-    pool_candidates = [] if pool_unverifiable else [effective_pool_dir]
-    unverifiable_pool_hint = (
-        f"--reuse-banks-from {reuse_resolved} records no target checkpoint fingerprint, so banks in the shared pool "
-        f"{effective_pool_dir} cannot be verified against its weights. Pass --hf-dir to quantize them from the checkpoint."
-    )
-
-    int4_fc1_w_sz = num_experts * hidden_size * (2 * inter_size // 2)
-    int4_fc2_w_sz = num_experts * inter_size * (hidden_size // 2)
-    int4_fc1_s_sz = num_experts * (2 * inter_size) * (hidden_size // bs4) * 2
-    int4_fc2_s_sz = num_experts * hidden_size * (inter_size // bs4) * 2
-    exp_int4_w_sz = num_layers * (int4_fc1_w_sz + int4_fc2_w_sz)
-    exp_int4_s_sz = num_layers * (int4_fc1_s_sz + int4_fc2_s_sz)
+    exp_int4_w_sz, exp_int4_s_sz = _int4_bank_sizes(num_layers, num_experts, hidden_size, inter_size, bs4)
     int4_req_meta = _int4_bank_meta_entry(
         num_layers=num_layers,
         num_experts=num_experts,
@@ -3718,61 +3875,15 @@ def build_rc5_package(
                 ckpt_fp=req_ckpt_fp,
             )
 
-    needed_bank_specs: list[tuple[str, int, int, str, bool, str, str, list[int], list[int]]] = []
-    if layers_3:
-        needed_bank_specs.extend(
-            [
-                (
-                    "fc1",
-                    3,
-                    bs3,
-                    "mse",
-                    False,
-                    f"qmoe_fc1_int3_b{bs3}.data",
-                    f"qmoe_fc1_int3_b{bs3}_scales.data",
-                    [num_experts, fc1_n, fc1_k * 3 // 8],
-                    [num_experts, fc1_n, fc1_k // bs3],
-                ),
-                (
-                    "fc2",
-                    3,
-                    bs3,
-                    "mse",
-                    False,
-                    f"qmoe_fc2_int3_b{bs3}.data",
-                    f"qmoe_fc2_int3_b{bs3}_scales.data",
-                    [num_experts, fc2_n, fc2_k * 3 // 8],
-                    [num_experts, fc2_n, fc2_k // bs3],
-                ),
-            ]
-        )
-    if layers_2:
-        needed_bank_specs.extend(
-            [
-                (
-                    "fc1",
-                    2,
-                    bs2,
-                    "mse",
-                    True,
-                    f"qmoe_fc1_int2_b{bs2}_sm80.data",
-                    f"qmoe_fc1_int2_b{bs2}_scales.data",
-                    [num_experts, fc1_k, fc1_n // 4],
-                    [num_experts, fc1_n, fc1_k // bs2],
-                ),
-                (
-                    "fc2",
-                    2,
-                    bs2,
-                    "mse",
-                    True,
-                    f"qmoe_fc2_int2_b{bs2}_sm80.data",
-                    f"qmoe_fc2_int2_b{bs2}_scales.data",
-                    [num_experts, fc2_k, fc2_n // 4],
-                    [num_experts, fc2_n, fc2_k // bs2],
-                ),
-            ]
-        )
+    needed_bank_specs = _lowbit_bank_specs(
+        int3=bool(layers_3),
+        int2=bool(layers_2),
+        bs3=bs3,
+        bs2=bs2,
+        num_experts=num_experts,
+        hidden_size=hidden_size,
+        inter_size=inter_size,
+    )
 
     if needed_bank_specs:
         missing_in_base = []

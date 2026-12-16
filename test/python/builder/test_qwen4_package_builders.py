@@ -3082,11 +3082,16 @@ def test_offline_bank_reuse_preserves_fingerprints_and_rejects_unverifiable_chec
     other_header = json.dumps({"other": {"dtype": "F32", "shape": [4], "data_offsets": [0, 16]}}).encode()
     # A range whose length disagrees with its dtype and shape is as unreadable as a truncated one.
     short_header = json.dumps({"weight": {"dtype": "F32", "shape": [2], "data_offsets": [0, 16]}}).encode()
+    # Well-formed tensors the checkpoint reader cannot decode (F16, or FP8 without its scale) fail as well.
+    f16_header = json.dumps({"weight": {"dtype": "F16", "shape": [8], "data_offsets": [0, 16]}}).encode()
+    fp8_header = json.dumps({"weight": {"dtype": "F8_E4M3", "shape": [16], "data_offsets": [0, 16]}}).encode()
     for broken in (
         b"",
         full_shard[:-1],
         struct.pack("<Q", len(other_header)) + other_header + b"\x00" * 16,
         struct.pack("<Q", len(short_header)) + short_header + b"\x00" * 16,
+        struct.pack("<Q", len(f16_header)) + f16_header + b"\x00" * 16,
+        struct.pack("<Q", len(fp8_header)) + fp8_header + b"\x00" * 16,
     ):
         (df_dir / "shard.safetensors").write_bytes(broken)
         with pytest.raises(ValueError, match=r"Cannot verify checkpoint supplied with --dflash-dir"):
@@ -3108,12 +3113,17 @@ def test_offline_bank_reuse_preserves_fingerprints_and_rejects_unverifiable_chec
         pkg.main(pool_argv)
     (shared / "bank_metadata.json").write_text(json.dumps({"checkpoint_fingerprint": "recorded-target"}))
     assert pkg.main(pool_argv) == 0
-    # A legacy reused target records no fingerprint, so no shared-pool bank can be verified against it.
+    # A legacy reused target records no fingerprint, so no shared-pool bank can be verified against it. The missing banks
+    # (INT4, or the INT3/INT2 ones of another recipe) are rejected before the previously published package is reset.
     legacy_meta = json.loads((bank / "bank_metadata.json").read_text())
     legacy_meta.pop("checkpoint_fingerprint")
     (bank / "bank_metadata.json").write_text(json.dumps(legacy_meta))
+    published = snapshot(tmp_path / "offline_pool")
     with pytest.raises(FileNotFoundError, match="records no target checkpoint fingerprint"):
         pkg.main(pool_argv)
+    with pytest.raises(FileNotFoundError, match=r"Missing QMoE bank files .*int2.*records no target"):
+        pkg.main([*pool_argv, "--qmoe-xyz", "0,0,40"])
+    assert snapshot(tmp_path / "offline_pool") == published
 
 
 def test_fresh_export_writes_target_and_draft_tables_with_lookahead_rows(builders, tmp_path, monkeypatch):
