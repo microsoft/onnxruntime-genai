@@ -6,6 +6,19 @@
 The source target packages must already be exported for tree verification (model builder options
 ``use_paged_attention=true state_update_capacity=32 tree_verification=true``); this tool checks that
 contract, adds the UBTree drafters, and never edits the target graph or its decoder bindings.
+
+Supported inputs are text-only paged-attention GenAI packages of the 64-layer Qwen3.8-27B target: an INT4
+model-builder package and, optionally, an EXL3 package (for example the output of
+``qwen_3.8_27b/build_package_exl3.py``). Graph filenames come from ``genai_config.json`` (``model.decoder``,
+``model.embedding`` and every runtime-profile overlay), and each graph is linked together with the external-data
+files its own initializers name, after checking that they stay inside the package and cover every tensor's bytes.
+Packages that configure vision, speech or encoder components are rejected before any output is written. The
+drafter KV page size follows each target's ``engine.dynamic_batching.block_size``.
+
+One drafter is exported per activation dtype of the configured decoders (``ubtree.onnx`` for the base decoder,
+``ubtree_<dtype>.onnx`` for another), each adopting its paired decoder's LM head (INT4 ``MatMulNBits`` or EXL3
+``MatMulPacked``). Every drafter keeps its own copy of the head, and ``shared_initializers`` let GenAI bind the
+target's device copy instead of loading it twice.
 """
 
 from __future__ import annotations
@@ -18,8 +31,10 @@ import os
 import shutil
 import sys
 import time
-from pathlib import Path
+from dataclasses import dataclass, field
+from pathlib import Path, PurePosixPath
 
+import numpy as np
 import onnx
 import onnx_ir as ir
 import safetensors.torch as st
@@ -34,6 +49,7 @@ if str(GENAI_PY_MODELS) not in sys.path:
 
 from builders.base import TREE_PARENT_IDS_INPUT_INDEX  # noqa: E402
 from builders.ubtree import UBTreeBuilder  # noqa: E402
+from loaders.component import ComponentModelLoader  # noqa: E402
 from qwen4.package_paths import reject_output_overlap  # noqa: E402
 
 STATE_UPDATE_CAPACITY = 32
@@ -43,6 +59,28 @@ TARGET_EXPORT_HINT = (
     "export the target with the model builder options "
     f"use_paged_attention=true state_update_capacity={STATE_UPDATE_CAPACITY} tree_verification=true"
 )
+# GenAI's default `engine.dynamic_batching.block_size`.
+DEFAULT_PAGED_BLOCK_SIZE = 256
+# Multimodal components whose graphs and processor assets this text-only tool does not export.
+UNSUPPORTED_MODEL_SECTIONS = ("vision", "speech", "encoder")
+REQUIRED_METADATA_FILES = ("tokenizer.json", "tokenizer_config.json")
+OPTIONAL_METADATA_FILES = (
+    "chat_template.jinja",
+    "config.json",
+    "embedding.safetensors",
+    "generation_config.json",
+    "special_tokens_map.json",
+    "exl3_export.json",
+)
+DRAFTER_DTYPES = {
+    TensorProto.FLOAT16: (ir.DataType.FLOAT16, "fp16"),
+    TensorProto.BFLOAT16: (ir.DataType.BFLOAT16, "bf16"),
+}
+GIB = 1 << 30
+# 32 GiB-class GPUs report a little less than 32 GiB in total (an RTX 5090 reports ~31.8 GiB), so the batch-4 tier
+# spans 30 GiB up to, but not including, 34 GiB.
+BATCH4_PROFILE_ID = "32g-batch4"
+BATCH4_TOTAL_MEMORY_BYTES = (30 * GIB, 34 * GIB - 1)
 
 
 def link_or_copy(src: Path, dst: Path) -> None:
@@ -62,40 +100,54 @@ def share_identical_file(path: Path, existing: Path) -> bool:
     return True
 
 
+def package_file(pkg: Path, name: str, label: str) -> Path:
+    """Resolve a config-named package file, refusing names that could leave ``pkg``."""
+    text = str(name)
+    relative = PurePosixPath(text)
+    if (
+        not text
+        or relative.is_absolute()
+        or "\\" in text
+        or ":" in text
+        or any(part in ("", ".", "..") for part in text.split("/"))
+    ):
+        raise ValueError(f"{label} ({name!r}) must be a package-relative path without '.' or '..' parts")
+    path = pkg / text
+    try:
+        path.resolve().relative_to(pkg.resolve())
+    except ValueError as error:
+        raise ValueError(f"{label} ({name!r}) resolves outside {pkg}") from error
+    if not path.is_file():
+        raise FileNotFoundError(f"{label} ({name!r}) does not exist in {pkg}")
+    return path
+
+
+def graph_sidecars(pkg: Path, graph: str) -> list[str]:
+    """Return the package-relative external-data files of ``graph`` after validating every tensor reference.
+
+    The shared component loader rejects absolute, traversing or missing locations and tensor byte ranges that do not
+    fit inside their file.
+    """
+    path = package_file(pkg, graph, "ONNX graph")
+    loader = ComponentModelLoader(path, graph)
+    proto = onnx.load(str(path), load_external_data=False)
+    files = loader.external_data_files(list(loader.iter_external_tensors(proto)))
+    graph_dir = PurePosixPath(graph).parent
+    return sorted((graph_dir / location).as_posix() for location, _ in files)
+
+
+def link_onnx_with_external_data(src_dir: Path, dst_dir: Path, onnx_name: str) -> list[str]:
+    """Link ``onnx_name`` and every validated external-data sidecar it references from ``src_dir`` into ``dst_dir``."""
+    sidecars = graph_sidecars(src_dir, onnx_name)
+    for rel in (onnx_name, *sidecars):
+        dst_file = dst_dir / rel
+        dst_file.parent.mkdir(parents=True, exist_ok=True)
+        link_or_copy(src_dir / rel, dst_file)
+    return sidecars
+
+
 def external_data_info(tensor: onnx.TensorProto) -> dict[str, str]:
     return {entry.key: entry.value for entry in tensor.external_data}
-
-
-def external_data_files(model: onnx.ModelProto) -> set[str]:
-    """Return the external-data locations referenced anywhere in ``model`` (including subgraphs)."""
-    files = set()
-    for tensor in onnx.external_data_helper._get_all_tensors(model):
-        if tensor.data_location == TensorProto.EXTERNAL:
-            location = external_data_info(tensor).get("location")
-            if location:
-                files.add(location)
-    return files
-
-
-def link_onnx_with_external_data(src_dir: Path, dst_dir: Path, onnx_name: str) -> None:
-    """Link ``onnx_name`` and every external-data sidecar it references from ``src_dir`` into ``dst_dir``."""
-    src_onnx = src_dir / onnx_name
-    link_or_copy(src_onnx, dst_dir / onnx_name)
-    for location in sorted(external_data_files(onnx.load(str(src_onnx), load_external_data=False))):
-        src_file = src_dir / location
-        if not src_file.is_file():
-            raise FileNotFoundError(f"{src_onnx}: external data file {location!r} does not exist")
-        dst_file = dst_dir / location
-        dst_file.parent.mkdir(parents=True, exist_ok=True)
-        link_or_copy(src_file, dst_file)
-
-
-def require_external_data_in_package(onnx_path: Path) -> None:
-    """Fail when a saved graph references external data that is missing from its package directory."""
-    model = onnx.load(str(onnx_path), load_external_data=False)
-    missing = sorted(loc for loc in external_data_files(model) if not (onnx_path.parent / loc).is_file())
-    if missing:
-        raise FileNotFoundError(f"{onnx_path}: missing external data files {missing}")
 
 
 def shared_initializer_records(tensors: list[onnx.TensorProto]) -> list[dict]:
@@ -132,48 +184,53 @@ def merge_shared_initializers(existing: list[dict], records: list[dict]) -> list
     return merged
 
 
-def retarget_lm_head(
-    drafter: onnx.ModelProto,
-    drafter_node: onnx.NodeProto,
-    target: onnx.ModelProto,
-    target_node: onnx.NodeProto,
-) -> list[onnx.TensorProto]:
-    """Make ``drafter_node`` run the target LM head: same operator, weight inputs, and attributes.
+def byte_ranges_equal(path_a: Path, offset_a: int, path_b: Path, offset_b: int, length: int) -> bool:
+    chunk = 8 << 20
+    with open(path_a, "rb") as file_a, open(path_b, "rb") as file_b:
+        file_a.seek(offset_a)
+        file_b.seek(offset_b)
+        remaining = length
+        while remaining:
+            size = min(chunk, remaining)
+            data_a = file_a.read(size)
+            if len(data_a) != size or data_a != file_b.read(size):
+                return False
+            remaining -= size
+    return True
 
-    The activation input stays the drafter's own. Every weight input of the target node is copied
-    into the drafter graph with its external-data record, and the copied tensors are returned so the
-    caller can register them as shared initializers.
+
+def lm_head_shared_initializers(drafter_onnx: Path, target_onnx: Path, target_rel: str) -> list[dict]:
+    """Return ``shared_initializers`` records that bind the drafter's adopted LM head to the target's bytes.
+
+    The drafter saved its own copy of every LM-head weight; each record names the target's copy (package-relative
+    ``data_file``) and is only emitted once both copies are verified to hold the same bytes.
     """
-    target_inits = {init.name: init for init in target.graph.initializer}
+    drafter = onnx.load(str(drafter_onnx), load_external_data=False)
+    target = onnx.load(str(target_onnx), load_external_data=False)
+    node = next((n for n in drafter.graph.node if n.name == "/lm_head/MatMul"), None)
+    if node is None:
+        raise ValueError(f"{drafter_onnx}: missing the /lm_head/MatMul node")
+    names = [name for name in node.input[1:] if name]
     drafter_inits = {init.name: init for init in drafter.graph.initializer}
-    copied = []
-    for name in target_node.input[1:]:
-        if not name:
-            continue
-        if name not in target_inits:
-            raise ValueError(f"target LM head input {name!r} is not an initializer")
-        if name not in drafter_inits:
-            drafter.graph.initializer.append(copy.deepcopy(target_inits[name]))
-        copied.append(target_inits[name])
-
-    act_in = drafter_node.input[0]
-    drafter_node.op_type = target_node.op_type
-    drafter_node.domain = target_node.domain
-    del drafter_node.input[:]
-    drafter_node.input.extend([act_in, *target_node.input[1:]])
-    del drafter_node.attribute[:]
-    drafter_node.attribute.extend(copy.deepcopy(target_node.attribute))
-    return copied
-
-
-def relocate_external_data(model: onnx.ModelProto, old_location: str, new_location: str) -> None:
-    """Point every initializer stored in ``old_location`` at ``new_location`` instead."""
-    for tensor in model.graph.initializer:
-        if tensor.data_location != TensorProto.EXTERNAL:
-            continue
-        for entry in tensor.external_data:
-            if entry.key == "location" and entry.value == old_location:
-                entry.value = new_location
+    target_inits = {init.name: init for init in target.graph.initializer}
+    missing = [name for name in names if name not in target_inits or name not in drafter_inits]
+    if missing:
+        raise ValueError(f"{drafter_onnx}: LM head initializers {missing} are not shared with {target_rel}")
+    target_dir = PurePosixPath(target_rel).parent
+    records = shared_initializer_records([target_inits[name] for name in names])
+    for record, own in zip(records, shared_initializer_records([drafter_inits[name] for name in names]), strict=True):
+        if (record["data_type"], record["shape"], record["length"]) != (own["data_type"], own["shape"], own["length"]):
+            raise ValueError(f"{drafter_onnx}: LM head tensor {record['name']} does not match {target_rel}")
+        if not byte_ranges_equal(
+            drafter_onnx.parent / own["data_file"],
+            int(own["offset"]),
+            target_onnx.parent / record["data_file"],
+            int(record["offset"]),
+            int(record["length"]),
+        ):
+            raise ValueError(f"{drafter_onnx}: LM head tensor {record['name']} holds different bytes than {target_rel}")
+        record["data_file"] = (target_dir / record["data_file"]).as_posix()
+    return records
 
 
 def require_tree_target(onnx_path: Path, capacity: int = STATE_UPDATE_CAPACITY) -> None:
@@ -225,10 +282,115 @@ def require_tree_target_config(cfg: dict, capacity: int = STATE_UPDATE_CAPACITY)
         )
 
 
-def link_tree_target(src_pkg: Path, dst_pkg: Path, onnx_name: str) -> None:
-    require_tree_target(src_pkg / onnx_name)
-    link_onnx_with_external_data(src_pkg, dst_pkg, onnx_name)
-    print(f"  Linked tree-verification target graph: {onnx_name}")
+def require_text_only_target(cfg: dict) -> None:
+    """Reject targets with multimodal components: their graphs and processor assets are not exported."""
+    found = [f"model.{name}" for name in UNSUPPORTED_MODEL_SECTIONS if cfg["model"].get(name)]
+    if cfg["model"]["decoder"].get("pipeline"):
+        found.append("model.decoder.pipeline")
+    for profile in cfg.get("runtime_profiles", []):
+        overlay = profile.get("overlay", {}).get("model", {})
+        found.extend(
+            f"runtime profile {profile.get('id')!r} model.{name}"
+            for name in UNSUPPORTED_MODEL_SECTIONS
+            if name in overlay
+        )
+    if found:
+        raise ValueError(
+            f"genai_config.json configures {', '.join(found)}; this tool builds text-only UBTree packages and does "
+            "not export vision, speech or encoder graphs or their processor assets. Export a text-only target "
+            "package first."
+        )
+
+
+def paged_block_size(cfg: dict) -> int:
+    """Return the target's KV page size, which the drafter's paged KV cache has to share."""
+    batching = cfg.get("engine", {}).get("dynamic_batching")
+    if not isinstance(batching, dict):
+        raise ValueError(f"genai_config.json has no engine.dynamic_batching section; {TARGET_EXPORT_HINT}")
+    size = batching.get("block_size", DEFAULT_PAGED_BLOCK_SIZE)
+    if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
+        raise ValueError(
+            f"genai_config.json engine.dynamic_batching.block_size must be a positive integer, got {size!r}"
+        )
+    for profile in cfg.get("runtime_profiles", []):
+        overlay = profile.get("overlay", {}).get("engine", {}).get("dynamic_batching", {})
+        if overlay.get("block_size", size) != size:
+            raise ValueError(
+                f"runtime profile {profile.get('id')!r} changes the KV page size to {overlay['block_size']}, but one "
+                f"drafter graph serves every profile with the target's {size}-token pages"
+            )
+    return size
+
+
+def graph_output_dtype(onnx_path: Path, name: str) -> int:
+    graph = onnx.load(str(onnx_path), load_external_data=False).graph
+    value = next((output for output in graph.output if output.name == name), None)
+    if value is None:
+        raise ValueError(f"{onnx_path}: missing the {name} output the UBTree drafter reads")
+    return value.type.tensor_type.elem_type
+
+
+@dataclass
+class TargetPackage:
+    """A validated source package: its config, the graphs it configures, and the drafter each decoder pairs with."""
+
+    src: Path
+    cfg: dict
+    page_size: int
+    decoders: list[str]
+    embeddings: list[str]
+    decoder_dtypes: dict[str, int]
+    sidecars: dict[str, list[str]] = field(default_factory=dict)
+
+    @property
+    def graphs(self) -> list[str]:
+        return [*self.decoders, *(name for name in self.embeddings if name not in self.decoders)]
+
+    def drafter_names(self) -> dict[int, str]:
+        """Map each decoder activation dtype to its drafter filename; the base decoder's is ``ubtree.onnx``."""
+        base_dtype = self.decoder_dtypes[self.decoders[0]]
+        names = {}
+        for decoder in self.decoders:
+            dtype = self.decoder_dtypes[decoder]
+            names.setdefault(dtype, "ubtree.onnx" if dtype == base_dtype else f"ubtree_{DRAFTER_DTYPES[dtype][1]}.onnx")
+        return names
+
+
+def configured_graphs(cfg: dict, section: str, default: str | None) -> list[str]:
+    """Return ``model.<section>.filename`` followed by every distinct runtime-profile overlay of it."""
+    names = []
+    base = cfg["model"].get(section, {}).get("filename", default) if section in cfg["model"] or default else None
+    if base:
+        names.append(base)
+    for profile in cfg.get("runtime_profiles", []):
+        name = profile.get("overlay", {}).get("model", {}).get(section, {}).get("filename")
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def inspect_target_package(src: Path) -> TargetPackage:
+    """Validate a source package before any output is written."""
+    cfg = json.loads(package_file(src, "genai_config.json", "genai_config.json").read_text(encoding="utf-8"))
+    require_text_only_target(cfg)
+    require_tree_target_config(cfg)
+    page_size = paged_block_size(cfg)
+    for name in REQUIRED_METADATA_FILES:
+        package_file(src, name, name)
+    decoders = configured_graphs(cfg, "decoder", "model.onnx")
+    embeddings = configured_graphs(cfg, "embedding", None)
+    aux_name = cfg["model"]["decoder"].get("outputs", {}).get("aux_hidden_states", "aux_hidden_states")
+    decoder_dtypes = {}
+    for decoder in decoders:
+        path = package_file(src, decoder, "model.decoder.filename")
+        require_tree_target(path)
+        dtype = graph_output_dtype(path, aux_name)
+        if dtype not in DRAFTER_DTYPES:
+            raise ValueError(f"{path}: {aux_name} must be FP16 or BF16 for the UBTree drafter, got {dtype}")
+        decoder_dtypes[decoder] = dtype
+    package = TargetPackage(src, cfg, page_size, decoders, embeddings, decoder_dtypes)
+    package.sidecars = {graph: graph_sidecars(src, graph) for graph in package.graphs}
+    return package
 
 
 def build_ubtree_drafter(
@@ -237,9 +399,15 @@ def build_ubtree_drafter(
     target_bf16_dir: Path,
     embed_weight,
     io_dtype: ir.DataType,
+    target_onnx: Path,
+    paged_block_size: int,
     filename: str = "ubtree.onnx",
 ) -> None:
-    """Export the UBTree drafter with ``io_dtype`` I/O; its LM head is wired to the target afterwards."""
+    """Export a UBTree drafter with ``io_dtype`` I/O that adopts ``target_onnx``'s LM head.
+
+    The shared block-drafter adoption path copies the target's LM-head operator, attributes and weights into the
+    drafter before it is saved, so the drafter graph is self-contained.
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
     for old_f in (out_dir / filename, out_dir / f"{filename}.data"):
         if old_f.exists():
@@ -249,7 +417,7 @@ def build_ubtree_drafter(
         draft_dir=str(ubtree_ckpt),
         target_dir=str(target_bf16_dir),
         io_dtype=io_dtype,
-        paged_block_size=256,
+        paged_block_size=paged_block_size,
         max_position_embeddings=262144,
         filename=filename,
         quant={"bits": 4, "block_size": 32, "prepack": 0},
@@ -263,91 +431,30 @@ def build_ubtree_drafter(
     builder.cache_dir = str(out_dir / "_tmp_cache")
     os.makedirs(builder.cache_dir, exist_ok=True)
     builder.make_model()
-    # The LM head is retargeted onto the target's weights after saving, so the drafter data file stores
-    # only UBTree's own weights (~1.28 GB) and the LM head points directly at the target's data file.
-    builder.lm_head_adoption = None
+    builder.adopt_target_tensors(str(target_onnx))
+    load_adopted_lm_head(builder)
     builder.save_model(str(out_dir))
     shutil.rmtree(builder.cache_dir, ignore_errors=True)
 
 
-def wire_int4_lm_head_onto_ubtree(ubtree_onnx: Path, target_onnx: Path) -> list[dict]:
-    """Point the UBTree LM head at the target's INT4 LM head weights in the same package.
+def load_adopted_lm_head(builder: UBTreeBuilder) -> None:
+    """Read the adopted LM-head tensors into memory before the drafter is saved.
 
-    The copied initializers keep their external-data records into the target's data file, which is
-    linked into the package. They are returned as ``shared_initializers`` records so GenAI binds the
-    same device copy to the drafter instead of loading the LM head a second time.
+    The target sidecars were linked into the output package and validated by ``graph_sidecars``; onnx_ir refuses
+    to read hard-linked external data lazily, so the adopted bytes are read here instead.
     """
-    tgt = onnx.load(str(target_onnx), load_external_data=False)
-    tgt_lm_node = next(
-        n
-        for n in tgt.graph.node
-        if n.op_type == "MatMulNBits" and len(n.input) > 1 and n.input[1] == "lm_head.MatMul.weight_Q4"
-    )
-
-    ub = onnx.load(str(ubtree_onnx), load_external_data=False)
-    ub_lm_node = next(n for n in ub.graph.node if n.name == "/lm_head/MatMul")
-    copied = retarget_lm_head(ub, ub_lm_node, tgt, tgt_lm_node)
-    onnx.save_model(ub, str(ubtree_onnx), save_as_external_data=False)
-    require_external_data_in_package(ubtree_onnx)
-    return shared_initializer_records(copied)
-
-
-def find_exl3_lm_head(exl3_target_onnx: Path) -> tuple[onnx.ModelProto, onnx.NodeProto]:
-    tgt = onnx.load(str(exl3_target_onnx), load_external_data=False)
-    tgt_lm_node = next(
-        n
-        for n in tgt.graph.node
-        if n.op_type == "MatMulPacked" and len(n.input) > 1 and n.input[1] == "lm_head.trellis"
-    )
-    return tgt, tgt_lm_node
-
-
-def retarget_exl3_lm_head(ubtree: onnx.ModelProto, tgt: onnx.ModelProto, tgt_lm_node: onnx.NodeProto) -> list:
-    # The INT4 LM head tensors the drafter may still reference are replaced by the EXL3 target's.
-    kept_inits = [i for i in ubtree.graph.initializer if not i.name.startswith("lm_head.MatMul.")]
-    del ubtree.graph.initializer[:]
-    ubtree.graph.initializer.extend(kept_inits)
-    lm_node = next(n for n in ubtree.graph.node if n.name == "/lm_head/MatMul")
-    # Reuse the target node's full input list after the activation so optional inputs (e.g. suh/svh
-    # at indexes 3/4) keep their positions.
-    copied = retarget_lm_head(ubtree, lm_node, tgt, tgt_lm_node)
-    lm_node.name = "/ubtree/lm_head/MatMulPacked"
-    return copied
-
-
-def require_io_dtype(model: onnx.ModelProto, names: tuple[str, ...], dtype: int, path: Path) -> None:
-    for value in model.graph.input:
-        if value.name in names and value.type.tensor_type.elem_type != dtype:
-            raise ValueError(f"{path}: {value.name} is {value.type.tensor_type.elem_type}, expected {dtype}")
-
-
-def make_exl3_ubtree_graphs(
-    base_fp16_ubtree_onnx: Path, bf16_ubtree_onnx: Path, exl3_target_onnx: Path, dst_dir: Path
-) -> list[dict]:
-    """Wire the EXL3 LM head onto both exported UBTree drafters and return its ``shared_initializers``.
-
-    ``ubtree_fp16.onnx`` reuses the FP16-I/O drafter exported for the INT4 package, with its weights in
-    ``ubtree_fp16.onnx.data`` (paired with the FP16-KV ``model.onnx``). ``ubtree.onnx`` is the drafter
-    exported with BF16 I/O in ``dst_dir`` (paired with the INT8-KV ``model_int8kv.onnx``).
-    """
-    tgt, tgt_lm_node = find_exl3_lm_head(exl3_target_onnx)
-    io_names = ("aux_hidden_states", "inputs_embeds")
-
-    ub_fp16 = onnx.load(str(base_fp16_ubtree_onnx), load_external_data=False)
-    require_io_dtype(ub_fp16, io_names, TensorProto.FLOAT16, base_fp16_ubtree_onnx)
-    relocate_external_data(ub_fp16, "ubtree.onnx.data", "ubtree_fp16.onnx.data")
-    copied = retarget_exl3_lm_head(ub_fp16, tgt, tgt_lm_node)
-    onnx.save_model(ub_fp16, str(dst_dir / "ubtree_fp16.onnx"), save_as_external_data=False)
-
-    ub_bf16 = onnx.load(str(bf16_ubtree_onnx), load_external_data=False)
-    require_io_dtype(ub_bf16, io_names, TensorProto.BFLOAT16, bf16_ubtree_onnx)
-    retarget_exl3_lm_head(ub_bf16, tgt, tgt_lm_node)
-    onnx.save_model(ub_bf16, str(dst_dir / "ubtree.onnx"), save_as_external_data=False)
-
-    for name in ("ubtree_fp16.onnx", "ubtree.onnx"):
-        require_external_data_in_package(dst_dir / name)
-    print("  Wired EXL3 LM head onto ubtree.onnx (BF16 I/O) and ubtree_fp16.onnx (FP16 I/O)")
-    return shared_initializer_records(copied)
+    node = next(node for node in builder.graph if node.name == "/lm_head/MatMul")
+    for value in node.inputs[1:]:
+        tensor = None if value is None else value.const_value
+        if not isinstance(tensor, ir.ExternalTensor):
+            continue
+        with open(tensor.path, "rb") as file:
+            file.seek(tensor.offset or 0)
+            data = file.read(tensor.nbytes)
+        if len(data) != tensor.nbytes:
+            raise ValueError(f"{tensor.path}: LM head tensor {tensor.name} is truncated")
+        array = np.frombuffer(data, dtype=tensor.dtype.numpy()).reshape(tensor.shape.numpy())
+        value.const_value = ir.Tensor(array, dtype=tensor.dtype, name=tensor.name)
 
 
 def make_ubtree_dflash2_config_section(
@@ -407,164 +514,171 @@ def make_ubtree_dflash2_config_section(
     }
 
 
-def build_int4_package(
-    src_int4_pkg: Path,
-    dst_int4_pkg: Path,
+def insert_memory_tier(profiles: list[dict], profile: dict) -> None:
+    """Append ``profile``, narrowing existing tiers so no two total-device-memory ranges overlap.
+
+    GenAI rejects overlapping eligibility ranges, so a tier that straddles one edge of the new range is clipped to
+    end before (or start after) it. A tier inside the new range, or one that would have to be split, is an error.
+    """
+    eligibility = profile["eligibility"]
+    low = eligibility["minimum_total_device_memory_bytes"]
+    high = eligibility["maximum_total_device_memory_bytes"]
+    profiles[:] = [other for other in profiles if other.get("id") != profile["id"]]
+    for other in profiles:
+        other_eligibility = other.get("eligibility", {})
+        integrated = (other_eligibility.get("is_integrated"), eligibility.get("is_integrated"))
+        if None not in integrated and integrated[0] != integrated[1]:
+            continue
+        other_low = other_eligibility.get("minimum_total_device_memory_bytes", 0)
+        other_high = other_eligibility.get("maximum_total_device_memory_bytes")
+        if other_low > high or (other_high is not None and other_high < low):
+            continue
+        inside = other_low >= low and other_high is not None and other_high <= high
+        around = other_low < low and (other_high is None or other_high > high)
+        if inside or around:
+            raise ValueError(
+                f"runtime profile {other.get('id')!r} cannot make room for {profile['id']!r} "
+                f"({low}..{high} bytes of total device memory)"
+            )
+        if other_low < low:
+            other_eligibility["maximum_total_device_memory_bytes"] = low - 1
+        else:
+            other_eligibility["minimum_total_device_memory_bytes"] = high + 1
+    profiles.append(profile)
+
+
+@dataclass
+class PackageVariant:
+    """Runtime-profile tuning of one package flavour."""
+
+    label: str
+    tier_batching: dict[str, dict] = field(default_factory=dict)
+    batch4_batching: dict = field(default_factory=dict)
+    # Decoder/embedding graphs the batch-4 tier runs, applied only when the source config references them.
+    batch4_model: dict[str, str] = field(default_factory=dict)
+
+
+INT4_VARIANT = PackageVariant(
+    label="INT4",
+    tier_batching={"32-to-less-than-40-gib": {"num_blocks": 900, "max_scheduled_tokens": 1024}},
+    batch4_batching={"num_blocks": 880, "max_batch_size": 4, "max_scheduled_tokens": 1024},
+)
+EXL3_VARIANT = PackageVariant(
+    label="EXL3",
+    tier_batching={"30-to-less-than-40-gib": {"num_blocks": 1024, "max_scheduled_tokens": 1024}},
+    batch4_batching={"num_blocks": 920, "max_batch_size": 4, "max_scheduled_tokens": 1024, "dflash2_max_snapshots": 0},
+    batch4_model={"decoder": "model_int8kv.onnx", "embedding": "embedding.onnx"},
+)
+
+
+def update_runtime_profiles(
+    cfg: dict, target: TargetPackage, drafters: dict[int, str], variant: PackageVariant
+) -> None:
+    """Point every profile at the drafter its decoder pairs with, tune the variant tiers and add the batch-4 tier."""
+    base_decoder = target.decoders[0]
+    base_drafter = drafters[target.decoder_dtypes[base_decoder]]
+
+    def assign_drafter(model_overlay: dict) -> None:
+        decoder = model_overlay.get("decoder", {}).get("filename", base_decoder)
+        drafter = drafters[target.decoder_dtypes[decoder]]
+        if drafter != base_drafter or "dflash2" in model_overlay:
+            model_overlay.setdefault("dflash2", {})["filename"] = drafter
+
+    profiles = cfg.setdefault("runtime_profiles", [])
+    for profile in profiles:
+        model_overlay = profile.get("overlay", {}).get("model")
+        if model_overlay is not None:
+            assign_drafter(model_overlay)
+        batching = variant.tier_batching.get(profile.get("id"))
+        if batching:
+            overlay = profile.setdefault("overlay", {})
+            overlay.setdefault("engine", {}).setdefault("dynamic_batching", {}).update(batching)
+
+    overlay = {"engine": {"dynamic_batching": dict(variant.batch4_batching)}, "search": {"chunk_size": 1024}}
+    decoder = variant.batch4_model.get("decoder")
+    embedding = variant.batch4_model.get("embedding")
+    if decoder in target.decoders and (embedding is None or embedding in target.embeddings):
+        model_overlay = {"decoder": {"filename": decoder}}
+        if embedding is not None:
+            model_overlay["embedding"] = {"filename": embedding}
+        assign_drafter(model_overlay)
+        overlay = {"model": model_overlay, **overlay}
+    low, high = BATCH4_TOTAL_MEMORY_BYTES
+    insert_memory_tier(
+        profiles,
+        {
+            "id": BATCH4_PROFILE_ID,
+            "eligibility": {
+                "minimum_total_device_memory_bytes": low,
+                "maximum_total_device_memory_bytes": high,
+                "is_integrated": False,
+            },
+            "overlay": overlay,
+        },
+    )
+
+
+def build_package(
+    target: TargetPackage,
+    dst_pkg: Path,
     ubtree_ckpt: Path,
     target_bf16_dir: Path,
     embed_weight,
+    variant: PackageVariant,
 ) -> None:
-    print(f"\n=== [1/2] Building {dst_int4_pkg} ===", flush=True)
-    dst_int4_pkg.mkdir(parents=True, exist_ok=True)
-    for fname in (
-        "chat_template.jinja",
-        "config.json",
-        "generation_config.json",
-        "model.onnx.data",
-        "tokenizer.json",
-        "tokenizer_config.json",
-    ):
-        link_or_copy(src_int4_pkg / fname, dst_int4_pkg / fname)
-    link_onnx_with_external_data(src_int4_pkg, dst_int4_pkg, "embedding.onnx")
+    print(f"\n=== Building {variant.label} package {dst_pkg} ===", flush=True)
+    src_pkg = target.src
+    dst_pkg.mkdir(parents=True, exist_ok=True)
+    for fname in (*REQUIRED_METADATA_FILES, *OPTIONAL_METADATA_FILES):
+        if (src_pkg / fname).is_file():
+            link_or_copy(src_pkg / fname, dst_pkg / fname)
+    for graph in target.graphs:
+        link_onnx_with_external_data(src_pkg, dst_pkg, graph)
+        print(f"  Linked {graph} with {len(target.sidecars[graph])} external-data file(s)")
 
-    cfg = json.loads((src_int4_pkg / "genai_config.json").read_text(encoding="utf-8"))
-    require_tree_target_config(cfg)
-    link_tree_target(src_int4_pkg, dst_int4_pkg, "model.onnx")
-    build_ubtree_drafter(dst_int4_pkg, ubtree_ckpt, target_bf16_dir, embed_weight, ir.DataType.FLOAT16)
-    lm_head_shared = wire_int4_lm_head_onto_ubtree(dst_int4_pkg / "ubtree.onnx", dst_int4_pkg / "model.onnx")
+    drafters = target.drafter_names()
+    shared_by_drafter: dict[str, list[dict]] = {}
+    for dtype, filename in drafters.items():
+        decoder = next(name for name in target.decoders if target.decoder_dtypes[name] == dtype)
+        io_dtype, dtype_name = DRAFTER_DTYPES[dtype]
+        build_ubtree_drafter(
+            dst_pkg, ubtree_ckpt, target_bf16_dir, embed_weight, io_dtype, dst_pkg / decoder, target.page_size, filename
+        )
+        shared_by_drafter[filename] = lm_head_shared_initializers(dst_pkg / filename, dst_pkg / decoder, decoder)
+        print(f"  Exported {filename} ({dtype_name.upper()} I/O, {target.page_size}-token KV pages) for {decoder}")
 
-    shared_inits = merge_shared_initializers(
-        copy.deepcopy(cfg["model"]["decoder"].get("shared_initializers", [])), lm_head_shared
-    )
+    base_drafter = drafters[target.decoder_dtypes[target.decoders[0]]]
+    lm_head_shared = shared_by_drafter[base_drafter]
+    for filename, records in shared_by_drafter.items():
+        # Profiles only switch graph filenames, so every drafter has to share the same target LM-head bytes.
+        if records != lm_head_shared:
+            raise ValueError(f"{filename} shares a different target LM head than {base_drafter}")
+        if filename != base_drafter and share_identical_file(
+            dst_pkg / f"{filename}.data", dst_pkg / f"{base_drafter}.data"
+        ):
+            print(f"  {filename} and {base_drafter} store identical weights; linked {filename}.data")
+
+    cfg = copy.deepcopy(target.cfg)
+    decoder_cfg = cfg["model"]["decoder"]
+    shared_inits = merge_shared_initializers(copy.deepcopy(decoder_cfg.get("shared_initializers", [])), lm_head_shared)
+    decoder_cfg["shared_initializers"] = copy.deepcopy(shared_inits)
     cfg["model"]["dflash2"] = make_ubtree_dflash2_config_section(
-        "ubtree.onnx", shared_inits, tree_budget=15, tree_budget_mb=7
+        base_drafter, shared_inits, tree_budget=15, tree_budget_mb=7
     )
     cfg["speculative"] = {"max_draft_tokens": 15}
-
-    for prof in cfg.get("runtime_profiles", []):
-        if prof["id"] == "32-to-less-than-40-gib":
-            prof["overlay"]["engine"]["dynamic_batching"]["num_blocks"] = 900
-            prof["overlay"]["engine"]["dynamic_batching"]["max_scheduled_tokens"] = 1024
-    cfg.setdefault("runtime_profiles", []).append(
-        {
-            "id": "32g-batch4",
-            "eligibility": {
-                "minimum_total_device_memory_bytes": 3,
-                "maximum_total_device_memory_bytes": 4,
-                "is_integrated": False,
-            },
-            "overlay": {
-                "engine": {
-                    "dynamic_batching": {
-                        "num_blocks": 880,
-                        "max_batch_size": 4,
-                        "max_scheduled_tokens": 1024,
-                    }
-                },
-                "search": {"chunk_size": 1024},
-            },
-        }
-    )
-    (dst_int4_pkg / "genai_config.json").write_text(json.dumps(cfg, indent=4), encoding="utf-8")
-    print(f"=== Completed {dst_int4_pkg} ===", flush=True)
-
-
-def build_exl3_package(
-    src_exl3_pkg: Path,
-    dst_exl3_pkg: Path,
-    base_int4_pkg: Path,
-    ubtree_ckpt: Path,
-    target_bf16_dir: Path,
-    embed_weight,
-) -> None:
-    print(f"\n=== [2/2] Building {dst_exl3_pkg} ===", flush=True)
-    dst_exl3_pkg.mkdir(parents=True, exist_ok=True)
-    for fname in (
-        "chat_template.jinja",
-        "config.json",
-        "embedding.safetensors",
-        "exl3_export.json",
-        "exl3_small_weights.data",
-        "generation_config.json",
-        "model_exl3_target.safetensors",
-        "native_fp16_weights.data",
-        "tokenizer.json",
-        "tokenizer_config.json",
-    ):
-        link_or_copy(src_exl3_pkg / fname, dst_exl3_pkg / fname)
-    for onnx_name in ("embedding.onnx", "embedding_fp16.onnx"):
-        link_onnx_with_external_data(src_exl3_pkg, dst_exl3_pkg, onnx_name)
-
-    cfg = json.loads((src_exl3_pkg / "genai_config.json").read_text(encoding="utf-8"))
-    require_tree_target_config(cfg)
-    for onnx_name in ("model.onnx", "model_int8kv.onnx"):
-        link_tree_target(src_exl3_pkg, dst_exl3_pkg, onnx_name)
-        require_external_data_in_package(dst_exl3_pkg / onnx_name)
-
-    # The FP16-I/O drafter from the INT4 package keeps its weights; the BF16-I/O drafter is exported
-    # with its own I/O dtype rather than derived from the FP16 graph.
-    link_or_copy(base_int4_pkg / "ubtree.onnx.data", dst_exl3_pkg / "ubtree_fp16.onnx.data")
-    build_ubtree_drafter(dst_exl3_pkg, ubtree_ckpt, target_bf16_dir, embed_weight, ir.DataType.BFLOAT16)
-    lm_head_shared = make_exl3_ubtree_graphs(
-        base_int4_pkg / "ubtree.onnx", dst_exl3_pkg / "ubtree.onnx", dst_exl3_pkg / "model_int8kv.onnx", dst_exl3_pkg
-    )
-    if share_identical_file(dst_exl3_pkg / "ubtree.onnx.data", dst_exl3_pkg / "ubtree_fp16.onnx.data"):
-        print("  BF16- and FP16-I/O drafters store identical weights; linked ubtree.onnx.data")
-
-    shared_inits = merge_shared_initializers(
-        copy.deepcopy(cfg["model"]["decoder"].get("shared_initializers", [])), lm_head_shared
-    )
-    cfg["model"]["dflash2"] = make_ubtree_dflash2_config_section(
-        "ubtree_fp16.onnx", shared_inits, tree_budget=15, tree_budget_mb=7
-    )
-    cfg["speculative"] = {"max_draft_tokens": 15}
-
-    for prof in cfg.get("runtime_profiles", []):
-        ov_model = prof.get("overlay", {}).get("model", {})
-        if ov_model.get("dflash2", {}).get("filename") == "dflash2.onnx":
-            ov_model["dflash2"]["filename"] = "ubtree.onnx"
-        if prof["id"] == "30-to-less-than-40-gib":
-            prof["overlay"]["engine"]["dynamic_batching"]["num_blocks"] = 1024
-            prof["overlay"]["engine"]["dynamic_batching"]["max_scheduled_tokens"] = 1024
-
-    cfg.setdefault("runtime_profiles", []).append(
-        {
-            "id": "32g-batch4",
-            "eligibility": {
-                "minimum_total_device_memory_bytes": 3,
-                "maximum_total_device_memory_bytes": 4,
-                "is_integrated": False,
-            },
-            "overlay": {
-                "model": {
-                    "decoder": {"filename": "model_int8kv.onnx"},
-                    "dflash2": {"filename": "ubtree.onnx"},
-                    "embedding": {"filename": "embedding.onnx"},
-                },
-                "engine": {
-                    "dynamic_batching": {
-                        "num_blocks": 920,
-                        "max_batch_size": 4,
-                        "max_scheduled_tokens": 1024,
-                        "dflash2_max_snapshots": 0,
-                    }
-                },
-                "search": {"chunk_size": 1024},
-            },
-        }
-    )
-    (dst_exl3_pkg / "genai_config.json").write_text(json.dumps(cfg, indent=4), encoding="utf-8")
-    print(f"=== Completed {dst_exl3_pkg} ===", flush=True)
+    update_runtime_profiles(cfg, target, drafters, variant)
+    (dst_pkg / "genai_config.json").write_text(json.dumps(cfg, indent=4), encoding="utf-8")
+    print(f"=== Completed {dst_pkg} ===", flush=True)
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--ubtree-ckpt", type=Path, required=True, help="Path to HF Qwen3.8-27B-UBTree checkpoint")
     ap.add_argument("--target-bf16-dir", type=Path, required=True, help="Path to HF BF16 target checkpoint directory")
-    ap.add_argument("--src-int4-pkg", type=Path, required=True, help="Source INT4 DFlash2 ONNX package directory")
+    ap.add_argument("--src-int4-pkg", type=Path, required=True, help="Source INT4 tree-verification package directory")
     ap.add_argument("--dst-int4-pkg", type=Path, required=True, help="Output INT4 UBTree ONNX package directory")
     ap.add_argument(
-        "--src-exl3-pkg", type=Path, default=None, help="Optional source EXL3 DFlash2 ONNX package directory"
+        "--src-exl3-pkg", type=Path, default=None, help="Optional source EXL3 tree-verification package directory"
     )
     ap.add_argument(
         "--dst-exl3-pkg", type=Path, default=None, help="Optional output EXL3 UBTree ONNX package directory"
@@ -580,10 +694,13 @@ def main() -> None:
         "--embedding-safetensors": args.embedding_safetensors,
     }
     reject_output_overlap(args.dst_int4_pkg, inputs)
-    if args.src_exl3_pkg and args.dst_exl3_pkg:
+    build_exl3 = bool(args.src_exl3_pkg and args.dst_exl3_pkg)
+    if build_exl3:
         reject_output_overlap(args.dst_exl3_pkg, {**inputs, "--dst-int4-pkg": args.dst_int4_pkg})
 
     t0 = time.perf_counter()
+    int4_target = inspect_target_package(args.src_int4_pkg)
+    exl3_target = inspect_target_package(args.src_exl3_pkg) if build_exl3 else None
     emb_path = args.embedding_safetensors or (
         args.src_exl3_pkg / "embedding.safetensors" if args.src_exl3_pkg else None
     )
@@ -591,15 +708,10 @@ def main() -> None:
     if emb_path and emb_path.is_file():
         emb_dict = st.load_file(str(emb_path))
         embed_weight = emb_dict["model.language_model.embed_tokens.weight"]
-    build_int4_package(args.src_int4_pkg, args.dst_int4_pkg, args.ubtree_ckpt, args.target_bf16_dir, embed_weight)
-    if args.src_exl3_pkg and args.dst_exl3_pkg:
-        build_exl3_package(
-            args.src_exl3_pkg,
-            args.dst_exl3_pkg,
-            args.dst_int4_pkg,
-            args.ubtree_ckpt,
-            args.target_bf16_dir,
-            embed_weight,
+    build_package(int4_target, args.dst_int4_pkg, args.ubtree_ckpt, args.target_bf16_dir, embed_weight, INT4_VARIANT)
+    if exl3_target is not None:
+        build_package(
+            exl3_target, args.dst_exl3_pkg, args.ubtree_ckpt, args.target_bf16_dir, embed_weight, EXL3_VARIANT
         )
     print(f"\nALL PACKAGES BUILT IN {time.perf_counter() - t0:.1f}s!", flush=True)
 
