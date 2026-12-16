@@ -2848,7 +2848,32 @@ TEST(Qwen4CacheShapeTest, ExportedCptcGraphFormatsCountWithoutARuntimeOverride) 
     cfg.model.decoder.session_options.config_entries.emplace_back("session.kv_cache.preset", "fp16");
     EXPECT_FALSE(ResolveQwen4KvFormatFeatures(cfg, *layers).uses_cptc_or_window);
     EXPECT_NO_THROW(ValidateQwen4MultiSlotConfig(cfg, *layers));
+
+    // Without strict ORT may leave the exported CPTC format in place, so the guards still count it.
+    cfg.model.decoder.session_options.config_entries.emplace_back("session.kv_cache.strict", "0");
+    const auto relaxed = ResolveQwen4KvFormatFeatures(cfg, *layers);
+    EXPECT_TRUE(relaxed.uses_cptc_or_window);
+    EXPECT_TRUE(relaxed.disables_host_streaming);
+    EXPECT_THROW(ValidateQwen4MultiSlotConfig(cfg, *layers), std::runtime_error);
   }
+}
+
+// The storage width replaces the constructor's estimate only when every cache layer resolves one: a layer the runtime
+// formats leave unset keeps the element type it was exported with.
+TEST(Qwen4CacheShapeTest, KvElementWidthNeedsEveryLayerResolved) {
+  const std::string int8_pair = "k=linear;elem=int8;scale=channel;st=f32|v=linear;elem=int8;scale=channel;st=f32";
+  const std::vector<Qwen4KvCacheLayerFormat> layers = {{"past_key_values.3.key", "", ""},
+                                                       {"past_key_values.7.key", "", ""}};
+  Config cfg;
+  auto& entries = cfg.model.decoder.session_options.config_entries;
+  entries.emplace_back("session.kv_cache.layer_format.past_key_values.3.key", int8_pair);
+  const auto partial = ResolveQwen4KvFormatFeatures(cfg, layers);
+  EXPECT_FALSE(partial.disables_host_streaming);
+  EXPECT_EQ(partial.resolved_elem_bytes, 0);
+  EXPECT_EQ(ResolveQwen4KvFormatFeatures(cfg).resolved_elem_bytes, 0);
+
+  entries.emplace_back("session.kv_cache.layer_format.past_key_values.7.key", int8_pair);
+  EXPECT_EQ(ResolveQwen4KvFormatFeatures(cfg, layers).resolved_elem_bytes, 1);
 }
 
 // A global CPTC preset that per-layer overrides replace on every cache layer of the graph reaches no layer.

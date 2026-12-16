@@ -397,7 +397,7 @@ Qwen4KvFormatFeatures ResolveQwen4KvFormatFeatures(const Config& config, std::sp
   }
 
   kvc::KvCacheFormatPair sess_pair;
-  std::string preset, format_k, format_v, gran_k, gran_v, window;
+  std::string preset, format_k, format_v, gran_k, gran_v, window, strict_value;
   std::map<std::string, std::string> layer_formats;  // past key input name -> pair spec (the last entry wins, as in ORT)
   for (const auto& [k, v] : entries) {
     if (v.empty()) continue;
@@ -414,6 +414,8 @@ Qwen4KvFormatFeatures ResolveQwen4KvFormatFeatures(const Config& config, std::sp
       gran_v = v;
     } else if (k == "session.kv_cache.window") {
       window = v;
+    } else if (k == "session.kv_cache.strict") {
+      strict_value = v;
     } else if (k.rfind("session.kv_cache.layer_format.", 0) == 0) {
       layer_formats[k.substr(std::string_view("session.kv_cache.layer_format.").size())] = v;
     }
@@ -436,6 +438,12 @@ Qwen4KvFormatFeatures ResolveQwen4KvFormatFeatures(const Config& config, std::sp
     if (!gran_v.empty() && !kvc::ApplyKvGranularityOverride(sess_pair.v, gran_v, err)) out.disables_host_streaming = true;
   }
 
+  // Strict unless session.kv_cache.strict relaxes it, as in ORT. Without strict, ORT leaves a rewrite it cannot make
+  // unchanged, so the format a graph was exported with may stay in effect under a runtime override.
+  std::transform(strict_value.begin(), strict_value.end(), strict_value.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  const bool strict = strict_value != "0" && strict_value != "false" && strict_value != "off" && strict_value != "no";
+
   auto layer_pair = [&](const std::string& spec, kvc::KvCacheFormatPair& p) {
     if (!parse_pair_tolerant(spec, p)) {
       out.disables_host_streaming = true;
@@ -444,8 +452,12 @@ Qwen4KvFormatFeatures ResolveQwen4KvFormatFeatures(const Config& config, std::sp
     return true;
   };
 
+  // The storage width overrides the constructor's estimate only when every side of every cache layer has one.
+  bool widths_resolved = true;
   if (layers.empty()) {
-    // The cache layers are unknown: any configured format may reach one of them.
+    // The cache layers are unknown: any configured format may reach one of them, and a layer the global pair leaves
+    // (or, without strict, a rewrite ORT cannot make) keeps a width of its own.
+    if (sess_pair.k.IsAuto() || sess_pair.v.IsAuto() || !strict) widths_resolved = false;
     if (!sess_pair.IsAuto()) pairs.push_back(sess_pair);
     for (const auto& [name, spec] : layer_formats) {
       kvc::KvCacheFormatPair p;
@@ -457,9 +469,11 @@ Qwen4KvFormatFeatures ResolveQwen4KvFormatFeatures(const Config& config, std::sp
       if (const auto it = layer_formats.find(layer.key_input); it != layer_formats.end()) {
         if (!layer_pair(it->second, p)) continue;
       }
-      // A side no runtime setting names keeps the format the graph was exported with.
-      const auto graph_side = [&](const std::string& spec, kvc::KvFormat& side) {
-        if (!side.IsAuto() || spec.empty()) return;
+      // A side no runtime setting names keeps the format the graph was exported with, and so may a side whose runtime
+      // rewrite a non-strict session lets ORT skip.
+      kvc::KvCacheFormatPair exported;
+      const auto graph_side = [&](const std::string& spec, kvc::KvFormat& side, bool used) {
+        if (!used || spec.empty()) return;
         std::string err;
         if (!kvc::ParseKvFormat(spec, side, err)) {
           // ORT rejects the graph; until it does, assume the format keeps kernel-private state.
@@ -467,9 +481,17 @@ Qwen4KvFormatFeatures ResolveQwen4KvFormatFeatures(const Config& config, std::sp
           out.uses_cptc_or_window = true;
         }
       };
-      graph_side(layer.k_cache_format, p.k);
-      graph_side(layer.v_cache_format, p.v);
+      graph_side(layer.k_cache_format, exported.k, p.k.IsAuto() || !strict);
+      graph_side(layer.v_cache_format, exported.v, p.v.IsAuto() || !strict);
+      const bool rewrites_exported = (!p.k.IsAuto() && !exported.k.IsAuto()) || (!p.v.IsAuto() && !exported.v.IsAuto());
+      if (p.k.IsAuto()) p.k = exported.k;
+      if (p.v.IsAuto()) p.v = exported.v;
+      if (p.k.IsAuto() || p.v.IsAuto()) widths_resolved = false;
       if (!p.IsAuto()) pairs.push_back(p);
+      if (!strict && rewrites_exported) {
+        if (exported.k.IsAuto() || exported.v.IsAuto()) widths_resolved = false;
+        pairs.push_back(exported);
+      }
     }
   }
 
@@ -501,7 +523,10 @@ Qwen4KvFormatFeatures ResolveQwen4KvFormatFeatures(const Config& config, std::sp
       uniform_valid = false;
     } else {
       for (int b : {kb, vb}) {
-        if (b <= 0) continue;
+        if (b <= 0) {
+          uniform_valid = false;
+          continue;
+        }
         if (uniform_bytes == 0)
           uniform_bytes = b;
         else if (uniform_bytes != b)
@@ -509,7 +534,7 @@ Qwen4KvFormatFeatures ResolveQwen4KvFormatFeatures(const Config& config, std::sp
       }
     }
   }
-  if (!out.disables_host_streaming && uniform_valid && uniform_bytes > 0) {
+  if (!out.disables_host_streaming && widths_resolved && uniform_valid && uniform_bytes > 0) {
     out.resolved_elem_bytes = uniform_bytes;
   }
   return out;
@@ -566,9 +591,7 @@ void ValidateQwen4MtpHeadKvFormat(const Config& config, bool head_kv_uses_cptc_o
   if (!head_kv_uses_cptc_or_window || sessions <= 1) return;
   throw std::runtime_error(
       "qwen4_graph: the MTP head KV cache is shared by " + std::to_string(sessions) +
-      " ORT sessions (" + (config.model.qwen4_graph.fold.enabled
-                               ? std::string("the fold target with fold.head_r2 and/or the separate prefill.head_kv graph")
-                               : std::string("the S=1 and S=2 head sessions")) +
+      " ORT sessions (" + (config.model.qwen4_graph.fold.enabled ? std::string("the fold target with fold.head_r2 and/or the separate prefill.head_kv graph") : std::string("the S=1 and S=2 head sessions")) +
       "), which is not supported with CPTC / recent-window KV cache formats (k4v4_cptc, k4v2_cptc): each session keeps "
       "the cache's sink/ring state privately, so a session that did not write the head history would read it missing or "
       "stale. Give the head caches a stateless KV format (e.g. a session.kv_cache.layer_format entry or a "
@@ -1041,7 +1064,7 @@ std::optional<Qwen4GraphLimits> ReadQwen4OnnxGraphLimitsFromStream(std::istream&
 }
 
 std::optional<std::vector<Qwen4KvCacheLayerFormat>> ReadQwen4OnnxKvCacheLayerFormatsFromStream(std::istream& stream,
-                                                                                                uint64_t size) {
+                                                                                               uint64_t size) {
   constexpr uint32_t kModelGraph = 7;     // onnx.ModelProto.graph
   constexpr uint32_t kGraphNode = 1;      // onnx.GraphProto.node
   constexpr uint32_t kNodeInput = 1;      // onnx.NodeProto.input
@@ -6462,7 +6485,9 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
   const auto no_kv_layers = std::span<const Qwen4KvCacheLayerFormat>{};
   // Several request slots need the fold stack and the unified prefill, and no layer with a CPTC / recent-window format
   // (the graph's own k_cache_format / v_cache_format included): refuse the rest here, not at the first decode.
-  ValidateQwen4MultiSlotConfig(*config_, target_kv_layers.has_value() ? std::span(*target_kv_layers) : no_kv_layers);
+  ValidateQwen4MultiSlotConfig(*config_, target_kv_layers.has_value()
+                                             ? std::span<const Qwen4KvCacheLayerFormat>(*target_kv_layers)
+                                             : no_kv_layers);
   if (!config_->memory_assets_only_ && config_->model_data_spans_.count(target_filename) == 0) {
     ValidateQwen4TargetModelFile(request_slots, root / target_filename);
     if (q.fold.enabled) {
@@ -6628,11 +6653,9 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
     }
   }
   const int total_qsa_layers = (detected_qsa_layers > 0) ? detected_qsa_layers : 12;
-  // Every cache layer the model runs: the target's and those of the head graphs that run as sessions of their own. Without
-  // one of these graphs every configured format is assumed to reach some layer.
-  std::vector<Qwen4KvCacheLayerFormat> model_kv_layers;
-  bool model_kv_layers_known = target_kv_layers.has_value();
-  if (target_kv_layers.has_value()) model_kv_layers = *target_kv_layers;
+  // The cache layers of every graph that runs as a session of its own: the target and the head graphs. A graph is
+  // classified with the session options it is created with; one that cannot be read assumes every configured format
+  // reaches some of its layers.
   const bool uses_head_r2 = q.fold.enabled && !head_r2_filename.empty() && config_->model.dflash2.filename.empty();
   const bool uses_head_kv = q.fold.enabled && separate_prefill_sessions && !q.prefill.head_kv.filename.empty();
   const bool uses_head_s12 = !q.fold.enabled && q.mtp.enabled;
@@ -6644,29 +6667,26 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
     head_s1_kv_layers = read_kv_layers(head_s1_filename);
     head_s2_kv_layers = read_kv_layers(head_s2_filename);
   }
-  for (const auto& [used, layers] : {std::pair{uses_head_r2, &head_r2_kv_layers}, std::pair{uses_head_kv, &head_kv_kv_layers},
-                                     std::pair{uses_head_s12, &head_s1_kv_layers}, std::pair{uses_head_s12, &head_s2_kv_layers}}) {
-    if (!used) continue;
-    if (!layers->has_value()) {
-      model_kv_layers_known = false;
-    } else {
-      model_kv_layers.insert(model_kv_layers.end(), (*layers)->begin(), (*layers)->end());
-    }
-  }
-  if (!model_kv_layers_known) model_kv_layers.clear();
+  const auto graph_features = [](const Config& config, const std::optional<std::vector<Qwen4KvCacheLayerFormat>>& layers) {
+    return ResolveQwen4KvFormatFeatures(
+        config, layers.has_value() ? std::span<const Qwen4KvCacheLayerFormat>(*layers) : std::span<const Qwen4KvCacheLayerFormat>{});
+  };
+  const auto auxiliary_config = [&](const std::optional<Config::SessionOptions>& configured, bool inherit) {
+    Config aux = *config_;
+    aux.model.decoder.session_options =
+        ResolveQwen4AuxiliarySessionOptions(config_->model.decoder.session_options, configured, inherit);
+    if (!inherit) aux.model.decoder.kv_cache.reset();
+    return aux;
+  };
+  std::optional<Config> head_r2_config, head_kv_config, head_s12_config;
+  if (uses_head_r2) head_r2_config = auxiliary_config(q.fold.head_r2.session_options, true);
+  if (uses_head_kv) head_kv_config = auxiliary_config(q.prefill.head_kv.session_options, false);
+  if (uses_head_s12) head_s12_config = auxiliary_config(q.head.session_options, true);
 
   // Each ORT session keeps the sink/ring state of a CPTC cache privately: refuse a CPTC head cache that several share.
   if (Qwen4MtpHeadKvSessionCount(*config_) > 1) {
-    const auto head_uses_cptc = [](const Config& config, const std::optional<std::vector<Qwen4KvCacheLayerFormat>>& layers) {
-      return ResolveQwen4KvFormatFeatures(config, layers.has_value() ? std::span(*layers) : std::span<const Qwen4KvCacheLayerFormat>{})
-          .uses_cptc_or_window;
-    };
-    const auto auxiliary_config = [&](const std::optional<Config::SessionOptions>& configured, bool inherit) {
-      Config aux = *config_;
-      aux.model.decoder.session_options =
-          ResolveQwen4AuxiliarySessionOptions(config_->model.decoder.session_options, configured, inherit);
-      if (!inherit) aux.model.decoder.kv_cache.reset();
-      return aux;
+    const auto head_uses_cptc = [&](const Config& config, const std::optional<std::vector<Qwen4KvCacheLayerFormat>>& layers) {
+      return graph_features(config, layers).uses_cptc_or_window;
     };
     bool head_cptc = false;
     if (q.fold.enabled) {
@@ -6679,18 +6699,26 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
         }
       }
       if (!fold_head_layers.has_value() || !fold_head_layers->empty()) head_cptc = head_uses_cptc(*config_, fold_head_layers);
-      if (uses_head_r2) head_cptc = head_cptc || head_uses_cptc(auxiliary_config(q.fold.head_r2.session_options, true), head_r2_kv_layers);
-      if (uses_head_kv) {
-        head_cptc = head_cptc || head_uses_cptc(auxiliary_config(q.prefill.head_kv.session_options, false), head_kv_kv_layers);
-      }
+      if (uses_head_r2) head_cptc = head_cptc || head_uses_cptc(*head_r2_config, head_r2_kv_layers);
+      if (uses_head_kv) head_cptc = head_cptc || head_uses_cptc(*head_kv_config, head_kv_kv_layers);
     } else {
-      const Config head_config = auxiliary_config(q.head.session_options, true);
-      head_cptc = head_uses_cptc(head_config, head_s1_kv_layers) || head_uses_cptc(head_config, head_s2_kv_layers);
+      head_cptc = head_uses_cptc(*head_s12_config, head_s1_kv_layers) || head_uses_cptc(*head_s12_config, head_s2_kv_layers);
     }
     ValidateQwen4MtpHeadKvFormat(*config_, head_cptc);
   }
 
-  const Qwen4KvFormatFeatures kv_features = ResolveQwen4KvFormatFeatures(*config_, model_kv_layers);
+  Qwen4KvFormatFeatures kv_features = graph_features(*config_, target_kv_layers);
+  const auto merge_features = [&](const Qwen4KvFormatFeatures& f) {
+    kv_features.disables_host_streaming = kv_features.disables_host_streaming || f.disables_host_streaming;
+    kv_features.uses_cptc_or_window = kv_features.uses_cptc_or_window || f.uses_cptc_or_window;
+    if (kv_features.resolved_elem_bytes != f.resolved_elem_bytes) kv_features.resolved_elem_bytes = 0;
+  };
+  if (uses_head_r2) merge_features(graph_features(*head_r2_config, head_r2_kv_layers));
+  if (uses_head_kv) merge_features(graph_features(*head_kv_config, head_kv_kv_layers));
+  if (uses_head_s12) {
+    merge_features(graph_features(*head_s12_config, head_s1_kv_layers));
+    merge_features(graph_features(*head_s12_config, head_s2_kv_layers));
+  }
   cptc_kv_cache_ = kv_features.uses_cptc_or_window;
   if (cptc_kv_cache_ && prefix_snapshot_cache_ != nullptr && g_log.enabled && g_log.warning) {
     Log("warning",
