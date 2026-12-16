@@ -371,7 +371,9 @@ TEST(DsparkDrafterTest, FailedMappingRollbackPoisonsCacheAndRetainsReclaim) {
 TEST(DsparkDrafterTest, ClosingPoolKeepsReclaimCountedUntilPagesAreReleased) {
   ScopedTestEnv enabled("ORT_GENAI_PAGED_VMM_KV", "1");
   ScopedTestEnv initial("ORT_GENAI_PAGED_VMM_INIT_BLOCKS", "4");
-  enum class CloseUnmap { Succeeds, AlwaysFails, FailsOnce };
+  enum class CloseUnmap { Succeeds,
+                          AlwaysFails,
+                          FailsOnce };
   for (const auto close_unmap : {CloseUnmap::Succeeds, CloseUnmap::AlwaysFails, CloseUnmap::FailsOnce}) {
     SCOPED_TRACE(::testing::Message() << "close_unmap=" << static_cast<int>(close_unmap));
     MockDsparkCudaDevice dev;

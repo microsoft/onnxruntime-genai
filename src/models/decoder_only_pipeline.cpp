@@ -26,7 +26,7 @@ void DecoderOnlyPipelineModel::ValidateStageKvCacheLayout(const Config::Model::D
     }
   }
   if (owned_layers.empty()) return;
-  ValidateEffectiveKvCacheLayouts(*config_, stage_info, owned_layers, *options);
+  ValidateEffectiveKvCacheLayouts(*config_, stage_info, owned_layers, *options, kv_cache_kind_only_layer_entries_);
 }
 
 DecoderOnlyPipelineModel::DecoderOnlyPipelineModel(std::unique_ptr<Config> config, OrtEnv& ort_env)

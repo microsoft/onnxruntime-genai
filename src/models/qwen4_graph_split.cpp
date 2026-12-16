@@ -1415,7 +1415,7 @@ std::filesystem::path ResolveQwen4SplitModelDumpDir(std::string_view env_value) 
 }
 
 std::filesystem::path Qwen4SplitExternalInitializersFolder(const std::filesystem::path& package_root,
-                                                          const std::string& target_filename) {
+                                                           const std::string& target_filename) {
   return std::filesystem::absolute(package_root / std::filesystem::path{target_filename}).parent_path();
 }
 
