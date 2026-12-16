@@ -655,12 +655,18 @@ def _staged_package_update(pkg_dir: Path, paths: set[Path] | None = None):
         }
         if not changed:
             return
-        graph_root = stage if paths is None else pkg_dir
-        for graph in graph_root.rglob("*.onnx"):
+        if paths is None:
+            graphs = {g.relative_to(stage) for g in stage.rglob("*.onnx")}
+        else:
+            # Scoped staging: a staged graph supersedes the package copy, and a graph the update removes is gone.
+            graphs = {g.relative_to(pkg_dir) for g in pkg_dir.rglob("*.onnx")} - (originals.keys() - finished)
+            graphs |= {rel for rel in finished if rel.suffix == ".onnx"}
+        for rel_graph in sorted(graphs):
+            graph = stage / rel_graph if paths is None or rel_graph in finished else pkg_dir / rel_graph
             model = onnx.load(str(graph), load_external_data=False)
             # The slices were byte-verified while writing. Reload the serialized references and check every range
             # without materializing a complete 35B decoder (or rejecting the package's intentional hard links).
-            for loc, end in model_external_data_files(model, graph.relative_to(graph_root).as_posix()).items():
+            for loc, end in model_external_data_files(model, rel_graph.as_posix()).items():
                 data = stage / loc if paths is None or Path(loc) in changed else pkg_dir / loc
                 if not data.is_file() or (end is not None and data.stat().st_size < end):
                     raise RuntimeError(f"Staged graph {graph.name} references missing or truncated data: {loc}")
@@ -1077,8 +1083,13 @@ def extend_dflash2_rope_tables(pkg_dir: Path, draft_rows: int = 1048592, *, rope
                 "pass the drafter checkpoint's rope_theta"
             )
 
-    with _staged_package_update(pkg_dir) as stage:
-        _rewrite_dflash2_rope_tables_staged(stage, df_proto, new_draft_bytes, table_dtype, draft_rows, width, theta)
+    # Only the drafter graph, its data and the rewritten metadata change; staging them alone keeps the copy fallback (when
+    # hard links are unavailable) from duplicating the whole package. Everything else is read from `pkg_dir`.
+    drafter_files = {Path("dflash2.onnx"), Path("dflash2.onnx.data"), Path("bank_metadata.json")}
+    with _staged_package_update(pkg_dir, drafter_files) as stage:
+        _rewrite_dflash2_rope_tables_staged(
+            stage, df_proto, new_draft_bytes, table_dtype, draft_rows, width, theta, read_only_dir=pkg_dir
+        )
     return True
 
 
@@ -1090,6 +1101,8 @@ def _rewrite_dflash2_rope_tables_staged(
     draft_rows: int,
     width: int,
     theta: float,
+    *,
+    read_only_dir: Path | None = None,
 ) -> None:
     page_align = 4096
     dflash_path = pkg_dir / "dflash2.onnx"
@@ -1143,7 +1156,7 @@ def _rewrite_dflash2_rope_tables_staged(
     save_model_replacing(df_proto, dflash_path)
     meta_path = pkg_dir / "bank_metadata.json"
     if meta_path.is_file():
-        sync_bank_metadata_from_models(pkg_dir)
+        sync_bank_metadata_from_models(pkg_dir, read_only_dir)
         metadata = json.loads(meta_path.read_text(encoding="utf-8"))
         if isinstance(metadata.get("position_config"), dict):
             metadata["position_config"]["draft_rows"] = draft_rows
