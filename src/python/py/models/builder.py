@@ -1181,6 +1181,7 @@ def get_args():
                 deferred_state_update = Let the next verify step commit the accepted prefix of the previous step's
                     compact state updates (pending_state_update / pending_count inputs) instead of a separate
                     replay pass. Default is false. Requires a nonzero state_update_capacity and the CUDA EP.
+                    A step can defer only when state_update_capacity is at least its draft count plus one.
                 state_window = Configure hybrid Qwen recurrent/conv state history. Default is 0 (disabled).
                     Must be a non-negative integer. For MTP verification, W must be at least num_speculative_tokens + 1.
                     GatedDeltaNet accepts 0 or 2..9. A nonzero window sets state_update_capacity=W-1;
