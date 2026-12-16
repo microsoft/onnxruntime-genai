@@ -393,6 +393,12 @@ def inspect_target_package(src: Path) -> TargetPackage:
         decoder_dtypes[decoder] = dtype
     package = TargetPackage(src, cfg, page_size, decoders, embeddings, decoder_dtypes)
     package.sidecars = {graph: graph_sidecars(src, graph) for graph in package.graphs}
+    generated = {
+        path.casefold() for name in package.drafter_names().values() for path in (name, f"{name}.data")
+    }
+    for path in (*package.graphs, *(sidecar for files in package.sidecars.values() for sidecar in files)):
+        if path.split("/", 1)[0].casefold() in generated:
+            raise ValueError(f"{src}: target graph or sidecar {path!r} conflicts with generated UBTree files")
     return package
 
 
@@ -584,6 +590,9 @@ def update_runtime_profiles(
     def assign_drafter(model_overlay: dict) -> None:
         decoder = model_overlay.get("decoder", {}).get("filename", base_decoder)
         drafter = drafters[target.decoder_dtypes[decoder]]
+        if (alias := model_overlay.pop("ubtree", None)) is not None:
+            model_overlay["dflash2"] = alias
+        model_overlay.pop("dspark", None)
         if drafter != base_drafter or "dflash2" in model_overlay:
             model_overlay.setdefault("dflash2", {})["filename"] = drafter
 
@@ -667,6 +676,8 @@ def build_package(
 
     cfg = copy.deepcopy(target.cfg)
     cfg["model"].pop("mtp", None)
+    cfg["model"].pop("ubtree", None)
+    cfg["model"].pop("dspark", None)
     cfg["engine"]["dynamic_batching"]["prefix_caching"] = False
     decoder_cfg = cfg["model"]["decoder"]
     shared_inits = merge_shared_initializers(copy.deepcopy(decoder_cfg.get("shared_initializers", [])), lm_head_shared)

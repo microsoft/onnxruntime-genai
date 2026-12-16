@@ -1080,6 +1080,11 @@ a deterministic tree from `BuildUbTreeProposal`. Sampled turns in `lattice` mode
 `SampleUbTreeProposal` for a stochastic tree when sampled UBTree proposals are enabled.
 These are tree proposal modes, distinct from the linear DFlash 2 paths below.
 
+Any prefill in a batch reduces tree verification in that batch to the mandatory token only.
+Commit consumes the pending tree even when no draft nodes were scheduled; a retryable
+rollback still preserves it. Engine-hosted UBTree does not support prefix caching:
+it defaults to disabled and explicitly enabling it is rejected.
+
 Target verification requires the decoder graph to expose the `int32[total_tokens]`
 `model.decoder.inputs.tree_parent_ids` tensor (`-1` at a tree root, `0..W-2` for intra-request
 parent offsets, and `-2` for non-tree requests in the same packed batch). Scheduling a draft tree
