@@ -22,7 +22,8 @@ python .\build_package_bonsai_gguf.py `
 ```
 
 The output directory and its `.partial` staging directory must not overlap the
-input GGUF file or tokenizer directory.
+input GGUF file or tokenizer directory. The packaged checkpoint is always named
+`weights.gguf` to keep it separate from generated graphs and sidecars.
 
 ## Relationship to the shared model builder
 

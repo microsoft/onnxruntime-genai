@@ -4,6 +4,7 @@ import json
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -173,6 +174,24 @@ class BonsaiExporterTest(unittest.TestCase):
                 export_package(source, out)
             self.assertEqual(source.read_bytes(), b"checkpoint")
             self.assertFalse(out.exists())
+
+    def test_export_uses_reserved_checkpoint_filename(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gr = _make_bonsai_fixture(root)
+            source = gr.path.rename(root / "gguf_small_weights.data")
+            gr.path = source
+            original = source.read_bytes()
+            out = root / "package"
+            with (
+                unittest.mock.patch("build_package_bonsai_gguf.BonsaiGgufReader", return_value=gr),
+                unittest.mock.patch("build_package_bonsai_gguf.copy_or_synthesize_tokenizer_assets"),
+            ):
+                export_package(source, out, exclude_mtp=True)
+            self.assertEqual(source.read_bytes(), original)
+            self.assertEqual((out / "weights.gguf").read_bytes(), original)
+            model = onnx.load(out / "model.onnx", load_external_data=False)
+            self.assertTrue(any(e.value == "weights.gguf" for t in model.graph.initializer for e in t.external_data))
 
     def test_hadamard_contract_and_memoized_rotations(self):
         with tempfile.TemporaryDirectory() as tmp:

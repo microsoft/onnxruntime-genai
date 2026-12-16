@@ -317,6 +317,17 @@ def test_qwen38_official_geometry_emits_exact_sparse_groups(monkeypatch, tmp_pat
     assert decoder["outputs"]["present_recurrent_names"] == "present.%d.recurrent"
 
 
+@pytest.mark.parametrize(("ple_layer_ids", "layers"), [([1], ["linear_attention"]), ([], ["indexed_attention"])])
+def test_qwen4_exp_rejects_deferred_ple_and_indexer_state(monkeypatch, ple_layer_ids, layers):
+    def configure_parent(model, *_):
+        model.layer_types = layers
+
+    monkeypatch.setattr(qwen_module.Qwen35MoETextModel, "__init__", configure_parent)
+    config = SimpleNamespace(ple_layer_ids=ple_layer_ids)
+    with pytest.raises(ValueError, match="deferred_state_update does not support Qwen4 PLE or indexer state"):
+        Qwen4ExpTextModel(config, None, None, "cuda", None, {"deferred_state_update": True})
+
+
 def test_qwen4_exp_paged_state_groups_own_ple_and_sparse_kv():
     model = _make_config_model(
         Qwen4ExpTextModel,

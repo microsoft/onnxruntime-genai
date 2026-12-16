@@ -2579,7 +2579,7 @@ def export_package(
         state_update_cap = int(max_draft_tokens) if has_mtp else 0
         eff_blocks = num_blocks if num_blocks is not None else (192 if has_mtp else 256)
 
-        gguf_filename = gguf_path.name
+        gguf_filename = "weights.gguf"
         link_or_copy_file(gguf_path, staging / gguf_filename, force_copy=copy_gguf)
 
         blob = ExternalBlobWriter(staging, "gguf_small_weights.data")
