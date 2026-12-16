@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -4108,9 +4109,13 @@ TEST(Dflash2ConfigTest, ProposalsKeepEveryDraftUnlessTheFeedOptsIntoAdaptiveWidt
 }
 
 TEST(Dflash2ConfigTest, AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold) {
+  bool expect_override = false;
   if (const char* override = std::getenv("ORTGENAI_DFLASH2_ADAPTIVE_GAMMA")) {
     const float gamma = std::strtof(override, nullptr);
-    if (gamma > 0.1f && gamma < 10.0f) GTEST_SKIP() << "The runtime gamma override bypasses context calibration.";
+    if (gamma > 0.1f && gamma < 10.0f) {
+      if (gamma != 1.25f) GTEST_SKIP() << "This test covers the default and the 1.25 runtime override.";
+      expect_override = true;
+    }
   }
   const auto root = WriteAnchorRowIndexDrafterModel(8, 8, /*calibrated_scores=*/true);
   auto config = MakeDflash2Config();
@@ -4147,7 +4152,7 @@ TEST(Dflash2ConfigTest, AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold
     std::vector<std::vector<int32_t>> drafts;
     ASSERT_TRUE(drafter.Propose(aux, feeds, drafts));
     ASSERT_EQ(drafts.size(), 1u);
-    EXPECT_EQ(drafts.front().size(), committed == 16384 ? 7u : 4u);
+    EXPECT_EQ(drafts.front().size(), committed == 16384 && !expect_override ? 7u : 4u);
   }
 }
 
