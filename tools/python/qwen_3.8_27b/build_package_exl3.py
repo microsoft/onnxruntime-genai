@@ -28,6 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from qwen4.package_paths import reject_output_overlap
 
 ALIGN_BYTES = 256
+TEMPLATE_README = "tools/python/qwen_3.8_27b/README.md"
 
 
 def _align_up(offset: int, align: int = ALIGN_BYTES) -> int:
@@ -296,7 +297,14 @@ def rewrite_graph(model: onnx.ModelProto, cp: Checkpoint, blob: ExternalBlobWrit
 
     lm_head_nodes = [n for n in model.graph.node if "/lm_head/" in n.name]
     head_mats = [n for n in lm_head_nodes if n.op_type == "MatMulPacked"]
-    if not head_mats or any(n.input[0] != head_mats[0].input[0] for n in head_mats):
+    if not head_mats:
+        found = sorted({n.op_type for n in lm_head_nodes}) or ["none"]
+        raise ValueError(
+            f"{'dflash2.onnx' if draft else 'model.onnx'}: the template LM head has no MatMulPacked node "
+            f"(found {', '.join(found)}). Packages from the shared model builder (MatMul/MatMulNBits LM head) cannot "
+            f"serve as templates; see 'Template requirements' in {TEMPLATE_README}"
+        )
+    if any(n.input[0] != head_mats[0].input[0] for n in head_mats):
         raise ValueError("Expected Qwen3.8-27B single or banded LM-head template")
     head_x = head_mats[0].input[0]
     # LM-head nodes that produce head_x (for example /lm_head/selected_hidden_states/Gather) are kept; only the

@@ -141,6 +141,20 @@ class TestExl3Export(unittest.TestCase):
             attrs = {a.name: helper.get_attribute_value(a) for a in head[1].attribute}
             self.assertEqual(attrs["output_dtype"], TensorProto.FLOAT)
 
+    def test_rejects_template_without_packed_lm_head(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            cp = self.checkpoint(path)
+            model = self.template()
+            model.graph.node[1].op_type = "MatMulNBits"
+            model.graph.node[1].name = "/lm_head/MatMulNBits"
+            blob = ExternalBlobWriter(path, "small.data")
+            try:
+                with self.assertRaisesRegex(ValueError, "found Gather, MatMulNBits.*Template requirements"):
+                    rewrite_graph(model, cp, blob, draft=False)
+            finally:
+                blob.close()
+
     def test_rejects_wrong_codebook_and_truncated_shards(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)

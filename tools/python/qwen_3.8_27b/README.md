@@ -17,7 +17,8 @@ python .\build_package_exl3.py `
 ```
 
 The template must be a compatible Qwen3.8-27B ONNX package with GPU inline embedding
-(including `dflash2.onnx`/`dflash2.onnx.data` unless `--target-only` is used).
+(including `dflash2.onnx`/`dflash2.onnx.data` unless `--target-only` is used); see
+[Template requirements](#template-requirements).
 Use the 4bpw checkpoint for a 4bpw package. `--target-only` omits DFlash2.
 Output directories must not already exist; the package is built in
 `<output>.partial` and renamed only after ONNX validation succeeds. The staging
@@ -37,6 +38,36 @@ Requires an ORT CUDA build with `onnxruntime_USE_TRELLIS=ON` and native EXL3 IDs
 `111..118`, `122` (2.5 bpw), and `123` (3.5 bpw). Only the fixed 64-layer
 Qwen3.8-27B text architecture and the native `mul1` codebook are supported.
 Vision and native MTP tensors in the checkpoint are not included in the ONNX graph.
+
+## Template requirements
+
+The exporter rewrites packed nodes in place, so the template graph must already use packed operators:
+
+- every dense projection is a `com.microsoft::MatMulPacked` node whose weight is named `blk.<N>.<proj>.weight`
+  (GGUF naming) or `model.language_model.layers.<N>.<proj>.trellis` / `.weight` (HF naming);
+- the LM head under `/lm_head/` is either one `MatMulPacked` node or `MatMulPacked` vocabulary bands
+  (`/lm_head/bandNN/MatMulPacked`) sharing one input and reassembled by a final `Gather`;
+- the token embedding is an inline `GatherPacked` node (the CPU `embedding.onnx` is produced by `--cpu-embed`);
+- for combined exports, `genai_config.json` has a `model.dflash2` section and the package has `dflash2.onnx` and
+  `dflash2.onnx.data`, whose LM head is also `MatMulPacked`.
+
+Supported templates are:
+
+1. A package produced by this script. It has a single `/lm_head/MatMulPacked` LM head and HF tensor names, so an
+   existing EXL3 package can be the `--template-dir` for another EXL3 checkpoint (for example a different bitrate):
+
+   ```powershell
+   python .\build_package_exl3.py --model <other-exl3-checkpoint-dir> `
+     --template-dir <existing-qwen38-exl3-package> --output <new-output-package-dir>
+   ```
+
+2. A Qwen3.8-27B NariQ package with GGUF-named `MatMulPacked` projections and a banded `MatMulPacked` LM head
+   (optionally with fused `TrellisSwiGLURht` MLPs). Its weights are not retained.
+
+Packages from the shared model builder (`src/python/py/models/builder.py`), including the standard BF16 or INT4
+DFlash2 packages, use `MatMul`/`MatMulNBits` projections and LM head and are therefore not supported templates.
+The exporter rejects such a template with an error that points to this section. This repository has no
+command that builds a first template from a Hugging Face checkpoint; start from one of the packages above.
 
 ## Native EXL3 format and ORT backend
 
