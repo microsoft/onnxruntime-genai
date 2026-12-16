@@ -634,6 +634,10 @@ def _staged_package_update(pkg_dir: Path, paths: set[Path] | None = None):
     moved: list[Path] = []
     installed: list[Path] = []
     retain_backup = False
+    # A copied original is the only link to its inode; once a writer replaces it, POSIX file systems may hand the freed
+    # inode number to a later replacement, which `samestat` would then mistake for the untouched original. Holding the
+    # copies open keeps their inodes allocated. (NTFS file IDs carry a sequence number, and open files cannot be replaced.)
+    pinned = []
     try:
         originals = {}
         candidates = pkg_dir.rglob("*") if paths is None else (pkg_dir / rel for rel in paths)
@@ -645,6 +649,8 @@ def _staged_package_update(pkg_dir: Path, paths: set[Path] | None = None):
                 os.link(src.resolve(), dst)
             except OSError:
                 shutil.copy2(src, dst)
+                if os.name != "nt":
+                    pinned.append(open(dst, "rb"))  # noqa: SIM115
             originals[rel] = dst.stat()
         yield stage
         finished = {p.relative_to(stage) for p in stage.rglob("*") if p.is_file()}
@@ -702,6 +708,8 @@ def _staged_package_update(pkg_dir: Path, paths: set[Path] | None = None):
             if directory.is_dir() and not any(directory.iterdir()):
                 directory.rmdir()
     finally:
+        for handle in pinned:
+            handle.close()
         if not retain_backup:
             shutil.rmtree(stage)
 
