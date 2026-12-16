@@ -135,6 +135,8 @@ struct EnsureShutdown {
 };
 
 std::unique_ptr<OrtGlobals>& GetOrtGlobals() {
+  // The final Shutdown clears these registries, so construct them before registering its exit handler.
+  ElasticKvMoeCoordinator::InitializeRegistries();
   // Registered once; its destructor runs at process exit (before g_ort_globals is destroyed) and
   // performs the final Shutdown().
   static EnsureShutdown ensure_shutdown;
