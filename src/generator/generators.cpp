@@ -878,6 +878,10 @@ void Generator::AppendTokens(cpu_span<const int32_t> padded_input_ids, ValidToke
   }
   if (state_->params_->BatchBeamSize() != 1)
     throw std::runtime_error("AppendTokens with ValidTokenRange requires BatchBeamSize() == 1");
+  if (!state_->SupportsExplicitPrefillLengths()) {
+    throw std::runtime_error("Explicit valid token bounds are not supported for model type " +
+                             model_->config_->model.type);
+  }
   valid_token_range.ValidateForInputSize(padded_input_ids.size());
   const auto window_size = static_cast<size_t>(sliding_window->window_size);
   if (padded_input_ids.size() % window_size != 0) {
@@ -895,35 +899,95 @@ void Generator::AppendTokenSequences(std::span<std::span<const int32_t>> sequenc
     throw std::runtime_error("input sequences count does not match batch size");
 
   if (sequences.size() == 1) {
+    AppendTokens(cpu_span<const int32_t>{sequences[0].data(), sequences[0].size()},
+                 /*is_prefill=*/true);
+    return;
+  }
+
+  auto input_ids = PadInputs(sequences, model_->config_->model.pad_token_id);
+  AppendTokensImpl(cpu_span<const int32_t>{input_ids}, /*is_prefill=*/true,
+                   /*pad_to_window=*/false, input_ids.size(), std::nullopt, {});
+}
+
+void Generator::AppendTokenSequences(std::span<std::span<const int32_t>> sequences,
+                                     std::span<const size_t> valid_lengths) {
+  ThrowErrorIfSessionTerminated(state_->session_terminated_);
+  if (sequences.empty())
+    throw std::runtime_error("input sequences are empty");
+  if (sequences.size() != static_cast<size_t>(state_->params_->search.batch_size))
+    throw std::runtime_error("input sequences count does not match batch size");
+  if (valid_lengths.size() != sequences.size())
+    throw std::runtime_error("valid_lengths count does not match input sequences count");
+  if (!state_->SupportsExplicitPrefillLengths()) {
+    throw std::runtime_error("Explicit valid token lengths are not supported for model type " +
+                             model_->config_->model.type);
+  }
+
+  size_t max_seq_len = 0;
+  size_t max_valid_len = 0;
+  size_t total_valid_tokens = 0;
+  for (size_t i = 0; i < sequences.size(); ++i) {
+    if (valid_lengths[i] > sequences[i].size()) {
+      throw std::runtime_error("valid_lengths[" + std::to_string(i) + "] (" +
+                               std::to_string(valid_lengths[i]) + ") exceeds sequence length (" +
+                               std::to_string(sequences[i].size()) + ")");
+    }
+    max_seq_len = std::max(max_seq_len, sequences[i].size());
+    max_valid_len = std::max(max_valid_len, valid_lengths[i]);
+    if (valid_lengths[i] > std::numeric_limits<size_t>::max() - total_valid_tokens) {
+      throw std::overflow_error("valid_lengths sum overflows size_t");
+    }
+    total_valid_tokens += valid_lengths[i];
+  }
+  if (max_seq_len == 0)
+    throw std::runtime_error("input_ids is empty");
+
+  if (sequences.size() == 1) {
     const auto& seq = sequences[0];
-    if (seq.empty())
-      throw std::runtime_error("input_ids is empty");
+    const size_t valid_len = valid_lengths[0];
     const auto& sliding_window = model_->config_->model.decoder.sliding_window;
     const bool slide_inputs = sliding_window.has_value() && sliding_window->slide_inputs;
-    cpu_span<const int32_t> seq_span{seq.data(), seq.size()};
-    if (slide_inputs) {
+    if (valid_len == 0) {
+      if (!slide_inputs) {
+        throw std::runtime_error("input_ids is empty");
+      }
       const size_t padded_size = PaddedInputIdsSize(seq.size());
+      std::vector<int32_t> pad_window(padded_size, model_->config_->model.pad_token_id);
+      AppendTokensImpl(cpu_span<const int32_t>{pad_window}, /*is_prefill=*/true,
+                       /*pad_to_window=*/false, /*telemetry_token_count=*/0,
+                       ValidTokenRange{0, 0}, {});
+      return;
+    }
+
+    cpu_span<const int32_t> seq_span{seq.data(), valid_len};
+    if (slide_inputs) {
+      const size_t padded_size = PaddedInputIdsSize(valid_len);
       AppendTokensImpl(seq_span, /*is_prefill=*/true, /*pad_to_window=*/true,
-                       seq.size(), MakeSlidingPrefillValidRange(seq.size(), padded_size), {});
+                       valid_len, MakeSlidingPrefillValidRange(valid_len, padded_size), {});
     } else if (state_->params_->BatchBeamSize() == 1) {
       AppendTokensImpl(seq_span, /*is_prefill=*/true, /*pad_to_window=*/false,
-                       seq.size(), ValidTokenRange{0, seq.size()}, {});
+                       valid_len, ValidTokenRange{0, valid_len}, {});
     } else {
       AppendTokensImpl(seq_span, /*is_prefill=*/true, /*pad_to_window=*/false,
-                       seq.size(), std::nullopt, std::vector<size_t>{seq.size()});
+                       valid_len, std::nullopt, std::vector<size_t>{valid_len});
     }
     return;
   }
 
-  std::vector<size_t> row_valid_lengths(sequences.size());
-  size_t total_valid_tokens = 0;
-  for (size_t i = 0; i < sequences.size(); ++i) {
-    row_valid_lengths[i] = sequences[i].size();
-    total_valid_tokens += sequences[i].size();
+  std::vector<int32_t> input_ids;
+  if (max_valid_len > 0) {
+    std::vector<std::span<const int32_t>> trimmed_sequences(sequences.size());
+    for (size_t i = 0; i < sequences.size(); ++i) {
+      trimmed_sequences[i] = sequences[i].subspan(0, valid_lengths[i]);
+    }
+    input_ids = PadInputs(trimmed_sequences, model_->config_->model.pad_token_id);
+  } else {
+    input_ids.assign(sequences.size(), model_->config_->model.pad_token_id);
   }
-  auto input_ids = PadInputs(sequences, model_->config_->model.pad_token_id);
-  AppendTokensImpl(cpu_span<const int32_t>{input_ids}, /*is_prefill=*/true, /*pad_to_window=*/false,
-                   total_valid_tokens, std::nullopt, std::move(row_valid_lengths));
+  std::vector<size_t> row_valid_lengths(valid_lengths.begin(), valid_lengths.end());
+  AppendTokensImpl(cpu_span<const int32_t>{input_ids}, /*is_prefill=*/true,
+                   /*pad_to_window=*/false, total_valid_tokens, std::nullopt,
+                   std::move(row_valid_lengths));
 }
 
 void Generator::AppendTokens(DeviceSpan<int32_t> input_ids) {

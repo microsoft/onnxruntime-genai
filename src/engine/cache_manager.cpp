@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "../models/io/windowed_kv_cache.h"
 #include "../models/model_state_manifest.h"
 #include "../logging.h"
 #include "dflash2_drafter.h"
@@ -239,9 +240,28 @@ std::unique_ptr<CacheManager> CacheManager::Create(std::shared_ptr<Model> model,
 }
 
 StaticCacheManager::StaticCacheManager(std::shared_ptr<Model> model)
-    : CacheManager(model) {}
+    : CacheManager(model) {
+  const auto& decoder = model_->config_->model.decoder;
+  if (decoder.sliding_window.has_value() && decoder.sliding_window->slide_inputs) {
+    throw std::runtime_error(
+        "Static Engine does not support sliding_window.slide_inputs; set slide_inputs to false "
+        "or use Generator instead.");
+  }
+  if (SelectsWindowedKeyValueCache(*model_)) {
+    WindowedKeyValueCache::ValidateModel(*model_);
+    uses_windowed_kv_cache_ = true;
+  } else if (decoder.sliding_window.has_value() && decoder.sliding_window->slide_key_value_cache) {
+    throw std::runtime_error(
+        "Static Engine requires standard attention past/present KV cache tensors for "
+        "sliding_window.slide_key_value_cache.");
+  }
+}
 
 bool StaticCacheManager::CanAllocate(const std::vector<std::shared_ptr<Request>>& requests) const {
+  if (requests.empty() || requests.size() > MaxBatchSize()) {
+    return false;
+  }
+
   if (cache_allocated_requests_.empty()) {
     return true;
   }
@@ -258,23 +278,19 @@ bool StaticCacheManager::CanAllocate(const std::vector<std::shared_ptr<Request>>
 }
 
 void StaticCacheManager::Allocate(const std::vector<std::shared_ptr<Request>>& requests) {
-  assert(CanAllocate(requests));
+  if (!CanAllocate(requests)) {
+    throw std::runtime_error("StaticCacheManager cannot allocate the requested batch.");
+  }
 
-  if (!cache_allocated_requests_.empty() &&
+  const bool recycle_existing =
+      !cache_allocated_requests_.empty() &&
       std::all_of(cache_allocated_requests_.begin(), cache_allocated_requests_.end(),
                   [](const std::shared_ptr<Request>& request) {
                     return IsTurnComplete(request->status_) ||
                            IsClosed(request->status_);
-                  })) {
-    // If every request is TurnComplete or Closed, recycle the static batch before allocating new requests.
-    Deallocate(cache_allocated_requests_);
-  }
+                  });
 
-  for (const auto& request : requests) {
-    cache_allocated_requests_.push_back(request);
-  }
-
-  if (!key_value_cache_) {
+  if (recycle_existing || !key_value_cache_) {
     auto request_with_max_max_sequence_length =
         std::max_element(
             requests.begin(), requests.end(),
@@ -282,54 +298,49 @@ void StaticCacheManager::Allocate(const std::vector<std::shared_ptr<Request>>& r
               return a->MaxSessionTokens() < b->MaxSessionTokens();
             });
 
-    params_ = std::make_shared<GeneratorParams>(*model_);
-    params_->search.max_length = static_cast<int>(
+    auto next_params = std::make_shared<GeneratorParams>(*model_);
+    next_params->search.max_length = static_cast<int>(
         (*request_with_max_max_sequence_length)->MaxSessionTokens());
-    params_->search.batch_size = static_cast<int>(cache_allocated_requests_.size());
+    next_params->search.batch_size = static_cast<int>(requests.size());
 
-    key_value_cache_state_ = std::make_unique<KeyValueCacheState>(*params_, *model_);
-    key_value_cache_ = model_->p_device_kvcache_->CreateKeyValueCache(*key_value_cache_state_);
-    if (!key_value_cache_)
+    auto next_state = std::make_unique<KeyValueCacheState>(*next_params, *model_);
+    auto next_cache = model_->p_device_kvcache_->CreateKeyValueCache(*next_state);
+    if (!next_cache)
       throw std::runtime_error("The selected execution provider did not create a KV cache for the static Engine.");
-    if (key_value_cache_->IsModelManaged()) {
+    if (next_cache->IsModelManaged()) {
       throw std::runtime_error(
           "Static Engine does not support model-managed KV caches. Use the Generator API for stateful "
           "execution-provider models, or use a model with exposed past/present KV cache tensors.");
     }
+    next_cache->Add();
 
-    key_value_cache_->Add();
+    if (recycle_existing) {
+      Deallocate(cache_allocated_requests_);
+    }
+    params_ = std::move(next_params);
+    key_value_cache_state_ = std::move(next_state);
+    key_value_cache_ = std::move(next_cache);
+  }
+
+  for (const auto& request : requests) {
+    cache_allocated_requests_.push_back(request);
   }
 }
 
 bool StaticCacheManager::SupportsDynamicBatching() const { return false; }
 
 void StaticCacheManager::Step() {
-  auto request_with_max_sequence_length =
-      std::max_element(
-          cache_allocated_requests_.begin(), cache_allocated_requests_.end(),
-          [](const std::shared_ptr<Request>& a, const std::shared_ptr<Request>& b) {
-            return a->CurrentSequenceLength() < b->CurrentSequenceLength();
-          });
-  auto request_with_max_scheduled_tokens =
-      std::max_element(
-          cache_allocated_requests_.begin(), cache_allocated_requests_.end(),
-          [](const std::shared_ptr<Request>& a, const std::shared_ptr<Request>& b) {
-            return a->ScheduledTokenCount() < b->ScheduledTokenCount();
-          });
-
-  const int64_t max_sequence_length = (*request_with_max_sequence_length)->CurrentSequenceLength();
-  const size_t max_scheduled_tokens = (*request_with_max_scheduled_tokens)->ScheduledTokenCount();
-  if (max_scheduled_tokens == 0) {
-    key_value_cache_->Update({}, static_cast<int>(max_sequence_length));
-    return;
-  }
-
-  key_value_cache_->Prepare({}, static_cast<int>(max_sequence_length), max_scheduled_tokens);
+  PrepareStepForRequests(cache_allocated_requests_);
 }
 
 void StaticCacheManager::PrepareStep(
     const std::vector<std::shared_ptr<Request>>& requests,
     ExecutionContext&) {
+  PrepareStepForRequests(requests);
+}
+
+void StaticCacheManager::PrepareStepForRequests(
+    const std::vector<std::shared_ptr<Request>>& requests) {
   const auto& source_requests = requests.empty() ? cache_allocated_requests_ : requests;
   auto request_with_max_sequence_length =
       std::max_element(
@@ -351,7 +362,14 @@ void StaticCacheManager::PrepareStep(
     return;
   }
 
-  key_value_cache_->Prepare({}, static_cast<int>(max_sequence_length), max_scheduled_tokens);
+  const bool is_prefill = std::any_of(
+      source_requests.begin(), source_requests.end(),
+      [](const std::shared_ptr<Request>& request) {
+        return request->ScheduledTokenCount() > 0 && request->IsPrefill();
+      });
+  const size_t next_kv_width = ResolveKeyValueCacheSlotWidth(
+      model_->config_->model.decoder, is_prefill, max_scheduled_tokens);
+  key_value_cache_->Prepare({}, static_cast<int>(max_sequence_length), next_kv_width);
 }
 
 void StaticCacheManager::OnDecodeComplete() {

@@ -60,6 +60,23 @@ bool UsesNonRewindableWindowedKeyValueCache(
          model.p_device_kvcache_->UsesNonRewindableWindowedKeyValueCache(decoder);
 }
 
+bool SelectsWindowedKeyValueCache(const Model& model) {
+  return !HasConvKeyValueCache(model) &&
+         IsAttentionCacheNeeded(model) &&
+         UsesNonRewindableWindowedKeyValueCache(model, model.config_->model.decoder);
+}
+
+size_t ResolveKeyValueCacheSlotWidth(const Config::Model::Decoder& decoder,
+                                     bool is_prefill,
+                                     size_t next_input_width) {
+  if (is_prefill && decoder.sliding_window.has_value() &&
+      decoder.sliding_window->slide_key_value_cache &&
+      decoder.sliding_window->window_size > 0) {
+    return static_cast<size_t>(decoder.sliding_window->window_size);
+  }
+  return next_input_width;
+}
+
 std::unique_ptr<KeyValueCache> CreateStandardKeyValueCache(State& state) {
   // LFM2 models interleave attention and conv layers, requiring a cache that handles
   // both KV cache for attention layers and fixed-size conv state for conv layers.

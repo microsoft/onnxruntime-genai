@@ -141,8 +141,11 @@ struct Generator : LeakChecked<Generator> {
   void AppendTokens(cpu_span<const int32_t> input_ids, bool is_prefill = true);
   // Explicitly caller-padded single-sequence prefill input with known valid-token bounds.
   void AppendTokens(cpu_span<const int32_t> padded_input_ids, ValidTokenRange valid_token_range);
-  // Unpadded per-row sequences; pads shorter batch rows while preserving each row's exact valid length.
+  // Appends per-row sequences using pad_token_id inference when explicit lengths are not provided.
   void AppendTokenSequences(std::span<std::span<const int32_t>> sequences);
+  // Opt-in exact per-row valid lengths for real BOS/EOS tokens that share pad_token_id.
+  void AppendTokenSequences(std::span<std::span<const int32_t>> sequences,
+                            std::span<const size_t> valid_lengths);
   // Internal continuous-decoding path for tokens already resident on the model device.
   void AppendTokens(DeviceSpan<int32_t> input_ids);
   void GenerateNextToken();

@@ -43,6 +43,7 @@ struct SpeculativeDecodingState : State {
   void SetActiveAdapter(Adapters* adapters, const std::string& adapter_name) override;
   void SetRunOption(const char* key, const char* value) override;
   void SetExtraInputs(const std::vector<ExtraInput>& extra_inputs) override;
+  bool SupportsExplicitPrefillLengths() const override;
   void PreparePrefill(std::optional<ValidTokenRange> valid_range = std::nullopt) override;
   void PreparePrefillBatch(std::vector<size_t> row_valid_lengths) override;
 

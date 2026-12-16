@@ -56,6 +56,7 @@ struct DecoderOnly_State : State {
 
   void RewindTo(size_t index) override;
   void ValidateRewindTo(size_t index) const override;
+  bool SupportsExplicitPrefillLengths() const override;
 
   void SnapshotState(size_t position) override;
 
@@ -83,7 +84,8 @@ struct DecoderOnly_State : State {
   void UpdateInputsOutputs(DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> beam_indices, int total_length,
                            std::optional<ValidTokenRange> valid_range = std::nullopt,
                            bool is_sliding_prefill = false,
-                           std::span<const size_t> row_valid_lengths = {});
+                           std::span<const size_t> row_valid_lengths = {},
+                           bool is_prefill = false);
 
   const DecoderOnly_Model& model_;
 

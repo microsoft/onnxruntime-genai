@@ -1037,33 +1037,20 @@ TEST(CAPITests, EndToEndPhiEOSPAD) {
   auto out_string = tokenizer->Decode(generator->GetSequenceData(0), generator->GetSequenceCount(0));
   std::cout << "Decoded string:" << out_string << std::endl;
 
-  const auto sequence_length = generator->GetSequenceCount(0);
-  const auto* sequence_data = generator->GetSequenceData(0);
-
-  ASSERT_EQ(sequence_length, 40u);
-  ASSERT_EQ(static_cast<int>(generator->TokenCount()), static_cast<int>(generator->GetSequenceCount(0)));
-
-  // AppendTokenSequences passes exact unpadded bounds, so trailing <|endoftext|> (50256 == pad_token_id)
-  // remains valid for both positions/mask and next-token logits rather than falling back to '.' (13 -> 198).
-  const std::array<int32_t, 6> expected_prompt{1212, 318, 257, 1332, 13, 50256};
-  EXPECT_TRUE(0 == std::memcmp(expected_prompt.data(), sequence_data, expected_prompt.size() * sizeof(int32_t)));
-  EXPECT_NE(sequence_data[expected_prompt.size()], 198);
-  EXPECT_EQ(std::string(out_string).rfind("This is a test.Illustrationesse", 0), 0u);
-
-  // Flat AppendTokens preserves the legacy pad-token scan when padding provenance is unknown.
-  auto flat_generator = OgaGenerator::Create(*model, *params);
-  flat_generator->AppendTokens(input_sequence->SequenceData(0), input_sequence->SequenceCount(0));
-  while (!flat_generator->IsDone()) {
-    flat_generator->GenerateNextToken();
-  }
-  std::vector<int32_t> legacy_flat_expected_output{
+  // Verify outputs match expected outputs
+  std::vector<int32_t> expected_output{
       1212, 318, 257, 1332, 13, 50256, 198, 198, 198, 198, 4010, 4420, 43168, 15666,
       10503, 82, 26268, 11451, 12735, 82, 19445, 427, 278, 49292, 3087, 26762, 5101,
       14453, 5421, 278, 829, 319, 8378, 8378, 10257, 82, 1028, 1028, 16219, 263};
-  const auto flat_length = flat_generator->GetSequenceCount(0);
-  const auto* flat_data = flat_generator->GetSequenceData(0);
-  ASSERT_LE(flat_length, legacy_flat_expected_output.size());
-  EXPECT_TRUE(0 == std::memcmp(legacy_flat_expected_output.data(), flat_data, flat_length * sizeof(int32_t)));
+
+  const auto sequence_length = generator->GetSequenceCount(0);
+  const auto* sequence_data = generator->GetSequenceData(0);
+
+  ASSERT_LE(sequence_length, 40);
+  ASSERT_EQ(static_cast<int>(generator->TokenCount()), static_cast<int>(generator->GetSequenceCount(0)));
+
+  const auto* expected_output_start = &expected_output[0];
+  EXPECT_TRUE(0 == std::memcmp(expected_output_start, sequence_data, sequence_length * sizeof(int32_t)));
 #endif
 }
 
@@ -3843,7 +3830,93 @@ TEST(CAPITests, AllPadPrefillSingleAndBatched) {
     EXPECT_EQ(seq0_out[2], kPadTokenId);
   }
 
-  // Batched AppendTokenSequences with an explicit empty sequence (row 1 valid length == 0).
+  // Default AppendTokenSequences without explicit lengths preserves caller-supplied pad masking:
+  // with rows [7, PAD] and [8, 9], row 0 masks PAD and uses token 7 for next-token scores,
+  // while opt-in AppendTokenSequencesWithLengths({2, 2}) keeps PAD unmasked as a real token.
+  {
+    constexpr size_t kVocabSize = 1000;
+    auto params = OgaGeneratorParams::Create(*model);
+    params->SetSearchOption("max_length", 8);
+    params->SetSearchOption("batch_size", 2);
+
+    auto sequences = OgaSequences::Create();
+    const std::array<int32_t, 2> row0{7, kPadTokenId};
+    const std::array<int32_t, 2> row1{8, 9};
+    sequences->Append(row0.data(), row0.size());
+    sequences->Append(row1.data(), row1.size());
+
+    auto default_gen = OgaGenerator::Create(*model, *params);
+    default_gen->AppendTokenSequences(*sequences);
+    EXPECT_EQ(read_int_tensor(*default_gen->GetInput("attention_mask")),
+              (std::vector<int64_t>{1, 0, 1, 1}));
+    EXPECT_EQ(read_int_tensor(*default_gen->GetInput("position_ids")),
+              (std::vector<int64_t>{0, 0, 0, 1}));
+    {
+      auto raw_logits = default_gen->GetOutput("logits");
+      const auto* raw_data = reinterpret_cast<const float*>(raw_logits->Data());
+      auto sliced_logits = default_gen->GetLogits();
+      const auto* sliced_data = reinterpret_cast<const float*>(sliced_logits->Data());
+      EXPECT_FLOAT_EQ(sliced_data[0], raw_data[0]);
+      EXPECT_FLOAT_EQ(sliced_data[kVocabSize], raw_data[3 * kVocabSize]);
+    }
+
+    auto opt_in_gen = OgaGenerator::Create(*model, *params);
+    const std::array<size_t, 2> exact_lengths{2, 2};
+    opt_in_gen->AppendTokenSequences(*sequences, exact_lengths.data(), exact_lengths.size());
+    EXPECT_EQ(read_int_tensor(*opt_in_gen->GetInput("attention_mask")),
+              (std::vector<int64_t>{1, 1, 1, 1}));
+    EXPECT_EQ(read_int_tensor(*opt_in_gen->GetInput("position_ids")),
+              (std::vector<int64_t>{0, 1, 0, 1}));
+    {
+      auto raw_logits = opt_in_gen->GetOutput("logits");
+      const auto* raw_data = reinterpret_cast<const float*>(raw_logits->Data());
+      auto sliced_logits = opt_in_gen->GetLogits();
+      const auto* sliced_data = reinterpret_cast<const float*>(sliced_logits->Data());
+      EXPECT_FLOAT_EQ(sliced_data[0], raw_data[1 * kVocabSize]);
+      EXPECT_FLOAT_EQ(sliced_data[kVocabSize], raw_data[3 * kVocabSize]);
+    }
+
+    auto bad_count_gen = OgaGenerator::Create(*model, *params);
+    const std::array<size_t, 1> short_lengths{2};
+    EXPECT_THROW(bad_count_gen->AppendTokenSequences(
+                     *sequences, short_lengths.data(), short_lengths.size()),
+                 std::runtime_error);
+    const std::array<size_t, 2> too_long_lengths{3, 2};
+    EXPECT_THROW(bad_count_gen->AppendTokenSequences(
+                     *sequences, too_long_lengths.data(), too_long_lengths.size()),
+                 std::runtime_error);
+
+    // All-zero valid_lengths replaces ignored suffix tokens with pad_token_id placeholders.
+    auto all_zero_seqs = OgaSequences::Create();
+    const std::array<int32_t, 2> ignored_oov{999999, 888888};
+    all_zero_seqs->Append(ignored_oov.data(), ignored_oov.size());
+    all_zero_seqs->Append(ignored_oov.data(), ignored_oov.size());
+    const std::array<size_t, 2> zero_lengths{0, 0};
+    auto all_zero_gen = OgaGenerator::Create(*model, *params);
+    all_zero_gen->AppendTokenSequences(*all_zero_seqs, zero_lengths.data(), zero_lengths.size());
+    EXPECT_EQ(read_int_tensor(*all_zero_gen->GetInput("attention_mask")),
+              (std::vector<int64_t>{0, 0}));
+    EXPECT_EQ(all_zero_gen->GetSequenceData(0)[0], kPadTokenId);
+    EXPECT_EQ(all_zero_gen->GetSequenceData(1)[0], kPadTokenId);
+
+    // Unsupported model states fail closed before mutating sequence state.
+    for (const char* unsupported_path : {MODEL_PATH "lfm2-vl",
+                                         MODEL_PATH "hf-internal-testing/tiny-random-lfm2-fp32"}) {
+      auto unsupported_model = OgaModel::Create(unsupported_path);
+      auto unsupported_params = OgaGeneratorParams::Create(*unsupported_model);
+      auto unsupported_gen = OgaGenerator::Create(*unsupported_model, *unsupported_params);
+      auto single_seq = OgaSequences::Create();
+      const std::array<int32_t, 2> tok{2, 3};
+      single_seq->Append(tok.data(), tok.size());
+      const std::array<size_t, 1> single_len{2};
+      EXPECT_THROW(unsupported_gen->AppendTokenSequences(
+                       *single_seq, single_len.data(), single_len.size()),
+                   std::runtime_error);
+      EXPECT_EQ(unsupported_gen->TokenCount(), 0u);
+    }
+  }
+
+  // Batched AppendTokenSequencesWithLengths with an explicit empty sequence (row 1 valid length == 0).
   {
     auto params = OgaGeneratorParams::Create(*model);
     params->SetSearchOption("min_length", 5);
@@ -3854,7 +3927,8 @@ TEST(CAPITests, AllPadPrefillSingleAndBatched) {
     const std::array<int32_t, 3> seq0{2, 3, 4};
     sequences->Append(seq0.data(), seq0.size());
     sequences->Append(nullptr, 0);
-    generator->AppendTokenSequences(*sequences);
+    const std::array<size_t, 2> valid_lengths{seq0.size(), 0};
+    generator->AppendTokenSequences(*sequences, valid_lengths.data(), valid_lengths.size());
     EXPECT_EQ(read_int_tensor(*generator->GetInput("attention_mask")),
               (std::vector<int64_t>{1, 1, 1, 0, 0, 0}));
     EXPECT_EQ(read_int_tensor(*generator->GetInput("position_ids")),
@@ -3867,7 +3941,7 @@ TEST(CAPITests, AllPadPrefillSingleAndBatched) {
     ASSERT_EQ(generator->GetSequenceCount(1), 5u);
   }
 
-  // Batched AppendTokenSequences preserves real BOS/EOS tokens equal to pad_token_id (98).
+  // Batched AppendTokenSequencesWithLengths preserves real BOS/EOS tokens equal to pad_token_id (98).
   {
     auto params = OgaGeneratorParams::Create(*model);
     params->SetSearchOption("min_length", 4);
@@ -3879,7 +3953,8 @@ TEST(CAPITests, AllPadPrefillSingleAndBatched) {
     const std::array<int32_t, 1> seq1{kPadTokenId};
     sequences->Append(seq0.data(), seq0.size());
     sequences->Append(seq1.data(), seq1.size());
-    generator->AppendTokenSequences(*sequences);
+    const std::array<size_t, 2> valid_lengths{seq0.size(), seq1.size()};
+    generator->AppendTokenSequences(*sequences, valid_lengths.data(), valid_lengths.size());
     EXPECT_EQ(read_int_tensor(*generator->GetInput("attention_mask")),
               (std::vector<int64_t>{1, 1, 1, 0}));
     EXPECT_EQ(read_int_tensor(*generator->GetInput("position_ids")),
@@ -3917,23 +3992,37 @@ TEST(CAPITests, AllPadPrefillSingleAndBatched) {
     EXPECT_EQ(seq1_out[0], kPadTokenId);
   }
 
-  // Single-sequence beam search AppendTokenSequences preserves a trailing token equal to pad_token_id.
+  // Single-sequence beam search: default AppendTokenSequences masks trailing pad_token_id, while
+  // opt-in AppendTokenSequencesWithLengths preserves it.
   {
+    constexpr size_t kVocabSize = 1000;
     auto params = OgaGeneratorParams::Create(*model);
     params->SetSearchOption("max_length", 8);
     params->SetSearchOption("num_beams", 2);
-    auto generator = OgaGenerator::Create(*model, *params);
     auto sequences = OgaSequences::Create();
     const std::array<int32_t, 3> seq0{2, 3, kPadTokenId};
     sequences->Append(seq0.data(), seq0.size());
-    generator->AppendTokenSequences(*sequences);
 
-    auto raw_logits = generator->GetOutput("logits");
-    const auto* raw_data = reinterpret_cast<const float*>(raw_logits->Data());
-    auto sliced_logits = generator->GetLogits();
-    const auto* sliced_data = reinterpret_cast<const float*>(sliced_logits->Data());
-    constexpr size_t kVocabSize = 1000;
-    EXPECT_FLOAT_EQ(sliced_data[0], raw_data[2 * kVocabSize]);
+    auto default_beam_gen = OgaGenerator::Create(*model, *params);
+    default_beam_gen->AppendTokenSequences(*sequences);
+    {
+      auto raw_logits = default_beam_gen->GetOutput("logits");
+      const auto* raw_data = reinterpret_cast<const float*>(raw_logits->Data());
+      auto sliced_logits = default_beam_gen->GetLogits();
+      const auto* sliced_data = reinterpret_cast<const float*>(sliced_logits->Data());
+      EXPECT_FLOAT_EQ(sliced_data[0], raw_data[1 * kVocabSize]);
+    }
+
+    auto opt_in_beam_gen = OgaGenerator::Create(*model, *params);
+    const std::array<size_t, 1> valid_lengths{seq0.size()};
+    opt_in_beam_gen->AppendTokenSequences(*sequences, valid_lengths.data(), valid_lengths.size());
+    {
+      auto raw_logits = opt_in_beam_gen->GetOutput("logits");
+      const auto* raw_data = reinterpret_cast<const float*>(raw_logits->Data());
+      auto sliced_logits = opt_in_beam_gen->GetLogits();
+      const auto* sliced_data = reinterpret_cast<const float*>(sliced_logits->Data());
+      EXPECT_FLOAT_EQ(sliced_data[0], raw_data[2 * kVocabSize]);
+    }
   }
 }
 
@@ -4253,13 +4342,25 @@ TEST(CAPITests, SlidingWindowKvCachePrefillDecodeAndContinuation) {
       EXPECT_FLOAT_EQ(data[3], 60.0f);
     }
 
-    // Exact-window left-aligned prompt ending in token 0 (sharing pad_token_id) on known-length
-    // AppendTokenSequences keeps all 3 tokens unmasked when Generator-added padding is zero.
-    auto generator_exact_eos = OgaGenerator::Create(*model, *params);
+    // Exact-window left-aligned prompt ending in token 0 (sharing pad_token_id) on opt-in
+    // AppendTokenSequencesWithLengths keeps all 3 tokens unmasked, while default AppendTokenSequences
+    // masks trailing 0 and selects token 5.
     const std::array<int32_t, 3> exact_eos_window{2, 5, 0};
     auto eos_sequences = OgaSequences::Create();
     eos_sequences->Append(exact_eos_window.data(), exact_eos_window.size());
-    generator_exact_eos->AppendTokenSequences(*eos_sequences);
+
+    auto generator_default_eos = OgaGenerator::Create(*model, *params);
+    generator_default_eos->AppendTokenSequences(*eos_sequences);
+    {
+      auto logits = generator_default_eos->GetLogits();
+      const auto* data = reinterpret_cast<const float*>(logits->Data());
+      EXPECT_FLOAT_EQ(data[0], 5.0f);
+      EXPECT_FLOAT_EQ(data[1], 1.0f);
+    }
+
+    auto generator_exact_eos = OgaGenerator::Create(*model, *params);
+    const std::array<size_t, 1> exact_eos_len{exact_eos_window.size()};
+    generator_exact_eos->AppendTokenSequences(*eos_sequences, exact_eos_len.data(), exact_eos_len.size());
     {
       auto mask_tensor = generator_exact_eos->GetInput("attention_mask");
       const auto* mask_data = reinterpret_cast<const int64_t*>(mask_tensor->Data());
@@ -4278,9 +4379,9 @@ TEST(CAPITests, SlidingWindowKvCachePrefillDecodeAndContinuation) {
     }
   }
 
-  // 3. Right-aligned exact-window prompt starting with BOS==0 on known-length AppendTokenSequences keeps BOS
-  //    unmasked at position 0, while flat AppendTokens preserves caller-padded inference, and batched/beam
-  //    configurations are rejected.
+  // 3. Right-aligned exact-window prompt starting with BOS==0 on opt-in AppendTokenSequencesWithLengths keeps BOS
+  //    unmasked at position 0, while default AppendTokenSequences and flat AppendTokens preserve caller-padded
+  //    inference, and batched/beam configurations are rejected.
   {
     ScopedDir pkg{write_package("exact_bos", "right", 8)};
     auto model = OgaModel::Create(pkg.path.string().c_str());
@@ -4290,7 +4391,8 @@ TEST(CAPITests, SlidingWindowKvCachePrefillDecodeAndContinuation) {
     const std::array<int32_t, 3> exact_bos{0, 5, 6};
     auto bos_sequences = OgaSequences::Create();
     bos_sequences->Append(exact_bos.data(), exact_bos.size());
-    generator->AppendTokenSequences(*bos_sequences);
+    const std::array<size_t, 1> exact_bos_len{exact_bos.size()};
+    generator->AppendTokenSequences(*bos_sequences, exact_bos_len.data(), exact_bos_len.size());
     {
       auto mask_tensor = generator->GetInput("attention_mask");
       const auto* mask_data = reinterpret_cast<const int64_t*>(mask_tensor->Data());
@@ -4516,12 +4618,13 @@ TEST(CAPITests, SlidingWindowPipelineSkipsNonTargetLmHeadAndPreservesZeroPadToke
   auto params = OgaGeneratorParams::Create(*model);
   auto generator = OgaGenerator::Create(*model, *params);
 
-  // Known-length AppendTokenSequences prompt [2, 3, 4, 0] -> [2, 3, 4, 0, 0, 0]:
+  // Opt-in AppendTokenSequencesWithLengths prompt [2, 3, 4, 0] -> [2, 3, 4, 0, 0, 0]:
   // Window 0 skips lm_head; Window 1 runs lm_head and selects trailing real token 0 (not pad slot 2).
   const std::array<int32_t, 4> prompt1{2, 3, 4, 0};
   auto seq1 = OgaSequences::Create();
   seq1->Append(prompt1.data(), prompt1.size());
-  generator->AppendTokenSequences(*seq1);
+  const std::array<size_t, 1> len1{prompt1.size()};
+  generator->AppendTokenSequences(*seq1, len1.data(), len1.size());
   {
     auto logits = generator->GetLogits();
     const auto* data = reinterpret_cast<const float*>(logits->Data());
@@ -4537,11 +4640,12 @@ TEST(CAPITests, SlidingWindowPipelineSkipsNonTargetLmHeadAndPreservesZeroPadToke
   EXPECT_EQ(generator->GetSequenceData(0)[6], 6);
   EXPECT_EQ(generator->GetSequenceData(0)[7], 3);
 
-  // Exact-window continuation [5, 6, 0] on AppendTokenSequences keeps trailing token 0 unmasked.
+  // Exact-window continuation [5, 6, 0] on opt-in AppendTokenSequencesWithLengths keeps trailing token 0 unmasked.
   const std::array<int32_t, 3> prompt2{5, 6, 0};
   auto seq2 = OgaSequences::Create();
   seq2->Append(prompt2.data(), prompt2.size());
-  generator->AppendTokenSequences(*seq2);
+  const std::array<size_t, 1> len2{prompt2.size()};
+  generator->AppendTokenSequences(*seq2, len2.data(), len2.size());
   {
     auto logits = generator->GetLogits();
     const auto* data = reinterpret_cast<const float*>(logits->Data());
@@ -4563,5 +4667,179 @@ TEST(CAPITests, SlidingWindowPipelineSkipsNonTargetLmHeadAndPreservesZeroPadToke
     EXPECT_FLOAT_EQ(data[0], 4.0f);  // Last real token ID from Window 0
     EXPECT_FLOAT_EQ(data[1], 2.0f);  // Position 2
     EXPECT_FLOAT_EQ(data[2], 3.0f);  // 3 active unmasked slots
+  }
+
+  // Non-sliding pipeline preserves legacy stage routing: a 1-token initial prompt and a 1-token
+  // continuation both run run_on_token_gen stages rather than skipping decode-only stages, while a
+  // window_size=1 sliding pipeline runs run_on_prompt on its 1-token prefill.
+  static constexpr uint8_t kPromptMarkerHeadGraph[] = {
+      0x08, 0x08, 0x3a, 0xbb, 0x01, 0x0a, 0x1b, 0x0a, 0x06, 0x68, 0x69, 0x64, 0x64, 0x65, 0x6e, 0x0a,
+      0x04, 0x62, 0x69, 0x61, 0x73, 0x12, 0x06, 0x6c, 0x6f, 0x67, 0x69, 0x74, 0x73, 0x22, 0x03, 0x41,
+      0x64, 0x64, 0x12, 0x08, 0x68, 0x65, 0x61, 0x64, 0x5f, 0x31, 0x30, 0x30, 0x2a, 0x50, 0x08, 0x01,
+      0x08, 0x01, 0x08, 0x10, 0x10, 0x01, 0x22, 0x40, 0x00, 0x00, 0xc8, 0x42, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x9c, 0x46,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x42, 0x04, 0x62, 0x69, 0x61, 0x73, 0x5a, 0x1f,
+      0x0a, 0x06, 0x68, 0x69, 0x64, 0x64, 0x65, 0x6e, 0x12, 0x15, 0x0a, 0x13, 0x08, 0x01, 0x12, 0x0f,
+      0x0a, 0x02, 0x08, 0x01, 0x0a, 0x05, 0x12, 0x03, 0x73, 0x65, 0x71, 0x0a, 0x02, 0x08, 0x10, 0x62,
+      0x1f, 0x0a, 0x06, 0x6c, 0x6f, 0x67, 0x69, 0x74, 0x73, 0x12, 0x15, 0x0a, 0x13, 0x08, 0x01, 0x12,
+      0x0f, 0x0a, 0x02, 0x08, 0x01, 0x0a, 0x05, 0x12, 0x03, 0x73, 0x65, 0x71, 0x0a, 0x02, 0x08, 0x10,
+      0x42, 0x04, 0x0a, 0x00, 0x10, 0x0d};
+  static constexpr uint8_t kDecodeMarkerHeadGraph[] = {
+      0x08, 0x08, 0x3a, 0xbb, 0x01, 0x0a, 0x1b, 0x0a, 0x06, 0x68, 0x69, 0x64, 0x64, 0x65, 0x6e, 0x0a,
+      0x04, 0x62, 0x69, 0x61, 0x73, 0x12, 0x06, 0x6c, 0x6f, 0x67, 0x69, 0x74, 0x73, 0x22, 0x03, 0x41,
+      0x64, 0x64, 0x12, 0x08, 0x68, 0x65, 0x61, 0x64, 0x5f, 0x32, 0x30, 0x30, 0x2a, 0x50, 0x08, 0x01,
+      0x08, 0x01, 0x08, 0x10, 0x10, 0x01, 0x22, 0x40, 0x00, 0x00, 0x48, 0x43, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x40, 0x9c, 0x46, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x42, 0x04, 0x62, 0x69, 0x61, 0x73, 0x5a, 0x1f,
+      0x0a, 0x06, 0x68, 0x69, 0x64, 0x64, 0x65, 0x6e, 0x12, 0x15, 0x0a, 0x13, 0x08, 0x01, 0x12, 0x0f,
+      0x0a, 0x02, 0x08, 0x01, 0x0a, 0x05, 0x12, 0x03, 0x73, 0x65, 0x71, 0x0a, 0x02, 0x08, 0x10, 0x62,
+      0x1f, 0x0a, 0x06, 0x6c, 0x6f, 0x67, 0x69, 0x74, 0x73, 0x12, 0x15, 0x0a, 0x13, 0x08, 0x01, 0x12,
+      0x0f, 0x0a, 0x02, 0x08, 0x01, 0x0a, 0x05, 0x12, 0x03, 0x73, 0x65, 0x71, 0x0a, 0x02, 0x08, 0x10,
+      0x42, 0x04, 0x0a, 0x00, 0x10, 0x0d};
+
+  auto write_stage_routing_pkg = [&](const std::string& suffix, const std::string& sliding_json) {
+    std::filesystem::path dir =
+        std::filesystem::temp_directory_path() / ("ortgenai_pipe_routing_" + suffix);
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir);
+    {
+      std::ofstream out(dir / "backbone.onnx", std::ios::binary);
+      out.write(reinterpret_cast<const char*>(kPipelineBackboneGraph), sizeof(kPipelineBackboneGraph));
+    }
+    {
+      std::ofstream out(dir / "prompt_head.onnx", std::ios::binary);
+      out.write(reinterpret_cast<const char*>(kPromptMarkerHeadGraph), sizeof(kPromptMarkerHeadGraph));
+    }
+    {
+      std::ofstream out(dir / "decode_head.onnx", std::ios::binary);
+      out.write(reinterpret_cast<const char*>(kDecodeMarkerHeadGraph), sizeof(kDecodeMarkerHeadGraph));
+    }
+    {
+      std::ofstream cfg_out(dir / "genai_config.json", std::ios::binary);
+      cfg_out << R"({
+  "model": {
+    "type": "decoder-pipeline",
+    "vocab_size": 16,
+    "context_length": 16,
+    "pad_token_id": 0,
+    "bos_token_id": 0,
+    "eos_token_id": 15,
+    "decoder": {)"
+              << sliding_json << R"(
+      "inputs": {
+        "input_ids": "input_ids",
+        "position_ids": "position_ids",
+        "attention_mask": "attention_mask"
+      },
+      "outputs": {
+        "logits": "logits"
+      },
+      "pipeline": [
+        {
+          "backbone": {
+            "filename": "backbone.onnx",
+            "inputs": ["input_ids", "position_ids", "attention_mask"],
+            "outputs": ["hidden"]
+          }
+        },
+        {
+          "prompt_head": {
+            "filename": "prompt_head.onnx",
+            "run_on_prompt": true,
+            "run_on_token_gen": false,
+            "is_lm_head": true,
+            "inputs": ["hidden"],
+            "outputs": ["logits"]
+          }
+        },
+        {
+          "decode_head": {
+            "filename": "decode_head.onnx",
+            "run_on_prompt": false,
+            "run_on_token_gen": true,
+            "is_lm_head": true,
+            "inputs": ["hidden"],
+            "outputs": ["logits"]
+          }
+        }
+      ]
+    }
+  },
+  "search": {
+    "do_sample": false,
+    "max_length": 16
+  }
+})";
+    }
+    return dir;
+  };
+
+  for (const auto& [suffix, sliding_json] : std::array<std::pair<std::string, std::string>, 2>{
+           std::pair<std::string, std::string>{"no_sw", ""},
+           std::pair<std::string, std::string>{
+               "disabled_sw",
+               R"("sliding_window": {"window_size": 1, "pad_value": 0, "alignment": "right", "slide_key_value_cache": false, "slide_inputs": false},)"}}) {
+    ScopedDir routing_pkg{write_stage_routing_pkg(suffix, sliding_json)};
+    auto routing_model = OgaModel::Create(routing_pkg.path.string().c_str());
+    auto routing_params = OgaGeneratorParams::Create(*routing_model);
+
+    // 1-token initial prompt runs decode_head (+200 -> token 6), not prompt_head (+100 -> token 5).
+    auto one_tok_gen = OgaGenerator::Create(*routing_model, *routing_params);
+    const std::array<int32_t, 1> single_prompt{4};
+    one_tok_gen->AppendTokens(single_prompt.data(), single_prompt.size());
+    {
+      auto logits = one_tok_gen->GetLogits();
+      const auto* data = reinterpret_cast<const float*>(logits->Data());
+      EXPECT_FLOAT_EQ(data[0], 204.0f) << suffix;
+    }
+    one_tok_gen->GenerateNextToken();
+    EXPECT_EQ(one_tok_gen->GetSequenceData(0)[1], 6) << suffix;
+
+    // 2-token initial prompt runs prompt_head (+100 -> token 5), while 1-token continuation runs decode_head (+200 -> token 6).
+    auto multi_tok_gen = OgaGenerator::Create(*routing_model, *routing_params);
+    const std::array<int32_t, 2> two_prompt{2, 3};
+    multi_tok_gen->AppendTokens(two_prompt.data(), two_prompt.size());
+    {
+      auto logits = multi_tok_gen->GetLogits();
+      const auto* data = reinterpret_cast<const float*>(logits->Data());
+      EXPECT_FLOAT_EQ(data[0], 103.0f) << suffix;
+    }
+    multi_tok_gen->GenerateNextToken();
+    EXPECT_EQ(multi_tok_gen->GetSequenceData(0)[2], 5) << suffix;
+
+    const std::array<int32_t, 1> one_cont{7};
+    multi_tok_gen->AppendTokens(one_cont.data(), one_cont.size());
+    {
+      auto logits = multi_tok_gen->GetLogits();
+      const auto* data = reinterpret_cast<const float*>(logits->Data());
+      EXPECT_FLOAT_EQ(data[0], 207.0f) << suffix;
+    }
+    multi_tok_gen->GenerateNextToken();
+    EXPECT_EQ(multi_tok_gen->GetSequenceData(0)[4], 6) << suffix;
+  }
+
+  // Sliding window_size=1 pipeline runs prompt_head (+100 -> token 5) on 1-token prefill and decode_head (+200 -> token 6) on decode.
+  {
+    ScopedDir sw1_pkg{write_stage_routing_pkg(
+        "sw1",
+        R"("sliding_window": {"window_size": 1, "pad_value": 0, "alignment": "right", "slide_key_value_cache": false, "slide_inputs": true},)")};
+    auto sw1_model = OgaModel::Create(sw1_pkg.path.string().c_str());
+    auto sw1_params = OgaGeneratorParams::Create(*sw1_model);
+    auto sw1_gen = OgaGenerator::Create(*sw1_model, *sw1_params);
+    const std::array<int32_t, 1> single_prompt{4};
+    sw1_gen->AppendTokens(single_prompt.data(), single_prompt.size());
+    {
+      auto logits = sw1_gen->GetLogits();
+      const auto* data = reinterpret_cast<const float*>(logits->Data());
+      EXPECT_FLOAT_EQ(data[0], 104.0f);
+    }
+    sw1_gen->GenerateNextToken();
+    sw1_gen->GenerateNextToken();
+    EXPECT_EQ(sw1_gen->GetSequenceData(0)[1], 5);
+    EXPECT_EQ(sw1_gen->GetSequenceData(0)[2], 6);
   }
 }

@@ -227,6 +227,11 @@ void SpeculativeDecodingState::SetExtraInputs(const std::vector<ExtraInput>& ext
   draft_state_->SetExtraInputs(extra_inputs);
 }
 
+bool SpeculativeDecodingState::SupportsExplicitPrefillLengths() const {
+  return draft_state_->SupportsExplicitPrefillLengths() &&
+         target_state_->SupportsExplicitPrefillLengths();
+}
+
 void SpeculativeDecodingState::PreparePrefill(std::optional<ValidTokenRange> valid_range) {
   State::PreparePrefill(valid_range);
   draft_state_->PreparePrefill(valid_range);

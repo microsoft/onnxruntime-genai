@@ -63,6 +63,7 @@ struct DecoderOnlyPipelineState : State {
   DecoderOnlyPipelineState& operator=(const DecoderOnlyPipelineState&) = delete;
 
   void SetExtraInputs(const std::vector<ExtraInput>& extra_inputs) override;
+  bool SupportsExplicitPrefillLengths() const override;
 
   DeviceSpan<float> Run(int total_length, DeviceSpan<int32_t>& next_tokens,
                         DeviceSpan<int32_t> next_indices) override;
@@ -88,6 +89,7 @@ struct DecoderOnlyPipelineState : State {
   std::unique_ptr<InputIDs> input_ids_;  // Made protected for derived class access
 
  private:
+  bool CanSkipLmHeadStage(size_t stage_id) const;
   void WaitForPendingKeyValueCacheUpdates();
 
   const DecoderOnlyPipelineModel& model_;

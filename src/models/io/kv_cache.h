@@ -62,16 +62,16 @@ struct KeyValueCache {
 
   virtual bool IsModelManaged() const { return false; }
 
-  virtual void Prepare(DeviceSpan<int32_t> beam_indices, int total_length, size_t next_input_width) {
-    (void)next_input_width;
+  virtual void Prepare(DeviceSpan<int32_t> beam_indices, int total_length, size_t next_kv_width) {
+    (void)next_kv_width;
     Update(beam_indices, total_length);
   }
 
   virtual void OnRunComplete() {}
 
-  virtual void CommitLayers(std::span<const size_t> layer_indices, size_t next_input_width) {
+  virtual void CommitLayers(std::span<const size_t> layer_indices, size_t next_kv_width) {
     (void)layer_indices;
-    (void)next_input_width;
+    (void)next_kv_width;
     throw std::runtime_error("CommitLayers is not supported.");
   }
 
@@ -89,6 +89,16 @@ bool CanUseTopLevelDeviceKeyValueCachePolicy(const Model& model);
 // Returns true when the runtime uses a non-rewindable windowed KV cache.
 bool UsesNonRewindableWindowedKeyValueCache(
     const Model& model, const Config::Model::Decoder& decoder);
+
+// Returns true when CreateStandardKeyValueCache selects WindowedKeyValueCache for `model`.
+bool SelectsWindowedKeyValueCache(const Model& model);
+
+// Resolves the KV-cache output slot width for a step from the step's input token width.
+// Models with slide_key_value_cache produce window_size KV slots on prefill even when
+// slide_inputs is false and next_input_width is shorter than window_size.
+size_t ResolveKeyValueCacheSlotWidth(const Config::Model::Decoder& decoder,
+                                     bool is_prefill,
+                                     size_t next_input_width);
 
 // Standard exposed past/present cache policy shared by EPs that do not provide a custom design.
 std::unique_ptr<KeyValueCache> CreateStandardKeyValueCache(State& state);

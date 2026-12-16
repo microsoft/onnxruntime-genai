@@ -208,6 +208,14 @@ struct StaticCacheManager : CacheManager {
 
   bool SupportsDynamicBatching() const override;
 
+  size_t MaxBatchSize() const override { return uses_windowed_kv_cache_ ? 1 : 4; }
+
+  size_t MaxStaticBatchSize() const override { return uses_windowed_kv_cache_ ? 1 : 0; }
+
+  size_t MaxStaticRequestLength() const override {
+    return uses_windowed_kv_cache_ ? static_cast<size_t>(model_->config_->model.context_length) : 0;
+  }
+
   std::vector<std::shared_ptr<Request>> AllocatedRequests() const override;
 
   bool IsResident(const std::shared_ptr<Request>& request) const override;
@@ -215,6 +223,9 @@ struct StaticCacheManager : CacheManager {
   size_t ResidentRequestCount() const override { return cache_allocated_requests_.size(); }
 
  private:
+  void PrepareStepForRequests(const std::vector<std::shared_ptr<Request>>& requests);
+
+  bool uses_windowed_kv_cache_{false};
   std::shared_ptr<GeneratorParams> params_;
   std::unique_ptr<KeyValueCache> key_value_cache_;
   std::vector<std::shared_ptr<Request>> cache_allocated_requests_;

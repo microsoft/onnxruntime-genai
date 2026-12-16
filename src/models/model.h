@@ -102,6 +102,7 @@ struct State {
   // the state up to date, and StartTurn before it runs the appended tokens. Default no-op.
   virtual void DiscardNextLogits() {}
   virtual void StartTurn() {}
+  virtual bool SupportsExplicitPrefillLengths() const { return false; }
   virtual void PreparePrefill(std::optional<ValidTokenRange> valid_range = std::nullopt) {
     prefill_pending_ = true;
     prefill_valid_range_ = valid_range;

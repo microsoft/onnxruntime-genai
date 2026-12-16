@@ -1399,11 +1399,12 @@ TEST(WindowedKvCacheEndToEndTest, EvictsOldestEntriesAcrossDecodeToPrefillTransi
 
   {
     // Right-aligned (left-padded), window_size=3, context_length=6, BOS == PAD == 0.
-    // 1a. Known-length AppendTokenSequences [0, 5] -> [0, 0, 5] vs explicitly caller-padded [0, 0, 5] with {1, 3}.
+    // 1a. Opt-in AppendTokenSequences([0, 5], {2}) -> [0, 0, 5] vs explicitly caller-padded [0, 0, 5] with {1, 3}.
     auto gen_padded = CreateGenerator(*model, *params);
     const std::array<int32_t, 2> bos_short{0, 5};
     std::array<std::span<const int32_t>, 1> bos_short_seqs{std::span<const int32_t>{bos_short}};
-    gen_padded->AppendTokenSequences(bos_short_seqs);
+    const std::array<size_t, 1> bos_short_len{bos_short.size()};
+    gen_padded->AppendTokenSequences(bos_short_seqs, bos_short_len);
 
     auto gen_explicit = CreateGenerator(*model, *params);
     const std::array<int32_t, 3> bos_explicit{0, 0, 5};
@@ -1428,12 +1429,13 @@ TEST(WindowedKvCacheEndToEndTest, EvictsOldestEntriesAcrossDecodeToPrefillTransi
       EXPECT_FLOAT_EQ(logits_explicit[i], logits_padded[i]);
     }
 
-    // 1b. Exact-window [0, 5, 6] on known-length AppendTokenSequences keeps BOS unmasked at pos 0,
-    // while flat AppendTokens([0, 5, 6]) preserves caller-supplied left-padding inference.
+    // 1b. Exact-window [0, 5, 6] on opt-in AppendTokenSequences({3}) keeps BOS unmasked at pos 0,
+    // while default AppendTokenSequences and flat AppendTokens([0, 5, 6]) preserve caller-padded inference.
     auto gen_exact = CreateGenerator(*model, *params);
     const std::array<int32_t, 3> bos_exact{0, 5, 6};
     std::array<std::span<const int32_t>, 1> bos_exact_seqs{std::span<const int32_t>{bos_exact}};
-    gen_exact->AppendTokenSequences(bos_exact_seqs);
+    const std::array<size_t, 1> bos_exact_len{bos_exact.size()};
+    gen_exact->AppendTokenSequences(bos_exact_seqs, bos_exact_len);
     EXPECT_EQ(read_ort_int_vec(gen_exact->state_->GetInput("attention_mask")),
               (std::vector<int64_t>{0, 0, 0, 1, 1, 1}));
     EXPECT_EQ(read_ort_int_vec(gen_exact->state_->GetInput("position_ids")),
@@ -1443,6 +1445,13 @@ TEST(WindowedKvCacheEndToEndTest, EvictsOldestEntriesAcrossDecodeToPrefillTransi
     EXPECT_FLOAT_EQ(logits_exact[1], 2.0f);
     EXPECT_FLOAT_EQ(logits_exact[2], 110.0f);
     EXPECT_FLOAT_EQ(logits_exact[3], 60.0f);
+
+    auto gen_default_seq = CreateGenerator(*model, *params);
+    gen_default_seq->AppendTokenSequences(bos_exact_seqs);
+    EXPECT_EQ(read_ort_int_vec(gen_default_seq->state_->GetInput("attention_mask")),
+              (std::vector<int64_t>{0, 0, 0, 0, 1, 1}));
+    EXPECT_EQ(read_ort_int_vec(gen_default_seq->state_->GetInput("position_ids")),
+              (std::vector<int64_t>{0, 0, 1}));
 
     auto gen_flat_padded = CreateGenerator(*model, *params);
     gen_flat_padded->AppendTokens(bos_exact);
@@ -1513,11 +1522,12 @@ TEST(WindowedKvCacheEndToEndTest, EvictsOldestEntriesAcrossDecodeToPrefillTransi
       EXPECT_FLOAT_EQ(logits_one_explicit[i], logits_one_padded[i]);
     }
 
-    // 2b. 2 valid tokens (trailing real EOS==0 + 1 pad): known-length AppendTokenSequences [2, 0] vs explicit {0, 2}.
+    // 2b. 2 valid tokens (trailing real EOS==0 + 1 pad): opt-in AppendTokenSequences([2, 0], {2}) vs explicit {0, 2}.
     auto gen_two_padded = CreateGenerator(*left_model, *left_params);
     const std::array<int32_t, 2> eos_short{2, 0};
     std::array<std::span<const int32_t>, 1> eos_short_seqs{std::span<const int32_t>{eos_short}};
-    gen_two_padded->AppendTokenSequences(eos_short_seqs);
+    const std::array<size_t, 1> eos_short_len{eos_short.size()};
+    gen_two_padded->AppendTokenSequences(eos_short_seqs, eos_short_len);
 
     auto gen_two_explicit = CreateGenerator(*left_model, *left_params);
     gen_two_explicit->AppendTokens(two_zeros, ValidTokenRange{0, 2});
@@ -1540,11 +1550,13 @@ TEST(WindowedKvCacheEndToEndTest, EvictsOldestEntriesAcrossDecodeToPrefillTransi
       EXPECT_FLOAT_EQ(logits_two_explicit[i], logits_two_padded[i]);
     }
 
-    // 2c. Exact-window [2, 5, 0] on known-length AppendTokenSequences keeps trailing EOS==0 at pos 2.
+    // 2c. Exact-window [2, 5, 0] on opt-in AppendTokenSequences({3}) keeps trailing EOS==0 at pos 2,
+    // while default AppendTokenSequences masks trailing 0 at pos 2.
     auto gen_eos_exact = CreateGenerator(*left_model, *left_params);
     const std::array<int32_t, 3> eos_exact{2, 5, 0};
     std::array<std::span<const int32_t>, 1> eos_exact_seqs{std::span<const int32_t>{eos_exact}};
-    gen_eos_exact->AppendTokenSequences(eos_exact_seqs);
+    const std::array<size_t, 1> eos_exact_len{eos_exact.size()};
+    gen_eos_exact->AppendTokenSequences(eos_exact_seqs, eos_exact_len);
     EXPECT_EQ(read_ort_int_vec(gen_eos_exact->state_->GetInput("attention_mask")),
               (std::vector<int64_t>{0, 0, 0, 1, 1, 1}));
     EXPECT_EQ(read_ort_int_vec(gen_eos_exact->state_->GetInput("position_ids")),
@@ -1554,6 +1566,13 @@ TEST(WindowedKvCacheEndToEndTest, EvictsOldestEntriesAcrossDecodeToPrefillTransi
     EXPECT_FLOAT_EQ(logits_eos_exact[1], 2.0f);
     EXPECT_FLOAT_EQ(logits_eos_exact[2], 70.0f);
     EXPECT_FLOAT_EQ(logits_eos_exact[3], 60.0f);
+
+    auto gen_eos_default = CreateGenerator(*left_model, *left_params);
+    gen_eos_default->AppendTokenSequences(eos_exact_seqs);
+    EXPECT_EQ(read_ort_int_vec(gen_eos_default->state_->GetInput("attention_mask")),
+              (std::vector<int64_t>{0, 0, 0, 1, 1, 0}));
+    EXPECT_EQ(read_ort_int_vec(gen_eos_default->state_->GetInput("position_ids")),
+              (std::vector<int64_t>{0, 1, 0}));
   }
 }
 

@@ -23,17 +23,19 @@ void CheckWindowedKvCacheRewind(int windowed_cache_size, int current_length, siz
 struct WindowedKeyValueCache : KeyValueCache {
   WindowedKeyValueCache(State& state);
 
+  static void ValidateModel(const Model& model);
+
   void Add() override;
 
   void Update(DeviceSpan<int32_t> beam_indices, int current_length) override;
 
   bool IsPartialUpdateSupported() const override { return true; }
 
-  void Prepare(DeviceSpan<int32_t> beam_indices, int total_length, size_t next_input_width) override;
+  void Prepare(DeviceSpan<int32_t> beam_indices, int total_length, size_t next_kv_width) override;
 
   void OnRunComplete() override;
 
-  void CommitLayers(std::span<const size_t> layer_indices, size_t next_input_width) override;
+  void CommitLayers(std::span<const size_t> layer_indices, size_t next_kv_width) override;
 
   void PartialUpdate(DeviceSpan<int32_t> beam_indices, int total_length,
                      std::span<const size_t> layer_indices_to_update) override;
@@ -60,7 +62,7 @@ struct WindowedKeyValueCache : KeyValueCache {
                                                            const CacheTensorShape& initial_value_cache_shape_in,
                                                            const CacheTensorShape& initial_value_cache_shape_out);
 
-  void PrepareLayer(size_t layer_idx, size_t next_input_width);
+  void PrepareLayer(size_t layer_idx, size_t next_kv_width);
 
   DeviceInterface& Device() { return *model_.p_device_kvcache_; }
   Ort::Allocator& Allocator() { return model_.p_device_kvcache_->GetAllocator(); }

@@ -6,6 +6,7 @@
 #include "../logging.h"
 #include "../tracing.h"
 #include "decoder_only_pipeline.h"
+#include "io/qwen_vl_position_inputs.h"
 #include "io/windowed_kv_cache.h"
 
 namespace Generators {
@@ -257,13 +258,46 @@ void DecoderOnlyPipelineState::SetExtraInputs(const std::vector<ExtraInput>& ext
   }
 }
 
+bool DecoderOnlyPipelineState::SupportsExplicitPrefillLengths() const {
+  return dynamic_cast<const Qwen2VLPositionInputs*>(position_inputs_.get()) == nullptr;
+}
+
+bool DecoderOnlyPipelineState::CanSkipLmHeadStage(size_t stage_id) const {
+  const auto& stage = model_.config_->model.decoder.pipeline[stage_id];
+  if (!stage.is_lm_head || stage.reset_session_idx > -1) {
+    return false;
+  }
+  if (pipeline_state_id_to_partial_kv_cache_update_record_idx_.find(stage_id) !=
+      pipeline_state_id_to_partial_kv_cache_update_record_idx_.end()) {
+    return false;
+  }
+  const auto& logits_name = model_.config_->model.decoder.outputs.logits;
+  if (logits_name.empty() || stage.outputs.empty() ||
+      stage.output_names_forwarder.find(logits_name) != stage.output_names_forwarder.end()) {
+    return false;
+  }
+  if (!std::all_of(stage.outputs.begin(), stage.outputs.end(),
+                   [&logits_name](const std::string& output) { return output == logits_name; })) {
+    return false;
+  }
+  if (model_.sessions_[stage_id]) {
+    const auto session_outputs = model_.sessions_[stage_id]->GetOutputNames();
+    if (session_outputs.empty() ||
+        !std::all_of(session_outputs.begin(), session_outputs.end(),
+                     [&logits_name](const std::string& output) { return output == logits_name; })) {
+      return false;
+    }
+  }
+  return true;
+}
+
 void DecoderOnlyPipelineState::RunPipeline(int total_length, DeviceSpan<int32_t>& next_tokens,
                                            DeviceSpan<int32_t> next_indices, bool run_lm_head,
                                            size_t post_chunk_kv_width) {
   for (auto& pipeline_state : pipeline_states_) {
     if (first_run_ && !model_.config_->model.decoder.pipeline[pipeline_state->id_].run_on_prompt) {
       continue;
-    } else if (first_run_ && model_.config_->model.decoder.pipeline[pipeline_state->id_].is_lm_head && !run_lm_head) {
+    } else if (first_run_ && !run_lm_head && CanSkipLmHeadStage(pipeline_state->id_)) {
       continue;
     } else if (!first_run_ && !model_.config_->model.decoder.pipeline[pipeline_state->id_].run_on_token_gen) {
       continue;
@@ -432,7 +466,11 @@ DeviceSpan<float> DecoderOnlyPipelineState::Run(int total_length, DeviceSpan<int
   const auto explicit_valid_range = std::exchange(prefill_valid_range_, std::nullopt);
   auto row_valid_lengths = std::exchange(prefill_row_valid_lengths_, {});
   const bool is_prefill = std::exchange(prefill_pending_, false);
-  first_run_ = is_prefill;
+  const auto& sliding_window = model_.config_->model.decoder.sliding_window;
+  const bool has_sliding_window =
+      sliding_window.has_value() &&
+      (sliding_window->slide_inputs || sliding_window->slide_key_value_cache);
+  first_run_ = has_sliding_window ? (is_prefill || num_tokens > 1) : (num_tokens > 1);
 
   std::optional<ValidTokenRange> valid_range;
   if (params_->BatchBeamSize() == 1) {
@@ -448,7 +486,6 @@ DeviceSpan<float> DecoderOnlyPipelineState::Run(int total_length, DeviceSpan<int
     position_inputs_->PreparePrefillBatch(row_valid_lengths);
   }
 
-  const auto& sliding_window = model_.config_->model.decoder.sliding_window;
   const bool slide_inputs = sliding_window.has_value() && sliding_window->slide_inputs;
   const bool slide_prefill = is_prefill && slide_inputs;
   size_t chunk_size = num_tokens;
@@ -507,7 +544,9 @@ DeviceSpan<float> DecoderOnlyPipelineState::Run(int total_length, DeviceSpan<int
     }
     if (key_value_cache_ &&
         (!do_key_value_cache_partial_update_ || (i == 0 && !has_pending_kv_updates))) {
-      key_value_cache_->Prepare(next_indices, chunk_end_length, new_length);
+      const size_t next_kv_width = ResolveKeyValueCacheSlotWidth(
+          model_.config_->model.decoder, is_prefill, new_length);
+      key_value_cache_->Prepare(next_indices, chunk_end_length, next_kv_width);
     }
 
     auto next_windowed_tokens = WrapTensor<int32_t>(*model_.p_device_inputs_, *input_ids_->Get());

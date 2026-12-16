@@ -70,45 +70,65 @@ std::vector<WindowedKeyValueCache::LayerState> WindowedKeyValueCache::MakeInitia
   return per_layer_states;
 }
 
+void WindowedKeyValueCache::ValidateModel(const Model& model) {
+  const auto& decoder = model.config_->model.decoder;
+  if (decoder.num_hidden_layers <= 0) {
+    throw std::runtime_error(
+        "Expected there to be at least 1 layer in the model. Actual: " +
+        std::to_string(decoder.num_hidden_layers) +
+        ". Please check the num_hidden_layers attribute in the model configuration.");
+  }
+  if (!decoder.sliding_window.has_value()) {
+    throw std::runtime_error("WindowedKeyValueCache requires model.decoder.sliding_window.");
+  }
+
+  const int initial_window_size = decoder.sliding_window->window_size;
+  if (initial_window_size <= 1) {
+    throw std::runtime_error(
+        "Initial window size must be greater than 1. Actual: " +
+        std::to_string(initial_window_size) +
+        ". Please check the sliding_window.window_size attribute in the model configuration.");
+  }
+
+  const int64_t context_length = model.config_->model.context_length;
+  const int64_t minimum_context_length = 2 * static_cast<int64_t>(initial_window_size);
+  if (context_length <= 0 || context_length < minimum_context_length) {
+    throw std::runtime_error(
+        "Invalid sliding window configuration: context_length (" +
+        std::to_string(context_length) +
+        ") must be greater than or equal to 2 * sliding_window.window_size (2 * " +
+        std::to_string(initial_window_size) + " = " +
+        std::to_string(minimum_context_length) +
+        "). Please check the model.context_length and sliding_window.window_size attributes "
+        "in the model configuration.");
+  }
+
+  const auto first_key_name = ComposeKeyValueName(decoder.inputs.past_key_names, 0);
+  const auto type = model.session_info_.GetInputDataType(first_key_name);
+  if (type != Ort::TypeToTensorType<uint8_t>) {
+    throw std::runtime_error(
+        "Expected input data type to be uint8_t for WindowedKeyValueCache. Actual: " +
+        std::to_string(type));
+  }
+}
+
 WindowedKeyValueCache::WindowedKeyValueCache(State& state)
     : state_{state},
-      layer_count_{narrow<size_t>(model_.config_->model.decoder.num_hidden_layers)},
+      layer_count_{narrow<size_t>(std::max(0, model_.config_->model.decoder.num_hidden_layers))},
       all_layer_indices_(MakeAllLayerIndices(layer_count_)) {
-  if (layer_count_ == 0) {
-    throw std::runtime_error("Expected there to be at least 1 layer in the model. Actual: " +
-                             std::to_string(layer_count_) + ". Please check the num_hidden_layers attribute in the model configuration.");
-  }
+  ValidateModel(model_);
 
   if (state_.params_->BatchBeamSize() != 1) {
     throw std::runtime_error("Batch beam size must be 1 for WindowedKeyValueCache.");
   }
 
   const auto initial_window_size = model_.config_->model.decoder.sliding_window->window_size;
-
-  if (initial_window_size <= 1) {
-    throw std::runtime_error("Initial window size must be greater than 1. Actual: " +
-                             std::to_string(initial_window_size) +
-                             ". Please check the sliding_window.window_size attribute in the model configuration.");
-  }
   configured_window_size_ = static_cast<size_t>(initial_window_size);
 
   const int64_t num_key_value_heads = model_.config_->model.decoder.num_key_value_heads;
   const int64_t head_size = model_.config_->model.decoder.head_size;
   const int64_t context_length = model_.config_->model.context_length;
   const int64_t initial_window_len = initial_window_size;
-
-  // SlideLayer requires context_length - window_size to be at least one full window.
-  // Reject invalid values before shape arithmetic can underflow.
-  const int64_t minimum_context_length = 2 * initial_window_len;
-  if (context_length <= 0 ||
-      context_length < minimum_context_length) {
-    throw std::runtime_error("Invalid sliding window configuration: context_length (" +
-                             std::to_string(context_length) +
-                             ") must be greater than or equal to 2 * sliding_window.window_size (2 * " +
-                             std::to_string(initial_window_size) + " = " +
-                             std::to_string(minimum_context_length) +
-                             "). Please check the model.context_length and sliding_window.window_size attributes in the model configuration.");
-  }
 
   const auto initial_key_cache_shape_in =
       CacheTensorShape{num_key_value_heads, 1, head_size, context_length - initial_window_len};
@@ -134,11 +154,7 @@ WindowedKeyValueCache::WindowedKeyValueCache(State& state)
     output_name_strings_.emplace_back(ComposeKeyValueName(model_.config_->model.decoder.outputs.present_value_names, i));
   }
 
-  type_ = model_.session_info_.GetInputDataType(input_name_strings_[0]);
-  if (type_ != Ort::TypeToTensorType<uint8_t>) {
-    throw std::runtime_error("Expected input data type to be uint8_t for WindowedKeyValueCache. Actual: " +
-                             std::to_string(type_));
-  }
+  type_ = Ort::TypeToTensorType<uint8_t>;
 
   for (size_t i = 0; i < layer_count_; ++i) {
     key_caches_in_.push_back(
@@ -185,14 +201,15 @@ void WindowedKeyValueCache::Add() {
   }
 }
 
-void WindowedKeyValueCache::PrepareLayer(size_t layer_idx, size_t next_input_width) {
+void WindowedKeyValueCache::PrepareLayer(size_t layer_idx, size_t next_kv_width) {
   assert(layer_idx < layer_count_);
-  if (next_input_width != 1 && next_input_width != configured_window_size_) {
-    throw std::runtime_error("WindowedKeyValueCache only supports window_size or single-token input widths");
+  if (next_kv_width != 1 && next_kv_width != configured_window_size_) {
+    throw std::runtime_error(
+        "WindowedKeyValueCache only supports window_size or single-token KV slot widths");
   }
 
   auto& layer_state = per_layer_states_[layer_idx];
-  if (!layer_state.has_uncommitted_output && layer_state.window_size == next_input_width) {
+  if (!layer_state.has_uncommitted_output && layer_state.window_size == next_kv_width) {
     return;
   }
 
@@ -204,7 +221,7 @@ void WindowedKeyValueCache::PrepareLayer(size_t layer_idx, size_t next_input_wid
   const int64_t in_len = layer_state.key_cache_shape_in[3];
   const int64_t out_capacity = layer_state.key_cache_shape_out[3];
   const int64_t out_len = layer_state.has_uncommitted_output ? out_capacity : int64_t{0};
-  const int64_t target_out_len = static_cast<int64_t>(next_input_width);
+  const int64_t target_out_len = static_cast<int64_t>(next_kv_width);
   const int64_t target_in_len = context_length - target_out_len;
 
   // Keep the newest entries from (key_caches_in_ ++ uncommitted key_caches_out_) that fit in target_in_len.
@@ -223,7 +240,7 @@ void WindowedKeyValueCache::PrepareLayer(size_t layer_idx, size_t next_input_wid
     kept_from_in = in_len;
   }
 
-  const bool same_shape = (layer_state.window_size == next_input_width);
+  const bool same_shape = (layer_state.window_size == next_kv_width);
   const CacheTensorShape updated_key_shape_in{num_key_value_heads, 1, head_size, target_in_len};
   const CacheTensorShape updated_key_shape_out{num_key_value_heads, 1, head_size, target_out_len};
   const CacheTensorShape updated_val_shape_in{num_key_value_heads, 1, target_in_len, head_size};
@@ -288,7 +305,7 @@ void WindowedKeyValueCache::PrepareLayer(size_t layer_idx, size_t next_input_wid
     std::fill_n(value_caches_out_[layer_idx]->GetTensorMutableData<uint8_t>(),
                 ElementCountFromShape(updated_val_shape_out), pad_value);
 
-    layer_state.window_size = next_input_width;
+    layer_state.window_size = next_kv_width;
     layer_state.key_cache_shape_in = updated_key_shape_in;
     layer_state.key_cache_shape_out = updated_key_shape_out;
     layer_state.value_cache_shape_in = updated_val_shape_in;
@@ -303,12 +320,12 @@ void WindowedKeyValueCache::PrepareLayer(size_t layer_idx, size_t next_input_wid
   layer_state.has_uncommitted_output = false;
 }
 
-void WindowedKeyValueCache::Prepare(DeviceSpan<int32_t> /*beam_indices*/, int /*total_length*/, size_t next_input_width) {
+void WindowedKeyValueCache::Prepare(DeviceSpan<int32_t> /*beam_indices*/, int /*total_length*/, size_t next_kv_width) {
   last_legacy_update_length_ = 0;
   const bool needs_work = std::any_of(per_layer_states_.begin(), per_layer_states_.end(),
-                                      [next_input_width](const LayerState& layer_state) {
+                                      [next_kv_width](const LayerState& layer_state) {
                                         return layer_state.has_uncommitted_output ||
-                                               layer_state.window_size != next_input_width;
+                                               layer_state.window_size != next_kv_width;
                                       });
   if (!needs_work) {
     return;
@@ -316,7 +333,7 @@ void WindowedKeyValueCache::Prepare(DeviceSpan<int32_t> /*beam_indices*/, int /*
 
   ThreadPool thread_pool{layer_count_};
   thread_pool.Compute([&](size_t layer_idx) {
-    PrepareLayer(layer_idx, next_input_width);
+    PrepareLayer(layer_idx, next_kv_width);
   });
 }
 
@@ -326,7 +343,7 @@ void WindowedKeyValueCache::OnRunComplete() {
   }
 }
 
-void WindowedKeyValueCache::CommitLayers(std::span<const size_t> layer_indices, size_t next_input_width) {
+void WindowedKeyValueCache::CommitLayers(std::span<const size_t> layer_indices, size_t next_kv_width) {
   if (layer_indices.empty()) {
     return;
   }
@@ -334,7 +351,7 @@ void WindowedKeyValueCache::CommitLayers(std::span<const size_t> layer_indices, 
   thread_pool.Compute([&](size_t i) {
     const size_t layer_idx = layer_indices[i];
     per_layer_states_[layer_idx].has_uncommitted_output = true;
-    PrepareLayer(layer_idx, next_input_width);
+    PrepareLayer(layer_idx, next_kv_width);
   });
 }
 

@@ -1,6 +1,7 @@
 #include "generator/generators.h"
 #include "decoder_only.h"
 #include "engram.h"
+#include "io/qwen_vl_position_inputs.h"
 #include <charconv>
 #include <limits>
 #include "preprocessing/multi_modal_processor.h"
@@ -203,6 +204,10 @@ DecoderOnly_State::DecoderOnly_State(const DecoderOnly_Model& model, DeviceSpan<
 
 DecoderOnly_State::~DecoderOnly_State() = default;
 
+bool DecoderOnly_State::SupportsExplicitPrefillLengths() const {
+  return dynamic_cast<const Qwen2VLPositionInputs*>(position_inputs_.get()) == nullptr;
+}
+
 void DecoderOnly_State::SetExtraInputs(const std::vector<ExtraInput>& extra_inputs) {
   extra_inputs_.Add(extra_inputs, model_.session_decoder_->GetInputNames());
 }
@@ -258,7 +263,7 @@ DeviceSpan<float> DecoderOnly_State::Run(int total_length, DeviceSpan<int32_t>& 
   }
 
   UpdateInputsOutputs(next_tokens, next_indices, total_length, valid_range,
-                      /*is_sliding_prefill=*/false, row_valid_lengths);
+                      /*is_sliding_prefill=*/false, row_valid_lengths, is_prefill);
   if (engram_state_) {
     engram_state_->UpdateInputsOutputs(next_tokens);
     engram_state_->Run(total_length, next_tokens, next_indices);
@@ -344,7 +349,8 @@ DeviceSpan<float> DecoderOnly_State::RunWithChunking(int total_length, DeviceSpa
     length = length + static_cast<int>(current_chunk_size);
 
     // Process this chunk - fills KV cache progressively
-    UpdateInputsOutputs(chunk_tokens, next_indices, length, chunk_valid, slide_inputs);
+    UpdateInputsOutputs(chunk_tokens, next_indices, length, chunk_valid, slide_inputs, {},
+                        /*is_prefill=*/true);
     if (engram_state_) {
       engram_state_->UpdateInputsOutputs(chunk_tokens);
       engram_state_->Run(length, chunk_tokens, next_indices);
@@ -440,7 +446,8 @@ void DecoderOnly_State::CropToAccepted(size_t new_length, size_t recurrent_posit
 void DecoderOnly_State::UpdateInputsOutputs(DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> beam_indices,
                                             int total_length, std::optional<ValidTokenRange> valid_range,
                                             bool is_sliding_prefill,
-                                            std::span<const size_t> row_valid_lengths) {
+                                            std::span<const size_t> row_valid_lengths,
+                                            bool is_prefill) {
   input_ids_.Update(next_tokens, valid_range);
   size_t new_length = static_cast<size_t>(input_ids_.GetShape()[1]);
 
@@ -469,8 +476,11 @@ void DecoderOnly_State::UpdateInputsOutputs(DeviceSpan<int32_t>& next_tokens, De
   } else {
     position_inputs_->Update(next_tokens, position_length, static_cast<int>(new_length));
   }
-  if (kv_cache_)
-    kv_cache_->Prepare(beam_indices, kv_cache_length, new_length);
+  if (kv_cache_) {
+    const size_t next_kv_width = ResolveKeyValueCacheSlotWidth(
+        model_.config_->model.decoder, is_prefill || is_sliding_prefill, new_length);
+    kv_cache_->Prepare(beam_indices, kv_cache_length, next_kv_width);
+  }
   if (recurrent_state_)
     recurrent_state_->Update();
   if (ple_state_)
