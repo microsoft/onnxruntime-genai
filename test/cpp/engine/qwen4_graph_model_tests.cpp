@@ -2844,10 +2844,24 @@ TEST(Qwen4CacheShapeTest, ExportedCptcGraphFormatsCountWithoutARuntimeOverride) 
     EXPECT_TRUE(f.disables_host_streaming);
     EXPECT_THROW(ValidateQwen4MultiSlotConfig(cfg, *layers), std::runtime_error);
 
+    if (*preset) {
+      auto with_sides = cfg;
+      auto& kv_format = with_sides.model.decoder.kv_cache.emplace().format;
+      kv_format.preset = "k4v4_cptc";
+      kv_format.k.dtype = "bf16";
+      kv_format.v.dtype = "bf16";
+      EXPECT_FALSE(ResolveQwen4KvFormatFeatures(with_sides, *layers).uses_cptc_or_window);
+    }
+
     // A runtime format replaces the exported one.
     cfg.model.decoder.session_options.config_entries.emplace_back("session.kv_cache.preset", "fp16");
     EXPECT_FALSE(ResolveQwen4KvFormatFeatures(cfg, *layers).uses_cptc_or_window);
     EXPECT_NO_THROW(ValidateQwen4MultiSlotConfig(cfg, *layers));
+
+    // An empty last value cancels the earlier override, like ORT's session config does.
+    cfg.model.decoder.session_options.config_entries.emplace_back("session.kv_cache.preset", "");
+    EXPECT_TRUE(ResolveQwen4KvFormatFeatures(cfg, *layers).uses_cptc_or_window);
+    cfg.model.decoder.session_options.config_entries.pop_back();
 
     // Without strict ORT may leave the exported CPTC format in place, so the guards still count it.
     cfg.model.decoder.session_options.config_entries.emplace_back("session.kv_cache.strict", "0");

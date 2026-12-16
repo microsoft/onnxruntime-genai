@@ -249,11 +249,11 @@ std::vector<Config::NamedString> BuildKvCacheFormatSessionEntries(const Config& 
     push("session.kv_cache.preset", onnxruntime::kv_cache::KvFormatPairToString(global));
   } else {
     push("session.kv_cache.preset", fmt.preset);
-    push("session.kv_cache.format_k", SideValue(fmt.k));
-    push("session.kv_cache.format_v", SideValue(fmt.v));
-    push("session.kv_cache.granularity_k", fmt.k.granularity);
-    push("session.kv_cache.granularity_v", fmt.v.granularity);
   }
+  push("session.kv_cache.format_k", SideValue(fmt.k));
+  push("session.kv_cache.format_v", SideValue(fmt.v));
+  push("session.kv_cache.granularity_k", fmt.k.granularity);
+  push("session.kv_cache.granularity_v", fmt.v.granularity);
   if (!fmt.strict) {
     entries.push_back({"session.kv_cache.strict", "0"});
   }

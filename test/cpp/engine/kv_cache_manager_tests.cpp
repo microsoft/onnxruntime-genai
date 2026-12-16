@@ -389,12 +389,10 @@ TEST(KvCachePlanTest, GlobalNonCptcSidesSendTheResolvedPairWithoutTheWindow) {
   const auto global = ResolveGlobalKvFormat(cfg);
   ASSERT_FALSE(global.window.has_value());
   const auto entries = BuildKvCacheFormatSessionEntries(cfg);
-  std::string preset;
-  for (const auto& [k, v] : entries) {
-    EXPECT_NE(k, "session.kv_cache.format_k");
-    EXPECT_NE(k, "session.kv_cache.format_v");
-    if (k == "session.kv_cache.preset") preset = v;
-  }
+  const std::map<std::string, std::string> by_key(entries.begin(), entries.end());
+  EXPECT_EQ(by_key.at("session.kv_cache.format_k"), "bf16");
+  EXPECT_EQ(by_key.at("session.kv_cache.format_v"), "bf16");
+  const auto& preset = by_key.at("session.kv_cache.preset");
   // ORT parses the preset it receives; it must yield the same pair GenAI planned, with no CPTC window.
   onnxruntime::kv_cache::KvCacheFormatPair sent;
   std::string err;

@@ -400,7 +400,6 @@ Qwen4KvFormatFeatures ResolveQwen4KvFormatFeatures(const Config& config, std::sp
   std::string preset, format_k, format_v, gran_k, gran_v, window, strict_value;
   std::map<std::string, std::string> layer_formats;  // past key input name -> pair spec (the last entry wins, as in ORT)
   for (const auto& [k, v] : entries) {
-    if (v.empty()) continue;
     // Entries are collected first because ORT resolves the preset before sides and the window, whatever their order.
     if (k == "session.kv_cache.preset") {
       preset = v;
@@ -417,7 +416,12 @@ Qwen4KvFormatFeatures ResolveQwen4KvFormatFeatures(const Config& config, std::sp
     } else if (k == "session.kv_cache.strict") {
       strict_value = v;
     } else if (k.rfind("session.kv_cache.layer_format.", 0) == 0) {
-      layer_formats[k.substr(std::string_view("session.kv_cache.layer_format.").size())] = v;
+      const auto name = k.substr(std::string_view("session.kv_cache.layer_format.").size());
+      if (v.empty()) {
+        layer_formats.erase(name);
+      } else {
+        layer_formats[name] = v;
+      }
     }
   }
   {
@@ -6708,17 +6712,31 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
   }
 
   Qwen4KvFormatFeatures kv_features = graph_features(*config_, target_kv_layers);
+  const auto validate_cptc_capture = [](const Config& config, const Qwen4KvFormatFeatures& features) {
+    if (features.uses_cptc_or_window && IsGraphCaptureEnabled(config.model.decoder.session_options)) {
+      throw std::runtime_error("qwen4_graph: CPTC / recent-window KV formats do not support CUDA graph capture");
+    }
+  };
+  // Pipeline stages split the target graph and inherit its capture settings. The dense and head-KV prefill sessions
+  // always disable capture, while the other auxiliary sessions can inherit or explicitly enable it.
+  validate_cptc_capture(*config_, kv_features);
   // Auxiliary heads only contribute safety flags: the host-streamed store whose element width sizes pinned-host and
   // streaming reserves is the target KV cache, so its resolved width is kept even when a head resolves another format.
   const auto merge_features = [&](const Qwen4KvFormatFeatures& f) {
     kv_features.disables_host_streaming = kv_features.disables_host_streaming || f.disables_host_streaming;
     kv_features.uses_cptc_or_window = kv_features.uses_cptc_or_window || f.uses_cptc_or_window;
   };
-  if (uses_head_r2) merge_features(graph_features(*head_r2_config, head_r2_kv_layers));
+  const auto merge_capturable_head = [&](const Config& config,
+                                         const std::optional<std::vector<Qwen4KvCacheLayerFormat>>& layers) {
+    const auto features = graph_features(config, layers);
+    validate_cptc_capture(config, features);
+    merge_features(features);
+  };
+  if (uses_head_r2) merge_capturable_head(*head_r2_config, head_r2_kv_layers);
   if (uses_head_kv) merge_features(graph_features(*head_kv_config, head_kv_kv_layers));
   if (uses_head_s12) {
-    merge_features(graph_features(*head_s12_config, head_s1_kv_layers));
-    merge_features(graph_features(*head_s12_config, head_s2_kv_layers));
+    merge_capturable_head(*head_s12_config, head_s1_kv_layers);
+    merge_capturable_head(*head_s12_config, head_s2_kv_layers);
   }
   cptc_kv_cache_ = kv_features.uses_cptc_or_window;
   if (cptc_kv_cache_ && prefix_snapshot_cache_ != nullptr && g_log.enabled && g_log.warning) {
