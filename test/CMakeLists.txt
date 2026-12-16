@@ -470,3 +470,11 @@ endif()
 
 add_test(NAME EngineUnitTests COMMAND engine_unit_tests)
 set_tests_properties(EngineUnitTests PROPERTIES LABELS "engine;unit")
+
+add_test(NAME DFlash2AdaptiveGammaOverride
+    COMMAND engine_unit_tests --gtest_filter=Dflash2ConfigTest.AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold)
+set_tests_properties(DFlash2AdaptiveGammaOverride PROPERTIES
+    LABELS "engine;unit"
+    ENVIRONMENT "ORTGENAI_DFLASH2_ADAPTIVE_GAMMA=1.25"
+)
+set_tests_properties(EngineUnitTests DFlash2AdaptiveGammaOverride PROPERTIES RESOURCE_LOCK dflash2_calibration_fixture)
