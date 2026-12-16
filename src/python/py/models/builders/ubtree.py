@@ -450,6 +450,52 @@ class UBTreeBuilder(BlockDrafterBuilder):
             self.graph.outputs.append(self.values[f"present.{i}.key"])
             self.graph.outputs.append(self.values[f"present.{i}.value"])
 
+    def adopt_target_node(self, target, adoption, target_model_name):
+        """Adopt the target LM head, including an EXL3 ``MatMulPacked`` head over ``lm_head.trellis``.
+
+        The shared path only adopts a ``MatMulNBits`` head under the placeholder's names. An EXL3 target
+        runs its head as ``MatMulPacked`` instead, so the placeholder takes that operator, every weight input
+        (absent optional inputs keep their positions) and the attributes; the weights are copied lazily from
+        the target, so the saved drafter owns its copy and runtime sharing binds the target's.
+        """
+        packed = None
+        if adoption is self.lm_head_adoption:
+            packed = next(
+                (
+                    node
+                    for node in target.graph
+                    if (node.domain, node.op_type) == ("com.microsoft", "MatMulPacked")
+                    and len(node.inputs) > 1
+                    and node.inputs[1] is not None
+                    and node.inputs[1].name == "lm_head.trellis"
+                ),
+                None,
+            )
+        if packed is None:
+            super().adopt_target_node(target, adoption, target_model_name)
+            return
+        node = adoption["node"]
+        inputs = [node.inputs[0]]
+        for value in packed.inputs[1:]:
+            if value is None or not value.name:
+                inputs.append(None)
+                continue
+            if value.const_value is None:
+                raise ValueError(f"'{target_model_name}' LM head input '{value.name}' is not an initializer.")
+            copied = self.make_value(value.name, value.const_value.dtype, value.const_value.shape)
+            copied.const_value = value.const_value
+            self.graph.register_initializer(copied)
+            inputs.append(copied)
+        node.op_type = packed.op_type
+        node.domain = packed.domain
+        node.resize_inputs(len(inputs))
+        for index, value in enumerate(inputs):
+            node.replace_input_with(index, value)
+        for attribute_name in list(node.attributes):
+            del node.attributes[attribute_name]
+        for attribute_name, attribute in packed.attributes.items():
+            node.attributes[attribute_name] = attribute
+
     def genai_config_section(self):
         section = super().genai_config_section()
         section["is_ubtree"] = True
