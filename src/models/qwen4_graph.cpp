@@ -6708,10 +6708,11 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
   }
 
   Qwen4KvFormatFeatures kv_features = graph_features(*config_, target_kv_layers);
+  // Auxiliary heads only contribute safety flags: the host-streamed store whose element width sizes pinned-host and
+  // streaming reserves is the target KV cache, so its resolved width is kept even when a head resolves another format.
   const auto merge_features = [&](const Qwen4KvFormatFeatures& f) {
     kv_features.disables_host_streaming = kv_features.disables_host_streaming || f.disables_host_streaming;
     kv_features.uses_cptc_or_window = kv_features.uses_cptc_or_window || f.uses_cptc_or_window;
-    if (kv_features.resolved_elem_bytes != f.resolved_elem_bytes) kv_features.resolved_elem_bytes = 0;
   };
   if (uses_head_r2) merge_features(graph_features(*head_r2_config, head_r2_kv_layers));
   if (uses_head_kv) merge_features(graph_features(*head_kv_config, head_kv_kv_layers));
