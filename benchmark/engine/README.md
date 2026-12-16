@@ -116,6 +116,9 @@ child benchmark output is opt-in with `--verbose`.
 The `configs/` directory contains the complete matrix in `config.json`, individual scenario
 matrices in `decode-baseline.json`, `long-prefill.json`, `mixed-workload.json`,
 `capacity-pressure.json`, and `continuation.json`, and a smoke test in `smoke-test.json`.
+`decode-baseline-forced-generation.json` is a `decode_baseline` matrix that sets
+`force_generation_tokens`, so every request generates exactly `generation_tokens`. It is not part
+of `config.json`.
 
 Each config is a list of scenario entries:
 
