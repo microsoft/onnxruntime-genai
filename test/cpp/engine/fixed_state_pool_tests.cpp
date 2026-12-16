@@ -3220,6 +3220,32 @@ TEST_F(DeferredFixedStatePoolTest, PrefixCheckpointIncludesPendingTransitions) {
   }
 }
 
+TEST_F(DeferredFixedStatePoolTest, GatheredBindingsReplayPendingStateOnDiscardAndRetry) {
+  auto pool = MakePool(3);
+  MakeResident(*pool, kRequestA, 1.0f);
+  RunDeferredVerify(*pool, kRequestA, 1, 2, 4.0f, 2);
+
+  const std::array<Request, 2> requests{Request{kRequestA, 4}, Request{kRequestB, 1}};
+  for (const bool retry : {false, true}) {
+    SCOPED_TRACE(retry);
+    auto reservation = pool->Reserve(requests);
+    ASSERT_FALSE(reservation.UsesDirectBindings());
+    ExpectInputRow(reservation.Bindings()[0], 0, kTwoStepConv);
+    ExpectInputRow(reservation.Bindings()[1], 0, kTwoStepConv);
+    ExpectInputRow(reservation.Bindings()[2], 0, kTwoStepGdn);
+    ExpectInputRow(reservation.Bindings()[3], 0, kTwoStepGdn);
+    ExpectInputRows(reservation, 1, 0.0f);
+    for (const auto& binding : reservation.Bindings()) {
+      ASSERT_NE(binding.pending_count, nullptr);
+      const auto* pending = binding.pending_count->GetTensorData<int32_t>();
+      EXPECT_EQ(pending[0], 0);
+      EXPECT_EQ(pending[1], 0);
+    }
+    reservation.Discard();
+    EXPECT_EQ(pool->CommittedTokens(pool->HandleFor(kRequestA)), 3u);
+  }
+}
+
 TEST_F(DeferredFixedStatePoolTest, MixedBankNormalizationMaterializesMinorityPendingRow) {
   auto pool = MakePool(3);
   MakeResident(*pool, kRequestA, 11.0f);
