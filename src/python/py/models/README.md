@@ -660,6 +660,18 @@ python -m onnxruntime_genai.models.builder -i path_to_target -o path_to_output -
 python builder.py -i path_to_target -o path_to_output -p fp16 -e cuda --extra_options use_paged_attention=true deferred_state_update=true state_update_capacity=4 max_draft_tokens=3
 ```
 
+To export a text-only Qwen3.8 target for the standalone UBTree package tool, enable
+`tree_verification` on CUDA with paged attention. Set `state_update_capacity=32`
+to cover the verify tree, including its root. Keep the target LM head in the export.
+
+```bash
+# From wheel:
+python -m onnxruntime_genai.models.builder -i path_to_target -o path_to_output -p fp16 -e cuda --extra_options use_paged_attention=true tree_verification=true state_update_capacity=32
+
+# From source:
+python builder.py -i path_to_target -o path_to_output -p fp16 -e cuda --extra_options use_paged_attention=true tree_verification=true state_update_capacity=32
+```
+
 Fresh Qwen3.8 sparse paged exports compute selections internally with `PackedSparseAttentionIndexer` and feed its indices/counts directly to `SparsePagedAttention`. The Engine owns the declared indexer state pools and supplies request-specific rotary history for complete vision exports. Older graphs exposing external `sparse_attention.%d.selected_indices` and `sparse_attention.%d.selected_counts` still require their selector; re-export rather than relabeling them to use the current contract.
 
 ```bash

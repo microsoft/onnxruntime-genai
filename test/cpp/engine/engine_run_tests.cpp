@@ -6898,6 +6898,27 @@ TEST_F(EngineRunTest, DraftTreeGreedyAcceptsNonContiguousPathAndMatchesSequentia
   EXPECT_EQ(tree_engine.engine->GetSpeculativeStats().draft_tokens_accepted, 2u);
 }
 
+TEST_F(EngineRunTest, ExplicitDraftTreeUsesCapacitySeparateFromLinearDrafts) {
+  const int32_t eos = EosToken(*model_);
+  const int32_t filler = eos == 5 ? 6 : 5;
+  auto engine = MakeDoublesEngine(model_, /*capacity=*/16, filler);
+  engine.cache->SetMaxDraftTokensPerStep(7);
+  engine.cache->SetMaxDraftTreeTokensPerStep(8);
+  auto request = CreateRequestWithPrompt(engine.engine, Prompt(10));
+  ASSERT_EQ(RunOne(*engine.engine).request, request);
+
+  const std::array<int32_t, 8> drafts{11, 12, 13, 14, 15, 16, 17, 18};
+  const std::array<int32_t, 9> parents{-1, 0, 1, 2, 3, 4, 5, 6, 7};
+  const std::array<int32_t, 9> depths{0, 1, 2, 3, 4, 5, 6, 7, 8};
+  EXPECT_THROW(request->SetDraftTokens(drafts), std::runtime_error);
+  request->SetDraftTree(drafts, parents, depths);
+  engine.executor->SetVerifyRowTokens({11, 12, 13, 14, 15, 16, 17, 18, 25});
+  std::array<EngineEvent, 10> events;
+  ASSERT_EQ(engine.engine->Run(events), 9u);
+  ASSERT_EQ(engine.cache->tree_commits.size(), 1u);
+  EXPECT_EQ(engine.cache->tree_commits.front().step_tokens, 9u);
+}
+
 TEST_F(EngineRunTest, DraftTreeRejectsChildDepthThatSkipsALevel) {
   const int32_t eos = EosToken(*model_);
   auto engine = MakeDoublesEngine(model_, /*capacity=*/8, eos == 5 ? 6 : 5);

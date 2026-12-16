@@ -123,6 +123,9 @@ struct RecordingCacheManager : CacheManager {
   size_t MaxQueryTokensPerRequest() const override { return max_query_tokens_per_request_; }
 
   size_t MaxDraftTokensPerStep() const override { return max_draft_tokens_per_step_; }
+  size_t MaxDraftTreeTokensPerStep() const override {
+    return max_tree_draft_tokens_per_step_.value_or(max_draft_tokens_per_step_);
+  }
 
   bool PrefixCachingEnabled() const override {
     return model_->config_->engine.dynamic_batching &&
@@ -369,6 +372,9 @@ struct RecordingCacheManager : CacheManager {
   void SetMaxDraftTokensPerStep(size_t token_count) {
     max_draft_tokens_per_step_ = token_count;
   }
+  void SetMaxDraftTreeTokensPerStep(size_t token_count) {
+    max_tree_draft_tokens_per_step_ = token_count;
+  }
   void SetFixedStateBindings(std::vector<FixedStateBinding> bindings) {
     scripted_fixed_bindings_ = std::move(bindings);
   }
@@ -441,6 +447,7 @@ struct RecordingCacheManager : CacheManager {
   size_t capacity_;
   size_t max_query_tokens_per_request_{};
   size_t max_draft_tokens_per_step_{};
+  std::optional<size_t> max_tree_draft_tokens_per_step_;
   mutable bool throw_planning_bad_alloc_{};
   mutable bool always_throw_planning_bad_alloc_{};
   mutable bool throw_planning_consistency_{};

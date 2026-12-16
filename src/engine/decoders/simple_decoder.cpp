@@ -45,7 +45,11 @@ SimpleDecoder::SimpleDecoder(std::shared_ptr<DecoderOnly_Model> model,
     // verify step runs one token plus those drafts. A per-request speculative option can raise the
     // width above the config default, so the cache's ceiling is what the buffers have to cover.
     graph_buffers_ = std::make_unique<VarlenGraphBuffers>(
-        *model_, position_planes_, cache_manager_->MaxDraftTokensPerStep() + 1);
+        *model_, position_planes_,
+        1 + std::max(cache_manager_->MaxDraftTokensPerStep(),
+                     model_->config_->model.decoder.inputs.tree_parent_ids.empty()
+                         ? 0
+                         : cache_manager_->MaxDraftTreeTokensPerStep()));
   }
   if (model_->p_device_kvcache_ && model_->p_device_kvcache_->GetType() == DeviceType::CUDA) {
     elastic_coordinator_ = ElasticKvMoeCoordinator::ForDevice(model_->p_device_kvcache_);

@@ -1147,7 +1147,8 @@ def get_args():
                     drafter proposes per step. Must be positive and no greater than the draft checkpoint's
                     block size minus its anchor token. That checkpoint limit is the default.
                 max_draft_tokens = Write `speculative.max_draft_tokens` into genai_config.json, capping how
-                    many drafted tokens the engine verifies per step. Must be between 1 and 16. Unlike
+                    many drafted tokens the engine verifies per step. Accepts 1 through 31 for tree
+                    verification; the standalone draft-model and n-gram paths retain their own limits. Unlike
                     dflash2_num_draft_tokens this does not change the exported drafter, so a model built
                     once can be re-tuned by editing the config. Default is unset, which leaves the runtime
                     default of 4 in effect.
@@ -1182,7 +1183,7 @@ def get_args():
                 mtp_quant_config = JSON object/file: Configure MTP I/O, dense weights, MoE, and runtime using the
                     structured QuantConfig schema independently from the main model.
                 state_update_capacity = Number of compact Qwen3.5/3.8 state updates to capture. Default is 0 (disabled).
-                    Must be an integer from 0 through 8 and requires use_paged_attention=true. Engine compact
+                    Must be an integer from 0 through 32 and requires use_paged_attention=true. Engine compact
                     replay supports CPU, CUDA, and WebGPU; WebGPU stages partial-acceptance replay through CPU.
                 deferred_state_update = Let the next verify step commit the accepted prefix of the previous step's
                     compact state updates (pending_state_update / pending_count inputs) instead of a separate

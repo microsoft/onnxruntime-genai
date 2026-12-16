@@ -1169,6 +1169,13 @@ TEST(Dflash2ConfigTest, RejectsDifferentBlockDrafterAliasInOverlay) {
                std::runtime_error);
 }
 
+TEST(Dflash2ConfigTest, AllowsCanonicalDflash2OverlayForUbTree) {
+  const auto root = WriteDsparkConfig("ubtree");
+  const Config config(fs::path{root.string()}, R"({"model":{"dflash2":{"selector_top_k":3}}})");
+  EXPECT_TRUE(config.model.dflash2.is_ubtree);
+  EXPECT_EQ(config.model.dflash2.selector_top_k, 3);
+}
+
 TEST(Dflash2ConfigTest, ProjectsDrafterWithoutTargetState) {
   const auto projected = CreateDflash2Config(MakeDflash2Config());
   const auto& decoder = projected->model.decoder;

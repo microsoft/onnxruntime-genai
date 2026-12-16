@@ -78,10 +78,10 @@ class UBTreeBuilder(BlockDrafterBuilder):
         with open(os.path.join(draft_dir, "config.json"), encoding="utf-8") as f:
             cfg = json.load(f)
         self.cfg = cfg
-        self._init_config(cfg, max_position_embeddings)
+        self.make_drafter_config_init(cfg, max_position_embeddings)
         super().__init__("ubtree_graph", "ubtree")
 
-    def _init_config(self, cfg: dict, max_position_embeddings: int | None) -> None:
+    def make_drafter_config_init(self, cfg: dict, max_position_embeddings: int | None) -> None:
         dfl = cfg.get("dflash_config") or {}
         ub = cfg["ubtree_config"]
         self.dflash_config = dfl
@@ -116,7 +116,7 @@ class UBTreeBuilder(BlockDrafterBuilder):
         if int(ub["depth_condition_count"]) != self.num_draft_tokens:
             raise ValueError("ubtree depth_condition_count must equal block_size - 1.")
 
-    def _make_rope_caches(self) -> None:
+    def make_rope_caches(self) -> None:
         dim = self.head_size
         inv_freq = 1.0 / (self.rope_theta ** (np.arange(0, dim, 2, dtype=np.float64) / dim))
         pos = np.arange(self.max_position, dtype=np.float64)[:, None]
@@ -125,7 +125,7 @@ class UBTreeBuilder(BlockDrafterBuilder):
             self.make_initializer(torch.from_numpy(fn(freqs).astype(np.float32)), name, to=self.io_dtype)
 
     @torch.inference_mode()
-    def _materialize_factor_caches(self, w: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
+    def materialize_factor_caches(self, w: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
         embed = w["embed_tokens.weight"]
         device = torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu")
         pred_in = w["ubtree_selector.tied_token_factorizer.predecessor_mlp.input_projection.weight"].to(device)
@@ -147,13 +147,17 @@ class UBTreeBuilder(BlockDrafterBuilder):
         del input_path
         w = self.load_drafter_weights()
         self.declare_io()
-        self._make_rope_caches()
+        self.make_rope_caches()
 
         rows_q = "num_block"
         if self.external_dtype != self.io_dtype:
             aux = self.unary(
-                "Cast", "/ubtree/aux/Cast", "aux_hidden_states",
-                self.io_dtype, ["num_ctx", self.aux_hidden_size], to=self.io_dtype,
+                "Cast",
+                "/ubtree/aux/Cast",
+                "aux_hidden_states",
+                self.io_dtype,
+                ["num_ctx", self.aux_hidden_size],
+                to=self.io_dtype,
             )
         else:
             aux = "aux_hidden_states"
@@ -163,8 +167,12 @@ class UBTreeBuilder(BlockDrafterBuilder):
         emb_ext = self.make_embedding("/ubtree/embed_tokens/Gather", rows_q)
         if self.external_dtype != self.io_dtype:
             hidden = self.unary(
-                "Cast", "/ubtree/embed_tokens/Cast", emb_ext,
-                self.io_dtype, [rows_q, self.hidden_size], to=self.io_dtype,
+                "Cast",
+                "/ubtree/embed_tokens/Cast",
+                emb_ext,
+                self.io_dtype,
+                [rows_q, self.hidden_size],
+                to=self.io_dtype,
             )
         else:
             hidden = emb_ext
@@ -180,19 +188,22 @@ class UBTreeBuilder(BlockDrafterBuilder):
                     f"{p}/input_layernorm", residual, hidden, w[f"layers.{i}.input_layernorm.weight"], rows_q
                 )
 
-            attn_out = self._make_attention(i, x, ctx_n, w, rows_q)
+            attn_out = self.make_ubtree_attention(i, x, ctx_n, w, rows_q)
             y, residual = self.skip_rms_norm(
-                f"{p}/post_attention_layernorm", residual, attn_out,
-                w[f"layers.{i}.post_attention_layernorm.weight"], rows_q,
+                f"{p}/post_attention_layernorm",
+                residual,
+                attn_out,
+                w[f"layers.{i}.post_attention_layernorm.weight"],
+                rows_q,
             )
-            hidden = self._make_mlp(i, y, w, rows_q)
+            hidden = self.make_ubtree_mlp(i, y, w, rows_q)
 
         final, _ = self.skip_rms_norm("/ubtree/norm", residual, hidden, w["norm.weight"], rows_q, want_sum=False)
-        self._make_candidates_and_selector(final, w)
+        self.make_candidates_and_selector(final, w)
         self.graph.sort()
         return self.model
 
-    def _make_attention(self, i: int, x: str, ctx_n: str, w: dict[str, torch.Tensor], rows_q: str) -> str:
+    def make_ubtree_attention(self, i: int, x: str, ctx_n: str, w: dict[str, torch.Tensor], rows_q: str) -> str:
         p = f"/ubtree/layers.{i}"
         rows = self.out(f"{p}/attn/qkv_rows/Concat")
         self.make_node("Concat", [x, ctx_n], [rows], name=f"{p}/attn/qkv_rows/Concat", axis=0)
@@ -258,8 +269,12 @@ class UBTreeBuilder(BlockDrafterBuilder):
                 ["num_blocks", self.paged_block_size, self.num_kv_heads, self.head_size],
             )
         block_out = self.binary(
-            "Gather", f"{p}/attn/out_gather", attn_out, "block_row_index",
-            self.io_dtype, [rows_q, self.num_heads * self.head_size],
+            "Gather",
+            f"{p}/attn/out_gather",
+            attn_out,
+            "block_row_index",
+            self.io_dtype,
+            [rows_q, self.num_heads * self.head_size],
         )
         return self.matmul(
             f"{p}/attn/o_proj/MatMul",
@@ -270,7 +285,7 @@ class UBTreeBuilder(BlockDrafterBuilder):
             rows_q,
         )
 
-    def _make_mlp(self, i: int, x: str, w: dict[str, torch.Tensor], rows_q: str) -> str:
+    def make_ubtree_mlp(self, i: int, x: str, w: dict[str, torch.Tensor], rows_q: str) -> str:
         p = f"/ubtree/layers.{i}/mlp"
         gate_up = self.matmul(
             f"{p}/gate_up_proj/MatMul",
@@ -294,11 +309,15 @@ class UBTreeBuilder(BlockDrafterBuilder):
         silu = self.binary("Mul", f"{p}/act/Mul", gate, sig, self.io_dtype, [rows_q, self.intermediate_size])
         prod = self.binary("Mul", f"{p}/act/MulUp", silu, up, self.io_dtype, [rows_q, self.intermediate_size])
         return self.matmul(
-            f"{p}/down_proj/MatMul", prod, w[f"layers.{i}.mlp.down_proj.weight"],
-            self.intermediate_size, self.hidden_size, rows_q,
+            f"{p}/down_proj/MatMul",
+            prod,
+            w[f"layers.{i}.mlp.down_proj.weight"],
+            self.intermediate_size,
+            self.hidden_size,
+            rows_q,
         )
 
-    def _make_lm_head_placeholder(self, root: str, rows: str) -> str:
+    def make_lm_head_placeholder(self, root: str, rows: str) -> str:
         if self.io_dtype != self.external_dtype:
             root = self.unary(
                 "Cast", "/lm_head/Cast", root, self.external_dtype, [rows, self.hidden_size], to=self.external_dtype
@@ -309,37 +328,59 @@ class UBTreeBuilder(BlockDrafterBuilder):
         self.make_value(output, self.external_dtype, [rows, self.vocab_size])
         return output
 
-    def _make_candidates_and_selector(self, final: str, w: dict[str, torch.Tensor]) -> None:
-        n_spec, top_k, rank = self.num_draft_tokens, self.selector_top_k, self.selector_rank
+    def make_candidates_and_selector(self, final: str, w: dict[str, torch.Tensor]) -> None:
+        hsel, cand, unary_logits = self.make_ubtree_candidates(final)
+        prev = self.make_ubtree_predecessors(cand)
+        pair = self.make_ubtree_pair_scores(hsel, prev, cand, w)
+        self.make_ubtree_selector_outputs(cand, unary_logits, pair, w)
 
+    def make_ubtree_candidates(self, final: str) -> tuple[str, str, str]:
+        n_spec, top_k = self.num_draft_tokens, self.selector_top_k
         h3 = self.reshape(
-            "/ubtree/select/Reshape", final, [-1, self.block_size, self.hidden_size],
-            self.io_dtype, ["batch_size", self.block_size, self.hidden_size],
+            "/ubtree/select/Reshape",
+            final,
+            [-1, self.block_size, self.hidden_size],
+            self.io_dtype,
+            ["batch_size", self.block_size, self.hidden_size],
         )
         sl = self.out("/ubtree/select/Slice")
         self.make_node(
-            "Slice", [h3, self.const([1]), self.const([self.block_size]), self.const([1])],
-            [sl], name="/ubtree/select/Slice",
+            "Slice",
+            [h3, self.const([1]), self.const([self.block_size]), self.const([1])],
+            [sl],
+            name="/ubtree/select/Slice",
         )
         self.make_value(sl, self.io_dtype, ["batch_size", n_spec, self.hidden_size])
         hsel = self.reshape(
-            "/ubtree/select/Flatten", sl, [-1, self.hidden_size],
-            self.io_dtype, ["num_sample", self.hidden_size],
+            "/ubtree/select/Flatten",
+            sl,
+            [-1, self.hidden_size],
+            self.io_dtype,
+            ["num_sample", self.hidden_size],
         )
 
         logits = (
-            self._make_lm_head_placeholder(hsel, "num_sample")
+            self.make_lm_head_placeholder(hsel, "num_sample")
             if self.skip_lm_head_weight
             else self.make_lm_head(hsel, "num_sample")
         )
         logits32 = self.unary(
-            "Cast", "/ubtree/topk/Cast", logits, ir.DataType.FLOAT,
-            ["num_sample", self.vocab_size], to=ir.DataType.FLOAT,
+            "Cast",
+            "/ubtree/topk/Cast",
+            logits,
+            ir.DataType.FLOAT,
+            ["num_sample", self.vocab_size],
+            to=ir.DataType.FLOAT,
         )
         vals, idx = "/ubtree/topk/values", "/ubtree/topk/indices"
         self.make_node(
-            "TopK", [logits32, self.const([top_k])], [vals, idx],
-            name="/ubtree/topk/TopK", axis=-1, largest=1, sorted=1,
+            "TopK",
+            [logits32, self.const([top_k])],
+            [vals, idx],
+            name="/ubtree/topk/TopK",
+            axis=-1,
+            largest=1,
+            sorted=1,
         )
         self.make_value(vals, ir.DataType.FLOAT, ["num_sample", top_k])
         self.make_value(idx, ir.DataType.INT64, ["num_sample", top_k])
@@ -350,7 +391,49 @@ class UBTreeBuilder(BlockDrafterBuilder):
         unary_logits = self.reshape(
             "/ubtree/topk/unary", vals, [-1, n_spec, top_k], ir.DataType.FLOAT, ["batch_size", n_spec, top_k]
         )
+        return hsel, cand, unary_logits
 
+    def make_ubtree_predecessors(self, cand: str) -> str:
+        n_spec, top_k = self.num_draft_tokens, self.selector_top_k
+        ids2 = self.reshape(
+            "/ubtree/selector/ids",
+            "input_ids",
+            [-1, self.block_size],
+            ir.DataType.INT64,
+            ["batch_size", self.block_size],
+        )
+        anchor = self.out("/ubtree/selector/anchor")
+        self.make_node(
+            "Slice",
+            [ids2, self.const([0]), self.const([1]), self.const([1])],
+            [anchor],
+            name="/ubtree/selector/anchor",
+        )
+        self.make_value(anchor, ir.DataType.INT64, ["batch_size", 1])
+        anchor3 = self.reshape("/ubtree/selector/anchor3", anchor, [-1, 1, 1], ir.DataType.INT64, ["batch_size", 1, 1])
+        anchor_tiled = self.binary(
+            "Tile",
+            "/ubtree/selector/anchor_tile",
+            anchor3,
+            self.const([1, 1, top_k]),
+            ir.DataType.INT64,
+            ["batch_size", 1, top_k],
+        )
+        prev_tail = self.out("/ubtree/selector/prev_tail")
+        self.make_node(
+            "Slice",
+            [cand, self.const([0]), self.const([n_spec - 1]), self.const([1])],
+            [prev_tail],
+            name="/ubtree/selector/prev_tail",
+        )
+        self.make_value(prev_tail, ir.DataType.INT64, ["batch_size", n_spec - 1, top_k])
+        prev = self.out("/ubtree/selector/prev")
+        self.make_node("Concat", [anchor_tiled, prev_tail], [prev], name="/ubtree/selector/prev", axis=1)
+        self.make_value(prev, ir.DataType.INT64, ["batch_size", n_spec, top_k])
+        return prev
+
+    def make_ubtree_pair_scores(self, hsel: str, prev: str, cand: str, w: dict[str, torch.Tensor]) -> str:
+        n_spec, top_k, rank = self.num_draft_tokens, self.selector_top_k, self.selector_rank
         hp = self.matmul(
             "/ubtree/selector/hidden_projection/MatMul",
             hsel,
@@ -361,87 +444,104 @@ class UBTreeBuilder(BlockDrafterBuilder):
             quantize=False,
         )
         hp3 = self.reshape(
-            "/ubtree/selector/hp", hp, [-1, n_spec, 1, rank],
-            self.io_dtype, ["batch_size", n_spec, 1, rank],
+            "/ubtree/selector/hp",
+            hp,
+            [-1, n_spec, 1, rank],
+            self.io_dtype,
+            ["batch_size", n_spec, 1, rank],
         )
-
-        ids2 = self.reshape(
-            "/ubtree/selector/ids", "input_ids", [-1, self.block_size],
-            ir.DataType.INT64, ["batch_size", self.block_size],
-        )
-        anchor = self.out("/ubtree/selector/anchor")
-        self.make_node(
-            "Slice", [ids2, self.const([0]), self.const([1]), self.const([1])],
-            [anchor], name="/ubtree/selector/anchor",
-        )
-        self.make_value(anchor, ir.DataType.INT64, ["batch_size", 1])
-        anchor3 = self.reshape("/ubtree/selector/anchor3", anchor, [-1, 1, 1], ir.DataType.INT64, ["batch_size", 1, 1])
-        anchor_tiled = self.binary(
-            "Tile", "/ubtree/selector/anchor_tile", anchor3, self.const([1, 1, top_k]),
-            ir.DataType.INT64, ["batch_size", 1, top_k],
-        )
-        prev_tail = self.out("/ubtree/selector/prev_tail")
-        self.make_node(
-            "Slice", [cand, self.const([0]), self.const([n_spec - 1]), self.const([1])],
-            [prev_tail], name="/ubtree/selector/prev_tail",
-        )
-        self.make_value(prev_tail, ir.DataType.INT64, ["batch_size", n_spec - 1, top_k])
-        prev = self.out("/ubtree/selector/prev")
-        self.make_node("Concat", [anchor_tiled, prev_tail], [prev], name="/ubtree/selector/prev", axis=1)
-        self.make_value(prev, ir.DataType.INT64, ["batch_size", n_spec, top_k])
-
-        pred_cache, succ_cache = self._materialize_factor_caches(w)
+        pred_cache, succ_cache = self.materialize_factor_caches(w)
         self.make_initializer(pred_cache, "ubtree.selector.predecessor_codebook", to=self.io_dtype)
         self.make_initializer(succ_cache, "ubtree.selector.successor_codebook", to=self.io_dtype)
 
         pred = self.binary(
-            "Gather", "/ubtree/selector/pred_gather", "ubtree.selector.predecessor_codebook",
-            prev, self.io_dtype, ["batch_size", n_spec, top_k, rank],
+            "Gather",
+            "/ubtree/selector/pred_gather",
+            "ubtree.selector.predecessor_codebook",
+            prev,
+            self.io_dtype,
+            ["batch_size", n_spec, top_k, rank],
         )
         succ = self.binary(
-            "Gather", "/ubtree/selector/succ_gather", "ubtree.selector.successor_codebook",
-            cand, self.io_dtype, ["batch_size", n_spec, top_k, rank],
+            "Gather",
+            "/ubtree/selector/succ_gather",
+            "ubtree.selector.successor_codebook",
+            cand,
+            self.io_dtype,
+            ["batch_size", n_spec, top_k, rank],
         )
         pw = self.binary("Mul", "/ubtree/selector/pw", pred, hp3, self.io_dtype, ["batch_size", n_spec, top_k, rank])
         succ_t = self.unary(
-            "Transpose", "/ubtree/selector/succ_t", succ,
-            self.io_dtype, ["batch_size", n_spec, rank, top_k], perm=[0, 1, 3, 2],
+            "Transpose",
+            "/ubtree/selector/succ_t",
+            succ,
+            self.io_dtype,
+            ["batch_size", n_spec, rank, top_k],
+            perm=[0, 1, 3, 2],
         )
         pair = self.binary(
-            "MatMul", "/ubtree/selector/pair", pw, succ_t,
-            self.io_dtype, ["batch_size", n_spec, top_k, top_k],
+            "MatMul",
+            "/ubtree/selector/pair",
+            pw,
+            succ_t,
+            self.io_dtype,
+            ["batch_size", n_spec, top_k, top_k],
         )
-        pair32 = self.unary(
-            "Cast", "/ubtree/selector/pair_cast", pair,
-            ir.DataType.FLOAT, ["batch_size", n_spec, top_k, top_k], to=ir.DataType.FLOAT,
+        return self.unary(
+            "Cast",
+            "/ubtree/selector/pair_cast",
+            pair,
+            ir.DataType.FLOAT,
+            ["batch_size", n_spec, top_k, top_k],
+            to=ir.DataType.FLOAT,
         )
+
+    def make_ubtree_selector_outputs(
+        self, cand: str, unary_logits: str, pair32: str, w: dict[str, torch.Tensor]
+    ) -> None:
+        n_spec, top_k = self.num_draft_tokens, self.selector_top_k
         unary4 = self.reshape(
-            "/ubtree/selector/unary4", unary_logits, [-1, n_spec, 1, top_k],
-            ir.DataType.FLOAT, ["batch_size", n_spec, 1, top_k],
+            "/ubtree/selector/unary4",
+            unary_logits,
+            [-1, n_spec, 1, top_k],
+            ir.DataType.FLOAT,
+            ["batch_size", n_spec, 1, top_k],
         )
 
         alpha_np = w["ubtree_selector.depth_conditioner.unary_log_scale"].float().exp().numpy().reshape(1, n_spec, 1, 1)
-        lam_np = w["ubtree_selector.depth_conditioner.correction_log_scale"].float().exp().numpy().reshape(1, n_spec, 1, 1)
+        lam_np = (
+            w["ubtree_selector.depth_conditioner.correction_log_scale"].float().exp().numpy().reshape(1, n_spec, 1, 1)
+        )
         alpha_c = self.const(alpha_np, ir.DataType.FLOAT)
         lam_c = self.const(lam_np, ir.DataType.FLOAT)
 
         scaled_unary = self.binary(
-            "Mul", "/ubtree/selector/unary_scale", unary4, alpha_c,
-            ir.DataType.FLOAT, ["batch_size", n_spec, 1, top_k],
+            "Mul",
+            "/ubtree/selector/unary_scale",
+            unary4,
+            alpha_c,
+            ir.DataType.FLOAT,
+            ["batch_size", n_spec, 1, top_k],
         )
         scaled_pair = self.binary(
-            "Mul", "/ubtree/selector/pair_scale", pair32, lam_c,
-            ir.DataType.FLOAT, ["batch_size", n_spec, top_k, top_k],
+            "Mul",
+            "/ubtree/selector/pair_scale",
+            pair32,
+            lam_c,
+            ir.DataType.FLOAT,
+            ["batch_size", n_spec, top_k, top_k],
         )
         edge_logits = self.binary(
-            "Add", "/ubtree/selector/edge_logits", scaled_pair, scaled_unary,
-            ir.DataType.FLOAT, ["batch_size", n_spec, top_k, top_k],
+            "Add",
+            "/ubtree/selector/edge_logits",
+            scaled_pair,
+            scaled_unary,
+            ir.DataType.FLOAT,
+            ["batch_size", n_spec, top_k, top_k],
         )
         self.make_node("LogSoftmax", [edge_logits], ["draft_scores"], name="/ubtree/selector/log_softmax", axis=-1)
         self.make_value("draft_scores", ir.DataType.FLOAT, ["batch_size", n_spec, top_k, top_k])
-        self.make_node(
-            "Cast", [cand], ["draft_candidate_ids"], name="/ubtree/selector/cand_cast", to=ir.DataType.INT32
-        )
+        self.make_node("Cast", [cand], ["draft_candidate_ids"], name="/ubtree/selector/cand_cast", to=ir.DataType.INT32)
         self.make_value("draft_candidate_ids", ir.DataType.INT32, ["batch_size", n_spec, top_k])
 
         self.graph.outputs.append(self.values["draft_candidate_ids"])
