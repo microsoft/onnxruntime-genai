@@ -338,7 +338,8 @@ std::shared_ptr<Request> AlwaysCatchingUpRequest(DoublesEngine& engine) {
 std::optional<size_t> Leader(const ExecutionContext& context,
                              const std::vector<std::shared_ptr<Request>>& prompts) {
   for (const auto& entry : context.plan->requests) {
-    const auto row = std::ranges::find(prompts, entry.request_id, &std::shared_ptr<Request>::get);
+    const auto row = std::find_if(prompts.begin(), prompts.end(),
+                                  [&](const auto& r) { return r.get() == entry.request_id; });
     if (row != prompts.end() && entry.unprocessed_token_count > 1)
       return static_cast<size_t>(row - prompts.begin());
   }
@@ -649,6 +650,83 @@ TEST_F(GuidanceFastForwardTest, CancelKeepsPublishedTokensAndDropsTheUnpublished
   EXPECT_EQ(std::vector<int32_t>(continued.begin(), continued.end()), Concat(published, {5, 30}));
 }
 
+// A turn that ends with published tokens the model has not read leaves them out of the KV cache. The
+// next turn's first step reads that tail together with its prompt, so afterwards the cache holds every
+// token before the new sample exactly once, whether the turn ended on its limit, a stop string, or a
+// forced EOS.
+TEST_F(GuidanceFastForwardTest, NextTurnReadsTheUnreadTailIntoTheKvCache) {
+  using Reason = GenerationFinishReason;
+  const int32_t eos = EosToken(*model_);
+  struct Ending {
+    const char* name;
+    int32_t sampled;
+    std::vector<int32_t> forced;
+    TurnOptions options;
+    Reason reason;
+    std::vector<int32_t> generated;
+    size_t unread;  // generated tokens the model has not read when the turn ends
+  };
+  TurnOptions stop_string;
+  stop_string.stop_strings = {"STOP"};
+  // The second step reads 11 to 18 and publishes 19 and 20.
+  const std::vector<int32_t> later_step{11, 12, 13, 14, 15, 16, 17, 18, 19, 20};
+  const std::vector<Ending> endings{
+      {"turn limit", 11, {12, 13, 14, 15}, Limit(4), Reason::TurnLimit, {11, 12, 13, 14}, 4},
+      {"turn limit in a later step", 11, LongForcedSpan(), Limit(10), Reason::TurnLimit, later_step, 2},
+      {"stop string", 5 /* "ST" */, {6 /* "OP" */, 12}, stop_string, Reason::StopString, {5, 6}, 2},
+      {"forced EOS", 11, {12, eos, 13}, {}, Reason::EosToken, {11, 12}, 2},
+  };
+  const size_t prompt_length = Prompt().size();
+  const std::vector<int32_t> continuation{40, 41};
+
+  for (const auto& ending : endings) {
+    SCOPED_TRACE(ending.name);
+    auto engine = MakeCompositeDoublesEngine(model_, ending.sampled);
+    auto request = CreateEngineRequest(engine.engine);
+    request->BeginTurn(Prompt(), ending.options);
+    InstallForcingGrammar(*request, /*trigger=*/ending.sampled, ending.forced);
+    const auto committed_slots = [&] {
+      for (const auto& entry : engine.cache->Snapshot().requests)
+        if (entry.request_id == request.get())
+          return entry.used_slots;
+      return size_t{0};
+    };
+
+    std::array<EngineEvent, 16> storage;
+    for (int step = 0; step < 4 && !request->IsTurnComplete(); ++step)
+      engine.engine->Run(storage);
+    ASSERT_TRUE(request->IsTurnComplete());
+    ASSERT_EQ(request->FinishReason(), ending.reason);
+    ASSERT_EQ(GeneratedTokens(*request), ending.generated);
+    const size_t length = prompt_length + ending.generated.size();
+    const size_t read = length - ending.unread;
+    EXPECT_EQ(static_cast<size_t>(request->ProcessedSequenceLength()), read);
+    EXPECT_EQ(committed_slots(), read);
+
+    engine.executor->SetForcedToken(30);
+    engine.executor->SetExecutionCallback([&](ExecutionContext& context) {
+      ASSERT_NE(context.plan, nullptr);
+      ASSERT_EQ(context.plan->requests.size(), 1u);
+      const auto& entry = context.plan->requests[0];
+      EXPECT_EQ(entry.unprocessed_token_count, ending.unread + continuation.size());
+      EXPECT_EQ(entry.draft_token_count, 0u);
+      EXPECT_EQ(entry.target_cache_slots, length + continuation.size());
+    });
+    request->BeginTurn(continuation, Limit(1));
+    ASSERT_EQ(engine.engine->Run(storage), 1u);
+    EXPECT_EQ(storage[0].token, 30);
+    EXPECT_EQ(storage[0].finish_reason, Reason::TurnLimit);
+    EXPECT_EQ(engine.executor->decoded_token_counts.back(), ending.unread + continuation.size());
+    EXPECT_EQ(static_cast<size_t>(request->ProcessedSequenceLength()), length + continuation.size());
+    EXPECT_EQ(committed_slots(), length + continuation.size());
+    const auto tokens = request->TokensCpu();
+    EXPECT_EQ(std::vector<int32_t>(tokens.begin(), tokens.end()),
+              Concat(Concat(Concat(Prompt(), ending.generated), continuation), {30}));
+    EXPECT_TRUE(ValidateRequestInvariants(request->Snapshot()).empty());
+    EXPECT_TRUE(ValidateCacheInvariants(engine.cache->Snapshot()).empty());
+  }
+}
+
 // A batched sampler hands its output slots to whichever requests sample next. A row publishing
 // forced tokens commits them without sampling, so it must stop writing the slot it was last bound to
 // before a sampling peer that now owns that slot reads it.
@@ -696,7 +774,8 @@ TEST_F(GuidanceFastForwardTest, SmallEventBuffersDeliverForcedTokensInOrderWitho
         const size_t count = engine.engine->Run(storage);
         const bool all_complete =
             peer->IsTurnComplete() &&
-            std::ranges::all_of(forcing, [](const auto& request) { return request->IsTurnComplete(); });
+            std::all_of(forcing.begin(), forcing.end(),
+                        [](const auto& request) { return request->IsTurnComplete(); });
         if (count == 0 && all_complete)
           break;
         for (const auto& event : std::span{storage}.first(count)) {
@@ -709,7 +788,7 @@ TEST_F(GuidanceFastForwardTest, SmallEventBuffersDeliverForcedTokensInOrderWitho
             peer_tokens.push_back(event.token);
             continue;
           }
-          const auto row = std::ranges::find(forcing, event.request);
+          const auto row = std::find(forcing.begin(), forcing.end(), event.request);
           ASSERT_NE(row, forcing.end());
           forcing_tokens[static_cast<size_t>(row - forcing.begin())].push_back(event.token);
           events_before_peer += peer_tokens.empty();

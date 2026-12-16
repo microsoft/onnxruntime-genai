@@ -3079,17 +3079,22 @@ TEST_F(EngineRunTest, PromptsTakeSpareTokensInArrivalOrder) {
     ASSERT_NE(context.plan, nullptr);
     std::vector<size_t> step(prompts.size());
     for (const auto& entry : context.plan->requests) {
-      const auto row = std::ranges::find(prompts, entry.request_id, &std::shared_ptr<Request>::get);
+      const auto row = std::find_if(prompts.begin(), prompts.end(),
+                                    [&](const auto& r) { return r.get() == entry.request_id; });
       step[static_cast<size_t>(row - prompts.begin())] = entry.unprocessed_token_count;
     }
     reads.push_back(step);
   });
   std::array<EngineEvent, 16> storage;
-  for (int step = 0; step < 20 && std::ranges::any_of(prompts, [](const auto& r) { return r->IsPrefill(); }); ++step)
+  const auto any_prefill = [&] {
+    return std::any_of(prompts.begin(), prompts.end(), [](const auto& r) { return r->IsPrefill(); });
+  };
+  for (int step = 0; step < 20 && any_prefill(); ++step)
     engine.engine->Run(storage);
 
-  EXPECT_EQ(reads, (std::vector<std::vector<size_t>>{
-                       {6, 1, 1}, {6, 1, 1}, {6, 1, 1}, {2, 5, 1}, {1, 6, 1}, {1, 6, 1}, {1, 1, 6}, {1, 1, 6}, {1, 1, 2}}));
+  const std::vector<std::vector<size_t>> expected{
+      {6, 1, 1}, {6, 1, 1}, {6, 1, 1}, {2, 5, 1}, {1, 6, 1}, {1, 6, 1}, {1, 1, 6}, {1, 1, 6}, {1, 1, 2}};
+  EXPECT_EQ(reads, expected);
 }
 
 // Under a chunk cap too, the earlier prompt keeps the larger share until it is read.

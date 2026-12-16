@@ -716,10 +716,11 @@ void GuidanceLogitsProcessor::CommitTokens(std::span<int32_t> tokens) {
     // Store forced tokens (i.e. index >= 1) to process outside of this logits processor. One exact
     // allocation: GetFFTokens() moves this vector out, so it has no capacity to reuse.
     auto& ff_tokens = ff_tokens_batch_[i];
+    ff_tokens.clear();
     if (commit_result.n_tokens > 1) {
-      ff_tokens.assign(commit_result.tokens + 1, commit_result.tokens + commit_result.n_tokens);
-    } else {
-      ff_tokens.clear();
+      ff_tokens.reserve(commit_result.n_tokens - 1);
+      std::transform(commit_result.tokens + 1, commit_result.tokens + commit_result.n_tokens,
+                     std::back_inserter(ff_tokens), [](uint32_t token) { return static_cast<int32_t>(token); });
     }
   }
 
