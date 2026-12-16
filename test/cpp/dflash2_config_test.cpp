@@ -395,7 +395,8 @@ fs_std::path WriteIncompleteBlockDrafterConfig() {
 // even a non-drafting step (whose lattice is discarded) records the row gathered by its borrowed
 // placeholder block for the next step to observe. Each step offers `top_k` candidates, the reported
 // token first and zeros after it, all with zero scores.
-fs_std::path WriteAnchorRowIndexDrafterModel(int64_t block_size = 4, int64_t top_k = 2) {
+fs_std::path WriteAnchorRowIndexDrafterModel(int64_t block_size = 4, int64_t top_k = 2,
+                                             bool calibrated_scores = false) {
   auto varint = [](uint64_t v) {
     std::string out;
     while (v >= 0x80u) {
@@ -499,7 +500,7 @@ fs_std::path WriteAnchorRowIndexDrafterModel(int64_t block_size = 4, int64_t top
            node("Sub", {"draft_candidate_ids", "draft_candidate_ids"}, {"zi"}),
            node("Cast", {"zi"}, {"zf"}, "to", static_cast<int64_t>(kFloat)),
            node("Unsqueeze", {"zf", "a3"}, {"zs"}),
-           node("Concat", score_parts, {"draft_scores"}, "axis", 3),
+           node("Concat", score_parts, {calibrated_scores ? "uniform_scores" : "draft_scores"}, "axis", 3),
            node("Gather", {"aa", "a0"}, {"fa"}, "axis", 0),
            node("Squeeze", {"fa", "a1"}, {"fv"}),
            node("Sub", {"pk", "pk"}, {"pz"}),
@@ -508,6 +509,13 @@ fs_std::path WriteAnchorRowIndexDrafterModel(int64_t block_size = 4, int64_t top
            node("Identity", {"past_key_values.0.value"}, {"present.0.value"}),
        }) {
     nodes.push_back(tail);
+  }
+  if (calibrated_scores) {
+    nodes.push_back(node("Add", {"uniform_scores", "score_bias"}, {"draft_scores"}));
+    std::vector<float> bias(static_cast<size_t>(top_k), 0.0f);
+    bias.front() = std::log(4.0f * static_cast<float>(top_k - 1));  // A best-token probability of 0.8.
+    graph += bf(5, vf(1, static_cast<uint64_t>(top_k)) + vf(2, kFloat) + bf(8, "score_bias") +
+                       bf(9, {reinterpret_cast<const char*>(bias.data()), bias.size() * sizeof(float)}));
   }
   for (const auto& n : nodes) {
     graph += bf(1, n);
@@ -550,7 +558,7 @@ fs_std::path WriteAnchorRowIndexDrafterModel(int64_t block_size = 4, int64_t top
   const std::string model_bytes = vf(1, 8) + bf(7, graph) + bf(8, bf(1, "") + vf(2, 17));
   const auto root = fs_std::temp_directory_path() /
                     ("ortgenai_dflash_anchor_drafter_b" + std::to_string(block_size) + "_k" +
-                     std::to_string(top_k));
+                     std::to_string(top_k) + (calibrated_scores ? "_calibrated" : ""));
   std::error_code error;
   fs_std::remove_all(root, error);
   fs_std::create_directories(root);
@@ -3971,7 +3979,7 @@ TEST(Dflash2ConfigTest, AdaptiveDraftWidthUsesLongContextCalibration) {
   const std::array<float, 7> medium_conf{0.8f, 0.8f, 0.8f, 0.8f, 0.8f, 0.8f, 0.8f};
   EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(medium_conf, /*is_dspark=*/false, relative_cost, 16383), 4u);
   EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(medium_conf, /*is_dspark=*/false, relative_cost, 16384), 7u);
-  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(medium_conf, /*is_dspark=*/false, relative_cost, 16383, 1.25f), 4u);
+  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(medium_conf, /*is_dspark=*/false, relative_cost, 16383, 1.0f), 7u);
   EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(medium_conf, /*is_dspark=*/false, relative_cost, 16384, 1.25f), 4u);
 }
 
@@ -4024,6 +4032,47 @@ TEST(Dflash2ConfigTest, ProposalsKeepEveryDraftUnlessTheFeedOptsIntoAdaptiveWidt
     ASSERT_EQ(drafts.size(), 1u);
     // Uniform scores give each step 1/8 confidence, so an opted-in proposal shrinks to two drafts.
     EXPECT_EQ(drafts[0].size(), adaptive ? 2u : 7u);
+  }
+}
+
+TEST(Dflash2ConfigTest, AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold) {
+  if (const char* override = std::getenv("ORTGENAI_DFLASH2_ADAPTIVE_GAMMA")) {
+    const float gamma = std::strtof(override, nullptr);
+    if (gamma > 0.1f && gamma < 10.0f) GTEST_SKIP() << "The runtime gamma override bypasses context calibration.";
+  }
+  const auto root = WriteAnchorRowIndexDrafterModel(8, 8, /*calibrated_scores=*/true);
+  auto config = MakeDflash2Config();
+  config.config_path = fs::path{root.string()};
+  config.model.context_length = 32768;
+  auto& draft = config.model.dflash2;
+  draft.filename = "dflash2_anchor.onnx";
+  draft.num_hidden_layers = draft.num_key_value_heads = draft.head_size = 1;
+  draft.block_size = 8;
+  draft.num_draft_tokens = 7;
+  draft.selector_top_k = 8;
+  draft.sliding_window = 8;
+  draft.inputs.anchor_row_index = "anchor_row_index";
+  auto model = std::make_shared<Dflash2Model>(CreateDflash2Config(config), GetOrtEnv());
+  auto* device = GetDeviceInterface(DeviceType::CPU);
+  Tensor aux{device, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT};
+  aux.CreateTensor(std::array<int64_t, 2>{1, 1});
+  aux.GetDeviceSpan<float>().CpuSpan()[0] = 100.0f;
+  for (const size_t committed : {16383u, 16384u}) {
+    int request_id{};
+    Dflash2Drafter drafter{model, 4, Dflash2Drafter::PoolBlocks(config, 4, 1), 1, true};
+    const std::array feeds{
+        Dflash2Drafter::Feed{.request = reinterpret_cast<Request*>(&request_id),
+                             .aux_row_begin = 0,
+                             .aux_row_count = 1,
+                             .first_position = committed - 2,
+                             .anchor_token = 20,
+                             .draft_eligible = true,
+                             .wants_drafts = true,
+                             .adaptive_draft_width = true}};
+    std::vector<std::vector<int32_t>> drafts;
+    ASSERT_TRUE(drafter.Propose(aux, feeds, drafts));
+    ASSERT_EQ(drafts.size(), 1u);
+    EXPECT_EQ(drafts.front().size(), committed == 16384 ? 7u : 4u);
   }
 }
 
