@@ -590,10 +590,7 @@ class GraphRewriter:
             if value is not None:
                 value = small_values.check(name, value, t)
                 if loc is None:
-                    inline_t = TensorProto()
-                    inline_t.CopyFrom(old_inits[name])
-                    del inline_t.external_data[:]
-                    inline_t.data_location = TensorProto.DEFAULT
+                    inline_t = TensorProto(name=name, dims=t.dims, data_type=t.data_type)
                     if inline_t.data_type == TensorProto.BFLOAT16:
                         inline_t.raw_data = f32_to_bf16_u16(value).tobytes()
                     elif inline_t.data_type == TensorProto.FLOAT16:
@@ -620,9 +617,9 @@ class GraphRewriter:
                 raise ValueError(f"GGUF initializer {name} is still referenced")
             if loc in ("gguf_small_weights.data", CONSOLIDATED_BLOB) and name not in PRESERVED_TEMPLATE_CACHES:
                 raise ValueError(f"Template small weight {name} has no checkpoint mapping")
-            if self.consolidate and loc is not None and target:
+            if target and loc is not None and (self.consolidate or loc == CONSOLIDATED_BLOB):
                 if self.base_pkg is None:
-                    raise ValueError(f"Cannot copy consolidated cache {name} without base_pkg")
+                    raise ValueError(f"Cannot copy template cache {name} without base_pkg")
                 raw, dt, dims = _read_base_tensor(self.base_pkg, t)
                 out = self.small.write_raw(raw, dt, dims)
                 inits[name] = make_ext_init(name, *out)

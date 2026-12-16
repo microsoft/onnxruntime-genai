@@ -198,6 +198,45 @@ class Exl3ExporterHelpersTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "no checkpoint mapping"):
                 rewriter.rewrite(model_with("model.layers.0.unknown", loc=loc), target=True)
 
+    def test_replacing_inline_weights_clears_typed_payload(self):
+        for dtype in (TensorProto.FLOAT, TensorProto.FLOAT16):
+            with self.subTest(dtype=dtype):
+                weight = helper.make_tensor("weight", dtype, [2], [1.0, 2.0])
+                output = helper.make_tensor_value_info("y", dtype, [2])
+                model = helper.make_model(
+                    helper.make_graph([helper.make_node("Identity", ["weight"], ["y"])], "g", [], [output], [weight])
+                )
+                replacement = np.array([3.0, 4.0], dtype=np.float32)
+                values = SimpleNamespace(value=lambda name: replacement, check=lambda name, value, tensor: value)
+                GraphRewriter(SimpleNamespace(), None).rewrite(model, target=True, small_values=values)
+
+                onnx.checker.check_model(model)
+                np.testing.assert_array_equal(onnx.numpy_helper.to_array(model.graph.initializer[0]), replacement)
+
+    def test_split_rewrite_copies_cache_from_consolidated_template(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base, out = root / "base", root / "out"
+            base.mkdir()
+            out.mkdir()
+            expected = np.array([1.5, -2.0], dtype=np.float32)
+            raw = expected.tobytes()
+            (base / "model.onnx.data").write_bytes(b"padding!" + raw)
+            cache = build_package_exl3.make_ext_init(
+                "model.rotary_emb.cos_cache", "model.onnx.data", 8, len(raw), TensorProto.FLOAT, [2]
+            )
+            graph = helper.make_graph([helper.make_node("Identity", [cache.name], ["y"])], "g", [], [], [cache])
+            model = helper.make_model(graph)
+            writer = build_package_exl3.SmallWeightBlobWriter(out, build_package_exl3.SMALL_BLOB)
+            try:
+                GraphRewriter(SimpleNamespace(), writer, consolidate=False, base_pkg=base).rewrite(model, target=True)
+            finally:
+                writer.close()
+            self.assertFalse((out / "model.onnx.data").exists())
+            onnx.save(model, out / "model.onnx")
+            actual = onnx.load(out / "model.onnx").graph.initializer[0]
+            np.testing.assert_array_equal(onnx.numpy_helper.to_array(actual), expected)
+
     def test_consolidated_rewrite_copies_caches_and_rewrites_matmul_nbits_shared_down(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
