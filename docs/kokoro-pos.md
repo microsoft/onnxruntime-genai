@@ -14,12 +14,18 @@ the main model implementation exists.
 - `KokoroTTSProcessor` calls `PreparePOSFeatures`, runs the tagger, obtains scores
   through `GetPOSScores()`, and passes them to Extensions' `Compute`.
 
-The future Kokoro model should own the tagger and override
-`Model::CreateMultiModalProcessor()` to pass a pre-created `KokoroTTSProcessor`
-as the optional processor argument to the existing `MultiModalProcessor`
-constructor. The processor keeps the model alive; the tagger borrows it.
-Request parameters are not stored in the model-owned helper, avoiding an
-ownership cycle.
+The normal multimodal factory receives the parent `Model` and constructs
+`KokoroTTSProcessor` for the `kokoro` processor entry. The processor owns its
+`SpacyPosTagger` and retains the parent model's lifetime, like a streaming
+processor with VAD. The main model does not own the processor or the POS helper.
+No processor injection or virtual processor-creation override is required.
+Other processors retain their configuration/session-metadata constructors.
+
+The public processor-creation API remains const. Session creation is logically
+const, and POS options reuse the common configuration/provider helpers without
+changing the parent model's primary execution device. Each request retains its
+POS session and parent model so execution state can safely outlive the processor.
+The helper does not retain request parameters, avoiding an ownership cycle.
 
 The neural network's layers, learned weights, and tensor shapes are defined in
 `tagger.onnx`, exported by Extensions' `tools/g2p/prepare.py::export_tagger`.

@@ -39,13 +39,6 @@ struct PosTestModel final : Model {
     throw std::runtime_error("The preprocessing fixture has no synthesis model.");
   }
 
-  std::shared_ptr<MultiModalProcessor> CreateMultiModalProcessor() const override {
-    return std::make_shared<MultiModalProcessor>(
-        *config_, session_info_, nullptr, nullptr,
-        std::make_shared<KokoroTTSProcessor>(shared_from_this(), *pos_tagger));
-  }
-
-  std::unique_ptr<SpacyPosTagger> pos_tagger;
 };
 
 std::shared_ptr<PosTestModel> MakeModel(bool british = false) {
@@ -58,9 +51,7 @@ std::shared_ptr<PosTestModel> MakeModel(bool british = false) {
   config->model.kokoro.g2p_resources = "g2p";
   config->model.kokoro.vocab_config = "kokoro_config.json";
   config->model.kokoro.british = british;
-  auto model = std::make_shared<PosTestModel>(std::move(config));
-  model->pos_tagger = std::make_unique<SpacyPosTagger>(*model);
-  return model;
+  return std::make_shared<PosTestModel>(std::move(config));
 }
 
 std::vector<int64_t> TokenIds(const NamedTensors& tensors) {
@@ -111,6 +102,7 @@ class KokoroPreprocessing : public testing::Test {
 
 TEST_F(KokoroPreprocessing, PosLabelsAndIndependentRequestStorageMatchTheReference) {
   auto model = MakeModel();
+  SpacyPosTagger tagger{*model};
   const auto fixtures = ReadJson(kAssets / "g2p" / "us.fixtures.json");
   const auto labels = ReadJson(kAssets / "g2p" / "tokenizer.json").at("labels");
   for (size_t index = 0; index < std::min<size_t>(fixtures.size(), 8); ++index) {
@@ -122,7 +114,7 @@ TEST_F(KokoroPreprocessing, PosLabelsAndIndependentRequestStorageMatchTheReferen
     for (const auto& token : fixture.at("features"))
       for (const auto& column : token)
         for (const auto& bucket : column) *data++ = bucket.get<int64_t>();
-    auto request = model->pos_tagger->Run(features);
+    auto request = tagger.Run(features);
     const auto& scores = request->GetPOSScores();
     EXPECT_EQ(scores.GetTensorTypeAndShapeInfo()->GetShape(), (std::vector<int64_t>{count, 50}));
     EXPECT_EQ(scores.GetTensorMemoryInfo().GetDeviceType(), OrtMemoryInfoDeviceType_CPU);
@@ -134,7 +126,7 @@ TEST_F(KokoroPreprocessing, PosLabelsAndIndependentRequestStorageMatchTheReferen
       const auto label = static_cast<size_t>(std::max_element(begin, begin + 50) - begin);
       EXPECT_EQ(labels.at(label), fixture.at("spacy").at(row).at("tag"));
     }
-    auto other = model->pos_tagger->Run(features);
+    auto other = tagger.Run(features);
     EXPECT_EQ(request->GetPOSScores().GetTensorData<float>(), values);
     if (count != 0) {
       EXPECT_EQ(std::vector<float>(values, values + count * 50), original);
@@ -145,22 +137,24 @@ TEST_F(KokoroPreprocessing, PosLabelsAndIndependentRequestStorageMatchTheReferen
 
 TEST_F(KokoroPreprocessing, EmptyFeaturesSkipInferenceAndBadFeaturesAreRejected) {
   auto model = MakeModel();
+  SpacyPosTagger tagger{*model};
   Ort::Custom::Tensor<int64_t> empty(&ort_extensions::CppAllocator::Instance());
   empty.Allocate({0, 6, 4});
-  auto result = model->pos_tagger->Run(empty);
+  auto result = tagger.Run(empty);
   EXPECT_EQ(result->GetPOSScores().GetTensorTypeAndShapeInfo()->GetShape(),
             (std::vector<int64_t>{0, 50}));
   Ort::Custom::Tensor<int64_t> missing(&ort_extensions::CppAllocator::Instance());
-  EXPECT_THROW(model->pos_tagger->Run(missing), std::runtime_error);
+  EXPECT_THROW(tagger.Run(missing), std::runtime_error);
   int64_t data[24]{};
   for (const auto& shape : {std::vector<int64_t>{1, 24}, std::vector<int64_t>{1, 4, 6}}) {
     Ort::Custom::Tensor<int64_t> malformed(shape, data);
-    EXPECT_THROW(model->pos_tagger->Run(malformed), std::runtime_error);
+    EXPECT_THROW(tagger.Run(malformed), std::runtime_error);
   }
 }
 
 TEST_F(KokoroPreprocessing, SessionOverridesAndRunErrorsAreNotIgnored) {
   auto model = MakeModel();
+  SpacyPosTagger tagger{*model};
   model->config_->model.decoder.session_options.providers = {"MissingTestProvider"};
   model->config_->model.pos_tagger.session_options.reset();
   EXPECT_THROW(SpacyPosTagger{*model}, std::runtime_error);
@@ -169,10 +163,11 @@ TEST_F(KokoroPreprocessing, SessionOverridesAndRunErrorsAreNotIgnored) {
   model->config_->model.pos_tagger.run_options = Config::RunOptions{{"terminate_session", "1"}};
   int64_t data[24]{};
   Ort::Custom::Tensor<int64_t> features({1, 6, 4}, data);
-  EXPECT_THROW(model->pos_tagger->Run(features), std::runtime_error);
+  EXPECT_THROW(tagger.Run(features), std::runtime_error);
   model->config_->model.pos_tagger.run_options.reset();
   model->config_->model.pos_tagger.filename = "missing.onnx";
   EXPECT_THROW(SpacyPosTagger{*model}, Ort::Exception);
+  EXPECT_THROW(model->CreateMultiModalProcessor(), Ort::Exception);
   model->config_->model.pos_tagger.filename = "kokoro_config.json";
   EXPECT_THROW(SpacyPosTagger{*model}, Ort::Exception);
   const std::filesystem::path decoder{MODEL_PATH "engine/dummy-decoder"};
@@ -184,6 +179,7 @@ TEST_F(KokoroPreprocessing, SessionOverridesAndRunErrorsAreNotIgnored) {
 
 TEST_F(KokoroPreprocessing, ConfiguredProvidersReturnCpuReadableScores) {
   auto model = MakeModel();
+  SpacyPosTagger cpu_tagger{*model};
   const auto fixture = ReadJson(kAssets / "g2p" / "us.fixtures.json").at(0);
   const auto count = static_cast<int64_t>(fixture.at("features").size());
   Ort::Custom::Tensor<int64_t> features(&ort_extensions::CppAllocator::Instance());
@@ -191,7 +187,7 @@ TEST_F(KokoroPreprocessing, ConfiguredProvidersReturnCpuReadableScores) {
   for (const auto& token : fixture.at("features"))
     for (const auto& column : token)
       for (const auto& bucket : column) *data++ = bucket.get<int64_t>();
-  const auto cpu = model->pos_tagger->Run(features);
+  const auto cpu = cpu_tagger.Run(features);
   std::vector<std::string> providers{"CPU"};
   if (!FindRegisteredEpDevices("CUDAExecutionProvider").empty()) {
     providers.emplace_back("cuda");
@@ -265,12 +261,30 @@ TEST_F(KokoroPreprocessing, ExecutionStateKeepsItsModelAliveWithoutCreatingAnOwn
   std::weak_ptr<Model> weak = model;
   int64_t data[24]{};
   Ort::Custom::Tensor<int64_t> features({1, 6, 4}, data);
-  auto state = model->pos_tagger->Run(features);
+  std::unique_ptr<SpacyPosTaggerState> state;
+  {
+    SpacyPosTagger tagger{*model};
+    state = tagger.Run(features);
+  }
   model.reset();
   EXPECT_FALSE(weak.expired());
+  DeviceSpan<int32_t> unused_tokens;
+  EXPECT_NO_THROW(state->Run(0, unused_tokens));
   EXPECT_EQ(state->GetPOSScores().GetTensorTypeAndShapeInfo()->GetShape(),
             (std::vector<int64_t>{1, 50}));
   state.reset();
+  EXPECT_TRUE(weak.expired());
+}
+
+TEST_F(KokoroPreprocessing, FactoryProcessorOwnsItsPosSessionAndKeepsTheParentAlive) {
+  auto model = MakeModel();
+  std::weak_ptr<Model> weak = model;
+  auto processor = model->CreateMultiModalProcessor();
+  ASSERT_NE(dynamic_cast<KokoroTTSProcessor*>(processor->processor_.get()), nullptr);
+  model.reset();
+  EXPECT_FALSE(weak.expired());
+  EXPECT_GT(TokenIds(*processor->Process("The apple.", nullptr, nullptr)).size(), 2u);
+  processor.reset();
   EXPECT_TRUE(weak.expired());
 }
 

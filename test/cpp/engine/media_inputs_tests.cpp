@@ -33,14 +33,15 @@ TEST(BFloat16ConversionTest, NearestEvenPreservesSpecialValuesAndRoundsTies) {
 }
 
 TEST(MediaInputsTest, PromptPlanningPreservesProcessorSpecificWhitespace) {
-  auto config = CreateConfig(GetOrtEnv(), MODEL_PATH "qwen3-5");
-  const Tokenizer tokenizer{*config};
+  auto model = CreateModel(GetOrtEnv(), MODEL_PATH "qwen3-5");
+  auto& config = *model->config_;
+  const Tokenizer tokenizer{config};
   const std::string marker = "<|vision_start|><|image_pad|><|vision_end|>";
   const std::string expanded = "<|vision_start|><|image_pad|><|image_pad|><|vision_end|>";
   const std::array<int64_t, 6> grids{1, 2, 4, 1, 2, 4};
   for (const auto& [type, separator] : {std::pair{"qwen3_5", ""}, {"qwen4_exp", ""}, {"bailing_moe_v3_vl", "\n"}}) {
-    config->model.type = type;
-    const MultiModalProcessor processor{*config, {}, nullptr, nullptr};
+    config.model.type = type;
+    const MultiModalProcessor processor{*model, {}, nullptr, nullptr};
     for (const std::string suffix : {"", " ", "\n", "\n\n  code", "\tcode", "\n \t\ncode"}) {
       const auto prompt = "before " + marker + marker + suffix;
       const auto tokens = processor.processor_->ExpandImagePrompt(tokenizer, prompt, grids);

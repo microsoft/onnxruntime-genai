@@ -171,7 +171,7 @@ struct Model : std::enable_shared_from_this<Model>, LeakChecked<Model>, External
 
   std::shared_ptr<Tokenizer> CreateTokenizer() const;
 
-  virtual std::shared_ptr<MultiModalProcessor> CreateMultiModalProcessor() const;
+  std::shared_ptr<MultiModalProcessor> CreateMultiModalProcessor() const;
 
   virtual std::unique_ptr<State> CreateState(DeviceSpan<int32_t> sequence_lengths, const GeneratorParams& params) const = 0;
   virtual OrtSession* GetVisionSession() const { return nullptr; }
@@ -183,7 +183,7 @@ struct Model : std::enable_shared_from_this<Model>, LeakChecked<Model>, External
   // Recreated legacy sessions use files: graph-only buffer registrations need
   // not outlive model construction.
   std::unique_ptr<OrtSession> CreateSession(OrtEnv& ort_env, const std::string& model_filename,
-                                            OrtSessionOptions* session_options, bool is_session_recreation = false);
+                                            OrtSessionOptions* session_options, bool is_session_recreation = false) const;
 
   bool IsPruned() const;
 

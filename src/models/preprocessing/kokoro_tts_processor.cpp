@@ -7,17 +7,12 @@
 #include <filesystem>
 
 #include "c_api_utils.hpp"
-#include "models/spacy_pos_tagger.h"
 #include "op_def_struct.h"
 
 namespace Generators {
 
-KokoroTTSProcessor::KokoroTTSProcessor(
-    std::shared_ptr<const Model> model, const SpacyPosTagger& pos_tagger)
-    : model_{std::move(model)}, pos_tagger_{pos_tagger} {
-  if (!model_) {
-    throw std::runtime_error("KokoroTTSProcessor requires an owning model.");
-  }
+KokoroTTSProcessor::KokoroTTSProcessor(const Model& model)
+    : model_{model.shared_from_this()}, pos_tagger_{model} {
   const auto& config = *model_->config_;
   const auto& kokoro = config.model.kokoro;
   if (kokoro.g2p_resources.empty() || kokoro.vocab_config.empty() || kokoro.inputs.tokens.empty()) {

@@ -21,7 +21,9 @@ void SpacyPosTagger::Initialize() {
                             ? *config.session_options
                             : model_.config_->model.decoder.session_options;
   session_options_ = OrtSessionOptions::Create();
-  model_.CreateSessionOptionsFromConfig(options, *session_options_, false, true);
+  ApplySessionOptionsFromConfig(*model_.config_, options, *session_options_);
+  SetProviderSessionOptions(*session_options_, options.providers, options.provider_options,
+                            false, *model_.config_, true);
   session_device_ = ResolveSessionDevice(options, false);
   session_ = model_.CreateSession(GetOrtEnv(), config.filename, session_options_.get());
   if (session_->GetInputNames() != std::vector<std::string>{"features"} ||
@@ -40,16 +42,19 @@ void SpacyPosTagger::Initialize() {
   }
 }
 
-SpacyPosTagger::SpacyPosTagger(Model& model) : model_{model} {
+SpacyPosTagger::SpacyPosTagger(const Model& model) : model_{model} {
   Initialize();
 }
 
 SpacyPosTaggerState::SpacyPosTaggerState(
-    const Model& model, const GeneratorParams& params, OrtSession& session,
+    const Model& model, const GeneratorParams& params, std::shared_ptr<OrtSession> session,
     DeviceInterface& session_device, std::unique_ptr<OrtValue> features)
     : State{params, model, &session_device},
-      pos_session_{session},
+      pos_session_{std::move(session)},
       features_{std::move(features)} {
+  if (!pos_session_) {
+    throw std::runtime_error("SpacyPosTagger: a POS session is required.");
+  }
   if (!features_ ||
       features_->GetTensorTypeAndShapeInfo()->GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64) {
     throw std::runtime_error("SpacyPosTagger: features must be an int64 tensor.");
@@ -86,7 +91,7 @@ DeviceSpan<float> SpacyPosTaggerState::Run(
       result.reset(outputs_[0]);
       outputs_[0] = nullptr;
     });
-    State::Run(pos_session_);
+    State::Run(*pos_session_);
   }
   if (!result) {
     throw std::runtime_error("SpacyPosTagger: inference did not return scores.");
@@ -130,7 +135,7 @@ std::unique_ptr<SpacyPosTaggerState> SpacyPosTagger::Run(
   params->use_graph_capture = false;
   params->use_multi_profile = false;
   auto state = std::make_unique<SpacyPosTaggerState>(
-      model_, *params, *session_, *session_device_, std::move(input));
+      model_, *params, session_, *session_device_, std::move(input));
   DeviceSpan<int32_t> unused_tokens;
   state->Run(0, unused_tokens);
   return state;

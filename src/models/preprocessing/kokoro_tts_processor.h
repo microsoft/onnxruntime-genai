@@ -3,20 +3,19 @@
 #pragma once
 
 #include "processor.h"
+#include "models/spacy_pos_tagger.h"
 #include "ortx_g2p_tokenizer.h"
 
 namespace Generators {
 
-struct SpacyPosTagger;
-
 struct KokoroTTSProcessor final : Processor {
-  KokoroTTSProcessor(std::shared_ptr<const Model> model, const SpacyPosTagger& pos_tagger);
+  explicit KokoroTTSProcessor(const Model& model);
 
   std::unique_ptr<NamedTensors> Process(const Tokenizer& tokenizer, const Payload& payload) const override;
 
  private:
   std::shared_ptr<const Model> model_;
-  const SpacyPosTagger& pos_tagger_;
+  SpacyPosTagger pos_tagger_;
   ort_extensions::G2PTokenizer g2p_tokenizer_;
 };
 

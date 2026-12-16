@@ -8,7 +8,7 @@
 namespace Generators {
 
 struct SpacyPosTaggerState final : State {
-  SpacyPosTaggerState(const Model& model, const GeneratorParams& params, OrtSession& session,
+  SpacyPosTaggerState(const Model& model, const GeneratorParams& params, std::shared_ptr<OrtSession> session,
                       DeviceInterface& session_device, std::unique_ptr<OrtValue> features);
 
   DeviceSpan<float> Run(int total_length, DeviceSpan<int32_t>& next_tokens,
@@ -16,13 +16,13 @@ struct SpacyPosTaggerState final : State {
   const OrtValue& GetPOSScores() const;
 
  private:
-  OrtSession& pos_session_;
+  std::shared_ptr<OrtSession> pos_session_;
   std::unique_ptr<OrtValue> features_;
   std::unique_ptr<OrtValue> scores_;
 };
 
 struct SpacyPosTagger {
-  explicit SpacyPosTagger(Model& model);
+  explicit SpacyPosTagger(const Model& model);
 
   std::unique_ptr<SpacyPosTaggerState> Run(
       const Ort::Custom::Tensor<int64_t>& features) const;
@@ -30,9 +30,9 @@ struct SpacyPosTagger {
  private:
   void Initialize();
 
-  Model& model_;
+  const Model& model_;
   std::unique_ptr<OrtSessionOptions> session_options_;
-  std::unique_ptr<OrtSession> session_;
+  std::shared_ptr<OrtSession> session_;
   DeviceInterface* session_device_{};
 };
 
