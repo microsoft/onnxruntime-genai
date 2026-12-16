@@ -590,17 +590,18 @@ nonzero `max_request_length`.
 
 `OgaEngineGetCapabilities` returns a caller-owned opaque snapshot. The snapshot reports the
 effective configured maximum batch size and dynamic scheduler token budget after runtime-profile
-selection. For static batching, the maximum batch size is the configured value, or the default of
-four when no `static_batching` entry exists; it does not account for any lower operational limit in
-the current static scheduler. The snapshot also reports the maximum Request length after
-runtime-profile selection and cache construction. The call follows the Engine owner-thread rule.
+selection. For static batching, the maximum batch size is the static cache limit when the cache
+fixes one (such as batch size one for windowed KV caches), or otherwise the configured value (default
+four when no `static_batching` entry exists). The snapshot also reports the maximum Request length
+after runtime-profile selection and cache construction. The call follows the Engine owner-thread rule.
 
 `max_request_length` is the maximum logical token length one Request can reach when it has exclusive
 use of the target paged cache. It includes the final sampled token that has not yet been written to
 the KV cache and is capped by the model context length. Auxiliary MTP and DFlash cache allocations
 are reflected in the resolved target pool. Draft width may narrow near this boundary. The value is
 not current free capacity and does not guarantee immediate admission while other Requests are
-resident. Static Engines report zero.
+resident. Static Engines without a fixed cache ceiling report zero; static Engines backed by a
+fixed-capacity windowed KV cache report the model context length.
 Zero means the cache-backed ceiling is unavailable, so Request options retain the existing
 `search.max_length` default and ceiling.
 

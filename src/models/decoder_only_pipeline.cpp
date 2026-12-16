@@ -470,7 +470,11 @@ DeviceSpan<float> DecoderOnlyPipelineState::Run(int total_length, DeviceSpan<int
   const bool has_sliding_window =
       sliding_window.has_value() &&
       (sliding_window->slide_inputs || sliding_window->slide_key_value_cache);
-  first_run_ = has_sliding_window ? (is_prefill || num_tokens > 1) : (num_tokens > 1);
+  const size_t sequence_batch =
+      is_prefill ? static_cast<size_t>(std::max(1, params_->search.batch_size))
+                 : static_cast<size_t>(std::max(1, params_->BatchBeamSize()));
+  const size_t sequence_width = num_tokens / sequence_batch;
+  first_run_ = has_sliding_window ? (is_prefill || sequence_width > 1) : (sequence_width > 1);
 
   std::optional<ValidTokenRange> valid_range;
   if (params_->BatchBeamSize() == 1) {

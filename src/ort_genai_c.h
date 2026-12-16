@@ -786,11 +786,13 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaGenerator_SetInputs(OgaGenerator* generato
 /**
  * \brief Adds the input ids to the generator. The input ids are used to seed the generation.
  *
- * Right-padding in p_sequences is inferred from pad_token_id. To pass exact per-sequence token
- * counts when real BOS/EOS tokens share pad_token_id, use OgaGenerator_AppendTokenSequencesWithLengths
- * in C or OgaGenerator::AppendTokenSequences(sequences, valid_lengths, count) in C++. Python, C#,
- * Java, and Objective-C bindings currently expose only the default append APIs and infer padding
- * from pad_token_id.
+ * Padding in p_sequences is inferred from pad_token_id (leading pad_token_id tokens on a single
+ * right-aligned sliding-window sequence, and trailing pad_token_id tokens otherwise). To pass
+ * exact per-sequence token counts when real BOS/EOS tokens share pad_token_id, use
+ * OgaGenerator_AppendTokenSequencesWithLengths in C or
+ * OgaGenerator::AppendTokenSequences(sequences, valid_lengths, count) in C++. Python, C#, Java,
+ * and Objective-C bindings currently expose only the default append APIs and infer padding from
+ * pad_token_id.
  *
  * \param[in] generator The generator to add the input ids to.
  * \param[in] p_sequences The input id sequences.
@@ -802,11 +804,14 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaGenerator_AppendTokenSequences(OgaGenerato
  * \brief Adds input id sequences to the generator with explicit per-sequence valid token counts.
  *
  * Treats the first valid_lengths[i] tokens of sequence i as real tokens (including BOS/EOS tokens
- * that share pad_token_id) and ignores any trailing caller padding in sequence i. Supported for
- * text decoder, decoder-pipeline, GPT, speculative-decoding, and single-sequence Nemotron-Bolt
- * generators. Explicit valid lengths are supported in C via this function and in C++ via
- * OgaGenerator::AppendTokenSequences; Python, C#, Java, and Objective-C bindings do not pass
- * explicit lengths and infer padding from pad_token_id.
+ * that share pad_token_id) and ignores any trailing caller padding in sequence i. Calls where all
+ * supplied sequences are empty or where a single non-sliding sequence has valid_lengths[0] == 0
+ * return an error without modifying the generator; zero-length batch rows and single-sequence
+ * slide_inputs calls with valid_lengths[0] == 0 are accepted and substitute pad_token_id
+ * placeholders when all valid lengths are zero. Supported for text decoder, decoder-pipeline, GPT,
+ * speculative-decoding, and single-sequence Nemotron-Bolt generators. Explicit valid lengths are
+ * supported in C via this function and in C++ via OgaGenerator::AppendTokenSequences; Python, C#,
+ * Java, and Objective-C bindings do not pass explicit lengths and infer padding from pad_token_id.
  *
  * \param[in] generator The generator to add the input ids to.
  * \param[in] p_sequences The input id sequences (must match batch_size).

@@ -282,15 +282,13 @@ void StaticCacheManager::Allocate(const std::vector<std::shared_ptr<Request>>& r
     throw std::runtime_error("StaticCacheManager cannot allocate the requested batch.");
   }
 
-  const bool recycle_existing =
-      !cache_allocated_requests_.empty() &&
-      std::all_of(cache_allocated_requests_.begin(), cache_allocated_requests_.end(),
-                  [](const std::shared_ptr<Request>& request) {
-                    return IsTurnComplete(request->status_) ||
-                           IsClosed(request->status_);
-                  });
+  if (!cache_allocated_requests_.empty()) {
+    // CanAllocate already verified every resident request is TurnComplete or Closed; release the
+    // previous batch's cache before allocating the replacement so two full caches need not coexist.
+    Deallocate(cache_allocated_requests_);
+  }
 
-  if (recycle_existing || !key_value_cache_) {
+  if (!key_value_cache_) {
     auto request_with_max_max_sequence_length =
         std::max_element(
             requests.begin(), requests.end(),
@@ -314,9 +312,6 @@ void StaticCacheManager::Allocate(const std::vector<std::shared_ptr<Request>>& r
     }
     next_cache->Add();
 
-    if (recycle_existing) {
-      Deallocate(cache_allocated_requests_);
-    }
     params_ = std::move(next_params);
     key_value_cache_state_ = std::move(next_state);
     key_value_cache_ = std::move(next_cache);
