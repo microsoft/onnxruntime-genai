@@ -938,6 +938,23 @@ Qwen4GraphContext SyncQwen4GraphContext(int64_t graph_positions, int configured_
   return context;
 }
 
+uint64_t ResolveQwen4MaxRequestLength(uint64_t kv_limit, int context_length,
+                                      const std::optional<Qwen4GraphLimits>& target_limits,
+                                      int verify_rows) noexcept {
+  uint64_t limit = context_length > 0
+                       ? std::min<uint64_t>(kv_limit, static_cast<uint64_t>(context_length))
+                       : kv_limit;
+  if (target_limits && target_limits->rotary_positions > 0) {
+    const int64_t tail = std::max(verify_rows, 0);
+    const uint64_t rotary_limit =
+        target_limits->rotary_positions > tail
+            ? static_cast<uint64_t>(target_limits->rotary_positions - tail)
+            : uint64_t{1};
+    limit = std::min<uint64_t>(limit, rotary_limit);
+  }
+  return limit;
+}
+
 size_t DevTensor::Bytes() const {
   return Elements(shape) * Ort::SizeOf(type);
 }
@@ -6895,9 +6912,7 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
   capabilities.configured_max_batch_size = capabilities.max_slots;
   const uint64_t kv_limit = static_cast<uint64_t>(engine_->MaxSequenceLength());
   capabilities.max_request_length =
-      config_->model.context_length > 0
-          ? std::min<uint64_t>(kv_limit, static_cast<uint64_t>(config_->model.context_length))
-          : kv_limit;
+      ResolveQwen4MaxRequestLength(kv_limit, config_->model.context_length, target_limits, engine_->VerifyRows());
   capabilities.max_result_tokens = kMaxGeneratedTokensPerStep;
   if (config_->engine.dynamic_batching)
     capabilities.max_scheduled_tokens = config_->engine.dynamic_batching->max_scheduled_tokens;

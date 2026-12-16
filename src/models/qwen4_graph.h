@@ -489,6 +489,15 @@ struct Qwen4GraphLimits {
 std::optional<Qwen4GraphLimits> ReadQwen4OnnxGraphLimits(const std::filesystem::path& model_file);
 std::optional<Qwen4GraphLimits> ReadQwen4OnnxGraphLimits(std::span<const std::byte> model_bytes);
 
+// Resolves the maximum usable request length (prompt + generated tokens) for a loaded qwen4_graph model.
+// Each decode verify step evaluates `verify_rows` consecutive positions starting at the committed length, so
+// when the target graph declares `rotary_positions` rows (`model.rotary_emb.cos_cache`), capping the request
+// ceiling to `rotary_positions - verify_rows` prevents the final verify step's speculative rows from indexing
+// past the rotary table.
+uint64_t ResolveQwen4MaxRequestLength(uint64_t kv_limit, int context_length,
+                                      const std::optional<Qwen4GraphLimits>& target_limits,
+                                      int verify_rows) noexcept;
+
 // Derives the KV capacity of a loaded target graph from its static past_key_values.<n>.key|value cache length (shape[2]),
 // falling back to past_position_ids (shape[1]) only when no static key/value cache input is present. Single-slot graphs may
 // pad past_position_ids beyond the KV cache (e.g. 33040 positions for 33028 KV rows), so using the KV cache length preserves
@@ -819,6 +828,7 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
 
   int Capacity() const override { return capacity_; }
   int ReservedTail() const override { return std::max(verify_rows_, kReservedTail); }
+  int VerifyRows() const noexcept { return verify_rows_; }
   bool MtpEnabled() const override { return mtp_enabled_; }
   size_t MaxBatchSize() const override { return static_cast<size_t>(max_batch_); }
   void Reset() override;
