@@ -353,6 +353,76 @@ class Exl3ExporterHelpersTest(unittest.TestCase):
                     build_package_exl3.build(source, base, out)
                 self.assertEqual(sentinel.read_text(), "unchanged")
 
+    def _write_minimal_template(self, base: Path, *, inline_embedding: bool) -> None:
+        empty = helper.make_model(helper.make_graph([], "g", [], []))
+        onnx.save(empty, base / "dflash2.onnx")
+        for name in ("weights_pool.txt", "engram.gguf", "dflash2.onnx.data", "attn_consts.data"):
+            (base / name).write_bytes(b"")
+        (base / "genai_config.json").write_text('{"model":{"eos_token_id":1}}')
+        (base / "ple_table.txt").write_text("engram.gguf")
+        if inline_embedding:
+            gather = helper.make_node("GatherPacked", ["model.embed_tokens.weight", "input_ids"], ["e"],
+                                      domain="com.microsoft")
+            onnx.save(helper.make_model(helper.make_graph([gather], "g", [], [])), base / "model.onnx")
+        else:
+            onnx.save(empty, base / "model.onnx")
+            onnx.save(empty, base / "embedding.onnx")
+
+    def test_failed_build_keeps_published_package(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, base, out = root / "source", root / "base", root / "out"
+            for d in (source, base, out):
+                d.mkdir()
+            (out / "keep").write_text("unchanged")
+            self._write_minimal_template(base, inline_embedding=False)
+
+            def failing_write(stage, **_):
+                (stage / "model.onnx").write_text("partial")
+                raise RuntimeError("repack failed")
+
+            def good_write(stage, **_):
+                (stage / "model.onnx").write_text("new")
+                return {"elapsed_seconds": 0, "weight_bytes": {"total": 0, "moe_bytes": 0}}
+
+            cp = SimpleNamespace(config={}, shards=[])
+            with unittest.mock.patch.object(build_package_exl3, "Exl3Checkpoint", return_value=cp), \
+                 unittest.mock.patch.object(build_package_exl3, "validate_checkpoint", return_value=FLASH_NEXT_ARCH):
+                with unittest.mock.patch.object(build_package_exl3, "_write_package", side_effect=failing_write), \
+                     self.assertRaisesRegex(RuntimeError, "repack failed"):
+                    build_package_exl3.build(source, base, out)
+                self.assertEqual([p.name for p in out.iterdir()], ["keep"])
+                self.assertEqual(sorted(p.name for p in root.iterdir()), ["base", "out", "source"])
+                with unittest.mock.patch.object(build_package_exl3, "_write_package", side_effect=good_write):
+                    build_package_exl3.build(source, base, out)
+                self.assertEqual([p.name for p in out.iterdir()], ["model.onnx"])
+                self.assertEqual(sorted(p.name for p in root.iterdir()), ["base", "out", "source"])
+
+    def test_inline_embedding_template_without_embedding_onnx(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, base, out = root / "source", root / "base", root / "out"
+            for d in (source, base):
+                d.mkdir()
+            self._write_minimal_template(base, inline_embedding=True)
+            captured = {}
+
+            def capture(stage, **kwargs):
+                captured.update(kwargs)
+                return {"elapsed_seconds": 0, "weight_bytes": {"total": 0, "moe_bytes": 0}}
+
+            cp = SimpleNamespace(config={}, shards=[])
+            with unittest.mock.patch.object(build_package_exl3, "Exl3Checkpoint", return_value=cp), \
+                 unittest.mock.patch.object(build_package_exl3, "validate_checkpoint", return_value=FLASH_NEXT_ARCH), \
+                 unittest.mock.patch.object(build_package_exl3, "_write_package", side_effect=capture):
+                build_package_exl3.build(source, base, out)
+                self.assertIsNone(captured["embedding"])
+                self.assertFalse(captured["rewrite_embedding"])
+                # Without an inline gather, a template that lacks embedding.onnx is rejected.
+                onnx.save(helper.make_model(helper.make_graph([], "g", [], [])), base / "model.onnx")
+                with self.assertRaisesRegex(FileNotFoundError, "inline GatherPacked"):
+                    build_package_exl3.build(source, base, out)
+
 
 if __name__ == "__main__":
     unittest.main()

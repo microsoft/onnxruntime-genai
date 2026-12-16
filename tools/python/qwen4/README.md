@@ -651,7 +651,9 @@ and the runtime configuration. Every target weight comes from the EXL3 checkpoin
 
 Templates with fused `--gdn-mixer` layers or fused FP16 QSA projections (`kv.weight_t.fp16`, `qkv.weight_t.fp16`,
 `o_proj.weight_t.fp16`) are rejected; per-layer `v.rc5_deq.fp16` is regenerated from EXL3 `v_proj`. Sampling defaults
-and template compatibility are checked before replacing an existing output package.
+and template compatibility are checked before anything is written. The package is built and validated in a sibling
+staging directory (`.<output>.staging-*`) and replaces an existing `--output` only after the export succeeds, so a failed
+export leaves the previous package intact.
 
 - Routed experts: `MoEPacked` with EXL3 type IDs, one contiguous slab per expert (trellis, `suh`, `svh`). MoE offload
   works as for GGUF: cold experts run on the CPU (AVX2 trellis kernel when available).
@@ -661,7 +663,9 @@ and template compatibility are checked before replacing an existing output packa
   linked safetensors shards and write `exl3_experts.data` + `exl3_small_weights.data`.
 - Token embedding & drafter: rewritten when the template uses inline `GatherPacked` / shared `lm_head` and the
   checkpoint provides dense BF16 `embed_tokens.weight`; otherwise standalone `embedding.onnx` and dedicated
-  `dflash2.onnx` are reused directly from the template.
+  `dflash2.onnx` are reused directly from the template. Templates with inline embeddings (such as
+  `cptc_var_3.1bpw_dflash2`) have no `embedding.onnx`; the output then has none either. A template needs either a
+  standalone `embedding.onnx` or an inline `GatherPacked` `model.embed_tokens.weight` in its decoder.
 - Small weights come from the checkpoint's F16/BF16 (or decoded EXL3) tensors and are checked against the template values.
 
 ```bash

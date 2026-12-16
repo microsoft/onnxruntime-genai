@@ -16,12 +16,15 @@ checkpoint:
     checkpoint and use F16 `MatMulPacked`.
   - Token embedding: rewritten to BF16 `GatherPacked` when the template uses inline `GatherPacked` and the checkpoint
     provides a dense BF16 `embed_tokens.weight`; otherwise the template's standalone `embedding.onnx` is reused.
+    Templates with inline embeddings need no `embedding.onnx`.
   - Small weights (hyper-connections, router, shared expert, GDN gates and convolutions, QSA `v_proj` / `indexer_qk`,
     norms): regenerated from the EXL3 checkpoint and compared against the template values to catch layout mistakes.
 
 When the template uses GGUF GDN V-head transposes, they are removed because EXL3 checkpoints store GDN value heads in
 Hugging Face order. Consolidated templates (`model.onnx.data`) write all target weights into a single 64 KiB-aligned
 `model.onnx.data` blob rather than hardlinking full safetensors shards.
+
+The package is built and validated in a sibling staging directory and replaces `--output` only on success.
 """
 
 from __future__ import annotations
@@ -50,7 +53,7 @@ if str(_THIS_DIR.parent) not in sys.path:
 from build_package import align_up, link_file, make_ext_init  # noqa: E402
 from package_config import migrate_qwen4_graph_config, normalize_qwen4_graph_section  # noqa: E402
 from package_io import compute_gguf_model_weight_stats, default_gguf_runtime_profiles  # noqa: E402
-from package_paths import reject_output_overlap  # noqa: E402
+from package_paths import make_staging_dir, publish_staged_dir, reject_output_overlap  # noqa: E402
 from qwen4.build_package_gguf import (  # noqa: E402
     SmallWeightBlobWriter,
     _format_pool_entry,
@@ -890,6 +893,34 @@ def validate_template_assets(
         raise FileNotFoundError(f"Missing {', '.join(missing)} in --base-pkg {base_pkg}")
 
 
+def has_inline_embedding(model: onnx.ModelProto) -> bool:
+    return any(node.op_type == "GatherPacked" and node.input and node.input[0] == "model.embed_tokens.weight"
+               for node in model.graph.node)
+
+
+def load_template_embedding(
+    base_pkg: Path, target: onnx.ModelProto, model_sec: dict[str, Any]
+) -> onnx.ModelProto | None:
+    """Loads the template's standalone `embedding.onnx`, or returns None for templates with inline embeddings.
+
+    Templates such as `cptc_var_3.1bpw_dflash2` gather `model.embed_tokens.weight` inside the decoder and ship no
+    `embedding.onnx`; the inline gather is rewritten from the checkpoint's dense BF16 embedding instead.
+    """
+    path = base_pkg / "embedding.onnx"
+    if path.is_file():
+        return onnx.load(str(path), load_external_data=False)
+    emb_cfg = model_sec.get("embedding")
+    if isinstance(emb_cfg, dict) and emb_cfg.get("filename"):
+        raise FileNotFoundError(f"genai_config.json names embedding {emb_cfg['filename']}, "
+                                f"but --base-pkg {base_pkg} has no embedding.onnx")
+    if not has_inline_embedding(target):
+        raise FileNotFoundError(
+            f"--base-pkg {base_pkg} has no embedding.onnx and its decoder has no inline GatherPacked "
+            "model.embed_tokens.weight; use a template with either a standalone embedding.onnx or an inline embedding"
+        )
+    return None
+
+
 def validate_template_projections(model: onnx.ModelProto) -> None:
     fp16_qsa = re.compile(
         r"^model\.layers\.\d+\.self_attn\.(?:kv\.weight_t|qkv\.weight_t|o_proj\.weight_t)\.fp16$"
@@ -912,7 +943,7 @@ def build(
     out_dir = reject_output_overlap(out_dir, {"--exl3-dir": source, "--base-pkg": base_pkg})
     cp = Exl3Checkpoint(source)
     arch = validate_checkpoint(cp)
-    for required in ("dflash2.onnx", "embedding.onnx", "weights_pool.txt", "genai_config.json"):
+    for required in ("dflash2.onnx", "weights_pool.txt", "genai_config.json"):
         if not (base_pkg / required).is_file():
             raise FileNotFoundError(f"Missing {required} in --base-pkg {base_pkg}")
     ple_assets = parse_ple_assets(base_pkg)
@@ -937,7 +968,7 @@ def build(
 
     target = onnx.load(str(base_pkg / decoder_filename), load_external_data=False)
     draft = onnx.load(str(base_pkg / "dflash2.onnx"), load_external_data=False)
-    embedding = onnx.load(str(base_pkg / "embedding.onnx"), load_external_data=False)
+    embedding = load_template_embedding(base_pkg, target, model_sec)
 
     target_ext_files = model_external_files(target)
     if consolidate_data_files is None:
@@ -951,11 +982,48 @@ def build(
     validate_template_assets(target, base_pkg, draft=draft, embedding=embedding, consolidated=consolidated)
 
     rewrite_draft = graph_needs_exl3_rewrite(draft)
-    rewrite_embedding = graph_needs_exl3_rewrite(embedding)
+    rewrite_embedding = embedding is not None and graph_needs_exl3_rewrite(embedding)
 
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
-    out_dir.mkdir(parents=True)
+    # Build and validate the whole package beside the destination; the previous package is replaced only on success.
+    staging = make_staging_dir(out_dir)
+    try:
+        manifest = _write_package(
+            staging, source=source, base_pkg=base_pkg, cp=cp, arch=arch, config=config,
+            decoder_filename=decoder_filename, target=target, draft=draft, embedding=embedding,
+            consolidated=consolidated, skip_experts=skip_experts, ple_assets=ple_assets,
+            rewrite_draft=rewrite_draft, rewrite_embedding=rewrite_embedding, variant=out_dir.name, t0=t0,
+        )
+        publish_staged_dir(staging, out_dir)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    print(f"Built {out_dir} in {manifest['elapsed_seconds']}s; weights {manifest['weight_bytes']['total'] / 2**30:.2f} "
+          f"GiB (experts {manifest['weight_bytes']['moe_bytes'] / 2**30:.2f} GiB)")
+    return manifest
+
+
+def _write_package(
+    out_dir: Path,
+    *,
+    source: Path,
+    base_pkg: Path,
+    cp: Exl3Checkpoint,
+    arch: dict[str, Any],
+    config: dict[str, Any],
+    decoder_filename: str,
+    target: onnx.ModelProto,
+    draft: onnx.ModelProto,
+    embedding: onnx.ModelProto | None,
+    consolidated: bool,
+    skip_experts: bool,
+    ple_assets: list[str],
+    rewrite_draft: bool,
+    rewrite_embedding: bool,
+    variant: str,
+    t0: float,
+) -> dict[str, Any]:
+    """Writes the complete package into the empty staging directory `out_dir`."""
+    model_sec = config["model"]
     if not consolidated:
         for shard in cp.shards:
             link_file(source / shard, out_dir / shard)
@@ -974,7 +1042,7 @@ def build(
         aux_link_files.add("dflash2.onnx.data")
     if not rewrite_draft:
         aux_link_files |= model_external_files(draft)
-    if not rewrite_embedding:
+    if embedding is not None and not rewrite_embedding:
         aux_link_files |= model_external_files(embedding)
     for name in sorted(aux_link_files):
         if (base_pkg / name).is_file() and not (out_dir / name).exists():
@@ -1024,7 +1092,8 @@ def build(
 
     normalize_position_metadata(target)
     for model, name in ((target, decoder_filename), (draft, "dflash2.onnx"), (embedding, "embedding.onnx")):
-        validate_graph(model, name)
+        if model is not None:
+            validate_graph(model, name)
     onnx.save(target, str(out_dir / decoder_filename))
     if rewrite_draft:
         onnx.save(draft, str(out_dir / "dflash2.onnx"))
@@ -1032,7 +1101,7 @@ def build(
         shutil.copy2(base_pkg / "dflash2.onnx", out_dir / "dflash2.onnx")
     if rewrite_embedding:
         onnx.save(embedding, str(out_dir / "embedding.onnx"))
-    else:
+    elif embedding is not None:
         shutil.copy2(base_pkg / "embedding.onnx", out_dir / "embedding.onnx")
 
     embed = target_inits.get("model.embed_tokens.weight")
@@ -1058,12 +1127,13 @@ def build(
     (out_dir / "genai_config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
 
     manifest = {
-        "variant": out_dir.name,
+        "variant": variant,
         "source_exl3_dir": str(source),
         "template_package": str(base_pkg),
         "decoder_filename": decoder_filename,
         "consolidated_data_files": consolidated,
-        "reused_embedding": not rewrite_embedding,
+        "reused_embedding": embedding is not None and not rewrite_embedding,
+        "standalone_embedding": embedding is not None,
         "reused_drafter": not rewrite_draft,
         "exl3_shards": cp.shards,
         "ple_assets": ple_assets,
@@ -1073,8 +1143,6 @@ def build(
         "elapsed_seconds": round(time.time() - t0, 1),
     }
     (out_dir / "package_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    print(f"Built {out_dir} in {manifest['elapsed_seconds']}s; weights {total_weight_bytes / 2**30:.2f} GiB "
-          f"(experts {stats['moe_bytes'] / 2**30:.2f} GiB)")
     return manifest
 
 
@@ -1083,7 +1151,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--exl3-dir", type=Path, required=True, help="EXL3 checkpoint directory")
     ap.add_argument("--base-pkg", type=Path, required=True,
                     help="Finished Qwen4 / Qwen3.8-Flash-Next package used as the template")
-    ap.add_argument("--output", type=Path, required=True, help="Output package directory (replaced)")
+    ap.add_argument("--output", type=Path, required=True, help="Output package directory (replaced only after a successful export)")
     ap.add_argument("--keep-gguf-experts", action="store_true",
                     help="Debug: keep the template's GGUF routed experts instead of repacking the EXL3 experts")
     ap.add_argument("--sampling", action="store_true",
