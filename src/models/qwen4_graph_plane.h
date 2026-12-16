@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -363,7 +364,7 @@ void* Qwen4FindCudaEpSymbol(const char* symbol);
 // zero-copy GPU reads: staged on smaller-RAM Windows hosts unless ORT_QWEN4_PIN_PLE=1 / ORT_QMOE_WIN_PIN_PLE=1 is set
 // (auto-pinned on Windows hosts with >= 36 GiB total and >= 24 GiB available RAM), and pinned elsewhere unless
 // ORT_QWEN4_PIN_PLE=0.
-bool Qwen4PleTableIsStaged();
+bool Qwen4PleTableIsStaged(bool* automatic_pin = nullptr);
 
 // Asks the loaded ORT CUDA provider plugin to release tail VMM MoEPacked slots if free VRAM is below
 // `required_free_bytes`.
@@ -581,6 +582,9 @@ struct Qwen4PleTable {
   // staged buffers rather than registering shards for zero-copy GPU reads.
   Qwen4PleTable(Qwen4Plane& plane, const std::filesystem::path& table_path, const std::filesystem::path& root,
                 int capacity, bool staged = Qwen4PleTableIsStaged());
+  static std::unique_ptr<Qwen4PleTable> Load(Qwen4Plane& plane, const std::filesystem::path& table_path,
+                                             const std::filesystem::path& root, int capacity, bool staged,
+                                             bool allow_staged_fallback);
   ~Qwen4PleTable();
   Qwen4PleTable(const Qwen4PleTable&) = delete;
   Qwen4PleTable& operator=(const Qwen4PleTable&) = delete;
@@ -597,6 +601,7 @@ struct Qwen4PleTable {
     void* map_handle{};
     bool virtual_alloc{};
   };
+  int ReleaseMappings() noexcept;
   Qwen4Plane& plane_;
   std::vector<Mapping> mappings_;
 };

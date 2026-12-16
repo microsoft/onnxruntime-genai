@@ -1222,6 +1222,49 @@ TEST(Qwen4MultiSlotConfigTest, TheOutputNamesOfTheModelFileAreReadWithoutParsing
   std::filesystem::remove_all(dir, ec);
 }
 
+TEST(Qwen4ActiveVerifyRowsTest, RequiresSelectedGraphToOptInToActiveRowCommits) {
+  const auto dir = MakeScratchDir("onnx_active_rows");
+  const auto write_graph = [&](const char* filename, const std::string& attr) {
+    const std::string node = ProtoBytes(4, "SpeculativePrefixCommit") + attr;
+    return WriteFile(dir / filename, ProtoVarintField(1, 9) + ProtoBytes(7, ProtoBytes(1, node)));
+  };
+  const auto opt_in = [](uint64_t value) {
+    return ProtoBytes(5, ProtoBytes(1, "use_active_verify_rows") + ProtoVarintField(3, value));
+  };
+  EXPECT_FALSE(Qwen4OnnxPrefixCommitUsesActiveRows(write_graph("reused.onnx", "")));
+  EXPECT_FALSE(Qwen4OnnxPrefixCommitUsesActiveRows(write_graph("disabled.onnx", opt_in(0))));
+  EXPECT_TRUE(Qwen4OnnxPrefixCommitUsesActiveRows(write_graph("fresh.onnx", opt_in(1))));
+
+  // The session is created from the bytes whose setting was read: replacing the file after the load does not change
+  // the loaded graph's setting, and a recreated session reads the replacement.
+  const auto swapped = write_graph("swapped.onnx", opt_in(1));
+  const auto loaded = ReadQwen4ModelFileBytes(swapped);
+  write_graph("swapped.onnx", opt_in(0));
+  EXPECT_TRUE(Qwen4OnnxPrefixCommitUsesActiveRows(std::span<const std::byte>{loaded}));
+  const auto recreated = ReadQwen4ModelFileBytes(swapped);
+  EXPECT_FALSE(Qwen4OnnxPrefixCommitUsesActiveRows(std::span<const std::byte>{recreated}));
+  EXPECT_THROW(ReadQwen4ModelFileBytes(dir / "missing.onnx"), std::runtime_error);
+
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+}
+
+TEST(Qwen4ActiveVerifyRowsTest, FullGpuAutoAndEnvironmentOverrides) {
+  EXPECT_FALSE(ResolveQwen4ActiveVerifyRowPolicy("auto", "", 1, 8, false, false, false));
+  const auto full_gpu = ResolveQwen4ActiveVerifyRowPolicy("auto", "", 1, 8, false, true, false);
+  ASSERT_TRUE(full_gpu);
+  EXPECT_EQ(full_gpu->floor, 2);
+  EXPECT_EQ(full_gpu->initial_cap, 8);
+  EXPECT_EQ(full_gpu->margin, 0);
+  EXPECT_FALSE(ResolveQwen4ActiveVerifyRowPolicy("off", "3", 1, 8, true, true, false));
+  const auto package = ResolveQwen4ActiveVerifyRowPolicy("auto", "", 1, 8, true, true, false);
+  ASSERT_TRUE(package);
+  EXPECT_EQ(package->margin, 1);
+  const auto env = ResolveQwen4ActiveVerifyRowPolicy("auto", "3", 1, 8, true, true, false);
+  ASSERT_TRUE(env);
+  EXPECT_EQ(env->margin, 3);
+}
+
 TEST(Qwen4MultiSlotConfigTest, ARingBankTargetFileIsRefusedForSeveralSlotsBeforeAnyWeightIsUploaded) {
   const auto dir = MakeScratchDir("onnx_ring_target");
   const std::vector<std::string> compact = {"logits", "next_tokens", "present.0.key", "state_update.1.conv_value"};
@@ -4535,6 +4578,12 @@ TEST(Qwen4SplitModelDumpTest, DumpingIsAnExplicitAbsoluteHostSideDiagnostic) {
   EXPECT_THROW(ResolveQwen4SplitModelDumpDir("dump"), std::invalid_argument);
   const auto absolute = std::filesystem::temp_directory_path() / "genai_qwen4_split_dump";
   EXPECT_EQ(ResolveQwen4SplitModelDumpDir(absolute.string()), absolute);
+}
+
+TEST(Qwen4SplitModelDumpTest, SplitSessionsResolveExternalDataFromTheSelectedGraphsDirectory) {
+  const auto root = std::filesystem::temp_directory_path() / "genai_qwen4_pkg";
+  EXPECT_EQ(Qwen4SplitExternalInitializersFolder(root, "model.onnx"), std::filesystem::absolute(root));
+  EXPECT_EQ(Qwen4SplitExternalInitializersFolder(root, "decoder/model.onnx"), std::filesystem::absolute(root / "decoder"));
 }
 
 TEST(Qwen4SplitModelDumpTest, ConcurrentWritersCreateEachFileExclusively) {

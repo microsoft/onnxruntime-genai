@@ -47,6 +47,11 @@ constexpr int kMaxPleHeads = 32;
 constexpr int kMaxPleLaunchElems = 3 * 1024;
 constexpr size_t kMaxPleShards = 256;
 
+class PlePinError : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
+};
+
 // std::getline for the text files of a model package, minus the carriage return a CRLF line leaves at its end: a text stream
 // only translates CRLF on Windows, and the package may have been written on either platform. The header of a file is compared
 // as a whole, so a stray '\r' would make a CRLF file unreadable.
@@ -830,7 +835,7 @@ struct Qwen4CuVmmApi {
       Qwen4CuVmmApi a{};
 #if defined(_WIN32)
       HMODULE mod = GetModuleHandleA("nvcuda.dll");
-      if (!mod) mod = LoadLibraryA("nvcuda.dll");
+      if (!mod) mod = LoadLibraryExW(L"nvcuda.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
       if (!mod) return a;
       auto sym = [mod](const char* name) -> void* { return reinterpret_cast<void*>(GetProcAddress(mod, name)); };
 #else
@@ -926,7 +931,8 @@ void* Qwen4FindCudaEpSymbol(const char* symbol) {
 #endif
 }
 
-bool Qwen4PleTableIsStaged() {
+bool Qwen4PleTableIsStaged(bool* automatic_pin) {
+  if (automatic_pin) *automatic_pin = false;
 #if defined(_WIN32)
   bool pin_ple = false;
 #if !defined(QWEN4_GRAPH_NO_POSIX)
@@ -941,12 +947,28 @@ bool Qwen4PleTableIsStaged() {
     pin_ple = true;
   }
 #endif
+  if (automatic_pin)
+    *automatic_pin = pin_ple && GetEnv("ORT_QMOE_WIN_PIN_PLE").empty() && GetQwen4Env("PIN_PLE").empty();
   GetEnv("ORT_QMOE_WIN_PIN_PLE", pin_ple);
 #else
   bool pin_ple = true;
 #endif
   GetQwen4Env("PIN_PLE", pin_ple);
   return !pin_ple;
+}
+
+std::unique_ptr<Qwen4PleTable> Qwen4PleTable::Load(Qwen4Plane& plane, const std::filesystem::path& table_path,
+                                                   const std::filesystem::path& root, int capacity, bool staged,
+                                                   bool allow_staged_fallback) {
+  try {
+    return std::make_unique<Qwen4PleTable>(plane, table_path, root, capacity, staged);
+  } catch (const PlePinError& error) {
+    if (!allow_staged_fallback || staged) throw;
+    if (g_log.enabled && g_log.warning) {
+      Log("warning") << error.what() << "; retrying with staged PLE reads." << std::endl;
+    }
+    return std::make_unique<Qwen4PleTable>(plane, table_path, root, capacity, true);
+  }
 }
 
 void Qwen4EnsureMoEPackedFreeVram(int device_id, uint64_t required_free_bytes) {
@@ -1919,12 +1941,15 @@ Qwen4PleTable::Qwen4PleTable(Qwen4Plane& plane, const std::filesystem::path& tab
         params.shard_end[i] = first_row;
         continue;
       }
+      int mapped_registration_error = 0;
       if (base) {
         auto* rows = static_cast<unsigned char*>(base) + delta;
-        if (plane.host_register(rows, bytes, 2 | 8) == 0) {
+        mapped_registration_error = plane.host_register(rows, bytes, 2 | 8);
+        if (mapped_registration_error == 0) {
           mappings_.push_back(Mapping{base, map_len, rows, hFile, hMap, false});
           void* dev_rows = nullptr;
-          plane.Check(plane.host_get_device_pointer(&dev_rows, rows, 0), "cudaHostGetDevicePointer(PLE shard)");
+          if (const int error = plane.host_get_device_pointer(&dev_rows, rows, 0); error != 0)
+            throw PlePinError("cudaHostGetDevicePointer(PLE shard): " + std::string(plane.error_string(error)));
           params.shard_ptr[i] = static_cast<const unsigned char*>(dev_rows);
           first_row += shard.rows;
           params.shard_end[i] = first_row;
@@ -1934,18 +1959,27 @@ Qwen4PleTable::Qwen4PleTable(Qwen4Plane& plane, const std::filesystem::path& tab
       }
       if (hMap) CloseHandle(hMap);
       void* vbuf = VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-      if (!vbuf || !ReadExactWin32(hFile, shard.offset, vbuf, bytes)) {
-        if (vbuf) VirtualFree(vbuf, 0, MEM_RELEASE);
+      if (!vbuf) {
+        CloseHandle(hFile);
+        if (mapped_registration_error != 0)
+          throw PlePinError("cudaHostRegister(mapped PLE shard): " + std::string(plane.error_string(mapped_registration_error)) +
+                            "; VirtualAlloc fallback failed for " + full.string());
+        throw std::runtime_error("qwen4_graph: could not allocate a PLE shard buffer for " + full.string());
+      }
+      if (!ReadExactWin32(hFile, shard.offset, vbuf, bytes)) {
+        VirtualFree(vbuf, 0, MEM_RELEASE);
         CloseHandle(hFile);
         throw std::runtime_error("qwen4_graph: failed to read PLE shard into VirtualAlloc buffer: " + full.string());
       }
       CloseHandle(hFile);
       mappings_.push_back(Mapping{vbuf, bytes, nullptr, nullptr, nullptr, true});
       if (pin_ple) {
-        plane.Check(plane.host_register(vbuf, bytes, 2), "cudaHostRegister(PLE shard)");
+        if (const int error = plane.host_register(vbuf, bytes, 2); error != 0)
+          throw PlePinError("cudaHostRegister(PLE shard): " + std::string(plane.error_string(error)));
         mappings_.back().registered = vbuf;
         void* dev_vbuf = nullptr;
-        plane.Check(plane.host_get_device_pointer(&dev_vbuf, vbuf, 0), "cudaHostGetDevicePointer(PLE shard)");
+        if (const int error = plane.host_get_device_pointer(&dev_vbuf, vbuf, 0); error != 0)
+          throw PlePinError("cudaHostGetDevicePointer(PLE shard): " + std::string(plane.error_string(error)));
         params.shard_ptr[i] = static_cast<const unsigned char*>(dev_vbuf);
       } else {
         params.shard_ptr[i] = static_cast<const unsigned char*>(vbuf);
@@ -1954,39 +1988,13 @@ Qwen4PleTable::Qwen4PleTable(Qwen4Plane& plane, const std::filesystem::path& tab
       params.shard_end[i] = first_row;
     }
   } catch (...) {
-    for (auto& mapping : mappings_) {
-      if (mapping.registered) plane_.host_unregister(mapping.registered);
-      if (mapping.base) {
-        if (mapping.virtual_alloc) {
-          VirtualFree(mapping.base, 0, MEM_RELEASE);
-        } else {
-          UnmapViewOfFile(mapping.base);
-        }
-      }
-      if (mapping.map_handle) CloseHandle(static_cast<HANDLE>(mapping.map_handle));
-      if (mapping.file_handle) CloseHandle(static_cast<HANDLE>(mapping.file_handle));
+    if (const int error = ReleaseMappings(); error != 0) {
+      plane_.Check(error, "cudaHostUnregister(PLE shard) during load rollback");
     }
-    mappings_.clear();
     throw;
   }
   if (plane.set_ple_host_params) plane.set_ple_host_params(&params);
   register_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-}
-
-Qwen4PleTable::~Qwen4PleTable() {
-  if (plane_.unset_ple_host_params) plane_.unset_ple_host_params(&params);
-  for (auto& mapping : mappings_) {
-    if (mapping.registered) plane_.host_unregister(mapping.registered);
-    if (mapping.base) {
-      if (mapping.virtual_alloc) {
-        VirtualFree(mapping.base, 0, MEM_RELEASE);
-      } else {
-        UnmapViewOfFile(mapping.base);
-      }
-    }
-    if (mapping.map_handle) CloseHandle(static_cast<HANDLE>(mapping.map_handle));
-    if (mapping.file_handle) CloseHandle(static_cast<HANDLE>(mapping.file_handle));
-  }
 }
 
 #else
@@ -2127,25 +2135,51 @@ Qwen4PleTable::Qwen4PleTable(Qwen4Plane& plane, const std::filesystem::path& tab
       params.shard_end[i] = first_row;
     }
   } catch (...) {
-    for (auto& mapping : mappings_) {
-      if (mapping.registered) plane_.host_unregister(mapping.registered);
-      if (mapping.base) munmap(mapping.base, mapping.length);
+    if (const int error = ReleaseMappings(); error != 0) {
+      plane_.Check(error, "cudaHostUnregister(PLE shard) during load rollback");
     }
-    mappings_.clear();
     throw;
   }
   if (plane.set_ple_host_params) plane.set_ple_host_params(&params);
   register_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 }
 
-Qwen4PleTable::~Qwen4PleTable() {
-  if (plane_.unset_ple_host_params) plane_.unset_ple_host_params(&params);
-  for (auto& mapping : mappings_) {
-    if (mapping.registered) plane_.host_unregister(mapping.registered);
-    if (mapping.base) munmap(mapping.base, mapping.length);
+#endif
+
+#if !defined(QWEN4_GRAPH_NO_POSIX)
+int Qwen4PleTable::ReleaseMappings() noexcept {
+  int first_error = 0;
+  for (const auto& mapping : mappings_) {
+    const int error = mapping.registered ? plane_.host_unregister(mapping.registered) : 0;
+    if (first_error == 0) first_error = error;
+    // A view whose CUDA registration could not be removed must remain mapped.
+    if (error == 0 && mapping.base) {
+#if defined(_WIN32)
+      if (mapping.virtual_alloc) {
+        VirtualFree(mapping.base, 0, MEM_RELEASE);
+      } else {
+        UnmapViewOfFile(mapping.base);
+      }
+#else
+      munmap(mapping.base, mapping.length);
+#endif
+    }
+#if defined(_WIN32)
+    if (mapping.map_handle) CloseHandle(static_cast<HANDLE>(mapping.map_handle));
+    if (mapping.file_handle) CloseHandle(static_cast<HANDLE>(mapping.file_handle));
+#endif
   }
+  mappings_.clear();
+  return first_error;
 }
 
+Qwen4PleTable::~Qwen4PleTable() {
+  if (plane_.unset_ple_host_params) plane_.unset_ple_host_params(&params);
+  if (const int error = ReleaseMappings(); error != 0 && g_log.enabled && g_log.warning) {
+    Log("warning") << "cudaHostUnregister(PLE shard) during destruction: "
+                   << plane_.error_string(error) << "; leaving the registered view mapped." << std::endl;
+  }
+}
 #endif
 
 }  // namespace Generators

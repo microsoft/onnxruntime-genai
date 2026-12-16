@@ -1765,6 +1765,7 @@ void Model::CreateSessionOptions() {
   bool kv_cache_entries_added = false;
   if (config_->model.decoder.kv_cache.has_value()) {
     const auto kv_entries = BuildKvCacheFormatSessionEntries(*config_);
+    const auto kind_only_entries = KindOnlyKvCacheLayerFormatEntries(*config_);
     auto& target = config_->model.decoder.session_options.config_entries;
     for (const auto& entry : kv_entries) {
       auto it = std::find_if(target.begin(), target.end(),
@@ -1772,6 +1773,8 @@ void Model::CreateSessionOptions() {
       if (it == target.end()) {
         target.push_back(entry);
         kv_cache_entries_added = true;
+        if (const auto kind_only = kind_only_entries.find(entry.first); kind_only != kind_only_entries.end())
+          kv_cache_kind_only_layer_entries_.insert(*kind_only);
       }
     }
   }
@@ -1800,7 +1803,8 @@ OrtSessionOptions* Model::GetSessionOptions(const std::string& model_id) const {
 }
 
 std::unique_ptr<OrtSession> Model::CreateSession(OrtEnv& ort_env, const std::string& model_filename,
-                                                 OrtSessionOptions* session_options, bool is_session_recreation) {
+                                                 OrtSessionOptions* session_options, bool is_session_recreation,
+                                                 std::span<const std::byte> model_file_bytes) {
   std::unique_ptr<OrtSession> session;
   if (config_->memory_assets_only_) {
     auto graph = config_->model_data_spans_.find(model_filename);
@@ -1846,6 +1850,13 @@ std::unique_ptr<OrtSession> Model::CreateSession(OrtEnv& ort_env, const std::str
                                       external_initializers_path.string().c_str());
     }
     session = OrtSession::Create(ort_env, model_data_it->second.data(), model_data_it->second.size(), session_options);
+  } else if (!model_file_bytes.empty()) {
+    if (!session_options->HasConfigEntry(kOrtSessionOptionsModelExternalInitializersFileFolderPath)) {
+      const fs::path model_folder = fs::absolute(config_->config_path / fs::path(model_filename)).parent_path();
+      session_options->AddConfigEntry(kOrtSessionOptionsModelExternalInitializersFileFolderPath,
+                                      model_folder.string().c_str());
+    }
+    session = OrtSession::Create(ort_env, model_file_bytes.data(), model_file_bytes.size(), session_options);
   } else {
     session = OrtSession::Create(ort_env, (config_->config_path / fs::path(model_filename)).c_str(), session_options);
   }
@@ -1865,7 +1876,8 @@ std::unique_ptr<OrtSession> Model::CreateSession(OrtEnv& ort_env, const std::str
       model_filename == config_->model.decoder.filename) {
     SessionInfo decoder_session_info;
     decoder_session_info.Add(*session);
-    ValidateEffectiveKvCacheLayouts(*config_, decoder_session_info);
+    ValidateEffectiveKvCacheLayouts(*config_, decoder_session_info, PagedKeyValueLayerIds(*config_), *session_options,
+                                    kv_cache_kind_only_layer_entries_);
   }
 
   return session;

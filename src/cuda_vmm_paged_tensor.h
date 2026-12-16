@@ -238,6 +238,17 @@ class VmmPagedTensor {
     mapped_bytes_ = 0;
   }
 
+  // Final teardown: releases every page or, if any cannot be released now, abandons the reservation
+  // and the pages it still backs so the destructor cannot retry later. Returns true when all were released.
+  bool ReleaseOrAbandon() noexcept {
+    ReleaseAll();
+    if (!ptr_) return true;
+    ptr_ = nullptr;
+    va_bytes_ = 0;
+    page_handles_.clear();
+    return false;
+  }
+
  private:
   DeviceInterface* device_{};
   uint8_t* ptr_{};
@@ -312,15 +323,48 @@ class ElasticKvMoeCoordinator {
 
   static std::shared_ptr<ElasticKvMoeCoordinator> ForDevice(DeviceInterface* device) {
     if (!device) return nullptr;
-    static std::mutex reg_mu;
-    static std::unordered_map<DeviceInterface*, std::weak_ptr<ElasticKvMoeCoordinator>> reg;
+    auto& [reg_mu, reg] = CoordinatorRegistry();
     std::lock_guard<std::mutex> lk(reg_mu);
     if (auto existing = reg[device].lock()) {
       return existing;
     }
     auto created = std::shared_ptr<ElasticKvMoeCoordinator>(new ElasticKvMoeCoordinator(device));
+    // Pages a closed pool could not unmap outlive its coordinator, so their reclaim floor is restored.
+    created->retained_reclaim_bytes_ = RetainedReclaimBytes(device);
+    created->reclaim_target_bytes_ = created->retained_reclaim_bytes_;
     reg[device] = created;
     return created;
+  }
+
+  // Device teardown: the device's pages are gone, so nothing retained remains to account for. The state is keyed by
+  // the interface address, so it must be retired before that interface is destroyed and the address can be reused.
+  static void ForgetDevice(DeviceInterface* device) noexcept {
+    {
+      auto& [reg_mu, reg] = CoordinatorRegistry();
+      std::lock_guard<std::mutex> lk(reg_mu);
+      reg.erase(device);
+    }
+    auto& retained = RetainedReclaimRegistry();
+    std::lock_guard<std::mutex> lk(retained.mu);
+    retained.bytes.erase(device);
+  }
+
+  static void InitializeRegistries() noexcept {
+    (void)CoordinatorRegistry();
+    (void)RetainedReclaimRegistry();
+  }
+
+  // Process-level teardown (OgaShutdown / OrtGlobals destruction) destroys every device interface, so all per-device
+  // state is retired. A later init starts from a clean registry even if a new interface reuses an old address.
+  static void ForgetAllDevices() noexcept {
+    {
+      auto& [reg_mu, reg] = CoordinatorRegistry();
+      std::lock_guard<std::mutex> lk(reg_mu);
+      reg.clear();
+    }
+    auto& retained = RetainedReclaimRegistry();
+    std::lock_guard<std::mutex> lk(retained.mu);
+    retained.bytes.clear();
   }
 
   void RegisterPool(const void* pool_owner, bool reclaim_required = false,
@@ -512,11 +556,20 @@ class ElasticKvMoeCoordinator {
     }
   }
 
-  void UnregisterPool(const void* pool_owner) noexcept {
+  // `pages_released` is false when the pool could not unmap all of its pages (for example after a failed
+  // rollback). Those pages still occupy VRAM, so the reclaim target in effect at that point stays counted.
+  void UnregisterPool(const void* pool_owner, bool pages_released = true) noexcept {
     if (!device_ || !pool_owner) return;
     ClearTargetEmptyCallback(pool_owner);
     auto lease = AcquireReclaimLease();
     std::lock_guard<std::mutex> lk(mu_);
+    if (!pages_released) {
+      retained_reclaim_bytes_ = std::max(retained_reclaim_bytes_, reclaim_target_bytes_);
+      auto& retained = RetainedReclaimRegistry();
+      std::lock_guard<std::mutex> retained_lk(retained.mu);
+      auto& bytes = retained.bytes[device_];
+      bytes = std::max(bytes, retained_reclaim_bytes_);
+    }
     if (auto it = pools_.find(pool_owner); it != pools_.end()) {
       if (it->second.session_key) {
         DecrementSessionRefLocked(it->second.session_key);
@@ -525,9 +578,9 @@ class ElasticKvMoeCoordinator {
     }
     if (pools_.empty()) {
       sessions_.clear();
-      if (reclaim_target_bytes_ > 0) {
-        reclaim_target_bytes_ = 0;
-        device_->SetElasticMoeReclaimBytes(0);
+      if (reclaim_target_bytes_ > retained_reclaim_bytes_) {
+        reclaim_target_bytes_ = retained_reclaim_bytes_;
+        device_->SetElasticMoeReclaimBytes(reclaim_target_bytes_);
       }
       return;
     }
@@ -572,6 +625,29 @@ class ElasticKvMoeCoordinator {
 
   explicit ElasticKvMoeCoordinator(DeviceInterface* device) : device_{device} {}
 
+  struct RetainedReclaimState {
+    std::mutex mu;
+    std::unordered_map<const DeviceInterface*, uint64_t> bytes;
+  };
+
+  static RetainedReclaimState& RetainedReclaimRegistry() noexcept {
+    static RetainedReclaimState state;
+    return state;
+  }
+
+  using CoordinatorMap = std::unordered_map<const DeviceInterface*, std::weak_ptr<ElasticKvMoeCoordinator>>;
+  static std::pair<std::mutex, CoordinatorMap>& CoordinatorRegistry() noexcept {
+    static std::pair<std::mutex, CoordinatorMap> registry;
+    return registry;
+  }
+
+  static uint64_t RetainedReclaimBytes(const DeviceInterface* device) noexcept {
+    auto& retained = RetainedReclaimRegistry();
+    std::lock_guard<std::mutex> lk(retained.mu);
+    const auto it = retained.bytes.find(device);
+    return it == retained.bytes.end() ? 0 : it->second;
+  }
+
   bool IsSessionWarmLocked(const void* session_key) const noexcept {
     if (!session_key) return false;
     const auto it = sessions_.find(session_key);
@@ -591,7 +667,7 @@ class ElasticKvMoeCoordinator {
 
   void ReconcileReclaimFloorLocked() noexcept {
     bool any_expanded = false;
-    uint64_t max_pinned = 0;
+    uint64_t max_pinned = retained_reclaim_bytes_;
     for (const auto& [owner, st] : pools_) {
       (void)owner;
       if (st.expanded) {
@@ -609,6 +685,7 @@ class ElasticKvMoeCoordinator {
   std::recursive_mutex lease_mu_;
   std::mutex mu_;
   uint64_t reclaim_target_bytes_{0};
+  uint64_t retained_reclaim_bytes_{0};
   std::unordered_map<const void*, PoolState> pools_;
   std::unordered_map<const void*, SessionState> sessions_;
 };

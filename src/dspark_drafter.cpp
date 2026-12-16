@@ -13,10 +13,14 @@ namespace Generators {
 DsparkVmmCachePool::~DsparkVmmCachePool() {
   ClearTargetEmptyCallback();
   // Free physical VMM pages before unregistering from ElasticKvMoeCoordinator so reclaimed MoE slabs
-  // immediately observe the released VRAM.
+  // immediately observe the released VRAM. Pages the driver refuses to unmap stay counted.
+  bool pages_released = true;
+  for (auto& vc : vmm_caches_) {
+    pages_released = vc.ReleaseOrAbandon() && pages_released;
+  }
   vmm_caches_.clear();
   if (elastic_coordinator_ && registered_with_coordinator_) {
-    elastic_coordinator_->UnregisterPool(this);
+    elastic_coordinator_->UnregisterPool(this, pages_released);
   }
 }
 
@@ -121,11 +125,40 @@ void DsparkVmmCachePool::CheckPagesHealthy(const char* operation) {
   }
 }
 
+void DsparkVmmCachePool::RollbackMapping(size_t pinned_tail_begin_block) {
+  bool synced = false;
+  try {
+    kv_device_->Synchronize();
+    synced = true;
+  } catch (...) {
+  }
+  if (synced) {
+    for (auto& vc : vmm_caches_) {
+      vc.ShrinkAboveBlocks(mapped_vmm_blocks_, pinned_tail_begin_block);
+    }
+  }
+  const bool consistent =
+      synced && std::all_of(vmm_caches_.begin(), vmm_caches_.end(),
+                            [](const VmmPagedTensor& vc) { return vc.Healthy(); });
+  if (!consistent) {
+    // Keep reclaim in effect: the driver may still have pages mapped above the previous prefix.
+    unhealthy_ = true;
+  }
+  if (elastic_coordinator_) {
+    elastic_coordinator_->UpdatePoolExpanded(this, !consistent || mapped_vmm_blocks_ > initial_vmm_blocks_);
+  }
+  if (!consistent) {
+    throw std::runtime_error(synced
+                                 ? "DSpark drafter VMM cache could not unmap pages while rolling back a failed mapping."
+                                 : "Device synchronization failed while rolling back a failed DSpark drafter VMM mapping.");
+  }
+}
+
 void DsparkVmmCachePool::EnsureBlocksMapped(size_t end_block, size_t cap_blocks,
                                             size_t pinned_tail_begin_block) {
   if (!vmm_enabled_ || vmm_caches_.empty()) return;
   if (unhealthy_) {
-    throw std::runtime_error("DSpark drafter VMM cache is unhealthy after a failed page unmap.");
+    throw std::runtime_error("DSpark drafter VMM cache is unhealthy after a failed page cleanup.");
   }
   if (end_block <= mapped_vmm_blocks_) return;
   constexpr size_t kStep = ElasticKvMoeCoordinator::kGrowStepBlocks;
@@ -143,29 +176,12 @@ void DsparkVmmCachePool::EnsureBlocksMapped(size_t end_block, size_t cap_blocks,
   if (elastic_coordinator_ && delta_bytes > 0) {
     elastic_coordinator_->BeforeMapBytes(delta_bytes, target_blocks, /*pinned=*/false, this);
   }
-  const size_t prev_mapped = mapped_vmm_blocks_;
   try {
     for (auto& vc : vmm_caches_) {
       vc.EnsureBlocksMapped(target_blocks);
     }
   } catch (...) {
-    bool synced = false;
-    try {
-      if (kv_device_) kv_device_->Synchronize();
-      synced = true;
-    } catch (...) {
-    }
-    if (synced) {
-      for (auto& vc : vmm_caches_) {
-        vc.ShrinkAboveBlocks(prev_mapped, pinned_tail_begin_block);
-      }
-      if (elastic_coordinator_) {
-        elastic_coordinator_->UpdatePoolExpanded(this, prev_mapped > initial_vmm_blocks_);
-      }
-      CheckPagesHealthy("rolling back a failed growth");
-    } else if (elastic_coordinator_) {
-      elastic_coordinator_->UpdatePoolExpanded(this, target_blocks > initial_vmm_blocks_);
-    }
+    RollbackMapping(pinned_tail_begin_block);
     throw;
   }
   mapped_vmm_blocks_ = target_blocks;
@@ -179,7 +195,7 @@ void DsparkVmmCachePool::PinTailSpan(size_t target_pool_blocks, size_t num_block
                                      std::function<void()> on_target_empty) {
   if (!vmm_enabled_) return;
   if (unhealthy_) {
-    throw std::runtime_error("DSpark drafter VMM cache is unhealthy after a failed page unmap.");
+    throw std::runtime_error("DSpark drafter VMM cache is unhealthy after a failed page cleanup.");
   }
   target_pool_empty_pending_ = false;
   std::unique_lock<std::recursive_mutex> lease;
@@ -198,18 +214,7 @@ void DsparkVmmCachePool::PinTailSpan(size_t target_pool_blocks, size_t num_block
       vc.EnsureBlockSpanMapped(target_pool_blocks, num_blocks);
     }
   } catch (...) {
-    bool synced = false;
-    try {
-      if (kv_device_) kv_device_->Synchronize();
-      synced = true;
-    } catch (...) {
-    }
-    if (synced) {
-      for (auto& vc : vmm_caches_) {
-        vc.ShrinkAboveBlocks(mapped_vmm_blocks_);
-      }
-      CheckPagesHealthy("rolling back a failed tail pin");
-    }
+    RollbackMapping(static_cast<size_t>(-1));
     throw;
   }
   if (elastic_coordinator_ && target_key && on_target_empty) {
@@ -286,6 +291,9 @@ void DsparkVmmCachePool::ResetAndZero(bool uses_target_block_tables, size_t targ
       if (cache) cache->GetByteSpan().Zero();
     }
     return;
+  }
+  if (unhealthy_) {
+    throw std::runtime_error("DSpark drafter VMM cache is unhealthy after a failed page cleanup.");
   }
   // In-flight drafter work may still target mapped pages; never unmap or zero them unless the
   // stream has provably drained. A failure here propagates so the caller stops using the cache.

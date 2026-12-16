@@ -206,6 +206,10 @@ std::optional<std::vector<std::string>> ReadQwen4OnnxOutputNames(const std::file
 // reading any initializer. Returns nullopt when the file cannot be read or contains no `SpeculativePrefixCommit` node with an
 // integer `head_rows` attribute.
 std::optional<int64_t> ReadQwen4OnnxSpeculativePrefixCommitHeadRows(const std::filesystem::path& model_file);
+bool Qwen4OnnxPrefixCommitUsesActiveRows(const std::filesystem::path& model_file);
+bool Qwen4OnnxPrefixCommitUsesActiveRows(std::span<const std::byte> model_bytes);
+// Reads the whole model file so a session can be created from exactly the bytes whose attributes were inspected.
+std::vector<std::byte> ReadQwen4ModelFileBytes(const std::filesystem::path& model_file);
 
 // Throws std::runtime_error if a fold target's `SpeculativePrefixCommit` node declares a `head_rows` attribute that does not
 // match the target's inferred `verify_rows`.
@@ -397,6 +401,14 @@ bool SampleQwen4DraftProposal(Config::Model::Dflash2::SampledProposal proposal, 
 
 // Whether the loaded plane library implements the word-14 active verify row protocol (dflash_select + capability bit).
 bool Qwen4PlaneSupportsActiveVerifyRows(const Qwen4Plane& plane) noexcept;
+struct Qwen4ActiveVerifyRowPolicy {
+  int floor;
+  int margin;
+  int initial_cap;
+};
+std::optional<Qwen4ActiveVerifyRowPolicy> ResolveQwen4ActiveVerifyRowPolicy(
+    std::string_view mode, std::string_view margin_env, std::optional<int> package_margin, int verify_rows,
+    bool offload_enabled, bool has_scalar_selector, bool has_row_cost_override);
 
 // Computes the next cycle's active verify row cap from the number of committed tokens (1 + accepted drafts) and the actual
 // row count selected for the cycle that just completed.
@@ -1061,6 +1073,7 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   static constexpr int kDefaultFullGpuVerifyRowCostMilli = 50;
   int active_rows_cost_milli_{0};
   bool active_rows_inflight_{false};
+  bool log_live_batch_runs_{false};
   using RegisterHostReadyFn = int (*)(const void* input, const uint32_t* ready);
   struct UnregisterHostReady {
     RegisterHostReadyFn set{};
@@ -1366,6 +1379,7 @@ struct Qwen4GraphModel : Model {
   void PoisonExecutionContext() noexcept { context_healthy_.store(false); }
   bool IsExecutionContextHealthy() const noexcept { return context_healthy_.load(); }
   const BackendCapabilities& ResolvedBackendCapabilities() const noexcept { return resolved_capabilities_; }
+  bool TargetCommitUsesActiveRows() const noexcept { return target_commit_uses_active_rows_; }
 
   // The CPU embedding table that PrepRow gathers rows from (data is null when the model has none; see embed_mapping_).
   Qwen4EmbeddingTable EmbeddingTable() const;
@@ -1388,6 +1402,9 @@ struct Qwen4GraphModel : Model {
   Qwen4DualGpuSplitPlan split_plan_{};
   std::vector<Qwen4BridgeTensorSpec> bridge_specs_;
   std::vector<std::byte> stage0_model_bytes_, stage1_model_bytes_;
+  // The single-GPU target graph bytes the target session was created from. Declared before session_target_ so it
+  // outlives the session: with session.use_ort_model_bytes_directly=1 an ORT-format session borrows this buffer.
+  std::vector<std::byte> target_model_bytes_;
   std::unique_ptr<Qwen4WeightPool> pool_;
   std::unique_ptr<Qwen4FileMapping> embed_mapping_;
   bool embed_is_int8_{false};
@@ -1418,6 +1435,10 @@ struct Qwen4GraphModel : Model {
   void InitializeDecodeState(bool is_session_recreation = false);
   void RecreateCapturedSessions();
   void ValidateTargetKvCacheLayouts() const;
+  // Creates the single-GPU target session and records the SpeculativePrefixCommit opt-in of the exact graph it loaded.
+  std::unique_ptr<OrtSession> CreateTargetSession(OrtEnv& ort_env, const std::string& filename,
+                                                  bool is_session_recreation);
+  bool target_commit_uses_active_rows_{false};
   std::string target_filename_, head_s1_filename_, head_s2_filename_, head_r2_filename_;
   std::atomic<bool> leased_{false};
   std::atomic<bool> context_healthy_{true};

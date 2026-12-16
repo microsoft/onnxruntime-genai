@@ -30,18 +30,19 @@ the export (all listed in `session_options.custom_ops_libraries`, resolved insid
 
 ### Real-plugin regression gates
 
-`test/python/test_qwen38_graph_lifecycle.py` includes opt-in attention parity gates, not just synthetic KV storage tests.
+`test/python/test_qwen4_graph_lifecycle.py` includes opt-in attention parity gates, not just synthetic KV storage tests.
 Use a unified-prefill exported package containing `DynamicSparseAttention`, a matching GenAI build from this tree,
-and its CUDA Plugin/custom-op libraries. Set `ORT_QWEN38_TEST_MODEL` and `ORT_QWEN38_TEST_CUDA_PLUGIN`;
-set `ORT_QWEN38_TEST_PIPELINE_DEVICES=1,0` for the two-GPU gate (Stage 0 on GPU 1, Stage 1 on GPU 0).
+and its CUDA Plugin/custom-op libraries. Set `ORT_QWEN4_TEST_MODEL` and `ORT_QWEN4_TEST_CUDA_PLUGIN`;
+set `ORT_QWEN4_TEST_PIPELINE_DEVICES=1,0` for the two-GPU gate (Stage 0 on GPU 1, Stage 1 on GPU 0).
+Set `ORT_QWEN4_TEST_BATCH_MODEL` to a 40-layer compact-state export to also exercise the status binding with two requests.
 
 ```bash
-python -m pytest test/python/test_qwen38_graph_lifecycle.py -k "cold_cache_attention or multichunk_prefill" -v
+python -m pytest test/python/test_qwen4_graph_lifecycle.py -k "cold_cache_attention or multichunk_prefill or batched_status_binding" -v
 ```
 
 The gates compare greedy output across two consecutive requests, with a 293-token prompt split into three chunks
 (128/128/37), then 32 generated tokens. The cold-cache gate compares all-device KV with a 64-token resident window
-and verifies that all 12 QSA layers stream; the pipeline gate compares one GPU with two GPUs with prefill overlap
+and verifies that all exported QSA layers stream; the pipeline gate compares one GPU with two GPUs with prefill overlap
 enabled. Runtime logs must confirm the selected paths, so silently disabling streaming/pipelining cannot pass.
 These tests load the real package sequentially and need exclusive GPU capacity; unset variables skip the corresponding
 gate. Missing/incompatible artifacts after opting in are failures, not passes. Diagnostic split dumps use atomic
@@ -264,9 +265,10 @@ in `bank_metadata.json`. `--reuse-banks-from` and `--base-pkg` recover the archi
 from `genai_config.json`, the bank shapes, or `--hf-dir` / `--dflash-dir`; the dimensions recoverable from legacy banks
 must match `--hf-dir` / `--dflash-dir` when given, or the banks are rebuilt), and `--linear-bits` defaults to the width
 of the reused banks; requesting another width rebuilds the banks from `--hf-dir`, or fails without a checkpoint.
-When target checkpoint weights are available, reuse also requires their recorded
-content fingerprint to match. A bank with no target fingerprint is rebuilt, not
-relabelled as verified merely because its architecture matches.
+With `--reuse-banks-from`, omitted checkpoint paths are left unset, so compatible banks can be reused offline.
+Explicit checkpoint paths are verified before the old output is replaced. Their recorded fingerprints must match for
+reuse; a bank with no verifiable fingerprint is rebuilt when both checkpoints are available, not relabelled as verified
+merely because its architecture matches.
 
 ---
 
@@ -320,13 +322,13 @@ python tools/python/qwen4/build_package.py \
   - With `--external-data-layout {per-model,separate}` (**default: `per-model`**, ON by default; `--consolidate-data-files` / `--no-consolidate-data-files` remain as compatible aliases) and `--ple-num-files <N>`:
     - `per-model` (default): merges all target decoder `.data` files into a single `4096`-byte aligned `model.onnx.data`, folds any extra drafter `.data` files (such as `dflash2_lmhead_*.data`) into `dflash2.onnx.data`, keeps `embedding.onnx.data` separate (required for zero-copy UVA exact-size mapping), and emits/merges INT8 PLE shards into a single **`65536`-byte (64 KiB) aligned `ple_int8.data`** (matching Windows `MapViewOfFile` granularity, Linux 4K/64K pages, and NVMe SSD read blocks) — **4 `.data` files total**. Clean export also copies inherited target-owned drafter tensors into the drafter's own file. Consolidation visits tensor attributes, sparse tensors and nested graphs, stages and byte-verifies the data, reloads every graph's external references before publishing, and rolls back replacement failures.
     - Every graph keeps its own weights in its own `.data` file (the drafter is never merged into `model.onnx.data`), every graph and `weights_pool.txt` that references a merged file is rewritten, and each merged blob is staged and verified against its sources before it replaces existing data.
-    - An explicit `--ple-num-files <N>` is kept: fresh builds emit `N` 64 KiB-aligned files and `--clean-from` exports rewrite the source package's PLE shards into `N` files (`N = 1` gives `ple_int8.data`, otherwise `ple/ple_int8_00..{N-1}.data`).
+    - An explicit `--ple-num-files <N>` is kept: fresh builds emit `N` 64 KiB-aligned files and `--clean-from` exports rewrite the source package's PLE shards into `N` files (`N = 1` gives `ple_int8.data`, otherwise `ple/ple_int8_00..{N-1}.data`). A PLE-only relayout skips unchanged layouts and stages only the PLE table and affected shard files.
     - `separate` (`--no-consolidate-data-files`): keeps separate per-bank `.data` files and `10` `ple/ple_int8_00..09.data` shards.
 
 Bundled Qwen4-35B runtime profiles select `model_int8kv.onnx` only when that graph exists; fresh builds, precision conversion and clean export use the base decoder otherwise. Clean export preserves attention operations rather than fusing a saved graph. New CUDA exports emit the fused DSA Q/K normalization, rotary inputs and output gate during graph construction and require ORT's fused `output_gate` ABI (ORT #34462).
 - **Clean Runtime-Only Model Packages (`--clean-package` / `--clean-from` / `rc8_*` presets)**:
   - Pass `--clean-package` to `build_package.py` or `build_package_gguf.py` (or `--clean-from <existing_pkg> --out <clean_pkg>` to `build_package.py`) to emit a clean model-data package without bundled `provider/*` runtime binaries, `*.matmulnbits_fpa_intb.tsv` / `*.lock` sidecars, `bank_metadata.json`, `qmoe_bank_metadata.json`, `package_manifest.json`, or `generation_config.json`.
-  - `--clean-from` recovers the source target/drafter architecture, refreshes standard hardware tiers, and preserves custom profile IDs and their referenced graphs/data. Expert popularity files are optional; an existing source filename is reused when present. Qwen4 batched tiers use architecture-specific drafter reservations, not the Qwen3.8-only `6B + 7` formula.
+  - `--clean-from` recovers the source target/drafter architecture, refreshes standard hardware tiers, and preserves custom profile IDs and their referenced graphs/data. Exported profiles win over source profiles with the same ID; a source-only profile whose eligibility overlaps an exported profile (the runtime would reject the ambiguity) is omitted, and each omitted ID is printed with the exported profile IDs it conflicts with and returned in `omitted_source_profiles`. Expert popularity files are optional; an existing source filename is reused when present. Qwen4 batched tiers use architecture-specific drafter reservations, not the Qwen3.8-only `6B + 7` formula.
   - `genai_config.json` sets `model.qwen4_graph.plane_library = ""` (selecting the plane built into `onnxruntime-genai-cuda`), sets `ep.cuda.gemm_tactic_cache_to_model = "0"` across `decoder` and `dflash2` sessions so inference leaves no `.tsv` / `.tsv.lock` sidecars in the model directory, and emits production-only monotonic `runtime_profiles` (omitting `32k` / `64k` / `128k` full-VRAM profiles so full-VRAM GPUs always get `256k` context across `B = 1, 2, 4, 8`, while routing `consumer-gpu-*` offload profiles to `model_int8kv.onnx` + `expert-profile.bin`).
 - **Coexisting `model.onnx` (`256K` Standard RoPE) + `model_1m.onnx` (`1M` YaRN-4) (`--emit-1m-yarn-variant` / `rc8_*` presets)**:
   - Long-context capacity must be demonstrated by the selected graph's exported capacity metadata and bounded by its rotary tables. Renaming a legacy symbolic graph to `model_1m.onnx` does not qualify it for `512K` or `1M`.
@@ -449,6 +451,11 @@ attention scaling. QSA tables duplicate the target's 32 columns to 64.
 Coverage includes verification and speculative lookahead. DFlash2 uses its own
 standard RoPE (head 128, theta 10000), computed in FP64 then converted to FP32
 and BF16. It receives the extended row count, **not target YaRN scaling**.
+Default 256K procedural exports also reserve the 16 lookahead rows for both
+graphs without changing the configured context length or cache layout. Older
+exports may have only 256K target rotary rows and fail validation near the end
+of a full-context decode. Rebuild those exports from the checkpoints or verified
+weight banks; converting or cleaning an existing graph does not add the rows.
 
 `--cache-layout fixed` constructs numeric cache dimensions directly and emits
 only the selected target, `model_1m.onnx` for this example. The config explicitly
@@ -623,7 +630,7 @@ Runtime profiles only overlay the target decoder's session options, so `model.df
 | `ep.cuda.moe_packed_l2_prefetch` | `1` (`0`) | Prefetches the next dense weights into L2 while the GPU waits for the CPU experts |
 | `ep.cuda.moe_packed_cpu_thread_priority` | `highest` (`normal`) | The CPU expert threads run at `THREAD_PRIORITY_HIGHEST` on Windows, so other threads do not preempt them on their cores; while they work, the other applications' threads on those cores wait |
 
-Each overrides the environment variable named after it (`ORT_MOE_PACKED_CPU_WIDE_ROWS` and so on; `ORT_QMOE_CPU_THREAD_PRIORITY` for the thread priority). The builder also sets `model.qwen4_graph.verify_active_rows_margin` to `1`: with MoE offload every verify row adds cold experts, so a decode cycle computes at most one row more than the previous cycle accepted (three more when that cycle accepted every row it computed); without offload the setting has no effect. Packages with this field need an onnxruntime-genai that knows it.
+Each overrides the environment variable named after it (`ORT_MOE_PACKED_CPU_WIDE_ROWS` and so on; `ORT_QMOE_CPU_THREAD_PRIORITY` for the thread priority). The builder also sets `model.qwen4_graph.verify_active_rows_margin` to `1`: with MoE offload every verify row adds cold experts, so a decode cycle computes at most one row more than the previous cycle accepted (three more when that cycle accepted every row it computed). The margin is ignored without offload unless `ORT_QWEN4_VERIFY_ACTIVE_ROWS_MARGIN` is set; that environment setting takes precedence over the package. Adaptive verification requires the selected graph to opt in via `SpeculativePrefixCommit.use_active_verify_rows=1`, so reusing an older graph without that attribute leaves verification at full width. Packages with this field need an onnxruntime-genai that knows it.
 
 `build_package_gguf.py` also supports the component precision options of section 3 (including `v_rc5_fp16`, `kv_fp16`, and `fp16` rewrites on packed QSA projections, `--ple-engram {default,iq4_nl,q8_0}` resolved under `<gguf-root>/engram/` or `--engram-gguf`, and `--consolidate-data-files`; RC5-only INT8 overrides `--ple-engram int8`, `--indexer-dtype int8`, and `--gdn-gate-dtype int8` are rejected), and automatically recalculates `vram_and_blocks` and `runtime_profiles` VRAM thresholds after precision overrides:
 

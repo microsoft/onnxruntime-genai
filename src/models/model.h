@@ -181,9 +181,12 @@ struct Model : std::enable_shared_from_this<Model>, LeakChecked<Model>, External
   OrtSessionOptions* GetSessionOptions(const std::string& model_id) const;
 
   // Recreated legacy sessions use files: graph-only buffer registrations need
-  // not outlive model construction.
+  // not outlive model construction. A caller that already read `model_filename` passes its bytes in
+  // `model_file_bytes` so the session loads exactly the graph the caller inspected; external data then
+  // resolves against the file's folder, as it would for a session loaded by path.
   std::unique_ptr<OrtSession> CreateSession(OrtEnv& ort_env, const std::string& model_filename,
-                                            OrtSessionOptions* session_options, bool is_session_recreation = false);
+                                            OrtSessionOptions* session_options, bool is_session_recreation = false,
+                                            std::span<const std::byte> model_file_bytes = {});
 
   bool IsPruned() const;
 
@@ -246,6 +249,9 @@ struct Model : std::enable_shared_from_this<Model>, LeakChecked<Model>, External
   std::unordered_map<std::string, uint64_t> GetGgufInitializerByteSizes() const;
 
   std::map<std::string, std::unique_ptr<OrtSessionOptions>> pipeline_session_options_;
+  // The `session.kv_cache.layer_format.*` entries GenAI generated (not supplied by the config) for layers matched only
+  // by an override's `kind` rule, with their generated values. See ValidateEffectiveKvCacheLayouts.
+  std::unordered_map<std::string, std::string> kv_cache_kind_only_layer_entries_;
 };
 
 }  // namespace Generators

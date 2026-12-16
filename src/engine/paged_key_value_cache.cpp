@@ -839,10 +839,14 @@ PagedKeyValueCache::~PagedKeyValueCache() {
     block_pool_->SetHighWaterObserver({});
   }
   // Release mapped physical VMM pages before notifying the coordinator so reclaimed MoE slabs
-  // see the freed VRAM immediately when re-expanding.
+  // see the freed VRAM immediately when re-expanding. Pages the driver refuses to unmap stay counted.
+  bool pages_released = true;
+  for (auto& tensor : vmm_tensors_) {
+    pages_released = tensor.ReleaseOrAbandon() && pages_released;
+  }
   vmm_tensors_.clear();
   if (elastic_coordinator_) {
-    elastic_coordinator_->UnregisterPool(this);
+    elastic_coordinator_->UnregisterPool(this, pages_released);
   }
 }
 
