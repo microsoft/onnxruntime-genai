@@ -208,7 +208,7 @@ class Exl3Checkpoint:
         self.shards = sorted(set(index.values()))
         self.tensors: dict[str, dict[str, Any]] = {}
         for filename in self.shards:
-            if Path(filename).name != filename:
+            if Path(filename).name != filename or Path(filename).suffix != ".safetensors":
                 raise ValueError(f"Invalid shard filename {filename}")
             path = directory / filename
             size = path.stat().st_size
@@ -778,10 +778,13 @@ def rewrite_pool(
             continue
         out_line = line
         parts = line.split()
-        if len(parts) >= 2 and parts[0] == "pool":
+        if len(parts) >= 2 and parts[0] in ("pool", "host_pool"):
             pid = int(parts[1])
             if pid in pool_tensors:
-                out_line = _format_pool_entry(pid, pool_tensors[pid])
+                rank = int(parts[5])
+                new_entry = _format_pool_entry(pid, pool_tensors[pid]).split()
+                new_entry[0] = parts[0]
+                out_line = " ".join([*new_entry, *parts[7 + rank:]])
         elif len(parts) >= 4 and parts[0] == "session" and parts[2] == "lm_head.gguf_weight" and lm_head is not None:
             out_line = f"session {parts[1]} {lm_head.name} {parts[3]}"
         out.append(out_line)
@@ -955,6 +958,10 @@ def build(
         ov_model = profile.get("overlay", {}).get("model")
         if isinstance(ov_model, dict):
             normalize_qwen4_graph_section(ov_model)
+            if ov_model.get("qwen4_graph", {}).get("prefill", {}).get("enabled"):
+                raise ValueError("EXL3 export does not support separate-prefill template profiles")
+    if model_sec.get("qwen4_graph", {}).get("prefill", {}).get("enabled"):
+        raise ValueError("EXL3 export does not support separate-prefill templates")
 
     decoder_filename = package_relative_name(
         model_sec.get("decoder", {}).get("filename", "model.onnx") or "model.onnx", "Template decoder filename"
@@ -1129,7 +1136,7 @@ def _write_package(
     elif embedding is not None:
         shutil.copy2(base_pkg / "embedding.onnx", out_dir / "embedding.onnx")
 
-    embed = target_inits.get("model.embed_tokens.weight")
+    embed = rewriter.packed_weights.get("model.embed_tokens.weight")
     head = target_inits["lm_head.trellis"]
     if rewrite_draft:
         for name in ("model.embed_tokens.weight", "lm_head.trellis"):

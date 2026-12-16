@@ -62,6 +62,16 @@ def _decode_reference(codes: np.ndarray, rate: float, k: int, n: int) -> np.ndar
 
 
 class Exl3ExporterHelpersTest(unittest.TestCase):
+    def test_checkpoint_rejects_generated_blob_as_shard_name(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("config.json", "quantization_config.json"):
+                (root / name).write_text("{}")
+            shard = build_package_exl3.EXPERT_BLOB
+            (root / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"w": shard}}))
+            with self.assertRaisesRegex(ValueError, "Invalid shard filename"):
+                Exl3Checkpoint(root)
+
     def test_exl3_type(self):
         expected = {1: 111, 2: 112, 2.5: 122, 3: 113, 3.5: 123, 4: 114, 5: 115, 6: 116, 7: 117, 8: 118}
         for rate, type_id in expected.items():
@@ -305,8 +315,8 @@ class Exl3ExporterHelpersTest(unittest.TestCase):
 
             (base / "weights_pool.txt").write_text(
                 "qwen38_weights_pool 1\n"
-                "pool 0 1 0 8 1 2 model.onnx.data\n"
-                "pool 4 2 8 16 2 4 4 model.onnx.data\n"
+                "host_pool 0 1 0 8 1 2 model.onnx.data\n"
+                "pool 4 2 8 16 2 4 4 model.onnx.data cpu\n"
                 "session target model.rotary_emb.cos_cache 0\n"
                 "session target lm_head.trellis 4\n"
             )
@@ -315,8 +325,8 @@ class Exl3ExporterHelpersTest(unittest.TestCase):
             rewrite_pool(base, out, {cos.name: cos, head.name: head}, lm_head=head)
             lines = (out / "weights_pool.txt").read_text().splitlines()
             self.assertEqual(lines[0], "qwen4_weights_pool 1")
-            self.assertEqual(lines[1], "pool 0 1 65536 8 1 2 model.onnx.data")
-            self.assertEqual(lines[2], "pool 4 2 131072 32 2 4 8 model.onnx.data")
+            self.assertEqual(lines[1], "host_pool 0 1 65536 8 1 2 model.onnx.data")
+            self.assertEqual(lines[2], "pool 4 2 131072 32 2 4 8 model.onnx.data cpu")
 
     def test_rejects_fp16_qsa_template_projections(self):
         for name in ("kv.weight_t", "qkv.weight_t", "o_proj.weight_t"):
@@ -389,6 +399,12 @@ class Exl3ExporterHelpersTest(unittest.TestCase):
                                          "GatedDeltaNetMixer", domain="com.microsoft")
                 onnx.save(helper.make_model(helper.make_graph([mixer], "g", [], [])), base / "model.onnx")
                 with self.assertRaisesRegex(ValueError, "--gdn-mixer"):
+                    build_package_exl3.build(source, base, out)
+                self.assertEqual(sentinel.read_text(), "unchanged")
+                (base / "genai_config.json").write_text(
+                    '{"model":{"eos_token_id":1,"qwen4_graph":{"prefill":{"enabled":true}}}}'
+                )
+                with self.assertRaisesRegex(ValueError, "separate-prefill templates"):
                     build_package_exl3.build(source, base, out)
                 self.assertEqual(sentinel.read_text(), "unchanged")
 
