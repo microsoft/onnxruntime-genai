@@ -519,12 +519,19 @@ def test_int4_package_adopts_lm_head_from_config_named_graphs(tmp_path) -> None:
 def test_exl3_package_adopts_matmul_packed_head_per_decoder_dtype(tmp_path) -> None:
     draft_dir, target_dir, embed_w = _write_checkpoints(tmp_path)
     src = tmp_path / "src"
-    stale = {"model": {"decoder": {"filename": "model_int8kv.onnx"}, "dflash2": {"filename": "dflash2.onnx"}}}
+    session_options = {"log_severity_level": 2}
+    stale = {
+        "model": {
+            "decoder": {"filename": "model_int8kv.onnx"},
+            "ubtree": {"filename": "old-ubtree.onnx", "session_options": session_options},
+        }
+    }
     tensors = _write_target_package(
         src,
         head="packed",
         decoders=(("model.onnx", TensorProto.FLOAT16), ("model_int8kv.onnx", TensorProto.BFLOAT16)),
         profiles=[_tier("30-to-less-than-40-gib", 30 * GIB, 40 * GIB - 1, **stale)],
+        model_extra={"dspark": {"filename": "old-dspark.onnx"}},
     )
     target = inspect_target_package(src)
     assert target.decoders == ["model.onnx", "model_int8kv.onnx"]
@@ -543,17 +550,28 @@ def test_exl3_package_adopts_matmul_packed_head_per_decoder_dtype(tmp_path) -> N
         assert {v.name: v.type.tensor_type.elem_type for v in graph.input}["aux_hidden_states"] == dtype
 
     cfg = json.loads((dst / "genai_config.json").read_text(encoding="utf-8"))
+    assert "dspark" not in cfg["model"]
     shared = [r for r in cfg["model"]["dflash2"]["shared_initializers"] if r["name"].startswith("lm_head.")]
     assert {r["name"] for r in shared} == {"lm_head.trellis", "lm_head.suh", "lm_head.svh"}
     for record in shared:
         assert _shared_bytes(dst, record) == tensors[record["name"]].tobytes()
     profiles = {p["id"]: p for p in cfg["runtime_profiles"]}
-    assert profiles["30-to-less-than-40-gib"]["overlay"]["model"]["dflash2"] == {"filename": "ubtree_bf16.onnx"}
+    profile_model = profiles["30-to-less-than-40-gib"]["overlay"]["model"]
+    assert "ubtree" not in profile_model
+    assert profile_model["dflash2"] == {"filename": "ubtree_bf16.onnx", "session_options": session_options}
     batch4 = profiles[BATCH4_PROFILE_ID]["overlay"]["model"]
     assert batch4["decoder"] == {"filename": "model_int8kv.onnx"}
     assert batch4["dflash2"] == {"filename": "ubtree_bf16.onnx"}
     assert _matching_profiles(cfg["runtime_profiles"], RTX_5090_TOTAL_BYTES) == [BATCH4_PROFILE_ID]
     assert _matching_profiles(cfg["runtime_profiles"], 34 * GIB) == ["30-to-less-than-40-gib"]
+
+
+def test_target_with_generated_drafter_name_is_rejected(tmp_path) -> None:
+    src = tmp_path / "src"
+    _write_target_package(src, decoders=(("ubtree.onnx", TensorProto.FLOAT16),))
+
+    with pytest.raises(ValueError, match="conflicts with generated UBTree files"):
+        inspect_target_package(src)
 
 
 def test_target_without_shared_embedding_is_rejected(tmp_path) -> None:

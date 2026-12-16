@@ -1086,7 +1086,11 @@ struct CudaInterfaceImplBase : DeviceInterface {
     }
     if (max_row_bytes == 0) return;
     if (table_compaction_capacity_ < count) {
-      if (table_compaction_descriptors_) CUDA_CHECK(cudaStreamSynchronize(stream));
+      if (table_compaction_descriptors_) {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        table_compaction_descriptors_.reset();
+        table_compaction_capacity_ = 0;
+      }
       table_compaction_descriptors_ = CudaMallocArray<cuda::TableRowCompactionDescGpu>(count);
       table_compaction_capacity_ = count;
     }
