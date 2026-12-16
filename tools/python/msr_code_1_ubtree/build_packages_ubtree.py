@@ -47,7 +47,7 @@ GENAI_PY_MODELS = Path(__file__).resolve().parents[3] / "src" / "python" / "py" 
 if str(GENAI_PY_MODELS) not in sys.path:
     sys.path.insert(0, str(GENAI_PY_MODELS))
 
-from builders.base import TREE_PARENT_IDS_INPUT_INDEX  # noqa: E402
+from builders.base import Model  # noqa: E402
 from builders.ubtree import UBTreeBuilder  # noqa: E402
 from loaders.component import ComponentModelLoader  # noqa: E402
 from qwen4.package_paths import reject_output_overlap  # noqa: E402
@@ -248,9 +248,10 @@ def require_tree_target(onnx_path: Path, capacity: int = STATE_UPDATE_CAPACITY) 
     ):
         raise ValueError(f"{onnx_path}: missing the int32 rank-1 tree_parent_ids input; {TARGET_EXPORT_HINT}")
 
-    counts = dict.fromkeys(TREE_PARENT_IDS_INPUT_INDEX, 0)
+    positions = Model.tree_parent_ids_input_positions()
+    counts = dict.fromkeys(positions, 0)
     for node in graph.node:
-        index = TREE_PARENT_IDS_INPUT_INDEX.get(node.op_type)
+        index = positions.get(node.op_type)
         if index is None:
             continue
         counts[node.op_type] += 1
@@ -586,12 +587,16 @@ def update_runtime_profiles(
 
     profiles = cfg.setdefault("runtime_profiles", [])
     for profile in profiles:
-        model_overlay = profile.get("overlay", {}).get("model")
+        overlay = profile.setdefault("overlay", {})
+        model_overlay = overlay.get("model")
         if model_overlay is not None:
+            model_overlay.pop("mtp", None)
             assign_drafter(model_overlay)
+        batching_overlay = overlay.get("engine", {}).get("dynamic_batching")
+        if batching_overlay is not None and "prefix_caching" in batching_overlay:
+            batching_overlay["prefix_caching"] = False
         batching = variant.tier_batching.get(profile.get("id"))
         if batching:
-            overlay = profile.setdefault("overlay", {})
             overlay.setdefault("engine", {}).setdefault("dynamic_batching", {}).update(batching)
 
     overlay = {"engine": {"dynamic_batching": dict(variant.batch4_batching)}, "search": {"chunk_size": 1024}}
@@ -659,6 +664,8 @@ def build_package(
             print(f"  {filename} and {base_drafter} store identical weights; linked {filename}.data")
 
     cfg = copy.deepcopy(target.cfg)
+    cfg["model"].pop("mtp", None)
+    cfg["engine"]["dynamic_batching"]["prefix_caching"] = False
     decoder_cfg = cfg["model"]["decoder"]
     shared_inits = merge_shared_initializers(copy.deepcopy(decoder_cfg.get("shared_initializers", [])), lm_head_shared)
     decoder_cfg["shared_initializers"] = copy.deepcopy(shared_inits)

@@ -19,6 +19,7 @@
 #include <limits>
 #include <numeric>
 #include <sstream>
+#include <unordered_set>
 
 #if defined(__APPLE__) && defined(__aarch64__)
 #include <arm_neon.h>
@@ -194,10 +195,11 @@ TopKScores TryDeviceTopKScoresPerRow(DeviceInterface& device,
 
 TargetTokenSelection BuildTargetSelection(
     size_t row, DeviceSpan<float> logits, const EffectiveTurnPolicy& policy,
-    const TopKScores& topk, SampledCategorical& scratch) {
+    const TopKScores& topk, SampledCategorical& scratch, std::unordered_set<DeviceBuffer*>& downloaded) {
   TargetTokenSelection selection;
   if (topk.k == 0 || policy.top_k <= 0 || policy.top_k > topk.k) {
-    const auto cpu_logits = logits.CopyDeviceToCpu();
+    const auto cpu_logits =
+        downloaded.insert(&logits.GetBuffer()).second ? logits.CopyDeviceToCpu() : logits.CpuSpan();
     ComputeSampledCategorical(cpu_logits, policy.top_k, policy.top_p,
                               policy.temperature, scratch);
     selection.indices = scratch.indices;
@@ -531,21 +533,13 @@ std::vector<DeviceSpan<float>> ScheduledRequests::SelectSampledRows(
       step_has_greedy_drafts ? TryDeviceArgmaxPerRow(*model_->p_device_inputs_, verify_rows)
                              : std::vector<int32_t>{};
   bool verification_rows_downloaded = false;
+  std::unordered_set<DeviceBuffer*> downloaded_logits;
   if (step_has_greedy_drafts && row_argmax.empty()) {
     row_argmax.resize(verify_rows.size());
-    const bool rows_share_buffer =
-        !verify_rows.empty() &&
-        std::all_of(verify_rows.begin() + 1, verify_rows.end(),
-                    [&verify_rows](const DeviceSpan<float>& row) {
-                      return row.SameBufferAs(verify_rows.front());
-                    });
-    if (rows_share_buffer) {
-      verify_rows.front().CopyDeviceToCpu();
-    }
     for (size_t row = 0; row < verify_rows.size(); ++row) {
-      const auto row_values = rows_share_buffer
-                                  ? verify_rows[row].CpuSpan()
-                                  : verify_rows[row].CopyDeviceToCpu();
+      auto& logits = verify_rows[row];
+      const auto row_values =
+          downloaded_logits.insert(&logits.GetBuffer()).second ? logits.CopyDeviceToCpu() : logits.CpuSpan();
       row_argmax[row] = HostVerificationArgMax(row_values);
     }
     verification_rows_downloaded = true;
@@ -597,7 +591,7 @@ std::vector<DeviceSpan<float>> ScheduledRequests::SelectSampledRows(
           while (selected_tokens[i].size() < token_budget) {
             const auto selection = BuildTargetSelection(
                 row + static_cast<size_t>(cur), verify_rows[row + static_cast<size_t>(cur)],
-                requests_[i]->TurnPolicy(), topk, sampling_scratch);
+                requests_[i]->TurnPolicy(), topk, sampling_scratch, downloaded_logits);
             residual_probs = selection.probs;
 
             int32_t matched_child = -1;
@@ -662,7 +656,7 @@ std::vector<DeviceSpan<float>> ScheduledRequests::SelectSampledRows(
           while (selected_tokens[i].size() < token_budget) {
             const auto selection = BuildTargetSelection(
                 row + static_cast<size_t>(cur), verify_rows[row + static_cast<size_t>(cur)],
-                requests_[i]->TurnPolicy(), topk, sampling_scratch);
+                requests_[i]->TurnPolicy(), topk, sampling_scratch, downloaded_logits);
             const int32_t token = SampleTargetToken(selection, requests_[i]->rng_);
             selected_tokens[i].push_back(token);
             if (checkpoint_rng) {
@@ -755,7 +749,7 @@ std::vector<DeviceSpan<float>> ScheduledRequests::SelectSampledRows(
              selected_tokens[i].size() < token_budget) {
         const auto selection = BuildTargetSelection(
             row + accepted_count, verify_rows[row + accepted_count],
-            requests_[i]->TurnPolicy(), topk, sampling_scratch);
+            requests_[i]->TurnPolicy(), topk, sampling_scratch, downloaded_logits);
         int32_t token;
         bool accepted = false;
         if (ratio_verification) {
@@ -789,7 +783,7 @@ std::vector<DeviceSpan<float>> ScheduledRequests::SelectSampledRows(
           selected_tokens[i].size() < token_budget) {
         const auto selection = BuildTargetSelection(
             row + draft_count, verify_rows[row + draft_count],
-            requests_[i]->TurnPolicy(), topk, sampling_scratch);
+            requests_[i]->TurnPolicy(), topk, sampling_scratch, downloaded_logits);
         selected_tokens[i].push_back(
             SampleTargetToken(selection, requests_[i]->rng_));
         if (checkpoint_rng) {

@@ -80,7 +80,6 @@ def load_text_backbone_adapter(
 
 
 # Schema position of the UBTree tree_parent_ids input for every op that must follow draft-tree ancestry.
-TREE_PARENT_IDS_INPUT_INDEX = {"PagedAttention": 23, "VarlenCausalConvWithState": 13, "GatedDeltaNet": 13}
 
 
 class Model:
@@ -7090,13 +7089,18 @@ class Model:
 
         del self.weights
 
+    @staticmethod
+    def tree_parent_ids_input_positions() -> dict[str, int]:
+        return {"PagedAttention": 23, "VarlenCausalConvWithState": 13, "GatedDeltaNet": 13}
+
     def validate_tree_parent_ids_bindings(self):
         """Reject an export whose tree_parent_ids input is not wired into every tree-aware op."""
         tree_parent_ids = self.input_names.get("tree_parent_ids", "")
         if not tree_parent_ids:
             return
+        positions = self.tree_parent_ids_input_positions()
         for node in self.model.graph:
-            index = TREE_PARENT_IDS_INPUT_INDEX.get(node.op_type)
+            index = positions.get(node.op_type)
             if index is None or node.domain != "com.microsoft":
                 continue
             bound = node.inputs[index] if len(node.inputs) > index else None

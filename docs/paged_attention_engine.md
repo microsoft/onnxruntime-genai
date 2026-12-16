@@ -1097,6 +1097,8 @@ tokens plus the target correction/bonus token. Because the accepted root-to-node
 
 - **Fixed state (`FixedStatePool`)**: replays only the compact convolution and recurrent state
   transitions at `accepted_nodes` in root-to-leaf order into the request's committed slot.
+  Tree verification requires nonzero state-update capacity and causal-convolution or GatedDeltaNet
+  replay support for every fixed-state tensor. Targets with fixed PLE or indexer state are unsupported.
 - **Paged KV and scale caches (`PagedKeyValueCache`)**: `DeviceInterface::CompactTableRows` copies
   each non-identity accepted node `accepted_nodes[j]` (`j >= 1`) from `past_slots + accepted_nodes[j]`
   into `past_slots + j`, resolving full-attention layers through the primary block table and

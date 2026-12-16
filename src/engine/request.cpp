@@ -647,7 +647,8 @@ void Request::SetDraftTokensImpl(std::span<const int32_t> tokens, bool allow_unb
   if (!engine) {
     throw std::runtime_error("Cannot propose draft tokens before the request is added to an engine.");
   }
-  const size_t max_drafts = engine->MaxDraftTokensPerStep();
+  const size_t max_drafts =
+      allow_unbounded_top_k ? engine->MaxDraftTreeTokensPerStep() : engine->MaxDraftTokensPerStep();
   if (max_drafts == 0) {
     throw std::runtime_error("This engine does not support speculative draft verification.");
   }

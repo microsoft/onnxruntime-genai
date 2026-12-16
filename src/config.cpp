@@ -3057,7 +3057,10 @@ struct Model_Element : JSON::Element {
   explicit Model_Element(Config::Model& v)
       : v_{v}, block_drafter_alias_{v_.dflash2.configured_alias_is_dspark} {}
 
-  void OnComplete(bool /*empty*/) override { graph_spelling_.reset(); }
+  void OnComplete(bool /*empty*/) override {
+    graph_spelling_.reset();
+    local_block_drafter_alias_.reset();
+  }
 
   void OnValue(std::string_view name, JSON::Value value) override {
     if (name == "type") {

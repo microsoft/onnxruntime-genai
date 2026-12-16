@@ -27,7 +27,7 @@ from build_packages_ubtree import (  # noqa: E402
     EXPECTED_TREE_OP_COUNTS,
     GIB,
     INT4_VARIANT,
-    TREE_PARENT_IDS_INPUT_INDEX,
+    Model,
     build_package,
     insert_memory_tier,
     inspect_target_package,
@@ -266,7 +266,7 @@ def _shared_bytes(pkg: Path, record: dict) -> bytes:
 def _tree_nodes(*, capacity: int = 32, unbound_op: str | None = None) -> list[onnx.NodeProto]:
     nodes = []
     for op_type, count in EXPECTED_TREE_OP_COUNTS.items():
-        index = TREE_PARENT_IDS_INPUT_INDEX[op_type]
+        index = Model.tree_parent_ids_input_positions()[op_type]
         for i in range(count):
             inputs = ["x"] + [""] * (index - 1) + ["tree_parent_ids"]
             if op_type == unbound_op and i == count - 1:
@@ -455,9 +455,19 @@ def test_int4_package_adopts_lm_head_from_config_named_graphs(tmp_path) -> None:
         src,
         profiles=[
             _tier("24-to-less-than-32-gib", 24 * GIB, 32 * GIB - 1),
-            _tier("32-to-less-than-40-gib", 32 * GIB, 40 * GIB - 1, engine={"dynamic_batching": {"num_blocks": 1}}),
+            _tier(
+                "32-to-less-than-40-gib",
+                32 * GIB,
+                40 * GIB - 1,
+                engine={"dynamic_batching": {"num_blocks": 1, "prefix_caching": True}},
+            ),
         ],
     )
+    config_path = src / "genai_config.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    config["model"]["mtp"] = {"filename": "mtp.onnx"}
+    config["engine"]["dynamic_batching"]["prefix_caching"] = True
+    config_path.write_text(json.dumps(config), encoding="utf-8")
     target = inspect_target_package(src)
     assert target.page_size == 16
     assert target.sidecars == {
@@ -471,6 +481,8 @@ def test_int4_package_adopts_lm_head_from_config_named_graphs(tmp_path) -> None:
     assert (dst / "weights" / "model-00001-of-00001.data").is_file()
     assert (dst / "embeds" / "table.bin").is_file()
     cfg = json.loads((dst / "genai_config.json").read_text(encoding="utf-8"))
+    assert "mtp" not in cfg["model"]
+    assert cfg["engine"]["dynamic_batching"]["prefix_caching"] is False
     dflash2 = cfg["model"]["dflash2"]
     assert dflash2["filename"] == "ubtree.onnx"
     head = _lm_head_node(dst / "ubtree.onnx")
@@ -497,7 +509,11 @@ def test_int4_package_adopts_lm_head_from_config_named_graphs(tmp_path) -> None:
     assert _matching_profiles(profiles, 24 * GIB) == ["24-to-less-than-32-gib"]
     assert _matching_profiles(profiles, 40 * GIB - 1) == ["32-to-less-than-40-gib"]
     tier = next(p for p in profiles if p["id"] == "32-to-less-than-40-gib")
-    assert tier["overlay"]["engine"]["dynamic_batching"] == {"num_blocks": 900, "max_scheduled_tokens": 1024}
+    assert tier["overlay"]["engine"]["dynamic_batching"] == {
+        "num_blocks": 900,
+        "max_scheduled_tokens": 1024,
+        "prefix_caching": False,
+    }
 
 
 def test_exl3_package_adopts_matmul_packed_head_per_decoder_dtype(tmp_path) -> None:
