@@ -395,7 +395,7 @@ fs_std::path WriteIncompleteBlockDrafterConfig() {
 // and `present.0.key[0, 0, 0, 0]` is updated to `aux_hidden_states[anchor_row_index[0], 0]`, so
 // even a non-drafting step (whose lattice is discarded) records the row gathered by its borrowed
 // placeholder block for the next step to observe. Each step offers `top_k` candidates, the reported
-// token first and zeros after it, all with zero scores.
+// token first and zeros after it, with uniform scores unless calibration is requested.
 fs_std::path WriteAnchorRowIndexDrafterModel(int64_t block_size = 4, int64_t top_k = 2,
                                              bool calibrated_scores = false) {
   auto varint = [](uint64_t v) {
@@ -4127,16 +4127,19 @@ TEST(Dflash2ConfigTest, AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold
   auto model = std::make_shared<Dflash2Model>(CreateDflash2Config(config), GetOrtEnv());
   auto* device = GetDeviceInterface(DeviceType::CPU);
   Tensor aux{device, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT};
-  aux.CreateTensor(std::array<int64_t, 2>{1, 1});
-  aux.GetDeviceSpan<float>().CpuSpan()[0] = 100.0f;
+  // A late join needs the full sliding window plus one draft block of context.
+  const size_t context_rows = draft.sliding_window + draft.block_size;
+  aux.CreateTensor(std::array<int64_t, 2>{static_cast<int64_t>(context_rows), 1});
+  auto aux_rows = aux.GetDeviceSpan<float>().CpuSpan();
+  std::fill(aux_rows.begin(), aux_rows.end(), 100.0f);
   for (const size_t committed : {16383u, 16384u}) {
     int request_id{};
     Dflash2Drafter drafter{model, 4, Dflash2Drafter::PoolBlocks(config, 4, 1), 1, true};
     const std::array feeds{
         Dflash2Drafter::Feed{.request = reinterpret_cast<Request*>(&request_id),
                              .aux_row_begin = 0,
-                             .aux_row_count = 1,
-                             .first_position = committed - 2,
+                             .aux_row_count = context_rows,
+                             .first_position = committed - context_rows - 1,
                              .anchor_token = 20,
                              .draft_eligible = true,
                              .wants_drafts = true,
