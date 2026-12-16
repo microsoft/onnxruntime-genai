@@ -3038,7 +3038,7 @@ def test_offline_bank_reuse_preserves_fingerprints_and_rejects_unverifiable_chec
     gb.save_bank_metadata_to_dir(
         bank, locs, {}, checkpoint_fingerprint="recorded-target", dflash_checkpoint_fingerprint="recorded-drafter"
     )
-    synthetic, _ = make_synthetic_rc5_base_package(tmp_path / "synthetic")
+    synthetic, _ = make_synthetic_rc5_base_package(tmp_path / "synthetic", num_layers=arch.num_hidden_layers)
     for name in ("qmoe_int4.data", "qmoe_scales.data"):
         shutil.copy2(synthetic / name, bank / name)
     target_graph = onnx.load(str(synthetic / "model.onnx"), load_external_data=False)
@@ -3052,9 +3052,11 @@ def test_offline_bank_reuse_preserves_fingerprints_and_rejects_unverifiable_chec
         monkeypatch.setattr(gb, name, lambda *_, **__: stub_graph)
     monkeypatch.setattr(gb, "build_target_model_proto", lambda *_, **__: target_graph)
     out = tmp_path / "offline"
-    argv = ["--reuse-banks-from", str(bank), "--out", str(out), "--copy", "--qmoe-xyz", "4,0,0", "--bs4", "32"]
+    argv = ["--reuse-banks-from", str(bank), "--out", str(out), "--copy", "--bs4", "32"]
     monkeypatch.setattr(pkg, "DEFAULT_HF_DIR", tmp_path / "unavailable-target")
     monkeypatch.setattr(pkg, "DEFAULT_DFLASH_DIR", tmp_path / "unavailable-drafter")
+    # Without --hf-dir, the default all-INT4 recipe follows the recorded 40-layer target, not the 48-layer default.
+    assert arch.num_hidden_layers == 40
     assert pkg.main(argv) == 0
     assert (out / "model.onnx").is_file()
     assert (out / "genai_config.json").is_file()
@@ -3078,10 +3080,20 @@ def test_offline_bank_reuse_preserves_fingerprints_and_rejects_unverifiable_chec
     header = json.dumps({"weight": {"dtype": "F32", "shape": [4], "data_offsets": [0, 16]}}).encode()
     full_shard = struct.pack("<Q", len(header)) + header + b"\x00" * 16
     other_header = json.dumps({"other": {"dtype": "F32", "shape": [4], "data_offsets": [0, 16]}}).encode()
-    for broken in (b"", full_shard[:-1], struct.pack("<Q", len(other_header)) + other_header + b"\x00" * 16):
+    # A range whose length disagrees with its dtype and shape is as unreadable as a truncated one.
+    short_header = json.dumps({"weight": {"dtype": "F32", "shape": [2], "data_offsets": [0, 16]}}).encode()
+    for broken in (
+        b"",
+        full_shard[:-1],
+        struct.pack("<Q", len(other_header)) + other_header + b"\x00" * 16,
+        struct.pack("<Q", len(short_header)) + short_header + b"\x00" * 16,
+    ):
         (df_dir / "shard.safetensors").write_bytes(broken)
         with pytest.raises(ValueError, match=r"Cannot verify checkpoint supplied with --dflash-dir"):
             pkg.main([*argv, "--dflash-dir", str(df_dir)])
+    # A recipe that does not cover the reused target fails before the previous package is deleted.
+    with pytest.raises(ValueError, match="covers 48 layers but the target has 40"):
+        pkg.main([*argv, "--qmoe-xyz", "48,0,0"])
     assert snapshot(out) == before
 
     # Offline reuse keeps the reused target, so a same-shaped shared-pool bank of another checkpoint is rejected.
@@ -3096,6 +3108,12 @@ def test_offline_bank_reuse_preserves_fingerprints_and_rejects_unverifiable_chec
         pkg.main(pool_argv)
     (shared / "bank_metadata.json").write_text(json.dumps({"checkpoint_fingerprint": "recorded-target"}))
     assert pkg.main(pool_argv) == 0
+    # A legacy reused target records no fingerprint, so no shared-pool bank can be verified against it.
+    legacy_meta = json.loads((bank / "bank_metadata.json").read_text())
+    legacy_meta.pop("checkpoint_fingerprint")
+    (bank / "bank_metadata.json").write_text(json.dumps(legacy_meta))
+    with pytest.raises(FileNotFoundError, match="records no target checkpoint fingerprint"):
+        pkg.main(pool_argv)
 
 
 def test_fresh_export_writes_target_and_draft_tables_with_lookahead_rows(builders, tmp_path, monkeypatch):
@@ -4425,7 +4443,7 @@ def test_yarn_variant_loads_and_reads_last_rotary_row_in_ort(builders, tmp_path)
     assert companion.read_bytes() == b"owned by another component"
 
 
-def test_extended_drafter_position_banks_pass_reuse_validation(builders, tmp_path):
+def test_extended_drafter_position_banks_pass_reuse_validation(builders, tmp_path, monkeypatch):
     gb, rope = builders.gb, builders.rope
     po = import_precision_options()
     root = tmp_path / "banks"
@@ -4445,8 +4463,27 @@ def test_extended_drafter_position_banks_pass_reuse_validation(builders, tmp_pat
         onnx.save(helper.make_model(helper.make_graph([], filename, [], [], initializer=inits)), str(root / filename))
     positions = rope.position_config(rope.DEFAULT_ROPE, old_rows, old_rows, None, theta)
     gb.save_bank_metadata_to_dir(root, locations, {}, positions)
+    # Without hard links, only the drafter graph, its data and the metadata are copied into the stage; the target
+    # tables stay read-only in the package and keep their recorded locations.
+    copied = []
+    real_copy2 = shutil.copy2
+
+    def no_link(*_):
+        raise OSError("hard links unavailable")
+
+    def record_copy(src, dst, *args, **kwargs):
+        copied.append(Path(src).name)
+        return real_copy2(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(po.os, "link", no_link)
+    monkeypatch.setattr(po.shutil, "copy2", record_copy)
+    target_before = {name: (root / name).read_bytes() for name in ("model.onnx", "position_tables.data")}
     assert po.extend_dflash2_rope_tables(root, new_rows)
+    assert sorted(copied) == ["bank_metadata.json", "dflash2.onnx", "dflash2.onnx.data"]
+    assert {name: (root / name).read_bytes() for name in target_before} == target_before
     recovered, _ = gb.load_bank_metadata_from_dir(root)
+    for name in rope.TARGET_NAMES:
+        assert recovered[name] == locations[name]
     validated = rope.validate_reused_positions(root, recovered)
     assert validated["draft_rows"] == new_rows
     assert validated["target_rows"] == old_rows

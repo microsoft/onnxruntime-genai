@@ -33,6 +33,7 @@ import argparse
 import dataclasses
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -2918,6 +2919,46 @@ def _recorded_checkpoint_fingerprint(bank_src: Path, key: str) -> str | None:
     return json.loads(meta_json.read_text(encoding="utf-8")).get(key)
 
 
+_SAFETENSORS_DTYPE_BITS = {
+    "BOOL": 8,
+    "F4": 4,
+    "F6_E2M3": 6,
+    "F6_E3M2": 6,
+    "U8": 8,
+    "I8": 8,
+    "F8_E4M3": 8,
+    "F8_E5M2": 8,
+    "F8_E8M0": 8,
+    "U16": 16,
+    "I16": 16,
+    "F16": 16,
+    "BF16": 16,
+    "U32": 32,
+    "I32": 32,
+    "F32": 32,
+    "U64": 64,
+    "I64": 64,
+    "F64": 64,
+}
+
+
+def _check_safetensors_entry(shard: str, name: str, info: dict, base_off: int, size: int) -> None:
+    """Raise ValueError unless a shard header entry's dtype, shape and byte range describe a readable tensor."""
+    dtype, shape = info.get("dtype"), info.get("shape")
+    if dtype not in _SAFETENSORS_DTYPE_BITS:
+        raise ValueError(f"checkpoint shard {shard}: {name} has unsupported dtype {dtype!r}")
+    if not isinstance(shape, list) or any(type(dim) is not int or dim < 0 for dim in shape):
+        raise ValueError(f"checkpoint shard {shard}: {name} has invalid shape {shape!r}")
+    start, end = info["data_offsets"]
+    if type(start) is not int or type(end) is not int or not 0 <= start <= end or base_off + end > size:
+        raise ValueError(f"checkpoint shard {shard} is truncated: {name} ends past its {size} bytes")
+    expected = (math.prod(shape) * _SAFETENSORS_DTYPE_BITS[dtype] + 7) // 8
+    if end - start != expected:
+        raise ValueError(
+            f"checkpoint shard {shard}: {name} spans {end - start} bytes, but {dtype} {shape} needs {expected}"
+        )
+
+
 def _requested_checkpoint_fingerprint(path: Path | None, flag: str) -> str | None:
     if path is None:
         return None
@@ -2928,16 +2969,15 @@ def _requested_checkpoint_fingerprint(path: Path | None, flag: str) -> str | Non
         for shard in sorted(set(reader.weight_map.values())):
             if not (path / shard).is_file():
                 raise FileNotFoundError(f"missing checkpoint shard {shard}")
-            # Validate before anything (bank-reuse fallback included) resets the output: an empty or truncated shard
-            # must fail here, not after the previous package was deleted.
+            # Validate before anything (bank-reuse fallback included) resets the output: an empty or truncated shard,
+            # or a tensor whose range does not match its dtype and shape, must fail here, not after the previous
+            # package was deleted.
             size = (path / shard).stat().st_size
             base_off, header = reader._get_header(shard)
             for name, info in header.items():
                 if name == "__metadata__":
                     continue
-                start, end = info["data_offsets"]
-                if not 0 <= start <= end or base_off + end > size:
-                    raise ValueError(f"checkpoint shard {shard} is truncated: {name} ends past its {size} bytes")
+                _check_safetensors_entry(shard, name, info, base_off, size)
         missing = sorted(name for name, shard in reader.weight_map.items() if name not in reader._get_header(shard)[1])
         if missing:
             raise ValueError(f"checkpoint index names tensors missing from their shards: {', '.join(missing[:5])}")
@@ -3086,12 +3126,14 @@ def _prepare_procedural_base_assets(
     linear_bits: int | None = None,
     clean_package: bool = False,
     ple_num_files: int = 1,
+    qmoe_layer_count: int | None = None,
 ) -> tuple[onnx.ModelProto, Path | None, gb.TargetArchSpec, gb.DFlashArchSpec]:
     """Procedurally build or link non-QMoE `.data` / `ple/` banks and construct `embedding.onnx`, `dflash2.onnx`,
     and the initial target `model.onnx` `ModelProto` directly from `hf_dir` and `dflash_dir`.
 
     `linear_bits=None` keeps the projection bit width of reused banks (8 when the banks are built).
     When a checkpoint is omitted during reuse, its recorded fingerprint is carried forward.
+    `qmoe_layer_count`, when given, must equal the resolved target layer count before the output is reset.
     """
     req_ckpt_fp = _requested_checkpoint_fingerprint(hf_dir, "--hf-dir")
     req_dflash_fp = _requested_checkpoint_fingerprint(dflash_dir, "--dflash-dir")
@@ -3154,6 +3196,11 @@ def _prepare_procedural_base_assets(
 
     if can_reuse:
         validate_reused_positions(bank_src, tensor_locations)
+    if qmoe_layer_count is not None and qmoe_layer_count != arch.num_hidden_layers:
+        raise ValueError(
+            f"The QMoE recipe covers {qmoe_layer_count} layers but the target has {arch.num_hidden_layers}; "
+            "pass --qmoe-xyz / -x -y -z values that sum to the target layer count"
+        )
     _reset_package_output(out_pkg, provider=not clean_package, ple=ple_num_files != 1)
 
     if can_reuse:
@@ -3553,8 +3600,17 @@ def build_rc5_package(
                 )
 
     procedural_prof: Path | None = None
+    if int4_layers is not None and int3_layers is not None and int2_layers is not None:
+        requested_layers = len(int4_layers) + len(int3_layers) + len(int2_layers)
+    else:
+        requested_layers = x_int4 + y_int3 + z_int2
     if base_pkg_resolved is not None:
         arch, dflash_arch = _recover_base_pkg_arch(base_pkg_resolved, model, hf_dir, dflash_dir)
+        if requested_layers != len(qmoe_nodes(model)):
+            raise ValueError(
+                f"The QMoE recipe covers {requested_layers} layers but --base-pkg has {len(qmoe_nodes(model))} "
+                "QMoE layers; pass --qmoe-xyz / -x -y -z values that sum to the target layer count"
+            )
         ensure_rc5_speculative_prefix_commit(model)
         fused_routers = fuse_router_gate_up_proj(model)
         ensure_unified_dynamic_cache_model(model, 262152, 8259)
@@ -3573,6 +3629,7 @@ def build_rc5_package(
             linear_bits=linear_bits,
             clean_package=clean_package,
             ple_num_files=ple_num_files,
+            qmoe_layer_count=requested_layers,
         )
         fused_routers = arch.num_hidden_layers
 
@@ -3607,6 +3664,13 @@ def build_rc5_package(
     if req_ckpt_fp is None and reuse_resolved is not None:
         # Offline reuse keeps the reused package's target weights, so shared-pool banks must match its fingerprint.
         req_ckpt_fp = _recorded_checkpoint_fingerprint(reuse_resolved, "checkpoint_fingerprint")
+    # A reused target without a recorded fingerprint cannot prove which checkpoint shared-pool banks came from.
+    pool_unverifiable = req_ckpt_fp is None and reuse_resolved is not None
+    pool_candidates = [] if pool_unverifiable else [effective_pool_dir]
+    unverifiable_pool_hint = (
+        f"--reuse-banks-from {reuse_resolved} records no target checkpoint fingerprint, so banks in the shared pool "
+        f"{effective_pool_dir} cannot be verified against its weights. Pass --hf-dir to quantize them from the checkpoint."
+    )
 
     int4_fc1_w_sz = num_experts * hidden_size * (2 * inter_size // 2)
     int4_fc2_w_sz = num_experts * inter_size * (hidden_size // 2)
@@ -3638,9 +3702,11 @@ def build_rc5_package(
                 req_ckpt_fp=req_ckpt_fp,
                 require_fp=(d == effective_pool_dir and req_ckpt_fp is not None),
             )
-            for d in [*bank_search_dirs, effective_pool_dir]
+            for d in [*bank_search_dirs, *pool_candidates]
         )
         if not has_int4_bank:
+            if pool_unverifiable:
+                raise FileNotFoundError(f"Missing qmoe_int4.data / qmoe_scales.data: {unverifiable_pool_hint}")
             ensure_qmoe_int4_bank(
                 effective_pool_dir,
                 hf_dir=hf_dir,
@@ -3731,6 +3797,9 @@ def build_rc5_package(
             ):
                 missing_in_base.append(spec)
         if missing_in_base:
+            if pool_unverifiable:
+                missing_names = sorted({spec[5] for spec in missing_in_base} | {spec[6] for spec in missing_in_base})
+                raise FileNotFoundError(f"Missing QMoE bank files {missing_names}: {unverifiable_pool_hint}")
             ensure_qmoe_banks(
                 effective_pool_dir, missing_in_base, hf_dir=hf_dir, num_layers=num_layers, ckpt_fp=req_ckpt_fp
             )
@@ -3946,7 +4015,7 @@ def build_rc5_package(
         if w_fn not in needed_banks and s_fn not in needed_banks:
             continue
         chosen_dir: Path | None = None
-        for cand_dir in (*bank_search_dirs, effective_pool_dir):
+        for cand_dir in (*bank_search_dirs, *pool_candidates):
             if _is_valid_qmoe_bank_pair(
                 cand_dir,
                 w_fn,
@@ -4774,6 +4843,26 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def _default_qmoe_layer_count(hf_dir: Path | None, reuse_banks_from: Path | None, base_pkg: Path | None) -> int:
+    """Return the target layer count the default all-INT4 QMoE recipe must cover, without loading any weights.
+
+    Mirrors how the build resolves the target architecture: a `--base-pkg` graph's QMoE nodes, then `--hf-dir`, then
+    the architecture recorded with `--reuse-banks-from` banks, and finally the default Qwen3.8 geometry.
+    """
+    if base_pkg is not None and (base_pkg / "model.onnx").is_file():
+        nodes = qmoe_nodes(onnx.load(str(base_pkg / "model.onnx"), load_external_data=False))
+        if nodes:
+            return len(nodes)
+    if hf_dir is not None:
+        return gb.TargetArchSpec.from_hf_dir(hf_dir).num_hidden_layers
+    for src in (reuse_banks_from, base_pkg):
+        if src is not None and src.is_dir():
+            rec_arch, _, _ = gb.load_bank_arch_metadata(src)
+            if rec_arch is not None:
+                return rec_arch.num_hidden_layers
+    return gb.DEFAULT_TARGET_ARCH.num_hidden_layers
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -4918,7 +5007,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
             x, y, z = args.x_int4, args.y_int3, args.z_int2
         else:
-            default_layers = gb.TargetArchSpec.from_hf_dir(args.hf_dir).num_hidden_layers if args.hf_dir else 48
+            default_layers = _default_qmoe_layer_count(args.hf_dir, args.reuse_banks_from, args.base_pkg)
             x, y, z = default_layers, 0, 0
 
         spec = {
