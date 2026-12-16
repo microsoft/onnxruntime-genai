@@ -343,7 +343,8 @@ OrtGlobals::~OrtGlobals() {
     }
   }
   cuda_library_.reset();
-  // The elastic KV/MoE reclaim state is keyed by the interfaces destroyed above; retire it with them.
+  // The elastic KV/MoE coordinators are keyed by the interfaces destroyed above; retire them with them. The floor of
+  // pages abandoned in the still-live CUDA context is kept for the interfaces of a later reinitialization.
   ElasticKvMoeCoordinator::ForgetAllDevices();
 
   // 3. The trivial-session env-derived allocators, now unreferenced by any interface. Within each
