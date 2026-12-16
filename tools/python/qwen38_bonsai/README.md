@@ -36,7 +36,8 @@ its own external data rather than referencing tensors zero-copy inside the `.ggu
 file. Consequently, fixes to the shared Qwen3.5 attention, recurrent-state, MTP, and
 serialization code do not reach this exporter automatically and must be mirrored here.
 Moving GGUF/`PTQ1_0` parsing into a loader and the packed projections and Hadamard
-transforms into the shared builders is tracked as a follow-up.
+transforms into the shared builders is tracked in
+[#3080](https://github.com/microsoft/onnxruntime-genai/issues/3080).
 
 ## Unit tests
 
