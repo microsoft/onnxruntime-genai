@@ -4,9 +4,9 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import sys
-import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -22,15 +22,22 @@ sys.path.insert(0, str(REPO_ROOT / "src" / "python" / "py" / "models"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from build_packages_ubtree import (  # noqa: E402
+    BATCH4_PROFILE_ID,
+    EXL3_VARIANT,
     EXPECTED_TREE_OP_COUNTS,
+    GIB,
+    INT4_VARIANT,
     TREE_PARENT_IDS_INPUT_INDEX,
+    build_package,
+    insert_memory_tier,
+    inspect_target_package,
     link_onnx_with_external_data,
     main,
-    make_exl3_ubtree_graphs,
     make_ubtree_dflash2_config_section,
+    paged_block_size,
+    require_text_only_target,
     require_tree_target,
     require_tree_target_config,
-    wire_int4_lm_head_onto_ubtree,
 )
 from builders.ubtree import UBTreeBuilder  # noqa: E402
 
@@ -66,133 +73,140 @@ def test_package_cli_refuses_overlapping_paths(tmp_path, monkeypatch, exl3_overl
     assert source_weights.read_bytes() == b"checkpoint"
 
 
-def test_ubtree_builder_synthetic_graph() -> None:
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        draft_dir = root / "draft"
-        target_dir = root / "target"
-        out_dir = root / "out"
-        draft_dir.mkdir()
-        target_dir.mkdir()
-        out_dir.mkdir()
+VOCAB_SIZE = 64
+HIDDEN_SIZE = 32
 
-        vocab_size = 64
-        hidden_size = 32
-        inter_size = 64
-        num_heads = 4
-        num_kv_heads = 2
-        head_dim = 8
-        rank = 16
-        cand_k = 8
-        block_size = 4
 
-        draft_cfg = {
-            "architectures": ["Qwen3UBTreeDraftModel"],
-            "hidden_size": hidden_size,
-            "intermediate_size": inter_size,
-            "num_hidden_layers": 1,
-            "num_attention_heads": num_heads,
-            "num_key_value_heads": num_kv_heads,
-            "head_dim": head_dim,
-            "vocab_size": vocab_size,
-            "rms_norm_eps": 1e-6,
-            "rope_theta": 10000.0,
-            "block_size": block_size,
+def _write_checkpoints(root: Path) -> tuple[Path, Path, torch.Tensor]:
+    """Write a one-layer UBTree draft checkpoint and the target config/embedding it reads."""
+    draft_dir = root / "draft"
+    target_dir = root / "target"
+    draft_dir.mkdir()
+    target_dir.mkdir()
+
+    vocab_size = VOCAB_SIZE
+    hidden_size = HIDDEN_SIZE
+    inter_size = 64
+    num_heads = 4
+    num_kv_heads = 2
+    head_dim = 8
+    rank = 16
+    cand_k = 8
+    block_size = 4
+
+    draft_cfg = {
+        "architectures": ["Qwen3UBTreeDraftModel"],
+        "hidden_size": hidden_size,
+        "intermediate_size": inter_size,
+        "num_hidden_layers": 1,
+        "num_attention_heads": num_heads,
+        "num_key_value_heads": num_kv_heads,
+        "head_dim": head_dim,
+        "vocab_size": vocab_size,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 10000.0,
+        "block_size": block_size,
+        "mask_token_id": vocab_size - 1,
+        "dflash_config": {
             "mask_token_id": vocab_size - 1,
-            "dflash_config": {
-                "mask_token_id": vocab_size - 1,
-                "target_layer_ids": [1, 3],
-            },
-            "ubtree_config": {
-                "rank": rank,
-                "candidate_k": cand_k,
-                "depth_condition_count": block_size - 1,
-                "token_factorizer": "target_embedding_mlp",
-                "target_embedding_dim": hidden_size,
-                "factorizer_hidden_width": 16,
-                "tree_supertree_width": 4,
-                "tree_budget": 7,
-                "tree_depth_bonus": 0.0,
-            },
-        }
-        (draft_dir / "config.json").write_text(json.dumps(draft_cfg), encoding="utf-8")
-        (target_dir / "config.json").write_text(
-            json.dumps({"hidden_size": hidden_size, "vocab_size": vocab_size}), encoding="utf-8"
-        )
+            "target_layer_ids": [1, 3],
+        },
+        "ubtree_config": {
+            "rank": rank,
+            "candidate_k": cand_k,
+            "depth_condition_count": block_size - 1,
+            "token_factorizer": "target_embedding_mlp",
+            "target_embedding_dim": hidden_size,
+            "factorizer_hidden_width": 16,
+            "tree_supertree_width": 4,
+            "tree_budget": 7,
+            "tree_depth_bonus": 0.0,
+        },
+    }
+    (draft_dir / "config.json").write_text(json.dumps(draft_cfg), encoding="utf-8")
+    (target_dir / "config.json").write_text(
+        json.dumps({"hidden_size": hidden_size, "vocab_size": vocab_size}), encoding="utf-8"
+    )
 
-        torch.manual_seed(0)
-        embed_w = torch.randn(vocab_size, hidden_size, dtype=torch.bfloat16)
-        st.save_file(
-            {"model.embed_tokens.weight": embed_w, "lm_head.weight": embed_w.clone()},
-            str(target_dir / "model.safetensors"),
-        )
+    torch.manual_seed(0)
+    embed_w = torch.randn(vocab_size, hidden_size, dtype=torch.bfloat16)
+    st.save_file(
+        {"model.embed_tokens.weight": embed_w, "lm_head.weight": embed_w.clone()},
+        str(target_dir / "model.safetensors"),
+    )
 
-        draft_weights = {
-            "fc.weight": torch.randn(hidden_size, hidden_size * 2, dtype=torch.bfloat16),
-            "hidden_norm.weight": torch.ones(hidden_size, dtype=torch.bfloat16),
-            "norm.weight": torch.ones(hidden_size, dtype=torch.bfloat16),
-            "layers.0.input_layernorm.weight": torch.ones(hidden_size, dtype=torch.bfloat16),
-            "layers.0.post_attention_layernorm.weight": torch.ones(hidden_size, dtype=torch.bfloat16),
-            "layers.0.self_attn.q_proj.weight": torch.randn(num_heads * head_dim, hidden_size, dtype=torch.bfloat16),
-            "layers.0.self_attn.k_proj.weight": torch.randn(num_kv_heads * head_dim, hidden_size, dtype=torch.bfloat16),
-            "layers.0.self_attn.v_proj.weight": torch.randn(num_kv_heads * head_dim, hidden_size, dtype=torch.bfloat16),
-            "layers.0.self_attn.o_proj.weight": torch.randn(hidden_size, num_heads * head_dim, dtype=torch.bfloat16),
-            "layers.0.self_attn.q_norm.weight": torch.ones(head_dim, dtype=torch.bfloat16),
-            "layers.0.self_attn.k_norm.weight": torch.ones(head_dim, dtype=torch.bfloat16),
-            "layers.0.mlp.gate_proj.weight": torch.randn(inter_size, hidden_size, dtype=torch.bfloat16),
-            "layers.0.mlp.up_proj.weight": torch.randn(inter_size, hidden_size, dtype=torch.bfloat16),
-            "layers.0.mlp.down_proj.weight": torch.randn(hidden_size, inter_size, dtype=torch.bfloat16),
-            "ubtree_selector.hidden_projection.weight": torch.randn(rank, hidden_size, dtype=torch.bfloat16),
-            "ubtree_selector.depth_conditioner.unary_log_scale": torch.zeros(block_size - 1, dtype=torch.float32),
-            "ubtree_selector.depth_conditioner.correction_log_scale": torch.zeros(block_size - 1, dtype=torch.float32),
-            "ubtree_selector.tied_token_factorizer.predecessor_mlp.input_projection.weight": torch.randn(
-                16, hidden_size, dtype=torch.bfloat16
-            ),
-            "ubtree_selector.tied_token_factorizer.predecessor_mlp.output_projection.weight": torch.randn(
-                rank, 16, dtype=torch.bfloat16
-            ),
-            "ubtree_selector.tied_token_factorizer.successor_mlp.input_projection.weight": torch.randn(
-                16, hidden_size, dtype=torch.bfloat16
-            ),
-            "ubtree_selector.tied_token_factorizer.successor_mlp.output_projection.weight": torch.randn(
-                rank, 16, dtype=torch.bfloat16
-            ),
-        }
-        st.save_file(draft_weights, str(draft_dir / "model.safetensors"))
+    draft_weights = {
+        "fc.weight": torch.randn(hidden_size, hidden_size * 2, dtype=torch.bfloat16),
+        "hidden_norm.weight": torch.ones(hidden_size, dtype=torch.bfloat16),
+        "norm.weight": torch.ones(hidden_size, dtype=torch.bfloat16),
+        "layers.0.input_layernorm.weight": torch.ones(hidden_size, dtype=torch.bfloat16),
+        "layers.0.post_attention_layernorm.weight": torch.ones(hidden_size, dtype=torch.bfloat16),
+        "layers.0.self_attn.q_proj.weight": torch.randn(num_heads * head_dim, hidden_size, dtype=torch.bfloat16),
+        "layers.0.self_attn.k_proj.weight": torch.randn(num_kv_heads * head_dim, hidden_size, dtype=torch.bfloat16),
+        "layers.0.self_attn.v_proj.weight": torch.randn(num_kv_heads * head_dim, hidden_size, dtype=torch.bfloat16),
+        "layers.0.self_attn.o_proj.weight": torch.randn(hidden_size, num_heads * head_dim, dtype=torch.bfloat16),
+        "layers.0.self_attn.q_norm.weight": torch.ones(head_dim, dtype=torch.bfloat16),
+        "layers.0.self_attn.k_norm.weight": torch.ones(head_dim, dtype=torch.bfloat16),
+        "layers.0.mlp.gate_proj.weight": torch.randn(inter_size, hidden_size, dtype=torch.bfloat16),
+        "layers.0.mlp.up_proj.weight": torch.randn(inter_size, hidden_size, dtype=torch.bfloat16),
+        "layers.0.mlp.down_proj.weight": torch.randn(hidden_size, inter_size, dtype=torch.bfloat16),
+        "ubtree_selector.hidden_projection.weight": torch.randn(rank, hidden_size, dtype=torch.bfloat16),
+        "ubtree_selector.depth_conditioner.unary_log_scale": torch.zeros(block_size - 1, dtype=torch.float32),
+        "ubtree_selector.depth_conditioner.correction_log_scale": torch.zeros(block_size - 1, dtype=torch.float32),
+        "ubtree_selector.tied_token_factorizer.predecessor_mlp.input_projection.weight": torch.randn(
+            16, hidden_size, dtype=torch.bfloat16
+        ),
+        "ubtree_selector.tied_token_factorizer.predecessor_mlp.output_projection.weight": torch.randn(
+            rank, 16, dtype=torch.bfloat16
+        ),
+        "ubtree_selector.tied_token_factorizer.successor_mlp.input_projection.weight": torch.randn(
+            16, hidden_size, dtype=torch.bfloat16
+        ),
+        "ubtree_selector.tied_token_factorizer.successor_mlp.output_projection.weight": torch.randn(
+            rank, 16, dtype=torch.bfloat16
+        ),
+    }
+    st.save_file(draft_weights, str(draft_dir / "model.safetensors"))
+    return draft_dir, target_dir, embed_w
 
-        builder = UBTreeBuilder(
-            draft_dir=str(draft_dir),
-            target_dir=str(target_dir),
-            io_dtype=ir.DataType.FLOAT16,
-            paged_block_size=16,
-            max_position_embeddings=1024,
-            filename="ubtree.onnx",
-            quant=None,
-            lm_head_quant=None,
-            ep="cuda",
-            compute_dtype=ir.DataType.BFLOAT16,
-            exclude_embeds=True,
-            embed_weight=embed_w,
-        )
-        builder.cache_dir = str(out_dir / "_cache")
-        model = builder.make_model()
 
-        in_names = [v.name for v in model.graph.inputs]
-        out_names = [v.name for v in model.graph.outputs]
-        assert "aux_hidden_states" in in_names
-        assert "inputs_embeds" in in_names
-        assert out_names[:2] == ["draft_candidate_ids", "draft_scores"]
-        assert "ubtree.selector.predecessor_codebook" in model.graph.initializers
-        assert "ubtree.selector.successor_codebook" in model.graph.initializers
-        op_types = [n.op_type for n in model.graph]
-        assert "PagedAttention" in op_types
-        assert "TopK" in op_types
-        assert "LogSoftmax" in op_types
+def test_ubtree_builder_synthetic_graph(tmp_path) -> None:
+    draft_dir, target_dir, embed_w = _write_checkpoints(tmp_path)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    builder = UBTreeBuilder(
+        draft_dir=str(draft_dir),
+        target_dir=str(target_dir),
+        io_dtype=ir.DataType.FLOAT16,
+        paged_block_size=16,
+        max_position_embeddings=1024,
+        filename="ubtree.onnx",
+        quant=None,
+        lm_head_quant=None,
+        ep="cuda",
+        compute_dtype=ir.DataType.BFLOAT16,
+        exclude_embeds=True,
+        embed_weight=embed_w,
+    )
+    builder.cache_dir = str(out_dir / "_cache")
+    model = builder.make_model()
 
-        sec = builder.genai_config_section()
-        assert sec["is_ubtree"] is True
-        assert sec["tree_budget"] == 7
-        assert sec["supertree_width"] == 4
+    in_names = [v.name for v in model.graph.inputs]
+    out_names = [v.name for v in model.graph.outputs]
+    assert "aux_hidden_states" in in_names
+    assert "inputs_embeds" in in_names
+    assert out_names[:2] == ["draft_candidate_ids", "draft_scores"]
+    assert "ubtree.selector.predecessor_codebook" in model.graph.initializers
+    assert "ubtree.selector.successor_codebook" in model.graph.initializers
+    op_types = [n.op_type for n in model.graph]
+    assert "PagedAttention" in op_types
+    assert "TopK" in op_types
+    assert "LogSoftmax" in op_types
+
+    sec = builder.genai_config_section()
+    assert sec["is_ubtree"] is True
+    assert sec["tree_budget"] == 7
+    assert sec["supertree_width"] == 4
 
 
 def test_config_helpers() -> None:
@@ -243,46 +257,13 @@ def _tensor(name: str, array: np.ndarray) -> onnx.TensorProto:
     return numpy_helper.from_array(array, name)
 
 
-def _make_base_ubtree(
-    pkg: Path, rng: np.random.Generator, io_dtype: int = TensorProto.FLOAT16, own: np.ndarray | None = None
-) -> np.ndarray:
-    """Tiny UBTree graph whose LM head still points at unresolved target weight names."""
-    if own is None:
-        own = rng.standard_normal((4, 4)).astype(np.float32)
-    nodes = [
-        helper.make_node("MatMul", ["aux_hidden_states", "ubtree.own"], ["h"], name="/ubtree/fc"),
-        helper.make_node(
-            "MatMulNBits",
-            ["h", "lm_head.MatMul.weight_Q4", "lm_head.MatMul.weight_scales"],
-            ["logits"],
-            name="/lm_head/MatMul",
-            domain="com.microsoft",
-            K=4,
-            N=8,
-            bits=4,
-            block_size=32,
-        ),
-    ]
-    model = _make_model(
-        nodes,
-        [
-            helper.make_tensor_value_info("aux_hidden_states", io_dtype, ["n", 4]),
-            helper.make_tensor_value_info("inputs_embeds", io_dtype, ["n", 4]),
-        ],
-        [helper.make_tensor_value_info("logits", io_dtype, ["n", 8])],
-        [_tensor("ubtree.own", own)],
-    )
-    _save_external(model, pkg / "ubtree.onnx", "ubtree.onnx.data")
-    return own
-
-
 def _shared_bytes(pkg: Path, record: dict) -> bytes:
     with open(pkg / record["data_file"], "rb") as f:
         f.seek(int(record["offset"]))
         return f.read(int(record["length"]))
 
 
-def _tree_target(path: Path, *, capacity: int = 32, unbound_op: str | None = None, tree_input: bool = True) -> Path:
+def _tree_nodes(*, capacity: int = 32, unbound_op: str | None = None) -> list[onnx.NodeProto]:
     nodes = []
     for op_type, count in EXPECTED_TREE_OP_COUNTS.items():
         index = TREE_PARENT_IDS_INPUT_INDEX[op_type]
@@ -296,6 +277,11 @@ def _tree_target(path: Path, *, capacity: int = 32, unbound_op: str | None = Non
                     op_type, inputs, [f"{op_type}.{i}"], name=f"/{op_type}/{i}", domain="com.microsoft", **attrs
                 )
             )
+    return nodes
+
+
+def _tree_target(path: Path, *, capacity: int = 32, unbound_op: str | None = None, tree_input: bool = True) -> Path:
+    nodes = _tree_nodes(capacity=capacity, unbound_op=unbound_op)
     inputs = [helper.make_tensor_value_info("x", TensorProto.FLOAT16, ["num_tokens", 4])]
     if tree_input:
         inputs.append(helper.make_tensor_value_info("tree_parent_ids", TensorProto.INT32, ["num_tokens"]))
@@ -314,105 +300,344 @@ def test_require_tree_target_accepts_builder_export_and_rejects_untreed_graphs(t
         require_tree_target(_tree_target(tmp_path / "small.onnx", capacity=7))
 
 
-def test_int4_and_exl3_packages_reload_external_tensors(tmp_path) -> None:
+RTX_5090_TOTAL_BYTES = 34190917632
+
+
+def _matching_profiles(profiles: list[dict], total_bytes: int, integrated: bool = False) -> list[str]:
+    """Mirror GenAI's total-device-memory eligibility check."""
+    matches = []
+    for profile in profiles:
+        eligibility = profile.get("eligibility", {})
+        if eligibility.get("is_integrated", integrated) != integrated:
+            continue
+        if (
+            eligibility.get("minimum_total_device_memory_bytes", 0)
+            <= total_bytes
+            <= eligibility.get("maximum_total_device_memory_bytes", 1 << 62)
+        ):
+            matches.append(profile["id"])
+    return matches
+
+
+def _tier(profile_id: str, low: int, high: int, **overlay) -> dict:
+    return {
+        "id": profile_id,
+        "eligibility": {
+            "minimum_total_device_memory_bytes": low,
+            "maximum_total_device_memory_bytes": high,
+            "is_integrated": False,
+        },
+        "overlay": overlay,
+    }
+
+
+def _write_target_package(
+    pkg: Path,
+    *,
+    head: str = "nbits",
+    decoders: tuple[tuple[str, int], ...] = (("model.onnx", TensorProto.FLOAT16),),
+    block_size: int = 16,
+    profiles: list[dict] | None = None,
+    model_extra: dict | None = None,
+) -> dict:
+    """Write a tree-verification target package whose sidecars use shard-style names in subdirectories."""
     rng = np.random.default_rng(0)
-
-    # INT4: the target owns the MatMulNBits LM head in model.onnx.data.
-    int4 = tmp_path / "int4"
-    int4.mkdir()
-    q4 = rng.integers(0, 255, size=(8, 1, 16), dtype=np.uint8)
-    scales = rng.standard_normal((8,)).astype(np.float16)
-    target = _make_model(
-        [
-            helper.make_node(
-                "MatMulNBits",
-                ["x", "lm_head.MatMul.weight_Q4", "lm_head.MatMul.weight_scales"],
-                ["logits"],
-                name="/lm_head/MatMul",
-                domain="com.microsoft",
-                K=4,
-                N=8,
-                bits=4,
-                block_size=32,
-                accuracy_level=4,
+    (pkg / "weights").mkdir(parents=True)
+    (pkg / "embeds").mkdir()
+    if head == "nbits":
+        head_inputs = ["lm_head.MatMul.weight_Q4", "lm_head.MatMul.weight_scales"]
+        head_tensors = {
+            head_inputs[0]: rng.integers(0, 255, size=(VOCAB_SIZE, 1, 16), dtype=np.uint8),
+            head_inputs[1]: rng.standard_normal((VOCAB_SIZE,)).astype(np.float16),
+        }
+        head_node = helper.make_node(
+            "MatMulNBits",
+            ["x", *head_inputs],
+            ["logits"],
+            name="/lm_head/MatMul_Q4",
+            domain="com.microsoft",
+            K=HIDDEN_SIZE,
+            N=VOCAB_SIZE,
+            bits=4,
+            block_size=32,
+            accuracy_level=4,
+        )
+    else:
+        head_inputs = ["lm_head.trellis", "", "lm_head.suh", "lm_head.svh"]
+        head_tensors = {
+            "lm_head.trellis": rng.integers(0, 255, size=(VOCAB_SIZE, 6), dtype=np.uint8),
+            "lm_head.suh": rng.standard_normal((HIDDEN_SIZE,)).astype(np.float16),
+            "lm_head.svh": rng.standard_normal((VOCAB_SIZE,)).astype(np.float16),
+        }
+        head_node = helper.make_node(
+            "MatMulPacked",
+            ["x", *head_inputs],
+            ["logits"],
+            name="/lm_head/MatMulPacked",
+            domain="com.microsoft",
+            K=HIDDEN_SIZE,
+            N=VOCAB_SIZE,
+            packed_type=3,
+        )
+    tree_nodes = _tree_nodes()
+    data_name = "weights/model-00001-of-00001.data"
+    for index, (name, dtype) in enumerate(decoders):
+        if index == 0:
+            nodes = [*tree_nodes, helper.make_node("Identity", ["x"], ["aux_hidden_states"]), head_node]
+            initializers = [_tensor(key, value) for key, value in head_tensors.items()]
+            initializers.append(_tensor("model.layers.0.weight", rng.standard_normal((8,)).astype(np.float32)))
+            model = _make_model(
+                nodes,
+                [
+                    helper.make_tensor_value_info("x", dtype, ["num_tokens", HIDDEN_SIZE]),
+                    helper.make_tensor_value_info("tree_parent_ids", TensorProto.INT32, ["num_tokens"]),
+                ],
+                [
+                    *(helper.make_tensor_value_info(n.output[0], TensorProto.FLOAT16, None) for n in tree_nodes),
+                    helper.make_tensor_value_info("aux_hidden_states", dtype, ["num_tokens", HIDDEN_SIZE]),
+                    helper.make_tensor_value_info("logits", dtype, ["num_tokens", VOCAB_SIZE]),
+                ],
+                initializers,
             )
-        ],
-        [helper.make_tensor_value_info("x", TensorProto.FLOAT16, ["n", 4])],
-        [helper.make_tensor_value_info("logits", TensorProto.FLOAT16, ["n", 8])],
-        [_tensor("lm_head.MatMul.weight_Q4", q4), _tensor("lm_head.MatMul.weight_scales", scales)],
+            _save_external(model, pkg / name, data_name)
+            continue
+        # Every decoder shares the first one's sidecar, like an EXL3 package's FP16 and BF16 graphs.
+        model = onnx.load(str(pkg / decoders[0][0]), load_external_data=False)
+        for value in (*model.graph.input[:1], *model.graph.output[-2:]):
+            value.type.tensor_type.elem_type = dtype
+        onnx.save_model(model, str(pkg / name))
+
+    embedding = _make_model(
+        [helper.make_node("Gather", ["table", "ids"], ["embeds"])],
+        [helper.make_tensor_value_info("ids", TensorProto.INT64, ["n"])],
+        [helper.make_tensor_value_info("embeds", TensorProto.FLOAT16, ["n", HIDDEN_SIZE])],
+        [_tensor("table", rng.standard_normal((VOCAB_SIZE, HIDDEN_SIZE)).astype(np.float16))],
     )
-    _save_external(target, int4 / "model.onnx", "model.onnx.data")
-    own = _make_base_ubtree(int4, rng)
+    _save_external(embedding, pkg / "embedding.onnx", "embeds/table.bin")
+    for name in ("tokenizer.json", "tokenizer_config.json"):
+        (pkg / name).write_text("{}", encoding="utf-8")
+    cfg = {
+        "model": {
+            "decoder": {
+                "filename": decoders[0][0],
+                "inputs": {"tree_parent_ids": "tree_parent_ids"},
+                "outputs": {"aux_hidden_states": "aux_hidden_states"},
+                "state_update_capacity": 32,
+                "state_groups": [{"kind": "paged_kv"}, {"state_update": {"capacity": 32}}],
+                "shared_initializers": [
+                    {"name": "embed", "data_file": "embeds/table.bin", "offset": "0", "length": "4096"}
+                ],
+            },
+            "embedding": {"filename": "embedding.onnx"},
+            **(model_extra or {}),
+        },
+        "engine": {"dynamic_batching": {"block_size": block_size}},
+        "runtime_profiles": profiles or [],
+    }
+    (pkg / "genai_config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    return {**head_tensors, "model.layers.0.weight": None}
 
-    int4_shared = wire_int4_lm_head_onto_ubtree(int4 / "ubtree.onnx", int4 / "model.onnx")
 
-    reloaded = onnx.load(str(int4 / "ubtree.onnx"))
-    inits = {i.name: numpy_helper.to_array(i) for i in reloaded.graph.initializer}
-    np.testing.assert_array_equal(inits["lm_head.MatMul.weight_Q4"], q4)
-    np.testing.assert_array_equal(inits["lm_head.MatMul.weight_scales"], scales)
-    np.testing.assert_array_equal(inits["ubtree.own"], own)
-    lm_node = next(n for n in reloaded.graph.node if n.name == "/lm_head/MatMul")
-    assert {a.name: helper.get_attribute_value(a) for a in lm_node.attribute}["accuracy_level"] == 4
-    assert {r["name"] for r in int4_shared} == {"lm_head.MatMul.weight_Q4", "lm_head.MatMul.weight_scales"}
-    for record in int4_shared:
-        assert record["data_file"] == "model.onnx.data"
-        assert _shared_bytes(int4, record) == inits[record["name"]].tobytes()
+def _lm_head_node(path: Path) -> onnx.NodeProto:
+    return next(n for n in onnx.load(str(path), load_external_data=False).graph.node if n.name == "/lm_head/MatMul")
 
-    # EXL3: the target LM head is MatMulPacked with suh/svh at input indexes 3/4.
-    exl3 = tmp_path / "exl3"
-    exl3.mkdir()
-    trellis = rng.integers(0, 255, size=(8, 6), dtype=np.uint8)
-    suh = rng.standard_normal((4,)).astype(np.float32)
-    svh = rng.standard_normal((8,)).astype(np.float32)
-    target_inputs = ["x", "lm_head.trellis", "", "lm_head.suh", "lm_head.svh"]
-    exl3_target = _make_model(
+
+def _assert_self_contained(path: Path) -> None:
+    graph = onnx.load(str(path), load_external_data=False).graph
+    locations = {entry.value for init in graph.initializer for entry in init.external_data if entry.key == "location"}
+    assert locations == {f"{path.name}.data"}
+
+
+def test_int4_package_adopts_lm_head_from_config_named_graphs(tmp_path) -> None:
+    draft_dir, target_dir, embed_w = _write_checkpoints(tmp_path)
+    src = tmp_path / "src"
+    tensors = _write_target_package(
+        src,
+        profiles=[
+            _tier("24-to-less-than-32-gib", 24 * GIB, 32 * GIB - 1),
+            _tier("32-to-less-than-40-gib", 32 * GIB, 40 * GIB - 1, engine={"dynamic_batching": {"num_blocks": 1}}),
+        ],
+    )
+    target = inspect_target_package(src)
+    assert target.page_size == 16
+    assert target.sidecars == {
+        "model.onnx": ["weights/model-00001-of-00001.data"],
+        "embedding.onnx": ["embeds/table.bin"],
+    }
+
+    dst = tmp_path / "dst"
+    build_package(target, dst, draft_dir, target_dir, embed_w, INT4_VARIANT)
+
+    assert (dst / "weights" / "model-00001-of-00001.data").is_file()
+    assert (dst / "embeds" / "table.bin").is_file()
+    cfg = json.loads((dst / "genai_config.json").read_text(encoding="utf-8"))
+    dflash2 = cfg["model"]["dflash2"]
+    assert dflash2["filename"] == "ubtree.onnx"
+    head = _lm_head_node(dst / "ubtree.onnx")
+    assert head.op_type == "MatMulNBits"
+    assert list(head.input[1:]) == ["lm_head.MatMul.weight_Q4", "lm_head.MatMul.weight_scales"]
+    assert {a.name: helper.get_attribute_value(a) for a in head.attribute}["accuracy_level"] == 4
+    _assert_self_contained(dst / "ubtree.onnx")
+    drafter = onnx.load(str(dst / "ubtree.onnx"), load_external_data=False).graph
+    key = next(value for value in drafter.input if value.name == "past_key_values.0.key")
+    assert key.type.tensor_type.shape.dim[1].dim_value == 16
+
+    shared = [r for r in dflash2["shared_initializers"] if r["name"].startswith("lm_head.")]
+    assert {r["name"] for r in shared} == {"lm_head.MatMul.weight_Q4", "lm_head.MatMul.weight_scales"}
+    for record in shared:
+        assert record["data_file"] == "weights/model-00001-of-00001.data"
+        assert _shared_bytes(dst, record) == tensors[record["name"]].tobytes()
+    assert [r["name"] for r in cfg["model"]["decoder"]["shared_initializers"]] == [
+        r["name"] for r in dflash2["shared_initializers"]
+    ]
+
+    profiles = cfg["runtime_profiles"]
+    for total in (32 * GIB, RTX_5090_TOTAL_BYTES):
+        assert _matching_profiles(profiles, total) == [BATCH4_PROFILE_ID]
+    assert _matching_profiles(profiles, 24 * GIB) == ["24-to-less-than-32-gib"]
+    assert _matching_profiles(profiles, 40 * GIB - 1) == ["32-to-less-than-40-gib"]
+    tier = next(p for p in profiles if p["id"] == "32-to-less-than-40-gib")
+    assert tier["overlay"]["engine"]["dynamic_batching"] == {"num_blocks": 900, "max_scheduled_tokens": 1024}
+
+
+def test_exl3_package_adopts_matmul_packed_head_per_decoder_dtype(tmp_path) -> None:
+    draft_dir, target_dir, embed_w = _write_checkpoints(tmp_path)
+    src = tmp_path / "src"
+    stale = {"model": {"decoder": {"filename": "model_int8kv.onnx"}, "dflash2": {"filename": "dflash2.onnx"}}}
+    tensors = _write_target_package(
+        src,
+        head="packed",
+        decoders=(("model.onnx", TensorProto.FLOAT16), ("model_int8kv.onnx", TensorProto.BFLOAT16)),
+        profiles=[_tier("30-to-less-than-40-gib", 30 * GIB, 40 * GIB - 1, **stale)],
+    )
+    target = inspect_target_package(src)
+    assert target.decoders == ["model.onnx", "model_int8kv.onnx"]
+    assert not (src / "model_exl3_target.safetensors").exists()
+
+    dst = tmp_path / "dst"
+    build_package(target, dst, draft_dir, target_dir, embed_w, EXL3_VARIANT)
+
+    for name, dtype in (("ubtree.onnx", TensorProto.FLOAT16), ("ubtree_bf16.onnx", TensorProto.BFLOAT16)):
+        head = _lm_head_node(dst / name)
+        assert head.op_type == "MatMulPacked"
+        assert list(head.input[1:]) == ["lm_head.trellis", "", "lm_head.suh", "lm_head.svh"]
+        assert {a.name: helper.get_attribute_value(a) for a in head.attribute}["packed_type"] == 3
+        _assert_self_contained(dst / name)
+        graph = onnx.load(str(dst / name), load_external_data=False).graph
+        assert {v.name: v.type.tensor_type.elem_type for v in graph.input}["aux_hidden_states"] == dtype
+
+    cfg = json.loads((dst / "genai_config.json").read_text(encoding="utf-8"))
+    shared = [r for r in cfg["model"]["dflash2"]["shared_initializers"] if r["name"].startswith("lm_head.")]
+    assert {r["name"] for r in shared} == {"lm_head.trellis", "lm_head.suh", "lm_head.svh"}
+    for record in shared:
+        assert _shared_bytes(dst, record) == tensors[record["name"]].tobytes()
+    profiles = {p["id"]: p for p in cfg["runtime_profiles"]}
+    assert profiles["30-to-less-than-40-gib"]["overlay"]["model"]["dflash2"] == {"filename": "ubtree_bf16.onnx"}
+    batch4 = profiles[BATCH4_PROFILE_ID]["overlay"]["model"]
+    assert batch4["decoder"] == {"filename": "model_int8kv.onnx"}
+    assert batch4["dflash2"] == {"filename": "ubtree_bf16.onnx"}
+    assert _matching_profiles(cfg["runtime_profiles"], RTX_5090_TOTAL_BYTES) == [BATCH4_PROFILE_ID]
+    assert _matching_profiles(cfg["runtime_profiles"], 34 * GIB) == ["30-to-less-than-40-gib"]
+
+
+def test_multimodal_target_is_rejected_before_output(tmp_path, monkeypatch) -> None:
+    src = tmp_path / "src"
+    _write_target_package(src, model_extra={"vision": {"filename": "vision.onnx"}})
+    dst = tmp_path / "dst"
+    monkeypatch.setattr(
+        sys,
+        "argv",
         [
-            helper.make_node(
-                "MatMulPacked",
-                target_inputs,
-                ["logits"],
-                name="/lm_head/MatMulPacked",
-                domain="com.microsoft",
-                K=4,
-                N=8,
-                packed_type=3,
-            )
+            "build_packages_ubtree.py",
+            "--src-int4-pkg",
+            str(src),
+            "--dst-int4-pkg",
+            str(dst),
+            "--ubtree-ckpt",
+            str(tmp_path / "draft"),
+            "--target-bf16-dir",
+            str(tmp_path / "reference"),
         ],
-        [helper.make_tensor_value_info("x", TensorProto.BFLOAT16, ["n", 4])],
-        [helper.make_tensor_value_info("logits", TensorProto.BFLOAT16, ["n", 8])],
-        [_tensor("lm_head.trellis", trellis), _tensor("lm_head.suh", suh), _tensor("lm_head.svh", svh)],
     )
-    _save_external(exl3_target, exl3 / "model_int8kv.onnx", "exl3_small_weights.data")
-    # The FP16 drafter keeps the INT4 package's weights; the BF16 drafter is its own BF16-I/O export.
-    (exl3 / "ubtree_fp16.onnx.data").write_bytes((int4 / "ubtree.onnx.data").read_bytes())
-    _make_base_ubtree(exl3, rng, io_dtype=TensorProto.BFLOAT16, own=own)
+    with pytest.raises(ValueError, match=r"model\.vision.*text-only"):
+        main()
+    assert not dst.exists()
 
-    with pytest.raises(ValueError, match="aux_hidden_states"):
-        make_exl3_ubtree_graphs(exl3 / "ubtree.onnx", exl3 / "ubtree.onnx", exl3 / "model_int8kv.onnx", exl3)
-    exl3_shared = make_exl3_ubtree_graphs(int4 / "ubtree.onnx", exl3 / "ubtree.onnx", exl3 / "model_int8kv.onnx", exl3)
+    text = {"model": {"decoder": {}}, "runtime_profiles": [{"id": "p", "overlay": {"model": {"speech": {}}}}]}
+    with pytest.raises(ValueError, match=r"runtime profile 'p' model\.speech"):
+        require_text_only_target(text)
+    with pytest.raises(ValueError, match=r"model\.decoder\.pipeline"):
+        require_text_only_target({"model": {"decoder": {"pipeline": [{}]}}})
 
-    expected = {"lm_head.trellis": trellis, "lm_head.suh": suh, "lm_head.svh": svh}
-    for name, io_dtype, data_file in (
-        ("ubtree_fp16.onnx", TensorProto.FLOAT16, "ubtree_fp16.onnx.data"),
-        ("ubtree.onnx", TensorProto.BFLOAT16, "ubtree.onnx.data"),
-    ):
-        unloaded = onnx.load(str(exl3 / name), load_external_data=False).graph
-        own_init = next(i for i in unloaded.initializer if i.name == "ubtree.own")
-        assert {e.key: e.value for e in own_init.external_data}["location"] == data_file
-        assert {i.name: i.type.tensor_type.elem_type for i in unloaded.input}["aux_hidden_states"] == io_dtype
-        assert not any(n.op_type == "Cast" for n in unloaded.node)
-        graph = onnx.load(str(exl3 / name)).graph
-        inits = {i.name: numpy_helper.to_array(i) for i in graph.initializer}
-        assert not any(n.startswith("lm_head.MatMul.") for n in inits)
-        for tensor_name, array in expected.items():
-            np.testing.assert_array_equal(inits[tensor_name], array)
-        np.testing.assert_array_equal(inits["ubtree.own"], own)
-        lm_node = next(n for n in graph.node if n.name == "/ubtree/lm_head/MatMulPacked")
-        assert lm_node.op_type == "MatMulPacked"
-        assert list(lm_node.input) == ["h", *target_inputs[1:]]
-    assert {r["name"] for r in exl3_shared} == set(expected)
-    for record in exl3_shared:
-        assert _shared_bytes(exl3, record) == expected[record["name"]].tobytes()
+
+def test_paged_block_size_follows_target_config() -> None:
+    assert paged_block_size({"engine": {"dynamic_batching": {"block_size": 128}}}) == 128
+    assert paged_block_size({"engine": {"dynamic_batching": {}}}) == 256
+    with pytest.raises(ValueError, match="dynamic_batching"):
+        paged_block_size({"engine": {}})
+    with pytest.raises(ValueError, match="positive integer"):
+        paged_block_size({"engine": {"dynamic_batching": {"block_size": 0}}})
+    mismatched = {
+        "engine": {"dynamic_batching": {"block_size": 128}},
+        "runtime_profiles": [{"id": "big", "overlay": {"engine": {"dynamic_batching": {"block_size": 256}}}}],
+    }
+    with pytest.raises(ValueError, match="'big' changes the KV page size to 256"):
+        paged_block_size(mismatched)
+
+
+@pytest.mark.parametrize(
+    ("location", "offset", "length", "match"),
+    [
+        ("../outside.bin", 0, 16, "unsafe external data location"),
+        (None, 0, 16, "unsafe external data location"),
+        ("missing.bin", 0, 16, "does not exist"),
+        ("data.bin", 8, 16, "range exceeds"),
+        ("data.bin", 0, 8, "range is too small"),
+    ],
+)
+def test_link_onnx_with_external_data_rejects_unsafe_sidecars(tmp_path, location, offset, length, match) -> None:
+    src = tmp_path / "pkg" / "src"
+    dst = tmp_path / "pkg" / "dst"
+    src.mkdir(parents=True)
+    (src / "data.bin").write_bytes(bytes(16))
+    (tmp_path / "pkg" / "outside.bin").write_bytes(bytes(16))
+    if location is None:
+        location = str((tmp_path / "pkg" / "outside.bin").resolve())
+    tensor = TensorProto(name="w", data_type=TensorProto.FLOAT, dims=[4], data_location=TensorProto.EXTERNAL)
+    for key, value in (("location", location), ("offset", str(offset)), ("length", str(length))):
+        entry = tensor.external_data.add()
+        entry.key, entry.value = key, value
+    model = _make_model(
+        [helper.make_node("Identity", ["w"], ["y"])],
+        [],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [4])],
+        [tensor],
+    )
+    onnx.save_model(model, str(src / "graph.onnx"))
+
+    with pytest.raises(ValueError, match=match):
+        link_onnx_with_external_data(src, dst, "graph.onnx")
+    assert not dst.exists()
+
+
+def test_batch4_tier_auto_selects_on_32_gib_devices() -> None:
+    profiles = [
+        _tier("24-to-less-than-32-gib", 24 * GIB, 32 * GIB - 1),
+        _tier("32-to-less-than-40-gib", 32 * GIB, 40 * GIB - 1),
+        {"id": "igpu", "eligibility": {"minimum_total_device_memory_bytes": 0, "is_integrated": True}},
+    ]
+    batch4 = _tier(BATCH4_PROFILE_ID, 30 * GIB, 34 * GIB - 1)
+    insert_memory_tier(profiles, batch4)
+    for total in (32 * GIB, RTX_5090_TOTAL_BYTES, 30 * GIB, 34 * GIB - 1):
+        assert _matching_profiles(profiles, total) == [BATCH4_PROFILE_ID]
+    assert _matching_profiles(profiles, 30 * GIB - 1) == ["24-to-less-than-32-gib"]
+    assert _matching_profiles(profiles, 34 * GIB) == ["32-to-less-than-40-gib"]
+    assert _matching_profiles(profiles, 32 * GIB, integrated=True) == ["igpu"]
+
+    with pytest.raises(ValueError, match="cannot make room"):
+        insert_memory_tier([_tier("inner", 31 * GIB, 33 * GIB)], copy.deepcopy(batch4))
+    with pytest.raises(ValueError, match="cannot make room"):
+        insert_memory_tier([_tier("outer", 16 * GIB, 64 * GIB)], copy.deepcopy(batch4))
 
 
 def test_link_onnx_with_external_data_copies_sidecars(tmp_path) -> None:
@@ -440,6 +665,4 @@ def test_link_onnx_with_external_data_copies_sidecars(tmp_path) -> None:
 
 
 if __name__ == "__main__":
-    test_ubtree_builder_synthetic_graph()
-    test_config_helpers()
-    print("ALL UBTREE BUILDER TESTS PASSED!")
+    sys.exit(pytest.main([__file__, "-q"]))
