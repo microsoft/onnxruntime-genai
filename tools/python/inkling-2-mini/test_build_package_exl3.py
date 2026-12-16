@@ -20,7 +20,6 @@ _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
-import build_package_exl3  # noqa: E402
 from build_package_exl3 import (
     ARTIFACTS,
     artifact_provenance,
@@ -181,9 +180,9 @@ class TestInklingExl3Dflash2Export(unittest.TestCase):
             scales = root / "kv_scales_int8_per_channel.json"
             export = unittest.mock.MagicMock()
             with (
-                unittest.mock.patch.object(build_package_exl3, "Exl3Checkpoint", return_value=self._fake_checkpoint(root)),
-                unittest.mock.patch.object(build_package_exl3, "checkpoint_fingerprint", return_value="fp"),
-                unittest.mock.patch.object(build_package_exl3, "_export_contents", export),
+                unittest.mock.patch("build_package_exl3.Exl3Checkpoint", return_value=self._fake_checkpoint(root)),
+                unittest.mock.patch("build_package_exl3.checkpoint_fingerprint", return_value="fp"),
+                unittest.mock.patch("build_package_exl3._export_contents", export),
             ):
                 for content, error in (
                     ("{not json", "Cannot read INT8 KV scales"),
@@ -214,17 +213,17 @@ class TestInklingExl3Dflash2Export(unittest.TestCase):
                 (stage / "model.onnx").write_text("new", encoding="utf-8")
 
             with (
-                unittest.mock.patch.object(build_package_exl3, "Exl3Checkpoint", return_value=self._fake_checkpoint(root)),
-                unittest.mock.patch.object(build_package_exl3, "checkpoint_fingerprint", return_value="fp"),
+                unittest.mock.patch("build_package_exl3.Exl3Checkpoint", return_value=self._fake_checkpoint(root)),
+                unittest.mock.patch("build_package_exl3.checkpoint_fingerprint", return_value="fp"),
             ):
                 with (
-                    unittest.mock.patch.object(build_package_exl3, "_export_contents", side_effect=failing_export),
+                    unittest.mock.patch("build_package_exl3._export_contents", side_effect=failing_export),
                     self.assertRaisesRegex(RuntimeError, "drafter failed"),
                 ):
                     main([*args, "--kv-scales", str(scales)])
                 self.assertEqual((out / "model.onnx").read_text(encoding="utf-8"), "published")
                 self.assertEqual(sorted(p.name for p in root.iterdir()), ["dflash2", "exl3", scales.name, "out"])
-                with unittest.mock.patch.object(build_package_exl3, "_export_contents", side_effect=good_export):
+                with unittest.mock.patch("build_package_exl3._export_contents", side_effect=good_export):
                     main([*args, "--kv-scales", str(scales)])
                 self.assertEqual((out / "model.onnx").read_text(encoding="utf-8"), "new")
                 self.assertEqual(sorted(p.name for p in root.iterdir()), ["dflash2", "exl3", scales.name, "out"])

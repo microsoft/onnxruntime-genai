@@ -52,7 +52,7 @@ if str(_THIS_DIR.parent) not in sys.path:
 
 from build_package import align_up, link_file, make_ext_init  # noqa: E402
 from package_config import migrate_qwen4_graph_config, normalize_qwen4_graph_section  # noqa: E402
-from package_io import compute_gguf_model_weight_stats, default_gguf_runtime_profiles  # noqa: E402
+from package_io import compute_gguf_model_weight_stats, default_gguf_runtime_profiles, package_relative_name  # noqa: E402
 from package_paths import make_staging_dir, publish_staged_dir, reject_output_overlap  # noqa: E402
 from qwen4.build_package_gguf import (  # noqa: E402
     SmallWeightBlobWriter,
@@ -813,6 +813,7 @@ def parse_ple_assets(base_pkg: Path) -> list[str]:
                     assets.append(token)
     if not assets:
         raise FileNotFoundError("The template ple_table.txt must name an engram GGUF or PLE shard inside --base-pkg")
+    assets = [package_relative_name(fname, "PLE asset") for fname in assets]
     for fname in assets:
         if not (base_pkg / fname).is_file():
             raise FileNotFoundError(f"Missing PLE asset {fname} in --base-pkg {base_pkg}")
@@ -837,7 +838,7 @@ def model_external_files(model: onnx.ModelProto) -> set[str]:
     for t in model.graph.initializer:
         for e in t.external_data:
             if e.key == "location" and e.value:
-                locs.add(e.value)
+                locs.add(package_relative_name(e.value, "ONNX external data location"))
     return locs
 
 
@@ -958,7 +959,20 @@ def build(
         if isinstance(ov_model, dict):
             normalize_qwen4_graph_section(ov_model)
 
-    decoder_filename = str(model_sec.get("decoder", {}).get("filename", "model.onnx") or "model.onnx")
+    decoder_filename = package_relative_name(
+        model_sec.get("decoder", {}).get("filename", "model.onnx") or "model.onnx", "Template decoder filename"
+    )
+    if (
+        "/" in decoder_filename
+        or Path(decoder_filename).suffix != ".onnx"
+        or Path(decoder_filename) in {Path("dflash2.onnx"), Path("embedding.onnx")}
+    ):
+        raise ValueError("The template decoder must be a distinct ONNX file at the package root")
+    if arch["num_hidden_layers"] != FLASH_NEXT_ARCH["num_hidden_layers"]:
+        for profile in config.get("runtime_profiles", ()):
+            override = profile.get("overlay", {}).get("model", {}).get("decoder", {}).get("filename")
+            if override and package_relative_name(override, "Profile decoder filename") != decoder_filename:
+                raise ValueError(f"Runtime profile {profile.get('name')!r} references a decoder not exported: {override}")
     if not (base_pkg / decoder_filename).is_file():
         raise FileNotFoundError(f"Missing {decoder_filename} in --base-pkg {base_pkg}")
     if "eos_token_id" not in model_sec:
@@ -1024,16 +1038,6 @@ def _write_package(
 ) -> dict[str, Any]:
     """Writes the complete package into the empty staging directory `out_dir`."""
     model_sec = config["model"]
-    if not consolidated:
-        for shard in cp.shards:
-            link_file(source / shard, out_dir / shard)
-    for ple_file in ple_assets:
-        link_file(base_pkg / ple_file, out_dir / ple_file)
-    write_normalized_ple_table(base_pkg, out_dir)
-    for name in COPIED_ASSETS:
-        if (base_pkg / name).is_file():
-            shutil.copy2(base_pkg / name, out_dir / name)
-
     # Link preserved template external data for dflash2, embedding, and (in non-consolidated mode) attn_consts.
     aux_link_files: set[str] = set()
     if not consolidated:
@@ -1044,6 +1048,30 @@ def _write_package(
         aux_link_files |= model_external_files(draft)
     if embedding is not None and not rewrite_embedding:
         aux_link_files |= model_external_files(embedding)
+
+    generated = {
+        decoder_filename, "dflash2.onnx", "embedding.onnx", "ple_table.txt", "weights_pool.txt",
+        "genai_config.json", "package_manifest.json", *COPIED_ASSETS,
+    }
+    if consolidated:
+        generated.add(CONSOLIDATED_BLOB)
+    else:
+        generated.update((SMALL_BLOB, EXPERT_BLOB))
+    linked = {*ple_assets, *aux_link_files, *(() if consolidated else cp.shards)}
+    collisions = {Path(name) for name in generated} & {Path(name) for name in linked}
+    if collisions:
+        names = ", ".join(sorted(str(name) for name in collisions))
+        raise ValueError(f"Retained data conflicts with generated package files: {names}")
+
+    if not consolidated:
+        for shard in cp.shards:
+            link_file(source / shard, out_dir / shard)
+    for ple_file in ple_assets:
+        link_file(base_pkg / ple_file, out_dir / ple_file)
+    write_normalized_ple_table(base_pkg, out_dir)
+    for name in COPIED_ASSETS:
+        if (base_pkg / name).is_file():
+            shutil.copy2(base_pkg / name, out_dir / name)
     for name in sorted(aux_link_files):
         if (base_pkg / name).is_file() and not (out_dir / name).exists():
             link_file(base_pkg / name, out_dir / name)

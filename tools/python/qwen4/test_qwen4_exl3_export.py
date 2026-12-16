@@ -368,6 +368,51 @@ class Exl3ExporterHelpersTest(unittest.TestCase):
             onnx.save(empty, base / "model.onnx")
             onnx.save(empty, base / "embedding.onnx")
 
+    def test_rejects_unsafe_or_unexported_template_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, base, out = root / "source", root / "base", root / "out"
+            for path in (source, base, out):
+                path.mkdir()
+            (out / "keep").write_text("unchanged")
+            cp = SimpleNamespace(config={}, shards=[])
+            arch = {**FLASH_NEXT_ARCH, "num_hidden_layers": 40}
+            for name, content, error in (
+                ("ple_table.txt", "shard ../engram.gguf 0 1", "PLE asset.*package-relative"),
+                ("genai_config.json", '{"model":{"decoder":{"filename":"C:/model.onnx"}}}', "decoder.*package-relative"),
+                ("genai_config.json", '{"model":{},"runtime_profiles":[{"overlay":{"model":{"decoder":'
+                 '{"filename":"model_int8kv.onnx"}}}}]}', "references a decoder not exported"),
+            ):
+                self._write_minimal_template(base, inline_embedding=False)
+                (base / name).write_text(content)
+                with (
+                    self.subTest(content=content),
+                    unittest.mock.patch.object(build_package_exl3, "Exl3Checkpoint", return_value=cp),
+                    unittest.mock.patch.object(build_package_exl3, "validate_checkpoint", return_value=arch),
+                    self.assertRaisesRegex(ValueError, error),
+                ):
+                    build_package_exl3.build(source, base, out)
+                self.assertEqual((out / "keep").read_text(), "unchanged")
+
+    def test_rejects_sidecar_collision_without_truncating_template(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, base, out = root / "source", root / "base", root / "out"
+            for path in (source, base, out):
+                path.mkdir()
+            self._write_minimal_template(base, inline_embedding=False)
+            blob = base / "model.onnx.data"
+            blob.write_bytes(b"original")
+            weight = build_package_exl3.make_ext_init("retained", blob.name, 0, 8, TensorProto.UINT8, [8])
+            onnx.save(helper.make_model(helper.make_graph([], "g", [], [], [weight])), base / "dflash2.onnx")
+            with (
+                unittest.mock.patch.object(build_package_exl3, "Exl3Checkpoint", return_value=SimpleNamespace(shards=[])),
+                unittest.mock.patch.object(build_package_exl3, "validate_checkpoint", return_value=FLASH_NEXT_ARCH),
+                self.assertRaisesRegex(ValueError, r"conflicts with generated package files: model\.onnx\.data"),
+            ):
+                build_package_exl3.build(source, base, out, consolidate_data_files=True)
+            self.assertEqual(blob.read_bytes(), b"original")
+
     def test_failed_build_keeps_published_package(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
