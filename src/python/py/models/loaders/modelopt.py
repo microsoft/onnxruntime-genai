@@ -352,14 +352,14 @@ class ModeloptModel(QuantizedModel):
                     f"ModelOpt NVFP4 tensor '{name}' weight_scale must be float8_e4m3fn or uint8, "
                     f"got {weight_scale.dtype}."
                 )
-            low = weight.to(torch.uint8) & 0x0F
-            high = weight.to(torch.uint8) >> 4
-            codes = torch.stack((low, high), dim=-1).reshape(weight.shape[0], -1).long()
-            magnitudes = torch.tensor(
-                [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0],
+            # Decode both E2M1 values with one index per packed byte, low nibble first.
+            levels = torch.tensor(
+                [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+                device=weight.device,
                 dtype=torch.float32,
-            )[codes & 0x7]
-            values = torch.where((codes & 0x8) > 0, -magnitudes, magnitudes)
+            )
+            pairs = torch.stack((levels.repeat(16), levels.repeat_interleave(16)), dim=1)
+            values = pairs.index_select(0, weight.to(torch.uint8).flatten().int()).reshape(weight.shape[0], -1)
             block_scales = weight_scale.float()
             if (
                 block_scales.ndim != 2
@@ -371,8 +371,8 @@ class ModeloptModel(QuantizedModel):
                     f"ModelOpt NVFP4 tensor '{name}' has incompatible weight/scale shapes "
                     f"{tuple(weight.shape)} and {tuple(weight_scale.shape)}."
                 )
-            block_scales = block_scales.repeat_interleave(values.shape[1] // block_scales.shape[1], dim=1)
-            return (values * block_scales * float(weight_scale_2.float().item())).to(torch.bfloat16)
+            values.view(*block_scales.shape, -1).mul_(block_scales.unsqueeze(-1))
+            return values.mul_(float(weight_scale_2.float().item())).to(torch.bfloat16)
         if weight.dtype == torch.float8_e4m3fn:
             self.validate_positive_weight_scale(
                 weight_scale, f"{name.removesuffix('.weight')}.weight_scale", weight.shape[0]
