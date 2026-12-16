@@ -86,7 +86,9 @@ size_t IndexShareScratchBytes(const DecoderOnly_Model& model, size_t max_batch) 
 }  // namespace
 
 size_t TreeCompactionReservedBytes(const Model& model) {
-  if (model.config_->model.dflash2.tree_budget <= 0 || !model.p_device_kvcache_ ||
+  if ((model.config_->model.dflash2.tree_budget <= 0 &&
+       model.config_->model.decoder.inputs.tree_parent_ids.empty()) ||
+      !model.p_device_kvcache_ ||
       model.p_device_kvcache_->GetType() != DeviceType::CUDA) {
     return 0;
   }
@@ -252,7 +254,8 @@ EngineDependencies CreateDecoderDependencies(std::shared_ptr<Model> model) {
       if (!decoder || !IsGraphCaptureEnabled(decoder->config_->model.decoder.session_options)) {
         return 0;
       }
-      const bool tree_mode = decoder->config_->model.dflash2.tree_budget > 0;
+      const bool tree_mode = decoder->config_->model.dflash2.tree_budget > 0 ||
+                             !decoder->config_->model.decoder.inputs.tree_parent_ids.empty();
       return VarlenGraphBufferBytes(*decoder, PackedPositionIdPlanes(*decoder),
                                     MaxDraftTokensPerStepCeiling(tree_mode) + 1);
     };
