@@ -173,7 +173,7 @@ TEST(EngineBackendFactoryTest, AutomaticCudaSizingReservesTreeCompactionDescript
   if (!GetDeviceInterface(DeviceType::CUDA)) {
     GTEST_SKIP() << "CUDA device is unavailable";
   }
-  std::array<size_t, 2> blocks{};
+  std::array<size_t, 3> blocks{};
   size_t bytes_per_block = 0;
   size_t reserved = 0;
   for (size_t index = 0; index < blocks.size(); ++index) {
@@ -182,15 +182,18 @@ TEST(EngineBackendFactoryTest, AutomaticCudaSizingReservesTreeCompactionDescript
     SetProviderOption(*config, "cuda", "enable_cuda_graph", "0");
     config->engine.dynamic_batching->device_memory_budget_bytes = 64 * 1024 * 1024;
     config->engine.dynamic_batching->device_memory_headroom_bytes = 16 * 1024 * 1024;
-    config->model.dflash2.tree_budget = index == 0 ? 0 : 7;
+    config->model.dflash2.tree_budget = index == 1 ? 7 : 0;
     auto model = CreateModel(GetOrtEnv(), std::move(config));
+    if (index == 2) {
+      model->config_->model.decoder.inputs.tree_parent_ids = "tree_parent_ids";
+    }
     SetDeviceMemoryBudgetAfterStartup(model, 64 * 1024 * 1024);
     const auto bundle = CreateEngineBackend(model);
     ASSERT_FALSE(model->config_->engine.dynamic_batching->num_blocks);
     blocks[index] = bundle.dependencies.cache_manager->TargetBlockCount();
     bytes_per_block = PagedKeyValueCacheBytesPerBlock(model);
     reserved = TreeCompactionReservedBytes(*model);
-    if (index == 1) {
+    if (index != 0) {
       const size_t layers = static_cast<size_t>(model->config_->model.decoder.num_hidden_layers);
       EXPECT_GE(reserved, (4 * layers + 1) * sizeof(TableRowCompactionDesc));
       EXPECT_EQ(reserved % (size_t{2} << 20), 0u);
@@ -200,6 +203,7 @@ TEST(EngineBackendFactoryTest, AutomaticCudaSizingReservesTreeCompactionDescript
   }
   // The pool shrinks by the reserved bytes, up to one block of rounding either way.
   ASSERT_GT(blocks[0], blocks[1]);
+  EXPECT_EQ(blocks[1], blocks[2]);
   const size_t removed = (blocks[0] - blocks[1]) * bytes_per_block;
   EXPECT_LT(removed, reserved + bytes_per_block);
   EXPECT_GT(removed + bytes_per_block, reserved);

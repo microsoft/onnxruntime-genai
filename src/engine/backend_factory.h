@@ -17,7 +17,8 @@ struct EngineBackendBundle {
 EngineBackendBundle CreateEngineBackend(std::shared_ptr<Model> model);
 
 // Device bytes automatic KV pool sizing sets aside for the descriptor array a UBTree tree commit
-// allocates on the first CompactTableRows call: zero unless model.dflash2.tree_budget > 0 on CUDA.
+// allocates on the first CompactTableRows call: zero unless CUDA is used with a hosted tree
+// budget or a configured tree_parent_ids input for explicit draft trees.
 // An explicit num_blocks pins the pool, so this is not deducted from it.
 size_t TreeCompactionReservedBytes(const Model& model);
 
