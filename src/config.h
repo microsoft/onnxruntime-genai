@@ -1151,6 +1151,7 @@ void SetSearchNumber(Config::Search& search, std::string_view name, double value
 void SetSearchBool(Config::Search& search, std::string_view name, bool value);
 void SetSpeculativeNumber(Config::Speculative& speculative, std::string_view name, double value);
 void SetSpeculativeBool(Config::Speculative& speculative, std::string_view name, bool value);
+void ValidateStandaloneSpeculativeWidths(const Config::Model& model, const Config::Speculative& speculative);
 // Build the decoder-model view used to run model.mtp as an internal session. The projection keeps
 // the main model's device, batching and paged-attention contract, but replaces model-specific
 // decoder state with the single MTP attention layer.
