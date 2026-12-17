@@ -9,6 +9,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <string>
@@ -36,6 +37,7 @@
 #include "models/io/kv_cache.h"
 #include "models/session_options.h"
 #include "ort_genai.h"
+#include "scoped-environment-variable.h"
 #include "search.h"
 
 namespace Generators::test {
@@ -4055,12 +4057,8 @@ TEST(Dflash2ConfigTest, AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold
   }
   const bool expect_override = std::string_view{mode} == "override";
   ASSERT_TRUE(expect_override || std::string_view{mode} == "default");
-  const char* override = std::getenv("ORTGENAI_DFLASH2_ADAPTIVE_GAMMA");
-  if (expect_override) {
-    ASSERT_STREQ(override, "2.0");
-  } else {
-    ASSERT_EQ(override, nullptr);
-  }
+  const ScopedEnvironmentVariable gamma_override{
+      "ORTGENAI_DFLASH2_ADAPTIVE_GAMMA", expect_override ? std::optional<std::string>{"2.0"} : std::nullopt};
   ScopedSnapshotDirectory directory{"ortgenai-dflash-gamma"};
   const auto root = WriteAnchorRowIndexDrafterModel(8, 8, /*calibrated_scores=*/true, directory.Path());
   auto config = MakeDflash2Config();

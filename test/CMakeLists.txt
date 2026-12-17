@@ -472,10 +472,7 @@ foreach(mode IN ITEMS Default Override)
   set_tests_properties(DFlash2AdaptiveGamma${mode} PROPERTIES
       LABELS "engine;unit"
       ENVIRONMENT "ORTGENAI_TEST_DFLASH2_GAMMA_MODE=${gamma_mode}"
+      ENVIRONMENT_MODIFICATION "ORTGENAI_DFLASH2_ADAPTIVE_GAMMA=unset:"
       FAIL_REGULAR_EXPRESSION "\\[  SKIPPED \\];Running 0 tests"
   )
 endforeach()
-set_tests_properties(DFlash2AdaptiveGammaDefault PROPERTIES
-    ENVIRONMENT_MODIFICATION "ORTGENAI_DFLASH2_ADAPTIVE_GAMMA=unset:")
-set_tests_properties(DFlash2AdaptiveGammaOverride PROPERTIES
-    ENVIRONMENT_MODIFICATION "ORTGENAI_DFLASH2_ADAPTIVE_GAMMA=set:2.0")
