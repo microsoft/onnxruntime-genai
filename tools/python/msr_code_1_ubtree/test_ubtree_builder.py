@@ -33,7 +33,6 @@ from build_packages_ubtree import (  # noqa: E402
     inspect_target_package,
     link_onnx_with_external_data,
     main,
-    make_ubtree_dflash2_config_section,
     paged_block_size,
     require_text_only_target,
     require_tree_target,
@@ -228,11 +227,6 @@ def test_config_helpers() -> None:
     del unbound["model"]["decoder"]["inputs"]["tree_parent_ids"]
     with pytest.raises(ValueError, match="tree_parent_ids"):
         require_tree_target_config(unbound)
-
-    sec = make_ubtree_dflash2_config_section("ubtree.onnx", [], tree_budget=15, tree_budget_mb=7)
-    assert sec["is_ubtree"] is True
-    assert sec["tree_budget"] == 15
-    assert sec["tree_budget_multibatch"] == 7
 
 
 def _save_external(model: onnx.ModelProto, path: Path, data_name: str) -> None:
@@ -489,6 +483,11 @@ def test_int4_package_adopts_lm_head_from_config_named_graphs(tmp_path) -> None:
     assert cfg["engine"]["dynamic_batching"]["prefix_caching"] is False
     dflash2 = cfg["model"]["dflash2"]
     assert dflash2["filename"] == "ubtree.onnx"
+    assert dflash2["is_ubtree"] is True
+    assert (dflash2["block_size"], dflash2["num_hidden_layers"], dflash2["selector_top_k"]) == (4, 1, 8)
+    assert dflash2["aux_hidden_state_layers"] == [2, 4]
+    assert dflash2["tree_budget"] == dflash2["tree_budget_multibatch"] == 7
+    assert cfg["speculative"]["max_draft_tokens"] == 7
     head = _lm_head_node(dst / "ubtree.onnx")
     assert head.op_type == "MatMulNBits"
     assert list(head.input[1:]) == ["lm_head.MatMul.weight_Q4", "lm_head.MatMul.weight_scales"]
@@ -682,6 +681,24 @@ def test_exl3_package_adopts_matmul_packed_head_per_decoder_dtype(tmp_path) -> N
     assert _matching_profiles(cfg["runtime_profiles"], 34 * GIB) == ["30-to-less-than-40-gib"]
 
 
+@pytest.mark.parametrize(
+    "decoder_overlay, field",
+    [({"filename": "model_32g.onnx"}, "filename"), ({"session_options": {"offload": "required"}}, "session_options")],
+)
+def test_batch4_rejects_displacing_int4_decoder_overrides(tmp_path, decoder_overlay, field):
+    source = tmp_path / "source"
+    _write_target_package(
+        source,
+        decoders=(("model.onnx", TensorProto.FLOAT16), ("model_32g.onnx", TensorProto.FLOAT16)),
+        profiles=[
+            _tier("32-to-less-than-40-gib", 32 * GIB, 40 * GIB - 1, model={"decoder": decoder_overlay}),
+        ],
+    )
+    target = inspect_target_package(source)
+    with pytest.raises(ValueError, match=rf"32-to-less-than-40-gib.*displace model\.decoder\.{field}"):
+        update_runtime_profiles(copy.deepcopy(target.cfg), target, target.drafter_names(), INT4_VARIANT)
+
+
 def test_target_with_generated_drafter_name_is_rejected(tmp_path) -> None:
     src = tmp_path / "src"
     _write_target_package(src, decoders=(("ubtree.onnx", TensorProto.FLOAT16),))
@@ -789,7 +806,7 @@ def test_batch4_tier_auto_selects_on_32_gib_devices() -> None:
         {"id": "igpu", "eligibility": {"minimum_total_device_memory_bytes": 0, "is_integrated": True}},
     ]
     batch4 = _tier(BATCH4_PROFILE_ID, 30 * GIB, 34 * GIB - 1)
-    insert_memory_tier(profiles, batch4)
+    insert_memory_tier(profiles, batch4, {})
     for total in (32 * GIB, RTX_5090_TOTAL_BYTES, 30 * GIB, 34 * GIB - 1):
         assert _matching_profiles(profiles, total) == [BATCH4_PROFILE_ID]
     assert _matching_profiles(profiles, 30 * GIB - 1) == ["24-to-less-than-32-gib"]
@@ -797,9 +814,9 @@ def test_batch4_tier_auto_selects_on_32_gib_devices() -> None:
     assert _matching_profiles(profiles, 32 * GIB, integrated=True) == ["igpu"]
 
     with pytest.raises(ValueError, match="cannot make room"):
-        insert_memory_tier([_tier("inner", 31 * GIB, 33 * GIB)], copy.deepcopy(batch4))
+        insert_memory_tier([_tier("inner", 31 * GIB, 33 * GIB)], copy.deepcopy(batch4), {})
     with pytest.raises(ValueError, match="cannot make room"):
-        insert_memory_tier([_tier("outer", 16 * GIB, 64 * GIB)], copy.deepcopy(batch4))
+        insert_memory_tier([_tier("outer", 16 * GIB, 64 * GIB)], copy.deepcopy(batch4), {})
 
 
 def test_link_onnx_with_external_data_copies_sidecars(tmp_path) -> None:
