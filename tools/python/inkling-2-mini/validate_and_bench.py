@@ -4,6 +4,9 @@
 """
 End-to-end validation, MMLU-Pro accuracy evaluation, prefill/decode benchmarking,
 and ORT op-level profiling for Inkling-2-Mini ONNX packages on CUDA Plugin EP.
+
+Run `dflash2-parity --model PACKAGE --prompt TEXT` on an EXL3 DFlash2 package
+to compare greedy decoding on its base decoder and each distinct profile decoder.
 """
 
 from __future__ import annotations
@@ -482,8 +485,12 @@ def prepare_model_config(
     has_profiles = bool(raw_doc.get("runtime_profiles"))
     extra_doc = json.loads(extra_overlay) if extra_overlay else {}
     disable_profiles = "runtime_profiles" in extra_doc and not extra_doc["runtime_profiles"]
+    profile_sets_drafter = disable_drafter and any(
+        "filename" in rp.get("overlay", {}).get("model", {}).get("dflash2", {})
+        for rp in raw_doc.get("runtime_profiles", [])
+    )
     needs_profile_patch = has_profiles and (
-        disable_profiles or (spec is not None and not disable_drafter) or num_blocks is not None
+        disable_profiles or profile_sets_drafter or (spec is not None and not disable_drafter) or num_blocks is not None
     )
 
     with contextlib.ExitStack() as stack:
@@ -496,6 +503,8 @@ def prepare_model_config(
             else:
                 for rp in patched.get("runtime_profiles", []):
                     ov_rp = rp.setdefault("overlay", {})
+                    if profile_sets_drafter:
+                        ov_rp.get("model", {}).get("dflash2", {}).pop("filename", None)
                     if spec is not None and not disable_drafter:
                         ov_rp.setdefault("speculative", {})["max_draft_tokens"] = int(spec)
                     if num_blocks is not None:
@@ -987,6 +996,62 @@ def make_bench_prompt(tokenizer: Any, all_rows: list[dict[str, Any]], tpl: str, 
     return ids
 
 
+def check_greedy_parity(decoder: str, target_only: list[int], dflash2: list[int]) -> None:
+    for i in range(max(len(target_only), len(dflash2))):
+        baseline = target_only[i] if i < len(target_only) else "<end>"
+        speculative = dflash2[i] if i < len(dflash2) else "<end>"
+        if baseline != speculative:
+            raise RuntimeError(f"{decoder}: first mismatch at generated token {i + 1}: {baseline} vs {speculative}")
+    if not target_only:
+        raise RuntimeError(f"{decoder}: neither run emitted tokens")
+
+
+def cmd_dflash2_parity(args: argparse.Namespace) -> None:
+    import onnxruntime_genai as og
+
+    if args.generate < 2:
+        raise ValueError("DFlash2 parity needs at least two generated tokens")
+    safe_register_cuda_plugin(og, args.plugin)
+    cfg = json.loads((Path(args.model) / "genai_config.json").read_text(encoding="utf-8"))
+    base_decoder = cfg["model"]["decoder"]["filename"]
+    decoders = {base_decoder: "none"}
+    for profile in cfg.get("runtime_profiles", []):
+        model = profile.get("overlay", {}).get("model", {})
+        decoders.setdefault(model.get("decoder", {}).get("filename", base_decoder), profile["id"])
+
+    profile_env = "ORTGENAI_ENABLE_RUNTIME_PROFILE"
+    previous_profile = os.environ.get(profile_env)
+    try:
+        for decoder, profile_id in decoders.items():
+            os.environ[profile_env] = profile_id
+            prompt_ids = None
+            target_only = []
+            for use_spec in (False, True):
+                with prepare_model_config(og, args.model, disable_drafter=not use_spec) as config:
+                    model = og.Model(config)
+                    clear_cuda_last_error()
+                    if prompt_ids is None:
+                        prompt_ids = list(og.Tokenizer(model).encode(args.prompt))
+                    engine = og.Engine(model)
+                    result = run_engine_single(engine, og, prompt_ids, args.generate, use_spec)
+                    if use_spec:
+                        check_greedy_parity(decoder, target_only, result["generated"])
+                        if len(target_only) < 2:
+                            raise RuntimeError(f"{decoder}: prompt ended before DFlash2 could run")
+                        _validate_spec_run(decoder, result, dict(engine.get_speculative_stats()))
+                    else:
+                        if engine.get_speculative_stats()["rounds"]:
+                            raise RuntimeError(f"{decoder}: target-only run unexpectedly used speculation")
+                        target_only = result["generated"]
+                    del engine, model
+            print(f"{decoder} ({profile_id}): matched {len(target_only)} greedy tokens")
+    finally:
+        if previous_profile is None:
+            os.environ.pop(profile_env, None)
+        else:
+            os.environ[profile_env] = previous_profile
+
+
 def cmd_bench(args: argparse.Namespace) -> None:
     import onnxruntime_genai as og
 
@@ -1189,6 +1254,11 @@ def main() -> None:
     p_bench.add_argument("--overlay", default="")
     p_bench.add_argument("--out", default="")
 
+    p_parity = sub.add_parser("dflash2-parity", help="Compare greedy tokens for each configured decoder")
+    p_parity.add_argument("--model", required=True, help="Exported Inkling EXL3 DFlash2 package directory")
+    p_parity.add_argument("--prompt", required=True)
+    p_parity.add_argument("--generate", type=int, default=64)
+
     p_prof = sub.add_parser("profile")
     p_prof.add_argument("--model", required=True)
     p_prof.add_argument("--prompts-source", required=True, help="Path to JSONL prompts file")
@@ -1205,6 +1275,8 @@ def main() -> None:
         cmd_mmlu(args)
     elif args.cmd == "bench":
         cmd_bench(args)
+    elif args.cmd == "dflash2-parity":
+        cmd_dflash2_parity(args)
     elif args.cmd == "profile":
         cmd_profile(args)
 
