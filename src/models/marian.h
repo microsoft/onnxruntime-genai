@@ -84,6 +84,7 @@ struct MarianState : State {
   MarianState& operator=(const MarianState&) = delete;
   DeviceSpan<float> Run(int current_length, DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> next_indices) override;
   OrtValue* GetOutput(const char* name) override;
+  bool SupportsRewind() const override { return false; }
 
  private:
   const MarianModel& model_;
