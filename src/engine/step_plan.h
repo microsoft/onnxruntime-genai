@@ -36,6 +36,7 @@ struct StepCapacityDeferredError : std::runtime_error {
 inline constexpr size_t kMaxDraftTokensPerStep = 31;
 inline constexpr size_t kMaxLinearDraftTokensPerStep = 7;
 inline constexpr size_t kMaxGeneratedTokensPerStep = kMaxDraftTokensPerStep + 1;
+inline constexpr size_t kMaxGrammarCommitTokensPerStep = kMaxLinearDraftTokensPerStep + 1;
 
 // Model-specific verification ceiling used to size persistent per-step buffers and reservations,
 // so models without tree verification do not pay for the 32-token tree ceiling.

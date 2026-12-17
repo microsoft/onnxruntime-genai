@@ -457,7 +457,7 @@ struct Request : std::enable_shared_from_this<Request>,
   RequestStepResult StageGenerationForTransaction(
       const RequestStepPlan& plan);
   RequestStepResult StageDraftCompletionForTransaction();
-  // Stages up to kMaxGeneratedTokensPerStep more of the forced span instead of sampling.
+  // Stages up to kMaxGrammarCommitTokensPerStep more of the forced span instead of sampling.
   // Only valid when PublishesForcedTokens() holds for this step.
   RequestStepResult StageForcedTokensForTransaction();
   void RestoreStateForTransaction();
@@ -757,7 +757,7 @@ struct Request : std::enable_shared_from_this<Request>,
   // advances it.
   size_t evaluated_draft_count_{};
   // The forced span: tokens the turn's grammar forced after its last sampled token. The grammar
-  // cursor is already past all of it, but a step publishes at most kMaxGeneratedTokensPerStep tokens,
+  // cursor is already past all of it, but a step publishes at most kMaxGrammarCommitTokensPerStep tokens,
   // so the unpublished rest stays private here and the Request samples nothing until it is empty. A
   // step stages the staged_forced_token_count_ tokens after the first published_forced_token_count_,
   // which CommitStep() appends to tokens_host_ and Search already holds. Cleared once fully published
