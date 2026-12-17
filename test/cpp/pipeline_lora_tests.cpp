@@ -188,19 +188,31 @@ TEST(PipelineLoraTests, SupportsRequiredLoraInputsWithoutDefaultInitializers) {
   EXPECT_EQ(RunTwoStepsAndGetLastToken(*model, adapters.get(), "shift_to_3"), 3);
 }
 
-TEST(PipelineLoraTests, SkipsStagesWithPresetAndUserExtraInputs) {
+TEST(PipelineLoraTests, SkipsUnboundExtraInputStageAndForwardsExtraInputsAcrossSessionReset) {
+  // lm_head_with_extra_inputs.onnx declares required preset inputs (num_logits_to_keep, onnx::Neg_67,
+  // onnx::Neg_68) and caller-supplied custom_extra (listed in lm_head.inputs so RunPipeline forwards them),
+  // plus unbound_graph_input and unrelated_optional_init omitted from lm_head.inputs:
+  //   - SetActiveAdapter must inspect actual adapter parameter names and skip lm_head despite its unbound inputs.
+  //   - PresetExtraInputs binds 0 for all three preset inputs so preset_scale = 0 + 0 + 0 + 1 = 1.
+  //   - shift_to_3 contributes [0, 0, 0, 20, 15, 0, 0, 0] on context and iterator, while custom_extra
+  //     contributes [0, 0, 0, 0, 8, 0, 0, 0] on lm_head, selecting token 4 (15 + 8 = 23) across two
+  //     full prompt+decode lifecycles (after iterator unloads context via reset_session_idx=1).
   auto config = OgaConfig::Create(kPipelineLoraModelDir);
   config->ClearProviders();
-  // lm_head_with_extra_inputs.onnx declares preset (num_logits_to_keep, onnx::Neg_67), caller-supplied
-  // (custom_extra), and unrelated overridable-initializer (unrelated_optional_init) inputs omitted from
-  // lm_head.inputs. Stage matching must inspect actual adapter parameter names so lm_head is not given lora_delta.
   config->Overlay(R"({
     "model": {
       "decoder": {
         "pipeline": [
           {
             "lm_head": {
-              "filename": "lm_head_with_extra_inputs.onnx"
+              "filename": "lm_head_with_extra_inputs.onnx",
+              "inputs": [
+                "hidden_out",
+                "num_logits_to_keep",
+                "onnx::Neg_67",
+                "onnx::Neg_68",
+                "custom_extra"
+              ]
             }
           }
         ]
@@ -208,26 +220,34 @@ TEST(PipelineLoraTests, SkipsStagesWithPresetAndUserExtraInputs) {
     }
   })");
   auto model = OgaModel::Create(*config);
-
   auto adapters = OgaAdapters::Create(*model);
   adapters->LoadAdapter(kAdapterToken3Path, "shift_to_3");
 
-  auto params = OgaGeneratorParams::Create(*model);
-  params->SetSearchOption("max_length", 6);
-  params->SetSearchOptionBool("do_sample", false);
+  std::array<float, 8> extra_vals{0.0f, 0.0f, 0.0f, 0.0f, 8.0f, 0.0f, 0.0f, 0.0f};
+  const std::array<int64_t, 1> extra_shape{static_cast<int64_t>(extra_vals.size())};
+  auto extra_tensor =
+      OgaTensor::Create(extra_vals.data(), extra_shape.data(), extra_shape.size(), OgaElementType_float32);
 
-  auto generator = OgaGenerator::Create(*model, *params);
-  float extra_val = 1.0f;
-  const std::array<int64_t, 1> extra_shape{1};
-  auto extra_tensor = OgaTensor::Create(&extra_val, extra_shape.data(), extra_shape.size(), OgaElementType_float32);
-  generator->SetModelInput("custom_extra", *extra_tensor);
-  generator->SetActiveAdapter(*adapters, "shift_to_3");
+  for (int iteration = 0; iteration < 2; ++iteration) {
+    SCOPED_TRACE(iteration);
+    auto params = OgaGeneratorParams::Create(*model);
+    params->SetSearchOption("max_length", 6);
+    params->SetSearchOptionBool("do_sample", false);
 
-  const std::array<int32_t, 2> prompt{0, 2};
-  generator->AppendTokens(prompt.data(), prompt.size());
-  generator->GenerateNextToken();
-  ASSERT_EQ(generator->GetSequenceCount(0), 3u);
-  EXPECT_EQ(generator->GetSequenceData(0)[2], 3);
+    auto generator = OgaGenerator::Create(*model, *params);
+    generator->SetModelInput("custom_extra", *extra_tensor);
+    generator->SetActiveAdapter(*adapters, "shift_to_3");
+
+    const std::array<int32_t, 2> prompt{0, 2};
+    generator->AppendTokens(prompt.data(), prompt.size());
+    generator->GenerateNextToken();
+    ASSERT_EQ(generator->GetSequenceCount(0), 3u);
+    EXPECT_EQ(generator->GetSequenceData(0)[2], 4);
+
+    generator->GenerateNextToken();
+    ASSERT_EQ(generator->GetSequenceCount(0), 4u);
+    EXPECT_EQ(generator->GetSequenceData(0)[3], 4);
+  }
 }
 
 TEST(PipelineLoraTests, RejectsPartialAdapterParameterOverlapAcrossStages) {

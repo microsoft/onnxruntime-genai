@@ -84,22 +84,39 @@ def _make_transformer_model(*, include_default_initializer: bool) -> onnx.ModelP
 def _make_lm_head_model(*, include_extra_inputs: bool = False) -> onnx.ModelProto:
     inputs = [helper.make_tensor_value_info("hidden_out", TensorProto.FLOAT, ["batch", "seq", HIDDEN_SIZE])]
     initializers = []
+    nodes = []
     if include_extra_inputs:
         inputs.extend(
             [
                 helper.make_tensor_value_info("num_logits_to_keep", TensorProto.INT64, [1]),
                 helper.make_tensor_value_info("onnx::Neg_67", TensorProto.INT64, [1]),
                 helper.make_tensor_value_info("onnx::Neg_68", TensorProto.INT64, [1]),
-                helper.make_tensor_value_info("custom_extra", TensorProto.FLOAT, [1]),
+                helper.make_tensor_value_info("custom_extra", TensorProto.FLOAT, [VOCAB_SIZE]),
+                helper.make_tensor_value_info("unbound_graph_input", TensorProto.FLOAT, [1]),
                 helper.make_tensor_value_info("unrelated_optional_init", TensorProto.FLOAT, [1]),
             ]
         )
-        initializers.append(
-            numpy_helper.from_array(np.array([0.0], dtype=np.float32), name="unrelated_optional_init")
+        initializers.extend(
+            [
+                numpy_helper.from_array(np.array([1], dtype=np.int64), name="one_i64"),
+                numpy_helper.from_array(np.array([0.0], dtype=np.float32), name="unrelated_optional_init"),
+            ]
         )
+        nodes.extend(
+            [
+                helper.make_node("Add", ["num_logits_to_keep", "onnx::Neg_67"], ["preset_sum_0"]),
+                helper.make_node("Add", ["preset_sum_0", "onnx::Neg_68"], ["preset_sum"]),
+                helper.make_node("Add", ["preset_sum", "one_i64"], ["preset_scale_i64"]),
+                helper.make_node("Cast", ["preset_scale_i64"], ["preset_scale"], to=TensorProto.FLOAT),
+                helper.make_node("Mul", ["custom_extra", "preset_scale"], ["scaled_custom"]),
+                helper.make_node("Add", ["hidden_out", "scaled_custom"], ["logits_plus_custom"]),
+                helper.make_node("Add", ["logits_plus_custom", "unrelated_optional_init"], ["logits"]),
+            ]
+        )
+    else:
+        nodes.append(helper.make_node("Identity", ["hidden_out"], ["logits"]))
     logits = helper.make_tensor_value_info("logits", TensorProto.FLOAT, ["batch", "seq", VOCAB_SIZE])
-    node = helper.make_node("Identity", ["hidden_out"], ["logits"])
-    graph = helper.make_graph([node], "lm_head", inputs, [logits], initializers)
+    graph = helper.make_graph(nodes, "lm_head", inputs, [logits], initializers)
     model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=8)
     onnx.checker.check_model(model)
     return model

@@ -1,55 +1,68 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <type_traits>
+#include <vector>
 
 #include "generator/generators.h"
 #include "models/io/adapters.h"
+#include "models/model.h"
 
 namespace Generators {
 
 namespace {
 
 // Reads parameter names from an ORT .onnx_adapter FlatBuffer ("TORT", schema onnxruntime.adapters.Adapter)
-// by seeking only table/vtable headers and name strings without reading raw tensor payloads.
+// using a 64 KiB sliding read window over table/vtable headers and name strings without reading full tensor payloads.
 class AdapterFlatBufferMetadataReader {
  public:
   static std::unordered_set<std::string> ReadParameterNames(const std::filesystem::path& file_path) {
-    std::ifstream stream(file_path, std::ios::binary | std::ios::ate);
-    if (!stream) {
+    AdapterFlatBufferMetadataReader reader{file_path};
+    return reader.ParseParameterNames();
+  }
+
+ private:
+  static constexpr size_t kWindowBytes = 64 * 1024;
+
+  explicit AdapterFlatBufferMetadataReader(const std::filesystem::path& file_path)
+      : stream_(file_path, std::ios::binary | std::ios::ate), window_(kWindowBytes) {
+    if (!stream_) {
       throw std::runtime_error("Failed to open adapter file: " + file_path.string());
     }
-    const auto end_pos = stream.tellg();
+    const auto end_pos = stream_.tellg();
     if (end_pos < 8) {
       throw std::runtime_error("Invalid adapter file (too small): " + file_path.string());
     }
-    const uint64_t file_size = static_cast<uint64_t>(end_pos);
+    file_size_ = static_cast<uint64_t>(end_pos);
+  }
 
+  std::unordered_set<std::string> ParseParameterNames() {
     char identifier[4]{};
-    ReadBytes(stream, file_size, 4, identifier, sizeof(identifier));
+    ReadBytes(4, identifier, sizeof(identifier));
     if (std::memcmp(identifier, "TORT", 4) != 0) {
-      throw std::runtime_error("Invalid adapter file identifier: " + file_path.string());
+      throw std::runtime_error("Invalid adapter file identifier.");
     }
 
-    const uint32_t root_table_pos = ReadScalar<uint32_t>(stream, file_size, 0);
+    const uint32_t root_table_pos = ReadScalar<uint32_t>(0);
     // Adapter.parameters is field index 3 (after format_version, adapter_version, model_version).
-    const uint16_t params_field_rel = ReadTableFieldOffset(stream, file_size, root_table_pos, /*field_index=*/3);
+    const uint16_t params_field_rel = ReadTableFieldOffset(root_table_pos, /*field_index=*/3);
     if (params_field_rel == 0) {
       return {};
     }
 
-    const uint64_t params_field_pos = AddChecked(root_table_pos, params_field_rel, file_size);
-    const uint32_t params_vec_uoffset = ReadScalar<uint32_t>(stream, file_size, params_field_pos);
-    const uint64_t params_vec_pos = AddChecked(params_field_pos, params_vec_uoffset, file_size);
-    const uint32_t num_params = ReadScalar<uint32_t>(stream, file_size, params_vec_pos);
+    const uint64_t params_field_pos = AddChecked(root_table_pos, params_field_rel);
+    const uint32_t params_vec_uoffset = ReadScalar<uint32_t>(params_field_pos);
+    const uint64_t params_vec_pos = AddChecked(params_field_pos, params_vec_uoffset);
+    const uint32_t num_params = ReadScalar<uint32_t>(params_vec_pos);
 
-    const uint64_t vec_items_pos = AddChecked(params_vec_pos, 4, file_size);
+    const uint64_t vec_items_pos = AddChecked(params_vec_pos, 4);
     const uint64_t vec_bytes = static_cast<uint64_t>(num_params) * sizeof(uint32_t);
-    if (vec_bytes > file_size - vec_items_pos) {
+    if (vec_bytes > file_size_ - vec_items_pos) {
       throw std::runtime_error("Corrupt adapter parameter vector bounds.");
     }
 
@@ -57,93 +70,118 @@ class AdapterFlatBufferMetadataReader {
     names.reserve(num_params);
     for (uint32_t i = 0; i < num_params; ++i) {
       const uint64_t elem_offset_pos = vec_items_pos + static_cast<uint64_t>(i) * sizeof(uint32_t);
-      const uint32_t param_uoffset = ReadScalar<uint32_t>(stream, file_size, elem_offset_pos);
-      const uint64_t param_table_pos = AddChecked(elem_offset_pos, param_uoffset, file_size);
+      const uint32_t param_uoffset = ReadScalar<uint32_t>(elem_offset_pos);
+      const uint64_t param_table_pos = AddChecked(elem_offset_pos, param_uoffset);
 
       // Parameter.name is field index 0.
-      const uint16_t name_field_rel = ReadTableFieldOffset(stream, file_size, param_table_pos, /*field_index=*/0);
+      const uint16_t name_field_rel = ReadTableFieldOffset(param_table_pos, /*field_index=*/0);
       if (name_field_rel == 0) {
         continue;
       }
-      const uint64_t name_field_pos = AddChecked(param_table_pos, name_field_rel, file_size);
-      const uint32_t str_uoffset = ReadScalar<uint32_t>(stream, file_size, name_field_pos);
-      const uint64_t str_pos = AddChecked(name_field_pos, str_uoffset, file_size);
-      const uint32_t str_len = ReadScalar<uint32_t>(stream, file_size, str_pos);
-      const uint64_t str_chars_pos = AddChecked(str_pos, 4, file_size);
+      const uint64_t name_field_pos = AddChecked(param_table_pos, name_field_rel);
+      const uint32_t str_uoffset = ReadScalar<uint32_t>(name_field_pos);
+      const uint64_t str_pos = AddChecked(name_field_pos, str_uoffset);
+      const uint32_t str_len = ReadScalar<uint32_t>(str_pos);
+      const uint64_t str_chars_pos = AddChecked(str_pos, 4);
 
       std::string name(str_len, '\0');
       if (str_len > 0) {
-        ReadBytes(stream, file_size, str_chars_pos, name.data(), str_len);
+        ReadBytes(str_chars_pos, name.data(), str_len);
       }
       names.insert(std::move(name));
     }
     return names;
   }
 
- private:
-  static uint64_t AddChecked(uint64_t base, uint64_t delta, uint64_t file_size) {
-    if (base > file_size || delta > file_size - base) {
+  uint64_t AddChecked(uint64_t base, uint64_t delta) const {
+    if (base > file_size_ || delta > file_size_ - base) {
       throw std::runtime_error("Corrupt adapter FlatBuffer offset.");
     }
     return base + delta;
   }
 
-  static void ReadBytes(std::ifstream& stream, uint64_t file_size, uint64_t pos, char* dest, size_t count) {
-    if (pos > file_size || count > file_size - pos) {
+  void ReadBytes(uint64_t pos, char* dest, size_t count) {
+    if (pos > file_size_ || count > file_size_ - pos) {
       throw std::runtime_error("Corrupt adapter FlatBuffer read bounds.");
     }
-    stream.seekg(static_cast<std::streamoff>(pos), std::ios::beg);
-    stream.read(dest, static_cast<std::streamsize>(count));
-    if (!stream || static_cast<size_t>(stream.gcount()) != count) {
+    if (count == 0) {
+      return;
+    }
+    if (window_len_ > 0 && pos >= window_pos_ && pos - window_pos_ <= window_len_ &&
+        count <= window_len_ - static_cast<size_t>(pos - window_pos_)) {
+      std::memcpy(dest, window_.data() + static_cast<size_t>(pos - window_pos_), count);
+      return;
+    }
+    if (count > window_.size()) {
+      stream_.seekg(static_cast<std::streamoff>(pos), std::ios::beg);
+      stream_.read(dest, static_cast<std::streamsize>(count));
+      if (!stream_ || static_cast<size_t>(stream_.gcount()) != count) {
+        throw std::runtime_error("Failed reading adapter FlatBuffer metadata.");
+      }
+      return;
+    }
+    const size_t to_read = static_cast<size_t>(std::min<uint64_t>(window_.size(), file_size_ - pos));
+    stream_.seekg(static_cast<std::streamoff>(pos), std::ios::beg);
+    stream_.read(window_.data(), static_cast<std::streamsize>(to_read));
+    if (!stream_ || static_cast<size_t>(stream_.gcount()) != to_read) {
       throw std::runtime_error("Failed reading adapter FlatBuffer metadata.");
     }
+    window_pos_ = pos;
+    window_len_ = to_read;
+    std::memcpy(dest, window_.data(), count);
   }
 
   template <typename T>
-  static T ReadScalar(std::ifstream& stream, uint64_t file_size, uint64_t pos) {
+  T ReadScalar(uint64_t pos) {
     static_assert(std::is_integral_v<T> && (sizeof(T) == 2 || sizeof(T) == 4));
-    using UnsignedT = std::make_unsigned_t<T>;
     char buf[sizeof(T)]{};
-    ReadBytes(stream, file_size, pos, buf, sizeof(T));
-    UnsignedT raw = 0;
+    ReadBytes(pos, buf, sizeof(T));
+    uint32_t raw = 0;
     for (size_t i = 0; i < sizeof(T); ++i) {
-      raw |= static_cast<UnsignedT>(static_cast<uint8_t>(buf[i])) << (i * 8);
+      raw |= static_cast<uint32_t>(static_cast<uint8_t>(buf[i])) << (i * 8);
     }
     return static_cast<T>(raw);
   }
 
-  static uint16_t ReadTableFieldOffset(std::ifstream& stream, uint64_t file_size,
-                                       uint64_t table_pos, uint16_t field_index) {
-    const int32_t vtable_soffset = ReadScalar<int32_t>(stream, file_size, table_pos);
+  uint16_t ReadTableFieldOffset(uint64_t table_pos, uint16_t field_index) {
+    const int32_t vtable_soffset = ReadScalar<int32_t>(table_pos);
     const int64_t vtable_pos_signed = static_cast<int64_t>(table_pos) - static_cast<int64_t>(vtable_soffset);
-    if (vtable_pos_signed < 0 || static_cast<uint64_t>(vtable_pos_signed) > file_size) {
+    if (vtable_pos_signed < 0 || static_cast<uint64_t>(vtable_pos_signed) > file_size_) {
       throw std::runtime_error("Corrupt adapter FlatBuffer vtable offset.");
     }
     const uint64_t vtable_pos = static_cast<uint64_t>(vtable_pos_signed);
-    const uint16_t vtable_size = ReadScalar<uint16_t>(stream, file_size, vtable_pos);
-    if (vtable_size < 4 || vtable_size > file_size - vtable_pos) {
+    const uint16_t vtable_size = ReadScalar<uint16_t>(vtable_pos);
+    if (vtable_size < 4 || vtable_size > file_size_ - vtable_pos) {
       throw std::runtime_error("Corrupt adapter FlatBuffer vtable size.");
     }
     const uint64_t slot_offset = 4 + static_cast<uint64_t>(field_index) * sizeof(uint16_t);
     if (slot_offset + sizeof(uint16_t) > vtable_size) {
       return 0;
     }
-    const uint16_t field_rel = ReadScalar<uint16_t>(stream, file_size, vtable_pos + slot_offset);
-    if (field_rel != 0 && field_rel > file_size - table_pos) {
+    const uint16_t field_rel = ReadScalar<uint16_t>(vtable_pos + slot_offset);
+    if (field_rel != 0 && field_rel > file_size_ - table_pos) {
       throw std::runtime_error("Corrupt adapter FlatBuffer field offset.");
     }
     return field_rel;
   }
+
+  std::ifstream stream_;
+  uint64_t file_size_{0};
+  std::vector<char> window_;
+  uint64_t window_pos_{0};
+  size_t window_len_{0};
 };
 
 }  // namespace
 
-Adapter::Adapter(const char* adapter_file_path)
+Adapter::Adapter(const char* adapter_file_path, bool collect_parameter_names)
     // Keep adapter parameters CPU-backed so ORT copies them through the session's
     // data transfer manager, which supports both plugin and provider-bridge EPs.
     : adapter_{OrtLoraAdapter::Create(fs::path(adapter_file_path).c_str())},
-      parameter_names_{AdapterFlatBufferMetadataReader::ReadParameterNames(
-          std::filesystem::path{fs::path(adapter_file_path).c_str()})} {}
+      parameter_names_{collect_parameter_names
+                           ? AdapterFlatBufferMetadataReader::ReadParameterNames(
+                                 std::filesystem::path{fs::path(adapter_file_path).c_str()})
+                           : std::unordered_set<std::string>{}} {}
 
 const OrtLoraAdapter* Adapter::AcquireRef() {
   // Private; only callable by Adapters (friend), which holds Adapters::mutex_
@@ -168,7 +206,9 @@ int32_t Adapter::RefCount() const {
   return ref_count_;
 }
 
-Adapters::Adapters(const Model*) {}
+Adapters::Adapters(const Model* model)
+    : collect_parameter_names_{model != nullptr && model->config_ != nullptr &&
+                               !model->config_->model.decoder.pipeline.empty()} {}
 
 void Adapters::LoadAdapter(const char* adapter_file_path, const std::string& adapter_name) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -176,7 +216,7 @@ void Adapters::LoadAdapter(const char* adapter_file_path, const std::string& ada
     throw std::runtime_error("Adapter already loaded: " + std::string{adapter_name});
   }
 
-  adapters_.emplace(adapter_name, std::make_unique<Adapter>(adapter_file_path));
+  adapters_.emplace(adapter_name, std::make_unique<Adapter>(adapter_file_path, collect_parameter_names_));
 }
 
 void Adapters::UnloadAdapter(const std::string& adapter_name) {
@@ -229,6 +269,9 @@ const OrtLoraAdapter* Adapters::GetAdapter(const std::string& adapter_name) cons
 
 std::pair<const OrtLoraAdapter*, std::unordered_set<std::string>> Adapters::AcquireAdapterWithParameterNames(
     const std::string& adapter_name) {
+  if (!collect_parameter_names_) {
+    throw std::runtime_error("Adapter parameter metadata was not collected for a non-pipeline model.");
+  }
   std::lock_guard<std::mutex> lock(mutex_);
   auto adapter = adapters_.find(adapter_name);
   if (adapter == adapters_.end()) {
