@@ -5,12 +5,17 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <exception>
 #include <limits>
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
 #include <utility>
+
+#if defined(__APPLE__) && defined(__aarch64__)
+#include <dispatch/dispatch.h>
+#endif
 
 #include "generator/generators.h"
 #include "../models/model.h"
@@ -22,6 +27,19 @@ namespace Generators {
 namespace {
 
 using StateGroupKind = Config::Model::Decoder::StateGroupKind;
+
+constexpr size_t kMinParallelCpuReplayDescriptors = 16;
+
+#if defined(__APPLE__) && defined(__aarch64__)
+struct DispatchGroupGuard {
+  dispatch_group_t group{};
+  ~DispatchGroupGuard() {
+    if (group) {
+      dispatch_release(group);
+    }
+  }
+};
+#endif
 
 class FixedStateCheckpointCaptureError final
     : public std::exception,
@@ -114,6 +132,120 @@ void ValidateFixedStateUpdateElementSize(
     throw std::runtime_error(
         "PLE snapshot state_update supports only 2-byte, 4-byte and 8-byte elements.");
   }
+}
+
+bool CanParallelizeFixedStateCpuReplay(
+    const DeviceInterface* device, std::span<const StateUpdateReplayDesc> descriptors) {
+  if (device != GetDeviceInterface(DeviceType::CPU) ||
+      descriptors.size() < kMinParallelCpuReplayDescriptors) {
+    return false;
+  }
+  struct ByteRange {
+    uintptr_t begin;
+    uintptr_t end;
+  };
+  const auto to_byte_range = [](const auto& device_span, ByteRange& out) -> bool {
+    if (!device_span.BackingBuffer() || device_span.empty()) {
+      return false;
+    }
+    const auto span = device_span.Span();
+    if (span.data() == nullptr || span.empty()) {
+      return false;
+    }
+    const auto begin = reinterpret_cast<uintptr_t>(span.data());
+    const auto size = span.size();
+    if (size > std::numeric_limits<uintptr_t>::max() - begin) {
+      return false;
+    }
+    out = ByteRange{begin, begin + size};
+    return true;
+  };
+  std::vector<ByteRange> destinations;
+  destinations.reserve(descriptors.size());
+  for (const auto& desc : descriptors) {
+    if (desc.kind != StateUpdateReplayKind::GatedDeltaNet &&
+        desc.kind != StateUpdateReplayKind::CausalConv) {
+      return false;
+    }
+    ByteRange destination{};
+    if (!to_byte_range(desc.destination_state, destination)) {
+      return false;
+    }
+    destinations.push_back(destination);
+  }
+  std::sort(destinations.begin(), destinations.end(),
+            [](const ByteRange& left, const ByteRange& right) {
+              return left.begin < right.begin;
+            });
+  for (size_t i = 1; i < destinations.size(); ++i) {
+    if (destinations[i].begin < destinations[i - 1].end) {
+      return false;
+    }
+  }
+  const auto overlaps_destination = [&](const ByteRange& read) {
+    const auto it = std::upper_bound(
+        destinations.begin(), destinations.end(), read.begin,
+        [](uintptr_t read_begin, const ByteRange& dst) { return read_begin < dst.end; });
+    return it != destinations.end() && it->begin < read.end;
+  };
+  const auto check_read_span = [&](const DeviceSpan<const uint8_t>& read_span) {
+    ByteRange read{};
+    return to_byte_range(read_span, read) && !overlaps_destination(read);
+  };
+  for (const auto& desc : descriptors) {
+    if (!check_read_span(desc.source_state)) {
+      return false;
+    }
+    if (desc.kind == StateUpdateReplayKind::CausalConv) {
+      if (!check_read_span(desc.value)) {
+        return false;
+      }
+    } else {
+      if (!check_read_span(desc.decay) || !check_read_span(desc.key) ||
+          !check_read_span(desc.delta)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+void ExecuteFixedStateCpuReplay(
+    DeviceInterface& device, std::span<const StateUpdateReplayDesc> descriptors) {
+  if (descriptors.empty()) {
+    return;
+  }
+#if defined(__APPLE__) && defined(__aarch64__)
+  if (CanParallelizeFixedStateCpuReplay(&device, descriptors)) {
+    // CanParallelizeFixedStateCpuReplay verified that every descriptor is GatedDeltaNet or
+    // CausalConv on CPU with pairwise-disjoint destination spans and no destination/read overlap.
+    constexpr size_t kWorkers = 4;
+    struct ParallelReplay {
+      DeviceInterface& device;
+      std::span<const StateUpdateReplayDesc> descriptors;
+      std::array<std::exception_ptr, kWorkers> errors;
+    } replay{device, descriptors, {}};
+    dispatch_apply_f(
+        kWorkers, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &replay,
+        [](void* context, size_t worker) {
+          auto& work = *static_cast<ParallelReplay*>(context);
+          const size_t begin = work.descriptors.size() * worker / kWorkers;
+          const size_t end = work.descriptors.size() * (worker + 1) / kWorkers;
+          try {
+            work.device.ReplayStateUpdates(work.descriptors.data() + begin, end - begin);
+          } catch (...) {
+            work.errors[worker] = std::current_exception();
+          }
+        });
+    for (const auto& error : replay.errors) {
+      if (error) {
+        std::rethrow_exception(error);
+      }
+    }
+    return;
+  }
+#endif
+  device.ReplayStateUpdates(descriptors.data(), descriptors.size());
 }
 
 FixedStateGeometry ValidateFixedStateGeometry(std::string_view input_name,
@@ -325,7 +457,15 @@ struct FixedStatePool::Impl {
     }
   }
 
+  void EnsureNotReplaying() const {
+    if (replay_in_flight) {
+      throw std::logic_error(
+          "Fixed state pool cannot be accessed while overlapped replay is in flight.");
+    }
+  }
+
   void EnsureIdle() const {
+    EnsureNotReplaying();
     if (active_reservation_id != 0) {
       throw std::logic_error(
           "Fixed state pool already has a live reservation.");
@@ -413,25 +553,79 @@ struct FixedStatePool::Impl {
     destination.CopyFrom(source);
   }
 
+  void ExecuteReplay(std::span<const StateUpdateReplayDesc> descriptors) const {
+    ExecuteFixedStateCpuReplay(*device, descriptors);
+  }
+
   // Launches the compact-update replay the last PrepareCommit deferred. Replay only rewrites the
   // banks that commit published, and every later reader of a bank (the next reservation's bindings,
   // gathers, normalization, and checkpoint copies) is issued behind this launch on the same stream.
   // Deferring it from PrepareCommit to the next pool operation lets it run while the host prepares
   // the next step instead of stalling the host right after the verify pass.
   void FlushDeferredReplay() {
+    EnsureNotReplaying();
     if (deferred_replay.empty()) {
       return;
     }
+    auto pending = std::move(deferred_replay);
+    deferred_replay.clear();
     try {
-      device->ReplayStateUpdates(deferred_replay.data(), deferred_replay.size());
+      ExecuteReplay(pending);
     } catch (...) {
       // The replayed banks were already published, so a failed launch leaves visible state
       // unwritten.
-      deferred_replay.clear();
       healthy = false;
       throw;
     }
-    deferred_replay.clear();
+  }
+
+  void ReplayAlongsideDraft(const std::function<void()>& draft) {
+    EnsureNotReplaying();
+    struct ReplayInFlightGuard {
+      bool& flag;
+      ~ReplayInFlightGuard() { flag = false; }
+    };
+    replay_in_flight = true;
+    ReplayInFlightGuard in_flight_guard{replay_in_flight};
+#if defined(__APPLE__) && defined(__aarch64__)
+    if (CanParallelizeFixedStateCpuReplay(device, deferred_replay)) {
+      if (DispatchGroupGuard group{dispatch_group_create()}; group.group) {
+        auto pending = std::move(deferred_replay);
+        deferred_replay.clear();
+        struct AsyncReplay {
+          const Impl& pool;
+          std::span<const StateUpdateReplayDesc> descriptors;
+          std::exception_ptr error;
+        } replay{*this, pending, {}};
+        dispatch_group_async_f(
+            group.group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &replay,
+            [](void* context) {
+              auto& work = *static_cast<AsyncReplay*>(context);
+              try {
+                work.pool.ExecuteReplay(work.descriptors);
+              } catch (...) {
+                work.error = std::current_exception();
+              }
+            });
+        std::exception_ptr draft_error;
+        try {
+          draft();
+        } catch (...) {
+          draft_error = std::current_exception();
+        }
+        dispatch_group_wait(group.group, DISPATCH_TIME_FOREVER);
+        if (replay.error) {
+          healthy = false;
+          std::rethrow_exception(replay.error);
+        }
+        if (draft_error) {
+          std::rethrow_exception(draft_error);
+        }
+        return;
+      }
+    }
+#endif
+    draft();
   }
 
   struct ViewKey {
@@ -606,6 +800,7 @@ struct FixedStatePool::Impl {
   uint64_t next_reservation_id{1};
   uint64_t active_reservation_id{};
   bool healthy{true};
+  bool replay_in_flight{false};
   FixedStateReservation* active_reservation{};
   std::vector<TensorSpec> tensors;
   std::vector<Slot> slots;
@@ -775,6 +970,18 @@ void FixedStateReservation::Commit() {
   PublishCommit();
 }
 
+void FixedStateReservation::ReplayAlongsideDraft(const std::function<void()>& draft) {
+  if (!pool_ || state_ != FixedStateReservationState::Committed) {
+    throw std::logic_error("Overlapped fixed state replay requires a committed reservation.");
+  }
+  // Pin both Impl (persistent banks/device/model) and the reservation's view backing (capture
+  // tensors) on the stack so the GCD replay worker cannot observe freed storage even if `draft()`
+  // destroys the pool or reservation before returning.
+  const std::shared_ptr<FixedStatePool::Impl> keep_impl = pool_->impl_;
+  const auto keep_views = storage_ ? storage_->views : nullptr;
+  keep_impl->ReplayAlongsideDraft(draft);
+}
+
 void FixedStateReservation::Discard() {
   if (state_ == FixedStateReservationState::Committed) {
     throw std::logic_error(
@@ -826,7 +1033,7 @@ size_t FixedStatePool::StateBankBytes(const Model& model, size_t capacity) {
 
 FixedStatePool::FixedStatePool(std::shared_ptr<Model> model, size_t capacity,
                                size_t prefix_checkpoint_capacity)
-    : impl_{std::make_unique<Impl>(std::move(model), capacity,
+    : impl_{std::make_shared<Impl>(std::move(model), capacity,
                                    prefix_checkpoint_capacity)} {
   if (!impl_->model) {
     throw std::invalid_argument("Fixed state pool requires a model.");
@@ -1130,6 +1337,7 @@ FixedStatePool::FixedStatePool(std::shared_ptr<Model> model, size_t capacity,
 }
 
 FixedStatePool::~FixedStatePool() {
+  impl_->owner = nullptr;
   impl_->checkpoint_owner->pool = nullptr;
   // Neutralize a still-live reservation so its accessors stay valid but any further transactional
   // call fails cleanly. Only an in-flight (Reserved/Prepared) reservation is downgraded to Failed;
@@ -1708,7 +1916,7 @@ void FixedStatePool::ValidateRelease(
 
 void FixedStatePool::ReleaseValidated(
     const FixedStateSlotHandle& handle) noexcept {
-  if (!impl_ || impl_->active_reservation_id != 0 ||
+  if (!impl_ || impl_->replay_in_flight || impl_->active_reservation_id != 0 ||
       handle.pool != this ||
       handle.slot >= impl_->slots.size()) {
     std::terminate();
@@ -1778,6 +1986,7 @@ FixedStatePoolSnapshot FixedStatePool::Snapshot() const {
 
 void FixedStatePool::ValidateCommit(
     const FixedStateReservation& reservation) const {
+  impl_->EnsureNotReplaying();
   impl_->EnsureHealthy();
   if (impl_->active_reservation_id != reservation.reservation_id_ ||
       !reservation.storage_) {
