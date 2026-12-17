@@ -37,12 +37,17 @@ struct SpeculativeDecodingState : State {
   DeviceSpan<float> Run(int total_length, DeviceSpan<int32_t>& next_tokens,
                         DeviceSpan<int32_t> next_indices) override;
 
+  bool SupportsRewind() const override;
+  void ValidateRewindTo(size_t index) const override;
   void RewindTo(size_t index) override;
   OrtValue* GetInput(const char* name) override;
   OrtValue* GetOutput(const char* name) override;
   void SetActiveAdapter(Adapters* adapters, const std::string& adapter_name) override;
   void SetRunOption(const char* key, const char* value) override;
   void SetExtraInputs(const std::vector<ExtraInput>& extra_inputs) override;
+  bool SupportsExplicitPrefillLengths() const override;
+  void PreparePrefill(std::optional<ValidTokenRange> valid_range = std::nullopt) override;
+  void PreparePrefillBatch(std::vector<size_t> row_valid_lengths) override;
 
   // Accessors for the strategy layer.
   const SpeculativeDecodingModel& spec_model() const { return model_; }
