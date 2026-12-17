@@ -964,7 +964,7 @@ std::unique_ptr<Qwen4PleTable> Qwen4PleTable::Load(Qwen4Plane& plane, const std:
   try {
     return std::make_unique<Qwen4PleTable>(plane, table_path, root, capacity, staged);
   } catch (const PlePinError& error) {
-    if (!allow_staged_fallback || staged) throw;
+    if (!allow_staged_fallback || staged || !plane.set_ple_host_params || !plane.unset_ple_host_params) throw;
     if (g_log.enabled && g_log.warning) {
       Log("warning") << error.what() << "; retrying with staged PLE reads." << std::endl;
     }
@@ -2012,16 +2012,32 @@ Qwen4FileMapping::Qwen4FileMapping(Qwen4Plane& plane, const std::filesystem::pat
   }
   length_ = static_cast<size_t>(st.st_size);
   void* base = mmap(nullptr, length_, PROT_READ, MAP_SHARED, fd, 0);
-  close(fd);
-  if (base == MAP_FAILED) throw std::runtime_error("qwen4_graph: mmap failed for " + full_path.string());
+  if (base == MAP_FAILED) {
+    close(fd);
+    throw std::runtime_error("qwen4_graph: mmap failed for " + full_path.string());
+  }
   base_ = base;
   if (register_cuda_mapped) {
     try {
       PrepareNumaRange(0, length_);
-      plane_.Check(plane_.host_register(base_, length_, 2 | 8), "cudaHostRegister(weight pool file)");
+      int reg_err = plane_.host_register(base_, length_, 2 | 8);
+      if (reg_err != 0) {
+        // On drivers where cudaDevAttrHostRegisterReadOnlySupported == 0 (e.g. cuda-open 580), registering a
+        // PROT_READ MAP_SHARED mapping fails both with and without cudaHostRegisterReadOnly. Remapping MAP_PRIVATE
+        // with PROT_READ|PROT_WRITE lets cudaHostRegisterMapped succeed without modifying the underlying file.
+        void* rw_base = mmap(nullptr, length_, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+        if (rw_base != MAP_FAILED) {
+          munmap(base_, length_);
+          base_ = rw_base;
+          PrepareNumaRange(0, length_);
+          reg_err = plane_.host_register(base_, length_, 2);
+        }
+      }
+      plane_.Check(reg_err, "cudaHostRegister(weight pool file)");
       registered_ = base_;
       plane_.Check(plane_.host_get_device_pointer(&dev_ptr_, base_, 0), "cudaHostGetDevicePointer(weight pool file)");
     } catch (...) {
+      close(fd);
       if (registered_) plane_.host_unregister(registered_);
       munmap(base_, length_);
       base_ = nullptr;
@@ -2031,6 +2047,7 @@ Qwen4FileMapping::Qwen4FileMapping(Qwen4Plane& plane, const std::filesystem::pat
       throw;
     }
   }
+  close(fd);
 }
 
 void Qwen4FileMapping::PrepareNumaRange(size_t offset, size_t bytes) {

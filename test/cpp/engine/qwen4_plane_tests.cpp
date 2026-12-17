@@ -100,9 +100,11 @@ constexpr const char* kValidPleTable =
 #if !defined(QWEN4_GRAPH_NO_POSIX)
 struct StubPlaneState {
   static inline std::vector<void*> registered_ptrs;
+  static inline std::vector<unsigned> registered_flags;
   static inline std::vector<void*> unregistered_ptrs;
   static inline bool fail_get_device_pointer = false;
   static inline bool fail_second_shard_registration = false;
+  static inline bool fail_readonly_registration = false;
   static inline bool fail_unregister = false;
   static constexpr uintptr_t kDeviceOffset = 0x100000u;
 
@@ -120,9 +122,11 @@ struct StubPlaneState {
 
   static void Reset() {
     registered_ptrs.clear();
+    registered_flags.clear();
     unregistered_ptrs.clear();
     fail_get_device_pointer = false;
     fail_second_shard_registration = false;
+    fail_readonly_registration = false;
     fail_unregister = false;
     gather_calls.clear();
     legacy_gather_calls.clear();
@@ -130,9 +134,11 @@ struct StubPlaneState {
   }
 
   static const char* ErrorString(int) { return "stub error"; }
-  static int HostRegister(void* ptr, size_t, unsigned) {
+  static int HostRegister(void* ptr, size_t, unsigned flags) {
+    if (fail_readonly_registration && (flags & 8u) != 0) return 801;
     if (fail_second_shard_registration && !registered_ptrs.empty()) return 1;
     registered_ptrs.push_back(ptr);
+    registered_flags.push_back(flags);
     return 0;
   }
   static int HostUnregister(void* ptr) {
@@ -882,6 +888,10 @@ TEST(Qwen4PleTableTest, AutomaticPinFailureRollsBackBeforeStagedReads) {
 
   Qwen4Plane plane;
   InitStubPlane(plane);
+  static auto set_ple_host_params = [](const Qwen4PleParams*) {};
+  static auto unset_ple_host_params = [](const Qwen4PleParams*) {};
+  plane.set_ple_host_params = set_ple_host_params;
+  plane.unset_ple_host_params = unset_ple_host_params;
   StubPlaneState::fail_second_shard_registration = true;
   {
     const auto ple = Qwen4PleTable::Load(plane, table, dir, 64, false, true);
@@ -889,6 +899,24 @@ TEST(Qwen4PleTableTest, AutomaticPinFailureRollsBackBeforeStagedReads) {
     EXPECT_EQ(ple->params.shard_ptr[0][0], 'a');
     EXPECT_EQ(ple->params.shard_ptr[1][0], 'b');
     ASSERT_EQ(StubPlaneState::registered_ptrs.size(), 1u);
+    EXPECT_EQ(StubPlaneState::unregistered_ptrs, StubPlaneState::registered_ptrs);
+  }
+
+  // Planes without staged-parameter exports must not fall back to unregistered host pointers.
+  StubPlaneState::Reset();
+  StubPlaneState::fail_second_shard_registration = true;
+  {
+    Qwen4Plane legacy_plane = plane;
+    legacy_plane.set_ple_host_params = nullptr;
+    EXPECT_THROW(Qwen4PleTable::Load(legacy_plane, table, dir, 64, false, true), std::runtime_error);
+    EXPECT_EQ(StubPlaneState::unregistered_ptrs, StubPlaneState::registered_ptrs);
+  }
+  StubPlaneState::Reset();
+  StubPlaneState::fail_second_shard_registration = true;
+  {
+    Qwen4Plane partial_plane = plane;
+    partial_plane.unset_ple_host_params = nullptr;
+    EXPECT_THROW(Qwen4PleTable::Load(partial_plane, table, dir, 64, false, true), std::runtime_error);
     EXPECT_EQ(StubPlaneState::unregistered_ptrs, StubPlaneState::registered_ptrs);
   }
 
@@ -942,6 +970,27 @@ TEST(Qwen4PleTableTest, LinuxIsStagedReportsAutomaticPinUnlessExplicitlySet) {
     EXPECT_TRUE(Qwen4PleTableIsStaged(&automatic_pin));
     EXPECT_FALSE(automatic_pin);
   }
+}
+
+TEST(Qwen4FileMappingTest, FallsBackToPrivateWritableMappingWhenReadOnlyRegisterFails) {
+  const auto dir = MakeScratchDir("file_map_rw_fallback");
+  const auto path = WriteFile(dir / "embed.data", std::string(8192, 'e'));
+  Qwen4Plane plane;
+  InitStubPlane(plane);
+  StubPlaneState::fail_readonly_registration = true;
+  {
+    Qwen4FileMapping mapping{plane, path, true};
+    EXPECT_NE(mapping.data(), nullptr);
+    EXPECT_NE(mapping.device_data(), nullptr);
+    EXPECT_EQ(mapping.size(), 8192u);
+    EXPECT_EQ(mapping.data()[0], static_cast<unsigned char>('e'));
+    ASSERT_EQ(StubPlaneState::registered_flags.size(), 1u);
+    EXPECT_EQ(StubPlaneState::registered_flags[0], 2u);
+  }
+  EXPECT_EQ(StubPlaneState::unregistered_ptrs, StubPlaneState::registered_ptrs);
+
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
 }
 #endif
 
