@@ -69,6 +69,7 @@ The tool currently supports the following model architectures.
 - ChatGLM
 - DeepSeek
 - ERNIE 4.5
+- Florence-2 Base (see [export and inference](docs/florence2.md))
 - Gemma
 - gpt-oss
 - Granite
