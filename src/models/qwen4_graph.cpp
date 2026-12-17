@@ -1680,6 +1680,17 @@ void Qwen4GraphEngine::ConfigureActiveVerifyRows() {
   // A margin of verify_rows_ already lifts the cap; a larger one could only overflow the feedback sum.
   margin = std::min(margin, verify_rows_);
   active_rows_cost_milli_ = offload_enabled ? kDefaultVerifyRowCostMilli : kDefaultFullGpuVerifyRowCostMilli;
+  active_rows_rule_mode_ = offload_enabled ? 0 : 1;  // cal_rate default on full GPU, raw_rate under MoE offload
+  const std::string rule_env = to_lower(GetQwen4Env("DFLASH_RULE"));
+  if (rule_env == "raw_rate") {
+    active_rows_rule_mode_ = 0;
+    if (!offload_enabled) active_rows_cost_milli_ = 50;
+  } else if (rule_env == "cal_rate") {
+    active_rows_rule_mode_ = 1;
+  } else if (rule_env == "cal_curve") {
+    active_rows_rule_mode_ = 2;
+    active_rows_cost_milli_ = 1000;  // 1.0x measured full-GPU T(t)/T(2) curve
+  }
   if (!cost_env.empty()) {
     active_rows_cost_milli_ = std::clamp(static_cast<int>(std::atof(cost_env.c_str()) * 1000.0 + 0.5), 0, 4095);
   }
@@ -4496,7 +4507,8 @@ void Qwen4GraphEngine::DraftSlot(int slot, const uint8_t* features, size_t rows,
       if (plane_.dflash_select_req) {
         int64_t packed_req = 0;
         if (want_adaptive) {
-          packed_req = -((static_cast<int64_t>(active_rows_cost_milli_ & 0xFFF) << 16) |
+          packed_req = -((static_cast<int64_t>(active_rows_rule_mode_ & 0x7) << 28) |
+                         (static_cast<int64_t>(active_rows_cost_milli_ & 0xFFF) << 16) |
                          static_cast<int64_t>((active_rows_floor_ << 8) | (active_verify_rows_ & 0xFF)));
           if (active_rows_margin_ > 0) stage_host_[16] = 0;
           active_rows_inflight_ = true;
@@ -4512,7 +4524,8 @@ void Qwen4GraphEngine::DraftSlot(int slot, const uint8_t* features, size_t rows,
         return;
       }
       if (want_adaptive) {
-        const int64_t packed_req = -((static_cast<int64_t>(active_rows_cost_milli_ & 0xFFF) << 16) |
+        const int64_t packed_req = -((static_cast<int64_t>(active_rows_rule_mode_ & 0x7) << 28) |
+                                     (static_cast<int64_t>(active_rows_cost_milli_ & 0xFFF) << 16) |
                                      static_cast<int64_t>((active_rows_floor_ << 8) | (active_verify_rows_ & 0xFF)));
         stage_host_[15] = packed_req;
         stage_host_[16] = 0;

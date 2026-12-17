@@ -3816,20 +3816,48 @@ extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_prep_batched(void* s, const void* 
   return LaunchStatus();
 }
 
+// Empirical DFlash2 per-step acceptance calibration (matches verified DFlash2 calibration buckets).
+__device__ __forceinline__ float DflashCalibratedAcc(float p) {
+  return p < 0.30f ? 0.12f : p < 0.50f ? 0.32f : p < 0.70f ? 0.50f : p < 0.80f ? 0.64f
+       : p < 0.90f ? 0.75f : p < 0.95f ? 0.85f : p < 0.99f ? 0.93f : 0.99f;
+}
+
+// Smooth piecewise-linear interpolation through the calibrated DFlash2 acceptance midpoints
+// (input p is exact top-16 conditional softmax probability without tail double-discounting).
+__device__ __forceinline__ float DflashCalibratedAccSmooth(float p) {
+  constexpr float kX[9] = {0.00f, 0.15f, 0.40f, 0.60f, 0.75f, 0.85f, 0.925f, 0.97f, 1.00f};
+  constexpr float kY[9] = {0.00f, 0.12f, 0.32f, 0.50f, 0.64f, 0.75f, 0.85f,  0.93f, 0.995f};
+  if (p <= 0.0f) return 0.0f;
+  if (p >= 1.0f) return 0.995f;
+  for (int i = 0; i < 8; ++i) {
+    if (p <= kX[i + 1]) {
+      const float alpha = (p - kX[i]) / (kX[i + 1] - kX[i]);
+      return kY[i] + alpha * (kY[i + 1] - kY[i]);
+    }
+  }
+  return 0.995f;
+}
+
 __global__ void DflashSelect(const int32_t* candidates, const float* scores, i64* control,
                              int drafts, int top_k, i64 packed_req) {
   const int slots[] = {2, 8, 9, 10, 11, 12, 13};
+  // Measured relative verify-step latency T(t)/T(2) on resident full-GPU Qwen4-35B-A3B (concave MoE scaling).
+  constexpr float kCurveDelta[7] = {0.000f, 0.041f, 0.081f, 0.122f, 0.154f, 0.183f, 0.201f};
   const i64 raw_req = (packed_req < 0)
                           ? packed_req
                           : (packed_req == 0 ? control[QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD] : static_cast<i64>(0));
-  // Packed request (negated): bits 0..7 cap, 8..15 floor, 16..27 per-row verify cost in thousandths of a row-1 step.
-  const int cost_milli = raw_req < 0 ? static_cast<int>(((-raw_req) >> 16) & 0xFFF) : 0;
-  const float row_cost = cost_milli > 0 ? 0.001f * static_cast<float>(cost_milli) : 0.065f;
+  // Packed request (negated): bits 0..7 cap, 8..15 floor, 16..27 param_milli (per-row verify cost or curve scale
+  // in thousandths), bits 28..30 rule mode (0 = raw_rate, 1 = cal_rate, 2 = cal_curve).
+  const uint64_t upacked = raw_req < 0 ? static_cast<uint64_t>(-raw_req) : 0ull;
+  const int param_milli = static_cast<int>((upacked >> 16) & 0xFFFu);
+  const int rule_mode = static_cast<int>((upacked >> 28) & 0x7u);
+  const float row_cost = param_milli > 0 ? 0.001f * static_cast<float>(param_milli) : 0.065f;
+  const float curve_scale = param_milli > 0 ? 0.001f * static_cast<float>(param_milli) : 1.0f;
   int previous = 0;
   const size_t width = static_cast<size_t>(top_k);
   float joint = 1.0f;
   float expected = 1.0f;
-  float best_rate = 1.0f;
+  float best_rate = (rule_mode == 2) ? 0.0f : 1.0f;
   int score_best_t = 2;
   for (int step = 0; step < drafts; ++step) {
     // The flattened lattice holds drafts * top_k * top_k scores, which exceeds the int range for a large top_k.
@@ -3847,26 +3875,41 @@ __global__ void DflashSelect(const int32_t* candidates, const float* scores, i64
         if (lv < min_l) min_l = lv;
         sum_exp += expf(lv - max_l);
       }
-      // Estimate probability mass beyond top_k using the 16th-ranked logit tail density.
-      sum_exp += 5.0f * expf(min_l - max_l);
-      const float p_step = (sum_exp > 1.0f) ? (1.0f / sum_exp) : 1.0f;
+      float p_step;
+      if (rule_mode == 2) {
+        const float p_top16 = (sum_exp > 1.0f) ? (1.0f / sum_exp) : 1.0f;
+        p_step = DflashCalibratedAccSmooth(p_top16);
+      } else {
+        // Estimate probability mass beyond top_k using the 16th-ranked logit tail density.
+        sum_exp += 5.0f * expf(min_l - max_l);
+        const float p_raw = (sum_exp > 1.0f) ? (1.0f / sum_exp) : 1.0f;
+        p_step = (rule_mode == 1) ? DflashCalibratedAcc(p_raw) : p_raw;
+      }
       joint *= p_step;
       expected += joint;
       const int t = step + 2;
-      const float rate = expected / (1.0f + row_cost * static_cast<float>(t - 1));
-      if (rate >= best_rate) {
-        best_rate = rate;
-        score_best_t = t;
+      if (rule_mode == 2) {
+        const float rel_cost = 1.0f + curve_scale * kCurveDelta[step < 7 ? step : 6];
+        const float rate = expected / rel_cost;
+        if (step == 0 || rate >= best_rate) {
+          best_rate = rate;
+          score_best_t = t;
+        }
+      } else {
+        const float rate = expected / (1.0f + row_cost * static_cast<float>(t - 1));
+        if (rate >= best_rate) {
+          best_rate = rate;
+          score_best_t = t;
+        }
       }
     }
     control[slots[step]] = candidates[static_cast<size_t>(step) * width + static_cast<size_t>(best)];
     previous = best;
   }
   if (raw_req < 0) {
-    const int packed = static_cast<int>(-raw_req);
     const int max_t = drafts + 1;
-    int floor_t = (packed >> 8) & 0xFF;
-    int cap_t = packed & 0xFF;
+    int floor_t = static_cast<int>((upacked >> 8) & 0xFFu);
+    int cap_t = static_cast<int>(upacked & 0xFFu);
     if (floor_t < 2) floor_t = 2;
     if (floor_t > max_t) floor_t = max_t;
     if (cap_t < floor_t) cap_t = floor_t;
