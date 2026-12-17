@@ -4496,21 +4496,25 @@ struct RootObject_Element : JSON::Element {
   JSON::Element& t_;
 };
 
+void ValidateStandaloneSpeculativeWidths(const Config::Model& model, const Config::Speculative& speculative) {
+  // Only engine-hosted drafters accept the wider bound; the standalone strategies keep theirs.
+  if (model.draft || speculative.ngram_size > 0) {
+    constexpr int limit = Config::Speculative::kMaxStandaloneDraftTokens;
+    if (speculative.max_draft_tokens > limit || speculative.min_adaptive_k > limit)
+      throw std::runtime_error(
+          "speculative.max_draft_tokens and speculative.min_adaptive_k must be at most " +
+          std::to_string(limit) + " for draft-model and n-gram speculative decoding. Got: " +
+          std::to_string(speculative.max_draft_tokens) + " and " +
+          std::to_string(speculative.min_adaptive_k) + ".");
+  }
+}
+
 void ValidateSpeculativeConfig(const Config& config) {
   // Model type and draft width may be supplied by different documents.
   if (config.speculative.max_draft_tokens == 0 && config.model.type != "nemotron_bolt")
     throw std::runtime_error("speculative.max_draft_tokens must be between 1 and " +
                              std::to_string(Config::Speculative::kMaxDraftTokens) + ". Got: 0.");
-  // Only engine-hosted drafters accept the wider bound; the standalone strategies keep theirs.
-  if (config.model.draft || config.speculative.ngram_size > 0) {
-    constexpr int limit = Config::Speculative::kMaxStandaloneDraftTokens;
-    if (config.speculative.max_draft_tokens > limit || config.speculative.min_adaptive_k > limit)
-      throw std::runtime_error(
-          "speculative.max_draft_tokens and speculative.min_adaptive_k must be at most " +
-          std::to_string(limit) + " for draft-model and n-gram speculative decoding. Got: " +
-          std::to_string(config.speculative.max_draft_tokens) + " and " +
-          std::to_string(config.speculative.min_adaptive_k) + ".");
-  }
+  ValidateStandaloneSpeculativeWidths(config.model, config.speculative);
 }
 
 void ParseConfig(const fs::path& filename, std::string_view json_overlay, Config& config,

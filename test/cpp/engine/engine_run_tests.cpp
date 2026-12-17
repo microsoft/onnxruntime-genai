@@ -6889,6 +6889,22 @@ TEST_F(EngineRunTest, DraftTreeIsRejectedWithAnMtpHead) {
   EXPECT_FALSE(request->HasDraftTree());
 }
 
+TEST_F(EngineRunTest, StandaloneNGramRejectsOverLimitWidthOverridesBeforeCreatingStrategy) {
+  for (const auto* setting : {"max_draft_tokens", "min_adaptive_k"}) {
+    SCOPED_TRACE(setting);
+    auto params = std::make_shared<GeneratorParams>(*model_);
+    params->SetSpeculativeNumber("ngram_size", 2);
+    params->SetSpeculativeNumber(setting, Config::Speculative::kMaxStandaloneDraftTokens + 1);
+    try {
+      static_cast<void>(CreateGenerator(*model_, *params));
+      ADD_FAILURE() << "Expected the standalone width to be rejected";
+    } catch (const std::runtime_error& error) {
+      EXPECT_NE(std::string_view{error.what()}.find("for draft-model and n-gram speculative decoding"),
+                std::string_view::npos);
+    }
+  }
+}
+
 TEST_F(EngineRunTest, DraftTreeRejectsChildDepthThatSkipsALevel) {
   const int32_t eos = EosToken(*model_);
   auto engine = MakeDoublesEngine(model_, /*capacity=*/8, eos == 5 ? 6 : 5);
