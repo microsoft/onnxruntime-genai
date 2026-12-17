@@ -2021,14 +2021,27 @@ Qwen4FileMapping::Qwen4FileMapping(Qwen4Plane& plane, const std::filesystem::pat
     try {
       PrepareNumaRange(0, length_);
       int reg_err = plane_.host_register(base_, length_, 2 | 8);
-      if (reg_err != 0) {
+      if (reg_err == 1 || reg_err == 801) {
         // On drivers where cudaDevAttrHostRegisterReadOnlySupported == 0 (e.g. cuda-open 580), registering a
-        // PROT_READ MAP_SHARED mapping fails both with and without cudaHostRegisterReadOnly. Remapping MAP_PRIVATE
-        // with PROT_READ|PROT_WRITE lets cudaHostRegisterMapped succeed without modifying the underlying file.
+        // PROT_READ MAP_SHARED mapping fails with cudaErrorNotSupported (801) and retrying without ReadOnly fails
+        // with cudaErrorInvalidValue (1). Remapping MAP_PRIVATE with PROT_READ|PROT_WRITE lets cudaHostRegisterMapped
+        // succeed without modifying the underlying file.
+        if (g_log.enabled && g_log.warning) {
+          Log("warning") << "cudaHostRegister(read-only " << full_path.filename().string() << ", " << length_
+                         << " bytes) failed (" << plane_.error_string(reg_err)
+                         << "); retrying with a writable MAP_PRIVATE mapping." << std::endl;
+        }
         void* rw_base = mmap(nullptr, length_, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
         if (rw_base != MAP_FAILED) {
           munmap(base_, length_);
           base_ = rw_base;
+          // Materialize copy-on-write private pages before PrepareNumaRange so NUMA migration/diagnostics apply to
+          // the actual pages that cudaHostRegister will pin.
+          const size_t page_sz = static_cast<size_t>(std::max<long>(sysconf(_SC_PAGESIZE), 4096L));
+          auto* rw_bytes = static_cast<volatile unsigned char*>(base_);
+          for (size_t off = 0; off < length_; off += page_sz) {
+            rw_bytes[off] = rw_bytes[off];
+          }
           PrepareNumaRange(0, length_);
           reg_err = plane_.host_register(base_, length_, 2);
         }

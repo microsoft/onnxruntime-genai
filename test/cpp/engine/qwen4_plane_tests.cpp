@@ -105,6 +105,7 @@ struct StubPlaneState {
   static inline bool fail_get_device_pointer = false;
   static inline bool fail_second_shard_registration = false;
   static inline bool fail_readonly_registration = false;
+  static inline int readonly_registration_error = 801;
   static inline bool fail_unregister = false;
   static constexpr uintptr_t kDeviceOffset = 0x100000u;
 
@@ -127,6 +128,7 @@ struct StubPlaneState {
     fail_get_device_pointer = false;
     fail_second_shard_registration = false;
     fail_readonly_registration = false;
+    readonly_registration_error = 801;
     fail_unregister = false;
     gather_calls.clear();
     legacy_gather_calls.clear();
@@ -135,7 +137,7 @@ struct StubPlaneState {
 
   static const char* ErrorString(int) { return "stub error"; }
   static int HostRegister(void* ptr, size_t, unsigned flags) {
-    if (fail_readonly_registration && (flags & 8u) != 0) return 801;
+    if (fail_readonly_registration && (flags & 8u) != 0) return readonly_registration_error;
     if (fail_second_shard_registration && !registered_ptrs.empty()) return 1;
     registered_ptrs.push_back(ptr);
     registered_flags.push_back(flags);
@@ -990,6 +992,13 @@ TEST(Qwen4FileMappingTest, FallsBackToPrivateWritableMappingWhenReadOnlyRegister
     EXPECT_EQ(StubPlaneState::registered_flags[0], 2u);
   }
   EXPECT_EQ(StubPlaneState::unregistered_ptrs, StubPlaneState::registered_ptrs);
+
+  // Unrelated registration failures (e.g., cudaErrorMemoryAllocation = 2) must not trigger MAP_PRIVATE fallback.
+  StubPlaneState::Reset();
+  StubPlaneState::fail_readonly_registration = true;
+  StubPlaneState::readonly_registration_error = 2;
+  EXPECT_THROW((Qwen4FileMapping{plane, path, true}), std::runtime_error);
+  EXPECT_TRUE(StubPlaneState::registered_flags.empty());
 
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
