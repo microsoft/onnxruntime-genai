@@ -89,6 +89,7 @@ def _make_lm_head_model(*, include_extra_inputs: bool = False) -> onnx.ModelProt
             [
                 helper.make_tensor_value_info("num_logits_to_keep", TensorProto.INT64, [1]),
                 helper.make_tensor_value_info("onnx::Neg_67", TensorProto.INT64, [1]),
+                helper.make_tensor_value_info("onnx::Neg_68", TensorProto.INT64, [1]),
                 helper.make_tensor_value_info("custom_extra", TensorProto.FLOAT, [1]),
                 helper.make_tensor_value_info("unrelated_optional_init", TensorProto.FLOAT, [1]),
             ]
