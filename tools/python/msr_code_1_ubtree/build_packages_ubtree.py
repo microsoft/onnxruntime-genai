@@ -199,6 +199,21 @@ def byte_ranges_equal(path_a: Path, offset_a: int, path_b: Path, offset_b: int, 
     return True
 
 
+def shared_initializers_match(pkg: Path, base: list[dict], other: list[dict]) -> bool:
+    if len(base) != len(other):
+        return False
+    for a, b in zip(base, other, strict=True):
+        if a == b:
+            continue
+        if any(a[key] != b[key] for key in ("name", "length", "data_type", "shape")):
+            return False
+        if not byte_ranges_equal(
+            pkg / a["data_file"], int(a["offset"]), pkg / b["data_file"], int(b["offset"]), int(a["length"])
+        ):
+            return False
+    return True
+
+
 def lm_head_shared_initializers(drafter_onnx: Path, target_onnx: Path, target_rel: str) -> list[dict]:
     """Return ``shared_initializers`` records that bind the drafter's adopted LM head to the target's bytes.
 
@@ -667,7 +682,7 @@ def build_package(
     lm_head_shared = shared_by_drafter[base_drafter]
     for filename, records in shared_by_drafter.items():
         # Profiles only switch graph filenames, so every drafter has to share the same target LM-head bytes.
-        if records != lm_head_shared:
+        if not shared_initializers_match(dst_pkg, lm_head_shared, records):
             raise ValueError(f"{filename} shares a different target LM head than {base_drafter}")
         if filename != base_drafter and share_identical_file(
             dst_pkg / f"{filename}.data", dst_pkg / f"{base_drafter}.data"
