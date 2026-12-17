@@ -962,4 +962,35 @@ TEST_F(FileSourceAssetsTest, RejectsMultiStageVisionPipeline) {
   EXPECT_EQ(output, nullptr);
 }
 
+TEST_F(FileSourceAssetsTest, RejectsQwen4GraphModelsAndNonGenerativeSessions) {
+  const std::filesystem::path source{MODEL_PATH "engine/dummy-decoder"};
+  const auto json = ReadAsset(source / "genai_config.json");
+  const auto graph = ReadAsset(source / "external-data/decoder.onnx");
+  const auto weights = ReadAsset(source / "external-data/weights.data");
+
+  ScopedAssetDirectory assets;
+  assets.Write("decoder.onnx", graph);
+  assets.Write("weights.data", weights);
+
+  for (const char* model_type : {"qwen4_graph", "qwen4_flash_graph", "qwen38_flash_graph"}) {
+    SCOPED_TRACE(model_type);
+    auto config = OgaConfig::CreateFromBuffer(json);
+    config->ClearProviders();
+    config->Overlay((std::string{R"({"model":{"type":")"} + model_type + R"("}})").c_str());
+    SetFiles(*config, assets, {"decoder.onnx", "weights.data"});
+    OgaModel* output = nullptr;
+    ExpectError(OgaCreateModelFromConfig(config.get(), &output),
+                std::string{"does not support "} + model_type + " models");
+    EXPECT_EQ(output, nullptr);
+  }
+
+  auto config = OgaConfig::CreateFromBuffer(json);
+  config->ClearProviders();
+  SetFiles(*config, assets, {"decoder.onnx", "weights.data"});
+  OgaNonGenerativeSession* session = nullptr;
+  ExpectError(OgaCreateNonGenerativeSession(config.get(), &session),
+              "does not support non-generative sessions");
+  EXPECT_EQ(session, nullptr);
+}
+
 }  // namespace

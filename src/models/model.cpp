@@ -1162,8 +1162,8 @@ Model::Model(std::unique_ptr<Config> config) : config_{std::move(config)} {
     if (!config_->model.vision.pipeline.empty()) {
       throw std::runtime_error("File-source loading does not support multi-stage vision pipelines.");
     }
-    if (config_->model.type == "qwen38_flash_graph") {
-      throw std::runtime_error("File-source loading does not support qwen38_flash_graph models.");
+    if (ModelType::IsQwen4Graph(config_->model.type)) {
+      throw std::runtime_error("File-source loading does not support " + config_->model.type + " models.");
     }
     for (auto& [name, bytes] : config_->model_data_spans_) {
       auto storage = std::make_shared<const std::vector<std::byte>>(bytes.begin(), bytes.end());
