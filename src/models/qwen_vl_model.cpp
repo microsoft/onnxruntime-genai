@@ -235,11 +235,7 @@ DeviceSpan<float> Qwen2_5_VL_PipelineState::Run(int total_length, DeviceSpan<int
   const bool has_sliding_window =
       sliding_window.has_value() &&
       (sliding_window->slide_inputs || sliding_window->slide_key_value_cache);
-  const size_t sequence_batch =
-      prefill_pending_ ? static_cast<size_t>(std::max(1, params_->search.batch_size))
-                       : static_cast<size_t>(std::max(1, params_->BatchBeamSize()));
-  const size_t sequence_width = next_tokens.size() / sequence_batch;
-  if (sequence_width > 1 || (has_sliding_window && prefill_pending_))
+  if (next_tokens.size() > 1 || (has_sliding_window && prefill_pending_))
     image_feature_offset_ = 0;
   return DecoderOnlyPipelineState::Run(total_length, next_tokens, next_indices);
 }

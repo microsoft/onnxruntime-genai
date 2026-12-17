@@ -2364,13 +2364,118 @@ TEST_F(EngineRunTest, StaticCacheOnlyWindowedKvAdmitsSingleRowAndRejectsUnsuppor
     short_ctx_model->config_->model.context_length = 12;
     EXPECT_THROW(Engine{short_ctx_model}, std::runtime_error);
 
-    model_->config_->engine.dynamic_batching.reset();
-    model_->config_->model.decoder.sliding_window = Config::Model::Decoder::SlidingWindow{};
-    model_->config_->model.decoder.sliding_window->window_size = 4;
-    model_->config_->model.decoder.sliding_window->slide_inputs = false;
-    model_->config_->model.decoder.sliding_window->slide_key_value_cache = true;
-    EXPECT_THROW(Engine{model_}, std::runtime_error);
-    model_->config_->model.decoder.sliding_window.reset();
+    auto float_kv_cfg = CreateConfig(
+        GetOrtEnv(), MODEL_PATH "engine/dummy-decoder", nullptr, R"({"model":{"type":"llama"}})");
+    float_kv_cfg->engine.dynamic_batching.reset();
+    float_kv_cfg->model.decoder.sliding_window = Config::Model::Decoder::SlidingWindow{};
+    float_kv_cfg->model.decoder.sliding_window->window_size = 4;
+    float_kv_cfg->model.decoder.sliding_window->slide_inputs = false;
+    float_kv_cfg->model.decoder.sliding_window->slide_key_value_cache = true;
+    auto float_kv_model = CreateModel(GetOrtEnv(), std::move(float_kv_cfg));
+    try {
+      Engine unsupported_engine{float_kv_model};
+      FAIL() << "Expected WindowedKeyValueCache float KV model to be rejected";
+    } catch (const std::runtime_error& err) {
+      EXPECT_NE(std::string(err.what()).find("WindowedKeyValueCache"), std::string::npos)
+          << err.what();
+    }
+  }
+
+  // Provider-managed sliding caches (e.g. NvTensorRtRtx / EpManagedSlidingKeyValueCache, where
+  // slide_key_value_cache is true while UsesNonRewindableWindowedKeyValueCache is false) must
+  // still initialize in static Engine and allocate the provider's sliding KV cache across batches.
+  {
+    class ProviderManagedSlidingDevice final : public DeviceInterface {
+     public:
+      explicit ProviderManagedSlidingDevice(Model& model)
+          : model_{model}, inner_{*model.p_device_kvcache_} {
+        model_.p_device_kvcache_ = this;
+      }
+      ProviderManagedSlidingDevice(const ProviderManagedSlidingDevice&) = delete;
+      ProviderManagedSlidingDevice& operator=(const ProviderManagedSlidingDevice&) = delete;
+      ~ProviderManagedSlidingDevice() { model_.p_device_kvcache_ = &inner_; }
+
+      size_t CreateCount() const { return create_count_; }
+
+      DeviceType GetType() const override { return inner_.GetType(); }
+      void InitOrt(const OrtApi& api, Ort::Allocator& allocator) override {
+        inner_.InitOrt(api, allocator);
+      }
+      Ort::Allocator& GetAllocator() override { return inner_.GetAllocator(); }
+      std::unique_ptr<OrtMemoryInfo> GetMemoryInfo() const override {
+        return inner_.GetMemoryInfo();
+      }
+      std::string GetExecutionProviderName() const override {
+        return inner_.GetExecutionProviderName();
+      }
+      std::shared_ptr<DeviceBuffer> AllocateBase(size_t size) override {
+        return inner_.AllocateBase(size);
+      }
+      std::shared_ptr<DeviceBuffer> WrapMemoryBase(void* memory, size_t size) override {
+        return inner_.WrapMemoryBase(memory, size);
+      }
+      std::unique_ptr<Search> CreateGreedy(const GeneratorParams& params) override {
+        return inner_.CreateGreedy(params);
+      }
+      std::unique_ptr<Search> CreateBeam(const GeneratorParams& params) override {
+        return inner_.CreateBeam(params);
+      }
+      std::unique_ptr<KeyValueCache> CreateKeyValueCache(State& state) override {
+        ++create_count_;
+        return CreateStandardKeyValueCache(state);
+      }
+      int GetWindowedKeyValueCacheSize(const Config::Model::Decoder& decoder,
+                                       const Config::Search& /*search*/,
+                                       int max_length) const override {
+        if (!decoder.sliding_window.has_value() || decoder.sliding_window->window_size <= 0) {
+          return 0;
+        }
+        return std::min(max_length, decoder.sliding_window->window_size);
+      }
+      bool UsesNonRewindableWindowedKeyValueCache(
+          const Config::Model::Decoder& /*decoder*/) const override {
+        return false;
+      }
+      void Synchronize() override { inner_.Synchronize(); }
+
+     private:
+      Model& model_;
+      DeviceInterface& inner_;
+      size_t create_count_{};
+    };
+
+    auto ep_sliding_cfg = CreateConfig(
+        GetOrtEnv(), MODEL_PATH "engine/dummy-decoder", nullptr, R"({"model":{"type":"llama"}})");
+    ep_sliding_cfg->engine.dynamic_batching.reset();
+    ep_sliding_cfg->model.decoder.sliding_window = Config::Model::Decoder::SlidingWindow{};
+    ep_sliding_cfg->model.decoder.sliding_window->window_size = 8;
+    ep_sliding_cfg->model.decoder.sliding_window->slide_inputs = false;
+    ep_sliding_cfg->model.decoder.sliding_window->slide_key_value_cache = true;
+    ep_sliding_cfg->search.past_present_share_buffer = true;
+    auto ep_sliding_model = CreateModel(GetOrtEnv(), std::move(ep_sliding_cfg));
+
+    ProviderManagedSlidingDevice ep_device{*ep_sliding_model};
+    auto ep_engine = std::make_shared<Engine>(ep_sliding_model);
+    EXPECT_EQ(ep_engine->GetCapabilities().configured_max_batch_size, 4u);
+    EXPECT_EQ(ep_engine->GetCapabilities().max_request_length, 0u);
+    EXPECT_EQ(ep_device.CreateCount(), 0u);
+
+    auto req_a = CreateEngineRequest(ep_engine, 32);
+    auto req_b = CreateEngineRequest(ep_engine, 32);
+    req_a->BeginTurn(std::array<int32_t, 3>{2, 3, 4}, std::optional<size_t>{1});
+    req_b->BeginTurn(std::array<int32_t, 2>{5, 6}, std::optional<size_t>{1});
+
+    StaticCacheManager static_cache{ep_sliding_model};
+    std::vector<std::shared_ptr<Request>> batch{req_a, req_b};
+    ASSERT_TRUE(static_cache.CanAllocate(batch));
+    static_cache.Allocate(batch);
+    EXPECT_EQ(ep_device.CreateCount(), 1u);
+    ASSERT_NE(static_cache.Cache(), nullptr);
+    ASSERT_FALSE(static_cache.Cache()->inputs_.empty());
+    ASSERT_FALSE(static_cache.Cache()->outputs_.empty());
+    EXPECT_EQ(static_cache.Cache()->inputs_[0], static_cache.Cache()->outputs_[0]);
+    EXPECT_EQ(static_cache.Cache()->inputs_[0]->GetTensorTypeAndShapeInfo()->GetShape(),
+              (std::vector<int64_t>{2, 2, 8, 4}));
   }
 
   // Valid cache-only model: Engine advertises batch_size=1, admits one request at a time when two

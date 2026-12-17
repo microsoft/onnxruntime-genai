@@ -4719,29 +4719,28 @@ TEST(CAPITests, SlidingWindowPipelineSkipsNonTargetLmHeadAndPreservesZeroPadToke
     multi_tok_gen->GenerateNextToken();
     EXPECT_EQ(multi_tok_gen->GetSequenceData(0)[4], 6) << suffix;
 
-    // Batched decode (batch_size=2) uses per-row sequence width so decode steps run decode_head (+200 -> token 6),
-    // not prompt_head (+100 -> token 5), even though next_tokens.size() == 2 > 1.
+    // Non-sliding pipelines preserve main's flat next_tokens.size() > 1 stage routing across
+    // batched and beam decode steps (2 tokens across 2 rows or 2 beams run prompt_head -> token 5).
     auto batch_params = OgaGeneratorParams::Create(*routing_model);
     batch_params->SetSearchOption("batch_size", 2);
     auto batch_gen = OgaGenerator::Create(*routing_model, *batch_params);
     const std::array<int32_t, 4> batch_prompt{2, 3, 4, 7};
     batch_gen->AppendTokens(batch_prompt.data(), batch_prompt.size());
-    batch_gen->GenerateNextToken();  // Samples prompt_head peak (5) for both rows
-    batch_gen->GenerateNextToken();  // Runs 1-token-per-row decode -> must run decode_head (6)
+    batch_gen->GenerateNextToken();
+    batch_gen->GenerateNextToken();
     EXPECT_EQ(batch_gen->GetSequenceData(0)[2], 5) << suffix;
-    EXPECT_EQ(batch_gen->GetSequenceData(0)[3], 6) << suffix;
+    EXPECT_EQ(batch_gen->GetSequenceData(0)[3], 5) << suffix;
     EXPECT_EQ(batch_gen->GetSequenceData(1)[2], 5) << suffix;
-    EXPECT_EQ(batch_gen->GetSequenceData(1)[3], 6) << suffix;
+    EXPECT_EQ(batch_gen->GetSequenceData(1)[3], 5) << suffix;
 
-    // Beam decode (num_beams=2) likewise uses per-beam sequence width so decode steps run decode_head (6).
     auto beam_params = OgaGeneratorParams::Create(*routing_model);
     beam_params->SetSearchOption("num_beams", 2);
     auto beam_gen = OgaGenerator::Create(*routing_model, *beam_params);
     beam_gen->AppendTokens(two_prompt.data(), two_prompt.size());
-    beam_gen->GenerateNextToken();  // Samples prompt_head peak (5)
-    beam_gen->GenerateNextToken();  // Runs 1-token-per-beam decode -> must run decode_head (6)
+    beam_gen->GenerateNextToken();
+    beam_gen->GenerateNextToken();
     EXPECT_EQ(beam_gen->GetSequenceData(0)[2], 5) << suffix;
-    EXPECT_EQ(beam_gen->GetSequenceData(0)[3], 6) << suffix;
+    EXPECT_EQ(beam_gen->GetSequenceData(0)[3], 5) << suffix;
   }
 
   // Sliding window_size=1 pipeline runs prompt_head (+100 -> token 5) on 1-token prefill and decode_head (+200 -> token 6) on decode.

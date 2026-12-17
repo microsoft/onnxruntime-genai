@@ -250,10 +250,6 @@ StaticCacheManager::StaticCacheManager(std::shared_ptr<Model> model)
   if (SelectsWindowedKeyValueCache(*model_)) {
     WindowedKeyValueCache::ValidateModel(*model_);
     uses_windowed_kv_cache_ = true;
-  } else if (decoder.sliding_window.has_value() && decoder.sliding_window->slide_key_value_cache) {
-    throw std::runtime_error(
-        "Static Engine requires standard attention past/present KV cache tensors for "
-        "sliding_window.slide_key_value_cache.");
   }
 }
 

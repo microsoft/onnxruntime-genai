@@ -63,6 +63,13 @@ TEST(KvCacheTests, IgnoresTopLevelDeviceWindowSizeForPipelineModel) {
   EXPECT_FALSE(Generators::UsesNonRewindableWindowedKeyValueCache(
       model, model.config_->model.decoder));
   EXPECT_EQ(Generators::GetWindowedKeyValueCacheSize(model, search, 4096), 0);
+
+  CacheTestModel qnn_stateful{false};
+  qnn_stateful.config_->model.decoder.session_options.provider_options.push_back(
+      Generators::Config::ProviderOptions{"QNN", {{"genie_model", "true"}}});
+  EXPECT_FALSE(Generators::UsesNonRewindableWindowedKeyValueCache(
+      qnn_stateful, qnn_stateful.config_->model.decoder));
+  EXPECT_FALSE(Generators::SelectsWindowedKeyValueCache(qnn_stateful));
 }
 
 struct WindowedKvDeviceAdapter : Generators::DeviceInterface {

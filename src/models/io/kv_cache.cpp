@@ -3,6 +3,8 @@
 // Modifications Copyright(C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 
 #include "generator/generators.h"
+#include "ep/openvino/interface.h"
+#include "ep/qnn/interface.h"
 #include "../model.h"
 #include "conv_kv_cache.h"
 #include "ep_managed_sliding_kv_cache.h"
@@ -57,6 +59,8 @@ bool CanUseTopLevelDeviceKeyValueCachePolicy(const Model& model) {
 bool UsesNonRewindableWindowedKeyValueCache(
     const Model& model, const Config::Model::Decoder& decoder) {
   return CanUseTopLevelDeviceKeyValueCachePolicy(model) &&
+         !IsOpenVINOStatefulModel(model) &&
+         !IsQNNStatefulModel(model) &&
          model.p_device_kvcache_->UsesNonRewindableWindowedKeyValueCache(decoder);
 }
 
