@@ -118,12 +118,15 @@ at an Extensions checkout containing both the G2P API and current main changes:
 cmake -S . -B build -DFETCHCONTENT_SOURCE_DIR_ONNXRUNTIME_EXTENSIONS=C:\onnxruntime-extensions
 ```
 
-Prepare the normal Extensions English G2P assets and fixtures first, then copy
-them into the ignored GenAI model-data tree:
+Use an existing English G2P deployment containing the matching POS graph and
+linguistic/eSpeak resources. Copy those resources and the fixed, checked-in
+Extensions test cases into the ignored GenAI model-data tree; no resource or
+fixture generation is required:
 
 ```powershell
 New-Item -ItemType Directory -Force test\models\kokoro-g2p\g2p
 Copy-Item C:\onnxruntime-extensions\test\data\g2p_english\* test\models\kokoro-g2p\g2p -Recurse -Force
+Copy-Item C:\onnxruntime-extensions\test\data\g2p_english_cases\*.json test\models\kokoro-g2p\g2p -Force
 Copy-Item C:\onnxruntime-extensions\test\data\kokoro_config.json test\models\kokoro-g2p -Force
 cmake --build build --config Release --target engine_unit_tests
 .\build\Release\engine_unit_tests.exe --gtest_filter="KokoroPreprocessing.*:KokoroProcessorConfiguration.*"
