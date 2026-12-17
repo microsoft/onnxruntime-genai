@@ -1281,7 +1281,7 @@ RequestStepResult Request::StageForcedTokensForTransaction() {
     throw std::logic_error("Forced tokens were staged for a step that does not publish them.");
   }
   RequestStepResult result;
-  StageForcedTokens(result, kMaxGeneratedTokensPerStep);
+  StageForcedTokens(result, kMaxGrammarCommitTokensPerStep);
   StageVisibleTokens(result, 0, std::nullopt, StagedForcedTokens());
   return result;
 }
@@ -1533,7 +1533,7 @@ RequestStepResult Request::StageGeneration(int64_t sequence_length_before) {
     // The grammar computed the whole forced span when it committed the sampled token; only its first
     // tokens become visible this step.
     forced_tokens_ = guidance_logits_processor_->GetFFTokens(0);
-    StageForcedTokens(result, kMaxGeneratedTokensPerStep - 1);
+    StageForcedTokens(result, kMaxGrammarCommitTokensPerStep - 1);
   }
   StageVisibleTokens(result, accepted_draft_count_,
                      token_appended ? std::optional<int32_t>{token} : std::nullopt,
