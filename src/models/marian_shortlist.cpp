@@ -10,6 +10,14 @@
 #include <stdexcept>
 #include <unordered_set>
 
+#if defined(_M_X64) || defined(__x86_64__) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2) || defined(__SSE2__)
+#include <emmintrin.h>
+#define OGA_MARIAN_SHORTLIST_SSE2 1
+#elif defined(_M_ARM64) || defined(__aarch64__)
+#include <arm_neon.h>
+#define OGA_MARIAN_SHORTLIST_NEON 1
+#endif
+
 #include "json.h"
 
 namespace Generators {
@@ -1417,6 +1425,313 @@ std::unique_ptr<OrtSession> CreateMarianFullDecoderSessionFromLmHead(
   return OrtSession::Create(ort_env, proto_bytes.data(), proto_bytes.size(), opts.get());
 }
 
+namespace {
+
+void QuantizeRowBlocks32Int8(
+    const float* row_a,
+    size_t num_blocks,
+    int8_t* row_q,
+    float* row_sa) {
+#if defined(OGA_MARIAN_SHORTLIST_SSE2)
+  const __m128 sign_mask = _mm_set1_ps(-0.0f);
+  const __m128i neg128 = _mm_set1_epi8(-128);
+  const __m128i zero_i128 = _mm_setzero_si128();
+  for (size_t blk = 0; blk < num_blocks; ++blk) {
+    const float* blk_a = row_a + blk * 32u;
+    const __m128 v0 = _mm_loadu_ps(blk_a + 0u);
+    const __m128 v1 = _mm_loadu_ps(blk_a + 4u);
+    const __m128 v2 = _mm_loadu_ps(blk_a + 8u);
+    const __m128 v3 = _mm_loadu_ps(blk_a + 12u);
+    const __m128 v4 = _mm_loadu_ps(blk_a + 16u);
+    const __m128 v5 = _mm_loadu_ps(blk_a + 20u);
+    const __m128 v6 = _mm_loadu_ps(blk_a + 24u);
+    const __m128 v7 = _mm_loadu_ps(blk_a + 28u);
+
+    __m128 m0 = _mm_max_ps(_mm_andnot_ps(sign_mask, v0), _mm_andnot_ps(sign_mask, v1));
+    __m128 m1 = _mm_max_ps(_mm_andnot_ps(sign_mask, v2), _mm_andnot_ps(sign_mask, v3));
+    __m128 m2 = _mm_max_ps(_mm_andnot_ps(sign_mask, v4), _mm_andnot_ps(sign_mask, v5));
+    __m128 m3 = _mm_max_ps(_mm_andnot_ps(sign_mask, v6), _mm_andnot_ps(sign_mask, v7));
+    __m128 m = _mm_max_ps(_mm_max_ps(m0, m1), _mm_max_ps(m2, m3));
+    m = _mm_max_ps(m, _mm_shuffle_ps(m, m, _MM_SHUFFLE(1, 0, 3, 2)));
+    m = _mm_max_ps(m, _mm_shuffle_ps(m, m, _MM_SHUFFLE(2, 3, 0, 1)));
+    const float amax = _mm_cvtss_f32(m);
+
+    int8_t* blk_q = row_q + blk * 32u;
+    if (amax <= 0.0f) {
+      row_sa[blk] = 0.0f;
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(blk_q), zero_i128);
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(blk_q + 16u), zero_i128);
+      continue;
+    }
+
+    row_sa[blk] = amax / 127.0f;
+    const __m128 v_inv = _mm_set1_ps(127.0f / amax);
+    const __m128i q0 = _mm_cvtps_epi32(_mm_mul_ps(v0, v_inv));
+    const __m128i q1 = _mm_cvtps_epi32(_mm_mul_ps(v1, v_inv));
+    const __m128i q2 = _mm_cvtps_epi32(_mm_mul_ps(v2, v_inv));
+    const __m128i q3 = _mm_cvtps_epi32(_mm_mul_ps(v3, v_inv));
+    const __m128i q4 = _mm_cvtps_epi32(_mm_mul_ps(v4, v_inv));
+    const __m128i q5 = _mm_cvtps_epi32(_mm_mul_ps(v5, v_inv));
+    const __m128i q6 = _mm_cvtps_epi32(_mm_mul_ps(v6, v_inv));
+    const __m128i q7 = _mm_cvtps_epi32(_mm_mul_ps(v7, v_inv));
+
+    __m128i b0 = _mm_packs_epi16(_mm_packs_epi32(q0, q1), _mm_packs_epi32(q2, q3));
+    __m128i b1 = _mm_packs_epi16(_mm_packs_epi32(q4, q5), _mm_packs_epi32(q6, q7));
+    b0 = _mm_sub_epi8(b0, _mm_cmpeq_epi8(b0, neg128));
+    b1 = _mm_sub_epi8(b1, _mm_cmpeq_epi8(b1, neg128));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(blk_q), b0);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(blk_q + 16u), b1);
+  }
+#elif defined(OGA_MARIAN_SHORTLIST_NEON)
+  const int8x16_t min_q = vdupq_n_s8(-127);
+  const int8x16_t zero_q = vdupq_n_s8(0);
+  for (size_t blk = 0; blk < num_blocks; ++blk) {
+    const float* blk_a = row_a + blk * 32u;
+    const float32x4_t v0 = vld1q_f32(blk_a + 0u);
+    const float32x4_t v1 = vld1q_f32(blk_a + 4u);
+    const float32x4_t v2 = vld1q_f32(blk_a + 8u);
+    const float32x4_t v3 = vld1q_f32(blk_a + 12u);
+    const float32x4_t v4 = vld1q_f32(blk_a + 16u);
+    const float32x4_t v5 = vld1q_f32(blk_a + 20u);
+    const float32x4_t v6 = vld1q_f32(blk_a + 24u);
+    const float32x4_t v7 = vld1q_f32(blk_a + 28u);
+
+    const float32x4_t m0 = vmaxq_f32(vabsq_f32(v0), vabsq_f32(v1));
+    const float32x4_t m1 = vmaxq_f32(vabsq_f32(v2), vabsq_f32(v3));
+    const float32x4_t m2 = vmaxq_f32(vabsq_f32(v4), vabsq_f32(v5));
+    const float32x4_t m3 = vmaxq_f32(vabsq_f32(v6), vabsq_f32(v7));
+    const float amax = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3)));
+
+    int8_t* blk_q = row_q + blk * 32u;
+    if (amax <= 0.0f) {
+      row_sa[blk] = 0.0f;
+      vst1q_s8(blk_q, zero_q);
+      vst1q_s8(blk_q + 16u, zero_q);
+      continue;
+    }
+
+    row_sa[blk] = amax / 127.0f;
+    const float inv = 127.0f / amax;
+    const int16x8_t s01 = vcombine_s16(vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v0, inv))),
+                                       vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v1, inv))));
+    const int16x8_t s23 = vcombine_s16(vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v2, inv))),
+                                       vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v3, inv))));
+    const int16x8_t s45 = vcombine_s16(vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v4, inv))),
+                                       vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v5, inv))));
+    const int16x8_t s67 = vcombine_s16(vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v6, inv))),
+                                       vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v7, inv))));
+    const int8x16_t b0 = vmaxq_s8(vcombine_s8(vqmovn_s16(s01), vqmovn_s16(s23)), min_q);
+    const int8x16_t b1 = vmaxq_s8(vcombine_s8(vqmovn_s16(s45), vqmovn_s16(s67)), min_q);
+    vst1q_s8(blk_q, b0);
+    vst1q_s8(blk_q + 16u, b1);
+  }
+#else
+  for (size_t blk = 0; blk < num_blocks; ++blk) {
+    const float* blk_a = row_a + blk * 32u;
+    float amax = 0.0f;
+    for (size_t i = 0; i < 32u; ++i) {
+      amax = std::max(amax, std::fabs(blk_a[i]));
+    }
+    const float sc = amax > 0.0f ? (amax / 127.0f) : 0.0f;
+    const float inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
+    row_sa[blk] = sc;
+    int8_t* blk_q = row_q + blk * 32u;
+    for (size_t i = 0; i < 32u; ++i) {
+      const int q = static_cast<int>(std::nearbyint(blk_a[i] * inv));
+      blk_q[i] = static_cast<int8_t>(std::clamp(q, -127, 127));
+    }
+  }
+#endif
+}
+
+float DotRowQ8xQ4Blocks32(
+    const int8_t* row_q,
+    const float* row_sa,
+    const uint8_t* w_row,
+    const float* s_row,
+    size_t num_blocks) {
+  float acc = 0.0f;
+#if defined(OGA_MARIAN_SHORTLIST_SSE2)
+  const __m128i low_mask = _mm_set1_epi8(0x0F);
+  const __m128i zero_pt = _mm_set1_epi8(8);
+  for (size_t blk = 0; blk < num_blocks; ++blk) {
+    const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w_row + blk * 16u));
+    const __m128i lo_nib = _mm_and_si128(raw, low_mask);
+    const __m128i hi_nib = _mm_and_si128(_mm_srli_epi16(raw, 4), low_mask);
+    const __m128i w0 = _mm_sub_epi8(_mm_unpacklo_epi8(lo_nib, hi_nib), zero_pt);
+    const __m128i w1 = _mm_sub_epi8(_mm_unpackhi_epi8(lo_nib, hi_nib), zero_pt);
+
+    const __m128i a0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row_q + blk * 32u));
+    const __m128i a1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row_q + blk * 32u + 16u));
+
+    const __m128i p0 = _mm_madd_epi16(_mm_srai_epi16(_mm_unpacklo_epi8(a0, a0), 8),
+                                      _mm_srai_epi16(_mm_unpacklo_epi8(w0, w0), 8));
+    const __m128i p1 = _mm_madd_epi16(_mm_srai_epi16(_mm_unpackhi_epi8(a0, a0), 8),
+                                      _mm_srai_epi16(_mm_unpackhi_epi8(w0, w0), 8));
+    const __m128i p2 = _mm_madd_epi16(_mm_srai_epi16(_mm_unpacklo_epi8(a1, a1), 8),
+                                      _mm_srai_epi16(_mm_unpacklo_epi8(w1, w1), 8));
+    const __m128i p3 = _mm_madd_epi16(_mm_srai_epi16(_mm_unpackhi_epi8(a1, a1), 8),
+                                      _mm_srai_epi16(_mm_unpackhi_epi8(w1, w1), 8));
+    __m128i sum32 = _mm_add_epi32(_mm_add_epi32(p0, p1), _mm_add_epi32(p2, p3));
+    sum32 = _mm_add_epi32(sum32, _mm_shuffle_epi32(sum32, _MM_SHUFFLE(1, 0, 3, 2)));
+    sum32 = _mm_add_epi32(sum32, _mm_shuffle_epi32(sum32, _MM_SHUFFLE(2, 3, 0, 1)));
+    const int32_t isum = _mm_cvtsi128_si32(sum32);
+    acc += static_cast<float>(isum) * (row_sa[blk] * s_row[blk]);
+  }
+#elif defined(OGA_MARIAN_SHORTLIST_NEON)
+  const uint8x16_t low_mask = vdupq_n_u8(0x0F);
+  const int8x16_t zero_pt = vdupq_n_s8(8);
+  for (size_t blk = 0; blk < num_blocks; ++blk) {
+    const uint8x16_t raw = vld1q_u8(w_row + blk * 16u);
+    const uint8x16x2_t zipped = vzipq_u8(vandq_u8(raw, low_mask), vshrq_n_u8(raw, 4));
+    const int8x16_t w0 = vsubq_s8(vreinterpretq_s8_u8(zipped.val[0]), zero_pt);
+    const int8x16_t w1 = vsubq_s8(vreinterpretq_s8_u8(zipped.val[1]), zero_pt);
+
+    const int8x16_t a0 = vld1q_s8(row_q + blk * 32u);
+    const int8x16_t a1 = vld1q_s8(row_q + blk * 32u + 16u);
+
+    int16x8_t p = vmull_s8(vget_low_s8(a0), vget_low_s8(w0));
+    p = vmlal_s8(p, vget_high_s8(a0), vget_high_s8(w0));
+    p = vmlal_s8(p, vget_low_s8(a1), vget_low_s8(w1));
+    p = vmlal_s8(p, vget_high_s8(a1), vget_high_s8(w1));
+    const int32_t isum = vaddlvq_s16(p);
+    acc += static_cast<float>(isum) * (row_sa[blk] * s_row[blk]);
+  }
+#else
+  for (size_t blk = 0; blk < num_blocks; ++blk) {
+    const uint8_t* wb = w_row + blk * 16u;
+    const int8_t* aq = row_q + blk * 32u;
+    int32_t isum = 0;
+    for (size_t byte_i = 0; byte_i < 16u; ++byte_i) {
+      const uint8_t packed = wb[byte_i];
+      const int32_t w0 = static_cast<int32_t>(packed & 0x0Fu) - 8;
+      const int32_t w1 = static_cast<int32_t>(packed >> 4) - 8;
+      isum += static_cast<int32_t>(aq[2u * byte_i]) * w0 +
+              static_cast<int32_t>(aq[2u * byte_i + 1u]) * w1;
+    }
+    acc += static_cast<float>(isum) * (row_sa[blk] * s_row[blk]);
+  }
+#endif
+  return acc;
+}
+
+float DotRowFp32xQ4Blocks32(
+    const float* row_a,
+    const uint8_t* w_row,
+    const float* s_row,
+    size_t num_blocks) {
+  float acc = 0.0f;
+#if defined(OGA_MARIAN_SHORTLIST_SSE2)
+  const __m128i low_mask = _mm_set1_epi8(0x0F);
+  const __m128i zero_pt = _mm_set1_epi8(8);
+  for (size_t blk = 0; blk < num_blocks; ++blk) {
+    const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w_row + blk * 16u));
+    const __m128i lo_nib = _mm_and_si128(raw, low_mask);
+    const __m128i hi_nib = _mm_and_si128(_mm_srli_epi16(raw, 4), low_mask);
+    const __m128i w0 = _mm_sub_epi8(_mm_unpacklo_epi8(lo_nib, hi_nib), zero_pt);
+    const __m128i w1 = _mm_sub_epi8(_mm_unpackhi_epi8(lo_nib, hi_nib), zero_pt);
+
+    const __m128i w0_s16_lo = _mm_srai_epi16(_mm_unpacklo_epi8(w0, w0), 8);
+    const __m128i w0_s16_hi = _mm_srai_epi16(_mm_unpackhi_epi8(w0, w0), 8);
+    const __m128i w1_s16_lo = _mm_srai_epi16(_mm_unpacklo_epi8(w1, w1), 8);
+    const __m128i w1_s16_hi = _mm_srai_epi16(_mm_unpackhi_epi8(w1, w1), 8);
+
+    const float* af = row_a + blk * 32u;
+    const __m128 wf0 = _mm_cvtepi32_ps(_mm_srai_epi32(_mm_unpacklo_epi16(w0_s16_lo, w0_s16_lo), 16));
+    const __m128 wf1 = _mm_cvtepi32_ps(_mm_srai_epi32(_mm_unpackhi_epi16(w0_s16_lo, w0_s16_lo), 16));
+    const __m128 wf2 = _mm_cvtepi32_ps(_mm_srai_epi32(_mm_unpacklo_epi16(w0_s16_hi, w0_s16_hi), 16));
+    const __m128 wf3 = _mm_cvtepi32_ps(_mm_srai_epi32(_mm_unpackhi_epi16(w0_s16_hi, w0_s16_hi), 16));
+    const __m128 wf4 = _mm_cvtepi32_ps(_mm_srai_epi32(_mm_unpacklo_epi16(w1_s16_lo, w1_s16_lo), 16));
+    const __m128 wf5 = _mm_cvtepi32_ps(_mm_srai_epi32(_mm_unpackhi_epi16(w1_s16_lo, w1_s16_lo), 16));
+    const __m128 wf6 = _mm_cvtepi32_ps(_mm_srai_epi32(_mm_unpacklo_epi16(w1_s16_hi, w1_s16_hi), 16));
+    const __m128 wf7 = _mm_cvtepi32_ps(_mm_srai_epi32(_mm_unpackhi_epi16(w1_s16_hi, w1_s16_hi), 16));
+
+    __m128 s0 = _mm_add_ps(_mm_mul_ps(_mm_loadu_ps(af + 0u), wf0), _mm_mul_ps(_mm_loadu_ps(af + 4u), wf1));
+    __m128 s1 = _mm_add_ps(_mm_mul_ps(_mm_loadu_ps(af + 8u), wf2), _mm_mul_ps(_mm_loadu_ps(af + 12u), wf3));
+    __m128 s2 = _mm_add_ps(_mm_mul_ps(_mm_loadu_ps(af + 16u), wf4), _mm_mul_ps(_mm_loadu_ps(af + 20u), wf5));
+    __m128 s3 = _mm_add_ps(_mm_mul_ps(_mm_loadu_ps(af + 24u), wf6), _mm_mul_ps(_mm_loadu_ps(af + 28u), wf7));
+    __m128 sum = _mm_add_ps(_mm_add_ps(s0, s1), _mm_add_ps(s2, s3));
+    sum = _mm_add_ps(sum, _mm_shuffle_ps(sum, sum, _MM_SHUFFLE(1, 0, 3, 2)));
+    sum = _mm_add_ps(sum, _mm_shuffle_ps(sum, sum, _MM_SHUFFLE(2, 3, 0, 1)));
+    acc += _mm_cvtss_f32(sum) * s_row[blk];
+  }
+#elif defined(OGA_MARIAN_SHORTLIST_NEON)
+  const uint8x16_t low_mask = vdupq_n_u8(0x0F);
+  const int8x16_t zero_pt = vdupq_n_s8(8);
+  for (size_t blk = 0; blk < num_blocks; ++blk) {
+    const uint8x16_t raw = vld1q_u8(w_row + blk * 16u);
+    const uint8x16x2_t zipped = vzipq_u8(vandq_u8(raw, low_mask), vshrq_n_u8(raw, 4));
+    const int8x16_t w0 = vsubq_s8(vreinterpretq_s8_u8(zipped.val[0]), zero_pt);
+    const int8x16_t w1 = vsubq_s8(vreinterpretq_s8_u8(zipped.val[1]), zero_pt);
+
+    const int16x8_t w0_lo = vmovl_s8(vget_low_s8(w0));
+    const int16x8_t w0_hi = vmovl_s8(vget_high_s8(w0));
+    const int16x8_t w1_lo = vmovl_s8(vget_low_s8(w1));
+    const int16x8_t w1_hi = vmovl_s8(vget_high_s8(w1));
+
+    const float* af = row_a + blk * 32u;
+    float32x4_t sum = vmulq_f32(vld1q_f32(af + 0u), vcvtq_f32_s32(vmovl_s16(vget_low_s16(w0_lo))));
+    sum = vfmaq_f32(sum, vld1q_f32(af + 4u), vcvtq_f32_s32(vmovl_s16(vget_high_s16(w0_lo))));
+    sum = vfmaq_f32(sum, vld1q_f32(af + 8u), vcvtq_f32_s32(vmovl_s16(vget_low_s16(w0_hi))));
+    sum = vfmaq_f32(sum, vld1q_f32(af + 12u), vcvtq_f32_s32(vmovl_s16(vget_high_s16(w0_hi))));
+    sum = vfmaq_f32(sum, vld1q_f32(af + 16u), vcvtq_f32_s32(vmovl_s16(vget_low_s16(w1_lo))));
+    sum = vfmaq_f32(sum, vld1q_f32(af + 20u), vcvtq_f32_s32(vmovl_s16(vget_high_s16(w1_lo))));
+    sum = vfmaq_f32(sum, vld1q_f32(af + 24u), vcvtq_f32_s32(vmovl_s16(vget_low_s16(w1_hi))));
+    sum = vfmaq_f32(sum, vld1q_f32(af + 28u), vcvtq_f32_s32(vmovl_s16(vget_high_s16(w1_hi))));
+    acc += vaddvq_f32(sum) * s_row[blk];
+  }
+#else
+  for (size_t blk = 0; blk < num_blocks; ++blk) {
+    const uint8_t* wb = w_row + blk * 16u;
+    const float* af = row_a + blk * 32u;
+    float bsum = 0.0f;
+    for (size_t byte_i = 0; byte_i < 16u; ++byte_i) {
+      const uint8_t packed = wb[byte_i];
+      const float w0 = static_cast<float>(static_cast<int>(packed & 0x0Fu) - 8);
+      const float w1 = static_cast<float>(static_cast<int>(packed >> 4) - 8);
+      bsum += af[2u * byte_i] * w0 + af[2u * byte_i + 1u] * w1;
+    }
+    acc += bsum * s_row[blk];
+  }
+#endif
+  return acc;
+}
+
+void EvaluateSingleRowExtraTokens(
+    const float* row_a,
+    const MarianExtractedLmHead& lm_head,
+    std::span<const int32_t> row_extra_ids,
+    float* row_logits_out,
+    MarianShortlistEvalScratch& scratch,
+    bool use_int8_act) {
+  if (row_extra_ids.empty()) return;
+
+  const size_t hidden = static_cast<size_t>(lm_head.hidden_size);
+  const size_t vocab = static_cast<size_t>(lm_head.vocab_size);
+  const size_t num_blocks = lm_head.NumBlocks();
+  const size_t row_q4_bytes = lm_head.Q4RowBytes();
+
+  if (use_int8_act) {
+    scratch.q_a.resize(hidden);
+    scratch.scale_a.resize(num_blocks);
+    QuantizeRowBlocks32Int8(row_a, num_blocks, scratch.q_a.data(), scratch.scale_a.data());
+  }
+
+  for (int32_t tid_i32 : row_extra_ids) {
+    if (tid_i32 < 0 || static_cast<size_t>(tid_i32) >= vocab) continue;
+    const size_t tid = static_cast<size_t>(tid_i32);
+    const uint8_t* w_row = lm_head.weight_q4.data() + tid * row_q4_bytes;
+    const float* s_row = lm_head.scales.data() + tid * num_blocks;
+    const float bias_val = lm_head.bias.empty() ? 0.0f : lm_head.bias[tid];
+    const float acc = use_int8_act
+                          ? DotRowQ8xQ4Blocks32(scratch.q_a.data(), scratch.scale_a.data(), w_row, s_row, num_blocks)
+                          : DotRowFp32xQ4Blocks32(row_a, w_row, s_row, num_blocks);
+    row_logits_out[tid] = acc + bias_val;
+  }
+}
+
+}  // namespace
+
 void EvaluateMarianExtraShortlistRowsCpu(
     const float* hidden_states,
     size_t batch_size,
@@ -1428,78 +1743,55 @@ void EvaluateMarianExtraShortlistRowsCpu(
 
   const size_t hidden = static_cast<size_t>(lm_head.hidden_size);
   const size_t vocab = static_cast<size_t>(lm_head.vocab_size);
-  const size_t num_blocks = lm_head.NumBlocks();
-  const size_t row_q4_bytes = lm_head.Q4RowBytes();
   const bool use_int8_act = use_int8_activations.value_or(lm_head.accuracy_level >= 4);
 
-  std::vector<int8_t> q_a;
-  std::vector<float> scale_a;
-  if (use_int8_act) {
-    q_a.resize(batch_size * hidden);
-    scale_a.resize(batch_size * num_blocks);
-    for (size_t b = 0; b < batch_size; ++b) {
-      const float* row_a = hidden_states + b * hidden;
-      int8_t* row_q = q_a.data() + b * hidden;
-      for (size_t blk = 0; blk < num_blocks; ++blk) {
-        const float* blk_a = row_a + blk * 32u;
-        float amax = 0.0f;
-        for (size_t i = 0; i < 32u; ++i) {
-          amax = std::max(amax, std::fabs(blk_a[i]));
-        }
-        const float sc = amax > 0.0f ? (amax / 127.0f) : 0.0f;
-        const float inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
-        scale_a[b * num_blocks + blk] = sc;
-        int8_t* blk_q = row_q + blk * 32u;
-        for (size_t i = 0; i < 32u; ++i) {
-          const int q = static_cast<int>(std::nearbyint(blk_a[i] * inv));
-          blk_q[i] = static_cast<int8_t>(std::clamp(q, -127, 127));
-        }
-      }
+  MarianShortlistEvalScratch scratch;
+  for (size_t b = 0; b < batch_size; ++b) {
+    EvaluateSingleRowExtraTokens(
+        hidden_states + b * hidden, lm_head, extra_token_ids, logits_out + b * vocab, scratch, use_int8_act);
+  }
+}
+
+void EvaluateMarianExtraShortlistRowsPerBatchRowCpu(
+    const float* hidden_states,
+    size_t batch_size,
+    const MarianExtractedLmHead& lm_head,
+    std::span<const int32_t> extra_token_ids,
+    std::span<const size_t> row_offsets,
+    float* logits_out,
+    MarianShortlistEvalScratch& scratch,
+    std::optional<bool> use_int8_activations) {
+  if (batch_size == 0) return;
+  if (row_offsets.size() != batch_size + 1) {
+    throw std::invalid_argument("EvaluateMarianExtraShortlistRowsPerBatchRowCpu: row_offsets.size() != batch_size + 1");
+  }
+  if (row_offsets[0] != 0) {
+    throw std::invalid_argument("EvaluateMarianExtraShortlistRowsPerBatchRowCpu: row_offsets[0] != 0");
+  }
+  for (size_t b = 0; b < batch_size; ++b) {
+    if (row_offsets[b] > row_offsets[b + 1]) {
+      throw std::invalid_argument("EvaluateMarianExtraShortlistRowsPerBatchRowCpu: non-monotonic row_offsets");
     }
   }
+  if (row_offsets[batch_size] > extra_token_ids.size()) {
+    throw std::invalid_argument("EvaluateMarianExtraShortlistRowsPerBatchRowCpu: row_offsets exceeds extra_token_ids");
+  }
 
-  for (int32_t tid_i32 : extra_token_ids) {
-    if (tid_i32 < 0 || static_cast<size_t>(tid_i32) >= vocab) continue;
-    const size_t tid = static_cast<size_t>(tid_i32);
-    const uint8_t* w_row = lm_head.weight_q4.data() + tid * row_q4_bytes;
-    const float* s_row = lm_head.scales.data() + tid * num_blocks;
-    const float bias_val = lm_head.bias.empty() ? 0.0f : lm_head.bias[tid];
+  const size_t hidden = static_cast<size_t>(lm_head.hidden_size);
+  const size_t vocab = static_cast<size_t>(lm_head.vocab_size);
+  const bool use_int8_act = use_int8_activations.value_or(lm_head.accuracy_level >= 4);
 
-    for (size_t b = 0; b < batch_size; ++b) {
-      float acc = 0.0f;
-      if (use_int8_act) {
-        const int8_t* row_q = q_a.data() + b * hidden;
-        const float* row_sa = scale_a.data() + b * num_blocks;
-        for (size_t blk = 0; blk < num_blocks; ++blk) {
-          const uint8_t* wb = w_row + blk * 16u;
-          const int8_t* aq = row_q + blk * 32u;
-          int32_t isum = 0;
-          for (size_t byte_i = 0; byte_i < 16u; ++byte_i) {
-            const uint8_t packed = wb[byte_i];
-            const int32_t w0 = static_cast<int32_t>(packed & 0x0Fu) - 8;
-            const int32_t w1 = static_cast<int32_t>(packed >> 4) - 8;
-            isum += static_cast<int32_t>(aq[2u * byte_i]) * w0 +
-                    static_cast<int32_t>(aq[2u * byte_i + 1u]) * w1;
-          }
-          acc += static_cast<float>(isum) * (row_sa[blk] * s_row[blk]);
-        }
-      } else {
-        const float* row_a = hidden_states + b * hidden;
-        for (size_t blk = 0; blk < num_blocks; ++blk) {
-          const uint8_t* wb = w_row + blk * 16u;
-          const float* af = row_a + blk * 32u;
-          float bsum = 0.0f;
-          for (size_t byte_i = 0; byte_i < 16u; ++byte_i) {
-            const uint8_t packed = wb[byte_i];
-            const float w0 = static_cast<float>(static_cast<int>(packed & 0x0Fu) - 8);
-            const float w1 = static_cast<float>(static_cast<int>(packed >> 4) - 8);
-            bsum += af[2u * byte_i] * w0 + af[2u * byte_i + 1u] * w1;
-          }
-          acc += bsum * s_row[blk];
-        }
-      }
-      logits_out[b * vocab + tid] = acc + bias_val;
-    }
+  for (size_t b = 0; b < batch_size; ++b) {
+    const size_t start = row_offsets[b];
+    const size_t end = row_offsets[b + 1];
+    if (start == end) continue;
+    EvaluateSingleRowExtraTokens(
+        hidden_states + b * hidden,
+        lm_head,
+        extra_token_ids.subspan(start, end - start),
+        logits_out + b * vocab,
+        scratch,
+        use_int8_act);
   }
 }
 
