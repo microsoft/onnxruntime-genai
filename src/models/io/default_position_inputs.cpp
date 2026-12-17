@@ -177,7 +177,8 @@ void DefaultPositionInputs::UpdateAttentionMask(int total_length, int new_kv_len
 }
 
 template <typename T>
-void DefaultPositionInputs::CreateAndInitializePositionIDs(DeviceSpan<int32_t> next_tokens, std::array<int64_t, 2> shape,
+void DefaultPositionInputs::CreateAndInitializePositionIDs(DeviceSpan<int32_t> next_tokens,
+                                                           std::array<int64_t, 2> shape,
                                                            std::span<const size_t> row_valid_lengths) {
   // Set attention mask to be 0 for pad tokens, and 1 for all other tokens.
   // Set position id to be 0 for pad tokens, and accumulated sum of mask in a batch for other tokens
@@ -193,7 +194,8 @@ void DefaultPositionInputs::CreateAndInitializePositionIDs(DeviceSpan<int32_t> n
     position_data_next[0] = static_cast<T>(shape[1]) - 1;
   } else if (!row_valid_lengths.empty()) {
     if (row_valid_lengths.size() != static_cast<size_t>(shape[0])) {
-      throw std::runtime_error("DefaultPositionInputs::CreateAndInitializePositionIDs - row_valid_lengths count mismatch");
+      throw std::runtime_error(
+          "DefaultPositionInputs::CreateAndInitializePositionIDs - row_valid_lengths count mismatch");
     }
     const size_t width = static_cast<size_t>(shape[1]);
     for (size_t i = 0; i < row_valid_lengths.size(); ++i) {
@@ -242,7 +244,8 @@ void DefaultPositionInputs::CreateAndInitializePositionIDs(DeviceSpan<int32_t> n
 }
 
 template <typename T>
-void DefaultPositionInputs::CreateAndInitializeAttentionMask(DeviceSpan<int32_t> next_tokens, std::array<int64_t, 2> shape,
+void DefaultPositionInputs::CreateAndInitializeAttentionMask(DeviceSpan<int32_t> next_tokens,
+                                                             std::array<int64_t, 2> shape,
                                                              std::span<const size_t> row_valid_lengths) {
   // Set attention mask to be 0 for pad tokens, and 1 for all other tokens.
   // Set position id to be 0 for pad tokens, and accumulated sum of mask in a batch for other tokens
@@ -255,7 +258,8 @@ void DefaultPositionInputs::CreateAndInitializeAttentionMask(DeviceSpan<int32_t>
     }
   } else if (!row_valid_lengths.empty()) {
     if (row_valid_lengths.size() != static_cast<size_t>(shape[0])) {
-      throw std::runtime_error("DefaultPositionInputs::CreateAndInitializeAttentionMask - row_valid_lengths count mismatch");
+      throw std::runtime_error(
+          "DefaultPositionInputs::CreateAndInitializeAttentionMask - row_valid_lengths count mismatch");
     }
     const size_t width = static_cast<size_t>(shape[1]);
     for (size_t i = 0; i < row_valid_lengths.size(); ++i) {

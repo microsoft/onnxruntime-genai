@@ -1128,7 +1128,8 @@ void MtpGenerator::GenerateStepMultiSample(int32_t t) {
     CopyHiddenRows(vhidden, 0, a, hbuf.GetByteSpan());
     mtp_->SetHiddenStates(refeed_multi_[a]);
     mtp_->state_->SetRotaryPositionIds(main_->state_->GetRotaryPositionIds());
-    mtp_->AppendTokens(cpu_span<const int32_t>(drafts_.data(), a), /*is_prefill=*/false);  // d0..d_{a-1} with main hiddens
+    // d0..d_{a-1} with main hiddens
+    mtp_->AppendTokens(cpu_span<const int32_t>(drafts_.data(), a), /*is_prefill=*/false);
     stats_.draft_forward_passes++;
     head_len_ = head_start + 1 + static_cast<size_t>(a);
   }

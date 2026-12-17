@@ -1124,12 +1124,12 @@ void Generator::ComputeLogits(DeviceSpan<int32_t> next_tokens) {
       search_->AppendTokens(forced_tokens);
 
       std::span<int32_t> new_next_token_span{ff_tokens};
-      const size_t padded_ff_size = PaddedInputIdsSize(new_next_token_span.size());
       const auto& sliding_window = model_->config_->model.decoder.sliding_window;
-      const bool slide_inputs = sliding_window.has_value() && sliding_window->slide_inputs;
-      state_->PreparePrefill(slide_inputs
-                                 ? MakeSlidingPrefillValidRange(new_next_token_span.size(), padded_ff_size)
-                                 : ValidTokenRange{0, new_next_token_span.size()});
+      if (sliding_window.has_value() && sliding_window->slide_inputs) {
+        const size_t padded_ff_size = PaddedInputIdsSize(new_next_token_span.size());
+        state_->PreparePrefill(
+            MakeSlidingPrefillValidRange(new_next_token_span.size(), padded_ff_size));
+      }
       auto new_next_token = AllocateInputIdsOnDevice(new_next_token_span);
       logits = RunWithRopeCache(new_next_token);
       if (g_log.enabled && g_log.model_logits) {

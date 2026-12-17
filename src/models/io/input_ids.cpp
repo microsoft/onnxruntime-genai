@@ -180,7 +180,8 @@ void WindowedInputIDs::Add() {
 void WindowedInputIDs::PreparePrefill(size_t num_tokens,
                                       std::optional<ValidTokenRange> valid_token_range) {
   if (num_tokens < window_size_ || num_tokens % window_size_ != 0) {
-    throw std::runtime_error("WindowedInputIDs::PreparePrefill requires token count to be a positive multiple of window_size.");
+    throw std::runtime_error(
+        "WindowedInputIDs::PreparePrefill requires token count to be a positive multiple of window_size.");
   }
   num_windows_ = num_tokens / window_size_;
   window_index_ = 0;

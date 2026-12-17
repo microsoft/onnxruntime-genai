@@ -2,6 +2,8 @@
 #include "decoder_only.h"
 #include "engram.h"
 #include "io/qwen_vl_position_inputs.h"
+#include "io/windowed_kv_cache.h"
+#include "io/windowed_position_inputs.h"
 #include <charconv>
 #include <limits>
 #include "preprocessing/multi_modal_processor.h"
@@ -203,6 +205,11 @@ DecoderOnly_State::DecoderOnly_State(const DecoderOnly_Model& model, DeviceSpan<
 }
 
 DecoderOnly_State::~DecoderOnly_State() = default;
+
+bool DecoderOnly_State::SupportsRewind() const {
+  return dynamic_cast<const WindowedPositionInputs*>(position_inputs_.get()) == nullptr &&
+         dynamic_cast<const WindowedKeyValueCache*>(kv_cache_.get()) == nullptr;
+}
 
 bool DecoderOnly_State::SupportsExplicitPrefillLengths() const {
   return dynamic_cast<const Qwen2VLPositionInputs*>(position_inputs_.get()) == nullptr;
