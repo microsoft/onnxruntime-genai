@@ -729,6 +729,26 @@ def test_target_with_generated_drafter_name_is_rejected(tmp_path) -> None:
         inspect_target_package(src)
 
 
+def test_target_sidecar_named_genai_config_is_rejected(tmp_path) -> None:
+    src = tmp_path / "src"
+    _write_target_package(src)
+    graph_path = src / "model.onnx"
+    graph = onnx.load(str(graph_path), load_external_data=False)
+    for initializer in graph.graph.initializer:
+        for entry in initializer.external_data:
+            if entry.key == "location":
+                entry.value = "genai_config.json"
+    onnx.save_model(graph, str(graph_path))
+
+    config_path = src / "genai_config.json"
+    config = config_path.read_bytes()
+    sidecar_size = (src / "weights" / "model-00001-of-00001.data").stat().st_size
+    config_path.write_bytes(config + b" " * max(0, sidecar_size - len(config)))
+
+    with pytest.raises(ValueError, match="genai_config.json.*conflicts with generated UBTree files"):
+        inspect_target_package(src)
+
+
 def test_target_without_shared_embedding_is_rejected(tmp_path) -> None:
     src = tmp_path / "src"
     _write_target_package(src)

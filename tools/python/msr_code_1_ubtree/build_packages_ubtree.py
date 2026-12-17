@@ -419,6 +419,7 @@ def inspect_target_package(src: Path) -> TargetPackage:
     generated = {
         path.casefold() for name in package.drafter_names().values() for path in (name, f"{name}.data")
     }
+    generated.add("genai_config.json")
     for path in (*package.graphs, *(sidecar for files in package.sidecars.values() for sidecar in files)):
         if path.split("/", 1)[0].casefold() in generated:
             raise ValueError(f"{src}: target graph or sidecar {path!r} conflicts with generated UBTree files")
