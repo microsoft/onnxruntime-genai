@@ -561,6 +561,9 @@ struct Config {
       // Compact per-token state transitions a forward captures so a partial accept can be replayed
       // without rerunning the model. 0 means the model does not export the state-update bindings.
       int state_update_capacity{};
+      // True only when the exported selected-logits decoder graph is verified to accept zero rows
+      // on `logits_indices` without altering state/KV updates or failing shape checks.
+      bool allow_zero_selected_logits{false};
 
       // Hybrid SSM+Attention (LFM2) parameters
       std::vector<std::string> layer_types;  // Per-layer type: "conv", "full_attention" or "sliding_attention"

@@ -1382,7 +1382,7 @@ For eligible decode shapes, the decoder may capture or replay a CUDA graph. Pref
 
 ### 10. Select logits and stage next tokens
 
-`VarlenDecoderIO::ProcessLogits()` uses each plan entry's `logits_row_index` to return one vocabulary-sized logits span per request.
+`VarlenDecoderIO::ProcessLogits()` uses each plan entry's `logits_row_index` to return one vocabulary-sized logits span per request. When `model.decoder.allow_zero_selected_logits` is enabled for a single-request eager intermediate prefill chunk (see [Prefill](#prefill)), it binds zero `logits_indices` rows and returns an empty placeholder span because incomplete prefill chunks are never sampled.
 
 `ScheduledRequests::GenerateNextTokensForTransaction()` then:
 
@@ -2245,6 +2245,34 @@ which never runs the first.
 Admitting a new prefill still reserves blocks for its whole prompt. Only the
 executed contribution advances committed slots. This prevents another request
 from taking the capacity needed to finish an admitted partial prefill.
+
+**Zero-row intermediate prefill logits (`model.decoder.allow_zero_selected_logits`).**
+`model.decoder.allow_zero_selected_logits` defaults to `false` (and is always
+cleared to `false` on projected MTP heads). Dynamic ONNX dimensions on
+`model.decoder.inputs.logits_indices` (`[num_selected]`) and `logits`
+(`[num_selected, vocab_size]`) do not by themselves prove that an exported graph
+and its target execution provider support a zero-row LM head: downstream gather,
+normalization, matmul, or EP lowering paths can reject zero-sized tensors or
+alter side-effecting state updates. When explicitly set to `true`,
+`VarlenDecoderIO` binds zero rows on `logits_indices` — skipping the vocabulary
+projection while still updating KV and fixed states — only when all of the
+following hold:
+
+- The decoder graph uses selected logits (`model.decoder.inputs.logits_indices`)
+  with a dynamic 1D `logits_indices` shape and a dynamic 2D `logits` row
+  dimension.
+- The step executes eagerly (not CUDA graph capture/replay) with CPU model
+  inputs (`DeviceType::CPU`).
+- The batch contains a single non-speculative request running an incomplete
+  prefill chunk (`is_prefill`, `draft_token_count == 0`, and `!IsChunkComplete()`).
+  Final prefill chunks, decode steps, and multi-request/mixed batches still
+  project selected logits normally.
+
+Before enabling `allow_zero_selected_logits` in a model package, packagers
+should run a multi-chunk prefill on the target execution provider(s) with the
+flag set to `false` and `true` and verify that both the final prefill chunk's
+logits and the resulting committed KV and fixed/recurrent state match without
+shape or kernel errors.
 
 ### Decode
 

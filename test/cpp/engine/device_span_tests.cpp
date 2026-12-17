@@ -99,6 +99,17 @@ TEST(DeviceInterfaceVersionTest, RejectsAnAddOnBuiltBeforeTheDecoderKvCacheConfi
   EXPECT_NO_THROW(CheckDeviceInterfaceVersion(kDeviceInterfaceVersion));
 }
 
+// Config::Model::Decoder gained allow_zero_selected_logits, moving the offsets of the decoder members after it. The
+// host must reject an add-on built before it (which reports at most 29) instead of letting it read Config at stale
+// offsets.
+TEST(DeviceInterfaceVersionTest, RejectsAnAddOnBuiltBeforeTheAllowZeroSelectedLogitsConfigLayout) {
+  constexpr uint32_t kVersionOfAllowZeroSelectedLogits = 30;
+  EXPECT_GE(kDeviceInterfaceVersion, kVersionOfAllowZeroSelectedLogits);
+  EXPECT_THROW(CheckDeviceInterfaceVersion(kVersionOfAllowZeroSelectedLogits - 1), std::runtime_error);
+  EXPECT_THROW(CheckDeviceInterfaceVersion(kDeviceInterfaceVersion + 1), std::runtime_error);
+  EXPECT_NO_THROW(CheckDeviceInterfaceVersion(kDeviceInterfaceVersion));
+}
+
 TEST(DeviceSpanTest, RangeUploadForwardsTheByteRangeOfTheSubspan) {
   auto buffer = std::make_shared<RangeUploadRecorder>(16 * sizeof(int32_t));
   auto* recorder = buffer.get();

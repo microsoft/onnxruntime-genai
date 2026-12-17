@@ -641,7 +641,52 @@ python tools/python/qwen4/build_package_gguf.py \
 
 `--gdn-mixer` fuses the token mixer of each Gated DeltaNet layer, `CausalConvWithState` → `GatedDeltaNet` → value-head transpose → `GatedRMSNorm` (with the Splits that cut the projections and the gates out of merged tensors), into one `com.microsoft.GatedDeltaNetMixer` node in every decoder graph of the package (`model.onnx` and `model_*.onnx`). The CUDA execution provider computes a verify window of up to 8 tokens in one kernel on sm_90 and newer and runs the composition otherwise, so such a package needs an ONNX Runtime with that contrib op; state names, compact state updates and the GenAI runtime are unchanged. `gdn_mixer.apply_gdn_mixer_to_package(<package>)` applies the same pass to an existing package.
 
-## 6. Two-GPU Pipeline Execution (`pipeline_devices`)
+## 6. Exporting Native EXL3 Model Packages (`build_package_exl3.py`)
+
+`tools/python/qwen4/build_package_exl3.py` exports a native EXL3 Qwen4 checkpoint (for example `Qwen4-35B-A3B-exl3` or
+`turboderp/Qwen3.8-Flash-Next-exl3`) to a `qwen4_graph` package with the DFlash2 drafter. A finished `qwen4_graph`
+package (either a consolidated package such as `cptc_var_3.1bpw_dflash2` or a GGUF package from `build_package_gguf.py`)
+is the template: it supplies the graph topology, the DFlash2 weights, the engram/PLE table, the RoPE and indexer caches,
+and the runtime configuration. Every target weight comes from the EXL3 checkpoint:
+
+Templates with fused `--gdn-mixer` layers or fused FP16 QSA projections (`kv.weight_t.fp16`, `qkv.weight_t.fp16`,
+`o_proj.weight_t.fp16`) are rejected; per-layer `v.rc5_deq.fp16` is regenerated from EXL3 `v_proj`. Sampling defaults
+and template compatibility are checked before anything is written. The package is built and validated in a sibling
+staging directory (`.<output>.staging-*`) and replaces an existing `--output` only after the export succeeds, so a failed
+export leaves the previous package intact.
+
+- Routed experts: `MoEPacked` with EXL3 type IDs, one contiguous slab per expert (trellis, `suh`, `svh`). MoE offload
+  works as for GGUF: cold experts run on the CPU (AVX2 trellis kernel when available).
+- Dense projections (`MatMulPacked`, plus `MatMulNBits` `shared_expert.down_proj` when present) and the LM head:
+  EXL3 `MatMulPacked` (or F16 `MatMulPacked` for dense F16 PLE projections). Consolidated templates write all target
+  weights into a single 64 KiB-aligned `model.onnx.data`; non-consolidated GGUF templates read trellises in place from
+  linked safetensors shards and write `exl3_experts.data` + `exl3_small_weights.data`.
+- Token embedding & drafter: rewritten when the template uses inline `GatherPacked` / shared `lm_head` and the
+  checkpoint provides dense BF16 `embed_tokens.weight`; otherwise standalone `embedding.onnx` and dedicated
+  `dflash2.onnx` are reused directly from the template. Templates with inline embeddings (such as
+  `cptc_var_3.1bpw_dflash2`) have no `embedding.onnx`; the output then has none either. A template needs either a
+  standalone `embedding.onnx` or an inline `GatherPacked` `model.embed_tokens.weight` in its decoder.
+- Small weights come from the checkpoint's F16/BF16 (or decoded EXL3) tensors and are checked against the template values.
+
+```bash
+python tools/python/qwen4/build_package_exl3.py \
+  --exl3-dir ~/models/Qwen4-35B-A3B-exl3-3.17bpw \
+  --base-pkg ~/models/Qwen4-35B-A3B-ONNX/cptc_var_3.1bpw_dflash2 \
+  --output ~/models/Qwen4-35B-A3B-ONNX/exl3_3.17bpw_dflash2
+```
+
+The package needs an ONNX Runtime with EXL3 `GatherPacked`, `MatMulPacked`, and `MoEPacked` support.
+Dense projections may use 1..8 bpw (for example 7 bpw, type 117); routed experts must be 1..6, 2.5, or 3.5 bpw because
+`MoEPacked` does not accept types 117 and 118.
+
+`--sampling` writes the checkpoint's `generation_config.json` sampling defaults (`do_sample`, `temperature`, `top_k`,
+`top_p`) into the package `search` section instead of the template's greedy settings. Parameters the file omits take
+the Hugging Face defaults (`temperature` 1.0, `top_k` 50, `top_p` 1.0).
+
+`test_qwen4_exl3_export.py` checks the EXL3 type IDs, the expert slab layout, the Hadamard helper, and the trellis
+decoder against a bit-by-bit reference (`python -m unittest test_qwen4_exl3_export`).
+
+## 7. Two-GPU Pipeline Execution (`pipeline_devices`)
 
 Unified `qwen4_graph` packages (`RC5`/`RC6` `QMoE` and `GGUF` `MoEPacked`) can also be partitioned dynamically across two CUDA GPUs (including mixed compute capabilities such as `sm_86` + `sm_120`, when built with matching `CMAKE_CUDA_ARCHITECTURES`) by setting `model.qwen4_graph.pipeline_devices` in a config overlay or `ORT_QWEN4_PIPELINE_DEVICES`:
 
@@ -660,7 +705,7 @@ Unified `qwen4_graph` packages (`RC5`/`RC6` `QMoE` and `GGUF` `MoEPacked`) can a
 - `"split_layer": 0` selects the optimal cut dynamically from live GPU VRAM and `expert-profile.bin`. The partitioned `ModelProto` buffers are loaded directly from memory; for inspection, the host-side diagnostic `ORT_QWEN4_SPLIT_MODEL_DIR=<absolute dir>` also writes `model_stage0.onnx`, `model_stage1.onnx`, and `split_manifest.json` there (never overwriting existing files).
 - See [`docs/Qwen4ParallelDevices.md`](../../../docs/Qwen4ParallelDevices.md) for the recommended **2–8 GPU parallel MoE co-execution (`"parallel_devices": "auto"` or `ORT_QWEN4_PARALLEL_DEVICES="0,1[,2..7]"`)** mode (zero graph splitting, concurrent decode & prefill across up to 8 GPUs), and [`docs/Qwen4PipelineDevices.md`](../../../docs/Qwen4PipelineDevices.md) for the sequential two-stage pipeline-splitting contract.
 
-## 7. Long-Context QSA KV Cache Streaming (`>= 64K`)
+## 8. Long-Context QSA KV Cache Streaming (`>= 64K`)
 
 When MoE CPU/GPU offload is enabled on single-slot unified targets (`max_batch_size == 1`), `qwen4_graph` supports **QSA KV cache streaming** for long-context runs (`kv_capacity >= 65536`), keeping authoritative `past_key_values.<L>.key|value` tensors in pinned, device-mapped host RAM (`cudaHostAllocMapped`) with an on-GPU CLOCK second-chance hot-block cache (`ep.cuda.dsa_kv_hot_cache_tokens`):
 
