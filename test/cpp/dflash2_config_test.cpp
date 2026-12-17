@@ -3985,6 +3985,15 @@ TEST(Dflash2ConfigTest, AdaptiveDraftWidthUsesLongContextCalibration) {
   EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(medium_conf, /*is_dspark=*/false, relative_cost, 16384, 1.25f), 4u);
 }
 
+TEST(Dflash2ConfigTest, AdaptiveDraftWidthKeepsDsparkCalibrationIndependent) {
+  const std::array<float, 3> relative_cost{1.0f, 1.3f, 1.6f};
+  const std::array<float, 7> medium_conf{0.8f, 0.8f, 0.8f, 0.8f, 0.8f, 0.8f, 0.8f};
+  for (const size_t context : {16383u, 16384u}) {
+    EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(medium_conf, /*is_dspark=*/true, relative_cost, context), 2u);
+    EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(medium_conf, /*is_dspark=*/true, relative_cost, context, 1.0f), 2u);
+  }
+}
+
 TEST(Dflash2ConfigTest, AdaptiveDraftingRequiresASingleFullWidthGreedyRequest) {
   auto config = MakeDflash2Config().model.dflash2;
   config.block_size = 8;
@@ -4046,7 +4055,7 @@ TEST(Dflash2ConfigTest, AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold
   ASSERT_TRUE(expect_override || std::string_view{mode} == "default");
   const char* override = std::getenv("ORTGENAI_DFLASH2_ADAPTIVE_GAMMA");
   if (expect_override) {
-    ASSERT_STREQ(override, "1.25");
+    ASSERT_STREQ(override, "2.0");
   } else {
     ASSERT_EQ(override, nullptr);
   }
@@ -4086,7 +4095,7 @@ TEST(Dflash2ConfigTest, AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold
     std::vector<std::vector<int32_t>> drafts;
     ASSERT_TRUE(drafter.Propose(aux, feeds, drafts));
     ASSERT_EQ(drafts.size(), 1u);
-    EXPECT_EQ(drafts.front().size(), committed == 16384 && !expect_override ? 7u : 4u);
+    EXPECT_EQ(drafts.front().size(), expect_override ? 2u : (committed == 16384 ? 7u : 4u));
   }
 }
 
