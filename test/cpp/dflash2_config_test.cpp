@@ -4058,11 +4058,13 @@ TEST(Dflash2ConfigTest, AdaptiveDraftWidthUsesLongContextCalibration) {
 }
 
 TEST(Dflash2ConfigTest, AdaptiveDraftWidthKeepsDsparkCalibrationIndependent) {
-  const std::array<float, 3> relative_cost{1.0f, 1.3f, 1.6f};
-  const std::array<float, 7> medium_conf{0.8f, 0.8f, 0.8f, 0.8f, 0.8f, 0.8f, 0.8f};
+  const std::array<float, 3> relative_cost{1.0f, 1.21f, 1.6f};
+  std::array<float, 7> confidence;
+  confidence.fill(0.9f);
+  // DSpark selects four; also applying gamma 1.25 or 2.0 would select two.
   for (const size_t context : {16383u, 16384u}) {
-    EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(medium_conf, /*is_dspark=*/true, relative_cost, context), 2u);
-    EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(medium_conf, /*is_dspark=*/true, relative_cost, context, 1.0f), 2u);
+    EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(confidence, /*is_dspark=*/true, relative_cost, context), 4u);
+    EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(confidence, /*is_dspark=*/true, relative_cost, context, 2.0f), 4u);
   }
 }
 
