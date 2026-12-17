@@ -4136,7 +4136,7 @@ TEST(Dflash2ConfigTest, AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold
   ScopedSnapshotDirectory directory{"ortgenai-dflash-gamma"};
   const auto root = WriteAnchorRowIndexDrafterModel(8, 8, /*calibrated_scores=*/true, directory.Path());
   auto config = MakeDflash2Config();
-  config.config_path = fs::path{root.string()};
+  config.config_path = fs::path{root.native()};
   config.model.context_length = 32768;
   auto& draft = config.model.dflash2;
   draft.filename = "dflash2_anchor.onnx";
