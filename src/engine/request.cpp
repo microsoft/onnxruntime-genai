@@ -798,9 +798,13 @@ void Request::AppendDraftsForTransaction(size_t draft_count) {
   draft_verification_.Reset();
 }
 
-void Request::CommitAcceptedDraftsForTransaction(size_t accepted_count) {
+void Request::CommitAcceptedDraftsForTransaction(size_t accepted_count,
+                                                 std::span<const size_t> tree_evaluated) {
   if (accepted_count > staged_draft_count_) {
     throw std::logic_error("The step accepted more draft tokens than it staged.");
+  }
+  if (!tree_evaluated.empty() && tree_evaluated.size() != accepted_count + 1) {
+    throw std::logic_error("Tree verification did not count proposals for every selected token.");
   }
   const size_t proposed_count = staged_draft_count_;
   const size_t committed_length =
@@ -835,17 +839,17 @@ void Request::CommitAcceptedDraftsForTransaction(size_t accepted_count) {
       tokens_host_.insert(tokens_host_.end(), accepted_span.begin(), accepted_span.end());
       staged_draft_count_ = accepted_count;
       accepted_draft_count_ = accepted_count;
-      evaluated_draft_count_ = accepted_count + (accepted_count < proposed_count ? 1 : 0);
+      evaluated_draft_count_ = tree_evaluated.empty()
+                                   ? accepted_count + (accepted_count < proposed_count ? 1 : 0)
+                                   : tree_evaluated.back();
       return;
     }
   }
 
   for (size_t offset = 0; offset < accepted_count; ++offset) {
-    // Every iteration examines exactly one proposed draft position's target acceptance, whether or
-    // not it turns out to append/match/end the round below -- this is what lets
-    // Engine::RecordSpeculativeCommit read an exact "rows examined" count instead of inferring one
-    // from token_appended/finish_reason after the fact.
-    ++evaluated_draft_count_;
+    // Include the checks for this token even when it ends generation; later selections are
+    // discarded. Linear verification examines one proposal here, whereas a tree may try siblings.
+    evaluated_draft_count_ = tree_evaluated.empty() ? evaluated_draft_count_ + 1 : tree_evaluated[offset];
     const int32_t token = draft_tokens_[offset];
     const int64_t sequence_length_before = CurrentSequenceLength();
     search_->CommitToken(token);
@@ -895,8 +899,12 @@ void Request::CommitAcceptedDraftsForTransaction(size_t accepted_count) {
   // turn/context limit interrupted it) and the caller proposed more drafts than were confirmed,
   // that rejected position was examined (compared against the target's own argmax and found not to
   // match) even though it is not processed here, so it counts too.
-  if (!draft_verification_.completed_generation && accepted_count < proposed_count) {
-    ++evaluated_draft_count_;
+  if (!draft_verification_.completed_generation) {
+    if (!tree_evaluated.empty()) {
+      evaluated_draft_count_ = tree_evaluated.back();
+    } else if (accepted_count < proposed_count) {
+      ++evaluated_draft_count_;
+    }
   }
 }
 

@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 #include "backend_factory.h"
+#include "../ep/cuda/state_update_replay_desc.h"
 #include "../logging.h"
 #include "../models/env_utils.h"
 #include "../models/qwen4_graph.h"
@@ -100,9 +101,20 @@ size_t TreeCompactionReservedBytes(const Model& model) {
   const size_t layers = static_cast<size_t>(std::max(0, model.config_->model.decoder.num_hidden_layers));
   const size_t descriptor_bytes =
       CheckedMtpMultiply(CheckedMtpAdd(CheckedMtpMultiply(4, layers), 1), sizeof(TableRowCompactionDesc));
-  return CheckedMtpMultiply(
-      CheckedMtpAdd(descriptor_bytes, kDriverAllocationGranularity - 1) / kDriverAllocationGranularity,
-      kDriverAllocationGranularity);
+  const auto rounded_allocation = [](size_t bytes) {
+    return CheckedMtpMultiply(
+        CheckedMtpAdd(bytes, kDriverAllocationGranularity - 1) / kDriverAllocationGranularity,
+        kDriverAllocationGranularity);
+  };
+  const auto& batching = model.config_->engine.dynamic_batching;
+  const size_t replay_bytes = batching
+                                  ? CheckedMtpMultiply(
+                                        CheckedMtpMultiply(batching->max_batch_size,
+                                                           FixedStatePool::MaxReplayDescriptorsPerRequest(model)),
+                                        sizeof(cuda::StateUpdateReplayDescGpu))
+                                  : 0;
+  // Replay and compaction retain separate arrays, but growth releases the previous array first.
+  return CheckedMtpAdd(rounded_allocation(descriptor_bytes), rounded_allocation(replay_bytes));
 }
 
 namespace {

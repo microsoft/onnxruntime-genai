@@ -1085,7 +1085,8 @@ Commit consumes the pending tree even when no draft nodes were scheduled; a retr
 rollback still preserves it. Engine-hosted UBTree does not support prefix caching:
 it defaults to disabled and explicitly enabling it is rejected.
 
-Target verification requires the decoder graph to expose the `int32[total_tokens]`
+Target verification requires transactional Engine execution and a decoder that provides
+per-token logits. The decoder graph must also expose the `int32[total_tokens]`
 `model.decoder.inputs.tree_parent_ids` tensor (`-1` at a tree root, `0..W-2` for intra-request
 parent offsets, and `-2` for non-tree requests in the same packed batch). Scheduling a draft tree
 against a target model that omits `tree_parent_ids` is rejected before execution rather than
@@ -1105,7 +1106,8 @@ Verification walks from root node `0` down child edges (`parent_ids[child] == cu
 matching greedy children or performing multi-draft residual rejection sampling across sibling
 proposals until a mismatch, stop token, or turn token budget is reached. It emits the accepted
 tokens and, on a mismatch or leaf with no stop condition and budget remaining, a target
-correction or bonus token. Because the accepted root-to-node path
+correction or bonus token. Acceptance statistics count the siblings examined for each retained
+output token; a leaf bonus evaluates no proposal. Because the accepted root-to-node path
 `accepted_nodes = [0, n_1, n_2, ...]` need not occupy contiguous packed indices `0, 1, 2, ...`,
 `CacheStepReservation::CommitTreePath` compacts state in place before narrowing the reservation to
 `accepted_nodes.size()` slots:
@@ -1121,10 +1123,11 @@ correction or bonus token. Because the accepted root-to-node path
   compacts `aux_hidden_states` rows for subsequent block-drafter conditioning, followed by
   `CommitPrefix(request_id, step_tokens, accepted_nodes.size())`.
 
-On CUDA, `CompactTableRows` allocates its device descriptor array on the first tree commit, after
-the KV pool has been sized. Automatic sizing therefore reserves the largest array (four descriptors
-per decoder layer plus one for `aux_hidden_states`, rounded up to 2 MiB) before choosing the block
-count; an explicit `num_blocks` pins the pool and must leave that headroom itself.
+On CUDA, the compaction and fixed-state replay descriptor arrays are allocated after the KV pool
+has been sized. Automatic sizing reserves both arrays before choosing the block count: up to four
+compaction descriptors per decoder layer plus one for `aux_hidden_states`, and one replay descriptor
+per fixed-state tensor per active request. Each allocation is rounded up separately to 2 MiB.
+An explicit `num_blocks` pins the pool and must leave that headroom itself.
 
 ### Engine-hosted MTP head: operational contract
 

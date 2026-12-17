@@ -6807,20 +6807,19 @@ TEST_F(EngineRunTest, DraftTreeGreedyAcceptsNonContiguousPathAndMatchesSequentia
     ASSERT_EQ(ev.token, next_tok);
   }
 
-  // Tree verification: root 0 -> children {node 1 (tok=11), node 2 (tok=12)};
-  // node 1 -> child 3 (tok=13); node 2 -> child 4 (tok=14).
-  // Target verify rows [0..4] = {12, 30, 14, 31, 25} accept noncontiguous path {0, 2, 4} + bonus 25.
+  // Root 0 examines three siblings before accepting node 3 (tok=12). Node 3
+  // accepts node 5 (tok=14), whose leaf emits bonus 25 without examining a proposal.
   auto tree_engine = MakeDoublesEngine(model_, /*capacity=*/8, filler);
-  tree_engine.cache->SetMaxDraftTokensPerStep(4);
+  tree_engine.cache->SetMaxDraftTokensPerStep(5);
   auto tree_req = CreateRequestWithPrompt(tree_engine.engine, Prompt(10));
   ASSERT_EQ(RunOne(*tree_engine.engine).request, tree_req);
 
-  const std::array<int32_t, 4> drafts{11, 12, 13, 14};
-  const std::array<int32_t, 5> parents{-1, 0, 0, 1, 2};
-  const std::array<int32_t, 5> depths{0, 1, 1, 2, 2};
+  const std::array<int32_t, 5> drafts{11, 15, 12, 13, 14};
+  const std::array<int32_t, 6> parents{-1, 0, 0, 0, 1, 3};
+  const std::array<int32_t, 6> depths{0, 1, 1, 1, 2, 2};
   tree_req->SetDraftTree(drafts, parents, depths);
   ASSERT_TRUE(tree_req->HasDraftTree());
-  tree_engine.executor->SetVerifyRowTokens({12, 30, 14, 31, 25});
+  tree_engine.executor->SetVerifyRowTokens({12, 30, 30, 14, 31, 25});
 
   std::array<EngineEvent, 4> events;
   ASSERT_EQ(tree_engine.engine->Run(events), 3u);
@@ -6832,9 +6831,11 @@ TEST_F(EngineRunTest, DraftTreeGreedyAcceptsNonContiguousPathAndMatchesSequentia
   EXPECT_EQ(tree_req->TurnGeneratedTokens(), ref_req->TurnGeneratedTokens());
   EXPECT_FALSE(tree_req->HasDraftTree());
   ASSERT_EQ(tree_engine.cache->tree_commits.size(), 1u);
-  EXPECT_EQ(tree_engine.cache->tree_commits[0].step_tokens, 5u);
-  EXPECT_EQ(tree_engine.cache->tree_commits[0].accepted_nodes, (std::vector<int32_t>{0, 2, 4}));
-  EXPECT_EQ(tree_engine.engine->GetSpeculativeStats().draft_tokens_accepted, 2u);
+  EXPECT_EQ(tree_engine.cache->tree_commits[0].step_tokens, 6u);
+  EXPECT_EQ(tree_engine.cache->tree_commits[0].accepted_nodes, (std::vector<int32_t>{0, 3, 5}));
+  const auto stats = tree_engine.engine->GetSpeculativeStats();
+  EXPECT_EQ(stats.draft_tokens_accepted, 2u);
+  EXPECT_EQ(stats.draft_tokens_evaluated, 4u);
 }
 
 TEST_F(EngineRunTest, ExplicitDraftTreeUsesCapacitySeparateFromLinearDrafts) {
@@ -6882,7 +6883,7 @@ TEST_F(EngineRunTest, DraftTreeSampledNonContiguousPathAndMixedBatch) {
   const int32_t eos = EosToken(*model_);
   const int32_t filler = eos == 5 ? 6 : 5;
   auto engine = MakeDoublesEngine(model_, /*capacity=*/8, filler);
-  engine.cache->SetMaxDraftTokensPerStep(4);
+  engine.cache->SetMaxDraftTokensPerStep(5);
 
   auto options = SampledTurnOptions(/*seed=*/4242);
   options.temperature = 1.0f;
@@ -6893,32 +6894,32 @@ TEST_F(EngineRunTest, DraftTreeSampledNonContiguousPathAndMixedBatch) {
   std::array<EngineEvent, 4> init_events;
   ASSERT_EQ(engine.engine->Run(init_events), 2u);
 
-  // Root 0 puts 100% target probability on token 12 (sibling node 2), 0% on token 11 (sibling node 1);
-  // node 2 puts 100% target probability on token 14 (child node 4); node 4 puts 100% on bonus token 25.
-  // Residual rejection sampling deterministically rejects node 1 (p=0/q=1=0), accepts sibling node 2 (p=1/q=1=1),
-  // accepts child node 4 (p=1/q=1=1), and draws bonus 25, while linear_peer decodes 1 token in the same batch.
+  // Root 0 rejects nodes 1 and 2 and accepts node 3 (tok=12). Node 3 accepts
+  // child 5 (tok=14), then emits bonus 25 without examining a proposal at the leaf.
   const size_t vocab = static_cast<size_t>(model_->config_->model.vocab_size);
   auto peak_logits = [&](int32_t tok) {
     std::vector<float> row(vocab, -1000.0f);
     row.at(static_cast<size_t>(tok)) = 50.0f;
     return row;
   };
-  const std::array<int32_t, 4> drafts{11, 12, 13, 14};
-  const std::array<int32_t, 5> parents{-1, 0, 0, 1, 2};
-  const std::array<int32_t, 5> depths{0, 1, 1, 2, 2};
-  const std::array<TargetTokenSelection, 4> dists{
+  const std::array<int32_t, 5> drafts{11, 15, 12, 13, 14};
+  const std::array<int32_t, 6> parents{-1, 0, 0, 0, 1, 3};
+  const std::array<int32_t, 6> depths{0, 1, 1, 1, 2, 2};
+  const std::array<TargetTokenSelection, 5> dists{
       SingletonDraftDistribution(11),
+      SingletonDraftDistribution(15),
       SingletonDraftDistribution(12),
       SingletonDraftDistribution(13),
       SingletonDraftDistribution(14),
   };
   tree_req->SetDraftTree(drafts, parents, depths, dists);
   engine.executor->SetVerifyRowLogits({
-      peak_logits(12),  // tree node 0 -> token 12 (node 2)
+      peak_logits(12),  // tree node 0 -> token 12 (node 3)
       peak_logits(30),  // tree node 1 (unused)
-      peak_logits(14),  // tree node 2 -> token 14 (node 4)
-      peak_logits(31),  // tree node 3 (unused)
-      peak_logits(25),  // tree node 4 -> bonus 25
+      peak_logits(30),  // tree node 2 (unused)
+      peak_logits(14),  // tree node 3 -> token 14 (node 5)
+      peak_logits(31),  // tree node 4 (unused)
+      peak_logits(25),  // tree node 5 -> bonus 25
       peak_logits(29),  // linear_peer single decode row -> 29
   });
 
@@ -6933,7 +6934,10 @@ TEST_F(EngineRunTest, DraftTreeSampledNonContiguousPathAndMixedBatch) {
   EXPECT_EQ(events[3].request, linear_peer);
   EXPECT_EQ(events[3].token, 29);
   ASSERT_EQ(engine.cache->tree_commits.size(), 1u);
-  EXPECT_EQ(engine.cache->tree_commits[0].accepted_nodes, (std::vector<int32_t>{0, 2, 4}));
+  EXPECT_EQ(engine.cache->tree_commits[0].accepted_nodes, (std::vector<int32_t>{0, 3, 5}));
+  const auto stats = engine.engine->GetSpeculativeStats();
+  EXPECT_EQ(stats.draft_tokens_accepted, 2u);
+  EXPECT_EQ(stats.draft_tokens_evaluated, 4u);
 }
 
 TEST_F(EngineRunTest, DraftTreeStopBudgetTruncationAndRetryableRollback) {
@@ -6970,6 +6974,7 @@ TEST_F(EngineRunTest, DraftTreeStopBudgetTruncationAndRetryableRollback) {
   EXPECT_EQ(events[1].token, 13);
   EXPECT_TRUE(events[1].flags & EngineEventFlagTurnFinished);
   EXPECT_TRUE(request->IsTurnComplete());
+  EXPECT_EQ(engine.engine->GetSpeculativeStats().draft_tokens_evaluated, 3u);
 }
 
 TEST_F(EngineRunTest, DraftTreeCompositeCommitsNonContiguousPagedKvAndFixedState) {

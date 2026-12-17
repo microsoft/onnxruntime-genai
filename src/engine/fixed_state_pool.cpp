@@ -1203,6 +1203,21 @@ void FixedStateReservation::Discard() {
   pool_->Discard(*this);
 }
 
+size_t FixedStatePool::MaxReplayDescriptorsPerRequest(const Model& model) {
+  const auto& decoder = model.config_->model.decoder;
+  const ModelStateManifest manifest{decoder};
+  size_t count = 0;
+  for (const auto& group : manifest.StateGroups()) {
+    if (!group.state_update || !group.state_update->enabled) continue;
+    const size_t bindings = group.kind == StateGroupKind::FixedIndexer
+                                ? 1  // One combined replay descriptor for all indexer state.
+                                : FixedStateTemplates(decoder, group.kind).size();
+    count = CheckedAdd(count, CheckedMultiply(bindings, group.layer_ids.size(), "replay descriptors"),
+                       "replay descriptors");
+  }
+  return count;
+}
+
 size_t FixedStatePool::StateBankBytes(const Model& model, size_t capacity) {
   const auto& decoder = model.config_->model.decoder;
   const ModelStateManifest manifest{decoder};
