@@ -36,6 +36,21 @@ namespace {
 // pay for splitting the keys across the GPU.
 constexpr int64_t kDflash2LongKvLength = 1024;
 
+float Dflash2GammaOverride() {
+  static const float gamma = []() {
+    const auto value = GetEnv("ORTGENAI_DFLASH2_ADAPTIVE_GAMMA", kMaxEnvironmentVariableBytes);
+    if (!value) {
+      if (g_log.enabled && g_log.warning) {
+        Log("warning", "Could not read ORTGENAI_DFLASH2_ADAPTIVE_GAMMA; using the default DFlash2 gamma.");
+      }
+      return 0.0f;
+    }
+    const float parsed = std::strtof(value->c_str(), nullptr);
+    return parsed > 0.1f && parsed < 10.0f ? parsed : 0.0f;
+  }();
+  return gamma;
+}
+
 void WarnSnapshotFailure(const char* operation, const std::system_error& error) noexcept {
   if (!g_log.enabled || !g_log.warning) return;
   try {
@@ -2612,17 +2627,9 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
           feeds[feed_index].first_position, feeds[feed_index].aux_row_count,
           "DFlash 2 adaptive draft context length");
       const size_t context_length = CheckedAdd(aux_end, 1, "DFlash 2 adaptive draft anchor position");
-      static const float dflash2_gamma_override = []() {
-        const auto value = GetEnv("ORTGENAI_DFLASH2_ADAPTIVE_GAMMA");
-        if (!value.empty()) {
-          const float parsed = std::strtof(value.c_str(), nullptr);
-          if (parsed > 0.1f && parsed < 10.0f) return parsed;
-        }
-        return 0.0f;
-      }();
       const size_t best_k = SelectAdaptiveDraftWidth(
           std::span<const float>(step_conf.data(), num_spec), config_.is_dspark, cost, context_length,
-          dflash2_gamma_override);
+          config_.is_dspark ? 0.0f : Dflash2GammaOverride());
       out.resize(best_k);
     }
   }
