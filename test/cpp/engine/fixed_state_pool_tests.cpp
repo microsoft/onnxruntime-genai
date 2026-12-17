@@ -3142,6 +3142,14 @@ class DeferredFixedStatePoolTest : public FixedStatePoolTest {
       24.0f, 30.0f, 30.0f, 38.0f, 31.5f, 40.0f, 36.5f, 46.5f};
 };
 
+TEST_F(DeferredFixedStatePoolTest, RejectsPendingCountsWithoutDynamicRankOneShape) {
+  for (const auto* input : {"input_ids", "state_update_active"}) {
+    SCOPED_TRACE(input);
+    model_->config_->model.decoder.inputs.state_update_pending_count = input;
+    EXPECT_THROW(MakePool(1), std::runtime_error);
+  }
+}
+
 TEST_F(DeferredFixedStatePoolTest, VerifyLeavesAcceptedPrefixPendingForTheNextStep) {
   auto pool = MakePool(1);
   MakeResident(*pool, kRequestA, 1.0f);

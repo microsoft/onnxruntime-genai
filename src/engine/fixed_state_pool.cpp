@@ -1336,12 +1336,14 @@ FixedStatePool::FixedStatePool(std::shared_ptr<Model> model, size_t capacity,
             }
             const auto pending_shape = impl_->model->session_info_.GetInputShape(pending_name);
             if (impl_->model->session_info_.GetInputDataType(pending_name) != captured.data_type ||
+                pending_shape.empty() || pending_shape.front() != -1 ||
                 pending_shape.size() != captured.session_shape.size() ||
                 !std::equal(pending_shape.begin() + 1, pending_shape.end(),
                             captured.session_shape.begin() + 1)) {
               throw std::runtime_error(
                   "Deferred state_update input '" + pending_name +
-                  "' must match the dtype and geometry of output '" + captured.name + "'.");
+                  "' must have a dynamic batch dimension and match the dtype and non-batch geometry of output '" +
+                  captured.name + "'.");
             }
             (is_conv ? spec.pending_value_name : spec.pending_capsule_name) = pending_name;
           }
@@ -1422,10 +1424,11 @@ FixedStatePool::FixedStatePool(std::shared_ptr<Model> model, size_t capacity,
     }
     if (!impl_->model->session_info_.HasInput(pending_count_name) ||
         impl_->model->session_info_.GetInputDataType(pending_count_name) !=
-            ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32) {
+            ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 ||
+        impl_->model->session_info_.GetInputShape(pending_count_name) != std::vector<int64_t>{-1}) {
       throw std::runtime_error(
           "Deferred state_update pending_count input '" + pending_count_name +
-          "' must be an int32 graph input.");
+          "' must be a rank-one int32 graph input with a dynamic batch dimension.");
     }
     // The pending inputs are graph inputs, so they are bound even when capture is disabled; every
     // pending count then stays zero.
