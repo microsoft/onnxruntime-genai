@@ -13,7 +13,8 @@ model-builder package and, optionally, an EXL3 package (for example the output o
 ``model.embedding`` and every runtime-profile overlay), and each graph is linked together with the external-data
 files its own initializers name, after checking that they stay inside the package and cover every tensor's bytes.
 Packages that configure vision, speech or encoder components are rejected before any output is written. The
-drafter KV page size follows each target's ``engine.dynamic_batching.block_size``.
+drafter KV page size follows each target's ``engine.dynamic_batching.block_size``. The batch-4 tier
+is rejected if it would replace an existing tier's decoder, session options, or other non-tuning settings.
 
 One drafter is exported per activation dtype of the configured decoders (``ubtree.onnx`` for the base decoder,
 ``ubtree_<dtype>.onnx`` for another), each adopting its paired decoder's LM head (INT4 ``MatMulNBits`` or EXL3
@@ -433,11 +434,11 @@ def build_ubtree_drafter(
     target_onnx: Path,
     paged_block_size: int,
     filename: str = "ubtree.onnx",
-) -> None:
+) -> dict:
     """Export a UBTree drafter with ``io_dtype`` I/O that adopts ``target_onnx``'s LM head.
 
     The shared block-drafter adoption path copies the target's LM-head operator, attributes and weights into the
-    drafter before it is saved, so the drafter graph is self-contained.
+    drafter before it is saved, so the drafter graph is self-contained. Return the matching runtime config.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     for old_f in (out_dir / filename, out_dir / f"{filename}.data"):
@@ -466,6 +467,9 @@ def build_ubtree_drafter(
     load_adopted_lm_head(builder)
     builder.save_model(str(out_dir))
     shutil.rmtree(builder.cache_dir, ignore_errors=True)
+    section = builder.genai_config_section()
+    section["aux_hidden_state_layers"] = [int(layer) + 1 for layer in builder.target_layer_ids]
+    return section
 
 
 def load_adopted_lm_head(builder: UBTreeBuilder) -> None:
@@ -488,74 +492,31 @@ def load_adopted_lm_head(builder: UBTreeBuilder) -> None:
         value.const_value = ir.Tensor(array, dtype=tensor.dtype, name=tensor.name)
 
 
-def make_ubtree_dflash2_config_section(
-    filename: str, shared_inits: list[dict], tree_budget: int = 15, tree_budget_mb: int = 7
-) -> dict:
-    return {
-        "filename": filename,
-        "is_ubtree": True,
-        "session_options": {
-            "ep.cuda.fpa_intb_gemm": "1",
-            "session.use_device_allocator_for_initializers": "1",
-            "session.paged_attention.skip_input_sanitizer": "1",
-            "ep.cuda.matmul_nbits_m_chunk_size": "512",
-            "ep.cuda.enable_gemm_auto_tune": "1",
-            "provider_options": [
-                {
-                    "cuda": {
-                        "enable_cuda_graph": "1",
-                    }
-                }
-            ],
-        },
-        "num_hidden_layers": 5,
-        "num_key_value_heads": 4,
-        "head_size": 256,
-        "block_size": 16,
-        "num_draft_tokens": 15,
-        "selector_top_k": 64,
-        "mask_token_id": 248319,
-        "sliding_window": -1,
-        "tree_budget": tree_budget,
-        "tree_budget_multibatch": tree_budget_mb,
-        "supertree_width": 12,
-        "tree_depth_bonus": 0.0,
-        "main_aux_hidden_states": "aux_hidden_states",
-        "inputs": {
-            "aux_hidden_states": "aux_hidden_states",
-            "input_ids": "input_ids",
-            "qkv_row_map": "qkv_row_map",
-            "block_row_index": "block_row_index",
-            "cumulative_sequence_lengths": "cumulative_sequence_lengths",
-            "past_sequence_lengths": "past_sequence_lengths",
-            "block_table": "block_table",
-            "attention_metadata": "attention_metadata",
-            "past_key_names": "past_key_values.%d.key",
-            "past_value_names": "past_key_values.%d.value",
-            "inputs_embeds": "inputs_embeds",
-        },
-        "outputs": {
-            "candidate_ids": "draft_candidate_ids",
-            "scores": "draft_scores",
-            "present_key_names": "present.%d.key",
-            "present_value_names": "present.%d.value",
-        },
-        "aux_hidden_state_layers": [6, 20, 34, 48, 62],
-        "shared_initializers": shared_inits,
-    }
-
-
-def insert_memory_tier(profiles: list[dict], profile: dict) -> None:
+def insert_memory_tier(profiles: list[dict], profile: dict, base_config: dict) -> None:
     """Append ``profile``, narrowing existing tiers so no two total-device-memory ranges overlap.
 
     GenAI rejects overlapping eligibility ranges, so a tier that straddles one edge of the new range is clipped to
     end before (or start after) it. A tier inside the new range, or one that would have to be split, is an error.
+    The batch-4 tier can retune batching and chunk size, but must not drop other source overrides.
     """
+    def displaced_field(source: dict, replacement: dict, base: dict, prefix: tuple[str, ...] = ()) -> str | None:
+        for key, value in source.items():
+            path = (*prefix, key)
+            if isinstance(value, dict):
+                if field := displaced_field(value, replacement.get(key, {}), base.get(key, {}), path):
+                    return field
+            elif key in replacement and (prefix == ("engine", "dynamic_batching") or path == ("search", "chunk_size")):
+                continue
+            elif value != replacement.get(key, base.get(key)):
+                return ".".join(path)
+        return None
+
     eligibility = profile["eligibility"]
     low = eligibility["minimum_total_device_memory_bytes"]
     high = eligibility["maximum_total_device_memory_bytes"]
-    profiles[:] = [other for other in profiles if other.get("id") != profile["id"]]
     for other in profiles:
+        if other.get("id") == profile["id"]:
+            raise ValueError(f"runtime profile {profile['id']!r} is reserved for batch-4 tuning")
         other_eligibility = other.get("eligibility", {})
         integrated = (other_eligibility.get("is_integrated"), eligibility.get("is_integrated"))
         if None not in integrated and integrated[0] != integrated[1]:
@@ -570,6 +531,10 @@ def insert_memory_tier(profiles: list[dict], profile: dict) -> None:
             raise ValueError(
                 f"runtime profile {other.get('id')!r} cannot make room for {profile['id']!r} "
                 f"({low}..{high} bytes of total device memory)"
+            )
+        if field := displaced_field(other.get("overlay", {}), profile["overlay"], base_config):
+            raise ValueError(
+                f"runtime profile {other.get('id')!r}: adding {profile['id']!r} would displace {field}"
             )
         if other_low < low:
             other_eligibility["maximum_total_device_memory_bytes"] = low - 1
@@ -658,6 +623,7 @@ def update_runtime_profiles(
             },
             "overlay": overlay,
         },
+        cfg,
     )
 
 
@@ -681,10 +647,11 @@ def build_package(
 
     drafters = target.drafter_names()
     shared_by_drafter: dict[str, list[dict]] = {}
+    configs_by_drafter: dict[str, dict] = {}
     for dtype, filename in drafters.items():
         decoder = next(name for name in target.decoders if target.decoder_dtypes[name] == dtype)
         io_dtype, dtype_name = DRAFTER_DTYPES[dtype]
-        build_ubtree_drafter(
+        configs_by_drafter[filename] = build_ubtree_drafter(
             dst_pkg, ubtree_ckpt, target_bf16_dir, embed_weight, io_dtype, dst_pkg / decoder, target.page_size, filename
         )
         shared_by_drafter[filename] = lm_head_shared_initializers(dst_pkg / filename, dst_pkg / decoder, decoder)
@@ -709,10 +676,24 @@ def build_package(
     decoder_cfg = cfg["model"]["decoder"]
     shared_inits = merge_shared_initializers(copy.deepcopy(decoder_cfg.get("shared_initializers", [])), lm_head_shared)
     decoder_cfg["shared_initializers"] = copy.deepcopy(shared_inits)
-    cfg["model"]["dflash2"] = make_ubtree_dflash2_config_section(
-        base_drafter, shared_inits, tree_budget=15, tree_budget_mb=7
+    drafter_cfg = configs_by_drafter[base_drafter]
+    tree_budget = min(drafter_cfg["tree_budget"], 15)
+    drafter_cfg.update(
+        shared_initializers=shared_inits,
+        tree_budget=tree_budget,
+        tree_budget_multibatch=min(tree_budget, 7),
+        tree_depth_bonus=0.0,
+        session_options={
+            "ep.cuda.fpa_intb_gemm": "1",
+            "session.use_device_allocator_for_initializers": "1",
+            "session.paged_attention.skip_input_sanitizer": "1",
+            "ep.cuda.matmul_nbits_m_chunk_size": "512",
+            "ep.cuda.enable_gemm_auto_tune": "1",
+            "provider_options": [{"cuda": {"enable_cuda_graph": "1"}}],
+        },
     )
-    cfg["speculative"] = {"max_draft_tokens": 15}
+    cfg["model"]["dflash2"] = drafter_cfg
+    cfg["speculative"] = {"max_draft_tokens": tree_budget}
     update_runtime_profiles(cfg, target, drafters, variant)
     (dst_pkg / "genai_config.json").write_text(json.dumps(cfg, indent=4), encoding="utf-8")
     print(f"=== Completed {dst_pkg} ===", flush=True)
