@@ -609,9 +609,14 @@ def update_runtime_profiles(
     base_decoder = target.decoders[0]
     base_drafter = drafters[target.decoder_dtypes[base_decoder]]
 
-    def assign_drafter(model_overlay: dict) -> None:
+    def assign_drafter(model_overlay: dict, profile_id: str) -> None:
         decoder = model_overlay.get("decoder", {}).get("filename", base_decoder)
         drafter = drafters[target.decoder_dtypes[decoder]]
+        for key in ("ubtree", "dflash2"):
+            if key in model_overlay:
+                options = model_overlay[key]
+                if not isinstance(options, dict) or options.keys() - {"filename"}:
+                    raise ValueError(f"Runtime profile {profile_id!r}: model.{key} supports only 'filename'")
         if (alias := model_overlay.pop("ubtree", None)) is not None:
             model_overlay["dflash2"] = alias
         model_overlay.pop("dspark", None)
@@ -624,7 +629,7 @@ def update_runtime_profiles(
         model_overlay = overlay.get("model")
         if model_overlay is not None:
             model_overlay.pop("mtp", None)
-            assign_drafter(model_overlay)
+            assign_drafter(model_overlay, profile["id"])
         batching_overlay = overlay.get("engine", {}).get("dynamic_batching")
         if batching_overlay is not None and "prefix_caching" in batching_overlay:
             batching_overlay["prefix_caching"] = False
@@ -639,7 +644,7 @@ def update_runtime_profiles(
         model_overlay = {"decoder": {"filename": decoder}}
         if embedding is not None:
             model_overlay["embedding"] = {"filename": embedding}
-        assign_drafter(model_overlay)
+        assign_drafter(model_overlay, BATCH4_PROFILE_ID)
         overlay = {"model": model_overlay, **overlay}
     low, high = BATCH4_TOTAL_MEMORY_BYTES
     insert_memory_tier(
