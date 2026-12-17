@@ -5203,7 +5203,10 @@ class Model:
                 or q_norm_weight
                 or k_norm_weight
             ):
-                raise NotImplementedError("Unsupported FP16 PagedAttention geometry, inputs or attributes for AMDGPU HIP.")
+                raise NotImplementedError(
+                    "AMDGPU HIP PagedAttention export supports optimized Qwen FP16 target layouts only; "
+                    "generic HIP FP16 targets, including local-window attention, are outside this exporter scope."
+                )
         if self.kv_cache_attrs.get("bit_width", 0) == 4:
             attributes.update(k_cache_dtype="int4", v_cache_dtype="int4")
         rotation = self.kv_cache_attrs.get("rotation", "NONE")

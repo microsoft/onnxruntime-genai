@@ -13,7 +13,7 @@ constexpr const char* kAMDGPUExecutionProviderName = "AMDGPUExecutionProvider";
 DeviceInterface* GetAMDGPUInterface();
 std::unique_ptr<OrtSession> CreateAMDGPUReplaySession(const OrtSessionOptions& model_options);
 void ReplayAMDGPUStateUpdates(DeviceInterface& device, OrtSession* session,
-							 std::span<const StateUpdateReplayDesc> descriptors);
+                              std::span<const StateUpdateReplayDesc> descriptors);
 
 // Acquire a reference to the shared AMDGPU interface singleton, once per Model whose device is AMDGPU.
 // Pairs with the release in CloseAMDGPUInterface so the singleton outlives every model using it (e.g.

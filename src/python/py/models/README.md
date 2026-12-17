@@ -519,6 +519,8 @@ Packed vision with MTP is not supported: use `exclude_mtp=true`, or select a sup
 The source builder accepts `-e amdgpu` for the AMDGPU umbrella EP's HIP profile.
 Paged exports use FP16 I/O (also with INT4 weights), FP16 KV caches, and FP32
 Qwen recurrent states. Graph capture is disabled in the exported provider options.
+This exporter targets optimized Qwen FP16 layouts, not generic HIP FP16 targets
+such as local-window attention. This is an export restriction, not a limit on all HIP kernels.
 CUDA-specific packing and quantized KV caches are not enabled for AMDGPU.
 Qwen compact recurrent-state capture is supported with `state_update_capacity=1`
 through `7`; partial draft acceptance requires a HIP EP implementing

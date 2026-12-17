@@ -104,12 +104,13 @@ def amdgpu_model(tmp_path, request):
     return _model_without_state_updates(tmp_path, "amdgpu", request.param)
 
 
-def _run_amdgpu_package(model_dir, prompt, width):
+def _run_amdgpu_package(model_dir, prompt, width, *, profile="hip"):
     config = og.Config(str(model_dir))
     config.clear_providers()
     config.append_provider("amdgpu")
-    config.set_provider_option("amdgpu", "profile", "hip")
+    config.set_provider_option("amdgpu", "profile", profile)
     config.set_provider_option("amdgpu", "enable_graph_capture", "0")
+    config.overlay(json.dumps({"search": {"max_length": len(prompt) + 128}}))
     if width:
         config.overlay(json.dumps({"speculative": {"max_draft_tokens": width}}))
     else:
@@ -148,13 +149,20 @@ def _run_amdgpu_package(model_dir, prompt, width):
     return tokens, partial_lengths
 
 
-def test_amdgpu_dflash2_partial_acceptance_matches_target_only():
+@pytest.fixture
+def amdgpu_dflash2_package_and_prompt():
     model_dir = os.environ.get("AMDGPU_DFLASH2_MODEL_DIR")
     prompt_result = os.environ.get("AMDGPU_DFLASH2_PROMPT_RESULT")
     if not (os.environ.get("AMDGPU_EP_PATH") and model_dir and prompt_result):
         pytest.skip("Set AMDGPU_EP_PATH, AMDGPU_DFLASH2_MODEL_DIR and AMDGPU_DFLASH2_PROMPT_RESULT.")
-    prompt = np.asarray(json.loads(Path(prompt_result).read_text())["scenario_metrics"]["prompt_token_ids"],
-                        dtype=np.int32)
+    prompt = np.asarray(
+        json.loads(Path(prompt_result).read_text())["scenario_metrics"]["prompt_token_ids"], dtype=np.int32
+    )
+    return model_dir, prompt
+
+
+def test_amdgpu_dflash2_partial_acceptance_matches_target_only(amdgpu_dflash2_package_and_prompt):
+    model_dir, prompt = amdgpu_dflash2_package_and_prompt
     reference, _ = _run_amdgpu_package(model_dir, prompt, 0)
     partial_lengths = set()
     for width in (3, 7):
@@ -162,6 +170,15 @@ def test_amdgpu_dflash2_partial_acceptance_matches_target_only():
         assert tokens == reference
         partial_lengths.update(lengths)
     assert len(partial_lengths) >= 2, partial_lengths
+
+
+def test_amdgpu_dflash2_numeric_profile_wrap_matches_target_only(amdgpu_dflash2_package_and_prompt):
+    model_dir, prompt = amdgpu_dflash2_package_and_prompt
+    # Five 1024-token appends exercise the old 10-page collision and wrap the expanded 18-page ring.
+    prompt = np.resize(prompt, 5 * 1024)
+    reference, _ = _run_amdgpu_package(model_dir, prompt, 0, profile="5")
+    tokens, _ = _run_amdgpu_package(model_dir, prompt, 7, profile="5")
+    assert tokens == reference
 
 
 def _request(engine, prompt, max_new_tokens, sinks):

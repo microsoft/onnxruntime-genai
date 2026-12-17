@@ -31,6 +31,7 @@
 #include "engine/step_plan.h"
 #include "ep/webgpu/session_options.h"
 #include "models/decoder_only.h"
+#include "models/env_utils.h"
 #include "models/io/kv_cache.h"
 #include "models/session_options.h"
 #include "ort_genai.h"
@@ -1388,6 +1389,19 @@ TEST(Dflash2ConfigTest, AmdgpuRingPreservesIngestQueryHistory) {
   EXPECT_EQ(Dflash2Drafter::PoolBlocks(config, 256, 1, true), 18u);
 }
 
+TEST(Dflash2ConfigTest, NumericAmdgpuProfileBudgetsExpandedRing) {
+  const auto package = GetEnv("AMDGPU_DFLASH2_MODEL_DIR");
+  if (package.empty()) GTEST_SKIP();
+  auto config = CreateConfig(GetOrtEnv(), package.c_str());
+  auto drafter_config = CreateDflash2Config(*config);
+  ClearProviders(*drafter_config);
+  SetProviderOption(*drafter_config, "AMDGPU", "profile", "5");
+  Dflash2Model drafter{std::move(drafter_config), GetOrtEnv()};
+  ASSERT_TRUE(drafter.UsesAmdgpuKvCache());
+  const bool uses_amdgpu_kv_cache = drafter.UsesAmdgpuKvCache();
+  EXPECT_EQ(Dflash2Drafter::PoolBlocks(*config, 256, 1, uses_amdgpu_kv_cache), 18u);
+}
+
 TEST(Dflash2ConfigTest, HostCheckpointDoesNotConsumeDeviceBudget) {
   auto model = CreateModel(GetOrtEnv(), MODEL_PATH "engine/synthetic-composite");
   auto& batching = *model->config_->engine.dynamic_batching;
@@ -2029,8 +2043,8 @@ TEST_P(Dflash2StorageRestoreTest, ExecutesWindowedRestoreAcrossRingWrap) {
   draft.session_options->provider_options.push_back({"CPU", {}});
 
   auto model = std::make_shared<Dflash2Model>(CreateDflash2Config(config), GetOrtEnv());
-  EXPECT_FALSE(model->UsesHipPagedAttention());
-  const size_t ring_blocks = Dflash2Drafter::PoolBlocks(config, 4, 1, model->UsesHipPagedAttention());
+  EXPECT_FALSE(model->UsesAmdgpuKvCache());
+  const size_t ring_blocks = Dflash2Drafter::PoolBlocks(config, 4, 1, model->UsesAmdgpuKvCache());
   ASSERT_LT(ring_blocks * 4, 24u);
   Dflash2Drafter drafter{model, /*paged_block_size=*/4, ring_blocks * 2,
                          /*max_requests=*/2};

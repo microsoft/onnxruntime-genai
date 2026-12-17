@@ -166,8 +166,8 @@ def _make_paged_attention_init_model(execution_provider, io_dtype):
     model.use_paged_attention = True
     model.ep = execution_provider
     model.io_dtype = io_dtype
-    model.extra_options = {}
-    model.attention_attrs = {"q_norm": False, "k_norm": False}
+    model.extra_options = {"num_blocks": 128}
+    model.attention_attrs = {"q_norm": False, "k_norm": False, "softcap": 0.0}
     model.matmul_attrs = {"use_lora": False}
     model.rope_attrs = {}
     model.input_names = {"position_ids": "position_ids", "attention_metadata": "attention_metadata"}
