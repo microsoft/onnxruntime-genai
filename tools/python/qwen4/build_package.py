@@ -3732,7 +3732,11 @@ def build_rc5_package(
     bank_search_dirs = [d for d in (base_pkg_resolved, reuse_resolved) if d is not None]
     default_pool_parent = (base_pkg_resolved or reuse_resolved or out_pkg.resolve()).parent
     effective_pool_dir = (pool_dir or (default_pool_parent / "_qmoe_lowbit_shared_banks")).resolve()
-    req_ckpt_fp = checkpoint_fingerprint(hf_dir)
+    req_ckpt_fp = (
+        _requested_checkpoint_fingerprint(hf_dir, "--hf-dir")
+        if base_pkg_resolved is not None
+        else checkpoint_fingerprint(hf_dir)
+    )
     if req_ckpt_fp is None and reuse_resolved is not None:
         # Offline reuse keeps the reused package's target weights, so shared-pool banks must match its fingerprint.
         req_ckpt_fp = _recorded_checkpoint_fingerprint(reuse_resolved, "checkpoint_fingerprint")

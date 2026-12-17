@@ -381,6 +381,23 @@ def test_builder_refuses_output_overlapping_any_input(builders, tmp_path, flag, 
     assert snapshot(tmp_path / "inputs") == before
 
 
+def test_base_package_rejects_missing_checkpoint_shard_before_reset(builders, tmp_path):
+    base, checkpoint, out = (tmp_path / name for name in ("base", "checkpoint", "out"))
+    for directory in (base, checkpoint, out):
+        directory.mkdir()
+    onnx.save(helper.make_model(helper.make_graph([], "g", [], [])), base / "model.onnx")
+    (base / "genai_config.json").write_text("{}")
+    (checkpoint / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"weight": "missing.safetensors"}})
+    )
+    (out / "model.onnx").write_bytes(b"original model")
+    before = snapshot(out)
+
+    with pytest.raises(ValueError, match=r"--hf-dir: .*missing checkpoint shard"):
+        builders.pkg.main(["--base-pkg", str(base), "--hf-dir", str(checkpoint), "--out", str(out)])
+    assert snapshot(out) == before
+
+
 @pytest.mark.parametrize("location", ["nested", "equal", "resolved", "symlink", "presets"])
 def test_rope_config_overlap_is_rejected_before_output_mutation(builders, tmp_path, location):
     pkg = builders.pkg
