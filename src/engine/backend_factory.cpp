@@ -174,8 +174,9 @@ EngineDependencies CreateDecoderDependencies(std::shared_ptr<Model> model) {
     const auto dflash2_cache_type = ValidateDflash2ModelCompatibility(
         *model->config_, model->session_info_, dflash2_model->session_info_, paged_block_size);
     model->config_->engine.aux_hidden_states_output_required = true;
+    const bool uses_hip_paged_attention = dflash2_model->UsesHipPagedAttention();
     dflash2_pool_blocks = Dflash2Drafter::PoolBlocks(
-        *model->config_, paged_block_size, dflash2_max_batch_size);
+      *model->config_, paged_block_size, dflash2_max_batch_size, uses_hip_paged_attention);
     if (dflash2_cache.layout == DraftCacheLayout::Ring) {
       if (batching.num_blocks.has_value()) {
         // Explicit num_blocks bypasses the free-memory probe. CacheManager validates and deducts
@@ -210,7 +211,7 @@ EngineDependencies CreateDecoderDependencies(std::shared_ptr<Model> model) {
         ModelStateManifest{model->config_->model.decoder}.HasFixedStateGroups() &&
         ResolvePrefixCachingEnabled(model, /*auxiliary_bytes_per_block=*/0)) {
       dflash2_prefix_checkpoint_bytes = Dflash2Drafter::PrefixCheckpointBytes(
-          *model->config_, paged_block_size, dflash2_cache_type);
+          *model->config_, paged_block_size, dflash2_cache_type, uses_hip_paged_attention);
     }
   }
 

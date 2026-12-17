@@ -36,8 +36,19 @@ class Qwen35TextModel(Model):
             effective_capacity = state_window - 1
         if ep not in {"cuda", "webgpu", "amdgpu"} and self.context_length_attrs["state_update_capacity"]:
             raise ValueError("Compact recurrent state capture requires the CUDA, WebGPU or AMDGPU execution provider")
-        if ep == "amdgpu" and effective_capacity > 7:
-            raise ValueError("AMDGPU compact state_update_capacity must not exceed 7")
+        if ep == "amdgpu":
+            if effective_capacity and not self.use_paged_attention:
+                raise ValueError("AMDGPU compact recurrent state capture requires paged attention")
+            if effective_capacity > 7:
+                raise ValueError("AMDGPU compact state_update_capacity must not exceed 7")
+            if self.use_paged_attention and (
+                self.linear_key_head_dim != 128
+                or self.linear_value_head_dim != 128
+                or self.linear_num_key_heads <= 0
+                or self.linear_num_value_heads <= 0
+                or self.linear_num_value_heads % self.linear_num_key_heads != 0
+            ):
+                raise ValueError("AMDGPU packed GatedDeltaNet requires head widths of 128 and evenly grouped heads")
 
     def __init__(self, config, io_dtype, onnx_dtype, ep, cache_dir, extra_options):
         if "linear_attn_op" in extra_options:

@@ -530,7 +530,7 @@ For a text-only Qwen3.8-27B INT4 export without MTP, run from the repository roo
 in a Python environment with the model-builder dependencies:
 
 ```powershell
-python .\src\python\py\models\builder.py -m Qwen/Qwen3.8-27B -o .\models\Qwen3.8-27B-amdgpu-int4-paged -p int4 -e amdgpu --extra_options use_paged_attention=true exclude_mtp=true text_only=true paged_block_size=256 paged_chunk_size=256 max_batch_size=1 max_scheduled_tokens=256 num_blocks=128
+python .\src\python\py\models\builder.py -m Qwen/Qwen3.8-27B -o .\models\Qwen3.8-27B-amdgpu-int4-paged -p int4 -e amdgpu --extra_options use_paged_attention=true exclude_mtp=true text_only=true prune_lm_head=true paged_block_size=256 paged_chunk_size=256 max_batch_size=1 max_scheduled_tokens=256 num_blocks=128
 ```
 
 `exclude_mtp` is the option name, not `exclude_mpt`. The fixed block pool avoids
@@ -539,6 +539,7 @@ This only enables export: inference requires an AMDGPU EP and GenAI Engine that
 support the emitted `PagedAttention`, `VarlenCausalConv`, and `VarlenGatedDeltaNet`
 operators and packed state layout. Export does not validate those runtime capabilities.
 Use the Engine, not the legacy Generator API, for paged models.
+See the [Qwen AMDGPU benchmark reproduction steps](../../../../QWEN3.8-27B-AMD-REPRO.md) for the DFlash2 setup.
 
 #### Flash-Next packed vision setup
 

@@ -8,6 +8,7 @@
     "generation_tokens": 128,
     "warmup_runs": 1,
     "measured_runs": 5,
-    "force_fixed_generation_length": true
+    "force_fixed_generation_length": true,
+    "require_speculation": true
   }
 ]

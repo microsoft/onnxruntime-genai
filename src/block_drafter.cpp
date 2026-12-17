@@ -572,6 +572,19 @@ std::unique_ptr<State> BlockDrafterModel::CreateState(DeviceSpan<int32_t>, const
   throw std::logic_error("The DFlash 2 drafter is driven by the Engine and has no State.");
 }
 
+bool BlockDrafterModel::UsesHipPagedAttention() const {
+  if (p_device_kvcache_->GetType() != DeviceType::AMDGPU) {
+    return false;
+  }
+  const auto& providers = config_->model.decoder.session_options.provider_options;
+  return std::any_of(providers.begin(), providers.end(), [](const auto& provider) {
+    return provider.name == "AMDGPU" &&
+           std::any_of(provider.options.begin(), provider.options.end(), [](const auto& option) {
+             return option.first == "profile" && option.second == "hip";
+           });
+  });
+}
+
 BlockDrafter::CacheDescription BlockDrafter::DescribeCache(const Config& config) {
   const auto& drafter = config.model.dflash2;
   if (drafter.filename.empty()) return {};
@@ -608,7 +621,7 @@ size_t BlockDrafter::BytesPerBlock(const Config& config, size_t paged_block_size
 }
 
 size_t BlockDrafter::PoolBlocks(const Config& config, size_t paged_block_size,
-                                size_t max_batch_size) {
+                                size_t max_batch_size, bool uses_hip_paged_attention) {
   const auto& dflash2 = config.model.dflash2;
   if (DescribeCache(config).layout != CacheDescription::Layout::Ring) {
     // Full attention is sized against the target's block count through BytesPerBlock().
@@ -624,14 +637,7 @@ size_t BlockDrafter::PoolBlocks(const Config& config, size_t paged_block_size,
       CheckedMultiply(size_t{2}, static_cast<size_t>(dflash2.block_size),
                       "DFlash 2 cache ring positions"),
       "DFlash 2 cache ring positions");
-  const auto uses_amdgpu = [](const Config::SessionOptions& options) {
-    return std::any_of(options.provider_options.begin(), options.provider_options.end(),
-                       [](const auto& provider) { return provider.name == "AMDGPU"; }) ||
-           std::find(options.providers.begin(), options.providers.end(), "AMDGPU") !=
-               options.providers.end();
-  };
-  if (uses_amdgpu(config.model.decoder.session_options) ||
-      (dflash2.session_options && uses_amdgpu(*dflash2.session_options))) {
+  if (uses_hip_paged_attention) {
     // HIP computes the discarded context queries too. Preserve their live history
     // while appending the largest ingest (window + block), not just the final block.
     positions = CheckedAdd(
@@ -654,8 +660,10 @@ size_t BlockDrafter::PoolBytes(const Config& config, size_t paged_block_size,
 }
 
 size_t BlockDrafter::PrefixCheckpointBytes(const Config& config, size_t paged_block_size,
-                                           ONNXTensorElementDataType cache_type) {
-  return PoolBytes(config, paged_block_size, PoolBlocks(config, paged_block_size, 1), cache_type);
+                                           ONNXTensorElementDataType cache_type,
+                                           bool uses_hip_paged_attention) {
+  return PoolBytes(config, paged_block_size,
+                   PoolBlocks(config, paged_block_size, 1, uses_hip_paged_attention), cache_type);
 }
 
 size_t BlockDrafter::FullAttentionPoolBlocks(size_t target_blocks, size_t paged_block_size,
@@ -718,7 +726,7 @@ BlockDrafter::BlockDrafter(std::shared_ptr<BlockDrafterModel> model, size_t page
     // the ring may alias them.
     context_window_ = static_cast<size_t>(config_.sliding_window) +
                       static_cast<size_t>(config_.block_size);
-    ring_blocks_ = PoolBlocks(*model_->config_, paged_block_size_, 1);
+    ring_blocks_ = PoolBlocks(*model_->config_, paged_block_size_, 1, model_->UsesHipPagedAttention());
   }
   if (fixed_single_request_ && context_window_ == 0) {
     throw std::runtime_error("Fixed DFlash2 requests require a windowed drafter.");

@@ -113,6 +113,23 @@ def test_amdgpu_genai_config_uses_umbrella_provider_and_paged_engine(monkeypatch
     assert config["model"]["decoder"]["inputs"]["block_table"] == "block_table"
 
 
+@pytest.mark.parametrize("options", [{}, {"num_blocks": 0}, {"num_blocks": -1}])
+def test_amdgpu_paged_config_requires_positive_num_blocks(monkeypatch, tmp_path, options):
+    with pytest.raises(ValueError, match="positive num_blocks"):
+        _write_genai_config(monkeypatch, tmp_path, options, ep="amdgpu")
+
+
+def test_amdgpu_paged_attention_rejects_nonzero_softcap():
+    model = Model.__new__(Model)
+    model.ep = "amdgpu"
+    model.io_dtype = base_module.ir.DataType.FLOAT16
+    model.extra_options = {"num_blocks": 128}
+    model.attention_attrs = {"softcap": 50.0}
+
+    with pytest.raises(NotImplementedError, match="softcap"):
+        model.make_paged_attention_init()
+
+
 def test_genai_config_omits_chunk_size_by_default(monkeypatch, tmp_path):
     config = _write_genai_config(monkeypatch, tmp_path, {"use_paged_attention": True})
 

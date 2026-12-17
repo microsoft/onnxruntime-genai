@@ -145,11 +145,16 @@ Each config is a list of scenario entries:
 | `execution_provider_library` | Path to the provider plugin. Required for `cuda`, registered once per process. |
 | `generation_tokens` | Tokens generated per request. |
 | `force_fixed_generation_length` | For `decode_baseline`, request exactly `generation_tokens`, suppressing early EOS. Defaults to false; requires a backend that supports minimum generated tokens. |
+| `require_speculation` | For `long_prefill`, require speculative work and no DFlash2 failures or disables on every run, including warmup. Defaults to false for target-only runs. |
 
 `decode_baseline`, `long_prefill`, and `mixed_workload` truncate a RULER prompt that would leave no
 room for generation within the model-configured session limit, reporting both requested and actual
 token counts.
 `capacity_pressure` does not truncate; over-ceiling prompts are reported as rejected admissions.
+
+For `long_prefill`, TTFT starts after `BeginTurn` and ends at the first token event. Decode TPS
+excludes that first token and uses the time between the first and last token events.
+`speculative_stats_per_run` reports counter deltas for measured requests, excluding warmup.
 
 For `decode_baseline`, `scenario_metrics.decode_tps` is a per-request, decode-only rate: generated
 tokens after the first divided by the time from the first to the last token event. `decode_ms` and

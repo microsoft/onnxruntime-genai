@@ -39,6 +39,7 @@ struct ScenarioConfig {
   int warmup_runs{kDefaultWarmupRuns};
   int measured_runs{kDefaultMeasuredRuns};
   bool force_fixed_generation_length{false};
+  bool require_speculation{false};
 };
 
 struct BenchmarkContext {

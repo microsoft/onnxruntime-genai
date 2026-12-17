@@ -1372,18 +1372,20 @@ TEST(Dflash2ConfigTest, AccountsForWindowedPagedCache) {
 TEST(Dflash2ConfigTest, AmdgpuRingPreservesIngestQueryHistory) {
   auto config = MakeDflash2Config();
   config.model.decoder.session_options.provider_options.push_back({"AMDGPU", {}});
-  EXPECT_EQ(Dflash2Drafter::PoolBlocks(config, 8, 3), 21u);
+  EXPECT_EQ(Dflash2Drafter::PoolBlocks(config, 8, 3), 15u);
+  EXPECT_EQ(Dflash2Drafter::PoolBlocks(config, 8, 3, true), 21u);
   config.model.dflash2.sliding_window = 2048;
   config.model.dflash2.block_size = 8;
-  EXPECT_EQ(Dflash2Drafter::PoolBlocks(config, 256, 1), 18u);
-  EXPECT_EQ(Dflash2Drafter::PoolBlocks(config, 256, 3), 54u);
+  EXPECT_EQ(Dflash2Drafter::PoolBlocks(config, 256, 1), 10u);
+  EXPECT_EQ(Dflash2Drafter::PoolBlocks(config, 256, 1, true), 18u);
+  EXPECT_EQ(Dflash2Drafter::PoolBlocks(config, 256, 3, true), 54u);
   EXPECT_EQ(
-      Dflash2Drafter::PrefixCheckpointBytes(config, 256, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16),
+      Dflash2Drafter::PrefixCheckpointBytes(config, 256, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16, true),
       Dflash2Drafter::PoolBytes(config, 256, 18, ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16));
   config.model.decoder.session_options.provider_options.clear();
   config.model.dflash2.session_options.emplace();
   config.model.dflash2.session_options->providers = {"AMDGPU"};
-  EXPECT_EQ(Dflash2Drafter::PoolBlocks(config, 256, 1), 18u);
+  EXPECT_EQ(Dflash2Drafter::PoolBlocks(config, 256, 1, true), 18u);
 }
 
 TEST(Dflash2ConfigTest, HostCheckpointDoesNotConsumeDeviceBudget) {
@@ -2020,9 +2022,16 @@ TEST_P(Dflash2StorageRestoreTest, ExecutesWindowedRestoreAcrossRingWrap) {
   draft.num_draft_tokens = 3;
   draft.selector_top_k = 2;
   draft.sliding_window = 8;
+  config.model.decoder.session_options.providers = {"AMDGPU"};
+  config.model.decoder.session_options.provider_options.push_back({"AMDGPU", {{"profile", "hip"}}});
+  draft.session_options.emplace();
+  draft.session_options->providers = {"CPU"};
+  draft.session_options->provider_options.push_back({"CPU", {}});
 
   auto model = std::make_shared<Dflash2Model>(CreateDflash2Config(config), GetOrtEnv());
-  const size_t ring_blocks = Dflash2Drafter::PoolBlocks(config, 4, 1);
+  EXPECT_FALSE(model->UsesHipPagedAttention());
+  const size_t ring_blocks = Dflash2Drafter::PoolBlocks(config, 4, 1, model->UsesHipPagedAttention());
+  ASSERT_LT(ring_blocks * 4, 24u);
   Dflash2Drafter drafter{model, /*paged_block_size=*/4, ring_blocks * 2,
                          /*max_requests=*/2};
   drafter.InitializeSnapshotCache(MakeSnapshotCache(config));
@@ -2033,14 +2042,37 @@ TEST_P(Dflash2StorageRestoreTest, ExecutesWindowedRestoreAcrossRingWrap) {
   auto* extra = reinterpret_cast<Request*>(&extra_id);
   auto* remap = reinterpret_cast<Request*>(&remap_id);
   Tensor aux{GetDeviceInterface(DeviceType::CPU), Ort::TypeToTensorType<float>};
-  aux.CreateTensor(std::array<int64_t, 2>{8, 1});
+  aux.CreateTensor(std::array<int64_t, 2>{16, 1});
+  Tensor isolated_aux{GetDeviceInterface(DeviceType::CPU), Ort::TypeToTensorType<float>};
+  isolated_aux.CreateTensor(std::array<int64_t, 2>{8, 1});
+  Dflash2Drafter isolated_source{model, /*paged_block_size=*/4, ring_blocks, /*max_requests=*/1};
+  Dflash2Drafter isolated_peer{model, /*paged_block_size=*/4, ring_blocks, /*max_requests=*/1};
+  const std::array isolated{&isolated_source, &isolated_peer};
   std::vector<std::vector<int32_t>> proposals;
+  std::vector<std::vector<int32_t>> isolated_proposals;
 
   for (size_t position = 0; position < 24; position += 8) {
-    const std::array feeds{Dflash2Drafter::Feed{
-        .request = source, .aux_row_count = 8, .first_position = position, .anchor_token = 11, .draft_eligible = true, .wants_drafts = true}};
+    std::array<float, 16> values{};
+    for (size_t row = 0; row < 8; ++row) {
+      values[8 + row] = static_cast<float>(position + row + 1);
+    }
+    aux.GetDeviceSpan<float>().CopyFromCpu(values);
+    const std::array feeds{
+        Dflash2Drafter::Feed{.request = source, .aux_row_count = 8, .first_position = position, .anchor_token = 11, .draft_eligible = true, .wants_drafts = true},
+        Dflash2Drafter::Feed{.request = peer, .aux_row_begin = 8, .aux_row_count = 8, .first_position = position, .anchor_token = 13, .draft_eligible = true, .wants_drafts = true}};
     ASSERT_TRUE(drafter.Propose(aux, feeds, proposals));
+    ASSERT_EQ(proposals.size(), feeds.size());
+    for (size_t row = 0; row < feeds.size(); ++row) {
+      auto feed = feeds[row];
+      isolated_aux.GetDeviceSpan<float>().CopyFromCpu(std::span{values}.subspan(feed.aux_row_begin, 8));
+      feed.aux_row_begin = 0;
+      ASSERT_TRUE(isolated[row]->Propose(isolated_aux, std::span{&feed, 1}, isolated_proposals));
+      ASSERT_EQ(isolated_proposals.size(), 1u);
+      ASSERT_FALSE(isolated_proposals.front().empty());
+      EXPECT_EQ(proposals[row], isolated_proposals.front());
+    }
   }
+  drafter.Release(peer);
   model->config_->engine.dynamic_batching->prefix_caching.reset();
   auto checkpoint = drafter.CapturePrefix(source, 24);
   ASSERT_NE(checkpoint, nullptr);
@@ -2112,10 +2144,19 @@ TEST_P(Dflash2StorageRestoreTest, ExecutesWindowedRestoreAcrossRingWrap) {
   EXPECT_TRUE(proposals.back().empty());
   EXPECT_EQ(drafter.AdmissionMisses(), 1u);
 
-  drafter.ReleaseAll();
-  ASSERT_TRUE(drafter.Propose(next_aux, resumed, proposals));
-  ASSERT_EQ(proposals.size(), 1u);
-  EXPECT_FALSE(proposals.front().empty());
+  drafter.Release(extra);
+  Tensor replacement_aux{GetDeviceInterface(DeviceType::CPU), Ort::TypeToTensorType<float>};
+  replacement_aux.CreateTensor(std::array<int64_t, 2>{2, 1});
+  replacement_aux.GetByteSpan().Zero();
+  auto with_replacement = full_pool;
+  with_replacement.front().first_position = 2;
+  with_replacement.back().aux_row_begin = 1;
+  ASSERT_TRUE(drafter.Propose(replacement_aux, with_replacement, proposals));
+  ASSERT_EQ(proposals.size(), 2u);
+  ASSERT_FALSE(proposals.front().empty());
+  EXPECT_EQ(proposals.front().front(), 2);
+  EXPECT_EQ(proposals.back(), expected);
+  EXPECT_EQ(drafter.AdmissionMisses(), 1u);
 
   drafter.ReleaseAll();
   auto alternate = resumed;

@@ -218,7 +218,6 @@ struct InterfaceImpl : DeviceInterface {
   // ort_allocator_ satisfies InitOrt's assert(!ort_allocator_), and clearing ort_pinned_allocator_
   // makes InitDeviceAllocators re-fetch the host-accessible allocator.
   void ResetOrt() {
-    replay_session_.reset();
     ort_allocator_ = nullptr;
     ort_memory_info_ = nullptr;
     ort_pinned_allocator_ = nullptr;
@@ -318,11 +317,14 @@ struct InterfaceImpl : DeviceInterface {
   bool SupportsTransactionalFixedState() const override { return true; }
   bool SupportsCompactStateReplay() const override { return true; }
 
-  void ReplayStateUpdates(const StateUpdateReplayDesc* descriptors, size_t count) override {
+  void ReplayStateUpdates(OrtSession* session, const StateUpdateReplayDesc* descriptors, size_t count) {
     std::lock_guard<std::mutex> lock(replay_mutex_);
     for (size_t index = 0; index < count;) {
       if (descriptors[index].kind == StateUpdateReplayKind::GatedDeltaNet) {
-        RunStateReplay(descriptors[index++]);
+        if (!session) {
+          throw std::logic_error("AMDGPU GatedDeltaNet replay requires a model replay session.");
+        }
+        RunStateReplay(*session, descriptors[index++]);
       } else {
         const size_t first = index;
         while (index < count && descriptors[index].kind != StateUpdateReplayKind::GatedDeltaNet) {
@@ -345,7 +347,7 @@ struct InterfaceImpl : DeviceInterface {
   void Synchronize() override {}
 
  private:
-  void RunStateReplay(const StateUpdateReplayDesc& descriptor) {
+  void RunStateReplay(OrtSession& session, const StateUpdateReplayDesc& descriptor) {
     if (descriptor.element_size != sizeof(float) || descriptor.channel_count == 0 ||
         descriptor.channel_count > 65535 || descriptor.key_head_count == 0 ||
         descriptor.key_head_count > descriptor.channel_count ||
@@ -372,11 +374,11 @@ struct InterfaceImpl : DeviceInterface {
     if (backing(descriptor.key, descriptor.capacity * descriptor.key_head_count * descriptor.key_width) != capsule ||
         backing(descriptor.delta, descriptor.capacity * descriptor.channel_count * descriptor.state_width) != capsule)
       throw std::invalid_argument("AMDGPU replay capsule sections must share a backing.");
-    if (!replay_session_) {
-      const auto& init_options =
-          GetOrtGlobals()->device_allocators_[static_cast<int>(DeviceType::AMDGPU)].session_options_;
-      if (!init_options || !ort_memory_info_)
-        throw std::runtime_error("AMDGPU replay requires an initialized allocator.");
+    RunStateReplayGraph(session, descriptor, *source, *capsule, *destination);
+  }
+
+ public:
+  static std::unique_ptr<OrtSession> CreateReplaySession(const OrtSessionOptions& model_options) {
       // ORT 1.31's Model Editor path does not load plugin custom-op schemas.
       // Like GetTrivialModel(), embed a single-node ONNX graph: com.amd replay,
       // three dynamic float vectors, int64 metadata[11], output shaped like destination.
@@ -404,17 +406,21 @@ struct InterfaceImpl : DeviceInterface {
         0x6f, 0x6e, 0x5f, 0x73, 0x69, 0x7a, 0x65, 0x42, 0x04, 0x0a, 0x00, 0x10, 0x15, 0x42, 0x0b, 0x0a,
         0x07, 0x63, 0x6f, 0x6d, 0x2e, 0x61, 0x6d, 0x64, 0x10, 0x01};
       // clang-format on
-      auto options = init_options->Clone();
-      replay_session_ = OrtSession::Create(GetOrtEnv(), model, sizeof(model), options.get());
-    }
+    auto options = model_options.Clone();
+    return OrtSession::Create(GetOrtEnv(), model, sizeof(model), options.get());
+  }
+
+ private:
+  void RunStateReplayGraph(OrtSession& session, const StateUpdateReplayDesc& descriptor,
+                           const GpuMemory& source, const GpuMemory& capsule, const GpuMemory& destination) {
     const auto tensor = [&](const GpuMemory& buffer) {
       const std::array<int64_t, 1> shape{static_cast<int64_t>(buffer.size_in_bytes_ / sizeof(float))};
       return OrtValue::CreateTensor(*ort_memory_info_, buffer.p_device_, buffer.size_in_bytes_,
                                     shape, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
     };
-    auto source_tensor = tensor(*source);
-    auto capsule_tensor = tensor(*capsule);
-    auto destination_tensor = tensor(*destination);
+    auto source_tensor = tensor(source);
+    auto capsule_tensor = tensor(capsule);
+    auto destination_tensor = tensor(destination);
     std::array<int64_t, 11> metadata{
         static_cast<int64_t>(descriptor.source_state.ByteOffset() / sizeof(float)),
         static_cast<int64_t>(descriptor.destination_state.ByteOffset() / sizeof(float)),
@@ -431,17 +437,16 @@ struct InterfaceImpl : DeviceInterface {
     auto metadata_tensor =
         OrtValue::CreateTensor(*cpu_memory, metadata.data(), sizeof(metadata),
                                metadata_shape, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64);
-    auto binding = OrtIoBinding::Create(*replay_session_);
+    auto binding = OrtIoBinding::Create(session);
     binding->BindInput("source_state", *source_tensor);
     binding->BindInput("capsule", *capsule_tensor);
     binding->BindInput("destination_state", *destination_tensor);
     binding->BindInput("metadata", *metadata_tensor);
     binding->BindOutput("replayed_state", *destination_tensor);
-    replay_session_->Run(nullptr, *binding);
+    session.Run(nullptr, *binding);
   }
 
   std::mutex replay_mutex_;
-  std::unique_ptr<OrtSession> replay_session_;
   Ort::Allocator* ort_allocator_{};
   const OrtMemoryInfo* ort_memory_info_{};
   // Host-accessible allocator, set by InitDeviceAllocators when the EP advertises one.
@@ -535,6 +540,15 @@ void ResetAMDGPUInterfaceAllocatorState() {
   // reset, so the next InitOrt (which asserts !ort_allocator_) and InitDeviceAllocators rebind cleanly.
   if (g_amdgpu_device)
     g_amdgpu_device->ResetOrt();
+}
+
+std::unique_ptr<OrtSession> CreateAMDGPUReplaySession(const OrtSessionOptions& model_options) {
+  return AMDGPU::InterfaceImpl::CreateReplaySession(model_options);
+}
+
+void ReplayAMDGPUStateUpdates(DeviceInterface& device, OrtSession* session,
+                             std::span<const StateUpdateReplayDesc> descriptors) {
+  static_cast<AMDGPU::InterfaceImpl&>(device).ReplayStateUpdates(session, descriptors.data(), descriptors.size());
 }
 
 void CloseAMDGPUInterface() {

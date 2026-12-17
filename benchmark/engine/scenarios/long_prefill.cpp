@@ -19,6 +19,9 @@ namespace engine_benchmark {
 namespace {
 
 constexpr int kRandomSeed = 42;
+constexpr std::array kSpeculativeCounters{"rounds", "draft_tokens_proposed", "draft_tokens_accepted",
+                                          "draft_forward_passes", "target_forward_passes",
+                                          "dflash2_failures", "dflash2_disables"};
 
 bool IsLongPrefillLength(int prompt_length_k) {
   return prompt_length_k == 4 || prompt_length_k == 32 || prompt_length_k == 64 || prompt_length_k == 128;
@@ -82,6 +85,7 @@ ScenarioExecutionOutput LongPrefillScenario::Execute(const ScenarioConfig& confi
 
   for (int run = 0; run < total_runs; ++run) {
     const bool is_warmup = run < config.warmup_runs;
+    auto stats_before = engineResources.engine->GetSpeculativeStats();
     auto request_options = OgaRequestOptions::Create();
     request_options->SetMaxSessionTokens(
         prompt_token_count + static_cast<size_t>(config.generation_tokens));
@@ -149,6 +153,17 @@ ScenarioExecutionOutput LongPrefillScenario::Execute(const ScenarioConfig& confi
     if (tokens.size() != static_cast<size_t>(config.generation_tokens)) {
       throw std::runtime_error("long_prefill did not generate the requested number of tokens");
     }
+    auto stats_after = engineResources.engine->GetSpeculativeStats();
+    nlohmann::json counts = nlohmann::json::object();
+    for (const char* name : kSpeculativeCounters) {
+      counts[name] = stats_after->GetCount(name) - stats_before->GetCount(name);
+    }
+    if (config.require_speculation &&
+        (counts["rounds"] == 0 || counts["draft_tokens_proposed"] == 0 ||
+         stats_after->GetCount("dflash2_failures") != 0 || stats_after->GetCount("dflash2_disables") != 0)) {
+      throw std::runtime_error("long_prefill speculation qualification failed on run " +
+                               std::to_string(run + 1) + ": " + counts.dump());
+    }
 
     const double prefill_ms = std::chrono::duration<double, std::milli>(first_token - start).count();
     const double prompt_processing_tps = static_cast<double>(prompt_token_count) / std::max(0.001, prefill_ms / 1000.0);
@@ -170,13 +185,6 @@ ScenarioExecutionOutput LongPrefillScenario::Execute(const ScenarioConfig& confi
     prompt_processing_tps_values.push_back(prompt_processing_tps);
     decode_tps_values.push_back(decode_tps);
     generated_token_ids.push_back(tokens);
-    auto stats = engineResources.engine->GetSpeculativeStats();
-    nlohmann::json counts = nlohmann::json::object();
-    for (const char* name : {"rounds", "draft_tokens_proposed", "draft_tokens_accepted",
-                             "draft_forward_passes", "target_forward_passes",
-                             "dflash2_failures", "dflash2_disables"}) {
-      counts[name] = stats->GetCount(name);
-    }
     speculative_stats.push_back(std::move(counts));
     output.requests.push_back({measured_run_index, prefill_ms, 0.0});
     ++measured_run_index;
@@ -188,12 +196,14 @@ ScenarioExecutionOutput LongPrefillScenario::Execute(const ScenarioConfig& confi
   output.ttft_p95_ms = Percentile(ttft_values, 95.0);
   output.peak_device_memory_mb = BytesToMb(memory.PeakDeviceBytes());
   output.steady_state_device_memory_mb = BytesToMb(memory.SteadyStateDeviceBytes());
+  const auto* prompt_begin = prompt_tokens->SequenceData(0);
   output.scenario_metrics = {
       {"prefill_ms", std::move(prefill_ms_values)},
       {"prompt_processing_tps", std::move(prompt_processing_tps_values)},
       {"decode_tps", std::move(decode_tps_values)},
       {"generated_token_ids", std::move(generated_token_ids)},
-      {"speculative_stats_cumulative", std::move(speculative_stats)},
+      {"prompt_token_ids", std::vector<int32_t>(prompt_begin, prompt_begin + prompt_token_count)},
+      {"speculative_stats_per_run", std::move(speculative_stats)},
       {"requested_prompt_tokens", requested_prompt_token_count},
       {"prompt_tokens", prompt_token_count},
       {"prompt_truncated", prompt_token_count != requested_prompt_token_count},

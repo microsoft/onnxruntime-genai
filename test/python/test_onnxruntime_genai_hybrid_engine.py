@@ -104,6 +104,66 @@ def amdgpu_model(tmp_path, request):
     return _model_without_state_updates(tmp_path, "amdgpu", request.param)
 
 
+def _run_amdgpu_package(model_dir, prompt, width):
+    config = og.Config(str(model_dir))
+    config.clear_providers()
+    config.append_provider("amdgpu")
+    config.set_provider_option("amdgpu", "profile", "hip")
+    config.set_provider_option("amdgpu", "enable_graph_capture", "0")
+    if width:
+        config.overlay(json.dumps({"speculative": {"max_draft_tokens": width}}))
+    else:
+        config.overlay(json.dumps({"model": {"dflash2": {"filename": ""}}}))
+    model = og.Model(config)
+    engine = og.Engine(model)
+    options = og.RequestOptions()
+    options.set_max_session_tokens(len(prompt) + 128)
+    request = engine.create_request(options=options)
+    turn = og.TurnOptions(request)
+    turn.set_min_generated_tokens(128)
+    turn.set_max_generated_tokens(128)
+    request.begin_turn(prompt, turn)
+    tokens = []
+    events = engine.create_event_buffer(8)
+    previous_stats = engine.get_speculative_stats()
+    partial_lengths = set()
+    try:
+        for _ in range(512):
+            if not engine.has_pending_requests():
+                break
+            for event in engine.run(events):
+                assert not event.flags & og.EngineEventFlags.FAILED, event.error_code
+                if event.flags & og.EngineEventFlags.TOKEN:
+                    tokens.append(event.token)
+            stats = engine.get_speculative_stats()
+            if stats["partial_accept_rounds"] > previous_stats["partial_accept_rounds"]:
+                partial_lengths.add(stats["draft_tokens_accepted"] - previous_stats["draft_tokens_accepted"])
+            previous_stats = stats
+        assert not engine.has_pending_requests()
+    finally:
+        request.close()
+    assert len(tokens) == 128
+    assert previous_stats["dflash2_failures"] == previous_stats["dflash2_disables"] == 0
+    assert bool(previous_stats["rounds"]) == bool(width)
+    return tokens, partial_lengths
+
+
+def test_amdgpu_dflash2_partial_acceptance_matches_target_only():
+    model_dir = os.environ.get("AMDGPU_DFLASH2_MODEL_DIR")
+    prompt_result = os.environ.get("AMDGPU_DFLASH2_PROMPT_RESULT")
+    if not (os.environ.get("AMDGPU_EP_PATH") and model_dir and prompt_result):
+        pytest.skip("Set AMDGPU_EP_PATH, AMDGPU_DFLASH2_MODEL_DIR and AMDGPU_DFLASH2_PROMPT_RESULT.")
+    prompt = np.asarray(json.loads(Path(prompt_result).read_text())["scenario_metrics"]["prompt_token_ids"],
+                        dtype=np.int32)
+    reference, _ = _run_amdgpu_package(model_dir, prompt, 0)
+    partial_lengths = set()
+    for width in (3, 7):
+        tokens, lengths = _run_amdgpu_package(model_dir, prompt, width)
+        assert tokens == reference
+        partial_lengths.update(lengths)
+    assert len(partial_lengths) >= 2, partial_lengths
+
+
 def _request(engine, prompt, max_new_tokens, sinks):
     request_options = og.RequestOptions()
     request_options.set_max_session_tokens(len(prompt) + max_new_tokens)
