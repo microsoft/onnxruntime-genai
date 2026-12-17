@@ -8,9 +8,8 @@ from pathlib import Path
 
 import numpy as np
 import onnx
-from onnx import TensorProto, helper, numpy_helper
 import onnxruntime as ort
-
+from onnx import TensorProto, helper, numpy_helper
 
 OUT_DIR = Path(__file__).resolve().parent
 VOCAB_SIZE = 8
@@ -38,20 +37,20 @@ def _make_transformer_model(*, include_default_initializer: bool) -> onnx.ModelP
         helper.make_tensor_value_info("hidden_in", TensorProto.FLOAT, ["batch", "seq", HIDDEN_SIZE]),
         helper.make_tensor_value_info("attention_mask", TensorProto.INT64, ["batch", "total_seq"]),
         helper.make_tensor_value_info("position_ids", TensorProto.INT64, ["batch", "seq"]),
-        helper.make_tensor_value_info("past_key_values.0.key", TensorProto.FLOAT, ["batch", 1, "past_seq", HIDDEN_SIZE]),
-        helper.make_tensor_value_info("past_key_values.0.value", TensorProto.FLOAT, ["batch", 1, "past_seq", HIDDEN_SIZE]),
+        helper.make_tensor_value_info(
+            "past_key_values.0.key", TensorProto.FLOAT, ["batch", 1, "past_seq", HIDDEN_SIZE]
+        ),
+        helper.make_tensor_value_info(
+            "past_key_values.0.value", TensorProto.FLOAT, ["batch", 1, "past_seq", HIDDEN_SIZE]
+        ),
         helper.make_tensor_value_info("lora_delta", TensorProto.FLOAT, [HIDDEN_SIZE]),
     ]
     if include_default_initializer:
         inputs.extend(
             [
                 helper.make_tensor_value_info("lora_delta_2", TensorProto.FLOAT, [HIDDEN_SIZE]),
-                helper.make_tensor_value_info(
-                    "lora_wide", TensorProto.FLOAT, [WIDE_ROWS, HIDDEN_SIZE]
-                ),
-                helper.make_tensor_value_info(
-                    LONG_LORA_NAME, TensorProto.FLOAT, [WIDE_ROWS, HIDDEN_SIZE]
-                ),
+                helper.make_tensor_value_info("lora_wide", TensorProto.FLOAT, [WIDE_ROWS, HIDDEN_SIZE]),
+                helper.make_tensor_value_info(LONG_LORA_NAME, TensorProto.FLOAT, [WIDE_ROWS, HIDDEN_SIZE]),
             ]
         )
     outputs = [
@@ -171,9 +170,7 @@ def main() -> None:
     # Alone: [0, 10, 25, 0, 15, 0, 0, 0] -> token 2.
     # Together: [0, 10, 25, 20, 30, 0, 0, 0] -> token 4 (requires both disjoint adapters active).
     _export_adapter(OUT_DIR / "adapter_token3.onnx_adapter", "lora_delta", [0.0, 0.0, 0.0, 20.0, 15.0, 0.0, 0.0, 0.0])
-    _export_adapter(
-        OUT_DIR / "adapter_token2.onnx_adapter", "lora_delta_2", [0.0, 0.0, 25.0, 0.0, 15.0, 0.0, 0.0, 0.0]
-    )
+    _export_adapter(OUT_DIR / "adapter_token2.onnx_adapter", "lora_delta_2", [0.0, 0.0, 25.0, 0.0, 15.0, 0.0, 0.0, 0.0])
     _export_multi_param_adapter(
         OUT_DIR / "adapter_both.onnx_adapter",
         {
