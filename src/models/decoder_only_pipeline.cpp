@@ -33,17 +33,30 @@ std::unordered_set<std::string> CollectStageUnboundInputs(const Config::Model::D
   return unbound_inputs;
 }
 
-bool StageAcceptsAdapterParameters(const std::unordered_set<std::string>& stage_unbound_inputs,
-                                   const std::unordered_set<std::string>& adapter_params) {
+enum class StageAdapterMatch {
+  kNone,
+  kPartial,
+  kFull,
+};
+
+StageAdapterMatch ClassifyStageAdapterMatch(const std::unordered_set<std::string>& stage_unbound_inputs,
+                                            const std::unordered_set<std::string>& adapter_params) {
   if (adapter_params.empty()) {
-    return false;
+    return StageAdapterMatch::kNone;
   }
+  size_t matched = 0;
   for (const auto& param : adapter_params) {
-    if (stage_unbound_inputs.find(param) == stage_unbound_inputs.end()) {
-      return false;
+    if (stage_unbound_inputs.find(param) != stage_unbound_inputs.end()) {
+      ++matched;
     }
   }
-  return true;
+  if (matched == 0) {
+    return StageAdapterMatch::kNone;
+  }
+  if (matched == adapter_params.size()) {
+    return StageAdapterMatch::kFull;
+  }
+  return StageAdapterMatch::kPartial;
 }
 
 }  // namespace
@@ -360,8 +373,15 @@ void DecoderOnlyPipelineState::SetActiveAdapter(Adapters* adapters, const std::s
 
   std::vector<IntermediatePipelineState*> target_states;
   for (size_t i = 0; i < pipeline_states_.size(); ++i) {
-    if (i < model_.stage_unbound_inputs_.size() &&
-        StageAcceptsAdapterParameters(model_.stage_unbound_inputs_[i], adapter_params)) {
+    if (i >= model_.stage_unbound_inputs_.size()) {
+      continue;
+    }
+    const StageAdapterMatch match = ClassifyStageAdapterMatch(model_.stage_unbound_inputs_[i], adapter_params);
+    if (match == StageAdapterMatch::kPartial) {
+      throw std::runtime_error("Pipeline stage " + model_.config_->model.decoder.pipeline[i].model_id +
+                               " exposes only a subset of parameters for LoRA adapter: " + adapter_name);
+    }
+    if (match == StageAdapterMatch::kFull) {
       target_states.push_back(pipeline_states_[i].get());
     }
   }
