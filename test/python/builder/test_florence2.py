@@ -21,6 +21,8 @@ from builders.florence2 import Florence2Model
         ("Encoder.ONNX", "output paths must not overlap"),
         ("vision_processing.json", "must be a .onnx basename"),
         ("genai_config.json", "must be a .onnx basename"),
+        (r"subdir\decoder.onnx", "must be a .onnx basename"),
+        ("C:decoder.onnx", "must be a .onnx basename"),
     ],
 )
 def test_florence2_refuses_overlapping_artifacts(tmp_path, filename, message):
@@ -32,6 +34,21 @@ def test_florence2_refuses_overlapping_artifacts(tmp_path, filename, message):
     with pytest.raises(ValueError, match=message):
         model.make_genai_config(None, {}, tmp_path)
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("exclude_embeds", True),
+        ("exclude_lm_head", True),
+        ("prune_lm_head", True),
+        ("include_hidden_states", True),
+        ("aux_hidden_state_layers", "1,2"),
+    ],
+)
+def test_florence2_refuses_unsupported_decoder_outputs_and_embeddings(tmp_path, name, value):
+    with pytest.raises(ValueError, match=name):
+        Florence2Model(None, ir.DataType.FLOAT, ir.DataType.FLOAT, "cpu", tmp_path, {name: value})
 
 
 def test_florence2_refuses_a_different_visual_feature_order(tmp_path):

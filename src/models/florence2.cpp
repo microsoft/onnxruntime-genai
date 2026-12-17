@@ -8,6 +8,7 @@
 #include "models/io/kv_cache.h"
 #include "models/io/logits.h"
 
+#include <atomic>
 #include <limits>
 
 namespace Generators {
@@ -102,12 +103,14 @@ struct Florence2State : State {
   bool SupportsRewind() const override { return false; }
 
   void SetRunOption(const char* key, const char* value) override {
+    ThrowIfFailed();
     State::SetRunOption(key, value);
     encoder_.SetRunOption(key, value);
   }
 
   DeviceSpan<float> Run(int total_length, DeviceSpan<int32_t>& next_tokens,
                         DeviceSpan<int32_t> next_indices) override {
+    ThrowIfFailed();
     try {
       if (!encoder_ran_) {
         const auto& config = model_.config_->model;
@@ -135,12 +138,18 @@ struct Florence2State : State {
       }
       return logits;
     } catch (...) {
+      failed_ = true;
       session_terminated_ = true;
       throw;
     }
   }
 
  private:
+  void ThrowIfFailed() const {
+    if (failed_)
+      throw std::runtime_error("Florence-2 inference failed; create a new generator");
+  }
+
   const Florence2Model& model_;
   Florence2EncoderState encoder_;
   DefaultInputIDs input_ids_;
@@ -149,6 +158,7 @@ struct Florence2State : State {
   std::unique_ptr<CrossCache> cross_cache_;
   std::unique_ptr<OrtValue> cross_mask_;
   bool encoder_ran_{};
+  std::atomic<bool> failed_{false};
 };
 
 }  // namespace

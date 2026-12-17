@@ -3,7 +3,7 @@
 
 import copy
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import onnx_ir as ir
 import torch
@@ -232,8 +232,19 @@ class Florence2Model(Florence2Component):
         self.reject_adapter(extra_options)
         if (ep, onnx_dtype) not in {("cpu", ir.DataType.FLOAT), ("cuda", ir.DataType.FLOAT16)}:
             raise ValueError("Florence-2 export supports CPU FP32 and CUDA FP16.")
-        if any(extra_options.get(key) for key in ("use_paged_attention", "enable_cuda_graph", "num_hidden_layers")):
-            raise ValueError("Florence-2 does not support paged attention, graph capture, or layer truncation.")
+        unsupported_options = (
+            "use_paged_attention",
+            "enable_cuda_graph",
+            "num_hidden_layers",
+            "exclude_embeds",
+            "exclude_lm_head",
+            "prune_lm_head",
+            "include_hidden_states",
+            "aux_hidden_state_layers",
+        )
+        unsupported = [key for key in unsupported_options if extra_options.get(key)]
+        if unsupported:
+            raise ValueError(f"Florence-2 does not support these export options: {', '.join(unsupported)}.")
         if list(config.vision_config.image_feature_source) != ["spatial_avg_pool", "temporal_avg_pool"]:
             raise ValueError("Florence-2 export requires spatial_avg_pool followed by temporal_avg_pool.")
         text = config.text_config
@@ -262,12 +273,12 @@ class Florence2Model(Florence2Component):
         ):
             raise ValueError("Florence-2 requires fixed 768 x 768 bicubic preprocessing.")
         self.encoder = Florence2Encoder(config, io_dtype, onnx_dtype, ep, cache_dir, extra_options, 768)
-        self.input_names = {
-            "input_ids": "input_ids",
-            "past_key_values.key": {},
-            "past_key_values.value": {},
-        }
-        self.output_names = {"logits": "logits", "present.key": {}, "present.value": {}}
+        for names, supported in (
+            (self.input_names, {"input_ids", "past_key_values.key", "past_key_values.value"}),
+            (self.output_names, {"logits", "present.key", "present.value"}),
+        ):
+            for name in names.keys() - supported:
+                del names[name]
 
     def make_model(self, input_path):
         weights = load_florence2_weights(
@@ -331,7 +342,12 @@ class Florence2Model(Florence2Component):
 
     def validate_output_paths(self, out_dir):
         decoder_file = Path(self.filename)
-        if decoder_file.name != self.filename or decoder_file.suffix.lower() != ".onnx":
+        if (
+            decoder_file.name != self.filename
+            or PureWindowsPath(self.filename).name != self.filename
+            or ":" in self.filename
+            or decoder_file.suffix.lower() != ".onnx"
+        ):
             raise ValueError("The Florence-2 decoder filename must be a .onnx basename.")
         artifacts = [
             str(Path(out_dir, name + suffix).resolve()).casefold()
