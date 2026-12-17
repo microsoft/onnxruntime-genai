@@ -649,12 +649,14 @@ def build_package(
     shared_by_drafter: dict[str, list[dict]] = {}
     configs_by_drafter: dict[str, dict] = {}
     for dtype, filename in drafters.items():
-        decoder = next(name for name in target.decoders if target.decoder_dtypes[name] == dtype)
+        decoder, *other_decoders = [name for name in target.decoders if target.decoder_dtypes[name] == dtype]
         io_dtype, dtype_name = DRAFTER_DTYPES[dtype]
         configs_by_drafter[filename] = build_ubtree_drafter(
             dst_pkg, ubtree_ckpt, target_bf16_dir, embed_weight, io_dtype, dst_pkg / decoder, target.page_size, filename
         )
         shared_by_drafter[filename] = lm_head_shared_initializers(dst_pkg / filename, dst_pkg / decoder, decoder)
+        for other in other_decoders:
+            lm_head_shared_initializers(dst_pkg / filename, dst_pkg / other, other)
         print(f"  Exported {filename} ({dtype_name.upper()} I/O, {target.page_size}-token KV pages) for {decoder}")
 
     base_drafter = drafters[target.decoder_dtypes[target.decoders[0]]]

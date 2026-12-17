@@ -519,6 +519,28 @@ def test_int4_package_adopts_lm_head_from_config_named_graphs(tmp_path) -> None:
     }
 
 
+def test_same_dtype_profile_cannot_share_a_different_lm_head(tmp_path) -> None:
+    draft_dir, target_dir, embed_w = _write_checkpoints(tmp_path)
+    src = tmp_path / "source"
+    other = "model_profile.onnx"
+    tensors = _write_target_package(
+        src,
+        decoders=(("model.onnx", TensorProto.FLOAT16), (other, TensorProto.FLOAT16)),
+        profiles=[_tier("40g", 40 * GIB, 48 * GIB - 1, model={"decoder": {"filename": other}})],
+    )
+    graph = onnx.load(src / other)
+    name = "lm_head.MatMul.weight_scales"
+    initializer = next(init for init in graph.graph.initializer if init.name == name)
+    changed = tensors[name].copy()
+    changed.flat[0] = 2 if changed.flat[0] != 2 else 4
+    initializer.CopyFrom(_tensor(name, changed))
+    _save_external(graph, src / other, "weights/profile.data")
+
+    target = inspect_target_package(src)
+    with pytest.raises(ValueError, match=r"LM head tensor .* holds different bytes than model_profile\.onnx"):
+        build_package(target, tmp_path / "out", draft_dir, target_dir, embed_w, INT4_VARIANT)
+
+
 def test_package_preflight_rejects_asymmetric_int4_lm_head(tmp_path) -> None:
     src = tmp_path / "src"
     _write_target_package(src, asymmetric=True)
