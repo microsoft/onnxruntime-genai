@@ -682,6 +682,8 @@ def make_paged_calibration_feeds(
         elif len(meta.shape) != 1:
             raise ValueError(f"Unsupported packed position_ids shape {meta.shape}.")
         feeds["position_ids"] = positions
+    if "tree_parent_ids" in input_metas:
+        feeds["tree_parent_ids"] = np.full(seq_len, -2, dtype=np.int32)
     return feeds
 
 
@@ -954,7 +956,7 @@ def _calibrate_kv_scales(
         supported_inputs.update({
             "block_table", "block_table_windowed", "cumulative_sequence_lengths", "past_sequence_lengths",
             "attention_metadata", "logits_indices", "state_update_capture_count", "state_update_active",
-            "state_update_pending_count",
+            "state_update_pending_count", "tree_parent_ids",
             *(name for name in input_metas if name.startswith("past_state_update.")),
         })
     rope_context_input = sess.get_modelmeta().custom_metadata_map.get("com.microsoft.genai.rope_context_length_input")

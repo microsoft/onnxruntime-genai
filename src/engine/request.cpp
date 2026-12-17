@@ -3,6 +3,8 @@
 
 #include "request.h"
 
+#include <cmath>
+#include <unordered_set>
 #include <utility>
 
 #include "engine.h"
@@ -730,9 +732,29 @@ void Request::SetDraftTree(std::span<const int32_t> tokens,
   if (!distributions.empty() && distributions.size() != tokens.size()) {
     throw std::runtime_error("SetDraftTree distributions must be empty or match tokens.size().");
   }
-  for (const auto& distribution : distributions) {
+  for (size_t i = 0; i < distributions.size(); ++i) {
+    const auto& distribution = distributions[i];
     if (distribution.indices.empty() || distribution.indices.size() != distribution.probs.size()) {
       throw std::runtime_error("Each sampled tree draft distribution must be non-empty and aligned.");
+    }
+    double probability_sum = 0.0;
+    bool contains_proposed_token = false;
+    std::unordered_set<int32_t> seen;
+    for (size_t j = 0; j < distribution.indices.size(); ++j) {
+      const auto token = distribution.indices[j];
+      const auto probability = distribution.probs[j];
+      if (token < 0 || static_cast<size_t>(token) >= static_cast<size_t>(params_->config.model.vocab_size) ||
+          !seen.insert(token).second ||
+          !std::isfinite(probability) || probability < 0.0f) {
+        throw std::runtime_error(
+            "Sampled tree draft distributions require valid unique token IDs and finite nonnegative probabilities.");
+      }
+      probability_sum += probability;
+      contains_proposed_token |= token == tokens[i] && probability > 0.0f;
+    }
+    if (std::abs(probability_sum - 1.0) > 1e-5 || !contains_proposed_token) {
+      throw std::runtime_error(
+          "Sampled tree draft probabilities must sum to one and assign positive mass to the proposed token.");
     }
   }
   if (parent_ids[0] != -1 || depths[0] != 0) {
