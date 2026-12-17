@@ -6874,6 +6874,20 @@ TEST_F(EngineRunTest, ExplicitDraftTreeUsesCapacitySeparateFromLinearDrafts) {
   EXPECT_EQ(engine.cache->tree_commits.front().step_tokens, 9u);
 }
 
+TEST_F(EngineRunTest, DraftTreeIsRejectedWithAnMtpHead) {
+  const int32_t eos = EosToken(*model_);
+  auto engine = MakeMtpDoublesEngine(model_, eos == 5 ? 6 : 5);
+  engine.cache->SetMaxDraftTreeTokensPerStep(3);
+  auto request = CreateRequestWithPrompt(engine.engine, Prompt(10));
+  ASSERT_EQ(RunOne(*engine.engine).request, request);
+  ASSERT_GT(engine.engine->MaxDraftTokensPerStep(), 0u);
+
+  EXPECT_THROW(request->SetDraftTree(std::array<int32_t, 2>{11, 12}, std::array<int32_t, 3>{-1, 0, 0},
+                                     std::array<int32_t, 3>{0, 1, 1}),
+               std::runtime_error);
+  EXPECT_FALSE(request->HasDraftTree());
+}
+
 TEST_F(EngineRunTest, DraftTreeRejectsChildDepthThatSkipsALevel) {
   const int32_t eos = EosToken(*model_);
   auto engine = MakeDoublesEngine(model_, /*capacity=*/8, eos == 5 ? 6 : 5);
