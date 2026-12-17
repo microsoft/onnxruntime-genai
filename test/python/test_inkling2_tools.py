@@ -288,7 +288,10 @@ def test_12g_non_int8_blocks_pci_bus_nvml_and_cli_spec_precedence(tmp_path: Path
                 "id": "gpu-16g-128k",
                 "eligibility": {"is_integrated": False, "minimum_total_device_memory_bytes": 15_000_000_000},
                 "overlay": {
-                    "model": {"decoder": {"session_options": {"session.moe.offload.mode": "required"}}},
+                    "model": {
+                        "decoder": {"session_options": {"session.moe.offload.mode": "required"}},
+                        "dflash2": {"filename": "profile-drafter.onnx"},
+                    },
                     "engine": {"dynamic_batching": {"num_blocks": 705}},
                     "speculative": {"max_draft_tokens": 4},
                 },
@@ -324,6 +327,12 @@ def test_12g_non_int8_blocks_pci_bus_nvml_and_cli_spec_precedence(tmp_path: Path
     with vb.prepare_model_config(fake_og, pkg_dir, spec=None) as cfg_default:
         assert cfg_default.path == pkg_dir.resolve()
         assert cfg_default.doc["runtime_profiles"][0]["overlay"]["speculative"]["max_draft_tokens"] == 4
+    with vb.prepare_model_config(fake_og, pkg_dir, disable_drafter=True) as cfg_target_only:
+        expected = orig_cfg["runtime_profiles"][0]["overlay"] | {
+            "model": orig_cfg["runtime_profiles"][0]["overlay"]["model"] | {"dflash2": {}}
+        }
+        assert cfg_target_only.doc["runtime_profiles"][0]["overlay"] == expected
+        assert cfg_target_only.overlays == [{"model": {"dflash2": {"filename": ""}}}]
 
 
 def test_runtime_profiles_cuda_graph_and_pure_gpu_48g():
@@ -1086,6 +1095,14 @@ def test_dflash2_rejects_same_width_permuted_target_taps(tmp_path: Path, monkeyp
         with pytest.raises(ValueError, match="do not match the ordered taps"):
             common.validate_target_layer_ids([5, 23, 41, 47])
     assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize(("drafted", "actual"), [([7, 9, 3], "9"), ([7], "<end>")])
+def test_dflash2_parity_reports_first_different_token(drafted, actual):
+    tool = _load_tool_module("inkling2_validate_and_bench_parity", "validate_and_bench.py")
+    tool.check_greedy_parity("model_int8kv.onnx", [7, 8, 3], [7, 8, 3])
+    with pytest.raises(RuntimeError, match=rf"model_int8kv\.onnx: first mismatch at generated token 2: 8 vs {actual}"):
+        tool.check_greedy_parity("model_int8kv.onnx", [7, 8, 3], drafted)
 
 
 def test_evaluate_kv_packages_protocol_profile_and_bench_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
