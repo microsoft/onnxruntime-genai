@@ -221,6 +221,23 @@ TEST(EngineBackendFactoryTest, ExplicitPagedPoolDoesNotDeductTreeCompactionDescr
   EXPECT_EQ(bundle.dependencies.cache_manager->TargetBlockCount(), blocks);
 }
 
+TEST(EngineBackendFactoryTest, TreeReplayDescriptorReservationScalesWithBatch) {
+  if (!GetDeviceInterface(DeviceType::CUDA)) {
+    GTEST_SKIP() << "CUDA device is unavailable";
+  }
+  auto model = LoadSyntheticPagedCudaModel();
+  model->config_->model.dflash2.tree_budget = 7;
+  const auto hybrid = CreateConfig(GetOrtEnv(), MODEL_PATH "engine/synthetic-hybrid-deferred");
+  // The reservation uses only the configured geometry. No large state tensors are allocated here.
+  auto& batching = *model->config_->engine.dynamic_batching;
+  model->config_->model.decoder = hybrid->model.decoder;
+  constexpr size_t granularity = size_t{2} << 20;
+  batching.max_batch_size = 1;
+  EXPECT_EQ(TreeCompactionReservedBytes(*model), 2 * granularity);
+  batching.max_batch_size = 4096;
+  EXPECT_EQ(TreeCompactionReservedBytes(*model), 3 * granularity);
+}
+
 TEST(EngineBackendFactoryTest, DeviceMemoryBudgetRequiresExplicitHeadroomBeforeChangingSizing) {
   if (!GetDeviceInterface(DeviceType::CUDA)) {
     GTEST_SKIP() << "CUDA device is unavailable";

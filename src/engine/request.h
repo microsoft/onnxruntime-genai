@@ -397,9 +397,9 @@ struct Request : std::enable_shared_from_this<Request>,
   /**
    * @brief Proposed draft positions logically resolved before this step's terminal boundary.
    *
-   * This is the confirmed prefix plus, when applicable, one non-accepted proposal that ended
-   * verification through rejection or EOS. It never counts a trailing replacement/bonus token,
-   * which is not one of the proposed drafts. Always >= AcceptedDraftTokenCount().
+   * For a linear draft, this is the confirmed prefix plus at most one non-accepted proposal.
+   * For a tree, it counts each sibling examined for a retained output token. A bonus token
+   * is not a proposal. Always >= AcceptedDraftTokenCount().
    */
   size_t EvaluatedDraftTokenCount() const noexcept { return evaluated_draft_count_; }
 
@@ -411,7 +411,8 @@ struct Request : std::enable_shared_from_this<Request>,
   void AppendDraftsForTransaction(size_t draft_count);
   std::span<const int32_t> StagedDraftTokens() const;
   std::span<const TargetTokenSelection> StagedDraftTokenDistributions() const;
-  void CommitAcceptedDraftsForTransaction(size_t accepted_count);
+  void CommitAcceptedDraftsForTransaction(size_t accepted_count,
+                                          std::span<const size_t> tree_evaluated = {});
   bool DraftVerificationCompletedGeneration() const noexcept {
     return draft_verification_.completed_generation;
   }

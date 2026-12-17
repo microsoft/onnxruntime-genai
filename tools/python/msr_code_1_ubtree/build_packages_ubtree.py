@@ -249,10 +249,10 @@ def lm_head_shared_initializers(drafter_onnx: Path, target_onnx: Path, target_re
 
 
 def require_tree_target(onnx_path: Path, capacity: int = STATE_UPDATE_CAPACITY) -> None:
-    """Fail unless the target graph was exported for UBTree tree verification.
+    """Check that the target graph and LM head are compatible with UBTree.
 
     The model builder's ``tree_verification`` option declares ``tree_parent_ids`` and binds it to every
-    tree-aware op; this package tool only checks that contract and never edits the target graph.
+    tree-aware op. The packager never edits the target graph and only adopts symmetric INT4 heads.
     """
     graph = onnx.load(str(onnx_path), load_external_data=False).graph
     tree_input = next((value for value in graph.input if value.name == "tree_parent_ids"), None)
@@ -266,6 +266,13 @@ def require_tree_target(onnx_path: Path, capacity: int = STATE_UPDATE_CAPACITY) 
     positions = Model.tree_parent_ids_input_positions()
     counts = dict.fromkeys(positions, 0)
     for node in graph.node:
+        if (
+            (node.domain, node.op_type) == ("com.microsoft", "MatMulNBits")
+            and len(node.input) > 3
+            and node.input[1] == "lm_head.MatMul.weight_Q4"
+            and node.input[3]
+        ):
+            raise ValueError(f"{onnx_path}: UBTree requires a symmetric INT4 LM head (no explicit zero points)")
         index = positions.get(node.op_type)
         if index is None:
             continue

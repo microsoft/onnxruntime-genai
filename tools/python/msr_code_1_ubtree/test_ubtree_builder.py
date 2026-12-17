@@ -77,7 +77,7 @@ VOCAB_SIZE = 64
 HIDDEN_SIZE = 32
 
 
-def _write_checkpoints(root: Path) -> tuple[Path, Path, torch.Tensor]:
+def _write_checkpoints(root: Path, *, head_dim: int = 8) -> tuple[Path, Path, torch.Tensor]:
     """Write a one-layer UBTree draft checkpoint and the target config/embedding it reads."""
     draft_dir = root / "draft"
     target_dir = root / "target"
@@ -87,9 +87,8 @@ def _write_checkpoints(root: Path) -> tuple[Path, Path, torch.Tensor]:
     vocab_size = VOCAB_SIZE
     hidden_size = HIDDEN_SIZE
     inter_size = 64
-    num_heads = 4
-    num_kv_heads = 2
-    head_dim = 8
+    num_heads = hidden_size // head_dim
+    num_kv_heads = num_heads // 2
     rank = 16
     cand_k = 8
     block_size = 4
@@ -339,6 +338,7 @@ def _write_target_package(
     block_size: int = 16,
     profiles: list[dict] | None = None,
     model_extra: dict | None = None,
+    asymmetric: bool = False,
 ) -> dict:
     """Write a tree-verification target package whose sidecars use shard-style names in subdirectories."""
     rng = np.random.default_rng(0)
@@ -350,6 +350,9 @@ def _write_target_package(
             head_inputs[0]: rng.integers(0, 255, size=(VOCAB_SIZE, 1, 16), dtype=np.uint8),
             head_inputs[1]: rng.standard_normal((VOCAB_SIZE,)).astype(np.float16),
         }
+        if asymmetric:
+            head_inputs.append("lm_head.MatMul.weight_zero_points")
+            head_tensors[head_inputs[-1]] = np.full(VOCAB_SIZE, 0x76, dtype=np.uint8)
         head_node = helper.make_node(
             "MatMulNBits",
             ["x", *head_inputs],
@@ -514,6 +517,92 @@ def test_int4_package_adopts_lm_head_from_config_named_graphs(tmp_path) -> None:
         "max_scheduled_tokens": 1024,
         "prefix_caching": False,
     }
+
+
+def test_package_preflight_rejects_asymmetric_int4_lm_head(tmp_path) -> None:
+    src = tmp_path / "src"
+    _write_target_package(src, asymmetric=True)
+    with pytest.raises(ValueError, match="symmetric INT4 LM head"):
+        inspect_target_package(src)
+
+
+def test_saved_ubtree_matches_inline_embedding_reference_on_cuda(tmp_path) -> None:
+    ort = pytest.importorskip("onnxruntime")
+    if "CUDAExecutionProvider" not in ort.get_available_providers() or not torch.cuda.is_available():
+        pytest.skip("CUDA is required to execute the exported UBTree graph.")
+    if not any(
+        schema.name == "PagedAttention"
+        and schema.domain == "com.microsoft"
+        and schema.since_version == 1
+        and schema.max_input >= 17
+        and "is_causal" in schema.attributes
+        for schema in ort.capi._pybind_state.get_all_operator_schema()
+    ):
+        pytest.skip("ONNX Runtime lacks PagedAttention support for attention_metadata and is_causal.")
+    draft_dir, target_dir, embed_w = _write_checkpoints(tmp_path, head_dim=16)
+    src = tmp_path / "src"
+    _write_target_package(src)
+    ids = np.array([3, VOCAB_SIZE - 1, VOCAB_SIZE - 1, VOCAB_SIZE - 1], dtype=np.int64)
+    rng = np.random.default_rng(42)
+    feeds = {
+        "input_ids": ids,
+        "aux_hidden_states": (rng.standard_normal((3, 2 * HIDDEN_SIZE)) * 0.01).astype(np.float16),
+        "qkv_row_map": np.array([4, 5, 6, 0, 1, 2, 3], dtype=np.int32),
+        "block_row_index": np.arange(3, 7, dtype=np.int32),
+        "cumulative_sequence_lengths": np.array([0, 7], dtype=np.int32),
+        "past_sequence_lengths": np.array([0], dtype=np.int32),
+        "block_table": np.array([[0]], dtype=np.int32),
+        "attention_metadata": np.array([7, 7, 7], dtype=np.int32),
+        "past_key_values.0.key": np.zeros((1, 16, 1, 16), dtype=np.float16),
+        "past_key_values.0.value": np.zeros((1, 16, 1, 16), dtype=np.float16),
+    }
+
+    def export_and_run(exclude_embeds: bool) -> dict[str, np.ndarray]:
+        builder = UBTreeBuilder(
+            str(draft_dir),
+            str(target_dir),
+            ir.DataType.FLOAT16,
+            paged_block_size=16,
+            max_position_embeddings=128,
+            filename=f"ubtree-{exclude_embeds}.onnx",
+            lm_head_quant={"bits": 4, "block_size": 32, "adopt_target": True},
+            compute_dtype=ir.DataType.FLOAT16,
+            exclude_embeds=exclude_embeds,
+            skip_lm_head_weight=True,
+        )
+        builder.make_model()
+        builder.adopt_target_tensors(str(src / "model.onnx"))
+        builder.save_model(str(tmp_path))
+        options = ort.SessionOptions()
+        options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+        session = ort.InferenceSession(str(tmp_path / builder.filename), options, providers=["CUDAExecutionProvider"])
+        assert "CUDAExecutionProvider" in session.get_providers()
+        inputs = {**feeds, "inputs_embeds": embed_w.to(torch.float16).numpy()[ids]} if exclude_embeds else feeds
+        binding = session.io_binding()
+        caches = {}
+        for name, value in inputs.items():
+            if name.startswith("past_key_values."):
+                caches[name] = ort.OrtValue.ortvalue_from_numpy(value, "cuda", 0)
+                binding.bind_ortvalue_input(name, caches[name])
+            else:
+                binding.bind_cpu_input(name, value)
+        names = [output.name for output in session.get_outputs()]
+        for name in names:
+            if name.startswith("present."):
+                binding.bind_ortvalue_output(name, caches[name.replace("present.", "past_key_values.")])
+            else:
+                binding.bind_output(name, "cuda", 0)
+        session.run_with_iobinding(binding)
+        return dict(zip(names, binding.copy_outputs_to_cpu(), strict=True))
+
+    expected = export_and_run(False)
+    actual = export_and_run(True)
+    assert actual["draft_candidate_ids"].shape == (1, 3, 8)
+    np.testing.assert_array_equal(actual["draft_candidate_ids"], expected["draft_candidate_ids"])
+    for name in ("draft_scores", "present.0.key", "present.0.value"):
+        assert np.isfinite(actual[name]).all()
+        assert np.any(actual[name] != 0)
+        np.testing.assert_array_equal(actual[name], expected[name])
 
 
 def test_exl3_package_adopts_matmul_packed_head_per_decoder_dtype(tmp_path) -> None:

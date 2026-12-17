@@ -1030,7 +1030,11 @@ struct CudaInterfaceImplBase : DeviceInterface {
     }
     if (state_update_replay_capacity_ < count) {
       // An earlier replay launched without waiting may still read the buffer being replaced.
-      if (state_update_replay_descriptors_) CUDA_CHECK(cudaStreamSynchronize(stream));
+      if (state_update_replay_descriptors_) {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        state_update_replay_descriptors_.reset();
+        state_update_replay_capacity_ = 0;
+      }
       state_update_replay_descriptors_ = CudaMallocArray<cuda::StateUpdateReplayDescGpu>(count);
       state_update_replay_capacity_ = count;
     }
