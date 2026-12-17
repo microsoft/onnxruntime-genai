@@ -504,7 +504,11 @@ def prepare_model_config(
                 for rp in patched.get("runtime_profiles", []):
                     ov_rp = rp.setdefault("overlay", {})
                     if profile_sets_drafter:
-                        ov_rp.get("model", {}).get("dflash2", {}).pop("filename", None)
+                        model_overlay = ov_rp.get("model", {})
+                        if model_overlay.get("dflash2", {}).pop("filename", None) is not None:
+                            base_decoder = raw_doc["model"]["decoder"] | extra_doc.get("model", {}).get("decoder", {})
+                            # Keep the overlay valid even if it originally changed only the drafter.
+                            model_overlay.setdefault("decoder", {}).setdefault("filename", base_decoder["filename"])
                     if spec is not None and not disable_drafter:
                         ov_rp.setdefault("speculative", {})["max_draft_tokens"] = int(spec)
                     if num_blocks is not None:
@@ -1024,10 +1028,13 @@ def cmd_dflash2_parity(args: argparse.Namespace) -> None:
     try:
         for decoder, profile_id in decoders.items():
             os.environ[profile_env] = profile_id
+            extra_overlay = '{"runtime_profiles":[]}' if decoder == base_decoder else ""
             prompt_ids = None
             target_only = []
             for use_spec in (False, True):
-                with prepare_model_config(og, args.model, disable_drafter=not use_spec) as config:
+                with prepare_model_config(
+                    og, args.model, disable_drafter=not use_spec, extra_overlay=extra_overlay
+                ) as config:
                     model = og.Model(config)
                     clear_cuda_last_error()
                     if prompt_ids is None:

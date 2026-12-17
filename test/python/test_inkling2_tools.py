@@ -281,7 +281,7 @@ def test_12g_non_int8_blocks_pci_bus_nvml_and_cli_spec_precedence(tmp_path: Path
     pkg_dir.mkdir()
     (pkg_dir / "dummy.onnx").write_bytes(b"onnx")
     orig_cfg = {
-        "model": {"decoder": {"session_options": {"keep": "base"}}},
+        "model": {"decoder": {"filename": "model.onnx", "session_options": {"keep": "base"}}},
         "speculative": {"max_draft_tokens": 7},
         "runtime_profiles": [
             {
@@ -295,7 +295,12 @@ def test_12g_non_int8_blocks_pci_bus_nvml_and_cli_spec_precedence(tmp_path: Path
                     "engine": {"dynamic_batching": {"num_blocks": 705}},
                     "speculative": {"max_draft_tokens": 4},
                 },
-            }
+            },
+            {
+                "id": "drafter-only",
+                "eligibility": {"is_integrated": True},
+                "overlay": {"model": {"dflash2": {"filename": "alt-drafter.onnx"}}},
+            },
         ],
     }
     (pkg_dir / "genai_config.json").write_text(json.dumps(orig_cfg), encoding="utf-8")
@@ -329,9 +334,16 @@ def test_12g_non_int8_blocks_pci_bus_nvml_and_cli_spec_precedence(tmp_path: Path
         assert cfg_default.doc["runtime_profiles"][0]["overlay"]["speculative"]["max_draft_tokens"] == 4
     with vb.prepare_model_config(fake_og, pkg_dir, disable_drafter=True) as cfg_target_only:
         expected = orig_cfg["runtime_profiles"][0]["overlay"] | {
-            "model": orig_cfg["runtime_profiles"][0]["overlay"]["model"] | {"dflash2": {}}
+            "model": {
+                "decoder": {"filename": "model.onnx", "session_options": {"session.moe.offload.mode": "required"}},
+                "dflash2": {},
+            }
         }
         assert cfg_target_only.doc["runtime_profiles"][0]["overlay"] == expected
+        assert cfg_target_only.doc["runtime_profiles"][1]["overlay"]["model"] == {
+            "decoder": {"filename": "model.onnx"},
+            "dflash2": {},
+        }
         assert cfg_target_only.overlays == [{"model": {"dflash2": {"filename": ""}}}]
 
 
@@ -1103,6 +1115,58 @@ def test_dflash2_parity_reports_first_different_token(drafted, actual):
     tool.check_greedy_parity("model_int8kv.onnx", [7, 8, 3], [7, 8, 3])
     with pytest.raises(RuntimeError, match=rf"model_int8kv\.onnx: first mismatch at generated token 2: 8 vs {actual}"):
         tool.check_greedy_parity("model_int8kv.onnx", [7, 8, 3], drafted)
+
+
+def test_dflash2_parity_stages_base_config_even_with_a_profile_named_none(tmp_path, monkeypatch):
+    tool = _load_tool_module("inkling2_validate_and_bench_base_parity", "validate_and_bench.py")
+    (tmp_path / "genai_config.json").write_text(json.dumps({
+        "model": {"decoder": {"filename": "base.onnx"}},
+        "runtime_profiles": [{"id": "none", "overlay": {"model": {"decoder": {"filename": "profile.onnx"}}}}],
+    }), encoding="utf-8")
+    runs = []
+
+    class Config:
+        def __init__(self, path):
+            doc = json.loads((Path(path) / "genai_config.json").read_text(encoding="utf-8"))
+            self.decoder = doc["model"]["decoder"]["filename"]
+            for profile in doc.get("runtime_profiles", []):
+                if profile["id"] == os.environ["ORTGENAI_ENABLE_RUNTIME_PROFILE"]:
+                    self.decoder = profile["overlay"]["model"]["decoder"]["filename"]
+            self.speculative = True
+
+        def clear_providers(self):
+            pass
+
+        def append_provider(self, _provider):
+            pass
+
+        def overlay(self, raw):
+            if json.loads(raw).get("model", {}).get("dflash2", {}).get("filename") == "":
+                self.speculative = False
+
+        def get_speculative_stats(self):
+            return {"rounds": int(self.speculative)}
+
+    og = SimpleNamespace(
+        Config=Config, Model=lambda config: config, Engine=lambda model: model,
+        Tokenizer=lambda _: SimpleNamespace(encode=lambda _: [1, 2]),
+    )
+    monkeypatch.setitem(sys.modules, "onnxruntime_genai", og)
+    monkeypatch.setattr(tool, "clear_cuda_last_error", lambda: None)
+    monkeypatch.setattr(tool, "_validate_spec_run", lambda *_: None)
+
+    def run(engine, _og, prompt, _generate, use_spec):
+        runs.append((engine.decoder, engine.speculative, prompt, use_spec))
+        return {"generated": [7, 8]}
+
+    monkeypatch.setattr(tool, "run_engine_single", run)
+    tool.cmd_dflash2_parity(SimpleNamespace(generate=2, plugin="", model=tmp_path, prompt="sample"))
+    assert runs == [
+        ("base.onnx", False, [1, 2], False),
+        ("base.onnx", True, [1, 2], True),
+        ("profile.onnx", False, [1, 2], False),
+        ("profile.onnx", True, [1, 2], True),
+    ]
 
 
 def test_evaluate_kv_packages_protocol_profile_and_bench_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
