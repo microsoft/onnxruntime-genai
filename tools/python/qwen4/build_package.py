@@ -38,9 +38,12 @@ import os
 import re
 import shutil
 import struct
+import tempfile
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from functools import wraps
 from pathlib import Path, PurePosixPath
 
 import graph_builder as gb
@@ -3218,16 +3221,44 @@ def _recover_base_pkg_arch(
     return arch, dflash_arch
 
 
-def _reset_package_output(out_pkg: Path, *, provider: bool, ple: bool) -> None:
-    if out_pkg.is_symlink() or out_pkg.is_file():
-        out_pkg.unlink()
-    elif out_pkg.exists():
-        shutil.rmtree(out_pkg)
-    out_pkg.mkdir(parents=True)
+def _initialize_package_output(out_pkg: Path, *, provider: bool, ple: bool) -> None:
+    out_pkg.mkdir()
     if provider:
         (out_pkg / "provider").mkdir()
     if ple:
         (out_pkg / "ple").mkdir()
+
+
+def _stage_package_output(out_pkg: Path, cleanup: ExitStack) -> Path:
+    if out_pkg.name in ("", ".."):
+        raise ValueError("Package output must name a directory.")
+    out_pkg.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(cleanup.enter_context(tempfile.TemporaryDirectory(prefix=".qwen4-build-", dir=out_pkg.parent)))
+    return staging / out_pkg.name
+
+
+def _publish_package_output(staged: Path, out_pkg: Path) -> None:
+    if not (out_pkg.exists() or out_pkg.is_symlink()):
+        staged.rename(out_pkg)
+        return
+    # Keep the backup outside staging cleanup in case rollback itself fails.
+    backup_dir = Path(tempfile.mkdtemp(prefix=".qwen4-previous-", dir=out_pkg.parent))
+    backup = backup_dir / out_pkg.name
+    try:
+        out_pkg.rename(backup)
+    except OSError:
+        backup_dir.rmdir()
+        raise
+    try:
+        staged.rename(out_pkg)
+    except OSError:
+        try:
+            backup.rename(out_pkg)
+        except OSError as error:
+            raise RuntimeError(f"Could not restore {out_pkg}; the previous package is at {backup}") from error
+        backup_dir.rmdir()
+        raise
+    shutil.rmtree(backup_dir)
 
 
 def _prepare_procedural_base_assets(
@@ -3245,15 +3276,15 @@ def _prepare_procedural_base_assets(
     clean_package: bool = False,
     ple_num_files: int = 1,
     qmoe_layer_count: int | None = None,
-    before_reset: Callable[[gb.TargetArchSpec], None] | None = None,
+    before_build: Callable[[gb.TargetArchSpec], None] | None = None,
 ) -> tuple[onnx.ModelProto, Path | None, gb.TargetArchSpec, gb.DFlashArchSpec]:
     """Procedurally build or link non-QMoE `.data` / `ple/` banks and construct `embedding.onnx`, `dflash2.onnx`,
     and the initial target `model.onnx` `ModelProto` directly from `hf_dir` and `dflash_dir`.
 
     `linear_bits=None` keeps the projection bit width of reused banks (8 when the banks are built).
     When a checkpoint is omitted during reuse, its recorded fingerprint is carried forward.
-    `qmoe_layer_count`, when given, must equal the resolved target layer count before the output is reset.
-    `before_reset`, when given, validates the resolved target architecture before the output is reset.
+    `qmoe_layer_count`, when given, must equal the resolved target layer count before writing output.
+    `before_build`, when given, validates the resolved target architecture before writing output.
     """
     req_ckpt_fp = _requested_checkpoint_fingerprint(hf_dir, "--hf-dir")
     req_dflash_fp = _requested_checkpoint_fingerprint(dflash_dir, "--dflash-dir")
@@ -3321,9 +3352,9 @@ def _prepare_procedural_base_assets(
             f"The QMoE recipe covers {qmoe_layer_count} layers but the target has {arch.num_hidden_layers}; "
             "pass --qmoe-xyz / -x -y -z values that sum to the target layer count"
         )
-    if before_reset is not None:
-        before_reset(arch)
-    _reset_package_output(out_pkg, provider=not clean_package, ple=ple_num_files != 1)
+    if before_build is not None:
+        before_build(arch)
+    _initialize_package_output(out_pkg, provider=not clean_package, ple=ple_num_files != 1)
 
     if can_reuse:
         for fn in common_non_qmoe_files:
@@ -3600,10 +3631,11 @@ def _prepare_procedural_base_assets(
     return model, prof_path, arch, dflash_arch
 
 
-def build_rc5_package(
+def _build_rc5_package(
     out_pkg: Path,
     base_pkg: Path | None = None,
     *,
+    _output_cleanup: ExitStack,
     x_int4: int,
     y_int3: int,
     z_int2: int,
@@ -3812,6 +3844,7 @@ def build_rc5_package(
             missing_names = sorted({spec[5] for spec in missing} | {spec[6] for spec in missing})
             raise FileNotFoundError(f"Missing QMoE bank files {missing_names}: {hint}")
 
+    destination = out_pkg
     if base_pkg_resolved is not None:
         arch, dflash_arch = _recover_base_pkg_arch(base_pkg_resolved, model, hf_dir, dflash_dir)
         if requested_layers != len(qmoe_nodes(model)):
@@ -3823,8 +3856,10 @@ def build_rc5_package(
         fused_routers = fuse_router_gate_up_proj(model)
         ensure_unified_dynamic_cache_model(model, 262152, 8259)
         _require_offline_banks(len(qmoe_nodes(model)), *_infer_qmoe_geometry(model))
-        _reset_package_output(out_pkg, provider=not clean_package, ple=(base_pkg_resolved / "ple").exists())
+        out_pkg = _stage_package_output(destination, _output_cleanup)
+        _initialize_package_output(out_pkg, provider=not clean_package, ple=(base_pkg_resolved / "ple").exists())
     else:
+        out_pkg = _stage_package_output(destination, _output_cleanup)
         model, procedural_prof, arch, dflash_arch = _prepare_procedural_base_assets(
             out_pkg,
             hf_dir,
@@ -3839,7 +3874,7 @@ def build_rc5_package(
             clean_package=clean_package,
             ple_num_files=ple_num_files,
             qmoe_layer_count=requested_layers,
-            before_reset=lambda target: _require_offline_banks(
+            before_build=lambda target: _require_offline_banks(
                 target.num_hidden_layers, target.num_experts, target.hidden_size, target.moe_intermediate_size
             ),
         )
@@ -4291,6 +4326,8 @@ def build_rc5_package(
     if clean_package and not _defer_clean_finalize:
         finalize_clean_package_dir(out_pkg, tactic_cache_dir=tactic_cache_dir)
 
+    _publish_package_output(out_pkg, destination)
+    out_pkg = destination
     if link_root is not None and link_root.resolve() != out_pkg.parent.resolve():
         link_root.mkdir(parents=True, exist_ok=True)
         link_path = link_root / out_pkg.name
@@ -4309,6 +4346,12 @@ def build_rc5_package(
         flush=True,
     )
     return manifest
+
+
+@wraps(_build_rc5_package)
+def build_rc5_package(out_pkg: Path, base_pkg: Path | None = None, **kwargs) -> dict:
+    with ExitStack() as cleanup:
+        return _build_rc5_package(out_pkg, base_pkg, _output_cleanup=cleanup, **kwargs)
 
 
 def _resolve_inside_root(root: Path, rel_path: str, label: str) -> Path:

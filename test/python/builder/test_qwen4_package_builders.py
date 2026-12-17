@@ -398,6 +398,54 @@ def test_base_package_rejects_missing_checkpoint_shard_before_reset(builders, tm
     assert snapshot(out) == before
 
 
+def test_incomplete_checkpoint_does_not_replace_existing_package(builders, tmp_path, monkeypatch):
+    hf_dir, dflash_dir = write_qwen4_checkpoint_configs(tmp_path)
+    # Valid, readable shards, but the target index does not contain the embedding needed for this build.
+    header = json.dumps({"other": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}}).encode()
+    shard = struct.pack("<Q", len(header)) + header + bytes(4)
+    (hf_dir / "shard.safetensors").write_bytes(shard)
+    (hf_dir / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"other": "shard.safetensors"}}))
+    (dflash_dir / "model.safetensors").write_bytes(shard)
+    monkeypatch.setattr(builders.gb, "load_calibrated_kv_scales", lambda *_, **__: None)
+
+    out = tmp_path / "output"
+    out.mkdir()
+    (out / "model.onnx").write_bytes(b"original model")
+    (out / "model.onnx.data").write_bytes(b"original weights")
+    before = snapshot(out)
+    with pytest.raises(KeyError, match=r"model\.language_model\.embed_tokens\.weight"):
+        builders.pkg.build_rc5_package(out, x_int4=40, y_int3=0, z_int2=0, hf_dir=hf_dir, dflash_dir=dflash_dir)
+    assert snapshot(out) == before
+    assert not list(tmp_path.glob(".qwen4-*"))
+
+
+def test_publish_failure_restores_previous_package(builders, tmp_path, monkeypatch):
+    out = tmp_path / "output"
+    stage = tmp_path / "staged"
+    out.mkdir()
+    stage.mkdir()
+    (out / "model.onnx").write_bytes(b"original model")
+    (stage / "model.onnx").write_bytes(b"replacement model")
+    rename = Path.rename
+
+    def fail_publish(path, target):
+        if path == stage and target == out:
+            raise OSError("simulated package publication failure")
+        return rename(path, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "rename", fail_publish)
+        with pytest.raises(OSError, match="simulated package publication failure"):
+            builders.pkg._publish_package_output(stage, out)
+    assert (out / "model.onnx").read_bytes() == b"original model"
+    assert not list(tmp_path.glob(".qwen4-previous-*"))
+
+    builders.pkg._publish_package_output(stage, out)
+    assert (out / "model.onnx").read_bytes() == b"replacement model"
+    assert not stage.exists()
+    assert not list(tmp_path.glob(".qwen4-previous-*"))
+
+
 @pytest.mark.parametrize("location", ["nested", "equal", "resolved", "symlink", "presets"])
 def test_rope_config_overlap_is_rejected_before_output_mutation(builders, tmp_path, location):
     pkg = builders.pkg

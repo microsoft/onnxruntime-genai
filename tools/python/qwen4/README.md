@@ -502,7 +502,9 @@ manifest record the resolved positional configuration and reference revision.
 Explicit-capacity exports disable tactic writes into model directories. The
 default writable cache is a sibling `<output-name>-cache`; an explicit
 `--tactic-cache-dir` must be separate from every model/checkpoint directory.
-Use a new output directory: the existing builder replaces an existing output.
+The base package build stages its output beside the destination and replaces an existing
+output only after the new base package has been built. Rebuilding in place requires space
+for the staged package and the previous output at the same time.
 Do not pass a protected model as `--out`. Keep `--rope-config` outside every
 output directory; overlapping resolved paths are rejected before any output
 is replaced, including when building multiple presets.
