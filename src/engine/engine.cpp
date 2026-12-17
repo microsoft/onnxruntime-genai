@@ -236,6 +236,9 @@ Engine::Engine(std::shared_ptr<Model> model, EngineDependencies dependencies)
       *model_, *cache_manager_, *scheduler_, *model_executor_, dependencies.backend_capabilities);
   if (dflash2_drafter_ && model_->config_->model.dflash2.tree_budget > 0 &&
       MaxDraftTreeTokensPerStep() == 0) {
+    if (mtp_model_) {
+      throw std::runtime_error("UBTree tree verification cannot be used with an MTP head.");
+    }
     throw std::runtime_error(
         "UBTree tree verification (model.ubtree.tree_budget > 0) requires a target with a rank-1 int32 "
         "tree_parent_ids input and fixed state that supports tree replay (causal conv and gated delta "
@@ -3138,7 +3141,8 @@ size_t Engine::MaxDraftTokensPerStep() const {
 
 size_t Engine::MaxDraftTreeTokensPerStep() const {
   ValidateOwnerThread();
-  return backend_capabilities_.UsesTransactions() &&
+  // MTP consumes contiguous target hidden states, not the accepted noncontiguous tree path.
+  return !mtp_model_ && backend_capabilities_.UsesTransactions() &&
                  model_executor_->SupportsDraftTreeVerification()
              ? cache_manager_->MaxDraftTreeTokensPerStep()
              : 0;

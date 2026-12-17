@@ -1084,6 +1084,8 @@ Any prefill in a batch reduces tree verification in that batch to the mandatory 
 Commit consumes the pending tree even when no draft nodes were scheduled; a retryable
 rollback still preserves it. Engine-hosted UBTree does not support prefix caching:
 it defaults to disabled and explicitly enabling it is rejected.
+Tree verification is also disabled for engines with an MTP head: MTP requires contiguous target
+hidden states and cannot consume an accepted path containing noncontiguous tree nodes.
 
 Target verification requires transactional Engine execution and a decoder that provides
 per-token logits. The decoder graph must also expose the `int32[total_tokens]`
