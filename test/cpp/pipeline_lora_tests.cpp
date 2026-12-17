@@ -68,9 +68,11 @@ TEST(PipelineLoraTests, SetActiveAdapterUpdatesTransformerOutputAndSurvivesSessi
     SCOPED_TRACE(iteration);
     EXPECT_EQ(RunTwoStepsAndGetLastToken(*model, adapters.get(), "shift_to_3"), 3);
   }
+  EXPECT_EQ(RunTwoStepsAndGetLastToken(*model, adapters.get(), "shift_to_2"), 2);
 
-  // Stacking a second adapter from the same container applies both deltas to both LoRA-capable stages.
-  EXPECT_EQ(RunTwoStepsAndGetLastToken(*model, adapters.get(), "shift_to_3", "shift_to_2"), 2);
+  // Each adapter binds a distinct input (lora_delta vs lora_delta_2); token 4 (15 + 15 = 30) wins
+  // on both prefill and decode only when both adapters remain active together in staged OrtRunOptions.
+  EXPECT_EQ(RunTwoStepsAndGetLastToken(*model, adapters.get(), "shift_to_3", "shift_to_2"), 4);
 }
 
 TEST(PipelineLoraTests, RefCountingBalancesAcrossMultipleStagesAndAdapters) {

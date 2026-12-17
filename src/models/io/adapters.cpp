@@ -223,14 +223,16 @@ const OrtLoraAdapter* Adapters::GetAdapter(const std::string& adapter_name) cons
   return adapter->second->Get();
 }
 
-std::unordered_set<std::string> Adapters::GetAdapterParameterNames(const std::string& adapter_name) const {
+std::pair<const OrtLoraAdapter*, std::unordered_set<std::string>> Adapters::AcquireAdapterWithParameterNames(
+    const std::string& adapter_name) {
   std::lock_guard<std::mutex> lock(mutex_);
   auto adapter = adapters_.find(adapter_name);
   if (adapter == adapters_.end()) {
     throw std::runtime_error("Adapter not found: " + std::string{adapter_name});
   }
 
-  return adapter->second->ParameterNames();
+  auto names = adapter->second->ParameterNames();
+  return {adapter->second->AcquireRef(), std::move(names)};
 }
 
 }  // namespace Generators
