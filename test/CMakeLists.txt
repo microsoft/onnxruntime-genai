@@ -465,7 +465,11 @@ endif()
 add_test(NAME EngineUnitTests COMMAND engine_unit_tests)
 set_tests_properties(EngineUnitTests PROPERTIES LABELS "engine;unit")
 
-foreach(mode IN ITEMS Default Override)
+set(gamma_modes Default Override)
+if(NOT WIN32)
+  list(APPEND gamma_modes Oversized)
+endif()
+foreach(mode IN LISTS gamma_modes)
   string(TOLOWER "${mode}" gamma_mode)
   add_test(NAME DFlash2AdaptiveGamma${mode}
       COMMAND engine_unit_tests --gtest_brief=0 --gtest_repeat=1 --gtest_filter=Dflash2ConfigTest.AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold)

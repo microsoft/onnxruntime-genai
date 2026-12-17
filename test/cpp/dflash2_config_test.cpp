@@ -34,6 +34,7 @@
 #include "engine/step_plan.h"
 #include "ep/webgpu/session_options.h"
 #include "models/decoder_only.h"
+#include "models/env_utils.h"
 #include "models/io/kv_cache.h"
 #include "models/session_options.h"
 #include "ort_genai.h"
@@ -4056,9 +4057,12 @@ TEST(Dflash2ConfigTest, AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold
     GTEST_SKIP() << "Run the default and override CTests to configure the process environment.";
   }
   const bool expect_override = std::string_view{mode} == "override";
-  ASSERT_TRUE(expect_override || std::string_view{mode} == "default");
-  const ScopedEnvironmentVariable gamma_override{
-      "ORTGENAI_DFLASH2_ADAPTIVE_GAMMA", expect_override ? std::optional<std::string>{"2.0"} : std::nullopt};
+  const bool oversized = std::string_view{mode} == "oversized";
+  ASSERT_TRUE(expect_override || oversized || std::string_view{mode} == "default");
+  std::optional<std::string> value;
+  if (expect_override) value = "2.0";
+  if (oversized) value.emplace(kMaxEnvironmentVariableBytes + 1, 'x');
+  const ScopedEnvironmentVariable gamma_override{"ORTGENAI_DFLASH2_ADAPTIVE_GAMMA", value};
   ScopedSnapshotDirectory directory{"ortgenai-dflash-gamma"};
   const auto root = WriteAnchorRowIndexDrafterModel(8, 8, /*calibrated_scores=*/true, directory.Path());
   auto config = MakeDflash2Config();
