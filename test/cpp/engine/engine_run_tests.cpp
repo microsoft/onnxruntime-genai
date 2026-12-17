@@ -141,6 +141,8 @@ class ScopedFailingCheckpointDevice final : public DeviceInterface {
     failure_predicate_ = std::move(predicate);
   }
   size_t FailureCount() const { return failure_count_; }
+  void FailAfterNextFirstCompaction() { fail_after_compaction_ = true; }
+  bool CompactedBeforeFailure() const { return compacted_before_failure_; }
 
   DeviceType GetType() const override { return inner_.GetType(); }
   void InitOrt(const OrtApi& api, Ort::Allocator& allocator) override {
@@ -177,6 +179,17 @@ class ScopedFailingCheckpointDevice final : public DeviceInterface {
   void ReplayStateUpdates(const StateUpdateReplayDesc* descs, size_t count) override {
     inner_.ReplayStateUpdates(descs, count);
   }
+  void CompactTableRows(const TableRowCompactionDesc* descs, size_t count) override {
+    if (count != 0 && fail_after_compaction_) {
+      fail_after_compaction_ = false;
+      auto first = descs[0];
+      first.pair_count = 1;
+      inner_.CompactTableRows(&first, 1);
+      compacted_before_failure_ = true;
+      throw std::runtime_error("Injected failure after the first KV row was compacted.");
+    }
+    inner_.CompactTableRows(descs, count);
+  }
   bool SupportsOffsetTensorViews() const override {
     return inner_.SupportsOffsetTensorViews();
   }
@@ -192,6 +205,8 @@ class ScopedFailingCheckpointDevice final : public DeviceInterface {
   DeviceInterface& inner_;
   std::function<bool()> failure_predicate_;
   size_t failure_count_{};
+  bool fail_after_compaction_{};
+  bool compacted_before_failure_{};
 };
 
 class NativeTensorReference {
@@ -7001,8 +7016,13 @@ TEST_F(EngineRunTest, DraftTreeStopBudgetTruncationAndRetryableRollback) {
   EXPECT_EQ(engine.engine->GetSpeculativeStats().draft_tokens_evaluated, 3u);
 }
 
-TEST_F(EngineRunTest, DraftTreeCompositeCommitsNonContiguousPagedKvAndFixedState) {
+class DraftTreeCompositeCommitTest : public EngineRunTest, public ::testing::WithParamInterface<bool> {};
+
+INSTANTIATE_TEST_SUITE_P(CleanAndRetry, DraftTreeCompositeCommitTest, ::testing::Bool());
+
+TEST_P(DraftTreeCompositeCommitTest, CommitsNonContiguousPagedKvAndFixedState) {
   model_ = LoadSyntheticCompositeModel();
+  ScopedFailingCheckpointDevice device{*model_};
   const int32_t eos = EosToken(*model_);
   const int32_t filler = eos == 5 ? 6 : 5;
   auto engine = MakeCompositeDoublesEngine(model_, filler);
@@ -7094,6 +7114,27 @@ TEST_F(EngineRunTest, DraftTreeCompositeCommitsNonContiguousPagedKvAndFixedState
     }
   });
   engine.executor->SetVerifyRowTokens({12, 30, 25});
+
+  if (GetParam()) {
+    const auto request_before = request->Snapshot();
+    const auto fixed_before = engine.cache->FixedStateSnapshot();
+    ASSERT_TRUE(fixed_before);
+    device.FailAfterNextFirstCompaction();
+    EXPECT_EQ(RunOne(*engine.engine).flags, EngineEventFlagRetryable);
+    ASSERT_TRUE(device.CompactedBeforeFailure());
+    EXPECT_EQ(request->Snapshot().current_sequence_length, request_before.current_sequence_length);
+    EXPECT_EQ(request->Snapshot().processed_sequence_length, request_before.processed_sequence_length);
+    EXPECT_TRUE(request->HasDraftTree());
+    EXPECT_EQ(request->PendingDraftTokenCount(), drafts.size());
+    const auto fixed_after = engine.cache->FixedStateSnapshot();
+    ASSERT_TRUE(fixed_after);
+    EXPECT_EQ(FixedSlotFor(*fixed_after, request.get()).state_generation,
+              FixedSlotFor(*fixed_before, request.get()).state_generation);
+    EXPECT_TRUE(ValidateCompositeStateInvariants(
+                    engine.cache->Snapshot(), *fixed_after, {request_before})
+                    .empty());
+    engine.executor->SetVerifyRowTokens({12, 30, 25});
+  }
 
   std::array<EngineEvent, 3> events;
   ASSERT_EQ(engine.engine->Run(events), 2u);
