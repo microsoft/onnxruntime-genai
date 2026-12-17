@@ -1,4 +1,4 @@
-# Florence-2 Base
+# Florence-2 Base and Base-FT
 
 Export the original `microsoft/Florence-2-base` checkpoint with Model Builder:
 
@@ -8,8 +8,10 @@ python -m onnxruntime_genai.models.builder -m microsoft/Florence-2-base -o flore
 ```
 
 Keep both ONNX graphs, their external data, and the tokenizer and image processor files in the exported directory.
-The exporter reads safetensors, tokenizer assets, and image metadata without executing Hub model code or requiring
-torchvision. To reproduce the qualified exports, append `--extra_options base_revision=5ca5edf5bd017b9919c05d08aebef5e4c7ac3bac`.
+The exporter reads safetensors, tokenizer assets, and image metadata without executing Hub model code or requiring torchvision. To reproduce the qualified Base exports, append `--extra_options base_revision=5ca5edf5bd017b9919c05d08aebef5e4c7ac3bac`.
+
+To export the fine-tuned checkpoint, use `-m microsoft/Florence-2-base-ft` with `--extra_options base_revision=f6c1a25888ffc1d945ee8a1a77ac833c7303d46e` and a separate output directory. Both checkpoints use the same task prompts and runtime flow, but their results can differ because their weights differ.
+
 Separate LoRA adapters (`adapter_path`) are not supported; merge them into the checkpoint before exporting.
 If overriding `filename`, use an `.onnx` basename other than `encoder.onnx` for the decoder.
 
@@ -42,6 +44,5 @@ or parse segmentation polygons.
 Generation is single-image and greedy. Unlike the Hugging Face model-card example, beam search and n-gram blocking
 are not enabled. Batching, guidance, graph capture, and continuing a generator with another prompt or image are not supported.
 
-To run the real-model integration tests, place the exports in `florence-2-base/fp32/cpu` and
-`florence-2-base/fp16/cuda` under the test models directory, register the CUDA plugin, and run
+To run the real-model integration tests, place each export under `florence-2-base` or `florence-2-base-ft` in the test models directory, using the `fp32/cpu` and `fp16/cuda` subdirectories. Register the CUDA plugin and run
 `python -m pytest test/python/test_onnxruntime_genai_api.py -k florence2 --test_models <test-models-dir>`.

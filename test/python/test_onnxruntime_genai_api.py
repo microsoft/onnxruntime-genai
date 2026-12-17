@@ -1298,8 +1298,9 @@ def test_phi3v_preprocessing_multiple_images(test_data_path, relative_model_path
 
 
 @pytest.mark.parametrize(("precision", "provider"), [("fp32", "cpu"), ("fp16", "cuda")])
-def test_florence2_generation(request, precision, provider):
-    model_path = get_path_for_model(request.config.getoption("--test_models"), "florence-2-base", precision, provider)
+@pytest.mark.parametrize("checkpoint", ["florence-2-base", "florence-2-base-ft"])
+def test_florence2_generation(request, checkpoint, precision, provider):
+    model_path = get_path_for_model(request.config.getoption("--test_models"), checkpoint, precision, provider)
     if provider == "cuda" and not og.is_cuda_available():
         pytest.fail("A Florence-2 CUDA package requires the CUDA EP for qualification")
     model = og.Model(model_path)
