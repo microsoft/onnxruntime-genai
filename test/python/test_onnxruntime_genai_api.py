@@ -23,6 +23,7 @@ import onnxruntime
 import onnxruntime_genai as og
 import pytest
 from _test_utils import register_plugin_providers
+from conftest import get_path_for_model
 
 logger = logging.getLogger(__name__)
 
@@ -1294,6 +1295,106 @@ def test_phi3v_preprocessing_multiple_images(test_data_path, relative_model_path
 
     prompt += " What is shown in this two images?\n<|end|>\n<|assistant|>\n"
     _ = processor(prompt, images=images)
+
+
+@pytest.mark.parametrize(("precision", "provider"), [("fp32", "cpu"), ("fp16", "cuda")])
+def test_florence2_generation(request, precision, provider):
+    model_path = get_path_for_model(request.config.getoption("--test_models"), "florence-2-base", precision, provider)
+    if provider == "cuda" and not og.is_cuda_available():
+        pytest.fail("A Florence-2 CUDA package requires the CUDA EP for qualification")
+    model = og.Model(model_path)
+    assert model.device_type == provider.upper()
+    processor = model.create_multimodal_processor()
+    image_path = os.fspath(Path(__file__).resolve().parents[1] / "images" / "cars.jpg")
+    images = og.Images.open(image_path)
+    inputs = processor("<OD>", images=images)
+    assert inputs["encoder_input_ids"].as_numpy().tolist() == [
+        [0, 574, 22486, 5, 8720, 19, 4120, 766, 11, 5, 2274, 4, 2]
+    ]
+
+    params = og.GeneratorParams(model)
+    params.set_search_options(max_length=32)
+    generator = og.Generator(model, params)
+    invalid = og.NamedTensors()
+    for name in inputs.keys():
+        invalid[name] = inputs[name]
+    seed = inputs["input_ids"].as_numpy()
+    mask = inputs["source_attention_mask"].as_numpy()
+    invalid["input_ids"] = seed.astype(np.int16)
+    with pytest.raises(RuntimeError, match="CPU int32 input_ids"):
+        generator.set_inputs(invalid)
+    invalid["input_ids"] = seed.ravel()
+    with pytest.raises(RuntimeError, match="two-token input_ids seed"):
+        generator.set_inputs(invalid)
+    invalid["input_ids"] = inputs["input_ids"]
+    invalid["source_attention_mask"] = mask[:, :-1].copy()
+    with pytest.raises(RuntimeError, match="source mask must match"):
+        generator.set_inputs(invalid)
+    invalid["source_attention_mask"] = inputs["source_attention_mask"]
+    invalid["pixel_values"] = np.zeros((1, 3, 1, 1), dtype=np.float32)
+    with pytest.raises(RuntimeError, match="pixel_values must match"):
+        generator.set_inputs(invalid)
+    generator.set_inputs(inputs)
+    assert generator.get_sequence(0).tolist() == [2, 0]
+    assert not generator.is_done()
+    with pytest.raises(RuntimeError, match="already received inputs"):
+        generator.set_inputs(inputs)
+    del invalid["num_image_tokens"]
+    invalid["pixel_values"] = inputs["pixel_values"]
+    with pytest.raises(RuntimeError, match="already received inputs"):
+        generator.set_inputs(invalid)
+    stream = processor.create_stream()
+    pieces = []
+    while not generator.is_done():
+        generator.generate_next_token()
+        token = int(generator.get_next_tokens()[0])
+        if token != 2:
+            pieces.append(stream.decode(token))
+    output = generator.get_sequence(0)
+    assert generator.get_next_tokens().tolist() == [2]
+    decoded = processor.decode(output[2:-1] if output[-1] == 2 else output[2:])
+    assert "".join(pieces) == decoded
+    assert "car" in decoded.lower()
+    assert re.search(r"(?:<loc_\d+>){4}", decoded)
+    with pytest.raises(RuntimeError, match=r"[Rr]ewind"):
+        generator.rewind_to(0)
+
+    sheet_path = Path(image_path).with_name("sheet.png")
+    ocr = og.Generator(model, params)
+    ocr.set_inputs(processor("<OCR_WITH_REGION>", images=og.Images.open(os.fspath(sheet_path))))
+    while not ocr.is_done():
+        ocr.generate_next_token()
+    assert re.search(r"A(?:<loc_\d+>){8}", processor.decode(ocr.get_sequence(0)[2:]))
+
+    grounding = processor("<CAPTION_TO_PHRASE_GROUNDING>a green car", images=images)
+    assert not np.array_equal(inputs["encoder_input_ids"].as_numpy(), grounding["encoder_input_ids"].as_numpy())
+    params.set_search_options(max_length=3)
+    capped = og.Generator(model, params)
+    capped.set_inputs(grounding)
+    capped.generate_next_token()
+    assert capped.is_done()
+    assert capped.get_next_tokens().tolist() == [2]
+    # Search may expose EOS as a next token without appending it to the sequence.
+    assert capped.get_sequence(0).tolist() in ([2, 0], [2, 0, 2])
+
+    with pytest.raises(RuntimeError, match="one image"):
+        processor("<CAPTION>")
+    with pytest.raises(RuntimeError, match="one image"):
+        processor("<CAPTION>", images=og.Images.open(image_path, image_path))
+    with pytest.raises(RuntimeError, match="Invalid input"):
+        processor("<CAPTION_TO_PHRASE_GROUNDING>", images=images)
+    with pytest.raises(RuntimeError, match="encoder input limit"):
+        processor("car " * 1024, images=images)
+    params.set_search_options(max_length=1025)
+    with pytest.raises(RuntimeError, match="cannot be greater than model context_length"):
+        og.Generator(model, params)
+    params.set_search_options(max_length=32, num_beams=2)
+    with pytest.raises(RuntimeError, match="greedy"):
+        og.Generator(model, params)
+    params.set_search_options(num_beams=1)
+    params.set_guidance("regex", "a car", True)
+    with pytest.raises(RuntimeError, match="does not support guidance"):
+        og.Generator(model, params)
 
 
 def _png(pixels):
