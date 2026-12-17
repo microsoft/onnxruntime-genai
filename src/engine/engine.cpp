@@ -1339,6 +1339,9 @@ std::unique_ptr<Engine::MtpStep> Engine::PrepareMtpStep(
           };
           for (size_t state_binding_index = 0; state_binding_index < stage_bindings.size(); ++state_binding_index) {
             auto& binding = stage_bindings[state_binding_index];
+            if (binding.pending_count) {
+              throw std::logic_error("IndexShare MTP does not support deferred state updates.");
+            }
             const auto& original = context.fixed_state_bindings[state_binding_index];
             binding.input = state_view(state_inputs[state_binding_index], *original.input);
             binding.output = state_view(state_outputs[state_binding_index], *original.output);
@@ -1355,7 +1358,6 @@ std::unique_ptr<Engine::MtpStep> Engine::PrepareMtpStep(
               if (binding.state_update_active) binding.state_update_active = packed_extend_inputs[0];
               if (binding.state_update_value) binding.state_update_value = state_view(state_updates[state_binding_index], *original.state_update_value);
               if (binding.state_update_capsule) throw std::runtime_error("IndexShare MTP supports indexer state, not recurrent capsules.");
-              if (binding.pending_count) throw std::runtime_error("IndexShare MTP does not support deferred state updates.");
             }
           }
           if (!stage_bindings.empty()) {
