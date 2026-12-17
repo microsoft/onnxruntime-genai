@@ -13,14 +13,16 @@ import onnxruntime as ort
 
 
 OUT_DIR = Path(__file__).resolve().parent
-VOCAB_SIZE = 4
-HIDDEN_SIZE = 4
+VOCAB_SIZE = 8
+HIDDEN_SIZE = 8
 
 
 def _make_embeddings_model() -> onnx.ModelProto:
     input_ids = helper.make_tensor_value_info("input_ids", TensorProto.INT64, ["batch", "seq"])
     hidden_in = helper.make_tensor_value_info("hidden_in", TensorProto.FLOAT, ["batch", "seq", HIDDEN_SIZE])
-    table = np.tile(np.array([[0.0, 10.0, 0.0, 0.0]], dtype=np.float32), (VOCAB_SIZE, 1))
+    base_row = np.zeros((1, HIDDEN_SIZE), dtype=np.float32)
+    base_row[0, 1] = 10.0
+    table = np.tile(base_row, (VOCAB_SIZE, 1))
     embed_init = numpy_helper.from_array(table, name="embed_table")
     node = helper.make_node("Gather", ["embed_table", "input_ids"], ["hidden_in"], axis=0)
     graph = helper.make_graph([node], "embeddings", [input_ids], [hidden_in], [embed_init])
@@ -38,6 +40,8 @@ def _make_transformer_model(*, include_default_initializer: bool) -> onnx.ModelP
         helper.make_tensor_value_info("past_key_values.0.value", TensorProto.FLOAT, ["batch", 1, "past_seq", HIDDEN_SIZE]),
         helper.make_tensor_value_info("lora_delta", TensorProto.FLOAT, [HIDDEN_SIZE]),
     ]
+    if include_default_initializer:
+        inputs.append(helper.make_tensor_value_info("lora_delta_2", TensorProto.FLOAT, [HIDDEN_SIZE]))
     outputs = [
         helper.make_tensor_value_info("hidden_out", TensorProto.FLOAT, ["batch", "seq", HIDDEN_SIZE]),
         helper.make_tensor_value_info("present.0.key", TensorProto.FLOAT, ["batch", 1, "total_seq", HIDDEN_SIZE]),
@@ -47,17 +51,30 @@ def _make_transformer_model(*, include_default_initializer: bool) -> onnx.ModelP
         numpy_helper.from_array(np.array([0.0], dtype=np.float32), name="zero_scalar"),
         numpy_helper.from_array(np.array([1], dtype=np.int64), name="axis_1"),
     ]
+    nodes = []
     if include_default_initializer:
-        initializers.append(
-            numpy_helper.from_array(np.zeros((HIDDEN_SIZE,), dtype=np.float32), name="lora_delta")
+        initializers.extend(
+            [
+                numpy_helper.from_array(np.zeros((HIDDEN_SIZE,), dtype=np.float32), name="lora_delta"),
+                numpy_helper.from_array(np.zeros((HIDDEN_SIZE,), dtype=np.float32), name="lora_delta_2"),
+            ]
         )
-    nodes = [
-        helper.make_node("Add", ["hidden_in", "lora_delta"], ["hidden_out"]),
-        helper.make_node("Mul", ["hidden_out", "zero_scalar"], ["zero_kv_3d"]),
-        helper.make_node("Unsqueeze", ["zero_kv_3d", "axis_1"], ["zero_kv_4d"]),
-        helper.make_node("Concat", ["past_key_values.0.key", "zero_kv_4d"], ["present.0.key"], axis=2),
-        helper.make_node("Concat", ["past_key_values.0.value", "zero_kv_4d"], ["present.0.value"], axis=2),
-    ]
+        nodes.extend(
+            [
+                helper.make_node("Add", ["hidden_in", "lora_delta"], ["hidden_mid"]),
+                helper.make_node("Add", ["hidden_mid", "lora_delta_2"], ["hidden_out"]),
+            ]
+        )
+    else:
+        nodes.append(helper.make_node("Add", ["hidden_in", "lora_delta"], ["hidden_out"]))
+    nodes.extend(
+        [
+            helper.make_node("Mul", ["hidden_out", "zero_scalar"], ["zero_kv_3d"]),
+            helper.make_node("Unsqueeze", ["zero_kv_3d", "axis_1"], ["zero_kv_4d"]),
+            helper.make_node("Concat", ["past_key_values.0.key", "zero_kv_4d"], ["present.0.key"], axis=2),
+            helper.make_node("Concat", ["past_key_values.0.value", "zero_kv_4d"], ["present.0.value"], axis=2),
+        ]
+    )
     graph = helper.make_graph(nodes, "transformer", inputs, outputs, initializers)
     model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=8)
     onnx.checker.check_model(model)
@@ -87,13 +104,13 @@ def _make_lm_head_model(*, include_extra_inputs: bool = False) -> onnx.ModelProt
     return model
 
 
-def _export_adapter(path: Path, delta: list[float]) -> None:
+def _export_adapter(path: Path, param_name: str, delta: list[float]) -> None:
     arr = np.array(delta, dtype=np.float32)
     ort_val = ort.OrtValue.ortvalue_from_numpy(arr)
     adapter = ort.AdapterFormat()
     adapter.set_adapter_version(1)
     adapter.set_model_version(1)
-    adapter.set_parameters({"lora_delta": ort_val})
+    adapter.set_parameters({param_name: ort_val})
     adapter.export_adapter(str(path))
 
 
@@ -104,8 +121,13 @@ def main() -> None:
     onnx.save(_make_lm_head_model(), OUT_DIR / "lm_head.onnx")
     onnx.save(_make_lm_head_model(include_extra_inputs=True), OUT_DIR / "lm_head_with_extra_inputs.onnx")
 
-    _export_adapter(OUT_DIR / "adapter_token3.onnx_adapter", [0.0, 0.0, 0.0, 100.0])
-    _export_adapter(OUT_DIR / "adapter_token2.onnx_adapter", [0.0, 0.0, 200.0, -100.0])
+    # Alone: [0, 10, 0, 20, 15, 0, 0, 0] -> token 3.
+    # Alone: [0, 10, 25, 0, 15, 0, 0, 0] -> token 2.
+    # Together: [0, 10, 25, 20, 30, 0, 0, 0] -> token 4 (requires both disjoint adapters active).
+    _export_adapter(OUT_DIR / "adapter_token3.onnx_adapter", "lora_delta", [0.0, 0.0, 0.0, 20.0, 15.0, 0.0, 0.0, 0.0])
+    _export_adapter(
+        OUT_DIR / "adapter_token2.onnx_adapter", "lora_delta_2", [0.0, 0.0, 25.0, 0.0, 15.0, 0.0, 0.0, 0.0]
+    )
 
     genai_config = {
         "model": {

@@ -3,6 +3,7 @@
 #pragma once
 
 #include <unordered_set>
+#include <utility>
 
 namespace Generators {
 
@@ -55,7 +56,8 @@ struct Adapters : std::enable_shared_from_this<Adapters>, ExternalRefCounted<Ada
 
   const OrtLoraAdapter* GetAdapter(const std::string& adapter_name) const;
 
-  std::unordered_set<std::string> GetAdapterParameterNames(const std::string& adapter_name) const;
+  std::pair<const OrtLoraAdapter*, std::unordered_set<std::string>> AcquireAdapterWithParameterNames(
+      const std::string& adapter_name);
 
  private:
   // Serializes all access to adapters_ and to per-Adapter ref counts so that

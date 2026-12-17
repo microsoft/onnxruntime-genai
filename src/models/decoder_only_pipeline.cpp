@@ -342,7 +342,22 @@ void DecoderOnlyPipelineState::SetActiveAdapter(Adapters* adapters, const std::s
     throw std::runtime_error("Generator state can only register a single Adapters container.");
   }
 
-  const auto adapter_params = adapters->GetAdapterParameterNames(adapter_name);
+  // Acquire a temporary pin reference together with the parameter names under one lock so
+  // another thread cannot unload and reload a different adapter under `adapter_name` before
+  // per-stage references are acquired below.
+  auto [pinned_adapter, adapter_params] = adapters->AcquireAdapterWithParameterNames(adapter_name);
+  (void)pinned_adapter;
+  struct ScopedAdapterPin {
+    Adapters* adapters;
+    const std::string& adapter_name;
+    ~ScopedAdapterPin() {
+      try {
+        adapters->ReleaseAdapter(adapter_name);
+      } catch (...) {
+      }
+    }
+  } pin{adapters, adapter_name};
+
   std::vector<IntermediatePipelineState*> target_states;
   for (size_t i = 0; i < pipeline_states_.size(); ++i) {
     if (i < model_.stage_unbound_inputs_.size() &&
