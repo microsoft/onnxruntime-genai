@@ -15,6 +15,8 @@ import onnxruntime as ort
 OUT_DIR = Path(__file__).resolve().parent
 VOCAB_SIZE = 8
 HIDDEN_SIZE = 8
+WIDE_ROWS = 24  # 24 * 8 * sizeof(float32) = 768 bytes (> 512-byte metadata window).
+LONG_LORA_NAME = "lora_long_" + ("x" * 550)  # 560 bytes (> 512-byte metadata window).
 
 
 def _make_embeddings_model() -> onnx.ModelProto:
@@ -41,7 +43,17 @@ def _make_transformer_model(*, include_default_initializer: bool) -> onnx.ModelP
         helper.make_tensor_value_info("lora_delta", TensorProto.FLOAT, [HIDDEN_SIZE]),
     ]
     if include_default_initializer:
-        inputs.append(helper.make_tensor_value_info("lora_delta_2", TensorProto.FLOAT, [HIDDEN_SIZE]))
+        inputs.extend(
+            [
+                helper.make_tensor_value_info("lora_delta_2", TensorProto.FLOAT, [HIDDEN_SIZE]),
+                helper.make_tensor_value_info(
+                    "lora_wide", TensorProto.FLOAT, [WIDE_ROWS, HIDDEN_SIZE]
+                ),
+                helper.make_tensor_value_info(
+                    LONG_LORA_NAME, TensorProto.FLOAT, [WIDE_ROWS, HIDDEN_SIZE]
+                ),
+            ]
+        )
     outputs = [
         helper.make_tensor_value_info("hidden_out", TensorProto.FLOAT, ["batch", "seq", HIDDEN_SIZE]),
         helper.make_tensor_value_info("present.0.key", TensorProto.FLOAT, ["batch", 1, "total_seq", HIDDEN_SIZE]),
@@ -55,14 +67,21 @@ def _make_transformer_model(*, include_default_initializer: bool) -> onnx.ModelP
     if include_default_initializer:
         initializers.extend(
             [
+                numpy_helper.from_array(np.array([0], dtype=np.int64), name="axis_0"),
                 numpy_helper.from_array(np.zeros((HIDDEN_SIZE,), dtype=np.float32), name="lora_delta"),
                 numpy_helper.from_array(np.zeros((HIDDEN_SIZE,), dtype=np.float32), name="lora_delta_2"),
+                numpy_helper.from_array(np.zeros((WIDE_ROWS, HIDDEN_SIZE), dtype=np.float32), name="lora_wide"),
+                numpy_helper.from_array(np.zeros((WIDE_ROWS, HIDDEN_SIZE), dtype=np.float32), name=LONG_LORA_NAME),
             ]
         )
         nodes.extend(
             [
-                helper.make_node("Add", ["hidden_in", "lora_delta"], ["hidden_mid"]),
-                helper.make_node("Add", ["hidden_mid", "lora_delta_2"], ["hidden_out"]),
+                helper.make_node("ReduceSum", ["lora_wide", "axis_0"], ["lora_wide_sum"], keepdims=0),
+                helper.make_node("ReduceSum", [LONG_LORA_NAME, "axis_0"], ["lora_long_sum"], keepdims=0),
+                helper.make_node("Add", ["hidden_in", "lora_delta"], ["hidden_mid_0"]),
+                helper.make_node("Add", ["hidden_mid_0", "lora_delta_2"], ["hidden_mid_1"]),
+                helper.make_node("Add", ["hidden_mid_1", "lora_wide_sum"], ["hidden_mid_2"]),
+                helper.make_node("Add", ["hidden_mid_2", "lora_long_sum"], ["hidden_out"]),
             ]
         )
     else:
@@ -163,6 +182,21 @@ def main() -> None:
         },
     )
 
+    wide_param = np.zeros((WIDE_ROWS, HIDDEN_SIZE), dtype=np.float32)
+    wide_param[0] = [0.0, 0.0, 0.0, 20.0, 15.0, 0.0, 0.0, 0.0]
+    long_param = np.zeros((WIDE_ROWS, HIDDEN_SIZE), dtype=np.float32)
+    long_param[0] = [0.0, 0.0, 25.0, 0.0, 15.0, 0.0, 0.0, 0.0]
+    large_adapter = ort.AdapterFormat()
+    large_adapter.set_adapter_version(1)
+    large_adapter.set_model_version(1)
+    large_adapter.set_parameters(
+        {
+            LONG_LORA_NAME: ort.OrtValue.ortvalue_from_numpy(long_param),
+            "lora_wide": ort.OrtValue.ortvalue_from_numpy(wide_param),
+        }
+    )
+    large_adapter.export_adapter(str(OUT_DIR / "adapter_large_metadata.onnx_adapter"))
+
     genai_config = {
         "model": {
             "type": "decoder-pipeline",
@@ -259,7 +293,9 @@ def main() -> None:
             "top_k": 1,
         },
     }
-    (OUT_DIR / "genai_config.json").write_text(json.dumps(genai_config, indent=2) + "\n", encoding="utf-8")
+    (OUT_DIR / "genai_config.json").write_text(
+        json.dumps(genai_config, indent=2) + "\n", encoding="utf-8", newline="\n"
+    )
 
 
 if __name__ == "__main__":

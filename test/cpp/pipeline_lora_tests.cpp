@@ -289,4 +289,19 @@ TEST(PipelineLoraTests, RejectsPartialAdapterParameterOverlapAcrossStages) {
   EXPECT_NO_THROW(adapters->UnloadAdapter("both_params"));
 }
 
+TEST(PipelineLoraTests, LoadsMultiParameterAdapterExceedingMetadataReadWindow) {
+  // adapter_large_metadata.onnx_adapter contains two 768-byte (> 512-byte window) float32[24, 8] parameters,
+  // including a 560-byte (> 512-byte window) parameter name, exercising both direct reads for oversized names
+  // and 512-byte window refills across distant Parameter tables/names. Token 4 wins on prompt and decode only
+  // when both parameters match unbound stage inputs and execute across context and iterator.
+  auto config = OgaConfig::Create(kPipelineLoraModelDir);
+  config->ClearProviders();
+  auto model = OgaModel::Create(*config);
+
+  auto adapters = OgaAdapters::Create(*model);
+  adapters->LoadAdapter(MODEL_PATH "pipeline-lora/adapter_large_metadata.onnx_adapter", "large_metadata");
+
+  EXPECT_EQ(RunTwoStepsAndGetLastToken(*model, adapters.get(), "large_metadata"), 4);
+}
+
 }  // namespace
