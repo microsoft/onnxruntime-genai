@@ -102,6 +102,8 @@ struct StubPlaneState {
   static inline std::vector<void*> registered_ptrs;
   static inline std::vector<void*> unregistered_ptrs;
   static inline bool fail_get_device_pointer = false;
+  static inline bool fail_second_shard_registration = false;
+  static inline bool fail_unregister = false;
   static constexpr uintptr_t kDeviceOffset = 0x100000u;
 
   // The embedding exports record their calls; the gather returns gather_error.
@@ -120,6 +122,8 @@ struct StubPlaneState {
     registered_ptrs.clear();
     unregistered_ptrs.clear();
     fail_get_device_pointer = false;
+    fail_second_shard_registration = false;
+    fail_unregister = false;
     gather_calls.clear();
     legacy_gather_calls.clear();
     gather_error = 0;
@@ -127,12 +131,13 @@ struct StubPlaneState {
 
   static const char* ErrorString(int) { return "stub error"; }
   static int HostRegister(void* ptr, size_t, unsigned) {
+    if (fail_second_shard_registration && !registered_ptrs.empty()) return 1;
     registered_ptrs.push_back(ptr);
     return 0;
   }
   static int HostUnregister(void* ptr) {
     unregistered_ptrs.push_back(ptr);
-    return 0;
+    return fail_unregister ? 1 : 0;
   }
   static int HostGetDevicePointer(void** dev_ptr, void* host_ptr, unsigned) {
     if (fail_get_device_pointer) {
@@ -867,6 +872,78 @@ TEST(Qwen4PleTableTest, ValidatesShardFileBoundsAndUsesDevicePointer) {
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
 }
+
+TEST(Qwen4PleTableTest, AutomaticPinFailureRollsBackBeforeStagedReads) {
+  const auto dir = MakeScratchDir("ple_pin_fallback");
+  std::filesystem::create_directories(dir / "ple");
+  const auto table = WriteFile(dir / "ple_table.txt", kValidPleTable);
+  WriteFile(dir / "ple" / "a.safetensors", std::string(172, 'a'));
+  WriteFile(dir / "ple" / "b.safetensors", std::string(52, 'b'));
+
+  Qwen4Plane plane;
+  InitStubPlane(plane);
+  StubPlaneState::fail_second_shard_registration = true;
+  {
+    const auto ple = Qwen4PleTable::Load(plane, table, dir, 64, false, true);
+    EXPECT_NE(ple->params.pad_ & QWEN4_PLANE_PLE_STAGED, 0);
+    EXPECT_EQ(ple->params.shard_ptr[0][0], 'a');
+    EXPECT_EQ(ple->params.shard_ptr[1][0], 'b');
+    ASSERT_EQ(StubPlaneState::registered_ptrs.size(), 1u);
+    EXPECT_EQ(StubPlaneState::unregistered_ptrs, StubPlaneState::registered_ptrs);
+  }
+
+  StubPlaneState::Reset();
+  StubPlaneState::fail_second_shard_registration = true;
+  EXPECT_THROW(Qwen4PleTable::Load(plane, table, dir, 64, false, false), std::runtime_error);
+  EXPECT_EQ(StubPlaneState::unregistered_ptrs, StubPlaneState::registered_ptrs);
+
+  StubPlaneState::Reset();
+  StubPlaneState::fail_get_device_pointer = true;
+  {
+    const auto ple = Qwen4PleTable::Load(plane, table, dir, 64, false, true);
+    EXPECT_NE(ple->params.pad_ & QWEN4_PLANE_PLE_STAGED, 0);
+    EXPECT_EQ(ple->params.shard_ptr[0][0], 'a');
+    EXPECT_EQ(StubPlaneState::unregistered_ptrs, StubPlaneState::registered_ptrs);
+  }
+
+  StubPlaneState::Reset();
+  StubPlaneState::fail_second_shard_registration = true;
+  StubPlaneState::fail_unregister = true;
+  try {
+    Qwen4PleTable::Load(plane, table, dir, 64, false, true);
+    ADD_FAILURE() << "Staged fallback must not run after failed unregister";
+  } catch (const std::runtime_error& error) {
+    EXPECT_NE(std::string_view(error.what()).find("cudaHostUnregister"), std::string_view::npos);
+  }
+  EXPECT_EQ(StubPlaneState::unregistered_ptrs, StubPlaneState::registered_ptrs);
+
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+}
+
+#if !defined(_WIN32)
+TEST(Qwen4PleTableTest, LinuxIsStagedReportsAutomaticPinUnlessExplicitlySet) {
+  {
+    ScopedEnvironmentVariable unset_qwen4{"ORT_QWEN4_PIN_PLE", std::nullopt};
+    ScopedEnvironmentVariable unset_qwen38{"ORT_QWEN38_PIN_PLE", std::nullopt};
+    bool automatic_pin = false;
+    EXPECT_FALSE(Qwen4PleTableIsStaged(&automatic_pin));
+    EXPECT_TRUE(automatic_pin);
+  }
+  {
+    ScopedEnvironmentVariable force_pin{"ORT_QWEN4_PIN_PLE", "1"};
+    bool automatic_pin = true;
+    EXPECT_FALSE(Qwen4PleTableIsStaged(&automatic_pin));
+    EXPECT_FALSE(automatic_pin);
+  }
+  {
+    ScopedEnvironmentVariable force_staged{"ORT_QWEN4_PIN_PLE", "0"};
+    bool automatic_pin = true;
+    EXPECT_TRUE(Qwen4PleTableIsStaged(&automatic_pin));
+    EXPECT_FALSE(automatic_pin);
+  }
+}
+#endif
 
 // The weight pool registers the page-aligned ranges it uses. A registration of the whole file would make each of them fail with
 // cudaErrorHostMemoryAlreadyRegistered, so a mapping that is not asked to register itself registers nothing, whatever the
