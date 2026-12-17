@@ -746,6 +746,95 @@ TEST(TopKTargetSelectionTest, RenormalizesAfterTopPTruncation) {
   EXPECT_NEAR(selection.probs[1], 0.375f, 1e-6f);
 }
 
+TEST(HostVerificationArgMaxTest, PreservesFirstMaximumAndScalarNanHandling) {
+  const auto scalar_argmax = [](std::span<const float> values) -> int32_t {
+    if (values.empty()) {
+      return 0;
+    }
+    size_t best_index = 0;
+    float best_value = values[0];
+    for (size_t i = 1; i < values.size(); ++i) {
+      if (best_value < values[i]) {
+        best_value = values[i];
+        best_index = i;
+      }
+    }
+    return static_cast<int32_t>(best_index);
+  };
+
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const float inf = std::numeric_limits<float>::infinity();
+  std::vector<float> logits(248323, -inf);
+  logits[2] = nan;
+  logits[15] = -0.0f;
+  logits[16] = 0.0f;
+  EXPECT_EQ(HostVerificationArgMax(logits), 15);
+  EXPECT_EQ(HostVerificationArgMax(logits), scalar_argmax(logits));
+
+  logits.back() = inf;
+  EXPECT_EQ(HostVerificationArgMax(logits), static_cast<int32_t>(logits.size() - 1));
+  EXPECT_EQ(HostVerificationArgMax(logits), scalar_argmax(logits));
+
+  logits[248000] = inf;
+  logits[248016] = std::numeric_limits<float>::signaling_NaN();
+  EXPECT_EQ(HostVerificationArgMax(logits), 248000);
+  EXPECT_EQ(HostVerificationArgMax(logits), scalar_argmax(logits));
+
+  logits[0] = nan;
+  EXPECT_EQ(HostVerificationArgMax(logits), 0);
+  EXPECT_EQ(HostVerificationArgMax(logits), scalar_argmax(logits));
+
+  // Exercise the scalar fallback (< 16 elements) with NaNs, signed zeros, and infinities.
+  std::array<float, 6> small_logits{-inf, nan, -0.0f, 0.0f, -inf, nan};
+  EXPECT_EQ(HostVerificationArgMax(small_logits), 2);
+  EXPECT_EQ(HostVerificationArgMax(small_logits), scalar_argmax(small_logits));
+  small_logits[4] = inf;
+  EXPECT_EQ(HostVerificationArgMax(small_logits), 4);
+  EXPECT_EQ(HostVerificationArgMax(small_logits), scalar_argmax(small_logits));
+  small_logits[0] = nan;
+  EXPECT_EQ(HostVerificationArgMax(small_logits), 0);
+  EXPECT_EQ(HostVerificationArgMax(small_logits), scalar_argmax(small_logits));
+}
+
+TEST(HostVerificationArgMaxTest, MatchesScalarAcrossSizesTiesAndTailMaxima) {
+  const auto scalar_argmax = [](std::span<const float> values) -> int32_t {
+    if (values.empty()) {
+      return 0;
+    }
+    size_t best_index = 0;
+    float best_value = values[0];
+    for (size_t i = 1; i < values.size(); ++i) {
+      if (best_value < values[i]) {
+        best_value = values[i];
+        best_index = i;
+      }
+    }
+    return static_cast<int32_t>(best_index);
+  };
+
+  EXPECT_EQ(HostVerificationArgMax({}), 0);
+
+  std::mt19937 rng{42};
+  std::uniform_real_distribution<float> dist{-20.0f, 20.0f};
+  for (const size_t size : {1u, 3u, 15u, 16u, 17u, 31u, 32u, 33u, 65u, 257u}) {
+    std::vector<float> logits(size);
+    for (float& value : logits) {
+      value = dist(rng);
+    }
+    EXPECT_EQ(HostVerificationArgMax(logits), scalar_argmax(logits)) << "size=" << size;
+
+    // Place a tie spanning the vector/tail boundary when possible.
+    logits.back() = 100.0f;
+    EXPECT_EQ(HostVerificationArgMax(logits), static_cast<int32_t>(size - 1))
+        << "tail max size=" << size;
+    if (size > 1) {
+      logits[size / 2] = 100.0f;
+      EXPECT_EQ(HostVerificationArgMax(logits), static_cast<int32_t>(size / 2))
+          << "first tie size=" << size;
+    }
+  }
+}
+
 uint64_t SeedWithFirstHostDrawBetween(float lower, float upper) {
   std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
   for (uint32_t seed = 0; seed < 100000; ++seed) {
