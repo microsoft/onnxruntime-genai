@@ -1103,8 +1103,9 @@ use the chunked GatedDeltaNet prefill path.
 
 Verification walks from root node `0` down child edges (`parent_ids[child] == cur`), accepting
 matching greedy children or performing multi-draft residual rejection sampling across sibling
-proposals until a mismatch, stop token, or turn token budget is reached, and emits the accepted
-tokens plus the target correction/bonus token. Because the accepted root-to-node path
+proposals until a mismatch, stop token, or turn token budget is reached. It emits the accepted
+tokens and, on a mismatch or leaf with no stop condition and budget remaining, a target
+correction or bonus token. Because the accepted root-to-node path
 `accepted_nodes = [0, n_1, n_2, ...]` need not occupy contiguous packed indices `0, 1, 2, ...`,
 `CacheStepReservation::CommitTreePath` compacts state in place before narrowing the reservation to
 `accepted_nodes.size()` slots:

@@ -533,6 +533,18 @@ def test_exl3_package_adopts_matmul_packed_head_per_decoder_dtype(tmp_path) -> N
         profiles=[_tier("30-to-less-than-40-gib", 30 * GIB, 40 * GIB - 1, **stale)],
         model_extra={"dspark": {"filename": "old-dspark.onnx"}},
     )
+    profile_decoder = src / "model_int8kv.onnx"
+    profile_graph = onnx.load(profile_decoder, load_external_data=False)
+    original_blob = src / "weights/model-00001-of-00001.data"
+    profile_blob = src / "weights/int8kv.data"
+    profile_blob.write_bytes(b"padding!" + original_blob.read_bytes())
+    for initializer in profile_graph.graph.initializer:
+        for entry in initializer.external_data:
+            if entry.key == "location":
+                entry.value = "weights/int8kv.data"
+            elif entry.key == "offset":
+                entry.value = str(int(entry.value) + 8)
+    onnx.save(profile_graph, profile_decoder)
     target = inspect_target_package(src)
     assert target.decoders == ["model.onnx", "model_int8kv.onnx"]
     assert not (src / "model_exl3_target.safetensors").exists()
