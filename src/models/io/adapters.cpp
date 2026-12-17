@@ -5,6 +5,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <type_traits>
 
 #include "generator/generators.h"
 #include "models/io/adapters.h"
@@ -100,12 +101,15 @@ class AdapterFlatBufferMetadataReader {
 
   template <typename T>
   static T ReadScalar(std::ifstream& stream, uint64_t file_size, uint64_t pos) {
-    static_assert(std::is_trivially_copyable_v<T>);
+    static_assert(std::is_integral_v<T> && (sizeof(T) == 2 || sizeof(T) == 4));
+    using UnsignedT = std::make_unsigned_t<T>;
     char buf[sizeof(T)]{};
     ReadBytes(stream, file_size, pos, buf, sizeof(T));
-    T val{};
-    std::memcpy(&val, buf, sizeof(T));
-    return val;
+    UnsignedT raw = 0;
+    for (size_t i = 0; i < sizeof(T); ++i) {
+      raw |= static_cast<UnsignedT>(static_cast<uint8_t>(buf[i])) << (i * 8);
+    }
+    return static_cast<T>(raw);
   }
 
   static uint16_t ReadTableFieldOffset(std::ifstream& stream, uint64_t file_size,

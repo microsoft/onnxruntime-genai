@@ -230,4 +230,43 @@ TEST(PipelineLoraTests, SkipsStagesWithPresetAndUserExtraInputs) {
   EXPECT_EQ(generator->GetSequenceData(0)[2], 3);
 }
 
+TEST(PipelineLoraTests, RejectsPartialAdapterParameterOverlapAcrossStages) {
+  auto config = OgaConfig::Create(kPipelineLoraModelDir);
+  config->ClearProviders();
+  // Keep both lora_delta and lora_delta_2 unbound on context, but mark lora_delta_2 as a managed
+  // stage input on iterator so iterator only exposes 1 of the 2 adapter parameters.
+  config->Overlay(R"({
+    "model": {
+      "decoder": {
+        "pipeline": [
+          {
+            "iterator": {
+              "inputs": [
+                "hidden_in",
+                "attention_mask",
+                "position_ids",
+                "past_key_values.0.key",
+                "past_key_values.0.value",
+                "lora_delta_2"
+              ]
+            }
+          }
+        ]
+      }
+    }
+  })");
+  auto model = OgaModel::Create(*config);
+
+  auto adapters = OgaAdapters::Create(*model);
+  adapters->LoadAdapter(MODEL_PATH "pipeline-lora/adapter_both.onnx_adapter", "both_params");
+
+  auto params = OgaGeneratorParams::Create(*model);
+  auto generator = OgaGenerator::Create(*model, *params);
+  EXPECT_THROW(generator->SetActiveAdapter(*adapters, "both_params"), std::runtime_error);
+
+  // Pin reference must be released cleanly when partial-overlap validation rejects activation.
+  generator.reset();
+  EXPECT_NO_THROW(adapters->UnloadAdapter("both_params"));
+}
+
 }  // namespace

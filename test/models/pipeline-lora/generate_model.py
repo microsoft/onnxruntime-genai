@@ -114,6 +114,15 @@ def _export_adapter(path: Path, param_name: str, delta: list[float]) -> None:
     adapter.export_adapter(str(path))
 
 
+def _export_multi_param_adapter(path: Path, params: dict[str, list[float]]) -> None:
+    ort_params = {k: ort.OrtValue.ortvalue_from_numpy(np.array(v, dtype=np.float32)) for k, v in params.items()}
+    adapter = ort.AdapterFormat()
+    adapter.set_adapter_version(1)
+    adapter.set_model_version(1)
+    adapter.set_parameters(ort_params)
+    adapter.export_adapter(str(path))
+
+
 def main() -> None:
     onnx.save(_make_embeddings_model(), OUT_DIR / "embeds.onnx")
     onnx.save(_make_transformer_model(include_default_initializer=True), OUT_DIR / "transformer.onnx")
@@ -127,6 +136,13 @@ def main() -> None:
     _export_adapter(OUT_DIR / "adapter_token3.onnx_adapter", "lora_delta", [0.0, 0.0, 0.0, 20.0, 15.0, 0.0, 0.0, 0.0])
     _export_adapter(
         OUT_DIR / "adapter_token2.onnx_adapter", "lora_delta_2", [0.0, 0.0, 25.0, 0.0, 15.0, 0.0, 0.0, 0.0]
+    )
+    _export_multi_param_adapter(
+        OUT_DIR / "adapter_both.onnx_adapter",
+        {
+            "lora_delta": [0.0, 0.0, 0.0, 20.0, 15.0, 0.0, 0.0, 0.0],
+            "lora_delta_2": [0.0, 0.0, 25.0, 0.0, 15.0, 0.0, 0.0, 0.0],
+        },
     )
 
     genai_config = {
