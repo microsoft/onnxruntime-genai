@@ -239,6 +239,12 @@ struct OrtGlobals {
   // interface is rebuilt on re-initialization after a shutdown. Thread-safe.
   DeviceInterface* GetDeviceInterface(DeviceType type);
 
+  // Register / unregister an EP library on env_ on behalf of OgaRegisterExecutionProviderLibrary /
+  // OgaUnregisterExecutionProviderLibrary. Successful registrations are tracked so ~OrtGlobals can unregister them
+  // after GenAI's own sessions and allocators that use them are gone. Throws on failure. Thread-safe.
+  void RegisterExecutionProviderLibrary(const char* registration_name, const ORTCHAR_T* library_path);
+  void UnregisterExecutionProviderLibrary(const char* registration_name);
+
   struct Allocator {
     // Field order matters here. The OrtAllocator returned by OrtApi::CreateAllocator (called via
     // Ort::Allocator::Create) "wraps the internal allocator from the OrtSession and becomes invalid when the session
@@ -281,6 +287,10 @@ struct OrtGlobals {
   // unloading it (on teardown) runs the add-on's static destructors. The interface pointer it
   // provides is non-owning and lives in device_interfaces_.
   std::unique_ptr<LibraryHandle> cuda_library_;
+
+  // Names registered through OgaRegisterExecutionProviderLibrary and not yet unregistered, in registration order.
+  std::mutex ep_libraries_mutex_;
+  std::vector<std::string> registered_ep_libraries_;
 };
 
 std::unique_ptr<OrtGlobals>& GetOrtGlobals();
