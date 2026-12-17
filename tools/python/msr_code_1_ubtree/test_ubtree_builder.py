@@ -38,6 +38,7 @@ from build_packages_ubtree import (  # noqa: E402
     require_text_only_target,
     require_tree_target,
     require_tree_target_config,
+    update_runtime_profiles,
 )
 from builders.ubtree import UBTreeBuilder  # noqa: E402
 
@@ -605,14 +606,28 @@ def test_saved_ubtree_matches_inline_embedding_reference_on_cuda(tmp_path) -> No
         np.testing.assert_array_equal(actual[name], expected[name])
 
 
+@pytest.mark.parametrize("drafter_key", ["ubtree", "dflash2"])
+def test_runtime_profile_rejects_unsupported_drafter_options(tmp_path, drafter_key) -> None:
+    src = tmp_path / "src"
+    _write_target_package(src)
+    target = inspect_target_package(src)
+    cfg = {
+        "runtime_profiles": [
+            {"id": "test-profile", "overlay": {"model": {drafter_key: {"session_options": {}}}}}
+        ]
+    }
+
+    with pytest.raises(ValueError, match=rf"test-profile.*model\.{drafter_key}.*filename"):
+        update_runtime_profiles(cfg, target, target.drafter_names(), EXL3_VARIANT)
+
+
 def test_exl3_package_adopts_matmul_packed_head_per_decoder_dtype(tmp_path) -> None:
     draft_dir, target_dir, embed_w = _write_checkpoints(tmp_path)
     src = tmp_path / "src"
-    session_options = {"log_severity_level": 2}
     stale = {
         "model": {
             "decoder": {"filename": "model_int8kv.onnx"},
-            "ubtree": {"filename": "old-ubtree.onnx", "session_options": session_options},
+            "ubtree": {"filename": "old-ubtree.onnx"},
         }
     }
     tensors = _write_target_package(
@@ -659,7 +674,7 @@ def test_exl3_package_adopts_matmul_packed_head_per_decoder_dtype(tmp_path) -> N
     profiles = {p["id"]: p for p in cfg["runtime_profiles"]}
     profile_model = profiles["30-to-less-than-40-gib"]["overlay"]["model"]
     assert "ubtree" not in profile_model
-    assert profile_model["dflash2"] == {"filename": "ubtree_bf16.onnx", "session_options": session_options}
+    assert profile_model["dflash2"] == {"filename": "ubtree_bf16.onnx"}
     batch4 = profiles[BATCH4_PROFILE_ID]["overlay"]["model"]
     assert batch4["decoder"] == {"filename": "model_int8kv.onnx"}
     assert batch4["dflash2"] == {"filename": "ubtree_bf16.onnx"}
