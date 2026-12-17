@@ -2476,9 +2476,9 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
           "DFlash 2 adaptive draft context length");
       const size_t context_length = CheckedAdd(aux_end, 1, "DFlash 2 adaptive draft anchor position");
       static const float dflash2_gamma_override = []() {
-        const char* v = std::getenv("ORTGENAI_DFLASH2_ADAPTIVE_GAMMA");
-        if (v != nullptr) {
-          const float parsed = std::strtof(v, nullptr);
+        const auto value = GetEnv("ORTGENAI_DFLASH2_ADAPTIVE_GAMMA");
+        if (!value.empty()) {
+          const float parsed = std::strtof(value.c_str(), nullptr);
           if (parsed > 0.1f && parsed < 10.0f) return parsed;
         }
         return 0.0f;
