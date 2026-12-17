@@ -15,10 +15,18 @@ def parse_regions(text, width, height, coordinate_count):
     location = r"<loc_(\d{1,3})>"
     regions = []
     label = ""
-    for match in re.finditer(rf"([^<>]+)?((?:{location})+)", text):
-        if match[1]:
-            label = match[1].strip()
-        bins = [int(value) for value in re.findall(location, match[2])]
+    label_end = 0
+    for match in re.finditer(rf"(?:{location})+", text):
+        prefix = text[label_end : match.start()]
+        label_end = match.end()
+        if coordinate_count == 8:
+            prefix = re.sub(r"</?(?:s|ocr)>|<pad>|<sep>", "", prefix)
+            label = prefix.strip()
+        else:
+            box_label = re.search(r"([^<>]+)$", prefix)
+            if box_label:
+                label = box_label[1].strip()
+        bins = [int(value) for value in re.findall(location, match[0])]
         for start in range(0, len(bins) - coordinate_count + 1, coordinate_count):
             coordinates = [
                 (value + 0.5) * (width if index % 2 == 0 else height) / 1000

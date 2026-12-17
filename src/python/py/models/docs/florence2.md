@@ -13,7 +13,7 @@ The exporter reads safetensors, tokenizer assets, and image metadata without exe
 To export the fine-tuned checkpoint, use `-m microsoft/Florence-2-base-ft` with `--extra_options base_revision=f6c1a25888ffc1d945ee8a1a77ac833c7303d46e` and a separate output directory. Both checkpoints use the same task prompts and runtime flow, but their results can differ because their weights differ.
 
 Separate LoRA adapters (`adapter_path`) are not supported; merge them into the checkpoint before exporting.
-If overriding `filename`, use an `.onnx` basename other than `encoder.onnx` for the decoder.
+If overriding `filename`, use a portable `.onnx` basename other than `encoder.onnx` for the decoder. Florence-2 does not support omitting embeddings or the language model head, pruning logits, or exporting hidden states.
 
 The CUDA package requires the ONNX Runtime CUDA plugin EP and the matching GenAI CUDA add-on. The encoder and
 decoder use the same provider. To pass an explicit plugin library path:

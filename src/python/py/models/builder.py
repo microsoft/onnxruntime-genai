@@ -148,7 +148,7 @@ def get_hf_details(model_name, input_path, cache_dir, extra_options):
         if config is None:
             raise
     tokenizer_name = model_specific_hf.get("tokenizer", hf_name)
-    if config.model_type == "florence2":
+    if getattr(config, "model_type", None) == "florence2":
         Florence2Model.reject_adapter(extra_options)
         tokenizer = Florence2Model.load_tokenizer(tokenizer_name, token=hf_token, **extra_kwargs)
     else:
