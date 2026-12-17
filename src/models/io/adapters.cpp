@@ -6,6 +6,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <type_traits>
 #include <vector>
 
@@ -18,7 +19,8 @@ namespace Generators {
 namespace {
 
 // Reads parameter names from an ORT .onnx_adapter FlatBuffer ("TORT", schema onnxruntime.adapters.Adapter)
-// using a 64 KiB sliding read window over table/vtable headers and name strings without reading full tensor payloads.
+// by bulk-reading the parameter-offset vector once, caching vtable field offsets, and reading only each
+// Parameter table's local header + name range (512-byte window) so interspersed tensor weights are skipped.
 class AdapterFlatBufferMetadataReader {
  public:
   static std::unordered_set<std::string> ReadParameterNames(const std::filesystem::path& file_path) {
@@ -27,7 +29,8 @@ class AdapterFlatBufferMetadataReader {
   }
 
  private:
-  static constexpr size_t kWindowBytes = 64 * 1024;
+  static constexpr size_t kWindowBytes = 512;
+  static constexpr uint32_t kMaxAdapterParameters = 1u << 20;
 
   explicit AdapterFlatBufferMetadataReader(const std::filesystem::path& file_path)
       : stream_(file_path, std::ios::binary | std::ios::ate), window_(kWindowBytes) {
@@ -59,6 +62,12 @@ class AdapterFlatBufferMetadataReader {
     const uint32_t params_vec_uoffset = ReadScalar<uint32_t>(params_field_pos);
     const uint64_t params_vec_pos = AddChecked(params_field_pos, params_vec_uoffset);
     const uint32_t num_params = ReadScalar<uint32_t>(params_vec_pos);
+    if (num_params == 0) {
+      return {};
+    }
+    if (num_params > kMaxAdapterParameters) {
+      throw std::runtime_error("Adapter parameter count exceeds limit.");
+    }
 
     const uint64_t vec_items_pos = AddChecked(params_vec_pos, 4);
     const uint64_t vec_bytes = static_cast<uint64_t>(num_params) * sizeof(uint32_t);
@@ -66,11 +75,16 @@ class AdapterFlatBufferMetadataReader {
       throw std::runtime_error("Corrupt adapter parameter vector bounds.");
     }
 
+    // Read the contiguous parameter-offset vector in one sequential read so per-parameter
+    // lookups do not jump back and forth to the vector header.
+    std::vector<char> raw_offsets(static_cast<size_t>(vec_bytes));
+    ReadExact(vec_items_pos, raw_offsets.data(), raw_offsets.size());
+
     std::unordered_set<std::string> names;
     names.reserve(num_params);
     for (uint32_t i = 0; i < num_params; ++i) {
       const uint64_t elem_offset_pos = vec_items_pos + static_cast<uint64_t>(i) * sizeof(uint32_t);
-      const uint32_t param_uoffset = ReadScalar<uint32_t>(elem_offset_pos);
+      const uint32_t param_uoffset = DecodeLittleEndian<uint32_t>(&raw_offsets[static_cast<size_t>(i) * 4]);
       const uint64_t param_table_pos = AddChecked(elem_offset_pos, param_uoffset);
 
       // Parameter.name is field index 0.
@@ -100,6 +114,20 @@ class AdapterFlatBufferMetadataReader {
     return base + delta;
   }
 
+  void ReadExact(uint64_t pos, char* dest, size_t count) {
+    if (pos > file_size_ || count > file_size_ - pos) {
+      throw std::runtime_error("Corrupt adapter FlatBuffer read bounds.");
+    }
+    if (count == 0) {
+      return;
+    }
+    stream_.seekg(static_cast<std::streamoff>(pos), std::ios::beg);
+    stream_.read(dest, static_cast<std::streamsize>(count));
+    if (!stream_ || static_cast<size_t>(stream_.gcount()) != count) {
+      throw std::runtime_error("Failed reading adapter FlatBuffer metadata.");
+    }
+  }
+
   void ReadBytes(uint64_t pos, char* dest, size_t count) {
     if (pos > file_size_ || count > file_size_ - pos) {
       throw std::runtime_error("Corrupt adapter FlatBuffer read bounds.");
@@ -113,34 +141,31 @@ class AdapterFlatBufferMetadataReader {
       return;
     }
     if (count > window_.size()) {
-      stream_.seekg(static_cast<std::streamoff>(pos), std::ios::beg);
-      stream_.read(dest, static_cast<std::streamsize>(count));
-      if (!stream_ || static_cast<size_t>(stream_.gcount()) != count) {
-        throw std::runtime_error("Failed reading adapter FlatBuffer metadata.");
-      }
+      ReadExact(pos, dest, count);
       return;
     }
     const size_t to_read = static_cast<size_t>(std::min<uint64_t>(window_.size(), file_size_ - pos));
-    stream_.seekg(static_cast<std::streamoff>(pos), std::ios::beg);
-    stream_.read(window_.data(), static_cast<std::streamsize>(to_read));
-    if (!stream_ || static_cast<size_t>(stream_.gcount()) != to_read) {
-      throw std::runtime_error("Failed reading adapter FlatBuffer metadata.");
-    }
+    ReadExact(pos, window_.data(), to_read);
     window_pos_ = pos;
     window_len_ = to_read;
     std::memcpy(dest, window_.data(), count);
   }
 
   template <typename T>
-  T ReadScalar(uint64_t pos) {
+  static T DecodeLittleEndian(const char* buf) {
     static_assert(std::is_integral_v<T> && (sizeof(T) == 2 || sizeof(T) == 4));
-    char buf[sizeof(T)]{};
-    ReadBytes(pos, buf, sizeof(T));
     uint32_t raw = 0;
     for (size_t i = 0; i < sizeof(T); ++i) {
       raw |= static_cast<uint32_t>(static_cast<uint8_t>(buf[i])) << (i * 8);
     }
     return static_cast<T>(raw);
+  }
+
+  template <typename T>
+  T ReadScalar(uint64_t pos) {
+    char buf[sizeof(T)]{};
+    ReadBytes(pos, buf, sizeof(T));
+    return DecodeLittleEndian<T>(buf);
   }
 
   uint16_t ReadTableFieldOffset(uint64_t table_pos, uint16_t field_index) {
@@ -150,15 +175,25 @@ class AdapterFlatBufferMetadataReader {
       throw std::runtime_error("Corrupt adapter FlatBuffer vtable offset.");
     }
     const uint64_t vtable_pos = static_cast<uint64_t>(vtable_pos_signed);
-    const uint16_t vtable_size = ReadScalar<uint16_t>(vtable_pos);
-    if (vtable_size < 4 || vtable_size > file_size_ - vtable_pos) {
-      throw std::runtime_error("Corrupt adapter FlatBuffer vtable size.");
+    const std::pair<uint64_t, uint16_t> cache_key{vtable_pos, field_index};
+    uint16_t field_rel = 0;
+    if (const auto cached = vtable_field_cache_.find(cache_key); cached != vtable_field_cache_.end()) {
+      field_rel = cached->second;
+    } else {
+      char hdr[2]{};
+      ReadExact(vtable_pos, hdr, sizeof(hdr));
+      const uint16_t vtable_size = DecodeLittleEndian<uint16_t>(hdr);
+      if (vtable_size < 4 || vtable_size > file_size_ - vtable_pos) {
+        throw std::runtime_error("Corrupt adapter FlatBuffer vtable size.");
+      }
+      const uint64_t slot_offset = 4 + static_cast<uint64_t>(field_index) * sizeof(uint16_t);
+      if (slot_offset + sizeof(uint16_t) <= vtable_size) {
+        char slot[2]{};
+        ReadExact(vtable_pos + slot_offset, slot, sizeof(slot));
+        field_rel = DecodeLittleEndian<uint16_t>(slot);
+      }
+      vtable_field_cache_.emplace(cache_key, field_rel);
     }
-    const uint64_t slot_offset = 4 + static_cast<uint64_t>(field_index) * sizeof(uint16_t);
-    if (slot_offset + sizeof(uint16_t) > vtable_size) {
-      return 0;
-    }
-    const uint16_t field_rel = ReadScalar<uint16_t>(vtable_pos + slot_offset);
     if (field_rel != 0 && field_rel > file_size_ - table_pos) {
       throw std::runtime_error("Corrupt adapter FlatBuffer field offset.");
     }
@@ -170,6 +205,7 @@ class AdapterFlatBufferMetadataReader {
   std::vector<char> window_;
   uint64_t window_pos_{0};
   size_t window_len_{0};
+  std::map<std::pair<uint64_t, uint16_t>, uint16_t> vtable_field_cache_;
 };
 
 }  // namespace
@@ -211,12 +247,21 @@ Adapters::Adapters(const Model* model)
                                !model->config_->model.decoder.pipeline.empty()} {}
 
 void Adapters::LoadAdapter(const char* adapter_file_path, const std::string& adapter_name) {
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (adapters_.find(adapter_name) != adapters_.end()) {
+      throw std::runtime_error("Adapter already loaded: " + std::string{adapter_name});
+    }
+  }
+
+  // Construct outside mutex_ so file mapping and FlatBuffer header reads do not block concurrent acquire/release.
+  auto loaded_adapter = std::make_unique<Adapter>(adapter_file_path, collect_parameter_names_);
+
   std::lock_guard<std::mutex> lock(mutex_);
   if (adapters_.find(adapter_name) != adapters_.end()) {
     throw std::runtime_error("Adapter already loaded: " + std::string{adapter_name});
   }
-
-  adapters_.emplace(adapter_name, std::make_unique<Adapter>(adapter_file_path, collect_parameter_names_));
+  adapters_.emplace(adapter_name, std::move(loaded_adapter));
 }
 
 void Adapters::UnloadAdapter(const std::string& adapter_name) {

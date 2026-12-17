@@ -84,10 +84,17 @@ DecoderOnlyPipelineModel::DecoderOnlyPipelineModel(std::unique_ptr<Config> confi
     : Model{std::move(config)}, ort_env_{ort_env} {
   sessions_.reserve(config_->model.decoder.pipeline.size());
   stage_unbound_inputs_.reserve(config_->model.decoder.pipeline.size());
+  std::unordered_set<std::string> seen_decoder_inputs;
   for (const auto& model : config_->model.decoder.pipeline) {
     auto session = CreateSession(ort_env, model.filename, GetSessionOptions(model.model_id));
     ValidateStageKvCacheLayout(model, *session);
-    stage_unbound_inputs_.push_back(CollectStageUnboundInputs(model, *session, session->GetInputNames()));
+    auto stage_inputs = session->GetInputNames();
+    stage_unbound_inputs_.push_back(CollectStageUnboundInputs(model, *session, stage_inputs));
+    for (auto& input_name : stage_inputs) {
+      if (seen_decoder_inputs.insert(input_name).second) {
+        decoder_input_names_.push_back(std::move(input_name));
+      }
+    }
     sessions_.emplace_back(std::move(session));
   }
 
@@ -306,7 +313,7 @@ DecoderOnlyPipelineState::DecoderOnlyPipelineState(const DecoderOnlyPipelineMode
 }
 
 void DecoderOnlyPipelineState::SetExtraInputs(const std::vector<ExtraInput>& extra_inputs) {
-  extra_inputs_.Add(extra_inputs, model_.session_info_.GetInputNames());
+  extra_inputs_.Add(extra_inputs, model_.decoder_input_names_);
 }
 
 bool DecoderOnlyPipelineState::SupportsExplicitPrefillLengths() const {

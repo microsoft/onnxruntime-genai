@@ -30,7 +30,9 @@ struct DecoderOnlyPipelineModel : Model {
   void ValidateStageKvCacheLayout(const Config::Model::Decoder::PipelineModel& stage, OrtSession& session) const;
 
   std::vector<std::unique_ptr<OrtSession>> sessions_;
-  // Cached at model load so SetActiveAdapter remains valid after reset_session_idx unloads a stage.
+  // Cached at model load so SetExtraInputs and SetActiveAdapter remain valid after reset_session_idx
+  // unloads a stage, without mixing non-decoder sessions (such as Qwen2.5-VL's vision_session_).
+  std::vector<std::string> decoder_input_names_;
   std::vector<std::unordered_set<std::string>> stage_unbound_inputs_;
   OrtEnv& ort_env_;
 };
