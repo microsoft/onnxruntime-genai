@@ -374,6 +374,8 @@ list(APPEND engine_unit_test_srcs
   "${CMAKE_CURRENT_SOURCE_DIR}/cpp/state_graph_capture_tests.cpp"
 )
 add_executable(engine_unit_tests ${engine_unit_test_srcs})
+target_compile_definitions(engine_unit_tests PRIVATE
+  KOKORO_REFERENCE_PATH="${onnxruntime_extensions_SOURCE_DIR}/test/data/g2p_english_cases")
 target_include_directories(engine_unit_tests PRIVATE
   ${ORT_HEADER_DIR}
   ${onnxruntime_extensions_SOURCE_DIR}/shared/api

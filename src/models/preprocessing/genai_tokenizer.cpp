@@ -298,8 +298,15 @@ int32_t Tokenizer::TokenToTokenId(const char* token) const {
   return token_id;
 }
 
+std::shared_ptr<Tokenizer> Tokenizer::Create(const Config& config) {
+  if (config.model.type == "kokoro") {
+    throw std::runtime_error("Kokoro uses phoneme preprocessing and does not provide a standalone tokenizer.");
+  }
+  return std::make_shared<Tokenizer>(config);
+}
+
 std::shared_ptr<Tokenizer> Model::CreateTokenizer() const {
-  return std::make_shared<Tokenizer>(*config_);
+  return Tokenizer::Create(*config_);
 }
 
 }  // namespace Generators

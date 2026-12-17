@@ -2331,8 +2331,8 @@ struct Kokoro_Element : JSON::Element {
       v_.g2p_resources = JSON::Get<std::string_view>(value);
     } else if (name == "vocab_config") {
       v_.vocab_config = JSON::Get<std::string_view>(value);
-    } else if (name == "british") {
-      v_.british = JSON::Get<bool>(value);
+    } else if (name == "lang_code") {
+      v_.lang_code = JSON::Get<std::string_view>(value);
     } else {
       throw JSON::unknown_value_error{};
     }

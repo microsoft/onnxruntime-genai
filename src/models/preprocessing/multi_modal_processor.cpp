@@ -65,7 +65,9 @@ MultiModalProcessor::MultiModalProcessor(const Model& model, const SessionInfo& 
           {"bailing_moe_v3_vl", Processor::Create<LingImageProcessor>},
           {"phi3v", Processor::Create<PhiImageProcessor>},
           {"whisper", Processor::Create<WhisperProcessor>},
-          {"kokoro", Processor::Create<KokoroTTSProcessor>},
+          {"kokoro", [](const Model& parent, const SessionInfo&, ThreadPool*) -> std::shared_ptr<Processor> {
+             return std::make_shared<KokoroTTSProcessor>(parent);
+           }},
           {"parakeet_tdt", Processor::Create<ParakeetTdtProcessor>},
           {"phi4mm", Processor::Create<PhiMultiModalProcessor>},
           {"gemma3", Processor::Create<GemmaImageProcessor>},

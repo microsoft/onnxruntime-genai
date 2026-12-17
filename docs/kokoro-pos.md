@@ -28,7 +28,7 @@ POS session and parent model so execution state can safely outlive the processor
 The helper does not retain request parameters, avoiding an ownership cycle.
 
 The neural network's layers, learned weights, and tensor shapes are defined in
-`tagger.onnx`, exported by Extensions' `tools/g2p/prepare.py::export_tagger`.
+`tagger.onnx`.
 `SpacyPosTagger::Initialize()` loads that graph and validates its I/O contract;
 it does not rebuild the network in C++. `CreateGeneratorParams()` creates only
 execution settings. The actual forward pass is
@@ -53,7 +53,7 @@ model configuration:
     "kokoro": {
       "g2p_resources": "g2p",
       "vocab_config": "kokoro_config.json",
-      "british": false,
+      "lang_code": "en-US",
       "inputs": {
         "tokens": "tokens"
       }
@@ -63,9 +63,10 @@ model configuration:
 ```
 
 Paths are relative to the model directory and use existing configuration path
-validation. Deploy the POS model and linguistic resources from the same
-Extensions preparation run. Resources include dictionaries, tokenizer/Unicode
-data, and the native eSpeak library/data and its licensing notices.
+validation. Deploy the matching POS model, linguistic data, and vocabulary
+alongside the model, like its other supplemental resources. `lang_code` defaults
+to `en-US`; `en-GB` is also supported. Tags are case-insensitive, and unsupported
+tags are rejected during preprocessing initialization.
 
 POS-specific `session_options` override the decoder's settings. If absent, the
 tagger follows VAD's convention and inherits decoder session options.
@@ -86,20 +87,18 @@ conversion is required.
 
 `N` counts lexical tokens; `M` counts mapped phoneme IDs. Extensions selects tags,
 resolves pronunciations, applies the Kokoro vocabulary, and adds boundary IDs.
-An empty request skips POS inference and produces IDs `[0,0]`.
+An empty request skips POS inference and returns a `[1, 2]` tensor with values
+`{0, 0}`. Future synthesis must skip such requests rather than run on the two
+boundary IDs.
 
 The processor accepts one prompt string or a one-element prompt list. It rejects
 media inputs, batching, malformed text, and missing/incompatible resources.
 There is no heuristic POS fallback, chunking, or truncation.
 
-The ordinary GenAI tokenizer object is retained, but `model.type = "kokoro"`
-leaves its backend unloaded. It does not read tokenizer files or allocate
-vocabulary tables. `KokoroTTSProcessor` implements the existing
-`Process(const Tokenizer&, const Payload&)` interface and ignores the unused
-tokenizer. There is no tokenizer-free constructor or processing overload.
-Nonempty text encoding/decoding and tokenizer-stream creation report errors
-instead of silently pretending to tokenize. Existing processors retain their
-original dispatch.
+The multimodal wrapper retains an unloaded internal tokenizer to satisfy the
+existing processor interface. Kokoro ignores it, and standalone tokenizer
+creation rejects Kokoro instead of returning an unusable tokenizer. Reuse the
+processor across requests so its POS session and G2P tables are reused.
 
 An empty prompt list follows the existing wrapper convention and is treated
 as empty text, producing the same boundary IDs as an empty prompt string.
@@ -118,36 +117,31 @@ at an Extensions checkout containing both the G2P API and current main changes:
 cmake -S . -B build -DFETCHCONTENT_SOURCE_DIR_ONNXRUNTIME_EXTENSIONS=C:\onnxruntime-extensions
 ```
 
-Use an existing English G2P deployment containing the matching POS graph and
-linguistic/eSpeak resources. Copy those resources and the fixed, checked-in
-Extensions test cases into the ignored GenAI model-data tree; no resource or
-fixture generation is required:
+Model-dependent tests are opt-in. Point `--model_path` at an existing Kokoro
+model directory containing `g2p/tagger.onnx`, its matching G2P resources, and
+`kokoro_config.json`. Tests read the fixed reference cases from the Extensions
+checkout, not the model directory:
 
 ```powershell
-New-Item -ItemType Directory -Force test\models\kokoro-g2p\g2p
-Copy-Item C:\onnxruntime-extensions\test\data\g2p_english\* test\models\kokoro-g2p\g2p -Recurse -Force
-Copy-Item C:\onnxruntime-extensions\test\data\g2p_english_cases\*.json test\models\kokoro-g2p\g2p -Force
-Copy-Item C:\onnxruntime-extensions\test\data\kokoro_config.json test\models\kokoro-g2p -Force
 cmake --build build --config Release --target engine_unit_tests
-.\build\Release\engine_unit_tests.exe --gtest_filter="KokoroPreprocessing.*:KokoroProcessorConfiguration.*"
+.\build\Release\engine_unit_tests.exe --model_path C:\models\kokoro --gtest_filter="KokoroPreprocessing.*:KokoroProcessorConfiguration.*"
 ```
 
 The focused tests compare real POS labels and both accents' final IDs against
 independent reference fixtures, and check request isolation, ownership, empty and
 invalid inputs, session/run overrides, and configuration path validation.
-Real-model cases explicitly skip when the prepared assets are missing.
+Model-dependent cases skip without `--model_path`; an explicit incomplete path
+fails. No CI job currently stages a Kokoro model.
 
 These white-box tests run in the existing `engine_unit_tests` executable. Its
 shared harness registers EP plugins from `--ep_dir` before running tests.
-The score/readback test exercises CPU plus every registered CUDA/WebGPU plugin,
-without build-flag skips or a separate executable. CI's existing Engine test
-invocations therefore run the matching providers:
+The score/readback test exercises CPU plus registered CUDA/WebGPU devices.
+Once CI stages the assets, it can require the expected provider explicitly:
 
 ```powershell
-.\build\Release\engine_unit_tests.exe --ep_dir .\ort\ep --gtest_filter="KokoroPreprocessing.*:KokoroProcessorConfiguration.*"
+.\build\Release\engine_unit_tests.exe --model_path C:\models\kokoro --ep_dir .\ort\ep --require_kokoro_ep WebGPU --gtest_filter="KokoroPreprocessing.*:KokoroProcessorConfiguration.*"
 ```
 
-Each exercised provider is recorded in the test result properties. Once a plugin
-is registered, its session or inference failures fail the test rather than
-retrying on another provider. Missing model data retains the same
-prerequisite-skip convention as the existing VAD tests.
+With `--require_kokoro_ep WebGPU` or `cuda`, the runner requires the test to pass
+and record that provider. This checks execution of an ORT session configured
+with the provider, not placement of every node.

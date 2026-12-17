@@ -4,7 +4,6 @@
 
 #include <array>
 #include <cstdint>
-#include <type_traits>
 
 #include "image_processor.h"
 #include "ortx_cpp_helper.h"
@@ -95,12 +94,7 @@ struct Processor {
   template <typename ProcessorType>
   static std::shared_ptr<Processor> Create(const Model& model, const SessionInfo& session_info,
                                            ThreadPool* thread_pool) {
-    std::shared_ptr<ProcessorType> processor;
-    if constexpr (std::is_constructible_v<ProcessorType, const Model&>) {
-      processor = std::make_shared<ProcessorType>(model);
-    } else {
-      processor = std::make_shared<ProcessorType>(*model.config_, session_info);
-    }
+    auto processor = std::make_shared<ProcessorType>(*model.config_, session_info);
     processor->thread_pool_ = thread_pool;
     return processor;
   }

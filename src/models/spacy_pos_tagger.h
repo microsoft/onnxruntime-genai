@@ -3,7 +3,7 @@
 #pragma once
 
 #include "model.h"
-#include "ortx_g2p_tokenizer.h"
+#include "g2p_tokenizer.h"
 
 namespace Generators {
 

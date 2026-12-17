@@ -440,7 +440,7 @@ struct Config {
     struct Kokoro {
       std::string g2p_resources;
       std::string vocab_config{"config.json"};
-      bool british{false};
+      std::string lang_code{"en-US"};
       struct Inputs {
         std::string tokens{"tokens"};
       } inputs;

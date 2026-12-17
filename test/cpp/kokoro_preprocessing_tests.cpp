@@ -20,11 +20,14 @@
 #include "op_def_struct.h"
 
 namespace Generators::test {
+
+extern std::filesystem::path g_custom_model_path;
+
 namespace {
 
 using Json = nlohmann::json;
 
-const std::filesystem::path kAssets{MODEL_PATH "kokoro-g2p"};
+const std::filesystem::path kCases{KOKORO_REFERENCE_PATH};
 
 Json ReadJson(const std::filesystem::path& path) {
   std::ifstream input(path);
@@ -41,16 +44,16 @@ struct PosTestModel final : Model {
 
 };
 
-std::shared_ptr<PosTestModel> MakeModel(bool british = false) {
+std::shared_ptr<PosTestModel> MakeModel(std::string_view locale = "en-US") {
   auto config = std::make_unique<Config>();
-  config->config_path = fs::path{kAssets.string()};
+  config->config_path = fs::path{g_custom_model_path.native()};
   config->model.type = "kokoro";
   config->model.pos_tagger.filename = (fs::path{"g2p"} / "tagger.onnx").string();
   config->model.pos_tagger.session_options = Config::SessionOptions{};
   config->model.pos_tagger.session_options->intra_op_num_threads = 1;
   config->model.kokoro.g2p_resources = "g2p";
   config->model.kokoro.vocab_config = "kokoro_config.json";
-  config->model.kokoro.british = british;
+  config->model.kokoro.lang_code = locale;
   return std::make_shared<PosTestModel>(std::move(config));
 }
 
@@ -94,8 +97,12 @@ std::vector<int64_t> ReferenceIds(const Json& fixture, const Json& vocab) {
 class KokoroPreprocessing : public testing::Test {
  protected:
   void SetUp() override {
-    if (!std::filesystem::exists(kAssets / "g2p" / "tagger.onnx")) {
-      GTEST_SKIP() << "Prepare test/models/kokoro-g2p as described in docs/kokoro-pos.md.";
+    if (g_custom_model_path.empty()) {
+      GTEST_SKIP() << "Pass --model_path <Kokoro model directory> to run the integration tests.";
+    }
+    for (const auto* file : {"g2p/tagger.onnx", "g2p/tokenizer.json", "kokoro_config.json"}) {
+      const auto path = g_custom_model_path / file;
+      ASSERT_TRUE(std::filesystem::is_regular_file(path)) << "Missing Kokoro test resource: " << path;
     }
   }
 };
@@ -103,8 +110,8 @@ class KokoroPreprocessing : public testing::Test {
 TEST_F(KokoroPreprocessing, PosLabelsAndIndependentRequestStorageMatchTheReference) {
   auto model = MakeModel();
   SpacyPosTagger tagger{*model};
-  const auto fixtures = ReadJson(kAssets / "g2p" / "us.fixtures.json");
-  const auto labels = ReadJson(kAssets / "g2p" / "tokenizer.json").at("labels");
+  const auto fixtures = ReadJson(kCases / "us.fixtures.json");
+  const auto labels = ReadJson(g_custom_model_path / "g2p" / "tokenizer.json").at("labels");
   for (size_t index = 0; index < std::min<size_t>(fixtures.size(), 8); ++index) {
     const auto& fixture = fixtures.at(index);
     SCOPED_TRACE(fixture.at("input").get<std::string>());
@@ -180,7 +187,7 @@ TEST_F(KokoroPreprocessing, SessionOverridesAndRunErrorsAreNotIgnored) {
 TEST_F(KokoroPreprocessing, ConfiguredProvidersReturnCpuReadableScores) {
   auto model = MakeModel();
   SpacyPosTagger cpu_tagger{*model};
-  const auto fixture = ReadJson(kAssets / "g2p" / "us.fixtures.json").at(0);
+  const auto fixture = ReadJson(kCases / "us.fixtures.json").at(0);
   const auto count = static_cast<int64_t>(fixture.at("features").size());
   Ort::Custom::Tensor<int64_t> features(&ort_extensions::CppAllocator::Instance());
   auto* data = features.Allocate({count, 6, 4});
@@ -213,13 +220,13 @@ TEST_F(KokoroPreprocessing, ConfiguredProvidersReturnCpuReadableScores) {
 }
 
 TEST_F(KokoroPreprocessing, BothAccentsMatchIndependentReferenceTokenIds) {
-  const auto vocab = ReadJson(kAssets / "kokoro_config.json").at("vocab");
+  const auto vocab = ReadJson(g_custom_model_path / "kokoro_config.json").at("vocab");
   for (const bool british : {false, true}) {
-    auto model = MakeModel(british);
+    auto model = MakeModel(british ? "en-GB" : "en-US");
     auto processor = model->CreateMultiModalProcessor();
     ASSERT_NE(processor->tokenizer_, nullptr);
     EXPECT_FALSE(processor->tokenizer_->tokenizer_);
-    for (const auto& fixture : ReadJson(kAssets / "g2p" / (british ? "gb.fixtures.json" : "us.fixtures.json"))) {
+    for (const auto& fixture : ReadJson(kCases / (british ? "gb.fixtures.json" : "us.fixtures.json"))) {
       if (!fixture.at("version").is_null() || !fixture.at("preprocess").get<bool>()) continue;
       const auto text = fixture.at("input").get<std::string>();
       SCOPED_TRACE(std::string(british ? "GB: " : "US: ") + text);
@@ -299,7 +306,7 @@ TEST(KokoroProcessorConfiguration, ParsesTheNewSectionsAndRejectsUnsafeResourceP
   });
   Json value{
       {"model",
-       {{"type", "test"}, {"context_length", 512}, {"pos_tagger", {{"filename", "g2p/tagger.onnx"}, {"session_options", {{"intra_op_num_threads", 1}}}, {"run_options", {{"terminate_session", "0"}}}}}, {"kokoro", {{"g2p_resources", "g2p"}, {"vocab_config", "kokoro_config.json"}, {"british", true}, {"inputs", {{"tokens", "text"}}}}}}},
+       {{"type", "test"}, {"context_length", 512}, {"pos_tagger", {{"filename", "g2p/tagger.onnx"}, {"session_options", {{"intra_op_num_threads", 1}}}, {"run_options", {{"terminate_session", "0"}}}}}, {"kokoro", {{"g2p_resources", "g2p"}, {"vocab_config", "kokoro_config.json"}, {"lang_code", "en-GB"}, {"inputs", {{"tokens", "text"}}}}}}},
       {"search", Json::object()}};
   auto write = [&] {
     std::ofstream output(directory / "genai_config.json");
@@ -309,7 +316,7 @@ TEST(KokoroProcessorConfiguration, ParsesTheNewSectionsAndRejectsUnsafeResourceP
   Config config{fs::path{directory.string()}, ""};
   EXPECT_EQ(config.model.pos_tagger.filename, "g2p/tagger.onnx");
   EXPECT_EQ(config.model.pos_tagger.session_options->intra_op_num_threads, 1);
-  EXPECT_TRUE(config.model.kokoro.british);
+  EXPECT_EQ(config.model.kokoro.lang_code, "en-GB");
   EXPECT_EQ(config.model.kokoro.inputs.tokens, "text");
   for (const auto* key : {"g2p_resources", "vocab_config"}) {
     const auto previous = value["model"]["kokoro"][key];
@@ -328,6 +335,7 @@ TEST(KokoroProcessorConfiguration, KokoroTokenizerDoesNotLoadFilesAndRejectsUnsu
   config.model.type = "kokoro";
   config.model.tokenizer_dir = "missing-tokenizer-directory";
   config.memory_assets_only_ = true;
+  EXPECT_THROW(Tokenizer::Create(config), std::runtime_error);
   auto tokenizer = std::make_shared<Tokenizer>(config);
   EXPECT_FALSE(tokenizer->tokenizer_);
   EXPECT_THROW(tokenizer->Encode("text"), std::runtime_error);

@@ -4,7 +4,7 @@
 
 #include "processor.h"
 #include "models/spacy_pos_tagger.h"
-#include "ortx_g2p_tokenizer.h"
+#include "g2p_tokenizer.h"
 
 namespace Generators {
 

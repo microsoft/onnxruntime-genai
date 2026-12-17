@@ -10,6 +10,9 @@
 #include "op_def_struct.h"
 
 namespace Generators {
+namespace {
+constexpr char kTokensInput[] = "tokens";
+}
 
 KokoroTTSProcessor::KokoroTTSProcessor(const Model& model)
     : model_{model.shared_from_this()}, pos_tagger_{model} {
@@ -19,15 +22,15 @@ KokoroTTSProcessor::KokoroTTSProcessor(const Model& model)
     throw std::runtime_error("KokoroTTSProcessor requires G2P resources, vocabulary configuration, and a tokens input name.");
   }
   ort_extensions::G2PTokenizerOptions options;
-  options.british = kokoro.british;
+  options.unknown = "";
   const auto status = g2p_tokenizer_.Init(
-      ort_extensions::G2PLanguage::English,
+      kokoro.lang_code,
       std::filesystem::u8path(config.ResolvePath(kokoro.g2p_resources).string()),
       std::filesystem::u8path(config.ResolvePath(kokoro.vocab_config).string()), options);
   if (!status.IsOk()) {
     throw std::runtime_error("KokoroTTSProcessor initialization: " + status.ToString());
   }
-  model_->config_->AddMapping("tokens", kokoro.inputs.tokens);
+  model_->config_->AddMapping(kTokensInput, kokoro.inputs.tokens);
 }
 
 std::unique_ptr<NamedTensors> KokoroTTSProcessor::Process(const Tokenizer& /*tokenizer*/, const Payload& payload) const {
@@ -62,7 +65,7 @@ std::unique_ptr<NamedTensors> KokoroTTSProcessor::Process(const Tokenizer& /*tok
   auto tokens = OrtValue::CreateTensor<int64_t>(model_->allocator_cpu_, input_ids.Shape());
   std::copy_n(input_ids.Data(), input_ids.NumberOfElement(), tokens->GetTensorMutableData<int64_t>());
   auto result = std::make_unique<NamedTensors>();
-  result->emplace("tokens", std::make_shared<Tensor>(std::move(tokens)));
+  result->emplace(kTokensInput, std::make_shared<Tensor>(std::move(tokens)));
   return result;
 }
 
