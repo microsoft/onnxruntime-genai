@@ -888,8 +888,8 @@ TEST(Qwen4PleTableTest, AutomaticPinFailureRollsBackBeforeStagedReads) {
 
   Qwen4Plane plane;
   InitStubPlane(plane);
-  static auto set_ple_host_params = [](const Qwen4PleParams*) {};
-  static auto unset_ple_host_params = [](const Qwen4PleParams*) {};
+  static auto set_ple_host_params = [](const void*) {};
+  static auto unset_ple_host_params = [](const void*) {};
   plane.set_ple_host_params = set_ple_host_params;
   plane.unset_ple_host_params = unset_ple_host_params;
   StubPlaneState::fail_second_shard_registration = true;
@@ -903,19 +903,21 @@ TEST(Qwen4PleTableTest, AutomaticPinFailureRollsBackBeforeStagedReads) {
   }
 
   // Planes without staged-parameter exports must not fall back to unregistered host pointers.
-  StubPlaneState::Reset();
-  StubPlaneState::fail_second_shard_registration = true;
   {
-    Qwen4Plane legacy_plane = plane;
+    Qwen4Plane legacy_plane;
+    InitStubPlane(legacy_plane);
     legacy_plane.set_ple_host_params = nullptr;
+    legacy_plane.unset_ple_host_params = unset_ple_host_params;
+    StubPlaneState::fail_second_shard_registration = true;
     EXPECT_THROW(Qwen4PleTable::Load(legacy_plane, table, dir, 64, false, true), std::runtime_error);
     EXPECT_EQ(StubPlaneState::unregistered_ptrs, StubPlaneState::registered_ptrs);
   }
-  StubPlaneState::Reset();
-  StubPlaneState::fail_second_shard_registration = true;
   {
-    Qwen4Plane partial_plane = plane;
+    Qwen4Plane partial_plane;
+    InitStubPlane(partial_plane);
+    partial_plane.set_ple_host_params = set_ple_host_params;
     partial_plane.unset_ple_host_params = nullptr;
+    StubPlaneState::fail_second_shard_registration = true;
     EXPECT_THROW(Qwen4PleTable::Load(partial_plane, table, dir, 64, false, true), std::runtime_error);
     EXPECT_EQ(StubPlaneState::unregistered_ptrs, StubPlaneState::registered_ptrs);
   }
