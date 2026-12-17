@@ -6936,6 +6936,7 @@ TEST_F(EngineRunTest, ExplicitDraftTreeUsesCapacitySeparateFromLinearDrafts) {
 }
 
 TEST_F(EngineRunTest, DraftTreeIsRejectedWithAnMtpHead) {
+  model_ = LoadSyntheticPagedMtpModel();
   const int32_t eos = EosToken(*model_);
   auto engine = MakeMtpDoublesEngine(model_, eos == 5 ? 6 : 5);
   engine.cache->SetMaxDraftTreeTokensPerStep(3);
