@@ -76,6 +76,10 @@ TEST_P(LegacyDeviceInterfaceVersionTest, RejectsMainVersion28BeforeUsingItsInter
   RejectsVersionBeforeUsingInterface(28);
 }
 
+TEST_P(LegacyDeviceInterfaceVersionTest, RejectsEitherParentVersion29BeforeUsingItsInterface) {
+  RejectsVersionBeforeUsingInterface(29);
+}
+
 INSTANTIATE_TEST_SUITE_P(
     CudaAndTensorRtRtx, LegacyDeviceInterfaceVersionTest,
     ::testing::Values(DeviceType::CUDA, DeviceType::NvTensorRtRtx));
