@@ -561,8 +561,10 @@ def _with_graph_capture(model_dir, capture):
 
 
 def _replayed_runs(capfd):
+    """The number of replayed runs in the decoder log, and the log's tail for a failure message."""
     # Under Python on Windows, ONNX Runtime's log reaches stderr as UTF-16.
-    return capfd.readouterr().err.replace("\x00", "").count("Replaying the captured")
+    log = capfd.readouterr().err.replace("\x00", "")
+    return log.count("Replaying the captured"), log[-2000:]
 
 
 def test_lfm3_vl_window_sized_kv_caches_refuse_cuda_graph_capture(test_data_path, tmp_path):
@@ -578,8 +580,10 @@ def test_lfm3_vl_cuda_graph_capture_matches_no_capture(test_data_path, tmp_path,
     import test_lfm3  # noqa: PLC0415
 
     _, expected_logits = _generate_stand_in(_with_graph_capture(output, "0"), chunk_size)
-    assert _replayed_runs(capfd) == 0
+    replayed, log_tail = _replayed_runs(capfd)
+    assert replayed == 0, log_tail
     _, logits = _generate_stand_in(_with_graph_capture(output, "1"), chunk_size, follow=expected_logits)
     # The logits would also agree if every step ran without the captured graph.
-    assert _replayed_runs(capfd) > 0
+    replayed, log_tail = _replayed_runs(capfd)
+    assert replayed > 0, log_tail
     np.testing.assert_allclose(logits, expected_logits, rtol=0, atol=test_lfm3.ATOL["cuda"])
