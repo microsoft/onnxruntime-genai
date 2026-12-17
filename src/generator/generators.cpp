@@ -1129,6 +1129,12 @@ void Generator::ComputeLogits(DeviceSpan<int32_t> next_tokens) {
         const size_t padded_ff_size = PaddedInputIdsSize(new_next_token_span.size());
         state_->PreparePrefill(
             MakeSlidingPrefillValidRange(new_next_token_span.size(), padded_ff_size));
+      } else if (sliding_window.has_value() && sliding_window->slide_key_value_cache &&
+                 new_next_token_span.size() > 1) {
+        state_->PreparePrefill(
+            state_->params_->BatchBeamSize() == 1
+                ? std::optional<ValidTokenRange>{ValidTokenRange{0, new_next_token_span.size()}}
+                : std::nullopt);
       }
       auto new_next_token = AllocateInputIdsOnDevice(new_next_token_span);
       logits = RunWithRopeCache(new_next_token);

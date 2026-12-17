@@ -7,6 +7,7 @@
 #include <fstream>
 #include <gtest/gtest.h>
 
+#include "constrained_logits_processor.h"
 #include "generator/generators.h"
 #include "models/decoder_only_pipeline.h"
 #include "models/io/dynamic_kv_cache.h"
@@ -575,6 +576,50 @@ TEST(KvCacheTests, CacheOnlyWindowedKvHandlesShortPromptAcrossGeneratorAndPipeli
     ASSERT_EQ(seq.size(), 5u);
     EXPECT_EQ(seq[3], 7);
     EXPECT_EQ(seq[4], 7);
+
+    // Grammar fast-forward tokens on cache-only sliding-window models:
+    // - 2 forced tokens ({5, 6}) prepare window_size=8 KV slots while keeping input_ids width 2.
+    // - 1 forced token ({8}) stays on the 1-slot decode path.
+    struct StubFFProcessor final : Generators::ConstrainedLogitsProcessor {
+      std::vector<std::vector<int32_t>> scripted_ff{{5, 6}, {8}};
+      size_t call_idx{0};
+      void CommitTokens(std::span<int32_t>) override {}
+      void ProcessLogits(Generators::DeviceSpan<float>) override {}
+      bool AllowsOnlyTokens(size_t, std::span<const int>) override { return false; }
+      void Reset() override {}
+      std::vector<int32_t> GetFFTokens(size_t) override {
+        if (call_idx < scripted_ff.size()) {
+          return scripted_ff[call_idx++];
+        }
+        return {};
+      }
+      std::unique_ptr<Generators::ConstrainedLogitsProcessor> Clone() const override {
+        return std::make_unique<StubFFProcessor>(*this);
+      }
+    };
+
+    auto ff_gen = Generators::CreateGenerator(*model, *params);
+    ff_gen->guidance_logits_processor_ = std::make_unique<StubFFProcessor>();
+    ff_gen->AppendTokens(short_prompt);
+    ff_gen->GenerateNextToken();  // Samples 7; next ComputeLogits runs 7 then fast-forwards {5, 6}
+    auto ff2_logits = ff_gen->GetLogits().CopyDeviceToCpu();
+    EXPECT_EQ(ff_gen->state_->GetInput("input_ids")->GetTensorTypeAndShapeInfo()->GetShape(),
+              (std::vector<int64_t>{1, 2}));
+    if (!use_pipeline) {
+      EXPECT_EQ(ff_gen->state_->GetOutput("present.0.key")->GetTensorTypeAndShapeInfo()->GetShape(),
+                (std::vector<int64_t>{2, 1, 2, 8}));
+    }
+    EXPECT_FLOAT_EQ(ff2_logits[0], 6.0f);
+
+    ff_gen->GenerateNextToken();  // Next ComputeLogits runs sampled token then fast-forwards {8} (1 token)
+    auto ff1_logits = ff_gen->GetLogits().CopyDeviceToCpu();
+    EXPECT_EQ(ff_gen->state_->GetInput("input_ids")->GetTensorTypeAndShapeInfo()->GetShape(),
+              (std::vector<int64_t>{1, 1}));
+    if (!use_pipeline) {
+      EXPECT_EQ(ff_gen->state_->GetOutput("present.0.key")->GetTensorTypeAndShapeInfo()->GetShape(),
+                (std::vector<int64_t>{2, 1, 2, 1}));
+    }
+    EXPECT_FLOAT_EQ(ff1_logits[0], 8.0f);
   };
 
   verify_cache_only(/*use_pipeline=*/false);
