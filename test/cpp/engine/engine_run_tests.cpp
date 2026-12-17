@@ -6879,6 +6879,30 @@ TEST_F(EngineRunTest, DraftTreeRejectsChildDepthThatSkipsALevel) {
   EXPECT_TRUE(request->HasDraftTree());
 }
 
+TEST_F(EngineRunTest, DraftTreeRejectsMalformedSampledDistributions) {
+  const int32_t eos = EosToken(*model_);
+  auto engine = MakeDoublesEngine(model_, /*capacity=*/8, eos == 5 ? 6 : 5);
+  engine.cache->SetMaxDraftTokensPerStep(4);
+  auto request = CreateRequestWithPrompt(engine.engine, Prompt(10), SampledTurnOptions(/*seed=*/4242));
+  ASSERT_EQ(RunOne(*engine.engine).request, request);
+
+  const std::array<int32_t, 1> drafts{11};
+  const std::array<int32_t, 2> parents{-1, 0};
+  const std::array<int32_t, 2> depths{0, 1};
+  const std::array invalid{
+      TargetTokenSelection{-1, {11, 12}, {0.0f, 1.0f}},
+      TargetTokenSelection{-1, {11, 11}, {0.5f, 0.5f}},
+      TargetTokenSelection{-1, {11, 12}, {0.5f, 0.6f}},
+      TargetTokenSelection{-1, {11, 12}, {1.5f, -0.5f}},
+      TargetTokenSelection{-1, {11, -1}, {0.5f, 0.5f}},
+  };
+  for (const auto& distribution : invalid) {
+    EXPECT_THROW(request->SetDraftTree(drafts, parents, depths, std::span{&distribution, 1}),
+                 std::runtime_error);
+  }
+  EXPECT_FALSE(request->HasDraftTree());
+}
+
 TEST_F(EngineRunTest, DraftTreeSampledNonContiguousPathAndMixedBatch) {
   const int32_t eos = EosToken(*model_);
   const int32_t filler = eos == 5 ? 6 : 5;

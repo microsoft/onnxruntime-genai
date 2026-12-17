@@ -854,6 +854,11 @@ size_t PagedCacheManager::MaxDraftTokensPerStep() const {
 }
 
 size_t PagedCacheManager::MaxDraftTreeTokensPerStep() const {
+  const auto device_type = model_->p_device_kvcache_->GetType();
+  // Both accepted-node KV compaction and fixed-state replay are implemented on CPU and CUDA.
+  if (device_type != DeviceType::CPU && device_type != DeviceType::CUDA) {
+    return 0;
+  }
   size_t limit = kMaxDraftTokensPerStep;
   if (fixed_state_pool_) {
     // Tree replay must consume the accepted node indices for every fixed-state group.
