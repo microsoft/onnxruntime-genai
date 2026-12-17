@@ -123,7 +123,7 @@ TEST(PipelineLoraTests, RejectsUnknownAdapterAndDifferentAdaptersContainers) {
 TEST(PipelineLoraTests, RejectsPipelineWithoutLoraCapableStages) {
   auto config = OgaConfig::Create(kPipelineLoraModelDir);
   config->ClearProviders();
-  // Mark lora_delta as a pipeline-managed stage input on both context and iterator so 0 stages have unbound adapter slots.
+  // Mark lora_delta as a pipeline-managed input on both context and iterator so 0 stages have unbound slots.
   config->Overlay(R"({
     "model": {
       "decoder": {
