@@ -1011,10 +1011,10 @@ def check_greedy_parity(decoder: str, target_only: list[int], dflash2: list[int]
 
 
 def cmd_dflash2_parity(args: argparse.Namespace) -> None:
-    import onnxruntime_genai as og
+    if args.generate < 3:
+        raise ValueError("DFlash2 parity needs at least three generated tokens")
 
-    if args.generate < 2:
-        raise ValueError("DFlash2 parity needs at least two generated tokens")
+    import onnxruntime_genai as og
     safe_register_cuda_plugin(og, args.plugin)
     cfg = json.loads((Path(args.model) / "genai_config.json").read_text(encoding="utf-8"))
     base_decoder = cfg["model"]["decoder"]["filename"]
@@ -1264,7 +1264,7 @@ def main() -> None:
     p_parity = sub.add_parser("dflash2-parity", help="Compare greedy tokens for each configured decoder")
     p_parity.add_argument("--model", required=True, help="Exported Inkling EXL3 DFlash2 package directory")
     p_parity.add_argument("--prompt", required=True)
-    p_parity.add_argument("--generate", type=int, default=64)
+    p_parity.add_argument("--generate", type=int, default=64, help="Token limit (at least 3)")
 
     p_prof = sub.add_parser("profile")
     p_prof.add_argument("--model", required=True)
