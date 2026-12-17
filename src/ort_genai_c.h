@@ -785,11 +785,43 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaGenerator_SetInputs(OgaGenerator* generato
 
 /**
  * \brief Adds the input ids to the generator. The input ids are used to seed the generation.
+ *
+ * Padding in p_sequences is inferred from pad_token_id (leading pad_token_id tokens on a single
+ * right-aligned sliding-window sequence, and trailing pad_token_id tokens otherwise). To pass
+ * exact per-sequence token counts when real BOS/EOS tokens share pad_token_id, use
+ * OgaGenerator_AppendTokenSequencesWithLengths in C or
+ * OgaGenerator::AppendTokenSequences(sequences, valid_lengths, count) in C++. Python, C#, Java,
+ * and Objective-C bindings currently expose only the default append APIs and infer padding from
+ * pad_token_id.
+ *
  * \param[in] generator The generator to add the input ids to.
  * \param[in] p_sequences The input id sequences.
  * \return OgaResult containing the error message if the setting of the input ids failed.
  */
 OGA_EXPORT OgaResult* OGA_API_CALL OgaGenerator_AppendTokenSequences(OgaGenerator* generator, const OgaSequences* p_sequences);
+
+/**
+ * \brief Adds input id sequences to the generator with explicit per-sequence valid token counts.
+ *
+ * Treats the first valid_lengths[i] tokens of sequence i as real tokens (including BOS/EOS tokens
+ * that share pad_token_id) and ignores any trailing caller padding in sequence i. Calls where all
+ * supplied sequences are empty or where a single non-sliding sequence has valid_lengths[0] == 0
+ * return an error without modifying the generator; zero-length batch rows and single-sequence
+ * slide_inputs calls with valid_lengths[0] == 0 are accepted and substitute pad_token_id
+ * placeholders when all valid lengths are zero. Supported for text decoder, decoder-pipeline, GPT,
+ * speculative-decoding, and single-sequence Nemotron-Bolt generators. Explicit valid lengths are
+ * supported in C via this function and in C++ via OgaGenerator::AppendTokenSequences; Python, C#,
+ * Java, and Objective-C bindings do not pass explicit lengths and infer padding from pad_token_id.
+ *
+ * \param[in] generator The generator to add the input ids to.
+ * \param[in] p_sequences The input id sequences (must match batch_size).
+ * \param[in] valid_lengths Valid token count for each sequence in p_sequences.
+ * \param[in] valid_lengths_count Number of entries in valid_lengths (must match sequence count).
+ * \return OgaResult containing the error message if the setting of the input ids failed.
+ */
+OGA_EXPORT OgaResult* OGA_API_CALL OgaGenerator_AppendTokenSequencesWithLengths(
+    OgaGenerator* generator, const OgaSequences* p_sequences,
+    const size_t* valid_lengths, size_t valid_lengths_count);
 
 /**
  * \brief Adds the input ids to the generator. The input ids are used to seed the generation.
@@ -1489,8 +1521,8 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaEngineEventGetTurnId(
     const OgaEngineEvent* event, uint64_t* out);
 OGA_EXPORT OgaResult* OGA_API_CALL OgaEngineEventGetToken(
     const OgaEngineEvent* event, int32_t* out);
-/** \brief Returns the sampled EOS token that ended the turn, or -1 for other events.
- * This is completion metadata, not an appended sequence token. */
+/** \brief Returns the EOS token that ended the turn, sampled or forced by guidance
+ * fast-forward, or -1 for other events. This is completion metadata, not an appended sequence token. */
 OGA_EXPORT OgaResult* OGA_API_CALL OgaEngineEventGetTerminalTokenId(
     const OgaEngineEvent* event, int32_t* out);
 OGA_EXPORT OgaResult* OGA_API_CALL OgaEngineEventGetFinishReason(
@@ -1669,11 +1701,46 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaTurnOptionsSetStopStrings(
  * validated before the Turn mutates the Request, so an invalid grammar leaves the Request exactly
  * as it was. Guidance is strictly Turn-scoped: a following Turn that sets none is unguided. A
  * guided Turn does not accept speculative drafts; the next unguided Turn does again.
+ *
+ * Only an OgaFinishReason_Eos finish means the grammar accepted the output. A Turn that finished
+ * for any other reason (MaxGeneratedTokens, MaxSessionTokens, StopString, Cancelled, or Failed) can
+ * hold incomplete JSON or tool arguments, so check the finish reason, parse, and validate the
+ * result before acting on it.
  */
 OGA_EXPORT OgaResult* OGA_API_CALL OgaTurnOptionsSetGuidance(
     OgaTurnOptions* options, const char* guidance_type,
     const char* guidance_data);
-/** \brief Removes either whole-turn or delimited guidance, so the Turn is unguided. */
+/**
+ * \brief Lets this Turn's whole-turn grammar append the tokens it forces instead of sampling them.
+ *
+ * When the grammar allows only one continuation, its tokens are committed without sampling, at most
+ * eight per step counting the sampled token, and the model reads them on later steps rather than in
+ * one decode step each. Off by default because it changes what the Turn generates: forced token
+ * IDs follow the grammar's tokenization rather than the model's choice, and forced tokens draw no
+ * random numbers, so token IDs, random-number consumption, and later values both inside and after
+ * the grammar can differ from a Turn without fast-forward.
+ *
+ * Admission rejects a Turn that enables it without whole-turn guidance (OgaTurnOptionsSetGuidance;
+ * delimited guidance is not supported), with a nonzero no_repeat_ngram_size, or on an Engine
+ * without dynamic batching.
+ *
+ * Other requests on the Engine see scheduling and delivery effects: a step in which this Turn
+ * reads several unread tokens runs the whole batch without CUDA graph replay; while another request
+ * verifies speculative drafts this Turn reads one unread token per step; otherwise its unread
+ * tokens share the step's spare token budget with other requests' prefill chunks, longest-waiting
+ * first. The publication cap is per Turn, so N fast-forward Turns can place up to 8 * N events
+ * ahead of another request's token. This trades fewer model steps for possibly longer gaps between
+ * other requests' tokens, so check it against the workload's latency targets before enabling it.
+ *
+ * As for any guided Turn, check the finish reason before trusting the output (see
+ * OgaTurnOptionsSetGuidance).
+ */
+OGA_EXPORT OgaResult* OGA_API_CALL OgaTurnOptionsSetGuidanceFastForward(
+    OgaTurnOptions* options, bool enable);
+/**
+ * \brief Removes either whole-turn or delimited guidance, so the Turn is unguided, and turns off
+ * guidance fast-forward.
+ */
 OGA_EXPORT OgaResult* OGA_API_CALL OgaTurnOptionsClearGuidance(
     OgaTurnOptions* options);
 /** \brief Restores every Turn option to its unset state. */

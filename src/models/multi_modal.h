@@ -192,7 +192,8 @@ struct DecoderState : State {
   int64_t RecurrentStateWindow() const override;
   void CropToAccepted(size_t new_length, size_t recurrent_position) override;
   void ValidateCropToAccepted(size_t new_length, size_t recurrent_position) const override;
-  void UpdateInputsOutputs(DeviceSpan<int32_t>& next_tokens, int current_length, DeviceSpan<int32_t> beam_indices);
+  void UpdateInputsOutputs(DeviceSpan<int32_t>& next_tokens, int current_length,
+                           DeviceSpan<int32_t> beam_indices, bool is_prefill = false);
 
   // Prefill chunking (see search.chunk_size). The embedding model still runs once over the whole
   // prompt (it is a lookup/projection), while the decoder prefill is split into several runs so the
@@ -206,7 +207,9 @@ struct DecoderState : State {
  private:
   friend struct MultiModalPipelineState;
 
-  void UpdateInputsOutputs(DeviceSpan<int32_t>& next_tokens, int current_length, DeviceSpan<int32_t> beam_indices, size_t new_length);
+  void UpdateInputsOutputs(DeviceSpan<int32_t>& next_tokens, int current_length,
+                           DeviceSpan<int32_t> beam_indices, size_t new_length,
+                           bool is_prefill = false);
 
   const MultiModalLanguageModel& model_;
   Embeddings inputs_embeds_{*this, Embeddings::Mode::Input,  // Model input
