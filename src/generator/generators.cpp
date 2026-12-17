@@ -1048,8 +1048,11 @@ void Generator::SetInputs(const NamedTensors& named_tensors) {
       (ModelType::IsPipe(model_type) && !ModelType::IsVLM(model_type) && !ModelType::IsMMM(model_type))) {
     throw std::runtime_error("Please use generator.AppendTokens for " + model_->config_->model.type + ". SetInputs is not supported for this model type.");
   }
-  if (is_florence2 && !set_extra_inputs_)
-    throw std::runtime_error("This Florence-2 generator already received inputs; create a new generator for each task");
+  if (is_florence2) {
+    ThrowErrorIfSessionTerminated(state_->session_terminated_);
+    if (!set_extra_inputs_)
+      throw std::runtime_error("Florence-2 generator already received inputs; create a new generator for each task");
+  }
 
   // Multimodal states take extra inputs only once, so later images or audio would be dropped while
   // their placeholder tokens stay in input_ids. Processors that emit neither num_image_tokens nor

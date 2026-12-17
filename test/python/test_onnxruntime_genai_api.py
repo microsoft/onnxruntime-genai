@@ -1335,6 +1335,10 @@ def test_florence2_generation(request, checkpoint, precision, provider):
     invalid["pixel_values"] = np.zeros((1, 3, 1, 1), dtype=np.float32)
     with pytest.raises(RuntimeError, match="pixel_values must match"):
         generator.set_inputs(invalid)
+    generator.set_runtime_option("terminate_session", "1")
+    with pytest.raises(RuntimeError, match="Terminated"):
+        generator.set_inputs(inputs)
+    generator.set_runtime_option("terminate_session", "0")
     generator.set_inputs(inputs)
     assert generator.get_sequence(0).tolist() == [2, 0]
     assert not generator.is_done()
@@ -1378,6 +1382,16 @@ def test_florence2_generation(request, checkpoint, precision, provider):
     # Search may expose EOS as a next token without appending it to the sequence.
     assert capped.get_sequence(0).tolist() in ([2, 0], [2, 0, 2])
 
+    if provider == "cpu":
+        failed = og.Generator(model, params)
+        invalid["encoder_input_ids"] = np.full(mask.shape, np.iinfo(np.int32).max, dtype=np.int32)
+        with pytest.raises(RuntimeError, match="encoder/EmbedTokens"):
+            failed.set_inputs(invalid)
+        with pytest.raises(RuntimeError, match="inference failed; create a new generator"):
+            failed.set_runtime_option("terminate_session", "0")
+        with pytest.raises(RuntimeError, match="Terminated"):
+            failed.generate_next_token()
+
     with pytest.raises(RuntimeError, match="one image"):
         processor("<CAPTION>")
     with pytest.raises(RuntimeError, match="one image"):
@@ -1396,6 +1410,15 @@ def test_florence2_generation(request, checkpoint, precision, provider):
     params.set_guidance("regex", "a car", True)
     with pytest.raises(RuntimeError, match="does not support guidance"):
         og.Generator(model, params)
+
+
+def test_florence2_example_preserves_literal_ocr_angle_brackets(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "examples" / "python"))
+    parse_regions = importlib.import_module("florence2").parse_regions
+    quad = "<loc_1><loc_2><loc_3><loc_2><loc_3><loc_4><loc_1><loc_4>"
+    result = parse_regions(f"<s><ocr>Temp > 38 C{quad}<sep>Check <limit>{quad}</ocr></s>", 100, 200, 8)
+    assert [region["label"] for region in result] == ["Temp > 38 C", "Check <limit>"]
+    assert result[0]["quad"] == pytest.approx([0.15, 0.5, 0.35, 0.5, 0.35, 0.9, 0.15, 0.9])
 
 
 def _png(pixels):
