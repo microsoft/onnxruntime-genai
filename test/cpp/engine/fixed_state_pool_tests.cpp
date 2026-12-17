@@ -2736,6 +2736,93 @@ TEST_F(FixedStatePoolTest, ParallelAndOverlappedCpuReplayMatchesExpectedState) {
   }
 }
 
+TEST(FixedStateReplayCpuTest, GatedDeltaNetSimdMatchesScalarAcrossWideAndTailKeyWidths) {
+  auto* cpu = GetDeviceInterface(DeviceType::CPU);
+  ASSERT_NE(cpu, nullptr);
+
+  constexpr uint64_t kValueHeads = 6;
+  constexpr uint64_t kKeyHeads = 2;
+  constexpr uint64_t kStateWidth = 4;
+  constexpr uint32_t kKeptCount = 7;
+
+  for (const uint64_t key_width : {uint64_t{128}, uint64_t{35}}) {
+    const size_t state_elems = static_cast<size_t>(kValueHeads * kStateWidth * key_width);
+    const size_t decay_elems = static_cast<size_t>(kKeptCount * kValueHeads);
+    const size_t key_elems = static_cast<size_t>(kKeptCount * kKeyHeads * key_width);
+    const size_t delta_elems = static_cast<size_t>(kKeptCount * kValueHeads * kStateWidth);
+
+    auto src_buf = cpu->Allocate<float>(state_elems);
+    auto dst_buf = cpu->Allocate<float>(state_elems);
+    auto decay_buf = cpu->Allocate<float>(decay_elems);
+    auto key_buf = cpu->Allocate<float>(key_elems);
+    auto delta_buf = cpu->Allocate<float>(delta_elems);
+
+    for (size_t i = 0; i < state_elems; ++i) {
+      src_buf.Span()[i] =
+          (i % 4 == 0) ? -1.0f
+                       : (static_cast<float>(static_cast<int>(i % 29) - 14) + 0.3f) / 7.0f;
+      dst_buf.Span()[i] = -999.0f;
+    }
+    for (size_t i = 0; i < decay_elems; ++i) {
+      decay_buf.Span()[i] =
+          (i < kValueHeads) ? 1.0f : (0.5f + static_cast<float>(i % 7) / 11.0f);
+    }
+    for (size_t i = 0; i < key_elems; ++i) {
+      // Include 1 + 2^-13 paired with delta 1 - 2^-13 and state -1 so unfused mul+add rounds to
+      // 0 while fused FMA preserves -2^-26.
+      key_buf.Span()[i] =
+          (i % 4 == 0) ? (1.0f + 1.0f / 8192.0f)
+                       : (static_cast<float>(static_cast<int>(i % 23) - 11) + 0.1f) / 13.0f;
+    }
+    for (size_t i = 0; i < delta_elems; ++i) {
+      delta_buf.Span()[i] =
+          (i < kValueHeads * kStateWidth)
+              ? (1.0f - 1.0f / 8192.0f)
+              : (static_cast<float>(static_cast<int>(i % 19) - 9) + 0.7f) / 3.0f;
+    }
+
+    StateUpdateReplayDesc desc{};
+    desc.kind = StateUpdateReplayKind::GatedDeltaNet;
+    desc.source_state = ReplayBytes<const float>(src_buf);
+    desc.destination_state = ReplayBytes<float>(dst_buf);
+    desc.decay = ReplayBytes<const float>(decay_buf);
+    desc.key = ReplayBytes<const float>(key_buf);
+    desc.delta = ReplayBytes<const float>(delta_buf);
+    desc.channel_count = kValueHeads;
+    desc.key_head_count = kKeyHeads;
+    desc.state_width = kStateWidth;
+    desc.key_width = key_width;
+    desc.element_size = sizeof(float);
+    desc.kept_count = kKeptCount;
+
+    cpu->ReplayStateUpdates(&desc, 1);
+
+    for (uint64_t vh = 0; vh < kValueHeads; ++vh) {
+      const uint64_t kh = vh * kKeyHeads / kValueHeads;
+      for (uint64_t vi = 0; vi < kStateWidth; ++vi) {
+        for (uint64_t ki = 0; ki < key_width; ++ki) {
+          const uint64_t idx = (vh * kStateWidth + vi) * key_width + ki;
+          float expected = src_buf.Span()[idx];
+          for (uint32_t t = 0; t < kKeptCount; ++t) {
+            expected *= decay_buf.Span()[t * kValueHeads + vh];
+            expected = std::fma(
+                key_buf.Span()[(t * kKeyHeads + kh) * key_width + ki],
+                delta_buf.Span()[(t * kValueHeads + vh) * kStateWidth + vi],
+                expected);
+          }
+          uint32_t actual_bits = 0;
+          uint32_t expected_bits = 0;
+          std::memcpy(&actual_bits, &dst_buf.Span()[idx], sizeof(actual_bits));
+          std::memcpy(&expected_bits, &expected, sizeof(expected_bits));
+          EXPECT_EQ(actual_bits, expected_bits)
+              << "bitwise mismatch at key_width=" << key_width << " idx=" << idx
+              << " actual=" << dst_buf.Span()[idx] << " expected=" << expected;
+        }
+      }
+    }
+  }
+}
+
 TEST_F(FixedStatePoolTest, ReplayAlongsideDraftJoinsReplayWhenDraftThrows) {
   auto pool = MakePool(4);
   const char request_storage_d{};

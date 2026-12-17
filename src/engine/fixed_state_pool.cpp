@@ -219,7 +219,7 @@ void ExecuteFixedStateCpuReplay(
   if (CanParallelizeFixedStateCpuReplay(&device, descriptors)) {
     // CanParallelizeFixedStateCpuReplay verified that every descriptor is GatedDeltaNet or
     // CausalConv on CPU with pairwise-disjoint destination spans and no destination/read overlap.
-    constexpr size_t kWorkers = 4;
+    constexpr size_t kWorkers = 8;
     struct ParallelReplay {
       DeviceInterface& device;
       std::span<const StateUpdateReplayDesc> descriptors;
@@ -229,10 +229,12 @@ void ExecuteFixedStateCpuReplay(
         kWorkers, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &replay,
         [](void* context, size_t worker) {
           auto& work = *static_cast<ParallelReplay*>(context);
-          const size_t begin = work.descriptors.size() * worker / kWorkers;
-          const size_t end = work.descriptors.size() * (worker + 1) / kWorkers;
           try {
-            work.device.ReplayStateUpdates(work.descriptors.data() + begin, end - begin);
+            // Stride across descriptors so heavy GatedDeltaNet layers (often grouped
+            // after lightweight CausalConv layers) spread evenly across all workers.
+            for (size_t i = worker; i < work.descriptors.size(); i += kWorkers) {
+              work.device.ReplayStateUpdates(work.descriptors.data() + i, 1);
+            }
           } catch (...) {
             work.errors[worker] = std::current_exception();
           }
