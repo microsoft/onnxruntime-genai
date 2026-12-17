@@ -1157,10 +1157,14 @@ def test_dflash2_parity_stages_base_config_even_with_a_profile_named_none(tmp_pa
 
     def run(engine, _og, prompt, _generate, use_spec):
         runs.append((engine.decoder, engine.speculative, prompt, use_spec))
-        return {"generated": [7, 8]}
+        return {"generated": [7, 8, 9]}
 
     monkeypatch.setattr(tool, "run_engine_single", run)
-    tool.cmd_dflash2_parity(SimpleNamespace(generate=2, plugin="", model=tmp_path, prompt="sample"))
+    args = SimpleNamespace(generate=2, plugin="", model=tmp_path, prompt="sample")
+    with pytest.raises(ValueError, match="at least three generated tokens"):
+        tool.cmd_dflash2_parity(args)
+    args.generate = 3
+    tool.cmd_dflash2_parity(args)
     assert runs == [
         ("base.onnx", False, [1, 2], False),
         ("base.onnx", True, [1, 2], True),
