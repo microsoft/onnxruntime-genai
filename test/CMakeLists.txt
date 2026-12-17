@@ -468,7 +468,7 @@ set_tests_properties(EngineUnitTests PROPERTIES LABELS "engine;unit")
 foreach(mode IN ITEMS Default Override)
   string(TOLOWER "${mode}" gamma_mode)
   add_test(NAME DFlash2AdaptiveGamma${mode}
-      COMMAND engine_unit_tests --gtest_brief=0 --gtest_filter=Dflash2ConfigTest.AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold)
+      COMMAND engine_unit_tests --gtest_brief=0 --gtest_repeat=1 --gtest_filter=Dflash2ConfigTest.AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold)
   set_tests_properties(DFlash2AdaptiveGamma${mode} PROPERTIES
       LABELS "engine;unit"
       ENVIRONMENT "ORTGENAI_TEST_DFLASH2_GAMMA_MODE=${gamma_mode}"
