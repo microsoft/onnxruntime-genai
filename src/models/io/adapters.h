@@ -2,6 +2,8 @@
 // Licensed under the MIT License.
 #pragma once
 
+#include <unordered_set>
+
 namespace Generators {
 
 struct Model;
@@ -28,8 +30,12 @@ struct Adapter {
 
   int32_t RefCount() const;
 
+  const OrtLoraAdapter* Get() const noexcept { return adapter_.get(); }
+  const std::unordered_set<std::string>& ParameterNames() const noexcept { return parameter_names_; }
+
   int32_t ref_count_{};
   std::unique_ptr<OrtLoraAdapter> adapter_;
+  std::unordered_set<std::string> parameter_names_;
 };
 
 struct Adapters : std::enable_shared_from_this<Adapters>, ExternalRefCounted<Adapters> {
@@ -46,6 +52,10 @@ struct Adapters : std::enable_shared_from_this<Adapters>, ExternalRefCounted<Ada
   const OrtLoraAdapter* AcquireAdapter(const std::string& adapter_name);
 
   void ReleaseAdapter(const std::string& adapter_name);
+
+  const OrtLoraAdapter* GetAdapter(const std::string& adapter_name) const;
+
+  std::unordered_set<std::string> GetAdapterParameterNames(const std::string& adapter_name) const;
 
  private:
   // Serializes all access to adapters_ and to per-Adapter ref counts so that

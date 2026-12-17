@@ -11,6 +11,43 @@
 
 namespace Generators {
 
+namespace {
+
+// Collects graph inputs and overridable initializers omitted from `stage.inputs`.
+// A pipeline stage accepts an OrtLoraAdapter iff every parameter in that adapter is an unbound input of the stage.
+std::unordered_set<std::string> CollectStageUnboundInputs(const Config::Model::Decoder::PipelineModel& stage,
+                                                          const OrtSession& session,
+                                                          const std::vector<std::string>& session_inputs) {
+  const std::unordered_set<std::string> configured_inputs(stage.inputs.begin(), stage.inputs.end());
+  std::unordered_set<std::string> unbound_inputs;
+  for (const auto& name : session.GetOverridableInitializerNames()) {
+    if (configured_inputs.find(name) == configured_inputs.end()) {
+      unbound_inputs.insert(name);
+    }
+  }
+  for (const auto& name : session_inputs) {
+    if (configured_inputs.find(name) == configured_inputs.end()) {
+      unbound_inputs.insert(name);
+    }
+  }
+  return unbound_inputs;
+}
+
+bool StageAcceptsAdapterParameters(const std::unordered_set<std::string>& stage_unbound_inputs,
+                                   const std::unordered_set<std::string>& adapter_params) {
+  if (adapter_params.empty()) {
+    return false;
+  }
+  for (const auto& param : adapter_params) {
+    if (stage_unbound_inputs.find(param) == stage_unbound_inputs.end()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
 void DecoderOnlyPipelineModel::ValidateStageKvCacheLayout(const Config::Model::Decoder::PipelineModel& stage,
                                                           OrtSession& session) const {
   OrtSessionOptions* options = GetSessionOptions(stage.model_id);
@@ -32,9 +69,15 @@ void DecoderOnlyPipelineModel::ValidateStageKvCacheLayout(const Config::Model::D
 
 DecoderOnlyPipelineModel::DecoderOnlyPipelineModel(std::unique_ptr<Config> config, OrtEnv& ort_env)
     : Model{std::move(config)}, ort_env_{ort_env} {
+  sessions_.reserve(config_->model.decoder.pipeline.size());
+  stage_input_names_.reserve(config_->model.decoder.pipeline.size());
+  stage_unbound_inputs_.reserve(config_->model.decoder.pipeline.size());
   for (const auto& model : config_->model.decoder.pipeline) {
     auto session = CreateSession(ort_env, model.filename, GetSessionOptions(model.model_id));
     ValidateStageKvCacheLayout(model, *session);
+    auto input_names = session->GetInputNames();
+    stage_unbound_inputs_.push_back(CollectStageUnboundInputs(model, *session, input_names));
+    stage_input_names_.push_back(std::move(input_names));
     sessions_.emplace_back(std::move(session));
   }
 
@@ -253,8 +296,8 @@ DecoderOnlyPipelineState::DecoderOnlyPipelineState(const DecoderOnlyPipelineMode
 }
 
 void DecoderOnlyPipelineState::SetExtraInputs(const std::vector<ExtraInput>& extra_inputs) {
-  for (auto& session : model_.sessions_) {
-    extra_inputs_.Add(extra_inputs, session->GetInputNames());
+  for (const auto& input_names : model_.stage_input_names_) {
+    extra_inputs_.Add(extra_inputs, input_names);
   }
 }
 
@@ -289,6 +332,90 @@ bool DecoderOnlyPipelineState::CanSkipLmHeadStage(size_t stage_id) const {
     }
   }
   return true;
+}
+
+void DecoderOnlyPipelineState::SetActiveAdapter(Adapters* adapters, const std::string& adapter_name) {
+  if (!adapters) {
+    throw std::runtime_error("Adapters container must not be null.");
+  }
+  if (active_adapters_ && active_adapters_.get() != adapters) {
+    throw std::runtime_error("Generator state can only register a single Adapters container.");
+  }
+
+  const auto adapter_params = adapters->GetAdapterParameterNames(adapter_name);
+  std::vector<IntermediatePipelineState*> target_states;
+  for (size_t i = 0; i < pipeline_states_.size(); ++i) {
+    if (i < model_.stage_unbound_inputs_.size() &&
+        StageAcceptsAdapterParameters(model_.stage_unbound_inputs_[i], adapter_params)) {
+      target_states.push_back(pipeline_states_[i].get());
+    }
+  }
+  if (target_states.empty()) {
+    throw std::runtime_error("No pipeline stage in decoder-pipeline model accepts LoRA adapter: " + adapter_name);
+  }
+
+  struct PreparedStageActivation {
+    IntermediatePipelineState* state{};
+    std::shared_ptr<Adapters> adapters_ref;
+    std::unique_ptr<OrtRunOptions> run_options;
+    std::string name_copy;
+  };
+
+  auto outer_adapters_ref = active_adapters_ ? active_adapters_ : adapters->shared_from_this();
+  std::vector<PreparedStageActivation> prepared;
+  prepared.reserve(target_states.size());
+
+  size_t acquired_refs = 0;
+  bool committed = false;
+  struct ScopedAcquireRollback {
+    Adapters* adapters;
+    const std::string& adapter_name;
+    size_t& count;
+    bool& committed;
+    ~ScopedAcquireRollback() {
+      if (!committed) {
+        for (size_t i = 0; i < count; ++i) {
+          try {
+            adapters->ReleaseAdapter(adapter_name);
+          } catch (...) {
+          }
+        }
+      }
+    }
+  } rollback{adapters, adapter_name, acquired_refs, committed};
+
+  // Prepare replacement OrtRunOptions and string storage for every target stage before mutating live state.
+  for (auto* state : target_states) {
+    const auto& existing_container = state->GetActiveAdaptersContainer();
+    if (existing_container && existing_container.get() != adapters) {
+      throw std::runtime_error("Generator state can only register a single Adapters container.");
+    }
+
+    auto staged_run_options = OrtRunOptions::Create();
+    for (const auto& existing_name : state->adapter_names_) {
+      staged_run_options->AddActiveLoraAdapter(*adapters->GetAdapter(existing_name));
+    }
+
+    const OrtLoraAdapter* lora_adapter = adapters->AcquireAdapter(adapter_name);
+    ++acquired_refs;
+    staged_run_options->AddActiveLoraAdapter(*lora_adapter);
+
+    std::string name_copy{adapter_name};
+    auto stage_adapters_ref = existing_container ? existing_container : adapters->shared_from_this();
+    state->adapter_names_.reserve(state->adapter_names_.size() + 1);
+
+    prepared.push_back(PreparedStageActivation{
+        state, std::move(stage_adapters_ref), std::move(staged_run_options), std::move(name_copy)});
+  }
+
+  // Commit all prepared stage updates with non-throwing moves; each IntermediatePipelineState
+  // owns and releases its acquired adapter references in ~State().
+  committed = true;
+  for (auto& item : prepared) {
+    item.state->CommitPreparedAdapter(
+        std::move(item.adapters_ref), std::move(item.run_options), std::move(item.name_copy));
+  }
+  active_adapters_ = std::move(outer_adapters_ref);
 }
 
 void DecoderOnlyPipelineState::RunPipeline(int total_length, DeviceSpan<int32_t>& next_tokens,

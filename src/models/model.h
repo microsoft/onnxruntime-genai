@@ -94,6 +94,10 @@ struct State {
   void ClearIO();  // Clear all inputs/outputs
 
   virtual void SetActiveAdapter(Adapters* adapters, const std::string& adapter_name);
+  const std::shared_ptr<Adapters>& GetActiveAdaptersContainer() const noexcept { return adapters_; }
+  void CommitPreparedAdapter(std::shared_ptr<Adapters>&& adapters,
+                             std::unique_ptr<OrtRunOptions>&& run_options,
+                             std::string&& adapter_name) noexcept;
   virtual void SetRunOption(const char* key, const char* value);
   void SetRunOptions(const Config::RunOptions& config_run_options);
   virtual void SetExtraInputs(const std::vector<ExtraInput>& extra_inputs) {}

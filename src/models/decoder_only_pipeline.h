@@ -30,6 +30,9 @@ struct DecoderOnlyPipelineModel : Model {
   void ValidateStageKvCacheLayout(const Config::Model::Decoder::PipelineModel& stage, OrtSession& session) const;
 
   std::vector<std::unique_ptr<OrtSession>> sessions_;
+  // Cached at model load so SetExtraInputs and SetActiveAdapter remain valid after reset_session_idx unloads a stage.
+  std::vector<std::vector<std::string>> stage_input_names_;
+  std::vector<std::unordered_set<std::string>> stage_unbound_inputs_;
   OrtEnv& ort_env_;
 };
 
@@ -64,6 +67,7 @@ struct DecoderOnlyPipelineState : State {
 
   void SetExtraInputs(const std::vector<ExtraInput>& extra_inputs) override;
   bool SupportsExplicitPrefillLengths() const override;
+  void SetActiveAdapter(Adapters* adapters, const std::string& adapter_name) override;
 
   DeviceSpan<float> Run(int total_length, DeviceSpan<int32_t>& next_tokens,
                         DeviceSpan<int32_t> next_indices) override;
@@ -104,6 +108,7 @@ struct DecoderOnlyPipelineState : State {
   std::vector<PartialKeyValueCacheUpdateRecord> partial_kv_cache_update_records_;
 
   Logits logits_{*this};
+  std::shared_ptr<Adapters> active_adapters_;
 
   std::unique_ptr<KeyValueCache> key_value_cache_;
   const bool do_key_value_cache_partial_update_;

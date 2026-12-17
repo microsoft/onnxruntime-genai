@@ -1,0 +1,231 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+#include <array>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+
+#include <gtest/gtest.h>
+
+#include <ort_genai.h>
+
+#ifndef MODEL_PATH
+#define MODEL_PATH "../../test/models/"
+#endif
+
+namespace {
+
+constexpr const char* kPipelineLoraModelDir = MODEL_PATH "pipeline-lora";
+constexpr const char* kAdapterToken3Path = MODEL_PATH "pipeline-lora/adapter_token3.onnx_adapter";
+constexpr const char* kAdapterToken2Path = MODEL_PATH "pipeline-lora/adapter_token2.onnx_adapter";
+
+int32_t RunTwoStepsAndGetLastToken(OgaModel& model, OgaAdapters* adapters = nullptr,
+                                   const char* first_adapter = nullptr,
+                                   const char* second_adapter = nullptr) {
+  auto params = OgaGeneratorParams::Create(model);
+  params->SetSearchOption("max_length", 6);
+  params->SetSearchOptionBool("do_sample", false);
+
+  auto generator = OgaGenerator::Create(model, *params);
+  if (adapters && first_adapter) {
+    generator->SetActiveAdapter(*adapters, first_adapter);
+  }
+  if (adapters && second_adapter) {
+    generator->SetActiveAdapter(*adapters, second_adapter);
+  }
+
+  const std::array<int32_t, 2> prompt{0, 2};
+  generator->AppendTokens(prompt.data(), prompt.size());
+
+  // Run both prefill and one decode step so multi-stage pipeline execution is tested across both phases.
+  generator->GenerateNextToken();
+  EXPECT_EQ(generator->GetSequenceCount(0), 3u);
+  const int32_t prefill_token = generator->GetSequenceData(0)[2];
+
+  generator->GenerateNextToken();
+  EXPECT_EQ(generator->GetSequenceCount(0), 4u);
+  const int32_t decode_token = generator->GetSequenceData(0)[3];
+  EXPECT_EQ(prefill_token, decode_token);
+  return decode_token;
+}
+
+TEST(PipelineLoraTests, SetActiveAdapterUpdatesTransformerOutputAndSurvivesSessionReset) {
+  auto config = OgaConfig::Create(kPipelineLoraModelDir);
+  config->ClearProviders();
+  auto model = OgaModel::Create(*config);
+
+  // Without an active adapter, default lora_delta=[0,0,0,0] selects token 1 across both context and iterator stages.
+  EXPECT_EQ(RunTwoStepsAndGetLastToken(*model), 1);
+
+  auto adapters = OgaAdapters::Create(*model);
+  adapters->LoadAdapter(kAdapterToken3Path, "shift_to_3");
+  adapters->LoadAdapter(kAdapterToken2Path, "shift_to_2");
+
+  // iterator resets context (reset_session_idx=1) on decode; run two full generator lifecycles to verify
+  // both prompt/decode stages and lazy session recreation preserve LoRA activation and extra_inputs metadata.
+  for (int iteration = 0; iteration < 2; ++iteration) {
+    SCOPED_TRACE(iteration);
+    EXPECT_EQ(RunTwoStepsAndGetLastToken(*model, adapters.get(), "shift_to_3"), 3);
+  }
+
+  // Stacking a second adapter from the same container applies both deltas to both LoRA-capable stages.
+  EXPECT_EQ(RunTwoStepsAndGetLastToken(*model, adapters.get(), "shift_to_3", "shift_to_2"), 2);
+}
+
+TEST(PipelineLoraTests, RefCountingBalancesAcrossMultipleStagesAndAdapters) {
+  auto config = OgaConfig::Create(kPipelineLoraModelDir);
+  config->ClearProviders();
+  auto model = OgaModel::Create(*config);
+
+  auto adapters = OgaAdapters::Create(*model);
+  adapters->LoadAdapter(kAdapterToken3Path, "shift_to_3");
+  adapters->LoadAdapter(kAdapterToken2Path, "shift_to_2");
+
+  auto params = OgaGeneratorParams::Create(*model);
+  auto generator = OgaGenerator::Create(*model, *params);
+  generator->SetActiveAdapter(*adapters, "shift_to_3");
+  generator->SetActiveAdapter(*adapters, "shift_to_2");
+
+  // Active adapters cannot be unloaded while the generator owns active stage references.
+  EXPECT_THROW(adapters->UnloadAdapter("shift_to_3"), std::runtime_error);
+  EXPECT_THROW(adapters->UnloadAdapter("shift_to_2"), std::runtime_error);
+
+  // Destroying the generator must release the exact stage reference count (no leak and no double-release).
+  generator.reset();
+  EXPECT_NO_THROW(adapters->UnloadAdapter("shift_to_3"));
+  EXPECT_NO_THROW(adapters->UnloadAdapter("shift_to_2"));
+}
+
+TEST(PipelineLoraTests, RejectsUnknownAdapterAndDifferentAdaptersContainers) {
+  auto config = OgaConfig::Create(kPipelineLoraModelDir);
+  config->ClearProviders();
+  auto model = OgaModel::Create(*config);
+
+  auto adapters_a = OgaAdapters::Create(*model);
+  adapters_a->LoadAdapter(kAdapterToken3Path, "shift_to_3");
+
+  auto adapters_b = OgaAdapters::Create(*model);
+  adapters_b->LoadAdapter(kAdapterToken2Path, "shift_to_2");
+
+  auto params = OgaGeneratorParams::Create(*model);
+  auto generator = OgaGenerator::Create(*model, *params);
+
+  // Unknown adapter fails before latching the Adapters container on either the outer or stage states.
+  EXPECT_THROW(generator->SetActiveAdapter(*adapters_a, "does_not_exist"), std::runtime_error);
+
+  // Because the failed activation did not latch adapters_a, activating from adapters_b succeeds,
+  // and subsequently mixing adapters_a is rejected.
+  EXPECT_NO_THROW(generator->SetActiveAdapter(*adapters_b, "shift_to_2"));
+  EXPECT_THROW(generator->SetActiveAdapter(*adapters_a, "shift_to_3"), std::runtime_error);
+}
+
+TEST(PipelineLoraTests, RejectsPipelineWithoutLoraCapableStages) {
+  auto config = OgaConfig::Create(kPipelineLoraModelDir);
+  config->ClearProviders();
+  // Mark lora_delta as a pipeline-managed stage input on both context and iterator so 0 stages have unbound adapter slots.
+  config->Overlay(R"({
+    "model": {
+      "decoder": {
+        "pipeline": [
+          {
+            "context": {
+              "inputs": [
+                "hidden_in",
+                "attention_mask",
+                "position_ids",
+                "past_key_values.0.key",
+                "past_key_values.0.value",
+                "lora_delta"
+              ]
+            },
+            "iterator": {
+              "inputs": [
+                "hidden_in",
+                "attention_mask",
+                "position_ids",
+                "past_key_values.0.key",
+                "past_key_values.0.value",
+                "lora_delta"
+              ]
+            }
+          }
+        ]
+      }
+    }
+  })");
+  auto model = OgaModel::Create(*config);
+  auto adapters = OgaAdapters::Create(*model);
+  adapters->LoadAdapter(kAdapterToken3Path, "shift_to_3");
+
+  auto params = OgaGeneratorParams::Create(*model);
+  auto generator = OgaGenerator::Create(*model, *params);
+  EXPECT_THROW(generator->SetActiveAdapter(*adapters, "shift_to_3"), std::runtime_error);
+}
+
+TEST(PipelineLoraTests, SupportsRequiredLoraInputsWithoutDefaultInitializers) {
+  auto config = OgaConfig::Create(kPipelineLoraModelDir);
+  config->ClearProviders();
+  config->Overlay(R"({
+    "model": {
+      "decoder": {
+        "pipeline": [
+          {
+            "context": { "filename": "transformer_undefaulted.onnx" },
+            "iterator": { "filename": "transformer_undefaulted.onnx" }
+          }
+        ]
+      }
+    }
+  })");
+  auto model = OgaModel::Create(*config);
+
+  auto adapters = OgaAdapters::Create(*model);
+  adapters->LoadAdapter(kAdapterToken3Path, "shift_to_3");
+
+  EXPECT_EQ(RunTwoStepsAndGetLastToken(*model, adapters.get(), "shift_to_3"), 3);
+}
+
+TEST(PipelineLoraTests, SkipsStagesWithPresetAndUserExtraInputs) {
+  auto config = OgaConfig::Create(kPipelineLoraModelDir);
+  config->ClearProviders();
+  // lm_head_with_extra_inputs.onnx declares preset (num_logits_to_keep, onnx::Neg_67), caller-supplied
+  // (custom_extra), and unrelated overridable-initializer (unrelated_optional_init) inputs omitted from
+  // lm_head.inputs. Stage matching must inspect actual adapter parameter names so lm_head is not given lora_delta.
+  config->Overlay(R"({
+    "model": {
+      "decoder": {
+        "pipeline": [
+          {
+            "lm_head": {
+              "filename": "lm_head_with_extra_inputs.onnx"
+            }
+          }
+        ]
+      }
+    }
+  })");
+  auto model = OgaModel::Create(*config);
+
+  auto adapters = OgaAdapters::Create(*model);
+  adapters->LoadAdapter(kAdapterToken3Path, "shift_to_3");
+
+  auto params = OgaGeneratorParams::Create(*model);
+  params->SetSearchOption("max_length", 6);
+  params->SetSearchOptionBool("do_sample", false);
+
+  auto generator = OgaGenerator::Create(*model, *params);
+  float extra_val = 1.0f;
+  const std::array<int64_t, 1> extra_shape{1};
+  auto extra_tensor = OgaTensor::Create(&extra_val, extra_shape.data(), extra_shape.size(), OgaElementType_float32);
+  generator->SetModelInput("custom_extra", *extra_tensor);
+  generator->SetActiveAdapter(*adapters, "shift_to_3");
+
+  const std::array<int32_t, 2> prompt{0, 2};
+  generator->AppendTokens(prompt.data(), prompt.size());
+  generator->GenerateNextToken();
+  ASSERT_EQ(generator->GetSequenceCount(0), 3u);
+  EXPECT_EQ(generator->GetSequenceData(0)[2], 3);
+}
+
+}  // namespace
