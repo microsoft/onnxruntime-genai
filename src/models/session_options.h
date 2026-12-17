@@ -65,6 +65,11 @@ DeviceInterface* ResolveSessionDevice(const Config::SessionOptions& session_opti
 DeviceInterface* SelectPrimarySessionDevice(DeviceInterface* selected_device,
                                             DeviceInterface* candidate_device);
 
+// Clamps a positive integer value for "session.moe.offload.cpu_threads" to |max_cpu_threads| when
+// |max_cpu_threads| > 0 so model/profile configs cannot oversubscribe smaller host CPUs.
+// Returns |value| unchanged when |max_cpu_threads| == 0 or when |value| is not a positive integer exceeding the cap.
+std::string ClampMoeOffloadCpuThreads(std::string_view value, unsigned int max_cpu_threads);
+
 // Iterates over the requested providers, dispatches to provider-specific
 // AppendExecutionProvider implementations, and returns the DeviceInterface
 // for the first provider that supplies one (or nullptr if none do).

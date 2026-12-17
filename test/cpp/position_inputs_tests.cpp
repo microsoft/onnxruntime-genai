@@ -9,6 +9,7 @@
 #include <gtest/gtest.h>
 
 #include "models/io/default_position_inputs.h"
+#include "models/io/windowed_position_inputs.h"
 
 namespace Generators {
 namespace {
@@ -676,6 +677,77 @@ TEST(PositionInputsCapacityTest, UsesExplicitCapacityAndRejectsOverflow) {
   inputs.Update(tokens.subspan(0, 1), 8, 1);
   EXPECT_THROW(inputs.Update(tokens.subspan(0, 1), 9, 1), std::runtime_error);
   EXPECT_THROW(inputs.RewindTo(9), std::runtime_error);
+}
+
+TEST(WindowedPositionInputsTest, RejectsWindowOutsideContextLength) {
+  for (int window_size : {0, -1, 9}) {
+    auto model = std::make_shared<PositionTestModel>(true, 1, 1);
+    auto& sliding_window = model->config_->model.decoder.sliding_window.emplace();
+    sliding_window.window_size = window_size;
+    sliding_window.slide_inputs = true;
+    sliding_window.slide_key_value_cache = false;
+    auto params = std::make_shared<GeneratorParams>(*model);
+    PositionTestState state{*params, *model};
+
+    EXPECT_THROW(WindowedPositionInputs{state}, std::runtime_error) << window_size;
+  }
+}
+
+TEST(WindowedPositionInputsTest, FillsMaskToCapacityAndRejectsFurtherDecode) {
+  auto model = std::make_shared<PositionTestModel>(true, 1, 1);
+  auto& sliding_window = model->config_->model.decoder.sliding_window.emplace();
+  sliding_window.window_size = model->config_->model.context_length;
+  sliding_window.slide_inputs = true;
+  sliding_window.slide_key_value_cache = false;
+  auto params = std::make_shared<GeneratorParams>(*model);
+  PositionTestState state{*params, *model};
+
+  WindowedPositionInputs inputs{state};
+  inputs.Add();
+  auto tokens = params->p_device->Allocate<int32_t>(static_cast<size_t>(sliding_window.window_size));
+  auto values = tokens.CpuSpan();
+  std::fill(values.begin(), values.end(), 2);
+  values[0] = model->config_->model.pad_token_id;
+  inputs.Update(tokens, sliding_window.window_size, sliding_window.window_size);
+
+  const auto& name = model->config_->model.decoder.inputs.attention_mask;
+  const auto* mask = state.GetInput(name.c_str())->GetTensorData<int64_t>();
+  EXPECT_EQ(mask[0], 0);
+  inputs.Update(tokens.subspan(1, 1), sliding_window.window_size, 1);
+  EXPECT_EQ(mask[0], 1);
+  EXPECT_THROW(inputs.Update(tokens.subspan(1, 1), sliding_window.window_size + 1, 1), std::runtime_error);
+}
+
+TEST(WindowedPositionInputsTest, RejectsExtendingMaskAfterAnAllPaddingFirstWindow) {
+  auto model = std::make_shared<PositionTestModel>(true, 1, 1);
+  auto& sliding_window = model->config_->model.decoder.sliding_window.emplace();
+  sliding_window.window_size = 3;
+  auto params = std::make_shared<GeneratorParams>(*model);
+  PositionTestState state{*params, *model};
+  WindowedPositionInputs inputs{state};
+  inputs.Add();
+  auto tokens = params->p_device->Allocate<int32_t>(3);
+  auto values = tokens.CpuSpan();
+  std::fill(values.begin(), values.end(), model->config_->model.pad_token_id);
+  inputs.Update(tokens, 3, 3);
+  values[0] = 2;
+  EXPECT_THROW(inputs.Update(tokens.subspan(0, 1), 4, 1), std::runtime_error);
+}
+
+TEST(WindowedPositionInputsTest, RejectsPromptWindowThatDoesNotFitMask) {
+  auto model = std::make_shared<PositionTestModel>(false, 1, 1);
+  auto& sliding_window = model->config_->model.decoder.sliding_window.emplace();
+  sliding_window.window_size = 3;
+  auto params = std::make_shared<GeneratorParams>(*model);
+  PositionTestState state{*params, *model};
+  WindowedPositionInputs inputs{state};
+  inputs.Add();
+  auto tokens = params->p_device->Allocate<int32_t>(9);
+  auto values = tokens.CpuSpan();
+  std::fill(values.begin(), values.end(), 2);
+  inputs.Update(tokens, 9, 3);
+  inputs.Update(tokens.subspan(3, 3), 9, 3);
+  EXPECT_THROW(inputs.Update(tokens.subspan(6, 3), 9, 3), std::runtime_error);
 }
 
 }  // namespace

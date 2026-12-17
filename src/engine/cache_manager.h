@@ -137,6 +137,9 @@ struct CacheManager {
   // state is capped by its checkpoint window.
   virtual size_t MaxDraftTokensPerStep() const { return 0; }
   virtual bool PrefixCachingEnabled() const { return false; }
+  // True when a step with a prefill chunk cannot also verify drafts, because fixed recurrent state
+  // cannot checkpoint draft positions beside it. The scheduler then plans that step without drafts.
+  virtual bool PrefillDefersDrafts() const { return false; }
   virtual std::shared_ptr<const PrefixCacheMatch> MatchPrefix(const Request&) {
     return nullptr;
   }
@@ -300,6 +303,7 @@ struct PagedCacheManager : CacheManager {
 
   size_t MaxDraftTokensPerStep() const override;
   bool PrefixCachingEnabled() const override { return key_value_cache_->PrefixCachingEnabled(); }
+  bool PrefillDefersDrafts() const override { return fixed_state_pool_ != nullptr; }
   std::shared_ptr<const PrefixCacheMatch> MatchPrefix(
       const Request& request) override;
   void RecordDeferredPrefixMatches(size_t count) noexcept override {

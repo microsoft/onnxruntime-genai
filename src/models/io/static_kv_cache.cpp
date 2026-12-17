@@ -212,8 +212,8 @@ DefaultKeyValueCacheBase::DefaultKeyValueCacheBase(State& state)
     }
   }
 
-  // Derive the KV data type from the first KV input
   type_ = model_.session_info_.GetInputDataType(input_name_strings_[0]);
+  (void)Ort::SizeOf(type_);
 
   // Detect KV cache quantization configuration from the active provider's options.
   const int kv_cache_quantization_bits = Device().GetKeyValueCacheQuantizationBits(model_.config_->model.decoder.session_options);
@@ -433,7 +433,6 @@ void DefaultKeyValueCacheBase::Add() {
 }
 
 // Copy present state to past state reordered by the beam_indices
-template <typename ScoreType>
 void DefaultKeyValueCacheBase::PickPastState(DeviceSpan<int32_t> beam_indices_device, int index) {
   std::span<int32_t> beam_indices = beam_indices_device.CopyDeviceToCpu();
 
@@ -447,34 +446,20 @@ void DefaultKeyValueCacheBase::PickPastState(DeviceSpan<int32_t> beam_indices_de
     tensor_shape = shape_;
   }
 
-  auto block_size_per_beam = tensor_shape[1] * tensor_shape[2] * tensor_shape[3];
+  const size_t block_size_per_beam =
+      static_cast<size_t>(tensor_shape[1]) * static_cast<size_t>(tensor_shape[2]) *
+      static_cast<size_t>(tensor_shape[3]) * Ort::SizeOf(type_);
 
   OrtValue& present_value = *presents_[index];
   std::unique_ptr<OrtValue> past_value = OrtValue::CreateTensor(Allocator(), tensor_shape, type_);
 
-  auto past_span = KeyValueCacheDetail::WrapKvCacheTensor<ScoreType>(Device(), *past_value, type_);
-  auto present_span = KeyValueCacheDetail::WrapKvCacheTensor<ScoreType>(Device(), present_value, type_);
+  auto past_span = ByteWrapTensor(Device(), *past_value);
+  auto present_span = ByteWrapTensor(Device(), present_value);
 
-  for (size_t j = 0; j < beam_indices.size(); j++) {
-    int32_t beam_index = beam_indices[j];
-    auto present = present_span.subspan(beam_index * block_size_per_beam, block_size_per_beam);
-    auto past = past_span.subspan(j * block_size_per_beam, block_size_per_beam);
-    past.CopyFrom(present);
-  }
+  KeyValueCacheDetail::CopyReorderedBlocks(past_span, present_span, beam_indices,
+                                           block_size_per_beam);
 
   pasts_[index] = std::move(past_value);
-}
-
-void DefaultKeyValueCacheBase::PickPastState(DeviceSpan<int32_t> beam_indices, int index) {
-  if (type_ == Ort::TypeToTensorType<float>) {
-    PickPastState<float>(beam_indices, index);
-  } else if (type_ == Ort::TypeToTensorType<int8_t>) {
-    PickPastState<int8_t>(beam_indices, index);
-  } else if (type_ == Ort::TypeToTensorType<uint8_t> || type_ == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FN) {
-    PickPastState<uint8_t>(beam_indices, index);
-  } else {
-    PickPastState<Ort::Float16_t>(beam_indices, index);
-  }
 }
 
 }  // namespace Generators
