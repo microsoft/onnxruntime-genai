@@ -204,22 +204,43 @@ Fixed `[1, 8]` targets accept only `search.chunk_size <= 8` and reject larger va
 
 ### Engine and PagedAttention
 
-`nemotron_bolt` also runs on `og.Engine(model)` via a single-slot fixed-slot
-executor (`max_batch_size: 1`) that ingests prompts one chunk per `Engine::Run()`
-step (`search.chunk_size`, or `engine.dynamic_batching.max_scheduled_tokens` when
-`search.chunk_size` is unset) and delivers one speculative round (`1..8` greedy
-tokens) per decode step, honoring stop strings, EOS, turn token budgets, and
-`engine.get_speculative_stats()`.
+Dense and single-bank targets run on `og.Engine(model)` through a single-slot
+fixed-slot adapter (`max_batch_size: 1`) that shares the Generator's native state,
+including [native Bolt prefix caching](paged_attention_engine.md#native-bolt-prefix-caching).
 
 Target graphs converted to `com.microsoft:PagedAttention` expose
 `past_key_values.%d.{key,value}` / `present.%d.{key,value}` with shape
 `[num_blocks, 256, 2, 128]` plus `cumulative_sequence_lengths`,
-`past_sequence_lengths`, `block_table`, and `attention_metadata`. When
-`engine.dynamic_batching` configures `num_blocks` (directly or through
-`runtime_profiles`), `NemotronBoltModel` deducts the reserved DFlash2 pool bytes,
-sizes the target `256`-token block pool accordingly, and skips KV zeroing on
-reset and 128-key split-K boundary double-verification. Multi-slot batching
-(`max_batch_size > 1`) and `prefix_caching: true` remain unsupported.
+`past_sequence_lengths`, `block_table`, and `attention_metadata`. Paged targets skip
+KV zeroing on reset and the 128-key split-K boundary double-verification. A banked
+dynamic-prefill PagedAttention target runs on a multi-slot fixed-slot executor with
+`engine.dynamic_batching.max_batch_size` (or `engine.static_batching.max_batch_size`)
+in `1..64`. Every `Engine::Run()` step admits resident decoders first (one speculative
+round of `1..8` greedy tokens each), then prefill chunks, honoring stop strings, EOS,
+turn token budgets, and `engine.get_speculative_stats()`. The step's
+`engine.dynamic_batching.max_scheduled_tokens` budget is shared: each decoder costs eight
+rows, and prefill is capped by both the remaining budget and `search.chunk_size`
+(which defaults to `max_scheduled_tokens`). The first admitted row may exceed the
+budget so every step makes progress.
+
+All slots share one `256`-token block pool. Its size comes from, in priority order,
+`device_memory_budget_bytes` (with `device_memory_headroom_bytes`),
+`num_blocks`, or `gpu_utilization_factor`. `num_blocks` is the whole paged budget, so the
+DFlash2 pool and embedding reservations are deducted from it; automatic sizing runs after the
+DFlash2 session is loaded and also deducts banked recurrent state. Without any of these settings the pool holds `max_batch_size`
+full-context requests (`max_batch_size * ceil((context_length + 8) / 256)` blocks).
+When a turn's prefill is first admitted, it reserves its worst-case block count
+(`ceil((prompt + remaining turn budget + 8) / 256)`), so resident requests can always
+finish; a new turn waits until enough unreserved blocks exist, preserving arrival order.
+Size `num_blocks` for `max_batch_size` concurrent requests at their expected
+`prompt + max_new_tokens` (each request needs at least one block); a smaller pool remains
+correct but serializes requests whose reservations do not fit together.
+`prefix_caching: true` requires a dense target with `max_batch_size: 1`.
+
+A new turn on the same Engine `Request` resets its slot (recurrent banks, KV blocks,
+and drafter context) and re-prefills the whole conversation history from position 0.
+Output is unchanged, but follow-up TTFT grows with history length; reusing the
+previous turn's committed state is a planned follow-up.
 
 The pinned native H128 Flash attention route partitions split-K work in 128-key tiles using the
 padded endpoint of each R8 call. Crossing a tile boundary inside a speculative
