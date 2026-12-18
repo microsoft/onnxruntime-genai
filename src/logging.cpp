@@ -6,6 +6,9 @@
 #include <iostream>
 #include <fstream>
 #include <cstdarg>
+#if defined(__GLIBCXX__)
+#include <cxxabi.h>
+#endif
 
 namespace Generators {
 
@@ -31,7 +34,14 @@ struct CallbackStream : std::ostream {
       if (gp_callback) {
         try {
           gp_callback(string.c_str(), string.size());
-        } catch (...) {
+        }
+#if defined(__GLIBCXX__)
+        catch (abi::__forced_unwind&) {
+          // pthread_exit and thread cancellation must keep unwinding instead of aborting.
+          throw;
+        }
+#endif
+        catch (...) {
           // ostream::flush would otherwise set badbit and silently drop every later log line.
         }
       }

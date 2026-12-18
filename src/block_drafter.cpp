@@ -27,6 +27,9 @@
 #include <system_error>
 #include <unordered_set>
 #include <utility>
+#if defined(__GLIBCXX__)
+#include <cxxabi.h>
+#endif
 
 namespace Generators {
 
@@ -51,7 +54,13 @@ float Dflash2GammaOverride() {
   if (g_log.enabled && g_log.warning && !warned.test_and_set(std::memory_order_relaxed)) {
     try {
       Log("warning", "Could not read ORTGENAI_DFLASH2_ADAPTIVE_GAMMA; using the default DFlash2 gamma.");
-    } catch (...) {
+    }
+#if defined(__GLIBCXX__)
+    catch (abi::__forced_unwind&) {
+      throw;
+    }
+#endif
+    catch (...) {
       // Diagnostics must not prevent proposals from using the cached fallback.
     }
   }
