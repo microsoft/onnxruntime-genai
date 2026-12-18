@@ -34,7 +34,7 @@ _TORCH_FROM_ONNX = {v: k for k, v in _ONNX_FROM_TORCH.items()}
 
 class OrtNemoChonk:
     def __init__(self, model_dir, plugin=DEFAULT_PLUGIN, max_tokens=8192, block_size=256, session_config=None,
-                 enable_profiling=False):
+                 enable_profiling=False, filename=None):
         import onnxruntime as ort
 
         self.ort = ort
@@ -65,7 +65,7 @@ class OrtNemoChonk:
         # GenAI captures graphs per bucketed shape; this runner feeds changing shapes and bindings to one session.
         provider_options["enable_cuda_graph"] = "0"
         so.add_provider_for_devices([devices[0]], provider_options)
-        self.sess = ort.InferenceSession(str(model_dir / dec["filename"]), sess_options=so)
+        self.sess = ort.InferenceSession(str(model_dir / (filename or dec["filename"])), sess_options=so)
         self.inputs = {i.name: i for i in self.sess.get_inputs()}
         self.outputs = {o.name: o for o in self.sess.get_outputs()}
         self.device = torch.device("cuda", 0)
@@ -108,8 +108,12 @@ class OrtNemoChonk:
         fn(name, "cuda", 0, _ONNX_FROM_TORCH[t.dtype], list(t.shape), t.data_ptr())
 
     @torch.no_grad()
-    def forward(self, ids, logits_rows=None) -> torch.Tensor:
-        """Process `ids` (continuing the request). Returns FP32 logits for `logits_rows` (default: all rows)."""
+    def forward(self, ids, logits_rows=None, extra=None, fetch=None) -> torch.Tensor:
+        """Process `ids` (continuing the request). Returns FP32 logits for `logits_rows` (default: all rows).
+
+        `extra` binds additional device inputs (e.g. the MTP head's hidden_states); `fetch` binds caller-allocated
+        device tensors to additional outputs (e.g. the target's hidden_states).
+        """
         n = len(ids)
         if self.past + n > self.max_tokens:
             raise ValueError("request exceeds the allocated KV blocks")
@@ -120,7 +124,9 @@ class OrtNemoChonk:
         past = torch.tensor([self.past], dtype=torch.int32, device=self.device)
         table = torch.arange(self.num_blocks, dtype=torch.int32, device=self.device).reshape(1, -1)
         rows_t = torch.tensor(rows, dtype=torch.int32, device=self.device)
-        logits = torch.empty(len(rows), self.outputs["logits"].shape[1], dtype=torch.float32, device=self.device)
+        logits_dtype = {"tensor(float)": torch.float32, "tensor(float16)": torch.float16,
+                        "tensor(bfloat16)": torch.bfloat16}[self.outputs["logits"].type]
+        logits = torch.empty(len(rows), self.outputs["logits"].shape[1], dtype=logits_dtype, device=self.device)
         self._bind(io, "input_ids", ids_t)
         self._bind(io, "cumulative_sequence_lengths", cu)
         self._bind(io, "past_sequence_lengths", past)
@@ -138,11 +144,16 @@ class OrtNemoChonk:
             self._bind(io, name, t)
             self._bind(io, self.present_name(name), t, output=True)
         self._bind(io, "logits", logits, output=True)
+        keep = {name: t.contiguous() for name, t in (extra or {}).items()}  # alive until the run completes
+        for name, t in keep.items():
+            self._bind(io, name, t)
+        for name, t in (fetch or {}).items():
+            self._bind(io, name, t, output=True)
         torch.cuda.synchronize()
         self.sess.run_with_iobinding(io)
         torch.cuda.synchronize()
         self.past = total
-        return logits
+        return logits.float()
 
     def prefill(self, ids, chunk=4096, logits_from=0) -> torch.Tensor:
         """Feed `ids` in chunks; returns logits for rows >= logits_from (absolute positions within `ids`)."""

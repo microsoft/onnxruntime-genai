@@ -2,7 +2,7 @@
 # Licensed under the MIT License.
 """Single-node CUDA checks of the operators the NemoChonk export relies on, against torch references.
 
-  python op_tests.py fp8 | dsa | qmoe [--experts mxfp4|int4]
+  python op_tests.py fp8 | dsa | qmoe [--experts mxfp4|int4] | cptc | cptc_var
 Select the GPU with CUDA_VISIBLE_DEVICES.
 """
 
@@ -17,8 +17,7 @@ import numpy as np
 import onnx
 import torch
 from onnx import TensorProto, helper
-
-from ort_runner import DEFAULT_PLUGIN, _ONNX_FROM_TORCH
+from ort_runner import _ONNX_FROM_TORCH, DEFAULT_PLUGIN
 from pytorch_ref import dequant_mxfp4, relu2_clamped, round_fp8_blocks
 
 MS = "com.microsoft"
@@ -243,9 +242,73 @@ def test_qmoe(experts="mxfp4", tokens=(1, 2, 8, 64, 700)):
     return ok
 
 
+def test_moepacked_cptc(var=False, tokens=(1, 2, 8, 64, 700)):
+    """MoEPacked CPTC_INT8 (fixed FC1/FC2 rates) or CPTC_INT8_VAR (per-expert rates) relu2 experts of checkpoint layer
+    5 against the quantizer's own dequantized weights."""
+    sys.path.insert(0, "/home/tlwu/git/cptc_quant")
+    from cptc_nemochonk import zero_dead_channels
+    from cptc_quant.bit_allocation import cptc_packed_type
+    from cptc_quant.cuda_backend import CudaBackend
+    from cptc_quant.quantize_linear import quantize_experts_batch_cptc, quantize_experts_var_cptc
+    from pytorch_ref import Checkpoint
+
+    E, K, H = 64, 10, 768
+    ck = Checkpoint(Path("/data/models/NemoChonk-Nano-95B-A7B-Preview"))
+    deq = lambda e, n: dequant_mxfp4(ck.get(f"layers.5.experts.{e}.{n}.weight").cuda(),  # noqa: E731
+                                     ck.get(f"layers.5.experts.{e}.{n}.weight_scale").cuda(), torch.float32)
+    w1 = zero_dead_channels(torch.stack([deq(e, "w1") for e in range(E)]).transpose(1, 2).cpu().numpy())  # [E, H, I]
+    w2 = zero_dead_channels(torch.stack([deq(e, "w2") for e in range(E)]).transpose(1, 2).cpu().numpy())  # [E, I, H]
+    be = CudaBackend(0)
+    if var:
+        menu = [2.0, 2.5, 3.0, 3.5, 4.0, 5.0]
+        r1 = [menu[e % len(menu)] for e in range(E)]
+        r2 = [menu[(e * 5 + 1) % len(menu)] for e in range(E)]
+        g, q1, _, _ = quantize_experts_var_cptc(be, w1, None, r1)
+        d, q2, _, _ = quantize_experts_var_cptc(be, w2, None, r2)
+        t1 = t2 = 141
+    else:
+        r1, r2 = 3.0, 3.5
+        parts1 = [quantize_experts_batch_cptc(be, w1[s:s + 32], None, r1) for s in range(0, E, 32)]
+        parts2 = [quantize_experts_batch_cptc(be, w2[s:s + 32], None, r2) for s in range(0, E, 32)]
+        g, q1 = np.concatenate([p[0] for p in parts1]), np.concatenate([p[1] for p in parts1])
+        d, q2 = np.concatenate([p[0] for p in parts2]), np.concatenate([p[1] for p in parts2])
+        t1, t2 = cptc_packed_type(r1), cptc_packed_type(r2)
+    W1 = torch.from_numpy(q1).cuda().transpose(1, 2).bfloat16()  # [E, I, H]
+    W2 = torch.from_numpy(q2).cuda().transpose(1, 2).bfloat16()  # [E, H, I]
+    bias = (torch.randn(E) * 0.05).float()
+    inits = [helper.make_tensor("gate", TensorProto.UINT8, g.shape, g.tobytes(), raw=True),
+             helper.make_tensor("down", TensorProto.UINT8, d.shape, d.tobytes(), raw=True),
+             helper.make_tensor("bias", TensorProto.FLOAT, [E], bias.numpy().tobytes(), raw=True)]
+    node = helper.make_node("MoEPacked", ["x", "logits", "gate", "", "down", "", "", "", "bias"], ["y"], domain=MS,
+                            k=K, activation_type="relu2", relu2_softcap=16.0, routing_type="sigmoid",
+                            normalize_routing_weights=1, routed_scaling_factor=3.16, gate_type=t1, down_type=t2)
+    sess = session(helper.make_graph([node], "g", [vi("x", TensorProto.BFLOAT16, ["n", H]),
+                                                   vi("logits", TensorProto.FLOAT, ["n", E])],
+                                     [vi("y", TensorProto.BFLOAT16, ["n", H])], inits))
+    ok = True
+    for n in tokens:
+        x = (torch.randn(n, H, device="cuda") * 2.0).bfloat16()
+        logits = torch.randn(n, E, device="cuda") * 2.0
+        y = torch.empty(n, H, dtype=torch.bfloat16, device="cuda")
+        run(sess, {"x": x, "logits": logits}, {"y": y})
+        p = torch.sigmoid(logits)
+        ids = torch.sort(p + bias.cuda(), dim=-1, descending=True, stable=True).indices[:, :K]
+        wts = p.gather(1, ids)
+        wts = wts * (3.16 / wts.sum(-1, keepdim=True))
+        ref = torch.zeros(n, H, device="cuda")
+        for e in ids.unique().tolist():
+            t, j = (ids == e).nonzero(as_tuple=True)
+            h = relu2_clamped(torch.matmul(x[t], W1[e].t()))
+            ref.index_add_(0, t, wts[t, j].unsqueeze(-1) * torch.matmul(h, W2[e].t()).float())
+        rel = ((y.float() - ref).norm() / ref.norm()).item()
+        print(f"moepacked cptc{'_var' if var else ''} tokens={n}: rel err {rel:.4e}")
+        ok &= rel < 2e-2
+    return ok
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("test", choices=["fp8", "dsa", "qmoe", "all"])
+    ap.add_argument("test", choices=["fp8", "dsa", "qmoe", "cptc", "cptc_var", "all"])
     ap.add_argument("--experts", default="mxfp4")
     args = ap.parse_args()
     results = {}
@@ -255,6 +318,10 @@ def main():
         results["dsa"] = test_dsa()
     if args.test in ("qmoe", "all"):
         results["qmoe"] = test_qmoe(args.experts)
+    if args.test in ("cptc", "all"):
+        results["cptc"] = test_moepacked_cptc(var=False)
+    if args.test in ("cptc_var", "all"):
+        results["cptc_var"] = test_moepacked_cptc(var=True)
     print(results)
     sys.exit(0 if all(results.values()) else 1)
 
