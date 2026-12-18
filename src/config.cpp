@@ -1103,8 +1103,10 @@ struct PipelineModel_Element : JSON::Element {
 
   Element& OnArray(std::string_view name) override {
     if (name == "inputs") {
+      v_.inputs.clear();
       return inputs_;
     } else if (name == "outputs") {
+      v_.outputs.clear();
       return outputs_;
     }
     throw JSON::unknown_value_error{};
@@ -1186,10 +1188,8 @@ struct SlidingWindow_Element : JSON::Element {
 
   Element& OnArray(std::string_view name) override {
     if (name == "layers") {
-      // Lazy initialize layers_ when first accessed
-      if (!layers_) {
-        layers_ = std::make_unique<IntArray_Element>(v_->layers);
-      }
+      v_->layers.clear();
+      layers_ = std::make_unique<IntArray_Element>(v_->layers);
       return *layers_;
     }
     throw JSON::unknown_value_error{};
@@ -1452,7 +1452,9 @@ struct Decoder_Element : JSON::Element {
       return outputs_;
     }
     if (name == "sliding_window") {
-      v_.sliding_window = Config::Model::Decoder::SlidingWindow{};
+      if (!v_.sliding_window) {
+        v_.sliding_window.emplace();
+      }
       return sliding_window_;
     }
     if (name == "kv_cache") {
@@ -1925,9 +1927,11 @@ struct VisionPipelineModel_Element : JSON::Element {
 
   Element& OnArray(std::string_view name) override {
     if (name == "inputs") {
+      v_.inputs.clear();
       return inputs_;
     }
     if (name == "outputs") {
+      v_.outputs.clear();
       return outputs_;
     }
     throw JSON::unknown_value_error{};

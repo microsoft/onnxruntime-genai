@@ -179,6 +179,7 @@ struct DecoderState : State {
   DecoderState& operator=(const DecoderState&) = delete;
 
   DeviceSpan<float> Run(int current_length, DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> next_indices) override;
+  bool SupportsRewind() const override;
   void RewindTo(size_t index) override;
   void ValidateRewindTo(size_t index) const override;
   void SnapshotState(size_t position) override;
@@ -240,6 +241,7 @@ struct MultiModalPipelineState : State {
 
   DeviceSpan<float> Run(int current_length, DeviceSpan<int32_t>& next_tokens,
                         DeviceSpan<int32_t> next_indices) override;
+  bool SupportsRewind() const override;
   void RewindTo(size_t index) override;
   void ValidateRewindTo(size_t index) const override;
   void SnapshotState(size_t position) override;

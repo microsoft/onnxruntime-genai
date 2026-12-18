@@ -6,8 +6,11 @@
 #include "../logging.h"
 #include "../tracing.h"
 #include "decoder_only_pipeline.h"
+#include "io/conv_kv_cache.h"
 #include "io/qwen_vl_position_inputs.h"
+#include "io/shared_kv_cache.h"
 #include "io/windowed_kv_cache.h"
+#include "io/windowed_position_inputs.h"
 
 namespace Generators {
 
@@ -185,6 +188,13 @@ DecoderOnlyPipelineState::DecoderOnlyPipelineState(const DecoderOnlyPipelineMode
   }
   if (recurrent_state_) {
     recurrent_state_->Add();
+  }
+
+  uses_compacted_shared_kv_ = ComputeUsesCompactedSharedKv();
+  pipeline_rewind_eligible_ = ComputePipelineRewindEligibility();
+  input_ids_->SetUsesCompactedSharedKv(uses_compacted_shared_kv_);
+  if (auto* windowed_pos = dynamic_cast<WindowedPositionInputs*>(position_inputs_.get())) {
+    windowed_pos->SetUsesCompactedSharedKv(uses_compacted_shared_kv_, pipeline_rewind_eligible_);
   }
 
   const auto& config_pipeline = model_.config_->model.decoder.pipeline;
@@ -461,125 +471,267 @@ void DecoderOnlyPipelineState::WaitForPendingKeyValueCacheUpdates() {
 DeviceSpan<float> DecoderOnlyPipelineState::Run(int total_length, DeviceSpan<int32_t>& next_tokens,
                                                 DeviceSpan<int32_t> next_indices) {
   DurationTrace trace{"DecoderOnlyPipelineState::Run"};
+  ThrowIfRunFailed();
 
-  const size_t num_tokens = next_tokens.size();
-  const auto explicit_valid_range = std::exchange(prefill_valid_range_, std::nullopt);
-  auto row_valid_lengths = std::exchange(prefill_row_valid_lengths_, {});
-  const bool is_prefill = std::exchange(prefill_pending_, false);
-  const auto& sliding_window = model_.config_->model.decoder.sliding_window;
-  const bool has_sliding_window =
-      sliding_window.has_value() &&
-      (sliding_window->slide_inputs || sliding_window->slide_key_value_cache);
-  first_run_ = has_sliding_window ? (is_prefill || num_tokens > 1) : (num_tokens > 1);
+  try {
+    const size_t num_tokens = next_tokens.size();
+    const auto explicit_valid_range = std::exchange(prefill_valid_range_, std::nullopt);
+    auto row_valid_lengths = std::exchange(prefill_row_valid_lengths_, {});
+    const bool is_prefill = std::exchange(prefill_pending_, false);
+    const auto& sliding_window = model_.config_->model.decoder.sliding_window;
+    const bool has_sliding_window =
+        sliding_window.has_value() &&
+        (sliding_window->slide_inputs || sliding_window->slide_key_value_cache);
+    first_run_ = has_sliding_window ? (is_prefill || num_tokens > 1) : (num_tokens > 1);
 
-  std::optional<ValidTokenRange> valid_range;
-  if (params_->BatchBeamSize() == 1) {
-    if (!is_prefill) {
-      valid_range = ValidTokenRange{0, num_tokens};
-    } else if (explicit_valid_range.has_value()) {
-      explicit_valid_range->ValidateForInputSize(num_tokens);
-      valid_range = *explicit_valid_range;
-    } else {
-      valid_range = InferPrefillValidTokenRangeFromPadId(model_, next_tokens);
+    std::optional<ValidTokenRange> valid_range;
+    if (params_->BatchBeamSize() == 1) {
+      if (!is_prefill) {
+        valid_range = ValidTokenRange{0, num_tokens};
+      } else if (explicit_valid_range.has_value()) {
+        explicit_valid_range->ValidateForInputSize(num_tokens);
+        valid_range = *explicit_valid_range;
+      } else {
+        valid_range = InferPrefillValidTokenRangeFromPadId(model_, next_tokens);
+      }
+    } else if (!row_valid_lengths.empty()) {
+      position_inputs_->PreparePrefillBatch(row_valid_lengths);
     }
-  } else if (!row_valid_lengths.empty()) {
-    position_inputs_->PreparePrefillBatch(row_valid_lengths);
-  }
 
-  const bool slide_inputs = sliding_window.has_value() && sliding_window->slide_inputs;
-  const bool slide_prefill = is_prefill && slide_inputs;
-  size_t chunk_size = num_tokens;
-  size_t num_chunks = 1;
-  size_t logits_chunk_index = 0;
-  if (slide_prefill) {
-    chunk_size = static_cast<size_t>(sliding_window->window_size);
-    num_chunks = (num_tokens + chunk_size - 1) / chunk_size;
-    logits_chunk_index = num_chunks - 1;
-    if (valid_range.has_value()) {
-      if (!valid_range->empty()) {
-        logits_chunk_index = (valid_range->end - 1) / chunk_size;
-      } else if (sliding_window->alignment == "left") {
-        logits_chunk_index = 0;
+    const bool slide_inputs = sliding_window.has_value() && sliding_window->slide_inputs;
+    const bool slide_prefill = is_prefill && slide_inputs;
+    size_t chunk_size = num_tokens;
+    size_t num_chunks = 1;
+    size_t logits_chunk_index = 0;
+    if (slide_prefill) {
+      chunk_size = static_cast<size_t>(sliding_window->window_size);
+      num_chunks = (num_tokens + chunk_size - 1) / chunk_size;
+      logits_chunk_index = num_chunks - 1;
+      if (valid_range.has_value()) {
+        if (!valid_range->empty()) {
+          logits_chunk_index = (valid_range->end - 1) / chunk_size;
+        } else if (sliding_window->alignment == "left") {
+          logits_chunk_index = 0;
+        }
+      }
+      input_ids_->PreparePrefill(num_tokens, valid_range);
+      if (valid_range.has_value()) {
+        position_inputs_->PreparePrefill(num_tokens, *valid_range);
       }
     }
-    input_ids_->PreparePrefill(num_tokens, valid_range);
-    if (valid_range.has_value()) {
-      position_inputs_->PreparePrefill(num_tokens, *valid_range);
+
+    const bool prepare_kv_upfront = is_prefill || num_tokens != 1;
+    if (prepare_kv_upfront) {
+      WaitForPendingKeyValueCacheUpdates();
     }
-  }
-
-  const bool prepare_kv_upfront = is_prefill || num_tokens != 1;
-  if (prepare_kv_upfront) {
-    WaitForPendingKeyValueCacheUpdates();
-  }
-  const bool has_pending_kv_updates =
-      do_key_value_cache_partial_update_ &&
-      std::any_of(partial_kv_cache_update_records_.begin(),
-                  partial_kv_cache_update_records_.end(),
-                  [](const PartialKeyValueCacheUpdateRecord& record) {
-                    return record.outstanding_update.valid();
-                  });
-  if (recurrent_state_) {
-    recurrent_state_->Update();
-  }
-
-  DeviceSpan<float> saved_logits{};
-  int chunk_end_length = total_length - static_cast<int>(num_tokens);
-  for (size_t i = 0; i < num_chunks; ++i) {
-    const size_t chunk_offset = i * chunk_size;
-    const size_t current_chunk_size = std::min(chunk_size, num_tokens - chunk_offset);
-    auto chunk_tokens = next_tokens.subspan(chunk_offset, current_chunk_size);
-    const std::optional<ValidTokenRange> chunk_valid =
-        valid_range.has_value()
-            ? std::optional<ValidTokenRange>{valid_range->Slice(chunk_offset, current_chunk_size)}
-            : std::nullopt;
-    chunk_end_length += static_cast<int>(current_chunk_size);
-
-    input_ids_->Update(chunk_tokens, chunk_valid);
-    const size_t new_length = static_cast<size_t>(input_ids_->GetShape()[1]);
-    if (slide_prefill && chunk_valid.has_value()) {
-      position_inputs_->UpdatePrefillWindow(chunk_tokens, *chunk_valid, chunk_end_length, static_cast<int>(new_length));
-    } else {
-      position_inputs_->Update(chunk_tokens, chunk_end_length, static_cast<int>(new_length));
-    }
-    if (key_value_cache_ &&
-        (!do_key_value_cache_partial_update_ || (i == 0 && !has_pending_kv_updates))) {
-      const size_t next_kv_width = ResolveKeyValueCacheSlotWidth(
-          model_.config_->model.decoder, is_prefill, new_length);
-      key_value_cache_->Prepare(next_indices, chunk_end_length, next_kv_width);
+    const bool has_pending_kv_updates =
+        do_key_value_cache_partial_update_ &&
+        std::any_of(partial_kv_cache_update_records_.begin(),
+                    partial_kv_cache_update_records_.end(),
+                    [](const PartialKeyValueCacheUpdateRecord& record) {
+                      return record.outstanding_update.valid();
+                    });
+    if (recurrent_state_) {
+      recurrent_state_->Update();
     }
 
-    auto next_windowed_tokens = WrapTensor<int32_t>(*model_.p_device_inputs_, *input_ids_->Get());
-    logits_.Update(next_windowed_tokens, new_length, chunk_valid, row_valid_lengths);
+    DeviceSpan<float> saved_logits{};
+    int chunk_end_length = total_length - static_cast<int>(num_tokens);
+    for (size_t i = 0; i < num_chunks; ++i) {
+      const size_t chunk_offset = i * chunk_size;
+      const size_t current_chunk_size = std::min(chunk_size, num_tokens - chunk_offset);
+      auto chunk_tokens = next_tokens.subspan(chunk_offset, current_chunk_size);
+      const std::optional<ValidTokenRange> chunk_valid =
+          valid_range.has_value()
+              ? std::optional<ValidTokenRange>{valid_range->Slice(chunk_offset, current_chunk_size)}
+              : std::nullopt;
+      chunk_end_length += static_cast<int>(current_chunk_size);
 
-    const size_t post_chunk_kv_width = (slide_prefill && i + 1 < num_chunks) ? chunk_size : size_t{1};
-    RunPipeline(chunk_end_length, next_tokens, next_indices,
-                /*run_lm_head=*/(i == logits_chunk_index),
-                post_chunk_kv_width);
+      input_ids_->Update(chunk_tokens, chunk_valid);
+      const size_t new_length = static_cast<size_t>(input_ids_->GetShape()[1]);
+      if (slide_prefill && chunk_valid.has_value()) {
+        position_inputs_->UpdatePrefillWindow(chunk_tokens, *chunk_valid, chunk_end_length,
+                                              static_cast<int>(new_length));
+      } else {
+        position_inputs_->Update(chunk_tokens, chunk_end_length, static_cast<int>(new_length));
+      }
+      if (key_value_cache_ &&
+          (!do_key_value_cache_partial_update_ || (i == 0 && !has_pending_kv_updates))) {
+        const size_t next_kv_width = ResolveKeyValueCacheSlotWidth(
+            model_.config_->model.decoder, is_prefill, new_length);
+        key_value_cache_->Prepare(next_indices, chunk_end_length, next_kv_width);
+      }
 
-    if (i == logits_chunk_index && logits_chunk_index + 1 < num_chunks) {
-      auto chunk_logits = logits_.Get();
-      saved_logits = model_.p_device_logits_->Allocate<float>(chunk_logits.size());
-      saved_logits.CopyFrom(chunk_logits);
+      auto next_windowed_tokens = WrapTensor<int32_t>(*model_.p_device_inputs_, *input_ids_->Get());
+      logits_.Update(next_windowed_tokens, new_length, chunk_valid, row_valid_lengths);
+
+      const size_t post_chunk_kv_width = (slide_prefill && i + 1 < num_chunks) ? chunk_size : size_t{1};
+      RunPipeline(chunk_end_length, next_tokens, next_indices,
+                  /*run_lm_head=*/(i == logits_chunk_index),
+                  post_chunk_kv_width);
+
+      if (i == logits_chunk_index && logits_chunk_index + 1 < num_chunks) {
+        auto chunk_logits = logits_.Get();
+        saved_logits = model_.p_device_logits_->Allocate<float>(chunk_logits.size());
+        saved_logits.CopyFrom(chunk_logits);
+      }
     }
-  }
 
-  // Clear the outputs of the pipeline models that are only run on prompt since this cannot happen earlier.
-  if (!first_run_) {
-    for (auto& pipeline_state : pipeline_states_) {
-      if (!model_.config_->model.decoder.pipeline[pipeline_state->id_].run_on_token_gen) {
-        for (const auto& output_name : pipeline_state->output_names_) {
-          if (auto iter = ortvalue_store_.find(output_name); iter != ortvalue_store_.end()) {
-            ortvalue_store_.erase(iter);
+    // Clear the outputs of the pipeline models that are only run on prompt since this cannot happen earlier.
+    if (!first_run_) {
+      for (auto& pipeline_state : pipeline_states_) {
+        if (!model_.config_->model.decoder.pipeline[pipeline_state->id_].run_on_token_gen) {
+          for (const auto& output_name : pipeline_state->output_names_) {
+            if (auto iter = ortvalue_store_.find(output_name); iter != ortvalue_store_.end()) {
+              ortvalue_store_.erase(iter);
+            }
           }
         }
       }
     }
+
+    first_run_ = false;
+
+    return saved_logits.empty() ? logits_.Get() : saved_logits;
+  } catch (...) {
+    if (SupportsRewind()) {
+      run_failed_ = true;
+    }
+    throw;
+  }
+}
+
+void DecoderOnlyPipelineState::StartTurn() {
+  ThrowIfRunFailed();
+}
+
+void DecoderOnlyPipelineState::ThrowIfUnusable() const {
+  ThrowIfRunFailed();
+}
+
+void DecoderOnlyPipelineState::ThrowIfRunFailed() const {
+  if (run_failed_) {
+    throw std::runtime_error(
+        "Windowed decoder-pipeline state is unusable after a failed model run; "
+        "call RewindToLength(0) or create a new generator.");
+  }
+}
+
+bool DecoderOnlyPipelineState::ComputeUsesCompactedSharedKv() const {
+  if (do_key_value_cache_partial_update_ || recurrent_state_ || HasConvKeyValueCache(model_)) {
+    return false;
+  }
+  if (!key_value_cache_ || key_value_cache_->IsModelManaged() ||
+      dynamic_cast<const SharedKeyValueCache*>(key_value_cache_.get()) == nullptr) {
+    return false;
+  }
+  const auto& sliding_window = model_.config_->model.decoder.sliding_window;
+  return sliding_window.has_value() && !sliding_window->slide_key_value_cache && sliding_window->slide_inputs;
+}
+
+bool DecoderOnlyPipelineState::ComputePipelineRewindEligibility() const {
+  if (!uses_compacted_shared_kv_ ||
+      dynamic_cast<const WindowedPositionInputs*>(position_inputs_.get()) == nullptr) {
+    return false;
+  }
+  const auto is_managed_io = [&](std::string_view name) {
+    return std::any_of(input_names_.begin(), input_names_.end(),
+                       [&](const char* managed_name) { return name == managed_name; }) ||
+           std::any_of(output_names_.begin(), output_names_.end(),
+                       [&](const char* managed_name) { return name == managed_name; });
+  };
+  const auto effective_stored_name = [&](const auto& stage, const std::string& out_name) -> std::string_view {
+    if (is_managed_io(out_name)) {
+      return out_name;
+    }
+    const auto forwarded = stage.output_names_forwarder.find(out_name);
+    return forwarded != stage.output_names_forwarder.end()
+               ? std::string_view{forwarded->second}
+               : std::string_view{out_name};
+  };
+
+  std::unordered_set<std::string_view> all_stage_outputs;
+  for (const auto& stage : model_.config_->model.decoder.pipeline) {
+    if (stage.reset_session_idx > -1) {
+      return false;
+    }
+    for (const auto& out_name : stage.outputs) {
+      all_stage_outputs.insert(effective_stored_name(stage, out_name));
+    }
   }
 
-  first_run_ = false;
+  std::unordered_set<std::string_view> decode_outputs;
+  for (const auto& stage : model_.config_->model.decoder.pipeline) {
+    if (!stage.run_on_token_gen) {
+      continue;
+    }
+    for (const auto& in_name : stage.inputs) {
+      if (all_stage_outputs.count(in_name) > 0 && decode_outputs.count(in_name) == 0 &&
+          !is_managed_io(in_name)) {
+        return false;
+      }
+    }
+    for (const auto& out_name : stage.outputs) {
+      decode_outputs.insert(effective_stored_name(stage, out_name));
+    }
+  }
+  return true;
+}
 
-  return saved_logits.empty() ? logits_.Get() : saved_logits;
+bool DecoderOnlyPipelineState::SupportsRewind() const {
+  return pipeline_rewind_eligible_;
+}
+
+bool DecoderOnlyPipelineState::SupportsContinuousDecoding() const {
+  if (State::SupportsContinuousDecoding()) {
+    return true;
+  }
+  const auto kv_device = model_.p_device_kvcache_->GetType();
+  return (kv_device == DeviceType::QnnHtp || kv_device == DeviceType::QnnGpu) &&
+         SupportsRewind() &&
+         model_.config_->model.decoder.sliding_window->alignment == "left";
+}
+
+void DecoderOnlyPipelineState::ValidateRewindTo(size_t index) const {
+  if (!SupportsRewind()) {
+    throw std::runtime_error("RewindTo is not supported for this decoder-pipeline configuration.");
+  }
+  if (index != 0) {
+    ThrowIfRunFailed();
+  }
+  const auto* windowed_pos = dynamic_cast<const WindowedPositionInputs*>(position_inputs_.get());
+  if (!windowed_pos) {
+    throw std::runtime_error("RewindTo requires WindowedPositionInputs for windowed decoder-pipeline models.");
+  }
+  input_ids_->ValidateRewindTo(index);
+  windowed_pos->ValidateRewindTo(index);
+  static_cast<const SharedKeyValueCache&>(*key_value_cache_).ValidateRewindTo(index);
+}
+
+void DecoderOnlyPipelineState::ValidateRewindReplay() const {
+  ThrowIfRunFailed();
+  input_ids_->ValidateRewindReplay();
+  if (const auto* windowed_pos = dynamic_cast<const WindowedPositionInputs*>(position_inputs_.get())) {
+    windowed_pos->ValidateRewindReplay();
+  }
+}
+
+void DecoderOnlyPipelineState::RewindTo(size_t index) {
+  ValidateRewindTo(index);
+  ortvalue_store_.clear();
+  for (auto& pipeline_state : pipeline_states_) {
+    pipeline_state->ClearIO();
+  }
+  first_run_ = (index == 0);
+  prefill_pending_ = false;
+  prefill_valid_range_.reset();
+  prefill_row_valid_lengths_.clear();
+  if (index == 0) {
+    run_failed_ = false;
+  }
+  input_ids_->RewindTo(index);
+  position_inputs_->RewindTo(index);
+  key_value_cache_->RewindTo(index);
 }
 
 OrtValue* DecoderOnlyPipelineState::GetOutput(const char* name) {

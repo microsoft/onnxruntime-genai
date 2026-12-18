@@ -38,7 +38,11 @@ struct SpeculativeDecodingState : State {
                         DeviceSpan<int32_t> next_indices) override;
 
   bool SupportsRewind() const override;
+  bool SupportsContinuousDecoding() const override;
+  void StartTurn() override;
+  void ThrowIfUnusable() const override;
   void ValidateRewindTo(size_t index) const override;
+  void ValidateRewindReplay() const override;
   void RewindTo(size_t index) override;
   OrtValue* GetInput(const char* name) override;
   OrtValue* GetOutput(const char* name) override;
