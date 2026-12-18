@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -37,18 +38,24 @@ namespace {
 constexpr int64_t kDflash2LongKvLength = 1024;
 
 float Dflash2GammaOverride() {
-  static const float gamma = []() {
+  static const auto gamma = []() -> std::optional<float> {
     const auto value = GetEnv("ORTGENAI_DFLASH2_ADAPTIVE_GAMMA", kMaxEnvironmentVariableBytes);
-    if (!value) {
-      if (g_log.enabled && g_log.warning) {
-        Log("warning", "Could not read ORTGENAI_DFLASH2_ADAPTIVE_GAMMA; using the default DFlash2 gamma.");
-      }
-      return 0.0f;
-    }
+    if (!value) return std::nullopt;
     const float parsed = std::strtof(value->c_str(), nullptr);
     return parsed > 0.1f && parsed < 10.0f ? parsed : 0.0f;
   }();
-  return gamma;
+  if (gamma) return *gamma;
+
+  // Publish the fallback before invoking user callbacks, which may re-enter the drafter.
+  static std::atomic_flag warned{};
+  if (g_log.enabled && g_log.warning && !warned.test_and_set(std::memory_order_relaxed)) {
+    try {
+      Log("warning", "Could not read ORTGENAI_DFLASH2_ADAPTIVE_GAMMA; using the default DFlash2 gamma.");
+    } catch (...) {
+      // Diagnostics must not prevent proposals from using the cached fallback.
+    }
+  }
+  return 0.0f;
 }
 
 void WarnSnapshotFailure(const char* operation, const std::system_error& error) noexcept {
