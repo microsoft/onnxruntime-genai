@@ -1656,6 +1656,16 @@ void Qwen4GraphEngine::ConfigureActiveVerifyRows() {
     return s;
   };
   const std::string lower = to_lower(raw);
+  if (lower == "0" || lower == "off" || lower == "false") return;
+  const std::string rule_env = to_lower(GetQwen4Env("DFLASH_RULE"));
+  const bool calibrated_override = rule_env == "cal_rate" || rule_env == "cal_curve";
+  const bool selector_is_top16 = model_.config_->model.dflash2.selector_top_k == 16;
+  if (calibrated_override) {
+    plane_.RequireCapabilities(QWEN4_PLANE_CAP_DFLASH_RULE_MODE, "ORT_QWEN4_DFLASH_RULE=" + rule_env);
+    if (!selector_is_top16) {
+      throw std::runtime_error("ORT_QWEN4_DFLASH_RULE=" + rule_env + " requires DFlash2 selector_top_k=16");
+    }
+  }
   int floor_rows = 0;
   int margin = 2;
   const std::string cost_env = GetQwen4Env("VERIFY_ROW_COST");
@@ -1667,7 +1677,6 @@ void Qwen4GraphEngine::ConfigureActiveVerifyRows() {
     floor_rows = 2;
     margin = 0;
   } else {
-    if (lower == "0" || lower == "off" || lower == "false") return;
     floor_rows = std::atoi(raw.c_str());
     if (floor_rows < 2 || floor_rows >= verify_rows_) return;
   }
@@ -1679,17 +1688,23 @@ void Qwen4GraphEngine::ConfigureActiveVerifyRows() {
   }
   // A margin of verify_rows_ already lifts the cap; a larger one could only overflow the feedback sum.
   margin = std::min(margin, verify_rows_);
-  active_rows_cost_milli_ = offload_enabled ? kDefaultVerifyRowCostMilli : kDefaultFullGpuVerifyRowCostMilli;
-  active_rows_rule_mode_ = offload_enabled ? 0 : 1;  // cal_rate default on full GPU, raw_rate under MoE offload
-  const std::string rule_env = to_lower(GetQwen4Env("DFLASH_RULE"));
+  const bool calibrated_default = !offload_enabled && selector_is_top16 &&
+                                  (plane_.capabilities & QWEN4_PLANE_CAP_DFLASH_RULE_MODE) != 0;
+  active_rows_rule_mode_ = calibrated_default ? 1 : 0;
   if (rule_env == "raw_rate") {
     active_rows_rule_mode_ = 0;
-    if (!offload_enabled) active_rows_cost_milli_ = 50;
   } else if (rule_env == "cal_rate") {
     active_rows_rule_mode_ = 1;
   } else if (rule_env == "cal_curve") {
     active_rows_rule_mode_ = 2;
+  }
+  if (active_rows_rule_mode_ == 2) {
     active_rows_cost_milli_ = 1000;  // 1.0x measured full-GPU T(t)/T(2) curve
+  } else if (offload_enabled) {
+    active_rows_cost_milli_ = kDefaultVerifyRowCostMilli;
+  } else {
+    active_rows_cost_milli_ = active_rows_rule_mode_ == 1 ? kCalibratedFullGpuVerifyRowCostMilli
+                                                        : kDefaultFullGpuVerifyRowCostMilli;
   }
   if (!cost_env.empty()) {
     active_rows_cost_milli_ = std::clamp(static_cast<int>(std::atof(cost_env.c_str()) * 1000.0 + 0.5), 0, 4095);

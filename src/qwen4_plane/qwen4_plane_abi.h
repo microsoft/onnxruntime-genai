@@ -154,7 +154,10 @@ typedef int (*Qwen4PlaneDflashSelectFn)(void* stream, const void* candidates, co
                                         int top_k);
 // Extended dflash_select that passes the adaptive active-verify-row request directly as a kernel argument
 // (packed_req < 0 selects rows on device, packed_req > 0 clears control word 14 to 0, packed_req == 0 reads word 14),
-// avoiding per-round H2D memcpys.
+// avoiding per-round H2D memcpys. In either request path, bits 0..7 of the negated request carry the cap, bits 8..15
+// the floor, and bits 16..27 the per-row cost in thousandths (or the curve scale for cal_curve). The rule mode in
+// bits 28..30 is 0 for raw_rate, 1 for cal_rate, and 2 for cal_curve. Modes 1 and 2 require
+// QWEN4_PLANE_CAP_DFLASH_RULE_MODE and top_k=16.
 typedef int (*Qwen4PlaneDflashSelectReqFn)(void* stream, const void* candidates, const void* scores, void* control,
                                            int drafts, int top_k, int64_t packed_req);
 
@@ -353,6 +356,8 @@ typedef int (*Qwen4PlaneVmmUnmapPageFn)(void* page_va, size_t page_bytes, uint64
 // (QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD). A library without this bit ignores a negated request in word 14 and leaves it
 // unconsumed instead of writing the selected row count, so the host gates active-row setup on it.
 #define QWEN4_PLANE_CAP_ACTIVE_VERIFY_ROWS 0x100ull
+// dflash_select and dflash_select_req interpret request bits 28..30; older planes ignore them.
+#define QWEN4_PLANE_CAP_DFLASH_RULE_MODE 0x200ull
 
 // X(bit, name), in bit order.
 #define QWEN4_PLANE_CAPABILITIES(X)                                         \
@@ -364,7 +369,8 @@ typedef int (*Qwen4PlaneVmmUnmapPageFn)(void* page_va, size_t page_bytes, uint64
   X(QWEN4_PLANE_CAP_CTX_SLOT_STRIDE, "ctx_slot_stride")                     \
   X(QWEN4_PLANE_CAP_IQ4_NL_PLE, "iq4_nl_ple")                               \
   X(QWEN4_PLANE_CAP_Q8_0_PLE, "q8_0_ple")                                   \
-  X(QWEN4_PLANE_CAP_ACTIVE_VERIFY_ROWS, "active_verify_rows")
+  X(QWEN4_PLANE_CAP_ACTIVE_VERIFY_ROWS, "active_verify_rows")               \
+  X(QWEN4_PLANE_CAP_DFLASH_RULE_MODE, "dflash_rule_mode")
 
 #define QWEN4_PLANE_CAPABILITY_BIT_(bit, name) | (bit)
 #define QWEN4_PLANE_ALL_CAPABILITIES (0ull QWEN4_PLANE_CAPABILITIES(QWEN4_PLANE_CAPABILITY_BIT_))

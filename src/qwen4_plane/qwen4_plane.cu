@@ -3853,12 +3853,19 @@ __global__ void DflashSelect(const int32_t* candidates, const float* scores, i64
   const int rule_mode = static_cast<int>((upacked >> 28) & 0x7u);
   const float row_cost = param_milli > 0 ? 0.001f * static_cast<float>(param_milli) : 0.065f;
   const float curve_scale = param_milli > 0 ? 0.001f * static_cast<float>(param_milli) : 1.0f;
+  const int max_t = drafts + 1;
+  int floor_t = static_cast<int>((upacked >> 8) & 0xFFu);
+  int cap_t = static_cast<int>(upacked & 0xFFu);
+  if (floor_t < 2) floor_t = 2;
+  if (floor_t > max_t) floor_t = max_t;
+  if (cap_t < floor_t) cap_t = floor_t;
+  if (cap_t > max_t) cap_t = max_t;
   int previous = 0;
   const size_t width = static_cast<size_t>(top_k);
   float joint = 1.0f;
   float expected = 1.0f;
   float best_rate = (rule_mode == 2) ? 0.0f : 1.0f;
-  int score_best_t = 2;
+  int score_best_t = (rule_mode == 2) ? floor_t : 2;
   for (int step = 0; step < drafts; ++step) {
     // The flattened lattice holds drafts * top_k * top_k scores, which exceeds the int range for a large top_k.
     const float* row = scores + (static_cast<size_t>(step) * width + static_cast<size_t>(previous)) * width;
@@ -3875,23 +3882,21 @@ __global__ void DflashSelect(const int32_t* candidates, const float* scores, i64
         if (lv < min_l) min_l = lv;
         sum_exp += expf(lv - max_l);
       }
-      float p_step;
-      if (rule_mode == 2) {
-        const float p_top16 = (sum_exp > 1.0f) ? (1.0f / sum_exp) : 1.0f;
-        p_step = DflashCalibratedAccSmooth(p_top16);
-      } else {
-        // Estimate probability mass beyond top_k using the 16th-ranked logit tail density.
+      if (rule_mode != 1 && rule_mode != 2) {
+        // The raw-rate rule estimates probability mass beyond top_k using the lowest ranked logit.
         sum_exp += 5.0f * expf(min_l - max_l);
-        const float p_raw = (sum_exp > 1.0f) ? (1.0f / sum_exp) : 1.0f;
-        p_step = (rule_mode == 1) ? DflashCalibratedAcc(p_raw) : p_raw;
       }
+      const float p = (sum_exp > 1.0f) ? (1.0f / sum_exp) : 1.0f;
+      const float p_step = rule_mode == 2 ? DflashCalibratedAccSmooth(p)
+                         : rule_mode == 1 ? DflashCalibratedAcc(p)
+                                          : p;
       joint *= p_step;
       expected += joint;
       const int t = step + 2;
       if (rule_mode == 2) {
         const float rel_cost = 1.0f + curve_scale * kCurveDelta[step < 7 ? step : 6];
         const float rate = expected / rel_cost;
-        if (step == 0 || rate >= best_rate) {
+        if (t >= floor_t && t <= cap_t && rate >= best_rate) {
           best_rate = rate;
           score_best_t = t;
         }
@@ -3907,13 +3912,6 @@ __global__ void DflashSelect(const int32_t* candidates, const float* scores, i64
     previous = best;
   }
   if (raw_req < 0) {
-    const int max_t = drafts + 1;
-    int floor_t = static_cast<int>((upacked >> 8) & 0xFFu);
-    int cap_t = static_cast<int>(upacked & 0xFFu);
-    if (floor_t < 2) floor_t = 2;
-    if (floor_t > max_t) floor_t = max_t;
-    if (cap_t < floor_t) cap_t = floor_t;
-    if (cap_t > max_t) cap_t = max_t;
     int chosen = floor_t;
     if (floor_t < cap_t) {
       chosen = score_best_t;
