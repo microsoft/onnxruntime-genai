@@ -166,16 +166,17 @@ def _make_paged_attention_init_model(execution_provider, io_dtype):
     model.use_paged_attention = True
     model.ep = execution_provider
     model.io_dtype = io_dtype
-    model.extra_options = {}
-    model.attention_attrs = {"q_norm": False, "k_norm": False}
+    model.extra_options = {"num_blocks": 128}
+    model.attention_attrs = {"q_norm": False, "k_norm": False, "softcap": 0.0}
     model.matmul_attrs = {"use_lora": False}
     model.rope_attrs = {}
     model.input_names = {"position_ids": "position_ids", "attention_metadata": "attention_metadata"}
     return model
 
 
-def test_webgpu_paged_attention_accepts_fp16_and_keeps_metadata():
-    model = _make_paged_attention_init_model("webgpu", ir.DataType.FLOAT16)
+@pytest.mark.parametrize("ep", ["cuda", "webgpu", "amdgpu"])
+def test_paged_attention_accepts_fp16_and_keeps_metadata(ep):
+    model = _make_paged_attention_init_model(ep, ir.DataType.FLOAT16)
 
     model.make_attention_init(types.SimpleNamespace())
 
@@ -184,10 +185,11 @@ def test_webgpu_paged_attention_accepts_fp16_and_keeps_metadata():
 
 
 @pytest.mark.parametrize("io_dtype", [ir.DataType.FLOAT, ir.DataType.BFLOAT16])
-def test_webgpu_paged_attention_rejects_unsupported_io_dtype(io_dtype):
-    model = _make_paged_attention_init_model("webgpu", io_dtype)
+@pytest.mark.parametrize("ep,label", [("webgpu", "WebGPU"), ("amdgpu", "AMDGPU")])
+def test_paged_attention_rejects_unsupported_io_dtype(ep, label, io_dtype):
+    model = _make_paged_attention_init_model(ep, io_dtype)
 
-    with pytest.raises(NotImplementedError, match="WebGPU with FP16"):
+    with pytest.raises(NotImplementedError, match=f"{label} with FP16"):
         model.make_attention_init(types.SimpleNamespace())
 
 

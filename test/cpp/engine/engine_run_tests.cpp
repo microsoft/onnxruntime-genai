@@ -2616,6 +2616,38 @@ TEST_F(EngineRunTest, RunDoesNotReturnNullWhenCapacityDefersPendingWork) {
   EXPECT_EQ(RunOne(*engine.engine).request, request);
 }
 
+TEST_F(EngineRunTest, CancelAndCloseAtCapacityPreservesPeer) {
+  const int32_t filler = EosToken(*model_) == 5 ? 6 : 5;
+  auto engine = MakeDoublesEngine(model_, /*capacity=*/2, filler);
+  auto canceled = CreateRequestWithPrompt(engine.engine, Prompt(10));
+  auto peer = CreateRequestWithPrompt(engine.engine, Prompt(20));
+  auto replacement = CreateRequestWithPrompt(engine.engine, Prompt(30));
+
+  std::array<EngineEvent, 2> events;
+  ASSERT_EQ(engine.engine->Run(events), 2u);
+  ASSERT_TRUE(engine.cache->IsResident(canceled));
+  ASSERT_TRUE(engine.cache->IsResident(peer));
+  EXPECT_FALSE(engine.cache->IsResident(replacement));
+
+  ASSERT_TRUE(canceled->Cancel(canceled->CurrentTurnId()));
+  const auto terminal = RunOne(*engine.engine);
+  EXPECT_EQ(terminal.request, canceled);
+  EXPECT_EQ(terminal.flags, EngineEventFlagTurnFinished);
+  EXPECT_EQ(terminal.finish_reason, GenerationFinishReason::Canceled);
+  EXPECT_TRUE(engine.cache->IsResident(canceled));
+  EXPECT_EQ(RunOne(*engine.engine).request, peer);
+  EXPECT_FALSE(engine.cache->IsResident(replacement));
+  const auto peer_length = peer->ProcessedSequenceLength();
+
+  canceled->Close();
+  EXPECT_FALSE(engine.cache->IsResident(canceled));
+  ASSERT_EQ(engine.engine->Run(events), 2u);
+  EXPECT_TRUE(engine.cache->IsResident(replacement));
+  EXPECT_TRUE(engine.cache->IsResident(peer));
+  EXPECT_EQ(peer->ProcessedSequenceLength(), peer_length + 1);
+  EXPECT_EQ(engine.cache->AllocatedCount(), 2u);
+}
+
 TEST_F(EngineRunTest, RetryableExecutionFailureRollsBackAndCanRetry) {
   auto engine = MakeDoublesEngine(model_, /*capacity=*/8, /*forced_token=*/5);
   auto prompt = Prompt(10);
@@ -6497,6 +6529,35 @@ TEST_F(EngineRunTest, CommitPreparationFailureRestoresRequestStateBeforeFatal) {
   EXPECT_EQ(request->CurrentSequenceLength(), sequence_length);
   EXPECT_EQ(request->ProcessedSequenceLength(), 0);
   EXPECT_EQ(engine.cache->AllocatedCount(), 0u);
+  EXPECT_THROW(static_cast<void>(RunOne(*engine.engine)), EngineStepError);
+}
+
+TEST_F(EngineRunTest, PartialReplayPreparationFailureDoesNotPublishTokens) {
+  const int32_t filler = EosToken(*model_) == 5 ? 6 : 5;
+  auto engine = MakeDoublesEngine(model_, /*capacity=*/4, filler);
+  engine.cache->SetMaxDraftTokensPerStep(3);
+  auto request = CreateRequestWithPrompt(engine.engine, Prompt(10));
+  ASSERT_EQ(RunOne(*engine.engine).request, request);
+  const auto before = request->Snapshot();
+  const auto generated = request->TurnGeneratedTokens();
+  const auto commits = engine.cache->reservation_commit_calls;
+
+  request->SetDraftTokens(std::vector<int32_t>{11, 12, 13});
+  engine.executor->SetVerifyRowTokens({11, 12, 21, 22});
+  engine.cache->ThrowPrepareFailureOnce();
+
+  std::array<EngineEvent, 4> events;
+  ASSERT_EQ(engine.engine->Run(events), 1u);
+  EXPECT_EQ(events[0].request, request);
+  EXPECT_EQ(events[0].flags, EngineEventFlagTurnFinished | EngineEventFlagFailed);
+  EXPECT_EQ(events[0].error_code, EngineErrorCode::EngineContractFailure);
+  ASSERT_EQ(engine.cache->prefix_commits.size(), 1u);
+  EXPECT_EQ(engine.cache->prefix_commits[0].step_tokens, 4u);
+  EXPECT_EQ(engine.cache->prefix_commits[0].kept_tokens, 3u);
+  EXPECT_EQ(engine.cache->reservation_commit_calls, commits);
+  EXPECT_EQ(request->CurrentSequenceLength(), before.current_sequence_length);
+  EXPECT_EQ(request->ProcessedSequenceLength(), before.processed_sequence_length);
+  EXPECT_EQ(request->TurnGeneratedTokens(), generated);
   EXPECT_THROW(static_cast<void>(RunOne(*engine.engine)), EngineStepError);
 }
 

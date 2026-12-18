@@ -17,6 +17,7 @@
 #include "engine/prefix_cache.h"
 #include "dflash2_drafter.h"
 #include "engine_test_helpers.h"
+#include "ep/amdgpu/interface.h"
 #include "models/model_state_manifest.h"
 #include "models/session_options.h"
 #include "models/utils.h"
@@ -3478,6 +3479,60 @@ TEST_F(FixedStatePoolTest, DeferredReplayFailurePoisonsPool) {
   ASSERT_EQ(actual.size_bytes(), sizeof(replayed));
   EXPECT_EQ(std::memcmp(actual.data(), replayed.data(), sizeof(replayed)), 0);
   EXPECT_THROW(pool.Reserve(One(kRequestA, 5)), std::logic_error);
+}
+
+TEST(AmdgpuFixedStatePoolTest, GatedDeltaNetReplayMatchesHostAtEveryPartialLength) {
+  const auto package = GetEnv("AMDGPU_DFLASH2_MODEL_DIR");
+  if (package.empty()) GTEST_SKIP();
+  auto model = CreateModel(GetOrtEnv(), package.c_str());
+  auto& device = *model->p_device_kvcache_;
+  ASSERT_EQ(device.GetType(), DeviceType::AMDGPU);
+  auto session = CreateAMDGPUReplaySession(*model->session_options_);
+
+  constexpr size_t width = 128, heads = 4, key_heads = 2, capacity = 7;
+  constexpr size_t state_size = heads * width * width;
+  constexpr size_t decay_size = capacity * heads;
+  constexpr size_t key_size = capacity * key_heads * width;
+  constexpr size_t delta_size = capacity * heads * width;
+  std::vector<float> initial(state_size, 0.125f);
+  std::vector<float> capsule(decay_size + key_size + delta_size);
+  std::fill_n(capsule.begin(), decay_size, 0.75f);
+  for (size_t index = decay_size; index < capsule.size(); ++index) {
+    capsule[index] = static_cast<float>(static_cast<int>(index % 17) - 8) / 64;
+  }
+  auto source = device.Allocate<float>(state_size);
+  auto destination = device.Allocate<float>(state_size);
+  auto updates = device.Allocate<float>(capsule.size());
+  source.CopyFromCpu(initial);
+  updates.CopyFromCpu(capsule);
+  const auto describe = [&](auto source_bytes, auto destination_bytes, auto capsule_bytes, uint32_t kept) {
+    StateUpdateReplayDesc descriptor{};
+    descriptor.kind = StateUpdateReplayKind::GatedDeltaNet;
+    descriptor.source_state = source_bytes;
+    descriptor.destination_state = destination_bytes;
+    descriptor.decay = capsule_bytes.subspan(0, decay_size * sizeof(float));
+    descriptor.key = capsule_bytes.subspan(decay_size * sizeof(float), key_size * sizeof(float));
+    descriptor.delta = capsule_bytes.subspan((decay_size + key_size) * sizeof(float), delta_size * sizeof(float));
+    descriptor.channel_count = heads;
+    descriptor.state_width = descriptor.key_width = width;
+    descriptor.key_head_count = key_heads;
+    descriptor.capacity = capacity;
+    descriptor.kept_count = kept;
+    descriptor.element_size = sizeof(float);
+    return descriptor;
+  };
+  std::vector<float> expected(state_size);
+  for (uint32_t kept = 1; kept < capacity; ++kept) {
+    SCOPED_TRACE(kept);
+    const auto host = describe(HostReplayBytes(initial), HostReplayBytes(expected), HostReplayBytes(capsule), kept);
+    GetDeviceInterface(DeviceType::CPU)->ReplayStateUpdates(&host, 1);
+    const auto hip = describe(ReplayBytes(source), ReplayBytes(destination), ReplayBytes(updates), kept);
+    ReplayAMDGPUStateUpdates(device, session.get(), std::span{&hip, 1});
+    const auto actual = destination.CopyDeviceToCpu();
+    for (size_t index = 0; index < state_size; ++index) {
+      ASSERT_NEAR(actual[index], expected[index], 1e-6f) << "state element " << index;
+    }
+  }
 }
 
 void RunDeviceCompactPartialAcceptanceReplay(

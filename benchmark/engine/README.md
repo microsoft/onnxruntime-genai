@@ -116,6 +116,8 @@ child benchmark output is opt-in with `--verbose`.
 The `configs/` directory contains the complete matrix in `config.json`, individual scenario
 matrices in `decode-baseline.json`, `long-prefill.json`, `mixed-workload.json`,
 `capacity-pressure.json`, and `continuation.json`, and a smoke test in `smoke-test.json`.
+`qwen3.8-27b-amdgpu-dflash2-4k.json` and `qwen3.8-27b-amdgpu-dflash2-32k.json` run Qwen3.8-27B
+INT4 with DFlash2 on the AMDGPU EP; update their `model_path` values to your exported models.
 `decode-baseline-forced-generation.json` is a `decode_baseline` matrix that sets
 `force_generation_tokens`, so every request generates exactly `generation_tokens`. It is not part
 of `config.json`.
@@ -145,11 +147,24 @@ Each config is a list of scenario entries:
 | `execution_provider` | e.g. `cuda`. |
 | `execution_provider_library` | Path to the provider plugin. Required for `cuda`, registered once per process. |
 | `generation_tokens` | Tokens generated per request. |
+| `force_fixed_generation_length` | For `decode_baseline`, request exactly `generation_tokens`, suppressing early EOS. Defaults to false; requires a backend that supports minimum generated tokens. |
+| `require_speculation` | For `long_prefill`, require speculative work and no DFlash2 failures or disables on every run, including warmup. Defaults to false for target-only runs. |
 | `force_generation_tokens` | Optional, default `false`. `decode_baseline` only. When `true`, each turn sets a minimum of `generation_tokens` generated tokens, so an end-of-sequence token cannot end a request early. Without it, a request that finishes early fails the run. The execution backend must support a per-turn minimum; otherwise the turn is rejected. |
 
-`long_prefill` and `mixed_workload` truncate a RULER prompt that would leave no room for generation
-within the model-configured session limit, reporting both requested and actual token counts.
+`decode_baseline`, `long_prefill`, and `mixed_workload` truncate a RULER prompt that would leave no
+room for generation within the model-configured session limit, reporting both requested and actual
+token counts.
 `capacity_pressure` does not truncate; over-ceiling prompts are reported as rejected admissions.
+
+For `long_prefill`, TTFT starts after `BeginTurn` and ends at the first token event. Decode TPS
+excludes that first token and uses the time between the first and last token events.
+`speculative_stats_per_run` reports counter deltas for measured requests, excluding warmup.
+
+For `decode_baseline`, `scenario_metrics.decode_tps` is a per-request, decode-only rate: generated
+tokens after the first divided by the time from the first to the last token event. `decode_ms` and
+`decode_token_counts` provide the corresponding intervals and counts; a request with fewer than two
+generated tokens has a null rate. Arrays are ordered by measured run, then request. The existing
+`tokens_per_s` metric is end-to-end throughput including prefill and is not decode-only throughput.
 
 `mixed_workload` runs one long-prefill request alongside active decode requests. The full and
 focused matrices request a 128K prefill at concurrency 4 and 8; the prompt is capped to leave room

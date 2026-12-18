@@ -195,6 +195,10 @@ class Model:
             "dml": {
                 "enable_graph_capture": "1" if extra_options.get("enable_dml_graph", True) else "0"
             },
+            "amdgpu": {
+                "profile": "hip",
+                "enable_graph_capture": "0",
+            },
             "webgpu": {
                 "enableGraphCapture": "1" if extra_options.get("enable_webgpu_graph", False) else "0",
                 "validationMode": "disabled" if extra_options.get("enable_webgpu_graph", False) else "basic",
@@ -764,6 +768,7 @@ class Model:
             ("cuda", ir.DataType.FLOAT16),
             ("cuda", ir.DataType.BFLOAT16),
             ("dml", ir.DataType.FLOAT16),
+            ("amdgpu", ir.DataType.FLOAT16),
             ("webgpu", ir.DataType.FLOAT16),
             ("webgpu", ir.DataType.FLOAT),
             ("trt-rtx", ir.DataType.FLOAT16),
@@ -812,12 +817,17 @@ class Model:
             ("cuda", ir.DataType.FLOAT16),
             ("cuda", ir.DataType.BFLOAT16),
             ("webgpu", ir.DataType.FLOAT16),
+            ("amdgpu", ir.DataType.FLOAT16),
         }
         if (self.ep, self.io_dtype) not in valid_paged_configurations:
             raise NotImplementedError(
-                "PagedAttention (use_paged_attention=true) requires CUDA with FP16/BF16 or WebGPU "
-                f"with FP16, not ({self.ep}, {self.io_dtype})."
+                "PagedAttention (use_paged_attention=true) requires CUDA with FP16/BF16, WebGPU with FP16, "
+                f"or AMDGPU with FP16, not ({self.ep}, {self.io_dtype})."
             )
+        if self.ep == "amdgpu":
+            self.validate_amdgpu_paged_block_count()
+            if self.attention_attrs["softcap"] != 0:
+                raise NotImplementedError("AMDGPU paged attention does not support nonzero softcap.")
         block_size = int(self.extra_options.get("paged_block_size", 256))
         self.attention_attrs["paged_block_size"] = block_size
         if "multi_cache" in self.rope_attrs and self.original_context_length % block_size != 0:
@@ -1372,8 +1382,14 @@ class Model:
             # instead of running one at a time.
             genai_config["search"]["chunk_size"] = int(self.extra_options["paged_chunk_size"])
 
+    def validate_amdgpu_paged_block_count(self):
+        if int(self.extra_options.get("num_blocks", 0)) <= 0:
+            raise ValueError("AMDGPU paged export requires an explicit positive num_blocks.")
+
     def make_paged_engine_config(self, genai_config):
         if self.use_paged_attention:
+            if self.ep == "amdgpu":
+                self.validate_amdgpu_paged_block_count()
             dynamic_batching = {
                 "block_size": self.attention_attrs["paged_block_size"],
                 "max_batch_size": int(self.extra_options.get("max_batch_size", 100)),
@@ -1543,7 +1559,7 @@ class Model:
         self.make_paged_window_config(genai_config)
 
         if self.ep != "cpu":
-            ep_name = self.ep.replace("trt-rtx", "NvTensorRtRtx")
+            ep_name = {"trt-rtx": "NvTensorRtRtx", "amdgpu": "AMDGPU"}.get(self.ep, self.ep)
             ep_options = {ep_name: self.ep_attrs[self.ep]}
             genai_config["model"]["decoder"]["session_options"]["provider_options"].append(ep_options)
 
@@ -5196,6 +5212,23 @@ class Model:
         # PagedAttention derives the cache element type from the tensor itself, so unlike
         # GroupQueryAttention it has no `kv_cache_bit_width` attribute.
         attributes = self.get_attention_op_attributes(**kwargs)
+        if self.ep == "amdgpu":
+            separate = bool(inputs[1] or inputs[2])
+            if (
+                self.head_size != (256 if separate else 64)
+                or not 0 < self.num_kv_heads <= self.num_attn_heads <= 65535
+                or self.num_attn_heads % self.num_kv_heads != 0
+                or attributes["local_window_size"] not in (None, -1)
+                or bool(attributes["do_rotary"]) == separate
+                or attributes["rotary_interleaved"]
+                or kwargs.get("sinks")
+                or q_norm_weight
+                or k_norm_weight
+            ):
+                raise NotImplementedError(
+                    "AMDGPU HIP PagedAttention export supports optimized Qwen FP16 target layouts only; "
+                    "generic HIP FP16 targets, including local-window attention, are outside this exporter scope."
+                )
         if self.kv_cache_attrs.get("bit_width", 0) == 4:
             attributes.update(k_cache_dtype="int4", v_cache_dtype="int4")
         rotation = self.kv_cache_attrs.get("rotation", "NONE")

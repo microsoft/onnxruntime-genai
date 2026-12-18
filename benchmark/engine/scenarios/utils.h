@@ -38,6 +38,8 @@ struct ScenarioConfig {
   int generation_tokens{kDefaultGenerationTokens};
   int warmup_runs{kDefaultWarmupRuns};
   int measured_runs{kDefaultMeasuredRuns};
+  bool force_fixed_generation_length{false};
+  bool require_speculation{false};
   // Sets a per-turn minimum of generation_tokens so end-of-sequence cannot end a request early.
   bool force_generation_tokens{false};
 };

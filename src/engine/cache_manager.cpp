@@ -435,6 +435,10 @@ PagedCacheManager::PagedCacheManager(std::shared_ptr<Model> model,
                                      size_t optional_draft_checkpoint_bytes)
     : CacheManager(model),
       params_(std::make_shared<GeneratorParams>(*model_)) {
+  if (model_->p_device_kvcache_->GetType() == DeviceType::AMDGPU &&
+      model_->config_->engine.dynamic_batching->num_blocks.value_or(0) == 0) {
+    throw std::invalid_argument("AMDGPU paged Engine requires an explicit positive num_blocks.");
+  }
   // The paged cache resolves its own paged_kv group. The fixed pool is created only when the
   // decoder manifest declares fixed state groups, so a dense paged model owns no pool and
   // the composite path degrades to paged-only. Its capacity matches the paged batch limit so paged
