@@ -1130,7 +1130,9 @@ void Generator::ComputeLogits(DeviceSpan<int32_t> next_tokens) {
     while (PaddedInputIdsSize(ff_tokens.size()) > static_cast<size_t>(room))
       ff_tokens.pop_back();
     if (!ff_tokens.empty()) {
-      // process fast-forward tokens
+      // process fast-forward tokens; invalidate pre-fast-forward cached logits before committing
+      // forced tokens so a failure in fast-forward never leaves stale logits marked valid.
+      computed_logits_ = false;
       std::span<int32_t> forced_tokens_span{ff_tokens};
       auto forced_tokens = AllocateInputIdsOnDevice(forced_tokens_span);
       search_->AppendTokens(forced_tokens);
@@ -1242,11 +1244,13 @@ bool Generator::IsSessionTerminated() const {
 void Generator::SetLogits(DeviceSpan<float> logits) {
   if (model_->config_->model.type == "nemotron_bolt")
     throw std::runtime_error("nemotron_bolt: SetLogits is unsupported");
+  state_->ThrowIfUnusable();
   search_->SetLogits(logits);
   computed_logits_ = true;
 }
 
 void Generator::PrepareForSetLogits() {
+  state_->ThrowIfUnusable();
   strategy_->PrepareForSetLogits(*this);
 }
 
@@ -1304,6 +1308,8 @@ void Generator::RewindToLength(size_t new_length) {
   const size_t current_length = search_->GetSequenceLength();
   if (new_length > current_length)
     throw std::runtime_error("Cannot rewind to a length greater than the current sequence length");
+  if (new_length != 0)
+    state_->ThrowIfUnusable();
   if (new_length == current_length)
     return;
   size_t batch_size = search_->params_->search.batch_size;

@@ -633,6 +633,61 @@ TEST(KvCacheTests, CacheOnlyWindowedKvHandlesShortPromptAcrossGeneratorAndPipeli
   verify_cache_only(/*use_pipeline=*/true);
 }
 
+TEST(KvCacheTests, GuidanceFastForwardFailureClearsCachedLogitsAndRequiresFullRewind) {
+  Generators::test::ScopedPipelineModelDir model_dir;
+  auto model = Generators::CreateModel(Generators::GetOrtEnv(), model_dir.path.string().c_str());
+  auto params = Generators::CreateGeneratorParams(*model);
+
+  struct FailingFastForwardProcessor final : Generators::ConstrainedLogitsProcessor {
+    Generators::Generator* generator{nullptr};
+    bool fail_next_ff{true};
+    bool emit_ff{true};
+    void CommitTokens(std::span<int32_t>) override {}
+    void ProcessLogits(Generators::DeviceSpan<float>) override {}
+    bool AllowsOnlyTokens(size_t, std::span<const int>) override { return false; }
+    void Reset() override {
+      fail_next_ff = false;
+      emit_ff = true;
+    }
+    std::vector<int32_t> GetFFTokens(size_t) override {
+      if (!emit_ff) {
+        return {};
+      }
+      emit_ff = false;
+      if (fail_next_ff) {
+        fail_next_ff = false;
+        generator->SetRuntimeOption("terminate_session", "1");
+      }
+      return {5, 6};
+    }
+    std::unique_ptr<Generators::ConstrainedLogitsProcessor> Clone() const override {
+      return std::make_unique<FailingFastForwardProcessor>(*this);
+    }
+  };
+
+  auto ff_gen = Generators::CreateGenerator(*model, *params);
+  auto processor = std::make_unique<FailingFastForwardProcessor>();
+  processor->generator = ff_gen.get();
+  ff_gen->guidance_logits_processor_ = std::move(processor);
+
+  const std::vector<int32_t> prompt{2, 4, 6};
+  ff_gen->AppendTokens(prompt);
+  ff_gen->GenerateNextToken();  // Next ComputeLogits runs sampled token (sets logits), then fails on ff_tokens {5, 6}.
+  EXPECT_THROW(ff_gen->GetLogits(), std::runtime_error);
+  ff_gen->SetRuntimeOption("terminate_session", "0");
+
+  EXPECT_FALSE(ff_gen->computed_logits_);
+  EXPECT_THROW(ff_gen->GetLogits(), std::runtime_error);
+  EXPECT_THROW(ff_gen->GenerateNextToken(), std::runtime_error);
+  EXPECT_THROW(ff_gen->RewindToLength(ff_gen->TokenCount()), std::runtime_error);
+  EXPECT_THROW(ff_gen->RewindToLength(1), std::runtime_error);
+
+  ASSERT_NO_THROW(ff_gen->RewindToLength(0));
+  ff_gen->AppendTokens(prompt);
+  ff_gen->GenerateNextToken();
+  EXPECT_NO_THROW(ff_gen->GetLogits());
+}
+
 TEST(KvCacheTests, StorageSupportsAdditionalFixedWidthTypes) {
   EXPECT_EQ(Ort::SizeOf(ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16), sizeof(uint16_t));
   EXPECT_EQ(Ort::SizeOf(ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E5M2), sizeof(uint8_t));

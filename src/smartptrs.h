@@ -304,7 +304,7 @@ struct TableRowCompactionDesc {
 // Version 31: Config::Model::Decoder::Inputs gained deferred state-update input names.
 // Version 32: Sequences gained encoder/decoder prompt boundary tracking, changing Search's layout.
 // Version 33: UBTree speculative tree support (StateUpdateReplayDesc accepted_indices, CompactTableRows, Config).
-// Version 34: State gained SupportsContinuousDecoding and ValidateRewindReplay virtual methods.
+// Version 34: State gained SupportsContinuousDecoding, ValidateRewindReplay, and ThrowIfUnusable virtual methods.
 inline constexpr uint32_t kDeviceInterfaceVersion = 34;
 
 // Dedicated (device-local) memory of a GPU whose combined memory also counts shared system memory, such as a WDDM GPU

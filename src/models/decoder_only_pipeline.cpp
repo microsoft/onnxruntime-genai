@@ -608,6 +608,10 @@ void DecoderOnlyPipelineState::StartTurn() {
   ThrowIfRunFailed();
 }
 
+void DecoderOnlyPipelineState::ThrowIfUnusable() const {
+  ThrowIfRunFailed();
+}
+
 void DecoderOnlyPipelineState::ThrowIfRunFailed() const {
   if (run_failed_) {
     throw std::runtime_error(

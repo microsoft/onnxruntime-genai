@@ -64,6 +64,7 @@ struct DecoderOnlyPipelineState : State {
 
   void SetExtraInputs(const std::vector<ExtraInput>& extra_inputs) override;
   void StartTurn() override;
+  void ThrowIfUnusable() const override;
   bool SupportsExplicitPrefillLengths() const override;
   bool SupportsRewind() const override;
   bool SupportsContinuousDecoding() const override;

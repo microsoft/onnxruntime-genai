@@ -180,6 +180,16 @@ bool SpeculativeDecodingState::SupportsContinuousDecoding() const {
   return draft_state_->SupportsContinuousDecoding() && target_state_->SupportsContinuousDecoding();
 }
 
+void SpeculativeDecodingState::StartTurn() {
+  target_state_->StartTurn();
+  draft_state_->StartTurn();
+}
+
+void SpeculativeDecodingState::ThrowIfUnusable() const {
+  target_state_->ThrowIfUnusable();
+  draft_state_->ThrowIfUnusable();
+}
+
 void SpeculativeDecodingState::ValidateRewindTo(size_t index) const {
   target_state_->ValidateRewindTo(index);
   draft_state_->ValidateRewindTo(index);

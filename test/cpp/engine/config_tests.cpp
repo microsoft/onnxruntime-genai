@@ -2183,6 +2183,155 @@ TEST(ConfigTest, PipelineOverlayMergesByModelId) {
   ExpectPipelineOverlayMerged(config.model.vision.pipeline);
 }
 
+TEST(ConfigTest, SlidingWindowOverlayPreservesOmittedFields) {
+  Config config;
+  OverlayConfig(config, R"({
+    "model": {
+      "decoder": {
+        "sliding_window": {
+          "window_size": 256,
+          "pad_value": 199999,
+          "alignment": "right",
+          "slide_key_value_cache": false,
+          "slide_inputs": true,
+          "cache_slack": 16,
+          "layers": [0, 2]
+        }
+      }
+    }
+  })");
+
+  OverlayConfig(config, R"({
+    "model": {
+      "decoder": {
+        "sliding_window": {
+          "window_size": 64,
+          "alignment": "left"
+        }
+      }
+    }
+  })");
+
+  ASSERT_TRUE(config.model.decoder.sliding_window.has_value());
+  const auto& sw = *config.model.decoder.sliding_window;
+  EXPECT_EQ(sw.window_size, 64);
+  EXPECT_EQ(sw.pad_value, 199999);
+  EXPECT_EQ(sw.alignment, "left");
+  EXPECT_FALSE(sw.slide_key_value_cache);
+  EXPECT_TRUE(sw.slide_inputs);
+  EXPECT_EQ(sw.cache_slack, 16);
+  EXPECT_EQ(sw.layers, (std::vector<int>{0, 2}));
+}
+
+TEST(ConfigTest, SlidingWindowLayersOverlayReplacesExistingLayers) {
+  Config config;
+  OverlayConfig(config, R"({
+    "model": {
+      "decoder": {
+        "sliding_window": {
+          "window_size": 256,
+          "pad_value": 199999,
+          "layers": [0, 2]
+        }
+      }
+    }
+  })");
+
+  OverlayConfig(config, R"({
+    "model": {
+      "decoder": {
+        "sliding_window": {
+          "layers": [1, 3]
+        }
+      }
+    }
+  })");
+  ASSERT_TRUE(config.model.decoder.sliding_window.has_value());
+  EXPECT_EQ(config.model.decoder.sliding_window->pad_value, 199999);
+  EXPECT_EQ(config.model.decoder.sliding_window->layers, (std::vector<int>{1, 3}));
+
+  OverlayConfig(config, R"({
+    "model": {
+      "decoder": {
+        "sliding_window": {
+          "layers": []
+        }
+      }
+    }
+  })");
+  EXPECT_TRUE(config.model.decoder.sliding_window->layers.empty());
+}
+
+TEST(ConfigTest, PipelineStageArrayOverlayReplacesInputsAndOutputs) {
+  Config config;
+  OverlayConfig(config, R"({
+    "model": {
+      "decoder": {
+        "pipeline": [{
+          "context_0": {
+            "filename": "context_0.onnx",
+            "inputs": ["input_hidden_states", "last_valid_token_mask", "past_seq_len"],
+            "outputs": ["output_hidden_states", "present.0.key"]
+          }
+        }]
+      },
+      "vision": {
+        "pipeline": [{
+          "patch_embed": {
+            "filename": "patch_embed.onnx",
+            "inputs": ["pixel_values", "image_sizes"],
+            "outputs": ["patch_features"]
+          }
+        }]
+      }
+    }
+  })");
+
+  OverlayConfig(config, R"({
+    "model": {
+      "decoder": {
+        "pipeline": {
+          "context_0": {
+            "filename": "context_64.onnx",
+            "inputs": ["input_hidden_states", "past_seq_len"]
+          }
+        }
+      },
+      "vision": {
+        "pipeline": {
+          "patch_embed": {
+            "outputs": ["merged_features"]
+          }
+        }
+      }
+    }
+  })");
+
+  ASSERT_EQ(config.model.decoder.pipeline.size(), 1u);
+  EXPECT_EQ(config.model.decoder.pipeline[0].filename, "context_64.onnx");
+  EXPECT_EQ(config.model.decoder.pipeline[0].inputs,
+            (std::vector<std::string>{"input_hidden_states", "past_seq_len"}));
+  EXPECT_EQ(config.model.decoder.pipeline[0].outputs,
+            (std::vector<std::string>{"output_hidden_states", "present.0.key"}));
+
+  ASSERT_EQ(config.model.vision.pipeline.size(), 1u);
+  EXPECT_EQ(config.model.vision.pipeline[0].filename, "patch_embed.onnx");
+  EXPECT_EQ(config.model.vision.pipeline[0].inputs,
+            (std::vector<std::string>{"pixel_values", "image_sizes"}));
+  EXPECT_EQ(config.model.vision.pipeline[0].outputs,
+            (std::vector<std::string>{"merged_features"}));
+
+  OverlayConfig(config, R"({
+    "model": {
+      "decoder": {"pipeline": {"context_0": {"outputs": ["logits_only"]}}},
+      "vision": {"pipeline": {"patch_embed": {"inputs": []}}}
+    }
+  })");
+  EXPECT_EQ(config.model.decoder.pipeline[0].outputs,
+            (std::vector<std::string>{"logits_only"}));
+  EXPECT_TRUE(config.model.vision.pipeline[0].inputs.empty());
+}
+
 TEST(ConfigTest, ParsesNemotronParseFixture) {
   const auto config_path = fs::path{__FILE__}.parent_path().parent_path().parent_path() / "configs" / "nemotron-parse";
   Config config{config_path, std::string_view{}};
