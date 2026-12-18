@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -39,7 +40,12 @@ struct MultiModalLanguageModel : Model {
   std::unique_ptr<State> CreateState(DeviceSpan<int32_t> sequence_lengths, const GeneratorParams& params) const override;
   OrtSession* GetVisionSession() const override { return vision_session_.get(); }
 
-  std::unique_ptr<OrtSession> vision_session_;     // pixel_values, [image_attention_mask], image_sizes -> image_features
+  std::unique_ptr<OrtSession> vision_session_;  // pixel_values, [image_attention_mask], image_sizes -> image_features
+
+  // The video encoder, created on first use from model.vision.video_filename. It shares the vision
+  // session's options and I/O names; only the patch embedder behind pixel_values differs.
+  OrtSession& GetVideoVisionSession() const;
+
   std::unique_ptr<OrtSession> speech_session_;     // audio_embeds, audio_sizes, audio_projection_mode -> audio_features
   std::unique_ptr<OrtSession> embedding_session_;  // input_ids, image_features, audio_features -> inputs_embeds
   std::unique_ptr<OrtSession> engram_session_;     // input_ids, token history -> engram_embeddings
@@ -62,6 +68,11 @@ struct MultiModalLanguageModel : Model {
   DeviceInterface* vision_device_{};
   DeviceInterface* speech_device_{};
   DeviceInterface* embedding_device_{};
+
+ private:
+  OrtEnv* ort_env_{};
+  mutable std::once_flag video_vision_once_;
+  mutable std::unique_ptr<OrtSession> video_vision_session_;
 };
 
 // Base VisionState: runs vision.onnx with a single State::Run() call.
@@ -82,6 +93,19 @@ struct VisionState : State {
   int64_t num_images_{};
   ExtraInputs extra_inputs_{*this};  // Model inputs
   std::unique_ptr<MultiModalFeatures> image_features_;
+};
+
+// NemotronOmniVisionState: one encoder run per image / video tubelet.
+//
+// The RADIO ViT export is traced for batch 1 and a single patch grid, so the processor stacks the
+// images (or the temporal patches of a video) into one [N, C, H, W] tensor and this state runs the
+// encoder N times on [1, C, H, W] slices, writing each result one after another into the
+// contiguous [total_tokens, hidden] feature buffer the embedding model reads. C = 3 selects the
+// image encoder; C = 2 * 3 (two frames stacked into channels) selects the video encoder.
+struct NemotronOmniVisionState : VisionState {
+  using VisionState::VisionState;  // inherit constructor
+
+  DeviceSpan<float> Run(int current_length, DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> next_indices = {}) override;
 };
 
 // Factory: pick the right VisionState subclass based on model type.
