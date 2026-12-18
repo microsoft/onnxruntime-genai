@@ -4,7 +4,9 @@
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cfloat>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
@@ -13,6 +15,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include "filesystem.h"
 #include "generator/generators.h"
 #include "models/marian_shortlist.h"
 #include "search.h"
@@ -174,11 +177,16 @@ TEST(MarianShortlistTests, PerBatchRowExtraEvaluationIsolatesRowsAndReusesScratc
   // Token 4: block 0 w31 = +7 (0xF8), scale = 2.0, bias = 1.0
   head.weight_q4[4 * 32 + 15] = 0xF8;
   head.scales = {
-      1.0f, 1.0f,
-      0.5f, 1.0f,
-      1.0f, 1.0f,
-      1.0f, 1.5f,
-      2.0f, 1.0f,
+      1.0f,
+      1.0f,
+      0.5f,
+      1.0f,
+      1.0f,
+      1.0f,
+      1.0f,
+      1.5f,
+      2.0f,
+      1.0f,
   };
   head.bias = {0.0f, 0.25f, 0.0f, -0.5f, 1.0f};
 
@@ -187,12 +195,12 @@ TEST(MarianShortlistTests, PerBatchRowExtraEvaluationIsolatesRowsAndReusesScratc
   // Row 1 has NO extra tokens {}
   // Row 2 has extra tokens {3, 4}
   std::vector<float> hidden(3 * 64, 0.0f);
-  hidden[0 * 64 + 0] = 4.0f;       // Row 0 blk 0 idx 0 = 4.0 -> tok 1 = 4.0 * 3 * 0.5 + 0.25 = 6.25
-  hidden[0 * 64 + 33] = 10.0f;     // Would score tok 3 if leaked! Must stay -100.0 on Row 0.
-  hidden[1 * 64 + 0] = 8.0f;       // Row 1 has empty extra list -> all tokens must stay -100.0.
-  hidden[2 * 64 + 0] = 8.0f;       // Would score tok 1 if leaked! Must stay -100.0 on Row 2.
-  hidden[2 * 64 + 33] = 2.0f;      // Row 2 blk 1 idx 1 = 2.0 -> tok 3 = 2.0 * (-2) * 1.5 - 0.5 = -6.5
-  hidden[2 * 64 + 31] = -3.0f;     // Row 2 blk 0 idx 31 = -3.0 -> tok 4 = (-3.0) * 7 * 2.0 + 1.0 = -41.0
+  hidden[0 * 64 + 0] = 4.0f;    // Row 0 blk 0 idx 0 = 4.0 -> tok 1 = 4.0 * 3 * 0.5 + 0.25 = 6.25
+  hidden[0 * 64 + 33] = 10.0f;  // Would score tok 3 if leaked! Must stay -100.0 on Row 0.
+  hidden[1 * 64 + 0] = 8.0f;    // Row 1 has empty extra list -> all tokens must stay -100.0.
+  hidden[2 * 64 + 0] = 8.0f;    // Would score tok 1 if leaked! Must stay -100.0 on Row 2.
+  hidden[2 * 64 + 33] = 2.0f;   // Row 2 blk 1 idx 1 = 2.0 -> tok 3 = 2.0 * (-2) * 1.5 - 0.5 = -6.5
+  hidden[2 * 64 + 31] = -3.0f;  // Row 2 blk 0 idx 31 = -3.0 -> tok 4 = (-3.0) * 7 * 2.0 + 1.0 = -41.0
 
   const std::vector<int32_t> flat_ids = {1, 3, 4};
   const std::vector<size_t> row_offsets = {0, 1, 1, 3};
@@ -498,15 +506,30 @@ std::vector<uint8_t> PbModel(const std::vector<uint8_t>& graph, bool include_ms_
 
 struct ScopedTempDir {
   std::filesystem::path path;
-  explicit ScopedTempDir(std::string_view name) {
-    path = std::filesystem::temp_directory_path() / std::string(name);
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-    std::filesystem::create_directories(path);
+  explicit ScopedTempDir(std::string_view prefix_utf8) {
+    static std::atomic<uint64_t> counter{0};
+    const auto base = std::filesystem::temp_directory_path();
+    const auto tick = static_cast<uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    for (uint32_t attempt = 0; attempt < 1024; ++attempt) {
+      const uint64_t seq = counter.fetch_add(1, std::memory_order_relaxed);
+      const std::string leaf_utf8 =
+          std::string(prefix_utf8) + "_" + std::to_string(tick) + "_" + std::to_string(seq);
+      const fs::path leaf_fs(leaf_utf8);
+      const auto candidate = base / std::filesystem::path(leaf_fs.c_str());
+      std::error_code ec;
+      if (std::filesystem::create_directories(candidate, ec) && !ec) {
+        path = candidate;
+        return;
+      }
+    }
+    throw std::runtime_error("ScopedTempDir failed to create a unique directory");
   }
   ~ScopedTempDir() {
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
+    if (!path.empty()) {
+      std::error_code ec;
+      std::filesystem::remove_all(path, ec);
+    }
   }
 };
 
@@ -516,7 +539,8 @@ void WriteBinary(const std::filesystem::path& p, const void* data, size_t len) {
 }
 
 TEST(MarianShortlistTests, BatchedMarianGeneratorIsolatesPerRowSourceCopyTokens) {
-  ScopedTempDir dir("oga_marian_shortlist_batch_test");
+  // Include a non-ASCII UTF-8 character (é = 0xC3 0xA9) to verify Windows UTF-16 <-> UTF-8 model path loading.
+  ScopedTempDir dir("oga_marian_shortlist_batch_test_\xC3\xA9");
 
   // 1. Build minimal encoder.onnx: Cast(input_ids -> float) -> Unsqueeze(axis=2) -> Add(zero_32) -> encoder_outputs
   {
@@ -645,7 +669,8 @@ TEST(MarianShortlistTests, BatchedMarianGeneratorIsolatesPerRowSourceCopyTokens)
   })";
   WriteBinary(dir.path / "vocab_shortlist.json", shortlist_cfg.data(), shortlist_cfg.size());
 
-  auto model = CreateModel(GetOrtEnv(), dir.path.string().c_str());
+  const std::string model_dir_utf8 = fs::path{dir.path.native()}.string();
+  auto model = CreateModel(GetOrtEnv(), model_dir_utf8.c_str());
 
   // Mixed batch: Row 0 contains out-of-shortlist token 5; Row 1 contains only shortlisted token 3.
   // Row 0 must copy token 5 (+50), while Row 1 must stay isolated and emit token 3 (+10).
