@@ -228,15 +228,25 @@ std::shared_ptr<const GuidanceTokenizerAsset> CreateTokenizerAsset(
     const Model& model, const GeneratorParams& params) {
   auto tokenizer = model.CreateTokenizer();
 
-  const fs::path tokenizer_dir = params.config.ResolvePath(params.config.model.tokenizer_dir);
-  const fs::path json_path = tokenizer_dir / GuidanceLogitsProcessor::kDefaultVocabFile;
-  std::ifstream json_file(json_path.string(), std::ios::binary);
-  if (!json_file) {
-    throw std::runtime_error("Unable to open guidance tokenizer data: " + json_path.string());
+  std::string disk_json_data;
+  const std::string* json_data = nullptr;
+  if (params.config.memory_assets_only_) {
+    if (!params.config.tokenizer_memory_data_) {
+      throw std::runtime_error("Memory asset bundle is missing tokenizer data.");
+    }
+    json_data = &params.config.tokenizer_memory_data_->tokenizer_json;
+  } else {
+    const fs::path tokenizer_dir = params.config.ResolvePath(params.config.model.tokenizer_dir);
+    const fs::path json_path = tokenizer_dir / GuidanceLogitsProcessor::kDefaultVocabFile;
+    std::ifstream json_file(json_path.string(), std::ios::binary);
+    if (!json_file) {
+      throw std::runtime_error("Unable to open guidance tokenizer data: " + json_path.string());
+    }
+    std::stringstream json_buffer;
+    json_buffer << json_file.rdbuf();
+    disk_json_data = json_buffer.str();
+    json_data = &disk_json_data;
   }
-  std::stringstream json_buffer;
-  json_buffer << json_file.rdbuf();
-  const std::string json_data = json_buffer.str();
 
   auto tokenize_data = std::make_shared<TokenizeData>();
   tokenize_data->tokenizer = tokenizer;
@@ -261,7 +271,7 @@ std::shared_ptr<const GuidanceTokenizerAsset> CreateTokenizerAsset(
       static_cast<uint32_t>(params.config.model.eos_token_id[0]),
       nullptr,
       nullptr,
-      json_data.c_str(),
+      json_data->c_str(),
       false,
       tokenize_fn,
       false,

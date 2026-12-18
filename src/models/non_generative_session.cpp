@@ -2298,6 +2298,9 @@ struct OgaNonGenerativeSession {
                                std::unique_ptr<NativeDecisionSession>>;
 
   explicit OgaNonGenerativeSession(const Generators::Config& config) {
+    if (config.external_file_sources_) {
+      throw std::runtime_error("File-source loading does not support non-generative sessions.");
+    }
     auto package = std::make_shared<Generators::ComponentPackage>(
         config.config_path);
     const bool decision =
