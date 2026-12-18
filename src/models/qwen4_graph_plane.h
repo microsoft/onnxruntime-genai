@@ -174,6 +174,7 @@ struct Qwen4Plane {
   Qwen4PlaneVmmFreeFn vmm_free{};
   Qwen4PlaneVmmMapPageFn vmm_map_page{};
   Qwen4PlaneVmmUnmapPageFn vmm_unmap_page{};
+  Qwen4PlaneReplayStateUpdatesBatchedFn replay_state_updates_batched{};
 
   // The QWEN4_PLANE_CAP_* bits the library reports; 0 for a library that predates qwen4_plane_capabilities.
   unsigned long long capabilities{};

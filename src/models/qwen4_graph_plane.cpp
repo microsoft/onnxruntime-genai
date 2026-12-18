@@ -262,6 +262,7 @@ Qwen4Plane::Qwen4Plane(const std::filesystem::path& path) {
     load_opt(vmm_free, "vmm_free");
     load_opt(vmm_map_page, "vmm_map_page");
     load_opt(vmm_unmap_page, "vmm_unmap_page");
+    load_opt(replay_state_updates_batched, "replay_state_updates_batched");
     // A library that predates the capabilities export has none: it still loads, for the packages that need none.
     Qwen4PlaneCapabilitiesFn capabilities_export{};
     load_opt(capabilities_export, "capabilities");
@@ -402,6 +403,7 @@ Qwen4Plane::Qwen4Plane(const std::filesystem::path& path) {
     load_opt(vmm_free, "vmm_free");
     load_opt(vmm_map_page, "vmm_map_page");
     load_opt(vmm_unmap_page, "vmm_unmap_page");
+    load_opt(replay_state_updates_batched, "replay_state_updates_batched");
     // A library that predates the capabilities export has none: it still loads, for the packages that need none.
     Qwen4PlaneCapabilitiesFn capabilities_export{};
     load_opt(capabilities_export, "capabilities");
