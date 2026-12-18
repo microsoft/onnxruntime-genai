@@ -327,6 +327,38 @@ TEST(PipelineLoraTests, RejectsPromptOrDecodePhaseAdapterAsymmetry) {
     generator.reset();
     EXPECT_NO_THROW(adapters->UnloadAdapter("shift_to_3"));
   }
+
+  // A prompt-only stage that does not share KV-cache layers with a decode stage remains valid for
+  // prompt-only adapters (for example, prompt projections with unrelated decode stages).
+  auto prompt_only_cfg = OgaConfig::Create(kPipelineLoraModelDir);
+  prompt_only_cfg->ClearProviders();
+  prompt_only_cfg->Overlay(R"({
+    "model": {
+      "decoder": {
+        "num_hidden_layers": 0,
+        "pipeline": [
+          {
+            "iterator": {
+              "inputs": [
+                "hidden_in",
+                "attention_mask",
+                "position_ids",
+                "past_key_values.0.key",
+                "past_key_values.0.value",
+                "lora_delta"
+              ]
+            }
+          }
+        ]
+      }
+    }
+  })");
+  auto prompt_only_model = OgaModel::Create(*prompt_only_cfg);
+  auto prompt_only_adapters = OgaAdapters::Create(*prompt_only_model);
+  prompt_only_adapters->LoadAdapter(kAdapterToken3Path, "shift_to_3");
+  auto prompt_only_params = OgaGeneratorParams::Create(*prompt_only_model);
+  auto prompt_only_gen = OgaGenerator::Create(*prompt_only_model, *prompt_only_params);
+  EXPECT_NO_THROW(prompt_only_gen->SetActiveAdapter(*prompt_only_adapters, "shift_to_3"));
 }
 
 TEST(PipelineLoraTests, RejectsDuplicateAndOverlappingAdaptersWithoutMutatingState) {
@@ -389,7 +421,7 @@ TEST(PipelineLoraTests, LoadsAdapterFromUtf8UnicodePathAndPreservesStageRunOptio
       "decoder": {
         "pipeline": [
           {
-            "context": {
+            "iterator": {
               "run_options": {
                 "terminate_session": "bad_value"
               }
@@ -403,13 +435,13 @@ TEST(PipelineLoraTests, LoadsAdapterFromUtf8UnicodePathAndPreservesStageRunOptio
   auto adapters = OgaAdapters::Create(*model);
   adapters->LoadAdapter(utf8_path.c_str(), "unicode_shift_to_3");
 
-  // Re-applying configured stage.run_options onto staged OrtRunOptions validates them up front
-  // before mutating stage references.
+  // Invalid run_options on iterator (the second matching stage, after context acquires a reference)
+  // must roll back context's acquired reference without partial commit while bad_gen is still alive.
   auto bad_params = OgaGeneratorParams::Create(*model);
   auto bad_gen = OgaGenerator::Create(*model, *bad_params);
   EXPECT_THROW(bad_gen->SetActiveAdapter(*adapters, "unicode_shift_to_3"), std::runtime_error);
-  bad_gen.reset();
   EXPECT_NO_THROW(adapters->UnloadAdapter("unicode_shift_to_3"));
+  bad_gen.reset();
 
   auto valid_config = OgaConfig::Create(kPipelineLoraModelDir);
   valid_config->ClearProviders();
