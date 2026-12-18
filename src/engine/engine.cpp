@@ -2273,17 +2273,26 @@ size_t Engine::Run(std::span<EngineEvent> events, size_t* published_count) {
     }
     return publish(0);
   }
+  // Deferred warnings wait until the queue is empty: a callback that exits the thread would strand
+  // queued events that only this Engine's owner thread can drain.
+  const auto drain = [&] {
+    const size_t count = publish(DrainPendingEvents(events));
+    DeliverDeferredWarnings();
+    return count;
+  };
   CompleteNonresidentClosedRequests();
+  bool drain_backlog = false;
   try {
     ReclaimAbandonedRequests();
   } catch (const EngineStepError&) {
-    if (pending_event_index_ < pending_events_.size()) {
-      return publish(DrainPendingEvents(events));
+    if (pending_event_index_ == pending_events_.size()) {
+      throw;
     }
-    throw;
+    // Drain outside the handler so a warning callback never runs inside it.
+    drain_backlog = true;
   }
-  if (pending_event_index_ < pending_events_.size()) {
-    return publish(DrainPendingEvents(events));
+  if (drain_backlog || pending_event_index_ < pending_events_.size()) {
+    return drain();
   }
   if (health_ == EngineHealth::Unhealthy) {
     std::rethrow_exception(fatal_error_);
@@ -2300,16 +2309,15 @@ size_t Engine::Run(std::span<EngineEvent> events, size_t* published_count) {
           error, std::current_exception()));
     }
   }
-  const size_t count = publish(DrainPendingEvents(events));
-  DeliverDeferredWarnings();
-  return count;
+  return drain();
 }
 
 void Engine::DeliverDeferredWarnings() {
   if (dflash2_drafter_ && dflash2_drafter_->TakeUnreadableGammaObservation()) {
     dflash2_gamma_warning_pending_ = true;
   }
-  if (!dflash2_gamma_warning_pending_ || !g_log.enabled || !g_log.warning) {
+  if (!dflash2_gamma_warning_pending_ || pending_event_index_ < pending_events_.size() ||
+      !g_log.enabled || !g_log.warning) {
     return;
   }
   dflash2_gamma_warning_pending_ = false;
