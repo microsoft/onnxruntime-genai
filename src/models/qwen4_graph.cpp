@@ -1218,18 +1218,45 @@ bool Qwen4OnnxPrefixCommitUsesActiveRows(std::span<const std::byte> model_bytes)
   return ReadQwen4OnnxPrefixCommitAttribute(stream, model_bytes.size(), "use_active_verify_rows") == 1;
 }
 
-std::vector<std::byte> ReadQwen4ModelFileBytes(const std::filesystem::path& model_file) {
-  std::ifstream file(model_file, std::ios::binary);
-  if (!file) throw std::runtime_error("qwen4_graph: cannot open target graph " + model_file.string());
-  file.seekg(0, std::ios::end);
-  const std::streamoff size = file.tellg();
-  if (!file || size <= 0) throw std::runtime_error("qwen4_graph: cannot read target graph " + model_file.string());
-  std::vector<std::byte> bytes(static_cast<size_t>(size));
-  file.seekg(0, std::ios::beg);
-  if (!file.read(reinterpret_cast<char*>(bytes.data()), size)) {
-    throw std::runtime_error("qwen4_graph: cannot read target graph " + model_file.string());
+namespace {
+
+struct Qwen4TargetGraphStamp {
+  std::optional<int64_t> use_active_verify_rows;
+  uintmax_t size{};
+  std::filesystem::file_time_type modified{};
+  bool operator!=(const Qwen4TargetGraphStamp& other) const {
+    return use_active_verify_rows != other.use_active_verify_rows || size != other.size || modified != other.modified;
   }
-  return bytes;
+};
+
+std::string Qwen4PathForMessage(const std::filesystem::path& path) {
+  const auto utf8 = path.u8string();
+  return std::string(utf8.begin(), utf8.end());
+}
+
+Qwen4TargetGraphStamp ReadQwen4TargetGraphStamp(const std::filesystem::path& model_file) {
+  std::error_code size_error, time_error;
+  Qwen4TargetGraphStamp stamp;
+  stamp.size = std::filesystem::file_size(model_file, size_error);
+  stamp.modified = std::filesystem::last_write_time(model_file, time_error);
+  if (size_error || time_error) {
+    throw std::runtime_error("qwen4_graph: cannot read target graph " + Qwen4PathForMessage(model_file) + ": " +
+                             (size_error ? size_error : time_error).message());
+  }
+  stamp.use_active_verify_rows = ReadQwen4OnnxPrefixCommitAttribute(model_file, "use_active_verify_rows");
+  return stamp;
+}
+
+}  // namespace
+
+bool LoadQwen4TargetGraphByPath(const std::filesystem::path& model_file, const std::function<void()>& load) {
+  const Qwen4TargetGraphStamp before = ReadQwen4TargetGraphStamp(model_file);
+  load();
+  if (ReadQwen4TargetGraphStamp(model_file) != before) {
+    throw std::runtime_error("qwen4_graph: target graph " + Qwen4PathForMessage(model_file) +
+                             " changed while its session was loading; reload the model");
+  }
+  return before.use_active_verify_rows == 1;
 }
 
 int64_t ResolveQwen4GraphKvCapacity(const std::vector<Qwen4CacheInput>& inputs) {
@@ -7592,15 +7619,13 @@ std::unique_ptr<OrtSession> Qwen4GraphModel::CreateTargetSession(OrtEnv& ort_env
     target_commit_uses_active_rows_ = false;
     return CreateSession(ort_env, filename, session_options_.get(), is_session_recreation);
   }
-  // Read the graph once and load the session from those bytes, so a file replaced after the session loaded cannot
-  // change the setting this session runs with.
-  // An ORT-format session created with session.use_ort_model_bytes_directly=1 borrows these bytes, so they are kept in
-  // target_model_bytes_ for the session's lifetime. Moving the vector keeps its buffer address. The previous target
-  // session (if any) is destroyed before recreation, so replacing the previous bytes cannot strand a live session.
-  auto bytes = ReadQwen4ModelFileBytes(std::filesystem::path{config_->config_path.string()} / filename);
-  auto session = CreateSession(ort_env, filename, session_options_.get(), is_session_recreation, bytes);
-  target_commit_uses_active_rows_ = Qwen4OnnxPrefixCommitUsesActiveRows(std::span<const std::byte>{bytes});
-  target_model_bytes_ = std::move(bytes);
+  // Load by path so ORT keeps the model path it resolves external data (including through symlinked packages) and CUDA
+  // tactic-cache sidecars against. The genai path holds the UTF-16 form on Windows.
+  const std::filesystem::path model_file{(config_->config_path / fs::path(filename)).c_str()};
+  std::unique_ptr<OrtSession> session;
+  target_commit_uses_active_rows_ = LoadQwen4TargetGraphByPath(model_file, [&] {
+    session = CreateSession(ort_env, filename, session_options_.get(), is_session_recreation);
+  });
   return session;
 }
 

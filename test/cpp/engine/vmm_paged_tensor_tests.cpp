@@ -377,9 +377,31 @@ TEST(VmmPagedTensorTest, ProcessTeardownKeepsRetainedReclaimFloorForReinitialize
     // occupy the CUDA context, so an interface created after reinitialization keeps their floor.
     ElasticKvMoeCoordinator::ForgetAllDevices();
     FakeVmmDevice other_gpu(1);
-    EXPECT_EQ(ElasticKvMoeCoordinator::ForDevice(&other_gpu)->CurrentReclaimTargetBytes(), 0u);
+    auto other_coord = ElasticKvMoeCoordinator::ForDevice(&other_gpu);
+    EXPECT_EQ(other_coord->CurrentReclaimTargetBytes(), 0u);
+    int other_pool = 3, other_session = 4;
+    other_coord->RegisterPool(&other_pool, false, &other_session);
+    EXPECT_TRUE(other_gpu.reclaim_history.empty());
+    other_coord->UnregisterPool(&other_pool);
+
+    // The replacement CUDA session is sent the floor when it registers a pool and again once its decode warmup has run,
+    // even though no later map is short of free VRAM.
     FakeVmmDevice reinitialized;
-    EXPECT_EQ(ElasticKvMoeCoordinator::ForDevice(&reinitialized)->CurrentReclaimTargetBytes(), retained_floor);
+    reinitialized.free_vram_bytes = 20ULL << 30;
+    auto reinit_coord = ElasticKvMoeCoordinator::ForDevice(&reinitialized);
+    EXPECT_EQ(reinit_coord->CurrentReclaimTargetBytes(), retained_floor);
+    EXPECT_TRUE(reinitialized.reclaim_history.empty());
+    int new_pool = 5, new_session = 6;
+    reinit_coord->RegisterPool(&new_pool, false, &new_session);
+    EXPECT_EQ(reinitialized.reclaim_history, std::vector<uint64_t>{retained_floor});
+    reinit_coord->BeforeMapBytes(128ULL << 20, /*target_end_block=*/600, /*pinned=*/false, &new_pool);
+    EXPECT_EQ(reinitialized.reclaim_history.size(), 1u);
+    reinit_coord->NoteTargetDecodeReady(&new_session);
+    EXPECT_EQ(reinitialized.reclaim_history, (std::vector<uint64_t>{retained_floor, retained_floor}));
+    // Releasing the replacement pool keeps the floor of the pages that are still abandoned.
+    reinit_coord->UnregisterPool(&new_pool);
+    EXPECT_EQ(reinitialized.last_reclaim_bytes, retained_floor);
+    EXPECT_EQ(reinit_coord->CurrentReclaimTargetBytes(), retained_floor);
   }
   // Destroying the fake devices frees their pages, which retires the floor.
   FakeVmmDevice fresh;

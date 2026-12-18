@@ -2009,6 +2009,66 @@ def test_precision_build_from_base_package_keeps_its_bank_metadata_intact(builde
     assert out_locs["model.rotary_emb.cos_cache"]["dtype"] == TensorProto.FLOAT
 
 
+def test_base_package_cli_publishes_only_after_every_requested_step(builders, tmp_path, monkeypatch, capsys):
+    pkg = builders.pkg
+    base_pkg, pool_dir = make_synthetic_rc5_base_package(tmp_path, num_layers=4, num_experts=8)
+    out_pkg = tmp_path / "published"
+    argv = ["--base-pkg", str(base_pkg), "--pool-dir", str(pool_dir), "--out", str(out_pkg), "--qmoe-xyz", "4,0,0"]
+    assert pkg.main(argv) == 0
+    before = snapshot(out_pkg)
+
+    def assert_unchanged():
+        assert snapshot(out_pkg) == before
+        assert not list(tmp_path.glob(".qwen4-*"))
+
+    # A consolidation (or precision conversion, or clean finalization) failure after the base build leaves the previous
+    # package in place.
+    def fail_consolidation(*_, **__):
+        raise RuntimeError("simulated consolidation failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pkg, "apply_external_data_layout", fail_consolidation)
+        with pytest.raises(RuntimeError, match="simulated consolidation failure"):
+            pkg.main([*argv, "--consolidate-data-files"])
+    assert_unchanged()
+
+    # Base conversion keeps the package's drafter, so a --dflash-dir that is not a readable checkpoint is rejected.
+    with pytest.raises(ValueError, match="Cannot verify checkpoint supplied with --dflash-dir"):
+        pkg.main([*argv, "--dflash-dir", str(tmp_path / "missing-drafter")])
+    assert_unchanged()
+
+    # Two checkpoints with the same architecture but different weights: the base package records the first one, so a
+    # precision override must not read the second one, whether it is the default checkpoint or passed explicitly.
+    checkpoints = []
+    for name, value in (("checkpoint_a", 1), ("checkpoint_b", 2)):
+        hf_dir, _ = write_qwen4_checkpoint_configs(tmp_path / name)
+        _write_safetensors_file(
+            hf_dir / "model.safetensors", {"model.weight": ("BF16", [4], np.full(4, value, np.uint16).tobytes())}
+        )
+        checkpoints.append(hf_dir)
+    checkpoint_a, checkpoint_b = checkpoints
+    assert (checkpoint_a / "config.json").read_bytes() == (checkpoint_b / "config.json").read_bytes()
+    fingerprint_a = pkg.checkpoint_fingerprint(checkpoint_a)
+    assert fingerprint_a != pkg.checkpoint_fingerprint(checkpoint_b)
+    metadata_path = base_pkg / "bank_metadata.json"
+    metadata = json.loads(metadata_path.read_text()) if metadata_path.is_file() else {}
+    metadata["checkpoint_fingerprint"] = fingerprint_a
+    metadata_path.write_text(json.dumps(metadata))
+
+    precision_reads = []
+    monkeypatch.setattr(pkg, "DEFAULT_HF_DIR", checkpoint_b)
+    monkeypatch.setattr(
+        pkg, "apply_precision_config_to_package", lambda _pkg, _cfg, hf_dir, **__: precision_reads.append(hf_dir)
+    )
+    for extra in ([], ["--hf-dir", str(checkpoint_b)]):
+        with pytest.raises(SystemExit):
+            pkg.main([*argv, *extra, "--indexer-dtype", "fp32"])
+        assert "was built from another checkpoint" in capsys.readouterr().err
+    assert not precision_reads
+    assert_unchanged()
+    assert pkg.main([*argv, "--hf-dir", str(checkpoint_a), "--indexer-dtype", "fp32"]) == 0
+    assert precision_reads == [checkpoint_a]
+
 def test_fp16_qsa_projections_require_fp32_indexer(builders):
     po = import_precision_options()
     ap = argparse.ArgumentParser()
@@ -2769,7 +2829,9 @@ def test_qwen4_35b_a3b_arch_spec_and_graph_shapes(builders, tmp_path):
     assert len(qmoe_list) == 40
     assert all(helper.get_attribute_value(next(a for a in n.attribute if a.name == "k")) == 8 for n in qmoe_list)
     assert len(dsa_list) == 10
-    assert all(helper.get_attribute_value(next(a for a in n.attribute if a.name == "num_heads")) == 16 for n in dsa_list)
+    assert all(
+        helper.get_attribute_value(next(a for a in n.attribute if a.name == "num_heads")) == 16 for n in dsa_list
+    )
     assert [n for n in target_proto.graph.node if n.op_type == "RMSNormRotary"] == []
     assert [n for n in target_proto.graph.node if n.name.endswith("/SigmoidGate")] == []
     assert [n for n in target_proto.graph.node if n.name.endswith("/MulGate") and "GuardedDSA" in n.name] == []
@@ -3041,27 +3103,22 @@ def test_reused_banks_require_verified_target_weights(builders, tmp_path, capsys
     original_fp = pkg.checkpoint_fingerprint(hf_dir)
     bank, locs = _qwen4_bank_dir(gb, tmp_path, arch, df_arch)
 
-    assert pkg._resolve_reused_bank_arch(
-        bank, locs, hf_dir, df_dir, None, target_fingerprint=original_fp
-    ) is None
+    assert pkg._resolve_reused_bank_arch(bank, locs, hf_dir, df_dir, None, target_fingerprint=original_fp) is None
     assert "records no target checkpoint fingerprint" in capsys.readouterr().out
     gb.save_bank_metadata_to_dir(bank, locs, {}, checkpoint_fingerprint=original_fp)
-    assert pkg._resolve_reused_bank_arch(
-        bank, locs, hf_dir, df_dir, None, target_fingerprint=original_fp
-    ) == (arch, df_arch)
+    assert pkg._resolve_reused_bank_arch(bank, locs, hf_dir, df_dir, None, target_fingerprint=original_fp) == (
+        arch,
+        df_arch,
+    )
 
     _write_safetensors_file(checkpoint, {"model.weight": ("BF16", [64], (weight ^ 0x8000).tobytes())})
     changed_fp = pkg.checkpoint_fingerprint(hf_dir)
     assert changed_fp != original_fp
     assert gb.TargetArchSpec.from_hf_dir(hf_dir, df_dir) == arch
-    assert pkg._resolve_reused_bank_arch(
-        bank, locs, hf_dir, df_dir, None, target_fingerprint=changed_fp
-    ) is None
+    assert pkg._resolve_reused_bank_arch(bank, locs, hf_dir, df_dir, None, target_fingerprint=changed_fp) is None
     assert "target weights differ from --hf-dir" in capsys.readouterr().out
     with pytest.raises(ValueError, match="target weights differ from --hf-dir"):
-        pkg._resolve_reused_bank_arch(
-            bank, locs, tmp_path / "missing", df_dir, None, target_fingerprint=changed_fp
-        )
+        pkg._resolve_reused_bank_arch(bank, locs, tmp_path / "missing", df_dir, None, target_fingerprint=changed_fp)
 
 
 def test_offline_bank_reuse_preserves_fingerprints_and_rejects_unverifiable_checkpoints(
@@ -3198,6 +3255,26 @@ def test_offline_bank_reuse_preserves_fingerprints_and_rejects_unverifiable_chec
     write_indexed_pair("F8_E4M3", [2, 4, 4], [1, 2, 2])
     assert pkg._requested_checkpoint_fingerprint(df_dir, "--dflash-dir")
     assert pkg.HFCheckpointReader(df_dir).read_tensor("weight").shape == (2, 4, 4)
+
+    # The reader never selects an unindexed tensor, so an unindexed F16 copy next to the readable indexed BF16 weight is
+    # accepted; its byte range is still checked.
+    (df_dir / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"weight": "shard.safetensors"}}))
+
+    def write_with_unindexed_f16(f16_end):
+        header = json.dumps(
+            {
+                "weight": {"dtype": "BF16", "shape": [4], "data_offsets": [0, 8]},
+                "weight_f16": {"dtype": "F16", "shape": [4], "data_offsets": [8, f16_end]},
+            }
+        ).encode()
+        (df_dir / "shard.safetensors").write_bytes(struct.pack("<Q", len(header)) + header + bytes(16))
+
+    write_with_unindexed_f16(16)
+    assert pkg._requested_checkpoint_fingerprint(df_dir, "--dflash-dir")
+    assert pkg.HFCheckpointReader(df_dir).read_tensor("weight").shape == (4,)
+    write_with_unindexed_f16(18)
+    with pytest.raises(ValueError, match="weight_f16 ends past its"):
+        pkg._requested_checkpoint_fingerprint(df_dir, "--dflash-dir")
 
     # A recipe that does not cover the reused target fails before the previous package is deleted.
     with pytest.raises(ValueError, match="covers 48 layers but the target has 40"):
@@ -3338,8 +3415,26 @@ def test_fuse_dsa_qknorm_rotary_gate_and_precision_preserves_output_gate(builder
             helper.make_node(
                 "DynamicSparseAttention",
                 [
-                    "q_rot", "k_rot", "v_3d", "pk", "pv", "", "", "idx", "cnt", "seqk", "tseq",
-                    "", "", "", "", "", "", "clen", "k_sc", "v_sc",
+                    "q_rot",
+                    "k_rot",
+                    "v_3d",
+                    "pk",
+                    "pv",
+                    "",
+                    "",
+                    "idx",
+                    "cnt",
+                    "seqk",
+                    "tseq",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "clen",
+                    "k_sc",
+                    "v_sc",
                 ],
                 ["dsa_out", "prk", "prv", "val"],
                 name="node_GuardedDSA_4",
@@ -3352,7 +3447,9 @@ def test_fuse_dsa_qknorm_rotary_gate_and_precision_preserves_output_gate(builder
                 "Reshape", ["gate_only_4d", "c_3d"], ["gate_3d"], name="node_GuardedDSA_4/SigmoidGateMul/ReshapeGate3D"
             ),
             helper.make_node("Sigmoid", ["gate_3d"], ["gate_sig"], name="node_GuardedDSA_4/SigmoidGateMul/SigmoidGate"),
-            helper.make_node("Mul", ["dsa_out", "gate_sig"], ["final_out"], name="node_GuardedDSA_4/SigmoidGateMul/MulGate"),
+            helper.make_node(
+                "Mul", ["dsa_out", "gate_sig"], ["final_out"], name="node_GuardedDSA_4/SigmoidGateMul/MulGate"
+            ),
         ],
         "dsa_fuse_test",
         [
@@ -3424,8 +3521,27 @@ def test_fuse_dsa_qknorm_rotary_gate_and_precision_preserves_output_gate(builder
     assert attrs["do_rotary"] == 1
     assert abs(attrs["qk_norm_epsilon"] - 1e-6) < 1e-12
     assert list(dsa.input) == [
-        "node_GuardedDSA_4/QsaProjPrep/q_only_3d", "k_3d", "v_3d", "pk", "pv", "", "", "idx", "cnt", "seqk", "tseq",
-        "cos", "sin", "position_ids", "q_norm", "k_norm", "", "clen", "k_sc", "v_sc", "gate_3d",
+        "node_GuardedDSA_4/QsaProjPrep/q_only_3d",
+        "k_3d",
+        "v_3d",
+        "pk",
+        "pv",
+        "",
+        "",
+        "idx",
+        "cnt",
+        "seqk",
+        "tseq",
+        "cos",
+        "sin",
+        "position_ids",
+        "q_norm",
+        "k_norm",
+        "",
+        "clen",
+        "k_sc",
+        "v_sc",
+        "gate_3d",
     ]
     assert dsa.output[0] == "final_out"
 
@@ -4545,7 +4661,11 @@ def test_yarn_variant_loads_and_reads_last_rotary_row_in_ort(builders, tmp_path)
     model.opset_import.append(helper.make_opsetid("com.microsoft", 1))
     model.graph.node.append(
         helper.make_node(
-            "PackedSparseAttentionIndexer", ["position"], ["indexer"], domain="com.microsoft", state_capacity=9,
+            "PackedSparseAttentionIndexer",
+            ["position"],
+            ["indexer"],
+            domain="com.microsoft",
+            state_capacity=9,
         )
     )
     model.graph.output.append(helper.make_tensor_value_info("indexer", TensorProto.INT64, []))
@@ -4758,7 +4878,9 @@ def test_causal_dflash2_aux_taps_the_next_layer_premix(builders):
         assert tap != mix.output[2]
         assert any(n is not concat for n in consumers(causal, tap)), f"tap {tap} must also feed layer {lid + 1}"
     assert not any(n.name.startswith("dflash_aux/layer_") for n in causal.graph.node)
-    out_shapes = {o.name: [d.dim_param or d.dim_value for d in o.type.tensor_type.shape.dim] for o in causal.graph.output}
+    out_shapes = {
+        o.name: [d.dim_param or d.dim_value for d in o.type.tensor_type.shape.dim] for o in causal.graph.output
+    }
     assert out_shapes["aux_hidden_states"] == ["batch", "sequence_length", causal_df.aux_hidden_size]
 
     noncausal = gb.build_target_model_proto({}, {}, kv_scales=kv_scales, arch=arch, dflash_arch=None)
@@ -5094,3 +5216,8 @@ def test_profile_overlap_honors_the_is_integrated_device_alias(builders):
     assert not intersect({"is_integrated_device": True}, discrete)
     assert not intersect(discrete, {"is_integrated_device": True})
     assert intersect({"is_integrated_device": False}, discrete)
+    # When both spellings are present the later one wins, as in the runtime, in either key order.
+    assert not intersect({"is_integrated": False, "is_integrated_device": True}, discrete)
+    assert intersect({"is_integrated_device": True, "is_integrated": False}, discrete)
+    assert intersect(json.loads('{"is_integrated": true, "is_integrated_device": false}'), discrete)
+    assert not intersect(json.loads('{"is_integrated_device": false, "is_integrated": true}'), discrete)

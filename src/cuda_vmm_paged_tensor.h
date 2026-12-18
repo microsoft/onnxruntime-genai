@@ -332,7 +332,8 @@ class ElasticKvMoeCoordinator {
       return existing;
     }
     auto created = std::shared_ptr<ElasticKvMoeCoordinator>(new ElasticKvMoeCoordinator(device, ordinal));
-    // Pages a closed pool could not unmap outlive its coordinator, so their reclaim floor is restored.
+    // Pages a closed pool could not unmap outlive its coordinator, so their reclaim floor is restored. It is sent to the
+    // device when a session registers a pool (see ReapplyRetainedFloorLocked).
     created->retained_reclaim_bytes_ = RetainedReclaimBytes(created->device_key_);
     created->reclaim_target_bytes_ = created->retained_reclaim_bytes_;
     reg[key] = created;
@@ -376,26 +377,31 @@ class ElasticKvMoeCoordinator {
           "Elastic MoE offload is required (session.moe.offload.elastic_reclaim_bytes > 0), "
           "but OrtCudaMoeSetDeviceElasticReclaimBytes is unavailable in the loaded CUDA execution provider.");
     }
+    auto lease = AcquireReclaimLease();
     std::lock_guard<std::mutex> lk(mu_);
     auto& state = pools_[pool_owner];
     state.reclaim_required = state.reclaim_required || reclaim_required;
     const void* eff_session = session_key ? session_key : pool_owner;
+    bool new_session = false;
     if (state.session_key != eff_session) {
       if (state.session_key) {
         DecrementSessionRefLocked(state.session_key);
       }
       state.session_key = eff_session;
       auto& sess = sessions_[eff_session];
-      ++sess.pool_ref_count;
+      new_session = ++sess.pool_ref_count == 1;
     }
     if (session_needs_drafter) {
       sessions_[eff_session].needs_drafter = true;
     }
+    if (new_session) ReapplyRetainedFloorLocked();
   }
 
   void BindPoolToSession(const void* pool_owner, const void* session_key, bool session_needs_drafter = true) {
     if (!device_ || !pool_owner || !session_key) return;
+    auto lease = AcquireReclaimLease();
     std::lock_guard<std::mutex> lk(mu_);
+    bool new_session = false;
     auto it = pools_.find(pool_owner);
     if (it != pools_.end()) {
       if (it->second.session_key != session_key) {
@@ -403,27 +409,34 @@ class ElasticKvMoeCoordinator {
           DecrementSessionRefLocked(it->second.session_key);
         }
         it->second.session_key = session_key;
-        ++sessions_[session_key].pool_ref_count;
+        new_session = ++sessions_[session_key].pool_ref_count == 1;
       }
     }
     if (session_needs_drafter) {
       sessions_[session_key].needs_drafter = true;
     }
+    if (new_session) ReapplyRetainedFloorLocked();
   }
 
   void NoteTargetDecodeReady(const void* session_key, bool ready = true) noexcept {
     if (!device_ || !session_key) return;
+    auto lease = AcquireReclaimLease();
     std::lock_guard<std::mutex> lk(mu_);
     if (auto it = sessions_.find(session_key); it != sessions_.end()) {
+      const bool was_warm = IsSessionWarmLocked(session_key);
       it->second.target_ready = ready;
+      if (!was_warm && IsSessionWarmLocked(session_key)) ReapplyRetainedFloorLocked();
     }
   }
 
   void NoteDrafterDecodeReady(const void* session_key, bool ready = true) noexcept {
     if (!device_ || !session_key) return;
+    auto lease = AcquireReclaimLease();
     std::lock_guard<std::mutex> lk(mu_);
     if (auto it = sessions_.find(session_key); it != sessions_.end()) {
+      const bool was_warm = IsSessionWarmLocked(session_key);
       it->second.drafter_ready = ready;
+      if (!was_warm && IsSessionWarmLocked(session_key)) ReapplyRetainedFloorLocked();
     }
   }
 
@@ -667,6 +680,18 @@ class ElasticKvMoeCoordinator {
       sessions_.erase(it);
     } else {
       --it->second.pool_ref_count;
+    }
+  }
+
+  // A coordinator created after OgaShutdown restores the retained floor, but the replacement CUDA session was never sent it
+  // and a later map with enough free VRAM would not send it either. Send the target (which covers the floor) when a new
+  // session registers and again once its decode warmup completes, when its elastic MoE resources exist.
+  void ReapplyRetainedFloorLocked() noexcept {
+    if (retained_reclaim_bytes_ == 0) return;
+    reclaim_target_bytes_ = std::max(reclaim_target_bytes_, retained_reclaim_bytes_);
+    const uint64_t actual = device_->SetElasticMoeReclaimBytes(reclaim_target_bytes_);
+    if (actual > 0) {
+      reclaim_target_bytes_ = actual;
     }
   }
 

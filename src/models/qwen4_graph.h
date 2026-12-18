@@ -241,8 +241,10 @@ std::optional<std::vector<std::string>> ReadQwen4OnnxOutputNames(const std::file
 std::optional<int64_t> ReadQwen4OnnxSpeculativePrefixCommitHeadRows(const std::filesystem::path& model_file);
 bool Qwen4OnnxPrefixCommitUsesActiveRows(const std::filesystem::path& model_file);
 bool Qwen4OnnxPrefixCommitUsesActiveRows(std::span<const std::byte> model_bytes);
-// Reads the whole model file so a session can be created from exactly the bytes whose attributes were inspected.
-std::vector<std::byte> ReadQwen4ModelFileBytes(const std::filesystem::path& model_file);
+// Runs `load`, which creates a session from `model_file` by path, and returns the graph's
+// SpeculativePrefixCommit `use_active_verify_rows` opt-in. The opt-in, size and modification time are read
+// before and after `load`; a file replaced while the session was loading is rejected with std::runtime_error.
+bool LoadQwen4TargetGraphByPath(const std::filesystem::path& model_file, const std::function<void()>& load);
 
 // Throws std::runtime_error if a fold target's `SpeculativePrefixCommit` node declares a `head_rows` attribute that does not
 // match the target's inferred `verify_rows`.
@@ -1442,9 +1444,6 @@ struct Qwen4GraphModel : Model {
   Qwen4DualGpuSplitPlan split_plan_{};
   std::vector<Qwen4BridgeTensorSpec> bridge_specs_;
   std::vector<std::byte> stage0_model_bytes_, stage1_model_bytes_;
-  // The single-GPU target graph bytes the target session was created from. Declared before session_target_ so it
-  // outlives the session: with session.use_ort_model_bytes_directly=1 an ORT-format session borrows this buffer.
-  std::vector<std::byte> target_model_bytes_;
   std::unique_ptr<Qwen4WeightPool> pool_;
   std::unique_ptr<Qwen4FileMapping> embed_mapping_;
   bool embed_is_int8_{false};
@@ -1476,7 +1475,8 @@ struct Qwen4GraphModel : Model {
   void InitializeDecodeState(bool is_session_recreation = false);
   void RecreateCapturedSessions();
   void ValidateTargetKvCacheLayouts() const;
-  // Creates the single-GPU target session and records the SpeculativePrefixCommit opt-in of the exact graph it loaded.
+  // Creates the single-GPU target session from the package path and records the SpeculativePrefixCommit opt-in of the
+  // graph it loaded.
   std::unique_ptr<OrtSession> CreateTargetSession(OrtEnv& ort_env, const std::string& filename,
                                                   bool is_session_recreation);
   bool target_commit_uses_active_rows_{false};

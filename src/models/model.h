@@ -197,12 +197,9 @@ struct Model : std::enable_shared_from_this<Model>, LeakChecked<Model>, External
   OrtSessionOptions* GetSessionOptions(const std::string& model_id) const;
 
   // Recreated legacy sessions use files: graph-only buffer registrations need
-  // not outlive model construction. A caller that already read `model_filename` passes its bytes in
-  // `model_file_bytes` so the session loads exactly the graph the caller inspected; external data then
-  // resolves against the file's folder, as it would for a session loaded by path.
+  // not outlive model construction.
   std::unique_ptr<OrtSession> CreateSession(OrtEnv& ort_env, const std::string& model_filename,
-                                            OrtSessionOptions* session_options, bool is_session_recreation = false,
-                                            std::span<const std::byte> model_file_bytes = {});
+                                            OrtSessionOptions* session_options, bool is_session_recreation = false);
 
   bool IsPruned() const;
 

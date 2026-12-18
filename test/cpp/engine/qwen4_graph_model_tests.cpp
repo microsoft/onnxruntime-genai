@@ -1236,15 +1236,32 @@ TEST(Qwen4ActiveVerifyRowsTest, RequiresSelectedGraphToOptInToActiveRowCommits) 
   EXPECT_FALSE(Qwen4OnnxPrefixCommitUsesActiveRows(write_graph("disabled.onnx", opt_in(0))));
   EXPECT_TRUE(Qwen4OnnxPrefixCommitUsesActiveRows(write_graph("fresh.onnx", opt_in(1))));
 
-  // The session is created from the bytes whose setting was read: replacing the file after the load does not change
-  // the loaded graph's setting, and a recreated session reads the replacement.
+  // The target session loads by path; the opt-in is read from that file around the load, and a file replaced while the
+  // session loads is rejected rather than paired with the other graph's setting.
   const auto swapped = write_graph("swapped.onnx", opt_in(1));
-  const auto loaded = ReadQwen4ModelFileBytes(swapped);
-  write_graph("swapped.onnx", opt_in(0));
-  EXPECT_TRUE(Qwen4OnnxPrefixCommitUsesActiveRows(std::span<const std::byte>{loaded}));
-  const auto recreated = ReadQwen4ModelFileBytes(swapped);
-  EXPECT_FALSE(Qwen4OnnxPrefixCommitUsesActiveRows(std::span<const std::byte>{recreated}));
-  EXPECT_THROW(ReadQwen4ModelFileBytes(dir / "missing.onnx"), std::runtime_error);
+  int loads = 0;
+  EXPECT_TRUE(LoadQwen4TargetGraphByPath(swapped, [&] { ++loads; }));
+  EXPECT_EQ(loads, 1);
+  EXPECT_THROW(LoadQwen4TargetGraphByPath(swapped, [&] { write_graph("swapped.onnx", opt_in(0)); }),
+               std::runtime_error);
+  EXPECT_FALSE(LoadQwen4TargetGraphByPath(swapped, [] {}));
+  EXPECT_THROW(LoadQwen4TargetGraphByPath(dir / "missing.onnx", [&] { ++loads; }), std::runtime_error);
+  EXPECT_EQ(loads, 1);
+
+  // Non-ASCII package folders are opened through the wide path on Windows, and a symlinked graph reads its target.
+#if defined(__cpp_char8_t)
+  const auto unicode_dir = dir / std::filesystem::path(u8"\u00e9t\u00e9_\u6a21\u578b");
+#else
+  const auto unicode_dir = dir / std::filesystem::u8path("\xc3\xa9t\xc3\xa9_\xe6\xa8\xa1\xe5\x9e\x8b");
+#endif
+  std::filesystem::create_directories(unicode_dir);
+  const auto unicode_graph = WriteFile(unicode_dir / "model.onnx",
+                                       ProtoVarintField(1, 9) +
+                                           ProtoBytes(7, ProtoBytes(1, ProtoBytes(4, "SpeculativePrefixCommit") + opt_in(1))));
+  EXPECT_TRUE(LoadQwen4TargetGraphByPath(unicode_graph, [] {}));
+  std::error_code link_error;
+  std::filesystem::create_symlink(unicode_graph, dir / "linked.onnx", link_error);
+  if (!link_error) EXPECT_TRUE(LoadQwen4TargetGraphByPath(dir / "linked.onnx", [] {}));
 
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);

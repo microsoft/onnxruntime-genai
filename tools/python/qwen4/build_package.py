@@ -87,6 +87,7 @@ from precision_options import (
     add_precision_cli_args,
     apply_external_data_layout,
     apply_precision_config_to_package,
+    precision_config_needs_hf_checkpoint,
     resolve_precision_config,
 )
 from rope import DEFAULT_ROPE, ContextCapacity, RopeConfig, position_config, validate_reused_positions, yarn_parameters
@@ -1278,7 +1279,12 @@ def build_ple_int8(
                 cur_f.write(b"\x00" * (tail_off - cur_pos))
 
     (out_dir / "ple_table.txt").write_text("\n".join(new_lines) + "\n")
-    return {"shards": len(shard_entries), "files": num_files, "bytes": total_bytes, "elapsed_s": round(time.time() - t0, 2)}
+    return {
+        "shards": len(shard_entries),
+        "files": num_files,
+        "bytes": total_bytes,
+        "elapsed_s": round(time.time() - t0, 2),
+    }
 
 
 class ContribWeightWriter:
@@ -2795,12 +2801,16 @@ def configure_rc5_genai_config(
             config["runtime_profiles"] = load_runtime_profiles_from_json(DEFAULT_QWEN4_35B_RUNTIME_PROFILES_JSON)
         else:
             dec_file = (
-                None if offload_decoder_filename is not None else model_sec.get("decoder", {}).get("filename", "model.onnx")
+                None
+                if offload_decoder_filename is not None
+                else model_sec.get("decoder", {}).get("filename", "model.onnx")
             )
             eff_arch = arch or gb.DEFAULT_TARGET_ARCH
             n_lay = eff_arch.num_hidden_layers
             eff_y = y_int3 if (x_int4 != n_lay or y_int3 != 0 or z_int2 != 0) else (1 if has_int3_layers else 0)
-            eff_x = x_int4 if (x_int4 != n_lay or y_int3 != 0 or z_int2 != 0) else (n_lay - 1 if has_int3_layers else n_lay)
+            eff_x = (
+                x_int4 if (x_int4 != n_lay or y_int3 != 0 or z_int2 != 0) else (n_lay - 1 if has_int3_layers else n_lay)
+            )
             reserved_blocks = compute_dflash2_reserved_blocks(arch, dflash_arch)
             config["runtime_profiles"] = default_runtime_profiles(
                 dec_file,
@@ -3098,10 +3108,9 @@ def _requested_checkpoint_fingerprint(path: Path | None, flag: str) -> str | Non
         if missing:
             raise ValueError(f"checkpoint index names tensors missing from their shards: {', '.join(missing[:5])}")
         indexed = {name: headers[shard][name] for name, shard in reader.weight_map.items()}
-        for shard, header in headers.items():
-            for name, info in header.items():
-                if name != "__metadata__":
-                    _check_readable_tensor(shard, name, info, indexed)
+        # The reader only selects indexed tensors, so an unindexed one (an F16 copy, say) only needs a valid range.
+        for name, shard in reader.weight_map.items():
+            _check_readable_tensor(shard, name, indexed[name], indexed)
         return reader.checkpoint_fingerprint()
     except (OSError, ValueError, KeyError, TypeError, struct.error) as error:
         raise ValueError(f"Cannot verify checkpoint supplied with {flag}: {path}: {error}") from error
@@ -3261,6 +3270,17 @@ def _publish_package_output(staged: Path, out_pkg: Path) -> None:
     shutil.rmtree(backup_dir)
 
 
+def _link_package_root(out_pkg: Path, link_root: Path | None) -> None:
+    if link_root is not None and link_root.resolve() != out_pkg.parent.resolve():
+        link_root.mkdir(parents=True, exist_ok=True)
+        link_path = link_root / out_pkg.name
+        if link_path.is_symlink() or link_path.exists():
+            if link_path.is_symlink():
+                link_path.unlink()
+        if not link_path.exists():
+            link_path.symlink_to(out_pkg.resolve())
+
+
 def _prepare_procedural_base_assets(
     out_pkg: Path,
     hf_dir: Path | None,
@@ -3300,18 +3320,14 @@ def _prepare_procedural_base_assets(
         "ple_table.txt",
         "weights_pool.txt",
     )
-    has_reusable_ple = (
-        reuse_banks_from is not None
-        and ((reuse_banks_from / "ple").is_dir() or (reuse_banks_from / "ple_int8.data").is_file())
+    has_reusable_ple = reuse_banks_from is not None and (
+        (reuse_banks_from / "ple").is_dir() or (reuse_banks_from / "ple_int8.data").is_file()
     )
     can_reuse = (
         reuse_banks_from is not None
         and reuse_banks_from.is_dir()
         and all((reuse_banks_from / fn).is_file() for fn in common_non_qmoe_files)
-        and (
-            (reuse_banks_from / "dflash2.onnx.data").is_file()
-            or (reuse_banks_from / "model.onnx.data").is_file()
-        )
+        and ((reuse_banks_from / "dflash2.onnx.data").is_file() or (reuse_banks_from / "model.onnx.data").is_file())
         and (
             all((reuse_banks_from / fn).is_file() for fn in split_non_qmoe_files)
             or (reuse_banks_from / "model.onnx.data").is_file()
@@ -3681,8 +3697,15 @@ def _build_rc5_package(
     _defer_clean_finalize: bool = False,
     ple_num_files: int = 1,
     runtime_profiles_json: Path | None = None,
+    _staged_outputs: dict[Path, Path] | None = None,
+    _reuse_source: Path | None = None,
 ) -> dict:
-    """Build one self-contained Qwen3.8-Flash-Next RC5 `(x INT4 + y INT3 + z INT2)` package supporting GPU & QMoE offload."""
+    """Build one self-contained Qwen3.8-Flash-Next RC5 `(x INT4 + y INT3 + z INT2)` package supporting GPU & QMoE offload.
+
+    With `_staged_outputs`, the finished package is left in its staging directory (recorded as
+    `_staged_outputs[out_pkg]`) for the caller to post-process and publish. `_reuse_source` names the published location
+    of a staged `reuse_banks_from` package in the provenance.
+    """
     t0 = time.time()
     if clean_package and any(p is not None for p in (provider_lib, ort_lib_dir, plane_lib)):
         raise ValueError(
@@ -3769,6 +3792,26 @@ def _build_rc5_package(
         if base_pkg_resolved is not None
         else checkpoint_fingerprint(hf_dir)
     )
+    if base_pkg_resolved is not None and dflash_dir is not None:
+        # Base conversion keeps the package's drafter graph and weights, so a supplied --dflash-dir (used only to recover
+        # a legacy drafter architecture) must be a readable checkpoint of that drafter.
+        req_dflash_fp = _requested_checkpoint_fingerprint(dflash_dir, "--dflash-dir")
+        recorded_dflash_fp = _recorded_checkpoint_fingerprint(base_pkg_resolved, "dflash_checkpoint_fingerprint")
+        _, recorded_dflash_arch, _ = gb.load_bank_arch_metadata(base_pkg_resolved)
+        if recorded_dflash_fp is not None and recorded_dflash_fp != req_dflash_fp:
+            raise ValueError(
+                f"--dflash-dir {dflash_dir} is not the drafter of --base-pkg {base_pkg_resolved} (checkpoint fingerprint "
+                "mismatch); base conversion keeps the package's drafter, so omit --dflash-dir"
+            )
+        if (
+            recorded_dflash_arch is not None
+            and (dflash_dir / "config.json").is_file()
+            and gb.DFlashArchSpec.from_hf_dir(dflash_dir) != recorded_dflash_arch
+        ):
+            raise ValueError(
+                f"--dflash-dir {dflash_dir} does not match the drafter architecture recorded by --base-pkg "
+                f"{base_pkg_resolved}; base conversion keeps the package's drafter, so omit --dflash-dir"
+            )
     if req_ckpt_fp is None and reuse_resolved is not None:
         # Offline reuse keeps the reused package's target weights, so shared-pool banks must match its fingerprint.
         req_ckpt_fp = _recorded_checkpoint_fingerprint(reuse_resolved, "checkpoint_fingerprint")
@@ -4308,7 +4351,7 @@ def _build_rc5_package(
         }
         if reuse_resolved is not None:
             manifest["reused_bank_provenance"] = {
-                "source": str(reuse_resolved),
+                "source": str(_reuse_source or reuse_resolved),
                 "metadata_sha256": {
                     name: hashlib.sha256((reuse_resolved / name).read_bytes()).hexdigest()
                     for name in ("package_manifest.json", "bank_metadata.json")
@@ -4326,16 +4369,12 @@ def _build_rc5_package(
     if clean_package and not _defer_clean_finalize:
         finalize_clean_package_dir(out_pkg, tactic_cache_dir=tactic_cache_dir)
 
-    _publish_package_output(out_pkg, destination)
-    out_pkg = destination
-    if link_root is not None and link_root.resolve() != out_pkg.parent.resolve():
-        link_root.mkdir(parents=True, exist_ok=True)
-        link_path = link_root / out_pkg.name
-        if link_path.is_symlink() or link_path.exists():
-            if link_path.is_symlink():
-                link_path.unlink()
-        if not link_path.exists():
-            link_path.symlink_to(out_pkg.resolve())
+    if _staged_outputs is not None:
+        _staged_outputs[destination] = out_pkg
+    else:
+        _publish_package_output(out_pkg, destination)
+        out_pkg = destination
+        _link_package_root(out_pkg, link_root)
 
     print(
         f"Built {out_pkg.name} (x={len(layers_4)}, y={len(layers_3)}, z={len(layers_2)}, kl_mode={resolved_kl_mode}, "
@@ -4513,8 +4552,13 @@ def _profile_eligibilities_intersect(a: dict, b: dict) -> bool:
         return min(a.get(key, 2**64 - 1), b.get(key, 2**64 - 1))
 
     def integrated(eligibility: dict):
-        # The runtime accepts `is_integrated_device` as an alias of `is_integrated`.
-        return eligibility.get("is_integrated", eligibility.get("is_integrated_device"))
+        # The runtime accepts `is_integrated_device` as an alias of `is_integrated` and, like its JSON reader, keeps the
+        # value of whichever spelling comes last.
+        value = None
+        for key, item in eligibility.items():
+            if key in ("is_integrated", "is_integrated_device"):
+                value = item
+        return value
 
     minimum_free = lower("minimum_free_device_memory_bytes")
     minimum_host = max(lower("minimum_effective_host_memory_bytes"), lower("minimum_available_host_memory_bytes"))
@@ -4614,7 +4658,10 @@ def export_clean_package(
 
     src_dec_opts = src_model_sec.get("decoder", {}).get("session_options", {})
     for opt_key, opt_val in src_dec_opts.items():
-        if opt_key.startswith("ep.cuda.") and opt_key not in ("ep.cuda.gemm_tactic_cache_to_model", "ep.cuda.gemm_tactic_cache_dir"):
+        if opt_key.startswith("ep.cuda.") and opt_key not in (
+            "ep.cuda.gemm_tactic_cache_to_model",
+            "ep.cuda.gemm_tactic_cache_dir",
+        ):
             config["model"]["decoder"]["session_options"][opt_key] = str(opt_val)
 
     if is_gguf:
@@ -5248,88 +5295,126 @@ def main(argv: list[str] | None = None) -> int:
             "Clean package presets exclude bundled provider binaries; omit --provider-lib, --ort-lib-dir, and --plane-lib"
         )
 
-    first_built_out: Path | None = None
-    multi_job_reuse = len(build_jobs) > 1 and args.reuse_banks_from is None
-    for (out_dir, spec), pcfg in zip(build_jobs, job_pcfgs, strict=True):
-        eff_reuse = args.reuse_banks_from or first_built_out
-        eff_kl_mode = spec.get("kl_mode", args.kl_mode)
-        if eff_kl_mode == "auto" and pcfg.gdn_precision == "fp32":
-            eff_kl_mode = "auto_fp32"
-        eff_clean = bool(args.clean_package or spec.get("clean_package"))
-        defer_clean = eff_clean and (pcfg.is_non_default() or pcfg.wants_consolidation() or multi_job_reuse)
-        build_rc5_package(
-            out_pkg=out_dir,
-            base_pkg=args.base_pkg,
-            x_int4=spec["x"],
-            y_int3=spec["y"],
-            z_int2=spec["z"],
-            bs4=spec.get("bs4", args.bs4),
-            bs3=spec.get("bs3", args.bs3),
-            bs2=spec.get("bs2", args.bs2),
-            kl_mode=eff_kl_mode,
-            study_json=args.kl_study_json,
-            pool_dir=args.pool_dir,
-            hf_dir=build_hf_dir,
-            dflash_dir=build_dflash_dir,
-            reuse_banks_from=eff_reuse,
-            kv_scale_file=args.kv_scale_file,
-            expert_profile=args.expert_profile,
-            provider_lib=args.provider_lib,
-            ort_lib_dir=args.ort_lib_dir,
-            plane_lib=args.plane_lib,
-            context_tiers=tiers,
-            prefill_chunk=prefill_chunk,
-            stop_token_ids=stop_ids,
-            offload_mode=args.offload_mode,
-            offload_placement=args.offload_placement,
-            device_expert_bytes=args.device_expert_bytes,
-            host_expert_bytes=args.host_expert_bytes,
-            peer_device_ids=args.peer_device_ids,
-            peer_device_expert_bytes=args.peer_device_expert_bytes,
-            parallel_devices=args.parallel_devices,
-            target_resident_slots=args.target_resident_slots,
-            total_resident_slots=args.total_resident_slots,
-            min_slots_per_layer=args.min_slots_per_layer,
-            uniform_profile_slots=args.uniform_profile_slots,
-            link_root=args.link_root,
-            copy=args.copy,
-            rope_config=rope_config,
-            capacity=capacity,
-            tactic_cache_dir=args.tactic_cache_dir,
-            linear_bits=args.linear_bits,
-            clean_package=eff_clean,
-            _defer_clean_finalize=defer_clean,
-            ple_num_files=pcfg.effective_ple_num_files(),
-            runtime_profiles_json=args.runtime_profiles,
-        )
-        if pcfg.is_non_default():
-            apply_precision_config_to_package(
-                out_dir,
-                pcfg,
-                hf_dir=args.hf_dir or DEFAULT_HF_DIR,
-                clean_package=eff_clean,
-                tactic_cache_dir=args.tactic_cache_dir,
-                runtime_profiles_json=args.runtime_profiles,
-                _defer_clean_finalize=multi_job_reuse,
+    # A precision override reads checkpoint weights after the base build. When the package's weights come from
+    # --base-pkg, or from offline --reuse-banks-from banks, the checkpoint read must be the one they were built from.
+    precision_hf_dir = build_hf_dir or DEFAULT_HF_DIR
+    weights_source = args.base_pkg or (args.reuse_banks_from if args.hf_dir is None else None)
+    if weights_source is not None and any(
+        pcfg.is_non_default() and precision_config_needs_hf_checkpoint(pcfg) for pcfg in job_pcfgs
+    ):
+        try:
+            precision_fp = _requested_checkpoint_fingerprint(precision_hf_dir, "--hf-dir")
+        except ValueError as exc:
+            parser.error(f"{exc}. Precision overrides read weights from the checkpoint the package was built from")
+        recorded_fp = _recorded_checkpoint_fingerprint(weights_source.resolve(), "checkpoint_fingerprint")
+        if recorded_fp is None or recorded_fp != precision_fp:
+            reason = "records no checkpoint fingerprint" if recorded_fp is None else "was built from another checkpoint"
+            parser.error(
+                f"Precision overrides read weights from {precision_hf_dir}, but {weights_source} {reason}; pass "
+                "--hf-dir with the checkpoint the package was built from"
             )
-        elif pcfg.wants_consolidation():
-            keep_bank_meta = not eff_clean or multi_job_reuse
-            apply_external_data_layout(
-                out_dir,
-                external_data_layout=pcfg.external_data_layout,
-                consolidate_data_files=bool(pcfg.consolidate_data_files),
-                ple_num_files=pcfg.ple_num_files,
-                include_bank_metadata=keep_bank_meta,
-            )
-            if eff_clean and not multi_job_reuse:
-                finalize_clean_package_dir(out_dir, tactic_cache_dir=args.tactic_cache_dir)
-        if first_built_out is None:
-            first_built_out = out_dir
 
-    if multi_job_reuse:
-        for out_dir, spec in build_jobs:
-            if args.clean_package or spec.get("clean_package"):
-                finalize_clean_package_dir(out_dir, tactic_cache_dir=args.tactic_cache_dir)
+    multi_job_reuse = len(build_jobs) > 1 and args.reuse_banks_from is None
+    # Every requested step runs on staged packages, which replace previous packages only after all of them succeed.
+    with ExitStack() as output_cleanup:
+        staged_outputs: dict[Path, Path] = {}
+        first_built_out: Path | None = None
+        for (out_dir, spec), pcfg in zip(build_jobs, job_pcfgs, strict=True):
+            eff_reuse = args.reuse_banks_from or (staged_outputs[first_built_out] if first_built_out else None)
+            eff_pool_dir = args.pool_dir
+            if (
+                eff_pool_dir is None
+                and first_built_out is not None
+                and args.base_pkg is None
+                and not args.reuse_banks_from
+            ):
+                # Keep the shared pool beside the published packages, not inside the first one's staging directory.
+                eff_pool_dir = first_built_out.resolve().parent / "_qmoe_lowbit_shared_banks"
+            eff_kl_mode = spec.get("kl_mode", args.kl_mode)
+            if eff_kl_mode == "auto" and pcfg.gdn_precision == "fp32":
+                eff_kl_mode = "auto_fp32"
+            eff_clean = bool(args.clean_package or spec.get("clean_package"))
+            defer_clean = eff_clean and (pcfg.is_non_default() or pcfg.wants_consolidation() or multi_job_reuse)
+            _build_rc5_package(
+                out_dir,
+                args.base_pkg,
+                _output_cleanup=output_cleanup,
+                _staged_outputs=staged_outputs,
+                _reuse_source=first_built_out if args.reuse_banks_from is None else None,
+                x_int4=spec["x"],
+                y_int3=spec["y"],
+                z_int2=spec["z"],
+                bs4=spec.get("bs4", args.bs4),
+                bs3=spec.get("bs3", args.bs3),
+                bs2=spec.get("bs2", args.bs2),
+                kl_mode=eff_kl_mode,
+                study_json=args.kl_study_json,
+                pool_dir=eff_pool_dir,
+                hf_dir=build_hf_dir,
+                dflash_dir=build_dflash_dir,
+                reuse_banks_from=eff_reuse,
+                kv_scale_file=args.kv_scale_file,
+                expert_profile=args.expert_profile,
+                provider_lib=args.provider_lib,
+                ort_lib_dir=args.ort_lib_dir,
+                plane_lib=args.plane_lib,
+                context_tiers=tiers,
+                prefill_chunk=prefill_chunk,
+                stop_token_ids=stop_ids,
+                offload_mode=args.offload_mode,
+                offload_placement=args.offload_placement,
+                device_expert_bytes=args.device_expert_bytes,
+                host_expert_bytes=args.host_expert_bytes,
+                peer_device_ids=args.peer_device_ids,
+                peer_device_expert_bytes=args.peer_device_expert_bytes,
+                parallel_devices=args.parallel_devices,
+                target_resident_slots=args.target_resident_slots,
+                total_resident_slots=args.total_resident_slots,
+                min_slots_per_layer=args.min_slots_per_layer,
+                uniform_profile_slots=args.uniform_profile_slots,
+                link_root=args.link_root,
+                copy=args.copy,
+                rope_config=rope_config,
+                capacity=capacity,
+                tactic_cache_dir=args.tactic_cache_dir,
+                linear_bits=args.linear_bits,
+                clean_package=eff_clean,
+                _defer_clean_finalize=defer_clean,
+                ple_num_files=pcfg.effective_ple_num_files(),
+                runtime_profiles_json=args.runtime_profiles,
+            )
+            staged = staged_outputs[out_dir]
+            if pcfg.is_non_default():
+                apply_precision_config_to_package(
+                    staged,
+                    pcfg,
+                    hf_dir=precision_hf_dir,
+                    clean_package=eff_clean,
+                    tactic_cache_dir=args.tactic_cache_dir,
+                    runtime_profiles_json=args.runtime_profiles,
+                    _defer_clean_finalize=multi_job_reuse,
+                )
+            elif pcfg.wants_consolidation():
+                keep_bank_meta = not eff_clean or multi_job_reuse
+                apply_external_data_layout(
+                    staged,
+                    external_data_layout=pcfg.external_data_layout,
+                    consolidate_data_files=bool(pcfg.consolidate_data_files),
+                    ple_num_files=pcfg.ple_num_files,
+                    include_bank_metadata=keep_bank_meta,
+                )
+                if eff_clean and not multi_job_reuse:
+                    finalize_clean_package_dir(staged, tactic_cache_dir=args.tactic_cache_dir)
+            if first_built_out is None:
+                first_built_out = out_dir
+
+        if multi_job_reuse:
+            for out_dir, spec in build_jobs:
+                if args.clean_package or spec.get("clean_package"):
+                    finalize_clean_package_dir(staged_outputs[out_dir], tactic_cache_dir=args.tactic_cache_dir)
+        for out_dir, _spec in build_jobs:
+            _publish_package_output(staged_outputs[out_dir], out_dir)
+            _link_package_root(out_dir, args.link_root)
     return 0
 
 

@@ -299,16 +299,17 @@ def test_cuda_plugin_multichunk_prefill_matches_one_and_two_gpus(attention_packa
 
 def _live_batch_runs(log):
     pattern = (
-        r"live target run: first_slot=(\d+) slots=(\d+) active_mask=\d+ status_count=(\d+) "
+        r"live target run: first_slot=(\d+) slots=(\d+) active_mask=(\d+) status_count=(\d+) "
         r"single_slot_status_count=(\d+)"
     )
     return [tuple(int(value) for value in match.groups()) for match in re.finditer(pattern, log)]
 
 
-def test_cuda_plugin_batched_status_binding_on_exported_40_layer_model(cuda_plugin, monkeypatch, capfd):
+@pytest.mark.parametrize("slots", [2, 3])
+def test_cuda_plugin_batched_status_binding_on_exported_40_layer_model(cuda_plugin, monkeypatch, capfd, slots):
     package = os.environ.get("ORT_QWEN4_TEST_BATCH_MODEL")
     if not package or not cuda_plugin:
-        _skip("set ORT_QWEN4_TEST_BATCH_MODEL to a 40-layer two-slot export and configure the CUDA Plugin")
+        _skip("set ORT_QWEN4_TEST_BATCH_MODEL to a 40-layer compact-state export and configure the CUDA Plugin")
     onnx = _import_onnx()
     package = Path(package)
     decoder = json.loads((package / "genai_config.json").read_text())["model"]["decoder"]
@@ -318,7 +319,7 @@ def test_cuda_plugin_batched_status_binding_on_exported_40_layer_model(cuda_plug
     assert qsa_layers == 10
     monkeypatch.setenv("ORTGENAI_ENABLE_RUNTIME_PROFILE", "none")
     monkeypatch.setenv("ORT_QWEN4_TEST_LOG_BATCH_TARGET_RUNS", "1")
-    monkeypatch.setenv("ORT_QWEN4_MAX_BATCH_SIZE", "2")
+    monkeypatch.setenv("ORT_QWEN4_MAX_BATCH_SIZE", str(slots))
     monkeypatch.setenv("ORT_QWEN4_PIPELINE_DEVICES", "")
     monkeypatch.setenv("ORT_QWEN4_PARALLEL_DEVICES", "")
     config = og.Config(str(package))
@@ -327,7 +328,7 @@ def test_cuda_plugin_batched_status_binding_on_exported_40_layer_model(cuda_plug
             {
                 "model": {
                     "qwen4_graph": {
-                        "max_batch_size": 2,
+                        "max_batch_size": slots,
                         "pipeline_devices": "",
                         "parallel_devices": "",
                         "prefill": {"enabled": True, "chunk": 128, "warmup_lengths": [128]},
@@ -335,29 +336,32 @@ def test_cuda_plugin_batched_status_binding_on_exported_40_layer_model(cuda_plug
                     "decoder": {"session_options": {"ep.cuda.gemm_tactic_cache_to_model": "0"}},
                     "dflash2": {"session_options": {"ep.cuda.gemm_tactic_cache_to_model": "0"}},
                 },
-                "engine": {"dynamic_batching": {"max_batch_size": 2, "prefix_caching": False}},
+                "engine": {"dynamic_batching": {"max_batch_size": slots, "prefix_caching": False}},
             }
         )
     )
     model = og.Model(config)
     engine = og.Engine(model)
-    assert engine.get_capabilities().configured_max_batch_size == 2
+    assert engine.get_capabilities().configured_max_batch_size == slots
     tokenizer = og.Tokenizer(model)
     prompts = [
         tokenizer.encode("Write the integers from one to fifty separated by commas."),
         tokenizer.encode("Write the letters of the alphabet separated by commas."),
-    ]
+        tokenizer.encode("Write the days of the week separated by commas."),
+    ][:slots]
+    # With three slots the middle request stops early, so slots 0 and 2 keep decoding around an inactive slot 1.
+    lengths = [16, 4, 16] if slots == 3 else [16] * slots
 
-    def decode(rows):
+    def decode(rows, max_tokens):
         requests, outputs = [], [[] for _ in rows]
         co_scheduled = False
         try:
-            for ids in rows:
+            for ids, generated in zip(rows, max_tokens, strict=True):
                 request = engine.create_request()
                 requests.append(request)
                 turn = og.TurnOptions(request)
                 turn.set_do_sample(False)
-                turn.set_max_generated_tokens(16)
+                turn.set_max_generated_tokens(generated)
                 request.begin_turn(np.asarray(ids, dtype=np.int32), turn)
             events = engine.create_event_buffer(32)
             for _ in range(256):
@@ -370,9 +374,9 @@ def test_cuda_plugin_batched_status_binding_on_exported_40_layer_model(cuda_plug
                         row = next(i for i, request in enumerate(requests) if event.request is request)
                         outputs[row].append(int(event.token))
                         token_rows.add(row)
-                co_scheduled |= len(token_rows) == 2
+                co_scheduled |= len(token_rows) >= 2
             assert not engine.has_pending_requests()
-            assert all(len(tokens) == 16 for tokens in outputs)
+            assert [len(tokens) for tokens in outputs] == list(max_tokens)
             return outputs, co_scheduled
         finally:
             for request in requests:
@@ -381,31 +385,40 @@ def test_cuda_plugin_batched_status_binding_on_exported_40_layer_model(cuda_plug
     capfd.readouterr()
     og.set_log_options(enabled=True, warning=True)
     try:
-        baseline = [decode([prompt])[0][0] for prompt in prompts]
+        baseline = [decode([prompt], [length])[0][0] for prompt, length in zip(prompts, lengths, strict=True)]
         serial_runs = _live_batch_runs("".join(capfd.readouterr()))
-        concurrent, co_scheduled = decode(prompts)
+        concurrent, co_scheduled = decode(prompts, lengths)
         batch_runs = _live_batch_runs("".join(capfd.readouterr()))
     finally:
         og.set_log_options(enabled=False, warning=False)
 
     # Requests decoded one at a time never share a target run, so this check fails if the GPU runs them separately.
     assert not [run for run in serial_runs if run[1] > 1], serial_runs
-    assert co_scheduled, "both requests must emit tokens during the same Engine.run"
-    shared = [run for run in batch_runs if run[1] == 2]
-    assert shared, f"no live target run handled both requests: {batch_runs}"
-    for first_slot, _, status_count, single_slot_status_count in shared:
+    assert co_scheduled, "requests must emit tokens during the same Engine.run"
+    shared = [run for run in batch_runs if run[1] > 1]
+    assert [run for run in shared if run[1] == slots and run[2] == (1 << slots) - 1], (
+        f"no live target run handled every request: {batch_runs}"
+    )
+    for first_slot, batch, mask, status_count, single_slot_status_count in shared:
         assert first_slot == 0, shared
-        assert status_count == single_slot_status_count + qsa_layers, shared
+        assert mask & 1 and mask & (1 << (batch - 1)), shared
+        assert status_count == single_slot_status_count + qsa_layers * (batch - 1), shared
+    if slots == 3:
+        assert [run for run in shared if run[1] == 3 and run[2] == 0b101], (
+            f"no live target run kept slots 0 and 2 around the finished slot 1: {batch_runs}"
+        )
     assert concurrent == baseline
 
 
-def test_cuda_plugin_generates_every_token_up_to_the_context_limit(cuda_plugin, monkeypatch):
-    package = os.environ.get("ORT_QWEN4_TEST_BOUNDARY_MODEL")
-    if not package or not cuda_plugin:
-        _skip("set ORT_QWEN4_TEST_BOUNDARY_MODEL to an export built with a small --max-context-length")
-    package = Path(package)
+def _position_rows(package):
+    metadata = package / "bank_metadata.json"
+    assert metadata.is_file(), f"{package} has no bank_metadata.json"
+    return json.loads(metadata.read_text()).get("position_config") or {}
+
+
+def _decode_to_context_limit(package, monkeypatch, generated=48):
+    """Decodes until the request reaches the context limit; returns (tokens, failure)."""
     context_length = json.loads((package / "genai_config.json").read_text())["search"]["max_length"]
-    generated = 48
     monkeypatch.setenv("ORTGENAI_ENABLE_RUNTIME_PROFILE", "none")
     config = og.Config(str(package))
     config.overlay(json.dumps({"engine": {"dynamic_batching": {"max_batch_size": 1, "prefix_caching": False}}}))
@@ -416,21 +429,52 @@ def test_cuda_plugin_generates_every_token_up_to_the_context_limit(cuda_plugin, 
     # The final verify windows read positions past the context limit, which only the extra table rows cover.
     prompt = np.resize(np.asarray(text, dtype=np.int32), context_length - generated)
     request = engine.create_request()
+    tokens, failure = [], None
     try:
         turn = og.TurnOptions(request)
         turn.set_do_sample(False)
         turn.set_max_generated_tokens(generated)
         request.begin_turn(prompt, turn)
         events = engine.create_event_buffer(32)
-        tokens = []
         for _ in range(4 * generated):
-            if not engine.has_pending_requests():
+            if failure is not None or not engine.has_pending_requests():
                 break
             for event in engine.run(events):
-                assert not event.flags & og.EngineEventFlags.FAILED, event.error_code
-                if event.flags & og.EngineEventFlags.TOKEN:
+                if event.flags & og.EngineEventFlags.FAILED:
+                    failure = event.error_code
+                elif event.flags & og.EngineEventFlags.TOKEN:
                     tokens.append(int(event.token))
-        assert not engine.has_pending_requests()
+        if failure is None:
+            assert not engine.has_pending_requests()
+    except RuntimeError as error:
+        failure = error
     finally:
         request.close()
+        del request, engine, model
+        gc.collect()
+    return tokens, failure
+
+
+def test_cuda_plugin_generates_every_token_up_to_the_context_limit(cuda_plugin, monkeypatch):
+    package = os.environ.get("ORT_QWEN4_TEST_BOUNDARY_MODEL")
+    if not package or not cuda_plugin:
+        _skip("set ORT_QWEN4_TEST_BOUNDARY_MODEL to a default procedural export (no --max-context-length)")
+    package = Path(package)
+    context_length = json.loads((package / "genai_config.json").read_text())["search"]["max_length"]
+    # An explicit --max-context-length export always had the lookahead rows; only a default export exercises the fix.
+    positions = _position_rows(package)
+    assert positions.get("capacity") is None, "the boundary model must be a default export, not --max-context-length"
+    assert positions.get("target_rows") == positions.get("draft_rows") == context_length + 16, positions
+    generated = 48
+    tokens, failure = _decode_to_context_limit(package, monkeypatch, generated)
+    assert failure is None, failure
     assert len(tokens) == generated
+
+    # A paired export made before the fix has only context_length target rows and fails at the same boundary.
+    legacy = os.environ.get("ORT_QWEN4_TEST_LEGACY_BOUNDARY_MODEL")
+    if legacy:
+        legacy = Path(legacy)
+        assert json.loads((legacy / "genai_config.json").read_text())["search"]["max_length"] == context_length
+        assert _position_rows(legacy).get("target_rows", context_length) == context_length
+        _, legacy_failure = _decode_to_context_limit(legacy, monkeypatch, generated)
+        assert legacy_failure is not None, "a default export without lookahead rows decoded past its table"

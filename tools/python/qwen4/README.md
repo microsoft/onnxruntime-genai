@@ -34,7 +34,10 @@ the export (all listed in `session_options.custom_ops_libraries`, resolved insid
 Use a unified-prefill exported package containing `DynamicSparseAttention`, a matching GenAI build from this tree,
 and its CUDA Plugin/custom-op libraries. Set `ORT_QWEN4_TEST_MODEL` and `ORT_QWEN4_TEST_CUDA_PLUGIN`;
 set `ORT_QWEN4_TEST_PIPELINE_DEVICES=1,0` for the two-GPU gate (Stage 0 on GPU 1, Stage 1 on GPU 0).
-Set `ORT_QWEN4_TEST_BATCH_MODEL` to a 40-layer compact-state export to also exercise the status binding with two requests.
+Set `ORT_QWEN4_TEST_BATCH_MODEL` to a 40-layer compact-state export to also exercise the status binding with two requests,
+and with three requests whose middle one finishes first (an inactive slot between two active ones).
+Set `ORT_QWEN4_TEST_BOUNDARY_MODEL` to a default procedural export (no `--max-context-length`) to decode up to the context
+limit; optionally set `ORT_QWEN4_TEST_LEGACY_BOUNDARY_MODEL` to the same export made without the lookahead rows, which must fail.
 
 ```bash
 python -m pytest test/python/test_qwen4_graph_lifecycle.py -k "cold_cache_attention or multichunk_prefill or batched_status_binding" -v
