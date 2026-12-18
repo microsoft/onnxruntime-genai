@@ -189,8 +189,9 @@ struct Florence2State : State {
 Florence2Model::Florence2Model(std::unique_ptr<Config> config, OrtEnv& ort_env)
     : Model{std::move(config)} {
   const auto& m = config_->model;
-  if (p_device_->GetType() != DeviceType::CPU && p_device_->GetType() != DeviceType::CUDA)
-    throw std::runtime_error("Florence-2 requires the CPU or CUDA execution provider");
+  if (p_device_->GetType() != DeviceType::CPU && p_device_->GetType() != DeviceType::CUDA &&
+      p_device_->GetType() != DeviceType::WEBGPU)
+    throw std::runtime_error("Florence-2 requires the CPU, CUDA, or WebGPU execution provider");
   if (config_->engine.dynamic_batching || m.encoder.session_options || config_->model.draft ||
       !m.decoder.pipeline.empty() || m.decoder.num_hidden_layers <= 0 ||
       m.vision.num_visual_tokens <= 0 || m.vision.num_visual_tokens >= m.context_length ||

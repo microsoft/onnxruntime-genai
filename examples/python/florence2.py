@@ -39,10 +39,10 @@ def main():
     parser.add_argument("-i", "--image", required=True)
     parser.add_argument("-t", "--task", default="<CAPTION>", help="Florence task tag, optionally followed by text")
     parser.add_argument("--max-length", type=int, default=128, help="Decoder length including the two-token seed")
-    parser.add_argument("--ep-path", help="Path to the CUDA EP plugin library for a CUDA package")
+    parser.add_argument("--ep-path", help="Path to the CUDA or WebGPU EP plugin library")
     args = parser.parse_args()
 
-    register_ep("CUDAExecutionProvider" if args.ep_path else "follow_config", args.ep_path, False)
+    register_ep("Florence2" if args.ep_path else "follow_config", args.ep_path, False)
     model = og.Model(args.model)
     eos = json.loads(Path(args.model, "genai_config.json").read_text(encoding="utf-8"))["model"]["eos_token_id"]
     eos_ids = eos if isinstance(eos, list) else [eos]
