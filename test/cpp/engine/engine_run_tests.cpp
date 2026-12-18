@@ -7071,6 +7071,46 @@ TEST_F(EngineRunTest, DraftTreeSampledNonContiguousPathAndMixedBatch) {
   EXPECT_EQ(stats.draft_tokens_evaluated, 4u);
 }
 
+TEST_F(EngineRunTest, DraftTreeFullVocabularyRejectionSamplesResidual) {
+  const int32_t eos = EosToken(*model_);
+  auto engine = MakeDoublesEngine(model_, /*capacity=*/8, eos == 5 ? 6 : 5);
+  engine.cache->SetMaxDraftTokensPerStep(1);
+  auto options = SampledTurnOptions(SeedWithFirstHostDrawBetween(0.31f, 0.34f));
+  options.temperature = 1.0f;
+  options.top_k = 0;
+  options.top_p = 1.0f;
+  auto request = CreateRequestWithPrompt(engine.engine, Prompt(10), options);
+  ASSERT_EQ(RunOne(*engine.engine).request, request);
+
+  const size_t vocab_size = static_cast<size_t>(model_->config_->model.vocab_size);
+  constexpr int32_t proposed = 11;
+  constexpr int32_t correction = 25;
+  std::vector<float> logits(vocab_size, 0.0f);
+  logits[correction] = std::log(4.0f * static_cast<float>(vocab_size));
+  SampledCategorical selection;
+  ComputeSampledCategorical(logits, 0, 1.0f, 1.0f, selection);
+  ASSERT_EQ(selection.indices.size(), vocab_size);
+
+  // The target assigns about 20% mass to all non-correction tokens. A uniform proposal over
+  // those tokens is rejected by the chosen draw and leaves only the correction in the residual.
+  TargetTokenSelection proposal;
+  for (size_t token = 0; token < vocab_size; ++token) {
+    if (token != static_cast<size_t>(correction)) {
+      proposal.indices.push_back(static_cast<int32_t>(token));
+      proposal.probs.push_back(1.0f / static_cast<float>(vocab_size - 1));
+    }
+  }
+  request->SetDraftTree(std::array{proposed}, std::array<int32_t, 2>{-1, 0},
+                        std::array<int32_t, 2>{0, 1}, std::span{&proposal, 1});
+  engine.executor->SetVerifyRowLogits({logits, logits});
+
+  const auto event = RunOne(*engine.engine);
+  EXPECT_EQ(event.token, correction);
+  const auto stats = engine.engine->GetSpeculativeStats();
+  EXPECT_EQ(stats.draft_tokens_evaluated, 1u);
+  EXPECT_EQ(stats.draft_tokens_accepted, 0u);
+}
+
 TEST_F(EngineRunTest, DraftTreeStopBudgetTruncationAndRetryableRollback) {
   const int32_t eos = EosToken(*model_);
   const int32_t filler = eos == 5 ? 6 : 5;
