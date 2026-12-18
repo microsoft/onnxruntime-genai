@@ -207,6 +207,17 @@ struct BoltBatchSession final : FixedSlotSession {
     if (!params->search.chunk_size && model->engine_max_scheduled_tokens_) {
       params->search.chunk_size = model->engine_max_scheduled_tokens_;
     }
+    // Model sampling/penalty defaults stay on the model config; ValidateTurn checks each turn's policy.
+    params->search.do_sample = false;
+    params->search.min_length = 0;
+    params->search.repetition_penalty = 1.0f;
+    params->search.no_repeat_ngram_size = 0;
+    if (params->speculative.max_draft_tokens != 0 && model->config_->model.dflash2.sliding_window <= 0) {
+      // Per-slot auxiliary prefill buffers only hold the drafter window.
+      throw std::runtime_error(
+          "nemotron_bolt multi-slot Engine speculative decoding requires a windowed DFlash2 drafter "
+          "(model.dflash2.sliding_window > 0).");
+    }
     ValidateNemotronBoltSearch(*params);
   }
 

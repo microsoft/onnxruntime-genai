@@ -195,7 +195,8 @@ struct NemotronBoltState : private std::unique_lock<std::mutex>, State {
 
 // Multi-slot continuous-batching execution state over shared PagedAttention blocks, banked
 // recurrent state [max_slots, 8, ...], and a shared batched DFlash2 drafter.
-struct NemotronBoltBatchState : State {
+// The first base keeps the execution lock alive through member and State destruction.
+struct NemotronBoltBatchState : private std::unique_lock<std::mutex>, State {
   NemotronBoltBatchState(const NemotronBoltModel& model, const GeneratorParams& params, size_t max_slots);
   ~NemotronBoltBatchState() override;
   DeviceSpan<float> Run(int, DeviceSpan<int32_t>&, DeviceSpan<int32_t>) override;

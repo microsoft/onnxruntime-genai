@@ -1360,8 +1360,10 @@ Tensor& NemotronBoltBatchState::AddBaseTensor(const std::string& name, bool inpu
 NemotronBoltBatchState::NemotronBoltBatchState(const NemotronBoltModel& model,
                                                const GeneratorParams& params,
                                                size_t max_slots)
-    : State{params, model}, bolt_{model}, max_slots_{std::max<size_t>(1, max_slots)} {
-  std::lock_guard lock{model.execution_mutex_};
+    : std::unique_lock<std::mutex>{model.execution_mutex_},
+      State{params, model},
+      bolt_{model},
+      max_slots_{std::max<size_t>(1, max_slots)} {
   Require(model.paged_attention_ && model.batched_recurrent_ && model.dynamic_prefill_ &&
               model.has_logit_rows_ && model.has_aux_rows_ && max_slots_ <= kBoltMaxBatchSize &&
               model.paged_num_blocks_ >= max_slots_,
@@ -1595,6 +1597,8 @@ NemotronBoltBatchState::NemotronBoltBatchState(const NemotronBoltModel& model,
         model.drafter_model_, kBoltPagedBlockSize, blocks, max_slots_, /*fixed_single_request=*/false);
     drafter_->SetPinnedBlockTableWidth(true);
     drafter_->SetPaddedDecodeSteps(true);
+    Require(drafter_->ContextWindow() != 0,
+            "multi-slot speculative decoding requires a windowed DFlash2 drafter (model.dflash2.sliding_window > 0)");
     max_single_prefill_aux_rows =
         ((std::max(drafter_->ContextWindow(), kBoltVerifyRows) + kBoltVerifyRows - 1) / kBoltVerifyRows + 1) *
         kBoltVerifyRows;
@@ -1690,9 +1694,12 @@ NemotronBoltBatchState::NemotronBoltBatchState(const NemotronBoltModel& model,
     }
     ResetAll();
   }
+  unlock();
 }
 
-NemotronBoltBatchState::~NemotronBoltBatchState() = default;
+NemotronBoltBatchState::~NemotronBoltBatchState() {
+  lock();
+}
 
 DeviceSpan<float> NemotronBoltBatchState::Run(int, DeviceSpan<int32_t>&, DeviceSpan<int32_t>) {
   throw std::runtime_error("nemotron_bolt uses native block decoding, not the logits search path");
