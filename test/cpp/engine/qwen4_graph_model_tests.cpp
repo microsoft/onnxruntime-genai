@@ -1568,6 +1568,33 @@ TEST(Qwen4ContextSyncTest, TheCapacityFollowsEveryGraphWhateverTheLimit) {
   EXPECT_NO_THROW(ValidateQwen4CacheShapes(padded, static_cast<int>(kv_cap), "target"));
 }
 
+TEST(Qwen4ContextSyncTest, MaxRequestLengthCapsToRotaryPositionsMinusVerifyRows) {
+  Qwen4GraphLimits exact_256k{};
+  exact_256k.rotary_positions = 262144;
+  // Unpadded 262,144-row rotary table leaves 8 verify rows of headroom for DFlash2 (block_size = 8).
+  EXPECT_EQ(ResolveQwen4MaxRequestLength(262144, 262144, exact_256k, 8), 262136u);
+  EXPECT_EQ(ResolveQwen4MaxRequestLength(262144, 262144, exact_256k, 2), 262142u);
+  // A smaller kv_limit or context_length still wins.
+  EXPECT_EQ(ResolveQwen4MaxRequestLength(131072, 262144, exact_256k, 8), 131072u);
+  EXPECT_EQ(ResolveQwen4MaxRequestLength(262144, 65536, exact_256k, 8), 65536u);
+
+  // Padded rotary tables (>= 262,144 + verify_rows) preserve the full 262,144 ceiling.
+  Qwen4GraphLimits padded_256k{};
+  padded_256k.rotary_positions = 262160;
+  EXPECT_EQ(ResolveQwen4MaxRequestLength(262144, 262144, padded_256k, 8), 262144u);
+
+  // Undeclared rotary limits leave the KV / context limit unchanged.
+  Qwen4GraphLimits undeclared{};
+  EXPECT_EQ(ResolveQwen4MaxRequestLength(262144, 262144, std::nullopt, 8), 262144u);
+  EXPECT_EQ(ResolveQwen4MaxRequestLength(262144, 262144, undeclared, 8), 262144u);
+  EXPECT_EQ(ResolveQwen4MaxRequestLength(262144, 0, std::nullopt, 8), 262144u);
+
+  // Degenerate rotary_positions <= verify_rows clamps to 1 rather than 0 (unlimited).
+  Qwen4GraphLimits tiny{};
+  tiny.rotary_positions = 8;
+  EXPECT_EQ(ResolveQwen4MaxRequestLength(262144, 262144, tiny, 8), 1u);
+}
+
 // The DFlash drafter's prompt-feature buffer gives every slot Qwen4DflashPromptSlotRows rows. The warm-up of the drafter views
 // verify_rows rows of every slot from it, so a prefill.chunk below the verify width (chunk 4 against S=8) must not shrink it.
 TEST(Qwen4DflashPromptBufferTest, EverySlotOwnsAtLeastAChunkAndTheVerifyWidthOfRows) {
