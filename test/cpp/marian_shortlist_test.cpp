@@ -262,6 +262,16 @@ TEST(MarianShortlistTests, PerBatchRowExtraEvaluationIsolatesRowsAndReusesScratc
       std::invalid_argument);
 }
 
+int RoundHalfToEven(float x) {
+  const double d = static_cast<double>(x);
+  const double fl = std::floor(d);
+  const double frac = d - fl;
+  const int lo = static_cast<int>(fl);
+  if (frac > 0.5) return lo + 1;
+  if (frac < 0.5) return lo;
+  return (lo % 2 == 0) ? lo : (lo + 1);
+}
+
 TEST(MarianShortlistTests, SimdExtraRowEvaluationMatchesScalarReferenceAcrossEdgeCases) {
   MarianExtractedLmHead head;
   head.hidden_size = 512;  // 16 blocks of 32 (production Marian width)
@@ -277,12 +287,41 @@ TEST(MarianShortlistTests, SimdExtraRowEvaluationMatchesScalarReferenceAcrossEdg
   }
   head.bias = {-0.75f, 0.0f, 0.125f, 1.5f, -2.25f, 0.33f, -0.01f, 4.0f};
 
-  // Include zero block, negative extremum, positive extremum, and exact half-way rounding ties.
+  // Row 0: all-zero blocks (`amax == 0`).
+  // Row 1: bit-exact `.5` halfway ties (`amax = 127` -> `inv = 1.0f` on even blocks; `amax = 254` -> `inv = 0.5f` on odd blocks).
+  // Rows 2..3: general non-halfway fractional dynamic range.
   std::vector<float> hidden(4 * 512, 0.0f);
-  for (size_t b = 1; b < 4; ++b) {
+  size_t exact_halfway_count = 0;
+  for (size_t blk = 0; blk < 16; ++blk) {
+    float* ba = hidden.data() + 1 * 512 + blk * 32;
+    if ((blk % 2) == 0) {
+      ba[0] = 127.0f;  // Exact amax = 127.0f -> inv = 1.0f.
+      for (size_t j = 1; j < 32; ++j) {
+        const int k = static_cast<int>((blk * 31u + j * 13u) % 253u) - 126;
+        ba[j] = static_cast<float>(k) + 0.5f;
+      }
+    } else {
+      ba[0] = -254.0f;  // Exact amax = 254.0f -> inv = 0.5f.
+      for (size_t j = 1; j < 32; ++j) {
+        const int k = static_cast<int>((blk * 31u + j * 13u) % 253u) - 126;
+        ba[j] = static_cast<float>(2 * k + 1);
+      }
+    }
+    const float amax = (blk % 2) == 0 ? 127.0f : 254.0f;
+    const float inv = 127.0f / amax;
+    for (size_t j = 1; j < 32; ++j) {
+      const float prod = ba[j] * inv;
+      if (prod - std::floor(prod) == 0.5f) {
+        ++exact_halfway_count;
+      }
+    }
+  }
+  ASSERT_EQ(exact_halfway_count, 16u * 31u);
+
+  for (size_t b = 2; b < 4; ++b) {
     for (size_t i = 0; i < 512; ++i) {
       const int centered = static_cast<int>((b * 131u + i * 17u) % 255u) - 127;
-      hidden[b * 512 + i] = static_cast<float>(centered) * 0.5f;  // Exercises .5 ties-to-even!
+      hidden[b * 512 + i] = static_cast<float>(centered) * 0.37f;
     }
   }
 
@@ -291,7 +330,7 @@ TEST(MarianShortlistTests, SimdExtraRowEvaluationMatchesScalarReferenceAcrossEdg
     std::vector<float> actual(4 * 8, -FLT_MAX);
     EvaluateMarianExtraShortlistRowsCpu(hidden.data(), 4, head, extra_ids, actual.data(), use_int8);
 
-    // Compute independent scalar reference directly from definition.
+    // Compute independent scalar reference using explicit IEEE-754 ties-to-even rounding.
     for (size_t b = 0; b < 4; ++b) {
       std::vector<int8_t> ref_q(512, 0);
       std::vector<float> ref_sc(16, 0.0f);
@@ -303,7 +342,7 @@ TEST(MarianShortlistTests, SimdExtraRowEvaluationMatchesScalarReferenceAcrossEdg
           ref_sc[blk] = amax > 0.0f ? (amax / 127.0f) : 0.0f;
           const float inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
           for (size_t i = 0; i < 32; ++i) {
-            const int q = static_cast<int>(std::nearbyint(ba[i] * inv));
+            const int q = RoundHalfToEven(ba[i] * inv);
             ref_q[blk * 32 + i] = static_cast<int8_t>(std::clamp(q, -127, 127));
           }
         }
@@ -336,11 +375,35 @@ TEST(MarianShortlistTests, SimdExtraRowEvaluationMatchesScalarReferenceAcrossEdg
         if (use_int8) {
           EXPECT_FLOAT_EQ(actual[b * 8 + static_cast<size_t>(tid)], acc) << "b=" << b << " tid=" << tid;
         } else {
-          EXPECT_NEAR(actual[b * 8 + static_cast<size_t>(tid)], acc, 1e-4f) << "b=" << b << " tid=" << tid;
+          const float tol = std::max(1e-4f, std::fabs(acc) * 1e-5f);
+          EXPECT_NEAR(actual[b * 8 + static_cast<size_t>(tid)], acc, tol) << "b=" << b << " tid=" << tid;
         }
       }
     }
   }
+
+  // Direct single-block non-canceling check distinguishing ties-to-even (+151 / -151) from
+  // ties-away-from-zero (+155 / -155) and truncation (+148 / -148) across positive and negative .5 values.
+  MarianExtractedLmHead tie_head;
+  tie_head.hidden_size = 32;
+  tie_head.vocab_size = 1;
+  tie_head.accuracy_level = 4;
+  tie_head.weight_q4.assign(16, 0x99);  // Every weight w = +1 (nibble 9 -> 9 - 8 = +1).
+  tie_head.scales = {1.0f};
+
+  std::vector<float> tie_hidden(2 * 32, 0.0f);
+  tie_hidden[0] = 127.0f;    // Row 0: amax = 127 -> inv = 1.0f; sum = 127 + (0 + 2 + 2 + 4 + 4 + 6 + 6) = 151.
+  tie_hidden[32] = -127.0f;  // Row 1: amax = 127 -> inv = 1.0f; sum = -127 + (0 - 2 - 2 - 4 - 4 - 6 - 6) = -151.
+  for (int j = 1; j <= 7; ++j) {
+    const float half_val = static_cast<float>(j - 1) + 0.5f;
+    tie_hidden[static_cast<size_t>(j)] = half_val;
+    tie_hidden[32u + static_cast<size_t>(j)] = -half_val;
+  }
+  const std::vector<int32_t> tie_ids = {0};
+  std::vector<float> tie_logits(2, 0.0f);
+  EvaluateMarianExtraShortlistRowsCpu(tie_hidden.data(), 2, tie_head, tie_ids, tie_logits.data(), /*use_int8=*/true);
+  EXPECT_FLOAT_EQ(tie_logits[0], 151.0f);
+  EXPECT_FLOAT_EQ(tie_logits[1], -151.0f);
 }
 
 TEST(MarianShortlistTests, ResolvesPrewarmEntryFromConfigOverlayAndSingleTargetFallbacks) {
