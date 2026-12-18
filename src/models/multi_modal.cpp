@@ -211,6 +211,11 @@ DeviceSpan<float> NemotronOmniVisionState::Run(int current_length, DeviceSpan<in
   }
   const int64_t num_slices = pixel_shape[0];
   const int64_t channels = pixel_shape[1];
+  if (num_slices <= 0 || pixel_shape[2] <= 0 || pixel_shape[3] <= 0) {
+    throw std::runtime_error("NemotronOmniVisionState: pixel_values has shape [" + std::to_string(num_slices) + ", " +
+                             std::to_string(channels) + ", " + std::to_string(pixel_shape[2]) + ", " +
+                             std::to_string(pixel_shape[3]) + "]; the slice count, height and width must be positive.");
+  }
 
   // 3 channels are one RGB image; 6 are the two RGB frames of a video tubelet.
   OrtSession* session = model_.vision_session_.get();
@@ -225,33 +230,47 @@ DeviceSpan<float> NemotronOmniVisionState::Run(int current_length, DeviceSpan<in
   }
 
   // One slice fills the whole buffer: run it as it stands.
-  if (num_slices <= 1) {
+  if (num_slices == 1) {
     State::Run(*session);
     return {};
   }
 
   const auto features_info = outputs_[features_index]->GetTensorTypeAndShapeInfo();
   const auto features_shape = features_info->GetShape();  // [total_tokens, hidden]
+  if (features_shape.empty() || features_shape.back() <= 0) {
+    throw std::runtime_error("NemotronOmniVisionState: the image_features buffer has no positive hidden size (rank " +
+                             std::to_string(features_shape.size()) + ").");
+  }
   const int64_t hidden_size = features_shape.back();
-  const int64_t total_tokens = features_info->GetElementCount() / hidden_size;
+  const int64_t total_tokens = static_cast<int64_t>(features_info->GetElementCount()) / hidden_size;
+  if (total_tokens <= 0) {
+    throw std::runtime_error("NemotronOmniVisionState: the image_features buffer holds no image token, but pixel_values has " +
+                             std::to_string(num_slices) + " slices.");
+  }
   if (total_tokens % num_slices != 0) {
     throw std::runtime_error("NemotronOmniVisionState: " + std::to_string(total_tokens) + " image tokens cannot be split over " +
                              std::to_string(num_slices) + " equally sized slices.");
   }
   const int64_t tokens_per_slice = total_tokens / num_slices;
 
-  const auto pixel_type = pixel_info->GetElementType();
-  const size_t pixel_slice_bytes = static_cast<size_t>(pixel_shape[1] * pixel_shape[2] * pixel_shape[3]) * Ort::SizeOf(pixel_type);
-  const auto* pixel_data = static_cast<const uint8_t*>(inputs_[pixel_index]->GetTensorRawData());
-  const size_t feature_slice_bytes = static_cast<size_t>(tokens_per_slice * hidden_size) * Ort::SizeOf(features_info->GetElementType());
-  auto features_bytes = ByteWrapTensor(*p_session_device_, *outputs_[features_index]);
-
   OrtValue* pixel_batch = inputs_[pixel_index];
   OrtValue* feature_batch = outputs_[features_index];
+
+  const auto pixel_type = pixel_info->GetElementType();
+  const size_t pixel_slice_bytes = static_cast<size_t>(pixel_shape[1] * pixel_shape[2] * pixel_shape[3]) * Ort::SizeOf(pixel_type);
+  const size_t feature_slice_bytes = static_cast<size_t>(tokens_per_slice * hidden_size) * Ort::SizeOf(features_info->GetElementType());
+  auto features_bytes = ByteWrapTensor(*p_session_device_, *feature_batch);
+
+  // pixel_values is the caller's tensor and may sit in device memory, which the host cannot read.
+  // Each slice is a view into the batch that keeps its memory info, so the session is handed the
+  // slice the same way it is handed the whole batch above and nothing is copied on the host.
+  auto* pixel_data = static_cast<uint8_t*>(pixel_batch->GetTensorMutableRawData());
+  const std::vector<int64_t> slice_shape{1, pixel_shape[1], pixel_shape[2], pixel_shape[3]};
+
   for (int64_t slice = 0; slice < num_slices; ++slice) {
-    auto slice_pixels = OrtValue::CreateTensor(Ort::Allocator::GetWithDefaultOptions(),
-                                               std::vector<int64_t>{1, pixel_shape[1], pixel_shape[2], pixel_shape[3]}, pixel_type);
-    std::memcpy(slice_pixels->GetTensorMutableRawData(), pixel_data + static_cast<size_t>(slice) * pixel_slice_bytes, pixel_slice_bytes);
+    auto slice_pixels = OrtValue::CreateTensor(pixel_batch->GetTensorMemoryInfo(),
+                                               pixel_data + static_cast<size_t>(slice) * pixel_slice_bytes, pixel_slice_bytes,
+                                               slice_shape, pixel_type);
     auto slice_features = OrtValue::CreateTensor(p_session_device_->GetAllocator(),
                                                  std::vector<int64_t>{tokens_per_slice, hidden_size}, features_info->GetElementType());
 
