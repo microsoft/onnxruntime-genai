@@ -1,6 +1,7 @@
 #include "generator/generators.h"
 #include "decoder_only.h"
 #include "engram.h"
+#include "ep/webgpu/interface.h"
 #include "io/qwen_vl_position_inputs.h"
 #include "io/windowed_kv_cache.h"
 #include "io/windowed_position_inputs.h"
@@ -11,6 +12,13 @@
 namespace Generators {
 DecoderOnly_Model::DecoderOnly_Model(std::unique_ptr<Config> config, OrtEnv& ort_env)
     : Model{std::move(config)} {
+  constexpr const char* replay_dispatches = "ep.webgpuexecutionprovider.graphReplayDispatches";
+  if (p_device_->GetType() == DeviceType::WEBGPU &&
+      IsWebGPUGreedySelectionEnabled(*p_device_) &&
+      !session_options_->HasConfigEntry(replay_dispatches) &&
+      !session_options_->HasConfigEntry("ep.webgpuexecutionprovider.maxNumPendingDispatches")) {
+    session_options_->AddConfigEntry(replay_dispatches, "256");
+  }
   session_decoder_ = CreateSession(ort_env, config_->model.decoder.filename, session_options_.get());
   session_info_.Add(*session_decoder_);
   auto metadata = session_decoder_->GetModelMetadata();
@@ -405,6 +413,47 @@ void DecoderOnly_State::RewindTo(size_t index) {
     ple_state_->RewindTo(index);
   if (indexer_cache_)
     indexer_cache_->RewindTo(index);
+}
+
+bool DecoderOnly_State::SupportsGreedyBlock() const {
+  const auto& decoder = model_.config_->model.decoder;
+  const auto& inputs = decoder.inputs;
+  const auto logits_type = logits_.GetType();
+  const auto input_ids_type = model_.session_info_.GetInputDataType(inputs.input_ids);
+  return params_->use_graph_capture && params_->IsPastPresentShareBufferEnabled(model_.config_->model.type) &&
+         model_.IsPruned() && !decoder.sliding_window &&
+         (logits_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT || logits_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) &&
+         (input_ids_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 || input_ids_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64) &&
+         !recurrent_state_ && !ple_state_ && !indexer_cache_ && !engram_state_ &&
+         !rope_context_length_ && !hidden_states_ && !hidden_states_output_ &&
+         p_session_device_inputs_->GetType() == DeviceType::WEBGPU &&
+         !model_.session_info_.HasInput(inputs.current_sequence_length) &&
+         !model_.session_info_.HasInput(inputs.past_sequence_length);
+}
+
+OrtValue* DecoderOnly_State::GetRawLogitsTensor(ONNXTensorElementDataType& out_type) const {
+  out_type = logits_.GetType();
+  return logits_.GetRawOrtTensor();
+}
+
+OrtValue* DecoderOnly_State::PrepareGreedyBlockInputIds(ONNXTensorElementDataType& out_type) {
+  return input_ids_.PrepareSingleTokenInput(out_type);
+}
+
+OrtValue* DecoderOnly_State::RunGreedyBlockStep(int total_length, ONNXTensorElementDataType& out_logits_type) {
+  // Caller has already written the single next token directly into the prepared input_ids_ buffer.
+  position_inputs_->Update({}, total_length, 1);
+  if (kv_cache_)
+    kv_cache_->Update({}, total_length);
+  logits_.Update({}, 1);
+  if (model_.config_->model.decoder.run_options.has_value()) {
+    State::SetRunOptions(model_.config_->model.decoder.run_options.value());
+  }
+  const bool graph_capture_this_run = params_->use_graph_capture && params_->max_graph_capture_length >= 1;
+  State::Run(*model_.session_decoder_, graph_capture_this_run, 1, 0);
+  if (kv_cache_) kv_cache_->OnRunComplete();
+  out_logits_type = logits_.GetType();
+  return logits_.GetRawOrtTensor();
 }
 
 void DecoderOnly_State::SnapshotState(size_t position) {

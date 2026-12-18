@@ -15,18 +15,21 @@ void RunStandardDecodingStep(Generator& g) {
         "GenerateNextToken called with no prior state. Please call AppendTokens, SetLogits, or "
         "SetInputs before calling GenerateNextToken.");
 
+  auto& search = g.search_->params_->search;
   if (!g.computed_logits_) {
     auto next_tokens = g.search_->GetNextTokens();
     if (g.last_action_ == Generator::Action::rewound)
       g.search_->AppendTokens(next_tokens);
-    g.ComputeLogits(next_tokens);
+    const bool select_greedy_on_device = g.IsGreedySampling() && !g.guidance_logits_processor_ &&
+                                         g.search_->GetSequenceLength() >= search.min_length &&
+                                         search.repetition_penalty == 1.0f && search.no_repeat_ngram_size <= 0;
+    g.ComputeLogits(next_tokens, select_greedy_on_device);
   }
   if (g.guidance_logits_processor_) {
     auto logits = g.GetLogits();
     g.guidance_logits_processor_->ProcessLogits(logits);
   }
   g.computed_logits_ = false;
-  auto& search = g.search_->params_->search;
   g.search_->ApplyMinLength(search.min_length);
   g.search_->ApplyRepetitionPenalty(search.repetition_penalty);
   g.search_->ApplyNoRepeatNgram(search.no_repeat_ngram_size);

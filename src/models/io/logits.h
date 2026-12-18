@@ -19,6 +19,9 @@ struct Logits {
               std::optional<ValidTokenRange> valid_token_range = std::nullopt,
               std::span<const size_t> row_valid_lengths = {});
 
+  OrtValue* GetRawOrtTensor() const { return output_raw_ ? output_raw_->GetOrtTensor() : nullptr; }
+  ONNXTensorElementDataType GetType() const { return type_; }
+
  private:
   State& state_;
   const Model& model_{state_.model_};
