@@ -616,9 +616,11 @@ def consolidate_package_external_data(
 ) -> dict[str, object]:
     """Stage the complete per-model relayout, reload every graph, and roll back replacement failures."""
     # A package whose only decoder is nested (e.g. `decoder/model.onnx`) has no root graph to merge, but an
-    # explicit PLE relayout still applies.
-    if ple_num_files is None and not (pkg_dir / "model.onnx").is_file() and not any(pkg_dir.glob("model_*.onnx")):
-        return {"consolidated": False}
+    # explicit PLE relayout still applies. It stages only the PLE table and shards, and nothing when they already match.
+    if not (pkg_dir / "model.onnx").is_file() and not any(pkg_dir.glob("model_*.onnx")):
+        if ple_num_files is None:
+            return {"consolidated": False}
+        return relayout_ple_data_files(pkg_dir, ple_num_files)
     with _staged_package_update(pkg_dir) as stage:
         return consolidate_package_external_data_staged(
             stage, target_data_name, include_bank_metadata=include_bank_metadata, ple_num_files=ple_num_files

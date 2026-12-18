@@ -17,15 +17,10 @@ void DecoderOnlyPipelineModel::ValidateStageKvCacheLayout(const Config::Model::D
   if (!options) return;
   SessionInfo stage_info;
   stage_info.Add(session);
-  const auto& decoder = config_->model.decoder;
-  std::vector<int> owned_layers;
-  for (const int lid : PagedKeyValueLayerIds(*config_)) {
-    const auto past_k = ComposeKeyValueName(decoder.inputs.past_key_names, lid);
-    const auto past_v = ComposeKeyValueName(decoder.inputs.past_value_names, lid);
-    if (stage_info.HasInput(past_k) || stage_info.HasInput(past_v)) {
-      owned_layers.push_back(lid);
-    }
-  }
+  const std::span<const Config::NamedString> stage_entries =
+      stage.session_options ? std::span<const Config::NamedString>{stage.session_options->config_entries}
+                            : std::span<const Config::NamedString>{};
+  const std::vector<int> owned_layers = PipelineStageKvCacheLayers(*config_, stage_info, stage_entries);
   if (owned_layers.empty()) return;
   auto generated_entries = kv_cache_kind_only_layer_entries_;
   if (stage.session_options) {

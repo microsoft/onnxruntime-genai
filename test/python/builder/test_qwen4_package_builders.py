@@ -500,6 +500,31 @@ def test_rope_config_outside_output_remains_supported(builders, tmp_path, monkey
     assert rope_path.read_bytes() == before
 
 
+def test_repeated_presets_build_and_publish_each_destination_once(builders, tmp_path, monkeypatch):
+    pkg = builders.pkg
+    reuse, root = tmp_path / "reuse", tmp_path / "models"
+    reuse.mkdir()
+    built = []
+
+    def fake_build(out_pkg, base_pkg=None, *, _output_cleanup, _staged_outputs, **_):
+        staged = pkg._stage_package_output(out_pkg, _output_cleanup)
+        staged.mkdir()
+        (staged / "model.onnx").write_text(out_pkg.name)
+        _staged_outputs[out_pkg] = staged
+        built.append(out_pkg.name)
+        return {}
+
+    monkeypatch.setattr(pkg, "_build_rc5_package", fake_build)
+    monkeypatch.setattr(pkg, "apply_external_data_layout", lambda *_, **__: None)
+    # `rc5_all_int4` is an alias of `all_int4`, which is also named twice.
+    argv = ["--reuse-banks-from", str(reuse), "--models-root", str(root)]
+    assert pkg.main([*argv, "--presets", "all_int4,top08,rc5_all_int4,all_int4"]) == 0
+    names = [pkg.resolve_preset_spec(name)["pkg_name"] for name in ("all_int4", "top08")]
+    assert built == names
+    assert sorted(p.name for p in root.iterdir()) == sorted(names)
+    assert all((root / name / "model.onnx").read_text() == name for name in names)
+
+
 def test_config_migration_and_rc5_session_options(builders):
     pkg = builders.pkg
     legacy = {
@@ -2050,10 +2075,17 @@ def test_base_package_cli_publishes_only_after_every_requested_step(builders, tm
     assert (checkpoint_a / "config.json").read_bytes() == (checkpoint_b / "config.json").read_bytes()
     fingerprint_a = pkg.checkpoint_fingerprint(checkpoint_a)
     assert fingerprint_a != pkg.checkpoint_fingerprint(checkpoint_b)
+    # Base conversion keeps the base package's dense weights, so --hf-dir must be a checkpoint it verifiably came from.
+    with pytest.raises(ValueError, match="records no checkpoint fingerprint"):
+        pkg.main([*argv, "--hf-dir", str(checkpoint_a)])
+    assert_unchanged()
     metadata_path = base_pkg / "bank_metadata.json"
     metadata = json.loads(metadata_path.read_text()) if metadata_path.is_file() else {}
     metadata["checkpoint_fingerprint"] = fingerprint_a
     metadata_path.write_text(json.dumps(metadata))
+    with pytest.raises(ValueError, match="is not the checkpoint --base-pkg .* was built from"):
+        pkg.main([*argv, "--hf-dir", str(checkpoint_b)])
+    assert_unchanged()
 
     precision_reads = []
     monkeypatch.setattr(pkg, "DEFAULT_HF_DIR", checkpoint_b)
@@ -2068,6 +2100,7 @@ def test_base_package_cli_publishes_only_after_every_requested_step(builders, tm
     assert_unchanged()
     assert pkg.main([*argv, "--hf-dir", str(checkpoint_a), "--indexer-dtype", "fp32"]) == 0
     assert precision_reads == [checkpoint_a]
+
 
 def test_fp16_qsa_projections_require_fp32_indexer(builders):
     po = import_precision_options()
@@ -2341,18 +2374,39 @@ def test_qmoe_bank_validation_rejects_truncated_files_and_stale_checkpoint_pools
     ckpt_a = _make_mini_qmoe_hf_checkpoint(
         tmp_path / "ckpt_a", num_layers=4, num_experts=8, hidden_size=64, inter_size=64, fill_val=0.15
     )
+    ckpt_b = _make_mini_qmoe_hf_checkpoint(
+        tmp_path / "ckpt_b", num_layers=4, num_experts=8, hidden_size=64, inter_size=64, fill_val=0.85
+    )
+    # The base package keeps its dense weights, so banks are quantized only from the checkpoint it records.
     out_regen = tmp_path / "out_regen"
+    with pytest.raises(ValueError, match="records no checkpoint fingerprint"):
+        pkg.build_rc5_package(
+            out_regen, base_pkg=base_pkg, pool_dir=pool_dir, hf_dir=ckpt_a, x_int4=4, y_int3=0, z_int2=0
+        )
+    base_pkg_b = tmp_path / "trunc_b" / "base_rc5"
+    shutil.copytree(base_pkg, base_pkg_b)
+
+    def record_checkpoint(base, ckpt):
+        meta_path = base / "bank_metadata.json"
+        meta = json.loads(meta_path.read_text()) if meta_path.is_file() else {}
+        meta["checkpoint_fingerprint"] = pkg._requested_checkpoint_fingerprint(ckpt, "--hf-dir")
+        meta_path.write_text(json.dumps(meta))
+
+    record_checkpoint(base_pkg, ckpt_a)
+    record_checkpoint(base_pkg_b, ckpt_b)
+    with pytest.raises(ValueError, match="checkpoint fingerprint mismatch"):
+        pkg.build_rc5_package(
+            out_regen, base_pkg=base_pkg, pool_dir=pool_dir, hf_dir=ckpt_b, x_int4=4, y_int3=0, z_int2=0
+        )
+    assert not out_regen.exists()
     pkg.build_rc5_package(out_regen, base_pkg=base_pkg, pool_dir=pool_dir, hf_dir=ckpt_a, x_int4=4, y_int3=0, z_int2=0)
     int4_bytes_a = (out_regen / "qmoe_int4.data").read_bytes()
     assert len(int4_bytes_a) > 1
 
-    # Building from a different checkpoint B with the same shared pool_dir detects the fingerprint change and regenerates
-    ckpt_b = _make_mini_qmoe_hf_checkpoint(
-        tmp_path / "ckpt_b", num_layers=4, num_experts=8, hidden_size=64, inter_size=64, fill_val=0.85
-    )
+    # A base built from checkpoint B with the same shared pool_dir detects the fingerprint change and regenerates
     out_regen_b = tmp_path / "out_regen_b"
     pkg.build_rc5_package(
-        out_regen_b, base_pkg=base_pkg, pool_dir=pool_dir, hf_dir=ckpt_b, x_int4=4, y_int3=0, z_int2=0
+        out_regen_b, base_pkg=base_pkg_b, pool_dir=pool_dir, hf_dir=ckpt_b, x_int4=4, y_int3=0, z_int2=0
     )
     int4_bytes_b = (out_regen_b / "qmoe_int4.data").read_bytes()
     assert int4_bytes_b != int4_bytes_a
@@ -5144,6 +5198,70 @@ def test_bundled_profiles_reference_emitted_graphs_fresh_precision_and_clean(
     clean_profiles = json.loads((clean / "genai_config.json").read_text())["runtime_profiles"]
     assert [p["id"] for p in clean_profiles] == bundled_ids
     assert runtime_profiles_problem(clean_profiles) is None
+
+
+def test_bank_metadata_records_nested_graph_data_relative_to_the_package(builders, tmp_path):
+    gb = builders.gb
+    pkg_dir = tmp_path / "pkg"
+    (pkg_dir / "decoder").mkdir(parents=True)
+    (pkg_dir / "genai_config.json").write_text(json.dumps({"model": {"decoder": {"filename": "decoder/model.onnx"}}}))
+
+    def save_decoder(location):
+        weight = TensorProto()
+        weight.name, weight.data_type = "model.layers.0.weight", TensorProto.FLOAT
+        weight.dims.extend([2])
+        weight.data_location = TensorProto.EXTERNAL
+        for key, value in (("location", location), ("offset", "0"), ("length", "8")):
+            entry = weight.external_data.add()
+            entry.key, entry.value = key, value
+        graph = helper.make_graph([], "g", [], [], initializer=[weight])
+        onnx.save(helper.make_model(graph), str(pkg_dir / "decoder" / "model.onnx"))
+
+    save_decoder("weights.data")
+    locations, _ = gb._extract_bank_metadata_from_onnx(pkg_dir)
+    assert locations["model.layers.0.weight"]["location"] == "decoder/weights.data"
+    save_decoder("../shared/weights.data")
+    locations, _ = gb._extract_bank_metadata_from_onnx(pkg_dir)
+    assert locations["model.layers.0.weight"]["location"] == "shared/weights.data"
+    save_decoder("../../outside.data")
+    with pytest.raises(ValueError, match="outside the package"):
+        gb._extract_bank_metadata_from_onnx(pkg_dir)
+
+
+def test_ple_relayout_without_a_root_decoder_stages_only_the_ple_files(builders, tmp_path, monkeypatch):
+    po = import_precision_options()
+    pkg_dir = tmp_path / "pkg"
+    (pkg_dir / "decoder").mkdir(parents=True)
+    (pkg_dir / "ple").mkdir()
+    onnx.save(helper.make_model(helper.make_graph([], "g", [], [])), str(pkg_dir / "decoder" / "model.onnx"))
+    (pkg_dir / "decoder" / "weights.data").write_bytes(b"\x01" * 4096)
+    rows = [bytes([r + 1]) * 128 for r in range(4)]
+    for index in range(2):
+        (pkg_dir / "ple" / f"ple_int8_{index:02d}.data").write_bytes(b"".join(rows[2 * index : 2 * index + 2]))
+    (pkg_dir / "ple_table.txt").write_text(
+        "qwen4_ple_table 1\nhead_dim 128\n"
+        + "".join(f"shard ple/ple_int8_{r // 2:02d}.data {(r % 2) * 128} 1\n" for r in range(4)),
+        encoding="utf-8",
+    )
+    staged_paths = []
+    staged_update = po._staged_package_update
+
+    def record(pkg, paths=None):
+        staged_paths.append(paths)
+        return staged_update(pkg, paths)
+
+    monkeypatch.setattr(po, "_staged_package_update", record)
+    # The table already uses two files: nothing is staged.
+    assert po.consolidate_package_external_data(pkg_dir, ple_num_files=2) == {"consolidated": False}
+    assert staged_paths == []
+    # A real relayout stages only the PLE table and its shards, never the decoder weights.
+    assert po.consolidate_package_external_data(pkg_dir, ple_num_files=1)["consolidated"]
+    assert len(staged_paths) == 1 and staged_paths[0] is not None
+    assert all(path.as_posix() == "ple_table.txt" or "ple" in path.as_posix() for path in staged_paths[0])
+    assert (pkg_dir / "decoder" / "weights.data").read_bytes() == b"\x01" * 4096
+    shards = [ln.split() for ln in (pkg_dir / "ple_table.txt").read_text().splitlines() if ln.startswith("shard ")]
+    for (_tag, rel, off, _rows), expected in zip(shards, rows, strict=True):
+        assert (pkg_dir / rel).read_bytes()[int(off) : int(off) + 128] == expected
 
 
 def test_clean_export_keeps_a_nested_decoder_beside_a_root_int8_variant_and_relays_ple(builders, tmp_path):

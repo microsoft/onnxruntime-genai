@@ -355,6 +355,24 @@ bool HasStrictKvCacheSessionEntry(const OrtSessionOptions& session_options, cons
   return value.has_value() && !value->empty();
 }
 
+std::vector<int> PipelineStageKvCacheLayers(const Config& config, const ModelStateMetadata& metadata,
+                                            std::span<const Config::NamedString> stage_entries) {
+  const auto& decoder = config.model.decoder;
+  std::vector<int> layers;
+  for (const int lid : PagedKeyValueLayerIds(config)) {
+    const std::string key_name = FormatKeyInputName(decoder.inputs.past_key_names, lid);
+    const std::string layer_key = "session.kv_cache.layer_format." + key_name;
+    const bool named_by_stage = std::any_of(stage_entries.begin(), stage_entries.end(), [&](const auto& entry) {
+      return entry.first == layer_key && !entry.second.empty();
+    });
+    if (named_by_stage || metadata.HasInput(key_name) ||
+        metadata.HasInput(FormatKeyInputName(decoder.inputs.past_value_names, lid))) {
+      layers.push_back(lid);
+    }
+  }
+  return layers;
+}
+
 void ValidateEffectiveKvCacheLayouts(const Config& config, const ModelStateMetadata& metadata,
                                      std::span<const int> layer_ids,
                                      const OrtSessionOptions& session_options,

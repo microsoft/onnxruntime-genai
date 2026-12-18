@@ -355,6 +355,36 @@ TEST(KvCachePlanTest, DecoderPartitionsValidateOnlyTheirOwnLayers) {
   EXPECT_NO_THROW(ValidateEffectiveKvCacheLayouts(cfg, stage1, layers1));
 }
 
+TEST(KvCachePlanTest, PipelineStageEntriesNameTheirLayersButInheritedEntriesDoNot) {
+  Config cfg = MakeFormatConfig(2);
+  FakeKvMetadata stage0;
+  AddTransformedK8v4Layer(stage0, 0);
+  const std::vector<Config::NamedString> none;
+  EXPECT_EQ(PipelineStageKvCacheLayers(cfg, stage0, none), std::vector<int>{0});
+
+  // A layer entry inherited from the decoder belongs to the stage that owns the layer.
+  const Config::NamedString layer1{"session.kv_cache.layer_format.past_key_values.1.key", "k8v4"};
+  auto options = OrtSessionOptions::Create();
+  options->AddConfigEntry(layer1.first.c_str(), layer1.second.c_str());
+  const std::unordered_map<std::string, std::string> no_kind_only;
+  EXPECT_NO_THROW(ValidateEffectiveKvCacheLayouts(cfg, stage0, PipelineStageKvCacheLayers(cfg, stage0, none), *options,
+                                                  no_kind_only));
+
+  // The same entry in the stage's own session options names layer 1 for that stage, which has no cache for it.
+  const std::vector<Config::NamedString> stage_entries{layer1,
+                                                       {"session.kv_cache.layer_format.past_key_values.0.key", ""}};
+  const auto layers = PipelineStageKvCacheLayers(cfg, stage0, stage_entries);
+  EXPECT_EQ(layers, (std::vector<int>{0, 1}));
+  try {
+    ValidateEffectiveKvCacheLayouts(cfg, stage0, layers, *options, no_kind_only);
+    ADD_FAILURE() << "a stage entry for a layer the stage lacks was ignored";
+  } catch (const std::runtime_error& error) {
+    EXPECT_NE(std::string{error.what()}.find("selects layer 1, but the decoder session has no KV cache input"),
+              std::string::npos)
+        << error.what();
+  }
+}
+
 TEST(KvCachePlanTest, StrictLayoutValidationCannotDistinguishRotationCodecs) {
   Config cfg = MakeFormatConfig(1);
   auto& format = cfg.model.decoder.kv_cache->format;

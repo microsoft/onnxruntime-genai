@@ -69,4 +69,10 @@ void ValidateEffectiveKvCacheLayouts(const Config& config, const ModelStateMetad
 // Returns true when `session_options` carries `layer_format_key` without disabling strict KV format checks.
 bool HasStrictKvCacheSessionEntry(const OrtSessionOptions& session_options, const std::string& key);
 
+// The paged layers a decoder pipeline stage is validated for: those whose cache inputs `metadata` declares, plus every
+// layer that the stage's own `stage_entries` name with a non-empty `session.kv_cache.layer_format.*` entry, so such an
+// entry for a layer the stage lacks is rejected rather than ignored. Entries inherited from the decoder name no stage.
+std::vector<int> PipelineStageKvCacheLayers(const Config& config, const ModelStateMetadata& metadata,
+                                            std::span<const Config::NamedString> stage_entries);
+
 }  // namespace Generators

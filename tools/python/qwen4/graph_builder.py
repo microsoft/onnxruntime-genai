@@ -14,12 +14,13 @@ import base64
 import dataclasses
 import json
 import math
+import posixpath
 import re
 import struct
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import numpy as np
 import onnx
@@ -3106,13 +3107,22 @@ def _extract_bank_metadata_from_onnx(
         if not p.is_file():
             continue
         m = onnx.load(str(p), load_external_data=False)
+        # External-data locations are relative to their graph; the metadata records them relative to the package.
+        graph_dir = PurePosixPath(m_name.replace("\\", "/")).parent
         for t in m.graph.initializer:
             ext = {e.key: e.value for e in t.external_data}
             if ext and "location" in ext:
                 if ".mlp.fc1_experts_" in t.name or ".mlp.fc2_experts_" in t.name:
                     continue
+                location = ext["location"]
+                if graph_dir != PurePosixPath("."):
+                    location = posixpath.normpath((graph_dir / location.replace("\\", "/")).as_posix())
+                    if location == ".." or location.startswith("../"):
+                        raise ValueError(
+                            f"{m_name}: external data of {t.name} ({ext['location']!r}) is outside the package"
+                        )
                 tensor_locations[t.name] = {
-                    "location": ext["location"],
+                    "location": location,
                     "offset": int(ext.get("offset", 0)),
                     "length": int(ext.get("length", 0)),
                     "dtype": int(t.data_type),

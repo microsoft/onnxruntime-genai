@@ -332,8 +332,8 @@ class ElasticKvMoeCoordinator {
       return existing;
     }
     auto created = std::shared_ptr<ElasticKvMoeCoordinator>(new ElasticKvMoeCoordinator(device, ordinal));
-    // Pages a closed pool could not unmap outlive its coordinator, so their reclaim floor is restored. It is sent to the
-    // device when a session registers a pool (see ReapplyRetainedFloorLocked).
+    // Pages a closed pool could not unmap outlive its coordinator, so their reclaim floor is restored. It is sent to
+    // the device when a session registers a pool (see ReapplyRetainedFloorLocked).
     created->retained_reclaim_bytes_ = RetainedReclaimBytes(created->device_key_);
     created->reclaim_target_bytes_ = created->retained_reclaim_bytes_;
     reg[key] = created;
@@ -683,9 +683,9 @@ class ElasticKvMoeCoordinator {
     }
   }
 
-  // A coordinator created after OgaShutdown restores the retained floor, but the replacement CUDA session was never sent it
-  // and a later map with enough free VRAM would not send it either. Send the target (which covers the floor) when a new
-  // session registers and again once its decode warmup completes, when its elastic MoE resources exist.
+  // A coordinator created after OgaShutdown restores the retained floor, but the replacement CUDA session was never
+  // sent it, and a later map with enough free VRAM would not send it either. Send the target (which covers the floor)
+  // when a new session registers and again once its decode warmup completes, when its elastic MoE resources exist.
   void ReapplyRetainedFloorLocked() noexcept {
     if (retained_reclaim_bytes_ == 0) return;
     reclaim_target_bytes_ = std::max(reclaim_target_bytes_, retained_reclaim_bytes_);

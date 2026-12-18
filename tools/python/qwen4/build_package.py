@@ -3792,6 +3792,20 @@ def _build_rc5_package(
         if base_pkg_resolved is not None
         else checkpoint_fingerprint(hf_dir)
     )
+    if base_pkg_resolved is not None and req_ckpt_fp is not None:
+        # Base conversion keeps the package's dense weights, so QMoE banks selected or quantized for --hf-dir must come
+        # from the checkpoint the package was built from.
+        base_ckpt_fp = _recorded_checkpoint_fingerprint(base_pkg_resolved, "checkpoint_fingerprint")
+        if base_ckpt_fp is None:
+            raise ValueError(
+                f"--base-pkg {base_pkg_resolved} records no checkpoint fingerprint, so --hf-dir {hf_dir} cannot be "
+                "verified against its weights; omit --hf-dir to reuse its banks, or rebuild from the checkpoint"
+            )
+        if base_ckpt_fp != req_ckpt_fp:
+            raise ValueError(
+                f"--hf-dir {hf_dir} is not the checkpoint --base-pkg {base_pkg_resolved} was built from "
+                "(checkpoint fingerprint mismatch)"
+            )
     if base_pkg_resolved is not None and dflash_dir is not None:
         # Base conversion keeps the package's drafter graph and weights, so a supplied --dflash-dir (used only to recover
         # a legacy drafter architecture) must be a readable checkpoint of that drafter.
@@ -5221,6 +5235,9 @@ def main(argv: list[str] | None = None) -> int:
                 expanded.extend(PRESETS.keys())
             else:
                 expanded.append(nm)
+        # A preset named twice (directly, through an alias, or inside a group) is built once.
+        expanded = list(dict.fromkeys(PRESET_ALIASES.get(nm, nm) for nm in expanded))
+        destinations: dict[Path, str] = {}
         for nm in expanded:
             spec = resolve_preset_spec(nm)
             pkg_name = spec["pkg_name"] + args.name_suffix
@@ -5230,6 +5247,8 @@ def main(argv: list[str] | None = None) -> int:
                 out_dir = args.models_root / pkg_name
             else:
                 parser.error("--out or --models-root is required when building presets")
+            if (previous := destinations.setdefault(out_dir.resolve(), nm)) != nm:
+                parser.error(f"Presets {previous!r} and {nm!r} both write {out_dir}")
             build_jobs.append((out_dir, spec))
     else:
         if args.qmoe_xyz is not None:

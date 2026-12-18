@@ -1255,9 +1255,9 @@ TEST(Qwen4ActiveVerifyRowsTest, RequiresSelectedGraphToOptInToActiveRowCommits) 
   const auto unicode_dir = dir / std::filesystem::u8path("\xc3\xa9t\xc3\xa9_\xe6\xa8\xa1\xe5\x9e\x8b");
 #endif
   std::filesystem::create_directories(unicode_dir);
-  const auto unicode_graph = WriteFile(unicode_dir / "model.onnx",
-                                       ProtoVarintField(1, 9) +
-                                           ProtoBytes(7, ProtoBytes(1, ProtoBytes(4, "SpeculativePrefixCommit") + opt_in(1))));
+  const std::string unicode_model =
+      ProtoVarintField(1, 9) + ProtoBytes(7, ProtoBytes(1, ProtoBytes(4, "SpeculativePrefixCommit") + opt_in(1)));
+  const auto unicode_graph = WriteFile(unicode_dir / "model.onnx", unicode_model);
   EXPECT_TRUE(LoadQwen4TargetGraphByPath(unicode_graph, [] {}));
   std::error_code link_error;
   std::filesystem::create_symlink(unicode_graph, dir / "linked.onnx", link_error);
