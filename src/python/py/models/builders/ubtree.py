@@ -39,7 +39,7 @@ import torch.nn.functional as F
 from .block_drafter import BlockDrafterBuilder
 
 
-class _UBTreeAttrs(TypedDict):
+class UBTreeAttrs(TypedDict):
     """Normalized selector dimensions and runtime tree policy shared by the graph and GenAI config."""
 
     selector_rank: int
@@ -111,7 +111,7 @@ class UBTreeBuilder(BlockDrafterBuilder):
 
         self.block_size = int(cfg.get("block_size") or dfl["block_size"])
         self.num_draft_tokens = self.block_size - 1
-        self.ubtree_attrs: _UBTreeAttrs = {
+        self.ubtree_attrs: UBTreeAttrs = {
             "selector_rank": int(ub["rank"]),
             "selector_top_k": int(ub["candidate_k"]),
             "supertree_width": int(ub["tree_supertree_width"]),
