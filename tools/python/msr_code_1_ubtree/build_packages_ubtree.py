@@ -650,7 +650,7 @@ def build_package(
     dst_pkg.mkdir(parents=True, exist_ok=True)
     for fname in (*REQUIRED_METADATA_FILES, *OPTIONAL_METADATA_FILES):
         if (src_pkg / fname).is_file():
-            link_or_copy(src_pkg / fname, dst_pkg / fname)
+            link_or_copy(package_file(src_pkg, fname, fname), dst_pkg / fname)
     for graph in target.graphs:
         link_onnx_with_external_data(src_pkg, dst_pkg, graph)
         print(f"  Linked {graph} with {len(target.sidecars[graph])} external-data file(s)")
