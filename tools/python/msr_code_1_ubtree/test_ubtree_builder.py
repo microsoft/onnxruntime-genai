@@ -27,7 +27,6 @@ from build_packages_ubtree import (  # noqa: E402
     EXPECTED_TREE_OP_COUNTS,
     GIB,
     INT4_VARIANT,
-    Model,
     build_package,
     insert_memory_tier,
     inspect_target_package,
@@ -39,6 +38,7 @@ from build_packages_ubtree import (  # noqa: E402
     require_tree_target_config,
     update_runtime_profiles,
 )
+from builders.base import tree_parent_ids_input_positions  # noqa: E402
 from builders.ubtree import UBTreeBuilder  # noqa: E402
 
 
@@ -169,8 +169,16 @@ def _write_checkpoints(root: Path, *, head_dim: int = 8) -> tuple[Path, Path, to
     return draft_dir, target_dir, embed_w
 
 
-def test_ubtree_builder_synthetic_graph(tmp_path) -> None:
+@pytest.mark.parametrize("override_settings", [False, True])
+def test_ubtree_builder_synthetic_graph(tmp_path, override_settings) -> None:
     draft_dir, target_dir, embed_w = _write_checkpoints(tmp_path)
+    config_path = draft_dir / "config.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    if override_settings:
+        config["ubtree_config"].update(candidate_k="6", tree_budget="40", tree_depth_bonus="0.5")
+    else:
+        del config["ubtree_config"]["tree_depth_bonus"]
+    config_path.write_text(json.dumps(config), encoding="utf-8")
     out_dir = tmp_path / "out"
     out_dir.mkdir()
     builder = UBTreeBuilder(
@@ -204,8 +212,13 @@ def test_ubtree_builder_synthetic_graph(tmp_path) -> None:
 
     sec = builder.genai_config_section()
     assert sec["is_ubtree"] is True
-    assert sec["tree_budget"] == 7
+    assert sec["tree_budget"] == (31 if override_settings else 7)
+    assert sec["tree_depth_bonus"] == (0.5 if override_settings else 0.0)
     assert sec["supertree_width"] == 4
+    top_k = 6 if override_settings else 8
+    assert sec["selector_top_k"] == top_k
+    assert tuple(model.graph.outputs[0].shape)[1:] == (3, top_k)
+    assert tuple(model.graph.outputs[1].shape)[1:] == (3, top_k, top_k)
 
 
 def test_config_helpers() -> None:
@@ -259,8 +272,9 @@ def _shared_bytes(pkg: Path, record: dict) -> bytes:
 
 def _tree_nodes(*, capacity: int = 32, unbound_op: str | None = None) -> list[onnx.NodeProto]:
     nodes = []
+    positions = tree_parent_ids_input_positions()
     for op_type, count in EXPECTED_TREE_OP_COUNTS.items():
-        index = Model.tree_parent_ids_input_positions()[op_type]
+        index = positions[op_type]
         for i in range(count):
             inputs = ["x"] + [""] * (index - 1) + ["tree_parent_ids"]
             if op_type == unbound_op and i == count - 1:

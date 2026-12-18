@@ -28,6 +28,7 @@ from __future__ import annotations
 import glob
 import json
 import os
+from typing import TypedDict
 
 import numpy as np
 import onnx_ir as ir
@@ -36,6 +37,16 @@ import torch
 import torch.nn.functional as F
 
 from .block_drafter import BlockDrafterBuilder
+
+
+class _UBTreeAttrs(TypedDict):
+    """Normalized selector dimensions and runtime tree policy shared by the graph and GenAI config."""
+
+    selector_rank: int
+    selector_top_k: int
+    supertree_width: int
+    tree_budget: int
+    tree_depth_bonus: float
 
 
 class UBTreeBuilder(BlockDrafterBuilder):
@@ -77,15 +88,12 @@ class UBTreeBuilder(BlockDrafterBuilder):
 
         with open(os.path.join(draft_dir, "config.json"), encoding="utf-8") as f:
             cfg = json.load(f)
-        self.cfg = cfg
         self.make_drafter_config_init(cfg, max_position_embeddings)
         super().__init__("ubtree_graph", "ubtree")
 
     def make_drafter_config_init(self, cfg: dict, max_position_embeddings: int | None) -> None:
         dfl = cfg.get("dflash_config") or {}
         ub = cfg["ubtree_config"]
-        self.dflash_config = dfl
-        self.ubtree_config = ub
 
         self.hidden_size = int(cfg["hidden_size"])
         self.num_layers = int(cfg["num_hidden_layers"])
@@ -103,11 +111,13 @@ class UBTreeBuilder(BlockDrafterBuilder):
 
         self.block_size = int(cfg.get("block_size") or dfl["block_size"])
         self.num_draft_tokens = self.block_size - 1
-        self.selector_rank = int(ub["rank"])
-        self.selector_top_k = int(ub["candidate_k"])
-        self.supertree_width = int(ub["tree_supertree_width"])
-        self.tree_budget = min(int(ub["tree_budget"]), 31)
-        self.tree_depth_bonus = float(ub.get("tree_depth_bonus", 0.0))
+        self.ubtree_attrs: _UBTreeAttrs = {
+            "selector_rank": int(ub["rank"]),
+            "selector_top_k": int(ub["candidate_k"]),
+            "supertree_width": int(ub["tree_supertree_width"]),
+            "tree_budget": min(int(ub["tree_budget"]), 31),
+            "tree_depth_bonus": float(ub.get("tree_depth_bonus", 0.0)),
+        }
         self.mask_token_id = int(cfg.get("mask_token_id", dfl.get("mask_token_id")))
         self.validate_token_metadata(cfg, dfl)
         self.target_layer_ids = list(cfg.get("target_layer_ids") or dfl["target_layer_ids"])
@@ -115,6 +125,10 @@ class UBTreeBuilder(BlockDrafterBuilder):
 
         if int(ub["depth_condition_count"]) != self.num_draft_tokens:
             raise ValueError("ubtree depth_condition_count must equal block_size - 1.")
+
+    @property
+    def selector_top_k(self) -> int:
+        return self.ubtree_attrs["selector_top_k"]
 
     def make_rope_caches(self) -> None:
         dim = self.head_size
@@ -433,7 +447,7 @@ class UBTreeBuilder(BlockDrafterBuilder):
         return prev
 
     def make_ubtree_pair_scores(self, hsel: str, prev: str, cand: str, w: dict[str, torch.Tensor]) -> str:
-        n_spec, top_k, rank = self.num_draft_tokens, self.selector_top_k, self.selector_rank
+        n_spec, top_k, rank = self.num_draft_tokens, self.selector_top_k, self.ubtree_attrs["selector_rank"]
         hp = self.matmul(
             "/ubtree/selector/hidden_projection/MatMul",
             hsel,
@@ -597,9 +611,9 @@ class UBTreeBuilder(BlockDrafterBuilder):
     def genai_config_section(self):
         section = super().genai_config_section()
         section["is_ubtree"] = True
-        section["tree_budget"] = self.tree_budget
-        section["supertree_width"] = self.supertree_width
-        section["tree_depth_bonus"] = self.tree_depth_bonus
+        section["tree_budget"] = self.ubtree_attrs["tree_budget"]
+        section["supertree_width"] = self.ubtree_attrs["supertree_width"]
+        section["tree_depth_bonus"] = self.ubtree_attrs["tree_depth_bonus"]
         return section
 
     def load_drafter_weights(self) -> dict[str, torch.Tensor]:

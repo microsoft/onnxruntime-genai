@@ -50,7 +50,7 @@ GENAI_PY_MODELS = Path(__file__).resolve().parents[3] / "src" / "python" / "py" 
 if str(GENAI_PY_MODELS) not in sys.path:
     sys.path.insert(0, str(GENAI_PY_MODELS))
 
-from builders.base import Model  # noqa: E402
+from builders.base import tree_parent_ids_input_positions  # noqa: E402
 from builders.ubtree import UBTreeBuilder  # noqa: E402
 from loaders.component import ComponentModelLoader  # noqa: E402
 from qwen4.package_paths import reject_output_overlap  # noqa: E402
@@ -266,7 +266,7 @@ def require_tree_target(onnx_path: Path, capacity: int = STATE_UPDATE_CAPACITY) 
     ):
         raise ValueError(f"{onnx_path}: missing the int32 rank-1 tree_parent_ids input; {TARGET_EXPORT_HINT}")
 
-    positions = Model.tree_parent_ids_input_positions()
+    positions = tree_parent_ids_input_positions()
     counts = dict.fromkeys(positions, 0)
     for node in graph.node:
         if (
