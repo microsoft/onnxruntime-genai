@@ -97,6 +97,9 @@ class AdapterFlatBufferMetadataReader {
       const uint64_t str_pos = AddChecked(name_field_pos, str_uoffset);
       const uint32_t str_len = ReadScalar<uint32_t>(str_pos);
       const uint64_t str_chars_pos = AddChecked(str_pos, 4);
+      if (str_len > file_size_ - str_chars_pos) {
+        throw std::runtime_error("Corrupt adapter parameter name bounds.");
+      }
 
       std::string name(str_len, '\0');
       if (str_len > 0) {
