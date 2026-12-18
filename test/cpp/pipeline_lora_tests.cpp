@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <random>
 #include <stdexcept>
 #include <string>
 
@@ -407,9 +408,20 @@ TEST(PipelineLoraTests, RejectsDuplicateAndOverlappingAdaptersWithoutMutatingSta
 }
 
 TEST(PipelineLoraTests, LoadsAdapterFromUtf8UnicodePathAndPreservesStageRunOptions) {
-  const auto temp_dir = std::filesystem::temp_directory_path() /
-                        std::filesystem::path(u8"ort_genai_lora_\u6D4B\u8BD5_\U0001F9EA");
-  std::filesystem::create_directories(temp_dir);
+  std::random_device rd;
+  std::filesystem::path temp_dir;
+  for (int attempt = 0; attempt < 64; ++attempt) {
+    const uint64_t nonce = (static_cast<uint64_t>(rd()) << 32) | static_cast<uint64_t>(rd());
+    auto candidate = std::filesystem::temp_directory_path() /
+                     (std::filesystem::path(u8"ort_genai_lora_\u6D4B\u8BD5_\U0001F9EA_") +=
+                      std::to_string(nonce));
+    std::error_code ec;
+    if (std::filesystem::create_directory(candidate, ec)) {
+      temp_dir = std::move(candidate);
+      break;
+    }
+  }
+  ASSERT_FALSE(temp_dir.empty());
   const auto unicode_adapter = temp_dir / std::filesystem::path(u8"adapter_\u6D4B\u8BD5.onnx_adapter");
   struct ScopedCleanup {
     std::filesystem::path dir;
@@ -418,8 +430,7 @@ TEST(PipelineLoraTests, LoadsAdapterFromUtf8UnicodePathAndPreservesStageRunOptio
       std::filesystem::remove_all(dir, ec);
     }
   } cleanup{temp_dir};
-  std::filesystem::copy_file(std::filesystem::path(kAdapterToken3Path), unicode_adapter,
-                             std::filesystem::copy_options::overwrite_existing);
+  std::filesystem::copy_file(std::filesystem::path(kAdapterToken3Path), unicode_adapter);
 
   const auto u8_str = unicode_adapter.u8string();
   const std::string utf8_path(reinterpret_cast<const char*>(u8_str.data()), u8_str.size());
