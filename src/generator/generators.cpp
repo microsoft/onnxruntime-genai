@@ -1068,20 +1068,33 @@ void Generator::SetInputs(const NamedTensors& named_tensors) {
     }
   }
 
-  cpu_span<int32_t> input_ids;
-  for (const auto& [name, tensor] : named_tensors) {
-    if (name == Config::Defaults::InputIdsName) {
-      input_ids = cpu_span<int32_t>(tensor->ort_tensor_->GetTensorMutableData<int32_t>(),
-                                    tensor->ort_tensor_->GetTensorTypeAndShapeInfo()->GetElementCount());
-    } else {
-      // If the nominal name is found in the map, use the graph name.
-      // Else, use the nominal name as the graph name.
-      [[maybe_unused]] const auto [graph_name, found] = model_->config_->GetGraphName(name);
-      extra_inputs_.push_back({graph_name, tensor});
+  const Tensor* input_ids_tensor = nullptr;
+  cpu_span<const int32_t> input_ids;
+  const auto previous_extra_count = extra_inputs_.size();
+  try {
+    for (const auto& [name, tensor] : named_tensors) {
+      if (name == Config::Defaults::InputIdsName) {
+        if (tensor->GetType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 ||
+            tensor->ort_tensor_->GetTensorMemoryInfo().GetDeviceType() != OrtMemoryInfoDeviceType_CPU)
+          throw std::runtime_error("SetInputs requires a CPU int32 input_ids tensor");
+        input_ids_tensor = tensor.get();
+        input_ids = {tensor->ort_tensor_->GetTensorData<int32_t>(), tensor->GetElementCount()};
+      } else {
+        // If the nominal name is found in the map, use the graph name.
+        // Else, use the nominal name as the graph name.
+        [[maybe_unused]] const auto [graph_name, found] = model_->config_->GetGraphName(name);
+        extra_inputs_.push_back({graph_name, tensor});
+      }
     }
+
+    if (state_->BindNamedInputs(input_ids_tensor, extra_inputs_))
+      set_extra_inputs_ = false;
+  } catch (...) {
+    extra_inputs_.resize(previous_extra_count);
+    throw;
   }
 
-  // Set any extra inputs (those defined in extra_inputs and those defined in the PresetExtraInputs registry)
+  // Set any extra inputs (those defined in extra_inputs and those defined in the PresetExtraInputs registry).
   if (set_extra_inputs_) {
     state_->SetExtraInputs(extra_inputs_);
     set_extra_inputs_ = false;
