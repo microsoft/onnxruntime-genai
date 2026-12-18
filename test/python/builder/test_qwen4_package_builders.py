@@ -774,8 +774,13 @@ def test_procedural_graph_builders_emit_complete_onnx_models_without_templates(b
 # ---------------------------------------------------------------------------
 
 
-def make_synthetic_rc5_base_package(root: Path, num_layers: int = 4, num_experts: int = 8) -> tuple[Path, Path]:
-    """Create a tiny synthetic 4-layer base package and shared low-bit bank pool for fast GPU-free testing."""
+def make_synthetic_rc5_base_package(
+    root: Path, num_layers: int = 4, num_experts: int = 8, checkpoint_fingerprint: str | None = "synthetic-checkpoint"
+) -> tuple[Path, Path]:
+    """Create a tiny synthetic 4-layer base package and shared low-bit bank pool for fast GPU-free testing.
+
+    Both record `checkpoint_fingerprint`, as banks built from one checkpoint do; `None` makes a legacy package and pool.
+    """
     base_pkg = root / "base_rc5"
     pool_dir = root / "_qmoe_lowbit_shared_banks"
     (base_pkg / "ple").mkdir(parents=True)
@@ -986,6 +991,9 @@ def make_synthetic_rc5_base_package(root: Path, num_layers: int = 4, num_experts
             }
         )
     )
+    if checkpoint_fingerprint is not None:
+        for bank_dir in (base_pkg, pool_dir):
+            (bank_dir / "bank_metadata.json").write_text(json.dumps({"checkpoint_fingerprint": checkpoint_fingerprint}))
     return base_pkg, pool_dir
 
 
@@ -2036,7 +2044,9 @@ def test_precision_build_from_base_package_keeps_its_bank_metadata_intact(builde
 
 def test_base_package_cli_publishes_only_after_every_requested_step(builders, tmp_path, monkeypatch, capsys):
     pkg = builders.pkg
-    base_pkg, pool_dir = make_synthetic_rc5_base_package(tmp_path, num_layers=4, num_experts=8)
+    base_pkg, pool_dir = make_synthetic_rc5_base_package(
+        tmp_path, num_layers=4, num_experts=8, checkpoint_fingerprint=None
+    )
     out_pkg = tmp_path / "published"
     argv = ["--base-pkg", str(base_pkg), "--pool-dir", str(pool_dir), "--out", str(out_pkg), "--qmoe-xyz", "4,0,0"]
     assert pkg.main(argv) == 0
@@ -2085,6 +2095,10 @@ def test_base_package_cli_publishes_only_after_every_requested_step(builders, tm
     # Base conversion keeps the base package's dense weights, so --hf-dir must be a checkpoint it verifiably came from.
     with pytest.raises(ValueError, match="records no checkpoint fingerprint"):
         pkg.main([*argv, "--hf-dir", str(checkpoint_a)])
+    assert_unchanged()
+    # Offline, an unverified base package cannot take right-sized shared-pool banks either.
+    with pytest.raises(FileNotFoundError, match="--base-pkg .* records no target checkpoint fingerprint"):
+        pkg.main([*argv, "--qmoe-xyz", "1,1,2", "--kl-mode", "dp23"])
     assert_unchanged()
     metadata_path = base_pkg / "bank_metadata.json"
     metadata = json.loads(metadata_path.read_text()) if metadata_path.is_file() else {}
@@ -2371,9 +2385,37 @@ def test_unified_checkpoint_reader_single_and_sharded_language_model_keys(builde
     assert list(fail_pool.glob("*.tmp.*")) == []
 
 
+def test_qmoe_banks_need_matching_provenance_whenever_a_checkpoint_is_known(builders, tmp_path):
+    pkg = builders.pkg
+    bank = tmp_path / "bank"
+    bank.mkdir()
+    (bank / "w.data").write_bytes(b"\x00" * 8)
+    (bank / "s.data").write_bytes(b"\x00" * 4)
+
+    def valid(**kwargs):
+        return pkg._is_valid_qmoe_bank_pair(bank, "w.data", "s.data", 8, 4, req_meta={}, **kwargs)
+
+    # Right-sized banks without provenance (a rejected reuse source, say) are not taken for a known checkpoint.
+    assert valid()
+    assert not valid(req_ckpt_fp="A", require_fp=True)
+    # A bank without its own fingerprint inherits its package's; its own fingerprint wins.
+    (bank / "bank_metadata.json").write_text(json.dumps({"checkpoint_fingerprint": "A"}))
+    assert valid(req_ckpt_fp="A", require_fp=True)
+    assert not valid(req_ckpt_fp="B", require_fp=True)
+    (bank / "qmoe_bank_metadata.json").write_text(json.dumps({"version": 1, "banks": {"w.data": {}}}))
+    assert valid(req_ckpt_fp="A", require_fp=True)
+    (bank / "qmoe_bank_metadata.json").write_text(
+        json.dumps({"version": 1, "banks": {"w.data": {"checkpoint_fingerprint": "B"}}})
+    )
+    assert not valid(req_ckpt_fp="A", require_fp=True)
+    assert not valid(req_ckpt_fp="A")
+
+
 def test_qmoe_bank_validation_rejects_truncated_files_and_stale_checkpoint_pools(builders, tmp_path):
     pkg = builders.pkg
-    base_pkg, pool_dir = make_synthetic_rc5_base_package(tmp_path / "trunc", num_layers=4, num_experts=8)
+    base_pkg, pool_dir = make_synthetic_rc5_base_package(
+        tmp_path / "trunc", num_layers=4, num_experts=8, checkpoint_fingerprint=None
+    )
     # Truncate qmoe_int4.data and qmoe_scales.data in base_pkg to 1 byte
     (base_pkg / "qmoe_int4.data").write_bytes(b"\x00")
     (base_pkg / "qmoe_scales.data").write_bytes(b"\x00")
@@ -4199,7 +4241,7 @@ def test_clean_package_and_clean_from_strip_optional_files_and_preserve_runtime_
     (base_pkg / "model.onnx.matmulnbits_fpa_intb.tsv.lock").write_bytes(b"")
     (base_pkg / "dflash2.onnx.matmulnbits_fpa_intb.tsv").write_text("# cache\n", encoding="utf-8")
     (base_pkg / "dflash2.onnx.matmulnbits_fpa_intb.tsv.lock").write_bytes(b"")
-    (base_pkg / "bank_metadata.json").write_text("{}", encoding="utf-8")
+    assert (base_pkg / "bank_metadata.json").is_file()
     (base_pkg / "generation_config.json").write_text('{"do_sample": true}\n', encoding="utf-8")
     (base_pkg / "tokenizer.json").write_text('{"version": "1.0"}\n', encoding="utf-8")
     (base_pkg / "tokenizer_config.json").write_text('{"tokenizer_class": "Qwen2Tokenizer"}\n', encoding="utf-8")

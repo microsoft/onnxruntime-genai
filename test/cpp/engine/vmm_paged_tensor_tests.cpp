@@ -366,10 +366,14 @@ TEST(VmmPagedTensorTest, ProcessTeardownKeepsRetainedReclaimFloorForReinitialize
       auto coord = ElasticKvMoeCoordinator::ForDevice(&dev);
       coord->RegisterPool(&pool, false);
       coord->BeforeMapBytes(128ULL << 20, /*target_end_block=*/600, /*pinned=*/false, &pool);
-      retained_floor = coord->CurrentReclaimTargetBytes();
-      ASSERT_GT(retained_floor, 0u);
-      // Pages the pool could not unmap keep their floor for the next coordinator on this device.
-      coord->UnregisterPool(&pool, /*pages_released=*/false);
+      const uint64_t target = coord->CurrentReclaimTargetBytes();
+      retained_floor = 64ULL << 20;
+      ASSERT_GT(target, retained_floor);
+      // Only as much of the target as the pages the pool could not unmap occupy stays reserved for the next
+      // coordinator on this device; the rest is released.
+      coord->UnregisterPool(&pool, retained_floor);
+      EXPECT_EQ(coord->CurrentReclaimTargetBytes(), retained_floor);
+      EXPECT_EQ(dev.last_reclaim_bytes, retained_floor);
     }
     EXPECT_EQ(ElasticKvMoeCoordinator::ForDevice(&dev)->CurrentReclaimTargetBytes(), retained_floor);
 
@@ -406,6 +410,34 @@ TEST(VmmPagedTensorTest, ProcessTeardownKeepsRetainedReclaimFloorForReinitialize
   // Destroying the fake devices frees their pages, which retires the floor.
   FakeVmmDevice fresh;
   EXPECT_EQ(ElasticKvMoeCoordinator::ForDevice(&fresh)->CurrentReclaimTargetBytes(), 0u);
+}
+
+TEST(VmmPagedTensorTest, AbandonedPagesRetainNoMoreThanTheReclaimTargetTheyNeeded) {
+  FakeVmmDevice dev(2);
+  auto coord = ElasticKvMoeCoordinator::ForDevice(&dev);
+  int roomy = 1, tight = 2, leaky = 3;
+  // Pages mapped into spare VRAM needed no reclaim, so abandoning them reserves nothing.
+  coord->RegisterPool(&roomy);
+  coord->UnregisterPool(&roomy, 256ULL << 20);
+  EXPECT_EQ(coord->CurrentReclaimTargetBytes(), 0u);
+  // Leaks accumulate up to the target in effect, and a later clean release cannot lower what they hold.
+  dev.free_vram_bytes = 512ULL << 20;
+  coord->RegisterPool(&tight);
+  coord->RegisterPool(&leaky);
+  coord->BeforeMapBytes(128ULL << 20, /*target_end_block=*/600, /*pinned=*/false, &tight);
+  const uint64_t target = coord->CurrentReclaimTargetBytes();
+  ASSERT_GT(target, 128ULL << 20);
+  coord->UnregisterPool(&leaky, 64ULL << 20);
+  coord->UnregisterPool(&tight);
+  EXPECT_EQ(coord->CurrentReclaimTargetBytes(), 64ULL << 20);
+  coord->RegisterPool(&leaky);
+  coord->BeforeMapBytes(128ULL << 20, /*target_end_block=*/600, /*pinned=*/false, &leaky);
+  const uint64_t grown_target = coord->CurrentReclaimTargetBytes();
+  ASSERT_GT(grown_target, 64ULL << 20);
+  // A leak larger than the target in effect reserves only that target.
+  coord->UnregisterPool(&leaky, grown_target * 4);
+  EXPECT_EQ(coord->CurrentReclaimTargetBytes(), grown_target);
+  EXPECT_EQ(dev.last_reclaim_bytes, grown_target);
 }
 
 TEST(VmmPagedTensorTest, ReleaseAllLeavesPagesMappedWhenSynchronizeFails) {

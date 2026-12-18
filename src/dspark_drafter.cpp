@@ -14,13 +14,13 @@ DsparkVmmCachePool::~DsparkVmmCachePool() {
   ClearTargetEmptyCallback();
   // Free physical VMM pages before unregistering from ElasticKvMoeCoordinator so reclaimed MoE slabs
   // immediately observe the released VRAM. Pages the driver refuses to unmap stay counted.
-  bool pages_released = true;
+  uint64_t abandoned_bytes = 0;
   for (auto& vc : vmm_caches_) {
-    pages_released = vc.ReleaseOrAbandon() && pages_released;
+    abandoned_bytes += vc.ReleaseOrAbandon();
   }
   vmm_caches_.clear();
   if (elastic_coordinator_ && registered_with_coordinator_) {
-    elastic_coordinator_->UnregisterPool(this, pages_released);
+    elastic_coordinator_->UnregisterPool(this, abandoned_bytes);
   }
 }
 

@@ -405,17 +405,20 @@ TEST(DsparkDrafterTest, ClosingPoolKeepsReclaimCountedUntilPagesAreReleased) {
       EXPECT_EQ(dev.last_reclaim, 0u);
     } else {
       EXPECT_GT(dev.live_pages, 0u);
-      EXPECT_EQ(coord->CurrentReclaimTargetBytes(), reclaim);
-      EXPECT_EQ(dev.last_reclaim, reclaim);
+      // Only the reclaim the leaked pages occupy stays counted, not the whole target in effect.
+      const uint64_t floor = std::min<uint64_t>(reclaim, static_cast<uint64_t>(dev.live_pages) * dev.gran);
+      EXPECT_LT(floor, reclaim);
+      EXPECT_EQ(coord->CurrentReclaimTargetBytes(), floor);
+      EXPECT_EQ(dev.last_reclaim, floor);
       // The leaked pages outlive the last coordinator reference, and so does their reclaim floor.
       coord.reset();
       coord = ElasticKvMoeCoordinator::ForDevice(&dev);
-      EXPECT_EQ(coord->CurrentReclaimTargetBytes(), reclaim);
+      EXPECT_EQ(coord->CurrentReclaimTargetBytes(), floor);
       int other_pool = 0;
       coord->RegisterPool(&other_pool);
       coord->UpdatePoolExpanded(&other_pool, false);
       coord->UnregisterPool(&other_pool);
-      EXPECT_EQ(coord->CurrentReclaimTargetBytes(), reclaim);
+      EXPECT_EQ(coord->CurrentReclaimTargetBytes(), floor);
     }
     coord.reset();
   }

@@ -417,9 +417,9 @@ def _position_rows(package):
 
 
 def _decode_to_context_limit(package, monkeypatch, generated=48):
-    """Decodes until the request reaches the context limit; returns (tokens, failure).
+    """Decodes until the request reaches the context limit; returns (tokens, failure, max_request_length).
 
-    An engine that cannot serve the whole context is reported as a failure without decoding.
+    Nothing is decoded when the engine cannot serve the whole context.
     """
     context_length = json.loads((package / "genai_config.json").read_text())["search"]["max_length"]
     monkeypatch.setenv("ORTGENAI_ENABLE_RUNTIME_PROFILE", "none")
@@ -433,7 +433,7 @@ def _decode_to_context_limit(package, monkeypatch, generated=48):
     if max_request_length < context_length:
         del engine, model
         gc.collect()
-        return [], f"the engine serves {max_request_length} tokens, short of the {context_length}-token context limit"
+        return [], None, max_request_length
     tokenizer = og.Tokenizer(model)
     text = tokenizer.encode("Count upward from one without stopping: 1, 2, 3, ")
     # The final verify windows read positions past the context limit, which only the extra table rows cover.
@@ -462,7 +462,7 @@ def _decode_to_context_limit(package, monkeypatch, generated=48):
         request.close()
         del request, engine, model
         gc.collect()
-    return tokens, failure
+    return tokens, failure, max_request_length
 
 
 def test_cuda_plugin_generates_every_token_up_to_the_context_limit(cuda_plugin, monkeypatch):
@@ -476,15 +476,22 @@ def test_cuda_plugin_generates_every_token_up_to_the_context_limit(cuda_plugin, 
     assert positions.get("capacity") is None, "the boundary model must be a default export, not --max-context-length"
     assert positions.get("target_rows") == positions.get("draft_rows") == context_length + 16, positions
     generated = 48
-    tokens, failure = _decode_to_context_limit(package, monkeypatch, generated)
+    tokens, failure, max_request_length = _decode_to_context_limit(package, monkeypatch, generated)
+    assert max_request_length >= context_length, f"the engine serves only {max_request_length} tokens"
     assert failure is None, failure
     assert len(tokens) == generated
 
-    # A paired export made before the fix has only context_length target rows and fails at the same boundary.
+    # A paired export made before the fix has only context_length target rows. Its final verify window would read
+    # rotary rows past the table, so the runtime caps its requests one verify window short of the context limit
+    # (ResolveQwen4MaxRequestLength) instead of letting them reach the boundary.
     legacy = os.environ.get("ORT_QWEN4_TEST_LEGACY_BOUNDARY_MODEL")
     if legacy:
         legacy = Path(legacy)
-        assert json.loads((legacy / "genai_config.json").read_text())["search"]["max_length"] == context_length
-        assert _position_rows(legacy).get("target_rows", context_length) == context_length
-        _, legacy_failure = _decode_to_context_limit(legacy, monkeypatch, generated)
-        assert legacy_failure is not None, "a default export without lookahead rows decoded past its table"
+        legacy_config = json.loads((legacy / "genai_config.json").read_text())
+        assert legacy_config["search"]["max_length"] == context_length
+        legacy_rows = _position_rows(legacy).get("target_rows", context_length)
+        assert legacy_rows == context_length
+        verify_rows = legacy_config["model"]["dflash2"]["num_draft_tokens"] + 1
+        legacy_tokens, legacy_failure, legacy_limit = _decode_to_context_limit(legacy, monkeypatch, generated)
+        assert (legacy_tokens, legacy_failure) == ([], None)
+        assert legacy_limit == legacy_rows - verify_rows, legacy_limit

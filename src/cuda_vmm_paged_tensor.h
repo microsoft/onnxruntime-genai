@@ -240,14 +240,16 @@ class VmmPagedTensor {
   }
 
   // Final teardown: releases every page or, if any cannot be released now, abandons the reservation
-  // and the pages it still backs so the destructor cannot retry later. Returns true when all were released.
-  bool ReleaseOrAbandon() noexcept {
+  // and the pages it still backs so the destructor cannot retry later. Returns the bytes of the physical pages
+  // abandoned that way (0 when everything was released).
+  size_t ReleaseOrAbandon() noexcept {
     ReleaseAll();
-    if (!ptr_) return true;
+    if (!ptr_) return 0;
+    const size_t abandoned = mapped_bytes_;
     ptr_ = nullptr;
     va_bytes_ = 0;
     page_handles_.clear();
-    return false;
+    return abandoned;
   }
 
  private:
@@ -570,15 +572,17 @@ class ElasticKvMoeCoordinator {
     }
   }
 
-  // `pages_released` is false when the pool could not unmap all of its pages (for example after a failed
-  // rollback). Those pages still occupy VRAM, so the reclaim target in effect at that point stays counted.
-  void UnregisterPool(const void* pool_owner, bool pages_released = true) noexcept {
+  // `abandoned_bytes` is the size of the physical pages the pool could not unmap (for example after a failed
+  // rollback). Those pages still occupy VRAM, so that much of the reclaim target in effect stays counted (no more than
+  // the target itself: pages that fit without a reclaim need none); the rest of the target is released as usual.
+  void UnregisterPool(const void* pool_owner, uint64_t abandoned_bytes = 0) noexcept {
     if (!device_ || !pool_owner) return;
     ClearTargetEmptyCallback(pool_owner);
     auto lease = AcquireReclaimLease();
     std::lock_guard<std::mutex> lk(mu_);
-    if (!pages_released) {
-      retained_reclaim_bytes_ = std::max(retained_reclaim_bytes_, reclaim_target_bytes_);
+    if (abandoned_bytes > 0) {
+      const uint64_t ceiling = std::max(retained_reclaim_bytes_, reclaim_target_bytes_);
+      retained_reclaim_bytes_ = std::min(ceiling, retained_reclaim_bytes_ + std::min(abandoned_bytes, ceiling));
       auto& retained = RetainedReclaimRegistry();
       std::lock_guard<std::mutex> retained_lk(retained.mu);
       auto& bytes = retained.bytes[device_key_];

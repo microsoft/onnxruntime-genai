@@ -2157,6 +2157,15 @@ def _is_valid_qmoe_bank_pair(
     if w_p.stat().st_size != exp_w_sz or s_p.stat().st_size != exp_s_sz:
         return False
 
+    # A bank without its own provenance inherits the fingerprint its package records.
+    bank_meta_p = cand_dir / "bank_metadata.json"
+    recorded_pkg_fp = None
+    if bank_meta_p.is_file():
+        try:
+            recorded_pkg_fp = json.loads(bank_meta_p.read_text(encoding="utf-8")).get("checkpoint_fingerprint")
+        except (OSError, ValueError, TypeError, AttributeError):
+            recorded_pkg_fp = None
+
     qmoe_banks = _load_qmoe_bank_metadata(cand_dir)
     entry = qmoe_banks.get(w_fn)
     if entry is not None:
@@ -2165,25 +2174,13 @@ def _is_valid_qmoe_bank_pair(
                 continue
             if entry.get(k) != v:
                 return False
-        recorded_fp = entry.get("checkpoint_fingerprint")
-        if req_ckpt_fp is not None:
-            if recorded_fp is not None and recorded_fp != req_ckpt_fp:
-                return False
-            if require_fp and recorded_fp != req_ckpt_fp:
-                return False
-        return True
-
-    bank_meta_p = cand_dir / "bank_metadata.json"
-    recorded_pkg_fp = None
-    if bank_meta_p.is_file():
-        try:
-            recorded_pkg_fp = json.loads(bank_meta_p.read_text(encoding="utf-8")).get("checkpoint_fingerprint")
-        except (OSError, ValueError, TypeError):
-            recorded_pkg_fp = None
+        recorded_fp = entry.get("checkpoint_fingerprint") or recorded_pkg_fp
+    else:
+        recorded_fp = recorded_pkg_fp
     if req_ckpt_fp is not None:
-        if recorded_pkg_fp is not None and recorded_pkg_fp != req_ckpt_fp:
+        if recorded_fp is not None and recorded_fp != req_ckpt_fp:
             return False
-        if require_fp and recorded_pkg_fp != req_ckpt_fp:
+        if require_fp and recorded_fp != req_ckpt_fp:
             return False
     return True
 
@@ -3835,12 +3832,19 @@ def _build_rc5_package(
         # Offline base conversion and reuse keep the source package's target weights, so shared-pool banks must match
         # the fingerprint it records.
         req_ckpt_fp = _recorded_checkpoint_fingerprint(base_pkg_resolved or reuse_resolved, "checkpoint_fingerprint")
-    # A reused target without a recorded fingerprint cannot prove which checkpoint shared-pool banks came from.
-    pool_unverifiable = req_ckpt_fp is None and reuse_resolved is not None
+    # A source target without a recorded fingerprint cannot prove which checkpoint shared-pool banks came from.
+    weights_src = base_pkg_resolved or reuse_resolved
+    pool_unverifiable = req_ckpt_fp is None and weights_src is not None
     pool_candidates = [] if pool_unverifiable else [effective_pool_dir]
     unverifiable_pool_hint = (
-        f"--reuse-banks-from {reuse_resolved} records no target checkpoint fingerprint, so banks in the shared pool "
-        f"{effective_pool_dir} cannot be verified against its weights. Pass --hf-dir to quantize them from the checkpoint."
+        f"{'--base-pkg' if base_pkg_resolved is not None else '--reuse-banks-from'} {weights_src} records no target "
+        f"checkpoint fingerprint, so banks in the shared pool {effective_pool_dir} cannot be verified against its "
+        "weights. "
+        + (
+            "Use a base package built with a recorded checkpoint, or pick a recipe its own banks cover."
+            if base_pkg_resolved is not None
+            else "Pass --hf-dir to quantize them from the checkpoint."
+        )
     )
 
     def _require_offline_banks(num_layers: int, num_experts: int, hidden_size: int, inter_size: int) -> None:
@@ -3864,7 +3868,7 @@ def _build_rc5_package(
                     s_sz,
                     req_meta=meta,
                     req_ckpt_fp=req_ckpt_fp,
-                    require_fp=(d == effective_pool_dir and req_ckpt_fp is not None),
+                    require_fp=req_ckpt_fp is not None,
                 )
                 for d in candidates
             )
@@ -3988,7 +3992,7 @@ def _build_rc5_package(
                 exp_int4_s_sz,
                 req_meta=int4_req_meta,
                 req_ckpt_fp=req_ckpt_fp,
-                require_fp=(d == effective_pool_dir and req_ckpt_fp is not None),
+                require_fp=req_ckpt_fp is not None,
             )
             for d in [*bank_search_dirs, *pool_candidates]
         )
@@ -4033,7 +4037,7 @@ def _build_rc5_package(
                     exp_s_sz,
                     req_meta=req_meta,
                     req_ckpt_fp=req_ckpt_fp,
-                    require_fp=False,
+                    require_fp=req_ckpt_fp is not None,
                 )
                 for d in bank_search_dirs
             ):
@@ -4266,7 +4270,7 @@ def _build_rc5_package(
                 exp_s_sz,
                 req_meta=req_meta,
                 req_ckpt_fp=req_ckpt_fp,
-                require_fp=(cand_dir == effective_pool_dir and req_ckpt_fp is not None),
+                require_fp=req_ckpt_fp is not None,
             ):
                 chosen_dir = cand_dir
                 break
@@ -4566,7 +4570,8 @@ def _clean_package_inventory(src_root: Path, config: dict, int8kv_filename: str 
 # ...). Clean export regenerates its standard tiers, so a source profile with one of these IDs that the export does not
 # produce was omitted on purpose.
 _STANDARD_RUNTIME_PROFILE_ID = re.compile(
-    r"(?:integrated-)?gpu-\d+k(?:-b\d+)?|consumer-gpu-\d+g(?:-host-\d+g|-ram-\d+g-\d+k(?:-full)?)?"
+    r"(?:integrated-)?gpu-(?:32k|64k|128k|256k(?:-b[248])?)"
+    r"|consumer-gpu-(?:16g(?:-host-48g)?|24g(?:-host-64g)?|32g(?:-host-64g)?|30g-ram-48g-32k(?:-full)?)"
 )
 
 
