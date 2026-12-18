@@ -25,6 +25,7 @@
 #include "decoding/decoding_strategy.h"
 #include "decoding/n_gram_decoding_strategy.h"
 #include "constrained_logits_processor.h"
+#include "g2p_tokenizer.h"
 #include "search.h"
 #include "tracing.h"
 #include "ep/cpu/interface.h"
@@ -184,6 +185,10 @@ void Shutdown() {
   // only difference at process exit is that the OrtEnv itself is leaked rather than destroyed, for
   // the reason described below.
   std::scoped_lock lock{g_ort_globals_mutex};
+
+  // eSpeak must not be unloaded from the process-exit static destructor.
+  if (!g_process_exiting)
+    ort_extensions::ShutdownG2P();
 
   if (g_ort_globals && g_process_exiting) {
     // At process exit (the EnsureShutdown static destructor sets g_process_exiting under this lock),
