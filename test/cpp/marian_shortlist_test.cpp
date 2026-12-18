@@ -170,24 +170,16 @@ TEST(MarianShortlistTests, PerBatchRowExtraEvaluationIsolatesRowsAndReusesScratc
   head.vocab_size = 5;
   head.accuracy_level = 4;
   head.weight_q4.assign(5 * 2 * 16, 0x88);
+  head.scales.assign(5 * 2, 1.0f);
   // Token 1: block 0 w0 = +3 (0x8B), scale = 0.5, bias = 0.25
   head.weight_q4[1 * 32 + 0] = 0x8B;
+  head.scales[1 * 2 + 0] = 0.5f;
   // Token 3: block 1 w1 = -2 (0x68), scale = 1.5, bias = -0.5
   head.weight_q4[3 * 32 + 16 + 0] = 0x68;
+  head.scales[3 * 2 + 1] = 1.5f;
   // Token 4: block 0 w31 = +7 (0xF8), scale = 2.0, bias = 1.0
   head.weight_q4[4 * 32 + 15] = 0xF8;
-  head.scales = {
-      1.0f,
-      1.0f,
-      0.5f,
-      1.0f,
-      1.0f,
-      1.0f,
-      1.0f,
-      1.5f,
-      2.0f,
-      1.0f,
-  };
+  head.scales[4 * 2 + 0] = 2.0f;
   head.bias = {0.0f, 0.25f, 0.0f, -0.5f, 1.0f};
 
   // Batch of 3 rows:
@@ -197,10 +189,10 @@ TEST(MarianShortlistTests, PerBatchRowExtraEvaluationIsolatesRowsAndReusesScratc
   std::vector<float> hidden(3 * 64, 0.0f);
   hidden[0 * 64 + 0] = 4.0f;    // Row 0 blk 0 idx 0 = 4.0 -> tok 1 = 4.0 * 3 * 0.5 + 0.25 = 6.25
   hidden[0 * 64 + 33] = 10.0f;  // Would score tok 3 if leaked! Must stay -100.0 on Row 0.
-  hidden[1 * 64 + 0] = 8.0f;    // Row 1 has empty extra list -> all tokens must stay -100.0.
-  hidden[2 * 64 + 0] = 8.0f;    // Would score tok 1 if leaked! Must stay -100.0 on Row 2.
+  hidden[1 * 64 + 0] = 127.0f;  // Row 1 has empty extra list -> all tokens must stay -100.0.
+  hidden[2 * 64 + 0] = 127.0f;  // Row 2 blk 0 amax = 127.0 (inv = 1.0); would score tok 1 if leaked!
   hidden[2 * 64 + 33] = 2.0f;   // Row 2 blk 1 idx 1 = 2.0 -> tok 3 = 2.0 * (-2) * 1.5 - 0.5 = -6.5
-  hidden[2 * 64 + 31] = -3.0f;  // Row 2 blk 0 idx 31 = -3.0 -> tok 4 = (-3.0) * 7 * 2.0 + 1.0 = -41.0
+  hidden[2 * 64 + 31] = -3.0f;  // Row 2 blk 0 idx 31 = -3.0 (q = -3) -> tok 4 = (-3) * 7 * 2.0 + 1.0 = -41.0
 
   const std::vector<int32_t> flat_ids = {1, 3, 4};
   const std::vector<size_t> row_offsets = {0, 1, 1, 3};
@@ -222,11 +214,9 @@ TEST(MarianShortlistTests, PerBatchRowExtraEvaluationIsolatesRowsAndReusesScratc
     }
 
     // Row 2: tokens 3 and 4 evaluated; token 1 must NOT leak from Row 0.
-    // For token 4 in INT8 mode, block 0 has amax=8.0 so -3.0 quantizes to nearbyint(-3 * 127 / 8) = -48.
-    const float expected_tok4 = use_int8 ? (1.0f + (-48.0f * (8.0f / 127.0f) * 14.0f)) : -41.0f;
     EXPECT_FLOAT_EQ(logits[2 * 5 + 1], -100.0f);
     EXPECT_NEAR(logits[2 * 5 + 3], -6.5f, 1e-3f);
-    EXPECT_NEAR(logits[2 * 5 + 4], expected_tok4, 1e-4f);
+    EXPECT_NEAR(logits[2 * 5 + 4], -41.0f, 1e-4f);
   }
 
   // Scratch buffers should have been reused and sized to a single row (hidden=64, num_blocks=2).
@@ -382,28 +372,34 @@ TEST(MarianShortlistTests, SimdExtraRowEvaluationMatchesScalarReferenceAcrossEdg
     }
   }
 
-  // Direct single-block non-canceling check distinguishing ties-to-even (+151 / -151) from
-  // ties-away-from-zero (+155 / -155) and truncation (+148 / -148) across positive and negative .5 values.
+  // Direct single-block non-canceling check with unit (+1) weights and scale 1.0:
+  //   {127.0, 0.5, 1.5, 2.5, 3.5} -> ties-to-even:        127 + 0 + 2 + 2 + 4 = 135
+  //                               -> ties-away-from-zero: 127 + 1 + 2 + 3 + 4 = 137
+  //                               -> truncation:          127 + 0 + 1 + 2 + 3 = 133
   MarianExtractedLmHead tie_head;
   tie_head.hidden_size = 32;
   tie_head.vocab_size = 1;
   tie_head.accuracy_level = 4;
-  tie_head.weight_q4.assign(16, 0x99);  // Every weight w = +1 (nibble 9 -> 9 - 8 = +1).
+  tie_head.weight_q4.assign(16, 0x99);  // Both nibbles = 9 -> weight = (9 - 8) = +1.
   tie_head.scales = {1.0f};
 
   std::vector<float> tie_hidden(2 * 32, 0.0f);
-  tie_hidden[0] = 127.0f;    // Row 0: amax = 127 -> inv = 1.0f; sum = 127 + (0 + 2 + 2 + 4 + 4 + 6 + 6) = 151.
-  tie_hidden[32] = -127.0f;  // Row 1: amax = 127 -> inv = 1.0f; sum = -127 + (0 - 2 - 2 - 4 - 4 - 6 - 6) = -151.
-  for (int j = 1; j <= 7; ++j) {
-    const float half_val = static_cast<float>(j - 1) + 0.5f;
-    tie_hidden[static_cast<size_t>(j)] = half_val;
-    tie_hidden[32u + static_cast<size_t>(j)] = -half_val;
-  }
+  tie_hidden[0] = 127.0f;
+  tie_hidden[1] = 0.5f;
+  tie_hidden[2] = 1.5f;
+  tie_hidden[3] = 2.5f;
+  tie_hidden[4] = 3.5f;
+  tie_hidden[32 + 0] = -127.0f;
+  tie_hidden[32 + 1] = -0.5f;
+  tie_hidden[32 + 2] = -1.5f;
+  tie_hidden[32 + 3] = -2.5f;
+  tie_hidden[32 + 4] = -3.5f;
+
   const std::vector<int32_t> tie_ids = {0};
   std::vector<float> tie_logits(2, 0.0f);
   EvaluateMarianExtraShortlistRowsCpu(tie_hidden.data(), 2, tie_head, tie_ids, tie_logits.data(), /*use_int8=*/true);
-  EXPECT_FLOAT_EQ(tie_logits[0], 151.0f);
-  EXPECT_FLOAT_EQ(tie_logits[1], -151.0f);
+  EXPECT_FLOAT_EQ(tie_logits[0], 135.0f);
+  EXPECT_FLOAT_EQ(tie_logits[1], -135.0f);
 }
 
 TEST(MarianShortlistTests, ResolvesPrewarmEntryFromConfigOverlayAndSingleTargetFallbacks) {
