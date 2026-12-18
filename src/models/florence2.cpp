@@ -24,7 +24,10 @@ const Tensor& RequireInput(const std::vector<ExtraInput>& inputs, std::string_vi
 
 struct Florence2EncoderState : State {
   Florence2EncoderState(const Florence2Model& model, const GeneratorParams& params)
-      : State{params, model}, model_{model} {}
+      : State{params, model}, model_{model} {
+    if (const auto& options = model_.config_->model.encoder.run_options)
+      SetRunOptions(*options);
+  }
 
   DeviceSpan<float> Run(int, DeviceSpan<int32_t>&, DeviceSpan<int32_t>) override {
     State::Run(*model_.encoder_);
@@ -42,6 +45,10 @@ struct Florence2State : State {
         input_ids_{*this},
         self_cache_{CreateStandardKeyValueCache(*this)},
         logits_{*this} {
+    if (const auto& options = model_.config_->model.decoder.run_options) {
+      for (const auto& [key, value] : *options)
+        State::SetRunOption(key.c_str(), value.c_str());
+    }
     if (!self_cache_)
       throw std::runtime_error("Florence-2 decoder requires a self-attention cache");
     input_ids_.Add();
@@ -49,19 +56,30 @@ struct Florence2State : State {
     logits_.Add();
   }
 
-  void SetExtraInputs(const std::vector<ExtraInput>& extras) override {
+  bool BindNamedInputs(const Tensor* seed, const std::vector<ExtraInput>& extras) override {
+    ThrowErrorIfSessionTerminated(session_terminated_);
+    ThrowErrorIfSessionTerminated(encoder_.session_terminated_);
+    if (cross_cache_)
+      throw std::runtime_error("Florence-2 generator already received inputs; create a new generator for each task");
     const auto& config = model_.config_->model;
+    const auto shape = seed ? seed->GetShape() : std::vector<int64_t>{};
+    if (shape.size() != 2 || shape[0] != 1 || shape[1] != 2)
+      throw std::runtime_error("Florence-2 requires the two-token input_ids seed from its multimodal processor");
+    const auto* ids = seed->ort_tensor_->GetTensorData<int32_t>();
+    if (ids[0] != config.decoder_start_token_id || ids[1] != config.bos_token_id)
+      throw std::runtime_error("Florence-2 requires the two-token input_ids seed from its multimodal processor");
+
     const auto& source = RequireInput(extras, Florence2Model::SourceIds);
     const auto& source_mask = RequireInput(extras, Florence2Model::SourceMask);
     const auto& pixels = RequireInput(extras, config.vision.inputs.pixel_values);
-    const auto shape = source.GetShape();
+    const auto source_shape = source.GetShape();
     if (source.GetType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 ||
-        shape.size() != 2 || shape[0] != 1 || shape[1] < 1 ||
-        shape[1] > config.context_length - config.vision.num_visual_tokens)
+        source_shape.size() != 2 || source_shape[0] != 1 || source_shape[1] < 1 ||
+        source_shape[1] > config.context_length - config.vision.num_visual_tokens)
       throw std::runtime_error("Florence-2 source token shape exceeds the encoder input limit");
     const auto mask_shape = source_mask.GetShape();
     if (source_mask.GetType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 ||
-        !std::equal(shape.begin(), shape.end(), mask_shape.begin(), mask_shape.end()))
+        source_shape != mask_shape)
       throw std::runtime_error("Florence-2 source mask must match encoder_input_ids");
     const auto& pixel_name = config.vision.inputs.pixel_values;
     const auto pixel_shape = pixels.GetShape();
@@ -70,7 +88,7 @@ struct Florence2State : State {
         !std::equal(pixel_shape.begin(), pixel_shape.end(), expected_pixel_shape.begin(), expected_pixel_shape.end()))
       throw std::runtime_error("Florence-2 pixel_values must match the encoder input shape and type");
 
-    const int source_length = static_cast<int>(shape[1]) + config.vision.num_visual_tokens;
+    const int source_length = static_cast<int>(source_shape[1]) + config.vision.num_visual_tokens;
     const std::array<int64_t, 2> cross_mask_shape{1, source_length};
     auto cache = std::make_unique<CrossCache>(*this, source_length);
     auto mask = OrtValue::CreateTensor<int32_t>(model_.p_device_inputs_->GetAllocator(), cross_mask_shape);
@@ -93,6 +111,7 @@ struct Florence2State : State {
     encoder_.outputs_.push_back(cross_mask_.get());
     input_names_.push_back(Florence2Model::CrossMask);
     inputs_.push_back(cross_mask_.get());
+    return true;
   }
 
   void StartTurn() override {
@@ -101,6 +120,16 @@ struct Florence2State : State {
   }
 
   bool SupportsRewind() const override { return false; }
+
+  OrtValue* GetInput(const char* name) override {
+    auto* value = State::GetInput(name);
+    return value ? value : encoder_.GetInput(name);
+  }
+
+  OrtValue* GetOutput(const char* name) override {
+    auto* value = State::GetOutput(name);
+    return value ? value : encoder_.GetOutput(name);
+  }
 
   void SetRunOption(const char* key, const char* value) override {
     ThrowIfFailed();
@@ -113,10 +142,7 @@ struct Florence2State : State {
     ThrowIfFailed();
     try {
       if (!encoder_ran_) {
-        const auto& config = model_.config_->model;
-        const auto seed = next_tokens.CopyDeviceToCpu();
-        if (!cross_cache_ || seed.size() != 2 ||
-            seed[0] != config.decoder_start_token_id || seed[1] != config.bos_token_id)
+        if (!cross_cache_)
           throw std::runtime_error("Florence-2 requires inputs from its multimodal processor");
         encoder_.Run(total_length, next_tokens, next_indices);
         encoder_ran_ = true;

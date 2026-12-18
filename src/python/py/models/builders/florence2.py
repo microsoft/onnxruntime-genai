@@ -6,7 +6,6 @@ import json
 from pathlib import Path, PureWindowsPath
 
 import onnx_ir as ir
-import torch
 from transformers import BartTokenizerFast, GenerationConfig
 
 from .base import Model
@@ -48,11 +47,7 @@ class Florence2Component(Model):
         return output
 
     def constant(self, value, dtype=ir.DataType.INT64):
-        name = f"/model/constants/{dtype.name}/{value}"
-        if name not in self.values:
-            self.make_constant(name)
-            self.make_value(name, dtype, torch.as_tensor(value).shape)
-        return name
+        return f"/model/constants/{dtype.name}/{value}"
 
     def reshape(self, name, value, shape):
         return self.make_op_name("Reshape", name, value, self.constant(shape))
@@ -235,7 +230,6 @@ class Florence2Model(Florence2Component):
         unsupported_options = (
             "use_paged_attention",
             "enable_cuda_graph",
-            "num_hidden_layers",
             "exclude_embeds",
             "exclude_lm_head",
             "prune_lm_head",
@@ -243,6 +237,9 @@ class Florence2Model(Florence2Component):
             "aux_hidden_state_layers",
         )
         unsupported = [key for key in unsupported_options if extra_options.get(key)]
+        unsupported.extend(
+            key for key in ("num_hidden_layers", "embedding_quant_type") if extra_options.get(key) is not None
+        )
         if unsupported:
             raise ValueError(f"Florence-2 does not support these export options: {', '.join(unsupported)}.")
         if list(config.vision_config.image_feature_source) != ["spatial_avg_pool", "temporal_avg_pool"]:
@@ -345,7 +342,8 @@ class Florence2Model(Florence2Component):
         if (
             decoder_file.name != self.filename
             or PureWindowsPath(self.filename).name != self.filename
-            or ":" in self.filename
+            or any(ord(char) < 32 or char in '<>:"/\\|?*' for char in self.filename)
+            or PureWindowsPath(self.filename).is_reserved()
             or decoder_file.suffix.lower() != ".onnx"
         ):
             raise ValueError("The Florence-2 decoder filename must be a .onnx basename.")

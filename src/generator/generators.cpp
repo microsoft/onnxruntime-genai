@@ -1043,15 +1043,9 @@ void Generator::RunGeneratedToken() {
 
 void Generator::SetInputs(const NamedTensors& named_tensors) {
   const auto& model_type = model_->config_->model.type;
-  const bool is_florence2 = model_type == "florence2";
   if (ModelType::IsLLM(model_type) ||
       (ModelType::IsPipe(model_type) && !ModelType::IsVLM(model_type) && !ModelType::IsMMM(model_type))) {
     throw std::runtime_error("Please use generator.AppendTokens for " + model_->config_->model.type + ". SetInputs is not supported for this model type.");
-  }
-  if (is_florence2) {
-    ThrowErrorIfSessionTerminated(state_->session_terminated_);
-    if (!set_extra_inputs_)
-      throw std::runtime_error("Florence-2 generator already received inputs; create a new generator for each task");
   }
 
   // Multimodal states take extra inputs only once, so later images or audio would be dropped while
@@ -1074,27 +1068,18 @@ void Generator::SetInputs(const NamedTensors& named_tensors) {
     }
   }
 
-  cpu_span<int32_t> input_ids;
-  const auto it = named_tensors.find(std::string{Config::Defaults::InputIdsName});
-  if (it != named_tensors.end()) {
-    const auto& tensor = *it->second;
-    if (tensor.GetType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 ||
-        tensor.ort_tensor_->GetTensorMemoryInfo().GetDeviceType() != OrtMemoryInfoDeviceType_CPU)
-      throw std::runtime_error("SetInputs requires a CPU int32 input_ids tensor");
-    input_ids = cpu_span<int32_t>(tensor.ort_tensor_->GetTensorMutableData<int32_t>(), tensor.GetElementCount());
-  }
-  if (is_florence2) {
-    const auto& config = model_->config_->model;
-    const auto shape = it != named_tensors.end() ? it->second->GetShape() : std::vector<int64_t>{};
-    if (shape.size() != 2 || shape[0] != 1 || shape[1] != 2 ||
-        input_ids[0] != config.decoder_start_token_id || input_ids[1] != config.bos_token_id)
-      throw std::runtime_error("Florence-2 requires the two-token input_ids seed from its multimodal processor");
-  }
-
+  const Tensor* input_ids_tensor = nullptr;
+  cpu_span<const int32_t> input_ids;
   const auto previous_extra_count = extra_inputs_.size();
   try {
     for (const auto& [name, tensor] : named_tensors) {
-      if (name != Config::Defaults::InputIdsName) {
+      if (name == Config::Defaults::InputIdsName) {
+        if (tensor->GetType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 ||
+            tensor->ort_tensor_->GetTensorMemoryInfo().GetDeviceType() != OrtMemoryInfoDeviceType_CPU)
+          throw std::runtime_error("SetInputs requires a CPU int32 input_ids tensor");
+        input_ids_tensor = tensor.get();
+        input_ids = {tensor->ort_tensor_->GetTensorData<int32_t>(), tensor->GetElementCount()};
+      } else {
         // If the nominal name is found in the map, use the graph name.
         // Else, use the nominal name as the graph name.
         [[maybe_unused]] const auto [graph_name, found] = model_->config_->GetGraphName(name);
@@ -1102,15 +1087,17 @@ void Generator::SetInputs(const NamedTensors& named_tensors) {
       }
     }
 
-    // Set any extra inputs (those defined in extra_inputs and those defined in the PresetExtraInputs registry).
-    if (set_extra_inputs_) {
-      state_->SetExtraInputs(extra_inputs_);
+    if (state_->BindNamedInputs(input_ids_tensor, extra_inputs_))
       set_extra_inputs_ = false;
-    }
   } catch (...) {
-    if (is_florence2)
-      extra_inputs_.resize(previous_extra_count);
+    extra_inputs_.resize(previous_extra_count);
     throw;
+  }
+
+  // Set any extra inputs (those defined in extra_inputs and those defined in the PresetExtraInputs registry).
+  if (set_extra_inputs_) {
+    state_->SetExtraInputs(extra_inputs_);
+    set_extra_inputs_ = false;
   }
 
   // Append tokens and run ComputeLogits after setting all other possible inputs

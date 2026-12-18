@@ -5,13 +5,19 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
-import onnx_ir as ir
 import pytest
+
+ir = pytest.importorskip("onnx_ir")
+pytest.importorskip("torch")
+pytest.importorskip("safetensors.torch")
+transformers = pytest.importorskip("transformers")
+if not hasattr(transformers, "AutoConfig"):
+    pytest.skip("transformers is not installed", allow_module_level=True)
 
 sys.path.insert(0, str(Path(__file__).parents[3] / "src/python/py/models"))
 
-import builder
-from builders.florence2 import Florence2Model
+import builder  # noqa: E402
+from builders.florence2 import Florence2Model  # noqa: E402
 
 
 @pytest.mark.parametrize(
@@ -23,6 +29,8 @@ from builders.florence2 import Florence2Model
         ("genai_config.json", "must be a .onnx basename"),
         (r"subdir\decoder.onnx", "must be a .onnx basename"),
         ("C:decoder.onnx", "must be a .onnx basename"),
+        ("bad?.onnx", "must be a .onnx basename"),
+        ("CON.onnx", "must be a .onnx basename"),
     ],
 )
 def test_florence2_refuses_overlapping_artifacts(tmp_path, filename, message):
@@ -44,6 +52,8 @@ def test_florence2_refuses_overlapping_artifacts(tmp_path, filename, message):
         ("prune_lm_head", True),
         ("include_hidden_states", True),
         ("aux_hidden_state_layers", "1,2"),
+        ("embedding_quant_type", "int8"),
+        ("num_hidden_layers", 0),
     ],
 )
 def test_florence2_refuses_unsupported_decoder_outputs_and_embeddings(tmp_path, name, value):

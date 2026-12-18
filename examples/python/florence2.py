@@ -8,7 +8,6 @@ from pathlib import Path
 
 import onnxruntime_genai as og
 from common import register_ep
-from PIL import Image
 
 
 def parse_regions(text, width, height, coordinate_count):
@@ -17,15 +16,10 @@ def parse_regions(text, width, height, coordinate_count):
     label = ""
     label_end = 0
     for match in re.finditer(rf"(?:{location})+", text):
-        prefix = text[label_end : match.start()]
+        prefix = re.sub(r"</?(?:s|ocr)>|<pad>|<sep>", "", text[label_end : match.start()]).strip()
         label_end = match.end()
-        if coordinate_count == 8:
-            prefix = re.sub(r"</?(?:s|ocr)>|<pad>|<sep>", "", prefix)
-            label = prefix.strip()
-        else:
-            box_label = re.search(r"([^<>]+)$", prefix)
-            if box_label:
-                label = box_label[1].strip()
+        if prefix or coordinate_count == 8:
+            label = prefix
         bins = [int(value) for value in re.findall(location, match[0])]
         for start in range(0, len(bins) - coordinate_count + 1, coordinate_count):
             coordinates = [
@@ -64,6 +58,8 @@ def main():
     print(text)
     task = args.task.partition(">")[0] + ">"
     if task in ("<OD>", "<DENSE_REGION_CAPTION>", "<CAPTION_TO_PHRASE_GROUNDING>", "<OCR_WITH_REGION>"):
+        from PIL import Image  # noqa: PLC0415
+
         with Image.open(args.image) as image:
             regions = parse_regions(text, *image.size, 8 if task == "<OCR_WITH_REGION>" else 4)
         print(json.dumps(regions, ensure_ascii=False, indent=2))

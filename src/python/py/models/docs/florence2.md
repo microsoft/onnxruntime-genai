@@ -34,6 +34,7 @@ Tasks include `<CAPTION>`, `<DETAILED_CAPTION>`, `<MORE_DETAILED_CAPTION>`, `<OC
 `<DENSE_REGION_CAPTION>`, and `<CAPTION_TO_PHRASE_GROUNDING>` followed by a caption. Results are token sequences;
 the example demonstrates parsing boxes and OCR quadrilaterals using the original image dimensions. It is not a
 general-purpose parser for every Florence task.
+The example requires Pillow only when reading image dimensions for region parsing.
 
 The processor also expands `<REGION_PROPOSAL>` without a suffix; `<OPEN_VOCABULARY_DETECTION>` and
 `<REFERRING_EXPRESSION_SEGMENTATION>` followed by text; and `<REGION_TO_SEGMENTATION>`,
@@ -46,3 +47,5 @@ are not enabled. Batching, guidance, graph capture, and continuing a generator w
 
 To run the real-model integration tests, place each export under `florence-2-base` or `florence-2-base-ft` in the test models directory, using the `fp32/cpu` and `fp16/cuda` subdirectories. Register the CUDA plugin and run
 `python -m pytest test/python/test_onnxruntime_genai_api.py -k florence2 --test_models <test-models-dir>`.
+Use an installed `onnxruntime-ep-cuda` package or set `ORT_CUDA_PLUGIN_EP_PATH` to the source-built plugin library.
+To also compare seed and cached-step logits, set `FLORENCE2_BASE_REFERENCE` to a trusted local snapshot of the pinned Base revision and use Transformers 4.57.6 with PyTorch in the test environment. The reference test runs the checkpoint's Python implementation and does not download the model.
