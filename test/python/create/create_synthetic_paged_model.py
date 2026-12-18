@@ -22,12 +22,30 @@ from onnx import TensorProto, helper, numpy_helper
 VOCAB_SIZE = 64
 NUM_LAYERS = 6
 PAGED_LAYERS = [1, 4]
-WRITE_LAYER, PASSTHROUGH_LAYER = PAGED_LAYERS
 BLOCK_SIZE = 4
 NUM_BLOCKS = 128
 MAX_BATCH_SIZE = 8
 CONTEXT_LENGTH = 128
 EOS_TOKEN_ID = 1
+# The write layer always keeps one KV head. head_layout controls the passthrough layer:
+#   uniform:  one head, like the write layer
+#   mixed:    PASSTHROUGH_HEADS heads declared in the cache shape
+#   symbolic: a named head dimension, so the model configuration decides its size
+# Layers of one paged_kv state group must share a geometry, so the mixed layouts omit state_groups and make every
+# layer of a two-layer model paged.
+PASSTHROUGH_HEADS = 2
+HEAD_LAYOUTS = ("uniform", "mixed", "symbolic")
+
+
+def _layers(head_layout):
+    """Returns (num_hidden_layers, [write layer, passthrough layer])."""
+    return (NUM_LAYERS, PAGED_LAYERS) if head_layout == "uniform" else (2, [0, 1])
+
+
+def _heads(layer, head_layout):
+    if layer != _layers(head_layout)[1][1] or head_layout == "uniform":
+        return 1
+    return PASSTHROUGH_HEADS if head_layout == "mixed" else "kv_heads"
 
 
 def _const(name, array):
@@ -41,8 +59,12 @@ def _decoder_graph(
     scale_caches=False,
     selected_logits=False,
     num_blocks=NUM_BLOCKS,
+    head_layout="uniform",
+    scale_head_dim=None,
 ):
     i64 = lambda v: np.asarray(v, dtype=np.int64)  # noqa: E731
+    _, paged_layers = _layers(head_layout)
+    write_layer, passthrough_layer = paged_layers
     initializers = [
         _const("c0", i64(0)),
         _const("c1", i64(1)),
@@ -98,15 +120,15 @@ def _decoder_graph(
     node("Cast", ["input_ids"], ["token_f"], to=TensorProto.FLOAT)
     node("Cast", ["input_ids"], ["hidden_values"], to=TensorProto.FLOAT16)
     node("Unsqueeze", ["hidden_values", "axis1"], ["hidden_states"])
-    node("Reshape", [f"past_key_values.{WRITE_LAYER}.key", "flat"], ["past_key_flat"])
-    node("Reshape", [f"past_key_values.{WRITE_LAYER}.value", "flat"], ["past_value_flat"])
+    node("Reshape", [f"past_key_values.{write_layer}.key", "flat"], ["past_key_flat"])
+    node("Reshape", [f"past_key_values.{write_layer}.value", "flat"], ["past_value_flat"])
     node("Unsqueeze", ["phys", "axis1"], ["scatter_index"])
     node("ScatterND", ["past_key_flat", "scatter_index", "token_f"], ["present_key_flat"])
     node("ScatterND", ["past_value_flat", "scatter_index", "token_f"], ["present_value_flat"])
-    node("Reshape", ["present_key_flat", "cache_shape"], [f"present.{WRITE_LAYER}.key"])
-    node("Reshape", ["present_value_flat", "cache_shape"], [f"present.{WRITE_LAYER}.value"])
-    node("Identity", [f"past_key_values.{PASSTHROUGH_LAYER}.key"], [f"present.{PASSTHROUGH_LAYER}.key"])
-    node("Identity", [f"past_key_values.{PASSTHROUGH_LAYER}.value"], [f"present.{PASSTHROUGH_LAYER}.value"])
+    node("Reshape", ["present_key_flat", "cache_shape"], [f"present.{write_layer}.key"])
+    node("Reshape", ["present_value_flat", "cache_shape"], [f"present.{write_layer}.value"])
+    node("Identity", [f"past_key_values.{passthrough_layer}.key"], [f"present.{passthrough_layer}.key"])
+    node("Identity", [f"past_key_values.{passthrough_layer}.value"], [f"present.{passthrough_layer}.value"])
 
     # Read the request's first token and the current token through the cache.
     node("Gather", ["block_table_i64", "c0"], ["first_block_id"], axis=1)
@@ -144,7 +166,7 @@ def _decoder_graph(
         node("Cast", ["is_next_per_request"], ["logits"], to=TensorProto.FLOAT16)
         logits_shape = ["batch_size", VOCAB_SIZE]
 
-    cache_shape = [num_blocks, BLOCK_SIZE, 1, 1]
+    cache_shape = lambda layer: [num_blocks, BLOCK_SIZE, _heads(layer, head_layout), 1]  # noqa: E731
     inputs = [
         helper.make_tensor_value_info("input_ids", TensorProto.INT64, ["num_tokens"]),
         helper.make_tensor_value_info("cumulative_sequence_lengths", TensorProto.INT32, ["batch_plus_1"]),
@@ -152,12 +174,12 @@ def _decoder_graph(
         helper.make_tensor_value_info("block_table", TensorProto.INT32, ["batch", "max_blocks"]),
         helper.make_tensor_value_info("attention_metadata", TensorProto.INT32, [3]),
         *[
-            helper.make_tensor_value_info(f"past_key_values.{layer}.key", TensorProto.FLOAT, cache_shape)
-            for layer in PAGED_LAYERS
+            helper.make_tensor_value_info(f"past_key_values.{layer}.key", TensorProto.FLOAT, cache_shape(layer))
+            for layer in paged_layers
         ],
         *[
-            helper.make_tensor_value_info(f"past_key_values.{layer}.value", TensorProto.FLOAT, cache_shape)
-            for layer in PAGED_LAYERS
+            helper.make_tensor_value_info(f"past_key_values.{layer}.value", TensorProto.FLOAT, cache_shape(layer))
+            for layer in paged_layers
         ],
     ]
     if selected_logits:
@@ -166,20 +188,22 @@ def _decoder_graph(
         helper.make_tensor_value_info("logits", TensorProto.FLOAT16, logits_shape),
         helper.make_tensor_value_info("hidden_states", TensorProto.FLOAT16, ["num_tokens", 1]),
         *[
-            helper.make_tensor_value_info(f"present.{layer}.key", TensorProto.FLOAT, cache_shape)
-            for layer in PAGED_LAYERS
+            helper.make_tensor_value_info(f"present.{layer}.key", TensorProto.FLOAT, cache_shape(layer))
+            for layer in paged_layers
         ],
         *[
-            helper.make_tensor_value_info(f"present.{layer}.value", TensorProto.FLOAT, cache_shape)
-            for layer in PAGED_LAYERS
+            helper.make_tensor_value_info(f"present.{layer}.value", TensorProto.FLOAT, cache_shape(layer))
+            for layer in paged_layers
         ],
     ]
     if scale_caches:
-        for layer in PAGED_LAYERS:
+        for layer in paged_layers:
             for side in ("key", "value"):
                 input_name = f"past_key_values.{layer}.{side}_scale"
                 output_name = f"present.{layer}.{side}_scale"
-                shape = [num_blocks, BLOCK_SIZE, 1]
+                # scale_head_dim overrides the passthrough layer's scale head dimension to build a mismatch.
+                heads = scale_head_dim if scale_head_dim and layer == passthrough_layer else _heads(layer, head_layout)
+                shape = [num_blocks, BLOCK_SIZE, heads]
                 inputs.append(helper.make_tensor_value_info(input_name, TensorProto.FLOAT16, shape))
                 outputs.append(helper.make_tensor_value_info(output_name, TensorProto.FLOAT16, shape))
                 node("Identity", [input_name], [output_name])
@@ -192,9 +216,11 @@ def create_decoder(
     scale_caches=False,
     selected_logits=False,
     num_blocks=NUM_BLOCKS,
+    head_layout="uniform",
+    scale_head_dim=None,
 ):
     model = helper.make_model(
-        _decoder_graph(logits_per_token, scale_caches, selected_logits, num_blocks),
+        _decoder_graph(logits_per_token, scale_caches, selected_logits, num_blocks, head_layout, scale_head_dim),
         opset_imports=[helper.make_operatorsetid("", 17)],
         ir_version=9,
         producer_name="onnxruntime-genai",
@@ -211,6 +237,7 @@ def create_config(
     selected_logits=False,
     num_blocks=NUM_BLOCKS,
     max_batch_size=MAX_BATCH_SIZE,
+    head_layout="uniform",
 ):
     config = {
         "model": {
@@ -227,10 +254,10 @@ def create_config(
                 },
                 "filename": "decoder.onnx",
                 "num_attention_heads": 1,
-                "num_key_value_heads": 1,
+                "num_key_value_heads": PASSTHROUGH_HEADS if head_layout == "symbolic" else 1,
                 "head_size": 1,
                 "hidden_size": 1,
-                "num_hidden_layers": NUM_LAYERS,
+                "num_hidden_layers": _layers(head_layout)[0],
                 "inputs": {
                     "input_ids": "input_ids",
                     "block_table": "block_table",
@@ -263,6 +290,8 @@ def create_config(
             },
         },
     }
+    if head_layout != "uniform":
+        del config["model"]["decoder"]["state_groups"]
     if scale_caches:
         decoder = config["model"]["decoder"]
         for side in ("key", "value"):
@@ -284,11 +313,20 @@ def main():
     parser.add_argument("--logits_per_token", action="store_true")
     parser.add_argument("--scale_caches", action="store_true")
     parser.add_argument("--selected_logits", action="store_true")
+    parser.add_argument("--head_layout", choices=HEAD_LAYOUTS, default="uniform")
+    parser.add_argument("--scale_head_dim", type=int, default=None)
     args = parser.parse_args()
     output_dir = os.path.normpath(args.output_dir)
     os.makedirs(output_dir, exist_ok=True)
-    create_decoder(output_dir, args.logits_per_token, args.scale_caches, args.selected_logits)
-    create_config(output_dir, args.scale_caches, args.selected_logits)
+    create_decoder(
+        output_dir,
+        args.logits_per_token,
+        args.scale_caches,
+        args.selected_logits,
+        head_layout=args.head_layout,
+        scale_head_dim=args.scale_head_dim,
+    )
+    create_config(output_dir, args.scale_caches, args.selected_logits, head_layout=args.head_layout)
 
 
 if __name__ == "__main__":

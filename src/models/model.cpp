@@ -1760,6 +1760,13 @@ std::unique_ptr<Config> CreateConfig(OrtEnv& ort_env, const char* config_path, c
   return std::make_unique<Config>(path, json_overlay);
 }
 
+// Model types whose vision encoder the Engine can serve as packed vision. A speech encoder is not supported there,
+// so such exports keep the Generator path.
+static bool SupportsPackedVision(const Config& config) {
+  const auto& type = config.model.type;
+  return ModelType::IsVLM(type) || (type == "gemma4" && config.model.speech.filename.empty());
+}
+
 std::shared_ptr<Model> CreateModel(OrtEnv& ort_env, std::unique_ptr<Config> config) {
   const bool text_only = ModelType::IsLLM(config->model.type);
   if (text_only && (!config->model.vision.filename.empty() || !config->model.vision.pipeline.empty())) {
@@ -1786,7 +1793,7 @@ std::shared_ptr<Model> CreateModel(OrtEnv& ort_env, std::unique_ptr<Config> conf
     return std::make_shared<Qwen38GraphModel>(std::move(config), ort_env);
   if (text_only)
     return std::make_shared<DecoderOnly_Model>(std::move(config), ort_env);
-  if (ModelType::IsVLM(config->model.type) && config->engine.dynamic_batching) {
+  if (config->engine.dynamic_batching && SupportsPackedVision(*config)) {
     if (config->model.vision.filename.empty()) {
       throw std::runtime_error("Packed vision requires an exported vision encoder.");
     }
