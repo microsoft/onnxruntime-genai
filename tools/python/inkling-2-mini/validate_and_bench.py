@@ -1044,7 +1044,9 @@ def cmd_dflash2_parity(args: argparse.Namespace) -> None:
                     if use_spec:
                         check_greedy_parity(decoder, target_only, result["generated"])
                         if len(target_only) < 2:
-                            raise RuntimeError(f"{decoder}: prompt ended before DFlash2 could run")
+                            raise RuntimeError(
+                                f"{decoder}: target-only generation hit EOS or the turn limit before DFlash2 could run"
+                            )
                         _validate_spec_run(decoder, result, dict(engine.get_speculative_stats()))
                     else:
                         if engine.get_speculative_stats()["rounds"]:
