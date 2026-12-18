@@ -633,6 +633,10 @@ struct Config {
         bool enabled{true};
         int key_head_count{};
         int compress_ratio{};
+        // Recurrence transitions per token in a fixed_recurrent capsule. A model that runs several delta steps per
+        // token (gated DeltaProduct expanded into consecutive GatedDeltaNet rows) captures capacity * this many
+        // transitions, and a kept prefix of n tokens replays n * this many of them.
+        int transitions_per_token{1};
       };
 
       struct StateGroup {

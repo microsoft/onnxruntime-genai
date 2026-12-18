@@ -372,7 +372,16 @@ struct ProviderOptions_Element : JSON::Element {
   explicit ProviderOptions_Element(Config::ProviderOptions& v) : v_{v} {}
 
   void OnValue(std::string_view name, JSON::Value value) override {
-    v_.options.emplace_back(name, JSON::Get<std::string_view>(value));
+    // An overlay (runtime profile or Config::Overlay) re-enters an existing provider entry: a key it sets replaces
+    // the earlier value instead of adding a duplicate, so every consumer sees the same (last) value.
+    const auto new_value = JSON::Get<std::string_view>(value);
+    for (auto& [key, existing] : v_.options) {
+      if (key == name) {
+        existing = new_value;
+        return;
+      }
+    }
+    v_.options.emplace_back(name, new_value);
   }
 
   JSON::Element& OnObject(std::string_view name) override {
@@ -948,6 +957,13 @@ struct StateUpdate_Element : JSON::Element {
         throw std::runtime_error("Decoder state update key_head_count must be positive");
       }
       v_.key_head_count = static_cast<int>(count);
+    } else if (name == "transitions_per_token") {
+      const auto count = SafeDoubleToInt64(
+          JSON::Get<double>(value), "model.decoder.state_groups.state_update.transitions_per_token");
+      if (count < 1 || count > 8) {
+        throw std::runtime_error("Decoder state update transitions_per_token must be in [1, 8]");
+      }
+      v_.transitions_per_token = static_cast<int>(count);
     } else if (name == "compress_ratio") {
       const auto ratio = SafeDoubleToInt64(
           JSON::Get<double>(value), "model.decoder.state_groups.state_update.compress_ratio");
