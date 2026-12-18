@@ -19,18 +19,19 @@ DeviceInterface* AppendExecutionProvider(OrtSessionOptions& session_options,
   session_options.AddConfigEntry("model_root", config.config_path.string().c_str());
 
   // RyzenAI mode (enable_rmm=1): the VitisAI device registers the EP and allocates from its NPU memory.
+  DeviceInterface* device = nullptr;
   for (const auto& [key, value] : provider_options.options) {
     if (key == "enable_rmm" && (value == "1" || value == "true")) {
-      auto device = GetDeviceInterface(DeviceType::VitisAI);
-      static_cast<VitisAIInterface*>(device)->SetupProvider(session_options, provider_options.options);
-      return device;
+      device = GetDeviceInterface(DeviceType::VitisAI);
+      static_cast<VitisAIInterface*>(device)->SetupProvider(session_options, provider_options);
+      break;
     }
   }
 
   // VitisAI does not have a device type specific allocator, so we use CPU
   // as the device type.
-  if (!AppendExecutionProviderV2(session_options, provider_options,
-                                 DeviceType::CPU, "VitisAIExecutionProvider")) {
+  if (!device && !AppendExecutionProviderV2(session_options, provider_options,
+                                            DeviceType::CPU, "VitisAIExecutionProvider")) {
     AppendExecutionProviderV1(session_options, provider_options);
   }
 
@@ -58,7 +59,7 @@ DeviceInterface* AppendExecutionProvider(OrtSessionOptions& session_options,
   }
 #endif  // WIN32
 
-  return nullptr;
+  return device;
 }
 
 }  // namespace Generators::VitisAIExecutionProvider

@@ -12,8 +12,6 @@ namespace Generators {
 // Vitis AI EP in RyzenAI mode (provider option enable_rmm=1). Memory is the EP's NPU memory, which the EP backs with
 // RMM for such sessions; it is host/cpu accessible.
 struct VitisAIInterface : DeviceInterface {
-  using ProviderOptions = std::vector<std::pair<std::string, std::string>>;
-
   // Must match the memory info the Vitis AI EP registers for its NPU device; ORT finds the allocator by device.
   std::unique_ptr<OrtMemoryInfo> GetMemoryInfo() const override {
     OrtMemoryInfo* p = nullptr;
@@ -26,7 +24,7 @@ struct VitisAIInterface : DeviceInterface {
 
   std::string GetExecutionProviderName() const override { return "VitisAI"; }
 
-  virtual void SetupProvider(OrtSessionOptions&, const ProviderOptions&) = 0;
+  virtual void SetupProvider(OrtSessionOptions&, const Config::ProviderOptions&) = 0;
 };
 
 // Creates a fresh Vitis AI DeviceInterface instance. Ownership is taken by OrtGlobals.

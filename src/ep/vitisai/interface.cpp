@@ -5,6 +5,7 @@
 #include "search.h"
 #include "models/model.h"
 #include "models/io/kv_cache.h"
+#include "models/session_options.h"
 #include "interface.h"
 #include <filesystem>
 #include <memory>
@@ -139,7 +140,7 @@ struct Interface : VitisAIInterface {
     ort_allocator_ = nullptr;
   }
 
-  void SetupProvider(OrtSessionOptions& session_options, const ProviderOptions& provider_options) override {
+  void SetupProvider(OrtSessionOptions& session_options, const Config::ProviderOptions& provider_options) override {
     std::vector<const OrtEpDevice*> supported_devices;
 
     {
@@ -157,9 +158,12 @@ struct Interface : VitisAIInterface {
     if (supported_devices.empty())
       throw std::runtime_error{"No Vitis AI devices detected"};
 
+    // Honor device_filtering_options (hardware device id, vendor id, device type), as the plugin path does.
+    supported_devices = ApplyDeviceFiltering(provider_options, supported_devices);
+
     // this call merges provider_options into session_options
     std::unordered_map<std::string, std::string> ep_options;
-    for (const auto& option : provider_options)
+    for (const auto& option : provider_options.options)
       ep_options.emplace(option.first, option.second);
     session_options.AppendExecutionProvider_V2(env_, supported_devices, ep_options);
   }
