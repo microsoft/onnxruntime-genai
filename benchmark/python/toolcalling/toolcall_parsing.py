@@ -16,7 +16,7 @@ import json
 import re
 
 TOOL_CALL_BLOCK = re.compile(r"<tool_call>\s*(.*?)\s*(?:</tool_call>|$)", re.DOTALL)
-TAGGED_JSON_BLOCK = re.compile(r"<\|tool_call\|>\s*(\[.*?\]|\{.*?\})", re.DOTALL)
+TAGGED_JSON_START = re.compile(r"<\|tool_call\|>\s*")
 XML_FUNCTION = re.compile(r"<function=([^>]*)>\s*(.*?)\s*(?:</function>|$)", re.DOTALL)
 XML_PARAMETER = re.compile(r"<parameter=([^>]*)>\n?(.*?)\n?</parameter>", re.DOTALL)
 THINK_BLOCK = re.compile(r"<think>.*?</think>", re.DOTALL)
@@ -77,6 +77,10 @@ def _parse_json_calls(blob):
         payload = json.loads(blob)
     except ValueError:
         return []
+    return _normalize_calls(payload)
+
+
+def _normalize_calls(payload):
     entries = payload if isinstance(payload, list) else [payload]
     return [call for call in map(_normalize_call, entries) if call]
 
@@ -99,8 +103,14 @@ def parse_tool_calls(text):
         if calls:
             return calls, "json_call"
 
-    for blob in TAGGED_JSON_BLOCK.findall(text):
-        calls = _parse_json_calls(blob)
+    for marker in TAGGED_JSON_START.finditer(text):
+        # Decode one complete value; nested arguments may contain both brackets
+        # and braces, and model output can continue after the call.
+        try:
+            payload, _ = json.JSONDecoder().raw_decode(text, marker.end())
+        except ValueError:
+            continue
+        calls = _normalize_calls(payload)
         if calls:
             return calls, "tagged_json"
 
