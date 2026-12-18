@@ -834,6 +834,34 @@ TEST_F(FileSourceAssetsTest, AdaptersSurviveUnlinkAndConfigReleaseWithoutPathFal
   adapters->UnloadAdapter("bias");
 }
 
+TEST_F(FileSourceAssetsTest, AdapterLoadsUtf8LogicalBasenameWithoutLocaleConversion) {
+  const std::filesystem::path source{MODEL_PATH "engine/dummy-decoder"};
+  const auto json = ReadAsset(source / "genai_config.json");
+  const auto adapter_bytes = ReadAsset(source / "external-data/logits-bias.onnx_adapter");
+  ScopedAssetDirectory assets;
+  assets.Write("decoder.onnx", ReadAsset(source / "external-data/decoder-with-adapter.onnx"));
+  assets.Write("adapter-weights.data", ReadAsset(source / "external-data/adapter-weights.data"));
+  assets.Write("adapter.bin", adapter_bytes);
+
+  ScopedModelFile graph_file{assets.path / "decoder.onnx"};
+  ScopedModelFile weights_file{assets.path / "adapter-weights.data"};
+  ScopedModelFile adapter_file{assets.path / "adapter.bin"};
+  ASSERT_TRUE(graph_file.IsValid() && weights_file.IsValid() && adapter_file.IsValid());
+
+  constexpr const char* kUtf8AdapterName = "logits-\xF0\x9F\x9A\x80-bias.onnx_adapter";
+  const char* names[]{"decoder.onnx", "adapter-weights.data", kUtf8AdapterName};
+  const OgaFileHandle handles[]{graph_file.Get(), weights_file.Get(), adapter_file.Get()};
+
+  auto config = OgaConfig::CreateFromBuffer(json);
+  config->ClearProviders();
+  config->Overlay(R"({"model":{"type":"llama"}})");
+  OgaCheckResult(OgaConfigSetModelFileHandles(config.get(), names, handles, 3));
+  auto model = OgaModel::Create(*config);
+  auto adapters = OgaAdapters::Create(*model);
+  adapters->LoadAdapter((std::string{"virtual/dir/"} + kUtf8AdapterName).c_str(), "utf8_bias");
+  adapters->UnloadAdapter("utf8_bias");
+}
+
 enum class LoadingMode { kPath,
                          kLegacyModelData,
                          kMemoryAssets,

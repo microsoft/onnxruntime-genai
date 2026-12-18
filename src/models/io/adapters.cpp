@@ -4,14 +4,18 @@
 #include "generator/generators.h"
 #include "models/io/adapters.h"
 #include "models/model.h"
-#include <filesystem>
+#include <string>
+#include <string_view>
 
 namespace Generators {
 
 Adapter::Adapter(const char* adapter_file_path,
                  const std::shared_ptr<const ExternalInitializerFileSources>& sources) {
   if (sources) {
-    mapping_ = sources->Map(std::filesystem::path(adapter_file_path).filename().string());
+    const std::string_view raw_path{adapter_file_path ? adapter_file_path : ""};
+    const size_t sep = raw_path.find_last_of("/\\");
+    const std::string_view basename = (sep == std::string_view::npos) ? raw_path : raw_path.substr(sep + 1);
+    mapping_ = sources->Map(std::string{basename});
     OrtLoraAdapter* adapter = nullptr;
     Ort::ThrowOnError(Ort::api->CreateLoraAdapterFromArray(
         mapping_->data, mapping_->size, nullptr, &adapter));
