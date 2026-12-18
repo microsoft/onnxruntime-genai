@@ -3,6 +3,7 @@
 #include "nemotron_bolt_executor.h"
 
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -221,6 +222,10 @@ struct BoltBatchSession final : FixedSlotSession {
     return NemotronBoltPrefillChunkRows(params->search.chunk_size, model->capacity_);
   }
 
+  size_t StepTokenBudget() const {
+    return model->engine_max_scheduled_tokens_.value_or(std::numeric_limits<size_t>::max());
+  }
+
   void ReleaseSlot(size_t slot) override {
     auto& st = slots.at(slot);
     st = SlotRuntime{};
@@ -248,6 +253,7 @@ struct BoltBatchSession final : FixedSlotSession {
     const void* owner{};
     uint64_t turn{};
     size_t prefilled{};
+    size_t reserved_blocks{};
     bool decoding{};
     PendingStep pending_step{};
   };
@@ -267,7 +273,7 @@ struct BoltBatchSession final : FixedSlotSession {
 
 struct BoltBatchExecutor final : ModelExecutor {
   BoltBatchExecutor(std::shared_ptr<BoltBatchSession> session_in,
-               std::shared_ptr<FixedSlotCacheManager> cache_in)
+                    std::shared_ptr<FixedSlotCacheManager> cache_in)
       : session{std::move(session_in)}, cache{std::move(cache_in)} {}
 
   bool SelectsOwnTokens() const override { return true; }
@@ -289,35 +295,35 @@ struct BoltBatchExecutor final : ModelExecutor {
       session->batch_state = std::make_unique<NemotronBoltBatchState>(
           *session->model, *session->params, session->max_slots);
     }
+    auto& batch = *session->batch_state;
 
     struct CandidateRow {
       size_t request_row{};
       size_t slot{};
-      size_t used{};
       size_t remaining_budget{};
       size_t rem_prompt{};
-      size_t planned_prompt{};
       bool is_decode{};
     };
-    std::vector<CandidateRow> decode_candidates;
-    std::vector<CandidateRow> prefill_candidates;
-    decode_candidates.reserve(requests.size());
-    prefill_candidates.reserve(requests.size());
+    std::vector<CandidateRow> rows;
+    std::vector<NemotronBoltAdmissionCandidate> candidates;
+    rows.reserve(requests.size());
+    candidates.reserve(requests.size());
 
-    // First reclaim any slot whose turn finished or whose resident Request changed.
+    // First reclaim any slot whose turn finished or whose resident Request changed. A new turn
+    // re-prefills the full history from position 0 (see docs/NemotronBolt.md).
     for (size_t row = 0; row < requests.size(); ++row) {
       const auto& request = requests[row];
       const size_t slot = cache->SlotOf(request);
       auto& st = session->slots.at(slot);
       if (!IsExecuting(request->status_)) {
         if (st.owner != nullptr && (IsTurnComplete(request->status_) || IsClosed(request->status_))) {
-          session->batch_state->ResetSlot(slot);
+          batch.ResetSlot(slot);
           st = BoltBatchSession::SlotRuntime{};
         }
         continue;
       }
       if (st.owner != request.get() || st.turn != request->CurrentTurnId()) {
-        session->batch_state->ResetSlot(slot);
+        batch.ResetSlot(slot);
         st = BoltBatchSession::SlotRuntime{};
         st.owner = request.get();
         st.turn = request->CurrentTurnId();
@@ -326,73 +332,60 @@ struct BoltBatchExecutor final : ModelExecutor {
       const size_t session_limit = request->MaxSessionTokens();
       const size_t session_budget = used < session_limit ? session_limit - used : 0;
       const size_t remaining_budget = std::min(request->RemainingTurnTokenBudget(), session_budget);
-      if (st.decoding) {
-        decode_candidates.push_back(CandidateRow{row, slot, used, remaining_budget, 0, 0, true});
-      } else {
-        const size_t total_prompt = request->TokensCpu().size();
-        const size_t rem_prompt = total_prompt - st.prefilled;
-        prefill_candidates.push_back(CandidateRow{row, slot, used, remaining_budget, rem_prompt, 0, false});
-      }
+      const size_t rem_prompt = st.decoding ? 0 : request->TokensCpu().size() - st.prefilled;
+      rows.push_back(CandidateRow{row, slot, remaining_budget, rem_prompt, st.decoding});
+      candidates.push_back(NemotronBoltAdmissionCandidate{
+          .sequence_length = used,
+          .remaining_budget = remaining_budget,
+          .native_length = batch.SlotLength(slot),
+          .remaining_prompt = rem_prompt,
+          .owned_blocks = batch.OwnedBlockCount(slot),
+          .reserved_blocks = st.reserved_blocks,
+          .is_decode = st.decoding,
+      });
     }
 
-    size_t free_blocks = session->batch_state->FreeBlockCount();
-    std::vector<CandidateRow> admitted;
-    admitted.reserve(decode_candidates.size() + prefill_candidates.size());
-
-    // Decode-first admission: active decoders keep running without interruption.
-    for (const auto& cand : decode_candidates) {
-      const size_t needed =
-          session->batch_state->BlocksNeededForSlot(cand.slot, cand.used + kBoltVerifyRows);
-      if (needed <= free_blocks) {
-        free_blocks -= needed;
-        admitted.push_back(cand);
-      }
-    }
-
-    // Distribute remaining chunk token budget and free KV blocks across prefilling slots.
-    size_t prefill_budget = session->ChunkSize();
-    for (auto cand : prefill_candidates) {
-      if (prefill_budget == 0 && !admitted.empty()) break;
-      const auto& st = session->slots[cand.slot];
-      const size_t owned_blocks =
-          (st.prefilled + kBoltPagedBlockSize - 1) / kBoltPagedBlockSize;
-      const size_t max_addr_tokens = (owned_blocks + free_blocks) * kBoltPagedBlockSize;
-      if (max_addr_tokens <= st.prefilled) continue;
-      const size_t kv_room = max_addr_tokens - st.prefilled;
-      const size_t token_cap = prefill_budget > 0 ? prefill_budget : cand.rem_prompt;
-      const size_t chunk = std::min({cand.rem_prompt, token_cap, kv_room});
-      if (chunk == 0) continue;
-      const size_t needed = session->batch_state->BlocksNeededForSlot(cand.slot, st.prefilled + chunk);
-      if (needed > free_blocks) continue;
-      free_blocks -= needed;
-      prefill_budget = chunk < prefill_budget ? prefill_budget - chunk : 0;
-      cand.planned_prompt = chunk;
-      admitted.push_back(cand);
-    }
-
-    if (admitted.empty() && (!decode_candidates.empty() || !prefill_candidates.empty())) {
+    size_t reserved_blocks = 0;
+    for (const auto& st : session->slots) reserved_blocks += st.reserved_blocks;
+    const auto admissions = PlanNemotronBoltAdmission(
+        candidates, batch.TotalBlockCount(), batch.FreeBlockCount(), reserved_blocks,
+        session->StepTokenBudget(), session->ChunkSize());
+    if (admissions.empty() && !candidates.empty()) {
       throw std::runtime_error("nemotron_bolt: PagedAttention KV block pool exhausted across active requests.");
     }
 
-    std::sort(admitted.begin(), admitted.end(),
-              [](const CandidateRow& a, const CandidateRow& b) { return a.request_row < b.request_row; });
+    struct AdmittedRow {
+      CandidateRow row;
+      size_t planned_prompt{};
+    };
+    std::vector<AdmittedRow> admitted;
+    admitted.reserve(admissions.size());
+    for (const auto& admission : admissions) {
+      const auto& row = rows[admission.candidate];
+      session->slots[row.slot].reserved_blocks = admission.reserved_blocks;
+      admitted.push_back(AdmittedRow{row, admission.prefill_tokens});
+    }
+    std::sort(admitted.begin(), admitted.end(), [](const AdmittedRow& a, const AdmittedRow& b) {
+      return a.row.request_row < b.row.request_row;
+    });
 
     std::vector<BackendPlannedRow> plan;
     std::vector<NemotronBoltSlotTask> tasks;
     plan.reserve(admitted.size());
     tasks.reserve(admitted.size());
 
-    for (const auto& cand : admitted) {
+    for (const auto& entry : admitted) {
+      const auto& cand = entry.row;
       const auto& request = requests[cand.request_row];
       const auto& st = session->slots[cand.slot];
       plan.push_back(session->completions.Plan(
-          cand.request_row, cand.slot, request.get(), request->CurrentTurnId(), cand.planned_prompt,
-          !cand.is_decode && cand.planned_prompt == cand.rem_prompt));
+          cand.request_row, cand.slot, request.get(), request->CurrentTurnId(), entry.planned_prompt,
+          !cand.is_decode && entry.planned_prompt == cand.rem_prompt));
       tasks.push_back(NemotronBoltSlotTask{
           .slot = cand.slot,
           .full_prompt = request->TokensCpu(),
           .prefill_offset = st.prefilled,
-          .prefill_tokens = cand.planned_prompt,
+          .prefill_tokens = entry.planned_prompt,
           .remaining_budget = cand.remaining_budget,
           .is_decode = cand.is_decode,
       });
@@ -401,11 +394,11 @@ struct BoltBatchExecutor final : ModelExecutor {
     requests.BeginBackendStep(plan);
     std::vector<NemotronBoltEngineStep> step_outputs(tasks.size());
     if (!tasks.empty()) {
-      session->batch_state->StepBatch(tasks, step_outputs);
+      batch.StepBatch(tasks, step_outputs);
     }
 
     for (size_t i = 0; i < plan.size(); ++i) {
-      const auto& cand = admitted[i];
+      const auto& cand = admitted[i].row;
       auto& st = session->slots[cand.slot];
       const auto& step = step_outputs[i];
       BackendRowResult result;
@@ -501,6 +494,65 @@ struct BoltBatchExecutor final : ModelExecutor {
 };
 
 }  // namespace
+
+std::vector<NemotronBoltAdmission> PlanNemotronBoltAdmission(
+    std::span<const NemotronBoltAdmissionCandidate> candidates, size_t total_blocks, size_t free_blocks,
+    size_t reserved_blocks, size_t token_budget, size_t prefill_chunk_rows) {
+  std::vector<NemotronBoltAdmission> admitted;
+  admitted.reserve(candidates.size());
+  const auto growth = [](const NemotronBoltAdmissionCandidate& c, size_t positions) {
+    const size_t needed = NemotronBoltPagedBlocks(positions);
+    return needed > c.owned_blocks ? needed - c.owned_blocks : 0;
+  };
+  // Decode-first: admitted turns already hold reservations covering their verification rows.
+  bool decode_deferred = false;
+  for (size_t i = 0; i < candidates.size(); ++i) {
+    const auto& c = candidates[i];
+    if (!c.is_decode) continue;
+    if (!admitted.empty() && token_budget < kBoltVerifyRows) {
+      decode_deferred = true;
+      break;
+    }
+    const size_t grow = growth(c, c.native_length + kBoltVerifyRows);
+    if (grow > free_blocks) continue;
+    free_blocks -= grow;
+    token_budget -= std::min(token_budget, kBoltVerifyRows);
+    admitted.push_back(NemotronBoltAdmission{i, 0, c.reserved_blocks});
+  }
+  if (decode_deferred) return admitted;
+  size_t prefill_budget = prefill_chunk_rows;
+  bool reservation_blocked = false;
+  for (size_t i = 0; i < candidates.size(); ++i) {
+    const auto& c = candidates[i];
+    if (c.is_decode) continue;
+    size_t cap = std::min(prefill_budget, token_budget);
+    if (cap == 0) {
+      if (!admitted.empty()) break;
+      cap = std::max<size_t>(prefill_chunk_rows, 1);
+    }
+    size_t reservation = c.reserved_blocks;
+    if (reservation == 0) {
+      // Keep arrival order: once one new turn cannot reserve its worst case, later turns wait too.
+      if (reservation_blocked) continue;
+      reservation = std::min(total_blocks, NemotronBoltPagedBlocks(c.sequence_length + c.remaining_budget +
+                                                                   kBoltVerifyRows));
+      if (reserved_blocks + reservation > total_blocks) {
+        reservation_blocked = true;
+        continue;
+      }
+    }
+    const size_t tokens = std::min(c.remaining_prompt, cap);
+    if (tokens == 0) continue;
+    const size_t grow = growth(c, c.native_length + tokens);
+    if (grow > free_blocks) continue;
+    free_blocks -= grow;
+    if (c.reserved_blocks == 0) reserved_blocks += reservation;
+    prefill_budget -= std::min(prefill_budget, tokens);
+    token_budget -= std::min(token_budget, tokens);
+    admitted.push_back(NemotronBoltAdmission{i, tokens, reservation});
+  }
+  return admitted;
+}
 
 EngineDependencies CreateNemotronBoltDependencies(std::shared_ptr<NemotronBoltModel> model) {
   if (model->paged_attention_ && model->batched_recurrent_) {

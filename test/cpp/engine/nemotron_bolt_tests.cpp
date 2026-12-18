@@ -774,6 +774,66 @@ TEST(NemotronBolt, PrefillChunkRowsFollowSearchChunkSize) {
   EXPECT_EQ(NemotronBoltPrefillChunkRows(std::nullopt, 12), kBoltVerifyRows);
 }
 
+TEST(NemotronBolt, AdmissionReservesWorstCaseBlocksSoResidentRequestsFinish) {
+  constexpr size_t no_budget = std::numeric_limits<size_t>::max();
+  // Two 256-token prompts that may each emit two tokens need two blocks apiece (256 + 2 + 8 rows).
+  const std::vector<NemotronBoltAdmissionCandidate> arriving{
+      {.sequence_length = 256, .remaining_budget = 2, .remaining_prompt = 256},
+      {.sequence_length = 256, .remaining_budget = 2, .remaining_prompt = 256},
+  };
+  auto admitted = PlanNemotronBoltAdmission(arriving, 2, 2, 0, no_budget, 4096);
+  ASSERT_EQ(admitted.size(), 1u);
+  EXPECT_EQ(admitted[0].candidate, 0u);
+  EXPECT_EQ(admitted[0].prefill_tokens, 256u);
+  EXPECT_EQ(admitted[0].reserved_blocks, 2u);
+
+  // The resident decoder can still grow into its reserved second block; the waiting turn stays queued.
+  const std::vector<NemotronBoltAdmissionCandidate> resident{
+      {.sequence_length = 257, .remaining_budget = 1, .native_length = 256, .owned_blocks = 1, .reserved_blocks = 2, .is_decode = true},
+      {.sequence_length = 256, .remaining_budget = 2, .remaining_prompt = 256},
+  };
+  admitted = PlanNemotronBoltAdmission(resident, 2, 1, 2, no_budget, 4096);
+  ASSERT_EQ(admitted.size(), 1u);
+  EXPECT_EQ(admitted[0].candidate, 0u);
+
+  // Once the first turn releases its reservation, the next turn is admitted.
+  admitted = PlanNemotronBoltAdmission(std::span{arriving}.subspan(1), 2, 2, 0, no_budget, 4096);
+  ASSERT_EQ(admitted.size(), 1u);
+  EXPECT_EQ(admitted[0].reserved_blocks, 2u);
+}
+
+TEST(NemotronBolt, AdmissionBudgetsDecodeAgainstNativeLengthExcludingAnchor) {
+  // The emitted anchor is public but not yet in KV, so verification at 248..255 fits one block.
+  const std::vector<NemotronBoltAdmissionCandidate> decoder{
+      {.sequence_length = 249, .remaining_budget = 1, .native_length = 248, .owned_blocks = 1, .reserved_blocks = 1, .is_decode = true},
+  };
+  const auto admitted =
+      PlanNemotronBoltAdmission(decoder, 1, 0, 1, std::numeric_limits<size_t>::max(), 4096);
+  ASSERT_EQ(admitted.size(), 1u);
+  EXPECT_EQ(admitted[0].candidate, 0u);
+}
+
+TEST(NemotronBolt, AdmissionChargesDecodeAndPrefillToOneTokenBudget) {
+  const NemotronBoltAdmissionCandidate decoder{.sequence_length = 20, .remaining_budget = 100, .native_length = 19, .owned_blocks = 1, .reserved_blocks = 1, .is_decode = true};
+  const NemotronBoltAdmissionCandidate prefill{.sequence_length = 1000, .remaining_budget = 8, .remaining_prompt = 1000};
+  std::vector<NemotronBoltAdmissionCandidate> rows{decoder, decoder, prefill};
+  // max_scheduled_tokens=64 leaves 48 prefill rows after two decoders, even with a larger chunk size.
+  auto admitted = PlanNemotronBoltAdmission(rows, 100, 98, 2, 64, 4096);
+  ASSERT_EQ(admitted.size(), 3u);
+  EXPECT_EQ(admitted[2].candidate, 2u);
+  EXPECT_EQ(admitted[2].prefill_tokens, 48u);
+
+  // The chunk size still caps prefill when the step budget is larger.
+  admitted = PlanNemotronBoltAdmission(rows, 100, 98, 2, 4096, 32);
+  ASSERT_EQ(admitted.size(), 3u);
+  EXPECT_EQ(admitted[2].prefill_tokens, 32u);
+
+  // A budget below eight rows still runs one decoder, then defers other decoders and prefill.
+  admitted = PlanNemotronBoltAdmission(rows, 100, 98, 2, 4, 4096);
+  ASSERT_EQ(admitted.size(), 1u);
+  EXPECT_EQ(admitted[0].candidate, 0u);
+}
+
 TEST(NemotronBolt, TargetOnlySearchDoesNotRequireCapture) {
   Config config;
   config.model.type = "nemotron_bolt";
