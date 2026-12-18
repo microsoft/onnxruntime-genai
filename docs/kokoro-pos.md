@@ -52,9 +52,8 @@ model configuration:
     },
     "kokoro": {
       "g2p_resources": "g2p",
-      "vocab_config": "kokoro_config.json",
+      "vocab_config": "config.json",
       "lang_code": "en-US",
-      "fallback": true,
       "inputs": {
         "tokens": "tokens"
       }
@@ -64,17 +63,15 @@ model configuration:
 ```
 
 Paths are relative to the model directory and use existing configuration path
-validation. Deploy the matching POS model, linguistic data, and vocabulary
-alongside the model, like its other supplemental resources. `lang_code` defaults
-to `en-US`; `en-GB` is also supported. Tags are case-insensitive, and unsupported
-tags are rejected during preprocessing initialization.
+validation. Deploy the matching POS model, linguistic data, and the Kokoro
+checkpoint's `config.json` (vocabulary and context length) alongside the model,
+like its other supplemental resources. `lang_code` defaults to `en-US`; `en-GB`
+is also supported. Tags are case-insensitive, and unsupported tags are rejected
+during preprocessing initialization.
 
-`fallback` defaults to `true`. The application or runtime must set
-`ORTGENAI_ESPEAK_LIBRARY_PATH` to an absolute path to its trusted eSpeak NG
-binary. The model supplies the matching eSpeak data and version, not the
-library path. Set `fallback` to `false` to use the dictionary and rules without
-eSpeak; unresolved words contribute no phoneme IDs. Destroy GenAI objects and
-call `OgaShutdown()` before unloading the runtime.
+Words that the dictionaries and rules cannot resolve contribute no phoneme IDs,
+as in Kokoro without eSpeak. An optional eSpeak NG fallback will follow
+separately.
 
 POS-specific `session_options` override the decoder's settings. If absent, the
 tagger follows VAD's convention and inherits decoder session options.
@@ -127,11 +124,11 @@ cmake -S . -B build -DFETCHCONTENT_SOURCE_DIR_ONNXRUNTIME_EXTENSIONS=C:\onnxrunt
 
 Model-dependent tests are opt-in. Point `--model_path` at an existing Kokoro
 model directory containing `g2p/tagger.onnx`, its matching G2P resources, and
-`kokoro_config.json`. Tests read the fixed reference cases from the Extensions
-checkout, not the model directory:
+Kokoro's `config.json`. Tests read the fixed reference cases
+(`test/data/g2p_english_cases/sentences.json`) from the Extensions checkout, not
+the model directory:
 
 ```powershell
-$env:ORTGENAI_ESPEAK_LIBRARY_PATH = 'C:\trusted-runtime\espeak-ng.dll'
 cmake --build build --config Release --target engine_unit_tests
 .\build\Release\engine_unit_tests.exe --model_path C:\models\kokoro --gtest_filter="KokoroPreprocessing.*:KokoroProcessorConfiguration.*"
 ```

@@ -7,7 +7,6 @@
 #include <filesystem>
 
 #include "c_api_utils.hpp"
-#include "models/env_utils.h"
 #include "op_def_struct.h"
 
 namespace Generators {
@@ -22,21 +21,10 @@ KokoroTTSProcessor::KokoroTTSProcessor(const Model& model)
   if (kokoro.g2p_resources.empty() || kokoro.vocab_config.empty() || kokoro.inputs.tokens.empty()) {
     throw std::runtime_error("KokoroTTSProcessor requires G2P resources, vocabulary configuration, and a tokens input name.");
   }
-  ort_extensions::G2PTokenizerOptions options;
-  options.unknown = "";
-  options.fallback = kokoro.fallback;
-  if (options.fallback) {
-    const auto library = GetEnv("ORTGENAI_ESPEAK_LIBRARY_PATH");
-    if (library.empty()) {
-      throw std::runtime_error(
-          "Kokoro eSpeak fallback requires the application to set ORTGENAI_ESPEAK_LIBRARY_PATH.");
-    }
-    options.espeak_library = std::filesystem::path(library);
-  }
   const auto status = g2p_tokenizer_.Init(
       kokoro.lang_code,
       std::filesystem::u8path(config.ResolvePath(kokoro.g2p_resources).string()),
-      std::filesystem::u8path(config.ResolvePath(kokoro.vocab_config).string()), options);
+      std::filesystem::u8path(config.ResolvePath(kokoro.vocab_config).string()));
   if (!status.IsOk()) {
     throw std::runtime_error("KokoroTTSProcessor initialization: " + status.ToString());
   }

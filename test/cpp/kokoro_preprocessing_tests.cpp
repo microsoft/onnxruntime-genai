@@ -35,6 +35,27 @@ Json ReadJson(const std::filesystem::path& path) {
   return Json::parse(input);
 }
 
+// Extensions' reference cases: text, POS tags, 24 feature hashes per token, and US/UK Kokoro phonemes.
+const Json& Sentences() {
+  static const auto cases = ReadJson(kCases / "sentences.json");
+  return cases;
+}
+
+const Json& Sentence(std::string_view text) {
+  for (const auto& sentence : Sentences()) {
+    if (sentence.at("text").get<std::string>() == text) return sentence;
+  }
+  throw std::runtime_error("Missing reference sentence");
+}
+
+Ort::Custom::Tensor<int64_t> Features(const Json& sentence) {
+  Ort::Custom::Tensor<int64_t> features(&ort_extensions::CppAllocator::Instance());
+  auto* data = features.Allocate({static_cast<int64_t>(sentence.at("features").size()), 6, 4});
+  for (const auto& row : sentence.at("features"))
+    for (const auto& value : row) *data++ = value.get<int64_t>();
+  return features;
+}
+
 struct PosTestModel final : Model {
   explicit PosTestModel(std::unique_ptr<Config> config) : Model{std::move(config)} {}
 
@@ -52,7 +73,6 @@ std::shared_ptr<PosTestModel> MakeModel(std::string_view locale = "en-US") {
   config->model.pos_tagger.session_options = Config::SessionOptions{};
   config->model.pos_tagger.session_options->intra_op_num_threads = 1;
   config->model.kokoro.g2p_resources = "g2p";
-  config->model.kokoro.vocab_config = "kokoro_config.json";
   config->model.kokoro.lang_code = locale;
   return std::make_shared<PosTestModel>(std::move(config));
 }
@@ -67,28 +87,15 @@ std::vector<int64_t> TokenIds(const NamedTensors& tensors) {
   return {data, data + tokens.GetElementCount()};
 }
 
-std::vector<int64_t> ReferenceIds(const Json& fixture, const Json& vocab) {
-  std::string phonemes;
-  for (const auto& token : fixture.at("tokens")) {
-    if (!token.at("phonemes").is_null()) phonemes += token.at("phonemes").get<std::string>();
-    if (!token.at("whitespace").get<std::string>().empty()) phonemes += ' ';
-  }
-  const auto first = phonemes.find_first_not_of(' ');
-  phonemes = first == std::string::npos
-                 ? std::string{}
-                 : phonemes.substr(first, phonemes.find_last_not_of(' ') - first + 1);
+// Kokoro maps each phoneme code point through its vocabulary, skips unknown symbols, and adds 0 at both ends.
+std::vector<int64_t> ReferenceIds(const std::string& phonemes, const Json& vocab) {
   std::vector<int64_t> result{0};
   for (size_t offset = 0; offset < phonemes.size();) {
-    bool found = false;
-    for (const auto& entry : vocab.items()) {
-      if (phonemes.compare(offset, entry.key().size(), entry.key()) == 0) {
-        result.push_back(entry.value().get<int64_t>());
-        offset += entry.key().size();
-        found = true;
-        break;
-      }
-    }
-    if (!found) ++offset;
+    const auto lead = static_cast<unsigned char>(phonemes[offset]);
+    const size_t length = lead < 0x80 ? 1 : lead < 0xE0 ? 2 : lead < 0xF0 ? 3 : 4;
+    const auto symbol = phonemes.substr(offset, length);
+    if (vocab.contains(symbol)) result.push_back(vocab.at(symbol).get<int64_t>());
+    offset += length;
   }
   result.push_back(0);
   return result;
@@ -100,7 +107,7 @@ class KokoroPreprocessing : public testing::Test {
     if (g_custom_model_path.empty()) {
       GTEST_SKIP() << "Pass --model_path <Kokoro model directory> to run the integration tests.";
     }
-    for (const auto* file : {"g2p/tagger.onnx", "g2p/tokenizer.json", "kokoro_config.json"}) {
+    for (const auto* file : {"g2p/tagger.onnx", "g2p/tokenizer.json", "config.json"}) {
       const auto path = g_custom_model_path / file;
       ASSERT_TRUE(std::filesystem::is_regular_file(path)) << "Missing Kokoro test resource: " << path;
     }
@@ -110,17 +117,12 @@ class KokoroPreprocessing : public testing::Test {
 TEST_F(KokoroPreprocessing, PosLabelsAndIndependentRequestStorageMatchTheReference) {
   auto model = MakeModel();
   SpacyPosTagger tagger{*model};
-  const auto fixtures = ReadJson(kCases / "us.fixtures.json");
   const auto labels = ReadJson(g_custom_model_path / "g2p" / "tokenizer.json").at("labels");
-  for (size_t index = 0; index < std::min<size_t>(fixtures.size(), 8); ++index) {
-    const auto& fixture = fixtures.at(index);
-    SCOPED_TRACE(fixture.at("input").get<std::string>());
-    const auto count = static_cast<int64_t>(fixture.at("features").size());
-    Ort::Custom::Tensor<int64_t> features(&ort_extensions::CppAllocator::Instance());
-    auto* data = features.Allocate({count, 6, 4});
-    for (const auto& token : fixture.at("features"))
-      for (const auto& column : token)
-        for (const auto& bucket : column) *data++ = bucket.get<int64_t>();
+  for (size_t index = 0; index < std::min<size_t>(Sentences().size(), 8); ++index) {
+    const auto& sentence = Sentences().at(index);
+    SCOPED_TRACE(sentence.at("text").get<std::string>());
+    const auto count = static_cast<int64_t>(sentence.at("tags").size());
+    const auto features = Features(sentence);
     auto request = tagger.Run(features);
     const auto& scores = request->GetPOSScores();
     EXPECT_EQ(scores.GetTensorTypeAndShapeInfo()->GetShape(), (std::vector<int64_t>{count, 50}));
@@ -131,7 +133,7 @@ TEST_F(KokoroPreprocessing, PosLabelsAndIndependentRequestStorageMatchTheReferen
     for (int64_t row = 0; row < count; ++row) {
       const auto* begin = values + row * 50;
       const auto label = static_cast<size_t>(std::max_element(begin, begin + 50) - begin);
-      EXPECT_EQ(labels.at(label), fixture.at("spacy").at(row).at("tag"));
+      EXPECT_EQ(labels.at(label), sentence.at("tags").at(row));
     }
     auto other = tagger.Run(features);
     EXPECT_EQ(request->GetPOSScores().GetTensorData<float>(), values);
@@ -175,7 +177,7 @@ TEST_F(KokoroPreprocessing, SessionOverridesAndRunErrorsAreNotIgnored) {
   model->config_->model.pos_tagger.filename = "missing.onnx";
   EXPECT_THROW(SpacyPosTagger{*model}, Ort::Exception);
   EXPECT_THROW(model->CreateMultiModalProcessor(), Ort::Exception);
-  model->config_->model.pos_tagger.filename = "kokoro_config.json";
+  model->config_->model.pos_tagger.filename = "config.json";
   EXPECT_THROW(SpacyPosTagger{*model}, Ort::Exception);
   const std::filesystem::path decoder{MODEL_PATH "engine/dummy-decoder"};
   model->config_->config_path = fs::path{decoder.string()};
@@ -187,13 +189,11 @@ TEST_F(KokoroPreprocessing, SessionOverridesAndRunErrorsAreNotIgnored) {
 TEST_F(KokoroPreprocessing, ConfiguredProvidersReturnCpuReadableScores) {
   auto model = MakeModel();
   SpacyPosTagger cpu_tagger{*model};
-  const auto fixture = ReadJson(kCases / "us.fixtures.json").at(0);
-  const auto count = static_cast<int64_t>(fixture.at("features").size());
-  Ort::Custom::Tensor<int64_t> features(&ort_extensions::CppAllocator::Instance());
-  auto* data = features.Allocate({count, 6, 4});
-  for (const auto& token : fixture.at("features"))
-    for (const auto& column : token)
-      for (const auto& bucket : column) *data++ = bucket.get<int64_t>();
+  // Empty text skips inference, so use a sentence that actually runs the session.
+  const auto& sentence = Sentence("The apple and the banana.");
+  const auto count = static_cast<int64_t>(sentence.at("tags").size());
+  ASSERT_GT(count, 0);
+  const auto features = Features(sentence);
   const auto cpu = cpu_tagger.Run(features);
   std::vector<std::string> providers{"CPU"};
   if (!FindRegisteredEpDevices("CUDAExecutionProvider").empty()) {
@@ -220,17 +220,17 @@ TEST_F(KokoroPreprocessing, ConfiguredProvidersReturnCpuReadableScores) {
 }
 
 TEST_F(KokoroPreprocessing, BothAccentsMatchIndependentReferenceTokenIds) {
-  const auto vocab = ReadJson(g_custom_model_path / "kokoro_config.json").at("vocab");
+  const auto vocab = ReadJson(g_custom_model_path / "config.json").at("vocab");
   for (const bool british : {false, true}) {
     auto model = MakeModel(british ? "en-GB" : "en-US");
     auto processor = model->CreateMultiModalProcessor();
     ASSERT_NE(processor->tokenizer_, nullptr);
     EXPECT_FALSE(processor->tokenizer_->tokenizer_);
-    for (const auto& fixture : ReadJson(kCases / (british ? "gb.fixtures.json" : "us.fixtures.json"))) {
-      if (!fixture.at("version").is_null() || !fixture.at("preprocess").get<bool>()) continue;
-      const auto text = fixture.at("input").get<std::string>();
+    for (const auto& sentence : Sentences()) {
+      const auto text = sentence.at("text").get<std::string>();
       SCOPED_TRACE(std::string(british ? "GB: " : "US: ") + text);
-      EXPECT_EQ(TokenIds(*processor->Process(text, nullptr, nullptr)), ReferenceIds(fixture, vocab));
+      EXPECT_EQ(TokenIds(*processor->Process(text, nullptr, nullptr)),
+                ReferenceIds(sentence.at(british ? "gb" : "us").get<std::string>(), vocab));
     }
   }
 }
@@ -283,9 +283,8 @@ TEST_F(KokoroPreprocessing, ExecutionStateKeepsItsModelAliveWithoutCreatingAnOwn
   EXPECT_TRUE(weak.expired());
 }
 
-TEST_F(KokoroPreprocessing, CanDisableFallbackForUnknownWords) {
+TEST_F(KokoroPreprocessing, UnresolvedWordsProduceNoPhonemeIds) {
   auto model = MakeModel();
-  model->config_->model.kokoro.fallback = false;
   auto processor = model->CreateMultiModalProcessor();
   EXPECT_GT(TokenIds(*processor->Process("The apple.", nullptr, nullptr)).size(), 2u);
   EXPECT_EQ(TokenIds(*processor->Process(std::string(63, 'q'), nullptr, nullptr)),
@@ -315,7 +314,7 @@ TEST(KokoroProcessorConfiguration, ParsesTheNewSectionsAndRejectsUnsafeResourceP
   });
   Json value{
       {"model",
-       {{"type", "test"}, {"context_length", 512}, {"pos_tagger", {{"filename", "g2p/tagger.onnx"}, {"session_options", {{"intra_op_num_threads", 1}}}, {"run_options", {{"terminate_session", "0"}}}}}, {"kokoro", {{"g2p_resources", "g2p"}, {"vocab_config", "kokoro_config.json"}, {"lang_code", "en-GB"}, {"fallback", false}, {"inputs", {{"tokens", "text"}}}}}}},
+       {{"type", "test"}, {"context_length", 512}, {"pos_tagger", {{"filename", "g2p/tagger.onnx"}, {"session_options", {{"intra_op_num_threads", 1}}}, {"run_options", {{"terminate_session", "0"}}}}}, {"kokoro", {{"g2p_resources", "g2p"}, {"vocab_config", "config.json"}, {"lang_code", "en-GB"}, {"inputs", {{"tokens", "text"}}}}}}},
       {"search", Json::object()}};
   auto write = [&] {
     std::ofstream output(directory / "genai_config.json");
@@ -326,7 +325,6 @@ TEST(KokoroProcessorConfiguration, ParsesTheNewSectionsAndRejectsUnsafeResourceP
   EXPECT_EQ(config.model.pos_tagger.filename, "g2p/tagger.onnx");
   EXPECT_EQ(config.model.pos_tagger.session_options->intra_op_num_threads, 1);
   EXPECT_EQ(config.model.kokoro.lang_code, "en-GB");
-  EXPECT_FALSE(config.model.kokoro.fallback);
   EXPECT_EQ(config.model.kokoro.inputs.tokens, "text");
   for (const auto* key : {"g2p_resources", "vocab_config"}) {
     const auto previous = value["model"]["kokoro"][key];
