@@ -357,6 +357,11 @@ struct Qwen4DflashWarmupPlan {
 };
 Qwen4DflashWarmupPlan PlanQwen4DflashWarmup(bool warmup, int verify_rows, int num_banks) noexcept;
 
+// Whether the DFlash warmup actually steps `plan.target_tokens` through the target graphs: it is skipped when the KV
+// capacity, less one verify window, cannot hold one rotation of every ring bank, which leaves the target uncaptured.
+bool Qwen4DflashWarmupRunsTarget(const Qwen4DflashWarmupPlan& plan, int capacity, int verify_rows,
+                                 int num_banks) noexcept;
+
 // Whether the DFlash drafter session skips the input sanitizer of ORT's paged attention, which it does by default: the
 // engine hands the drafter well-formed inputs. ORT_PAGED_ATTENTION_SKIP_SANITIZER=0 (or false) keeps the sanitizer and
 // =1 (or true) skips it; any other non-empty value throws std::invalid_argument, as for every boolean switch of
@@ -444,6 +449,20 @@ struct Qwen4ActiveVerifyRowPolicy {
 std::optional<Qwen4ActiveVerifyRowPolicy> ResolveQwen4ActiveVerifyRowPolicy(
     std::string_view mode, std::string_view margin_env, std::optional<int> package_margin, int verify_rows,
     bool offload_enabled, bool has_scalar_selector, bool has_row_cost_override);
+
+// Whether verification may be trimmed for a target whose SpeculativePrefixCommit does not set use_active_verify_rows=1.
+// Such a commit honors the active-row count only through the pointer a captured CUDA graph holds (onnxruntime#34551),
+// so every live verify run must replay a graph captured during warmup (`cuda_graph`, and `warmup`: the warmup steps
+// through the target graphs, see Qwen4DflashWarmupRunsTarget), and the provider must contain that fix. ORT 1.34 is the
+// first release that does; `provider_override` ("1" or "0", from ORT_QWEN4_VERIFY_ACTIVE_ROWS_PROVIDER_COMMIT) declares
+// it for other builds. `ort_minor_version` is Ort::runtime_api_version.
+bool Qwen4TrimsVerifyRowsWithoutCommitAttribute(uint32_t ort_minor_version, std::string_view provider_override,
+                                                bool cuda_graph, bool warmup);
+
+// Defaults the CUDA EP prefill fast paths (ep.cuda.matmul_nbits_w8a8_prefill, ep.cuda.hyper_connection_hc8_fused_up,
+// ep.cuda.hyper_connection_hc8_w8a8_down_prefill and ep.cuda.router_gate_up_w8a8_prefill) to "1" on a target or Stage 0
+// session's options; each applies only where the EP supports it, and an entry already present (such as "0") is kept.
+void ApplyQwen4CudaPrefillDefaults(OrtSessionOptions& options);
 
 // Computes the next cycle's active verify row cap from the number of committed tokens (1 + accepted drafts) and the actual
 // row count selected for the cycle that just completed.

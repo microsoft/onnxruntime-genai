@@ -1353,6 +1353,13 @@ Qwen4DflashWarmupPlan PlanQwen4DflashWarmup(bool warmup, int verify_rows, int nu
                     static_cast<size_t>(kQwen4WarmupRunsPerGraph)};
 }
 
+bool Qwen4DflashWarmupRunsTarget(const Qwen4DflashWarmupPlan& plan, int capacity, int verify_rows,
+                                 int num_banks) noexcept {
+  if (plan.target_tokens == 0 || verify_rows < 1 || num_banks < 1) return false;
+  const int64_t max_step_prompt = static_cast<int64_t>(capacity) - (verify_rows + 1);
+  return max_step_prompt >= static_cast<int64_t>(verify_rows) * num_banks;
+}
+
 bool Qwen4DflashSkipsInputSanitizer() {
   bool skip = true;
   GetEnv("ORT_PAGED_ATTENTION_SKIP_SANITIZER", skip);
@@ -1673,7 +1680,7 @@ void Qwen4GraphEngine::Initialize(bool is_session_recreation) {
     if (warmup.target_tokens > 0) {
       const size_t rotation_tokens = static_cast<size_t>(verify_rows_) * static_cast<size_t>(num_banks_);
       const int max_step_prompt = capacity_ - (verify_rows_ + 1);
-      if (max_step_prompt >= static_cast<int>(rotation_tokens)) {
+      if (Qwen4DflashWarmupRunsTarget(warmup, capacity_, verify_rows_, num_banks_)) {
         const size_t batch_tokens = (static_cast<size_t>(max_step_prompt) / rotation_tokens) * rotation_tokens;
         for (size_t done = 0; done < warmup.target_tokens; done += batch_tokens) {
           const size_t n = std::min(batch_tokens, warmup.target_tokens - done);
@@ -2068,13 +2075,40 @@ std::optional<Qwen4ActiveVerifyRowPolicy> ResolveQwen4ActiveVerifyRowPolicy(
   return Qwen4ActiveVerifyRowPolicy{floor_rows, margin, automatic || margin > 0 ? verify_rows : floor_rows};
 }
 
+bool Qwen4TrimsVerifyRowsWithoutCommitAttribute(uint32_t ort_minor_version, std::string_view provider_override,
+                                                bool cuda_graph, bool warmup) {
+  if (!cuda_graph || !warmup) return false;
+  if (provider_override == "1") return true;
+  if (provider_override == "0") return false;
+  return ort_minor_version >= 34;
+}
+
+void ApplyQwen4CudaPrefillDefaults(OrtSessionOptions& options) {
+  for (const char* key : {"ep.cuda.matmul_nbits_w8a8_prefill", "ep.cuda.hyper_connection_hc8_fused_up",
+                          "ep.cuda.hyper_connection_hc8_w8a8_down_prefill", "ep.cuda.router_gate_up_w8a8_prefill"}) {
+    if (!options.HasConfigEntry(key)) options.AddConfigEntry(key, "1");
+  }
+}
+
 void Qwen4GraphEngine::ConfigureActiveVerifyRows() {
   active_verify_rows_ = 0;
   active_rows_floor_ = 0;
   active_rows_margin_ = 0;
   active_rows_inflight_ = false;
   if (!fold_ || max_batch_ != 1 || verify_rows_ <= 3 || model_.config_->model.dflash2.filename.empty() ||
-      !Qwen4PlaneSupportsActiveVerifyRows(plane_) || !model_.TargetCommitUsesActiveRows()) {
+      !Qwen4PlaneSupportsActiveVerifyRows(plane_)) {
+    return;
+  }
+  // The staged PLE preparation honors the active-row count in every run, so the commit must as well: through the
+  // graph's attribute, or else through the captured row pointer, which an eager run does not have. The target graphs
+  // are captured before live decoding only when the DFlash warmup actually steps through them.
+  const auto& q = model_.config_->model.qwen4_graph;
+  const bool target_warmup = Qwen4DflashWarmupRunsTarget(PlanQwen4DflashWarmup(q.warmup, verify_rows_, num_banks_),
+                                                         capacity_, verify_rows_, num_banks_);
+  if (!model_.TargetCommitUsesActiveRows() &&
+      !Qwen4TrimsVerifyRowsWithoutCommitAttribute(
+          Ort::runtime_api_version, GetQwen4Env("VERIFY_ACTIVE_ROWS_PROVIDER_COMMIT"),
+          IsGraphCaptureEnabled(model_.config_->model.decoder.session_options), target_warmup)) {
     return;
   }
   const bool offload_enabled =
@@ -7011,9 +7045,7 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
            kv_hot_cache_tokens_, streamed_qsa_layers_, kv_elem_bytes, total_qsa_layers)) {
     session_options_->AddConfigEntry(key.c_str(), value.c_str());
   }
-  constexpr auto kW8A8Prefill = "ep.cuda.matmul_nbits_w8a8_prefill";
-  if (!session_options_->HasConfigEntry(kW8A8Prefill))
-    session_options_->AddConfigEntry(kW8A8Prefill, "1");
+  ApplyQwen4CudaPrefillDefaults(*session_options_);
   if (elastic_offload_coord) {
     constexpr uint64_t kMinVmmElasticReclaimBytes = 512ULL << 20;
     uint64_t reclaim_budget = kMinVmmElasticReclaimBytes;
@@ -7271,8 +7303,7 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
       stage0_session_options_->AddConfigEntry("session.kv_cache.hot_cache_tokens", "0");
       stage0_session_options_->AddConfigEntry("ep.cuda.dsa_kv_stream_layers", "0");
     }
-    if (!stage0_session_options_->HasConfigEntry(kW8A8Prefill))
-      stage0_session_options_->AddConfigEntry(kW8A8Prefill, "1");
+    ApplyQwen4CudaPrefillDefaults(*stage0_session_options_);
     {
       std::ostringstream sv;
       sv << reinterpret_cast<uintptr_t>(stage0_stream_.get());
