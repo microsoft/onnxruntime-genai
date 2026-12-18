@@ -26,9 +26,15 @@ struct CallbackStream : std::ostream {
   struct CustomBuffer : std::stringbuf {
     int sync() override {
       auto string = str();
-      if (gp_callback)
-        gp_callback(string.c_str(), string.size());
+      // Clear first so a callback that logs or throws cannot replay or strand this message.
       str("");
+      if (gp_callback) {
+        try {
+          gp_callback(string.c_str(), string.size());
+        } catch (...) {
+          // ostream::flush would otherwise set badbit and silently drop every later log line.
+        }
+      }
       return 0;
     }
   };
