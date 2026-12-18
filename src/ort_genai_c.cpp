@@ -944,7 +944,7 @@ OgaResult* OGA_API_CALL OgaGenerator_SetLogits(OgaGenerator* generator, OgaTenso
   OGA_TRY
   generator->PrepareForSetLogits();
   auto logits = generator->search_->GetLogits();
-  if (!generator->computed_logits_ && logits.size() != 0) {
+  if (!generator->computed_logits_ && generator->search_->GetSequenceLength() != 0 && logits.size() != 0) {
     throw std::runtime_error("logits are not computed yet. Please call GenerateNextToken or AppendTokens before calling SetLogits.");
   }
   size_t element_count = tensor->GetElementCount();

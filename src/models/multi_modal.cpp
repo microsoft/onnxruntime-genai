@@ -9,6 +9,8 @@
 #include "nemotron_parse.h"
 #include "models/io/default_position_inputs.h"
 #include "models/io/qwen_vl_position_inputs.h"
+#include "models/io/windowed_kv_cache.h"
+#include "models/io/windowed_position_inputs.h"
 #include "pixtral_vision_state.h"
 #include "qwen_vl_state.h"
 #include <algorithm>
@@ -630,6 +632,11 @@ DeviceSpan<float> DecoderState::RunPrefillWithChunking(int current_length, Devic
   return logits_.Get();
 }
 
+bool DecoderState::SupportsRewind() const {
+  return dynamic_cast<const WindowedPositionInputs*>(position_inputs_.get()) == nullptr &&
+         dynamic_cast<const WindowedKeyValueCache*>(kv_cache_.get()) == nullptr;
+}
+
 void DecoderState::ValidateRewindTo(size_t index) const {
   if (indexer_cache_) indexer_cache_->ValidateRewindTo(index);
   if (recurrent_state_) recurrent_state_->ValidateRewindTo(index);
@@ -922,6 +929,10 @@ DeviceSpan<float> MultiModalPipelineState::SampleAudioOrText(DeviceSpan<float> l
                              "\" output. Build the decoder with --extra_options include_hidden_states=true.");
   }
   return audio_output_->SampleFrame(*hidden_states);
+}
+
+bool MultiModalPipelineState::SupportsRewind() const {
+  return decoder_state_->SupportsRewind();
 }
 
 void MultiModalPipelineState::ValidateRewindTo(size_t index) const {

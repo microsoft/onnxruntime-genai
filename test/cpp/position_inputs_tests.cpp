@@ -1527,5 +1527,138 @@ TEST_P(WindowedPositionInputsTest, FillsNonSlidingMaskToCapacityAndRejectsFurthe
   EXPECT_THROW(multi_inputs.Update(nine_tokens, 9, 3), std::runtime_error);
 }
 
+TEST(WindowedPositionInputsTest, CompactedSharedKvPreservesMasksAndSupportsRewind) {
+  auto read_i32 = [](OrtValue& tensor) {
+    const auto count = tensor.GetTensorTypeAndShapeInfo()->GetElementCount();
+    const auto* data = tensor.GetTensorData<int32_t>();
+    return std::vector<int32_t>(data, data + count);
+  };
+
+  auto model = std::make_shared<PositionTestModel>(/*int64=*/false, 1, 1);
+  model->config_->model.context_length = 8;
+  Config::Model::Decoder::SlidingWindow sw{};
+  sw.window_size = 4;
+  sw.alignment = "left";
+  sw.slide_key_value_cache = false;
+  sw.slide_inputs = true;
+  model->config_->model.decoder.sliding_window = sw;
+  auto params = std::make_shared<GeneratorParams>(*model);
+  params->search.past_present_share_buffer = true;
+
+  // Compacted shared KV with rewind enabled: multi-window prompt with leading BOS==pad_token_id,
+  // decode extension, partial RewindTo, padded-boundary replay guard, and full RewindTo(0).
+  {
+    PositionTestState state{*params, *model};
+    WindowedPositionInputs inputs{state};
+    inputs.SetUsesCompactedSharedKv(true, /*rewind_supported=*/true);
+    inputs.Add();
+
+    constexpr std::array<int32_t, 8> multi_window_prompt{0, 4, 6, 8, 10, 0, 0, 0};
+    auto prompt_tokens = params->p_device->Allocate<int32_t>(multi_window_prompt.size());
+    std::copy(multi_window_prompt.begin(), multi_window_prompt.end(), prompt_tokens.CpuSpan().begin());
+    inputs.Update(prompt_tokens, 8, 4);
+    EXPECT_EQ(read_i32(*state.GetInput("pos32")), (std::vector<int32_t>{0, 1, 2, 3}));
+    EXPECT_EQ(read_i32(*state.GetInput("mask32")), (std::vector<int32_t>{0, 0, 0, 0, 1, 1, 1, 1}));
+
+    inputs.Update(prompt_tokens, 8, 4);
+    EXPECT_EQ(read_i32(*state.GetInput("pos32")), (std::vector<int32_t>{4, 0, 0, 0}));
+    EXPECT_EQ(read_i32(*state.GetInput("mask32")), (std::vector<int32_t>{0, 0, 0, 1, 1, 1, 1, 1}));
+
+    auto gen_tok = params->p_device->Allocate<int32_t>(1);
+    gen_tok.CpuSpan()[0] = 12;
+    inputs.Update(gen_tok, 9, 1);
+    EXPECT_EQ(read_i32(*state.GetInput("pos32")), (std::vector<int32_t>{5}));
+    EXPECT_EQ(read_i32(*state.GetInput("mask32")), (std::vector<int32_t>{0, 0, 1, 1, 1, 1, 1, 1}));
+
+    EXPECT_THROW(inputs.ValidateRewindTo(6), std::runtime_error);
+    ASSERT_NO_THROW(inputs.RewindTo(5));
+    EXPECT_THROW(inputs.ValidateRewindReplay(), std::runtime_error);
+    EXPECT_THROW(inputs.Update(gen_tok, 6, 1), std::runtime_error);
+
+    ASSERT_NO_THROW(inputs.RewindTo(2));
+    EXPECT_EQ(read_i32(*state.GetInput("mask32")), (std::vector<int32_t>{0, 0, 0, 0, 0, 0, 1, 1}));
+    EXPECT_EQ(read_i32(*state.GetInput("pos32")), (std::vector<int32_t>{1}));
+
+    ASSERT_NO_THROW(inputs.RewindTo(0));
+    EXPECT_EQ(state.GetInput("pos32"), nullptr);
+    EXPECT_EQ(state.GetInput("mask32"), nullptr);
+
+    // 1-token decode after RewindTo(0) (SetLogits-seeded decode without PreparePrefill) allocates
+    // both position_ids_ and attention_mask_ cleanly without dereferencing a null tensor.
+    ASSERT_NO_THROW(inputs.Update(gen_tok, 1, 1));
+    EXPECT_EQ(read_i32(*state.GetInput("pos32")), (std::vector<int32_t>{0}));
+    EXPECT_EQ(read_i32(*state.GetInput("mask32")), (std::vector<int32_t>{0, 0, 0, 0, 0, 0, 0, 1}));
+  }
+
+  // Fresh 1-token decode without PreparePrefill (SetLogits on a brand-new generator) also allocates
+  // position_ids_ and attention_mask_ across compacted and non-compacted modes.
+  for (bool compacted : {false, true}) {
+    PositionTestState fresh_state{*params, *model};
+    WindowedPositionInputs fresh_inputs{fresh_state};
+    fresh_inputs.SetUsesCompactedSharedKv(compacted, /*rewind_supported=*/compacted);
+    fresh_inputs.Add();
+
+    auto gen_tok = params->p_device->Allocate<int32_t>(1);
+    gen_tok.CpuSpan()[0] = 0;  // token == pad_token_id stays unmasked on decode
+    ASSERT_NO_THROW(fresh_inputs.Update(gen_tok, 1, 1));
+    EXPECT_EQ(read_i32(*fresh_state.GetInput("pos32")), (std::vector<int32_t>{0}));
+    EXPECT_EQ(read_i32(*fresh_state.GetInput("mask32")), (std::vector<int32_t>{0, 0, 0, 0, 0, 0, 0, 1}));
+  }
+
+  // Right-aligned compacted shared KV: multi-window all-pad and partially valid later windows
+  // enable only actual valid tokens rather than adding window_size_ on later chunks.
+  {
+    auto right_model = std::make_shared<PositionTestModel>(/*int64=*/false, 1, 1);
+    right_model->config_->model.context_length = 8;
+    Config::Model::Decoder::SlidingWindow right_sw = sw;
+    right_sw.window_size = 3;
+    right_sw.alignment = "right";
+    right_model->config_->model.decoder.sliding_window = right_sw;
+    auto right_params = std::make_shared<GeneratorParams>(*right_model);
+    right_params->search.past_present_share_buffer = true;
+
+    PositionTestState all_pad_state{*right_params, *right_model};
+    WindowedPositionInputs all_pad_inputs{all_pad_state};
+    all_pad_inputs.SetUsesCompactedSharedKv(true, /*rewind_supported=*/true);
+    all_pad_inputs.Add();
+    constexpr std::array<int32_t, 6> six_pads{0, 0, 0, 0, 0, 0};
+    auto pad_span = right_params->p_device->Allocate<int32_t>(six_pads.size());
+    std::copy(six_pads.begin(), six_pads.end(), pad_span.CpuSpan().begin());
+    all_pad_inputs.Update(pad_span, 6, 3);
+    all_pad_inputs.Update(pad_span, 6, 3);
+    EXPECT_EQ(read_i32(*all_pad_state.GetInput("mask32")), (std::vector<int32_t>{0, 0, 0, 0, 0, 0, 0, 0}));
+
+    PositionTestState partial_state{*right_params, *right_model};
+    WindowedPositionInputs partial_inputs{partial_state};
+    partial_inputs.SetUsesCompactedSharedKv(true, /*rewind_supported=*/true);
+    partial_inputs.Add();
+    constexpr std::array<int32_t, 6> right_partial{0, 0, 0, 0, 4, 5};
+    auto partial_span = right_params->p_device->Allocate<int32_t>(right_partial.size());
+    std::copy(right_partial.begin(), right_partial.end(), partial_span.CpuSpan().begin());
+    partial_inputs.Update(partial_span, 6, 3);
+    EXPECT_EQ(read_i32(*partial_state.GetInput("mask32")), (std::vector<int32_t>{0, 0, 0, 0, 0, 0, 0, 0}));
+    partial_inputs.Update(partial_span, 6, 3);
+    EXPECT_EQ(read_i32(*partial_state.GetInput("mask32")), (std::vector<int32_t>{0, 0, 0, 0, 0, 0, 1, 1}));
+    EXPECT_EQ(read_i32(*partial_state.GetInput("pos32")), (std::vector<int32_t>{0, 0, 1}));
+  }
+
+  // Compacted shared KV with rewind disabled (e.g. reset_session_idx) still emits compacted masks
+  // while rejecting RewindTo.
+  {
+    PositionTestState state{*params, *model};
+    WindowedPositionInputs inputs{state};
+    inputs.SetUsesCompactedSharedKv(true, /*rewind_supported=*/false);
+    inputs.Add();
+
+    constexpr std::array<int32_t, 4> prompt{2, 4, 0, 0};
+    auto prompt_tokens = params->p_device->Allocate<int32_t>(prompt.size());
+    std::copy(prompt.begin(), prompt.end(), prompt_tokens.CpuSpan().begin());
+    inputs.Update(prompt_tokens, 4, 4);
+    EXPECT_EQ(read_i32(*state.GetInput("mask32")), (std::vector<int32_t>{0, 0, 0, 0, 0, 0, 1, 1}));
+    EXPECT_THROW(inputs.ValidateRewindTo(0), std::runtime_error);
+    EXPECT_THROW(inputs.RewindTo(0), std::runtime_error);
+  }
+}
+
 }  // namespace
 }  // namespace Generators

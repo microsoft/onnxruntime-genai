@@ -53,8 +53,10 @@ struct State {
   virtual void Finalize(int current_length) {}
 
   virtual bool SupportsRewind() const { return true; }
+  virtual bool SupportsContinuousDecoding() const;
   virtual void RewindTo(size_t index) { (void)index; };
   virtual void ValidateRewindTo(size_t index) const { (void)index; }
+  virtual void ValidateRewindReplay() const {}
 
   // Snapshot/restore the model's recurrent state for speculative decoding. Default no-op
   // for models without recurrent state. SnapshotState() captures the conv/linear-attention
