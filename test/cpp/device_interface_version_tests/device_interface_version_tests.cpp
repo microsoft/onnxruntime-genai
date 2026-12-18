@@ -80,8 +80,12 @@ TEST_P(LegacyDeviceInterfaceVersionTest, RejectsVersion29BeforeUsingItsInterface
   RejectsVersionBeforeUsingInterface(29);
 }
 
-TEST_P(LegacyDeviceInterfaceVersionTest, RejectsEitherParentVersion30BeforeUsingItsInterface) {
+TEST_P(LegacyDeviceInterfaceVersionTest, RejectsVersion30BeforeUsingItsInterface) {
   RejectsVersionBeforeUsingInterface(30);
+}
+
+TEST_P(LegacyDeviceInterfaceVersionTest, RejectsEitherParentVersion31BeforeUsingItsInterface) {
+  RejectsVersionBeforeUsingInterface(31);
 }
 
 INSTANTIATE_TEST_SUITE_P(

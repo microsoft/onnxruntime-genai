@@ -167,6 +167,7 @@ An MTP graph has no such split: it consumes the decoder hidden state directly, s
 
 - `aux_hidden_state_layers`: ordered target tap indices. For supported block drafters, infer them from checkpoint `target_layer_ids + 1` when omitted. An explicit list must match exactly and be in range.
 - `state_update_capacity`: target recurrent-state capture/rollback capacity. This changes target graph outputs and must not be placed under the drafter or changed by a runtime-only overlay.
+- `deferred_state_update`: boolean, default `false`. Adds pending state-update inputs to the target graph so that each verify step commits the accepted prefix of the previous step's captures instead of running a separate replay pass. Requires a nonzero `state_update_capacity` and the CUDA EP.
 
 Resolve checkpoint-dependent requirements before building the target graph. DFlash2/DSpark require a compatible paged target and shared page size; target KV quantization does not imply drafter KV quantization.
 
