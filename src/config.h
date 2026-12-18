@@ -320,6 +320,9 @@ struct Config {
 
     struct Vision {
       std::string filename;
+      // Optional second encoder used for video input (Nemotron Omni: the same ViT with a
+      // temporal-patch embedder). Loaded on first use so image-only runs do not pay for it.
+      std::string video_filename;
       std::optional<SessionOptions> session_options;
       std::optional<RunOptions> run_options;
 

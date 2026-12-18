@@ -14,6 +14,7 @@
 #include "models/preprocessing/lfm3_vl_image_processor.h"
 #include "models/preprocessing/llava_image_processor.h"
 #include "models/preprocessing/mistral3_image_processor.h"
+#include "models/preprocessing/nemotron_omni_processor.h"
 #include "models/preprocessing/nemotron_parse_processor.h"
 #include "models/preprocessing/parakeet_processor.h"
 #include "models/preprocessing/phi_image_processor.h"
@@ -81,6 +82,7 @@ MultiModalProcessor::MultiModalProcessor(Config& config, const SessionInfo& sess
           {"qwen3_5", Processor::Create<QwenImageProcessor>},
           {"qwen3_5_moe", Processor::Create<QwenImageProcessor>},
           {"qwen4_exp", Processor::Create<QwenImageProcessor>},
+          {"nemotron_h_omni", Processor::Create<NemotronOmniProcessor>},
           {"nemotron_parse", Processor::Create<NemotronParseProcessor>},
           {"videochat_flash_qwen", Processor::Create<VideoChatFlashProcessor>}} {
   if (config.model.type == "gemma4" && vision_session) {
