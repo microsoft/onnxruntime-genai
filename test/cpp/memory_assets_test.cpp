@@ -452,6 +452,25 @@ TEST_F(MemoryAssetsTest, GeneratesExpectedTokensFromRegisteredBuffers) {
   EXPECT_GT(sequence->SequenceCount(0), 0u);
 }
 
+#if USE_GUIDANCE
+TEST_F(MemoryAssetsTest, GuidanceUsesInMemoryTokenizerWithoutOpeningDiskPaths) {
+  auto config = CreateConfig();
+  AddModelAssets(*config);
+  config->SetTokenizerData(tokenizer_config_, tokenizer_json_);
+  auto model = OgaModel::Create(*config);
+  config.reset();
+
+  auto params = OgaGeneratorParams::Create(*model);
+  params->SetSearchOption("max_length", 6);
+  params->SetGuidance("regex", "!", false);
+  auto generator = OgaGenerator::Create(*model, *params);
+  const std::array<int32_t, 2> input{0, 52};
+  generator->AppendTokens(input.data(), input.size());
+  generator->GenerateNextToken();
+  EXPECT_GE(generator->GetSequenceCount(0), 2u);
+}
+#endif
+
 TEST_F(MemoryAssetsTest, EncoderDecoderGeneratesFromRegisteredBuffers) {
   const std::filesystem::path source{MODEL_PATH "marian-cache/dynamic"};
   const auto json = ReadAsset(source / "genai_config.json");
@@ -1020,5 +1039,31 @@ TEST_F(FileSourceAssetsTest, RejectsQwen4GraphModelsAndNonGenerativeSessions) {
               "does not support non-generative sessions");
   EXPECT_EQ(session, nullptr);
 }
+
+#if USE_GUIDANCE
+TEST_F(FileSourceAssetsTest, GuidanceUsesInMemoryTokenizerWithoutOpeningDiskPaths) {
+  ScopedAssetDirectory assets;
+  assets.Write("past.onnx", graph_);
+  assets.Write("weights.data", weights_);
+
+  auto config = CreateConfig();
+  SetFiles(*config, assets, {"past.onnx", "weights.data"});
+  ASSERT_TRUE(std::filesystem::remove(assets.path / "past.onnx"));
+  ASSERT_TRUE(std::filesystem::remove(assets.path / "weights.data"));
+  config->SetTokenizerData(tokenizer_config_, tokenizer_json_);
+
+  auto model = OgaModel::Create(*config);
+  config.reset();
+
+  auto params = OgaGeneratorParams::Create(*model);
+  params->SetSearchOption("max_length", 6);
+  params->SetGuidance("regex", "!", false);
+  auto generator = OgaGenerator::Create(*model, *params);
+  const std::array<int32_t, 2> input{0, 52};
+  generator->AppendTokens(input.data(), input.size());
+  generator->GenerateNextToken();
+  EXPECT_GE(generator->GetSequenceCount(0), 2u);
+}
+#endif
 
 }  // namespace
