@@ -555,7 +555,7 @@ void Qwen4GraphEngine::BuildFastPrefill() {
       const size_t max_emb_bytes =
           static_cast<size_t>(fast->chunk) * static_cast<size_t>(model_.config_->model.decoder.hidden_size) * 2;
       fast->embeds = PlaneBuffer(plane_, max_emb_bytes, stream_);
-      if (!device_prefill_embed) {
+      if (!device_prefill_embed || stage0_) {
         RequireCpuEmbeddingSession(model_);
         fast->embeds_host = PlaneHostBuffer(plane_, max_emb_bytes);
       }
