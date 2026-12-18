@@ -668,6 +668,11 @@ def _staged_package_update(pkg_dir: Path, paths: set[Path] | None = None):
         }
         if not changed:
             return
+        # A lexically package-local path under a directory symlink would be replaced or removed outside the package.
+        root = pkg_dir.resolve()
+        for rel in sorted(changed):
+            if not (pkg_dir / rel).parent.resolve().is_relative_to(root):
+                raise ValueError(f"Refusing to update {rel.as_posix()}: its folder resolves outside {pkg_dir}")
         if paths is None:
             graphs = {g.relative_to(stage) for g in stage.rglob("*.onnx")}
         else:

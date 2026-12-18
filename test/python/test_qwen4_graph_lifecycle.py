@@ -417,13 +417,23 @@ def _position_rows(package):
 
 
 def _decode_to_context_limit(package, monkeypatch, generated=48):
-    """Decodes until the request reaches the context limit; returns (tokens, failure)."""
+    """Decodes until the request reaches the context limit; returns (tokens, failure).
+
+    An engine that cannot serve the whole context is reported as a failure without decoding.
+    """
     context_length = json.loads((package / "genai_config.json").read_text())["search"]["max_length"]
     monkeypatch.setenv("ORTGENAI_ENABLE_RUNTIME_PROFILE", "none")
+    # Without a runtime profile the default KV budget is a short tier, so request the full context tier explicitly.
+    monkeypatch.setenv("ORT_QWEN4_CONTEXT_LENGTH", str(context_length))
     config = og.Config(str(package))
     config.overlay(json.dumps({"engine": {"dynamic_batching": {"max_batch_size": 1, "prefix_caching": False}}}))
     model = og.Model(config)
     engine = og.Engine(model)
+    max_request_length = engine.get_capabilities().max_request_length
+    if max_request_length < context_length:
+        del engine, model
+        gc.collect()
+        return [], f"the engine serves {max_request_length} tokens, short of the {context_length}-token context limit"
     tokenizer = og.Tokenizer(model)
     text = tokenizer.encode("Count upward from one without stopping: 1, 2, 3, ")
     # The final verify windows read positions past the context limit, which only the extra table rows cover.

@@ -3812,7 +3812,12 @@ def _build_rc5_package(
         req_dflash_fp = _requested_checkpoint_fingerprint(dflash_dir, "--dflash-dir")
         recorded_dflash_fp = _recorded_checkpoint_fingerprint(base_pkg_resolved, "dflash_checkpoint_fingerprint")
         _, recorded_dflash_arch, _ = gb.load_bank_arch_metadata(base_pkg_resolved)
-        if recorded_dflash_fp is not None and recorded_dflash_fp != req_dflash_fp:
+        if recorded_dflash_fp is None:
+            raise ValueError(
+                f"--base-pkg {base_pkg_resolved} records no drafter checkpoint fingerprint, so --dflash-dir {dflash_dir} "
+                "cannot be verified against the drafter it keeps; omit --dflash-dir"
+            )
+        if recorded_dflash_fp != req_dflash_fp:
             raise ValueError(
                 f"--dflash-dir {dflash_dir} is not the drafter of --base-pkg {base_pkg_resolved} (checkpoint fingerprint "
                 "mismatch); base conversion keeps the package's drafter, so omit --dflash-dir"
@@ -3826,9 +3831,10 @@ def _build_rc5_package(
                 f"--dflash-dir {dflash_dir} does not match the drafter architecture recorded by --base-pkg "
                 f"{base_pkg_resolved}; base conversion keeps the package's drafter, so omit --dflash-dir"
             )
-    if req_ckpt_fp is None and reuse_resolved is not None:
-        # Offline reuse keeps the reused package's target weights, so shared-pool banks must match its fingerprint.
-        req_ckpt_fp = _recorded_checkpoint_fingerprint(reuse_resolved, "checkpoint_fingerprint")
+    if req_ckpt_fp is None and (base_pkg_resolved is not None or reuse_resolved is not None):
+        # Offline base conversion and reuse keep the source package's target weights, so shared-pool banks must match
+        # the fingerprint it records.
+        req_ckpt_fp = _recorded_checkpoint_fingerprint(base_pkg_resolved or reuse_resolved, "checkpoint_fingerprint")
     # A reused target without a recorded fingerprint cannot prove which checkpoint shared-pool banks came from.
     pool_unverifiable = req_ckpt_fp is None and reuse_resolved is not None
     pool_candidates = [] if pool_unverifiable else [effective_pool_dir]
@@ -4556,6 +4562,14 @@ def _clean_package_inventory(src_root: Path, config: dict, int8kv_filename: str 
     return linked - copied_text, copied_text
 
 
+# IDs of the runtime profiles the exporters generate (`gpu-128k`, `integrated-gpu-256k-b2`, `consumer-gpu-16g-host-48g`,
+# ...). Clean export regenerates its standard tiers, so a source profile with one of these IDs that the export does not
+# produce was omitted on purpose.
+_STANDARD_RUNTIME_PROFILE_ID = re.compile(
+    r"(?:integrated-)?gpu-\d+k(?:-b\d+)?|consumer-gpu-\d+g(?:-host-\d+g|-ram-\d+g-\d+k(?:-full)?)?"
+)
+
+
 def _profile_eligibilities_intersect(a: dict, b: dict) -> bool:
     """Match the runtime's profile eligibility checks, including physically possible memory combinations."""
 
@@ -4789,11 +4803,19 @@ def export_clean_package(
             popularity_file=popularity_file,
         )
 
-    # Explicit, bundled, or generated profiles for this export win; retain compatible source-only IDs.
+    # Explicit, bundled, or generated profiles for this export win; retain compatible source-only IDs. A standard generated
+    # tier this export does not produce (such as the short-context `gpu-128k` a clean export omits) is not restored.
     profiles = {p["id"]: p for p in config["runtime_profiles"]}
     omitted_source_profiles: dict[str, list[str]] = {}
     for profile in src_cfg.get("runtime_profiles", []):
         if profile["id"] in profiles:
+            continue
+        if _STANDARD_RUNTIME_PROFILE_ID.fullmatch(profile["id"]):
+            omitted_source_profiles[profile["id"]] = []
+            print(
+                f"Omitting source runtime profile {profile['id']!r}: it is a standard tier this export does not generate",
+                flush=True,
+            )
             continue
         conflicts = [
             current_id

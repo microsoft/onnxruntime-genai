@@ -2072,6 +2072,13 @@ def test_base_package_cli_publishes_only_after_every_requested_step(builders, tm
         )
         checkpoints.append(hf_dir)
     checkpoint_a, checkpoint_b = checkpoints
+    # A readable drafter checkpoint is rejected too while the base records no drafter fingerprint: the output keeps the
+    # base package's drafter, which nothing ties to the supplied one.
+    _, drafter_dir = write_qwen4_checkpoint_configs(tmp_path / "drafter")
+    _write_safetensors_file(drafter_dir / "model.safetensors", {"weight": ("BF16", [4], bytes(8))})
+    with pytest.raises(ValueError, match="records no drafter checkpoint fingerprint"):
+        pkg.main([*argv, "--dflash-dir", str(drafter_dir)])
+    assert_unchanged()
     assert (checkpoint_a / "config.json").read_bytes() == (checkpoint_b / "config.json").read_bytes()
     fingerprint_a = pkg.checkpoint_fingerprint(checkpoint_a)
     assert fingerprint_a != pkg.checkpoint_fingerprint(checkpoint_b)
@@ -2085,6 +2092,11 @@ def test_base_package_cli_publishes_only_after_every_requested_step(builders, tm
     metadata_path.write_text(json.dumps(metadata))
     with pytest.raises(ValueError, match="is not the checkpoint --base-pkg .* was built from"):
         pkg.main([*argv, "--hf-dir", str(checkpoint_b)])
+    assert_unchanged()
+    # Without --hf-dir, the recorded fingerprint still applies: the shared pool's right-sized INT3/INT2 banks record no
+    # checkpoint, so they cannot be combined with the base package's weights.
+    with pytest.raises(FileNotFoundError, match="Missing QMoE bank files"):
+        pkg.main([*argv, "--qmoe-xyz", "1,1,2", "--kl-mode", "dp23"])
     assert_unchanged()
 
     precision_reads = []
@@ -5220,12 +5232,19 @@ def test_bank_metadata_records_nested_graph_data_relative_to_the_package(builder
     save_decoder("weights.data")
     locations, _ = gb._extract_bank_metadata_from_onnx(pkg_dir)
     assert locations["model.layers.0.weight"]["location"] == "decoder/weights.data"
-    save_decoder("../shared/weights.data")
+    save_decoder("./sub/../weights.data")
     locations, _ = gb._extract_bank_metadata_from_onnx(pkg_dir)
-    assert locations["model.layers.0.weight"]["location"] == "shared/weights.data"
-    save_decoder("../../outside.data")
-    with pytest.raises(ValueError, match="outside the package"):
-        gb._extract_bank_metadata_from_onnx(pkg_dir)
+    assert locations["model.layers.0.weight"]["location"] == "decoder/weights.data"
+    # ONNX Runtime keeps external data inside the graph's folder, as does the clean-export inventory, so a location that
+    # leaves it is rejected even when it stays inside the package.
+    for escaping in ("../shared/weights.data", "../../outside.data"):
+        save_decoder(escaping)
+        with pytest.raises(ValueError, match="leaves the graph's folder"):
+            gb._extract_bank_metadata_from_onnx(pkg_dir)
+        with pytest.raises(ValueError, match="package-relative"):
+            builders.pkg.model_external_data_files(
+                onnx.load(str(pkg_dir / "decoder" / "model.onnx"), load_external_data=False), "decoder/model.onnx"
+            )
 
 
 def test_ple_relayout_without_a_root_decoder_stages_only_the_ple_files(builders, tmp_path, monkeypatch):
@@ -5302,6 +5321,46 @@ def test_clean_export_keeps_a_nested_decoder_beside_a_root_int8_variant_and_rela
     assert sorted({s[1] for s in shards}) == ["ple/ple_int8_00.data", "ple/ple_int8_01.data"]
     for (_tag, rel, off, _rows), expected in zip(shards, rows, strict=True):
         assert (clean / rel).read_bytes()[int(off) : int(off) + 128] == expected
+
+
+def test_clean_export_does_not_restore_standard_tiers_it_omits(builders, tmp_path):
+    pkg = builders.pkg
+    base, pool = make_synthetic_rc5_base_package(tmp_path / "base", num_layers=4, num_experts=8)
+    src = tmp_path / "src"
+    assert pkg.main(["--base-pkg", str(base), "--pool-dir", str(pool), "--out", str(src), "--qmoe-xyz", "4,0,0"]) == 0
+    cfg = json.loads((src / "genai_config.json").read_text(encoding="utf-8"))
+    source_ids = {p["id"] for p in cfg["runtime_profiles"]}
+    # A non-clean build has short-context tiers that a clean export intentionally does not generate.
+    assert {"gpu-128k", "integrated-gpu-128k"} <= source_ids
+    tiny = {"minimum_total_device_memory_bytes": 1, "maximum_total_device_memory_bytes": 2}
+    cfg["runtime_profiles"].append({"id": "custom-tiny", "eligibility": dict(tiny), "overlay": {}})
+    (src / "genai_config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    result = pkg.export_clean_package(src, tmp_path / "clean", copy=True)
+    clean_ids = {
+        p["id"] for p in json.loads((tmp_path / "clean" / "genai_config.json").read_text())["runtime_profiles"]
+    }
+    assert not {"gpu-128k", "integrated-gpu-128k"} & clean_ids
+    assert result["omitted_source_profiles"]["gpu-128k"] == []
+    assert "custom-tiny" in clean_ids
+
+
+def test_staged_update_refuses_paths_under_a_directory_symlink_leaving_the_package(builders, tmp_path):
+    po = import_precision_options()
+    pkg_dir, outside = tmp_path / "pkg", tmp_path / "outside"
+    pkg_dir.mkdir()
+    outside.mkdir()
+    (outside / "shard.data").write_bytes(b"outside")
+    try:
+        (pkg_dir / "ple").symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("creating directory symlinks needs a privilege on this host")
+    with (
+        pytest.raises(ValueError, match="resolves outside"),
+        po._staged_package_update(pkg_dir, {Path("ple/shard.data")}) as stage,
+    ):
+        (stage / "ple" / "shard.data").unlink()
+        (stage / "ple" / "shard.data").write_bytes(b"replaced")
+    assert (outside / "shard.data").read_bytes() == b"outside"
 
 
 def test_clean_export_reports_source_profiles_it_omits_for_overlapping_eligibility(builders, tmp_path, capsys):

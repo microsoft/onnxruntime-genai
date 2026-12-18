@@ -20,7 +20,7 @@ import struct
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import numpy as np
 import onnx
@@ -3115,12 +3115,12 @@ def _extract_bank_metadata_from_onnx(
                 if ".mlp.fc1_experts_" in t.name or ".mlp.fc2_experts_" in t.name:
                     continue
                 location = ext["location"]
+                # ONNX Runtime resolves external data inside the graph's own folder, so a location may not leave it.
+                in_graph_dir = posixpath.normpath(location.replace("\\", "/"))
+                if in_graph_dir == ".." or in_graph_dir.startswith(("../", "/")) or PureWindowsPath(location).drive:
+                    raise ValueError(f"{m_name}: external data of {t.name} ({location!r}) leaves the graph's folder")
                 if graph_dir != PurePosixPath("."):
-                    location = posixpath.normpath((graph_dir / location.replace("\\", "/")).as_posix())
-                    if location == ".." or location.startswith("../"):
-                        raise ValueError(
-                            f"{m_name}: external data of {t.name} ({ext['location']!r}) is outside the package"
-                        )
+                    location = (graph_dir / in_graph_dir).as_posix()
                 tensor_locations[t.name] = {
                     "location": location,
                     "offset": int(ext.get("offset", 0)),
