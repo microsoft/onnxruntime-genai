@@ -40,14 +40,23 @@ namespace {
 // pay for splitting the keys across the GPU.
 constexpr int64_t kDflash2LongKvLength = 1024;
 
-float Dflash2GammaOverride() {
+// Empty when the variable could not be read; zero when it is unset or out of range.
+const std::optional<float>& Dflash2GammaSetting() {
   static const auto gamma = []() -> std::optional<float> {
     const auto value = GetEnv("ORTGENAI_DFLASH2_ADAPTIVE_GAMMA", kMaxEnvironmentVariableBytes);
     if (!value) return std::nullopt;
     const float parsed = std::strtof(value->c_str(), nullptr);
     return parsed > 0.1f && parsed < 10.0f ? parsed : 0.0f;
   }();
-  if (gamma) return *gamma;
+  return gamma;
+}
+
+float Dflash2GammaOverride() { return Dflash2GammaSetting().value_or(0.0f); }
+
+// Runs while the drafter is constructed rather than during a proposal: the Engine's proposal and
+// commit handlers catch everything, so a callback that exits its thread there could not unwind.
+void WarnIfDflash2GammaUnreadable() {
+  if (Dflash2GammaSetting()) return;
 
   // Publish the fallback before invoking user callbacks, which may re-enter the drafter.
   static std::atomic_flag warned = ATOMIC_FLAG_INIT;
@@ -64,7 +73,6 @@ float Dflash2GammaOverride() {
       // Diagnostics must not prevent proposals from using the cached fallback.
     }
   }
-  return 0.0f;
 }
 
 void WarnSnapshotFailure(const char* operation, const std::system_error& error) noexcept {
@@ -1432,6 +1440,9 @@ BlockDrafter::BlockDrafter(std::shared_ptr<BlockDrafterModel> model, size_t page
 
     step_tensors_.packed_views.InitializeDynamicSingleDecode(device, block_size, num_spec, top_k);
     buffer_generation_ = 0;
+  }
+  if (!config_.is_dspark) {
+    WarnIfDflash2GammaUnreadable();
   }
   // The annotation id is chosen per step: proposal tensors keep stable addresses between growth
   // events, but their shapes track the accepted-token count and the context length.

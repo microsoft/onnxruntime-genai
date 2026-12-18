@@ -4266,7 +4266,11 @@ TEST(Dflash2ConfigTest, AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold
         throw std::runtime_error("test warning callback failed");
       }
     }};
-    check_width(16384);
+    Dflash2Drafter drafter{model, 4, Dflash2Drafter::PoolBlocks(config, 4, 1), 1, true};
+    // Building the drafter delivers the warning, outside every proposal's error handling.
+    EXPECT_EQ(warning_attempts, 1u);
+    EXPECT_EQ(nested_logs, 1u);
+    EXPECT_EQ(propose_width(drafter, context_rows, 16384), expected_width(16384));
     check_width(16383);
     // A throwing callback must leave the shared stream usable without any manual clear().
     EXPECT_TRUE(Log("warning", "dflash2 gamma later log").good());
