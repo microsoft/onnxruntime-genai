@@ -144,6 +144,10 @@ bool RunExample = (SGRExample(std::cerr), false);
 std::ostream& Log(std::string_view label, std::string_view string) {
   assert(g_log.enabled);
 
+  if (GlobalLogStreamPtr() == &gp_callback_stream) {
+    // ostream::flush sets badbit when a callback exits its thread; later lines must still arrive.
+    gp_callback_stream.clear();
+  }
   // Warnings will be yellow, all other labels will be blue
   *GlobalLogStreamPtr() << SGR::Bold << (label == "warning" ? SGR::Bg_Yellow : SGR::Bg_Blue) << "  " << label << "  " << SGR::Reset << ' ';
   if (!string.empty())

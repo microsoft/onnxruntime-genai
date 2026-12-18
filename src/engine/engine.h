@@ -187,6 +187,9 @@ struct Engine : std::enable_shared_from_this<Engine>,
   /** @brief Throws unless called from the Engine owner thread. */
   void ValidateOwnerThread() const;
 
+  /** @brief Throws unless Run may start: on the owner thread and not from a log callback that Run invoked. */
+  void ValidateRunAllowed() const;
+
   /**
    * @brief Checks if there are any pending requests in the Engine.
    *
@@ -244,6 +247,8 @@ struct Engine : std::enable_shared_from_this<Engine>,
   void ReclaimAbandonedRequests();
   void CompleteNonresidentClosedRequests();
   size_t DrainPendingEvents(std::span<EngineEvent> events);
+  // Logs warnings deferred out of the step's error handlers after its events reach the caller.
+  void DeliverDeferredWarnings();
   void RetainEvent(EngineEvent event);
   void RunDynamic();
   void RunStatic();
@@ -390,6 +395,7 @@ struct Engine : std::enable_shared_from_this<Engine>,
   DeviceSpan<int32_t> mtp_device_chain_inputs_;
   EngineStepErrorFactory make_step_error_;
   const std::thread::id owner_thread_{std::this_thread::get_id()};
+  bool delivering_deferred_warnings_{};
   EngineHealth health_{EngineHealth::Healthy};
   std::exception_ptr fatal_error_;
   std::exception_ptr fatal_contract_fallback_error_;

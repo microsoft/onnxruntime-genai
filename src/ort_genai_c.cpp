@@ -1784,7 +1784,7 @@ OgaResult* OgaEngineRun(
     throw std::runtime_error(
         "Cannot use an Engine event Buffer after its Engine has been destroyed.");
   }
-  bound_engine->ValidateOwnerThread();
+  bound_engine->ValidateRunAllowed();
   buffer->Invalidate();
   buffer->count = bound_engine->Run(buffer->events);
   return nullptr;
