@@ -158,6 +158,12 @@ std::pair<int64_t, int64_t> NemotronOmniImagePatchGrid(int64_t width, int64_t he
       std::min(std::sqrt(static_cast<double>(budget) / static_cast<double>(closest_height * closest_width)), 1.0);
   auto target_height = static_cast<int64_t>(std::floor(factor * static_cast<double>(closest_height)));
   auto target_width = static_cast<int64_t>(std::floor(factor * static_cast<double>(closest_width)));
+  // Shrinking an image whose long side alone exceeds the patch budget rounds its short side down
+  // to no patch at all, which leaves nothing to scale back up below.
+  if (target_height <= 0 || target_width <= 0) {
+    throw std::runtime_error("NemotronOmniProcessor: a " + std::to_string(width) + "x" + std::to_string(height) +
+                             " image is too elongated for the model's patch grid.");
+  }
   if (budget > kMinPatches && target_height * target_width < kMinPatches) {
     const double up = std::sqrt(static_cast<double>(kMinPatches) / static_cast<double>(target_height * target_width));
     target_height = static_cast<int64_t>(std::ceil(up * static_cast<double>(target_height)));
