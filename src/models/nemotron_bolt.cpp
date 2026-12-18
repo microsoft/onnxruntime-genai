@@ -65,6 +65,7 @@ struct BoltSearch : GreedySearch_Cpu {
   void CommitToken(int32_t token) override {
     Require(!IsDone(), "generation is already done");
     SetNextToken(0, token);
+    sequences_.MarkGenerationStarted();
     // Unlike the general search tail, Bolt exposes the terminal EOS too. No GPU scoring is
     // necessary: the target's actual argmax ids already determined every committed token.
     AppendNextTokensToSequences();
