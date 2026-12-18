@@ -4084,7 +4084,7 @@ TEST(Dflash2ConfigTest, AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold
   aux.CreateTensor(std::array<int64_t, 2>{static_cast<int64_t>(context_rows), 1});
   auto aux_rows = aux.GetDeviceSpan<float>().CpuSpan();
   std::fill(aux_rows.begin(), aux_rows.end(), 100.0f);
-  for (const size_t committed : {16383u, 16384u}) {
+  const auto check_width = [&](size_t committed) {
     int request_id{};
     Dflash2Drafter drafter{model, 4, Dflash2Drafter::PoolBlocks(config, 4, 1), 1, true};
     const std::array feeds{
@@ -4100,7 +4100,35 @@ TEST(Dflash2ConfigTest, AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold
     ASSERT_TRUE(drafter.Propose(aux, feeds, drafts));
     ASSERT_EQ(drafts.size(), 1u);
     EXPECT_EQ(drafts.front().size(), expect_override ? 2u : (committed == 16384 ? 7u : 4u));
+  };
+  if (!oversized) {
+    check_width(16383);
+    check_width(16384);
+    return;
   }
+
+  static const decltype(check_width)* reenter;
+  static size_t warning_attempts;
+  reenter = &check_width;
+  warning_attempts = 0;
+  SetLogBool("enabled", true);
+  SetLogBool("warning", true);
+  SetLogCallback([](const char* text, size_t length) {
+    if (std::string_view{text, length}.find("Could not read ORTGENAI_DFLASH2_ADAPTIVE_GAMMA") != std::string_view::npos) {
+      ++warning_attempts;
+      (*reenter)(16383);
+      throw std::runtime_error("test warning callback failed");
+    }
+  });
+  auto& log_stream = Log("warning", std::string_view{});
+  log_stream.exceptions(std::ios::badbit);
+  check_width(16384);
+  check_width(16383);
+  log_stream.exceptions(std::ios::goodbit);
+  log_stream.clear();
+  SetLogCallback(nullptr);
+  SetLogBool("enabled", false);
+  EXPECT_EQ(warning_attempts, 1u);
 }
 
 TEST(Dflash2ConfigTest, UBTreeConfigAliasParsesTreeFieldsAndWarnsAgainstTreeBudget) {
