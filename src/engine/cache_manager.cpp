@@ -443,6 +443,10 @@ PagedCacheManager::PagedCacheManager(std::shared_ptr<Model> model,
       recompute_preemption_enabled_{recompute_preemption_enabled
                                         ? *recompute_preemption_enabled
                                         : ResolveEnginePreemptionOptions(*model_->config_).Enabled()} {
+  if (model_->p_device_kvcache_->GetType() == DeviceType::AMDGPU &&
+      model_->config_->engine.dynamic_batching->num_blocks.value_or(0) == 0) {
+    throw std::invalid_argument("AMDGPU paged Engine requires an explicit positive num_blocks.");
+  }
   has_auxiliary_state_ = auxiliary_bytes_per_block != 0 ||
                          auxiliary_reserved_memory_bytes != 0 ||
                          optional_draft_checkpoint_bytes != 0;

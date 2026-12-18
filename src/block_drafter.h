@@ -93,6 +93,7 @@ struct BlockDrafterModel : Model {
   std::unique_ptr<State> CreateState(DeviceSpan<int32_t>, const GeneratorParams&) const override;
 
   std::unique_ptr<OrtSession> session_;
+  bool UsesAmdgpuKvCache() const;
   std::shared_ptr<CpuEmbedding> cpu_embedding_;
 };
 
@@ -157,7 +158,8 @@ struct BlockDrafter {
 
   static size_t BytesPerBlock(const Config& config, size_t paged_block_size,
                               ONNXTensorElementDataType cache_type);
-  static size_t PoolBlocks(const Config& config, size_t paged_block_size, size_t max_batch_size);
+  static size_t PoolBlocks(const Config& config, size_t paged_block_size, size_t max_batch_size,
+                           bool uses_amdgpu_kv_cache = false);
   static size_t PoolBytes(const Config& config, size_t paged_block_size, size_t pool_blocks,
                           ONNXTensorElementDataType cache_type);
   static size_t FullAttentionPoolBlocks(size_t target_blocks, size_t paged_block_size,
@@ -178,7 +180,8 @@ struct BlockDrafter {
   size_t RejoinContextWindow() const noexcept { return config_.is_dspark ? 0 : context_window_; }
 
   static size_t PrefixCheckpointBytes(const Config& config, size_t paged_block_size,
-                                      ONNXTensorElementDataType cache_type);
+                                      ONNXTensorElementDataType cache_type,
+                                      bool uses_amdgpu_kv_cache = false);
   bool CanCapturePrefix(const Request* request, size_t token_count) const;
   std::shared_ptr<const BlockDrafterPrefixCheckpoint> CapturePrefix(
       const Request* request, size_t token_count,

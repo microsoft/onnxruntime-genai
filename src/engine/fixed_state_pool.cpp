@@ -22,6 +22,7 @@
 #include "../models/model_state_manifest.h"
 #include "request_index.h"
 #include "../models/utils.h"
+#include "ep/amdgpu/interface.h"
 
 namespace Generators {
 namespace {
@@ -961,6 +962,7 @@ struct FixedStatePool::Impl {
   std::vector<PrefixCheckpointSlot> prefix_checkpoints;
   std::shared_ptr<PrefixCheckpointOwner> checkpoint_owner;
   std::vector<StateUpdateReplayDesc> deferred_replay;
+  std::unique_ptr<OrtSession> amdgpu_replay_session;
   std::vector<std::pair<ViewKey, std::shared_ptr<FixedStateReservationViews>>> view_cache;
 };
 
@@ -1457,6 +1459,27 @@ FixedStatePool::FixedStatePool(std::shared_ptr<Model> model, size_t capacity,
       !impl_->device->SupportsCompactStateReplay()) {
     throw std::runtime_error(
         "Compact fixed state replay is not supported by this device.");
+  }
+  if (SupportsStateUpdates() && impl_->device->GetType() == DeviceType::AMDGPU) {
+    bool needs_gated_delta_net_replay = false;
+    for (const auto& spec : impl_->tensors) {
+      if (spec.state_update_kind != Config::Model::Decoder::StateUpdateKind::GatedDeltaNet) {
+        continue;
+      }
+      if (spec.data_type != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
+          spec.state_update_state_width != 128 || spec.state_update_key_width != 128 ||
+          spec.state_update_channel_count == 0 || spec.state_update_channel_count > 65535 ||
+          spec.state_update_key_head_count == 0 ||
+          spec.state_update_channel_count % spec.state_update_key_head_count != 0 ||
+          state_update_capacity > 7 ||
+          spec.row_bytes / sizeof(float) > INT32_MAX / capacity) {
+        throw std::invalid_argument("AMDGPU replay requires valid FP32 head-128 compact state.");
+      }
+      needs_gated_delta_net_replay = true;
+    }
+    if (needs_gated_delta_net_replay) {
+      impl_->amdgpu_replay_session = CreateAMDGPUReplaySession(*impl_->model->session_options_);
+    }
   }
   if (impl_->state_update_capacity != 0) {
     impl_->persistent_bytes = CheckedAdd(
@@ -2509,10 +2532,15 @@ void FixedStatePool::PrepareCommit(FixedStateReservation& reservation) {
         flushed_replay) {
       impl_->device->Synchronize();
     }
-    // The replay reads only this step's inputs and captured updates, which stay untouched until the
-    // next reservation, and writes only inactive banks. It is launched by the next pool operation
-    // (see FlushDeferredReplay) so the device runs it while the host prepares that step.
-    impl_->deferred_replay = std::move(replay_descriptors);
+    if (impl_->device->GetType() == DeviceType::AMDGPU) {
+      if (!replay_descriptors.empty()) {
+        ReplayAMDGPUStateUpdates(*impl_->device, impl_->amdgpu_replay_session.get(), replay_descriptors);
+        impl_->device->Synchronize();
+      }
+    } else {
+      // Other backends can overlap replay with preparation of the next pool operation.
+      impl_->deferred_replay = std::move(replay_descriptors);
+    }
   } catch (...) {
     // Record the failure and release this reservation's provisional slots before draining. The
     // Ordinary active banks and published indexer lengths were not touched, so committed state is

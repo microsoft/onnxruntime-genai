@@ -572,6 +572,10 @@ std::unique_ptr<State> BlockDrafterModel::CreateState(DeviceSpan<int32_t>, const
   throw std::logic_error("The DFlash 2 drafter is driven by the Engine and has no State.");
 }
 
+bool BlockDrafterModel::UsesAmdgpuKvCache() const {
+  return p_device_kvcache_->GetType() == DeviceType::AMDGPU;
+}
+
 BlockDrafter::CacheDescription BlockDrafter::DescribeCache(const Config& config) {
   const auto& drafter = config.model.dflash2;
   if (drafter.filename.empty()) return {};
@@ -608,7 +612,7 @@ size_t BlockDrafter::BytesPerBlock(const Config& config, size_t paged_block_size
 }
 
 size_t BlockDrafter::PoolBlocks(const Config& config, size_t paged_block_size,
-                                size_t max_batch_size) {
+                                size_t max_batch_size, bool uses_amdgpu_kv_cache) {
   const auto& dflash2 = config.model.dflash2;
   if (DescribeCache(config).layout != CacheDescription::Layout::Ring) {
     // Full attention is sized against the target's block count through BytesPerBlock().
@@ -619,11 +623,20 @@ size_t BlockDrafter::PoolBlocks(const Config& config, size_t paged_block_size,
   }
   // The window bounds what a query block can ever read, so a request only needs a ring long enough
   // to hold that window plus the block itself, whatever its context length.
-  const size_t positions = CheckedAdd(
+  size_t positions = CheckedAdd(
       static_cast<size_t>(dflash2.sliding_window),
       CheckedMultiply(size_t{2}, static_cast<size_t>(dflash2.block_size),
                       "DFlash 2 cache ring positions"),
       "DFlash 2 cache ring positions");
+  if (uses_amdgpu_kv_cache) {
+    // HIP computes the discarded context queries too. Preserve their live history
+    // while appending the largest ingest (window + block), not just the final block.
+    positions = CheckedAdd(
+        positions,
+        CheckedAdd(static_cast<size_t>(dflash2.sliding_window),
+                   static_cast<size_t>(dflash2.block_size), "AMDGPU drafter ingest"),
+        "AMDGPU drafter ring positions");
+  }
   const size_t rounded_blocks = positions / paged_block_size +
                                 static_cast<size_t>(positions % paged_block_size != 0);
   const size_t ring = CheckedAdd(rounded_blocks, size_t{1}, "DFlash 2 cache ring blocks");
@@ -638,8 +651,10 @@ size_t BlockDrafter::PoolBytes(const Config& config, size_t paged_block_size,
 }
 
 size_t BlockDrafter::PrefixCheckpointBytes(const Config& config, size_t paged_block_size,
-                                           ONNXTensorElementDataType cache_type) {
-  return PoolBytes(config, paged_block_size, PoolBlocks(config, paged_block_size, 1), cache_type);
+                                           ONNXTensorElementDataType cache_type,
+                                           bool uses_amdgpu_kv_cache) {
+  return PoolBytes(config, paged_block_size,
+                   PoolBlocks(config, paged_block_size, 1, uses_amdgpu_kv_cache), cache_type);
 }
 
 size_t BlockDrafter::FullAttentionPoolBlocks(size_t target_blocks, size_t paged_block_size,
@@ -702,10 +717,7 @@ BlockDrafter::BlockDrafter(std::shared_ptr<BlockDrafterModel> model, size_t page
     // the ring may alias them.
     context_window_ = static_cast<size_t>(config_.sliding_window) +
                       static_cast<size_t>(config_.block_size);
-    ring_blocks_ =
-        (context_window_ + static_cast<size_t>(config_.block_size) + paged_block_size_ - 1) /
-            paged_block_size_ +
-        1;
+    ring_blocks_ = PoolBlocks(*model_->config_, paged_block_size_, 1, model_->UsesAmdgpuKvCache());
   }
   if (fixed_single_request_ && context_window_ == 0) {
     throw std::runtime_error("Fixed DFlash2 requests require a windowed drafter.");

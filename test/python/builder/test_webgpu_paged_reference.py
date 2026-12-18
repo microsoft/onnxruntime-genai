@@ -213,6 +213,7 @@ def _export_attention_graph(tmp_path, monkeypatch, *, drafter):
         block.BlockDrafterBuilder.__init__(builder, "attention_regression", "regression")
     else:
         builder = base.Model.__new__(base.Model)
+        builder.ep = "webgpu"
         base.Model.make_graph(builder, "attention_regression", opset=21)
         builder.graph.opset_imports["com.microsoft"] = 1
     builder.io_dtype = ir.DataType.FLOAT16
