@@ -759,9 +759,10 @@ the Model:
   the caller never asked for, so it is rejected instead:
   `config.overlay('{"search": {"num_beams": 1}}')`, and batch across Requests.
 - A `search.max_length` of zero or less, since it supplies the default Request length.
-- A nonzero `search.chunk_size` when static batching is selected. Chunking is an Engine/model
-  scheduler policy, so this is rejected at Engine creation; disable it with
-  `config.overlay('{"search": {"chunk_size": 0}}')`.
+- A nonzero `search.chunk_size` when static batching is selected, unless the fixed-slot backend
+  executes chunked prefill itself (the multi-slot PagedAttention `nemotron_bolt` executor). Chunking
+  is otherwise an Engine/model scheduler policy, so this is rejected at Engine creation; disable it
+  with `config.overlay('{"search": {"chunk_size": 0}}')`.
 
 `search.batch_size` is deliberately not rejected. The Engine batches Requests rather than rows, so a
 wider configured batch simply means "configured for the classic Generator"; the Request derives its
@@ -2588,8 +2589,10 @@ models. Paged execution retains its separate block identity and scheduling contr
 ### Native Bolt prefix caching
 
 The `nemotron_bolt` CUDA backend supports the single-slot Engine as well as the classic Generator.
-It selects greedy tokens internally; sampling, penalties, guidance, per-turn seeds, external prefill
-chunking, and multi-slot batching remain unsupported. The Engine applies its normal EOS, stop-string,
+It selects greedy tokens internally; sampling, penalties, guidance, and per-turn seeds remain
+unsupported. Prefix caching applies to dense targets with `max_batch_size: 1`; multi-slot batching
+over a PagedAttention target is described in [NemotronBolt.md](NemotronBolt.md#engine-and-pagedattention)
+and does not use prefix snapshots. The Engine applies its normal EOS, stop-string,
 and per-turn token limits. A new turn replays the Request's authoritative history, never buffered
 speculative tokens from the previous turn. As with other fixed-slot backends, displaced Requests
 cannot continue until their history is explicitly replayed in a new Request.
@@ -2611,8 +2614,8 @@ shared by Generators and Engines using the same Model:
 }
 ```
 
-For Bolt this configuration selects native memory/snapshot policy, not paged execution. `num_blocks`
-is unsupported because the exported target has fixed cache shapes. Fixed-R8 targets consume
+For a dense Bolt target this configuration selects native memory/snapshot policy, not paged execution.
+`num_blocks` requires a PagedAttention target because dense exported targets have fixed cache shapes. Fixed-R8 targets consume
 eight-token blocks. Dynamic-prefill packages use `search.chunk_size` (4,096 by default) for
 large eager target passes and captured R8 for short tails and speculative verification;
 one Engine prefill step still processes the complete prompt synchronously.
