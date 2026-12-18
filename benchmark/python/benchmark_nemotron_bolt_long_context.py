@@ -259,6 +259,8 @@ def _run_worker(args: argparse.Namespace) -> dict:
         req_id_to_idx: dict[int, int] = {}
         emitted_counts = [0] * batch_size
         first_token_times = [-1.0] * batch_size
+        # Engine hides a terminal EOS, so a request can finish prefill without a visible token.
+        prefill_done = [False] * batch_size
         last_token_times = [0.0] * batch_size
         itl_samples: list[float] = []
         active_finished = [False] * batch_size
@@ -307,6 +309,7 @@ def _run_worker(args: argparse.Namespace) -> dict:
                     raise RuntimeError("Unrecognized request in EngineEvent")
 
                 if ev.flags & og.EngineEventFlags.TOKEN:
+                    prefill_done[req_idx] = True
                     emitted_counts[req_idx] += 1
                     step_tokens += 1
                     if first_token_times[req_idx] < 0.0:
@@ -316,10 +319,11 @@ def _run_worker(args: argparse.Namespace) -> dict:
                     last_token_times[req_idx] = step_t1
 
                 if ev.flags & og.EngineEventFlags.TURN_FINISHED:
+                    prefill_done[req_idx] = True
                     active_finished[req_idx] = True
                     ev.request.close()
 
-            if all_prefilled_at is None and all(t >= 0.0 for t in first_token_times):
+            if all_prefilled_at is None and all(prefill_done):
                 all_prefilled_at = elapsed_from_start
                 tokens_at_all_prefilled = sum(emitted_counts)
             elif was_all_prefilled:
@@ -351,7 +355,8 @@ def _run_worker(args: argparse.Namespace) -> dict:
     prefill_phase_s = all_prefilled_at if all_prefilled_at is not None else e2e_s
     pure_decode_s = max(0.0, e2e_s - prefill_phase_s)
     pure_decode_tokens = total_gen_tokens - tokens_at_all_prefilled
-    mixed_inflight_decode_tokens = max(0, tokens_at_all_prefilled - batch_size)
+    visible_ttft = [t for t in first_token_times if t >= 0.0]
+    mixed_inflight_decode_tokens = max(0, tokens_at_all_prefilled - len(visible_ttft))
 
     delta_rounds = int(stats_after["rounds"]) - int(stats_before["rounds"])
     delta_eval = int(stats_after["draft_tokens_evaluated"]) - int(stats_before["draft_tokens_evaluated"])
@@ -410,11 +415,12 @@ def _run_worker(args: argparse.Namespace) -> dict:
         "mixed_inflight_decode_tokens": mixed_inflight_decode_tokens,
         "pure_decode_tokens": pure_decode_tokens,
         "ttft_s": {
-            "min": round(min(first_token_times), 3),
-            "mean": round(statistics.fmean(first_token_times), 3),
-            "p50": round(_percentile(first_token_times, 0.50), 3),
-            "max": round(max(first_token_times), 3),
-            "per_request": [round(x, 3) for x in first_token_times],
+            "min": round(min(visible_ttft), 3) if visible_ttft else None,
+            "mean": round(statistics.fmean(visible_ttft), 3) if visible_ttft else None,
+            "p50": round(_percentile(visible_ttft, 0.50), 3) if visible_ttft else None,
+            "max": round(max(visible_ttft), 3) if visible_ttft else None,
+            "requests_without_visible_token": batch_size - len(visible_ttft),
+            "per_request": [round(x, 3) if x >= 0.0 else None for x in first_token_times],
         },
         "inter_token_latency_ms": {
             "p50": round(_percentile(itl_samples, 0.50), 3),
@@ -540,10 +546,12 @@ def main() -> None:
             raise RuntimeError(f"Worker for {profile_id} (B={batch_size}) produced no JSON result")
         row = json.loads(payload_line)
         results.append(row)
+        ttft = row["ttft_s"]
+        ttft_text = f"{ttft['min']:.2f}/{ttft['max']:.2f}s" if ttft["min"] is not None else "n/a"
         print(
             f"  [OK] {profile_id} (B={batch_size}, blocks={row['profile_num_blocks']}): "
             f"prefill={row['effective_prefill_tok_s']:.1f} tok/s ({row['prefill_phase_wall_s']:.2f}s, "
-            f"TTFT min/max={row['ttft_s']['min']:.2f}/{row['ttft_s']['max']:.2f}s) | "
+            f"TTFT min/max={ttft_text}) | "
             f"pure_decode={row['pure_decode_phase_tok_s']:.2f} tok/s "
             f"(full-B={row['pure_decode_full_batch_tok_s']:.2f} tok/s) | "
             f"e2e_wall={row['e2e_wall_s']:.2f}s | eff_k={row['speculative']['effective_k']:.2f} | "
