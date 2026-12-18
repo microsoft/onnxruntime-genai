@@ -54,6 +54,7 @@ model configuration:
       "g2p_resources": "g2p",
       "vocab_config": "config.json",
       "lang_code": "en-US",
+      "fallback": true,
       "inputs": {
         "tokens": "tokens"
       }
@@ -69,9 +70,13 @@ like its other supplemental resources. `lang_code` defaults to `en-US`; `en-GB`
 is also supported. Tags are case-insensitive, and unsupported tags are rejected
 during preprocessing initialization.
 
-Words that the dictionaries and rules cannot resolve contribute no phoneme IDs,
-as in Kokoro without eSpeak. An optional eSpeak NG fallback will follow
-separately.
+`fallback` defaults to `true`: words that the dictionaries and rules cannot
+resolve use eSpeak NG. The application must set `ORTGENAI_ESPEAK_LIBRARY_PATH`
+to an absolute path to its trusted eSpeak NG library; the model supplies only
+the matching eSpeak data and version, never the library path. Set `fallback` to
+`false` to use the dictionaries and rules alone; unresolved words then
+contribute no phoneme IDs, as in Kokoro without eSpeak. `OgaShutdown()` unloads
+eSpeak, so destroy GenAI objects and call it before unloading the runtime.
 
 POS-specific `session_options` override the decoder's settings. If absent, the
 tagger follows VAD's convention and inherits decoder session options.
@@ -129,6 +134,7 @@ Kokoro's `config.json`. Tests read the fixed reference cases
 the model directory:
 
 ```powershell
+$env:ORTGENAI_ESPEAK_LIBRARY_PATH = 'C:\trusted-runtime\espeak-ng.dll'  # Optional; eSpeak tests skip without it.
 cmake --build build --config Release --target engine_unit_tests
 .\build\Release\engine_unit_tests.exe --model_path C:\models\kokoro --gtest_filter="KokoroPreprocessing.*:KokoroProcessorConfiguration.*"
 ```

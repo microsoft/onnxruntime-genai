@@ -12,6 +12,7 @@
 #include <nlohmann/json.hpp>
 
 #include "c_api_utils.hpp"
+#include "models/env_utils.h"
 #include "models/preprocessing/genai_tokenizer.h"
 #include "models/preprocessing/kokoro_tts_processor.h"
 #include "models/preprocessing/multi_modal_processor.h"
@@ -74,6 +75,8 @@ std::shared_ptr<PosTestModel> MakeModel(std::string_view locale = "en-US") {
   config->model.pos_tagger.session_options->intra_op_num_threads = 1;
   config->model.kokoro.g2p_resources = "g2p";
   config->model.kokoro.lang_code = locale;
+  // eSpeak tests opt in; the rest must not depend on the application's native library.
+  config->model.kokoro.fallback = false;
   return std::make_shared<PosTestModel>(std::move(config));
 }
 
@@ -283,12 +286,31 @@ TEST_F(KokoroPreprocessing, ExecutionStateKeepsItsModelAliveWithoutCreatingAnOwn
   EXPECT_TRUE(weak.expired());
 }
 
-TEST_F(KokoroPreprocessing, UnresolvedWordsProduceNoPhonemeIds) {
+TEST_F(KokoroPreprocessing, UnresolvedWordsProduceNoPhonemeIdsWithoutFallback) {
   auto model = MakeModel();
   auto processor = model->CreateMultiModalProcessor();
   EXPECT_GT(TokenIds(*processor->Process("The apple.", nullptr, nullptr)).size(), 2u);
   EXPECT_EQ(TokenIds(*processor->Process(std::string(63, 'q'), nullptr, nullptr)),
             (std::vector<int64_t>{0, 0}));
+}
+
+TEST_F(KokoroPreprocessing, EspeakFallbackMatchesTheReference) {
+  if (GetEnv("ORTGENAI_ESPEAK_LIBRARY_PATH").empty()) {
+    GTEST_SKIP() << "Set ORTGENAI_ESPEAK_LIBRARY_PATH to the trusted eSpeak NG library.";
+  }
+  const auto vocab = ReadJson(g_custom_model_path / "config.json").at("vocab");
+  const auto references = ReadJson(kCases / "espeak_sentences.json");
+  for (const bool british : {false, true}) {
+    auto model = MakeModel(british ? "en-GB" : "en-US");
+    model->config_->model.kokoro.fallback = true;
+    auto processor = model->CreateMultiModalProcessor();
+    for (const auto& sentence : references) {
+      const auto text = sentence.at("text").get<std::string>();
+      SCOPED_TRACE(std::string(british ? "GB: " : "US: ") + text);
+      EXPECT_EQ(TokenIds(*processor->Process(text, nullptr, nullptr)),
+                ReferenceIds(sentence.at(british ? "gb" : "us").get<std::string>(), vocab));
+    }
+  }
 }
 
 TEST_F(KokoroPreprocessing, FactoryProcessorOwnsItsPosSessionAndKeepsTheParentAlive) {
@@ -314,7 +336,7 @@ TEST(KokoroProcessorConfiguration, ParsesTheNewSectionsAndRejectsUnsafeResourceP
   });
   Json value{
       {"model",
-       {{"type", "test"}, {"context_length", 512}, {"pos_tagger", {{"filename", "g2p/tagger.onnx"}, {"session_options", {{"intra_op_num_threads", 1}}}, {"run_options", {{"terminate_session", "0"}}}}}, {"kokoro", {{"g2p_resources", "g2p"}, {"vocab_config", "config.json"}, {"lang_code", "en-GB"}, {"inputs", {{"tokens", "text"}}}}}}},
+       {{"type", "test"}, {"context_length", 512}, {"pos_tagger", {{"filename", "g2p/tagger.onnx"}, {"session_options", {{"intra_op_num_threads", 1}}}, {"run_options", {{"terminate_session", "0"}}}}}, {"kokoro", {{"g2p_resources", "g2p"}, {"vocab_config", "config.json"}, {"lang_code", "en-GB"}, {"fallback", false}, {"inputs", {{"tokens", "text"}}}}}}},
       {"search", Json::object()}};
   auto write = [&] {
     std::ofstream output(directory / "genai_config.json");
@@ -325,6 +347,7 @@ TEST(KokoroProcessorConfiguration, ParsesTheNewSectionsAndRejectsUnsafeResourceP
   EXPECT_EQ(config.model.pos_tagger.filename, "g2p/tagger.onnx");
   EXPECT_EQ(config.model.pos_tagger.session_options->intra_op_num_threads, 1);
   EXPECT_EQ(config.model.kokoro.lang_code, "en-GB");
+  EXPECT_FALSE(config.model.kokoro.fallback);
   EXPECT_EQ(config.model.kokoro.inputs.tokens, "text");
   for (const auto* key : {"g2p_resources", "vocab_config"}) {
     const auto previous = value["model"]["kokoro"][key];
