@@ -15,6 +15,7 @@ import sys
 import tempfile
 import tracemalloc
 import zlib
+from functools import cache
 from pathlib import Path
 
 import numpy as np
@@ -22,7 +23,7 @@ import onnx
 import onnxruntime
 import onnxruntime_genai as og
 import pytest
-from _test_utils import register_plugin_providers
+from _test_utils import register_plugin_ep, register_plugin_providers
 from conftest import get_path_for_model
 
 logger = logging.getLogger(__name__)
@@ -1297,13 +1298,34 @@ def test_phi3v_preprocessing_multiple_images(test_data_path, relative_model_path
     _ = processor(prompt, images=images)
 
 
+@cache
+def _register_florence_cuda_plugin():
+    if register_plugin_ep("cuda"):
+        return
+    plugin_path = os.environ.get("ORT_CUDA_PLUGIN_EP_PATH")
+    if not plugin_path:
+        pytest.fail("A Florence-2 CUDA package requires a registered CUDA plugin EP for qualification")
+    og.register_execution_provider_library("CUDAExecutionProvider", plugin_path)
+
+
 @pytest.mark.parametrize(("precision", "provider"), [("fp32", "cpu"), ("fp16", "cuda")])
 @pytest.mark.parametrize("checkpoint", ["florence-2-base", "florence-2-base-ft"])
 def test_florence2_generation(request, checkpoint, precision, provider):
     model_path = get_path_for_model(request.config.getoption("--test_models"), checkpoint, precision, provider)
-    if provider == "cuda" and not og.is_cuda_available():
-        pytest.fail("A Florence-2 CUDA package requires the CUDA EP for qualification")
-    model = og.Model(model_path)
+    if provider == "cuda":
+        _register_florence_cuda_plugin()
+    config = og.Config(model_path)
+    config.overlay(
+        json.dumps(
+            {
+                "model": {
+                    "encoder": {"run_options": {"terminate_session": "1"}},
+                    "decoder": {"run_options": {"terminate_session": "0"}},
+                }
+            }
+        )
+    )
+    model = og.Model(config)
     assert model.device_type == provider.upper()
     processor = model.create_multimodal_processor()
     image_path = os.fspath(Path(__file__).resolve().parents[1] / "images" / "cars.jpg")
@@ -1316,8 +1338,11 @@ def test_florence2_generation(request, checkpoint, precision, provider):
     params = og.GeneratorParams(model)
     params.set_search_options(max_length=32)
     generator = og.Generator(model, params)
+    with pytest.raises(RuntimeError, match="Terminated"):
+        generator.set_inputs(inputs)
+    generator.set_runtime_option("terminate_session", "0")
     invalid = og.NamedTensors()
-    for name in inputs.keys():
+    for name in inputs.keys():  # noqa: SIM118 - NamedTensors does not implement iteration.
         invalid[name] = inputs[name]
     seed = inputs["input_ids"].as_numpy()
     mask = inputs["source_attention_mask"].as_numpy()
@@ -1340,6 +1365,9 @@ def test_florence2_generation(request, checkpoint, precision, provider):
         generator.set_inputs(inputs)
     generator.set_runtime_option("terminate_session", "0")
     generator.set_inputs(inputs)
+    np.testing.assert_array_equal(generator.get_input("encoder_input_ids"), inputs["encoder_input_ids"].as_numpy())
+    cross_mask = generator.get_output("encoder_attention_mask")
+    assert cross_mask.shape == (1, 577 + mask.shape[1])
     assert generator.get_sequence(0).tolist() == [2, 0]
     assert not generator.is_done()
     with pytest.raises(RuntimeError, match="already received inputs"):
@@ -1366,6 +1394,7 @@ def test_florence2_generation(request, checkpoint, precision, provider):
 
     sheet_path = Path(image_path).with_name("sheet.png")
     ocr = og.Generator(model, params)
+    ocr.set_runtime_option("terminate_session", "0")
     ocr.set_inputs(processor("<OCR_WITH_REGION>", images=og.Images.open(os.fspath(sheet_path))))
     while not ocr.is_done():
         ocr.generate_next_token()
@@ -1375,6 +1404,7 @@ def test_florence2_generation(request, checkpoint, precision, provider):
     assert not np.array_equal(inputs["encoder_input_ids"].as_numpy(), grounding["encoder_input_ids"].as_numpy())
     params.set_search_options(max_length=3)
     capped = og.Generator(model, params)
+    capped.set_runtime_option("terminate_session", "0")
     capped.set_inputs(grounding)
     capped.generate_next_token()
     assert capped.is_done()
@@ -1384,6 +1414,7 @@ def test_florence2_generation(request, checkpoint, precision, provider):
 
     if provider == "cpu":
         failed = og.Generator(model, params)
+        failed.set_runtime_option("terminate_session", "0")
         invalid["encoder_input_ids"] = np.full(mask.shape, np.iinfo(np.int32).max, dtype=np.int32)
         with pytest.raises(RuntimeError, match="encoder/EmbedTokens"):
             failed.set_inputs(invalid)
@@ -1412,6 +1443,48 @@ def test_florence2_generation(request, checkpoint, precision, provider):
         og.Generator(model, params)
 
 
+@pytest.mark.parametrize(("precision", "provider", "atol"), [("fp32", "cpu", 0.02), ("fp16", "cuda", 0.1)])
+def test_florence2_cached_logits_match_reference(request, precision, provider, atol):
+    reference_path = os.environ.get("FLORENCE2_BASE_REFERENCE")
+    if not reference_path:
+        pytest.skip("Set FLORENCE2_BASE_REFERENCE to the pinned Microsoft Base checkpoint snapshot")
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    model_path = get_path_for_model(request.config.getoption("--test_models"), "florence-2-base", precision, provider)
+    if provider == "cuda":
+        _register_florence_cuda_plugin()
+    model = og.Model(model_path)
+    processor = model.create_multimodal_processor()
+    image = Path(__file__).resolve().parents[1] / "images" / "cars.jpg"
+    inputs = processor("<CAPTION>", images=og.Images.open(os.fspath(image)))
+    params = og.GeneratorParams(model)
+    params.set_search_options(max_length=8)
+    generator = og.Generator(model, params)
+    generator.set_inputs(inputs)
+    reference = transformers.AutoModelForCausalLM.from_pretrained(
+        reference_path, trust_remote_code=True, local_files_only=True, dtype=torch.float32, attn_implementation="eager"
+    ).eval()
+    lm = reference.language_model
+    with torch.inference_mode():
+        # Use the same normalized pixels to isolate the exported encoder and decoder.
+        pixels = torch.from_numpy(inputs["pixel_values"].as_numpy()).float()
+        source_ids = torch.from_numpy(inputs["encoder_input_ids"].as_numpy()).long()
+        embeddings = torch.cat((reference._encode_image(pixels), reference.get_input_embeddings()(source_ids)), dim=1)
+        encoder = lm.model.encoder(inputs_embeds=embeddings)
+        prefix = [2, 0]
+        assert generator.get_sequence(0).tolist() == prefix
+        for step in range(2):
+            logits = lm(encoder_outputs=encoder, decoder_input_ids=torch.tensor([prefix]), use_cache=False).logits
+            expected = logits[0, -1].numpy()
+            actual = generator.get_logits().reshape(-1)
+            np.testing.assert_allclose(actual, expected, rtol=0, atol=atol)
+            if step == 0:
+                generator.generate_next_token()
+                token = int(generator.get_next_tokens()[0])
+                assert token == int(expected.argmax())
+                prefix.append(token)
+
+
 def test_florence2_example_preserves_literal_ocr_angle_brackets(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "examples" / "python"))
     parse_regions = importlib.import_module("florence2").parse_regions
@@ -1419,6 +1492,14 @@ def test_florence2_example_preserves_literal_ocr_angle_brackets(monkeypatch):
     result = parse_regions(f"<s><ocr>Temp > 38 C{quad}<sep>Check <limit>{quad}</ocr></s>", 100, 200, 8)
     assert [region["label"] for region in result] == ["Temp > 38 C", "Check <limit>"]
     assert result[0]["quad"] == pytest.approx([0.15, 0.5, 0.35, 0.5, 0.35, 0.9, 0.15, 0.9])
+
+
+def test_florence2_example_preserves_literal_box_labels(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "examples" / "python"))
+    parse_regions = importlib.import_module("florence2").parse_regions
+    box = "<loc_1><loc_2><loc_3><loc_4>"
+    result = parse_regions(f"<s>Temp > 38 C{box} <sep> {box}Check <limit>{box}</s>", 100, 200, 4)
+    assert [region["label"] for region in result] == ["Temp > 38 C", "Temp > 38 C", "Check <limit>"]
 
 
 def _png(pixels):
