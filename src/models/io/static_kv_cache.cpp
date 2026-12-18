@@ -53,6 +53,7 @@ int64_t DetectAndConfigureFixedKvShape(const SessionInfo& session_info,
   // input_name_strings stores [past_key.0, past_value.0, past_key.1, past_value.1, ...].
   int64_t common_seq_len = 0;
   for (int i = 0; i < layer_count; ++i) {
+    if (!session_info.HasInput(input_name_strings[i * 2])) return 0;
     auto input_shape = session_info.GetInputShape(input_name_strings[i * 2]);
     if (input_shape.size() < 2) return 0;
     const int64_t seq_dim = input_shape[input_shape.size() - 2];

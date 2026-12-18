@@ -796,8 +796,7 @@ void Generator::AppendTokensImpl(cpu_span<const int32_t> input_ids,
   if (search_->GetSequenceLength() != 0 && state_->params_->search.batch_size > 1)
     throw std::runtime_error("AppendTokens can only be called once for batch_size > 1. To call AppendTokens again, use RewindToLength(0)");
 
-  if (search_->GetSequenceLength() != 0 &&
-      !SupportsContinuousDecoding(state_->model_.p_device_kvcache_->GetType()))
+  if (search_->GetSequenceLength() != 0 && !state_->SupportsContinuousDecoding())
     // Support for continuous decoding should be based on the type of device used for KV cache
     throw std::runtime_error("Continuous decoding is not supported on the selected device type (" + to_string(state_->model_.p_device_kvcache_->GetType()) +
                              "). Please recreate the generator instance to avoid using continuous decoding.");
@@ -997,14 +996,20 @@ void Generator::AppendTokens(DeviceSpan<int32_t> input_ids) {
   ThrowErrorIfSessionTerminated(state_->session_terminated_);
   if (input_ids.empty())
     throw std::runtime_error("input_ids is empty");
-  ThrowIfAppendExceedsMaxLength(input_ids.size());
-  if (model_->config_->model.type == "nemotron_bolt") {
+  const auto& sliding_window = model_->config_->model.decoder.sliding_window;
+  if (model_->config_->model.type == "nemotron_bolt" ||
+      (sliding_window.has_value() && sliding_window->slide_inputs)) {
     auto cpu = input_ids.CopyDeviceToCpu();
     AppendTokens(cpu_span<const int32_t>{cpu.data(), cpu.size()});
     return;
   }
+  ThrowIfAppendExceedsMaxLength(input_ids.size());
   if (search_->GetSequenceLength() != 0 && state_->params_->search.batch_size > 1)
     throw std::runtime_error("AppendTokens can only be called once for batch_size > 1. To call AppendTokens again, use RewindToLength(0)");
+  if (search_->GetSequenceLength() != 0 && !state_->SupportsContinuousDecoding())
+    throw std::runtime_error("Continuous decoding is not supported on the selected device type (" +
+                             to_string(state_->model_.p_device_kvcache_->GetType()) +
+                             "). Please recreate the generator instance to avoid using continuous decoding.");
 
   if (set_extra_inputs_) {
     state_->SetExtraInputs(extra_inputs_);
@@ -1285,7 +1290,7 @@ void Generator::RewindToLength(size_t new_length) {
     throw std::runtime_error("RewindTo is not supported for streaming ASR models (" + model_type + ").");
   if (!state_->SupportsRewind())
     throw std::runtime_error("RewindTo is not supported for " + model_type + ".");
-  if (model_type == "whisper" || model_type == "phi3v" || model_type == "decoder-pipeline" ||
+  if (model_type == "whisper" || model_type == "phi3v" ||
       ModelType::IsLFM2(model_type) || model_type == "lfm2_vl" || model_type == "lfm3_vl" ||
       model_type == "lfm2_audio" || model_type == "lfm3_audio")
     throw std::runtime_error("RewindTo is currently not supported for " + model_type + ".");
@@ -1316,21 +1321,30 @@ void Generator::RewindToLength(size_t new_length) {
   generation_telemetry_.OnRewind(rewound_token_count);
 }
 
+void Generator::ComputeLogitsWithRewindReplay() {
+  auto next_tokens = search_->GetNextTokens();
+  if (search_->GetSequenceLength() == 0) {
+    throw std::runtime_error(
+        "GetLogits called with no prior state. Please call AppendTokens, SetLogits, or SetInputs "
+        "before calling GetLogits.");
+  }
+  if (last_action_ != Action::rewound) {
+    ComputeLogits(next_tokens);
+    return;
+  }
+  ThrowErrorIfSessionTerminated(state_->session_terminated_);
+  state_->ValidateRewindReplay();
+  search_->AppendTokens(next_tokens);
+  ComputeLogits(next_tokens);
+}
+
 DeviceSpan<float> Generator::GetLogits() {
   DeviceSpan<float> strategy_logits;
   if (strategy_->TryGetExternalLogits(*this, strategy_logits)) {
     return strategy_logits;
   }
   if (!computed_logits_) {
-    auto next_tokens = search_->GetNextTokens();
-    if (last_action_ == Action::rewound) {
-      if (search_->GetSequenceLength() == 0)
-        throw std::runtime_error(
-            "GetLogits called with no prior state. Please call AppendTokens, SetLogits, or SetInputs "
-            "before calling GetLogits.");
-      search_->AppendTokens(next_tokens);
-    }
-    ComputeLogits(next_tokens);
+    ComputeLogitsWithRewindReplay();
   }
   return search_->GetLogits();
 }

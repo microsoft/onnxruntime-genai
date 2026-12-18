@@ -6,10 +6,14 @@ struct InputIDs {
   virtual ~InputIDs() = default;
   virtual void Add() = 0;
   virtual std::array<int64_t, 2> GetShape() const = 0;
+  virtual void SetUsesCompactedSharedKv(bool /*enabled*/) {}
   virtual void PreparePrefill(size_t /*num_tokens*/,
                               std::optional<ValidTokenRange> /*valid_token_range*/ = std::nullopt) {}
   virtual void Update(DeviceSpan<int32_t> next_tokens,
                       std::optional<ValidTokenRange> valid_token_range = std::nullopt) = 0;
+  virtual void ValidateRewindTo(size_t /*index*/) const {}
+  virtual void ValidateRewindReplay() const {}
+  virtual void RewindTo(size_t /*index*/) {}
   virtual OrtValue* Get() = 0;
 };
 
@@ -60,10 +64,14 @@ struct WindowedInputIDs : public InputIDs {
   WindowedInputIDs& operator=(const WindowedInputIDs&) = delete;
 
   void Add() override;
+  void SetUsesCompactedSharedKv(bool enabled) override { uses_compacted_shared_kv_ = enabled; }
   void PreparePrefill(size_t num_tokens,
                       std::optional<ValidTokenRange> valid_token_range = std::nullopt) override;
   void Update(DeviceSpan<int32_t> next_tokens,
               std::optional<ValidTokenRange> valid_token_range = std::nullopt) override;
+  void ValidateRewindTo(size_t index) const override;
+  void ValidateRewindReplay() const override;
+  void RewindTo(size_t index) override;
   std::array<int64_t, 2> GetShape() const override { return shape_; }
   OrtValue* Get() override { return value_.get(); }
 
@@ -75,8 +83,11 @@ struct WindowedInputIDs : public InputIDs {
   size_t window_size_{};
   size_t num_windows_{};
   size_t window_index_{};
+  bool uses_compacted_shared_kv_{false};
   bool prefill_prepared_{false};
+  bool rewound_before_pad_slot_{false};
   std::optional<ValidTokenRange> prepared_valid_range_{};
+  std::vector<int32_t> seq_to_kv_len_{0};
   const char* name_;
   std::array<int64_t, 2> shape_{};
   ONNXTensorElementDataType type_;

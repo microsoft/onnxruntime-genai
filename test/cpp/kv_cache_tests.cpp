@@ -905,6 +905,220 @@ TEST(KvCacheTests, AllocatesFullAndSlidingCachesWithGraphDerivedHeadShapes) {
   }
 }
 
+TEST(KvCacheTests, AllowsQnnSharedPipelineContinuationAndRejectsUnsupportedQnnContinuation) {
+  struct QnnStubDevice final : Generators::DeviceInterface {
+    explicit QnnStubDevice(Generators::DeviceInterface& cpu) : cpu_{cpu} {}
+    Generators::DeviceType GetType() const override { return Generators::DeviceType::QnnHtp; }
+    void InitOrt(const OrtApi& /*api*/, Ort::Allocator& /*allocator*/) override {}
+    Ort::Allocator& GetAllocator() override { return cpu_.GetAllocator(); }
+    std::unique_ptr<OrtMemoryInfo> GetMemoryInfo() const override { return cpu_.GetMemoryInfo(); }
+    std::string GetExecutionProviderName() const override { return "QNN"; }
+    std::shared_ptr<Generators::DeviceBuffer> AllocateBase(size_t size) override {
+      return cpu_.AllocateBase(size);
+    }
+    std::shared_ptr<Generators::DeviceBuffer> WrapMemoryBase(void* p, size_t size) override {
+      return cpu_.WrapMemoryBase(p, size);
+    }
+    std::unique_ptr<Generators::Search> CreateGreedy(const Generators::GeneratorParams& params) override {
+      return cpu_.CreateGreedy(params);
+    }
+    std::unique_ptr<Generators::Search> CreateBeam(const Generators::GeneratorParams& params) override {
+      return cpu_.CreateBeam(params);
+    }
+    void Synchronize() override { cpu_.Synchronize(); }
+    std::unique_ptr<Generators::KeyValueCache> CreateKeyValueCache(Generators::State& state) override {
+      return cpu_.CreateKeyValueCache(state);
+    }
+    bool IsHostAccessible() const override { return true; }
+
+   private:
+    Generators::DeviceInterface& cpu_;
+  };
+
+  auto* cpu_device = Generators::GetDeviceInterface(Generators::DeviceType::CPU);
+  ASSERT_NE(cpu_device, nullptr);
+  QnnStubDevice qnn_device{*cpu_device};
+
+  auto make_pipeline_model = [&](std::string_view alignment, bool share_buffer,
+                                 bool conv_layers, bool slide_kv_cache = false) {
+    Generators::test::ScopedPipelineModelDir dir;
+    auto config = std::make_unique<Generators::Config>(fs::path{dir.path.string()}, std::string_view{});
+    config->model.decoder.sliding_window->alignment = std::string(alignment);
+    config->model.decoder.sliding_window->slide_key_value_cache = slide_kv_cache;
+    config->search.past_present_share_buffer = share_buffer;
+    if (conv_layers) {
+      config->model.decoder.layer_types = {"full_attention"};
+    }
+    if (slide_kv_cache) {
+      // WindowedKeyValueCache requires fixed window-sized KV shapes; exercise rejection via stub model.
+      config->model.decoder.sliding_window->window_size = 8;
+    }
+    return std::make_shared<Generators::DecoderOnlyPipelineModel>(std::move(config), Generators::GetOrtEnv());
+  };
+
+  // 1. Safe left-aligned shared-KV windowed QNN pipeline supports RewindToLength + AppendTokens
+  //    prefix reuse (matching a fresh generator) and multi-turn AppendTokens across cpu_span and DeviceSpan.
+  auto model = make_pipeline_model("left", /*share_buffer=*/true, /*conv_layers=*/false);
+  auto* orig_kv_device = model->p_device_kvcache_;
+  model->p_device_kvcache_ = &qnn_device;
+  {
+    auto params = std::make_shared<Generators::GeneratorParams>(*model);
+    auto gen = Generators::CreateGenerator(*model, *params);
+    const std::array<int32_t, 3> prompt{2, 4, 6};
+    const std::array<int32_t, 2> prefix_only{2, 4};
+    const std::array<int32_t, 2> cont{9, 11};
+    gen->AppendTokens(prompt);
+    EXPECT_NO_THROW(gen->RewindToLength(2));
+    EXPECT_NO_THROW(gen->AppendTokens(cont));
+
+    auto ref_gen = Generators::CreateGenerator(*model, *params);
+    ref_gen->AppendTokens(prefix_only);
+    ref_gen->AppendTokens(cont);
+    auto rewound_logits = gen->GetLogits().CopyDeviceToCpu();
+    auto ref_logits = ref_gen->GetLogits().CopyDeviceToCpu();
+    ASSERT_EQ(rewound_logits.size(), ref_logits.size());
+    for (size_t i = 0; i < ref_logits.size(); ++i) {
+      EXPECT_FLOAT_EQ(rewound_logits[i], ref_logits[i]) << "mismatch at vocab index " << i;
+    }
+
+    // DeviceSpan AppendTokens routes sliding-input pipelines cleanly through window padding and continuation.
+    auto dev_cont = params->p_device->Allocate<int32_t>(cont.size());
+    std::copy(cont.begin(), cont.end(), dev_cont.CpuSpan().begin());
+    dev_cont.CopyCpuToDevice();
+    EXPECT_NO_THROW(gen->AppendTokens(dev_cont));
+
+    // Mid-AppendTokens stage failure after partial rewind marks pipeline state unusable until RewindToLength(0).
+    gen->RewindToLength(0);
+    gen->AppendTokens(prompt);
+    gen->RewindToLength(1);
+    auto saved_ctx_session = std::move(model->sessions_[1]);
+    model->sessions_[1] = OrtSession::Create(
+        Generators::GetOrtEnv(), Generators::test::kPipelineEmbeddingsOnnx,
+        sizeof(Generators::test::kPipelineEmbeddingsOnnx), model->session_options_.get());
+    EXPECT_ANY_THROW(gen->AppendTokens(cont));
+    model->sessions_[1] = std::move(saved_ctx_session);
+    EXPECT_THROW(gen->GenerateNextToken(), std::runtime_error);
+    EXPECT_THROW(gen->AppendTokens(cont), std::runtime_error);
+    EXPECT_THROW(gen->RewindToLength(1), std::runtime_error);
+    EXPECT_NO_THROW(gen->RewindToLength(0));
+    EXPECT_NO_THROW(gen->AppendTokens(prompt));
+  }
+  model->p_device_kvcache_ = orig_kv_device;
+
+  // DeviceSpan AppendTokens does not trigger a host readback (CopyDeviceToCpu) when slide_inputs is false.
+  {
+    struct CountingDeviceBuffer final : Generators::DeviceBuffer {
+      explicit CountingDeviceBuffer(std::vector<int32_t> tokens) : storage(std::move(tokens)) {
+        size_in_bytes_ = storage.size() * sizeof(int32_t);
+        p_device_ = reinterpret_cast<uint8_t*>(storage.data());
+      }
+      const char* GetType() const override { return "cpu"; }
+      void AllocateCpu() override { p_cpu_ = p_device_; }
+      void CopyDeviceToCpu() override {
+        ++copy_to_cpu_calls;
+        p_cpu_ = p_device_;
+      }
+      void CopyCpuToDevice() override {}
+      void CopyFrom(size_t begin_dest, Generators::DeviceBuffer& source, size_t begin_source,
+                    size_t size_in_bytes) override {
+        std::memcpy(p_device_ + begin_dest, source.p_device_ + begin_source, size_in_bytes);
+      }
+      void Zero() override { std::memset(p_device_, 0, size_in_bytes_); }
+
+      std::vector<int32_t> storage;
+      int copy_to_cpu_calls{0};
+    };
+
+    struct StubLogitsModel final : Generators::Model {
+      explicit StubLogitsModel() : Model{MakeConfig(false)} {
+        config_->model.type = "llama";
+        config_->model.vocab_size = 16;
+        config_->model.context_length = 16;
+        config_->search.max_length = 16;
+        config_->model.decoder.sliding_window->window_size = 4;
+        config_->model.decoder.sliding_window->slide_inputs = false;
+        config_->model.decoder.sliding_window->slide_key_value_cache = false;
+      }
+      std::unique_ptr<Generators::State> CreateState(
+          Generators::DeviceSpan<int32_t>, const Generators::GeneratorParams& params) const override {
+        struct StubState final : Generators::State {
+          StubState(const Generators::GeneratorParams& p, const StubLogitsModel& m)
+              : State{p, m}, logits{p.p_device->Allocate<float>(16)} {
+            logits.Zero();
+          }
+          Generators::DeviceSpan<float> Run(int, Generators::DeviceSpan<int32_t>&,
+                                            Generators::DeviceSpan<int32_t>) override {
+            return logits;
+          }
+          Generators::DeviceSpan<float> logits;
+        };
+        return std::make_unique<StubState>(params, *this);
+      }
+    };
+
+    auto no_slide_model = std::make_shared<StubLogitsModel>();
+    auto no_slide_params = std::make_shared<Generators::GeneratorParams>(*no_slide_model);
+    auto no_slide_gen = Generators::CreateGenerator(*no_slide_model, *no_slide_params);
+    auto no_slide_buf = std::make_shared<CountingDeviceBuffer>(std::vector<int32_t>{2, 4});
+    no_slide_gen->AppendTokens(
+        Generators::DeviceSpan<int32_t>{std::shared_ptr<Generators::DeviceBuffer>(no_slide_buf)});
+    EXPECT_EQ(no_slide_buf->copy_to_cpu_calls, 0);
+  }
+
+  auto expect_continuation_rejected = [](Generators::Generator& gen, Generators::cpu_span<const int32_t> cont) {
+    EXPECT_THROW(gen.AppendTokens(cont), std::runtime_error);
+    auto dev_cont = gen.state_->params_->p_device->Allocate<int32_t>(cont.size());
+    std::copy(cont.begin(), cont.end(), dev_cont.CpuSpan().begin());
+    dev_cont.CopyCpuToDevice();
+    EXPECT_THROW(gen.AppendTokens(dev_cont), std::runtime_error);
+  };
+
+  // 2. Right-aligned QNN pipeline remains rejected on continuation AppendTokens.
+  auto right_model = make_pipeline_model("right", /*share_buffer=*/true, /*conv_layers=*/false);
+  orig_kv_device = right_model->p_device_kvcache_;
+  right_model->p_device_kvcache_ = &qnn_device;
+  {
+    auto params = std::make_shared<Generators::GeneratorParams>(*right_model);
+    auto gen = Generators::CreateGenerator(*right_model, *params);
+    const std::array<int32_t, 2> prompt{2, 4};
+    const std::array<int32_t, 1> cont{6};
+    gen->AppendTokens(prompt);
+    expect_continuation_rejected(*gen, cont);
+  }
+  right_model->p_device_kvcache_ = orig_kv_device;
+
+  // 3. ConvKeyValueCache QNN pipeline remains rejected on continuation AppendTokens.
+  auto conv_model = make_pipeline_model("left", /*share_buffer=*/true, /*conv_layers=*/true);
+  orig_kv_device = conv_model->p_device_kvcache_;
+  conv_model->p_device_kvcache_ = &qnn_device;
+  {
+    auto params = std::make_shared<Generators::GeneratorParams>(*conv_model);
+    auto gen = Generators::CreateGenerator(*conv_model, *params);
+    const std::array<int32_t, 2> prompt{2, 4};
+    const std::array<int32_t, 1> cont{6};
+    gen->AppendTokens(prompt);
+    expect_continuation_rejected(*gen, cont);
+  }
+  conv_model->p_device_kvcache_ = orig_kv_device;
+
+  // 4. Non-shared DynamicKeyValueCache QNN pipeline remains rejected on continuation AppendTokens.
+  auto dyn_model = make_pipeline_model("left", /*share_buffer=*/false, /*conv_layers=*/false);
+  orig_kv_device = dyn_model->p_device_kvcache_;
+  dyn_model->p_device_kvcache_ = &qnn_device;
+  {
+    auto params = std::make_shared<Generators::GeneratorParams>(*dyn_model);
+    auto gen = Generators::CreateGenerator(*dyn_model, *params);
+    auto logits = params->p_device->Allocate<float>(16);
+    std::fill(logits.CpuSpan().begin(), logits.CpuSpan().end(), 0.0f);
+    logits.CpuSpan()[2] = 5.0f;
+    gen->SetLogits(logits);
+    gen->GenerateNextToken();
+    const std::array<int32_t, 1> cont{6};
+    expect_continuation_rejected(*gen, cont);
+  }
+  dyn_model->p_device_kvcache_ = orig_kv_device;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {

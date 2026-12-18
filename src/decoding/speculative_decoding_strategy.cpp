@@ -153,12 +153,13 @@ void SpeculativeDecodingStrategy::Step(Generator& g) {
 
   if (round_.pending.empty()) {
     if (cooldown_.ShouldRunStandardStep() && ff_carry_.empty()) {
+      if (g.search_->GetSequenceLength() == 0 && !g.computed_logits_)
+        throw std::runtime_error(
+            "Speculative decoding: GenerateNextToken called with no prior state. Please call "
+            "AppendTokens, SetLogits, or SetInputs before calling GenerateNextToken.");
       PrepareForCooldownStep(g);
       if (!g.computed_logits_) {
-        auto next_tokens = g.search_->GetNextTokens();
-        if (g.last_action_ == Generator::Action::rewound)
-          g.search_->AppendTokens(next_tokens);
-        g.ComputeLogits(next_tokens);
+        g.ComputeLogitsWithRewindReplay();
       }
       // As below, the guided standard step cannot read logits once the generation has ended.
       if (g.search_->IsDone() || g.search_->GetSequenceLength() >= g.search_->params_->search.max_length) {
@@ -180,10 +181,7 @@ void SpeculativeDecodingStrategy::Step(Generator& g) {
         throw std::runtime_error(
             "Speculative decoding: GenerateNextToken called with no prior state. Please call "
             "AppendTokens, SetLogits, or SetInputs before calling GenerateNextToken.");
-      auto next_tokens = g.search_->GetNextTokens();
-      if (g.last_action_ == Generator::Action::rewound)
-        g.search_->AppendTokens(next_tokens);
-      g.ComputeLogits(next_tokens);
+      g.ComputeLogitsWithRewindReplay();
     }
     // Forced tokens, here or in a rejected append, or a rewind replay can end the generation, as in DrainOne.
     if (g.search_->IsDone() || g.search_->GetSequenceLength() >= g.search_->params_->search.max_length) {
@@ -297,9 +295,7 @@ void SpeculativeDecodingStrategy::PrepareForSetLogits(Generator& g, bool record_
   if (g.last_action_ != Generator::Action::rewound)
     throw std::runtime_error("Speculative decoding logits are not available at the current generation state.");
 
-  auto next_tokens = g.search_->GetNextTokens();
-  g.search_->AppendTokens(next_tokens);
-  g.ComputeLogits(next_tokens);
+  g.ComputeLogitsWithRewindReplay();
 }
 
 void SpeculativeDecodingStrategy::ClearPendingExternalLogits() {
