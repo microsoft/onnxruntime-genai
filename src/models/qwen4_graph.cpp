@@ -1704,7 +1704,7 @@ void Qwen4GraphEngine::ConfigureActiveVerifyRows() {
     active_rows_cost_milli_ = kDefaultVerifyRowCostMilli;
   } else {
     active_rows_cost_milli_ = active_rows_rule_mode_ == 1 ? kCalibratedFullGpuVerifyRowCostMilli
-                                                        : kDefaultFullGpuVerifyRowCostMilli;
+                                                          : kDefaultFullGpuVerifyRowCostMilli;
   }
   if (!cost_env.empty()) {
     active_rows_cost_milli_ = std::clamp(static_cast<int>(std::atof(cost_env.c_str()) * 1000.0 + 0.5), 0, 4095);
