@@ -10,16 +10,16 @@ namespace Generators::VitisAIExecutionProvider {
 
 bool IsRyzenAIMode(const Config::ProviderOptions& provider_options) {
   for (const auto& [key, value] : provider_options.options) {
-    if (key == "enable_rmm" && (value == "1" || value == "true"))
-      return true;
+    if (key == "enable_rmm")
+      return value == "1" || value == "true";
   }
   return false;
 }
 
 bool IsRyzenAIMode(const Config::SessionOptions& session_options) {
   for (const auto& provider_options : session_options.provider_options) {
-    if (NormalizeProviderName(provider_options.name) == "VitisAI" && IsRyzenAIMode(provider_options))
-      return true;
+    if (NormalizeProviderName(provider_options.name) == "VitisAI")
+      return IsRyzenAIMode(provider_options);
   }
   return false;
 }

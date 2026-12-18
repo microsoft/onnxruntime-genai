@@ -161,6 +161,13 @@ struct Interface : VitisAIInterface {
     // Honor device_filtering_options (hardware device id, vendor id, device type), as the plugin path does.
     supported_devices = ApplyDeviceFiltering(provider_options, supported_devices);
 
+    // Model makes the RMM allocator once (EnsureDeviceOrtInit), on the NPUs selected by then, and every later
+    // RyzenAI-mode model allocates through it. So once it exists, reject other NPUs, as AMDGPU rejects a second device.
+    if (!ort_allocator_)
+      allocator_devices_ = supported_devices;
+    else if (supported_devices != allocator_devices_)
+      throw std::runtime_error{"VitisAI: RyzenAI mode is already set up on other NPUs in this process; all RyzenAI-mode models must select the same NPUs"};
+
     // this call merges provider_options into session_options
     std::unordered_map<std::string, std::string> ep_options;
     for (const auto& option : provider_options.options)
@@ -215,6 +222,8 @@ struct Interface : VitisAIInterface {
  private:
   OrtEnv& env_;                                // The env this interface belongs to; valid until OrtGlobals tears this interface down.
   CpuLabeledAllocator cpu_labeled_allocator_;  // What GetAllocator() returns: the EP's RMM allocator, labeled CPU.
+  // The NPUs selected when the RMM allocator was made; see SetupProvider.
+  std::vector<const OrtEpDevice*> allocator_devices_;
 };
 
 }  // namespace VitisAI
