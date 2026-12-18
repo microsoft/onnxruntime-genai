@@ -180,9 +180,11 @@ struct Engine : std::enable_shared_from_this<Engine>,
    * Engine health and performs no other work.
    *
    * @param events Caller-owned storage for internal Engine events.
+   * @param published_count If set, receives the populated count before deferred warnings are
+   *     logged, so a log callback can already observe the events through the caller's buffer.
    * @return The number of populated records in the output prefix.
    */
-  size_t Run(std::span<EngineEvent> events);
+  size_t Run(std::span<EngineEvent> events, size_t* published_count = nullptr);
 
   /** @brief Throws unless called from the Engine owner thread. */
   void ValidateOwnerThread() const;
@@ -395,6 +397,7 @@ struct Engine : std::enable_shared_from_this<Engine>,
   DeviceSpan<int32_t> mtp_device_chain_inputs_;
   EngineStepErrorFactory make_step_error_;
   const std::thread::id owner_thread_{std::this_thread::get_id()};
+  bool dflash2_gamma_warning_pending_{};
   bool delivering_deferred_warnings_{};
   EngineHealth health_{EngineHealth::Healthy};
   std::exception_ptr fatal_error_;

@@ -10,6 +10,7 @@
 #include <functional>
 #include <memory>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "block_drafter_staging.h"
@@ -231,9 +232,12 @@ struct BlockDrafter {
   void RecordVerifyStepLatency(size_t verify_tokens, float step_ms) noexcept;
   static bool IsAdaptiveDraftEnabled(const Config::Model::Dflash2& config, size_t request_count,
                                      bool greedy, size_t max_draft_tokens) noexcept;
-  // Logs warnings that proposals deferred. Call outside step error handlers, which must not run
-  // user log callbacks that may exit the thread.
-  static void LogDeferredWarnings();
+  // Proposals run inside the Engine's catch-all step handlers, so they only record that the
+  // ORTGENAI_DFLASH2_ADAPTIVE_GAMMA override could not be read. The owning Engine takes the
+  // observation and logs it with LogUnreadableGammaWarning() after the step.
+  bool TakeUnreadableGammaObservation() noexcept { return std::exchange(gamma_unreadable_observed_, false); }
+  // Logs the unreadable-override warning at most once per process.
+  static void LogUnreadableGammaWarning();
   static size_t SelectAdaptiveDraftWidth(std::span<const float> step_conf, bool is_dspark,
                                          const std::array<float, 3>& cost_ratio,
                                          size_t context_length, float dflash2_gamma_override = 0.0f) noexcept;
@@ -248,6 +252,7 @@ struct BlockDrafter {
   bool fixed_single_request_{};
   bool fixed_padding_enabled_{};
   bool cache_usable_{true};
+  bool gamma_unreadable_observed_{};
   bool pad_decode_steps_{};
   struct RequestState {
     std::vector<int32_t> blocks;

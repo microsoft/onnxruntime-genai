@@ -2258,7 +2258,7 @@ void Engine::ValidateRequestCanContinue(
       restore_error);
 }
 
-size_t Engine::Run(std::span<EngineEvent> events) {
+size_t Engine::Run(std::span<EngineEvent> events, size_t* published_count) {
   ValidateRunAllowed();
   if (events.empty()) {
     if (health_ == EngineHealth::Unhealthy) {
@@ -2294,19 +2294,29 @@ size_t Engine::Run(std::span<EngineEvent> events) {
     }
   }
   const size_t count = DrainPendingEvents(events);
+  if (published_count) {
+    *published_count = count;
+  }
   DeliverDeferredWarnings();
   return count;
 }
 
 void Engine::DeliverDeferredWarnings() {
-  // The step has committed and its events are in the caller's buffer, so a callback that exits the
-  // thread loses nothing. A nested Run could reuse that buffer or drain later events, so reject it.
+  if (dflash2_drafter_ && dflash2_drafter_->TakeUnreadableGammaObservation()) {
+    dflash2_gamma_warning_pending_ = true;
+  }
+  if (!dflash2_gamma_warning_pending_ || !g_log.enabled || !g_log.warning) {
+    return;
+  }
+  dflash2_gamma_warning_pending_ = false;
+  // The step has committed and its events are published to the caller, so a callback that exits
+  // the thread loses nothing. A nested Run could reuse that buffer or drain later events, so reject it.
   struct Delivering {
     bool& active;
     explicit Delivering(bool& flag) : active{flag} { active = true; }
     ~Delivering() { active = false; }
   } delivering{delivering_deferred_warnings_};
-  Dflash2Drafter::LogDeferredWarnings();
+  Dflash2Drafter::LogUnreadableGammaWarning();
 }
 
 void Engine::RunStatic() {

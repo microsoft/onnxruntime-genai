@@ -481,7 +481,7 @@ foreach(mode IN LISTS gamma_modes)
       COMMAND engine_unit_tests --gtest_brief=0 --gtest_repeat=1 --gtest_filter=Dflash2ConfigTest.AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold)
   set_tests_properties(DFlash2AdaptiveGamma${mode} PROPERTIES
       LABELS "engine;unit"
-      # The oversized case re-enters the drafter from a log callback; fail fast if that deadlocks.
+      # Fail fast instead of waiting for the CTest default timeout if a proposal hangs.
       TIMEOUT 60
       ENVIRONMENT "ORTGENAI_TEST_DFLASH2_GAMMA_MODE=${gamma_mode}"
       ENVIRONMENT_MODIFICATION "ORTGENAI_DFLASH2_ADAPTIVE_GAMMA=unset:"

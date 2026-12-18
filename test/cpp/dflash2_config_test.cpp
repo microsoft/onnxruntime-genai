@@ -11,11 +11,9 @@
 #include <limits>
 #include <optional>
 #include <random>
-#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <tuple>
 #include <unordered_map>
 #include <vector>
@@ -23,9 +21,6 @@
 #ifndef _WIN32
 #include <sys/stat.h>
 #include <unistd.h>
-#endif
-#if defined(__GLIBCXX__) && defined(__linux__)
-#include <pthread.h>
 #endif
 
 #include <gtest/gtest.h>
@@ -44,6 +39,7 @@
 #include "models/session_options.h"
 #include "ort_genai.h"
 #include "scoped-environment-variable.h"
+#include "scoped-log-callback.h"
 #include "search.h"
 
 namespace Generators::test {
@@ -4127,28 +4123,6 @@ TEST(Dflash2ConfigTest, ProposalsKeepEveryDraftUnlessTheFeedOptsIntoAdaptiveWidt
   }
 }
 
-// Routes logs to `callback` with warnings enabled, then unregisters it and restores the previous
-// flags on every exit, including a failed assertion or a thrown proposal.
-class ScopedLogCallback {
- public:
-  explicit ScopedLogCallback(CallbackFn callback) : enabled_{g_log.enabled}, warning_{g_log.warning} {
-    SetLogBool("enabled", true);
-    SetLogBool("warning", true);
-    SetLogCallback(callback);
-  }
-  ~ScopedLogCallback() {
-    SetLogCallback(nullptr);
-    SetLogBool("enabled", enabled_);
-    SetLogBool("warning", warning_);
-  }
-  ScopedLogCallback(const ScopedLogCallback&) = delete;
-  ScopedLogCallback& operator=(const ScopedLogCallback&) = delete;
-
- private:
-  bool enabled_;
-  bool warning_;
-};
-
 TEST(LogCallbackTest, NestedLogsArriveOnceAndLaterLogsSurviveAThrowingCallback) {
   static size_t outer_logs;
   static size_t nested_logs;
@@ -4233,102 +4207,30 @@ TEST(Dflash2ConfigTest, AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold
   const auto expected_width = [&](size_t committed) {
     return expect_override ? size_t{2} : (committed >= 16384 ? size_t{7} : size_t{4});
   };
-  const auto check_width = [&](size_t committed) {
-    Dflash2Drafter drafter{model, 4, Dflash2Drafter::PoolBlocks(config, 4, 1), 1, true};
-    EXPECT_EQ(propose_width(drafter, context_rows, committed), expected_width(committed));
-  };
   if (!oversized) {
     // One drafter and request cross the threshold, so a cached exponent would keep the first width.
     Dflash2Drafter drafter{model, 4, Dflash2Drafter::PoolBlocks(config, 4, 1), 1, true};
     EXPECT_EQ(propose_width(drafter, context_rows, 16383), expected_width(16383));
     // The previous anchor's hidden state becomes the next step's only auxiliary row.
     EXPECT_EQ(propose_width(drafter, 1, 16384), expected_width(16384));
+    EXPECT_FALSE(drafter.TakeUnreadableGammaObservation());
     return;
   }
 
-  static const decltype(check_width)* reenter;
-  static Engine* running_engine;
-  static std::span<const EngineEvent> step_events;
-  static bool committed_before_warning;
-  static bool callback_finished;
-  static bool run_returned;
-  static size_t warning_attempts;
-  static size_t nested_logs;
-  static size_t later_logs;
-  reenter = &check_width;
-  running_engine = nullptr;
-  step_events = {};
-  committed_before_warning = false;
-  callback_finished = false;
-  run_returned = false;
-  warning_attempts = 0;
-  nested_logs = 0;
-  later_logs = 0;
-  auto target = CreateModel(GetOrtEnv(), MODEL_PATH "engine/synthetic-paged");
-  {
-    const ScopedLogCallback logging{[](const char* text, size_t length) {
-      const std::string_view message{text, length};
-      if (message.find("dflash2 gamma nested log") != std::string_view::npos) {
-        ++nested_logs;
-      }
-      if (message.find("dflash2 gamma later log") != std::string_view::npos) {
-        ++later_logs;
-      }
-      if (message.find("Could not read ORTGENAI_DFLASH2_ADAPTIVE_GAMMA") != std::string_view::npos &&
-          ++warning_attempts == 1) {
-        // The step committed and its event reached the caller's buffer before the warning.
-        committed_before_warning =
-            step_events.size() == 1 && (step_events.front().flags & EngineEventFlagToken) != 0;
-        // A nested log must not replay the warning still being delivered.
-        Log("warning", "dflash2 gamma nested log");
-        EXPECT_NO_THROW((*reenter)(16383));
-        EXPECT_NO_THROW(Dflash2Drafter::LogDeferredWarnings());
-        std::array<EngineEvent, 1> nested_events;
-        EXPECT_THROW(running_engine->Run(nested_events), std::logic_error);
-        callback_finished = true;
-#if defined(__GLIBCXX__) && defined(__linux__)
-        pthread_exit(nullptr);
-#else
-        throw std::runtime_error("test warning callback failed");
-#endif
-      }
-    }};
-    check_width(16384);
-    check_width(16383);
-    // Proposals run inside the Engine's catch-all step handlers, so they only record the failure.
-    EXPECT_EQ(warning_attempts, 0u);
-    std::thread step{[&] {
-      try {
-        // The Engine is created on the thread that runs it, which the callback then exits.
-        const auto engine = std::make_shared<Engine>(target);
-        auto request = engine->CreateRequest();
-        const std::array<int32_t, 3> prompt{2, 3, 4};
-        request->BeginTurn(prompt, size_t{2});
-        std::array<EngineEvent, 1> events;
-        running_engine = engine.get();
-        step_events = events;
-        const size_t count = engine->Run(events);
-        run_returned = true;
-        EXPECT_EQ(count, 1u);
-      } catch (const std::exception& error) {
-        ADD_FAILURE() << error.what();
-      }
-    }};
-    step.join();
-    // A callback that threw or exited its thread must leave the shared stream usable.
-    EXPECT_TRUE(Log("warning", "dflash2 gamma later log").good());
-  }
-#if defined(__GLIBCXX__) && defined(__linux__)
-  // The callback's pthread_exit() unwound out of Engine::Run instead of aborting the process.
-  EXPECT_FALSE(run_returned);
-#else
-  EXPECT_TRUE(run_returned);
-#endif
-  EXPECT_TRUE(committed_before_warning);
-  EXPECT_TRUE(callback_finished);
-  EXPECT_EQ(warning_attempts, 1u);
-  EXPECT_EQ(nested_logs, 1u);
-  EXPECT_EQ(later_logs, 1u);
+  // Proposals run inside the Engine's catch-all step handlers, so they only record the unreadable
+  // override for the owning Engine to log after the step.
+  static size_t logs;
+  logs = 0;
+  const ScopedLogCallback logging{[](const char*, size_t) { ++logs; }};
+  Dflash2Drafter drafter{model, 4, Dflash2Drafter::PoolBlocks(config, 4, 1), 1, true};
+  EXPECT_FALSE(drafter.TakeUnreadableGammaObservation());
+  EXPECT_EQ(propose_width(drafter, context_rows, 16383), expected_width(16383));
+  EXPECT_TRUE(drafter.TakeUnreadableGammaObservation());
+  EXPECT_FALSE(drafter.TakeUnreadableGammaObservation());
+  // The failed read is cached, and every later adaptive proposal still reports it.
+  EXPECT_EQ(propose_width(drafter, 1, 16384), expected_width(16384));
+  EXPECT_TRUE(drafter.TakeUnreadableGammaObservation());
+  EXPECT_EQ(logs, 0u);
 }
 
 TEST(Dflash2ConfigTest, UBTreeConfigAliasParsesTreeFieldsAndWarnsAgainstTreeBudget) {
