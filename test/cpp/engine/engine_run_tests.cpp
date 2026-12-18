@@ -28,13 +28,20 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
 
+#if defined(__GLIBCXX__) && defined(__linux__)
+#include <pthread.h>
+#endif
+
+#include "ort_genai.h"
 #include "scoped-environment-variable.h"
+#include "scoped-log-callback.h"
 #include "engine_test_helpers.h"
 #include "engine/decoders/simple_decoder.h"
 #include "engine_test_doubles.h"
@@ -123,6 +130,9 @@ struct EngineRunTestAccess {
   static size_t FeedFirstPosition(const Engine& engine, size_t index) {
     return engine.dflash2_feeds_.at(index).first_position;
   }
+
+  // Stands in for an adaptive DFlash2 proposal that could not read ORTGENAI_DFLASH2_ADAPTIVE_GAMMA.
+  static void ObserveUnreadableDflash2Gamma(Engine& engine) { engine.dflash2_gamma_warning_pending_ = true; }
 };
 
 namespace {
@@ -7329,6 +7339,94 @@ TEST_P(DraftTreeCompositeCommitTest, CommitsNonContiguousPagedKvAndFixedState) {
   engine.executor->SetForcedToken(eos);
   EXPECT_EQ(RunOne(*engine.engine).request, request);
   EXPECT_TRUE(checked_replayed_inputs);
+}
+
+TEST(EngineDeferredWarningTest, UnreadableDflash2GammaIsLoggedAfterRunPublishesEvents) {
+  static OgaEngine* running_engine;
+  static const OgaEngineEventBuffer* step_buffer;
+  static OgaEngineEventBuffer* nested_buffer;
+  static bool events_visible;
+  static bool nested_run_rejected;
+  static bool callback_finished;
+  static bool run_returned;
+  static size_t warnings;
+  static size_t nested_logs;
+  static size_t later_logs;
+  running_engine = nullptr;
+  step_buffer = nullptr;
+  nested_buffer = nullptr;
+  events_visible = false;
+  nested_run_rejected = false;
+  callback_finished = false;
+  run_returned = false;
+  warnings = 0;
+  nested_logs = 0;
+  later_logs = 0;
+  auto model = CreateModel(GetOrtEnv(), MODEL_PATH "engine/synthetic-paged");
+  {
+    const ScopedLogCallback logging{[](const char* text, size_t length) {
+      const std::string_view message{text, length};
+      if (message.find("deferred warning nested log") != std::string_view::npos) {
+        ++nested_logs;
+      }
+      if (message.find("deferred warning later log") != std::string_view::npos) {
+        ++later_logs;
+      }
+      if (message.find("Could not read ORTGENAI_DFLASH2_ADAPTIVE_GAMMA") == std::string_view::npos ||
+          ++warnings != 1) {
+        return;
+      }
+      // The committed step's event is already visible through the C API.
+      const auto* event = step_buffer->Count() == 1 ? step_buffer->Get(0) : nullptr;
+      events_visible = event && (event->Flags() & OgaEngineEventFlag_Token) != 0;
+      Log("warning", "deferred warning nested log");
+      // A nested run would invalidate or drain the outer run's events.
+      OgaResult* nested = OgaEngineRun(running_engine, nested_buffer);
+      nested_run_rejected = nested != nullptr;
+      OgaDestroyResult(nested);
+      callback_finished = true;
+#if defined(__GLIBCXX__) && defined(__linux__)
+      pthread_exit(nullptr);
+#else
+      throw std::runtime_error("test warning callback failed");
+#endif
+    }};
+    std::thread step{[&] {
+      try {
+        // The Engine is owned by the thread that runs it, which the callback exits on glibc.
+        const auto engine = std::make_shared<Engine>(model);
+        EngineRunTestAccess::ObserveUnreadableDflash2Gamma(*engine);
+        auto* c_engine = reinterpret_cast<OgaEngine*>(engine.get());
+        auto buffer = c_engine->CreateEventBuffer(1);
+        auto nested = c_engine->CreateEventBuffer(1);
+        auto request = engine->CreateRequest();
+        const std::array<int32_t, 3> prompt{2, 3, 4};
+        request->BeginTurn(prompt, size_t{2});
+        running_engine = c_engine;
+        step_buffer = buffer.get();
+        nested_buffer = nested.get();
+        EXPECT_EQ(c_engine->Run(*buffer), 1u);
+        run_returned = true;
+      } catch (const std::exception& error) {
+        ADD_FAILURE() << error.what();
+      }
+    }};
+    step.join();
+    // A callback that threw or exited its thread must leave the shared stream usable.
+    EXPECT_TRUE(Log("warning", "deferred warning later log").good());
+  }
+#if defined(__GLIBCXX__) && defined(__linux__)
+  // pthread_exit() unwound out of Engine::Run and joined instead of aborting the process.
+  EXPECT_FALSE(run_returned);
+#else
+  EXPECT_TRUE(run_returned);
+#endif
+  EXPECT_TRUE(events_visible);
+  EXPECT_TRUE(nested_run_rejected);
+  EXPECT_TRUE(callback_finished);
+  EXPECT_EQ(warnings, 1u);
+  EXPECT_EQ(nested_logs, 1u);
+  EXPECT_EQ(later_logs, 1u);
 }
 
 }  // namespace

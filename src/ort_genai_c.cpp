@@ -1786,7 +1786,8 @@ OgaResult* OgaEngineRun(
   }
   bound_engine->ValidateRunAllowed();
   buffer->Invalidate();
-  buffer->count = bound_engine->Run(buffer->events);
+  // Publish the count before Run logs deferred warnings, so log callbacks can read the events.
+  bound_engine->Run(buffer->events, &buffer->count);
   return nullptr;
   OGA_CATCH
 }

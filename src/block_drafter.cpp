@@ -40,17 +40,11 @@ namespace {
 // pay for splitting the keys across the GPU.
 constexpr int64_t kDflash2LongKvLength = 1024;
 
-// Set when the first adaptive proposal cannot read ORTGENAI_DFLASH2_ADAPTIVE_GAMMA. Proposals run
-// inside the Engine's catch-all step handlers, so the warning is logged after the step instead.
-std::atomic<bool> g_dflash2_gamma_warning_pending{false};
-
-float Dflash2GammaOverride() {
-  static const float gamma = []() {
+// Empty when ORTGENAI_DFLASH2_ADAPTIVE_GAMMA could not be read; zero when it is unset or out of range.
+const std::optional<float>& Dflash2GammaOverride() {
+  static const auto gamma = []() -> std::optional<float> {
     const auto value = GetEnv("ORTGENAI_DFLASH2_ADAPTIVE_GAMMA", kMaxEnvironmentVariableBytes);
-    if (!value) {
-      g_dflash2_gamma_warning_pending.store(true, std::memory_order_relaxed);
-      return 0.0f;
-    }
+    if (!value) return std::nullopt;
     const float parsed = std::strtof(value->c_str(), nullptr);
     return parsed > 0.1f && parsed < 10.0f ? parsed : 0.0f;
   }();
@@ -2633,19 +2627,25 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
           feeds[feed_index].first_position, feeds[feed_index].aux_row_count,
           "DFlash 2 adaptive draft context length");
       const size_t context_length = CheckedAdd(aux_end, 1, "DFlash 2 adaptive draft anchor position");
+      float gamma_override = 0.0f;
+      if (!config_.is_dspark) {
+        const auto& gamma = Dflash2GammaOverride();
+        gamma_unreadable_observed_ |= !gamma;
+        gamma_override = gamma.value_or(0.0f);
+      }
       const size_t best_k = SelectAdaptiveDraftWidth(
           std::span<const float>(step_conf.data(), num_spec), config_.is_dspark, cost, context_length,
-          config_.is_dspark ? 0.0f : Dflash2GammaOverride());
+          gamma_override);
       out.resize(best_k);
     }
   }
   return true;
 }
 
-void BlockDrafter::LogDeferredWarnings() {
-  // Clear the flag before invoking user callbacks, which may re-enter the drafter or the Engine.
-  if (!g_log.enabled || !g_log.warning ||
-      !g_dflash2_gamma_warning_pending.exchange(false, std::memory_order_relaxed)) {
+void BlockDrafter::LogUnreadableGammaWarning() {
+  // Claim the warning before invoking user callbacks, which may log or re-enter the Engine.
+  static std::atomic_flag warned = ATOMIC_FLAG_INIT;
+  if (warned.test_and_set(std::memory_order_relaxed)) {
     return;
   }
   try {
