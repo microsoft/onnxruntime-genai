@@ -340,9 +340,10 @@ def _run_worker(args: argparse.Namespace) -> dict:
     finally:
         sampler.stop()
 
-    for i, cnt in enumerate(emitted_counts):
-        if cnt != args.generation_tokens:
-            raise RuntimeError(f"Request {i} generated {cnt} tokens, expected {args.generation_tokens}")
+    if not args.allow_eos:
+        for i, cnt in enumerate(emitted_counts):
+            if cnt != args.generation_tokens:
+                raise RuntimeError(f"Request {i} generated {cnt} tokens, expected {args.generation_tokens}")
 
     e2e_s = t_end - t_start
     total_prompt_tokens = batch_size * args.prompt_tokens
