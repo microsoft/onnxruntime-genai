@@ -41,6 +41,10 @@ struct NemotronBoltPrefillPlan {
 // Values <= 8 select the fixed R8 path; larger values are capped to the KV capacity minus the
 // verification scratch.
 size_t NemotronBoltPrefillChunkRows(std::optional<size_t> configured, size_t capacity);
+// Device bytes a multi-slot batch state allocates outside the paged KV pool: decode/mixed logits and
+// auxiliary outputs, plus per-slot drafter-window auxiliary buffers when drafter_context_window != 0.
+size_t NemotronBoltBatchStateReservedBytes(size_t max_slots, size_t aux_width, size_t vocab_size,
+                                           size_t drafter_context_window);
 size_t NemotronBoltVerifyPrefixRows(size_t position);
 size_t NemotronBoltVerifyUsableRows(size_t position, size_t capacity, int max_length);
 void ValidateNemotronBoltSearch(const GeneratorParams& params);

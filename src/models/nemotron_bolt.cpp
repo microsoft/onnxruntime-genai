@@ -140,6 +140,23 @@ size_t NemotronBoltAcceptedPrefix(std::span<const int32_t> drafts,
   return accepted;
 }
 
+size_t NemotronBoltBatchStateReservedBytes(size_t max_slots, size_t aux_width, size_t vocab_size,
+                                           size_t drafter_context_window) {
+  constexpr size_t kBf16Bytes = sizeof(uint16_t);
+  const size_t decode_rows = max_slots * kBoltVerifyRows;
+  // Persistent decode logits/aux plus the per-step mixed logits/aux outputs.
+  size_t bytes = 2 * decode_rows * (vocab_size + aux_width) * kBf16Bytes;
+  if (drafter_context_window != 0) {
+    // Matches the per-slot prefill auxiliary rows and the drafter's padded context rows.
+    const size_t window_rows =
+        ((std::max(drafter_context_window, kBoltVerifyRows) + kBoltVerifyRows - 1) / kBoltVerifyRows + 1) *
+        kBoltVerifyRows;
+    // Per-slot prefill_aux, mixed_propose_aux_, staged mixed aux outputs, and drafter packed aux.
+    bytes += 4 * max_slots * window_rows * aux_width * kBf16Bytes;
+  }
+  return bytes;
+}
+
 size_t NemotronBoltVerifyPrefixRows(size_t position) {
   // The pinned H128 Flash split-K kernel partitions live K tiles of 128 keys.
   // Keep each committed query's padded R8 endpoint in the same tile as row zero,
@@ -483,8 +500,21 @@ NemotronBoltModel::NemotronBoltModel(std::unique_ptr<Config> config, OrtEnv& env
       p_device_->Synchronize();
       size_t free_bytes = 0, total_bytes = 0;
       p_device_kvcache_->GetAvailableMemory(free_bytes, total_bytes);
+      // Fixed bank dimensions are allocated as declared; symbolic ones follow the slot count.
+      const size_t recurrent_banks = recurrent_bank_dim && *recurrent_bank_dim > 0
+                                         ? static_cast<size_t>(*recurrent_bank_dim)
+                                         : engine_max_batch_size_;
+      const size_t drafter_window =
+          drafter_model_ && config_->model.dflash2.sliding_window > 0
+              ? static_cast<size_t>(config_->model.dflash2.sliding_window + config_->model.dflash2.block_size)
+              : 0;
+      const size_t batch_reserve =
+          batched_recurrent_
+              ? NemotronBoltBatchStateReservedBytes(engine_max_batch_size_, aux_width_,
+                                                    static_cast<size_t>(config_->model.vocab_size), drafter_window)
+              : 0;
       const size_t state_reserve =
-          engine_max_batch_size_ * recurrent_bank_bytes + drafter_reserved_bytes + (256ULL << 20);
+          recurrent_banks * recurrent_bank_bytes + drafter_reserved_bytes + batch_reserve + (256ULL << 20);
       if (explicit_budget) {
         Require(device_memory_budget_initial_free_bytes_.has_value(),
                 "device_memory_budget_bytes must be configured before loading the model");

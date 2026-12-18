@@ -774,6 +774,16 @@ TEST(NemotronBolt, PrefillChunkRowsFollowSearchChunkSize) {
   EXPECT_EQ(NemotronBoltPrefillChunkRows(std::nullopt, 12), kBoltVerifyRows);
 }
 
+TEST(NemotronBolt, BatchStateReserveCoversPerSlotDrafterWindowBuffers) {
+  constexpr size_t mib = size_t{1} << 20;
+  constexpr size_t slots = 64, aux_width = 8192, vocab = 131072, window = 1024 + 8;
+  const size_t decode_logits = slots * kBoltVerifyRows * vocab * sizeof(uint16_t);
+  const size_t without_drafter = NemotronBoltBatchStateReservedBytes(slots, aux_width, vocab, 0);
+  EXPECT_GE(without_drafter, decode_logits);
+  // prefill_aux and mixed_propose_aux_ alone need 64 slots x 1,040 rows x 8,192 bf16 each.
+  EXPECT_GE(NemotronBoltBatchStateReservedBytes(slots, aux_width, vocab, window) - without_drafter, 2064 * mib);
+}
+
 TEST(NemotronBolt, AdmissionReservesWorstCaseBlocksSoResidentRequestsFinish) {
   constexpr size_t no_budget = std::numeric_limits<size_t>::max();
   // Two 256-token prompts that may each emit two tokens need two blocks apiece (256 + 2 + 8 rows).
