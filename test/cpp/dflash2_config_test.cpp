@@ -4180,21 +4180,28 @@ TEST(Dflash2ConfigTest, AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold
 
   static const decltype(check_width)* reenter;
   static size_t warning_attempts;
+  static size_t nested_logs;
   static size_t later_logs;
   reenter = &check_width;
   warning_attempts = 0;
+  nested_logs = 0;
   later_logs = 0;
   SetLogBool("enabled", true);
   SetLogBool("warning", true);
   SetLogCallback([](const char* text, size_t length) {
     const std::string_view message{text, length};
-    if (message.find("Could not read ORTGENAI_DFLASH2_ADAPTIVE_GAMMA") != std::string_view::npos) {
-      ++warning_attempts;
-      EXPECT_NO_THROW((*reenter)(16383));
-      throw std::runtime_error("test warning callback failed");
+    if (message.find("dflash2 gamma nested log") != std::string_view::npos) {
+      ++nested_logs;
     }
     if (message.find("dflash2 gamma later log") != std::string_view::npos) {
       ++later_logs;
+    }
+    if (message.find("Could not read ORTGENAI_DFLASH2_ADAPTIVE_GAMMA") != std::string_view::npos &&
+        ++warning_attempts == 1) {
+      // A nested log must not replay the warning still being delivered.
+      Log("warning", "dflash2 gamma nested log");
+      EXPECT_NO_THROW((*reenter)(16383));
+      throw std::runtime_error("test warning callback failed");
     }
   });
   check_width(16384);
@@ -4204,6 +4211,7 @@ TEST(Dflash2ConfigTest, AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold
   SetLogCallback(nullptr);
   SetLogBool("enabled", false);
   EXPECT_EQ(warning_attempts, 1u);
+  EXPECT_EQ(nested_logs, 1u);
   EXPECT_EQ(later_logs, 1u);
 }
 
