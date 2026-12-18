@@ -21,6 +21,10 @@ per-group geometry:
 
 Both declare a dynamic (symbolic) batch axis 0, so the pool derives per-request
 row geometry from axes >= 1 and admits any batch size up to capacity.
+
+``--deferred`` writes the ``synthetic-hybrid-deferred`` variant, which also
+declares the deferred state-update inputs (``state_update_pending_count`` and a
+``past_state_update.*`` input per compact capture output).
 """
 
 import argparse
@@ -51,7 +55,7 @@ def _zeros(name, shape, dtype=np.float32):
     return tensor
 
 
-def create_decoder(output_dir):
+def create_decoder(output_dir, deferred=False):
     inputs = [
         helper.make_tensor_value_info("input_ids", TensorProto.INT32, ["batch_size", "sequence_length"]),
         helper.make_tensor_value_info("attention_mask", TensorProto.INT64, ["batch_size", "total_sequence_length"]),
@@ -59,6 +63,8 @@ def create_decoder(output_dir):
         helper.make_tensor_value_info("state_update_capture_count", TensorProto.INT32, ["batch_size"]),
         helper.make_tensor_value_info("state_update_active", TensorProto.INT32, [1]),
     ]
+    if deferred:
+        inputs.append(helper.make_tensor_value_info("state_update_pending_count", TensorProto.INT32, ["batch_size"]))
     outputs = [
         helper.make_tensor_value_info("logits", TensorProto.FLOAT, ["batch_size", "sequence_length", VOCAB_SIZE]),
     ]
@@ -86,6 +92,14 @@ def create_decoder(output_dir):
                     )
                 )
                 nodes.append(helper.make_node("Transpose", [in_name], [update_name], perm=[0, 2, 1]))
+                if deferred:
+                    inputs.append(
+                        helper.make_tensor_value_info(
+                            f"past_state_update.{layer}.conv_value",
+                            TensorProto.FLOAT,
+                            ["batch_size", STATE_UPDATE_CAPACITY, row_dims[0]],
+                        )
+                    )
                 continue
 
             decay_name = f"state_update.{layer}.recurrent_decay"
@@ -96,6 +110,12 @@ def create_decoder(output_dir):
             outputs.append(
                 helper.make_tensor_value_info(capsule_name, TensorProto.FLOAT, ["batch_size", capsule_width])
             )
+            if deferred:
+                inputs.append(
+                    helper.make_tensor_value_info(
+                        f"past_state_update.{layer}.recurrent_capsule", TensorProto.FLOAT, ["batch_size", capsule_width]
+                    )
+                )
             decay_base = f"{decay_name}/base"
             key_base = f"{key_name}/base"
             delta_base = f"{delta_name}/base"
@@ -159,7 +179,7 @@ def create_decoder(output_dir):
     print(f"  Saved decoder -> {path}")
 
 
-def create_config(output_dir):
+def create_config(output_dir, deferred=False):
     config = {
         "model": {
             "type": "gpt2",
@@ -216,6 +236,14 @@ def create_config(output_dir):
         },
         "search": {"max_length": CONTEXT_LENGTH, "do_sample": False},
     }
+    if deferred:
+        config["model"]["decoder"]["inputs"].update(
+            {
+                "state_update_pending_count": "state_update_pending_count",
+                "past_state_update_conv_value_names": "past_state_update.%d.conv_value",
+                "past_state_update_recurrent_capsule_names": "past_state_update.%d.recurrent_capsule",
+            }
+        )
     path = os.path.join(output_dir, "genai_config.json")
     with open(path, "w") as f:
         json.dump(config, f, indent=2)
@@ -224,16 +252,17 @@ def create_config(output_dir):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument(
-        "--output_dir",
-        default=os.path.join(os.path.dirname(__file__), "..", "..", "models", "engine", "synthetic-hybrid"),
-    )
+    parser.add_argument("--output_dir", default=None)
+    parser.add_argument("--deferred", action="store_true", help="Also declare the deferred state-update inputs.")
     args = parser.parse_args()
-    output_dir = os.path.normpath(args.output_dir)
+    default_name = "synthetic-hybrid-deferred" if args.deferred else "synthetic-hybrid"
+    output_dir = os.path.normpath(
+        args.output_dir or os.path.join(os.path.dirname(__file__), "..", "..", "models", "engine", default_name)
+    )
     os.makedirs(output_dir, exist_ok=True)
     print(f"Creating synthetic hybrid engine test model in {output_dir}")
-    create_decoder(output_dir)
-    create_config(output_dir)
+    create_decoder(output_dir, args.deferred)
+    create_config(output_dir, args.deferred)
     print("Done!")
 
 

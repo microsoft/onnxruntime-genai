@@ -660,6 +660,17 @@ def make_paged_calibration_feeds(
         feeds["state_update_capture_count"] = np.asarray([0], dtype=_numpy_dtype(input_metas["state_update_capture_count"].type))
     if "state_update_active" in input_metas:
         feeds["state_update_active"] = np.asarray([0], dtype=_numpy_dtype(input_metas["state_update_active"].type))
+    if "state_update_pending_count" in input_metas:
+        # No pending transitions: the deferred-commit inputs are then never read.
+        feeds["state_update_pending_count"] = np.asarray(
+            [0], dtype=_numpy_dtype(input_metas["state_update_pending_count"].type)
+        )
+        for name, meta in input_metas.items():
+            if name.startswith("past_state_update."):
+                feeds[name] = np.zeros(
+                    tuple(1 if not isinstance(dim, int) else dim for dim in meta.shape),
+                    dtype=_numpy_dtype(meta.type),
+                )
     if "position_ids" in input_metas:
         meta = input_metas["position_ids"]
         positions = np.arange(seq_len, dtype=_numpy_dtype(meta.type))
@@ -943,6 +954,8 @@ def _calibrate_kv_scales(
         supported_inputs.update({
             "block_table", "block_table_windowed", "cumulative_sequence_lengths", "past_sequence_lengths",
             "attention_metadata", "logits_indices", "state_update_capture_count", "state_update_active",
+            "state_update_pending_count",
+            *(name for name in input_metas if name.startswith("past_state_update.")),
         })
     rope_context_input = sess.get_modelmeta().custom_metadata_map.get("com.microsoft.genai.rope_context_length_input")
     if rope_context_input is not None:
