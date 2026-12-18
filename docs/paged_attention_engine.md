@@ -1075,8 +1075,9 @@ tree in a single target pass. UBTree verification is enabled either when `Reques
 stages an explicit tree (`tokens`, topological `parent_ids` with root `-1` at node `0`, positive
 child `depths`, and optional per-node `TargetTokenSelection` distributions for sampled ratio
 verification) or automatically when `model.dflash2.tree_budget > 0` builds a top-scoring supertree
-from the DFlash 2 candidate lattice. Greedy turns and sampled turns in `greedy_path` mode use
-a deterministic tree from `BuildUbTreeProposal`. Sampled turns in `lattice` mode use
+from the DFlash 2 candidate lattice. The tree ranks paths by accumulating conditional log
+probabilities, normalizing each predecessor's selector row before scoring. Greedy turns and sampled
+turns in `greedy_path` mode use a deterministic tree from `BuildUbTreeProposal`. Sampled turns in `lattice` mode use
 `SampleUbTreeProposal` for a stochastic tree when sampled UBTree proposals are enabled.
 These are tree proposal modes, distinct from the linear DFlash 2 paths below.
 

@@ -334,10 +334,12 @@ def _write_target_package(
     profiles: list[dict] | None = None,
     model_extra: dict | None = None,
     asymmetric: bool = False,
+    aux_name: str = "aux_hidden_states",
+    data_name: str = "weights/model-00001-of-00001.data",
 ) -> dict:
     """Write a tree-verification target package whose sidecars use shard-style names in subdirectories."""
     rng = np.random.default_rng(0)
-    (pkg / "weights").mkdir(parents=True)
+    (pkg / data_name).parent.mkdir(parents=True)
     (pkg / "embeds").mkdir()
     if head == "nbits":
         head_inputs = ["lm_head.MatMul.weight_Q4", "lm_head.MatMul.weight_scales"]
@@ -378,10 +380,9 @@ def _write_target_package(
             packed_type=3,
         )
     tree_nodes = _tree_nodes()
-    data_name = "weights/model-00001-of-00001.data"
     for index, (name, dtype) in enumerate(decoders):
         if index == 0:
-            nodes = [*tree_nodes, helper.make_node("Identity", ["x"], ["aux_hidden_states"]), head_node]
+            nodes = [*tree_nodes, helper.make_node("Identity", ["x"], [aux_name]), head_node]
             initializers = [_tensor(key, value) for key, value in head_tensors.items()]
             initializers.append(_tensor("model.layers.0.weight", rng.standard_normal((8,)).astype(np.float32)))
             model = _make_model(
@@ -392,7 +393,7 @@ def _write_target_package(
                 ],
                 [
                     *(helper.make_tensor_value_info(n.output[0], TensorProto.FLOAT16, None) for n in tree_nodes),
-                    helper.make_tensor_value_info("aux_hidden_states", dtype, ["num_tokens", HIDDEN_SIZE]),
+                    helper.make_tensor_value_info(aux_name, dtype, ["num_tokens", HIDDEN_SIZE]),
                     helper.make_tensor_value_info("logits", dtype, ["num_tokens", VOCAB_SIZE]),
                 ],
                 initializers,
@@ -419,7 +420,7 @@ def _write_target_package(
             "decoder": {
                 "filename": decoders[0][0],
                 "inputs": {"tree_parent_ids": "tree_parent_ids"},
-                "outputs": {"aux_hidden_states": "aux_hidden_states"},
+                "outputs": {"aux_hidden_states": aux_name},
                 "state_update_capacity": 32,
                 "state_groups": [{"kind": "paged_kv"}, {"state_update": {"capacity": 32}}],
                 "shared_initializers": [
@@ -446,11 +447,21 @@ def _assert_self_contained(path: Path) -> None:
     assert locations == {f"{path.name}.data"}
 
 
-def test_int4_package_adopts_lm_head_from_config_named_graphs(tmp_path) -> None:
+@pytest.mark.parametrize(
+    ("aux_name", "data_name"),
+    [
+        ("aux_hidden_states", "weights/model-00001-of-00001.data"),
+        ("custom_aux_hidden_states", "weights/model-00001-of-00001.data"),
+        ("aux_hidden_states", "_tmp_cache/weights.bin"),
+    ],
+)
+def test_int4_package_adopts_lm_head_from_config_named_graphs(tmp_path, aux_name, data_name) -> None:
     draft_dir, target_dir, embed_w = _write_checkpoints(tmp_path)
     src = tmp_path / "src"
     tensors = _write_target_package(
         src,
+        aux_name=aux_name,
+        data_name=data_name,
         profiles=[
             _tier("24-to-less-than-32-gib", 24 * GIB, 32 * GIB - 1),
             _tier(
@@ -469,14 +480,14 @@ def test_int4_package_adopts_lm_head_from_config_named_graphs(tmp_path) -> None:
     target = inspect_target_package(src)
     assert target.page_size == 16
     assert target.sidecars == {
-        "model.onnx": ["weights/model-00001-of-00001.data"],
+        "model.onnx": [data_name],
         "embedding.onnx": ["embeds/table.bin"],
     }
 
     dst = tmp_path / "dst"
     build_package(target, dst, draft_dir, target_dir, embed_w, INT4_VARIANT)
 
-    assert (dst / "weights" / "model-00001-of-00001.data").is_file()
+    assert (dst / data_name).read_bytes() == (src / data_name).read_bytes()
     assert (dst / "embeds" / "table.bin").is_file()
     cfg = json.loads((dst / "genai_config.json").read_text(encoding="utf-8"))
     assert "mtp" not in cfg["model"]
@@ -484,6 +495,7 @@ def test_int4_package_adopts_lm_head_from_config_named_graphs(tmp_path) -> None:
     dflash2 = cfg["model"]["dflash2"]
     assert dflash2["filename"] == "ubtree.onnx"
     assert dflash2["is_ubtree"] is True
+    assert dflash2["main_aux_hidden_states"] == aux_name
     assert (dflash2["block_size"], dflash2["num_hidden_layers"], dflash2["selector_top_k"]) == (4, 1, 8)
     assert dflash2["aux_hidden_state_layers"] == [2, 4]
     assert dflash2["tree_budget"] == dflash2["tree_budget_multibatch"] == 7
@@ -500,7 +512,7 @@ def test_int4_package_adopts_lm_head_from_config_named_graphs(tmp_path) -> None:
     shared = [r for r in dflash2["shared_initializers"] if r["name"].startswith("lm_head.")]
     assert {r["name"] for r in shared} == {"lm_head.MatMul.weight_Q4", "lm_head.MatMul.weight_scales"}
     for record in shared:
-        assert record["data_file"] == "weights/model-00001-of-00001.data"
+        assert record["data_file"] == data_name
         assert _shared_bytes(dst, record) == tensors[record["name"]].tobytes()
     assert [r["name"] for r in cfg["model"]["decoder"]["shared_initializers"]] == [
         r["name"] for r in dflash2["shared_initializers"]
@@ -859,6 +871,15 @@ def test_batch4_tier_auto_selects_on_32_gib_devices() -> None:
         insert_memory_tier([_tier("inner", 31 * GIB, 33 * GIB)], copy.deepcopy(batch4), {})
     with pytest.raises(ValueError, match="cannot make room"):
         insert_memory_tier([_tier("outer", 16 * GIB, 64 * GIB)], copy.deepcopy(batch4), {})
+
+
+def test_batch4_tier_rejects_clipping_device_type_coverage() -> None:
+    unrestricted = _tier("24-to-less-than-32-gib", 24 * GIB, 32 * GIB - 1)
+    del unrestricted["eligibility"]["is_integrated"]
+    profiles = [unrestricted]
+    with pytest.raises(ValueError, match="24-to-less-than-32-gib.*is_integrated"):
+        insert_memory_tier(profiles, _tier(BATCH4_PROFILE_ID, 30 * GIB, 34 * GIB - 1), {})
+    assert _matching_profiles(profiles, 31 * GIB, integrated=True) == ["24-to-less-than-32-gib"]
 
 
 def test_link_onnx_with_external_data_copies_sidecars(tmp_path) -> None:
