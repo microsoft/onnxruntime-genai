@@ -1114,13 +1114,15 @@ void Qwen4GraphEngine::Initialize(bool is_session_recreation) {
   ctx_a_ = PlaneBuffer(plane_, static_cast<size_t>(max_batch_) * kFoldCtxAWords * sizeof(int64_t), stream_);
   ctx_b_ = PlaneBuffer(plane_, static_cast<size_t>(max_batch_) * 2 * sizeof(int64_t), stream_);
   if (fold_) BuildHeadState();  // the fold model binds the head state
-  ple_staged_ = Qwen4PleTableIsStaged();
-  BuildTarget();
-  ConfigureActiveVerifyRows();
   const auto ple_start = Clock::now();
   const std::filesystem::path model_root{model_.config_->config_path.string()};
-  ple_ = std::make_unique<Qwen4PleTable>(plane_, model_root / q.ple_table, model_root, capacity_, ple_staged_);
+  bool automatic_pin = false;
+  const bool staged = Qwen4PleTableIsStaged(&automatic_pin);
+  ple_ = Qwen4PleTable::Load(plane_, model_root / q.ple_table, model_root, capacity_, staged, automatic_pin);
   ple_register_seconds = SecondsSince(ple_start);
+  ple_staged_ = (ple_->params.pad_ & QWEN4_PLANE_PLE_STAGED) != 0;
+  BuildTarget();
+  ConfigureActiveVerifyRows();
   params_dev_ = PlaneBuffer(plane_, sizeof(Qwen4PleParams), stream_);
   plane_.Check(plane_.memcpy_h2d(params_dev_.data(), &ple_->params, sizeof(Qwen4PleParams), stream_), "PLE params");
   SyncStream();  // ple_->params stays alive; the copy above is complete once the stream drains
