@@ -122,7 +122,8 @@ jobs:
         run: |
           docker run --rm \
           --volume $GITHUB_WORKSPACE:/onnxruntime_src \
-          -w /onnxruntime_src ort_genai_linux_arm64_gha bash -c "LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/onnxruntime_src/ort/lib/ /onnxruntime_src/build/cpu/Release/unit_tests"
+          -w /onnxruntime_src ort_genai_linux_arm64_gha bash -c \
+            'set -e && export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}/onnxruntime_src/ort/lib" && /onnxruntime_src/build/cpu/Release/unit_tests && /onnxruntime_src/build/cpu/Release/engine_unit_tests --gtest_filter=MarianShortlistTests.*'
 
       - name: Docker -- Install Python Wheel and Run Python Tests
         run: |
