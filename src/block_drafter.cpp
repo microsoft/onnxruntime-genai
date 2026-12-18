@@ -47,7 +47,7 @@ float Dflash2GammaOverride() {
   if (gamma) return *gamma;
 
   // Publish the fallback before invoking user callbacks, which may re-enter the drafter.
-  static std::atomic_flag warned{};
+  static std::atomic_flag warned = ATOMIC_FLAG_INIT;
   if (g_log.enabled && g_log.warning && !warned.test_and_set(std::memory_order_relaxed)) {
     try {
       Log("warning", "Could not read ORTGENAI_DFLASH2_ADAPTIVE_GAMMA; using the default DFlash2 gamma.");
