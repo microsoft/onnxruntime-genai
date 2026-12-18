@@ -632,6 +632,23 @@ struct OgaGenerator : OgaAbstract {
     OgaCheckResult(OgaGenerator_AppendTokenSequences(this, &sequences));
   }
 
+  // Opt-in exact per-sequence valid lengths for real BOS/EOS tokens that share pad_token_id.
+  // Supported in C (OgaGenerator_AppendTokenSequencesWithLengths) and C++ (this overload).
+  void AppendTokenSequences(const OgaSequences& sequences,
+                            const size_t* valid_lengths,
+                            size_t valid_lengths_count) {
+    OgaCheckResult(OgaGenerator_AppendTokenSequencesWithLengths(
+        this, &sequences, valid_lengths, valid_lengths_count));
+  }
+
+#if OGA_USE_SPAN
+  void AppendTokenSequences(const OgaSequences& sequences,
+                            std::span<const size_t> valid_lengths) {
+    OgaCheckResult(OgaGenerator_AppendTokenSequencesWithLengths(
+        this, &sequences, valid_lengths.data(), valid_lengths.size()));
+  }
+#endif
+
   void AppendTokens(const int32_t* input_ids, size_t input_ids_count) {
     OgaCheckResult(OgaGenerator_AppendTokens(this, input_ids, input_ids_count));
   }
@@ -1258,12 +1275,19 @@ struct OgaTurnOptions : OgaAbstract {
   void SetGuidance(const char* type, const char* data) {
     OgaCheckResult(OgaTurnOptionsSetGuidance(this, type, data));
   }
+  /** Lets the whole-turn grammar append the tokens it forces instead of sampling them. Off by
+   *  default: token IDs, random-number use and later values inside and after the grammar may
+   *  differ, and other requests' token gaps may grow. See OgaTurnOptionsSetGuidanceFastForward. */
+  void SetGuidanceFastForward(bool enable) {
+    OgaCheckResult(OgaTurnOptionsSetGuidanceFastForward(this, enable));
+  }
   /** Copies a Lark grammar for the body between distinct opening and closing token IDs.
    *  Cannot be combined with whole-turn guidance; ClearGuidance or Reset switches modes. */
   void SetDelimitedGuidance(int32_t opening_token, int32_t closing_token, const char* grammar) {
     OgaCheckResult(OgaTurnOptionsSetDelimitedGuidance(this, opening_token, closing_token, grammar));
   }
-  /** Removes whole-turn or delimited guidance, so the Turn is unguided. */
+  /** Removes whole-turn or delimited guidance, so the Turn is unguided, and turns off guidance
+   *  fast-forward. */
   void ClearGuidance() {
     OgaCheckResult(OgaTurnOptionsClearGuidance(this));
   }

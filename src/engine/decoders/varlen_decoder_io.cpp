@@ -996,7 +996,22 @@ void VarlenDecoderIO::PrepareLogitsIndices(
           throw std::runtime_error("Step plan order does not match logits batch order.");
         }
       }
-      valid_token_indices_ = GetSelectedLogitsIndices(*plan_);
+      if (logits_are_selected_ && graph_buffers_ == nullptr &&
+          model->p_device_inputs_->GetType() == DeviceType::CPU &&
+          plan_->requests.size() == 1 && plan_->requests.front().is_prefill &&
+          plan_->requests.front().draft_token_count == 0 &&
+          !scheduled_requests[0]->IsChunkComplete()) {
+        const auto& decoder = model->config_->model.decoder;
+        if (decoder.allow_zero_selected_logits) {
+          const auto indices_shape = model->session_info_.GetInputShape(decoder.inputs.logits_indices);
+          const auto logits_shape = model->session_info_.GetOutputShape(decoder.outputs.logits);
+          skip_prefill_logits_ = indices_shape.size() == 1 && indices_shape[0] < 0 &&
+                                 logits_shape.size() == 2 && logits_shape[0] < 0;
+        }
+      }
+      if (!skip_prefill_logits_) {
+        valid_token_indices_ = GetSelectedLogitsIndices(*plan_);
+      }
     } else {
       valid_token_indices_.reserve(scheduled_requests.size());
       size_t running_length = 0;
@@ -1043,15 +1058,17 @@ void VarlenDecoderIO::PrepareLogitsIndices(
     indices = owned_indices.get();
   }
 
-  auto device_span = indices->GetDeviceSpan<int32_t>();
-  auto cpu_span = device_span.CpuSpan();
-  for (size_t i = 0; i < valid_token_indices_.size(); ++i) {
-    if (valid_token_indices_[i] > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
-      throw std::runtime_error("A selected logits row exceeds the int32 graph-input range.");
+  if (!valid_token_indices_.empty()) {
+    auto device_span = indices->GetDeviceSpan<int32_t>();
+    auto cpu_span = device_span.CpuSpan();
+    for (size_t i = 0; i < valid_token_indices_.size(); ++i) {
+      if (valid_token_indices_[i] > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+        throw std::runtime_error("A selected logits row exceeds the int32 graph-input range.");
+      }
+      cpu_span[i] = static_cast<int32_t>(valid_token_indices_[i]);
     }
-    cpu_span[i] = static_cast<int32_t>(valid_token_indices_[i]);
+    device_span.CopyCpuToDevice();
   }
-  device_span.CopyCpuToDevice();
   input_names_.push_back(name.c_str());
   inputs_.push_back(indices->GetOrtTensor());
   if (owned_indices) {
@@ -1148,6 +1165,10 @@ void VarlenDecoderIO::PrepareAuxHiddenStates(std::shared_ptr<DecoderOnly_Model> 
 }
 
 std::vector<DeviceSpan<float>> VarlenDecoderIO::ProcessLogits() {
+  if (skip_prefill_logits_) {
+    // Keep the request-indexed slot; an incomplete prefill never samples it.
+    return {DeviceSpan<float>{}};
+  }
   // The output shape is either [batch_size, vocab_size] or [num_tokens, vocab_size].
   const auto active_logits_shape = active_logits_->GetShape();
   const int64_t vocab_size = active_logits_shape[1];

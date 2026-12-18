@@ -1053,7 +1053,9 @@ must process all returned events before reusing the buffer.
 Draft rows are optional scheduler work. Admission first reserves one mandatory token for every
 selected request, then distributes remaining `max_scheduled_tokens` and cache capacity to drafts.
 If the optimistic draft width does not fit, the scheduler shortens or removes draft work without
-dropping another selected request's mandatory decode. Prefill never verifies drafts.
+dropping another selected request's mandatory decode, and gives the tokens it releases to chunk
+work. Prefill never verifies drafts. On a model with fixed recurrent state, a step with a selected
+prefill plans no drafts at all, and the tokens they would have used go to chunk work instead.
 
 A committed decode consumes the complete proposal, including drafts omitted by budgeting. A
 retryable rollback restores the request and leaves the proposal pending for retry. During commit,
@@ -1201,11 +1203,16 @@ If at least one request fits, the step is executable even when other requests we
 
 ### 4. Finalize the packed token layout
 
-After cache planning selects the batch, each decode keeps its one-token
-contribution. Every selected prefill also keeps its provisional token, then
-prefills expand in stable order while tokens remain. A prefill contribution is
-bounded by its remaining prompt, the model-configured `search.chunk_size` when present, and
-`max_scheduled_tokens`.
+After cache planning selects the batch, every selected request keeps its one-token contribution and
+decode rows add their drafts. The remaining tokens go to chunk work (prefill chunks and decode rows
+with unread guidance fast-forward tokens) in plan order, so earlier prompts finish prefill first.
+In a step with a fast-forward catch-up row, the row that has waited longest for spare tokens goes
+first instead: starting a turn counts as service, so new prompts queue behind waiting ones, and only
+the first row served and rows that read their whole chunk count as served; a row cut short keeps
+its place. A prefill chunk is bounded by its remaining prompt, the model-configured
+`search.chunk_size` when present, the cache's per-request query cap, and `max_scheduled_tokens`; a
+fast-forward row by its unread tokens and the same query cap and budget. In a step that verifies
+drafts, a fast-forward row reads one unread token.
 
 The scheduler recomputes cache targets and assigns each request:
 
@@ -1227,7 +1234,7 @@ Only the logits for the last input token of each request are used to sample its 
 the request's remaining tokens, then binds those counts before decoder input or
 chunk-completion logic reads the request.
 
-The scheduler also marks whether the step is eligible for CUDA graph capture. A capturable step must be past prefill and must give every request the same number of tokens. Prefill, chunked prefill, mixed prefill/decode, and steps whose requests carry different draft widths all run eagerly.
+The scheduler also marks whether the step is eligible for CUDA graph capture. A capturable step must be past prefill and give every request the same number of tokens: one, or one plus its drafts. Prefill, chunked prefill, mixed prefill/decode, rows reading several guidance fast-forward tokens, and steps whose requests carry different draft widths all run eagerly.
 
 ### 5. Reserve the complete cache transaction
 
@@ -1336,7 +1343,7 @@ For eligible decode shapes, the decoder may capture or replay a CUDA graph. Pref
 
 ### 10. Select logits and stage next tokens
 
-`VarlenDecoderIO::ProcessLogits()` uses each plan entry's `logits_row_index` to return one vocabulary-sized logits span per request.
+`VarlenDecoderIO::ProcessLogits()` uses each plan entry's `logits_row_index` to return one vocabulary-sized logits span per request. When `model.decoder.allow_zero_selected_logits` is enabled for a single-request eager intermediate prefill chunk (see [Prefill](#prefill)), it binds zero `logits_indices` rows and returns an empty placeholder span because incomplete prefill chunks are never sampled.
 
 `ScheduledRequests::GenerateNextTokensForTransaction()` then:
 
@@ -1440,9 +1447,29 @@ A guided turn does not accept speculative drafts, because a draft's proposals ar
 the grammar; the next unguided turn is draft-eligible again. Guidance and stop strings can be
 enabled together.
 
-Guidance fast-forward tokens are not supported by the Engine: each forced token would also need a
-corresponding model execution and paged KV-cache advancement inside the transaction. The Engine
-never enables them for a Request.
+`OgaTurnOptionsSetGuidanceFastForward` lets whole-turn guidance append the tokens its grammar forces
+after a sampled token. They pass the same stop-string, EOS, and length checks as sampled tokens; a
+forced EOS is not emitted, and `OgaEngineEventGetTerminalTokenId` reports it as for a sampled EOS. A
+step publishes at most `kMaxGeneratedTokensPerStep` tokens per Request, counting the sampled token;
+the rest of the forced span stays private to the Request, which publishes up to that many more of
+it, instead of sampling, on each later step that reads to its tail. The cap does not bound
+discovery: llguidance computes the whole span while committing the sampled token, limited only by
+its per-commit parser budget (`step_max_items`). The model reads published tokens on later steps
+(see [step 4](#4-finalize-the-packed-token-layout)), so the row plans no drafts; while a peer
+verifies drafts it reads one published token per step, so peers keep theirs. Rollback restores the
+private span together with the grammar cursor; a finished or canceled turn drops it and keeps
+everything already published. Fast-forward is off by default because forced token IDs follow the
+grammar's tokenization and draw no random numbers, and admission rejects it without whole-turn
+guidance or dynamic batching, or with a nonzero `no_repeat_ngram_size`, which forced tokens would
+bypass.
+
+Keeping peers' drafts does not make fast-forward latency-neutral for peers. The publication cap is
+per Request, not per batch: with N fast-forward turns in one step, their events, up to
+N × `kMaxGeneratedTokensPerStep`, can precede a peer's token, and a caller whose event buffer is
+smaller than that needs several `Run` calls to reach it (no model step runs while they drain). Steps
+that read several tokens also run eagerly. Fast-forward trades fewer model steps for that bounded
+extra delivery work and step cost, so enable it per workload after checking it against that
+workload's latency targets.
 
 ## Per-turn generation policy
 
@@ -2197,6 +2224,34 @@ Admitting a new prefill still reserves blocks for its whole prompt. Only the
 executed contribution advances committed slots. This prevents another request
 from taking the capacity needed to finish an admitted partial prefill.
 
+**Zero-row intermediate prefill logits (`model.decoder.allow_zero_selected_logits`).**
+`model.decoder.allow_zero_selected_logits` defaults to `false` (and is always
+cleared to `false` on projected MTP heads). Dynamic ONNX dimensions on
+`model.decoder.inputs.logits_indices` (`[num_selected]`) and `logits`
+(`[num_selected, vocab_size]`) do not by themselves prove that an exported graph
+and its target execution provider support a zero-row LM head: downstream gather,
+normalization, matmul, or EP lowering paths can reject zero-sized tensors or
+alter side-effecting state updates. When explicitly set to `true`,
+`VarlenDecoderIO` binds zero rows on `logits_indices` — skipping the vocabulary
+projection while still updating KV and fixed states — only when all of the
+following hold:
+
+- The decoder graph uses selected logits (`model.decoder.inputs.logits_indices`)
+  with a dynamic 1D `logits_indices` shape and a dynamic 2D `logits` row
+  dimension.
+- The step executes eagerly (not CUDA graph capture/replay) with CPU model
+  inputs (`DeviceType::CPU`).
+- The batch contains a single non-speculative request running an incomplete
+  prefill chunk (`is_prefill`, `draft_token_count == 0`, and `!IsChunkComplete()`).
+  Final prefill chunks, decode steps, and multi-request/mixed batches still
+  project selected logits normally.
+
+Before enabling `allow_zero_selected_logits` in a model package, packagers
+should run a multi-chunk prefill on the target execution provider(s) with the
+flag set to `false` and `true` and verify that both the final prefill chunk's
+logits and the resulting committed KV and fixed/recurrent state match without
+shape or kernel errors.
+
 ### Decode
 
 An active request normally contributes one token: the token sampled by its previous committed step.
@@ -2237,6 +2292,8 @@ A dynamic step is graph-capture eligible only when every selected request:
 
 - Is past prefill.
 - Contributes the same number of tokens as every other request in the step.
+- Reads one committed token, plus its drafts on a verify step: a row reading several guidance
+  fast-forward tokens needs one logits row, not one per token.
 
 That second condition is what a single captured graph can describe: one token per request for plain
 decode, or `1 + drafts` for a speculative verify step whose requests all carry the same draft width.
@@ -2460,9 +2517,12 @@ The current ordering policy is:
 
 1. Consider decodes first, preserving their resident order.
 2. Consider prefills afterward, preserving resident order and then scheduler-pool order.
-3. Give every feasible selected row one token before expanding selected prefills in stable order.
+3. Give every feasible selected row one token, then decode rows their drafts.
+4. Share the remaining tokens among selected prefills in selection order. In a step with a
+   fast-forward catch-up row, prefills and catch-up rows share them instead, the one that has
+   waited longest since its turn started or it was last served first.
 
-Requests skipped because of token, row, or temporary cache capacity remain pending for a later step. Phase 1 does not rotate service or promote waiting prefills, so sustained decode demand can starve prefill work.
+Requests skipped because of token, row, or temporary cache capacity remain pending for a later step. Selection does not rotate or promote waiting prefills, so sustained decode demand can keep a prefill from being selected. In a step without a catch-up row, prompts take spare tokens in selection order: each reads one token per step until the prompts selected before it finish their prefill, so earlier prompts reach their first token sooner. Beside a catch-up row, a chunk-work row is served before every row that was served or started a turn after it last was, so neither new prompts nor fast-forward work can keep it waiting.
 
 If no request can run because of temporary capacity, `RunDynamic()` reports `CapacityDeferred` instead of returning `nullptr`. Returning `nullptr` would incorrectly tell the caller that no work remains.
 

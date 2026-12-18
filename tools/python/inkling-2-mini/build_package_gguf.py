@@ -1655,13 +1655,15 @@ def _is_within(path: Path, root: Path) -> bool:
 
 
 def is_recognized_package(path: Path) -> bool:
-    """True for a package written by the standalone or combined GGUF exporter."""
+    """True for a package written by the standalone or combined GGUF exporter or by the EXL3 exporter."""
     manifest = path / "package_manifest.json"
     if not manifest.is_file():
         return False
     try:
         data = json.loads(manifest.read_text(encoding="utf-8"))
-        return isinstance(data, dict) and ("variant" in data or data.get("format") == "inkling2_gguf_dflash2")
+        return isinstance(data, dict) and (
+            "variant" in data or data.get("format") in ("inkling2_gguf_dflash2", "inkling2_exl3_dflash2")
+        )
     except (OSError, ValueError):
         return False
 

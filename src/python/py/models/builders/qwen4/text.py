@@ -183,6 +183,10 @@ class Qwen4ExpTextModel(Qwen35MoETextModel):
         extra_options["exclude_embeds"] = not text_only
         extra_options.setdefault("filename", "model.onnx" if text_only else "text.onnx")
         super().__init__(config, io_dtype, onnx_dtype, ep, cache_dir, extra_options)
+        if extra_options.get("deferred_state_update", False) and (
+            config.ple_layer_ids or "indexed_attention" in self.layer_types
+        ):
+            raise ValueError("deferred_state_update does not support Qwen4 PLE or indexer state")
         if not hasattr(self, "context_length_attrs"):
             self.context_length_attrs = {"state_window": 0, "state_window_dims": []}
         self.use_cpu_embedding_gather = False

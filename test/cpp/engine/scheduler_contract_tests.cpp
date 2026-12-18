@@ -528,6 +528,45 @@ TEST_F(SchedulerContractTest, MediaPrefillUsesTheFurthestBudgetedBlockBoundary) 
   }
 }
 
+// When capacity planning drops a peer's draft, the prefill takes the freed token in a second budget
+// pass, which must still end the media prefill on a block boundary.
+TEST_F(SchedulerContractTest, MediaPrefillKeepsItsBlockBoundaryWhenADroppedDraftIsReshared) {
+  model_->config_->search.chunk_size = 0;
+  auto& config = *model_->config_->engine.dynamic_batching;
+  config.prefix_caching = true;
+  config.block_size = 16;
+  config.max_scheduled_tokens = 24;
+  auto cache = std::make_shared<RecordingCacheManager>(model_, 8);
+  cache->SetMaxDraftTokensPerStep(1);
+  DynamicBatchScheduler scheduler(model_, cache);
+  auto drafting = MakeDoublesEngine(model_, /*capacity=*/8, EosToken(*model_));
+  drafting.cache->SetMaxDraftTokensPerStep(1);
+  auto decode = CreateRequestWithPrompt(drafting.engine, Prompt(20));
+  MakeDecodeResident(scheduler, *cache, decode);
+  decode->SetDraftTokens(std::array<int32_t, 1>{5});
+
+  auto request = CreateRequestWithPrompt(assign_target_, std::vector<int32_t>(96, 4));
+  auto image = std::make_shared<MediaItem>();
+  image->rows = 96;
+  image->features = std::make_shared<Tensor>(GetDeviceInterface(DeviceType::CPU), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
+  request->ReserveMedia(1);
+  request->AppendMedia(std::array<MediaSpan, 1>{{{0, image}}});
+  request->StagePrefixAdoption(3);
+  request->CommitPrefixAdoption();
+  scheduler.AddRequest(request);
+
+  cache->DeferDraftedRequestsOnce();
+  StepPlan plan;
+  ASSERT_TRUE(scheduler.PlanStep(plan).executable);
+  ASSERT_EQ(plan.requests.size(), 2u);
+  for (const auto& entry : plan.requests) {
+    EXPECT_EQ(entry.draft_token_count, 0u);
+    // 24 tokens less the decode row's 1 would end the prefill at 26; the boundary is 16.
+    EXPECT_EQ(entry.unprocessed_token_count, entry.request == request ? 13u : 1u);
+  }
+  EXPECT_EQ(plan.token_count, 14u);
+}
+
 TEST_F(SchedulerContractTest, DisabledResolvedPrefixCachingDoesNotAlignMediaPrefills) {
   for (const bool windowed : {false, true}) {
     for (const size_t image_rows : {size_t{1}, size_t{7}}) {

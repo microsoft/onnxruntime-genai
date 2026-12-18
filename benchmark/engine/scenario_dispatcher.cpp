@@ -65,6 +65,7 @@ std::vector<ScenarioConfig> ParseScenarioConfigs(const nlohmann::json& root) {
       config.force_fixed_generation_length =
           e.value("force_fixed_generation_length", config.force_fixed_generation_length);
       config.require_speculation = e.value("require_speculation", config.require_speculation);
+      config.force_generation_tokens = e.value("force_generation_tokens", config.force_generation_tokens);
       configs.push_back(std::move(config));
     }
   } catch (const std::exception&) {

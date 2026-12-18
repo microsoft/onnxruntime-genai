@@ -70,6 +70,8 @@ struct CacheManager {
     Step();
   }
 
+  virtual void OnDecodeComplete() {}
+
   KeyValueCacheState* Cache() { return key_value_cache_state_.get(); };
 
   virtual void Deallocate(std::vector<std::shared_ptr<Request>>& requests) = 0;
@@ -132,6 +134,9 @@ struct CacheManager {
   // state is capped by its checkpoint window.
   virtual size_t MaxDraftTokensPerStep() const { return 0; }
   virtual bool PrefixCachingEnabled() const { return false; }
+  // True when a step with a prefill chunk cannot also verify drafts, because fixed recurrent state
+  // cannot checkpoint draft positions beside it. The scheduler then plans that step without drafts.
+  virtual bool PrefillDefersDrafts() const { return false; }
   virtual std::shared_ptr<const PrefixCacheMatch> MatchPrefix(const Request&) {
     return nullptr;
   }
@@ -189,6 +194,11 @@ struct StaticCacheManager : CacheManager {
 
   void Step() override;
 
+  void PrepareStep(const std::vector<std::shared_ptr<Request>>& requests,
+                   ExecutionContext& context) override;
+
+  void OnDecodeComplete() override;
+
   void Deallocate(std::vector<std::shared_ptr<Request>>& requests) override;
 
   void ValidateRewind(
@@ -201,6 +211,14 @@ struct StaticCacheManager : CacheManager {
 
   bool SupportsDynamicBatching() const override;
 
+  size_t MaxBatchSize() const override { return uses_windowed_kv_cache_ ? 1 : 4; }
+
+  size_t MaxStaticBatchSize() const override { return uses_windowed_kv_cache_ ? 1 : 0; }
+
+  size_t MaxStaticRequestLength() const override {
+    return uses_windowed_kv_cache_ ? static_cast<size_t>(model_->config_->model.context_length) : 0;
+  }
+
   std::vector<std::shared_ptr<Request>> AllocatedRequests() const override;
 
   bool IsResident(const std::shared_ptr<Request>& request) const override;
@@ -208,6 +226,9 @@ struct StaticCacheManager : CacheManager {
   size_t ResidentRequestCount() const override { return cache_allocated_requests_.size(); }
 
  private:
+  void PrepareStepForRequests(const std::vector<std::shared_ptr<Request>>& requests);
+
+  bool uses_windowed_kv_cache_{false};
   std::shared_ptr<GeneratorParams> params_;
   std::unique_ptr<KeyValueCache> key_value_cache_;
   std::vector<std::shared_ptr<Request>> cache_allocated_requests_;
@@ -275,6 +296,7 @@ struct PagedCacheManager : CacheManager {
 
   size_t MaxDraftTokensPerStep() const override;
   bool PrefixCachingEnabled() const override { return key_value_cache_->PrefixCachingEnabled(); }
+  bool PrefillDefersDrafts() const override { return fixed_state_pool_ != nullptr; }
   std::shared_ptr<const PrefixCacheMatch> MatchPrefix(
       const Request& request) override;
   void RecordDeferredPrefixMatches(size_t count) noexcept override {

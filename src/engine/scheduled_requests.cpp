@@ -20,11 +20,74 @@
 #include <numeric>
 #include <sstream>
 
+#if defined(__APPLE__) && defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 namespace Generators {
 
 ScheduledRequests::~ScheduledRequests() = default;
 ScheduledRequests::ScheduledRequests(ScheduledRequests&&) noexcept = default;
 ScheduledRequests& ScheduledRequests::operator=(ScheduledRequests&&) noexcept = default;
+
+int32_t HostVerificationArgMax(std::span<const float> scores) {
+  if (scores.empty()) {
+    return 0;
+  }
+#if defined(__APPLE__) && defined(__aarch64__)
+  if (scores.size() >= 16) {
+    // Keep the first maximum, including signed-zero ties, and match the scalar `best < x` NaN
+    // rules: if scores[0] is NaN then no subsequent comparison is true, so index 0 wins.
+    if (std::isnan(scores[0])) {
+      return 0;
+    }
+    const float32x4_t initial = vdupq_n_f32(scores[0]);
+    float32x4_t a = initial, b = initial, c = initial, d = initial;
+    const auto select_larger = [](float32x4_t best, const float* values) {
+      const auto next = vld1q_f32(values);
+      return vbslq_f32(vcgtq_f32(next, best), next, best);
+    };
+    const size_t vector_end = (scores.size() / 16) * 16;
+    for (size_t i = 0; i < vector_end; i += 16) {
+      a = select_larger(a, scores.data() + i);
+      b = select_larger(b, scores.data() + i + 4);
+      c = select_larger(c, scores.data() + i + 8);
+      d = select_larger(d, scores.data() + i + 12);
+    }
+    float maximum = vmaxnmvq_f32(vmaxnmq_f32(vmaxnmq_f32(a, b), vmaxnmq_f32(c, d)));
+    for (size_t i = vector_end; i < scores.size(); ++i) {
+      if (scores[i] > maximum) {
+        maximum = scores[i];
+      }
+    }
+    const float32x4_t broadcast = vdupq_n_f32(maximum);
+    for (size_t i = 0; i < vector_end; i += 4) {
+      const auto equal = vceqq_f32(vld1q_f32(scores.data() + i), broadcast);
+      if (vmaxvq_u32(equal) != 0) {
+        for (size_t lane = 0; lane < 4; ++lane) {
+          if (scores[i + lane] == maximum) {
+            return static_cast<int32_t>(i + lane);
+          }
+        }
+      }
+    }
+    return static_cast<int32_t>(
+        std::find(scores.begin() + static_cast<std::ptrdiff_t>(vector_end), scores.end(), maximum) -
+        scores.begin());
+  }
+#endif
+  // Explicit `best < x` scan rather than std::max_element so NaN inputs have well-defined
+  // behavior across all STL implementations (strict weak ordering is violated by NaN).
+  size_t best_index = 0;
+  float best_value = scores[0];
+  for (size_t i = 1; i < scores.size(); ++i) {
+    if (best_value < scores[i]) {
+      best_value = scores[i];
+      best_index = i;
+    }
+  }
+  return static_cast<int32_t>(best_index);
+}
 
 TargetTokenSelection BuildTopKTargetSelection(
     std::span<const int32_t> tokens, std::span<const float> scores,
@@ -384,8 +447,8 @@ std::vector<DeviceSpan<float>> ScheduledRequests::ProcessLogits() {
   }
 
   // A verify step gets one row per draft on top of the row that predicts the request's next token.
-  // The current contract keeps at least one row per request, including an incomplete prefill chunk
-  // whose row is not sampled. This could later be optimized by allowing zero rows for such chunks.
+  // Keep one slot per request, including an incomplete prefill chunk whose row is not sampled
+  // and may be represented by an empty span.
   size_t expected_rows = requests_.size();
   for (size_t draft_count : draft_token_counts_) {
     expected_rows += draft_count;
@@ -475,9 +538,7 @@ std::vector<DeviceSpan<float>> ScheduledRequests::SelectSampledRows(
       const auto row_values = rows_share_buffer
                                   ? verify_rows[row].CpuSpan()
                                   : verify_rows[row].CopyDeviceToCpu();
-      row_argmax[row] = static_cast<int32_t>(
-          std::max_element(row_values.begin(), row_values.end()) -
-          row_values.begin());
+      row_argmax[row] = HostVerificationArgMax(row_values);
     }
     verification_rows_downloaded = true;
   }
@@ -893,34 +954,37 @@ void ScheduledRequests::BeginTransaction() {
   transaction_uses_batched_sampler_ = PrepareBatchedSamplingPlan(true);
   checkpointed_sampler_states_.clear();
   try {
-    std::vector<size_t> greedy_drafted_rows;
+    std::vector<size_t> external_commit_rows;
     for (size_t i = 0; i < requests_.size(); ++i) {
       const auto& request = requests_[i];
       const bool uses_batched_sampler =
           transaction_uses_batched_sampler_ &&
           std::find(sampling_plan_->requests.begin(), sampling_plan_->requests.end(),
                     request.get()) != sampling_plan_->requests.end();
-      // A greedy drafted request selects its tokens from the verification argmax and commits them
-      // into a slot this transaction owns (bound below), so like a batched-sampled request its
-      // Search owns no RNG or next-token scratch worth checkpointing.
+      // A greedy drafted request selects its tokens from the verification argmax, and a request
+      // publishing forced tokens commits them without sampling. Either commits into a slot this
+      // transaction owns (bound below), so like a batched-sampled request its Search owns no RNG or
+      // next-token scratch worth checkpointing.
       const bool commits_external_tokens =
-          i < draft_token_counts_.size() && draft_token_counts_[i] != 0 &&
-          request->TurnPolicy().IsGreedy() && request->SupportsBatchedSampling();
+          request->SupportsBatchedSampling() &&
+          ((i < draft_token_counts_.size() && draft_token_counts_[i] != 0 &&
+            request->TurnPolicy().IsGreedy()) ||
+           request->PublishesForcedTokens());
       if (uses_batched_sampler || commits_external_tokens)
         request->SaveStateForExternalSamplingTransaction();
       else
         request->SaveStateForTransaction();
       ++transaction_checkpoint_count_;
       if (commits_external_tokens)
-        greedy_drafted_rows.push_back(i);
+        external_commit_rows.push_back(i);
     }
     // Such a Search may still be bound to a batched-sampler slot from an earlier step, which the
     // sampler now hands to another request. Give it a private slot before it commits any token.
-    if (!greedy_drafted_rows.empty()) {
-      auto slots = model_->p_device_->Allocate<int32_t>(greedy_drafted_rows.size());
-      for (size_t row = 0; row < greedy_drafted_rows.size(); ++row) {
-        if (!requests_[greedy_drafted_rows[row]]->BindNextTokensSlot(slots.subspan(row, 1)))
-          throw std::logic_error("A greedy drafted request lost batched-search support.");
+    if (!external_commit_rows.empty()) {
+      auto slots = model_->p_device_->Allocate<int32_t>(external_commit_rows.size());
+      for (size_t row = 0; row < external_commit_rows.size(); ++row) {
+        if (!requests_[external_commit_rows[row]]->BindNextTokensSlot(slots.subspan(row, 1)))
+          throw std::logic_error("A request committing its own tokens lost batched-search support.");
       }
     }
     // Drafts join the sequence only after every checkpoint exists, so an abort rewinds them for
@@ -1170,6 +1234,9 @@ void ScheduledRequests::GenerateNextTokensForTransaction(
       } else {
         results[i] = requests_[i]->ApplyLogitsForTransaction(logits[i], guidance_applied);
       }
+    } else if (requests_[i]->PublishesForcedTokens()) {
+      // The grammar already forced what follows, so this row's logits are not sampled.
+      results[i] = requests_[i]->StageForcedTokensForTransaction();
     }
   }
 }

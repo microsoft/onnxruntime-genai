@@ -137,6 +137,11 @@ ScenarioExecutionOutput DecodeBaselineScenario::Execute(const ScenarioConfig& co
       if (engineResources.uses_dynamic_batching) {
         turn_options.back()->SetSeed(kRandomSeed);
       }
+      // Suppress end-of-sequence until generation_tokens are produced; a request that stops earlier
+      // is incomplete and fails the run.
+      if (config.force_generation_tokens) {
+        turn_options.back()->SetMinGeneratedTokens(static_cast<uint64_t>(config.generation_tokens));
+      }
       requests.back()->BeginTurn(
           prompt_tokens->SequenceData(0), prompt_token_count,
           turn_options.back().get());
@@ -231,6 +236,9 @@ ScenarioExecutionOutput DecodeBaselineScenario::Execute(const ScenarioConfig& co
       const bool completed = actual_generated == static_cast<size_t>(config.generation_tokens);
       output.requests.push_back(
           {measured_run_index * config.concurrency + i, ttft_ms, Percentile(request_samples, 50.0), completed});
+      if (!request_samples.empty()) {
+        output.requests.back().tpot_ms = Mean(request_samples);
+      }
 
       const double decode_ms = std::accumulate(request_samples.begin(), request_samples.end(), 0.0);
       if (!request_samples.empty() && decode_ms <= 0.0) {
@@ -258,6 +266,7 @@ ScenarioExecutionOutput DecodeBaselineScenario::Execute(const ScenarioConfig& co
   output.ttft_p95_ms = Percentile(ttft_values, 95.0);
   output.inter_token_latency_p50_ms = Percentile(inter_token_latency_values, 50.0);
   output.inter_token_latency_p95_ms = Percentile(inter_token_latency_values, 95.0);
+  output.inter_token_latency_mean_ms = Mean(inter_token_latency_values);
   output.peak_device_memory_mb = BytesToMb(memory.PeakDeviceBytes());
   output.steady_state_device_memory_mb = BytesToMb(memory.SteadyStateDeviceBytes());
 
@@ -278,6 +287,7 @@ ScenarioExecutionOutput DecodeBaselineScenario::Execute(const ScenarioConfig& co
   std::cout << tag << "Execute complete: ttft_p50_ms=" << output.ttft_p50_ms
             << ", ttft_p95_ms=" << output.ttft_p95_ms
             << ", inter_token_latency_p50_ms=" << output.inter_token_latency_p50_ms
+            << ", inter_token_latency_mean_ms=" << output.inter_token_latency_mean_ms.value_or(0.0)
             << ", inter_token_latency_p95_ms=" << output.inter_token_latency_p95_ms
             << std::endl;
 

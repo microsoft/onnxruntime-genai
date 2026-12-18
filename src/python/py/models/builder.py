@@ -220,6 +220,7 @@ def check_extra_options(
         "enable_cuda_fpa_intb_gemm",
         "exclude_mtp",
         "use_device_allocator_for_initializers",
+        "deferred_state_update",
     ]
 
     for key in bools:
@@ -1072,7 +1073,7 @@ def get_args():
                     matmul_mixed_precision=last_matmul:int8,mixed_layers:int8,linear_attn:int4
                     Selectors:
                     - last_matmul = the last MatMul (e.g. /lm_head/MatMul), the single largest, output-sensitive weight.
-                    - mixed_layers = the most quantization-sensitive MatMuls (llama.cpp mixed strategy: first/last eighth of layers plus every third layer's qkv_proj/v_proj/down_proj).
+                    - mixed_layers = the most quantization-sensitive MatMuls (llama.cpp mixed strategy: first/last eighth of layers plus every third layer's qkv_proj/v_proj/down_proj, and conv in_proj/out_proj for LFM2/LFM3 conv layers).
                     - linear_attn = linear-attention projections and their MLPs (for hybrid attention models like Qwen3.5).
                     Quant types:
                     - 'int4'
@@ -1177,6 +1178,10 @@ def get_args():
                 state_update_capacity = Number of compact Qwen3.5/3.8 state updates to capture. Default is 0 (disabled).
                     Must be an integer from 0 through 8 and requires use_paged_attention=true. Engine compact
                     replay supports CPU, CUDA, and WebGPU; WebGPU stages partial-acceptance replay through CPU.
+                deferred_state_update = Let the next verify step commit the accepted prefix of the previous step's
+                    compact state updates (pending_state_update / pending_count inputs) instead of a separate
+                    replay pass. Default is false. Requires a nonzero state_update_capacity and the CUDA EP.
+                    A step can defer only when state_update_capacity is at least its draft count plus one.
                 state_window = Configure hybrid Qwen recurrent/conv state history. Default is 0 (disabled).
                     Must be a non-negative integer. For MTP verification, W must be at least num_speculative_tokens + 1.
                     GatedDeltaNet accepts 0 or 2..9. A nonzero window sets state_update_capacity=W-1;
@@ -1226,9 +1231,10 @@ def get_args():
                     With paged attention, eligible local layers use a ring of blocks while at least one full-context
                     layer remains. Without paged attention, supported execution providers use their windowed-cache
                     mode. Set to false to give every layer a full-length KV cache for comparison or compatibility.
-                    LFM3 has window-sized KV caches only in text exports for CPU and CUDA without paged attention or
-                    enable_cuda_graph; other exports keep full-length caches. An older onnxruntime-genai fails on
-                    LFM3 exports with window-sized caches on CUDA, and the WebGPU provider does not load them.
+                    LFM3 has window-sized KV caches only in text and LFM3-VL exports for CPU and CUDA without paged
+                    attention or enable_cuda_graph; other exports (including the LFM3-Audio and LFM3-Omni decoders
+                    with exclude_embeds) keep full-length caches. An older onnxruntime-genai fails on LFM3 exports
+                    with window-sized caches on CUDA, and the WebGPU provider does not load them.
                 gpu_utilization_factor = Fraction of available GPU memory used for the paged KV-cache. Default is 0.6.
                     Must be greater than 0 and at most 1.
                 max_batch_size = Maximum number of requests in a dynamic batch. Default is 100.

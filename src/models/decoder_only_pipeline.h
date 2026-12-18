@@ -63,6 +63,7 @@ struct DecoderOnlyPipelineState : State {
   DecoderOnlyPipelineState& operator=(const DecoderOnlyPipelineState&) = delete;
 
   void SetExtraInputs(const std::vector<ExtraInput>& extra_inputs) override;
+  bool SupportsExplicitPrefillLengths() const override;
 
   DeviceSpan<float> Run(int total_length, DeviceSpan<int32_t>& next_tokens,
                         DeviceSpan<int32_t> next_indices) override;
@@ -70,7 +71,8 @@ struct DecoderOnlyPipelineState : State {
   OrtValue* GetOutput(const char* name) override;
 
   void RunPipeline(int total_length, DeviceSpan<int32_t>& next_tokens,
-                   DeviceSpan<int32_t> next_indices, bool is_last_chunk);
+                   DeviceSpan<int32_t> next_indices, bool run_lm_head,
+                   size_t post_chunk_kv_width);
 
  protected:
   // Virtual hook called before a pipeline stage gathers its inputs.
@@ -87,10 +89,8 @@ struct DecoderOnlyPipelineState : State {
   std::unique_ptr<InputIDs> input_ids_;  // Made protected for derived class access
 
  private:
-  void UpdateKeyValueCache(DeviceSpan<int32_t> beam_indices, int total_length);
-
-  void UpdateInputsOutputs(DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> next_indices,
-                           int total_length);
+  bool CanSkipLmHeadStage(size_t stage_id) const;
+  void WaitForPendingKeyValueCacheUpdates();
 
   const DecoderOnlyPipelineModel& model_;
   std::vector<std::unique_ptr<IntermediatePipelineState>> pipeline_states_;

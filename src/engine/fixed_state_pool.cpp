@@ -5,12 +5,17 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <exception>
 #include <limits>
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
 #include <utility>
+
+#if defined(__APPLE__) && defined(__aarch64__)
+#include <dispatch/dispatch.h>
+#endif
 
 #include "generator/generators.h"
 #include "../models/model.h"
@@ -23,6 +28,19 @@ namespace Generators {
 namespace {
 
 using StateGroupKind = Config::Model::Decoder::StateGroupKind;
+
+constexpr size_t kMinParallelCpuReplayDescriptors = 16;
+
+#if defined(__APPLE__) && defined(__aarch64__)
+struct DispatchGroupGuard {
+  dispatch_group_t group{};
+  ~DispatchGroupGuard() {
+    if (group) {
+      dispatch_release(group);
+    }
+  }
+};
+#endif
 
 class FixedStateCheckpointCaptureError final
     : public std::exception,
@@ -117,6 +135,122 @@ void ValidateFixedStateUpdateElementSize(
   }
 }
 
+bool CanParallelizeFixedStateCpuReplay(
+    const DeviceInterface* device, std::span<const StateUpdateReplayDesc> descriptors) {
+  if (device != GetDeviceInterface(DeviceType::CPU) ||
+      descriptors.size() < kMinParallelCpuReplayDescriptors) {
+    return false;
+  }
+  struct ByteRange {
+    uintptr_t begin;
+    uintptr_t end;
+  };
+  const auto to_byte_range = [](const auto& device_span, ByteRange& out) -> bool {
+    if (!device_span.BackingBuffer() || device_span.empty()) {
+      return false;
+    }
+    const auto span = device_span.Span();
+    if (span.data() == nullptr || span.empty()) {
+      return false;
+    }
+    const auto begin = reinterpret_cast<uintptr_t>(span.data());
+    const auto size = span.size();
+    if (size > std::numeric_limits<uintptr_t>::max() - begin) {
+      return false;
+    }
+    out = ByteRange{begin, begin + size};
+    return true;
+  };
+  std::vector<ByteRange> destinations;
+  destinations.reserve(descriptors.size());
+  for (const auto& desc : descriptors) {
+    if (desc.kind != StateUpdateReplayKind::GatedDeltaNet &&
+        desc.kind != StateUpdateReplayKind::CausalConv) {
+      return false;
+    }
+    ByteRange destination{};
+    if (!to_byte_range(desc.destination_state, destination)) {
+      return false;
+    }
+    destinations.push_back(destination);
+  }
+  std::sort(destinations.begin(), destinations.end(),
+            [](const ByteRange& left, const ByteRange& right) {
+              return left.begin < right.begin;
+            });
+  for (size_t i = 1; i < destinations.size(); ++i) {
+    if (destinations[i].begin < destinations[i - 1].end) {
+      return false;
+    }
+  }
+  const auto overlaps_destination = [&](const ByteRange& read) {
+    const auto it = std::upper_bound(
+        destinations.begin(), destinations.end(), read.begin,
+        [](uintptr_t read_begin, const ByteRange& dst) { return read_begin < dst.end; });
+    return it != destinations.end() && it->begin < read.end;
+  };
+  const auto check_read_span = [&](const DeviceSpan<const uint8_t>& read_span) {
+    ByteRange read{};
+    return to_byte_range(read_span, read) && !overlaps_destination(read);
+  };
+  for (const auto& desc : descriptors) {
+    if (!check_read_span(desc.source_state)) {
+      return false;
+    }
+    if (desc.kind == StateUpdateReplayKind::CausalConv) {
+      if (!check_read_span(desc.value)) {
+        return false;
+      }
+    } else {
+      if (!check_read_span(desc.decay) || !check_read_span(desc.key) ||
+          !check_read_span(desc.delta)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+void ExecuteFixedStateCpuReplay(
+    DeviceInterface& device, std::span<const StateUpdateReplayDesc> descriptors) {
+  if (descriptors.empty()) {
+    return;
+  }
+#if defined(__APPLE__) && defined(__aarch64__)
+  if (CanParallelizeFixedStateCpuReplay(&device, descriptors)) {
+    // CanParallelizeFixedStateCpuReplay verified that every descriptor is GatedDeltaNet or
+    // CausalConv on CPU with pairwise-disjoint destination spans and no destination/read overlap.
+    constexpr size_t kWorkers = 8;
+    struct ParallelReplay {
+      DeviceInterface& device;
+      std::span<const StateUpdateReplayDesc> descriptors;
+      std::array<std::exception_ptr, kWorkers> errors;
+    } replay{device, descriptors, {}};
+    dispatch_apply_f(
+        kWorkers, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &replay,
+        [](void* context, size_t worker) {
+          auto& work = *static_cast<ParallelReplay*>(context);
+          try {
+            // Stride across descriptors so heavy GatedDeltaNet layers (often grouped
+            // after lightweight CausalConv layers) spread evenly across all workers.
+            for (size_t i = worker; i < work.descriptors.size(); i += kWorkers) {
+              work.device.ReplayStateUpdates(work.descriptors.data() + i, 1);
+            }
+          } catch (...) {
+            work.errors[worker] = std::current_exception();
+          }
+        });
+    for (const auto& error : replay.errors) {
+      if (error) {
+        std::rethrow_exception(error);
+      }
+    }
+    return;
+  }
+#endif
+  device.ReplayStateUpdates(descriptors.data(), descriptors.size());
+}
+
 FixedStateGeometry ValidateFixedStateGeometry(std::string_view input_name,
                                               ONNXTensorElementDataType input_type,
                                               std::span<const int64_t> input_shape,
@@ -203,6 +337,8 @@ struct FixedStateReservationViews {
   std::unique_ptr<OrtValue> state_update_capture_count;
   std::unique_ptr<OrtValue> state_update_active;
   std::vector<StateUpdateTensors> state_update_tensors;
+  std::unique_ptr<OrtValue> pending_count;
+  std::vector<StateUpdateTensors> pending_tensors;
   // The views own the binding name strings, and every reservation holds its views, so accessors
   // stay valid even after the pool is destroyed; FixedStateBinding::input_name/output_name point
   // into these.
@@ -212,6 +348,9 @@ struct FixedStateReservationViews {
   std::string state_update_active_name;
   std::vector<std::string> state_update_value_names;
   std::vector<std::string> state_update_capsule_names;
+  std::string pending_count_name;
+  std::vector<std::string> pending_value_names;
+  std::vector<std::string> pending_capsule_names;
   std::vector<FixedStateBinding> bindings;
   size_t staging_bytes{};
 };
@@ -225,6 +364,9 @@ struct FixedStateReservation::Storage {
   std::vector<size_t> capture_counts;
   std::vector<size_t> commit_step_tokens;
   std::vector<size_t> commit_kept_tokens;
+  // Rows whose operators capture every step token and leave the accepted ones pending for the next
+  // step instead of being replayed at commit.
+  std::vector<char> deferred;
   std::shared_ptr<FixedStateReservationViews> views;
   bool captures_state_updates{};
   bool uses_direct_bindings{};
@@ -277,6 +419,12 @@ struct FixedStatePool::Impl {
     std::shared_ptr<OrtValue> output_staging;
     std::shared_ptr<OrtValue> state_update_value_staging;
     std::shared_ptr<OrtValue> state_update_capsule_staging;
+    // Deferred-update inputs and their per-slot double-buffered storage. Bank b holds the pending
+    // transitions of the state stored in state bank b.
+    std::string pending_value_name;
+    std::string pending_capsule_name;
+    std::array<std::shared_ptr<OrtValue>, 2> pending_value_banks;
+    std::array<std::shared_ptr<OrtValue>, 2> pending_capsule_banks;
   };
 
   struct Slot {
@@ -286,6 +434,8 @@ struct FixedStatePool::Impl {
     uint64_t committed_tokens{};
     uint64_t reservation_id{};
     uint8_t active_bank{};  // Which persistent bank currently holds this slot's visible state.
+    // Transitions captured in pending bank `active_bank` that the committed state still lacks.
+    uint32_t pending_count{};
     FixedStateSlotOwnership ownership{FixedStateSlotOwnership::Free};
   };
 
@@ -326,7 +476,15 @@ struct FixedStatePool::Impl {
     }
   }
 
+  void EnsureNotReplaying() const {
+    if (replay_in_flight) {
+      throw std::logic_error(
+          "Fixed state pool cannot be accessed while overlapped replay is in flight.");
+    }
+  }
+
   void EnsureIdle() const {
+    EnsureNotReplaying();
     if (active_reservation_id != 0) {
       throw std::logic_error(
           "Fixed state pool already has a live reservation.");
@@ -414,25 +572,156 @@ struct FixedStatePool::Impl {
     destination.CopyFrom(source);
   }
 
+  void ExecuteReplay(std::span<const StateUpdateReplayDesc> descriptors) const {
+    ExecuteFixedStateCpuReplay(*device, descriptors);
+  }
+
   // Launches the compact-update replay the last PrepareCommit deferred. Replay only rewrites the
   // banks that commit published, and every later reader of a bank (the next reservation's bindings,
   // gathers, normalization, and checkpoint copies) is issued behind this launch on the same stream.
   // Deferring it from PrepareCommit to the next pool operation lets it run while the host prepares
   // the next step instead of stalling the host right after the verify pass.
   void FlushDeferredReplay() {
+    EnsureNotReplaying();
     if (deferred_replay.empty()) {
       return;
     }
+    auto pending = std::move(deferred_replay);
+    deferred_replay.clear();
     try {
-      device->ReplayStateUpdates(deferred_replay.data(), deferred_replay.size());
+      ExecuteReplay(pending);
     } catch (...) {
       // The replayed banks were already published, so a failed launch leaves visible state
       // unwritten.
-      deferred_replay.clear();
       healthy = false;
       throw;
     }
-    deferred_replay.clear();
+  }
+
+  void ReplayAlongsideDraft(const std::function<void()>& draft) {
+    EnsureNotReplaying();
+    struct ReplayInFlightGuard {
+      bool& flag;
+      ~ReplayInFlightGuard() { flag = false; }
+    };
+    replay_in_flight = true;
+    ReplayInFlightGuard in_flight_guard{replay_in_flight};
+#if defined(__APPLE__) && defined(__aarch64__)
+    if (CanParallelizeFixedStateCpuReplay(device, deferred_replay)) {
+      if (DispatchGroupGuard group{dispatch_group_create()}; group.group) {
+        auto pending = std::move(deferred_replay);
+        deferred_replay.clear();
+        struct AsyncReplay {
+          const Impl& pool;
+          std::span<const StateUpdateReplayDesc> descriptors;
+          std::exception_ptr error;
+        } replay{*this, pending, {}};
+        dispatch_group_async_f(
+            group.group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &replay,
+            [](void* context) {
+              auto& work = *static_cast<AsyncReplay*>(context);
+              try {
+                work.pool.ExecuteReplay(work.descriptors);
+              } catch (...) {
+                work.error = std::current_exception();
+              }
+            });
+        std::exception_ptr draft_error;
+        try {
+          draft();
+        } catch (...) {
+          draft_error = std::current_exception();
+        }
+        dispatch_group_wait(group.group, DISPATCH_TIME_FOREVER);
+        if (replay.error) {
+          healthy = false;
+          std::rethrow_exception(replay.error);
+        }
+        if (draft_error) {
+          std::rethrow_exception(draft_error);
+        }
+        return;
+      }
+    }
+#endif
+    draft();
+  }
+
+  // Enqueues a replay of a slot's pending transitions from its active bank into `destination`,
+  // which materializes the committed state without modifying the active bank or its pending data.
+  void ReplayPendingInto(
+      size_t slot_index,
+      const std::function<DeviceSpan<uint8_t>(const TensorSpec&)>& destination) {
+    const auto& slot = slots[slot_index];
+    if (slot.pending_count == 0) {
+      return;
+    }
+    const uint8_t bank = slot.active_bank;
+    std::vector<StateUpdateReplayDesc> descriptors;
+    descriptors.reserve(tensors.size());
+    for (const auto& spec : tensors) {
+      const auto row = [&](const std::shared_ptr<OrtValue>& tensor, size_t row_bytes) {
+        return tensor ? ByteWrapTensor(*device, *tensor).subspan(slot_index * row_bytes, row_bytes)
+                      : DeviceSpan<uint8_t>{};
+      };
+      auto capsule = row(spec.pending_capsule_banks[bank], spec.state_update_capsule.row_bytes);
+      DeviceSpan<const uint8_t> decay;
+      DeviceSpan<const uint8_t> key;
+      DeviceSpan<const uint8_t> delta;
+      if (!capsule.empty()) {
+        const size_t decay_bytes =
+            spec.state_update_capacity * spec.state_update_channel_count * sizeof(float);
+        const size_t key_bytes = spec.state_update_capacity * spec.state_update_key_head_count *
+                                 spec.state_update_key_width * sizeof(float);
+        const size_t delta_bytes = spec.state_update_capacity * spec.state_update_channel_count *
+                                   spec.state_update_state_width * sizeof(float);
+        decay = capsule.subspan(0, decay_bytes);
+        key = capsule.subspan(decay_bytes, key_bytes);
+        delta = capsule.subspan(decay_bytes + key_bytes, delta_bytes);
+      }
+      descriptors.push_back(StateUpdateReplayDesc{
+          row(spec.banks[bank], spec.row_bytes),
+          destination(spec),
+          row(spec.pending_value_banks[bank], spec.state_update_value.row_bytes),
+          decay,
+          key,
+          delta,
+          static_cast<uint64_t>(spec.state_update_channel_count),
+          static_cast<uint64_t>(spec.state_update_state_width),
+          static_cast<uint64_t>(spec.state_update_key_width),
+          static_cast<uint64_t>(spec.state_update_key_head_count),
+          static_cast<uint32_t>(spec.state_update_capacity),
+          slot.pending_count,
+          static_cast<uint32_t>(Ort::SizeOf(spec.data_type)),
+          spec.state_update_kind == Config::Model::Decoder::StateUpdateKind::CausalConv
+              ? StateUpdateReplayKind::CausalConv
+              : StateUpdateReplayKind::GatedDeltaNet,
+          DeviceSpan<uint8_t>{},
+          DeviceSpan<uint8_t>{},
+          DeviceSpan<uint8_t>{},
+          DeviceSpan<uint8_t>{},
+          uint64_t{0},
+          uint64_t{0},
+          uint32_t{0},
+      });
+    }
+    device->ReplayStateUpdates(descriptors.data(), descriptors.size());
+  }
+
+  // Materializes a resident slot's pending transitions into its other bank and makes that bank
+  // active. Visible committed state is unchanged; only its storage location moves.
+  void MaterializePendingInPlace(size_t slot_index) {
+    auto& slot = slots[slot_index];
+    if (slot.pending_count == 0) {
+      return;
+    }
+    const uint8_t target = slot.active_bank ^ 1u;
+    ReplayPendingInto(slot_index, [&](const TensorSpec& spec) {
+      return ByteWrapTensor(*device, *spec.banks[target])
+          .subspan(slot_index * spec.row_bytes, spec.row_bytes);
+    });
+    slot.active_bank = target;
+    slot.pending_count = 0;
   }
 
   struct ViewKey {
@@ -463,7 +752,21 @@ struct FixedStatePool::Impl {
     views.state_update_tensors.reserve(capture_state_updates ? tensors.size() : 0);
     views.state_update_value_names.reserve(capture_state_updates ? tensors.size() : 0);
     views.state_update_capsule_names.reserve(capture_state_updates ? tensors.size() : 0);
+    views.pending_tensors.reserve(pending_enabled ? tensors.size() : 0);
+    views.pending_value_names.reserve(pending_enabled ? tensors.size() : 0);
+    views.pending_capsule_names.reserve(pending_enabled ? tensors.size() : 0);
     views.bindings.reserve(tensors.size());
+
+    if (pending_enabled) {
+      views.pending_count_name = pending_count_name;
+      const std::array<int64_t, 1> pending_count_shape{static_cast<int64_t>(batch_rows)};
+      views.pending_count = OrtValue::CreateTensor(
+          pending_count_staging->GetTensorMemoryInfo(),
+          pending_count_staging->GetTensorMutableData<void>(),
+          CheckedMultiply(batch_rows, sizeof(int32_t), "pending_count tensor view"),
+          pending_count_shape, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32);
+      views.binding_backing.push_back(pending_count_staging);
+    }
 
     if (state_update_capacity != 0) {
       views.state_update_capture_count_name = state_update_capture_count_name;
@@ -517,24 +820,56 @@ struct FixedStatePool::Impl {
         views.binding_backing.push_back(spec.output_staging);
       }
       FixedStateReservationViews::StateUpdateTensors state_updates;
-      const auto make_update_output_view = [&views, batch_rows, capture_state_updates](
-                                               const StateUpdateOutputSpec& output,
-                                               const std::shared_ptr<OrtValue>& backing) {
-        if (!capture_state_updates || output.name.empty()) {
-          return std::unique_ptr<OrtValue>{};
-        }
+      const auto make_rows_view = [&views, batch_rows](const StateUpdateOutputSpec& output,
+                                                       const std::shared_ptr<OrtValue>& backing,
+                                                       size_t first_row) {
         const size_t tensor_bytes = CheckedMultiply(
             batch_rows, output.row_bytes, "state_update tensor view");
         auto view = OrtValue::CreateTensor(
-            backing->GetTensorMemoryInfo(), backing->GetTensorMutableData<void>(),
+            backing->GetTensorMemoryInfo(),
+            static_cast<uint8_t*>(backing->GetTensorMutableData<void>()) +
+                first_row * output.row_bytes,
             tensor_bytes, StorageShape(batch_rows, output.session_shape), output.data_type);
         views.binding_backing.push_back(backing);
         return view;
       };
+      // With deferred updates and direct bindings, captures land in the slot's inactive pending
+      // bank so they become the pending transitions of the state the step writes to that bank.
+      const bool direct_pending = pending_enabled && direct_layout;
+      const auto make_update_output_view = [&](const StateUpdateOutputSpec& output,
+                                               const std::shared_ptr<OrtValue>& staging,
+                                               const std::array<std::shared_ptr<OrtValue>, 2>& banks) {
+        if (!capture_state_updates || output.name.empty()) {
+          return std::unique_ptr<OrtValue>{};
+        }
+        return direct_pending ? make_rows_view(output, banks[direct_active_bank ^ 1u], first_direct_slot)
+                              : make_rows_view(output, staging, 0);
+      };
       state_updates.value = make_update_output_view(
-          spec.state_update_value, spec.state_update_value_staging);
+          spec.state_update_value, spec.state_update_value_staging, spec.pending_value_banks);
       state_updates.capsule = make_update_output_view(
-          spec.state_update_capsule, spec.state_update_capsule_staging);
+          spec.state_update_capsule, spec.state_update_capsule_staging, spec.pending_capsule_banks);
+      // Pending inputs read the active pending bank. Without direct bindings every row's pending
+      // count is zero, so the bound rows are never read.
+      FixedStateReservationViews::StateUpdateTensors pending;
+      const char* pending_value_name = nullptr;
+      const char* pending_capsule_name = nullptr;
+      if (pending_enabled) {
+        const uint8_t pending_bank = direct_layout ? direct_active_bank : uint8_t{0};
+        const size_t pending_first_row = direct_layout ? first_direct_slot : 0;
+        if (!spec.pending_value_name.empty()) {
+          pending.value = make_rows_view(spec.state_update_value,
+                                         spec.pending_value_banks[pending_bank], pending_first_row);
+          views.pending_value_names.push_back(spec.pending_value_name);
+          pending_value_name = views.pending_value_names.back().c_str();
+        }
+        if (!spec.pending_capsule_name.empty()) {
+          pending.capsule = make_rows_view(spec.state_update_capsule,
+                                           spec.pending_capsule_banks[pending_bank], pending_first_row);
+          views.pending_capsule_names.push_back(spec.pending_capsule_name);
+          pending_capsule_name = views.pending_capsule_names.back().c_str();
+        }
+      }
 
       views.staging_bytes = CheckedAdd(
           views.staging_bytes,
@@ -580,11 +915,20 @@ struct FixedStatePool::Impl {
           state_updates.value.get(),
           state_update_capsule_name,
           state_updates.capsule.get(),
+          pending_enabled ? views.pending_count_name.c_str() : nullptr,
+          views.pending_count.get(),
+          pending_value_name,
+          pending.value.get(),
+          pending_capsule_name,
+          pending.capsule.get(),
       });
       views.gathered_inputs.push_back(std::move(gathered));
       views.staged_outputs.push_back(std::move(staged));
       if (capture_state_updates) {
         views.state_update_tensors.push_back(std::move(state_updates));
+      }
+      if (pending_enabled) {
+        views.pending_tensors.push_back(std::move(pending));
       }
     }
     return result;
@@ -604,9 +948,13 @@ struct FixedStatePool::Impl {
   std::string state_update_active_name;
   std::shared_ptr<OrtValue> state_update_capture_count_staging;
   std::shared_ptr<OrtValue> state_update_active_staging;
+  bool pending_enabled{};
+  std::string pending_count_name;
+  std::shared_ptr<OrtValue> pending_count_staging;
   uint64_t next_reservation_id{1};
   uint64_t active_reservation_id{};
   bool healthy{true};
+  bool replay_in_flight{false};
   FixedStateReservation* active_reservation{};
   std::vector<TensorSpec> tensors;
   std::vector<Slot> slots;
@@ -777,6 +1125,18 @@ void FixedStateReservation::Commit() {
   PublishCommit();
 }
 
+void FixedStateReservation::ReplayAlongsideDraft(const std::function<void()>& draft) {
+  if (!pool_ || state_ != FixedStateReservationState::Committed) {
+    throw std::logic_error("Overlapped fixed state replay requires a committed reservation.");
+  }
+  // Pin both Impl (persistent banks/device/model) and the reservation's view backing (capture
+  // tensors) on the stack so the GCD replay worker cannot observe freed storage even if `draft()`
+  // destroys the pool or reservation before returning.
+  const std::shared_ptr<FixedStatePool::Impl> keep_impl = pool_->impl_;
+  const auto keep_views = storage_ ? storage_->views : nullptr;
+  keep_impl->ReplayAlongsideDraft(draft);
+}
+
 void FixedStateReservation::Discard() {
   if (state_ == FixedStateReservationState::Committed) {
     throw std::logic_error(
@@ -828,7 +1188,7 @@ size_t FixedStatePool::StateBankBytes(const Model& model, size_t capacity) {
 
 FixedStatePool::FixedStatePool(std::shared_ptr<Model> model, size_t capacity,
                                size_t prefix_checkpoint_capacity)
-    : impl_{std::make_unique<Impl>(std::move(model), capacity,
+    : impl_{std::make_shared<Impl>(std::move(model), capacity,
                                    prefix_checkpoint_capacity)} {
   if (!impl_->model) {
     throw std::invalid_argument("Fixed state pool requires a model.");
@@ -958,6 +1318,37 @@ FixedStatePool::FixedStatePool(std::shared_ptr<Model> model, size_t capacity,
           spec.state_update_row_bytes = CheckedAdd(
               spec.state_update_value.row_bytes, spec.state_update_capsule.row_bytes,
               "state_update staging allocation");
+          if (!decoder.inputs.state_update_pending_count.empty()) {
+            const bool is_conv = group.kind == StateGroupKind::FixedConv;
+            const bool is_recurrent = group.kind == StateGroupKind::FixedRecurrent;
+            const auto& pending_template =
+                is_conv        ? decoder.inputs.past_state_update_conv_value_names
+                : is_recurrent ? decoder.inputs.past_state_update_recurrent_capsule_names
+                               : std::string{};
+            const auto& captured = is_conv ? spec.state_update_value : spec.state_update_capsule;
+            if (pending_template.empty() || captured.name.empty()) {
+              throw std::runtime_error(
+                  "Deferred state updates require a pending input for every convolution and "
+                  "recurrent state_update output.");
+            }
+            const auto pending_name = ExpandBinding(pending_template, layer_id);
+            if (!impl_->model->session_info_.HasInput(pending_name)) {
+              throw std::runtime_error(
+                  "Deferred state_update input was not found: " + pending_name);
+            }
+            const auto pending_shape = impl_->model->session_info_.GetInputShape(pending_name);
+            if (impl_->model->session_info_.GetInputDataType(pending_name) != captured.data_type ||
+                pending_shape.empty() || pending_shape.front() != -1 ||
+                pending_shape.size() != captured.session_shape.size() ||
+                !std::equal(pending_shape.begin() + 1, pending_shape.end(),
+                            captured.session_shape.begin() + 1)) {
+              throw std::runtime_error(
+                  "Deferred state_update input '" + pending_name +
+                  "' must have a dynamic batch dimension and match the dtype and non-batch geometry of output '" +
+                  captured.name + "'.");
+            }
+            (is_conv ? spec.pending_value_name : spec.pending_capsule_name) = pending_name;
+          }
           if (spec.state_update_kind == Config::Model::Decoder::StateUpdateKind::Ple) {
             spec.state_update_channel_count = 1;
             spec.state_update_state_width = geometry.row_element_count;
@@ -1023,6 +1414,43 @@ FixedStatePool::FixedStatePool(std::shared_ptr<Model> model, size_t capacity,
   impl_->state_update_capacity = state_update_capacity;
   impl_->state_update_capture_count_name = state_update_capture_count_name;
   impl_->state_update_active_name = state_update_active_name;
+  if (!decoder.inputs.state_update_pending_count.empty()) {
+    const auto& pending_count_name = decoder.inputs.state_update_pending_count;
+    const bool all_pending = std::all_of(
+        impl_->tensors.begin(), impl_->tensors.end(), [](const Impl::TensorSpec& spec) {
+          return !spec.pending_value_name.empty() || !spec.pending_capsule_name.empty();
+        });
+    if (!all_pending || state_update_capacity == 0) {
+      throw std::runtime_error(
+          "Deferred state updates require compact state_update capture on every fixed state.");
+    }
+    if (!impl_->model->session_info_.HasInput(pending_count_name) ||
+        impl_->model->session_info_.GetInputDataType(pending_count_name) !=
+            ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 ||
+        impl_->model->session_info_.GetInputShape(pending_count_name) != std::vector<int64_t>{-1}) {
+      throw std::runtime_error(
+          "Deferred state_update pending_count input '" + pending_count_name +
+          "' must be a rank-one int32 graph input with a dynamic batch dimension.");
+    }
+    // The pending inputs are graph inputs, so they are bound even when capture is disabled; every
+    // pending count then stays zero.
+    impl_->pending_enabled = true;
+    impl_->pending_count_name = pending_count_name;
+    {
+      for (const auto& spec : impl_->tensors) {
+        impl_->persistent_bytes = CheckedAdd(
+            impl_->persistent_bytes,
+            CheckedMultiply(CheckedMultiply(capacity, spec.state_update_row_bytes,
+                                            "pending state_update allocation"),
+                            2, "pending state_update allocation"),
+            "pending state_update allocation");
+      }
+      impl_->persistent_bytes = CheckedAdd(
+          impl_->persistent_bytes,
+          CheckedMultiply(capacity, sizeof(int32_t), "pending_count allocation"),
+          "pending_count allocation");
+    }
+  }
   if (!impl_->device->SupportsTransactionalFixedState()) {
     throw std::runtime_error(
         "Fixed state pools require qualified transactional device semantics.");
@@ -1107,6 +1535,17 @@ FixedStatePool::FixedStatePool(std::shared_ptr<Model> model, size_t capacity,
     };
     spec.state_update_value_staging = allocate_state_update_staging(spec.state_update_value);
     spec.state_update_capsule_staging = allocate_state_update_staging(spec.state_update_capsule);
+    if (impl_->pending_enabled) {
+      for (size_t bank = 0; bank < 2; ++bank) {
+        spec.pending_value_banks[bank] = allocate_state_update_staging(spec.state_update_value);
+        spec.pending_capsule_banks[bank] = allocate_state_update_staging(spec.state_update_capsule);
+      }
+    }
+  }
+  if (impl_->pending_enabled) {
+    const std::array<int64_t, 1> pending_count_shape{static_cast<int64_t>(capacity)};
+    impl_->pending_count_staging = OrtValue::CreateTensor(
+        impl_->device->GetAllocator(), pending_count_shape, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32);
   }
   if (impl_->state_update_capacity != 0) {
     const std::array<int64_t, 1> capture_count_shape{static_cast<int64_t>(capacity)};
@@ -1153,6 +1592,7 @@ FixedStatePool::FixedStatePool(std::shared_ptr<Model> model, size_t capacity,
 }
 
 FixedStatePool::~FixedStatePool() {
+  impl_->owner = nullptr;
   impl_->checkpoint_owner->pool = nullptr;
   // Neutralize a still-live reservation so its accessors stay valid but any further transactional
   // call fails cleanly. Only an in-flight (Reserved/Prepared) reservation is downgraded to Failed;
@@ -1292,7 +1732,8 @@ FixedStatePool::CapturePrefixCheckpoint(
   const auto& source_slot = impl_->slots[committed->handle.slot];
   std::vector<std::pair<DeviceSpan<uint8_t>, DeviceSpan<uint8_t>>> copies;
   copies.reserve(impl_->tensors.size());
-  for (const auto& spec : impl_->tensors) {
+  for (const auto& spec : source_slot.pending_count != 0 ? std::span<const Impl::TensorSpec>{}
+                                                         : std::span<const Impl::TensorSpec>{impl_->tensors}) {
     copies.emplace_back(
         ByteWrapTensor(*impl_->device, *spec.checkpoint_bank)
             .subspan(checkpoint_index * spec.row_bytes, spec.row_bytes),
@@ -1310,6 +1751,10 @@ FixedStatePool::CapturePrefixCheckpoint(
     for (auto& [destination, source] : copies) {
       destination.CopyFrom(source);
     }
+    impl_->ReplayPendingInto(committed->handle.slot, [&](const Impl::TensorSpec& spec) {
+      return ByteWrapTensor(*impl_->device, *spec.checkpoint_bank)
+          .subspan(checkpoint_index * spec.row_bytes, spec.row_bytes);
+    });
     impl_->device->Synchronize();
   } catch (...) {
     impl_->healthy = false;
@@ -1528,10 +1973,50 @@ FixedStateReservation FixedStatePool::Reserve(
   // host bank selector changes only after every copy completes successfully.
   bool direct_layout = impl_->device->SupportsOffsetTensorViews();
   const size_t first_direct_slot = plan.front().slot_index;
-  size_t bank_one_count = 0;
   for (size_t row = 0; row < plan.size(); ++row) {
     direct_layout &= !plan[row].provisional &&
                      plan[row].slot_index == first_direct_slot + row;
+  }
+
+  // Deferred state updates need direct bindings, because captures must land in persistent pending
+  // banks. A deferred row captures every token of a one-step speculative verify (the drafts plus the
+  // bonus token) and leaves the accepted prefix pending for its next step instead of replaying it.
+  std::vector<char> deferred_rows(plan.size(), 0);
+  if (impl_->pending_enabled && direct_layout && capture_state_updates) {
+    for (size_t row = 0; row < plan.size(); ++row) {
+      const size_t draft_count = requests[row].capture_count;
+      const auto& slot = impl_->slots[plan[row].slot_index];
+      deferred_rows[row] = draft_count != 0 && draft_count + 1 <= impl_->state_update_capacity &&
+                           plan[row].target_tokens == slot.committed_tokens + draft_count + 1;
+    }
+  }
+  if (impl_->pending_enabled && direct_layout) {
+    // A capturing row that is not deferred replays its accepted prefix from its input state at
+    // commit, so that input must already include its pending transitions.
+    bool materialized = false;
+    try {
+      for (size_t row = 0; row < plan.size(); ++row) {
+        auto& slot = impl_->slots[plan[row].slot_index];
+        if (slot.pending_count != 0 && requests[row].capture_count != 0 && !deferred_rows[row]) {
+          impl_->MaterializePendingInPlace(plan[row].slot_index);
+          materialized = true;
+        }
+      }
+      if (materialized && impl_->device->GetType() != DeviceType::CUDA) {
+        impl_->device->Synchronize();
+      }
+    } catch (...) {
+      impl_->healthy = false;
+      try {
+        impl_->device->Synchronize();
+      } catch (...) {
+      }
+      throw;
+    }
+  }
+
+  size_t bank_one_count = 0;
+  for (size_t row = 0; row < plan.size(); ++row) {
     if (!plan[row].provisional) {
       bank_one_count += impl_->slots[plan[row].slot_index].active_bank;
     }
@@ -1546,6 +2031,15 @@ FixedStateReservation FixedStatePool::Reserve(
                              : impl_->slots[first_direct_slot].active_bank;
     bool normalization_enqueued = false;
     try {
+      // A minority row with pending transitions materializes them into the cohort bank, which is its
+      // inactive bank, instead of copying its pre-pending state.
+      for (const auto& row : plan) {
+        auto& slot = impl_->slots[row.slot_index];
+        if (slot.active_bank != direct_active_bank && slot.pending_count != 0) {
+          impl_->MaterializePendingInPlace(row.slot_index);
+          normalization_enqueued = true;
+        }
+      }
       for (const auto& spec : impl_->tensors) {
         if (spec.share_past_present_buffer) {
           continue;
@@ -1591,6 +2085,7 @@ FixedStateReservation FixedStatePool::Reserve(
   storage->capture_counts.resize(requests.size());
   storage->commit_step_tokens.assign(requests.size(), 0);
   storage->commit_kept_tokens.assign(requests.size(), 0);
+  storage->deferred = deferred_rows;
   storage->captures_state_updates = capture_state_updates;
 
   const size_t batch_rows = requests.size();
@@ -1646,17 +2141,43 @@ FixedStateReservation FixedStatePool::Reserve(
       auto host_counts = capture_count_span.CpuSpan();
       for (size_t row = 0; row < requests.size(); ++row) {
         host_counts[row] = capture_state_updates
-                               ? static_cast<int32_t>(requests[row].capture_count)
+                               ? static_cast<int32_t>(requests[row].capture_count +
+                                                      (deferred_rows[row] ? 1 : 0))
                                : 0;
       }
       capture_count_span.CopyCpuToDevice();
     }
+    if (views.pending_count) {
+      // Gathered rows already include their pending transitions, so only direct rows apply any.
+      auto pending_count_span = WrapTensor<int32_t>(*impl_->device, *views.pending_count);
+      auto host_pending = pending_count_span.CpuSpan();
+      for (size_t row = 0; row < requests.size(); ++row) {
+        host_pending[row] = storage->uses_direct_bindings
+                                ? static_cast<int32_t>(impl_->slots[plan[row].slot_index].pending_count)
+                                : 0;
+      }
+      pending_count_span.CopyCpuToDevice();
+    }
     if (!storage->uses_direct_bindings) {
+      for (size_t row = 0; row < plan.size(); ++row) {
+        if (plan[row].provisional) {
+          continue;
+        }
+        impl_->ReplayPendingInto(plan[row].slot_index, [&](const Impl::TensorSpec& spec) {
+          const size_t tensor_index = static_cast<size_t>(&spec - impl_->tensors.data());
+          return ByteWrapTensor(*impl_->device, *views.gathered_inputs[tensor_index])
+              .subspan(row * spec.row_bytes, spec.row_bytes);
+        });
+      }
       for (size_t tensor_index = 0; tensor_index < impl_->tensors.size();
            ++tensor_index) {
         const auto& spec = impl_->tensors[tensor_index];
         auto& gathered = *views.gathered_inputs[tensor_index];
         for (size_t row = 0; row < plan.size(); ++row) {
+          if (!plan[row].provisional &&
+              impl_->slots[plan[row].slot_index].pending_count != 0) {
+            continue;
+          }
           if (plan[row].provisional) {
             if (plan[row].prefix_checkpoint) {
               impl_->GatherCheckpointRow(
@@ -1702,6 +2223,7 @@ FixedStateReservation FixedStatePool::Reserve(
             : 0;
     slot.reservation_id = reservation_id;
     slot.active_bank = provisional_active_bank;
+    slot.pending_count = 0;
     slot.ownership = FixedStateSlotOwnership::Reserved;
   }
 
@@ -1731,7 +2253,7 @@ void FixedStatePool::ValidateRelease(
 
 void FixedStatePool::ReleaseValidated(
     const FixedStateSlotHandle& handle) noexcept {
-  if (!impl_ || impl_->active_reservation_id != 0 ||
+  if (!impl_ || impl_->replay_in_flight || impl_->active_reservation_id != 0 ||
       handle.pool != this ||
       handle.slot >= impl_->slots.size()) {
     std::terminate();
@@ -1749,6 +2271,7 @@ void FixedStatePool::ReleaseValidated(
   slot.state_generation = 0;
   slot.committed_tokens = 0;
   slot.reservation_id = 0;
+  slot.pending_count = 0;
   slot.ownership = FixedStateSlotOwnership::Free;
   static_cast<void>(impl_->committed_index.Erase(handle.request_id));
 }
@@ -1801,6 +2324,7 @@ FixedStatePoolSnapshot FixedStatePool::Snapshot() const {
 
 void FixedStatePool::ValidateCommit(
     const FixedStateReservation& reservation) const {
+  impl_->EnsureNotReplaying();
   impl_->EnsureHealthy();
   if (impl_->active_reservation_id != reservation.reservation_id_ ||
       !reservation.storage_) {
@@ -1879,6 +2403,11 @@ void FixedStatePool::PrepareCommit(FixedStateReservation& reservation) {
         return backing.subspan(row * row_bytes, row_bytes);
       };
       for (size_t row = 0; row < storage.handles.size(); ++row) {
+        // A deferred row's operators already wrote its post-pending state to the inactive bank and
+        // its captures to the inactive pending bank; the accepted prefix stays pending.
+        if (storage.deferred[row]) {
+          continue;
+        }
         const auto& slot = impl_->slots[storage.handles[row].slot];
         const uint8_t inactive_bank = slot.active_bank ^ 1u;
         const size_t kept_tokens = storage.commit_kept_tokens[row];
@@ -2039,6 +2568,12 @@ void FixedStatePool::PublishCommit(FixedStateReservation& reservation) noexcept 
   for (size_t row = 0; row < storage.handles.size(); ++row) {
     auto& slot = impl_->slots[storage.handles[row].slot];
     slot.active_bank ^= 1u;
+    if (storage.deferred[row]) {
+      const size_t kept = storage.commit_kept_tokens[row];
+      slot.pending_count = static_cast<uint32_t>(kept != 0 ? kept : storage.capture_counts[row] + 1);
+    } else {
+      slot.pending_count = 0;
+    }
     ++slot.state_generation;
     slot.committed_tokens = storage.target_tokens[row];
     if (storage.provisional[row]) {

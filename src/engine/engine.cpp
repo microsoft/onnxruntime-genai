@@ -436,7 +436,7 @@ void Engine::PrepareDflash2Feeds(const StepPlan& plan,
   }
 }
 
-void Engine::PublishDflash2Drafts(ScheduledRequests& scheduled_requests) {
+void Engine::RunDflash2Proposal(ScheduledRequests& scheduled_requests) {
   if (dflash2_feeds_.empty()) {
     return;
   }
@@ -456,7 +456,10 @@ void Engine::PublishDflash2Drafts(ScheduledRequests& scheduled_requests) {
   }
   ReleaseConsumedDflash2Checkpoints();
   PublishDflash2DraftResults();
-  if (!dflash2_prefix_checkpoints_enabled_) {
+}
+
+void Engine::PublishDflash2PrefixCheckpoints() {
+  if (!dflash2_prefix_checkpoints_enabled_ || dflash2_feeds_.empty()) {
     return;
   }
   for (size_t i = 0; i < dflash2_feeds_.size(); ++i) {
@@ -920,6 +923,9 @@ std::unique_ptr<Engine::MtpStep> Engine::PrepareMtpStep(
           record_tensor(binding.state_update_capture_count);
           record_tensor(binding.state_update_active);
           record_tensor(binding.state_update_capsule);
+          record_tensor(binding.pending_count);
+          record_tensor(binding.pending_value);
+          record_tensor(binding.pending_capsule);
         }
         layout = std::move(new_layout);
       }
@@ -1333,6 +1339,9 @@ std::unique_ptr<Engine::MtpStep> Engine::PrepareMtpStep(
           };
           for (size_t state_binding_index = 0; state_binding_index < stage_bindings.size(); ++state_binding_index) {
             auto& binding = stage_bindings[state_binding_index];
+            if (binding.pending_count) {
+              throw std::logic_error("IndexShare MTP does not support deferred state updates.");
+            }
             const auto& original = context.fixed_state_bindings[state_binding_index];
             binding.input = state_view(state_inputs[state_binding_index], *original.input);
             binding.output = state_view(state_outputs[state_binding_index], *original.output);
@@ -1724,16 +1733,22 @@ uint64_t Engine::AdmitTurn(const std::shared_ptr<Request>& request, std::span<co
        (policy.repetition_penalty != 1.0f || policy.no_repeat_ngram_size != 0)) ||
       (!backend_capabilities_.supports_min_generated_tokens && policy.min_generated_tokens != 0) ||
       (!backend_capabilities_.supports_guidance &&
-       (!options.guidance_type.empty() || !options.guidance_data.empty() || options.delimited_guidance))) {
+       (!options.guidance_type.empty() || !options.guidance_data.empty() || options.delimited_guidance ||
+        options.guidance_fast_forward))) {
     throw std::runtime_error("The selected execution backend does not support the requested turn policy.");
   }
   // Static batching completes generation through a non-transactional path (RunStatic) that cannot
-  // stage, roll back, or replay a stop match, and its sampler RNG state is created once when the
-  // Request joins the batch rather than inside a rollback-capable step. Reject both before any
-  // Request mutation rather than letting a turn run without the guarantee its options promise.
+  // stage, roll back, or replay a stop match, never appends grammar-forced tokens, and creates its
+  // sampler RNG state once when the Request joins the batch rather than inside a rollback-capable
+  // step. Reject these options before any Request mutation rather than letting a turn run without
+  // the guarantee its options promise.
   if (!dynamic_batching) {
     if (options.delimited_guidance) {
       throw std::runtime_error("Delimited guidance requires an Engine configured for dynamic batching.");
+    }
+    if (options.guidance_fast_forward) {
+      throw std::runtime_error(
+          "Guidance fast-forward requires an Engine configured for dynamic batching.");
     }
     // An executor that commits its own tokens runs them through Request::CommitExternalTokens, which
     // observes stop strings token by token and only ever ends the turn, so it has nothing to roll back.
@@ -2714,18 +2729,7 @@ void Engine::RunDynamic() {
         PublishMtpDrafts(*mtp_step);
       }
       if (dflash2_feeds_ready) {
-        try {
-          PublishDflash2Drafts(scheduled_requests);
-          dflash2_consecutive_failures_ = 0;
-          // Sampled proposals and truncated tails do not measure steady adaptive greedy costs.
-          if (dflash2_feeds_.size() == 1 && dflash2_feeds_[0].adaptive_draft_width &&
-              !step_plan_.requests[0].is_prefill) {
-            const float step_ms =
-                std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - step_wall_t0).count();
-            dflash2_drafter_->RecordVerifyStepLatency(step_plan_.requests[0].unprocessed_token_count, step_ms);
-          }
-        } catch (...) {
-          const auto dflash2_error = std::current_exception();
+        const auto handle_dflash2_error = [&](std::exception_ptr dflash2_error) {
           bool contract_error = false;
           try {
             std::rethrow_exception(dflash2_error);
@@ -2734,6 +2738,38 @@ void Engine::RunDynamic() {
           } catch (...) {
           }
           RecordDflash2Failure(dflash2_error, contract_error);
+        };
+        bool proposal_succeeded = false;
+        const auto run_proposal = [&] {
+          try {
+            RunDflash2Proposal(scheduled_requests);
+            proposal_succeeded = true;
+          } catch (...) {
+            handle_dflash2_error(std::current_exception());
+          }
+        };
+        auto* fixed = reservation->FixedReservation();
+        if (fixed &&
+            step_plan_.requests.size() == 1 && !step_plan_.requests[0].is_prefill &&
+            dflash2_feeds_.size() == 1 && dflash2_feeds_[0].wants_drafts) {
+          fixed->ReplayAlongsideDraft(run_proposal);
+        } else {
+          run_proposal();
+        }
+        if (proposal_succeeded) {
+          try {
+            PublishDflash2PrefixCheckpoints();
+            dflash2_consecutive_failures_ = 0;
+            // Sampled proposals and truncated tails do not measure steady adaptive greedy costs.
+            if (dflash2_feeds_.size() == 1 && dflash2_feeds_[0].adaptive_draft_width &&
+                !step_plan_.requests[0].is_prefill) {
+              const float step_ms =
+                  std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - step_wall_t0).count();
+              dflash2_drafter_->RecordVerifyStepLatency(step_plan_.requests[0].unprocessed_token_count, step_ms);
+            }
+          } catch (...) {
+            handle_dflash2_error(std::current_exception());
+          }
         }
       }
     } catch (...) {
@@ -2788,7 +2824,7 @@ void Engine::AppendEventsFromStep(
     event.flags |= EngineEventFlagTurnFinished;
     event.finish_reason = result.finish_reason;
     if (result.finish_reason == GenerationFinishReason::EosToken) {
-      event.terminal_token_id = result.token;
+      event.terminal_token_id = result.forced_eos_token.value_or(result.token);
     }
     event.matched_stop_string_index = result.matched_stop_string_index;
     event.usage = {
@@ -3045,6 +3081,9 @@ const std::shared_ptr<Tokenizer>& Engine::GetOrCreateStopTokenizer() {
 
 std::unique_ptr<ConstrainedLogitsProcessor> Engine::CreateTurnGuidance(
     const TurnOptions& options) const {
+  if (options.guidance_fast_forward && options.guidance_type.empty()) {
+    throw std::invalid_argument("Guidance fast-forward requires whole-turn guidance.");
+  }
   if (options.delimited_guidance) {
     if (!options.guidance_type.empty() || !options.guidance_data.empty()) {
       throw std::invalid_argument("Delimited and whole-turn guidance cannot be combined.");
@@ -3066,7 +3105,7 @@ std::unique_ptr<ConstrainedLogitsProcessor> Engine::CreateTurnGuidance(
   // nothing about a previous turn's grammar can leak into this one.
   auto params = std::make_shared<GeneratorParams>(*model_);
   params->search.batch_size = 1;
-  params->SetGuidance(options.guidance_type, options.guidance_data, false);
+  params->SetGuidance(options.guidance_type, options.guidance_data, options.guidance_fast_forward);
   return CreateGuidanceLogitsProcessor(std::move(params));
 }
 

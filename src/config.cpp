@@ -228,6 +228,7 @@ std::unique_ptr<Config> CreateMtpDecoderConfig(const Config& config) {
   decoder.conv_cache_size = 0;
   decoder.sliding_window.reset();
   decoder.state_update_capacity = 0;
+  decoder.allow_zero_selected_logits = false;
   if (!mtp.inputs.past_indexer_names.empty() ||
       !mtp.outputs.present_indexer_names.empty()) {
     if (mtp.inputs.past_indexer_names.empty() ||
@@ -659,6 +660,12 @@ struct DecoderInputs_Element : JSON::Element {
       v_.state_update_capture_count = JSON::Get<std::string_view>(value);
     } else if (name == "state_update_active") {
       v_.state_update_active = JSON::Get<std::string_view>(value);
+    } else if (name == "state_update_pending_count") {
+      v_.state_update_pending_count = JSON::Get<std::string_view>(value);
+    } else if (name == "past_state_update_conv_value_names") {
+      v_.past_state_update_conv_value_names = JSON::Get<std::string_view>(value);
+    } else if (name == "past_state_update_recurrent_capsule_names") {
+      v_.past_state_update_recurrent_capsule_names = JSON::Get<std::string_view>(value);
     } else if (name == "hidden_states") {
       v_.hidden_states = JSON::Get<std::string_view>(value);
     } else if (name == "targets") {
@@ -1410,6 +1417,8 @@ struct Decoder_Element : JSON::Element {
           v_.state_update_capacity > Config::Model::Decoder::MaxStateUpdateCapacity)
         throw std::runtime_error("state_update_capacity must be between 0 and " +
                                  std::to_string(Config::Model::Decoder::MaxStateUpdateCapacity));
+    } else if (name == "allow_zero_selected_logits") {
+      v_.allow_zero_selected_logits = JSON::Get<bool>(value);
     } else if (name == "conv_cache_size") {
       v_.conv_cache_size = SafeDoubleToInt(JSON::Get<double>(value), name);
     } else if (name == "ple_token_pad_id") {

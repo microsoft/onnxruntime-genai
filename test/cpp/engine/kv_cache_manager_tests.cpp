@@ -73,6 +73,9 @@ TEST(KvCachePlanTest, AllPresetsResolveToOrtPhysicalRowLayouts) {
       {"fp8_token_head", 256 + 2, 256 + 2},
       {"nvfp4_g16", 128 + 16, 128 + 16},
       {"k8v4", 256 + 2, 128 + 16},
+      {"k4v4_cptc", 128 + 12, 128 + 12},
+      {"k4v2_cptc", 128 + 12, 64 + 12},
+      {"k2v2_cptc", 64 + 12, 64 + 12},
   };
   for (const auto& c : cases) {
     SCOPED_TRACE(c.preset);
@@ -349,6 +352,53 @@ TEST(KvCachePlanTest, SideBindingsRequireBothHalvesAndConfiguredScaleCaches) {
   const auto scale = ResolvePagedKeyValueSideBinding(decoder, metadata, 0, false);
   EXPECT_TRUE(scale.present);
   EXPECT_FALSE(scale.is_auto_side);
+}
+
+TEST(KvCachePlanTest, NonCptcSideOverrideClearsInheritedRecentWindow) {
+  Config cfg = MakeFormatConfig(2);
+  cfg.model.decoder.kv_cache->format.preset = "k4v4_cptc";
+  auto ov = MakeOverride({0});
+  ov.k.dtype = "bf16";
+  ov.v.dtype = "bf16";
+  cfg.model.decoder.kv_cache->format.overrides = {ov};
+
+  const auto global = ResolveGlobalKvFormat(cfg);
+  ASSERT_TRUE(global.window.has_value());
+  const auto layer0 = ResolveLayerKvFormat(cfg, 0, /*is_sliding=*/false, global);
+  EXPECT_FALSE(layer0.window.has_value());
+  const auto layer1 = ResolveLayerKvFormat(cfg, 1, /*is_sliding=*/false, global);
+  EXPECT_TRUE(layer1.window.has_value());
+
+  const auto entries = BuildKvCacheFormatSessionEntries(cfg);
+  bool checked_layer0 = false;
+  for (const auto& [k, v] : entries) {
+    if (k == "session.kv_cache.layer_format.past_key_values.0.key") {
+      EXPECT_EQ(v.find("|window="), std::string::npos) << v;
+      checked_layer0 = true;
+    }
+  }
+  EXPECT_TRUE(checked_layer0);
+}
+
+TEST(KvCachePlanTest, GlobalNonCptcSidesSendTheResolvedPairWithoutTheWindow) {
+  Config cfg = MakeFormatConfig(2);
+  cfg.model.decoder.kv_cache->format.preset = "k4v4_cptc";
+  cfg.model.decoder.kv_cache->format.k.dtype = "bf16";
+  cfg.model.decoder.kv_cache->format.v.dtype = "bf16";
+
+  const auto global = ResolveGlobalKvFormat(cfg);
+  ASSERT_FALSE(global.window.has_value());
+  const auto entries = BuildKvCacheFormatSessionEntries(cfg);
+  const std::map<std::string, std::string> by_key(entries.begin(), entries.end());
+  EXPECT_EQ(by_key.at("session.kv_cache.format_k"), "bf16");
+  EXPECT_EQ(by_key.at("session.kv_cache.format_v"), "bf16");
+  const auto& preset = by_key.at("session.kv_cache.preset");
+  // ORT parses the preset it receives; it must yield the same pair GenAI planned, with no CPTC window.
+  onnxruntime::kv_cache::KvCacheFormatPair sent;
+  std::string err;
+  ASSERT_TRUE(onnxruntime::kv_cache::ParseKvFormatPair(preset, sent, err)) << err;
+  EXPECT_FALSE(sent.window.has_value()) << preset;
+  EXPECT_EQ(onnxruntime::kv_cache::KvFormatPairToString(sent), onnxruntime::kv_cache::KvFormatPairToString(global));
 }
 
 }  // namespace

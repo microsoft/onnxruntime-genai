@@ -174,6 +174,11 @@ KvCacheFormatPair ResolveGlobalKvFormat(const Config& config) {
   }
   ApplySide(fmt.k, "k", pair.k);
   ApplySide(fmt.v, "v", pair.v);
+  if (pair.window.has_value() &&
+      (pair.k.encoding != onnxruntime::kv_cache::KvEncoding::kCptc ||
+       pair.v.encoding != onnxruntime::kv_cache::KvEncoding::kCptc)) {
+    pair.window.reset();
+  }
   return pair;
 }
 
@@ -201,6 +206,11 @@ KvCacheFormatPair ResolveLayerKvFormat(const Config& config, int layer_id, bool 
   }
   if (SideConfigured(ov->k)) ApplySide(ov->k, "overrides.k", pair.k);
   if (SideConfigured(ov->v)) ApplySide(ov->v, "overrides.v", pair.v);
+  if (pair.window.has_value() &&
+      (pair.k.encoding != onnxruntime::kv_cache::KvEncoding::kCptc ||
+       pair.v.encoding != onnxruntime::kv_cache::KvEncoding::kCptc)) {
+    pair.window.reset();
+  }
   return pair;
 }
 
@@ -231,7 +241,15 @@ std::vector<Config::NamedString> BuildKvCacheFormatSessionEntries(const Config& 
 
   // Validate the global request up front (throws with a precise message) so ORT and GenAI never disagree.
   const KvCacheFormatPair global = ResolveGlobalKvFormat(config);
-  push("session.kv_cache.preset", fmt.preset);
+  KvCacheFormatPair preset_pair;
+  std::string preset_err;
+  onnxruntime::kv_cache::ParseKvFormatPair(fmt.preset, preset_pair, preset_err);
+  if (preset_pair.window.has_value() && !global.window.has_value()) {
+    // Side overrides dropped the preset's CPTC window. ORT would keep it, so send the resolved pair instead.
+    push("session.kv_cache.preset", onnxruntime::kv_cache::KvFormatPairToString(global));
+  } else {
+    push("session.kv_cache.preset", fmt.preset);
+  }
   push("session.kv_cache.format_k", SideValue(fmt.k));
   push("session.kv_cache.format_v", SideValue(fmt.v));
   push("session.kv_cache.granularity_k", fmt.k.granularity);
