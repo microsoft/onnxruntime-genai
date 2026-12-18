@@ -605,12 +605,15 @@ std::vector<DeviceSpan<float>> ScheduledRequests::SelectSampledRows(
         int32_t cur = 0;
         if (ratio_verification) {
           std::vector<float> residual_probs;
+          std::vector<size_t> target_slots_by_token;
           std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
           while (selected_tokens[i].size() < token_budget) {
+            const size_t target_row = row + static_cast<size_t>(cur);
             const auto selection = BuildTargetSelection(
-                row + static_cast<size_t>(cur), verify_rows[row + static_cast<size_t>(cur)],
+                target_row, verify_rows[target_row],
                 requests_[i]->TurnPolicy(), topk, sampling_scratch, downloaded_logits);
             residual_probs = selection.probs;
+            target_slots_by_token.clear();
 
             int32_t matched_child = -1;
             int32_t accepted_token = -1;
@@ -631,12 +634,32 @@ std::vector<DeviceSpan<float>> ScheduledRequests::SelectSampledRows(
                 break;
               }
               float sum_res = 0.0f;
-              for (size_t k = 0; k < selection.indices.size(); ++k) {
-                const float q_yk = GetSparseTokenProbability(
-                    draft_dist.indices, draft_dist.probs, selection.indices[k]);
-                const float diff = residual_probs[k] - q_yk;
-                residual_probs[k] = diff > 0.0f ? diff : 0.0f;
-                sum_res += residual_probs[k];
+              if (selection.indices.size() == verify_rows[target_row].size()) {
+                // Index the full vocabulary once per target row so each rejection only subtracts
+                // the proposal's support before summing the residual in the original order.
+                if (target_slots_by_token.empty()) {
+                  target_slots_by_token.resize(selection.indices.size());
+                  for (size_t k = 0; k < selection.indices.size(); ++k) {
+                    target_slots_by_token[static_cast<size_t>(selection.indices[k])] = k;
+                  }
+                }
+                for (size_t k = 0; k < draft_dist.indices.size(); ++k) {
+                  const auto token = static_cast<size_t>(draft_dist.indices[k]);
+                  if (token < target_slots_by_token.size()) {
+                    float& probability = residual_probs[target_slots_by_token[token]];
+                    const float diff = probability - draft_dist.probs[k];
+                    probability = diff > 0.0f ? diff : 0.0f;
+                  }
+                }
+                sum_res = std::accumulate(residual_probs.begin(), residual_probs.end(), 0.0f);
+              } else {
+                for (size_t k = 0; k < selection.indices.size(); ++k) {
+                  const float q_yk = GetSparseTokenProbability(
+                      draft_dist.indices, draft_dist.probs, selection.indices[k]);
+                  const float diff = residual_probs[k] - q_yk;
+                  residual_probs[k] = diff > 0.0f ? diff : 0.0f;
+                  sum_res += residual_probs[k];
+                }
               }
               if (sum_res > 0.0f && std::isfinite(sum_res)) {
                 for (float& v : residual_probs) {

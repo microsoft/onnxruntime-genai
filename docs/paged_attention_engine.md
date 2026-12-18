@@ -1080,6 +1080,8 @@ probabilities, normalizing each predecessor's selector row before scoring. Greed
 turns in `greedy_path` mode use a deterministic tree from `BuildUbTreeProposal`. Sampled turns in `lattice` mode use
 `SampleUbTreeProposal` for a stochastic tree when sampled UBTree proposals are enabled.
 These are tree proposal modes, distinct from the linear DFlash 2 paths below.
+Intermediate prefill can use the CUDA append-only drafter attention path only in eager runs,
+not in runs that capture or replay a CUDA graph.
 
 Any prefill in a batch reduces tree verification in that batch to the mandatory token only.
 Commit consumes the pending tree even when no draft nodes were scheduled; a retryable
@@ -1107,7 +1109,9 @@ use the chunked GatedDeltaNet prefill path.
 
 Verification walks from root node `0` down child edges (`parent_ids[child] == cur`), accepting
 matching greedy children or performing multi-draft residual rejection sampling across sibling
-proposals until a mismatch, stop token, or turn token budget is reached. It emits the accepted
+proposals until a mismatch, stop token, or turn token budget is reached. For full-vocabulary
+target distributions, verification indexes the target row once so each rejection subtracts only
+the proposal's support before renormalizing. It emits the accepted
 tokens and, on a mismatch or leaf with no stop condition and budget remaining, a target
 correction or bonus token. Acceptance statistics count the siblings examined for each retained
 output token; a leaf bonus evaluates no proposal. Because the accepted root-to-node path

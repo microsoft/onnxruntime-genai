@@ -2211,14 +2211,17 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
   // Not fetching the selector outputs does not prune their producers: ORT builds without training
   // support execute the whole graph regardless of the requested fetches, so the LM head and
   // selector still run on intermediate prefill chunks. The saving here is the skipped output copy
-  // and, for UBTree on CUDA, the append-only attention metadata sentinel below.
+  // and, for UBTree on CUDA, the append-only attention metadata sentinel below. Use these only
+  // in eager runs: a dummy prefill block can share a graph key with a real proposal of the same
+  // shape, and PagedAttention reads the sentinel on the host at capture time.
   static const bool prune_prefill_outputs = []() {
     bool enabled = true;
     GetEnv("ORTGENAI_BLOCK_DRAFTER_PRUNE_PREFILL", enabled);
     return enabled;
   }();
   const bool omit_draft_outputs =
-      prune_prefill_outputs && !drafts_wanted && !fixed_graph_step && !device_selection && !caches_.empty();
+      prune_prefill_outputs && !capture && !drafts_wanted && !fixed_graph_step && !device_selection &&
+      !caches_.empty();
 
   {
     // A captured step bakes these bounds into its launch dimensions and never re-runs the host code
@@ -2248,8 +2251,6 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
     // On intermediate UBTree prefill chunks (!drafts_wanted), context hidden states across all 5
     // drafter layers come directly from aux_hidden_states (never reading PagedAttention output 0),
     // so CUDA PagedAttention only needs to normalize/rotate and append K/V into the paged cache.
-    // Note: GraphAnnotationIds::Key separates batch==0 (!drafts_wanted) from batch>=1 (drafts_wanted),
-    // and PreparePagedAttentionQueryAndCache + cudaMemsetAsync are fully CUDA-graph safe.
     cpu[2] = (omit_draft_outputs && config_.is_ubtree && device->GetType() == DeviceType::CUDA)
                  ? int32_t{-2}
                  : values.max_kv_len_lower_bound;
