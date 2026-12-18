@@ -174,7 +174,40 @@ bool Qwen4HasSeparatePrefillSessions(const Config& config);
 // configuration that asks for several request slots (ResolveQwen4MaxBatchSize > 1) on a decode stack that cannot serve
 // them: slots are decoded by the batched fold target (model.qwen4_graph.fold.enabled) and their prompts are ingested chunk by
 // chunk through it (unified fast prefill: prefill.enabled without a separate dense graph). A single slot has no restriction.
-void ValidateQwen4MultiSlotConfig(const Config& config);
+struct Qwen4KvFormatFeatures {
+  bool disables_host_streaming{false};  // true for dynamic/rotated/packed/windowed KV formats (k8v4, nvfp4, CPTC)
+  bool uses_cptc_or_window{false};      // true for CPTC or KvRecentWindow (kernel-private sink/ring state)
+  int resolved_elem_bytes{0};           // non-zero when a uniform native/static format overrides storage element width
+};
+
+// One KV cache layer of an exported graph: its past key input and the k_cache_format / v_cache_format attributes of the
+// nodes that read it (empty when the graph sets none). ORT keeps these formats for a side that no runtime setting overrides.
+struct Qwen4KvCacheLayerFormat {
+  std::string key_input;  // e.g. "past_key_values.3.key" or "head.past_key_values.0.key"
+  std::string k_cache_format;
+  std::string v_cache_format;
+};
+
+// The KV cache layers of a graph (top-level nodes consuming a "*past_key_values.N.key|value" input), or nullopt when the
+// model cannot be read.
+std::optional<std::vector<Qwen4KvCacheLayerFormat>> ReadQwen4OnnxKvCacheLayerFormats(const std::filesystem::path& model_file);
+std::optional<std::vector<Qwen4KvCacheLayerFormat>> ReadQwen4OnnxKvCacheLayerFormats(std::span<const std::byte> model_bytes);
+
+// Classifies the effective KV format of every cache layer: the session.kv_cache.* entries (explicit entries win over the
+// ones generated from decoder.kv_cache, a layer_format entry replaces the global pair for its layer), and, for a side no
+// runtime setting names, the graph's own k_cache_format / v_cache_format attribute. Without `layers` (graph unread) every
+// configured format is assumed to reach some layer.
+Qwen4KvFormatFeatures ResolveQwen4KvFormatFeatures(const Config& config, std::span<const Qwen4KvCacheLayerFormat> layers = {});
+
+void ValidateQwen4MultiSlotConfig(const Config& config, std::span<const Qwen4KvCacheLayerFormat> layers = {});
+
+// Number of ORT sessions that read and write the MTP head KV cache: the S=1 and S=2 head sessions without the fold stack;
+// with it the fold target plus head_r2 and the separate head-KV prefill graph when they are used. 0 without MTP.
+int Qwen4MtpHeadKvSessionCount(const Config& config);
+
+// Throws when the MTP head KV cache uses CPTC / a recent window while several sessions share it: each ORT session keeps the
+// sink/ring state of a CPTC cache privately, so a session that did not write the history would read it missing or stale.
+void ValidateQwen4MtpHeadKvFormat(const Config& config, bool head_kv_uses_cptc_or_window);
 
 // Throws a std::runtime_error unless a target graph with these outputs can be run for `request_slots` slots at once: every slot
 // keeps its own accepted prefix of the verify rows, which the batched run restores per slot from the compact state_update.*
@@ -1407,6 +1440,7 @@ struct Qwen4GraphModel : Model {
   std::optional<int64_t> target_head_rows_;
   int kv_hot_cache_tokens_{0};
   int streamed_qsa_layers_{0};
+  bool cptc_kv_cache_{false};
   std::unique_ptr<Qwen4GraphEngine> engine_;
   std::shared_ptr<PrefixSnapshotCache> prefix_snapshot_cache_;
   std::shared_ptr<const std::thread::id> engine_thread_;
