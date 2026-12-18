@@ -180,8 +180,8 @@ struct Engine : std::enable_shared_from_this<Engine>,
    * Engine health and performs no other work.
    *
    * @param events Caller-owned storage for internal Engine events.
-   * @param published_count If set, receives the populated count before deferred warnings are
-   *     logged, so a log callback can already observe the events through the caller's buffer.
+   * @param published_count If set, receives the populated count on every successful return, before
+   *     deferred warnings are logged, so a log callback can observe the events through the caller's buffer.
    * @return The number of populated records in the output prefix.
    */
   size_t Run(std::span<EngineEvent> events, size_t* published_count = nullptr);

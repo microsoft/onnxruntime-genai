@@ -2260,23 +2260,30 @@ void Engine::ValidateRequestCanContinue(
 
 size_t Engine::Run(std::span<EngineEvent> events, size_t* published_count) {
   ValidateRunAllowed();
+  // Every successful return publishes its count, before deferred warnings reach log callbacks.
+  const auto publish = [published_count](size_t count) {
+    if (published_count) {
+      *published_count = count;
+    }
+    return count;
+  };
   if (events.empty()) {
     if (health_ == EngineHealth::Unhealthy) {
       std::rethrow_exception(fatal_error_);
     }
-    return 0;
+    return publish(0);
   }
   CompleteNonresidentClosedRequests();
   try {
     ReclaimAbandonedRequests();
   } catch (const EngineStepError&) {
     if (pending_event_index_ < pending_events_.size()) {
-      return DrainPendingEvents(events);
+      return publish(DrainPendingEvents(events));
     }
     throw;
   }
   if (pending_event_index_ < pending_events_.size()) {
-    return DrainPendingEvents(events);
+    return publish(DrainPendingEvents(events));
   }
   if (health_ == EngineHealth::Unhealthy) {
     std::rethrow_exception(fatal_error_);
@@ -2293,10 +2300,7 @@ size_t Engine::Run(std::span<EngineEvent> events, size_t* published_count) {
           error, std::current_exception()));
     }
   }
-  const size_t count = DrainPendingEvents(events);
-  if (published_count) {
-    *published_count = count;
-  }
+  const size_t count = publish(DrainPendingEvents(events));
   DeliverDeferredWarnings();
   return count;
 }
