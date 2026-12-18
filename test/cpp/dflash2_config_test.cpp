@@ -4109,26 +4109,31 @@ TEST(Dflash2ConfigTest, AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold
 
   static const decltype(check_width)* reenter;
   static size_t warning_attempts;
+  static size_t later_logs;
   reenter = &check_width;
   warning_attempts = 0;
+  later_logs = 0;
   SetLogBool("enabled", true);
   SetLogBool("warning", true);
   SetLogCallback([](const char* text, size_t length) {
-    if (std::string_view{text, length}.find("Could not read ORTGENAI_DFLASH2_ADAPTIVE_GAMMA") != std::string_view::npos) {
+    const std::string_view message{text, length};
+    if (message.find("Could not read ORTGENAI_DFLASH2_ADAPTIVE_GAMMA") != std::string_view::npos) {
       ++warning_attempts;
-      (*reenter)(16383);
+      EXPECT_NO_THROW((*reenter)(16383));
       throw std::runtime_error("test warning callback failed");
     }
+    if (message.find("dflash2 gamma later log") != std::string_view::npos) {
+      ++later_logs;
+    }
   });
-  auto& log_stream = Log("warning", std::string_view{});
-  log_stream.exceptions(std::ios::badbit);
   check_width(16384);
   check_width(16383);
-  log_stream.exceptions(std::ios::goodbit);
-  log_stream.clear();
+  // A throwing callback must leave the shared stream usable without any manual clear().
+  EXPECT_TRUE(Log("warning", "dflash2 gamma later log").good());
   SetLogCallback(nullptr);
   SetLogBool("enabled", false);
   EXPECT_EQ(warning_attempts, 1u);
+  EXPECT_EQ(later_logs, 1u);
 }
 
 TEST(Dflash2ConfigTest, UBTreeConfigAliasParsesTreeFieldsAndWarnsAgainstTreeBudget) {
