@@ -639,6 +639,6 @@ class UBTreeBuilder(BlockDrafterBuilder):
         if "embed_tokens.weight" not in weights:
             raise ValueError("UBTreeBuilder requires target embed_tokens.weight to materialize factorizer codebooks.")
         if not self.skip_lm_head_weight and "lm_head.weight" not in weights:
-            weights["lm_head.weight"] = weights["embed_tokens.weight"]
+            raise ValueError(f"Could not find 'lm_head.weight' in the target checkpoint '{self.target_dir}'.")
         self.weights = weights
         return weights
