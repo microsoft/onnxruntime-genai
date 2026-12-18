@@ -1786,9 +1786,8 @@ OgaResult* OgaEngineRun(
   }
   bound_engine->ValidateRunAllowed();
   buffer->Invalidate();
-  // Run also publishes the count before it logs deferred warnings, so log callbacks can read the
-  // events; retained-event paths return without logging.
-  buffer->count = bound_engine->Run(buffer->events, &buffer->count);
+  // Run publishes the count before it logs deferred warnings, so log callbacks can read the events.
+  bound_engine->Run(buffer->events, &buffer->count);
   return nullptr;
   OGA_CATCH
 }

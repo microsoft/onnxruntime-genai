@@ -14,6 +14,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
 #include <vector>
@@ -21,6 +22,9 @@
 #ifndef _WIN32
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
+#if defined(__GLIBCXX__) && defined(__linux__)
+#include <pthread.h>
 #endif
 
 #include <gtest/gtest.h>
@@ -4217,20 +4221,105 @@ TEST(Dflash2ConfigTest, AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold
     return;
   }
 
-  // Proposals run inside the Engine's catch-all step handlers, so they only record the unreadable
-  // override for the owning Engine to log after the step.
+  static OgaEngine* running_engine;
+  static OgaEngineEventBuffer* step_buffer;
+  static bool events_visible;
+  static bool nested_run_rejected;
+  static bool events_kept;
+  static bool callback_finished;
+  static bool run_returned;
   static size_t logs;
+  static size_t warnings;
+  static size_t nested_logs;
+  static size_t later_logs;
+  running_engine = nullptr;
+  step_buffer = nullptr;
+  events_visible = false;
+  nested_run_rejected = false;
+  events_kept = false;
+  callback_finished = false;
+  run_returned = false;
   logs = 0;
-  const ScopedLogCallback logging{[](const char*, size_t) { ++logs; }};
-  Dflash2Drafter drafter{model, 4, Dflash2Drafter::PoolBlocks(config, 4, 1), 1, true};
-  EXPECT_FALSE(drafter.TakeUnreadableGammaObservation());
-  EXPECT_EQ(propose_width(drafter, context_rows, 16383), expected_width(16383));
-  EXPECT_TRUE(drafter.TakeUnreadableGammaObservation());
-  EXPECT_FALSE(drafter.TakeUnreadableGammaObservation());
-  // The failed read is cached, and every later adaptive proposal still reports it.
-  EXPECT_EQ(propose_width(drafter, 1, 16384), expected_width(16384));
-  EXPECT_TRUE(drafter.TakeUnreadableGammaObservation());
+  warnings = 0;
+  nested_logs = 0;
+  later_logs = 0;
+  const ScopedLogCallback logging{[](const char* text, size_t length) {
+    ++logs;
+    const std::string_view message{text, length};
+    if (message.find("dflash2 gamma nested log") != std::string_view::npos) {
+      ++nested_logs;
+    }
+    if (message.find("dflash2 gamma later log") != std::string_view::npos) {
+      ++later_logs;
+    }
+    if (message.find("Could not read ORTGENAI_DFLASH2_ADAPTIVE_GAMMA") == std::string_view::npos ||
+        ++warnings != 1) {
+      return;
+    }
+    // The committed step's token event is already visible through the C API.
+    const auto token = [] {
+      const auto* event = step_buffer->Count() == 1 ? step_buffer->Get(0) : nullptr;
+      return event && (event->Flags() & OgaEngineEventFlag_Token) != 0 ? event->Token() : -1;
+    };
+    const int32_t delivered = token();
+    events_visible = delivered >= 0;
+    Log("warning", "dflash2 gamma nested log");
+    // Reusing the populated buffer must fail before it invalidates the outer run's events.
+    OgaResult* nested = OgaEngineRun(running_engine, step_buffer);
+    nested_run_rejected = nested != nullptr;
+    OgaDestroyResult(nested);
+    events_kept = events_visible && token() == delivered;
+    callback_finished = true;
+#if defined(__GLIBCXX__) && defined(__linux__)
+    pthread_exit(nullptr);
+#else
+    throw std::runtime_error("test warning callback failed");
+#endif
+  }};
+
+  auto drafter = std::make_unique<Dflash2Drafter>(model, 4, Dflash2Drafter::PoolBlocks(config, 4, 1), 1, true);
+  EXPECT_EQ(propose_width(*drafter, context_rows, 16383), expected_width(16383));
+  EXPECT_EQ(propose_width(*drafter, 1, 16384), expected_width(16384));
+  // Proposals run inside the Engine's catch-all step handlers, so they only record the failure.
   EXPECT_EQ(logs, 0u);
+  // The Engine adopts the drafter with its observation but none of the proposals' request state.
+  drafter->ReleaseAll();
+  auto target = CreateModel(GetOrtEnv(), MODEL_PATH "engine/synthetic-paged");
+  std::thread step{[&] {
+    try {
+      // The Engine owning the observing drafter logs the warning once Run has published its events.
+      auto dependencies = Engine::CreateDependencies(target);
+      dependencies.dflash2_drafter = std::move(drafter);
+      const auto engine = std::make_shared<Engine>(target, std::move(dependencies));
+      auto* c_engine = reinterpret_cast<OgaEngine*>(engine.get());
+      auto buffer = c_engine->CreateEventBuffer(1);
+      auto request = engine->CreateRequest();
+      const std::array<int32_t, 3> prompt{2, 3, 4};
+      request->BeginTurn(prompt, size_t{2});
+      running_engine = c_engine;
+      step_buffer = buffer.get();
+      EXPECT_EQ(c_engine->Run(*buffer), 1u);
+      run_returned = true;
+    } catch (const std::exception& error) {
+      ADD_FAILURE() << error.what();
+    }
+  }};
+  step.join();
+  // A callback that threw or exited its thread must leave the shared stream usable.
+  EXPECT_TRUE(Log("warning", "dflash2 gamma later log").good());
+#if defined(__GLIBCXX__) && defined(__linux__)
+  // pthread_exit() unwound out of Engine::Run and joined instead of aborting the process.
+  EXPECT_FALSE(run_returned);
+#else
+  EXPECT_TRUE(run_returned);
+#endif
+  EXPECT_TRUE(events_visible);
+  EXPECT_TRUE(nested_run_rejected);
+  EXPECT_TRUE(events_kept);
+  EXPECT_TRUE(callback_finished);
+  EXPECT_EQ(warnings, 1u);
+  EXPECT_EQ(nested_logs, 1u);
+  EXPECT_EQ(later_logs, 1u);
 }
 
 TEST(Dflash2ConfigTest, UBTreeConfigAliasParsesTreeFieldsAndWarnsAgainstTreeBudget) {
