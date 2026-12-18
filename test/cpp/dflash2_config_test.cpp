@@ -4223,6 +4223,8 @@ TEST(Dflash2ConfigTest, AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold
 
   static OgaEngine* running_engine;
   static OgaEngineEventBuffer* step_buffer;
+  static bool first_run_returned;
+  static bool backlog_drained;
   static bool events_visible;
   static bool nested_run_rejected;
   static bool events_kept;
@@ -4234,6 +4236,8 @@ TEST(Dflash2ConfigTest, AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold
   static size_t later_logs;
   running_engine = nullptr;
   step_buffer = nullptr;
+  first_run_returned = false;
+  backlog_drained = false;
   events_visible = false;
   nested_run_rejected = false;
   events_kept = false;
@@ -4256,6 +4260,8 @@ TEST(Dflash2ConfigTest, AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold
         ++warnings != 1) {
       return;
     }
+    // The warning waits for the run that drains the step's last queued event.
+    backlog_drained = first_run_returned;
     // The committed step's token event is already visible through the C API.
     const auto token = [] {
       const auto* event = step_buffer->Count() == 1 ? step_buffer->Get(0) : nullptr;
@@ -4293,11 +4299,17 @@ TEST(Dflash2ConfigTest, AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold
       const auto engine = std::make_shared<Engine>(target, std::move(dependencies));
       auto* c_engine = reinterpret_cast<OgaEngine*>(engine.get());
       auto buffer = c_engine->CreateEventBuffer(1);
-      auto request = engine->CreateRequest();
       const std::array<int32_t, 3> prompt{2, 3, 4};
-      request->BeginTurn(prompt, size_t{2});
+      auto first = engine->CreateRequest();
+      auto second = engine->CreateRequest();
+      first->BeginTurn(prompt, size_t{2});
+      second->BeginTurn(prompt, size_t{2});
       running_engine = c_engine;
       step_buffer = buffer.get();
+      // The step emits one event per request, so the one-slot buffer leaves an event queued.
+      EXPECT_EQ(c_engine->Run(*buffer), 1u);
+      EXPECT_EQ(warnings, 0u);
+      first_run_returned = true;
       EXPECT_EQ(c_engine->Run(*buffer), 1u);
       run_returned = true;
     } catch (const std::exception& error) {
@@ -4313,6 +4325,7 @@ TEST(Dflash2ConfigTest, AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold
 #else
   EXPECT_TRUE(run_returned);
 #endif
+  EXPECT_TRUE(backlog_drained);
   EXPECT_TRUE(events_visible);
   EXPECT_TRUE(nested_run_rejected);
   EXPECT_TRUE(events_kept);
