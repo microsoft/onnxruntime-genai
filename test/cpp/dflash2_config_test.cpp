@@ -4122,6 +4122,59 @@ TEST(Dflash2ConfigTest, ProposalsKeepEveryDraftUnlessTheFeedOptsIntoAdaptiveWidt
   }
 }
 
+// Routes logs to `callback` with warnings enabled, then unregisters it and restores the previous
+// flags on every exit, including a failed assertion or a thrown proposal.
+class ScopedLogCallback {
+ public:
+  explicit ScopedLogCallback(CallbackFn callback) : enabled_{g_log.enabled}, warning_{g_log.warning} {
+    SetLogBool("enabled", true);
+    SetLogBool("warning", true);
+    SetLogCallback(callback);
+  }
+  ~ScopedLogCallback() {
+    SetLogCallback(nullptr);
+    SetLogBool("enabled", enabled_);
+    SetLogBool("warning", warning_);
+  }
+  ScopedLogCallback(const ScopedLogCallback&) = delete;
+  ScopedLogCallback& operator=(const ScopedLogCallback&) = delete;
+
+ private:
+  bool enabled_;
+  bool warning_;
+};
+
+TEST(LogCallbackTest, NestedLogsArriveOnceAndLaterLogsSurviveAThrowingCallback) {
+  static size_t outer_logs;
+  static size_t nested_logs;
+  static size_t later_logs;
+  outer_logs = 0;
+  nested_logs = 0;
+  later_logs = 0;
+  {
+    const ScopedLogCallback logging{[](const char* text, size_t length) {
+      const std::string_view message{text, length};
+      if (message.find("log callback nested log") != std::string_view::npos) {
+        ++nested_logs;
+      }
+      if (message.find("log callback later log") != std::string_view::npos) {
+        ++later_logs;
+      }
+      if (message.find("log callback outer log") != std::string_view::npos && ++outer_logs == 1) {
+        // A nested log must not replay the message still being delivered.
+        Log("warning", "log callback nested log");
+        throw std::runtime_error("test log callback failed");
+      }
+    }};
+    EXPECT_TRUE(Log("warning", "log callback outer log").good());
+    // A throwing callback must leave the shared stream usable without any manual clear().
+    EXPECT_TRUE(Log("warning", "log callback later log").good());
+  }
+  EXPECT_EQ(outer_logs, 1u);
+  EXPECT_EQ(nested_logs, 1u);
+  EXPECT_EQ(later_logs, 1u);
+}
+
 TEST(Dflash2ConfigTest, AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold) {
   const char* mode = std::getenv("ORTGENAI_TEST_DFLASH2_GAMMA_MODE");
   if (!mode) {
@@ -4155,26 +4208,36 @@ TEST(Dflash2ConfigTest, AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold
   aux.CreateTensor(std::array<int64_t, 2>{static_cast<int64_t>(context_rows), 1});
   auto aux_rows = aux.GetDeviceSpan<float>().CpuSpan();
   std::fill(aux_rows.begin(), aux_rows.end(), 100.0f);
-  const auto check_width = [&](size_t committed) {
-    int request_id{};
-    Dflash2Drafter drafter{model, 4, Dflash2Drafter::PoolBlocks(config, 4, 1), 1, true};
+  int request_id{};
+  // Feeds the trailing `row_count` auxiliary rows ending just before the anchor at `committed - 1`.
+  const auto propose_width = [&](Dflash2Drafter& drafter, size_t row_count, size_t committed) {
     const std::array feeds{
         Dflash2Drafter::Feed{.request = reinterpret_cast<Request*>(&request_id),
                              .aux_row_begin = 0,
-                             .aux_row_count = context_rows,
-                             .first_position = committed - context_rows - 1,
+                             .aux_row_count = row_count,
+                             .first_position = committed - row_count - 1,
                              .anchor_token = 20,
                              .draft_eligible = true,
                              .wants_drafts = true,
                              .adaptive_draft_width = true}};
     std::vector<std::vector<int32_t>> drafts;
-    ASSERT_TRUE(drafter.Propose(aux, feeds, drafts));
-    ASSERT_EQ(drafts.size(), 1u);
-    EXPECT_EQ(drafts.front().size(), expect_override ? 2u : (committed == 16384 ? 7u : 4u));
+    EXPECT_TRUE(drafter.Propose(aux, feeds, drafts));
+    EXPECT_EQ(drafts.size(), 1u);
+    return drafts.size() == 1 ? drafts.front().size() : size_t{0};
+  };
+  const auto expected_width = [&](size_t committed) {
+    return expect_override ? size_t{2} : (committed >= 16384 ? size_t{7} : size_t{4});
+  };
+  const auto check_width = [&](size_t committed) {
+    Dflash2Drafter drafter{model, 4, Dflash2Drafter::PoolBlocks(config, 4, 1), 1, true};
+    EXPECT_EQ(propose_width(drafter, context_rows, committed), expected_width(committed));
   };
   if (!oversized) {
-    check_width(16383);
-    check_width(16384);
+    // One drafter and request cross the threshold, so a cached exponent would keep the first width.
+    Dflash2Drafter drafter{model, 4, Dflash2Drafter::PoolBlocks(config, 4, 1), 1, true};
+    EXPECT_EQ(propose_width(drafter, context_rows, 16383), expected_width(16383));
+    // The previous anchor's hidden state becomes the next step's only auxiliary row.
+    EXPECT_EQ(propose_width(drafter, 1, 16384), expected_width(16384));
     return;
   }
 
@@ -4186,30 +4249,28 @@ TEST(Dflash2ConfigTest, AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold
   warning_attempts = 0;
   nested_logs = 0;
   later_logs = 0;
-  SetLogBool("enabled", true);
-  SetLogBool("warning", true);
-  SetLogCallback([](const char* text, size_t length) {
-    const std::string_view message{text, length};
-    if (message.find("dflash2 gamma nested log") != std::string_view::npos) {
-      ++nested_logs;
-    }
-    if (message.find("dflash2 gamma later log") != std::string_view::npos) {
-      ++later_logs;
-    }
-    if (message.find("Could not read ORTGENAI_DFLASH2_ADAPTIVE_GAMMA") != std::string_view::npos &&
-        ++warning_attempts == 1) {
-      // A nested log must not replay the warning still being delivered.
-      Log("warning", "dflash2 gamma nested log");
-      EXPECT_NO_THROW((*reenter)(16383));
-      throw std::runtime_error("test warning callback failed");
-    }
-  });
-  check_width(16384);
-  check_width(16383);
-  // A throwing callback must leave the shared stream usable without any manual clear().
-  EXPECT_TRUE(Log("warning", "dflash2 gamma later log").good());
-  SetLogCallback(nullptr);
-  SetLogBool("enabled", false);
+  {
+    const ScopedLogCallback logging{[](const char* text, size_t length) {
+      const std::string_view message{text, length};
+      if (message.find("dflash2 gamma nested log") != std::string_view::npos) {
+        ++nested_logs;
+      }
+      if (message.find("dflash2 gamma later log") != std::string_view::npos) {
+        ++later_logs;
+      }
+      if (message.find("Could not read ORTGENAI_DFLASH2_ADAPTIVE_GAMMA") != std::string_view::npos &&
+          ++warning_attempts == 1) {
+        // A nested log must not replay the warning still being delivered.
+        Log("warning", "dflash2 gamma nested log");
+        EXPECT_NO_THROW((*reenter)(16383));
+        throw std::runtime_error("test warning callback failed");
+      }
+    }};
+    check_width(16384);
+    check_width(16383);
+    // A throwing callback must leave the shared stream usable without any manual clear().
+    EXPECT_TRUE(Log("warning", "dflash2 gamma later log").good());
+  }
   EXPECT_EQ(warning_attempts, 1u);
   EXPECT_EQ(nested_logs, 1u);
   EXPECT_EQ(later_logs, 1u);
