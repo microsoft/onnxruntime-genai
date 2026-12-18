@@ -753,17 +753,15 @@ def convert(
                 overlay = prof.setdefault("overlay", {})
                 eng_db = overlay.setdefault("engine", {}).setdefault("dynamic_batching", {})
                 is_consumer_tier = any(tag in pid for tag in ("24g", "30g", "32g", "64k"))
+                batch = int(eng_db.setdefault("max_batch_size", 1 if is_consumer_tier else effective_max_batch_size))
                 if "num_blocks" not in eng_db:
                     if "24g" in pid or "30g" in pid:
                         eng_db["num_blocks"] = blocks_32k
                     elif "32g" in pid or "64k" in pid:
                         eng_db["num_blocks"] = blocks_64k
                     else:
-                        eng_db["num_blocks"] = blocks_b1
-                if is_consumer_tier:
-                    eng_db.setdefault("max_batch_size", 1)
-                else:
-                    eng_db.setdefault("max_batch_size", effective_max_batch_size)
+                        # Size the pool so every slot can hold a full-context request concurrently.
+                        eng_db["num_blocks"] = batch * full_target_blocks + _aux_blocks(batch)
                 eng_db.setdefault("max_scheduled_tokens", PREFILL_CHUNK_TOKENS)
                 if overlay.get("speculative", {}).get("max_draft_tokens") == config.get("speculative", {}).get(
                     "max_draft_tokens"

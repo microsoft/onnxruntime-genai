@@ -223,8 +223,34 @@ def test_prefill_converter_injects_num_blocks_into_existing_runtime_profiles(pre
     assert by_id["consumer-gpu-30g"] < by_id["consumer-gpu-32g"] < by_id["gpu-132k"]
 
 
-def test_prefill_converter_banks_mamba2_verify_and_enables_continuous_batching(prefill_converter, synthetic_r8_package):
-    model = onnx.load(str(synthetic_r8_package / "model.onnx"))
+def test_prefill_converter_sizes_existing_profiles_for_their_batch_size(prefill_converter, synthetic_r8_package):
+    _add_mamba2_verify(synthetic_r8_package)
+    cfg_path = synthetic_r8_package / "genai_config.json"
+    cfg = json.loads(cfg_path.read_text())
+    cfg["model"]["context_length"] = 135160
+    cfg["runtime_profiles"] = [
+        {"id": "gpu-132k", "eligibility": {"minimum_total_device_memory_bytes": 1}, "overlay": {}},
+        {
+            "id": "gpu-132k-b2",
+            "eligibility": {"minimum_total_device_memory_bytes": 2},
+            "overlay": {"engine": {"dynamic_batching": {"max_batch_size": 2}}},
+        },
+    ]
+    cfg_path.write_text(json.dumps(cfg))
+
+    output = synthetic_r8_package.parent / "paged-cb-existing-profiles"
+    prefill_converter.convert(synthetic_r8_package, output)
+    out_cfg = json.loads((output / "genai_config.json").read_text())
+    profiles = {p["id"]: p["overlay"]["engine"]["dynamic_batching"] for p in out_cfg["runtime_profiles"]}
+    full_blocks = -(-(135160 + 8) // 256)
+    assert profiles["gpu-132k"]["max_batch_size"] == 4
+    assert profiles["gpu-132k"]["num_blocks"] >= 4 * full_blocks
+    assert profiles["gpu-132k-b2"]["max_batch_size"] == 2
+    assert 2 * full_blocks <= profiles["gpu-132k-b2"]["num_blocks"] < 4 * full_blocks
+
+
+def _add_mamba2_verify(package: Path) -> None:
+    model = onnx.load(str(package / "model.onnx"))
     graph = model.graph
     graph.input.extend(
         [
@@ -273,7 +299,11 @@ def test_prefill_converter_banks_mamba2_verify_and_enables_continuous_batching(p
             n_groups=8,
         ),
     )
-    onnx.save(model, str(synthetic_r8_package / "model.onnx"))
+    onnx.save(model, str(package / "model.onnx"))
+
+
+def test_prefill_converter_banks_mamba2_verify_and_enables_continuous_batching(prefill_converter, synthetic_r8_package):
+    _add_mamba2_verify(synthetic_r8_package)
 
     (synthetic_r8_package / "config.json").write_text(json.dumps({"llm_config": {"max_position_embeddings": 262144}}))
     output = synthetic_r8_package.parent / "paged-cb-pkg"
