@@ -119,14 +119,6 @@ It is not the reserved `input_ids` key, whose existing generator handling expect
 
 ## Local development and tests
 
-Until the Extensions G2P changes are merged and the normal dependency pin is
-updated, configure GenAI with the existing FetchContent source override pointing
-at an Extensions checkout containing both the G2P API and current main changes:
-
-```powershell
-cmake -S . -B build -DFETCHCONTENT_SOURCE_DIR_ONNXRUNTIME_EXTENSIONS=C:\onnxruntime-extensions
-```
-
 Model-dependent tests are opt-in. Point `--model_path` at an existing Kokoro
 model directory containing `g2p/tagger.onnx`, its matching G2P resources, and
 Kokoro's `config.json`. Tests read the fixed reference cases
