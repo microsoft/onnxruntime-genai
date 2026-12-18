@@ -4192,15 +4192,17 @@ TEST(Dflash2ConfigTest, AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold
         // A nested log must not replay the warning still being delivered.
         Log("warning", "dflash2 gamma nested log");
         EXPECT_NO_THROW((*reenter)(16383));
+        EXPECT_NO_THROW(Dflash2Drafter::LogDeferredWarnings());
         throw std::runtime_error("test warning callback failed");
       }
     }};
-    Dflash2Drafter drafter{model, 4, Dflash2Drafter::PoolBlocks(config, 4, 1), 1, true};
-    // Building the drafter delivers the warning, outside every proposal's error handling.
-    EXPECT_EQ(warning_attempts, 1u);
-    EXPECT_EQ(nested_logs, 1u);
-    EXPECT_EQ(propose_width(drafter, context_rows, 16384), expected_width(16384));
+    check_width(16384);
     check_width(16383);
+    // Proposals only record the unreadable override; the Engine logs it after the step.
+    EXPECT_EQ(warning_attempts, 0u);
+    Dflash2Drafter::LogDeferredWarnings();
+    EXPECT_EQ(warning_attempts, 1u);
+    Dflash2Drafter::LogDeferredWarnings();
     // A throwing callback must leave the shared stream usable without any manual clear().
     EXPECT_TRUE(Log("warning", "dflash2 gamma later log").good());
   }

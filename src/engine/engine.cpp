@@ -2286,6 +2286,9 @@ size_t Engine::Run(std::span<EngineEvent> events) {
           error, std::current_exception()));
     }
   }
+  if (dflash2_drafter_) {
+    Dflash2Drafter::LogDeferredWarnings();
+  }
   return DrainPendingEvents(events);
 }
 
