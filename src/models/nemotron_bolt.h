@@ -23,6 +23,10 @@ inline constexpr size_t kBoltDefaultPrefillChunkRows = 4096;
 inline constexpr size_t kBoltPagedBlockSize = 256;
 inline constexpr size_t kBoltMaxBatchSize = 64;
 
+inline constexpr size_t NemotronBoltPagedBlocks(size_t positions) {
+  return (positions + kBoltPagedBlockSize - 1) / kBoltPagedBlockSize;
+}
+
 struct NemotronBoltPrefillPlan {
   NemotronBoltPrefillPlan(size_t token_count, size_t context_window, bool checkpointing);
   size_t NextRows(size_t position, size_t max_rows) const;
@@ -199,6 +203,9 @@ struct NemotronBoltBatchState : State {
   size_t MaxSlots() const noexcept { return max_slots_; }
   size_t PrefillChunkRows() const noexcept { return prefill_chunk_rows_; }
   size_t FreeBlockCount() const noexcept { return free_blocks_.size(); }
+  size_t TotalBlockCount() const noexcept { return bolt_.paged_num_blocks_; }
+  size_t OwnedBlockCount(size_t slot) const { return slot_blocks_.at(slot).size(); }
+  size_t SlotLength(size_t slot) const { return slots_.at(slot).length; }
   size_t BlocksNeededForSlot(size_t slot, size_t total_seq_len) const;
   void ResetSlot(size_t slot);
   void StepBatch(std::span<const NemotronBoltSlotTask> tasks,

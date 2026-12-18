@@ -422,13 +422,47 @@ NemotronBoltModel::NemotronBoltModel(std::unique_ptr<Config> config, OrtEnv& env
     storage.reset();
   }
   memory_budget_.Configure(configured_batching, storage);
+  if (!paged_attention_) {
+    Require(config_->model.context_length > 0 &&
+                capacity_ <= static_cast<size_t>(std::numeric_limits<int32_t>::max()) &&
+                static_cast<size_t>(config_->model.context_length) <= capacity_ - kBoltVerifyRows,
+            "context_length must leave eight scratch slots in the fixed KV capacity");
+  }
+  if (config_->speculative.max_draft_tokens != 0) {
+    const auto& d = config_->model.dflash2;
+    Require(d.block_size == 8 && d.num_draft_tokens == 7 && !d.is_dspark &&
+                !d.independent_sampling && !d.inputs.anchor_row_index.empty() &&
+                d.main_aux_hidden_states == "aux_hidden_states",
+            "a greedy LiLiCorr DFlash2 block8 drafter with anchor_row_index is required");
+    auto drafter_config = CreateNemotronBoltDrafterConfig(*config_);
+    ValidateNemotronBoltGraphCapture(drafter_config->model.decoder.session_options, true);
+    drafter_model_ = std::make_shared<Dflash2Model>(std::move(drafter_config), env);
+    // The shared validator expects the Engine's packed 2-D auxiliary output. Present an equivalent
+    // metadata view without changing the actual fixed-R8 target graph or its buffers.
+    struct PackedMetadata : ModelStateMetadata {
+      explicit PackedMetadata(const SessionInfo& info) : info_{info} {}
+      bool HasInput(const std::string& n) const override { return info_.HasInput(n); }
+      bool HasOutput(const std::string& n) const override { return info_.HasOutput(n); }
+      ONNXTensorElementDataType GetInputDataType(const std::string& n) const override { return info_.GetInputDataType(n); }
+      ONNXTensorElementDataType GetOutputDataType(const std::string& n) const override { return info_.GetOutputDataType(n); }
+      std::vector<int64_t> GetInputShape(const std::string& n) const override { return info_.GetInputShape(n); }
+      std::vector<int64_t> GetOutputShape(const std::string& n) const override {
+        auto shape = info_.GetOutputShape(n);
+        if (n == "aux_hidden_states") return {-1, shape.back()};
+        return shape;
+      }
+      const SessionInfo& info_;
+    } packed{info};
+    ValidateDflash2ModelCompatibility(*config_, packed, drafter_model_->session_info_, 256);
+  }
 
   if (paged_attention_) {
+    // Sized after the drafter session loads, so automatic sizing sees its weights as already used memory.
     paged_block_size_ = configured_batching ? configured_batching->block_size : kBoltPagedBlockSize;
     Require(paged_block_size_ == kBoltPagedBlockSize, "native Bolt PagedAttention requires block_size=256");
     constexpr size_t kPrimaryBytesPerBlock = 8ULL * 2 * kBoltPagedBlockSize * 2 * 128 * sizeof(uint16_t);
     size_t drafter_reserved_bytes = 0;
-    if (config_->speculative.max_draft_tokens != 0 && !config_->model.dflash2.filename.empty()) {
+    if (drafter_model_) {
       const size_t df_blocks =
           Dflash2Drafter::PoolBlocks(*config_, kBoltPagedBlockSize, engine_max_batch_size_);
       if (df_blocks != 0) {
@@ -440,16 +474,18 @@ NemotronBoltModel::NemotronBoltModel(std::unique_ptr<Config> config, OrtEnv& env
           static_cast<size_t>(std::max(config_->model.decoder.hidden_size, 4096)),
           ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
     }
-    if (configured_batching && configured_batching->num_blocks.has_value()) {
+    const bool explicit_budget =
+        configured_batching && configured_batching->device_memory_budget_bytes.has_value();
+    if (configured_batching && configured_batching->num_blocks.has_value() && !explicit_budget) {
       paged_num_blocks_ = ResolveConfiguredPagedBlockCount(
           *configured_batching->num_blocks, kPrimaryBytesPerBlock, 0, drafter_reserved_bytes);
-    } else if (configured_batching && (configured_batching->gpu_utilization_factor.has_value() ||
-                                       configured_batching->device_memory_budget_bytes.has_value())) {
+    } else if (configured_batching && (configured_batching->gpu_utilization_factor.has_value() || explicit_budget)) {
+      p_device_->Synchronize();
       size_t free_bytes = 0, total_bytes = 0;
       p_device_kvcache_->GetAvailableMemory(free_bytes, total_bytes);
       const size_t state_reserve =
           engine_max_batch_size_ * recurrent_bank_bytes + drafter_reserved_bytes + (256ULL << 20);
-      if (configured_batching->device_memory_budget_bytes.has_value()) {
+      if (explicit_budget) {
         Require(device_memory_budget_initial_free_bytes_.has_value(),
                 "device_memory_budget_bytes must be configured before loading the model");
         const size_t avail = DeviceMemoryBudgetAvailableBytes(
@@ -463,9 +499,10 @@ NemotronBoltModel::NemotronBoltModel(std::unique_ptr<Config> config, OrtEnv& env
       }
     } else {
       Require(config_->model.context_length > 0, "context_length must be positive");
-      paged_num_blocks_ =
-          (static_cast<size_t>(config_->model.context_length) + kBoltVerifyRows + paged_block_size_ - 1) /
-          paged_block_size_;
+      // Without an explicit pool size, every slot can hold a full-context request concurrently.
+      paged_num_blocks_ = engine_max_batch_size_ * NemotronBoltPagedBlocks(
+                                                       static_cast<size_t>(config_->model.context_length) +
+                                                       kBoltVerifyRows);
     }
     Require(paged_num_blocks_ >= engine_max_batch_size_,
             "PagedAttention requires at least max_batch_size KV blocks");
@@ -477,41 +514,8 @@ NemotronBoltModel::NemotronBoltModel(std::unique_ptr<Config> config, OrtEnv& env
       config_->model.context_length = static_cast<int>(max_ctx);
     if (config_->search.max_length <= 0 || config_->search.max_length > config_->model.context_length)
       config_->search.max_length = config_->model.context_length;
-  } else {
-    Require(config_->model.context_length > 0 &&
-                capacity_ <= static_cast<size_t>(std::numeric_limits<int32_t>::max()) &&
-                static_cast<size_t>(config_->model.context_length) <= capacity_ - kBoltVerifyRows,
-            "context_length must leave eight scratch slots in the fixed KV capacity");
+    if (drafter_model_) drafter_model_->config_->model.context_length = config_->model.context_length;
   }
-  if (config_->speculative.max_draft_tokens == 0) {
-    memory_budget_.Refresh();
-    return;
-  }
-  const auto& d = config_->model.dflash2;
-  Require(d.block_size == 8 && d.num_draft_tokens == 7 && !d.is_dspark &&
-              !d.independent_sampling && !d.inputs.anchor_row_index.empty() &&
-              d.main_aux_hidden_states == "aux_hidden_states",
-          "a greedy LiLiCorr DFlash2 block8 drafter with anchor_row_index is required");
-  auto drafter_config = CreateNemotronBoltDrafterConfig(*config_);
-  ValidateNemotronBoltGraphCapture(drafter_config->model.decoder.session_options, true);
-  drafter_model_ = std::make_shared<Dflash2Model>(std::move(drafter_config), env);
-  // The shared validator expects the Engine's packed 2-D auxiliary output. Present an equivalent
-  // metadata view without changing the actual fixed-R8 target graph or its buffers.
-  struct PackedMetadata : ModelStateMetadata {
-    explicit PackedMetadata(const SessionInfo& info) : info_{info} {}
-    bool HasInput(const std::string& n) const override { return info_.HasInput(n); }
-    bool HasOutput(const std::string& n) const override { return info_.HasOutput(n); }
-    ONNXTensorElementDataType GetInputDataType(const std::string& n) const override { return info_.GetInputDataType(n); }
-    ONNXTensorElementDataType GetOutputDataType(const std::string& n) const override { return info_.GetOutputDataType(n); }
-    std::vector<int64_t> GetInputShape(const std::string& n) const override { return info_.GetInputShape(n); }
-    std::vector<int64_t> GetOutputShape(const std::string& n) const override {
-      auto shape = info_.GetOutputShape(n);
-      if (n == "aux_hidden_states") return {-1, shape.back()};
-      return shape;
-    }
-    const SessionInfo& info_;
-  } packed{info};
-  ValidateDflash2ModelCompatibility(*config_, packed, drafter_model_->session_info_, 256);
   memory_budget_.Refresh();
 }
 
@@ -1755,8 +1759,9 @@ void NemotronBoltBatchState::ResetSlot(size_t slot) {
   }
   if (s.dirty) {
     for (auto* cache : recurrent_caches_) {
+      // The bank dimension can be fixed larger than max_slots_, so derive the stride from the tensor.
       auto span = cache->GetByteSpan();
-      const size_t bank_bytes = span.size() / max_slots_;
+      const size_t bank_bytes = span.size() / static_cast<size_t>(cache->GetShape().at(0));
       bolt_.p_device_->WrapMemory(span.subspan(slot * bank_bytes, bank_bytes).Span()).Zero();
     }
     model_.p_device_->Synchronize();
