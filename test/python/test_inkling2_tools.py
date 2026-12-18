@@ -1117,7 +1117,7 @@ def test_dflash2_parity_reports_first_different_token(drafted, actual):
         tool.check_greedy_parity("model_int8kv.onnx", [7, 8, 3], drafted)
 
 
-def test_dflash2_parity_stages_base_config_even_with_a_profile_named_none(tmp_path, monkeypatch):
+def _fake_dflash2_parity(tmp_path, monkeypatch, generated):
     tool = _load_tool_module("inkling2_validate_and_bench_base_parity", "validate_and_bench.py")
     (tmp_path / "genai_config.json").write_text(json.dumps({
         "model": {"decoder": {"filename": "base.onnx"}},
@@ -1157,9 +1157,14 @@ def test_dflash2_parity_stages_base_config_even_with_a_profile_named_none(tmp_pa
 
     def run(engine, _og, prompt, _generate, use_spec):
         runs.append((engine.decoder, engine.speculative, prompt, use_spec))
-        return {"generated": [7, 8, 9]}
+        return {"generated": generated}
 
     monkeypatch.setattr(tool, "run_engine_single", run)
+    return tool, runs
+
+
+def test_dflash2_parity_stages_base_config_even_with_a_profile_named_none(tmp_path, monkeypatch):
+    tool, runs = _fake_dflash2_parity(tmp_path, monkeypatch, [7, 8, 9])
     args = SimpleNamespace(generate=2, plugin="", model=tmp_path, prompt="sample")
     with pytest.raises(ValueError, match="at least three generated tokens"):
         tool.cmd_dflash2_parity(args)
@@ -1171,6 +1176,15 @@ def test_dflash2_parity_stages_base_config_even_with_a_profile_named_none(tmp_pa
         ("profile.onnx", False, [1, 2], False),
         ("profile.onnx", True, [1, 2], True),
     ]
+
+
+@pytest.mark.parametrize("generated", [[], [7]])
+def test_dflash2_parity_reports_a_short_target_only_generation(tmp_path, monkeypatch, generated):
+    tool, runs = _fake_dflash2_parity(tmp_path, monkeypatch, generated)
+    args = SimpleNamespace(generate=3, plugin="", model=tmp_path, prompt="sample")
+    with pytest.raises(RuntimeError, match=r"base\.onnx: target-only generation hit EOS or the turn limit"):
+        tool.cmd_dflash2_parity(args)
+    assert runs == [("base.onnx", False, [1, 2], False)]
 
 
 def test_evaluate_kv_packages_protocol_profile_and_bench_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
