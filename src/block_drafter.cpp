@@ -286,6 +286,7 @@ void BuildUbTreeProposal(const BlockDrafterLattice& lattice, int32_t anchor_toke
   const size_t max_nodes = 1 + depth_count * width;
   const size_t actual_budget = std::min(budget, max_nodes - 1);
   constexpr float neg_inf = -std::numeric_limits<float>::max();
+  const auto valid_edge = [](float score) { return std::isfinite(score) && score > neg_inf * 0.5f; };
 
   std::vector<int32_t> tokens(max_nodes, 0);
   std::vector<int32_t> parents(max_nodes, -1);
@@ -310,12 +311,27 @@ void BuildUbTreeProposal(const BlockDrafterLattice& lattice, int32_t anchor_toke
     for (size_t p = 0; p < width; ++p) {
       const float f_score = frontier_scores[p];
       const float* edge_row = depth_edges + frontier_cands[p] * candidate_k;
+      float row_max = neg_inf;
+      if (f_score > neg_inf * 0.5f) {
+        for (size_t s = 0; s < candidate_k; ++s) {
+          if (valid_edge(edge_row[s])) row_max = std::max(row_max, edge_row[s]);
+        }
+      }
+      // DFlash 2 emits raw logits, while UBTree emits log probabilities. Normalize both per predecessor.
+      float log_sum = 0.0f;
+      if (row_max != neg_inf) {
+        float sum = 0.0f;
+        for (size_t s = 0; s < candidate_k; ++s) {
+          if (valid_edge(edge_row[s])) sum += std::exp(edge_row[s] - row_max);
+        }
+        log_sum = std::log(sum);
+      }
       for (size_t s = 0; s < candidate_k; ++s) {
         const size_t flat = p * candidate_k + s;
         const float raw_edge = edge_row[s];
         float val = neg_inf;
-        if (f_score > neg_inf * 0.5f && std::isfinite(raw_edge) && raw_edge > neg_inf * 0.5f) {
-          val = f_score + std::min(0.0f, raw_edge);
+        if (row_max != neg_inf && valid_edge(raw_edge)) {
+          val = f_score + ((raw_edge - row_max) - log_sum);
           if (!std::isfinite(val)) val = neg_inf;
         }
         expanded[flat] = {val, flat};
@@ -467,7 +483,7 @@ void SampleUbTreeProposal(const BlockDrafterLattice& lattice, int32_t anchor_tok
     return;
   }
 
-  // Build the calibrated UBTree skeleton (parents and depths) from UBTreeSelector log-probs.
+  // Build the tree skeleton from the normalized selector rows.
   BuildUbTreeProposal(lattice, anchor_token, budget, supertree_width, depth_bonus,
                       out_tokens, out_parent_ids, out_depths);
   const size_t node_count = out_tokens.size();

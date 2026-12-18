@@ -4171,17 +4171,16 @@ TEST(Dflash2ConfigTest, BuildUbTreeProposalConstructsValidTopologicalTree) {
       302,
       303,
   };
-  lattice.scores.assign(lattice.Steps() * lattice.top_k * lattice.top_k, -10.0f);
-  // Root edges (depth 0, row p=0): favor 100 (-0.2) and 101 (-0.5)
-  lattice.scores[0 * 16 + 0 * 4 + 0] = -0.2f;
-  lattice.scores[0 * 16 + 0 * 4 + 1] = -0.5f;
-  lattice.scores[0 * 16 + 0 * 4 + 2] = -2.0f;
-  // Depth 1 edges from 100 (p=0): favor 200 (-0.1) and 201 (-0.8); from 101 (p=1): favor 202 (-0.3)
-  lattice.scores[1 * 16 + 0 * 4 + 0] = -0.1f;
-  lattice.scores[1 * 16 + 0 * 4 + 1] = -0.8f;
-  lattice.scores[1 * 16 + 1 * 4 + 2] = -0.3f;
-  // Depth 2 edges from 200 (p=0): favor 300 (-0.15)
-  lattice.scores[2 * 16 + 0 * 4 + 0] = -0.15f;
+  lattice.scores.assign(lattice.Steps() * lattice.top_k * lattice.top_k, std::log(0.25f));
+  const auto set_row = [&](size_t depth, size_t parent, const std::array<float, 4>& probabilities) {
+    std::transform(probabilities.begin(), probabilities.end(),
+                   lattice.scores.begin() + (depth * 4 + parent) * 4,
+                   [](float probability) { return std::log(probability); });
+  };
+  set_row(0, 0, {0.60f, 0.30f, 0.07f, 0.03f});
+  set_row(1, 0, {0.80f, 0.12f, 0.04f, 0.04f});
+  set_row(1, 1, {0.05f, 0.05f, 0.85f, 0.05f});
+  set_row(2, 0, {0.90f, 0.04f, 0.03f, 0.03f});
 
   std::vector<int32_t> draft_tokens;
   std::vector<int32_t> parent_ids;
@@ -4207,7 +4206,7 @@ TEST(Dflash2ConfigTest, BuildUbTreeProposalConstructsValidTopologicalTree) {
       }
     }
   }
-  // Highest cumulative log-prob nodes must be selected: 100 (-0.2), 200 (-0.3), 300 (-0.45), 101 (-0.5), 202 (-0.8).
+  // Select the highest joint probabilities: 100 (.60), 200 (.48), 300 (.432), 101 (.30), 202 (.255).
   const std::vector<int32_t> expected_sorted_drafts{100, 101, 200, 202, 300};
   std::vector<int32_t> sorted_drafts = draft_tokens;
   std::sort(sorted_drafts.begin(), sorted_drafts.end());
@@ -4227,6 +4226,24 @@ TEST(Dflash2ConfigTest, BuildUbTreeProposalConstructsValidTopologicalTree) {
                                       edge_tokens, edge_parents, edge_depths));
   ASSERT_EQ(edge_tokens.size(), 2u);
   EXPECT_NE(edge_tokens[0], edge_tokens[1]);
+}
+
+TEST(Dflash2ConfigTest, BuildUbTreeProposalNormalizesRawSelectorLogits) {
+  const BlockDrafterLattice lattice{
+      2,
+      {10, 11, 20, 21},
+      {1.0f, 1.25f, 0.0f, 0.0f,
+       100.0f, 91.0f, 1.0f, 1.0f},
+  };
+  std::vector<int32_t> tokens, parents, depths;
+  BuildUbTreeProposal(lattice, 42, /*budget=*/1, /*supertree_width=*/2, 0.0f, tokens, parents, depths);
+  EXPECT_EQ(tokens, (std::vector<int32_t>{11}));
+
+  // Token 20 under 10 has ~0.438 joint probability, more than either child under 11 (~0.281).
+  BuildUbTreeProposal(lattice, 42, /*budget=*/3, /*supertree_width=*/2, 0.0f, tokens, parents, depths);
+  EXPECT_EQ(tokens, (std::vector<int32_t>{11, 10, 20}));
+  EXPECT_EQ(parents, (std::vector<int32_t>{-1, 0, 0, 2}));
+  EXPECT_EQ(depths, (std::vector<int32_t>{0, 1, 1, 2}));
 }
 
 TEST(Dflash2ConfigTest, SampleUbTreeProposalAndResidualVerificationPreserveTargetDistribution) {

@@ -13,8 +13,9 @@ model-builder package and, optionally, an EXL3 package (for example the output o
 ``model.embedding`` and every runtime-profile overlay), and each graph is linked together with the external-data
 files its own initializers name, after checking that they stay inside the package and cover every tensor's bytes.
 Packages that configure vision, speech or encoder components are rejected before any output is written. The
-drafter KV page size follows each target's ``engine.dynamic_batching.block_size``. The batch-4 tier
-is rejected if it would replace an existing tier's decoder, session options, or other non-tuning settings.
+drafter uses the target's configured auxiliary output binding and ``engine.dynamic_batching.block_size``.
+The discrete-only batch-4 tier is rejected if it would narrow a tier without a device-type restriction or
+replace an existing tier's decoder, session options, or other non-tuning settings.
 
 One drafter is exported per activation dtype of the configured decoders (``ubtree.onnx`` for the base decoder,
 ``ubtree_<dtype>.onnx`` for another), each adopting its paired decoder's LM head (INT4 ``MatMulNBits`` or EXL3
@@ -31,6 +32,7 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -361,6 +363,7 @@ class TargetPackage:
     src: Path
     cfg: dict
     page_size: int
+    aux_name: str
     decoders: list[str]
     embeddings: list[str]
     decoder_dtypes: dict[str, int]
@@ -414,7 +417,7 @@ def inspect_target_package(src: Path) -> TargetPackage:
         if dtype not in DRAFTER_DTYPES:
             raise ValueError(f"{path}: {aux_name} must be FP16 or BF16 for the UBTree drafter, got {dtype}")
         decoder_dtypes[decoder] = dtype
-    package = TargetPackage(src, cfg, page_size, decoders, embeddings, decoder_dtypes)
+    package = TargetPackage(src, cfg, page_size, aux_name, decoders, embeddings, decoder_dtypes)
     package.sidecars = {graph: graph_sidecars(src, graph) for graph in package.graphs}
     generated = {
         path.casefold() for name in package.drafter_names().values() for path in (name, f"{name}.data")
@@ -461,13 +464,12 @@ def build_ubtree_drafter(
         embed_weight=embed_weight,
         skip_lm_head_weight=True,
     )
-    builder.cache_dir = str(out_dir / "_tmp_cache")
-    os.makedirs(builder.cache_dir, exist_ok=True)
-    builder.make_model()
-    builder.adopt_target_tensors(str(target_onnx))
-    load_adopted_lm_head(builder)
-    builder.save_model(str(out_dir))
-    shutil.rmtree(builder.cache_dir, ignore_errors=True)
+    with tempfile.TemporaryDirectory(dir=out_dir, prefix=".ubtree-cache-") as cache_dir:
+        builder.cache_dir = cache_dir
+        builder.make_model()
+        builder.adopt_target_tensors(str(target_onnx))
+        load_adopted_lm_head(builder)
+        builder.save_model(str(out_dir))
     section = builder.genai_config_section()
     section["aux_hidden_state_layers"] = [int(layer) + 1 for layer in builder.target_layer_ids]
     return section
@@ -498,7 +500,8 @@ def insert_memory_tier(profiles: list[dict], profile: dict, base_config: dict) -
 
     GenAI rejects overlapping eligibility ranges, so a tier that straddles one edge of the new range is clipped to
     end before (or start after) it. A tier inside the new range, or one that would have to be split, is an error.
-    The batch-4 tier can retune batching and chunk size, but must not drop other source overrides.
+    Clipping must preserve device-type coverage. The batch-4 tier can retune batching and chunk size, but must not
+    drop other source overrides.
     """
     def displaced_field(source: dict, replacement: dict, base: dict, prefix: tuple[str, ...] = ()) -> str | None:
         for key, value in source.items():
@@ -519,13 +522,19 @@ def insert_memory_tier(profiles: list[dict], profile: dict, base_config: dict) -
         if other.get("id") == profile["id"]:
             raise ValueError(f"runtime profile {profile['id']!r} is reserved for batch-4 tuning")
         other_eligibility = other.get("eligibility", {})
-        integrated = (other_eligibility.get("is_integrated"), eligibility.get("is_integrated"))
-        if None not in integrated and integrated[0] != integrated[1]:
+        other_integrated = other_eligibility.get("is_integrated", other_eligibility.get("is_integrated_device"))
+        integrated = eligibility.get("is_integrated", eligibility.get("is_integrated_device"))
+        if other_integrated is not None and integrated is not None and other_integrated != integrated:
             continue
         other_low = other_eligibility.get("minimum_total_device_memory_bytes", 0)
         other_high = other_eligibility.get("maximum_total_device_memory_bytes")
         if other_low > high or (other_high is not None and other_high < low):
             continue
+        if other_integrated is None and integrated is not None:
+            raise ValueError(
+                f"runtime profile {other.get('id')!r} covers all device types; cannot clip it for "
+                f"{profile['id']!r} with is_integrated={integrated}"
+            )
         inside = other_low >= low and other_high is not None and other_high <= high
         around = other_low < low and (other_high is None or other_high > high)
         if inside or around:
@@ -682,6 +691,7 @@ def build_package(
     drafter_cfg = configs_by_drafter[base_drafter]
     tree_budget = min(drafter_cfg["tree_budget"], 15)
     drafter_cfg.update(
+        main_aux_hidden_states=target.aux_name,
         shared_initializers=shared_inits,
         tree_budget=tree_budget,
         tree_budget_multibatch=min(tree_budget, 7),
