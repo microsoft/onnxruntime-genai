@@ -365,6 +365,10 @@ TEST(PipelineLoraTests, SkipsInactiveStagesAndSupportsPromptScopedAdapter) {
   generator->GenerateNextToken();
   ASSERT_EQ(generator->GetSequenceCount(0), 3u);
   EXPECT_EQ(generator->GetSequenceData(0)[2], 3);
+
+  generator->GenerateNextToken();
+  ASSERT_EQ(generator->GetSequenceCount(0), 4u);
+  EXPECT_EQ(generator->GetSequenceData(0)[3], 1);
 }
 
 TEST(PipelineLoraTests, RejectsDuplicateAndOverlappingAdaptersWithoutMutatingState) {
