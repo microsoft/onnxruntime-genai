@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 #include "session_options.h"
+#include "interface.h"
 
 #include "models/session_options.h"
 
@@ -16,6 +17,15 @@ DeviceInterface* AppendExecutionProvider(OrtSessionOptions& session_options,
   session_options.AddConfigEntry("session.inter_op.allow_spinning", "0");
   session_options.AddConfigEntry("session.intra_op.allow_spinning", "0");
   session_options.AddConfigEntry("model_root", config.config_path.string().c_str());
+
+  // RyzenAI mode (enable_rmm=1): the VitisAI device registers the EP and allocates from its NPU memory.
+  for (const auto& [key, value] : provider_options.options) {
+    if (key == "enable_rmm" && (value == "1" || value == "true")) {
+      auto device = GetDeviceInterface(DeviceType::VitisAI);
+      static_cast<VitisAIInterface*>(device)->SetupProvider(session_options, provider_options.options);
+      return device;
+    }
+  }
 
   // VitisAI does not have a device type specific allocator, so we use CPU
   // as the device type.
