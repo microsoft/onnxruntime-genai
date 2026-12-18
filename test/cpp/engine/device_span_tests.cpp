@@ -95,6 +95,17 @@ TEST(DeviceInterfaceVersionTest, RejectsAnAddOnBuiltBeforeTheAllowZeroSelectedLo
   EXPECT_NO_THROW(CheckDeviceInterfaceVersion(kDeviceInterfaceVersion));
 }
 
+// Config::Model::Vision gained video_filename, which grew the vision block and moved the offsets of the Config members
+// after it. The host must reject an add-on built before it (which reports at most 31) instead of letting it read
+// Config at stale offsets.
+TEST(DeviceInterfaceVersionTest, RejectsAnAddOnBuiltBeforeTheVisionVideoFilenameConfigLayout) {
+  constexpr uint32_t kVersionOfTheVisionVideoFilename = 32;
+  EXPECT_GE(kDeviceInterfaceVersion, kVersionOfTheVisionVideoFilename);
+  EXPECT_THROW(CheckDeviceInterfaceVersion(kVersionOfTheVisionVideoFilename - 1), std::runtime_error);
+  EXPECT_THROW(CheckDeviceInterfaceVersion(kDeviceInterfaceVersion + 1), std::runtime_error);
+  EXPECT_NO_THROW(CheckDeviceInterfaceVersion(kDeviceInterfaceVersion));
+}
+
 TEST(DeviceSpanTest, RangeUploadForwardsTheByteRangeOfTheSubspan) {
   auto buffer = std::make_shared<RangeUploadRecorder>(16 * sizeof(int32_t));
   auto* recorder = buffer.get();
