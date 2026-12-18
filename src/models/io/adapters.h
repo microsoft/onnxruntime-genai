@@ -2,8 +2,10 @@
 // Licensed under the MIT License.
 #pragma once
 
+#include <string>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 namespace Generators {
 
@@ -58,6 +60,10 @@ struct Adapters : std::enable_shared_from_this<Adapters>, ExternalRefCounted<Ada
 
   std::pair<const OrtLoraAdapter*, std::unordered_set<std::string>> AcquireAdapterWithParameterNames(
       const std::string& adapter_name);
+
+  void ValidateNoParameterOverlap(const std::vector<std::string>& active_names,
+                                  const std::string& candidate_name,
+                                  const std::unordered_set<std::string>& candidate_params) const;
 
  private:
   const bool collect_parameter_names_{false};
