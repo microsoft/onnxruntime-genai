@@ -44,7 +44,13 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parents[2] / "src" / "python" / "py" / "models"))
 
-from quant_utils import dequantize_blockwise, quantize_blockwise, repack_mxfp4_for_qmoe  # noqa: E402,F401
+from quant_utils import (  # noqa: E402,F401
+    dequantize_blockwise,
+    prepack_sm80,
+    quantize_blockwise,
+    repack_mxfp4_for_qmoe,
+    sm80_prepack_supported,
+)
 from pytorch_ref import (  # noqa: E402
     ATTN_DIM,
     ATTN_HEADS,
@@ -99,7 +105,7 @@ class Recipe:
     shared_bits: int = 8  # shared experts
     latent_bits: int = 16  # routed_expert_down_proj / routed_expert_up_proj
     lm_head_bits: int = 8
-    experts: str = "mxfp4"  # mxfp4 (exact passthrough) or int4
+    experts: str = "mxfp4"  # mxfp4 (exact passthrough), int4, cptc or cptc_var (MoEPacked, see cptc_dir)
     block_size: int = 32
     fp8_kv: bool = True  # E4M3 round-trip of attention K/V (the checkpoint's FP8 KV cache)
     gdn_precision: str = "fp32"  # ep.cuda.gated_delta_net_bf16_precision
@@ -111,11 +117,39 @@ class Recipe:
     # verify-capable: hidden_states output plus compact state_update capture of mtp_depth + 1 tokens per request for
     # every fixed state (convolution windows, GDP recurrences, indexer keys).
     mtp_depth: int = 0
+    # Store BF16-activation INT4/INT8 MatMulNBits weights in the CUDA SM80 fpA_intB layout (weight_prepacked=1) so the
+    # EP skips runtime prepacking. Projections whose shape the prepacked kernels do not cover stay unprepacked.
+    prepack: bool = True
+    # LM head activation and logits type: "bf16" unembeds the BF16 readout with prepacked weights (shareable with the
+    # MTP head) into BF16 logits; "fp16" casts the readout to FP16 first (FP16 scales and logits, 8x finer logit
+    # steps); "fp32" unembeds in FP32 (unprepacked FP32 MatMulNBits, FP32 logits).
+    lm_head_dtype: str = "bf16"
+    # experts = "cptc" / "cptc_var": MoEPacked CPTC_INT8 (fixed per-layer rates) / CPTC_INT8_VAR (per-expert rates)
+    # slabs read from this checkpoint directory (see cptc_nemochonk.py).
+    cptc_dir: str = ""
+    # MTP head precision. mtp_bits: every MTP linear projection (mtp_linear, attention q/kv/o, shared experts, latent
+    # down/up); 0 = the target's per-group bits. mtp_latent_bits / mtp_shared_bits override it for those groups. The
+    # MTP router stays FP32 and its indexer follows indexer_bits.
+    mtp_bits: int = 0
+    mtp_latent_bits: int = 0
+    mtp_shared_bits: int = 0
+    # MTP expert format: "" = the target's (MXFP4 when the target's are CPTC), or "mxfp4" / "int4".
+    mtp_experts: str = ""
+    # 0 = the drafts reuse the target's LM head; 4 / 8 = the MTP head has its own INT4 / INT8 unembedding.
+    mtp_lm_head_bits: int = 0
+    # Target attention KV cache: "bf16" or "int8" (symmetric per-channel, SparsePagedAttention PER_CHANNEL) with the
+    # calibrated scales of kv_scales (kv_calibrate.py JSON). The MTP head keeps its BF16 cache.
+    kv_cache: str = "bf16"
+    kv_scales: str = ""
 
 
 # ---------------------------------------------------------------------------------------------
 # External data + graph helpers
 # ---------------------------------------------------------------------------------------------
+
+
+def logits_type(r: Recipe) -> int:
+    return {"fp32": F32, "fp16": TensorProto.FLOAT16, "bf16": BF16}[r.lm_head_dtype]
 
 
 def onnx_dtype(t: torch.Tensor) -> int:
@@ -140,6 +174,8 @@ def tensor_bytes(t: torch.Tensor) -> bytes:
 class DataWriter:
     def __init__(self, path: Path):
         self.path = path
+        # A fresh inode: other packages may hard-link the file being replaced.
+        path.unlink(missing_ok=True)
         self.file = open(path, "wb")
         self.offset = 0
 
@@ -235,7 +271,7 @@ def block_layout(pattern: str, max_layers: int | None = None) -> list[tuple[int,
 
 class NemoChonkBuilder:
     def __init__(self, model_dir: Path, out_dir: Path, recipe: Recipe, max_layers: int | None = None,
-                 experts_from: Path | None = None):
+                 experts_from: Path | None = None, mtp_only: bool = False):
         self.ckpt = Checkpoint(model_dir)
         self.out_dir = out_dir
         self.recipe = recipe
@@ -244,9 +280,17 @@ class NemoChonkBuilder:
         self.blocks = block_layout(self.pattern, max_layers)
         self.gdp_layers = [i for i, c, _ in self.blocks if c == "M"]
         self.attn_layers = [i for i, c, _ in self.blocks if c == "*"]
+        self.stats = {}
+        self.mtp_stats = {}
+        self.kv_scales = None  # layer id -> (k scales, v scales) of an int8 KV cache
+        if mtp_only:
+            # build_mtp() of an existing package: the target's data files are only read.
+            self.writer = self.g = self.expert_writer = None
+            self.expert_index, self.pending, self.capture_tokens = {}, None, 0
+            self.cu_rows = self.capture_rows = None
+            return
         self.writer = DataWriter(out_dir / "model.onnx.data")
         self.g = Graph(self.writer)
-        self.stats = {}
         self.pending = None  # deferred residual write, applied by the next read_streams()
         self.cu_rows = None  # cumulative_sequence_lengths * GDP_STEPS, shared by every GDP layer
         # Verify capture: tokens per request whose state transitions the target records (0 = not verify-capable).
@@ -256,11 +300,15 @@ class NemoChonkBuilder:
             raise ValueError("mtp_depth requires the fused graph")
         # Expert banks live in their own file so precision variants can hard-link them (--experts-from).
         self.expert_index_path = out_dir / "experts_index.json"
+        # CPTC slabs are identified by their checkpoint, not just the format.
+        experts_id = recipe.experts
+        if recipe.experts in ("cptc", "cptc_var"):
+            experts_id += f":{Path(recipe.cptc_dir).resolve()}"
         if experts_from is not None:
             src = Path(experts_from)
             index = json.loads((src / "experts_index.json").read_text())
-            if index["experts"] != recipe.experts:
-                raise ValueError(f"{src} holds {index['experts']} experts, recipe wants {recipe.experts}")
+            if index["experts"] != experts_id:
+                raise ValueError(f"{src} holds {index['experts']} experts, recipe wants {experts_id}")
             target = out_dir / "experts.onnx.data"
             if target.exists():
                 target.unlink()
@@ -268,7 +316,7 @@ class NemoChonkBuilder:
             self.expert_index = index
             self.expert_writer = None
         else:
-            self.expert_index = {"experts": recipe.experts, "tensors": {}}
+            self.expert_index = {"experts": experts_id, "tensors": {}}
             self.expert_writer = DataWriter(out_dir / "experts.onnx.data")
 
     # ---- weights ------------------------------------------------------------------------------
@@ -279,8 +327,9 @@ class NemoChonkBuilder:
     def count(self, key: str, nbytes: int):
         self.stats[key] = self.stats.get(key, 0) + nbytes
 
-    def linear(self, x: str, weight: torch.Tensor, bits: int, name: str, group: str, fp32: bool = False) -> str:
-        """y = x @ weight^T for a checkpoint weight [N, K]."""
+    def linear(self, x: str, weight: torch.Tensor, bits: int, name: str, group: str, fp32: bool = False,
+               fp16: bool = False) -> str:
+        """y = x @ weight^T for a checkpoint weight [N, K]; x is BF16 unless fp32 / fp16."""
         g = self.g
         n, k = weight.shape
         if bits == 16:
@@ -289,13 +338,17 @@ class NemoChonkBuilder:
             self.count(group, n * k * (4 if fp32 else 2))
             return g.op("MatMul", [x, wt], f"{name}/MatMul")
         block = self.recipe.block_size
-        scale_dtype = torch.float32 if fp32 else torch.bfloat16
+        scale_dtype = torch.float32 if fp32 else (torch.float16 if fp16 else torch.bfloat16)
         packed, scales = quantize_blockwise(weight, bits, block, scale_dtype)
+        attrs = {}
+        if self.recipe.prepack and not fp32 and sm80_prepack_supported(n, k, bits, block):
+            packed = prepack_sm80(packed, n, k, bits)
+            attrs["weight_prepacked"] = 1
         qw = g.init(f"{name}.qweight", packed)
         sc = g.init(f"{name}.scales", scales.reshape(-1))
         self.count(group, packed.numel() + scales.numel() * scales.element_size())
         return g.op("MatMulNBits", [x, qw, sc], f"{name}/MatMulNBits", domain=MS, K=k, N=n, bits=bits,
-                    block_size=block, accuracy_level=0)
+                    block_size=block, accuracy_level=0, **attrs)
 
     # ---- wide residual ------------------------------------------------------------------------
 
@@ -483,15 +536,30 @@ class NemoChonkBuilder:
         y = g.op("Cast", [y], f"{name}/o_bf16", to=BF16)
         return self.linear(y, self.w(f"{pre}.wo.weight"), r.gdp_out_bits, f"{name}.out_proj", "gdp_proj")
 
+    def kv_scale_inputs(self, idx: int, name: str) -> tuple[list[str], dict]:
+        """(k_scale, v_scale) SparsePagedAttention inputs and quantization attributes of target layer idx."""
+        if self.recipe.kv_cache == "bf16":
+            return ["", ""], {}
+        if self.kv_scales is None:
+            calib = json.loads(Path(self.recipe.kv_scales).read_text())
+            self.kv_scales = {lid: (k, v) for lid, k, v in zip(calib["layer_ids"], calib["scales"]["k_scales"],
+                                                                 calib["scales"]["v_scales"])}
+        k, v = self.kv_scales[idx]
+        ks = self.g.init(f"{name}.k_scale", torch.tensor(k, dtype=torch.float32).reshape(1, 1, ATTN_DIM))
+        vs = self.g.init(f"{name}.v_scale", torch.tensor(v, dtype=torch.float32).reshape(1, 1, ATTN_DIM))
+        return [ks, vs], {"k_quant_type": "PER_CHANNEL", "v_quant_type": "PER_CHANNEL"}
+
     def attention(self, idx: int, x: str, pre: str | None = None, name: str | None = None, fp8_kv: bool | None = None,
-                  group: str = "attn_proj", capture: int | None = None) -> str:
+                  group: str = "attn_proj", capture: int | None = None, proj_bits: int | None = None,
+                  kv_int8: bool | None = None) -> str:
         """NoPE MQA with DSA selection. `idx` names the paged-KV and indexer state; `pre` is the weight prefix."""
         g, r = self.g, self.recipe
         pre = pre or f"layers.{idx}.attention"
         name = name or f"/model/layers.{idx}/attn"
         fp8_kv = r.fp8_kv if fp8_kv is None else fp8_kv
+        proj_bits = proj_bits or r.attn_proj_bits
         qkv = self.linear(x, torch.cat([self.w(f"{pre}.wq.weight"), self.w(f"{pre}.wk.weight"), self.w(f"{pre}.wv.weight")]),
-                          r.attn_proj_bits, f"{name}.qkv_proj", group)
+                          proj_bits, f"{name}.qkv_proj", group)
         q, kv = g.op("Split", [qkv, g.const([ATTN_HEADS * ATTN_DIM, 2 * ATTN_DIM])], f"{name}/split_q", n_out=2,
                      axis=-1)
         if fp8_kv:
@@ -523,15 +591,17 @@ class NemoChonkBuilder:
         selected, counts, *_ = g.op(
             "PackedDsaIndexer", indexer_inputs, f"{name}/PackedDsaIndexer", domain=MS, index_topk=INDEX_TOP,
             state_capacity=r.indexer_capacity, fp8_round=1, state_update_capacity=capture, outputs=indexer_outputs)
+        kv_int8 = r.kv_cache == "int8" if kv_int8 is None else kv_int8
+        scales, quant = self.kv_scale_inputs(idx, name) if kv_int8 else (["", ""], {})
         attn, _, _ = g.op(
             "SparsePagedAttention",
             [q, k, v, f"past_key_values.{idx}.key", f"past_key_values.{idx}.value", "cumulative_sequence_lengths",
-             "past_sequence_lengths", "block_table", "", selected, counts, "", "", "", "", "", "", "", "", "", "",
+             "past_sequence_lengths", "block_table", "", selected, counts, "", "", "", "", "", "", "", "", *scales,
              "attention_metadata"],
             f"{name}/SparsePagedAttention", domain=MS, num_heads=ATTN_HEADS, kv_num_heads=1, scale=1.0 / 16.0,
             is_causal=1, attention_mode="selected_only", selected_kv_source="main", do_rotary=0,
-            outputs=[f"{name}/attn_out", f"present.{idx}.key", f"present.{idx}.value"])
-        return self.linear(attn, self.w(f"{pre}.wo.weight"), r.attn_proj_bits, f"{name}.o_proj", group)
+            outputs=[f"{name}/attn_out", f"present.{idx}.key", f"present.{idx}.value"], **quant)
+        return self.linear(attn, self.w(f"{pre}.wo.weight"), proj_bits, f"{name}.o_proj", group)
 
     def expert_init(self, name: str, make, dtype: int | None = None) -> str:
         """Expert initializer in experts.onnx.data; `make` builds the tensor only when it is not reused."""
@@ -557,13 +627,13 @@ class NemoChonkBuilder:
         self.count("experts", int(next(kv.value for kv in tensor.external_data if kv.key == "length")))
         return name
 
-    def experts(self, layer: str, name: str):
+    def experts(self, layer: str, name: str, kind: str):
         """QMoE expert initializers of checkpoint layer `layer`: (fc1_w, fc1_s, fc2_w, fc2_s, extra attributes)."""
         g, r = self.g, self.recipe
         pre = f"{layer}.experts"
         get = lambda e, n: self.w(f"{pre}.{e}.{n}")  # noqa: E731
         stack = lambda n: torch.stack([get(e, n) for e in range(NUM_EXPERTS)])  # noqa: E731
-        if r.experts == "mxfp4":
+        if kind == "mxfp4":
             n1 = self.expert_init(f"{name}.fc1_weight", lambda: repack_mxfp4_for_qmoe(stack("w1.weight")))
             n1s = self.expert_init(f"{name}.fc1_scales", lambda: stack("w1.weight_scale"), TensorProto.FLOAT8E8M0)
             n2 = self.expert_init(f"{name}.fc2_weight", lambda: repack_mxfp4_for_qmoe(stack("w2.weight")))
@@ -572,7 +642,7 @@ class NemoChonkBuilder:
             gs1, gs2 = g.init(f"{name}.fc1_global_scale", ones), g.init(f"{name}.fc2_global_scale", ones)
             return n1, n1s, n2, n2s, gs1, gs2, dict(quant_type="fp4", expert_weight_bits=4, block_size=32)
         w1, s1, w2, s2 = stack("w1.weight"), stack("w1.weight_scale"), stack("w2.weight"), stack("w2.weight_scale")
-        if r.experts == "int4":
+        if kind == "int4":
             from quantization.cuda_quantizer import _pack_weights_for_cuda_mixed_gemm  # noqa: PLC0415
 
             def quant(wp, sp):
@@ -593,22 +663,40 @@ class NemoChonkBuilder:
             n2, n2s = self.expert_init(f"{name}.fc2_weight", lambda: q2), self.expert_init(f"{name}.fc2_scales", lambda: sc2)
             return n1, n1s, n2, n2s, "", "", dict(quant_type="int", expert_weight_bits=4, block_size=r.block_size,
                                                   weights_prepacked=1)
-        raise ValueError(r.experts)
+        raise ValueError(kind)
 
-    def routed(self, idx: int, routed_in: str, pre: str | None = None, name: str | None = None) -> str:
+    def cptc_experts(self, idx: int, name: str):
+        """MoEPacked CPTC expert slabs of target block `idx` from `recipe.cptc_dir`: (fc1, fc2, gate_type, down_type)."""
+        ckpt = Path(self.recipe.cptc_dir)
+        meta = json.loads((ckpt / "allocation.json").read_text())["layers"][str(idx)]
+        load = lambda f: torch.from_numpy(np.load(ckpt / meta[f]))  # noqa: E731
+        n1 = self.expert_init(f"{name}.fc1_cptc", lambda: load("fc1_file"))
+        n2 = self.expert_init(f"{name}.fc2_cptc", lambda: load("fc2_file"))
+        return n1, n2, int(meta["fc1_packed_type"]), int(meta["fc2_packed_type"])
+
+    def routed(self, idx: int, routed_in: str, pre: str | None = None, name: str | None = None,
+               experts: str | None = None, latent_bits: int | None = None) -> str:
         g, r = self.g, self.recipe
         pre = pre or f"layers.{idx}"
         name = name or f"/model/layers.{idx}/moe"
+        kind = experts or r.experts
+        latent_bits = latent_bits or r.latent_bits
         logits = self.linear(g.op("Cast", [routed_in], f"{name}/router_in_f32", to=F32), self.w(f"{pre}.gate.weight"),
                              16, f"{name}.router", "router", fp32=True)
         bias = g.init(f"{name}.router_bias", self.w(f"{pre}.router_biases").float())
-        latent = self.linear(routed_in, self.w(f"{pre}.routed_expert_down_proj.weight"), r.latent_bits,
+        latent = self.linear(routed_in, self.w(f"{pre}.routed_expert_down_proj.weight"), latent_bits,
                              f"{name}.latent_down", "latent")
-        n1, n1s, n2, n2s, gs1, gs2, attrs = self.experts(pre, name)
-        out = g.op("QMoE", [latent, logits, n1, n1s, "", n2, n2s, "", "", "", "", "", "", "", bias, gs1, gs2],
-                   f"{name}/QMoE", domain=MS, k=TOP_K, activation_type="relu2", swiglu_limit=RELU2_CLAMP,
-                   normalize_routing_weights=1, routing_type="sigmoid", routed_scaling_factor=ROUTED_SCALE,
-                   **attrs)
+        if kind in ("cptc", "cptc_var"):
+            n1, n2, t1, t2 = self.cptc_experts(idx, name)
+            out = g.op("MoEPacked", [latent, logits, n1, "", n2, "", "", "", bias], f"{name}/MoEPacked", domain=MS,
+                       k=TOP_K, activation_type="relu2", relu2_softcap=RELU2_CLAMP, routing_type="sigmoid",
+                       normalize_routing_weights=1, routed_scaling_factor=ROUTED_SCALE, gate_type=t1, down_type=t2)
+        else:
+            n1, n1s, n2, n2s, gs1, gs2, attrs = self.experts(pre, name, kind)
+            out = g.op("QMoE", [latent, logits, n1, n1s, "", n2, n2s, "", "", "", "", "", "", "", bias, gs1, gs2],
+                       f"{name}/QMoE", domain=MS, k=TOP_K, activation_type="relu2", swiglu_limit=RELU2_CLAMP,
+                       normalize_routing_weights=1, routing_type="sigmoid", routed_scaling_factor=ROUTED_SCALE,
+                       **attrs)
         if r.fused:
             y = g.op("SimplifiedLayerNormalization",
                      [out, g.init(f"{name}.latent_norm", self.w(f"{pre}.routed_expert_norm.weight"))],
@@ -619,7 +707,7 @@ class NemoChonkBuilder:
             y = g.op("SimplifiedLayerNormalization", [y, nw], f"{name}/latent_norm", axis=-1, epsilon=RMS_EPS,
                      stash_type=1)
             y = g.op("Cast", [y], f"{name}/latent_bf16", to=BF16)
-        return self.linear(y, self.w(f"{pre}.routed_expert_up_proj.weight"), r.latent_bits, f"{name}.latent_up",
+        return self.linear(y, self.w(f"{pre}.routed_expert_up_proj.weight"), latent_bits, f"{name}.latent_up",
                            "latent")
 
     # ---- whole model --------------------------------------------------------------------------
@@ -638,8 +726,9 @@ class NemoChonkBuilder:
             g.input("state_update_active", I32, [1])
         for i in self.attn_layers:
             for kind in ("key", "value"):
-                g.input(f"past_key_values.{i}.{kind}", BF16, ["num_blocks", "block_size", 1, ATTN_DIM])
-                g.output(f"present.{i}.{kind}", BF16, ["num_blocks", "block_size", 1, ATTN_DIM])
+                kv_type = TensorProto.INT8 if r.kv_cache == "int8" else BF16
+                g.input(f"past_key_values.{i}.{kind}", kv_type, ["num_blocks", "block_size", 1, ATTN_DIM])
+                g.output(f"present.{i}.{kind}", kv_type, ["num_blocks", "block_size", 1, ATTN_DIM])
             g.input(f"past.{i}.indexer_key", BF16, ["batch_size", r.indexer_capacity, INDEX_DIM])
             g.input(f"past.{i}.indexer_kv_buffer", BF16, ["batch_size", 1, INDEX_DIM])
             g.input(f"past.{i}.indexer_state_lengths", I32, ["batch_size", 2])
@@ -706,10 +795,17 @@ class NemoChonkBuilder:
             g.nodes[-1].output[1] = hidden = "hidden_states"
             g.output("hidden_states", BF16, ["num_tokens", HIDDEN])
         hidden = g.op("Gather", [hidden, "logits_indices"], "/model/logits_rows", axis=0)
-        hidden = g.op("Cast", [hidden], "/model/final_f32", to=F32)
-        logits = self.linear(hidden, self.w("output.weight"), r.lm_head_bits, "lm_head", "lm_head", fp32=True)
+        if r.lm_head_dtype == "fp32":
+            hidden = g.op("Cast", [hidden], "/model/final_f32", to=F32)
+            self.linear(hidden, self.w("output.weight"), r.lm_head_bits, "lm_head", "lm_head", fp32=True)
+        else:
+            # 16-bit logits straight from the unembedding, as the Qwen4 packages do.
+            fp16 = r.lm_head_dtype == "fp16"
+            if fp16:
+                hidden = g.op("Cast", [hidden], "/model/final_f16", to=TensorProto.FLOAT16)
+            self.linear(hidden, self.w("output.weight"), r.lm_head_bits, "lm_head", "lm_head", fp16=fp16)
         g.nodes[-1].output[0] = "logits"
-        g.output("logits", F32, ["num_logits", VOCAB])
+        g.output("logits", logits_type(r), ["num_logits", VOCAB])
         print()
         model = self.save_graph("model.onnx", "nemochonk")
         self.writer.close()
@@ -747,7 +843,7 @@ class NemoChonkBuilder:
                            offset=int(ext["offset"]))
         return data.view(dtype).reshape(list(tensor.dims))
 
-    def build_mtp(self):
+    def build_mtp(self, target_graph: onnx.GraphProto | None = None):
         """mtp.onnx: the checkpoint's MTP head (GenAI model.mtp, chained greedy drafts).
 
         Inputs are the target's packed rows plus `hidden_states`, the target's (or the previous draft step's) final
@@ -758,12 +854,15 @@ class NemoChonkBuilder:
           state = rms(sum + (shared + routed)) * mtp_norm  -> hidden_states_out, logits = head(state)
         """
         r = self.recipe
-        target = {t.name: t for t in self.g.initializers}
+        target_inits, target_nodes = ((self.g.initializers, self.g.nodes) if target_graph is None else
+                                      (target_graph.initializer, target_graph.node))
+        target = {t.name: t for t in target_inits}
         saved = (self.g, self.writer, self.expert_writer, self.expert_index, self.pending, self.stats,
                  self.capture_tokens)
         self.writer = DataWriter(self.out_dir / "mtp.onnx.data")
         self.g = g = Graph(self.writer)
-        self.expert_writer, self.expert_index = self.writer, {"experts": r.experts, "tensors": {}}
+        mtp_experts = r.mtp_experts or ("mxfp4" if r.experts in ("cptc", "cptc_var") else r.experts)
+        self.expert_writer, self.expert_index = self.writer, {"experts": mtp_experts, "tensors": {}}
         self.pending, self.stats, self.capture_tokens = None, {}, 0
         L = "mtp_layers.0"
         one = torch.ones(1)
@@ -799,21 +898,23 @@ class NemoChonkBuilder:
                       ["hidden_states", g.init("/mtp/norm_h.weight", self.w("mtp_norm_h.weight"))],
                       "/mtp/norm_h", axis=-1, epsilon=RMS_EPS, stash_type=1)
             pair = g.op("Concat", [en, hn], "/mtp/pair", axis=-1)
-            s = self.linear(pair, self.w("mtp_linear.weight"), r.attn_proj_bits, "/mtp/linear", "mtp")
+            mb = r.mtp_bits or None
+            s = self.linear(pair, self.w("mtp_linear.weight"), mb or r.attn_proj_bits, "/mtp/linear", "mtp")
             # One FP32 stream; the attention and shortcut-MoE norms read it in one kernel.
             stream = g.op("Unsqueeze", [g.op("Cast", [s], "/mtp/s_f32", to=F32), g.const([1])], "/mtp/stream")
             _, (x, routed_in) = self.read_streams(
                 stream, [(one, self.w(f"{L}.attention_norm.weight")), (one, self.w(f"{L}.shortcut_moe_pre_norm.weight"))],
                 "/mtp/mixer_read")
-            routed = self.routed(0, routed_in, pre=L, name="/mtp/moe")
+            routed = self.routed(0, routed_in, pre=L, name="/mtp/moe", experts=mtp_experts,
+                                 latent_bits=r.mtp_latent_bits or mb)
             y = self.attention(0, x, pre=f"{L}.attention", name="/mtp/attn", fp8_kv=False, group="mtp",
-                               capture=capture)
+                               capture=capture, proj_bits=mb, kv_int8=False)
             x2, _, _, s2 = g.op(
                 "SkipSimplifiedLayerNormalization",
                 [s, y, g.init("/mtp/ffn_norm.weight", self.w(f"{L}.ffn_norm.weight"))], "/mtp/ffn_norm", domain=MS,
                 epsilon=RMS_EPS, outputs=["/mtp/ffn_in", "", "", "/mtp/sum"])
             shared = self.mlp(x2, self.w(f"{L}.shared_experts.w1.weight"), self.w(f"{L}.shared_experts.w2.weight"),
-                              r.shared_bits, "/mtp/shared", "mtp")
+                              r.mtp_shared_bits or mb or r.shared_bits, "/mtp/shared", "mtp")
             stream = g.op("Unsqueeze", [g.op("Cast", [s2], "/mtp/sum_f32", to=F32), g.const([1])], "/mtp/sum_stream")
             self.pending = (shared, routed, (None, one, one), "/mtp/final")
             _, (state,) = self.read_streams(stream, [(one, self.w("mtp_norm.weight"))], "/mtp/final",
@@ -821,9 +922,22 @@ class NemoChonkBuilder:
             g.nodes[-1].output[1] = state = "hidden_states_out"
             g.output("hidden_states_out", BF16, ["num_tokens", HIDDEN])
 
-            # Drafts only need the argmax: unembed in BF16 with the target's int8 weights and BF16 scales.
+            # Drafts only need the argmax: unembed with the target's quantized weights (or the head's own) and emit
+            # logits of the target's type.
             rows = g.op("Gather", [state, "logits_indices"], "/mtp/logits_rows", axis=0)
-            if r.lm_head_bits < 16:
+            if r.lm_head_dtype == "fp16":
+                rows = g.op("Cast", [rows], "/mtp/logits_rows_f16", to=TensorProto.FLOAT16)
+            if r.mtp_lm_head_bits:
+                logits = self.linear(rows, self.w("output.weight"), r.mtp_lm_head_bits, "/mtp/lm_head", "mtp_lm_head",
+                                     fp16=r.lm_head_dtype == "fp16")
+            elif r.lm_head_bits < 16 and r.lm_head_dtype != "fp32":
+                # The target LM head is already 16-bit (and prepacked when eligible): share its weights and scales.
+                lm_node = next(nd for nd in target_nodes if nd.name == "lm_head/MatMulNBits")
+                lm_attrs = {a.name: helper.get_attribute_value(a) for a in lm_node.attribute}
+                qweight = self.reuse_tensor(target["lm_head.qweight"])
+                sc = self.reuse_tensor(target["lm_head.scales"])
+                logits = g.op("MatMulNBits", [rows, qweight, sc], "/mtp/lm_head", domain=MS, **lm_attrs)
+            elif r.lm_head_bits < 16:
                 qweight = self.reuse_tensor(target["lm_head.qweight"])
                 scales = torch.from_numpy(self.read_external(target["lm_head.scales"]).copy()).to(torch.bfloat16)
                 sc = g.init("/mtp/lm_head.scales", scales)
@@ -833,9 +947,13 @@ class NemoChonkBuilder:
             else:
                 wt = g.init("/mtp/lm_head.weight_t", self.w("output.weight").t().contiguous())
                 logits = g.op("MatMul", [rows, wt], "/mtp/lm_head")
-            g.op("Cast", [logits], "/mtp/logits_f32", to=F32, outputs=["logits"])
-            g.output("logits", F32, ["num_logits", VOCAB])
+            if r.lm_head_dtype == "fp32":
+                g.op("Cast", [logits], "/mtp/logits_f32", to=F32, outputs=["logits"])
+            else:
+                g.nodes[-1].output[0] = "logits"
+            g.output("logits", logits_type(r), ["num_logits", VOCAB])
             self.save_graph("mtp.onnx", "nemochonk_mtp")
+            self.mtp_stats = dict(self.stats)
             for k, v in sorted(self.stats.items()):
                 print(f"  mtp {k:12s} {v / 2**30:8.3f} GiB")
         finally:
@@ -1022,12 +1140,27 @@ def main():
     ap.add_argument("--experts-from", type=Path, default=None, help="Hard-link experts.onnx.data from this package")
     ap.add_argument("--config-only", action="store_true",
                     help="Only rewrite genai_config.json of an existing package (recipe from its build_recipe.json)")
+    ap.add_argument("--mtp-only", action="store_true",
+                    help="Only rebuild mtp.onnx(.data) of an existing package: its build_recipe.json updated with "
+                         "--recipe (e.g. mtp_bits). The package's model.onnx.data is read, not written.")
     args = ap.parse_args()
 
     pattern = json.loads((args.model / "params.json").read_text())["hybrid_layer_pattern"]
     if args.config_only:
         built = json.loads((args.out / "build_recipe.json").read_text())
         write_genai_config(args.out, pattern, built["max_layers"], Recipe(**built["recipe"]), args)
+        return
+    if args.mtp_only:
+        built = json.loads((args.out / "build_recipe.json").read_text())
+        recipe = Recipe(**{**built["recipe"], **(json.loads(args.recipe) if args.recipe else {})})
+        if recipe.mtp_depth <= 0:
+            raise ValueError("--mtp-only needs mtp_depth > 0")
+        print("recipe:", json.dumps(asdict(recipe)))
+        builder = NemoChonkBuilder(args.model, args.out, recipe, built["max_layers"], mtp_only=True)
+        builder.build_mtp(onnx.load(str(args.out / "model.onnx"), load_external_data=False).graph)
+        built["recipe"], built["mtp_bytes"] = asdict(recipe), builder.mtp_stats
+        (args.out / "build_recipe.json").write_text(json.dumps(built, indent=2))
+        write_genai_config(args.out, pattern, built["max_layers"], recipe, args)
         return
 
     recipe = Recipe(**json.loads(args.recipe)) if args.recipe else Recipe()
@@ -1038,7 +1171,8 @@ def main():
     write_genai_config(args.out, pattern, args.max_layers, recipe, args)
     write_tokenizer(args.model, args.out)
     (args.out / "build_recipe.json").write_text(json.dumps(
-        {"recipe": asdict(recipe), "bytes": builder.stats, "max_layers": args.max_layers}, indent=2))
+        {"recipe": asdict(recipe), "bytes": builder.stats, "mtp_bytes": builder.mtp_stats,
+         "max_layers": args.max_layers}, indent=2))
     for k, v in sorted(builder.stats.items()):
         print(f"  {k:12s} {v / 2**30:8.3f} GiB")
     print(f"total {sum(builder.stats.values()) / 2**30:.2f} GiB")

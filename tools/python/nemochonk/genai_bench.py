@@ -30,6 +30,7 @@ def main():
     ap.add_argument("--model", type=Path, required=True)
     ap.add_argument("--max-new", type=int, default=1024)
     ap.add_argument("--prompt-tokens", type=int, default=0, help="Pad the prompt with corpus text to this length")
+    ap.add_argument("--prompt", default=PROMPT, help="User message (default: the essay request)")
     ap.add_argument("--overlay", default="")
     ap.add_argument("--cuda-graph", action="store_true")
     ap.add_argument("--save", type=Path, default=None)
@@ -47,7 +48,7 @@ def main():
     eng = GenAIEngine(args.model, overlay)
     og = eng.og
 
-    ids = encode_chat(PROMPT, "high")
+    ids = encode_chat(args.prompt, "high")
     if args.prompt_tokens > len(ids):
         ref = Path("/data/models/NemoChonk-Nano-95B-A7B-Preview-ONNX/kld_ref_bf16/corpus.json")
         filler = [t for name in ("prose", "code", "chat") for t in json.loads(ref.read_text())[name][1:]]

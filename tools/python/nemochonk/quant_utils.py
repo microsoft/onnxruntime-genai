@@ -35,6 +35,25 @@ def quantize_blockwise(w: torch.Tensor, bits: int, block: int, scale_dtype=torch
     return packed.cpu(), scale.squeeze(-1).to(scale_dtype).cpu()
 
 
+def sm80_prepack_supported(n: int, k: int, bits: int, block: int) -> bool:
+    """Whether the CUDA fpA_intB kernels accept a BF16/FP16 MatMulNBits with weight_prepacked=1.
+
+    Block 32 is the only 4/8-bit group size in the default (compact) fpA_intB kernel set.
+    """
+    return bits in (4, 8) and block == 32 and k % block == 0 and n % (32 if bits == 8 else 64) == 0
+
+
+def prepack_sm80(packed: torch.Tensor, n: int, k: int, bits: int) -> torch.Tensor:
+    """ORT MatMulNBits B [N, K/block, block*bits/8] (offset codes) -> the SM80 fpA_intB layout, same shape.
+
+    Byte-identical to CudaQuantizer.matmulnbits_prepacked_blockwise_quantize, whose symmetric signed-scale codes
+    quantize_blockwise reproduces on the GPU.
+    """
+    from quantization.cuda_quantizer import CudaQuantizer  # noqa: PLC0415
+
+    return torch.from_numpy(CudaQuantizer.prepack_matmulnbits_weight(packed.numpy(), n, k, bits, 80).copy())
+
+
 def dequantize_blockwise(packed: torch.Tensor, scales: torch.Tensor, bits: int) -> torch.Tensor:
     if bits == 4:
         q = torch.stack(((packed & 15), (packed >> 4)), dim=-1).flatten(-2).int() - 8
