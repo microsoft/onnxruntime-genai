@@ -290,7 +290,7 @@ struct StateUpdateReplayDesc {
 // Version 30: Config::Model::Decoder gained allow_zero_selected_logits, changing Config's layout.
 // Version 31: Config::Model::Decoder::Inputs gained deferred state-update input names.
 // Version 32: Sequences gained encoder/decoder prompt boundary tracking, changing Search's layout.
-// Version 33: State gained SupportsContinuousDecoding and ValidateRewindReplay virtual methods.
+// Version 33: State gained SupportsContinuousDecoding, ValidateRewindReplay, and ThrowIfUnusable virtual methods.
 inline constexpr uint32_t kDeviceInterfaceVersion = 33;
 
 // Dedicated (device-local) memory of a GPU whose combined memory also counts shared system memory, such as a WDDM GPU

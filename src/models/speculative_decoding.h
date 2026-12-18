@@ -39,6 +39,8 @@ struct SpeculativeDecodingState : State {
 
   bool SupportsRewind() const override;
   bool SupportsContinuousDecoding() const override;
+  void StartTurn() override;
+  void ThrowIfUnusable() const override;
   void ValidateRewindTo(size_t index) const override;
   void ValidateRewindReplay() const override;
   void RewindTo(size_t index) override;

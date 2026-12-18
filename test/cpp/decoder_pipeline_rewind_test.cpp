@@ -284,14 +284,30 @@ TEST(DecoderPipelineRewindTest, SetLogitsAndOrdinaryDecoderTerminateRecovery) {
   EXPECT_EQ(CollectGeneratedTokens(*set_logits_gen, 2),
             (std::vector<int32_t>{expected_from_tok9[0], expected_from_tok9[1]}));
 
-  // 2. With window_size == 1, SetLogits seeding token 0 (== pad_token_id) stays on the decode path.
-  ScopedPipelineModelDir win1_dir;
-  std::string win1_cfg_str{kBaseSingleWidthPipelineConfig};
-  win1_cfg_str.replace(win1_cfg_str.find("\"window_size\": 8"), 16, "\"window_size\": 1");
-  win1_cfg_str.replace(win1_cfg_str.find("\"context_0.onnx\""), 16, "\"iterator_0.onnx\"");
-  win1_cfg_str.erase(win1_cfg_str.find("\"last_valid_token_mask\","), 24);
-  win1_dir.WriteBytes("genai_config.json", win1_cfg_str.data(), win1_cfg_str.size());
-  auto win1_model = OgaModel::Create(win1_dir.path.string().c_str());
+  // 2. Partial sliding_window + object-style pipeline stage overlay (matching prefill_N.config.json)
+  //    preserves slide_key_value_cache=false and pad_value while replacing stage filename/inputs,
+  //    and with window_size == 1, SetLogits seeding token 0 (== pad_token_id) stays on decode.
+  auto win1_cfg = OgaConfig::Create(ref_dir.path.string().c_str());
+  win1_cfg->Overlay(R"({
+    "model": {
+      "decoder": {
+        "sliding_window": {"window_size": 1, "alignment": "left"},
+        "pipeline": {
+          "context_0": {
+            "filename": "iterator_0.onnx",
+            "inputs": [
+              "hidden_states",
+              "past_key_values.0.key",
+              "past_key_values.0.value",
+              "past_seq_len",
+              "total_seq_len"
+            ]
+          }
+        }
+      }
+    }
+  })");
+  auto win1_model = OgaModel::Create(*win1_cfg);
   auto win1_params = OgaGeneratorParams::Create(*win1_model);
   std::vector<float> forced_pad_id_logits(16, -100.0f);
   forced_pad_id_logits[0] = 10.0f;
@@ -301,6 +317,13 @@ TEST(DecoderPipelineRewindTest, SetLogitsAndOrdinaryDecoderTerminateRecovery) {
   win1_gen->GenerateNextToken();
   ASSERT_NO_THROW(win1_gen->GenerateNextToken());
   EXPECT_NO_THROW(win1_gen->RewindTo(1));
+
+  win1_gen->RewindTo(0);
+  const std::vector<int32_t> multi_chunk_prompt{2, 4, 6};
+  win1_gen->AppendTokens(multi_chunk_prompt.data(), multi_chunk_prompt.size());
+  auto full_ref_gen = OgaGenerator::Create(*ref_model, *ref_params);
+  full_ref_gen->AppendTokens(multi_chunk_prompt.data(), multi_chunk_prompt.size());
+  EXPECT_EQ(CollectGeneratedTokens(*win1_gen, 3), CollectGeneratedTokens(*full_ref_gen, 3));
 
   // 3. Ordinary non-pipeline DecoderOnly models interrupted inside ComputeLogits by decoder.run_options
   //    terminate_session="1" are NOT poisoned by pipeline run_failed_ state once terminate_session is cleared.
@@ -321,6 +344,26 @@ TEST(DecoderPipelineRewindTest, SetLogitsAndOrdinaryDecoderTerminateRecovery) {
   ASSERT_NO_THROW(decoder_gen->SetLogits(*OgaTensor::Create(decoder_logits.data(), decoder_logits_shape)));
   ASSERT_NO_THROW(decoder_gen->GenerateNextToken());
   ASSERT_NO_THROW(decoder_gen->RewindTo(0));
+  // 4. First-chunk AppendTokens failure inside context_0 on a rewind-eligible pipeline (where
+  //    search logits were never allocated) blocks public SetLogits and RewindTo(current_length)
+  //    until RewindTo(0), after which 1-token SetLogits + decode via iterator_0 recovers cleanly.
+  auto fail_cfg = OgaConfig::Create(ref_dir.path.string().c_str());
+  fail_cfg->Overlay(
+      R"({"model":{"decoder":{"pipeline":{"context_0":{"run_options":{"terminate_session":"1"}}}}}})");
+  auto fail_model = OgaModel::Create(*fail_cfg);
+  auto fail_params = OgaGeneratorParams::Create(*fail_model);
+  auto oga_gen = OgaGenerator::Create(*fail_model, *fail_params);
+  const std::vector<int32_t> prompt{2, 4, 6};
+  EXPECT_THROW(oga_gen->AppendTokens(prompt.data(), prompt.size()), std::runtime_error);
+  ASSERT_EQ(oga_gen->GetSequenceCount(0), 8U);
+
+  EXPECT_THROW(oga_gen->SetLogits(*OgaTensor::Create(forced_logits.data(), logits_shape)),
+               std::runtime_error);
+  EXPECT_THROW(oga_gen->RewindTo(oga_gen->GetSequenceCount(0)), std::runtime_error);
+
+  ASSERT_NO_THROW(oga_gen->RewindTo(0));
+  ASSERT_NO_THROW(oga_gen->SetLogits(*OgaTensor::Create(forced_logits.data(), logits_shape)));
+  ASSERT_NO_THROW(oga_gen->GenerateNextToken());
 }
 
 }  // namespace Generators::test
