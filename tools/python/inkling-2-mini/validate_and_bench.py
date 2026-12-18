@@ -1043,15 +1043,16 @@ def cmd_dflash2_parity(args: argparse.Namespace) -> None:
                     result = run_engine_single(engine, og, prompt_ids, args.generate, use_spec)
                     if use_spec:
                         check_greedy_parity(decoder, target_only, result["generated"])
-                        if len(target_only) < 2:
-                            raise RuntimeError(
-                                f"{decoder}: target-only generation hit EOS or the turn limit before DFlash2 could run"
-                            )
                         _validate_spec_run(decoder, result, dict(engine.get_speculative_stats()))
                     else:
                         if engine.get_speculative_stats()["rounds"]:
                             raise RuntimeError(f"{decoder}: target-only run unexpectedly used speculation")
                         target_only = result["generated"]
+                        # Check before the DFlash2 run so a short baseline is not reported as a mismatch.
+                        if len(target_only) < 2:
+                            raise RuntimeError(
+                                f"{decoder}: target-only generation hit EOS or the turn limit before DFlash2 could run"
+                            )
                     del engine, model
             print(f"{decoder} ({profile_id}): matched {len(target_only)} greedy tokens")
     finally:
