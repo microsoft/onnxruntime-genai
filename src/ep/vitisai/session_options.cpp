@@ -8,6 +8,22 @@
 
 namespace Generators::VitisAIExecutionProvider {
 
+bool IsRyzenAIMode(const Config::ProviderOptions& provider_options) {
+  for (const auto& [key, value] : provider_options.options) {
+    if (key == "enable_rmm" && (value == "1" || value == "true"))
+      return true;
+  }
+  return false;
+}
+
+bool IsRyzenAIMode(const Config::SessionOptions& session_options) {
+  for (const auto& provider_options : session_options.provider_options) {
+    if (NormalizeProviderName(provider_options.name) == "VitisAI" && IsRyzenAIMode(provider_options))
+      return true;
+  }
+  return false;
+}
+
 DeviceInterface* AppendExecutionProvider(OrtSessionOptions& session_options,
                                          const Config::ProviderOptions& provider_options,
                                          const Config& config,
@@ -20,12 +36,9 @@ DeviceInterface* AppendExecutionProvider(OrtSessionOptions& session_options,
 
   // RyzenAI mode (enable_rmm=1): the VitisAI device registers the EP and allocates from its NPU memory.
   DeviceInterface* device = nullptr;
-  for (const auto& [key, value] : provider_options.options) {
-    if (key == "enable_rmm" && (value == "1" || value == "true")) {
-      device = GetDeviceInterface(DeviceType::VitisAI);
-      static_cast<VitisAIInterface*>(device)->SetupProvider(session_options, provider_options);
-      break;
-    }
+  if (IsRyzenAIMode(provider_options)) {
+    device = GetDeviceInterface(DeviceType::VitisAI);
+    static_cast<VitisAIInterface*>(device)->SetupProvider(session_options, provider_options);
   }
 
   // VitisAI does not have a device type specific allocator, so we use CPU
