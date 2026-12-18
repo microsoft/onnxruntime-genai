@@ -1297,14 +1297,18 @@ def test_phi3v_preprocessing_multiple_images(test_data_path, relative_model_path
     _ = processor(prompt, images=images)
 
 
-@pytest.mark.parametrize(("precision", "provider"), [("fp32", "cpu"), ("fp16", "cuda")])
+@pytest.mark.parametrize(
+    ("precision", "provider"), [("fp32", "cpu"), ("fp16", "cuda"), ("fp32", "webgpu"), ("fp16", "webgpu")]
+)
 @pytest.mark.parametrize("checkpoint", ["florence-2-base", "florence-2-base-ft"])
 def test_florence2_generation(request, checkpoint, precision, provider):
     model_path = get_path_for_model(request.config.getoption("--test_models"), checkpoint, precision, provider)
     if provider == "cuda" and not og.is_cuda_available():
         pytest.fail("A Florence-2 CUDA package requires the CUDA EP for qualification")
+    if provider == "webgpu" and not og.is_webgpu_available():
+        pytest.fail("A Florence-2 WebGPU package requires the WebGPU EP for qualification")
     model = og.Model(model_path)
-    assert model.device_type == provider.upper()
+    assert model.device_type.lower() == provider
     processor = model.create_multimodal_processor()
     image_path = os.fspath(Path(__file__).resolve().parents[1] / "images" / "cars.jpg")
     images = og.Images.open(image_path)
@@ -1319,8 +1323,9 @@ def test_florence2_generation(request, checkpoint, precision, provider):
     invalid = og.NamedTensors()
     for name in inputs.keys():
         invalid[name] = inputs[name]
-    seed = inputs["input_ids"].as_numpy()
-    mask = inputs["source_attention_mask"].as_numpy()
+    # Normalize NumPy's equivalent int32 dtype codes before passing the arrays back to GenAI.
+    seed = inputs["input_ids"].as_numpy().astype(np.int32)
+    mask = inputs["source_attention_mask"].as_numpy().astype(np.int32)
     invalid["input_ids"] = seed.astype(np.int16)
     with pytest.raises(RuntimeError, match="CPU int32 input_ids"):
         generator.set_inputs(invalid)
