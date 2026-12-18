@@ -231,6 +231,9 @@ struct BlockDrafter {
   void RecordVerifyStepLatency(size_t verify_tokens, float step_ms) noexcept;
   static bool IsAdaptiveDraftEnabled(const Config::Model::Dflash2& config, size_t request_count,
                                      bool greedy, size_t max_draft_tokens) noexcept;
+  // Logs warnings that proposals deferred. Call outside step error handlers, which must not run
+  // user log callbacks that may exit the thread.
+  static void LogDeferredWarnings();
   static size_t SelectAdaptiveDraftWidth(std::span<const float> step_conf, bool is_dspark,
                                          const std::array<float, 3>& cost_ratio,
                                          size_t context_length, float dflash2_gamma_override = 0.0f) noexcept;

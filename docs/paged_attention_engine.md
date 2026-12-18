@@ -2480,8 +2480,9 @@ graphs. Set `ORTGENAI_DFLASH2_ADAPTIVE_DRAFT=0` or `ORTGENAI_DSPARK_ADAPTIVE_DRA
 before process startup to disable the respective controller. DFlash 2 confidence calibration
 uses exponent 1.25 below 16K context and 1.0 at or above 16K; `ORTGENAI_DFLASH2_ADAPTIVE_GAMMA`
 overrides the exponent at every context length. If the override cannot be read, DFlash 2
-uses the default exponents and attempts to emit one warning when the first DFlash 2 drafter
-is created with warning logging enabled, so log callbacks never run inside a proposal.
+uses the default exponents and attempts to emit one warning when warning logging is enabled.
+The warning is logged after the Engine step whose adaptive proposal first read the override,
+so log callbacks never run inside a proposal or its step error handlers.
 Online bucket costs exclude sampled requests and budget-truncated tails, whose execution
 paths do not represent steady adaptive greedy verification. Sampled and batched partial
 steps do not gain adaptive-bucket graph eligibility merely because the model enables it.
