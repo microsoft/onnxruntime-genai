@@ -382,12 +382,15 @@ def quantize_worker(args):
     be = CudaBackend(0)
     todo = args.layers or moe_layers()
     layers = [idx for n, idx in enumerate(todo) if n % args.shards == args.worker]
+    # --rates adds a rate set to an existing work dir; its errors go to their own per-layer file.
+    extra_rates = tuple(args.rates) if args.rates else None
+    suffix = "_r" + "_".join(rate_tag(r) for r in extra_rates) if extra_rates else ""
     only = None  # --rates-from: each (layer, FC) at its allocated rate only
     if args.rates_from is not None:
         alloc = json.loads((args.rates_from / "allocation.json").read_text())["layers"]
         only = {(int(i), fc): (float(v[f"fc{fc}_rate"]),) for i, v in alloc.items() for fc in (1, 2)}
     for idx in layers:
-        done = args.work / "errors" / f"L{idx:02d}.npz"
+        done = args.work / "errors" / f"L{idx:02d}{suffix}.npz"
         if done.exists():
             continue
         t0 = time.time()
@@ -397,7 +400,7 @@ def quantize_worker(args):
               f"cold experts (<{PRIOR_TOKENS:.0f} routes) {int((counts < PRIOR_TOKENS).sum())}", flush=True)
         result = {"mass": mass.numpy(), "counts": counts.numpy(), "tau": np.float64(tau)}
         for fc, hs in ((1, h1), (2, h2)):
-            rates = only[(idx, fc)] if only else RATES
+            rates = only[(idx, fc)] if only else (extra_rates or RATES)
             prior = priors[fc - 1]
             signal = np.zeros(NUM_EXPERTS)
             errors = {r: np.zeros(NUM_EXPERTS) for r in rates}
@@ -432,6 +435,8 @@ def stage_quantize(args):
     for d in ("slabs", "errors"):
         (args.work / d).mkdir(parents=True, exist_ok=True)
     extra = ["--rates-from", str(args.rates_from)] if args.rates_from else []
+    if args.rates:
+        extra += ["--rates", ",".join(map(str, args.rates))]
     if args.layers:
         extra += ["--layers", ",".join(map(str, args.layers))]
     spawn("quantize", args, args.gpus, extra)
@@ -576,16 +581,20 @@ def package_fixed_bytes(package: Path) -> int:
     return total
 
 
-def predicted_kl(work: Path):
-    """Per (layer, FC): KL coefficient per unit relative output error and the per-(expert, rate) errors."""
+def predicted_kl(work: Path, rates=RATES):
+    """Per (layer, FC): KL coefficient per unit relative output error and the per-(expert, rate) errors of `rates`
+    (merged from the layer's error files of every quantized rate set)."""
     sens = json.loads((work / "sensitivity.json").read_text())
     sigma2 = sens["sigma"] ** 2
     groups = {}
     for idx in moe_layers():
-        z = np.load(work / "errors" / f"L{idx:02d}.npz")
+        z = {}
+        for path in sorted((work / "errors").glob(f"L{idx:02d}*.npz")):
+            with np.load(path) as f:
+                z.update({k: f[k] for k in f.files})
         for fc in (1, 2):
             coef = sens["kl"][f"{idx}_{fc}"] / sigma2 / z[f"signal_fc{fc}"].sum()
-            err = np.stack([z[f"err_fc{fc}_r{rate_tag(r)}"] for r in RATES], 1)  # [E, R]
+            err = np.stack([z[f"err_fc{fc}_r{rate_tag(r)}"] for r in rates], 1)  # [E, R]
             groups[(idx, fc)] = (coef, err)
     return groups
 
@@ -636,7 +645,8 @@ def stage_allocate(args):
     fixed = package_fixed_bytes(args.package)
     budget_total = int(args.bpw * params / 8)
     budget = budget_total - fixed
-    sizes = {fc: np.array([slab_bytes(fc, r) for r in RATES]) for fc in (1, 2)}
+    rates = tuple(sorted(args.rates)) if args.rates else RATES
+    sizes = {fc: np.array([slab_bytes(fc, r) for r in rates]) for fc in (1, 2)}
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
     layers = {}
@@ -656,21 +666,21 @@ def stage_allocate(args):
         (out / "allocation.json").write_text(json.dumps(summary, indent=1))
         print(json.dumps({k: v for k, v in summary.items() if k != "layers"}, indent=1))
         return
-    groups = predicted_kl(args.work)
+    groups = predicted_kl(args.work, rates)
     keys = sorted(groups)
     if args.mode == "fixed":
         # Multiple-choice knapsack over (layer, FC) groups in MiB units (sizes rounded up, so the result fits).
         unit = 1 << 20
         cap = budget // unit
-        costs = [[groups[k][0] * groups[k][1][:, j].sum() for j in range(len(RATES))] for k in keys]
-        wts = [[int(-(-NUM_EXPERTS * sizes[k[1]][j] // unit)) for j in range(len(RATES))] for k in keys]
+        costs = [[groups[k][0] * groups[k][1][:, j].sum() for j in range(len(rates))] for k in keys]
+        wts = [[int(-(-NUM_EXPERTS * sizes[k[1]][j] // unit)) for j in range(len(rates))] for k in keys]
         best = np.full(cap + 1, np.inf)
         best[0] = 0.0
         back = []
         for g in range(len(keys)):
             nxt = np.full(cap + 1, np.inf)
             arg = np.full(cap + 1, -1, dtype=np.int16)
-            for j in range(len(RATES)):
+            for j in range(len(rates)):
                 w = wts[g][j]
                 if w > cap:
                     continue
@@ -688,7 +698,7 @@ def stage_allocate(args):
             pos -= wts[g][j]
         moe_bytes = sum(NUM_EXPERTS * int(sizes[k[1]][choice[k]]) for k in keys)
         for idx in sorted({k[0] for k in keys}):
-            r1, r2 = RATES[choice[(idx, 1)]], RATES[choice[(idx, 2)]]
+            r1, r2 = rates[choice[(idx, 1)]], rates[choice[(idx, 2)]]
             layers[str(idx)] = {
                 "fc1_rate": r1, "fc2_rate": r2, "fc1_packed_type": cptc_packed_type(r1),
                 "fc2_packed_type": cptc_packed_type(r2),
@@ -708,20 +718,20 @@ def stage_allocate(args):
             entry = {}
             for fc in (1, 2):
                 ch = by_key[(idx, fc)]
-                rates = [RATES[j] for j in ch]
-                slabs = {j: np.load(args.work / "slabs" / f"L{idx:02d}_fc{fc}_r{rate_tag(RATES[j])}.npy", mmap_mode="r")
+                expert_rates = [rates[j] for j in ch]
+                slabs = {j: np.load(args.work / "slabs" / f"L{idx:02d}_fc{fc}_r{rate_tag(rates[j])}.npy", mmap_mode="r")
                          for j in set(ch.tolist())}
                 k, n = FC_DIMS[fc]
-                blob = pack_cptc_var_container([np.asarray(slabs[j][e]) for e, j in enumerate(ch)], rates, k, n)
+                blob = pack_cptc_var_container([np.asarray(slabs[j][e]) for e, j in enumerate(ch)], expert_rates, k, n)
                 np.save(out / f"L{idx:02d}_fc{fc}.npy", blob)
                 entry.update({f"fc{fc}_file": f"L{idx:02d}_fc{fc}.npy", f"fc{fc}_packed_type": 141,
-                              f"fc{fc}_rates": {str(r): rates.count(r) for r in RATES},
-                              f"fc{fc}_mean_rate": float(np.mean(rates))})
+                              f"fc{fc}_rates": {str(r): expert_rates.count(r) for r in rates},
+                              f"fc{fc}_mean_rate": float(np.mean(expert_rates))})
             layers[str(idx)] = entry
     total_bytes = fixed + moe_bytes
     summary = {"mode": args.mode, "target_bpw": args.bpw, "bpw": 8 * total_bytes / params, "params": params,
                "expert_params": expert_params, "fixed_bytes": fixed, "moe_bytes": moe_bytes,
-               "expert_bpw": 8 * moe_bytes / expert_params, "predicted_kl": pred, "rates": list(RATES),
+               "expert_bpw": 8 * moe_bytes / expert_params, "predicted_kl": pred, "rates": list(rates),
                "package": str(args.package), "layers": layers}
     (out / "allocation.json").write_text(json.dumps(summary, indent=1))
     print(json.dumps({k: v for k, v in summary.items() if k != "layers"}, indent=1))
@@ -771,6 +781,8 @@ def main():
                     help="Quantize each (layer, FC) only at the rate of this allocation dir")
     ap.add_argument("--layers", type=lambda s: [int(x) for x in s.split(",")], default=None,
                     help="Only these MoE layers (default: all)")
+    ap.add_argument("--rates", type=lambda s: [float(x) for x in s.split(",")], default=None,
+                    help="quantize: add this rate set to the work dir; allocate: candidate rates (default: RATES)")
     ap.add_argument("--out", type=Path, default=None)
     args = ap.parse_args()
     sys.path.insert(0, str(HERE))
