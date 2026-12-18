@@ -1670,6 +1670,13 @@ void Engine::ValidateOwnerThread() const {
   }
 }
 
+void Engine::ValidateRunAllowed() const {
+  ValidateOwnerThread();
+  if (delivering_deferred_warnings_) {
+    throw std::logic_error("Engine::Run cannot be called from a log callback invoked by Engine::Run.");
+  }
+}
+
 std::shared_ptr<Request> Engine::CreateRequest(const RequestOptions& options) {
   ValidateOwnerThread();
   CompleteNonresidentClosedRequests();
@@ -2292,7 +2299,7 @@ void Engine::ValidateRequestCanContinue(
 }
 
 size_t Engine::Run(std::span<EngineEvent> events) {
-  ValidateOwnerThread();
+  ValidateRunAllowed();
   if (events.empty()) {
     if (health_ == EngineHealth::Unhealthy) {
       std::rethrow_exception(fatal_error_);
@@ -2326,10 +2333,20 @@ size_t Engine::Run(std::span<EngineEvent> events) {
           error, std::current_exception()));
     }
   }
-  if (dflash2_drafter_) {
-    Dflash2Drafter::LogDeferredWarnings();
-  }
-  return DrainPendingEvents(events);
+  const size_t count = DrainPendingEvents(events);
+  DeliverDeferredWarnings();
+  return count;
+}
+
+void Engine::DeliverDeferredWarnings() {
+  // The step has committed and its events are in the caller's buffer, so a callback that exits the
+  // thread loses nothing. A nested Run could reuse that buffer or drain later events, so reject it.
+  struct Delivering {
+    bool& active;
+    explicit Delivering(bool& flag) : active{flag} { active = true; }
+    ~Delivering() { active = false; }
+  } delivering{delivering_deferred_warnings_};
+  Dflash2Drafter::LogDeferredWarnings();
 }
 
 void Engine::RunStatic() {
