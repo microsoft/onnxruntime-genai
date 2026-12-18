@@ -265,6 +265,7 @@ struct BoltBatchSession final : FixedSlotSession {
     uint64_t turn{};
     size_t prefilled{};
     size_t reserved_blocks{};
+    uint64_t arrival{};
     bool decoding{};
     PendingStep pending_step{};
   };
@@ -280,6 +281,7 @@ struct BoltBatchSession final : FixedSlotSession {
   size_t prefill_delivered{};
   size_t decode_delivered{};
   size_t discarded{};
+  uint64_t next_arrival{};
 };
 
 struct BoltBatchExecutor final : ModelExecutor {
@@ -315,10 +317,13 @@ struct BoltBatchExecutor final : ModelExecutor {
       size_t rem_prompt{};
       bool is_decode{};
     };
-    std::vector<CandidateRow> rows;
-    std::vector<NemotronBoltAdmissionCandidate> candidates;
-    rows.reserve(requests.size());
-    candidates.reserve(requests.size());
+    struct Entry {
+      uint64_t arrival{};
+      CandidateRow row;
+      NemotronBoltAdmissionCandidate candidate;
+    };
+    std::vector<Entry> entries;
+    entries.reserve(requests.size());
 
     // First reclaim any slot whose turn finished or whose resident Request changed. A new turn
     // re-prefills the full history from position 0 (see docs/NemotronBolt.md).
@@ -338,22 +343,35 @@ struct BoltBatchExecutor final : ModelExecutor {
         st = BoltBatchSession::SlotRuntime{};
         st.owner = request.get();
         st.turn = request->CurrentTurnId();
+        st.arrival = ++session->next_arrival;
       }
       const auto used = static_cast<size_t>(request->CurrentSequenceLength());
       const size_t session_limit = request->MaxSessionTokens();
       const size_t session_budget = used < session_limit ? session_limit - used : 0;
       const size_t remaining_budget = std::min(request->RemainingTurnTokenBudget(), session_budget);
       const size_t rem_prompt = st.decoding ? 0 : request->TokensCpu().size() - st.prefilled;
-      rows.push_back(CandidateRow{row, slot, remaining_budget, rem_prompt, st.decoding});
-      candidates.push_back(NemotronBoltAdmissionCandidate{
-          .sequence_length = used,
-          .remaining_budget = remaining_budget,
-          .native_length = batch.SlotLength(slot),
-          .remaining_prompt = rem_prompt,
-          .owned_blocks = batch.OwnedBlockCount(slot),
-          .reserved_blocks = st.reserved_blocks,
-          .is_decode = st.decoding,
-      });
+      entries.push_back(Entry{st.arrival, CandidateRow{row, slot, remaining_budget, rem_prompt, st.decoding},
+                              NemotronBoltAdmissionCandidate{
+                                  .sequence_length = used,
+                                  .remaining_budget = remaining_budget,
+                                  .native_length = batch.SlotLength(slot),
+                                  .remaining_prompt = rem_prompt,
+                                  .owned_blocks = batch.OwnedBlockCount(slot),
+                                  .reserved_blocks = st.reserved_blocks,
+                                  .is_decode = st.decoding,
+                              }});
+    }
+    // Slots enumerate physically, so admit in turn-arrival order to keep a reused slot from
+    // overtaking an older waiting turn.
+    std::stable_sort(entries.begin(), entries.end(),
+                     [](const Entry& a, const Entry& b) { return a.arrival < b.arrival; });
+    std::vector<CandidateRow> rows;
+    std::vector<NemotronBoltAdmissionCandidate> candidates;
+    rows.reserve(entries.size());
+    candidates.reserve(entries.size());
+    for (const auto& entry : entries) {
+      rows.push_back(entry.row);
+      candidates.push_back(entry.candidate);
     }
 
     size_t reserved_blocks = 0;

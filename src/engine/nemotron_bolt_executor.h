@@ -45,6 +45,7 @@ struct NemotronBoltAdmission {
 // so resident requests can always finish; later turns wait until enough unreserved blocks exist.
 // Decode rows (eight each) and prefill rows share `token_budget`; prefill is also capped by
 // `prefill_chunk_rows`. The first admitted row may exceed the token budget to guarantee progress.
+// Callers pass candidates in turn-arrival order.
 std::vector<NemotronBoltAdmission> PlanNemotronBoltAdmission(
     std::span<const NemotronBoltAdmissionCandidate> candidates, size_t total_blocks, size_t free_blocks,
     size_t reserved_blocks, size_t token_budget, size_t prefill_chunk_rows);
