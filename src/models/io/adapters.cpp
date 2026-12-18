@@ -4,12 +4,13 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
-#include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <type_traits>
 #include <vector>
 
+#include "filesystem.h"
 #include "generator/generators.h"
 #include "models/io/adapters.h"
 #include "models/model.h"
@@ -23,7 +24,7 @@ namespace {
 // Parameter table's local header + name range (512-byte window) so interspersed tensor weights are skipped.
 class AdapterFlatBufferMetadataReader {
  public:
-  static std::unordered_set<std::string> ReadParameterNames(const std::filesystem::path& file_path) {
+  static std::unordered_set<std::string> ReadParameterNames(const fs::path& file_path) {
     AdapterFlatBufferMetadataReader reader{file_path};
     return reader.ParseParameterNames();
   }
@@ -32,14 +33,17 @@ class AdapterFlatBufferMetadataReader {
   static constexpr size_t kWindowBytes = 512;
   static constexpr uint32_t kMaxAdapterParameters = 1u << 20;
 
-  explicit AdapterFlatBufferMetadataReader(const std::filesystem::path& file_path)
-      : stream_(file_path, std::ios::binary | std::ios::ate), window_(kWindowBytes) {
+  explicit AdapterFlatBufferMetadataReader(const fs::path& file_path)
+      : stream_(file_path.open(std::ios::binary | std::ios::ate)), window_(kWindowBytes) {
     if (!stream_) {
       throw std::runtime_error("Failed to open adapter file: " + file_path.string());
     }
     const auto end_pos = stream_.tellg();
     if (end_pos < 8) {
       throw std::runtime_error("Invalid adapter file (too small): " + file_path.string());
+    }
+    if (static_cast<uint64_t>(end_pos) > static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max())) {
+      throw std::runtime_error("Adapter file exceeds addressable stream range: " + file_path.string());
     }
     file_size_ = static_cast<uint64_t>(end_pos);
   }
@@ -213,14 +217,15 @@ class AdapterFlatBufferMetadataReader {
 
 }  // namespace
 
-Adapter::Adapter(const char* adapter_file_path, bool collect_parameter_names)
-    // Keep adapter parameters CPU-backed so ORT copies them through the session's
-    // data transfer manager, which supports both plugin and provider-bridge EPs.
-    : adapter_{OrtLoraAdapter::Create(fs::path(adapter_file_path).c_str())},
-      parameter_names_{collect_parameter_names
-                           ? AdapterFlatBufferMetadataReader::ReadParameterNames(
-                                 std::filesystem::path{fs::path(adapter_file_path).c_str()})
-                           : std::unordered_set<std::string>{}} {}
+Adapter::Adapter(const char* adapter_file_path, bool collect_parameter_names) {
+  const fs::path parsed_path{adapter_file_path};
+  // Keep adapter parameters CPU-backed so ORT copies them through the session's
+  // data transfer manager, which supports both plugin and provider-bridge EPs.
+  adapter_ = OrtLoraAdapter::Create(parsed_path.c_str());
+  if (collect_parameter_names) {
+    parameter_names_ = AdapterFlatBufferMetadataReader::ReadParameterNames(parsed_path);
+  }
+}
 
 const OrtLoraAdapter* Adapter::AcquireRef() {
   // Private; only callable by Adapters (friend), which holds Adapters::mutex_
@@ -328,6 +333,31 @@ std::pair<const OrtLoraAdapter*, std::unordered_set<std::string>> Adapters::Acqu
 
   auto names = adapter->second->ParameterNames();
   return {adapter->second->AcquireRef(), std::move(names)};
+}
+
+void Adapters::ValidateNoParameterOverlap(const std::vector<std::string>& active_names,
+                                          const std::string& candidate_name,
+                                          const std::unordered_set<std::string>& candidate_params) const {
+  if (!collect_parameter_names_) {
+    throw std::runtime_error("Adapter parameter metadata was not collected for a non-pipeline model.");
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  for (const auto& existing_name : active_names) {
+    if (existing_name == candidate_name) {
+      throw std::runtime_error("LoRA adapter is already active: " + candidate_name);
+    }
+    const auto it = adapters_.find(existing_name);
+    if (it == adapters_.end()) {
+      continue;
+    }
+    const auto& existing_params = it->second->ParameterNames();
+    for (const auto& param : candidate_params) {
+      if (existing_params.find(param) != existing_params.end()) {
+        throw std::runtime_error("LoRA adapter '" + candidate_name + "' overlaps active adapter '" +
+                                 existing_name + "' on parameter '" + param + "'.");
+      }
+    }
+  }
 }
 
 }  // namespace Generators

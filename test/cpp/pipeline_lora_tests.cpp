@@ -3,6 +3,7 @@
 
 #include <array>
 #include <cstdint>
+#include <filesystem>
 #include <stdexcept>
 #include <string>
 
@@ -302,6 +303,120 @@ TEST(PipelineLoraTests, LoadsMultiParameterAdapterExceedingMetadataReadWindow) {
   adapters->LoadAdapter(MODEL_PATH "pipeline-lora/adapter_large_metadata.onnx_adapter", "large_metadata");
 
   EXPECT_EQ(RunTwoStepsAndGetLastToken(*model, adapters.get(), "large_metadata"), 4);
+}
+
+TEST(PipelineLoraTests, RejectsPromptOrDecodePhaseAdapterAsymmetry) {
+  for (const char* non_matching_stage : {"iterator", "context"}) {
+    SCOPED_TRACE(non_matching_stage);
+    auto config = OgaConfig::Create(kPipelineLoraModelDir);
+    config->ClearProviders();
+    // Hide single-tensor lora_delta on one execution phase while leaving it unbound on the other phase.
+    const std::string overlay = std::string(R"({"model":{"decoder":{"pipeline":[{")") + non_matching_stage +
+                                R"(":{"inputs":["hidden_in","attention_mask","position_ids",)"
+                                R"("past_key_values.0.key","past_key_values.0.value","lora_delta"]}}]}}})";
+    config->Overlay(overlay.c_str());
+    auto model = OgaModel::Create(*config);
+
+    auto adapters = OgaAdapters::Create(*model);
+    adapters->LoadAdapter(kAdapterToken3Path, "shift_to_3");
+
+    auto params = OgaGeneratorParams::Create(*model);
+    auto generator = OgaGenerator::Create(*model, *params);
+    EXPECT_THROW(generator->SetActiveAdapter(*adapters, "shift_to_3"), std::runtime_error);
+
+    generator.reset();
+    EXPECT_NO_THROW(adapters->UnloadAdapter("shift_to_3"));
+  }
+}
+
+TEST(PipelineLoraTests, RejectsDuplicateAndOverlappingAdaptersWithoutMutatingState) {
+  auto config = OgaConfig::Create(kPipelineLoraModelDir);
+  config->ClearProviders();
+  auto model = OgaModel::Create(*config);
+
+  auto adapters = OgaAdapters::Create(*model);
+  adapters->LoadAdapter(kAdapterToken3Path, "shift_to_3");
+  adapters->LoadAdapter(MODEL_PATH "pipeline-lora/adapter_both.onnx_adapter", "both_params");
+
+  auto params = OgaGeneratorParams::Create(*model);
+  params->SetSearchOption("max_length", 6);
+  params->SetSearchOptionBool("do_sample", false);
+  auto generator = OgaGenerator::Create(*model, *params);
+
+  generator->SetActiveAdapter(*adapters, "shift_to_3");
+  // Duplicate activation of the same adapter and activation of a second adapter overlapping on lora_delta
+  // must both fail up front without leaking references or corrupting the already-active adapter.
+  EXPECT_THROW(generator->SetActiveAdapter(*adapters, "shift_to_3"), std::runtime_error);
+  EXPECT_THROW(generator->SetActiveAdapter(*adapters, "both_params"), std::runtime_error);
+  EXPECT_NO_THROW(adapters->UnloadAdapter("both_params"));
+
+  const std::array<int32_t, 2> prompt{0, 2};
+  generator->AppendTokens(prompt.data(), prompt.size());
+  generator->GenerateNextToken();
+  ASSERT_EQ(generator->GetSequenceCount(0), 3u);
+  EXPECT_EQ(generator->GetSequenceData(0)[2], 3);
+
+  generator->GenerateNextToken();
+  ASSERT_EQ(generator->GetSequenceCount(0), 4u);
+  EXPECT_EQ(generator->GetSequenceData(0)[3], 3);
+
+  generator.reset();
+  EXPECT_NO_THROW(adapters->UnloadAdapter("shift_to_3"));
+}
+
+TEST(PipelineLoraTests, LoadsAdapterFromUtf8UnicodePathAndPreservesStageRunOptions) {
+  const auto temp_dir = std::filesystem::temp_directory_path() /
+                        std::filesystem::path(u8"ort_genai_lora_\u6D4B\u8BD5_\U0001F9EA");
+  std::filesystem::create_directories(temp_dir);
+  const auto unicode_adapter = temp_dir / std::filesystem::path(u8"adapter_\u6D4B\u8BD5.onnx_adapter");
+  struct ScopedCleanup {
+    std::filesystem::path dir;
+    ~ScopedCleanup() {
+      std::error_code ec;
+      std::filesystem::remove_all(dir, ec);
+    }
+  } cleanup{temp_dir};
+  std::filesystem::copy_file(std::filesystem::path(kAdapterToken3Path), unicode_adapter,
+                             std::filesystem::copy_options::overwrite_existing);
+
+  const auto u8_str = unicode_adapter.u8string();
+  const std::string utf8_path(reinterpret_cast<const char*>(u8_str.data()), u8_str.size());
+
+  auto config = OgaConfig::Create(kPipelineLoraModelDir);
+  config->ClearProviders();
+  config->Overlay(R"({
+    "model": {
+      "decoder": {
+        "pipeline": [
+          {
+            "context": {
+              "run_options": {
+                "terminate_session": "bad_value"
+              }
+            }
+          }
+        ]
+      }
+    }
+  })");
+  auto model = OgaModel::Create(*config);
+  auto adapters = OgaAdapters::Create(*model);
+  adapters->LoadAdapter(utf8_path.c_str(), "unicode_shift_to_3");
+
+  // Re-applying configured stage.run_options onto staged OrtRunOptions validates them up front
+  // before mutating stage references.
+  auto bad_params = OgaGeneratorParams::Create(*model);
+  auto bad_gen = OgaGenerator::Create(*model, *bad_params);
+  EXPECT_THROW(bad_gen->SetActiveAdapter(*adapters, "unicode_shift_to_3"), std::runtime_error);
+  bad_gen.reset();
+  EXPECT_NO_THROW(adapters->UnloadAdapter("unicode_shift_to_3"));
+
+  auto valid_config = OgaConfig::Create(kPipelineLoraModelDir);
+  valid_config->ClearProviders();
+  auto valid_model = OgaModel::Create(*valid_config);
+  auto valid_adapters = OgaAdapters::Create(*valid_model);
+  valid_adapters->LoadAdapter(utf8_path.c_str(), "unicode_shift_to_3");
+  EXPECT_EQ(RunTwoStepsAndGetLastToken(*valid_model, valid_adapters.get(), "unicode_shift_to_3"), 3);
 }
 
 }  // namespace

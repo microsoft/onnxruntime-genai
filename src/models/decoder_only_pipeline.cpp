@@ -373,22 +373,41 @@ void DecoderOnlyPipelineState::SetActiveAdapter(Adapters* adapters, const std::s
     }
   } pin{adapters, adapter_name};
 
-  std::vector<IntermediatePipelineState*> target_states;
+  const auto& pipeline_cfg = model_.config_->model.decoder.pipeline;
+  bool pipeline_has_prompt = false;
+  bool pipeline_has_token_gen = false;
+  bool covered_prompt = false;
+  bool covered_token_gen = false;
+
+  std::vector<size_t> target_stage_indices;
   for (size_t i = 0; i < pipeline_states_.size(); ++i) {
-    if (i >= model_.stage_unbound_inputs_.size()) {
+    if (i >= model_.stage_unbound_inputs_.size() || i >= pipeline_cfg.size()) {
       continue;
     }
+    const auto& stage_cfg = pipeline_cfg[i];
+    if (!stage_cfg.run_on_prompt && !stage_cfg.run_on_token_gen) {
+      continue;
+    }
+    pipeline_has_prompt |= stage_cfg.run_on_prompt;
+    pipeline_has_token_gen |= stage_cfg.run_on_token_gen;
+
     const StageAdapterMatch match = ClassifyStageAdapterMatch(model_.stage_unbound_inputs_[i], adapter_params);
     if (match == StageAdapterMatch::kPartial) {
-      throw std::runtime_error("Pipeline stage " + model_.config_->model.decoder.pipeline[i].model_id +
+      throw std::runtime_error("Pipeline stage " + stage_cfg.model_id +
                                " exposes only a subset of parameters for LoRA adapter: " + adapter_name);
     }
     if (match == StageAdapterMatch::kFull) {
-      target_states.push_back(pipeline_states_[i].get());
+      target_stage_indices.push_back(i);
+      covered_prompt |= stage_cfg.run_on_prompt;
+      covered_token_gen |= stage_cfg.run_on_token_gen;
     }
   }
-  if (target_states.empty()) {
+  if (target_stage_indices.empty()) {
     throw std::runtime_error("No pipeline stage in decoder-pipeline model accepts LoRA adapter: " + adapter_name);
+  }
+  if ((pipeline_has_prompt && !covered_prompt) || (pipeline_has_token_gen && !covered_token_gen)) {
+    throw std::runtime_error("LoRA adapter '" + adapter_name +
+                             "' does not cover both prompt and token-generation pipeline stages.");
   }
 
   struct PreparedStageActivation {
@@ -400,7 +419,7 @@ void DecoderOnlyPipelineState::SetActiveAdapter(Adapters* adapters, const std::s
 
   auto outer_adapters_ref = active_adapters_ ? active_adapters_ : adapters->shared_from_this();
   std::vector<PreparedStageActivation> prepared;
-  prepared.reserve(target_states.size());
+  prepared.reserve(target_stage_indices.size());
 
   size_t acquired_refs = 0;
   bool committed = false;
@@ -422,13 +441,24 @@ void DecoderOnlyPipelineState::SetActiveAdapter(Adapters* adapters, const std::s
   } rollback{adapters, adapter_name, acquired_refs, committed};
 
   // Prepare replacement OrtRunOptions and string storage for every target stage before mutating live state.
-  for (auto* state : target_states) {
+  for (size_t stage_idx : target_stage_indices) {
+    auto* state = pipeline_states_[stage_idx].get();
+    const auto& stage_cfg = pipeline_cfg[stage_idx];
     const auto& existing_container = state->GetActiveAdaptersContainer();
     if (existing_container && existing_container.get() != adapters) {
       throw std::runtime_error("Generator state can only register a single Adapters container.");
     }
+    adapters->ValidateNoParameterOverlap(state->adapter_names_, adapter_name, adapter_params);
 
     auto staged_run_options = OrtRunOptions::Create();
+    if (stage_cfg.run_options.has_value()) {
+      for (const auto& [key, value] : *stage_cfg.run_options) {
+        ApplyRunOption(*staged_run_options, key.c_str(), value.c_str());
+      }
+    }
+    if (state->session_terminated_) {
+      staged_run_options->SetTerminate();
+    }
     for (const auto& existing_name : state->adapter_names_) {
       staged_run_options->AddActiveLoraAdapter(*adapters->GetAdapter(existing_name));
     }
