@@ -357,6 +357,7 @@ void ValidateStateUpdateSession(std::string_view group_label,
             "' has batch dimension incompatible with state output '" + state.name + "'");
       }
       const int64_t expected_width = static_cast<int64_t>(update.capacity) *
+                                     static_cast<int64_t>(update.transitions_per_token) *
                                      (state.shape[1] +
                                       static_cast<int64_t>(update.key_head_count) * state.shape[3] +
                                       state.shape[1] * state.shape[2]);

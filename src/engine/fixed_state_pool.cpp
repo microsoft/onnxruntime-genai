@@ -405,6 +405,7 @@ struct FixedStatePool::Impl {
     size_t state_update_state_width{};
     size_t state_update_key_width{};
     size_t state_update_key_head_count{};
+    size_t state_update_transitions_per_token{1};
     size_t state_update_state_capacity{};
     size_t state_update_compress_ratio{};
     // Fixed state normally uses two persistent [capacity, row...] banks. Append-only indexer keys
@@ -1364,6 +1365,7 @@ FixedStatePool::FixedStatePool(std::shared_ptr<Model> model, size_t capacity,
           if (spec.state_update_kind == Config::Model::Decoder::StateUpdateKind::GatedDeltaNet) {
             spec.state_update_key_width = static_cast<size_t>(spec.session_shape[3]);
             spec.state_update_key_head_count = static_cast<size_t>(update.key_head_count);
+            spec.state_update_transitions_per_token = static_cast<size_t>(update.transitions_per_token);
           }
         }
         const size_t state_allocation_count = spec.share_past_present_buffer ? 2 : 4;
@@ -2484,15 +2486,21 @@ void FixedStatePool::PrepareCommit(FixedStateReservation& reservation) {
         DeviceSpan<const uint8_t> decay;
         DeviceSpan<const uint8_t> key;
         DeviceSpan<const uint8_t> delta;
+        // A recurrent capsule holds `transitions` steps per token; conv and indexer updates hold one.
+        const size_t transitions = spec.state_update_transitions_per_token;
+        const size_t capsule_capacity = spec.state_update_capacity * transitions;
         if (!capsule.empty()) {
           const size_t decay_bytes =
-              spec.state_update_capacity * spec.state_update_channel_count * sizeof(float);
+              capsule_capacity * spec.state_update_channel_count * sizeof(float);
           const size_t key_bytes =
-              spec.state_update_capacity * spec.state_update_key_head_count *
+              capsule_capacity * spec.state_update_key_head_count *
               spec.state_update_key_width * sizeof(float);
           const size_t delta_bytes =
-              spec.state_update_capacity * spec.state_update_channel_count *
+              capsule_capacity * spec.state_update_channel_count *
               spec.state_update_state_width * sizeof(float);
+          if (decay_bytes + key_bytes + delta_bytes > capsule.size()) {
+            throw std::runtime_error("Recurrent state_update capsule is smaller than its capacity requires.");
+          }
           decay = capsule.subspan(0, decay_bytes);
           key = capsule.subspan(decay_bytes, key_bytes);
           delta = capsule.subspan(decay_bytes + key_bytes, delta_bytes);
@@ -2508,8 +2516,8 @@ void FixedStatePool::PrepareCommit(FixedStateReservation& reservation) {
             static_cast<uint64_t>(spec.state_update_state_width),
             static_cast<uint64_t>(spec.state_update_key_width),
             static_cast<uint64_t>(spec.state_update_key_head_count),
-            static_cast<uint32_t>(spec.state_update_capacity),
-            static_cast<uint32_t>(kept_tokens),
+            static_cast<uint32_t>(capsule.empty() ? spec.state_update_capacity : capsule_capacity),
+            static_cast<uint32_t>(capsule.empty() ? kept_tokens : kept_tokens * transitions),
             static_cast<uint32_t>(Ort::SizeOf(spec.data_type)),
             spec.state_update_kind == Config::Model::Decoder::StateUpdateKind::CausalConv
                 ? StateUpdateReplayKind::CausalConv
