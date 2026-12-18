@@ -1174,10 +1174,11 @@ Model::Model(std::unique_ptr<Config> config) : config_{std::move(config)} {
   // decode inputs in place with no per-step roundtrip. Null if the device offers no such allocator.
   DeviceInterface* p_host_accessible_inputs = p_device_->GetHostAccessibleDevice();
 
-  // Only CUDA, TRT-RTX, RyzenAI and DML does every input on the device
+  // Only CUDA, TRT-RTX, RyzenAI, VitisAI and DML does every input on the device
   // For WebGPU, use device memory only if graph capture is enabled, otherwise use CPU
   if (p_device_->GetType() == DeviceType::CUDA || p_device_->GetType() == DeviceType::DML || p_device_->GetType() == DeviceType::NvTensorRtRtx ||
       p_device_->GetType() == DeviceType::RyzenAI ||
+      p_device_->GetType() == DeviceType::VitisAI ||
       (p_device_->GetType() == DeviceType::WEBGPU && IsGraphCaptureEnabled(config_->model.decoder.session_options)))
     p_device_inputs_ = p_device_;
   else if (p_host_accessible_inputs)

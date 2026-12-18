@@ -210,6 +210,7 @@ enum struct DeviceType {
   NvTensorRtRtx,
   RyzenAI,
   AMDGPU,
+  VitisAI,
   MAX
 };
 

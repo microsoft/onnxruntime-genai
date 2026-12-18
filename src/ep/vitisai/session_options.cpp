@@ -2,10 +2,27 @@
 // Licensed under the MIT License.
 
 #include "session_options.h"
+#include "interface.h"
 
 #include "models/session_options.h"
 
 namespace Generators::VitisAIExecutionProvider {
+
+bool IsRyzenAIMode(const Config::ProviderOptions& provider_options) {
+  for (const auto& [key, value] : provider_options.options) {
+    if (key == "enable_rmm")
+      return value == "1" || value == "true";
+  }
+  return false;
+}
+
+bool IsRyzenAIMode(const Config::SessionOptions& session_options) {
+  for (const auto& provider_options : session_options.provider_options) {
+    if (NormalizeProviderName(provider_options.name) == "VitisAI")
+      return IsRyzenAIMode(provider_options);
+  }
+  return false;
+}
 
 DeviceInterface* AppendExecutionProvider(OrtSessionOptions& session_options,
                                          const Config::ProviderOptions& provider_options,
@@ -17,10 +34,17 @@ DeviceInterface* AppendExecutionProvider(OrtSessionOptions& session_options,
   session_options.AddConfigEntry("session.intra_op.allow_spinning", "0");
   session_options.AddConfigEntry("model_root", config.config_path.string().c_str());
 
+  // RyzenAI mode (enable_rmm=1): the VitisAI device registers the EP and allocates from its NPU memory.
+  DeviceInterface* device = nullptr;
+  if (IsRyzenAIMode(provider_options)) {
+    device = GetDeviceInterface(DeviceType::VitisAI);
+    static_cast<VitisAIInterface*>(device)->SetupProvider(session_options, provider_options);
+  }
+
   // VitisAI does not have a device type specific allocator, so we use CPU
   // as the device type.
-  if (!AppendExecutionProviderV2(session_options, provider_options,
-                                 DeviceType::CPU, "VitisAIExecutionProvider")) {
+  if (!device && !AppendExecutionProviderV2(session_options, provider_options,
+                                            DeviceType::CPU, "VitisAIExecutionProvider")) {
     AppendExecutionProviderV1(session_options, provider_options);
   }
 
@@ -48,7 +72,7 @@ DeviceInterface* AppendExecutionProvider(OrtSessionOptions& session_options,
   }
 #endif  // WIN32
 
-  return nullptr;
+  return device;
 }
 
 }  // namespace Generators::VitisAIExecutionProvider

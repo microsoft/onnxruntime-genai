@@ -280,6 +280,9 @@ DeviceInterface* ResolveSessionDevice(const Config::SessionOptions& session_opti
       candidate = GetDeviceInterface(DeviceType::OpenVINO);
     } else if (provider == "RyzenAI") {
       candidate = GetDeviceInterface(DeviceType::RyzenAI);
+    } else if (provider == "VitisAI") {
+      // Only RyzenAI mode (enable_rmm=1) has a VitisAI device; other Vitis AI sessions run on the CPU device.
+      candidate = VitisAIExecutionProvider::IsRyzenAIMode(session_options) ? GetDeviceInterface(DeviceType::VitisAI) : nullptr;
     } else if (provider == "WebGPU") {
       candidate = GetDeviceInterface(DeviceType::WEBGPU);
     }
