@@ -973,6 +973,13 @@ def write_genai_config(out_dir: Path, pattern: str, max_layers: int | None, reci
     attn = [i for i, c, _ in blocks if c == "*"]
     num_layers = blocks[-1][0] + (2 if blocks[-1][2] else 1)
     blocks_per_request = math.ceil(recipe.indexer_capacity / args.block_size) + 2
+    # GenAI carves the MTP head's paged KV cache (one BF16 attention layer) out of the same num_blocks budget, which it
+    # counts in target-cache blocks. Scale the budget so that every slot still gets blocks_per_request target blocks.
+    target_bytes = len(attn) * 2 * ATTN_DIM * (1 if recipe.kv_cache == "int8" else 2)
+    draft_bytes = 2 * ATTN_DIM * 2 if recipe.mtp_depth > 0 else 0
+
+    def block_budget(slots: int) -> int:
+        return math.ceil(slots * blocks_per_request * (target_bytes + draft_bytes) / target_bytes)
     session_options = {
         "log_id": "onnxruntime-genai",
         "session.use_device_allocator_for_initializers": "1",
@@ -1043,7 +1050,7 @@ def write_genai_config(out_dir: Path, pattern: str, max_layers: int | None, reci
                 "block_size": args.block_size,
                 "max_batch_size": 1,
                 "max_scheduled_tokens": args.max_scheduled_tokens,
-                "num_blocks": blocks_per_request,
+                "num_blocks": block_budget(1),
             }
         },
     }
@@ -1057,7 +1064,7 @@ def write_genai_config(out_dir: Path, pattern: str, max_layers: int | None, reci
             "eligibility": {"minimum_total_device_memory_bytes": 120_000_000_000},
             "overlay": {"engine": {"dynamic_batching": {
                 "max_batch_size": args.max_batch_size,
-                "num_blocks": args.max_batch_size * blocks_per_request,
+                "num_blocks": block_budget(args.max_batch_size),
             }}},
         }]
     if recipe.mtp_depth > 0:
