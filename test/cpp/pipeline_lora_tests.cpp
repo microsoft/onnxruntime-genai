@@ -305,37 +305,34 @@ TEST(PipelineLoraTests, LoadsMultiParameterAdapterExceedingMetadataReadWindow) {
   EXPECT_EQ(RunTwoStepsAndGetLastToken(*model, adapters.get(), "large_metadata"), 4);
 }
 
-TEST(PipelineLoraTests, RejectsPromptOrDecodePhaseAdapterAsymmetry) {
-  for (const char* non_matching_stage : {"iterator", "context"}) {
-    SCOPED_TRACE(non_matching_stage);
-    auto config = OgaConfig::Create(kPipelineLoraModelDir);
-    config->ClearProviders();
-    // Hide single-tensor lora_delta on one execution phase while leaving it unbound on the other phase.
-    const std::string overlay = std::string(R"({"model":{"decoder":{"pipeline":[{")") + non_matching_stage +
-                                R"(":{"inputs":["hidden_in","attention_mask","position_ids",)"
-                                R"("past_key_values.0.key","past_key_values.0.value","lora_delta"]}}]}}})";
-    config->Overlay(overlay.c_str());
-    auto model = OgaModel::Create(*config);
-
-    auto adapters = OgaAdapters::Create(*model);
-    adapters->LoadAdapter(kAdapterToken3Path, "shift_to_3");
-
-    auto params = OgaGeneratorParams::Create(*model);
-    auto generator = OgaGenerator::Create(*model, *params);
-    EXPECT_THROW(generator->SetActiveAdapter(*adapters, "shift_to_3"), std::runtime_error);
-
-    generator.reset();
-    EXPECT_NO_THROW(adapters->UnloadAdapter("shift_to_3"));
-  }
-
-  // A prompt-only stage that does not share KV-cache layers with a decode stage remains valid for
-  // prompt-only adapters (for example, prompt projections with unrelated decode stages).
-  auto prompt_only_cfg = OgaConfig::Create(kPipelineLoraModelDir);
-  prompt_only_cfg->ClearProviders();
-  prompt_only_cfg->Overlay(R"({
+TEST(PipelineLoraTests, SkipsInactiveStagesAndSupportsPromptScopedAdapter) {
+  auto inactive_cfg = OgaConfig::Create(kPipelineLoraModelDir);
+  inactive_cfg->ClearProviders();
+  inactive_cfg->Overlay(R"({
     "model": {
       "decoder": {
-        "num_hidden_layers": 0,
+        "pipeline": [
+          { "context": { "run_on_prompt": false, "run_on_token_gen": false } },
+          { "iterator": { "run_on_prompt": false, "run_on_token_gen": false } }
+        ]
+      }
+    }
+  })");
+  auto inactive_model = OgaModel::Create(*inactive_cfg);
+  auto inactive_adapters = OgaAdapters::Create(*inactive_model);
+  inactive_adapters->LoadAdapter(kAdapterToken3Path, "shift_to_3");
+  auto inactive_params = OgaGeneratorParams::Create(*inactive_model);
+  auto inactive_gen = OgaGenerator::Create(*inactive_model, *inactive_params);
+  EXPECT_THROW(inactive_gen->SetActiveAdapter(*inactive_adapters, "shift_to_3"), std::runtime_error);
+  EXPECT_NO_THROW(inactive_adapters->UnloadAdapter("shift_to_3"));
+
+  // A prompt-scoped adapter (e.g., modality LoRA present on context but absent on iterator)
+  // binds to context cleanly while leaving iterator unadapted on decode.
+  auto prompt_cfg = OgaConfig::Create(kPipelineLoraModelDir);
+  prompt_cfg->ClearProviders();
+  prompt_cfg->Overlay(R"({
+    "model": {
+      "decoder": {
         "pipeline": [
           {
             "iterator": {
@@ -353,12 +350,21 @@ TEST(PipelineLoraTests, RejectsPromptOrDecodePhaseAdapterAsymmetry) {
       }
     }
   })");
-  auto prompt_only_model = OgaModel::Create(*prompt_only_cfg);
-  auto prompt_only_adapters = OgaAdapters::Create(*prompt_only_model);
-  prompt_only_adapters->LoadAdapter(kAdapterToken3Path, "shift_to_3");
-  auto prompt_only_params = OgaGeneratorParams::Create(*prompt_only_model);
-  auto prompt_only_gen = OgaGenerator::Create(*prompt_only_model, *prompt_only_params);
-  EXPECT_NO_THROW(prompt_only_gen->SetActiveAdapter(*prompt_only_adapters, "shift_to_3"));
+  auto prompt_model = OgaModel::Create(*prompt_cfg);
+  auto prompt_adapters = OgaAdapters::Create(*prompt_model);
+  prompt_adapters->LoadAdapter(kAdapterToken3Path, "shift_to_3");
+
+  auto params = OgaGeneratorParams::Create(*prompt_model);
+  params->SetSearchOption("max_length", 6);
+  params->SetSearchOptionBool("do_sample", false);
+  auto generator = OgaGenerator::Create(*prompt_model, *params);
+  generator->SetActiveAdapter(*prompt_adapters, "shift_to_3");
+
+  const std::array<int32_t, 2> prompt{0, 2};
+  generator->AppendTokens(prompt.data(), prompt.size());
+  generator->GenerateNextToken();
+  ASSERT_EQ(generator->GetSequenceCount(0), 3u);
+  EXPECT_EQ(generator->GetSequenceData(0)[2], 3);
 }
 
 TEST(PipelineLoraTests, RejectsDuplicateAndOverlappingAdaptersWithoutMutatingState) {
