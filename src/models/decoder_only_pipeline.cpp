@@ -374,10 +374,14 @@ void DecoderOnlyPipelineState::SetActiveAdapter(Adapters* adapters, const std::s
   } pin{adapters, adapter_name};
 
   const auto& pipeline_cfg = model_.config_->model.decoder.pipeline;
-  bool pipeline_has_prompt = false;
-  bool pipeline_has_token_gen = false;
-  bool covered_prompt = false;
-  bool covered_token_gen = false;
+  const auto past_key_to_layer = GeneratePastKeyNameToLayerIdxMap(*model_.config_);
+  struct LayerPhaseCoverage {
+    bool has_prompt = false;
+    bool has_token_gen = false;
+    bool covered_prompt = false;
+    bool covered_token_gen = false;
+  };
+  std::vector<LayerPhaseCoverage> layer_coverage(model_.config_->model.decoder.num_hidden_layers);
 
   std::vector<size_t> target_stage_indices;
   for (size_t i = 0; i < pipeline_states_.size(); ++i) {
@@ -388,8 +392,11 @@ void DecoderOnlyPipelineState::SetActiveAdapter(Adapters* adapters, const std::s
     if (!stage_cfg.run_on_prompt && !stage_cfg.run_on_token_gen) {
       continue;
     }
-    pipeline_has_prompt |= stage_cfg.run_on_prompt;
-    pipeline_has_token_gen |= stage_cfg.run_on_token_gen;
+    const auto stage_layers = GetLayerIndicesSetFromPastKeyNameInputs(past_key_to_layer, stage_cfg.inputs);
+    for (size_t layer_idx : stage_layers) {
+      layer_coverage[layer_idx].has_prompt |= stage_cfg.run_on_prompt;
+      layer_coverage[layer_idx].has_token_gen |= stage_cfg.run_on_token_gen;
+    }
 
     const StageAdapterMatch match = ClassifyStageAdapterMatch(model_.stage_unbound_inputs_[i], adapter_params);
     if (match == StageAdapterMatch::kPartial) {
@@ -398,16 +405,25 @@ void DecoderOnlyPipelineState::SetActiveAdapter(Adapters* adapters, const std::s
     }
     if (match == StageAdapterMatch::kFull) {
       target_stage_indices.push_back(i);
-      covered_prompt |= stage_cfg.run_on_prompt;
-      covered_token_gen |= stage_cfg.run_on_token_gen;
+      for (size_t layer_idx : stage_layers) {
+        layer_coverage[layer_idx].covered_prompt |= stage_cfg.run_on_prompt;
+        layer_coverage[layer_idx].covered_token_gen |= stage_cfg.run_on_token_gen;
+      }
     }
   }
   if (target_stage_indices.empty()) {
     throw std::runtime_error("No pipeline stage in decoder-pipeline model accepts LoRA adapter: " + adapter_name);
   }
-  if ((pipeline_has_prompt && !covered_prompt) || (pipeline_has_token_gen && !covered_token_gen)) {
-    throw std::runtime_error("LoRA adapter '" + adapter_name +
-                             "' does not cover both prompt and token-generation pipeline stages.");
+  for (size_t layer_idx = 0; layer_idx < layer_coverage.size(); ++layer_idx) {
+    const auto& cov = layer_coverage[layer_idx];
+    if (!cov.covered_prompt && !cov.covered_token_gen) {
+      continue;
+    }
+    if ((cov.has_prompt && !cov.covered_prompt) || (cov.has_token_gen && !cov.covered_token_gen)) {
+      throw std::runtime_error("LoRA adapter '" + adapter_name +
+                               "' only matches one execution phase of shared KV-cache layer " +
+                               std::to_string(layer_idx) + ".");
+    }
   }
 
   struct PreparedStageActivation {
