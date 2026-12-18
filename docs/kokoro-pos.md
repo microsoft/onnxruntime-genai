@@ -54,6 +54,7 @@ model configuration:
       "g2p_resources": "g2p",
       "vocab_config": "kokoro_config.json",
       "lang_code": "en-US",
+      "fallback": true,
       "inputs": {
         "tokens": "tokens"
       }
@@ -67,6 +68,13 @@ validation. Deploy the matching POS model, linguistic data, and vocabulary
 alongside the model, like its other supplemental resources. `lang_code` defaults
 to `en-US`; `en-GB` is also supported. Tags are case-insensitive, and unsupported
 tags are rejected during preprocessing initialization.
+
+`fallback` defaults to `true`. The application or runtime must set
+`ORTGENAI_ESPEAK_LIBRARY_PATH` to an absolute path to its trusted eSpeak NG
+binary. The model supplies the matching eSpeak data and version, not the
+library path. Set `fallback` to `false` to use the dictionary and rules without
+eSpeak; unresolved words contribute no phoneme IDs. Destroy GenAI objects and
+call `OgaShutdown()` before unloading the runtime.
 
 POS-specific `session_options` override the decoder's settings. If absent, the
 tagger follows VAD's convention and inherits decoder session options.
@@ -123,6 +131,7 @@ model directory containing `g2p/tagger.onnx`, its matching G2P resources, and
 checkout, not the model directory:
 
 ```powershell
+$env:ORTGENAI_ESPEAK_LIBRARY_PATH = 'C:\trusted-runtime\espeak-ng.dll'
 cmake --build build --config Release --target engine_unit_tests
 .\build\Release\engine_unit_tests.exe --model_path C:\models\kokoro --gtest_filter="KokoroPreprocessing.*:KokoroProcessorConfiguration.*"
 ```

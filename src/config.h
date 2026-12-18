@@ -441,6 +441,7 @@ struct Config {
       std::string g2p_resources;
       std::string vocab_config{"config.json"};
       std::string lang_code{"en-US"};
+      bool fallback{true};
       struct Inputs {
         std::string tokens{"tokens"};
       } inputs;

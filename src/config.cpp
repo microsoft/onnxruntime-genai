@@ -2333,6 +2333,8 @@ struct Kokoro_Element : JSON::Element {
       v_.vocab_config = JSON::Get<std::string_view>(value);
     } else if (name == "lang_code") {
       v_.lang_code = JSON::Get<std::string_view>(value);
+    } else if (name == "fallback") {
+      v_.fallback = JSON::Get<bool>(value);
     } else {
       throw JSON::unknown_value_error{};
     }

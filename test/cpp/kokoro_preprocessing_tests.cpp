@@ -283,6 +283,15 @@ TEST_F(KokoroPreprocessing, ExecutionStateKeepsItsModelAliveWithoutCreatingAnOwn
   EXPECT_TRUE(weak.expired());
 }
 
+TEST_F(KokoroPreprocessing, CanDisableFallbackForUnknownWords) {
+  auto model = MakeModel();
+  model->config_->model.kokoro.fallback = false;
+  auto processor = model->CreateMultiModalProcessor();
+  EXPECT_GT(TokenIds(*processor->Process("The apple.", nullptr, nullptr)).size(), 2u);
+  EXPECT_EQ(TokenIds(*processor->Process(std::string(63, 'q'), nullptr, nullptr)),
+            (std::vector<int64_t>{0, 0}));
+}
+
 TEST_F(KokoroPreprocessing, FactoryProcessorOwnsItsPosSessionAndKeepsTheParentAlive) {
   auto model = MakeModel();
   std::weak_ptr<Model> weak = model;
@@ -306,7 +315,7 @@ TEST(KokoroProcessorConfiguration, ParsesTheNewSectionsAndRejectsUnsafeResourceP
   });
   Json value{
       {"model",
-       {{"type", "test"}, {"context_length", 512}, {"pos_tagger", {{"filename", "g2p/tagger.onnx"}, {"session_options", {{"intra_op_num_threads", 1}}}, {"run_options", {{"terminate_session", "0"}}}}}, {"kokoro", {{"g2p_resources", "g2p"}, {"vocab_config", "kokoro_config.json"}, {"lang_code", "en-GB"}, {"inputs", {{"tokens", "text"}}}}}}},
+       {{"type", "test"}, {"context_length", 512}, {"pos_tagger", {{"filename", "g2p/tagger.onnx"}, {"session_options", {{"intra_op_num_threads", 1}}}, {"run_options", {{"terminate_session", "0"}}}}}, {"kokoro", {{"g2p_resources", "g2p"}, {"vocab_config", "kokoro_config.json"}, {"lang_code", "en-GB"}, {"fallback", false}, {"inputs", {{"tokens", "text"}}}}}}},
       {"search", Json::object()}};
   auto write = [&] {
     std::ofstream output(directory / "genai_config.json");
@@ -317,6 +326,7 @@ TEST(KokoroProcessorConfiguration, ParsesTheNewSectionsAndRejectsUnsafeResourceP
   EXPECT_EQ(config.model.pos_tagger.filename, "g2p/tagger.onnx");
   EXPECT_EQ(config.model.pos_tagger.session_options->intra_op_num_threads, 1);
   EXPECT_EQ(config.model.kokoro.lang_code, "en-GB");
+  EXPECT_FALSE(config.model.kokoro.fallback);
   EXPECT_EQ(config.model.kokoro.inputs.tokens, "text");
   for (const auto* key : {"g2p_resources", "vocab_config"}) {
     const auto previous = value["model"]["kokoro"][key];
