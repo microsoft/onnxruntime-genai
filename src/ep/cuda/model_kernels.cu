@@ -547,50 +547,54 @@ __global__ void ReplayStateUpdatesKernel(const StateUpdateReplayDescGpu* __restr
     const uint64_t new_buffer_length =
         (static_cast<uint64_t>(old_buffer_length) + descriptor.kept_count) %
         descriptor.compress_ratio;
-    const uint64_t work_entries = descriptor.state_capacity > descriptor.aux_capacity
-                                      ? descriptor.state_capacity
-                                      : descriptor.aux_capacity;
-    for (uint64_t index = start; index < work_entries * descriptor.state_width; index += stride) {
+    // An in-place key cache (shared past/present buffer) already holds every retained entry, so only
+    // the entries completed by the kept tokens need writing instead of a full-capacity self-copy.
+    const bool keys_in_place = descriptor.source_state == descriptor.destination_state;
+    const uint64_t key_begin = keys_in_place ? static_cast<uint64_t>(old_key_length) : 0;
+    const uint64_t key_end = keys_in_place ? key_begin + new_block_count : descriptor.state_capacity;
+    for (uint64_t index = key_begin * descriptor.state_width + start;
+         index < key_end * descriptor.state_width; index += stride) {
       const uint64_t entry = index / descriptor.state_width;
       const uint64_t component = index % descriptor.state_width;
-      if (entry < descriptor.state_capacity) {
-        uint64_t source_index = index;
-        const void* source = descriptor.source_state;
-        if (entry >= static_cast<uint64_t>(old_key_length) &&
-            entry < static_cast<uint64_t>(old_key_length) + new_block_count) {
-          const uint64_t completion_token =
-              descriptor.compress_ratio - old_buffer_length - 1 +
-              (entry - old_key_length) * descriptor.compress_ratio;
-          source = descriptor.value;
-          source_index = completion_token * descriptor.state_width + component;
-        }
-        if (descriptor.element_size == 2) {
-          static_cast<uint16_t*>(descriptor.destination_state)[index] =
-              static_cast<const uint16_t*>(source)[source_index];
-        } else if (descriptor.element_size == 4) {
-          static_cast<uint32_t*>(descriptor.destination_state)[index] =
-              static_cast<const uint32_t*>(source)[source_index];
-        }
+      uint64_t source_index = index;
+      const void* source = descriptor.source_state;
+      if (entry >= static_cast<uint64_t>(old_key_length) &&
+          entry < static_cast<uint64_t>(old_key_length) + new_block_count) {
+        const uint64_t completion_token =
+            descriptor.compress_ratio - old_buffer_length - 1 +
+            (entry - old_key_length) * descriptor.compress_ratio;
+        source = descriptor.value;
+        source_index = completion_token * descriptor.state_width + component;
       }
-      if (entry < descriptor.aux_capacity) {
-        uint64_t source_index = index;
-        const void* source = descriptor.source_aux_state;
-        if (entry < new_buffer_length) {
-          const uint64_t virtual_position = new_block_count * descriptor.compress_ratio + entry;
-          const bool from_old_buffer = virtual_position < static_cast<uint64_t>(old_buffer_length);
-          source_index =
-              (from_old_buffer ? virtual_position : virtual_position - old_buffer_length) *
-                  descriptor.state_width +
-              component;
-          source = from_old_buffer ? descriptor.source_aux_state : descriptor.value;
-        }
-        if (descriptor.element_size == 2) {
-          static_cast<uint16_t*>(descriptor.destination_aux_state)[index] =
-              static_cast<const uint16_t*>(source)[source_index];
-        } else if (descriptor.element_size == 4) {
-          static_cast<uint32_t*>(descriptor.destination_aux_state)[index] =
-              static_cast<const uint32_t*>(source)[source_index];
-        }
+      if (descriptor.element_size == 2) {
+        static_cast<uint16_t*>(descriptor.destination_state)[index] =
+            static_cast<const uint16_t*>(source)[source_index];
+      } else if (descriptor.element_size == 4) {
+        static_cast<uint32_t*>(descriptor.destination_state)[index] =
+            static_cast<const uint32_t*>(source)[source_index];
+      }
+    }
+    for (uint64_t index = start; index < descriptor.aux_capacity * descriptor.state_width;
+         index += stride) {
+      const uint64_t entry = index / descriptor.state_width;
+      const uint64_t component = index % descriptor.state_width;
+      uint64_t source_index = index;
+      const void* source = descriptor.source_aux_state;
+      if (entry < new_buffer_length) {
+        const uint64_t virtual_position = new_block_count * descriptor.compress_ratio + entry;
+        const bool from_old_buffer = virtual_position < static_cast<uint64_t>(old_buffer_length);
+        source_index =
+            (from_old_buffer ? virtual_position : virtual_position - old_buffer_length) *
+                descriptor.state_width +
+            component;
+        source = from_old_buffer ? descriptor.source_aux_state : descriptor.value;
+      }
+      if (descriptor.element_size == 2) {
+        static_cast<uint16_t*>(descriptor.destination_aux_state)[index] =
+            static_cast<const uint16_t*>(source)[source_index];
+      } else if (descriptor.element_size == 4) {
+        static_cast<uint32_t*>(descriptor.destination_aux_state)[index] =
+            static_cast<const uint32_t*>(source)[source_index];
       }
     }
     if (blockIdx.x == 0 && threadIdx.x == 0) {
