@@ -47,6 +47,10 @@
 #include "search.h"
 
 namespace Generators::test {
+struct BlockDrafterTestAccess {
+  static void SeedUnreadableGammaObservation(BlockDrafter& drafter) { drafter.gamma_unreadable_observed_ = true; }
+};
+
 namespace {
 
 namespace fs_std = std::filesystem;
@@ -4150,7 +4154,7 @@ TEST(LogCallbackTest, NestedLogsArriveOnceAndLaterLogsSurviveAThrowingCallback) 
       }
     }};
     EXPECT_TRUE(Log("warning", "log callback outer log").good());
-    // A throwing callback must leave the shared stream usable without any manual clear().
+    // A throwing callback must leave the stream usable without any manual clear().
     EXPECT_TRUE(Log("warning", "log callback later log").good());
   }
   EXPECT_EQ(outer_logs, 1u);
@@ -4158,14 +4162,32 @@ TEST(LogCallbackTest, NestedLogsArriveOnceAndLaterLogsSurviveAThrowingCallback) 
   EXPECT_EQ(later_logs, 1u);
 }
 
+TEST(LogCallbackTest, ThreadsKeepPartialMessagesSeparate) {
+  static std::vector<std::string> messages;
+  messages.clear();
+  const ScopedLogCallback logging{[](const char* text, size_t length) { messages.emplace_back(text, length); }};
+
+  auto& stream = Log("warning");
+  stream << "first part";
+  std::thread worker{[] { Log("warning", "second thread"); }};
+  worker.join();
+  stream << ", then the rest" << std::endl;
+
+  ASSERT_EQ(messages.size(), 2u);
+  EXPECT_NE(messages[0].find("second thread"), std::string::npos);
+  EXPECT_EQ(messages[0].find("first part"), std::string::npos);
+  EXPECT_NE(messages[1].find("first part, then the rest"), std::string::npos);
+}
+
 TEST(Dflash2ConfigTest, AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold) {
   const char* mode = std::getenv("ORTGENAI_TEST_DFLASH2_GAMMA_MODE");
   if (!mode) {
-    GTEST_SKIP() << "Run the default and override CTests to configure the process environment.";
+    GTEST_SKIP() << "Run the DFlash2AdaptiveGamma CTests to configure the process environment.";
   }
   const bool expect_override = std::string_view{mode} == "override";
   const bool oversized = std::string_view{mode} == "oversized";
-  ASSERT_TRUE(expect_override || oversized || std::string_view{mode} == "default");
+  const bool seeded = std::string_view{mode} == "seeded";
+  ASSERT_TRUE(expect_override || oversized || seeded || std::string_view{mode} == "default");
   std::optional<std::string> value;
   if (expect_override) value = "2.0";
   if (oversized) value.emplace(kMaxEnvironmentVariableBytes + 1, 'x');
@@ -4211,7 +4233,7 @@ TEST(Dflash2ConfigTest, AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold
   const auto expected_width = [&](size_t committed) {
     return expect_override ? size_t{2} : (committed >= 16384 ? size_t{7} : size_t{4});
   };
-  if (!oversized) {
+  if (!oversized && !seeded) {
     // One drafter and request cross the threshold, so a cached exponent would keep the first width.
     Dflash2Drafter drafter{model, 4, Dflash2Drafter::PoolBlocks(config, 4, 1), 1, true};
     EXPECT_EQ(propose_width(drafter, context_rows, 16383), expected_width(16383));
@@ -4221,8 +4243,8 @@ TEST(Dflash2ConfigTest, AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold
     return;
   }
 
-  static OgaEngine* running_engine;
-  static OgaEngineEventBuffer* step_buffer;
+  static thread_local OgaEngine* running_engine{};
+  static thread_local OgaEngineEventBuffer* step_buffer{};
   static bool first_run_returned;
   static bool backlog_drained;
   static bool events_visible;
@@ -4234,8 +4256,6 @@ TEST(Dflash2ConfigTest, AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold
   static size_t warnings;
   static size_t nested_logs;
   static size_t later_logs;
-  running_engine = nullptr;
-  step_buffer = nullptr;
   first_run_returned = false;
   backlog_drained = false;
   events_visible = false;
@@ -4260,6 +4280,8 @@ TEST(Dflash2ConfigTest, AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold
         ++warnings != 1) {
       return;
     }
+    ASSERT_NE(running_engine, nullptr);
+    ASSERT_NE(step_buffer, nullptr);
     // The warning waits for the run that drains the step's last queued event.
     backlog_drained = first_run_returned;
     // The committed step's token event is already visible through the C API.
@@ -4272,7 +4294,9 @@ TEST(Dflash2ConfigTest, AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold
     Log("warning", "dflash2 gamma nested log");
     // Reusing the populated buffer must fail before it invalidates the outer run's events.
     OgaResult* nested = OgaEngineRun(running_engine, step_buffer);
-    nested_run_rejected = nested != nullptr;
+    nested_run_rejected = nested &&
+                          std::string_view{OgaResultGetError(nested)}.find("log callback invoked by Engine::Run") !=
+                              std::string_view::npos;
     OgaDestroyResult(nested);
     events_kept = events_visible && token() == delivered;
     callback_finished = true;
@@ -4284,8 +4308,12 @@ TEST(Dflash2ConfigTest, AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold
   }};
 
   auto drafter = std::make_unique<Dflash2Drafter>(model, 4, Dflash2Drafter::PoolBlocks(config, 4, 1), 1, true);
-  EXPECT_EQ(propose_width(*drafter, context_rows, 16383), expected_width(16383));
-  EXPECT_EQ(propose_width(*drafter, 1, 16384), expected_width(16384));
+  if (seeded) {
+    BlockDrafterTestAccess::SeedUnreadableGammaObservation(*drafter);
+  } else {
+    EXPECT_EQ(propose_width(*drafter, context_rows, 16383), expected_width(16383));
+    EXPECT_EQ(propose_width(*drafter, 1, 16384), expected_width(16384));
+  }
   // Proposals run inside the Engine's catch-all step handlers, so they only record the failure.
   EXPECT_EQ(logs, 0u);
   // The Engine adopts the drafter with its observation but none of the proposals' request state.
@@ -4306,6 +4334,12 @@ TEST(Dflash2ConfigTest, AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold
       second->BeginTurn(prompt, size_t{2});
       running_engine = c_engine;
       step_buffer = buffer.get();
+      struct ClearCallbackHandles {
+        ~ClearCallbackHandles() {
+          step_buffer = nullptr;
+          running_engine = nullptr;
+        }
+      } clear_callback_handles;
       // The step emits one event per request, so the one-slot buffer leaves an event queued.
       EXPECT_EQ(c_engine->Run(*buffer), 1u);
       EXPECT_EQ(warnings, 0u);
@@ -4317,7 +4351,7 @@ TEST(Dflash2ConfigTest, AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold
     }
   }};
   step.join();
-  // A callback that threw or exited its thread must leave the shared stream usable.
+  // A callback that threw or exited its thread must not affect logging on this thread.
   EXPECT_TRUE(Log("warning", "dflash2 gamma later log").good());
 #if defined(__GLIBCXX__) && defined(__linux__)
   // pthread_exit() unwound out of Engine::Run and joined instead of aborting the process.
@@ -4330,7 +4364,7 @@ TEST(Dflash2ConfigTest, AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold
   EXPECT_TRUE(nested_run_rejected);
   EXPECT_TRUE(events_kept);
   EXPECT_TRUE(callback_finished);
-  EXPECT_EQ(warnings, 1u);
+  ASSERT_EQ(warnings, 1u);
   EXPECT_EQ(nested_logs, 1u);
   EXPECT_EQ(later_logs, 1u);
 
@@ -4338,7 +4372,11 @@ TEST(Dflash2ConfigTest, AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold
   // warning is suppressed once per process rather than once per Engine or per pending observation.
   auto second_drafter =
       std::make_unique<Dflash2Drafter>(model, 4, Dflash2Drafter::PoolBlocks(config, 4, 1), 1, true);
-  EXPECT_EQ(propose_width(*second_drafter, context_rows, 16383), expected_width(16383));
+  if (seeded) {
+    BlockDrafterTestAccess::SeedUnreadableGammaObservation(*second_drafter);
+  } else {
+    EXPECT_EQ(propose_width(*second_drafter, context_rows, 16383), expected_width(16383));
+  }
   second_drafter->ReleaseAll();
   auto* second_observer = second_drafter.get();
   bool second_observation_consumed = false;

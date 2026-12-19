@@ -471,7 +471,8 @@ endif()
 add_test(NAME EngineUnitTests COMMAND engine_unit_tests)
 set_tests_properties(EngineUnitTests PROPERTIES LABELS "engine;unit")
 
-set(gamma_modes Default Override)
+# Seed the same observation on every platform; Windows cannot set an oversized environment value.
+set(gamma_modes Default Override Seeded)
 if(NOT WIN32)
   list(APPEND gamma_modes Oversized)
 endif()
