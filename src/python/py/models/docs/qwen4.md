@@ -120,13 +120,47 @@ token. The device holds `model.qwen4_graph.max_batch_size` slots (default 1), on
   a capacity mismatch, but cannot resize budgets on an already-created session. Different cache layouts/dtypes or padding
   require disabling adaptive budgets and configuring suitable explicit budgets; this estimate does not guarantee that a
   model fits in device memory.
-- With MoE offload and a DFlash drafter (one slot, more than three verify rows), each decode cycle computes only the verify
-  rows the drafter's scores pick, down to two, because every extra row adds cold experts the CPU computes. The ORT CUDA EP
-  must export `OrtCudaDecodeActiveRowsRunConfigKey`: the verify Runs pass the device address of the active-row word in
-  that run config entry, so only their captured graphs read it. `model.qwen4_graph.verify_active_rows_margin` (a non-negative
-  integer) adds an acceptance feedback: the next cycle computes at most the accepted length plus the margin, plus two when
-  the cycle accepted every row it computed; 0 turns the feedback off. Unset, `ORT_QWEN4_VERIFY_ACTIVE_ROWS_MARGIN` applies,
-  and without it the feedback is off. The target still verifies every committed token, so the output does not change.
+- With a DFlash2 drafter (one slot, more than three verify rows), each decode cycle can compute only the verify rows that
+  the device selector picks from the drafter's scores, down to two. The ORT CUDA EP must export
+  `OrtCudaDecodeActiveRowsRunConfigKey`: the verify Runs pass the device address of the active-row word in that run
+  config entry, so only their captured graphs read it. The default depends on where the target session's experts were
+  placed after the peer (`parallel_devices`) and pipeline (`pipeline_devices`) layouts applied their session options:
+  - Single-GPU expert offload with `session.moe.offload.mode` `required` (or `1`, `on`) or an explicit
+    `session.moe.offload.device_expert_bytes`: the `raw_rate` rule with a row cost of 0.120, because every extra row adds cold
+    experts the CPU computes.
+  - Offload disabled (every expert on the GPU), with a plane that exports `dflash_select_req`: the calibrated `cal_rate` rule with a
+    row cost of 0.030 when the plane has the `dflash_rule_mode` capability and `model.dflash2.selector_top_k` is 16,
+    otherwise `raw_rate` with a row cost of 0.050. Without `dflash_select_req` the full GPU verifies every row.
+  - An unconstrained `auto` offload, and peer, split and unknown layouts: `raw_rate`, with the offload or full-GPU
+    cost chosen from the package's `session.moe.offload.mode`, as before the calibrated rules existed. Under `auto` the
+    CUDA EP keeps every expert on the GPU when they fit in the free VRAM it measures at session creation, but it does
+    not report that outcome, so the session keeps the offload cost either way. A session known to keep every expert
+    resident can set `ORT_QWEN4_DFLASH_RULE=cal_rate` and `ORT_QWEN4_VERIFY_ROW_COST=0.03`.
+
+  Environment settings (values are case-insensitive):
+  - `ORT_QWEN4_VERIFY_ACTIVE_ROWS`: `auto` (the default) or `off` (also `0`, `false`), or a fixed row floor from 2 to the
+    verify row count minus one. Any other value fails model creation.
+  - `ORT_QWEN4_DFLASH_RULE`: `auto` (the default above), `raw_rate`, `cal_rate` or `cal_curve`. Any other value fails
+    model creation. `cal_rate` and `cal_curve` need the plane's `dflash_rule_mode` capability and a top-16 selector.
+  - `ORT_QWEN4_VERIFY_ROW_COST`: for `raw_rate` and `cal_rate`, the cost of each verify row past the first, as a
+    fraction of a single-row target step, from 0.001 to 4.095 (rounded to thousandths).
+  - `ORT_QWEN4_DFLASH_CURVE_SCALE`: for `cal_curve`, a multiplier of the measured full-GPU verify latency curve
+    T(t) / T(2) - 1, from 0.001 to 4.095. It defaults to 1.0.
+
+  A cost or scale of 0, or one that rounds to 0, is rejected: the device selector reads a zero field as "use the
+  built-in default", so it cannot mean "rows are free". To verify every row, set `ORT_QWEN4_VERIFY_ACTIVE_ROWS=off`.
+  A row cost given to `cal_curve`, a curve scale given to a rate rule, and a rule, cost or scale given while trimming is
+  off are rejected. A fixed row floor, a rule other than `auto`, a row cost or a curve scale is an explicit request: when
+  the run cannot honor it (no folded DFlash2 stack, several slots, three or fewer verify rows, a plane without active
+  verify rows, or a CUDA EP without the export), model creation fails instead of silently verifying every row. With
+  model logging enabled, the log reports the rule, cost or scale, floor, margin and placement that a run uses, or why
+  trimming is off.
+
+  `model.qwen4_graph.verify_active_rows_margin` (a non-negative integer, applied only under offload) adds an acceptance
+  feedback: the next cycle computes at most the accepted length plus the margin, plus two when the cycle accepted every
+  row it computed; 0 turns the feedback off. `ORT_QWEN4_VERIFY_ACTIVE_ROWS_MARGIN` (a non-negative integer) overrides it
+  on any placement; without either, the automatic floor has no feedback and a fixed floor uses a margin of 2. The target
+  still verifies every committed token, so greedy output does not change.
 - The slot count is an integer in 1..8 (`Config::Model::Qwen4Graph::kMaxBatchSize`): the JSON parser rejects any other
   `max_batch_size` and names the key and the value, and the other settings that can choose the count
   (`engine.dynamic_batching.max_batch_size`, `search.batch_size`) are held to the same range at model creation instead
