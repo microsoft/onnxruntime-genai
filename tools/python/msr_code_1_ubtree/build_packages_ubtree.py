@@ -12,6 +12,8 @@ model-builder package and, optionally, an EXL3 package (for example the output o
 ``qwen_3.8_27b/build_package_exl3.py``). Graph filenames come from ``genai_config.json`` (``model.decoder``,
 ``model.embedding`` and every runtime-profile overlay), and each graph is linked together with the external-data
 files its own initializers name, after checking that they stay inside the package and cover every tensor's bytes.
+Files referenced by retained ``shared_initializers`` descriptors are also validated and linked, even if no graph
+references them as external data.
 Packages that configure vision, speech or encoder components are rejected before any output is written. The
 drafter uses the target's configured auxiliary output binding and ``engine.dynamic_batching.block_size``.
 The discrete-only batch-4 tier is rejected if it would narrow a tier without a device-type restriction or
@@ -368,6 +370,7 @@ class TargetPackage:
     embeddings: list[str]
     decoder_dtypes: dict[str, int]
     sidecars: dict[str, list[str]] = field(default_factory=dict)
+    shared_initializer_files: list[str] = field(default_factory=list)
 
     @property
     def graphs(self) -> list[str]:
@@ -396,6 +399,30 @@ def configured_graphs(cfg: dict, section: str, default: str | None) -> list[str]
     return names
 
 
+def retained_shared_initializer_files(src: Path, cfg: dict) -> list[str]:
+    files = set()
+    models = [cfg["model"], *(p.get("overlay", {}).get("model", {}) for p in cfg.get("runtime_profiles", []))]
+    for model in models:
+        # The packager replaces dflash2/ubtree and drops mtp; those source descriptors are not retained.
+        for section in ("decoder", "embedding", "draft"):
+            for record in model.get(section, {}).get("shared_initializers", []):
+                label = f"model.{section}.shared_initializers[{record['name']!r}]"
+                name = record["data_file"]
+                path = package_file(src, name, f"{label}.data_file")
+                offset = record.get("offset", "")
+                length = record["length"]
+                if offset == "":
+                    offset = "0"
+                if not all(
+                    isinstance(value, str) and value.isascii() and value.isdecimal() for value in (offset, length)
+                ):
+                    raise ValueError(f"{label}: offset and length must be unsigned decimal strings")
+                if int(offset) + int(length) > path.stat().st_size:
+                    raise ValueError(f"{label}: byte range exceeds {name!r}")
+                files.add(name)
+    return sorted(files)
+
+
 def inspect_target_package(src: Path) -> TargetPackage:
     """Validate a source package before any output is written."""
     cfg = json.loads(package_file(src, "genai_config.json", "genai_config.json").read_text(encoding="utf-8"))
@@ -419,13 +446,16 @@ def inspect_target_package(src: Path) -> TargetPackage:
         decoder_dtypes[decoder] = dtype
     package = TargetPackage(src, cfg, page_size, aux_name, decoders, embeddings, decoder_dtypes)
     package.sidecars = {graph: graph_sidecars(src, graph) for graph in package.graphs}
+    package.shared_initializer_files = retained_shared_initializer_files(src, cfg)
     generated = {
         path.casefold() for name in package.drafter_names().values() for path in (name, f"{name}.data")
     }
     generated.add("genai_config.json")
-    for path in (*package.graphs, *(sidecar for files in package.sidecars.values() for sidecar in files)):
+    target_files = {*package.graphs, *package.shared_initializer_files}
+    target_files.update(sidecar for files in package.sidecars.values() for sidecar in files)
+    for path in sorted(target_files):
         if path.split("/", 1)[0].casefold() in generated:
-            raise ValueError(f"{src}: target graph or sidecar {path!r} conflicts with generated UBTree files")
+            raise ValueError(f"{src}: target file {path!r} conflicts with generated UBTree files")
     return package
 
 
@@ -648,9 +678,11 @@ def build_package(
     print(f"\n=== Building {variant.label} package {dst_pkg} ===", flush=True)
     src_pkg = target.src
     dst_pkg.mkdir(parents=True, exist_ok=True)
-    for fname in (*REQUIRED_METADATA_FILES, *OPTIONAL_METADATA_FILES):
-        if (src_pkg / fname).is_file():
-            link_or_copy(package_file(src_pkg, fname, fname), dst_pkg / fname)
+    optional_metadata = [name for name in OPTIONAL_METADATA_FILES if (src_pkg / name).is_file()]
+    for fname in dict.fromkeys((*REQUIRED_METADATA_FILES, *optional_metadata, *target.shared_initializer_files)):
+        dst_file = dst_pkg / fname
+        dst_file.parent.mkdir(parents=True, exist_ok=True)
+        link_or_copy(package_file(src_pkg, fname, fname), dst_file)
     for graph in target.graphs:
         link_onnx_with_external_data(src_pkg, dst_pkg, graph)
         print(f"  Linked {graph} with {len(target.sidecars[graph])} external-data file(s)")

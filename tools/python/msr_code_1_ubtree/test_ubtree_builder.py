@@ -489,6 +489,18 @@ def test_int4_package_adopts_lm_head_from_config_named_graphs(tmp_path, aux_name
     config_path = src / "genai_config.json"
     config = json.loads(config_path.read_text(encoding="utf-8"))
     config["model"]["mtp"] = {"filename": "mtp.onnx"}
+    shared_file = "shared/weight.bin"
+    (src / shared_file).parent.mkdir()
+    (src / shared_file).write_bytes(b"extra weight bytes")
+    standalone_record = {
+        "name": "separate_weight",
+        "data_file": shared_file,
+        "data_type": TensorProto.UINT8,
+        "shape": [6],
+        "offset": "6",
+        "length": "6",
+    }
+    config["model"]["decoder"]["shared_initializers"].append(standalone_record)
     config["engine"]["dynamic_batching"]["prefix_caching"] = True
     config_path.write_text(json.dumps(config), encoding="utf-8")
     target = inspect_target_package(src)
@@ -503,6 +515,7 @@ def test_int4_package_adopts_lm_head_from_config_named_graphs(tmp_path, aux_name
 
     assert (dst / data_name).read_bytes() == (src / data_name).read_bytes()
     assert (dst / "embeds" / "table.bin").is_file()
+    assert (dst / shared_file).read_bytes() == (src / shared_file).read_bytes()
     cfg = json.loads((dst / "genai_config.json").read_text(encoding="utf-8"))
     assert "mtp" not in cfg["model"]
     assert cfg["engine"]["dynamic_batching"]["prefix_caching"] is False
@@ -531,6 +544,8 @@ def test_int4_package_adopts_lm_head_from_config_named_graphs(tmp_path, aux_name
     assert [r["name"] for r in cfg["model"]["decoder"]["shared_initializers"]] == [
         r["name"] for r in dflash2["shared_initializers"]
     ]
+    assert standalone_record in dflash2["shared_initializers"]
+    assert _shared_bytes(dst, standalone_record) == b"weight"
 
     profiles = cfg["runtime_profiles"]
     for total in (32 * GIB, RTX_5090_TOTAL_BYTES):
@@ -752,6 +767,30 @@ def test_target_with_generated_drafter_name_is_rejected(tmp_path) -> None:
     _write_target_package(src, decoders=(("ubtree.onnx", TensorProto.FLOAT16),))
 
     with pytest.raises(ValueError, match="conflicts with generated UBTree files"):
+        inspect_target_package(src)
+
+
+@pytest.mark.parametrize(
+    ("data_file", "length", "error", "match"),
+    [
+        ("weights/missing.bin", "1", FileNotFoundError, "does not exist"),
+        ("../outside.bin", "1", ValueError, "package-relative"),
+        ("embeds/table.bin", "4097", ValueError, "byte range exceeds"),
+        ("tokenizer.json", "-1", ValueError, "unsigned decimal strings"),
+        ("genai_config.json", "1", ValueError, "conflicts with generated UBTree files"),
+    ],
+)
+def test_target_validates_retained_shared_initializer_files(tmp_path, data_file, length, error, match) -> None:
+    src = tmp_path / "src"
+    _write_target_package(src)
+    config_path = src / "genai_config.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    config["model"]["embedding"]["shared_initializers"] = [
+        {"name": "weight", "data_file": data_file, "length": length}
+    ]
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+
+    with pytest.raises(error, match=match):
         inspect_target_package(src)
 
 
