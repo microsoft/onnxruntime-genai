@@ -2515,6 +2515,9 @@ never run inside a proposal or its step error handlers. If the caller's buffer c
 of the step's events, the warning waits for the later `Run` that drains the last queued event.
 While the callback runs, a `Run` on the Engine that is logging the warning is rejected. The
 guard is per Engine, so the callback can still run a different Engine.
+Callback log streams are isolated per thread, but callbacks can run concurrently on different
+Engine threads. Synchronize any shared state used by the callback, and configure logging before
+starting those threads.
 Online bucket costs exclude sampled requests and budget-truncated tails, whose execution
 paths do not represent steady adaptive greedy verification. Sampled and batched partial
 steps do not gain adaptive-bucket graph eligibility merely because the model enables it.

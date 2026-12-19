@@ -25,6 +25,10 @@
 
 namespace Generators {
 
+namespace test {
+struct BlockDrafterTestAccess;
+}
+
 struct Request;
 struct Block;
 
@@ -272,6 +276,7 @@ struct BlockDrafter {
   bool CacheUsable() const noexcept { return cache_usable_; }
 
  private:
+  friend struct test::BlockDrafterTestAccess;
   bool fixed_single_request_{};
   bool fixed_padding_enabled_{};
   bool cache_usable_{true};

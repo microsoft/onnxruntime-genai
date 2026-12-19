@@ -14,11 +14,6 @@ namespace Generators {
 
 LogItems g_log;
 
-static std::ostream*& GlobalLogStreamPtr() {
-  static std::ostream* stream = &std::cerr;
-  return stream;
-}
-
 static std::unique_ptr<std::ofstream> gp_logfile;
 static CallbackFn gp_callback{};
 
@@ -50,16 +45,7 @@ struct CallbackStream : std::ostream {
   };
 
   CustomBuffer m_buffer;
-} gp_callback_stream;
-
-void SetLogStream() {
-  if (gp_callback)
-    GlobalLogStreamPtr() = &gp_callback_stream;
-  else if (gp_logfile)
-    GlobalLogStreamPtr() = gp_logfile.get();
-  else
-    GlobalLogStreamPtr() = &std::cerr;
-}
+};
 
 void SetLogBool(std::string_view name, bool value) {
   if (name == "enabled")
@@ -105,7 +91,6 @@ void SetLogString(std::string_view name, std::string_view value) {
       gp_callback = nullptr;
     }
 
-    SetLogStream();
   } else
     throw JSON::unknown_value_error{};
 }
@@ -116,8 +101,6 @@ void SetLogCallback(CallbackFn fn) {
   if (gp_callback) {
     gp_logfile.reset();
   }
-
-  SetLogStream();
 }
 
 std::ostream& operator<<(std::ostream& stream, SGR sgr_code) {
@@ -144,15 +127,19 @@ bool RunExample = (SGRExample(std::cerr), false);
 std::ostream& Log(std::string_view label, std::string_view string) {
   assert(g_log.enabled);
 
-  if (GlobalLogStreamPtr() == &gp_callback_stream) {
+  std::ostream* stream = gp_logfile ? gp_logfile.get() : &std::cerr;
+  if (gp_callback) {
+    thread_local CallbackStream callback_stream;
     // ostream::flush sets badbit when a callback exits its thread; later lines must still arrive.
-    gp_callback_stream.clear();
+    callback_stream.clear();
+    stream = &callback_stream;
   }
   // Warnings will be yellow, all other labels will be blue
-  *GlobalLogStreamPtr() << SGR::Bold << (label == "warning" ? SGR::Bg_Yellow : SGR::Bg_Blue) << "  " << label << "  " << SGR::Reset << ' ';
+  *stream << SGR::Bold << (label == "warning" ? SGR::Bg_Yellow : SGR::Bg_Blue) << "  " << label << "  "
+          << SGR::Reset << ' ';
   if (!string.empty())
-    *GlobalLogStreamPtr() << string << std::endl;
-  return *GlobalLogStreamPtr();
+    *stream << string << std::endl;
+  return *stream;
 }
 
 std::ostream& Log(std::string_view label, const char* fmt, ...) {
