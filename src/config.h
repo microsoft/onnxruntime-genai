@@ -1088,6 +1088,7 @@ struct Config {
         std::optional<std::string> dflash2_filename;
         std::map<std::string, std::string> decoder_session_options;
         std::optional<Config::Model::Decoder::KvCache> decoder_kv_cache;
+        std::optional<bool> mtp_enabled;
         struct Qwen4GraphPrefill {
           std::optional<int> chunk;
           std::optional<int> max_chunk;

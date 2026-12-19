@@ -3776,17 +3776,31 @@ struct RuntimeProfileQwen4Graph_Element : JSON::Element {
   RuntimeProfileQwen4GraphPrefill_Element prefill_;
 };
 
+struct RuntimeProfileMtp_Element : JSON::Element {
+  explicit RuntimeProfileMtp_Element(std::optional<bool>& enabled) : enabled_{enabled} {}
+
+  void OnValue(std::string_view name, JSON::Value value) override {
+    if (name != "enabled") throw JSON::unknown_value_error{};
+    enabled_ = JSON::Get<bool>(value);
+  }
+
+ private:
+  std::optional<bool>& enabled_;
+};
+
 struct RuntimeProfileModel_Element : JSON::Element {
   explicit RuntimeProfileModel_Element(Config::RuntimeProfile::Overlay::Model& v)
       : decoder_{v},
         embedding_{v.embedding_filename},
         dflash2_{v.dflash2_filename},
+        mtp_{v.mtp_enabled},
         qwen4_graph_{v.qwen4_graph_prefill} {}
 
   Element& OnObject(std::string_view name) override {
     if (name == "decoder") return decoder_;
     if (name == "embedding") return embedding_;
     if (name == "dflash2") return dflash2_;
+    if (name == "mtp") return mtp_;
     if (name == "qwen4_graph" || name == "qwen38_graph") {
       CheckQwen4GraphSpelling(graph_spelling_, name, "overlay.model");
       return qwen4_graph_;
@@ -3800,6 +3814,7 @@ struct RuntimeProfileModel_Element : JSON::Element {
   RuntimeProfileDecoder_Element decoder_;
   RuntimeProfileFilename_Element embedding_;
   RuntimeProfileFilename_Element dflash2_;
+  RuntimeProfileMtp_Element mtp_;
   RuntimeProfileQwen4Graph_Element qwen4_graph_;
   std::optional<std::string> graph_spelling_;
 };
@@ -4087,7 +4102,7 @@ void ValidateRuntimeProfiles(const Config& config) {
     if (!profile.overlay.model.decoder_filename &&
         !profile.overlay.model.embedding_filename && !profile.overlay.model.dflash2_filename &&
         profile.overlay.model.decoder_session_options.empty() &&
-        !profile.overlay.model.decoder_kv_cache &&
+        !profile.overlay.model.decoder_kv_cache && !profile.overlay.model.mtp_enabled &&
         !profile.overlay.model.qwen4_graph_prefill.chunk &&
         !profile.overlay.model.qwen4_graph_prefill.max_chunk &&
         !batching.num_blocks && !batching.device_memory_headroom_bytes && !batching.max_batch_size &&
@@ -4696,6 +4711,9 @@ void ApplyRuntimeProfile(Config& config, RuntimeProfileDeviceFacts device) {
   }
   if (selected->overlay.model.dflash2_filename) {
     candidate.model.dflash2.filename = *selected->overlay.model.dflash2_filename;
+  }
+  if (selected->overlay.model.mtp_enabled) {
+    candidate.model.mtp.enabled = *selected->overlay.model.mtp_enabled;
   }
   if (selected->overlay.model.qwen4_graph_prefill.chunk) {
     candidate.model.qwen4_graph.prefill.chunk = *selected->overlay.model.qwen4_graph_prefill.chunk;

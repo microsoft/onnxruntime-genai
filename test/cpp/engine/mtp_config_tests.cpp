@@ -100,6 +100,35 @@ TEST(MtpDecoderConfigTest, ParsesDisabledRuntimeToggle) {
   EXPECT_EQ(config.model.mtp.inputs.logits_indices, "head_logits_indices");
 }
 
+TEST(MtpDecoderConfigTest, RuntimeProfileTogglesMtp) {
+  const auto make_config = [](bool base_enabled, const char* profile_enabled) {
+    Config config;
+    config.model.mtp.filename = "mtp.onnx";
+    config.model.mtp.enabled = base_enabled;
+    OverlayConfig(config, std::string{R"({"runtime_profiles":[{"id":"small","eligibility":{)"
+                                      R"("minimum_total_device_memory_bytes":1,"maximum_total_device_memory_bytes":9},)"
+                                      R"("overlay":{"model":{"mtp":{"enabled":)"} +
+                              profile_enabled + "}}}}]}");
+    return config;
+  };
+  auto config = make_config(true, "false");
+  ApplyRuntimeProfile(config, 10);
+  EXPECT_TRUE(config.model.mtp.IsEnabled());
+  ApplyRuntimeProfile(config, 8);
+  EXPECT_FALSE(config.model.mtp.enabled);
+  EXPECT_EQ(config.model.mtp.filename, "mtp.onnx");
+
+  config = make_config(false, "true");
+  ApplyRuntimeProfile(config, 8);
+  EXPECT_TRUE(config.model.mtp.IsEnabled());
+
+  Config rejected;
+  EXPECT_THROW(OverlayConfig(rejected, R"({"runtime_profiles":[{"id":"bad","eligibility":)"
+                                       R"({"minimum_total_device_memory_bytes":1},)"
+                                       R"("overlay":{"model":{"mtp":{"filename":"other.onnx"}}}}]})"),
+               std::exception);
+}
+
 TEST(MtpDecoderConfigTest, IndexShareIsOptInAndRequiresCompleteMetadata) {
   Config config;
   config.model.decoder.hidden_size = 16;
