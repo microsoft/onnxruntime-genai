@@ -3027,7 +3027,7 @@ _SAFETENSORS_DTYPE_BITS = {
 
 
 def _check_safetensors_entry(shard: str, name: str, info: dict, base_off: int, size: int) -> None:
-    """Raise ValueError unless a shard header entry's dtype, shape and byte range describe a readable tensor."""
+    """Check that the shard header entry's dtype, shape and byte range agree."""
     dtype, shape = info.get("dtype"), info.get("shape")
     if dtype not in _SAFETENSORS_DTYPE_BITS:
         raise ValueError(f"checkpoint shard {shard}: {name} has unsupported dtype {dtype!r}")
@@ -3043,44 +3043,8 @@ def _check_safetensors_entry(shard: str, name: str, info: dict, base_off: int, s
         )
 
 
-# `HFCheckpointReader.read_tensor` decodes these directly, and F8_E4M3 weights through their BF16/F32 `_scale_inv`.
-_READABLE_SAFETENSORS_DTYPES = frozenset(("BF16", "F32", "I64"))
-_FP8_SCALE_DTYPES = frozenset(("BF16", "F32"))
-
-
-def _check_readable_tensor(shard: str, name: str, info: dict, indexed: dict[str, dict]) -> None:
-    """Raise ValueError unless `HFCheckpointReader.read_tensor` can decode the tensor `name`."""
-    dtype = info["dtype"]
-    scale_name = f"{name}_scale_inv"
-    scale = indexed.get(scale_name)
-    if dtype == "F8_E4M3":
-        if scale is None:
-            raise ValueError(f"checkpoint shard {shard}: F8_E4M3 tensor {name} has no {scale_name}")
-        if scale["dtype"] not in _FP8_SCALE_DTYPES:
-            raise ValueError(f"checkpoint shard {shard}: {scale_name} has unsupported dtype {scale['dtype']!r}")
-        shape, scale_shape = info["shape"], scale["shape"]
-        if (
-            len(shape) not in (2, 3)
-            or len(scale_shape) != len(shape)
-            or any(dim == 0 for dim in (*shape, *scale_shape))
-            or (len(shape) == 3 and scale_shape[0] not in (1, shape[0]))
-            or any(size % blocks for size, blocks in zip(shape[-2:], scale_shape[-2:], strict=True))
-        ):
-            raise ValueError(
-                f"checkpoint shard {shard}: incompatible FP8 weight/scale geometry for {name}: {shape} and {scale_shape}"
-            )
-    elif scale is not None:
-        raise ValueError(f"checkpoint shard {shard}: {name} has dtype {dtype!r} with {scale_name}; expected F8_E4M3")
-    elif name.endswith("_scale_inv") and name[: -len("_scale_inv")] in indexed:
-        if dtype not in _FP8_SCALE_DTYPES:
-            raise ValueError(f"checkpoint shard {shard}: {name} has unsupported dtype {dtype!r}")
-    elif dtype not in _READABLE_SAFETENSORS_DTYPES:
-        raise ValueError(
-            f"checkpoint shard {shard}: {name} has dtype {dtype!r}, which the checkpoint reader cannot load"
-        )
-
-
 def _requested_checkpoint_fingerprint(path: Path | None, flag: str) -> str | None:
+    """Validate checkpoint structure and provenance without imposing a decoder on unused tensors."""
     if path is None:
         return None
     try:
@@ -3091,9 +3055,6 @@ def _requested_checkpoint_fingerprint(path: Path | None, flag: str) -> str | Non
         for shard in sorted(set(reader.weight_map.values())):
             if not (path / shard).is_file():
                 raise FileNotFoundError(f"missing checkpoint shard {shard}")
-            # Validate before anything (bank-reuse fallback included) resets the output: an empty or truncated shard,
-            # a tensor whose range does not match its dtype and shape, or one the reader cannot decode must fail here,
-            # not after the previous package was deleted.
             size = (path / shard).stat().st_size
             base_off, header = reader._get_header(shard)
             for name, info in header.items():
@@ -3104,10 +3065,6 @@ def _requested_checkpoint_fingerprint(path: Path | None, flag: str) -> str | Non
         missing = sorted(name for name, shard in reader.weight_map.items() if name not in headers[shard])
         if missing:
             raise ValueError(f"checkpoint index names tensors missing from their shards: {', '.join(missing[:5])}")
-        indexed = {name: headers[shard][name] for name, shard in reader.weight_map.items()}
-        # The reader only selects indexed tensors, so an unindexed one (an F16 copy, say) only needs a valid range.
-        for name, shard in reader.weight_map.items():
-            _check_readable_tensor(shard, name, indexed[name], indexed)
         return reader.checkpoint_fingerprint()
     except (OSError, ValueError, KeyError, TypeError, struct.error) as error:
         raise ValueError(f"Cannot verify checkpoint supplied with {flag}: {path}: {error}") from error
@@ -3805,7 +3762,7 @@ def _build_rc5_package(
             )
     if base_pkg_resolved is not None and dflash_dir is not None:
         # Base conversion keeps the package's drafter graph and weights, so a supplied --dflash-dir (used only to recover
-        # a legacy drafter architecture) must be a readable checkpoint of that drafter.
+        # a legacy drafter architecture) must match the checkpoint of that drafter.
         req_dflash_fp = _requested_checkpoint_fingerprint(dflash_dir, "--dflash-dir")
         recorded_dflash_fp = _recorded_checkpoint_fingerprint(base_pkg_resolved, "dflash_checkpoint_fingerprint")
         _, recorded_dflash_arch, _ = gb.load_bank_arch_metadata(base_pkg_resolved)

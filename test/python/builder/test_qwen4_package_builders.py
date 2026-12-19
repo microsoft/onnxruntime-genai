@@ -398,14 +398,58 @@ def test_base_package_rejects_missing_checkpoint_shard_before_reset(builders, tm
     assert snapshot(out) == before
 
 
-def test_incomplete_checkpoint_does_not_replace_existing_package(builders, tmp_path, monkeypatch):
+def test_base_package_reuses_banks_with_unused_indexed_f16_tensor(builders, tmp_path, monkeypatch):
+    pkg = builders.pkg
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    _write_safetensors_file(
+        checkpoint / "shard.safetensors",
+        {"model.weight": ("BF16", [4], bytes(8)), "unused.weight": ("F16", [4], bytes(8))},
+    )
+    (checkpoint / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": dict.fromkeys(("model.weight", "unused.weight"), "shard.safetensors")})
+    )
+    fingerprint = pkg.checkpoint_fingerprint(checkpoint)
+    base, _ = make_synthetic_rc5_base_package(tmp_path, checkpoint_fingerprint=fingerprint)
+    out = tmp_path / "out"
+
+    def unexpected_read(*args, **kwargs):
+        pytest.fail("full bank reuse must not read checkpoint tensors")
+
+    monkeypatch.setattr(pkg.HFCheckpointReader, "read_raw_tensor", unexpected_read)
+    argv = [
+        "--base-pkg",
+        str(base),
+        "--hf-dir",
+        str(checkpoint),
+        "--out",
+        str(out),
+        "--qmoe-xyz",
+        "4,0,0",
+        "--external-data-layout",
+        "separate",
+    ]
+    assert pkg.main(argv) == 0
+    for name in ("qmoe_int4.data", "qmoe_scales.data"):
+        assert (out / name).read_bytes() == (base / name).read_bytes()
+
+    before = snapshot(out)
+    with (checkpoint / "shard.safetensors").open("r+b") as shard:
+        shard.seek(-1, os.SEEK_END)
+        shard.write(b"\x01")
+    with pytest.raises(ValueError, match="checkpoint fingerprint mismatch"):
+        pkg.main(argv)
+    assert snapshot(out) == before
+
+
+@pytest.mark.parametrize("has_embedding", [False, True])
+def test_unusable_checkpoint_does_not_replace_existing_package(builders, tmp_path, monkeypatch, has_embedding):
     hf_dir, dflash_dir = write_qwen4_checkpoint_configs(tmp_path)
-    # Valid, readable shards, but the target index does not contain the embedding needed for this build.
-    header = json.dumps({"other": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}}).encode()
-    shard = struct.pack("<Q", len(header)) + header + bytes(4)
-    (hf_dir / "shard.safetensors").write_bytes(shard)
-    (hf_dir / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"other": "shard.safetensors"}}))
-    (dflash_dir / "model.safetensors").write_bytes(shard)
+    # A structurally valid checkpoint cannot build the package if the needed embedding is absent or undecodable.
+    name = "model.language_model.embed_tokens.weight" if has_embedding else "other"
+    _write_safetensors_file(hf_dir / "shard.safetensors", {name: ("F16", [2, 2], bytes(8))})
+    (hf_dir / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {name: "shard.safetensors"}}))
+    _write_safetensors_file(dflash_dir / "model.safetensors", {"other": ("F32", [1], bytes(4))})
     monkeypatch.setattr(builders.gb, "load_calibrated_kv_scales", lambda *_, **__: None)
 
     out = tmp_path / "output"
@@ -413,7 +457,11 @@ def test_incomplete_checkpoint_does_not_replace_existing_package(builders, tmp_p
     (out / "model.onnx").write_bytes(b"original model")
     (out / "model.onnx.data").write_bytes(b"original weights")
     before = snapshot(out)
-    with pytest.raises(KeyError, match=r"model\.language_model\.embed_tokens\.weight"):
+    error = ValueError if has_embedding else KeyError
+    message = (
+        r"Unsupported safetensors dtype 'F16'" if has_embedding else r"model\.language_model\.embed_tokens\.weight"
+    )
+    with pytest.raises(error, match=message):
         builders.pkg.build_rc5_package(out, x_int4=40, y_int3=0, z_int2=0, hf_dir=hf_dir, dflash_dir=dflash_dir)
     assert snapshot(out) == before
     assert not list(tmp_path.glob(".qwen4-*"))
@@ -3315,20 +3363,11 @@ def test_offline_bank_reuse_preserves_fingerprints_and_rejects_unverifiable_chec
     other_header = json.dumps({"other": {"dtype": "F32", "shape": [4], "data_offsets": [0, 16]}}).encode()
     # A range whose length disagrees with its dtype and shape is as unreadable as a truncated one.
     short_header = json.dumps({"weight": {"dtype": "F32", "shape": [2], "data_offsets": [0, 16]}}).encode()
-    # Well-formed tensors the checkpoint reader cannot decode (F16, or FP8 without its scale) fail as well.
-    f16_header = json.dumps({"weight": {"dtype": "F16", "shape": [8], "data_offsets": [0, 16]}}).encode()
-    fp8_header = json.dumps({"weight": {"dtype": "F8_E4M3", "shape": [16], "data_offsets": [0, 16]}}).encode()
-    unindexed_scale = json.loads(fp8_header)
-    unindexed_scale["weight_scale_inv"] = {"dtype": "F32", "shape": [1], "data_offsets": [16, 20]}
-    unindexed_scale_header = json.dumps(unindexed_scale).encode()
     for broken in (
         b"",
         full_shard[:-1],
         struct.pack("<Q", len(other_header)) + other_header + b"\x00" * 16,
         struct.pack("<Q", len(short_header)) + short_header + b"\x00" * 16,
-        struct.pack("<Q", len(f16_header)) + f16_header + b"\x00" * 16,
-        struct.pack("<Q", len(fp8_header)) + fp8_header + b"\x00" * 16,
-        struct.pack("<Q", len(unindexed_scale_header)) + unindexed_scale_header + b"\x00" * 20,
     ):
         (df_dir / "shard.safetensors").write_bytes(broken)
         with pytest.raises(ValueError, match=r"Cannot verify checkpoint supplied with --dflash-dir"):
@@ -3338,27 +3377,29 @@ def test_offline_bank_reuse_preserves_fingerprints_and_rejects_unverifiable_chec
         json.dumps({"weight_map": dict.fromkeys(("weight", "weight_scale_inv"), "shard.safetensors")})
     )
 
-    def write_indexed_pair(dtype, weight_shape, scale_shape):
-        weight_end = math.prod(weight_shape) * (1 if dtype == "F8_E4M3" else 2)
-        scale_end = weight_end + math.prod(scale_shape) * 4
-        header = json.dumps(
+    def write_indexed_pair(dtype, weight_shape, scale_shape, scale_dtype="F32"):
+        weight_bytes = math.prod(weight_shape) * (1 if dtype == "F8_E4M3" else 2)
+        scale_bytes = math.prod(scale_shape) * (4 if scale_dtype == "F32" else 2)
+        _write_safetensors_file(
+            df_dir / "shard.safetensors",
             {
-                "weight": {"dtype": dtype, "shape": weight_shape, "data_offsets": [0, weight_end]},
-                "weight_scale_inv": {"dtype": "F32", "shape": scale_shape, "data_offsets": [weight_end, scale_end]},
-            }
-        ).encode()
-        (df_dir / "shard.safetensors").write_bytes(struct.pack("<Q", len(header)) + header + bytes(scale_end))
+                "weight": (dtype, weight_shape, bytes(weight_bytes)),
+                "weight_scale_inv": (scale_dtype, scale_shape, bytes(scale_bytes)),
+            },
+        )
 
-    for dtype, weight_shape, scale_shape, error in (
-        ("F8_E4M3", [4, 4], [1], "incompatible FP8 weight/scale geometry"),
-        ("F8_E4M3", [4, 4], [3, 2], "incompatible FP8 weight/scale geometry"),
-        ("F8_E4M3", [2, 4, 4], [3, 2, 2], "incompatible FP8 weight/scale geometry"),
-        ("BF16", [4, 4], [2, 2], "expected F8_E4M3"),
+    for dtype, weight_shape, scale_shape, scale_dtype, error in (
+        ("F8_E4M3", [4, 4], [1], "F32", "Incompatible FP8 weight/scale geometry"),
+        ("F8_E4M3", [4, 4], [3, 2], "F32", "Incompatible FP8 weight/scale geometry"),
+        ("F8_E4M3", [2, 4, 4], [3, 2, 2], "F32", "Incompatible FP8 weight/scale geometry"),
+        ("BF16", [4, 4], [2, 2], "F32", "Expected F8_E4M3"),
+        ("F8_E4M3", [4, 4], [2, 2], "F16", "Unsupported safetensors dtype 'F16' for weight_scale_inv"),
     ):
-        write_indexed_pair(dtype, weight_shape, scale_shape)
+        write_indexed_pair(dtype, weight_shape, scale_shape, scale_dtype)
+        # Decode constraints apply only when the build reads this tensor.
+        assert pkg._requested_checkpoint_fingerprint(df_dir, "--dflash-dir")
         with pytest.raises(ValueError, match=error):
-            pkg.main([*argv, "--dflash-dir", str(df_dir)])
-        assert snapshot(out) == before
+            pkg.HFCheckpointReader(df_dir).read_tensor("weight")
 
     write_indexed_pair("F8_E4M3", [2, 4, 4], [1, 2, 2])
     assert pkg._requested_checkpoint_fingerprint(df_dir, "--dflash-dir")
@@ -3367,6 +3408,10 @@ def test_offline_bank_reuse_preserves_fingerprints_and_rejects_unverifiable_chec
     # The reader never selects an unindexed tensor, so an unindexed F16 copy next to the readable indexed BF16 weight is
     # accepted; its byte range is still checked.
     (df_dir / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"weight": "shard.safetensors"}}))
+    write_indexed_pair("F8_E4M3", [4, 4], [2, 2])
+    assert pkg._requested_checkpoint_fingerprint(df_dir, "--dflash-dir")
+    with pytest.raises(ValueError, match="has no indexed weight_scale_inv"):
+        pkg.HFCheckpointReader(df_dir).read_tensor("weight")
 
     def write_with_unindexed_f16(f16_end):
         header = json.dumps(

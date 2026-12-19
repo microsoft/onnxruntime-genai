@@ -269,9 +269,10 @@ from `genai_config.json`, the bank shapes, or `--hf-dir` / `--dflash-dir`; the d
 must match `--hf-dir` / `--dflash-dir` when given, or the banks are rebuilt), and `--linear-bits` defaults to the width
 of the reused banks; requesting another width rebuilds the banks from `--hf-dir`, or fails without a checkpoint.
 With `--reuse-banks-from`, omitted checkpoint paths are left unset, so compatible banks can be reused offline.
-Explicit checkpoint paths are verified before the old output is replaced. Their recorded fingerprints must match for
-reuse; a bank with no verifiable fingerprint is rebuilt when both checkpoints are available, not relabelled as verified
-merely because its architecture matches.
+Explicit checkpoint paths are checked for valid shard structure before the old output is replaced. Their recorded
+fingerprints must match for reuse; a bank with no verifiable fingerprint is rebuilt when both checkpoints are available,
+not relabelled as verified merely because its architecture matches. The builder checks dtype support only for tensors it
+reads, so an unused tensor in a matching checkpoint does not prevent bank reuse.
 
 ---
 
