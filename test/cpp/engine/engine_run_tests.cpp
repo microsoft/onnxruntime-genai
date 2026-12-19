@@ -6871,17 +6871,22 @@ TEST_F(EngineRunTest, CompositeOrdersResidentRowsByFixedSlotButEventsByScheduler
 TEST_F(EngineRunTest, DraftTreeGreedyAcceptsNonContiguousPathAndMatchesSequentialReference) {
   const int32_t eos = EosToken(*model_);
   const int32_t filler = eos == 5 ? 6 : 5;
+  model_->config_->model.decoder.inputs.tree_parent_ids = "tree_parent_ids";
+  ScopedEnvironmentVariable trace{"ORT_GENAI_TRACE_SPECULATIVE", "1"};
 
   // Sequential reference over the exact same deterministic target predictions {12, 14, 25}.
   auto ref_engine = MakeDoublesEngine(model_, /*capacity=*/8, filler);
   auto ref_req = CreateRequestWithPrompt(ref_engine.engine, Prompt(10));
   ASSERT_EQ(RunOne(*ref_engine.engine).request, ref_req);
+  const auto first_position = ref_req->CurrentSequenceLength();
+  ::testing::internal::CaptureStdout();
   for (const int32_t next_tok : {12, 14, 25}) {
     ref_engine.executor->SetForcedToken(next_tok);
     const auto ev = RunOne(*ref_engine.engine);
-    ASSERT_EQ(ev.request, ref_req);
-    ASSERT_EQ(ev.token, next_tok);
+    EXPECT_EQ(ev.request, ref_req);
+    EXPECT_EQ(ev.token, next_tok);
   }
+  const auto reference_trace = ::testing::internal::GetCapturedStdout();
 
   // Root 0 examines three siblings before accepting node 3 (tok=12). Node 3
   // accepts node 5 (tok=14), whose leaf emits bonus 25 without examining a proposal.
@@ -6898,7 +6903,11 @@ TEST_F(EngineRunTest, DraftTreeGreedyAcceptsNonContiguousPathAndMatchesSequentia
   tree_engine.executor->SetVerifyRowTokens({12, 30, 30, 14, 31, 25});
 
   std::array<EngineEvent, 4> events;
-  ASSERT_EQ(tree_engine.engine->Run(events), 3u);
+  ::testing::internal::CaptureStdout();
+  size_t event_count{};
+  EXPECT_NO_THROW(event_count = tree_engine.engine->Run(events));
+  const auto tree_trace = ::testing::internal::GetCapturedStdout();
+  ASSERT_EQ(event_count, 3u);
   EXPECT_EQ(events[0].token, 12);
   EXPECT_EQ(events[1].token, 14);
   EXPECT_EQ(events[2].token, 25);
@@ -6912,6 +6921,12 @@ TEST_F(EngineRunTest, DraftTreeGreedyAcceptsNonContiguousPathAndMatchesSequentia
   const auto stats = tree_engine.engine->GetSpeculativeStats();
   EXPECT_EQ(stats.draft_tokens_accepted, 2u);
   EXPECT_EQ(stats.draft_tokens_evaluated, 4u);
+  const auto expected_row = [](int64_t position, int64_t past, int node, int token) {
+    return "\"position\":" + std::to_string(position) + ",\"past\":" + std::to_string(past) +
+           ",\"node\":" + std::to_string(node) + ",\"target\":" + std::to_string(token) + ",";
+  };
+  EXPECT_NE(reference_trace.find(expected_row(first_position + 2, first_position + 1, -1, 25)), std::string::npos);
+  EXPECT_NE(tree_trace.find(expected_row(first_position + 2, first_position - 1, 5, 25)), std::string::npos);
 }
 
 TEST_F(EngineRunTest, ExplicitDraftTreeUsesCapacitySeparateFromLinearDrafts) {
