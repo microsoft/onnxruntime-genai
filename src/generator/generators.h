@@ -121,6 +121,9 @@ struct GeneratorParams : std::enable_shared_from_this<GeneratorParams>, LeakChec
   // Determines if past_present_share_buffer is actually enabled based on config and runtime conditions
   // Returns true only if config option is true AND (num_beams == 1 OR model is Whisper)
   bool IsPastPresentShareBufferEnabled(const std::string& model_type) const;
+  bool HasEncoderPromptTokens() const {
+    return config.model.type == "marian-ssru";
+  }
 };
 
 class TokenOutputs;
@@ -138,7 +141,14 @@ struct Generator : LeakChecked<Generator> {
 
   bool IsDone();
   size_t TokenCount() const;
-  void AppendTokens(cpu_span<const int32_t> input_ids);
+  void AppendTokens(cpu_span<const int32_t> input_ids, bool is_prefill = true);
+  // Explicitly caller-padded single-sequence prefill input with known valid-token bounds.
+  void AppendTokens(cpu_span<const int32_t> padded_input_ids, ValidTokenRange valid_token_range);
+  // Appends per-row sequences using pad_token_id inference when explicit lengths are not provided.
+  void AppendTokenSequences(std::span<std::span<const int32_t>> sequences);
+  // Opt-in exact per-row valid lengths for real BOS/EOS tokens that share pad_token_id.
+  void AppendTokenSequences(std::span<std::span<const int32_t>> sequences,
+                            std::span<const size_t> valid_lengths);
   // Internal continuous-decoding path for tokens already resident on the model device.
   void AppendTokens(DeviceSpan<int32_t> input_ids);
   void GenerateNextToken();
@@ -189,7 +199,14 @@ struct Generator : LeakChecked<Generator> {
   GenerationTelemetry generation_telemetry_;
   void LogGeneratorCreate(const GeneratorParams& params);
   size_t PaddedInputIdsSize(size_t input_ids_count) const;
-  DeviceSpan<int32_t> AllocateInputIdsOnDevice(cpu_span<const int32_t> input_ids);
+  ValidTokenRange MakeSlidingPrefillValidRange(size_t unpadded_count, size_t padded_count) const;
+  void AppendTokensImpl(cpu_span<const int32_t> input_ids,
+                        bool is_prefill,
+                        bool pad_to_window,
+                        size_t telemetry_token_count,
+                        std::optional<ValidTokenRange> explicit_valid_range,
+                        std::vector<size_t> explicit_row_valid_lengths);
+  DeviceSpan<int32_t> AllocateInputIdsOnDevice(cpu_span<const int32_t> input_ids, bool pad_to_window = true);
   void ComputeLogits(DeviceSpan<int32_t> next_tokens);
   void RunGeneratedToken();
   DeviceSpan<float> RunWithRopeCache(DeviceSpan<int32_t> next_tokens);
@@ -246,7 +263,7 @@ struct OrtGlobals {
     // https://github.com/microsoft/onnxruntime/blob/3c8c46029735a89c8d1ea0aa6c1812db5b78ad72/include/onnxruntime/core/session/onnxruntime_c_api.h#L2852-L2862
     // Members are destroyed in reverse declaration order, so session_ must be declared BEFORE allocator_ so that
     // ~allocator_ runs first.
-    // Retained for WebGPU helper sessions, including the selected provider/device factory.
+    // Retained for WebGPU/AMDGPU replay helpers, including the selected provider/device factory.
     std::unique_ptr<OrtSessionOptions> session_options_;
     std::unique_ptr<OrtSession> session_;
     std::unique_ptr<Ort::Allocator> allocator_;

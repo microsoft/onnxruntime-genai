@@ -174,7 +174,40 @@ bool Qwen4HasSeparatePrefillSessions(const Config& config);
 // configuration that asks for several request slots (ResolveQwen4MaxBatchSize > 1) on a decode stack that cannot serve
 // them: slots are decoded by the batched fold target (model.qwen4_graph.fold.enabled) and their prompts are ingested chunk by
 // chunk through it (unified fast prefill: prefill.enabled without a separate dense graph). A single slot has no restriction.
-void ValidateQwen4MultiSlotConfig(const Config& config);
+struct Qwen4KvFormatFeatures {
+  bool disables_host_streaming{false};  // true for dynamic/rotated/packed/windowed KV formats (k8v4, nvfp4, CPTC)
+  bool uses_cptc_or_window{false};      // true for CPTC or KvRecentWindow (kernel-private sink/ring state)
+  int resolved_elem_bytes{0};           // non-zero when a uniform native/static format overrides storage element width
+};
+
+// One KV cache layer of an exported graph: its past key input and the k_cache_format / v_cache_format attributes of the
+// nodes that read it (empty when the graph sets none). ORT keeps these formats for a side that no runtime setting overrides.
+struct Qwen4KvCacheLayerFormat {
+  std::string key_input;  // e.g. "past_key_values.3.key" or "head.past_key_values.0.key"
+  std::string k_cache_format;
+  std::string v_cache_format;
+};
+
+// The KV cache layers of a graph (top-level nodes consuming a "*past_key_values.N.key|value" input), or nullopt when the
+// model cannot be read.
+std::optional<std::vector<Qwen4KvCacheLayerFormat>> ReadQwen4OnnxKvCacheLayerFormats(const std::filesystem::path& model_file);
+std::optional<std::vector<Qwen4KvCacheLayerFormat>> ReadQwen4OnnxKvCacheLayerFormats(std::span<const std::byte> model_bytes);
+
+// Classifies the effective KV format of every cache layer: the session.kv_cache.* entries (explicit entries win over the
+// ones generated from decoder.kv_cache, a layer_format entry replaces the global pair for its layer), and, for a side no
+// runtime setting names, the graph's own k_cache_format / v_cache_format attribute. Without `layers` (graph unread) every
+// configured format is assumed to reach some layer.
+Qwen4KvFormatFeatures ResolveQwen4KvFormatFeatures(const Config& config, std::span<const Qwen4KvCacheLayerFormat> layers = {});
+
+void ValidateQwen4MultiSlotConfig(const Config& config, std::span<const Qwen4KvCacheLayerFormat> layers = {});
+
+// Number of ORT sessions that read and write the MTP head KV cache: the S=1 and S=2 head sessions without the fold stack;
+// with it the fold target plus head_r2 and the separate head-KV prefill graph when they are used. 0 without MTP.
+int Qwen4MtpHeadKvSessionCount(const Config& config);
+
+// Throws when the MTP head KV cache uses CPTC / a recent window while several sessions share it: each ORT session keeps the
+// sink/ring state of a CPTC cache privately, so a session that did not write the history would read it missing or stale.
+void ValidateQwen4MtpHeadKvFormat(const Config& config, bool head_kv_uses_cptc_or_window);
 
 // Throws a std::runtime_error unless a target graph with these outputs can be run for `request_slots` slots at once: every slot
 // keeps its own accepted prefix of the verify rows, which the batched run restores per slot from the compact state_update.*
@@ -206,6 +239,12 @@ std::optional<std::vector<std::string>> ReadQwen4OnnxOutputNames(const std::file
 // reading any initializer. Returns nullopt when the file cannot be read or contains no `SpeculativePrefixCommit` node with an
 // integer `head_rows` attribute.
 std::optional<int64_t> ReadQwen4OnnxSpeculativePrefixCommitHeadRows(const std::filesystem::path& model_file);
+bool Qwen4OnnxPrefixCommitUsesActiveRows(const std::filesystem::path& model_file);
+bool Qwen4OnnxPrefixCommitUsesActiveRows(std::span<const std::byte> model_bytes);
+// Runs `load`, which creates a session from `model_file` by path, and returns the graph's
+// SpeculativePrefixCommit `use_active_verify_rows` opt-in. The opt-in, size and modification time are read
+// before and after `load`; a file replaced while the session was loading is rejected with std::runtime_error.
+bool LoadQwen4TargetGraphByPath(const std::filesystem::path& model_file, const std::function<void()>& load);
 
 // Throws std::runtime_error if a fold target's `SpeculativePrefixCommit` node declares a `head_rows` attribute that does not
 // match the target's inferred `verify_rows`.
@@ -318,6 +357,11 @@ struct Qwen4DflashWarmupPlan {
 };
 Qwen4DflashWarmupPlan PlanQwen4DflashWarmup(bool warmup, int verify_rows, int num_banks) noexcept;
 
+// Whether the DFlash warmup actually steps `plan.target_tokens` through the target graphs: it is skipped when the KV
+// capacity, less one verify window, cannot hold one rotation of every ring bank, which leaves the target uncaptured.
+bool Qwen4DflashWarmupRunsTarget(const Qwen4DflashWarmupPlan& plan, int capacity, int verify_rows,
+                                 int num_banks) noexcept;
+
 // Whether the DFlash drafter session skips the input sanitizer of ORT's paged attention, which it does by default: the
 // engine hands the drafter well-formed inputs. ORT_PAGED_ATTENTION_SKIP_SANITIZER=0 (or false) keeps the sanitizer and
 // =1 (or true) skips it; any other non-empty value throws std::invalid_argument, as for every boolean switch of
@@ -397,6 +441,20 @@ bool SampleQwen4DraftProposal(Config::Model::Dflash2::SampledProposal proposal, 
 
 // Whether the loaded plane library implements the word-14 active verify row protocol (dflash_select + capability bit).
 bool Qwen4PlaneSupportsActiveVerifyRows(const Qwen4Plane& plane) noexcept;
+
+// Whether verification may be trimmed for a target whose SpeculativePrefixCommit does not set use_active_verify_rows=1.
+// Such a commit honors the active-row count only through the pointer a captured CUDA graph holds (onnxruntime#34551),
+// so every live verify run must replay a graph captured during warmup (`cuda_graph`, and `warmup`: the warmup steps
+// through the target graphs, see Qwen4DflashWarmupRunsTarget), and the CUDA EP must contain that fix. The EP is loaded
+// independently of the ONNX Runtime core and exposes no capability for the fix, so neither the core version nor the
+// active-row run config key proves it; only `provider_override` == "1" (ORT_QWEN4_VERIFY_ACTIVE_ROWS_PROVIDER_COMMIT)
+// declares it. Without that declaration verification stays at full width.
+bool Qwen4TrimsVerifyRowsWithoutCommitAttribute(std::string_view provider_override, bool cuda_graph, bool warmup);
+
+// Defaults the CUDA EP prefill fast paths (ep.cuda.matmul_nbits_w8a8_prefill, ep.cuda.hyper_connection_hc8_fused_up,
+// ep.cuda.hyper_connection_hc8_w8a8_down_prefill and ep.cuda.router_gate_up_w8a8_prefill) to "1" on a target or Stage 0
+// session's options; each applies only where the EP supports it, and an entry already present (such as "0") is kept.
+void ApplyQwen4CudaPrefillDefaults(OrtSessionOptions& options);
 
 // Where the target session runs its routed experts, resolved after the peer (parallel_devices) and Stage 0 pipeline
 // (pipeline_devices) layouts add their own offload session options. kUnknown is a model that never resolved a layout.
@@ -562,6 +620,15 @@ struct Qwen4GraphLimits {
 };
 std::optional<Qwen4GraphLimits> ReadQwen4OnnxGraphLimits(const std::filesystem::path& model_file);
 std::optional<Qwen4GraphLimits> ReadQwen4OnnxGraphLimits(std::span<const std::byte> model_bytes);
+
+// Resolves the maximum usable request length (prompt + generated tokens) for a loaded qwen4_graph model.
+// Each decode verify step evaluates `verify_rows` consecutive positions starting at the committed length, so
+// when the target graph declares `rotary_positions` rows (`model.rotary_emb.cos_cache`), capping the request
+// ceiling to `rotary_positions - verify_rows` prevents the final verify step's speculative rows from indexing
+// past the rotary table.
+uint64_t ResolveQwen4MaxRequestLength(uint64_t kv_limit, int context_length,
+                                      const std::optional<Qwen4GraphLimits>& target_limits,
+                                      int verify_rows) noexcept;
 
 // Derives the KV capacity of a loaded target graph from its static past_key_values.<n>.key|value cache length (shape[2]),
 // falling back to past_position_ids (shape[1]) only when no static key/value cache input is present. Single-slot graphs may
@@ -898,6 +965,7 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
 
   int Capacity() const override { return capacity_; }
   int ReservedTail() const override { return std::max(verify_rows_, kReservedTail); }
+  int VerifyRows() const noexcept { return verify_rows_; }
   bool MtpEnabled() const override { return mtp_enabled_; }
   size_t MaxBatchSize() const override { return static_cast<size_t>(max_batch_); }
   void Reset() override;
@@ -938,6 +1006,8 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
 
   void ResetSlot(size_t slot) override;
   void PrefillChunkSlot(size_t slot, std::span<const int32_t> tokens) override;
+  void PrefillChunksContiguous(size_t first_slot,
+                               std::span<const std::span<const int32_t>> chunks) override;
   int32_t PendingTokenSlot(size_t slot) const override;
   void BeginDecodeSlot(size_t slot, bool want_more) override;
   void EnqueueBatchDecode(std::span<const size_t> active_slots) override;
@@ -1010,6 +1080,7 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   void ShrinkKvPhysicalCapacityToFloor();
   void ClearTensorData(DevTensor& tensor, void* stream);
   void ClearSlotTensorData(DevTensor& tensor, size_t slot, size_t slot_bytes, void* stream);
+  bool CanUseDevicePrefillEmbedding() const noexcept;
   void StepPrefill(std::span<const int32_t> tokens);
   std::vector<float> ReadLogits(const void* logits, ONNXTensorElementDataType type, size_t row);
   void ConvertLogitsRow(const uint8_t* raw_row, ONNXTensorElementDataType type, std::vector<float>& out) const;
@@ -1029,6 +1100,7 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   std::array<PlaneBuffer, kMaxBatch> sampled_logits_device_;
   void FastAppend(std::span<const int32_t> tokens);
   void FastAppendSlot(int slot, std::span<const int32_t> tokens);
+  void FastAppendSlotsBatched(int first_slot, std::span<const std::span<const int32_t>> chunks);
   void FastHandoff(size_t slot_idx = 0);
   void FastHeadKvPrefill();
   void FastReset();
@@ -1141,6 +1213,7 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
     size_t rejected_cycles{};
   };
   ActiveVerifyRowsStats active_rows_stats_;
+  bool log_live_batch_runs_{false};
   using RegisterHostReadyFn = int (*)(const void* input, const uint32_t* ready);
   struct UnregisterHostReady {
     RegisterHostReadyFn set{};
@@ -1302,8 +1375,10 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
     Qwen4QsaConstants* consts{};
 
     PlaneBuffer ones, idx, ples, raw_keys, scratch;  // ones: attention mask; idx: logits_indices; ples: PLE rows of a chunk
-    PlaneBuffer embeds;                              // device buffer for CPU embedding.onnx output [1, m, hidden_width_]
-    PlaneHostBuffer embeds_host;                     // pinned host staging buffer for CPU embedding.onnx output [m, hidden_width_]
+    PlaneBuffer batch_ids, batch_pos, batch_aux;     // contiguous [B_p, m] inputs & aux buffer for multi-slot prefill
+    PlaneHostBuffer batch_stage;                     // pinned host staging buffer for batched metadata & next_tokens
+    PlaneBuffer embeds;                              // device buffer for embedding output [B_p, m, hidden_width_]
+    PlaneHostBuffer embeds_host;                     // pinned host staging buffer when CPU embedding.onnx fallback is used
     std::deque<PlaneBuffer> zero_buffers;
     std::map<std::string, std::unique_ptr<OrtValue>> initial;  // zero-length / zero initial states of the dense model
     std::map<std::string, std::unique_ptr<OrtValue>> states;   // dense `past` inputs (outputs of the previous chunk)
@@ -1414,6 +1489,7 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   size_t slot_deferred_aux_rows_[kMaxBatch]{};
   size_t slot_deferred_aux_pos_[kMaxBatch]{};
   bool slot_decode_started_[kMaxBatch]{};
+  bool slot_muted_[kMaxBatch]{};
   Qwen4SuffixDrafter suffix_drafter_;
   int suffix_lookup_mode_{0};  // 0=off, 1=always prefer suffix match, 2=fallback on prior draft reject, 3=hybrid with DFlash2
   bool vmm_kv_enabled_{false};
@@ -1446,6 +1522,7 @@ struct Qwen4GraphModel : Model {
   void PoisonExecutionContext() noexcept { context_healthy_.store(false); }
   bool IsExecutionContextHealthy() const noexcept { return context_healthy_.load(); }
   const BackendCapabilities& ResolvedBackendCapabilities() const noexcept { return resolved_capabilities_; }
+  bool TargetCommitUsesActiveRows() const noexcept { return target_commit_uses_active_rows_; }
 
   // The CPU embedding table that PrepRow gathers rows from (data is null when the model has none; see embed_mapping_).
   Qwen4EmbeddingTable EmbeddingTable() const;
@@ -1488,6 +1565,7 @@ struct Qwen4GraphModel : Model {
   std::optional<int64_t> target_head_rows_;
   int kv_hot_cache_tokens_{0};
   int streamed_qsa_layers_{0};
+  bool cptc_kv_cache_{false};
   std::unique_ptr<Qwen4GraphEngine> engine_;
   std::shared_ptr<PrefixSnapshotCache> prefix_snapshot_cache_;
   std::shared_ptr<const std::thread::id> engine_thread_;
@@ -1499,6 +1577,11 @@ struct Qwen4GraphModel : Model {
   void InitializeDecodeState(bool is_session_recreation = false);
   void RecreateCapturedSessions();
   void ValidateTargetKvCacheLayouts() const;
+  // Creates the single-GPU target session from the package path and records the SpeculativePrefixCommit opt-in of the
+  // graph it loaded.
+  std::unique_ptr<OrtSession> CreateTargetSession(OrtEnv& ort_env, const std::string& filename,
+                                                  bool is_session_recreation);
+  bool target_commit_uses_active_rows_{false};
   std::string target_filename_, head_s1_filename_, head_s2_filename_, head_r2_filename_;
   std::atomic<bool> leased_{false};
   std::atomic<bool> context_healthy_{true};

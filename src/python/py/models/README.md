@@ -514,6 +514,35 @@ This package uses the Engine prompt/images overload, not Generator's merge-embed
 
 Packed vision with MTP is not supported: use `exclude_mtp=true`, or select a supported block drafter for Qwen3.5-family targets. Flash-Next packed vision requires floating KV and does not support MTP or block drafters. It uses the ordinary paged Engine, not the specialized `qwen4_graph` backend; a freshly exported complete package is required. Native FP8/NVFP4 checkpoint and operator requirements remain unchanged. Text-only MTP is unchanged. Vision-targeted adapters must first be merged into the source checkpoint; export rejects them instead of silently omitting their weights. Text-only adapters remain supported, and the vision loader accepts safetensors and PyTorch checkpoints, including sharded checkpoints.
 
+#### AMDGPU HIP paged export
+
+The source builder accepts `-e amdgpu` for the AMDGPU umbrella EP's HIP profile.
+Paged exports use FP16 I/O (also with INT4 weights), FP16 KV caches, and FP32
+Qwen recurrent states. Graph capture is disabled in the exported provider options.
+This exporter targets optimized Qwen FP16 layouts, not generic HIP FP16 targets
+such as local-window attention. This is an export restriction, not a limit on all HIP kernels.
+CUDA-specific packing and quantized KV caches are not enabled for AMDGPU.
+Qwen compact recurrent-state capture is supported with `state_update_capacity=1`
+through `7`; partial draft acceptance requires a HIP EP implementing
+`com.amd:GatedDeltaNetStateReplay`. With a block-size-8 DFlash2 checkpoint,
+capture capacity 7 permits runtime `speculative.max_draft_tokens` values up to 7
+without re-exporting.
+
+For a text-only Qwen3.8-27B INT4 export without MTP, run from the repository root
+in a Python environment with the model-builder dependencies:
+
+```powershell
+python .\src\python\py\models\builder.py -m Qwen/Qwen3.8-27B -o .\models\Qwen3.8-27B-amdgpu-int4-paged -p int4 -e amdgpu --extra_options use_paged_attention=true exclude_mtp=true text_only=true prune_lm_head=true paged_block_size=256 paged_chunk_size=256 max_batch_size=1 max_scheduled_tokens=256 num_blocks=128
+```
+
+`exclude_mtp` is the option name, not `exclude_mpt`. The fixed block pool avoids
+depending on automatic GPU-memory sizing; adjust it to the device's memory budget.
+This only enables export: inference requires an AMDGPU EP and GenAI Engine that
+support the emitted `PagedAttention`, `VarlenCausalConv`, and `VarlenGatedDeltaNet`
+operators and packed state layout. Export does not validate those runtime capabilities.
+Use the Engine, not the legacy Generator API, for paged models.
+See the [Qwen AMDGPU benchmark reproduction steps](../../../../QWEN3.8-27B-AMD-REPRO.md) for the DFlash2 setup.
+
 #### Flash-Next packed vision setup
 
 For native NVFP4 Flash-Next checkpoints, use FP16 I/O and floating KV while preserving native expert and Engram storage. The following bounded A100 80 GiB example uses `nvidia/Qwen3.8-Flash-Next-NVFP4` revision `fc694b54fb0174e0913e6adf86691ef85a4ead47` with two request slots, six scheduled rows, and eager target-only execution. Its 64-block pool holds at most 16384 resident rows shared across requests; this is separate from the model's 262144-row architecture context and the example's 4096-row request limit.
@@ -616,6 +645,20 @@ python -m onnxruntime_genai.models.builder -i path_to_local_folder_on_disk -o pa
 ```
 
 Paged builds can describe non-legacy decoder state in `model.decoder.state_groups`. The Qwen hybrid builder emits exact logical layer IDs for sparse paged KV, fixed convolution state, and fixed recurrent state. Tensor name templates are emitted once under the decoder's `inputs` and `outputs`. Legacy models whose every decoder layer uses paged KV omit the manifest and preserve the existing implicit contract. The hybrid state manifest is experimental and its schema is not yet stable. GenAI's Engine supports Qwen3.8 hybrid paged-KV, fixed convolution, and recurrent-state execution on WebGPU, including 3-plane MRoPE position IDs shaped `[3, num_tokens]`. Multimodal coordinates are enabled only for the packed Qwen vision contract above; other multimodal model/backend combinations are not enabled by the position tensor shape alone.
+
+On CUDA, `deferred_state_update=true` lets a supported hybrid model fold accepted
+compact state updates into the next forward pass. Set `state_update_capacity` to
+at least `max_draft_tokens + 1` for the exported draft budget; the extra entry
+covers the mandatory token. These examples export capacity four for up to three
+drafts supplied at runtime.
+
+```bash
+# From wheel:
+python -m onnxruntime_genai.models.builder -i path_to_target -o path_to_output -p fp16 -e cuda --extra_options use_paged_attention=true deferred_state_update=true state_update_capacity=4 max_draft_tokens=3
+
+# From source:
+python builder.py -i path_to_target -o path_to_output -p fp16 -e cuda --extra_options use_paged_attention=true deferred_state_update=true state_update_capacity=4 max_draft_tokens=3
+```
 
 Fresh Qwen3.8 sparse paged exports compute selections internally with `PackedSparseAttentionIndexer` and feed its indices/counts directly to `SparsePagedAttention`. The Engine owns the declared indexer state pools and supplies request-specific rotary history for complete vision exports. Older graphs exposing external `sparse_attention.%d.selected_indices` and `sparse_attention.%d.selected_counts` still require their selector; re-export rather than relabeling them to use the current contract.
 

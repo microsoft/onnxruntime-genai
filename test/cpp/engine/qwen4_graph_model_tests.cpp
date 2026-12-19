@@ -26,6 +26,7 @@
 #include <gtest/gtest.h>
 
 #include "config.h"
+#include "engine/kv_cache_format.h"
 #include "engine_test_helpers.h"
 #include "models/io/kv_cache.h"
 #include "models/model_state_manifest.h"
@@ -1222,6 +1223,95 @@ TEST(Qwen4MultiSlotConfigTest, TheOutputNamesOfTheModelFileAreReadWithoutParsing
   std::filesystem::remove_all(dir, ec);
 }
 
+TEST(Qwen4ActiveVerifyRowsTest, RequiresSelectedGraphToOptInToActiveRowCommits) {
+  const auto dir = MakeScratchDir("onnx_active_rows");
+  const auto write_graph = [&](const char* filename, const std::string& attr) {
+    const std::string node = ProtoBytes(4, "SpeculativePrefixCommit") + attr;
+    return WriteFile(dir / filename, ProtoVarintField(1, 9) + ProtoBytes(7, ProtoBytes(1, node)));
+  };
+  const auto opt_in = [](uint64_t value) {
+    return ProtoBytes(5, ProtoBytes(1, "use_active_verify_rows") + ProtoVarintField(3, value));
+  };
+  EXPECT_FALSE(Qwen4OnnxPrefixCommitUsesActiveRows(write_graph("reused.onnx", "")));
+  EXPECT_FALSE(Qwen4OnnxPrefixCommitUsesActiveRows(write_graph("disabled.onnx", opt_in(0))));
+  EXPECT_TRUE(Qwen4OnnxPrefixCommitUsesActiveRows(write_graph("fresh.onnx", opt_in(1))));
+
+  // The target session loads by path; the opt-in is read from that file around the load, and a file replaced while the
+  // session loads is rejected rather than paired with the other graph's setting.
+  const auto swapped = write_graph("swapped.onnx", opt_in(1));
+  int loads = 0;
+  EXPECT_TRUE(LoadQwen4TargetGraphByPath(swapped, [&] { ++loads; }));
+  EXPECT_EQ(loads, 1);
+  EXPECT_THROW(LoadQwen4TargetGraphByPath(swapped, [&] { write_graph("swapped.onnx", opt_in(0)); }),
+               std::runtime_error);
+  EXPECT_FALSE(LoadQwen4TargetGraphByPath(swapped, [] {}));
+  EXPECT_THROW(LoadQwen4TargetGraphByPath(dir / "missing.onnx", [&] { ++loads; }), std::runtime_error);
+  EXPECT_EQ(loads, 1);
+
+  // Non-ASCII package folders are opened through the wide path on Windows, and a symlinked graph reads its target.
+#if defined(__cpp_char8_t)
+  const auto unicode_dir = dir / std::filesystem::path(u8"\u00e9t\u00e9_\u6a21\u578b");
+#else
+  const auto unicode_dir = dir / std::filesystem::u8path("\xc3\xa9t\xc3\xa9_\xe6\xa8\xa1\xe5\x9e\x8b");
+#endif
+  std::filesystem::create_directories(unicode_dir);
+  const std::string unicode_model =
+      ProtoVarintField(1, 9) + ProtoBytes(7, ProtoBytes(1, ProtoBytes(4, "SpeculativePrefixCommit") + opt_in(1)));
+  const auto unicode_graph = WriteFile(unicode_dir / "model.onnx", unicode_model);
+  EXPECT_TRUE(LoadQwen4TargetGraphByPath(unicode_graph, [] {}));
+  std::error_code link_error;
+  std::filesystem::create_symlink(unicode_graph, dir / "linked.onnx", link_error);
+  if (!link_error) EXPECT_TRUE(LoadQwen4TargetGraphByPath(dir / "linked.onnx", [] {}));
+
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+}
+
+TEST(Qwen4ActiveVerifyRowsTest, TrimsWithoutCommitAttributeOnlyForCapturedRunsOnAFixedProvider) {
+  // Eager runs (no CUDA graph, or no warmup capture before live decoding) never trim without the graph attribute.
+  for (const char* override_value : {"", "1", "0"}) {
+    EXPECT_FALSE(Qwen4TrimsVerifyRowsWithoutCommitAttribute(override_value, false, true));
+    EXPECT_FALSE(Qwen4TrimsVerifyRowsWithoutCommitAttribute(override_value, true, false));
+  }
+  // The CUDA EP is loaded independently of the ORT core and cannot prove onnxruntime#34551, so a captured run trims
+  // only when the user declares the fixed provider; any core version alone keeps full-width verification.
+  EXPECT_FALSE(Qwen4TrimsVerifyRowsWithoutCommitAttribute("", true, true));
+  EXPECT_FALSE(Qwen4TrimsVerifyRowsWithoutCommitAttribute("0", true, true));
+  EXPECT_FALSE(Qwen4TrimsVerifyRowsWithoutCommitAttribute("auto", true, true));
+  EXPECT_TRUE(Qwen4TrimsVerifyRowsWithoutCommitAttribute("1", true, true));
+
+  // warmup=true does not capture the target when its capacity cannot hold one rotation of every bank after a
+  // verify window.
+  const Qwen4DflashWarmupPlan on = PlanQwen4DflashWarmup(true, 8, 2);
+  EXPECT_FALSE(Qwen4DflashWarmupRunsTarget(on, 24, 8, 2));
+  EXPECT_TRUE(Qwen4DflashWarmupRunsTarget(on, 25, 8, 2));
+  EXPECT_FALSE(Qwen4DflashWarmupRunsTarget(PlanQwen4DflashWarmup(false, 8, 2), 4096, 8, 2));
+}
+
+TEST(Qwen4SessionOptionsTest, CudaPrefillFastPathsDefaultOnButKeepExplicitEntries) {
+  const auto entry = [](const OrtSessionOptions& options, const char* key) {
+    if (!options.HasConfigEntry(key)) return std::string{"<unset>"};
+    size_t size = 0;
+    Ort::ThrowOnError(Ort::api->GetSessionConfigEntry(&options, key, nullptr, &size));
+    std::string value(size, '\0');
+    Ort::ThrowOnError(Ort::api->GetSessionConfigEntry(&options, key, value.data(), &size));
+    if (!value.empty() && value.back() == '\0') value.pop_back();
+    return value;
+  };
+  constexpr const char* kKeys[] = {"ep.cuda.matmul_nbits_w8a8_prefill", "ep.cuda.hyper_connection_hc8_fused_up",
+                                   "ep.cuda.hyper_connection_hc8_w8a8_down_prefill",
+                                   "ep.cuda.router_gate_up_w8a8_prefill"};
+  // The target and the split Stage 0 sessions both start from options the config may already have filled in.
+  for (const char* disabled : kKeys) {
+    auto options = OrtSessionOptions::Create();
+    options->AddConfigEntry(disabled, "0");
+    ApplyQwen4CudaPrefillDefaults(*options);
+    for (const char* key : kKeys) {
+      EXPECT_EQ(entry(*options, key), std::string_view{key} == disabled ? "0" : "1") << key;
+    }
+  }
+}
+
 TEST(Qwen4MultiSlotConfigTest, ARingBankTargetFileIsRefusedForSeveralSlotsBeforeAnyWeightIsUploaded) {
   const auto dir = MakeScratchDir("onnx_ring_target");
   const std::vector<std::string> compact = {"logits", "next_tokens", "present.0.key", "state_update.1.conv_value"};
@@ -1566,6 +1656,33 @@ TEST(Qwen4ContextSyncTest, TheCapacityFollowsEveryGraphWhateverTheLimit) {
   const int64_t kv_cap = ResolveQwen4GraphKvCapacity(padded);
   EXPECT_EQ(kv_cap, 33028);
   EXPECT_NO_THROW(ValidateQwen4CacheShapes(padded, static_cast<int>(kv_cap), "target"));
+}
+
+TEST(Qwen4ContextSyncTest, MaxRequestLengthCapsToRotaryPositionsMinusVerifyRows) {
+  Qwen4GraphLimits exact_256k{};
+  exact_256k.rotary_positions = 262144;
+  // Unpadded 262,144-row rotary table leaves 8 verify rows of headroom for DFlash2 (block_size = 8).
+  EXPECT_EQ(ResolveQwen4MaxRequestLength(262144, 262144, exact_256k, 8), 262136u);
+  EXPECT_EQ(ResolveQwen4MaxRequestLength(262144, 262144, exact_256k, 2), 262142u);
+  // A smaller kv_limit or context_length still wins.
+  EXPECT_EQ(ResolveQwen4MaxRequestLength(131072, 262144, exact_256k, 8), 131072u);
+  EXPECT_EQ(ResolveQwen4MaxRequestLength(262144, 65536, exact_256k, 8), 65536u);
+
+  // Padded rotary tables (>= 262,144 + verify_rows) preserve the full 262,144 ceiling.
+  Qwen4GraphLimits padded_256k{};
+  padded_256k.rotary_positions = 262160;
+  EXPECT_EQ(ResolveQwen4MaxRequestLength(262144, 262144, padded_256k, 8), 262144u);
+
+  // Undeclared rotary limits leave the KV / context limit unchanged.
+  Qwen4GraphLimits undeclared{};
+  EXPECT_EQ(ResolveQwen4MaxRequestLength(262144, 262144, std::nullopt, 8), 262144u);
+  EXPECT_EQ(ResolveQwen4MaxRequestLength(262144, 262144, undeclared, 8), 262144u);
+  EXPECT_EQ(ResolveQwen4MaxRequestLength(262144, 0, std::nullopt, 8), 262144u);
+
+  // Degenerate rotary_positions <= verify_rows clamps to 1 rather than 0 (unlimited).
+  Qwen4GraphLimits tiny{};
+  tiny.rotary_positions = 8;
+  EXPECT_EQ(ResolveQwen4MaxRequestLength(262144, 262144, tiny, 8), 1u);
 }
 
 // The DFlash drafter's prompt-feature buffer gives every slot Qwen4DflashPromptSlotRows rows. The warm-up of the drafter views
@@ -2701,6 +2818,7 @@ TEST(Qwen4CacheShapeTest, RejectsUnexpectedCacheDimensions) {
   EXPECT_NO_THROW(ValidateQwen4CacheShapes({{"past_key_values.0.value", {-1, 2, -1, 256}}}, 33028, "target"));
   EXPECT_NO_THROW(ValidateQwen4CacheShapes({{"past_key_values.0.key", {-1, 2, -1, 128}}}, 33028, "target"));
   EXPECT_NO_THROW(ValidateQwen4CacheShapes({{"past_key_values.0.value", {-1, 2, -1, 128}}}, 33028, "target"));
+  EXPECT_NO_THROW(ValidateQwen4CacheShapes({{"past_key_values.0.value", {-1, 2, -1, 64}}}, 33028, "target"));
   EXPECT_NO_THROW(ValidateQwen4CacheShapes({{"past_key_values.0.key_side", {-1, 2, -1, 16}}}, 33028, "target"));
   EXPECT_NO_THROW(ValidateQwen4CacheShapes({{"past_key_values.0.value_side", {-1, 2, -1, 16}}}, 33028, "target"));
   EXPECT_NO_THROW(ValidateQwen4CacheShapes({{"past_key_values.0.index_key", {-1, -1, 128}}}, 33028, "target"));
@@ -2714,7 +2832,8 @@ TEST(Qwen4CacheShapeTest, RejectsUnexpectedCacheDimensions) {
   rejects({"past_key_values.0.value", {-1, 2, 32768, 256}});
   rejects({"past_key_values.0.key", {-1, 2, 33028}});
   rejects({"past_key_values.0.key", {-1, 4, 33028, 256}});
-  rejects({"past_key_values.0.value", {-1, 2, 33028, 64}});
+  rejects({"past_key_values.0.value", {-1, 2, 33028, 32}});
+  rejects({"past_key_values.0.value", {-1, 2, 33028, 512}});
   rejects({"past_key_values.0.key_side", {-1, 2, 33028, 0}});
   rejects({"past_key_values.0.index_key", {-1, 8000, 128}});
   rejects({"past_key_values.0.index_key", {-1, 0, 128}});
@@ -2724,6 +2843,248 @@ TEST(Qwen4CacheShapeTest, RejectsUnexpectedCacheDimensions) {
   rejects({"head.past_key_values.0.key", {-1, 2, 16384, 256}}, "fold head");
   rejects({"past_key_values.0.key", {-1, 2, 16384, 256}}, "head (S=2)");
   rejects({"past_key_values.0.value", {-1, 2, 16384, 256}}, "head_r2");
+}
+
+TEST(Qwen4CacheShapeTest, KvFormatFeaturesAndMultiSlotGuards) {
+  auto make_cfg = [](const std::string& preset, int max_batch) {
+    Config cfg;
+    cfg.model.qwen4_graph.fold.enabled = true;
+    cfg.model.qwen4_graph.prefill.enabled = true;
+    cfg.model.qwen4_graph.max_batch_size = max_batch;
+    if (!preset.empty()) {
+      cfg.model.decoder.session_options.config_entries.emplace_back("session.kv_cache.preset", preset);
+    }
+    return cfg;
+  };
+
+  // Auto, native fp16/bf16, and static per-channel int8 keep host-mapped QSA streaming eligible.
+  {
+    const auto f_auto = ResolveQwen4KvFormatFeatures(make_cfg("auto", 1));
+    EXPECT_FALSE(f_auto.disables_host_streaming);
+    EXPECT_FALSE(f_auto.uses_cptc_or_window);
+
+    const auto f_fp16 = ResolveQwen4KvFormatFeatures(make_cfg("fp16", 1));
+    EXPECT_FALSE(f_fp16.disables_host_streaming);
+    EXPECT_FALSE(f_fp16.uses_cptc_or_window);
+    EXPECT_EQ(f_fp16.resolved_elem_bytes, 2);
+
+    Config cfg_int8 = make_cfg("", 1);
+    cfg_int8.model.decoder.session_options.config_entries.emplace_back(
+        "session.kv_cache.format_k", "linear;elem=int8;scale=channel;st=f32");
+    cfg_int8.model.decoder.session_options.config_entries.emplace_back(
+        "session.kv_cache.format_v", "linear;elem=int8;scale=channel;st=f32");
+    const auto f_int8 = ResolveQwen4KvFormatFeatures(cfg_int8);
+    EXPECT_FALSE(f_int8.disables_host_streaming);
+    EXPECT_FALSE(f_int8.uses_cptc_or_window);
+    EXPECT_EQ(f_int8.resolved_elem_bytes, 1);
+  }
+
+  // Stateless dynamic KV formats disable host streaming but allow multi-slot batching.
+  for (const char* p : {"k8v4", "nvfp4_g16"}) {
+    SCOPED_TRACE(p);
+    const auto cfg = make_cfg(p, 4);
+    const auto f = ResolveQwen4KvFormatFeatures(cfg);
+    EXPECT_TRUE(f.disables_host_streaming);
+    EXPECT_FALSE(f.uses_cptc_or_window);
+    EXPECT_NO_THROW(ValidateQwen4MultiSlotConfig(cfg));
+  }
+
+  // SealKV CPTC formats disable host streaming, flag kernel-private window state, and reject max_batch_size > 1.
+  for (const char* p : {"k4v4_cptc", "k4v2_cptc", "k2v2_cptc"}) {
+    SCOPED_TRACE(p);
+    const auto cfg1 = make_cfg(p, 1);
+    const auto f = ResolveQwen4KvFormatFeatures(cfg1);
+    EXPECT_TRUE(f.disables_host_streaming);
+    EXPECT_TRUE(f.uses_cptc_or_window);
+    EXPECT_NO_THROW(ValidateQwen4MultiSlotConfig(cfg1));
+    EXPECT_THROW(ValidateQwen4MultiSlotConfig(make_cfg(p, 2)), std::runtime_error);
+  }
+
+  // ORT resolves the preset before the sides, so CPTC sides listed before preset=auto still select CPTC.
+  {
+    namespace kvc = onnxruntime::kv_cache;
+    kvc::KvCacheFormatPair cptc;
+    std::string err;
+    ASSERT_TRUE(kvc::ParseKvFormatPair("k4v4_cptc", cptc, err)) << err;
+    Config cfg = make_cfg("", 2);
+    auto& entries = cfg.model.decoder.session_options.config_entries;
+    entries.emplace_back("session.kv_cache.format_k", kvc::KvFormatToString(cptc.k));
+    entries.emplace_back("session.kv_cache.format_v", kvc::KvFormatToString(cptc.v));
+    entries.emplace_back("session.kv_cache.preset", "auto");
+    const auto f = ResolveQwen4KvFormatFeatures(cfg);
+    EXPECT_TRUE(f.disables_host_streaming);
+    EXPECT_TRUE(f.uses_cptc_or_window);
+    EXPECT_THROW(ValidateQwen4MultiSlotConfig(cfg), std::runtime_error);
+  }
+}
+
+// Without a runtime override ORT keeps the k_cache_format / v_cache_format the graph was exported with, so a CPTC graph
+// under preset=auto (or no preset) still keeps kernel-private sink/ring state.
+TEST(Qwen4CacheShapeTest, ExportedCptcGraphFormatsCountWithoutARuntimeOverride) {
+  namespace kvc = onnxruntime::kv_cache;
+  kvc::KvCacheFormatPair cptc;
+  std::string err;
+  ASSERT_TRUE(kvc::ParseKvFormatPair("k4v4_cptc", cptc, err)) << err;
+  const auto attr = [](const std::string& name, const std::string& value) {
+    return ProtoBytes(1, name) + ProtoBytes(4, value) + ProtoVarintField(20, 3);
+  };
+  const std::string cptc_node = ProtoBytes(1, "query") + ProtoBytes(1, "past_key_values.3.key") +
+                                ProtoBytes(1, "past_key_values.3.value") + ProtoBytes(4, "DynamicSparseAttention") +
+                                ProtoBytes(5, attr("k_cache_format", kvc::KvFormatToString(cptc.k))) +
+                                ProtoBytes(5, attr("v_cache_format", kvc::KvFormatToString(cptc.v)));
+  const std::string plain_node = ProtoBytes(1, "past_key_values.7.key") + ProtoBytes(1, "past_key_values.7.value") +
+                                 ProtoBytes(4, "DynamicSparseAttention");
+  const std::string graph = ProtoBytes(1, cptc_node) + ProtoBytes(1, plain_node) + ProtoBytes(12, ProtoValueInfo("logits"));
+  const auto dir = MakeScratchDir("onnx_kv_formats");
+  const auto file = WriteFile(dir / "cptc.onnx", ProtoVarintField(1, 9) + ProtoBytes(7, graph));
+  const auto layers = ReadQwen4OnnxKvCacheLayerFormats(file);
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  ASSERT_TRUE(layers.has_value());
+  ASSERT_EQ(layers->size(), 2u);
+  EXPECT_EQ((*layers)[0].key_input, "past_key_values.3.key");
+  EXPECT_EQ((*layers)[0].k_cache_format, kvc::KvFormatToString(cptc.k));
+  EXPECT_EQ((*layers)[0].v_cache_format, kvc::KvFormatToString(cptc.v));
+  EXPECT_EQ((*layers)[1].key_input, "past_key_values.7.key");
+  EXPECT_TRUE((*layers)[1].k_cache_format.empty());
+
+  for (const char* preset : {"", "auto"}) {
+    SCOPED_TRACE(preset);
+    Config cfg;
+    cfg.model.qwen4_graph.fold.enabled = true;
+    cfg.model.qwen4_graph.prefill.enabled = true;
+    cfg.model.qwen4_graph.max_batch_size = 2;
+    if (*preset) cfg.model.decoder.session_options.config_entries.emplace_back("session.kv_cache.preset", preset);
+    const auto f = ResolveQwen4KvFormatFeatures(cfg, *layers);
+    EXPECT_TRUE(f.uses_cptc_or_window);
+    EXPECT_TRUE(f.disables_host_streaming);
+    EXPECT_THROW(ValidateQwen4MultiSlotConfig(cfg, *layers), std::runtime_error);
+
+    if (*preset) {
+      auto with_sides = cfg;
+      auto& kv_format = with_sides.model.decoder.kv_cache.emplace().format;
+      kv_format.preset = "k4v4_cptc";
+      kv_format.k.dtype = "bf16";
+      kv_format.v.dtype = "bf16";
+      EXPECT_FALSE(ResolveQwen4KvFormatFeatures(with_sides, *layers).uses_cptc_or_window);
+    }
+
+    // A runtime format replaces the exported one.
+    cfg.model.decoder.session_options.config_entries.emplace_back("session.kv_cache.preset", "fp16");
+    EXPECT_FALSE(ResolveQwen4KvFormatFeatures(cfg, *layers).uses_cptc_or_window);
+    EXPECT_NO_THROW(ValidateQwen4MultiSlotConfig(cfg, *layers));
+
+    // An empty last value cancels the earlier override, like ORT's session config does.
+    cfg.model.decoder.session_options.config_entries.emplace_back("session.kv_cache.preset", "");
+    EXPECT_TRUE(ResolveQwen4KvFormatFeatures(cfg, *layers).uses_cptc_or_window);
+    cfg.model.decoder.session_options.config_entries.pop_back();
+
+    // Without strict ORT may leave the exported CPTC format in place, so the guards still count it.
+    cfg.model.decoder.session_options.config_entries.emplace_back("session.kv_cache.strict", "0");
+    const auto relaxed = ResolveQwen4KvFormatFeatures(cfg, *layers);
+    EXPECT_TRUE(relaxed.uses_cptc_or_window);
+    EXPECT_TRUE(relaxed.disables_host_streaming);
+    EXPECT_THROW(ValidateQwen4MultiSlotConfig(cfg, *layers), std::runtime_error);
+  }
+}
+
+// The storage width replaces the constructor's estimate only when every cache layer resolves one: a layer the runtime
+// formats leave unset keeps the element type it was exported with.
+TEST(Qwen4CacheShapeTest, KvElementWidthNeedsEveryLayerResolved) {
+  const std::string int8_pair = "k=linear;elem=int8;scale=channel;st=f32|v=linear;elem=int8;scale=channel;st=f32";
+  const std::vector<Qwen4KvCacheLayerFormat> layers = {{"past_key_values.3.key", "", ""},
+                                                       {"past_key_values.7.key", "", ""}};
+  Config cfg;
+  auto& entries = cfg.model.decoder.session_options.config_entries;
+  entries.emplace_back("session.kv_cache.layer_format.past_key_values.3.key", int8_pair);
+  const auto partial = ResolveQwen4KvFormatFeatures(cfg, layers);
+  EXPECT_FALSE(partial.disables_host_streaming);
+  EXPECT_EQ(partial.resolved_elem_bytes, 0);
+  EXPECT_EQ(ResolveQwen4KvFormatFeatures(cfg).resolved_elem_bytes, 0);
+
+  entries.emplace_back("session.kv_cache.layer_format.past_key_values.7.key", int8_pair);
+  EXPECT_EQ(ResolveQwen4KvFormatFeatures(cfg, layers).resolved_elem_bytes, 1);
+}
+
+// A global CPTC preset that per-layer overrides replace on every cache layer of the graph reaches no layer.
+TEST(Qwen4CacheShapeTest, GlobalCptcPresetCountsOnlyOnTheLayersThatInheritIt) {
+  Config cfg;
+  cfg.model.qwen4_graph.fold.enabled = true;
+  cfg.model.qwen4_graph.prefill.enabled = true;
+  cfg.model.qwen4_graph.max_batch_size = 2;
+  cfg.model.dflash2.filename = "dflash2.onnx";
+  cfg.model.decoder.num_hidden_layers = 8;
+  cfg.model.decoder.kv_cache.emplace();
+  auto& fmt = cfg.model.decoder.kv_cache->format;
+  fmt.preset = "k4v4_cptc";
+  Config::Model::Decoder::KvCache::FormatOverride bf16;
+  bf16.layers = {3, 7};
+  bf16.preset = "bf16";
+  fmt.overrides.push_back(bf16);
+  const std::vector<Qwen4KvCacheLayerFormat> layers = {{"past_key_values.3.key", "", ""},
+                                                       {"past_key_values.7.key", "", ""}};
+
+  const auto f = ResolveQwen4KvFormatFeatures(cfg, layers);
+  EXPECT_FALSE(f.uses_cptc_or_window);
+  EXPECT_FALSE(f.disables_host_streaming);
+  EXPECT_NO_THROW(ValidateQwen4MultiSlotConfig(cfg, layers));
+
+  // A layer the overrides leave out inherits the global CPTC preset.
+  const std::vector<Qwen4KvCacheLayerFormat> with_inheriting_layer = {
+      {"past_key_values.3.key", "", ""}, {"past_key_values.5.key", "", ""}, {"past_key_values.7.key", "", ""}};
+  EXPECT_TRUE(ResolveQwen4KvFormatFeatures(cfg, with_inheriting_layer).uses_cptc_or_window);
+  EXPECT_THROW(ValidateQwen4MultiSlotConfig(cfg, with_inheriting_layer), std::runtime_error);
+
+  // An explicit session entry wins over the one generated from decoder.kv_cache.
+  cfg.model.decoder.session_options.config_entries.emplace_back("session.kv_cache.layer_format.past_key_values.7.key",
+                                                                "k4v2_cptc");
+  EXPECT_TRUE(ResolveQwen4KvFormatFeatures(cfg, layers).uses_cptc_or_window);
+  EXPECT_THROW(ValidateQwen4MultiSlotConfig(cfg, layers), std::runtime_error);
+}
+
+// Each ORT session keeps the sink/ring state of a CPTC cache privately, so a CPTC MTP head cache cannot be shared by
+// several sessions.
+TEST(Qwen4CacheShapeTest, CptcMtpHeadCacheIsRefusedWhenSeveralSessionsShareIt) {
+  Config cfg;
+  cfg.model.qwen4_graph.mtp.enabled = false;
+  EXPECT_EQ(Qwen4MtpHeadKvSessionCount(cfg), 0);
+  EXPECT_NO_THROW(ValidateQwen4MtpHeadKvFormat(cfg, true));
+
+  cfg.model.qwen4_graph.mtp.enabled = true;  // the S=1 and S=2 head sessions
+  EXPECT_EQ(Qwen4MtpHeadKvSessionCount(cfg), 2);
+  EXPECT_THROW(ValidateQwen4MtpHeadKvFormat(cfg, true), std::runtime_error);
+  EXPECT_NO_THROW(ValidateQwen4MtpHeadKvFormat(cfg, false));
+
+  cfg.model.qwen4_graph.fold.enabled = true;  // the fold target alone binds the head state
+  cfg.model.qwen4_graph.prefill.enabled = true;
+  EXPECT_EQ(Qwen4MtpHeadKvSessionCount(cfg), 1);
+  EXPECT_NO_THROW(ValidateQwen4MtpHeadKvFormat(cfg, true));
+
+  cfg.model.qwen4_graph.fold.head_r2.filename = "mtp.onnx";
+  EXPECT_EQ(Qwen4MtpHeadKvSessionCount(cfg), 2);
+  try {
+    ValidateQwen4MtpHeadKvFormat(cfg, true);
+    ADD_FAILURE() << "a CPTC head cache shared with fold.head_r2 was accepted";
+  } catch (const std::runtime_error& e) {
+    EXPECT_NE(std::string(e.what()).find("sink/ring state"), std::string::npos) << e.what();
+  }
+  cfg.model.dflash2.filename = "dflash2.onnx";  // the DFlash2 drafter replaces head_r2
+  EXPECT_EQ(Qwen4MtpHeadKvSessionCount(cfg), 1);
+
+  cfg.model.decoder.filename = "model.onnx";
+  cfg.model.qwen4_graph.prefill.dense.filename = "dense.onnx";
+  cfg.model.qwen4_graph.prefill.head_kv.filename = "head_kv.onnx";
+  EXPECT_EQ(Qwen4MtpHeadKvSessionCount(cfg), 2);
+  EXPECT_THROW(ValidateQwen4MtpHeadKvFormat(cfg, true), std::runtime_error);
+
+  // A head cache given a stateless format by its own layer entry is not CPTC under a global CPTC preset.
+  Config head_cfg;
+  auto& entries = head_cfg.model.decoder.session_options.config_entries;
+  entries.emplace_back("session.kv_cache.preset", "k4v4_cptc");
+  const std::vector<Qwen4KvCacheLayerFormat> head_layers = {{"head.past_key_values.0.key", "", ""}};
+  EXPECT_TRUE(ResolveQwen4KvFormatFeatures(head_cfg, head_layers).uses_cptc_or_window);
+  entries.emplace_back("session.kv_cache.layer_format.head.past_key_values.0.key", "bf16");
+  EXPECT_FALSE(ResolveQwen4KvFormatFeatures(head_cfg, head_layers).uses_cptc_or_window);
 }
 
 TEST(Qwen4CacheShapeTest, DenseHandoffRejectsPackedAndSidePlaneStoresAtLoadTime) {
@@ -4755,6 +5116,12 @@ TEST(Qwen4SplitModelDumpTest, DumpingIsAnExplicitAbsoluteHostSideDiagnostic) {
   EXPECT_THROW(ResolveQwen4SplitModelDumpDir("dump"), std::invalid_argument);
   const auto absolute = std::filesystem::temp_directory_path() / "genai_qwen4_split_dump";
   EXPECT_EQ(ResolveQwen4SplitModelDumpDir(absolute.string()), absolute);
+}
+
+TEST(Qwen4SplitModelDumpTest, SplitSessionsResolveExternalDataFromTheSelectedGraphsDirectory) {
+  const auto root = std::filesystem::temp_directory_path() / "genai_qwen4_pkg";
+  EXPECT_EQ(Qwen4SplitExternalInitializersFolder(root, "model.onnx"), std::filesystem::absolute(root));
+  EXPECT_EQ(Qwen4SplitExternalInitializersFolder(root, "decoder/model.onnx"), std::filesystem::absolute(root / "decoder"));
 }
 
 TEST(Qwen4SplitModelDumpTest, ConcurrentWritersCreateEachFileExclusively) {

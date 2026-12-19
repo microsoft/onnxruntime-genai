@@ -115,6 +115,21 @@ class DFlash2Builder(BlockDrafterBuilder):
         self.sliding_window = self.resolve_sliding_window(cfg)
         # `is_causal` is explicit in a DFlash 2 config and is what makes the block bidirectional.
         self.is_causal = bool(cfg.get("is_causal", False))
+        if self.ep == "amdgpu":
+            if self.io_dtype != ir.DataType.BFLOAT16:
+                raise ValueError("AMDGPU DFlash2 requires BF16 attention with fused Q/K normalization.")
+            if (
+                self.is_causal
+                or self.head_size != 128
+                or not 1 <= self.sliding_window <= 4096
+                or self.num_kv_heads <= 0
+                or self.num_heads <= 0
+                or self.num_heads % self.num_kv_heads != 0
+                or self.num_heads + self.num_kv_heads > 65535
+                or not np.isfinite(self.rms_eps)
+                or self.rms_eps <= 0
+            ):
+                raise ValueError("AMDGPU DFlash2 requires noncausal head-128 attention with grouped heads and a window in [1, 4096].")
 
         self.taps = int(dfl["conv_kernel_size"])
         if self.taps != 2:

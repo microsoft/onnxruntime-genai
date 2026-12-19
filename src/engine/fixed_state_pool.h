@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "../config.h"
+#include "../smartptrs.h"
 
 #include "onnxruntime_c_api.h"
 
@@ -46,6 +47,17 @@ FixedStateGeometry ValidateFixedStateGeometry(std::string_view input_name,
 // Checks the byte-copy widths supported by compact replay on every execution provider.
 void ValidateFixedStateUpdateElementSize(
     Config::Model::Decoder::StateUpdateKind kind, size_t element_size);
+
+// Returns true when a compact CPU replay batch meets the threshold, has pairwise-disjoint
+// destination spans, and has no read input (`source_state`, `value`, `decay`, `key`, `delta`)
+// overlapping any destination span so workers can execute descriptors concurrently.
+bool CanParallelizeFixedStateCpuReplay(
+    const DeviceInterface* device, std::span<const StateUpdateReplayDesc> descriptors);
+
+// Executes a compact CPU replay batch, using parallel workers when
+// CanParallelizeFixedStateCpuReplay allows it and falling back to serial replay otherwise.
+void ExecuteFixedStateCpuReplay(
+    DeviceInterface& device, std::span<const StateUpdateReplayDesc> descriptors);
 
 enum class FixedStateSlotOwnership {
   Free,
@@ -113,6 +125,14 @@ struct FixedStateBinding {
   OrtValue* state_update_value{};
   const char* state_update_capsule_name{};
   OrtValue* state_update_capsule{};
+  // Deferred state updates: transitions captured by the previous step that the operator applies
+  // before this step's tokens. Null when the model does not expose pending inputs.
+  const char* pending_count_name{};
+  OrtValue* pending_count{};
+  const char* pending_value_name{};
+  OrtValue* pending_value{};
+  const char* pending_capsule_name{};
+  OrtValue* pending_capsule{};
 };
 
 enum class FixedStateReservationState {
@@ -221,6 +241,10 @@ class FixedStateReservation {
   void Commit();
   void Discard();
 
+  // Runs `draft` while overlapping eligible deferred CPU state-update replay on Apple Arm64.
+  // Requires a Committed reservation whose captured inputs remain live until this call returns.
+  void ReplayAlongsideDraft(const std::function<void()>& draft);
+
  private:
   struct Storage;
 
@@ -304,7 +328,7 @@ class FixedStatePool {
   void ValidatePrefixCheckpoint(
       const FixedStatePrefixCheckpoint& checkpoint) const;
 
-  std::unique_ptr<Impl> impl_;
+  std::shared_ptr<Impl> impl_;
 
   friend class FixedStateReservation;
 };

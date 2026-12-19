@@ -561,6 +561,9 @@ struct Config {
       // Compact per-token state transitions a forward captures so a partial accept can be replayed
       // without rerunning the model. 0 means the model does not export the state-update bindings.
       int state_update_capacity{};
+      // True only when the exported selected-logits decoder graph is verified to accept zero rows
+      // on `logits_indices` without altering state/KV updates or failing shape checks.
+      bool allow_zero_selected_logits{false};
 
       // Hybrid SSM+Attention (LFM2) parameters
       std::vector<std::string> layer_types;  // Per-layer type: "conv", "full_attention" or "sliding_attention"
@@ -598,7 +601,7 @@ struct Config {
           SideFormat v;
         };
         struct Format {
-          // preset (bf16k_fp16v|int8_g64|fp8_token_head|nvfp4_g16|k8v4|...) or shorthand (int8|fp8|bf16|...)
+          // preset (bf16k_fp16v|int8_g64|fp8_token_head|nvfp4_g16|k8v4|k4v4_cptc|k4v2_cptc|k2v2_cptc|...) or shorthand (int8|fp8|bf16|...)
           std::string preset;
           SideFormat k;
           SideFormat v;
@@ -685,6 +688,11 @@ struct Config {
         std::string past_indexer_state_lengths_names;
         std::string state_update_capture_count{Defaults::StateUpdateCaptureCountName};  // Per-sequence capture count
         std::string state_update_active{Defaults::StateUpdateActiveName};               // Capture enable flag
+        // Deferred state updates (optional): per-sequence pending transition count, plus per-layer
+        // inputs that feed back the previous step's captured conv values / recurrent capsules.
+        std::string state_update_pending_count;
+        std::string past_state_update_conv_value_names;
+        std::string past_state_update_recurrent_capsule_names;
 
         // Last hidden-state input (e.g. the MTP head consumes the main model's hidden state).
         // Empty unless the model graph takes a hidden_states input.

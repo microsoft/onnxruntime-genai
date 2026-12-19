@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from pathlib import Path
 
 import numpy as np
@@ -38,12 +39,8 @@ def model(request):
     return og.Model(config)
 
 
-@pytest.fixture
-def webgpu_model(tmp_path):
-    if not _WEBGPU_AVAILABLE:
-        pytest.skip("WebGPU execution provider plug-in is not installed.")
-
-    model_dir = tmp_path / "synthetic-composite-no-state-updates"
+def _model_without_state_updates(tmp_path, provider, logits_type=onnx.TensorProto.FLOAT16):
+    model_dir = tmp_path / f"synthetic-composite-{provider}-no-state-updates"
     model_dir.mkdir()
     config_data = json.loads((_MODEL_DIR / "genai_config.json").read_text())
     for group in config_data["model"]["decoder"]["state_groups"]:
@@ -56,12 +53,132 @@ def webgpu_model(tmp_path):
     inputs = [value for value in decoder.graph.input if value.name != "state_update_capture_count"]
     decoder.graph.ClearField("input")
     decoder.graph.input.extend(inputs)
+    if provider == "amdgpu":
+        nodes = []
+        converted = 0
+        for node in decoder.graph.node:
+            if node.op_type == "Gather" and node.input[0] == "is_next_per_token":
+                nodes.append(
+                    onnx.helper.make_node(
+                        "Cast", [node.input[0]], ["is_next_per_token_i32"], to=onnx.TensorProto.INT32
+                    )
+                )
+                node.input[0] = "is_next_per_token_i32"
+                converted += 1
+            nodes.append(node)
+        assert converted == 1
+        decoder.graph.ClearField("node")
+        decoder.graph.node.extend(nodes)
+        if logits_type != onnx.TensorProto.FLOAT16:
+            logits_cast = next(node for node in decoder.graph.node if list(node.output) == ["logits"])
+            assert logits_cast.op_type == "Cast"
+            next(attr for attr in logits_cast.attribute if attr.name == "to").i = logits_type
+            logits.type.tensor_type.elem_type = logits_type
+    onnx.checker.check_model(decoder)
     onnx.save(decoder, model_dir / "decoder.onnx")
 
     config = og.Config(str(model_dir))
     config.clear_providers()
-    config.append_provider("webgpu")
+    config.append_provider(provider)
+    if provider == "amdgpu":
+        config.set_provider_option(provider, "profile", "hip")
+        config.set_provider_option(provider, "enable_graph_capture", "0")
+        config.overlay(json.dumps({"model": {"decoder": {"session_options": {"session.disable_cpu_ep_fallback": "1"}}}}))
     return og.Model(config)
+
+
+@pytest.fixture
+def webgpu_model(tmp_path):
+    if not _WEBGPU_AVAILABLE:
+        pytest.skip("WebGPU execution provider plug-in is not installed.")
+    return _model_without_state_updates(tmp_path, "webgpu")
+
+
+@pytest.fixture(params=[onnx.TensorProto.FLOAT16, onnx.TensorProto.FLOAT], ids=["fp16-logits", "fp32-logits"])
+def amdgpu_model(tmp_path, request):
+    ep_path = os.environ.get("AMDGPU_EP_PATH")
+    if not ep_path:
+        pytest.skip("AMDGPU_EP_PATH is required for AMDGPU integration tests.")
+    if not Path(ep_path).is_file():
+        pytest.fail(f"AMDGPU_EP_PATH does not point to a file: {ep_path}")
+    return _model_without_state_updates(tmp_path, "amdgpu", request.param)
+
+
+def _run_amdgpu_package(model_dir, prompt, width, *, profile="hip"):
+    config = og.Config(str(model_dir))
+    config.clear_providers()
+    config.append_provider("amdgpu")
+    config.set_provider_option("amdgpu", "profile", profile)
+    config.set_provider_option("amdgpu", "enable_graph_capture", "0")
+    config.overlay(json.dumps({"search": {"max_length": len(prompt) + 128}}))
+    if width:
+        config.overlay(json.dumps({"speculative": {"max_draft_tokens": width}}))
+    else:
+        config.overlay(json.dumps({"model": {"dflash2": {"filename": ""}}}))
+    model = og.Model(config)
+    engine = og.Engine(model)
+    options = og.RequestOptions()
+    options.set_max_session_tokens(len(prompt) + 128)
+    request = engine.create_request(options=options)
+    turn = og.TurnOptions(request)
+    turn.set_min_generated_tokens(128)
+    turn.set_max_generated_tokens(128)
+    request.begin_turn(prompt, turn)
+    tokens = []
+    events = engine.create_event_buffer(8)
+    previous_stats = engine.get_speculative_stats()
+    partial_lengths = set()
+    try:
+        for _ in range(512):
+            if not engine.has_pending_requests():
+                break
+            for event in engine.run(events):
+                assert not event.flags & og.EngineEventFlags.FAILED, event.error_code
+                if event.flags & og.EngineEventFlags.TOKEN:
+                    tokens.append(event.token)
+            stats = engine.get_speculative_stats()
+            if stats["partial_accept_rounds"] > previous_stats["partial_accept_rounds"]:
+                partial_lengths.add(stats["draft_tokens_accepted"] - previous_stats["draft_tokens_accepted"])
+            previous_stats = stats
+        assert not engine.has_pending_requests()
+    finally:
+        request.close()
+    assert len(tokens) == 128
+    assert previous_stats["dflash2_failures"] == previous_stats["dflash2_disables"] == 0
+    assert bool(previous_stats["rounds"]) == bool(width)
+    return tokens, partial_lengths
+
+
+@pytest.fixture
+def amdgpu_dflash2_package_and_prompt():
+    model_dir = os.environ.get("AMDGPU_DFLASH2_MODEL_DIR")
+    prompt_result = os.environ.get("AMDGPU_DFLASH2_PROMPT_RESULT")
+    if not (os.environ.get("AMDGPU_EP_PATH") and model_dir and prompt_result):
+        pytest.skip("Set AMDGPU_EP_PATH, AMDGPU_DFLASH2_MODEL_DIR and AMDGPU_DFLASH2_PROMPT_RESULT.")
+    prompt = np.asarray(
+        json.loads(Path(prompt_result).read_text())["scenario_metrics"]["prompt_token_ids"], dtype=np.int32
+    )
+    return model_dir, prompt
+
+
+def test_amdgpu_dflash2_partial_acceptance_matches_target_only(amdgpu_dflash2_package_and_prompt):
+    model_dir, prompt = amdgpu_dflash2_package_and_prompt
+    reference, _ = _run_amdgpu_package(model_dir, prompt, 0)
+    partial_lengths = set()
+    for width in (3, 7):
+        tokens, lengths = _run_amdgpu_package(model_dir, prompt, width)
+        assert tokens == reference
+        partial_lengths.update(lengths)
+    assert len(partial_lengths) >= 2, partial_lengths
+
+
+def test_amdgpu_dflash2_numeric_profile_wrap_matches_target_only(amdgpu_dflash2_package_and_prompt):
+    model_dir, prompt = amdgpu_dflash2_package_and_prompt
+    # Five 1024-token appends exercise the old 10-page collision and wrap the expanded 18-page ring.
+    prompt = np.resize(prompt, 5 * 1024)
+    reference, _ = _run_amdgpu_package(model_dir, prompt, 0, profile="5")
+    tokens, _ = _run_amdgpu_package(model_dir, prompt, 7, profile="5")
+    assert tokens == reference
 
 
 def _request(engine, prompt, max_new_tokens, sinks):
@@ -79,6 +196,7 @@ def _run(engine, sinks):
     event_buffer = engine.create_event_buffer(8)
     while engine.has_pending_requests():
         for event in engine.run(event_buffer):
+            assert not event.flags & og.EngineEventFlags.FAILED, event.error_code
             sink = sinks[event.request]
             if event.flags & og.EngineEventFlags.TOKEN:
                 sink.tokens.append(event.token)
@@ -375,3 +493,52 @@ def test_webgpu_fixed_state_staging_persists_across_steps(webgpu_model):
     # The first fixed-convolution output commits six 1s. Gathering that state on the
     # second step changes the second token from the stateless value 15 to 21.
     assert sink.tokens == [9, 21]
+
+
+def test_amdgpu_fixed_state_staging_matches_isolated_requests(amdgpu_model):
+    prompts = [[2, 3, 4], [7], [9, 10]]
+    expected = []
+    for prompt in prompts:
+        engine = og.Engine(amdgpu_model)
+        sinks = {}
+        _, sink = _request(engine, prompt, 3, sinks)
+        _run(engine, sinks)
+        expected.append(sink.tokens)
+    assert expected[0] == [9, 21, 40]
+
+    engine = og.Engine(amdgpu_model)
+    sinks = {}
+    requests = [_request(engine, prompt, 3, sinks) for prompt in prompts]
+    _run(engine, sinks)
+    assert [sink.tokens for _, sink in requests] == expected
+
+    sinks = {}
+    requests = [_request(engine, prompt, 3, sinks) for prompt in reversed(prompts)]
+    _run(engine, sinks)
+    assert [sink.tokens for _, sink in requests] == list(reversed(expected))
+
+
+def test_amdgpu_cancelled_request_releases_fixed_state(amdgpu_model):
+    engine = og.Engine(amdgpu_model)
+    options = og.RequestOptions()
+    options.set_max_session_tokens(6)
+    request = engine.create_request(options=options)
+    turn_id = request.begin_turn(np.asarray([2, 3, 4], dtype=np.int32))
+    events = engine.create_event_buffer(1)
+
+    first_events = list(engine.run(events))
+    assert len(first_events) == 1
+    assert first_events[0].flags & og.EngineEventFlags.TOKEN
+    assert first_events[0].token == 9
+    assert request.cancel_turn(turn_id)
+
+    cancelled_events = list(engine.run(events))
+    assert len(cancelled_events) == 1
+    assert not cancelled_events[0].flags & og.EngineEventFlags.FAILED
+    assert cancelled_events[0].finish_reason == og.FinishReason.CANCELLED
+    request.close()
+
+    sinks = {}
+    _, sink = _request(engine, [2, 3, 4], 3, sinks)
+    _run(engine, sinks)
+    assert sink.tokens == [9, 21, 40]

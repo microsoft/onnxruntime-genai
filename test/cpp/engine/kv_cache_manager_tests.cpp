@@ -12,6 +12,7 @@
 #include "../../../src/config.h"
 #include "../../../src/engine/kv_cache_plan.h"
 #include "../../../src/engine/paged_key_value_cache.h"
+#include "../../../src/models/onnxruntime_api.h"
 #include "engine_test_helpers.h"
 
 namespace Generators {
@@ -73,6 +74,9 @@ TEST(KvCachePlanTest, AllPresetsResolveToOrtPhysicalRowLayouts) {
       {"fp8_token_head", 256 + 2, 256 + 2},
       {"nvfp4_g16", 128 + 16, 128 + 16},
       {"k8v4", 256 + 2, 128 + 16},
+      {"k4v4_cptc", 128 + 12, 128 + 12},
+      {"k4v2_cptc", 128 + 12, 64 + 12},
+      {"k2v2_cptc", 64 + 12, 64 + 12},
   };
   for (const auto& c : cases) {
     SCOPED_TRACE(c.preset);
@@ -286,6 +290,54 @@ TEST(KvCachePlanTest, StrictFormatChecksTheLayoutTheSessionDeclares) {
   EXPECT_EQ(EffectiveLayoutError(cfg, untransformed), "");
 }
 
+TEST(KvCachePlanTest, SessionEntriesRequireCacheInputsOnlyForNamedLayers) {
+  const auto session_error = [](const Config& cfg, const FakeKvMetadata& metadata,
+                                const std::vector<Config::NamedString>& user_entries = {}) {
+    auto options = OrtSessionOptions::Create();
+    // Like Model::CreateSessionOptions: config-supplied entries win, and only the entries GenAI adds itself can be
+    // kind-only.
+    std::unordered_map<std::string, std::string> kind_only;
+    const auto generated_kind_only = KindOnlyKvCacheLayerFormatEntries(cfg);
+    for (const auto& [key, value] : user_entries) {
+      options->AddConfigEntry(key.c_str(), value.c_str());
+    }
+    for (const auto& [key, value] : BuildKvCacheFormatSessionEntries(cfg)) {
+      if (options->HasConfigEntry(key.c_str())) continue;
+      options->AddConfigEntry(key.c_str(), value.c_str());
+      if (const auto it = generated_kind_only.find(key); it != generated_kind_only.end()) kind_only.insert(*it);
+    }
+    try {
+      ValidateEffectiveKvCacheLayouts(cfg, metadata, PagedKeyValueLayerIds(cfg), *options, kind_only);
+    } catch (const std::runtime_error& error) {
+      return std::string{error.what()};
+    }
+    return std::string{};
+  };
+  Config cfg = MakeFormatConfig(2);
+  FakeKvMetadata layer0_only;
+  AddTransformedK8v4Layer(layer0_only, 0);
+
+  // A rule by kind writes a per-layer entry for every full layer, but layer 1 was never named.
+  cfg.model.decoder.kv_cache->format.overrides = {MakeOverride({}, "full")};
+  cfg.model.decoder.kv_cache->format.overrides[0].preset = "k8v4";
+  EXPECT_EQ(session_error(cfg, layer0_only), "");
+
+  // A layer entry the config supplies directly names its layer, even with the value the kind rule would write.
+  const auto kind_entries = KindOnlyKvCacheLayerFormatEntries(cfg);
+  const auto layer1_entry = kind_entries.find("session.kv_cache.layer_format.past_key_values.1.key");
+  ASSERT_NE(layer1_entry, kind_entries.end());
+  EXPECT_NE(session_error(cfg, layer0_only, {{layer1_entry->first, layer1_entry->second}})
+                .find("selects layer 1, but the decoder session has no KV cache input"),
+            std::string::npos);
+
+  // Naming layer 1 still requires its cache input.
+  cfg.model.decoder.kv_cache->format.overrides = {MakeOverride({0, 1})};
+  cfg.model.decoder.kv_cache->format.overrides[0].preset = "k8v4";
+  EXPECT_NE(session_error(cfg, layer0_only).find("selects layer 1, but the decoder session has no KV cache input"),
+            std::string::npos)
+      << session_error(cfg, layer0_only);
+}
+
 TEST(KvCachePlanTest, DecoderPartitionsValidateOnlyTheirOwnLayers) {
   Config cfg = MakeFormatConfig(2);
   cfg.model.decoder.kv_cache->format.overrides = {MakeOverride({0, 1})};
@@ -301,6 +353,36 @@ TEST(KvCachePlanTest, DecoderPartitionsValidateOnlyTheirOwnLayers) {
   stage0.AddInput("past_key_values.0.key", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, {-1, 16, 2, 128});
   EXPECT_THROW(ValidateEffectiveKvCacheLayouts(cfg, stage0, layers0), std::runtime_error);
   EXPECT_NO_THROW(ValidateEffectiveKvCacheLayouts(cfg, stage1, layers1));
+}
+
+TEST(KvCachePlanTest, PipelineStageEntriesNameTheirLayersButInheritedEntriesDoNot) {
+  Config cfg = MakeFormatConfig(2);
+  FakeKvMetadata stage0;
+  AddTransformedK8v4Layer(stage0, 0);
+  const std::vector<Config::NamedString> none;
+  EXPECT_EQ(PipelineStageKvCacheLayers(cfg, stage0, none), std::vector<int>{0});
+
+  // A layer entry inherited from the decoder belongs to the stage that owns the layer.
+  const Config::NamedString layer1{"session.kv_cache.layer_format.past_key_values.1.key", "k8v4"};
+  auto options = OrtSessionOptions::Create();
+  options->AddConfigEntry(layer1.first.c_str(), layer1.second.c_str());
+  const std::unordered_map<std::string, std::string> no_kind_only;
+  EXPECT_NO_THROW(ValidateEffectiveKvCacheLayouts(cfg, stage0, PipelineStageKvCacheLayers(cfg, stage0, none), *options,
+                                                  no_kind_only));
+
+  // The same entry in the stage's own session options names layer 1 for that stage, which has no cache for it.
+  const std::vector<Config::NamedString> stage_entries{layer1,
+                                                       {"session.kv_cache.layer_format.past_key_values.0.key", ""}};
+  const auto layers = PipelineStageKvCacheLayers(cfg, stage0, stage_entries);
+  EXPECT_EQ(layers, (std::vector<int>{0, 1}));
+  try {
+    ValidateEffectiveKvCacheLayouts(cfg, stage0, layers, *options, no_kind_only);
+    ADD_FAILURE() << "a stage entry for a layer the stage lacks was ignored";
+  } catch (const std::runtime_error& error) {
+    EXPECT_NE(std::string{error.what()}.find("selects layer 1, but the decoder session has no KV cache input"),
+              std::string::npos)
+        << error.what();
+  }
 }
 
 TEST(KvCachePlanTest, StrictLayoutValidationCannotDistinguishRotationCodecs) {
@@ -349,6 +431,53 @@ TEST(KvCachePlanTest, SideBindingsRequireBothHalvesAndConfiguredScaleCaches) {
   const auto scale = ResolvePagedKeyValueSideBinding(decoder, metadata, 0, false);
   EXPECT_TRUE(scale.present);
   EXPECT_FALSE(scale.is_auto_side);
+}
+
+TEST(KvCachePlanTest, NonCptcSideOverrideClearsInheritedRecentWindow) {
+  Config cfg = MakeFormatConfig(2);
+  cfg.model.decoder.kv_cache->format.preset = "k4v4_cptc";
+  auto ov = MakeOverride({0});
+  ov.k.dtype = "bf16";
+  ov.v.dtype = "bf16";
+  cfg.model.decoder.kv_cache->format.overrides = {ov};
+
+  const auto global = ResolveGlobalKvFormat(cfg);
+  ASSERT_TRUE(global.window.has_value());
+  const auto layer0 = ResolveLayerKvFormat(cfg, 0, /*is_sliding=*/false, global);
+  EXPECT_FALSE(layer0.window.has_value());
+  const auto layer1 = ResolveLayerKvFormat(cfg, 1, /*is_sliding=*/false, global);
+  EXPECT_TRUE(layer1.window.has_value());
+
+  const auto entries = BuildKvCacheFormatSessionEntries(cfg);
+  bool checked_layer0 = false;
+  for (const auto& [k, v] : entries) {
+    if (k == "session.kv_cache.layer_format.past_key_values.0.key") {
+      EXPECT_EQ(v.find("|window="), std::string::npos) << v;
+      checked_layer0 = true;
+    }
+  }
+  EXPECT_TRUE(checked_layer0);
+}
+
+TEST(KvCachePlanTest, GlobalNonCptcSidesSendTheResolvedPairWithoutTheWindow) {
+  Config cfg = MakeFormatConfig(2);
+  cfg.model.decoder.kv_cache->format.preset = "k4v4_cptc";
+  cfg.model.decoder.kv_cache->format.k.dtype = "bf16";
+  cfg.model.decoder.kv_cache->format.v.dtype = "bf16";
+
+  const auto global = ResolveGlobalKvFormat(cfg);
+  ASSERT_FALSE(global.window.has_value());
+  const auto entries = BuildKvCacheFormatSessionEntries(cfg);
+  const std::map<std::string, std::string> by_key(entries.begin(), entries.end());
+  EXPECT_EQ(by_key.at("session.kv_cache.format_k"), "bf16");
+  EXPECT_EQ(by_key.at("session.kv_cache.format_v"), "bf16");
+  const auto& preset = by_key.at("session.kv_cache.preset");
+  // ORT parses the preset it receives; it must yield the same pair GenAI planned, with no CPTC window.
+  onnxruntime::kv_cache::KvCacheFormatPair sent;
+  std::string err;
+  ASSERT_TRUE(onnxruntime::kv_cache::ParseKvFormatPair(preset, sent, err)) << err;
+  EXPECT_FALSE(sent.window.has_value()) << preset;
+  EXPECT_EQ(onnxruntime::kv_cache::KvFormatPairToString(sent), onnxruntime::kv_cache::KvFormatPairToString(global));
 }
 
 }  // namespace

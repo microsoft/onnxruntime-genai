@@ -1,14 +1,23 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <array>
+#include <cstdint>
 #include <filesystem>
-
+#include <fstream>
 #include <gtest/gtest.h>
 
+#include "constrained_logits_processor.h"
+#include "generator/generators.h"
+#include "models/decoder_only_pipeline.h"
 #include "models/io/dynamic_kv_cache.h"
 #include "models/io/logits.h"
 #include "models/io/shared_kv_cache.h"
+#include "models/io/static_kv_cache.h"
+#include "models/io/windowed_kv_cache.h"
+#include "search.h"
 #include "telemetry_test_environment.h"
+#include "windowed_kv_test_graphs.h"
 
 namespace {
 
@@ -54,6 +63,574 @@ TEST(KvCacheTests, IgnoresTopLevelDeviceWindowSizeForPipelineModel) {
   EXPECT_FALSE(Generators::UsesNonRewindableWindowedKeyValueCache(
       model, model.config_->model.decoder));
   EXPECT_EQ(Generators::GetWindowedKeyValueCacheSize(model, search, 4096), 0);
+
+  CacheTestModel qnn_stateful{false};
+  qnn_stateful.config_->model.decoder.session_options.provider_options.push_back(
+      Generators::Config::ProviderOptions{"QNN", {{"genie_model", "true"}}});
+  EXPECT_FALSE(Generators::UsesNonRewindableWindowedKeyValueCache(
+      qnn_stateful, qnn_stateful.config_->model.decoder));
+  EXPECT_FALSE(Generators::SelectsWindowedKeyValueCache(qnn_stateful));
+}
+
+struct WindowedKvDeviceAdapter : Generators::DeviceInterface {
+  explicit WindowedKvDeviceAdapter(Generators::DeviceInterface& base) : base_{base} {}
+
+  Generators::DeviceType GetType() const override { return base_.GetType(); }
+  void InitOrt(const OrtApi& api, Ort::Allocator& allocator) override { base_.InitOrt(api, allocator); }
+  Ort::Allocator& GetAllocator() override { return base_.GetAllocator(); }
+  std::unique_ptr<OrtMemoryInfo> GetMemoryInfo() const override { return base_.GetMemoryInfo(); }
+  std::string GetExecutionProviderName() const override { return base_.GetExecutionProviderName(); }
+  std::shared_ptr<Generators::DeviceBuffer> AllocateBase(size_t size) override { return base_.AllocateBase(size); }
+  std::shared_ptr<Generators::DeviceBuffer> WrapMemoryBase(void* memory, size_t size) override {
+    return base_.WrapMemoryBase(memory, size);
+  }
+  std::unique_ptr<Generators::Search> CreateGreedy(const Generators::GeneratorParams& params) override {
+    return base_.CreateGreedy(params);
+  }
+  std::unique_ptr<Generators::Search> CreateBeam(const Generators::GeneratorParams& params) override {
+    return base_.CreateBeam(params);
+  }
+  void Synchronize() override { base_.Synchronize(); }
+  bool IsHostAccessible() const override { return base_.IsHostAccessible(); }
+  bool Cast(void* input, void* output, ONNXTensorElementDataType input_type,
+            ONNXTensorElementDataType output_type, size_t element_count) override {
+    return base_.Cast(input, output, input_type, output_type, element_count);
+  }
+  bool UpdatePositionIds(void* position_ids, int batch_beam_size, int total_length,
+                         int new_kv_length, ONNXTensorElementDataType type) override {
+    return base_.UpdatePositionIds(position_ids, batch_beam_size, total_length, new_kv_length, type);
+  }
+  bool UpdateAttentionMask(void* next_mask_data, void* mask_data, int batch_beam_size,
+                           int new_kv_length, int total_length, int max_length,
+                           bool update_only, ONNXTensorElementDataType type) override {
+    return base_.UpdateAttentionMask(next_mask_data, mask_data, batch_beam_size,
+                                     new_kv_length, total_length, max_length, update_only, type);
+  }
+  std::unique_ptr<Generators::KeyValueCache> CreateKeyValueCache(Generators::State& state) override {
+    return std::make_unique<Generators::WindowedKeyValueCache>(state);
+  }
+
+ private:
+  Generators::DeviceInterface& base_;
+};
+
+TEST(KvCacheTests, DecoderOnlyPipelineDrainsAsyncPartialUpdateAcrossContinuations) {
+  using Generators::test::kWindowedKvGraph;
+
+  struct ScopedDir {
+    std::filesystem::path path;
+    ~ScopedDir() {
+      std::error_code ec;
+      std::filesystem::remove_all(path, ec);
+    }
+  };
+
+  auto run_pipeline_case = [&](const std::string& suffix, const std::string& alignment) {
+    ScopedDir pkg{std::filesystem::temp_directory_path() / ("ortgenai_windowed_kv_pipe_" + suffix)};
+    std::error_code ec;
+    std::filesystem::remove_all(pkg.path, ec);
+    std::filesystem::create_directories(pkg.path);
+    {
+      std::ofstream model_out(pkg.path / "backbone.onnx", std::ios::binary);
+      model_out.write(reinterpret_cast<const char*>(kWindowedKvGraph), sizeof(kWindowedKvGraph));
+    }
+    {
+      std::ofstream cfg_out(pkg.path / "genai_config.json", std::ios::binary);
+      cfg_out << R"({
+  "model": {
+    "type": "decoder-pipeline",
+    "vocab_size": 16,
+    "context_length": 14,
+    "pad_token_id": 0,
+    "bos_token_id": 0,
+    "eos_token_id": 15,
+    "decoder": {
+      "num_hidden_layers": 1,
+      "num_key_value_heads": 2,
+      "head_size": 2,
+      "sliding_window": {
+        "window_size": 3,
+        "pad_value": 0,
+        "alignment": ")"
+              << alignment << R"(",
+        "slide_key_value_cache": true,
+        "slide_inputs": true
+      },
+      "inputs": {
+        "input_ids": "input_ids",
+        "position_ids": "position_ids",
+        "attention_mask": "attention_mask",
+        "past_key_names": "past_key_values.%d.key",
+        "past_value_names": "past_key_values.%d.value"
+      },
+      "outputs": {
+        "logits": "logits",
+        "present_key_names": "present.%d.key",
+        "present_value_names": "present.%d.value"
+      },
+      "pipeline": [
+        {
+          "backbone": {
+            "filename": "backbone.onnx",
+            "is_lm_head": true,
+            "inputs": [
+              "input_ids",
+              "position_ids",
+              "attention_mask",
+              "past_key_values.0.key",
+              "past_key_values.0.value"
+            ],
+            "outputs": [
+              "logits",
+              "present.0.key",
+              "present.0.value"
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "search": {
+    "do_sample": false,
+    "max_length": 14
+  }
+})";
+    }
+
+    auto base_model = Generators::CreateModel(Generators::GetOrtEnv(), pkg.path.string().c_str());
+    WindowedKvDeviceAdapter windowed_kv_device{*base_model->p_device_kvcache_};
+    base_model->p_device_kvcache_ = &windowed_kv_device;
+
+    if (alignment == "right") {
+      // 1. Multi-window prefill -> decode -> decode-to-prefill continuation -> decode.
+      auto params = std::make_shared<Generators::GeneratorParams>(*base_model);
+      auto gen = Generators::CreateGenerator(*base_model, *params);
+      const std::array<int32_t, 4> prompt1{2, 3, 4, 5};
+      gen->AppendTokens(prompt1);
+      gen->GenerateNextToken();  // 11
+      gen->GenerateNextToken();  // 13
+      auto seq = gen->GetSequence(0).CopyDeviceToCpu();
+      ASSERT_EQ(seq.size(), 8u);
+      EXPECT_EQ(seq[6], 11);
+      EXPECT_EQ(seq[7], 13);
+
+      const std::array<int32_t, 2> prompt2{6, 7};
+      gen->AppendTokens(prompt2);
+      auto logits = gen->GetLogits().CopyDeviceToCpu();
+      EXPECT_FLOAT_EQ(logits[0], 7.0f);
+      EXPECT_FLOAT_EQ(logits[1], 7.0f);
+      EXPECT_FLOAT_EQ(logits[2], 510.0f);
+      EXPECT_FLOAT_EQ(logits[3], 360.0f);
+
+      gen->GenerateNextToken();  // 12
+      gen->GenerateNextToken();  // 5
+      seq = gen->GetSequence(0).CopyDeviceToCpu();
+      ASSERT_EQ(seq.size(), 13u);
+      EXPECT_EQ(seq[11], 12);
+      EXPECT_EQ(seq[12], 5);
+
+      // 2. Consecutive AppendTokens without intervening decode when async PartialUpdate is pending.
+      auto gen_consecutive = Generators::CreateGenerator(*base_model, *params);
+      gen_consecutive->AppendTokens(prompt1);
+      gen_consecutive->AppendTokens(prompt2);
+      logits = gen_consecutive->GetLogits().CopyDeviceToCpu();
+      EXPECT_FLOAT_EQ(logits[0], 7.0f);
+      EXPECT_FLOAT_EQ(logits[1], 5.0f);
+      EXPECT_FLOAT_EQ(logits[2], 270.0f);
+      EXPECT_FLOAT_EQ(logits[3], 210.0f);
+
+      gen_consecutive->GenerateNextToken();  // 6
+      gen_consecutive->GenerateNextToken();  // 13
+      seq = gen_consecutive->GetSequence(0).CopyDeviceToCpu();
+      ASSERT_EQ(seq.size(), 11u);
+      EXPECT_EQ(seq[9], 6);
+      EXPECT_EQ(seq[10], 13);
+    } else {
+      // 3. Left-aligned pipeline: prefill -> decode -> multi-window continuation AppendTokens -> decode.
+      auto params = std::make_shared<Generators::GeneratorParams>(*base_model);
+      auto gen = Generators::CreateGenerator(*base_model, *params);
+      const std::array<int32_t, 4> prompt1{0, 3, 4, 5};
+      gen->AppendTokens(prompt1);
+      gen->GenerateNextToken();  // 9
+
+      const std::array<int32_t, 4> prompt2{2, 3, 4, 6};
+      gen->AppendTokens(prompt2);
+      auto logits = gen->GetLogits().CopyDeviceToCpu();
+      EXPECT_FLOAT_EQ(logits[0], 6.0f);
+      EXPECT_FLOAT_EQ(logits[1], 8.0f);
+      EXPECT_FLOAT_EQ(logits[2], 360.0f);
+      EXPECT_FLOAT_EQ(logits[3], 450.0f);
+
+      gen->GenerateNextToken();  // 8
+      auto seq = gen->GetSequence(0).CopyDeviceToCpu();
+      EXPECT_EQ(seq.back(), 8);
+
+      // 4. Exact-window and opt-in known-length vs caller-padded parity on DecoderOnlyPipelineState.
+      auto gen_pad_token = Generators::CreateGenerator(*base_model, *params);
+      const std::array<int32_t, 2> eos_prompt{4, 0};
+      std::array<std::span<const int32_t>, 1> eos_prompt_seqs{std::span<const int32_t>{eos_prompt}};
+      const std::array<size_t, 1> eos_prompt_len{eos_prompt.size()};
+      gen_pad_token->AppendTokenSequences(eos_prompt_seqs, eos_prompt_len);
+      logits = gen_pad_token->GetLogits().CopyDeviceToCpu();
+      EXPECT_FLOAT_EQ(logits[0], 0.0f);
+      EXPECT_FLOAT_EQ(logits[1], 1.0f);
+      EXPECT_FLOAT_EQ(logits[2], 40.0f);
+      EXPECT_FLOAT_EQ(logits[3], 30.0f);
+
+      auto gen_pad_default_seq = Generators::CreateGenerator(*base_model, *params);
+      gen_pad_default_seq->AppendTokenSequences(eos_prompt_seqs);
+      auto default_seq_logits = gen_pad_default_seq->GetLogits().CopyDeviceToCpu();
+      EXPECT_FLOAT_EQ(default_seq_logits[0], 4.0f);
+      EXPECT_FLOAT_EQ(default_seq_logits[1], 0.0f);
+
+      auto gen_pad_explicit = Generators::CreateGenerator(*base_model, *params);
+      const std::array<int32_t, 3> eos_padded{4, 0, 0};
+      gen_pad_explicit->AppendTokens(eos_padded, Generators::ValidTokenRange{0, 2});
+      auto explicit_logits = gen_pad_explicit->GetLogits().CopyDeviceToCpu();
+      for (size_t i = 0; i < 4; ++i) {
+        EXPECT_FLOAT_EQ(explicit_logits[i], logits[i]);
+      }
+
+      // Flat AppendTokens([4, 0, 0]) preserves caller-supplied right-padding inference (selects token 4).
+      auto gen_flat_prepadded = Generators::CreateGenerator(*base_model, *params);
+      gen_flat_prepadded->AppendTokens(eos_padded);
+      auto flat_prepadded_logits = gen_flat_prepadded->GetLogits().CopyDeviceToCpu();
+      EXPECT_FLOAT_EQ(flat_prepadded_logits[0], 4.0f);
+      EXPECT_FLOAT_EQ(flat_prepadded_logits[1], 0.0f);
+      EXPECT_FLOAT_EQ(flat_prepadded_logits[2], 40.0f);
+      EXPECT_FLOAT_EQ(flat_prepadded_logits[3], 10.0f);
+
+      auto gen_eos_exact = Generators::CreateGenerator(*base_model, *params);
+      const std::array<int32_t, 3> eos_exact{2, 5, 0};
+      std::array<std::span<const int32_t>, 1> eos_exact_seqs{std::span<const int32_t>{eos_exact}};
+      const std::array<size_t, 1> eos_exact_len{eos_exact.size()};
+      gen_eos_exact->AppendTokenSequences(eos_exact_seqs, eos_exact_len);
+      auto exact_logits = gen_eos_exact->GetLogits().CopyDeviceToCpu();
+      EXPECT_FLOAT_EQ(exact_logits[0], 0.0f);
+      EXPECT_FLOAT_EQ(exact_logits[1], 2.0f);
+      EXPECT_FLOAT_EQ(exact_logits[2], 70.0f);
+      EXPECT_FLOAT_EQ(exact_logits[3], 60.0f);
+
+      // Fused KV + is_lm_head stage with a trailing all-pad window ([2, 3, 4, 0, 0, 0]):
+      // preserves logits from Window 0 (token 4 at pos 2), runs the fused stage on Window 1 so KV
+      // stays aligned with attention_mask, and continues decoding cleanly.
+      auto gen_trailing_window = Generators::CreateGenerator(*base_model, *params);
+      const std::array<int32_t, 6> trailing_window{2, 3, 4, 0, 0, 0};
+      gen_trailing_window->AppendTokens(trailing_window, Generators::ValidTokenRange{0, 3});
+      const auto* mask_ptr = gen_trailing_window->state_->GetInput("attention_mask")->GetTensorData<int64_t>();
+      EXPECT_EQ(std::vector<int64_t>(mask_ptr + 8, mask_ptr + 14),
+                (std::vector<int64_t>{1, 1, 1, 0, 0, 0}));
+      const auto* pos_ptr = gen_trailing_window->state_->GetInput("position_ids")->GetTensorData<int64_t>();
+      EXPECT_EQ(std::vector<int64_t>(pos_ptr, pos_ptr + 3), (std::vector<int64_t>{0, 0, 0}));
+      auto trailing_logits = gen_trailing_window->GetLogits().CopyDeviceToCpu();
+      EXPECT_FLOAT_EQ(trailing_logits[0], 4.0f);
+      EXPECT_FLOAT_EQ(trailing_logits[1], 2.0f);
+      EXPECT_FLOAT_EQ(trailing_logits[2], 90.0f);
+      EXPECT_FLOAT_EQ(trailing_logits[3], 60.0f);
+
+      gen_trailing_window->GenerateNextToken();                                          // Samples 4 + ((2 + 9) % 10) = 5
+      auto trailing_decode_logits = gen_trailing_window->GetLogits().CopyDeviceToCpu();  // Runs 5 at pos=3
+      EXPECT_FLOAT_EQ(trailing_decode_logits[0], 5.0f);
+      EXPECT_FLOAT_EQ(trailing_decode_logits[1], 3.0f);
+      EXPECT_FLOAT_EQ(trailing_decode_logits[2], 140.0f);
+      EXPECT_FLOAT_EQ(trailing_decode_logits[3], 100.0f);
+      gen_trailing_window->GenerateNextToken();  // Samples 4 + ((3 + 14) % 10) = 11
+      auto trailing_seq = gen_trailing_window->GetSequence(0).CopyDeviceToCpu();
+      ASSERT_EQ(trailing_seq.size(), 8u);
+      EXPECT_EQ(trailing_seq[6], 5);
+      EXPECT_EQ(trailing_seq[7], 11);
+    }
+  };
+
+  run_pipeline_case("right", "right");
+  run_pipeline_case("left", "left");
+
+  // 5. Direct WindowedKeyValueCache::Update compatibility across prefill (width=3) -> decode (delta=1).
+  {
+    ScopedDir pkg{std::filesystem::temp_directory_path() / "ortgenai_windowed_kv_legacy_update"};
+    std::error_code ec;
+    std::filesystem::remove_all(pkg.path, ec);
+    std::filesystem::create_directories(pkg.path);
+    {
+      std::ofstream model_out(pkg.path / "backbone.onnx", std::ios::binary);
+      model_out.write(reinterpret_cast<const char*>(kWindowedKvGraph), sizeof(kWindowedKvGraph));
+    }
+    {
+      std::ofstream cfg_out(pkg.path / "genai_config.json", std::ios::binary);
+      cfg_out << R"({
+  "model": {
+    "type": "llama",
+    "vocab_size": 16,
+    "context_length": 6,
+    "pad_token_id": 0,
+    "bos_token_id": 0,
+    "eos_token_id": 15,
+    "decoder": {
+      "filename": "backbone.onnx",
+      "num_hidden_layers": 1,
+      "num_key_value_heads": 2,
+      "head_size": 2,
+      "sliding_window": {
+        "window_size": 3,
+        "pad_value": 0,
+        "alignment": "right",
+        "slide_key_value_cache": true,
+        "slide_inputs": true
+      },
+      "inputs": {
+        "input_ids": "input_ids",
+        "position_ids": "position_ids",
+        "attention_mask": "attention_mask",
+        "past_key_names": "past_key_values.%d.key",
+        "past_value_names": "past_key_values.%d.value"
+      },
+      "outputs": {
+        "logits": "logits",
+        "present_key_names": "present.%d.key",
+        "present_value_names": "present.%d.value"
+      }
+    }
+  },
+  "search": {
+    "do_sample": false,
+    "max_length": 6
+  }
+})";
+    }
+    struct DummyState : Generators::State {
+      using Generators::State::State;
+      Generators::DeviceSpan<float> Run(int, Generators::DeviceSpan<int32_t>&,
+                                        Generators::DeviceSpan<int32_t>) override { return {}; }
+    };
+    auto single_model = Generators::CreateModel(Generators::GetOrtEnv(), pkg.path.string().c_str());
+    auto single_params = std::make_shared<Generators::GeneratorParams>(*single_model);
+    DummyState dummy_state{*single_params, *single_model};
+    Generators::WindowedKeyValueCache cache{dummy_state};
+    cache.Add();
+
+    cache.Update({}, 3);
+    ASSERT_EQ(dummy_state.outputs_[0]->GetTensorTypeAndShapeInfo()->GetShape()[3], 3);
+    auto* out_key = dummy_state.outputs_[0]->GetTensorMutableData<uint8_t>();
+    out_key[0] = 7;
+    out_key[1] = 8;
+    out_key[2] = 9;
+
+    cache.Update({}, 4);
+    EXPECT_EQ(dummy_state.inputs_[0]->GetTensorTypeAndShapeInfo()->GetShape()[3], 5);
+    EXPECT_EQ(dummy_state.outputs_[0]->GetTensorTypeAndShapeInfo()->GetShape()[3], 1);
+    const auto* in_key = dummy_state.inputs_[0]->GetTensorData<uint8_t>();
+    EXPECT_EQ(in_key[2], 7);
+    EXPECT_EQ(in_key[3], 8);
+    EXPECT_EQ(in_key[4], 9);
+  }
+}
+
+TEST(KvCacheTests, CacheOnlyWindowedKvHandlesShortPromptAcrossGeneratorAndPipeline) {
+  using Generators::test::kCacheOnlyWindowedKvGraph;
+
+  struct ScopedDir {
+    std::filesystem::path path;
+    ~ScopedDir() {
+      std::error_code ec;
+      std::filesystem::remove_all(path, ec);
+    }
+  };
+
+  auto verify_cache_only = [&](bool use_pipeline) {
+    ScopedDir pkg{std::filesystem::temp_directory_path() /
+                  (use_pipeline ? "ortgenai_cache_only_pipe" : "ortgenai_cache_only_dec")};
+    std::error_code ec;
+    std::filesystem::remove_all(pkg.path, ec);
+    std::filesystem::create_directories(pkg.path);
+    {
+      std::ofstream model_out(pkg.path / "backbone.onnx", std::ios::binary);
+      model_out.write(reinterpret_cast<const char*>(kCacheOnlyWindowedKvGraph),
+                      sizeof(kCacheOnlyWindowedKvGraph));
+    }
+    {
+      std::ofstream cfg_out(pkg.path / "genai_config.json", std::ios::binary);
+      if (use_pipeline) {
+        cfg_out << R"({
+  "model": {
+    "type": "decoder-pipeline",
+    "vocab_size": 16,
+    "context_length": 16,
+    "pad_token_id": 0,
+    "bos_token_id": 0,
+    "eos_token_id": 15,
+    "decoder": {
+      "num_hidden_layers": 1,
+      "num_key_value_heads": 2,
+      "head_size": 2,
+      "sliding_window": {
+        "window_size": 8,
+        "pad_value": 0,
+        "alignment": "right",
+        "slide_key_value_cache": true,
+        "slide_inputs": false
+      },
+      "inputs": {
+        "input_ids": "input_ids",
+        "position_ids": "position_ids",
+        "attention_mask": "attention_mask",
+        "past_key_names": "past_key_values.%d.key",
+        "past_value_names": "past_key_values.%d.value"
+      },
+      "outputs": {
+        "logits": "logits",
+        "present_key_names": "present.%d.key",
+        "present_value_names": "present.%d.value"
+      },
+      "pipeline": [
+        {
+          "backbone": {
+            "filename": "backbone.onnx",
+            "is_lm_head": true,
+            "inputs": [
+              "input_ids",
+              "position_ids",
+              "attention_mask",
+              "past_key_values.0.key",
+              "past_key_values.0.value"
+            ],
+            "outputs": [
+              "logits",
+              "present.0.key",
+              "present.0.value"
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "search": { "do_sample": false, "max_length": 16 }
+})";
+      } else {
+        cfg_out << R"({
+  "model": {
+    "type": "llama",
+    "vocab_size": 16,
+    "context_length": 16,
+    "pad_token_id": 0,
+    "bos_token_id": 0,
+    "eos_token_id": 15,
+    "decoder": {
+      "filename": "backbone.onnx",
+      "num_hidden_layers": 1,
+      "num_key_value_heads": 2,
+      "head_size": 2,
+      "sliding_window": {
+        "window_size": 8,
+        "pad_value": 0,
+        "alignment": "right",
+        "slide_key_value_cache": true,
+        "slide_inputs": false
+      },
+      "inputs": {
+        "input_ids": "input_ids",
+        "position_ids": "position_ids",
+        "attention_mask": "attention_mask",
+        "past_key_names": "past_key_values.%d.key",
+        "past_value_names": "past_key_values.%d.value"
+      },
+      "outputs": {
+        "logits": "logits",
+        "present_key_names": "present.%d.key",
+        "present_value_names": "present.%d.value"
+      }
+    }
+  },
+  "search": { "do_sample": false, "max_length": 16 }
+})";
+      }
+    }
+
+    auto model = Generators::CreateModel(Generators::GetOrtEnv(), pkg.path.string().c_str());
+    WindowedKvDeviceAdapter windowed_kv_device{*model->p_device_kvcache_};
+    if (use_pipeline) {
+      model->p_device_kvcache_ = &windowed_kv_device;
+    }
+    auto params = std::make_shared<Generators::GeneratorParams>(*model);
+    auto gen = Generators::CreateGenerator(*model, *params);
+
+    // 3 prompt tokens (< window_size=8) keep input_ids width 3 while preparing 8 KV slots.
+    const std::array<int32_t, 3> short_prompt{2, 3, 4};
+    gen->AppendTokens(short_prompt);
+    EXPECT_EQ(gen->state_->GetInput("input_ids")->GetTensorTypeAndShapeInfo()->GetShape(),
+              (std::vector<int64_t>{1, 3}));
+    if (!use_pipeline) {
+      EXPECT_EQ(gen->state_->GetOutput("present.0.key")->GetTensorTypeAndShapeInfo()->GetShape(),
+                (std::vector<int64_t>{2, 1, 2, 8}));
+    }
+    auto logits = gen->GetLogits().CopyDeviceToCpu();
+    EXPECT_FLOAT_EQ(logits[0], 4.0f);
+    EXPECT_FLOAT_EQ(logits[1], 2.0f);
+    EXPECT_FLOAT_EQ(logits[2], 9.0f);  // 2 + 3 + 4 committed into 8 KV slots
+    EXPECT_FLOAT_EQ(logits[3], 3.0f);
+
+    gen->GenerateNextToken();                                 // Samples 4 + ((4 + 9) % 10) = 7
+    auto decode_logits = gen->GetLogits().CopyDeviceToCpu();  // Runs 7 on 1 KV slot (token_sum = 9 + 7 = 16)
+    if (!use_pipeline) {
+      EXPECT_EQ(gen->state_->GetOutput("present.0.key")->GetTensorTypeAndShapeInfo()->GetShape(),
+                (std::vector<int64_t>{2, 1, 2, 1}));
+    }
+    EXPECT_FLOAT_EQ(decode_logits[0], 7.0f);
+    EXPECT_FLOAT_EQ(decode_logits[1], 3.0f);
+    EXPECT_FLOAT_EQ(decode_logits[2], 16.0f);
+    EXPECT_FLOAT_EQ(decode_logits[3], 4.0f);
+    gen->GenerateNextToken();  // Samples 4 + ((7 + 16) % 10) = 7
+    auto seq = gen->GetSequence(0).CopyDeviceToCpu();
+    ASSERT_EQ(seq.size(), 5u);
+    EXPECT_EQ(seq[3], 7);
+    EXPECT_EQ(seq[4], 7);
+
+    // Grammar fast-forward tokens on cache-only sliding-window models:
+    // - 2 forced tokens ({5, 6}) prepare window_size=8 KV slots while keeping input_ids width 2.
+    // - 1 forced token ({8}) stays on the 1-slot decode path.
+    struct StubFFProcessor final : Generators::ConstrainedLogitsProcessor {
+      std::vector<std::vector<int32_t>> scripted_ff{{5, 6}, {8}};
+      size_t call_idx{0};
+      void CommitTokens(std::span<int32_t>) override {}
+      void ProcessLogits(Generators::DeviceSpan<float>) override {}
+      bool AllowsOnlyTokens(size_t, std::span<const int>) override { return false; }
+      void Reset() override {}
+      std::vector<int32_t> GetFFTokens(size_t) override {
+        if (call_idx < scripted_ff.size()) {
+          return scripted_ff[call_idx++];
+        }
+        return {};
+      }
+      std::unique_ptr<Generators::ConstrainedLogitsProcessor> Clone() const override {
+        return std::make_unique<StubFFProcessor>(*this);
+      }
+    };
+
+    auto ff_gen = Generators::CreateGenerator(*model, *params);
+    ff_gen->guidance_logits_processor_ = std::make_unique<StubFFProcessor>();
+    ff_gen->AppendTokens(short_prompt);
+    ff_gen->GenerateNextToken();  // Samples 7; next ComputeLogits runs 7 then fast-forwards {5, 6}
+    auto ff2_logits = ff_gen->GetLogits().CopyDeviceToCpu();
+    EXPECT_EQ(ff_gen->state_->GetInput("input_ids")->GetTensorTypeAndShapeInfo()->GetShape(),
+              (std::vector<int64_t>{1, 2}));
+    if (!use_pipeline) {
+      EXPECT_EQ(ff_gen->state_->GetOutput("present.0.key")->GetTensorTypeAndShapeInfo()->GetShape(),
+                (std::vector<int64_t>{2, 1, 2, 8}));
+    }
+    EXPECT_FLOAT_EQ(ff2_logits[0], 6.0f);
+
+    ff_gen->GenerateNextToken();  // Next ComputeLogits runs sampled token then fast-forwards {8} (1 token)
+    auto ff1_logits = ff_gen->GetLogits().CopyDeviceToCpu();
+    EXPECT_EQ(ff_gen->state_->GetInput("input_ids")->GetTensorTypeAndShapeInfo()->GetShape(),
+              (std::vector<int64_t>{1, 1}));
+    if (!use_pipeline) {
+      EXPECT_EQ(ff_gen->state_->GetOutput("present.0.key")->GetTensorTypeAndShapeInfo()->GetShape(),
+                (std::vector<int64_t>{2, 1, 2, 1}));
+    }
+    EXPECT_FLOAT_EQ(ff1_logits[0], 8.0f);
+  };
+
+  verify_cache_only(/*use_pipeline=*/false);
+  verify_cache_only(/*use_pipeline=*/true);
 }
 
 TEST(KvCacheTests, StorageSupportsAdditionalFixedWidthTypes) {

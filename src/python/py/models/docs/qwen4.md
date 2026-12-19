@@ -123,7 +123,13 @@ token. The device holds `model.qwen4_graph.max_batch_size` slots (default 1), on
 - With a DFlash2 drafter (one slot, more than three verify rows), each decode cycle can compute only the verify rows that
   the device selector picks from the drafter's scores, down to two. The ORT CUDA EP must export
   `OrtCudaDecodeActiveRowsRunConfigKey`: the verify Runs pass the device address of the active-row word in that run
-  config entry, so only their captured graphs read it. The default depends on where the target session's experts were
+  config entry, so only their captured graphs read it. A graph whose `SpeculativePrefixCommit` sets
+  `use_active_verify_rows=1` trims in every run. A graph without that attribute trims only when its commit can read the
+  captured active-row count (onnxruntime#34551): the decoder must enable CUDA graphs and `model.qwen4_graph.warmup`, and
+  the KV capacity must leave room for the target warmup, so every live verify run replays a captured graph. The CUDA EP
+  is loaded independently of the ONNX Runtime core and does not report whether it contains that fix, so such graphs trim
+  only when `ORT_QWEN4_VERIFY_ACTIVE_ROWS_PROVIDER_COMMIT=1` declares that the CUDA EP in use has it. Otherwise they run
+  the full verify width. The default depends on where the target session's experts were
   placed after the peer (`parallel_devices`) and pipeline (`pipeline_devices`) layouts applied their session options:
   - Single-GPU expert offload with `session.moe.offload.mode` `required` (or `1`, `on`) or an explicit
     `session.moe.offload.device_expert_bytes`: the `raw_rate` rule with a row cost of 0.120, because every extra row adds cold
@@ -161,6 +167,12 @@ token. The device holds `model.qwen4_graph.max_batch_size` slots (default 1), on
   row it computed; 0 turns the feedback off. `ORT_QWEN4_VERIFY_ACTIVE_ROWS_MARGIN` (a non-negative integer) overrides it
   on any placement; without either, the automatic floor has no feedback and a fixed floor uses a margin of 2. The target
   still verifies every committed token, so greedy output does not change.
+- Qwen4 target sessions default the CUDA EP prefill options `ep.cuda.matmul_nbits_w8a8_prefill`,
+  `ep.cuda.hyper_connection_hc8_fused_up`, `ep.cuda.hyper_connection_hc8_w8a8_down_prefill`, and
+  `ep.cuda.router_gate_up_w8a8_prefill` to `1`, including both partitions in split prefill. An explicit session entry
+  of `0` disables any of them.
+- On Windows, automatic PLE pinning retries with staged reads if CUDA cannot register or map the PLE table for device
+  access. An explicit `ORT_QWEN4_PIN_PLE=1` still requires pinning; use `0` to choose staged reads explicitly.
 - The slot count is an integer in 1..8 (`Config::Model::Qwen4Graph::kMaxBatchSize`): the JSON parser rejects any other
   `max_batch_size` and names the key and the value, and the other settings that can choose the count
   (`engine.dynamic_batching.max_batch_size`, `search.batch_size`) are held to the same range at model creation instead

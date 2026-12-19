@@ -804,19 +804,46 @@ OgaResult* OGA_API_CALL OgaGenerator_SetInputs(OgaGenerator* generator, const Og
 
 OgaResult* OGA_API_CALL OgaGenerator_AppendTokenSequences(OgaGenerator* generator, const OgaSequences* sequences) {
   OGA_TRY
-
-  if (sequences->empty()) {
+  if (!generator) {
+    throw std::runtime_error("generator is null");
+  }
+  if (!sequences || sequences->empty()) {
     throw std::runtime_error("input sequences are empty");
-  } else if (sequences->size() != generator->state_->params_->search.batch_size) {
+  } else if (sequences->size() != static_cast<size_t>(generator->state_->params_->search.batch_size)) {
     throw std::runtime_error("input sequences count does not match batch size");
   }
   std::vector<std::span<const int32_t>> span_sequences;
+  span_sequences.reserve(sequences->size());
   for (size_t i = 0; i < sequences->size(); i++) {
     span_sequences.emplace_back((*sequences)[i]);
   }
 
-  auto input_ids = Generators::PadInputs(span_sequences, generator->model_->config_->model.pad_token_id);
-  generator->AppendTokens(input_ids);
+  generator->AppendTokenSequences(span_sequences);
+  return nullptr;
+  OGA_CATCH
+}
+
+OgaResult* OGA_API_CALL OgaGenerator_AppendTokenSequencesWithLengths(
+    OgaGenerator* generator, const OgaSequences* sequences,
+    const size_t* valid_lengths, size_t valid_lengths_count) {
+  OGA_TRY
+  if (!generator) {
+    throw std::runtime_error("generator is null");
+  }
+  if (!sequences || sequences->empty()) {
+    throw std::runtime_error("input sequences are empty");
+  }
+  if (valid_lengths_count != 0 && !valid_lengths) {
+    throw std::runtime_error("valid_lengths is null");
+  }
+  std::vector<std::span<const int32_t>> span_sequences;
+  span_sequences.reserve(sequences->size());
+  for (size_t i = 0; i < sequences->size(); i++) {
+    span_sequences.emplace_back((*sequences)[i]);
+  }
+
+  generator->AppendTokenSequences(
+      span_sequences, std::span<const size_t>{valid_lengths, valid_lengths_count});
   return nullptr;
   OGA_CATCH
 }

@@ -44,6 +44,7 @@
 #include "models/preprocessing/processor.h"
 #include "models/preprocessing/qwen2_5_vl_image_processor.h"
 #include "models/utils.h"
+#include "../windowed_kv_test_graphs.h"
 
 namespace Generators {
 namespace test {
@@ -743,6 +744,95 @@ TEST(TopKTargetSelectionTest, RenormalizesAfterTopPTruncation) {
   ASSERT_EQ(selection.probs.size(), 2u);
   EXPECT_NEAR(selection.probs[0], 0.625f, 1e-6f);
   EXPECT_NEAR(selection.probs[1], 0.375f, 1e-6f);
+}
+
+TEST(HostVerificationArgMaxTest, PreservesFirstMaximumAndScalarNanHandling) {
+  const auto scalar_argmax = [](std::span<const float> values) -> int32_t {
+    if (values.empty()) {
+      return 0;
+    }
+    size_t best_index = 0;
+    float best_value = values[0];
+    for (size_t i = 1; i < values.size(); ++i) {
+      if (best_value < values[i]) {
+        best_value = values[i];
+        best_index = i;
+      }
+    }
+    return static_cast<int32_t>(best_index);
+  };
+
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const float inf = std::numeric_limits<float>::infinity();
+  std::vector<float> logits(248323, -inf);
+  logits[2] = nan;
+  logits[15] = -0.0f;
+  logits[16] = 0.0f;
+  EXPECT_EQ(HostVerificationArgMax(logits), 15);
+  EXPECT_EQ(HostVerificationArgMax(logits), scalar_argmax(logits));
+
+  logits.back() = inf;
+  EXPECT_EQ(HostVerificationArgMax(logits), static_cast<int32_t>(logits.size() - 1));
+  EXPECT_EQ(HostVerificationArgMax(logits), scalar_argmax(logits));
+
+  logits[248000] = inf;
+  logits[248016] = std::numeric_limits<float>::signaling_NaN();
+  EXPECT_EQ(HostVerificationArgMax(logits), 248000);
+  EXPECT_EQ(HostVerificationArgMax(logits), scalar_argmax(logits));
+
+  logits[0] = nan;
+  EXPECT_EQ(HostVerificationArgMax(logits), 0);
+  EXPECT_EQ(HostVerificationArgMax(logits), scalar_argmax(logits));
+
+  // Exercise the scalar fallback (< 16 elements) with NaNs, signed zeros, and infinities.
+  std::array<float, 6> small_logits{-inf, nan, -0.0f, 0.0f, -inf, nan};
+  EXPECT_EQ(HostVerificationArgMax(small_logits), 2);
+  EXPECT_EQ(HostVerificationArgMax(small_logits), scalar_argmax(small_logits));
+  small_logits[4] = inf;
+  EXPECT_EQ(HostVerificationArgMax(small_logits), 4);
+  EXPECT_EQ(HostVerificationArgMax(small_logits), scalar_argmax(small_logits));
+  small_logits[0] = nan;
+  EXPECT_EQ(HostVerificationArgMax(small_logits), 0);
+  EXPECT_EQ(HostVerificationArgMax(small_logits), scalar_argmax(small_logits));
+}
+
+TEST(HostVerificationArgMaxTest, MatchesScalarAcrossSizesTiesAndTailMaxima) {
+  const auto scalar_argmax = [](std::span<const float> values) -> int32_t {
+    if (values.empty()) {
+      return 0;
+    }
+    size_t best_index = 0;
+    float best_value = values[0];
+    for (size_t i = 1; i < values.size(); ++i) {
+      if (best_value < values[i]) {
+        best_value = values[i];
+        best_index = i;
+      }
+    }
+    return static_cast<int32_t>(best_index);
+  };
+
+  EXPECT_EQ(HostVerificationArgMax({}), 0);
+
+  std::mt19937 rng{42};
+  std::uniform_real_distribution<float> dist{-20.0f, 20.0f};
+  for (const size_t size : {1u, 3u, 15u, 16u, 17u, 31u, 32u, 33u, 65u, 257u}) {
+    std::vector<float> logits(size);
+    for (float& value : logits) {
+      value = dist(rng);
+    }
+    EXPECT_EQ(HostVerificationArgMax(logits), scalar_argmax(logits)) << "size=" << size;
+
+    // Place a tie spanning the vector/tail boundary when possible.
+    logits.back() = 100.0f;
+    EXPECT_EQ(HostVerificationArgMax(logits), static_cast<int32_t>(size - 1))
+        << "tail max size=" << size;
+    if (size > 1) {
+      logits[size / 2] = 100.0f;
+      EXPECT_EQ(HostVerificationArgMax(logits), static_cast<int32_t>(size / 2))
+          << "first tie size=" << size;
+    }
+  }
 }
 
 uint64_t SeedWithFirstHostDrawBetween(float lower, float upper) {
@@ -2294,6 +2384,220 @@ TEST_F(EngineRunTest, StaticContinuationRejectsMultiRowBatchAfterPeerCloses) {
   EXPECT_EQ(first->status_, RequestStatus::TurnComplete);
 }
 
+TEST_F(EngineRunTest, StaticCacheOnlyWindowedKvAdmitsSingleRowAndRejectsUnsupportedSetups) {
+  using Generators::test::kCacheOnlyWindowedKvGraph;
+
+  struct ScopedDir {
+    std::filesystem::path path;
+    ~ScopedDir() {
+      std::error_code ec;
+      std::filesystem::remove_all(path, ec);
+    }
+  };
+
+  ScopedDir pkg{std::filesystem::temp_directory_path() / "ortgenai_engine_static_cache_only_kv"};
+  std::error_code ec;
+  std::filesystem::remove_all(pkg.path, ec);
+  std::filesystem::create_directories(pkg.path);
+  {
+    std::ofstream model_out(pkg.path / "backbone.onnx", std::ios::binary);
+    model_out.write(reinterpret_cast<const char*>(kCacheOnlyWindowedKvGraph),
+                    sizeof(kCacheOnlyWindowedKvGraph));
+  }
+  {
+    std::ofstream cfg_out(pkg.path / "genai_config.json", std::ios::binary);
+    cfg_out << R"({
+  "model": {
+    "type": "llama",
+    "vocab_size": 16,
+    "context_length": 16,
+    "pad_token_id": 0,
+    "bos_token_id": 0,
+    "eos_token_id": 15,
+    "decoder": {
+      "filename": "backbone.onnx",
+      "num_hidden_layers": 1,
+      "num_key_value_heads": 2,
+      "head_size": 2,
+      "sliding_window": {
+        "window_size": 8,
+        "pad_value": 0,
+        "alignment": "right",
+        "slide_key_value_cache": true,
+        "slide_inputs": false
+      },
+      "inputs": {
+        "input_ids": "input_ids",
+        "position_ids": "position_ids",
+        "attention_mask": "attention_mask",
+        "past_key_names": "past_key_values.%d.key",
+        "past_value_names": "past_key_values.%d.value"
+      },
+      "outputs": {
+        "logits": "logits",
+        "present_key_names": "present.%d.key",
+        "present_value_names": "present.%d.value"
+      }
+    }
+  },
+  "search": { "do_sample": false, "max_length": 16 }
+})";
+  }
+
+  // Unsupported setups are rejected before scheduling.
+  {
+    auto slide_inputs_model = CreateModel(GetOrtEnv(), pkg.path.string().c_str());
+    slide_inputs_model->config_->model.decoder.sliding_window->slide_inputs = true;
+    EXPECT_THROW(Engine{slide_inputs_model}, std::runtime_error);
+
+    auto short_ctx_model = CreateModel(GetOrtEnv(), pkg.path.string().c_str());
+    short_ctx_model->config_->model.context_length = 12;
+    EXPECT_THROW(Engine{short_ctx_model}, std::runtime_error);
+
+    auto float_kv_cfg = CreateConfig(
+        GetOrtEnv(), MODEL_PATH "engine/dummy-decoder", nullptr, R"({"model":{"type":"llama"}})");
+    float_kv_cfg->engine.dynamic_batching.reset();
+    float_kv_cfg->model.decoder.sliding_window = Config::Model::Decoder::SlidingWindow{};
+    float_kv_cfg->model.decoder.sliding_window->window_size = 4;
+    float_kv_cfg->model.decoder.sliding_window->slide_inputs = false;
+    float_kv_cfg->model.decoder.sliding_window->slide_key_value_cache = true;
+    auto float_kv_model = CreateModel(GetOrtEnv(), std::move(float_kv_cfg));
+    try {
+      Engine unsupported_engine{float_kv_model};
+      FAIL() << "Expected WindowedKeyValueCache float KV model to be rejected";
+    } catch (const std::runtime_error& err) {
+      EXPECT_NE(std::string(err.what()).find("WindowedKeyValueCache"), std::string::npos)
+          << err.what();
+    }
+  }
+
+  // Provider-managed sliding caches (e.g. NvTensorRtRtx / EpManagedSlidingKeyValueCache, where
+  // slide_key_value_cache is true while UsesNonRewindableWindowedKeyValueCache is false) must
+  // still initialize in static Engine and allocate the provider's sliding KV cache across batches.
+  {
+    class ProviderManagedSlidingDevice final : public DeviceInterface {
+     public:
+      explicit ProviderManagedSlidingDevice(Model& model)
+          : model_{model}, inner_{*model.p_device_kvcache_} {
+        model_.p_device_kvcache_ = this;
+      }
+      ProviderManagedSlidingDevice(const ProviderManagedSlidingDevice&) = delete;
+      ProviderManagedSlidingDevice& operator=(const ProviderManagedSlidingDevice&) = delete;
+      ~ProviderManagedSlidingDevice() { model_.p_device_kvcache_ = &inner_; }
+
+      size_t CreateCount() const { return create_count_; }
+
+      DeviceType GetType() const override { return inner_.GetType(); }
+      void InitOrt(const OrtApi& api, Ort::Allocator& allocator) override {
+        inner_.InitOrt(api, allocator);
+      }
+      Ort::Allocator& GetAllocator() override { return inner_.GetAllocator(); }
+      std::unique_ptr<OrtMemoryInfo> GetMemoryInfo() const override {
+        return inner_.GetMemoryInfo();
+      }
+      std::string GetExecutionProviderName() const override {
+        return inner_.GetExecutionProviderName();
+      }
+      std::shared_ptr<DeviceBuffer> AllocateBase(size_t size) override {
+        return inner_.AllocateBase(size);
+      }
+      std::shared_ptr<DeviceBuffer> WrapMemoryBase(void* memory, size_t size) override {
+        return inner_.WrapMemoryBase(memory, size);
+      }
+      std::unique_ptr<Search> CreateGreedy(const GeneratorParams& params) override {
+        return inner_.CreateGreedy(params);
+      }
+      std::unique_ptr<Search> CreateBeam(const GeneratorParams& params) override {
+        return inner_.CreateBeam(params);
+      }
+      std::unique_ptr<KeyValueCache> CreateKeyValueCache(State& state) override {
+        ++create_count_;
+        return CreateStandardKeyValueCache(state);
+      }
+      int GetWindowedKeyValueCacheSize(const Config::Model::Decoder& decoder,
+                                       const Config::Search& /*search*/,
+                                       int max_length) const override {
+        if (!decoder.sliding_window.has_value() || decoder.sliding_window->window_size <= 0) {
+          return 0;
+        }
+        return std::min(max_length, decoder.sliding_window->window_size);
+      }
+      bool UsesNonRewindableWindowedKeyValueCache(
+          const Config::Model::Decoder& /*decoder*/) const override {
+        return false;
+      }
+      void Synchronize() override { inner_.Synchronize(); }
+
+     private:
+      Model& model_;
+      DeviceInterface& inner_;
+      size_t create_count_{};
+    };
+
+    auto ep_sliding_cfg = CreateConfig(
+        GetOrtEnv(), MODEL_PATH "engine/dummy-decoder", nullptr, R"({"model":{"type":"llama"}})");
+    ep_sliding_cfg->engine.dynamic_batching.reset();
+    ep_sliding_cfg->model.decoder.sliding_window = Config::Model::Decoder::SlidingWindow{};
+    ep_sliding_cfg->model.decoder.sliding_window->window_size = 8;
+    ep_sliding_cfg->model.decoder.sliding_window->slide_inputs = false;
+    ep_sliding_cfg->model.decoder.sliding_window->slide_key_value_cache = true;
+    ep_sliding_cfg->search.past_present_share_buffer = true;
+    auto ep_sliding_model = CreateModel(GetOrtEnv(), std::move(ep_sliding_cfg));
+
+    ProviderManagedSlidingDevice ep_device{*ep_sliding_model};
+    auto ep_engine = std::make_shared<Engine>(ep_sliding_model);
+    EXPECT_EQ(ep_engine->GetCapabilities().configured_max_batch_size, 4u);
+    EXPECT_EQ(ep_engine->GetCapabilities().max_request_length, 0u);
+    EXPECT_EQ(ep_device.CreateCount(), 0u);
+
+    auto req_a = CreateEngineRequest(ep_engine, 32);
+    auto req_b = CreateEngineRequest(ep_engine, 32);
+    req_a->BeginTurn(std::array<int32_t, 3>{2, 3, 4}, std::optional<size_t>{1});
+    req_b->BeginTurn(std::array<int32_t, 2>{5, 6}, std::optional<size_t>{1});
+
+    StaticCacheManager static_cache{ep_sliding_model};
+    std::vector<std::shared_ptr<Request>> batch{req_a, req_b};
+    ASSERT_TRUE(static_cache.CanAllocate(batch));
+    static_cache.Allocate(batch);
+    EXPECT_EQ(ep_device.CreateCount(), 1u);
+    ASSERT_NE(static_cache.Cache(), nullptr);
+    ASSERT_FALSE(static_cache.Cache()->inputs_.empty());
+    ASSERT_FALSE(static_cache.Cache()->outputs_.empty());
+    EXPECT_EQ(static_cache.Cache()->inputs_[0], static_cache.Cache()->outputs_[0]);
+    EXPECT_EQ(static_cache.Cache()->inputs_[0]->GetTensorTypeAndShapeInfo()->GetShape(),
+              (std::vector<int64_t>{2, 2, 8, 4}));
+  }
+
+  // Valid cache-only model: Engine advertises batch_size=1, admits one request at a time when two
+  // requests are queued, and runs a 3-token prompt into 8 KV slots followed by 1-slot decode steps.
+  auto cache_only_model = CreateModel(GetOrtEnv(), pkg.path.string().c_str());
+  auto engine = std::make_shared<Engine>(cache_only_model);
+  EXPECT_EQ(engine->GetCapabilities().configured_max_batch_size, 1u);
+  EXPECT_EQ(engine->GetCapabilities().max_request_length, 16u);
+
+  auto first = CreateEngineRequest(engine, 16);
+  auto second = CreateEngineRequest(engine, 16);
+  first->BeginTurn(std::array<int32_t, 3>{2, 3, 4}, std::optional<size_t>{2});
+  second->BeginTurn(std::array<int32_t, 2>{5, 6}, std::optional<size_t>{2});
+
+  std::vector<int32_t> first_tokens;
+  std::vector<int32_t> second_tokens;
+  while (engine->HasPendingRequests()) {
+    const auto event = RunOne(*engine);
+    ASSERT_NE(event.flags & EngineEventFlagToken, 0u);
+    if (event.request == first) {
+      first_tokens.push_back(event.token);
+    } else if (event.request == second) {
+      second_tokens.push_back(event.token);
+    }
+  }
+
+  EXPECT_TRUE(first->IsTurnComplete());
+  EXPECT_TRUE(second->IsTurnComplete());
+  EXPECT_EQ(first_tokens, (std::vector<int32_t>{7, 7}));
+  EXPECT_EQ(second_tokens, (std::vector<int32_t>{11, 7}));
+}
+
 TEST_F(EngineRunTest, RunDoesNotReturnNullWhenCapacityDefersPendingWork) {
   auto engine = MakeDoublesEngine(model_, /*capacity=*/8, /*forced_token=*/5);
   engine.cache->SetCanAllocate(false);
@@ -2310,6 +2614,38 @@ TEST_F(EngineRunTest, RunDoesNotReturnNullWhenCapacityDefersPendingWork) {
 
   engine.cache->SetCanAllocate(true);
   EXPECT_EQ(RunOne(*engine.engine).request, request);
+}
+
+TEST_F(EngineRunTest, CancelAndCloseAtCapacityPreservesPeer) {
+  const int32_t filler = EosToken(*model_) == 5 ? 6 : 5;
+  auto engine = MakeDoublesEngine(model_, /*capacity=*/2, filler);
+  auto canceled = CreateRequestWithPrompt(engine.engine, Prompt(10));
+  auto peer = CreateRequestWithPrompt(engine.engine, Prompt(20));
+  auto replacement = CreateRequestWithPrompt(engine.engine, Prompt(30));
+
+  std::array<EngineEvent, 2> events;
+  ASSERT_EQ(engine.engine->Run(events), 2u);
+  ASSERT_TRUE(engine.cache->IsResident(canceled));
+  ASSERT_TRUE(engine.cache->IsResident(peer));
+  EXPECT_FALSE(engine.cache->IsResident(replacement));
+
+  ASSERT_TRUE(canceled->Cancel(canceled->CurrentTurnId()));
+  const auto terminal = RunOne(*engine.engine);
+  EXPECT_EQ(terminal.request, canceled);
+  EXPECT_EQ(terminal.flags, EngineEventFlagTurnFinished);
+  EXPECT_EQ(terminal.finish_reason, GenerationFinishReason::Canceled);
+  EXPECT_TRUE(engine.cache->IsResident(canceled));
+  EXPECT_EQ(RunOne(*engine.engine).request, peer);
+  EXPECT_FALSE(engine.cache->IsResident(replacement));
+  const auto peer_length = peer->ProcessedSequenceLength();
+
+  canceled->Close();
+  EXPECT_FALSE(engine.cache->IsResident(canceled));
+  ASSERT_EQ(engine.engine->Run(events), 2u);
+  EXPECT_TRUE(engine.cache->IsResident(replacement));
+  EXPECT_TRUE(engine.cache->IsResident(peer));
+  EXPECT_EQ(peer->ProcessedSequenceLength(), peer_length + 1);
+  EXPECT_EQ(engine.cache->AllocatedCount(), 2u);
 }
 
 TEST_F(EngineRunTest, RetryableExecutionFailureRollsBackAndCanRetry) {
@@ -6193,6 +6529,35 @@ TEST_F(EngineRunTest, CommitPreparationFailureRestoresRequestStateBeforeFatal) {
   EXPECT_EQ(request->CurrentSequenceLength(), sequence_length);
   EXPECT_EQ(request->ProcessedSequenceLength(), 0);
   EXPECT_EQ(engine.cache->AllocatedCount(), 0u);
+  EXPECT_THROW(static_cast<void>(RunOne(*engine.engine)), EngineStepError);
+}
+
+TEST_F(EngineRunTest, PartialReplayPreparationFailureDoesNotPublishTokens) {
+  const int32_t filler = EosToken(*model_) == 5 ? 6 : 5;
+  auto engine = MakeDoublesEngine(model_, /*capacity=*/4, filler);
+  engine.cache->SetMaxDraftTokensPerStep(3);
+  auto request = CreateRequestWithPrompt(engine.engine, Prompt(10));
+  ASSERT_EQ(RunOne(*engine.engine).request, request);
+  const auto before = request->Snapshot();
+  const auto generated = request->TurnGeneratedTokens();
+  const auto commits = engine.cache->reservation_commit_calls;
+
+  request->SetDraftTokens(std::vector<int32_t>{11, 12, 13});
+  engine.executor->SetVerifyRowTokens({11, 12, 21, 22});
+  engine.cache->ThrowPrepareFailureOnce();
+
+  std::array<EngineEvent, 4> events;
+  ASSERT_EQ(engine.engine->Run(events), 1u);
+  EXPECT_EQ(events[0].request, request);
+  EXPECT_EQ(events[0].flags, EngineEventFlagTurnFinished | EngineEventFlagFailed);
+  EXPECT_EQ(events[0].error_code, EngineErrorCode::EngineContractFailure);
+  ASSERT_EQ(engine.cache->prefix_commits.size(), 1u);
+  EXPECT_EQ(engine.cache->prefix_commits[0].step_tokens, 4u);
+  EXPECT_EQ(engine.cache->prefix_commits[0].kept_tokens, 3u);
+  EXPECT_EQ(engine.cache->reservation_commit_calls, commits);
+  EXPECT_EQ(request->CurrentSequenceLength(), before.current_sequence_length);
+  EXPECT_EQ(request->ProcessedSequenceLength(), before.processed_sequence_length);
+  EXPECT_EQ(request->TurnGeneratedTokens(), generated);
   EXPECT_THROW(static_cast<void>(RunOne(*engine.engine)), EngineStepError);
 }
 

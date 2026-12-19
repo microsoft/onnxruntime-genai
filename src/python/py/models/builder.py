@@ -220,6 +220,7 @@ def check_extra_options(
         "enable_cuda_fpa_intb_gemm",
         "exclude_mtp",
         "use_device_allocator_for_initializers",
+        "deferred_state_update",
     ]
 
     for key in bools:
@@ -1000,7 +1001,7 @@ def get_args():
         "-e",
         "--execution_provider",
         required=True,
-        choices=["cpu", "cuda", "dml", "webgpu", "NvTensorRtRtx"],
+        choices=["cpu", "cuda", "dml", "webgpu", "amdgpu", "NvTensorRtRtx"],
         help="Execution provider to target with precision of model (e.g. FP16 CUDA, INT4 CPU, INT4 WebGPU, INT8 WebGPU)",
     )
 
@@ -1177,6 +1178,10 @@ def get_args():
                 state_update_capacity = Number of compact Qwen3.5/3.8 state updates to capture. Default is 0 (disabled).
                     Must be an integer from 0 through 8 and requires use_paged_attention=true. Engine compact
                     replay supports CPU, CUDA, and WebGPU; WebGPU stages partial-acceptance replay through CPU.
+                deferred_state_update = Let the next verify step commit the accepted prefix of the previous step's
+                    compact state updates (pending_state_update / pending_count inputs) instead of a separate
+                    replay pass. Default is false. Requires a nonzero state_update_capacity and the CUDA EP.
+                    A step can defer only when state_update_capacity is at least its draft count plus one.
                 state_window = Configure hybrid Qwen recurrent/conv state history. Default is 0 (disabled).
                     Must be a non-negative integer. For MTP verification, W must be at least num_speculative_tokens + 1.
                     GatedDeltaNet accepts 0 or 2..9. A nonzero window sets state_update_capacity=W-1;
@@ -1196,7 +1201,9 @@ def get_args():
                     prune_lm_head=true, adds a logits_indices input that selects the packed hidden states consumed
                     by generation or draft verification, so the model outputs [num_logits, vocab_size] logits.
                     By default, the model outputs [num_tokens, vocab_size] logits.
-                    Supports CUDA with fp16 or bf16 precision. WebGPU supports fp16 only for causal, full-context
+                    Supports CUDA with fp16 or bf16 precision and AMDGPU HIP with fp16 I/O (including INT4 weights).
+                    AMDGPU exports require compatible PagedAttention and hybrid-state kernels in the EP/runtime.
+                    WebGPU supports fp16 only for causal, full-context
                     attention with zero softcap, FP16 KV caches, and no Q/K normalization inputs; for example,
                     Gemma2's non-zero attention softcap is unsupported. Cannot be combined with exclude_lm_head.
                     exclude_embeds is supported only for complete Qwen3.5/Qwen4-Exp vision composites, exporting a pure CPU lookup

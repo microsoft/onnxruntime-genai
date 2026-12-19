@@ -723,6 +723,31 @@ State::State(const GeneratorParams& params, const Model& model, DeviceInterface*
   }
 }
 
+ValidTokenRange InferPrefillValidTokenRangeFromPadId(const Model& model,
+                                                     DeviceSpan<int32_t>& next_tokens) {
+  const size_t num_tokens = next_tokens.size();
+  const auto& sliding_window = model.config_->model.decoder.sliding_window;
+  const bool slide_inputs = sliding_window.has_value() && sliding_window->slide_inputs;
+  auto tokens_cpu = next_tokens.GetBuffer().p_cpu_ ? next_tokens.CpuSpan() : next_tokens.CopyDeviceToCpu();
+  const int32_t pad_token_id = model.config_->model.pad_token_id;
+  if (slide_inputs && sliding_window->alignment != "left") {
+    size_t begin = 0;
+    while (begin < num_tokens && tokens_cpu[begin] == pad_token_id) {
+      ++begin;
+    }
+    return {begin, num_tokens};
+  }
+
+  size_t end = num_tokens;
+  while (end > 0 && tokens_cpu[end - 1] == pad_token_id) {
+    --end;
+  }
+  if (end > 0 || slide_inputs) {
+    return {0, end};
+  }
+  return {0, num_tokens};
+}
+
 int State::GraphIdForLength(int graph_capture_length, int graph_capture_variant) {
   // Activation is additive: each successful SetActiveAdapter appends one name.
   // Replaying an older adapter set would bypass the new inputs and kernel selection.
@@ -1014,7 +1039,7 @@ void EnsureDeviceOrtInit(DeviceInterface& device, const Config& config) {
   // decode inputs). Devices that offer none leave the defaults in place.
   device.InitDeviceAllocators(user_provider_options, allocator.device_id_);
   allocator.host_accessible_allocator_ = device.GetHostAccessibleAllocator();
-  if (type == DeviceType::WEBGPU) {
+  if (type == DeviceType::WEBGPU || type == DeviceType::AMDGPU) {
     allocator.session_options_ = std::move(session_options);
   }
 }
@@ -1810,6 +1835,7 @@ void Model::CreateSessionOptions() {
   bool kv_cache_entries_added = false;
   if (config_->model.decoder.kv_cache.has_value()) {
     const auto kv_entries = BuildKvCacheFormatSessionEntries(*config_);
+    const auto kind_only_entries = KindOnlyKvCacheLayerFormatEntries(*config_);
     auto& target = config_->model.decoder.session_options.config_entries;
     for (const auto& entry : kv_entries) {
       auto it = std::find_if(target.begin(), target.end(),
@@ -1817,6 +1843,8 @@ void Model::CreateSessionOptions() {
       if (it == target.end()) {
         target.push_back(entry);
         kv_cache_entries_added = true;
+        if (const auto kind_only = kind_only_entries.find(entry.first); kind_only != kind_only_entries.end())
+          kv_cache_kind_only_layer_entries_.insert(*kind_only);
       }
     }
   }
@@ -1910,7 +1938,8 @@ std::unique_ptr<OrtSession> Model::CreateSession(OrtEnv& ort_env, const std::str
       model_filename == config_->model.decoder.filename) {
     SessionInfo decoder_session_info;
     decoder_session_info.Add(*session);
-    ValidateEffectiveKvCacheLayouts(*config_, decoder_session_info);
+    ValidateEffectiveKvCacheLayouts(*config_, decoder_session_info, PagedKeyValueLayerIds(*config_), *session_options,
+                                    kv_cache_kind_only_layer_entries_);
   }
 
   return session;

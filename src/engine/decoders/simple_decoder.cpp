@@ -276,6 +276,7 @@ void SimpleDecoder::Decode(ScheduledRequests& scheduled_requests,
                decoder_state->output_names_.data(),
                decoder_state->outputs_.data(),
                decoder_state->output_names_.size());
+  cache_manager_->OnDecodeComplete();
   decoder_state->DumpOutputs();
 
   if (!target_warmup_reported_ && elastic_coordinator_ &&

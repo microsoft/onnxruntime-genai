@@ -54,7 +54,7 @@ bool BlockDrafterPinsBlockTableWidth(bool capture_enabled, bool windowed, bool p
                                      bool device_selection) noexcept;
 
 bool BlockDrafterCapturesPinnedStep(bool drafts_wanted, size_t num_ctx_rows, size_t block_size,
-                                    size_t served, bool device_selection) noexcept;
+                                    size_t served, bool device_selection, bool padded_batch = false) noexcept;
 
 Tensor& BlockDrafterStepTensor(std::unique_ptr<Tensor>& slot, DeviceInterface* device,
                                ONNXTensorElementDataType type, const std::vector<int64_t>& shape,
@@ -93,6 +93,7 @@ struct BlockDrafterModel : Model {
   std::unique_ptr<State> CreateState(DeviceSpan<int32_t>, const GeneratorParams&) const override;
 
   std::unique_ptr<OrtSession> session_;
+  bool UsesAmdgpuKvCache() const;
   std::shared_ptr<CpuEmbedding> cpu_embedding_;
 };
 
@@ -147,6 +148,7 @@ struct BlockDrafter {
 
   void InitializeSnapshotCache(std::shared_ptr<PrefixSnapshotCache> snapshot_cache);
   void SetElasticSessionKey(const void* session_key);
+  void SetPaddedDecodeSteps(bool padded);
   void NoteDisabled() noexcept;
   void UseTargetBlockTables(size_t target_pool_blocks, const void* target_key = nullptr);
   bool UsesTargetBlockTables() const noexcept { return target_pool_blocks_ != 0; }
@@ -156,7 +158,8 @@ struct BlockDrafter {
 
   static size_t BytesPerBlock(const Config& config, size_t paged_block_size,
                               ONNXTensorElementDataType cache_type);
-  static size_t PoolBlocks(const Config& config, size_t paged_block_size, size_t max_batch_size);
+  static size_t PoolBlocks(const Config& config, size_t paged_block_size, size_t max_batch_size,
+                           bool uses_amdgpu_kv_cache = false);
   static size_t PoolBytes(const Config& config, size_t paged_block_size, size_t pool_blocks,
                           ONNXTensorElementDataType cache_type);
   static size_t FullAttentionPoolBlocks(size_t target_blocks, size_t paged_block_size,
@@ -177,7 +180,8 @@ struct BlockDrafter {
   size_t RejoinContextWindow() const noexcept { return config_.is_dspark ? 0 : context_window_; }
 
   static size_t PrefixCheckpointBytes(const Config& config, size_t paged_block_size,
-                                      ONNXTensorElementDataType cache_type);
+                                      ONNXTensorElementDataType cache_type,
+                                      bool uses_amdgpu_kv_cache = false);
   bool CanCapturePrefix(const Request* request, size_t token_count) const;
   std::shared_ptr<const BlockDrafterPrefixCheckpoint> CapturePrefix(
       const Request* request, size_t token_count,
@@ -218,6 +222,7 @@ struct BlockDrafter {
   bool fixed_single_request_{};
   bool fixed_padding_enabled_{};
   bool cache_usable_{true};
+  bool pad_decode_steps_{};
   struct RequestState {
     std::vector<int32_t> blocks;
     std::vector<int32_t> spill_blocks;
@@ -278,6 +283,7 @@ struct BlockDrafter {
     size_t fixed_binding_generation{};
     size_t fixed_binding_block_cols{};
     std::vector<int32_t> last_block_table_ring;
+    std::vector<std::vector<int32_t>> last_block_table_rings;
     size_t last_block_table_columns{};
   } step_tensors_;
 

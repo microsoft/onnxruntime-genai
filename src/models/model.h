@@ -27,6 +27,8 @@ void Cast(OrtValue& input, std::unique_ptr<OrtValue>& output, DeviceInterface& d
 void CheckResult(extError_t error);
 void EnsureDeviceOrtInit(DeviceInterface& device, const Config& config);
 void ApplyRunOption(OrtRunOptions& run_options, const char* key, const char* value);
+ValidTokenRange InferPrefillValidTokenRangeFromPadId(const Model& model,
+                                                     DeviceSpan<int32_t>& next_tokens);
 void ApplySessionOptionsFromConfig(
     const Config& config,
     const Config::SessionOptions& config_session_options,
@@ -100,6 +102,17 @@ struct State {
   // the state up to date, and StartTurn before it runs the appended tokens. Default no-op.
   virtual void DiscardNextLogits() {}
   virtual void StartTurn() {}
+  virtual bool SupportsExplicitPrefillLengths() const { return false; }
+  virtual void PreparePrefill(std::optional<ValidTokenRange> valid_range = std::nullopt) {
+    prefill_pending_ = true;
+    prefill_valid_range_ = valid_range;
+    prefill_row_valid_lengths_.clear();
+  }
+  virtual void PreparePrefillBatch(std::vector<size_t> row_valid_lengths) {
+    prefill_pending_ = true;
+    prefill_valid_range_.reset();
+    prefill_row_valid_lengths_ = std::move(row_valid_lengths);
+  }
 
   void DumpInputs();
   void DumpOutputs();
@@ -126,6 +139,9 @@ struct State {
            int graph_capture_variant = 0, OrtIoBinding* binding = nullptr);
   int GraphIdForLength(int graph_capture_length, int graph_capture_variant);
   bool first_run_{true};
+  bool prefill_pending_{false};
+  std::optional<ValidTokenRange> prefill_valid_range_{};
+  std::vector<size_t> prefill_row_valid_lengths_{};
 
   std::unique_ptr<OrtRunOptions> run_options_;
 
@@ -246,6 +262,9 @@ struct Model : std::enable_shared_from_this<Model>, LeakChecked<Model>, External
   std::unordered_map<std::string, uint64_t> GetGgufInitializerByteSizes() const;
 
   std::map<std::string, std::unique_ptr<OrtSessionOptions>> pipeline_session_options_;
+  // The `session.kv_cache.layer_format.*` entries GenAI generated (not supplied by the config) for layers matched only
+  // by an override's `kind` rule, with their generated values. See ValidateEffectiveKvCacheLayouts.
+  std::unordered_map<std::string, std::string> kv_cache_kind_only_layer_entries_;
 };
 
 }  // namespace Generators

@@ -14,8 +14,8 @@ class Qwen35TextModel(Model):
     make_l2_normalize = Standard.make_l2_normalize
 
     def validate_gated_delta_net_options(self, state_window, ep):
-        if self.use_paged_attention and ep not in {"cuda", "webgpu"}:
-            raise ValueError("Paged GatedDeltaNet exports require the CUDA or WebGPU execution provider")
+        if self.use_paged_attention and ep not in {"cuda", "webgpu", "amdgpu"}:
+            raise ValueError("Paged GatedDeltaNet exports require the CUDA, WebGPU or AMDGPU execution provider")
         if ep == "webgpu":
             supported_dtypes = (
                 (ir.DataType.FLOAT16,) if self.use_paged_attention else (ir.DataType.FLOAT16, ir.DataType.FLOAT)
@@ -31,8 +31,24 @@ class Qwen35TextModel(Model):
             raise ValueError("GatedDeltaNet state_window must not exceed 9 (state_update_capacity <= 8)")
         if state_window and self.context_length_attrs["state_update_capacity"] not in (0, state_window - 1):
             raise ValueError("state_update_capacity must equal state_window - 1 when both are specified")
-        if ep not in {"cuda", "webgpu"} and self.context_length_attrs["state_update_capacity"]:
-            raise ValueError("Compact recurrent state capture requires the CUDA or WebGPU execution provider")
+        effective_capacity = self.context_length_attrs["state_update_capacity"]
+        if state_window and ep in {"cuda", "webgpu", "amdgpu"}:
+            effective_capacity = state_window - 1
+        if ep not in {"cuda", "webgpu", "amdgpu"} and self.context_length_attrs["state_update_capacity"]:
+            raise ValueError("Compact recurrent state capture requires the CUDA, WebGPU or AMDGPU execution provider")
+        if ep == "amdgpu":
+            if effective_capacity and not self.use_paged_attention:
+                raise ValueError("AMDGPU compact recurrent state capture requires paged attention")
+            if effective_capacity > 7:
+                raise ValueError("AMDGPU compact state_update_capacity must not exceed 7")
+            if self.use_paged_attention and (
+                self.linear_key_head_dim != 128
+                or self.linear_value_head_dim != 128
+                or self.linear_num_key_heads <= 0
+                or self.linear_num_value_heads <= 0
+                or self.linear_num_value_heads % self.linear_num_key_heads != 0
+            ):
+                raise ValueError("AMDGPU packed GatedDeltaNet requires head widths of 128 and evenly grouped heads")
 
     def __init__(self, config, io_dtype, onnx_dtype, ep, cache_dir, extra_options):
         if "linear_attn_op" in extra_options:
@@ -66,7 +82,7 @@ class Qwen35TextModel(Model):
             self.context_length_attrs["state_window"],
             self.ep,
         )
-        if self.context_length_attrs["state_window"] and self.ep in {"cuda", "webgpu"}:
+        if self.context_length_attrs["state_window"] and self.ep in {"cuda", "webgpu", "amdgpu"}:
             self.context_length_attrs["state_update_capacity"] = self.context_length_attrs["state_window"] - 1
 
         if self.use_paged_attention:
@@ -80,7 +96,7 @@ class Qwen35TextModel(Model):
             self.linear_value_head_dim,
             self.linear_key_head_dim,
         ]
-        if self.ep in {"cuda", "webgpu"}:
+        if self.ep in {"cuda", "webgpu"} or (self.ep == "amdgpu" and self.use_paged_attention):
             self.input_types["past.recurrent"] = ir.DataType.FLOAT
             self.input_shapes["past.recurrent"] = recurrent_shape
             self.output_types["present.recurrent"] = ir.DataType.FLOAT
@@ -88,6 +104,8 @@ class Qwen35TextModel(Model):
 
         capacity = self.context_length_attrs["state_update_capacity"]
         if not capacity:
+            if self.context_length_attrs.get("deferred_state_update", False):
+                raise ValueError("deferred_state_update requires a nonzero state_update_capacity")
             return
 
         self.input_names["state_update.capture_count"] = "state_update_capture_count"
@@ -115,6 +133,22 @@ class Qwen35TextModel(Model):
         }
         self.output_types["state_update.recurrent_capsule"] = ir.DataType.FLOAT
         self.output_shapes["state_update.recurrent_capsule"] = ["batch_size", capsule_width]
+
+        if not self.context_length_attrs.get("deferred_state_update", False):
+            return
+        if self.ep != "cuda" or not self.use_paged_attention:
+            raise ValueError("deferred_state_update requires the CUDA EP and use_paged_attention=true")
+        # Deferred commit: each verify step first applies the accepted prefix of the previous step's captured
+        # transitions (fed back as past_state_update.*) to the stored state, so no separate replay pass runs.
+        self.input_names["state_update.pending_count"] = "state_update_pending_count"
+        self.input_types["state_update.pending_count"] = ir.DataType.INT32
+        self.input_shapes["state_update.pending_count"] = ["batch_size"]
+        for key in ("conv_value", "recurrent_capsule"):
+            self.input_names[f"past_state_update.{key}"] = {
+                layer_id: f"past_{name}" for layer_id, name in self.output_names[f"state_update.{key}"].items()
+            }
+            self.input_types[f"past_state_update.{key}"] = self.output_types[f"state_update.{key}"]
+            self.input_shapes[f"past_state_update.{key}"] = self.output_shapes[f"state_update.{key}"]
 
     def make_inputs_and_outputs(self):
         # Qwen-3.5 uses 3D position_ids
@@ -391,6 +425,7 @@ class Qwen35TextModel(Model):
             "state_update_capture_count": self.input_names["state_update.capture_count"],
             "state_update_value": self.output_names["state_update.conv_value"][layer_id],
             "state_update_value_shape": self.output_shapes["state_update.conv_value"],
+            **self.make_pending_state_update_kwargs("conv_value", layer_id),
         }
 
     def make_recurrent_state_update_kwargs(self, layer_id):
@@ -404,6 +439,16 @@ class Qwen35TextModel(Model):
             "state_update_active": self.input_names["state_update.active"],
             "state_update_capsule": self.output_names["state_update.recurrent_capsule"][layer_id],
             "state_update_capsule_shape": self.output_shapes["state_update.recurrent_capsule"],
+            **self.make_pending_state_update_kwargs("recurrent_capsule", layer_id),
+        }
+
+    def make_pending_state_update_kwargs(self, key, layer_id):
+        """Deferred-commit inputs for this layer, or nothing when deferred_state_update is off."""
+        if "state_update.pending_count" not in self.input_names:
+            return {}
+        return {
+            "pending_state_update": self.input_names[f"past_state_update.{key}"][layer_id],
+            "state_update_pending_count": self.input_names["state_update.pending_count"],
         }
 
     def make_gated_delta_net_layer(self, layer_id, linear_attn, conv_output, b_name, a_name):

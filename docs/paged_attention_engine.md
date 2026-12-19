@@ -129,6 +129,13 @@ request fits below the previously mapped block count. Target and DSpark pools bo
 before reusing that count. Failed mapping cleanup is fatal, not retryable capacity pressure:
 the pool retains each allocation's handle and mapped/unmapped cleanup phase until release
 succeeds. Teardown can retry a handle release without unmapping its address twice.
+When cleanup fails, the Engine stops using that pool: later growth, tail pins, and resets
+throw instead of mapping more pages, so the Engine must be closed. Closing the Engine retries
+the release; any pages the driver still refuses to unmap keep the elastic reclaim target in
+effect for the lifetime of the device's coordinator, because that VRAM is still in use.
+A pool's pinned reclaim requirement and the floor retained for abandoned pages can cover
+different allocations, so while both exist the coordinator keeps the current reclaim target
+instead of lowering it to the larger of the two.
 
 Elastic reclaim-floor reductions and pool removal take the same device-wide lease as mapping,
 so expert memory cannot expand into memory another pool is still mapping. Target-empty
@@ -1251,6 +1258,11 @@ Reservation is all-or-nothing. If all planned blocks cannot be reserved, the eng
 
 The fixed sub-reservation, when present, admits the same rows in the same order. A request that already owns a committed fixed slot keeps it; every other request is admitted provisionally into a free slot. After resource selection and token-budget assignment, an all-resident batch is ordered by fixed slot before packed offsets are calculated. When those slots form a contiguous interval, the pool normalizes any minority bank rows to a canonical active bank, then binds that bank interval directly as model input and the corresponding inactive-bank interval as model output. New admissions and fragmented intervals retain the gather/output staging fallback. Free slots have no visible bank, so admission aligns their bank selector with a coherent resident cohort; this prevents stale parity from a previous owner from unnecessarily disabling the next direct reservation.
 
+AMDGPU uses the staged fixed-state path with synchronous ORT tensor copies and
+synchronous Engine runs. It does not enable offset tensor views or compact
+state-update replay. AMDGPU logits are bound to CPU memory for conversion and
+sampling, rather than to the host-accessible input allocator.
+
 Physical execution ordering does not change event ordering. Each row retains its logical scheduler
 rank, and the Engine restores that order when it publishes the transaction's events after commit.
 
@@ -1338,7 +1350,7 @@ For eligible decode shapes, the decoder may capture or replay a CUDA graph. Pref
 
 ### 10. Select logits and stage next tokens
 
-`VarlenDecoderIO::ProcessLogits()` uses each plan entry's `logits_row_index` to return one vocabulary-sized logits span per request.
+`VarlenDecoderIO::ProcessLogits()` uses each plan entry's `logits_row_index` to return one vocabulary-sized logits span per request. When `model.decoder.allow_zero_selected_logits` is enabled for a single-request eager intermediate prefill chunk (see [Prefill](#prefill)), it binds zero `logits_indices` rows and returns an empty placeholder span because incomplete prefill chunks are never sampled.
 
 `ScheduledRequests::GenerateNextTokensForTransaction()` then:
 
@@ -2028,7 +2040,7 @@ dynamic or mismatched non-batch axes, and dtype mismatches. Every dtype and
 per-request row size is derived from that validated geometry, and state is
 allocated with the model state-device allocator. Devices are admitted only when
 they provide the allocation, fill, ranged-copy, tensor-binding, and synchronization
-semantics needed to publish state transactionally. CPU, CUDA, and WebGPU satisfy
+semantics needed to publish state transactionally. CPU, CUDA, WebGPU, and AMDGPU satisfy
 that contract. CPU and CUDA bind offset tensor views directly; WebGPU uses staging
 bindings. Compact partial-acceptance replay is device-native on CUDA. WebGPU's
 `ReplayStateUpdates` processes descriptors in their supplied order: FP32
@@ -2043,6 +2055,23 @@ propagate without retrying on CPU. Consecutive CPU-fallback descriptors share on
 host mirror per backing, observe earlier writes, and upload each modified backing
 once, preserving untouched rows and bytes. Those mirrors are uploaded before a GPU
 descriptor runs and refreshed after it, so mixed replay preserves device ordering.
+
+AMDGPU compact capture/replay supports FP32 GatedDeltaNet state with key/value
+width 128 and capture capacity up to 7. Its private helper session invokes
+HIP EP's `com.amd::GatedDeltaNetStateReplay`; convolution, snapshot and indexer
+descriptors share the ordered CPU-staging helper. The GPU operator validates
+metadata before writing and preserves untouched destination backing elements.
+The helper reuses the actual allocator memory information and retains its
+allocator-initialization provider options. ORT 1.31's Model Editor path does not
+load the plugin schema, so this helper uses an embedded one-node serialized
+ONNX graph through the ordinary session-loading API. Errors propagate rather
+than silently retrying on CPU.
+
+AMDGPU's DFlash2 ring also reserves history for the discarded ingest-query rows
+computed by the HIP attention kernel, not just the trailing query block.
+Pool sizing and per-request ring sizing use the same calculation, including
+prefix-checkpoint accounting. For window 2048, query block 8 and page size 256,
+this requires 18 pages per request instead of the trailing-query-only 10.
 
 The replay invocation remains private to the WebGPU device interface.
 The device owns its lazily created helper session, cloned from the fully configured
@@ -2201,6 +2230,34 @@ which never runs the first.
 Admitting a new prefill still reserves blocks for its whole prompt. Only the
 executed contribution advances committed slots. This prevents another request
 from taking the capacity needed to finish an admitted partial prefill.
+
+**Zero-row intermediate prefill logits (`model.decoder.allow_zero_selected_logits`).**
+`model.decoder.allow_zero_selected_logits` defaults to `false` (and is always
+cleared to `false` on projected MTP heads). Dynamic ONNX dimensions on
+`model.decoder.inputs.logits_indices` (`[num_selected]`) and `logits`
+(`[num_selected, vocab_size]`) do not by themselves prove that an exported graph
+and its target execution provider support a zero-row LM head: downstream gather,
+normalization, matmul, or EP lowering paths can reject zero-sized tensors or
+alter side-effecting state updates. When explicitly set to `true`,
+`VarlenDecoderIO` binds zero rows on `logits_indices` — skipping the vocabulary
+projection while still updating KV and fixed states — only when all of the
+following hold:
+
+- The decoder graph uses selected logits (`model.decoder.inputs.logits_indices`)
+  with a dynamic 1D `logits_indices` shape and a dynamic 2D `logits` row
+  dimension.
+- The step executes eagerly (not CUDA graph capture/replay) with CPU model
+  inputs (`DeviceType::CPU`).
+- The batch contains a single non-speculative request running an incomplete
+  prefill chunk (`is_prefill`, `draft_token_count == 0`, and `!IsChunkComplete()`).
+  Final prefill chunks, decode steps, and multi-request/mixed batches still
+  project selected logits normally.
+
+Before enabling `allow_zero_selected_logits` in a model package, packagers
+should run a multi-chunk prefill on the target execution provider(s) with the
+flag set to `false` and `true` and verify that both the final prefill chunk's
+logits and the resulting committed KV and fixed/recurrent state match without
+shape or kernel errors.
 
 ### Decode
 

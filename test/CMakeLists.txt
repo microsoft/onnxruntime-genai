@@ -388,6 +388,12 @@ target_link_libraries(engine_unit_tests PRIVATE
 # The shared library stages the ORT runtime (and CUDA add-on) next to itself; depend on it so those
 # are present in engine_unit_tests' output directory at run time.
 add_dependencies(engine_unit_tests onnxruntime-genai)
+if(USE_CUDA AND CMAKE_CUDA_COMPILER AND ENABLE_CUDA_KERNEL_TESTS)
+  target_compile_definitions(engine_unit_tests PRIVATE ORTGENAI_TEST_CUDA_GRAPHS=1)
+  target_include_directories(engine_unit_tests PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+  target_link_libraries(engine_unit_tests PRIVATE cudart)
+  set_target_properties(engine_unit_tests PROPERTIES LINKER_LANGUAGE CUDA)
+endif()
 set(CUSTOM_OPS_TEST_LIB_DIR "${CMAKE_CURRENT_BINARY_DIR}/custom_ops_test_libs")
 foreach(custom_ops_test_tag IN ITEMS first second)
   set(custom_ops_test_target "custom_ops_test_${custom_ops_test_tag}")
