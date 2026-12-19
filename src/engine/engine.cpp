@@ -1630,6 +1630,13 @@ void Engine::ValidateOwnerThread() const {
   }
 }
 
+void Engine::ValidateRunAllowed() const {
+  ValidateOwnerThread();
+  if (delivering_deferred_warnings_) {
+    throw std::logic_error("Engine::Run cannot be called from a log callback invoked by Engine::Run.");
+  }
+}
+
 std::shared_ptr<Request> Engine::CreateRequest(const RequestOptions& options) {
   ValidateOwnerThread();
   CompleteNonresidentClosedRequests();
@@ -2251,25 +2258,41 @@ void Engine::ValidateRequestCanContinue(
       restore_error);
 }
 
-size_t Engine::Run(std::span<EngineEvent> events) {
-  ValidateOwnerThread();
+size_t Engine::Run(std::span<EngineEvent> events, size_t* published_count) {
+  ValidateRunAllowed();
+  // Every successful return publishes its count, before deferred warnings reach log callbacks.
+  const auto publish = [published_count](size_t count) {
+    if (published_count) {
+      *published_count = count;
+    }
+    return count;
+  };
   if (events.empty()) {
     if (health_ == EngineHealth::Unhealthy) {
       std::rethrow_exception(fatal_error_);
     }
-    return 0;
+    return publish(0);
   }
+  // Deferred warnings wait until the queue is empty: a callback that exits the thread would strand
+  // queued events that only this Engine's owner thread can drain.
+  const auto drain = [&] {
+    const size_t count = publish(DrainPendingEvents(events));
+    DeliverDeferredWarnings();
+    return count;
+  };
   CompleteNonresidentClosedRequests();
+  bool drain_backlog = false;
   try {
     ReclaimAbandonedRequests();
   } catch (const EngineStepError&) {
-    if (pending_event_index_ < pending_events_.size()) {
-      return DrainPendingEvents(events);
+    if (pending_event_index_ == pending_events_.size()) {
+      throw;
     }
-    throw;
+    // Drain outside the handler so a warning callback never runs inside it.
+    drain_backlog = true;
   }
-  if (pending_event_index_ < pending_events_.size()) {
-    return DrainPendingEvents(events);
+  if (drain_backlog || pending_event_index_ < pending_events_.size()) {
+    return drain();
   }
   if (health_ == EngineHealth::Unhealthy) {
     std::rethrow_exception(fatal_error_);
@@ -2286,7 +2309,26 @@ size_t Engine::Run(std::span<EngineEvent> events) {
           error, std::current_exception()));
     }
   }
-  return DrainPendingEvents(events);
+  return drain();
+}
+
+void Engine::DeliverDeferredWarnings() {
+  if (dflash2_drafter_ && dflash2_drafter_->TakeUnreadableGammaObservation()) {
+    dflash2_gamma_warning_pending_ = true;
+  }
+  if (!dflash2_gamma_warning_pending_ || pending_event_index_ < pending_events_.size() ||
+      !g_log.enabled || !g_log.warning) {
+    return;
+  }
+  dflash2_gamma_warning_pending_ = false;
+  // The step has committed and its events are published to the caller, so a callback that exits
+  // the thread loses nothing. A nested Run could reuse that buffer or drain later events, so reject it.
+  struct Delivering {
+    bool& active;
+    explicit Delivering(bool& flag) : active{flag} { active = true; }
+    ~Delivering() { active = false; }
+  } delivering{delivering_deferred_warnings_};
+  Dflash2Drafter::LogUnreadableGammaWarning();
 }
 
 void Engine::RunStatic() {
@@ -2559,6 +2601,21 @@ void Engine::RunDynamic() {
       }
     };
 
+    const bool is_dspark = model_->config_->model.dflash2.is_dspark;
+    size_t adaptive_verify_context = 0;
+    if (dflash2_drafter_ && !dflash2_disabled_ && !is_dspark && step_plan_.requests.size() == 1) {
+      const auto& entry = step_plan_.requests.front();
+      if (!entry.is_prefill && entry.draft_token_count > 0 &&
+          entry.unprocessed_token_count == 1 + entry.draft_token_count) {
+        const auto proposal = dflash2_drafter_->LastAdaptiveProposal(entry.request.get());
+        // Match the previous choice, not the length after this step accepts drafts.
+        // The processed cursor excludes both the anchor and speculative rows.
+        if (proposal.draft_width == entry.draft_token_count &&
+            proposal.context_length == 1 + static_cast<size_t>(entry.request->ProcessedSequenceLength())) {
+          adaptive_verify_context = proposal.context_length;
+        }
+      }
+    }
     const auto step_wall_t0 = std::chrono::steady_clock::now();
     try {
       // Sampling mutates each request's Search state. Checkpoint it before the model run so failures
@@ -2827,12 +2884,37 @@ void Engine::RunDynamic() {
           try {
             PublishDflash2PrefixCheckpoints();
             dflash2_consecutive_failures_ = 0;
-            // Sampled proposals and truncated tails do not measure steady adaptive greedy costs.
-            if (dflash2_feeds_.size() == 1 && dflash2_feeds_[0].adaptive_draft_width &&
-                !step_plan_.requests[0].is_prefill) {
-              const float step_ms =
-                  std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - step_wall_t0).count();
-              dflash2_drafter_->RecordVerifyStepLatency(step_plan_.requests[0].unprocessed_token_count, step_ms);
+            if (dflash2_feeds_.size() == 1 && dflash2_feeds_[0].adaptive_draft_width) {
+              const auto& entry = step_plan_.requests.front();
+              const auto step_ms = [&] {
+                return std::chrono::duration<float, std::milli>(
+                           std::chrono::steady_clock::now() - step_wall_t0)
+                    .count();
+              };
+              if (is_dspark) {
+                if (!entry.is_prefill) {
+                  dflash2_drafter_->RecordDsparkVerifyStepLatency(entry.unprocessed_token_count, step_ms());
+                }
+              } else if (!dflash2_drafts_.front().empty()) {
+                const auto proposal = dflash2_drafter_->LastAdaptiveProposal(entry.request.get());
+                // Count published choices even when the step is not a steady-state timing sample.
+                switch (proposal.draft_width) {
+                  case 2:
+                    ++speculative_stats_.dflash2_adaptive_width_2;
+                    break;
+                  case 4:
+                    ++speculative_stats_.dflash2_adaptive_width_4;
+                    break;
+                  case 7:
+                    ++speculative_stats_.dflash2_adaptive_width_7;
+                    break;
+                }
+                if (adaptive_verify_context != 0 && proposal.draft_width != 0) {
+                  dflash2_drafter_->RecordDflash2VerifyStepLatency(
+                      entry.unprocessed_token_count, step_ms(), adaptive_verify_context, proposal.context_length,
+                      context.target_graph_warmup || dflash2_drafter_->LastRunWasGraphWarmup());
+                }
+              }
             }
           } catch (...) {
             handle_dflash2_error(std::current_exception());

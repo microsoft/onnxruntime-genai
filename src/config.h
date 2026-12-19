@@ -1190,6 +1190,8 @@ void WarnOnClampedDraftWidth(const Config& config);
 // "CUDAExecutionProvider") to the canonical dispatch-table name; unknown names pass through.
 std::string_view NormalizeProviderName(std::string_view name);
 bool IsGraphCaptureEnabled(const Config::SessionOptions& session_options);
+// A conservative count of successful runs per annotation to exclude from steady-state timing.
+size_t GraphTimingWarmupRuns(const Config::SessionOptions& session_options);
 // Makes the cuda provider option enable_cuda_graph follow the last ep.cuda.enable_cuda_graph config entry, the value
 // IsGraphCaptureEnabled honors. The provider-bridge CUDA EP reads only the provider option, and only when it is
 // appended. Returns true if an option changed.

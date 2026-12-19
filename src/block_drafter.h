@@ -10,6 +10,7 @@
 #include <functional>
 #include <memory>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "block_drafter_staging.h"
@@ -23,6 +24,10 @@
 #include "models/model.h"
 
 namespace Generators {
+
+namespace test {
+struct BlockDrafterTestAccess;
+}
 
 struct Request;
 struct Block;
@@ -228,11 +233,26 @@ struct BlockDrafter {
   int LastGraphAnnotationId() const noexcept { return last_graph_annotation_id_; }
   size_t CapturedGraphCount() const noexcept { return graph_ids_.size(); }
 
-  void RecordVerifyStepLatency(size_t verify_tokens, float step_ms) noexcept;
+  struct AdaptiveProposal {
+    size_t context_length{};  // Processed tokens plus the anchor, excluding draft tokens.
+    size_t draft_width{};
+  };
+  AdaptiveProposal LastAdaptiveProposal(const Request* request) const noexcept;
+  bool LastRunWasGraphWarmup() const noexcept { return last_run_was_graph_warmup_; }
+  void RecordDsparkVerifyStepLatency(size_t verify_tokens, float step_ms) noexcept;
+  void RecordDflash2VerifyStepLatency(size_t verify_tokens, float step_ms, size_t verify_context_length,
+                                      size_t next_context_length, bool graph_warmup) noexcept;
   static bool IsAdaptiveDraftEnabled(const Config::Model::Dflash2& config, size_t request_count,
                                      bool greedy, size_t max_draft_tokens) noexcept;
+  // Proposals run inside the Engine's catch-all step handlers, so they only record that the
+  // ORTGENAI_DFLASH2_ADAPTIVE_GAMMA override could not be read. The owning Engine takes the
+  // observation and logs it with LogUnreadableGammaWarning() after the step.
+  bool TakeUnreadableGammaObservation() noexcept { return std::exchange(gamma_unreadable_observed_, false); }
+  // Logs the unreadable-override warning at most once per process.
+  static void LogUnreadableGammaWarning();
   static size_t SelectAdaptiveDraftWidth(std::span<const float> step_conf, bool is_dspark,
-                                         const std::array<float, 3>& cost_ratio) noexcept;
+                                         const std::array<float, 3>& cost_ratio,
+                                         size_t context_length, float dflash2_gamma_override = 0.0f) noexcept;
 
   void Release(const Request* request);
   // Forgets every request and resets the cache. Throws if the cache could not be returned to a known
@@ -241,15 +261,18 @@ struct BlockDrafter {
   bool CacheUsable() const noexcept { return cache_usable_; }
 
  private:
+  friend struct test::BlockDrafterTestAccess;
   bool fixed_single_request_{};
   bool fixed_padding_enabled_{};
   bool cache_usable_{true};
+  bool gamma_unreadable_observed_{};
   bool pad_decode_steps_{};
   struct RequestState {
     std::vector<int32_t> blocks;
     std::vector<int32_t> spill_blocks;
     size_t cached_positions{};
     size_t context_start{};
+    AdaptiveProposal adaptive_proposal;
   };
 
   bool HasContext(const RequestState& state, size_t end_position) const noexcept;
@@ -313,6 +336,7 @@ struct BlockDrafter {
   bool graph_capture_enabled_{};
   bool pin_block_table_width_{false};
   int last_graph_annotation_id_{-1};
+  bool last_run_was_graph_warmup_{};
   GraphAnnotationIds graph_ids_;
   size_t buffer_generation_{};
   std::vector<int32_t> free_blocks_;
@@ -321,8 +345,10 @@ struct BlockDrafter {
 
   BlockDrafterHostStaging staging_;
   std::unique_ptr<OrtRunOptions> run_options_;
-  std::array<float, 3> adaptive_bucket_ema_ms_{};
-  std::array<uint32_t, 3> adaptive_bucket_obs_{};
+  // DFlash2 separates contexts; DSpark keeps its original shared costs and per-width warmup.
+  std::array<std::array<float, 3>, 2> adaptive_verify_ema_ms_{};
+  std::array<uint8_t, 3> dspark_verify_warmup_{};
+  std::array<float, 3> AdaptiveVerifyCosts(size_t context_length) const noexcept;
 };
 
 // DSpark block-drafter type aliases over the shared BlockDrafter runtime.
