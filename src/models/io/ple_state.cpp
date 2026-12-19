@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 #include "generator/generators.h"
+#include "models/io/kv_cache.h"
 #include "models/io/ple_state.h"
 #include <algorithm>
 
@@ -9,12 +10,7 @@ namespace Generators {
 namespace {
 
 std::string ComposePleName(const std::string& name_template, int layer_index) {
-  constexpr size_t buffer_size = 128;
-  char name[buffer_size];
-  const int length = snprintf(name, buffer_size, name_template.c_str(), layer_index);
-  if (length < 0 || static_cast<size_t>(length) >= buffer_size)
-    throw std::runtime_error("Unable to compose PLE state name from template " + name_template);
-  return name;
+  return ComposeKeyValueName(name_template, layer_index, 128, "PLE state name");
 }
 
 void FixAndValidateBatchDimension(
@@ -37,19 +33,12 @@ void FixAndValidateBatchDimension(
 PleState::PleState(State& state) : state_{state} {
   const auto& inputs = model_.config_->model.decoder.inputs;
   const auto& outputs = model_.config_->model.decoder.outputs;
-  const auto placeholder = inputs.past_ple_token_names.find("%d");
-  if (placeholder == std::string::npos) return;
-
-  const auto prefix = inputs.past_ple_token_names.substr(0, placeholder);
-  const auto suffix = inputs.past_ple_token_names.substr(placeholder + 2);
-  for (const auto& name : model_.session_info_.GetInputNames()) {
-    if (name.size() > prefix.size() + suffix.size() &&
-        name.compare(0, prefix.size(), prefix) == 0 &&
-        name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0) {
-      layer_indices_.push_back(std::stoi(name.substr(prefix.size(), name.size() - prefix.size() - suffix.size())));
-    }
-  }
-  std::sort(layer_indices_.begin(), layer_indices_.end());
+  ValidateIndexedNameTemplate(inputs.past_ple_token_names, "PLE state name");
+  ValidateIndexedNameTemplate(inputs.past_ple_conv_names, "PLE state name");
+  ValidateIndexedNameTemplate(outputs.present_ple_token_names, "PLE state name");
+  ValidateIndexedNameTemplate(outputs.present_ple_conv_names, "PLE state name");
+  layer_indices_ = DiscoverIndexedNameLayers(
+      inputs.past_ple_token_names, model_.session_info_.GetInputNames(), "PLE state name");
   if (layer_indices_.empty()) return;
   if (model_.config_->model.decoder.ple_token_pad_id < 0)
     throw std::runtime_error("PleState requires model.decoder.ple_token_pad_id");

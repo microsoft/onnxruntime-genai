@@ -11,38 +11,21 @@
 namespace Generators {
 
 std::string ComposeCacheName(const std::string& template_string, int index) {
-  constexpr int32_t CacheNameLength = 64;
-  char cache_name[CacheNameLength];
-  if (auto length = snprintf(cache_name, std::size(cache_name), template_string.c_str(), index);
-      length < 0 || length >= CacheNameLength) {
-    throw std::runtime_error("Unable to compose cache name from the provided template " + template_string +
-                             ". This could be either due to an encoding error or the name being too long.");
-  }
-  return std::string(cache_name);
+  return ComposeKeyValueName(template_string, index, 64, "cache name");
 }
 
 RecurrentState::RecurrentState(State& state, bool graph_capture_variants_supported)
     : state_{state} {
-  // Discover recurrent layer indices by scanning all session input names
-  const auto& past_recurrent_template = model_.config_->model.decoder.inputs.past_recurrent_names;
-  const auto placeholder_pos = past_recurrent_template.find("%d");
-  if (placeholder_pos == std::string::npos) return;
-
-  const auto prefix = past_recurrent_template.substr(0, placeholder_pos);
-  const auto suffix = past_recurrent_template.substr(placeholder_pos + 2);
-
-  for (const auto& name : model_.session_info_.GetInputNames()) {
-    // Try to match against the recurrent state template (e.g. "past.%d.recurrent")
-    // Extract the layer index from names that match
-    if (name.size() > prefix.size() + suffix.size() &&
-        name.compare(0, prefix.size(), prefix) == 0 &&
-        name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0) {
-      auto idx_str = name.substr(prefix.size(), name.size() - prefix.size() - suffix.size());
-      int idx = std::stoi(idx_str);
-      layer_indices_.push_back(idx);
-    }
-  }
-  std::sort(layer_indices_.begin(), layer_indices_.end());
+  const auto& inputs = model_.config_->model.decoder.inputs;
+  const auto& outputs = model_.config_->model.decoder.outputs;
+  ValidateIndexedNameTemplate(inputs.past_recurrent_names, "cache name");
+  ValidateIndexedNameTemplate(inputs.past_conv_names, "cache name");
+  ValidateIndexedNameTemplate(outputs.present_conv_names, "cache name");
+  ValidateIndexedNameTemplate(outputs.present_recurrent_names, "cache name");
+  ValidateIndexedNameTemplate(outputs.state_update_recurrent_capsule_names, "cache name");
+  // Discover recurrent layer indices by scanning all session input names (e.g. "past.%d.recurrent")
+  layer_indices_ = DiscoverIndexedNameLayers(
+      inputs.past_recurrent_names, model_.session_info_.GetInputNames(), "cache name");
 
   if (layer_indices_.empty()) return;
 

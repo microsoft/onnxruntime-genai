@@ -5,7 +5,10 @@
 #pragma once
 
 #include "../model.h"
+#include <string>
+#include <string_view>
 #include <type_traits>
+#include <vector>
 
 namespace Generators {
 
@@ -81,7 +84,20 @@ struct KeyValueCache {
   }
 };
 
-std::string ComposeKeyValueName(const std::string& template_string, int index);
+// Indexed name templates accept literal text, "%%", and at most one integer conversion
+// ("%d" or "%i", optionally with a '0' flag and a field width). Any other conversion and
+// embedded NUL characters are rejected.
+std::string ComposeKeyValueName(const std::string& template_string, int index,
+                                size_t max_length = 64,
+                                std::string_view name_kind = "key value name");
+
+// Throws if a configured template is malformed. An empty template is valid because it disables the state.
+void ValidateIndexedNameTemplate(std::string_view template_string, std::string_view name_kind);
+
+// Validates the template before returning the sorted layer indices whose composed name appears in names.
+std::vector<int> DiscoverIndexedNameLayers(std::string_view template_string,
+                                           const std::vector<std::string>& names,
+                                           std::string_view name_kind);
 
 // Pipeline stages may use different EPs, so their KV policy cannot come from the top-level device.
 bool CanUseTopLevelDeviceKeyValueCachePolicy(const Model& model);
