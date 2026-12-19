@@ -1103,6 +1103,28 @@ The effective draft limit is also at most `state_update_capacity - 1` for fixed-
 and at most the paged KV per-request query limit minus one when that limit is nonzero. Both
 limits count the mandatory anchor in the target query.
 
+To qualify greedy parity on a Qwen3.8-27B INT4 UBTree export, set
+`ORTGENAI_UBTREE_CUDA_MODEL` to the package directory and run
+`python -m pytest test/python/test_onnxruntime_genai_hybrid_engine.py -k ubtree_cuda`.
+The test uses the same decoder with and without the drafter, for one and four
+requests and with CUDA graph capture off and on. If it diverges, rerun with
+`ORT_GENAI_TRACE_SPECULATIVE=1` and `pytest -s`. Compare `ubtree_target_row`
+records at the same absolute `position` after the matching prefix. `node=-1`
+denotes a linear row; `node>=0` is the packed verifier node. The logits and
+`past` fields show whether the difference appears within a verification step
+or on the next step after committing the accepted path.
+
+Report same-weight prefill separately from decode throughput. Run the Engine
+benchmark's `long_prefill` scenario at `prompt_length_k=32`, `concurrency=1`
+and `generation_tokens=1` for exports from the same target checkpoint, with
+identical quantization and session settings, differing only in the tree
+input. Disable the drafter and `engine.dynamic_batching.prefix_caching` in
+both benchmark configurations. Compare the actual prompt lengths, generated
+token IDs, and median TTFT rather than comparing full request times. The
+tree-enabled graph still feeds `tree_parent_ids` on linear steps; CUDA builds
+of ORT that select GatedDeltaNet's tree kernel by input presence will use that
+kernel even for prefill-only batches in this comparison.
+
 With CUDA GatedDeltaNet kernels that select tree mode whenever `tree_parent_ids` is bound,
 tree-enabled hybrid targets use sequential recurrence even for linear prefill rows and do not
 use the chunked GatedDeltaNet prefill path.

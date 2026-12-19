@@ -124,6 +124,35 @@ TargetTokenSelection BuildTopKTargetSelection(
 
 namespace {
 
+void TraceUbTreeTargetRow(const Request& request, int64_t position, int32_t node,
+                          std::span<const float> scores, int32_t target) {
+  int32_t runner_up = -1;
+  for (size_t i = 0; i < scores.size(); ++i) {
+    const auto token = static_cast<int32_t>(i);
+    if (token != target && !std::isnan(scores[i]) &&
+        (runner_up < 0 || scores[i] > scores[static_cast<size_t>(runner_up)])) {
+      runner_up = token;
+    }
+  }
+  std::ostringstream record;
+  record << std::setprecision(9)
+         << "{\"event\":\"ubtree_target_row\",\"request\":" << reinterpret_cast<uintptr_t>(&request)
+         << ",\"turn\":" << request.CurrentTurnId() << ",\"position\":" << position
+         << ",\"past\":" << request.ProcessedSequenceLength() << ",\"node\":" << node
+         << ",\"target\":" << target << ",\"target_logit\":";
+  const auto write_logit = [&](int32_t token) {
+    if (token >= 0 && static_cast<size_t>(token) < scores.size() && std::isfinite(scores[static_cast<size_t>(token)])) {
+      record << scores[static_cast<size_t>(token)];
+    } else {
+      record << "null";
+    }
+  };
+  write_logit(target);
+  record << ",\"runner_up\":" << runner_up << ",\"runner_up_logit\":";
+  write_logit(runner_up);
+  std::cout << "SpeculativeTrace " << record.str() << "}" << std::endl;
+}
+
 // Collapses Request::SelectNextToken's dispatch into the single (k, p, temperature) triple that
 // each branch ends up handing to the sampler on CUDA, where SelectTop() is SampleTopKTopP(1, 0, 1),
 // SampleTopK(k, t) is SampleTopKTopP(k, 1, t) and SampleTopP(p, t) is SampleTopKTopP(-1, p, t).
@@ -560,11 +589,24 @@ std::vector<DeviceSpan<float>> ScheduledRequests::SelectSampledRows(
       *model_->p_device_inputs_, verify_rows, max_sampling_top_k);
   SampledCategorical sampling_scratch;
   std::vector<DeviceSpan<float>> traced_buffers;
+  const auto tree_trace = model_->config_->model.decoder.inputs.tree_parent_ids.empty()
+                              ? std::string{}
+                              : GetEnv("ORT_GENAI_TRACE_SPECULATIVE");
+  const bool trace_tree_rows = !tree_trace.empty() && tree_trace.front() == '1';
+  const auto trace_scores = [&](DeviceSpan<float>& logits) -> std::span<const float> {
+    return downloaded_logits.insert(&logits.GetBuffer()).second ? logits.CopyDeviceToCpu() : logits.CpuSpan();
+  };
   size_t row = 0;
   for (size_t i = 0; i < requests_.size(); ++i) {
     const size_t draft_count =
         i < draft_token_counts_.size() ? draft_token_counts_[i] : 0;
     if (draft_count == 0) {
+      if (trace_tree_rows && !verify_rows[row].empty() && requests_[i]->IsChunkComplete() &&
+          requests_[i]->TurnPolicy().IsGreedy()) {
+        const auto scores = trace_scores(verify_rows[row]);
+        TraceUbTreeTargetRow(*requests_[i], requests_[i]->CommittedSequenceLength(),
+                             -1, scores, HostVerificationArgMax(scores));
+      }
       sampled_rows.push_back(verify_rows[row++]);
       continue;
     }
@@ -730,8 +772,14 @@ std::vector<DeviceSpan<float>> ScheduledRequests::SelectSampledRows(
       std::vector<size_t> evaluated_per_token;
       evaluated_per_token.reserve(draft_count + 1);
       int32_t cur = 0;
+      const int64_t committed_length = requests_[i]->CommittedSequenceLength();
       while (true) {
-        const int32_t pred = row_argmax[row + static_cast<size_t>(cur)];
+        const size_t target_row = row + static_cast<size_t>(cur);
+        const int32_t pred = row_argmax[target_row];
+        if (trace_tree_rows) {
+          TraceUbTreeTargetRow(*requests_[i], committed_length + static_cast<int64_t>(accepted_drafts.size()),
+                               cur, trace_scores(verify_rows[target_row]), pred);
+        }
         const int32_t matched_child = match_child(cur, pred);
         evaluated_per_token.push_back(evaluated);
         if (matched_child < 0) {
