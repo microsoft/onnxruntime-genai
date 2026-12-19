@@ -64,7 +64,8 @@ void LongPrefillScenario::ValidateConfig(const ScenarioConfig& config) const {
     }
     if (config.measured_runs % 2 != 0 || config.warmup_runs < 0 || config.generation_tokens < 9) {
       throw std::invalid_argument(
-          "alternating long_prefill requires an even measured_runs, nonnegative warmup_runs, and generation_tokens >= 9");
+          "alternating long_prefill requires an even measured_runs, nonnegative warmup_runs, "
+          "and generation_tokens >= 9");
     }
   }
 }
@@ -94,7 +95,8 @@ ScenarioExecutionOutput LongPrefillScenario::Execute(const ScenarioConfig& confi
       throw std::runtime_error("long_prefill tokenized an empty prompt");
     }
     const size_t requested = tokens->SequenceCount(0);
-    const size_t count = FitPromptToSessionLimit(requested, generation_tokens, engineResources.model_max_session_tokens);
+    const size_t count = FitPromptToSessionLimit(
+        requested, generation_tokens, engineResources.model_max_session_tokens);
     if (count != requested) {
       std::cout << tag << "Prompt truncated from " << requested << " to " << count
                 << " tokens to fit the model session limit" << std::endl;
