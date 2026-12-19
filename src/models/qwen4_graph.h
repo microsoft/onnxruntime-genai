@@ -181,7 +181,7 @@ struct Qwen4KvFormatFeatures {
 };
 
 // One KV cache layer of an exported graph: its past key input and the k_cache_format / v_cache_format attributes of the
-// nodes that read it (empty when the graph sets none). ORT keeps these formats for a side that no runtime setting overrides.
+// nodes that read it (empty when the graph sets none). These are the formats ORT runs.
 struct Qwen4KvCacheLayerFormat {
   std::string key_input;  // e.g. "past_key_values.3.key" or "head.past_key_values.0.key"
   std::string k_cache_format;
@@ -193,10 +193,8 @@ struct Qwen4KvCacheLayerFormat {
 std::optional<std::vector<Qwen4KvCacheLayerFormat>> ReadQwen4OnnxKvCacheLayerFormats(const std::filesystem::path& model_file);
 std::optional<std::vector<Qwen4KvCacheLayerFormat>> ReadQwen4OnnxKvCacheLayerFormats(std::span<const std::byte> model_bytes);
 
-// Classifies the effective KV format of every cache layer: the session.kv_cache.* entries (explicit entries win over the
-// ones generated from decoder.kv_cache, a layer_format entry replaces the global pair for its layer), and, for a side no
-// runtime setting names, the graph's own k_cache_format / v_cache_format attribute. Without `layers` (graph unread) every
-// configured format is assumed to reach some layer.
+// Classifies the KV format of every cache layer from the graph's own k_cache_format / v_cache_format attributes. Without
+// `layers` (graph unread) it uses the formats decoder.kv_cache.format declares for the paged layers.
 Qwen4KvFormatFeatures ResolveQwen4KvFormatFeatures(const Config& config, std::span<const Qwen4KvCacheLayerFormat> layers = {});
 
 void ValidateQwen4MultiSlotConfig(const Config& config, std::span<const Qwen4KvCacheLayerFormat> layers = {});

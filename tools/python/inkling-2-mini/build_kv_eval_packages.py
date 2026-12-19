@@ -1,6 +1,11 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
-"""Create independently configured, weight-hardlinked Inkling KV evaluation packages."""
+"""Create independently configured, weight-hardlinked Inkling KV evaluation packages.
+
+A runtime KV cache format is part of the model, so each package gets a graph variant of model.onnx that stores the
+format (written by onnxruntime.tools.kv_cache_format_variant, which needs an ONNX Runtime build that includes it) and
+declares it in decoder.kv_cache.format.
+"""
 
 from __future__ import annotations
 
@@ -10,6 +15,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+
+from onnxruntime.tools.kv_cache_format_variant import make_kv_cache_format_variant
 
 VARIANTS = (
     "fp16",
@@ -22,8 +29,9 @@ VARIANTS = (
     "nvfp4_g16",
     "k8v4",
 )
-# Package suffixes that predate a preset rename keep their directory name.
-PRESET_FOR_VARIANT = {"fp8_row": "fp8_token_head"}
+# Package suffixes that predate a preset rename keep their directory name. Parked presets map to the equivalent pair
+# spec or shorthand word.
+PRESET_FOR_VARIANT = {"fp8_row": "fp8_token_head", "bf16k_fp16v": "k=bf16|v=fp16", "int8_token_head": "int8"}
 
 
 def build_packages(source: Path, output_root: Path, variants=VARIANTS) -> dict[str, str]:
@@ -51,13 +59,20 @@ def build_packages(source: Path, output_root: Path, variants=VARIANTS) -> dict[s
         decoder["filename"] = "model_int8kv.onnx" if variant == "int8" else "model.onnx"
         decoder["session_options"].update(offload_options)
         if variant not in ("fp16", "int8"):
-            decoder["kv_cache"] = {"format": {"preset": PRESET_FOR_VARIANT.get(variant, variant)}}
+            kv_format = PRESET_FOR_VARIANT.get(variant, variant)
+            graph = make_kv_cache_format_variant((source / "model.onnx").read_bytes(), kv_format=kv_format)
+            if graph is not None:
+                # The variant references model.onnx's external data files, which are linked next to it.
+                decoder["filename"] = f"model_{variant}.onnx"
+                (destination / decoder["filename"]).write_bytes(graph)
+            decoder["kv_cache"] = {"format": {"preset": kv_format}}
         (destination / "genai_config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
         manifest = {
             "source_package": str(source),
             "variant": variant,
             "graph_sha256": graph_hashes,
-            "target_format_selection": "exported graph" if variant in ("fp16", "int8") else "runtime transformer",
+            "target_format_selection": "exported graph" if variant in ("fp16", "int8") else "graph variant",
+            "target_graph": decoder["filename"],
             "draft_format": "unchanged native DFlash2 cache",
             "weight_storage": "hardlinks; treat shared model files as immutable",
             "runtime_profiles": "disabled to prevent automatic INT8 override",

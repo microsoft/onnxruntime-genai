@@ -20,8 +20,8 @@ namespace Generators {
 
 PagedSideBinding ResolvePagedKeyValueSideBinding(const Config::Model::Decoder& decoder,
                                                  const ModelStateMetadata& metadata, int layer_id, bool is_key) {
-  // ORT's KvCacheLayoutTransformer rewires the attention scale slot to "<cache>_side" when a runtime KV format
-  // needs a side plane, leaving any original scale input unused; so an auto side plane wins over the template.
+  // A runtime KV format with a side plane binds "<cache>_side" to the attention scale slot, leaving any original scale
+  // input unused; so an auto side plane wins over the template.
   const auto cache_in = ComposeKeyValueName(is_key ? decoder.inputs.past_key_names : decoder.inputs.past_value_names, layer_id);
   const auto cache_out = ComposeKeyValueName(is_key ? decoder.outputs.present_key_names : decoder.outputs.present_value_names, layer_id);
   const std::string auto_in = cache_in + "_side";

@@ -928,16 +928,15 @@ TEST(PagedKeyValueCacheManifestTest, RejectsConfiguredScaleCacheMissingFromTheSe
   }
 }
 
-// The synthetic graph has no attention operator for ORT's KvCacheLayoutTransformer to rewrite, so the session keeps the
-// exported float32 caches whatever the ORT build: a strict runtime format must reject that layout when the model loads
-// rather than size and bind int8 caches the graph never declared. A non-strict format accepts the fallback.
-TEST(PagedKeyValueCacheManifestTest, StrictRuntimeKvFormatRejectsALayoutTheSessionDidNotApply) {
+// The synthetic graph stores float32 caches: a strict int8 declaration must reject that layout when the model loads
+// rather than size and bind int8 caches the graph does not declare. A relaxed declaration accepts the graph's layout.
+TEST(PagedKeyValueCacheManifestTest, StrictKvFormatRejectsALayoutTheGraphDoesNotStore) {
   auto config = CreateConfig(GetOrtEnv(), MODEL_PATH "engine/synthetic-paged");
   config->model.decoder.kv_cache.emplace();
-  config->model.decoder.kv_cache->format.preset = "int8_token_head";
+  config->model.decoder.kv_cache->format.preset = "int8";
   try {
     static_cast<void>(CreateModel(GetOrtEnv(), std::move(config)));
-    FAIL() << "Expected the untransformed session layout to be rejected";
+    FAIL() << "Expected the float32 session layout to be rejected";
   } catch (const std::runtime_error& error) {
     EXPECT_NE(std::string{error.what()}.find("'past_key_values.1.key', but the session declares float32 storage "
                                              "instead of int8"),
@@ -947,19 +946,26 @@ TEST(PagedKeyValueCacheManifestTest, StrictRuntimeKvFormatRejectsALayoutTheSessi
 
   config = CreateConfig(GetOrtEnv(), MODEL_PATH "engine/synthetic-paged");
   config->model.decoder.kv_cache.emplace();
-  config->model.decoder.kv_cache->format.preset = "int8_token_head";
+  config->model.decoder.kv_cache->format.preset = "int8";
   config->model.decoder.kv_cache->format.strict = false;
   auto model = CreateModel(GetOrtEnv(), std::move(config));
   EXPECT_NO_THROW(static_cast<void>(MakePagedCache(model)));
 
+  // The declaration is relaxed only through kv_cache.format.strict: the ORT session entry is rejected, not ignored.
   config = CreateConfig(GetOrtEnv(), MODEL_PATH "engine/synthetic-paged");
   config->model.decoder.kv_cache.emplace();
-  config->model.decoder.kv_cache->format.preset = "int8_token_head";
+  config->model.decoder.kv_cache->format.preset = "int8";
   config->model.decoder.session_options.config_entries.emplace_back("session.kv_cache.strict", "0");
-  EXPECT_NO_THROW(static_cast<void>(CreateModel(GetOrtEnv(), std::move(config))));
+  try {
+    static_cast<void>(CreateModel(GetOrtEnv(), std::move(config)));
+    FAIL() << "session.kv_cache.strict was accepted";
+  } catch (const std::runtime_error& error) {
+    EXPECT_NE(std::string{error.what()}.find("'session.kv_cache.strict' is not supported"), std::string::npos)
+        << error.what();
+  }
 }
 
-TEST(PagedKeyValueCacheManifestTest, StrictRuntimeKvFormatValidatesPipelineStagesRegardlessOfFilename) {
+TEST(PagedKeyValueCacheManifestTest, StrictKvFormatValidatesPipelineStagesRegardlessOfFilename) {
   const auto make_pipeline_config = [](const std::string& preset, bool strict) {
     auto config = CreateConfig(GetOrtEnv(), MODEL_PATH "engine/synthetic-paged");
     const std::string stage_filename = config->model.decoder.filename;
@@ -975,10 +981,10 @@ TEST(PagedKeyValueCacheManifestTest, StrictRuntimeKvFormatValidatesPipelineStage
     return config;
   };
 
-  // Inheriting stage with strict preset rejects the untransformed float32 graph.
+  // A strict declaration rejects a stage graph that stores float32 caches.
   try {
-    static_cast<void>(CreateModel(GetOrtEnv(), make_pipeline_config("int8_token_head", true)));
-    FAIL() << "Expected strict pipeline stage to reject untransformed layout";
+    static_cast<void>(CreateModel(GetOrtEnv(), make_pipeline_config("int8", true)));
+    FAIL() << "Expected strict pipeline stage to reject the float32 layout";
   } catch (const std::runtime_error& error) {
     EXPECT_NE(std::string{error.what()}.find("'past_key_values.1.key', but the session declares float32 storage "
                                              "instead of int8"),
@@ -986,45 +992,24 @@ TEST(PagedKeyValueCacheManifestTest, StrictRuntimeKvFormatValidatesPipelineStage
         << error.what();
   }
 
-  // Independent stage (inherit_session_options=false) does not inherit top-level strict format.
+  // The declaration covers every stage graph, whatever session options the stage uses.
   {
-    auto config = make_pipeline_config("int8_token_head", true);
+    auto config = make_pipeline_config("int8", true);
     config->model.decoder.pipeline[0].session_options.emplace();
     config->model.decoder.pipeline[0].inherit_session_options = false;
-    EXPECT_NO_THROW(static_cast<void>(CreateModel(GetOrtEnv(), std::move(config))));
+    EXPECT_THROW(static_cast<void>(CreateModel(GetOrtEnv(), std::move(config))), std::runtime_error);
   }
 
-  // Inheriting stage that relaxes strictness via session.kv_cache.strict=0 accepts the exported layout.
-  {
-    auto config = make_pipeline_config("int8_token_head", true);
-    config->model.decoder.pipeline[0].session_options.emplace();
-    config->model.decoder.pipeline[0].inherit_session_options = true;
-    config->model.decoder.pipeline[0].session_options->config_entries.emplace_back("session.kv_cache.strict", "0");
-    EXPECT_NO_THROW(static_cast<void>(CreateModel(GetOrtEnv(), std::move(config))));
-  }
-
-  // Inheriting stage that overrides the preset validates against the stage's own effective format.
-  {
-    auto config = make_pipeline_config("int8_token_head", true);
-    config->model.decoder.pipeline[0].session_options.emplace();
-    config->model.decoder.pipeline[0].inherit_session_options = true;
-    config->model.decoder.pipeline[0].session_options->config_entries.emplace_back("session.kv_cache.preset", "bf16");
-    try {
-      static_cast<void>(CreateModel(GetOrtEnv(), std::move(config)));
-      FAIL() << "Expected stage-overridden bf16 preset to reject float32 layout";
-    } catch (const std::runtime_error& error) {
-      EXPECT_NE(std::string{error.what()}.find("declares float32 storage instead of bfloat16"), std::string::npos)
-          << error.what();
-    }
-  }
+  // A relaxed declaration accepts the stage graph's own layout.
+  EXPECT_NO_THROW(static_cast<void>(CreateModel(GetOrtEnv(), make_pipeline_config("int8", false))));
 
   // Recreating a reset pipeline stage re-validates its effective KV layout.
   {
-    auto config = make_pipeline_config("int8_token_head", false);
+    auto config = make_pipeline_config("int8", false);
     auto model = CreateModel(GetOrtEnv(), std::move(config));
     auto* pipeline_model = dynamic_cast<DecoderOnlyPipelineModel*>(model.get());
     ASSERT_NE(pipeline_model, nullptr);
-    pipeline_model->GetSessionOptions("stage0")->AddConfigEntry("session.kv_cache.strict", "1");
+    pipeline_model->config_->model.decoder.kv_cache->format.strict = true;
     pipeline_model->sessions_[0].reset();
 
     auto params = CreateGeneratorParams(*model);
@@ -1033,7 +1018,7 @@ TEST(PagedKeyValueCacheManifestTest, StrictRuntimeKvFormatValidatesPipelineStage
     DeviceSpan<int32_t> empty_indices;
     try {
       static_cast<void>(stage_state.Run(0, empty_tokens, empty_indices));
-      FAIL() << "Expected pipeline stage recreation to reject untransformed layout";
+      FAIL() << "Expected pipeline stage recreation to reject the float32 layout";
     } catch (const std::runtime_error& error) {
       EXPECT_NE(std::string{error.what()}.find("declares float32 storage instead of int8"), std::string::npos)
           << error.what();

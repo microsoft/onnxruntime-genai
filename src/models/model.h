@@ -262,9 +262,6 @@ struct Model : std::enable_shared_from_this<Model>, LeakChecked<Model>, External
   std::unordered_map<std::string, uint64_t> GetGgufInitializerByteSizes() const;
 
   std::map<std::string, std::unique_ptr<OrtSessionOptions>> pipeline_session_options_;
-  // The `session.kv_cache.layer_format.*` entries GenAI generated (not supplied by the config) for layers matched only
-  // by an override's `kind` rule, with their generated values. See ValidateEffectiveKvCacheLayouts.
-  std::unordered_map<std::string, std::string> kv_cache_kind_only_layer_entries_;
 };
 
 }  // namespace Generators

@@ -690,6 +690,14 @@ constexpr std::string_view kMoeOffloadCpuThreadsOption = "session.moe.offload.cp
 // clamping session.moe.offload.cpu_threads to the host CPU's logical concurrency to avoid oversubscription.
 void AddSessionConfigEntry(const Config& config, OrtSessionOptions& session_options, const std::string& key,
                            const std::string& value) {
+  // ORT ignores unknown entries, so a KV cache format requested this way would silently not apply.
+  if (key.rfind("session.kv_cache.", 0) == 0) {
+    throw std::runtime_error("Session option '" + key +
+                             "' is not supported: the KV cache format is part of the model. Use a variant of the "
+                             "model that stores the format (python -m onnxruntime.tools.kv_cache_format_variant writes "
+                             "one) and declare it in decoder.kv_cache.format, for example in the runtime profile that "
+                             "selects the variant.");
+  }
   if (!value.empty() && IsPathValuedSessionOption(key)) {
     const std::string resolved = config.ResolvePath(value).string();
     session_options.AddConfigEntry(key.c_str(), resolved.c_str());
@@ -1832,26 +1840,9 @@ void Model::CreateSessionOptions() {
   // rest of the config. Replaying the others would undo that resolution and the provider setup above.
   const auto entries_before_profile = config_->model.decoder.session_options.config_entries;
   ApplyRuntimeProfileForSelectedDevice(*config_, *p_device_);
-  bool kv_cache_entries_added = false;
-  if (config_->model.decoder.kv_cache.has_value()) {
-    const auto kv_entries = BuildKvCacheFormatSessionEntries(*config_);
-    const auto kind_only_entries = KindOnlyKvCacheLayerFormatEntries(*config_);
-    auto& target = config_->model.decoder.session_options.config_entries;
-    for (const auto& entry : kv_entries) {
-      auto it = std::find_if(target.begin(), target.end(),
-                             [&](const Config::NamedString& existing) { return existing.first == entry.first; });
-      if (it == target.end()) {
-        target.push_back(entry);
-        kv_cache_entries_added = true;
-        if (const auto kind_only = kind_only_entries.find(entry.first); kind_only != kind_only_entries.end())
-          kv_cache_kind_only_layer_entries_.insert(*kind_only);
-      }
-    }
-  }
-  if (kv_cache_entries_added ||
-      GetCudaGraphProviderOption(config_->model.decoder.session_options) != appended_cuda_graph) {
-    // Rebuild inheriting pipeline options with generated cache entries and let the CUDA EP see the profile's capture
-    // setting when appended. Replay the profile's entries below so they retain precedence over provider setup.
+  if (GetCudaGraphProviderOption(config_->model.decoder.session_options) != appended_cuda_graph) {
+    // Let the CUDA EP see the profile's capture setting when appended. Replay the profile's entries below so they
+    // retain precedence over provider setup.
     build_session_options();
   }
   const auto& entries = config_->model.decoder.session_options.config_entries;
@@ -1938,8 +1929,7 @@ std::unique_ptr<OrtSession> Model::CreateSession(OrtEnv& ort_env, const std::str
       model_filename == config_->model.decoder.filename) {
     SessionInfo decoder_session_info;
     decoder_session_info.Add(*session);
-    ValidateEffectiveKvCacheLayouts(*config_, decoder_session_info, PagedKeyValueLayerIds(*config_), *session_options,
-                                    kv_cache_kind_only_layer_entries_);
+    ValidateEffectiveKvCacheLayouts(*config_, decoder_session_info);
   }
 
   return session;
