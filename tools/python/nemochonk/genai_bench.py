@@ -23,6 +23,11 @@ PROMPT = (
     "Write a detailed technical essay about the history of numerical linear algebra, covering Gaussian "
     "elimination, LU and QR factorizations, iterative Krylov methods, and modern GPU implementations."
 )
+# Filler text for --prompt-tokens: the KLD reference corpus (moved next to the packages' backup directory).
+CORPUS_CANDIDATES = [
+    Path("/data/models/NemoChonk-Nano-95B-A7B-Preview-ONNX/kld_ref_bf16/corpus.json"),
+    Path("/data/models/NemoChonk-Nano-95B-A7B-Preview-ONNX-Backup/kld_ref_bf16/corpus.json"),
+]
 
 
 def main():
@@ -30,6 +35,9 @@ def main():
     ap.add_argument("--model", type=Path, required=True)
     ap.add_argument("--max-new", type=int, default=1024)
     ap.add_argument("--prompt-tokens", type=int, default=0, help="Pad the prompt with corpus text to this length")
+    ap.add_argument("--corpus", type=Path, default=None,
+                    help="corpus.json of a KLD reference for --prompt-tokens (default: the first that exists of "
+                         + ", ".join(map(str, CORPUS_CANDIDATES)) + ")")
     ap.add_argument("--prompt", default=PROMPT, help="User message (default: the essay request)")
     ap.add_argument("--overlay", default="")
     ap.add_argument("--cuda-graph", action="store_true")
@@ -50,7 +58,7 @@ def main():
 
     ids = encode_chat(args.prompt, "high")
     if args.prompt_tokens > len(ids):
-        ref = Path("/data/models/NemoChonk-Nano-95B-A7B-Preview-ONNX/kld_ref_bf16/corpus.json")
+        ref = args.corpus or next((c for c in CORPUS_CANDIDATES if c.exists()), CORPUS_CANDIDATES[0])
         filler = [t for name in ("prose", "code", "chat") for t in json.loads(ref.read_text())[name][1:]]
         need = args.prompt_tokens - len(ids)
         filler = (filler * (need // len(filler) + 1))[:need]
