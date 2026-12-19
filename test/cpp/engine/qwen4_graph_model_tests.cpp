@@ -3675,6 +3675,211 @@ TEST(Qwen4ActiveVerifyRowsTest, FeedbackUsesSelectedRowCountAndCommittedTokens) 
 
 namespace {
 
+Qwen4ActiveVerifyRowsInputs FullGpuActiveRowsInputs() {
+  Qwen4ActiveVerifyRowsInputs inputs;
+  inputs.placement = Qwen4ExpertPlacement::kFullGpu;
+  inputs.supports_rule_mode = true;
+  inputs.selector_is_top16 = true;
+  inputs.has_select_req = true;
+  inputs.verify_rows = 8;
+  inputs.configured_margin = 1;
+  return inputs;
+}
+
+}  // namespace
+
+TEST(Qwen4ActiveVerifyRowsPolicyTest, ResolvedPlacementChoosesTheDefaultRuleAndCost) {
+  auto inputs = FullGpuActiveRowsInputs();
+  // A package that configures offload but whose session resolved to the full GPU takes the full-GPU default.
+  inputs.package_offload_enabled = true;
+  auto policy = ResolveQwen4ActiveVerifyRowsPolicy(inputs);
+  EXPECT_TRUE(policy.enabled);
+  EXPECT_FALSE(policy.explicit_request);
+  EXPECT_EQ(policy.rule, Qwen4DflashRule::kCalRate);
+  EXPECT_EQ(policy.param_milli, kQwen4CalibratedFullGpuVerifyRowCostMilli);
+  EXPECT_EQ(policy.floor_rows, 2);
+  EXPECT_EQ(policy.margin, 0);  // the configured margin is an offload setting
+  EXPECT_EQ(policy.initial_rows, 8);
+
+  inputs.placement = Qwen4ExpertPlacement::kOffload;
+  inputs.package_offload_enabled = false;
+  policy = ResolveQwen4ActiveVerifyRowsPolicy(inputs);
+  EXPECT_EQ(policy.rule, Qwen4DflashRule::kRawRate);
+  EXPECT_EQ(policy.param_milli, kQwen4OffloadVerifyRowCostMilli);
+  EXPECT_EQ(policy.margin, 1);
+
+  // Without the rule-mode capability or with another top-k, the full GPU keeps raw_rate.
+  inputs = FullGpuActiveRowsInputs();
+  inputs.supports_rule_mode = false;
+  policy = ResolveQwen4ActiveVerifyRowsPolicy(inputs);
+  EXPECT_EQ(policy.rule, Qwen4DflashRule::kRawRate);
+  EXPECT_EQ(policy.param_milli, kQwen4FullGpuVerifyRowCostMilli);
+  inputs = FullGpuActiveRowsInputs();
+  inputs.selector_is_top16 = false;
+  EXPECT_EQ(ResolveQwen4ActiveVerifyRowsPolicy(inputs).rule, Qwen4DflashRule::kRawRate);
+}
+
+TEST(Qwen4ActiveVerifyRowsPolicyTest, PeerSplitAndUnknownPlacementsKeepThePackageRule) {
+  for (const auto placement :
+       {Qwen4ExpertPlacement::kPeer, Qwen4ExpertPlacement::kSplit, Qwen4ExpertPlacement::kUnknown}) {
+    SCOPED_TRACE(Qwen4ExpertPlacementName(placement));
+    auto inputs = FullGpuActiveRowsInputs();
+    inputs.placement = placement;
+    auto policy = ResolveQwen4ActiveVerifyRowsPolicy(inputs);
+    EXPECT_TRUE(policy.enabled);
+    EXPECT_EQ(policy.rule, Qwen4DflashRule::kRawRate);
+    EXPECT_EQ(policy.param_milli, kQwen4FullGpuVerifyRowCostMilli);
+    EXPECT_EQ(policy.margin, 0);
+    inputs.package_offload_enabled = true;
+    policy = ResolveQwen4ActiveVerifyRowsPolicy(inputs);
+    EXPECT_EQ(policy.rule, Qwen4DflashRule::kRawRate);
+    EXPECT_EQ(policy.param_milli, kQwen4OffloadVerifyRowCostMilli);
+    EXPECT_EQ(policy.margin, 1);
+    // An explicit rule still applies.
+    inputs.rule = "cal_curve";
+    policy = ResolveQwen4ActiveVerifyRowsPolicy(inputs);
+    EXPECT_EQ(policy.rule, Qwen4DflashRule::kCalCurve);
+    EXPECT_EQ(policy.param_milli, kQwen4DefaultCurveScaleMilli);
+  }
+}
+
+TEST(Qwen4ActiveVerifyRowsPolicyTest, RejectsUnknownRulesAndRowFloors) {
+  auto inputs = FullGpuActiveRowsInputs();
+  for (const char* rule : {"cal-rate", "calrate", "raw", "1"}) {
+    SCOPED_TRACE(rule);
+    inputs.rule = rule;
+    EXPECT_THROW(ResolveQwen4ActiveVerifyRowsPolicy(inputs), std::invalid_argument);
+  }
+  inputs.rule = "AUTO";
+  EXPECT_EQ(ResolveQwen4ActiveVerifyRowsPolicy(inputs).rule, Qwen4DflashRule::kCalRate);
+  inputs.rule = "Raw_Rate";
+  EXPECT_EQ(ResolveQwen4ActiveVerifyRowsPolicy(inputs).rule, Qwen4DflashRule::kRawRate);
+  inputs.rule.clear();
+  for (const char* rows : {"1", "8", "x", "4x", "-3", " 4"}) {
+    SCOPED_TRACE(rows);
+    inputs.active_rows = rows;
+    EXPECT_THROW(ResolveQwen4ActiveVerifyRowsPolicy(inputs), std::invalid_argument);
+  }
+  inputs.active_rows = "4";
+  const auto fixed = ResolveQwen4ActiveVerifyRowsPolicy(inputs);
+  EXPECT_TRUE(fixed.explicit_request);
+  EXPECT_EQ(fixed.floor_rows, 4);
+  EXPECT_EQ(fixed.margin, 2);
+  EXPECT_EQ(fixed.initial_rows, 8);
+  inputs.margin = "0";
+  EXPECT_EQ(ResolveQwen4ActiveVerifyRowsPolicy(inputs).initial_rows, 4);
+  inputs.margin = "-1";
+  EXPECT_THROW(ResolveQwen4ActiveVerifyRowsPolicy(inputs), std::invalid_argument);
+  inputs.margin = "99";
+  EXPECT_EQ(ResolveQwen4ActiveVerifyRowsPolicy(inputs).margin, 8);
+}
+
+TEST(Qwen4ActiveVerifyRowsPolicyTest, OffRejectsRulesAndCostsItCannotApply) {
+  auto inputs = FullGpuActiveRowsInputs();
+  for (const char* off : {"0", "off", "FALSE"}) {
+    SCOPED_TRACE(off);
+    inputs.active_rows = off;
+    EXPECT_FALSE(ResolveQwen4ActiveVerifyRowsPolicy(inputs).enabled);
+    inputs.rule = "raw_rate";
+    EXPECT_THROW(ResolveQwen4ActiveVerifyRowsPolicy(inputs), std::invalid_argument);
+    inputs.rule.clear();
+    inputs.row_cost = "0.05";
+    EXPECT_THROW(ResolveQwen4ActiveVerifyRowsPolicy(inputs), std::invalid_argument);
+    inputs.row_cost.clear();
+  }
+}
+
+TEST(Qwen4ActiveVerifyRowsPolicyTest, CostAndCurveScaleHaveSeparateValidatedUnits) {
+  auto inputs = FullGpuActiveRowsInputs();
+  inputs.row_cost = "0.001";
+  EXPECT_EQ(ResolveQwen4ActiveVerifyRowsPolicy(inputs).param_milli, 1);
+  inputs.row_cost = "4.095";
+  EXPECT_EQ(ResolveQwen4ActiveVerifyRowsPolicy(inputs).param_milli, 4095);
+  inputs.row_cost = "0.0656";
+  EXPECT_EQ(ResolveQwen4ActiveVerifyRowsPolicy(inputs).param_milli, 66);
+  // Zero and values that round to zero would select the device selector's built-in default, so they are rejected.
+  for (const char* bad : {"0", "0.0", "0.0004", "-0.05", "4.1", "abc", "0.05x", "nan", "inf", "1e999"}) {
+    SCOPED_TRACE(bad);
+    inputs.row_cost = bad;
+    EXPECT_THROW(ResolveQwen4ActiveVerifyRowsPolicy(inputs), std::invalid_argument);
+  }
+  inputs.row_cost = "0.05";
+  inputs.rule = "cal_curve";
+  EXPECT_THROW(ResolveQwen4ActiveVerifyRowsPolicy(inputs), std::invalid_argument);
+  inputs.row_cost.clear();
+  inputs.curve_scale = "0.25";
+  auto policy = ResolveQwen4ActiveVerifyRowsPolicy(inputs);
+  EXPECT_EQ(policy.rule, Qwen4DflashRule::kCalCurve);
+  EXPECT_EQ(policy.param_milli, 250);
+  inputs.curve_scale = "0";
+  EXPECT_THROW(ResolveQwen4ActiveVerifyRowsPolicy(inputs), std::invalid_argument);
+  inputs.curve_scale = "1.5";
+  for (const char* rule : {"", "raw_rate", "cal_rate"}) {
+    SCOPED_TRACE(rule);
+    inputs.rule = rule;
+    EXPECT_THROW(ResolveQwen4ActiveVerifyRowsPolicy(inputs), std::invalid_argument);
+  }
+}
+
+TEST(Qwen4ActiveVerifyRowsPolicyTest, ExplicitCalibratedRulesRequireTheirSelector) {
+  auto inputs = FullGpuActiveRowsInputs();
+  for (const char* rule : {"cal_rate", "cal_curve"}) {
+    SCOPED_TRACE(rule);
+    inputs = FullGpuActiveRowsInputs();
+    inputs.rule = rule;
+    inputs.supports_rule_mode = false;
+    EXPECT_THROW(ResolveQwen4ActiveVerifyRowsPolicy(inputs), std::runtime_error);
+    inputs.supports_rule_mode = true;
+    inputs.selector_is_top16 = false;
+    EXPECT_THROW(ResolveQwen4ActiveVerifyRowsPolicy(inputs), std::runtime_error);
+  }
+  // raw_rate runs on any selector.
+  inputs = FullGpuActiveRowsInputs();
+  inputs.rule = "raw_rate";
+  inputs.supports_rule_mode = false;
+  inputs.selector_is_top16 = false;
+  EXPECT_TRUE(ResolveQwen4ActiveVerifyRowsPolicy(inputs).enabled);
+}
+
+TEST(Qwen4ActiveVerifyRowsPolicyTest, AutomaticFullGpuTrimmingNeedsTheRequestSelector) {
+  auto inputs = FullGpuActiveRowsInputs();
+  inputs.has_select_req = false;
+  const auto automatic = ResolveQwen4ActiveVerifyRowsPolicy(inputs);
+  EXPECT_FALSE(automatic.enabled);
+  EXPECT_FALSE(automatic.explicit_request);
+  inputs.row_cost = "0.05";
+  const auto requested = ResolveQwen4ActiveVerifyRowsPolicy(inputs);
+  EXPECT_TRUE(requested.enabled);
+  EXPECT_TRUE(requested.explicit_request);
+  EXPECT_EQ(requested.param_milli, 50);
+  // Offload trims without it.
+  inputs = FullGpuActiveRowsInputs();
+  inputs.has_select_req = false;
+  inputs.placement = Qwen4ExpertPlacement::kOffload;
+  EXPECT_TRUE(ResolveQwen4ActiveVerifyRowsPolicy(inputs).enabled);
+}
+
+TEST(Qwen4ActiveVerifyRowsPolicyTest, ExplicitRequestsAreTheSettingsThatMustRun) {
+  Qwen4ActiveVerifyRowsInputs inputs;
+  EXPECT_FALSE(IsExplicitQwen4ActiveVerifyRowsRequest(inputs));
+  inputs.active_rows = "auto";
+  inputs.rule = "Auto";
+  inputs.margin = "3";
+  EXPECT_FALSE(IsExplicitQwen4ActiveVerifyRowsRequest(inputs));
+  inputs.active_rows = "off";
+  EXPECT_FALSE(IsExplicitQwen4ActiveVerifyRowsRequest(inputs));
+  inputs.active_rows = "4";
+  EXPECT_TRUE(IsExplicitQwen4ActiveVerifyRowsRequest(inputs));
+  inputs.active_rows.clear();
+  inputs.rule = "raw_rate";
+  EXPECT_TRUE(IsExplicitQwen4ActiveVerifyRowsRequest(inputs));
+  inputs.rule.clear();
+  inputs.curve_scale = "1";
+  EXPECT_TRUE(IsExplicitQwen4ActiveVerifyRowsRequest(inputs));
+}
+
+namespace {
+
 using OffloadEntries = std::vector<Config::NamedString>;
 
 constexpr const char* kMode = "session.moe.offload.mode";

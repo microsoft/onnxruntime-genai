@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <cmath>
 #include <charconv>
 #include <chrono>
 #include <cstdlib>
@@ -1642,82 +1643,68 @@ void Qwen4GraphEngine::ConfigureActiveVerifyRows() {
   active_rows_floor_ = 0;
   active_rows_margin_ = 0;
   active_rows_inflight_ = false;
-  if (!fold_ || max_batch_ != 1 || verify_rows_ <= 3 || model_.config_->model.dflash2.filename.empty() ||
-      !Qwen4PlaneSupportsActiveVerifyRows(plane_)) {
+  Qwen4ActiveVerifyRowsInputs inputs;
+  inputs.placement = model_.expert_placement_;
+  inputs.package_offload_enabled =
+      ParseQwen4MoeOffloadSettings(model_.config_->model.decoder.session_options.config_entries).enabled;
+  inputs.supports_rule_mode = (plane_.capabilities & QWEN4_PLANE_CAP_DFLASH_RULE_MODE) != 0;
+  inputs.selector_is_top16 = model_.config_->model.dflash2.selector_top_k == 16;
+  inputs.has_select_req = plane_.dflash_select_req != nullptr;
+  inputs.verify_rows = verify_rows_;
+  inputs.configured_margin = model_.config_->model.qwen4_graph.verify_active_rows_margin;
+  inputs.active_rows = GetQwen4Env("VERIFY_ACTIVE_ROWS");
+  inputs.rule = GetQwen4Env("DFLASH_RULE");
+  inputs.row_cost = GetQwen4Env("VERIFY_ROW_COST");
+  inputs.curve_scale = GetQwen4Env("DFLASH_CURVE_SCALE");
+  inputs.margin = GetQwen4Env("VERIFY_ACTIVE_ROWS_MARGIN");
+  const bool explicit_request = IsExplicitQwen4ActiveVerifyRowsRequest(inputs);
+  // An explicit request that this run cannot honor fails; the automatic default only reports why it is off.
+  const auto unavailable = [&](const std::string& reason) {
+    if (explicit_request) {
+      throw std::runtime_error("qwen4_graph: the requested DFlash2 active verify rows cannot run: " + reason);
+    }
+    if (g_log.enabled) Log("qwen4_graph") << "active verify rows: off (" << reason << ")" << std::endl;
+  };
+  if (!fold_ || model_.config_->model.dflash2.filename.empty()) {
+    unavailable("it needs the folded stack with a DFlash2 drafter");
     return;
   }
-  const bool offload_enabled =
-      ParseQwen4MoeOffloadSettings(model_.config_->model.decoder.session_options.config_entries).enabled;
-  const std::string raw = GetQwen4Env("VERIFY_ACTIVE_ROWS");
-  auto to_lower = [](std::string s) {
-    for (char& ch : s) {
-      if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+  if (max_batch_ != 1 || verify_rows_ <= 3) {
+    unavailable("it needs one slot and more than three verify rows (slots " + std::to_string(max_batch_) +
+                ", verify rows " + std::to_string(verify_rows_) + ")");
+    return;
+  }
+  if (!Qwen4PlaneSupportsActiveVerifyRows(plane_)) {
+    unavailable("the plane library lacks dflash_select or the active_verify_rows capability");
+    return;
+  }
+  const Qwen4ActiveVerifyRowsPolicy policy = ResolveQwen4ActiveVerifyRowsPolicy(inputs);
+  if (!policy.enabled) {
+    if (g_log.enabled) {
+      Log("qwen4_graph") << "active verify rows: off (placement " << Qwen4ExpertPlacementName(inputs.placement)
+                         << ", ORT_QWEN4_VERIFY_ACTIVE_ROWS=" << inputs.active_rows << ")" << std::endl;
     }
-    return s;
-  };
-  const std::string lower = to_lower(raw);
-  if (lower == "0" || lower == "off" || lower == "false") return;
-  const std::string rule_env = to_lower(GetQwen4Env("DFLASH_RULE"));
-  const bool calibrated_override = rule_env == "cal_rate" || rule_env == "cal_curve";
-  const bool selector_is_top16 = model_.config_->model.dflash2.selector_top_k == 16;
-  if (calibrated_override) {
-    plane_.RequireCapabilities(QWEN4_PLANE_CAP_DFLASH_RULE_MODE, "ORT_QWEN4_DFLASH_RULE=" + rule_env);
-    if (!selector_is_top16) {
-      throw std::runtime_error("ORT_QWEN4_DFLASH_RULE=" + rule_env + " requires DFlash2 selector_top_k=16");
-    }
-  }
-  int floor_rows = 0;
-  int margin = 2;
-  const std::string cost_env = GetQwen4Env("VERIFY_ROW_COST");
-  const bool auto_full_gpu = !offload_enabled && plane_.dflash_select_req != nullptr;
-  if (lower.empty() || lower == "auto") {
-    if (!offload_enabled && !auto_full_gpu && cost_env.empty()) return;
-    // Every extra verify row adds distinct experts to read from VRAM/DRAM, so the score-based selector
-    // may trim a window down when the drafter is unsure.
-    floor_rows = 2;
-    margin = 0;
-  } else {
-    floor_rows = std::atoi(raw.c_str());
-    if (floor_rows < 2 || floor_rows >= verify_rows_) return;
-  }
-  const auto& configured_margin = model_.config_->model.qwen4_graph.verify_active_rows_margin;
-  if (const std::string margin_env = GetQwen4Env("VERIFY_ACTIVE_ROWS_MARGIN"); !margin_env.empty()) {
-    margin = std::max(0, std::atoi(margin_env.c_str()));
-  } else if (offload_enabled && configured_margin.has_value()) {
-    margin = *configured_margin;
-  }
-  // A margin of verify_rows_ already lifts the cap; a larger one could only overflow the feedback sum.
-  margin = std::min(margin, verify_rows_);
-  const bool calibrated_default = !offload_enabled && selector_is_top16 &&
-                                  (plane_.capabilities & QWEN4_PLANE_CAP_DFLASH_RULE_MODE) != 0;
-  active_rows_rule_mode_ = calibrated_default ? 1 : 0;
-  if (rule_env == "raw_rate") {
-    active_rows_rule_mode_ = 0;
-  } else if (rule_env == "cal_rate") {
-    active_rows_rule_mode_ = 1;
-  } else if (rule_env == "cal_curve") {
-    active_rows_rule_mode_ = 2;
-  }
-  if (active_rows_rule_mode_ == 2) {
-    active_rows_cost_milli_ = 1000;  // 1.0x measured full-GPU T(t)/T(2) curve
-  } else if (offload_enabled) {
-    active_rows_cost_milli_ = kDefaultVerifyRowCostMilli;
-  } else {
-    active_rows_cost_milli_ = active_rows_rule_mode_ == 1 ? kCalibratedFullGpuVerifyRowCostMilli
-                                                          : kDefaultFullGpuVerifyRowCostMilli;
-  }
-  if (!cost_env.empty()) {
-    active_rows_cost_milli_ = std::clamp(static_cast<int>(std::atof(cost_env.c_str()) * 1000.0 + 0.5), 0, 4095);
+    return;
   }
   using RunConfigKeyFn = const char* (*)();
   const auto active_rows_key =
       reinterpret_cast<RunConfigKeyFn>(Qwen4FindCudaEpSymbol("OrtCudaDecodeActiveRowsRunConfigKey"));
   if (!active_rows_key) {
+    unavailable("the CUDA execution provider does not export OrtCudaDecodeActiveRowsRunConfigKey");
     return;
   }
-  active_rows_floor_ = floor_rows;
-  active_rows_margin_ = margin;
-  active_verify_rows_ = (raw.empty() || lower == "auto" || margin > 0) ? verify_rows_ : floor_rows;
+  active_rows_rule_mode_ = static_cast<int>(policy.rule);
+  active_rows_cost_milli_ = policy.param_milli;
+  active_rows_floor_ = policy.floor_rows;
+  active_rows_margin_ = policy.margin;
+  active_verify_rows_ = policy.initial_rows;
+  if (g_log.enabled) {
+    const bool curve = policy.rule == Qwen4DflashRule::kCalCurve;
+    Log("qwen4_graph") << "active verify rows: rule " << Qwen4DflashRuleName(policy.rule)
+                       << (curve ? ", curve scale " : ", row cost ") << (policy.param_milli / 1000.0)
+                       << ", floor " << policy.floor_rows << ", margin " << policy.margin << ", verify rows "
+                       << verify_rows_ << ", placement " << Qwen4ExpertPlacementName(inputs.placement) << std::endl;
+  }
   // The verify graphs capture the device address of the active-row word; it lives as long as ctl_, which outlives them.
   const auto* active_rows_word = reinterpret_cast<const int64_t*>(ctl_.data()) + QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD;
   const std::string address = std::to_string(reinterpret_cast<uintptr_t>(active_rows_word));
@@ -4183,9 +4170,10 @@ void Qwen4GraphEngine::EnqueueFold() {
   if (force_reject_) ForceRejectDraft();
   ledger_.RequireRoom(verify_rows_, "the next verify step");
   EnsureStoreKvCapacity(ledger_.Length() + static_cast<size_t>(verify_rows_) + 16);
-  if (active_rows_inflight_ && active_rows_margin_ > 0) {
+  if (active_rows_inflight_) {
     // Capture the final selected row count (after dflash_select and any suffix-draft override) before RunTarget
-    // publishes the cycle record so WaitCycleSlot reads the actual selected count without an extra sync stall.
+    // publishes the cycle record so WaitCycleSlot reads the actual selected count without an extra sync stall. The
+    // margin feedback uses it, and the active-row statistics record every trimmed window.
     plane_.Check(plane_.memcpy_d2h(stage_host_ + 16,
                                    ctl_.data() + sizeof(int64_t) * QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD,
                                    sizeof(int64_t), stream_),
@@ -4525,7 +4513,7 @@ void Qwen4GraphEngine::DraftSlot(int slot, const uint8_t* features, size_t rows,
           packed_req = -((static_cast<int64_t>(active_rows_rule_mode_ & 0x7) << 28) |
                          (static_cast<int64_t>(active_rows_cost_milli_ & 0xFFF) << 16) |
                          static_cast<int64_t>((active_rows_floor_ << 8) | (active_verify_rows_ & 0xFF)));
-          if (active_rows_margin_ > 0) stage_host_[16] = 0;
+          stage_host_[16] = 0;
           active_rows_inflight_ = true;
         } else if (slot == 0 && active_rows_inflight_) {
           packed_req = 1;
@@ -4661,7 +4649,7 @@ Qwen4CycleRecord Qwen4GraphEngine::WaitCycleSlot(int slot_idx) {
     }
   }
   std::atomic_thread_fence(std::memory_order_acquire);
-  const bool had_active_rows = (slot_idx == 0) && active_rows_inflight_ && (active_rows_margin_ > 0);
+  const bool had_active_rows = (slot_idx == 0) && active_rows_inflight_;
   const int64_t selected_raw = had_active_rows ? *static_cast<volatile const int64_t*>(stage_host_ + 16) : 0;
   if (slot_idx == 0 && !plane_.dflash_select_req) ClearActiveVerifyRowsAsync();
   Qwen4CycleRecord result;
@@ -4693,6 +4681,14 @@ Qwen4CycleRecord Qwen4GraphEngine::WaitCycleSlot(int slot_idx) {
     result.pred7 = static_cast<int64_t>(static_cast<int32_t>(raw5 >> 32));
   }
   if (status != 0) CheckDeviceStatus("decode", slot_inflight_dirs_[slot_idx]);
+  if (had_active_rows) {
+    const int selected_rows =
+        (selected_raw >= 2 && selected_raw <= verify_rows_) ? static_cast<int>(selected_raw) : verify_rows_;
+    ++active_rows_stats_.cycles;
+    active_rows_stats_.selected_rows += static_cast<size_t>(selected_rows);
+    if (selected_rows < verify_rows_) ++active_rows_stats_.trimmed_cycles;
+    if (result.TokenCount() < static_cast<size_t>(selected_rows)) ++active_rows_stats_.rejected_cycles;
+  }
   if (slot_idx == 0 && active_verify_rows_ > 0 && active_rows_margin_ > 0) {
     const int selected_rows = (had_active_rows && selected_raw >= 2 && selected_raw <= verify_rows_)
                                   ? static_cast<int>(selected_raw)
@@ -5503,6 +5499,192 @@ int NextQwen4ActiveVerifyRows(int committed_tokens, int selected_rows, int margi
   const bool binding = committed_tokens >= selected_rows;
   const int next = committed_tokens + margin + (binding ? 2 : 0);
   return std::clamp(next, floor_rows, verify_rows);
+}
+
+const char* Qwen4ExpertPlacementName(Qwen4ExpertPlacement placement) noexcept {
+  switch (placement) {
+    case Qwen4ExpertPlacement::kFullGpu:
+      return "full_gpu";
+    case Qwen4ExpertPlacement::kOffload:
+      return "offload";
+    case Qwen4ExpertPlacement::kPeer:
+      return "peer";
+    case Qwen4ExpertPlacement::kSplit:
+      return "split";
+    case Qwen4ExpertPlacement::kUnknown:
+      break;
+  }
+  return "unknown";
+}
+
+const char* Qwen4DflashRuleName(Qwen4DflashRule rule) noexcept {
+  switch (rule) {
+    case Qwen4DflashRule::kCalRate:
+      return "cal_rate";
+    case Qwen4DflashRule::kCalCurve:
+      return "cal_curve";
+    case Qwen4DflashRule::kRawRate:
+      break;
+  }
+  return "raw_rate";
+}
+
+namespace {
+
+std::string LowerAscii(std::string s) {
+  for (char& ch : s) {
+    if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+  }
+  return s;
+}
+
+bool IsQwen4ActiveRowsOff(const std::string& lower) { return lower == "0" || lower == "off" || lower == "false"; }
+
+bool IsQwen4ActiveRowsAuto(const std::string& lower) { return lower.empty() || lower == "auto"; }
+
+std::optional<int> ParseQwen4DecimalInt(const std::string& text) {
+  if (text.empty() || text.size() > 9) return std::nullopt;
+  int value = 0;
+  for (char ch : text) {
+    if (ch < '0' || ch > '9') return std::nullopt;
+    value = value * 10 + (ch - '0');
+  }
+  return value;
+}
+
+// A positive decimal in [0.001, 4.095], rounded to thousandths (the 12-bit param_milli field of the request).
+int ParseQwen4SelectorMilli(const char* name, const std::string& text, const char* units) {
+  const auto fail = [&](const char* why) {
+    throw std::invalid_argument(std::string(name) + "=" + text + " " + why + ": expected " + units +
+                                " between 0.001 and 4.095. 0 is not accepted because a zero field selects the device" +
+                                " selector's built-in default; use ORT_QWEN4_VERIFY_ACTIVE_ROWS=off to verify every"
+                                " row");
+  };
+  char* end = nullptr;
+  errno = 0;
+  const double value = std::strtod(text.c_str(), &end);
+  if (text.empty() || end != text.c_str() + text.size() || errno == ERANGE || !std::isfinite(value)) {
+    fail("is not a number");
+  }
+  const double milli = std::round(value * 1000.0);
+  if (milli < 1.0 || milli > 4095.0) fail("is out of range");
+  return static_cast<int>(milli);
+}
+
+}  // namespace
+
+bool IsExplicitQwen4ActiveVerifyRowsRequest(const Qwen4ActiveVerifyRowsInputs& inputs) {
+  const std::string rows = LowerAscii(inputs.active_rows);
+  const std::string rule = LowerAscii(inputs.rule);
+  return (!IsQwen4ActiveRowsAuto(rows) && !IsQwen4ActiveRowsOff(rows)) || !(rule.empty() || rule == "auto") ||
+         !inputs.row_cost.empty() || !inputs.curve_scale.empty();
+}
+
+Qwen4ActiveVerifyRowsPolicy ResolveQwen4ActiveVerifyRowsPolicy(const Qwen4ActiveVerifyRowsInputs& inputs) {
+  Qwen4ActiveVerifyRowsPolicy policy;
+  policy.explicit_request = IsExplicitQwen4ActiveVerifyRowsRequest(inputs);
+  const std::string rows = LowerAscii(inputs.active_rows);
+  const std::string rule = LowerAscii(inputs.rule);
+
+  std::optional<Qwen4DflashRule> requested_rule;
+  if (rule == "raw_rate") {
+    requested_rule = Qwen4DflashRule::kRawRate;
+  } else if (rule == "cal_rate") {
+    requested_rule = Qwen4DflashRule::kCalRate;
+  } else if (rule == "cal_curve") {
+    requested_rule = Qwen4DflashRule::kCalCurve;
+  } else if (!rule.empty() && rule != "auto") {
+    throw std::invalid_argument("ORT_QWEN4_DFLASH_RULE=" + inputs.rule +
+                                " is not a DFlash2 verify row rule: expected auto, raw_rate, cal_rate or cal_curve");
+  }
+
+  const bool automatic = IsQwen4ActiveRowsAuto(rows);
+  int floor_rows = 2;
+  int margin = 0;
+  if (IsQwen4ActiveRowsOff(rows)) {
+    if (policy.explicit_request) {
+      throw std::invalid_argument("ORT_QWEN4_VERIFY_ACTIVE_ROWS=" + inputs.active_rows +
+                                  " turns verify row trimming off, so ORT_QWEN4_DFLASH_RULE," +
+                                  " ORT_QWEN4_VERIFY_ROW_COST" +
+                                  " and ORT_QWEN4_DFLASH_CURVE_SCALE cannot apply; unset them");
+    }
+    return policy;
+  }
+  if (!automatic) {
+    const std::optional<int> parsed = ParseQwen4DecimalInt(rows);
+    if (!parsed || *parsed < 2 || *parsed >= inputs.verify_rows) {
+      throw std::invalid_argument("ORT_QWEN4_VERIFY_ACTIVE_ROWS=" + inputs.active_rows +
+                                  " is invalid: expected auto, off (or 0, false), or a row floor from 2 to " +
+                                  std::to_string(inputs.verify_rows - 1));
+    }
+    floor_rows = *parsed;
+    margin = 2;
+  }
+
+  // Only a resolved single-GPU placement decides from the session it built. Peer, split and unknown layouts keep the
+  // package-configured offload choice until their trimming is qualified.
+  const bool resolved = inputs.placement == Qwen4ExpertPlacement::kFullGpu ||
+                        inputs.placement == Qwen4ExpertPlacement::kOffload;
+  const bool offload = resolved ? inputs.placement == Qwen4ExpertPlacement::kOffload : inputs.package_offload_enabled;
+  if (automatic && !offload && !inputs.has_select_req && !policy.explicit_request) return policy;
+
+  if (!inputs.margin.empty()) {
+    const std::optional<int> parsed = ParseQwen4DecimalInt(inputs.margin);
+    if (!parsed) {
+      throw std::invalid_argument("ORT_QWEN4_VERIFY_ACTIVE_ROWS_MARGIN=" + inputs.margin +
+                                  " is invalid: expected a non-negative integer");
+    }
+    margin = *parsed;
+  } else if (offload && inputs.configured_margin.has_value()) {
+    margin = *inputs.configured_margin;
+  }
+  // A margin of verify_rows already lifts the cap; a larger one could only overflow the feedback sum.
+  margin = std::clamp(margin, 0, inputs.verify_rows);
+
+  const bool calibrated_default = inputs.placement == Qwen4ExpertPlacement::kFullGpu && inputs.selector_is_top16 &&
+                                  inputs.supports_rule_mode;
+  policy.rule = requested_rule.value_or(calibrated_default ? Qwen4DflashRule::kCalRate : Qwen4DflashRule::kRawRate);
+  if (requested_rule && *requested_rule != Qwen4DflashRule::kRawRate) {
+    const std::string name = Qwen4DflashRuleName(*requested_rule);
+    if (!inputs.supports_rule_mode) {
+      throw std::runtime_error("ORT_QWEN4_DFLASH_RULE=" + name +
+                               " requires a plane library with the dflash_rule_mode capability");
+    }
+    if (!inputs.selector_is_top16) {
+      throw std::runtime_error("ORT_QWEN4_DFLASH_RULE=" + name + " requires DFlash2 selector_top_k=16");
+    }
+  }
+
+  if (policy.rule == Qwen4DflashRule::kCalCurve) {
+    if (!inputs.row_cost.empty()) {
+      throw std::invalid_argument(
+          "ORT_QWEN4_VERIFY_ROW_COST applies to raw_rate and cal_rate; cal_curve takes ORT_QWEN4_DFLASH_CURVE_SCALE");
+    }
+    policy.param_milli = inputs.curve_scale.empty()
+                             ? kQwen4DefaultCurveScaleMilli
+                             : ParseQwen4SelectorMilli("ORT_QWEN4_DFLASH_CURVE_SCALE", inputs.curve_scale,
+                                                       "a multiplier of the measured verify latency curve");
+  } else {
+    if (!inputs.curve_scale.empty()) {
+      throw std::invalid_argument(std::string("ORT_QWEN4_DFLASH_CURVE_SCALE applies to cal_curve, not ") +
+                                  Qwen4DflashRuleName(policy.rule) + "; set ORT_QWEN4_VERIFY_ROW_COST instead");
+    }
+    if (!inputs.row_cost.empty()) {
+      policy.param_milli = ParseQwen4SelectorMilli("ORT_QWEN4_VERIFY_ROW_COST", inputs.row_cost,
+                                                   "a per-row cost as a fraction of a single-row target step");
+    } else if (offload) {
+      policy.param_milli = kQwen4OffloadVerifyRowCostMilli;
+    } else {
+      policy.param_milli = policy.rule == Qwen4DflashRule::kCalRate ? kQwen4CalibratedFullGpuVerifyRowCostMilli
+                                                                    : kQwen4FullGpuVerifyRowCostMilli;
+    }
+  }
+
+  policy.enabled = true;
+  policy.floor_rows = floor_rows;
+  policy.margin = margin;
+  policy.initial_rows = (automatic || margin > 0) ? inputs.verify_rows : floor_rows;
+  return policy;
 }
 
 int ResolveQwen4KvHotCacheTokens(const Config& config, const Qwen4MoeOffloadSettings& offload, int kv_capacity,
@@ -6480,6 +6662,8 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
   }
 
   std::vector<Qwen4GpuDeviceSpec> visible_gpus;
+  // A peer or pipeline layout below enables offload on the target session even when the package disables it.
+  expert_placement_ = moe_offload.enabled ? Qwen4ExpertPlacement::kOffload : Qwen4ExpertPlacement::kFullGpu;
   if (multi_gpu_layout.pipeline || !multi_gpu_layout.parallel.empty()) visible_gpus = EnumerateQwen4Gpus(*plane_);
   const auto& dual_pair = multi_gpu_layout.pipeline;
   const auto& par_devs = multi_gpu_layout.parallel;
@@ -6488,6 +6672,7 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
         "qwen4_graph: cannot enable both pipeline_devices and parallel_devices simultaneously");
   }
   if (par_devs.size() >= 2) {
+    expert_placement_ = Qwen4ExpertPlacement::kPeer;
     if (!p_device_ || p_device_->GetType() != DeviceType::CUDA) {
       throw std::runtime_error("qwen4_graph: parallel_devices requires the CUDA execution provider");
     }
@@ -6564,6 +6749,7 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
           "model.qwen4_graph.prefill.dense.filename");
     }
     dual_gpu_ = true;
+    expert_placement_ = Qwen4ExpertPlacement::kSplit;
     stage0_device_id_ = dual_pair->first;
     stage1_device_id_ = dual_pair->second;
 

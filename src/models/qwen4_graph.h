@@ -398,6 +398,76 @@ bool SampleQwen4DraftProposal(Config::Model::Dflash2::SampledProposal proposal, 
 // Whether the loaded plane library implements the word-14 active verify row protocol (dflash_select + capability bit).
 bool Qwen4PlaneSupportsActiveVerifyRows(const Qwen4Plane& plane) noexcept;
 
+// Where the target session runs its routed experts, resolved after the peer (parallel_devices) and Stage 0 pipeline
+// (pipeline_devices) layouts add their own offload session options. kUnknown is a model that never resolved a layout.
+enum class Qwen4ExpertPlacement {
+  kUnknown,
+  kFullGpu,
+  kOffload,
+  kPeer,
+  kSplit,
+};
+const char* Qwen4ExpertPlacementName(Qwen4ExpertPlacement placement) noexcept;
+
+// The DFlash2 active verify row rules of the device selector (request bits 28..30 of dflash_select_req).
+enum class Qwen4DflashRule {
+  kRawRate = 0,
+  kCalRate = 1,
+  kCalCurve = 2,
+};
+const char* Qwen4DflashRuleName(Qwen4DflashRule rule) noexcept;
+
+// Default per-row verify costs, in thousandths of a single-row target step, that the rate rules trade acceptance
+// against: raw_rate or cal_rate under expert offload (every extra row adds cold experts), raw_rate on a full GPU, and
+// cal_rate on a full GPU. cal_curve defaults to a curve scale of 1.0 (1000).
+inline constexpr int kQwen4OffloadVerifyRowCostMilli = 120;
+inline constexpr int kQwen4FullGpuVerifyRowCostMilli = 50;
+inline constexpr int kQwen4CalibratedFullGpuVerifyRowCostMilli = 30;
+inline constexpr int kQwen4DefaultCurveScaleMilli = 1000;
+
+// What ConfigureActiveVerifyRows reads. The strings are the raw environment values (empty when unset):
+// ORT_QWEN4_VERIFY_ACTIVE_ROWS, ORT_QWEN4_DFLASH_RULE, ORT_QWEN4_VERIFY_ROW_COST, ORT_QWEN4_DFLASH_CURVE_SCALE and
+// ORT_QWEN4_VERIFY_ACTIVE_ROWS_MARGIN.
+struct Qwen4ActiveVerifyRowsInputs {
+  Qwen4ExpertPlacement placement{Qwen4ExpertPlacement::kUnknown};
+  bool package_offload_enabled{};  // the decoder's configured offload; decides only for peer, split and unknown layouts
+  bool supports_rule_mode{};       // QWEN4_PLANE_CAP_DFLASH_RULE_MODE
+  bool selector_is_top16{};        // model.dflash2.selector_top_k == 16
+  bool has_select_req{};           // the plane exports dflash_select_req
+  int verify_rows{};
+  std::optional<int> configured_margin;  // model.qwen4_graph.verify_active_rows_margin
+  std::string active_rows;
+  std::string rule;
+  std::string row_cost;
+  std::string curve_scale;
+  std::string margin;
+};
+
+// The active verify row settings a run uses. param_milli is in thousandths and never 0 (0 asks the device selector for
+// its built-in default): for raw_rate and cal_rate it is the cost of each verify row past the first, as a fraction of a
+// single-row target step; for cal_curve it scales the measured full-GPU latency curve T(t) / T(2) - 1.
+struct Qwen4ActiveVerifyRowsPolicy {
+  bool enabled{};
+  // An environment setting asked for a row floor, a rule, a row cost or a curve scale: a run that cannot honor it fails
+  // instead of silently verifying every row.
+  bool explicit_request{};
+  int floor_rows{};
+  int margin{};
+  int initial_rows{};
+  Qwen4DflashRule rule{Qwen4DflashRule::kRawRate};
+  int param_milli{};
+};
+
+// Whether any of the active verify row environment settings is an explicit request (see explicit_request above).
+bool IsExplicitQwen4ActiveVerifyRowsRequest(const Qwen4ActiveVerifyRowsInputs& inputs);
+
+// Validates the inputs and resolves the policy. Throws std::invalid_argument for an unknown rule, a malformed or
+// out-of-range row floor, margin, row cost or curve scale, a row cost given to cal_curve, a curve scale given to a rate
+// rule, and a rule or cost given while trimming is off. Throws std::runtime_error for an explicit calibrated rule that
+// the plane library or the drafter's top-k cannot run. The calibrated cal_rate rule is the default only for a resolved
+// full-GPU placement; peer, split and unknown placements keep raw_rate and the package-offload cost choice.
+Qwen4ActiveVerifyRowsPolicy ResolveQwen4ActiveVerifyRowsPolicy(const Qwen4ActiveVerifyRowsInputs& inputs);
+
 // Computes the next cycle's active verify row cap from the number of committed tokens (1 + accepted drafts) and the actual
 // row count selected for the cycle that just completed.
 int NextQwen4ActiveVerifyRows(int committed_tokens, int selected_rows, int margin, int floor_rows,
@@ -1045,14 +1115,18 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   int active_verify_rows_{0};
   int active_rows_floor_{0};
   int active_rows_margin_{0};
-  // Per-extra-row verify cost (thousandths of a single-row step) the device draft-length selector trades acceptance
-  // against; 0 keeps the selector's built-in default.
-  static constexpr int kDefaultVerifyRowCostMilli = 120;
-  static constexpr int kDefaultFullGpuVerifyRowCostMilli = 50;
-  static constexpr int kCalibratedFullGpuVerifyRowCostMilli = 30;
-  int active_rows_cost_milli_{0};
-  int active_rows_rule_mode_{0};  // 0 = raw_rate, 1 = cal_rate, 2 = cal_curve
+  int active_rows_cost_milli_{0};  // Qwen4ActiveVerifyRowsPolicy::param_milli
+  int active_rows_rule_mode_{0};   // Qwen4DflashRule: 0 = raw_rate, 1 = cal_rate, 2 = cal_curve
   bool active_rows_inflight_{false};
+  // Cycles that ran with a device-selected verify window since the engine was built: how many, how many computed fewer
+  // than verify_rows_ rows, the selected rows summed, and how many committed fewer tokens than the rows they selected.
+  struct ActiveVerifyRowsStats {
+    size_t cycles{};
+    size_t trimmed_cycles{};
+    size_t selected_rows{};
+    size_t rejected_cycles{};
+  };
+  ActiveVerifyRowsStats active_rows_stats_;
   using RegisterHostReadyFn = int (*)(const void* input, const uint32_t* ready);
   struct UnregisterHostReady {
     RegisterHostReadyFn set{};
@@ -1371,6 +1445,7 @@ struct Qwen4GraphModel : Model {
   uint64_t single_gpu_elastic_reclaim_bytes_{0};
   Qwen4OrtSetElasticReclaimFn ort_set_elastic_reclaim_fn_{nullptr};
   bool dual_gpu_{false};
+  Qwen4ExpertPlacement expert_placement_{Qwen4ExpertPlacement::kUnknown};
   int stage0_device_id_{-1};
   int stage1_device_id_{0};
   // Destroyed after the Stage 0 session (declared below), also when the constructor throws after creating it.

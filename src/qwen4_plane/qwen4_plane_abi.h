@@ -155,8 +155,11 @@ typedef int (*Qwen4PlaneDflashSelectFn)(void* stream, const void* candidates, co
 // Extended dflash_select that passes the adaptive active-verify-row request directly as a kernel argument
 // (packed_req < 0 selects rows on device, packed_req > 0 clears control word 14 to 0, packed_req == 0 reads word 14),
 // avoiding per-round H2D memcpys. In either request path, bits 0..7 of the negated request carry the cap, bits 8..15
-// the floor, and bits 16..27 the per-row cost in thousandths (or the curve scale for cal_curve). The rule mode in
-// bits 28..30 is 0 for raw_rate, 1 for cal_rate, and 2 for cal_curve. Modes 1 and 2 require
+// the floor, and bits 16..27 param_milli in thousandths: the cost of each verify row past the first, as a fraction of a
+// single-row step, for raw_rate and cal_rate, or the scale of the measured T(t) / T(2) - 1 latency curve for cal_curve.
+// A param_milli of 0 selects the built-in default (a 0.065 row cost or a 1.0 curve scale); the GenAI host never
+// sends 0.
+// The rule mode in bits 28..30 is 0 for raw_rate, 1 for cal_rate, and 2 for cal_curve. Modes 1 and 2 require
 // QWEN4_PLANE_CAP_DFLASH_RULE_MODE and top_k=16.
 typedef int (*Qwen4PlaneDflashSelectReqFn)(void* stream, const void* candidates, const void* scores, void* control,
                                            int drafts, int top_k, int64_t packed_req);
