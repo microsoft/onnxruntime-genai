@@ -49,6 +49,9 @@
 namespace Generators::test {
 struct BlockDrafterTestAccess {
   static void SeedUnreadableGammaObservation(BlockDrafter& drafter) { drafter.gamma_unreadable_observed_ = true; }
+  static auto AdaptiveVerifyCosts(const BlockDrafter& drafter, size_t context) {
+    return drafter.AdaptiveVerifyCosts(context);
+  }
 };
 
 namespace {
@@ -1503,6 +1506,13 @@ TEST(Dflash2ConfigTest, RunsFullAttentionDsparkAcrossRequestLifecycles) {
                std::runtime_error);
   Dflash2Drafter drafter{model, /*paged_block_size=*/4, /*num_blocks=*/10,
                          /*max_requests=*/2};
+
+  for (const float latency : {100.0f, 100.0f, 10.0f}) {
+    drafter.RecordDsparkVerifyStepLatency(3, latency);
+  }
+  const auto short_cost = BlockDrafterTestAccess::AdaptiveVerifyCosts(drafter, 16383);
+  EXPECT_FLOAT_EQ(short_cost[0], 10.0f);  // Keeps DSpark's first-two-observations rule.
+  EXPECT_EQ(short_cost, BlockDrafterTestAccess::AdaptiveVerifyCosts(drafter, 16384));
 
   int request_a_id = 0;
   int request_b_id = 0;
@@ -4091,6 +4101,78 @@ TEST(Dflash2ConfigTest, AdaptiveDraftingRequiresASingleFullWidthGreedyRequest) {
   EXPECT_FALSE(BlockDrafter::IsAdaptiveDraftEnabled(config, 1, true, 6));
 }
 
+TEST(Dflash2ConfigTest, AdaptiveVerifyCostsDoNotMixContextsOrLearnFromWarmup) {
+  ScopedSnapshotDirectory directory{"ortgenai-dflash-verify-cost"};
+  const auto root = WriteAnchorRowIndexDrafterModel(8, 8, /*calibrated_scores=*/true, directory.Path());
+  auto config = MakeDflash2Config();
+  config.config_path = fs::path{root.native()};
+  config.model.context_length = 32768;
+  auto& draft = config.model.dflash2;
+  draft.filename = "dflash2_anchor.onnx";
+  draft.num_hidden_layers = draft.num_key_value_heads = draft.head_size = 1;
+  draft.block_size = 8;
+  draft.num_draft_tokens = 7;
+  draft.selector_top_k = 8;
+  draft.sliding_window = 8;
+  draft.inputs.anchor_row_index = "anchor_row_index";
+  auto model = std::make_shared<Dflash2Model>(CreateDflash2Config(config), GetOrtEnv());
+  Dflash2Drafter drafter{model, 4, Dflash2Drafter::PoolBlocks(config, 4, 1), 1, true};
+
+  constexpr size_t short_context = 16383;
+  constexpr size_t long_context = 16384;
+  const auto costs = [&](size_t length) { return BlockDrafterTestAccess::AdaptiveVerifyCosts(drafter, length); };
+  drafter.RecordDflash2VerifyStepLatency(3, 10.0f, short_context - 1, short_context, false);
+  drafter.RecordDflash2VerifyStepLatency(8, 80.0f, long_context, long_context + 1, false);
+  drafter.RecordDflash2VerifyStepLatency(8, 1000.0f, short_context, long_context, false);
+  drafter.RecordDflash2VerifyStepLatency(3, 1000.0f, long_context, long_context + 1, true);
+  drafter.RecordDflash2VerifyStepLatency(6, 1000.0f, long_context, long_context + 1, false);
+
+  // With one width measured in each context the other widths still follow their local priors.
+  const std::array<float, 3> expected_short{10.0f, 13.0f, 16.0f};
+  const std::array<float, 3> expected_long{50.0f, 65.0f, 80.0f};
+  for (size_t i = 0; i < expected_short.size(); ++i) {
+    EXPECT_FLOAT_EQ(costs(short_context)[i], expected_short[i]);
+    EXPECT_FLOAT_EQ(costs(long_context)[i], expected_long[i]);
+  }
+
+  // This is the bias with shared timings: comparing the 10ms short width to the 80ms long
+  // width makes the long request choose four even though the long-context ratios favor seven.
+  std::array<float, 7> confidence;
+  confidence.fill(0.8f);
+  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(confidence, false, {10.0f, 13.0f, 80.0f}, long_context), 4u);
+  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(confidence, false, costs(long_context), long_context), 7u);
+  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(confidence, false, costs(short_context), short_context), 4u);
+
+  drafter.RecordDflash2VerifyStepLatency(5, 60.0f, long_context + 1, long_context + 2, false);
+  EXPECT_FLOAT_EQ(costs(long_context)[1], 60.0f);
+  EXPECT_FLOAT_EQ(costs(short_context)[1], 13.0f);
+
+  // Exercise actual choices as alternating requests join and leave one live drafter. Use a
+  // wide timing spread so the outcome is independent of any process-level gamma override.
+  Dflash2Drafter alternating{model, 4, Dflash2Drafter::PoolBlocks(config, 4, 1), 1, true};
+  for (size_t width : {3u, 5u, 8u}) {
+    alternating.RecordDflash2VerifyStepLatency(width, width == 3 ? 1.0f : 100.0f, 8192, 8193, false);
+    alternating.RecordDflash2VerifyStepLatency(width, width == 8 ? 1.0f : 100.0f, 32000, 32001, false);
+  }
+  Tensor aux{GetDeviceInterface(DeviceType::CPU), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT};
+  aux.CreateTensor(std::array<int64_t, 2>{16, 1});
+  auto rows = aux.GetDeviceSpan<float>().CpuSpan();
+  std::fill(rows.begin(), rows.end(), 100.0f);
+  std::vector<std::vector<int32_t>> drafts;
+  std::array<int, 4> request_ids{};
+  for (size_t i = 0; i < request_ids.size(); ++i) {
+    const size_t context = i % 2 == 0 ? 8192 : 32000;
+    auto* request = reinterpret_cast<Request*>(&request_ids[i]);
+    const std::array feeds{Dflash2Drafter::Feed{
+        .request = request, .aux_row_count = 16, .first_position = context - 17, .anchor_token = 20,
+        .draft_eligible = true, .wants_drafts = true, .adaptive_draft_width = true}};
+    ASSERT_TRUE(alternating.Propose(aux, feeds, drafts));
+    ASSERT_EQ(drafts.size(), 1u);
+    EXPECT_EQ(drafts.front().size(), i % 2 == 0 ? 2u : 7u);
+    alternating.Release(request);
+  }
+}
+
 TEST(Dflash2ConfigTest, ProposalsKeepEveryDraftUnlessTheFeedOptsIntoAdaptiveWidth) {
   // Nemotron Bolt's LiLiCorr shape (seven drafts, top-k 8) satisfies the adaptive configuration gate,
   // but its executor, like the Qwen3.8 graph executor, requires all seven drafts.
@@ -4128,6 +4210,11 @@ TEST(Dflash2ConfigTest, ProposalsKeepEveryDraftUnlessTheFeedOptsIntoAdaptiveWidt
     ASSERT_EQ(drafts.size(), 1u);
     // Uniform scores give each step 1/8 confidence, so an opted-in proposal shrinks to two drafts.
     EXPECT_EQ(drafts[0].size(), adaptive ? 2u : 7u);
+    const auto proposal = drafter.LastAdaptiveProposal(feeds[0].request);
+    EXPECT_EQ(proposal.draft_width, adaptive ? 2u : 0u);
+    EXPECT_EQ(proposal.context_length, adaptive ? 2u : 0u);
+    drafter.Release(feeds[0].request);
+    EXPECT_EQ(drafter.LastAdaptiveProposal(feeds[0].request).draft_width, 0u);
   }
 }
 
@@ -4228,6 +4315,7 @@ TEST(Dflash2ConfigTest, AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold
     std::vector<std::vector<int32_t>> drafts;
     EXPECT_TRUE(drafter.Propose(aux, feeds, drafts));
     EXPECT_EQ(drafts.size(), 1u);
+    EXPECT_EQ(drafter.LastAdaptiveProposal(feeds[0].request).context_length, committed);
     return drafts.size() == 1 ? drafts.front().size() : size_t{0};
   };
   const auto expected_width = [&](size_t committed) {

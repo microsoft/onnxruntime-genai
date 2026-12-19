@@ -870,6 +870,28 @@ TEST(VarlenDecoderIOTest, GraphIdsNeverCollideAcrossLiveAllocators) {
   EXPECT_NE(first.Id(*key), second.Id(*key));
 }
 
+TEST(VarlenDecoderIOTest, GraphWarmupIsTrackedPerAnnotationNotPerVerifyWidth) {
+  GraphAnnotationIds ids;
+  Config::SessionOptions options;
+  EXPECT_EQ(GraphTimingWarmupRuns(options), 3u);
+  options.config_entries.emplace_back("ep.cuda.min_num_runs_before_cuda_graph_capture", "4");
+  ASSERT_EQ(GraphTimingWarmupRuns(options), 5u);
+  ids.SetTimingWarmupRuns(GraphTimingWarmupRuns(options));
+  const auto first = *DecodeGraphKey(1, 5, 8, 0);
+  const auto second = *DecodeGraphKey(1, 5, 16, 0);
+  auto* a = ids.GetOrAssign(first);
+  ASSERT_NE(a, nullptr);
+  EXPECT_EQ(ids.GetOrAssign(first), a);
+  for (size_t run = 0; run < 5; ++run) EXPECT_TRUE(a->NoteSuccessfulRun());
+  EXPECT_FALSE(a->NoteSuccessfulRun());
+  auto* b = ids.GetOrAssign(second);
+  ASSERT_NE(b, nullptr);
+  EXPECT_NE(a->id, b->id);
+  for (size_t run = 0; run < 5; ++run) EXPECT_TRUE(b->NoteSuccessfulRun());
+  EXPECT_FALSE(a->NoteSuccessfulRun());
+  EXPECT_FALSE(b->NoteSuccessfulRun());
+}
+
 TEST(VarlenDecoderIOTest, GraphIdsAreNotReusedAfterAnAllocatorIsDestroyed) {
   // Destroying an Engine and building another over the same Model must not hand the new decoder an
   // id whose graph the session may still hold.

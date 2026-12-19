@@ -256,7 +256,15 @@ struct BlockDrafter {
   int LastGraphAnnotationId() const noexcept { return last_graph_annotation_id_; }
   size_t CapturedGraphCount() const noexcept { return graph_ids_.size(); }
 
-  void RecordVerifyStepLatency(size_t verify_tokens, float step_ms) noexcept;
+  struct AdaptiveProposal {
+    size_t context_length{};  // Processed tokens plus the anchor, excluding draft tokens.
+    size_t draft_width{};
+  };
+  AdaptiveProposal LastAdaptiveProposal(const Request* request) const noexcept;
+  bool LastRunWasGraphWarmup() const noexcept { return last_run_was_graph_warmup_; }
+  void RecordDsparkVerifyStepLatency(size_t verify_tokens, float step_ms) noexcept;
+  void RecordDflash2VerifyStepLatency(size_t verify_tokens, float step_ms, size_t verify_context_length,
+                                     size_t next_context_length, bool graph_warmup) noexcept;
   static bool IsAdaptiveDraftEnabled(const Config::Model::Dflash2& config, size_t request_count,
                                      bool greedy, size_t max_draft_tokens) noexcept;
   // Proposals run inside the Engine's catch-all step handlers, so they only record that the
@@ -287,6 +295,7 @@ struct BlockDrafter {
     std::vector<int32_t> spill_blocks;
     size_t cached_positions{};
     size_t context_start{};
+    AdaptiveProposal adaptive_proposal;
   };
 
   bool HasContext(const RequestState& state, size_t end_position) const noexcept;
@@ -350,6 +359,7 @@ struct BlockDrafter {
   bool graph_capture_enabled_{};
   bool pin_block_table_width_{false};
   int last_graph_annotation_id_{-1};
+  bool last_run_was_graph_warmup_{};
   GraphAnnotationIds graph_ids_;
   size_t buffer_generation_{};
   std::vector<int32_t> free_blocks_;
@@ -358,8 +368,10 @@ struct BlockDrafter {
 
   BlockDrafterHostStaging staging_;
   std::unique_ptr<OrtRunOptions> run_options_;
-  std::array<float, 3> adaptive_bucket_ema_ms_{};
-  std::array<uint32_t, 3> adaptive_bucket_obs_{};
+  // DFlash2 separates contexts; DSpark keeps its original shared costs and per-width warmup.
+  std::array<std::array<float, 3>, 2> adaptive_verify_ema_ms_{};
+  std::array<uint8_t, 3> dspark_verify_warmup_{};
+  std::array<float, 3> AdaptiveVerifyCosts(size_t context_length) const noexcept;
 };
 
 // DSpark block-drafter type aliases over the shared BlockDrafter runtime.

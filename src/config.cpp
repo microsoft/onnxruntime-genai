@@ -4298,6 +4298,38 @@ void SetProviderOption(Config& config, std::string_view provider_name, std::stri
   }
 }
 
+size_t GraphTimingWarmupRuns(const Config::SessionOptions& session_options) {
+  // CUDA EP variants warm up eagerly before recording a graph. The current default is two
+  // eager runs; include the capture run itself. Allow extra warmup from either the provider
+  // bridge or plugin settings without depending on which CUDA EP was loaded.
+  size_t warmup_and_capture = 3;
+  const auto consider = [&](const std::string& value) {
+    try {
+      const int warmup = std::stoi(value);
+      if (warmup >= 0) {
+        warmup_and_capture = std::max(warmup_and_capture, static_cast<size_t>(warmup) + 1);
+      }
+    } catch (const std::invalid_argument&) {
+      // Not a warmup count.
+    } catch (const std::out_of_range&) {
+      // Not a warmup count supported by the provider.
+    }
+  };
+  for (const auto& provider : session_options.provider_options) {
+    if (provider.name != "cuda") continue;
+    for (const auto& [key, value] : provider.options) {
+      if (key == "min_num_runs_before_cuda_graph_capture") consider(value);
+    }
+  }
+  for (const auto& [key, value] : session_options.config_entries) {
+    if (key == "ep.cuda.min_num_runs_before_cuda_graph_capture" ||
+        key == "ep.cudaexecutionprovider.min_num_runs_before_cuda_graph_capture") {
+      consider(value);
+    }
+  }
+  return warmup_and_capture;
+}
+
 bool IsGraphCaptureEnabled(const Config::SessionOptions& session_options) {
   for (const auto& provider : session_options.providers) {
     const auto provider_options = std::find_if(session_options.provider_options.begin(),
