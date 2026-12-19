@@ -654,11 +654,8 @@ void VarlenDecoderIO::PrepareInputIds(std::shared_ptr<DecoderOnly_Model> model, 
     if (device_input_ids.size() != num_tokens) {
       throw std::runtime_error("Packed device input IDs do not match the step token count.");
     }
-    if (!model->p_device_inputs_->Cast(
-            device_input_ids.Span().data(), device_span.Span().data(),
-            Ort::TypeToTensorType<int32_t>, Ort::TypeToTensorType<int64_t>, num_tokens)) {
-      throw std::runtime_error("The model device cannot cast packed input IDs to int64.");
-    }
+    CastOrThrow(*model->p_device_inputs_, device_input_ids.Span().data(), device_span.Span().data(),
+                Ort::TypeToTensorType<int32_t>, Ort::TypeToTensorType<int64_t>, num_tokens);
   }
 
   for (size_t i = 0, running_length = 0; i < scheduled_requests.size(); ++i) {
@@ -1180,9 +1177,9 @@ std::vector<DeviceSpan<float>> VarlenDecoderIO::ProcessLogits() {
   }
 
   if (requires_cast && rows_are_contiguous) {
-    model_.p_device_inputs_->Cast(logits_bytes.Span().data(), logits_fp32_span.Span().data(),
-                                  active_logits_->GetType(), Ort::TypeToTensorType<float>,
-                                  valid_token_indices_.size() * static_cast<size_t>(vocab_size));
+    CastOrThrow(*model_.p_device_inputs_, logits_bytes.Span().data(), logits_fp32_span.Span().data(),
+                active_logits_->GetType(), Ort::TypeToTensorType<float>,
+                valid_token_indices_.size() * static_cast<size_t>(vocab_size));
     for (size_t i = 0; i < valid_token_indices_.size(); ++i) {
       logits_vector.push_back(logits_fp32_span.subspan(i * vocab_size, vocab_size));
     }
@@ -1194,7 +1191,8 @@ std::vector<DeviceSpan<float>> VarlenDecoderIO::ProcessLogits() {
       auto logits_of_last_token_fp32 = logits_fp32_span.subspan(i * vocab_size, vocab_size);
       void* src_data = logits_bytes_vector[i].Span().data();
       void* dst_data = logits_of_last_token_fp32.Span().data();
-      model_.p_device_inputs_->Cast(src_data, dst_data, active_logits_->GetType(), Ort::TypeToTensorType<float>, vocab_size);
+      CastOrThrow(*model_.p_device_inputs_, src_data, dst_data, active_logits_->GetType(),
+                  Ort::TypeToTensorType<float>, vocab_size);
       logits_vector.push_back(logits_of_last_token_fp32);
     } else {
       auto logits_of_last_token_fp32 = model_.p_device_inputs_->WrapMemory<float>(

@@ -25,12 +25,18 @@ namespace fs = std::filesystem;
 namespace engine_benchmark {
 namespace {
 
-// versions.json is staged beside the running executable.
+// versions.json is staged beside the executable only by the Linux CUDA dependency resolver. Without
+// it the recorded versions stay "unknown".
 nlohmann::json ReadStagedVersions(const fs::path& executable) {
+  // An empty path would resolve versions.json against the working directory.
+  if (executable.empty()) {
+    return nlohmann::json::object();
+  }
+
   const fs::path versions_path = executable.parent_path() / "versions.json";
   std::ifstream file(versions_path, std::ios::binary);
   if (!file) {
-    throw std::runtime_error("versions.json not found beside executable: " + executable.string());
+    return nlohmann::json::object();
   }
 
   nlohmann::json versions;
@@ -155,6 +161,17 @@ int DispatchScenarios(const fs::path& executable, const fs::path& config_path, c
   return any_scenario_failed ? 1 : 0;
 }
 
+// Path of the running executable, used to find the staged versions.json. Only Linux stages that
+// file, so other platforms return an empty path instead of resolving a location that cannot hold it.
+fs::path CurrentExecutable() {
+#if defined(__linux__)
+  // /proc/self/exe is a Linux virtual path that points to the currently running executable.
+  return fs::canonical("/proc/self/exe");
+#else
+  return {};
+#endif
+}
+
 }  // namespace engine_benchmark
 
 int main(int argc, char** argv) {
@@ -173,8 +190,7 @@ int main(int argc, char** argv) {
       }
     }
 
-    // /proc/self/exe is a Linux virtual path that points to the currently running executable
-    return engine_benchmark::DispatchScenarios(fs::canonical("/proc/self/exe"), config_path, out_dir);
+    return engine_benchmark::DispatchScenarios(engine_benchmark::CurrentExecutable(), config_path, out_dir);
   } catch (const std::exception& ex) {
     std::cerr << "engine_benchmark failed: " << ex.what() << std::endl;
     return 1;
