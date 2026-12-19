@@ -520,10 +520,10 @@ TEST_F(Qwen4GraphNativeTest, StrictKvLayoutChecksTheSelectedTargetGraph) {
     config->model.decoder.num_hidden_layers = 2;
     config->model.decoder.head_size = 256;
     config->model.decoder.kv_cache.emplace();
-    config->model.decoder.kv_cache->format.preset = "int8_token_head";
+    config->model.decoder.kv_cache->format.preset = "int8";
     try {
       static_cast<void>(CreateModel(GetOrtEnv(), std::move(config)));
-      FAIL() << "The selected graph's untransformed layout must be rejected";
+      FAIL() << "The selected graph's float16 layout must be rejected";
     } catch (const std::runtime_error& error) {
       EXPECT_NE(std::string{error.what()}.find("declares float16 storage instead of int8"), std::string::npos)
           << error.what();
@@ -531,7 +531,7 @@ TEST_F(Qwen4GraphNativeTest, StrictKvLayoutChecksTheSelectedTargetGraph) {
   }
 }
 
-TEST_F(Qwen4GraphNativeTest, RuntimeProfileKvFormatReachesSessionOptions) {
+TEST_F(Qwen4GraphNativeTest, RuntimeProfileDeclaresTheKvFormat) {
   const ScopedEnvironmentVariable profile{"ORTGENAI_ENABLE_RUNTIME_PROFILE", "kv-profile"};
   auto config = CreateConfig(GetOrtEnv(), MODEL_PATH "engine/synthetic-qwen4");
   OverlayConfig(*config, R"({"runtime_profiles":[{
@@ -539,8 +539,9 @@ TEST_F(Qwen4GraphNativeTest, RuntimeProfileKvFormatReachesSessionOptions) {
     "overlay":{"model":{"decoder":{"kv_cache":{"format":{"preset":"fp16","strict":false}}}}}
   }]})");
   auto model = CreateModel(GetOrtEnv(), std::move(config));
-  EXPECT_TRUE(model->session_options_->HasConfigEntry("session.kv_cache.preset"));
-  EXPECT_TRUE(model->session_options_->HasConfigEntry("session.kv_cache.strict"));
+  ASSERT_TRUE(model->config_->model.decoder.kv_cache.has_value());
+  EXPECT_EQ(model->config_->model.decoder.kv_cache->format.preset, "fp16");
+  EXPECT_FALSE(model->config_->model.decoder.kv_cache->format.strict);
 }
 
 TEST_F(Qwen4GraphNativeTest, CudaPluginStage0AttentionUpdatesTheNextDecodeSidePlaneInput) {

@@ -10,15 +10,25 @@ The `Engine` can use either static batching or dynamic batching. This document f
 
 The dynamic path manages paged KV decoder state together with per-request search and sampler state. When the decoder manifest also declares `fixed_conv` or `fixed_recurrent` state groups, `PagedCacheManager` owns a `FixedStatePool` and reserves, stages, and commits its per-request slots inside the same transaction as the paged blocks. `HybridDecoderIO` binds those fixed tensors alongside the existing packed variable-length contract. Execution is selected from manifest capabilities rather than model names, and every Engine-owned mutable state participates in the same transaction boundary.
 
-`model.decoder.kv_cache.format` is resolved after automatic runtime-profile selection.
-With `strict=true` (the default), session creation checks the effective tensor storage
-types, packed head extents, and side-plane types and extents. Qwen4 checks the selected
-target graph, including both dual-GPU partitions and recreated sessions, against each
-partition's own paged layers. These are **layout checks, not codec attestation**: ORT's
-session tensor metadata does not expose the effective attention codec or rotation,
-so equal-layout codecs such as rotated and unrotated INT8 cannot be distinguished.
-Use an ORT build supporting the requested codec and validate inference numerically;
-`strict=false` additionally permits fallback to an incompatible exported layout.
+`model.decoder.kv_cache.format` declares the KV cache format the decoder graph stores. The
+format is part of the model (the attention nodes' `k_cache_format` / `v_cache_format` attributes,
+the cache storage types, and the side planes); ONNX Runtime does not change it when it creates a
+session, and GenAI rejects `session.kv_cache.*` session options. A package ships each format as a
+graph variant written by `python -m onnxruntime.tools.kv_cache_format_variant` next to the shared
+weights, and a runtime profile selects a variant and declares its format together
+(`overlay.model.decoder.filename` and `overlay.model.decoder.kv_cache`). The declaration is
+resolved after automatic runtime-profile selection. With `strict=true` (the default), session
+creation checks it against the session's tensor storage types, packed head extents, and side-plane
+types and extents. Qwen4 checks the selected target graph, including both dual-GPU partitions and
+recreated sessions, against each partition's own paged layers. Qwen4 runs another graph of the
+package in place of the decoder graph (a context tier, an MTP draft count, or an offload target)
+only when that graph stores the decoder graph's KV cache formats, so a variant a profile selected
+stays in effect. These are **layout checks, not codec attestation**: ORT's session tensor metadata
+does not expose the effective attention codec or rotation, so equal-layout codecs such as rotated
+and unrotated INT8 cannot be distinguished. `strict=false` accepts a graph whose layout differs
+from the declaration; Qwen4 then treats a graph it cannot read as possibly CPTC. Preset names
+that the shared grammar parks (`bf16k_fp16v`, `int8_token_head`, `int4_token_head`, `sealkv_*`)
+still declare their formats.
 
 Qwen4 runtime-format side planes are in-place stores, including on Stage 0 of a
 dual-GPU target. Each side-plane output shares its corresponding input allocation
