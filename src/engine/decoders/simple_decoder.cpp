@@ -50,7 +50,8 @@ SimpleDecoder::SimpleDecoder(std::shared_ptr<DecoderOnly_Model> model,
                      model_->config_->model.decoder.inputs.tree_parent_ids.empty()
                          ? 0
                          : cache_manager_->MaxDraftTreeTokensPerStep()));
-    graph_buffers_->graph_ids.SetTimingWarmupRuns(GraphTimingWarmupRuns(model_->config_->model.decoder.session_options));
+    graph_buffers_->graph_ids.SetTimingWarmupRuns(
+        GraphTimingWarmupRuns(model_->config_->model.decoder.session_options));
   }
   if (model_->p_device_kvcache_ && model_->p_device_kvcache_->GetType() == DeviceType::CUDA) {
     elastic_coordinator_ = ElasticKvMoeCoordinator::ForDevice(model_->p_device_kvcache_);
