@@ -2511,8 +2511,10 @@ overrides the exponent at every context length. If the override cannot be read, 
 uses the default exponents and attempts to emit one warning per process when warning logging
 is enabled. The Engine whose adaptive proposal observed the failure logs it at the end of
 `Engine::Run`, after the step's events are published to the caller's buffer, so log callbacks
-never run inside a proposal or its step error handlers. Engine runs started from that callback
-are rejected.
+never run inside a proposal or its step error handlers. If the caller's buffer cannot hold all
+of the step's events, the warning waits for the later `Run` that drains the last queued event.
+While the callback runs, a `Run` on the Engine that is logging the warning is rejected. The
+guard is per Engine, so the callback can still run a different Engine.
 Online bucket costs exclude sampled requests and budget-truncated tails, whose execution
 paths do not represent steady adaptive greedy verification. Sampled and batched partial
 steps do not gain adaptive-bucket graph eligibility merely because the model enables it.
