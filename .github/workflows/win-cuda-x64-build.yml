@@ -209,6 +209,10 @@ jobs:
         run: |
           python -m pytest -sv test/python/models/test_gemma4_models.py --test_models test/models -k fixed_output_cuda
 
+      - name: Test LFM3-VL CUDA graph capture replay
+        run: |
+          python -m pytest -sv test/python/models/test_lfm3_vl_models.py --test_models test/models -k cuda_graph_capture_matches_no_capture
+
       - name: Run the Java tests
         run: |
           ctest --test-dir $env:binaryDir\src\java --build-config Release --verbose --timeout 10800

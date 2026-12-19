@@ -555,7 +555,16 @@ def _cuda_export(test_data_path, tmp_path, extra_options):
 def _with_graph_capture(model_dir, capture):
     config = og.Config(os.fspath(model_dir))
     config.set_provider_option("cuda", "enable_cuda_graph", capture)
+    # At INFO, ONNX Runtime logs each decoder run that replays a captured graph.
+    config.overlay(json.dumps({"model": {"decoder": {"session_options": {"log_severity_level": 1}}}}))
     return og.Model(config)
+
+
+def _replayed_runs(capfd):
+    """The number of replayed runs in the decoder log, and the log's tail for a failure message."""
+    # Under Python on Windows, ONNX Runtime's log reaches stderr as UTF-16.
+    log = capfd.readouterr().err.replace("\x00", "")
+    return log.count("Replaying the captured"), log[-2000:]
 
 
 def test_lfm3_vl_window_sized_kv_caches_refuse_cuda_graph_capture(test_data_path, tmp_path):
@@ -566,10 +575,15 @@ def test_lfm3_vl_window_sized_kv_caches_refuse_cuda_graph_capture(test_data_path
 
 # The prompt, whole or in chunks, runs without capture; the steps after it replay the captured decoder.
 @pytest.mark.parametrize("chunk_size", [None, 64])
-def test_lfm3_vl_cuda_graph_capture_matches_no_capture(test_data_path, tmp_path, chunk_size):
+def test_lfm3_vl_cuda_graph_capture_matches_no_capture(test_data_path, tmp_path, capfd, chunk_size):
     output = _cuda_export(test_data_path, tmp_path, {"enable_cuda_graph": True})
     import test_lfm3  # noqa: PLC0415
 
     _, expected_logits = _generate_stand_in(_with_graph_capture(output, "0"), chunk_size)
+    replayed, log_tail = _replayed_runs(capfd)
+    assert replayed == 0, log_tail
     _, logits = _generate_stand_in(_with_graph_capture(output, "1"), chunk_size, follow=expected_logits)
+    # The logits would also agree if every step ran without the captured graph.
+    replayed, log_tail = _replayed_runs(capfd)
+    assert replayed > 0, log_tail
     np.testing.assert_allclose(logits, expected_logits, rtol=0, atol=test_lfm3.ATOL["cuda"])
