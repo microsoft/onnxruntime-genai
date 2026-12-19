@@ -86,10 +86,11 @@ def zero_dead_channels(w: np.ndarray, rel: float = 1e-6) -> np.ndarray:
     """Zero the input rows / output columns of expert matrices w [B, K, N] whose RMS is below rel * the expert RMS.
 
     The checkpoint's MXFP4 experts keep hundreds of dead FC1 neurons per expert as ~1e-15 weights (E8M0 scales down to
-    2^-63). cptc_quant divides each column by its RMS-derived scale plus a 1e-10 epsilon whose sign can cancel the
+    2^-63). cptc_quant divided each column by its RMS-derived scale plus a 1e-10 epsilon whose sign can cancel the
     scale, turning such a column into a large outlier that the Hadamard rotation smears over its 128-column group.
     Exact zeros take the quantizer's dead-channel path instead; the zeroed weights contribute nothing (bf16 products
-    of ~1e-15 weights).
+    of ~1e-15 weights). cptc_quant 19859cf (branch tlwu/dead-channels-gpu-hessian) quantizes such channels as exact
+    zeros itself; this stays so that the packages remain reproducible with earlier cptc_quant versions.
     """
     w = np.ascontiguousarray(w, dtype=np.float32)
     rms = np.sqrt(np.mean(w * w, axis=(1, 2), keepdims=True))
