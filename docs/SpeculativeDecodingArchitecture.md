@@ -7,7 +7,7 @@ guidance, sampling, continuation, or statistics behavior. For setup and public c
 
 This document's state machine belongs to the single-sequence `Generator` API. The dynamic Engine's
 caller-supplied greedy proposals use the Engine transaction and cache-reservation machinery instead;
-see [Paged Attention Engine](paged_attention_engine.md#caller-supplied-speculative-drafts).
+see [Paged Attention Engine](paged_attention_engine.md#speculative-drafts).
 
 ## Source map
 

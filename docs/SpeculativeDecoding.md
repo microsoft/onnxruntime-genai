@@ -18,7 +18,7 @@ The continuous-batching `Engine` also has a lower-level API for **caller-supplie
 proposals**. It is not a third automatic proposer strategy: the application produces the draft
 tokens and attaches them to an individual `Request` for its next Engine step. See
 [Engine caller-supplied proposals](#engine-caller-supplied-proposals) and
-[Paged Attention Engine](paged_attention_engine.md#caller-supplied-speculative-drafts).
+[Paged Attention Engine](paged_attention_engine.md#speculative-drafts).
 
 ## Choose a method
 
