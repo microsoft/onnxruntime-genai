@@ -699,16 +699,24 @@ class ElasticKvMoeCoordinator {
     }
   }
 
+  // A pinned requirement is the cumulative target when the pool pinned, and the retained floor counts abandoned pages
+  // that may have been mapped under a later part of the target. The two can cover different bytes, so their maximum is
+  // not a safe floor: keep the current target while both exist.
   void ReconcileReclaimFloorLocked() noexcept {
     bool any_expanded = false;
+    bool any_pinned = false;
     uint64_t max_pinned = retained_reclaim_bytes_;
     for (const auto& [owner, st] : pools_) {
       (void)owner;
       if (st.expanded) {
         any_expanded = true;
       }
+      if (st.pinned_reclaim_bytes > 0) {
+        any_pinned = true;
+      }
       max_pinned = std::max(max_pinned, st.pinned_reclaim_bytes);
     }
+    if (any_pinned && retained_reclaim_bytes_ > 0) return;
     if (!any_expanded && reclaim_target_bytes_ > max_pinned) {
       reclaim_target_bytes_ = max_pinned;
       device_->SetElasticMoeReclaimBytes(reclaim_target_bytes_);

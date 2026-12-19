@@ -133,6 +133,9 @@ When cleanup fails, the Engine stops using that pool: later growth, tail pins, a
 throw instead of mapping more pages, so the Engine must be closed. Closing the Engine retries
 the release; any pages the driver still refuses to unmap keep the elastic reclaim target in
 effect for the lifetime of the device's coordinator, because that VRAM is still in use.
+A pool's pinned reclaim requirement and the floor retained for abandoned pages can cover
+different allocations, so while both exist the coordinator keeps the current reclaim target
+instead of lowering it to the larger of the two.
 
 Elastic reclaim-floor reductions and pool removal take the same device-wide lease as mapping,
 so expert memory cannot expand into memory another pool is still mapping. Target-empty
