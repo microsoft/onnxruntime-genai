@@ -28,12 +28,14 @@ _ONNX_FROM_TORCH = {
     torch.int32: TensorProto.INT32,
     torch.int64: TensorProto.INT64,
     torch.int8: TensorProto.INT8,
+    torch.uint8: TensorProto.UINT8,
 }
 _TORCH_FROM_TYPE = {
     "tensor(bfloat16)": torch.bfloat16,
     "tensor(float)": torch.float32,
     "tensor(float16)": torch.float16,
     "tensor(int8)": torch.int8,
+    "tensor(uint8)": torch.uint8,
     "tensor(int32)": torch.int32,
 }
 

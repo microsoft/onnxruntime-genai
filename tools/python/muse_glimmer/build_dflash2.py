@@ -14,7 +14,7 @@ outputs `draft_candidate_ids` [batch, 15, 16] and the candidate lattice `draft_s
 Muse Glimmer specifics, matching dflash2_ref.py:
   - The drafter consumes raw token embeddings, while the target's embedding model emits RMS-normalized ones, so the
     block embeddings are scaled back by each token's RMS (a [vocab] FP32 table).
-  - Candidate logits use the target's INT8 LM head without its output multiplier and soft cap. The head is not
+  - Candidate logits use the target's INT4 or INT8 LM head without its output multiplier and soft cap. The head is not
     duplicated: the drafter references the target's `lm_head.*` initializers in `model.onnx.data`, which GenAI loads
     once for both sessions (`shared_initializers`).
   - fc and the attention / MLP projections are INT4 (block 32, MSE scales, SM80-prepacked MatMulNBits); the
@@ -43,13 +43,13 @@ from build_package import (
     MODEL,
     MS,
     RMS_EPS,
-    Checkpoint,
     DataWriter,
     Graph,
+    open_checkpoint,
     save_model,
     write_new_text,
 )
-from quant_utils import prepack_sm80, quantize_int4_mse, sm80_prepack_supported
+from quant_utils import prepack_sm80, quantize_int4_mse, sm80_prepack_supported, swiglu_block4_order
 from safetensors import safe_open
 
 DRAFTER = Path("/data/models/Muse-Glimmer-1.5-30B-assistant")
@@ -77,8 +77,8 @@ def lm_head_tensors(package: Path) -> tuple[list[onnx.TensorProto], dict]:
         raise ValueError(f"{package}/model.onnx has no {LM_HEAD_INITS} (the LM head must be MatMulNBits)")
     node = next(n for n in model.graph.node if n.op_type == "MatMulNBits" and n.input[1] == "lm_head.qweight")
     attrs = {a.name: onnx.helper.get_attribute_value(a) for a in node.attribute}
-    if attrs.get("bits") != 8 or "aux_hidden_states" not in {o.name for o in model.graph.output}:
-        raise ValueError("the target needs an INT8 MatMulNBits LM head and an aux_hidden_states output")
+    if attrs.get("bits") not in (4, 8) or "aux_hidden_states" not in {o.name for o in model.graph.output}:
+        raise ValueError("the target needs an INT4 or INT8 MatMulNBits LM head and an aux_hidden_states output")
     if inits["lm_head.scales"].data_type not in (F16, BF16):
         raise ValueError("the target's LM head scales must be FP16 or BF16")
     return [inits[n] for n in LM_HEAD_INITS], attrs
@@ -123,7 +123,7 @@ def build_dflash2(package: Path, drafter: Path = DRAFTER, model_dir: Path = MODE
         stats["bf16"] += t.numel() * 2
         return g.init(name, t.to(torch.bfloat16).contiguous())
 
-    def linear(x: str, weight: torch.Tensor, name: str, quantize: bool = True) -> str:
+    def linear(x: str, weight: torch.Tensor, name: str, quantize: bool = True, activation: str = "") -> str:
         n, k = weight.shape
         if quantize and sm80_prepack_supported(n, k, 4, 32):
             packed, scales = quantize_int4_mse(weight)
@@ -141,7 +141,10 @@ def build_dflash2(package: Path, drafter: Path = DRAFTER, model_dir: Path = MODE
                 block_size=32,
                 accuracy_level=0,
                 weight_prepacked=1,
+                **({"activation": activation} if activation else {}),
             )
+        if activation:
+            raise ValueError(f"{name}: activation={activation} needs an INT4 MatMulNBits")
         return g.op("MatMul", [x, bf16_init(f"{name}.weight_t", weight.t())], f"/dflash2/{name}/MatMul")
 
     def rms(x: str, weight: torch.Tensor, name: str) -> str:
@@ -188,7 +191,7 @@ def build_dflash2(package: Path, drafter: Path = DRAFTER, model_dir: Path = MODE
     ctx = rms(linear("aux_hidden_states", w["fc.weight"], "fc"), w["hidden_norm.weight"], "hidden_norm")
 
     # Block embeddings: the target's normalized rows times each token's RMS give the raw embeddings.
-    raw = Checkpoint(model_dir).get("model.language_model.embed_tokens.weight")
+    raw = open_checkpoint(model_dir).get("model.language_model.embed_tokens.weight")
     token_rms = torch.cat(
         [raw[s : s + 16384].float().pow(2).mean(-1).add(RMS_EPS).sqrt() for s in range(0, raw.shape[0], 16384)]
     )
@@ -328,8 +331,12 @@ def build_dflash2(package: Path, drafter: Path = DRAFTER, model_dir: Path = MODE
         )
         m_delta = conv_deltas(y, w[f"{p}.mlp_conv.kernel_projection.weight"], f"{p}.mlp_conv")
         y = conv(y, m_delta, 0, w[f"{p}.mlp_conv.base_kernel"][0], f"{p}.mlp_conv.prepare")
-        gu = linear(y, torch.cat([w[f"{p}.mlp.gate_proj.weight"], w[f"{p}.mlp.up_proj.weight"]]), f"{p}.mlp.gate_up")
-        act = g.op("SwiGLU", [gu], f"/dflash2/{p}/SwiGLU", domain=MS)
+        wgu = torch.cat([w[f"{p}.mlp.gate_proj.weight"], w[f"{p}.mlp.up_proj.weight"]])
+        if recipe.get("fused_swiglu", False):
+            act = linear(y, wgu[swiglu_block4_order(wgu.shape[0])], f"{p}.mlp.gate_up", activation="swiglu")
+        else:
+            gu = linear(y, wgu, f"{p}.mlp.gate_up")
+            act = g.op("SwiGLU", [gu], f"/dflash2/{p}/SwiGLU", domain=MS)
         h = conv(
             linear(act, w[f"{p}.mlp.down_proj.weight"], f"{p}.mlp.down_proj"),
             m_delta,
@@ -339,7 +346,7 @@ def build_dflash2(package: Path, drafter: Path = DRAFTER, model_dir: Path = MODE
         )
     final, _ = skip_rms(residual, h, w["norm.weight"], "norm")
 
-    # The 15 mask rows of each block -> raw logits of the shared INT8 LM head -> top-16 candidates.
+    # The 15 mask rows of each block -> raw logits of the shared LM head -> top-16 candidates.
     sel = g.op(
         "Reshape",
         [
@@ -366,7 +373,7 @@ def build_dflash2(package: Path, drafter: Path = DRAFTER, model_dir: Path = MODE
         domain=MS,
         K=int(head_attrs["K"]),
         N=int(head_attrs["N"]),
-        bits=8,
+        bits=int(head_attrs["bits"]),
         block_size=int(head_attrs["block_size"]),
         accuracy_level=0,
         weight_prepacked=int(head_attrs.get("weight_prepacked", 0)),

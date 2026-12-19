@@ -3031,7 +3031,9 @@ TEST_F(EngineRunTest, FatalFailureFinishesLastPendingSpeculativeToken) {
   const int32_t eos = EosToken(*model_);
   const int32_t filler = eos == 5 ? 6 : 5;
   auto engine = MakeDoublesEngine(model_, /*capacity=*/2, filler);
-  engine.cache->SetMaxDraftTokensPerStep(kMaxDraftTokensPerStep);
+  // Seven drafts: the verify step publishes them and its bonus token, then the two queued requests fail.
+  constexpr size_t kDrafts = 7;
+  engine.cache->SetMaxDraftTokensPerStep(kDrafts);
   auto abandoned = CreateEngineRequest(engine.engine);
   auto survivor = CreateEngineRequest(engine.engine);
   ExternalRequestReference abandoned_external{*abandoned};
@@ -3058,9 +3060,9 @@ TEST_F(EngineRunTest, FatalFailureFinishesLastPendingSpeculativeToken) {
   engine.cache->ThrowDeallocateInvariantFailureOnce();
   EXPECT_TRUE(engine.engine->HasPendingRequests());
 
-  std::array<EngineEvent, kMaxGeneratedTokensPerStep + 1> events;
+  std::array<EngineEvent, kDrafts + 2> events;
   ASSERT_EQ(engine.engine->Run(events), events.size());
-  constexpr std::array<int32_t, kMaxGeneratedTokensPerStep - 1>
+  constexpr std::array<int32_t, kDrafts>
       expected_tokens{12, 13, 14, 15, 16, 17, 25};
   for (size_t i = 0; i < expected_tokens.size(); ++i) {
     EXPECT_EQ(events[i].request, survivor);

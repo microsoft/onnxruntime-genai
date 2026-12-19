@@ -16,7 +16,9 @@ ORT CUDA (plugin) EP:
   The LM head unembeds the final norm output in FP16, then applies output_multiplier and the tanh soft cap in FP32.
 
 All linear projections are MatMulNBits (symmetric, block 32) with INT4 or INT8 weights stored in the CUDA SM80
-fpA_intB layout (weight_prepacked=1). The KV cache is BF16 or INT8 with calibrated per-channel scales.
+fpA_intB layout (weight_prepacked=1). The KV cache is BF16 or INT8 with calibrated per-channel scales; the global
+layers can instead keep a packed per-channel INT4 cache (kv_cache_global). With fused_swiglu, the INT4 gate/up
+projection applies the SwiGLU itself (MatMulNBits activation="swiglu").
 """
 
 from __future__ import annotations
@@ -41,9 +43,11 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parents[2] / "src" / "python" / "py" / "models"))
 
-from quant_utils import prepack_sm80, quantize_blockwise, sm80_prepack_supported  # noqa: E402
+from quant_utils import prepack_sm80, quantize_blockwise, sm80_prepack_supported, swiglu_block4_order  # noqa: E402
 
 MODEL = Path("/data/models/Muse-Glimmer-1.5-30B")
+# GenAI's "int4" shorthand means per-(token, head) scales; the static calibrated scales are per channel.
+INT4_PER_CHANNEL = {"dtype": "int4", "granularity": "per_channel"}
 HIDDEN = 6656
 INTER = 19968
 HEADS = 32
@@ -90,10 +94,18 @@ class Recipe:
     # LM head activation / scale type ("fp16" keeps 8x finer logit steps than BF16) and the logits output type.
     lm_head_dtype: str = "fp16"
     logits_dtype: str = "fp32"
+    # With lm_head 4: safetensors of GPTQ head codes ("qweight" [N, K / 2], "scales" [N, K / 32] in the head's
+    # activation type) from lm_head_gptq.py; empty quantizes the INT4 head with RTN.
+    lm_head_codes: str = ""
     # Directory of gptq.py output: INT4 groups take their codes and BF16 scales from layer_<i>.safetensors.
     int4_weights: str = ""
     kv_cache: str = "bf16"  # "bf16" or "int8" (symmetric per-channel, calibrated kv_scales JSON)
     kv_scales: str = ""
+    # "int4": the 13 NoPE global layers keep a packed per-channel INT4 cache (uint8 [.., HEAD / 2], scales from
+    # kv_scales_global: kv_calibrate.py --qmax 7 --layers global). Halves their KV (0.87 GiB at 256K) at about +0.008
+    # KLD; "" keeps kv_cache for every layer.
+    kv_cache_global: str = ""
+    kv_scales_global: str = ""
     context_length: int = 262144
     # Fused graph: SandwichNorm for every norm (FP32 1 + w scales; post-norm + residual add + pre-norm in one kernel)
     # and the attention gate as PagedAttention's output_gate. False uses stock (Skip)SimplifiedLayerNormalization
@@ -105,9 +117,16 @@ class Recipe:
     # Layers whose output residual stream is emitted as `aux_hidden_states` [num_tokens, len * hidden] (BF16, in this
     # order) for a DFlash 2 drafter: [1, 13, 25, 37, 49] for meta-models/Muse-Glimmer-1.5-30B-assistant.
     aux_layers: list = field(default_factory=list)
+    # INT4 gate/up projections apply the SwiGLU in MatMulNBits (activation="swiglu", gate and up rows interleaved in
+    # blocks of 4) instead of a separate SwiGLU node; the DFlash 2 drafter follows the target. Needs ORT with the
+    # CUDA MatMulNBits activation attribute.
+    fused_swiglu: bool = False
 
     def bits(self, layer: int, group: str) -> int:
         return int(self.overrides.get(f"{layer}.{group}", getattr(self, group)))
+
+    def int4_kv(self, layer: int) -> bool:
+        return self.kv_cache_global == "int4" and layer not in LOCAL_LAYERS
 
 
 def logits_type(r: Recipe) -> int:
@@ -134,6 +153,36 @@ class Checkpoint:
 
     def layer(self, i: int, suffix: str) -> torch.Tensor:
         return self.get(f"model.language_model.layers.{i}.{suffix}")
+
+
+class QatCheckpoint(Checkpoint):
+    """The official quantization-aware-trained checkpoint (meta-models/Muse-Glimmer-1.5-30B-INT4, `fractional_q4`):
+    `<module>.weight` of every packed module dequantizes exactly to the trained BF16 weight,
+    ((q + offset) * scale) per group of 256 (packed_quant_config.json); other tensors are read as stored."""
+
+    GROUP = 256
+
+    def get(self, name: str) -> torch.Tensor:
+        base = name[: -len(".weight")] if name.endswith(".weight") else None
+        if base is None or f"{base}.weight_packed" not in self.index:
+            return super().get(name)
+        packed = super().get(f"{base}.weight_packed")
+        scale = super().get(f"{base}.weight_scale").float()
+        offset = super().get(f"{base}.weight_offset").float()
+        n = packed.shape[0]
+        q = torch.stack([packed & 0x0F, packed >> 4], dim=-1).reshape(n, -1).float()
+        q = q.view(n, -1, self.GROUP) + offset[..., None]
+        return (q * scale[..., None]).view(n, -1).to(torch.bfloat16)
+
+
+def open_checkpoint(model_dir: Path) -> Checkpoint:
+    config = json.loads((model_dir / "config.json").read_text())
+    method = (config.get("quantization_config") or {}).get("quant_method")
+    if method == "fractional_q4":
+        return QatCheckpoint(model_dir)
+    if method is not None:
+        raise ValueError(f"{model_dir}: unsupported quantization_config.quant_method {method!r}")
+    return Checkpoint(model_dir)
 
 
 def onnx_dtype(t: torch.Tensor) -> int:
@@ -268,7 +317,7 @@ def save_model(g: Graph, path: Path, graph_name: str):
 
 class GlimmerBuilder:
     def __init__(self, model_dir: Path, out_dir: Path, recipe: Recipe, max_layers: int | None = None):
-        self.ckpt = Checkpoint(model_dir)
+        self.ckpt = open_checkpoint(model_dir)
         self.out_dir = out_dir
         self.recipe = recipe
         self.num_layers = max_layers or LAYERS
@@ -296,9 +345,20 @@ class GlimmerBuilder:
         return packed.reshape(packed.shape[0], -1, 16), scales
 
     def linear(
-        self, x: str, weight: torch.Tensor, bits: int, name: str, group: str, fp16: bool = False, codes=None
+        self,
+        x: str,
+        weight: torch.Tensor,
+        bits: int,
+        name: str,
+        group: str,
+        fp16: bool = False,
+        codes=None,
+        activation: str = "",
     ) -> str:
-        """y = x @ weight^T for a checkpoint weight [N, K]; x is BF16 (FP16 if fp16). codes: precomputed INT4."""
+        """y = x @ weight^T for a checkpoint weight [N, K]; x is BF16 (FP16 if fp16). codes: precomputed INT4.
+
+        activation="swiglu" fuses the SwiGLU of rows already in swiglu_block4_order (INT4 MatMulNBits only).
+        """
         g = self.g
         n, k = weight.shape
         if bits == 16:
@@ -309,8 +369,11 @@ class GlimmerBuilder:
         block = self.recipe.block_size
         scale_dtype = torch.float16 if fp16 else torch.bfloat16
         if codes is not None:
-            if bits != 4 or block != 32 or fp16 or codes[0].shape != (n, k // 32, 16):
-                raise ValueError(f"{name}: GPTQ codes {tuple(codes[0].shape)} do not fit {bits}-bit [{n}, {k}]")
+            if bits != 4 or block != 32 or codes[0].shape != (n, k // 32, 16) or codes[1].dtype != scale_dtype:
+                raise ValueError(
+                    f"{name}: GPTQ codes {tuple(codes[0].shape)} / {codes[1].dtype} scales do not fit {bits}-bit "
+                    f"[{n}, {k}] with {scale_dtype} activations"
+                )
             packed, scales = codes
         else:
             packed, scales = quantize_blockwise(weight, bits, block, scale_dtype)
@@ -318,6 +381,10 @@ class GlimmerBuilder:
         if self.recipe.prepack and sm80_prepack_supported(n, k, bits, block):
             packed = prepack_sm80(packed, n, k, bits)
             attrs["weight_prepacked"] = 1
+        if activation:
+            if bits != 4:
+                raise ValueError(f"{name}: activation={activation} needs INT4 weights, got {bits}-bit")
+            attrs["activation"] = activation
         qw = g.init(f"{name}.qweight", packed)
         sc = g.init(f"{name}.scales", scales.reshape(-1))
         self.count(group, packed.numel() + scales.numel() * scales.element_size())
@@ -393,19 +460,26 @@ class GlimmerBuilder:
     # ---- attention ----------------------------------------------------------------------------
 
     def kv_scale_inputs(self, idx: int, name: str) -> tuple[list[str], dict]:
-        if self.recipe.kv_cache == "bf16":
+        int4 = self.recipe.int4_kv(idx)
+        if self.recipe.kv_cache == "bf16" and not int4:
             return ["", ""], {}
         if self.kv_scales is None:
-            calib = json.loads(Path(self.recipe.kv_scales).read_text())
-            scales = calib.get("scales", calib)  # GenAI kv_cache_calibration nests them under "scales"
-            self.kv_scales = {
-                int(lid): (k, v)
-                for lid, k, v in zip(calib["layer_ids"], scales["k_scales"], scales["v_scales"], strict=False)
-            }
-        k, v = self.kv_scales[idx]
+            self.kv_scales = {}
+            for path in (self.recipe.kv_scales, self.recipe.kv_scales_global):
+                if not path:
+                    continue
+                calib = json.loads(Path(path).read_text())
+                scales = calib.get("scales", calib)  # GenAI kv_cache_calibration nests them under "scales"
+                qmax = float(calib.get("qmax", 128.0))
+                for lid, k, v in zip(calib["layer_ids"], scales["k_scales"], scales["v_scales"], strict=False):
+                    self.kv_scales[(int(lid), qmax < 16)] = (k, v)
+        k, v = self.kv_scales[(idx, int4)]
         ks = self.g.init(f"{name}.k_scale", torch.tensor(k, dtype=torch.float32).reshape(KV_HEADS, 1, HEAD))
         vs = self.g.init(f"{name}.v_scale", torch.tensor(v, dtype=torch.float32).reshape(KV_HEADS, 1, HEAD))
-        return [ks, vs], {"k_quant_type": "PER_CHANNEL", "v_quant_type": "PER_CHANNEL"}
+        attrs = {"k_quant_type": "PER_CHANNEL", "v_quant_type": "PER_CHANNEL"}
+        if int4:
+            attrs |= {"k_cache_dtype": "int4", "v_cache_dtype": "int4"}
+        return [ks, vs], attrs
 
     def attention(self, i: int, x: str) -> str:
         g, r, c = self.g, self.recipe, self.ckpt
@@ -501,10 +575,15 @@ class GlimmerBuilder:
         g, r, c = self.g, self.recipe, self.ckpt
         name = f"/model/layers.{i}/mlp"
         wgu = torch.cat([c.layer(i, "mlp.gate_proj.weight"), c.layer(i, "mlp.up_proj.weight")])
-        gu = self.linear(
-            x, wgu, r.bits(i, "mlp_up"), f"{name}.gate_up_proj", "mlp_up", codes=self.codes_for(i, "mlp_up")
-        )
-        act = g.op("SwiGLU", [gu], f"{name}/SwiGLU", domain=MS)
+        bits, codes = r.bits(i, "mlp_up"), self.codes_for(i, "mlp_up")
+        if r.fused_swiglu and bits == 4:
+            order = swiglu_block4_order(wgu.shape[0])
+            if codes is not None:
+                codes = (codes[0][order], codes[1][order])
+            act = self.linear(x, wgu[order], bits, f"{name}.gate_up_proj", "mlp_up", codes=codes, activation="swiglu")
+        else:
+            gu = self.linear(x, wgu, bits, f"{name}.gate_up_proj", "mlp_up", codes=codes)
+            act = g.op("SwiGLU", [gu], f"{name}/SwiGLU", domain=MS)
         return self.linear(
             act,
             c.layer(i, "mlp.down_proj.weight"),
@@ -529,12 +608,14 @@ class GlimmerBuilder:
         g.input("block_table_windowed", I32, ["batch_size", "max_num_blocks"])
         g.input("attention_metadata", I32, [3])
         g.input("logits_indices", I32, ["num_logits"])
-        kv_type = TensorProto.INT8 if r.kv_cache == "int8" else BF16
         for i in range(self.num_layers):
             blocks = "num_blocks_windowed" if i in LOCAL_LAYERS else "num_blocks"
+            kv_type, width = (TensorProto.INT8 if r.kv_cache == "int8" else BF16), HEAD
+            if r.int4_kv(i):
+                kv_type, width = TensorProto.UINT8, HEAD // 2
             for kind in ("key", "value"):
-                g.input(f"past_key_values.{i}.{kind}", kv_type, [blocks, "block_size", KV_HEADS, HEAD])
-                g.output(f"present.{i}.{kind}", kv_type, [blocks, "block_size", KV_HEADS, HEAD])
+                g.input(f"past_key_values.{i}.{kind}", kv_type, [blocks, "block_size", KV_HEADS, width])
+                g.output(f"present.{i}.{kind}", kv_type, [blocks, "block_size", KV_HEADS, width])
         self.rotary_caches()
 
         residual = "inputs_embeds"
@@ -574,7 +655,14 @@ class GlimmerBuilder:
         fp16 = r.lm_head_dtype == "fp16"
         if fp16:
             rows = g.op("Cast", [rows], "/model/logits_rows_f16", to=F16)
-        raw = self.linear(rows, self.ckpt.get("lm_head.weight"), r.lm_head, "lm_head", "lm_head", fp16=fp16)
+        codes = None
+        if r.lm_head == 4 and r.lm_head_codes:
+            # GPTQ head (lm_head_gptq.py): [N, K / 2] codes and FP16 scales, the head's activation type.
+            head = load_file(r.lm_head_codes)
+            codes = (head["qweight"].reshape(head["qweight"].shape[0], -1, 16), head["scales"])
+        raw = self.linear(
+            rows, self.ckpt.get("lm_head.weight"), r.lm_head, "lm_head", "lm_head", fp16=fp16, codes=codes
+        )
         ldt = logits_type(r)
         if ldt != (F16 if fp16 else BF16):
             raw = g.op("Cast", [raw], "/model/logits_f32" if ldt == F32 else "/model/logits_cast", to=ldt)
@@ -620,9 +708,8 @@ def write_genai_config(out_dir: Path, recipe: Recipe, args, num_layers: int, dfl
     blocks_per_request = math.ceil(recipe.context_length / block) + 2
     local = [i for i in LOCAL_LAYERS if i < num_layers]
     # Only the global layers draw on the paged pool; the local layers keep a window-sized ring.
-    target_bytes_per_block = (
-        (num_layers - len(local)) * block * KV_HEADS * HEAD * 2 * (1 if recipe.kv_cache == "int8" else 2)
-    )
+    global_row_bytes = HEAD // 2 if recipe.kv_cache_global == "int4" else HEAD * (1 if recipe.kv_cache == "int8" else 2)
+    target_bytes_per_block = (num_layers - len(local)) * block * KV_HEADS * global_row_bytes * 2
 
     # With the drafter, a 256K request on a 30 GiB device needs a 4096-row prefill chunk: the target's auxiliary
     # hidden states, the drafter's context ingest and its INT4 dequantization scratch add about 3.5 GiB of prefill
@@ -697,6 +784,15 @@ def write_genai_config(out_dir: Path, recipe: Recipe, args, num_layers: int, dfl
                     "present_value_names": "present.%d.value",
                 },
                 "state_groups": [{"kind": "paged_kv", "layer_ids": list(range(num_layers))}],
+                **(
+                    {
+                        "kv_cache": {
+                            "format": {"overrides": [{"kind": "full", "k": INT4_PER_CHANNEL, "v": INT4_PER_CHANNEL}]}
+                        }
+                    }
+                    if recipe.kv_cache_global == "int4"
+                    else {}
+                ),
             },
         },
         "search": {

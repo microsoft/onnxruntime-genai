@@ -75,6 +75,17 @@ def sm80_prepack_supported(n: int, k: int, bits: int, block: int) -> bool:
     return bits in (4, 8) and block == 32 and k % block == 0 and n % (32 if bits == 8 else 64) == 0
 
 
+def swiglu_block4_order(n: int) -> torch.Tensor:
+    """Row order of a [gate; up] projection ([n, K], gate rows first) for MatMulNBits activation="swiglu".
+
+    The fused rows alternate blocks of 4 gate and 4 up rows, [g0..g3, u0..u3, g4..g7, u4..u7, ...], so each 16-row
+    tensor-core tile of the CUDA GEMV holds both operands of its activations.
+    """
+    if n % 8:
+        raise ValueError(f"a fused SwiGLU projection needs a multiple of 8 rows, got {n}")
+    return torch.arange(n).view(2, n // 8, 4).transpose(0, 1).reshape(-1)
+
+
 def prepack_sm80(packed: torch.Tensor, n: int, k: int, bits: int) -> torch.Tensor:
     """ORT MatMulNBits B [N, K/block, block*bits/8] (offset codes) -> the SM80 fpA_intB layout, same shape.
 

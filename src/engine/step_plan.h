@@ -30,11 +30,16 @@ struct StepCapacityDeferredError : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
-// Upper bound on the speculative drafts a single request may attach to one decode step. The
-// packed recurrent-state operators checkpoint at most eight tokens, so no cache can roll back
-// further than a step of that length.
-inline constexpr size_t kMaxDraftTokensPerStep = 7;
+// Upper bound on the speculative drafts a single request may attach to one decode step (a 16-token
+// verify block, the widest a DFlash 2 drafter proposes). The packed recurrent-state operators
+// checkpoint at most eight tokens, so caches with recurrent state clamp this through
+// FixedStatePool::StateUpdateCapacity() in PagedCacheManager::MaxDraftTokensPerStep().
+inline constexpr size_t kMaxDraftTokensPerStep = 15;
 inline constexpr size_t kMaxGeneratedTokensPerStep = kMaxDraftTokensPerStep + 1;
+// Grammar-forced tokens a step publishes at most (guidance fast-forward). It keeps the 8-token step that predates the
+// 16-token speculative verify block, so widening verification does not change how forced spans are scheduled.
+inline constexpr size_t kMaxForcedTokensPerStep = 8;
+static_assert(kMaxForcedTokensPerStep <= kMaxGeneratedTokensPerStep);
 
 enum class StepOutcomeKind {
   NoWork,
