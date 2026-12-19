@@ -187,6 +187,21 @@ def test_prefill_converter_keep_gqa_preserves_dense_kv_contract(prefill_converte
     assert "PagedAttention" not in op_types
 
 
+def test_prefill_converter_profiles_keep_configured_decoder_filename(prefill_converter, synthetic_r8_package):
+    (synthetic_r8_package / "model.onnx").rename(synthetic_r8_package / "decoder.onnx")
+    cfg = json.loads((synthetic_r8_package / "genai_config.json").read_text())
+    cfg["model"]["decoder"]["filename"] = "decoder.onnx"
+    (synthetic_r8_package / "genai_config.json").write_text(json.dumps(cfg))
+    output = synthetic_r8_package.parent / "renamed-pkg"
+    prefill_converter.convert(synthetic_r8_package, output)
+
+    out_cfg = json.loads((output / "genai_config.json").read_text())
+    assert (output / "decoder.onnx").is_file()
+    assert out_cfg["runtime_profiles"]
+    for profile in out_cfg["runtime_profiles"]:
+        assert profile["overlay"]["model"]["decoder"]["filename"] == "decoder.onnx", profile["id"]
+
+
 def test_prefill_converter_injects_num_blocks_into_existing_runtime_profiles(prefill_converter, synthetic_r8_package):
     cfg_path = synthetic_r8_package / "genai_config.json"
     cfg = json.loads(cfg_path.read_text())

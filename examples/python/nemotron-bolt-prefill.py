@@ -81,6 +81,7 @@ def _default_bolt_runtime_profiles(
     blocks_b8: int | None = None,
     *,
     banked_mamba: bool = False,
+    decoder_filename: str = "model.onnx",
 ) -> list[dict]:
     profiles = [
         {
@@ -94,7 +95,7 @@ def _default_bolt_runtime_profiles(
             "overlay": {
                 "model": {
                     "decoder": {
-                        "filename": "model.onnx",
+                        "filename": decoder_filename,
                         "session_options": {
                             "session.moe.offload.mode": "auto",
                             "session.moe.offload.placement": "adaptive",
@@ -123,7 +124,7 @@ def _default_bolt_runtime_profiles(
             "overlay": {
                 "model": {
                     "decoder": {
-                        "filename": "model.onnx",
+                        "filename": decoder_filename,
                         "session_options": {
                             "session.moe.offload.mode": "auto",
                             "session.moe.offload.placement": "adaptive",
@@ -152,7 +153,7 @@ def _default_bolt_runtime_profiles(
             "overlay": {
                 "model": {
                     "decoder": {
-                        "filename": "model.onnx",
+                        "filename": decoder_filename,
                         "session_options": {
                             "session.moe.offload.mode": "auto",
                             "session.moe.offload.placement": "adaptive",
@@ -180,7 +181,7 @@ def _default_bolt_runtime_profiles(
             "overlay": {
                 "model": {
                     "decoder": {
-                        "filename": "model.onnx",
+                        "filename": decoder_filename,
                         "session_options": {
                             "session.moe.offload.mode": "disabled",
                         },
@@ -207,7 +208,7 @@ def _default_bolt_runtime_profiles(
                 "overlay": {
                     "model": {
                         "decoder": {
-                            "filename": "model.onnx",
+                            "filename": decoder_filename,
                             "session_options": {
                                 "session.moe.offload.mode": "disabled",
                             },
@@ -237,7 +238,7 @@ def _default_bolt_runtime_profiles(
                 "overlay": {
                     "model": {
                         "decoder": {
-                            "filename": "model.onnx",
+                            "filename": decoder_filename,
                             "session_options": {
                                 "session.moe.offload.mode": "disabled",
                             },
@@ -262,7 +263,7 @@ def _default_bolt_runtime_profiles(
                 "overlay": {
                     "model": {
                         "decoder": {
-                            "filename": "model.onnx",
+                            "filename": decoder_filename,
                             "session_options": {
                                 "session.moe.offload.mode": "disabled",
                             },
@@ -287,7 +288,7 @@ def _default_bolt_runtime_profiles(
                 "overlay": {
                     "model": {
                         "decoder": {
-                            "filename": "model.onnx",
+                            "filename": decoder_filename,
                             "session_options": {
                                 "session.moe.offload.mode": "disabled",
                             },
@@ -311,7 +312,7 @@ def _default_bolt_runtime_profiles(
                 "overlay": {
                     "model": {
                         "decoder": {
-                            "filename": "model.onnx",
+                            "filename": decoder_filename,
                             "session_options": {
                                 "session.moe.offload.mode": "disabled",
                             },
@@ -746,6 +747,7 @@ def convert(
                 blocks_b4,
                 blocks_b8,
                 banked_mamba=banked_mamba,
+                decoder_filename=filename,
             )
         else:
             for prof in config["runtime_profiles"]:
