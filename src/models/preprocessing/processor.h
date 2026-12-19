@@ -92,9 +92,9 @@ struct Processor {
   Processor& operator=(const Processor&) = delete;
 
   template <typename ProcessorType>
-  static std::shared_ptr<Processor> Create(Config& config, const SessionInfo& session_info,
+  static std::shared_ptr<Processor> Create(const Model& model, const SessionInfo& session_info,
                                            ThreadPool* thread_pool) {
-    auto processor = std::make_shared<ProcessorType>(config, session_info);
+    auto processor = std::make_shared<ProcessorType>(*model.config_, session_info);
     processor->thread_pool_ = thread_pool;
     return processor;
   }

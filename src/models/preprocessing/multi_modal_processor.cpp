@@ -8,6 +8,7 @@
 #include "models/preprocessing/gemma4_multimodal_processor.h"
 #include "models/preprocessing/gemma_image_processor.h"
 #include "models/preprocessing/genai_tokenizer.h"
+#include "models/preprocessing/kokoro_tts_processor.h"
 #include "models/preprocessing/lfm2_audio_processor.h"
 #include "models/preprocessing/lfm2_vl_image_processor.h"
 #include "models/preprocessing/lfm3_audio_processor.h"
@@ -51,19 +52,22 @@ std::shared_ptr<ThreadPool> Model::GetOrCreatePreprocessingThreadPool() const {
 }
 
 std::shared_ptr<MultiModalProcessor> Model::CreateMultiModalProcessor() const {
-  return std::make_shared<MultiModalProcessor>(*config_, session_info_,
+  return std::make_shared<MultiModalProcessor>(*this, session_info_,
                                                config_->model.type == "whisper" ? nullptr : GetOrCreatePreprocessingThreadPool(),
                                                GetVisionSession());
 }
 
-MultiModalProcessor::MultiModalProcessor(Config& config, const SessionInfo& session_info,
+MultiModalProcessor::MultiModalProcessor(const Model& model, const SessionInfo& session_info,
                                          std::shared_ptr<ThreadPool> thread_pool, OrtSession* vision_session)
-    : tokenizer_{std::make_shared<Tokenizer>(config)},
+    : tokenizer_{std::make_shared<Tokenizer>(*model.config_)},
       thread_pool_{std::move(thread_pool)},
       processor_factory_{
           {"bailing_moe_v3_vl", Processor::Create<LingImageProcessor>},
           {"phi3v", Processor::Create<PhiImageProcessor>},
           {"whisper", Processor::Create<WhisperProcessor>},
+          {"kokoro", [](const Model& parent, const SessionInfo&, ThreadPool*) -> std::shared_ptr<Processor> {
+             return std::make_shared<KokoroTTSProcessor>(parent);
+           }},
           {"parakeet_tdt", Processor::Create<ParakeetTdtProcessor>},
           {"phi4mm", Processor::Create<PhiMultiModalProcessor>},
           {"gemma3", Processor::Create<GemmaImageProcessor>},
@@ -83,6 +87,7 @@ MultiModalProcessor::MultiModalProcessor(Config& config, const SessionInfo& sess
           {"qwen4_exp", Processor::Create<QwenImageProcessor>},
           {"nemotron_parse", Processor::Create<NemotronParseProcessor>},
           {"videochat_flash_qwen", Processor::Create<VideoChatFlashProcessor>}} {
+  auto& config = *model.config_;
   if (config.model.type == "gemma4" && vision_session) {
     SessionInfo vision_info;
     vision_info.Add(*vision_session);
@@ -91,7 +96,7 @@ MultiModalProcessor::MultiModalProcessor(Config& config, const SessionInfo& sess
   }
   auto processor = processor_factory_.find(config.model.type);
   if (processor != processor_factory_.end()) {
-    processor_ = processor->second(config, session_info, thread_pool_.get());
+    processor_ = processor->second(model, session_info, thread_pool_.get());
     processor_->ConfigureTokenizer(*tokenizer_);
   } else {
     throw std::runtime_error("MultiModalProcessor cannot be created. " + config.model.type + " is not a registered multi-modal model type.");
