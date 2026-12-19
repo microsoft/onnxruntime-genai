@@ -143,6 +143,7 @@ Each config is a list of scenario entries:
 | `scenario` | `decode_baseline`, `long_prefill`, `mixed_workload`, `capacity_pressure`, or `continuation`. |
 | `concurrency` | Requests issued per run. One of 1, 2, 4, 8; `long_prefill` requires 1. |
 | `prompt_length_k` | RULER prompt length in thousands of tokens; active decode length for `mixed_workload`. Required by scenarios that use it and rejected by `capacity_pressure`, which has a fixed prompt profile. |
+| `alternate_prompt_length_k` | Optional `long_prefill` mode for adaptive DFlash2. Set `prompt_length_k` to 4 and the alternate to 32, 64, or 128. Requires an even `measured_runs` and at least nine generated tokens. |
 | `model_path` | Folder containing the ONNX model and `genai_config.json`. |
 | `execution_provider` | e.g. `cuda`. |
 | `execution_provider_library` | Path to the provider plugin. Required for `cuda`, registered once per process. |
@@ -159,6 +160,18 @@ token counts.
 For `long_prefill`, TTFT starts after `BeginTurn` and ends at the first token event. Decode TPS
 excludes that first token and uses the time between the first and last token events.
 `speculative_stats_per_run` reports counter deltas for measured requests, excluding warmup.
+
+`configs/dflash2-mixed-context.json` alternates 4K and 32K requests, one at a time on the same
+Engine (including warmup). Set the paths to a paged DFlash2 package that opts into adaptive
+drafting and to the selected provider plugin if required. Actual tokenized lengths must keep
+decode on opposite sides of 16K; the scenario fails if speculation or adaptive width choices
+are missing. `contexts_per_run` labels the measured runs. `by_context` reports aggregate decode
+tokens/s (total tokens after TTFT divided by total first-to-last-token time) and a histogram of
+the published 2-, 4-, and 7-draft choices. `speculative_stats_per_run` shows the same counts per
+request, including choices issued during prefill or before a CUDA graph is warm; those choices
+are not necessarily timing samples. Prompt text and greedy settings repeat deterministically,
+so compare width distributions, throughput, and generated token IDs under the same model,
+provider, and warmup settings.
 
 For `decode_baseline`, `scenario_metrics.decode_tps` is a per-request, decode-only rate: generated
 tokens after the first divided by the time from the first to the last token event. `decode_ms` and

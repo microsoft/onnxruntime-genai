@@ -19,6 +19,9 @@ std::unique_ptr<ScenarioBase> ScenarioBase::Create(const std::string& name) {
 }
 
 void ScenarioBase::ValidateConfig(const ScenarioConfig& config) const {
+  if (config.alternate_prompt_length_k && config.scenario != "long_prefill") {
+    throw std::invalid_argument("alternate_prompt_length_k is only supported by long_prefill.");
+  }
   if (config.model_path.empty()) {
     throw std::invalid_argument("model_path must be provided.");
   }
@@ -51,6 +54,9 @@ nlohmann::json ScenarioBase::Run(const ScenarioConfig& config, const BenchmarkCo
       {"measured_runs", config.measured_runs}};
   if (config.prompt_length_k) {
     result["config_metadata"]["prompt_length_k"] = *config.prompt_length_k;
+  }
+  if (config.alternate_prompt_length_k) {
+    result["config_metadata"]["alternate_prompt_length_k"] = *config.alternate_prompt_length_k;
   }
   try {
     ValidateConfig(config);

@@ -1147,6 +1147,9 @@ BlockDrafter::BlockDrafter(std::shared_ptr<BlockDrafterModel> model, size_t page
       context_length, paged_block_size_, static_cast<size_t>(config_.block_size));
   graph_capture_enabled_ =
       IsGraphCaptureEnabled(model_->config_->model.decoder.session_options);
+  if (graph_capture_enabled_) {
+    graph_ids_.SetTimingWarmupRuns(GraphTimingWarmupRuns(model_->config_->model.decoder.session_options));
+  }
   if (config_.sliding_window > 0) {
     // Positions older than this are masked out of every query row, so they are never ingested and
     // the ring may alias them.
@@ -1771,6 +1774,7 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
                            std::vector<std::vector<TargetTokenSelection>>* draft_distributions,
                            std::vector<BlockDrafterLattice>* lattices,
                            bool device_selection) {
+  last_run_was_graph_warmup_ = false;
   drafts.assign(feeds.size(), {});
   if (draft_distributions) {
     draft_distributions->assign(feeds.size(), {});
@@ -2208,17 +2212,18 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
   // KV length is past kDflash2LongKvLength (see the attention metadata below).
   const bool long_kv = static_cast<int64_t>(layout.min_kv_len) > kDflash2LongKvLength;
   const size_t known_graph_shapes = graph_ids_.size();
-  const int annotation_id =
+  auto* annotation =
       graph_eligible
-          ? graph_ids_.Id(GraphAnnotationIds::Key{
+          ? graph_ids_.GetOrAssign(GraphAnnotationIds::Key{
                 served.size(), batch, num_ctx_rows, block_table_columns,
                 (fixed_graph_step || padded_multislot_decode || padded_batch_decode_step)
                     ? 2 * block_size
                     : static_cast<size_t>(layout.max_query_len),
                 buffer_generation_, long_kv ? size_t{1} : size_t{0}})
-          : -1;
+          : nullptr;
+  const bool capture = annotation != nullptr;
+  const int annotation_id = capture ? annotation->id : -1;
   last_graph_annotation_id_ = annotation_id;
-  const bool capture = annotation_id > 0;
   if (capture && graph_ids_.size() != known_graph_shapes && g_log.enabled && g_log.graph_capture) {
     Log("graph_capture") << "dflash2 batch=" << batch << " context_rows=" << num_ctx_rows
                          << " -> graph id " << annotation_id << std::endl;
@@ -2347,12 +2352,15 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
     model_->session_->Run(run_options_.get(), input_names.data(), inputs.data(), input_names.size(),
                           output_names.data(), outputs.data(), output_names.size());
   }
+  last_run_was_graph_warmup_ = capture && annotation->NoteSuccessfulRun();
   step_tensors_.last_used_packed_outputs = use_packed_outputs;
   vmm_pool_.NoteStepCompleted(drafts_wanted, graph_capture_enabled_, capture, annotation_id);
 
   for (const size_t i : served) {
     const auto& feed = feeds[i];
-    requests_[feed.request].cached_positions = CheckedAdd(
+    auto& request_state = requests_.at(feed.request);
+    request_state.adaptive_proposal = {};
+    request_state.cached_positions = CheckedAdd(
         feed.first_position, feed.aux_row_count, "DFlash 2 cached positions");
   }
 
@@ -2465,31 +2473,9 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
     // Confidence-calibrated adaptive verify width (bucketed to K in {2, 4, 7} so target
     // CUDA graph captures stay bounded to 3 steady widths: M in {3, 5, 8}).
     if (use_adaptive) {
-      const std::array<float, 3> prior =
-          config_.is_dspark ? std::array<float, 3>{1.000f, 1.161f, 1.300f}
-                            : std::array<float, 3>{1.000f, 1.300f, 1.600f};
-      std::array<float, 3> cost = prior;
-      int ref_bi = -1;
-      for (int bi = 0; bi < 3; ++bi) {
-        if (adaptive_bucket_obs_[static_cast<size_t>(bi)] >= 3 &&
-            adaptive_bucket_ema_ms_[static_cast<size_t>(bi)] > 0.0f) {
-          ref_bi = bi;
-          break;
-        }
-      }
-      if (ref_bi >= 0) {
-        const float ref_ms = adaptive_bucket_ema_ms_[static_cast<size_t>(ref_bi)];
-        const float ref_prior = prior[static_cast<size_t>(ref_bi)];
-        for (size_t bi = 0; bi < 3; ++bi) {
-          cost[bi] = (adaptive_bucket_obs_[bi] >= 3 && adaptive_bucket_ema_ms_[bi] > 0.0f)
-                         ? adaptive_bucket_ema_ms_[bi]
-                         : (ref_ms * (prior[bi] / ref_prior));
-        }
-      }
-      const size_t aux_end = CheckedAdd(
-          feeds[feed_index].first_position, feeds[feed_index].aux_row_count,
-          "DFlash 2 adaptive draft context length");
-      const size_t context_length = CheckedAdd(aux_end, 1, "DFlash 2 adaptive draft anchor position");
+      auto& request_state = requests_.at(feeds[feed_index].request);
+      const size_t context_length = CheckedAdd(
+          request_state.cached_positions, 1, "DFlash 2 adaptive draft anchor position");
       float gamma_override = 0.0f;
       if (!config_.is_dspark) {
         const auto& gamma = Dflash2GammaOverride();
@@ -2497,8 +2483,11 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
         gamma_override = gamma.value_or(0.0f);
       }
       const size_t best_k = SelectAdaptiveDraftWidth(
-          std::span<const float>(step_conf.data(), num_spec), config_.is_dspark, cost, context_length,
-          gamma_override);
+          std::span<const float>(step_conf.data(), num_spec), config_.is_dspark,
+          AdaptiveVerifyCosts(context_length), context_length, gamma_override);
+      if (!config_.is_dspark) {
+        request_state.adaptive_proposal = {context_length, best_k};
+      }
       out.resize(best_k);
     }
   }
@@ -2539,46 +2528,89 @@ bool BlockDrafter::IsAdaptiveDraftEnabled(const Config::Model::Dflash2& config, 
   return config.is_dspark ? adaptive_dspark : (adaptive_dflash2 && config.selector_top_k >= 8);
 }
 
-void BlockDrafter::RecordVerifyStepLatency(size_t verify_tokens, float step_ms) noexcept {
-  if (!(step_ms > 0.0f && std::isfinite(step_ms))) return;
-  size_t bi = 3;
-  if (verify_tokens == 3)
-    bi = 0;
-  else if (verify_tokens == 5)
-    bi = 1;
-  else if (verify_tokens == 8)
-    bi = 2;
-  else
-    return;
+namespace {
 
-  const uint32_t obs = ++adaptive_bucket_obs_[bi];
-  // Skip first 2 steps per bucket so one-time CUDA graph capture latencies do not skew the EMA.
-  if (obs <= 2) return;
-  if (obs == 3 || adaptive_bucket_ema_ms_[bi] <= 0.0f) {
-    adaptive_bucket_ema_ms_[bi] = step_ms;
+constexpr bool IsLongAdaptiveContext(size_t context_length) noexcept {
+  return context_length >= 16 * 1024;
+}
+
+constexpr std::array<size_t, 3> kAdaptiveDraftWidths{2, 4, 7};
+
+size_t AdaptiveVerifyBucket(size_t verify_tokens) noexcept {
+  const auto it = std::find_if(kAdaptiveDraftWidths.begin(), kAdaptiveDraftWidths.end(),
+                               [verify_tokens](size_t width) { return width + 1 == verify_tokens; });
+  return static_cast<size_t>(it - kAdaptiveDraftWidths.begin());
+}
+
+void UpdateVerifyEma(float& ema, float step_ms) noexcept {
+  if (ema <= 0.0f) {
+    ema = step_ms;
   } else {
-    const float prev = adaptive_bucket_ema_ms_[bi];
-    const float clamped = std::clamp(step_ms, prev * 0.4f, prev * 2.5f);
-    adaptive_bucket_ema_ms_[bi] = 0.85f * prev + 0.15f * clamped;
+    const float clamped = std::clamp(step_ms, ema * 0.4f, ema * 2.5f);
+    ema = 0.85f * ema + 0.15f * clamped;
   }
+}
+
+}  // namespace
+
+BlockDrafter::AdaptiveProposal BlockDrafter::LastAdaptiveProposal(const Request* request) const noexcept {
+  const auto it = requests_.find(request);
+  return it == requests_.end() ? AdaptiveProposal{} : it->second.adaptive_proposal;
+}
+
+std::array<float, 3> BlockDrafter::AdaptiveVerifyCosts(size_t context_length) const noexcept {
+  const std::array<float, 3> prior =
+      config_.is_dspark ? std::array<float, 3>{1.000f, 1.161f, 1.300f}
+                        : std::array<float, 3>{1.000f, 1.300f, 1.600f};
+  const auto& ema = adaptive_verify_ema_ms_[!config_.is_dspark && IsLongAdaptiveContext(context_length)];
+  // Anchor unseen widths only to costs measured in this context class, or use the original priors.
+  const auto ref = std::find_if(ema.begin(), ema.end(), [](float ms) { return ms > 0.0f; });
+  if (ref == ema.end()) return prior;
+  const float ref_prior = prior[static_cast<size_t>(ref - ema.begin())];
+  auto cost = ema;
+  for (size_t i = 0; i < cost.size(); ++i) {
+    if (cost[i] <= 0.0f) cost[i] = *ref * (prior[i] / ref_prior);
+  }
+  return cost;
+}
+
+void BlockDrafter::RecordDsparkVerifyStepLatency(size_t verify_tokens, float step_ms) noexcept {
+  if (!(step_ms > 0.0f && std::isfinite(step_ms))) return;
+  const size_t bucket = AdaptiveVerifyBucket(verify_tokens);
+  if (bucket == kAdaptiveDraftWidths.size()) return;
+  if (dspark_verify_warmup_[bucket] < 2) {
+    ++dspark_verify_warmup_[bucket];
+    return;
+  }
+  UpdateVerifyEma(adaptive_verify_ema_ms_[0][bucket], step_ms);
+}
+
+void BlockDrafter::RecordDflash2VerifyStepLatency(size_t verify_tokens, float step_ms, size_t verify_context_length,
+                                                 size_t next_context_length, bool graph_warmup) noexcept {
+  const bool long_context = IsLongAdaptiveContext(verify_context_length);
+  // This is a composite time: do not attribute a verify and a proposal on opposite sides of 16K
+  // to either context. The next verify step starts in the new class and can train it normally.
+  if (graph_warmup || long_context != IsLongAdaptiveContext(next_context_length) ||
+      !(step_ms > 0.0f && std::isfinite(step_ms))) return;
+  const size_t bucket = AdaptiveVerifyBucket(verify_tokens);
+  if (bucket == kAdaptiveDraftWidths.size()) return;
+  UpdateVerifyEma(adaptive_verify_ema_ms_[long_context][bucket], step_ms);
 }
 
 size_t BlockDrafter::SelectAdaptiveDraftWidth(std::span<const float> step_conf, bool is_dspark,
                                               const std::array<float, 3>& cost_ratio,
                                               size_t context_length, float dflash2_gamma_override) noexcept {
-  constexpr std::array<size_t, 3> kBuckets{2, 4, 7};
-  constexpr size_t kLongContextThreshold = 16 * 1024;
   if (step_conf.size() < 7) return step_conf.size();
   // The lower exponent improves 32K verifier throughput but regresses the 8K case.
   const float dflash2_gamma =
       (dflash2_gamma_override > 0.0f)
           ? dflash2_gamma_override
-          : ((context_length >= kLongContextThreshold) ? 1.0f : 1.25f);
+          : (IsLongAdaptiveContext(context_length) ? 1.0f : 1.25f);
   constexpr float kDsparkCalibration = 0.72f;
   size_t best_k = 7;
   float best_rate = -1.0f;
-  for (size_t bi = 0; bi < kBuckets.size(); ++bi) {
-    const size_t k_cand = kBuckets[bi];
+  for (size_t bi = 0; bi < kAdaptiveDraftWidths.size(); ++bi) {
+    const size_t k_cand = kAdaptiveDraftWidths[bi];
     float exp_tokens = 1.0f;
     float surv = 1.0f;
     for (size_t s = 0; s < k_cand; ++s) {

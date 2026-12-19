@@ -50,6 +50,7 @@ SimpleDecoder::SimpleDecoder(std::shared_ptr<DecoderOnly_Model> model,
                      model_->config_->model.decoder.inputs.tree_parent_ids.empty()
                          ? 0
                          : cache_manager_->MaxDraftTreeTokensPerStep()));
+    graph_buffers_->graph_ids.SetTimingWarmupRuns(GraphTimingWarmupRuns(model_->config_->model.decoder.session_options));
   }
   if (model_->p_device_kvcache_ && model_->p_device_kvcache_->GetType() == DeviceType::CUDA) {
     elastic_coordinator_ = ElasticKvMoeCoordinator::ForDevice(model_->p_device_kvcache_);
@@ -182,8 +183,8 @@ void SimpleDecoder::Decode(ScheduledRequests& scheduled_requests,
                                         ? PlanDecodeTokenCount(*context.plan)
                                         : UniformDecodeTokenCount(scheduled_requests);
   // -1 tells the CUDA EP to run eagerly. Otherwise every distinct decode shape gets its own
-  // annotation id: the EP runs that id once eagerly, captures it on the next occurrence, and
-  // replays from then on. The id also covers the fixed-state binding layout, whose device
+  // annotation id: the EP runs that id eagerly before capture, then replays the captured graph.
+  // The id also covers the fixed-state binding layout, whose device
   // addresses move when the persistent bank flips.
   size_t steady_verify_tokens = 1;
   if (!model_->config_->model.dflash2.filename.empty() &&
@@ -206,7 +207,7 @@ void SimpleDecoder::Decode(ScheduledRequests& scheduled_requests,
   }
 
   const size_t known_shapes = graph_buffers_ ? graph_buffers_->graph_ids.size() : 0;
-  int annotation_id = -1;
+  GraphAnnotationIds::Annotation* annotation = nullptr;
   GraphFallback fallback = GraphFallback::kCaptured;
   if (graph_buffers_ == nullptr) {
     fallback = GraphFallback::kDisabled;
@@ -229,16 +230,17 @@ void SimpleDecoder::Decode(ScheduledRequests& scheduled_requests,
     const auto key = GraphKeyForContext(scheduled_requests.size(), tokens_per_request,
                                         context, model_->session_decoder_.get());
     if (key) {
-      annotation_id = graph_buffers_->graph_ids.Id(*key);
+      annotation = graph_buffers_->graph_ids.GetOrAssign(*key);
     } else if ((!context.extra_inputs.empty() || !context.extra_outputs.empty() ||
                 !context.fixed_state_bindings.empty())) {
       fallback = GraphFallback::kUnknownBindingLayout;
     }
-    if (annotation_id <= 0 && fallback != GraphFallback::kUnknownBindingLayout) {
+    if (!annotation && fallback != GraphFallback::kUnknownBindingLayout) {
       fallback = GraphFallback::kUncapturableShape;
     }
   }
-  const bool capture = annotation_id > 0;
+  const bool capture = annotation != nullptr;
+  const int annotation_id = capture ? annotation->id : -1;
   LogGraphDecision(scheduled_requests.size(), tokens_per_request, context, annotation_id, fallback,
                    known_shapes);
 
@@ -284,6 +286,7 @@ void SimpleDecoder::Decode(ScheduledRequests& scheduled_requests,
                decoder_state->output_names_.data(),
                decoder_state->outputs_.data(),
                decoder_state->output_names_.size());
+  context.target_graph_warmup = capture && annotation->NoteSuccessfulRun();
   cache_manager_->OnDecodeComplete();
   decoder_state->DumpOutputs();
 

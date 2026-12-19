@@ -2452,7 +2452,7 @@ are what allow ONNX Runtime to replay the captured graph.
 
 ### Cost
 
-The first sighting of a shape runs eagerly and the second captures, so a new shape pays a one-time
+The provider warms up a new shape eagerly before capturing it, so a new shape pays a one-time
 capture stall before it starts replaying. A workload that keeps producing new shapes therefore pays
 that stall repeatedly, and the persistent buffers are a fixed memory cost whether or not any step is
 ever captured.
@@ -2490,9 +2490,17 @@ guard is per Engine, so the callback can still run a different Engine.
 Callback log streams are isolated per thread, but callbacks can run concurrently on different
 Engine threads. Synchronize any shared state used by the callback, and configure logging before
 starting those threads.
-Online bucket costs exclude sampled requests and budget-truncated tails, whose execution
-paths do not represent steady adaptive greedy verification. Sampled and batched partial
-steps do not gain adaptive-bucket graph eligibility merely because the model enables it.
+DFlash 2 keeps separate online verification costs for each width below and at or above 16K,
+using the same context length as confidence calibration: processed tokens plus the anchor,
+before any drafted rows. Unseen widths use the priors, scaled only by a measured width in
+the same context class. A timing sample covers an untruncated, single-request adaptive
+verification and its next adaptive proposal after the target step commits. The Engine
+excludes steps crossing 16K and the eager warmup and capture runs for each target or drafter
+CUDA graph ID. Backend prewarm calls do not record Engine timing samples. DSpark keeps its
+existing context-independent calibration and shared per-width cost estimates. Sampled and
+batched partial steps do not gain adaptive-bucket graph eligibility merely because the model
+enables it. The Engine's `dflash2_adaptive_width_{2,4,7}` counters count published DFlash 2
+choices, separately from timing samples.
 
 Target decode steps bind that auxiliary output through persistent graph buffers and remain eligible
 for CUDA graph capture, including the uniform-width verify steps a block drafter produces; only
