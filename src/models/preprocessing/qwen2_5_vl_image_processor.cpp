@@ -216,6 +216,48 @@ std::vector<int32_t> QwenImageProcessor::ExpandImagePrompt(const Tokenizer& toke
   const int64_t* image_grid_thw_data = grids.data();
   const auto spatial_merge_size = spatial_merge_size_;
   std::string text = prompt;
+
+  if (expand_image_patch_placeholders_) {
+    constexpr char patch_token[] = "<|patch|>";
+    constexpr char image_start_token[] = "<|image_start|>";
+    constexpr char image_end_token[] = "<|image_end|>";
+    const std::regex patch_regex{R"(<\|patch\|>)"};
+    if (text.empty()) {
+      for (size_t i = 0; i < num_images; ++i) {
+        text += patch_token;
+      }
+    }
+    const auto patch_tokens = static_cast<size_t>(std::distance(
+        std::sregex_iterator(text.begin(), text.end(), patch_regex),
+        std::sregex_iterator()));
+    if (num_images != patch_tokens) {
+      throw std::runtime_error("Prompt contained " + std::to_string(patch_tokens) +
+                               " patch tokens but received " + std::to_string(num_images) + " images.");
+    }
+
+    // Each <|patch|> stands for one image: expand it to image_start, one patch token per merged
+    // vision patch, and image_end so the prompt length matches the vision encoder output.
+    if (num_images > 0 && image_grid_thw_data) {
+      std::string modified_text;
+      size_t last_pos = 0;
+      size_t image_idx = 0;
+      for (auto match = std::sregex_iterator(text.begin(), text.end(), patch_regex);
+           match != std::sregex_iterator(); ++match, ++image_idx) {
+        modified_text += text.substr(last_pos, match->position() - last_pos);
+        const int64_t* grid = image_grid_thw_data + image_idx * 3;
+        const int64_t num_patches = GetQwenGridTokenCount(grid[0], grid[1], grid[2], spatial_merge_size);
+        modified_text += image_start_token;
+        for (int64_t i = 0; i < num_patches; ++i) {
+          modified_text += patch_token;
+        }
+        modified_text += image_end_token;
+        last_pos = match->position() + match->length();
+      }
+      modified_text += text.substr(last_pos);
+      text = std::move(modified_text);
+    }
+    return tokenizer.Encode(text.c_str());
+  }
   // If prompt is empty, add vision markers for each image
   if (text.empty()) {
     for (size_t i = 0; i < num_images; ++i) {
@@ -284,7 +326,8 @@ std::vector<int32_t> QwenImageProcessor::ExpandImagePrompt(const Tokenizer& toke
 QwenImageProcessor::QwenImageProcessor(Config& config, const SessionInfo& session_info)
     : spatial_merge_size_{config.model.vision.spatial_merge_size},
       pixel_values_type_{ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT},  // Default to float, will be determined at runtime if vision session exists
-      patch_size_{config.model.vision.patch_size} {
+      patch_size_{config.model.vision.patch_size},
+      expand_image_patch_placeholders_{config.model.type == "muse_glimmer"} {
   const auto processor_config = (config.config_path / fs::path(config.model.vision.config_filename)).string();
   CheckResult(OrtxCreateProcessor(processor_.ToBeAssigned(), processor_config.c_str()));
 
