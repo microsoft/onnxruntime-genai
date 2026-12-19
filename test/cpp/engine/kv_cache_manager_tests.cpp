@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -68,7 +69,7 @@ TEST(KvCachePlanTest, AllPresetsResolveToOrtPhysicalRowLayouts) {
   };
   // Bytes of one (token, kv_head) row at head_dim 256: payload plus side plane.
   const Expected cases[] = {
-      {"bf16k_fp16v", 512, 512},
+      {"k=bf16|v=fp16", 512, 512},
       {"int8_g64", 256 + 8, 256 + 8},
       {"fp8_token_head", 256 + 2, 256 + 2},
       {"nvfp4_g16", 128 + 16, 128 + 16},
@@ -87,32 +88,30 @@ TEST(KvCachePlanTest, AllPresetsResolveToOrtPhysicalRowLayouts) {
   }
 }
 
-TEST(KvCachePlanTest, GeneratedSessionEntriesReachInheritingPipelineOptions) {
+// The KV cache format is part of the model, so a session option asking ORT for another one fails instead of being
+// silently ignored.
+TEST(KvCachePlanTest, KvCacheSessionOptionsAreRejected) {
   auto config = CreateConfig(GetOrtEnv(), MODEL_PATH "engine/dummy-decoder");
-  config->model.decoder.kv_cache.emplace();
-  config->model.decoder.kv_cache->format.preset = "fp16";
-  config->model.decoder.kv_cache->format.strict = false;
-  for (const char* id : {"inherited", "overridden", "independent"}) {
-    auto& pipeline = config->model.decoder.pipeline.emplace_back();
-    pipeline.model_id = id;
-    pipeline.session_options.emplace();
-    pipeline.inherit_session_options = pipeline.model_id != "independent";
-    if (pipeline.model_id == "overridden")
-      pipeline.session_options->config_entries.emplace_back("session.kv_cache.preset", "bf16");
+  config->model.decoder.session_options.config_entries.emplace_back("session.kv_cache.preset", "k8v4");
+  try {
+    static_cast<void>(CreateModel(GetOrtEnv(), std::move(config)));
+    FAIL() << "session.kv_cache.preset was accepted";
+  } catch (const std::runtime_error& error) {
+    EXPECT_NE(std::string{error.what()}.find("kv_cache_format_variant"), std::string::npos) << error.what();
   }
-  const auto model = CreateModel(GetOrtEnv(), std::move(config));
-  const auto read_preset = [](OrtSessionOptions* options) {
-    size_t size = 0;
-    Ort::ThrowOnError(Ort::api->GetSessionConfigEntry(options, "session.kv_cache.preset", nullptr, &size));
-    std::string value(size, '\0');
-    Ort::ThrowOnError(Ort::api->GetSessionConfigEntry(options, "session.kv_cache.preset", value.data(), &size));
-    if (!value.empty() && value.back() == '\0') value.pop_back();
-    return value;
-  };
-  EXPECT_EQ(read_preset(model->session_options_.get()), "fp16");
-  EXPECT_EQ(read_preset(model->GetSessionOptions("inherited")), "fp16");
-  EXPECT_EQ(read_preset(model->GetSessionOptions("overridden")), "bf16");
-  EXPECT_FALSE(model->GetSessionOptions("independent")->HasConfigEntry("session.kv_cache.preset"));
+}
+
+// A config granularity re-scales the resolved side, as a spec written that way would.
+TEST(KvCachePlanTest, ConfigGranularityResolvesIntoThePair) {
+  Config cfg = MakeFormatConfig(2);
+  auto& fmt = cfg.model.decoder.kv_cache->format;
+  fmt.preset = "fp8_tensor";
+  fmt.k.granularity = "per_token_head";  // re-scales the preset's K: fp8 per (token, head) with fp16 scales
+  const KvCacheFormatPair global = ResolveGlobalKvFormat(cfg);
+  EXPECT_EQ(onnxruntime::kv_cache::ClassifyKvSideCodec(global.k, onnxruntime::kv_cache::kDataTypeBFloat16).kind,
+            onnxruntime::kv_cache::KvSideCodecKind::kFp8PerTokenHeadFp16);
+  EXPECT_EQ(onnxruntime::kv_cache::ClassifyKvSideCodec(global.v, onnxruntime::kv_cache::kDataTypeBFloat16).kind,
+            onnxruntime::kv_cache::KvSideCodecKind::kFp8StaticFp32);
 }
 
 TEST(KvCachePlanTest, ConfiguredSidesResolveLikeOrt) {
@@ -134,10 +133,10 @@ TEST(KvCachePlanTest, ConfiguredSidesResolveLikeOrt) {
   EXPECT_EQ(pair.k.Layout(128).data_type, onnxruntime::kv_cache::kDataTypeFloat8E4M3FN);
   EXPECT_EQ(pair.k.Layout(128).side_type, onnxruntime::kv_cache::kDataTypeFloat16);
   cfg.model.decoder.kv_cache->format.preset = "fp8_row";  // renamed to fp8_token_head
-  EXPECT_THROW(BuildKvCacheFormatSessionEntries(cfg), std::invalid_argument);
+  EXPECT_THROW(ResolveGlobalKvFormat(cfg), std::invalid_argument);
 }
 
-TEST(KvCachePlanTest, LayerOverridesEmitResolvedPairsPerKey) {
+TEST(KvCachePlanTest, LayerOverridesResolveOnTopOfTheGlobalPair) {
   Config cfg = MakeFormatConfig();
   auto& fmt = cfg.model.decoder.kv_cache->format;
   fmt.preset = "int8_g64";
@@ -146,21 +145,13 @@ TEST(KvCachePlanTest, LayerOverridesEmitResolvedPairsPerKey) {
   ov.v.spec = "linear;elem=fp8e4m3;scale=token_head;st=f16";  // only V named: K keeps the global int8_g64
   fmt.overrides.push_back(ov);
 
-  const auto entries = BuildKvCacheFormatSessionEntries(cfg);
-  std::string layer2;
-  size_t layer_keys = 0;
-  for (const auto& [k, v] : entries) {
-    if (k.rfind("session.kv_cache.layer_format.", 0) == 0) ++layer_keys;
-    if (k == "session.kv_cache.layer_format.past_key_values.2.key") layer2 = v;
-  }
-  EXPECT_EQ(layer_keys, 1U);
-  ASSERT_FALSE(layer2.empty());
-  KvCacheFormatPair parsed, global;
-  std::string err;
-  ASSERT_TRUE(onnxruntime::kv_cache::ParseKvFormatPair(layer2, parsed, err)) << err;
+  const auto pairs = ResolvePagedLayerKvFormats(cfg);
+  ASSERT_EQ(pairs.size(), 4U);
+  KvCacheFormatPair global;
   ASSERT_TRUE(onnxruntime::kv_cache::ResolveKvPreset("int8_g64", global));
-  EXPECT_EQ(parsed.k, global.k);
-  EXPECT_EQ(parsed.v.element, onnxruntime::kv_cache::KvLogicalType::kFloat8E4M3FN);
+  for (const int layer : {0, 1, 3}) EXPECT_EQ(pairs[layer], global) << layer;
+  EXPECT_EQ(pairs[2].k, global.k);
+  EXPECT_EQ(pairs[2].v.element, onnxruntime::kv_cache::KvLogicalType::kFloat8E4M3FN);
 }
 
 TEST(KvCachePlanTest, OverridesCoverOnlyThePagedStateGroup) {
@@ -174,12 +165,9 @@ TEST(KvCachePlanTest, OverridesCoverOnlyThePagedStateGroup) {
   cfg.model.decoder.state_groups = std::vector<Config::Model::Decoder::StateGroup>{recurrent, paged};
   EXPECT_EQ(PagedKeyValueLayerIds(cfg), (std::vector<int>{3, 5}));
   cfg.model.decoder.kv_cache->format.overrides.push_back(MakeOverride({}, "full"));
-  std::vector<std::string> layer_keys;
-  for (const auto& [k, v] : BuildKvCacheFormatSessionEntries(cfg)) {
-    if (k.rfind("session.kv_cache.layer_format.", 0) == 0) layer_keys.push_back(k);
-  }
-  EXPECT_EQ(layer_keys, (std::vector<std::string>{"session.kv_cache.layer_format.past_key_values.3.key",
-                                                  "session.kv_cache.layer_format.past_key_values.5.key"}));
+  KvCacheFormatPair fp8_token_head;
+  ASSERT_TRUE(onnxruntime::kv_cache::ResolveKvPreset("fp8_token_head", fp8_token_head));
+  EXPECT_EQ(ResolvePagedLayerKvFormats(cfg), (std::vector<KvCacheFormatPair>{fp8_token_head, fp8_token_head}));
 }
 
 TEST(KvCachePlanTest, StrictOverridesRejectSelectorsThatMatchNoPagedLayer) {
@@ -191,7 +179,7 @@ TEST(KvCachePlanTest, StrictOverridesRejectSelectorsThatMatchNoPagedLayer) {
   auto& fmt = cfg.model.decoder.kv_cache->format;
   const auto message = [&] {
     try {
-      static_cast<void>(BuildKvCacheFormatSessionEntries(cfg));
+      ValidateEffectiveKvCacheLayouts(cfg, FakeKvMetadata{});
     } catch (const std::invalid_argument& error) {
       return std::string{error.what()};
     }
@@ -216,16 +204,16 @@ TEST(KvCachePlanTest, StrictOverridesRejectSelectorsThatMatchNoPagedLayer) {
   // Non-strict selection falls back to the global format for the layers it cannot apply to.
   fmt.strict = false;
   fmt.overrides = {MakeOverride({4, 5})};
-  std::vector<std::string> layer_keys;
-  for (const auto& [k, v] : BuildKvCacheFormatSessionEntries(cfg)) {
-    if (k.rfind("session.kv_cache.layer_format.", 0) == 0) layer_keys.push_back(k);
-  }
-  EXPECT_EQ(layer_keys, (std::vector<std::string>{"session.kv_cache.layer_format.past_key_values.5.key"}));
+  EXPECT_EQ(message(), "");
+  const auto pairs = ResolvePagedLayerKvFormats(cfg);  // layers 3 and 5
+  ASSERT_EQ(pairs.size(), 2U);
+  EXPECT_EQ(pairs[0], ResolveGlobalKvFormat(cfg));
+  EXPECT_NE(pairs[1], ResolveGlobalKvFormat(cfg));
 }
 
-// Declares the layout ORT's KvCacheLayoutTransformer gives a k8v4 layer at head_size 128: FP8 K with one fp16 scale per
-// (token, head), and packed NVFP4 V (64 bytes) with eight fp8 group-16 scales stored as uint8.
-void AddTransformedK8v4Layer(FakeKvMetadata& metadata, int layer) {
+// Declares the layout a k8v4 layer has at head_size 128: FP8 K with one fp16 scale per (token, head), and packed NVFP4 V
+// (64 bytes) with eight fp8 group-16 scales stored as uint8.
+void AddK8v4Layer(FakeKvMetadata& metadata, int layer) {
   const std::string l = std::to_string(layer);
   metadata.AddInput("past_key_values." + l + ".key", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FN, {-1, 16, 2, 128});
   metadata.AddInput("past_key_values." + l + ".key_side", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, {-1, 16, 2, 1});
@@ -245,29 +233,29 @@ std::string EffectiveLayoutError(const Config& cfg, const FakeKvMetadata& metada
 TEST(KvCachePlanTest, StrictFormatChecksTheLayoutTheSessionDeclares) {
   Config cfg = MakeFormatConfig(2);
   cfg.model.decoder.kv_cache->format.preset = "k8v4";
-  FakeKvMetadata transformed;
-  AddTransformedK8v4Layer(transformed, 0);
-  AddTransformedK8v4Layer(transformed, 1);
-  EXPECT_EQ(EffectiveLayoutError(cfg, transformed), "");
+  FakeKvMetadata k8v4;
+  AddK8v4Layer(k8v4, 0);
+  AddK8v4Layer(k8v4, 1);
+  EXPECT_EQ(EffectiveLayoutError(cfg, k8v4), "");
 
-  // An ORT build without runtime formats keeps the exported fp16 cache and adds no side planes.
-  FakeKvMetadata untransformed;
+  // A graph that stores fp16 caches has no side planes.
+  FakeKvMetadata fp16;
   for (const std::string name : {"past_key_values.0.key", "past_key_values.0.value", "past_key_values.1.key",
                                  "past_key_values.1.value"}) {
-    untransformed.AddInput(name, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, {-1, 16, 2, 128});
+    fp16.AddInput(name, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, {-1, 16, 2, 128});
   }
-  EXPECT_NE(EffectiveLayoutError(cfg, untransformed).find("declares float16 storage instead of float8e4m3fn"),
+  EXPECT_NE(EffectiveLayoutError(cfg, fp16).find("declares float16 storage instead of float8e4m3fn"),
             std::string::npos)
-      << EffectiveLayoutError(cfg, untransformed);
+      << EffectiveLayoutError(cfg, fp16);
 
-  auto partial = transformed;
+  auto partial = k8v4;
   partial.RemoveInput("past_key_values.1.value_side");
   EXPECT_NE(EffectiveLayoutError(cfg, partial).find("has no side plane input 'past_key_values.1.value_side'"),
             std::string::npos);
-  partial = transformed;
+  partial = k8v4;
   partial.AddInput("past_key_values.1.value_side", ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, {-1, 16, 2, 4});
   EXPECT_NE(EffectiveLayoutError(cfg, partial).find("extent 4 instead of 8"), std::string::npos);
-  partial = transformed;
+  partial = k8v4;
   partial.AddInput("past_key_values.1.value", ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, {-1, 16, 2, 128});
   EXPECT_NE(EffectiveLayoutError(cfg, partial).find("head extent 128 instead of 64"), std::string::npos);
 
@@ -276,17 +264,17 @@ TEST(KvCachePlanTest, StrictFormatChecksTheLayoutTheSessionDeclares) {
   cfg.model.decoder.kv_cache->format.overrides = {MakeOverride({1})};
   cfg.model.decoder.kv_cache->format.overrides[0].preset = "k8v4";
   FakeKvMetadata layer1_only;
-  AddTransformedK8v4Layer(layer1_only, 1);
+  AddK8v4Layer(layer1_only, 1);
   EXPECT_EQ(EffectiveLayoutError(cfg, layer1_only), "");
-  FakeKvMetadata layer0_only = untransformed;
+  FakeKvMetadata layer0_only = fp16;
   layer0_only.RemoveInput("past_key_values.1.key");
   layer0_only.RemoveInput("past_key_values.1.value");
   EXPECT_NE(EffectiveLayoutError(cfg, layer0_only).find("selects layer 1, but the decoder session has no KV cache input"),
             std::string::npos);
 
-  // Non-strict formats accept ORT's fallback to the exported layout.
+  // A relaxed declaration accepts the graph's own layout.
   cfg.model.decoder.kv_cache->format.strict = false;
-  EXPECT_EQ(EffectiveLayoutError(cfg, untransformed), "");
+  EXPECT_EQ(EffectiveLayoutError(cfg, fp16), "");
 }
 
 TEST(KvCachePlanTest, DecoderPartitionsValidateOnlyTheirOwnLayers) {
@@ -294,8 +282,8 @@ TEST(KvCachePlanTest, DecoderPartitionsValidateOnlyTheirOwnLayers) {
   cfg.model.decoder.kv_cache->format.overrides = {MakeOverride({0, 1})};
   cfg.model.decoder.kv_cache->format.overrides[0].preset = "k8v4";
   FakeKvMetadata stage0, stage1;
-  AddTransformedK8v4Layer(stage0, 0);
-  AddTransformedK8v4Layer(stage1, 1);
+  AddK8v4Layer(stage0, 0);
+  AddK8v4Layer(stage1, 1);
   const std::vector<int> layers0{0}, layers1{1};
   EXPECT_NO_THROW(ValidateEffectiveKvCacheLayouts(cfg, stage0, layers0));
   EXPECT_NO_THROW(ValidateEffectiveKvCacheLayouts(cfg, stage1, layers1));
@@ -368,37 +356,22 @@ TEST(KvCachePlanTest, NonCptcSideOverrideClearsInheritedRecentWindow) {
   EXPECT_FALSE(layer0.window.has_value());
   const auto layer1 = ResolveLayerKvFormat(cfg, 1, /*is_sliding=*/false, global);
   EXPECT_TRUE(layer1.window.has_value());
-
-  const auto entries = BuildKvCacheFormatSessionEntries(cfg);
-  bool checked_layer0 = false;
-  for (const auto& [k, v] : entries) {
-    if (k == "session.kv_cache.layer_format.past_key_values.0.key") {
-      EXPECT_EQ(v.find("|window="), std::string::npos) << v;
-      checked_layer0 = true;
-    }
-  }
-  EXPECT_TRUE(checked_layer0);
 }
 
-TEST(KvCachePlanTest, GlobalNonCptcSidesSendTheResolvedPairWithoutTheWindow) {
+TEST(KvCachePlanTest, GlobalNonCptcSidesDropTheRecentWindow) {
   Config cfg = MakeFormatConfig(2);
   cfg.model.decoder.kv_cache->format.preset = "k4v4_cptc";
   cfg.model.decoder.kv_cache->format.k.dtype = "bf16";
   cfg.model.decoder.kv_cache->format.v.dtype = "bf16";
 
   const auto global = ResolveGlobalKvFormat(cfg);
-  ASSERT_FALSE(global.window.has_value());
-  const auto entries = BuildKvCacheFormatSessionEntries(cfg);
-  const std::map<std::string, std::string> by_key(entries.begin(), entries.end());
-  EXPECT_EQ(by_key.at("session.kv_cache.format_k"), "bf16");
-  EXPECT_EQ(by_key.at("session.kv_cache.format_v"), "bf16");
-  const auto& preset = by_key.at("session.kv_cache.preset");
-  // ORT parses the preset it receives; it must yield the same pair GenAI planned, with no CPTC window.
-  onnxruntime::kv_cache::KvCacheFormatPair sent;
+  EXPECT_FALSE(global.window.has_value());
+  // The declared pair round-trips through the parser the kernels use.
+  onnxruntime::kv_cache::KvCacheFormatPair parsed;
   std::string err;
-  ASSERT_TRUE(onnxruntime::kv_cache::ParseKvFormatPair(preset, sent, err)) << err;
-  EXPECT_FALSE(sent.window.has_value()) << preset;
-  EXPECT_EQ(onnxruntime::kv_cache::KvFormatPairToString(sent), onnxruntime::kv_cache::KvFormatPairToString(global));
+  ASSERT_TRUE(onnxruntime::kv_cache::ParseKvFormatPair(onnxruntime::kv_cache::KvFormatPairToString(global), parsed, err))
+      << err;
+  EXPECT_EQ(parsed, global);
 }
 
 }  // namespace

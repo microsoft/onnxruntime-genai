@@ -23,8 +23,8 @@ namespace Generators {
 
 inline constexpr size_t kMinGraphBlockTableColumns = 8;
 
-// The per-layer key or value side buffer the paged cache binds next to the payload: the "<cache>_side" plane that ORT's
-// KvCacheLayoutTransformer adds for a runtime KV format, or else the configured past/present scale cache. Throws when
+// The per-layer key or value side buffer the paged cache binds next to the payload: the "<cache>_side" plane a graph
+// declares for a runtime KV format, or else the configured past/present scale cache. Throws when
 // only one half of a side-plane pair is declared, or when a configured scale cache input or output is missing.
 struct PagedSideBinding {
   std::string input_name;
