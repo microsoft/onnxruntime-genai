@@ -21,6 +21,9 @@
 #include <vector>
 
 #include <gtest/gtest.h>
+#if defined(ORTGENAI_TEST_CUDA_GRAPHS)
+#include <cuda_runtime_api.h>
+#endif
 
 #include "config.h"
 #include "logging.h"
@@ -948,6 +951,20 @@ TEST(Qwen4PleTableTest, AutomaticPinFailureRollsBackBeforeStagedReads) {
     EXPECT_NE(std::string_view(error.what()).find("cudaHostUnregister"), std::string_view::npos);
   }
   EXPECT_EQ(StubPlaneState::unregistered_ptrs, StubPlaneState::registered_ptrs);
+#if defined(_WIN32)
+  ASSERT_EQ(StubPlaneState::registered_ptrs.size(), 1u);
+  MEMORY_BASIC_INFORMATION memory{};
+  ASSERT_NE(VirtualQuery(StubPlaneState::registered_ptrs.front(), &memory, sizeof(memory)), 0u);
+  EXPECT_EQ(memory.State, static_cast<DWORD>(MEM_COMMIT));
+  if (memory.State == MEM_COMMIT) {
+    // The test stub never actually registers the view with CUDA.
+    if (memory.Type == MEM_MAPPED) {
+      EXPECT_TRUE(UnmapViewOfFile(memory.AllocationBase));
+    } else {
+      EXPECT_TRUE(VirtualFree(memory.AllocationBase, 0, MEM_RELEASE));
+    }
+  }
+#endif
 
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
@@ -8199,6 +8216,48 @@ TEST_F(Qwen4PlaneDflashSelectTest, ConsecutiveScalarRequestsOperateWithoutHostRe
   EXPECT_EQ(step_and_check(lattice_a, cand_a_dev, scores_a_dev, 1, "round 5 positive clears 2 -> 0"), 0);
   EXPECT_EQ(step_and_check(lattice_b, cand_b_dev, scores_b_dev, 0, "round 6 zero keeps cleared 0"), 0);
 }
+
+#if defined(ORTGENAI_TEST_CUDA_GRAPHS)
+TEST_F(Qwen4PlaneDflashSelectTest, GraphReplaysReplaceStaleActiveRowsWithoutHostSynchronization) {
+  ASSERT_NE(plane_->dflash_select_req, nullptr);
+  KernelTestDevice device{*plane_};
+  const DflashLattice lattice{3, 2, {11, 12, 21, 22, 31, 32}, std::vector<float>(12, 0.0f)};
+  const auto candidates = device.Upload(lattice.candidates);
+  const auto scores = device.Upload(lattice.scores);
+  const auto control = device.Upload(DflashControlSentinels());
+  constexpr size_t kRoundBytes = kDflashControlWords * sizeof(int64_t);
+  PlaneBuffer snapshots{*plane_, 3 * kRoundBytes, device.stream()};
+  const auto stream = static_cast<cudaStream_t>(device.stream());
+  const std::array<int64_t, 3> requests{-((3 << 8) | 3), 1, -((2 << 8) | 2)};
+  std::array<std::unique_ptr<CUgraphExec_st, decltype(&cudaGraphExecDestroy)>, 3> execs{{{nullptr, cudaGraphExecDestroy}, {nullptr, cudaGraphExecDestroy}, {nullptr, cudaGraphExecDestroy}}};
+  for (size_t i = 0; i < requests.size(); ++i) {
+    ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), cudaSuccess);
+    const int select = plane_->dflash_select_req(device.stream(), candidates.data(), scores.data(), control.data(),
+                                                 lattice.drafts, lattice.top_k, requests[i]);
+    const int copy = plane_->memcpy_d2d(snapshots.data() + i * kRoundBytes, control.data(), kRoundBytes, device.stream());
+    cudaGraph_t captured{};
+    const auto end_capture = cudaStreamEndCapture(stream, &captured);
+    const std::unique_ptr<CUgraph_st, decltype(&cudaGraphDestroy)> graph{captured, cudaGraphDestroy};
+    ASSERT_EQ(end_capture, cudaSuccess);
+    ASSERT_EQ(select, 0);
+    ASSERT_EQ(copy, 0);
+    cudaGraphExec_t executable{};
+    ASSERT_EQ(cudaGraphInstantiate(&executable, graph.get(), 0), cudaSuccess);
+    execs[i].reset(executable);
+  }
+  for (const auto& executable : execs) {
+    ASSERT_EQ(cudaGraphLaunch(executable.get(), stream), cudaSuccess);
+  }
+  const auto words = device.Download<int64_t>(snapshots, requests.size() * kDflashControlWords);
+  auto expected = SelectOnTheHost(lattice);
+  const std::array<int64_t, 3> rows{3, 0, 2};
+  for (size_t i = 0; i < rows.size(); ++i) {
+    SCOPED_TRACE(i);
+    expected[QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD] = rows[i];
+    EXPECT_TRUE(std::equal(expected.begin(), expected.end(), words.begin() + i * kDflashControlWords));
+  }
+}
+#endif
 
 // The error of an earlier call that nobody read (here a memset of a null pointer) is not the error of the selection that follows.
 TEST_F(Qwen4PlaneDflashSelectTest, AnErrorAnEarlierCallLeftUnreadDoesNotFailTheLaunch) {

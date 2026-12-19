@@ -1223,6 +1223,66 @@ TEST(Qwen4MultiSlotConfigTest, TheOutputNamesOfTheModelFileAreReadWithoutParsing
   std::filesystem::remove_all(dir, ec);
 }
 
+TEST(Qwen4ActiveVerifyRowsTest, RequiresSelectedGraphToOptInToActiveRowCommits) {
+  const auto dir = MakeScratchDir("onnx_active_rows");
+  const auto write_graph = [&](const char* filename, const std::string& attr) {
+    const std::string node = ProtoBytes(4, "SpeculativePrefixCommit") + attr;
+    return WriteFile(dir / filename, ProtoVarintField(1, 9) + ProtoBytes(7, ProtoBytes(1, node)));
+  };
+  const auto opt_in = [](uint64_t value) {
+    return ProtoBytes(5, ProtoBytes(1, "use_active_verify_rows") + ProtoVarintField(3, value));
+  };
+  EXPECT_FALSE(Qwen4OnnxPrefixCommitUsesActiveRows(write_graph("reused.onnx", "")));
+  EXPECT_FALSE(Qwen4OnnxPrefixCommitUsesActiveRows(write_graph("disabled.onnx", opt_in(0))));
+  EXPECT_TRUE(Qwen4OnnxPrefixCommitUsesActiveRows(write_graph("fresh.onnx", opt_in(1))));
+
+  // The target session loads by path; the opt-in is read from that file around the load, and a file replaced while the
+  // session loads is rejected rather than paired with the other graph's setting.
+  const auto swapped = write_graph("swapped.onnx", opt_in(1));
+  int loads = 0;
+  EXPECT_TRUE(LoadQwen4TargetGraphByPath(swapped, [&] { ++loads; }));
+  EXPECT_EQ(loads, 1);
+  EXPECT_THROW(LoadQwen4TargetGraphByPath(swapped, [&] { write_graph("swapped.onnx", opt_in(0)); }),
+               std::runtime_error);
+  EXPECT_FALSE(LoadQwen4TargetGraphByPath(swapped, [] {}));
+  EXPECT_THROW(LoadQwen4TargetGraphByPath(dir / "missing.onnx", [&] { ++loads; }), std::runtime_error);
+  EXPECT_EQ(loads, 1);
+
+  // Non-ASCII package folders are opened through the wide path on Windows, and a symlinked graph reads its target.
+#if defined(__cpp_char8_t)
+  const auto unicode_dir = dir / std::filesystem::path(u8"\u00e9t\u00e9_\u6a21\u578b");
+#else
+  const auto unicode_dir = dir / std::filesystem::u8path("\xc3\xa9t\xc3\xa9_\xe6\xa8\xa1\xe5\x9e\x8b");
+#endif
+  std::filesystem::create_directories(unicode_dir);
+  const std::string unicode_model =
+      ProtoVarintField(1, 9) + ProtoBytes(7, ProtoBytes(1, ProtoBytes(4, "SpeculativePrefixCommit") + opt_in(1)));
+  const auto unicode_graph = WriteFile(unicode_dir / "model.onnx", unicode_model);
+  EXPECT_TRUE(LoadQwen4TargetGraphByPath(unicode_graph, [] {}));
+  std::error_code link_error;
+  std::filesystem::create_symlink(unicode_graph, dir / "linked.onnx", link_error);
+  if (!link_error) EXPECT_TRUE(LoadQwen4TargetGraphByPath(dir / "linked.onnx", [] {}));
+
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+}
+
+TEST(Qwen4ActiveVerifyRowsTest, FullGpuAutoAndEnvironmentOverrides) {
+  EXPECT_FALSE(ResolveQwen4ActiveVerifyRowPolicy("auto", "", 1, 8, false, false, false));
+  const auto full_gpu = ResolveQwen4ActiveVerifyRowPolicy("auto", "", 1, 8, false, true, false);
+  ASSERT_TRUE(full_gpu);
+  EXPECT_EQ(full_gpu->floor, 2);
+  EXPECT_EQ(full_gpu->initial_cap, 8);
+  EXPECT_EQ(full_gpu->margin, 0);
+  EXPECT_FALSE(ResolveQwen4ActiveVerifyRowPolicy("off", "3", 1, 8, true, true, false));
+  const auto package = ResolveQwen4ActiveVerifyRowPolicy("auto", "", 1, 8, true, true, false);
+  ASSERT_TRUE(package);
+  EXPECT_EQ(package->margin, 1);
+  const auto env = ResolveQwen4ActiveVerifyRowPolicy("auto", "3", 1, 8, true, true, false);
+  ASSERT_TRUE(env);
+  EXPECT_EQ(env->margin, 3);
+}
+
 TEST(Qwen4MultiSlotConfigTest, ARingBankTargetFileIsRefusedForSeveralSlotsBeforeAnyWeightIsUploaded) {
   const auto dir = MakeScratchDir("onnx_ring_target");
   const std::vector<std::string> compact = {"logits", "next_tokens", "present.0.key", "state_update.1.conv_value"};
@@ -4780,6 +4840,12 @@ TEST(Qwen4SplitModelDumpTest, DumpingIsAnExplicitAbsoluteHostSideDiagnostic) {
   EXPECT_THROW(ResolveQwen4SplitModelDumpDir("dump"), std::invalid_argument);
   const auto absolute = std::filesystem::temp_directory_path() / "genai_qwen4_split_dump";
   EXPECT_EQ(ResolveQwen4SplitModelDumpDir(absolute.string()), absolute);
+}
+
+TEST(Qwen4SplitModelDumpTest, SplitSessionsResolveExternalDataFromTheSelectedGraphsDirectory) {
+  const auto root = std::filesystem::temp_directory_path() / "genai_qwen4_pkg";
+  EXPECT_EQ(Qwen4SplitExternalInitializersFolder(root, "model.onnx"), std::filesystem::absolute(root));
+  EXPECT_EQ(Qwen4SplitExternalInitializersFolder(root, "decoder/model.onnx"), std::filesystem::absolute(root / "decoder"));
 }
 
 TEST(Qwen4SplitModelDumpTest, ConcurrentWritersCreateEachFileExclusively) {
