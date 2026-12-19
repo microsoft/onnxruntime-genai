@@ -4333,6 +4333,36 @@ TEST(Dflash2ConfigTest, AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold
   EXPECT_EQ(warnings, 1u);
   EXPECT_EQ(nested_logs, 1u);
   EXPECT_EQ(later_logs, 1u);
+
+  // A second Engine whose drafter also observed the unreadable override must stay silent, so the
+  // warning is suppressed once per process rather than once per Engine or per pending observation.
+  auto second_drafter =
+      std::make_unique<Dflash2Drafter>(model, 4, Dflash2Drafter::PoolBlocks(config, 4, 1), 1, true);
+  EXPECT_EQ(propose_width(*second_drafter, context_rows, 16383), expected_width(16383));
+  second_drafter->ReleaseAll();
+  auto* second_observer = second_drafter.get();
+  bool second_observation_consumed = false;
+  std::thread second_step{[&] {
+    try {
+      auto dependencies = Engine::CreateDependencies(target);
+      dependencies.dflash2_drafter = std::move(second_drafter);
+      const auto engine = std::make_shared<Engine>(target, std::move(dependencies));
+      auto* c_engine = reinterpret_cast<OgaEngine*>(engine.get());
+      auto buffer = c_engine->CreateEventBuffer(2);
+      const std::array<int32_t, 3> prompt{2, 3, 4};
+      auto request = engine->CreateRequest();
+      request->BeginTurn(prompt, size_t{2});
+      // One event fits the buffer, so this Run drains the queue and reaches deferred delivery.
+      EXPECT_EQ(c_engine->Run(*buffer), 1u);
+      // The Engine took the drafter's observation, so only the process-wide guard suppressed it.
+      second_observation_consumed = !second_observer->TakeUnreadableGammaObservation();
+    } catch (const std::exception& error) {
+      ADD_FAILURE() << error.what();
+    }
+  }};
+  second_step.join();
+  EXPECT_TRUE(second_observation_consumed);
+  EXPECT_EQ(warnings, 1u);
 }
 
 TEST(Dflash2ConfigTest, UBTreeConfigAliasParsesTreeFieldsAndWarnsAgainstTreeBudget) {
