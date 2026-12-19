@@ -1117,11 +1117,14 @@ def test_dflash2_parity_reports_first_different_token(drafted, actual):
         tool.check_greedy_parity("model_int8kv.onnx", [7, 8, 3], drafted)
 
 
-def _fake_dflash2_parity(tmp_path, monkeypatch, generated):
+def _fake_dflash2_parity(tmp_path, monkeypatch, generate):
     tool = _load_tool_module("inkling2_validate_and_bench_base_parity", "validate_and_bench.py")
     (tmp_path / "genai_config.json").write_text(json.dumps({
         "model": {"decoder": {"filename": "base.onnx"}},
-        "runtime_profiles": [{"id": "none", "overlay": {"model": {"decoder": {"filename": "profile.onnx"}}}}],
+        "runtime_profiles": [
+            {"id": "none", "overlay": {"model": {"decoder": {"filename": "profile.onnx"}}}},
+            {"id": "shared-decoder", "overlay": {"model": {"decoder": {"session_options": {"enable_cuda_graph": "1"}}}}},
+        ],
     }), encoding="utf-8")
     runs = []
 
@@ -1129,9 +1132,11 @@ def _fake_dflash2_parity(tmp_path, monkeypatch, generated):
         def __init__(self, path):
             doc = json.loads((Path(path) / "genai_config.json").read_text(encoding="utf-8"))
             self.decoder = doc["model"]["decoder"]["filename"]
+            self.profile_id = None
             for profile in doc.get("runtime_profiles", []):
                 if profile["id"] == os.environ["ORTGENAI_ENABLE_RUNTIME_PROFILE"]:
-                    self.decoder = profile["overlay"]["model"]["decoder"]["filename"]
+                    self.profile_id = profile["id"]
+                    self.decoder = profile["overlay"]["model"]["decoder"].get("filename", self.decoder)
             self.speculative = True
 
         def clear_providers(self):
@@ -1156,35 +1161,63 @@ def _fake_dflash2_parity(tmp_path, monkeypatch, generated):
     monkeypatch.setattr(tool, "_validate_spec_run", lambda *_: None)
 
     def run(engine, _og, prompt, _generate, use_spec):
-        runs.append((engine.decoder, engine.speculative, prompt, use_spec))
-        return {"generated": generated}
+        runs.append((engine.profile_id, engine.decoder, engine.speculative, prompt, use_spec))
+        return {"generated": generate(engine.profile_id, use_spec)}
 
     monkeypatch.setattr(tool, "run_engine_single", run)
     return tool, runs
 
 
-def test_dflash2_parity_stages_base_config_even_with_a_profile_named_none(tmp_path, monkeypatch):
-    tool, runs = _fake_dflash2_parity(tmp_path, monkeypatch, [7, 8, 9])
+def test_dflash2_parity_tests_base_and_profiles_sharing_a_decoder(tmp_path, monkeypatch, capsys):
+    tool, runs = _fake_dflash2_parity(tmp_path, monkeypatch, lambda *_: [7, 8, 9])
+    monkeypatch.setenv("ORTGENAI_ENABLE_RUNTIME_PROFILE", "previous")
     args = SimpleNamespace(generate=2, plugin="", model=tmp_path, prompt="sample")
     with pytest.raises(ValueError, match="at least three generated tokens"):
         tool.cmd_dflash2_parity(args)
     args.generate = 3
     tool.cmd_dflash2_parity(args)
     assert runs == [
-        ("base.onnx", False, [1, 2], False),
-        ("base.onnx", True, [1, 2], True),
-        ("profile.onnx", False, [1, 2], False),
-        ("profile.onnx", True, [1, 2], True),
+        (None, "base.onnx", False, [1, 2], False),
+        (None, "base.onnx", True, [1, 2], True),
+        ("none", "profile.onnx", False, [1, 2], False),
+        ("none", "profile.onnx", True, [1, 2], True),
+        ("shared-decoder", "base.onnx", False, [1, 2], False),
+        ("shared-decoder", "base.onnx", True, [1, 2], True),
     ]
+    output = capsys.readouterr().out
+    assert "PASS profile 'shared-decoder' (base.onnx)" in output
+    assert "3 tested, 3 passed, 0 failed, 0 skipped" in output
+    assert os.environ["ORTGENAI_ENABLE_RUNTIME_PROFILE"] == "previous"
+
+
+def test_dflash2_parity_reports_mismatch_and_keeps_testing(tmp_path, monkeypatch, capsys):
+    def generate(profile_id, use_spec):
+        return [7, 4, 9] if profile_id is None and use_spec else [7, 8, 9]
+
+    tool, _ = _fake_dflash2_parity(tmp_path, monkeypatch, generate)
+    monkeypatch.delenv("ORTGENAI_ENABLE_RUNTIME_PROFILE", raising=False)
+    args = SimpleNamespace(generate=3, plugin="", model=tmp_path, prompt="sample")
+    with pytest.raises(SystemExit) as exc:
+        tool.cmd_dflash2_parity(args)
+    assert exc.value.code == 1
+    output = capsys.readouterr().out
+    assert "FAIL base (base.onnx): DFlash2 vs. target-only: first mismatch at generated token 2: 8 vs 4" in output
+    assert "PASS profile 'none' (profile.onnx)" in output
+    assert "PASS profile 'shared-decoder' (base.onnx)" in output
+    assert "3 tested, 2 passed, 1 failed, 0 skipped" in output
+    assert "ORTGENAI_ENABLE_RUNTIME_PROFILE" not in os.environ
 
 
 @pytest.mark.parametrize("generated", [[], [7]])
-def test_dflash2_parity_reports_a_short_target_only_generation(tmp_path, monkeypatch, generated):
-    tool, runs = _fake_dflash2_parity(tmp_path, monkeypatch, generated)
+def test_dflash2_parity_reports_a_short_target_only_generation(tmp_path, monkeypatch, capsys, generated):
+    tool, runs = _fake_dflash2_parity(tmp_path, monkeypatch, lambda *_: generated)
     args = SimpleNamespace(generate=3, plugin="", model=tmp_path, prompt="sample")
-    with pytest.raises(RuntimeError, match=r"base\.onnx: target-only generation hit EOS or the turn limit"):
+    with pytest.raises(SystemExit) as exc:
         tool.cmd_dflash2_parity(args)
-    assert runs == [("base.onnx", False, [1, 2], False)]
+    assert exc.value.code == 1
+    assert "FAIL base (base.onnx): target-only generation hit EOS or the turn limit" in capsys.readouterr().out
+    assert len(runs) == 3
+    assert all(not use_spec for *_, use_spec in runs)
 
 
 def test_evaluate_kv_packages_protocol_profile_and_bench_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
