@@ -32,12 +32,13 @@ namespace fs = std::filesystem;
 namespace engine_benchmark {
 namespace {
 
-// versions.json is staged beside the running executable.
+// versions.json is staged beside the executable only by the Linux CUDA dependency resolver. Without
+// it the recorded versions stay "unknown".
 nlohmann::json ReadStagedVersions(const fs::path& executable) {
   const fs::path versions_path = executable.parent_path() / "versions.json";
   std::ifstream file(versions_path, std::ios::binary);
   if (!file) {
-    throw std::runtime_error("versions.json not found beside executable: " + executable.string());
+    return nlohmann::json::object();
   }
 
   nlohmann::json versions;
