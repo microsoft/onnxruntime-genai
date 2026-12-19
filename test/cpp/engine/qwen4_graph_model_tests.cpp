@@ -1267,6 +1267,51 @@ TEST(Qwen4ActiveVerifyRowsTest, RequiresSelectedGraphToOptInToActiveRowCommits) 
   std::filesystem::remove_all(dir, ec);
 }
 
+TEST(Qwen4ActiveVerifyRowsTest, TrimsWithoutCommitAttributeOnlyForCapturedRunsOnAFixedProvider) {
+  // Eager runs (no CUDA graph, or no warmup capture before live decoding) never trim without the graph attribute.
+  for (const char* override_value : {"", "1", "0"}) {
+    EXPECT_FALSE(Qwen4TrimsVerifyRowsWithoutCommitAttribute(override_value, false, true));
+    EXPECT_FALSE(Qwen4TrimsVerifyRowsWithoutCommitAttribute(override_value, true, false));
+  }
+  // The CUDA EP is loaded independently of the ORT core and cannot prove onnxruntime#34551, so a captured run trims
+  // only when the user declares the fixed provider; any core version alone keeps full-width verification.
+  EXPECT_FALSE(Qwen4TrimsVerifyRowsWithoutCommitAttribute("", true, true));
+  EXPECT_FALSE(Qwen4TrimsVerifyRowsWithoutCommitAttribute("0", true, true));
+  EXPECT_FALSE(Qwen4TrimsVerifyRowsWithoutCommitAttribute("auto", true, true));
+  EXPECT_TRUE(Qwen4TrimsVerifyRowsWithoutCommitAttribute("1", true, true));
+
+  // warmup=true does not capture the target when its capacity cannot hold one rotation of every bank after a
+  // verify window.
+  const Qwen4DflashWarmupPlan on = PlanQwen4DflashWarmup(true, 8, 2);
+  EXPECT_FALSE(Qwen4DflashWarmupRunsTarget(on, 24, 8, 2));
+  EXPECT_TRUE(Qwen4DflashWarmupRunsTarget(on, 25, 8, 2));
+  EXPECT_FALSE(Qwen4DflashWarmupRunsTarget(PlanQwen4DflashWarmup(false, 8, 2), 4096, 8, 2));
+}
+
+TEST(Qwen4SessionOptionsTest, CudaPrefillFastPathsDefaultOnButKeepExplicitEntries) {
+  const auto entry = [](const OrtSessionOptions& options, const char* key) {
+    if (!options.HasConfigEntry(key)) return std::string{"<unset>"};
+    size_t size = 0;
+    Ort::ThrowOnError(Ort::api->GetSessionConfigEntry(&options, key, nullptr, &size));
+    std::string value(size, '\0');
+    Ort::ThrowOnError(Ort::api->GetSessionConfigEntry(&options, key, value.data(), &size));
+    if (!value.empty() && value.back() == '\0') value.pop_back();
+    return value;
+  };
+  constexpr const char* kKeys[] = {"ep.cuda.matmul_nbits_w8a8_prefill", "ep.cuda.hyper_connection_hc8_fused_up",
+                                   "ep.cuda.hyper_connection_hc8_w8a8_down_prefill",
+                                   "ep.cuda.router_gate_up_w8a8_prefill"};
+  // The target and the split Stage 0 sessions both start from options the config may already have filled in.
+  for (const char* disabled : kKeys) {
+    auto options = OrtSessionOptions::Create();
+    options->AddConfigEntry(disabled, "0");
+    ApplyQwen4CudaPrefillDefaults(*options);
+    for (const char* key : kKeys) {
+      EXPECT_EQ(entry(*options, key), std::string_view{key} == disabled ? "0" : "1") << key;
+    }
+  }
+}
+
 TEST(Qwen4ActiveVerifyRowsTest, FullGpuAutoAndEnvironmentOverrides) {
   EXPECT_FALSE(ResolveQwen4ActiveVerifyRowPolicy("auto", "", 1, 8, false, false, false));
   const auto full_gpu = ResolveQwen4ActiveVerifyRowPolicy("auto", "", 1, 8, false, true, false);
