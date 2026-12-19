@@ -25,7 +25,6 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "src" / "python" / "py" / "models"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import build_packages_ubtree as packager  # noqa: E402
 from build_packages_ubtree import (  # noqa: E402
     BATCH4_PROFILE_ID,
     EXL3_VARIANT,
@@ -38,6 +37,7 @@ from build_packages_ubtree import (  # noqa: E402
     link_onnx_with_external_data,
     main,
     paged_block_size,
+    prepare_package_config,
     require_text_only_target,
     require_tree_target,
     require_tree_target_config,
@@ -539,7 +539,7 @@ def test_qwen35_text_only_int4_export_to_ubtree_package(tmp_path):
         [
             sys.executable,
             "-B",
-            str(Path(packager.__file__)),
+            str(Path(__file__).with_name("build_packages_ubtree.py")),
             "--src-int4-pkg",
             str(export),
             "--dst-int4-pkg",
@@ -822,7 +822,9 @@ def test_invalid_final_profile_prevents_staging_any_variant(tmp_path, monkeypatc
     first_dst.mkdir()
     (first_dst / "genai_config.json").write_bytes(b"old config")
     (first_dst / "model.onnx").write_bytes(b"old graph")
-    monkeypatch.setattr(packager, "make_staging_dir", lambda _: pytest.fail("profiles must be checked before staging"))
+    monkeypatch.setattr(
+        "build_packages_ubtree.make_staging_dir", lambda _: pytest.fail("profiles must be checked before staging")
+    )
 
     packages = [
         (inspect_target_package(first_src), first_dst, INT4_VARIANT),
@@ -841,7 +843,7 @@ def test_profile_clipping_rejects_an_empty_final_memory_range(tmp_path):
     profile["eligibility"]["minimum_free_device_memory_bytes"] = 30 * GIB
     _write_target_package(src, profiles=[profile])
     with pytest.raises(ValueError, match=r"'lower' has an empty memory eligibility range"):
-        packager.prepare_package_config(inspect_target_package(src), INT4_VARIANT)
+        prepare_package_config(inspect_target_package(src), INT4_VARIANT)
 
 
 @pytest.mark.parametrize("failure", ["write", "publish"])
