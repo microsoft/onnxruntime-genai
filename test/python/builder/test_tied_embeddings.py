@@ -6,10 +6,12 @@ import types
 from pathlib import Path
 
 import numpy as np
+import onnx
 import onnx_ir as ir
 import onnxruntime as ort
 import pytest
 import torch
+from onnx import TensorProto, helper, numpy_helper
 
 BUILDERS_DIR = Path(__file__).parents[3] / "src" / "python" / "py" / "models" / "builders"
 sys.path.insert(0, str(BUILDERS_DIR.parent))
@@ -855,3 +857,141 @@ def test_nbits_matmul_emits_matmul_nbits_when_model_already_quantized():
     assert any(op_type == "MatMulNBits" for op_type, _ in model._nodes)
     assert any(name == "lm_head.MatMulNBits.qweight" for name, _, _ in model._initializers)
     assert any(name == "lm_head.MatMulNBits.scales" for name, _, _ in model._initializers)
+
+
+def _make_gbq_proto(*, data_type, data_dims, data_bytes, scales, zp_type=None, zp_dims=None, zp_bytes=None, extra_consumer=False):
+    inits = [
+        helper.make_tensor("data", data_type, data_dims, data_bytes, raw=True),
+        numpy_helper.from_array(scales.astype(np.float16), name="scales"),
+    ]
+    node_inputs = ["data", "indices", "scales"]
+    if zp_type is not None:
+        inits.append(helper.make_tensor("zp", zp_type, zp_dims, zp_bytes, raw=True))
+        node_inputs.append("zp")
+    nodes = [
+        helper.make_node(
+            "GatherBlockQuantized",
+            inputs=node_inputs,
+            outputs=["output"],
+            domain="com.microsoft",
+            bits=4,
+            block_size=32,
+            gather_axis=0,
+            quantize_axis=1,
+        )
+    ]
+    outputs = [helper.make_tensor_value_info("output", TensorProto.FLOAT16, [None, data_dims[1]])]
+    if extra_consumer:
+        nodes.append(helper.make_node("Identity", inputs=["data"], outputs=["alias"]))
+        outputs.append(helper.make_tensor_value_info("alias", data_type, data_dims))
+    graph = helper.make_graph(
+        nodes,
+        "gbq_test",
+        [helper.make_tensor_value_info("indices", TensorProto.INT64, [None])],
+        outputs,
+        initializer=inits,
+    )
+    return helper.make_model(
+        graph,
+        opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)],
+    )
+
+
+def test_mlx_repack_gather_block_quantized_symmetric_int4_matches_ort_cpu():
+    rng = np.random.default_rng(7)
+    vocab, hidden = 5, 64
+    raw_bytes = rng.integers(0, 256, size=(vocab, hidden // 2), dtype=np.uint8).tobytes()
+    scales = rng.uniform(0.05, 0.5, size=(vocab, hidden // 32)).astype(np.float16)
+    proto = _make_gbq_proto(
+        data_type=onnx.TensorProto.INT4,
+        data_dims=[vocab, hidden],
+        data_bytes=raw_bytes,
+        scales=scales,
+    )
+    indices = np.array([0, 2, 4, 1], dtype=np.int64)
+    expected = ort.InferenceSession(proto.SerializeToString(), providers=["CPUExecutionProvider"]).run(
+        None, {"indices": indices}
+    )[0]
+
+    model = Model.__new__(Model)
+    model.ep = "mlx"
+    model.repack_mlx_gather_block_quantized(proto)
+
+    data_init = next(init for init in proto.graph.initializer if init.name == "data")
+    assert data_init.data_type == onnx.TensorProto.UINT8
+    assert list(data_init.dims) == [vocab, hidden // 2]
+    assert data_init.raw_data == np.bitwise_xor(np.frombuffer(raw_bytes, dtype=np.uint8), np.uint8(0x88)).tobytes()
+
+    actual = ort.InferenceSession(proto.SerializeToString(), providers=["CPUExecutionProvider"]).run(
+        None, {"indices": indices}
+    )[0]
+    np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize("num_blocks", [2, 3])
+def test_mlx_repack_gather_block_quantized_asymmetric_uint4_matches_ort_cpu(num_blocks):
+    rng = np.random.default_rng(13 + num_blocks)
+    vocab = 5
+    hidden = num_blocks * 32
+    raw_bytes = rng.integers(0, 256, size=(vocab, hidden // 2), dtype=np.uint8).tobytes()
+    scales = rng.uniform(0.05, 0.5, size=(vocab, num_blocks)).astype(np.float16)
+    zp_nibbles = rng.integers(0, 16, size=(vocab * num_blocks,), dtype=np.uint8)
+    padded = zp_nibbles if zp_nibbles.size % 2 == 0 else np.append(zp_nibbles, np.uint8(0))
+    zp_bytes = (padded[0::2] | (padded[1::2] << np.uint8(4))).astype(np.uint8).tobytes()
+
+    proto = _make_gbq_proto(
+        data_type=onnx.TensorProto.UINT4,
+        data_dims=[vocab, hidden],
+        data_bytes=raw_bytes,
+        scales=scales,
+        zp_type=onnx.TensorProto.UINT4,
+        zp_dims=[vocab, num_blocks],
+        zp_bytes=zp_bytes,
+    )
+    indices = np.array([4, 0, 3, 2, 1], dtype=np.int64)
+    expected = ort.InferenceSession(proto.SerializeToString(), providers=["CPUExecutionProvider"]).run(
+        None, {"indices": indices}
+    )[0]
+
+    model = Model.__new__(Model)
+    model.ep = "mlx"
+    model.repack_mlx_gather_block_quantized(proto)
+
+    inits = {init.name: init for init in proto.graph.initializer}
+    assert inits["data"].data_type == onnx.TensorProto.UINT8
+    assert list(inits["data"].dims) == [vocab, hidden // 2]
+    assert inits["zp"].data_type == onnx.TensorProto.UINT8
+    assert list(inits["zp"].dims) == [vocab, (num_blocks + 1) // 2]
+
+    actual = ort.InferenceSession(proto.SerializeToString(), providers=["CPUExecutionProvider"]).run(
+        None, {"indices": indices}
+    )[0]
+    np.testing.assert_array_equal(actual, expected)
+
+
+def test_mlx_repack_gather_block_quantized_skips_non_mlx_and_shared_initializers():
+    raw_bytes = bytes([0x12] * (3 * 16))
+    scales = np.ones((3, 1), dtype=np.float16)
+
+    non_mlx_proto = _make_gbq_proto(
+        data_type=onnx.TensorProto.INT4,
+        data_dims=[3, 32],
+        data_bytes=raw_bytes,
+        scales=scales,
+    )
+    non_mlx = Model.__new__(Model)
+    non_mlx.ep = "cuda"
+    non_mlx.repack_mlx_gather_block_quantized(non_mlx_proto)
+    assert next(i for i in non_mlx_proto.graph.initializer if i.name == "data").data_type == onnx.TensorProto.INT4
+
+    shared_proto = _make_gbq_proto(
+        data_type=onnx.TensorProto.INT4,
+        data_dims=[3, 32],
+        data_bytes=raw_bytes,
+        scales=scales,
+        extra_consumer=True,
+    )
+    mlx = Model.__new__(Model)
+    mlx.ep = "mlx"
+    mlx.repack_mlx_gather_block_quantized(shared_proto)
+    assert next(i for i in shared_proto.graph.initializer if i.name == "data").data_type == onnx.TensorProto.INT4

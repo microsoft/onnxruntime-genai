@@ -174,7 +174,7 @@ def _make_paged_attention_init_model(execution_provider, io_dtype):
     return model
 
 
-@pytest.mark.parametrize("ep", ["cuda", "webgpu", "amdgpu"])
+@pytest.mark.parametrize("ep", ["cuda", "webgpu", "amdgpu", "mlx"])
 def test_paged_attention_accepts_fp16_and_keeps_metadata(ep):
     model = _make_paged_attention_init_model(ep, ir.DataType.FLOAT16)
 
@@ -182,6 +182,16 @@ def test_paged_attention_accepts_fp16_and_keeps_metadata(ep):
 
     assert model.attention_attrs["op_type"] == "PagedAttention"
     assert "attention_metadata" in model.input_names
+
+
+def test_mlx_paged_attention_accepts_bf16_and_rejects_fp32():
+    bf16_model = _make_paged_attention_init_model("mlx", ir.DataType.BFLOAT16)
+    bf16_model.make_attention_init(types.SimpleNamespace())
+    assert bf16_model.attention_attrs["op_type"] == "PagedAttention"
+
+    fp32_model = _make_paged_attention_init_model("mlx", ir.DataType.FLOAT)
+    with pytest.raises(NotImplementedError, match="MLX with FP16/BF16"):
+        fp32_model.make_attention_init(types.SimpleNamespace())
 
 
 @pytest.mark.parametrize("io_dtype", [ir.DataType.FLOAT, ir.DataType.BFLOAT16])
@@ -727,10 +737,11 @@ def test_state_update_capacity_is_normalized(monkeypatch):
     assert options["state_update_capacity"] == 3
 
 
+@pytest.mark.parametrize("ep", ["webgpu", "mlx"])
 @pytest.mark.parametrize("capacity", ["1", "8", 3])
-def test_webgpu_accepts_compact_state_updates(monkeypatch, capacity):
+def test_webgpu_accepts_compact_state_updates(monkeypatch, ep, capacity):
     options = {"use_paged_attention": "true", "num_blocks": "8", "state_update_capacity": capacity}
-    _run_check_extra_options(monkeypatch, options, precision="fp16", execution_provider="webgpu")
+    _run_check_extra_options(monkeypatch, options, precision="fp16", execution_provider=ep)
 
     assert options["state_update_capacity"] == int(capacity)
 
@@ -741,10 +752,11 @@ def test_webgpu_rejects_compact_state_capacity_above_eight(monkeypatch):
         _run_check_extra_options(monkeypatch, options, precision="fp16", execution_provider="webgpu")
 
 
-def test_webgpu_allows_disabled_compact_state_updates(monkeypatch):
+@pytest.mark.parametrize("ep", ["webgpu", "mlx"])
+def test_webgpu_allows_disabled_compact_state_updates(monkeypatch, ep):
     options = {"use_paged_attention": "true", "num_blocks": "8", "state_update_capacity": "0"}
 
-    _run_check_extra_options(monkeypatch, options, precision="fp16", execution_provider="webgpu")
+    _run_check_extra_options(monkeypatch, options, precision="fp16", execution_provider=ep)
 
     assert options["state_update_capacity"] == 0
 
@@ -812,7 +824,7 @@ def test_kv_cache_quant_scheme_rejects_unsupported_value(monkeypatch):
 
 
 def test_quantized_kv_cache_rejects_unsupported_provider(monkeypatch):
-    with pytest.raises(ValueError, match="only supported for the CPU and CUDA"):
+    with pytest.raises(ValueError, match="only supported for the CPU, CUDA, and MLX"):
         _run_check_extra_options(
             monkeypatch, {"kv_cache_quant_scheme": "int8_per_tensor"}, precision="fp16", execution_provider="webgpu"
         )
@@ -1214,25 +1226,27 @@ def test_paged_attention_rejects_invalid_engine_options(monkeypatch, extra_optio
         _run_check_extra_options(monkeypatch, extra_options, precision="bf16", execution_provider="cuda")
 
 
-def test_webgpu_paged_attention_requires_num_blocks(monkeypatch):
+@pytest.mark.parametrize("execution_provider", ["webgpu", "mlx"])
+def test_webgpu_paged_attention_requires_num_blocks(monkeypatch, execution_provider):
     with pytest.raises(ValueError, match="num_blocks"):
         _run_check_extra_options(
             monkeypatch,
             {"use_paged_attention": "true"},
             precision="fp16",
-            execution_provider="webgpu",
+            execution_provider=execution_provider,
         )
 
 
+@pytest.mark.parametrize("execution_provider", ["webgpu", "mlx"])
 @pytest.mark.parametrize("legacy_num_blocks", [None, "4"])
-def test_webgpu_paged_attention_accepts_runtime_num_blocks(monkeypatch, legacy_num_blocks):
+def test_webgpu_paged_attention_accepts_runtime_num_blocks(monkeypatch, execution_provider, legacy_num_blocks):
     options = {
         "use_paged_attention": "true",
         "_runtime_config": {"engine": {"dynamic_batching": {"num_blocks": 8}}},
     }
     if legacy_num_blocks is not None:
         options["num_blocks"] = legacy_num_blocks
-    _run_check_extra_options(monkeypatch, options, precision="fp16", execution_provider="webgpu")
+    _run_check_extra_options(monkeypatch, options, precision="fp16", execution_provider=execution_provider)
 
 
 @pytest.mark.parametrize("num_blocks", [0, -1, False, 1.5, "8"])

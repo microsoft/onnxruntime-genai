@@ -48,7 +48,9 @@ class _NoGenerationConfig:
         raise FileNotFoundError("no generation_config.json")
 
 
-def _write_genai_config(monkeypatch, out_dir, extra_options, use_paged_attention=True, ep="cuda"):
+def _write_genai_config(
+    monkeypatch, out_dir, extra_options, use_paged_attention=True, ep="cuda", extra_inputs=None
+):
     hf_config = SimpleNamespace(bos_token_id=None, eos_token_id=[2], pad_token_id=None)
     monkeypatch.setattr(base_module, "GenerationConfig", _NoGenerationConfig)
 
@@ -94,6 +96,8 @@ def _write_genai_config(monkeypatch, out_dir, extra_options, use_paged_attention
                 "attention_metadata": "attention_metadata",
             }
         )
+    if extra_inputs:
+        model.input_names.update(extra_inputs)
     model.output_names = {"logits": "logits", "present.key": [], "present.value": []}
 
     model.make_genai_config(hf_config, {}, str(out_dir))
@@ -117,6 +121,49 @@ def test_amdgpu_genai_config_uses_umbrella_provider_and_paged_engine(monkeypatch
 def test_amdgpu_paged_config_requires_positive_num_blocks(monkeypatch, tmp_path, options):
     with pytest.raises(ValueError, match="positive num_blocks"):
         _write_genai_config(monkeypatch, tmp_path, options, ep="amdgpu")
+
+
+def test_mlx_genai_config_uses_mlx_provider_paged_engine_and_zero_selected_logits(monkeypatch, tmp_path):
+    config = _write_genai_config(
+        monkeypatch,
+        tmp_path,
+        {"use_paged_attention": True, "num_blocks": 128},
+        ep="mlx",
+        extra_inputs={"logits_indices": "logits_indices"},
+    )
+
+    assert config["model"]["decoder"]["session_options"]["provider_options"] == [{"MLXExecutionProvider": {}}]
+    assert config["engine"]["dynamic_batching"]["num_blocks"] == 128
+    assert "gpu_utilization_factor" not in config["engine"]["dynamic_batching"]
+    assert config["model"]["decoder"]["inputs"]["block_table"] == "block_table"
+    assert config["model"]["decoder"]["allow_zero_selected_logits"] is True
+
+    no_prune_dir = tmp_path / "no_prune"
+    no_prune_dir.mkdir()
+    config_no_prune = _write_genai_config(
+        monkeypatch,
+        no_prune_dir,
+        {"use_paged_attention": True, "_runtime_config": {"engine": {"dynamic_batching": {"num_blocks": 64}}}},
+        ep="mlx",
+    )
+    assert config_no_prune["engine"]["dynamic_batching"]["num_blocks"] == 64
+    assert "allow_zero_selected_logits" not in config_no_prune["model"]["decoder"]
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"num_blocks": 0},
+        {"num_blocks": -1},
+        {"num_blocks": True},
+        {"_runtime_config": {"engine": {"dynamic_batching": {"gpu_utilization_factor": 0.9}}}},
+        {"_runtime_config": {"engine": {"dynamic_batching": {"num_blocks": 0}}}},
+    ],
+)
+def test_mlx_paged_config_requires_positive_num_blocks(monkeypatch, tmp_path, options):
+    with pytest.raises(ValueError, match="positive num_blocks"):
+        _write_genai_config(monkeypatch, tmp_path, options, ep="mlx")
 
 
 def test_amdgpu_paged_attention_rejects_nonzero_softcap():
