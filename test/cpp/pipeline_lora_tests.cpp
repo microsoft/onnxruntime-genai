@@ -4,9 +4,20 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <random>
 #include <stdexcept>
 #include <string>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include <gtest/gtest.h>
 
@@ -470,6 +481,133 @@ TEST(PipelineLoraTests, LoadsAdapterFromUtf8UnicodePathAndPreservesStageRunOptio
   auto valid_adapters = OgaAdapters::Create(*valid_model);
   valid_adapters->LoadAdapter(utf8_path.c_str(), "unicode_shift_to_3");
   EXPECT_EQ(RunTwoStepsAndGetLastToken(*valid_model, valid_adapters.get(), "unicode_shift_to_3"), 3);
+}
+
+TEST(PipelineLoraTests, OverlapsIndependentCpuStagesWithProviderStagesAndPreservesLoraAndErrors) {
+  constexpr const char* kParallelOverlay = R"({
+    "model": {
+      "decoder": {
+        "session_options": { "provider_options": [{"cpu": {}}] },
+        "pipeline": [
+          {
+            "embeddings": {
+              "session_options": { "provider_options": [] }
+            }
+          },
+          {
+            "iterator": {
+              "reset_session_idx": -1
+            }
+          },
+          {
+            "lm_head": {
+              "session_options": { "provider_options": [] }
+            }
+          }
+        ]
+      }
+    }
+  })";
+
+#ifdef _WIN32
+  const BOOL impersonating = ::ImpersonateSelf(SecurityImpersonation);
+  struct RevertGuard {
+    BOOL active;
+    ~RevertGuard() {
+      if (active) {
+        ::RevertToSelf();
+      }
+    }
+  } revert_guard{impersonating};
+#endif
+
+  auto config = OgaConfig::Create(kPipelineLoraModelDir);
+  config->ClearProviders();
+  config->Overlay(kParallelOverlay);
+  auto model = OgaModel::Create(*config);
+
+#ifdef _WIN32
+  if (impersonating) {
+    HANDLE caller_token = nullptr;
+    EXPECT_NE(::OpenThreadToken(::GetCurrentThread(), TOKEN_QUERY, TRUE, &caller_token), FALSE);
+    if (caller_token) {
+      ::CloseHandle(caller_token);
+    }
+  }
+#endif
+
+  auto adapters = OgaAdapters::Create(*model);
+  adapters->LoadAdapter(kAdapterToken3Path, "shift_to_3");
+  EXPECT_EQ(RunTwoStepsAndGetLastToken(*model, adapters.get(), "shift_to_3"), 3);
+
+  // Worker-thread CPU stage failure and main-thread provider stage failure must both join cleanly and rethrow.
+  auto bad_cpu_cfg = OgaConfig::Create(kPipelineLoraModelDir);
+  bad_cpu_cfg->ClearProviders();
+  bad_cpu_cfg->Overlay(kParallelOverlay);
+  bad_cpu_cfg->Overlay(R"({"model":{"decoder":{"pipeline":[{"lm_head":{"filename":"missing_cpu.onnx"}}]}}})");
+  EXPECT_THROW(OgaModel::Create(*bad_cpu_cfg), std::exception);
+
+  auto bad_primary_cfg = OgaConfig::Create(kPipelineLoraModelDir);
+  bad_primary_cfg->ClearProviders();
+  bad_primary_cfg->Overlay(kParallelOverlay);
+  bad_primary_cfg->Overlay(R"({"model":{"decoder":{"pipeline":[{"context":{"filename":"missing_ep.onnx"}}]}}})");
+  EXPECT_THROW(OgaModel::Create(*bad_primary_cfg), std::exception);
+
+#ifdef _WIN32
+  // Non-duplicable SecurityAnonymous impersonation must fall back to sequential initialization on
+  // the calling thread rather than running the worker under the process token.
+  revert_guard.active = FALSE;
+  ::RevertToSelf();
+  const BOOL anon_impersonating = ::ImpersonateSelf(SecurityAnonymous);
+  struct AnonRevertGuard {
+    BOOL active;
+    ~AnonRevertGuard() {
+      if (active) {
+        ::RevertToSelf();
+      }
+    }
+  } anon_guard{anon_impersonating};
+  if (anon_impersonating) {
+    auto read_bytes = [](const std::filesystem::path& p) {
+      std::ifstream f(p, std::ios::binary | std::ios::ate);
+      std::vector<std::byte> buf(static_cast<size_t>(f.tellg()));
+      f.seekg(0);
+      f.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+      return buf;
+    };
+    anon_guard.active = FALSE;
+    ::RevertToSelf();
+    const auto embeds_bytes = read_bytes(std::filesystem::path(kPipelineLoraModelDir) / "embeds.onnx");
+    const auto tx_bytes = read_bytes(std::filesystem::path(kPipelineLoraModelDir) / "transformer.onnx");
+    std::random_device rd;
+    const auto anon_dir = std::filesystem::temp_directory_path() /
+                          ("ort_genai_anon_" + std::to_string(rd()));
+    std::filesystem::create_directories(anon_dir);
+    struct ScopedDir {
+      std::filesystem::path p;
+      ~ScopedDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(p, ec);
+      }
+    } cleanup_anon{anon_dir};
+    std::filesystem::copy_file(std::filesystem::path(kPipelineLoraModelDir) / "genai_config.json",
+                               anon_dir / "genai_config.json");
+    std::filesystem::copy_file(std::filesystem::path(kPipelineLoraModelDir) / "lm_head.onnx",
+                               anon_dir / "lm_head.onnx");
+    auto anon_cfg = OgaConfig::Create(anon_dir.string().c_str());
+    anon_cfg->ClearProviders();
+    anon_cfg->Overlay(kParallelOverlay);
+    anon_cfg->AddModelData("embeds.onnx", embeds_bytes.data(), embeds_bytes.size());
+    anon_cfg->AddModelData("transformer.onnx", tx_bytes.data(), tx_bytes.size());
+    if (::ImpersonateSelf(SecurityAnonymous)) {
+      anon_guard.active = TRUE;
+      // With embeds + transformer in memory and only CPU lm_head.onnx in the user-private temp dir,
+      // sequential fallback keeps lm_head.onnx on the anonymous calling thread and fails closed
+      // (whereas spawning an unimpersonated worker would open lm_head.onnx under the process token).
+      EXPECT_THROW(OgaModel::Create(*anon_cfg), std::exception);
+    }
+  }
+#endif
 }
 
 }  // namespace

@@ -1,6 +1,20 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <atomic>
+#include <exception>
+#include <thread>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include "generator/generators.h"
 #include "../engine/kv_cache_plan.h"
 #include "../logging.h"
@@ -12,6 +26,108 @@
 namespace Generators {
 
 namespace {
+
+bool IsIndependentCpuPipelineStage(const Config::Model::Decoder::PipelineModel& stage) {
+  return stage.session_options.has_value() &&
+         !stage.inherit_session_options &&
+         stage.session_options->providers.empty() &&
+         stage.session_options->provider_options.empty();
+}
+
+bool HasConfiguredExecutionProviders(const Config::SessionOptions& options) {
+  return !options.providers.empty() || !options.provider_options.empty();
+}
+
+bool StageUsesConfiguredExecutionProvider(const Config::Model::Decoder& decoder,
+                                          const Config::Model::Decoder::PipelineModel& stage) {
+  if (!stage.session_options.has_value()) {
+    return HasConfiguredExecutionProviders(decoder.session_options);
+  }
+  if (HasConfiguredExecutionProviders(*stage.session_options)) {
+    return true;
+  }
+  return stage.inherit_session_options && HasConfiguredExecutionProviders(decoder.session_options);
+}
+
+bool HasUniquePipelineModelIds(const std::vector<Config::Model::Decoder::PipelineModel>& pipeline) {
+  std::unordered_set<std::string_view> seen_ids;
+  seen_ids.reserve(pipeline.size());
+  for (const auto& stage : pipeline) {
+    if (stage.model_id.empty() || !seen_ids.insert(stage.model_id).second) {
+      return false;
+    }
+  }
+  return true;
+}
+
+#ifdef _WIN32
+struct Win32TokenCloser {
+  void operator()(HANDLE handle) const noexcept {
+    if (handle) {
+      ::CloseHandle(handle);
+    }
+  }
+};
+using UniqueWin32Token = std::unique_ptr<void, Win32TokenCloser>;
+
+struct CapturedThreadImpersonation {
+  UniqueWin32Token token;
+  bool fallback_to_sequential{false};
+};
+
+CapturedThreadImpersonation CaptureCurrentThreadImpersonationToken() noexcept {
+  HANDLE caller_token = nullptr;
+  constexpr DWORD kDesiredAccess = TOKEN_DUPLICATE | TOKEN_IMPERSONATE | TOKEN_QUERY;
+  if (!::OpenThreadToken(::GetCurrentThread(), kDesiredAccess, FALSE, &caller_token)) {
+    const DWORD err = ::GetLastError();
+    if (err == ERROR_NO_TOKEN) {
+      return {nullptr, false};
+    }
+    if (err != ERROR_ACCESS_DENIED ||
+        !::OpenThreadToken(::GetCurrentThread(), kDesiredAccess, TRUE, &caller_token)) {
+      return {nullptr, true};
+    }
+  }
+  HANDLE duplicated = nullptr;
+  const BOOL ok = ::DuplicateToken(caller_token, SecurityImpersonation, &duplicated);
+  ::CloseHandle(caller_token);
+  if (!ok || !duplicated) {
+    return {nullptr, true};
+  }
+  return {UniqueWin32Token{duplicated}, false};
+}
+
+struct ScopedWin32ThreadImpersonation {
+  ScopedWin32ThreadImpersonation() = default;
+  ~ScopedWin32ThreadImpersonation() {
+    if (applied_) {
+      ::RevertToSelf();
+    }
+  }
+  ScopedWin32ThreadImpersonation(const ScopedWin32ThreadImpersonation&) = delete;
+  ScopedWin32ThreadImpersonation& operator=(const ScopedWin32ThreadImpersonation&) = delete;
+
+  // Applies `token` and verifies via OpenThreadToken that the kernel installed it on this thread
+  // (sandboxed Windows hosts that intercept NtSetInformationThread(ThreadImpersonationToken) before
+  // lockdown can return STATUS_SUCCESS without applying the token).
+  bool ApplyAndVerify(HANDLE token) noexcept {
+    if (!::SetThreadToken(nullptr, token)) {
+      return false;
+    }
+    HANDLE verify_token = nullptr;
+    if (!::OpenThreadToken(::GetCurrentThread(), TOKEN_QUERY, FALSE, &verify_token) &&
+        (::GetLastError() != ERROR_ACCESS_DENIED ||
+         !::OpenThreadToken(::GetCurrentThread(), TOKEN_QUERY, TRUE, &verify_token))) {
+      return false;
+    }
+    ::CloseHandle(verify_token);
+    applied_ = true;
+    return true;
+  }
+
+  bool applied_{false};
+};
+#endif
 
 // Collects graph inputs and overridable initializers omitted from `stage.inputs`.
 // A pipeline stage accepts an OrtLoraAdapter iff every parameter in that adapter is an unbound input of the stage.
@@ -82,24 +198,121 @@ void DecoderOnlyPipelineModel::ValidateStageKvCacheLayout(const Config::Model::D
 
 DecoderOnlyPipelineModel::DecoderOnlyPipelineModel(std::unique_ptr<Config> config, OrtEnv& ort_env)
     : Model{std::move(config)}, ort_env_{ort_env} {
-  sessions_.reserve(config_->model.decoder.pipeline.size());
-  stage_unbound_inputs_.reserve(config_->model.decoder.pipeline.size());
+  const auto& pipeline = config_->model.decoder.pipeline;
+  const bool has_reset_stage = std::any_of(
+      pipeline.begin(), pipeline.end(), [](const auto& stage) { return stage.reset_session_idx > -1; });
+  std::vector<size_t> cpu_stage_indices;
+  std::vector<size_t> primary_stage_indices;
+  cpu_stage_indices.reserve(pipeline.size());
+  primary_stage_indices.reserve(pipeline.size());
+  for (size_t i = 0; i < pipeline.size(); ++i) {
+    if (IsIndependentCpuPipelineStage(pipeline[i])) {
+      cpu_stage_indices.push_back(i);
+    } else {
+      primary_stage_indices.push_back(i);
+    }
+  }
+
+  const bool has_provider_stage =
+      std::any_of(primary_stage_indices.begin(), primary_stage_indices.end(), [&](size_t idx) {
+        return StageUsesConfiguredExecutionProvider(config_->model.decoder, pipeline[idx]);
+      });
+
+  bool can_overlap = !has_reset_stage && has_provider_stage && !cpu_stage_indices.empty() &&
+                     !primary_stage_indices.empty() && HasUniquePipelineModelIds(pipeline);
+#ifdef _WIN32
+  UniqueWin32Token worker_impersonation_token;
+  if (can_overlap) {
+    auto captured = CaptureCurrentThreadImpersonationToken();
+    if (captured.fallback_to_sequential) {
+      can_overlap = false;
+    } else {
+      worker_impersonation_token = std::move(captured.token);
+    }
+  }
+#endif
+
+  if (can_overlap) {
+    sessions_.resize(pipeline.size());
+    std::exception_ptr cpu_stage_error;
+    std::atomic<bool> abort_load{false};
+    std::atomic<bool> worker_impersonation_blocked{false};
+    std::thread cpu_worker([&
+#ifdef _WIN32
+                            ,
+                            token = std::move(worker_impersonation_token)
+#endif
+    ]() mutable {
+      try {
+#ifdef _WIN32
+        ScopedWin32ThreadImpersonation impersonation;
+        if (token && !impersonation.ApplyAndVerify(token.get())) {
+          worker_impersonation_blocked.store(true, std::memory_order_relaxed);
+          return;
+        }
+#endif
+        for (size_t idx : cpu_stage_indices) {
+          if (abort_load.load(std::memory_order_relaxed)) {
+            return;
+          }
+          const auto& stage = pipeline[idx];
+          sessions_[idx] = CreateSession(ort_env, stage.filename, GetSessionOptions(stage.model_id));
+        }
+      } catch (...) {
+        cpu_stage_error = std::current_exception();
+        abort_load.store(true, std::memory_order_release);
+      }
+    });
+
+    struct ThreadJoinGuard {
+      std::thread& thread;
+      std::atomic<bool>& abort_flag;
+      ~ThreadJoinGuard() {
+        if (thread.joinable()) {
+          abort_flag.store(true, std::memory_order_relaxed);
+          thread.join();
+        }
+      }
+    } join_guard{cpu_worker, abort_load};
+
+    for (size_t idx : primary_stage_indices) {
+      if (abort_load.load(std::memory_order_relaxed)) {
+        break;
+      }
+      const auto& stage = pipeline[idx];
+      sessions_[idx] = CreateSession(ort_env, stage.filename, GetSessionOptions(stage.model_id));
+    }
+
+    cpu_worker.join();
+    if (cpu_stage_error) {
+      std::rethrow_exception(cpu_stage_error);
+    }
+    if (worker_impersonation_blocked.load(std::memory_order_relaxed)) {
+      for (size_t idx : cpu_stage_indices) {
+        const auto& stage = pipeline[idx];
+        sessions_[idx] = CreateSession(ort_env, stage.filename, GetSessionOptions(stage.model_id));
+      }
+    }
+  } else {
+    sessions_.reserve(pipeline.size());
+    for (const auto& stage : pipeline) {
+      sessions_.emplace_back(CreateSession(ort_env, stage.filename, GetSessionOptions(stage.model_id)));
+    }
+  }
+
+  stage_unbound_inputs_.reserve(pipeline.size());
   std::unordered_set<std::string> seen_decoder_inputs;
-  for (const auto& model : config_->model.decoder.pipeline) {
-    auto session = CreateSession(ort_env, model.filename, GetSessionOptions(model.model_id));
-    ValidateStageKvCacheLayout(model, *session);
-    auto stage_inputs = session->GetInputNames();
-    stage_unbound_inputs_.push_back(CollectStageUnboundInputs(model, *session, stage_inputs));
+  for (size_t i = 0; i < pipeline.size(); ++i) {
+    auto& session = *sessions_[i];
+    ValidateStageKvCacheLayout(pipeline[i], session);
+    auto stage_inputs = session.GetInputNames();
+    stage_unbound_inputs_.push_back(CollectStageUnboundInputs(pipeline[i], session, stage_inputs));
     for (auto& input_name : stage_inputs) {
       if (seen_decoder_inputs.insert(input_name).second) {
         decoder_input_names_.push_back(std::move(input_name));
       }
     }
-    sessions_.emplace_back(std::move(session));
-  }
-
-  for (auto& session : sessions_) {
-    session_info_.Add(*session);
+    session_info_.Add(session);
   }
   if (config_->model.decoder.state_groups) {
     ModelStateManifest{config_->model.decoder}.ValidateSession(session_info_);
