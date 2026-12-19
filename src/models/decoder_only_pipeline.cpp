@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <atomic>
 #include <exception>
 #include <thread>
 
@@ -37,6 +38,17 @@ bool HasConfiguredExecutionProviders(const Config::SessionOptions& options) {
   return !options.providers.empty() || !options.provider_options.empty();
 }
 
+bool StageUsesConfiguredExecutionProvider(const Config::Model::Decoder& decoder,
+                                          const Config::Model::Decoder::PipelineModel& stage) {
+  if (!stage.session_options.has_value()) {
+    return HasConfiguredExecutionProviders(decoder.session_options);
+  }
+  if (HasConfiguredExecutionProviders(*stage.session_options)) {
+    return true;
+  }
+  return stage.inherit_session_options && HasConfiguredExecutionProviders(decoder.session_options);
+}
+
 bool HasUniquePipelineModelIds(const std::vector<Config::Model::Decoder::PipelineModel>& pipeline) {
   std::unordered_set<std::string_view> seen_ids;
   seen_ids.reserve(pipeline.size());
@@ -65,8 +77,16 @@ struct CapturedThreadImpersonation {
 
 CapturedThreadImpersonation CaptureCurrentThreadImpersonationToken() noexcept {
   HANDLE caller_token = nullptr;
-  if (!::OpenThreadToken(::GetCurrentThread(), TOKEN_DUPLICATE | TOKEN_IMPERSONATE, TRUE, &caller_token)) {
-    return {nullptr, ::GetLastError() != ERROR_NO_TOKEN};
+  constexpr DWORD kDesiredAccess = TOKEN_DUPLICATE | TOKEN_IMPERSONATE | TOKEN_QUERY;
+  if (!::OpenThreadToken(::GetCurrentThread(), kDesiredAccess, FALSE, &caller_token)) {
+    const DWORD err = ::GetLastError();
+    if (err == ERROR_NO_TOKEN) {
+      return {nullptr, false};
+    }
+    if (err != ERROR_ACCESS_DENIED ||
+        !::OpenThreadToken(::GetCurrentThread(), kDesiredAccess, TRUE, &caller_token)) {
+      return {nullptr, true};
+    }
   }
   HANDLE duplicated = nullptr;
   const BOOL ok = ::DuplicateToken(caller_token, SecurityImpersonation, &duplicated);
@@ -78,14 +98,7 @@ CapturedThreadImpersonation CaptureCurrentThreadImpersonationToken() noexcept {
 }
 
 struct ScopedWin32ThreadImpersonation {
-  explicit ScopedWin32ThreadImpersonation(UniqueWin32Token token) : token_{std::move(token)} {
-    if (token_) {
-      if (!::SetThreadToken(nullptr, token_.get())) {
-        throw std::runtime_error("Failed to apply thread impersonation token on pipeline init worker.");
-      }
-      applied_ = true;
-    }
-  }
+  ScopedWin32ThreadImpersonation() = default;
   ~ScopedWin32ThreadImpersonation() {
     if (applied_) {
       ::RevertToSelf();
@@ -94,7 +107,24 @@ struct ScopedWin32ThreadImpersonation {
   ScopedWin32ThreadImpersonation(const ScopedWin32ThreadImpersonation&) = delete;
   ScopedWin32ThreadImpersonation& operator=(const ScopedWin32ThreadImpersonation&) = delete;
 
-  UniqueWin32Token token_;
+  // Applies `token` and verifies via OpenThreadToken that the kernel installed it on this thread
+  // (sandboxed Windows hosts that intercept NtSetInformationThread(ThreadImpersonationToken) before
+  // lockdown can return STATUS_SUCCESS without applying the token).
+  bool ApplyAndVerify(HANDLE token) noexcept {
+    if (!::SetThreadToken(nullptr, token)) {
+      return false;
+    }
+    HANDLE verify_token = nullptr;
+    if (!::OpenThreadToken(::GetCurrentThread(), TOKEN_QUERY, FALSE, &verify_token) &&
+        (::GetLastError() != ERROR_ACCESS_DENIED ||
+         !::OpenThreadToken(::GetCurrentThread(), TOKEN_QUERY, TRUE, &verify_token))) {
+      return false;
+    }
+    ::CloseHandle(verify_token);
+    applied_ = true;
+    return true;
+  }
+
   bool applied_{false};
 };
 #endif
@@ -184,10 +214,8 @@ DecoderOnlyPipelineModel::DecoderOnlyPipelineModel(std::unique_ptr<Config> confi
   }
 
   const bool has_provider_stage =
-      HasConfiguredExecutionProviders(config_->model.decoder.session_options) ||
       std::any_of(primary_stage_indices.begin(), primary_stage_indices.end(), [&](size_t idx) {
-        return pipeline[idx].session_options.has_value() &&
-               HasConfiguredExecutionProviders(*pipeline[idx].session_options);
+        return StageUsesConfiguredExecutionProvider(config_->model.decoder, pipeline[idx]);
       });
 
   bool can_overlap = !has_reset_stage && has_provider_stage && !cpu_stage_indices.empty() &&
@@ -207,6 +235,8 @@ DecoderOnlyPipelineModel::DecoderOnlyPipelineModel(std::unique_ptr<Config> confi
   if (can_overlap) {
     sessions_.resize(pipeline.size());
     std::exception_ptr cpu_stage_error;
+    std::atomic<bool> abort_load{false};
+    std::atomic<bool> worker_impersonation_blocked{false};
     std::thread cpu_worker([&
 #ifdef _WIN32
                             ,
@@ -215,27 +245,40 @@ DecoderOnlyPipelineModel::DecoderOnlyPipelineModel(std::unique_ptr<Config> confi
     ]() mutable {
       try {
 #ifdef _WIN32
-        ScopedWin32ThreadImpersonation impersonation{std::move(token)};
+        ScopedWin32ThreadImpersonation impersonation;
+        if (token && !impersonation.ApplyAndVerify(token.get())) {
+          worker_impersonation_blocked.store(true, std::memory_order_relaxed);
+          return;
+        }
 #endif
         for (size_t idx : cpu_stage_indices) {
+          if (abort_load.load(std::memory_order_relaxed)) {
+            return;
+          }
           const auto& stage = pipeline[idx];
           sessions_[idx] = CreateSession(ort_env, stage.filename, GetSessionOptions(stage.model_id));
         }
       } catch (...) {
         cpu_stage_error = std::current_exception();
+        abort_load.store(true, std::memory_order_release);
       }
     });
 
     struct ThreadJoinGuard {
       std::thread& thread;
+      std::atomic<bool>& abort_flag;
       ~ThreadJoinGuard() {
         if (thread.joinable()) {
+          abort_flag.store(true, std::memory_order_relaxed);
           thread.join();
         }
       }
-    } join_guard{cpu_worker};
+    } join_guard{cpu_worker, abort_load};
 
     for (size_t idx : primary_stage_indices) {
+      if (abort_load.load(std::memory_order_relaxed)) {
+        break;
+      }
       const auto& stage = pipeline[idx];
       sessions_[idx] = CreateSession(ort_env, stage.filename, GetSessionOptions(stage.model_id));
     }
@@ -243,6 +286,12 @@ DecoderOnlyPipelineModel::DecoderOnlyPipelineModel(std::unique_ptr<Config> confi
     cpu_worker.join();
     if (cpu_stage_error) {
       std::rethrow_exception(cpu_stage_error);
+    }
+    if (worker_impersonation_blocked.load(std::memory_order_relaxed)) {
+      for (size_t idx : cpu_stage_indices) {
+        const auto& stage = pipeline[idx];
+        sessions_[idx] = CreateSession(ort_env, stage.filename, GetSessionOptions(stage.model_id));
+      }
     }
   } else {
     sessions_.reserve(pipeline.size());
