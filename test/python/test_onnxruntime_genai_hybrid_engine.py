@@ -188,7 +188,9 @@ def ubtree_cuda_package(monkeypatch):
         pytest.skip("Set ORTGENAI_UBTREE_CUDA_MODEL to a Qwen3.8-27B INT4 UBTree package.")
     if not og.is_cuda_available():
         pytest.fail("ORTGENAI_UBTREE_CUDA_MODEL requires the CUDA plugin EP.")
-    assert (Path(model_dir) / "genai_config.json").is_file(), model_dir
+    config = json.loads((Path(model_dir) / "genai_config.json").read_text(encoding="utf-8"))
+    model = config["model"]
+    assert model.get("ubtree", model.get("dflash2", {})).get("tree_budget", 0) > 0, model_dir
     monkeypatch.setenv("ORTGENAI_ENABLE_RUNTIME_PROFILE", "none")
     return model_dir
 
@@ -204,8 +206,10 @@ def _run_ubtree_cuda(model_dir, capture, batch_size, drafting):
     config.overlay(json.dumps(overlay))
     model = og.Model(config)
     tokenizer = og.Tokenizer(model)
-    prompts = ["A small fact appears in this line. " * 600
-               + "\nComplete the Python function to return the sum of two numbers:\n\ndef add(a, b):"]
+    prompts = [
+        "A small fact appears in this line. " * 600
+        + "\nComplete the Python function to return the sum of two numbers:\n\ndef add(a, b):"
+    ]
     prompts.extend(
         ["Explain the water cycle.", "Write a short story about a lighthouse.", "Describe how a bicycle works."][
             : batch_size - 1
@@ -244,7 +248,9 @@ def test_ubtree_cuda_long_prompt_matches_target_only(ubtree_cuda_package, captur
         for index in range(max(len(expected), len(actual))):
             target = expected[index] if index < len(expected) else "<end>"
             tree = actual[index] if index < len(actual) else "<end>"
-            assert target == tree, f"request {request}, generated token {index + 1}: target-only={target}, UBTree={tree}"
+            assert target == tree, (
+                f"request {request}, generated token {index + 1}: target-only={target}, UBTree={tree}"
+            )
 
 
 def _request(engine, prompt, max_new_tokens, sinks):
