@@ -13,7 +13,8 @@ namespace Generators {
 SimpleDecoder::SimpleDecoder(std::shared_ptr<DecoderOnly_Model> model,
                              std::shared_ptr<CacheManager> cache_manager)
     : model_{model}, cache_manager_{cache_manager} {
-  if (model_->session_engram_ && !cache_manager_->SupportsDynamicBatching()) {
+  if (!model_->config_->model.engram.filename.empty() &&
+      !cache_manager_->SupportsDynamicBatching()) {
     throw std::runtime_error("Engine Engram requires dynamic batching for packed decoder inputs.");
   }
   const ModelStateManifest manifest{model_->config_->model.decoder};
@@ -255,11 +256,13 @@ void SimpleDecoder::Decode(ScheduledRequests& scheduled_requests,
   } else if (has_fixed_state_groups_) {
     decoder_state = std::make_unique<HybridDecoderIO>(
         model_, scheduled_requests, cache_manager_, context,
-        capture ? graph_buffers_.get() : nullptr, position_planes_, &embedding_workspace_);
+        capture ? graph_buffers_.get() : nullptr, position_planes_,
+        &embedding_workspace_, &decode_workspace_);
   } else {
     decoder_state = std::make_unique<VarlenDecoderIO>(
         model_, scheduled_requests, cache_manager_, &context,
-        capture ? graph_buffers_.get() : nullptr, position_planes_, &embedding_workspace_);
+        capture ? graph_buffers_.get() : nullptr, position_planes_,
+        &embedding_workspace_, &decode_workspace_);
   }
 
   if (IsGraphCaptureEnabled(model_->config_->model.decoder.session_options) &&

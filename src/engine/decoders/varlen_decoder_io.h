@@ -144,6 +144,29 @@ struct VarlenGraphBuffers {
   GraphAnnotationIds graph_ids;
 };
 
+// Reusable CPU-only output tensor backing for eager decode steps when graph_buffers_ is null.
+// Avoids per-step mmap/page-fault/munmap churn on large decode outputs (e.g., 4 MB FP16 logits).
+struct VarlenDecodeWorkspace {
+  Tensor* AcquireLogits(DeviceInterface* device, ONNXTensorElementDataType type,
+                        std::span<const int64_t> shape);
+  Tensor* AcquireHiddenStates(DeviceInterface* device, ONNXTensorElementDataType type,
+                              std::span<const int64_t> shape);
+  Tensor* AcquireAuxHiddenStates(DeviceInterface* device, ONNXTensorElementDataType type,
+                                 std::span<const int64_t> shape);
+
+ private:
+  static Tensor* AcquireSlot(std::unique_ptr<Tensor>& slot, size_t& capacity_bytes,
+                             DeviceInterface* device, ONNXTensorElementDataType type,
+                             std::span<const int64_t> shape, size_t max_reusable_bytes);
+
+  std::unique_ptr<Tensor> logits_;
+  size_t logits_capacity_bytes_{};
+  std::unique_ptr<Tensor> hidden_states_;
+  size_t hidden_capacity_bytes_{};
+  std::unique_ptr<Tensor> aux_hidden_states_;
+  size_t aux_capacity_bytes_{};
+};
+
 /**
  * @class VarlenDecoderIO
  * @brief Prepares and manages the inputs and outputs for a variable-length decoder model.
@@ -171,9 +194,11 @@ struct VarlenDecoderIO : DecoderIO {
                   const ExecutionContext* execution_context = nullptr,
                   VarlenGraphBuffers* graph_buffers = nullptr,
                   size_t position_planes = 0,
-                  CpuEmbedding::Workspace* embedding_workspace = nullptr);
+                  CpuEmbedding::Workspace* embedding_workspace = nullptr,
+                  VarlenDecodeWorkspace* decode_workspace = nullptr);
 
   std::vector<DeviceSpan<float>> ProcessLogits() override;
+  bool TryGetCpuFp16LogitsRows(std::vector<std::span<const uint16_t>>& rows) const override;
 
   // The step's packed [total_num_tokens, hidden_size] hidden states, or null when the model does
   // not expose them. Row i corresponds to packed token i; logits have the same ordering only when
@@ -212,6 +237,7 @@ struct VarlenDecoderIO : DecoderIO {
   std::vector<std::unique_ptr<Tensor>> owned_inputs_;
   CpuEmbedding::Workspace local_embedding_workspace_;
   CpuEmbedding::Workspace* embedding_workspace_{};
+  VarlenDecodeWorkspace* decode_workspace_{};
   std::unique_ptr<Tensor> logits_;
   Tensor* active_logits_{};
   std::unique_ptr<Tensor> logits_fp32_;
@@ -224,5 +250,39 @@ struct VarlenDecoderIO : DecoderIO {
   bool logits_are_selected_{};
   bool skip_prefill_logits_{};
 };
+
+#if defined(__APPLE__)
+struct FastCpuEngramTestRequest {
+  std::vector<int32_t> tokens;
+  std::vector<int32_t> history;
+  int64_t processed{};
+};
+
+struct FastCpuEngramTestHandle {
+  static bool CanUseDiskFastPath(const Config& config);
+
+  static std::unique_ptr<FastCpuEngramTestHandle> TryCreate(
+      const std::string& config_dir,
+      const std::string& onnx_filename,
+      int64_t expected_width,
+      int64_t expected_history_length = 0);
+
+  void Run(std::span<const FastCpuEngramTestRequest> requests,
+           std::span<uint8_t> embeddings_out,
+           std::span<int64_t> present_tokens_out,
+           int64_t history_length,
+           int64_t pad_id) const;
+
+  int64_t HistoryLength() const;
+  int64_t Width() const;
+
+  ~FastCpuEngramTestHandle();
+
+ private:
+  struct Impl;
+  explicit FastCpuEngramTestHandle(std::unique_ptr<Impl> impl);
+  std::unique_ptr<Impl> impl_;
+};
+#endif
 
 }  // namespace Generators

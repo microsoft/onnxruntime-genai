@@ -16,6 +16,9 @@
 namespace Generators {
 struct EngramState;
 struct CpuEngram;
+struct DecoderOnly_Model;
+
+std::shared_ptr<const CpuEngram> TryCreateFastCpuEngram(const DecoderOnly_Model& model);
 
 struct PackedVision {
   std::unique_ptr<OrtSessionOptions> session_options;
@@ -31,9 +34,12 @@ struct DecoderOnly_Model : Model {
   std::unique_ptr<State> CreateState(DeviceSpan<int32_t> sequence_lengths_unk, const GeneratorParams& params) const override;
 
   void InitializeIndexShare(const Config::Model::Mtp::IndexShare& config, OrtEnv& ort_env);
+  OrtSession* EnsureEngramSession() const;
 
+  OrtEnv* ort_env_{};
   std::unique_ptr<OrtSession> session_decoder_;
   Config::Model::Mtp::IndexShare index_share_config_;
+  mutable std::mutex engram_session_mutex_;
   std::unique_ptr<OrtSession> session_engram_;
   std::unique_ptr<OrtSessionOptions> engram_session_options_;
   std::shared_ptr<CpuEmbedding> cpu_embedding_;

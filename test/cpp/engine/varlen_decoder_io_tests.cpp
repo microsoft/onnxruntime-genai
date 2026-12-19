@@ -3,8 +3,14 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <span>
+#include <string>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -12,11 +18,13 @@
 #include "engine/decoders/varlen_decoder_io.h"
 #include "engine/model_executor.h"
 #include "engine/paged_key_value_cache.h"
+#include "engine/scheduled_requests.h"
 #include "engine/scheduler.h"
 #include "engine/step_plan.h"
 #include "engine_test_doubles.h"
 #include "engine_test_helpers.h"
 #include "models/io/rotary_position_history.h"
+#include "models/utils.h"
 
 namespace Generators {
 namespace test {
@@ -1041,6 +1049,821 @@ TEST(VarlenDecoderIOTest, RejectsDraftTreeWhenTargetLacksTreeParentIds) {
       },
       std::runtime_error);
 }
+
+TEST(VarlenDecoderIOTest, Fp16ArgMaxMatchesConvertedFp32FallbackAcrossEdgeCases) {
+  auto expect_parity = [](const std::vector<uint16_t>& fp16_scores, int32_t expected_index) {
+    std::vector<float> fp32_scores(fp16_scores.size());
+    ConvertFloat16ToFloat32(fp16_scores.data(), fp32_scores.data(), fp16_scores.size());
+    const int32_t fast_index = HostVerificationArgMaxFp16(fp16_scores);
+    const int32_t fallback_index = HostVerificationArgMax(fp32_scores);
+    EXPECT_EQ(fast_index, fallback_index);
+    EXPECT_EQ(fast_index, expected_index);
+  };
+
+  constexpr uint16_t kPosZero = 0x0000u;
+  constexpr uint16_t kNegZero = 0x8000u;
+  constexpr uint16_t kSubnormal1 = 0x0001u;
+  constexpr uint16_t kSubnormal2 = 0x0002u;
+  constexpr uint16_t kNegSubnormal = 0x8001u;
+  constexpr uint16_t kOne = 0x3C00u;
+  constexpr uint16_t kTwo = 0x4000u;
+  constexpr uint16_t kNegOne = 0xBC00u;
+  constexpr uint16_t kPosInf = 0x7C00u;
+  constexpr uint16_t kNegInf = 0xFC00u;
+  constexpr uint16_t kQuietNaN = 0x7E00u;
+  constexpr uint16_t kSignalingNaN = 0x7D00u;
+  constexpr uint16_t kNegNaN = 0xFE00u;
+
+  float pos_inf_f32 = 0.0f;
+  ConvertFloat16ToFloat32(&kPosInf, &pos_inf_f32, 1);
+  const bool ieee_fp16_specials = std::isinf(pos_inf_f32);
+
+  // Test both short (<32, scalar) and long (>=32, NEON vector + tail) lengths.
+  for (const size_t len : std::array<size_t, 3>{9u, 32u, 77u}) {
+    // Leading NaN: `best < x` never triggers in IEEE mode, and FastFloat16ToFloat32 maps 0x7E00 > 0x7C00.
+    {
+      std::vector<uint16_t> v(len, kOne);
+      v[0] = kQuietNaN;
+      v[len - 1] = kPosInf;
+      expect_parity(v, 0);
+    }
+    // Embedded NaNs: ignored in IEEE mode; mapped to +98304.0f at index 1 under FastFloat16ToFloat32.
+    {
+      std::vector<uint16_t> v(len, kNegOne);
+      v[1] = kQuietNaN;
+      v[len / 2] = kSignalingNaN;
+      v[len - 2] = kTwo;
+      v[len - 1] = kNegNaN;
+      expect_parity(v, ieee_fp16_specials ? static_cast<int32_t>(len - 2) : 1);
+    }
+    // All -Inf with embedded NaN: index 0 in IEEE mode; index len - 1 under FastFloat16ToFloat32.
+    {
+      std::vector<uint16_t> v(len, kNegInf);
+      v[len - 1] = kQuietNaN;
+      expect_parity(v, ieee_fp16_specials ? 0 : static_cast<int32_t>(len - 1));
+    }
+    // +Inf ties select the first occurrence.
+    {
+      std::vector<uint16_t> v(len, kTwo);
+      v[3] = kPosInf;
+      v[len - 1] = kPosInf;
+      expect_parity(v, 3);
+    }
+    // Subnormals strictly ordered above signed zeros and negative subnormals.
+    {
+      std::vector<uint16_t> v(len, kNegSubnormal);
+      v[0] = kNegZero;
+      v[1] = kPosZero;
+      v[2] = kSubnormal1;
+      v[len - 1] = kSubnormal2;
+      expect_parity(v, static_cast<int32_t>(len - 1));
+    }
+    // Signed zero ties: -0.0 == +0.0, so earliest index wins.
+    {
+      std::vector<uint16_t> v(len, kNegOne);
+      v[4] = kNegZero;
+      v[5] = kPosZero;
+      expect_parity(v, 4);
+    }
+    // Equal finite ties across vector / tail boundaries select the first occurrence.
+    {
+      std::vector<uint16_t> v(len, kOne);
+      v[len - 3] = kTwo;
+      v[len - 1] = kTwo;
+      expect_parity(v, static_cast<int32_t>(len - 3));
+    }
+  }
+}
+
+#if defined(__APPLE__)
+namespace {
+
+void AppendVarint(std::vector<uint8_t>& out, uint64_t v) {
+  while (v >= 0x80u) {
+    out.push_back(static_cast<uint8_t>((v & 0x7Fu) | 0x80u));
+    v >>= 7;
+  }
+  out.push_back(static_cast<uint8_t>(v));
+}
+
+void AppendTag(std::vector<uint8_t>& out, uint32_t field, uint32_t wire) {
+  AppendVarint(out, (static_cast<uint64_t>(field) << 3) | wire);
+}
+
+void AppendBytes(std::vector<uint8_t>& out, uint32_t field, std::span<const uint8_t> data) {
+  AppendTag(out, field, 2);
+  AppendVarint(out, data.size());
+  out.insert(out.end(), data.begin(), data.end());
+}
+
+void AppendString(std::vector<uint8_t>& out, uint32_t field, std::string_view s) {
+  AppendBytes(out, field,
+              std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(s.data()), s.size()));
+}
+
+void AppendIntAttr(std::vector<uint8_t>& node, std::string_view name, int64_t value) {
+  std::vector<uint8_t> attr;
+  AppendString(attr, 1, name);
+  AppendTag(attr, 3, 0);
+  AppendVarint(attr, static_cast<uint64_t>(value));
+  AppendTag(attr, 20, 0);
+  AppendVarint(attr, 2);  // AttributeProto::INT
+  AppendBytes(node, 5, attr);
+}
+
+std::vector<uint8_t> MakeNodeProto(std::string_view op_type,
+                                   std::string_view domain,
+                                   std::initializer_list<std::string_view> inputs,
+                                   std::initializer_list<std::string_view> outputs,
+                                   std::initializer_list<std::pair<std::string_view, int64_t>> attrs) {
+  std::vector<uint8_t> n;
+  for (auto in : inputs) AppendString(n, 1, in);
+  for (auto out : outputs) AppendString(n, 2, out);
+  AppendString(n, 4, op_type);
+  if (!domain.empty()) AppendString(n, 7, domain);
+  for (const auto& [k, v] : attrs) AppendIntAttr(n, k, v);
+  return n;
+}
+
+void AppendExternalKv(std::vector<uint8_t>& tensor, std::string_view key, std::string_view val) {
+  std::vector<uint8_t> kv;
+  AppendString(kv, 1, key);
+  AppendString(kv, 2, val);
+  AppendBytes(tensor, 13, kv);
+}
+
+std::vector<uint8_t> MakeInlineInt64Tensor(std::string_view name,
+                                           const std::vector<int64_t>& dims,
+                                           const std::vector<int64_t>& values,
+                                           int32_t data_type = 7) {
+  std::vector<uint8_t> t;
+  for (int64_t d : dims) {
+    AppendTag(t, 1, 0);
+    AppendVarint(t, static_cast<uint64_t>(d));
+  }
+  AppendTag(t, 2, 0);
+  AppendVarint(t, static_cast<uint64_t>(data_type));
+  AppendString(t, 8, name);
+  std::vector<uint8_t> raw(values.size() * sizeof(int64_t));
+  if (!raw.empty()) std::memcpy(raw.data(), values.data(), raw.size());
+  AppendBytes(t, 9, raw);
+  return t;
+}
+
+std::vector<uint8_t> MakeInlineFloatTensor(std::string_view name,
+                                           const std::vector<int64_t>& dims,
+                                           const std::vector<float>& values,
+                                           int32_t data_type = 1) {
+  std::vector<uint8_t> t;
+  for (int64_t d : dims) {
+    AppendTag(t, 1, 0);
+    AppendVarint(t, static_cast<uint64_t>(d));
+  }
+  AppendTag(t, 2, 0);
+  AppendVarint(t, static_cast<uint64_t>(data_type));
+  AppendString(t, 8, name);
+  std::vector<uint8_t> raw(values.size() * sizeof(float));
+  if (!raw.empty()) std::memcpy(raw.data(), values.data(), raw.size());
+  AppendBytes(t, 9, raw);
+  return t;
+}
+
+std::vector<uint8_t> MakeExternalTensor(std::string_view name,
+                                        const std::vector<int64_t>& dims,
+                                        int32_t data_type,
+                                        std::string_view location,
+                                        uint64_t offset,
+                                        uint64_t length) {
+  std::vector<uint8_t> t;
+  for (int64_t d : dims) {
+    AppendTag(t, 1, 0);
+    AppendVarint(t, static_cast<uint64_t>(d));
+  }
+  AppendTag(t, 2, 0);
+  AppendVarint(t, static_cast<uint64_t>(data_type));
+  AppendString(t, 8, name);
+  AppendExternalKv(t, "location", location);
+  AppendExternalKv(t, "offset", std::to_string(offset));
+  AppendExternalKv(t, "length", std::to_string(length));
+  AppendTag(t, 14, 0);
+  AppendVarint(t, 1);  // TensorProto::EXTERNAL
+  return t;
+}
+
+std::vector<uint8_t> WrapModelProto(const std::vector<std::vector<uint8_t>>& nodes,
+                                    const std::vector<std::vector<uint8_t>>& inits) {
+  std::vector<uint8_t> graph;
+  for (const auto& n : nodes) AppendBytes(graph, 1, n);
+  for (const auto& init : inits) AppendBytes(graph, 5, init);
+  std::vector<uint8_t> model;
+  AppendTag(model, 1, 0);
+  AppendVarint(model, 10);  // ir_version
+  AppendBytes(model, 7, graph);
+  return model;
+}
+
+void WriteBinaryFile(const std::filesystem::path& path, std::span<const uint8_t> bytes) {
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  ASSERT_TRUE(out.good());
+  if (!bytes.empty()) {
+    out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+  }
+  ASSERT_TRUE(out.good());
+}
+
+struct ScopedTestDir {
+  std::filesystem::path path;
+  explicit ScopedTestDir(const std::string& name)
+      : path(std::filesystem::current_path() / name) {
+    std::error_code ec;
+    std::filesystem::remove_all(path, ec);
+    std::filesystem::create_directories(path);
+  }
+  ~ScopedTestDir() {
+    std::error_code ec;
+    std::filesystem::remove_all(path, ec);
+  }
+};
+
+struct ScopedEnvVar {
+  std::string key;
+  std::optional<std::string> prev;
+  ScopedEnvVar(std::string k, const char* value) : key(std::move(k)) {
+    if (const char* old = std::getenv(key.c_str())) {
+      prev = std::string(old);
+    }
+    if (value) {
+      ::setenv(key.c_str(), value, 1);
+    } else {
+      ::unsetenv(key.c_str());
+    }
+  }
+  ~ScopedEnvVar() {
+    if (prev) {
+      ::setenv(key.c_str(), prev->c_str(), 1);
+    } else {
+      ::unsetenv(key.c_str());
+    }
+  }
+};
+
+struct SyntheticEngramSpec {
+  int64_t max_ngram_size{3};
+  int64_t n_head_per_ngram{2};
+  int64_t num_rows{32};
+  int64_t row_width{4};
+  int64_t pad_id{0};
+  int64_t eos_id{99};
+  std::vector<int64_t> multipliers{101, 211, 307};
+  std::vector<int64_t> vocab_sizes{7, 11, 13, 17};
+  std::vector<int64_t> head_offsets{0, 5, 10, 15};
+  float scale{0.5f};
+  bool external_metadata{false};
+  std::string weight_location{"weights.bin"};
+  int32_t vocab_data_type{7};
+  int32_t scale_data_type{1};
+  bool add_zero_points{false};
+  bool add_segment_ids{false};
+  bool duplicate_cast{false};
+  bool mismatch_cast_input{false};
+  bool truncate_weights_file{false};
+};
+
+void WriteSyntheticEngramModel(const std::filesystem::path& dir,
+                               const std::string& onnx_name,
+                               const SyntheticEngramSpec& spec,
+                               std::vector<uint8_t>& out_weight_table) {
+  out_weight_table.resize(static_cast<size_t>(spec.num_rows * spec.row_width));
+  // Use valid non-NaN FP8 E4M3FN byte patterns (avoid 0x7F/0xFF NaN).
+  for (size_t i = 0; i < out_weight_table.size(); ++i) {
+    uint8_t b = static_cast<uint8_t>((i * 19u + 7u) & 0x7Fu);
+    if (b == 0x7Fu) b = 0x38u;  // 1.0 in E4M3FN
+    out_weight_table[i] = b;
+  }
+
+  std::vector<uint8_t> weight_file_bytes;
+  // Add a 64-byte header before the table to exercise non-zero external offsets.
+  weight_file_bytes.assign(64, 0xAAu);
+  const uint64_t weight_offset = weight_file_bytes.size();
+  weight_file_bytes.insert(weight_file_bytes.end(), out_weight_table.begin(), out_weight_table.end());
+  if (spec.truncate_weights_file) {
+    weight_file_bytes.resize(weight_offset + out_weight_table.size() - 1);
+  }
+  WriteBinaryFile(dir / "weights.bin", weight_file_bytes);
+
+  std::vector<uint8_t> meta_file_bytes(16, 0x55u);
+  auto append_meta = [&](const void* data, size_t nbytes) -> uint64_t {
+    const uint64_t off = meta_file_bytes.size();
+    const auto* p = static_cast<const uint8_t*>(data);
+    meta_file_bytes.insert(meta_file_bytes.end(), p, p + nbytes);
+    return off;
+  };
+
+  std::vector<std::vector<uint8_t>> inits;
+  if (spec.external_metadata) {
+    const uint64_t mult_off = append_meta(spec.multipliers.data(), spec.multipliers.size() * sizeof(int64_t));
+    const uint64_t vocab_off = append_meta(spec.vocab_sizes.data(), spec.vocab_sizes.size() * sizeof(int64_t));
+    const uint64_t hoff_off = append_meta(spec.head_offsets.data(), spec.head_offsets.size() * sizeof(int64_t));
+    const uint64_t eos_off = append_meta(&spec.eos_id, sizeof(int64_t));
+    const uint64_t scale_off = append_meta(&spec.scale, sizeof(float));
+    WriteBinaryFile(dir / "meta.bin", meta_file_bytes);
+
+    inits.push_back(MakeExternalTensor("multipliers", {static_cast<int64_t>(spec.multipliers.size())},
+                                       7, "meta.bin", mult_off, spec.multipliers.size() * sizeof(int64_t)));
+    inits.push_back(MakeExternalTensor("vocab_sizes", {static_cast<int64_t>(spec.vocab_sizes.size())},
+                                       spec.vocab_data_type, "meta.bin", vocab_off,
+                                       spec.vocab_sizes.size() * sizeof(int64_t)));
+    inits.push_back(MakeExternalTensor("head_offsets", {static_cast<int64_t>(spec.head_offsets.size())},
+                                       7, "meta.bin", hoff_off, spec.head_offsets.size() * sizeof(int64_t)));
+    inits.push_back(MakeExternalTensor("eos_id", {}, 7, "meta.bin", eos_off, sizeof(int64_t)));
+    inits.push_back(MakeExternalTensor("weight_scale", {1, 1}, spec.scale_data_type, "meta.bin",
+                                       scale_off, sizeof(float)));
+  } else {
+    inits.push_back(MakeInlineInt64Tensor("multipliers", {static_cast<int64_t>(spec.multipliers.size())},
+                                          spec.multipliers));
+    inits.push_back(MakeInlineInt64Tensor("vocab_sizes", {static_cast<int64_t>(spec.vocab_sizes.size())},
+                                          spec.vocab_sizes, spec.vocab_data_type));
+    inits.push_back(MakeInlineInt64Tensor("head_offsets", {static_cast<int64_t>(spec.head_offsets.size())},
+                                          spec.head_offsets));
+    inits.push_back(MakeInlineInt64Tensor("eos_id", {}, {spec.eos_id}));
+    inits.push_back(MakeInlineFloatTensor("weight_scale", {1, 1}, {spec.scale}, spec.scale_data_type));
+  }
+  inits.push_back(MakeExternalTensor("table_weight", {spec.num_rows, spec.row_width}, 17,
+                                     spec.weight_location, weight_offset, out_weight_table.size()));
+  const int64_t num_heads = (spec.max_ngram_size - 1) * spec.n_head_per_ngram;
+  inits.push_back(MakeInlineInt64Tensor("reshape_shape", {3}, {0, 0, num_heads * spec.row_width}));
+
+  std::vector<std::vector<uint8_t>> nodes;
+  if (spec.add_segment_ids) {
+    nodes.push_back(MakeNodeProto(
+        "NGramHashMapping", "com.microsoft",
+        {"input_ids", "multipliers", "vocab_sizes", "past_tokens", "head_offsets", "eos_id", "segment_ids"},
+        {"ngram_ids", "present_tokens"},
+        {{"max_ngram_size", spec.max_ngram_size},
+         {"n_head_per_ngram", spec.n_head_per_ngram},
+         {"pad_id", spec.pad_id},
+         {"reset_on_eos", 1}}));
+  } else {
+    nodes.push_back(MakeNodeProto(
+        "NGramHashMapping", "com.microsoft",
+        {"input_ids", "multipliers", "vocab_sizes", "past_tokens", "head_offsets", "eos_id"},
+        {"ngram_ids", "present_tokens"},
+        {{"max_ngram_size", spec.max_ngram_size},
+         {"n_head_per_ngram", spec.n_head_per_ngram},
+         {"pad_id", spec.pad_id},
+         {"reset_on_eos", 1}}));
+  }
+  if (spec.add_zero_points) {
+    nodes.push_back(MakeNodeProto(
+        "GatherBlockQuantized", "com.microsoft",
+        {"table_weight", "ngram_ids", "weight_scale", "zero_points"},
+        {"gathered"},
+        {{"gather_axis", 0}, {"quantize_axis", 1}, {"block_size", 0}}));
+  } else {
+    nodes.push_back(MakeNodeProto(
+        "GatherBlockQuantized", "com.microsoft",
+        {"table_weight", "ngram_ids", "weight_scale"},
+        {"gathered"},
+        {{"gather_axis", 0}, {"quantize_axis", 1}, {"block_size", 0}}));
+  }
+  nodes.push_back(MakeNodeProto(
+      "Cast", "", {spec.mismatch_cast_input ? "wrong_input" : "gathered"}, {"cast_out"}, {{"to", 10}}));
+  if (spec.duplicate_cast) {
+    nodes.push_back(MakeNodeProto("Cast", "", {"cast_out"}, {"cast_out_2"}, {{"to", 10}}));
+  }
+  nodes.push_back(MakeNodeProto("Reshape", "", {"cast_out", "reshape_shape"}, {"engram_embeddings"}, {}));
+
+  const auto model_bytes = WrapModelProto(nodes, inits);
+  WriteBinaryFile(dir / onnx_name, model_bytes);
+}
+
+}  // namespace
+
+TEST(VarlenDecoderIOTest, FastCpuEngramSupportsInlineAndExternalMetadataInitializers) {
+  ScopedEnvVar env_enable("ORTGENAI_FAST_ENGRAM", "true");
+  ScopedTestDir dir("engram_fast_path_meta_test_tmp");
+
+  SyntheticEngramSpec inline_spec;
+  std::vector<uint8_t> table_inline;
+  WriteSyntheticEngramModel(dir.path, "inline.onnx", inline_spec, table_inline);
+
+  SyntheticEngramSpec ext_spec = inline_spec;
+  ext_spec.external_metadata = true;
+  std::vector<uint8_t> table_ext;
+  WriteSyntheticEngramModel(dir.path, "external.onnx", ext_spec, table_ext);
+
+  const int64_t expected_width = (inline_spec.max_ngram_size - 1) * inline_spec.n_head_per_ngram * inline_spec.row_width;
+  auto inline_handle = FastCpuEngramTestHandle::TryCreate(dir.path.string(), "inline.onnx", expected_width, 2);
+  auto ext_handle = FastCpuEngramTestHandle::TryCreate(dir.path.string(), "external.onnx", expected_width, 2);
+  ASSERT_NE(inline_handle, nullptr);
+  ASSERT_NE(ext_handle, nullptr);
+
+  const std::vector<FastCpuEngramTestRequest> requests{
+      {{10, 99, 25}, {3, 7, 10, 99, 25}, 2},
+      {{42}, {1, 2, 42}, 2},
+  };
+  constexpr size_t kTotalTokens = 4;
+  std::vector<uint8_t> out_inline_cold(kTotalTokens * static_cast<size_t>(expected_width) * sizeof(uint16_t), 0);
+  std::vector<uint8_t> out_inline_warm(out_inline_cold.size(), 0);
+  std::vector<uint8_t> out_external(out_inline_cold.size(), 0);
+  std::vector<int64_t> present_inline(requests.size() * 2, -1);
+  std::vector<int64_t> present_external(requests.size() * 2, -1);
+
+  inline_handle->Run(requests, out_inline_cold, present_inline, 2, inline_spec.pad_id);
+  inline_handle->Run(requests, out_inline_warm, present_inline, 2, inline_spec.pad_id);
+  ext_handle->Run(requests, out_external, present_external, 2, ext_spec.pad_id);
+
+  // Cold miss, warm cache hit, and external-metadata model must all be bit-for-bit identical.
+  EXPECT_EQ(out_inline_cold, out_inline_warm);
+  EXPECT_EQ(out_inline_cold, out_external);
+  EXPECT_EQ(present_inline, (std::vector<int64_t>{99, 25, 2, 42}));
+  EXPECT_EQ(present_external, present_inline);
+  // Sanity-check that non-zero embeddings were produced.
+  EXPECT_TRUE(std::any_of(out_inline_cold.begin(), out_inline_cold.end(), [](uint8_t b) { return b != 0; }));
+}
+
+TEST(VarlenDecoderIOTest, FastCpuEngramRejectsTraversalInvalidMetadataBadWiringAndEnvDisable) {
+  ScopedTestDir dir("engram_fast_path_reject_test_tmp");
+  ScopedTestDir outside_dir("engram_fast_path_outside_test_tmp");
+
+  SyntheticEngramSpec base;
+  const int64_t width = (base.max_ngram_size - 1) * base.n_head_per_ngram * base.row_width;
+  std::vector<uint8_t> table;
+
+  // Env var parsing: "0" and "false"/"FALSE" disable; "true" enables.
+  {
+    WriteSyntheticEngramModel(dir.path, "valid.onnx", base, table);
+    {
+      ScopedEnvVar env("ORTGENAI_FAST_ENGRAM", "0");
+      EXPECT_EQ(FastCpuEngramTestHandle::TryCreate(dir.path.string(), "valid.onnx", width, 2), nullptr);
+    }
+    {
+      ScopedEnvVar env("ORTGENAI_FAST_ENGRAM", "false");
+      EXPECT_EQ(FastCpuEngramTestHandle::TryCreate(dir.path.string(), "valid.onnx", width, 2), nullptr);
+    }
+    {
+      ScopedEnvVar env("ORTGENAI_FAST_ENGRAM", "FALSE");
+      EXPECT_EQ(FastCpuEngramTestHandle::TryCreate(dir.path.string(), "valid.onnx", width, 2), nullptr);
+    }
+    {
+      ScopedEnvVar env("ORTGENAI_FAST_ENGRAM", "true");
+      EXPECT_NE(FastCpuEngramTestHandle::TryCreate(dir.path.string(), "valid.onnx", width, 2), nullptr);
+    }
+  }
+
+  ScopedEnvVar env_on("ORTGENAI_FAST_ENGRAM", "true");
+
+  // Path traversal: ".." relative escape, absolute path, and symlink escaping config_dir.
+  {
+    WriteBinaryFile(outside_dir.path / "secret.bin", std::vector<uint8_t>(512, 0x38u));
+    auto spec_dotdot = base;
+    spec_dotdot.weight_location = "../engram_fast_path_outside_test_tmp/secret.bin";
+    WriteSyntheticEngramModel(dir.path, "dotdot.onnx", spec_dotdot, table);
+    EXPECT_EQ(FastCpuEngramTestHandle::TryCreate(dir.path.string(), "dotdot.onnx", width, 2), nullptr);
+
+    auto spec_abs = base;
+    spec_abs.weight_location = (outside_dir.path / "secret.bin").string();
+    WriteSyntheticEngramModel(dir.path, "abs.onnx", spec_abs, table);
+    EXPECT_EQ(FastCpuEngramTestHandle::TryCreate(dir.path.string(), "abs.onnx", width, 2), nullptr);
+
+    std::error_code ec;
+    std::filesystem::create_symlink(outside_dir.path / "secret.bin", dir.path / "escape_link.bin", ec);
+    if (!ec) {
+      auto spec_link = base;
+      spec_link.weight_location = "escape_link.bin";
+      WriteSyntheticEngramModel(dir.path, "symlink.onnx", spec_link, table);
+      EXPECT_EQ(FastCpuEngramTestHandle::TryCreate(dir.path.string(), "symlink.onnx", width, 2), nullptr);
+    }
+  }
+
+  // Invalid vocab_sizes (<= 0), wrong data_type, truncated external data file.
+  {
+    auto spec_zero_vocab = base;
+    spec_zero_vocab.vocab_sizes[2] = 0;
+    WriteSyntheticEngramModel(dir.path, "zero_vocab.onnx", spec_zero_vocab, table);
+    EXPECT_EQ(FastCpuEngramTestHandle::TryCreate(dir.path.string(), "zero_vocab.onnx", width, 2), nullptr);
+
+    auto spec_neg_vocab = base;
+    spec_neg_vocab.vocab_sizes[1] = -3;
+    WriteSyntheticEngramModel(dir.path, "neg_vocab.onnx", spec_neg_vocab, table);
+    EXPECT_EQ(FastCpuEngramTestHandle::TryCreate(dir.path.string(), "neg_vocab.onnx", width, 2), nullptr);
+
+    auto spec_bad_vocab_type = base;
+    spec_bad_vocab_type.vocab_data_type = 1;  // FLOAT instead of INT64
+    WriteSyntheticEngramModel(dir.path, "bad_vocab_type.onnx", spec_bad_vocab_type, table);
+    EXPECT_EQ(FastCpuEngramTestHandle::TryCreate(dir.path.string(), "bad_vocab_type.onnx", width, 2), nullptr);
+
+    auto spec_bad_scale_type = base;
+    spec_bad_scale_type.scale_data_type = 7;  // INT64 instead of FLOAT
+    WriteSyntheticEngramModel(dir.path, "bad_scale_type.onnx", spec_bad_scale_type, table);
+    EXPECT_EQ(FastCpuEngramTestHandle::TryCreate(dir.path.string(), "bad_scale_type.onnx", width, 2), nullptr);
+
+    auto spec_trunc = base;
+    spec_trunc.truncate_weights_file = true;
+    WriteSyntheticEngramModel(dir.path, "trunc.onnx", spec_trunc, table);
+    EXPECT_EQ(FastCpuEngramTestHandle::TryCreate(dir.path.string(), "trunc.onnx", width, 2), nullptr);
+  }
+
+  // Invalid graph wiring: zero_points, segment_ids, duplicate Cast, mismatched Cast input.
+  {
+    auto spec_zp = base;
+    spec_zp.add_zero_points = true;
+    WriteSyntheticEngramModel(dir.path, "zp.onnx", spec_zp, table);
+    EXPECT_EQ(FastCpuEngramTestHandle::TryCreate(dir.path.string(), "zp.onnx", width, 2), nullptr);
+
+    auto spec_seg = base;
+    spec_seg.add_segment_ids = true;
+    WriteSyntheticEngramModel(dir.path, "seg.onnx", spec_seg, table);
+    EXPECT_EQ(FastCpuEngramTestHandle::TryCreate(dir.path.string(), "seg.onnx", width, 2), nullptr);
+
+    auto spec_dup = base;
+    spec_dup.duplicate_cast = true;
+    WriteSyntheticEngramModel(dir.path, "dup.onnx", spec_dup, table);
+    EXPECT_EQ(FastCpuEngramTestHandle::TryCreate(dir.path.string(), "dup.onnx", width, 2), nullptr);
+
+    auto spec_cast = base;
+    spec_cast.mismatch_cast_input = true;
+    WriteSyntheticEngramModel(dir.path, "cast.onnx", spec_cast, table);
+    EXPECT_EQ(FastCpuEngramTestHandle::TryCreate(dir.path.string(), "cast.onnx", width, 2), nullptr);
+  }
+}
+
+TEST(VarlenDecoderIOTest, FastCpuEngramChecksRunBoundsAndDoesNotPoisonCacheOnReadError) {
+  ScopedEnvVar env_on("ORTGENAI_FAST_ENGRAM", "true");
+  ScopedTestDir dir("engram_fast_path_io_test_tmp");
+
+  SyntheticEngramSpec spec;
+  const int64_t width = (spec.max_ngram_size - 1) * spec.n_head_per_ngram * spec.row_width;
+  std::vector<uint8_t> table;
+  WriteSyntheticEngramModel(dir.path, "model.onnx", spec, table);
+
+  // Save valid weights file bytes so we can truncate and later restore it.
+  std::vector<uint8_t> valid_weights_file;
+  {
+    std::ifstream in(dir.path / "weights.bin", std::ios::binary | std::ios::ate);
+    ASSERT_TRUE(in.good());
+    const auto sz = in.tellg();
+    valid_weights_file.resize(static_cast<size_t>(sz));
+    in.seekg(0);
+    in.read(reinterpret_cast<char*>(valid_weights_file.data()), sz);
+  }
+
+  auto handle = FastCpuEngramTestHandle::TryCreate(dir.path.string(), "model.onnx", width, 2);
+  ASSERT_NE(handle, nullptr);
+
+  const std::vector<FastCpuEngramTestRequest> req{{{5, 6}, {1, 2, 5, 6}, 2}};
+  const size_t expected_bytes = 2 * static_cast<size_t>(width) * sizeof(uint16_t);
+  std::vector<uint8_t> out(expected_bytes, 0);
+  std::vector<int64_t> present(2, 0);
+
+  // Bounds validation failures.
+  {
+    std::vector<uint8_t> small_out(expected_bytes - 2, 0);
+    EXPECT_THROW(handle->Run(req, small_out, present, 2, 0), std::runtime_error);
+
+    std::vector<int64_t> small_present(1, 0);
+    EXPECT_THROW(handle->Run(req, out, small_present, 2, 0), std::runtime_error);
+
+    EXPECT_THROW(handle->Run(req, out, present, 1, 0), std::runtime_error);
+
+    const std::vector<FastCpuEngramTestRequest> bad_processed{{{5}, {1, 2}, 5}};
+    EXPECT_THROW(handle->Run(bad_processed, out, present, 2, 0), std::runtime_error);
+  }
+
+  // Runtime pread EOF must throw and MUST NOT poison the row cache.
+  std::filesystem::resize_file(dir.path / "weights.bin", 0);
+  EXPECT_THROW(handle->Run(req, out, present, 2, 0), std::runtime_error);
+
+  // Restore the weights file and verify subsequent Run succeeds with real (non-zero) data.
+  WriteBinaryFile(dir.path / "weights.bin", valid_weights_file);
+  std::fill(out.begin(), out.end(), 0);
+  ASSERT_NO_THROW(handle->Run(req, out, present, 2, 0));
+  EXPECT_TRUE(std::any_of(out.begin(), out.end(), [](uint8_t b) { return b != 0; }));
+}
+
+TEST(VarlenDecoderIOTest, FastCpuEngramConfigGatingRespectsExplicitSessionAndRunOverrides) {
+  auto make_base_config = []() {
+    Config cfg;
+    cfg.config_path = fs::path{"/tmp/qwen4-model"};
+    cfg.model.engram.filename = "engram.onnx";
+    Config::SessionOptions engram_opts;
+    Config::ProviderOptions cpu_po;
+    cpu_po.name = "cpu";
+    engram_opts.provider_options.push_back(std::move(cpu_po));
+    cfg.model.engram.session_options = std::move(engram_opts);
+    return cfg;
+  };
+
+  // Default Qwen4 CPU Engram config must allow the fast path.
+  EXPECT_TRUE(FastCpuEngramTestHandle::CanUseDiskFastPath(make_base_config()));
+
+  // Non-empty engram.run_options must disable the fast path.
+  {
+    auto cfg = make_base_config();
+    cfg.model.engram.run_options = Config::RunOptions{{"run.tag", "engram"}};
+    EXPECT_FALSE(FastCpuEngramTestHandle::CanUseDiskFastPath(cfg));
+  }
+
+  // Non-CPU provider or non-empty provider options must disable the fast path.
+  {
+    auto cfg = make_base_config();
+    cfg.model.engram.session_options->providers = {"CPUExecutionProvider"};
+    EXPECT_TRUE(FastCpuEngramTestHandle::CanUseDiskFastPath(cfg));
+    cfg.model.engram.session_options->providers = {"cuda"};
+    EXPECT_FALSE(FastCpuEngramTestHandle::CanUseDiskFastPath(cfg));
+  }
+  {
+    auto cfg = make_base_config();
+    cfg.model.engram.session_options->provider_options[0].name = "MLXExecutionProvider";
+    EXPECT_FALSE(FastCpuEngramTestHandle::CanUseDiskFastPath(cfg));
+  }
+  {
+    auto cfg = make_base_config();
+    cfg.model.engram.session_options->provider_options[0].options.push_back({"use_arena", "0"});
+    EXPECT_FALSE(FastCpuEngramTestHandle::CanUseDiskFastPath(cfg));
+  }
+
+  // Custom ops, profiling, and explicit engram config_entries must disable the fast path.
+  {
+    auto cfg = make_base_config();
+    cfg.model.engram.session_options->custom_ops_library = "libcustom.dylib";
+    EXPECT_FALSE(FastCpuEngramTestHandle::CanUseDiskFastPath(cfg));
+  }
+  {
+    auto cfg = make_base_config();
+    cfg.model.engram.session_options->custom_ops_libraries = {"libcustom.dylib"};
+    EXPECT_FALSE(FastCpuEngramTestHandle::CanUseDiskFastPath(cfg));
+  }
+  {
+    auto cfg = make_base_config();
+    cfg.model.engram.session_options->enable_profiling = "engram_profile";
+    EXPECT_FALSE(FastCpuEngramTestHandle::CanUseDiskFastPath(cfg));
+  }
+  {
+    auto cfg = make_base_config();
+    cfg.model.engram.session_options->config_entries.push_back({"session.layer_assignment_settings", "cpu(=x)"});
+    EXPECT_FALSE(FastCpuEngramTestHandle::CanUseDiskFastPath(cfg));
+  }
+
+  // Unset engram.session_options inheriting non-CPU decoder provider must disable the fast path.
+  {
+    auto cfg = make_base_config();
+    cfg.model.engram.session_options.reset();
+    Config::ProviderOptions mlx_po;
+    mlx_po.name = "MLXExecutionProvider";
+    cfg.model.decoder.session_options.provider_options.push_back(std::move(mlx_po));
+    EXPECT_FALSE(FastCpuEngramTestHandle::CanUseDiskFastPath(cfg));
+  }
+}
+
+TEST(VarlenDecoderIOTest, FastCpuEngramMatchesIndependentReferenceAcrossChunkingEosHashWrapAndFp8EdgeValues) {
+  ScopedEnvVar env_on("ORTGENAI_FAST_ENGRAM", "true");
+  ScopedTestDir dir("engram_fast_path_ref_parity_test_tmp");
+
+  SyntheticEngramSpec spec;
+  spec.max_ngram_size = 3;
+  spec.n_head_per_ngram = 2;
+  spec.num_rows = 40;
+  spec.row_width = 8;
+  spec.pad_id = 7;
+  spec.eos_id = 99;
+  // Large 64-bit multipliers that exercise signed int64 multiplication wrap and negative modulo fixup.
+  spec.multipliers = {0x517cc1b727220a95LL, 0x2545f4914f6cdd1dLL, -0x3f50624dd2f1a9fcLL};
+  spec.vocab_sizes = {9, 11, 7, 13};
+  spec.head_offsets = {0, 9, 20, 27};
+  spec.scale = 0.375f;
+
+  // Populate table with explicit FP8 E4M3FN edge values across rows (0, -0, subnormals, normals, max, NaN).
+  std::vector<uint8_t> table;
+  WriteSyntheticEngramModel(dir.path, "ref.onnx", spec, table);
+  constexpr std::array<uint8_t, 12> kFp8EdgeBytes{
+      0x00u, 0x80u, 0x01u, 0x07u, 0x08u, 0x38u, 0x7Eu, 0xFEu, 0x7Fu, 0xFFu, 0x40u, 0xC0u};
+  for (size_t i = 0; i < table.size(); ++i) {
+    table[i] = kFp8EdgeBytes[(i * 5u + i / static_cast<size_t>(spec.row_width)) % kFp8EdgeBytes.size()];
+  }
+  {
+    std::vector<uint8_t> weight_file_bytes(64, 0xAAu);
+    weight_file_bytes.insert(weight_file_bytes.end(), table.begin(), table.end());
+    WriteBinaryFile(dir.path / "weights.bin", weight_file_bytes);
+  }
+
+  const int64_t num_heads = (spec.max_ngram_size - 1) * spec.n_head_per_ngram;
+  const int64_t width = num_heads * spec.row_width;
+  auto handle = FastCpuEngramTestHandle::TryCreate(dir.path.string(), "ref.onnx", width, 2);
+  ASSERT_NE(handle, nullptr);
+
+  // Independent FP8 E4M3FN -> FP32 -> scaled FP16 oracle.
+  auto ref_fp8_to_f32 = [](uint8_t b) -> float {
+    const uint32_t sign = (b >> 7) & 1u;
+    const uint32_t exp = (b >> 3) & 0xFu;
+    const uint32_t mant = b & 0x7u;
+    if (exp == 0xFu && mant == 0x7u) return std::numeric_limits<float>::quiet_NaN();
+    float mag = (exp == 0u) ? std::ldexp(static_cast<float>(mant), -9)
+                            : std::ldexp(static_cast<float>(8u + mant), static_cast<int>(exp) - 10);
+    return sign ? -mag : mag;
+  };
+  auto ref_f32_to_f16 = [](float x) -> uint16_t {
+    uint16_t out = 0;
+    ConvertFloat32ToFloat16(&x, &out, 1);
+    return out;
+  };
+
+  // Multi-request batch exercising:
+  // 0) First chunk (processed=0, left-padded with pad_id) with embedded EOS reset
+  // 1) Short history (processed=1 < state_length=2) with large token IDs triggering int64 wrap
+  // 2) Full history (processed=4 >= state_length=2) with EOS in past history window
+  const std::vector<FastCpuEngramTestRequest> requests{
+      {{1000003, 99, 500000001, 42}, {1000003, 99, 500000001, 42}, 0},
+      {{2147483647, -12345}, {987654321, 2147483647, -12345}, 1},
+      {{77, 88}, {11, 22, 99, 33, 77, 88}, 4},
+  };
+  size_t total_tokens = 0;
+  for (const auto& r : requests) total_tokens += r.tokens.size();
+
+  std::vector<uint16_t> expected_fp16(total_tokens * static_cast<size_t>(width), 0);
+  std::vector<int64_t> expected_present(requests.size() * 2, 0);
+
+  size_t tok_off = 0;
+  for (size_t r_idx = 0; r_idx < requests.size(); ++r_idx) {
+    const auto& req = requests[r_idx];
+    const int64_t state_len = spec.max_ngram_size - 1;
+    std::vector<int64_t> combined(static_cast<size_t>(state_len) + req.tokens.size(), spec.pad_id);
+    const int64_t avail = std::min<int64_t>(state_len, req.processed);
+    for (int64_t j = 0; j < avail; ++j) {
+      combined[static_cast<size_t>(state_len - avail + j)] =
+          static_cast<int64_t>(req.history[static_cast<size_t>(req.processed - avail + j)]);
+    }
+    for (size_t t = 0; t < req.tokens.size(); ++t) {
+      combined[static_cast<size_t>(state_len) + t] = static_cast<int64_t>(req.tokens[t]);
+    }
+    for (int64_t j = 0; j < state_len; ++j) {
+      expected_present[r_idx * 2 + static_cast<size_t>(j)] =
+          combined[combined.size() - static_cast<size_t>(state_len) + static_cast<size_t>(j)];
+    }
+
+    for (size_t t = 0; t < req.tokens.size(); ++t) {
+      const int64_t idx = state_len + static_cast<int64_t>(t);
+      int64_t last_reset = -(state_len + 2);
+      for (int64_t j = idx - 1; j >= idx - state_len && j >= 0; --j) {
+        if (combined[static_cast<size_t>(j)] == spec.eos_id) {
+          last_reset = j;
+          break;
+        }
+      }
+      for (int64_t n = 2; n <= spec.max_ngram_size; ++n) {
+        uint64_t mix = 0;
+        for (int64_t k = 0; k < n; ++k) {
+          const int64_t src = idx - k;
+          const int64_t tok = (last_reset >= src) ? spec.eos_id : combined[static_cast<size_t>(src)];
+          const uint64_t prod = static_cast<uint64_t>(tok) * static_cast<uint64_t>(spec.multipliers[static_cast<size_t>(k)]);
+          mix = (k == 0) ? prod : (mix ^ prod);
+        }
+        const int64_t smix = static_cast<int64_t>(mix);
+        for (int64_t h = 0; h < spec.n_head_per_ngram; ++h) {
+          const int64_t oh = (n - 2) * spec.n_head_per_ngram + h;
+          const int64_t vsz = spec.vocab_sizes[static_cast<size_t>(oh)];
+          int64_t rem = smix % vsz;
+          if (rem < 0) rem += vsz;
+          const int64_t row = rem + spec.head_offsets[static_cast<size_t>(oh)];
+          ASSERT_GE(row, 0);
+          ASSERT_LT(row, spec.num_rows);
+          for (int64_t j = 0; j < spec.row_width; ++j) {
+            const uint8_t fp8 = table[static_cast<size_t>(row * spec.row_width + j)];
+            const size_t dst = ((tok_off + t) * static_cast<size_t>(num_heads) + static_cast<size_t>(oh)) *
+                                   static_cast<size_t>(spec.row_width) +
+                               static_cast<size_t>(j);
+            expected_fp16[dst] = ref_f32_to_f16(ref_fp8_to_f32(fp8) * spec.scale);
+          }
+        }
+      }
+    }
+    tok_off += req.tokens.size();
+  }
+
+  std::vector<uint8_t> out_cold(expected_fp16.size() * sizeof(uint16_t), 0);
+  std::vector<uint8_t> out_warm(expected_fp16.size() * sizeof(uint16_t), 0);
+  std::vector<int64_t> present_cold(requests.size() * 2, -1);
+  std::vector<int64_t> present_warm(requests.size() * 2, -1);
+  handle->Run(requests, out_cold, present_cold, 2, spec.pad_id);
+  handle->Run(requests, out_warm, present_warm, 2, spec.pad_id);
+
+  EXPECT_EQ(present_cold, expected_present);
+  EXPECT_EQ(present_warm, expected_present);
+  EXPECT_EQ(out_cold, out_warm);
+  for (size_t i = 0; i < expected_fp16.size(); ++i) {
+    uint16_t actual = 0;
+    std::memcpy(&actual, out_cold.data() + i * sizeof(uint16_t), sizeof(uint16_t));
+    const uint16_t exp = expected_fp16[i];
+    const bool exp_nan = ((exp & 0x7C00u) == 0x7C00u) && ((exp & 0x03FFu) != 0u);
+    const bool act_nan = ((actual & 0x7C00u) == 0x7C00u) && ((actual & 0x03FFu) != 0u);
+    if (exp_nan) {
+      EXPECT_TRUE(act_nan) << "index " << i;
+    } else {
+      EXPECT_EQ(actual, exp) << "index " << i;
+    }
+  }
+}
+#endif
 
 }  // namespace
 }  // namespace test

@@ -10,7 +10,7 @@
 
 namespace Generators {
 DecoderOnly_Model::DecoderOnly_Model(std::unique_ptr<Config> config, OrtEnv& ort_env)
-    : Model{std::move(config)} {
+    : Model{std::move(config)}, ort_env_{&ort_env} {
   session_decoder_ = CreateSession(ort_env, config_->model.decoder.filename, session_options_.get());
   session_info_.Add(*session_decoder_);
   auto metadata = session_decoder_->GetModelMetadata();
@@ -35,12 +35,16 @@ DecoderOnly_Model::DecoderOnly_Model(std::unique_ptr<Config> config, OrtEnv& ort
   }
 
   if (!config_->model.engram.filename.empty()) {
-    engram_session_options_ = OrtSessionOptions::Create();
-    CreateSessionOptionsFromConfig(
-        config_->model.engram.session_options.value_or(config_->model.decoder.session_options),
-        *engram_session_options_, true, /*disable_graph_capture=*/true);
-    session_engram_ = CreateSession(ort_env, config_->model.engram.filename, engram_session_options_.get());
-    session_info_.Add(*session_engram_);
+    bool use_fast_engram = false;
+#if defined(__APPLE__)
+    if (config_->engine.dynamic_batching) {
+      cpu_engram_ = TryCreateFastCpuEngram(*this);
+      use_fast_engram = (cpu_engram_ != nullptr);
+    }
+#endif
+    if (!use_fast_engram) {
+      EnsureEngramSession();
+    }
   }
   if (!config_->model.embedding.filename.empty()) {
     if (!config_->engine.dynamic_batching) {
@@ -92,12 +96,43 @@ DecoderOnly_Model::DecoderOnly_Model(std::unique_ptr<Config> config, OrtEnv& ort
   }
 }
 
+OrtSession* DecoderOnly_Model::EnsureEngramSession() const {
+  std::lock_guard<std::mutex> lock(engram_session_mutex_);
+  if (session_engram_) {
+    return session_engram_.get();
+  }
+  if (config_->model.engram.filename.empty()) {
+    return nullptr;
+  }
+  auto* self = const_cast<DecoderOnly_Model*>(this);
+  OrtEnv& env = self->ort_env_ ? *self->ort_env_ : GetOrtEnv();
+  auto options = OrtSessionOptions::Create();
+  self->CreateSessionOptionsFromConfig(
+      config_->model.engram.session_options.value_or(config_->model.decoder.session_options),
+      *options, true, /*disable_graph_capture=*/true);
+  auto session = self->CreateSession(env, config_->model.engram.filename, options.get());
+  self->engram_session_options_ = std::move(options);
+  self->session_engram_ = std::move(session);
+  return self->session_engram_.get();
+}
+
 std::unique_ptr<State> DecoderOnly_Model::CreateState(DeviceSpan<int32_t> sequence_lengths_unk, const GeneratorParams& params) const {
   if (cpu_embedding_) {
     throw std::runtime_error("Decoder-only CPU embedding requires Engine rather than Generator.");
   }
   if (config_->model.type == "inkling2_loop_text" || config_->model.type == "inkling2_text") {
     throw std::runtime_error("Inkling2 models require Engine rather than Generator.");
+  }
+  if (!config_->model.engram.filename.empty()) {
+    const auto& name = config_->model.decoder.inputs.engram_embeddings;
+    if (!session_info_.HasInput(name)) {
+      throw std::runtime_error("Generator Engram embeddings require [batch, sequence, static_width]");
+    }
+    const auto shape = session_info_.GetInputShape(name);
+    if (shape.size() != 3 || shape.back() <= 0) {
+      throw std::runtime_error("Generator Engram embeddings require [batch, sequence, static_width]");
+    }
+    EnsureEngramSession();
   }
   return std::make_unique<DecoderOnly_State>(*this, sequence_lengths_unk, params);
 }
@@ -181,8 +216,8 @@ DecoderOnly_State::DecoderOnly_State(const DecoderOnly_Model& model, DeviceSpan<
     ple_state_->Add();
   if (indexer_cache_)
     indexer_cache_->Add();
-  if (model_.session_engram_) {
-    engram_state_ = std::make_unique<EngramState>(model_, *model_.session_engram_, params);
+  if (OrtSession* engram_session = model_.EnsureEngramSession()) {
+    engram_state_ = std::make_unique<EngramState>(model_, *engram_session, params);
     const auto& name = model_.config_->model.decoder.inputs.engram_embeddings;
     const auto shape = model_.session_info_.GetInputShape(name);
     if (shape.size() != 3 || shape.back() <= 0)

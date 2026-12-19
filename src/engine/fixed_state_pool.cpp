@@ -163,16 +163,30 @@ bool CanParallelizeFixedStateCpuReplay(
   };
   std::vector<ByteRange> destinations;
   destinations.reserve(descriptors.size());
-  for (const auto& desc : descriptors) {
-    if (desc.kind != StateUpdateReplayKind::GatedDeltaNet &&
-        desc.kind != StateUpdateReplayKind::CausalConv) {
-      return false;
-    }
+  const auto record_dest = [&](const DeviceSpan<uint8_t>& dest) -> bool {
     ByteRange destination{};
-    if (!to_byte_range(desc.destination_state, destination)) {
+    if (!to_byte_range(dest, destination)) {
       return false;
     }
     destinations.push_back(destination);
+    return true;
+  };
+  for (const auto& desc : descriptors) {
+    if (desc.kind != StateUpdateReplayKind::GatedDeltaNet &&
+        desc.kind != StateUpdateReplayKind::CausalConv &&
+        desc.kind != StateUpdateReplayKind::Snapshot &&
+        desc.kind != StateUpdateReplayKind::Indexer) {
+      return false;
+    }
+    if (!record_dest(desc.destination_state)) {
+      return false;
+    }
+    if (desc.kind == StateUpdateReplayKind::Indexer) {
+      if (!record_dest(desc.destination_aux_state) ||
+          !record_dest(desc.destination_lengths)) {
+        return false;
+      }
+    }
   }
   std::sort(destinations.begin(), destinations.end(),
             [](const ByteRange& left, const ByteRange& right) {
@@ -194,16 +208,24 @@ bool CanParallelizeFixedStateCpuReplay(
     return to_byte_range(read_span, read) && !overlaps_destination(read);
   };
   for (const auto& desc : descriptors) {
-    if (!check_read_span(desc.source_state)) {
-      return false;
-    }
-    if (desc.kind == StateUpdateReplayKind::CausalConv) {
+    if (desc.kind == StateUpdateReplayKind::Snapshot) {
       if (!check_read_span(desc.value)) {
         return false;
       }
+    } else if (desc.kind == StateUpdateReplayKind::Indexer) {
+      if (!check_read_span(desc.source_state) ||
+          !check_read_span(desc.source_aux_state) ||
+          !check_read_span(desc.source_lengths) ||
+          !check_read_span(desc.value)) {
+        return false;
+      }
+    } else if (desc.kind == StateUpdateReplayKind::CausalConv) {
+      if (!check_read_span(desc.source_state) || !check_read_span(desc.value)) {
+        return false;
+      }
     } else {
-      if (!check_read_span(desc.decay) || !check_read_span(desc.key) ||
-          !check_read_span(desc.delta)) {
+      if (!check_read_span(desc.source_state) || !check_read_span(desc.decay) ||
+          !check_read_span(desc.key) || !check_read_span(desc.delta)) {
         return false;
       }
     }
@@ -218,8 +240,9 @@ void ExecuteFixedStateCpuReplay(
   }
 #if defined(__APPLE__) && defined(__aarch64__)
   if (CanParallelizeFixedStateCpuReplay(&device, descriptors)) {
-    // CanParallelizeFixedStateCpuReplay verified that every descriptor is GatedDeltaNet or
-    // CausalConv on CPU with pairwise-disjoint destination spans and no destination/read overlap.
+    // CanParallelizeFixedStateCpuReplay verified that every descriptor is GatedDeltaNet,
+    // CausalConv, Snapshot, or Indexer on CPU with pairwise-disjoint destination spans and no
+    // destination/read overlap.
     constexpr size_t kWorkers = 8;
     struct ParallelReplay {
       DeviceInterface& device;

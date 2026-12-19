@@ -90,6 +90,78 @@ int32_t HostVerificationArgMax(std::span<const float> scores) {
   return static_cast<int32_t>(best_index);
 }
 
+int32_t HostVerificationArgMaxFp16(std::span<const uint16_t> scores) {
+  if (scores.empty()) {
+    return 0;
+  }
+#if defined(__APPLE__) && defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+  const auto* fp16 = reinterpret_cast<const __fp16*>(scores.data());
+  if (scores.size() >= 32) {
+    // IEEE-754 binary16 ordering is strictly identical to FP32 for all non-NaN values (including
+    // signed-zero ties). Match HostVerificationArgMax's `best < x` NaN and first-maximum rules.
+    if (std::isnan(static_cast<float>(fp16[0]))) {
+      return 0;
+    }
+    const float16x8_t initial = vdupq_n_f16(fp16[0]);
+    float16x8_t a = initial, b = initial, c = initial, d = initial;
+    const auto select_larger = [](float16x8_t best, const __fp16* values) {
+      const float16x8_t next = vld1q_f16(values);
+      return vbslq_f16(vcgtq_f16(next, best), next, best);
+    };
+    const size_t vector_end = (scores.size() / 32) * 32;
+    for (size_t i = 0; i < vector_end; i += 32) {
+      a = select_larger(a, fp16 + i);
+      b = select_larger(b, fp16 + i + 8);
+      c = select_larger(c, fp16 + i + 16);
+      d = select_larger(d, fp16 + i + 24);
+    }
+    __fp16 maximum = vmaxnmvq_f16(vmaxnmq_f16(vmaxnmq_f16(a, b), vmaxnmq_f16(c, d)));
+    float maximum_f32 = static_cast<float>(maximum);
+    for (size_t i = vector_end; i < scores.size(); ++i) {
+      const float v = static_cast<float>(fp16[i]);
+      if (v > maximum_f32) {
+        maximum_f32 = v;
+        maximum = fp16[i];
+      }
+    }
+    const float16x8_t broadcast = vdupq_n_f16(maximum);
+    for (size_t i = 0; i < vector_end; i += 8) {
+      const uint16x8_t equal = vceqq_f16(vld1q_f16(fp16 + i), broadcast);
+      if (vmaxvq_u16(equal) != 0) {
+        for (size_t lane = 0; lane < 8; ++lane) {
+          if (static_cast<float>(fp16[i + lane]) == maximum_f32) {
+            return static_cast<int32_t>(i + lane);
+          }
+        }
+      }
+    }
+    for (size_t i = vector_end; i < scores.size(); ++i) {
+      if (static_cast<float>(fp16[i]) == maximum_f32) {
+        return static_cast<int32_t>(i);
+      }
+    }
+    return 0;
+  }
+#endif
+  static const bool cpu_cast_is_ieee = []() {
+    const uint16_t pos_inf = 0x7C00u;
+    float out = 0.0f;
+    ConvertFloat16ToFloat32(&pos_inf, &out, 1);
+    return std::isinf(out);
+  }();
+  const auto to_float = cpu_cast_is_ieee ? Float16ToFloat32 : FastFloat16ToFloat32;
+  size_t best_index = 0;
+  float best_value = to_float(scores[0]);
+  for (size_t i = 1; i < scores.size(); ++i) {
+    const float v = to_float(scores[i]);
+    if (best_value < v) {
+      best_value = v;
+      best_index = i;
+    }
+  }
+  return static_cast<int32_t>(best_index);
+}
+
 TargetTokenSelection BuildTopKTargetSelection(
     std::span<const int32_t> tokens, std::span<const float> scores,
     const EffectiveTurnPolicy& policy) {
@@ -1291,15 +1363,66 @@ void ScheduledRequests::GenerateNextTokensForTransaction(
                                             device_state_checkpointed);
   }
 
-  auto verify_rows = ProcessLogits();
   std::vector<std::vector<int32_t>> selected_tokens;
   std::vector<size_t> confirmed_draft_counts;
   std::vector<std::vector<size_t>> sampled_tree_evaluated;
   std::vector<std::vector<std::mt19937>> rng_checkpoints;
   std::vector<int32_t> greedy_tokens;
-  auto logits = SelectSampledRows(verify_rows, selected_tokens, confirmed_draft_counts,
-                                  sampled_tree_evaluated, rng_checkpoints, greedy_tokens);
-  const bool guidance_applied = TryApplyBatchedGuidanceMasks(logits);
+  std::vector<DeviceSpan<float>> logits;
+  bool guidance_applied = false;
+
+  // Fast path: when every request in the step is a greedy drafted verification with no EOS-floor
+  // masking, guidance, forced tokens, draft tree, or speculative trace, evaluate argmax directly
+  // on CPU FP16 logits and short-circuit on the first mismatched draft row. This avoids
+  // allocating/casting the full [total_verify_rows, vocab_size] FP32 buffer and scanning rejected
+  // tail rows.
+  bool used_fp16_greedy_fast_path = false;
+  if (!requests_.empty() && !transaction_uses_batched_sampler_ && decoder_state_ != nullptr) {
+    const auto trace = GetEnv("ORT_GENAI_TRACE_SPECULATIVE");
+    const bool trace_greedy = !trace.empty() && trace.front() == '1';
+    bool all_eligible = !trace_greedy;
+    size_t expected_rows = requests_.size();
+    for (size_t i = 0; i < requests_.size() && all_eligible; ++i) {
+      const size_t draft_count = i < draft_token_counts_.size() ? draft_token_counts_[i] : 0;
+      expected_rows += draft_count;
+      const auto& req = requests_[i];
+      all_eligible = draft_count > 0 && req->IsChunkComplete() && req->TurnPolicy().IsGreedy() &&
+                     !req->HasDraftTree() && !req->HasGuidance() && !req->PublishesForcedTokens() &&
+                     req->CommittedSequenceLength() >= req->TurnEosFloor();
+    }
+    std::vector<std::span<const uint16_t>> fp16_rows;
+    if (all_eligible && decoder_state_->TryGetCpuFp16LogitsRows(fp16_rows) &&
+        fp16_rows.size() == expected_rows) {
+      selected_tokens.resize(requests_.size());
+      confirmed_draft_counts.assign(requests_.size(), 0);
+      greedy_tokens.assign(requests_.size(), -1);
+      size_t row = 0;
+      for (size_t i = 0; i < requests_.size(); ++i) {
+        const size_t draft_count = draft_token_counts_[i];
+        const auto drafts = requests_[i]->StagedDraftTokens();
+        size_t accepted_count = 0;
+        int32_t next_token = 0;
+        while (true) {
+          next_token = HostVerificationArgMaxFp16(fp16_rows[row + accepted_count]);
+          if (accepted_count >= draft_count || next_token != drafts[accepted_count]) {
+            break;
+          }
+          ++accepted_count;
+        }
+        requests_[i]->CommitAcceptedDraftsForTransaction(accepted_count);
+        greedy_tokens[i] = next_token;
+        row += draft_count + 1;
+      }
+      used_fp16_greedy_fast_path = true;
+    }
+  }
+
+  if (!used_fp16_greedy_fast_path) {
+    auto verify_rows = ProcessLogits();
+    logits = SelectSampledRows(verify_rows, selected_tokens, confirmed_draft_counts,
+                               sampled_tree_evaluated, rng_checkpoints, greedy_tokens);
+    guidance_applied = TryApplyBatchedGuidanceMasks(logits);
+  }
   results.assign(requests_.size(), RequestStepResult{});
   std::vector<bool> sampled_by_batched_sampler(requests_.size(), false);
   if (transaction_uses_batched_sampler_) {
