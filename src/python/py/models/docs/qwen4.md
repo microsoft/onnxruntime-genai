@@ -125,13 +125,17 @@ token. The device holds `model.qwen4_graph.max_batch_size` slots (default 1), on
   `OrtCudaDecodeActiveRowsRunConfigKey`: the verify Runs pass the device address of the active-row word in that run
   config entry, so only their captured graphs read it. The default depends on where the target session's experts were
   placed after the peer (`parallel_devices`) and pipeline (`pipeline_devices`) layouts applied their session options:
-  - Resolved single-GPU expert offload: the `raw_rate` rule with a row cost of 0.120, because every extra row adds cold
+  - Single-GPU expert offload with `session.moe.offload.mode` `required` (or `1`, `on`) or an explicit
+    `session.moe.offload.device_expert_bytes`: the `raw_rate` rule with a row cost of 0.120, because every extra row adds cold
     experts the CPU computes.
-  - Resolved full GPU (no offload) with a plane that exports `dflash_select_req`: the calibrated `cal_rate` rule with a
+  - Offload disabled (every expert on the GPU), with a plane that exports `dflash_select_req`: the calibrated `cal_rate` rule with a
     row cost of 0.030 when the plane has the `dflash_rule_mode` capability and `model.dflash2.selector_top_k` is 16,
     otherwise `raw_rate` with a row cost of 0.050. Without `dflash_select_req` the full GPU verifies every row.
-  - Peer, split and unknown layouts: `raw_rate`, with the offload or full-GPU cost chosen from the package's
-    `session.moe.offload.mode`, as before the calibrated rules existed.
+  - An unconstrained `auto` offload, and peer, split and unknown layouts: `raw_rate`, with the offload or full-GPU
+    cost chosen from the package's `session.moe.offload.mode`, as before the calibrated rules existed. Under `auto` the
+    CUDA EP keeps every expert on the GPU when they fit in the free VRAM it measures at session creation, but it does
+    not report that outcome, so the session keeps the offload cost either way. A session known to keep every expert
+    resident can set `ORT_QWEN4_DFLASH_RULE=cal_rate` and `ORT_QWEN4_VERIFY_ROW_COST=0.03`.
 
   Environment settings (values are case-insensitive):
   - `ORT_QWEN4_VERIFY_ACTIVE_ROWS`: `auto` (the default) or `off` (also `0`, `false`), or a fixed row floor from 2 to the

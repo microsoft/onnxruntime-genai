@@ -400,10 +400,14 @@ bool Qwen4PlaneSupportsActiveVerifyRows(const Qwen4Plane& plane) noexcept;
 
 // Where the target session runs its routed experts, resolved after the peer (parallel_devices) and Stage 0 pipeline
 // (pipeline_devices) layouts add their own offload session options. kUnknown is a model that never resolved a layout.
+// kAutoOffload is a single-GPU target whose unconstrained "auto" offload lets the CUDA EP keep every expert resident
+// when they fit in the free VRAM it measures at session creation; the EP does not report that outcome, so the
+// placement stays unresolved.
 enum class Qwen4ExpertPlacement {
   kUnknown,
   kFullGpu,
   kOffload,
+  kAutoOffload,
   kPeer,
   kSplit,
 };
@@ -603,6 +607,11 @@ struct Qwen4MoeOffloadSettings {
 };
 
 Qwen4MoeOffloadSettings ParseQwen4MoeOffloadSettings(const std::vector<Config::NamedString>& config_entries);
+
+// The expert placement of a single-GPU target session from the offload settings it was created with: disabled keeps
+// every expert on the GPU, a constrained offload (required/1/on, or an explicit device_expert_bytes) offloads, and an
+// unconstrained "auto" is kAutoOffload because only the CUDA EP knows whether the experts fit.
+Qwen4ExpertPlacement ResolveQwen4SingleGpuExpertPlacement(const Qwen4MoeOffloadSettings& settings) noexcept;
 
 // Offloaded target warmup must stay eager after the first capture pass: CUDA graph replays bypass ORT's per-run warmup
 // control. Live runs reuse the graph ids captured during warmup on their execution thread. Null when offload is disabled,
@@ -1118,8 +1127,13 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   int active_rows_cost_milli_{0};  // Qwen4ActiveVerifyRowsPolicy::param_milli
   int active_rows_rule_mode_{0};   // Qwen4DflashRule: 0 = raw_rate, 1 = cal_rate, 2 = cal_curve
   bool active_rows_inflight_{false};
-  // Cycles that ran with a device-selected verify window since the engine was built: how many, how many computed fewer
-  // than verify_rows_ rows, the selected rows summed, and how many committed fewer tokens than the rows they selected.
+  // Whether the cycle in flight copies its selected row count to stage_host_[16]: only the margin feedback and the
+  // opt-in statistics read it, so the default full-GPU policy (margin 0) queues no extra device-to-host copy.
+  bool active_rows_readback_inflight_{false};
+  // Opt-in (tests): count the cycles below. Enabling it reads back the selected row count of every trimmed cycle.
+  bool active_rows_stats_enabled_{false};
+  // Cycles that ran with a device-selected verify window while the statistics were enabled: how many, how many computed
+  // fewer than verify_rows_ rows, the selected rows summed, and how many committed fewer tokens than they selected.
   struct ActiveVerifyRowsStats {
     size_t cycles{};
     size_t trimmed_cycles{};

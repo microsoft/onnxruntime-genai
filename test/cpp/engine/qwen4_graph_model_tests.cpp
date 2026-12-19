@@ -3719,9 +3719,51 @@ TEST(Qwen4ActiveVerifyRowsPolicyTest, ResolvedPlacementChoosesTheDefaultRuleAndC
   EXPECT_EQ(ResolveQwen4ActiveVerifyRowsPolicy(inputs).rule, Qwen4DflashRule::kRawRate);
 }
 
-TEST(Qwen4ActiveVerifyRowsPolicyTest, PeerSplitAndUnknownPlacementsKeepThePackageRule) {
-  for (const auto placement :
-       {Qwen4ExpertPlacement::kPeer, Qwen4ExpertPlacement::kSplit, Qwen4ExpertPlacement::kUnknown}) {
+TEST(Qwen4ActiveVerifyRowsPolicyTest, SingleGpuPlacementFollowsTheOffloadModeTheSessionWasCreatedWith) {
+  const auto placement = [](const std::vector<Config::NamedString>& entries) {
+    return ResolveQwen4SingleGpuExpertPlacement(ParseQwen4MoeOffloadSettings(entries));
+  };
+  EXPECT_EQ(placement({}), Qwen4ExpertPlacement::kFullGpu);
+  EXPECT_EQ(placement({{"session.moe.offload.mode", "disabled"}}), Qwen4ExpertPlacement::kFullGpu);
+  for (const char* mode : {"required", "1", "on"}) {
+    EXPECT_EQ(placement({{"session.moe.offload.mode", mode}}), Qwen4ExpertPlacement::kOffload) << mode;
+  }
+  // "auto" keeps every expert on the GPU when they fit and offloads otherwise; the CUDA EP decides at session
+  // creation and does not report which, so the placement stays unresolved. An explicit expert budget constrains it.
+  EXPECT_EQ(placement({{"session.moe.offload.mode", "auto"}}), Qwen4ExpertPlacement::kAutoOffload);
+  EXPECT_EQ(placement({{"session.moe.offload.mode", "auto"}, {"session.moe.offload.device_expert_bytes", "auto"}}),
+            Qwen4ExpertPlacement::kAutoOffload);
+  EXPECT_EQ(
+      placement({{"session.moe.offload.mode", "auto"}, {"session.moe.offload.device_expert_bytes", "8589934592"}}),
+      Qwen4ExpertPlacement::kOffload);
+}
+
+// Both outcomes of an unconstrained "auto" offload (every expert resident, or some offloaded) resolve to the same
+// kAutoOffload placement, so neither may take the calibrated full-GPU default: the session keeps the package rule
+// (raw_rate at the offload cost). A session known to keep every expert resident can request the full-GPU rule.
+TEST(Qwen4ActiveVerifyRowsPolicyTest, AutoOffloadKeepsThePackageRuleForEitherOutcome) {
+  for (const bool experts_fit : {true, false}) {
+    SCOPED_TRACE(experts_fit ? "all experts resident" : "experts offloaded");
+    auto inputs = FullGpuActiveRowsInputs();
+    inputs.placement = ResolveQwen4SingleGpuExpertPlacement(
+        ParseQwen4MoeOffloadSettings({{"session.moe.offload.mode", "auto"}}));
+    inputs.package_offload_enabled = true;
+    auto policy = ResolveQwen4ActiveVerifyRowsPolicy(inputs);
+    EXPECT_TRUE(policy.enabled);
+    EXPECT_EQ(policy.rule, Qwen4DflashRule::kRawRate);
+    EXPECT_EQ(policy.param_milli, kQwen4OffloadVerifyRowCostMilli);
+    EXPECT_EQ(policy.margin, 1);
+    inputs.rule = "cal_rate";
+    inputs.row_cost = "0.03";
+    policy = ResolveQwen4ActiveVerifyRowsPolicy(inputs);
+    EXPECT_EQ(policy.rule, Qwen4DflashRule::kCalRate);
+    EXPECT_EQ(policy.param_milli, kQwen4CalibratedFullGpuVerifyRowCostMilli);
+  }
+}
+
+TEST(Qwen4ActiveVerifyRowsPolicyTest, PeerSplitAutoAndUnknownPlacementsKeepThePackageRule) {
+  for (const auto placement : {Qwen4ExpertPlacement::kPeer, Qwen4ExpertPlacement::kSplit,
+                               Qwen4ExpertPlacement::kAutoOffload, Qwen4ExpertPlacement::kUnknown}) {
     SCOPED_TRACE(Qwen4ExpertPlacementName(placement));
     auto inputs = FullGpuActiveRowsInputs();
     inputs.placement = placement;

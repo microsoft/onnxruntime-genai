@@ -75,7 +75,9 @@ struct Qwen4GraphEngineTestPeer {
   static int ActiveVerifyRows(const Qwen4GraphEngine& engine) { return engine.active_verify_rows_; }
   static int RuleMode(const Qwen4GraphEngine& engine) { return engine.active_rows_rule_mode_; }
   static int ParamMilli(const Qwen4GraphEngine& engine) { return engine.active_rows_cost_milli_; }
-  static size_t CommittedLength(const Qwen4GraphEngine& engine) { return engine.ledger_.Length(); }
+  static void EnableActiveRowsStats(Qwen4GraphEngine& engine, bool enabled) {
+    engine.active_rows_stats_enabled_ = enabled;
+  }
 
   // Switches the automatic selector (floor 2, no margin) between requests, or turns it off with std::nullopt, without
   // rebuilding the captured verify graphs.
@@ -706,9 +708,11 @@ TEST_F(Qwen4GraphNativeTest, DflashActiveVerifyRowsTrimTheWindowWithoutChangingT
       tokenizer->Encode("def fibonacci(n):\n    \"\"\"Return the n-th Fibonacci number.\"\"\"\n"),
   };
   constexpr size_t kGenerated = 96;
+  // The device ledger advances by the whole final verify cycle while the Request drops the tail past EOS or the token
+  // limit, so the request's committed sequence is the length every verify width must agree on.
   struct Output {
     std::vector<int32_t> tokens;
-    size_t committed{};
+    int64_t committed{};
   };
   const auto generate = [&](const std::shared_ptr<Engine>& engine, const std::vector<int32_t>& prompt) {
     TurnOptions options;
@@ -728,7 +732,8 @@ TEST_F(Qwen4GraphNativeTest, DflashActiveVerifyRowsTrimTheWindowWithoutChangingT
     }
     EXPECT_FALSE(engine->HasPendingRequests());
     EXPECT_EQ(request->TurnGeneratedTokens(), output.tokens.size());
-    output.committed = Peer::CommittedLength(device);
+    output.committed = request->CommittedSequenceLength();
+    EXPECT_EQ(output.committed, static_cast<int64_t>(prompt.size() + output.tokens.size()));
     request->Close();
     return output;
   };
@@ -744,6 +749,8 @@ TEST_F(Qwen4GraphNativeTest, DflashActiveVerifyRowsTrimTheWindowWithoutChangingT
       {"cal_rate", Qwen4DflashRule::kCalRate, kQwen4CalibratedFullGpuVerifyRowCostMilli},
       {"cal_curve", Qwen4DflashRule::kCalCurve, kQwen4DefaultCurveScaleMilli},
   };
+  // The statistics are opt-in because they read back the selected row count of every cycle.
+  Peer::EnableActiveRowsStats(device, true);
   std::vector<Output> reference;
   {
     auto engine = std::make_shared<Engine>(model);
@@ -776,7 +783,10 @@ TEST_F(Qwen4GraphNativeTest, DflashActiveVerifyRowsTrimTheWindowWithoutChangingT
       EXPECT_GT(after.rejected_cycles - before.rejected_cycles, 0u);
     }
   }
-  // A new Engine leases the drained device again; the trimmed run still matches the untrimmed reference.
+  // A new Engine leases the drained device again; the trimmed run still matches the untrimmed reference. With the
+  // statistics off (the default) and no margin, the cycles queue no selected-row readback and record nothing.
+  Peer::EnableActiveRowsStats(device, false);
+  const auto before_reuse = Peer::ActiveRowsStats(device);
   auto engine = std::make_shared<Engine>(model);
   Peer::UseActiveRows(device, Qwen4DflashRule::kCalRate, kQwen4CalibratedFullGpuVerifyRowCostMilli);
   for (size_t p = 0; p < prompts.size(); ++p) {
@@ -785,6 +795,7 @@ TEST_F(Qwen4GraphNativeTest, DflashActiveVerifyRowsTrimTheWindowWithoutChangingT
     EXPECT_EQ(output.tokens, reference[p].tokens);
     EXPECT_EQ(output.committed, reference[p].committed);
   }
+  EXPECT_EQ(Peer::ActiveRowsStats(device).cycles, before_reuse.cycles);
 }
 }  // namespace
 }  // namespace Generators::test

@@ -1643,6 +1643,7 @@ void Qwen4GraphEngine::ConfigureActiveVerifyRows() {
   active_rows_floor_ = 0;
   active_rows_margin_ = 0;
   active_rows_inflight_ = false;
+  active_rows_readback_inflight_ = false;
   Qwen4ActiveVerifyRowsInputs inputs;
   inputs.placement = model_.expert_placement_;
   inputs.package_offload_enabled =
@@ -4170,10 +4171,11 @@ void Qwen4GraphEngine::EnqueueFold() {
   if (force_reject_) ForceRejectDraft();
   ledger_.RequireRoom(verify_rows_, "the next verify step");
   EnsureStoreKvCapacity(ledger_.Length() + static_cast<size_t>(verify_rows_) + 16);
-  if (active_rows_inflight_) {
-    // Capture the final selected row count (after dflash_select and any suffix-draft override) before RunTarget
-    // publishes the cycle record so WaitCycleSlot reads the actual selected count without an extra sync stall. The
-    // margin feedback uses it, and the active-row statistics record every trimmed window.
+  // Capture the final selected row count (after dflash_select and any suffix-draft override) before RunTarget publishes
+  // the cycle record so WaitCycleSlot reads the actual selected count without an extra sync stall. Only the margin
+  // feedback and the opt-in statistics need it; without them the cycle queues no extra copy.
+  active_rows_readback_inflight_ = active_rows_inflight_ && (active_rows_margin_ > 0 || active_rows_stats_enabled_);
+  if (active_rows_readback_inflight_) {
     plane_.Check(plane_.memcpy_d2h(stage_host_ + 16,
                                    ctl_.data() + sizeof(int64_t) * QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD,
                                    sizeof(int64_t), stream_),
@@ -4649,8 +4651,9 @@ Qwen4CycleRecord Qwen4GraphEngine::WaitCycleSlot(int slot_idx) {
     }
   }
   std::atomic_thread_fence(std::memory_order_acquire);
-  const bool had_active_rows = (slot_idx == 0) && active_rows_inflight_;
+  const bool had_active_rows = (slot_idx == 0) && active_rows_readback_inflight_;
   const int64_t selected_raw = had_active_rows ? *static_cast<volatile const int64_t*>(stage_host_ + 16) : 0;
+  if (slot_idx == 0) active_rows_readback_inflight_ = false;
   if (slot_idx == 0 && !plane_.dflash_select_req) ClearActiveVerifyRowsAsync();
   Qwen4CycleRecord result;
   const uint64_t raw1 = static_cast<uint64_t>(record[1]);
@@ -4681,7 +4684,7 @@ Qwen4CycleRecord Qwen4GraphEngine::WaitCycleSlot(int slot_idx) {
     result.pred7 = static_cast<int64_t>(static_cast<int32_t>(raw5 >> 32));
   }
   if (status != 0) CheckDeviceStatus("decode", slot_inflight_dirs_[slot_idx]);
-  if (had_active_rows) {
+  if (had_active_rows && active_rows_stats_enabled_) {
     const int selected_rows =
         (selected_raw >= 2 && selected_raw <= verify_rows_) ? static_cast<int>(selected_raw) : verify_rows_;
     ++active_rows_stats_.cycles;
@@ -5325,6 +5328,11 @@ Qwen4MoeOffloadSettings ParseQwen4MoeOffloadSettings(const std::vector<Config::N
   return settings;
 }
 
+Qwen4ExpertPlacement ResolveQwen4SingleGpuExpertPlacement(const Qwen4MoeOffloadSettings& settings) noexcept {
+  if (!settings.enabled) return Qwen4ExpertPlacement::kFullGpu;
+  return settings.constrained ? Qwen4ExpertPlacement::kOffload : Qwen4ExpertPlacement::kAutoOffload;
+}
+
 std::unique_ptr<OrtRunOptions> CreateQwen4OffloadWarmupRunOptions(const Qwen4MoeOffloadSettings& settings) {
   if (!settings.enabled) return nullptr;
   auto options = OrtRunOptions::Create();
@@ -5507,6 +5515,8 @@ const char* Qwen4ExpertPlacementName(Qwen4ExpertPlacement placement) noexcept {
       return "full_gpu";
     case Qwen4ExpertPlacement::kOffload:
       return "offload";
+    case Qwen4ExpertPlacement::kAutoOffload:
+      return "auto_offload";
     case Qwen4ExpertPlacement::kPeer:
       return "peer";
     case Qwen4ExpertPlacement::kSplit:
@@ -5621,8 +5631,8 @@ Qwen4ActiveVerifyRowsPolicy ResolveQwen4ActiveVerifyRowsPolicy(const Qwen4Active
     margin = 2;
   }
 
-  // Only a resolved single-GPU placement decides from the session it built. Peer, split and unknown layouts keep the
-  // package-configured offload choice until their trimming is qualified.
+  // Only a resolved single-GPU placement decides from the session it built. Peer, split, unresolved auto offload and
+  // unknown layouts keep the package-configured offload choice until their trimming is qualified.
   const bool resolved = inputs.placement == Qwen4ExpertPlacement::kFullGpu ||
                         inputs.placement == Qwen4ExpertPlacement::kOffload;
   const bool offload = resolved ? inputs.placement == Qwen4ExpertPlacement::kOffload : inputs.package_offload_enabled;
@@ -6663,7 +6673,7 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
 
   std::vector<Qwen4GpuDeviceSpec> visible_gpus;
   // A peer or pipeline layout below enables offload on the target session even when the package disables it.
-  expert_placement_ = moe_offload.enabled ? Qwen4ExpertPlacement::kOffload : Qwen4ExpertPlacement::kFullGpu;
+  expert_placement_ = ResolveQwen4SingleGpuExpertPlacement(moe_offload);
   if (multi_gpu_layout.pipeline || !multi_gpu_layout.parallel.empty()) visible_gpus = EnumerateQwen4Gpus(*plane_);
   const auto& dual_pair = multi_gpu_layout.pipeline;
   const auto& par_devs = multi_gpu_layout.parallel;
