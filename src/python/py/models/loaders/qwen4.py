@@ -5,11 +5,92 @@ from types import SimpleNamespace
 
 import torch
 
-from .base import TensorModule
+try:
+    from quantization.cuda_quantizer import CudaQuantizer
+except ImportError:
+    from ..quantization.cuda_quantizer import CudaQuantizer
+
+from .base import QuantizedExperts, TensorModule
 from .engram import Qwen4EngramLoader
 from .modelopt import ModeloptModel
 from .mtp import Qwen4MTPLoader
 from .vision import Qwen4VisionLoader
+
+
+def unpack_block_fp8(projection):
+    rows, cols = projection.weight.shape
+    scales = projection.weight_scale_inv.float().repeat_interleave(128, 0)[:rows]
+    scales = scales.repeat_interleave(128, 1)[:, :cols]
+    return projection.weight.float() * scales
+
+
+def pack_fp8_experts_int4(experts, num_experts, block_size, scale_dtype=torch.float16):
+    f32_eps = torch.finfo(torch.float32).eps
+    smallest_subnormal = float(
+        torch.nextafter(torch.tensor(0.0, dtype=scale_dtype), torch.tensor(1.0, dtype=scale_dtype)).item()
+    )
+    min_scale = max(smallest_subnormal, torch.finfo(torch.float32).tiny)
+
+    def pack(weight):
+        if weight.shape[-1] % block_size:
+            raise ValueError("Qwen4 expert input width must be divisible by the INT4 block size.")
+        if not torch.isfinite(weight).all():
+            raise ValueError("Qwen4 expert weights must be finite.")
+        qweight, scale = CudaQuantizer.matmulnbits_blockwise_quantize(weight, 4, block_size, abs_scales=False)
+        n, k = weight.shape
+        num_blocks = k // block_size
+        blocked = weight.reshape(n, num_blocks, block_size)
+        # Preserve small nonzero blocks whose signed scale is representable in `scale_dtype`
+        # even though `CudaQuantizer` clamps scales below `f32_eps` (~1.19e-7).
+        small_mask = (scale == f32_eps) & (blocked.abs().amax(dim=2) > 0)
+        if small_mask.any():
+            small_blocks = blocked[small_mask]
+            argmax = small_blocks.abs().argmax(dim=1, keepdim=True)
+            signed_max = small_blocks.gather(1, argmax).squeeze(1)
+            raw_scale = signed_max / -8.0
+            eff_scale = torch.where(
+                raw_scale.abs() < min_scale,
+                torch.copysign(torch.full_like(raw_scale, min_scale), raw_scale),
+                raw_scale,
+            ).to(scale_dtype)
+            eff_f32 = eff_scale.float()
+            quantized = (
+                torch.round(small_blocks / eff_f32.unsqueeze(1)).clamp(-8, 7).to(torch.int16) + 8
+            ).to(torch.uint8)
+            packed_small = (quantized[:, 0::2] & 0xF) | ((quantized[:, 1::2] & 0xF) << 4)
+            qweight = qweight.reshape(n, num_blocks, block_size // 2)
+            qweight[small_mask] = packed_small
+            qweight = qweight.reshape(n, -1)
+            scale = scale.clone()
+            scale[small_mask] = eff_f32
+        cast_scale = scale.to(scale_dtype)
+        if not torch.isfinite(cast_scale).all():
+            max_scale = float(scale.abs().max().item())
+            raise ValueError(
+                f"Qwen4 expert INT4 block scale overflows {scale_dtype} (max |scale|={max_scale:g})."
+            )
+        return qweight, cast_scale
+
+    gate_up_weights, gate_up_scales, down_weights, down_scales = [], [], [], []
+    for index in range(num_experts):
+        expert = getattr(experts, str(index))
+        gate, up = (unpack_block_fp8(proj) for proj in (expert.gate_proj, expert.up_proj))
+        gate_up = torch.stack((gate, up), dim=1).flatten(0, 1)
+        weight, scale = pack(gate_up)
+        gate_up_weights.append(weight)
+        gate_up_scales.append(scale)
+        weight, scale = pack(unpack_block_fp8(expert.down_proj))
+        down_weights.append(weight)
+        down_scales.append(scale)
+    packed = QuantizedExperts()
+    packed.quant_type = "int"
+    packed.block_size = block_size
+    packed.weights_prepacked = 0
+    packed.gate_up_qweight = torch.stack(gate_up_weights)
+    packed.gate_up_scales = torch.stack(gate_up_scales)
+    packed.down_qweight = torch.stack(down_weights)
+    packed.down_scales = torch.stack(down_scales)
+    return packed
 
 
 class Qwen4ModeloptModel(Qwen4EngramLoader, Qwen4MTPLoader, Qwen4VisionLoader, ModeloptModel):
@@ -113,6 +194,14 @@ class Qwen4ModeloptModel(Qwen4EngramLoader, Qwen4MTPLoader, Qwen4VisionLoader, M
             if result.weight.ndim == 2:
                 result.out_features = result.weight.shape[0]
                 result.in_features = result.weight.shape[1]
+            if (
+                self.quant_type == "fp8"
+                and result.weight.dtype == torch.float8_e4m3fn
+                and getattr(result, "weight_scale_inv", None) is not None
+            ):
+                self.validate_fp8_blocks(result)
+                result.quant_type = "fp8_block"
+                result.can_reuse_as_embedding = False
             return result
 
         return convert(root)

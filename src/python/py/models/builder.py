@@ -146,11 +146,20 @@ def get_hf_details(model_name, input_path, cache_dir, extra_options):
         if config is None:
             config = LFM2AudioModel.load_config(hf_name, token=hf_token, **extra_kwargs)
         if config is None:
+            config = Qwen4ExpModel.load_config(hf_name, token=hf_token, **extra_kwargs)
+        if config is None:
             raise
     tokenizer_name = model_specific_hf.get("tokenizer", hf_name)
     tokenizer_builders = {"florence2": Florence2Model}
     tokenizer_builder = tokenizer_builders.get(getattr(config, "model_type", None), Model)
-    tokenizer = tokenizer_builder.load_tokenizer(tokenizer_name, extra_options, token=hf_token, **extra_kwargs)
+    try:
+        tokenizer = tokenizer_builder.load_tokenizer(tokenizer_name, extra_options, token=hf_token, **extra_kwargs)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        compat_dir = os.path.join(hf_name, "tokenizer-compat")
+        if model_specific_hf.get("tokenizer") or not os.path.isdir(compat_dir):
+            raise
+        tokenizer_name = compat_dir
+        tokenizer = tokenizer_builder.load_tokenizer(tokenizer_name, extra_options, token=hf_token, **extra_kwargs)
     add_special_token_ids(config, tokenizer)
     if extra_options.get("adapter_path", False):
         from peft import PeftConfig
@@ -172,6 +181,7 @@ def get_hf_details(model_name, input_path, cache_dir, extra_options):
     hf_details = {
         "extra_kwargs": extra_kwargs,
         "hf_name": hf_name,
+        "tokenizer_name": tokenizer_name,
         "hf_config": config,
         "input_path": input_path,
     }
@@ -741,6 +751,9 @@ def create_model(
         raise Exception("Hugging Face details not found in extra_options. Please call `parse_extra_options` before `create_model`.")
     extra_kwargs = hf_details.pop("extra_kwargs")
     hf_name = hf_details.pop("hf_name")
+    tokenizer_name = hf_details.pop("tokenizer_name", hf_name)
+    if tokenizer_name != hf_name:
+        extra_options.setdefault("tokenizer_name_or_path", tokenizer_name)
     config = hf_details.pop("hf_config")
     # Local path from `get_hf_details`, after any URI resolution
     input_path = hf_details.pop("input_path", input_path)
@@ -909,7 +922,7 @@ def create_model(
             onnx_model.model_type = "qwen3_5_moe_text"
         else:
             onnx_model.model_type = "qwen3_5_moe"
-    elif config.architectures[0] == "Qwen4ExpForConditionalGeneration":
+    elif config.architectures[0] in {"Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration"}:
         onnx_model = Qwen4ExpModel(config, io_dtype, onnx_dtype, execution_provider, cache_dir, extra_options)
     elif config.architectures[0] == "SmolLM3ForCausalLM":
         onnx_model = SmolLM3Model(config, io_dtype, onnx_dtype, execution_provider, cache_dir, extra_options)

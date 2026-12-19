@@ -2,12 +2,17 @@
 # Licensed under the MIT License
 
 import copy
+import os
+import tempfile
 
 import onnx_ir as ir
 import torch
+from loaders.base import TensorModule
 from loaders.engram import EngramWeights
+from loaders.qwen4 import pack_fp8_experts_int4, unpack_block_fp8
 
 from ..base import Model
+from ..expansions.standard import Standard
 from ..qwen3_5.text import Qwen35MoETextModel
 
 
@@ -16,7 +21,59 @@ class Qwen4ExpTextModel(Qwen35MoETextModel):
 
     get_engram_pad_id = EngramWeights.get_engram_pad_id
 
+    def stage_compact_experts(self, layer_id):
+        if not hasattr(self, "expert_storage"):
+            self._created_expert_cache_dir = bool(self.cache_dir) and not os.path.exists(self.cache_dir)
+            if self.cache_dir:
+                os.makedirs(self.cache_dir, exist_ok=True)
+            self.expert_storage = tempfile.TemporaryDirectory(dir=self.cache_dir or None)
+        directory = self.expert_storage.name
+        filename = "packed-experts.bin"
+        names = self.make_moe_expert_names(layer_id)
+        with open(os.path.join(directory, filename), "ab") as stream:
+            for key in ("gate_up_weight", "gate_up_scales", "down_weight", "down_scales"):
+                value = self.model.graph.initializers[names[key]]
+                tensor = value.const_value
+                offset = stream.tell()
+                tensor.tofile(stream)
+                value.const_value = ir.ExternalTensor(
+                    filename,
+                    offset,
+                    stream.tell() - offset,
+                    tensor.dtype,
+                    shape=tensor.shape,
+                    name=tensor.name,
+                    base_dir=directory,
+                )
+
+    def to_nbits(self):
+        model = super().to_nbits()
+        if hasattr(self, "expert_storage"):
+            # The ModelProto round trip preserves external offsets, not their staging directory.
+            ir.external_data.set_base_dir(model.graph, self.expert_storage.name)
+        return model
+
+    def cleanup_expert_storage(self):
+        storage = getattr(self, "expert_storage", None)
+        if storage is not None:
+            storage.cleanup()
+            del self.expert_storage
+            if (
+                getattr(self, "_created_expert_cache_dir", False)
+                and self.cache_dir
+                and os.path.isdir(self.cache_dir)
+                and not os.listdir(self.cache_dir)
+            ):
+                os.rmdir(self.cache_dir)
+            self._created_expert_cache_dir = False
+
+    def save_model(self, out_dir):
+        super().save_model(out_dir)
+        self.cleanup_expert_storage()
+
     def make_ple(self, layer_id, ple, root_input):
+        if getattr(self, "compact_fp8_export", False):
+            self.engram_weights = ple
         if self.use_paged_attention:
             return self.make_paged_ple(layer_id, ple, root_input)
         return self.make_non_paged_ple(layer_id, ple, root_input)
@@ -177,6 +234,17 @@ class Qwen4ExpTextModel(Qwen35MoETextModel):
     def make_shared_expert(self, layer_id, shared_expert, shared_expert_gate, root_input):
         return super().make_shared_expert(layer_id, shared_expert, shared_expert_gate, root_input)
 
+    def make_ep_expansions_init(self):
+        super().make_ep_expansions_init()
+        if getattr(self, "compact_fp8_export", False):
+            for name in (
+                "make_branchwise_rms_norm",
+                "make_scaled_silu",
+                "make_hyper_connection_pre_mix",
+                "make_hyper_connection_post_mix",
+            ):
+                setattr(self, name, getattr(Standard, name).__get__(self, self.__class__))
+
     def __init__(self, config, io_dtype, onnx_dtype, ep, cache_dir, extra_options):
         extra_options = copy.deepcopy(extra_options)
         text_only = extra_options.get("text_only", False)
@@ -187,6 +255,18 @@ class Qwen4ExpTextModel(Qwen35MoETextModel):
             config.ple_layer_ids or "indexed_attention" in self.layer_types
         ):
             raise ValueError("deferred_state_update does not support Qwen4 PLE or indexer state")
+        self.compact_fp8_export = (
+            text_only and ep == "webgpu" and self.quant_type == "fp8" and self.onnx_dtype == ir.DataType.INT4
+        )
+        if self.compact_fp8_export:
+            if self.quant_config.moe.type != "int4" or self.quant_config.moe.block_size not in (32, 64, 128):
+                raise ValueError("Portable Qwen4 FP8-to-INT4 export requires INT4 MoE with block_size 32, 64, or 128.")
+            if self.quant_attrs["use_qdq"]:
+                raise ValueError(
+                    "Portable Qwen4 FP8-to-INT4 export does not support use_qdq=True; use the default MatMulNBits format."
+                )
+            self.quant_attrs["stream_qwen4_engram"] = True
+            self.make_ep_expansions_init()
         if not hasattr(self, "context_length_attrs"):
             self.context_length_attrs = {"state_window": 0, "state_window_dims": []}
         self.use_cpu_embedding_gather = False
@@ -492,6 +572,8 @@ class Qwen4ExpTextModel(Qwen35MoETextModel):
         mixed, residual, injection = self.make_hyper_connection_mix(
             layer_id, layer.attn_hyper_connection, hyper_states, "attn"
         )
+        if layer_id in getattr(self, "aux_hidden_state_layers", ()):
+            self.aux_hidden_state_taps[layer_id] = (mixed, self.values[mixed].dtype)
         attention = self.get_attn_module(layer_id, layer)
         if self.layer_types[layer_id] == "linear_attention":
             self.make_qwen_gated_delta_net(layer_id, attention, mixed)
@@ -793,19 +875,33 @@ class Qwen4ExpTextModel(Qwen35MoETextModel):
     def make_hyper_connection_down_inject_proj(self, basename, hyper_connection, root_input, token_shape):
         down = hyper_connection.input_mix_weight_down
         inject = hyper_connection.block_inject_weight
-        if any(
-            hasattr(projection, "qweight") or getattr(projection, "quant_type", "none") != "none"
-            for projection in (down, inject)
-        ):
+        down_name = f"{basename}/input_mix_weight_down/MatMul"
+        inject_name = f"{basename}/block_inject_weight/MatMul"
+        quant_types = {getattr(projection, "quant_type", "none") for projection in (down, inject)}
+        if any(hasattr(projection, "qweight") for projection in (down, inject)) or not quant_types <= {
+            "none",
+            "fp8_block",
+        }:
             raise ValueError("Input-mix-down and block-inject must use dense weights before graph quantization.")
+        if "fp8_block" in quant_types:
+            if not getattr(self, "compact_fp8_export", False):
+                return (
+                    self.make_matmul(down, down_name, root_input),
+                    self.make_matmul(inject, inject_name, root_input),
+                )
+            down_weight = unpack_block_fp8(down) if getattr(down, "quant_type", "none") == "fp8_block" else down.weight
+            inject_weight = (
+                unpack_block_fp8(inject) if getattr(inject, "quant_type", "none") == "fp8_block" else inject.weight
+            )
+            packed_weight = torch.cat([down_weight.float(), inject_weight.float()], dim=0)
+        else:
+            packed_weight = torch.cat([down.weight, inject.weight], dim=0)
 
         class PackedDownInject:
-            weight = torch.cat([down.weight, inject.weight], dim=0)
+            weight = packed_weight
 
         packed_name = f"{basename}/input_mix_down_block_inject/MatMul"
         packed_matmul = self.make_matmul(PackedDownInject(), packed_name, root_input)
-        down_name = f"{basename}/input_mix_weight_down/MatMul"
-        inject_name = f"{basename}/block_inject_weight/MatMul"
         down_size = down.out_features
         inject_size = inject.out_features
         self.make_split(
@@ -1250,9 +1346,47 @@ class Qwen4ExpTextModel(Qwen35MoETextModel):
             )
         return outputs
 
+    def make_matmul_quantized(self, matmul, basename, root_input, **kwargs):
+        if matmul.quant_type != "fp8_block":
+            return super().make_matmul_quantized(matmul, basename, root_input, **kwargs)
+        if getattr(self, "compact_fp8_export", False):
+            dense = TensorModule(unpack_block_fp8(matmul), matmul.bias)
+            return self.make_matmul_op(dense, basename, root_input, **kwargs)
+        out_features, in_features = int(matmul.weight.shape[0]), int(matmul.weight.shape[1])
+        expected_scale_shape = ((out_features + 127) // 128, (in_features + 127) // 128)
+        scale_inv = getattr(matmul, "weight_scale_inv", None)
+        if scale_inv is None or tuple(scale_inv.shape) != expected_scale_shape:
+            raise ValueError(
+                f"FP8 block scale for '{basename}' has shape "
+                f"{None if scale_inv is None else tuple(scale_inv.shape)}, "
+                f"expected {list(expected_scale_shape)}."
+            )
+        expanded = scale_inv.float().repeat_interleave(128, 0)[:out_features]
+        kwargs.setdefault("block_size", 128)
+        return self.make_matmul_block_quantized_fp8_weight(
+            basename, root_input, matmul.weight, expanded, None, **kwargs
+        )
+
+    def make_compact_experts(self, experts):
+        scale_dtype = {
+            ir.DataType.FLOAT: torch.float32,
+            ir.DataType.BFLOAT16: torch.bfloat16,
+            ir.DataType.FLOAT16: torch.float16,
+        }.get(getattr(self, "io_dtype", ir.DataType.FLOAT16), torch.float16)
+        return pack_fp8_experts_int4(
+            experts,
+            self.moe_attrs["num_experts"],
+            self.quant_config.moe.block_size,
+            scale_dtype=scale_dtype,
+        )
+
     def make_moe_preprocessing(self, layer_id, moe, root_input):
         if getattr(moe.experts, "quant_type", None) != "fp8_block":
             return super().make_moe_preprocessing(layer_id, moe, root_input)
+        if getattr(self, "compact_fp8_export", False):
+            self.make_moe_expert_initializers(layer_id, self.make_compact_experts(moe.experts))
+            self.stage_compact_experts(layer_id)
+            return
         if self.ep not in {"cuda", "webgpu"}:
             raise ValueError("Native block-FP8 Qwen3.8 experts require the CUDA or WebGPU execution provider.")
         self.moe_attrs.update(
@@ -1288,6 +1422,8 @@ class Qwen4ExpTextModel(Qwen35MoETextModel):
         if self.moe_attrs.get("quant_type") == "fp8" and self.moe_attrs.get("block_size", 0) > 0:
             for name in ("gate_up_weight", "gate_up_scales"):
                 names[name] = names[name].replace("gate_up_proj", "gate_proj")
+            names["gate_up_bias"] = names["down_bias"] = ""
+        if getattr(self, "compact_fp8_export", False):
             names["gate_up_bias"] = names["down_bias"] = ""
         return names
 
@@ -1443,7 +1579,9 @@ class Qwen4ExpTextModel(Qwen35MoETextModel):
             **{
                 "state_update_capacity": state_update_capacity,
                 "state_update_capture_count": self.input_names["state_update.capture_count"],
-                "state_update_active": self.input_names["state_update.active"],
+                "state_update_active": (
+                    None if getattr(self, "compact_fp8_export", False) else self.input_names["state_update.active"]
+                ),
                 "state_update_value": self.output_names["state_update.ple_conv_value"][layer_id],
                 "state_update_value_shape": self.output_shapes["state_update.ple_conv_value"],
             }

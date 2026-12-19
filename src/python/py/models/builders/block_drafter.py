@@ -569,34 +569,89 @@ class BlockDrafterBuilder(Model):
         name = "/lm_head/MatMul"
         output = self.out(name)
         if weight.dtype == torch.float8_e4m3fn:
-            # A prequantized head wins over any requested weight precision, for the target as
-            # well as here. Quantizing this one to `--precision` instead would leave the drafter
-            # proposing tokens scored by a head the target never verifies with.
-            if self.lm_head_quant is not None:
-                print(
-                    "The target's LM head is prequantized FP8, which overrides the requested weight "
-                    "precision, so the block drafter shares that head instead of quantizing its own."
+            target_inits = self.target_model.graph.initializers if self.target_model is not None else {}
+            target_native_fp8 = "lm_head.MatMul.fp8_weight" in target_inits
+            target_adopted = (
+                self.lm_head_quant is not None
+                and self.lm_head_quant.get("adopt_target", False)
+                and self.target_model is not None
+                and not target_native_fp8
+                and (
+                    (
+                        f"lm_head.MatMul.weight_Q{self.lm_head_quant['bits']}" in target_inits
+                        and "lm_head.MatMul.weight_scales" in target_inits
+                    )
+                    or "lm_head.MatMul.weight" in target_inits
                 )
-                self.lm_head_quant = None
-            weight_scale = self.weights.get("lm_head.weight_scale")
-            if weight_scale is None:
-                raise ValueError("FP8 LM head weight is missing 'lm_head.weight_scale'.")
-            scale = Model.prepare_matmul_block_quantized_scales(weight_scale, self.vocab_size, 1)
-            if scale is None:
-                raise ValueError(
-                    f"FP8 LM head weight scale has shape {tuple(weight_scale.shape)}, "
-                    f"expected a scalar or [{self.vocab_size}, 1]."
-                )
-            self.make_initializer(weight.contiguous(), "lm_head.MatMul.fp8_weight")
-            self.make_initializer(scale, "lm_head.MatMul.fp8_weight_scale", to=ir.DataType.FLOAT)
-            self.make_node(
-                "MatMulBlockQuantizedFp8Weight",
-                [root, "lm_head.MatMul.fp8_weight", "lm_head.MatMul.fp8_weight_scale"],
-                [output],
-                name=name,
-                domain="com.microsoft",
-                block_size=int(weight.shape[1]),
             )
+            if target_adopted:
+                self.make_lm_head_adopted(name, root, output)
+            elif "lm_head.weight_scale_inv" in self.weights:
+                scale_inv = self.weights["lm_head.weight_scale_inv"]
+                block_count = (self.hidden_size + 127) // 128
+                expected_scale_shape = ((self.vocab_size + 127) // 128, block_count)
+                if tuple(scale_inv.shape) != expected_scale_shape:
+                    raise ValueError(
+                        f"FP8 LM head block scale has shape {tuple(scale_inv.shape)}, "
+                        f"expected {list(expected_scale_shape)}."
+                    )
+                if target_native_fp8 and self.lm_head_quant is not None:
+                    print(
+                        "The target's LM head is prequantized FP8, which overrides the requested weight "
+                        "precision, so the block drafter shares that head instead of quantizing its own."
+                    )
+                    self.lm_head_quant = None
+                if self.lm_head_quant is not None:
+                    scales = scale_inv.float().repeat_interleave(128, 0)[: self.vocab_size]
+                    scales = scales.repeat_interleave(128, 1)[:, : self.hidden_size]
+                    self.make_lm_head_nbits(name, root, output, weight.float() * scales)
+                else:
+                    expanded = scale_inv.float().repeat_interleave(128, 0)[: self.vocab_size]
+                    scale = Model.prepare_matmul_block_quantized_scales(expanded, self.vocab_size, block_count)
+                    if scale is None:
+                        raise ValueError(
+                            f"FP8 LM head block scale has shape {tuple(scale_inv.shape)}, "
+                            f"expected {list(expected_scale_shape)}."
+                        )
+                    self.make_initializer(weight.contiguous(), "lm_head.MatMul.fp8_weight")
+                    self.make_initializer(scale, "lm_head.MatMul.fp8_weight_scale", to=ir.DataType.FLOAT)
+                    self.make_node(
+                        "MatMulBlockQuantizedFp8Weight",
+                        [root, "lm_head.MatMul.fp8_weight", "lm_head.MatMul.fp8_weight_scale"],
+                        [output],
+                        name=name,
+                        domain="com.microsoft",
+                        block_size=128,
+                    )
+            else:
+                # A prequantized head wins over any requested weight precision, for the target as
+                # well as here. Quantizing this one to `--precision` instead would leave the drafter
+                # proposing tokens scored by a head the target never verifies with.
+                if self.lm_head_quant is not None:
+                    print(
+                        "The target's LM head is prequantized FP8, which overrides the requested weight "
+                        "precision, so the block drafter shares that head instead of quantizing its own."
+                    )
+                    self.lm_head_quant = None
+                weight_scale = self.weights.get("lm_head.weight_scale")
+                if weight_scale is None:
+                    raise ValueError("FP8 LM head weight is missing 'lm_head.weight_scale'.")
+                scale = Model.prepare_matmul_block_quantized_scales(weight_scale, self.vocab_size, 1)
+                if scale is None:
+                    raise ValueError(
+                        f"FP8 LM head weight scale has shape {tuple(weight_scale.shape)}, "
+                        f"expected a scalar or [{self.vocab_size}, 1]."
+                    )
+                self.make_initializer(weight.contiguous(), "lm_head.MatMul.fp8_weight")
+                self.make_initializer(scale, "lm_head.MatMul.fp8_weight_scale", to=ir.DataType.FLOAT)
+                self.make_node(
+                    "MatMulBlockQuantizedFp8Weight",
+                    [root, "lm_head.MatMul.fp8_weight", "lm_head.MatMul.fp8_weight_scale"],
+                    [output],
+                    name=name,
+                    domain="com.microsoft",
+                    block_size=int(weight.shape[1]),
+                )
         elif self.lm_head_quant is None:
             self.make_initializer(weight.T, "lm_head.MatMul.weight", to=self.external_dtype)
             self.make_node("MatMul", [root, "lm_head.MatMul.weight"], [output], name=name)

@@ -10,7 +10,6 @@ from builder_config import serialize_genai_config
 from loaders.vision import load_qwen35_visual
 
 from ..mtp import MTPModel
-from ..qwen4.vision import Qwen4ExpVisionModel, save_image_processor
 from .mtp import Qwen35DenseMTPModel, Qwen35MTPModel
 from .text import Qwen35MoETextModel, Qwen35TextModel
 
@@ -170,6 +169,8 @@ class Qwen35MoEModel(MTPModel):
                 )
         self.decoder.make_model(input_path)
         if self.is_packed_vision():
+            from ..qwen4.vision import Qwen4ExpVisionModel  # noqa: PLC0415
+
             visual = load_qwen35_visual(
                 self.decoder.resolve_transformers_class("Qwen3_5VisionModel"),
                 self.vision_config,
@@ -299,6 +300,8 @@ class Qwen35MoEModel(MTPModel):
     def save_processing(self, model_name_or_path, extra_kwargs, out_dir):
         self.decoder.save_processing(model_name_or_path, extra_kwargs, out_dir)
         if self.is_packed_vision():
+            from ..qwen4.vision import save_image_processor  # noqa: PLC0415
+
             save_image_processor(model_name_or_path, extra_kwargs, out_dir, self.hf_token)
 
     def require_specforge_aux_taps(self, target_layer_ids, drafter_name):
