@@ -17,7 +17,9 @@ references them as external data.
 Packages that configure vision, speech or encoder components are rejected before any output is written. The
 drafter uses the target's configured auxiliary output binding and ``engine.dynamic_batching.block_size``.
 The discrete-only batch-4 tier is rejected if it would narrow a tier without a device-type restriction or
-replace an existing tier's decoder, session options, or other non-tuning settings.
+replace an existing tier's decoder, session options, or other non-tuning settings. Final profile layouts
+are checked before staging. Each completed package is published by renaming its sibling staging directory;
+an existing package is restored if that directory cannot be installed.
 
 One drafter is exported per activation dtype of the configured decoders (``ubtree.onnx`` for the base decoder,
 ``ubtree_<dtype>.onnx`` for another), each adopting its paired decoder's LM head (INT4 ``MatMulNBits`` or EXL3
@@ -37,6 +39,7 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
+from itertools import combinations
 from pathlib import Path, PurePosixPath
 
 import numpy as np
@@ -55,7 +58,7 @@ if str(GENAI_PY_MODELS) not in sys.path:
 from builders.base import tree_parent_ids_input_positions  # noqa: E402
 from builders.ubtree import UBTreeBuilder  # noqa: E402
 from loaders.component import ComponentModelLoader  # noqa: E402
-from qwen4.package_paths import reject_output_overlap  # noqa: E402
+from qwen4.package_paths import make_staging_dir, publish_staged_dir, reject_output_overlap  # noqa: E402
 
 STATE_UPDATE_CAPACITY = 32
 # Qwen3.8-27B / MSR-Code-1: 16 full-attention layers and 48 linear-attention layers.
@@ -433,7 +436,10 @@ def inspect_target_package(src: Path) -> TargetPackage:
         package_file(src, name, name)
     decoders = configured_graphs(cfg, "decoder", "model.onnx")
     if not cfg["model"].get("embedding", {}).get("filename"):
-        raise ValueError(f"{src}: UBTree requires model.embedding.filename for the shared token embedding")
+        raise ValueError(
+            f"{src}: UBTree requires model.embedding.filename for the shared token embedding; "
+            "for the CUDA INT4 builder export, add text_only=true exclude_embeds=true exclude_mtp=true"
+        )
     embeddings = configured_graphs(cfg, "embedding", None)
     aux_name = cfg["model"]["decoder"].get("outputs", {}).get("aux_hidden_states", "aux_hidden_states")
     decoder_dtypes = {}
@@ -583,6 +589,72 @@ def insert_memory_tier(profiles: list[dict], profile: dict, base_config: dict) -
     profiles.append(profile)
 
 
+def validate_profile_layout(profiles: list[dict]) -> None:
+    """Check final profile IDs and eligibility intervals using GenAI's runtime matching rules."""
+    ranges = {}
+    limit = 2**53 - 1
+    memory_fields = {
+        "minimum_total_device_memory_bytes",
+        "maximum_total_device_memory_bytes",
+        "minimum_free_device_memory_bytes",
+        "maximum_free_device_memory_bytes",
+        "minimum_effective_host_memory_bytes",
+        "maximum_effective_host_memory_bytes",
+        "minimum_available_host_memory_bytes",
+    }
+    for profile in profiles:
+        profile_id = profile.get("id")
+        if not isinstance(profile_id, str) or not profile_id:
+            raise ValueError("runtime profile id must be a non-empty string")
+        if profile_id in ranges:
+            raise ValueError(f"duplicate runtime profile id: {profile_id!r}")
+        eligibility = profile.get("eligibility", {})
+        integrated = eligibility.get("is_integrated", eligibility.get("is_integrated_device"))
+        for key, value in eligibility.items():
+            if key in ("is_integrated", "is_integrated_device"):
+                if not isinstance(value, bool) or value != integrated:
+                    raise ValueError(f"runtime profile {profile_id!r} has invalid device type eligibility")
+            elif key not in memory_fields:
+                raise ValueError(f"runtime profile {profile_id!r} has unknown eligibility field {key!r}")
+            elif not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= limit:
+                raise ValueError(f"runtime profile {profile_id!r}: {key} must be an exact non-negative integer")
+        if "minimum_total_device_memory_bytes" not in eligibility:
+            raise ValueError(f"runtime profile {profile_id!r} is missing minimum_total_device_memory_bytes")
+        overlay = profile["overlay"]
+        if not any(
+            (
+                *overlay.get("model", {}).values(),
+                overlay.get("engine", {}).get("dynamic_batching"),
+                overlay.get("search"),
+                overlay.get("speculative"),
+            )
+        ):
+            raise ValueError(f"runtime profile {profile_id!r} does not contain any overlay fields")
+        total_min, total_max = (
+            eligibility["minimum_total_device_memory_bytes"],
+            eligibility.get("maximum_total_device_memory_bytes", limit),
+        )
+        free_min, free_max = (
+            eligibility.get("minimum_free_device_memory_bytes", 0),
+            eligibility.get("maximum_free_device_memory_bytes", limit),
+        )
+        host_min = max(
+            eligibility.get("minimum_effective_host_memory_bytes", 0),
+            eligibility.get("minimum_available_host_memory_bytes", 0),
+        )
+        host_max = eligibility.get("maximum_effective_host_memory_bytes", limit)
+        if max(total_min, free_min) > total_max or free_min > free_max or host_min > host_max:
+            raise ValueError(f"runtime profile {profile_id!r} has an empty memory eligibility range")
+        ranges[profile_id] = ((total_min, total_max), (free_min, free_max), (host_min, host_max), integrated)
+
+    for (first_id, first), (second_id, second) in combinations(ranges.items(), 2):
+        if first[3] is not None and second[3] is not None and first[3] != second[3]:
+            continue
+        total, free, host = [(max(a[0], b[0]), min(a[1], b[1])) for a, b in zip(first[:3], second[:3], strict=True)]
+        if max(total[0], free[0]) <= total[1] and free[0] <= free[1] and host[0] <= host[1]:
+            raise ValueError(f"runtime profile eligibility ranges overlap: {first_id!r} and {second_id!r}")
+
+
 @dataclass
 class PackageVariant:
     """Runtime-profile tuning of one package flavour."""
@@ -667,17 +739,30 @@ def update_runtime_profiles(
     )
 
 
-def build_package(
+def prepare_package_config(target: TargetPackage, variant: PackageVariant) -> dict:
+    cfg = copy.deepcopy(target.cfg)
+    for section in ("mtp", "ubtree", "dspark"):
+        cfg["model"].pop(section, None)
+    # The new drafter owns this budget; source per-profile overrides must not be clipped away
+    # just because they match the old base config.
+    cfg.pop("speculative", None)
+    cfg["engine"]["dynamic_batching"]["prefix_caching"] = False
+    drafters = target.drafter_names()
+    cfg["model"]["dflash2"] = {"filename": drafters[target.decoder_dtypes[target.decoders[0]]]}
+    update_runtime_profiles(cfg, target, drafters, variant)
+    validate_profile_layout(cfg["runtime_profiles"])
+    return cfg
+
+
+def write_staged_package(
     target: TargetPackage,
     dst_pkg: Path,
     ubtree_ckpt: Path,
     target_bf16_dir: Path,
     embed_weight,
-    variant: PackageVariant,
+    cfg: dict,
 ) -> None:
-    print(f"\n=== Building {variant.label} package {dst_pkg} ===", flush=True)
     src_pkg = target.src
-    dst_pkg.mkdir(parents=True, exist_ok=True)
     optional_metadata = [name for name in OPTIONAL_METADATA_FILES if (src_pkg / name).is_file()]
     for fname in dict.fromkeys((*REQUIRED_METADATA_FILES, *optional_metadata, *target.shared_initializer_files)):
         dst_file = dst_pkg / fname
@@ -712,11 +797,6 @@ def build_package(
         ):
             print(f"  {filename} and {base_drafter} store identical weights; linked {filename}.data")
 
-    cfg = copy.deepcopy(target.cfg)
-    cfg["model"].pop("mtp", None)
-    cfg["model"].pop("ubtree", None)
-    cfg["model"].pop("dspark", None)
-    cfg["engine"]["dynamic_batching"]["prefix_caching"] = False
     decoder_cfg = cfg["model"]["decoder"]
     shared_inits = merge_shared_initializers(copy.deepcopy(decoder_cfg.get("shared_initializers", [])), lm_head_shared)
     decoder_cfg["shared_initializers"] = copy.deepcopy(shared_inits)
@@ -739,9 +819,34 @@ def build_package(
     )
     cfg["model"]["dflash2"] = drafter_cfg
     cfg["speculative"] = {"max_draft_tokens": tree_budget}
-    update_runtime_profiles(cfg, target, drafters, variant)
     (dst_pkg / "genai_config.json").write_text(json.dumps(cfg, indent=4), encoding="utf-8")
-    print(f"=== Completed {dst_pkg} ===", flush=True)
+
+
+def build_packages(
+    packages: list[tuple[TargetPackage, Path, PackageVariant]],
+    ubtree_ckpt: Path,
+    target_bf16_dir: Path,
+    embed_weight,
+) -> None:
+    # Plan every requested variant before writing any files. Never build in a live package directory.
+    configs = [prepare_package_config(target, variant) for target, _, variant in packages]
+    for _, dst_pkg, _ in packages:
+        if dst_pkg.exists() and not dst_pkg.is_dir():
+            raise ValueError(f"Output package {dst_pkg} must be a directory")
+    staged: list[tuple[Path, Path]] = []
+    try:
+        for (target, dst_pkg, variant), cfg in zip(packages, configs, strict=True):
+            print(f"\n=== Building {variant.label} package {dst_pkg} ===", flush=True)
+            stage = make_staging_dir(dst_pkg)
+            staged.append((stage, dst_pkg))
+            write_staged_package(target, stage, ubtree_ckpt, target_bf16_dir, embed_weight, cfg)
+        for stage, dst_pkg in staged:
+            publish_staged_dir(stage, dst_pkg)
+            print(f"=== Completed {dst_pkg} ===", flush=True)
+    finally:
+        for stage, _ in staged:
+            if stage.exists():
+                shutil.rmtree(stage, ignore_errors=True)
 
 
 def main() -> None:
@@ -781,11 +886,10 @@ def main() -> None:
     if emb_path and emb_path.is_file():
         emb_dict = st.load_file(str(emb_path))
         embed_weight = emb_dict["model.language_model.embed_tokens.weight"]
-    build_package(int4_target, args.dst_int4_pkg, args.ubtree_ckpt, args.target_bf16_dir, embed_weight, INT4_VARIANT)
+    packages = [(int4_target, args.dst_int4_pkg, INT4_VARIANT)]
     if exl3_target is not None:
-        build_package(
-            exl3_target, args.dst_exl3_pkg, args.ubtree_ckpt, args.target_bf16_dir, embed_weight, EXL3_VARIANT
-        )
+        packages.append((exl3_target, args.dst_exl3_pkg, EXL3_VARIANT))
+    build_packages(packages, args.ubtree_ckpt, args.target_bf16_dir, embed_weight)
     print(f"\nALL PACKAGES BUILT IN {time.perf_counter() - t0:.1f}s!", flush=True)
 
 

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import copy
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -16,18 +17,22 @@ import pytest
 import safetensors.torch as st
 import torch
 from onnx import TensorProto, helper, numpy_helper
+from tokenizers import Tokenizer
+from tokenizers import models as tokenizer_models
+from transformers import PreTrainedTokenizerFast
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "src" / "python" / "py" / "models"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import build_packages_ubtree as packager  # noqa: E402
 from build_packages_ubtree import (  # noqa: E402
     BATCH4_PROFILE_ID,
     EXL3_VARIANT,
     EXPECTED_TREE_OP_COUNTS,
     GIB,
     INT4_VARIANT,
-    build_package,
+    build_packages,
     insert_memory_tier,
     inspect_target_package,
     link_onnx_with_external_data,
@@ -77,7 +82,9 @@ VOCAB_SIZE = 64
 HIDDEN_SIZE = 32
 
 
-def _write_checkpoints(root: Path, *, head_dim: int = 8) -> tuple[Path, Path, torch.Tensor]:
+def _write_checkpoints(
+    root: Path, *, head_dim: int = 8, target_layer_ids: tuple[int, ...] = (1, 3)
+) -> tuple[Path, Path, torch.Tensor]:
     """Write a one-layer UBTree draft checkpoint and the target config/embedding it reads."""
     draft_dir = root / "draft"
     target_dir = root / "target"
@@ -108,7 +115,7 @@ def _write_checkpoints(root: Path, *, head_dim: int = 8) -> tuple[Path, Path, to
         "mask_token_id": vocab_size - 1,
         "dflash_config": {
             "mask_token_id": vocab_size - 1,
-            "target_layer_ids": [1, 3],
+            "target_layer_ids": target_layer_ids,
         },
         "ubtree_config": {
             "rank": rank,
@@ -135,7 +142,7 @@ def _write_checkpoints(root: Path, *, head_dim: int = 8) -> tuple[Path, Path, to
     )
 
     draft_weights = {
-        "fc.weight": torch.randn(hidden_size, hidden_size * 2, dtype=torch.bfloat16),
+        "fc.weight": torch.randn(hidden_size, hidden_size * len(target_layer_ids), dtype=torch.bfloat16),
         "hidden_norm.weight": torch.ones(hidden_size, dtype=torch.bfloat16),
         "norm.weight": torch.ones(hidden_size, dtype=torch.bfloat16),
         "layers.0.input_layernorm.weight": torch.ones(hidden_size, dtype=torch.bfloat16),
@@ -461,6 +468,111 @@ def _assert_self_contained(path: Path) -> None:
     assert locations == {f"{path.name}.data"}
 
 
+def test_qwen35_text_only_int4_export_to_ubtree_package(tmp_path):
+    source = pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5")
+    # Use a tiny BF16 checkpoint with the real 64-layer attention pattern and run both CLIs,
+    # including target quantization, unmodified graph copy, and drafter LM-head adoption.
+    config = source.Qwen3_5Config(
+        architectures=["Qwen3_5ForConditionalGeneration"],
+        text_config={
+            "hidden_size": HIDDEN_SIZE,
+            "intermediate_size": 64,
+            "num_hidden_layers": 64,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 8,
+            "vocab_size": VOCAB_SIZE,
+            "layer_types": (["linear_attention"] * 3 + ["full_attention"]) * 16,
+            "linear_num_key_heads": 2,
+            "linear_num_value_heads": 4,
+            "linear_key_head_dim": 8,
+            "linear_value_head_dim": 8,
+            "linear_conv_kernel_dim": 4,
+            "max_position_embeddings": 128,
+            "rope_parameters": {
+                "rope_type": "default",
+                "rope_theta": 10000,
+                "partial_rotary_factor": 1.0,
+                "mrope_section": [1, 1, 2],
+            },
+        },
+        vision_config={"depth": 1, "hidden_size": 32, "num_heads": 4, "intermediate_size": 64, "out_hidden_size": 32},
+    )
+    weights = source.Qwen3_5ForConditionalGeneration(config).to(torch.bfloat16).eval()
+    source_dir = tmp_path / "checkpoint"
+    weights.save_pretrained(str(source_dir))
+    vocab = {str(i): i for i in range(VOCAB_SIZE)}
+    tokenizer = Tokenizer(tokenizer_models.WordLevel(vocab, unk_token="0"))
+    PreTrainedTokenizerFast(tokenizer_object=tokenizer, unk_token="0", bos_token="1", eos_token="2").save_pretrained(
+        str(source_dir)
+    )
+    export = tmp_path / "export"
+    subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            str(REPO_ROOT / "src/python/py/models/builder.py"),
+            "-i",
+            str(source_dir),
+            "-o",
+            str(export),
+            "-c",
+            str(tmp_path / "cache"),
+            "-p",
+            "int4",
+            "-e",
+            "cuda",
+            "--extra_options",
+            "text_only=true",
+            "exclude_embeds=true",
+            "exclude_mtp=true",
+            "use_paged_attention=true",
+            "tree_verification=true",
+            "state_update_capacity=32",
+            "aux_hidden_state_layers=6,20,34,48,62",
+        ],
+        check=True,
+    )
+    draft, _, _ = _write_checkpoints(tmp_path, target_layer_ids=(5, 19, 33, 47, 61))
+    dst = tmp_path / "package"
+    subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            str(Path(packager.__file__)),
+            "--src-int4-pkg",
+            str(export),
+            "--dst-int4-pkg",
+            str(dst),
+            "--ubtree-ckpt",
+            str(draft),
+            "--target-bf16-dir",
+            str(source_dir),
+        ],
+        check=True,
+    )
+
+    model = json.loads((dst / "genai_config.json").read_text(encoding="utf-8"))["model"]
+    assert model["type"] == "qwen3_5_text"
+    assert {"vision", "image_token_id", "vision_start_token_id", "mtp"}.isdisjoint(model)
+    for filename in ("model.onnx", "model.onnx.data", "embedding.onnx", "embedding.onnx.data"):
+        assert (dst / filename).read_bytes() == (export / filename).read_bytes()
+    assert not (dst / "vision.onnx").exists()
+    assert "input_ids" not in model["decoder"]["inputs"]
+    assert model["decoder"]["inputs"]["inputs_embeds"] == "inputs_embeds"
+    assert model["embedding"]["inputs"] == {"input_ids": "input_ids"}
+    assert model["embedding"]["outputs"] == {"inputs_embeds": "inputs_embeds"}
+    assert model["dflash2"]["aux_hidden_state_layers"] == [6, 20, 34, 48, 62]
+    assert model["dflash2"]["filename"] == "ubtree.onnx"
+    assert _lm_head_node(dst / "ubtree.onnx").op_type == "MatMulNBits"
+    _assert_self_contained(dst / "ubtree.onnx")
+    ort = pytest.importorskip("onnxruntime")
+    session = ort.InferenceSession(str(dst / "embedding.onnx"), providers=["CPUExecutionProvider"])
+    ids = np.array([3, 7, 9], dtype=np.int64)
+    expected = weights.model.language_model.embed_tokens(torch.from_numpy(ids)).detach().to(torch.float16).numpy()
+    np.testing.assert_array_equal(session.run(None, {"input_ids": ids})[0], expected)
+
+
 @pytest.mark.parametrize(
     ("aux_name", "data_name"),
     [
@@ -477,7 +589,7 @@ def test_int4_package_adopts_lm_head_from_config_named_graphs(tmp_path, aux_name
         aux_name=aux_name,
         data_name=data_name,
         profiles=[
-            _tier("24-to-less-than-32-gib", 24 * GIB, 32 * GIB - 1),
+            _tier("24-to-less-than-32-gib", 24 * GIB, 32 * GIB - 1, search={"chunk_size": 1024}),
             _tier(
                 "32-to-less-than-40-gib",
                 32 * GIB,
@@ -511,8 +623,13 @@ def test_int4_package_adopts_lm_head_from_config_named_graphs(tmp_path, aux_name
     }
 
     dst = tmp_path / "dst"
-    build_package(target, dst, draft_dir, target_dir, embed_w, INT4_VARIANT)
+    dst.mkdir()
+    (dst / "genai_config.json").write_text("previous config", encoding="utf-8")
+    (dst / "obsolete.bin").write_bytes(b"previous weights")
+    build_packages([(target, dst, INT4_VARIANT)], draft_dir, target_dir, embed_w)
 
+    assert not (dst / "obsolete.bin").exists()
+    assert not list(tmp_path.glob(".dst.*"))
     assert (dst / data_name).read_bytes() == (src / data_name).read_bytes()
     assert (dst / "embeds" / "table.bin").is_file()
     assert (dst / shared_file).read_bytes() == (src / shared_file).read_bytes()
@@ -578,8 +695,11 @@ def test_same_dtype_profile_cannot_share_a_different_lm_head(tmp_path) -> None:
     _save_external(graph, src / other, "weights/profile.data")
 
     target = inspect_target_package(src)
+    dst = tmp_path / "out"
     with pytest.raises(ValueError, match=r"LM head tensor .* holds different bytes than model_profile\.onnx"):
-        build_package(target, tmp_path / "out", draft_dir, target_dir, embed_w, INT4_VARIANT)
+        build_packages([(target, dst, INT4_VARIANT)], draft_dir, target_dir, embed_w)
+    assert not dst.exists()
+    assert not list(tmp_path.glob(".out.*"))
 
 
 def test_package_preflight_rejects_asymmetric_int4_lm_head(tmp_path) -> None:
@@ -683,6 +803,85 @@ def test_runtime_profile_rejects_unsupported_drafter_options(tmp_path, drafter_k
         update_runtime_profiles(cfg, target, target.drafter_names(), EXL3_VARIANT)
 
 
+@pytest.mark.parametrize(
+    ("profile_ids", "match"),
+    [
+        ((BATCH4_PROFILE_ID,), "reserved for batch-4 tuning"),
+        (("large", "large"), "duplicate runtime profile id"),
+        (("large", "larger"), "runtime profile eligibility ranges overlap"),
+    ],
+)
+def test_invalid_final_profile_prevents_staging_any_variant(tmp_path, monkeypatch, profile_ids, match):
+    first_src, second_src = tmp_path / "first-src", tmp_path / "second-src"
+    _write_target_package(first_src)
+    _write_target_package(
+        second_src,
+        profiles=[_tier(profile_id, 40 * GIB, 48 * GIB, search={"chunk_size": 1024}) for profile_id in profile_ids],
+    )
+    first_dst, second_dst = tmp_path / "first-dst", tmp_path / "second-dst"
+    first_dst.mkdir()
+    (first_dst / "genai_config.json").write_bytes(b"old config")
+    (first_dst / "model.onnx").write_bytes(b"old graph")
+    monkeypatch.setattr(packager, "make_staging_dir", lambda _: pytest.fail("profiles must be checked before staging"))
+
+    packages = [
+        (inspect_target_package(first_src), first_dst, INT4_VARIANT),
+        (inspect_target_package(second_src), second_dst, EXL3_VARIANT),
+    ]
+    with pytest.raises(ValueError, match=match):
+        build_packages(packages, tmp_path / "draft", tmp_path / "reference", None)
+    assert (first_dst / "genai_config.json").read_bytes() == b"old config"
+    assert (first_dst / "model.onnx").read_bytes() == b"old graph"
+    assert not second_dst.exists()
+
+
+def test_profile_clipping_rejects_an_empty_final_memory_range(tmp_path):
+    src = tmp_path / "src"
+    profile = _tier("lower", 24 * GIB, 32 * GIB, search={"chunk_size": 1024})
+    profile["eligibility"]["minimum_free_device_memory_bytes"] = 30 * GIB
+    _write_target_package(src, profiles=[profile])
+    with pytest.raises(ValueError, match=r"'lower' has an empty memory eligibility range"):
+        packager.prepare_package_config(inspect_target_package(src), INT4_VARIANT)
+
+
+@pytest.mark.parametrize("failure", ["write", "publish"])
+def test_failed_package_rebuild_preserves_existing_package(tmp_path, monkeypatch, failure):
+    draft, reference, embed_weight = _write_checkpoints(tmp_path)
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    _write_target_package(src)
+    dst.mkdir()
+    original = {"genai_config.json": b"old config", "model.onnx": b"old graph", "ubtree.onnx.data": b"old weights"}
+    for filename, data in original.items():
+        (dst / filename).write_bytes(data)
+
+    if failure == "write":
+        write_text = Path.write_text
+
+        def fail_config(self, *args, **kwargs):
+            if self.name == "genai_config.json" and self.parent.name.startswith(".dst.staging-"):
+                assert (self.parent / "ubtree.onnx.data").is_file()
+                assert (dst / "genai_config.json").read_bytes() == original["genai_config.json"]
+                raise OSError("injected config write failure")
+            return write_text(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "write_text", fail_config)
+    else:
+        rename = Path.rename
+
+        def fail_publish(self, target):
+            if self.name.startswith(".dst.staging-") and target == dst:
+                assert (self / "genai_config.json").is_file()
+                raise OSError("injected publish rename failure")
+            return rename(self, target)
+
+        monkeypatch.setattr(Path, "rename", fail_publish)
+
+    with pytest.raises(OSError, match="injected"):
+        build_packages([(inspect_target_package(src), dst, INT4_VARIANT)], draft, reference, embed_weight)
+    assert {path.name: path.read_bytes() for path in dst.iterdir()} == original
+    assert not list(tmp_path.glob(".dst.*"))
+
+
 def test_exl3_package_adopts_matmul_packed_head_per_decoder_dtype(tmp_path) -> None:
     draft_dir, target_dir, embed_w = _write_checkpoints(tmp_path)
     src = tmp_path / "src"
@@ -716,7 +915,7 @@ def test_exl3_package_adopts_matmul_packed_head_per_decoder_dtype(tmp_path) -> N
     assert not (src / "model_exl3_target.safetensors").exists()
 
     dst = tmp_path / "dst"
-    build_package(target, dst, draft_dir, target_dir, embed_w, EXL3_VARIANT)
+    build_packages([(target, dst, EXL3_VARIANT)], draft_dir, target_dir, embed_w)
 
     for name, dtype in (("ubtree.onnx", TensorProto.FLOAT16), ("ubtree_bf16.onnx", TensorProto.BFLOAT16)):
         head = _lm_head_node(dst / name)

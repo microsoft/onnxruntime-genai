@@ -440,12 +440,19 @@ def check_extra_options(
     extra_options["hf_details"] = hf_details
 
     if extra_options.get("use_paged_attention", False) and extra_options.get("exclude_embeds", False):
-        if not (
-            getattr(config, "model_type", None) in {"bailing_moe_v3_vl", "qwen3_5", "qwen3_5_moe", "qwen4_exp"}
+        model_type = getattr(config, "model_type", None)
+        text_only = extra_options.get("text_only", False)
+        packed_text = text_only and execution_provider == "cuda" and model_type in {"qwen3_5", "qwen3_5_moe"}
+        packed_vision = (
+            model_type in {"bailing_moe_v3_vl", "qwen3_5", "qwen3_5_moe", "qwen4_exp"}
             and getattr(config, "vision_config", None) is not None
-            and not extra_options.get("text_only", False)
-        ):
-            raise ValueError("use_paged_attention with exclude_embeds requires a complete supported vision composite.")
+            and not text_only
+        )
+        if not (packed_text or packed_vision):
+            raise ValueError(
+                "use_paged_attention with exclude_embeds requires a complete supported vision composite "
+                "or a CUDA Qwen3.5-family text_only export."
+            )
 
     if (
         execution_provider == "webgpu"
@@ -889,11 +896,15 @@ def create_model(
             onnx_model.model_type = "qwen3_vl_text"
     elif config.architectures[0] == "Qwen3_5ForConditionalGeneration":
         onnx_model = Qwen35Model(config, io_dtype, onnx_dtype, execution_provider, cache_dir, extra_options)
-        if not onnx_model.exclude_embeds:
+        if not onnx_model.exclude_embeds or (
+            extra_options.get("use_paged_attention", False) and extra_options.get("text_only", False)
+        ):
             onnx_model.model_type = "qwen3_5_text"
     elif config.architectures[0] == "Qwen3_5MoeForConditionalGeneration":
         onnx_model = Qwen35MoEModel(config, io_dtype, onnx_dtype, execution_provider, cache_dir, extra_options)
-        if not onnx_model.exclude_embeds:
+        if not onnx_model.exclude_embeds or (
+            extra_options.get("use_paged_attention", False) and extra_options.get("text_only", False)
+        ):
             onnx_model.model_type = "qwen3_5_moe_text"
         else:
             onnx_model.model_type = "qwen3_5_moe"
@@ -1217,8 +1228,8 @@ def get_args():
                     WebGPU supports fp16 only for causal, full-context
                     attention with zero softcap, FP16 KV caches, and no Q/K normalization inputs; for example,
                     Gemma2's non-zero attention softcap is unsupported. Cannot be combined with exclude_lm_head.
-                    exclude_embeds is supported only for complete Qwen3.5/Qwen4-Exp vision composites, exporting a pure CPU lookup
-                    and a separate vision encoder; it cannot be combined with text_only.
+                    exclude_embeds exports a separate CPU token lookup for supported packed vision composites
+                    and CUDA Qwen3.5-family text_only exports. The text-only path emits no vision graph and does not support MTP.
                 paged_block_size = 16/32/64/128/256/...: Paged KV-cache block size used when use_paged_attention is set.
                     Must be a power of two and at least 16, which is what the ONNX Runtime PagedAttention op
                     accepts. Default is 256. Also written to the `engine.dynamic_batching` section of
