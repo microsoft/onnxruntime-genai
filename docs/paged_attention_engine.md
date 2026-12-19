@@ -20,10 +20,15 @@ weights, and a runtime profile selects a variant and declares its format togethe
 resolved after automatic runtime-profile selection. With `strict=true` (the default), session
 creation checks it against the session's tensor storage types, packed head extents, and side-plane
 types and extents. Qwen4 checks the selected target graph, including both dual-GPU partitions and
-recreated sessions, against each partition's own paged layers. These are **layout checks, not codec
-attestation**: ORT's session tensor metadata does not expose the effective attention codec or
-rotation, so equal-layout codecs such as rotated and unrotated INT8 cannot be distinguished.
-`strict=false` accepts a graph whose layout differs from the declaration.
+recreated sessions, against each partition's own paged layers. Qwen4 runs another graph of the
+package in place of the decoder graph (a context tier, an MTP draft count, or an offload target)
+only when that graph stores the decoder graph's KV cache formats, so a variant a profile selected
+stays in effect. These are **layout checks, not codec attestation**: ORT's session tensor metadata
+does not expose the effective attention codec or rotation, so equal-layout codecs such as rotated
+and unrotated INT8 cannot be distinguished. `strict=false` accepts a graph whose layout differs
+from the declaration; Qwen4 then treats a graph it cannot read as possibly CPTC. Preset names
+that the shared grammar parks (`bf16k_fp16v`, `int8_token_head`, `int4_token_head`, `sealkv_*`)
+still declare their formats.
 
 Qwen4 runtime-format side planes are in-place stores, including on Stage 0 of a
 dual-GPU target. Each side-plane output shares its corresponding input allocation

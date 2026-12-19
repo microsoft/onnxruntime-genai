@@ -379,9 +379,14 @@ Qwen4KvFormatFeatures ResolveQwen4KvFormatFeatures(const Config& config, std::sp
   bool widths_resolved = true;
   if (layers.empty()) {
     // The graph is unread: the formats decoder.kv_cache.format declares. A relaxed declaration may not match the graph,
-    // and a layer the declaration leaves on auto keeps a width of its own.
+    // which may then keep kernel-private state (CPTC / recent window), so it fails closed. A layer the declaration
+    // leaves on auto keeps a width of its own.
     const auto& kv_cache = config.model.decoder.kv_cache;
     if (!kv_cache.has_value() || !kv_cache->format.strict) widths_resolved = false;
+    if (kv_cache.has_value() && !kv_cache->format.strict) {
+      out.uses_cptc_or_window = true;
+      out.disables_host_streaming = true;
+    }
     try {
       for (const auto& p : ResolvePagedLayerKvFormats(config)) {
         if (p.k.IsAuto() || p.v.IsAuto()) widths_resolved = false;
@@ -455,6 +460,23 @@ Qwen4KvFormatFeatures ResolveQwen4KvFormatFeatures(const Config& config, std::sp
     out.resolved_elem_bytes = uniform_bytes;
   }
   return out;
+}
+
+bool Qwen4GraphChoiceKeepsKvFormats(const std::optional<std::vector<Qwen4KvCacheLayerFormat>>& decoder_layers,
+                                    bool format_declared) {
+  if (format_declared || !decoder_layers.has_value()) return format_declared;
+  return std::any_of(decoder_layers->begin(), decoder_layers->end(), [](const Qwen4KvCacheLayerFormat& layer) {
+    return !layer.k_cache_format.empty() || !layer.v_cache_format.empty();
+  });
+}
+
+bool SameQwen4KvFormats(std::span<const Qwen4KvCacheLayerFormat> a, std::span<const Qwen4KvCacheLayerFormat> b) {
+  const auto by_input = [](std::span<const Qwen4KvCacheLayerFormat> layers) {
+    std::map<std::string, std::pair<std::string, std::string>> formats;
+    for (const auto& layer : layers) formats[layer.key_input] = {layer.k_cache_format, layer.v_cache_format};
+    return formats;
+  };
+  return by_input(a) == by_input(b);
 }
 
 void ValidateQwen4MultiSlotConfig(const Config& config, std::span<const Qwen4KvCacheLayerFormat> layers) {
@@ -6477,9 +6499,37 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
     std::error_code error;
     return !config_->memory_assets_only_ && std::filesystem::is_regular_file(root / file, error);
   };
+  // The KV cache layers of a graph with the formats it stores (nullopt when it cannot be read).
+  const auto read_kv_layers = [&](const std::string& file) -> std::optional<std::vector<Qwen4KvCacheLayerFormat>> {
+    if (const auto it = config_->model_data_spans_.find(file); it != config_->model_data_spans_.end() && !it->second.empty()) {
+      return ReadQwen4OnnxKvCacheLayerFormats(it->second);
+    }
+    if (config_->memory_assets_only_) return std::nullopt;
+    return ReadQwen4OnnxKvCacheLayerFormats(root / file);
+  };
+  // A target graph chosen in place of the configured decoder graph (a context tier, an MTP draft count, or an offload
+  // target) must store the decoder graph's KV cache formats, so a format variant that the config or a runtime profile
+  // selected stays in effect.
+  const std::string decoder_filename = config_->model.decoder.filename;
+  const auto decoder_kv_layers = read_kv_layers(decoder_filename);
+  const bool keep_kv_formats =
+      Qwen4GraphChoiceKeepsKvFormats(decoder_kv_layers, config_->model.decoder.kv_cache.has_value());
+  const auto package_has_target_graph = [&](const std::string& file) {
+    if (!package_has_file(file)) return false;
+    if (!keep_kv_formats || file == decoder_filename) return true;
+    const auto layers = read_kv_layers(file);
+    if (decoder_kv_layers.has_value() && layers.has_value() && SameQwen4KvFormats(*layers, *decoder_kv_layers)) {
+      return true;
+    }
+    if (g_log.enabled) {
+      Log("qwen4_graph") << file << " does not store the KV cache formats of " << decoder_filename
+                         << ", so it is not used as the target graph" << std::endl;
+    }
+    return false;
+  };
   const std::string mtp_drafts = drafts_env_val;
-  std::string target_filename = ResolveQwen4TargetGraphFilename(
-      config_->model.decoder.filename, context_request, mtp_drafts, package_has_file);
+  std::string target_filename =
+      ResolveQwen4TargetGraphFilename(decoder_filename, context_request, mtp_drafts, package_has_target_graph);
   std::string head_r2_filename = q.fold.head_r2.filename;
   std::string head_s1_filename = q.head.filename_s1;
   std::string head_s2_filename = q.head.filename_s2;
@@ -6495,20 +6545,13 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
   // Expert reads dominate a step when the experts are offloaded: a constrained offload takes the package's S=4 multi-draft
   // graph, which commits more tokens per step, where that graph can run (see SelectQwen4OffloadTargetGraph).
   const std::string resolved_filename = target_filename;
-  target_filename = SelectQwen4OffloadTargetGraph(resolved_filename, moe_offload, context_request, mtp_drafts,
-                                                  !config_->model.dflash2.filename.empty(), request_slots, package_has_file);
+  target_filename =
+      SelectQwen4OffloadTargetGraph(resolved_filename, moe_offload, context_request, mtp_drafts,
+                                    !config_->model.dflash2.filename.empty(), request_slots, package_has_target_graph);
   if (g_log.enabled && target_filename != resolved_filename) {
     Log("qwen4_graph") << "the decoder offloads experts under a budget: target graph " << target_filename << " instead of "
                        << resolved_filename << " (ORT_QWEN4_MTP_DRAFTS=0 keeps " << resolved_filename << ")" << std::endl;
   }
-  // The KV cache layers of a graph with the formats it was exported with (nullopt when it cannot be read).
-  const auto read_kv_layers = [&](const std::string& file) -> std::optional<std::vector<Qwen4KvCacheLayerFormat>> {
-    if (const auto it = config_->model_data_spans_.find(file); it != config_->model_data_spans_.end() && !it->second.empty()) {
-      return ReadQwen4OnnxKvCacheLayerFormats(it->second);
-    }
-    if (config_->memory_assets_only_) return std::nullopt;
-    return ReadQwen4OnnxKvCacheLayerFormats(root / file);
-  };
   const auto target_kv_layers = read_kv_layers(target_filename);
   const auto no_kv_layers = std::span<const Qwen4KvCacheLayerFormat>{};
   // Several request slots need the fold stack and the unified prefill, and no layer with a CPTC / recent-window format

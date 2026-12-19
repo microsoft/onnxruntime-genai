@@ -1840,9 +1840,11 @@ void Model::CreateSessionOptions() {
   // rest of the config. Replaying the others would undo that resolution and the provider setup above.
   const auto entries_before_profile = config_->model.decoder.session_options.config_entries;
   ApplyRuntimeProfileForSelectedDevice(*config_, *p_device_);
-  if (GetCudaGraphProviderOption(config_->model.decoder.session_options) != appended_cuda_graph) {
-    // Let the CUDA EP see the profile's capture setting when appended. Replay the profile's entries below so they
-    // retain precedence over provider setup.
+  if (config_->model.decoder.session_options.config_entries != entries_before_profile ||
+      GetCudaGraphProviderOption(config_->model.decoder.session_options) != appended_cuda_graph) {
+    // Rebuild so pipeline models that inherit these options take the profile's entries, and the CUDA EP sees the
+    // profile's capture setting when appended. Replay the profile's entries below so they retain precedence over
+    // provider setup.
     build_session_options();
   }
   const auto& entries = config_->model.decoder.session_options.config_entries;

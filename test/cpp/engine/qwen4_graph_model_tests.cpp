@@ -2897,6 +2897,46 @@ TEST(Qwen4CacheShapeTest, KvElementWidthNeedsEveryLayerResolved) {
   EXPECT_EQ(ResolveQwen4KvFormatFeatures(cfg).resolved_elem_bytes, 1);
 }
 
+// A relaxed declaration need not match a graph that cannot be read, which may keep CPTC state, so it fails closed.
+TEST(Qwen4CacheShapeTest, RelaxedDeclarationOfAnUnreadGraphFailsClosed) {
+  Config cfg;
+  cfg.model.qwen4_graph.fold.enabled = true;
+  cfg.model.qwen4_graph.prefill.enabled = true;
+  cfg.model.qwen4_graph.max_batch_size = 2;
+  cfg.model.decoder.num_hidden_layers = 8;
+  auto& fmt = cfg.model.decoder.kv_cache.emplace().format;
+  fmt.preset = "fp16";
+  EXPECT_FALSE(ResolveQwen4KvFormatFeatures(cfg).uses_cptc_or_window);
+  EXPECT_NO_THROW(ValidateQwen4MultiSlotConfig(cfg));
+
+  fmt.strict = false;
+  const auto f = ResolveQwen4KvFormatFeatures(cfg);
+  EXPECT_TRUE(f.uses_cptc_or_window);
+  EXPECT_TRUE(f.disables_host_streaming);
+  EXPECT_THROW(ValidateQwen4MultiSlotConfig(cfg), std::runtime_error);
+}
+
+// A graph run in place of the decoder graph (a context tier, an MTP draft count, an offload target) must store the
+// decoder graph's KV cache formats when it stores any or a format is declared.
+TEST(Qwen4CacheShapeTest, TargetGraphChoiceKeepsTheDecoderKvFormats) {
+  using Layers = std::vector<Qwen4KvCacheLayerFormat>;
+  const Layers native = {{"past_key_values.3.key", "", ""}, {"past_key_values.7.key", "", ""}};
+  Layers variant = native;
+  for (auto& layer : variant) {
+    layer.k_cache_format = "linear;elem=fp8e4m3;bits=8;scale=token_head;st=f16;rot=hd";
+    layer.v_cache_format = "linear;elem=fp4e2m1;bits=4;scale=g16;st=fp8e4m3;rot=hd";
+  }
+  EXPECT_FALSE(Qwen4GraphChoiceKeepsKvFormats(native, /*format_declared=*/false));
+  EXPECT_FALSE(Qwen4GraphChoiceKeepsKvFormats(std::nullopt, /*format_declared=*/false));
+  EXPECT_TRUE(Qwen4GraphChoiceKeepsKvFormats(variant, /*format_declared=*/false));
+  EXPECT_TRUE(Qwen4GraphChoiceKeepsKvFormats(native, /*format_declared=*/true));
+  EXPECT_TRUE(Qwen4GraphChoiceKeepsKvFormats(std::nullopt, /*format_declared=*/true));
+
+  EXPECT_TRUE(SameQwen4KvFormats(variant, Layers(variant.rbegin(), variant.rend())));
+  EXPECT_FALSE(SameQwen4KvFormats(variant, native));
+  EXPECT_FALSE(SameQwen4KvFormats(native, Layers{native[0]}));
+}
+
 // For a graph that cannot be read, a declared global CPTC preset counts only on the paged layers the overrides leave to
 // it.
 TEST(Qwen4CacheShapeTest, DeclaredGlobalCptcPresetCountsOnlyOnTheLayersThatInheritIt) {
