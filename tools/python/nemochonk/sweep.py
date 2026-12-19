@@ -12,15 +12,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
 from pathlib import Path
 
 import torch
+from pytorch_ref import NemoChonkRef, compute_kld
 from safetensors.torch import load_file
 
-from pytorch_ref import NemoChonkRef, compute_kld
-
-MODEL = Path("/data/models/NemoChonk-Nano-95B-A7B-Preview")
+MODEL = Path(os.environ.get("NEMOCHONK_MODEL", "NemoChonk-Nano-95B-A7B-Preview"))
 
 RECIPES = {
     "int4mix": "gdp_proj=4,gdp_out=4,attn_proj=4,dense_ffn=4,shared=8,lm_head=8",
@@ -56,11 +56,16 @@ def main():
             kl[name] = compute_kld(refs[name].to(logits.device), logits)
             del logits
         n = sum(v["num_tokens"] for v in kl.values())
-        row = {"config": cfg, "quant": quant, "mxfp8": mxfp8,
-               "mean_kld": sum(v["mean_kld"] * v["num_tokens"] for v in kl.values()) / n,
-               "top1_match": sum(v["top1_match"] * v["num_tokens"] for v in kl.values()) / n,
-               "max_kld": max(v["max_kld"] for v in kl.values()),
-               "per_seq": {k: round(v["mean_kld"], 6) for k, v in kl.items()}, "seconds": round(time.time() - t0, 1)}
+        row = {
+            "config": cfg,
+            "quant": quant,
+            "mxfp8": mxfp8,
+            "mean_kld": sum(v["mean_kld"] * v["num_tokens"] for v in kl.values()) / n,
+            "top1_match": sum(v["top1_match"] * v["num_tokens"] for v in kl.values()) / n,
+            "max_kld": max(v["max_kld"] for v in kl.values()),
+            "per_seq": {k: round(v["mean_kld"], 6) for k, v in kl.items()},
+            "seconds": round(time.time() - t0, 1),
+        }
         print(json.dumps(row), flush=True)
         with args.out.open("a") as f:
             f.write(json.dumps(row) + "\n")

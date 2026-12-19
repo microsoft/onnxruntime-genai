@@ -1,5 +1,6 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
+# ruff: noqa: N806, PLC0415
 """Single-node CUDA checks of the operators the NemoChonk export relies on, against torch references.
 
   python op_tests.py fp8 | dsa | qmoe [--experts mxfp4|int4] | cptc | cptc_var
@@ -9,6 +10,7 @@ Select the GPU with CUDA_VISIBLE_DEVICES.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -28,7 +30,7 @@ def session(graph):
 
     try:
         ort.register_execution_provider_library("CUDAExecutionProvider", DEFAULT_PLUGIN)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         if "already" not in str(exc).lower():
             raise
     model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid(MS, 1)])
@@ -63,8 +65,11 @@ def vi(name, dtype, shape):
 
 def test_fp8():
     node = helper.make_node("Fp8BlockRoundTrip", ["x"], ["y"], domain=MS, block_size=128)
-    sess = session(helper.make_graph([node], "g", [vi("x", TensorProto.BFLOAT16, ["n", 512])],
-                                     [vi("y", TensorProto.BFLOAT16, ["n", 512])]))
+    sess = session(
+        helper.make_graph(
+            [node], "g", [vi("x", TensorProto.BFLOAT16, ["n", 512])], [vi("y", TensorProto.BFLOAT16, ["n", 512])]
+        )
+    )
     torch.manual_seed(0)
     x = (torch.randn(1000, 512, device="cuda") * torch.logspace(-6, 3, 1000, device="cuda")[:, None]).bfloat16()
     x[3] = 0
@@ -103,17 +108,35 @@ def dsa_reference(q, k, w, cu, past, key_state, topk, fp8):
 
 def test_dsa(fp8=True):
     H, D, C, topk = 4, 128, 6144, 2048
-    nodes = [helper.make_node(
-        "PackedDsaIndexer", ["q", "k", "w", "cu", "past", "ks", "kb", "kl", "meta"], ["sel", "cnt", "ks_out", "kb_out", "kl_out"],
-        domain=MS, index_topk=topk, state_capacity=C, fp8_round=int(fp8))]
-    inputs = [vi("q", TensorProto.BFLOAT16, ["n", H * D]), vi("k", TensorProto.BFLOAT16, ["n", D]),
-              vi("w", TensorProto.BFLOAT16, ["n", H]), vi("cu", TensorProto.INT32, ["b1"]),
-              vi("past", TensorProto.INT32, ["b"]), vi("ks", TensorProto.BFLOAT16, ["b", C, D]),
-              vi("kb", TensorProto.BFLOAT16, ["b", 1, D]), vi("kl", TensorProto.INT32, ["b", 2]),
-              vi("meta", TensorProto.INT32, [5])]
-    outputs = [vi("sel", TensorProto.INT32, ["n", topk]), vi("cnt", TensorProto.INT32, ["n"]),
-               vi("ks_out", TensorProto.BFLOAT16, ["b", C, D]), vi("kb_out", TensorProto.BFLOAT16, ["b", 1, D]),
-               vi("kl_out", TensorProto.INT32, ["b", 2])]
+    nodes = [
+        helper.make_node(
+            "PackedDsaIndexer",
+            ["q", "k", "w", "cu", "past", "ks", "kb", "kl", "meta"],
+            ["sel", "cnt", "ks_out", "kb_out", "kl_out"],
+            domain=MS,
+            index_topk=topk,
+            state_capacity=C,
+            fp8_round=int(fp8),
+        )
+    ]
+    inputs = [
+        vi("q", TensorProto.BFLOAT16, ["n", H * D]),
+        vi("k", TensorProto.BFLOAT16, ["n", D]),
+        vi("w", TensorProto.BFLOAT16, ["n", H]),
+        vi("cu", TensorProto.INT32, ["b1"]),
+        vi("past", TensorProto.INT32, ["b"]),
+        vi("ks", TensorProto.BFLOAT16, ["b", C, D]),
+        vi("kb", TensorProto.BFLOAT16, ["b", 1, D]),
+        vi("kl", TensorProto.INT32, ["b", 2]),
+        vi("meta", TensorProto.INT32, [5]),
+    ]
+    outputs = [
+        vi("sel", TensorProto.INT32, ["n", topk]),
+        vi("cnt", TensorProto.INT32, ["n"]),
+        vi("ks_out", TensorProto.BFLOAT16, ["b", C, D]),
+        vi("kb_out", TensorProto.BFLOAT16, ["b", 1, D]),
+        vi("kl_out", TensorProto.INT32, ["b", 2]),
+    ]
     sess = session(helper.make_graph(nodes, "g", inputs, outputs))
     torch.manual_seed(1)
     ok = True
@@ -128,7 +151,7 @@ def test_dsa(fp8=True):
         N = cu[-1]
         ks = torch.zeros(B, C, D, dtype=torch.bfloat16, device="cuda")
         for b in range(B):  # pre-existing keys
-            ks[b, :past[b]] = round_fp8_blocks(torch.randn(past[b], D, device="cuda").bfloat16(), 128)
+            ks[b, : past[b]] = round_fp8_blocks(torch.randn(past[b], D, device="cuda").bfloat16(), 128)
         q = torch.randn(N, H * D, device="cuda").bfloat16()
         k = torch.randn(N, D, device="cuda").bfloat16()
         w = torch.randn(N, H, device="cuda").bfloat16()
@@ -137,9 +160,17 @@ def test_dsa(fp8=True):
         kb = torch.zeros(B, 1, D, dtype=torch.bfloat16, device="cuda")
         kl = torch.zeros(B, 2, dtype=torch.int32, device="cuda")
         total = max(p + n for p, n in case)
-        feeds = {"q": q, "k": k, "w": w, "cu": torch.tensor(cu, dtype=torch.int32, device="cuda"),
-                 "past": torch.tensor(past, dtype=torch.int32, device="cuda"), "ks": ks, "kb": kb, "kl": kl,
-                 "meta": torch.tensor([max(lens), 0, total, 0, total], dtype=torch.int32)}
+        feeds = {
+            "q": q,
+            "k": k,
+            "w": w,
+            "cu": torch.tensor(cu, dtype=torch.int32, device="cuda"),
+            "past": torch.tensor(past, dtype=torch.int32, device="cuda"),
+            "ks": ks,
+            "kb": kb,
+            "kl": kl,
+            "meta": torch.tensor([max(lens), 0, total, 0, total], dtype=torch.int32),
+        }
         ref_sel, ref_ks = dsa_reference(q, k, w, cu, past, ks, topk, fp8)
         run(sess, feeds, {"sel": sel, "cnt": cnt, "ks_out": ks, "kb_out": kb, "kl_out": kl}, cpu_inputs=("meta",))
         bad = 0
@@ -156,7 +187,7 @@ def test_dsa(fp8=True):
 
 
 def test_qmoe(experts="mxfp4", tokens=(1, 2, 8, 64, 700)):
-    E, K, H, I = 512, 10, 768, 4096
+    E, K, H, I = 512, 10, 768, 4096  # noqa: E741
     torch.manual_seed(2)
     # Realistic MXFP4 experts: random codes and per-block exponents around 2^-6.
     w1 = torch.randint(0, 256, (E, I, H // 2), dtype=torch.uint8)
@@ -165,18 +196,26 @@ def test_qmoe(experts="mxfp4", tokens=(1, 2, 8, 64, 700)):
     s2 = torch.randint(118, 124, (E, H, I // 32), dtype=torch.uint8)
     bias = (torch.randn(E) * 0.05).float()
     inits = []
-    attrs = dict(k=K, activation_type="relu2", swiglu_limit=16.0, normalize_routing_weights=1, routing_type="sigmoid",
-                 routed_scaling_factor=3.16)
+    attrs = dict(
+        k=K,
+        activation_type="relu2",
+        swiglu_limit=16.0,
+        normalize_routing_weights=1,
+        routing_type="sigmoid",
+        routed_scaling_factor=3.16,
+    )
     if experts == "mxfp4":
         from quant_utils import repack_mxfp4_for_qmoe
 
         r1, r2 = repack_mxfp4_for_qmoe(w1), repack_mxfp4_for_qmoe(w2)
-        inits += [helper.make_tensor("w1", TensorProto.UINT8, r1.shape, r1.numpy().tobytes(), raw=True),
-                  helper.make_tensor("s1", TensorProto.FLOAT8E8M0, s1.shape, s1.numpy().tobytes(), raw=True),
-                  helper.make_tensor("w2", TensorProto.UINT8, r2.shape, r2.numpy().tobytes(), raw=True),
-                  helper.make_tensor("s2", TensorProto.FLOAT8E8M0, s2.shape, s2.numpy().tobytes(), raw=True),
-                  helper.make_tensor("g1", TensorProto.FLOAT, [E], np.ones(E, np.float32).tobytes(), raw=True),
-                  helper.make_tensor("g2", TensorProto.FLOAT, [E], np.ones(E, np.float32).tobytes(), raw=True)]
+        inits += [
+            helper.make_tensor("w1", TensorProto.UINT8, r1.shape, r1.numpy().tobytes(), raw=True),
+            helper.make_tensor("s1", TensorProto.FLOAT8E8M0, s1.shape, s1.numpy().tobytes(), raw=True),
+            helper.make_tensor("w2", TensorProto.UINT8, r2.shape, r2.numpy().tobytes(), raw=True),
+            helper.make_tensor("s2", TensorProto.FLOAT8E8M0, s2.shape, s2.numpy().tobytes(), raw=True),
+            helper.make_tensor("g1", TensorProto.FLOAT, [E], np.ones(E, np.float32).tobytes(), raw=True),
+            helper.make_tensor("g2", TensorProto.FLOAT, [E], np.ones(E, np.float32).tobytes(), raw=True),
+        ]
         attrs.update(quant_type="fp4", expert_weight_bits=4, block_size=32)
         names = ["w1", "s1", "w2", "s2", "g1", "g2"]
         W1 = torch.stack([dequant_mxfp4(w1[e].cuda(), s1[e].cuda()) for e in range(E)])
@@ -201,18 +240,53 @@ def test_qmoe(experts="mxfp4", tokens=(1, 2, 8, 64, 700)):
 
         p1, sc1, W1 = q(w1, s1)
         p2, sc2, W2 = q(w2, s2)
-        inits += [helper.make_tensor("w1", TensorProto.UINT8, p1.shape, p1.tobytes(), raw=True),
-                  helper.make_tensor("s1", TensorProto.BFLOAT16, sc1.shape, sc1.view(torch.int16).numpy().tobytes(), raw=True),
-                  helper.make_tensor("w2", TensorProto.UINT8, p2.shape, p2.tobytes(), raw=True),
-                  helper.make_tensor("s2", TensorProto.BFLOAT16, sc2.shape, sc2.view(torch.int16).numpy().tobytes(), raw=True)]
+        inits += [
+            helper.make_tensor("w1", TensorProto.UINT8, p1.shape, p1.tobytes(), raw=True),
+            helper.make_tensor(
+                "s1", TensorProto.BFLOAT16, sc1.shape, sc1.view(torch.int16).numpy().tobytes(), raw=True
+            ),
+            helper.make_tensor("w2", TensorProto.UINT8, p2.shape, p2.tobytes(), raw=True),
+            helper.make_tensor(
+                "s2", TensorProto.BFLOAT16, sc2.shape, sc2.view(torch.int16).numpy().tobytes(), raw=True
+            ),
+        ]
         attrs.update(quant_type="int", expert_weight_bits=4, block_size=32, weights_prepacked=1)
         names = ["w1", "s1", "w2", "s2", "", ""]
     inits.append(helper.make_tensor("bias", TensorProto.FLOAT, [E], bias.numpy().tobytes(), raw=True))
-    node = helper.make_node("QMoE", ["x", "logits", names[0], names[1], "", names[2], names[3], "", "", "", "", "", "",
-                                     "", "bias", names[4], names[5]], ["y"], domain=MS, **attrs)
-    sess = session(helper.make_graph([node], "g", [vi("x", TensorProto.BFLOAT16, ["n", H]),
-                                                   vi("logits", TensorProto.FLOAT, ["n", E])],
-                                     [vi("y", TensorProto.BFLOAT16, ["n", H])], inits))
+    node = helper.make_node(
+        "QMoE",
+        [
+            "x",
+            "logits",
+            names[0],
+            names[1],
+            "",
+            names[2],
+            names[3],
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "bias",
+            names[4],
+            names[5],
+        ],
+        ["y"],
+        domain=MS,
+        **attrs,
+    )
+    sess = session(
+        helper.make_graph(
+            [node],
+            "g",
+            [vi("x", TensorProto.BFLOAT16, ["n", H]), vi("logits", TensorProto.FLOAT, ["n", E])],
+            [vi("y", TensorProto.BFLOAT16, ["n", H])],
+            inits,
+        )
+    )
     ok = True
     for n in tokens:
         x = (torch.randn(n, H, device="cuda") * 2.0).bfloat16()
@@ -227,16 +301,16 @@ def test_qmoe(experts="mxfp4", tokens=(1, 2, 8, 64, 700)):
         for t in range(n):
             for j in range(K):
                 e = int(ids[t, j])
-                h = relu2_clamped(torch.matmul(x[t:t + 1], W1[e].t()))
+                h = relu2_clamped(torch.matmul(x[t : t + 1], W1[e].t()))
                 ref[t] += wts[t, j] * torch.matmul(h, W2[e].t())[0].float()
         rel = ((y.float() - ref).norm() / ref.norm()).item()
         plain = torch.zeros(n, H, device="cuda")  # what an unclamped squared ReLU would give
         for t in range(min(n, 4)):
             for j in range(K):
                 e = int(ids[t, j])
-                h = torch.square(torch.relu(torch.matmul(x[t:t + 1], W1[e].t()).float())).bfloat16()
+                h = torch.square(torch.relu(torch.matmul(x[t : t + 1], W1[e].t()).float())).bfloat16()
                 plain[t] += wts[t, j] * torch.matmul(h, W2[e].t())[0].float()
-        rel_plain = ((plain[:min(n, 4)] - ref[:min(n, 4)]).norm() / ref[:min(n, 4)].norm()).item()
+        rel_plain = ((plain[: min(n, 4)] - ref[: min(n, 4)]).norm() / ref[: min(n, 4)].norm()).item()
         print(f"qmoe {experts} tokens={n}: rel err {rel:.4e} (unclamped relu2 would be {rel_plain:.3e})")
         ok &= rel < 2e-2
     return ok
@@ -245,7 +319,7 @@ def test_qmoe(experts="mxfp4", tokens=(1, 2, 8, 64, 700)):
 def test_moepacked_cptc(var=False, tokens=(1, 2, 8, 64, 700)):
     """MoEPacked CPTC_INT8 (fixed FC1/FC2 rates) or CPTC_INT8_VAR (per-expert rates) relu2 experts of checkpoint layer
     5 against the quantizer's own dequantized weights."""
-    sys.path.insert(0, "/home/tlwu/git/cptc_quant")
+    sys.path.insert(0, os.environ.get("CPTC_QUANT", "cptc_quant"))
     from cptc_nemochonk import zero_dead_channels
     from cptc_quant.bit_allocation import cptc_packed_type
     from cptc_quant.cuda_backend import CudaBackend
@@ -253,9 +327,15 @@ def test_moepacked_cptc(var=False, tokens=(1, 2, 8, 64, 700)):
     from pytorch_ref import Checkpoint
 
     E, K, H = 64, 10, 768
-    ck = Checkpoint(Path("/data/models/NemoChonk-Nano-95B-A7B-Preview"))
-    deq = lambda e, n: dequant_mxfp4(ck.get(f"layers.5.experts.{e}.{n}.weight").cuda(),  # noqa: E731
-                                     ck.get(f"layers.5.experts.{e}.{n}.weight_scale").cuda(), torch.float32)
+    ck = Checkpoint(Path(os.environ.get("NEMOCHONK_MODEL", "NemoChonk-Nano-95B-A7B-Preview")))
+
+    def deq(e, n):
+        return dequant_mxfp4(
+            ck.get(f"layers.5.experts.{e}.{n}.weight").cuda(),
+            ck.get(f"layers.5.experts.{e}.{n}.weight_scale").cuda(),
+            torch.float32,
+        )
+
     w1 = zero_dead_channels(torch.stack([deq(e, "w1") for e in range(E)]).transpose(1, 2).cpu().numpy())  # [E, H, I]
     w2 = zero_dead_channels(torch.stack([deq(e, "w2") for e in range(E)]).transpose(1, 2).cpu().numpy())  # [E, I, H]
     be = CudaBackend(0)
@@ -268,23 +348,42 @@ def test_moepacked_cptc(var=False, tokens=(1, 2, 8, 64, 700)):
         t1 = t2 = 141
     else:
         r1, r2 = 3.0, 3.5
-        parts1 = [quantize_experts_batch_cptc(be, w1[s:s + 32], None, r1) for s in range(0, E, 32)]
-        parts2 = [quantize_experts_batch_cptc(be, w2[s:s + 32], None, r2) for s in range(0, E, 32)]
+        parts1 = [quantize_experts_batch_cptc(be, w1[s : s + 32], None, r1) for s in range(0, E, 32)]
+        parts2 = [quantize_experts_batch_cptc(be, w2[s : s + 32], None, r2) for s in range(0, E, 32)]
         g, q1 = np.concatenate([p[0] for p in parts1]), np.concatenate([p[1] for p in parts1])
         d, q2 = np.concatenate([p[0] for p in parts2]), np.concatenate([p[1] for p in parts2])
         t1, t2 = cptc_packed_type(r1), cptc_packed_type(r2)
     W1 = torch.from_numpy(q1).cuda().transpose(1, 2).bfloat16()  # [E, I, H]
     W2 = torch.from_numpy(q2).cuda().transpose(1, 2).bfloat16()  # [E, H, I]
     bias = (torch.randn(E) * 0.05).float()
-    inits = [helper.make_tensor("gate", TensorProto.UINT8, g.shape, g.tobytes(), raw=True),
-             helper.make_tensor("down", TensorProto.UINT8, d.shape, d.tobytes(), raw=True),
-             helper.make_tensor("bias", TensorProto.FLOAT, [E], bias.numpy().tobytes(), raw=True)]
-    node = helper.make_node("MoEPacked", ["x", "logits", "gate", "", "down", "", "", "", "bias"], ["y"], domain=MS,
-                            k=K, activation_type="relu2", relu2_softcap=16.0, routing_type="sigmoid",
-                            normalize_routing_weights=1, routed_scaling_factor=3.16, gate_type=t1, down_type=t2)
-    sess = session(helper.make_graph([node], "g", [vi("x", TensorProto.BFLOAT16, ["n", H]),
-                                                   vi("logits", TensorProto.FLOAT, ["n", E])],
-                                     [vi("y", TensorProto.BFLOAT16, ["n", H])], inits))
+    inits = [
+        helper.make_tensor("gate", TensorProto.UINT8, g.shape, g.tobytes(), raw=True),
+        helper.make_tensor("down", TensorProto.UINT8, d.shape, d.tobytes(), raw=True),
+        helper.make_tensor("bias", TensorProto.FLOAT, [E], bias.numpy().tobytes(), raw=True),
+    ]
+    node = helper.make_node(
+        "MoEPacked",
+        ["x", "logits", "gate", "", "down", "", "", "", "bias"],
+        ["y"],
+        domain=MS,
+        k=K,
+        activation_type="relu2",
+        relu2_softcap=16.0,
+        routing_type="sigmoid",
+        normalize_routing_weights=1,
+        routed_scaling_factor=3.16,
+        gate_type=t1,
+        down_type=t2,
+    )
+    sess = session(
+        helper.make_graph(
+            [node],
+            "g",
+            [vi("x", TensorProto.BFLOAT16, ["n", H]), vi("logits", TensorProto.FLOAT, ["n", E])],
+            [vi("y", TensorProto.BFLOAT16, ["n", H])],
+            inits,
+        )
+    )
     ok = True
     for n in tokens:
         x = (torch.randn(n, H, device="cuda") * 2.0).bfloat16()

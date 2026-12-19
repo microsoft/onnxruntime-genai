@@ -1,5 +1,6 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
+# ruff: noqa: PLC0415
 """KLD of an exported NemoChonk package against the PyTorch BF16 reference.
 
   make-ref:  tokenize the evaluation corpus and save reference logits (one safetensors file per sequence)
@@ -13,15 +14,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
 from pathlib import Path
 
 import torch
+from pytorch_ref import compute_kld
 from safetensors.torch import load_file, save_file
 
-from pytorch_ref import compute_kld
-
-MODEL = Path("/data/models/NemoChonk-Nano-95B-A7B-Preview")
+MODEL = Path(os.environ.get("NEMOCHONK_MODEL", "NemoChonk-Nano-95B-A7B-Preview"))
 
 
 def build_corpus(seq_len: int) -> dict[str, list[int]]:
@@ -33,15 +34,20 @@ def build_corpus(seq_len: int) -> dict[str, list[int]]:
     mt = MistralTokenizer.from_file(str(MODEL / "tekken.json"))
     tok = mt.instruct_tokenizer.tokenizer
     wiki = "".join(load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="test")["text"])
-    prose = [1] + tok.encode(wiki[:200000], bos=False, eos=False)[: seq_len - 1]
+    prose = [1, *tok.encode(wiki[:200000], bos=False, eos=False)[: seq_len - 1]]
     article = wiki[200000:260000]
-    req = ChatCompletionRequest(messages=[UserMessage(
-        content="Read the following article and then write a detailed outline of its main topics.\n\n" + article)],
-        reasoning_effort="high")
+    req = ChatCompletionRequest(
+        messages=[
+            UserMessage(
+                content="Read the following article and then write a detailed outline of its main topics.\n\n" + article
+            )
+        ],
+        reasoning_effort="high",
+    )
     chat = mt.encode_chat_completion(req).tokens[:seq_len]
-    code_files = sorted(Path("/home/tlwu/git/genai_nemochonk/src/python/py/models/builders").glob("*.py"))
+    code_files = sorted(Path(__file__).resolve().parents[3] / "src/python/py/models/builders".glob("*.py"))
     code_text = "\n\n".join(p.read_text() for p in code_files[:6])
-    code = [1] + tok.encode(code_text, bos=False, eos=False)[: seq_len - 1]
+    code = [1, *tok.encode(code_text, bos=False, eos=False)[: seq_len - 1]]
     return {"prose": prose, "chat": chat, "code": code}
 
 
@@ -73,8 +79,9 @@ def evaluate(args):
     score_from = json.loads(score_path.read_text()) if score_path.exists() else {}
     if args.only:
         corpus = {k: v for k, v in corpus.items() if any(k.startswith(p) for p in args.only)}
-    model = OrtNemoChonk(args.onnx, max_tokens=max(len(v) for v in corpus.values()) + 16,
-                         session_config=json.loads(args.session_config))
+    model = OrtNemoChonk(
+        args.onnx, max_tokens=max(len(v) for v in corpus.values()) + 16, session_config=json.loads(args.session_config)
+    )
     report, all_ref, all_q = {}, [], []
     for name, ids in corpus.items():
         model.reset()
@@ -84,7 +91,7 @@ def evaluate(args):
         ref = load_file(str(args.ref / f"{name}.safetensors"))["logits"].to(logits.device)
         start = score_from.get(name, 0)
         if start:
-            ref, logits = ref[start - 1:], logits[start - 1:]
+            ref, logits = ref[start - 1 :], logits[start - 1 :]
         report[name] = compute_kld(ref, logits)
         report[name]["prefill_s"] = round(dt, 2)
         split = max(0, min(2048, len(ids)) - (start - 1 if start else 0))
@@ -97,7 +104,7 @@ def evaluate(args):
             all_q.append(logits.cpu())
         print(name, json.dumps(report[name]), flush=True)
         del ref, logits
-    kl = [compute_kld(r.cuda(), q.cuda()) for r, q in zip(all_ref, all_q)]
+    kl = [compute_kld(r.cuda(), q.cuda()) for r, q in zip(all_ref, all_q, strict=False)]
     n = sum(k["num_tokens"] for k in kl)
     report["overall"] = {
         "mean_kld": sum(k["mean_kld"] * k["num_tokens"] for k in kl) / n,

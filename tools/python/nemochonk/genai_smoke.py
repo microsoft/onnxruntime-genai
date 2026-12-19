@@ -1,8 +1,9 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
+# ruff: noqa: PLC0415
 """Greedy generation through the GenAI Engine; optionally cross-check the tokens with the direct ORT runner.
 
-  python genai_smoke.py --model <pkg> --prompt "..." --max-new 64 [--compare-ort]
+python genai_smoke.py --model <pkg> --prompt "..." --max-new 64 [--compare-ort]
 """
 
 from __future__ import annotations
@@ -16,10 +17,9 @@ from pathlib import Path
 
 import numpy as np
 
-GENAI_WHEEL = "/home/tlwu/git/genai_nemochonk/build/cuda13.5/Release/wheel"
-PLUGIN = os.environ.get(
-    "NEMOCHONK_EP_LIB", "/home/tlwu/git/ort_nemochonk/build/cuda13.5/Release/libonnxruntime_providers_cuda.so")
-TEKKEN = Path("/data/models/NemoChonk-Nano-95B-A7B-Preview/tekken.json")
+GENAI_WHEEL = os.environ.get("NEMOCHONK_GENAI_WHEEL", "")
+PLUGIN = os.environ.get("NEMOCHONK_EP_LIB", "libonnxruntime_providers_cuda.so")
+TEKKEN = Path(os.environ.get("NEMOCHONK_MODEL", "NemoChonk-Nano-95B-A7B-Preview")) / "tekken.json"
 
 
 def encode_chat(prompt: str, effort: str) -> list[int]:
@@ -28,8 +28,9 @@ def encode_chat(prompt: str, effort: str) -> list[int]:
     from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
 
     mt = MistralTokenizer.from_file(str(TEKKEN))
-    return mt.encode_chat_completion(ChatCompletionRequest(messages=[UserMessage(content=prompt)],
-                                                           reasoning_effort=effort)).tokens
+    return mt.encode_chat_completion(
+        ChatCompletionRequest(messages=[UserMessage(content=prompt)], reasoning_effort=effort)
+    ).tokens
 
 
 def decode(ids: list[int]) -> str:
@@ -42,14 +43,15 @@ def decode(ids: list[int]) -> str:
 
 class GenAIEngine:
     def __init__(self, model_dir, overlay: dict | None = None):
-        sys.path.insert(0, GENAI_WHEEL)
+        if GENAI_WHEEL:
+            sys.path.insert(0, GENAI_WHEEL)
         import onnxruntime  # noqa: F401  (load this build's ORT before GenAI)
         import onnxruntime_genai as og
 
         self.og = og
         try:
             og.register_execution_provider_library("CUDAExecutionProvider", PLUGIN)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             if "already" not in str(exc).lower():
                 raise
         t0 = time.time()
@@ -62,8 +64,9 @@ class GenAIEngine:
         self.engine = og.Engine(self.model)
         self.load_s = time.time() - t0
 
-    def generate(self, prompt_ids: list[int], max_new: int, do_sample=False, temperature=1.0, top_p=1.0,
-                 seed=None) -> tuple[list[int], dict]:
+    def generate(
+        self, prompt_ids: list[int], max_new: int, do_sample=False, temperature=1.0, top_p=1.0, seed=None
+    ) -> tuple[list[int], dict]:
         og = self.og
         req = self.engine.create_request()
         turn = og.TurnOptions(req)
@@ -84,8 +87,12 @@ class GenAIEngine:
                     out.append(int(ev.token))
         t1 = time.time()
         req.close()
-        stats = {"ttft_s": (t_first or t1) - t0, "total_s": t1 - t0, "new_tokens": len(out),
-                 "decode_tps": (len(out) - 1) / max(t1 - (t_first or t1), 1e-9) if len(out) > 1 else 0.0}
+        stats = {
+            "ttft_s": (t_first or t1) - t0,
+            "total_s": t1 - t0,
+            "new_tokens": len(out),
+            "decode_tps": (len(out) - 1) / max(t1 - (t_first or t1), 1e-9) if len(out) > 1 else 0.0,
+        }
         return out, stats
 
 

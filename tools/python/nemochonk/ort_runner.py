@@ -1,5 +1,6 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
+# ruff: noqa: PLC0415
 """Run an exported NemoChonk decoder for one request directly with ONNX Runtime and the CUDA plugin EP.
 
 The state tensors are torch allocations bound to both the past input and the present output (aliased, as the Engine
@@ -18,8 +19,7 @@ import numpy as np
 import torch
 from onnx import TensorProto
 
-DEFAULT_PLUGIN = os.environ.get(
-    "NEMOCHONK_EP_LIB", "/home/tlwu/git/ort_nemochonk/build/cuda13.5/Release/libonnxruntime_providers_cuda.so")
+DEFAULT_PLUGIN = os.environ.get("NEMOCHONK_EP_LIB", "libonnxruntime_providers_cuda.so")
 
 _ONNX_FROM_TORCH = {
     torch.bfloat16: TensorProto.BFLOAT16,
@@ -33,8 +33,16 @@ _TORCH_FROM_ONNX = {v: k for k, v in _ONNX_FROM_TORCH.items()}
 
 
 class OrtNemoChonk:
-    def __init__(self, model_dir, plugin=DEFAULT_PLUGIN, max_tokens=8192, block_size=256, session_config=None,
-                 enable_profiling=False, filename=None):
+    def __init__(
+        self,
+        model_dir,
+        plugin=DEFAULT_PLUGIN,
+        max_tokens=8192,
+        block_size=256,
+        session_config=None,
+        enable_profiling=False,
+        filename=None,
+    ):
         import onnxruntime as ort
 
         self.ort = ort
@@ -46,7 +54,7 @@ class OrtNemoChonk:
         self.gdp_layers = groups.get("fixed_recurrent", [])
         try:
             ort.register_execution_provider_library("CUDAExecutionProvider", plugin)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             if "already" not in str(exc).lower():
                 raise
         so = ort.SessionOptions()
@@ -78,12 +86,18 @@ class OrtNemoChonk:
             if name.startswith("past_key_values."):
                 shape = [self.num_blocks, block_size, shape[2], shape[3]]
             elif name.startswith(("past_conv.", "past_recurrent.", "past.")):
-                shape = [1] + list(shape[1:])
+                shape = [1, *shape[1:]]
             else:
                 continue
-            dtype = _TORCH_FROM_ONNX[{"tensor(bfloat16)": TensorProto.BFLOAT16, "tensor(float)": TensorProto.FLOAT,
-                                      "tensor(int32)": TensorProto.INT32, "tensor(int8)": TensorProto.INT8,
-                                      "tensor(float16)": TensorProto.FLOAT16}[info.type]]
+            dtype = _TORCH_FROM_ONNX[
+                {
+                    "tensor(bfloat16)": TensorProto.BFLOAT16,
+                    "tensor(float)": TensorProto.FLOAT,
+                    "tensor(int32)": TensorProto.INT32,
+                    "tensor(int8)": TensorProto.INT8,
+                    "tensor(float16)": TensorProto.FLOAT16,
+                }[info.type]
+            ]
             self.state[name] = torch.zeros(shape, dtype=dtype, device=self.device)
         self.past = 0
 
@@ -124,8 +138,11 @@ class OrtNemoChonk:
         past = torch.tensor([self.past], dtype=torch.int32, device=self.device)
         table = torch.arange(self.num_blocks, dtype=torch.int32, device=self.device).reshape(1, -1)
         rows_t = torch.tensor(rows, dtype=torch.int32, device=self.device)
-        logits_dtype = {"tensor(float)": torch.float32, "tensor(float16)": torch.float16,
-                        "tensor(bfloat16)": torch.bfloat16}[self.outputs["logits"].type]
+        logits_dtype = {
+            "tensor(float)": torch.float32,
+            "tensor(float16)": torch.float16,
+            "tensor(bfloat16)": torch.bfloat16,
+        }[self.outputs["logits"].type]
         logits = torch.empty(len(rows), self.outputs["logits"].shape[1], dtype=logits_dtype, device=self.device)
         self._bind(io, "input_ids", ids_t)
         self._bind(io, "cumulative_sequence_lengths", cu)
@@ -159,7 +176,7 @@ class OrtNemoChonk:
         """Feed `ids` in chunks; returns logits for rows >= logits_from (absolute positions within `ids`)."""
         out = []
         for s in range(0, len(ids), chunk):
-            piece = ids[s:s + chunk]
+            piece = ids[s : s + chunk]
             rows = [i for i in range(len(piece)) if s + i >= logits_from]
             if rows:
                 out.append(self.forward(piece, rows))

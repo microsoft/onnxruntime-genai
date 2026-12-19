@@ -1,5 +1,6 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
+# ruff: noqa: N806, PLC0415
 """PyTorch reference for Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview), text only.
 
 Reads the Mistral-format release (``params.json`` + ``consolidated-*.safetensors``) directly and
@@ -31,7 +32,7 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
+import os
 import time
 from pathlib import Path
 
@@ -111,8 +112,23 @@ def layer_norm(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, eps: f
 if triton is not None:
 
     @triton.jit
-    def _gdp_kernel(q_ptr, k_ptr, v_ptr, beta_ptr, decay_ptr, a_log_ptr, dt_ptr, state_ptr, out_ptr, T,
-                    H: tl.constexpr, DK: tl.constexpr, DV: tl.constexpr, NH: tl.constexpr, BV: tl.constexpr):
+    def _gdp_kernel(
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        beta_ptr,
+        decay_ptr,
+        a_log_ptr,
+        dt_ptr,
+        state_ptr,
+        out_ptr,
+        T,
+        H: tl.constexpr,
+        DK: tl.constexpr,
+        DV: tl.constexpr,
+        NH: tl.constexpr,
+        BV: tl.constexpr,
+    ):
         h = tl.program_id(0)
         rv = tl.program_id(1) * BV + tl.arange(0, BV)
         rk = tl.arange(0, DK)
@@ -151,9 +167,23 @@ def gdp_recurrence(q, k, v, beta, decay, a_log, dt_bias, state):
     if triton is not None and q.is_cuda:
         bv = 16
         _gdp_kernel[(GDP_HEADS, GDP_VALUE // bv)](
-            q.contiguous(), k.contiguous(), v.contiguous(), beta.contiguous(), decay.contiguous(),
-            a_log.float().contiguous(), dt_bias.float().contiguous(), state, out, T,
-            H=GDP_HEADS, DK=GDP_KEY, DV=GDP_VALUE, NH=GDP_STEPS, BV=bv, num_warps=4)
+            q.contiguous(),
+            k.contiguous(),
+            v.contiguous(),
+            beta.contiguous(),
+            decay.contiguous(),
+            a_log.float().contiguous(),
+            dt_bias.float().contiguous(),
+            state,
+            out,
+            T,
+            H=GDP_HEADS,
+            DK=GDP_KEY,
+            DV=GDP_VALUE,
+            NH=GDP_STEPS,
+            BV=bv,
+            num_warps=4,
+        )
         return out
     neg = -torch.exp(a_log.float())
     for t in range(T):
@@ -223,8 +253,18 @@ class Linear:
 
 
 class NemoChonkRef:
-    def __init__(self, model_dir, device="cuda:0", mxfp8=False, fp8_kv=True, use_indexer=True,
-                 experts_on_device=True, verbose=True, max_blocks=None, quant=None):
+    def __init__(
+        self,
+        model_dir,
+        device="cuda:0",
+        mxfp8=False,
+        fp8_kv=True,
+        use_indexer=True,
+        experts_on_device=True,
+        verbose=True,
+        max_blocks=None,
+        quant=None,
+    ):
         # quant: {group: bits} fake quantization with the package's MatMulNBits encoding (block 32). Groups:
         # gdp_proj, gdp_out, gdp_gate, attn_proj, indexer, dense_ffn, shared, latent, lm_head; "experts": 4
         # re-quantizes the decoded MXFP4 experts to INT4.
@@ -254,9 +294,12 @@ class NemoChonkRef:
         self.head = g("output.weight")
         if self.quant.get("lm_head", 16) < 16:
             from quant_utils import dequantize_blockwise, quantize_blockwise
+
             rows = []
             for v0 in range(0, self.head.shape[0], 32768):
-                packed, scales = quantize_blockwise(self.head[v0:v0 + 32768], self.quant["lm_head"], 32, torch.float32)
+                packed, scales = quantize_blockwise(
+                    self.head[v0 : v0 + 32768], self.quant["lm_head"], 32, torch.float32
+                )
                 rows.append(dequantize_blockwise(packed, scales, self.quant["lm_head"]).to(dev, torch.bfloat16))
             self.head = torch.cat(rows)
         self.norm = g("norm.weight")
@@ -265,9 +308,15 @@ class NemoChonkRef:
         for idx, kind, has_moe in self.blocks:
             self.layers[idx] = self._load_block(idx, kind, has_moe, experts_on_device)
             if verbose:
-                print(f"\rloaded block {idx:2d} ({kind}{'E' if has_moe else ''})  {time.time() - t0:6.1f}s", end="", flush=True)
+                print(
+                    f"\rloaded block {idx:2d} ({kind}{'E' if has_moe else ''})  {time.time() - t0:6.1f}s",
+                    end="",
+                    flush=True,
+                )
         if verbose:
-            print(f"\nloaded in {time.time() - t0:.1f}s, device memory {torch.cuda.memory_allocated(dev) / 2**30:.1f} GiB")
+            print(
+                f"\nloaded in {time.time() - t0:.1f}s, device memory {torch.cuda.memory_allocated(dev) / 2**30:.1f} GiB"
+            )
 
     def _make_blocks(self):
         """[(checkpoint index, kind in 'M*-', has_moe)] in execution order."""
@@ -285,6 +334,7 @@ class NemoChonkRef:
         bits = self.quant.get(group, 16) if group else 16
         if bits < 16:
             from quant_utils import fake_quant
+
             return Linear(fake_quant(w, bits))
         if self.mxfp8 and self.ckpt.has(prefix + ".qscale_weight"):
             w = mxfp8_weight(w, self.ckpt.get(prefix + ".qscale_weight", self.device))
@@ -349,9 +399,12 @@ class NemoChonkRef:
         L["sw2"] = self._linear(f"{pre}.shared_experts.w2", "shared")
         edev = self.device if experts_on_device else "cpu"
         for n in ("w1", "w2"):
-            L[f"e_{n}"] = torch.stack([self.ckpt.get(f"{pre}.experts.{e}.{n}.weight", edev) for e in range(NUM_EXPERTS)])
+            L[f"e_{n}"] = torch.stack(
+                [self.ckpt.get(f"{pre}.experts.{e}.{n}.weight", edev) for e in range(NUM_EXPERTS)]
+            )
             L[f"e_{n}_scale"] = torch.stack(
-                [self.ckpt.get(f"{pre}.experts.{e}.{n}.weight_scale", edev) for e in range(NUM_EXPERTS)])
+                [self.ckpt.get(f"{pre}.experts.{e}.{n}.weight_scale", edev) for e in range(NUM_EXPERTS)]
+            )
 
     # ---- MTP head -----------------------------------------------------------------------------
 
@@ -367,8 +420,13 @@ class NemoChonkRef:
         L["ffn_norm"] = self.ckpt.get(f"{pre}.ffn_norm.weight", self.device)
         self._load_moe(pre, L)
         g = lambda n: self.ckpt.get(n, self.device)  # noqa: E731
-        self.mtp = {"layer": L, "norm_e": g("mtp_norm_e.weight"), "norm_h": g("mtp_norm_h.weight"),
-                    "linear": self._linear("mtp_linear", "mtp"), "norm": g("mtp_norm.weight")}
+        self.mtp = {
+            "layer": L,
+            "norm_e": g("mtp_norm_e.weight"),
+            "norm_h": g("mtp_norm_h.weight"),
+            "linear": self._linear("mtp_linear", "mtp"),
+            "norm": g("mtp_norm.weight"),
+        }
 
     @torch.no_grad()
     def mtp_block(self, ids, h_prev):
@@ -410,11 +468,20 @@ class NemoChonkRef:
         qkv = torch.cat([q, k, v], dim=-1).float()  # [T, C]
         conv = F.conv1d(F.pad(qkv.t().unsqueeze(0), (3, 0)), L["conv"].unsqueeze(1), groups=qkv.shape[1])[0].t()
         conv = F.silu(conv).to(torch.bfloat16)
-        q, k, v = conv.split([GDP_HEADS * GDP_KEY, GDP_STEPS * GDP_HEADS * GDP_KEY, GDP_STEPS * GDP_HEADS * GDP_VALUE], dim=-1)
+        q, k, v = conv.split(
+            [GDP_HEADS * GDP_KEY, GDP_STEPS * GDP_HEADS * GDP_KEY, GDP_STEPS * GDP_HEADS * GDP_VALUE], dim=-1
+        )
         state = torch.zeros(GDP_HEADS, GDP_VALUE, GDP_KEY, dtype=torch.float32, device=x.device)
-        o = gdp_recurrence(q.view(T, GDP_HEADS, GDP_KEY), k.view(T, GDP_HEADS, GDP_STEPS, GDP_KEY),
-                           v.view(T, GDP_HEADS, GDP_STEPS, GDP_VALUE), beta.view(T, GDP_HEADS, GDP_STEPS),
-                           decay.view(T, GDP_HEADS), L["a_log"], L["dt_bias"], state)
+        o = gdp_recurrence(
+            q.view(T, GDP_HEADS, GDP_KEY),
+            k.view(T, GDP_HEADS, GDP_STEPS, GDP_KEY),
+            v.view(T, GDP_HEADS, GDP_STEPS, GDP_VALUE),
+            beta.view(T, GDP_HEADS, GDP_STEPS),
+            decay.view(T, GDP_HEADS),
+            L["a_log"],
+            L["dt_bias"],
+            state,
+        )
         g = gate.float().view(T, GDP_HEADS, GDP_VALUE)
         y = o.float() * F.silu(g)
         y = y * torch.rsqrt(y.square().mean(-1, keepdim=True) + RMS_EPS)
@@ -479,14 +546,15 @@ class NemoChonkRef:
         order = torch.argsort(flat, stable=True)
         experts, counts = torch.unique_consecutive(flat[order], return_counts=True)
         offset = 0
-        for e, c in zip(experts.tolist(), counts.tolist()):
-            pairs = order[offset:offset + c]
+        for e, c in zip(experts.tolist(), counts.tolist(), strict=False):
+            pairs = order[offset : offset + c]
             offset += c
             tok = pairs // TOP_K
             w1 = dequant_mxfp4(L["e_w1"][e].to(self.device), L["e_w1_scale"][e].to(self.device))
             w2 = dequant_mxfp4(L["e_w2"][e].to(self.device), L["e_w2_scale"][e].to(self.device))
             if self.quant.get("experts", 16) < 16:
                 from quant_utils import fake_quant
+
                 w1 = fake_quant(w1.float(), self.quant["experts"]).bfloat16()
                 w2 = fake_quant(w2.float(), self.quant["experts"]).bfloat16()
             h = relu2_clamped(torch.matmul(latent[tok], w1.t()))
@@ -501,7 +569,6 @@ class NemoChonkRef:
     def forward(self, tokens, logits_from: int = 0, return_hidden=False, record_routes=None):
         """tokens: 1-D LongTensor (one sequence from position 0). Returns FP32 logits [T - logits_from, V]."""
         tokens = tokens.to(self.device)
-        T = tokens.shape[0]
         emb = self.embedding[tokens].float()
         streams = emb.unsqueeze(1).repeat(1, 3, 1).contiguous()  # [T, 3, D] fp32
         for idx, kind, has_moe in self.blocks:
@@ -528,14 +595,14 @@ class NemoChonkRef:
         hidden = self.read(streams[logits_from:], torch.sigmoid(self.readout.float()), self.norm)
         if return_hidden:
             return hidden
-        return torch.cat([self._head_fp32(hidden[s:s + 512]) for s in range(0, hidden.shape[0], 512)])
+        return torch.cat([self._head_fp32(hidden[s : s + 512]) for s in range(0, hidden.shape[0], 512)])
 
     def _head_fp32(self, h):
         # FP32 unembedding of BF16 activations and weights, in vocabulary tiles to bound memory.
         rows = []
         hf = h.float()
         for v0 in range(0, self.head.shape[0], 65536):
-            rows.append(torch.matmul(hf, self.head[v0:v0 + 65536].float().t()))
+            rows.append(torch.matmul(hf, self.head[v0 : v0 + 65536].float().t()))
         return torch.cat(rows, dim=-1)
 
     @torch.no_grad()
@@ -547,7 +614,7 @@ class NemoChonkRef:
             seq = torch.cat([seq, torch.tensor([nxt])])
             if nxt in eos:
                 break
-        return seq[tokens.shape[0]:]
+        return seq[tokens.shape[0] :]
 
 
 def compute_kld(logits_ref: torch.Tensor, logits_quant: torch.Tensor) -> dict:
@@ -556,13 +623,18 @@ def compute_kld(logits_ref: torch.Tensor, logits_quant: torch.Tensor) -> dict:
     q_log = F.log_softmax(logits_quant.float(), dim=-1)
     kld = (p_log.exp() * (p_log - q_log)).sum(-1)
     same = (logits_ref.argmax(-1) == logits_quant.argmax(-1)).float()
-    return {"mean_kld": float(kld.mean()), "median_kld": float(kld.median()), "max_kld": float(kld.max()),
-            "top1_match": float(same.mean()), "num_tokens": int(logits_ref.shape[0])}
+    return {
+        "mean_kld": float(kld.mean()),
+        "median_kld": float(kld.median()),
+        "max_kld": float(kld.max()),
+        "top1_match": float(same.mean()),
+        "num_tokens": int(logits_ref.shape[0]),
+    }
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--model", default="/data/models/NemoChonk-Nano-95B-A7B-Preview")
+    ap.add_argument("--model", default=os.environ.get("NEMOCHONK_MODEL", "NemoChonk-Nano-95B-A7B-Preview"))
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--prompt", default="What is the capital of France? Answer in one word.")
     ap.add_argument("--reasoning-effort", default="low")

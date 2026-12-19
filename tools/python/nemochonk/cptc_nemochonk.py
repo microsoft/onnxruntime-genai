@@ -34,17 +34,16 @@ import numpy as np
 import torch
 
 HERE = Path(__file__).resolve().parent
-CKPT = Path("/data/models/NemoChonk-Nano-95B-A7B-Preview")
-CPTC_QUANT = Path(os.environ.get("CPTC_QUANT", "/home/tlwu/git/cptc_quant"))
-GENAI_WHEEL = "/home/tlwu/git/genai_nemochonk/build/cuda13.5/Release/wheel"
-PLUGIN = os.environ.get(
-    "NEMOCHONK_EP_LIB", "/home/tlwu/git/ort_nemochonk/build/cuda13.5/Release/libonnxruntime_providers_cuda.so")
+CKPT = Path(os.environ.get("NEMOCHONK_MODEL", "NemoChonk-Nano-95B-A7B-Preview"))
+CPTC_QUANT = Path(os.environ.get("CPTC_QUANT", "cptc_quant"))
+GENAI_WHEEL = os.environ.get("NEMOCHONK_GENAI_WHEEL", "")
+PLUGIN = os.environ.get("NEMOCHONK_EP_LIB", "libonnxruntime_providers_cuda.so")
 LCB_HUB = Path.home() / ".cache/huggingface/hub/datasets--livecodebench--code_generation_lite/snapshots"
-LCB_PREPARE = Path("/home/tlwu/git/dev/scripts/h200_18_b")  # prepare_lcb.py: the evaluated prompt format
-LCB_EVAL = Path("/home/tlwu/nemochonk_runs/lcb_v6/samples.jsonl")
-MMLU = Path("/home/tlwu/git/dev/eval_runs/mmlu_pro_samples.jsonl")
+LCB_PREPARE = Path(os.environ.get("NEMOCHONK_LCB_PREPARE", "."))  # dir of prepare_lcb.py: the evaluated prompt format
+LCB_EVAL = Path(os.environ.get("NEMOCHONK_LCB_SAMPLES", "lcb_v6/samples.jsonl"))
+MMLU = Path(os.environ.get("NEMOCHONK_MMLU_SAMPLES", "mmlu_pro_samples.jsonl"))
 MMLU_EVAL_SAMPLES = 200  # eval_mmlu200.py picks lines[(i * n) // 200]
-EXL3_TRACE = Path("/data/models/Qwen4-35B-A3B-exl3/cal_trace.md")  # ExLlamaV3 self-calibration conversations
+EXL3_TRACE = Path(os.environ.get("NEMOCHONK_EXL3_TRACE", "cal_trace.md"))  # ExLlamaV3 self-calibration conversations
 
 RATES = (2.5, 3.0, 3.5, 4.0, 5.0)  # candidate CPTC rates (MoEPacked CPTC MoE rates are 1, 2, 2.5, 3, 3.5, 4, 5, 6)
 LATENT, INTER, NUM_EXPERTS, TOP_K = 768, 4096, 512, 10
@@ -53,26 +52,44 @@ PRIOR_TOKENS = 256.0  # pseudo-routes of the layer prior blended into every expe
 BATCH = 32  # experts per cptc_quant batch
 
 GENERAL_PROMPTS = [
-    ("Explain how a transformer language model is trained, from tokenization to the optimizer, for a software "
-     "engineer who knows basic linear algebra."),
+    (
+        "Explain how a transformer language model is trained, from tokenization to the optimizer, for a software "
+        "engineer who knows basic linear algebra."
+    ),
     "Prove that there are infinitely many primes congruent to 3 modulo 4.",
-    ("A train leaves city A at 9:00 at 80 km/h and another leaves city B, 400 km away, at 10:00 at 120 km/h towards A. "
-     "When and where do they meet? Then redo the problem if the second train stops for 15 minutes halfway."),
-    ("Write a short story (about 600 words) about a lighthouse keeper who discovers that the light is being used to "
-     "send messages."),
-    ("Compare PostgreSQL and SQLite for an embedded analytics feature in a desktop application. Recommend one and "
-     "justify it."),
+    (
+        "A train leaves city A at 9:00 at 80 km/h and another leaves city B, 400 km away, at 10:00 at 120 km/h towards A. "
+        "When and where do they meet? Then redo the problem if the second train stops for 15 minutes halfway."
+    ),
+    (
+        "Write a short story (about 600 words) about a lighthouse keeper who discovers that the light is being used to "
+        "send messages."
+    ),
+    (
+        "Compare PostgreSQL and SQLite for an embedded analytics feature in a desktop application. Recommend one and "
+        "justify it."
+    ),
     "What were the main causes of the 2008 financial crisis, and which regulatory changes followed it?",
-    ("Derive the closed-form solution of ordinary least squares and discuss when the normal equations are numerically "
-     "unstable."),
-    ("Translate the following into French, then explain any idioms that do not translate literally: 'It's raining "
-     "cats and dogs, so let's not beat around the bush and call it a day.'"),
-    ("Design a rate limiter for a public REST API serving 50,000 requests per second across 20 servers. Discuss the "
-     "algorithms, the data store and the failure modes."),
-    ("Explain the photoelectric effect and why it supported the photon model of light. Include a worked numerical "
-     "example."),
-    ("Review this C function and list every bug: char* dup(const char* s) { char* d = malloc(strlen(s)); "
-     "strcpy(d, s); return d; }"),
+    (
+        "Derive the closed-form solution of ordinary least squares and discuss when the normal equations are numerically "
+        "unstable."
+    ),
+    (
+        "Translate the following into French, then explain any idioms that do not translate literally: 'It's raining "
+        "cats and dogs, so let's not beat around the bush and call it a day.'"
+    ),
+    (
+        "Design a rate limiter for a public REST API serving 50,000 requests per second across 20 servers. Discuss the "
+        "algorithms, the data store and the failure modes."
+    ),
+    (
+        "Explain the photoelectric effect and why it supported the photon model of light. Include a worked numerical "
+        "example."
+    ),
+    (
+        "Review this C function and list every bug: char* dup(const char* s) { char* d = malloc(strlen(s)); "
+        "strcpy(d, s); return d; }"
+    ),
     "Plan a one-week study schedule to learn the basics of Rust for an experienced C++ developer.",
 ]
 
@@ -123,8 +140,18 @@ def spawn(stage: str, args, gpus: list[int], extra: list[str]):
     procs = []
     for shard, gpu in enumerate(gpus):
         log = args.work / f"{stage}_shard{shard}.log"
-        cmd = [sys.executable, __file__, stage, "--work", str(args.work), "--worker", str(shard),
-               "--shards", str(len(gpus)), *extra]
+        cmd = [
+            sys.executable,
+            __file__,
+            stage,
+            "--work",
+            str(args.work),
+            "--worker",
+            str(shard),
+            "--shards",
+            str(len(gpus)),
+            *extra,
+        ]
         env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(gpu))
         with open(log, "w") as f:
             procs.append((shard, subprocess.Popen(cmd, env=env, stdout=f, stderr=subprocess.STDOUT)))
@@ -150,24 +177,40 @@ def calibration_prompts(n_code: int, n_general: int, seed: int) -> list[dict]:
             for line in f:
                 r = json.loads(line)
                 qid = r["question_id"]
-                if (r["difficulty"] == "easy" and r["contest_date"] < "2025-01-01" and qid not in evaluated
-                        and qid not in seen):
+                if (
+                    r["difficulty"] == "easy"
+                    and r["contest_date"] < "2025-01-01"
+                    and qid not in evaluated
+                    and qid not in seen
+                ):
                     seen.add(qid)
-                    pool.append({"question_id": qid, "question_content": r["question_content"],
-                                 "starter_code": r.get("starter_code", "")})
+                    pool.append(
+                        {
+                            "question_id": qid,
+                            "question_content": r["question_content"],
+                            "starter_code": r.get("starter_code", ""),
+                        }
+                    )
     rng = random.Random(seed)
     rng.shuffle(pool)
-    prompts = [{"kind": "code", "id": r["question_id"],
-                "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": build_prompt(r)}]}
-               for r in pool[:n_code]]
+    prompts = [
+        {
+            "kind": "code",
+            "id": r["question_id"],
+            "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": build_prompt(r)}],
+        }
+        for r in pool[:n_code]
+    ]
     lines = MMLU.read_text().splitlines()
     evaluated_mmlu = {(i * len(lines)) // MMLU_EVAL_SAMPLES for i in range(MMLU_EVAL_SAMPLES)}
     others = [i for i in range(len(lines)) if i not in evaluated_mmlu]
     rng.shuffle(others)
-    for i in others[:max(n_general - len(GENERAL_PROMPTS), 0)]:
+    for i in others[: max(n_general - len(GENERAL_PROMPTS), 0)]:
         prompts.append({"kind": "mmlu", "id": f"mmlu_{i}", "messages": json.loads(lines[i])["input"]})
-    prompts += [{"kind": "general", "id": f"general_{j}", "messages": [{"role": "user", "content": text}]}
-                for j, text in enumerate(GENERAL_PROMPTS)]
+    prompts += [
+        {"kind": "general", "id": f"general_{j}", "messages": [{"role": "user", "content": text}]}
+        for j, text in enumerate(GENERAL_PROMPTS)
+    ]
     print(f"{len(pool)} eligible easy LCB problems; prompts: {n_code} code, {len(prompts) - n_code} general")
     return prompts
 
@@ -190,7 +233,8 @@ def exl3_prompts(path: Path = EXL3_TRACE) -> list[dict]:
 
 
 def traces_worker(args):
-    sys.path.insert(0, GENAI_WHEEL)
+    if GENAI_WHEEL:
+        sys.path.insert(0, GENAI_WHEEL)
     import onnxruntime_genai as og  # noqa: PLC0415
     from mistral_common.protocol.instruct.messages import SystemMessage, UserMessage  # noqa: PLC0415
     from mistral_common.protocol.instruct.request import ChatCompletionRequest  # noqa: PLC0415
@@ -199,22 +243,37 @@ def traces_worker(args):
     mt = MistralTokenizer.from_file(str(CKPT / "tekken.json"))
     prompts = json.loads((args.work / "prompts.json").read_text())
     out_dir = args.work / "traces"
-    mine = [i for i in range(len(prompts)) if i % args.shards == args.worker and not (out_dir / f"{i:04d}.json").exists()]
+    mine = [
+        i for i in range(len(prompts)) if i % args.shards == args.worker and not (out_dir / f"{i:04d}.json").exists()
+    ]
     if not mine:
         return
     og.register_execution_provider_library("CUDAExecutionProvider", PLUGIN)
     cfg = og.Config(str(args.model))
-    cfg.overlay(json.dumps({"engine": {"dynamic_batching": {"max_batch_size": args.batch}},
-                            "search": {"do_sample": True, "temperature": 1.0, "top_p": 0.95, "top_k": 20,
-                                       "random_seed": args.seed + args.worker}}))
+    cfg.overlay(
+        json.dumps(
+            {
+                "engine": {"dynamic_batching": {"max_batch_size": args.batch}},
+                "search": {
+                    "do_sample": True,
+                    "temperature": 1.0,
+                    "top_p": 0.95,
+                    "top_k": 20,
+                    "random_seed": args.seed + args.worker,
+                },
+            }
+        )
+    )
     engine = og.Engine(og.Model(cfg))
     buf = engine.create_event_buffer(256)
     active, queue = {}, list(mine)
 
     def start(i):
         p = prompts[i]
-        msgs = [SystemMessage(content=m["content"]) if m["role"] == "system" else UserMessage(content=m["content"])
-                for m in p["messages"]]
+        msgs = [
+            SystemMessage(content=m["content"]) if m["role"] == "system" else UserMessage(content=m["content"])
+            for m in p["messages"]
+        ]
         ids = mt.encode_chat_completion(ChatCompletionRequest(messages=msgs, reasoning_effort="high")).tokens
         req = engine.create_request()
         turn = og.TurnOptions(req)
@@ -238,11 +297,19 @@ def traces_worker(args):
             failed = bool(ev.flags & og.EngineEventFlags.FAILED)
             if failed or ev.flags & og.EngineEventFlags.TURN_FINISHED:
                 p = prompts[st["i"]]
-                rec = {"kind": p["kind"], "id": p["id"], "prompt": st["prompt"], "gen": st["gen"],
-                       "finish": "FAILED" if failed else str(ev.finish_reason)}
+                rec = {
+                    "kind": p["kind"],
+                    "id": p["id"],
+                    "prompt": st["prompt"],
+                    "gen": st["gen"],
+                    "finish": "FAILED" if failed else str(ev.finish_reason),
+                }
                 (out_dir / f"{st['i']:04d}.json").write_text(json.dumps(rec))
-                print(f"[{args.worker}] {st['i']:4d} {p['kind']:7s} prompt {len(st['prompt']):5d} gen {len(st['gen']):5d} "
-                      f"{rec['finish']}", flush=True)
+                print(
+                    f"[{args.worker}] {st['i']:4d} {p['kind']:7s} prompt {len(st['prompt']):5d} gen {len(st['gen']):5d} "
+                    f"{rec['finish']}",
+                    flush=True,
+                )
                 st["req"].close()
                 del active[id(ev.request)]
 
@@ -254,11 +321,25 @@ def stage_traces(args):
     (args.work / "traces").mkdir(exist_ok=True)
     prompts_path = args.work / "prompts.json"
     if not prompts_path.exists():
-        prompts = (exl3_prompts() if args.prompt_set == "exl3" else
-                   calibration_prompts(args.code, args.general, args.seed))
+        prompts = (
+            exl3_prompts() if args.prompt_set == "exl3" else calibration_prompts(args.code, args.general, args.seed)
+        )
         prompts_path.write_text(json.dumps(prompts))
-    spawn("traces", args, args.gpus, ["--model", str(args.model), "--batch", str(args.batch), "--max-new",
-                                      str(args.max_new), "--seed", str(args.seed)])
+    spawn(
+        "traces",
+        args,
+        args.gpus,
+        [
+            "--model",
+            str(args.model),
+            "--batch",
+            str(args.batch),
+            "--max-new",
+            str(args.max_new),
+            "--seed",
+            str(args.seed),
+        ],
+    )
     traces = [json.loads(p.read_text()) for p in sorted((args.work / "traces").glob("*.json"))]
     tokens = {}
     for t in traces:
@@ -267,8 +348,11 @@ def stage_traces(args):
 
 
 def load_traces(work: Path) -> list[dict]:
-    return [json.loads(p.read_text()) for p in sorted((work / "traces").glob("*.json"))
-            if json.loads(p.read_text())["finish"] != "FAILED"]
+    return [
+        json.loads(p.read_text())
+        for p in sorted((work / "traces").glob("*.json"))
+        if json.loads(p.read_text())["finish"] != "FAILED"
+    ]
 
 
 # ---------------------------------------------------------------------------------------------
@@ -279,7 +363,7 @@ def load_traces(work: Path) -> list[dict]:
 def capture_worker(args):
     from pytorch_ref import NemoChonkRef  # noqa: PLC0415
 
-    traces = load_traces(args.work)[args.worker::args.shards]
+    traces = load_traces(args.work)[args.worker :: args.shards]
     model = NemoChonkRef(str(CKPT), device="cuda:0", verbose=False)
     layer_of = {id(L): idx for idx, L in model.layers.items()}
     records: dict[int, list] = {}
@@ -293,7 +377,8 @@ def capture_worker(args):
         weights = sel * (3.16 / sel.sum(-1, keepdim=True).clamp_min(torch.finfo(torch.float32).tiny))
         keep = slice(state["from"], None)
         records.setdefault(layer_of[id(L)], []).append(
-            (L["compress"](routed_in)[keep].cpu(), ids[keep].to(torch.int16).cpu(), weights[keep].cpu()))
+            (L["compress"](routed_in)[keep].cpu(), ids[keep].to(torch.int16).cpu(), weights[keep].cpu())
+        )
         return out, ids
 
     model.routed_experts = hooked
@@ -305,8 +390,14 @@ def capture_worker(args):
         print(f"[{args.worker}] {n + 1}/{len(traces)} {len(toks)} tokens {time.time() - t0:.0f}s", flush=True)
     out = args.work / "capture"
     for idx, recs in records.items():
-        torch.save({"latent": torch.cat([r[0] for r in recs]), "ids": torch.cat([r[1] for r in recs]),
-                    "weights": torch.cat([r[2] for r in recs])}, out / f"L{idx:02d}_shard{args.worker}.pt")
+        torch.save(
+            {
+                "latent": torch.cat([r[0] for r in recs]),
+                "ids": torch.cat([r[1] for r in recs]),
+                "weights": torch.cat([r[2] for r in recs]),
+            },
+            out / f"L{idx:02d}_shard{args.worker}.pt",
+        )
 
 
 def stage_capture(args):
@@ -318,8 +409,11 @@ def stage_capture(args):
 
 def load_capture(work: Path, idx: int):
     parts = [torch.load(p) for p in sorted((work / "capture").glob(f"L{idx:02d}_shard*.pt"))]
-    return (torch.cat([p["latent"] for p in parts]), torch.cat([p["ids"] for p in parts]),
-            torch.cat([p["weights"] for p in parts]))
+    return (
+        torch.cat([p["latent"] for p in parts]),
+        torch.cat([p["ids"] for p in parts]),
+        torch.cat([p["weights"] for p in parts]),
+    )
 
 
 # ---------------------------------------------------------------------------------------------
@@ -333,9 +427,20 @@ def expert_weights(idx: int, fc: int) -> torch.Tensor:
 
     ck = Checkpoint(CKPT)
     name = f"w{fc}"
-    w = torch.stack([dequant_mxfp4(ck.get(f"layers.{idx}.experts.{e}.{name}.weight").cuda(),
-                                   ck.get(f"layers.{idx}.experts.{e}.{name}.weight_scale").cuda(), torch.float32)
-                     for e in range(NUM_EXPERTS)]).transpose(1, 2).contiguous()  # [E, K, N]
+    w = (
+        torch.stack(
+            [
+                dequant_mxfp4(
+                    ck.get(f"layers.{idx}.experts.{e}.{name}.weight").cuda(),
+                    ck.get(f"layers.{idx}.experts.{e}.{name}.weight_scale").cuda(),
+                    torch.float32,
+                )
+                for e in range(NUM_EXPERTS)
+            ]
+        )
+        .transpose(1, 2)
+        .contiguous()
+    )  # [E, K, N]
     rms = w.pow(2).mean((1, 2), keepdim=True).sqrt()
     dead = (w.pow(2).mean(1, keepdim=True).sqrt() < 1e-6 * rms) | (w.pow(2).mean(2, keepdim=True).sqrt() < 1e-6 * rms)
     return w.masked_fill(dead, 0.0)
@@ -358,7 +463,7 @@ def routed_hessians(idx: int, work: Path, w1: torch.Tensor):
     mass = torch.zeros(NUM_EXPERTS, dtype=torch.float64)
     off = 0
     for e, c in enumerate(counts.tolist()):
-        sel = order[off:off + c]
+        sel = order[off : off + c]
         off += c
         if c == 0:
             continue
@@ -397,8 +502,11 @@ def quantize_worker(args):
         t0 = time.time()
         w = {1: expert_weights(idx, 1), 2: expert_weights(idx, 2)}
         h1, h2, mass, counts, priors, tau = routed_hessians(idx, args.work, w[1])
-        print(f"[{args.worker}] L{idx} hessians {time.time() - t0:.0f}s, routes {int(counts.sum())}, "
-              f"cold experts (<{PRIOR_TOKENS:.0f} routes) {int((counts < PRIOR_TOKENS).sum())}", flush=True)
+        print(
+            f"[{args.worker}] L{idx} hessians {time.time() - t0:.0f}s, routes {int(counts.sum())}, "
+            f"cold experts (<{PRIOR_TOKENS:.0f} routes) {int((counts < PRIOR_TOKENS).sum())}",
+            flush=True,
+        )
         result = {"mass": mass.numpy(), "counts": counts.numpy(), "tau": np.float64(tau)}
         for fc, hs in ((1, h1), (2, h2)):
             rates = only[(idx, fc)] if only else (extra_rates or RATES)
@@ -407,24 +515,29 @@ def quantize_worker(args):
             errors = {r: np.zeros(NUM_EXPERTS) for r in rates}
             slabs = {r: [] for r in rates}
             for s in range(0, NUM_EXPERTS, BATCH):
-                hb = hs[s:s + BATCH] + tau * prior  # importance-weighted Hessians (routed + prior pseudo-routes)
-                wb = w[fc][s:s + BATCH]
-                signal[s:s + BATCH] = torch.einsum("bkn,bkj,bjn->b", wb, hb, wb).double().cpu().numpy()
-                h_unit = (hb / (mass[s:s + BATCH].cuda().float() + tau).view(-1, 1, 1)).cpu().numpy()
+                hb = hs[s : s + BATCH] + tau * prior  # importance-weighted Hessians (routed + prior pseudo-routes)
+                wb = w[fc][s : s + BATCH]
+                signal[s : s + BATCH] = torch.einsum("bkn,bkj,bjn->b", wb, hb, wb).double().cpu().numpy()
+                h_unit = (hb / (mass[s : s + BATCH].cuda().float() + tau).view(-1, 1, 1)).cpu().numpy()
                 w_np = wb.cpu().numpy()
                 for r in rates:
-                    slab, q, _, _ = quantize_experts_batch_cptc(be, w_np, h_unit, r, refit_rounds=1,
-                                                                seed=1234 + idx * 1000 + s)
+                    slab, q, _, _ = quantize_experts_batch_cptc(
+                        be, w_np, h_unit, r, refit_rounds=1, seed=1234 + idx * 1000 + s
+                    )
                     d = wb - torch.from_numpy(q).cuda()
-                    errors[r][s:s + BATCH] = torch.einsum("bkn,bkj,bjn->b", d, hb, d).double().cpu().numpy()
+                    errors[r][s : s + BATCH] = torch.einsum("bkn,bkj,bjn->b", d, hb, d).double().cpu().numpy()
                     slabs[r].append(slab)
             for r in rates:
                 np.save(args.work / "slabs" / f"L{idx:02d}_fc{fc}_r{rate_tag(r)}.npy", np.concatenate(slabs[r]))
                 result[f"err_fc{fc}_r{rate_tag(r)}"] = errors[r]
             result[f"signal_fc{fc}"] = signal
             rel = {r: errors[r].sum() / signal.sum() for r in rates}
-            print(f"[{args.worker}] L{idx} fc{fc} rel output error " +
-                  " ".join(f"{r}:{v:.4f}" for r, v in rel.items()) + f"  {time.time() - t0:.0f}s", flush=True)
+            print(
+                f"[{args.worker}] L{idx} fc{fc} rel output error "
+                + " ".join(f"{r}:{v:.4f}" for r, v in rel.items())
+                + f"  {time.time() - t0:.0f}s",
+                flush=True,
+            )
         np.savez(done, **result)
         del w, h1, h2
         torch.cuda.empty_cache()
@@ -470,7 +583,7 @@ def noisy_routed_experts(model, L, routed_in, fc: int, sigma: float, gen: torch.
     experts, counts = torch.unique_consecutive(flat[order], return_counts=True)
     off = 0
     for e, c in zip(experts.tolist(), counts.tolist(), strict=True):
-        pairs = order[off:off + c]
+        pairs = order[off : off + c]
         off += c
         tok = pairs // TOP_K
         w1 = dequant_mxfp4(L["e_w1"][e].to(model.device), L["e_w1_scale"][e].to(model.device))
@@ -489,8 +602,10 @@ def sensitivity_worker(args):
     rng = random.Random(7)
     code = [t for t in traces if t["kind"] == "code"]
     general = [t for t in traces if t["kind"] != "code"]
-    picked = rng.sample(code, min(len(code), args.sens_code)) + rng.sample(general, min(len(general), args.sens_general))
-    groups = [(idx, fc) for idx in moe_layers() for fc in (1, 2)][args.worker::args.shards]
+    picked = rng.sample(code, min(len(code), args.sens_code)) + rng.sample(
+        general, min(len(general), args.sens_general)
+    )
+    groups = [(idx, fc) for idx in moe_layers() for fc in (1, 2)][args.worker :: args.shards]
     model = NemoChonkRef(str(CKPT), device="cuda:0", verbose=False)
     layer_of = {id(L): idx for idx, L in model.layers.items()}
     original = model.routed_experts
@@ -505,7 +620,7 @@ def sensitivity_worker(args):
     model.routed_experts = hooked
     clean = []
     for t in picked:
-        toks = (t["prompt"] + t["gen"])[:args.sens_len]
+        toks = (t["prompt"] + t["gen"])[: args.sens_len]
         start = max(len(t["prompt"]) - 1, 0)
         if start >= len(toks) - 1:
             continue
@@ -531,8 +646,21 @@ def stage_sensitivity(args):
     if args.worker is not None:
         return sensitivity_worker(args)
     (args.work / "sensitivity").mkdir(parents=True, exist_ok=True)
-    spawn("sensitivity", args, args.gpus, ["--sigma", str(args.sigma), "--sens-code", str(args.sens_code),
-                                           "--sens-general", str(args.sens_general), "--sens-len", str(args.sens_len)])
+    spawn(
+        "sensitivity",
+        args,
+        args.gpus,
+        [
+            "--sigma",
+            str(args.sigma),
+            "--sens-code",
+            str(args.sens_code),
+            "--sens-general",
+            str(args.sens_general),
+            "--sens-len",
+            str(args.sens_len),
+        ],
+    )
     merged = {}
     for p in sorted((args.work / "sensitivity").glob("shard*.json")):
         merged.update(json.loads(p.read_text()))
@@ -557,8 +685,12 @@ def target_param_count() -> tuple[int, int]:
     for shard in sorted(set(ck.weight_map.values())):
         with safe_open(str(ck.dir / shard), "pt") as f:
             for name in f.keys():  # noqa: SIM118 (safetensors handle, not a dict)
-                if (name.startswith(("mtp", "vision_encoder.", "patch_merger.", "vision_language_adapter."))
-                        or name == "tok_embeddings.weight" or name.endswith(".weight_scale") or ".qscale" in name):
+                if (
+                    name.startswith(("mtp", "vision_encoder.", "patch_merger.", "vision_language_adapter."))
+                    or name == "tok_embeddings.weight"
+                    or name.endswith(".weight_scale")
+                    or ".qscale" in name
+                ):
                     continue
                 count = int(np.prod(f.get_slice(name).get_shape()))
                 if ".experts." in name:
@@ -603,6 +735,7 @@ def predicted_kl(work: Path, rates=RATES):
 def lagrangian_assign(costs: list[np.ndarray], sizes: list[np.ndarray], budget: int):
     """Per item (rows of costs[g] [E, R] / sizes [R]) pick a rate minimizing sum(cost) with sum(size) <= budget:
     bisection on the Lagrange multiplier, then greedy upgrades by cost reduction per byte."""
+
     def pick(lam):
         return [np.argmin(c + lam * s[None, :], axis=1) for c, s in zip(costs, sizes, strict=True)]
 
@@ -658,12 +791,27 @@ def stage_allocate(args):
         for idx, v in src["layers"].items():
             r1, r2 = float(v["fc1_rate"]), float(v["fc2_rate"])
             moe_bytes += NUM_EXPERTS * (slab_bytes(1, r1) + slab_bytes(2, r2))
-            layers[idx] = dict(v, **{
-                f"fc{fc}_file": os.path.relpath(args.work / "slabs" / f"L{int(idx):02d}_fc{fc}_r{rate_tag(r)}.npy", out)
-                for fc, r in ((1, r1), (2, r2))})
-        summary = {"mode": "fixed", "reuse_rates": str(args.reuse_rates), "bpw": 8 * (fixed + moe_bytes) / params,
-                   "params": params, "expert_params": expert_params, "fixed_bytes": fixed, "moe_bytes": moe_bytes,
-                   "expert_bpw": 8 * moe_bytes / expert_params, "package": str(args.package), "layers": layers}
+            layers[idx] = dict(
+                v,
+                **{
+                    f"fc{fc}_file": os.path.relpath(
+                        args.work / "slabs" / f"L{int(idx):02d}_fc{fc}_r{rate_tag(r)}.npy", out
+                    )
+                    for fc, r in ((1, r1), (2, r2))
+                },
+            )
+        summary = {
+            "mode": "fixed",
+            "reuse_rates": str(args.reuse_rates),
+            "bpw": 8 * (fixed + moe_bytes) / params,
+            "params": params,
+            "expert_params": expert_params,
+            "fixed_bytes": fixed,
+            "moe_bytes": moe_bytes,
+            "expert_bpw": 8 * moe_bytes / expert_params,
+            "package": str(args.package),
+            "layers": layers,
+        }
         (out / "allocation.json").write_text(json.dumps(summary, indent=1))
         print(json.dumps({k: v for k, v in summary.items() if k != "layers"}, indent=1))
         return
@@ -686,7 +834,7 @@ def stage_allocate(args):
                 if w > cap:
                     continue
                 cand = np.full(cap + 1, np.inf)
-                cand[w:] = best[:cap + 1 - w] + costs[g][j]
+                cand[w:] = best[: cap + 1 - w] + costs[g][j]
                 upd = cand < nxt
                 nxt[upd], arg[upd] = cand[upd], j
             back.append(arg)
@@ -701,10 +849,13 @@ def stage_allocate(args):
         for idx in sorted({k[0] for k in keys}):
             r1, r2 = rates[choice[(idx, 1)]], rates[choice[(idx, 2)]]
             layers[str(idx)] = {
-                "fc1_rate": r1, "fc2_rate": r2, "fc1_packed_type": cptc_packed_type(r1),
+                "fc1_rate": r1,
+                "fc2_rate": r2,
+                "fc1_packed_type": cptc_packed_type(r1),
                 "fc2_packed_type": cptc_packed_type(r2),
                 "fc1_file": os.path.relpath(args.work / "slabs" / f"L{idx:02d}_fc1_r{rate_tag(r1)}.npy", out),
-                "fc2_file": os.path.relpath(args.work / "slabs" / f"L{idx:02d}_fc2_r{rate_tag(r2)}.npy", out)}
+                "fc2_file": os.path.relpath(args.work / "slabs" / f"L{idx:02d}_fc2_r{rate_tag(r2)}.npy", out),
+            }
         pred = float(sum(costs[keys.index(k)][choice[k]] for k in keys))
     else:
         if args.match_bytes:
@@ -720,20 +871,37 @@ def stage_allocate(args):
             for fc in (1, 2):
                 ch = by_key[(idx, fc)]
                 expert_rates = [rates[j] for j in ch]
-                slabs = {j: np.load(args.work / "slabs" / f"L{idx:02d}_fc{fc}_r{rate_tag(rates[j])}.npy", mmap_mode="r")
-                         for j in set(ch.tolist())}
+                slabs = {
+                    j: np.load(args.work / "slabs" / f"L{idx:02d}_fc{fc}_r{rate_tag(rates[j])}.npy", mmap_mode="r")
+                    for j in set(ch.tolist())
+                }
                 k, n = FC_DIMS[fc]
                 blob = pack_cptc_var_container([np.asarray(slabs[j][e]) for e, j in enumerate(ch)], expert_rates, k, n)
                 np.save(out / f"L{idx:02d}_fc{fc}.npy", blob)
-                entry.update({f"fc{fc}_file": f"L{idx:02d}_fc{fc}.npy", f"fc{fc}_packed_type": 141,
-                              f"fc{fc}_rates": {str(r): expert_rates.count(r) for r in rates},
-                              f"fc{fc}_mean_rate": float(np.mean(expert_rates))})
+                entry.update(
+                    {
+                        f"fc{fc}_file": f"L{idx:02d}_fc{fc}.npy",
+                        f"fc{fc}_packed_type": 141,
+                        f"fc{fc}_rates": {str(r): expert_rates.count(r) for r in rates},
+                        f"fc{fc}_mean_rate": float(np.mean(expert_rates)),
+                    }
+                )
             layers[str(idx)] = entry
     total_bytes = fixed + moe_bytes
-    summary = {"mode": args.mode, "target_bpw": args.bpw, "bpw": 8 * total_bytes / params, "params": params,
-               "expert_params": expert_params, "fixed_bytes": fixed, "moe_bytes": moe_bytes,
-               "expert_bpw": 8 * moe_bytes / expert_params, "predicted_kl": pred, "rates": list(rates),
-               "package": str(args.package), "layers": layers}
+    summary = {
+        "mode": args.mode,
+        "target_bpw": args.bpw,
+        "bpw": 8 * total_bytes / params,
+        "params": params,
+        "expert_params": expert_params,
+        "fixed_bytes": fixed,
+        "moe_bytes": moe_bytes,
+        "expert_bpw": 8 * moe_bytes / expert_params,
+        "predicted_kl": pred,
+        "rates": list(rates),
+        "package": str(args.package),
+        "layers": layers,
+    }
     (out / "allocation.json").write_text(json.dumps(summary, indent=1))
     print(json.dumps({k: v for k, v in summary.items() if k != "layers"}, indent=1))
     if args.mode == "fixed":
@@ -757,9 +925,13 @@ def main():
     ap.add_argument("--shards", type=int, default=1, help=argparse.SUPPRESS)
     # traces
     ap.add_argument("--model", type=Path, default=None, help="Package generating the calibration traces")
-    ap.add_argument("--prompt-set", choices=["nariq", "exl3"], default="nariq",
-                    help="nariq: easy pre-2025 LiveCodeBench + MMLU-Pro outside the evaluated 200 + open prompts; "
-                         "exl3: first-turn prompts of the ExLlamaV3 self-calibration trace")
+    ap.add_argument(
+        "--prompt-set",
+        choices=["nariq", "exl3"],
+        default="nariq",
+        help="nariq: easy pre-2025 LiveCodeBench + MMLU-Pro outside the evaluated 200 + open prompts; "
+        "exl3: first-turn prompts of the ExLlamaV3 self-calibration trace",
+    )
     ap.add_argument("--code", type=int, default=80)
     ap.add_argument("--general", type=int, default=160)
     ap.add_argument("--max-new", type=int, default=8192)
@@ -775,21 +947,42 @@ def main():
     ap.add_argument("--bpw", type=float, default=3.6)
     ap.add_argument("--package", type=Path, default=None, help="Package whose non-expert target bytes count as fixed")
     ap.add_argument("--match-bytes", type=Path, default=None, help="var: use this fixed allocation's MoE bytes")
-    ap.add_argument("--reuse-rates", type=Path, default=None,
-                    help="fixed: take the per-(layer, FC) rates of this allocation dir instead of optimizing")
+    ap.add_argument(
+        "--reuse-rates",
+        type=Path,
+        default=None,
+        help="fixed: take the per-(layer, FC) rates of this allocation dir instead of optimizing",
+    )
     # quantize
-    ap.add_argument("--rates-from", type=Path, default=None,
-                    help="Quantize each (layer, FC) only at the rate of this allocation dir")
-    ap.add_argument("--layers", type=lambda s: [int(x) for x in s.split(",")], default=None,
-                    help="Only these MoE layers (default: all)")
-    ap.add_argument("--rates", type=lambda s: [float(x) for x in s.split(",")], default=None,
-                    help="quantize: add this rate set to the work dir; allocate: candidate rates (default: RATES)")
+    ap.add_argument(
+        "--rates-from",
+        type=Path,
+        default=None,
+        help="Quantize each (layer, FC) only at the rate of this allocation dir",
+    )
+    ap.add_argument(
+        "--layers",
+        type=lambda s: [int(x) for x in s.split(",")],
+        default=None,
+        help="Only these MoE layers (default: all)",
+    )
+    ap.add_argument(
+        "--rates",
+        type=lambda s: [float(x) for x in s.split(",")],
+        default=None,
+        help="quantize: add this rate set to the work dir; allocate: candidate rates (default: RATES)",
+    )
     ap.add_argument("--out", type=Path, default=None)
     args = ap.parse_args()
     sys.path.insert(0, str(HERE))
     sys.path.insert(0, str(CPTC_QUANT))
-    {"traces": stage_traces, "capture": stage_capture, "quantize": stage_quantize, "sensitivity": stage_sensitivity,
-     "allocate": stage_allocate}[args.stage](args)
+    {
+        "traces": stage_traces,
+        "capture": stage_capture,
+        "quantize": stage_quantize,
+        "sensitivity": stage_sensitivity,
+        "allocate": stage_allocate,
+    }[args.stage](args)
 
 
 if __name__ == "__main__":

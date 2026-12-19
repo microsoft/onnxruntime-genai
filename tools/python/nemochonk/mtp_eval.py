@@ -30,21 +30,27 @@ def kld_rows(ref: torch.Tensor, test: torch.Tensor, chunk: int = 256) -> tuple[t
     """Per-row KLD(softmax(ref) || softmax(test)) and argmax agreement."""
     kl, top1 = [], []
     for s in range(0, ref.shape[0], chunk):
-        r, t = ref[s:s + chunk].float().cuda(), test[s:s + chunk].float().cuda()
+        r, t = ref[s : s + chunk].float().cuda(), test[s : s + chunk].float().cuda()
         lp, lq = torch.log_softmax(r, -1), torch.log_softmax(t, -1)
         kl.append((lp.exp() * (lp - lq)).sum(-1).cpu())
         top1.append((r.argmax(-1) == t.argmax(-1)).cpu())
     return torch.cat(kl), torch.cat(top1)
 
 
-def run_chunks(runner: OrtNemoChonk, ids: list[int], logits_from: int, chunk: int, hidden: torch.Tensor | None = None,
-               fetch_hidden: bool = False):
+def run_chunks(
+    runner: OrtNemoChonk,
+    ids: list[int],
+    logits_from: int,
+    chunk: int,
+    hidden: torch.Tensor | None = None,
+    fetch_hidden: bool = False,
+):
     """Prefill `ids` in chunks; logits for rows >= logits_from and (optionally) every row's hidden_states output."""
     logits, states = [], []
     for s in range(0, len(ids), chunk):
-        piece = ids[s:s + chunk]
+        piece = ids[s : s + chunk]
         rows = [i for i in range(len(piece)) if s + i >= logits_from] or [len(piece) - 1]
-        extra = {"hidden_states": hidden[s:s + len(piece)]} if hidden is not None else None
+        extra = {"hidden_states": hidden[s : s + len(piece)]} if hidden is not None else None
         fetch = None
         if fetch_hidden:
             fetch = {"hidden_states": torch.empty(len(piece), HIDDEN, dtype=torch.bfloat16, device=runner.device)}
@@ -96,16 +102,24 @@ def main():
         # Cell c predicts x_{c+2} = greedy at position c+1; the last cell has no target token.
         cells = torch.arange(start - 1, seq_len - 2)
         acc = logits[: len(cells)].argmax(-1) == greedy[cells + 1 - greedy_from]
-        report[name] = {"cells": int(kl.numel()), "kld": round(kl.mean().item(), 5),
-                        "top1": round(top1.float().mean().item(), 4), "accept1": round(acc.float().mean().item(), 4)}
+        report[name] = {
+            "cells": int(kl.numel()),
+            "kld": round(kl.mean().item(), 5),
+            "top1": round(top1.float().mean().item(), 4),
+            "accept1": round(acc.float().mean().item(), 4),
+        }
         print(name, report[name], flush=True)
         all_kl.append(kl)
         all_top1.append(top1)
         all_acc.append(acc)
     kl, top1, acc = torch.cat(all_kl), torch.cat(all_top1), torch.cat(all_acc)
-    report["all"] = {"cells": int(kl.numel()), "kld": round(kl.mean().item(), 5),
-                     "top1": round(top1.float().mean().item(), 4), "accept1": round(acc.float().mean().item(), 4),
-                     "hidden": args.hidden}
+    report["all"] = {
+        "cells": int(kl.numel()),
+        "kld": round(kl.mean().item(), 5),
+        "top1": round(top1.float().mean().item(), 4),
+        "accept1": round(acc.float().mean().item(), 4),
+        "hidden": args.hidden,
+    }
     print("all", report["all"])
     if args.save:
         args.save.write_text(json.dumps(report, indent=2))

@@ -1,5 +1,6 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
+# ruff: noqa: N806
 """Build an ONNX Runtime GenAI package for Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview).
 
 The exported decoder runs on the generic GenAI Engine (continuous batching, model type ``decoder``) with the ORT
@@ -44,13 +45,6 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parents[2] / "src" / "python" / "py" / "models"))
 
-from quant_utils import (  # noqa: E402,F401
-    dequantize_blockwise,
-    prepack_sm80,
-    quantize_blockwise,
-    repack_mxfp4_for_qmoe,
-    sm80_prepack_supported,
-)
 from pytorch_ref import (  # noqa: E402
     ATTN_DIM,
     ATTN_HEADS,
@@ -63,7 +57,6 @@ from pytorch_ref import (  # noqa: E402
     INDEX_HEADS,
     INDEX_LN_EPS,
     INDEX_TOP,
-    LATENT,
     MAX_FORGET,
     NUM_EXPERTS,
     RELU2_CLAMP,
@@ -72,6 +65,13 @@ from pytorch_ref import (  # noqa: E402
     TOP_K,
     Checkpoint,
     dequant_mxfp4,
+)
+from quant_utils import (  # noqa: E402,F401
+    dequantize_blockwise,
+    prepack_sm80,
+    quantize_blockwise,
+    repack_mxfp4_for_qmoe,
+    sm80_prepack_supported,
 )
 
 VOCAB = 262144
@@ -176,7 +176,7 @@ class DataWriter:
         self.path = path
         # A fresh inode: other packages may hard-link the file being replaced.
         path.unlink(missing_ok=True)
-        self.file = open(path, "wb")
+        self.file = open(path, "wb")  # noqa: SIM115 - closed by finish()  # noqa: SIM115 - closed by finish()
         self.offset = 0
 
     def add(self, name: str, raw: bytes, dtype: int, dims) -> TensorProto:
@@ -270,8 +270,15 @@ def block_layout(pattern: str, max_layers: int | None = None) -> list[tuple[int,
 
 
 class NemoChonkBuilder:
-    def __init__(self, model_dir: Path, out_dir: Path, recipe: Recipe, max_layers: int | None = None,
-                 experts_from: Path | None = None, mtp_only: bool = False):
+    def __init__(
+        self,
+        model_dir: Path,
+        out_dir: Path,
+        recipe: Recipe,
+        max_layers: int | None = None,
+        experts_from: Path | None = None,
+        mtp_only: bool = False,
+    ):
         self.ckpt = Checkpoint(model_dir)
         self.out_dir = out_dir
         self.recipe = recipe
@@ -327,8 +334,9 @@ class NemoChonkBuilder:
     def count(self, key: str, nbytes: int):
         self.stats[key] = self.stats.get(key, 0) + nbytes
 
-    def linear(self, x: str, weight: torch.Tensor, bits: int, name: str, group: str, fp32: bool = False,
-               fp16: bool = False) -> str:
+    def linear(
+        self, x: str, weight: torch.Tensor, bits: int, name: str, group: str, fp32: bool = False, fp16: bool = False
+    ) -> str:
         """y = x @ weight^T for a checkpoint weight [N, K]; x is BF16 unless fp32 / fp16."""
         g = self.g
         n, k = weight.shape
@@ -347,8 +355,18 @@ class NemoChonkBuilder:
         qw = g.init(f"{name}.qweight", packed)
         sc = g.init(f"{name}.scales", scales.reshape(-1))
         self.count(group, packed.numel() + scales.numel() * scales.element_size())
-        return g.op("MatMulNBits", [x, qw, sc], f"{name}/MatMulNBits", domain=MS, K=k, N=n, bits=bits,
-                    block_size=block, accuracy_level=0, **attrs)
+        return g.op(
+            "MatMulNBits",
+            [x, qw, sc],
+            f"{name}/MatMulNBits",
+            domain=MS,
+            K=k,
+            N=n,
+            bits=bits,
+            block_size=block,
+            accuracy_level=0,
+            **attrs,
+        )
 
     # ---- wide residual ------------------------------------------------------------------------
 
@@ -361,8 +379,9 @@ class NemoChonkBuilder:
         y = g.op("SimplifiedLayerNormalization", [z, nw], f"{name}/norm", axis=-1, epsilon=RMS_EPS, stash_type=1)
         return g.op("Cast", [y], f"{name}/norm_cast", to=BF16)
 
-    def read_streams(self, streams: str, reads: list, name: str, out_f32: bool = False,
-                     keep_streams: bool = True) -> tuple[str, list[str]]:
+    def read_streams(
+        self, streams: str, reads: list, name: str, out_f32: bool = False, keep_streams: bool = True
+    ) -> tuple[str, list[str]]:
         """Apply the pending residual write (if any) and return (streams, [normalized reads]).
 
         reads: (read factors [3], norm weight [HIDDEN]) pairs that all see the same (updated) streams.
@@ -372,8 +391,14 @@ class NemoChonkBuilder:
             if self.pending is not None:
                 upd, upd1, conn, wname = self.pending
                 if upd1 is not None:
-                    upd = g.op("Add", [g.op("Cast", [upd], f"{wname}/update0_f32", to=F32),
-                                       g.op("Cast", [upd1], f"{wname}/update1_f32", to=F32)], f"{wname}/update")
+                    upd = g.op(
+                        "Add",
+                        [
+                            g.op("Cast", [upd], f"{wname}/update0_f32", to=F32),
+                            g.op("Cast", [upd1], f"{wname}/update1_f32", to=F32),
+                        ],
+                        f"{wname}/update",
+                    )
                 streams = self._write_ops(streams, conn, upd, wname, update_is_f32=upd1 is not None)
                 self.pending = None
             ys = [self.read(streams, f, n, f"{name}/{i}" if len(reads) > 1 else name) for i, (f, n) in enumerate(reads)]
@@ -394,8 +419,14 @@ class NemoChonkBuilder:
                 out_streams = f"{name}/streams"
             self.pending = None
         ys = [f"{name}/read_{i}" for i in range(len(reads))]
-        g.op("WideResidualNorm", inputs, f"{name}/WideResidualNorm", domain=MS, epsilon=RMS_EPS,
-             outputs=[out_streams] + ys)
+        g.op(
+            "WideResidualNorm",
+            inputs,
+            f"{name}/WideResidualNorm",
+            domain=MS,
+            epsilon=RMS_EPS,
+            outputs=[out_streams, *ys],
+        )
         return (out_streams or streams), ys
 
     def connection(self, prefix: str):
@@ -448,28 +479,42 @@ class NemoChonkBuilder:
         def step_major(t: torch.Tensor, width: int) -> torch.Tensor:  # rows [head][step][width] -> [step][head][width]
             return t.reshape(H, S, width, -1).transpose(0, 1).reshape(H * S * width, -1)
 
-        wq, wk, wv = self.w(f"{pre}.wq.weight"), step_major(self.w(f"{pre}.wk.weight"), DK), step_major(self.w(f"{pre}.wv.weight"), DV)
+        wq, wk, wv = (
+            self.w(f"{pre}.wq.weight"),
+            step_major(self.w(f"{pre}.wk.weight"), DK),
+            step_major(self.w(f"{pre}.wv.weight"), DV),
+        )
         wz = self.w(f"{pre}.wo_gate.weight")
         wb = step_major(self.w(f"{pre}.w_beta.weight"), 1)
         wd = self.w(f"{pre}.w_decay.weight")
         main = self.linear(x, torch.cat([wq, wk, wv, wz]), r.gdp_proj_bits, f"{name}.in_proj", "gdp_proj")
         gates = self.linear(x, torch.cat([wb, wd]), r.gdp_gate_bits, f"{name}.gate_proj", "gdp_gate")
         qkv, z = g.op("Split", [main, g.const([GDP_QKV, GDP_Z])], f"{name}/split_z", n_out=2, axis=-1)
-        conv = torch.cat([
-            self.w(f"{pre}.q_conv1d.weight"),
-            step_major(self.w(f"{pre}.k_conv1d.weight"), DK),
-            step_major(self.w(f"{pre}.v_conv1d.weight"), DV),
-        ]).reshape(GDP_QKV, 1, 4)
+        conv = torch.cat(
+            [
+                self.w(f"{pre}.q_conv1d.weight"),
+                step_major(self.w(f"{pre}.k_conv1d.weight"), DK),
+                step_major(self.w(f"{pre}.v_conv1d.weight"), DV),
+            ]
+        ).reshape(GDP_QKV, 1, 4)
         conv_w = g.init(f"{name}.conv_weight", conv.to(torch.bfloat16))
         conv_inputs = [qkv, conv_w, "cumulative_sequence_lengths", "", f"past_conv.{idx}"]
         conv_outputs = [f"{name}/conv/output_0", f"present_conv.{idx}"]
         if self.capture_tokens:
             conv_inputs.append("state_update_capture_count")
             conv_outputs.append(f"state_update.{idx}.conv_value")
-        conv_out, *_ = g.op("VarlenCausalConvWithState", conv_inputs, f"{name}/conv", domain=MS, activation="silu",
-                            state_update_capacity=self.capture_tokens, outputs=conv_outputs)
-        q, k, v = g.op("Split", [conv_out, g.const([H * DK, S * H * DK, S * H * DV])], f"{name}/split_qkv",
-                       n_out=3, axis=-1)
+        conv_out, *_ = g.op(
+            "VarlenCausalConvWithState",
+            conv_inputs,
+            f"{name}/conv",
+            domain=MS,
+            activation="silu",
+            state_update_capacity=self.capture_tokens,
+            outputs=conv_outputs,
+        )
+        q, k, v = g.op(
+            "Split", [conv_out, g.const([H * DK, S * H * DK, S * H * DV])], f"{name}/split_qkv", n_out=3, axis=-1
+        )
         # Three recurrence rows per token: step-major keys/values reshape directly; the query repeats.
         k3 = g.op("Reshape", [k, g.const([-1, H, DK])], f"{name}/k_rows")
         v3 = g.op("Reshape", [v, g.const([-1, H, DV])], f"{name}/v_rows")
@@ -485,29 +530,60 @@ class NemoChonkBuilder:
             # GatedDeltaNet computes -exp(A_log) * softplus(a + dt_bias) in float32 from the BF16 projection. Substeps
             # 1 and 2 of a token carry a = -inf, i.e. a decay factor of exactly 1.
             a3 = g.op("Unsqueeze", [a, g.const([1])], f"{name}/a_unsqueeze")
-            a3 = g.op("Pad", [a3, g.const([0, 0, 0, 0, S - 1, 0]),
-                              g.init(f"{name}.a_pad", torch.tensor(float("-inf"), dtype=torch.bfloat16))],
-                      f"{name}/a_pad", mode="constant")
+            a3 = g.op(
+                "Pad",
+                [
+                    a3,
+                    g.const([0, 0, 0, 0, S - 1, 0]),
+                    g.init(f"{name}.a_pad", torch.tensor(float("-inf"), dtype=torch.bfloat16)),
+                ],
+                f"{name}/a_pad",
+                mode="constant",
+            )
             a3 = g.op("Reshape", [a3, g.const([-1, H])], f"{name}/a_rows")
-            gdn_inputs = [q3, k3, v3, cu3, a3, beta3, f"past_recurrent.{idx}",
-                          g.init(f"{name}.A_log", self.w(f"{pre}.decay.A_log").float()),
-                          g.init(f"{name}.dt_bias", self.w(f"{pre}.decay.dt_bias").float())]
+            gdn_inputs = [
+                q3,
+                k3,
+                v3,
+                cu3,
+                a3,
+                beta3,
+                f"past_recurrent.{idx}",
+                g.init(f"{name}.A_log", self.w(f"{pre}.decay.A_log").float()),
+                g.init(f"{name}.dt_bias", self.w(f"{pre}.decay.dt_bias").float()),
+            ]
             gdn_outputs = [f"{name}/GatedDeltaNet/output_0", f"present_recurrent.{idx}"]
             if self.capture_tokens:
                 # Each token is S consecutive recurrence rows, so the capture covers S rows per captured token.
                 if self.capture_rows is None:
-                    self.capture_rows = g.op("Mul", ["state_update_capture_count", g.const(S, I32)],
-                                             "/model/gdp_capture_rows")
+                    self.capture_rows = g.op(
+                        "Mul", ["state_update_capture_count", g.const(S, I32)], "/model/gdp_capture_rows"
+                    )
                 gdn_inputs += [self.capture_rows, "state_update_active"]
                 gdn_outputs.append(f"state_update.{idx}.recurrent_capsule")
             o, *_ = g.op(
-                "GatedDeltaNet", gdn_inputs, f"{name}/GatedDeltaNet", domain=MS, update_rule="gated_delta",
-                gate_activation="softplus", beta_activation="sigmoid", qk_l2_norm=1, scale=1.0 / math.sqrt(DK),
-                state_update_capacity=S * self.capture_tokens, outputs=gdn_outputs)
+                "GatedDeltaNet",
+                gdn_inputs,
+                f"{name}/GatedDeltaNet",
+                domain=MS,
+                update_rule="gated_delta",
+                gate_activation="softplus",
+                beta_activation="sigmoid",
+                qk_l2_norm=1,
+                scale=1.0 / math.sqrt(DK),
+                state_update_capacity=S * self.capture_tokens,
+                outputs=gdn_outputs,
+            )
             o = g.op("Reshape", [o, g.const([-1, S, H * DV])], f"{name}/o_steps")
             o = g.op("Gather", [o, g.const(S - 1)], f"{name}/o_last", axis=1)
-            y = g.op("GatedGroupRMSNorm", [o, z, g.init(f"{name}.o_norm_weight", self.w(f"{pre}.o_norm.weight"))],
-                     f"{name}/o_norm", domain=MS, group_size=DV, epsilon=RMS_EPS)
+            y = g.op(
+                "GatedGroupRMSNorm",
+                [o, z, g.init(f"{name}.o_norm_weight", self.w(f"{pre}.o_norm.weight"))],
+                f"{name}/o_norm",
+                domain=MS,
+                group_size=DV,
+                epsilon=RMS_EPS,
+            )
             return self.linear(y, self.w(f"{pre}.wo.weight"), r.gdp_out_bits, f"{name}.out_proj", "gdp_proj")
         beta3 = g.op("Cast", [beta3], f"{name}/beta_f32", to=F32)
         af = g.op("Cast", [a], f"{name}/a_f32", to=F32)
@@ -519,9 +595,17 @@ class NemoChonkBuilder:
         decay = g.op("Pad", [decay, g.const([0, 0, 0, 0, S - 1, 0])], f"{name}/decay_pad", mode="constant")
         decay3 = g.op("Reshape", [decay, g.const([-1, H])], f"{name}/decay_rows")
         o, _ = g.op(
-            "GatedDeltaNet", [q3, k3, v3, cu3, decay3, beta3, f"past_recurrent.{idx}"], f"{name}/GatedDeltaNet",
-            domain=MS, update_rule="gated_delta", gate_activation="none", beta_activation="sigmoid", qk_l2_norm=1,
-            scale=1.0 / math.sqrt(DK), outputs=[f"{name}/GatedDeltaNet/output_0", f"present_recurrent.{idx}"])
+            "GatedDeltaNet",
+            [q3, k3, v3, cu3, decay3, beta3, f"past_recurrent.{idx}"],
+            f"{name}/GatedDeltaNet",
+            domain=MS,
+            update_rule="gated_delta",
+            gate_activation="none",
+            beta_activation="sigmoid",
+            qk_l2_norm=1,
+            scale=1.0 / math.sqrt(DK),
+            outputs=[f"{name}/GatedDeltaNet/output_0", f"present_recurrent.{idx}"],
+        )
         o = g.op("Reshape", [o, g.const([-1, S, H * DV])], f"{name}/o_steps")
         o = g.op("Gather", [o, g.const(S - 1)], f"{name}/o_last", axis=1)
         # rms_64(o * silu(z)) * w
@@ -529,8 +613,14 @@ class NemoChonkBuilder:
         gate = g.op("Mul", [zf, g.op("Sigmoid", [zf], f"{name}/z_sigmoid")], f"{name}/z_silu")
         y = g.op("Mul", [g.op("Cast", [o], f"{name}/o_f32", to=F32), gate], f"{name}/gated")
         y = g.op("Reshape", [y, g.const([-1, H, DV])], f"{name}/gated_heads")
-        y = g.op("SimplifiedLayerNormalization", [y, g.init(f"{name}.ones", torch.ones(DV))], f"{name}/o_norm",
-                 axis=-1, epsilon=RMS_EPS, stash_type=1)
+        y = g.op(
+            "SimplifiedLayerNormalization",
+            [y, g.init(f"{name}.ones", torch.ones(DV))],
+            f"{name}/o_norm",
+            axis=-1,
+            epsilon=RMS_EPS,
+            stash_type=1,
+        )
         y = g.op("Reshape", [y, g.const([-1, GDP_Z])], f"{name}/o_flat")
         y = g.op("Mul", [y, g.init(f"{name}.o_norm_weight", self.w(f"{pre}.o_norm.weight").float())], f"{name}/o_w")
         y = g.op("Cast", [y], f"{name}/o_bf16", to=BF16)
@@ -542,65 +632,161 @@ class NemoChonkBuilder:
             return ["", ""], {}
         if self.kv_scales is None:
             calib = json.loads(Path(self.recipe.kv_scales).read_text())
-            self.kv_scales = {lid: (k, v) for lid, k, v in zip(calib["layer_ids"], calib["scales"]["k_scales"],
-                                                                 calib["scales"]["v_scales"])}
+            self.kv_scales = {
+                lid: (k, v)
+                for lid, k, v in zip(
+                    calib["layer_ids"], calib["scales"]["k_scales"], calib["scales"]["v_scales"], strict=False
+                )
+            }
         k, v = self.kv_scales[idx]
         ks = self.g.init(f"{name}.k_scale", torch.tensor(k, dtype=torch.float32).reshape(1, 1, ATTN_DIM))
         vs = self.g.init(f"{name}.v_scale", torch.tensor(v, dtype=torch.float32).reshape(1, 1, ATTN_DIM))
         return [ks, vs], {"k_quant_type": "PER_CHANNEL", "v_quant_type": "PER_CHANNEL"}
 
-    def attention(self, idx: int, x: str, pre: str | None = None, name: str | None = None, fp8_kv: bool | None = None,
-                  group: str = "attn_proj", capture: int | None = None, proj_bits: int | None = None,
-                  kv_int8: bool | None = None) -> str:
+    def attention(
+        self,
+        idx: int,
+        x: str,
+        pre: str | None = None,
+        name: str | None = None,
+        fp8_kv: bool | None = None,
+        group: str = "attn_proj",
+        capture: int | None = None,
+        proj_bits: int | None = None,
+        kv_int8: bool | None = None,
+    ) -> str:
         """NoPE MQA with DSA selection. `idx` names the paged-KV and indexer state; `pre` is the weight prefix."""
         g, r = self.g, self.recipe
         pre = pre or f"layers.{idx}.attention"
         name = name or f"/model/layers.{idx}/attn"
         fp8_kv = r.fp8_kv if fp8_kv is None else fp8_kv
         proj_bits = proj_bits or r.attn_proj_bits
-        qkv = self.linear(x, torch.cat([self.w(f"{pre}.wq.weight"), self.w(f"{pre}.wk.weight"), self.w(f"{pre}.wv.weight")]),
-                          proj_bits, f"{name}.qkv_proj", group)
-        q, kv = g.op("Split", [qkv, g.const([ATTN_HEADS * ATTN_DIM, 2 * ATTN_DIM])], f"{name}/split_q", n_out=2,
-                     axis=-1)
+        qkv = self.linear(
+            x,
+            torch.cat([self.w(f"{pre}.wq.weight"), self.w(f"{pre}.wk.weight"), self.w(f"{pre}.wv.weight")]),
+            proj_bits,
+            f"{name}.qkv_proj",
+            group,
+        )
+        q, kv = g.op(
+            "Split", [qkv, g.const([ATTN_HEADS * ATTN_DIM, 2 * ATTN_DIM])], f"{name}/split_q", n_out=2, axis=-1
+        )
         if fp8_kv:
             kv = g.op("Fp8BlockRoundTrip", [kv], f"{name}/kv_fp8", domain=MS, block_size=128)
         k, v = g.op("Split", [kv, g.const([ATTN_DIM, ATTN_DIM])], f"{name}/split_kv", n_out=2, axis=-1)
         # DSA indexer
         ip = f"{pre}.indexer"
-        kw = self.linear(x, torch.cat([self.w(f"{ip}.wk.weight"), self.w(f"{ip}.weights_proj.weight")]), r.indexer_bits,
-                         f"{name}.indexer_kw", "indexer" if group == "attn_proj" else group)
-        idx_k, idx_w = g.op("Split", [kw, g.const([INDEX_DIM, INDEX_HEADS])], f"{name}/indexer_split", n_out=2,
-                            axis=-1)
-        idx_k = g.op("LayerNormalization", [idx_k, g.init(f"{name}.indexer_k_norm_w", self.w(f"{ip}.k_norm.weight")),
-                                            g.init(f"{name}.indexer_k_norm_b", self.w(f"{ip}.k_norm.bias"))],
-                     f"{name}/indexer_k_norm", axis=-1, epsilon=INDEX_LN_EPS, stash_type=1)
-        xn = g.op("LayerNormalization", [x, g.init(f"{name}.indexer_q_norm_w", self.w(f"{ip}.q_input_norm.weight")),
-                                         g.init(f"{name}.indexer_q_norm_b", self.w(f"{ip}.q_input_norm.bias"))],
-                  f"{name}/indexer_x_norm", axis=-1, epsilon=INDEX_LN_EPS, stash_type=1)
-        idx_q = self.linear(xn, self.w(f"{ip}.wq_b.weight"), r.indexer_bits, f"{name}.indexer_q",
-                            "indexer" if group == "attn_proj" else group)
-        indexer_inputs = [idx_q, idx_k, idx_w, "cumulative_sequence_lengths", "past_sequence_lengths",
-                          f"past.{idx}.indexer_key", f"past.{idx}.indexer_kv_buffer",
-                          f"past.{idx}.indexer_state_lengths", "attention_metadata"]
-        indexer_outputs = [f"{name}/selected_indices", f"{name}/selected_counts", f"present.{idx}.indexer_key",
-                           f"present.{idx}.indexer_kv_buffer", f"present.{idx}.indexer_state_lengths"]
+        kw = self.linear(
+            x,
+            torch.cat([self.w(f"{ip}.wk.weight"), self.w(f"{ip}.weights_proj.weight")]),
+            r.indexer_bits,
+            f"{name}.indexer_kw",
+            "indexer" if group == "attn_proj" else group,
+        )
+        idx_k, idx_w = g.op("Split", [kw, g.const([INDEX_DIM, INDEX_HEADS])], f"{name}/indexer_split", n_out=2, axis=-1)
+        idx_k = g.op(
+            "LayerNormalization",
+            [
+                idx_k,
+                g.init(f"{name}.indexer_k_norm_w", self.w(f"{ip}.k_norm.weight")),
+                g.init(f"{name}.indexer_k_norm_b", self.w(f"{ip}.k_norm.bias")),
+            ],
+            f"{name}/indexer_k_norm",
+            axis=-1,
+            epsilon=INDEX_LN_EPS,
+            stash_type=1,
+        )
+        xn = g.op(
+            "LayerNormalization",
+            [
+                x,
+                g.init(f"{name}.indexer_q_norm_w", self.w(f"{ip}.q_input_norm.weight")),
+                g.init(f"{name}.indexer_q_norm_b", self.w(f"{ip}.q_input_norm.bias")),
+            ],
+            f"{name}/indexer_x_norm",
+            axis=-1,
+            epsilon=INDEX_LN_EPS,
+            stash_type=1,
+        )
+        idx_q = self.linear(
+            xn,
+            self.w(f"{ip}.wq_b.weight"),
+            r.indexer_bits,
+            f"{name}.indexer_q",
+            "indexer" if group == "attn_proj" else group,
+        )
+        indexer_inputs = [
+            idx_q,
+            idx_k,
+            idx_w,
+            "cumulative_sequence_lengths",
+            "past_sequence_lengths",
+            f"past.{idx}.indexer_key",
+            f"past.{idx}.indexer_kv_buffer",
+            f"past.{idx}.indexer_state_lengths",
+            "attention_metadata",
+        ]
+        indexer_outputs = [
+            f"{name}/selected_indices",
+            f"{name}/selected_counts",
+            f"present.{idx}.indexer_key",
+            f"present.{idx}.indexer_kv_buffer",
+            f"present.{idx}.indexer_state_lengths",
+        ]
         capture = self.capture_tokens if capture is None else capture
         if capture:
             indexer_inputs.append("state_update_capture_count")
             indexer_outputs.append(f"state_update.{idx}.indexer_key")
         selected, counts, *_ = g.op(
-            "PackedDsaIndexer", indexer_inputs, f"{name}/PackedDsaIndexer", domain=MS, index_topk=INDEX_TOP,
-            state_capacity=r.indexer_capacity, fp8_round=1, state_update_capacity=capture, outputs=indexer_outputs)
+            "PackedDsaIndexer",
+            indexer_inputs,
+            f"{name}/PackedDsaIndexer",
+            domain=MS,
+            index_topk=INDEX_TOP,
+            state_capacity=r.indexer_capacity,
+            fp8_round=1,
+            state_update_capacity=capture,
+            outputs=indexer_outputs,
+        )
         kv_int8 = r.kv_cache == "int8" if kv_int8 is None else kv_int8
         scales, quant = self.kv_scale_inputs(idx, name) if kv_int8 else (["", ""], {})
         attn, _, _ = g.op(
             "SparsePagedAttention",
-            [q, k, v, f"past_key_values.{idx}.key", f"past_key_values.{idx}.value", "cumulative_sequence_lengths",
-             "past_sequence_lengths", "block_table", "", selected, counts, "", "", "", "", "", "", "", "", *scales,
-             "attention_metadata"],
-            f"{name}/SparsePagedAttention", domain=MS, num_heads=ATTN_HEADS, kv_num_heads=1, scale=1.0 / 16.0,
-            is_causal=1, attention_mode="selected_only", selected_kv_source="main", do_rotary=0,
-            outputs=[f"{name}/attn_out", f"present.{idx}.key", f"present.{idx}.value"], **quant)
+            [
+                q,
+                k,
+                v,
+                f"past_key_values.{idx}.key",
+                f"past_key_values.{idx}.value",
+                "cumulative_sequence_lengths",
+                "past_sequence_lengths",
+                "block_table",
+                "",
+                selected,
+                counts,
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                *scales,
+                "attention_metadata",
+            ],
+            f"{name}/SparsePagedAttention",
+            domain=MS,
+            num_heads=ATTN_HEADS,
+            kv_num_heads=1,
+            scale=1.0 / 16.0,
+            is_causal=1,
+            attention_mode="selected_only",
+            selected_kv_source="main",
+            do_rotary=0,
+            outputs=[f"{name}/attn_out", f"present.{idx}.key", f"present.{idx}.value"],
+            **quant,
+        )
         return self.linear(attn, self.w(f"{pre}.wo.weight"), proj_bits, f"{name}.o_proj", group)
 
     def expert_init(self, name: str, make, dtype: int | None = None) -> str:
@@ -612,8 +798,11 @@ class NemoChonkBuilder:
             tensor.name, tensor.data_type = name, e["dtype"]
             tensor.dims.extend(e["dims"])
             tensor.data_location = TensorProto.EXTERNAL
-            for key, value in (("location", "experts.onnx.data"), ("offset", str(e["offset"])),
-                               ("length", str(e["length"]))):
+            for key, value in (
+                ("location", "experts.onnx.data"),
+                ("offset", str(e["offset"])),
+                ("length", str(e["length"])),
+            ):
                 entry = tensor.external_data.add()
                 entry.key, entry.value = key, value
         else:
@@ -621,8 +810,12 @@ class NemoChonkBuilder:
             dtype = onnx_dtype(t) if dtype is None else dtype
             tensor = self.expert_writer.add(name, tensor_bytes(t), dtype, list(t.shape))
             ext = {kv.key: kv.value for kv in tensor.external_data}
-            index[name] = {"dtype": dtype, "dims": list(t.shape), "offset": int(ext["offset"]),
-                           "length": int(ext["length"])}
+            index[name] = {
+                "dtype": dtype,
+                "dims": list(t.shape),
+                "offset": int(ext["offset"]),
+                "length": int(ext["length"]),
+            }
         self.g.initializers.append(tensor)
         self.count("experts", int(next(kv.value for kv in tensor.external_data if kv.key == "length")))
         return name
@@ -659,10 +852,23 @@ class NemoChonkBuilder:
 
             q1, sc1 = quant(w1, s1)
             q2, sc2 = quant(w2, s2)
-            n1, n1s = self.expert_init(f"{name}.fc1_weight", lambda: q1), self.expert_init(f"{name}.fc1_scales", lambda: sc1)
-            n2, n2s = self.expert_init(f"{name}.fc2_weight", lambda: q2), self.expert_init(f"{name}.fc2_scales", lambda: sc2)
-            return n1, n1s, n2, n2s, "", "", dict(quant_type="int", expert_weight_bits=4, block_size=r.block_size,
-                                                  weights_prepacked=1)
+            n1, n1s = (
+                self.expert_init(f"{name}.fc1_weight", lambda: q1),
+                self.expert_init(f"{name}.fc1_scales", lambda: sc1),
+            )
+            n2, n2s = (
+                self.expert_init(f"{name}.fc2_weight", lambda: q2),
+                self.expert_init(f"{name}.fc2_scales", lambda: sc2),
+            )
+            return (
+                n1,
+                n1s,
+                n2,
+                n2s,
+                "",
+                "",
+                dict(quant_type="int", expert_weight_bits=4, block_size=r.block_size, weights_prepacked=1),
+            )
         raise ValueError(kind)
 
     def cptc_experts(self, idx: int, name: str):
@@ -674,41 +880,80 @@ class NemoChonkBuilder:
         n2 = self.expert_init(f"{name}.fc2_cptc", lambda: load("fc2_file"))
         return n1, n2, int(meta["fc1_packed_type"]), int(meta["fc2_packed_type"])
 
-    def routed(self, idx: int, routed_in: str, pre: str | None = None, name: str | None = None,
-               experts: str | None = None, latent_bits: int | None = None) -> str:
+    def routed(
+        self,
+        idx: int,
+        routed_in: str,
+        pre: str | None = None,
+        name: str | None = None,
+        experts: str | None = None,
+        latent_bits: int | None = None,
+    ) -> str:
         g, r = self.g, self.recipe
         pre = pre or f"layers.{idx}"
         name = name or f"/model/layers.{idx}/moe"
         kind = experts or r.experts
         latent_bits = latent_bits or r.latent_bits
-        logits = self.linear(g.op("Cast", [routed_in], f"{name}/router_in_f32", to=F32), self.w(f"{pre}.gate.weight"),
-                             16, f"{name}.router", "router", fp32=True)
+        logits = self.linear(
+            g.op("Cast", [routed_in], f"{name}/router_in_f32", to=F32),
+            self.w(f"{pre}.gate.weight"),
+            16,
+            f"{name}.router",
+            "router",
+            fp32=True,
+        )
         bias = g.init(f"{name}.router_bias", self.w(f"{pre}.router_biases").float())
-        latent = self.linear(routed_in, self.w(f"{pre}.routed_expert_down_proj.weight"), latent_bits,
-                             f"{name}.latent_down", "latent")
+        latent = self.linear(
+            routed_in, self.w(f"{pre}.routed_expert_down_proj.weight"), latent_bits, f"{name}.latent_down", "latent"
+        )
         if kind in ("cptc", "cptc_var"):
             n1, n2, t1, t2 = self.cptc_experts(idx, name)
-            out = g.op("MoEPacked", [latent, logits, n1, "", n2, "", "", "", bias], f"{name}/MoEPacked", domain=MS,
-                       k=TOP_K, activation_type="relu2", relu2_softcap=RELU2_CLAMP, routing_type="sigmoid",
-                       normalize_routing_weights=1, routed_scaling_factor=ROUTED_SCALE, gate_type=t1, down_type=t2)
+            out = g.op(
+                "MoEPacked",
+                [latent, logits, n1, "", n2, "", "", "", bias],
+                f"{name}/MoEPacked",
+                domain=MS,
+                k=TOP_K,
+                activation_type="relu2",
+                relu2_softcap=RELU2_CLAMP,
+                routing_type="sigmoid",
+                normalize_routing_weights=1,
+                routed_scaling_factor=ROUTED_SCALE,
+                gate_type=t1,
+                down_type=t2,
+            )
         else:
             n1, n1s, n2, n2s, gs1, gs2, attrs = self.experts(pre, name, kind)
-            out = g.op("QMoE", [latent, logits, n1, n1s, "", n2, n2s, "", "", "", "", "", "", "", bias, gs1, gs2],
-                       f"{name}/QMoE", domain=MS, k=TOP_K, activation_type="relu2", swiglu_limit=RELU2_CLAMP,
-                       normalize_routing_weights=1, routing_type="sigmoid", routed_scaling_factor=ROUTED_SCALE,
-                       **attrs)
+            out = g.op(
+                "QMoE",
+                [latent, logits, n1, n1s, "", n2, n2s, "", "", "", "", "", "", "", bias, gs1, gs2],
+                f"{name}/QMoE",
+                domain=MS,
+                k=TOP_K,
+                activation_type="relu2",
+                swiglu_limit=RELU2_CLAMP,
+                normalize_routing_weights=1,
+                routing_type="sigmoid",
+                routed_scaling_factor=ROUTED_SCALE,
+                **attrs,
+            )
         if r.fused:
-            y = g.op("SimplifiedLayerNormalization",
-                     [out, g.init(f"{name}.latent_norm", self.w(f"{pre}.routed_expert_norm.weight"))],
-                     f"{name}/latent_norm", axis=-1, epsilon=RMS_EPS, stash_type=1)
+            y = g.op(
+                "SimplifiedLayerNormalization",
+                [out, g.init(f"{name}.latent_norm", self.w(f"{pre}.routed_expert_norm.weight"))],
+                f"{name}/latent_norm",
+                axis=-1,
+                epsilon=RMS_EPS,
+                stash_type=1,
+            )
         else:
             nw = g.init(f"{name}.latent_norm", self.w(f"{pre}.routed_expert_norm.weight").float())
             y = g.op("Cast", [out], f"{name}/latent_f32", to=F32)
-            y = g.op("SimplifiedLayerNormalization", [y, nw], f"{name}/latent_norm", axis=-1, epsilon=RMS_EPS,
-                     stash_type=1)
+            y = g.op(
+                "SimplifiedLayerNormalization", [y, nw], f"{name}/latent_norm", axis=-1, epsilon=RMS_EPS, stash_type=1
+            )
             y = g.op("Cast", [y], f"{name}/latent_bf16", to=BF16)
-        return self.linear(y, self.w(f"{pre}.routed_expert_up_proj.weight"), latent_bits, f"{name}.latent_up",
-                           "latent")
+        return self.linear(y, self.w(f"{pre}.routed_expert_up_proj.weight"), latent_bits, f"{name}.latent_up", "latent")
 
     # ---- whole model --------------------------------------------------------------------------
 
@@ -763,8 +1008,12 @@ class NemoChonkBuilder:
                 reads = [(conn[0], self.w(f"{pre}.attention_norm.weight"))]
                 if has_moe:
                     # The routed experts read the streams before the mixer, from the same streams as the mixer.
-                    reads.append((torch.sigmoid(self.w(f"{pre}.shortcut_moe_reader.read_logit").float()),
-                                  self.w(f"{pre}.shortcut_moe_pre_norm.weight")))
+                    reads.append(
+                        (
+                            torch.sigmoid(self.w(f"{pre}.shortcut_moe_reader.read_logit").float()),
+                            self.w(f"{pre}.shortcut_moe_pre_norm.weight"),
+                        )
+                    )
                 streams, ys = self.read_streams(streams, reads, f"{name}/mixer_read")
                 if has_moe:
                     routed = self.routed(idx, ys[1])
@@ -772,24 +1021,42 @@ class NemoChonkBuilder:
                 streams = self.write(streams, conn, y, f"{name}/mixer")
             if kind == "-" or has_moe:
                 conn = self.connection(f"{pre}.ffn_connection")
-                streams, (x,) = self.read_streams(streams, [(conn[0], self.w(f"{pre}.ffn_norm.weight"))],
-                                                  f"{name}/ffn_read")
+                streams, (x,) = self.read_streams(
+                    streams, [(conn[0], self.w(f"{pre}.ffn_norm.weight"))], f"{name}/ffn_read"
+                )
                 if kind == "-":
-                    y = self.mlp(x, self.w(f"{pre}.ffn.ffn.w1.weight"), self.w(f"{pre}.ffn.ffn.w2.weight"),
-                                 r.dense_ffn_bits, f"{name}/mlp", "dense_ffn")
+                    y = self.mlp(
+                        x,
+                        self.w(f"{pre}.ffn.ffn.w1.weight"),
+                        self.w(f"{pre}.ffn.ffn.w2.weight"),
+                        r.dense_ffn_bits,
+                        f"{name}/mlp",
+                        "dense_ffn",
+                    )
                     streams = self.write(streams, conn, y, f"{name}/ffn")
                 else:
-                    y = self.mlp(x, self.w(f"{pre}.shared_experts.w1.weight"),
-                                 self.w(f"{pre}.shared_experts.w2.weight"), r.shared_bits, f"{name}/shared", "shared")
+                    y = self.mlp(
+                        x,
+                        self.w(f"{pre}.shared_experts.w1.weight"),
+                        self.w(f"{pre}.shared_experts.w2.weight"),
+                        r.shared_bits,
+                        f"{name}/shared",
+                        "shared",
+                    )
                     streams = self.write(streams, conn, y, f"{name}/ffn", update_1=routed)
-            print(f"\rblock {idx:2d} ({kind}{'E' if has_moe else ''}) {time.time() - t0:7.1f}s  "
-                  f"data {self.writer.offset / 2**30:6.2f} GiB", end="", flush=True)
+            print(
+                f"\rblock {idx:2d} ({kind}{'E' if has_moe else ''}) {time.time() - t0:7.1f}s  "
+                f"data {self.writer.offset / 2**30:6.2f} GiB",
+                end="",
+                flush=True,
+            )
 
         # The readout norm is row-wise, so reading every row and then gathering the logit rows is equivalent; the
         # reference rounds the normalized hidden state to BF16 and unembeds it in FP32.
         factors = torch.sigmoid(self.w("wide_residual_readout.read_logit").float())
-        _, (hidden,) = self.read_streams(streams, [(factors, self.w("norm.weight"))], "/model/final",
-                                         keep_streams=False)
+        _, (hidden,) = self.read_streams(
+            streams, [(factors, self.w("norm.weight"))], "/model/final", keep_streams=False
+        )
         if self.capture_tokens:
             # The MTP head pairs each next token with this BF16 state (the unembedding input) of every packed row.
             g.nodes[-1].output[1] = hidden = "hidden_states"
@@ -821,8 +1088,11 @@ class NemoChonkBuilder:
     def save_graph(self, filename: str, graph_name: str):
         g = self.g
         graph = helper.make_graph(g.nodes, graph_name, g.inputs, g.outputs, g.initializers)
-        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid(MS, 1)],
-                                  producer_name="onnxruntime-genai nemochonk builder")
+        model = helper.make_model(
+            graph,
+            opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid(MS, 1)],
+            producer_name="onnxruntime-genai nemochonk builder",
+        )
         model.ir_version = 10
         onnx.save(model, str(self.out_dir / filename))
         return model
@@ -839,8 +1109,9 @@ class NemoChonkBuilder:
     def read_external(self, tensor: TensorProto) -> np.ndarray:
         ext = {kv.key: kv.value for kv in tensor.external_data}
         dtype = {TensorProto.FLOAT: np.float32, TensorProto.UINT8: np.uint8}[tensor.data_type]
-        data = np.fromfile(self.out_dir / ext["location"], dtype=np.uint8, count=int(ext["length"]),
-                           offset=int(ext["offset"]))
+        data = np.fromfile(
+            self.out_dir / ext["location"], dtype=np.uint8, count=int(ext["length"]), offset=int(ext["offset"])
+        )
         return data.view(dtype).reshape(list(tensor.dims))
 
     def build_mtp(self, target_graph: onnx.GraphProto | None = None):
@@ -854,11 +1125,21 @@ class NemoChonkBuilder:
           state = rms(sum + (shared + routed)) * mtp_norm  -> hidden_states_out, logits = head(state)
         """
         r = self.recipe
-        target_inits, target_nodes = ((self.g.initializers, self.g.nodes) if target_graph is None else
-                                      (target_graph.initializer, target_graph.node))
+        target_inits, target_nodes = (
+            (self.g.initializers, self.g.nodes)
+            if target_graph is None
+            else (target_graph.initializer, target_graph.node)
+        )
         target = {t.name: t for t in target_inits}
-        saved = (self.g, self.writer, self.expert_writer, self.expert_index, self.pending, self.stats,
-                 self.capture_tokens)
+        saved = (
+            self.g,
+            self.writer,
+            self.expert_writer,
+            self.expert_index,
+            self.pending,
+            self.stats,
+            self.capture_tokens,
+        )
         self.writer = DataWriter(self.out_dir / "mtp.onnx.data")
         self.g = g = Graph(self.writer)
         mtp_experts = r.mtp_experts or ("mxfp4" if r.experts in ("cptc", "cptc_var") else r.experts)
@@ -892,33 +1173,67 @@ class NemoChonkBuilder:
 
             emb = self.reuse_tensor(target["model.embed_tokens.weight"])
             e = g.op("Gather", [emb, "input_ids"], "/mtp/embed", axis=0)
-            en = g.op("SimplifiedLayerNormalization", [e, g.init("/mtp/norm_e.weight", self.w("mtp_norm_e.weight"))],
-                      "/mtp/norm_e", axis=-1, epsilon=RMS_EPS, stash_type=1)
-            hn = g.op("SimplifiedLayerNormalization",
-                      ["hidden_states", g.init("/mtp/norm_h.weight", self.w("mtp_norm_h.weight"))],
-                      "/mtp/norm_h", axis=-1, epsilon=RMS_EPS, stash_type=1)
+            en = g.op(
+                "SimplifiedLayerNormalization",
+                [e, g.init("/mtp/norm_e.weight", self.w("mtp_norm_e.weight"))],
+                "/mtp/norm_e",
+                axis=-1,
+                epsilon=RMS_EPS,
+                stash_type=1,
+            )
+            hn = g.op(
+                "SimplifiedLayerNormalization",
+                ["hidden_states", g.init("/mtp/norm_h.weight", self.w("mtp_norm_h.weight"))],
+                "/mtp/norm_h",
+                axis=-1,
+                epsilon=RMS_EPS,
+                stash_type=1,
+            )
             pair = g.op("Concat", [en, hn], "/mtp/pair", axis=-1)
             mb = r.mtp_bits or None
             s = self.linear(pair, self.w("mtp_linear.weight"), mb or r.attn_proj_bits, "/mtp/linear", "mtp")
             # One FP32 stream; the attention and shortcut-MoE norms read it in one kernel.
             stream = g.op("Unsqueeze", [g.op("Cast", [s], "/mtp/s_f32", to=F32), g.const([1])], "/mtp/stream")
             _, (x, routed_in) = self.read_streams(
-                stream, [(one, self.w(f"{L}.attention_norm.weight")), (one, self.w(f"{L}.shortcut_moe_pre_norm.weight"))],
-                "/mtp/mixer_read")
-            routed = self.routed(0, routed_in, pre=L, name="/mtp/moe", experts=mtp_experts,
-                                 latent_bits=r.mtp_latent_bits or mb)
-            y = self.attention(0, x, pre=f"{L}.attention", name="/mtp/attn", fp8_kv=False, group="mtp",
-                               capture=capture, proj_bits=mb, kv_int8=False)
+                stream,
+                [(one, self.w(f"{L}.attention_norm.weight")), (one, self.w(f"{L}.shortcut_moe_pre_norm.weight"))],
+                "/mtp/mixer_read",
+            )
+            routed = self.routed(
+                0, routed_in, pre=L, name="/mtp/moe", experts=mtp_experts, latent_bits=r.mtp_latent_bits or mb
+            )
+            y = self.attention(
+                0,
+                x,
+                pre=f"{L}.attention",
+                name="/mtp/attn",
+                fp8_kv=False,
+                group="mtp",
+                capture=capture,
+                proj_bits=mb,
+                kv_int8=False,
+            )
             x2, _, _, s2 = g.op(
                 "SkipSimplifiedLayerNormalization",
-                [s, y, g.init("/mtp/ffn_norm.weight", self.w(f"{L}.ffn_norm.weight"))], "/mtp/ffn_norm", domain=MS,
-                epsilon=RMS_EPS, outputs=["/mtp/ffn_in", "", "", "/mtp/sum"])
-            shared = self.mlp(x2, self.w(f"{L}.shared_experts.w1.weight"), self.w(f"{L}.shared_experts.w2.weight"),
-                              r.mtp_shared_bits or mb or r.shared_bits, "/mtp/shared", "mtp")
+                [s, y, g.init("/mtp/ffn_norm.weight", self.w(f"{L}.ffn_norm.weight"))],
+                "/mtp/ffn_norm",
+                domain=MS,
+                epsilon=RMS_EPS,
+                outputs=["/mtp/ffn_in", "", "", "/mtp/sum"],
+            )
+            shared = self.mlp(
+                x2,
+                self.w(f"{L}.shared_experts.w1.weight"),
+                self.w(f"{L}.shared_experts.w2.weight"),
+                r.mtp_shared_bits or mb or r.shared_bits,
+                "/mtp/shared",
+                "mtp",
+            )
             stream = g.op("Unsqueeze", [g.op("Cast", [s2], "/mtp/sum_f32", to=F32), g.const([1])], "/mtp/sum_stream")
             self.pending = (shared, routed, (None, one, one), "/mtp/final")
-            _, (state,) = self.read_streams(stream, [(one, self.w("mtp_norm.weight"))], "/mtp/final",
-                                            keep_streams=False)
+            _, (state,) = self.read_streams(
+                stream, [(one, self.w("mtp_norm.weight"))], "/mtp/final", keep_streams=False
+            )
             g.nodes[-1].output[1] = state = "hidden_states_out"
             g.output("hidden_states_out", BF16, ["num_tokens", HIDDEN])
 
@@ -928,8 +1243,14 @@ class NemoChonkBuilder:
             if r.lm_head_dtype == "fp16":
                 rows = g.op("Cast", [rows], "/mtp/logits_rows_f16", to=TensorProto.FLOAT16)
             if r.mtp_lm_head_bits:
-                logits = self.linear(rows, self.w("output.weight"), r.mtp_lm_head_bits, "/mtp/lm_head", "mtp_lm_head",
-                                     fp16=r.lm_head_dtype == "fp16")
+                logits = self.linear(
+                    rows,
+                    self.w("output.weight"),
+                    r.mtp_lm_head_bits,
+                    "/mtp/lm_head",
+                    "mtp_lm_head",
+                    fp16=r.lm_head_dtype == "fp16",
+                )
             elif r.lm_head_bits < 16 and r.lm_head_dtype != "fp32":
                 # The target LM head is already 16-bit (and prepacked when eligible): share its weights and scales.
                 lm_node = next(nd for nd in target_nodes if nd.name == "lm_head/MatMulNBits")
@@ -941,8 +1262,17 @@ class NemoChonkBuilder:
                 qweight = self.reuse_tensor(target["lm_head.qweight"])
                 scales = torch.from_numpy(self.read_external(target["lm_head.scales"]).copy()).to(torch.bfloat16)
                 sc = g.init("/mtp/lm_head.scales", scales)
-                logits = g.op("MatMulNBits", [rows, qweight, sc], "/mtp/lm_head", domain=MS, K=HIDDEN, N=VOCAB,
-                              bits=r.lm_head_bits, block_size=r.block_size, accuracy_level=0)
+                logits = g.op(
+                    "MatMulNBits",
+                    [rows, qweight, sc],
+                    "/mtp/lm_head",
+                    domain=MS,
+                    K=HIDDEN,
+                    N=VOCAB,
+                    bits=r.lm_head_bits,
+                    block_size=r.block_size,
+                    accuracy_level=0,
+                )
                 self.count("lm_head_scales", scales.numel() * 2)
             else:
                 wt = g.init("/mtp/lm_head.weight_t", self.w("output.weight").t().contiguous())
@@ -958,8 +1288,15 @@ class NemoChonkBuilder:
                 print(f"  mtp {k:12s} {v / 2**30:8.3f} GiB")
         finally:
             self.writer.close()
-            (self.g, self.writer, self.expert_writer, self.expert_index, self.pending, self.stats,
-             self.capture_tokens) = saved
+            (
+                self.g,
+                self.writer,
+                self.expert_writer,
+                self.expert_index,
+                self.pending,
+                self.stats,
+                self.capture_tokens,
+            ) = saved
 
 
 # ---------------------------------------------------------------------------------------------
@@ -980,6 +1317,7 @@ def write_genai_config(out_dir: Path, pattern: str, max_layers: int | None, reci
 
     def block_budget(slots: int) -> int:
         return math.ceil(slots * blocks_per_request * (target_bytes + draft_bytes) / target_bytes)
+
     session_options = {
         "log_id": "onnxruntime-genai",
         "session.use_device_allocator_for_initializers": "1",
@@ -1059,14 +1397,20 @@ def write_genai_config(out_dir: Path, pattern: str, max_layers: int | None, reci
     elif args.max_batch_size > 1:
         # Every slot can hold a full-context request on large GPUs; the indexer key cache is a fixed
         # [slots, capacity, 128] state, so the slot count is what this profile buys.
-        config["runtime_profiles"] = [{
-            "id": "datacenter-gpu-120gb",
-            "eligibility": {"minimum_total_device_memory_bytes": 120_000_000_000},
-            "overlay": {"engine": {"dynamic_batching": {
-                "max_batch_size": args.max_batch_size,
-                "num_blocks": block_budget(args.max_batch_size),
-            }}},
-        }]
+        config["runtime_profiles"] = [
+            {
+                "id": "datacenter-gpu-120gb",
+                "eligibility": {"minimum_total_device_memory_bytes": 120_000_000_000},
+                "overlay": {
+                    "engine": {
+                        "dynamic_batching": {
+                            "max_batch_size": args.max_batch_size,
+                            "num_blocks": block_budget(args.max_batch_size),
+                        }
+                    }
+                },
+            }
+        ]
     if recipe.mtp_depth > 0:
         add_mtp_config(config, out_dir, recipe)
     (out_dir / "genai_config.json").write_text(json.dumps(config, indent=2))
@@ -1085,18 +1429,29 @@ def add_mtp_config(config: dict, out_dir: Path, recipe: Recipe):
     for group in decoder["state_groups"]:
         if group["kind"] in updates:
             group["state_update"] = updates[group["kind"]]
-    decoder["inputs"].update(state_update_capture_count="state_update_capture_count",
-                             state_update_active="state_update_active")
-    decoder["outputs"].update(hidden_states="hidden_states",
-                              state_update_conv_value_names="state_update.%d.conv_value",
-                              state_update_recurrent_capsule_names="state_update.%d.recurrent_capsule",
-                              state_update_indexer_names="state_update.%d.indexer_key")
+    decoder["inputs"].update(
+        state_update_capture_count="state_update_capture_count", state_update_active="state_update_active"
+    )
+    decoder["outputs"].update(
+        hidden_states="hidden_states",
+        state_update_conv_value_names="state_update.%d.conv_value",
+        state_update_recurrent_capsule_names="state_update.%d.recurrent_capsule",
+        state_update_indexer_names="state_update.%d.indexer_key",
+    )
     # The head reads the target's embedding table in place (one device copy for both sessions).
     target = onnx.load(str(out_dir / "model.onnx"), load_external_data=False)
     emb = next(t for t in target.graph.initializer if t.name == "model.embed_tokens.weight")
     ext = {kv.key: kv.value for kv in emb.external_data}
-    shared = [{"name": emb.name, "data_file": ext["location"], "offset": ext["offset"], "length": ext["length"],
-               "data_type": emb.data_type, "shape": list(emb.dims)}]
+    shared = [
+        {
+            "name": emb.name,
+            "data_file": ext["location"],
+            "offset": ext["offset"],
+            "length": ext["length"],
+            "data_type": emb.data_type,
+            "shape": list(emb.dims),
+        }
+    ]
     decoder["shared_initializers"] = shared
     config["model"]["mtp"] = {
         "filename": "mtp.onnx",
@@ -1129,14 +1484,26 @@ def write_tokenizer(model_dir: Path, out_dir: Path):
 
     tok = convert_tekken_tokenizer(str(model_dir / "tekken.json"))
     tok.save_pretrained(str(out_dir))
-    (out_dir / "generation_config.json").write_text(json.dumps(
-        {"bos_token_id": 1, "eos_token_id": 2, "pad_token_id": 11, "temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
-        indent=2))
+    (out_dir / "generation_config.json").write_text(
+        json.dumps(
+            {
+                "bos_token_id": 1,
+                "eos_token_id": 2,
+                "pad_token_id": 11,
+                "temperature": 1.0,
+                "top_p": 1.0,
+                "min_p": 0.005,
+            },
+            indent=2,
+        )
+    )
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--model", type=Path, default=Path("/data/models/NemoChonk-Nano-95B-A7B-Preview"))
+    ap.add_argument(
+        "--model", type=Path, default=Path(os.environ.get("NEMOCHONK_MODEL", "NemoChonk-Nano-95B-A7B-Preview"))
+    )
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--recipe", type=str, default="", help="JSON overrides of Recipe fields")
     ap.add_argument("--max-layers", type=int, default=None, help="Debug: only the first N checkpoint blocks")
@@ -1145,11 +1512,17 @@ def main():
     ap.add_argument("--max-scheduled-tokens", type=int, default=4096)
     ap.add_argument("--num-blocks", type=int, default=0)
     ap.add_argument("--experts-from", type=Path, default=None, help="Hard-link experts.onnx.data from this package")
-    ap.add_argument("--config-only", action="store_true",
-                    help="Only rewrite genai_config.json of an existing package (recipe from its build_recipe.json)")
-    ap.add_argument("--mtp-only", action="store_true",
-                    help="Only rebuild mtp.onnx(.data) of an existing package: its build_recipe.json updated with "
-                         "--recipe (e.g. mtp_bits). The package's model.onnx.data is read, not written.")
+    ap.add_argument(
+        "--config-only",
+        action="store_true",
+        help="Only rewrite genai_config.json of an existing package (recipe from its build_recipe.json)",
+    )
+    ap.add_argument(
+        "--mtp-only",
+        action="store_true",
+        help="Only rebuild mtp.onnx(.data) of an existing package: its build_recipe.json updated with "
+        "--recipe (e.g. mtp_bits). The package's model.onnx.data is read, not written.",
+    )
     args = ap.parse_args()
 
     pattern = json.loads((args.model / "params.json").read_text())["hybrid_layer_pattern"]
@@ -1177,9 +1550,17 @@ def main():
     builder.build()
     write_genai_config(args.out, pattern, args.max_layers, recipe, args)
     write_tokenizer(args.model, args.out)
-    (args.out / "build_recipe.json").write_text(json.dumps(
-        {"recipe": asdict(recipe), "bytes": builder.stats, "mtp_bytes": builder.mtp_stats,
-         "max_layers": args.max_layers}, indent=2))
+    (args.out / "build_recipe.json").write_text(
+        json.dumps(
+            {
+                "recipe": asdict(recipe),
+                "bytes": builder.stats,
+                "mtp_bytes": builder.mtp_stats,
+                "max_layers": args.max_layers,
+            },
+            indent=2,
+        )
+    )
     for k, v in sorted(builder.stats.items()):
         print(f"  {k:12s} {v / 2**30:8.3f} GiB")
     print(f"total {sum(builder.stats.values()) / 2**30:.2f} GiB")

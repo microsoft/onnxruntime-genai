@@ -46,9 +46,9 @@ def main():
     traces = [p for d in args.traces for p in sorted(d.glob("*.json"))]
     random.Random(0).shuffle(traces)
     seqs = []
-    for p in traces[:args.sequences]:
+    for p in traces[: args.sequences]:
         t = json.loads(p.read_text())
-        seqs.append((t["prompt"] + t["gen"])[:args.max_tokens])
+        seqs.append((t["prompt"] + t["gen"])[: args.max_tokens])
     runner = OrtNemoChonk(args.onnx, max_tokens=args.max_tokens)
     layers = runner.attn_layers
     qmax = _get_quant_type_max("int8")
@@ -60,14 +60,17 @@ def main():
         for i, layer in enumerate(layers):
             for kind in ("key", "value"):
                 # block_table is the identity, so the request's rows are the first len(toks) cache slots.
-                rows = runner.state[f"past_key_values.{layer}.{kind}"].reshape(-1, 256)[:len(toks)].float()
+                rows = runner.state[f"past_key_values.{layer}.{kind}"].reshape(-1, 256)[: len(toks)].float()
                 if not torch.isfinite(rows).all():
                     raise ValueError(f"non-finite {kind} cache rows in layer {layer}")
                 x = rows.cpu().numpy()
                 amax[kind][i] = np.maximum(amax[kind][i], np.abs(x).max(0))
                 samples[kind][i].append(_subsample(x, args.rows_per_seq))
-        print(f"[{n + 1}/{len(seqs)}] {len(toks)} tokens; k amax L{layers[0]} {amax['key'][0].max():.3f} "
-              f"v amax {amax['value'][0].max():.3f}", flush=True)
+        print(
+            f"[{n + 1}/{len(seqs)}] {len(toks)} tokens; k amax L{layers[0]} {amax['key'][0].max():.3f} "
+            f"v amax {amax['value'][0].max():.3f}",
+            flush=True,
+        )
     scales = {}
     for kind in ("key", "value"):
         thr = amax[kind].copy()
@@ -79,11 +82,22 @@ def main():
                 thr[i] = _mse_threshold(s, amax[kind][i], qmax, -qmax, qmax - 1)
         clipped = float(np.mean(amax[kind] > thr * 1.0001))
         scales[kind] = np.maximum(thr, 1e-6) / qmax
-        print(f"{kind}: scale range [{scales[kind].min():.3e}, {scales[kind].max():.3e}], clipped channels "
-              f"{clipped:.3f}, amax/threshold max {float((amax[kind] / np.maximum(thr, 1e-6)).max()):.2f}")
-    args.out.write_text(json.dumps({"scales": {"k_scales": scales["key"].tolist(), "v_scales": scales["value"].tolist()},
-                                    "qmax": qmax, "layer_ids": layers, "method": args.method,
-                                    "percentile": args.percentile, "sequences": len(seqs)}))
+        print(
+            f"{kind}: scale range [{scales[kind].min():.3e}, {scales[kind].max():.3e}], clipped channels "
+            f"{clipped:.3f}, amax/threshold max {float((amax[kind] / np.maximum(thr, 1e-6)).max()):.2f}"
+        )
+    args.out.write_text(
+        json.dumps(
+            {
+                "scales": {"k_scales": scales["key"].tolist(), "v_scales": scales["value"].tolist()},
+                "qmax": qmax,
+                "layer_ids": layers,
+                "method": args.method,
+                "percentile": args.percentile,
+                "sequences": len(seqs),
+            }
+        )
+    )
 
 
 if __name__ == "__main__":

@@ -11,22 +11,22 @@ long runs cross the 2048-key DSA selection threshold. Reports TTFT and decode to
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import os
 import time
 from pathlib import Path
 
 import numpy as np
-
 from genai_smoke import GenAIEngine, decode, encode_chat
 
 PROMPT = (
     "Write a detailed technical essay about the history of numerical linear algebra, covering Gaussian "
     "elimination, LU and QR factorizations, iterative Krylov methods, and modern GPU implementations."
 )
-# Filler text for --prompt-tokens: the KLD reference corpus (moved next to the packages' backup directory).
+# Filler text for --prompt-tokens: the KLD reference corpus (NEMOCHONK_KLD_CORPUS, os.pathsep-separated candidates).
 CORPUS_CANDIDATES = [
-    Path("/data/models/NemoChonk-Nano-95B-A7B-Preview-ONNX/kld_ref_bf16/corpus.json"),
-    Path("/data/models/NemoChonk-Nano-95B-A7B-Preview-ONNX-Backup/kld_ref_bf16/corpus.json"),
+    Path(p) for p in os.environ.get("NEMOCHONK_KLD_CORPUS", "kld_ref_bf16/corpus.json").split(os.pathsep) if p
 ]
 
 
@@ -35,9 +35,14 @@ def main():
     ap.add_argument("--model", type=Path, required=True)
     ap.add_argument("--max-new", type=int, default=1024)
     ap.add_argument("--prompt-tokens", type=int, default=0, help="Pad the prompt with corpus text to this length")
-    ap.add_argument("--corpus", type=Path, default=None,
-                    help="corpus.json of a KLD reference for --prompt-tokens (default: the first that exists of "
-                         + ", ".join(map(str, CORPUS_CANDIDATES)) + ")")
+    ap.add_argument(
+        "--corpus",
+        type=Path,
+        default=None,
+        help="corpus.json of a KLD reference for --prompt-tokens (default: the first that exists of "
+        + ", ".join(map(str, CORPUS_CANDIDATES))
+        + ")",
+    )
     ap.add_argument("--prompt", default=PROMPT, help="User message (default: the essay request)")
     ap.add_argument("--overlay", default="")
     ap.add_argument("--cuda-graph", action="store_true")
@@ -51,7 +56,8 @@ def main():
         po = [dict(p) for p in so.get("provider_options", [{"cuda": {}}])]
         po[0]["cuda"] = {**po[0].get("cuda", {}), "enable_cuda_graph": "1"}
         overlay.setdefault("model", {}).setdefault("decoder", {}).setdefault("session_options", {})[
-            "provider_options"] = po
+            "provider_options"
+        ] = po
     overlay.setdefault("engine", {}).setdefault("dynamic_batching", {}).setdefault("max_batch_size", 1)
     eng = GenAIEngine(args.model, overlay)
     og = eng.og
@@ -96,13 +102,18 @@ def main():
         if hi - lo >= 16:
             windows[f"{lo}-{hi}"] = round((hi - lo) / (times[hi] - times[lo]), 1)
     spec = {}
-    try:
+    with contextlib.suppress(Exception):
         spec = {k: v for k, v in eng.engine.get_speculative_stats().items() if not isinstance(v, (list, dict))}
-    except Exception:  # noqa: BLE001
-        pass
-    res = {"prompt_tokens": len(ids), "new_tokens": len(out), "load_s": round(eng.load_s, 1), "speculative": spec,
-           "ttft_s": round(ttft, 3), "prefill_tps": round(len(ids) / ttft, 1),
-           "decode_tps": round((len(out) - 1) / (times[-1] - times[0]), 1), "decode_tps_windows": windows}
+    res = {
+        "prompt_tokens": len(ids),
+        "new_tokens": len(out),
+        "load_s": round(eng.load_s, 1),
+        "speculative": spec,
+        "ttft_s": round(ttft, 3),
+        "prefill_tps": round(len(ids) / ttft, 1),
+        "decode_tps": round((len(out) - 1) / (times[-1] - times[0]), 1),
+        "decode_tps_windows": windows,
+    }
     print(json.dumps(res))
     print(repr(decode(out[:200])))
     if args.save:
