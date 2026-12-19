@@ -2723,7 +2723,7 @@ void BlockDrafter::RecordDsparkVerifyStepLatency(size_t verify_tokens, float ste
 }
 
 void BlockDrafter::RecordDflash2VerifyStepLatency(size_t verify_tokens, float step_ms, size_t verify_context_length,
-                                                 size_t next_context_length, bool graph_warmup) noexcept {
+                                                  size_t next_context_length, bool graph_warmup) noexcept {
   const bool long_context = IsLongAdaptiveContext(verify_context_length);
   // This is a composite time: do not attribute a verify and a proposal on opposite sides of 16K
   // to either context. The next verify step starts in the new class and can train it normally.
