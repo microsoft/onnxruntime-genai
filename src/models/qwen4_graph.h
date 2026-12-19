@@ -239,6 +239,12 @@ std::optional<std::vector<std::string>> ReadQwen4OnnxOutputNames(const std::file
 // reading any initializer. Returns nullopt when the file cannot be read or contains no `SpeculativePrefixCommit` node with an
 // integer `head_rows` attribute.
 std::optional<int64_t> ReadQwen4OnnxSpeculativePrefixCommitHeadRows(const std::filesystem::path& model_file);
+bool Qwen4OnnxPrefixCommitUsesActiveRows(const std::filesystem::path& model_file);
+bool Qwen4OnnxPrefixCommitUsesActiveRows(std::span<const std::byte> model_bytes);
+// Runs `load`, which creates a session from `model_file` by path, and returns the graph's
+// SpeculativePrefixCommit `use_active_verify_rows` opt-in. The opt-in, size and modification time are read
+// before and after `load`; a file replaced while the session was loading is rejected with std::runtime_error.
+bool LoadQwen4TargetGraphByPath(const std::filesystem::path& model_file, const std::function<void()>& load);
 
 // Throws std::runtime_error if a fold target's `SpeculativePrefixCommit` node declares a `head_rows` attribute that does not
 // match the target's inferred `verify_rows`.
@@ -351,6 +357,11 @@ struct Qwen4DflashWarmupPlan {
 };
 Qwen4DflashWarmupPlan PlanQwen4DflashWarmup(bool warmup, int verify_rows, int num_banks) noexcept;
 
+// Whether the DFlash warmup actually steps `plan.target_tokens` through the target graphs: it is skipped when the KV
+// capacity, less one verify window, cannot hold one rotation of every ring bank, which leaves the target uncaptured.
+bool Qwen4DflashWarmupRunsTarget(const Qwen4DflashWarmupPlan& plan, int capacity, int verify_rows,
+                                 int num_banks) noexcept;
+
 // Whether the DFlash drafter session skips the input sanitizer of ORT's paged attention, which it does by default: the
 // engine hands the drafter well-formed inputs. ORT_PAGED_ATTENTION_SKIP_SANITIZER=0 (or false) keeps the sanitizer and
 // =1 (or true) skips it; any other non-empty value throws std::invalid_argument, as for every boolean switch of
@@ -430,6 +441,28 @@ bool SampleQwen4DraftProposal(Config::Model::Dflash2::SampledProposal proposal, 
 
 // Whether the loaded plane library implements the word-14 active verify row protocol (dflash_select + capability bit).
 bool Qwen4PlaneSupportsActiveVerifyRows(const Qwen4Plane& plane) noexcept;
+struct Qwen4ActiveVerifyRowPolicy {
+  int floor;
+  int margin;
+  int initial_cap;
+};
+std::optional<Qwen4ActiveVerifyRowPolicy> ResolveQwen4ActiveVerifyRowPolicy(
+    std::string_view mode, std::string_view margin_env, std::optional<int> package_margin, int verify_rows,
+    bool offload_enabled, bool has_scalar_selector, bool has_row_cost_override);
+
+// Whether verification may be trimmed for a target whose SpeculativePrefixCommit does not set use_active_verify_rows=1.
+// Such a commit honors the active-row count only through the pointer a captured CUDA graph holds (onnxruntime#34551),
+// so every live verify run must replay a graph captured during warmup (`cuda_graph`, and `warmup`: the warmup steps
+// through the target graphs, see Qwen4DflashWarmupRunsTarget), and the CUDA EP must contain that fix. The EP is loaded
+// independently of the ONNX Runtime core and exposes no capability for the fix, so neither the core version nor the
+// active-row run config key proves it; only `provider_override` == "1" (ORT_QWEN4_VERIFY_ACTIVE_ROWS_PROVIDER_COMMIT)
+// declares it. Without that declaration verification stays at full width.
+bool Qwen4TrimsVerifyRowsWithoutCommitAttribute(std::string_view provider_override, bool cuda_graph, bool warmup);
+
+// Defaults the CUDA EP prefill fast paths (ep.cuda.matmul_nbits_w8a8_prefill, ep.cuda.hyper_connection_hc8_fused_up,
+// ep.cuda.hyper_connection_hc8_w8a8_down_prefill and ep.cuda.router_gate_up_w8a8_prefill) to "1" on a target or Stage 0
+// session's options; each applies only where the EP supports it, and an entry already present (such as "0") is kept.
+void ApplyQwen4CudaPrefillDefaults(OrtSessionOptions& options);
 
 // Computes the next cycle's active verify row cap from the number of committed tokens (1 + accepted drafts) and the actual
 // row count selected for the cycle that just completed.
@@ -1098,6 +1131,7 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   static constexpr int kDefaultFullGpuVerifyRowCostMilli = 50;
   int active_rows_cost_milli_{0};
   bool active_rows_inflight_{false};
+  bool log_live_batch_runs_{false};
   using RegisterHostReadyFn = int (*)(const void* input, const uint32_t* ready);
   struct UnregisterHostReady {
     RegisterHostReadyFn set{};
@@ -1406,6 +1440,7 @@ struct Qwen4GraphModel : Model {
   void PoisonExecutionContext() noexcept { context_healthy_.store(false); }
   bool IsExecutionContextHealthy() const noexcept { return context_healthy_.load(); }
   const BackendCapabilities& ResolvedBackendCapabilities() const noexcept { return resolved_capabilities_; }
+  bool TargetCommitUsesActiveRows() const noexcept { return target_commit_uses_active_rows_; }
 
   // The CPU embedding table that PrepRow gathers rows from (data is null when the model has none; see embed_mapping_).
   Qwen4EmbeddingTable EmbeddingTable() const;
@@ -1459,6 +1494,11 @@ struct Qwen4GraphModel : Model {
   void InitializeDecodeState(bool is_session_recreation = false);
   void RecreateCapturedSessions();
   void ValidateTargetKvCacheLayouts() const;
+  // Creates the single-GPU target session from the package path and records the SpeculativePrefixCommit opt-in of the
+  // graph it loaded.
+  std::unique_ptr<OrtSession> CreateTargetSession(OrtEnv& ort_env, const std::string& filename,
+                                                  bool is_session_recreation);
+  bool target_commit_uses_active_rows_{false};
   std::string target_filename_, head_s1_filename_, head_s2_filename_, head_r2_filename_;
   std::atomic<bool> leased_{false};
   std::atomic<bool> context_healthy_{true};
