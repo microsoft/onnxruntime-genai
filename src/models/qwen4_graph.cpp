@@ -2075,12 +2075,8 @@ std::optional<Qwen4ActiveVerifyRowPolicy> ResolveQwen4ActiveVerifyRowPolicy(
   return Qwen4ActiveVerifyRowPolicy{floor_rows, margin, automatic || margin > 0 ? verify_rows : floor_rows};
 }
 
-bool Qwen4TrimsVerifyRowsWithoutCommitAttribute(uint32_t ort_minor_version, std::string_view provider_override,
-                                                bool cuda_graph, bool warmup) {
-  if (!cuda_graph || !warmup) return false;
-  if (provider_override == "1") return true;
-  if (provider_override == "0") return false;
-  return ort_minor_version >= 34;
+bool Qwen4TrimsVerifyRowsWithoutCommitAttribute(std::string_view provider_override, bool cuda_graph, bool warmup) {
+  return cuda_graph && warmup && provider_override == "1";
 }
 
 void ApplyQwen4CudaPrefillDefaults(OrtSessionOptions& options) {
@@ -2106,9 +2102,9 @@ void Qwen4GraphEngine::ConfigureActiveVerifyRows() {
   const bool target_warmup = Qwen4DflashWarmupRunsTarget(PlanQwen4DflashWarmup(q.warmup, verify_rows_, num_banks_),
                                                          capacity_, verify_rows_, num_banks_);
   if (!model_.TargetCommitUsesActiveRows() &&
-      !Qwen4TrimsVerifyRowsWithoutCommitAttribute(
-          Ort::runtime_api_version, GetQwen4Env("VERIFY_ACTIVE_ROWS_PROVIDER_COMMIT"),
-          IsGraphCaptureEnabled(model_.config_->model.decoder.session_options), target_warmup)) {
+      !Qwen4TrimsVerifyRowsWithoutCommitAttribute(GetQwen4Env("VERIFY_ACTIVE_ROWS_PROVIDER_COMMIT"),
+                                                  IsGraphCaptureEnabled(model_.config_->model.decoder.session_options),
+                                                  target_warmup)) {
     return;
   }
   const bool offload_enabled =

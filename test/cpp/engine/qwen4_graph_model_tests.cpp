@@ -1270,15 +1270,15 @@ TEST(Qwen4ActiveVerifyRowsTest, RequiresSelectedGraphToOptInToActiveRowCommits) 
 TEST(Qwen4ActiveVerifyRowsTest, TrimsWithoutCommitAttributeOnlyForCapturedRunsOnAFixedProvider) {
   // Eager runs (no CUDA graph, or no warmup capture before live decoding) never trim without the graph attribute.
   for (const char* override_value : {"", "1", "0"}) {
-    EXPECT_FALSE(Qwen4TrimsVerifyRowsWithoutCommitAttribute(34, override_value, false, true));
-    EXPECT_FALSE(Qwen4TrimsVerifyRowsWithoutCommitAttribute(34, override_value, true, false));
+    EXPECT_FALSE(Qwen4TrimsVerifyRowsWithoutCommitAttribute(override_value, false, true));
+    EXPECT_FALSE(Qwen4TrimsVerifyRowsWithoutCommitAttribute(override_value, true, false));
   }
-  // ORT 1.33 builds may predate onnxruntime#34551, so they need an explicit declaration.
-  EXPECT_FALSE(Qwen4TrimsVerifyRowsWithoutCommitAttribute(33, "", true, true));
-  EXPECT_FALSE(Qwen4TrimsVerifyRowsWithoutCommitAttribute(0, "", true, true));
-  EXPECT_TRUE(Qwen4TrimsVerifyRowsWithoutCommitAttribute(33, "1", true, true));
-  EXPECT_TRUE(Qwen4TrimsVerifyRowsWithoutCommitAttribute(34, "", true, true));
-  EXPECT_FALSE(Qwen4TrimsVerifyRowsWithoutCommitAttribute(34, "0", true, true));
+  // The CUDA EP is loaded independently of the ORT core and cannot prove onnxruntime#34551, so a captured run trims
+  // only when the user declares the fixed provider; any core version alone keeps full-width verification.
+  EXPECT_FALSE(Qwen4TrimsVerifyRowsWithoutCommitAttribute("", true, true));
+  EXPECT_FALSE(Qwen4TrimsVerifyRowsWithoutCommitAttribute("0", true, true));
+  EXPECT_FALSE(Qwen4TrimsVerifyRowsWithoutCommitAttribute("auto", true, true));
+  EXPECT_TRUE(Qwen4TrimsVerifyRowsWithoutCommitAttribute("1", true, true));
 
   // warmup=true does not capture the target when its capacity cannot hold one rotation of every bank after a
   // verify window.

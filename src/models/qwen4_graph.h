@@ -453,11 +453,11 @@ std::optional<Qwen4ActiveVerifyRowPolicy> ResolveQwen4ActiveVerifyRowPolicy(
 // Whether verification may be trimmed for a target whose SpeculativePrefixCommit does not set use_active_verify_rows=1.
 // Such a commit honors the active-row count only through the pointer a captured CUDA graph holds (onnxruntime#34551),
 // so every live verify run must replay a graph captured during warmup (`cuda_graph`, and `warmup`: the warmup steps
-// through the target graphs, see Qwen4DflashWarmupRunsTarget), and the provider must contain that fix. ORT 1.34 is the
-// first release that does; `provider_override` ("1" or "0", from ORT_QWEN4_VERIFY_ACTIVE_ROWS_PROVIDER_COMMIT) declares
-// it for other builds. `ort_minor_version` is Ort::runtime_api_version.
-bool Qwen4TrimsVerifyRowsWithoutCommitAttribute(uint32_t ort_minor_version, std::string_view provider_override,
-                                                bool cuda_graph, bool warmup);
+// through the target graphs, see Qwen4DflashWarmupRunsTarget), and the CUDA EP must contain that fix. The EP is loaded
+// independently of the ONNX Runtime core and exposes no capability for the fix, so neither the core version nor the
+// active-row run config key proves it; only `provider_override` == "1" (ORT_QWEN4_VERIFY_ACTIVE_ROWS_PROVIDER_COMMIT)
+// declares it. Without that declaration verification stays at full width.
+bool Qwen4TrimsVerifyRowsWithoutCommitAttribute(std::string_view provider_override, bool cuda_graph, bool warmup);
 
 // Defaults the CUDA EP prefill fast paths (ep.cuda.matmul_nbits_w8a8_prefill, ep.cuda.hyper_connection_hc8_fused_up,
 // ep.cuda.hyper_connection_hc8_w8a8_down_prefill and ep.cuda.router_gate_up_w8a8_prefill) to "1" on a target or Stage 0

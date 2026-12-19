@@ -125,10 +125,9 @@ token. The device holds `model.qwen4_graph.max_batch_size` slots (default 1), on
   `SpeculativePrefixCommit` sets `use_active_verify_rows=1` trims in every run. A graph without that attribute trims only
   when its commit can read the captured active-row count (onnxruntime#34551): the decoder must enable CUDA graphs and
   `model.qwen4_graph.warmup`, and the KV capacity must leave room for the target warmup, so every live verify run
-  replays a captured graph. ONNX Runtime must be 1.34 or later.
-  For a provider built from a source tree that already contains that fix, set
-  `ORT_QWEN4_VERIFY_ACTIVE_ROWS_PROVIDER_COMMIT=1`. Set it to `0` to keep such graphs at full width. Otherwise they run
-  the full verify width.
+  replays a captured graph. The CUDA EP is loaded independently of the ONNX Runtime core and does not report whether it
+  contains that fix, so such graphs trim only when `ORT_QWEN4_VERIFY_ACTIVE_ROWS_PROVIDER_COMMIT=1` declares that the
+  CUDA EP in use has it. Otherwise they run the full verify width.
   `ORT_QWEN4_VERIFY_ACTIVE_ROWS=auto` (the default) enables trimming with MoE offload or on a full-GPU model when the CUDA
   plane has the scalar selector. Set it to `off` to disable trimming. The next cycle can be capped at the accepted length
   plus the margin (plus two when it accepted all selected rows). `ORT_QWEN4_VERIFY_ACTIVE_ROWS_MARGIN` overrides the
