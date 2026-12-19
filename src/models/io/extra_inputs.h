@@ -1,5 +1,7 @@
 #pragma once
 
+#include <deque>
+
 namespace Generators {
 
 struct PresetExtraInputs {
@@ -11,7 +13,8 @@ struct PresetExtraInputs {
   State& state_;
   std::unordered_map<std::string, FuncType> registry_;
   std::vector<std::unique_ptr<OrtValue>> extra_inputs_;
-  std::vector<std::string> extra_input_names_;
+  // std::deque preserves element and SSO c_str() addresses stored in state_.input_names_ across push_back.
+  std::deque<std::string> extra_input_names_;
 };
 
 struct ExtraInputs {
