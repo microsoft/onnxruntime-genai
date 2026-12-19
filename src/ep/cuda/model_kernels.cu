@@ -609,11 +609,14 @@ __global__ void ReplayStateUpdatesKernel(const StateUpdateReplayDescGpu* __restr
       const uint64_t channel = state_index / descriptor.state_width;
       const uint64_t position = state_index - channel * descriptor.state_width;
       const uint64_t shifted_position = position + descriptor.kept_count;
+      const uint64_t val_slot = shifted_position >= descriptor.state_width
+                                    ? (shifted_position - descriptor.state_width)
+                                    : 0;
+      const uint64_t mapped_slot =
+          (descriptor.use_accepted_indices && val_slot < 32) ? descriptor.accepted_indices[val_slot] : val_slot;
       const uint64_t source_index = shifted_position < descriptor.state_width
                                         ? channel * descriptor.state_width + shifted_position
-                                        : (shifted_position - descriptor.state_width) *
-                                                  descriptor.channel_count +
-                                              channel;
+                                        : mapped_slot * descriptor.channel_count + channel;
       if (descriptor.element_size == 2) {
         const auto* source = shifted_position < descriptor.state_width
                                  ? static_cast<const uint16_t*>(descriptor.source_state)
@@ -637,15 +640,19 @@ __global__ void ReplayStateUpdatesKernel(const StateUpdateReplayDescGpu* __restr
         value_head * descriptor.key_head_count / descriptor.channel_count;
     float state = static_cast<const float*>(descriptor.source_state)[state_index];
     for (uint32_t transition = 0; transition < descriptor.kept_count; ++transition) {
+      const uint64_t mapped =
+          (descriptor.use_accepted_indices && transition < 32)
+              ? static_cast<uint64_t>(descriptor.accepted_indices[transition])
+              : static_cast<uint64_t>(transition);
       state = __fmul_rn(
           state,
-          descriptor.decay[static_cast<uint64_t>(transition) * descriptor.channel_count + value_head]);
+          descriptor.decay[mapped * descriptor.channel_count + value_head]);
       // ORT rounds the decay multiply, then contracts the key/delta update into an FMA.
       state = __fmaf_rn(
-          descriptor.key[(static_cast<uint64_t>(transition) * descriptor.key_head_count + key_head) *
+          descriptor.key[(mapped * descriptor.key_head_count + key_head) *
                              descriptor.key_width +
                          key_index],
-          descriptor.delta[(static_cast<uint64_t>(transition) * descriptor.channel_count + value_head) *
+          descriptor.delta[(mapped * descriptor.channel_count + value_head) *
                                descriptor.state_width +
                            value_index],
           state);
@@ -685,19 +692,23 @@ __global__ void __launch_bounds__(kReplayThreads) ReplayGatedDeltaNetKernel(
   for (int i = threadIdx.x; i < kept * key_width; i += blockDim.x) {
     const int t = i / key_width;
     const int k = i - t * key_width;
+    const int src_t = (d.use_accepted_indices && t < 16) ? static_cast<int>(d.accepted_indices[t]) : t;
     key_tile[t * key_width + k] =
-        d.key[(static_cast<size_t>(t) * key_heads + key_head) * key_width + k];
+        d.key[(static_cast<size_t>(src_t) * key_heads + key_head) * key_width + k];
   }
   for (int i = threadIdx.x; i < kept * kReplayRows; i += blockDim.x) {
     const int t = i / kReplayRows;
     const int r = i - t * kReplayRows;
     const int v = first_row + r;
+    const int src_t = (d.use_accepted_indices && t < 16) ? static_cast<int>(d.accepted_indices[t]) : t;
     delta_tile[i] = v < value_width
-                        ? d.delta[(static_cast<size_t>(t) * heads + head) * value_width + v]
+                        ? d.delta[(static_cast<size_t>(src_t) * heads + head) * value_width + v]
                         : 0.0f;
   }
   if (threadIdx.x < kept) {
-    decay_tile[threadIdx.x] = d.decay[static_cast<size_t>(threadIdx.x) * heads + head];
+    const int t = static_cast<int>(threadIdx.x);
+    const int src_t = (d.use_accepted_indices && t < 16) ? static_cast<int>(d.accepted_indices[t]) : t;
+    decay_tile[t] = d.decay[static_cast<size_t>(src_t) * heads + head];
   }
   __syncthreads();
 
@@ -744,6 +755,48 @@ void LaunchReplayStateUpdates(const StateUpdateReplayDescGpu* descs, int fast_co
     ReplayStateUpdatesKernel<<<grid, kSlotCopyThreads, 0, stream>>>(descs + fast_count);
     CUDA_CHECK_LAUNCH();
   }
+}
+
+__global__ void __launch_bounds__(256) CompactTableRowsKernel(
+    const TableRowCompactionDescGpu* __restrict__ descs) {
+  const TableRowCompactionDescGpu d = descs[blockIdx.y];
+  auto* bytes = static_cast<uint8_t*>(d.base);
+  const uint64_t row_bytes = d.row_bytes;
+  const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+  const uint64_t start = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const bool aligned16 = (reinterpret_cast<uintptr_t>(bytes) % 16 == 0) && (row_bytes % 16 == 0);
+  if (aligned16) {
+    const uint64_t vec_count = row_bytes / 16;
+    for (uint32_t p = 0; p < d.pair_count; ++p) {
+      const uint32_t dst_r = d.dst_rows[p];
+      const uint32_t src_r = d.src_rows[p];
+      if (dst_r == src_r) continue;
+      auto* dst = reinterpret_cast<uint4*>(bytes + static_cast<uint64_t>(dst_r) * row_bytes);
+      const auto* src = reinterpret_cast<const uint4*>(bytes + static_cast<uint64_t>(src_r) * row_bytes);
+      for (uint64_t idx = start; idx < vec_count; idx += stride) {
+        dst[idx] = src[idx];
+      }
+    }
+  } else {
+    for (uint32_t p = 0; p < d.pair_count; ++p) {
+      const uint32_t dst_r = d.dst_rows[p];
+      const uint32_t src_r = d.src_rows[p];
+      if (dst_r == src_r) continue;
+      auto* dst = bytes + static_cast<uint64_t>(dst_r) * row_bytes;
+      const auto* src = bytes + static_cast<uint64_t>(src_r) * row_bytes;
+      for (uint64_t idx = start; idx < row_bytes; idx += stride) {
+        dst[idx] = src[idx];
+      }
+    }
+  }
+}
+
+void LaunchCompactTableRows(const TableRowCompactionDescGpu* descs, int count, int blocks_per_desc,
+                            cudaStream_t stream) {
+  if (count <= 0 || blocks_per_desc <= 0) return;
+  const dim3 grid(static_cast<unsigned>(blocks_per_desc), static_cast<unsigned>(count));
+  CompactTableRowsKernel<<<grid, 256, 0, stream>>>(descs);
+  CUDA_CHECK_LAUNCH();
 }
 
 int ReplayGatedDeltaNetBlocks(int heads, int value_width) {

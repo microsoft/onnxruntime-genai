@@ -1075,6 +1075,96 @@ alongside that turn's stop controller, guidance cursor, and pending reseed. Elig
 so a proposal produced under one turn's guidance, minimum, repetition penalty, and n-gram blocking
 can never be verified under a later turn that resolved a different policy.
 
+### Irregular draft trees (UBTree)
+
+In addition to linear draft chains, a decode-ready request can verify an irregular rooted draft
+tree in a single target pass. UBTree verification is enabled either when `Request::SetDraftTree`
+stages an explicit tree (`tokens`, topological `parent_ids` with root `-1` at node `0`, positive
+child `depths`, and optional per-node `TargetTokenSelection` distributions for sampled ratio
+verification) or automatically when `model.dflash2.tree_budget > 0` builds a top-scoring supertree
+from the DFlash 2 candidate lattice. The tree ranks paths by accumulating conditional log
+probabilities, normalizing each predecessor's selector row before scoring. Greedy turns and sampled
+turns in `greedy_path` mode use a deterministic tree from `BuildUbTreeProposal`. Sampled turns in `lattice` mode use
+`SampleUbTreeProposal` for a stochastic tree when sampled UBTree proposals are enabled.
+These are tree proposal modes, distinct from the linear DFlash 2 paths below.
+Intermediate prefill can use the CUDA append-only drafter attention path only in eager runs,
+not in runs that capture or replay a CUDA graph.
+
+Any prefill in a batch reduces tree verification in that batch to the mandatory token only.
+Commit consumes the pending tree even when no draft nodes were scheduled; a retryable
+rollback still preserves it. Engine-hosted UBTree does not support prefix caching:
+it defaults to disabled and explicitly enabling it is rejected.
+Tree verification is also disabled for engines with an MTP head: MTP requires contiguous target
+hidden states and cannot consume an accepted path containing noncontiguous tree nodes.
+
+Target verification requires transactional Engine execution and a decoder that provides
+per-token logits. The decoder graph must also expose the `int32[total_tokens]`
+`model.decoder.inputs.tree_parent_ids` tensor (`-1` at a tree root, `0..W-2` for intra-request
+parent offsets, and `-2` for non-tree requests in the same packed batch). Scheduling a draft tree
+against a target model that omits `tree_parent_ids` is rejected before execution rather than
+falling back to linear prefix semantics. Each request's verification tree is bounded to at most
+**32 packed nodes** (`kMaxDraftTokensPerStep + 1`: the request's mandatory anchor token at node `0`
+plus up to 31 draft nodes), matching the 32-bit ancestor-mask capacity of the CUDA tree attention,
+causal-conv, and GatedDeltaNet kernels.
+The effective draft limit is also at most `state_update_capacity - 1` for fixed-state targets
+and at most the paged KV per-request query limit minus one when that limit is nonzero. Both
+limits count the mandatory anchor in the target query.
+
+To qualify greedy parity on a Qwen3.8-27B INT4 UBTree export, set
+`ORTGENAI_UBTREE_CUDA_MODEL` to the package directory and run
+`python -m pytest test/python/test_onnxruntime_genai_hybrid_engine.py -k ubtree_cuda`.
+The test uses the same decoder with and without the drafter, for one and four
+requests and with CUDA graph capture off and on. If it diverges, rerun with
+`ORT_GENAI_TRACE_SPECULATIVE=1` and `pytest -s`. Compare `ubtree_target_row`
+records at the same absolute `position` after the matching prefix. `node=-1`
+denotes a linear row; `node>=0` is the packed verifier node. The logits and
+`past` fields show whether the difference appears within a verification step
+or on the next step after committing the accepted path.
+
+Report same-weight prefill separately from decode throughput. Run the Engine
+benchmark's `long_prefill` scenario at `prompt_length_k=32`, `concurrency=1`
+and `generation_tokens=1` for exports from the same target checkpoint, with
+identical quantization and session settings, differing only in the tree
+input. Disable the drafter and `engine.dynamic_batching.prefix_caching` in
+both benchmark configurations. Compare the actual prompt lengths, generated
+token IDs, and median TTFT rather than comparing full request times. The
+tree-enabled graph still feeds `tree_parent_ids` on linear steps; CUDA builds
+of ORT that select GatedDeltaNet's tree kernel by input presence will use that
+kernel even for prefill-only batches in this comparison.
+
+With CUDA GatedDeltaNet kernels that select tree mode whenever `tree_parent_ids` is bound,
+tree-enabled hybrid targets use sequential recurrence even for linear prefill rows and do not
+use the chunked GatedDeltaNet prefill path.
+
+Verification walks from root node `0` down child edges (`parent_ids[child] == cur`), accepting
+matching greedy children or performing multi-draft residual rejection sampling across sibling
+proposals until a mismatch, stop token, or turn token budget is reached. For full-vocabulary
+target distributions, verification indexes the target row once so each rejection subtracts only
+the proposal's support before renormalizing. It emits the accepted
+tokens and, on a mismatch or leaf with no stop condition and budget remaining, a target
+correction or bonus token. Acceptance statistics count the siblings examined for each retained
+output token; a leaf bonus evaluates no proposal. Because the accepted root-to-node path
+`accepted_nodes = [0, n_1, n_2, ...]` need not occupy contiguous packed indices `0, 1, 2, ...`,
+`CacheStepReservation::CommitTreePath` compacts state in place before narrowing the reservation to
+`accepted_nodes.size()` slots:
+
+- **Fixed state (`FixedStatePool`)**: replays only the compact convolution and recurrent state
+  transitions at `accepted_nodes` in root-to-leaf order into the request's committed slot.
+  Tree verification requires nonzero state-update capacity and causal-convolution or GatedDeltaNet
+  replay support for every fixed-state tensor. Targets with fixed PLE or indexer state are unsupported.
+- **Paged KV and scale caches (`PagedKeyValueCache`)**: `DeviceInterface::CompactTableRows` copies
+  each non-identity accepted node `accepted_nodes[j]` (`j >= 1`) from `past_slots + accepted_nodes[j]`
+  into `past_slots + j`, resolving full-attention layers through the primary block table and
+  sliding-window KV/scale layers through `FillWindowBlockTable` ring addressing, and similarly
+  compacts `aux_hidden_states` rows for subsequent block-drafter conditioning, followed by
+  `CommitPrefix(request_id, step_tokens, accepted_nodes.size())`.
+
+On CUDA, the compaction and fixed-state replay descriptor arrays are allocated after the KV pool
+has been sized. Automatic sizing reserves both arrays before choosing the block count: up to four
+compaction descriptors per decoder layer plus one for `aux_hidden_states`, and one replay descriptor
+per fixed-state tensor per active request. Each allocation is rounded up separately to 2 MiB.
+An explicit `num_blocks` pins the pool and must leave that headroom itself.
+
 ### Engine-hosted MTP head: operational contract
 
 `model.mtp` turns the head on automatically for every request the dynamic Engine decodes when

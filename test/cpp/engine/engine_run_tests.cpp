@@ -141,6 +141,8 @@ class ScopedFailingCheckpointDevice final : public DeviceInterface {
     failure_predicate_ = std::move(predicate);
   }
   size_t FailureCount() const { return failure_count_; }
+  void FailAfterNextFirstCompaction() { fail_after_compaction_ = true; }
+  bool CompactedBeforeFailure() const { return compacted_before_failure_; }
 
   DeviceType GetType() const override { return inner_.GetType(); }
   void InitOrt(const OrtApi& api, Ort::Allocator& allocator) override {
@@ -177,6 +179,17 @@ class ScopedFailingCheckpointDevice final : public DeviceInterface {
   void ReplayStateUpdates(const StateUpdateReplayDesc* descs, size_t count) override {
     inner_.ReplayStateUpdates(descs, count);
   }
+  void CompactTableRows(const TableRowCompactionDesc* descs, size_t count) override {
+    if (count != 0 && fail_after_compaction_) {
+      fail_after_compaction_ = false;
+      auto first = descs[0];
+      first.pair_count = 1;
+      inner_.CompactTableRows(&first, 1);
+      compacted_before_failure_ = true;
+      throw std::runtime_error("Injected failure after the first KV row was compacted.");
+    }
+    inner_.CompactTableRows(descs, count);
+  }
   bool SupportsOffsetTensorViews() const override {
     return inner_.SupportsOffsetTensorViews();
   }
@@ -192,6 +205,8 @@ class ScopedFailingCheckpointDevice final : public DeviceInterface {
   DeviceInterface& inner_;
   std::function<bool()> failure_predicate_;
   size_t failure_count_{};
+  bool fail_after_compaction_{};
+  bool compacted_before_failure_{};
 };
 
 class NativeTensorReference {
@@ -286,6 +301,9 @@ class NativeCaptureExecutor : public ModelExecutor {
 
   bool SupportsDraftVerification() const override {
     return executor_->SupportsDraftVerification();
+  }
+  bool SupportsDraftTreeVerification() const override {
+    return executor_->SupportsDraftTreeVerification();
   }
 
   void Decode(ScheduledRequests& requests, ExecutionContext& context) override {
@@ -3058,10 +3076,9 @@ TEST_F(EngineRunTest, FatalFailureFinishesLastPendingSpeculativeToken) {
   engine.cache->ThrowDeallocateInvariantFailureOnce();
   EXPECT_TRUE(engine.engine->HasPendingRequests());
 
-  std::array<EngineEvent, kMaxGeneratedTokensPerStep + 1> events;
+  constexpr std::array<int32_t, 7> expected_tokens{12, 13, 14, 15, 16, 17, 25};
+  std::array<EngineEvent, expected_tokens.size() + 2> events;
   ASSERT_EQ(engine.engine->Run(events), events.size());
-  constexpr std::array<int32_t, kMaxGeneratedTokensPerStep - 1>
-      expected_tokens{12, 13, 14, 15, 16, 17, 25};
   for (size_t i = 0; i < expected_tokens.size(); ++i) {
     EXPECT_EQ(events[i].request, survivor);
     EXPECT_EQ(events[i].token, expected_tokens[i]);
@@ -6849,6 +6866,469 @@ TEST_F(EngineRunTest, CompositeOrdersResidentRowsByFixedSlotButEventsByScheduler
   // Physical execution is fixed-slot ordered, but events retain the scheduler's decode order.
   EXPECT_EQ(RunOne(*engine.engine).request, second);
   EXPECT_EQ(RunOne(*engine.engine).request, replacement);
+}
+
+TEST_F(EngineRunTest, DraftTreeGreedyAcceptsNonContiguousPathAndMatchesSequentialReference) {
+  const int32_t eos = EosToken(*model_);
+  const int32_t filler = eos == 5 ? 6 : 5;
+  model_->config_->model.decoder.inputs.tree_parent_ids = "tree_parent_ids";
+  ScopedEnvironmentVariable trace{"ORT_GENAI_TRACE_SPECULATIVE", "1"};
+
+  // Sequential reference over the exact same deterministic target predictions {12, 14, 25}.
+  auto ref_engine = MakeDoublesEngine(model_, /*capacity=*/8, filler);
+  auto ref_req = CreateRequestWithPrompt(ref_engine.engine, Prompt(10));
+  ASSERT_EQ(RunOne(*ref_engine.engine).request, ref_req);
+  const auto first_position = ref_req->CurrentSequenceLength();
+  ::testing::internal::CaptureStdout();
+  for (const int32_t next_tok : {12, 14, 25}) {
+    ref_engine.executor->SetForcedToken(next_tok);
+    const auto ev = RunOne(*ref_engine.engine);
+    EXPECT_EQ(ev.request, ref_req);
+    EXPECT_EQ(ev.token, next_tok);
+  }
+  const auto reference_trace = ::testing::internal::GetCapturedStdout();
+
+  // Root 0 examines three siblings before accepting node 3 (tok=12). Node 3
+  // accepts node 5 (tok=14), whose leaf emits bonus 25 without examining a proposal.
+  auto tree_engine = MakeDoublesEngine(model_, /*capacity=*/8, filler);
+  tree_engine.cache->SetMaxDraftTokensPerStep(5);
+  auto tree_req = CreateRequestWithPrompt(tree_engine.engine, Prompt(10));
+  ASSERT_EQ(RunOne(*tree_engine.engine).request, tree_req);
+
+  const std::array<int32_t, 5> drafts{11, 15, 12, 13, 14};
+  const std::array<int32_t, 6> parents{-1, 0, 0, 0, 1, 3};
+  const std::array<int32_t, 6> depths{0, 1, 1, 1, 2, 2};
+  tree_req->SetDraftTree(drafts, parents, depths);
+  ASSERT_TRUE(tree_req->HasDraftTree());
+  tree_engine.executor->SetVerifyRowTokens({12, 30, 30, 14, 31, 25});
+
+  std::array<EngineEvent, 4> events;
+  ::testing::internal::CaptureStdout();
+  size_t event_count{};
+  EXPECT_NO_THROW(event_count = tree_engine.engine->Run(events));
+  const auto tree_trace = ::testing::internal::GetCapturedStdout();
+  ASSERT_EQ(event_count, 3u);
+  EXPECT_EQ(events[0].token, 12);
+  EXPECT_EQ(events[1].token, 14);
+  EXPECT_EQ(events[2].token, 25);
+  EXPECT_EQ(tree_req->CurrentSequenceLength(), ref_req->CurrentSequenceLength());
+  EXPECT_EQ(tree_req->ProcessedSequenceLength(), ref_req->ProcessedSequenceLength());
+  EXPECT_EQ(tree_req->TurnGeneratedTokens(), ref_req->TurnGeneratedTokens());
+  EXPECT_FALSE(tree_req->HasDraftTree());
+  ASSERT_EQ(tree_engine.cache->tree_commits.size(), 1u);
+  EXPECT_EQ(tree_engine.cache->tree_commits[0].step_tokens, 6u);
+  EXPECT_EQ(tree_engine.cache->tree_commits[0].accepted_nodes, (std::vector<int32_t>{0, 3, 5}));
+  const auto stats = tree_engine.engine->GetSpeculativeStats();
+  EXPECT_EQ(stats.draft_tokens_accepted, 2u);
+  EXPECT_EQ(stats.draft_tokens_evaluated, 4u);
+  const auto expected_row = [](int64_t position, int64_t past, int node, int token) {
+    return "\"position\":" + std::to_string(position) + ",\"past\":" + std::to_string(past) +
+           ",\"node\":" + std::to_string(node) + ",\"target\":" + std::to_string(token) + ",";
+  };
+  EXPECT_NE(reference_trace.find(expected_row(first_position + 2, first_position + 1, -1, 25)), std::string::npos);
+  EXPECT_NE(tree_trace.find(expected_row(first_position + 2, first_position - 1, 5, 25)), std::string::npos);
+}
+
+TEST_F(EngineRunTest, ExplicitDraftTreeUsesCapacitySeparateFromLinearDrafts) {
+  const int32_t eos = EosToken(*model_);
+  const int32_t filler = eos == 5 ? 6 : 5;
+  auto engine = MakeDoublesEngine(model_, /*capacity=*/16, filler);
+  engine.cache->SetMaxDraftTokensPerStep(7);
+  engine.cache->SetMaxDraftTreeTokensPerStep(8);
+  auto request = CreateRequestWithPrompt(engine.engine, Prompt(10));
+  ASSERT_EQ(RunOne(*engine.engine).request, request);
+
+  const std::array<int32_t, 8> drafts{11, 12, 13, 14, 15, 16, 17, 18};
+  const std::array<int32_t, 9> parents{-1, 0, 1, 2, 3, 4, 5, 6, 7};
+  const std::array<int32_t, 9> depths{0, 1, 2, 3, 4, 5, 6, 7, 8};
+  EXPECT_THROW(request->SetDraftTokens(drafts), std::runtime_error);
+  request->SetDraftTree(drafts, parents, depths);
+  engine.executor->SetVerifyRowTokens({11, 12, 13, 14, 15, 16, 17, 18, 25});
+  std::array<EngineEvent, 10> events;
+  ASSERT_EQ(engine.engine->Run(events), 9u);
+  ASSERT_EQ(engine.cache->tree_commits.size(), 1u);
+  EXPECT_EQ(engine.cache->tree_commits.front().step_tokens, 9u);
+}
+
+TEST_F(EngineRunTest, DraftTreeIsRejectedWithAnMtpHead) {
+  model_ = LoadSyntheticPagedMtpModel();
+  const int32_t eos = EosToken(*model_);
+  auto engine = MakeMtpDoublesEngine(model_, eos == 5 ? 6 : 5);
+  engine.cache->SetMaxDraftTreeTokensPerStep(3);
+  auto request = CreateRequestWithPrompt(engine.engine, Prompt(10));
+  ASSERT_EQ(RunOne(*engine.engine).request, request);
+  ASSERT_GT(engine.engine->MaxDraftTokensPerStep(), 0u);
+
+  EXPECT_THROW(request->SetDraftTree(std::array<int32_t, 2>{11, 12}, std::array<int32_t, 3>{-1, 0, 0},
+                                     std::array<int32_t, 3>{0, 1, 1}),
+               std::runtime_error);
+  EXPECT_FALSE(request->HasDraftTree());
+}
+
+TEST_F(EngineRunTest, StandaloneNGramRejectsOverLimitWidthOverridesBeforeCreatingStrategy) {
+  for (const auto* setting : {"max_draft_tokens", "min_adaptive_k"}) {
+    SCOPED_TRACE(setting);
+    auto params = std::make_shared<GeneratorParams>(*model_);
+    params->SetSpeculativeNumber("ngram_size", 2);
+    params->SetSpeculativeNumber(setting, Config::Speculative::kMaxStandaloneDraftTokens + 1);
+    try {
+      static_cast<void>(CreateGenerator(*model_, *params));
+      ADD_FAILURE() << "Expected the standalone width to be rejected";
+    } catch (const std::runtime_error& error) {
+      EXPECT_NE(std::string_view{error.what()}.find("for draft-model and n-gram speculative decoding"),
+                std::string_view::npos);
+    }
+  }
+}
+
+TEST_F(EngineRunTest, DraftTreeRejectsChildDepthThatSkipsALevel) {
+  const int32_t eos = EosToken(*model_);
+  auto engine = MakeDoublesEngine(model_, /*capacity=*/8, eos == 5 ? 6 : 5);
+  engine.cache->SetMaxDraftTokensPerStep(4);
+  auto request = CreateRequestWithPrompt(engine.engine, Prompt(10));
+  ASSERT_EQ(RunOne(*engine.engine).request, request);
+
+  // Node 2 is a child of node 1 (depth 1) but claims depth 3, which would misplace its position.
+  EXPECT_THROW(request->SetDraftTree(std::array<int32_t, 2>{11, 12}, std::array<int32_t, 3>{-1, 0, 1},
+                                     std::array<int32_t, 3>{0, 1, 3}),
+               std::runtime_error);
+  EXPECT_THROW(request->SetDraftTree(std::array<int32_t, 2>{11, 12}, std::array<int32_t, 3>{-1, 0, 0},
+                                     std::array<int32_t, 3>{0, 1, 2}),
+               std::runtime_error);
+  EXPECT_FALSE(request->HasDraftTree());
+  request->SetDraftTree(std::array<int32_t, 2>{11, 12}, std::array<int32_t, 3>{-1, 0, 1},
+                        std::array<int32_t, 3>{0, 1, 2});
+  EXPECT_TRUE(request->HasDraftTree());
+}
+
+TEST_F(EngineRunTest, DraftTreeRejectsMalformedSampledDistributions) {
+  const int32_t eos = EosToken(*model_);
+  auto engine = MakeDoublesEngine(model_, /*capacity=*/8, eos == 5 ? 6 : 5);
+  engine.cache->SetMaxDraftTokensPerStep(4);
+  auto request = CreateRequestWithPrompt(engine.engine, Prompt(10), SampledTurnOptions(/*seed=*/4242));
+  ASSERT_EQ(RunOne(*engine.engine).request, request);
+
+  const std::array<int32_t, 1> drafts{11};
+  const std::array<int32_t, 2> parents{-1, 0};
+  const std::array<int32_t, 2> depths{0, 1};
+  const std::array invalid{
+      TargetTokenSelection{-1, {11, 12}, {0.0f, 1.0f}},
+      TargetTokenSelection{-1, {11, 11}, {0.5f, 0.5f}},
+      TargetTokenSelection{-1, {11, 12}, {0.5f, 0.6f}},
+      TargetTokenSelection{-1, {11, 12}, {1.5f, -0.5f}},
+      TargetTokenSelection{-1, {11, -1}, {0.5f, 0.5f}},
+  };
+  for (const auto& distribution : invalid) {
+    EXPECT_THROW(request->SetDraftTree(drafts, parents, depths, std::span{&distribution, 1}),
+                 std::runtime_error);
+  }
+  EXPECT_FALSE(request->HasDraftTree());
+}
+
+TEST_F(EngineRunTest, DraftTreeSampledNonContiguousPathAndMixedBatch) {
+  const int32_t eos = EosToken(*model_);
+  const int32_t filler = eos == 5 ? 6 : 5;
+  auto engine = MakeDoublesEngine(model_, /*capacity=*/8, filler);
+  engine.cache->SetMaxDraftTokensPerStep(5);
+
+  auto options = SampledTurnOptions(/*seed=*/4242);
+  options.temperature = 1.0f;
+  options.top_k = 4;
+  auto tree_req = CreateRequestWithPrompt(engine.engine, Prompt(10), options);
+  auto linear_peer = CreateRequestWithPrompt(engine.engine, Prompt(20));
+
+  std::array<EngineEvent, 4> init_events;
+  ASSERT_EQ(engine.engine->Run(init_events), 2u);
+
+  // Root 0 rejects nodes 1 and 2 and accepts node 3 (tok=12). Node 3 accepts
+  // child 5 (tok=14), then emits bonus 25 without examining a proposal at the leaf.
+  const size_t vocab = static_cast<size_t>(model_->config_->model.vocab_size);
+  auto peak_logits = [&](int32_t tok) {
+    std::vector<float> row(vocab, -1000.0f);
+    row.at(static_cast<size_t>(tok)) = 50.0f;
+    return row;
+  };
+  const std::array<int32_t, 5> drafts{11, 15, 12, 13, 14};
+  const std::array<int32_t, 6> parents{-1, 0, 0, 0, 1, 3};
+  const std::array<int32_t, 6> depths{0, 1, 1, 1, 2, 2};
+  const std::array<TargetTokenSelection, 5> dists{
+      SingletonDraftDistribution(11),
+      SingletonDraftDistribution(15),
+      SingletonDraftDistribution(12),
+      SingletonDraftDistribution(13),
+      SingletonDraftDistribution(14),
+  };
+  tree_req->SetDraftTree(drafts, parents, depths, dists);
+  engine.executor->SetVerifyRowLogits({
+      peak_logits(12),  // tree node 0 -> token 12 (node 3)
+      peak_logits(30),  // tree node 1 (unused)
+      peak_logits(30),  // tree node 2 (unused)
+      peak_logits(14),  // tree node 3 -> token 14 (node 5)
+      peak_logits(31),  // tree node 4 (unused)
+      peak_logits(25),  // tree node 5 -> bonus 25
+      peak_logits(29),  // linear_peer single decode row -> 29
+  });
+
+  std::array<EngineEvent, 6> events;
+  ASSERT_EQ(engine.engine->Run(events), 4u);
+  EXPECT_EQ(events[0].request, tree_req);
+  EXPECT_EQ(events[0].token, 12);
+  EXPECT_EQ(events[1].request, tree_req);
+  EXPECT_EQ(events[1].token, 14);
+  EXPECT_EQ(events[2].request, tree_req);
+  EXPECT_EQ(events[2].token, 25);
+  EXPECT_EQ(events[3].request, linear_peer);
+  EXPECT_EQ(events[3].token, 29);
+  ASSERT_EQ(engine.cache->tree_commits.size(), 1u);
+  EXPECT_EQ(engine.cache->tree_commits[0].accepted_nodes, (std::vector<int32_t>{0, 3, 5}));
+  const auto stats = engine.engine->GetSpeculativeStats();
+  EXPECT_EQ(stats.draft_tokens_accepted, 2u);
+  EXPECT_EQ(stats.draft_tokens_evaluated, 4u);
+}
+
+TEST_F(EngineRunTest, DraftTreeFullVocabularyRejectionSamplesResidual) {
+  const int32_t eos = EosToken(*model_);
+  auto engine = MakeDoublesEngine(model_, /*capacity=*/8, eos == 5 ? 6 : 5);
+  engine.cache->SetMaxDraftTokensPerStep(1);
+  auto options = SampledTurnOptions(SeedWithFirstHostDrawBetween(0.31f, 0.34f));
+  options.temperature = 1.0f;
+  options.top_k = 0;
+  options.top_p = 1.0f;
+  auto request = CreateRequestWithPrompt(engine.engine, Prompt(10), options);
+  ASSERT_EQ(RunOne(*engine.engine).request, request);
+
+  const size_t vocab_size = static_cast<size_t>(model_->config_->model.vocab_size);
+  constexpr int32_t proposed = 11;
+  constexpr int32_t correction = 25;
+  std::vector<float> logits(vocab_size, 0.0f);
+  logits[correction] = std::log(4.0f * static_cast<float>(vocab_size));
+  SampledCategorical selection;
+  ComputeSampledCategorical(logits, 0, 1.0f, 1.0f, selection);
+  ASSERT_EQ(selection.indices.size(), vocab_size);
+
+  // The target assigns about 20% mass to all non-correction tokens. A uniform proposal over
+  // those tokens is rejected by the chosen draw and leaves only the correction in the residual.
+  TargetTokenSelection proposal;
+  for (size_t token = 0; token < vocab_size; ++token) {
+    if (token != static_cast<size_t>(correction)) {
+      proposal.indices.push_back(static_cast<int32_t>(token));
+      proposal.probs.push_back(1.0f / static_cast<float>(vocab_size - 1));
+    }
+  }
+  request->SetDraftTree(std::array{proposed}, std::array<int32_t, 2>{-1, 0},
+                        std::array<int32_t, 2>{0, 1}, std::span{&proposal, 1});
+  engine.executor->SetVerifyRowLogits({logits, logits});
+
+  const auto event = RunOne(*engine.engine);
+  EXPECT_EQ(event.token, correction);
+  const auto stats = engine.engine->GetSpeculativeStats();
+  EXPECT_EQ(stats.draft_tokens_evaluated, 1u);
+  EXPECT_EQ(stats.draft_tokens_accepted, 0u);
+}
+
+TEST_F(EngineRunTest, DraftTreeStopBudgetTruncationAndRetryableRollback) {
+  const int32_t eos = EosToken(*model_);
+  const int32_t filler = eos == 5 ? 6 : 5;
+  auto engine = MakeDoublesEngine(model_, /*capacity=*/8, filler);
+  engine.cache->SetMaxDraftTokensPerStep(4);
+
+  TurnOptions options;
+  options.max_generated_tokens = 3;  // 1 token emitted at prefill + at most 2 more tokens in decode!
+  auto request = CreateRequestWithPrompt(engine.engine, Prompt(10), options);
+  ASSERT_EQ(RunOne(*engine.engine).request, request);
+  const auto committed_before = request->Snapshot();
+
+  const std::array<int32_t, 3> drafts{11, 12, 13};
+  const std::array<int32_t, 4> parents{-1, 0, 0, 2};
+  const std::array<int32_t, 4> depths{0, 1, 1, 2};
+  request->SetDraftTree(drafts, parents, depths);
+
+  // Inject retryable post-processing failure: tree proposal and topology must remain intact for retry.
+  engine.executor->SetNextFailure(ScriptedExecutionFailure::PostProcessing);
+  EXPECT_EQ(RunOne(*engine.engine).flags, EngineEventFlagRetryable);
+  EXPECT_EQ(request->Snapshot().current_sequence_length, committed_before.current_sequence_length);
+  EXPECT_EQ(request->Snapshot().processed_sequence_length, committed_before.processed_sequence_length);
+  EXPECT_TRUE(request->HasDraftTree());
+  EXPECT_EQ(request->PendingDraftTokenCount(), 3u);
+  EXPECT_TRUE(engine.cache->tree_commits.empty());
+
+  // Retry succeeds and truncates at remaining turn token budget (2 tokens: node 2=12, node 3=13, no bonus 25).
+  engine.executor->SetVerifyRowTokens({12, 30, 13, 25});
+  std::array<EngineEvent, 4> events;
+  ASSERT_EQ(engine.engine->Run(events), 2u);
+  EXPECT_EQ(events[0].token, 12);
+  EXPECT_EQ(events[1].token, 13);
+  EXPECT_TRUE(events[1].flags & EngineEventFlagTurnFinished);
+  EXPECT_TRUE(request->IsTurnComplete());
+  EXPECT_EQ(engine.engine->GetSpeculativeStats().draft_tokens_evaluated, 3u);
+}
+
+class DraftTreeCompositeCommitTest : public EngineRunTest, public ::testing::WithParamInterface<bool> {};
+
+INSTANTIATE_TEST_SUITE_P(CleanAndRetry, DraftTreeCompositeCommitTest, ::testing::Bool());
+
+TEST_P(DraftTreeCompositeCommitTest, CommitsNonContiguousPagedKvAndFixedState) {
+  model_ = LoadSyntheticCompositeModel();
+  ScopedFailingCheckpointDevice device{*model_};
+  const int32_t eos = EosToken(*model_);
+  const int32_t filler = eos == 5 ? 6 : 5;
+  auto engine = MakeCompositeDoublesEngine(model_, filler);
+
+  // synthetic-composite has state_update.capacity = 3 -> MaxDraftTreeTokensPerStep() == 2 (root + 2 drafts).
+  EXPECT_EQ(engine.engine->MaxDraftTreeTokensPerStep(), 2u);
+
+  auto request = CreateRequestWithPrompt(engine.engine, Prompt(10));
+  engine.executor->SetExecutionCallback([](ExecutionContext& context) {
+    for (size_t row = 0; row < context.fixed_state_slots.size(); ++row) {
+      for (const auto& binding : context.fixed_state_bindings) {
+        FillFixedOutputRow(binding, row, 4.0f);
+      }
+    }
+  });
+  ASSERT_EQ(RunOne(*engine.engine).request, request);
+  const size_t past_slots = static_cast<size_t>(request->ProcessedSequenceLength());
+  ASSERT_EQ(past_slots, 3u);
+
+  // Propose 2-draft branching tree: root 0 -> sibling 1 (tok=11), sibling 2 (tok=12).
+  // Target verify rows {12, 30, 25} accept noncontiguous path {0, 2} + bonus 25, rejecting node 1!
+  const std::array<int32_t, 2> drafts{11, 12};
+  const std::array<int32_t, 3> parents{-1, 0, 0};
+  const std::array<int32_t, 3> depths{0, 1, 1};
+  request->SetDraftTree(drafts, parents, depths);
+  EXPECT_THROW(
+      request->SetDraftTree(std::array<int32_t, 3>{11, 12, 13},
+                            std::array<int32_t, 4>{-1, 0, 0, 2},
+                            std::array<int32_t, 4>{0, 1, 1, 2}),
+      std::runtime_error);
+
+  engine.executor->SetExecutionCallback([&](ExecutionContext& context) {
+    // Write distinct sentinel values per packed tree node {0 -> 100, 1 (rejected) -> 200, 2 (accepted) -> 300}
+    // into both paged KV cache slots [past_slots + 0..2] and fixed state_update buffers!
+    auto kv_pairs = engine.cache->KeyValueCacheForTesting().Cache();
+    for (auto& [k_val, v_val] : kv_pairs) {
+      auto* k_data = k_val->GetTensorMutableData<float>();
+      auto* v_data = v_val->GetTensorMutableData<float>();
+      k_data[past_slots + 0] = 100.0f;
+      k_data[past_slots + 1] = 200.0f;
+      k_data[past_slots + 2] = 300.0f;
+      v_data[past_slots + 0] = -100.0f;
+      v_data[past_slots + 1] = -200.0f;
+      v_data[past_slots + 2] = -300.0f;
+    }
+    for (const auto& binding : context.fixed_state_bindings) {
+      if (binding.state_update_value) {
+        auto* u = binding.state_update_value->GetTensorMutableData<float>();
+        const size_t elems = binding.state_update_value->GetTensorTypeAndShapeInfo()->GetElementCount() / 3;
+        for (size_t t = 0; t < 3; ++t) {
+          std::fill_n(u + t * elems, elems, static_cast<float>((t + 1) * 10));
+        }
+      }
+      if (binding.state_update_capsule) {
+        auto* c = binding.state_update_capsule->GetTensorMutableData<float>();
+        // synthetic-composite GDN geometry: heads=2, key_heads=1, value_width=2, key_width=2, capacity=3
+        // -> [decay(3*2=6), key(3*2=6), delta(3*4=12)] = 24 floats, matching FixedStatePoolTest!
+        const std::array<float, 24> capsule{
+            // decay: slot 0 = {0.5, 0.25}, slot 1 (rejected) = {0.0, 0.0}, slot 2 (accepted) = {1.0, 0.5}
+            0.5f,
+            0.25f,
+            0.0f,
+            0.0f,
+            1.0f,
+            0.5f,
+            // key: slot 0 = {2, 3}, slot 1 (rejected) = {99, 99}, slot 2 (accepted) = {4, 5}
+            2.0f,
+            3.0f,
+            99.0f,
+            99.0f,
+            4.0f,
+            5.0f,
+            // delta: slot 0 = {1, 2, 3, 4}, slot 1 (rejected) = {99, 99, 99, 99}, slot 2 (accepted) = {5, 6, 7, 8}
+            1.0f,
+            2.0f,
+            3.0f,
+            4.0f,
+            99.0f,
+            99.0f,
+            99.0f,
+            99.0f,
+            5.0f,
+            6.0f,
+            7.0f,
+            8.0f,
+        };
+        std::copy(capsule.begin(), capsule.end(), c);
+      }
+    }
+  });
+  engine.executor->SetVerifyRowTokens({12, 30, 25});
+
+  if (GetParam()) {
+    const auto request_before = request->Snapshot();
+    const auto fixed_before = engine.cache->FixedStateSnapshot();
+    ASSERT_TRUE(fixed_before);
+    device.FailAfterNextFirstCompaction();
+    EXPECT_EQ(RunOne(*engine.engine).flags, EngineEventFlagRetryable);
+    ASSERT_TRUE(device.CompactedBeforeFailure());
+    EXPECT_EQ(request->Snapshot().current_sequence_length, request_before.current_sequence_length);
+    EXPECT_EQ(request->Snapshot().processed_sequence_length, request_before.processed_sequence_length);
+    EXPECT_TRUE(request->HasDraftTree());
+    EXPECT_EQ(request->PendingDraftTokenCount(), drafts.size());
+    const auto fixed_after = engine.cache->FixedStateSnapshot();
+    ASSERT_TRUE(fixed_after);
+    EXPECT_EQ(FixedSlotFor(*fixed_after, request.get()).state_generation,
+              FixedSlotFor(*fixed_before, request.get()).state_generation);
+    EXPECT_TRUE(ValidateCompositeStateInvariants(
+                    engine.cache->Snapshot(), *fixed_after, {request_before})
+                    .empty());
+    engine.executor->SetVerifyRowTokens({12, 30, 25});
+  }
+
+  std::array<EngineEvent, 3> events;
+  ASSERT_EQ(engine.engine->Run(events), 2u);
+  EXPECT_EQ(events[0].token, 12);
+  EXPECT_EQ(events[1].token, 25);
+
+  // Verify paged KV compacted slot (past_slots + 2) -> (past_slots + 1) and committed 5 total slots!
+  auto kv_pairs = engine.cache->KeyValueCacheForTesting().Cache();
+  for (auto& [k_val, v_val] : kv_pairs) {
+    const auto* k_data = k_val->GetTensorData<float>();
+    const auto* v_data = v_val->GetTensorData<float>();
+    EXPECT_FLOAT_EQ(k_data[past_slots + 0], 100.0f);
+    EXPECT_FLOAT_EQ(k_data[past_slots + 1], 300.0f);
+    EXPECT_FLOAT_EQ(v_data[past_slots + 0], -100.0f);
+    EXPECT_FLOAT_EQ(v_data[past_slots + 1], -300.0f);
+  }
+
+  // Verify fixed-state invariants and replayed conv/recurrent values on the next step!
+  const auto fixed = engine.cache->FixedStateSnapshot();
+  ASSERT_TRUE(fixed.has_value());
+  EXPECT_EQ(FixedSlotFor(*fixed, request.get()).committed_tokens, 5u);
+  EXPECT_TRUE(ValidateCompositeStateInvariants(
+                  engine.cache->Snapshot(), *fixed, {request->Snapshot()})
+                  .empty());
+
+  bool checked_replayed_inputs = false;
+  engine.executor->SetExecutionCallback([&](ExecutionContext& context) {
+    for (const auto& binding : context.fixed_state_bindings) {
+      const auto* in_data = binding.input->GetTensorData<float>();
+      if (binding.state_update_kind == Config::Model::Decoder::StateUpdateKind::CausalConv) {
+        const size_t n = FixedRowElements(*binding.input);
+        EXPECT_FLOAT_EQ(in_data[n - 2], 10.0f);  // node 0
+        EXPECT_FLOAT_EQ(in_data[n - 1], 30.0f);  // node 2 (skipped node 1 = 20.0f!)
+      } else {
+        const std::array<float, 8> expected_gdn{
+            24.0f, 30.0f, 30.0f, 38.0f, 31.5f, 40.0f, 36.5f, 46.5f};
+        for (size_t idx = 0; idx < expected_gdn.size(); ++idx) {
+          EXPECT_FLOAT_EQ(in_data[idx], expected_gdn[idx]) << "idx=" << idx;
+        }
+      }
+      FillFixedOutputRow(binding, 0, 1.0f);
+    }
+    checked_replayed_inputs = true;
+  });
+  engine.executor->SetForcedToken(eos);
+  EXPECT_EQ(RunOne(*engine.engine).request, request);
+  EXPECT_TRUE(checked_replayed_inputs);
 }
 
 }  // namespace
