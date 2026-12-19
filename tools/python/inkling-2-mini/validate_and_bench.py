@@ -6,7 +6,9 @@ End-to-end validation, MMLU-Pro accuracy evaluation, prefill/decode benchmarking
 and ORT op-level profiling for Inkling-2-Mini ONNX packages on CUDA Plugin EP.
 
 Run `dflash2-parity --model PACKAGE --prompt TEXT` on an EXL3 DFlash2 package
-to compare greedy decoding on its base decoder and each distinct profile decoder.
+to compare greedy decoding with and without drafting for the base config and
+every runtime profile, even when profiles use the same decoder. The command
+reports each result and exits nonzero after the scan if any variant fails.
 """
 
 from __future__ import annotations
@@ -1010,6 +1012,31 @@ def check_greedy_parity(decoder: str, target_only: list[int], dflash2: list[int]
         raise RuntimeError(f"{decoder}: neither run emitted tokens")
 
 
+def _run_dflash2_parity_profile(og: Any, args: argparse.Namespace, extra_overlay: str) -> int:
+    with prepare_model_config(og, args.model, disable_drafter=True, extra_overlay=extra_overlay) as config:
+        model = og.Model(config)
+        clear_cuda_last_error()
+        prompt_ids = list(og.Tokenizer(model).encode(args.prompt))
+        engine = og.Engine(model)
+        target_only = run_engine_single(engine, og, prompt_ids, args.generate, False)["generated"]
+        if engine.get_speculative_stats()["rounds"]:
+            raise RuntimeError("target-only run unexpectedly used speculation")
+        del engine, model
+    # A short baseline cannot exercise DFlash2, even if the two token lists match.
+    if len(target_only) < 2:
+        raise RuntimeError("target-only generation hit EOS or the turn limit before DFlash2 could run")
+
+    with prepare_model_config(og, args.model, extra_overlay=extra_overlay) as config:
+        model = og.Model(config)
+        clear_cuda_last_error()
+        engine = og.Engine(model)
+        result = run_engine_single(engine, og, prompt_ids, args.generate, True)
+        check_greedy_parity("DFlash2 vs. target-only", target_only, result["generated"])
+        _validate_spec_run("DFlash2", result, dict(engine.get_speculative_stats()))
+        del engine, model
+    return len(target_only)
+
+
 def cmd_dflash2_parity(args: argparse.Namespace) -> None:
     if args.generate < 3:
         raise ValueError("DFlash2 parity needs at least three generated tokens")
@@ -1018,48 +1045,34 @@ def cmd_dflash2_parity(args: argparse.Namespace) -> None:
     safe_register_cuda_plugin(og, args.plugin)
     cfg = json.loads((Path(args.model) / "genai_config.json").read_text(encoding="utf-8"))
     base_decoder = cfg["model"]["decoder"]["filename"]
-    decoders = {base_decoder: "none"}
+    variants = [("none", f"base ({base_decoder})", '{"runtime_profiles":[]}')]
     for profile in cfg.get("runtime_profiles", []):
         model = profile.get("overlay", {}).get("model", {})
-        decoders.setdefault(model.get("decoder", {}).get("filename", base_decoder), profile["id"])
+        decoder = model.get("decoder", {}).get("filename", base_decoder)
+        profile_id = profile["id"]
+        variants.append((profile_id, f"profile {profile_id!r} ({decoder})", ""))
 
     profile_env = "ORTGENAI_ENABLE_RUNTIME_PROFILE"
     previous_profile = os.environ.get(profile_env)
+    failed = 0
     try:
-        for decoder, profile_id in decoders.items():
+        for profile_id, label, extra_overlay in variants:
             os.environ[profile_env] = profile_id
-            extra_overlay = '{"runtime_profiles":[]}' if decoder == base_decoder else ""
-            prompt_ids = None
-            target_only = []
-            for use_spec in (False, True):
-                with prepare_model_config(
-                    og, args.model, disable_drafter=not use_spec, extra_overlay=extra_overlay
-                ) as config:
-                    model = og.Model(config)
-                    clear_cuda_last_error()
-                    if prompt_ids is None:
-                        prompt_ids = list(og.Tokenizer(model).encode(args.prompt))
-                    engine = og.Engine(model)
-                    result = run_engine_single(engine, og, prompt_ids, args.generate, use_spec)
-                    if use_spec:
-                        check_greedy_parity(decoder, target_only, result["generated"])
-                        _validate_spec_run(decoder, result, dict(engine.get_speculative_stats()))
-                    else:
-                        if engine.get_speculative_stats()["rounds"]:
-                            raise RuntimeError(f"{decoder}: target-only run unexpectedly used speculation")
-                        target_only = result["generated"]
-                        # Check before the DFlash2 run so a short baseline is not reported as a mismatch.
-                        if len(target_only) < 2:
-                            raise RuntimeError(
-                                f"{decoder}: target-only generation hit EOS or the turn limit before DFlash2 could run"
-                            )
-                    del engine, model
-            print(f"{decoder} ({profile_id}): matched {len(target_only)} greedy tokens")
+            try:
+                matched = _run_dflash2_parity_profile(og, args, extra_overlay)
+            except (RuntimeError, ValueError, OSError) as exc:
+                failed += 1
+                print(f"FAIL {label}: {exc}", flush=True)
+            else:
+                print(f"PASS {label}: matched {matched} greedy tokens", flush=True)
     finally:
         if previous_profile is None:
             os.environ.pop(profile_env, None)
         else:
             os.environ[profile_env] = previous_profile
+    print(f"DFlash2 parity: {len(variants)} tested, {len(variants) - failed} passed, {failed} failed, 0 skipped", flush=True)
+    if failed:
+        raise SystemExit(1)
 
 
 def cmd_bench(args: argparse.Namespace) -> None:
@@ -1264,7 +1277,7 @@ def main() -> None:
     p_bench.add_argument("--overlay", default="")
     p_bench.add_argument("--out", default="")
 
-    p_parity = sub.add_parser("dflash2-parity", help="Compare greedy tokens for each configured decoder")
+    p_parity = sub.add_parser("dflash2-parity", help="Compare greedy tokens for the base config and every runtime profile")
     p_parity.add_argument("--model", required=True, help="Exported Inkling EXL3 DFlash2 package directory")
     p_parity.add_argument("--prompt", required=True)
     p_parity.add_argument("--generate", type=int, default=64, help="Token limit (at least 3)")
