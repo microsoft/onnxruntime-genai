@@ -290,7 +290,9 @@ struct StateUpdateReplayDesc {
 // Version 30: Config::Model::Decoder gained allow_zero_selected_logits, changing Config's layout.
 // Version 31: Config::Model::Decoder::Inputs gained deferred state-update input names.
 // Version 32: Sequences gained encoder/decoder prompt boundary tracking, changing Search's layout.
-inline constexpr uint32_t kDeviceInterfaceVersion = 32;
+// The preemption branch independently used versions 22-25 and 29-32 for different Config layouts.
+// Version 33: Combines the main ABI through version 32 with experimental Engine preemption's batching and profiles.
+inline constexpr uint32_t kDeviceInterfaceVersion = 33;
 
 // Dedicated (device-local) memory of a GPU whose combined memory also counts shared system memory, such as a WDDM GPU
 // on Windows. available_bytes is unset when the device-local budget and usage could not be queried.

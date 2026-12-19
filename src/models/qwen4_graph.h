@@ -525,6 +525,7 @@ size_t ResolveQwen4DflashReservedBlocks(const Config& config, size_t block_size,
 // `max_scheduled_tokens <= 2048`). When `dynamic_batching` resolves to a single slot, records
 // that authoritative choice in `model.qwen4_graph.resolved_max_batch_size` before clearing `engine.dynamic_batching` for the
 // static Engine path. Returns true when `dynamic_batching.num_blocks` configured the KV capacity and context length.
+// Rejects recompute preemption before changing the configuration, since the cache is model-managed.
 bool ApplyQwen4DynamicBatchingConfig(Config& config);
 
 // Size in bytes of one element of the dense prefill `logits` output. Only BFLOAT16 and FLOAT are supported; any other

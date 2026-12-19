@@ -915,6 +915,53 @@ TEST_F(GuidanceFastForwardTest, CapacityDeferralKeepsTheUnpublishedSpanUntilTheR
   EXPECT_TRUE(ValidateRequestInvariants(forcing->Snapshot()).empty());
 }
 
+TEST_F(GuidanceFastForwardTest, PreemptionReplaysPublishedTokensBeforePublishingTheRestOfTheForcedSpan) {
+  auto& batching = *model_->config_->engine.dynamic_batching;
+  batching.block_size = 32;
+  batching.num_blocks = 1;
+  batching.max_scheduled_tokens = 4;
+  batching.enable_recompute_preemption = true;
+  batching.min_decode_steps_before_preemption = 1;
+  auto engine = MakeCompositeDoublesEngine(model_, /*forced_token=*/10);
+  auto forcing = CreateRequestWithPrompt(engine.engine, Prompt(), Limit(13));
+  InstallForcingGrammar(*forcing, /*trigger=*/11, LongForcedSpan());
+  std::array<EngineEvent, 16> storage;
+  ASSERT_EQ(engine.engine->Run(storage), 1u);
+  engine.executor->SetForcedToken(11);
+  ASSERT_EQ(engine.engine->Run(storage), 8u);
+  const auto published = GeneratedTokens(*forcing);
+  const auto processed = forcing->ProcessedSequenceLength();
+
+  auto peer = CreateRequestWithPrompt(engine.engine, Prompt(), Limit(1));
+  ASSERT_EQ(engine.engine->Run(storage), 1u);
+  ASSERT_EQ(storage[0].request, peer);
+  ASSERT_EQ(forcing->Status(), RequestStatus::Suspended);
+  ASSERT_EQ(forcing->PreemptionCount(), 1u);
+  EXPECT_EQ(GeneratedTokens(*forcing), published);
+
+  size_t replay_steps = 0;
+  engine.executor->SetExecutionCallback([&](ExecutionContext& context) {
+    for (const auto& entry : context.plan->requests) {
+      if (entry.request == forcing && entry.is_prefill) {
+        EXPECT_LE(entry.unprocessed_token_count, batching.max_scheduled_tokens);
+        ++replay_steps;
+      }
+    }
+  });
+  std::vector<int32_t> resumed;
+  for (int step = 0; step < 16 && !forcing->IsTurnComplete(); ++step) {
+    const size_t count = engine.engine->Run(storage);
+    auto emitted = EventTokens(std::span{storage}.first(count));
+    resumed.insert(resumed.end(), emitted.begin(), emitted.end());
+  }
+  ASSERT_TRUE(forcing->IsTurnComplete());
+  EXPECT_GT(replay_steps, 1u);
+  EXPECT_EQ(resumed, (std::vector<int32_t>{19, 20, 21, 22}));
+  EXPECT_EQ(GeneratedTokens(*forcing), Concat({10, 11}, LongForcedSpan()));
+  EXPECT_EQ(forcing->RecomputedTokenCount(), static_cast<uint64_t>(processed));
+  EXPECT_FALSE(forcing->NeedsCacheReplay());
+}
+
 // A failure after this step staged forced tokens, on the step that samples and forces them or on
 // one that publishes held-back ones, rolls them all back; the retry publishes them exactly once.
 TEST_F(GuidanceFastForwardTest, FailureAfterForcedTokensAreStagedRollsThemBackForAnExactRetry) {
