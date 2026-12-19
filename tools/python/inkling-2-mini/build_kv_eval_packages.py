@@ -16,8 +16,6 @@ import json
 import os
 from pathlib import Path
 
-from onnxruntime.tools.kv_cache_format_variant import make_kv_cache_format_variant
-
 VARIANTS = (
     "fp16",
     "int8",
@@ -59,12 +57,21 @@ def build_packages(source: Path, output_root: Path, variants=VARIANTS) -> dict[s
         decoder["filename"] = "model_int8kv.onnx" if variant == "int8" else "model.onnx"
         decoder["session_options"].update(offload_options)
         if variant not in ("fp16", "int8"):
+            # Imported here: native-format packages and --help work with ONNX Runtime builds without the tool.
+            from onnxruntime.tools.kv_cache_format_variant import make_kv_cache_format_variant  # noqa: PLC0415
+
             kv_format = PRESET_FOR_VARIANT.get(variant, variant)
-            graph = make_kv_cache_format_variant((source / "model.onnx").read_bytes(), kv_format=kv_format)
+            source_graph = source / "model.onnx"
+            graph = make_kv_cache_format_variant(
+                source_graph.read_bytes(), kv_format=kv_format, model_path=str(source_graph)
+            )
             if graph is not None:
                 # The variant references model.onnx's external data files, which are linked next to it.
                 decoder["filename"] = f"model_{variant}.onnx"
-                (destination / decoder["filename"]).write_bytes(graph)
+                target = destination / decoder["filename"]
+                # A file of that name is a hard link to the source package's; replace the link, not the shared file.
+                target.unlink(missing_ok=True)
+                target.write_bytes(graph)
             decoder["kv_cache"] = {"format": {"preset": kv_format}}
         (destination / "genai_config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
         manifest = {

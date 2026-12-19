@@ -194,8 +194,19 @@ std::optional<std::vector<Qwen4KvCacheLayerFormat>> ReadQwen4OnnxKvCacheLayerFor
 std::optional<std::vector<Qwen4KvCacheLayerFormat>> ReadQwen4OnnxKvCacheLayerFormats(std::span<const std::byte> model_bytes);
 
 // Classifies the KV format of every cache layer from the graph's own k_cache_format / v_cache_format attributes. Without
-// `layers` (graph unread) it uses the formats decoder.kv_cache.format declares for the paged layers.
+// `layers` (graph unread) it uses the formats decoder.kv_cache.format declares for the paged layers; a relaxed
+// declaration need not match the graph, so it counts as possibly CPTC.
 Qwen4KvFormatFeatures ResolveQwen4KvFormatFeatures(const Config& config, std::span<const Qwen4KvCacheLayerFormat> layers = {});
+
+// Whether a graph that runs in place of the configured decoder graph (a context tier, an MTP draft count, or an offload
+// target) must store the decoder graph's KV cache formats, so that a format variant the config or a runtime profile
+// selected stays in effect: when the decoder graph stores formats, or the config declares one. `decoder_layers` is
+// nullopt when the decoder graph cannot be read.
+bool Qwen4GraphChoiceKeepsKvFormats(const std::optional<std::vector<Qwen4KvCacheLayerFormat>>& decoder_layers,
+                                    bool format_declared);
+
+// Whether two graphs store the same KV cache formats on the same cache inputs.
+bool SameQwen4KvFormats(std::span<const Qwen4KvCacheLayerFormat> a, std::span<const Qwen4KvCacheLayerFormat> b);
 
 void ValidateQwen4MultiSlotConfig(const Config& config, std::span<const Qwen4KvCacheLayerFormat> layers = {});
 

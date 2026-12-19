@@ -209,6 +209,40 @@ TEST(KvCachePlanTest, StrictOverridesRejectSelectorsThatMatchNoPagedLayer) {
   ASSERT_EQ(pairs.size(), 2U);
   EXPECT_EQ(pairs[0], ResolveGlobalKvFormat(cfg));
   EXPECT_NE(pairs[1], ResolveGlobalKvFormat(cfg));
+  // ... but an override format that does not parse still fails.
+  fmt.overrides[0].preset = "not-a-format";
+  EXPECT_NE(message().find("not-a-format"), std::string::npos) << message();
+}
+
+// Preset names earlier configs used, which the vendored grammar parks, still declare the same formats.
+TEST(KvCachePlanTest, LegacyPresetNamesDeclareTheirFormats) {
+  const auto resolve = [](const std::string& preset) {
+    Config cfg = MakeFormatConfig(2);
+    cfg.model.decoder.kv_cache->format.preset = preset;
+    return ResolveGlobalKvFormat(cfg);
+  };
+  const std::vector<std::pair<std::string, std::string>> names = {
+      {"bf16k_fp16v", "k=bf16|v=fp16"}, {"int8_token_head", "int8"}, {"int4_token_head", "int4"}, {"sealkv_k4v4", "k4v4_cptc"}, {"sealkv_k4v2", "k4v2_cptc"}, {"SealKV_K2V2", "k2v2_cptc"}};
+  for (const auto& [legacy, current] : names) {
+    SCOPED_TRACE(legacy);
+    EXPECT_EQ(resolve(legacy), resolve(current));
+  }
+  Config cfg = MakeFormatConfig(2);
+  cfg.model.decoder.kv_cache->format.overrides = {MakeOverride({1})};
+  cfg.model.decoder.kv_cache->format.overrides[0].preset = "int8_token_head";
+  EXPECT_EQ(ResolvePagedLayerKvFormats(cfg)[1], resolve("int8"));
+}
+
+// A granularity keeps an FP4 side's FP8 group scales, which the shared parser does not infer.
+TEST(KvCachePlanTest, Fp4GranularityKeepsItsFp8GroupScales) {
+  Config cfg = MakeFormatConfig(2);
+  auto& fmt = cfg.model.decoder.kv_cache->format;
+  fmt.preset = "nvfp4_g16";
+  fmt.k.granularity = "per_group:16";
+  const auto pair = ResolveGlobalKvFormat(cfg);
+  EXPECT_EQ(pair.k, pair.v);
+  EXPECT_EQ(pair.k.Layout(128).side_type, onnxruntime::kv_cache::kDataTypeUint8);
+  EXPECT_EQ(pair.k.Layout(128).side_extent, 8);
 }
 
 // Declares the layout a k8v4 layer has at head_size 128: FP8 K with one fp16 scale per (token, head), and packed NVFP4 V

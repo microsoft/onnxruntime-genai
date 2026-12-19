@@ -8,6 +8,7 @@
 #include <set>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 
 namespace Generators {
 
@@ -39,20 +40,39 @@ std::string SideValue(const Config::Model::Decoder::KvCache::SideFormat& sf) {
   return !sf.spec.empty() ? sf.spec : sf.dtype;
 }
 
+// Preset names earlier configs used that the vendored grammar parks (it keeps one name per format): mapped to the
+// spelling it accepts, so those configs keep declaring the same formats.
+std::string NormalizeLegacyPreset(const std::string& preset) {
+  static constexpr std::pair<std::string_view, std::string_view> kLegacyPresets[] = {
+      {"bf16k_fp16v", "k=bf16|v=fp16"},
+      {"int8_token_head", "int8"},
+      {"int4_token_head", "int4"},
+      {"sealkv_k4v4", "k4v4_cptc"},
+      {"sealkv_k4v2", "k4v2_cptc"},
+      {"sealkv_k2v2", "k2v2_cptc"},
+  };
+  const std::string lower = ToLower(preset);
+  for (const auto& [legacy, current] : kLegacyPresets) {
+    if (lower == legacy) return std::string(current);
+  }
+  return preset;
+}
+
 // Applies a config granularity ("per_token_head", "g64", ...) to a resolved side by re-parsing its canonical spec with
 // that scale and no explicit scale dtype. The shared parser then selects the scale dtype of the implemented codec, as
 // for a spec written that way, so "fp8" with "per_token_head" is fp8_token_head whether "fp8" came from a preset or a
-// side.
+// side. FP4 sides keep their scale dtype: the parser does not infer NVFP4's FP8 group scales.
 bool ApplyGranularity(KvFormat& f, std::string_view granularity, std::string& err) {
   const std::string g = ToLower(granularity);
   if (g.empty() || g == "auto") return true;
+  const bool keep_scale_type = f.element == onnxruntime::kv_cache::KvLogicalType::kFloat4E2M1;
   const std::string canonical = onnxruntime::kv_cache::KvFormatToString(f);
   std::string spec;
   size_t begin = 0;
   while (begin <= canonical.size()) {
     const size_t end = std::min(canonical.find(';', begin), canonical.size());
     const std::string_view part = std::string_view(canonical).substr(begin, end - begin);
-    if (!part.empty() && part.rfind("scale=", 0) != 0 && part.rfind("st=", 0) != 0) {
+    if (!part.empty() && part.rfind("scale=", 0) != 0 && (keep_scale_type || part.rfind("st=", 0) != 0)) {
       if (!spec.empty()) spec += ';';
       spec += part;
     }
@@ -91,9 +111,10 @@ std::string OverrideLabel(size_t index) {
   return "kv_cache.format.overrides[" + std::to_string(index) + "]";
 }
 
-// A selector that names an unknown kind is always an error. Under strict selection an override must also take
-// effect: every layer id it lists must be a paged KV layer, and it must be the first match of at least one of them,
-// so a typo or a shadowed override fails instead of silently leaving those layers at the global format.
+// A selector that names an unknown kind, or an override whose format does not parse, is always an error. Under strict
+// selection an override must also take effect: every layer id it lists must be a paged KV layer, and it must be the
+// first match of at least one of them, so a typo or a shadowed override fails instead of silently leaving those layers
+// at the global format.
 void ValidateKvFormatOverrideSelectors(const Config& config) {
   const auto& fmt = config.model.decoder.kv_cache->format;
   const std::vector<int> paged = PagedKeyValueLayerIds(config);
@@ -107,6 +128,13 @@ void ValidateKvFormatOverrideSelectors(const Config& config) {
     if (ov.layers.empty() && ov.kind.empty()) {
       throw std::invalid_argument(OverrideLabel(i) + " needs 'layers' or 'kind' to select the layers it applies to");
     }
+    KvCacheFormatPair parsed;
+    std::string err;
+    if (!ov.preset.empty() && !onnxruntime::kv_cache::ParseKvFormatPair(NormalizeLegacyPreset(ov.preset), parsed, err)) {
+      throw std::invalid_argument("Invalid kv_cache.format.overrides preset '" + ov.preset + "': " + err);
+    }
+    if (SideConfigured(ov.k)) ApplySide(ov.k, "overrides.k", parsed.k);
+    if (SideConfigured(ov.v)) ApplySide(ov.v, "overrides.v", parsed.v);
     if (!fmt.strict) continue;
     for (const int layer : ov.layers) {
       if (paged_set.count(layer) == 0) {
@@ -193,7 +221,7 @@ KvCacheFormatPair ResolveGlobalKvFormat(const Config& config) {
   if (!config.model.decoder.kv_cache.has_value()) return pair;
   const auto& fmt = config.model.decoder.kv_cache->format;
   std::string err;
-  if (!fmt.preset.empty() && !onnxruntime::kv_cache::ParseKvFormatPair(fmt.preset, pair, err)) {
+  if (!fmt.preset.empty() && !onnxruntime::kv_cache::ParseKvFormatPair(NormalizeLegacyPreset(fmt.preset), pair, err)) {
     throw std::invalid_argument("Invalid kv_cache.format.preset '" + fmt.preset + "': " + err);
   }
   ApplySide(fmt.k, "k", pair.k);
@@ -224,7 +252,7 @@ KvCacheFormatPair ResolveLayerKvFormat(const Config& config, int layer_id, bool 
   KvCacheFormatPair pair = global;  // unnamed sides inherit the global format
   std::string err;
   if (!ov->preset.empty()) {
-    if (!onnxruntime::kv_cache::ParseKvFormatPair(ov->preset, pair, err)) {
+    if (!onnxruntime::kv_cache::ParseKvFormatPair(NormalizeLegacyPreset(ov->preset), pair, err)) {
       throw std::invalid_argument("Invalid kv_cache.format.overrides preset '" + ov->preset + "': " + err);
     }
   }
