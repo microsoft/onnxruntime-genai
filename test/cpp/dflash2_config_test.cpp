@@ -4164,8 +4164,14 @@ TEST(Dflash2ConfigTest, AdaptiveVerifyCostsDoNotMixContextsOrLearnFromWarmup) {
     const size_t context = i % 2 == 0 ? 8192 : 32000;
     auto* request = reinterpret_cast<Request*>(&request_ids[i]);
     const std::array feeds{Dflash2Drafter::Feed{
-        .request = request, .aux_row_count = 16, .first_position = context - 17, .anchor_token = 20,
-        .draft_eligible = true, .wants_drafts = true, .adaptive_draft_width = true}};
+        .request = request,
+        .aux_row_count = 16,
+        .first_position = context - 17,
+        .anchor_token = 20,
+        .draft_eligible = true,
+        .wants_drafts = true,
+        .adaptive_draft_width = true,
+    }};
     ASSERT_TRUE(alternating.Propose(aux, feeds, drafts));
     ASSERT_EQ(drafts.size(), 1u);
     EXPECT_EQ(drafts.front().size(), i % 2 == 0 ? 2u : 7u);

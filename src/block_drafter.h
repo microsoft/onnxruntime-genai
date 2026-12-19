@@ -241,7 +241,7 @@ struct BlockDrafter {
   bool LastRunWasGraphWarmup() const noexcept { return last_run_was_graph_warmup_; }
   void RecordDsparkVerifyStepLatency(size_t verify_tokens, float step_ms) noexcept;
   void RecordDflash2VerifyStepLatency(size_t verify_tokens, float step_ms, size_t verify_context_length,
-                                     size_t next_context_length, bool graph_warmup) noexcept;
+                                      size_t next_context_length, bool graph_warmup) noexcept;
   static bool IsAdaptiveDraftEnabled(const Config::Model::Dflash2& config, size_t request_count,
                                      bool greedy, size_t max_draft_tokens) noexcept;
   // Proposals run inside the Engine's catch-all step handlers, so they only record that the

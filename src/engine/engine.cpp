@@ -2888,7 +2888,8 @@ void Engine::RunDynamic() {
               const auto& entry = step_plan_.requests.front();
               const auto step_ms = [&] {
                 return std::chrono::duration<float, std::milli>(
-                           std::chrono::steady_clock::now() - step_wall_t0).count();
+                           std::chrono::steady_clock::now() - step_wall_t0)
+                    .count();
               };
               if (is_dspark) {
                 if (!entry.is_prefill) {
