@@ -54,6 +54,7 @@ from builders import (
     Mistral3TextModel,
     MistralModel,
     Model,
+    NanbeigeModel,
     NemotronModel,
     NemotronParseModel,
     OLMoModel,
@@ -839,6 +840,8 @@ def create_model(
         onnx_model = Mistral3TextModel(config, io_dtype, onnx_dtype, execution_provider, cache_dir, extra_options)
         if not onnx_model.exclude_embeds:
             onnx_model.model_type = "mistral3_text"
+    elif config.architectures[0] == "NanbeigeForCausalLM":
+        onnx_model = NanbeigeModel(config, io_dtype, onnx_dtype, execution_provider, cache_dir, extra_options)
     elif config.architectures[0] == "NemotronForCausalLM":
         onnx_model = NemotronModel(config, io_dtype, onnx_dtype, execution_provider, cache_dir, extra_options)
     elif config.architectures[0] == "NemotronParseForConditionalGeneration":
