@@ -3,6 +3,8 @@
 # Licensed under the MIT License.  See License.txt in the project root for
 # license information.
 # --------------------------------------------------------------------------
+from collections.abc import Mapping
+
 import torch
 
 from .llama import LlamaModel
@@ -18,9 +20,20 @@ class NanbeigeModel(LlamaModel):
     """
 
     def __init__(self, config, io_dtype, onnx_dtype, ep, cache_dir, extra_options):
-        self.num_physical_layers = config.num_hidden_layers
-        self.num_loops = max(1, int(getattr(config, "num_loops", 1) or 1))
-        self.skip_loop_final_norm = bool(getattr(config, "skip_loop_final_norm", False))
+        text_config = getattr(config, "text_config", None)
+
+        def get_cfg(attr, default=None):
+            if hasattr(config, attr):
+                return getattr(config, attr)
+            if isinstance(text_config, Mapping) and attr in text_config:
+                return text_config[attr]
+            if text_config is not None and hasattr(text_config, attr):
+                return getattr(text_config, attr)
+            return default
+
+        self.num_physical_layers = get_cfg("num_hidden_layers")
+        self.num_loops = max(1, int(get_cfg("num_loops", 1) or 1))
+        self.skip_loop_final_norm = bool(get_cfg("skip_loop_final_norm", False))
         self._loop_state = None
 
         if self.num_loops > 1 and "num_hidden_layers" in extra_options:
@@ -29,38 +42,68 @@ class NanbeigeModel(LlamaModel):
         # Expand num_hidden_layers (and explicit per-layer layer_types, if present)
         # during base initialization so KV cache I/O and genai_config.json use the
         # unrolled logical layer count.
-        orig_num_layers = config.num_hidden_layers
-        has_layer_types = hasattr(config, "layer_types")
-        orig_layer_types = getattr(config, "layer_types", None)
+        had_num_layers = hasattr(config, "num_hidden_layers")
+        orig_config_num_layers = getattr(config, "num_hidden_layers", None)
+        had_layer_types = hasattr(config, "layer_types")
+        orig_config_layer_types = getattr(config, "layer_types", None)
+        orig_layer_types = get_cfg("layer_types")
+
         config.num_hidden_layers = self.num_physical_layers * self.num_loops
         if isinstance(orig_layer_types, list) and len(orig_layer_types) == self.num_physical_layers:
             config.layer_types = orig_layer_types * self.num_loops
         try:
             super().__init__(config, io_dtype, onnx_dtype, ep, cache_dir, extra_options)
         finally:
-            config.num_hidden_layers = orig_num_layers
-            if has_layer_types:
+            if had_num_layers:
+                config.num_hidden_layers = orig_config_num_layers
+            else:
+                config.num_hidden_layers = self.num_physical_layers
+            if had_layer_types:
+                config.layer_types = orig_config_layer_types
+            elif orig_layer_types is not None:
                 config.layer_types = orig_layer_types
         self.model_type = "nanbeige"
 
+    def _quant_policy_key(self, initializer_name):
+        if not initializer_name.endswith(".weight"):
+            return None
+        marker = f"layers.{self.layer_id}."
+        if marker not in initializer_name:
+            return None
+        prefix, rest = initializer_name[: -len(".weight")].split(marker, 1)
+        node_name = f"/{prefix.replace('.', '/')}{marker[:-1]}/{rest.replace('.', '/')}"
+        # During make_mlp_proj_fused, gate_up_proj's policy is copied from gate_proj right
+        # after make_initializer runs; check both the fused node and its pre-fusion source.
+        candidates = [node_name]
+        if node_name.endswith("/mlp/gate_up_proj/MatMul"):
+            candidates.append(node_name.replace("/mlp/gate_up_proj/MatMul", "/mlp/gate_proj/MatMul"))
+        excluded = getattr(self, "quant_attrs", {}).get("nodes_to_exclude", ())
+        placement = getattr(self, "int4_customized_weight_config", {})
+        for cand in candidates:
+            if cand in excluded:
+                return ("exclude",)
+            cfg = placement.get(cand)
+            if cfg is not None:
+                return tuple(sorted(cfg.items()))
+        return ("default",)
+
     def make_initializer(self, tensor, /, name, *, to=None, raw=False):
         if self._loop_state is not None:
-            loop_idx, phys_id, shared = self._loop_state
-            canonical = (
-                f"model.norm.{name.rsplit('.', 1)[-1]}"
-                if phys_id == "final_norm"
-                else name.replace(f"layers.{self.layer_id}.", f"layers.{phys_id}.")
-            )
-            if loop_idx > 0 and canonical in shared:
+            phys_id, shared = self._loop_state
+            if phys_id == "final_norm":
+                canonical = f"model.norm.{name.rsplit('.', 1)[-1]}"
+            else:
+                base_name = name.replace(f"layers.{self.layer_id}.", f"layers.{phys_id}.")
+                canonical = (base_name, self._quant_policy_key(name))
+            if canonical in shared:
                 shared_name = shared[canonical]
-                # Only rebind if the loop-0 initializer survived intra-layer fusion
+                # Only rebind if the earlier initializer survived intra-layer fusion
                 # (e.g. make_mlp_proj_fused replaces gate_proj/up_proj with gate_up_proj).
                 if shared_name in self.values and shared_name in self.model.graph.initializers:
                     self.values[name] = self.values[shared_name]
                     return
             super().make_initializer(tensor, name, to=to, raw=raw)
-            if loop_idx == 0:
-                shared[canonical] = name
+            shared[canonical] = name
             return
         super().make_initializer(tensor, name, to=to, raw=raw)
 
@@ -103,14 +146,14 @@ class NanbeigeModel(LlamaModel):
         try:
             for loop_idx in range(self.num_loops):
                 for phys_idx, layer in enumerate(physical_layers):
-                    self._loop_state = (loop_idx, phys_idx, shared)
+                    self._loop_state = (phys_idx, shared)
                     self.make_layer(self.layer_id, layer)
                     self.layer_id += 1
                 is_last_loop = loop_idx == self.num_loops - 1
                 if final_norm is not None and (is_last_loop or not self.skip_loop_final_norm):
                     # Use location="final_norm" only on the last loop so prunes_hidden_rows()
                     # does not slice hidden states before the next loop pass.
-                    self._loop_state = (loop_idx, "final_norm", shared)
+                    self._loop_state = ("final_norm", shared)
                     self.layernorm_attrs["last_layernorm"] = is_last_loop
                     self.make_layernorm(
                         self.layer_id,

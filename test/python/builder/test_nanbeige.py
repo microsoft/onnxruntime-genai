@@ -177,6 +177,38 @@ def test_nanbeige_init_expands_layers_and_layer_types_and_restores_config(monkey
     assert model.model_type == "nanbeige"
 
 
+def test_nanbeige_init_reads_nested_text_config_and_restores_fields(monkeypatch):
+    seen = {}
+
+    def fake_super_init(self, config, io_dtype, onnx_dtype, ep, cache_dir, extra_options):
+        seen["num_hidden_layers"] = config.num_hidden_layers
+        seen["layer_types"] = list(config.layer_types)
+        self.num_layers = config.num_hidden_layers
+        self.model_type = "llama"
+
+    monkeypatch.setattr(Model, "__init__", fake_super_init)
+
+    orig_layer_types = ["full_attention", "sliding_attention"]
+    text_cfg = types.SimpleNamespace(
+        num_hidden_layers=2,
+        num_loops=2,
+        skip_loop_final_norm=True,
+        layer_types=orig_layer_types,
+    )
+    config = types.SimpleNamespace(text_config=text_cfg)
+    model = NanbeigeModel(config, "fp16", "int4", "webgpu", "/tmp", {})
+
+    assert seen["num_hidden_layers"] == 4
+    assert seen["layer_types"] == ["full_attention", "sliding_attention", "full_attention", "sliding_attention"]
+    assert config.num_hidden_layers == 2
+    assert config.layer_types is orig_layer_types
+    assert text_cfg.num_hidden_layers == 2
+    assert text_cfg.layer_types is orig_layer_types
+    assert model.num_physical_layers == 2
+    assert model.num_loops == 2
+    assert model.skip_loop_final_norm is True
+
+
 def test_nanbeige_rejects_num_hidden_layers_extra_option_for_looped_models():
     config = types.SimpleNamespace(num_hidden_layers=22, num_loops=2, skip_loop_final_norm=False)
     with pytest.raises(ValueError, match="num_hidden_layers"):
@@ -388,3 +420,58 @@ def test_nanbeige_real_graph_matches_pytorch_prefill_and_decode(tmp_path, skip_l
 
     decode = run_step([tokens[-1]], past=prefill)
     np.testing.assert_allclose(decode["logits"][0, -1], pt_logits[0, -1], atol=1e-4, rtol=1e-4)
+
+
+def test_nanbeige_mixed_width_quantization_avoids_scale_collision(tmp_path):
+    ort = pytest.importorskip("onnxruntime")
+    if not hasattr(ort, "InferenceSession"):
+        pytest.skip("onnxruntime is not installed")
+    if not hasattr(ir, "save"):
+        pytest.skip("onnx_ir is not installed")
+
+    # 8 physical layers x 2 loops = 16 logical layers so mixed_layers promotes logical
+    # layer 0 (INT8) while leaving its loop-1 counterpart layer 8 at INT4.
+    config = _make_tiny_config(num_hidden_layers=8, num_loops=2)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        pt_model = _TinyNanbeigeModel(config).eval()
+
+    builder = NanbeigeModel(
+        config,
+        ir.DataType.FLOAT,
+        ir.DataType.INT4,
+        "cpu",
+        None,
+        {"matmul_mixed_precision": "mixed_layers:int8"},
+    )
+
+    def load_weights(_path):
+        return pt_model
+
+    builder.load_weights = load_weights
+    builder.make_model("")
+    builder.model = builder.to_nbits()
+
+    # Check both INT4 and INT8 MatMulNBits nodes exist, all scale names are unique per bit width,
+    # and same-width pairs (e.g. o_proj, which stays INT4 on both loops) still share weights.
+    nbits_nodes = [node for node in builder.model.graph if node.op_type == "MatMulNBits" and "lm_head" not in node.name]
+    bits_seen = {node.attributes["bits"].as_int() for node in nbits_nodes}
+    assert bits_seen == {4, 8}
+
+    o_proj_weights = [node.inputs[1].name for node in nbits_nodes if "/attn/o_proj/" in node.name]
+    assert len(o_proj_weights) == 16
+    assert len(set(o_proj_weights)) == 8
+
+    onnx_path = tmp_path / "model_mixed.onnx"
+    ir.save(builder.model, onnx_path)
+    session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+
+    feeds = {
+        "input_ids": np.array([[3, 11, 7]], dtype=np.int64),
+        "attention_mask": np.ones((1, 3), dtype=np.int64),
+    }
+    for i in range(16):
+        feeds[f"past_key_values.{i}.key"] = np.zeros((1, 2, 0, 16), dtype=np.float32)
+        feeds[f"past_key_values.{i}.value"] = np.zeros((1, 2, 0, 16), dtype=np.float32)
+    outputs = session.run(None, feeds)
+    assert outputs[0].shape == (1, 3, config.vocab_size)
