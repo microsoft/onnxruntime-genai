@@ -3,10 +3,12 @@
 # Licensed under the MIT License.  See License.txt in the project root for
 # license information.
 # --------------------------------------------------------------------------
-from .base import Model
+import torch
+
+from .llama import LlamaModel
 
 
-class NanbeigeModel(Model):
+class NanbeigeModel(LlamaModel):
     """Builder for looped NanbeigeForCausalLM models (e.g. Nanbeige4.3-3B).
 
     Runs ``num_physical_layers`` decoder blocks ``num_loops`` times with
@@ -19,19 +21,43 @@ class NanbeigeModel(Model):
         self.num_physical_layers = config.num_hidden_layers
         self.num_loops = max(1, int(getattr(config, "num_loops", 1) or 1))
         self.skip_loop_final_norm = bool(getattr(config, "skip_loop_final_norm", False))
-        self._expanded_num_layers = self.num_physical_layers * self.num_loops
+        self._loop_state = None
 
         # Expand num_hidden_layers during base initialization so KV cache I/O,
         # layer_types, and genai_config.json use the logical layer count.
         orig_num_layers = config.num_hidden_layers
-        config.num_hidden_layers = self._expanded_num_layers
+        config.num_hidden_layers = self.num_physical_layers * self.num_loops
         try:
             super().__init__(config, io_dtype, onnx_dtype, ep, cache_dir, extra_options)
         finally:
             config.num_hidden_layers = orig_num_layers
         self.model_type = "nanbeige"
 
+    def make_initializer(self, tensor, /, name, *, to=None, raw=False):
+        if self._loop_state is not None:
+            loop_idx, phys_id, shared = self._loop_state
+            canonical = (
+                f"model.norm.{name.rsplit('.', 1)[-1]}"
+                if phys_id == "final_norm"
+                else name.replace(f"layers.{self.layer_id}.", f"layers.{phys_id}.")
+            )
+            if loop_idx > 0 and canonical in shared:
+                shared_name = shared[canonical]
+                # Only rebind if the loop-0 initializer survived intra-layer fusion
+                # (e.g. make_mlp_proj_fused replaces gate_proj/up_proj with gate_up_proj).
+                if shared_name in self.values and shared_name in self.model.graph.initializers:
+                    self.values[name] = self.values[shared_name]
+                    return
+            super().make_initializer(tensor, name, to=to, raw=raw)
+            if loop_idx == 0:
+                shared[canonical] = name
+            return
+        super().make_initializer(tensor, name, to=to, raw=raw)
+
     def make_model(self, input_path):
+        if self.num_loops == 1:
+            return super().make_model(input_path)
+
         self.make_inputs_and_outputs()
         self.weights = self.load_weights(input_path)
         self.make_preprocessing_nodes()
@@ -40,14 +66,14 @@ class NanbeigeModel(Model):
         final_norm = None
         lm_head = None
         for module in self.weights.modules():
-            if (
-                hasattr(self.weights, "model")
-                and hasattr(self.weights.model, "embed_tokens")
-                and module == self.weights.model.embed_tokens
+            if (isinstance(module, torch.nn.Embedding) and module.weight.shape[0] == self.vocab_size) or (
+                hasattr(self.weights, "embedding") and module == self.weights.embedding
             ):
                 if not self.exclude_embeds:
                     self.make_embedding(module.weight)
                 else:
+                    if self.embed_attrs["emit_component"] or self.extra_options.get("dflash2_path"):
+                        self.embedding_model = self.make_embedding_component(module.weight)
                     self.layernorm_attrs["root_input"] = "inputs_embeds"
                     self.layernorm_attrs["skip_input"] = "inputs_embeds"
             elif self.is_layer(module):
@@ -62,43 +88,19 @@ class NanbeigeModel(Model):
                 f"Expected {self.num_physical_layers} physical decoder layers, found {len(physical_layers)}"
             )
 
-        orig_make_initializer = self.make_initializer
-        shared_initializers = {}
-        current_phys_id = None
-        current_loop_id = 0
-
-        def make_shared_initializer(tensor, /, name, *, to=None, raw=False):
-            if current_phys_id == "final_norm":
-                canonical = f"model.norm.{name.rsplit('.', 1)[-1]}"
-            elif current_phys_id is None:
-                canonical = name
-            else:
-                canonical = name.replace(f"layers.{self.layer_id}.", f"layers.{current_phys_id}.")
-            if current_loop_id > 0 and canonical in shared_initializers:
-                shared_name = shared_initializers[canonical]
-                # Only rebind if the loop-0 initializer survived intra-layer fusion
-                # (e.g. make_mlp_proj_fused removes gate_proj/up_proj in favor of gate_up_proj).
-                if shared_name in self.values and shared_name in self.model.graph.initializers:
-                    self.values[name] = self.values[shared_name]
-                    return
-            orig_make_initializer(tensor, name, to=to, raw=raw)
-            if current_loop_id == 0:
-                shared_initializers[canonical] = name
-
-        self.make_initializer = make_shared_initializer
+        shared = {}
+        self.layer_id = 0
         try:
-            self.layer_id = 0
             for loop_idx in range(self.num_loops):
-                current_loop_id = loop_idx
                 for phys_idx, layer in enumerate(physical_layers):
-                    current_phys_id = phys_idx
+                    self._loop_state = (loop_idx, phys_idx, shared)
                     self.make_layer(self.layer_id, layer)
                     self.layer_id += 1
                 is_last_loop = loop_idx == self.num_loops - 1
                 if final_norm is not None and (is_last_loop or not self.skip_loop_final_norm):
                     # Use location="final_norm" only on the last loop so prunes_hidden_rows()
                     # does not slice hidden states before the next loop pass.
-                    current_phys_id = "final_norm"
+                    self._loop_state = (loop_idx, "final_norm", shared)
                     self.layernorm_attrs["last_layernorm"] = is_last_loop
                     self.make_layernorm(
                         self.layer_id,
@@ -112,7 +114,7 @@ class NanbeigeModel(Model):
                         self.layernorm_attrs["root_input"] = self.layernorm_attrs["output_0"]
                         self.layernorm_attrs["first_layernorm"] = True
         finally:
-            self.make_initializer = orig_make_initializer
+            self._loop_state = None
 
         if lm_head is not None and not self.exclude_lm_head:
             self.make_lm_head(lm_head)

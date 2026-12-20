@@ -5,35 +5,15 @@
 # --------------------------------------------------------------------------
 from __future__ import annotations
 
-import importlib.util
-import sys
 import types
-from pathlib import Path
 
 import pytest
+from _builder_test_utils import load_builder_module
 
-BUILDERS_DIR = Path(__file__).parents[3] / "src" / "python" / "py" / "models" / "builders"
-sys.path.insert(0, str(BUILDERS_DIR.parent))
-
-
-def _load_builder_module(module_name):
-    if f"models.builders.{module_name}" in sys.modules:
-        return sys.modules[f"models.builders.{module_name}"]
-    spec = importlib.util.spec_from_file_location(f"models.builders.{module_name}", BUILDERS_DIR / f"{module_name}.py")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[f"models.builders.{module_name}"] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-sys.modules.setdefault("models", types.ModuleType("models"))
-builders_package = sys.modules.setdefault("models.builders", types.ModuleType("models.builders"))
-builders_package.__path__ = [str(BUILDERS_DIR)]
-
-base_module = _load_builder_module("base")
-nanbeige_module = _load_builder_module("nanbeige")
-NanbeigeModel = nanbeige_module.NanbeigeModel
+base_module = load_builder_module("base")
+nanbeige_module = load_builder_module("nanbeige")
 Model = base_module.Model
+NanbeigeModel = nanbeige_module.NanbeigeModel
 
 
 def test_nanbeige_init_expands_layers_and_restores_config(monkeypatch):
@@ -57,16 +37,31 @@ def test_nanbeige_init_expands_layers_and_restores_config(monkeypatch):
     assert model.model_type == "nanbeige"
 
 
+def test_nanbeige_single_loop_delegates_to_base_make_model(monkeypatch):
+    delegated = []
+
+    def fake_base_make_model(self, input_path):
+        delegated.append(input_path)
+
+    monkeypatch.setattr(Model, "make_model", fake_base_make_model)
+
+    model = NanbeigeModel.__new__(NanbeigeModel)
+    model.num_loops = 1
+    model.make_model("/fake/path")
+
+    assert delegated == ["/fake/path"]
+
+
 @pytest.mark.parametrize("skip_loop_final_norm", [False, True])
-def test_nanbeige_make_model_unrolls_loops_and_shares_weights(skip_loop_final_norm):
-    embed = types.SimpleNamespace(weight="embed_w")
+def test_nanbeige_make_model_unrolls_loops_and_shares_weights(monkeypatch, skip_loop_final_norm):
+    embed = types.SimpleNamespace(weight=types.SimpleNamespace(shape=(32, 8)))
     phys_layers = [types.SimpleNamespace(tag="layer0"), types.SimpleNamespace(tag="layer1")]
     final_norm = types.SimpleNamespace(weight="norm_w")
     lm_head = types.SimpleNamespace(weight="head_w")
 
     class FakeWeights:
         def __init__(self):
-            self.model = types.SimpleNamespace(embed_tokens=embed)
+            self.embedding = embed
 
         def modules(self):
             return [embed, *phys_layers, final_norm, lm_head]
@@ -75,6 +70,8 @@ def test_nanbeige_make_model_unrolls_loops_and_shares_weights(skip_loop_final_no
     model.num_physical_layers = 2
     model.num_loops = 2
     model.skip_loop_final_norm = skip_loop_final_norm
+    model._loop_state = None
+    model.vocab_size = 32
     model.exclude_embeds = False
     model.exclude_lm_head = False
     model.layernorm_attrs = {"simple": True, "root_input": None, "skip_input": None, "first_layernorm": True}
@@ -84,10 +81,12 @@ def test_nanbeige_make_model_unrolls_loops_and_shares_weights(skip_loop_final_no
 
     calls = {"layers": [], "layernorms": [], "lm_head": 0}
 
-    def make_initializer(tensor, /, name, *, to=None, raw=False):
+    def fake_base_make_initializer(self, tensor, /, name, *, to=None, raw=False):
         val = types.SimpleNamespace(name=name, tensor=tensor)
-        model.values[name] = val
+        self.values[name] = val
         initializers[name] = val
+
+    monkeypatch.setattr(Model, "make_initializer", fake_base_make_initializer)
 
     def make_layer(layer_id, layer):
         calls["layers"].append((layer_id, layer.tag, model.layernorm_attrs["first_layernorm"]))
@@ -130,7 +129,6 @@ def test_nanbeige_make_model_unrolls_loops_and_shares_weights(skip_loop_final_no
     model.is_layer = is_layer
     model.has_final_norm = has_final_norm
     model.has_lm_head = has_lm_head
-    model.make_initializer = make_initializer
     model.make_layer = make_layer
     model.make_layernorm = make_layernorm
     model.make_lm_head = make_lm_head
@@ -139,7 +137,7 @@ def test_nanbeige_make_model_unrolls_loops_and_shares_weights(skip_loop_final_no
 
     model.make_model("/fake/path")
 
-    # 2 physical layers x 2 loops = 4 logical layers.
+    assert model._loop_state is None
     assert [c[:2] for c in calls["layers"]] == [(0, "layer0"), (1, "layer1"), (2, "layer0"), (3, "layer1")]
     assert calls["lm_head"] == 1
 
