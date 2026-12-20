@@ -170,6 +170,41 @@ typedef int (*Qwen4PlaneDflashSelectReqFn)(void* stream, const void* candidates,
 typedef int (*Qwen4PlaneReplayStateUpdatesFn)(void* stream, const void* descs, int fast_count, int generic_count,
                                               int fast_blocks_per_descriptor, int kept_count);
 
+// Speculative-tree commit (optional exports "qwen4_plane_tree_gather_rows" and "qwen4_plane_tree_pool_index_keys"). A tree
+// verify step writes every per-row result (compact captures, QSA KV rows, drafter features) at its row; once the walk accepted
+// a root-to-leaf path, tree_gather_rows moves path[i] to row i so the accepted rows form the prefix the replay and the drafter
+// expect, and tree_pool_index_keys re-pools the QSA index-key blocks the path closed (a tree verify pools them in row order).
+#define QWEN4_PLANE_MAX_TREE_ROWS 32
+typedef struct Qwen4TreeRowsDesc {
+  void* base;            // row 0 of the first row set
+  uint64_t row_stride;   // bytes between consecutive rows of a set
+  uint64_t row_bytes;    // bytes of a row to move (a multiple of 4)
+  uint64_t set_count;    // independent row sets (for example KV heads), >= 1
+  uint64_t set_stride;   // bytes between row sets
+  uint32_t positional;   // 1: the rows of a set are positions, offset by the committed length the call passes (KV caches)
+  uint32_t reserved;
+} Qwen4TreeRowsDesc;
+// path: kept (1 .. QWEN4_PLANE_MAX_TREE_ROWS) host rows, path[0] = 0 and strictly increasing (topological rows), so the copies
+// run in ascending order and each reads a row none of them has written yet. Returns 0 or a cudaError_t.
+typedef int (*Qwen4PlaneTreeGatherRowsFn)(void* stream, const void* descs, int count, const int32_t* path, int kept,
+                                          int64_t row_offset);
+typedef struct Qwen4TreePoolDesc {
+  float* index_key;        // pooled index keys of the slot, [state_capacity, 128] float (shared by the banks)
+  const float* buffer;     // raw keys of the source bank's incomplete block, [aux rows, 128] float
+  const int32_t* lengths;  // source bank index lengths: committed blocks, buffered tokens
+  const float* raw_keys;   // compacted capture rows: raw keys of the accepted path, [capacity, 128] float
+  const float* knorm;      // key RMSNorm weight, [128] float
+  const float* cos;        // rotary tables, [positions, width] float
+  const float* sin;
+  int32_t width;           // rotary width (leading channels)
+  float epsilon;
+  int32_t state_capacity;
+  int32_t reserved;
+} Qwen4TreePoolDesc;
+// Pools, normalizes and rotates (the arithmetic of the target's indexer) every block that the first `kept` raw keys close after
+// the buffered tokens, writing index_key[committed + k]. Returns 0 or a cudaError_t.
+typedef int (*Qwen4PlaneTreePoolIndexKeysFn)(void* stream, const void* descs, int count, int kept);
+
 // Optional multi-GPU runtime helpers (loaded via dlsym / GetProcAddress without bumping QWEN4_PLANE_ABI_VERSION).
 typedef int (*Qwen4PlaneGetDeviceFn)(int* device);
 typedef int (*Qwen4PlaneGetDeviceCountFn)(int* count);

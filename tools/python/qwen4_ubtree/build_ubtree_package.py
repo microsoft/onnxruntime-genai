@@ -1,0 +1,353 @@
+"""Builds the Qwen4-35B-A3B UBTree ONNX package (speculative tree verification) from a DFlash2 package.
+
+  python build_ubtree_package.py --source /data/models/Qwen4-35B-A3B-ONNX/qmoe_int4_dflash2 \
+      --out /data/models/Qwen4-35B-A3B-ONNX/qmoe_int4_ubtree --drafter <UBTree checkpoint> \
+      --target /data/models/Qwen4-35B-A3B --tree-budget 7 --supertree-width 12
+
+The package keeps the target weights byte for byte (hard links) and changes
+
+- ``model_int8kv.onnx``: the target graph with ``tree_parent_ids`` wired to every GatedDeltaNet, CausalConvWithState and
+  QSA PackedSparseAttentionIndexer, and 8 compact capture rows (= verify rows) per step (make_tree_target.py);
+- ``ubtree.onnx`` (+ ``ubtree.onnx.data``): the UBTree drafter: the DFlash-2 backbone (causal in block, INT4
+  MatMulNBits prepacked in the SM80 layout) at block ``tree budget + 1`` (a causal block's first rows compute the same
+  lattice as the trained block 16, and a tree of ``budget`` nodes never reaches deeper), and the UBTree selector
+  lattice ``alpha_d * logit[cand] + lambda_d * (pred[prev] o proj(h_d)) . succ[cand]`` over the materialized factor
+  tables; its LM head is the source DFlash-2 drafter's INT4 copy of the target LM head (``--lm-head-bits 8`` shares
+  the target's INT8 one instead);
+- ``tree_qsa_constants.{txt,bin}``: the float32 QSA key norms and indexer rotary tables the runtime re-pools the index
+  blocks of an accepted path with;
+- ``weights_pool.txt``: also pools the LM head for the drafter session when it shares the target's;
+- ``genai_config.json``: ``model.dflash2`` points at ``ubtree.onnx`` with the tree keys (``tree_budget``,
+  ``supertree_width``, the drafted block, ``selector_top_k`` = K); every runtime profile serves one slot
+  (``max_batch_size`` 1) with one slot's share of the KV blocks.
+
+Run with the UBTree training environment (torch) and PYTHONPATH covering ~/git/ubtree, ~/git/ubtree/training and this
+folder's parent (for qwen4/graph_builder.py).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+import numpy as np
+import onnx
+import torch
+from onnx import helper, numpy_helper
+from safetensors import safe_open
+from safetensors.torch import save_file
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent))
+sys.path.insert(0, str(HERE.parent / "qwen4"))
+
+import make_tree_target  # noqa: E402
+
+REPLACED = {"model_int8kv.onnx", "dflash2.onnx", "dflash2.onnx.data", "genai_config.json", "weights_pool.txt", "README.md"}
+
+
+def link_unchanged(source: Path, out: Path) -> None:
+    for entry in sorted(source.iterdir()):
+        if entry.name in REPLACED or entry.name.startswith("."):
+            continue
+        target = out / entry.name
+        if target.exists():
+            target.unlink()
+        if entry.is_file():
+            os.link(entry, target)
+
+
+def write_tree_target(source: Path, out: Path, capacity: int) -> onnx.ModelProto:
+    model = onnx.load(source / "model_int8kv.onnx", load_external_data=False)
+    counts = make_tree_target.patch(model)
+    old = make_tree_target.set_capture_capacity(model, capacity)
+    onnx.save(model, out / "model_int8kv.onnx")
+    print(f"tree target: {dict(counts)}, capture rows {old} -> {capacity}")
+    return model
+
+
+def write_qsa_constants(source: Path, out: Path, target: onnx.ModelProto) -> None:
+    inits = {t.name: t for t in target.graph.initializer}
+    norms: dict[int, np.ndarray] = {}
+    epsilon = None
+    for node in target.graph.node:
+        if node.op_type != "PackedSparseAttentionIndexer":
+            continue
+        layer = int(node.name.split("layers.")[1].split("/")[0])
+        knorm = inits[node.input[3]]
+        if knorm.data_type != onnx.TensorProto.FLOAT:
+            raise ValueError(f"{node.input[3]}: expected a float32 key norm")
+        norms[layer] = numpy_helper.to_array(knorm).astype(np.float32).reshape(128)
+        epsilon = next(helper.get_attribute_value(a) for a in node.attribute if a.name == "epsilon")
+        cos_name, sin_name = node.input[4], node.input[5]
+    tables = []
+    for name in (cos_name, sin_name):
+        tensor = inits[name]
+        ext = {e.key: e.value for e in tensor.external_data}
+        if tensor.data_type != onnx.TensorProto.FLOAT:
+            raise ValueError(f"{name}: expected a float32 rotary table")
+        rows, width = tensor.dims
+        with open(source / ext["location"], "rb") as handle:
+            handle.seek(int(ext["offset"]))
+            tables.append(np.frombuffer(handle.read(int(ext["length"])), dtype=np.float32).reshape(rows, width))
+    lines = ["qwen4_tree_qsa_consts 1", "file tree_qsa_constants.bin", f"epsilon {epsilon:.9g}",
+             f"width {tables[0].shape[1]}", f"rows {tables[0].shape[0]}"]
+    with open(out / "tree_qsa_constants.bin", "wb") as handle:
+        offset = 0
+        for layer in sorted(norms):
+            handle.write(norms[layer].tobytes())
+            lines.append(f"knorm {layer} {offset}")
+            offset += norms[layer].nbytes
+        for label, table in zip(("cos", "sin"), tables):
+            handle.write(np.ascontiguousarray(table).tobytes())
+            lines.append(f"{label} {offset}")
+            offset += table.nbytes
+    (out / "tree_qsa_constants.txt").write_text("\n".join(lines) + "\n")
+    print(f"QSA constants: {len(norms)} key norms, rotary {tables[0].shape}")
+
+
+@torch.no_grad()
+def converted_drafter(drafter: Path, target: Path, workdir: Path, device: str,
+                      block: int | None = None) -> tuple[Path, np.ndarray, np.ndarray]:
+    """A DFlash-2-layout copy of the UBTree drafter: materialized factor tables as the selector codebooks.
+
+    ``block`` truncates the drafted block: the drafter attends causally within its block, so the first ``block`` rows
+    of a longer block compute the same lattice, and a tree of ``block - 1`` nodes never needs a deeper depth.
+    """
+    from qwen4.eval.replay_eval import load_draft
+
+    config = json.loads((drafter / "config.json").read_text())
+    dfl = config["dflash_config"]
+    selector = dfl["bigram_selector"]
+    draft = load_draft(str(drafter), torch.device(device))
+    index = json.loads((target / "model.safetensors.index.json").read_text())
+    key = next(k for k in index["weight_map"] if k.endswith("language_model.embed_tokens.weight"))
+    with safe_open(target / index["weight_map"][key], "pt") as handle:
+        embedding = handle.get_tensor(key).to(device, torch.bfloat16)
+    draft.bigram_selector.materialize_factor_cache(embedding)
+    factorizer = draft.bigram_selector.tied_token_factorizer
+    tables = {
+        "candidate_selector.predecessor_codebook": factorizer._predecessor_cache.to(torch.bfloat16).cpu().contiguous(),
+        "candidate_selector.successor_codebook": factorizer._successor_cache.to(torch.bfloat16).cpu().contiguous(),
+    }
+    alpha, lam = (t.float().cpu().numpy() for t in draft.bigram_selector.depth_scale_values())
+    weights = {}
+    with safe_open(drafter / "model.safetensors", "pt") as handle:
+        for name in handle.keys():  # noqa: SIM118
+            if name.startswith("bigram_selector."):
+                continue
+            weights[name] = handle.get_tensor(name)
+        weights["candidate_selector.hidden_projection.weight"] = handle.get_tensor("bigram_selector.hidden_projection.weight")
+    weights.update(tables)
+    out = workdir / "drafter"
+    out.mkdir(parents=True, exist_ok=True)
+    save_file(weights, str(out / "model.safetensors"))
+    converted = dict(config)
+    converted["dflash_config"] = {
+        **{k: v for k, v in dfl.items() if k != "bigram_selector"},
+        "selector_rank": int(selector["rank"]),
+        "selector_top_k": int(selector["candidate_k"]),
+    }
+    if block is not None:
+        trained = int(dfl.get("block_size", config.get("block_size", 8)))
+        if not 2 <= block <= trained:
+            raise ValueError(f"draft block {block} must lie in [2, {trained}] (the trained block)")
+        if not dfl.get("is_causal", config.get("is_causal", False)):
+            raise ValueError("only a drafter that is causal within its block can run a truncated block")
+        converted["dflash_config"]["block_size"] = block
+        if "block_size" in converted:
+            converted["block_size"] = block
+    (out / "config.json").write_text(json.dumps(converted, indent=1))
+    return out, alpha, lam
+
+
+def shared_locations(source: Path) -> dict[str, dict]:
+    """Locations (in the target's data file) of the tensors the drafter shares with the target."""
+    names = {"model.embed_tokens.weight", "model.embed_tokens.weight.row_scales", "lm_head.weight_t.qweight",
+             "lm_head.weight_t.scales"}
+    found = {}
+    for graph in ("model_int8kv.onnx", "dflash2.onnx"):
+        model = onnx.load(source / graph, load_external_data=False)
+        for tensor in model.graph.initializer:
+            if tensor.name in names and tensor.name not in found and tensor.external_data:
+                ext = {e.key: e.value for e in tensor.external_data}
+                found[tensor.name] = {"location": ext["location"], "offset": int(ext["offset"]),
+                                      "length": int(ext["length"]), "dtype": tensor.data_type, "dims": list(tensor.dims)}
+    missing = names - set(found)
+    if missing:
+        raise ValueError(f"shared tensors not found in {source}: {sorted(missing)}")
+    return found
+
+
+def add_depth_scales(model: onnx.ModelProto, alpha: np.ndarray, lam: np.ndarray, block: int) -> None:
+    """draft_scores = alpha_d * unary + lambda_d * pair (the DFlash-2 graph adds them unscaled)."""
+    graph = model.graph
+    node = next(n for n in graph.node if n.name == "/dflash2/selector/scores")
+    pair, unary = node.input
+    depths = block - 1
+    alpha, lam = alpha[:depths], lam[:depths]
+    graph.initializer.extend([
+        numpy_helper.from_array(alpha.astype(np.float32).reshape(1, depths, 1, 1), "ubtree.depth_alpha"),
+        numpy_helper.from_array(lam.astype(np.float32).reshape(1, depths, 1, 1), "ubtree.depth_lambda"),
+    ])
+    index = list(graph.node).index(node)
+    graph.node.insert(index, helper.make_node("Mul", [unary, "ubtree.depth_alpha"], ["/ubtree/unary_scaled"],
+                                              name="/ubtree/unary_scale"))
+    graph.node.insert(index + 1, helper.make_node("Mul", [pair, "ubtree.depth_lambda"], ["/ubtree/pair_scaled"],
+                                                  name="/ubtree/pair_scale"))
+    node.input[0] = "/ubtree/pair_scaled"
+    node.input[1] = "/ubtree/unary_scaled"
+
+
+def use_source_int4_lm_head(model: onnx.ModelProto, source: Path, out: Path) -> None:
+    """Points the drafter's LM head at the source DFlash-2 drafter's INT4 copy of the target LM head (appended to
+    ubtree.onnx.data): the UBTree drafter scores with the same frozen target LM head, and the INT4 GEMV is cheaper
+    per draft than the target's INT8 one."""
+    names = ("dflash2.lm_head.int4.qweight", "dflash2.lm_head.int4.scales")
+    src = onnx.load(source / "dflash2.onnx", load_external_data=False)
+    found = {t.name: t for t in src.graph.initializer if t.name in names}
+    if set(found) != set(names):
+        raise ValueError(f"{source / 'dflash2.onnx'} has no INT4 LM head ({names})")
+    node = next(n for n in model.graph.node if n.name == "/lm_head/MatMul")
+    old_inputs = set(node.input[1:3])
+    data = out / "ubtree.onnx.data"
+    with open(data, "ab") as sink:
+        for name in names:
+            tensor = found[name]
+            ext = {e.key: e.value for e in tensor.external_data}
+            with open(source / ext["location"], "rb") as handle:
+                handle.seek(int(ext["offset"]))
+                payload = handle.read(int(ext["length"]))
+            sink.write(b"\0" * (-sink.tell() % 4096))
+            offset = sink.tell()
+            sink.write(payload)
+            copy = onnx.TensorProto()
+            copy.CopyFrom(tensor)
+            del copy.external_data[:]
+            for key, value in (("location", "ubtree.onnx.data"), ("offset", str(offset)), ("length", str(len(payload)))):
+                entry = copy.external_data.add()
+                entry.key, entry.value = key, value
+            model.graph.initializer.append(copy)
+    node.input[1], node.input[2] = names
+    for attr in node.attribute:
+        if attr.name == "bits":
+            attr.i = 4
+    keep = [t for t in model.graph.initializer if t.name not in old_inputs]
+    del model.graph.initializer[:]
+    model.graph.initializer.extend(keep)
+
+
+def write_drafter(source: Path, out: Path, converted: Path, alpha: np.ndarray, lam: np.ndarray,
+                  lm_head_bits: int = 4) -> dict:
+    import build_package
+    import graph_builder as gb
+
+    arch = gb.DFlashArchSpec.from_hf_dir(converted)
+    rows = onnx.load(source / "dflash2.onnx", load_external_data=False)
+    draft_rows = next(int(t.dims[0]) for t in rows.graph.initializer if t.name == "dflash2.cos_cache")
+    with tempfile.TemporaryDirectory(dir=out) as staging:
+        staging = Path(staging)
+        gb.build_dflash2_from_hf(converted, staging, shared_locations(source), build_package.fast_quant_prepack_batch,
+                                 max_position=draft_rows, dflash_arch=arch)
+        model = onnx.load(staging / "dflash2.onnx", load_external_data=False)
+        add_depth_scales(model, alpha, lam, arch.block_size)
+        for tensor in model.graph.initializer:
+            for entry in tensor.external_data:
+                if entry.key == "location" and entry.value == "dflash2.onnx.data":
+                    entry.value = "ubtree.onnx.data"
+        shutil.move(str(staging / "dflash2.onnx.data"), out / "ubtree.onnx.data")
+        if lm_head_bits == 4:
+            use_source_int4_lm_head(model, source, out)
+        onnx.save(model, out / "ubtree.onnx")
+    print(f"drafter: block {arch.block_size}, K {arch.selector_top_k}, causal {arch.is_causal}, rows {draft_rows}, "
+          f"LM head INT{lm_head_bits}")
+    return {"block_size": arch.block_size, "selector_top_k": arch.selector_top_k}
+
+
+def write_weights_pool(source: Path, out: Path, share_lm_head: bool) -> None:
+    lines = (source / "weights_pool.txt").read_text().splitlines()
+    pool_of = {line.split()[2]: line.split()[3] for line in lines if line.startswith("session target ")}
+    extra = []
+    if share_lm_head and "lm_head.weight_t.qweight" in pool_of and not any(
+            line.startswith("session dflash2 lm_head.weight_t.qweight") for line in lines):
+        extra.append(f"session dflash2 lm_head.weight_t.qweight {pool_of['lm_head.weight_t.qweight']}")
+    (out / "weights_pool.txt").write_text("\n".join(lines + extra) + "\n")
+
+
+def write_config(source: Path, out: Path, drafter: dict, args: argparse.Namespace) -> None:
+    config = json.loads((source / "genai_config.json").read_text())
+    dflash = config["model"]["dflash2"]
+    dflash["filename"] = "ubtree.onnx"
+    dflash["block_size"] = drafter["block_size"]
+    dflash["num_draft_tokens"] = drafter["block_size"] - 1
+    dflash["selector_top_k"] = drafter["selector_top_k"]
+    dflash["tree_budget"] = args.tree_budget
+    dflash["supertree_width"] = args.supertree_width
+    dflash["tree_depth_bonus"] = 0.0
+    # Sampled turns verify a deterministic tree by sampling the target and following the matching child: at these
+    # budgets it accepts at least as much as the hybrid (sampled-tail) tree (paired TF-EAL at T=1).
+    dflash["sampled_proposal"] = args.sampled_proposal
+    if args.tail_temperature is not None:
+        dflash["tree_tail_temperature"] = args.tail_temperature
+    config.setdefault("speculative", {})["max_draft_tokens"] = args.tree_budget
+    # Tree verification serves one request slot: no runtime profile may raise the batch. A single slot owns every KV
+    # block, so a profile's pool is cut to one slot's share; otherwise the slot's capacity (and with it the QSA
+    # indexer's selection over the compressed index keys) would grow by the batch factor.
+    base_blocks = config.get("engine", {}).get("dynamic_batching", {}).get("num_blocks")
+    for section in [config] + [p.get("overlay", {}) for p in config.get("runtime_profiles", [])]:
+        batching = section.get("engine", {}).get("dynamic_batching")
+        if batching is None or "max_batch_size" not in batching:
+            continue
+        batch = int(batching["max_batch_size"])
+        if batch > 1 and "num_blocks" in batching:
+            share = -(-int(batching["num_blocks"]) // batch) + 1
+            batching["num_blocks"] = max(share, int(base_blocks)) if base_blocks else share
+        batching["max_batch_size"] = 1
+    (out / "genai_config.json").write_text(json.dumps(config, indent=2) + "\n")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--source", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--drafter", type=Path, required=True)
+    parser.add_argument("--target", type=Path, default=Path("/data/models/Qwen4-35B-A3B"))
+    parser.add_argument("--tree-budget", type=int, default=7, help="tree nodes per step (verify rows - 1)")
+    parser.add_argument("--supertree-width", type=int, default=12)
+    parser.add_argument("--sampled-proposal", choices=("greedy_path", "lattice"), default="greedy_path",
+                        help="sampled turns: deterministic tree (greedy_path) or hybrid sampled-tail tree (lattice)")
+    parser.add_argument("--tail-temperature", type=float, default=None, help="hybrid tree tail temperature factor")
+    parser.add_argument("--lm-head-bits", type=int, choices=(4, 8), default=4,
+                        help="drafter LM head: 4 = the source DFlash-2 drafter's INT4 copy, 8 = share the target's INT8")
+    parser.add_argument("--draft-block", type=int, default=None,
+                        help="drafted block (default: tree budget + 1, capped at the trained block)")
+    parser.add_argument("--device", default="cuda")
+    parser.add_argument("--readme", type=Path, default=None, help="README.md to place in the package")
+    args = parser.parse_args()
+    args.out.mkdir(parents=True, exist_ok=True)
+    link_unchanged(args.source, args.out)
+    target = write_tree_target(args.source, args.out, args.tree_budget + 1)
+    write_qsa_constants(args.source, args.out, target)
+    with tempfile.TemporaryDirectory(dir=args.out) as work:
+        trained = json.loads((args.drafter / "config.json").read_text())
+        trained_block = int(trained["dflash_config"].get("block_size", trained.get("block_size", 8)))
+        block = args.draft_block or min(args.tree_budget + 1, trained_block)
+        if block - 1 < args.tree_budget:
+            print(f"note: draft block {block} limits tree depth to {block - 1} (budget {args.tree_budget})")
+        converted, alpha, lam = converted_drafter(args.drafter, args.target, Path(work), args.device, block)
+        drafter = write_drafter(args.source, args.out, converted, alpha, lam, args.lm_head_bits)
+    write_weights_pool(args.source, args.out, share_lm_head=args.lm_head_bits == 8)
+    write_config(args.source, args.out, drafter, args)
+    if args.readme is not None:
+        shutil.copy(args.readme, args.out / "README.md")
+    print(f"wrote {args.out}")
+
+
+if __name__ == "__main__":
+    main()

@@ -115,6 +115,15 @@ size_t EffectiveUbTreeDraftCap(const Config& config, size_t batch_size, int64_t 
 bool IsAdaptiveUbTreeStep(const Config::Model::Dflash2& config, size_t request_count, size_t steady_verify_tokens,
                           size_t tokens_per_request) noexcept;
 
+// Recursive rejection over one tree node's children (SpecInfer): child i, proposed from children_q[i], is accepted
+// with min(1, p(x_i) / q_i(x_i)); otherwise p becomes norm(max(0, p - q_i)) and the next child is tested. Returns the
+// accepted child's token (`accepted_child` = its index) or, after rejecting every child, a draw from the final
+// residual (`accepted_child` = -1); either way the token is distributed as the target p. `uniform` draws in [0, 1).
+int32_t VerifyTreeNodeChildren(std::span<const int32_t> target_ids, std::span<const float> target_probs,
+                               std::span<const int32_t> child_tokens,
+                               std::span<const TargetTokenSelection* const> children_q,
+                               const std::function<float()>& uniform, int& accepted_child);
+
 void SampleUbTreeProposal(const BlockDrafterLattice& lattice, int32_t anchor_token, size_t budget,
                           size_t supertree_width, float depth_bonus,
                           float temperature, int top_k, float top_p,
@@ -226,7 +235,8 @@ struct BlockDrafter {
   // Window from which a new or released request may join at a non-zero position; 0 when every
   // request must ingest its context from position 0 (full-attention and DSpark drafters).
   size_t RejoinContextWindow() const noexcept {
-    return (config_.is_dspark || config_.is_ubtree) ? 0 : context_window_;
+    // A full-attention UBTree drafter needs the whole context; a windowed one (a DFlash 2 backbone) rejoins from its window.
+    return (config_.is_dspark || (config_.is_ubtree && config_.sliding_window <= 0)) ? 0 : context_window_;
   }
 
   static size_t PrefixCheckpointBytes(const Config& config, size_t paged_block_size,

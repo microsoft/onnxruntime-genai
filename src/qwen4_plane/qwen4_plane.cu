@@ -4272,3 +4272,106 @@ extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_replay_state_updates_batched(
 static_assert(
     std::is_same<decltype(&qwen4_plane_replay_state_updates_batched), Qwen4PlaneReplayStateUpdatesBatchedFn>::value,
     "qwen4_plane_replay_state_updates_batched must match Qwen4PlaneReplayStateUpdatesBatchedFn");
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Speculative-tree commit
+// ---------------------------------------------------------------------------------------------------------------------
+namespace {
+
+struct TreePathParams {
+  int32_t rows[QWEN4_PLANE_MAX_TREE_ROWS];
+  int32_t kept;
+  int64_t row_offset;
+};
+
+// One thread block per (descriptor, row set): moves row path[i] to row i for i = 1 .. kept - 1 in ascending order. Rows of a
+// path increase, so no copy reads a row an earlier copy wrote.
+__global__ void k_tree_gather_rows(const Qwen4TreeRowsDesc* __restrict__ descs, TreePathParams path) {
+  const Qwen4TreeRowsDesc descriptor = descs[blockIdx.x];
+  if (blockIdx.y >= descriptor.set_count) return;
+  unsigned char* set_base = static_cast<unsigned char*>(descriptor.base) + blockIdx.y * descriptor.set_stride;
+  const int64_t offset = descriptor.positional ? path.row_offset : 0;
+  const uint64_t words = descriptor.row_bytes / 4;
+  for (int i = 1; i < path.kept; ++i) {
+    const int source_row = path.rows[i];
+    if (source_row != i) {
+      const uint32_t* source =
+          reinterpret_cast<const uint32_t*>(set_base + static_cast<uint64_t>(offset + source_row) * descriptor.row_stride);
+      uint32_t* destination = reinterpret_cast<uint32_t*>(set_base + static_cast<uint64_t>(offset + i) * descriptor.row_stride);
+      for (uint64_t w = threadIdx.x; w < words; w += blockDim.x) destination[w] = source[w];
+    }
+    __syncthreads();
+  }
+}
+
+// One thread block of 128 threads (one per channel) per (descriptor, closed block): the arithmetic of the target indexer's
+// QsaUpdateStateKernel (float mean, RMSNorm with a 128-thread tree reduction, leading split-half rotary at the block start).
+__global__ void __launch_bounds__(128) k_tree_pool_index_keys(const Qwen4TreePoolDesc* __restrict__ descs, int kept) {
+  const Qwen4TreePoolDesc d = descs[blockIdx.x];
+  __shared__ float s_reduce[128];
+  __shared__ float s_pooled[128];
+  const int c = threadIdx.x;
+  const int committed = d.lengths[0];
+  const int buffered = d.lengths[1];
+  const int k = blockIdx.y;
+  if (k >= (buffered + kept) / 4 || committed + k >= d.state_capacity) return;
+  float sum = 0.0f;
+  for (int t = 0; t < 4; ++t) {
+    const int v = k * 4 + t;
+    sum += v < buffered ? d.buffer[v * 128 + c] : d.raw_keys[(v - buffered) * 128 + c];
+  }
+  const float p = sum / 4.0f;
+  s_reduce[c] = p * p;
+  __syncthreads();
+  for (int stride = 64; stride > 0; stride >>= 1) {
+    if (c < stride) s_reduce[c] += s_reduce[c + stride];
+    __syncthreads();
+  }
+  const float inverse_rms = rsqrtf(s_reduce[0] / 128.0f + d.epsilon);
+  s_pooled[c] = p * inverse_rms * d.knorm[c];
+  __syncthreads();
+  const int entry = committed + k;
+  const size_t row = static_cast<size_t>(entry) * 4 * d.width;
+  float result = s_pooled[c];
+  if (c < d.width) {
+    const int half = d.width / 2;
+    const float paired = c < half ? -s_pooled[c + half] : s_pooled[c - half];
+    result = s_pooled[c] * d.cos[row + c] + paired * d.sin[row + c];
+  }
+  d.index_key[static_cast<size_t>(entry) * 128 + c] = result;
+}
+
+}  // namespace
+
+extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_tree_gather_rows(void* stream, const void* descs, int count, const int32_t* path,
+                                                              int kept, int64_t row_offset) {
+  if (!descs || !path || count < 0 || kept < 1 || kept > QWEN4_PLANE_MAX_TREE_ROWS || row_offset < 0 || path[0] != 0)
+    return static_cast<int>(cudaErrorInvalidValue);
+  TreePathParams params{};
+  for (int i = 0; i < kept; ++i) {
+    if (i > 0 && path[i] <= path[i - 1]) return static_cast<int>(cudaErrorInvalidValue);
+    params.rows[i] = path[i];
+  }
+  params.kept = kept;
+  params.row_offset = row_offset;
+  if (kept == 1 || count == 0) return 0;
+  BeginLaunch();
+  // Up to 4 row sets per descriptor (the QSA KV caches have 2 heads); a descriptor with more sets is refused by the host.
+  k_tree_gather_rows<<<dim3(static_cast<unsigned>(count), 4), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+      static_cast<const Qwen4TreeRowsDesc*>(descs), params);
+  return LaunchStatus();
+}
+static_assert(std::is_same<decltype(&qwen4_plane_tree_gather_rows), Qwen4PlaneTreeGatherRowsFn>::value,
+              "qwen4_plane_tree_gather_rows must match Qwen4PlaneTreeGatherRowsFn");
+
+extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_tree_pool_index_keys(void* stream, const void* descs, int count, int kept) {
+  if (!descs || count < 0 || kept < 1 || kept > QWEN4_PLANE_MAX_TREE_ROWS) return static_cast<int>(cudaErrorInvalidValue);
+  if (count == 0) return 0;
+  BeginLaunch();
+  // At most (3 + kept) / 4 blocks close: three buffered tokens plus the path.
+  k_tree_pool_index_keys<<<dim3(static_cast<unsigned>(count), static_cast<unsigned>((3 + kept) / 4)), 128, 0,
+                           static_cast<cudaStream_t>(stream)>>>(static_cast<const Qwen4TreePoolDesc*>(descs), kept);
+  return LaunchStatus();
+}
+static_assert(std::is_same<decltype(&qwen4_plane_tree_pool_index_keys), Qwen4PlaneTreePoolIndexKeysFn>::value,
+              "qwen4_plane_tree_pool_index_keys must match Qwen4PlaneTreePoolIndexKeysFn");

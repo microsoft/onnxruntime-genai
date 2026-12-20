@@ -1811,6 +1811,26 @@ Request::ExternalDraftVerification Request::VerifyExternalSampledDraftRow(
   return out;
 }
 
+void Request::ExternalTargetDistribution(std::span<const float> logits, std::vector<int32_t>& indices,
+                                         std::vector<float>& probs) {
+  if (turn_policy_.IsGreedy() || !IsExecuting(status_) ||
+      logits.size() != static_cast<size_t>(params_->config.model.vocab_size)) {
+    throw std::logic_error("An external target distribution requires an active sampled turn and one vocabulary-sized logits row.");
+  }
+  SampledCategorical distribution;
+  ComputeSampledCategorical(logits, turn_policy_.top_k, turn_policy_.top_p, turn_policy_.temperature, distribution);
+  indices.assign(distribution.indices.begin(), distribution.indices.end());
+  probs.assign(distribution.probs.begin(), distribution.probs.end());
+}
+
+float Request::SampleExternalUniform() {
+  if (turn_policy_.IsGreedy() || !IsExecuting(status_)) {
+    throw std::logic_error("External uniform draws require an active sampled turn.");
+  }
+  std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
+  return uniform(rng_);
+}
+
 RequestStepResult Request::CommitExternalTokens(std::span<const int32_t> tokens) {
   if (tokens.empty() || tokens.size() > kMaxGeneratedTokensPerStep) {
     throw std::logic_error("An executor must commit between one and the per-step maximum of tokens.");

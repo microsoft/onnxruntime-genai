@@ -160,6 +160,8 @@ struct Qwen4Plane {
   Qwen4PlaneDflashSelectFn dflash_select{};
   Qwen4PlaneDflashSelectReqFn dflash_select_req{};
   Qwen4PlaneReplayStateUpdatesFn replay_state_updates{};
+  Qwen4PlaneTreeGatherRowsFn tree_gather_rows{};
+  Qwen4PlaneTreePoolIndexKeysFn tree_pool_index_keys{};
   Qwen4PlaneGetDeviceFn get_device{};
   Qwen4PlaneGetDeviceCountFn get_device_count{};
   Qwen4PlaneGetDeviceInfoFn get_device_info{};
@@ -606,6 +608,9 @@ struct Qwen4PleTable {
   int ReleaseMappings() noexcept;
   Qwen4Plane& plane_;
   std::vector<Mapping> mappings_;
+  // ORT_QWEN4_DEVICE_PLE=1: device copies of the shards (the gather kernels read VRAM instead of mapped host memory, for
+  // drivers that cannot register the mapping and would otherwise stage every lookup through the host).
+  std::vector<void*> device_shards_;
 };
 
 }  // namespace Generators

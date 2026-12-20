@@ -837,6 +837,59 @@ void SampleUbTreeProposal(const BlockDrafterLattice& lattice, int32_t anchor_tok
   }
 }
 
+int32_t VerifyTreeNodeChildren(std::span<const int32_t> target_ids, std::span<const float> target_probs,
+                               std::span<const int32_t> child_tokens,
+                               std::span<const TargetTokenSelection* const> children_q,
+                               const std::function<float()>& uniform, int& accepted_child) {
+  if (target_ids.empty() || target_ids.size() != target_probs.size() || child_tokens.size() != children_q.size()) {
+    throw std::invalid_argument("Tree node verification needs a target distribution and one proposal per child.");
+  }
+  const auto q_of = [](const TargetTokenSelection& q, int32_t token) {
+    float mass = 0.0f;
+    for (size_t i = 0; i < q.indices.size(); ++i) {
+      if (q.indices[i] == token) mass += q.probs[i];
+    }
+    return mass;
+  };
+  std::vector<int32_t> ids(target_ids.begin(), target_ids.end());
+  std::vector<float> p(target_probs.begin(), target_probs.end());
+  std::vector<float> residual(p.size());
+  accepted_child = -1;
+  for (size_t c = 0; c < child_tokens.size(); ++c) {
+    const TargetTokenSelection& q = *children_q[c];
+    const int32_t x = child_tokens[c];
+    const float q_x = q_of(q, x);
+    float p_x = 0.0f;
+    for (size_t i = 0; i < ids.size(); ++i) {
+      if (ids[i] == x) p_x += p[i];
+    }
+    if (q_x > 0.0f && uniform() < std::min(1.0f, p_x / q_x)) {
+      accepted_child = static_cast<int>(c);
+      return x;
+    }
+    float total = 0.0f;
+    for (size_t i = 0; i < ids.size(); ++i) {
+      residual[i] = std::max(0.0f, p[i] - q_of(q, ids[i]));
+      total += residual[i];
+    }
+    // p == q (up to rounding) leaves no residual: a rejection then has probability zero, so keep p.
+    if (!(total > 0.0f)) continue;
+    for (size_t i = 0; i < ids.size(); ++i) p[i] = residual[i] / total;
+  }
+  float total = 0.0f;
+  for (const float mass : p) total += mass;
+  const float u = uniform() * total;
+  float cumulative = 0.0f;
+  size_t last = 0;
+  for (size_t i = 0; i < ids.size(); ++i) {
+    if (!(p[i] > 0.0f)) continue;
+    last = i;
+    cumulative += p[i];
+    if (u < cumulative) return ids[i];
+  }
+  return ids[last];
+}
+
 size_t BlockDrafterDraftWidth(size_t capability_limit, size_t configured_limit,
                               size_t sequence_length_after_step, size_t sequence_limit,
                               size_t remaining_turn_tokens_after_step) {

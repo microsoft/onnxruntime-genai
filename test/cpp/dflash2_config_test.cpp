@@ -7,8 +7,10 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <optional>
 #include <random>
 #include <sstream>
@@ -4920,6 +4922,42 @@ TEST(Dflash2ConfigTest, ParsesAdaptiveUbTreeOptions) {
   EXPECT_THROW(OverlayConfig(too_wide, R"({"model": {"ubtree": {"tree_budget": 7, "adaptive_tree_budget": 7,
                                                                  "adaptive_tree_cost_ratio": 1.2}}})"),
                std::runtime_error);
+}
+
+TEST(Dflash2ConfigTest, VerifyTreeNodeChildrenPreservesTargetDistribution) {
+  // A hybrid node: two deterministic children (point masses on 10 and 12) and a sampled child from a tail over
+  // {11, 13, 14}; the emitted token must follow p = {0.35, 0.30, 0.25, 0.10} over {10, 11, 12, 13} whichever child
+  // (or residual) produced it. Token 14 lies outside p's support.
+  const std::vector<int32_t> p_ids{10, 11, 12, 13};
+  const std::vector<float> p_probs{0.35f, 0.30f, 0.25f, 0.10f};
+  const TargetTokenSelection det_a{-1, {10}, {1.0f}};
+  const TargetTokenSelection det_b{-1, {12}, {1.0f}};
+  const TargetTokenSelection tail{-1, {11, 13, 14}, {0.2f, 0.5f, 0.3f}};
+  std::mt19937 rng(7);
+  std::uniform_real_distribution<float> unit(0.0f, 1.0f);
+  const std::function<float()> uniform = [&]() { return unit(rng); };
+  constexpr int kTrials = 200000;
+  std::map<int32_t, int> counts;
+  int accepted = 0;
+  for (int trial = 0; trial < kTrials; ++trial) {
+    std::vector<int32_t> tokens{10, 12, 0};
+    tokens[2] = tail.indices[std::discrete_distribution<size_t>(tail.probs.begin(), tail.probs.end())(rng)];
+    const std::vector<const TargetTokenSelection*> proposals{&det_a, &det_b, &tail};
+    int child = -1;
+    const int32_t token = VerifyTreeNodeChildren(p_ids, p_probs, tokens, proposals, uniform, child);
+    if (child >= 0) {
+      EXPECT_EQ(token, tokens[static_cast<size_t>(child)]);
+      ++accepted;
+    }
+    ++counts[token];
+  }
+  EXPECT_EQ(counts.count(14), 0u);
+  for (size_t i = 0; i < p_ids.size(); ++i) {
+    EXPECT_NEAR(static_cast<double>(counts[p_ids[i]]) / kTrials, p_probs[i], 0.005) << "token " << p_ids[i];
+  }
+  // 0.35 + 0.25 from the point masses, then the sampled tail child against the residual {11: 0.75, 13: 0.25}:
+  // sum_x min(p_res(x), q(x)) = min(0.75, 0.2) + min(0.25, 0.5) = 0.45 of the remaining 0.40.
+  EXPECT_NEAR(static_cast<double>(accepted) / kTrials, 0.60 + 0.40 * 0.45, 0.005);
 }
 
 TEST(Dflash2ConfigTest, SampleUbTreeProposalAndResidualVerificationPreserveTargetDistribution) {

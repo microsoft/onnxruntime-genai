@@ -44,6 +44,22 @@ On Qwen3.8-27B with temperature 1.0, top-k 20 and top-p 0.95 (MMLU-Pro, 800 prom
 
 These measurements motivate the default `sampled_proposal` policy. See the [Engine guide](../../../../../docs/paged_attention_engine.md) for the general proposal and verification contracts.
 
+## UBTree tree verification
+
+A `qwen4_graph` package whose target graph has the int32 `tree_parent_ids` input (wired to every GatedDeltaNet,
+CausalConvWithState and QSA PackedSparseAttentionIndexer node, `tools/python/qwen4_ubtree/make_tree_target.py`) and
+whose `model.dflash2` drafter has a `tree_budget` verifies a token tree instead of a chain: the UBTree drafter's
+candidate lattice becomes a pruned tree of `tree_budget` nodes (`supertree_width` beams per depth, at most
+`verify rows - 1`), the target verifies it in one step (row 0 the pending token, parents in `tree_parent_ids`, row
+depth added to the position), the host walks it (greedy: the argmax; sampled: the target's sample, following the
+matching child, or with `sampled_proposal` `lattice` a hybrid tree checked by recursive rejection), and the plane copies
+the accepted path's captured rows, QSA KV rows and re-pooled index keys into place before replaying the kept state
+updates. `tools/python/qwen4_ubtree/build_ubtree_package.py` builds such a package from a DFlash2 package.
+
+- Tree verification serves one request slot (every `max_batch_size` is 1).
+- `ORT_QWEN4_TREE_PROFILE=1` prints the host time of the tree phases (draft, enqueue, wait, commit) at every reset;
+  `2` also reports slow drafter runs.
+
 ## Static backend that selects its own tokens
 
 The `qwen4_graph` model type (Qwen3.8-Flash CUDA-graph decode with a built-in multi-token-prediction loop: an MTP head
@@ -139,6 +155,8 @@ token. The device holds `model.qwen4_graph.max_batch_size` slots (default 1), on
   of `0` disables any of them.
 - On Windows, automatic PLE pinning retries with staged reads if CUDA cannot register or map the PLE table for device
   access. An explicit `ORT_QWEN4_PIN_PLE=1` still requires pinning; use `0` to choose staged reads explicitly.
+- `ORT_QWEN4_DEVICE_PLE=1` copies the PLE table into VRAM (11.5 GB for Qwen4-35B-A3B), for hosts whose driver cannot
+  register it for zero-copy reads: the staged fallback gathers every lookup on the host and synchronizes per row.
 - The slot count is an integer in 1..8 (`Config::Model::Qwen4Graph::kMaxBatchSize`): the JSON parser rejects any other
   `max_batch_size` and names the key and the value, and the other settings that can choose the count
   (`engine.dynamic_batching.max_batch_size`, `search.batch_size`) are held to the same range at model creation instead

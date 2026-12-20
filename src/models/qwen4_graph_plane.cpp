@@ -248,6 +248,8 @@ Qwen4Plane::Qwen4Plane(const std::filesystem::path& path) {
     load_opt(dflash_select, "dflash_select");
     load_opt(dflash_select_req, "dflash_select_req");
     load_opt(replay_state_updates, "replay_state_updates");
+    load_opt(tree_gather_rows, "tree_gather_rows");
+    load_opt(tree_pool_index_keys, "tree_pool_index_keys");
     load_opt(get_device, "get_device");
     load_opt(get_device_count, "get_device_count");
     load_opt(get_device_info, "get_device_info");
@@ -389,6 +391,8 @@ Qwen4Plane::Qwen4Plane(const std::filesystem::path& path) {
     load_opt(dflash_select, "dflash_select");
     load_opt(dflash_select_req, "dflash_select_req");
     load_opt(replay_state_updates, "replay_state_updates");
+    load_opt(tree_gather_rows, "tree_gather_rows");
+    load_opt(tree_pool_index_keys, "tree_pool_index_keys");
     load_opt(get_device, "get_device");
     load_opt(get_device_count, "get_device_count");
     load_opt(get_device_info, "get_device_info");
@@ -2158,6 +2162,21 @@ Qwen4PleTable::Qwen4PleTable(Qwen4Plane& plane, const std::filesystem::path& tab
       }
       (void)madvise(base, map_len, MADV_WILLNEED);
       mappings_.push_back(Mapping{base, map_len, nullptr});
+      if (GetQwen4Env("DEVICE_PLE") == "1") {
+        // A device copy of the shard: the gather kernel reads VRAM.
+        void* device_rows = nullptr;
+        if (const int error = plane.device_alloc(&device_rows, bytes); error != 0)
+          throw std::runtime_error("qwen4_graph: cudaMalloc(PLE shard): " + std::string(plane.error_string(error)));
+        device_shards_.push_back(device_rows);
+        if (const int error = plane.memcpy_h2d(device_rows, rows, bytes, nullptr); error != 0)
+          throw std::runtime_error("qwen4_graph: copy of the PLE shard: " + std::string(plane.error_string(error)));
+        if (const int error = plane.stream_sync(nullptr); error != 0)
+          throw std::runtime_error("qwen4_graph: copy of the PLE shard: " + std::string(plane.error_string(error)));
+        params.shard_ptr[i] = static_cast<const unsigned char*>(device_rows);
+        first_row += shard.rows;
+        params.shard_end[i] = first_row;
+        continue;
+      }
       // cudaHostRegisterMapped | cudaHostRegisterReadOnly: the gather kernel reads the table zero-copy over PCIe.
       if (const int error = plane.host_register(rows, bytes, 2 | 8); error != 0)
         throw PlePinError("cudaHostRegister(PLE shard): " + std::string(plane.error_string(error)));
@@ -2184,6 +2203,11 @@ Qwen4PleTable::Qwen4PleTable(Qwen4Plane& plane, const std::filesystem::path& tab
 #if !defined(QWEN4_GRAPH_NO_POSIX)
 int Qwen4PleTable::ReleaseMappings() noexcept {
   int first_error = 0;
+  for (void* device_rows : device_shards_) {
+    const int error = plane_.device_free(device_rows);
+    if (first_error == 0) first_error = error;
+  }
+  device_shards_.clear();
   for (const auto& mapping : mappings_) {
     const int error = mapping.registered ? plane_.host_unregister(mapping.registered) : 0;
     if (first_error == 0) first_error = error;

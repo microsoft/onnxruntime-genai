@@ -39,6 +39,8 @@ struct Qwen4DraftProposalError : std::runtime_error {
 // runtime binds each state output to the device buffer of the matching input (in place), otherwise the update is lost.
 // Other fold inputs: fold.ctx_a (prefixes) and fold.ptrs (result ring address, ring size); output fold.tail_done is head_c.
 inline constexpr const char* kQwen4FoldCtl = "fold.ctl";
+// Speculative-tree verification input of a tree-capable target (int32 [batch * rows]; -2 marks a linear request).
+inline constexpr const char* kQwen4TreeParentIds = "tree_parent_ids";
 inline constexpr const char* kQwen4FoldCtxCommit = "fold.ctx_commit";
 inline constexpr const char* kQwen4FoldCtxA = "fold.ctx_a";
 inline constexpr const char* kQwen4FoldPtrs = "fold.ptrs";
@@ -145,10 +147,22 @@ class Qwen4DecodeDevice {
   using DraftVerifier = std::function<SampledDraftVerification(
       std::span<const float> logits, int32_t draft_token,
       std::span<const int32_t> draft_indices, std::span<const float> draft_probs)>;
+  // The turn's sampled target distribution of one logits row (after temperature, top-k and top-p): sparse ids and
+  // probabilities summing to one.
+  using TargetDistribution = std::function<void(std::span<const float> logits, std::vector<int32_t>& indices,
+                                                std::vector<float>& probs)>;
+  // A uniform draw in [0, 1) from the turn's sampling generator.
+  using UniformSampler = std::function<float()>;
   struct SampledDraftCallbacks {
     LatticeDraftSampler sample_lattice;
     DistributionDraftSampler sample_distribution;
     DraftVerifier verify_draft;
+    // Tree verification (recursive rejection over a node's children) needs the target distribution itself.
+    TargetDistribution target_distribution;
+    UniformSampler uniform;
+    float temperature{1.0f};
+    int top_k{0};
+    float top_p{1.0f};
     explicit operator bool() const noexcept { return static_cast<bool>(verify_draft); }
   };
   virtual ~Qwen4DecodeDevice() = default;
