@@ -319,6 +319,12 @@ DeviceInterface* AppendWithoutLifetime(OrtSessionOptions& session_options,
 
 }  // namespace
 
+BudgetProvider OpenBudgetProvider(const std::string& provider) {
+  if (provider == "AMDGPU")
+    return AMDGPUExecutionProvider::OpenBudgetProvider();
+  throw std::runtime_error("No model allocator adapter registered for " + provider);
+}
+
 DeviceInterface* SetProviderSessionOptions(OrtSessionOptions& session_options,
                                            const std::vector<std::string>& providers,
                                            const std::vector<Config::ProviderOptions>& provider_options_list,

@@ -64,6 +64,7 @@
 #include "qwen4_graph_plane.h"
 #include "qwen_vl_model.h"
 #include "ep/amdgpu/interface.h"
+#include "ep/amdgpu/session_options.h"
 #include "ep/dml/interface.h"
 #include "ep/openvino/interface.h"
 #include "ep/qnn/interface.h"
@@ -1226,11 +1227,14 @@ std::vector<const char*> SessionInfo::GetOutputSymbolicShape(const std::string& 
 }
 
 Model::Model(std::unique_ptr<Config> config) : config_{std::move(config)} {
+  if (config_->generator_budget)
+    device_budget_ = std::make_unique<DeviceMemoryBudget>(*config_);
   if (config_->engine.dynamic_batching) {
     paged_host_view_config_ = ReadPagedHostViewConfigFromEnv();
   }
   CreateSessionOptions();
-  EnsureDeviceOrtInit(*p_device_, *config_);
+  if (!device_budget_)
+    EnsureDeviceOrtInit(*p_device_, *config_);
   if (config_->engine.dynamic_batching &&
       config_->engine.dynamic_batching->device_memory_budget_bytes &&
       p_device_->GetType() == DeviceType::CUDA) {
@@ -1272,7 +1276,7 @@ Model::Model(std::unique_ptr<Config> config) : config_{std::move(config)} {
 
   // Acquire the shared AMDGPU singleton, released in ~Model. Done last, after everything that can
   // throw: a failed construction never runs ~Model, so acquiring earlier would pin the device forever.
-  if (p_device_->GetType() == DeviceType::AMDGPU)
+  if (p_device_->GetType() == DeviceType::AMDGPU && !device_budget_)
     AcquireAMDGPUInterface();
 }
 
@@ -1481,7 +1485,7 @@ void Model::AddGgufInitializers(OrtSessionOptions& session_options,
     ext_names.push_back(mapping.onnx_name);
     ext_values.push_back(std::move(cpu_view));
 
-    const bool share_tensor = mapping.has_share ? mapping.share : gguf_cfg.share;
+    const bool share_tensor = !device_budget_ && (mapping.has_share ? mapping.share : gguf_cfg.share);
     if (share_tensor && p_device_ && p_device_->GetType() != DeviceType::CPU &&
         p_device_->GetType() != DeviceType::OpenVINO) {
       // ~Model closes the global DML allocator while these entries (possibly held by other models) are still alive.
@@ -1595,7 +1599,10 @@ Model::~Model() {
     gguf_shared_device_data_.clear();
     shared_initializer_views_.clear();
     shared_initializer_entries_.clear();
-    CloseAMDGPUInterface();
+    if (device_budget_)
+      device_budget_.reset();
+    else
+      CloseAMDGPUInterface();
   }
 }
 
@@ -1606,6 +1613,11 @@ static DeviceInterface* AppendSessionProviders(Model& model,
                                                OrtSessionOptions& session_options,
                                                bool is_primary_session_options,
                                                bool disable_graph_capture = false) {
+  if (model.device_budget_) {
+    model.p_device_ = model.device_budget_->Append(session_options, config_session_options,
+                                                  &session_options == model.session_options_.get());
+    return model.p_device_;
+  }
   auto session_device = SetProviderSessionOptions(session_options, config_session_options.providers,
                                                   config_session_options.provider_options, is_primary_session_options,
                                                   *model.config_, disable_graph_capture, &model.provider_lifetimes_);
@@ -1929,7 +1941,7 @@ OrtSessionOptions* Model::GetSessionOptions(const std::string& model_id) const {
 }
 
 std::unique_ptr<OrtSession> Model::CreateSession(OrtEnv& ort_env, const std::string& model_filename,
-                                                 OrtSessionOptions* session_options, bool is_session_recreation) {
+                                                 OrtSessionOptions* session_options, bool is_session_recreation) try {
   std::unique_ptr<OrtSession> session;
   if (config_->memory_assets_only_) {
     auto graph = config_->model_data_spans_.find(model_filename);
@@ -2029,6 +2041,10 @@ std::unique_ptr<OrtSession> Model::CreateSession(OrtEnv& ort_env, const std::str
   }
 
   return session;
+} catch (const std::exception& e) {
+  if (!device_budget_)
+    throw;
+  throw std::runtime_error(device_budget_->Describe() + "; session " + model_filename + " failed: " + e.what());
 }
 
 bool Model::IsPruned() const {
@@ -2087,6 +2103,7 @@ std::unique_ptr<Config> CreateConfig(OrtEnv& ort_env, const char* config_path, c
 }
 
 std::shared_ptr<Model> CreateModel(OrtEnv& ort_env, std::unique_ptr<Config> config) {
+  ResolveModelBudget(*config);
   const bool text_only = ModelType::IsLLM(config->model.type);
   if (text_only && (!config->model.vision.filename.empty() || !config->model.vision.pipeline.empty())) {
     throw std::runtime_error(
@@ -2130,8 +2147,12 @@ std::shared_ptr<Model> CreateModel(OrtEnv& ort_env, std::unique_ptr<Config> conf
     return std::make_shared<MultiModalLanguageModel>(std::move(config), ort_env, /*vision=*/false, /*speech=*/true);
   if (ModelType::IsALM(config->model.type))
     return std::make_shared<WhisperModel>(std::move(config), ort_env);
-  if (ModelType::IsVLM(config->model.type))
-    return MultiModalLanguageModel::Create(std::move(config), ort_env, true, false);
+  if (ModelType::IsVLM(config->model.type)) {
+    // The budgeted Generator accepts only text. Do not load a vision
+    // encoder that can never run or ask it to plan unbounded image shapes.
+    const bool vision = !config->generator_budget;
+    return MultiModalLanguageModel::Create(std::move(config), ort_env, vision, false);
+  }
   if (ModelType::IsMMM(config->model.type)) {
     // Auto-detect speech support: require both the speech ONNX model filename
     // and the preprocessing config to be present. If only one is set, throw

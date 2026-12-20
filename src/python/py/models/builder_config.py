@@ -1326,7 +1326,21 @@ def validate_runtime_quantization_policy(
         raise ValueError("DFlash2 INT2 fpA_intB requires weights.block_size=64 or 128")
 
 
-def validate_runtime_config(runtime_config: dict[str, Any], generated_config: dict[str, Any]):
+def _model_budget(config: dict[str, Any], overlay: dict[str, Any]) -> int | None:
+    """Compare the effective spellings after same-key overlay replacement."""
+    key = "device_memory_budget_bytes"
+    model = config.get("model", {}) | overlay.get("model", {})
+    batching = config.get("engine", {}).get("dynamic_batching", {}) | overlay.get("engine", {}).get("dynamic_batching", {})
+    values = [source[key] for source in (model, batching) if key in source]
+    for value in values:
+        if type(value) is not int or not 0 < value <= 9_007_199_254_740_991:
+            raise ValueError(f"{key} must be a positive integer byte count no greater than 9007199254740991")
+    if len(set(values)) > 1:
+        raise ValueError(f"Conflicting model and engine.dynamic_batching {key}")
+    return values[0] if values else None
+
+
+def validate_runtime_config(runtime_config: dict[str, Any], generated_config: dict[str, Any]) -> int | None:
     """Check a runtime overlay against the completed exported configuration."""
     check_fields(runtime_config, {"search", "speculative", "engine", "model", "runtime_profiles"}, "runtime_config")
     validate_runtime_profiles(runtime_config.get("runtime_profiles", []), generated_config)
@@ -1471,12 +1485,15 @@ def validate_runtime_config(runtime_config: dict[str, Any], generated_config: di
             "max_snapshots",
             "snapshot_cache",
             "dflash2_max_snapshots",
+            "device_memory_budget_bytes",
+            "device_memory_headroom_bytes",
         },
         "runtime_config.engine.dynamic_batching",
     )
-    if "engine" in runtime_config and "engine" not in generated_config:
+    alias_only = set(dynamic_batching) == {"device_memory_budget_bytes"}
+    if not alias_only and "engine" in runtime_config and "engine" not in generated_config:
         raise ValueError("runtime_config references absent engine configuration")
-    if dynamic_batching and not isinstance(generated_config.get("engine", {}).get("dynamic_batching"), dict):
+    if dynamic_batching and not alias_only and not isinstance(generated_config.get("engine", {}).get("dynamic_batching"), dict):
         raise ValueError("runtime_config references absent dynamic_batching configuration")
     if "num_blocks" in dynamic_batching and "gpu_utilization_factor" in dynamic_batching:
         raise ValueError("runtime_config cannot specify both num_blocks and gpu_utilization_factor")
@@ -1498,6 +1515,13 @@ def validate_runtime_config(runtime_config: dict[str, Any], generated_config: di
                     f"runtime_config.engine.dynamic_batching.{field_name} must be a positive integer byte count "
                     "no greater than 9007199254740991"
                 )
+    if "device_memory_headroom_bytes" in dynamic_batching:
+        headroom = dynamic_batching["device_memory_headroom_bytes"]
+        if type(headroom) is not int or not 0 <= headroom <= 9_007_199_254_740_991:
+            raise ValueError(
+                "runtime_config.engine.dynamic_batching.device_memory_headroom_bytes must be a non-negative "
+                "integer byte count no greater than 9007199254740991"
+            )
     if "prefix_caching" in dynamic_batching and not isinstance(dynamic_batching["prefix_caching"], bool):
         raise ValueError("runtime_config.engine.dynamic_batching.prefix_caching must be a boolean")
     if dynamic_batching.get("prefix_caching") is True:
@@ -1552,8 +1576,11 @@ def validate_runtime_config(runtime_config: dict[str, Any], generated_config: di
     model = runtime_config.get("model", {})
     if not isinstance(model, dict):
         raise ValueError("runtime_config.model must be an object")
+    budget = _model_budget(generated_config, runtime_config)
     generated_components = generated_config.get("model", {})
     for component_name, component_options in model.items():
+        if component_name == "device_memory_budget_bytes":
+            continue
         if component_name not in generated_components:
             raise ValueError(f"runtime_config references absent model component '{component_name}'")
         if not isinstance(component_options, dict):
@@ -1656,6 +1683,8 @@ def validate_runtime_config(runtime_config: dict[str, Any], generated_config: di
                             f"runtime_config.model.{component_name}.session_options provider option values "
                             "must be strings"
                         )
+
+    return budget
 
 
 def validate_runtime_profiles(runtime_profiles: Any, generated_config: dict[str, Any]):
@@ -1825,12 +1854,23 @@ def validate_runtime_profiles(runtime_profiles: Any, generated_config: dict[str,
 
 def apply_runtime_config(generated_config: dict[str, Any], runtime_config: dict[str, Any]) -> dict[str, Any]:
     """Apply a validated profile after all component sections exist."""
-    if not runtime_config:
+    if not runtime_config and "device_memory_budget_bytes" not in generated_config.get("engine", {}).get("dynamic_batching", {}):
         return generated_config
-    validate_runtime_config(runtime_config, generated_config)
+    budget = validate_runtime_config(runtime_config, generated_config)
     baseline = copy.deepcopy(generated_config)
     overlay = copy.deepcopy(runtime_config)
+    if budget is not None:
+        for source in (baseline, overlay):
+            engine = source.get("engine", {})
+            batching = engine.get("dynamic_batching", {})
+            if batching.pop("device_memory_budget_bytes", None) is not None and not batching:
+                del engine["dynamic_batching"]
+                if not engine:
+                    del source["engine"]
+        overlay.setdefault("model", {})["device_memory_budget_bytes"] = budget
     for component_name, component_options in overlay.get("model", {}).items():
+        if component_name == "device_memory_budget_bytes":
+            continue
         runtime_session = component_options.get("session_options", {})
         if "provider_options" not in runtime_session:
             continue

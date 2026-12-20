@@ -38,6 +38,7 @@
 #include "runtime_settings.h"
 #include "decoding/speculative_stats.h"
 #include "telemetry/generation_telemetry.h"
+#include "models/device_budget.h"
 #include "tensor.h"
 
 void ThrowErrorIfSessionTerminated(bool is_session_terminated);
@@ -171,8 +172,10 @@ struct Generator : LeakChecked<Generator> {
 
   // A list of extra model inputs that will be matched at runtime based on name
   std::vector<ExtraInput> extra_inputs_;
+  void ValidateExtraInputs(bool has_extras) const;
   void SetInputs(const NamedTensors& inputs);
   std::shared_ptr<const Model> model_;
+  std::unique_ptr<DeviceMemoryBudget::GeneratorLease> budget_lease_;
   std::unique_ptr<State> state_;
   std::unique_ptr<Search> search_;
   std::unique_ptr<ConstrainedLogitsProcessor> guidance_logits_processor_;
@@ -200,7 +203,7 @@ struct Generator : LeakChecked<Generator> {
   void LogGeneratorCreate(const GeneratorParams& params);
   size_t PaddedInputIdsSize(size_t input_ids_count) const;
   ValidTokenRange MakeSlidingPrefillValidRange(size_t unpadded_count, size_t padded_count) const;
-  void AppendTokensImpl(cpu_span<const int32_t> input_ids,
+  void AppendTokensImpl(std::variant<cpu_span<const int32_t>, DeviceSpan<int32_t>> tokens,
                         bool is_prefill,
                         bool pad_to_window,
                         size_t telemetry_token_count,
@@ -213,6 +216,8 @@ struct Generator : LeakChecked<Generator> {
   int rope_cache_length_{};
   int rope_context_threshold_{};
   void ThrowIfAppendExceedsMaxLength(size_t input_ids_count);
+  void ThrowIfBudgetedRunFailed() const;
+  bool budgeted_run_failed_{};
   Action last_action_{Action::standard};
 
   // Pre-computed per-token decisions: avoid repeated checks each token

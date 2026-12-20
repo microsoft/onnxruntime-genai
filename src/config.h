@@ -174,7 +174,19 @@ struct Config {
     All,      // Return completed word and segment records; character records are out of scope.
   };
 
+  struct GeneratorBudget {
+    uint64_t bytes;
+    size_t context_limit;
+    size_t chunk_limit;
+  };
+  std::optional<GeneratorBudget> generator_budget;
+  std::optional<size_t> package_context_limit;
+  std::optional<size_t> package_chunk_limit;
+  std::optional<uint64_t> DeviceMemoryBudgetBytes() const;
+
   struct Model {
+    // The caller's total allowance. This never selects a scheduler.
+    std::optional<uint64_t> device_memory_budget_bytes;
     std::string type;
 
     std::string tokenizer_dir;  // Directory containing tokenizer files. Empty means alongside genai_config.json. Resolved via Config::ResolvePath.
@@ -1048,7 +1060,7 @@ struct Config {
       // Baseline target blocks; Engine auxiliary caches share the equivalent byte budget.
       std::optional<size_t> num_blocks;
       std::optional<float> gpu_utilization_factor;           // Fraction of free GPU memory to use for key-value cache.
-      std::optional<uint64_t> device_memory_budget_bytes;    // GPU sizing allowance for one CUDA Model/Engine.
+      std::optional<uint64_t> device_memory_budget_bytes;    // GPU sizing allowance for one Model.
       std::optional<uint64_t> device_memory_headroom_bytes;  // Additional profiled GPU memory reserved when budgeting.
       size_t media_host_bytes{512 * 1024 * 1024};            // Retained canonical inputs and preprocessing reservation.
       size_t media_device_bytes{128 * 1024 * 1024};          // Reclaimable projected image features.
@@ -1068,6 +1080,9 @@ struct Config {
       size_t dflash2_max_snapshots{1};  // Budget-limited windowed drafter prefix snapshots; 0 disables.
     };
     std::optional<DynamicBatching> dynamic_batching;  // Dynamic batching settings
+
+    // Keep the legacy input separate until overlays have been validated.
+    std::optional<uint64_t> legacy_budget_bytes;
 
     struct StaticBatching {
       size_t max_batch_size{4};  // Maximum batch size for static batching
