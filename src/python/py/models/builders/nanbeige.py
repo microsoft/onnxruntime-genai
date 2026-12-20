@@ -23,14 +23,24 @@ class NanbeigeModel(LlamaModel):
         self.skip_loop_final_norm = bool(getattr(config, "skip_loop_final_norm", False))
         self._loop_state = None
 
-        # Expand num_hidden_layers during base initialization so KV cache I/O,
-        # layer_types, and genai_config.json use the logical layer count.
+        if self.num_loops > 1 and "num_hidden_layers" in extra_options:
+            raise ValueError("extra_options['num_hidden_layers'] is not supported for looped Nanbeige models.")
+
+        # Expand num_hidden_layers (and explicit per-layer layer_types, if present)
+        # during base initialization so KV cache I/O and genai_config.json use the
+        # unrolled logical layer count.
         orig_num_layers = config.num_hidden_layers
+        has_layer_types = hasattr(config, "layer_types")
+        orig_layer_types = getattr(config, "layer_types", None)
         config.num_hidden_layers = self.num_physical_layers * self.num_loops
+        if isinstance(orig_layer_types, list) and len(orig_layer_types) == self.num_physical_layers:
+            config.layer_types = orig_layer_types * self.num_loops
         try:
             super().__init__(config, io_dtype, onnx_dtype, ep, cache_dir, extra_options)
         finally:
             config.num_hidden_layers = orig_num_layers
+            if has_layer_types:
+                config.layer_types = orig_layer_types
         self.model_type = "nanbeige"
 
     def make_initializer(self, tensor, /, name, *, to=None, raw=False):
@@ -110,9 +120,15 @@ class NanbeigeModel(LlamaModel):
                         location="final_norm" if is_last_loop else f"loop_{loop_idx}_final_norm",
                     )
                     if not is_last_loop:
-                        self.layernorm_attrs["skip_input"] = self.layernorm_attrs["output_0"]
-                        self.layernorm_attrs["root_input"] = self.layernorm_attrs["output_0"]
+                        next_input = self.layernorm_attrs["output_0"]
+                        self.layernorm_attrs["skip_input"] = next_input
+                        self.layernorm_attrs["root_input"] = next_input
                         self.layernorm_attrs["first_layernorm"] = True
+                        # Next loop's layer 0 runs its input norm with skip=False, which does not
+                        # record an auxiliary tap in Model.make_layernorm; capture the normalized
+                        # residual stream entering that logical layer here.
+                        if self.layer_id in getattr(self, "aux_hidden_state_layers", ()):
+                            self.aux_hidden_state_taps[self.layer_id] = (next_input, self.values[next_input].dtype)
         finally:
             self._loop_state = None
 
