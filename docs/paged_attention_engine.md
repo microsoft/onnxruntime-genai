@@ -2372,19 +2372,51 @@ named by `model.dflash2.main_aux_hidden_states` or `model.dspark.main_aux_hidden
 appear in one configuration. DFlash 2 uses `block_size - 1` draft rows because its first row is an
 anchor; DSpark predicts from all `block_size` rows.
 
-For a single greedy Engine request whose next proposal may use all seven configured draft
-tokens, adaptive drafting selects two, four, or seven proposals; DFlash 2 additionally
-requires `selector_top_k >= 8`. Requests limited to fewer drafts, sampled requests
-(including `sampled_proposal: "greedy_path"`), and batches keep the full-width proposal.
+For a single Engine request whose next proposal may use every configured draft token, adaptive
+drafting cuts the proposal to one of three widths by the drafter's per-step confidence and the
+measured cost of each verification width: two, four, or seven of seven drafts, or three, seven,
+or fifteen of fifteen drafts (four-, eight-, and sixteen-row verification; on H200 eight rows cost
+about 1.3 ms less per round than sixteen). DFlash 2 additionally requires `selector_top_k >= 8`.
+Greedy requests adapt both geometries. Sampled requests adapt fifteen-draft blocks of the default
+`sampled_proposal: "lattice"`. Their width comes from the confidences along the lattice's greedy walk
+and is fixed before any candidate is sampled. A width that read the sampled path would keep a draft
+depending on its own value and bias the verified distribution. Other sampled requests (including
+`"greedy_path"`), requests limited to fewer drafts, and batches keep the full-width proposal.
 The Engine opts each proposal in explicitly, so other block-drafter hosts, such as the
-Nemotron Bolt and Qwen3.8 graph executors, always receive all seven drafts.
-The corresponding three-, five-, and eight-row target verification buckets can reuse CUDA
-graphs. Set `ORTGENAI_DFLASH2_ADAPTIVE_DRAFT=0` or `ORTGENAI_DSPARK_ADAPTIVE_DRAFT=0`
-before process startup to disable the respective controller. DFlash 2 confidence calibration
-uses exponent 1.25, overridable with `ORTGENAI_DFLASH2_ADAPTIVE_GAMMA`.
-Online bucket costs exclude sampled requests and budget-truncated tails, whose execution
-paths do not represent steady adaptive greedy verification. Sampled and batched partial
-steps do not gain adaptive-bucket graph eligibility merely because the model enables it.
+Nemotron Bolt and Qwen3.8 graph executors, always receive all of their drafts.
+The corresponding target verification buckets can reuse CUDA graphs. Set
+`ORTGENAI_DFLASH2_ADAPTIVE_DRAFT=0` or `ORTGENAI_DSPARK_ADAPTIVE_DRAFT=0` before process startup to
+disable the respective controller, or `ORTGENAI_DFLASH2_ADAPTIVE_SAMPLED_DRAFT=0` to keep sampled
+requests at full width. DFlash 2 confidence calibration uses exponent 1.25, overridable with
+`ORTGENAI_DFLASH2_ADAPTIVE_GAMMA` (and for sampled requests with
+`ORTGENAI_DFLASH2_ADAPTIVE_SAMPLED_GAMMA`).
+Online bucket costs exclude budget-truncated tails, whose execution paths do not represent steady
+adaptive verification, and steps far above a bucket's running cost (an eager or capturing step of a
+new graph shape), which would otherwise price that width out for good. Batched partial steps do not
+gain adaptive-bucket graph eligibility merely because the model enables it.
+
+Concurrent requests can bound their speculation with `model.dflash2.max_drafting_requests` and
+`model.dflash2.max_verify_rows` (0, the default, means no limit; the environment variables
+`ORTGENAI_DFLASH2_MAX_DRAFTING_REQUESTS` and `ORTGENAI_DFLASH2_MAX_VERIFY_ROWS` override them). A
+step with more decoding requests than `max_drafting_requests` drafts nothing, and otherwise each
+request drafts at most `max_verify_rows / requests - 1` tokens. That keeps a step's target
+projections in the short-row GEMV range rather than a full GEMM. The capped verification width is
+the steady width of its batch size, so it is graph-captured. The drafter still ingests every
+request's context while no request drafts. With `model.dflash2.context_only_steps` (environment
+override `ORTGENAI_DFLASH2_CONTEXT_ONLY_STEPS`), such a step runs the drafter on the context rows
+alone. Without it, the step borrows one request's 16-row query block, whose output it then drops.
+A context-only step's block-row path (attention output, MLP, head, selector) runs on zero rows, so
+the drafter graph's ops must accept zero block rows. ONNX Runtime's `VarlenCausalConvWithState`
+does so from the empty-batch change onward. Graphs with a `q_row_map` or `anchor_row_index` input,
+and fixed single-request drafters, keep the borrowed block.
+
+A drafting request costs a whole query block however few of its drafts the step verifies. So a
+draft limit of one token per request loses to no drafting once context-only steps are available.
+On H200 with Muse Glimmer (conversation, structured-output and prose prompts, `max_verify_rows` 16):
+- 6 requests: 755 tok/s with one draft each, 818 without drafting.
+- 8 requests: 956 vs. 1,051.
+
+The builder therefore writes `max_drafting_requests: 5` with `context_only_steps: true`.
 
 Target decode steps bind that auxiliary output through persistent graph buffers and remain eligible
 for CUDA graph capture, including the uniform-width verify steps a block drafter produces; only

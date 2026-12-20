@@ -512,6 +512,15 @@ def dflash2_config(info: dict, session_options: dict) -> dict:
             )
         },
         "main_aux_hidden_states": "aux_hidden_states",
+        # Concurrent requests share 16 verify rows per step (2 requests draft 7 tokens each, 4 draft 3), which keeps
+        # the target's projections on the M <= 16 GEMV instead of a GEMM. A drafting request costs a whole query block
+        # however few of its drafts the step can verify, so above 5 requests (one draft each) nobody drafts and the
+        # drafter only ingests context (context_only_steps; needs ONNX Runtime's VarlenCausalConvWithState with an
+        # empty batch). H200, conversation / structured / prose prompts: 557 / 735 / 1,051 / 1,573 tok/s at 2 / 4 / 8 /
+        # 16 requests (target only: 312 / 597 / 1,102 / 1,648), against 456 / 489 / 671 / 725 with 15 drafts each.
+        "max_verify_rows": 16,
+        "max_drafting_requests": 5,
+        "context_only_steps": True,
         "inputs": {
             "aux_hidden_states": "aux_hidden_states",
             "input_ids": "input_ids",

@@ -258,6 +258,10 @@ Engine::Engine(std::shared_ptr<Model> model, EngineDependencies dependencies)
     // able to fail the step with a bad_alloc.
     dflash2_feeds_.reserve(max_batch_size);
     dflash2_draft_widths_.reserve(max_batch_size);
+    dflash2_step_confidence_.reserve(kMaxDraftTokensPerStep);
+    std::tie(dflash2_max_drafting_requests_, dflash2_max_verify_rows_) =
+        Dflash2ConcurrencyLimits(model_->config_->model.dflash2.max_drafting_requests,
+                                 model_->config_->model.dflash2.max_verify_rows);
     dflash2_drafts_.reserve(max_batch_size);
     dflash2_draft_distributions_.reserve(max_batch_size);
     dflash2_lattices_.reserve(max_batch_size);
@@ -348,6 +352,13 @@ EngineDependencies Engine::CreateDependencies(std::shared_ptr<Model> model) {
 void Engine::PrepareDflash2Feeds(const StepPlan& plan,
                                  const std::vector<RequestStepResult>& results) {
   const size_t max_drafts = std::min(MaxDraftTokensPerStep(), dflash2_drafter_->NumDraftTokens());
+  // Requests that decode this step (a prefill chunk that has not produced its first token does not draft).
+  size_t decoding_requests = 0;
+  for (size_t i = 0; i < plan.requests.size(); ++i) {
+    if (results[i].token_appended && !results[i].done) ++decoding_requests;
+  }
+  const size_t concurrency_cap =
+      Dflash2ConcurrencyDraftCap(decoding_requests, dflash2_max_drafting_requests_, dflash2_max_verify_rows_);
   dflash2_feeds_.clear();
   dflash2_feeds_.reserve(plan.requests.size());
   dflash2_draft_widths_.clear();
@@ -420,10 +431,25 @@ void Engine::PrepareDflash2Feeds(const StepPlan& plan,
         results[i].visible_token_count < remaining_turn_tokens
             ? remaining_turn_tokens - results[i].visible_token_count
             : 0;
-    const size_t width = Dflash2DraftWidth(
+    const size_t budget_width = Dflash2DraftWidth(
         max_drafts, static_cast<size_t>(entry.request->SpeculativeOptions().max_draft_tokens),
         static_cast<size_t>(length_after_step), sequence_limit,
         remaining_turn_tokens_after_step);
+    size_t width = std::min(concurrency_cap, budget_width);
+    // A budget-truncated tail would verify a width that no CUDA graph holds, which SimpleDecoder runs eagerly. Where
+    // the full width adapts, the widest adaptive bucket within the budget reuses an already captured graph instead.
+    // A binding concurrency cap is the steady width itself, so it is left alone.
+    const size_t full_width =
+        std::min(max_drafts, static_cast<size_t>(std::max(0, entry.request->SpeculativeOptions().max_draft_tokens)));
+    if (concurrency_cap >= full_width && width < full_width &&
+        BlockDrafter::IsAdaptiveDraftEnabled(model_->config_->model.dflash2, plan.requests.size(), greedy,
+                                             full_width)) {
+      const auto buckets = BlockDrafter::AdaptiveDraftBuckets(dflash2_drafter_->NumDraftTokens());
+      const auto bucket = std::find_if(buckets.rbegin(), buckets.rend(), [&](size_t b) { return b <= width; });
+      if (bucket != buckets.rend()) {
+        width = *bucket;
+      }
+    }
     feed.wants_drafts = drafts_enabled && width > 0 &&
                         results[i].token_appended && !results[i].done &&
                         !entry.request->DraftTokenValidationError();
@@ -521,9 +547,16 @@ void Engine::PublishDflash2DraftResults() {
       if (lattice) {
         dflash2_rng_checkpoints_.emplace_back(&request, request.draft_rng_);
         const auto& policy = request.TurnPolicy();
-        Dflash2SampleLatticePath(*lattice, dflash2_draft_widths_[i], policy.temperature,
-                                 policy.top_k, policy.top_p, request.draft_rng_, drafts,
-                                 distributions);
+        size_t width = dflash2_draft_widths_[i];
+        if (dflash2_feeds_[i].adaptive_draft_width) {
+          // Chosen from the lattice's greedy walk before any candidate is sampled. A width that read the sampled path
+          // would keep a draft depending on its own value, which biases the verified distribution.
+          Dflash2LatticeGreedyConfidence(*lattice, width, dflash2_step_confidence_);
+          width = std::min(width, dflash2_drafter_->SelectAdaptiveDraftWidth(dflash2_step_confidence_,
+                                                                             /*sampled=*/true));
+        }
+        Dflash2SampleLatticePath(*lattice, width, policy.temperature, policy.top_k, policy.top_p,
+                                 request.draft_rng_, drafts, distributions);
         request.SetSampledDraftTokens(drafts, distributions);
         continue;
       }
@@ -2760,7 +2793,7 @@ void Engine::RunDynamic() {
           try {
             PublishDflash2PrefixCheckpoints();
             dflash2_consecutive_failures_ = 0;
-            // Sampled proposals and truncated tails do not measure steady adaptive greedy costs.
+            // Budget-truncated tails do not measure steady adaptive costs (their feeds are not adaptive).
             if (dflash2_feeds_.size() == 1 && dflash2_feeds_[0].adaptive_draft_width &&
                 !step_plan_.requests[0].is_prefill) {
               const float step_ms =

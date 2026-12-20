@@ -81,6 +81,12 @@ void BlockDrafterSampleLatticePath(const BlockDrafterLattice& lattice, size_t st
                                    std::vector<int32_t>& tokens,
                                    std::vector<TargetTokenSelection>& distributions);
 
+// Each step's top-candidate probability (raw scores, temperature 1) along the lattice's greedy walk: the adaptive
+// verify width's confidence signal for a sampled turn. It depends on the lattice alone, so a width chosen from it
+// keeps speculative sampling exact; a width chosen from the sampled path would select drafts by their own values.
+void BlockDrafterLatticeGreedyConfidence(const BlockDrafterLattice& lattice, size_t steps,
+                                         std::vector<float>& confidence);
+
 /**
  * @brief Hosts a DFlash 2 or DSpark block-drafter ONNX session.
  */
@@ -138,7 +144,8 @@ struct BlockDrafter {
     bool wants_drafts{};
     bool wants_independent_sampling{};
     bool wants_lattice{};
-    // Callers that verify 2/4/7-token proposals opt in; others always receive the full greedy path.
+    // Callers that verify adaptive-width proposals (AdaptiveDraftBuckets) opt in; others always receive the full
+    // greedy path.
     bool adaptive_draft_width{};
   };
 
@@ -207,10 +214,21 @@ struct BlockDrafter {
   size_t CapturedGraphCount() const noexcept { return graph_ids_.size(); }
 
   void RecordVerifyStepLatency(size_t verify_tokens, float step_ms) noexcept;
+  // Draft widths an adaptive proposal is cut to, so the target's CUDA graphs stay bounded to three verify widths:
+  // {2, 4, 7} for 7-draft blocks and {3, 7, 15} for 15-draft blocks (verify rows 4 / 8 / 16: rows up to 8 run the
+  // projections' cheaper single-n8-tile path). Empty for other block geometries.
+  static std::span<const size_t> AdaptiveDraftBuckets(size_t num_draft_tokens) noexcept;
+  // Greedy turns adapt 7- and 15-draft blocks; sampled turns of a lattice proposal adapt 15-draft blocks.
   static bool IsAdaptiveDraftEnabled(const Config::Model::Dflash2& config, size_t request_count,
                                      bool greedy, size_t max_draft_tokens) noexcept;
   static size_t SelectAdaptiveDraftWidth(std::span<const float> step_conf, bool is_dspark,
-                                         const std::array<float, 3>& cost_ratio) noexcept;
+                                         const std::array<float, 3>& cost_ratio,
+                                         std::span<const size_t> buckets = {}, float gamma = 0.0f) noexcept;
+  // The bucket width with the best expected tokens per unit of measured (or prior) step cost for these
+  // per-step confidences. `sampled` selects the sampled-turn calibration.
+  size_t SelectAdaptiveDraftWidth(std::span<const float> step_conf, bool sampled) const noexcept;
+  // Relative step cost of each AdaptiveDraftBuckets width, used until the bucket's steps are measured.
+  std::array<float, 3> AdaptiveCostPriors() const noexcept;
 
   void Release(const Request* request);
   // Forgets every request and resets the cache. Throws if the cache could not be returned to a known
@@ -221,6 +239,8 @@ struct BlockDrafter {
  private:
   bool fixed_single_request_{};
   bool fixed_padding_enabled_{};
+  // Steps without drafts skip the query block (Config::Model::Dflash2::context_only_steps).
+  bool context_only_steps_{};
   bool cache_usable_{true};
   bool pad_decode_steps_{};
   struct RequestState {
@@ -301,6 +321,7 @@ struct BlockDrafter {
   std::unique_ptr<OrtRunOptions> run_options_;
   std::array<float, 3> adaptive_bucket_ema_ms_{};
   std::array<uint32_t, 3> adaptive_bucket_obs_{};
+  std::array<uint32_t, 3> adaptive_bucket_rejects_{};
 };
 
 // DSpark block-drafter type aliases over the shared BlockDrafter runtime.

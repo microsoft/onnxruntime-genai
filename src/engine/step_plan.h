@@ -5,6 +5,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -40,6 +42,34 @@ inline constexpr size_t kMaxGeneratedTokensPerStep = kMaxDraftTokensPerStep + 1;
 // 16-token speculative verify block, so widening verification does not change how forced spans are scheduled.
 inline constexpr size_t kMaxForcedTokensPerStep = 8;
 static_assert(kMaxForcedTokensPerStep <= kMaxGeneratedTokensPerStep);
+
+// The most drafts a request may verify in a step that `decoding_requests` requests decode: none above
+// `max_drafting_requests` (when positive), else max_verify_rows / decoding_requests - 1 (when max_verify_rows is
+// positive), so the step's rows over all requests stay within max_verify_rows; otherwise unlimited.
+inline size_t Dflash2ConcurrencyDraftCap(size_t decoding_requests, int max_drafting_requests, int max_verify_rows) {
+  if (decoding_requests == 0) return std::numeric_limits<size_t>::max();
+  if (max_drafting_requests > 0 && decoding_requests > static_cast<size_t>(max_drafting_requests)) return 0;
+  if (max_verify_rows > 0) {
+    const size_t rows = static_cast<size_t>(max_verify_rows) / decoding_requests;
+    return rows > 0 ? rows - 1 : 0;
+  }
+  return std::numeric_limits<size_t>::max();
+}
+
+// A non-negative integer from the environment variable `name`, else `fallback`.
+inline int EnvLimitOr(const char* name, int fallback) {
+  const char* v = std::getenv(name);
+  if (v == nullptr || *v == '\0') return fallback;
+  const int parsed = std::atoi(v);
+  return parsed >= 0 ? parsed : fallback;
+}
+
+// The configured multi-request draft limits {max_drafting_requests, max_verify_rows} (Config::Model::Dflash2), each
+// overridable by ORTGENAI_DFLASH2_MAX_DRAFTING_REQUESTS / ORTGENAI_DFLASH2_MAX_VERIFY_ROWS.
+inline std::pair<int, int> Dflash2ConcurrencyLimits(int max_drafting_requests, int max_verify_rows) {
+  return {EnvLimitOr("ORTGENAI_DFLASH2_MAX_DRAFTING_REQUESTS", max_drafting_requests),
+          EnvLimitOr("ORTGENAI_DFLASH2_MAX_VERIFY_ROWS", max_verify_rows)};
+}
 
 enum class StepOutcomeKind {
   NoWork,

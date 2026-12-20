@@ -718,8 +718,10 @@ def write_genai_config(out_dir: Path, recipe: Recipe, args, num_layers: int, dfl
     # runtime profile (32K prefill +6%).
     base_chunk = min(args.max_scheduled_tokens, 4096) if dflash2 else args.max_scheduled_tokens
 
-    def num_blocks(max_batch_size: int) -> int:
-        blocks = max_batch_size * blocks_per_request
+    def num_blocks(max_batch_size: int, full_context_requests: int) -> int:
+        # The paged pool holds `full_context_requests` whole contexts (more, shorter requests share it); the drafter's
+        # per-slot rings are carved out of it for every slot.
+        blocks = full_context_requests * blocks_per_request
         if dflash2:
             from build_dflash2 import reserved_target_blocks  # noqa: PLC0415
 
@@ -809,7 +811,7 @@ def write_genai_config(out_dir: Path, recipe: Recipe, args, num_layers: int, dfl
                 "block_size": block,
                 "max_batch_size": 1,
                 "max_scheduled_tokens": base_chunk,
-                "num_blocks": num_blocks(1),
+                "num_blocks": num_blocks(1, 1),
             }
         },
     }
@@ -830,7 +832,9 @@ def write_genai_config(out_dir: Path, recipe: Recipe, args, num_layers: int, dfl
             "engine": {
                 "dynamic_batching": {
                     "max_batch_size": args.max_batch_size,
-                    "num_blocks": num_blocks(args.max_batch_size),
+                    "num_blocks": num_blocks(
+                        args.max_batch_size, min(args.max_batch_size, args.kv_requests or args.max_batch_size)
+                    ),
                 }
             }
         }
@@ -860,7 +864,12 @@ def main():
     ap.add_argument("--max-layers", type=int, default=None, help="Debug: only the first N layers")
     # 128 = XQA's page size: decode attention then reads the block table directly (no per-layer page expansion).
     ap.add_argument("--block-size", type=int, default=128)
+    # Slots of the large-GPU runtime profile, and how many full-context requests its paged KV pool holds (default: one
+    # per slot). More slots than full contexts share the pool, which suits short requests, but the engine reserves only
+    # a request's current length and cannot pre-empt: once growing requests fill the pool, every one of them waits
+    # for a block and the engine stalls. Keep them equal unless the workload's sessions are known to fit.
     ap.add_argument("--max-batch-size", type=int, default=8)
+    ap.add_argument("--kv-requests", type=int, default=None)
     # Prefill chunk: 8192 rows amortize the per-chunk INT4 weight dequantization of the dequant + cuBLAS prefill route
     # (32K prefill +5% over 4096; 16384 gains nothing more) and keep the transient activations small.
     ap.add_argument("--max-scheduled-tokens", type=int, default=8192)
