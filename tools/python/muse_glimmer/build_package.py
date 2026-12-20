@@ -121,6 +121,12 @@ class Recipe:
     # blocks of 4) instead of a separate SwiGLU node; the DFlash 2 drafter follows the target. Needs ORT with the
     # CUDA MatMulNBits activation attribute.
     fused_swiglu: bool = False
+    # Draft-tree verification (needs a GenAI runtime with UBTree tree verification): every PagedAttention takes a
+    # `tree_parent_ids` input (INT32 [num_tokens], input 23), and with --dflash2 the drafter's lattice is searched for a
+    # 15-node tree each round, verified in the same 16 rows as the chain. Edge scores are flattened by 1.5 before the
+    # search, and a round verifies only the best 7 nodes unless the full tree is expected to earn its cost (16 rows cost
+    # 1.22x 8 rows on H200). SPEED-Bench c1 (greedy, H200): 314 tok/s geomean instead of 297 for the chain.
+    tree: bool = False
 
     def bits(self, layer: int, group: str) -> int:
         return int(self.overrides.get(f"{layer}.{group}", getattr(self, group)))
@@ -513,26 +519,30 @@ class GlimmerBuilder:
         ones = self.ones_norm()
         scales, quant = self.kv_scale_inputs(i, name)
         rope = ["/model/rotary/cos", "/model/rotary/sin"] if local else ["", ""]
+        attn_inputs = [
+            qkv,
+            "",
+            "",
+            f"past_key_values.{i}.key",
+            f"past_key_values.{i}.value",
+            "cumulative_sequence_lengths",
+            "past_sequence_lengths",
+            "block_table_windowed" if local else "block_table",
+            *rope,
+            "",
+            "",
+            ones,
+            ones,
+            *scales,
+            "attention_metadata",
+            *gate_in,
+        ]
+        if r.tree:
+            # Empty optional inputs up to tree_parent_ids, PagedAttention input 23.
+            attn_inputs += [""] * (23 - len(attn_inputs)) + ["tree_parent_ids"]
         attn, _, _ = g.op(
             "PagedAttention",
-            [
-                qkv,
-                "",
-                "",
-                f"past_key_values.{i}.key",
-                f"past_key_values.{i}.value",
-                "cumulative_sequence_lengths",
-                "past_sequence_lengths",
-                "block_table_windowed" if local else "block_table",
-                *rope,
-                "",
-                "",
-                ones,
-                ones,
-                *scales,
-                "attention_metadata",
-                *gate_in,
-            ],
+            attn_inputs,
             f"{name}/PagedAttention",
             domain=MS,
             num_heads=HEADS,
@@ -608,6 +618,8 @@ class GlimmerBuilder:
         g.input("block_table_windowed", I32, ["batch_size", "max_num_blocks"])
         g.input("attention_metadata", I32, [3])
         g.input("logits_indices", I32, ["num_logits"])
+        if r.tree:
+            g.input("tree_parent_ids", I32, ["num_tokens"])
         for i in range(self.num_layers):
             blocks = "num_blocks_windowed" if i in LOCAL_LAYERS else "num_blocks"
             kv_type, width = (TensorProto.INT8 if r.kv_cache == "int8" else BF16), HEAD
@@ -779,6 +791,7 @@ def write_genai_config(out_dir: Path, recipe: Recipe, args, num_layers: int, dfl
                     "logits_indices": "logits_indices",
                     "past_key_names": "past_key_values.%d.key",
                     "past_value_names": "past_key_values.%d.value",
+                    **({"tree_parent_ids": "tree_parent_ids"} if recipe.tree else {}),
                 },
                 "outputs": {
                     "logits": "logits",
@@ -825,7 +838,7 @@ def write_genai_config(out_dir: Path, recipe: Recipe, args, num_layers: int, dfl
         draft_options = {
             k: v for k, v in session_options.items() if k != "session.paged_attention.skip_input_sanitizer"
         }
-        config["model"]["dflash2"] = dflash2_config(dflash2, draft_options)
+        config["model"]["dflash2"] = dflash2_config(dflash2, draft_options, tree=recipe.tree)
         config["speculative"] = {"max_draft_tokens": dflash2["num_draft_tokens"]}
     if args.max_batch_size > 1:
         overlay = {

@@ -493,7 +493,7 @@ def reserved_target_blocks(
     return math.ceil(max_batch_size * per_request / target_bytes_per_block)
 
 
-def dflash2_config(info: dict, session_options: dict) -> dict:
+def dflash2_config(info: dict, session_options: dict, tree: bool = False) -> dict:
     """The `model.dflash2` section of genai_config.json."""
     return {
         "filename": "dflash2.onnx",
@@ -521,6 +521,19 @@ def dflash2_config(info: dict, session_options: dict) -> dict:
         "max_verify_rows": 16,
         "max_drafting_requests": 5,
         "context_only_steps": True,
+        # Draft-tree verification (UBTree runtime): a 15-node tree searched over the lattice with edge scores flattened
+        # by 1.5, cut to its best 7 nodes unless the full tree is expected to earn its 16-row cost (1.22x 8 rows on
+        # H200). See Recipe.tree in build_package.py.
+        **(
+            {
+                "tree_budget": info["num_draft_tokens"],
+                "tree_temperature": 1.5,
+                "adaptive_tree_budget": 7,
+                "adaptive_tree_cost_ratio": 1.22,
+            }
+            if tree
+            else {}
+        ),
         "inputs": {
             "aux_hidden_states": "aux_hidden_states",
             "input_ids": "input_ids",
