@@ -176,12 +176,12 @@ typedef int (*Qwen4PlaneReplayStateUpdatesFn)(void* stream, const void* descs, i
 // expect, and tree_pool_index_keys re-pools the QSA index-key blocks the path closed (a tree verify pools them in row order).
 #define QWEN4_PLANE_MAX_TREE_ROWS 32
 typedef struct Qwen4TreeRowsDesc {
-  void* base;            // row 0 of the first row set
-  uint64_t row_stride;   // bytes between consecutive rows of a set
-  uint64_t row_bytes;    // bytes of a row to move (a multiple of 4)
-  uint64_t set_count;    // independent row sets (for example KV heads), >= 1
-  uint64_t set_stride;   // bytes between row sets
-  uint32_t positional;   // 1: the rows of a set are positions, offset by the committed length the call passes (KV caches)
+  void* base;           // row 0 of the first row set
+  uint64_t row_stride;  // bytes between consecutive rows of a set
+  uint64_t row_bytes;   // bytes of a row to move (a multiple of 4)
+  uint64_t set_count;   // independent row sets (for example KV heads), >= 1
+  uint64_t set_stride;  // bytes between row sets
+  uint32_t positional;  // 1: the rows of a set are positions, offset by the committed length the call passes (KV caches)
   uint32_t reserved;
 } Qwen4TreeRowsDesc;
 // path: kept (1 .. QWEN4_PLANE_MAX_TREE_ROWS) host rows, path[0] = 0 and strictly increasing (topological rows), so the copies
@@ -196,7 +196,7 @@ typedef struct Qwen4TreePoolDesc {
   const float* knorm;      // key RMSNorm weight, [128] float
   const float* cos;        // rotary tables, [positions, width] float
   const float* sin;
-  int32_t width;           // rotary width (leading channels)
+  int32_t width;  // rotary width (leading channels)
   float epsilon;
   int32_t state_capacity;
   int32_t reserved;

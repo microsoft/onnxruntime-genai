@@ -1046,16 +1046,16 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   std::vector<int32_t> tree_tokens_;   // rows: [0] root, then the nodes; padding rows repeat the root token
   std::vector<int32_t> tree_parents_;  // rows: -1 for the root, padding rows hang off the root
   std::vector<int32_t> tree_depths_;
-  std::vector<int32_t> tree_path_;     // accepted rows of the step in flight, root first
+  std::vector<int32_t> tree_path_;  // accepted rows of the step in flight, root first
   // Sampled turns: each node's proposal distribution (point mass for a deterministic child, the renormalized tail for
   // the sampled one), indexed by row - 1; empty when the tree is deterministic.
   std::vector<TargetTokenSelection> tree_distributions_;
   std::mt19937 tree_draft_rng_{0x5eed};
   PlaneBuffer tree_linear_parents_;
   PlaneBuffer tree_tokens_dev_;
-  PlaneHostBuffer tree_host_;          // tokens (int64 rows) | parents (int32 rows) | next_tokens (int64 rows)
-  PlaneHostBuffer tree_logits_host_;   // logits rows of a sampled walk
-  PlaneHostBuffer tree_desc_host_;     // per-step gather descriptors
+  PlaneHostBuffer tree_host_;         // tokens (int64 rows) | parents (int32 rows) | next_tokens (int64 rows)
+  PlaneHostBuffer tree_logits_host_;  // logits rows of a sampled walk
+  PlaneHostBuffer tree_desc_host_;    // per-step gather descriptors
   PlaneBuffer tree_rows_descs_dev_;
   PlaneBuffer tree_pool_descs_dev_[2];  // per source bank
   std::vector<Qwen4TreeRowsDesc> tree_capture_descs_;

@@ -78,12 +78,18 @@ void Qwen4GraphEngine::BuildTreeCommitDescs() {
     std::istringstream fields(line);
     std::string key;
     if (!(fields >> key)) continue;
-    if (key == "file") fields >> data_file;
-    else if (key == "epsilon") fields >> epsilon;
-    else if (key == "width") fields >> width;
-    else if (key == "rows") fields >> rows;
-    else if (key == "cos") fields >> cos_offset;
-    else if (key == "sin") fields >> sin_offset;
+    if (key == "file")
+      fields >> data_file;
+    else if (key == "epsilon")
+      fields >> epsilon;
+    else if (key == "width")
+      fields >> width;
+    else if (key == "rows")
+      fields >> rows;
+    else if (key == "cos")
+      fields >> cos_offset;
+    else if (key == "sin")
+      fields >> sin_offset;
     else if (key == "knorm") {
       int layer = 0;
       size_t offset = 0;

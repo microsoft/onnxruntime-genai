@@ -2807,11 +2807,11 @@ QWEN4_PLANE_EXPORT int qwen4_plane_prep(void* s, const void* P, const void* tok_
 }
 
 extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_prep_tree_staged(void* s, const void* P, int rows, const int64_t* tokens,
-                                                              const int32_t* parents, const int32_t* depths,
-                                                              const void* ctx_in, void* ctx_out, size_t ctx_stride,
-                                                              void* input_ids, void* position_ids, void* committed,
-                                                              void* past_pos, void* ple_out, size_t ple_stride,
-                                                              void* state) {
+                                                               const int32_t* parents, const int32_t* depths,
+                                                               const void* ctx_in, void* ctx_out, size_t ctx_stride,
+                                                               void* input_ids, void* position_ids, void* committed,
+                                                               void* past_pos, void* ple_out, size_t ple_stride,
+                                                               void* state) {
   if (rows <= 0 || rows > QWEN4_PLANE_MAX_TREE_ROWS || tokens == nullptr || parents == nullptr || depths == nullptr ||
       parents[0] != -1) {
     return static_cast<int>(cudaErrorInvalidValue);
@@ -4420,7 +4420,7 @@ __global__ void __launch_bounds__(128) k_tree_pool_index_keys(const Qwen4TreePoo
 }  // namespace
 
 extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_tree_gather_rows(void* stream, const void* descs, int count, const int32_t* path,
-                                                              int kept, int64_t row_offset) {
+                                                               int kept, int64_t row_offset) {
   if (!descs || !path || count < 0 || kept < 1 || kept > QWEN4_PLANE_MAX_TREE_ROWS || row_offset < 0 || path[0] != 0)
     return static_cast<int>(cudaErrorInvalidValue);
   TreePathParams params{};

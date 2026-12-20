@@ -105,8 +105,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--source", required=True)
     parser.add_argument("--out", required=True)
-    parser.add_argument("--capture-capacity", type=int, default=8,
-                        help="compact capture rows per step (= tree rows, so any accepted path can be replayed)")
+    parser.add_argument(
+        "--capture-capacity",
+        type=int,
+        default=8,
+        help="compact capture rows per step (= tree rows, so any accepted path can be replayed)",
+    )
     args = parser.parse_args()
     model = onnx.load(args.source, load_external_data=False)
     counts = patch(model)

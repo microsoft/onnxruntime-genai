@@ -25,8 +25,9 @@ The package keeps the target weights byte for byte (hard links) and changes
   ``supertree_width``, the drafted block, ``selector_top_k`` = K); every runtime profile serves one slot
   (``max_batch_size`` 1) with one slot's share of the KV blocks.
 
-Run with the UBTree training environment (torch) and PYTHONPATH covering ~/git/ubtree, ~/git/ubtree/training and this
-folder's parent (for qwen4/graph_builder.py).
+Run with the UBTree training environment (torch) and PYTHONPATH covering a checkout of
+https://github.com/tianleiwu/ubtree (branch ``qwen4-ubtree``), its ``training`` folder and this folder's parent (for
+qwen4/graph_builder.py); ``--keep-source-drafter`` needs only the last.
 """
 
 from __future__ import annotations
@@ -54,7 +55,14 @@ sys.path.insert(0, str(HERE.parent / "qwen4"))
 
 import make_tree_target  # noqa: E402
 
-REPLACED = {"model_int8kv.onnx", "dflash2.onnx", "dflash2.onnx.data", "genai_config.json", "weights_pool.txt", "README.md"}
+REPLACED = {
+    "model_int8kv.onnx",
+    "dflash2.onnx",
+    "dflash2.onnx.data",
+    "genai_config.json",
+    "weights_pool.txt",
+    "README.md",
+}
 
 
 def link_unchanged(source: Path, out: Path) -> None:
@@ -101,15 +109,20 @@ def write_qsa_constants(source: Path, out: Path, target: onnx.ModelProto) -> Non
         with open(source / ext["location"], "rb") as handle:
             handle.seek(int(ext["offset"]))
             tables.append(np.frombuffer(handle.read(int(ext["length"])), dtype=np.float32).reshape(rows, width))
-    lines = ["qwen4_tree_qsa_consts 1", "file tree_qsa_constants.bin", f"epsilon {epsilon:.9g}",
-             f"width {tables[0].shape[1]}", f"rows {tables[0].shape[0]}"]
+    lines = [
+        "qwen4_tree_qsa_consts 1",
+        "file tree_qsa_constants.bin",
+        f"epsilon {epsilon:.9g}",
+        f"width {tables[0].shape[1]}",
+        f"rows {tables[0].shape[0]}",
+    ]
     with open(out / "tree_qsa_constants.bin", "wb") as handle:
         offset = 0
         for layer in sorted(norms):
             handle.write(norms[layer].tobytes())
             lines.append(f"knorm {layer} {offset}")
             offset += norms[layer].nbytes
-        for label, table in zip(("cos", "sin"), tables):
+        for label, table in zip(("cos", "sin"), tables, strict=True):
             handle.write(np.ascontiguousarray(table).tobytes())
             lines.append(f"{label} {offset}")
             offset += table.nbytes
@@ -118,15 +131,17 @@ def write_qsa_constants(source: Path, out: Path, target: onnx.ModelProto) -> Non
 
 
 @torch.no_grad()
-def converted_drafter(drafter: Path, target: Path, workdir: Path, device: str,
-                      block: int | None = None, top_k: int | None = None) -> tuple[Path, np.ndarray, np.ndarray]:
+def converted_drafter(
+    drafter: Path, target: Path, workdir: Path, device: str, block: int | None = None, top_k: int | None = None
+) -> tuple[Path, np.ndarray, np.ndarray]:
     """A DFlash-2-layout copy of the UBTree drafter: materialized factor tables as the selector codebooks.
 
     ``block`` truncates the drafted block: the drafter attends causally within its block, so the first ``block`` rows
     of a longer block compute the same lattice, and a tree of ``block - 1`` nodes never needs a deeper depth.
     ``top_k`` overrides the candidates per depth (the trained ``candidate_k`` by default).
     """
-    from qwen4.eval.replay_eval import load_draft
+    # From the UBTree training repository (see the module docstring).
+    from qwen4.eval.replay_eval import load_draft  # noqa: PLC0415
 
     config = json.loads((drafter / "config.json").read_text())
     dfl = config["dflash_config"]
@@ -149,7 +164,9 @@ def converted_drafter(drafter: Path, target: Path, workdir: Path, device: str,
             if name.startswith("bigram_selector."):
                 continue
             weights[name] = handle.get_tensor(name)
-        weights["candidate_selector.hidden_projection.weight"] = handle.get_tensor("bigram_selector.hidden_projection.weight")
+        weights["candidate_selector.hidden_projection.weight"] = handle.get_tensor(
+            "bigram_selector.hidden_projection.weight"
+        )
     weights.update(tables)
     out = workdir / "drafter"
     out.mkdir(parents=True, exist_ok=True)
@@ -175,16 +192,25 @@ def converted_drafter(drafter: Path, target: Path, workdir: Path, device: str,
 
 def shared_locations(source: Path) -> dict[str, dict]:
     """Locations (in the target's data file) of the tensors the drafter shares with the target."""
-    names = {"model.embed_tokens.weight", "model.embed_tokens.weight.row_scales", "lm_head.weight_t.qweight",
-             "lm_head.weight_t.scales"}
+    names = {
+        "model.embed_tokens.weight",
+        "model.embed_tokens.weight.row_scales",
+        "lm_head.weight_t.qweight",
+        "lm_head.weight_t.scales",
+    }
     found = {}
     for graph in ("model_int8kv.onnx", "dflash2.onnx"):
         model = onnx.load(source / graph, load_external_data=False)
         for tensor in model.graph.initializer:
             if tensor.name in names and tensor.name not in found and tensor.external_data:
                 ext = {e.key: e.value for e in tensor.external_data}
-                found[tensor.name] = {"location": ext["location"], "offset": int(ext["offset"]),
-                                      "length": int(ext["length"]), "dtype": tensor.data_type, "dims": list(tensor.dims)}
+                found[tensor.name] = {
+                    "location": ext["location"],
+                    "offset": int(ext["offset"]),
+                    "length": int(ext["length"]),
+                    "dtype": tensor.data_type,
+                    "dims": list(tensor.dims),
+                }
     missing = names - set(found)
     if missing:
         raise ValueError(f"shared tensors not found in {source}: {sorted(missing)}")
@@ -198,15 +224,21 @@ def add_depth_scales(model: onnx.ModelProto, alpha: np.ndarray, lam: np.ndarray,
     pair, unary = node.input
     depths = block - 1
     alpha, lam = alpha[:depths], lam[:depths]
-    graph.initializer.extend([
-        numpy_helper.from_array(alpha.astype(np.float32).reshape(1, depths, 1, 1), "ubtree.depth_alpha"),
-        numpy_helper.from_array(lam.astype(np.float32).reshape(1, depths, 1, 1), "ubtree.depth_lambda"),
-    ])
+    graph.initializer.extend(
+        [
+            numpy_helper.from_array(alpha.astype(np.float32).reshape(1, depths, 1, 1), "ubtree.depth_alpha"),
+            numpy_helper.from_array(lam.astype(np.float32).reshape(1, depths, 1, 1), "ubtree.depth_lambda"),
+        ]
+    )
     index = list(graph.node).index(node)
-    graph.node.insert(index, helper.make_node("Mul", [unary, "ubtree.depth_alpha"], ["/ubtree/unary_scaled"],
-                                              name="/ubtree/unary_scale"))
-    graph.node.insert(index + 1, helper.make_node("Mul", [pair, "ubtree.depth_lambda"], ["/ubtree/pair_scaled"],
-                                                  name="/ubtree/pair_scale"))
+    graph.node.insert(
+        index,
+        helper.make_node("Mul", [unary, "ubtree.depth_alpha"], ["/ubtree/unary_scaled"], name="/ubtree/unary_scale"),
+    )
+    graph.node.insert(
+        index + 1,
+        helper.make_node("Mul", [pair, "ubtree.depth_lambda"], ["/ubtree/pair_scaled"], name="/ubtree/pair_scale"),
+    )
     node.input[0] = "/ubtree/pair_scaled"
     node.input[1] = "/ubtree/unary_scaled"
 
@@ -236,7 +268,11 @@ def use_source_int4_lm_head(model: onnx.ModelProto, source: Path, out: Path) -> 
             copy = onnx.TensorProto()
             copy.CopyFrom(tensor)
             del copy.external_data[:]
-            for key, value in (("location", "ubtree.onnx.data"), ("offset", str(offset)), ("length", str(len(payload)))):
+            for key, value in (
+                ("location", "ubtree.onnx.data"),
+                ("offset", str(offset)),
+                ("length", str(len(payload))),
+            ):
                 entry = copy.external_data.add()
                 entry.key, entry.value = key, value
             model.graph.initializer.append(copy)
@@ -249,18 +285,25 @@ def use_source_int4_lm_head(model: onnx.ModelProto, source: Path, out: Path) -> 
     model.graph.initializer.extend(keep)
 
 
-def write_drafter(source: Path, out: Path, converted: Path, alpha: np.ndarray, lam: np.ndarray,
-                  lm_head_bits: int = 4) -> dict:
-    import build_package
-    import graph_builder as gb
+def write_drafter(
+    source: Path, out: Path, converted: Path, alpha: np.ndarray, lam: np.ndarray, lm_head_bits: int = 4
+) -> dict:
+    import build_package  # noqa: PLC0415
+    import graph_builder as gb  # noqa: PLC0415
 
     arch = gb.DFlashArchSpec.from_hf_dir(converted)
     rows = onnx.load(source / "dflash2.onnx", load_external_data=False)
     draft_rows = next(int(t.dims[0]) for t in rows.graph.initializer if t.name == "dflash2.cos_cache")
-    with tempfile.TemporaryDirectory(dir=out) as staging:
-        staging = Path(staging)
-        gb.build_dflash2_from_hf(converted, staging, shared_locations(source), build_package.fast_quant_prepack_batch,
-                                 max_position=draft_rows, dflash_arch=arch)
+    with tempfile.TemporaryDirectory(dir=out) as staging_dir:
+        staging = Path(staging_dir)
+        gb.build_dflash2_from_hf(
+            converted,
+            staging,
+            shared_locations(source),
+            build_package.fast_quant_prepack_batch,
+            max_position=draft_rows,
+            dflash_arch=arch,
+        )
         model = onnx.load(staging / "dflash2.onnx", load_external_data=False)
         add_depth_scales(model, alpha, lam, arch.block_size)
         for tensor in model.graph.initializer:
@@ -271,8 +314,10 @@ def write_drafter(source: Path, out: Path, converted: Path, alpha: np.ndarray, l
         if lm_head_bits == 4:
             use_source_int4_lm_head(model, source, out)
         onnx.save(model, out / "ubtree.onnx")
-    print(f"drafter: block {arch.block_size}, K {arch.selector_top_k}, causal {arch.is_causal}, rows {draft_rows}, "
-          f"LM head INT{lm_head_bits}")
+    print(
+        f"drafter: block {arch.block_size}, K {arch.selector_top_k}, causal {arch.is_causal}, rows {draft_rows}, "
+        f"LM head INT{lm_head_bits}"
+    )
     return {"filename": "ubtree.onnx", "block_size": arch.block_size, "selector_top_k": arch.selector_top_k}
 
 
@@ -288,16 +333,22 @@ def keep_source_drafter(source: Path, out: Path, tree_budget: int) -> dict:
     if tree_budget > int(dflash["num_draft_tokens"]) * int(dflash["selector_top_k"]):
         raise ValueError(f"tree budget {tree_budget} exceeds the drafter's lattice")
     print(f"drafter: source dflash2.onnx, block {dflash['block_size']}, K {dflash['selector_top_k']}")
-    return {"filename": "dflash2.onnx", "block_size": int(dflash["block_size"]),
-            "selector_top_k": int(dflash["selector_top_k"])}
+    return {
+        "filename": "dflash2.onnx",
+        "block_size": int(dflash["block_size"]),
+        "selector_top_k": int(dflash["selector_top_k"]),
+    }
 
 
 def write_weights_pool(source: Path, out: Path, share_lm_head: bool) -> None:
     lines = (source / "weights_pool.txt").read_text().splitlines()
     pool_of = {line.split()[2]: line.split()[3] for line in lines if line.startswith("session target ")}
     extra = []
-    if share_lm_head and "lm_head.weight_t.qweight" in pool_of and not any(
-            line.startswith("session dflash2 lm_head.weight_t.qweight") for line in lines):
+    if (
+        share_lm_head
+        and "lm_head.weight_t.qweight" in pool_of
+        and not any(line.startswith("session dflash2 lm_head.weight_t.qweight") for line in lines)
+    ):
         extra.append(f"session dflash2 lm_head.weight_t.qweight {pool_of['lm_head.weight_t.qweight']}")
     (out / "weights_pool.txt").write_text("\n".join(lines + extra) + "\n")
 
@@ -338,8 +389,9 @@ def write_recipe(args: argparse.Namespace) -> None:
     """build_recipe.json (arguments, sources, GenAI commit) and snapshots of the builders next to the package."""
     here = Path(__file__).resolve().parent
     try:
-        commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=here, capture_output=True, text=True,
-                                check=True).stdout.strip()
+        commit = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=here, capture_output=True, text=True, check=True
+        ).stdout.strip()
     except (OSError, subprocess.CalledProcessError):
         commit = ""
     recipe = {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}
@@ -353,22 +405,43 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--drafter", type=Path, default=None, help="UBTree checkpoint (required unless "
-                        "--keep-source-drafter)")
-    parser.add_argument("--keep-source-drafter", action="store_true",
-                        help="verify trees drafted by the source package's own DFlash-2 drafter (no UBTree weights)")
+    parser.add_argument(
+        "--drafter", type=Path, default=None, help="UBTree checkpoint (required unless --keep-source-drafter)"
+    )
+    parser.add_argument(
+        "--keep-source-drafter",
+        action="store_true",
+        help="verify trees drafted by the source package's own DFlash-2 drafter (no UBTree weights)",
+    )
     parser.add_argument("--target", type=Path, default=Path("/data/models/Qwen4-35B-A3B"))
     parser.add_argument("--tree-budget", type=int, default=7, help="tree nodes per step (verify rows - 1)")
     parser.add_argument("--supertree-width", type=int, default=12)
-    parser.add_argument("--sampled-proposal", choices=("greedy_path", "lattice"), default="greedy_path",
-                        help="sampled turns: deterministic tree (greedy_path) or hybrid sampled-tail tree (lattice)")
+    parser.add_argument(
+        "--sampled-proposal",
+        choices=("greedy_path", "lattice"),
+        default="greedy_path",
+        help="sampled turns: deterministic tree (greedy_path) or hybrid sampled-tail tree (lattice)",
+    )
     parser.add_argument("--tail-temperature", type=float, default=None, help="hybrid tree tail temperature factor")
-    parser.add_argument("--lm-head-bits", type=int, choices=(4, 8), default=4,
-                        help="drafter LM head: 4 = the source DFlash-2 drafter's INT4 copy, 8 = share the target's INT8")
-    parser.add_argument("--selector-top-k", type=int, default=None,
-                        help="candidates per depth (default: the drafter's trained candidate_k)")
-    parser.add_argument("--draft-block", type=int, default=None,
-                        help="drafted block (default: tree budget + 1, capped at the trained block)")
+    parser.add_argument(
+        "--lm-head-bits",
+        type=int,
+        choices=(4, 8),
+        default=4,
+        help="drafter LM head: 4 = the source DFlash-2 drafter's INT4 copy, 8 = share the target's INT8",
+    )
+    parser.add_argument(
+        "--selector-top-k",
+        type=int,
+        default=None,
+        help="candidates per depth (default: the drafter's trained candidate_k)",
+    )
+    parser.add_argument(
+        "--draft-block",
+        type=int,
+        default=None,
+        help="drafted block (default: tree budget + 1, capped at the trained block)",
+    )
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--readme", type=Path, default=None, help="README.md to place in the package")
     args = parser.parse_args()
@@ -393,8 +466,9 @@ def main() -> None:
         block = args.draft_block or min(args.tree_budget + 1, trained_block)
         if block - 1 < args.tree_budget:
             print(f"note: draft block {block} limits tree depth to {block - 1} (budget {args.tree_budget})")
-        converted, alpha, lam = converted_drafter(args.drafter, args.target, Path(work), args.device, block,
-                                                  args.selector_top_k)
+        converted, alpha, lam = converted_drafter(
+            args.drafter, args.target, Path(work), args.device, block, args.selector_top_k
+        )
         drafter = write_drafter(args.source, args.out, converted, alpha, lam, args.lm_head_bits)
     write_weights_pool(args.source, args.out, share_lm_head=args.lm_head_bits == 8)
     write_config(args.source, args.out, drafter, args)
