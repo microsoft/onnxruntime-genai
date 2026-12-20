@@ -1101,6 +1101,22 @@ Tree settings in `model.dflash2` (or `model.ubtree`) besides `tree_budget`:
   nodes outscore it, since none of its descendants can then be selected. This changes only the
   work (about 7 us instead of 80 us for 15 nodes from a 16-candidate, 15-step lattice), not the
   tree.
+- `adaptive_tree_budget` (default 0, off) with `adaptive_tree_cost_ratio`: a single request
+  verifies its `tree_budget`-node tree only when the drafter expects it to yield more tokens per
+  round than the tree's best `adaptive_tree_budget` nodes by more than `adaptive_tree_cost_ratio`
+  (the round cost of the full tree relative to the smaller one) times a margin of 1.25
+  (`ORTGENAI_UBTREE_ADAPTIVE_MARGIN`) for the drafter's overconfidence; otherwise it verifies the
+  smaller tree. The expected tokens are one plus the drafts' path probabilities at temperature 1.
+  The deterministic tree decides, so a sampled tree is drawn only after its size is fixed, and the
+  smaller tree's steps replay a captured graph like the full ones. `ORTGENAI_UBTREE_ADAPTIVE=0`
+  disables the choice.
+
+On H200, Muse Glimmer 1.5 30B with `tree_budget` 15 verifies 16 rows per round. Its DFlash 2
+drafter with `tree_temperature` 1.5, `adaptive_tree_budget` 7 and `adaptive_tree_cost_ratio` 1.22
+raises the SPEED-Bench c1 (greedy) output throughput to 314.1 tok/s from 297.4 for adaptive-width
+linear drafting (geometric mean over the eight cells). The UBTree drafter accepts 20-27% more
+tokens per round with the full tree, but 16-row rounds cost as much more than the mostly 8-row
+rounds of the adaptive drafters (299.5 tok/s); with the adaptive size it reaches 313.4 tok/s.
 
 Any prefill in a batch reduces tree verification in that batch to the mandatory token only.
 Commit consumes the pending tree even when no draft nodes were scheduled; a retryable

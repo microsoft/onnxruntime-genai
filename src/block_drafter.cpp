@@ -495,6 +495,61 @@ void BuildUbTreeProposal(const BlockDrafterLattice& lattice, int32_t anchor_toke
   }
 }
 
+float UbTreeExpectedTokens(std::span<const float> log_probs) noexcept {
+  float expected = 1.0f;
+  for (const float log_prob : log_probs) expected += std::exp(log_prob);
+  return expected;
+}
+
+void TrimUbTreeProposal(size_t budget, std::vector<int32_t>& tokens, std::vector<int32_t>& parent_ids,
+                        std::vector<int32_t>& depths, std::vector<float>& log_probs, std::vector<float>& scores) {
+  const size_t count = tokens.size();
+  if (budget >= count) return;
+  if (parent_ids.size() != count + 1 || depths.size() != count + 1 || log_probs.size() != count ||
+      scores.size() != count) {
+    throw std::logic_error("TrimUbTreeProposal requires BuildUbTreeProposal's per-node outputs.");
+  }
+  // Keep the `budget` best nodes as BuildUbTreeProposal would have selected them, in their original order. A node
+  // never outranks its parent (log-probabilities and a non-positive depth bonus only lower a path's score), and ties
+  // keep the earlier node, which a parent always is, so the kept set is a subtree.
+  thread_local std::vector<size_t> rank;
+  rank.resize(count);
+  std::iota(rank.begin(), rank.end(), size_t{0});
+  std::stable_sort(rank.begin(), rank.end(), [&](size_t a, size_t b) { return scores[a] > scores[b]; });
+  rank.resize(budget);
+  std::sort(rank.begin(), rank.end());
+  thread_local std::vector<int32_t> old_to_new;
+  old_to_new.assign(count + 1, -1);
+  old_to_new[0] = 0;
+  for (size_t i = 0; i < budget; ++i) {
+    old_to_new[rank[i] + 1] = static_cast<int32_t>(i + 1);
+  }
+  for (size_t i = 0; i < budget; ++i) {
+    const size_t old = rank[i];
+    const int32_t parent = old_to_new[static_cast<size_t>(parent_ids[old + 1])];
+    if (parent < 0 || static_cast<size_t>(parent) > i) {
+      throw std::logic_error("A trimmed UBTree proposal must keep every kept node's parent.");
+    }
+    tokens[i] = tokens[old];
+    parent_ids[i + 1] = parent;
+    depths[i + 1] = depths[old + 1];
+    log_probs[i] = log_probs[old];
+    scores[i] = scores[old];
+  }
+  tokens.resize(budget);
+  parent_ids.resize(budget + 1);
+  depths.resize(budget + 1);
+  log_probs.resize(budget);
+  scores.resize(budget);
+}
+
+bool IsAdaptiveUbTreeStep(const Config::Model::Dflash2& config, size_t request_count, size_t steady_verify_tokens,
+                          size_t tokens_per_request) noexcept {
+  return config.tree_budget > 0 && config.adaptive_tree_budget > 0 && request_count == 1 &&
+         steady_verify_tokens == static_cast<size_t>(config.tree_budget) + 1 &&
+         tokens_per_request == static_cast<size_t>(config.adaptive_tree_budget) + 1;
+}
+
 size_t EffectiveUbTreeDraftCap(const Config& config, size_t batch_size, int64_t committed_seq_len) {
   const auto& df_cfg = config.model.dflash2;
   if (df_cfg.tree_budget <= 0) {

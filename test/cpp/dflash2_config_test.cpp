@@ -4464,6 +4464,57 @@ TEST(Dflash2ConfigTest, ParsesUbTreeTemperatures) {
   EXPECT_THROW(OverlayConfig(bad, R"({"model": {"ubtree": {"tree_tail_temperature": 0}}})"), std::runtime_error);
 }
 
+TEST(Dflash2ConfigTest, TrimmedUbTreeEqualsTheTreeBuiltForTheSmallerBudget) {
+  std::mt19937 rng(11);
+  std::normal_distribution<float> normal(0.0f, 2.0f);
+  for (int trial = 0; trial < 200; ++trial) {
+    const size_t top_k = 4 + static_cast<size_t>(trial % 13);
+    const size_t steps = 1 + static_cast<size_t>(trial % 15);
+    BlockDrafterLattice lattice;
+    lattice.top_k = top_k;
+    lattice.candidate_ids.resize(steps * top_k);
+    lattice.scores.resize(steps * top_k * top_k);
+    for (size_t i = 0; i < lattice.candidate_ids.size(); ++i) lattice.candidate_ids[i] = static_cast<int32_t>(i);
+    for (float& score : lattice.scores) score = normal(rng);
+    const float temperature = trial % 2 == 0 ? 1.0f : 1.5f;
+    const float depth_bonus = trial % 3 == 0 ? -0.1f : 0.0f;
+    std::vector<int32_t> tokens, parents, depths;
+    std::vector<float> log_probs, scores;
+    BuildUbTreeProposal(lattice, 1, /*budget=*/15, /*supertree_width=*/12, depth_bonus, tokens, parents, depths,
+                        temperature, &log_probs, &scores);
+    std::vector<int32_t> small_tokens, small_parents, small_depths;
+    std::vector<float> small_log_probs;
+    BuildUbTreeProposal(lattice, 1, /*budget=*/7, /*supertree_width=*/12, depth_bonus, small_tokens, small_parents,
+                        small_depths, temperature, &small_log_probs);
+    TrimUbTreeProposal(7, tokens, parents, depths, log_probs, scores);
+    EXPECT_EQ(tokens, small_tokens) << trial;
+    EXPECT_EQ(parents, small_parents) << trial;
+    EXPECT_EQ(depths, small_depths) << trial;
+    EXPECT_EQ(log_probs, small_log_probs) << trial;
+  }
+  EXPECT_NEAR(UbTreeExpectedTokens(std::vector<float>{0.0f, std::log(0.5f)}), 2.5f, 1e-6f);
+}
+
+TEST(Dflash2ConfigTest, ParsesAdaptiveUbTreeOptions) {
+  Config config;
+  OverlayConfig(config, R"({"model": {"ubtree": {"tree_budget": 15, "adaptive_tree_budget": 7,
+                                                 "adaptive_tree_cost_ratio": 1.22}}})");
+  EXPECT_EQ(config.model.dflash2.adaptive_tree_budget, 7);
+  EXPECT_FLOAT_EQ(config.model.dflash2.adaptive_tree_cost_ratio, 1.22f);
+  // The smaller tree of a single request replays a captured graph; other partial widths do not.
+  EXPECT_TRUE(IsAdaptiveUbTreeStep(config.model.dflash2, 1, 16, 8));
+  EXPECT_FALSE(IsAdaptiveUbTreeStep(config.model.dflash2, 2, 16, 8));
+  EXPECT_FALSE(IsAdaptiveUbTreeStep(config.model.dflash2, 1, 16, 7));
+
+  Config no_ratio;
+  EXPECT_THROW(OverlayConfig(no_ratio, R"({"model": {"ubtree": {"tree_budget": 15, "adaptive_tree_budget": 7}}})"),
+               std::runtime_error);
+  Config too_wide;
+  EXPECT_THROW(OverlayConfig(too_wide, R"({"model": {"ubtree": {"tree_budget": 7, "adaptive_tree_budget": 7,
+                                                                 "adaptive_tree_cost_ratio": 1.2}}})"),
+               std::runtime_error);
+}
+
 TEST(Dflash2ConfigTest, SampleUbTreeProposalAndResidualVerificationPreserveTargetDistribution) {
   // 2-depth lattice over 4 candidate tokens {10, 11, 12, 13} with a skewed / mismatched drafter
   // vs target p_target = {0.35, 0.30, 0.25, 0.10}, verifying:

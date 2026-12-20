@@ -94,7 +94,21 @@ void BuildUbTreeProposal(const BlockDrafterLattice& lattice, int32_t anchor_toke
                          std::vector<float>* out_log_probs = nullptr,
                          std::vector<float>* out_scores = nullptr);
 
+// One plus the summed path probabilities of a tree's drafts (BuildUbTreeProposal's out_log_probs): the tokens a
+// verification round is expected to yield if the drafter's probabilities are calibrated.
+float UbTreeExpectedTokens(std::span<const float> log_probs) noexcept;
+
+// Cuts a BuildUbTreeProposal tree, with its out_log_probs and out_scores, to the `budget` nodes the builder would have
+// selected for that budget.
+void TrimUbTreeProposal(size_t budget, std::vector<int32_t>& tokens, std::vector<int32_t>& parent_ids,
+                        std::vector<int32_t>& depths, std::vector<float>& log_probs, std::vector<float>& scores);
+
 size_t EffectiveUbTreeDraftCap(const Config& config, size_t batch_size, int64_t committed_seq_len);
+
+// Whether a step of `tokens_per_request` rows is the smaller tree of an adaptive UBTree (adaptive_tree_budget) whose
+// full tree takes `steady_verify_tokens` rows; such steps replay a captured graph like the full ones.
+bool IsAdaptiveUbTreeStep(const Config::Model::Dflash2& config, size_t request_count, size_t steady_verify_tokens,
+                          size_t tokens_per_request) noexcept;
 
 void SampleUbTreeProposal(const BlockDrafterLattice& lattice, int32_t anchor_token, size_t budget,
                           size_t supertree_width, float depth_bonus,

@@ -220,10 +220,13 @@ void SimpleDecoder::Decode(ScheduledRequests& scheduled_requests,
                    model_->config_->model.dflash2, scheduled_requests.size(),
                    scheduled_requests[0]->TurnPolicy().IsGreedy(), steady_verify_tokens - 1) &&
                steady_verify_tokens == 8 &&
-               (tokens_per_request == 3 || tokens_per_request == 5))) {
+               (tokens_per_request == 3 || tokens_per_request == 5)) &&
+             !IsAdaptiveUbTreeStep(model_->config_->model.dflash2, scheduled_requests.size(), steady_verify_tokens,
+                                   tokens_per_request)) {
     // Partial DFlash2 verification widths (2..steady_verify_tokens-1) only occur on truncated tail
     // steps at the end of a turn; running them eagerly avoids one-shot 1600-node graph captures.
-    // Adaptive verify buckets (K in {2, 4, 7} -> M in {3, 5, 8}) stay graph-captured.
+    // Adaptive verify buckets (K in {2, 4, 7} -> M in {3, 5, 8}) and an adaptive UBTree's smaller tree stay
+    // graph-captured.
     fallback = GraphFallback::kPartialSpeculativeStep;
   } else {
     const auto key = GraphKeyForContext(scheduled_requests.size(), tokens_per_request,

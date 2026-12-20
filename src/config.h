@@ -944,6 +944,12 @@ struct Config {
       float tree_temperature{1.0f};     // Divides the edge scores that rank UBTree paths (> 1 widens the tree).
       // A sampled UBTree node's last child is drawn from the tail of its row at the turn's temperature times this.
       float tree_tail_temperature{1.0f};
+      // Adaptive UBTree size (0 = off): a single request verifies its tree_budget-node tree only when the drafter
+      // expects it to yield more tokens per round than its best adaptive_tree_budget nodes by more than
+      // adaptive_tree_cost_ratio (> 0), the round cost of the full tree relative to the smaller one, times a margin;
+      // otherwise the smaller tree.
+      int adaptive_tree_budget{0};
+      float adaptive_tree_cost_ratio{0.0f};
       // How a sampled (non-greedy) turn drafts. Greedy turns always walk the lattice greedily.
       enum class SampledProposal {
         None,         // Sampled turns decode without block drafts.

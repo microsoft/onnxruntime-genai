@@ -1777,6 +1777,17 @@ struct Dflash2_Element : JSON::Element {
         throw std::runtime_error(std::string{name} + " must be finite and > 0");
       }
       (name == "tree_temperature" ? v_.tree_temperature : v_.tree_tail_temperature) = static_cast<float>(temperature);
+    } else if (name == "adaptive_tree_budget") {
+      v_.adaptive_tree_budget = SafeDoubleToInt(JSON::Get<double>(value), name);
+      if (v_.adaptive_tree_budget < 0 || v_.adaptive_tree_budget > 31) {
+        throw std::runtime_error("adaptive_tree_budget must be in [0, 31]");
+      }
+    } else if (name == "adaptive_tree_cost_ratio") {
+      const double ratio = JSON::Get<double>(value);
+      if (!std::isfinite(ratio) || ratio <= 0.0) {
+        throw std::runtime_error("adaptive_tree_cost_ratio must be finite and > 0");
+      }
+      v_.adaptive_tree_cost_ratio = static_cast<float>(ratio);
     } else if (name == "independent_sampling") {
       independent_sampling_ = JSON::Get<bool>(value);
     } else if (name == "sampled_proposal") {
@@ -1888,6 +1899,11 @@ struct Dflash2_Element : JSON::Element {
       throw std::runtime_error(
           "UBTree tree verification (tree_budget > 0) supports sampled_proposal none, greedy_path or "
           "lattice, not independent");
+    }
+    if (v_.adaptive_tree_budget > 0 &&
+        (v_.adaptive_tree_budget >= v_.tree_budget || !(v_.adaptive_tree_cost_ratio > 0.0f))) {
+      throw std::runtime_error(
+          "adaptive_tree_budget must be smaller than tree_budget and needs adaptive_tree_cost_ratio > 0");
     }
   }
 

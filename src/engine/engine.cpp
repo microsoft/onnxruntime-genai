@@ -269,6 +269,11 @@ Engine::Engine(std::shared_ptr<Model> model, EngineDependencies dependencies)
     // able to fail the step with a bad_alloc.
     dflash2_feeds_.reserve(max_batch_size);
     dflash2_draft_widths_.reserve(max_batch_size);
+    GetEnv("ORTGENAI_UBTREE_ADAPTIVE", dflash2_adaptive_tree_enabled_);
+    if (const auto margin = GetEnv("ORTGENAI_UBTREE_ADAPTIVE_MARGIN"); !margin.empty()) {
+      const float parsed = std::strtof(margin.c_str(), nullptr);
+      if (parsed > 0.0f && std::isfinite(parsed)) dflash2_adaptive_tree_margin_ = parsed;
+    }
     dflash2_drafts_.reserve(max_batch_size);
     dflash2_draft_distributions_.reserve(max_batch_size);
     dflash2_lattices_.reserve(max_batch_size);
@@ -448,9 +453,13 @@ void Engine::PrepareDflash2Feeds(const StepPlan& plan,
     feed.wants_drafts = drafts_enabled && width > 0 &&
                         results[i].token_appended && !results[i].done &&
                         !entry.request->DraftTokenValidationError(tree_mode);
+    // A single request's tree adapts its node budget (PublishDflash2DraftResults) where a path would adapt its width.
     feed.adaptive_draft_width =
-        feed.wants_drafts && BlockDrafter::IsAdaptiveDraftEnabled(model_->config_->model.dflash2,
-                                                                  plan.requests.size(), greedy, width);
+        feed.wants_drafts &&
+        (tree_mode ? dflash2_adaptive_tree_enabled_ && dflash2_cfg.adaptive_tree_budget > 0 &&
+                         plan.requests.size() == 1 && width == static_cast<size_t>(dflash2_cfg.tree_budget)
+                   : BlockDrafter::IsAdaptiveDraftEnabled(model_->config_->model.dflash2, plan.requests.size(),
+                                                          greedy, width));
     feed.anchor_token = results[i].token;
     dflash2_feeds_.push_back(feed);
     dflash2_draft_widths_.push_back(width);
@@ -554,10 +563,39 @@ void Engine::PublishDflash2DraftResults() {
         const bool sample_tree = !policy.IsGreedy() && sampled_ubtree_enabled &&
                                  dflash2_cfg.sampled_proposal ==
                                      Config::Model::Dflash2::SampledProposal::Lattice;
+        const size_t supertree_width = static_cast<size_t>(dflash2_cfg.supertree_width);
+        size_t budget = dflash2_draft_widths_[i];
+        bool built = false;  // drafts / tree_parents / tree_depths hold the deterministic tree of `budget` nodes
+        if (dflash2_feeds_[i].adaptive_draft_width) {
+          // The deterministic tree decides, before a sampled tree draws anything: the full tree is verified only when
+          // its expected tokens per round exceed those of its best adaptive_tree_budget nodes by more than their
+          // round-cost ratio times a margin for the drafter's overconfidence.
+          const size_t narrow = static_cast<size_t>(dflash2_cfg.adaptive_tree_budget);
+          BuildUbTreeProposal(*lattice, dflash2_feeds_[i].anchor_token, budget, supertree_width,
+                              dflash2_cfg.tree_depth_bonus, drafts, tree_parents, tree_depths,
+                              dflash2_cfg.tree_temperature, &dflash2_tree_log_probs_, &dflash2_tree_scores_);
+          built = true;
+          if (drafts.size() > narrow) {
+            const float wide_tokens = UbTreeExpectedTokens(dflash2_tree_log_probs_);
+            auto& trimmed = dflash2_tree_trimmed_;
+            trimmed.tokens.assign(drafts.begin(), drafts.end());
+            trimmed.parent_ids.assign(tree_parents.begin(), tree_parents.end());
+            trimmed.depths.assign(tree_depths.begin(), tree_depths.end());
+            TrimUbTreeProposal(narrow, trimmed.tokens, trimmed.parent_ids, trimmed.depths, dflash2_tree_log_probs_,
+                               dflash2_tree_scores_);
+            const float narrow_tokens = UbTreeExpectedTokens(dflash2_tree_log_probs_);
+            if (!(wide_tokens >
+                  dflash2_adaptive_tree_margin_ * dflash2_cfg.adaptive_tree_cost_ratio * narrow_tokens)) {
+              budget = narrow;
+              drafts.swap(trimmed.tokens);
+              tree_parents.swap(trimmed.parent_ids);
+              tree_depths.swap(trimmed.depths);
+            }
+          }
+        }
         if (sample_tree) {
           dflash2_rng_checkpoints_.emplace_back(&request, request.draft_rng_);
-          SampleUbTreeProposal(*lattice, dflash2_feeds_[i].anchor_token, dflash2_draft_widths_[i],
-                               static_cast<size_t>(dflash2_cfg.supertree_width),
+          SampleUbTreeProposal(*lattice, dflash2_feeds_[i].anchor_token, budget, supertree_width,
                                dflash2_cfg.tree_depth_bonus,
                                policy.temperature, policy.top_k, policy.top_p,
                                request.draft_rng_, drafts, tree_parents, tree_depths,
@@ -569,10 +607,11 @@ void Engine::PublishDflash2DraftResults() {
           }
           continue;
         }
-        BuildUbTreeProposal(*lattice, dflash2_feeds_[i].anchor_token, dflash2_draft_widths_[i],
-                            static_cast<size_t>(dflash2_cfg.supertree_width),
-                            dflash2_cfg.tree_depth_bonus, drafts, tree_parents, tree_depths,
-                            dflash2_cfg.tree_temperature);
+        if (!built) {
+          BuildUbTreeProposal(*lattice, dflash2_feeds_[i].anchor_token, budget, supertree_width,
+                              dflash2_cfg.tree_depth_bonus, drafts, tree_parents, tree_depths,
+                              dflash2_cfg.tree_temperature);
+        }
         request.SetDraftTree(drafts, tree_parents, tree_depths);
         continue;
       }
