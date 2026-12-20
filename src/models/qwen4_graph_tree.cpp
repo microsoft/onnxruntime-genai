@@ -305,12 +305,13 @@ void Qwen4GraphEngine::DraftTreeSlot(const uint8_t* features, size_t rows, size_
     const bool hybrid = cfg.sampled_proposal == Config::Model::Dflash2::SampledProposal::Lattice;
     if (hybrid && token_samplers_[0] && sampling.target_distribution && sampling.uniform &&
         sampling.temperature > 0.0f) {
-      SampleUbTreeProposal(lattice, anchor, budget, width, cfg.tree_depth_bonus,
-                           sampling.temperature * cfg.tree_tail_temperature, sampling.top_k, sampling.top_p,
-                           tree_draft_rng_, tokens, parents, depths, tree_distributions_);
+      SampleUbTreeProposal(lattice, anchor, budget, width, cfg.tree_depth_bonus, sampling.temperature, sampling.top_k,
+                           sampling.top_p, tree_draft_rng_, tokens, parents, depths, tree_distributions_,
+                           cfg.tree_temperature, cfg.tree_tail_temperature);
     } else {
       tree_distributions_.clear();
-      BuildUbTreeProposal(lattice, anchor, budget, width, cfg.tree_depth_bonus, tokens, parents, depths);
+      BuildUbTreeProposal(lattice, anchor, budget, width, cfg.tree_depth_bonus, tokens, parents, depths,
+                          cfg.tree_temperature);
     }
   } else {
     tree_distributions_.clear();
