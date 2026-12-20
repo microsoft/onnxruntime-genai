@@ -54,7 +54,9 @@ candidate lattice becomes a pruned tree of `tree_budget` nodes (`supertree_width
 depth added to the position), the host walks it (greedy: the argmax; sampled: the target's sample, following the
 matching child, or with `sampled_proposal` `lattice` a hybrid tree checked by recursive rejection), and the plane copies
 the accepted path's captured rows, QSA KV rows and re-pooled index keys into place before replaying the kept state
-updates. `tools/python/qwen4_ubtree/build_ubtree_package.py` builds such a package from a DFlash2 package.
+updates. `tools/python/qwen4_ubtree/build_ubtree_package.py` builds such a package from a DFlash2 package. The tree
+operators need ONNX Runtime with tree verification on CausalConvWithState and the QSA PackedSparseAttentionIndexer
+([microsoft/onnxruntime#34735](https://github.com/microsoft/onnxruntime/pull/34735)).
 
 - Tree verification serves one request slot (every `max_batch_size` is 1).
 - With a staged PLE table the rows of a tree step are prepared by the plane's `prep_tree_staged` after one read of the
