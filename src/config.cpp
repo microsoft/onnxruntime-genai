@@ -1771,6 +1771,12 @@ struct Dflash2_Element : JSON::Element {
         throw std::runtime_error("tree_depth_bonus must be finite and <= 0");
       }
       v_.tree_depth_bonus = static_cast<float>(bonus);
+    } else if (name == "tree_temperature" || name == "tree_tail_temperature") {
+      const double temperature = JSON::Get<double>(value);
+      if (!std::isfinite(temperature) || temperature <= 0.0) {
+        throw std::runtime_error(std::string{name} + " must be finite and > 0");
+      }
+      (name == "tree_temperature" ? v_.tree_temperature : v_.tree_tail_temperature) = static_cast<float>(temperature);
     } else if (name == "independent_sampling") {
       independent_sampling_ = JSON::Get<bool>(value);
     } else if (name == "sampled_proposal") {

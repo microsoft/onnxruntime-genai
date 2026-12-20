@@ -561,7 +561,7 @@ void Engine::PublishDflash2DraftResults() {
                                dflash2_cfg.tree_depth_bonus,
                                policy.temperature, policy.top_k, policy.top_p,
                                request.draft_rng_, drafts, tree_parents, tree_depths,
-                               distributions);
+                               distributions, dflash2_cfg.tree_temperature, dflash2_cfg.tree_tail_temperature);
           if (!drafts.empty()) {
             request.SetDraftTree(drafts, tree_parents, tree_depths, distributions);
           } else {
@@ -571,7 +571,8 @@ void Engine::PublishDflash2DraftResults() {
         }
         BuildUbTreeProposal(*lattice, dflash2_feeds_[i].anchor_token, dflash2_draft_widths_[i],
                             static_cast<size_t>(dflash2_cfg.supertree_width),
-                            dflash2_cfg.tree_depth_bonus, drafts, tree_parents, tree_depths);
+                            dflash2_cfg.tree_depth_bonus, drafts, tree_parents, tree_depths,
+                            dflash2_cfg.tree_temperature);
         request.SetDraftTree(drafts, tree_parents, tree_depths);
         continue;
       }

@@ -941,6 +941,9 @@ struct Config {
       int tree_budget_long_context{0};  // Optional tree_budget cap at long context (>= 16K); 0 = auto.
       int supertree_width{12};          // UBTree beam width per depth.
       float tree_depth_bonus{0.0f};     // Non-positive UBTree depth bonus.
+      float tree_temperature{1.0f};     // Divides the edge scores that rank UBTree paths (> 1 widens the tree).
+      // A sampled UBTree node's last child is drawn from the tail of its row at the turn's temperature times this.
+      float tree_tail_temperature{1.0f};
       // How a sampled (non-greedy) turn drafts. Greedy turns always walk the lattice greedily.
       enum class SampledProposal {
         None,         // Sampled turns decode without block drafts.

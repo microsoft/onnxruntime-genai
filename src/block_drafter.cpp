@@ -272,9 +272,14 @@ void BuildUbTreeProposal(const BlockDrafterLattice& lattice, int32_t anchor_toke
                          size_t supertree_width, float depth_bonus,
                          std::vector<int32_t>& out_tokens,
                          std::vector<int32_t>& out_parent_ids,
-                         std::vector<int32_t>& out_depths) {
+                         std::vector<int32_t>& out_depths,
+                         float temperature,
+                         std::vector<float>* out_log_probs,
+                         std::vector<float>* out_scores) {
   const size_t candidate_k = lattice.top_k;
   const size_t depth_count = lattice.Steps();
+  if (out_log_probs) out_log_probs->clear();
+  if (out_scores) out_scores->clear();
   if (candidate_k == 0 || depth_count == 0 ||
       lattice.scores.size() != lattice.candidate_ids.size() * candidate_k || budget == 0) {
     out_tokens.clear();
@@ -282,28 +287,58 @@ void BuildUbTreeProposal(const BlockDrafterLattice& lattice, int32_t anchor_toke
     out_depths.clear();
     return;
   }
+  const float inv_temperature = temperature > 0.0f && std::isfinite(temperature) ? 1.0f / temperature : 1.0f;
   const size_t width = std::min(std::max<size_t>(1, supertree_width), candidate_k);
   const size_t max_nodes = 1 + depth_count * width;
   const size_t actual_budget = std::min(budget, max_nodes - 1);
   constexpr float neg_inf = -std::numeric_limits<float>::max();
   const auto valid_edge = [](float score) { return std::isfinite(score) && score > neg_inf * 0.5f; };
 
-  std::vector<int32_t> tokens(max_nodes, 0);
-  std::vector<int32_t> parents(max_nodes, -1);
-  std::vector<int32_t> depths(max_nodes, 0);
-  std::vector<float> scores(max_nodes, neg_inf);
+  // Called on every speculative step, so the working vectors keep their capacity between calls.
+  thread_local struct Scratch {
+    std::vector<int32_t> tokens, parents, depths, frontier_nodes, next_frontier_nodes, old_to_new;
+    std::vector<float> scores, log_probs, frontier_scores, frontier_log_probs, next_frontier_scores,
+        next_frontier_log_probs, expanded_log_probs, kept_scores;
+    std::vector<size_t> frontier_cands, next_frontier_cands, order;
+    std::vector<std::pair<float, size_t>> expanded;
+  } scratch;
+  auto& tokens = scratch.tokens;
+  auto& parents = scratch.parents;
+  auto& depths = scratch.depths;
+  auto& scores = scratch.scores;
+  auto& log_probs = scratch.log_probs;  // at temperature 1
+  tokens.assign(max_nodes, 0);
+  parents.assign(max_nodes, -1);
+  depths.assign(max_nodes, 0);
+  scores.assign(max_nodes, neg_inf);
+  log_probs.assign(max_nodes, 0.0f);
   tokens[0] = anchor_token;
   scores[0] = 0.0f;
 
-  std::vector<int32_t> frontier_nodes(width, 0);
-  std::vector<size_t> frontier_cands(width, 0);
-  std::vector<float> frontier_scores(width, neg_inf);
+  auto& frontier_nodes = scratch.frontier_nodes;
+  auto& frontier_cands = scratch.frontier_cands;
+  auto& frontier_scores = scratch.frontier_scores;
+  auto& frontier_log_probs = scratch.frontier_log_probs;
+  frontier_nodes.assign(width, 0);
+  frontier_cands.assign(width, 0);
+  frontier_scores.assign(width, neg_inf);
+  frontier_log_probs.assign(width, 0.0f);
   frontier_scores[0] = 0.0f;
 
-  std::vector<std::pair<float, size_t>> expanded(width * candidate_k);
-  std::vector<int32_t> next_frontier_nodes(width, 0);
-  std::vector<size_t> next_frontier_cands(width, 0);
-  std::vector<float> next_frontier_scores(width, neg_inf);
+  auto& expanded = scratch.expanded;
+  auto& expanded_log_probs = scratch.expanded_log_probs;
+  auto& next_frontier_nodes = scratch.next_frontier_nodes;
+  auto& next_frontier_cands = scratch.next_frontier_cands;
+  auto& next_frontier_scores = scratch.next_frontier_scores;
+  auto& next_frontier_log_probs = scratch.next_frontier_log_probs;
+  expanded.resize(width * candidate_k);
+  expanded_log_probs.assign(width * candidate_k, 0.0f);
+  auto& kept_scores = scratch.kept_scores;  // selection scores of the nodes picked so far
+  kept_scores.clear();
+  next_frontier_nodes.assign(width, 0);
+  next_frontier_cands.assign(width, 0);
+  next_frontier_scores.assign(width, neg_inf);
+  next_frontier_log_probs.assign(width, 0.0f);
 
   for (size_t depth = 0; depth < depth_count; ++depth) {
     const float* depth_edges = lattice.scores.data() + depth * candidate_k * candidate_k;
@@ -319,36 +354,50 @@ void BuildUbTreeProposal(const BlockDrafterLattice& lattice, int32_t anchor_toke
       }
       // DFlash 2 emits raw logits, while UBTree emits log probabilities. Normalize both per predecessor.
       float log_sum = 0.0f;
+      float log_sum_1 = 0.0f;
       if (row_max != neg_inf) {
         float sum = 0.0f;
+        float sum_1 = 0.0f;
         for (size_t s = 0; s < candidate_k; ++s) {
-          if (valid_edge(edge_row[s])) sum += std::exp(edge_row[s] - row_max);
+          if (valid_edge(edge_row[s])) {
+            sum += std::exp((edge_row[s] - row_max) * inv_temperature);
+            sum_1 += std::exp(edge_row[s] - row_max);
+          }
         }
         log_sum = std::log(sum);
+        log_sum_1 = std::log(sum_1);
       }
       for (size_t s = 0; s < candidate_k; ++s) {
         const size_t flat = p * candidate_k + s;
         const float raw_edge = edge_row[s];
         float val = neg_inf;
         if (row_max != neg_inf && valid_edge(raw_edge)) {
-          val = f_score + ((raw_edge - row_max) - log_sum);
+          val = f_score + ((raw_edge - row_max) * inv_temperature - log_sum);
           if (!std::isfinite(val)) val = neg_inf;
+          expanded_log_probs[flat] = frontier_log_probs[p] + ((raw_edge - row_max) - log_sum_1);
         }
         expanded[flat] = {val, flat};
       }
     }
-    std::sort(
-        expanded.begin(), expanded.end(),
-        [](const auto& a, const auto& b) {
-          if (a.first != b.first) return a.first > b.first;
-          return a.second < b.second;
-        });
+    const auto better = [](const auto& a, const auto& b) {
+      if (a.first != b.first) return a.first > b.first;
+      return a.second < b.second;
+    };
+    // Only the best `width` expansions survive. Order just that prefix; a duplicate sibling sorts the rest below.
+    size_t sorted = std::min(width, expanded.size());
+    std::partial_sort(expanded.begin(), expanded.begin() + static_cast<std::ptrdiff_t>(sorted), expanded.end(),
+                      better);
     const size_t start = 1 + depth * width;
     std::fill(next_frontier_nodes.begin(), next_frontier_nodes.end(), int32_t{0});
     std::fill(next_frontier_cands.begin(), next_frontier_cands.end(), size_t{0});
     std::fill(next_frontier_scores.begin(), next_frontier_scores.end(), neg_inf);
+    std::fill(next_frontier_log_probs.begin(), next_frontier_log_probs.end(), 0.0f);
     size_t picked = 0;
     for (size_t idx = 0; idx < expanded.size() && picked < width; ++idx) {
+      if (idx == sorted) {
+        std::sort(expanded.begin() + static_cast<std::ptrdiff_t>(sorted), expanded.end(), better);
+        sorted = expanded.size();
+      }
       const float sc = expanded[idx].first;
       if (sc <= neg_inf * 0.5f) break;
       const size_t flat = expanded[idx].second;
@@ -368,19 +417,39 @@ void BuildUbTreeProposal(const BlockDrafterLattice& lattice, int32_t anchor_toke
       tokens[start + picked] = tok;
       depths[start + picked] = static_cast<int32_t>(depth + 1);
       scores[start + picked] = sc;
+      log_probs[start + picked] = expanded_log_probs[flat];
       next_frontier_nodes[picked] = static_cast<int32_t>(start + picked);
       next_frontier_cands[picked] = succ;
       next_frontier_scores[picked] = sc;
+      next_frontier_log_probs[picked] = expanded_log_probs[flat];
       ++picked;
     }
     frontier_nodes.swap(next_frontier_nodes);
     frontier_cands.swap(next_frontier_cands);
     frontier_scores.swap(next_frontier_scores);
+    frontier_log_probs.swap(next_frontier_log_probs);
     if (picked == 0) break;
+    // A node never outscores its parent, so once `actual_budget` nodes score at least t, a frontier node below t can
+    // neither be selected nor have a selected descendant. Dropping it only skips work: at one depth the selection
+    // score is the path score plus a common offset, so the dropped nodes' children could not have outranked a
+    // selectable node for a beam slot.
+    for (size_t slot = 0; slot < picked; ++slot) {
+      kept_scores.push_back(frontier_scores[slot] + depth_bonus * static_cast<float>(depth + 1));
+    }
+    if (kept_scores.size() >= actual_budget) {
+      std::nth_element(kept_scores.begin(), kept_scores.begin() + static_cast<std::ptrdiff_t>(actual_budget - 1),
+                       kept_scores.end(), std::greater<float>());
+      const float threshold = kept_scores[actual_budget - 1];
+      for (size_t slot = 0; slot < picked; ++slot) {
+        if (frontier_scores[slot] + depth_bonus * static_cast<float>(depth + 1) < threshold) {
+          frontier_scores[slot] = neg_inf;
+        }
+      }
+    }
   }
 
-  std::vector<size_t> order;
-  order.reserve(max_nodes - 1);
+  auto& order = scratch.order;
+  order.clear();
   for (size_t node = 1; node < max_nodes; ++node) {
     if (scores[node] > neg_inf * 0.5f && std::isfinite(scores[node])) {
       order.push_back(node);
@@ -395,7 +464,8 @@ void BuildUbTreeProposal(const BlockDrafterLattice& lattice, int32_t anchor_toke
   order.resize(selected_count);
   std::sort(order.begin(), order.end());
 
-  std::vector<int32_t> old_to_new(max_nodes, -1);
+  auto& old_to_new = scratch.old_to_new;
+  old_to_new.assign(max_nodes, -1);
   old_to_new[0] = 0;
   for (size_t i = 0; i < selected_count; ++i) {
     old_to_new[order[i]] = static_cast<int32_t>(i + 1);
@@ -404,11 +474,15 @@ void BuildUbTreeProposal(const BlockDrafterLattice& lattice, int32_t anchor_toke
   out_tokens.resize(selected_count);
   out_parent_ids.resize(selected_count + 1);
   out_depths.resize(selected_count + 1);
+  if (out_log_probs) out_log_probs->resize(selected_count);
+  if (out_scores) out_scores->resize(selected_count);
   out_parent_ids[0] = -1;
   out_depths[0] = 0;
   for (size_t i = 0; i < selected_count; ++i) {
     const size_t old_node = order[i];
     out_tokens[i] = tokens[old_node];
+    if (out_log_probs) (*out_log_probs)[i] = log_probs[old_node];
+    if (out_scores) (*out_scores)[i] = scores[old_node] + depth_bonus * static_cast<float>(depths[old_node]);
     const int32_t old_parent = parents[old_node];
     const int32_t new_parent = (old_parent >= 0 && static_cast<size_t>(old_parent) < max_nodes)
                                    ? old_to_new[static_cast<size_t>(old_parent)]
@@ -470,7 +544,9 @@ void SampleUbTreeProposal(const BlockDrafterLattice& lattice, int32_t anchor_tok
                           std::vector<int32_t>& out_tokens,
                           std::vector<int32_t>& out_parent_ids,
                           std::vector<int32_t>& out_depths,
-                          std::vector<TargetTokenSelection>& out_distributions) {
+                          std::vector<TargetTokenSelection>& out_distributions,
+                          float tree_temperature,
+                          float tail_temperature) {
   const size_t candidate_k = lattice.top_k;
   const size_t depth_count = lattice.Steps();
   out_tokens.clear();
@@ -485,7 +561,7 @@ void SampleUbTreeProposal(const BlockDrafterLattice& lattice, int32_t anchor_tok
 
   // Build the tree skeleton from the normalized selector rows.
   BuildUbTreeProposal(lattice, anchor_token, budget, supertree_width, depth_bonus,
-                      out_tokens, out_parent_ids, out_depths);
+                      out_tokens, out_parent_ids, out_depths, tree_temperature);
   const size_t node_count = out_tokens.size();
   if (node_count == 0) {
     return;
@@ -619,11 +695,17 @@ void SampleUbTreeProposal(const BlockDrafterLattice& lattice, int32_t anchor_tok
       TargetTokenSelection tail_dist;
       tail_dist.indices.reserve(s_count - tail_begin);
       tail_dist.probs.reserve(s_count - tail_begin);
+      // The tail is drawn at the turn's temperature times tail_temperature: base_probs[idx] is proportional to
+      // exp(score / temperature), so its power 1 / tail_temperature is proportional to the sharpened probability.
+      const float tail_exponent =
+          tail_temperature > 0.0f && std::isfinite(tail_temperature) ? 1.0f / tail_temperature : 1.0f;
       float tail_sum = 0.0f;
       for (size_t idx = tail_begin; idx < s_count; ++idx) {
+        const float p = tail_exponent == 1.0f ? base_probs[idx]
+                                              : std::pow(base_probs[idx] / base_probs[tail_begin], tail_exponent);
         tail_dist.indices.push_back(base_tokens[idx]);
-        tail_dist.probs.push_back(base_probs[idx]);
-        tail_sum += base_probs[idx];
+        tail_dist.probs.push_back(p);
+        tail_sum += p;
       }
       const size_t last_v = kids[k - 1];
       if (tail_sum > 0.0f && std::isfinite(tail_sum)) {

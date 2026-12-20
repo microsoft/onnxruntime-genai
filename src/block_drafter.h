@@ -81,11 +81,18 @@ void BlockDrafterSampleLatticePath(const BlockDrafterLattice& lattice, size_t st
                                    std::vector<int32_t>& tokens,
                                    std::vector<TargetTokenSelection>& distributions);
 
+// Edge scores are divided by `temperature` before each predecessor's log-softmax ranks the paths; a temperature above
+// 1 flattens the drafter's confidence and spends more of the budget on siblings near the root. `out_log_probs`, when
+// given, receives each draft's cumulative log-probability at temperature 1, and `out_scores` the score that selected
+// it, in the order of `out_tokens`.
 void BuildUbTreeProposal(const BlockDrafterLattice& lattice, int32_t anchor_token, size_t budget,
                          size_t supertree_width, float depth_bonus,
                          std::vector<int32_t>& out_tokens,
                          std::vector<int32_t>& out_parent_ids,
-                         std::vector<int32_t>& out_depths);
+                         std::vector<int32_t>& out_depths,
+                         float temperature = 1.0f,
+                         std::vector<float>* out_log_probs = nullptr,
+                         std::vector<float>* out_scores = nullptr);
 
 size_t EffectiveUbTreeDraftCap(const Config& config, size_t batch_size, int64_t committed_seq_len);
 
@@ -96,7 +103,9 @@ void SampleUbTreeProposal(const BlockDrafterLattice& lattice, int32_t anchor_tok
                           std::vector<int32_t>& out_tokens,
                           std::vector<int32_t>& out_parent_ids,
                           std::vector<int32_t>& out_depths,
-                          std::vector<TargetTokenSelection>& out_distributions);
+                          std::vector<TargetTokenSelection>& out_distributions,
+                          float tree_temperature = 1.0f,
+                          float tail_temperature = 1.0f);
 
 /**
  * @brief Hosts a DFlash 2 or DSpark block-drafter ONNX session.

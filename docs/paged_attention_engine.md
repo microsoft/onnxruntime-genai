@@ -1090,6 +1090,18 @@ These are tree proposal modes, distinct from the linear DFlash 2 paths below.
 Intermediate prefill can use the CUDA append-only drafter attention path only in eager runs,
 not in runs that capture or replay a CUDA graph.
 
+Tree settings in `model.dflash2` (or `model.ubtree`) besides `tree_budget`:
+- `tree_temperature` (default 1) divides the selector scores before each predecessor's
+  log-softmax ranks the paths. Above 1 it spends more of the budget on siblings near the root;
+  Muse Glimmer's DFlash 2 chain selector verifies its best trees at 1.5.
+- `tree_tail_temperature` (default 1): in a sampled tree, a node's last child is drawn from the
+  rest of the node's row at the turn's temperature times this factor, and verification tests it
+  against that distribution, so the output keeps the target's sampling distribution.
+- The beam search keeps `supertree_width` paths per depth but drops a path once `tree_budget`
+  nodes outscore it, since none of its descendants can then be selected. This changes only the
+  work (about 7 us instead of 80 us for 15 nodes from a 16-candidate, 15-step lattice), not the
+  tree.
+
 Any prefill in a batch reduces tree verification in that batch to the mandatory token only.
 Commit consumes the pending tree even when no draft nodes were scheduled; a retryable
 rollback still preserves it. Engine-hosted UBTree does not support prefix caching:
