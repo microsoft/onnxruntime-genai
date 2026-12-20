@@ -4,6 +4,10 @@
       --out /data/models/Qwen4-35B-A3B-ONNX/qmoe_int4_ubtree --drafter <UBTree checkpoint> \
       --target /data/models/Qwen4-35B-A3B --tree-budget 7 --supertree-width 12
 
+With ``--keep-source-drafter`` instead of ``--drafter`` the package verifies trees drafted by the source package's own
+DFlash-2 drafter (``dflash2.onnx`` linked unchanged): its selector lattice has the same CP bigram form, so tree
+verification needs no UBTree training.
+
 The package keeps the target weights byte for byte (hard links) and changes
 
 - ``model_int8kv.onnx``: the target graph with ``tree_parent_ids`` wired to every GatedDeltaNet, CausalConvWithState and
@@ -269,7 +273,23 @@ def write_drafter(source: Path, out: Path, converted: Path, alpha: np.ndarray, l
         onnx.save(model, out / "ubtree.onnx")
     print(f"drafter: block {arch.block_size}, K {arch.selector_top_k}, causal {arch.is_causal}, rows {draft_rows}, "
           f"LM head INT{lm_head_bits}")
-    return {"block_size": arch.block_size, "selector_top_k": arch.selector_top_k}
+    return {"filename": "ubtree.onnx", "block_size": arch.block_size, "selector_top_k": arch.selector_top_k}
+
+
+def keep_source_drafter(source: Path, out: Path, tree_budget: int) -> dict:
+    """Links the source package's DFlash-2 drafter unchanged: the tree is built from its own selector lattice (the same
+    CP bigram form as UBTree's; the runtime normalizes the raw scores per predecessor)."""
+    for name in ("dflash2.onnx", "dflash2.onnx.data"):
+        target = out / name
+        if target.exists():
+            target.unlink()
+        os.link(source / name, target)
+    dflash = json.loads((source / "genai_config.json").read_text())["model"]["dflash2"]
+    if tree_budget > int(dflash["num_draft_tokens"]) * int(dflash["selector_top_k"]):
+        raise ValueError(f"tree budget {tree_budget} exceeds the drafter's lattice")
+    print(f"drafter: source dflash2.onnx, block {dflash['block_size']}, K {dflash['selector_top_k']}")
+    return {"filename": "dflash2.onnx", "block_size": int(dflash["block_size"]),
+            "selector_top_k": int(dflash["selector_top_k"])}
 
 
 def write_weights_pool(source: Path, out: Path, share_lm_head: bool) -> None:
@@ -285,7 +305,7 @@ def write_weights_pool(source: Path, out: Path, share_lm_head: bool) -> None:
 def write_config(source: Path, out: Path, drafter: dict, args: argparse.Namespace) -> None:
     config = json.loads((source / "genai_config.json").read_text())
     dflash = config["model"]["dflash2"]
-    dflash["filename"] = "ubtree.onnx"
+    dflash["filename"] = drafter["filename"]
     dflash["block_size"] = drafter["block_size"]
     dflash["num_draft_tokens"] = drafter["block_size"] - 1
     dflash["selector_top_k"] = drafter["selector_top_k"]
@@ -333,7 +353,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--drafter", type=Path, required=True)
+    parser.add_argument("--drafter", type=Path, default=None, help="UBTree checkpoint (required unless "
+                        "--keep-source-drafter)")
+    parser.add_argument("--keep-source-drafter", action="store_true",
+                        help="verify trees drafted by the source package's own DFlash-2 drafter (no UBTree weights)")
     parser.add_argument("--target", type=Path, default=Path("/data/models/Qwen4-35B-A3B"))
     parser.add_argument("--tree-budget", type=int, default=7, help="tree nodes per step (verify rows - 1)")
     parser.add_argument("--supertree-width", type=int, default=12)
@@ -349,10 +372,21 @@ def main() -> None:
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--readme", type=Path, default=None, help="README.md to place in the package")
     args = parser.parse_args()
+    if (args.drafter is None) == (not args.keep_source_drafter):
+        parser.error("pass exactly one of --drafter and --keep-source-drafter")
     args.out.mkdir(parents=True, exist_ok=True)
     link_unchanged(args.source, args.out)
     target = write_tree_target(args.source, args.out, args.tree_budget + 1)
     write_qsa_constants(args.source, args.out, target)
+    if args.keep_source_drafter:
+        drafter = keep_source_drafter(args.source, args.out, args.tree_budget)
+        write_weights_pool(args.source, args.out, share_lm_head=False)
+        write_config(args.source, args.out, drafter, args)
+        if args.readme is not None:
+            shutil.copy(args.readme, args.out / "README.md")
+        write_recipe(args)
+        print(f"wrote {args.out}")
+        return
     with tempfile.TemporaryDirectory(dir=args.out) as work:
         trained = json.loads((args.drafter / "config.json").read_text())
         trained_block = int(trained["dflash_config"].get("block_size", trained.get("block_size", 8)))
