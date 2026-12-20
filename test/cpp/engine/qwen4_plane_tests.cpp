@@ -9,6 +9,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -797,6 +798,50 @@ TEST(Qwen4PleTableTest, Q8_0ShardsUsePackedRowSizesAndRequireCapabilityBeforeMap
 
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
+}
+
+// Drivers that cannot register a read-only mapping (cudaErrorNotSupported for cudaHostRegisterReadOnly, as the Linux open
+// kernel modules 580) get private copies of the shards pinned instead of falling back to staged reads.
+TEST(Qwen4PleTableTest, PinsPrivateCopiesWhenTheReadOnlyMappingCannotBeRegistered) {
+#if defined(_WIN32)
+  GTEST_SKIP() << "the private-copy fallback is the POSIX loader's";
+#else
+  const auto dir = MakeScratchDir("ple_private_copy");
+  std::filesystem::create_directories(dir / "ple");
+  const auto table_path = WriteFile(dir / "ple_table.txt", kValidPleTable);
+  // Shard a: 11 rows of 4 bytes after a 128-byte header; shard b: 13 rows from the start of its file.
+  std::string a_bytes = std::string(128, 'h');
+  for (int i = 0; i < 44; ++i) a_bytes += static_cast<char>('A' + i % 26);
+  const std::string b_bytes(52, 'b');
+  WriteFile(dir / "ple" / "a.safetensors", a_bytes);
+  WriteFile(dir / "ple" / "b.safetensors", b_bytes);
+  Qwen4Plane plane;
+  InitStubPlane(plane);
+  StubPlaneState::fail_readonly_registration = true;  // 801, then pins without cudaHostRegisterReadOnly succeed
+  {
+    Qwen4PleTable ple{plane, table_path, dir, 64};
+    EXPECT_TRUE(ple.pinned_copy);
+    ASSERT_EQ(StubPlaneState::registered_flags, (std::vector<unsigned>{2u, 2u}));
+    const std::string expected[2] = {a_bytes.substr(128), b_bytes};
+    for (size_t i = 0; i < 2; ++i) {
+      const auto* host = static_cast<const unsigned char*>(StubPlaneState::registered_ptrs[i]);
+      EXPECT_EQ(ple.params.shard_ptr[i], host + StubPlaneState::kDeviceOffset);
+      EXPECT_EQ(std::string(reinterpret_cast<const char*>(host), expected[i].size()), expected[i]) << "shard " << i;
+    }
+  }
+  EXPECT_EQ(StubPlaneState::unregistered_ptrs, StubPlaneState::registered_ptrs);
+  std::ifstream a_file(dir / "ple" / "a.safetensors", std::ios::binary);
+  EXPECT_EQ(std::string(std::istreambuf_iterator<char>(a_file), {}), a_bytes);  // the copies never write the file
+
+  // Other registration failures (here cudaErrorMemoryAllocation) keep the staged fallback: nothing is copied or pinned.
+  StubPlaneState::Reset();
+  StubPlaneState::fail_readonly_registration = true;
+  StubPlaneState::readonly_registration_error = 2;
+  EXPECT_THROW((Qwen4PleTable{plane, table_path, dir, 64}), std::runtime_error);
+  EXPECT_TRUE(StubPlaneState::registered_flags.empty());
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+#endif
 }
 
 TEST(Qwen4PleTableTest, ValidatesShardFileBoundsAndUsesDevicePointer) {

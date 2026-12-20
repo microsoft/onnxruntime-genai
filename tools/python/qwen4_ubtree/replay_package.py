@@ -38,6 +38,7 @@ def main() -> None:
     parser.add_argument("--top-k", type=int, default=20)
     parser.add_argument("--top-p", type=float, default=0.95)
     parser.add_argument("--out", required=True)
+    parser.add_argument("--log", action="store_true", help="enable GenAI logging (warnings, engine summaries)")
     parser.add_argument("--warmup", type=int, default=1,
                         help="untimed requests (the first rows' prompts, 128 new tokens) that run first-use tuning")
     args = parser.parse_args()
@@ -55,6 +56,8 @@ def main() -> None:
     if Path(args.out).exists():  # resume: keep finished requests
         done = {json.loads(line)["id"] for line in open(args.out, encoding="utf-8") if line.strip()}
 
+    if args.log:
+        og.set_log_options(enabled=True, warning=True)
     model = load_model(args.package)
     engine = og.Engine(model)
     buffer = engine.create_event_buffer(64)

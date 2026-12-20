@@ -596,6 +596,7 @@ struct Qwen4PleTable {
 
   Qwen4PleParams params{};
   double register_seconds{};
+  bool pinned_copy{};  // pinned as private copies because the driver could not register the read-only mapping
 
  private:
   struct Mapping {

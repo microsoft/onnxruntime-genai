@@ -2120,6 +2120,7 @@ Qwen4PleTable::Qwen4PleTable(Qwen4Plane& plane, const std::filesystem::path& tab
   const bool pin_ple = !staged;
   if (!pin_ple) params.pad_ |= QWEN4_PLANE_PLE_STAGED;
   long long first_row = 0;
+  bool pin_copies = false;  // the driver refused the read-only mapping: every shard is pinned as a private copy
   try {
     for (size_t i = 0; i < description.shards.size(); ++i) {
       const auto& shard = description.shards[i];
@@ -2180,16 +2181,39 @@ Qwen4PleTable::Qwen4PleTable(Qwen4Plane& plane, const std::filesystem::path& tab
         continue;
       }
       // cudaHostRegisterMapped | cudaHostRegisterReadOnly: the gather kernel reads the table zero-copy over PCIe.
-      if (const int error = plane.host_register(rows, bytes, 2 | 8); error != 0)
-        throw PlePinError("cudaHostRegister(PLE shard): " + std::string(plane.error_string(error)));
-      mappings_.back().registered = rows;
+      unsigned char* pinned = rows;
+      int error = pin_copies ? 801 : plane.host_register(rows, bytes, 2 | 8);
+      if (error == 1 || error == 801) {
+        // The driver limitation Qwen4FileMapping works around (e.g. the Linux open kernel modules 580): a read-only
+        // registration is cudaErrorNotSupported (801) and a writable pin of the read-only mapping cudaErrorInvalidValue
+        // (1). Pin a writable MAP_PRIVATE mapping of the shard instead: its copy-on-write pages become private copies
+        // (the same host memory as pinning the file's pages) and the file is not modified.
+        if (!pin_copies && g_log.enabled && g_log.warning) {
+          Log("warning") << "qwen4_graph: cudaHostRegister of the read-only PLE mapping failed (" << plane.error_string(error)
+                         << "); pinning private copies of the shards instead" << std::endl;
+        }
+        pin_copies = true;
+        const int rw_fd = open(full.c_str(), O_RDONLY);
+        if (rw_fd < 0) throw std::runtime_error("qwen4_graph: cannot reopen the PLE shard file " + full.string());
+        void* rw_base = mmap(nullptr, map_len, PROT_READ | PROT_WRITE, MAP_PRIVATE, rw_fd, static_cast<off_t>(aligned));
+        close(rw_fd);
+        if (rw_base == MAP_FAILED) throw PlePinError("qwen4_graph: private mapping of the PLE shard failed");
+        munmap(base, map_len);
+        mappings_.back() = Mapping{rw_base, map_len, nullptr};
+        // The write pin breaks copy-on-write: the driver pins private copies of the pages.
+        pinned = static_cast<unsigned char*>(rw_base) + delta;
+        error = plane.host_register(pinned, bytes, 2);
+      }
+      if (error != 0) throw PlePinError("cudaHostRegister(PLE shard): " + std::string(plane.error_string(error)));
+      mappings_.back().registered = pinned;
       void* dev_rows = nullptr;
-      if (const int error = plane.host_get_device_pointer(&dev_rows, rows, 0); error != 0)
-        throw PlePinError("cudaHostGetDevicePointer(PLE shard): " + std::string(plane.error_string(error)));
+      if (const int error_ptr = plane.host_get_device_pointer(&dev_rows, pinned, 0); error_ptr != 0)
+        throw PlePinError("cudaHostGetDevicePointer(PLE shard): " + std::string(plane.error_string(error_ptr)));
       params.shard_ptr[i] = static_cast<const unsigned char*>(dev_rows);
       first_row += shard.rows;
       params.shard_end[i] = first_row;
     }
+    pinned_copy = pin_copies;
   } catch (...) {
     if (const int error = ReleaseMappings(); error != 0) {
       plane_.Check(error, "cudaHostUnregister(PLE shard) during load rollback");

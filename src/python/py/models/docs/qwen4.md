@@ -158,8 +158,14 @@ token. The device holds `model.qwen4_graph.max_batch_size` slots (default 1), on
   of `0` disables any of them.
 - On Windows, automatic PLE pinning retries with staged reads if CUDA cannot register or map the PLE table for device
   access. An explicit `ORT_QWEN4_PIN_PLE=1` still requires pinning; use `0` to choose staged reads explicitly.
-- `ORT_QWEN4_DEVICE_PLE=1` copies the PLE table into VRAM (11.5 GB for Qwen4-35B-A3B), for hosts whose driver cannot
-  register it for zero-copy reads: the staged fallback gathers every lookup on the host and synchronizes per row.
+- On Linux, a driver that cannot register the read-only PLE mapping (the 580 open kernel modules return
+  `cudaErrorNotSupported` for `cudaHostRegisterReadOnly` on any memory, and a writable pin of the read-only mapping
+  fails with `cudaErrorInvalidValue`) gets private copies of the shards pinned instead, like `Qwen4FileMapping`: each
+  shard is remapped `MAP_PRIVATE` writable, its copy-on-write pages are materialized and pinned with
+  `cudaHostRegisterMapped`. The host memory is the same as pinning the file's pages and the file is not modified; other
+  registration errors keep the staged fallback.
+- `ORT_QWEN4_DEVICE_PLE=1` copies the PLE table into VRAM (11.5 GB for Qwen4-35B-A3B) instead of pinning it in host
+  memory. On H200 both run at the same speed.
 - The slot count is an integer in 1..8 (`Config::Model::Qwen4Graph::kMaxBatchSize`): the JSON parser rejects any other
   `max_batch_size` and names the key and the value, and the other settings that can choose the count
   (`engine.dynamic_batching.max_batch_size`, `search.batch_size`) are held to the same range at model creation instead
