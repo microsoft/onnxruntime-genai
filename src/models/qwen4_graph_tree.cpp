@@ -343,7 +343,20 @@ void Qwen4GraphEngine::EnqueueTreeStep() {
   // The graph's prefix commit must not touch the control words: the host walks the tree and commits the path.
   MutedPrefillSlot(0, true);
   const uint8_t* ctl = ctl_.data();
-  for (int r = 0; r < rows; ++r) {
+  // A staged PLE table prepares all rows after one read of the committed length and context; a per-row prep would read
+  // each row's token, position and context back with a synchronization (cudaErrorNotSupported: the table is not staged).
+  constexpr int kCudaErrorNotSupported = 801;
+  int staged = kCudaErrorNotSupported;
+  if (plane_.prep_tree_staged) {
+    staged = plane_.prep_tree_staged(stream_, params_dev_.data(), rows, host_tokens, host_parents, tree_depths_.data(),
+                                     ctx_commit_.data(), ctx_a_.data(), 16, in.input_ids, in.position_ids,
+                                     in.committed, past_pos_, in.ple, 2 * static_cast<size_t>(ple_width_), ctl_.data());
+    if (staged != kCudaErrorNotSupported) plane_.Check(staged, "prepare the staged tree rows");
+    if (staged == 0 && in.inputs_embeds) {
+      plane_.EmbedRows(stream_, model_.EmbeddingTable(), in.input_ids, in.inputs_embeds, rows);
+    }
+  }
+  for (int r = 0; staged == kCudaErrorNotSupported && r < rows; ++r) {
     const int parent = tree_parents_[static_cast<size_t>(r)];
     const uint8_t* ctx_in = r == 0 ? ctx_commit_.data() : ctx_a_.data() + 16 * static_cast<size_t>(parent);
     PrepRow(rows, r, tree_tokens_dev_.data() + sizeof(int64_t) * static_cast<size_t>(r), ctl + 8,

@@ -31,6 +31,7 @@ import argparse
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -114,11 +115,12 @@ def write_qsa_constants(source: Path, out: Path, target: onnx.ModelProto) -> Non
 
 @torch.no_grad()
 def converted_drafter(drafter: Path, target: Path, workdir: Path, device: str,
-                      block: int | None = None) -> tuple[Path, np.ndarray, np.ndarray]:
+                      block: int | None = None, top_k: int | None = None) -> tuple[Path, np.ndarray, np.ndarray]:
     """A DFlash-2-layout copy of the UBTree drafter: materialized factor tables as the selector codebooks.
 
     ``block`` truncates the drafted block: the drafter attends causally within its block, so the first ``block`` rows
     of a longer block compute the same lattice, and a tree of ``block - 1`` nodes never needs a deeper depth.
+    ``top_k`` overrides the candidates per depth (the trained ``candidate_k`` by default).
     """
     from qwen4.eval.replay_eval import load_draft
 
@@ -152,7 +154,7 @@ def converted_drafter(drafter: Path, target: Path, workdir: Path, device: str,
     converted["dflash_config"] = {
         **{k: v for k, v in dfl.items() if k != "bigram_selector"},
         "selector_rank": int(selector["rank"]),
-        "selector_top_k": int(selector["candidate_k"]),
+        "selector_top_k": int(top_k or selector["candidate_k"]),
     }
     if block is not None:
         trained = int(dfl.get("block_size", config.get("block_size", 8)))
@@ -312,6 +314,21 @@ def write_config(source: Path, out: Path, drafter: dict, args: argparse.Namespac
     (out / "genai_config.json").write_text(json.dumps(config, indent=2) + "\n")
 
 
+def write_recipe(args: argparse.Namespace) -> None:
+    """build_recipe.json (arguments, sources, GenAI commit) and snapshots of the builders next to the package."""
+    here = Path(__file__).resolve().parent
+    try:
+        commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=here, capture_output=True, text=True,
+                                check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        commit = ""
+    recipe = {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}
+    recipe["genai_commit"] = commit
+    (args.out / "build_recipe.json").write_text(json.dumps(recipe, indent=1) + "\n")
+    for name in ("build_ubtree_package.py", "make_tree_target.py"):
+        shutil.copy(here / name, args.out / f"{name}.txt")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--source", type=Path, required=True)
@@ -325,6 +342,8 @@ def main() -> None:
     parser.add_argument("--tail-temperature", type=float, default=None, help="hybrid tree tail temperature factor")
     parser.add_argument("--lm-head-bits", type=int, choices=(4, 8), default=4,
                         help="drafter LM head: 4 = the source DFlash-2 drafter's INT4 copy, 8 = share the target's INT8")
+    parser.add_argument("--selector-top-k", type=int, default=None,
+                        help="candidates per depth (default: the drafter's trained candidate_k)")
     parser.add_argument("--draft-block", type=int, default=None,
                         help="drafted block (default: tree budget + 1, capped at the trained block)")
     parser.add_argument("--device", default="cuda")
@@ -340,12 +359,14 @@ def main() -> None:
         block = args.draft_block or min(args.tree_budget + 1, trained_block)
         if block - 1 < args.tree_budget:
             print(f"note: draft block {block} limits tree depth to {block - 1} (budget {args.tree_budget})")
-        converted, alpha, lam = converted_drafter(args.drafter, args.target, Path(work), args.device, block)
+        converted, alpha, lam = converted_drafter(args.drafter, args.target, Path(work), args.device, block,
+                                                  args.selector_top_k)
         drafter = write_drafter(args.source, args.out, converted, alpha, lam, args.lm_head_bits)
     write_weights_pool(args.source, args.out, share_lm_head=args.lm_head_bits == 8)
     write_config(args.source, args.out, drafter, args)
     if args.readme is not None:
         shutil.copy(args.readme, args.out / "README.md")
+    write_recipe(args)
     print(f"wrote {args.out}")
 
 

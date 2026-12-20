@@ -162,6 +162,7 @@ struct Qwen4Plane {
   Qwen4PlaneReplayStateUpdatesFn replay_state_updates{};
   Qwen4PlaneTreeGatherRowsFn tree_gather_rows{};
   Qwen4PlaneTreePoolIndexKeysFn tree_pool_index_keys{};
+  Qwen4PlanePrepTreeStagedFn prep_tree_staged{};
   Qwen4PlaneGetDeviceFn get_device{};
   Qwen4PlaneGetDeviceCountFn get_device_count{};
   Qwen4PlaneGetDeviceInfoFn get_device_info{};

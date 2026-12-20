@@ -205,6 +205,19 @@ typedef struct Qwen4TreePoolDesc {
 // the buffered tokens, writing index_key[committed + k]. Returns 0 or a cudaError_t.
 typedef int (*Qwen4PlaneTreePoolIndexKeysFn)(void* stream, const void* descs, int count, int kept);
 
+// Tree-verify row preparation with a staged (host-gathered) PLE table (optional export "qwen4_plane_prep_tree_staged"). Row r
+// is token tokens[r] at position state[1] + depths[r] whose n-gram context is the one its parent row produced (row 0:
+// ctx_in); parents[0] = -1 and parents[r] < r. One synchronizing read of state[1] and ctx_in serves every row (a per-row
+// prep reads its token, position and context back from the device), the rows' table rows are gathered on the host, and
+// one launch per row writes input_ids / position_ids / ctx_out / ple at the given byte strides (row 0 also writes
+// `committed`). Returns cudaErrorNotSupported when the table is not staged (rows are then prepared one by one), otherwise
+// 0 or a cudaError_t.
+typedef int (*Qwen4PlanePrepTreeStagedFn)(void* stream, const void* P, int rows, const int64_t* tokens,
+                                          const int32_t* parents, const int32_t* depths, const void* ctx_in,
+                                          void* ctx_out, size_t ctx_stride, void* input_ids, void* position_ids,
+                                          void* committed, void* past_pos, void* ple_out, size_t ple_stride,
+                                          void* state);
+
 // Optional multi-GPU runtime helpers (loaded via dlsym / GetProcAddress without bumping QWEN4_PLANE_ABI_VERSION).
 typedef int (*Qwen4PlaneGetDeviceFn)(int* device);
 typedef int (*Qwen4PlaneGetDeviceCountFn)(int* count);

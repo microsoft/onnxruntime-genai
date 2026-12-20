@@ -2806,6 +2806,82 @@ QWEN4_PLANE_EXPORT int qwen4_plane_prep(void* s, const void* P, const void* tok_
   return LaunchStatus();
 }
 
+extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_prep_tree_staged(void* s, const void* P, int rows, const int64_t* tokens,
+                                                              const int32_t* parents, const int32_t* depths,
+                                                              const void* ctx_in, void* ctx_out, size_t ctx_stride,
+                                                              void* input_ids, void* position_ids, void* committed,
+                                                              void* past_pos, void* ple_out, size_t ple_stride,
+                                                              void* state) {
+  if (rows <= 0 || rows > QWEN4_PLANE_MAX_TREE_ROWS || tokens == nullptr || parents == nullptr || depths == nullptr ||
+      parents[0] != -1) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  for (int r = 1; r < rows; ++r) {
+    if (parents[r] < 0 || parents[r] >= r || depths[r] != depths[parents[r]] + 1)
+      return static_cast<int>(cudaErrorInvalidValue);
+  }
+  std::unique_lock<std::mutex> lock(g_staged_ple_mu);
+  cudaStream_t stream = (cudaStream_t)s;
+  bool unregistered_staged = false;
+  cudaError_t err = cudaSuccess;
+  std::shared_ptr<StagedPleWorkspace> ws =
+      resolve_staged_ple_workspace(P, stream, /*allow_sync=*/true, &unregistered_staged, &err);
+  if (err != cudaSuccess) return (int)err;
+  if (ws == nullptr || unregistered_staged) return (int)cudaErrorNotSupported;
+  std::unique_lock<std::mutex> ws_lock(ws->mu);
+  if (ws->retired.load(std::memory_order_acquire)) return (int)cudaErrorInvalidValue;
+  if (staged_stream_is_capturing(stream)) return (int)cudaErrorStreamCaptureUnsupported;
+  if (static_cast<size_t>(rows) > StagedPleWorkspace::kPrepRingRows / 2) return (int)cudaErrorInvalidValue;
+  err = staged_bind_device(*ws);
+  if (err == cudaSuccess) err = ensure_staged_buffers(ws, 0, 0, lock, ws_lock);
+  if (err == cudaSuccess) err = staged_ensure_done_event(&ws->prep_done_event);
+  if (err != cudaSuccess) return (int)err;
+  if (ws->prep_in_flight && ws->last_prep_stream != stream) {
+    err = cudaEventSynchronize(ws->prep_done_event);
+    if (err != cudaSuccess) {
+      cudaGetLastError();
+      return (int)err;
+    }
+    ws->prep_in_flight = false;
+  }
+  ws->invalidate_fold_snapshot();
+  const i64* state_i64 = (const i64*)state;
+  err = staged_copy_to_host(&ws->scalars[1], state_i64 + 1, sizeof(i64), cudaMemcpyDeviceToHost, stream);
+  if (err == cudaSuccess) err = staged_copy_to_host(&ws->scalars[2], ctx_in, 2 * sizeof(i64), cudaMemcpyDeviceToHost, stream);
+  if (err == cudaSuccess) err = staged_stream_sync(stream);
+  if (err != cudaSuccess) return (int)err;
+  ws->prep_in_flight = false;
+  const i64 pos0 = ws->scalars[1];
+  i64 c0[QWEN4_PLANE_MAX_TREE_ROWS], c1[QWEN4_PLANE_MAX_TREE_ROWS];
+  for (int r = 0; r < rows; ++r) {
+    // A row's context is the one its parent produced: (parent's c1, parent's token).
+    c0[r] = r == 0 ? ws->scalars[2] : c1[parents[r]];
+    c1[r] = r == 0 ? ws->scalars[3] : tokens[parents[r]];
+    const i64 tok = tokens[r];
+    const i64 pos = pos0 + depths[r];
+    const size_t slot_offset = (size_t)(ws->ring_idx++ % StagedPleWorkspace::kPrepRingRows) *
+                               StagedPleWorkspace::kPrepRingRowBytes;
+    unsigned char* slot_host = ws->prep_ring + slot_offset;
+    const unsigned char* slot_dev = ws->prep_ring_dev + slot_offset;
+    host_gather_ple_row(*ws, tok, c0[r], c1[r], slot_host);
+    hook_launch();
+    BeginLaunch();
+    k_prep_staged<<<1, 1024, 0, stream>>>(ws->params.capacity, ws->params.n_heads, ws->params.head_dim,
+                                          ws->params.scale, ple_format(ws->params.pad_), tok, pos, c1[r], slot_dev,
+                                          (i64*)((unsigned char*)ctx_out + (size_t)r * ctx_stride),
+                                          (i64*)input_ids + r, (i64*)position_ids + r,
+                                          r == 0 ? (int*)committed : nullptr, (i64*)past_pos,
+                                          (__nv_bfloat16*)((unsigned char*)ple_out + (size_t)r * ple_stride),
+                                          (i64*)state);
+    const int launch_err = LaunchStatus();
+    if (launch_err != 0) return launch_err;
+  }
+  ++ws->gpu_submit_epoch;
+  return (int)staged_record_done(ws->prep_done_event, stream, &ws->last_prep_stream, &ws->prep_in_flight);
+}
+static_assert(std::is_same<decltype(&qwen4_plane_prep_tree_staged), Qwen4PlanePrepTreeStagedFn>::value,
+              "qwen4_plane_prep_tree_staged must match Qwen4PlanePrepTreeStagedFn");
+
 QWEN4_PLANE_EXPORT void qwen4_plane_argmax_part(void* s, const void* logits, int n, void* outv, void* outi, int nblocks) {
   BeginLaunch();
   k_argmax_part<<<nblocks, 256, 0, (cudaStream_t)s>>>((const __nv_bfloat16*)logits, n, (float*)outv, (int*)outi);
