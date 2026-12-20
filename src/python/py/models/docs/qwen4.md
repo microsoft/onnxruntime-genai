@@ -57,6 +57,9 @@ the accepted path's captured rows, QSA KV rows and re-pooled index keys into pla
 updates. `tools/python/qwen4_ubtree/build_ubtree_package.py` builds such a package from a DFlash2 package.
 
 - Tree verification serves one request slot (every `max_batch_size` is 1).
+- With a staged PLE table the rows of a tree step are prepared by the plane's `prep_tree_staged` after one read of the
+  committed length and root context (each row's context follows its parent on the host); without it every row would
+  read its token, position and context back with a stream synchronization.
 - `ORT_QWEN4_TREE_PROFILE=1` prints the host time of the tree phases (draft, enqueue, wait, commit) at every reset;
   `2` also reports slow drafter runs.
 
