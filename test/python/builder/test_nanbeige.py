@@ -475,3 +475,61 @@ def test_nanbeige_mixed_width_quantization_avoids_scale_collision(tmp_path):
         feeds[f"past_key_values.{i}.value"] = np.zeros((1, 2, 0, 16), dtype=np.float32)
     outputs = session.run(None, feeds)
     assert outputs[0].shape == (1, 3, config.vocab_size)
+
+
+def test_nanbeige_mixed_width_fused_gate_up_proj_avoids_scale_collision(tmp_path):
+    ort = pytest.importorskip("onnxruntime")
+    if not hasattr(ort, "InferenceSession"):
+        pytest.skip("onnxruntime is not installed")
+    if not hasattr(ir, "save"):
+        pytest.skip("onnx_ir is not installed")
+
+    config = _make_tiny_config(num_hidden_layers=2, num_loops=2)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        pt_model = _TinyNanbeigeModel(config).eval()
+
+    builder = NanbeigeModel(config, ir.DataType.FLOAT, ir.DataType.INT4, "cpu", None, {})
+    # Upgrade loop-0 layer 0's gate/up projections to INT8 so make_mlp_proj_fused emits an
+    # INT8 fused gate_up_proj on layer 0 while its loop-1 counterpart (layer 2) stays INT4.
+    builder.int4_customized_weight_config["/model/layers.0/mlp/gate_proj/MatMul"] = {"bits": 8}
+    builder.int4_customized_weight_config["/model/layers.0/mlp/up_proj/MatMul"] = {"bits": 8}
+
+    def load_weights(_path):
+        return pt_model
+
+    builder.load_weights = load_weights
+    builder.make_model("")
+    builder.model = builder.to_nbits()
+
+    gate_up_nodes = {
+        node.name: node
+        for node in builder.model.graph
+        if node.op_type == "MatMulNBits" and "/mlp/gate_up_proj/" in node.name
+    }
+    assert len(gate_up_nodes) == 4
+    by_layer = {int(name.split("layers.")[1].split("/")[0]): node for name, node in gate_up_nodes.items()}
+
+    assert by_layer[0].attributes["bits"].as_int() == 8
+    assert by_layer[2].attributes["bits"].as_int() == 4
+    assert by_layer[0].inputs[1].name != by_layer[2].inputs[1].name
+    assert by_layer[0].inputs[2].name != by_layer[2].inputs[2].name
+
+    # Same-width fused pairs (layer 1 and layer 3, both INT4) still share quantized weights.
+    assert by_layer[1].attributes["bits"].as_int() == 4
+    assert by_layer[3].attributes["bits"].as_int() == 4
+    assert by_layer[1].inputs[1].name == by_layer[3].inputs[1].name
+
+    onnx_path = tmp_path / "model_fused_mixed.onnx"
+    ir.save(builder.model, onnx_path)
+    session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+
+    feeds = {
+        "input_ids": np.array([[3, 11, 7]], dtype=np.int64),
+        "attention_mask": np.ones((1, 3), dtype=np.int64),
+    }
+    for i in range(4):
+        feeds[f"past_key_values.{i}.key"] = np.zeros((1, 2, 0, 16), dtype=np.float32)
+        feeds[f"past_key_values.{i}.value"] = np.zeros((1, 2, 0, 16), dtype=np.float32)
+    outputs = session.run(None, feeds)
+    assert outputs[0].shape == (1, 3, config.vocab_size)

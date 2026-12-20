@@ -65,12 +65,16 @@ class NanbeigeModel(LlamaModel):
         self.model_type = "nanbeige"
 
     def _quant_policy_key(self, initializer_name):
-        if not initializer_name.endswith(".weight"):
+        for suffix in (".weight", ".input_1"):
+            if initializer_name.endswith(suffix):
+                stem = initializer_name[: -len(suffix)]
+                break
+        else:
             return None
         marker = f"layers.{self.layer_id}."
-        if marker not in initializer_name:
+        if marker not in stem:
             return None
-        prefix, rest = initializer_name[: -len(".weight")].split(marker, 1)
+        prefix, rest = stem.split(marker, 1)
         node_name = f"/{prefix.replace('.', '/')}{marker[:-1]}/{rest.replace('.', '/')}"
         # During make_mlp_proj_fused, gate_up_proj's policy is copied from gate_proj right
         # after make_initializer runs; check both the fused node and its pre-fusion source.
