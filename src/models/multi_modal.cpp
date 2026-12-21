@@ -66,6 +66,19 @@ int64_t GetImageFeatureBatchSize(const std::vector<ExtraInput>& extra_inputs) {
   return GetQwenImageCount(extra_inputs);
 }
 
+// True when `session` declares a leading dimension of exactly one for `input_name`: such an
+// encoder takes one image per run, while a symbolic leading dimension takes a whole batch.
+bool DeclaresUnitBatch(const OrtSession& session, const std::string& input_name) {
+  const auto names = session.GetInputNames();
+  for (size_t i = 0; i < names.size(); ++i) {
+    if (names[i] == input_name) {
+      const auto shape = session.GetInputTypeInfo(i)->GetTensorTypeAndShapeInfo().GetShape();
+      return !shape.empty() && shape.front() == 1;
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 std::shared_ptr<Model> MultiModalLanguageModel::Create(std::unique_ptr<Config> config, OrtEnv& ort_env, bool vision, bool speech) {
@@ -198,9 +211,11 @@ DeviceSpan<float> NemotronOmniVisionState::Run(int current_length, DeviceSpan<in
 
   const auto pixel_info = inputs_[pixel_index]->GetTensorTypeAndShapeInfo();
   const auto pixel_shape = pixel_info->GetShape();  // [num_slices, channels, height, width]
+  // A config overlay can point model.vision at a graph whose input is not pixels, such as a row
+  // selection over features that were computed before this request. There is nothing to slice.
   if (pixel_shape.size() != 4) {
-    throw std::runtime_error("NemotronOmniVisionState: expected a 4D [N, C, H, W] pixel_values tensor, got rank " +
-                             std::to_string(pixel_shape.size()) + ".");
+    State::Run(*model_.vision_session_);
+    return {};
   }
   const int64_t num_slices = pixel_shape[0];
   const int64_t channels = pixel_shape[1];
@@ -222,8 +237,9 @@ DeviceSpan<float> NemotronOmniVisionState::Run(int current_length, DeviceSpan<in
                              " channels; expected 3 (image) or 6 (video tubelet).");
   }
 
-  // One slice fills the whole buffer: run it as it stands.
-  if (num_slices == 1) {
+  // One slice fills the whole buffer, and an encoder with a symbolic batch dimension takes every
+  // slice in one run (a video encoder that pairs consecutive frames itself): run it as it stands.
+  if (num_slices == 1 || !DeclaresUnitBatch(*session, vision_config.inputs.pixel_values)) {
     State::Run(*session);
     return {};
   }
