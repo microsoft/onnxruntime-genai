@@ -38,6 +38,7 @@
 #include "ep/amdgpu/interface.h"
 #include "ep/amdgpu/session_options.h"
 #include "engine/engine.h"
+#include "cuda_vmm_paged_tensor.h"
 
 #if defined(_WIN32)
 EXTERN_C IMAGE_DOS_HEADER __ImageBase;
@@ -134,6 +135,8 @@ struct EnsureShutdown {
 };
 
 std::unique_ptr<OrtGlobals>& GetOrtGlobals() {
+  // The final Shutdown clears these registries, so construct them before registering its exit handler.
+  ElasticKvMoeCoordinator::InitializeRegistries();
   // Registered once; its destructor runs at process exit (before g_ort_globals is destroyed) and
   // performs the final Shutdown().
   static EnsureShutdown ensure_shutdown;
@@ -340,6 +343,9 @@ OrtGlobals::~OrtGlobals() {
     }
   }
   cuda_library_.reset();
+  // The elastic KV/MoE coordinators are keyed by the interfaces destroyed above; retire them with them. The floor of
+  // pages abandoned in the still-live CUDA context is kept for the interfaces of a later reinitialization.
+  ElasticKvMoeCoordinator::ForgetAllDevices();
 
   // 3. The trivial-session env-derived allocators, now unreferenced by any interface. Within each
   //    entry session_ is declared before allocator_, so ~allocator_ runs first.
@@ -553,7 +559,7 @@ bool GeneratorParams::GetSearchBool(std::string_view name) const {
 
 void GeneratorParams::SetSpeculativeNumber(std::string_view name, double value) {
   // Bolt uses zero for target-only decoding. Accept it in the public setter
-  // before shared validation rejects it; other models retain the 1..16 bound.
+  // before shared validation rejects it for other models.
   if (config.model.type == "nemotron_bolt" && name == "max_draft_tokens" && value == 0) {
     speculative.max_draft_tokens = 0;
     return;
@@ -619,6 +625,7 @@ Generator::Generator(const Model& model, const GeneratorParams& params)
     : model_{model.shared_from_this()},
       generation_telemetry_{model.telemetry_session_id_, ModelType::IsTransducer(model.config_->model.type)},
       rng_{CreateRandomGenerator(params.search.random_seed)} {
+  ValidateStandaloneSpeculativeWidths(model.config_->model, params.speculative);
   if (params.speculative.ngram_chained_lookup && params.speculative.ngram_size == 0)
     throw std::runtime_error(
         "speculative.ngram_chained_lookup requires speculative.ngram_size to enable "

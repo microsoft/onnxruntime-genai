@@ -74,4 +74,15 @@ bool DecoderModelExecutor::SupportsDraftVerification() const {
   return DecoderLogitsArePerToken(*model_);
 }
 
+bool DecoderModelExecutor::SupportsDraftTreeVerification() const {
+  if (!SupportsDraftVerification()) {
+    return false;
+  }
+  // The decoder binds one int32 parent index per packed query row.
+  const std::string& name = model_->config_->model.decoder.inputs.tree_parent_ids;
+  return !name.empty() && model_->session_info_.HasInput(name) &&
+         model_->session_info_.GetInputDataType(name) == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 &&
+         model_->session_info_.GetInputShape(name).size() == 1;
+}
+
 }  // namespace Generators

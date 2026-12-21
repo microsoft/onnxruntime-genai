@@ -281,18 +281,26 @@ def test_12g_non_int8_blocks_pci_bus_nvml_and_cli_spec_precedence(tmp_path: Path
     pkg_dir.mkdir()
     (pkg_dir / "dummy.onnx").write_bytes(b"onnx")
     orig_cfg = {
-        "model": {"decoder": {"session_options": {"keep": "base"}}},
+        "model": {"decoder": {"filename": "model.onnx", "session_options": {"keep": "base"}}},
         "speculative": {"max_draft_tokens": 7},
         "runtime_profiles": [
             {
                 "id": "gpu-16g-128k",
                 "eligibility": {"is_integrated": False, "minimum_total_device_memory_bytes": 15_000_000_000},
                 "overlay": {
-                    "model": {"decoder": {"session_options": {"session.moe.offload.mode": "required"}}},
+                    "model": {
+                        "decoder": {"session_options": {"session.moe.offload.mode": "required"}},
+                        "dflash2": {"filename": "profile-drafter.onnx"},
+                    },
                     "engine": {"dynamic_batching": {"num_blocks": 705}},
                     "speculative": {"max_draft_tokens": 4},
                 },
-            }
+            },
+            {
+                "id": "drafter-only",
+                "eligibility": {"is_integrated": True},
+                "overlay": {"model": {"dflash2": {"filename": "alt-drafter.onnx"}}},
+            },
         ],
     }
     (pkg_dir / "genai_config.json").write_text(json.dumps(orig_cfg), encoding="utf-8")
@@ -324,6 +332,19 @@ def test_12g_non_int8_blocks_pci_bus_nvml_and_cli_spec_precedence(tmp_path: Path
     with vb.prepare_model_config(fake_og, pkg_dir, spec=None) as cfg_default:
         assert cfg_default.path == pkg_dir.resolve()
         assert cfg_default.doc["runtime_profiles"][0]["overlay"]["speculative"]["max_draft_tokens"] == 4
+    with vb.prepare_model_config(fake_og, pkg_dir, disable_drafter=True) as cfg_target_only:
+        expected = orig_cfg["runtime_profiles"][0]["overlay"] | {
+            "model": {
+                "decoder": {"filename": "model.onnx", "session_options": {"session.moe.offload.mode": "required"}},
+                "dflash2": {},
+            }
+        }
+        assert cfg_target_only.doc["runtime_profiles"][0]["overlay"] == expected
+        assert cfg_target_only.doc["runtime_profiles"][1]["overlay"]["model"] == {
+            "decoder": {"filename": "model.onnx"},
+            "dflash2": {},
+        }
+        assert cfg_target_only.overlays == [{"model": {"dflash2": {"filename": ""}}}]
 
 
 def test_runtime_profiles_cuda_graph_and_pure_gpu_48g():
@@ -689,7 +710,8 @@ def test_int4_reuse_requires_matching_checkpoint_quantization_packing_and_scale_
     assert bpi.checkpoint_fingerprint(tmp_path / "missing") is None
 
     settings = {"moe_quant": "int4", "quant_method": "gptq", "gptq_seqs": 64, "gptq_seq_len": 256}
-    expected = bpi.weights_provenance(other_fingerprint, **settings)
+    provenance_settings = {**settings, "gptq_tokenizer_hash": bpi.tokenizer_fingerprint(hf)}
+    expected = bpi.weights_provenance(other_fingerprint, **provenance_settings)
     cache = tmp_path / "cache"
     cache.mkdir()
 
@@ -700,9 +722,9 @@ def test_int4_reuse_requires_matching_checkpoint_quantization_packing_and_scale_
     def record(provenance):
         bpi.write_provenance(cache, bpi.WEIGHTS_PROVENANCE_FILE, provenance)
 
-    record(bpi.weights_provenance(fingerprint, **settings))
+    record(bpi.weights_provenance(fingerprint, **provenance_settings))
     assert bpi.reusable_weights_provenance(cache, expected) is None  # Different checkpoint.
-    record(bpi.weights_provenance(other_fingerprint, **{**settings, "gptq_seqs": 32}))
+    record(bpi.weights_provenance(other_fingerprint, **{**provenance_settings, "gptq_seqs": 32}))
     assert bpi.reusable_weights_provenance(cache, expected) is None  # Different quantization.
     record({**expected, "packing": {**bpi.INT4_WEIGHT_PACKING, "version": 0}})
     assert bpi.reusable_weights_provenance(cache, expected) is None  # Different packing.
@@ -710,23 +732,27 @@ def test_int4_reuse_requires_matching_checkpoint_quantization_packing_and_scale_
     assert bpi.reusable_weights_provenance(cache, expected) is None  # Different scale provenance.
     record(expected)
     assert bpi.reusable_weights_provenance(cache, expected) == expected
-    # Without checkpoint weights only the settings can be checked, and the cached fingerprint is kept.
-    assert bpi.reusable_weights_provenance(cache, bpi.weights_provenance(None, **settings)) == expected
+    # Without checkpoint weights the remaining provenance is checked, and the cached fingerprint is kept.
+    assert bpi.reusable_weights_provenance(cache, bpi.weights_provenance(None, **provenance_settings)) == expected
+    assert bpi.reusable_weights_provenance(cache, bpi.weights_provenance(None, **settings)) is None
 
     # Export flow: a cache from a different checkpoint and stale KV scales in out_dir are both rebuilt.
-    record(bpi.weights_provenance(fingerprint, **settings))
+    record(bpi.weights_provenance(fingerprint, **provenance_settings))
     (cache / "model.onnx.data").write_bytes(b"stale weights")
     (cache / "embedding.onnx").write_bytes(b"stale embedding")
     (cache / "embedding.onnx.data").write_bytes(b"stale embedding data")
     (cache / "kv_scales_int8_per_channel.json").write_text('{"from": "cache"}', encoding="utf-8")
     out = tmp_path / "out"
     out.mkdir()
+    (out / "package_manifest.json").write_text(
+        '{"variant": "INT4_QMoE_INT4_MatMulNBits_INT8KV_CpuEmbed"}', encoding="utf-8"
+    )
     (out / "kv_scales_int8_per_channel.json").write_text('{"from": "stale out"}', encoding="utf-8")
     bpi.write_provenance(
         out,
         bpi.KV_SCALES_PROVENANCE_FILE,
         bpi.kv_scales_provenance(
-            bpi.weights_provenance(fingerprint, **settings), calib_method="mse", calib_seq_len=1024, calib_num_seqs=24
+            bpi.weights_provenance(fingerprint, **provenance_settings), calib_method="mse", calib_seq_len=1024, calib_num_seqs=24
         ),
     )
 
@@ -734,13 +760,18 @@ def test_int4_reuse_requires_matching_checkpoint_quantization_packing_and_scale_
 
     def fake_build_target(hf_dir, st, out_dir, device, *, kv_scales, cached_weights_dir, provenance, **kwargs):
         weights_sources.append(cached_weights_dir)
-        (out_dir / "model.onnx.data").write_bytes(b"fresh weights")
-        bpi.write_provenance(out_dir, bpi.WEIGHTS_PROVENANCE_FILE, provenance)
+        if cached_weights_dir is not None:
+            inits = bpi.reuse_target_weights(cached_weights_dir, out_dir, provenance)
+            init = inits["weight"]
+        else:
+            init = _write_int4_test_data(bpi, out_dir, "model.onnx", b"fresh weights")
+            bpi.write_target_weight_metadata(out_dir, {"weight": init}, provenance)
+        _write_int4_test_graph(bpi, out_dir, "model.onnx", init, int8=kv_scales is not None)
         return {}, [], {}
 
     def fake_embedding(st, out_dir):
-        (out_dir / "embedding.onnx").write_bytes(b"fresh embedding")
-        (out_dir / "embedding.onnx.data").write_bytes(b"fresh embedding data")
+        init = _write_int4_test_data(bpi, out_dir, "embedding.onnx", b"fresh embedding data")
+        _write_int4_test_graph(bpi, out_dir, "embedding.onnx", init)
 
     calibrations = []
 
@@ -756,13 +787,14 @@ def test_int4_reuse_requires_matching_checkpoint_quantization_packing_and_scale_
     monkeypatch.setattr(bpi, "SafetensorsMmap", lambda path: SimpleNamespace(close=lambda: None))
     monkeypatch.setattr(bpi, "build_cpu_embedding_onnx", fake_embedding)
     monkeypatch.setattr(bpi, "build_target_int4_onnx", fake_build_target)
-    monkeypatch.setattr(bpi, "make_int4_genai_config", lambda *args, **kwargs: {})
+    monkeypatch.setattr(bpi, "make_int4_genai_config", _int4_test_config)
     monkeypatch.setattr(bpi, "setup_windows_dlls", lambda *args: None)
 
     bpi.export_int4_int8kv_package(
         hf, out, ort_lib_dir="", plugin_dll="", cached_pkg_dir=cache, reuse_kv_scales=True, **settings
     )
-    assert weights_sources == [out.resolve(), out.resolve()]
+    assert weights_sources[0] is None
+    assert weights_sources[1].parent == out.parent and weights_sources[1] != out
     assert (out / "model.onnx.data").read_bytes() == b"fresh weights"
     assert (out / "embedding.onnx.data").read_bytes() == b"fresh embedding data"
     assert len(calibrations) == 1
@@ -794,6 +826,184 @@ def test_int4_reuse_requires_matching_checkpoint_quantization_packing_and_scale_
             **settings, **calibration_settings,
         )
         assert len(calibrations) == before + (change != "unchanged")
+
+
+def _write_int4_test_data(tool, path, name, data):
+    (path / f"{name}.data").write_bytes(data)
+    return tool.make_ext_init("weight", f"{name}.data", 0, 1, tool.TensorProto.UINT8, [1])
+
+
+def _write_int4_test_graph(tool, path, name, init, *, int8=False):
+    dtype = tool.TensorProto.INT8 if int8 else tool.TensorProto.BFLOAT16
+    kv_inputs = [tool.helper.make_tensor_value_info("past_key_values.0.key", dtype, [1])] if name == "model.onnx" else []
+    graph = tool.helper.make_graph([], name, kv_inputs, [], [init])
+    tool.onnx.save(tool.helper.make_model(graph), str(path / name))
+
+
+def _int4_test_config(*args, **kwargs):
+    return {"model": {"decoder": {"filename": "model.onnx"}, "embedding": {"filename": "embedding.onnx"}}}
+
+
+@pytest.mark.parametrize(
+    ("variant", "extra_file"),
+    [
+        ("inkling2_gguf_dflash2", "dflash2.onnx"),
+        ("INT4_QMoE_INT4_MatMulNBits_INT8KV_CpuEmbed", "custom.txt"),
+    ],
+)
+def test_int4_export_preserves_files_it_does_not_own(tmp_path, monkeypatch, variant, extra_file):
+    bpi = _load_tool_module("inkling2_bpi_ownership", "build_package_int4.py")
+    monkeypatch.setattr(bpi, "torch", object())
+    out = tmp_path / "package"
+    out.mkdir()
+    (out / "package_manifest.json").write_text(json.dumps({"variant": variant}), encoding="utf-8")
+    (out / extra_file).write_bytes(b"keep this file")
+    with pytest.raises(ValueError, match="Refusing to replace"):
+        bpi.export_int4_int8kv_package(tmp_path / "hf", out, ort_lib_dir="", plugin_dll="")
+    assert (out / extra_file).read_bytes() == b"keep this file"
+    assert not list(tmp_path.glob(".package.*"))
+
+
+@pytest.mark.parametrize("failure", ["calibration", "validation"])
+def test_int4_failed_export_preserves_published_package(tmp_path, monkeypatch, failure):
+    bpi = _load_tool_module("inkling2_bpi_staging", "build_package_int4.py")
+    hf, out = tmp_path / "hf", tmp_path / "package"
+    hf.mkdir()
+    out.mkdir()
+    (hf / "tokenizer.json").write_text("{}", encoding="utf-8")
+    (hf / "model-00001-of-00001.safetensors").write_bytes(b"checkpoint")
+    (out / "package_manifest.json").write_text(
+        '{"variant": "INT4_QMoE_INT4_MatMulNBits_INT8KV_CpuEmbed"}', encoding="utf-8"
+    )
+    for name in ("model.onnx", "model.onnx.data", "genai_config.json", bpi.WEIGHTS_INDEX_FILE):
+        (out / name).write_bytes(f"original {name}".encode())
+    old_files = {file.name: file.read_bytes() for file in out.iterdir()}
+
+    def fake_build_target(hf_dir, st, staging, device, *, kv_scales, provenance, **kwargs):
+        assert staging != out and staging.parent == out.parent
+        init = _write_int4_test_data(bpi, staging, "model.onnx", b"new weights")
+        bpi.write_target_weight_metadata(staging, {"weight": init}, provenance)
+        # Leave the baseline BF16 input in place to trigger final package validation.
+        _write_int4_test_graph(bpi, staging, "model.onnx", init)
+        return {}, [], {}
+
+    def fake_embedding(st, staging):
+        init = _write_int4_test_data(bpi, staging, "embedding.onnx", b"new embedding")
+        _write_int4_test_graph(bpi, staging, "embedding.onnx", init)
+
+    def fake_calibrate(*, model_path, out_json, **kwargs):
+        assert Path(model_path).parent != out
+        assert {file.name: file.read_bytes() for file in out.iterdir()} == old_files
+        if failure == "calibration":
+            raise RuntimeError("injected calibration failure")
+        Path(out_json).write_text("{}", encoding="utf-8")
+
+    calibration_module = ModuleType("kv_cache_calibration")
+    calibration_module.calibrate_kv_scales = fake_calibrate
+    monkeypatch.setitem(sys.modules, "onnxruntime_genai.models.quantization.kv_cache_calibration", calibration_module)
+    monkeypatch.setattr(bpi, "torch", SimpleNamespace(device=lambda name: name, cuda=SimpleNamespace(empty_cache=lambda: None)))
+    monkeypatch.setattr(bpi, "verify_gpu_prepacker_once", lambda device: None)
+    monkeypatch.setattr(bpi, "SafetensorsMmap", lambda path: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(bpi, "build_cpu_embedding_onnx", fake_embedding)
+    monkeypatch.setattr(bpi, "build_target_int4_onnx", fake_build_target)
+    monkeypatch.setattr(bpi, "make_int4_genai_config", _int4_test_config)
+    monkeypatch.setattr(bpi, "setup_windows_dlls", lambda *args: None)
+
+    error = (RuntimeError, "injected calibration failure") if failure == "calibration" else (ValueError, "INT8 KV inputs")
+    with pytest.raises(error[0], match=error[1]):
+        bpi.export_int4_int8kv_package(hf, out, ort_lib_dir="", plugin_dll="", quant_method="mse")
+    assert {file.name: file.read_bytes() for file in out.iterdir()} == old_files
+    assert not list(tmp_path.glob(".package.*"))
+
+
+def test_int4_gptq_export_uses_cached_tokenizer_and_keeps_package_permissions(tmp_path, monkeypatch):
+    bpi = _load_tool_module("inkling2_bpi_gptq_tokenizer", "build_package_int4.py")
+    hf, cache, out = tmp_path / "hf", tmp_path / "cache", tmp_path / "package"
+    for path in (hf, cache, out):
+        path.mkdir()
+    (hf / "model-00001-of-00001.safetensors").write_bytes(b"checkpoint")
+    # The checkpoint has no tokenizer assets, so GPTQ calibration must tokenize with the cached package's.
+    (cache / "tokenizer.json").write_text('{"model": {"vocab": {"a": 0}}}', encoding="utf-8")
+    (out / "package_manifest.json").write_text(
+        '{"variant": "INT4_QMoE_INT4_MatMulNBits_INT8KV_CpuEmbed"}', encoding="utf-8"
+    )
+    out.chmod(0o755)
+    out_mode = out.stat().st_mode
+
+    tokenizer_dirs = []
+
+    def fake_build_target(hf_dir, st, staging, device, *, kv_scales, provenance, gptq_tokenizer_dir, **kwargs):
+        tokenizer_dirs.append(gptq_tokenizer_dir)
+        init = _write_int4_test_data(bpi, staging, "model.onnx", b"new weights")
+        bpi.write_target_weight_metadata(staging, {"weight": init}, provenance)
+        _write_int4_test_graph(bpi, staging, "model.onnx", init, int8=kv_scales is not None)
+        return {}, [], {}
+
+    def fake_embedding(st, staging):
+        init = _write_int4_test_data(bpi, staging, "embedding.onnx", b"new embedding")
+        _write_int4_test_graph(bpi, staging, "embedding.onnx", init)
+
+    def fake_calibrate(*, out_json, **kwargs):
+        Path(out_json).write_text("{}", encoding="utf-8")
+
+    calibration_module = ModuleType("kv_cache_calibration")
+    calibration_module.calibrate_kv_scales = fake_calibrate
+    monkeypatch.setitem(sys.modules, "onnxruntime_genai.models.quantization.kv_cache_calibration", calibration_module)
+    monkeypatch.setattr(bpi, "torch", SimpleNamespace(device=lambda name: name, cuda=SimpleNamespace(empty_cache=lambda: None)))
+    monkeypatch.setattr(bpi, "verify_gpu_prepacker_once", lambda device: None)
+    monkeypatch.setattr(bpi, "SafetensorsMmap", lambda path: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(bpi, "build_cpu_embedding_onnx", fake_embedding)
+    monkeypatch.setattr(bpi, "build_target_int4_onnx", fake_build_target)
+    monkeypatch.setattr(bpi, "make_int4_genai_config", _int4_test_config)
+    monkeypatch.setattr(bpi, "setup_windows_dlls", lambda *args: None)
+
+    bpi.export_int4_int8kv_package(hf, out, ort_lib_dir="", plugin_dll="", cached_pkg_dir=cache)
+    assert tokenizer_dirs == [cache, cache]
+    assert (out / "tokenizer.json").read_bytes() == (cache / "tokenizer.json").read_bytes()
+    # The published directory is not the 0o700 mode of a TemporaryDirectory.
+    assert out.stat().st_mode == out_mode
+    assert not list(tmp_path.glob(".package.*"))
+
+
+@pytest.mark.parametrize("graph_only", [False, True])
+def test_int4_weight_import_overwrites_existing_index_with_matching_offsets(tmp_path, graph_only):
+    bpi = _load_tool_module("inkling2_bpi_weight_import", "build_package_int4.py")
+    source, staging = tmp_path / "source", tmp_path / "staging"
+    source.mkdir()
+    staging.mkdir()
+    stale_init = _write_int4_test_data(bpi, staging, "model.onnx", b"old weight data")
+    bpi.write_target_weight_metadata(staging, {"weight": stale_init}, {"checkpoint_fingerprint": "old"})
+    (source / "model.onnx.data").write_bytes(b"new weight data")
+    new_init = bpi.make_ext_init("weight", "model.onnx.data", 4, 1, bpi.TensorProto.UINT8, [1])
+    provenance = {"checkpoint_fingerprint": "new"}
+    if graph_only:
+        _write_int4_test_graph(bpi, source, "model.onnx", new_init)
+    else:
+        bpi.write_target_weight_metadata(source, {"weight": new_init}, provenance)
+
+    bpi.reuse_target_weights(source, staging, provenance)
+    assert (staging / "model.onnx.data").read_bytes() == b"new weight data"
+    assert bpi.read_weight_index(staging) == [bpi._shared_init_descriptor(new_init)]
+    assert bpi.read_provenance(staging, bpi.WEIGHTS_PROVENANCE_FILE, "weights_provenance") == provenance
+
+
+@pytest.mark.parametrize("asset", ["tokenizer.json", "chat_template.jinja"])
+def test_int4_gptq_tokenizer_and_template_changes_invalidate_weight_reuse(tmp_path, asset):
+    bpi = _load_tool_module("inkling2_bpi_gptq_tokenizer", "build_package_int4.py")
+    (tmp_path / asset).write_text("before", encoding="utf-8")
+
+    def provenance(method):
+        return bpi.weights_provenance(
+            "checkpoint", moe_quant="int4", quant_method=method, gptq_seqs=64, gptq_seq_len=256,
+            gptq_tokenizer_hash=bpi.tokenizer_fingerprint(tmp_path),
+        )
+
+    before_mse = provenance("mse")
+    bpi.write_provenance(tmp_path, bpi.WEIGHTS_PROVENANCE_FILE, provenance("gptq"))
+    assert bpi.reusable_weights_provenance(tmp_path, provenance("gptq")) is not None
+    (tmp_path / asset).write_text("after", encoding="utf-8")
+    assert bpi.reusable_weights_provenance(tmp_path, provenance("gptq")) is None
+    assert provenance("mse") == before_mse
 
 
 def test_dflash2_export_publishes_target_and_drafter_transactionally(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -897,6 +1107,117 @@ def test_dflash2_rejects_same_width_permuted_target_taps(tmp_path: Path, monkeyp
         with pytest.raises(ValueError, match="do not match the ordered taps"):
             common.validate_target_layer_ids([5, 23, 41, 47])
     assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize(("drafted", "actual"), [([7, 9, 3], "9"), ([7], "<end>")])
+def test_dflash2_parity_reports_first_different_token(drafted, actual):
+    tool = _load_tool_module("inkling2_validate_and_bench_parity", "validate_and_bench.py")
+    tool.check_greedy_parity("model_int8kv.onnx", [7, 8, 3], [7, 8, 3])
+    with pytest.raises(RuntimeError, match=rf"model_int8kv\.onnx: first mismatch at generated token 2: 8 vs {actual}"):
+        tool.check_greedy_parity("model_int8kv.onnx", [7, 8, 3], drafted)
+
+
+def _fake_dflash2_parity(tmp_path, monkeypatch, generate):
+    tool = _load_tool_module("inkling2_validate_and_bench_base_parity", "validate_and_bench.py")
+    (tmp_path / "genai_config.json").write_text(json.dumps({
+        "model": {"decoder": {"filename": "base.onnx"}},
+        "runtime_profiles": [
+            {"id": "none", "overlay": {"model": {"decoder": {"filename": "profile.onnx"}}}},
+            {"id": "shared-decoder", "overlay": {"model": {"decoder": {"session_options": {"enable_cuda_graph": "1"}}}}},
+        ],
+    }), encoding="utf-8")
+    runs = []
+
+    class Config:
+        def __init__(self, path):
+            doc = json.loads((Path(path) / "genai_config.json").read_text(encoding="utf-8"))
+            self.decoder = doc["model"]["decoder"]["filename"]
+            self.profile_id = None
+            for profile in doc.get("runtime_profiles", []):
+                if profile["id"] == os.environ["ORTGENAI_ENABLE_RUNTIME_PROFILE"]:
+                    self.profile_id = profile["id"]
+                    self.decoder = profile["overlay"]["model"]["decoder"].get("filename", self.decoder)
+            self.speculative = True
+
+        def clear_providers(self):
+            pass
+
+        def append_provider(self, _provider):
+            pass
+
+        def overlay(self, raw):
+            if json.loads(raw).get("model", {}).get("dflash2", {}).get("filename") == "":
+                self.speculative = False
+
+        def get_speculative_stats(self):
+            return {"rounds": int(self.speculative)}
+
+    og = SimpleNamespace(
+        Config=Config, Model=lambda config: config, Engine=lambda model: model,
+        Tokenizer=lambda _: SimpleNamespace(encode=lambda _: [1, 2]),
+    )
+    monkeypatch.setitem(sys.modules, "onnxruntime_genai", og)
+    monkeypatch.setattr(tool, "clear_cuda_last_error", lambda: None)
+    monkeypatch.setattr(tool, "_validate_spec_run", lambda *_: None)
+
+    def run(engine, _og, prompt, _generate, use_spec):
+        runs.append((engine.profile_id, engine.decoder, engine.speculative, prompt, use_spec))
+        return {"generated": generate(engine.profile_id, use_spec)}
+
+    monkeypatch.setattr(tool, "run_engine_single", run)
+    return tool, runs
+
+
+def test_dflash2_parity_tests_base_and_profiles_sharing_a_decoder(tmp_path, monkeypatch, capsys):
+    tool, runs = _fake_dflash2_parity(tmp_path, monkeypatch, lambda *_: [7, 8, 9])
+    monkeypatch.setenv("ORTGENAI_ENABLE_RUNTIME_PROFILE", "previous")
+    args = SimpleNamespace(generate=2, plugin="", model=tmp_path, prompt="sample")
+    with pytest.raises(ValueError, match="at least three generated tokens"):
+        tool.cmd_dflash2_parity(args)
+    args.generate = 3
+    tool.cmd_dflash2_parity(args)
+    assert runs == [
+        (None, "base.onnx", False, [1, 2], False),
+        (None, "base.onnx", True, [1, 2], True),
+        ("none", "profile.onnx", False, [1, 2], False),
+        ("none", "profile.onnx", True, [1, 2], True),
+        ("shared-decoder", "base.onnx", False, [1, 2], False),
+        ("shared-decoder", "base.onnx", True, [1, 2], True),
+    ]
+    output = capsys.readouterr().out
+    assert "PASS profile 'shared-decoder' (base.onnx)" in output
+    assert "3 tested, 3 passed, 0 failed, 0 skipped" in output
+    assert os.environ["ORTGENAI_ENABLE_RUNTIME_PROFILE"] == "previous"
+
+
+def test_dflash2_parity_reports_mismatch_and_keeps_testing(tmp_path, monkeypatch, capsys):
+    def generate(profile_id, use_spec):
+        return [7, 4, 9] if profile_id is None and use_spec else [7, 8, 9]
+
+    tool, _ = _fake_dflash2_parity(tmp_path, monkeypatch, generate)
+    monkeypatch.delenv("ORTGENAI_ENABLE_RUNTIME_PROFILE", raising=False)
+    args = SimpleNamespace(generate=3, plugin="", model=tmp_path, prompt="sample")
+    with pytest.raises(SystemExit) as exc:
+        tool.cmd_dflash2_parity(args)
+    assert exc.value.code == 1
+    output = capsys.readouterr().out
+    assert "FAIL base (base.onnx): DFlash2 vs. target-only: first mismatch at generated token 2: 8 vs 4" in output
+    assert "PASS profile 'none' (profile.onnx)" in output
+    assert "PASS profile 'shared-decoder' (base.onnx)" in output
+    assert "3 tested, 2 passed, 1 failed, 0 skipped" in output
+    assert "ORTGENAI_ENABLE_RUNTIME_PROFILE" not in os.environ
+
+
+@pytest.mark.parametrize("generated", [[], [7]])
+def test_dflash2_parity_reports_a_short_target_only_generation(tmp_path, monkeypatch, capsys, generated):
+    tool, runs = _fake_dflash2_parity(tmp_path, monkeypatch, lambda *_: generated)
+    args = SimpleNamespace(generate=3, plugin="", model=tmp_path, prompt="sample")
+    with pytest.raises(SystemExit) as exc:
+        tool.cmd_dflash2_parity(args)
+    assert exc.value.code == 1
+    assert "FAIL base (base.onnx): target-only generation hit EOS or the turn limit" in capsys.readouterr().out
+    assert len(runs) == 3
+    assert all(not use_spec for *_, use_spec in runs)
 
 
 def test_evaluate_kv_packages_protocol_profile_and_bench_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

@@ -879,6 +879,29 @@ TEST(RecomputePreemptionTest, RejectsFixedRingAndAuxiliaryStateBeforeExecution) 
   EXPECT_THROW((void)Engine{drafter}, std::runtime_error);
 }
 
+TEST(RecomputePreemptionTest, DraftTreeIsAvailableOnlyWithWaitOnlyPolicy) {
+  constexpr std::array<int32_t, 1> draft{5};
+  constexpr std::array<int32_t, 2> parents{-1, 0};
+  constexpr std::array<int32_t, 2> depths{0, 1};
+  for (const bool enabled : {false, true}) {
+    SCOPED_TRACE(enabled);
+    auto test = MakeCompositeDoublesEngine(PreemptionModel(4, enabled), 5);
+    auto request = Queue(test.engine);
+    ModelSteps(test, 1);
+    ASSERT_FALSE(request->IsPrefill());
+    if (enabled) {
+      EXPECT_EQ(test.cache->MaxDraftTreeTokensPerStep(), 0u);
+      EXPECT_EQ(test.engine->MaxDraftTreeTokensPerStep(), 0u);
+      EXPECT_THROW(request->SetDraftTree(draft, parents, depths), std::runtime_error);
+      EXPECT_FALSE(request->HasDraftTree());
+    } else {
+      EXPECT_GT(test.engine->MaxDraftTreeTokensPerStep(), 0u);
+      EXPECT_NO_THROW(request->SetDraftTree(draft, parents, depths));
+      EXPECT_TRUE(request->HasDraftTree());
+    }
+  }
+}
+
 TEST(RecomputePreemptionTest, AutomaticGraphCaptureReservationAllowsPreemption) {
   auto model = LoadSyntheticPagedModel();
   auto& batching = *model->config_->engine.dynamic_batching;
@@ -888,7 +911,7 @@ TEST(RecomputePreemptionTest, AutomaticGraphCaptureReservationAllowsPreemption) 
   SetProviderOption(*model->config_, "cuda", "enable_cuda_graph", "1");
 
   const size_t graph_reserved_bytes = VarlenGraphBufferBytes(
-      *model, PackedPositionIdPlanes(*model), kMaxDraftTokensPerStep + 1);
+      *model, PackedPositionIdPlanes(*model), kMaxLinearDraftTokensPerStep + 1);
   const size_t block_bytes = PagedKeyValueCacheBytesPerBlock(model);
   ASSERT_GT(graph_reserved_bytes, 0u);
   ASSERT_GT(block_bytes, 0u);

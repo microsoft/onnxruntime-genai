@@ -123,6 +123,9 @@ struct RecordingCacheManager : CacheManager {
   size_t MaxQueryTokensPerRequest() const override { return max_query_tokens_per_request_; }
 
   size_t MaxDraftTokensPerStep() const override { return max_draft_tokens_per_step_; }
+  size_t MaxDraftTreeTokensPerStep() const override {
+    return max_tree_draft_tokens_per_step_.value_or(max_draft_tokens_per_step_);
+  }
 
   bool PrefixCachingEnabled() const override {
     return model_->config_->engine.dynamic_batching &&
@@ -284,6 +287,19 @@ struct RecordingCacheManager : CacheManager {
         cache_.prefix_commits.push_back({row, request_id, step_tokens, kept_tokens});
       }
 
+      void CommitTreePath(size_t row, const void* request_id,
+                          size_t past_slots, size_t step_tokens,
+                          std::span<const int32_t> accepted_nodes,
+                          Tensor* /*aux_hidden_states*/,
+                          size_t /*aux_packed_offset*/) override {
+        if (committed_) {
+          throw std::logic_error("Recording cache reservation is already committed.");
+        }
+        cache_.tree_commits.push_back(
+            {row, request_id, past_slots, step_tokens,
+             std::vector<int32_t>(accepted_nodes.begin(), accepted_nodes.end())});
+      }
+
       void Commit() override {
         if (committed_) {
           throw std::logic_error("Recording cache reservation can only commit once.");
@@ -356,6 +372,9 @@ struct RecordingCacheManager : CacheManager {
   void SetMaxDraftTokensPerStep(size_t token_count) {
     max_draft_tokens_per_step_ = token_count;
   }
+  void SetMaxDraftTreeTokensPerStep(size_t token_count) {
+    max_tree_draft_tokens_per_step_ = token_count;
+  }
   void SetFixedStateBindings(std::vector<FixedStateBinding> bindings) {
     scripted_fixed_bindings_ = std::move(bindings);
   }
@@ -404,6 +423,15 @@ struct RecordingCacheManager : CacheManager {
   };
   std::vector<PrefixCommit> prefix_commits;
 
+  struct TreeCommit {
+    size_t row{};
+    const void* request_id{};
+    size_t past_slots{};
+    size_t step_tokens{};
+    std::vector<int32_t> accepted_nodes;
+  };
+  std::vector<TreeCommit> tree_commits;
+
   // Recorded call counts.
   mutable int can_allocate_calls{0};
   mutable int plan_step_resources_calls{0};
@@ -419,6 +447,7 @@ struct RecordingCacheManager : CacheManager {
   size_t capacity_;
   size_t max_query_tokens_per_request_{};
   size_t max_draft_tokens_per_step_{};
+  std::optional<size_t> max_tree_draft_tokens_per_step_;
   mutable bool throw_planning_bad_alloc_{};
   mutable bool always_throw_planning_bad_alloc_{};
   mutable bool throw_planning_consistency_{};
@@ -633,6 +662,10 @@ struct RecordingModelExecutor : ModelExecutor {
     verify_row_logits_ = std::move(logits);
   }
   bool SupportsDraftVerification() const override {
+    return supports_draft_verification_;
+  }
+  // The recording executor fabricates verify rows, so it accepts trees whenever it verifies drafts.
+  bool SupportsDraftTreeVerification() const override {
     return supports_draft_verification_;
   }
   void SetSupportsDraftVerification(bool supported) {

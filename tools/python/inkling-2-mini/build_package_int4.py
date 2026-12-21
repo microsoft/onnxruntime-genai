@@ -9,6 +9,8 @@ Follows recipe `Qwen-Qwen3.8-27B_cuda_q4_int8kv_cpu_embed_dflash2_int4.json`:
 
 KV-scale reuse requires identical weight provenance, tokenizer assets, and requested calibration
 method, sequence length, and sequence count, including with --reuse-kv-scales.
+GPTQ weight reuse also requires matching tokenizer and chat-template inputs. The prior package
+remains untouched until the staged export has been calibrated and validated.
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ from typing import Any
 import numpy as np
 import onnx
 from onnx import TensorProto, helper, numpy_helper
+
 try:
     import torch
 except ModuleNotFoundError as exc:  # allows non-PyTorch package/config helpers on ARM64
@@ -41,8 +44,10 @@ from build_package_gguf import (
     STATE_UPDATE_CAPACITY,
     TARGET_AUX_TAP_VISITS,
     ExternalBlobWriter,
+    check_output_dir,
     f32_to_bf16_u16,
     make_ext_init,
+    replace_package_dir,
 )
 from pytorch_ref import _E2M1_LUT, _E4M3_LUT, SafetensorsMmap
 from validate_and_bench import setup_windows_dlls
@@ -67,7 +72,28 @@ INT4_WEIGHT_PACKING: dict[str, Any] = {
     "lm_head_row_multiple": 64,
 }
 WEIGHTS_PROVENANCE_FILE = "_int4_weights_provenance.json"
+WEIGHTS_INDEX_FILE = "_int4_target_inits.json"
 KV_SCALES_PROVENANCE_FILE = "_kv_scales_provenance.json"
+TOKENIZER_ASSETS = (
+    "chat_template.jinja", "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "added_tokens.json",
+)
+INT4_VARIANTS = {f"{q}_QMoE_INT4_MatMulNBits_INT8KV_CpuEmbed" for q in ("INT4", "NVFP4")}
+INT4_OUTPUT_FILES = {
+    "model.onnx", "model.onnx.data", "embedding.onnx", "embedding.onnx.data", "genai_config.json",
+    "package_manifest.json", "generation_config.json", "kv_scales_int8_per_channel.json", *TOKENIZER_ASSETS,
+    WEIGHTS_PROVENANCE_FILE, WEIGHTS_INDEX_FILE, KV_SCALES_PROVENANCE_FILE,
+}
+
+
+def _is_replaceable_int4_package(path: Path) -> bool:
+    if any(entry.name not in INT4_OUTPUT_FILES or entry.is_symlink() or not entry.is_file()
+           for entry in path.iterdir()):
+        return False
+    try:
+        manifest = json.loads((path / "package_manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(manifest, dict) and any(manifest.get("variant") == variant for variant in INT4_VARIANTS)
 
 
 def checkpoint_fingerprint(hf_dir: Path) -> str | None:
@@ -87,7 +113,8 @@ def checkpoint_fingerprint(hf_dir: Path) -> str | None:
 
 
 def weights_provenance(
-    fingerprint: str | None, *, moe_quant: str, quant_method: str, gptq_seqs: int, gptq_seq_len: int
+    fingerprint: str | None, *, moe_quant: str, quant_method: str, gptq_seqs: int, gptq_seq_len: int,
+    gptq_tokenizer_hash: str | None = None,
 ) -> dict[str, Any]:
     """Everything that determines the bytes of prepacked target weights and their scales."""
     return {
@@ -96,7 +123,11 @@ def weights_provenance(
         # NVFP4 experts keep the checkpoint's native block scales; INT4 experts derive them here.
         "moe_scale_source": "checkpoint_nvfp4" if moe_quant == "nvfp4" else quant_method,
         "weight_quant_method": quant_method,
-        "gptq": {"seqs": gptq_seqs, "seq_len": gptq_seq_len} if quant_method == "gptq" else None,
+        "gptq": {
+            "seqs": gptq_seqs,
+            "seq_len": gptq_seq_len,
+            "tokenizer_fingerprint": gptq_tokenizer_hash,
+        } if quant_method == "gptq" else None,
         "packing": INT4_WEIGHT_PACKING,
     }
 
@@ -118,9 +149,11 @@ def reusable_weights_provenance(package_dir: Path | None, expected: dict[str, An
     """Returns the provenance of `package_dir`'s prepacked weights when they match `expected`, else None.
 
     Artifacts without recorded provenance are never reused. Without checkpoint weights to fingerprint,
-    only the quantization, packing, and scale settings can be compared, and the cached fingerprint is kept.
+    the other provenance fields are compared and the cached checkpoint fingerprint is kept.
     """
     if package_dir is None:
+        return None
+    if expected["gptq"] is not None and not expected["gptq"].get("tokenizer_fingerprint"):
         return None
     cached = read_provenance(package_dir, WEIGHTS_PROVENANCE_FILE, "weights_provenance")
     if not isinstance(cached, dict) or not cached.get("checkpoint_fingerprint"):
@@ -130,12 +163,25 @@ def reusable_weights_provenance(package_dir: Path | None, expected: dict[str, An
     return cached if cached == expected else None
 
 
+def normalized_chat_template(path: Path) -> str:
+    return (
+        path.read_text(encoding="utf-8")
+        .replace('else "function"),\n        }', 'else "function")\n        }')
+        .replace("eff | float", "eff")
+    )
+
+
 def tokenizer_fingerprint(tokenizer_dir: Path) -> str:
     digest = hashlib.sha256()
-    for name in ("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "added_tokens.json"):
+    for name in TOKENIZER_ASSETS:
         path = tokenizer_dir / name
         digest.update(name.encode("utf-8") + b"\0")
-        digest.update(path.read_bytes() if path.is_file() else b"<missing>")
+        if not path.is_file():
+            digest.update(b"<missing>")
+        elif name == "chat_template.jinja":
+            digest.update(normalized_chat_template(path).encode("utf-8"))
+        else:
+            digest.update(path.read_bytes())
         digest.update(b"\0")
     return digest.hexdigest()
 
@@ -154,6 +200,54 @@ def kv_scales_provenance(
 
 def write_provenance(package_dir: Path, filename: str, provenance: dict[str, Any]) -> None:
     (package_dir / filename).write_text(json.dumps(provenance, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def link_or_copy(src: Path, dst: Path) -> None:
+    dst.unlink(missing_ok=True)
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def read_weight_index(package_dir: Path) -> list[dict[str, Any]]:
+    index = package_dir / WEIGHTS_INDEX_FILE
+    if index.is_file():
+        return json.loads(index.read_text(encoding="utf-8"))
+    graph = onnx.load(str(package_dir / "model.onnx"), load_external_data=False).graph
+    return [_shared_init_descriptor(tp) for tp in graph.initializer if tp.data_location == TensorProto.EXTERNAL]
+
+
+def cache_has_weights(path: Path) -> bool:
+    return (path / "model.onnx.data").is_file() and (
+        (path / WEIGHTS_INDEX_FILE).is_file() or (path / "model.onnx").is_file()
+    )
+
+
+def reuse_target_weights(source: Path, staging: Path, provenance: dict[str, Any]) -> dict[str, TensorProto]:
+    inits = {}
+    for desc in read_weight_index(source):
+        name = desc["name"]
+        shape = list(desc["shape"])
+        if name.endswith((".kv_conv_w", ".attn_post_conv_w", ".ffn_post_conv_w")) and len(shape) == 2:
+            shape = [shape[0], 1, shape[1]]
+        inits[name] = make_ext_init(
+            name, desc["data_file"], int(desc["offset"]), int(desc["length"]), int(desc["data_type"]), shape
+        )
+    if source.resolve() != staging.resolve():
+        link_or_copy(source / "model.onnx.data", staging / "model.onnx.data")
+    # Keep the offsets from the same source as the blob, including when derived from its graph.
+    write_target_weight_metadata(staging, inits, provenance)
+    return inits
+
+
+def write_target_weight_metadata(
+    staging: Path, inits: dict[str, TensorProto], provenance: dict[str, Any],
+) -> None:
+    (staging / WEIGHTS_INDEX_FILE).write_text(
+        json.dumps([_shared_init_descriptor(tp) for tp in inits.values()]), encoding="utf-8"
+    )
+    write_provenance(staging, WEIGHTS_PROVENANCE_FILE, provenance)
 
 
 def quantize_int4_block32_mse_gpu(w_f32: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -350,8 +444,12 @@ def build_target_int4_onnx(
     gptq_seqs: int = 64,
     gptq_seq_len: int = 256,
     provenance: dict[str, Any] | None = None,
+    gptq_tokenizer_dir: Path | None = None,
 ) -> tuple[dict[str, TensorProto], list[int], dict[str, Any]]:
-    """Build `model.onnx` + `model.onnx.data` using prepacked INT4 `MatMulNBits`, `MatMulPacked`, `VarlenCausalConvWithState`, `PagedAttention`, `QMoE`, and optional INT8 KV."""
+    """Build `model.onnx` + `model.onnx.data` using prepacked INT4 `MatMulNBits`, `MatMulPacked`, `VarlenCausalConvWithState`, `PagedAttention`, `QMoE`, and optional INT8 KV.
+
+    `gptq_tokenizer_dir` holds the tokenizer and chat template used for GPTQ calibration (defaults to `hf_dir`).
+    """
     cfg_path = hf_dir / "config.json"
     tcfg = json.loads(cfg_path.read_text(encoding="utf-8"))["text_config"] if cfg_path.is_file() else dict(DEFAULT_INKLING2_TEXT_CONFIG)
     qcfg_path = hf_dir / "hf_quant_config.json"
@@ -396,8 +494,6 @@ def build_target_int4_onnx(
     # Reuse already-quantized `model.onnx.data` + descriptor manifest (or existing `model.onnx` external
     # initializers) only when its recorded provenance -- checkpoint fingerprint, quantization, packing,
     # and scale source -- matches this export.
-    weights_meta_file = (cached_weights_dir / "_int4_target_inits.json") if cached_weights_dir else None
-    cached_model_onnx = (cached_weights_dir / "model.onnx") if cached_weights_dir else None
     if provenance is None:
         provenance = weights_provenance(
             checkpoint_fingerprint(hf_dir),
@@ -405,47 +501,13 @@ def build_target_int4_onnx(
             quant_method=quant_method,
             gptq_seqs=gptq_seqs,
             gptq_seq_len=gptq_seq_len,
+            gptq_tokenizer_hash=(
+                tokenizer_fingerprint(gptq_tokenizer_dir or hf_dir) if quant_method == "gptq" else None
+            ),
         )
     reused_provenance = reusable_weights_provenance(cached_weights_dir, provenance)
-    has_cached_blob = bool(
-        cached_weights_dir
-        and reused_provenance is not None
-        and (cached_weights_dir / "model.onnx.data").is_file()
-        and ((weights_meta_file and weights_meta_file.is_file()) or (cached_model_onnx and cached_model_onnx.is_file()))
-    )
-    if has_cached_blob and cached_weights_dir is not None:
-        assert reused_provenance is not None
-        if cached_weights_dir.resolve() != out_dir.resolve():
-            dst_data = out_dir / "model.onnx.data"
-            if dst_data.exists():
-                dst_data.unlink()
-            try:
-                os.link(cached_weights_dir / "model.onnx.data", dst_data)
-            except OSError:
-                shutil.copy2(cached_weights_dir / "model.onnx.data", dst_data)
-            write_provenance(out_dir, WEIGHTS_PROVENANCE_FILE, reused_provenance)
-        if weights_meta_file and weights_meta_file.is_file():
-            saved_inits = json.loads(weights_meta_file.read_text(encoding="utf-8"))
-        else:
-            assert cached_model_onnx is not None
-            prev_m = onnx.load(str(cached_model_onnx), load_external_data=False)
-            saved_inits = [
-                _shared_init_descriptor(tp)
-                for tp in prev_m.graph.initializer
-                if tp.data_location == TensorProto.EXTERNAL
-            ]
-        for desc in saved_inits:
-            shape = list(desc["shape"])
-            if desc["name"].endswith((".kv_conv_w", ".attn_post_conv_w", ".ffn_post_conv_w")) and len(shape) == 2:
-                shape = [shape[0], 1, shape[1]]
-            inits[desc["name"]] = make_ext_init(
-                desc["name"],
-                desc["data_file"],
-                int(desc["offset"]),
-                int(desc["length"]),
-                int(desc["data_type"]),
-                shape,
-            )
+    if cached_weights_dir is not None and reused_provenance is not None and cache_has_weights(cached_weights_dir):
+        inits = reuse_target_weights(cached_weights_dir, out_dir, reused_provenance)
     else:
         assert st is not None, "SafetensorsMmap `st` is required when `cached_weights_dir` has no prepacked model.onnx.data"
         e4m3_lut = torch.from_numpy(_E4M3_LUT).to(device=device)
@@ -621,6 +683,7 @@ def build_target_int4_onnx(
                 moe_quant=moe_quant,
                 n_seqs=gptq_seqs,
                 seq_len=gptq_seq_len,
+                tokenizer_dir=gptq_tokenizer_dir,
             )
         else:
             unembed_full = st.tensor("model.llm.unembed.weight", device=device).float()[:unpadded_vocab]
@@ -687,10 +750,7 @@ def build_target_int4_onnx(
                 print(f"  [Target {moe_quant.upper()}] Quantized & prepacked physical layer {ip:2d}/23 in {time.perf_counter() - t_l:.2f}s", flush=True)
 
         blob.close()
-        (out_dir / "_int4_target_inits.json").write_text(
-            json.dumps([_shared_init_descriptor(tp) for tp in inits.values()]), encoding="utf-8"
-        )
-        write_provenance(out_dir, WEIGHTS_PROVENANCE_FILE, provenance)
+        write_target_weight_metadata(out_dir, inits, provenance)
 
     # Inline constants
     inits["const.split_swa"] = numpy_helper.from_array(np.array([3072, 2048, 384, 3072], dtype=np.int64), "const.split_swa")
@@ -1605,6 +1665,38 @@ def make_int4_genai_config(
 
 
 
+def validate_final_package(package_dir: Path, manifest: dict[str, Any]) -> None:
+    config = json.loads((package_dir / "genai_config.json").read_text(encoding="utf-8"))
+    for required in ("tokenizer.json", WEIGHTS_INDEX_FILE):
+        if not (package_dir / required).is_file():
+            raise ValueError(f"Staged INT4 package is missing {required}")
+    for role, name in (("decoder", "model.onnx"), ("embedding", "embedding.onnx")):
+        if config["model"][role]["filename"] != name:
+            raise ValueError(f"Staged INT4 config must point {role} at {name}")
+        graph = onnx.load(str(package_dir / name), load_external_data=False).graph
+        blob_name = f"{name}.data"
+        size = (package_dir / blob_name).stat().st_size
+        external = [_shared_init_descriptor(tp) for tp in graph.initializer if tp.data_location == TensorProto.EXTERNAL]
+        index = read_weight_index(package_dir) if role == "decoder" else external
+        by_name = {desc["name"]: desc for desc in index}
+        if not external or len(by_name) != len(index) or any(by_name.get(desc["name"]) != desc for desc in external):
+            raise ValueError(f"Staged INT4 initializer index does not match {name}")
+        for desc in index:
+            offset, length = int(desc["offset"]), int(desc["length"])
+            if desc["data_file"] != blob_name or offset < 0 or length <= 0 or offset + length > size:
+                raise ValueError(f"Staged INT4 initializer {desc['name']} is outside {blob_name}")
+        if role == "decoder":
+            kv_inputs = [value for value in graph.input if value.name.startswith("past_key_values.")]
+            if not kv_inputs or any(value.type.tensor_type.elem_type != TensorProto.INT8 for value in kv_inputs):
+                raise ValueError("Staged target model does not have INT8 KV inputs")
+    for filename, key in (
+        (WEIGHTS_PROVENANCE_FILE, "weights_provenance"),
+        (KV_SCALES_PROVENANCE_FILE, "kv_scale_provenance"),
+    ):
+        if not manifest[key] or read_provenance(package_dir, filename, key) != manifest[key]:
+            raise ValueError(f"Staged INT4 package has missing or inconsistent {filename}")
+
+
 def export_int4_int8kv_package(
     hf_dir: Path,
     out_dir: Path,
@@ -1625,81 +1717,105 @@ def export_int4_int8kv_package(
     if torch is None:
         raise RuntimeError("PyTorch is required to export an INT4 package")
     t0 = time.perf_counter()
-    ort_lib_dir = ort_lib_dir or os.environ.get("ORT_LIB_DIR", "")
-    plugin_dll = plugin_dll or os.environ.get("ORT_CUDA_PLUGIN_PATH", "")
     hf_dir = hf_dir.resolve()
     out_dir = out_dir.resolve()
     cached_pkg = cached_pkg_dir.resolve() if cached_pkg_dir else None
+    inputs = [hf_dir]
+    if cached_pkg is not None and cached_pkg != out_dir:
+        inputs.append(cached_pkg)
+    check_output_dir(out_dir, inputs, can_replace=_is_replaceable_int4_package)
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    # A TemporaryDirectory is created with mode 0o700 and would be published with it; a plain mkdir honors the umask,
+    # and a replaced package keeps its previous permissions.
+    staging = out_dir.parent / f".{out_dir.name}.staging-{os.getpid()}-{os.urandom(4).hex()}"
+    staging.mkdir()
+    try:
+        if out_dir.is_dir():
+            shutil.copymode(out_dir, staging)
+        manifest = _export_int4_contents(
+            hf_dir, staging, out_dir, cached_pkg,
+            ort_lib_dir=ort_lib_dir or os.environ.get("ORT_LIB_DIR", ""),
+            plugin_dll=plugin_dll or os.environ.get("ORT_CUDA_PLUGIN_PATH", ""),
+            reuse_kv_scales=reuse_kv_scales, moe_quant=moe_quant, quant_method=quant_method,
+            gptq_seqs=gptq_seqs, gptq_seq_len=gptq_seq_len, calib_method=calib_method,
+            calib_seq_len=calib_seq_len, calib_num_seqs=calib_num_seqs, rope_max_positions=rope_max_positions,
+        )
+        validate_final_package(staging, manifest)
+        (staging / "package_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        replace_package_dir(staging, out_dir, can_replace=_is_replaceable_int4_package)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    print(f"Exported INT4+INT8KV package to {out_dir} in {time.perf_counter() - t0:.2f}s:\n{json.dumps(manifest, indent=2)}", flush=True)
+    return out_dir
+
+
+def _export_int4_contents(
+    hf_dir: Path,
+    out_dir: Path,
+    previous_out: Path,
+    cached_pkg: Path | None,
+    *,
+    ort_lib_dir: str,
+    plugin_dll: str,
+    reuse_kv_scales: bool,
+    moe_quant: str,
+    quant_method: str,
+    gptq_seqs: int,
+    gptq_seq_len: int,
+    calib_method: str,
+    calib_seq_len: int,
+    calib_num_seqs: int,
+    rope_max_positions: int,
+) -> dict[str, Any]:
     max_context_length = min(rope_max_positions, 262144)
     fingerprint = checkpoint_fingerprint(hf_dir)
+    cache_dirs = [cached_pkg, previous_out] if cached_pkg is not None and cached_pkg != previous_out else [previous_out]
+    asset_src_dir = next(
+        (path for path in (hf_dir, *cache_dirs) if (path / "tokenizer.json").is_file()), hf_dir,
+    )
     expected_weights = weights_provenance(
-        fingerprint, moe_quant=moe_quant, quant_method=quant_method, gptq_seqs=gptq_seqs, gptq_seq_len=gptq_seq_len
+        fingerprint, moe_quant=moe_quant, quant_method=quant_method, gptq_seqs=gptq_seqs, gptq_seq_len=gptq_seq_len,
+        gptq_tokenizer_hash=tokenizer_fingerprint(asset_src_dir) if quant_method == "gptq" else None,
     )
 
-    def same_checkpoint(package_dir: Path) -> bool:
+    def cached_checkpoint(package_dir: Path) -> str | None:
         recorded = read_provenance(package_dir, WEIGHTS_PROVENANCE_FILE, "weights_provenance")
-        if not isinstance(recorded, dict) or not recorded.get("checkpoint_fingerprint"):
-            return False
-        return fingerprint is None or recorded["checkpoint_fingerprint"] == fingerprint
+        return recorded.get("checkpoint_fingerprint") if isinstance(recorded, dict) else None
 
-    asset_src_dir = (
-        cached_pkg
-        if cached_pkg and (cached_pkg / "tokenizer.json").is_file() and not (hf_dir / "tokenizer.json").is_file()
-        else hf_dir
-    )
-    out_dir.mkdir(parents=True, exist_ok=True)
-    for asset in ("chat_template.jinja", "generation_config.json", "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json"):
-        src = asset_src_dir / asset
-        if src.is_file() and src.resolve() != (out_dir / asset).resolve():
+    for asset in (*TOKENIZER_ASSETS, "generation_config.json"):
+        src, dst = asset_src_dir / asset, out_dir / asset
+        if src.is_file():
             if asset == "chat_template.jinja":
-                txt = (
-                    src.read_text(encoding="utf-8")
-                    .replace('else "function"),\n        }', 'else "function")\n        }')
-                    .replace("eff | float", "eff")
-                )
-                (out_dir / asset).write_text(txt, encoding="utf-8")
+                dst.write_text(normalized_chat_template(src), encoding="utf-8")
             else:
-                shutil.copy2(src, out_dir / asset)
-
-    # Artifacts left in `out_dir` by an export of a different checkpoint are never reused.
-    if not same_checkpoint(out_dir):
-        for stale in ("embedding.onnx", "embedding.onnx.data"):
-            (out_dir / stale).unlink(missing_ok=True)
-
-    cached_weights = None
-    if cached_pkg and cached_pkg != out_dir:
-        cached_weights = reusable_weights_provenance(cached_pkg, expected_weights)
-        link_names = []
-        if same_checkpoint(cached_pkg):
-            link_names.append("embedding.onnx.data")
-        else:
-            print(f"Not reusing {cached_pkg}: it was exported from a different or unrecorded checkpoint", flush=True)
-        if cached_weights is not None:
-            link_names.append("model.onnx.data")
-        elif same_checkpoint(cached_pkg):
-            print(f"Not reusing prepacked weights from {cached_pkg}: quantization or packing settings differ", flush=True)
-        for link_name in link_names:
-            src = cached_pkg / link_name
-            dst = out_dir / link_name
-            if src.is_file() and not dst.is_file():
-                try:
-                    os.link(src, dst)
-                except OSError:
-                    shutil.copy2(src, dst)
-        if "embedding.onnx.data" in link_names:
-            src = cached_pkg / "embedding.onnx"
-            dst = out_dir / "embedding.onnx"
-            if src.is_file() and not dst.is_file():
                 shutil.copy2(src, dst)
+
+    weights_src = next(
+        (path for path in cache_dirs if cache_has_weights(path) and reusable_weights_provenance(path, expected_weights)),
+        None,
+    )
+    if cached_pkg is not None and weights_src != cached_pkg:
+        print(f"Not reusing prepacked weights from {cached_pkg}: artifacts or provenance do not match", flush=True)
+    weight_checkpoint = fingerprint or (cached_checkpoint(weights_src) if weights_src else None)
+    embedding_src = next(
+        (
+            path for path in dict.fromkeys([previous_out, *cache_dirs])
+            if weight_checkpoint and cached_checkpoint(path) == weight_checkpoint
+            and (path / "embedding.onnx").is_file() and (path / "embedding.onnx.data").is_file()
+        ),
+        None,
+    )
 
     device = torch.device("cuda:0")
     verify_gpu_prepacker_once(device)
     st_file = hf_dir / "model-00001-of-00001.safetensors"
     st = SafetensorsMmap(st_file) if st_file.is_file() else None
-    weights_src = cached_pkg if cached_weights is not None and (cached_pkg / "model.onnx.data").is_file() else out_dir
     try:
         print(f"=== Step 1/3: Building CPU embedding + BF16-KV INT4 MatMulNBits + {moe_quant.upper()} QMoE baseline ===", flush=True)
-        if not (out_dir / "embedding.onnx").is_file() or not (out_dir / "embedding.onnx.data").is_file():
+        if embedding_src is not None:
+            link_or_copy(embedding_src / "embedding.onnx.data", out_dir / "embedding.onnx.data")
+            shutil.copy2(embedding_src / "embedding.onnx", out_dir / "embedding.onnx")
+        else:
             assert st is not None, "model-00001-of-00001.safetensors required when embedding.onnx is not cached"
             build_cpu_embedding_onnx(st, out_dir)
         _, swa_visits, target_info = build_target_int4_onnx(
@@ -1714,6 +1830,7 @@ def export_int4_int8kv_package(
             gptq_seqs=gptq_seqs,
             gptq_seq_len=gptq_seq_len,
             provenance=expected_weights,
+            gptq_tokenizer_dir=asset_src_dir,
         )
         base_cfg = make_int4_genai_config(
             swa_visits, target_info, use_int8_kv=False, max_context_length=max_context_length
@@ -1732,20 +1849,17 @@ def export_int4_int8kv_package(
     scales_path = out_dir / "kv_scales_int8_per_channel.json"
     # KV scales are calibrated against specific weights; reuse them only when that provenance matches.
     kv_provenance = None
-    if scales_path.is_file() and read_provenance(out_dir, KV_SCALES_PROVENANCE_FILE, "kv_scale_provenance") == expected_kv:
-        kv_provenance = expected_kv
-    if kv_provenance is None and reuse_kv_scales and cached_pkg and cached_pkg != out_dir:
-        cached_kv = read_provenance(cached_pkg, KV_SCALES_PROVENANCE_FILE, "kv_scale_provenance")
-        if (
-            (cached_pkg / scales_path.name).is_file()
-            and cached_kv == expected_kv
-        ):
-            shutil.copy2(cached_pkg / scales_path.name, scales_path)
-            kv_provenance = cached_kv
-        else:
-            print(f"Not reusing KV scales from {cached_pkg}: weights, tokenizer, or calibration settings differ", flush=True)
+    scale_sources = [previous_out]
+    if reuse_kv_scales and cached_pkg is not None and cached_pkg != previous_out:
+        scale_sources.append(cached_pkg)
+    for path in scale_sources:
+        if (path / scales_path.name).is_file():
+            if read_provenance(path, KV_SCALES_PROVENANCE_FILE, "kv_scale_provenance") == expected_kv:
+                shutil.copy2(path / scales_path.name, scales_path)
+                kv_provenance = expected_kv
+                break
+            print(f"Not reusing KV scales from {path}: weights, tokenizer, or calibration settings differ", flush=True)
     if kv_provenance is None:
-        scales_path.unlink(missing_ok=True)
         print(f"=== Step 2/3: Calibrating INT8 per-channel KV scales ({calib_method}, {calib_num_seqs}x{calib_seq_len}) ===", flush=True)
         setup_windows_dlls(ort_lib_dir, plugin_dll)
         if plugin_dll and os.path.isfile(plugin_dll):
@@ -1769,30 +1883,26 @@ def export_int4_int8kv_package(
 
     kv_scales = json.loads(scales_path.read_text(encoding="utf-8"))
     print(f"=== Step 3/3: Emitting final INT4 MatMulNBits + {moe_quant.upper()} QMoE + INT8-KV model.onnx & genai_config.json ===", flush=True)
-    st2 = SafetensorsMmap(st_file) if st_file.is_file() else None
-    try:
-        _, swa_visits, target_info = build_target_int4_onnx(
-            hf_dir,
-            st2,
-            out_dir,
-            device,
-            kv_scales=kv_scales,
-            cached_weights_dir=weights_src,
-            moe_quant=moe_quant,
-            quant_method=quant_method,
-            gptq_seqs=gptq_seqs,
-            gptq_seq_len=gptq_seq_len,
-            provenance=expected_weights,
-        )
-    finally:
-        if st2 is not None:
-            st2.close()
+    _, swa_visits, target_info = build_target_int4_onnx(
+        hf_dir,
+        None,
+        out_dir,
+        device,
+        kv_scales=kv_scales,
+        cached_weights_dir=out_dir,
+        moe_quant=moe_quant,
+        quant_method=quant_method,
+        gptq_seqs=gptq_seqs,
+        gptq_seq_len=gptq_seq_len,
+        provenance=expected_weights,
+        gptq_tokenizer_dir=asset_src_dir,
+    )
 
     final_cfg = make_int4_genai_config(
         swa_visits, target_info, use_int8_kv=True, max_context_length=max_context_length
     )
     (out_dir / "genai_config.json").write_text(json.dumps(final_cfg, indent=2) + "\n", encoding="utf-8")
-    manifest = {
+    return {
         "variant": f"{moe_quant.upper()}_QMoE_INT4_MatMulNBits_INT8KV_CpuEmbed",
         "moe_quant": moe_quant,
         "weight_quant_method": quant_method,
@@ -1805,9 +1915,6 @@ def export_int4_int8kv_package(
         "model_data_bytes": (out_dir / "model.onnx.data").stat().st_size,
         "embedding_data_bytes": (out_dir / "embedding.onnx.data").stat().st_size,
     }
-    (out_dir / "package_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    print(f"Exported INT4+INT8KV package to {out_dir} in {time.perf_counter() - t0:.2f}s:\n{json.dumps(manifest, indent=2)}", flush=True)
-    return out_dir
 
 
 def main() -> None:

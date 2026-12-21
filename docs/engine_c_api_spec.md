@@ -658,8 +658,9 @@ after runtime-profile selection and cache construction. The call follows the Eng
 `OgaEngineCapabilitiesGetExperimentalPolicy` reports the effective policy.
 `OgaEngineCapabilitiesSupportsExperimentalPolicy` reports support for a known policy on this
 Engine's actual model/backend/cache, even when not selected: `Default` always; `AgeBasedRecovery`
-only for compatible full-attention dynamic paged KV without auxiliary state. Unknown policies and
-null arguments return errors. Capability reporting is not production or performance qualification.
+only for compatible full-attention dynamic paged KV without auxiliary state. With `AgeBasedRecovery`
+selected, the Engine does not accept speculative drafts, including draft trees. Unknown policies
+and null arguments return errors. Capability reporting is not production or performance qualification.
 
 `max_request_length` is the maximum logical token length one Request can reach when it has exclusive
 use of the target paged cache. It includes the final sampled token that has not yet been written to

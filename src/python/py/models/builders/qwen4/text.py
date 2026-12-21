@@ -345,6 +345,8 @@ class Qwen4ExpTextModel(Qwen35MoETextModel):
             if self.use_paged_attention
             else 0
         )
+        if state_update_capacity > 8 and (self.ple_attrs["layer_ids"] or qsa_layers):
+            raise ValueError("Qwen4 PLE and sparse indexer state_update_capacity must not exceed 8")
         if state_update_capacity and (self.ple_attrs["layer_ids"] or qsa_layers):
             self.context_length_attrs["state_update_capacity"] = state_update_capacity
             self.input_names["state_update.capture_count"] = "state_update_capture_count"

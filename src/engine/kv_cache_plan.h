@@ -8,6 +8,7 @@
 
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "../config.h"
@@ -39,6 +40,10 @@ std::vector<int> PagedKeyValueLayerIds(const Config& config);
 // is strict, on overrides whose selectors match no paged KV layer.
 std::vector<Config::NamedString> BuildKvCacheFormatSessionEntries(const Config& config);
 
+// The per-layer `session.kv_cache.layer_format.*` entries BuildKvCacheFormatSessionEntries writes for layers matched
+// only by an override's `kind` (not named in its `layers`), mapped to the values it writes for them.
+std::unordered_map<std::string, std::string> KindOnlyKvCacheLayerFormatEntries(const Config& config);
+
 // Checks the KV cache layout the decoder session actually declares against the strict runtime format: storage dtype
 // and head extent of every paged past key/value input, and the dtype and extent of its "<cache>_side" plane. An ORT
 // build without runtime KV formats ignores the session entries and keeps the exported layout, so this is where a
@@ -53,11 +58,21 @@ void ValidateEffectiveKvCacheLayouts(const Config& config, const ModelStateMetad
 
 // Validates `layer_ids` against the effective `session.kv_cache.*` entries on `session_options`
 // (for example, a decoder pipeline stage's inherited, overridden, or independent session options).
+// `kind_only_layer_entries` holds the layer entries GenAI generated solely from a `kind` rule (see
+// KindOnlyKvCacheLayerFormatEntries); a layer whose entry is one of those, with the generated value, was not named, so
+// a session without its cache inputs stays valid. Any other layer entry selects that layer explicitly.
 void ValidateEffectiveKvCacheLayouts(const Config& config, const ModelStateMetadata& metadata,
                                      std::span<const int> layer_ids,
-                                     const OrtSessionOptions& session_options);
+                                     const OrtSessionOptions& session_options,
+                                     const std::unordered_map<std::string, std::string>& kind_only_layer_entries);
 
 // Returns true when `session_options` carries `layer_format_key` without disabling strict KV format checks.
 bool HasStrictKvCacheSessionEntry(const OrtSessionOptions& session_options, const std::string& key);
+
+// The paged layers a decoder pipeline stage is validated for: those whose cache inputs `metadata` declares, plus every
+// layer that the stage's own `stage_entries` name with a non-empty `session.kv_cache.layer_format.*` entry, so such an
+// entry for a layer the stage lacks is rejected rather than ignored. Entries inherited from the decoder name no stage.
+std::vector<int> PipelineStageKvCacheLayers(const Config& config, const ModelStateMetadata& metadata,
+                                            std::span<const Config::NamedString> stage_entries);
 
 }  // namespace Generators

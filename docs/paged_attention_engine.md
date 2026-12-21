@@ -129,6 +129,13 @@ request fits below the previously mapped block count. Target and DSpark pools bo
 before reusing that count. Failed mapping cleanup is fatal, not retryable capacity pressure:
 the pool retains each allocation's handle and mapped/unmapped cleanup phase until release
 succeeds. Teardown can retry a handle release without unmapping its address twice.
+When cleanup fails, the Engine stops using that pool: later growth, tail pins, and resets
+throw instead of mapping more pages, so the Engine must be closed. Closing the Engine retries
+the release; any pages the driver still refuses to unmap keep the elastic reclaim target in
+effect for the lifetime of the device's coordinator, because that VRAM is still in use.
+A pool's pinned reclaim requirement and the floor retained for abandoned pages can cover
+different allocations, so while both exist the coordinator keeps the current reclaim target
+instead of lowering it to the larger of the two.
 
 Elastic reclaim-floor reductions and pool removal take the same device-wide lease as mapping,
 so expert memory cannot expand into memory another pool is still mapping. Target-empty
@@ -1096,6 +1103,124 @@ at every terminal boundary -- normal completion, stop match, cancellation, and a
 alongside that turn's stop controller, guidance cursor, and pending reseed. Eligibility is per turn,
 so a proposal produced under one turn's guidance, minimum, repetition penalty, and n-gram blocking
 can never be verified under a later turn that resolved a different policy.
+
+### Irregular draft trees (UBTree)
+
+In addition to linear draft chains, a decode-ready request can verify an irregular rooted draft
+tree in a single target pass. UBTree verification is enabled either when `Request::SetDraftTree`
+stages an explicit tree (`tokens`, topological `parent_ids` with root `-1` at node `0`, positive
+child `depths`, and optional per-node `TargetTokenSelection` distributions for sampled ratio
+verification) or automatically when `model.dflash2.tree_budget > 0` builds a top-scoring supertree
+from the DFlash 2 candidate lattice. The tree ranks paths by accumulating conditional log
+probabilities, normalizing each predecessor's selector row before scoring. Greedy turns and sampled
+turns in `greedy_path` mode use a deterministic tree from `BuildUbTreeProposal`. Sampled turns in `lattice` mode use
+`SampleUbTreeProposal` for a stochastic tree when sampled UBTree proposals are enabled.
+These are tree proposal modes, distinct from the linear DFlash 2 paths below.
+Intermediate prefill can use the CUDA append-only drafter attention path only in eager runs,
+not in runs that capture or replay a CUDA graph.
+
+Tree settings in `model.dflash2` (or `model.ubtree`) besides `tree_budget`:
+- `tree_temperature` (default 1) divides the selector scores before each predecessor's
+  log-softmax ranks the paths. Above 1 it spends more of the budget on siblings near the root;
+  Muse Glimmer's DFlash 2 chain selector verifies its best trees at 1.5.
+- `tree_tail_temperature` (default 1): in a sampled tree, a node's last child is drawn from the
+  rest of the node's row at the turn's temperature times this factor, and verification tests it
+  against that distribution, so the output keeps the target's sampling distribution.
+- The beam search keeps `supertree_width` paths per depth but drops a path once `tree_budget`
+  nodes outscore it, since none of its descendants can then be selected. This changes only the
+  work (about 7 us instead of 80 us for 15 nodes from a 16-candidate, 15-step lattice), not the
+  tree.
+- `adaptive_tree_budget` (default 0, off) with `adaptive_tree_cost_ratio`: a single request
+  verifies its `tree_budget`-node tree only when the drafter expects it to yield more tokens per
+  round than the tree's best `adaptive_tree_budget` nodes by more than `adaptive_tree_cost_ratio`
+  (the round cost of the full tree relative to the smaller one) times a margin of 1.25
+  (`ORTGENAI_UBTREE_ADAPTIVE_MARGIN`) for the drafter's overconfidence; otherwise it verifies the
+  smaller tree. The expected tokens are one plus the drafts' path probabilities at temperature 1.
+  The deterministic tree decides, so a sampled tree is drawn only after its size is fixed, and the
+  smaller tree's steps replay a captured graph like the full ones. `ORTGENAI_UBTREE_ADAPTIVE=0`
+  disables the choice.
+
+On H200, Muse Glimmer 1.5 30B with `tree_budget` 15 verifies 16 rows per round. Its DFlash 2
+drafter with `tree_temperature` 1.5, `adaptive_tree_budget` 7 and `adaptive_tree_cost_ratio` 1.22
+raises the SPEED-Bench c1 (greedy) output throughput to 314.1 tok/s from 297.4 for adaptive-width
+linear drafting (geometric mean over the eight cells). The UBTree drafter accepts 20-27% more
+tokens per round with the full tree, but 16-row rounds cost as much more than the mostly 8-row
+rounds of the adaptive drafters (299.5 tok/s); with the adaptive size it reaches 313.4 tok/s.
+
+Any prefill in a batch reduces tree verification in that batch to the mandatory token only.
+Commit consumes the pending tree even when no draft nodes were scheduled; a retryable
+rollback still preserves it. Engine-hosted UBTree does not support prefix caching:
+it defaults to disabled and explicitly enabling it is rejected.
+Tree verification is also disabled for engines with an MTP head: MTP requires contiguous target
+hidden states and cannot consume an accepted path containing noncontiguous tree nodes.
+
+Target verification requires transactional Engine execution and a decoder that provides
+per-token logits. The decoder graph must also expose the `int32[total_tokens]`
+`model.decoder.inputs.tree_parent_ids` tensor (`-1` at a tree root, `0..W-2` for intra-request
+parent offsets, and `-2` for non-tree requests in the same packed batch). Scheduling a draft tree
+against a target model that omits `tree_parent_ids` is rejected before execution rather than
+falling back to linear prefix semantics. Each request's verification tree is bounded to at most
+**32 packed nodes** (`kMaxDraftTokensPerStep + 1`: the request's mandatory anchor token at node `0`
+plus up to 31 draft nodes), matching the 32-bit ancestor-mask capacity of the CUDA tree attention,
+causal-conv, and GatedDeltaNet kernels.
+The effective draft limit is also at most `state_update_capacity - 1` for fixed-state targets
+and at most the paged KV per-request query limit minus one when that limit is nonzero. Both
+limits count the mandatory anchor in the target query.
+
+To qualify greedy parity on a Qwen3.8-27B INT4 UBTree export, set
+`ORTGENAI_UBTREE_CUDA_MODEL` to the package directory and run
+`python -m pytest test/python/test_onnxruntime_genai_hybrid_engine.py -k ubtree_cuda`.
+The test uses the same decoder with and without the drafter, for one and four
+requests and with CUDA graph capture off and on. If it diverges, rerun with
+`ORT_GENAI_TRACE_SPECULATIVE=1` and `pytest -s`. Compare `ubtree_target_row`
+records at the same absolute `position` after the matching prefix. `node=-1`
+denotes a linear row; `node>=0` is the packed verifier node. The logits and
+`past` fields show whether the difference appears within a verification step
+or on the next step after committing the accepted path.
+
+Report same-weight prefill separately from decode throughput. Run the Engine
+benchmark's `long_prefill` scenario at `prompt_length_k=32`, `concurrency=1`
+and `generation_tokens=1` for exports from the same target checkpoint, with
+identical quantization and session settings, differing only in the tree
+input. Disable the drafter and `engine.dynamic_batching.prefix_caching` in
+both benchmark configurations. Compare the actual prompt lengths, generated
+token IDs, and median TTFT rather than comparing full request times. The
+tree-enabled graph still feeds `tree_parent_ids` on linear steps; CUDA builds
+of ORT that select GatedDeltaNet's tree kernel by input presence will use that
+kernel even for prefill-only batches in this comparison.
+
+With CUDA GatedDeltaNet kernels that select tree mode whenever `tree_parent_ids` is bound,
+tree-enabled hybrid targets use sequential recurrence even for linear prefill rows and do not
+use the chunked GatedDeltaNet prefill path.
+
+Verification walks from root node `0` down child edges (`parent_ids[child] == cur`), accepting
+matching greedy children or performing multi-draft residual rejection sampling across sibling
+proposals until a mismatch, stop token, or turn token budget is reached. For full-vocabulary
+target distributions, verification indexes the target row once so each rejection subtracts only
+the proposal's support before renormalizing. It emits the accepted
+tokens and, on a mismatch or leaf with no stop condition and budget remaining, a target
+correction or bonus token. Acceptance statistics count the siblings examined for each retained
+output token; a leaf bonus evaluates no proposal. Because the accepted root-to-node path
+`accepted_nodes = [0, n_1, n_2, ...]` need not occupy contiguous packed indices `0, 1, 2, ...`,
+`CacheStepReservation::CommitTreePath` compacts state in place before narrowing the reservation to
+`accepted_nodes.size()` slots:
+
+- **Fixed state (`FixedStatePool`)**: replays only the compact convolution and recurrent state
+  transitions at `accepted_nodes` in root-to-leaf order into the request's committed slot.
+  Tree verification requires nonzero state-update capacity and causal-convolution or GatedDeltaNet
+  replay support for every fixed-state tensor. Targets with fixed PLE or indexer state are unsupported.
+- **Paged KV and scale caches (`PagedKeyValueCache`)**: `DeviceInterface::CompactTableRows` copies
+  each non-identity accepted node `accepted_nodes[j]` (`j >= 1`) from `past_slots + accepted_nodes[j]`
+  into `past_slots + j`, resolving full-attention layers through the primary block table and
+  sliding-window KV/scale layers through `FillWindowBlockTable` ring addressing, and similarly
+  compacts `aux_hidden_states` rows for subsequent block-drafter conditioning, followed by
+  `CommitPrefix(request_id, step_tokens, accepted_nodes.size())`.
+
+On CUDA, the compaction and fixed-state replay descriptor arrays are allocated after the KV pool
+has been sized. Automatic sizing reserves both arrays before choosing the block count: up to four
+compaction descriptors per decoder layer plus one for `aux_hidden_states`, and one replay descriptor
+per fixed-state tensor per active request. Each allocation is rounded up separately to 2 MiB.
+An explicit `num_blocks` pins the pool and must leave that headroom itself.
 
 ### Engine-hosted MTP head: operational contract
 
@@ -2399,7 +2524,7 @@ are what allow ONNX Runtime to replay the captured graph.
 
 ### Cost
 
-The first sighting of a shape runs eagerly and the second captures, so a new shape pays a one-time
+The provider warms up a new shape eagerly before capturing it, so a new shape pays a one-time
 capture stall before it starts replaying. A workload that keeps producing new shapes therefore pays
 that stall repeatedly, and the persistent buffers are a fixed memory cost whether or not any step is
 ever captured.
@@ -2425,10 +2550,29 @@ Nemotron Bolt and Qwen3.8 graph executors, always receive all seven drafts.
 The corresponding three-, five-, and eight-row target verification buckets can reuse CUDA
 graphs. Set `ORTGENAI_DFLASH2_ADAPTIVE_DRAFT=0` or `ORTGENAI_DSPARK_ADAPTIVE_DRAFT=0`
 before process startup to disable the respective controller. DFlash 2 confidence calibration
-uses exponent 1.25, overridable with `ORTGENAI_DFLASH2_ADAPTIVE_GAMMA`.
-Online bucket costs exclude sampled requests and budget-truncated tails, whose execution
-paths do not represent steady adaptive greedy verification. Sampled and batched partial
-steps do not gain adaptive-bucket graph eligibility merely because the model enables it.
+uses exponent 1.25 below 16K context and 1.0 at or above 16K; `ORTGENAI_DFLASH2_ADAPTIVE_GAMMA`
+overrides the exponent at every context length. If the override cannot be read, DFlash 2
+uses the default exponents and attempts to emit one warning per process when warning logging
+is enabled. The Engine whose adaptive proposal observed the failure logs it at the end of
+`Engine::Run`, after the step's events are published to the caller's buffer, so log callbacks
+never run inside a proposal or its step error handlers. If the caller's buffer cannot hold all
+of the step's events, the warning waits for the later `Run` that drains the last queued event.
+While the callback runs, a `Run` on the Engine that is logging the warning is rejected. The
+guard is per Engine, so the callback can still run a different Engine.
+Callback log streams are isolated per thread, but callbacks can run concurrently on different
+Engine threads. Synchronize any shared state used by the callback, and configure logging before
+starting those threads.
+DFlash 2 keeps separate online verification costs for each width below and at or above 16K,
+using the same context length as confidence calibration: processed tokens plus the anchor,
+before any drafted rows. Unseen widths use the priors, scaled only by a measured width in
+the same context class. A timing sample covers an untruncated, single-request adaptive
+verification and its next adaptive proposal after the target step commits. The Engine
+excludes steps crossing 16K and the eager warmup and capture runs for each target or drafter
+CUDA graph ID. Backend prewarm calls do not record Engine timing samples. DSpark keeps its
+existing context-independent calibration and shared per-width cost estimates. Sampled and
+batched partial steps do not gain adaptive-bucket graph eligibility merely because the model
+enables it. The Engine's `dflash2_adaptive_width_{2,4,7}` counters count published DFlash 2
+choices, separately from timing samples.
 
 Target decode steps bind that auxiliary output through persistent graph buffers and remain eligible
 for CUDA graph capture, including the uniform-width verify steps a block drafter produces; only

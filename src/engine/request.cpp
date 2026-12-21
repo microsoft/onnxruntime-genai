@@ -3,6 +3,8 @@
 
 #include "request.h"
 
+#include <cmath>
+#include <unordered_set>
 #include <utility>
 
 #include "engine.h"
@@ -415,6 +417,10 @@ void Request::ReleaseTurnResources() noexcept {
   // Request unable to execute again at all.
   draft_tokens_.clear();
   draft_token_distributions_.clear();
+  draft_tree_parent_ids_.clear();
+  draft_tree_depths_.clear();
+  accepted_tree_nodes_.clear();
+  transaction_draft_tokens_.clear();
   staged_draft_count_ = 0;
   accepted_draft_count_ = 0;
   evaluated_draft_count_ = 0;
@@ -587,7 +593,7 @@ int Request::TurnEosFloor() const noexcept {
                           turn_policy_.min_generated_tokens);
 }
 
-const char* Request::DraftTokenValidationError() const noexcept {
+const char* Request::DraftTokenValidationError(bool allow_unbounded_top_k) const noexcept {
   if (const auto engine = engine_.lock(); engine && engine->RecomputePreemptionEnabled()) {
     return "Speculative drafts are not supported with recompute preemption.";
   }
@@ -602,7 +608,7 @@ const char* Request::DraftTokenValidationError() const noexcept {
   if (guidance_logits_processor_ && guidance_logits_processor_->IsDelimitedActive()) {
     return "Speculative draft tokens are not supported inside a delimited region.";
   }
-  if (!turn_policy_.IsGreedy() && turn_policy_.top_k <= 0) {
+  if (!allow_unbounded_top_k && !turn_policy_.IsGreedy() && turn_policy_.top_k <= 0) {
     return "Sampled speculative draft tokens require a positive top_k.";
   }
   if (turn_policy_.repetition_penalty != 1.0f || turn_policy_.no_repeat_ngram_size > 0) {
@@ -622,6 +628,10 @@ bool Request::HasGuidance() const {
 }
 
 void Request::SetDraftTokens(std::span<const int32_t> tokens) {
+  SetDraftTokensImpl(tokens, /*allow_unbounded_top_k=*/false);
+}
+
+void Request::SetDraftTokensImpl(std::span<const int32_t> tokens, bool allow_unbounded_top_k) {
   if (staged_draft_count_ != 0) {
     throw std::runtime_error("Cannot replace draft tokens while a step is in flight.");
   }
@@ -631,20 +641,24 @@ void Request::SetDraftTokens(std::span<const int32_t> tokens) {
   if (tokens.empty()) {
     draft_tokens_.clear();
     draft_token_distributions_.clear();
+    draft_tree_parent_ids_.clear();
+    draft_tree_depths_.clear();
+    accepted_tree_nodes_.clear();
     return;
   }
   if (!IsExecuting(status_) || IsPrefill()) {
     throw std::runtime_error(
         "Speculative draft tokens may only be proposed when the request is ready to decode.");
   }
-  if (const char* error = DraftTokenValidationError()) {
+  if (const char* error = DraftTokenValidationError(allow_unbounded_top_k)) {
     throw std::runtime_error(error);
   }
   auto engine = engine_.lock();
   if (!engine) {
     throw std::runtime_error("Cannot propose draft tokens before the request is added to an engine.");
   }
-  const size_t max_drafts = engine->MaxDraftTokensPerStep();
+  const size_t max_drafts =
+      allow_unbounded_top_k ? engine->MaxDraftTreeTokensPerStep() : engine->MaxDraftTokensPerStep();
   if (max_drafts == 0) {
     throw std::runtime_error("This engine does not support speculative draft verification.");
   }
@@ -667,6 +681,9 @@ void Request::SetDraftTokens(std::span<const int32_t> tokens) {
   }
   draft_tokens_.assign(tokens.begin(), tokens.end());
   draft_token_distributions_.clear();
+  draft_tree_parent_ids_.clear();
+  draft_tree_depths_.clear();
+  accepted_tree_nodes_.clear();
 }
 
 void Request::SetDraftTokenDistributions(
@@ -697,6 +714,86 @@ void Request::SetSampledDraftTokens(std::span<const int32_t> tokens,
   SetDraftTokens(tokens);
   draft_token_distributions_.assign(distributions.begin(),
                                     distributions.begin() + draft_tokens_.size());
+}
+
+void Request::SetDraftTree(std::span<const int32_t> tokens,
+                           std::span<const int32_t> parent_ids,
+                           std::span<const int32_t> depths,
+                           std::span<const TargetTokenSelection> distributions) {
+  if (tokens.empty()) {
+    SetDraftTokens({});
+    return;
+  }
+  if (auto engine = engine_.lock()) {
+    const size_t max_tree_drafts = engine->MaxDraftTreeTokensPerStep();
+    if (max_tree_drafts == 0) {
+      throw std::runtime_error("This engine does not support speculative draft tree verification.");
+    }
+    if (tokens.size() > max_tree_drafts) {
+      throw std::runtime_error(
+          "A tree step accepts at most " + std::to_string(max_tree_drafts) + " draft tokens.");
+    }
+  }
+  if (parent_ids.size() != tokens.size() + 1 || depths.size() != tokens.size() + 1) {
+    throw std::runtime_error("SetDraftTree requires parent_ids and depths of length tokens.size() + 1.");
+  }
+  if (!distributions.empty() && distributions.size() != tokens.size()) {
+    throw std::runtime_error("SetDraftTree distributions must be empty or match tokens.size().");
+  }
+  for (size_t i = 0; i < distributions.size(); ++i) {
+    const auto& distribution = distributions[i];
+    if (distribution.indices.empty() || distribution.indices.size() != distribution.probs.size()) {
+      throw std::runtime_error("Each sampled tree draft distribution must be non-empty and aligned.");
+    }
+    double probability_sum = 0.0;
+    bool contains_proposed_token = false;
+    std::unordered_set<int32_t> seen;
+    for (size_t j = 0; j < distribution.indices.size(); ++j) {
+      const auto token = distribution.indices[j];
+      const auto probability = distribution.probs[j];
+      if (token < 0 || static_cast<size_t>(token) >= static_cast<size_t>(params_->config.model.vocab_size) ||
+          !seen.insert(token).second ||
+          !std::isfinite(probability) || probability < 0.0f) {
+        throw std::runtime_error(
+            "Sampled tree draft distributions require valid unique token IDs and finite nonnegative probabilities.");
+      }
+      probability_sum += probability;
+      contains_proposed_token |= token == tokens[i] && probability > 0.0f;
+    }
+    if (std::abs(probability_sum - 1.0) > 1e-5 || !contains_proposed_token) {
+      throw std::runtime_error(
+          "Sampled tree draft probabilities must sum to one and assign positive mass to the proposed token.");
+    }
+  }
+  if (parent_ids[0] != -1 || depths[0] != 0) {
+    throw std::runtime_error("SetDraftTree root node must have parent -1 and depth 0.");
+  }
+  for (size_t i = 1; i < parent_ids.size(); ++i) {
+    if (parent_ids[i] < 0 || static_cast<size_t>(parent_ids[i]) >= i ||
+        depths[i] != depths[static_cast<size_t>(parent_ids[i])] + 1) {
+      throw std::runtime_error(
+          "SetDraftTree requires topological parent_ids and each child depth equal to its parent depth + 1.");
+    }
+  }
+  SetDraftTokensImpl(tokens, /*allow_unbounded_top_k=*/true);
+  const size_t kept = draft_tokens_.size();
+  if (kept > 0) {
+    draft_tree_parent_ids_.assign(parent_ids.begin(), parent_ids.begin() + kept + 1);
+    draft_tree_depths_.assign(depths.begin(), depths.begin() + kept + 1);
+    if (!distributions.empty()) {
+      draft_token_distributions_.assign(distributions.begin(), distributions.begin() + kept);
+    }
+  }
+}
+
+void Request::StageAcceptedTreePath(std::span<const int32_t> accepted_draft_tokens,
+                                    std::span<const int32_t> accepted_nodes) {
+  if (accepted_nodes.size() != accepted_draft_tokens.size() + 1 ||
+      accepted_draft_tokens.size() > draft_tokens_.size()) {
+    throw std::logic_error("StageAcceptedTreePath received mismatched tree acceptance counts.");
+  }
+  std::copy(accepted_draft_tokens.begin(), accepted_draft_tokens.end(), draft_tokens_.begin());
+  accepted_tree_nodes_.assign(accepted_nodes.begin(), accepted_nodes.end());
 }
 
 std::span<const int32_t> Request::StagedDraftTokens() const {
@@ -731,9 +828,13 @@ void Request::AppendDraftsForTransaction(size_t draft_count) {
   draft_verification_.Reset();
 }
 
-void Request::CommitAcceptedDraftsForTransaction(size_t accepted_count) {
+void Request::CommitAcceptedDraftsForTransaction(size_t accepted_count,
+                                                 std::span<const size_t> tree_evaluated) {
   if (accepted_count > staged_draft_count_) {
     throw std::logic_error("The step accepted more draft tokens than it staged.");
+  }
+  if (!tree_evaluated.empty() && tree_evaluated.size() != accepted_count + 1) {
+    throw std::logic_error("Tree verification did not count proposals for every selected token.");
   }
   const size_t proposed_count = staged_draft_count_;
   const size_t committed_length =
@@ -768,17 +869,17 @@ void Request::CommitAcceptedDraftsForTransaction(size_t accepted_count) {
       tokens_host_.insert(tokens_host_.end(), accepted_span.begin(), accepted_span.end());
       staged_draft_count_ = accepted_count;
       accepted_draft_count_ = accepted_count;
-      evaluated_draft_count_ = accepted_count + (accepted_count < proposed_count ? 1 : 0);
+      evaluated_draft_count_ = tree_evaluated.empty()
+                                   ? accepted_count + (accepted_count < proposed_count ? 1 : 0)
+                                   : tree_evaluated.back();
       return;
     }
   }
 
   for (size_t offset = 0; offset < accepted_count; ++offset) {
-    // Every iteration examines exactly one proposed draft position's target acceptance, whether or
-    // not it turns out to append/match/end the round below -- this is what lets
-    // Engine::RecordSpeculativeCommit read an exact "rows examined" count instead of inferring one
-    // from token_appended/finish_reason after the fact.
-    ++evaluated_draft_count_;
+    // Include the checks for this token even when it ends generation; later selections are
+    // discarded. Linear verification examines one proposal here, whereas a tree may try siblings.
+    evaluated_draft_count_ = tree_evaluated.empty() ? evaluated_draft_count_ + 1 : tree_evaluated[offset];
     const int32_t token = draft_tokens_[offset];
     const int64_t sequence_length_before = CurrentSequenceLength();
     search_->CommitToken(token);
@@ -828,8 +929,12 @@ void Request::CommitAcceptedDraftsForTransaction(size_t accepted_count) {
   // turn/context limit interrupted it) and the caller proposed more drafts than were confirmed,
   // that rejected position was examined (compared against the target's own argmax and found not to
   // match) even though it is not processed here, so it counts too.
-  if (!draft_verification_.completed_generation && accepted_count < proposed_count) {
-    ++evaluated_draft_count_;
+  if (!draft_verification_.completed_generation) {
+    if (!tree_evaluated.empty()) {
+      evaluated_draft_count_ = tree_evaluated.back();
+    } else if (accepted_count < proposed_count) {
+      ++evaluated_draft_count_;
+    }
   }
 }
 
@@ -884,6 +989,7 @@ void Request::DiscardStagedDrafts() noexcept {
   }
   accepted_draft_count_ = 0;
   evaluated_draft_count_ = 0;
+  accepted_tree_nodes_.clear();
   draft_verification_.Reset();
 }
 
@@ -1106,6 +1212,11 @@ void Request::SaveStateForTransaction() {
   transaction_processed_sequence_length_ = processed_sequence_length_;
   transaction_tokens_host_size_ = tokens_host_.size();
   transaction_forced_tokens_size_ = forced_tokens_.size();
+  if (HasDraftTree()) {
+    transaction_draft_tokens_ = draft_tokens_;
+  } else {
+    transaction_draft_tokens_.clear();
+  }
   stop_controller_transaction_checkpoint_ =
       stop_controller_ ? stop_controller_->TurnTokens().size() : 0;
 }
@@ -1127,6 +1238,7 @@ void Request::SaveStateForNewTurnTransaction() {
   transaction_processed_sequence_length_ = processed_sequence_length_;
   transaction_tokens_host_size_ = tokens_host_.size();
   transaction_forced_tokens_size_ = forced_tokens_.size();
+  transaction_draft_tokens_.clear();
   stop_controller_transaction_checkpoint_ = 0;
 }
 
@@ -1140,6 +1252,11 @@ void Request::SaveStateForExternalSamplingTransaction() {
   transaction_processed_sequence_length_ = processed_sequence_length_;
   transaction_tokens_host_size_ = tokens_host_.size();
   transaction_forced_tokens_size_ = forced_tokens_.size();
+  if (HasDraftTree()) {
+    transaction_draft_tokens_ = draft_tokens_;
+  } else {
+    transaction_draft_tokens_.clear();
+  }
   stop_controller_transaction_checkpoint_ =
       stop_controller_ ? stop_controller_->TurnTokens().size() : 0;
 }
@@ -1209,7 +1326,7 @@ RequestStepResult Request::StageForcedTokensForTransaction() {
     throw std::logic_error("Forced tokens were staged for a step that does not publish them.");
   }
   RequestStepResult result;
-  StageForcedTokens(result, kMaxGeneratedTokensPerStep);
+  StageForcedTokens(result, kMaxGrammarCommitTokensPerStep);
   StageVisibleTokens(result, 0, std::nullopt, StagedForcedTokens());
   return result;
 }
@@ -1219,6 +1336,10 @@ void Request::RestoreStateForTransaction() {
   rng_ = transaction_rng_;
   processed_sequence_length_ = transaction_processed_sequence_length_;
   tokens_host_.resize(transaction_tokens_host_size_);
+  if (!transaction_draft_tokens_.empty()) {
+    draft_tokens_ = transaction_draft_tokens_;
+  }
+  accepted_tree_nodes_.clear();
   staged_draft_count_ = 0;
   accepted_draft_count_ = 0;
   evaluated_draft_count_ = 0;
@@ -1245,6 +1366,10 @@ void Request::QueueStateRestoreForTransaction() {
   rng_ = transaction_rng_;
   processed_sequence_length_ = transaction_processed_sequence_length_;
   tokens_host_.resize(transaction_tokens_host_size_);
+  if (!transaction_draft_tokens_.empty()) {
+    draft_tokens_ = transaction_draft_tokens_;
+  }
+  accepted_tree_nodes_.clear();
   staged_draft_count_ = 0;
   accepted_draft_count_ = 0;
   evaluated_draft_count_ = 0;
@@ -1340,6 +1465,10 @@ void Request::CommitStep(const RequestStepPlan& plan,
   }
   draft_tokens_.clear();
   draft_token_distributions_.clear();
+  draft_tree_parent_ids_.clear();
+  draft_tree_depths_.clear();
+  accepted_tree_nodes_.clear();
+  transaction_draft_tokens_.clear();
   staged_draft_count_ = 0;
   accepted_draft_count_ = 0;
   evaluated_draft_count_ = 0;
@@ -1467,7 +1596,7 @@ RequestStepResult Request::StageGeneration(int64_t sequence_length_before) {
     // The grammar computed the whole forced span when it committed the sampled token; only its first
     // tokens become visible this step.
     forced_tokens_ = guidance_logits_processor_->GetFFTokens(0);
-    StageForcedTokens(result, kMaxGeneratedTokensPerStep - 1);
+    StageForcedTokens(result, kMaxGrammarCommitTokensPerStep - 1);
   }
   StageVisibleTokens(result, accepted_draft_count_,
                      token_appended ? std::optional<int32_t>{token} : std::nullopt,
