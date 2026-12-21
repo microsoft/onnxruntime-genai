@@ -209,7 +209,7 @@ def calibration_prompts(n_code: int, n_general: int, seed: int) -> list[dict]:
         prompts.append({"kind": "mmlu", "id": f"mmlu_{i}", "messages": json.loads(lines[i])["input"]})
     prompts += [
         {"kind": "general", "id": f"general_{j}", "messages": [{"role": "user", "content": text}]}
-        for j, text in enumerate(GENERAL_PROMPTS)
+        for j, text in enumerate(GENERAL_PROMPTS[:n_general])
     ]
     print(f"{len(pool)} eligible easy LCB problems; prompts: {n_code} code, {len(prompts) - n_code} general")
     return prompts
@@ -236,6 +236,7 @@ def traces_worker(args):
     if GENAI_WHEEL:
         sys.path.insert(0, GENAI_WHEEL)
     import onnxruntime_genai as og  # noqa: PLC0415
+    from genai_smoke import EngineRunner  # noqa: PLC0415
     from mistral_common.protocol.instruct.messages import SystemMessage, UserMessage  # noqa: PLC0415
     from mistral_common.protocol.instruct.request import ChatCompletionRequest  # noqa: PLC0415
     from mistral_common.tokens.tokenizers.mistral import MistralTokenizer  # noqa: PLC0415
@@ -265,7 +266,7 @@ def traces_worker(args):
         )
     )
     engine = og.Engine(og.Model(cfg))
-    buf = engine.create_event_buffer(256)
+    runner = EngineRunner(og, engine, engine.create_event_buffer(256))
     active, queue = {}, list(mine)
 
     def start(i):
@@ -288,8 +289,8 @@ def traces_worker(args):
     while queue or active:
         while queue and len(active) < args.batch:
             start(queue.pop(0))
-        for ev in engine.run(buf):
-            st = active.get(id(ev.request)) if ev.request is not None else None
+        for ev in runner.run():
+            st = active.get(id(ev.request))
             if st is None:
                 continue
             if ev.flags & og.EngineEventFlags.TOKEN:
@@ -316,7 +317,8 @@ def traces_worker(args):
 
 def stage_traces(args):
     if args.worker is not None:
-        return traces_worker(args)
+        traces_worker(args)
+        return
     args.work.mkdir(parents=True, exist_ok=True)
     (args.work / "traces").mkdir(exist_ok=True)
     prompts_path = args.work / "prompts.json"
@@ -402,7 +404,8 @@ def capture_worker(args):
 
 def stage_capture(args):
     if args.worker is not None:
-        return capture_worker(args)
+        capture_worker(args)
+        return
     (args.work / "capture").mkdir(parents=True, exist_ok=True)
     spawn("capture", args, args.gpus, [])
 
@@ -496,7 +499,10 @@ def quantize_worker(args):
         alloc = json.loads((args.rates_from / "allocation.json").read_text())["layers"]
         only = {(int(i), fc): (float(v[f"fc{fc}_rate"]),) for i, v in alloc.items() for fc in (1, 2)}
     for idx in layers:
-        done = args.work / "errors" / f"L{idx:02d}{suffix}.npz"
+        # A --rates-from selection gets its own completion record, so rerunning with another allocation (or the
+        # default rate set) does not skip layers whose slabs at those rates were never generated.
+        layer_suffix = f"_a{rate_tag(only[(idx, 1)][0])}_{rate_tag(only[(idx, 2)][0])}" if only else suffix
+        done = args.work / "errors" / f"L{idx:02d}{layer_suffix}.npz"
         if done.exists():
             continue
         t0 = time.time()
@@ -545,7 +551,8 @@ def quantize_worker(args):
 
 def stage_quantize(args):
     if args.worker is not None:
-        return quantize_worker(args)
+        quantize_worker(args)
+        return
     for d in ("slabs", "errors"):
         (args.work / d).mkdir(parents=True, exist_ok=True)
     extra = ["--rates-from", str(args.rates_from)] if args.rates_from else []
@@ -644,7 +651,8 @@ def sensitivity_worker(args):
 
 def stage_sensitivity(args):
     if args.worker is not None:
-        return sensitivity_worker(args)
+        sensitivity_worker(args)
+        return
     (args.work / "sensitivity").mkdir(parents=True, exist_ok=True)
     spawn(
         "sensitivity",
@@ -742,6 +750,9 @@ def lagrangian_assign(costs: list[np.ndarray], sizes: list[np.ndarray], budget: 
     def used(choice):
         return sum(int(s[ch].sum()) for s, ch in zip(sizes, choice, strict=True))
 
+    min_used = sum(int(s.min()) * len(c) for c, s in zip(costs, sizes, strict=True))
+    if min_used > budget:
+        raise ValueError(f"budget {budget} bytes is below the smallest-rate assignment ({min_used} bytes)")
     lo, hi = 0.0, 1.0
     while used(pick(hi)) > budget:
         hi *= 2
@@ -821,6 +832,8 @@ def stage_allocate(args):
         # Multiple-choice knapsack over (layer, FC) groups in MiB units (sizes rounded up, so the result fits).
         unit = 1 << 20
         cap = budget // unit
+        if cap < 0:
+            raise ValueError(f"no fixed-rate assignment fits the {budget}-byte expert budget")
         costs = [[groups[k][0] * groups[k][1][:, j].sum() for j in range(len(rates))] for k in keys]
         wts = [[int(-(-NUM_EXPERTS * sizes[k[1]][j] // unit)) for j in range(len(rates))] for k in keys]
         best = np.full(cap + 1, np.inf)
@@ -840,6 +853,8 @@ def stage_allocate(args):
             back.append(arg)
             best = nxt
         pos = int(np.argmin(best))
+        if not np.isfinite(best[pos]):
+            raise ValueError(f"no fixed-rate assignment fits the {budget}-byte expert budget")
         choice = {}
         for g in range(len(keys) - 1, -1, -1):
             j = int(back[g][pos])

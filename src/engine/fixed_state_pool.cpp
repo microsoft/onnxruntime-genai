@@ -648,6 +648,42 @@ struct FixedStatePool::Impl {
     draft();
   }
 
+  // Recurrent capsule sections of one row. A GatedDeltaNet capsule holds state_update_transitions_per_token
+  // steps per token, so its replay capacity and kept count are scaled by that factor. Conv, indexer, and
+  // capsule-less updates hold one transition per token.
+  struct CapsuleReplayView {
+    DeviceSpan<const uint8_t> decay;
+    DeviceSpan<const uint8_t> key;
+    DeviceSpan<const uint8_t> delta;
+    uint32_t capacity{};
+    uint32_t kept_count{};
+  };
+
+  static CapsuleReplayView SplitCapsule(const TensorSpec& spec, DeviceSpan<uint8_t> capsule, size_t kept_tokens) {
+    CapsuleReplayView view;
+    if (capsule.empty()) {
+      view.capacity = static_cast<uint32_t>(spec.state_update_capacity);
+      view.kept_count = static_cast<uint32_t>(kept_tokens);
+      return view;
+    }
+    const size_t transitions = spec.state_update_transitions_per_token;
+    const size_t capsule_capacity = spec.state_update_capacity * transitions;
+    const size_t decay_bytes = capsule_capacity * spec.state_update_channel_count * sizeof(float);
+    const size_t key_bytes =
+        capsule_capacity * spec.state_update_key_head_count * spec.state_update_key_width * sizeof(float);
+    const size_t delta_bytes =
+        capsule_capacity * spec.state_update_channel_count * spec.state_update_state_width * sizeof(float);
+    if (decay_bytes + key_bytes + delta_bytes > capsule.size()) {
+      throw std::runtime_error("Recurrent state_update capsule is smaller than its capacity requires.");
+    }
+    view.decay = capsule.subspan(0, decay_bytes);
+    view.key = capsule.subspan(decay_bytes, key_bytes);
+    view.delta = capsule.subspan(decay_bytes + key_bytes, delta_bytes);
+    view.capacity = static_cast<uint32_t>(capsule_capacity);
+    view.kept_count = static_cast<uint32_t>(kept_tokens * transitions);
+    return view;
+  }
+
   // Enqueues a replay of a slot's pending transitions from its active bank into `destination`,
   // which materializes the committed state without modifying the active bank or its pending data.
   void ReplayPendingInto(
@@ -665,34 +701,21 @@ struct FixedStatePool::Impl {
         return tensor ? ByteWrapTensor(*device, *tensor).subspan(slot_index * row_bytes, row_bytes)
                       : DeviceSpan<uint8_t>{};
       };
-      auto capsule = row(spec.pending_capsule_banks[bank], spec.state_update_capsule.row_bytes);
-      DeviceSpan<const uint8_t> decay;
-      DeviceSpan<const uint8_t> key;
-      DeviceSpan<const uint8_t> delta;
-      if (!capsule.empty()) {
-        const size_t decay_bytes =
-            spec.state_update_capacity * spec.state_update_channel_count * sizeof(float);
-        const size_t key_bytes = spec.state_update_capacity * spec.state_update_key_head_count *
-                                 spec.state_update_key_width * sizeof(float);
-        const size_t delta_bytes = spec.state_update_capacity * spec.state_update_channel_count *
-                                   spec.state_update_state_width * sizeof(float);
-        decay = capsule.subspan(0, decay_bytes);
-        key = capsule.subspan(decay_bytes, key_bytes);
-        delta = capsule.subspan(decay_bytes + key_bytes, delta_bytes);
-      }
+      const auto capsule = SplitCapsule(
+          spec, row(spec.pending_capsule_banks[bank], spec.state_update_capsule.row_bytes), slot.pending_count);
       descriptors.push_back(StateUpdateReplayDesc{
           row(spec.banks[bank], spec.row_bytes),
           destination(spec),
           row(spec.pending_value_banks[bank], spec.state_update_value.row_bytes),
-          decay,
-          key,
-          delta,
+          capsule.decay,
+          capsule.key,
+          capsule.delta,
           static_cast<uint64_t>(spec.state_update_channel_count),
           static_cast<uint64_t>(spec.state_update_state_width),
           static_cast<uint64_t>(spec.state_update_key_width),
           static_cast<uint64_t>(spec.state_update_key_head_count),
-          static_cast<uint32_t>(spec.state_update_capacity),
-          slot.pending_count,
+          capsule.capacity,
+          capsule.kept_count,
           static_cast<uint32_t>(Ort::SizeOf(spec.data_type)),
           spec.state_update_kind == Config::Model::Decoder::StateUpdateKind::CausalConv
               ? StateUpdateReplayKind::CausalConv
@@ -1473,7 +1496,7 @@ FixedStatePool::FixedStatePool(std::shared_ptr<Model> model, size_t capacity,
           spec.state_update_channel_count == 0 || spec.state_update_channel_count > 65535 ||
           spec.state_update_key_head_count == 0 ||
           spec.state_update_channel_count % spec.state_update_key_head_count != 0 ||
-          state_update_capacity > 7 ||
+          state_update_capacity * spec.state_update_transitions_per_token > 7 ||
           spec.row_bytes / sizeof(float) > INT32_MAX / capacity) {
         throw std::invalid_argument("AMDGPU replay requires valid FP32 head-128 compact state.");
       }
@@ -2481,43 +2504,23 @@ void FixedStatePool::PrepareCommit(FixedStateReservation& reservation) {
                                      row, spec.row_bytes);
         auto destination = row_view(bank_backings[inactive_bank], spec.banks[inactive_bank].get(),
                                     storage.handles[row].slot, spec.row_bytes);
-        auto capsule = row_view(capsule_backing, updates.capsule.get(),
-                                row, spec.state_update_capsule.row_bytes);
-        DeviceSpan<const uint8_t> decay;
-        DeviceSpan<const uint8_t> key;
-        DeviceSpan<const uint8_t> delta;
-        // A recurrent capsule holds `transitions` steps per token; conv and indexer updates hold one.
-        const size_t transitions = spec.state_update_transitions_per_token;
-        const size_t capsule_capacity = spec.state_update_capacity * transitions;
-        if (!capsule.empty()) {
-          const size_t decay_bytes =
-              capsule_capacity * spec.state_update_channel_count * sizeof(float);
-          const size_t key_bytes =
-              capsule_capacity * spec.state_update_key_head_count *
-              spec.state_update_key_width * sizeof(float);
-          const size_t delta_bytes =
-              capsule_capacity * spec.state_update_channel_count *
-              spec.state_update_state_width * sizeof(float);
-          if (decay_bytes + key_bytes + delta_bytes > capsule.size()) {
-            throw std::runtime_error("Recurrent state_update capsule is smaller than its capacity requires.");
-          }
-          decay = capsule.subspan(0, decay_bytes);
-          key = capsule.subspan(decay_bytes, key_bytes);
-          delta = capsule.subspan(decay_bytes + key_bytes, delta_bytes);
-        }
+        const auto capsule = Impl::SplitCapsule(
+            spec,
+            row_view(capsule_backing, updates.capsule.get(), row, spec.state_update_capsule.row_bytes),
+            kept_tokens);
         replay_descriptors.push_back(StateUpdateReplayDesc{
             source,
             destination,
             row_view(value_backing, updates.value.get(), row, spec.state_update_value.row_bytes),
-            decay,
-            key,
-            delta,
+            capsule.decay,
+            capsule.key,
+            capsule.delta,
             static_cast<uint64_t>(spec.state_update_channel_count),
             static_cast<uint64_t>(spec.state_update_state_width),
             static_cast<uint64_t>(spec.state_update_key_width),
             static_cast<uint64_t>(spec.state_update_key_head_count),
-            static_cast<uint32_t>(capsule.empty() ? spec.state_update_capacity : capsule_capacity),
-            static_cast<uint32_t>(capsule.empty() ? kept_tokens : kept_tokens * transitions),
+            capsule.capacity,
+            capsule.kept_count,
             static_cast<uint32_t>(Ort::SizeOf(spec.data_type)),
             spec.state_update_kind == Config::Model::Decoder::StateUpdateKind::CausalConv
                 ? StateUpdateReplayKind::CausalConv

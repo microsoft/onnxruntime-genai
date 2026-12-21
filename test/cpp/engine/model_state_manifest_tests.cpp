@@ -210,6 +210,27 @@ TEST(ModelStateManifestTest, ValidatesEveryExpandedBinding) {
   EXPECT_NO_THROW(manifest.ValidateSession(metadata));
 }
 
+TEST(ModelStateManifestTest, TransitionsPerTokenIsRecurrentOnly) {
+  using Decoder = Config::Model::Decoder;
+  const auto make = [](int conv_transitions, int recurrent_transitions) {
+    auto decoder = MakeSparseDecoder();
+    decoder.inputs.state_update_capture_count = "state_update_capture_count";
+    decoder.outputs.state_update_conv_value_names = "state_update.%d.conv_value";
+    decoder.outputs.state_update_recurrent_capsule_names = "state_update.%d.recurrent_capsule";
+    auto& groups = *decoder.state_groups;
+    groups[1].state_update = Decoder::StateUpdate{3, true, 0, 0, conv_transitions};
+    groups[2].state_update = Decoder::StateUpdate{3, true, 1, 0, recurrent_transitions};
+    return decoder;
+  };
+  EXPECT_NO_THROW(ModelStateManifest{make(1, 2)});
+  try {
+    static_cast<void>(ModelStateManifest{make(2, 1)});
+    ADD_FAILURE() << "fixed_conv transitions_per_token was accepted";
+  } catch (const std::runtime_error& error) {
+    EXPECT_NE(std::string{error.what()}.find("transitions_per_token"), std::string::npos) << error.what();
+  }
+}
+
 TEST(ModelStateManifestTest, ValidatesPleAndPackedIndexerBindings) {
   const ModelStateManifest manifest{MakePleAndIndexerDecoder()};
   EXPECT_TRUE(manifest.HasFixedStateGroups());

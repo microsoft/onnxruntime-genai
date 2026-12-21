@@ -221,7 +221,7 @@ def test_qmoe(experts="mxfp4", tokens=(1, 2, 8, 64, 700)):
         W1 = torch.stack([dequant_mxfp4(w1[e].cuda(), s1[e].cuda()) for e in range(E)])
         W2 = torch.stack([dequant_mxfp4(w2[e].cuda(), s2[e].cuda()) for e in range(E)])
     else:
-        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src" / "python" / "py" / "models"))
+        sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python" / "py" / "models"))
         from quant_utils import dequantize_blockwise, quantize_blockwise
         from quantization.cuda_quantizer import _pack_weights_for_cuda_mixed_gemm
 

@@ -66,8 +66,7 @@ from pytorch_ref import (  # noqa: E402
     Checkpoint,
     dequant_mxfp4,
 )
-from quant_utils import (  # noqa: E402,F401
-    dequantize_blockwise,
+from quant_utils import (  # noqa: E402
     prepack_sm80,
     quantize_blockwise,
     repack_mxfp4_for_qmoe,
@@ -141,6 +140,10 @@ class Recipe:
     # calibrated scales of kv_scales (kv_calibrate.py JSON). The MTP head keeps its BF16 cache.
     kv_cache: str = "bf16"
     kv_scales: str = ""
+
+
+# Recipe fields that only affect mtp.onnx; --mtp-only may change these and nothing else.
+MTP_ONLY_FIELDS = frozenset({"mtp_bits", "mtp_latent_bits", "mtp_shared_bits", "mtp_experts", "mtp_lm_head_bits"})
 
 
 # ---------------------------------------------------------------------------------------------
@@ -266,7 +269,14 @@ def block_layout(pattern: str, max_layers: int | None = None) -> list[tuple[int,
         has_moe = i + 1 < len(pattern) and pattern[i + 1] == "E"
         blocks.append((i, pattern[i], has_moe))
         i += 2 if has_moe else 1
-    return blocks[:max_layers] if max_layers is not None else blocks
+    if max_layers is not None:
+        blocks = blocks[:max_layers]
+        # The config needs at least one attention layer (KV cache sizing) and one GDP layer (non-empty fixed state
+        # groups); a smaller --max-layers truncation is not exportable.
+        kinds = {c for _, c, _ in blocks}
+        if "*" not in kinds or "M" not in kinds:
+            raise ValueError(f"--max-layers {max_layers} must keep at least one attention and one GDP block")
+    return blocks
 
 
 class NemoChonkBuilder:
@@ -341,7 +351,7 @@ class NemoChonkBuilder:
         g = self.g
         n, k = weight.shape
         if bits == 16:
-            dtype = torch.float32 if fp32 else torch.bfloat16
+            dtype = torch.float32 if fp32 else (torch.float16 if fp16 else torch.bfloat16)
             wt = g.init(f"{name}.weight_t", weight.t().contiguous().to(dtype))
             self.count(group, n * k * (4 if fp32 else 2))
             return g.op("MatMul", [x, wt], f"{name}/MatMul")
@@ -834,7 +844,6 @@ class NemoChonkBuilder:
             ones = torch.ones(NUM_EXPERTS, dtype=torch.float32)
             gs1, gs2 = g.init(f"{name}.fc1_global_scale", ones), g.init(f"{name}.fc2_global_scale", ones)
             return n1, n1s, n2, n2s, gs1, gs2, dict(quant_type="fp4", expert_weight_bits=4, block_size=32)
-        w1, s1, w2, s2 = stack("w1.weight"), stack("w1.weight_scale"), stack("w2.weight"), stack("w2.weight_scale")
         if kind == "int4":
             from quantization.cuda_quantizer import _pack_weights_for_cuda_mixed_gemm  # noqa: PLC0415
 
@@ -850,16 +859,18 @@ class NemoChonkBuilder:
                     ss.append(scales)
                 return torch.stack(qs), torch.stack(ss)
 
-            q1, sc1 = quant(w1, s1)
-            q2, sc2 = quant(w2, s2)
-            n1, n1s = (
-                self.expert_init(f"{name}.fc1_weight", lambda: q1),
-                self.expert_init(f"{name}.fc1_scales", lambda: sc1),
-            )
-            n2, n2s = (
-                self.expert_init(f"{name}.fc2_weight", lambda: q2),
-                self.expert_init(f"{name}.fc2_scales", lambda: sc2),
-            )
+            # Loaded and quantized only when expert_init() writes the bank (not when --experts-from reuses it).
+            quantized = {}
+
+            def fc(n: int):
+                if n not in quantized:
+                    quantized[n] = quant(stack(f"w{n}.weight"), stack(f"w{n}.weight_scale"))
+                return quantized[n]
+
+            n1 = self.expert_init(f"{name}.fc1_weight", lambda: fc(1)[0])
+            n1s = self.expert_init(f"{name}.fc1_scales", lambda: fc(1)[1])
+            n2 = self.expert_init(f"{name}.fc2_weight", lambda: fc(2)[0])
+            n2s = self.expert_init(f"{name}.fc2_scales", lambda: fc(2)[1])
             return (
                 n1,
                 n1s,
@@ -1078,9 +1089,8 @@ class NemoChonkBuilder:
         self.writer.close()
         if self.expert_writer is not None:
             self.expert_writer.close()
-            self.expert_index_path.write_text(json.dumps(self.expert_index))
-        elif not self.expert_index_path.exists():
-            self.expert_index_path.write_text(json.dumps(self.expert_index))
+        # Always the index of the experts.onnx.data just written or linked (--experts-from), never a stale one.
+        self.expert_index_path.write_text(json.dumps(self.expert_index))
         if r.mtp_depth > 0:
             self.build_mtp()
         return model
@@ -1231,10 +1241,9 @@ class NemoChonkBuilder:
             )
             stream = g.op("Unsqueeze", [g.op("Cast", [s2], "/mtp/sum_f32", to=F32), g.const([1])], "/mtp/sum_stream")
             self.pending = (shared, routed, (None, one, one), "/mtp/final")
-            _, (state,) = self.read_streams(
-                stream, [(one, self.w("mtp_norm.weight"))], "/mtp/final", keep_streams=False
-            )
-            g.nodes[-1].output[1] = state = "hidden_states_out"
+            self.read_streams(stream, [(one, self.w("mtp_norm.weight"))], "/mtp/final", keep_streams=False)
+            state = "hidden_states_out"
+            g.nodes[-1].output[1] = state
             g.output("hidden_states_out", BF16, ["num_tokens", HIDDEN])
 
             # Drafts only need the argmax: unembed with the target's quantized weights (or the head's own) and emit
@@ -1275,7 +1284,9 @@ class NemoChonkBuilder:
                 )
                 self.count("lm_head_scales", scales.numel() * 2)
             else:
-                wt = g.init("/mtp/lm_head.weight_t", self.w("output.weight").t().contiguous())
+                # Match the rows' type: FP16 when lm_head_dtype is fp16, otherwise the BF16 readout.
+                wdtype = torch.float16 if r.lm_head_dtype == "fp16" else torch.bfloat16
+                wt = g.init("/mtp/lm_head.weight_t", self.w("output.weight").t().contiguous().to(wdtype))
                 logits = g.op("MatMul", [rows, wt], "/mtp/lm_head")
             if r.lm_head_dtype == "fp32":
                 g.op("Cast", [logits], "/mtp/logits_f32", to=F32, outputs=["logits"])
@@ -1532,7 +1543,15 @@ def main():
         return
     if args.mtp_only:
         built = json.loads((args.out / "build_recipe.json").read_text())
-        recipe = Recipe(**{**built["recipe"], **(json.loads(args.recipe) if args.recipe else {})})
+        overrides = json.loads(args.recipe) if args.recipe else {}
+        # model.onnx is not rebuilt, so only the head's own precision may change; anything else (draft depth, KV
+        # cache, indexer capacity, ...) would make the rewritten config disagree with the target graph.
+        target_changes = sorted(
+            k for k, v in overrides.items() if k not in MTP_ONLY_FIELDS and built["recipe"].get(k) != v
+        )
+        if target_changes:
+            raise ValueError(f"--mtp-only cannot change target recipe fields {target_changes}; rebuild the package")
+        recipe = Recipe(**{**built["recipe"], **overrides})
         if recipe.mtp_depth <= 0:
             raise ValueError("--mtp-only needs mtp_depth > 0")
         print("recipe:", json.dumps(asdict(recipe)))

@@ -540,6 +540,9 @@ void ModelStateManifest::ValidateConfig(const Decoder& decoder) {
       if (group.kind != StateGroupKind::FixedRecurrent && update.key_head_count != 0) {
         throw std::runtime_error(group_label + " state_update does not use key_head_count");
       }
+      if (group.kind != StateGroupKind::FixedRecurrent && update.transitions_per_token != 1) {
+        throw std::runtime_error(group_label + " state_update does not use transitions_per_token");
+      }
       if (group.kind == StateGroupKind::FixedIndexer && update.compress_ratio <= 0) {
         throw std::runtime_error(group_label + " state_update requires compress_ratio");
       }

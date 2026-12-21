@@ -5,7 +5,7 @@
 "score_from" set to the first response position, so KLD can be reported over assistant tokens only.
 
   python make_reasoning_corpus.py --model <bf16 pkg> --ref <kld_ref_dir> --max-new 1400
-Then run `kld.py make-ref --out <kld_ref_dir> --only reasoning_*` to add their reference logits.
+Then run `kld.py make-ref --out <kld_ref_dir> --only reasoning_` (a name prefix) to add their reference logits.
 """
 
 from __future__ import annotations

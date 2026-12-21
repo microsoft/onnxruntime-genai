@@ -20,6 +20,50 @@ import numpy as np
 GENAI_WHEEL = os.environ.get("NEMOCHONK_GENAI_WHEEL", "")
 PLUGIN = os.environ.get("NEMOCHONK_EP_LIB", "libonnxruntime_providers_cuda.so")
 TEKKEN = Path(os.environ.get("NEMOCHONK_MODEL", "NemoChonk-Nano-95B-A7B-Preview")) / "tekken.json"
+# engine.run() calls in a row that may report only capacity-blocked / retryable outcomes before a tool gives up.
+MAX_STALLED_RUNS = 1000
+
+
+class EngineRunner:
+    """engine.run() that raises on engine-level failures and bounds capacity-blocked / retryable retries.
+
+    run() returns the request-scoped events (TOKEN, TURN_FINISHED, request FAILED) of one engine.run(); callers
+    still handle a request's own FAILED event."""
+
+    def __init__(self, og, engine, buffer, max_stalled_runs: int = MAX_STALLED_RUNS):
+        self.og, self.engine, self.buffer = og, engine, buffer
+        self.max_stalled_runs = max_stalled_runs
+        self.stalled = 0
+
+    def run(self) -> list:
+        flags = self.og.EngineEventFlags
+        blocked = flags.CAPACITY_BLOCKED | flags.RETRYABLE
+        ran = list(self.engine.run(self.buffer))
+        events, last_error = [], None
+        for ev in ran:
+            if ev.flags & blocked:
+                # No progress committed; the Engine and the request remain reusable, so the next run retries.
+                last_error = ev.error_code
+                continue
+            if ev.request is None:
+                raise RuntimeError(f"Engine-level failure: flags={ev.flags}, error_code={ev.error_code}")
+            events.append(ev)
+        if events:
+            self.stalled = 0
+        elif ran:
+            self.stalled += 1
+            if self.stalled > self.max_stalled_runs:
+                raise RuntimeError(
+                    f"No progress after {self.stalled} capacity-blocked/retryable runs: error_code={last_error}"
+                )
+        return events
+
+
+def check_request_event(og, ev, req) -> None:
+    """Closes `req` and raises when `ev` reports that request's failure."""
+    if ev.flags & og.EngineEventFlags.FAILED:
+        req.close()
+        raise RuntimeError(f"Request failed: flags={ev.flags}, error_code={ev.error_code}")
 
 
 def encode_chat(prompt: str, effort: str) -> list[int]:
@@ -74,13 +118,18 @@ class GenAIEngine:
         if do_sample:
             turn.set_temperature(temperature)
             turn.set_top_p(top_p)
+            # Packages set search.top_k = 1 (greedy); top-p sampling needs that restriction lifted explicitly.
+            turn.set_top_k(0)
+        if seed is not None:
+            turn.set_seed(seed)
         turn.set_max_generated_tokens(max_new)
-        buf = self.engine.create_event_buffer(16)
+        runner = EngineRunner(og, self.engine, self.engine.create_event_buffer(16))
         out, t_first = [], None
         t0 = time.time()
         req.begin_turn(np.asarray(prompt_ids, dtype=np.int32), turn)
         while self.engine.has_pending_requests():
-            for ev in self.engine.run(buf):
+            for ev in runner.run():
+                check_request_event(og, ev, req)
                 if ev.flags & og.EngineEventFlags.TOKEN:
                     if t_first is None:
                         t_first = time.time()

@@ -617,12 +617,19 @@ class NemoChonkRef:
         return seq[tokens.shape[0] :]
 
 
-def compute_kld(logits_ref: torch.Tensor, logits_quant: torch.Tensor) -> dict:
-    """Forward KLD KL(P_ref || P_quant) and top-1 agreement across all token rows."""
-    p_log = F.log_softmax(logits_ref.float(), dim=-1)
-    q_log = F.log_softmax(logits_quant.float(), dim=-1)
-    kld = (p_log.exp() * (p_log - q_log)).sum(-1)
-    same = (logits_ref.argmax(-1) == logits_quant.argmax(-1)).float()
+def compute_kld(logits_ref: torch.Tensor, logits_quant: torch.Tensor, chunk_rows: int = 256) -> dict:
+    """Forward KLD KL(P_ref || P_quant) and top-1 agreement across all token rows.
+
+    Rows are processed in chunks so only per-row metrics are kept: a full [4096, 262144] FP32 temporary is 4 GiB."""
+    klds, sames = [], []
+    for s in range(0, logits_ref.shape[0], chunk_rows):
+        ref, quant = logits_ref[s : s + chunk_rows], logits_quant[s : s + chunk_rows]
+        p_log = F.log_softmax(ref.float(), dim=-1)
+        q_log = F.log_softmax(quant.float(), dim=-1)
+        klds.append((p_log.exp() * (p_log - q_log)).sum(-1))
+        sames.append((ref.argmax(-1) == quant.argmax(-1)).float())
+        del p_log, q_log
+    kld, same = torch.cat(klds), torch.cat(sames)
     return {
         "mean_kld": float(kld.mean()),
         "median_kld": float(kld.median()),

@@ -45,7 +45,8 @@ def build_corpus(seq_len: int) -> dict[str, list[int]]:
         reasoning_effort="high",
     )
     chat = mt.encode_chat_completion(req).tokens[:seq_len]
-    code_files = sorted(Path(__file__).resolve().parents[3] / "src/python/py/models/builders".glob("*.py"))
+    code_dir = Path(__file__).resolve().parents[3] / "src/python/py/models/builders"
+    code_files = sorted(code_dir.glob("*.py"))
     code_text = "\n\n".join(p.read_text() for p in code_files[:6])
     code = [1, *tok.encode(code_text, bos=False, eos=False)[: seq_len - 1]]
     return {"prose": prose, "chat": chat, "code": code}
@@ -104,15 +105,16 @@ def evaluate(args):
             all_q.append(logits.cpu())
         print(name, json.dumps(report[name]), flush=True)
         del ref, logits
-    kl = [compute_kld(r.cuda(), q.cuda()) for r, q in zip(all_ref, all_q, strict=False)]
+    kl = [compute_kld(r.cuda(), q.cuda()) for r, q in zip(all_ref, all_q, strict=True)]
     n = sum(k["num_tokens"] for k in kl)
-    report["overall"] = {
-        "mean_kld": sum(k["mean_kld"] * k["num_tokens"] for k in kl) / n,
-        "top1_match": sum(k["top1_match"] * k["num_tokens"] for k in kl) / n,
-        "max_kld": max(k["max_kld"] for k in kl),
-        "num_tokens": n,
-    }
-    print(json.dumps(report["overall"], indent=2))
+    if n:  # --only chat selects no sequence for the overall score
+        report["overall"] = {
+            "mean_kld": sum(k["mean_kld"] * k["num_tokens"] for k in kl) / n,
+            "top1_match": sum(k["top1_match"] * k["num_tokens"] for k in kl) / n,
+            "max_kld": max(k["max_kld"] for k in kl),
+            "num_tokens": n,
+        }
+        print(json.dumps(report["overall"], indent=2))
     if args.save:
         args.save.write_text(json.dumps(report, indent=2))
 

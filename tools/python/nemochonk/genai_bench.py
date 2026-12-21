@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 
 import numpy as np
-from genai_smoke import GenAIEngine, decode, encode_chat
+from genai_smoke import EngineRunner, GenAIEngine, check_request_event, decode, encode_chat
 
 PROMPT = (
     "Write a detailed technical essay about the history of numerical linear algebra, covering Gaussian "
@@ -76,9 +76,11 @@ def main():
     turn.set_do_sample(False)
     turn.set_max_generated_tokens(16)
     buf = eng.engine.create_event_buffer(16)
+    runner = EngineRunner(og, eng.engine, buf)
     req.begin_turn(np.asarray(ids[:64], dtype=np.int32), turn)
     while eng.engine.has_pending_requests():
-        eng.engine.run(buf)
+        for ev in runner.run():
+            check_request_event(og, ev, req)
     req.close()
 
     req = eng.engine.create_request()
@@ -90,7 +92,8 @@ def main():
     t0 = time.perf_counter()
     req.begin_turn(np.asarray(ids, dtype=np.int32), turn)
     while eng.engine.has_pending_requests():
-        for ev in eng.engine.run(buf):
+        for ev in runner.run():
+            check_request_event(og, ev, req)
             if ev.flags & og.EngineEventFlags.TOKEN:
                 out.append(int(ev.token))
                 times.append(time.perf_counter())
