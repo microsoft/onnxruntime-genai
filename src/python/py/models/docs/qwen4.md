@@ -58,7 +58,17 @@ updates. `tools/python/qwen4_ubtree/build_ubtree_package.py` builds such a packa
 operators need ONNX Runtime with tree verification on CausalConvWithState and the QSA PackedSparseAttentionIndexer
 ([microsoft/onnxruntime#34735](https://github.com/microsoft/onnxruntime/pull/34735)).
 
-- Tree verification serves one request slot (every `max_batch_size` is 1).
+- Tree verification serves one request slot (every `max_batch_size` is 1), needs a `sampled_proposal` other than
+  `none` (sampled turns draft their tree from the features prefill saves for the proposal), and does not support KV
+  hot-cache streaming: the builder sets `ep.cuda.dsa_kv_hot_cache_tokens` to `0`. The builder also points every
+  profile's decoder at the patched `model_int8kv.onnx` and leaves the unpatched target variants (`model*.onnx`,
+  `target/model_s*.onnx`) out of the package, so no profile or context tier can select a chain-only graph.
+- `--tree-budget` lies in 2..7: the folded `SpeculativePrefixCommit` serves 3..8 verify rows, and the builder sets its
+  `head_rows` with the capture capacity. Without `--lm-head-bits` the trained drafter uses the source DFlash-2 drafter's
+  INT4 LM head when it has one, otherwise the target's INT8 head. QSA key norms and rotary tables may be float32,
+  float16 or bfloat16 (written as float32); the index caches must be float32.
+- A sampled hybrid tree draws its tails from the request's draft generator, so a seeded request is reproducible, and
+  the walk stops at a stop token.
 - With a staged PLE table the rows of a tree step are prepared by the plane's `prep_tree_staged` after one read of the
   committed length and root context (each row's context follows its parent on the host); without it every row would
   read its token, position and context back with a stream synchronization.
@@ -167,7 +177,8 @@ token. The device holds `model.qwen4_graph.max_batch_size` slots (default 1), on
   `cudaHostRegisterMapped`. The host memory is the same as pinning the file's pages and the file is not modified; other
   registration errors keep the staged fallback.
 - `ORT_QWEN4_DEVICE_PLE=1` copies the PLE table into VRAM (11.5 GB for Qwen4-35B-A3B) instead of pinning it in host
-  memory. On H200 both run at the same speed.
+  memory. On H200 both run at the same speed. It is POSIX only (Windows rejects it) and conflicts with an explicit
+  `ORT_QWEN4_PIN_PLE=0`.
 - The slot count is an integer in 1..8 (`Config::Model::Qwen4Graph::kMaxBatchSize`): the JSON parser rejects any other
   `max_batch_size` and names the key and the value, and the other settings that can choose the count
   (`engine.dynamic_batching.max_batch_size`, `search.batch_size`) are held to the same range at model creation instead
