@@ -4341,11 +4341,11 @@ TEST(Dflash2ConfigTest, UbTreeTemperatureWidensTheTreeAndReportsPathProbabilitie
   EXPECT_EQ(parents, (std::vector<int32_t>{-1, 0, 0, 1}));
   // The reported log-probabilities stay at temperature 1, whatever ranked the paths; scores never rise to a child.
   ASSERT_EQ(log_probs.size(), 3u);
-  const float p10 = 1.0f / (1.0f + std::exp(-3.0f));
-  const float p20 = 1.0f / (1.0f + std::exp(-2.0f));
-  EXPECT_NEAR(std::exp(log_probs[0]), p10, 1e-5f);
-  EXPECT_NEAR(std::exp(log_probs[1]), 1.0f - p10, 1e-5f);
-  EXPECT_NEAR(std::exp(log_probs[2]), p10 * p20, 1e-5f);
+  const double p10 = 1.0 / (1.0 + std::exp(-3.0));
+  const double p20 = 1.0 / (1.0 + std::exp(-2.0));
+  EXPECT_NEAR(std::exp(log_probs[0]), p10, 1e-5);
+  EXPECT_NEAR(std::exp(log_probs[1]), 1.0 - p10, 1e-5);
+  EXPECT_NEAR(std::exp(log_probs[2]), p10 * p20, 1e-5);
   ASSERT_EQ(scores.size(), 3u);
   EXPECT_GE(scores[0], scores[2]);
 }
