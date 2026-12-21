@@ -39,8 +39,9 @@ the INT4 tensor-core GEMV. The Engine verifies up to 15 drafts per step (16 rows
 
 | File | Purpose |
 |---|---|
-| `build_package.py` | Builds a package from the checkpoint: decoder, embedding, tokenizer files and `genai_config.json` (`--config-only` rewrites the config from `build_recipe.json`; `--dflash2` adds the drafter) |
+| `build_package.py` | Builds a package from the checkpoint: decoder, embedding, tokenizer files and `genai_config.json` (`--config-only` rewrites the config from `build_recipe.json`, keeping the package's paged block size; `--dflash2` adds the drafter) |
 | `build_dflash2.py` | Exports the DFlash 2 drafter (`dflash2.onnx`) into a package built with its `aux_layers` |
+| `onnx_graph.py` | ONNX graph, external-data and checkpoint helpers shared by the two builders |
 | `quant_utils.py` | Block-wise INT4 / INT8 quantization with the `MatMulNBits` encoding, MSE scale search and SM80 prepacking |
 | `gptq.py` | Sequential GPTQ INT4 codes per layer group, calibrated on prose, code and model-written replies |
 | `kv_calibrate.py` | Per-channel INT8 (or, with `--qmax 7 --layers global`, INT4) KV cache scales from model-written replies |

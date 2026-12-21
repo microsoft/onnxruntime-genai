@@ -5,8 +5,9 @@
 The target's aux hidden states come from the Hugging Face BF16 model on a reasoning trace of the KLD corpus. For a few
 anchor positions the drafter runs once over all context rows (no cached context), the way the Engine runs its first
 draft step, and the candidate ids and lattice scores are compared with the reference drafter, whose quantizable
-linears are fake-quantized like the export (INT4 MSE, block 32). Also reports the acceptance of both drafts against the
-trace.
+linears are fake-quantized like the export (INT4 MSE, block 32) and whose candidates come from the package's LM head
+(the build recipe's INT4 / INT8 codes in its activation type, as the drafter's MatMulNBits computes them). Also
+reports the acceptance of both drafts against the trace.
 
   python dflash2_parity.py --package <package with dflash2.onnx> [--positions 8]
 """
@@ -15,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 
 import onnxruntime as ort
@@ -24,7 +26,24 @@ from genai_tools import plugin_library
 from onnx import TensorProto
 from ort_runner import _ONNX_FROM_TORCH
 from pytorch_ref import GlimmerRef
-from quant_utils import dequantize_blockwise, quantize_int4_mse
+from quant_utils import dequantize_blockwise, quantize_blockwise, quantize_int4_mse
+from safetensors.torch import load_file
+
+
+def package_lm_head(package: Path, head: torch.Tensor) -> tuple[torch.Tensor, torch.dtype]:
+    """The package's LM head as the drafter's MatMulNBits applies it: the build recipe's dequantized INT4 / INT8 codes
+    (GPTQ codes or RTN of `head` with the recipe's scale type) in the head's activation type, and that type."""
+    recipe = json.loads((package / "build_recipe.json").read_text())["recipe"]
+    dtype = torch.float16 if recipe.get("lm_head_dtype", "fp16") == "fp16" else torch.bfloat16
+    bits = int(recipe.get("lm_head", 8))
+    if bits not in (4, 8):
+        raise ValueError(f"the drafter shares an INT4 or INT8 LM head, but the package's is {bits}-bit")
+    if bits == 4 and recipe.get("lm_head_codes"):
+        codes = load_file(recipe["lm_head_codes"])
+        packed, scales = codes["qweight"].reshape(codes["qweight"].shape[0], -1, 16), codes["scales"]
+    else:
+        packed, scales = quantize_blockwise(head, bits, int(recipe.get("block_size", 32)), dtype)
+    return dequantize_blockwise(packed, scales, bits).to(dtype), dtype
 
 
 def main():
@@ -49,7 +68,9 @@ def main():
 
     ref = GlimmerRef(device="cuda:0")
     raw = ref.text.embed_tokens.weight.detach()
-    drafter = GlimmerDFlash2(raw, ref.lm_head.detach(), device="cuda:0")
+    head, head_dtype = package_lm_head(args.package, ref.lm_head.detach())
+    drafter = GlimmerDFlash2(raw, head, device="cuda:0", head_dtype=head_dtype)
+    del head
     for name in list(drafter.w):
         if name in QUANTIZED or name.split(".", 2)[-1] in QUANTIZED:
             w = drafter.w[name]
@@ -107,21 +128,27 @@ def main():
         scores = torch.empty(1, blk - 1, drafter.top_k, drafter.top_k, dtype=torch.float32, device="cuda:0")
         io.bind_output("draft_candidate_ids", "cuda", 0, TensorProto.INT32, list(cand.shape), cand.data_ptr())
         io.bind_output("draft_scores", "cuda", 0, TensorProto.FLOAT, list(scores.shape), scores.data_ptr())
+        # ORT reads the bound pointers on its own stream: the inputs above must be complete first.
+        torch.cuda.synchronize()
         sess.run_with_iobinding(io)
         torch.cuda.synchronize()
         cand, scores = cand[0].long(), scores[0]
         overlap = sum(len(set(cand[r].tolist()) & set(cand_ref[r].tolist())) for r in range(blk - 1)) / cand.numel()
-        same = (cand == cand_ref).all(dim=-1)
+        # Row r of the lattice scores transitions from position r - 1's candidates (the anchor for row 0), so its scores
+        # are comparable only where both the candidates and their predecessors agree.
+        equal = (cand == cand_ref).all(dim=-1)
+        same = equal.clone()
+        same[1:] &= equal[:-1]
         diff = (scores[same] - scores_ref[same]).abs().max().item() if same.any() else float("nan")
         truth = ids[p + 1 : p + blk]
         a_onnx = accepted(lattice_walk(cand, scores), truth)
         a_ref = accepted(lattice_walk(cand_ref, scores_ref), truth)
         print(
-            f"p={p}: candidate overlap {overlap:.3f}, max |score diff| {diff:.3f} (rows with equal candidates "
-            f"{int(same.sum())}), accepted onnx {a_onnx} ref {a_ref}",
+            f"p={p}: candidate overlap {overlap:.3f}, max |score diff| {diff:.3f} (rows with equal candidates and "
+            f"predecessors {int(same.sum())}), accepted onnx {a_onnx} ref {a_ref}",
             flush=True,
         )
-        worst["score"] = max(worst["score"], diff if diff == diff else 0.0)
+        worst["score"] = max(worst["score"], 0.0 if math.isnan(diff) else diff)
         worst["cand_overlap"] = min(worst["cand_overlap"], overlap)
         acc["onnx"] += a_onnx
         acc["ref"] += a_ref

@@ -26,26 +26,33 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import shutil
-import sys
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-import numpy as np
-import onnx
 import torch
-from onnx import TensorProto, helper
-from safetensors import safe_open
+from onnx import TensorProto
+from onnx_graph import (
+    BF16,
+    F16,
+    F32,
+    HERE,
+    I32,
+    I64,
+    MODEL,
+    MS,
+    RMS_EPS,
+    DataWriter,
+    Graph,
+    copy_new,
+    open_checkpoint,
+    resolve_block_size,
+    save_model,
+    write_new_text,
+)
+from quant_utils import prepack_sm80, quantize_blockwise, sm80_prepack_supported, swiglu_block4_order
 from safetensors.torch import load_file
 
-HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
-sys.path.insert(0, str(HERE.parents[2] / "src" / "python" / "py" / "models"))
-
-from quant_utils import prepack_sm80, quantize_blockwise, sm80_prepack_supported, swiglu_block4_order  # noqa: E402
-
-MODEL = Path("/data/models/Muse-Glimmer-1.5-30B")
 # GenAI's "int4" shorthand means per-(token, head) scales; the static calibrated scales are per channel.
 INT4_PER_CHANNEL = {"dtype": "int4", "granularity": "per_channel"}
 HIDDEN = 6656
@@ -58,22 +65,12 @@ VOCAB = 202048
 WINDOW = 2048
 ROPE_THETA = 500000.0
 QK_SCALE = 3.87
-RMS_EPS = 1e-5
 POST_EPS = 1e-8
 OUT_MULT = 0.19611613513818404
 SOFTCAP = 20.0
 BOS, EOS, PAD = 200000, [200001, 200008], 200018
 GLOBAL_LAYERS = [i for i in range(LAYERS) if (LAYERS - 1 - i) % 4 == 0]
 LOCAL_LAYERS = [i for i in range(LAYERS) if i not in GLOBAL_LAYERS]
-ALIGN = 4096
-
-BF16 = TensorProto.BFLOAT16
-F16 = TensorProto.FLOAT16
-F32 = TensorProto.FLOAT
-I64 = TensorProto.INT64
-I32 = TensorProto.INT32
-MS = "com.microsoft"
-
 GROUPS = ("attn_qkv", "attn_gate", "attn_o", "mlp_up", "mlp_down")
 
 
@@ -128,6 +125,16 @@ class Recipe:
     # 1.22x 8 rows on H200). SPEED-Bench c1 (greedy, H200): 314 tok/s geomean instead of 297 for the chain.
     tree: bool = False
 
+    def __post_init__(self):
+        if self.kv_cache not in ("bf16", "int8"):
+            raise ValueError(f"kv_cache must be 'bf16' or 'int8', got {self.kv_cache!r}")
+        if self.kv_cache_global not in ("", "int4"):
+            raise ValueError(f"kv_cache_global must be '' or 'int4', got {self.kv_cache_global!r}")
+        if self.kv_cache == "int8" and not self.kv_scales:
+            raise ValueError("kv_cache 'int8' needs kv_scales (kv_calibrate.py output)")
+        if self.kv_cache_global == "int4" and not self.kv_scales_global:
+            raise ValueError("kv_cache_global 'int4' needs kv_scales_global (kv_calibrate.py --qmax 7 --layers global)")
+
     def bits(self, layer: int, group: str) -> int:
         return int(self.overrides.get(f"{layer}.{group}", getattr(self, group)))
 
@@ -137,183 +144,6 @@ class Recipe:
 
 def logits_type(r: Recipe) -> int:
     return {"fp32": F32, "fp16": F16}[r.logits_dtype]
-
-
-# ---------------------------------------------------------------------------------------------
-# Checkpoint and external data
-# ---------------------------------------------------------------------------------------------
-
-
-class Checkpoint:
-    def __init__(self, model_dir: Path):
-        self.dir = model_dir
-        self.index = json.loads((model_dir / "model.safetensors.index.json").read_text())["weight_map"]
-        self._open = {}
-        self._safe_open = safe_open
-
-    def get(self, name: str) -> torch.Tensor:
-        f = self.index[name]
-        if f not in self._open:
-            self._open[f] = self._safe_open(str(self.dir / f), framework="pt")
-        return self._open[f].get_tensor(name)
-
-    def layer(self, i: int, suffix: str) -> torch.Tensor:
-        return self.get(f"model.language_model.layers.{i}.{suffix}")
-
-
-class QatCheckpoint(Checkpoint):
-    """The official quantization-aware-trained checkpoint (meta-models/Muse-Glimmer-1.5-30B-INT4, `fractional_q4`):
-    `<module>.weight` of every packed module dequantizes exactly to the trained BF16 weight,
-    ((q + offset) * scale) per group of 256 (packed_quant_config.json); other tensors are read as stored."""
-
-    GROUP = 256
-
-    def get(self, name: str) -> torch.Tensor:
-        base = name[: -len(".weight")] if name.endswith(".weight") else None
-        if base is None or f"{base}.weight_packed" not in self.index:
-            return super().get(name)
-        packed = super().get(f"{base}.weight_packed")
-        scale = super().get(f"{base}.weight_scale").float()
-        offset = super().get(f"{base}.weight_offset").float()
-        n = packed.shape[0]
-        q = torch.stack([packed & 0x0F, packed >> 4], dim=-1).reshape(n, -1).float()
-        q = q.view(n, -1, self.GROUP) + offset[..., None]
-        return (q * scale[..., None]).view(n, -1).to(torch.bfloat16)
-
-
-def open_checkpoint(model_dir: Path) -> Checkpoint:
-    config = json.loads((model_dir / "config.json").read_text())
-    method = (config.get("quantization_config") or {}).get("quant_method")
-    if method == "fractional_q4":
-        return QatCheckpoint(model_dir)
-    if method is not None:
-        raise ValueError(f"{model_dir}: unsupported quantization_config.quant_method {method!r}")
-    return Checkpoint(model_dir)
-
-
-def onnx_dtype(t: torch.Tensor) -> int:
-    return {
-        torch.bfloat16: BF16,
-        torch.float32: F32,
-        torch.float16: F16,
-        torch.uint8: TensorProto.UINT8,
-        torch.int8: TensorProto.INT8,
-        torch.int32: I32,
-        torch.int64: I64,
-    }[t.dtype]
-
-
-def tensor_bytes(t: torch.Tensor) -> bytes:
-    t = t.detach().contiguous().cpu()
-    if t.dtype == torch.bfloat16:
-        t = t.view(torch.int16)
-    return t.numpy().tobytes()
-
-
-def write_new_text(path: Path, text: str):
-    """Writes a package file to a fresh inode: package directories may hard-link each other's files."""
-    path.unlink(missing_ok=True)
-    path.write_text(text)
-
-
-def copy_new(src: Path, dst: Path):
-    dst.unlink(missing_ok=True)
-    shutil.copy(src, dst)
-
-
-class DataWriter:
-    def __init__(self, path: Path):
-        self.path = path
-        path.unlink(missing_ok=True)  # a fresh inode: other packages may hard-link the file being replaced
-        self.file = open(path, "wb")  # noqa: SIM115 (held across add() calls, closed by close())
-        self.offset = 0
-
-    def add(self, name: str, raw: bytes, dtype: int, dims) -> TensorProto:
-        pad = (-self.offset) % ALIGN
-        if pad:
-            self.file.write(b"\0" * pad)
-            self.offset += pad
-        self.file.write(raw)
-        tensor = TensorProto()
-        tensor.name = name
-        tensor.data_type = dtype
-        tensor.dims.extend(int(d) for d in dims)
-        tensor.data_location = TensorProto.EXTERNAL
-        for key, value in (("location", self.path.name), ("offset", str(self.offset)), ("length", str(len(raw)))):
-            entry = tensor.external_data.add()
-            entry.key, entry.value = key, value
-        self.offset += len(raw)
-        return tensor
-
-    def close(self):
-        self.file.close()
-
-
-class Graph:
-    def __init__(self, writer: DataWriter):
-        self.writer = writer
-        self.nodes, self.initializers, self.inputs, self.outputs = [], [], [], []
-        self._ids = {}
-        self._consts = {}
-
-    def name(self, prefix: str) -> str:
-        n = self._ids.get(prefix, 0)
-        self._ids[prefix] = n + 1
-        return prefix if n == 0 else f"{prefix}_{n}"
-
-    def op(self, op_type, inputs, name, n_out=1, domain=None, outputs=None, **attrs):
-        name = self.name(name)
-        outs = outputs if outputs is not None else [f"{name}/output_{i}" for i in range(n_out)]
-        self.nodes.append(helper.make_node(op_type, list(inputs), list(outs), name=name, domain=domain, **attrs))
-        return outs[0] if (outputs is None and n_out == 1) else outs
-
-    def init(self, name: str, t: torch.Tensor, dtype: int | None = None, dims=None) -> str:
-        dtype = onnx_dtype(t) if dtype is None else dtype
-        dims = list(t.shape) if dims is None else list(dims)
-        raw = tensor_bytes(t)
-        if len(raw) <= 256:
-            tensor = helper.make_tensor(name, dtype, dims, raw, raw=True)
-        else:
-            tensor = self.writer.add(name, raw, dtype, dims)
-        self.initializers.append(tensor)
-        return name
-
-    def const(self, values, dtype=I64) -> str:
-        arr = np.asarray(values)
-        key = (tuple(arr.reshape(-1).tolist()), arr.shape, dtype)
-        if key not in self._consts:
-            torch_dtype = {
-                I64: torch.int64,
-                I32: torch.int32,
-                F32: torch.float32,
-                BF16: torch.bfloat16,
-                F16: torch.float16,
-            }[dtype]
-            name = f"/const/{len(self._consts)}"
-            self.init(name, torch.tensor(arr.tolist(), dtype=torch_dtype).reshape(arr.shape), dtype)
-            self._consts[key] = name
-        return self._consts[key]
-
-    def input(self, name, dtype, shape):
-        self.inputs.append(helper.make_tensor_value_info(name, dtype, shape))
-        return name
-
-    def output(self, name, dtype, shape):
-        self.outputs.append(helper.make_tensor_value_info(name, dtype, shape))
-        return name
-
-
-def save_model(g: Graph, path: Path, graph_name: str):
-    graph = helper.make_graph(g.nodes, graph_name, g.inputs, g.outputs, g.initializers)
-    model = helper.make_model(
-        graph,
-        opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid(MS, 1)],
-        producer_name="onnxruntime-genai muse_glimmer builder",
-    )
-    model.ir_version = 10
-    path.unlink(missing_ok=True)  # a fresh inode, like DataWriter
-    onnx.save(model, str(path))
-    return model
 
 
 # ---------------------------------------------------------------------------------------------
@@ -479,6 +309,9 @@ class GlimmerBuilder:
                 qmax = float(calib.get("qmax", 128.0))
                 for lid, k, v in zip(calib["layer_ids"], scales["k_scales"], scales["v_scales"], strict=False):
                     self.kv_scales[(int(lid), qmax < 16)] = (k, v)
+        if (idx, int4) not in self.kv_scales:
+            source = self.recipe.kv_scales_global if int4 else self.recipe.kv_scales
+            raise ValueError(f"layer {idx}: no {'INT4' if int4 else 'INT8'} KV scales in {source}")
         k, v = self.kv_scales[(idx, int4)]
         ks = self.g.init(f"{name}.k_scale", torch.tensor(k, dtype=torch.float32).reshape(KV_HEADS, 1, HEAD))
         vs = self.g.init(f"{name}.v_scale", torch.tensor(v, dtype=torch.float32).reshape(KV_HEADS, 1, HEAD))
@@ -876,7 +709,8 @@ def main():
     ap.add_argument("--recipe", type=str, default="", help="JSON overrides of Recipe fields")
     ap.add_argument("--max-layers", type=int, default=None, help="Debug: only the first N layers")
     # 128 = XQA's page size: decode attention then reads the block table directly (no per-layer page expansion).
-    ap.add_argument("--block-size", type=int, default=128)
+    # --config-only keeps the package's own block size (its drafter cache shapes carry it) and rejects another one.
+    ap.add_argument("--block-size", type=int, default=None, help="Engine paged block size (default 128)")
     # Slots of the large-GPU runtime profile, and how many full-context requests its paged KV pool holds (default: one
     # per slot). More slots than full contexts share the pool, which suits short requests, but the engine reserves only
     # a request's current length and cannot pre-empt: once growing requests fill the pool, every one of them waits
@@ -907,11 +741,13 @@ def main():
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     if args.config_only:
+        args.block_size = resolve_block_size(args.out, args.block_size)
         saved = json.loads((args.out / "build_recipe.json").read_text())
         recipe = Recipe(**saved["recipe"])
         write_genai_config(args.out, recipe, args, saved.get("max_layers") or LAYERS, saved.get("dflash2"))
         return
     recipe = Recipe(**json.loads(args.recipe)) if args.recipe else Recipe()
+    args.block_size = args.block_size or 128
     if args.dflash2:
         drafter_cfg = json.loads((args.dflash2 / "config.json").read_text())
         recipe.aux_layers = [int(x) for x in drafter_cfg["dflash_config"]["target_layer_ids"]]
@@ -925,17 +761,24 @@ def main():
         b.count("embedding_cpu", VOCAB * HIDDEN * 2)
     else:
         b.build_embedding()
-    saved = {"recipe": asdict(recipe), "bytes": b.stats, "max_layers": args.max_layers}
+    saved = {
+        "recipe": asdict(recipe),
+        "bytes": b.stats,
+        "max_layers": args.max_layers,
+        "block_size": args.block_size,
+    }
     write_new_text(args.out / "build_recipe.json", json.dumps(saved, indent=2))
     if args.dflash2:
         from build_dflash2 import build_dflash2  # noqa: PLC0415
 
         saved["dflash2"] = build_dflash2(args.out, args.dflash2, args.model, args.block_size)
         copy_new(HERE / "build_dflash2.py", args.out / "build_dflash2.py.txt")
+        copy_new(HERE / "onnx_graph.py", args.out / "onnx_graph.py.txt")
         write_new_text(args.out / "build_recipe.json", json.dumps(saved, indent=2))
     write_genai_config(args.out, recipe, args, b.num_layers, saved.get("dflash2"))
     write_tokenizer(args.model, args.out)
     copy_new(Path(__file__), args.out / "build_package.py.txt")
+    copy_new(HERE / "onnx_graph.py", args.out / "onnx_graph.py.txt")
     gpu = sum(v for k, v in b.stats.items() if k != "embedding_cpu")
     for k, v in sorted(b.stats.items()):
         print(f"  {k:14s} {v / 2**30:8.3f} GiB")

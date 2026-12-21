@@ -88,7 +88,6 @@ def make_ref(args):
     corpus_path = args.out / "corpus.json"
     if corpus_path.exists():
         corpus = json.loads(corpus_path.read_text())
-        score_from = json.loads((args.out / "score_from.json").read_text())
     else:
         corpus, score_from = build_corpus(args.out, args.seq_len)
         corpus_path.write_text(json.dumps(corpus))
@@ -150,7 +149,8 @@ def evaluate(args):
         report[name]["prefill_s"] = round(dt, 2)
         if name in ("prose", "code"):
             report[f"{name}<=2048"] = compute_kld(ref[:2048], logits[:2048])
-            report[f"{name}>2048"] = compute_kld(ref[2048:], logits[2048:])
+            if ref.shape[0] > 2048:  # a reference made with --seq-len 2048 or less has no rows past the window
+                report[f"{name}>2048"] = compute_kld(ref[2048:], logits[2048:])
         print(name, json.dumps(report[name]), flush=True)
         del ref, logits
     report["overall"] = summarize(report, OVERALL)

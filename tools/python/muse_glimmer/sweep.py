@@ -82,11 +82,14 @@ def presets(name: str) -> list[tuple[str, dict]]:
         parts = name.split(":", 2)
         d = parts[1]
         rec = json.loads(parts[2]) if len(parts) > 2 else {}
-        p = plan(f"gptq:{d}", lm_head=rec.pop("lm_head", 16), **dict(rec))
+        groups = {g: b for g, b in rec.items() if g != "lm_head"}
+        p = plan(f"gptq:{d}", lm_head=rec.get("lm_head", 16), **groups)
+        # The result name keeps every recipe entry, lm_head included: --out resumes by name.
         return [(f"gptq_{Path(d).name}" + ("_" + "_".join(f"{g}{b}" for g, b in rec.items()) if rec else ""), p)]
     if name.startswith("rtn:"):
         rec = json.loads(name[4:])
-        p = plan(4, lm_head=rec.pop("lm_head", 16), **rec)
+        groups = {g: b for g, b in rec.items() if g != "lm_head"}
+        p = plan(4, lm_head=rec.get("lm_head", 16), **groups)
         return [("rtn_" + "_".join(f"{g}{b}" for g, b in rec.items()), p)]
     raise ValueError(name)
 
@@ -166,7 +169,10 @@ def apply_plan(model: GlimmerRef, p: dict, qad: QadCodes | None):
             gptq.setdefault(d, GptqCodes(Path(d)))
             w = gptq[d].dequant(name)
         else:
-            w = fake_quant(mod.weight.data, int(mode), 32)
+            # The builder stores LM head scales in the head's FP16 activation type (Recipe.lm_head_dtype default) and
+            # rounds them before choosing codes, so the head is fake-quantized with FP16 scales.
+            scale_dtype = torch.float16 if name == "lm_head" else torch.bfloat16
+            w = fake_quant(mod.weight.data, int(mode), 32, scale_dtype)
         mod.weight.data.copy_(w.to(mod.weight.device, mod.weight.dtype))
 
 

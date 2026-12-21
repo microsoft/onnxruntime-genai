@@ -70,8 +70,11 @@ class GlimmerDFlash2:
         draft_dir: Path = DRAFTER,
         device="cuda:0",
         dtype=torch.bfloat16,
+        head_dtype: torch.dtype | None = None,
     ):
-        self.device, self.dtype = torch.device(device), dtype
+        """head_dtype: compute the candidate logits in this type (the package head's MatMulNBits activation type, e.g.
+        FP16 with its dequantized INT8 codes as lm_head) instead of FP32 over the BF16 head."""
+        self.device, self.dtype, self.head_dtype = torch.device(device), dtype, head_dtype
         self.cfg = json.loads((draft_dir / "config.json").read_text())
         d = self.cfg["dflash_config"]
         self.block_size = int(d["block_size"])
@@ -94,7 +97,7 @@ class GlimmerDFlash2:
             for k in f.keys():  # noqa: SIM118
                 self.w[k] = f.get_tensor(k).to(dtype)
         self.embed = embed.to(self.device, dtype)
-        self.lm_head = lm_head.to(self.device, dtype)
+        self.lm_head = lm_head.to(self.device, head_dtype or dtype)
         self.cos, self.sin = rope_tables(
             self.head_dim, float(self.cfg["rope_parameters"]["rope_theta"]), 1 << 18, self.device
         )
@@ -182,7 +185,10 @@ class GlimmerDFlash2:
         return cand, scores, final
 
     def select(self, hidden: torch.Tensor, anchor: int) -> tuple[torch.Tensor, torch.Tensor]:
-        logits = hidden.float() @ self.lm_head.float().t()
+        if self.head_dtype is None:
+            logits = hidden.float() @ self.lm_head.float().t()
+        else:
+            logits = (hidden.to(self.head_dtype) @ self.lm_head.t()).float()
         unary, cand = torch.topk(logits, self.top_k, dim=-1)
         hp = self.lin(hidden, "candidate_selector.hidden_projection.weight")
         prev = torch.cat([torch.full((1, self.top_k), anchor, dtype=torch.long, device=self.device), cand[:-1]])

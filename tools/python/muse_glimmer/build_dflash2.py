@@ -34,7 +34,7 @@ from pathlib import Path
 import numpy as np
 import onnx
 import torch
-from build_package import (
+from onnx_graph import (
     BF16,
     F16,
     F32,
@@ -46,6 +46,7 @@ from build_package import (
     DataWriter,
     Graph,
     open_checkpoint,
+    resolve_block_size,
     save_model,
     write_new_text,
 )
@@ -563,12 +564,16 @@ def main():
     ap.add_argument("--package", type=Path, required=True, help="target package built with --dflash2")
     ap.add_argument("--drafter", type=Path, default=DRAFTER)
     ap.add_argument("--model", type=Path, default=MODEL)
-    ap.add_argument("--block-size", type=int, default=128, help="the target's engine paged block size")
+    ap.add_argument(
+        "--block-size", type=int, default=None, help="the target's engine paged block size (default: the package's)"
+    )
     args = ap.parse_args()
-    info = build_dflash2(args.package, args.drafter, args.model, args.block_size)
+    block_size = resolve_block_size(args.package, args.block_size)
+    info = build_dflash2(args.package, args.drafter, args.model, block_size)
     path = args.package / "build_recipe.json"
     saved = json.loads(path.read_text())
     saved["dflash2"] = info
+    saved["block_size"] = block_size
     write_new_text(path, json.dumps(saved, indent=2))
     print("run build_package.py --config-only to refresh genai_config.json")
 

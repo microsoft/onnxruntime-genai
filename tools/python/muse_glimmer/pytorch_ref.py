@@ -168,11 +168,13 @@ class QadCodes:
 
 @torch.no_grad()
 def compute_kld(logits_ref: torch.Tensor, logits_q: torch.Tensor, chunk: int = 2048) -> dict:
-    """Forward KL(P_ref || P_q) per row and top-1 agreement (row chunks keep the vocab-sized temporaries small)."""
+    """Forward KL(P_ref || P_q) per row and top-1 agreement (row chunks keep the vocab-sized temporaries small).
+
+    Runs on logits_q's device: a (pinned) CPU reference is copied over one chunk at a time."""
     klds, same = [], []
     for s in range(0, logits_ref.shape[0], chunk):
-        r = logits_ref[s : s + chunk].float()
-        q = logits_q[s : s + chunk].to(r.device).float()
+        q = logits_q[s : s + chunk].float()
+        r = logits_ref[s : s + chunk].to(q.device, non_blocking=q.is_cuda).float()
         p_log = F.log_softmax(r, dim=-1)
         q_log = F.log_softmax(q, dim=-1)
         klds.append((p_log.exp() * (p_log - q_log)).sum(-1))

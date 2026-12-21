@@ -137,6 +137,8 @@ def calibration_ids(tok, n_seqs: int, seq_len: int, traces: Path | None, trace_f
 
     def chunks(ids, n):
         out = []
+        if n <= 0:
+            return out
         step = max(seq_len - 1, (len(ids) - seq_len) // max(n, 1))
         for s in range(0, len(ids) - seq_len + 1, step):
             out.append([tok.bos_token_id, *ids[s : s + seq_len - 1]])
@@ -155,16 +157,20 @@ def calibration_ids(tok, n_seqs: int, seq_len: int, traces: Path | None, trace_f
     code_text = "\n\n".join(p.read_text() for p in files[::7][:200])
     code = chunks(tok(code_text, add_special_tokens=False)["input_ids"], n_code)
     seqs = prose + code
-    if traces:
+    n_traced = 0
+    if n_trace > 0:
         stream = []
         for line in traces.read_text().splitlines():
             if line.strip():
                 stream.extend(json.loads(line)["ids"])
-        for s in range(0, len(stream) - seq_len + 1, seq_len):
-            seqs.append(stream[s : s + seq_len])
-            if len(seqs) == n_seqs:
-                break
-    assert all(len(s) == seq_len for s in seqs), "calibration sources are too short"
+        traced = [stream[s : s + seq_len] for s in range(0, len(stream) - seq_len + 1, seq_len)][:n_trace]
+        n_traced = len(traced)
+        seqs += traced
+    if (len(prose), len(code), n_traced) != (n_prose, n_code, n_trace) or any(len(s) != seq_len for s in seqs):
+        raise ValueError(
+            f"calibration sources are too short: {len(prose)} prose / {len(code)} code / {n_traced} trace sequences "
+            f"of {seq_len} tokens, {n_prose} / {n_code} / {n_trace} requested"
+        )
     return torch.tensor(seqs, dtype=torch.long)
 
 

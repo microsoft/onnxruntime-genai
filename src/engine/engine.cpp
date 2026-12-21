@@ -445,9 +445,12 @@ void Engine::PrepareDflash2Feeds(const StepPlan& plan,
         BlockDrafter::IsAdaptiveDraftEnabled(model_->config_->model.dflash2, plan.requests.size(), greedy,
                                              full_width)) {
       const auto buckets = BlockDrafter::AdaptiveDraftBuckets(dflash2_drafter_->NumDraftTokens());
-      const auto bucket = std::find_if(buckets.rbegin(), buckets.rend(), [&](size_t b) { return b <= width; });
-      if (bucket != buckets.rend()) {
-        width = *bucket;
+      // The span has no reverse iterators under the C++17 fallback, so scan backward by index.
+      for (size_t k = buckets.size(); k > 0; --k) {
+        if (buckets[k - 1] <= width) {
+          width = buckets[k - 1];
+          break;
+        }
       }
     }
     feed.wants_drafts = drafts_enabled && width > 0 &&

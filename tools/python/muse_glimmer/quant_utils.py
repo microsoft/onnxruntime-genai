@@ -7,6 +7,13 @@ from __future__ import annotations
 import torch
 
 
+def _work_device(w: torch.Tensor) -> torch.device:
+    """Where to quantize w: its own GPU, else the current CUDA device if any, else the CPU."""
+    if w.is_cuda:
+        return w.device
+    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
 def quantize_blockwise(w: torch.Tensor, bits: int, block: int, scale_dtype=torch.bfloat16):
     """Symmetric MatMulNBits blockwise quantization with signed scales (MLAS default convention).
 
@@ -16,7 +23,7 @@ def quantize_blockwise(w: torch.Tensor, bits: int, block: int, scale_dtype=torch
     n, k = w.shape
     nb = k // block
     assert nb * block == k, (n, k, block)
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    dev = _work_device(w)
     wf = w.to(dev, torch.float32).view(n, nb, block)
     qmin, qmax = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
     idx = wf.abs().argmax(dim=-1, keepdim=True)
@@ -44,7 +51,7 @@ def quantize_int4_mse(w: torch.Tensor, block: int = 32, scale_dtype=torch.bfloat
     n, k = w.shape
     nb = k // block
     assert nb * block == k, (n, k, block)
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    dev = _work_device(w)
     wf = w.to(dev, torch.float32).view(n, nb, block)
     eps = torch.finfo(torch.float32).eps
 

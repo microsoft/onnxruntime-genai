@@ -21,12 +21,14 @@ import numpy as np
 
 # An ORT GenAI build's wheel directory to import instead of the installed onnxruntime_genai package.
 GENAI_WHEEL = os.environ.get("GLIMMER_GENAI_WHEEL")
-MODEL = Path("/data/models/Muse-Glimmer-1.5-30B")
 EOT, EOM, EOS = 200008, 200007, 200001
 ESSAY = (
     "Write a detailed technical essay about the history of numerical linear algebra, covering Gaussian "
     "elimination, LU and QR factorizations, iterative Krylov methods, and modern GPU implementations."
 )
+# Consecutive Engine.run() calls that may end in a request-less CAPACITY_BLOCKED or RETRYABLE event (nothing ran)
+# before a helper gives up instead of spinning.
+MAX_BLOCKED_RUNS = 100
 
 
 def plugin_library() -> str:
@@ -59,10 +61,11 @@ def load_genai():
     return og
 
 
-def tokenizer():
+def tokenizer(package: Path):
+    """The tokenizer files build_package.py copies into the package."""
     from transformers import AutoTokenizer  # noqa: PLC0415 (load GenAI before transformers)
 
-    return AutoTokenizer.from_pretrained(str(MODEL))
+    return AutoTokenizer.from_pretrained(str(package))
 
 
 def chat(tok, prompt: str | list, effort: str = "high") -> list[int]:
@@ -75,16 +78,23 @@ def chat(tok, prompt: str | list, effort: str = "high") -> list[int]:
 
 class GenAIEngine:
     def __init__(self, model_dir, overlay: dict | None = None, cuda_graph: bool | None = None):
+        """overlay: config overrides (e.g. engine.dynamic_batching.max_batch_size) that hold on every device. A runtime
+        profile would otherwise replace them after the overlay, so profile selection is pinned to the base config
+        unless ORTGENAI_ENABLE_RUNTIME_PROFILE is set."""
         og = load_genai()
         self.og = og
+        self._blocked_runs = 0
         overlay = dict(overlay or {})
+        if overlay:
+            os.environ.setdefault("ORTGENAI_ENABLE_RUNTIME_PROFILE", "none")
         if cuda_graph is not None:
+            # GenAI syncs the CUDA provider's enable_cuda_graph to this session entry, for the decoder and the drafter.
+            value = "1" if cuda_graph else "0"
             cfg = json.loads((Path(model_dir) / "genai_config.json").read_text())
-            po = [dict(p) for p in cfg["model"]["decoder"]["session_options"].get("provider_options", [{"cuda": {}}])]
-            po[0]["cuda"] = {**po[0].get("cuda", {}), "enable_cuda_graph": "1" if cuda_graph else "0"}
-            overlay.setdefault("model", {}).setdefault("decoder", {}).setdefault("session_options", {})[
-                "provider_options"
-            ] = po
+            model = overlay.setdefault("model", {})
+            for section in ("decoder", "dflash2"):
+                if section in cfg["model"]:
+                    model.setdefault(section, {}).setdefault("session_options", {})["ep.cuda.enable_cuda_graph"] = value
         t0 = time.time()
         cfg = og.Config(str(model_dir))
         if overlay:
@@ -92,6 +102,22 @@ class GenAIEngine:
         self.model = og.Model(cfg)
         self.engine = og.Engine(self.model)
         self.load_s = time.time() - t0
+
+    def request_events(self, buf):
+        """The request events of one Engine.run(). A request-less CAPACITY_BLOCKED or RETRYABLE event means nothing
+        ran; the next run retries, up to MAX_BLOCKED_RUNS in a row. Any other request-less event raises."""
+        og = self.og
+        blocked = None
+        for ev in self.engine.run(buf):
+            if ev.request is not None:
+                yield ev
+            elif ev.flags & (og.EngineEventFlags.CAPACITY_BLOCKED | og.EngineEventFlags.RETRYABLE):
+                blocked = ev.error_code
+            else:
+                raise RuntimeError(f"engine failed: flags={ev.flags}, error_code={ev.error_code}")
+        self._blocked_runs = self._blocked_runs + 1 if blocked is not None else 0
+        if self._blocked_runs >= MAX_BLOCKED_RUNS:
+            raise RuntimeError(f"engine made no progress in {self._blocked_runs} consecutive runs: {blocked}")
 
     def generate(
         self, prompt_ids, max_new: int, do_sample=False, temperature=1.0, top_p=1.0, top_k=0, min_new: int = 0
@@ -112,9 +138,9 @@ class GenAIEngine:
         t0 = time.perf_counter()
         req.begin_turn(np.asarray(prompt_ids, dtype=np.int32), turn)
         while self.engine.has_pending_requests():
-            for ev in self.engine.run(buf):
+            for ev in self.request_events(buf):
                 if ev.flags & og.EngineEventFlags.FAILED:
-                    raise RuntimeError(f"engine failed: {ev.error_code}")
+                    raise RuntimeError(f"request failed: {ev.error_code}")
                 if ev.flags & og.EngineEventFlags.TOKEN:
                     out.append(int(ev.token))
                     times.append(time.perf_counter())
@@ -127,7 +153,7 @@ class GenAIEngine:
 
 
 def smoke(args):
-    tok = tokenizer()
+    tok = tokenizer(args.model)
     eng = GenAIEngine(args.model, {"engine": {"dynamic_batching": {"max_batch_size": 1}}}, args.cuda_graph)
     ids = chat(tok, args.prompt, args.effort)
     out, st = eng.generate(ids, args.max_new)
@@ -146,7 +172,7 @@ def smoke(args):
 
 
 def bench(args):
-    tok = tokenizer()
+    tok = tokenizer(args.model)
     eng = GenAIEngine(args.model, {"engine": {"dynamic_batching": {"max_batch_size": 1}}}, args.cuda_graph)
     ids = chat(tok, args.prompt, "high")
     if args.prompt_tokens > len(ids):
@@ -251,7 +277,7 @@ def calibration_prompts(n: int, seed: int, lcb_prepare: Path, lcb_evaluated: Pat
 
 
 def traces(args):
-    tok = tokenizer()
+    tok = tokenizer(args.model)
     prompts = calibration_prompts(args.n, args.seed, args.lcb_prepare, args.lcb_evaluated, args.mmlu)
     prompts = prompts[args.shard :: args.shards]
     eng = GenAIEngine(args.model, {"engine": {"dynamic_batching": {"max_batch_size": args.batch}}}, True)
@@ -259,7 +285,7 @@ def traces(args):
     buf = eng.engine.create_event_buffer(256)
     queue = list(prompts)
     active = {}
-    done = 0
+    done = failed = 0
     with open(args.out, "a") as sink:
         while queue or active:
             while queue and len(active) < args.batch:
@@ -274,20 +300,27 @@ def traces(args):
                 turn.set_max_generated_tokens(args.max_new)
                 req.begin_turn(np.asarray(ids, dtype=np.int32), turn)
                 active[id(req)] = (req, ids, [])
-            for ev in eng.engine.run(buf):
-                st = active.get(id(ev.request)) if ev.request is not None else None
+            for ev in eng.request_events(buf):
+                st = active.get(id(ev.request))
                 if st is None:
                     continue
                 if ev.flags & og.EngineEventFlags.TOKEN:
                     st[2].append(int(ev.token))
                 if ev.flags & (og.EngineEventFlags.TURN_FINISHED | og.EngineEventFlags.FAILED):
                     req, ids, out = st
-                    sink.write(json.dumps({"prompt_len": len(ids), "ids": ids + out}) + "\n")
-                    sink.flush()
                     req.close()
                     del active[id(ev.request)]
                     done += 1
+                    if ev.flags & og.EngineEventFlags.FAILED:
+                        # A failed turn's reply is partial: it is not a calibration sample.
+                        failed += 1
+                        print(f"[{done}/{len(prompts)}] {len(ids)} + {len(out)} FAILED: {ev.error_code}", flush=True)
+                        continue
+                    sink.write(json.dumps({"prompt_len": len(ids), "ids": ids + out}) + "\n")
+                    sink.flush()
                     print(f"[{done}/{len(prompts)}] {len(ids)} + {len(out)}", flush=True)
+    if failed:
+        print(f"{failed} of {len(prompts)} turns failed and were not saved", flush=True)
 
 
 def main():
