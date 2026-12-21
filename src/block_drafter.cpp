@@ -268,6 +268,560 @@ void BlockDrafterSampleLatticePath(const BlockDrafterLattice& lattice, size_t st
   }
 }
 
+void BuildUbTreeProposal(const BlockDrafterLattice& lattice, int32_t anchor_token, size_t budget,
+                         size_t supertree_width, float depth_bonus,
+                         std::vector<int32_t>& out_tokens,
+                         std::vector<int32_t>& out_parent_ids,
+                         std::vector<int32_t>& out_depths,
+                         float temperature,
+                         std::vector<float>* out_log_probs,
+                         std::vector<float>* out_scores) {
+  const size_t candidate_k = lattice.top_k;
+  const size_t depth_count = lattice.Steps();
+  if (out_log_probs) out_log_probs->clear();
+  if (out_scores) out_scores->clear();
+  if (candidate_k == 0 || depth_count == 0 ||
+      lattice.scores.size() != lattice.candidate_ids.size() * candidate_k || budget == 0) {
+    out_tokens.clear();
+    out_parent_ids.clear();
+    out_depths.clear();
+    return;
+  }
+  const float inv_temperature = temperature > 0.0f && std::isfinite(temperature) ? 1.0f / temperature : 1.0f;
+  const size_t width = std::min(std::max<size_t>(1, supertree_width), candidate_k);
+  const size_t max_nodes = 1 + depth_count * width;
+  const size_t actual_budget = std::min(budget, max_nodes - 1);
+  constexpr float neg_inf = -std::numeric_limits<float>::max();
+  const auto valid_edge = [](float score) { return std::isfinite(score) && score > neg_inf * 0.5f; };
+
+  // Called on every speculative step, so the working vectors keep their capacity between calls.
+  thread_local struct Scratch {
+    std::vector<int32_t> tokens, parents, depths, frontier_nodes, next_frontier_nodes, old_to_new;
+    std::vector<float> scores, log_probs, frontier_scores, frontier_log_probs, next_frontier_scores,
+        next_frontier_log_probs, expanded_log_probs, kept_scores;
+    std::vector<size_t> frontier_cands, next_frontier_cands, order;
+    std::vector<std::pair<float, size_t>> expanded;
+  } scratch;
+  auto& tokens = scratch.tokens;
+  auto& parents = scratch.parents;
+  auto& depths = scratch.depths;
+  auto& scores = scratch.scores;
+  auto& log_probs = scratch.log_probs;  // at temperature 1
+  tokens.assign(max_nodes, 0);
+  parents.assign(max_nodes, -1);
+  depths.assign(max_nodes, 0);
+  scores.assign(max_nodes, neg_inf);
+  log_probs.assign(max_nodes, 0.0f);
+  tokens[0] = anchor_token;
+  scores[0] = 0.0f;
+
+  auto& frontier_nodes = scratch.frontier_nodes;
+  auto& frontier_cands = scratch.frontier_cands;
+  auto& frontier_scores = scratch.frontier_scores;
+  auto& frontier_log_probs = scratch.frontier_log_probs;
+  frontier_nodes.assign(width, 0);
+  frontier_cands.assign(width, 0);
+  frontier_scores.assign(width, neg_inf);
+  frontier_log_probs.assign(width, 0.0f);
+  frontier_scores[0] = 0.0f;
+
+  auto& expanded = scratch.expanded;
+  auto& expanded_log_probs = scratch.expanded_log_probs;
+  auto& next_frontier_nodes = scratch.next_frontier_nodes;
+  auto& next_frontier_cands = scratch.next_frontier_cands;
+  auto& next_frontier_scores = scratch.next_frontier_scores;
+  auto& next_frontier_log_probs = scratch.next_frontier_log_probs;
+  expanded.resize(width * candidate_k);
+  expanded_log_probs.assign(width * candidate_k, 0.0f);
+  auto& kept_scores = scratch.kept_scores;  // selection scores of the nodes picked so far
+  kept_scores.clear();
+  next_frontier_nodes.assign(width, 0);
+  next_frontier_cands.assign(width, 0);
+  next_frontier_scores.assign(width, neg_inf);
+  next_frontier_log_probs.assign(width, 0.0f);
+
+  for (size_t depth = 0; depth < depth_count; ++depth) {
+    const float* depth_edges = lattice.scores.data() + depth * candidate_k * candidate_k;
+    const int32_t* depth_cands = lattice.candidate_ids.data() + depth * candidate_k;
+    for (size_t p = 0; p < width; ++p) {
+      const float f_score = frontier_scores[p];
+      const float* edge_row = depth_edges + frontier_cands[p] * candidate_k;
+      float row_max = neg_inf;
+      if (f_score > neg_inf * 0.5f) {
+        for (size_t s = 0; s < candidate_k; ++s) {
+          if (valid_edge(edge_row[s])) row_max = std::max(row_max, edge_row[s]);
+        }
+      }
+      // DFlash 2 emits raw logits, while UBTree emits log probabilities. Normalize both per predecessor.
+      float log_sum = 0.0f;
+      float log_sum_1 = 0.0f;
+      if (row_max != neg_inf) {
+        float sum = 0.0f;
+        float sum_1 = 0.0f;
+        for (size_t s = 0; s < candidate_k; ++s) {
+          if (valid_edge(edge_row[s])) {
+            sum += std::exp((edge_row[s] - row_max) * inv_temperature);
+            sum_1 += std::exp(edge_row[s] - row_max);
+          }
+        }
+        log_sum = std::log(sum);
+        log_sum_1 = std::log(sum_1);
+      }
+      for (size_t s = 0; s < candidate_k; ++s) {
+        const size_t flat = p * candidate_k + s;
+        const float raw_edge = edge_row[s];
+        float val = neg_inf;
+        if (row_max != neg_inf && valid_edge(raw_edge)) {
+          val = f_score + ((raw_edge - row_max) * inv_temperature - log_sum);
+          if (!std::isfinite(val)) val = neg_inf;
+          expanded_log_probs[flat] = frontier_log_probs[p] + ((raw_edge - row_max) - log_sum_1);
+        }
+        expanded[flat] = {val, flat};
+      }
+    }
+    const auto better = [](const auto& a, const auto& b) {
+      if (a.first != b.first) return a.first > b.first;
+      return a.second < b.second;
+    };
+    // Only the best `width` expansions survive. Order just that prefix; a duplicate sibling sorts the rest below.
+    size_t sorted = std::min(width, expanded.size());
+    std::partial_sort(expanded.begin(), expanded.begin() + static_cast<std::ptrdiff_t>(sorted), expanded.end(),
+                      better);
+    const size_t start = 1 + depth * width;
+    std::fill(next_frontier_nodes.begin(), next_frontier_nodes.end(), int32_t{0});
+    std::fill(next_frontier_cands.begin(), next_frontier_cands.end(), size_t{0});
+    std::fill(next_frontier_scores.begin(), next_frontier_scores.end(), neg_inf);
+    std::fill(next_frontier_log_probs.begin(), next_frontier_log_probs.end(), 0.0f);
+    size_t picked = 0;
+    for (size_t idx = 0; idx < expanded.size() && picked < width; ++idx) {
+      if (idx == sorted) {
+        std::sort(expanded.begin() + static_cast<std::ptrdiff_t>(sorted), expanded.end(), better);
+        sorted = expanded.size();
+      }
+      const float sc = expanded[idx].first;
+      if (sc <= neg_inf * 0.5f) break;
+      const size_t flat = expanded[idx].second;
+      const size_t p_slot = flat / candidate_k;
+      const size_t succ = flat % candidate_k;
+      const int32_t p_node = frontier_nodes[p_slot];
+      const int32_t tok = depth_cands[succ];
+      bool dup_sibling = false;
+      for (size_t prev = 0; prev < picked; ++prev) {
+        if (parents[start + prev] == p_node && tokens[start + prev] == tok) {
+          dup_sibling = true;
+          break;
+        }
+      }
+      if (dup_sibling) continue;
+      parents[start + picked] = p_node;
+      tokens[start + picked] = tok;
+      depths[start + picked] = static_cast<int32_t>(depth + 1);
+      scores[start + picked] = sc;
+      log_probs[start + picked] = expanded_log_probs[flat];
+      next_frontier_nodes[picked] = static_cast<int32_t>(start + picked);
+      next_frontier_cands[picked] = succ;
+      next_frontier_scores[picked] = sc;
+      next_frontier_log_probs[picked] = expanded_log_probs[flat];
+      ++picked;
+    }
+    frontier_nodes.swap(next_frontier_nodes);
+    frontier_cands.swap(next_frontier_cands);
+    frontier_scores.swap(next_frontier_scores);
+    frontier_log_probs.swap(next_frontier_log_probs);
+    if (picked == 0) break;
+    // A node never outscores its parent, so once `actual_budget` nodes score at least t, a frontier node below t can
+    // neither be selected nor have a selected descendant. Dropping it only skips work: at one depth the selection
+    // score is the path score plus a common offset, so the dropped nodes' children could not have outranked a
+    // selectable node for a beam slot.
+    for (size_t slot = 0; slot < picked; ++slot) {
+      kept_scores.push_back(frontier_scores[slot] + depth_bonus * static_cast<float>(depth + 1));
+    }
+    if (kept_scores.size() >= actual_budget) {
+      std::nth_element(kept_scores.begin(), kept_scores.begin() + static_cast<std::ptrdiff_t>(actual_budget - 1),
+                       kept_scores.end(), std::greater<float>());
+      const float threshold = kept_scores[actual_budget - 1];
+      for (size_t slot = 0; slot < picked; ++slot) {
+        if (frontier_scores[slot] + depth_bonus * static_cast<float>(depth + 1) < threshold) {
+          frontier_scores[slot] = neg_inf;
+        }
+      }
+    }
+  }
+
+  auto& order = scratch.order;
+  order.clear();
+  for (size_t node = 1; node < max_nodes; ++node) {
+    if (scores[node] > neg_inf * 0.5f && std::isfinite(scores[node])) {
+      order.push_back(node);
+    }
+  }
+  std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+    const float adj_a = scores[a] + depth_bonus * static_cast<float>(depths[a]);
+    const float adj_b = scores[b] + depth_bonus * static_cast<float>(depths[b]);
+    return adj_a > adj_b;
+  });
+  const size_t selected_count = std::min(actual_budget, order.size());
+  order.resize(selected_count);
+  std::sort(order.begin(), order.end());
+
+  auto& old_to_new = scratch.old_to_new;
+  old_to_new.assign(max_nodes, -1);
+  old_to_new[0] = 0;
+  for (size_t i = 0; i < selected_count; ++i) {
+    old_to_new[order[i]] = static_cast<int32_t>(i + 1);
+  }
+
+  out_tokens.resize(selected_count);
+  out_parent_ids.resize(selected_count + 1);
+  out_depths.resize(selected_count + 1);
+  if (out_log_probs) out_log_probs->resize(selected_count);
+  if (out_scores) out_scores->resize(selected_count);
+  out_parent_ids[0] = -1;
+  out_depths[0] = 0;
+  for (size_t i = 0; i < selected_count; ++i) {
+    const size_t old_node = order[i];
+    out_tokens[i] = tokens[old_node];
+    if (out_log_probs) (*out_log_probs)[i] = log_probs[old_node];
+    if (out_scores) (*out_scores)[i] = scores[old_node] + depth_bonus * static_cast<float>(depths[old_node]);
+    const int32_t old_parent = parents[old_node];
+    const int32_t new_parent = (old_parent >= 0 && static_cast<size_t>(old_parent) < max_nodes)
+                                   ? old_to_new[static_cast<size_t>(old_parent)]
+                                   : -1;
+    if (new_parent < 0 || static_cast<size_t>(new_parent) >= i + 1) {
+      throw std::runtime_error("UBTree proposal violated prefix closure.");
+    }
+    out_parent_ids[i + 1] = new_parent;
+    out_depths[i + 1] = depths[old_node];
+  }
+}
+
+float UbTreeExpectedTokens(std::span<const float> log_probs) noexcept {
+  float expected = 1.0f;
+  for (const float log_prob : log_probs) expected += std::exp(log_prob);
+  return expected;
+}
+
+void TrimUbTreeProposal(size_t budget, std::vector<int32_t>& tokens, std::vector<int32_t>& parent_ids,
+                        std::vector<int32_t>& depths, std::vector<float>& log_probs, std::vector<float>& scores) {
+  const size_t count = tokens.size();
+  if (budget >= count) return;
+  if (parent_ids.size() != count + 1 || depths.size() != count + 1 || log_probs.size() != count ||
+      scores.size() != count) {
+    throw std::logic_error("TrimUbTreeProposal requires BuildUbTreeProposal's per-node outputs.");
+  }
+  // Keep the `budget` best nodes as BuildUbTreeProposal would have selected them, in their original order. A node
+  // never outranks its parent (log-probabilities and a non-positive depth bonus only lower a path's score), and ties
+  // keep the earlier node, which a parent always is, so the kept set is a subtree.
+  thread_local std::vector<size_t> rank;
+  rank.resize(count);
+  std::iota(rank.begin(), rank.end(), size_t{0});
+  std::stable_sort(rank.begin(), rank.end(), [&](size_t a, size_t b) { return scores[a] > scores[b]; });
+  rank.resize(budget);
+  std::sort(rank.begin(), rank.end());
+  thread_local std::vector<int32_t> old_to_new;
+  old_to_new.assign(count + 1, -1);
+  old_to_new[0] = 0;
+  for (size_t i = 0; i < budget; ++i) {
+    old_to_new[rank[i] + 1] = static_cast<int32_t>(i + 1);
+  }
+  for (size_t i = 0; i < budget; ++i) {
+    const size_t old = rank[i];
+    const int32_t parent = old_to_new[static_cast<size_t>(parent_ids[old + 1])];
+    if (parent < 0 || static_cast<size_t>(parent) > i) {
+      throw std::logic_error("A trimmed UBTree proposal must keep every kept node's parent.");
+    }
+    tokens[i] = tokens[old];
+    parent_ids[i + 1] = parent;
+    depths[i + 1] = depths[old + 1];
+    log_probs[i] = log_probs[old];
+    scores[i] = scores[old];
+  }
+  tokens.resize(budget);
+  parent_ids.resize(budget + 1);
+  depths.resize(budget + 1);
+  log_probs.resize(budget);
+  scores.resize(budget);
+}
+
+bool IsAdaptiveUbTreeStep(const Config::Model::Dflash2& config, size_t request_count, size_t steady_verify_tokens,
+                          size_t tokens_per_request) noexcept {
+  return config.tree_budget > 0 && config.adaptive_tree_budget > 0 && request_count == 1 &&
+         steady_verify_tokens == static_cast<size_t>(config.tree_budget) + 1 &&
+         tokens_per_request == static_cast<size_t>(config.adaptive_tree_budget) + 1;
+}
+
+size_t EffectiveUbTreeDraftCap(const Config& config, size_t batch_size, int64_t committed_seq_len) {
+  const auto& df_cfg = config.model.dflash2;
+  if (df_cfg.tree_budget <= 0) {
+    return static_cast<size_t>(df_cfg.num_draft_tokens);
+  }
+  size_t cap = static_cast<size_t>(df_cfg.tree_budget);
+  if (batch_size > 1 && df_cfg.tree_budget_multibatch > 0) {
+    cap = std::min(cap, static_cast<size_t>(df_cfg.tree_budget_multibatch));
+  }
+  if (batch_size == 1 && committed_seq_len >= 16384) {
+    if (df_cfg.tree_budget_long_context > 0) {
+      cap = std::min(cap, static_cast<size_t>(df_cfg.tree_budget_long_context));
+    } else {
+      static const bool long_kv_single_tile_enabled = []() {
+        bool enabled = true;
+        GetEnv("ORTGENAI_UBTREE_LONG_KV_SINGLE_TILE", enabled);
+        return enabled;
+      }();
+      if (long_kv_single_tile_enabled) {
+        const auto& dec_cfg = config.model.decoder;
+        bool has_trellis = false;
+        for (const auto& init : dec_cfg.shared_initializers) {
+          if (init.name.find("trellis") != std::string::npos ||
+              init.data_file.find("exl3") != std::string::npos) {
+            has_trellis = true;
+            break;
+          }
+        }
+        if (has_trellis && dec_cfg.num_key_value_heads > 0 &&
+            dec_cfg.num_attention_heads >= dec_cfg.num_key_value_heads) {
+          const size_t group_size =
+              static_cast<size_t>(dec_cfg.num_attention_heads / dec_cfg.num_key_value_heads);
+          if (group_size > 0 && 64 / group_size >= 8) {
+            cap = std::min(cap, (64 / group_size) - 1);
+          }
+        }
+      }
+    }
+  }
+  return cap;
+}
+
+void SampleUbTreeProposal(const BlockDrafterLattice& lattice, int32_t anchor_token, size_t budget,
+                          size_t supertree_width, float depth_bonus,
+                          float temperature, int top_k, float top_p,
+                          std::mt19937& rng,
+                          std::vector<int32_t>& out_tokens,
+                          std::vector<int32_t>& out_parent_ids,
+                          std::vector<int32_t>& out_depths,
+                          std::vector<TargetTokenSelection>& out_distributions,
+                          float tree_temperature,
+                          float tail_temperature) {
+  const size_t candidate_k = lattice.top_k;
+  const size_t depth_count = lattice.Steps();
+  out_tokens.clear();
+  out_parent_ids.clear();
+  out_depths.clear();
+  out_distributions.clear();
+  if (candidate_k == 0 || depth_count == 0 ||
+      lattice.scores.size() != lattice.candidate_ids.size() * candidate_k || budget == 0 ||
+      !(temperature > 0.0f) || !std::isfinite(temperature)) {
+    return;
+  }
+
+  // Build the tree skeleton from the normalized selector rows.
+  BuildUbTreeProposal(lattice, anchor_token, budget, supertree_width, depth_bonus,
+                      out_tokens, out_parent_ids, out_depths, tree_temperature);
+  const size_t node_count = out_tokens.size();
+  if (node_count == 0) {
+    return;
+  }
+
+  const size_t keep_limit =
+      top_k > 0 ? std::min(candidate_k, static_cast<size_t>(top_k)) : candidate_k;
+  const bool truncate_top_p = top_p > 0.0f && top_p < 1.0f;
+  constexpr float neg_inf = -std::numeric_limits<float>::max();
+
+  std::vector<std::vector<size_t>> children_of(node_count + 1);
+  for (size_t v = 1; v <= node_count; ++v) {
+    children_of[static_cast<size_t>(out_parent_ids[v])].push_back(v);
+  }
+
+  out_distributions.assign(node_count, TargetTokenSelection{});
+  std::vector<size_t> node_cand_slot(node_count + 1, 0);
+
+  std::vector<size_t> valid;
+  std::vector<size_t> all_unique_slots;
+  std::vector<size_t> base_slots;
+  std::vector<int32_t> base_tokens;
+  std::vector<float> base_probs;
+  valid.reserve(candidate_k);
+  all_unique_slots.reserve(candidate_k);
+  base_slots.reserve(candidate_k);
+  base_tokens.reserve(candidate_k);
+  base_probs.reserve(candidate_k);
+
+  for (size_t u = 0; u <= node_count; ++u) {
+    const auto& kids = children_of[u];
+    if (kids.empty()) {
+      continue;
+    }
+    const size_t d = static_cast<size_t>(out_depths[u]);
+    const size_t prev_slot = std::min(node_cand_slot[u], candidate_k - 1);
+    if (d >= depth_count) {
+      for (size_t child_v : kids) {
+        const int32_t tok = out_tokens[child_v - 1];
+        out_distributions[child_v - 1].indices = {tok};
+        out_distributions[child_v - 1].probs = {1.0f};
+      }
+      continue;
+    }
+
+    const float* row = lattice.scores.data() + (d * candidate_k + prev_slot) * candidate_k;
+    const int32_t* candidates = lattice.candidate_ids.data() + d * candidate_k;
+
+    valid.clear();
+    for (size_t s = 0; s < candidate_k; ++s) {
+      if (std::isfinite(row[s]) && row[s] > neg_inf * 0.5f) {
+        valid.push_back(s);
+      }
+    }
+    std::stable_sort(valid.begin(), valid.end(), [row](size_t left, size_t right) {
+      return row[left] > row[right];
+    });
+
+    all_unique_slots.clear();
+    for (size_t slot : valid) {
+      const int32_t tok = candidates[slot];
+      bool seen = false;
+      for (size_t prev : all_unique_slots) {
+        if (candidates[prev] == tok) {
+          seen = true;
+          break;
+        }
+      }
+      if (!seen) {
+        all_unique_slots.push_back(slot);
+      }
+    }
+
+    base_slots.clear();
+    base_tokens.clear();
+    base_probs.clear();
+    const size_t top_n = std::min(all_unique_slots.size(), keep_limit);
+    if (top_n > 0) {
+      const float max_score = row[all_unique_slots.front()];
+      std::vector<float> unnorm(top_n, 0.0f);
+      float sum = 0.0f;
+      for (size_t i = 0; i < top_n; ++i) {
+        const float p = std::exp((row[all_unique_slots[i]] - max_score) / temperature);
+        if (std::isfinite(p) && p > 0.0f) {
+          unnorm[i] = p;
+          sum += p;
+        }
+      }
+      if (sum > 0.0f && std::isfinite(sum)) {
+        float cumulative = 0.0f;
+        float kept = 0.0f;
+        for (size_t i = 0; i < top_n; ++i) {
+          if (truncate_top_p && i > 0 && !(cumulative < top_p)) break;
+          const float probability = unnorm[i] / sum;
+          cumulative += probability;
+          if (probability > 0.0f) {
+            base_slots.push_back(all_unique_slots[i]);
+            base_tokens.push_back(candidates[all_unique_slots[i]]);
+            base_probs.push_back(probability);
+            kept += probability;
+          }
+        }
+        if (kept > 0.0f && std::isfinite(kept)) {
+          for (float& p : base_probs) {
+            p /= kept;
+          }
+        } else {
+          base_slots.clear();
+          base_tokens.clear();
+          base_probs.clear();
+        }
+      }
+    }
+
+    const size_t k = kids.size();
+    const size_t s_count = base_tokens.size();
+    if (s_count > k) {
+      // Hybrid SpecInfer: first (k - 1) children are deterministic point-mass top-(k - 1) branches
+      // (preserving zero TV loss on top modes and exact UBTree subtrees), and the k-th child is
+      // sampled stochastically from the normalized conditional tail over the remaining candidates.
+      for (size_t j = 0; j + 1 < k; ++j) {
+        const size_t child_v = kids[j];
+        const int32_t tok = base_tokens[j];
+        out_tokens[child_v - 1] = tok;
+        out_distributions[child_v - 1].indices = {tok};
+        out_distributions[child_v - 1].probs = {1.0f};
+        node_cand_slot[child_v] = base_slots[j];
+      }
+
+      const size_t tail_begin = k - 1;
+      TargetTokenSelection tail_dist;
+      tail_dist.indices.reserve(s_count - tail_begin);
+      tail_dist.probs.reserve(s_count - tail_begin);
+      // The tail is drawn at the turn's temperature times tail_temperature: base_probs[idx] is proportional to
+      // exp(score / temperature), so its power 1 / tail_temperature is proportional to the sharpened probability.
+      const float tail_exponent =
+          tail_temperature > 0.0f && std::isfinite(tail_temperature) ? 1.0f / tail_temperature : 1.0f;
+      float tail_sum = 0.0f;
+      for (size_t idx = tail_begin; idx < s_count; ++idx) {
+        const float p = tail_exponent == 1.0f ? base_probs[idx]
+                                              : std::pow(base_probs[idx] / base_probs[tail_begin], tail_exponent);
+        tail_dist.indices.push_back(base_tokens[idx]);
+        tail_dist.probs.push_back(p);
+        tail_sum += p;
+      }
+      const size_t last_v = kids[k - 1];
+      if (tail_sum > 0.0f && std::isfinite(tail_sum)) {
+        for (float& p : tail_dist.probs) {
+          p /= tail_sum;
+        }
+        std::discrete_distribution<size_t> draw(tail_dist.probs.begin(), tail_dist.probs.end());
+        const size_t drawn = draw(rng);
+        const size_t chosen_idx = tail_begin + drawn;
+        out_tokens[last_v - 1] = base_tokens[chosen_idx];
+        out_distributions[last_v - 1] = std::move(tail_dist);
+        node_cand_slot[last_v] = base_slots[chosen_idx];
+      } else {
+        const int32_t tok = base_tokens[tail_begin];
+        out_tokens[last_v - 1] = tok;
+        out_distributions[last_v - 1].indices = {tok};
+        out_distributions[last_v - 1].probs = {1.0f};
+        node_cand_slot[last_v] = base_slots[tail_begin];
+      }
+    } else {
+      // Support size <= k: cover every active base candidate deterministically, then fill any
+      // remaining sibling slots with the next distinct candidates from the row.
+      size_t assigned = 0;
+      for (; assigned < s_count && assigned < k; ++assigned) {
+        const size_t child_v = kids[assigned];
+        const int32_t tok = base_tokens[assigned];
+        out_tokens[child_v - 1] = tok;
+        out_distributions[child_v - 1].indices = {tok};
+        out_distributions[child_v - 1].probs = {1.0f};
+        node_cand_slot[child_v] = base_slots[assigned];
+      }
+      size_t extra_cursor = 0;
+      for (; assigned < k; ++assigned) {
+        const size_t child_v = kids[assigned];
+        size_t chosen_slot = 0;
+        int32_t chosen_tok = out_tokens[child_v - 1];
+        while (extra_cursor < all_unique_slots.size()) {
+          const size_t cand_slot = all_unique_slots[extra_cursor++];
+          const int32_t cand_tok = candidates[cand_slot];
+          bool already_used = false;
+          for (size_t prev_j = 0; prev_j < assigned; ++prev_j) {
+            if (out_tokens[kids[prev_j] - 1] == cand_tok) {
+              already_used = true;
+              break;
+            }
+          }
+          if (!already_used) {
+            chosen_slot = cand_slot;
+            chosen_tok = cand_tok;
+            break;
+          }
+        }
+        out_tokens[child_v - 1] = chosen_tok;
+        out_distributions[child_v - 1].indices = {chosen_tok};
+        out_distributions[child_v - 1].probs = {1.0f};
+        node_cand_slot[child_v] = chosen_slot;
+      }
+    }
+  }
+}
+
 size_t BlockDrafterDraftWidth(size_t capability_limit, size_t configured_limit,
                               size_t sequence_length_after_step, size_t sequence_limit,
                               size_t remaining_turn_tokens_after_step) {
@@ -311,7 +865,7 @@ std::unique_ptr<Config> CreateBlockDrafterConfig(const Config& config) {
                                  ? "model.dspark.num_draft_tokens must be block_size."
                                  : "model.dflash2.num_draft_tokens must be block_size - 1.");
   }
-  if (!dflash2.is_dspark && dflash2.sliding_window < 0) {
+  if (!dflash2.is_dspark && !dflash2.is_ubtree && dflash2.sliding_window < 0) {
     throw std::runtime_error("model.dflash2.sliding_window must be non-negative.");
   }
   // Every non-anchor query row feeds this id straight into the drafter's embedding lookup, so an
@@ -585,6 +1139,9 @@ BlockDrafter::CacheDescription BlockDrafter::DescribeCache(const Config& config)
   if (drafter.is_dspark) {
     description.unsupported_prefix_reason =
         "Prefix caching does not yet support an Engine-hosted DSpark drafter.";
+  } else if (drafter.is_ubtree) {
+    description.unsupported_prefix_reason =
+        "Prefix caching does not yet support an Engine-hosted UBTree drafter.";
   } else if (drafter.sliding_window < 0) {
     description.unsupported_prefix_reason = "Block-drafter prefix caching requires a non-negative sliding window.";
   } else {
@@ -1800,6 +2357,21 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
     run_options_->AddConfigEntry("disable_synchronize_execution_providers", async_run ? "1" : "0");
   }
 
+  // Not fetching the selector outputs does not prune their producers: ORT builds without training
+  // support execute the whole graph regardless of the requested fetches, so the LM head and
+  // selector still run on intermediate prefill chunks. The saving here is the skipped output copy
+  // and, for UBTree on CUDA, the append-only attention metadata sentinel below. Use these only
+  // in eager runs: a dummy prefill block can share a graph key with a real proposal of the same
+  // shape, and PagedAttention reads the sentinel on the host at capture time.
+  static const bool prune_prefill_outputs = []() {
+    bool enabled = true;
+    GetEnv("ORTGENAI_BLOCK_DRAFTER_PRUNE_PREFILL", enabled);
+    return enabled;
+  }();
+  const bool omit_draft_outputs =
+      prune_prefill_outputs && !capture && !drafts_wanted && !fixed_graph_step && !device_selection &&
+      !caches_.empty();
+
   {
     // A captured step bakes these bounds into its launch dimensions and never re-runs the host code
     // that read them, so they must bound the whole bucket rather than this step. The kernel re-reads
@@ -1825,7 +2397,12 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
     auto cpu = span.CpuSpan();
     cpu[0] = values.max_query_len_bound;
     cpu[1] = values.max_kv_len_bound;
-    cpu[2] = values.max_kv_len_lower_bound;
+    // On intermediate UBTree prefill chunks (!drafts_wanted), context hidden states across all 5
+    // drafter layers come directly from aux_hidden_states (never reading PagedAttention output 0),
+    // so CUDA PagedAttention only needs to normalize/rotate and append K/V into the paged cache.
+    cpu[2] = (omit_draft_outputs && config_.is_ubtree && device->GetType() == DeviceType::CUDA)
+                 ? int32_t{-2}
+                 : values.max_kv_len_lower_bound;
   }
 
   std::vector<const char*> input_names{
@@ -1853,9 +2430,16 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
     input_names.push_back(config_.inputs.anchor_row_index.c_str());
     inputs.push_back(anchor_row_index->GetOrtTensor());
   }
-  std::vector<const char*> output_names{config_.outputs.candidate_ids.c_str(),
-                                        config_.outputs.scores.c_str()};
-  std::vector<OrtValue*> outputs{candidate_ids.GetOrtTensor(), scores.GetOrtTensor()};
+  std::vector<const char*> output_names;
+  std::vector<OrtValue*> outputs;
+  output_names.reserve(caches_.size() + 2);
+  outputs.reserve(caches_.size() + 2);
+  if (!omit_draft_outputs) {
+    output_names.push_back(config_.outputs.candidate_ids.c_str());
+    output_names.push_back(config_.outputs.scores.c_str());
+    outputs.push_back(candidate_ids.GetOrtTensor());
+    outputs.push_back(scores.GetOrtTensor());
+  }
   for (size_t i = 0; i < caches_.size(); ++i) {
     input_names.push_back(cache_input_names_[i].c_str());
     inputs.push_back(caches_[i]->GetOrtTensor());

@@ -201,6 +201,7 @@ struct Engine : std::enable_shared_from_this<Engine>,
    * @return Zero when this Engine cannot verify and roll back draft tokens.
    */
   size_t MaxDraftTokensPerStep() const;
+  size_t MaxDraftTreeTokensPerStep() const;
 
   /**
    * @brief Returns cumulative speculative-decoding work and acceptance statistics.
@@ -382,6 +383,15 @@ struct Engine : std::enable_shared_from_this<Engine>,
   std::vector<std::vector<TargetTokenSelection>> dflash2_draft_distributions_;
   std::vector<Dflash2Lattice> dflash2_lattices_;
   std::vector<size_t> dflash2_draft_widths_;
+  // Adaptive UBTree size (Config::Model::Dflash2::adaptive_tree_budget): ORTGENAI_UBTREE_ADAPTIVE=0 disables it, and
+  // ORTGENAI_UBTREE_ADAPTIVE_MARGIN overrides the margin by which the full tree must out-earn its cost.
+  bool dflash2_adaptive_tree_enabled_{true};
+  float dflash2_adaptive_tree_margin_{1.25f};
+  std::vector<float> dflash2_tree_log_probs_;
+  std::vector<float> dflash2_tree_scores_;
+  struct Dflash2TrimmedTree {
+    std::vector<int32_t> tokens, parent_ids, depths;
+  } dflash2_tree_trimmed_;
   std::vector<std::pair<Request*, std::mt19937>> dflash2_rng_checkpoints_;
   size_t dflash2_consecutive_failures_{};
   bool dflash2_disabled_{};

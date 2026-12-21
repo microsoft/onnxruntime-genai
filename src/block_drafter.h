@@ -81,6 +81,46 @@ void BlockDrafterSampleLatticePath(const BlockDrafterLattice& lattice, size_t st
                                    std::vector<int32_t>& tokens,
                                    std::vector<TargetTokenSelection>& distributions);
 
+// Edge scores are divided by `temperature` before each predecessor's log-softmax ranks the paths; a temperature above
+// 1 flattens the drafter's confidence and spends more of the budget on siblings near the root. `out_log_probs`, when
+// given, receives each draft's cumulative log-probability at temperature 1, and `out_scores` the score that selected
+// it, in the order of `out_tokens`.
+void BuildUbTreeProposal(const BlockDrafterLattice& lattice, int32_t anchor_token, size_t budget,
+                         size_t supertree_width, float depth_bonus,
+                         std::vector<int32_t>& out_tokens,
+                         std::vector<int32_t>& out_parent_ids,
+                         std::vector<int32_t>& out_depths,
+                         float temperature = 1.0f,
+                         std::vector<float>* out_log_probs = nullptr,
+                         std::vector<float>* out_scores = nullptr);
+
+// One plus the summed path probabilities of a tree's drafts (BuildUbTreeProposal's out_log_probs): the tokens a
+// verification round is expected to yield if the drafter's probabilities are calibrated.
+float UbTreeExpectedTokens(std::span<const float> log_probs) noexcept;
+
+// Cuts a BuildUbTreeProposal tree, with its out_log_probs and out_scores, to the `budget` nodes the builder would have
+// selected for that budget.
+void TrimUbTreeProposal(size_t budget, std::vector<int32_t>& tokens, std::vector<int32_t>& parent_ids,
+                        std::vector<int32_t>& depths, std::vector<float>& log_probs, std::vector<float>& scores);
+
+size_t EffectiveUbTreeDraftCap(const Config& config, size_t batch_size, int64_t committed_seq_len);
+
+// Whether a step of `tokens_per_request` rows is the smaller tree of an adaptive UBTree (adaptive_tree_budget) whose
+// full tree takes `steady_verify_tokens` rows; such steps replay a captured graph like the full ones.
+bool IsAdaptiveUbTreeStep(const Config::Model::Dflash2& config, size_t request_count, size_t steady_verify_tokens,
+                          size_t tokens_per_request) noexcept;
+
+void SampleUbTreeProposal(const BlockDrafterLattice& lattice, int32_t anchor_token, size_t budget,
+                          size_t supertree_width, float depth_bonus,
+                          float temperature, int top_k, float top_p,
+                          std::mt19937& rng,
+                          std::vector<int32_t>& out_tokens,
+                          std::vector<int32_t>& out_parent_ids,
+                          std::vector<int32_t>& out_depths,
+                          std::vector<TargetTokenSelection>& out_distributions,
+                          float tree_temperature = 1.0f,
+                          float tail_temperature = 1.0f);
+
 /**
  * @brief Hosts a DFlash 2 or DSpark block-drafter ONNX session.
  */
@@ -169,7 +209,10 @@ struct BlockDrafter {
   static size_t EmbeddingReservedBytes(size_t max_batch_size, size_t query_block_size,
                                        size_t hidden_size, ONNXTensorElementDataType type);
 
-  size_t NumDraftTokens() const { return static_cast<size_t>(config_.num_draft_tokens); }
+  size_t NumDraftTokens() const {
+    return config_.tree_budget > 0 ? static_cast<size_t>(config_.tree_budget)
+                                   : static_cast<size_t>(config_.num_draft_tokens);
+  }
   size_t AuxHiddenSize() const { return aux_hidden_size_; }
   ONNXTensorElementDataType AuxType() const { return aux_type_; }
   void SetFreshStagingMirrors(bool fresh) noexcept { staging_.SetFreshMirrorPerUpload(fresh); }
@@ -177,7 +220,9 @@ struct BlockDrafter {
   size_t ContextWindow() const noexcept { return context_window_; }
   // Window from which a new or released request may join at a non-zero position; 0 when every
   // request must ingest its context from position 0 (full-attention and DSpark drafters).
-  size_t RejoinContextWindow() const noexcept { return config_.is_dspark ? 0 : context_window_; }
+  size_t RejoinContextWindow() const noexcept {
+    return (config_.is_dspark || config_.is_ubtree) ? 0 : context_window_;
+  }
 
   static size_t PrefixCheckpointBytes(const Config& config, size_t paged_block_size,
                                       ONNXTensorElementDataType cache_type,

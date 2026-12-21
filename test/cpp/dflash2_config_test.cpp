@@ -23,6 +23,7 @@
 
 #include <gtest/gtest.h>
 
+#include "decoding/speculative_sampling.h"
 #include "dflash2_drafter.h"
 #include "engine/cache_manager.h"
 #include "engine/engine.h"
@@ -1166,6 +1167,13 @@ TEST(Dflash2ConfigTest, RejectsDifferentBlockDrafterAliasInOverlay) {
   config = OgaConfig::Create(WriteIncompleteBlockDrafterConfig().string().c_str());
   EXPECT_THROW(config->Overlay(R"({"model":{"dspark":{"filename":"dspark.onnx"}}})"),
                std::runtime_error);
+}
+
+TEST(Dflash2ConfigTest, AllowsCanonicalDflash2OverlayForUbTree) {
+  const auto root = WriteDsparkConfig("ubtree");
+  const Config config(fs::path{root.string()}, R"({"model":{"dflash2":{"selector_top_k":3}}})");
+  EXPECT_TRUE(config.model.dflash2.is_ubtree);
+  EXPECT_EQ(config.model.dflash2.selector_top_k, 3);
 }
 
 TEST(Dflash2ConfigTest, ProjectsDrafterWithoutTargetState) {
@@ -4080,6 +4088,529 @@ TEST(Dflash2ConfigTest, ProposalsKeepEveryDraftUnlessTheFeedOptsIntoAdaptiveWidt
     // Uniform scores give each step 1/8 confidence, so an opted-in proposal shrinks to two drafts.
     EXPECT_EQ(drafts[0].size(), adaptive ? 2u : 7u);
   }
+}
+
+TEST(Dflash2ConfigTest, UBTreeConfigAliasParsesTreeFieldsAndWarnsAgainstTreeBudget) {
+  Config config;
+  OverlayConfig(config, R"({
+    "model": {
+      "decoder": {
+        "inputs": {"tree_parent_ids": "tree_parent_ids"}
+      },
+      "ubtree": {
+        "filename": "ubtree.onnx",
+        "num_hidden_layers": 5,
+        "num_key_value_heads": 4,
+        "head_size": 256,
+        "block_size": 16,
+        "num_draft_tokens": 15,
+        "selector_top_k": 64,
+        "mask_token_id": 248319,
+        "sliding_window": -1,
+        "tree_budget": 15,
+        "tree_budget_multibatch": 7,
+        "supertree_width": 12,
+        "tree_depth_bonus": -0.05
+      }
+    },
+    "speculative": {"max_draft_tokens": 15}
+  })");
+
+  EXPECT_TRUE(config.model.dflash2.is_ubtree);
+  EXPECT_EQ(config.model.dflash2.filename, "ubtree.onnx");
+  EXPECT_EQ(config.model.dflash2.tree_budget, 15);
+  EXPECT_EQ(config.model.dflash2.tree_budget_multibatch, 7);
+  EXPECT_EQ(config.model.dflash2.supertree_width, 12);
+  EXPECT_NEAR(config.model.dflash2.tree_depth_bonus, -0.05f, 1e-6f);
+  EXPECT_EQ(config.model.decoder.inputs.tree_parent_ids, "tree_parent_ids");
+  EXPECT_EQ(CapturedDraftWidthWarnings(config), "");
+
+  config.speculative.max_draft_tokens = 31;
+  EXPECT_NE(CapturedDraftWidthWarnings(config).find("model.ubtree.tree_budget"),
+            std::string::npos);
+
+  Config conflict_cfg;
+  EXPECT_THROW(OverlayConfig(conflict_cfg, R"({
+    "model": {
+      "dflash2": {"filename": "a.onnx"},
+      "ubtree": {"filename": "b.onnx"}
+    }
+  })"),
+               std::runtime_error);
+
+  Config range_cfg;
+  EXPECT_THROW(OverlayConfig(range_cfg, R"({
+    "model": {
+      "ubtree": {"tree_budget": 32}
+    }
+  })"),
+               std::runtime_error);
+  EXPECT_THROW(OverlayConfig(range_cfg, R"({
+    "model": {
+      "ubtree": {"tree_budget_long_context": 32}
+    }
+  })"),
+               std::runtime_error);
+  EXPECT_NO_THROW(OverlayConfig(range_cfg, R"({
+    "model": {
+      "ubtree": {"tree_budget": 15, "tree_budget_long_context": 9}
+    }
+  })"));
+  EXPECT_EQ(range_cfg.model.dflash2.tree_budget_long_context, 9);
+
+  // is_ubtree resolves after the section regardless of key order, and contradictions are rejected.
+  for (const char* json : {R"({"model": {"dflash2": {"tree_budget": 7, "is_ubtree": false}}})",
+                           R"({"model": {"dflash2": {"is_ubtree": false, "tree_budget": 7}}})",
+                           R"({"model": {"ubtree": {"is_ubtree": false}}})"}) {
+    Config order_cfg;
+    EXPECT_THROW(OverlayConfig(order_cfg, json), std::runtime_error) << json;
+  }
+  for (const char* json : {R"({"model": {"dflash2": {"tree_budget": 7, "is_ubtree": true}}})",
+                           R"({"model": {"dflash2": {"is_ubtree": true, "tree_budget": 7}}})"}) {
+    Config order_cfg;
+    OverlayConfig(order_cfg, json);
+    EXPECT_TRUE(order_cfg.model.dflash2.is_ubtree) << json;
+  }
+  Config linear_cfg;
+  OverlayConfig(linear_cfg, R"({"model": {"dflash2": {"is_ubtree": false}}})");
+  EXPECT_FALSE(linear_cfg.model.dflash2.is_ubtree);
+
+  // Tree verification has no independent-proposal path.
+  Config independent_cfg;
+  EXPECT_THROW(OverlayConfig(independent_cfg, R"({
+    "model": {"ubtree": {"tree_budget": 7, "sampled_proposal": "independent"}}
+  })"),
+               std::runtime_error);
+
+  // Only engine-hosted drafters use the wider draft bound; n-gram keeps its own limit of 16.
+  Config ngram_cfg;
+  EXPECT_THROW(OverlayConfig(ngram_cfg, R"({"speculative": {"ngram_size": 3, "max_draft_tokens": 20}})"),
+               std::runtime_error);
+  EXPECT_NO_THROW(OverlayConfig(ngram_cfg, R"({"speculative": {"ngram_size": 3, "max_draft_tokens": 16}})"));
+  Config hosted_cfg;
+  EXPECT_NO_THROW(OverlayConfig(hosted_cfg, R"({"speculative": {"max_draft_tokens": 20}})"));
+
+  // tree_budget_multibatch caps the base budget instead of replacing it.
+  Config multibatch_cfg;
+  OverlayConfig(multibatch_cfg, R"({"model": {"ubtree": {"tree_budget": 5, "tree_budget_multibatch": 7}}})");
+  EXPECT_EQ(EffectiveUbTreeDraftCap(multibatch_cfg, /*batch_size=*/4, /*committed_seq_len=*/64), 5u);
+  EXPECT_EQ(EffectiveUbTreeDraftCap(multibatch_cfg, /*batch_size=*/1, /*committed_seq_len=*/64), 5u);
+
+  Config trellis_cfg;
+  OverlayConfig(trellis_cfg, R"({
+    "model": {
+      "decoder": {
+        "num_attention_heads": 24,
+        "num_key_value_heads": 4,
+        "shared_initializers": [{"name": "lm_head.trellis", "data_file": "model_exl3.safetensors", "offset": "0", "length": "16", "data_type": 2, "shape": [4, 4]}]
+      },
+      "ubtree": {"tree_budget": 15, "tree_budget_multibatch": 7}
+    }
+  })");
+  EXPECT_EQ(EffectiveUbTreeDraftCap(trellis_cfg, /*batch_size=*/1, /*committed_seq_len=*/8192), 15u);
+  EXPECT_EQ(EffectiveUbTreeDraftCap(trellis_cfg, /*batch_size=*/1, /*committed_seq_len=*/16384), 9u);
+  EXPECT_EQ(EffectiveUbTreeDraftCap(trellis_cfg, /*batch_size=*/4, /*committed_seq_len=*/32768), 7u);
+
+  Config int4_cfg;
+  OverlayConfig(int4_cfg, R"({
+    "model": {
+      "decoder": {
+        "num_attention_heads": 24,
+        "num_key_value_heads": 4,
+        "shared_initializers": [{"name": "lm_head.MatMul.weight_Q4", "data_file": "model.onnx.data", "offset": "0", "length": "16", "data_type": 2, "shape": [4, 4]}]
+      },
+      "ubtree": {"tree_budget": 15}
+    }
+  })");
+  EXPECT_EQ(EffectiveUbTreeDraftCap(int4_cfg, /*batch_size=*/1, /*committed_seq_len=*/32768), 15u);
+}
+
+TEST(Dflash2ConfigTest, BuildUbTreeProposalConstructsValidTopologicalTree) {
+  BlockDrafterLattice lattice;
+  lattice.top_k = 4;
+  // Depth 0: candidates {100, 101, 102, 103}; Depth 1: {200, 201, 202, 203}; Depth 2: {300, 301, 302, 303}
+  lattice.candidate_ids = {
+      100,
+      101,
+      102,
+      103,
+      200,
+      201,
+      202,
+      203,
+      300,
+      301,
+      302,
+      303,
+  };
+  lattice.scores.assign(lattice.Steps() * lattice.top_k * lattice.top_k, std::log(0.25f));
+  const auto set_row = [&](size_t depth, size_t parent, const std::array<float, 4>& probabilities) {
+    std::transform(probabilities.begin(), probabilities.end(),
+                   lattice.scores.begin() + (depth * 4 + parent) * 4,
+                   [](float probability) { return std::log(probability); });
+  };
+  set_row(0, 0, {0.60f, 0.30f, 0.07f, 0.03f});
+  set_row(1, 0, {0.80f, 0.12f, 0.04f, 0.04f});
+  set_row(1, 1, {0.05f, 0.05f, 0.85f, 0.05f});
+  set_row(2, 0, {0.90f, 0.04f, 0.03f, 0.03f});
+
+  std::vector<int32_t> draft_tokens;
+  std::vector<int32_t> parent_ids;
+  std::vector<int32_t> depths;
+  BuildUbTreeProposal(lattice, /*anchor_token=*/42, /*max_draft_nodes=*/5,
+                      /*supertree_width=*/3, /*depth_bonus=*/0.0f,
+                      draft_tokens, parent_ids, depths);
+
+  ASSERT_EQ(draft_tokens.size(), 5u);
+  ASSERT_EQ(parent_ids.size(), 6u);
+  ASSERT_EQ(depths.size(), 6u);
+  EXPECT_EQ(parent_ids[0], -1);
+  EXPECT_EQ(depths[0], 0);
+
+  // Verify topological parent ordering (0 <= parent[u] < u), depth consistency, and distinct sibling tokens.
+  for (size_t u = 1; u < parent_ids.size(); ++u) {
+    ASSERT_GE(parent_ids[u], 0);
+    ASSERT_LT(static_cast<size_t>(parent_ids[u]), u);
+    EXPECT_EQ(depths[u], depths[static_cast<size_t>(parent_ids[u])] + 1);
+    for (size_t v = u + 1; v < parent_ids.size(); ++v) {
+      if (parent_ids[v] == parent_ids[u]) {
+        EXPECT_NE(draft_tokens[v - 1], draft_tokens[u - 1]);
+      }
+    }
+  }
+  // Select the highest joint probabilities: 100 (.60), 200 (.48), 300 (.432), 101 (.30), 202 (.255).
+  const std::vector<int32_t> expected_sorted_drafts{100, 101, 200, 202, 300};
+  std::vector<int32_t> sorted_drafts = draft_tokens;
+  std::sort(sorted_drafts.begin(), sorted_drafts.end());
+  EXPECT_EQ(sorted_drafts, expected_sorted_drafts);
+
+  // Verify NaN/Inf resilience, duplicate sibling deduplication, and positive-score prefix closure.
+  BlockDrafterLattice edge_lattice;
+  edge_lattice.top_k = 4;
+  edge_lattice.candidate_ids = {7, 7, 8, 9, 20, 21, 22, 23};
+  edge_lattice.scores.assign(2 * 16, std::numeric_limits<float>::quiet_NaN());
+  edge_lattice.scores[0 * 16 + 0 * 4 + 0] = -0.1f;
+  edge_lattice.scores[0 * 16 + 0 * 4 + 1] = -0.2f;  // duplicate token 7 under root 0
+  edge_lattice.scores[0 * 16 + 0 * 4 + 2] = -0.5f;  // token 8
+  edge_lattice.scores[1 * 16 + 2 * 4 + 0] = 1e-5f;  // slight positive fast-math log_softmax noise
+  std::vector<int32_t> edge_tokens, edge_parents, edge_depths;
+  EXPECT_NO_THROW(BuildUbTreeProposal(edge_lattice, 1, /*budget=*/2, /*supertree_width=*/4, 0.0f,
+                                      edge_tokens, edge_parents, edge_depths));
+  ASSERT_EQ(edge_tokens.size(), 2u);
+  EXPECT_NE(edge_tokens[0], edge_tokens[1]);
+}
+
+TEST(Dflash2ConfigTest, BuildUbTreeProposalNormalizesRawSelectorLogits) {
+  const BlockDrafterLattice lattice{
+      2,
+      {10, 11, 20, 21},
+      {1.0f, 1.25f, 0.0f, 0.0f,
+       100.0f, 91.0f, 1.0f, 1.0f},
+  };
+  std::vector<int32_t> tokens, parents, depths;
+  BuildUbTreeProposal(lattice, 42, /*budget=*/1, /*supertree_width=*/2, 0.0f, tokens, parents, depths);
+  EXPECT_EQ(tokens, (std::vector<int32_t>{11}));
+
+  // Token 20 under 10 has ~0.438 joint probability, more than either child under 11 (~0.281).
+  BuildUbTreeProposal(lattice, 42, /*budget=*/3, /*supertree_width=*/2, 0.0f, tokens, parents, depths);
+  EXPECT_EQ(tokens, (std::vector<int32_t>{11, 10, 20}));
+  EXPECT_EQ(parents, (std::vector<int32_t>{-1, 0, 0, 2}));
+  EXPECT_EQ(depths, (std::vector<int32_t>{0, 1, 1, 2}));
+}
+
+TEST(Dflash2ConfigTest, UbTreeTemperatureWidensTheTreeAndReportsPathProbabilities) {
+  // Depth 0 prefers 10 (logit 3) over 11 (logit 0); each depth-1 row is peaked on candidate 20.
+  const BlockDrafterLattice lattice{
+      2,
+      {10, 11, 20, 21},
+      {3.0f, 0.0f, 0.0f, 0.0f,
+       2.0f, 0.0f, 2.0f, 0.0f},
+  };
+  std::vector<int32_t> tokens, parents, depths;
+  std::vector<float> log_probs, scores;
+  // At temperature 1 both continuations of 10 (p = 0.953 * 0.881 = 0.839 and 0.953 * 0.119 = 0.113) outrank the
+  // sibling 11 (p = 0.047).
+  BuildUbTreeProposal(lattice, 42, /*budget=*/3, /*supertree_width=*/2, 0.0f, tokens, parents, depths, 1.0f,
+                      &log_probs, &scores);
+  EXPECT_EQ(tokens, (std::vector<int32_t>{10, 20, 21}));
+  EXPECT_EQ(parents, (std::vector<int32_t>{-1, 0, 1, 1}));
+  // At temperature 4 the sibling (1 / (exp(0.75) + 1) = 0.32) outranks 10 -> 21 (0.68 * 0.38 = 0.26).
+  BuildUbTreeProposal(lattice, 42, /*budget=*/3, /*supertree_width=*/2, 0.0f, tokens, parents, depths, 4.0f,
+                      &log_probs, &scores);
+  EXPECT_EQ(tokens, (std::vector<int32_t>{10, 11, 20}));
+  EXPECT_EQ(parents, (std::vector<int32_t>{-1, 0, 0, 1}));
+  // The reported log-probabilities stay at temperature 1, whatever ranked the paths; scores never rise to a child.
+  ASSERT_EQ(log_probs.size(), 3u);
+  const double p10 = 1.0 / (1.0 + std::exp(-3.0));
+  const double p20 = 1.0 / (1.0 + std::exp(-2.0));
+  EXPECT_NEAR(std::exp(log_probs[0]), p10, 1e-5);
+  EXPECT_NEAR(std::exp(log_probs[1]), 1.0 - p10, 1e-5);
+  EXPECT_NEAR(std::exp(log_probs[2]), p10 * p20, 1e-5);
+  ASSERT_EQ(scores.size(), 3u);
+  EXPECT_GE(scores[0], scores[2]);
+}
+
+TEST(Dflash2ConfigTest, WideUbTreeBeamSelectsTheBestFirstTree) {
+  // With a beam as wide as the budget, no path the budget selects can fall out of the beam, so the selection is the
+  // budget's best nodes over all lattice paths, which a best-first search finds directly. The builder drops beam paths
+  // that the budget's nodes already outscore, so this also checks that dropping them never changes the tree.
+  std::mt19937 rng(5);
+  std::normal_distribution<float> normal(0.0f, 2.0f);
+  for (int trial = 0; trial < 300; ++trial) {
+    const size_t top_k = 2 + static_cast<size_t>(trial % 15);
+    const size_t steps = 1 + static_cast<size_t>(trial % 6);
+    const size_t budget = 1 + static_cast<size_t>(trial % 7) % top_k;
+    BlockDrafterLattice lattice;
+    lattice.top_k = top_k;
+    lattice.candidate_ids.resize(steps * top_k);
+    lattice.scores.resize(steps * top_k * top_k);
+    for (size_t i = 0; i < lattice.candidate_ids.size(); ++i) lattice.candidate_ids[i] = static_cast<int32_t>(i);
+    for (float& score : lattice.scores) score = normal(rng);
+    std::vector<int32_t> tokens, parents, depths;
+    BuildUbTreeProposal(lattice, 1, budget, /*supertree_width=*/budget, 0.0f, tokens, parents, depths);
+
+    // Best-first reference: expand the open path of highest log-probability, `budget` times.
+    struct Path {
+      float log_prob;
+      std::vector<size_t> slots;  // candidate slot per depth
+    };
+    std::vector<Path> open{{0.0f, {}}};
+    std::vector<std::vector<int32_t>> expected;
+    std::vector<Path> chosen;
+    while (expected.size() < budget) {
+      // Children of every chosen path and of the root, not yet chosen.
+      std::vector<Path> frontier;
+      std::vector<Path> parents_to_expand{{0.0f, {}}};
+      parents_to_expand.insert(parents_to_expand.end(), chosen.begin(), chosen.end());
+      for (const Path& parent : parents_to_expand) {
+        const size_t depth = parent.slots.size();
+        if (depth >= steps) continue;
+        const size_t prev = depth == 0 ? 0 : parent.slots.back();
+        const float* row = lattice.scores.data() + (depth * top_k + prev) * top_k;
+        const float max_v = *std::max_element(row, row + top_k);
+        float sum = 0.0f;
+        for (size_t c = 0; c < top_k; ++c) sum += std::exp(row[c] - max_v);
+        for (size_t c = 0; c < top_k; ++c) {
+          Path child{parent.log_prob + (row[c] - max_v) - std::log(sum), parent.slots};
+          child.slots.push_back(c);
+          const bool taken = std::any_of(chosen.begin(), chosen.end(),
+                                         [&](const Path& p) { return p.slots == child.slots; });
+          if (!taken) frontier.push_back(std::move(child));
+        }
+      }
+      if (frontier.empty()) break;
+      const auto best = std::max_element(frontier.begin(), frontier.end(),
+                                         [](const Path& a, const Path& b) { return a.log_prob < b.log_prob; });
+      chosen.push_back(*best);
+      std::vector<int32_t> path_tokens;
+      for (size_t d = 0; d < best->slots.size(); ++d) {
+        path_tokens.push_back(lattice.candidate_ids[d * top_k + best->slots[d]]);
+      }
+      expected.push_back(std::move(path_tokens));
+    }
+    std::vector<std::vector<int32_t>> actual;
+    for (size_t node = 1; node <= tokens.size(); ++node) {
+      std::vector<int32_t> path_tokens;
+      for (int32_t cur = static_cast<int32_t>(node); cur > 0; cur = parents[static_cast<size_t>(cur)]) {
+        path_tokens.insert(path_tokens.begin(), tokens[static_cast<size_t>(cur) - 1]);
+      }
+      actual.push_back(std::move(path_tokens));
+    }
+    std::sort(expected.begin(), expected.end());
+    std::sort(actual.begin(), actual.end());
+    EXPECT_EQ(actual, expected) << "trial " << trial;
+  }
+}
+
+TEST(Dflash2ConfigTest, SampledUbTreeTailTemperatureSharpensTheTailDistribution) {
+  // One depth whose row ranks 10 > 11 > 12 > 13; a 2-node budget gives the root two children: the first is the
+  // deterministic top candidate and the second is drawn from the tail {11, 12, 13}.
+  const BlockDrafterLattice lattice{
+      4,
+      {10, 11, 12, 13},
+      {3.0f, 2.0f, 1.0f, 0.0f,
+       0.0f, 0.0f, 0.0f, 0.0f,
+       0.0f, 0.0f, 0.0f, 0.0f,
+       0.0f, 0.0f, 0.0f, 0.0f},
+  };
+  const auto tail_of = [&](float tail_temperature) {
+    std::mt19937 rng(3);
+    std::vector<int32_t> tokens, parents, depths;
+    std::vector<TargetTokenSelection> distributions;
+    SampleUbTreeProposal(lattice, 1, /*budget=*/2, /*supertree_width=*/4, 0.0f, /*temperature=*/1.0f,
+                         /*top_k=*/0, /*top_p=*/1.0f, rng, tokens, parents, depths, distributions, 1.0f,
+                         tail_temperature);
+    EXPECT_EQ(parents, (std::vector<int32_t>{-1, 0, 0}));
+    return distributions.at(1);
+  };
+  const auto plain = tail_of(1.0f);
+  const auto sharp = tail_of(0.5f);
+  ASSERT_EQ(plain.indices, (std::vector<int32_t>{11, 12, 13}));
+  ASSERT_EQ(sharp.indices, plain.indices);
+  // At tail temperature 0.5 each tail probability is proportional to the square of the plain one.
+  float sum = 0.0f;
+  for (float p : plain.probs) sum += p * p;
+  for (size_t i = 0; i < plain.probs.size(); ++i) {
+    EXPECT_NEAR(sharp.probs[i], plain.probs[i] * plain.probs[i] / sum, 1e-6f);
+  }
+}
+
+TEST(Dflash2ConfigTest, ParsesUbTreeTemperatures) {
+  Config config;
+  OverlayConfig(config, R"({"model": {"ubtree": {"tree_temperature": 1.5, "tree_tail_temperature": 0.5}}})");
+  EXPECT_FLOAT_EQ(config.model.dflash2.tree_temperature, 1.5f);
+  EXPECT_FLOAT_EQ(config.model.dflash2.tree_tail_temperature, 0.5f);
+  Config bad;
+  EXPECT_THROW(OverlayConfig(bad, R"({"model": {"ubtree": {"tree_tail_temperature": 0}}})"), std::runtime_error);
+}
+
+TEST(Dflash2ConfigTest, TrimmedUbTreeEqualsTheTreeBuiltForTheSmallerBudget) {
+  std::mt19937 rng(11);
+  std::normal_distribution<float> normal(0.0f, 2.0f);
+  for (int trial = 0; trial < 200; ++trial) {
+    const size_t top_k = 4 + static_cast<size_t>(trial % 13);
+    const size_t steps = 1 + static_cast<size_t>(trial % 15);
+    BlockDrafterLattice lattice;
+    lattice.top_k = top_k;
+    lattice.candidate_ids.resize(steps * top_k);
+    lattice.scores.resize(steps * top_k * top_k);
+    for (size_t i = 0; i < lattice.candidate_ids.size(); ++i) lattice.candidate_ids[i] = static_cast<int32_t>(i);
+    for (float& score : lattice.scores) score = normal(rng);
+    const float temperature = trial % 2 == 0 ? 1.0f : 1.5f;
+    const float depth_bonus = trial % 3 == 0 ? -0.1f : 0.0f;
+    std::vector<int32_t> tokens, parents, depths;
+    std::vector<float> log_probs, scores;
+    BuildUbTreeProposal(lattice, 1, /*budget=*/15, /*supertree_width=*/12, depth_bonus, tokens, parents, depths,
+                        temperature, &log_probs, &scores);
+    std::vector<int32_t> small_tokens, small_parents, small_depths;
+    std::vector<float> small_log_probs;
+    BuildUbTreeProposal(lattice, 1, /*budget=*/7, /*supertree_width=*/12, depth_bonus, small_tokens, small_parents,
+                        small_depths, temperature, &small_log_probs);
+    TrimUbTreeProposal(7, tokens, parents, depths, log_probs, scores);
+    EXPECT_EQ(tokens, small_tokens) << trial;
+    EXPECT_EQ(parents, small_parents) << trial;
+    EXPECT_EQ(depths, small_depths) << trial;
+    EXPECT_EQ(log_probs, small_log_probs) << trial;
+  }
+  EXPECT_NEAR(UbTreeExpectedTokens(std::vector<float>{0.0f, std::log(0.5f)}), 2.5f, 1e-6f);
+}
+
+TEST(Dflash2ConfigTest, ParsesAdaptiveUbTreeOptions) {
+  Config config;
+  OverlayConfig(config, R"({"model": {"ubtree": {"tree_budget": 15, "adaptive_tree_budget": 7,
+                                                 "adaptive_tree_cost_ratio": 1.22}}})");
+  EXPECT_EQ(config.model.dflash2.adaptive_tree_budget, 7);
+  EXPECT_FLOAT_EQ(config.model.dflash2.adaptive_tree_cost_ratio, 1.22f);
+  // The smaller tree of a single request replays a captured graph; other partial widths do not.
+  EXPECT_TRUE(IsAdaptiveUbTreeStep(config.model.dflash2, 1, 16, 8));
+  EXPECT_FALSE(IsAdaptiveUbTreeStep(config.model.dflash2, 2, 16, 8));
+  EXPECT_FALSE(IsAdaptiveUbTreeStep(config.model.dflash2, 1, 16, 7));
+
+  Config no_ratio;
+  EXPECT_THROW(OverlayConfig(no_ratio, R"({"model": {"ubtree": {"tree_budget": 15, "adaptive_tree_budget": 7}}})"),
+               std::runtime_error);
+  Config too_wide;
+  EXPECT_THROW(OverlayConfig(too_wide, R"({"model": {"ubtree": {"tree_budget": 7, "adaptive_tree_budget": 7,
+                                                                 "adaptive_tree_cost_ratio": 1.2}}})"),
+               std::runtime_error);
+}
+
+TEST(Dflash2ConfigTest, SampleUbTreeProposalAndResidualVerificationPreserveTargetDistribution) {
+  // 2-depth lattice over 4 candidate tokens {10, 11, 12, 13} with a skewed / mismatched drafter
+  // vs target p_target = {0.35, 0.30, 0.25, 0.10}, verifying:
+  //   1. Topological invariants and distinct sibling tokens without replacement.
+  //   2. Multi-round residual tree rejection sampling reproduces p_target to statistical precision.
+  //   3. Multi-sibling stochastic acceptance beats single-child deterministic matching.
+  BlockDrafterLattice lattice;
+  lattice.top_k = 4;
+  lattice.candidate_ids = {10, 11, 12, 13, 20, 21, 22, 23};
+  lattice.scores.assign(2 * 16, -5.0f);
+  // Root draft log-probs intentionally differ from p_target so rejection + residual rounds fire often:
+  lattice.scores[0 * 16 + 0 * 4 + 0] = -0.60f;  // tok 10
+  lattice.scores[0 * 16 + 0 * 4 + 1] = -1.40f;  // tok 11
+  lattice.scores[0 * 16 + 0 * 4 + 2] = -1.60f;  // tok 12
+  lattice.scores[0 * 16 + 0 * 4 + 3] = -2.20f;  // tok 13
+  for (size_t p = 0; p < 4; ++p) {
+    lattice.scores[1 * 16 + p * 4 + 0] = -0.5f;
+    lattice.scores[1 * 16 + p * 4 + 1] = -1.0f;
+  }
+
+  const std::vector<int32_t> target_indices{10, 11, 12, 13};
+  const std::vector<float> target_probs{0.35f, 0.30f, 0.25f, 0.10f};
+
+  std::mt19937 draft_rng(12345);
+  std::mt19937 verify_rng(67890);
+  std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
+
+  constexpr int kTrials = 25000;
+  std::array<int, 4> emitted_counts{};
+  int accepted_root_count = 0;
+
+  std::vector<int32_t> tokens, parents, depths;
+  std::vector<TargetTokenSelection> dists;
+  for (int trial = 0; trial < kTrials; ++trial) {
+    SampleUbTreeProposal(lattice, /*anchor_token=*/1, /*budget=*/3, /*supertree_width=*/2,
+                         /*depth_bonus=*/0.0f,
+                         /*temperature=*/1.0f, /*top_k=*/4, /*top_p=*/1.0f,
+                         draft_rng, tokens, parents, depths, dists);
+    ASSERT_FALSE(tokens.empty());
+    ASSERT_EQ(parents.size(), tokens.size() + 1);
+    ASSERT_EQ(depths.size(), tokens.size() + 1);
+    ASSERT_EQ(dists.size(), tokens.size());
+    for (size_t u = 1; u < parents.size(); ++u) {
+      ASSERT_GE(parents[u], 0);
+      ASSERT_LT(static_cast<size_t>(parents[u]), u);
+      for (size_t v = u + 1; v < parents.size(); ++v) {
+        if (parents[v] == parents[u]) {
+          EXPECT_NE(tokens[v - 1], tokens[u - 1]);
+        }
+      }
+    }
+
+    // Run the exact root-level multi-round residual tree verification step.
+    std::vector<float> residual = target_probs;
+    int32_t out_tok = -1;
+    for (size_t node = 1; node <= tokens.size(); ++node) {
+      if (parents[node] != 0) continue;
+      const int32_t d_tok = tokens[node - 1];
+      const auto& q_dist = dists[node - 1];
+      const float p_x = GetSparseTokenProbability(target_indices, residual, d_tok);
+      const float q_x = GetSparseTokenProbability(q_dist.indices, q_dist.probs, d_tok);
+      const float acc = q_x > 0.0f ? std::min(1.0f, p_x / q_x) : 0.0f;
+      if (uniform(verify_rng) < acc) {
+        out_tok = d_tok;
+        ++accepted_root_count;
+        break;
+      }
+      float sum_res = 0.0f;
+      for (size_t k = 0; k < target_indices.size(); ++k) {
+        const float q_yk = GetSparseTokenProbability(q_dist.indices, q_dist.probs, target_indices[k]);
+        residual[k] = std::max(0.0f, residual[k] - q_yk);
+        sum_res += residual[k];
+      }
+      if (sum_res > 0.0f) {
+        for (float& v : residual) v /= sum_res;
+      } else {
+        out_tok = d_tok;
+        ++accepted_root_count;
+        break;
+      }
+    }
+    if (out_tok < 0) {
+      out_tok = SampleSparseToken(target_indices, residual, verify_rng);
+    }
+    ASSERT_GE(out_tok, 10);
+    ASSERT_LE(out_tok, 13);
+    ++emitted_counts[static_cast<size_t>(out_tok - 10)];
+  }
+
+  for (size_t k = 0; k < 4; ++k) {
+    EXPECT_NEAR(static_cast<double>(emitted_counts[k]) / kTrials, target_probs[k], 0.012)
+        << "Token index " << k << " diverged from exact target distribution";
+  }
+  // Single deterministic argmax child (tok 10) could accept at most p(10) = 0.35; SpecInfer
+  // multi-sibling without-replacement sampling accepts > 0.80 here.
+  EXPECT_GT(static_cast<double>(accepted_root_count) / kTrials, 0.78);
 }
 
 #if USE_CUDA
