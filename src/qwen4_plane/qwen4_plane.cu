@@ -2847,7 +2847,8 @@ extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_prep_tree_staged(void* s, const vo
   ws->invalidate_fold_snapshot();
   const i64* state_i64 = (const i64*)state;
   err = staged_copy_to_host(&ws->scalars[1], state_i64 + 1, sizeof(i64), cudaMemcpyDeviceToHost, stream);
-  if (err == cudaSuccess) err = staged_copy_to_host(&ws->scalars[2], ctx_in, 2 * sizeof(i64), cudaMemcpyDeviceToHost, stream);
+  if (err == cudaSuccess)
+    err = staged_copy_to_host(&ws->scalars[2], ctx_in, 2 * sizeof(i64), cudaMemcpyDeviceToHost, stream);
   if (err == cudaSuccess) err = staged_stream_sync(stream);
   if (err != cudaSuccess) return (int)err;
   ws->prep_in_flight = false;
@@ -2874,7 +2875,14 @@ extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_prep_tree_staged(void* s, const vo
                                           (__nv_bfloat16*)((unsigned char*)ple_out + (size_t)r * ple_stride),
                                           (i64*)state);
     const int launch_err = LaunchStatus();
-    if (launch_err != 0) return launch_err;
+    if (launch_err != 0) {
+      // The rows launched before stay in flight on their ring slots: track their completion as a successful call would.
+      if (r > 0) {
+        ++ws->gpu_submit_epoch;
+        static_cast<void>(staged_record_done(ws->prep_done_event, stream, &ws->last_prep_stream, &ws->prep_in_flight));
+      }
+      return launch_err;
+    }
   }
   ++ws->gpu_submit_epoch;
   return (int)staged_record_done(ws->prep_done_event, stream, &ws->last_prep_stream, &ws->prep_in_flight);
@@ -4360,8 +4368,8 @@ struct TreePathParams {
   int64_t row_offset;
 };
 
-// One thread block per (descriptor, row set): moves row path[i] to row i for i = 1 .. kept - 1 in ascending order. Rows of a
-// path increase, so no copy reads a row an earlier copy wrote.
+// One thread block per (descriptor, row set): moves row path[i] to row i for i = 1 .. kept - 1 in ascending order. Rows
+// of a path increase, so no copy reads a row an earlier copy wrote.
 __global__ void k_tree_gather_rows(const Qwen4TreeRowsDesc* __restrict__ descs, TreePathParams path) {
   const Qwen4TreeRowsDesc descriptor = descs[blockIdx.x];
   if (blockIdx.y >= descriptor.set_count) return;
@@ -4371,17 +4379,19 @@ __global__ void k_tree_gather_rows(const Qwen4TreeRowsDesc* __restrict__ descs, 
   for (int i = 1; i < path.kept; ++i) {
     const int source_row = path.rows[i];
     if (source_row != i) {
-      const uint32_t* source =
-          reinterpret_cast<const uint32_t*>(set_base + static_cast<uint64_t>(offset + source_row) * descriptor.row_stride);
-      uint32_t* destination = reinterpret_cast<uint32_t*>(set_base + static_cast<uint64_t>(offset + i) * descriptor.row_stride);
+      const uint32_t* source = reinterpret_cast<const uint32_t*>(set_base + static_cast<uint64_t>(offset + source_row) *
+                                                                                descriptor.row_stride);
+      uint32_t* destination =
+          reinterpret_cast<uint32_t*>(set_base + static_cast<uint64_t>(offset + i) * descriptor.row_stride);
       for (uint64_t w = threadIdx.x; w < words; w += blockDim.x) destination[w] = source[w];
     }
     __syncthreads();
   }
 }
 
-// One thread block of 128 threads (one per channel) per (descriptor, closed block): the arithmetic of the target indexer's
-// QsaUpdateStateKernel (float mean, RMSNorm with a 128-thread tree reduction, leading split-half rotary at the block start).
+// One thread block of 128 threads (one per channel) per (descriptor, closed block): the arithmetic of the target
+// indexer's QsaUpdateStateKernel (float mean, RMSNorm with a 128-thread tree reduction, leading split-half rotary at
+// the block start).
 __global__ void __launch_bounds__(128) k_tree_pool_index_keys(const Qwen4TreePoolDesc* __restrict__ descs, int kept) {
   const Qwen4TreePoolDesc d = descs[blockIdx.x];
   __shared__ float s_reduce[128];
@@ -4419,8 +4429,8 @@ __global__ void __launch_bounds__(128) k_tree_pool_index_keys(const Qwen4TreePoo
 
 }  // namespace
 
-extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_tree_gather_rows(void* stream, const void* descs, int count, const int32_t* path,
-                                                               int kept, int64_t row_offset) {
+extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_tree_gather_rows(void* stream, const void* descs, int count,
+                                                               const int32_t* path, int kept, int64_t row_offset) {
   if (!descs || !path || count < 0 || kept < 1 || kept > QWEN4_PLANE_MAX_TREE_ROWS || row_offset < 0 || path[0] != 0)
     return static_cast<int>(cudaErrorInvalidValue);
   TreePathParams params{};
@@ -4432,7 +4442,8 @@ extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_tree_gather_rows(void* stream, con
   params.row_offset = row_offset;
   if (kept == 1 || count == 0) return 0;
   BeginLaunch();
-  // Up to 4 row sets per descriptor (the QSA KV caches have 2 heads); a descriptor with more sets is refused by the host.
+  // Up to 4 row sets per descriptor (the QSA KV caches have 2 heads); a descriptor with more sets is refused by the
+  // host.
   k_tree_gather_rows<<<dim3(static_cast<unsigned>(count), 4), 256, 0, static_cast<cudaStream_t>(stream)>>>(
       static_cast<const Qwen4TreeRowsDesc*>(descs), params);
   return LaunchStatus();
@@ -4440,8 +4451,10 @@ extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_tree_gather_rows(void* stream, con
 static_assert(std::is_same<decltype(&qwen4_plane_tree_gather_rows), Qwen4PlaneTreeGatherRowsFn>::value,
               "qwen4_plane_tree_gather_rows must match Qwen4PlaneTreeGatherRowsFn");
 
-extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_tree_pool_index_keys(void* stream, const void* descs, int count, int kept) {
-  if (!descs || count < 0 || kept < 1 || kept > QWEN4_PLANE_MAX_TREE_ROWS) return static_cast<int>(cudaErrorInvalidValue);
+extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_tree_pool_index_keys(void* stream, const void* descs, int count,
+                                                                   int kept) {
+  if (!descs || count < 0 || kept < 1 || kept > QWEN4_PLANE_MAX_TREE_ROWS)
+    return static_cast<int>(cudaErrorInvalidValue);
   if (count == 0) return 0;
   BeginLaunch();
   // At most (3 + kept) / 4 blocks close: three buffered tokens plus the path.

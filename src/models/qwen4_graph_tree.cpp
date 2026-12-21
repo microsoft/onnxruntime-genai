@@ -3,13 +3,14 @@
 
 // Speculative tree (UBTree) verification of the Qwen4 graph plane, one request slot.
 //
-// A step verifies the root (the pending token) and up to verify_rows_ - 1 nodes of a tree the UBTree drafter proposes from
-// its candidate lattice, in topological rows: the target graph takes tree_parent_ids, so every row sees its ancestors
-// (GatedDeltaNet states, causal convolutions, the QSA indexer) and attends to the cache rows of its path. The tree is walked
-// on the host: greedy steps follow the target's argmax rows, sampled steps draw the request's token at each visited node and
-// follow the matching child, both lossless. The accepted rows are then compacted into a prefix (compact captures, QSA KV
-// rows, drafter features), the QSA index blocks the path closed are pooled again (the graph pools them in row order) and
-// the path's transitions are replayed from the pre-step bank, as a linear step of the same length would be.
+// A step verifies the root (the pending token) and up to verify_rows_ - 1 nodes of a tree the UBTree drafter proposes
+// from its candidate lattice, in topological rows: the target graph takes tree_parent_ids, so every row sees its
+// ancestors (GatedDeltaNet states, causal convolutions, the QSA indexer) and attends to the cache rows of its path. The
+// tree is walked on the host: greedy steps follow the target's argmax rows, sampled steps draw the request's token at
+// each visited node and follow the matching child, both lossless. The accepted rows are then compacted into a prefix
+// (compact captures, QSA KV rows, drafter features), the QSA index blocks the path closed are pooled again (the graph
+// pools them in row order) and the path's transitions are replayed from the pre-step bank, as a linear step of the same
+// length would be.
 
 #include "block_drafter.h"
 #include "generator/generators.h"
@@ -17,8 +18,8 @@
 #include "qwen4_graph.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
-#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <filesystem>
@@ -66,14 +67,16 @@ void Qwen4GraphEngine::BuildTreeCommitDescs() {
   //   cos <offset> / sin <offset> / knorm <layer> <offset> ... (byte offsets into <bin>).
   const std::filesystem::path root{model_.config_->config_path.string()};
   std::ifstream index(root / "tree_qsa_constants.txt");
-  if (!index) throw std::runtime_error("qwen4_graph: tree verification needs tree_qsa_constants.txt in the model folder");
+  if (!index)
+    throw std::runtime_error("qwen4_graph: tree verification needs tree_qsa_constants.txt in the model folder");
   std::string line, data_file;
   float epsilon = 0.0f;
   int width = 0;
   size_t rows = 0, cos_offset = 0, sin_offset = 0;
   std::map<int, size_t> knorm_offsets;
   std::getline(index, line);
-  if (line != "qwen4_tree_qsa_consts 1") throw std::runtime_error("qwen4_graph: unsupported tree_qsa_constants header: " + line);
+  if (line != "qwen4_tree_qsa_consts 1")
+    throw std::runtime_error("qwen4_graph: unsupported tree_qsa_constants header: " + line);
   while (std::getline(index, line)) {
     std::istringstream fields(line);
     std::string key;
@@ -107,11 +110,21 @@ void Qwen4GraphEngine::BuildTreeCommitDescs() {
   const size_t table_bytes = used_rows * static_cast<size_t>(width) * sizeof(float);
   std::vector<uint8_t> host(norm_bytes + 2 * table_bytes);
   {
-    std::ifstream data(root / data_file, std::ios::binary);
+    // The data file has to stay inside the model folder: no absolute path, no '..' escape, no symlink out of it.
+    const std::filesystem::path data_relative{data_file};
+    std::filesystem::path canonical_root = std::filesystem::weakly_canonical(root);
+    if (canonical_root.filename().empty()) canonical_root = canonical_root.parent_path();
+    const std::filesystem::path data_path = std::filesystem::weakly_canonical(root / data_relative);
+    const auto mismatch =
+        std::mismatch(canonical_root.begin(), canonical_root.end(), data_path.begin(), data_path.end());
+    if (data_relative.has_root_path() || mismatch.first != canonical_root.end() || mismatch.second == data_path.end())
+      throw std::runtime_error("qwen4_graph: tree_qsa_constants file must resolve inside the model folder: " +
+                               data_file);
+    std::ifstream data(data_path, std::ios::binary);
     if (!data) throw std::runtime_error("qwen4_graph: cannot open " + data_file);
     size_t at = 0;
-    for (const auto& [layer, offset] : knorm_offsets) {
-      data.seekg(static_cast<std::streamoff>(offset));
+    for (const auto& entry : knorm_offsets) {
+      data.seekg(static_cast<std::streamoff>(entry.second));
       data.read(reinterpret_cast<char*>(host.data() + at), 128 * sizeof(float));
       at += 128 * sizeof(float);
     }
@@ -128,8 +141,8 @@ void Qwen4GraphEngine::BuildTreeCommitDescs() {
   std::map<int, const float*> knorm_of;
   {
     size_t at = 0;
-    for (const auto& [layer, offset] : knorm_offsets) {
-      knorm_of[layer] = reinterpret_cast<const float*>(tree_qsa_constants_.data() + at);
+    for (const auto& entry : knorm_offsets) {
+      knorm_of[entry.first] = reinterpret_cast<const float*>(tree_qsa_constants_.data() + at);
       at += 128 * sizeof(float);
     }
   }
@@ -138,11 +151,12 @@ void Qwen4GraphEngine::BuildTreeCommitDescs() {
 
   // Linear runs of the target (prefill chunks) feed -2 for every row.
   {
-    const size_t rows = (static_cast<size_t>(capacity_) + 64) * static_cast<size_t>(max_batch_);
-    tree_linear_parents_ = PlaneBuffer(plane_, rows * sizeof(int32_t), stream_);
-    std::vector<int32_t> fill(rows, -2);
-    plane_.Check(plane_.memcpy_h2d(tree_linear_parents_.data(), fill.data(), rows * sizeof(int32_t), stream_),
-                 "linear tree parents");
+    const size_t linear_rows = (static_cast<size_t>(capacity_) + 64) * static_cast<size_t>(max_batch_);
+    tree_linear_parents_ = PlaneBuffer(plane_, linear_rows * sizeof(int32_t), stream_);
+    std::vector<int32_t> fill(linear_rows, -2);
+    plane_.Check(
+        plane_.memcpy_h2d(tree_linear_parents_.data(), fill.data(), linear_rows * sizeof(int32_t), stream_),
+        "linear tree parents");
     SyncStream();
   }
 
@@ -155,25 +169,27 @@ void Qwen4GraphEngine::BuildTreeCommitDescs() {
     if (total % capacity != 0) throw std::runtime_error("qwen4_graph: unexpected capture shape of " + name);
     const size_t per_row = total / capacity;  // elements of one captured row
     if (name.find(".recurrent_capsule") != std::string::npos) {
-      // struct of arrays: decay [capacity, heads_v], key [capacity, heads_k * key width], delta [capacity, heads_v * value
-      // width] (float32), each moved as its own row set.
+      // struct of arrays: decay [capacity, heads_v], key [capacity, heads_k * key width], delta [capacity, heads_v *
+      // value width] (float32), each moved as its own row set.
       const std::string state_name = "past_key_values." + layer + ".recurrent_state";
       const auto& state_shape = bank_slot_shape_.at(state_name);  // [1, heads_v, value width, key width]
-      if (state_shape.size() != 4) throw std::runtime_error("qwen4_graph: unexpected recurrent state shape of " + state_name);
+      if (state_shape.size() != 4)
+        throw std::runtime_error("qwen4_graph: unexpected recurrent state shape of " + state_name);
       const size_t heads_v = static_cast<size_t>(state_shape[1]);
       const size_t value_width = static_cast<size_t>(state_shape[2]);
       const size_t decay_width = heads_v;
       const size_t delta_width = heads_v * value_width;
-      if (per_row <= decay_width + delta_width) throw std::runtime_error("qwen4_graph: unexpected capsule width of " + name);
+      if (per_row <= decay_width + delta_width)
+        throw std::runtime_error("qwen4_graph: unexpected capsule width of " + name);
       const size_t key_width = per_row - decay_width - delta_width;
       size_t offset = 0;
-      for (const size_t width : {decay_width, key_width, delta_width}) {
+      for (const size_t set_width : {decay_width, key_width, delta_width}) {
         Qwen4TreeRowsDesc d{};
         d.base = tensor->ptr + offset;
-        d.row_stride = d.row_bytes = width * element;
+        d.row_stride = d.row_bytes = set_width * element;
         d.set_count = 1;
         tree_capture_descs_.push_back(d);
-        offset += capacity * width * element;
+        offset += capacity * set_width * element;
       }
       continue;
     }
@@ -184,12 +200,15 @@ void Qwen4GraphEngine::BuildTreeCommitDescs() {
     tree_capture_descs_.push_back(d);
     if (name.find(".indexer_value") != std::string::npos) {
       if (per_row != 128 || tensor->type != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT)
-        throw std::runtime_error("qwen4_graph: tree verification expects float32 [capacity, 128] indexer captures: " + name);
+        throw std::runtime_error("qwen4_graph: tree verification expects float32 [capacity, 128] indexer captures: " +
+                                 name);
       const std::string base = "past_key_values." + layer + ".";
       const DevTensor& index_key = *shared_.at(base + "index_key");
       const DevTensor& index_buffer = *banks_[0].tensors.at(base + "index_buffer");
-      if (index_key.type != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT || index_buffer.type != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT)
-        throw std::runtime_error("qwen4_graph: tree verification expects float32 index key states: " + base + "index_key");
+      if (index_key.type != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
+          index_buffer.type != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT)
+        throw std::runtime_error("qwen4_graph: tree verification expects float32 index key states: " + base +
+                                 "index_key");
       const auto knorm = knorm_of.find(std::stoi(layer));
       if (knorm == knorm_of.end())
         throw std::runtime_error("qwen4_graph: tree_qsa_constants lack the key norm of layer " + layer);
@@ -228,13 +247,12 @@ void Qwen4GraphEngine::BuildTreeCommitDescs() {
   tree_tokens_dev_ = PlaneBuffer(plane_, kMaxVerifyRows * sizeof(int64_t), stream_);
   tree_host_ = PlaneHostBuffer(plane_, 3 * kMaxVerifyRows * sizeof(int64_t));
   const auto logits_type = model_.session_info_.GetOutputDataType("logits");
-  tree_logits_host_ = PlaneHostBuffer(
-      plane_, static_cast<size_t>(verify_rows_) * static_cast<size_t>(vocab_) * Qwen4DenseLogitsElementBytes(logits_type));
+  tree_logits_host_ = PlaneHostBuffer(plane_, static_cast<size_t>(verify_rows_) * static_cast<size_t>(vocab_) *
+                                                  Qwen4DenseLogitsElementBytes(logits_type));
   SyncStream();
-  if (const char* profile = std::getenv("ORT_QWEN4_TREE_PROFILE")) {
-    tree_profile_ = std::string(profile) == "1" || std::string(profile) == "2";
-    tree_profile_verbose_ = std::string(profile) == "2";
-  }
+  const std::string profile = GetQwen4Env("TREE_PROFILE");
+  tree_profile_ = profile == "1" || profile == "2";
+  tree_profile_verbose_ = profile == "2";
   if (g_log.enabled)
     Log("qwen4_graph") << "tree verification: " << verify_rows_ << " rows, " << tree_capture_descs_.size()
                        << " capture row sets, " << kv_count << " KV caches, " << tree_pool_count_ << " QSA layers"
@@ -281,7 +299,9 @@ void Qwen4GraphEngine::DraftTreeSlot(const uint8_t* features, size_t rows, size_
     throw std::runtime_error("UBTree decode could not ingest the committed target features");
   if (tree_profile_verbose_) {
     const double ms = 1e3 * std::chrono::duration<double>(std::chrono::steady_clock::now() - propose_start).count();
-    if (ms > 2.0) std::cerr << "qwen4_graph tree: slow propose " << ms << " ms, rows " << rows << ", position " << position << std::endl;
+    if (ms > 2.0)
+      std::cerr << "qwen4_graph tree: slow propose " << ms << " ms, rows " << rows << ", position " << position
+                << std::endl;
   }
   sub_timer.reset();
   sub_timer.emplace(tree_profile_, tree_seconds_[6]);
@@ -290,23 +310,24 @@ void Qwen4GraphEngine::DraftTreeSlot(const uint8_t* features, size_t rows, size_
   if (!lattices.empty() && lattices[0].top_k != 0) {
     const auto& cfg = model_.config_->model.dflash2;
     const size_t budget = std::min<size_t>(static_cast<size_t>(cfg.tree_budget), static_cast<size_t>(verify_rows_ - 1));
-    // A tree of `budget` nodes reaches depth `budget` at most, and its nodes rank within the best `budget` of their depth
-    // (scores only fall along a path), so the first `budget` depths and a frontier of `budget` give the same tree.
+    // A tree of `budget` nodes reaches depth `budget` at most, and its nodes rank within the best `budget` of their
+    // depth (scores only fall along a path), so the first `budget` depths and a frontier of `budget` give the same
+    // tree.
     Dflash2Lattice& lattice = lattices[0];
     const size_t depth_count = std::min(lattice.Steps(), budget);
     lattice.candidate_ids.resize(depth_count * lattice.top_k);
     lattice.scores.resize(depth_count * lattice.top_k * lattice.top_k);
     const size_t width = std::min(static_cast<size_t>(cfg.supertree_width), budget);
     const auto& sampling = sampled_draft_callbacks_[0];
-    // A sampled turn drafts a deterministic tree (sampled_proposal "greedy_path": sample the target, follow the matching
-    // child) or, with "lattice", a hybrid tree: each node's first children are its selector row's top successors and
-    // the last one is drawn from the remaining tail; WaitTreeStep then verifies the distributions actually proposed
-    // (recursive rejection).
+    // A sampled turn drafts a deterministic tree (sampled_proposal "greedy_path": sample the target, follow the
+    // matching child) or, with "lattice", a hybrid tree: each node's first children are its selector row's top
+    // successors and the last one is drawn from the remaining tail; WaitTreeStep then verifies the distributions
+    // actually proposed (recursive rejection).
     const bool hybrid = cfg.sampled_proposal == Config::Model::Dflash2::SampledProposal::Lattice;
-    if (hybrid && token_samplers_[0] && sampling.target_distribution && sampling.uniform &&
+    if (hybrid && token_samplers_[0] && sampling.target_distribution && sampling.uniform && sampling.draft_rng &&
         sampling.temperature > 0.0f) {
       SampleUbTreeProposal(lattice, anchor, budget, width, cfg.tree_depth_bonus, sampling.temperature, sampling.top_k,
-                           sampling.top_p, tree_draft_rng_, tokens, parents, depths, tree_distributions_,
+                           sampling.top_p, sampling.draft_rng(), tokens, parents, depths, tree_distributions_,
                            cfg.tree_temperature, cfg.tree_tail_temperature);
     } else {
       tree_distributions_.clear();
@@ -343,15 +364,17 @@ void Qwen4GraphEngine::EnqueueTreeStep() {
     host_tokens[r] = tree_tokens_[static_cast<size_t>(r)];
     host_parents[r] = tree_parents_[static_cast<size_t>(r)];
   }
-  plane_.Check(plane_.memcpy_h2d(tree_tokens_dev_.data(), host_tokens, static_cast<size_t>(rows) * sizeof(int64_t), stream_),
-               "tree tokens");
+  plane_.Check(
+      plane_.memcpy_h2d(tree_tokens_dev_.data(), host_tokens, static_cast<size_t>(rows) * sizeof(int64_t), stream_),
+      "tree tokens");
   plane_.Check(plane_.memcpy_h2d(in.tree_parents, host_parents, static_cast<size_t>(rows) * sizeof(int32_t), stream_),
                "tree parents");
   // The graph's prefix commit must not touch the control words: the host walks the tree and commits the path.
   MutedPrefillSlot(0, true);
   const uint8_t* ctl = ctl_.data();
   // A staged PLE table prepares all rows after one read of the committed length and context; a per-row prep would read
-  // each row's token, position and context back with a synchronization (cudaErrorNotSupported: the table is not staged).
+  // each row's token, position and context back with a synchronization (cudaErrorNotSupported: the table is not
+  // staged).
   constexpr int kCudaErrorNotSupported = 801;
   int staged = kCudaErrorNotSupported;
   if (plane_.prep_tree_staged) {
@@ -430,6 +453,9 @@ Qwen4CycleRecord Qwen4GraphEngine::WaitTreeStep() {
       }
       child = child_of(current, token);
     }
+    // A stop token ends the turn: following it would draw tokens for rows the executor discards.
+    if (sampled && child >= 0 && sampled_draft_callbacks_[0].is_stop && sampled_draft_callbacks_[0].is_stop(token))
+      child = -1;
     preds[static_cast<size_t>(accepted)] = token;
     if (child < 0 || accepted + 1 >= static_cast<int>(preds.size())) break;
     tree_path_.push_back(child);
@@ -505,7 +531,8 @@ void Qwen4GraphEngine::CommitTreePath(int source_bank, size_t committed_length) 
     d.set_count = static_cast<uint64_t>(shape[1]);
     d.set_stride = static_cast<uint64_t>(shape[2]) * d.row_stride;
     d.positional = 1;
-    if (d.set_count > 4 || d.row_bytes % 4 != 0) throw std::runtime_error("qwen4_graph: unsupported KV layout of " + name);
+    if (d.set_count > 4 || d.row_bytes % 4 != 0)
+      throw std::runtime_error("qwen4_graph: unsupported KV layout of " + name);
     descs[count++] = d;
   }
   const Direction& direction = dirs_[verify_rows_ - 1][source_bank];
@@ -519,12 +546,13 @@ void Qwen4GraphEngine::CommitTreePath(int source_bank, size_t committed_length) 
   if (kept > 1) {
     plane_.Check(plane_.memcpy_h2d(tree_rows_descs_dev_.data(), descs, count * sizeof(Qwen4TreeRowsDesc), stream_),
                  "tree gather descriptors");
-    plane_.Check(plane_.tree_gather_rows(stream_, tree_rows_descs_dev_.data(), static_cast<int>(count), tree_path_.data(),
-                                         kept, static_cast<int64_t>(committed_length)),
+    plane_.Check(plane_.tree_gather_rows(stream_, tree_rows_descs_dev_.data(), static_cast<int>(count),
+                                         tree_path_.data(), kept, static_cast<int64_t>(committed_length)),
                  "compact the accepted tree path");
   }
-  plane_.Check(plane_.tree_pool_index_keys(stream_, tree_pool_descs_dev_[source_bank % 2].data(), tree_pool_count_, kept),
-               "pool the QSA index blocks of the accepted path");
+  plane_.Check(
+      plane_.tree_pool_index_keys(stream_, tree_pool_descs_dev_[source_bank % 2].data(), tree_pool_count_, kept),
+      "pool the QSA index blocks of the accepted path");
 }
 
 }  // namespace Generators

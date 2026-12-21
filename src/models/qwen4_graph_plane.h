@@ -597,6 +597,7 @@ struct Qwen4PleTable {
   Qwen4PleParams params{};
   double register_seconds{};
   bool pinned_copy{};  // pinned as private copies because the driver could not register the read-only mapping
+  bool device_copy{};  // ORT_QWEN4_DEVICE_PLE=1: the shards were copied into VRAM
 
  private:
   struct Mapping {
@@ -610,8 +611,8 @@ struct Qwen4PleTable {
   int ReleaseMappings() noexcept;
   Qwen4Plane& plane_;
   std::vector<Mapping> mappings_;
-  // ORT_QWEN4_DEVICE_PLE=1: device copies of the shards (the gather kernels read VRAM instead of mapped host memory, for
-  // drivers that cannot register the mapping and would otherwise stage every lookup through the host).
+  // ORT_QWEN4_DEVICE_PLE=1: device copies of the shards (the gather kernels read VRAM instead of mapped host memory,
+  // for drivers that cannot register the mapping and would otherwise stage every lookup through the host).
   std::vector<void*> device_shards_;
 };
 

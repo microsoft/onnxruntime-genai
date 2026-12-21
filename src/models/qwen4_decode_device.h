@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -153,6 +154,10 @@ class Qwen4DecodeDevice {
                                                 std::vector<float>& probs)>;
   // A uniform draw in [0, 1) from the turn's sampling generator.
   using UniformSampler = std::function<float()>;
+  // The request's draft generator (owned by the request, reseeded with it): hybrid tree proposals draw from it.
+  using DraftRng = std::function<std::mt19937&()>;
+  // Whether a token ends the turn: a tree walk stops before following a stop token.
+  using StopToken = std::function<bool(int32_t)>;
   struct SampledDraftCallbacks {
     LatticeDraftSampler sample_lattice;
     DistributionDraftSampler sample_distribution;
@@ -160,6 +165,8 @@ class Qwen4DecodeDevice {
     // Tree verification (recursive rejection over a node's children) needs the target distribution itself.
     TargetDistribution target_distribution;
     UniformSampler uniform;
+    DraftRng draft_rng;
+    StopToken is_stop;
     float temperature{1.0f};
     int top_k{0};
     float top_p{1.0f};

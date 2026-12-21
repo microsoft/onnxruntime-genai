@@ -278,6 +278,8 @@ struct Request : std::enable_shared_from_this<Request>,
                                   std::vector<float>& probs);
   // A uniform draw in [0, 1) from the turn's sampling generator.
   float SampleExternalUniform();
+  // The request's draft generator, for draft proposals an executor samples itself (an active sampled turn only).
+  std::mt19937& ExternalDraftRng();
 
   /**
    * @brief Model/Engine-configured prefill chunk size, or nothing when chunking is disabled.

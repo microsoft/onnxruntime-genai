@@ -1815,7 +1815,8 @@ void Request::ExternalTargetDistribution(std::span<const float> logits, std::vec
                                          std::vector<float>& probs) {
   if (turn_policy_.IsGreedy() || !IsExecuting(status_) ||
       logits.size() != static_cast<size_t>(params_->config.model.vocab_size)) {
-    throw std::logic_error("An external target distribution requires an active sampled turn and one vocabulary-sized logits row.");
+    throw std::logic_error(
+        "An external target distribution requires an active sampled turn and one vocabulary-sized logits row.");
   }
   SampledCategorical distribution;
   ComputeSampledCategorical(logits, turn_policy_.top_k, turn_policy_.top_p, turn_policy_.temperature, distribution);
@@ -1829,6 +1830,13 @@ float Request::SampleExternalUniform() {
   }
   std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
   return uniform(rng_);
+}
+
+std::mt19937& Request::ExternalDraftRng() {
+  if (turn_policy_.IsGreedy() || !IsExecuting(status_)) {
+    throw std::logic_error("The external draft generator requires an active sampled turn.");
+  }
+  return draft_rng_;
 }
 
 RequestStepResult Request::CommitExternalTokens(std::span<const int32_t> tokens) {

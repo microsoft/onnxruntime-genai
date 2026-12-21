@@ -941,6 +941,7 @@ void* Qwen4FindCudaEpSymbol(const char* symbol) {
 
 bool Qwen4PleTableIsStaged(bool* automatic_pin) {
   if (automatic_pin) *automatic_pin = false;
+  const bool device_ple = GetQwen4Env("DEVICE_PLE") == "1";
 #if defined(_WIN32)
   bool pin_ple = false;
 #if !defined(QWEN4_GRAPH_NO_POSIX)
@@ -955,14 +956,22 @@ bool Qwen4PleTableIsStaged(bool* automatic_pin) {
     pin_ple = true;
   }
 #endif
-  if (automatic_pin)
-    *automatic_pin = pin_ple && GetEnv("ORT_QMOE_WIN_PIN_PLE").empty() && GetQwen4Env("PIN_PLE").empty();
+  const bool explicit_pin = !GetEnv("ORT_QMOE_WIN_PIN_PLE").empty() || !GetQwen4Env("PIN_PLE").empty();
+  if (automatic_pin) *automatic_pin = pin_ple && !explicit_pin;
   GetEnv("ORT_QMOE_WIN_PIN_PLE", pin_ple);
 #else
   bool pin_ple = true;
-  if (automatic_pin) *automatic_pin = GetQwen4Env("PIN_PLE").empty();
+  const bool explicit_pin = !GetQwen4Env("PIN_PLE").empty();
+  if (automatic_pin) *automatic_pin = !explicit_pin;
 #endif
   GetQwen4Env("PIN_PLE", pin_ple);
+  if (device_ple) {
+    // A device copy is resolved before the staged / pinned choice: it is never staged and has no staged fallback.
+    if (explicit_pin && !pin_ple)
+      throw std::runtime_error("qwen4_graph: ORT_QWEN4_DEVICE_PLE=1 cannot be combined with ORT_QWEN4_PIN_PLE=0");
+    if (automatic_pin) *automatic_pin = false;
+    return false;
+  }
   return !pin_ple;
 }
 
@@ -1855,6 +1864,8 @@ Qwen4FileMapping::~Qwen4FileMapping() {
 Qwen4PleTable::Qwen4PleTable(Qwen4Plane& plane, const std::filesystem::path& table_path,
                              const std::filesystem::path& root, int capacity, bool staged)
     : plane_{plane} {
+  if (GetQwen4Env("DEVICE_PLE") == "1")
+    throw std::runtime_error("qwen4_graph: ORT_QWEN4_DEVICE_PLE=1 is not supported by the Windows PLE loader");
   Qwen4PleDescription description = ParseQwen4PleDescription(table_path);
   RequireQwen4PleTableSupported(plane, description, table_path);
   params = description.params;
@@ -2118,6 +2129,10 @@ Qwen4PleTable::Qwen4PleTable(Qwen4Plane& plane, const std::filesystem::path& tab
   const size_t page_sz = page > 0 ? static_cast<size_t>(page) : size_t{4096};
   const uint64_t row_bytes = Qwen4PleShardRowBytes(description);
   const bool pin_ple = !staged;
+  // ORT_QWEN4_DEVICE_PLE=1 places the shards in VRAM; Qwen4PleTableIsStaged never stages such a table.
+  const bool device_ple = GetQwen4Env("DEVICE_PLE") == "1";
+  if (device_ple && staged)
+    throw std::runtime_error("qwen4_graph: ORT_QWEN4_DEVICE_PLE=1 cannot be combined with a staged PLE table");
   if (!pin_ple) params.pad_ |= QWEN4_PLANE_PLE_STAGED;
   long long first_row = 0;
   bool pin_copies = false;  // the driver refused the read-only mapping: every shard is pinned as a private copy
@@ -2165,7 +2180,7 @@ Qwen4PleTable::Qwen4PleTable(Qwen4Plane& plane, const std::filesystem::path& tab
       }
       (void)madvise(base, map_len, MADV_WILLNEED);
       mappings_.push_back(Mapping{base, map_len, nullptr});
-      if (GetQwen4Env("DEVICE_PLE") == "1") {
+      if (device_ple) {
         // A device copy of the shard: the gather kernel reads VRAM.
         void* device_rows = nullptr;
         if (const int error = plane.device_alloc(&device_rows, bytes); error != 0)
@@ -2189,8 +2204,8 @@ Qwen4PleTable::Qwen4PleTable(Qwen4Plane& plane, const std::filesystem::path& tab
         // (1). Pin a writable MAP_PRIVATE mapping of the shard instead: its copy-on-write pages become private copies
         // (the same host memory as pinning the file's pages) and the file is not modified.
         if (!pin_copies && g_log.enabled && g_log.warning) {
-          Log("warning") << "qwen4_graph: cudaHostRegister of the read-only PLE mapping failed (" << plane.error_string(error)
-                         << "); pinning private copies of the shards instead" << std::endl;
+          Log("warning") << "qwen4_graph: cudaHostRegister of the read-only PLE mapping failed ("
+                         << plane.error_string(error) << "); pinning private copies of the shards instead" << std::endl;
         }
         pin_copies = true;
         const int rw_fd = open(full.c_str(), O_RDONLY);
@@ -2214,6 +2229,7 @@ Qwen4PleTable::Qwen4PleTable(Qwen4Plane& plane, const std::filesystem::path& tab
       params.shard_end[i] = first_row;
     }
     pinned_copy = pin_copies;
+    device_copy = device_ple;
   } catch (...) {
     if (const int error = ReleaseMappings(); error != 0) {
       plane_.Check(error, "cudaHostUnregister(PLE shard) during load rollback");

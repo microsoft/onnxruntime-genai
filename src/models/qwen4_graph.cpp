@@ -34,8 +34,8 @@
 #include <thread>
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
-#include <iostream>
 #endif
+#include <iostream>
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -1552,11 +1552,16 @@ void Qwen4GraphEngine::Initialize(bool is_session_recreation) {
       throw std::runtime_error("DFlash experiment requires unified folded prefill");
     if (!model_.session_info_.HasOutput("aux_hidden_states"))
       throw std::runtime_error("DFlash experiment requires the target graph to expose aux_hidden_states");
-    // A linear DFlash step verifies the drafter's whole block; a UBTree step verifies a tree of at most verify_rows_ - 1
-    // nodes drawn from the block's depths.
+    // A linear DFlash step verifies the drafter's whole block; a UBTree step verifies a tree of at most
+    // verify_rows_ - 1 nodes drawn from the block's depths.
     if (tree_mode_ ? model_.config_->model.dflash2.num_draft_tokens < 1
                    : model_.config_->model.dflash2.num_draft_tokens != verify_rows_ - 1)
       throw std::runtime_error("DFlash draft count must match target prefix-state width");
+    // Sampled tree turns draft from the features prefill saves only for an active sampled proposal.
+    if (tree_mode_ &&
+        model_.config_->model.dflash2.sampled_proposal == Config::Model::Dflash2::SampledProposal::None)
+      throw std::runtime_error(
+          "qwen4_graph: tree verification needs a model.dflash2.sampled_proposal other than \"none\"");
     const bool skip_sanitizer = Qwen4DflashSkipsInputSanitizer();
     auto draft_config = CreateDflash2Config(*model_.config_);
     draft_config->model.embedding.filename.clear();
@@ -1662,16 +1667,23 @@ void Qwen4GraphEngine::Initialize(bool is_session_recreation) {
         FastAppend(prompt);
         FastHandoff();
         size_t pos = 0;
+        // A tree step drafts through DraftTreeSlot (the lattice of every block depth), not a linear chain.
+        const auto warm_draft = [&](size_t rows, size_t position) {
+          if (tree_mode_)
+            DraftTreeSlot(d_dflash_prompt_.data(), rows, position, 1000);
+          else
+            Draft(d_dflash_prompt_.data(), rows, position, 1000, true);
+        };
         if (const auto saved = slot_dflash_prompt_[0].TakeSavedChunk()) {
           for (int rep = 0; rep < 5; ++rep) {
             dflash_->ReleaseAll();
-            Draft(d_dflash_prompt_.data(), saved->rows, saved->position, 1000, true);
+            warm_draft(saved->rows, saved->position);
           }
           pos = saved->position + saved->rows;
         }
         for (size_t r = 1; r <= (max_batch_ == 1 ? size_t{1} : static_cast<size_t>(verify_rows_)); ++r) {
           for (int rep = 0; rep < 5; ++rep) {
-            Draft(d_dflash_prompt_.data(), r, pos, 1000, true);
+            warm_draft(r, pos);
             pos += r;
           }
           // A drafter that pads its decode steps replays the one graph the first row width captured for every width.
@@ -1736,10 +1748,10 @@ void Qwen4GraphEngine::Initialize(bool is_session_recreation) {
   if (PrefixCachingEnabled()) DescribeState();
   if (g_log.enabled)
     Log("qwen4_graph") << "engine ready: ple register " << ple_register_seconds << " s ("
-                       << (ple_staged_                        ? "staged"
-                           : ple_->pinned_copy                ? "pinned copy"
-                           : GetQwen4Env("DEVICE_PLE") == "1" ? "device"
-                                                              : "pinned")
+                       << (ple_staged_          ? "staged"
+                           : ple_->pinned_copy  ? "pinned copy"
+                           : ple_->device_copy  ? "device"
+                                                : "pinned")
                        << "), warmup " << warmup_seconds
                        << " s, mtp=" << mtp_enabled_ << " fold=" << fold_ << " fast_prefill=" << (fast_ != nullptr) << std::endl;
 }
@@ -2392,16 +2404,23 @@ void Qwen4GraphEngine::BuildTarget() {
     }
   }
 
-  // A target with tree_parent_ids verifies UBTree trees: its compact captures cover every verify row (a tree can accept a
-  // path that ends at its last row), so it verifies `capacity` rows instead of capacity + 1.
+  // A target with tree_parent_ids verifies UBTree trees: its compact captures cover every verify row (a tree can accept
+  // a path that ends at its last row), so it verifies `capacity` rows instead of capacity + 1.
   tree_mode_ = info.HasInput(kQwen4TreeParentIds);
   if (tree_mode_) {
     if (model_.config_->model.dflash2.tree_budget <= 0 || model_.config_->model.dflash2.filename.empty())
-      throw std::runtime_error("qwen4_graph: a target with tree_parent_ids needs a UBTree drafter (model.dflash2.tree_budget > 0)");
+      throw std::runtime_error(
+          "qwen4_graph: a target with tree_parent_ids needs a UBTree drafter (model.dflash2.tree_budget > 0)");
     if (max_batch_ != 1 || model_.dual_gpu_ || !fold_)
-      throw std::runtime_error("qwen4_graph: tree verification supports one request slot on one GPU with the fold stack");
+      throw std::runtime_error(
+          "qwen4_graph: tree verification supports one request slot on one GPU with the fold stack");
     if (!plane_.tree_gather_rows || !plane_.tree_pool_index_keys)
       throw std::runtime_error("qwen4_graph: the plane library lacks the tree commit exports");
+    // The tree commit gathers and re-pools the resident QSA KV rows; streamed (hot-window) caches are not handled.
+    if (kv_streaming_)
+      throw std::runtime_error(
+          "qwen4_graph: tree verification does not support QSA KV streaming; set the session option "
+          "ep.cuda.dsa_kv_hot_cache_tokens=0");
   }
   // Detect multi-draft verification width from target graph outputs (state_update.* -> S = capacity+1,
   // present_mid3 -> S=4, present_mid2 -> S=3, else S=2).
@@ -2787,7 +2806,8 @@ void Qwen4GraphEngine::BuildTarget() {
     if (info.HasInput("logits_indices"))
       set64(NewDeviceTensor(in.tensors, "logits_indices", {rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64), arange);
     if (tree_mode_) {
-      DevTensor* parents = NewDeviceTensor(in.tensors, kQwen4TreeParentIds, {rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32);
+      DevTensor* parents =
+          NewDeviceTensor(in.tensors, kQwen4TreeParentIds, {rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32);
       set32(parents, std::vector<int32_t>(static_cast<size_t>(rows), -2));
       in.tree_parents = parents->ptr;
     }
@@ -3809,11 +3829,11 @@ void Qwen4GraphEngine::Reset() {
   if (tree_profile_ && tree_steps_ > 0) {
     const double steps = static_cast<double>(tree_steps_);
     std::cerr << "qwen4_graph tree profile: " << tree_steps_ << " steps, AL "
-              << 1.0 + static_cast<double>(tree_accepted_) / steps << ", ms/step draft " << 1e3 * tree_seconds_[0] / steps
-              << " enqueue " << 1e3 * tree_seconds_[1] / steps << " wait " << 1e3 * tree_seconds_[2] / steps
-              << " commit " << 1e3 * tree_seconds_[3] / steps << " (draft: sync " << 1e3 * tree_seconds_[4] / steps
-              << " propose " << 1e3 * tree_seconds_[5] / steps << " build " << 1e3 * tree_seconds_[6] / steps << ")"
-              << std::endl;
+              << 1.0 + static_cast<double>(tree_accepted_) / steps << ", ms/step draft "
+              << 1e3 * tree_seconds_[0] / steps << " enqueue " << 1e3 * tree_seconds_[1] / steps << " wait "
+              << 1e3 * tree_seconds_[2] / steps << " commit " << 1e3 * tree_seconds_[3] / steps << " (draft: sync "
+              << 1e3 * tree_seconds_[4] / steps << " propose " << 1e3 * tree_seconds_[5] / steps << " build "
+              << 1e3 * tree_seconds_[6] / steps << ")" << std::endl;
     tree_steps_ = tree_accepted_ = 0;
     for (double& seconds : tree_seconds_) seconds = 0.0;
   }

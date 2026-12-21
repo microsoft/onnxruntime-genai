@@ -170,10 +170,11 @@ typedef int (*Qwen4PlaneDflashSelectReqFn)(void* stream, const void* candidates,
 typedef int (*Qwen4PlaneReplayStateUpdatesFn)(void* stream, const void* descs, int fast_count, int generic_count,
                                               int fast_blocks_per_descriptor, int kept_count);
 
-// Speculative-tree commit (optional exports "qwen4_plane_tree_gather_rows" and "qwen4_plane_tree_pool_index_keys"). A tree
-// verify step writes every per-row result (compact captures, QSA KV rows, drafter features) at its row; once the walk accepted
-// a root-to-leaf path, tree_gather_rows moves path[i] to row i so the accepted rows form the prefix the replay and the drafter
-// expect, and tree_pool_index_keys re-pools the QSA index-key blocks the path closed (a tree verify pools them in row order).
+// Speculative-tree commit (optional exports "qwen4_plane_tree_gather_rows" and "qwen4_plane_tree_pool_index_keys"). A
+// tree verify step writes every per-row result (compact captures, QSA KV rows, drafter features) at its row; once the
+// walk accepted a root-to-leaf path, tree_gather_rows moves path[i] to row i so the accepted rows form the prefix the
+// replay and the drafter expect, and tree_pool_index_keys re-pools the QSA index-key blocks the path closed (a tree
+// verify pools them in row order).
 #define QWEN4_PLANE_MAX_TREE_ROWS 32
 typedef struct Qwen4TreeRowsDesc {
   void* base;           // row 0 of the first row set
@@ -181,11 +182,12 @@ typedef struct Qwen4TreeRowsDesc {
   uint64_t row_bytes;   // bytes of a row to move (a multiple of 4)
   uint64_t set_count;   // independent row sets (for example KV heads), >= 1
   uint64_t set_stride;  // bytes between row sets
-  uint32_t positional;  // 1: the rows of a set are positions, offset by the committed length the call passes (KV caches)
+  // 1: the rows of a set are positions, offset by the committed length the call passes (KV caches)
+  uint32_t positional;
   uint32_t reserved;
 } Qwen4TreeRowsDesc;
-// path: kept (1 .. QWEN4_PLANE_MAX_TREE_ROWS) host rows, path[0] = 0 and strictly increasing (topological rows), so the copies
-// run in ascending order and each reads a row none of them has written yet. Returns 0 or a cudaError_t.
+// path: kept (1 .. QWEN4_PLANE_MAX_TREE_ROWS) host rows, path[0] = 0 and strictly increasing (topological rows), so the
+// copies run in ascending order and each reads a row none of them has written yet. Returns 0 or a cudaError_t.
 typedef int (*Qwen4PlaneTreeGatherRowsFn)(void* stream, const void* descs, int count, const int32_t* path, int kept,
                                           int64_t row_offset);
 typedef struct Qwen4TreePoolDesc {
@@ -201,17 +203,17 @@ typedef struct Qwen4TreePoolDesc {
   int32_t state_capacity;
   int32_t reserved;
 } Qwen4TreePoolDesc;
-// Pools, normalizes and rotates (the arithmetic of the target's indexer) every block that the first `kept` raw keys close after
-// the buffered tokens, writing index_key[committed + k]. Returns 0 or a cudaError_t.
+// Pools, normalizes and rotates (the arithmetic of the target's indexer) every block that the first `kept` raw keys
+// close after the buffered tokens, writing index_key[committed + k]. Returns 0 or a cudaError_t.
 typedef int (*Qwen4PlaneTreePoolIndexKeysFn)(void* stream, const void* descs, int count, int kept);
 
-// Tree-verify row preparation with a staged (host-gathered) PLE table (optional export "qwen4_plane_prep_tree_staged"). Row r
-// is token tokens[r] at position state[1] + depths[r] whose n-gram context is the one its parent row produced (row 0:
-// ctx_in); parents[0] = -1 and parents[r] < r. One synchronizing read of state[1] and ctx_in serves every row (a per-row
-// prep reads its token, position and context back from the device), the rows' table rows are gathered on the host, and
-// one launch per row writes input_ids / position_ids / ctx_out / ple at the given byte strides (row 0 also writes
-// `committed`). Returns cudaErrorNotSupported when the table is not staged (rows are then prepared one by one), otherwise
-// 0 or a cudaError_t.
+// Tree-verify row preparation with a staged (host-gathered) PLE table (optional export "qwen4_plane_prep_tree_staged").
+// Row r is token tokens[r] at position state[1] + depths[r] whose n-gram context is the one its parent row produced
+// (row 0: ctx_in); parents[0] = -1 and parents[r] < r. One synchronizing read of state[1] and ctx_in serves every row
+// (a per-row prep reads its token, position and context back from the device), the rows' table rows are gathered on the
+// host, and one launch per row writes input_ids / position_ids / ctx_out / ple at the given byte strides (row 0 also
+// writes `committed`). Returns cudaErrorNotSupported when the table is not staged (rows are then prepared one by one),
+// otherwise 0 or a cudaError_t.
 typedef int (*Qwen4PlanePrepTreeStagedFn)(void* stream, const void* P, int rows, const int64_t* tokens,
                                           const int32_t* parents, const int32_t* depths, const void* ctx_in,
                                           void* ctx_out, size_t ctx_stride, void* input_ids, void* position_ids,

@@ -926,6 +926,8 @@ void Qwen4GraphExecutor::Decode(ScheduledRequests& scheduled_requests, Execution
             owner->ExternalTargetDistribution(logits, indices, probs);
           };
       step.sampled_draft_callbacks.uniform = [owner]() { return owner->SampleExternalUniform(); };
+      step.sampled_draft_callbacks.draft_rng = [owner]() -> std::mt19937& { return owner->ExternalDraftRng(); };
+      step.sampled_draft_callbacks.is_stop = [owner](int32_t token) { return owner->IsStopToken(token); };
       const auto& policy = request->TurnPolicy();
       step.sampled_draft_callbacks.temperature = policy.temperature;
       step.sampled_draft_callbacks.top_k = policy.top_k;

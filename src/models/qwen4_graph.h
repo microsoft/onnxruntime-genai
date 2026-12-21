@@ -1027,11 +1027,11 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   std::array<std::vector<std::vector<int32_t>>, kMaxBatch> sampled_draft_dist_indices_;
   std::array<std::vector<std::vector<float>>, kMaxBatch> sampled_draft_dist_probs_;
   std::array<bool, kMaxBatch> sampled_inflight_{};
-  // ---- speculative tree (UBTree) verification: model.dflash2.tree_budget > 0 and a target with tree_parent_ids, one slot ----
-  // Every step verifies the root (pending token) plus up to verify_rows_ - 1 tree nodes in topological rows, walks the
-  // tree on the host (greedy: argmax rows; sampled: the request's sampler at each visited node), compacts the accepted
-  // rows into a prefix (captures, QSA KV rows, drafter features), re-pools the QSA index blocks the path closed and
-  // replays the path's transitions from the pre-step bank.
+  // ---- speculative tree (UBTree) verification: model.dflash2.tree_budget > 0, a target with tree_parent_ids ----
+  // One request slot. Every step verifies the root (pending token) plus up to verify_rows_ - 1 tree nodes in
+  // topological rows, walks the tree on the host (greedy: argmax rows; sampled: the request's sampler at each visited
+  // node), compacts the accepted rows into a prefix (captures, QSA KV rows, drafter features), re-pools the QSA index
+  // blocks the path closed and replays the path's transitions from the pre-step bank.
   uint8_t* TreeLinearParents(int64_t rows);
   void DraftTreeSlot(const uint8_t* features, size_t rows, size_t position, int32_t anchor);
   void EnqueueTreeStep();
@@ -1050,7 +1050,6 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   // Sampled turns: each node's proposal distribution (point mass for a deterministic child, the renormalized tail for
   // the sampled one), indexed by row - 1; empty when the tree is deterministic.
   std::vector<TargetTokenSelection> tree_distributions_;
-  std::mt19937 tree_draft_rng_{0x5eed};
   PlaneBuffer tree_linear_parents_;
   PlaneBuffer tree_tokens_dev_;
   PlaneHostBuffer tree_host_;         // tokens (int64 rows) | parents (int32 rows) | next_tokens (int64 rows)

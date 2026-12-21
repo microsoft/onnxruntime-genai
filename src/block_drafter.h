@@ -235,7 +235,8 @@ struct BlockDrafter {
   // Window from which a new or released request may join at a non-zero position; 0 when every
   // request must ingest its context from position 0 (full-attention and DSpark drafters).
   size_t RejoinContextWindow() const noexcept {
-    // A full-attention UBTree drafter needs the whole context; a windowed one (a DFlash 2 backbone) rejoins from its window.
+    // A full-attention UBTree drafter needs the whole context; a windowed one (a DFlash 2 backbone) rejoins from its
+    // window.
     return (config_.is_dspark || (config_.is_ubtree && config_.sliding_window <= 0)) ? 0 : context_window_;
   }
 
