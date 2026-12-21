@@ -26,6 +26,12 @@
 // External global variable from main.cpp for custom model path
 extern std::string g_custom_model_path;
 
+TEST(ModelTests, MuseGlimmerUsesGenericVLMPath) {
+  EXPECT_TRUE(Generators::ModelType::IsVLM("muse_glimmer"));
+  EXPECT_FALSE(Generators::ModelType::IsQwenVLFamily("muse_glimmer"));
+  EXPECT_FALSE(Generators::ModelType::IsPipe("muse_glimmer"));
+}
+
 TEST(ModelTests, MultimodalPipelineTypes) {
   for (const auto* model_type : {"fara", "qwen2_5_vl", "qwen3_vl", "gemma4"}) {
     EXPECT_TRUE(Generators::ModelType::IsPipe(model_type)) << model_type;

@@ -29,6 +29,8 @@ struct QwenImageProcessor : Processor {
 
   ONNXTensorElementDataType pixel_values_type_;
   int64_t patch_size_{14};  // Qwen2.5-VL uses 14, Qwen3-VL uses 16
+  // Muse Glimmer's chat template emits one <|patch|> per image instead of vision_start/pad/end markers.
+  bool expand_image_patch_placeholders_{false};
 };
 
 struct LingImageProcessor : QwenImageProcessor {
