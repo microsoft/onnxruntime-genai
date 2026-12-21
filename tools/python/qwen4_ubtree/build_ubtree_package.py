@@ -17,7 +17,7 @@ The package keeps the target weights byte for byte (hard links) and changes
   lattice as the trained block 16, and a tree of ``budget`` nodes never reaches deeper), and the UBTree selector
   lattice ``alpha_d * logit[cand] + lambda_d * (pred[prev] o proj(h_d)) . succ[cand]`` over the materialized factor
   tables; its LM head is the source DFlash-2 drafter's INT4 copy of the target LM head (``--lm-head-bits 8`` shares
-  the target's INT8 one instead);
+  the target's INT8 one instead, the default when the source drafter has no INT4 copy);
 - ``tree_qsa_constants.{txt,bin}``: the float32 QSA key norms and indexer rotary tables the runtime re-pools the index
   blocks of an accepted path with;
 - ``weights_pool.txt``: also pools the LM head for the drafter session when it shares the target's;
@@ -54,6 +54,7 @@ sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE.parent / "qwen4"))
 
 import make_tree_target  # noqa: E402
+from package_paths import reject_output_overlap  # noqa: E402
 
 REPLACED = {
     "model_int8kv.onnx",
@@ -65,24 +66,75 @@ REPLACED = {
 }
 
 
+TREE_TARGET = "model_int8kv.onnx"
+
+
+def is_unpatched_target(relative: Path) -> bool:
+    """Target graph variants (``model*.onnx``, ``target/model_s*.onnx``) other than the patched tree target: the
+    runtime could select them (context tiers, MTP widths) and verify chains, so the package leaves them out."""
+    name = relative.name
+    if relative.suffix != ".onnx" or relative == Path(TREE_TARGET):
+        return False
+    return (len(relative.parts) == 1 and name.startswith("model")) or (
+        relative.parts[0] == "target" and name.startswith("model_s")
+    )
+
+
 def link_unchanged(source: Path, out: Path) -> None:
-    for entry in sorted(source.iterdir()):
-        if entry.name in REPLACED or entry.name.startswith("."):
+    """Hard-links every unchanged asset (recursively, at its package-relative path) into ``out``."""
+    for entry in sorted(source.rglob("*")):
+        relative = entry.relative_to(source)
+        if any(part.startswith(".") for part in relative.parts) or not entry.is_file():
             continue
-        target = out / entry.name
-        if target.exists():
+        if (len(relative.parts) == 1 and entry.name in REPLACED) or is_unpatched_target(relative):
+            continue
+        target = out / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists() or target.is_symlink():
             target.unlink()
-        if entry.is_file():
-            os.link(entry, target)
+        os.link(entry, target)
 
 
 def write_tree_target(source: Path, out: Path, capacity: int) -> onnx.ModelProto:
-    model = onnx.load(source / "model_int8kv.onnx", load_external_data=False)
+    model = onnx.load(source / TREE_TARGET, load_external_data=False)
+    for graph_input in model.graph.input:
+        if graph_input.name.endswith((".index_key", ".index_buffer")):
+            if graph_input.type.tensor_type.elem_type != onnx.TensorProto.FLOAT:
+                raise ValueError(f"{graph_input.name}: tree verification re-pools float32 QSA index caches only")
     counts = make_tree_target.patch(model)
     old = make_tree_target.set_capture_capacity(model, capacity)
-    onnx.save(model, out / "model_int8kv.onnx")
+    onnx.save(model, out / TREE_TARGET)
     print(f"tree target: {dict(counts)}, capture rows {old} -> {capacity}")
     return model
+
+
+def float32_initializer(tensor: onnx.TensorProto, folder: Path) -> np.ndarray:
+    """A FLOAT, FLOAT16 or BFLOAT16 initializer (inline or external data) as float32."""
+    kinds = {
+        onnx.TensorProto.FLOAT: np.float32,
+        onnx.TensorProto.FLOAT16: np.float16,
+        onnx.TensorProto.BFLOAT16: np.uint16,
+    }
+    if tensor.data_type not in kinds:
+        raise ValueError(f"{tensor.name}: expected a float32, float16 or bfloat16 tensor")
+    dtype = kinds[tensor.data_type]
+    count = int(np.prod(tensor.dims, dtype=np.int64))
+    if tensor.data_location == onnx.TensorProto.EXTERNAL:
+        ext = {e.key: e.value for e in tensor.external_data}
+        with open(folder / ext["location"], "rb") as handle:
+            handle.seek(int(ext.get("offset", 0)))
+            values = np.frombuffer(handle.read(count * np.dtype(dtype).itemsize), dtype=dtype)
+    elif tensor.raw_data:
+        values = np.frombuffer(tensor.raw_data, dtype=dtype)
+    elif tensor.data_type == onnx.TensorProto.FLOAT:
+        values = np.asarray(tensor.float_data, dtype=np.float32)
+    else:  # float16 / bfloat16 bit patterns stored in int32_data
+        values = np.asarray(tensor.int32_data, dtype=np.uint32).astype(np.uint16).view(dtype)
+    if values.size != count:
+        raise ValueError(f"{tensor.name}: {values.size} values, expected {count}")
+    if tensor.data_type == onnx.TensorProto.BFLOAT16:
+        values = (values.astype(np.uint32) << 16).view(np.float32)
+    return values.astype(np.float32).reshape(tuple(tensor.dims))
 
 
 def write_qsa_constants(source: Path, out: Path, target: onnx.ModelProto) -> None:
@@ -93,22 +145,13 @@ def write_qsa_constants(source: Path, out: Path, target: onnx.ModelProto) -> Non
         if node.op_type != "PackedSparseAttentionIndexer":
             continue
         layer = int(node.name.split("layers.")[1].split("/")[0])
-        knorm = inits[node.input[3]]
-        if knorm.data_type != onnx.TensorProto.FLOAT:
-            raise ValueError(f"{node.input[3]}: expected a float32 key norm")
-        norms[layer] = numpy_helper.to_array(knorm).astype(np.float32).reshape(128)
+        norms[layer] = float32_initializer(inits[node.input[3]], source).reshape(128)
         epsilon = next(helper.get_attribute_value(a) for a in node.attribute if a.name == "epsilon")
         cos_name, sin_name = node.input[4], node.input[5]
-    tables = []
-    for name in (cos_name, sin_name):
-        tensor = inits[name]
-        ext = {e.key: e.value for e in tensor.external_data}
-        if tensor.data_type != onnx.TensorProto.FLOAT:
-            raise ValueError(f"{name}: expected a float32 rotary table")
-        rows, width = tensor.dims
-        with open(source / ext["location"], "rb") as handle:
-            handle.seek(int(ext["offset"]))
-            tables.append(np.frombuffer(handle.read(int(ext["length"])), dtype=np.float32).reshape(rows, width))
+    if not norms:
+        raise ValueError("target has no PackedSparseAttentionIndexer")
+    # The source exporter may store the norms and rotary tables in bfloat16; float32 holds them exactly.
+    tables = [float32_initializer(inits[name], source) for name in (cos_name, sin_name)]
     lines = [
         "qwen4_tree_qsa_consts 1",
         "file tree_qsa_constants.bin",
@@ -183,6 +226,8 @@ def converted_drafter(
             raise ValueError(f"draft block {block} must lie in [2, {trained}] (the trained block)")
         if not dfl.get("is_causal", config.get("is_causal", False)):
             raise ValueError("only a drafter that is causal within its block can run a truncated block")
+        # DFlashArchSpec reads the top-level flag only.
+        converted["is_causal"] = True
         converted["dflash_config"]["block_size"] = block
         if "block_size" in converted:
             converted["block_size"] = block
@@ -247,7 +292,7 @@ def use_source_int4_lm_head(model: onnx.ModelProto, source: Path, out: Path) -> 
     """Points the drafter's LM head at the source DFlash-2 drafter's INT4 copy of the target LM head (appended to
     ubtree.onnx.data): the UBTree drafter scores with the same frozen target LM head, and the INT4 GEMV is cheaper
     per draft than the target's INT8 one."""
-    names = ("dflash2.lm_head.int4.qweight", "dflash2.lm_head.int4.scales")
+    names = INT4_LM_HEAD
     src = onnx.load(source / "dflash2.onnx", load_external_data=False)
     found = {t.name: t for t in src.graph.initializer if t.name in names}
     if set(found) != set(names):
@@ -283,6 +328,15 @@ def use_source_int4_lm_head(model: onnx.ModelProto, source: Path, out: Path) -> 
     keep = [t for t in model.graph.initializer if t.name not in old_inputs]
     del model.graph.initializer[:]
     model.graph.initializer.extend(keep)
+
+
+INT4_LM_HEAD = ("dflash2.lm_head.int4.qweight", "dflash2.lm_head.int4.scales")
+
+
+def default_lm_head_bits(source: Path) -> int:
+    """4 when the source DFlash-2 drafter carries an INT4 copy of the LM head, otherwise 8 (share the target's)."""
+    model = onnx.load(source / "dflash2.onnx", load_external_data=False)
+    return 4 if set(INT4_LM_HEAD) <= {t.name for t in model.graph.initializer} else 8
 
 
 def write_drafter(
@@ -366,6 +420,18 @@ def write_config(source: Path, out: Path, drafter: dict, args: argparse.Namespac
     # Sampled turns verify a deterministic tree by sampling the target and following the matching child: at these
     # budgets it accepts at least as much as the hybrid (sampled-tail) tree (paired TF-EAL at T=1).
     dflash["sampled_proposal"] = args.sampled_proposal
+    # Only the patched tree target can verify trees: every profile runs it, without KV hot-cache streaming (tree
+    # verification does not support it).
+    decoder = config["model"]["decoder"]
+    decoder["filename"] = TREE_TARGET
+    decoder.setdefault("session_options", {})["ep.cuda.dsa_kv_hot_cache_tokens"] = "0"
+    for profile in config.get("runtime_profiles", []):
+        overlay_decoder = profile.get("overlay", {}).get("model", {}).get("decoder")
+        if overlay_decoder is None:
+            continue
+        if "filename" in overlay_decoder:
+            overlay_decoder["filename"] = TREE_TARGET
+        overlay_decoder.get("session_options", {}).pop("ep.cuda.dsa_kv_hot_cache_tokens", None)
     if args.tail_temperature is not None:
         dflash["tree_tail_temperature"] = args.tail_temperature
     config.setdefault("speculative", {})["max_draft_tokens"] = args.tree_budget
@@ -427,8 +493,9 @@ def main() -> None:
         "--lm-head-bits",
         type=int,
         choices=(4, 8),
-        default=4,
-        help="drafter LM head: 4 = the source DFlash-2 drafter's INT4 copy, 8 = share the target's INT8",
+        default=None,
+        help="drafter LM head: 4 = the source DFlash-2 drafter's INT4 copy, 8 = share the target's INT8 (default: 4 "
+        "when the source drafter has the INT4 copy, otherwise 8)",
     )
     parser.add_argument(
         "--selector-top-k",
@@ -447,6 +514,15 @@ def main() -> None:
     args = parser.parse_args()
     if (args.drafter is None) == (not args.keep_source_drafter):
         parser.error("pass exactly one of --drafter and --keep-source-drafter")
+    if not make_tree_target.MIN_TREE_BUDGET <= args.tree_budget <= make_tree_target.MAX_TREE_BUDGET:
+        parser.error(
+            f"--tree-budget must lie in [{make_tree_target.MIN_TREE_BUDGET}, {make_tree_target.MAX_TREE_BUDGET}]"
+        )
+    args.out = reject_output_overlap(
+        args.out, {"--source": args.source, "--drafter": args.drafter, "--target": args.target}
+    )
+    if args.lm_head_bits is None and not args.keep_source_drafter:
+        args.lm_head_bits = default_lm_head_bits(args.source)
     args.out.mkdir(parents=True, exist_ok=True)
     link_unchanged(args.source, args.out)
     target = write_tree_target(args.source, args.out, args.tree_budget + 1)

@@ -30,9 +30,27 @@ TREE_INPUT = "tree_parent_ids"
 FLAT_POSITIONS = "tree.position_ids_flat"
 
 
+# The folded SpeculativePrefixCommit serves 3..8 verify rows, so a tree has 2..7 nodes besides its root.
+MIN_CAPTURE_CAPACITY = 3
+MAX_CAPTURE_CAPACITY = 8
+MIN_TREE_BUDGET = MIN_CAPTURE_CAPACITY - 1
+MAX_TREE_BUDGET = MAX_CAPTURE_CAPACITY - 1
+
+
 def set_capture_capacity(model: onnx.ModelProto, capacity: int) -> int:
-    """Captures `capacity` rows per step (a tree of `capacity` rows can accept a path that ends at its last row)."""
+    """Captures `capacity` rows per step (a tree of `capacity` rows can accept a path that ends at its last row) and
+    sets the folded SpeculativePrefixCommit to as many verify rows (head_rows)."""
+    if not MIN_CAPTURE_CAPACITY <= capacity <= MAX_CAPTURE_CAPACITY:
+        raise ValueError(f"capture capacity {capacity} must lie in [{MIN_CAPTURE_CAPACITY}, {MAX_CAPTURE_CAPACITY}]")
     graph = model.graph
+    for node in graph.node:
+        if node.op_type != "SpeculativePrefixCommit":
+            continue
+        head_rows = next((a for a in node.attribute if a.name == "head_rows"), None)
+        if head_rows is None:
+            node.attribute.append(helper.make_attribute("head_rows", capacity))
+        else:
+            head_rows.i = capacity
     old = None
     for node in graph.node:
         for attribute in node.attribute:

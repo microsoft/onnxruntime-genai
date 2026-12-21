@@ -71,14 +71,28 @@ def main() -> None:
     model = load_model(args.package)
     engine = og.Engine(model)
     buffer = engine.create_event_buffer(64)
+
+    def run_until_done() -> tuple[list[int], float | None]:
+        """Runs the engine until no request is pending; the tokens and the time of the first one."""
+        tokens = []
+        first = None
+        while engine.has_pending_requests():
+            for event in engine.run(buffer):
+                if event.flags & (og.EngineEventFlags.FAILED | og.EngineEventFlags.CAPACITY_BLOCKED):
+                    raise RuntimeError(f"engine failure: flags={event.flags} error={event.error_code}")
+                if event.flags & og.EngineEventFlags.TOKEN:
+                    if first is None:
+                        first = time.perf_counter()
+                    tokens.append(int(event.token))
+        return tokens, first
+
     for row in rows[: args.warmup]:
         request = engine.create_request()
         turn = og.TurnOptions(request)
         turn.set_do_sample(False)
         turn.set_max_generated_tokens(128)
         request.begin_turn(np.asarray(row["prompt_ids"], dtype=np.int32), turn)
-        while engine.has_pending_requests():
-            engine.run(buffer)
+        run_until_done()
         request.close()
     totals = defaultdict(float)
     with open(args.out, "a", encoding="utf-8") as out:
@@ -88,6 +102,9 @@ def main() -> None:
             max_new = args.max_new or len(row["output_ids"])
             if args.max_total:
                 max_new = args.max_total - len(row["prompt_ids"])
+            if max_new <= 0:  # set_max_generated_tokens(0) would lift the cap instead of generating nothing
+                print(f"skip {row['id']}: no token budget left (max_new {max_new})")
+                continue
             stats_before = engine.get_speculative_stats()
             request = engine.create_request()
             turn = og.TurnOptions(request)
@@ -99,18 +116,9 @@ def main() -> None:
             else:
                 turn.set_do_sample(False)
             turn.set_max_generated_tokens(max_new)
-            tokens = []
             start = time.perf_counter()
-            first = None
             request.begin_turn(np.asarray(row["prompt_ids"], dtype=np.int32), turn)
-            while engine.has_pending_requests():
-                for event in engine.run(buffer):
-                    if event.flags & (og.EngineEventFlags.FAILED | og.EngineEventFlags.CAPACITY_BLOCKED):
-                        raise RuntimeError(f"engine failure: flags={event.flags} error={event.error_code}")
-                    if event.flags & og.EngineEventFlags.TOKEN:
-                        if first is None:
-                            first = time.perf_counter()
-                        tokens.append(int(event.token))
+            tokens, first = run_until_done()
             end = time.perf_counter()
             request.close()
             stats = engine.get_speculative_stats()
