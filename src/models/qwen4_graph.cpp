@@ -370,14 +370,23 @@ bool Qwen4HasSeparatePrefillSessions(const Config& config) {
   return q.prefill.enabled && !q.prefill.dense.filename.empty() && q.prefill.dense.filename != config.model.decoder.filename;
 }
 
-Qwen4KvFormatFeatures ResolveQwen4KvFormatFeatures(const Config& config, std::span<const Qwen4KvCacheLayerFormat> layers) {
+namespace {
+
+Qwen4KvCacheLayers Qwen4KvLayersOf(const std::optional<std::vector<Qwen4KvCacheLayerFormat>>& layers) {
+  if (!layers.has_value()) return std::nullopt;
+  return std::span<const Qwen4KvCacheLayerFormat>(*layers);
+}
+
+}  // namespace
+
+Qwen4KvFormatFeatures ResolveQwen4KvFormatFeatures(const Config& config, Qwen4KvCacheLayers layers) {
   namespace kvc = onnxruntime::kv_cache;
   Qwen4KvFormatFeatures out;
   std::vector<kvc::KvCacheFormatPair> pairs;
 
   // The storage width overrides the constructor's estimate only when every side of every cache layer has one.
   bool widths_resolved = true;
-  if (layers.empty()) {
+  if (!layers.has_value()) {
     // The graph is unread: the formats decoder.kv_cache.format declares. A relaxed declaration may not match the graph,
     // which may then keep kernel-private state (CPTC / recent window), so it fails closed. A layer the declaration
     // leaves on auto keeps a width of its own.
@@ -399,7 +408,7 @@ Qwen4KvFormatFeatures ResolveQwen4KvFormatFeatures(const Config& config, std::sp
   } else {
     // The graph's own k_cache_format / v_cache_format attributes: a side without one stores the activation type or a
     // legacy static format of its own.
-    for (const auto& layer : layers) {
+    for (const auto& layer : *layers) {
       kvc::KvCacheFormatPair p;
       const auto graph_side = [&](const std::string& spec, kvc::KvFormat& side) {
         if (spec.empty()) return;
@@ -479,7 +488,7 @@ bool SameQwen4KvFormats(std::span<const Qwen4KvCacheLayerFormat> a, std::span<co
   return by_input(a) == by_input(b);
 }
 
-void ValidateQwen4MultiSlotConfig(const Config& config, std::span<const Qwen4KvCacheLayerFormat> layers) {
+void ValidateQwen4MultiSlotConfig(const Config& config, Qwen4KvCacheLayers layers) {
   const size_t slots = ResolveQwen4MaxBatchSize(config);
   if (slots <= 1) return;
   const auto& q = config.model.qwen4_graph;
@@ -6657,12 +6666,9 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
                        << resolved_filename << " (ORT_QWEN4_MTP_DRAFTS=0 keeps " << resolved_filename << ")" << std::endl;
   }
   const auto target_kv_layers = read_kv_layers(target_filename);
-  const auto no_kv_layers = std::span<const Qwen4KvCacheLayerFormat>{};
   // Several request slots need the fold stack and the unified prefill, and no layer with a CPTC / recent-window format
   // (the graph's own k_cache_format / v_cache_format included): refuse the rest here, not at the first decode.
-  ValidateQwen4MultiSlotConfig(*config_, target_kv_layers.has_value()
-                                             ? std::span<const Qwen4KvCacheLayerFormat>(*target_kv_layers)
-                                             : no_kv_layers);
+  ValidateQwen4MultiSlotConfig(*config_, Qwen4KvLayersOf(target_kv_layers));
   if (!config_->memory_assets_only_ && config_->model_data_spans_.count(target_filename) == 0) {
     ValidateQwen4TargetModelFile(request_slots, root / target_filename);
     if (q.fold.enabled) {
@@ -6841,8 +6847,7 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
     head_s2_kv_layers = read_kv_layers(head_s2_filename);
   }
   const auto graph_features = [](const Config& config, const std::optional<std::vector<Qwen4KvCacheLayerFormat>>& layers) {
-    return ResolveQwen4KvFormatFeatures(
-        config, layers.has_value() ? std::span<const Qwen4KvCacheLayerFormat>(*layers) : std::span<const Qwen4KvCacheLayerFormat>{});
+    return ResolveQwen4KvFormatFeatures(config, Qwen4KvLayersOf(layers));
   };
   const auto auxiliary_config = [&](const std::optional<Config::SessionOptions>& configured, bool inherit) {
     Config aux = *config_;

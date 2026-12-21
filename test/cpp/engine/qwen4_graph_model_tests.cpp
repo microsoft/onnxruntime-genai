@@ -3019,6 +3019,13 @@ TEST(Qwen4CacheShapeTest, RelaxedDeclarationOfAnUnreadGraphFailsClosed) {
   EXPECT_TRUE(f.uses_cptc_or_window);
   EXPECT_TRUE(f.disables_host_streaming);
   EXPECT_THROW(ValidateQwen4MultiSlotConfig(cfg), std::runtime_error);
+
+  // A graph that was read and has no KV cache layer keeps no kernel-private cache state, whatever the declaration.
+  const std::vector<Qwen4KvCacheLayerFormat> no_cache_layers;
+  const auto read = ResolveQwen4KvFormatFeatures(cfg, no_cache_layers);
+  EXPECT_FALSE(read.uses_cptc_or_window);
+  EXPECT_FALSE(read.disables_host_streaming);
+  EXPECT_NO_THROW(ValidateQwen4MultiSlotConfig(cfg, no_cache_layers));
 }
 
 // A graph run in place of the decoder graph (a context tier, an MTP draft count, an offload target) must store the

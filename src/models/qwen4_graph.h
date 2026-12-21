@@ -193,10 +193,15 @@ struct Qwen4KvCacheLayerFormat {
 std::optional<std::vector<Qwen4KvCacheLayerFormat>> ReadQwen4OnnxKvCacheLayerFormats(const std::filesystem::path& model_file);
 std::optional<std::vector<Qwen4KvCacheLayerFormat>> ReadQwen4OnnxKvCacheLayerFormats(std::span<const std::byte> model_bytes);
 
+// The KV cache layers of a graph as ReadQwen4OnnxKvCacheLayerFormats reads them: nullopt when the graph cannot be
+// read, and an empty span when it was read and has no KV cache layer.
+using Qwen4KvCacheLayers = std::optional<std::span<const Qwen4KvCacheLayerFormat>>;
+
 // Classifies the KV format of every cache layer from the graph's own k_cache_format / v_cache_format attributes. Without
 // `layers` (graph unread) it uses the formats decoder.kv_cache.format declares for the paged layers; a relaxed
-// declaration need not match the graph, so it counts as possibly CPTC.
-Qwen4KvFormatFeatures ResolveQwen4KvFormatFeatures(const Config& config, std::span<const Qwen4KvCacheLayerFormat> layers = {});
+// declaration need not match the graph, so it counts as possibly CPTC. A graph read with no KV cache layer keeps no
+// kernel-private cache state.
+Qwen4KvFormatFeatures ResolveQwen4KvFormatFeatures(const Config& config, Qwen4KvCacheLayers layers = std::nullopt);
 
 // Whether a graph that runs in place of the configured decoder graph (a context tier, an MTP draft count, or an offload
 // target) must store the decoder graph's KV cache formats, so that a format variant the config or a runtime profile
@@ -208,7 +213,7 @@ bool Qwen4GraphChoiceKeepsKvFormats(const std::optional<std::vector<Qwen4KvCache
 // Whether two graphs store the same KV cache formats on the same cache inputs.
 bool SameQwen4KvFormats(std::span<const Qwen4KvCacheLayerFormat> a, std::span<const Qwen4KvCacheLayerFormat> b);
 
-void ValidateQwen4MultiSlotConfig(const Config& config, std::span<const Qwen4KvCacheLayerFormat> layers = {});
+void ValidateQwen4MultiSlotConfig(const Config& config, Qwen4KvCacheLayers layers = std::nullopt);
 
 // Number of ORT sessions that read and write the MTP head KV cache: the S=1 and S=2 head sessions without the fold stack;
 // with it the fold target plus head_r2 and the separate head-KV prefill graph when they are used. 0 without MTP.
