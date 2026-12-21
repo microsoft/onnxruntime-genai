@@ -2,6 +2,7 @@
 
 #include "generator/generators.h"
 #include "config_utils.h"
+#include "dll_load_error.h"
 #include "search.h"
 #include "models/model.h"
 #include "models/io/kv_cache.h"
@@ -11,6 +12,8 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#include <string>
+#include <system_error>
 #include <unordered_map>
 
 #if !defined(_WIN32)
@@ -266,6 +269,19 @@ struct Interface : VitisAIInterface {
 
     if (!std::filesystem::exists(ep_path, ec))
       return false;
+
+    // Load the library once before registering it, as OgaRegisterExecutionProviderLibrary does (see CanLoadLibrary),
+    // so one that cannot load or initialize fails here instead of in ONNX Runtime's registration, which can leave a
+    // half-registered library that crashes at environment teardown. CanLoadLibrary takes a narrow path; a path the
+    // narrow encoding cannot represent is registered without this check, as before.
+    std::string library;
+    try {
+      library = ep_path.string();
+    } catch (const std::system_error&) {
+    }
+    if (!library.empty() && !CanLoadLibrary(library.c_str()))
+      throw std::runtime_error("Failed to register Vitis AI execution provider library: " +
+                               DetermineLoadLibraryError(library.c_str()));
 
     try {
       Ort::RegisterExecutionProviderLibrary(&env_, ep_name_, ep_path.native().c_str());
