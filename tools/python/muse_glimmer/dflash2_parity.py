@@ -24,7 +24,7 @@ import torch
 from dflash2_ref import CORPUS, QUANTIZED, GlimmerDFlash2, accepted, lattice_walk
 from genai_tools import plugin_library
 from onnx import TensorProto
-from ort_runner import _ONNX_FROM_TORCH
+from ort_runner import _ONNX_FROM_TORCH, register_cuda_plugin
 from pytorch_ref import GlimmerRef
 from quant_utils import dequantize_blockwise, quantize_blockwise, quantize_int4_mse
 from safetensors.torch import load_file
@@ -53,11 +53,7 @@ def main():
     ap.add_argument("--positions", type=int, default=8)
     args = ap.parse_args()
 
-    try:
-        ort.register_execution_provider_library("CUDAExecutionProvider", plugin_library())
-    except Exception as exc:
-        if "already" not in str(exc).lower():
-            raise
+    register_cuda_plugin(plugin_library())
     so = ort.SessionOptions()
     so.add_session_config_entry("ep.cuda.fpa_intb_gemm", "1")
     device = next(d for d in ort.get_ep_devices() if d.ep_name == "CUDAExecutionProvider")

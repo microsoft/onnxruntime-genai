@@ -124,6 +124,11 @@ class Recipe:
     # search, and a round verifies only the best 7 nodes unless the full tree is expected to earn its cost (16 rows cost
     # 1.22x 8 rows on H200). SPEED-Bench c1 (greedy, H200): 314 tok/s geomean instead of 297 for the chain.
     tree: bool = False
+    # Prompt products of the INT4 MatMulNBits nodes (from 512 rows) run as FP8 E4M3 GEMMs on SM 9.0
+    # (ep.cuda.matmul_nbits_fp8_prefill; other devices ignore it), in the target and the drafter. Decoding keeps the
+    # exact INT4 GEMVs. H200: 32K prefill 9.8K -> 13.8K tok/s, SPEED-Bench c1 +9.7% (TTFT -24% to -33% per cell); KLD
+    # of rows decoded after an FP8-prefilled prompt +0.0001, MMLU-Pro 200 170 -> 169. Needs ORT with the option.
+    fp8_prefill: bool = False
 
     def __post_init__(self):
         if self.kv_cache not in ("bf16", "int8"):
@@ -582,6 +587,7 @@ def write_genai_config(out_dir: Path, recipe: Recipe, args, num_layers: int, dfl
         "ep.cuda.fpa_intb_gemm": "1",
         # Persist the fpA_intB GEMM tactics next to model.onnx, so profiling is paid once per package and GPU type.
         "ep.cuda.gemm_tactic_cache_to_model": "1",
+        **({"ep.cuda.matmul_nbits_fp8_prefill": "1"} if recipe.fp8_prefill else {}),
         "provider_options": [{"cuda": {"enable_cuda_graph": "1"}}],
     }
     config = {

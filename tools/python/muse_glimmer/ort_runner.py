@@ -6,7 +6,8 @@ Mirrors the GenAI Engine bindings: the CPU embedding model produces inputs_embed
 paged block of positions (128 in these packages), sliding-window layers share a ring of blocks addressed through
 block_table_windowed, and the caches are bound to both the past input and the present output so successive calls
 continue the request. Select the GPU with CUDA_VISIBLE_DEVICES and the CUDA plugin EP library with GLIMMER_EP_LIB
-(default: the plugin of the installed onnxruntime package).
+(default: the plugin of the installed onnxruntime package; a package that bundles one loads it on import, so
+GLIMMER_EP_LIB must then name that library).
 """
 
 from __future__ import annotations
@@ -40,6 +41,23 @@ _TORCH_FROM_TYPE = {
 }
 
 
+def register_cuda_plugin(library: str) -> None:
+    """Registers `library` as the CUDAExecutionProvider plugin. An onnxruntime package with a bundled CUDA plugin
+    registers (and loads) it on import, and the loader keeps that library even after re-registration, so a different
+    library cannot take effect in this process: fail instead of silently running the bundled plugin."""
+    bundled = Path(ort.__file__).parent / "capi" / "libonnxruntime_providers_cuda.so"
+    if bundled.is_file() and Path(library).resolve() != bundled.resolve():
+        raise RuntimeError(
+            f"onnxruntime registered its bundled CUDA plugin {bundled} on import, so {library} (GLIMMER_EP_LIB) cannot "
+            "be used in this process; copy it over the bundled library instead"
+        )
+    try:
+        ort.register_execution_provider_library("CUDAExecutionProvider", library)
+    except Exception as exc:
+        if "already" not in str(exc).lower():
+            raise
+
+
 class OrtGlimmer:
     def __init__(
         self,
@@ -59,11 +77,7 @@ class OrtGlimmer:
         block_size = block_size or cfg.get("engine", {}).get("dynamic_batching", {}).get("block_size", 256)
         self.window = dec.get("sliding_window", {}).get("window_size", 0)
         self.windowed = set(dec.get("sliding_window", {}).get("layers", []))
-        try:
-            ort.register_execution_provider_library("CUDAExecutionProvider", plugin or plugin_library())
-        except Exception as exc:
-            if "already" not in str(exc).lower():
-                raise
+        register_cuda_plugin(plugin or plugin_library())
         so = ort.SessionOptions()
         options = {k: v for k, v in dec.get("session_options", {}).items() if k not in ("provider_options", "log_id")}
         options.update(session_config or {})
