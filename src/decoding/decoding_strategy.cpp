@@ -7,6 +7,7 @@
 #include "generator/generators.h"
 #include "search.h"
 #include "decoding/standard_decoding_strategy.h"
+#include "decoding/speech_synthesis_decoding_strategy.h"
 #include "decoding/transducer_decoding_strategy.h"
 #include "decoding/base_speculative_strategy.h"
 #include "decoding/n_gram_decoding_strategy.h"
@@ -31,6 +32,9 @@ std::unique_ptr<DecodingStrategy> MakeDecodingStrategy(Generator& generator) {
   // build the search_/logits pipeline, so they must not read generator.search_.
   if (ModelType::IsTransducer(model.type) || ModelType::IsStreamingEncDecASR(model.type))
     return std::make_unique<TransducerDecodingStrategy>(generator);
+  // Text-to-speech models synthesize audio and never build the search_/logits pipeline either.
+  if (ModelType::IsTTS(model.type))
+    return std::make_unique<SpeechSynthesisDecodingStrategy>(generator);
   const bool uses_ngram = generator.search_->params_->speculative.ngram_size > 0;
   if (model.draft)
     return std::make_unique<BaseSpeculativeStrategy>(generator);

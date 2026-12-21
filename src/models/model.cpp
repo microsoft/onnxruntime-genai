@@ -49,6 +49,7 @@
 #include "qwen4_graph.h"
 #include "speculative_decoding.h"
 #include "whisper.h"
+#include "kokoro.h"
 #include "parakeet.h"
 #include "nemotron_speech.h"
 #include "nemotron_bolt.h"
@@ -1964,6 +1965,8 @@ std::shared_ptr<Model> CreateModel(OrtEnv& ort_env, std::unique_ptr<Config> conf
     return std::make_shared<MoonshineStreamingModel>(std::move(config), ort_env);
   if (ModelType::IsTDT(config->model.type))
     return std::make_shared<ParakeetTdtModel>(std::move(config), ort_env);
+  if (ModelType::IsTTS(config->model.type))
+    return std::make_shared<KokoroModel>(std::move(config), ort_env);
   if (config->model.type == "lfm2_audio" || config->model.type == "lfm3_audio")
     return std::make_shared<MultiModalLanguageModel>(std::move(config), ort_env, /*vision=*/false, /*speech=*/true);
   if (ModelType::IsALM(config->model.type))

@@ -7,12 +7,10 @@
 #include <filesystem>
 
 #include "c_api_utils.hpp"
+#include "models/kokoro.h"
 #include "op_def_struct.h"
 
 namespace Generators {
-namespace {
-constexpr char kTokensInput[] = "tokens";
-}
 
 KokoroTTSProcessor::KokoroTTSProcessor(const Model& model)
     : model_{model.shared_from_this()}, pos_tagger_{model} {
@@ -28,7 +26,7 @@ KokoroTTSProcessor::KokoroTTSProcessor(const Model& model)
   if (!status.IsOk()) {
     throw std::runtime_error("KokoroTTSProcessor initialization: " + status.ToString());
   }
-  model_->config_->AddMapping(kTokensInput, kokoro.inputs.tokens);
+  model_->config_->AddMapping(kKokoroTokensName, kokoro.inputs.tokens);
 }
 
 std::unique_ptr<NamedTensors> KokoroTTSProcessor::Process(const Tokenizer& /*tokenizer*/, const Payload& payload) const {
@@ -63,7 +61,7 @@ std::unique_ptr<NamedTensors> KokoroTTSProcessor::Process(const Tokenizer& /*tok
   auto tokens = OrtValue::CreateTensor<int64_t>(model_->allocator_cpu_, input_ids.Shape());
   std::copy_n(input_ids.Data(), input_ids.NumberOfElement(), tokens->GetTensorMutableData<int64_t>());
   auto result = std::make_unique<NamedTensors>();
-  result->emplace(kTokensInput, std::make_shared<Tensor>(std::move(tokens)));
+  result->emplace(kKokoroTokensName, std::make_shared<Tensor>(std::move(tokens)));
   return result;
 }
 

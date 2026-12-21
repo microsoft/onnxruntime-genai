@@ -27,6 +27,7 @@
 #include "models/nemotron_speech.h"
 #include "models/parakeet.h"
 #include "models/silero_vad.h"
+#include "models/speech_synthesis_state.h"
 #include "models/model_package.h"
 #include "models/non_generative_session.h"
 #include "telemetry/model_telemetry.h"
@@ -790,6 +791,8 @@ bool OGA_API_CALL OgaGenerator_IsSessionTerminated(const OgaGenerator* generator
 
 OgaResult* OGA_API_CALL OgaGenerator_SetModelInput(OgaGenerator* generator, const char* name, OgaTensor* tensor) {
   OGA_TRY
+  if (dynamic_cast<Generators::SpeechSynthesisState*>(generator->state_.get()))
+    throw std::runtime_error("SetModelInput is not supported for text-to-speech models. Pass the processor's output to SetInputs.");
   generator->extra_inputs_.push_back({std::string{name}, tensor->shared_from_this()});
   return nullptr;
   OGA_CATCH
@@ -849,6 +852,8 @@ OgaResult* OGA_API_CALL OgaGenerator_GetNextTokens(const OgaGenerator* generator
     *out_count = tokens.size();
     return nullptr;
   }
+  if (dynamic_cast<Generators::SpeechSynthesisState*>(generator->state_.get()))
+    throw std::runtime_error("Text-to-speech generators produce audio, not tokens. Use GetOutput(\"audio\").");
   auto tokens = generator->search_->GetNextTokens().CopyDeviceToCpu();
   *out = tokens.data();
   *out_count = tokens.size();
@@ -942,6 +947,9 @@ size_t OGA_API_CALL OgaGenerator_GetSequenceCount(const OgaGenerator* generator,
   if (auto* transducer = dynamic_cast<Generators::TransducerState*>(generator->state_.get())) {
     return transducer->GetAllTokens().size();
   }
+  // Text-to-speech generators have no token sequence, and this function cannot report errors.
+  if (dynamic_cast<Generators::SpeechSynthesisState*>(generator->state_.get()))
+    return 0;
   return generator->GetSequence(static_cast<int>(index)).size();
 }
 
@@ -949,6 +957,8 @@ const int32_t* OGA_API_CALL OgaGenerator_GetSequenceData(const OgaGenerator* gen
   if (auto* transducer = dynamic_cast<Generators::TransducerState*>(generator->state_.get())) {
     return transducer->GetAllTokens().data();
   }
+  if (dynamic_cast<Generators::SpeechSynthesisState*>(generator->state_.get()))
+    return nullptr;
   return generator->GetSequence(static_cast<int>(index)).CopyDeviceToCpu().data();
 }
 

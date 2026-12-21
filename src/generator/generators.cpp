@@ -15,6 +15,7 @@
 #include "models/nemotron_speech.h"
 #include "models/nemotron_bolt.h"
 #include "models/parakeet.h"
+#include "models/speech_synthesis_state.h"
 #include "sequences.h"
 #include "models/env_utils.h"
 #include "models/model.h"
@@ -638,6 +639,16 @@ Generator::Generator(const Model& model, const GeneratorParams& params)
     LogGeneratorCreate(params);
     return;
   }
+  // Text-to-speech models also bypass search: each step synthesizes audio from SetInputs.
+  if (ModelType::IsTTS(model_type)) {
+    state_ = model.CreateState({}, params);
+    speech_synthesis_state_ = dynamic_cast<SpeechSynthesisState*>(state_.get());
+    if (!speech_synthesis_state_)
+      throw std::runtime_error("Text-to-speech model type '" + model_type + "' did not create a speech synthesis state.");
+    strategy_ = MakeDecodingStrategy(*this);
+    LogGeneratorCreate(params);
+    return;
+  }
 
   if (params.search.max_length == 0)
     throw std::runtime_error("search max_length is 0");
@@ -774,6 +785,7 @@ void Generator::AppendTokens(cpu_span<const int32_t> input_ids) {
   DurationTrace trace{"Generator::AppendTokens"};
 
   ThrowErrorIfSessionTerminated(state_->session_terminated_);
+  ThrowIfSpeechSynthesis("AppendTokens");
   if (input_ids.size() == 0)
     throw std::runtime_error("input_ids is empty");
   ThrowIfAppendExceedsMaxLength(PaddedInputIdsSize(input_ids.size()));
@@ -839,6 +851,7 @@ void Generator::AppendTokens(DeviceSpan<int32_t> input_ids) {
   DurationTrace trace{"Generator::AppendTokensDevice"};
 
   ThrowErrorIfSessionTerminated(state_->session_terminated_);
+  ThrowIfSpeechSynthesis("AppendTokens");
   if (input_ids.empty())
     throw std::runtime_error("input_ids is empty");
   ThrowIfAppendExceedsMaxLength(input_ids.size());
@@ -890,6 +903,15 @@ void Generator::SetInputs(const NamedTensors& named_tensors) {
   if (ModelType::IsLLM(model_type) ||
       (ModelType::IsPipe(model_type) && !ModelType::IsVLM(model_type) && !ModelType::IsMMM(model_type))) {
     throw std::runtime_error("Please use generator.AppendTokens for " + model_->config_->model.type + ". SetInputs is not supported for this model type.");
+  }
+
+  // Speech synthesis takes the processor's outputs as they are; the state validates them.
+  if (speech_synthesis_state_) {
+    std::vector<ExtraInput> inputs;
+    for (const auto& [name, tensor] : named_tensors)
+      inputs.push_back({model_->config_->GetGraphName(name).first, tensor});
+    speech_synthesis_state_->SetExtraInputs(inputs);
+    return;
   }
 
   // Multimodal states take extra inputs only once, so later images or audio would be dropped while
@@ -1025,11 +1047,16 @@ void Generator::SetRuntimeOption(const char* key, const char* value) {
 size_t Generator::TokenCount() const {
   if (transducer_state_)
     return transducer_state_->TokenCount();
+  if (speech_synthesis_state_)
+    return speech_synthesis_state_->TokenCount();
   return static_cast<size_t>(search_->GetSequenceLength());
 }
 
 bool Generator::IsDone() {
   ThrowErrorIfSessionTerminated(state_->session_terminated_);
+
+  if (speech_synthesis_state_)
+    return speech_synthesis_state_->IsDone();
 
   if (transducer_state_) {
     // Pending mel input means we haven't started processing this chunk yet
@@ -1059,6 +1086,7 @@ bool Generator::IsSessionTerminated() const {
 }
 
 void Generator::SetLogits(DeviceSpan<float> logits) {
+  ThrowIfSpeechSynthesis("SetLogits");
   if (model_->config_->model.type == "nemotron_bolt")
     throw std::runtime_error("nemotron_bolt: SetLogits is unsupported");
   search_->SetLogits(logits);
@@ -1066,6 +1094,7 @@ void Generator::SetLogits(DeviceSpan<float> logits) {
 }
 
 void Generator::PrepareForSetLogits() {
+  ThrowIfSpeechSynthesis("SetLogits");
   strategy_->PrepareForSetLogits(*this);
 }
 
@@ -1073,7 +1102,7 @@ void Generator::GenerateNextToken() {
   DurationTrace trace{"Generator::GenerateNextToken"};
   ThrowErrorIfSessionTerminated(state_->session_terminated_);
 
-  if (!transducer_state_ &&
+  if (!transducer_state_ && !speech_synthesis_state_ &&
       search_->GetSequenceLength() >= state_->params_->search.max_length)
     throw std::runtime_error(
         "GenerateNextToken called with sequence length already at max_length (" +
@@ -1081,9 +1110,10 @@ void Generator::GenerateNextToken() {
 
   strategy_->Step(*this);
 
-  const int64_t active_token_count = transducer_state_
-                                         ? static_cast<int64_t>(transducer_state_->GetStepTokens().size())
-                                         : static_cast<int64_t>(search_->params_->BatchBeamSize());
+  // Synthesized audio is not counted as generated tokens.
+  const int64_t active_token_count = transducer_state_         ? static_cast<int64_t>(transducer_state_->GetStepTokens().size())
+                                     : speech_synthesis_state_ ? 0
+                                                               : static_cast<int64_t>(search_->params_->BatchBeamSize());
   generation_telemetry_.OnTokenGenerated(active_token_count);
 }
 
@@ -1107,6 +1137,7 @@ SpeculativeStats Generator::GetSpeculativeStats() const {
 
 void Generator::RewindToLength(size_t new_length) {
   const auto& model_type = model_->config_->model.type;
+  ThrowIfSpeechSynthesis("RewindTo");
   if (model_type == "nemotron_bolt" && new_length != 0)
     throw std::runtime_error("nemotron_bolt: only reset-to-zero rewind is supported");
   // RNNT/TDT/streaming-enc-dec-ASR models (e.g. Moonshine) take the
@@ -1148,6 +1179,7 @@ void Generator::RewindToLength(size_t new_length) {
 }
 
 DeviceSpan<float> Generator::GetLogits() {
+  ThrowIfSpeechSynthesis("GetLogits");
   DeviceSpan<float> strategy_logits;
   if (strategy_->TryGetExternalLogits(*this, strategy_logits)) {
     return strategy_logits;
@@ -1168,6 +1200,7 @@ DeviceSpan<float> Generator::GetLogits() {
 
 void Generator::SnapshotState() {
   ThrowErrorIfSessionTerminated(state_->session_terminated_);
+  ThrowIfSpeechSynthesis("SnapshotState");
   state_->SnapshotState(search_->GetSequenceLength());
 }
 
@@ -1181,6 +1214,7 @@ int64_t Generator::RecurrentStateWindow() const {
 
 void Generator::CropToAccepted(size_t new_length, size_t recurrent_position) {
   ThrowErrorIfSessionTerminated(state_->session_terminated_);
+  ThrowIfSpeechSynthesis("CropToAccepted");
   if (new_length > search_->GetSequenceLength())
     throw std::runtime_error("CropToAccepted: new_length exceeds current sequence length");
   state_->ValidateCropToAccepted(new_length, recurrent_position);
@@ -1200,7 +1234,14 @@ void Generator::SetHiddenStates(std::shared_ptr<Tensor> hidden_states) {
 }
 
 DeviceSpan<int32_t> Generator::GetSequence(size_t index) const {
+  ThrowIfSpeechSynthesis("GetSequence");
   return search_->GetSequence(index);
+}
+
+void Generator::ThrowIfSpeechSynthesis(std::string_view operation) const {
+  if (speech_synthesis_state_)
+    throw std::runtime_error(std::string{operation} + " is not supported for text-to-speech models (" +
+                             model_->config_->model.type + "). Use SetInputs and GetOutput(\"audio\").");
 }
 
 }  // namespace Generators

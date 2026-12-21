@@ -79,6 +79,12 @@ struct ModelType {
     return std::find(streaming_enc_dec.begin(), streaming_enc_dec.end(), model_type) != streaming_enc_dec.end();
   }
 
+  // Text-to-speech models: text in, audio out. They bypass the search/logits pipeline and
+  // synthesize audio through SpeechSynthesisState.
+  inline static bool IsTTS(const std::string& model_type) {
+    return model_type == "kokoro";
+  }
+
   inline static bool IsQwenVLFamily(const std::string& model_type) {
     // Models using Qwen-style three-axis mRoPE positions.
     static constexpr std::array<std::string_view, 13> QwenVL = {"bailing_moe_v3_vl", "fara", "qwen2_5_vl_text", "qwen2_5_vl", "qwen3_vl", "qwen3_vl_text", "qwen3_5", "qwen3_5_moe", "qwen3_5_moe_text", "qwen3_5_text", "qwen4_exp", "qwen4_exp_text", "videochat_flash_qwen"};

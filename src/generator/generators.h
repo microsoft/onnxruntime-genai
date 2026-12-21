@@ -46,6 +46,7 @@ namespace Generators {
 struct Model;
 struct State;
 struct TransducerState;
+struct SpeechSynthesisState;
 struct Search;
 struct Tokenizer;
 struct ConstrainedLogitsProcessor;
@@ -201,6 +202,9 @@ struct Generator : LeakChecked<Generator> {
   // Pre-computed per-token decisions: avoid repeated checks each token
   // Non-null when the model is a transducer (RNNT, TDT); points into state_.
   TransducerState* transducer_state_{nullptr};
+  // Non-null when the model synthesizes speech (text-to-speech); points into state_.
+  SpeechSynthesisState* speech_synthesis_state_{nullptr};
+  void ThrowIfSpeechSynthesis(std::string_view operation) const;
   int phi3_rope_threshold_{};  // 0 means no ROPE rewind needed
   enum class SamplingMethod { kGreedy,
                               kTopK,
