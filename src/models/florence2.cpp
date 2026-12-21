@@ -63,25 +63,22 @@ struct Florence2State : State {
       throw std::runtime_error("Florence-2 generator already received inputs; create a new generator for each task");
     const auto& config = model_.config_->model;
     const auto shape = seed ? seed->GetShape() : std::vector<int64_t>{};
-    if (shape.size() != 2 || shape[0] != 1 || shape[1] != 2)
-      throw std::runtime_error("Florence-2 requires the two-token input_ids seed from its multimodal processor");
-    const auto* ids = seed->ort_tensor_->GetTensorData<int32_t>();
-    if (ids[0] != config.decoder_start_token_id || ids[1] != config.bos_token_id)
+    const std::array<int32_t, 2> seed_ids{config.decoder_start_token_id, config.bos_token_id};
+    if (shape.size() != 2 || shape[0] != 1 || shape[1] != 2 ||
+        !std::equal(seed_ids.begin(), seed_ids.end(), seed->ort_tensor_->GetTensorData<int32_t>()))
       throw std::runtime_error("Florence-2 requires the two-token input_ids seed from its multimodal processor");
 
+    const auto& pixel_name = config.vision.inputs.pixel_values;
     const auto& source = RequireInput(extras, Florence2Model::SourceIds);
     const auto& source_mask = RequireInput(extras, Florence2Model::SourceMask);
-    const auto& pixels = RequireInput(extras, config.vision.inputs.pixel_values);
+    const auto& pixels = RequireInput(extras, pixel_name);
     const auto source_shape = source.GetShape();
     if (source.GetType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 ||
         source_shape.size() != 2 || source_shape[0] != 1 || source_shape[1] < 1 ||
         source_shape[1] > config.context_length - config.vision.num_visual_tokens)
       throw std::runtime_error("Florence-2 source token shape exceeds the encoder input limit");
-    const auto mask_shape = source_mask.GetShape();
-    if (source_mask.GetType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 ||
-        source_shape != mask_shape)
+    if (source_mask.GetType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 || source_mask.GetShape() != source_shape)
       throw std::runtime_error("Florence-2 source mask must match encoder_input_ids");
-    const auto& pixel_name = config.vision.inputs.pixel_values;
     const auto pixel_shape = pixels.GetShape();
     const auto expected_pixel_shape = model_.session_info_.GetInputShape(pixel_name);
     if (pixels.GetType() != model_.session_info_.GetInputDataType(pixel_name) ||

@@ -1811,6 +1811,10 @@ class Model:
 
         return bos_token_id, resolved_eos_token_id, pad_token_id
 
+    @classmethod
+    def load_tokenizer(cls, source, extra_options, **kwargs):
+        return AutoTokenizer.from_pretrained(source, trust_remote_code=extra_options.get("hf_remote", False), **kwargs)
+
     def save_processing(self, model_name_or_path, extra_kwargs, out_dir):
         tokenizer = AutoTokenizer.from_pretrained(
             model_name_or_path, token=self.hf_token, trust_remote_code=self.hf_remote, **extra_kwargs

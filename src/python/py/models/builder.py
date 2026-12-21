@@ -83,7 +83,7 @@ from builders.non_generative import (
 from builders.qwen3_5 import Qwen35Model, Qwen35MoEModel
 from loaders.resolver import resolve_input
 from quantization import KV_CACHE_QUANT_SCHEMES, QuantConfig, default_io_dtype
-from transformers import AutoConfig, AutoTokenizer
+from transformers import AutoConfig
 
 
 def add_special_token_ids(config, tokenizer):
@@ -148,13 +148,9 @@ def get_hf_details(model_name, input_path, cache_dir, extra_options):
         if config is None:
             raise
     tokenizer_name = model_specific_hf.get("tokenizer", hf_name)
-    if getattr(config, "model_type", None) == "florence2":
-        Florence2Model.reject_adapter(extra_options)
-        tokenizer = Florence2Model.load_tokenizer(tokenizer_name, token=hf_token, **extra_kwargs)
-    else:
-        tokenizer = AutoTokenizer.from_pretrained(
-            tokenizer_name, token=hf_token, trust_remote_code=hf_remote, **extra_kwargs
-        )
+    tokenizer_builders = {"florence2": Florence2Model}
+    tokenizer_builder = tokenizer_builders.get(getattr(config, "model_type", None), Model)
+    tokenizer = tokenizer_builder.load_tokenizer(tokenizer_name, extra_options, token=hf_token, **extra_kwargs)
     add_special_token_ids(config, tokenizer)
     if extra_options.get("adapter_path", False):
         from peft import PeftConfig

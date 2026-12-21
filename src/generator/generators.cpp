@@ -1097,6 +1097,7 @@ void Generator::SetInputs(const NamedTensors& named_tensors) {
     if (state_->BindNamedInputs(input_ids_tensor, extra_inputs_))
       set_extra_inputs_ = false;
   } catch (...) {
+    // Drop references added by the rejected call so a retry binds only its own inputs.
     extra_inputs_.resize(previous_extra_count);
     throw;
   }

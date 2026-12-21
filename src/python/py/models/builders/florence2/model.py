@@ -8,13 +8,13 @@ from pathlib import Path, PureWindowsPath
 import onnx_ir as ir
 from transformers import BartTokenizerFast, GenerationConfig
 
-from .base import Model
-from .florence2_vision import Florence2Vision
+from ..base import Model
+from .vision import Florence2Vision
 
 try:
     from loaders.florence2 import load_florence2_image_config, load_florence2_weights
 except ImportError:
-    from ..loaders.florence2 import load_florence2_image_config, load_florence2_weights
+    from ...loaders.florence2 import load_florence2_image_config, load_florence2_weights
 
 
 class Florence2Component(Model):
@@ -191,7 +191,8 @@ class Florence2Model(Florence2Component):
             raise ValueError("Florence-2 does not support adapter_path; merge the adapter into the checkpoint first.")
 
     @classmethod
-    def load_tokenizer(cls, source, **kwargs):
+    def load_tokenizer(cls, source, extra_options, **kwargs):
+        cls.reject_adapter(extra_options)
         tokenizer = BartTokenizerFast.from_pretrained(source, **kwargs)
         # The original Florence processor adds these tokens in this order to match the LM head.
         markers = ["<od>", "</od>", "<ocr>", "</ocr>"]
@@ -387,7 +388,7 @@ class Florence2Model(Florence2Component):
         genai_config["search"].update(do_sample=False, no_repeat_ngram_size=0, num_beams=1, num_return_sequences=1)
 
     def save_processing(self, model_name_or_path, extra_kwargs, out_dir):
-        tokenizer = self.load_tokenizer(model_name_or_path, token=self.hf_token, **extra_kwargs)
+        tokenizer = self.load_tokenizer(model_name_or_path, self.extra_options, token=self.hf_token, **extra_kwargs)
         if len(tokenizer) != self.vocab_size:
             raise ValueError("Florence-2 tokenizer vocabulary does not match the decoder.")
         tokenizer.model_max_length = self.context_length - self.encoder.visual_tokens

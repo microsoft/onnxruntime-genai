@@ -23,7 +23,7 @@ import onnx
 import onnxruntime
 import onnxruntime_genai as og
 import pytest
-from _test_utils import register_plugin_ep, register_plugin_providers
+from _test_utils import register_plugin_ep, register_plugin_providers, run_subprocess
 from conftest import get_path_for_model
 
 logger = logging.getLogger(__name__)
@@ -1308,13 +1308,23 @@ def _register_florence_cuda_plugin():
     og.register_execution_provider_library("CUDAExecutionProvider", plugin_path)
 
 
+def _florence_model_config(model_path, provider):
+    config = og.Config(os.fspath(model_path))
+    if provider == "cuda":
+        _register_florence_cuda_plugin()
+        # Classic CUDA ignores the hardware filter; only the plugin path reports the mismatch.
+        config.set_decoder_provider_options_hardware_device_type("cuda", "cpu")
+        with pytest.raises(RuntimeError, match="No devices matched the filtering criteria"):
+            og.Model(config)
+        config.set_decoder_provider_options_hardware_device_type("cuda", "gpu")
+    return config
+
+
 @pytest.mark.parametrize(("precision", "provider"), [("fp32", "cpu"), ("fp16", "cuda")])
 @pytest.mark.parametrize("checkpoint", ["florence-2-base", "florence-2-base-ft"])
 def test_florence2_generation(request, checkpoint, precision, provider):
     model_path = get_path_for_model(request.config.getoption("--test_models"), checkpoint, precision, provider)
-    if provider == "cuda":
-        _register_florence_cuda_plugin()
-    config = og.Config(model_path)
+    config = _florence_model_config(model_path, provider)
     config.overlay(
         json.dumps(
             {
@@ -1350,6 +1360,9 @@ def test_florence2_generation(request, checkpoint, precision, provider):
     with pytest.raises(RuntimeError, match="CPU int32 input_ids"):
         generator.set_inputs(invalid)
     invalid["input_ids"] = seed.ravel()
+    with pytest.raises(RuntimeError, match="two-token input_ids seed"):
+        generator.set_inputs(invalid)
+    invalid["input_ids"] = seed[:, ::-1].copy()
     with pytest.raises(RuntimeError, match="two-token input_ids seed"):
         generator.set_inputs(invalid)
     invalid["input_ids"] = inputs["input_ids"]
@@ -1444,16 +1457,36 @@ def test_florence2_generation(request, checkpoint, precision, provider):
 
 
 @pytest.mark.parametrize(("precision", "provider", "atol"), [("fp32", "cpu", 0.02), ("fp16", "cuda", 0.1)])
-def test_florence2_cached_logits_match_reference(request, precision, provider, atol):
+def test_florence2_cached_logits_match_reference(tmp_path, precision, provider, atol):
     reference_path = os.environ.get("FLORENCE2_BASE_REFERENCE")
     if not reference_path:
         pytest.skip("Set FLORENCE2_BASE_REFERENCE to the pinned Microsoft Base checkpoint snapshot")
+    builder_python = os.environ.get("FLORENCE2_BUILDER_PYTHON")
+    if not builder_python:
+        pytest.fail("Set FLORENCE2_BUILDER_PYTHON to a Python interpreter with Model Builder dependencies")
     torch = pytest.importorskip("torch")
     transformers = pytest.importorskip("transformers")
-    model_path = get_path_for_model(request.config.getoption("--test_models"), "florence-2-base", precision, provider)
-    if provider == "cuda":
-        _register_florence_cuda_plugin()
-    model = og.Model(model_path)
+    reference_path = Path(reference_path).resolve(strict=True)
+    builder = Path(__file__).resolve().parents[2] / "src/python/py/models/builder.py"
+    model_path = tmp_path / "export"
+    run_subprocess(
+        [
+            builder_python,
+            os.fspath(builder),
+            "-m",
+            os.fspath(reference_path),
+            "-o",
+            os.fspath(model_path),
+            "-p",
+            precision,
+            "-e",
+            provider,
+            "-c",
+            os.fspath(tmp_path / "cache"),
+        ],
+        env={"HF_HUB_OFFLINE": "1"},
+    )
+    model = og.Model(_florence_model_config(model_path, provider))
     processor = model.create_multimodal_processor()
     image = Path(__file__).resolve().parents[1] / "images" / "cars.jpg"
     inputs = processor("<CAPTION>", images=og.Images.open(os.fspath(image)))
