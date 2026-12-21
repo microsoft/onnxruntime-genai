@@ -64,6 +64,76 @@ TEST(MediaInputsTest, QwenImagePromptPreservesLegacyWrapperFormatting) {
             tokenizer.Encode(("before " + expanded + " after").c_str()));
 }
 
+TEST(MediaInputsTest, MuseGlimmerExpandsPatchPlaceholdersPerImage) {
+  auto config = CreateConfig(GetOrtEnv(), MODEL_PATH "qwen3-5");
+  config->model.type = "muse_glimmer";
+  const QwenImageProcessor processor{*config, {}};
+  const Tokenizer tokenizer{*config};
+  // spatial_merge_size 2: grid {1, 2, 4} -> 2 merged tokens, grid {1, 4, 4} -> 4 merged tokens.
+  const std::string two = "<|image_start|><|patch|><|patch|><|image_end|>";
+  const std::string four = "<|image_start|><|patch|><|patch|><|patch|><|patch|><|image_end|>";
+  const std::array<int64_t, 6> grids{1, 2, 4, 1, 4, 4};
+  EXPECT_EQ(processor.ExpandImagePrompt(tokenizer, "a <|patch|> b <|patch|> c", grids),
+            tokenizer.Encode(("a " + two + " b " + four + " c").c_str()));
+  EXPECT_EQ(processor.ExpandImagePrompt(tokenizer, "", grids), tokenizer.Encode((two + four).c_str()));
+  EXPECT_EQ(processor.ExpandImagePrompt(tokenizer, "text only", {}), tokenizer.Encode("text only"));
+  EXPECT_THROW(processor.ExpandImagePrompt(tokenizer, "<|patch|>", grids), std::runtime_error);
+  // Qwen markers are not image placeholders for this model type.
+  EXPECT_THROW(processor.ExpandImagePrompt(tokenizer, "<|vision_start|><|vision_end|>",
+                                           std::span<const int64_t>{grids}.first(3)),
+               std::runtime_error);
+}
+
+TEST(MediaInputsTest, MuseGlimmerPatchedPixelValuesAreRankTwo) {
+  // A processor without PatchImage returns HWC pixels, so QwenImageProcessor patches them itself.
+  const auto processor_config =
+      std::filesystem::temp_directory_path() /
+      ("ortgenai_hwc_processor_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
+       ".json");
+  {
+    std::ofstream output(processor_config);
+    output << R"({"processor": {"name": "qwen2_5_image_processor", "transforms": [
+      {"operation": {"name": "decode_image", "type": "DecodeImage", "attrs": {"color_space": "RGB"}}},
+      {"operation": {"name": "resize", "type": "Resize", "attrs": {"height": 112, "width": 168, "smart_resize": 1,
+        "min_pixels": 784, "max_pixels": 50176, "patch_size": 14, "merge_size": 2, "interpolation": "LANCZOS"}}},
+      {"operation": {"name": "rescale", "type": "Rescale", "attrs": {"rescale_factor": 0.00392156862745098}}},
+      {"operation": {"name": "normalize", "type": "Normalize", "attrs": {"mean": [0.5, 0.5, 0.5], "std": [0.5, 0.5, 0.5]}}}]}})";
+    ASSERT_TRUE(output);
+  }
+  const std::string image_path = std::string{MODEL_PATH} + "../images/cars.jpg";
+  const std::array paths{image_path.c_str()};
+  auto images = LoadImages(paths);
+  auto config = CreateConfig(GetOrtEnv(), MODEL_PATH "qwen3-5");
+  config->model.vision.patch_size = 14;
+  const Tokenizer tokenizer{*config};
+  config->config_path = fs::path{processor_config.parent_path().string()};
+  config->model.vision.config_filename = processor_config.filename().string();
+  for (const auto& [type, prompt, rank] :
+       {std::tuple{"muse_glimmer", "<|patch|> describe", size_t{2}},
+        std::tuple{"qwen3_5", "<|vision_start|><|image_pad|><|vision_end|> describe", size_t{3}}}) {
+    config->model.type = type;
+    const QwenImageProcessor processor{*config, {}};
+    const auto processed = processor.Process(tokenizer, Payload{prompt, {}, images.get(), nullptr});
+    const auto pixels = processed->at(std::string{Config::Defaults::PixelValuesName});
+    const auto grid = processed->at(std::string{Config::Defaults::ImageGridThwName});
+    ASSERT_EQ(grid->GetElementCount(), 3u) << type;
+    const auto* thw = grid->GetData<int64_t>();
+    EXPECT_EQ(thw[0], 1) << type;
+    EXPECT_GT(thw[1] * thw[2], 0) << type;
+    const auto shape = pixels->GetShape();
+    ASSERT_EQ(shape.size(), rank) << type;
+    EXPECT_EQ(shape[rank - 2], thw[1] * thw[2]) << type;
+    EXPECT_EQ(shape[rank - 1], 3 * 2 * 14 * 14) << type;
+    if (rank == 3)
+      EXPECT_EQ(shape[0], 1) << type;
+    const auto ids = processed->at(std::string{Config::Defaults::InputIdsName});
+    EXPECT_EQ((std::vector<int32_t>{ids->GetData<int32_t>(), ids->GetData<int32_t>() + ids->GetElementCount()}),
+              processor.ExpandImagePrompt(tokenizer, prompt, std::span<const int64_t>{thw, 3}))
+        << type;
+  }
+  std::filesystem::remove(processor_config);
+}
+
 TEST(MediaInputsTest, RetainsPngAndJpegDimensionsWithoutPreprocessing) {
   for (const auto& [filename, width, height] :
        {std::tuple{"sheet.png", 487u, 206u}, std::tuple{"cars.jpg", 467u, 311u}}) {

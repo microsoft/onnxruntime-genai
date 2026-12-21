@@ -38,6 +38,12 @@ TEST(ModelTests, UnsupportedMultimodalPipelineTypes) {
   }
 }
 
+TEST(ModelTests, MuseGlimmerUsesGenericVLMPath) {
+  EXPECT_TRUE(Generators::ModelType::IsVLM("muse_glimmer"));
+  EXPECT_FALSE(Generators::ModelType::IsQwenVLFamily("muse_glimmer"));
+  EXPECT_FALSE(Generators::ModelType::IsPipe("muse_glimmer"));
+}
+
 TEST(ModelTests, TextPipelineType) {
   EXPECT_TRUE(Generators::ModelType::IsPipe("decoder-pipeline"));
 }
