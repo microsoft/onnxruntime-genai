@@ -2480,7 +2480,7 @@ are what allow ONNX Runtime to replay the captured graph.
 
 ### Cost
 
-The first sighting of a shape runs eagerly and the second captures, so a new shape pays a one-time
+The provider warms up a new shape eagerly before capturing it, so a new shape pays a one-time
 capture stall before it starts replaying. A workload that keeps producing new shapes therefore pays
 that stall repeatedly, and the persistent buffers are a fixed memory cost whether or not any step is
 ever captured.
@@ -2506,10 +2506,29 @@ Nemotron Bolt and Qwen3.8 graph executors, always receive all seven drafts.
 The corresponding three-, five-, and eight-row target verification buckets can reuse CUDA
 graphs. Set `ORTGENAI_DFLASH2_ADAPTIVE_DRAFT=0` or `ORTGENAI_DSPARK_ADAPTIVE_DRAFT=0`
 before process startup to disable the respective controller. DFlash 2 confidence calibration
-uses exponent 1.25, overridable with `ORTGENAI_DFLASH2_ADAPTIVE_GAMMA`.
-Online bucket costs exclude sampled requests and budget-truncated tails, whose execution
-paths do not represent steady adaptive greedy verification. Sampled and batched partial
-steps do not gain adaptive-bucket graph eligibility merely because the model enables it.
+uses exponent 1.25 below 16K context and 1.0 at or above 16K; `ORTGENAI_DFLASH2_ADAPTIVE_GAMMA`
+overrides the exponent at every context length. If the override cannot be read, DFlash 2
+uses the default exponents and attempts to emit one warning per process when warning logging
+is enabled. The Engine whose adaptive proposal observed the failure logs it at the end of
+`Engine::Run`, after the step's events are published to the caller's buffer, so log callbacks
+never run inside a proposal or its step error handlers. If the caller's buffer cannot hold all
+of the step's events, the warning waits for the later `Run` that drains the last queued event.
+While the callback runs, a `Run` on the Engine that is logging the warning is rejected. The
+guard is per Engine, so the callback can still run a different Engine.
+Callback log streams are isolated per thread, but callbacks can run concurrently on different
+Engine threads. Synchronize any shared state used by the callback, and configure logging before
+starting those threads.
+DFlash 2 keeps separate online verification costs for each width below and at or above 16K,
+using the same context length as confidence calibration: processed tokens plus the anchor,
+before any drafted rows. Unseen widths use the priors, scaled only by a measured width in
+the same context class. A timing sample covers an untruncated, single-request adaptive
+verification and its next adaptive proposal after the target step commits. The Engine
+excludes steps crossing 16K and the eager warmup and capture runs for each target or drafter
+CUDA graph ID. Backend prewarm calls do not record Engine timing samples. DSpark keeps its
+existing context-independent calibration and shared per-width cost estimates. Sampled and
+batched partial steps do not gain adaptive-bucket graph eligibility merely because the model
+enables it. The Engine's `dflash2_adaptive_width_{2,4,7}` counters count published DFlash 2
+choices, separately from timing samples.
 
 Target decode steps bind that auxiliary output through persistent graph buffers and remain eligible
 for CUDA graph capture, including the uniform-width verify steps a block drafter produces; only

@@ -3,15 +3,18 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
 #include <vector>
@@ -19,6 +22,9 @@
 #ifndef _WIN32
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
+#if defined(__GLIBCXX__) && defined(__linux__)
+#include <pthread.h>
 #endif
 
 #include <gtest/gtest.h>
@@ -36,9 +42,18 @@
 #include "models/io/kv_cache.h"
 #include "models/session_options.h"
 #include "ort_genai.h"
+#include "scoped-environment-variable.h"
+#include "scoped-log-callback.h"
 #include "search.h"
 
 namespace Generators::test {
+struct BlockDrafterTestAccess {
+  static void SeedUnreadableGammaObservation(BlockDrafter& drafter) { drafter.gamma_unreadable_observed_ = true; }
+  static auto AdaptiveVerifyCosts(const BlockDrafter& drafter, size_t context) {
+    return drafter.AdaptiveVerifyCosts(context);
+  }
+};
+
 namespace {
 
 namespace fs_std = std::filesystem;
@@ -395,8 +410,9 @@ fs_std::path WriteIncompleteBlockDrafterConfig() {
 // and `present.0.key[0, 0, 0, 0]` is updated to `aux_hidden_states[anchor_row_index[0], 0]`, so
 // even a non-drafting step (whose lattice is discarded) records the row gathered by its borrowed
 // placeholder block for the next step to observe. Each step offers `top_k` candidates, the reported
-// token first and zeros after it, all with zero scores.
-fs_std::path WriteAnchorRowIndexDrafterModel(int64_t block_size = 4, int64_t top_k = 2) {
+// token first and zeros after it, with uniform scores unless calibration is requested.
+fs_std::path WriteAnchorRowIndexDrafterModel(int64_t block_size = 4, int64_t top_k = 2,
+                                             bool calibrated_scores = false, fs_std::path root = {}) {
   auto varint = [](uint64_t v) {
     std::string out;
     while (v >= 0x80u) {
@@ -500,7 +516,7 @@ fs_std::path WriteAnchorRowIndexDrafterModel(int64_t block_size = 4, int64_t top
            node("Sub", {"draft_candidate_ids", "draft_candidate_ids"}, {"zi"}),
            node("Cast", {"zi"}, {"zf"}, "to", static_cast<int64_t>(kFloat)),
            node("Unsqueeze", {"zf", "a3"}, {"zs"}),
-           node("Concat", score_parts, {"draft_scores"}, "axis", 3),
+           node("Concat", score_parts, {calibrated_scores ? "uniform_scores" : "draft_scores"}, "axis", 3),
            node("Gather", {"aa", "a0"}, {"fa"}, "axis", 0),
            node("Squeeze", {"fa", "a1"}, {"fv"}),
            node("Sub", {"pk", "pk"}, {"pz"}),
@@ -509,6 +525,13 @@ fs_std::path WriteAnchorRowIndexDrafterModel(int64_t block_size = 4, int64_t top
            node("Identity", {"past_key_values.0.value"}, {"present.0.value"}),
        }) {
     nodes.push_back(tail);
+  }
+  if (calibrated_scores) {
+    nodes.push_back(node("Add", {"uniform_scores", "score_bias"}, {"draft_scores"}));
+    std::vector<float> bias(static_cast<size_t>(top_k), 0.0f);
+    bias.front() = std::log(4.0f * static_cast<float>(top_k - 1));  // A best-token probability of 0.8.
+    graph += bf(5, vf(1, static_cast<uint64_t>(top_k)) + vf(2, kFloat) + bf(8, "score_bias") +
+                       bf(9, {reinterpret_cast<const char*>(bias.data()), bias.size() * sizeof(float)}));
   }
   for (const auto& n : nodes) {
     graph += bf(1, n);
@@ -549,12 +572,13 @@ fs_std::path WriteAnchorRowIndexDrafterModel(int64_t block_size = 4, int64_t top
   }
 
   const std::string model_bytes = vf(1, 8) + bf(7, graph) + bf(8, bf(1, "") + vf(2, 17));
-  const auto root = fs_std::temp_directory_path() /
-                    ("ortgenai_dflash_anchor_drafter_b" + std::to_string(block_size) + "_k" +
-                     std::to_string(top_k));
-  std::error_code error;
-  fs_std::remove_all(root, error);
-  fs_std::create_directories(root);
+  if (root.empty()) {
+    root = fs_std::temp_directory_path() /
+           ("ortgenai_dflash_anchor_drafter_b" + std::to_string(block_size) + "_k" + std::to_string(top_k));
+    std::error_code error;
+    fs_std::remove_all(root, error);
+    fs_std::create_directories(root);
+  }
   std::ofstream out(root / "dflash2_anchor.onnx", std::ios::binary);
   out.write(model_bytes.data(), static_cast<std::streamsize>(model_bytes.size()));
   return root;
@@ -1482,6 +1506,13 @@ TEST(Dflash2ConfigTest, RunsFullAttentionDsparkAcrossRequestLifecycles) {
                std::runtime_error);
   Dflash2Drafter drafter{model, /*paged_block_size=*/4, /*num_blocks=*/10,
                          /*max_requests=*/2};
+
+  for (const float latency : {100.0f, 100.0f, 10.0f}) {
+    drafter.RecordDsparkVerifyStepLatency(3, latency);
+  }
+  const auto short_cost = BlockDrafterTestAccess::AdaptiveVerifyCosts(drafter, 16383);
+  EXPECT_FLOAT_EQ(short_cost[0], 10.0f);  // Keeps DSpark's first-two-observations rule.
+  EXPECT_EQ(short_cost, BlockDrafterTestAccess::AdaptiveVerifyCosts(drafter, 16384));
 
   int request_a_id = 0;
   int request_b_id = 0;
@@ -4033,9 +4064,29 @@ TEST(Dflash2ConfigTest, AdaptiveDraftWidthSelectsBucketByConfidenceAndCost) {
   const std::array<float, 7> high_conf{0.97f, 0.96f, 0.95f, 0.95f, 0.94f, 0.94f, 0.93f};
   const std::array<float, 7> mid_conf{0.95f, 0.92f, 0.88f, 0.85f, 0.35f, 0.25f, 0.20f};
   const std::array<float, 7> low_conf{0.55f, 0.45f, 0.35f, 0.30f, 0.25f, 0.20f, 0.15f};
-  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(high_conf, /*is_dspark=*/false, spark_cost), 7u);
-  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(mid_conf, /*is_dspark=*/false, spark_cost), 4u);
-  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(low_conf, /*is_dspark=*/false, spark_cost), 2u);
+  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(high_conf, /*is_dspark=*/false, spark_cost, 8192), 7u);
+  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(mid_conf, /*is_dspark=*/false, spark_cost, 8192), 4u);
+  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(low_conf, /*is_dspark=*/false, spark_cost, 8192), 2u);
+}
+
+TEST(Dflash2ConfigTest, AdaptiveDraftWidthUsesLongContextCalibration) {
+  const std::array<float, 3> relative_cost{1.0f, 1.3f, 1.6f};
+  const std::array<float, 7> medium_conf{0.8f, 0.8f, 0.8f, 0.8f, 0.8f, 0.8f, 0.8f};
+  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(medium_conf, /*is_dspark=*/false, relative_cost, 16383), 4u);
+  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(medium_conf, /*is_dspark=*/false, relative_cost, 16384), 7u);
+  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(medium_conf, /*is_dspark=*/false, relative_cost, 16383, 1.0f), 7u);
+  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(medium_conf, /*is_dspark=*/false, relative_cost, 16384, 1.25f), 4u);
+}
+
+TEST(Dflash2ConfigTest, AdaptiveDraftWidthKeepsDsparkCalibrationIndependent) {
+  const std::array<float, 3> relative_cost{1.0f, 1.21f, 1.6f};
+  std::array<float, 7> confidence;
+  confidence.fill(0.9f);
+  // DSpark selects four; also applying gamma 1.25 or 2.0 would select two.
+  for (const size_t context : {16383u, 16384u}) {
+    EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(confidence, /*is_dspark=*/true, relative_cost, context), 4u);
+    EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(confidence, /*is_dspark=*/true, relative_cost, context, 2.0f), 4u);
+  }
 }
 
 TEST(Dflash2ConfigTest, AdaptiveDraftingRequiresASingleFullWidthGreedyRequest) {
@@ -4048,6 +4099,84 @@ TEST(Dflash2ConfigTest, AdaptiveDraftingRequiresASingleFullWidthGreedyRequest) {
   EXPECT_FALSE(BlockDrafter::IsAdaptiveDraftEnabled(config, 1, false, 7));
   EXPECT_FALSE(BlockDrafter::IsAdaptiveDraftEnabled(config, 1, true, 4));
   EXPECT_FALSE(BlockDrafter::IsAdaptiveDraftEnabled(config, 1, true, 6));
+}
+
+TEST(Dflash2ConfigTest, AdaptiveVerifyCostsDoNotMixContextsOrLearnFromWarmup) {
+  ScopedSnapshotDirectory directory{"ortgenai-dflash-verify-cost"};
+  const auto root = WriteAnchorRowIndexDrafterModel(8, 8, /*calibrated_scores=*/true, directory.Path());
+  auto config = MakeDflash2Config();
+  config.config_path = fs::path{root.native()};
+  config.model.context_length = 32768;
+  auto& draft = config.model.dflash2;
+  draft.filename = "dflash2_anchor.onnx";
+  draft.num_hidden_layers = draft.num_key_value_heads = draft.head_size = 1;
+  draft.block_size = 8;
+  draft.num_draft_tokens = 7;
+  draft.selector_top_k = 8;
+  draft.sliding_window = 8;
+  draft.inputs.anchor_row_index = "anchor_row_index";
+  auto model = std::make_shared<Dflash2Model>(CreateDflash2Config(config), GetOrtEnv());
+  Dflash2Drafter drafter{model, 4, Dflash2Drafter::PoolBlocks(config, 4, 1), 1, true};
+
+  constexpr size_t short_context = 16383;
+  constexpr size_t long_context = 16384;
+  const auto costs = [&](size_t length) { return BlockDrafterTestAccess::AdaptiveVerifyCosts(drafter, length); };
+  drafter.RecordDflash2VerifyStepLatency(3, 10.0f, short_context - 1, short_context, false);
+  drafter.RecordDflash2VerifyStepLatency(8, 80.0f, long_context, long_context + 1, false);
+  drafter.RecordDflash2VerifyStepLatency(8, 1000.0f, short_context, long_context, false);
+  drafter.RecordDflash2VerifyStepLatency(3, 1000.0f, long_context, long_context + 1, true);
+  drafter.RecordDflash2VerifyStepLatency(6, 1000.0f, long_context, long_context + 1, false);
+
+  // With one width measured in each context the other widths still follow their local priors.
+  const std::array<float, 3> expected_short{10.0f, 13.0f, 16.0f};
+  const std::array<float, 3> expected_long{50.0f, 65.0f, 80.0f};
+  for (size_t i = 0; i < expected_short.size(); ++i) {
+    EXPECT_FLOAT_EQ(costs(short_context)[i], expected_short[i]);
+    EXPECT_FLOAT_EQ(costs(long_context)[i], expected_long[i]);
+  }
+
+  // This is the bias with shared timings: comparing the 10ms short width to the 80ms long
+  // width makes the long request choose four even though the long-context ratios favor seven.
+  std::array<float, 7> confidence;
+  confidence.fill(0.8f);
+  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(confidence, false, {10.0f, 13.0f, 80.0f}, long_context), 4u);
+  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(confidence, false, costs(long_context), long_context), 7u);
+  EXPECT_EQ(BlockDrafter::SelectAdaptiveDraftWidth(confidence, false, costs(short_context), short_context), 4u);
+
+  drafter.RecordDflash2VerifyStepLatency(5, 60.0f, long_context + 1, long_context + 2, false);
+  EXPECT_FLOAT_EQ(costs(long_context)[1], 60.0f);
+  EXPECT_FLOAT_EQ(costs(short_context)[1], 13.0f);
+
+  // Exercise actual choices as alternating requests join and leave one live drafter. Use a
+  // wide timing spread so the outcome is independent of any process-level gamma override.
+  Dflash2Drafter alternating{model, 4, Dflash2Drafter::PoolBlocks(config, 4, 1), 1, true};
+  for (size_t width : {3u, 5u, 8u}) {
+    alternating.RecordDflash2VerifyStepLatency(width, width == 3 ? 1.0f : 100.0f, 8192, 8193, false);
+    alternating.RecordDflash2VerifyStepLatency(width, width == 8 ? 1.0f : 100.0f, 32000, 32001, false);
+  }
+  Tensor aux{GetDeviceInterface(DeviceType::CPU), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT};
+  aux.CreateTensor(std::array<int64_t, 2>{16, 1});
+  auto rows = aux.GetDeviceSpan<float>().CpuSpan();
+  std::fill(rows.begin(), rows.end(), 100.0f);
+  std::vector<std::vector<int32_t>> drafts;
+  std::array<int, 4> request_ids{};
+  for (size_t i = 0; i < request_ids.size(); ++i) {
+    const size_t context = i % 2 == 0 ? 8192 : 32000;
+    auto* request = reinterpret_cast<Request*>(&request_ids[i]);
+    const std::array feeds{Dflash2Drafter::Feed{
+        .request = request,
+        .aux_row_count = 16,
+        .first_position = context - 17,
+        .anchor_token = 20,
+        .draft_eligible = true,
+        .wants_drafts = true,
+        .adaptive_draft_width = true,
+    }};
+    ASSERT_TRUE(alternating.Propose(aux, feeds, drafts));
+    ASSERT_EQ(drafts.size(), 1u);
+    EXPECT_EQ(drafts.front().size(), i % 2 == 0 ? 2u : 7u);
+    alternating.Release(request);
+  }
 }
 
 TEST(Dflash2ConfigTest, ProposalsKeepEveryDraftUnlessTheFeedOptsIntoAdaptiveWidth) {
@@ -4087,7 +4216,285 @@ TEST(Dflash2ConfigTest, ProposalsKeepEveryDraftUnlessTheFeedOptsIntoAdaptiveWidt
     ASSERT_EQ(drafts.size(), 1u);
     // Uniform scores give each step 1/8 confidence, so an opted-in proposal shrinks to two drafts.
     EXPECT_EQ(drafts[0].size(), adaptive ? 2u : 7u);
+    const auto proposal = drafter.LastAdaptiveProposal(feeds[0].request);
+    EXPECT_EQ(proposal.draft_width, adaptive ? 2u : 0u);
+    EXPECT_EQ(proposal.context_length, adaptive ? 2u : 0u);
+    drafter.Release(feeds[0].request);
+    EXPECT_EQ(drafter.LastAdaptiveProposal(feeds[0].request).draft_width, 0u);
   }
+}
+
+TEST(LogCallbackTest, NestedLogsArriveOnceAndLaterLogsSurviveAThrowingCallback) {
+  static size_t outer_logs;
+  static size_t nested_logs;
+  static size_t later_logs;
+  outer_logs = 0;
+  nested_logs = 0;
+  later_logs = 0;
+  {
+    const ScopedLogCallback logging{[](const char* text, size_t length) {
+      const std::string_view message{text, length};
+      if (message.find("log callback nested log") != std::string_view::npos) {
+        ++nested_logs;
+      }
+      if (message.find("log callback later log") != std::string_view::npos) {
+        ++later_logs;
+      }
+      if (message.find("log callback outer log") != std::string_view::npos && ++outer_logs == 1) {
+        // A nested log must not replay the message still being delivered.
+        Log("warning", "log callback nested log");
+        throw std::runtime_error("test log callback failed");
+      }
+    }};
+    EXPECT_TRUE(Log("warning", "log callback outer log").good());
+    // A throwing callback must leave the stream usable without any manual clear().
+    EXPECT_TRUE(Log("warning", "log callback later log").good());
+  }
+  EXPECT_EQ(outer_logs, 1u);
+  EXPECT_EQ(nested_logs, 1u);
+  EXPECT_EQ(later_logs, 1u);
+}
+
+TEST(LogCallbackTest, ThreadsKeepPartialMessagesSeparate) {
+  static std::vector<std::string> messages;
+  messages.clear();
+  const ScopedLogCallback logging{[](const char* text, size_t length) { messages.emplace_back(text, length); }};
+
+  auto& stream = Log("warning");
+  stream << "first part";
+  std::thread worker{[] { Log("warning", "second thread"); }};
+  worker.join();
+  stream << ", then the rest" << std::endl;
+
+  ASSERT_EQ(messages.size(), 2u);
+  EXPECT_NE(messages[0].find("second thread"), std::string::npos);
+  EXPECT_EQ(messages[0].find("first part"), std::string::npos);
+  EXPECT_NE(messages[1].find("first part, then the rest"), std::string::npos);
+}
+
+TEST(Dflash2ConfigTest, AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold) {
+  const char* mode = std::getenv("ORTGENAI_TEST_DFLASH2_GAMMA_MODE");
+  if (!mode) {
+    GTEST_SKIP() << "Run the DFlash2AdaptiveGamma CTests to configure the process environment.";
+  }
+  const bool expect_override = std::string_view{mode} == "override";
+  const bool oversized = std::string_view{mode} == "oversized";
+  const bool seeded = std::string_view{mode} == "seeded";
+  ASSERT_TRUE(expect_override || oversized || seeded || std::string_view{mode} == "default");
+  std::optional<std::string> value;
+  if (expect_override) value = "2.0";
+  if (oversized) value.emplace(kMaxEnvironmentVariableBytes + 1, 'x');
+  const ScopedEnvironmentVariable gamma_override{"ORTGENAI_DFLASH2_ADAPTIVE_GAMMA", value};
+  ScopedSnapshotDirectory directory{"ortgenai-dflash-gamma"};
+  const auto root = WriteAnchorRowIndexDrafterModel(8, 8, /*calibrated_scores=*/true, directory.Path());
+  auto config = MakeDflash2Config();
+  config.config_path = fs::path{root.native()};
+  config.model.context_length = 32768;
+  auto& draft = config.model.dflash2;
+  draft.filename = "dflash2_anchor.onnx";
+  draft.num_hidden_layers = draft.num_key_value_heads = draft.head_size = 1;
+  draft.block_size = 8;
+  draft.num_draft_tokens = 7;
+  draft.selector_top_k = 8;
+  draft.sliding_window = 8;
+  draft.inputs.anchor_row_index = "anchor_row_index";
+  auto model = std::make_shared<Dflash2Model>(CreateDflash2Config(config), GetOrtEnv());
+  auto* device = GetDeviceInterface(DeviceType::CPU);
+  Tensor aux{device, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT};
+  // A late join needs the full sliding window plus one draft block of context.
+  const size_t context_rows = draft.sliding_window + draft.block_size;
+  aux.CreateTensor(std::array<int64_t, 2>{static_cast<int64_t>(context_rows), 1});
+  auto aux_rows = aux.GetDeviceSpan<float>().CpuSpan();
+  std::fill(aux_rows.begin(), aux_rows.end(), 100.0f);
+  int request_id{};
+  // Feeds the trailing `row_count` auxiliary rows ending just before the anchor at `committed - 1`.
+  const auto propose_width = [&](Dflash2Drafter& drafter, size_t row_count, size_t committed) {
+    const std::array feeds{
+        Dflash2Drafter::Feed{.request = reinterpret_cast<Request*>(&request_id),
+                             .aux_row_begin = 0,
+                             .aux_row_count = row_count,
+                             .first_position = committed - row_count - 1,
+                             .anchor_token = 20,
+                             .draft_eligible = true,
+                             .wants_drafts = true,
+                             .adaptive_draft_width = true}};
+    std::vector<std::vector<int32_t>> drafts;
+    EXPECT_TRUE(drafter.Propose(aux, feeds, drafts));
+    EXPECT_EQ(drafts.size(), 1u);
+    EXPECT_EQ(drafter.LastAdaptiveProposal(feeds[0].request).context_length, committed);
+    return drafts.size() == 1 ? drafts.front().size() : size_t{0};
+  };
+  const auto expected_width = [&](size_t committed) {
+    return expect_override ? size_t{2} : (committed >= 16384 ? size_t{7} : size_t{4});
+  };
+  if (!oversized && !seeded) {
+    // One drafter and request cross the threshold, so a cached exponent would keep the first width.
+    Dflash2Drafter drafter{model, 4, Dflash2Drafter::PoolBlocks(config, 4, 1), 1, true};
+    EXPECT_EQ(propose_width(drafter, context_rows, 16383), expected_width(16383));
+    // The previous anchor's hidden state becomes the next step's only auxiliary row.
+    EXPECT_EQ(propose_width(drafter, 1, 16384), expected_width(16384));
+    EXPECT_FALSE(drafter.TakeUnreadableGammaObservation());
+    return;
+  }
+
+  static thread_local OgaEngine* running_engine{};
+  static thread_local OgaEngineEventBuffer* step_buffer{};
+  static bool first_run_returned;
+  static bool backlog_drained;
+  static bool events_visible;
+  static bool nested_run_rejected;
+  static bool events_kept;
+  static bool callback_finished;
+  static bool run_returned;
+  static size_t logs;
+  static size_t warnings;
+  static size_t nested_logs;
+  static size_t later_logs;
+  first_run_returned = false;
+  backlog_drained = false;
+  events_visible = false;
+  nested_run_rejected = false;
+  events_kept = false;
+  callback_finished = false;
+  run_returned = false;
+  logs = 0;
+  warnings = 0;
+  nested_logs = 0;
+  later_logs = 0;
+  const ScopedLogCallback logging{[](const char* text, size_t length) {
+    ++logs;
+    const std::string_view message{text, length};
+    if (message.find("dflash2 gamma nested log") != std::string_view::npos) {
+      ++nested_logs;
+    }
+    if (message.find("dflash2 gamma later log") != std::string_view::npos) {
+      ++later_logs;
+    }
+    if (message.find("Could not read ORTGENAI_DFLASH2_ADAPTIVE_GAMMA") == std::string_view::npos ||
+        ++warnings != 1) {
+      return;
+    }
+    ASSERT_NE(running_engine, nullptr);
+    ASSERT_NE(step_buffer, nullptr);
+    // The warning waits for the run that drains the step's last queued event.
+    backlog_drained = first_run_returned;
+    // The committed step's token event is already visible through the C API.
+    const auto token = [] {
+      const auto* event = step_buffer->Count() == 1 ? step_buffer->Get(0) : nullptr;
+      return event && (event->Flags() & OgaEngineEventFlag_Token) != 0 ? event->Token() : -1;
+    };
+    const int32_t delivered = token();
+    events_visible = delivered >= 0;
+    Log("warning", "dflash2 gamma nested log");
+    // Reusing the populated buffer must fail before it invalidates the outer run's events.
+    OgaResult* nested = OgaEngineRun(running_engine, step_buffer);
+    nested_run_rejected = nested &&
+                          std::string_view{OgaResultGetError(nested)}.find("log callback invoked by Engine::Run") !=
+                              std::string_view::npos;
+    OgaDestroyResult(nested);
+    events_kept = events_visible && token() == delivered;
+    callback_finished = true;
+#if defined(__GLIBCXX__) && defined(__linux__)
+    pthread_exit(nullptr);
+#else
+    throw std::runtime_error("test warning callback failed");
+#endif
+  }};
+
+  auto drafter = std::make_unique<Dflash2Drafter>(model, 4, Dflash2Drafter::PoolBlocks(config, 4, 1), 1, true);
+  if (seeded) {
+    BlockDrafterTestAccess::SeedUnreadableGammaObservation(*drafter);
+  } else {
+    EXPECT_EQ(propose_width(*drafter, context_rows, 16383), expected_width(16383));
+    EXPECT_EQ(propose_width(*drafter, 1, 16384), expected_width(16384));
+  }
+  // Proposals run inside the Engine's catch-all step handlers, so they only record the failure.
+  EXPECT_EQ(logs, 0u);
+  // The Engine adopts the drafter with its observation but none of the proposals' request state.
+  drafter->ReleaseAll();
+  auto target = CreateModel(GetOrtEnv(), MODEL_PATH "engine/synthetic-paged");
+  std::thread step{[&] {
+    try {
+      // The Engine owning the observing drafter logs the warning once Run has published its events.
+      auto dependencies = Engine::CreateDependencies(target);
+      dependencies.dflash2_drafter = std::move(drafter);
+      const auto engine = std::make_shared<Engine>(target, std::move(dependencies));
+      auto* c_engine = reinterpret_cast<OgaEngine*>(engine.get());
+      auto buffer = c_engine->CreateEventBuffer(1);
+      const std::array<int32_t, 3> prompt{2, 3, 4};
+      auto first = engine->CreateRequest();
+      auto second = engine->CreateRequest();
+      first->BeginTurn(prompt, size_t{2});
+      second->BeginTurn(prompt, size_t{2});
+      running_engine = c_engine;
+      step_buffer = buffer.get();
+      struct ClearCallbackHandles {
+        ~ClearCallbackHandles() {
+          step_buffer = nullptr;
+          running_engine = nullptr;
+        }
+      } clear_callback_handles;
+      // The step emits one event per request, so the one-slot buffer leaves an event queued.
+      EXPECT_EQ(c_engine->Run(*buffer), 1u);
+      EXPECT_EQ(warnings, 0u);
+      first_run_returned = true;
+      EXPECT_EQ(c_engine->Run(*buffer), 1u);
+      run_returned = true;
+    } catch (const std::exception& error) {
+      ADD_FAILURE() << error.what();
+    }
+  }};
+  step.join();
+  // A callback that threw or exited its thread must not affect logging on this thread.
+  EXPECT_TRUE(Log("warning", "dflash2 gamma later log").good());
+#if defined(__GLIBCXX__) && defined(__linux__)
+  // pthread_exit() unwound out of Engine::Run and joined instead of aborting the process.
+  EXPECT_FALSE(run_returned);
+#else
+  EXPECT_TRUE(run_returned);
+#endif
+  EXPECT_TRUE(backlog_drained);
+  EXPECT_TRUE(events_visible);
+  EXPECT_TRUE(nested_run_rejected);
+  EXPECT_TRUE(events_kept);
+  EXPECT_TRUE(callback_finished);
+  ASSERT_EQ(warnings, 1u);
+  EXPECT_EQ(nested_logs, 1u);
+  EXPECT_EQ(later_logs, 1u);
+
+  // A second Engine whose drafter also observed the unreadable override must stay silent, so the
+  // warning is suppressed once per process rather than once per Engine or per pending observation.
+  auto second_drafter =
+      std::make_unique<Dflash2Drafter>(model, 4, Dflash2Drafter::PoolBlocks(config, 4, 1), 1, true);
+  if (seeded) {
+    BlockDrafterTestAccess::SeedUnreadableGammaObservation(*second_drafter);
+  } else {
+    EXPECT_EQ(propose_width(*second_drafter, context_rows, 16383), expected_width(16383));
+  }
+  second_drafter->ReleaseAll();
+  auto* second_observer = second_drafter.get();
+  bool second_observation_consumed = false;
+  std::thread second_step{[&] {
+    try {
+      auto dependencies = Engine::CreateDependencies(target);
+      dependencies.dflash2_drafter = std::move(second_drafter);
+      const auto engine = std::make_shared<Engine>(target, std::move(dependencies));
+      auto* c_engine = reinterpret_cast<OgaEngine*>(engine.get());
+      auto buffer = c_engine->CreateEventBuffer(2);
+      const std::array<int32_t, 3> prompt{2, 3, 4};
+      auto request = engine->CreateRequest();
+      request->BeginTurn(prompt, size_t{2});
+      // One event fits the buffer, so this Run drains the queue and reaches deferred delivery.
+      EXPECT_EQ(c_engine->Run(*buffer), 1u);
+      // The Engine took the drafter's observation, so only the process-wide guard suppressed it.
+      second_observation_consumed = !second_observer->TakeUnreadableGammaObservation();
+    } catch (const std::exception& error) {
+      ADD_FAILURE() << error.what();
+    }
+  }};
+  second_step.join();
+  EXPECT_TRUE(second_observation_consumed);
+  EXPECT_EQ(warnings, 1u);
 }
 
 TEST(Dflash2ConfigTest, UBTreeConfigAliasParsesTreeFieldsAndWarnsAgainstTreeBudget) {
