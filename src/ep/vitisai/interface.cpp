@@ -13,6 +13,10 @@
 #include <span>
 #include <unordered_map>
 
+#if !defined(_WIN32)
+#include <dlfcn.h>
+#endif
+
 namespace Generators {
 namespace VitisAI {
 
@@ -228,6 +232,32 @@ struct Interface : VitisAIInterface {
       // check next to current executable
       if (const auto hmod = GetModuleHandleA(NULL))
         ep_path = find_next_to_module(hmod);
+#else
+    // dladdr gives the file of the module that holds an address, as the CUDA EP uses it to find its plugin
+    const auto find_next_to_module_of = [&](const void* address) -> std::filesystem::path {
+      Dl_info info{};
+      if (dladdr(address, &info) == 0 || info.dli_fname == nullptr)
+        return {};
+      auto path = std::filesystem::path{info.dli_fname}.parent_path() / ep_filename_;
+      return std::filesystem::exists(path, ec) ? path : std::filesystem::path{};
+    };
+
+    // check next to libonnxruntime-genai (use CreateVitisAIInterface as module-address marker)
+    ep_path = find_next_to_module_of(reinterpret_cast<const void*>(&CreateVitisAIInterface));
+
+    if (ep_path.empty())
+      // check next to libonnxruntime
+      ep_path = find_next_to_module_of(reinterpret_cast<const void*>(Ort::api->RegisterExecutionProviderLibrary));
+
+    if (ep_path.empty()) {
+      // check next to the current executable (where /proc/self/exe exists)
+      const auto exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+      if (!ec) {
+        auto path = exe.parent_path() / ep_filename_;
+        if (std::filesystem::exists(path, ec))
+          ep_path = std::move(path);
+      }
+    }
 #endif  // _WIN32
 
     if (ep_path.empty())

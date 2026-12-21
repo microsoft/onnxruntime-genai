@@ -155,7 +155,14 @@ if (NOT MSVC)
   target_compile_options(unit_tests PRIVATE "-fvisibility=hidden")
 endif()
 
-add_test(NAME UnitTests COMMAND unit_tests)
+# VitisAIDeviceTests depend on what their process did first (registering the EP library, making the RMM allocator), so
+# each runs in its own process.
+add_test(NAME UnitTests COMMAND unit_tests --gtest_filter=-VitisAIDeviceTests.*)
+foreach(vitisai_device_test ConcurrentFirstLoads LaterLoadOnAnotherNpuIsRejected LoadRetriesFindingTheEpLibrary
+                            MarianRejectsCpuEncoderWithRyzenAIModeDecoder)
+  add_test(NAME VitisAIDeviceTests.${vitisai_device_test}
+           COMMAND unit_tests --gtest_filter=VitisAIDeviceTests.${vitisai_device_test})
+endforeach()
 
 if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux" OR ANDROID)
   add_test(NAME SharedLibraryExports

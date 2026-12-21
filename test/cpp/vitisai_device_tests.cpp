@@ -6,8 +6,9 @@
 //                                      directory genai does not search, so a test decides whether it is registered
 //   ORT_GENAI_VITISAI_TEST_MODEL_PATH  absolute path of a model whose genai_config.json uses "VitisAI" with enable_rmm=1
 //   ORT_GENAI_VITISAI_SECOND_NPU_ID    hardware device id of a second NPU, for the test that needs two
-// Each test depends on what its process did before it (registering the EP library, making the RMM allocator), so run
-// each in its own process, e.g. unit_tests --gtest_filter=VitisAIDeviceTests.ConcurrentFirstLoads
+// Each test depends on what its process did before it (registering the EP library, making the RMM allocator), so each
+// runs in its own process: CTest runs them one by one (test/CMakeLists.txt). By hand, run e.g.
+// unit_tests --gtest_filter=VitisAIDeviceTests.ConcurrentFirstLoads
 
 #include <gtest/gtest.h>
 
@@ -15,7 +16,7 @@
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
-#include <latch>
+#include <future>
 #include <memory>
 #include <string>
 #include <thread>
@@ -69,11 +70,14 @@ TEST(VitisAIDeviceTests, ConcurrentFirstLoads) {
 
   std::unique_ptr<OgaModel> models[2];
   std::exception_ptr errors[2];
-  std::latch start{2};
+  // Each thread says it is ready, then waits for the other, so both loads start together.
+  std::promise<void> ready[2];
+  std::future<void> other_ready[2] = {ready[1].get_future(), ready[0].get_future()};
   std::vector<std::thread> threads;
   for (int i = 0; i < 2; ++i)
     threads.emplace_back([&, i] {
-      start.arrive_and_wait();
+      ready[i].set_value();
+      other_ready[i].wait();
       try {
         models[i] = OgaModel::Create(model_path.c_str());
       } catch (...) {
