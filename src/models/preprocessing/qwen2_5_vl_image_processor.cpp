@@ -440,9 +440,13 @@ std::unique_ptr<NamedTensors> QwenImageProcessor::Process(const Tokenizer& token
       }
 
       // Create patched pixel_values: [1, total_patches, patch_dim] for NPU pipeline compatibility
-      // NPU pipeline expects rank 3, CUDA/CPU models will squeeze if needed
+      // NPU pipeline expects rank 3, CUDA/CPU models will squeeze if needed.
+      // Models that expand image patch placeholders run a vision encoder exported with rank-2
+      // [total_patches, patch_dim] input (the same layout as the non-patched path below).
       patched_pixel_values = OrtValue::CreateTensor<float>(
-          allocator, std::vector<int64_t>{1, total_patches, patch_dim});
+          allocator, expand_image_patch_placeholders_
+                         ? std::vector<int64_t>{total_patches, patch_dim}
+                         : std::vector<int64_t>{1, total_patches, patch_dim});
       auto* patched_data = patched_pixel_values->GetTensorMutableData<float>();
 
       ExtractQwenImagePatches(thread_pool_, pixel_values_data, patched_data, height, width,

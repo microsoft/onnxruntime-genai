@@ -29,6 +29,7 @@ extern std::string g_custom_model_path;
 TEST(ModelTests, MuseGlimmerUsesGenericVLMPath) {
   EXPECT_TRUE(Generators::ModelType::IsVLM("muse_glimmer"));
   EXPECT_FALSE(Generators::ModelType::IsQwenVLFamily("muse_glimmer"));
+  EXPECT_FALSE(Generators::ModelType::IsPipe("muse_glimmer"));
 }
 
 TEST(ModelTests, MultimodalPipelineTypes) {
