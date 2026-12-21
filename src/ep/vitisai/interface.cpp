@@ -9,6 +9,7 @@
 #include "interface.h"
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <unordered_map>
 
@@ -22,22 +23,21 @@ static constexpr auto ep_filename_ = "onnxruntime_vitisai_ep.dll";
 static constexpr auto ep_filename_ = "libonnxruntime_vitisai_ep.so";
 #endif
 
-static Ort::Allocator* ort_allocator_{};
-
+// RMM memory from the RyzenAI-mode allocator (host accessible), or memory this buffer wraps without owning it.
 struct Memory : DeviceBuffer {
-  Memory(size_t size) : owned_{true} {
+  Memory(size_t size, Ort::Allocator& allocator) : allocator_{&allocator} {
     size_in_bytes_ = size;
-    p_cpu_ = p_device_ = static_cast<uint8_t*>(ort_allocator_->Alloc(size_in_bytes_));
+    p_cpu_ = p_device_ = static_cast<uint8_t*>(allocator_->Alloc(size_in_bytes_));
   }
 
-  Memory(void* p, size_t size) : owned_{false} {
+  Memory(void* p, size_t size) {
     size_in_bytes_ = size;
     p_cpu_ = p_device_ = static_cast<uint8_t*>(p);
   }
 
   ~Memory() override {
-    if (owned_)
-      ort_allocator_->Free(p_device_);
+    if (allocator_)
+      allocator_->Free(p_device_);
   }
 
   const char* GetType() const override { return "VitisAI"; }
@@ -54,29 +54,142 @@ struct Memory : DeviceBuffer {
     memset(p_device_, 0, size_in_bytes_);
   }
 
-  bool owned_;
+  Ort::Allocator* allocator_{};  // Owns p_device_; null if this buffer wraps memory it does not own.
 };
 
-// Tensors on this RMM (host) memory are labeled CPU memory, as on the RyzenAI device. Labeled NPU, any output bound
-// to one (present KV) would be written by ONNX Runtime to a temporary and copied over it after the run, undoing the
-// EP's in-place KV-cache update.
+// The RMM allocator with its tensors labeled CPU memory, as on the RyzenAI device. Labeled NPU, any output bound to
+// one (present KV) would be written by ONNX Runtime to a temporary and copied over it after the run, undoing the EP's
+// in-place KV-cache update.
 struct CpuLabeledAllocator : OrtAllocator {
-  CpuLabeledAllocator() : OrtAllocator{} {
+  explicit CpuLabeledAllocator(Ort::Allocator& rmm_allocator) : OrtAllocator{}, rmm_allocator_{rmm_allocator} {
     version = ORT_API_VERSION;
-    OrtAllocator::Alloc = [](OrtAllocator* /*this_*/, size_t size) { return ort_allocator_->Alloc(size); };
-    OrtAllocator::Free = [](OrtAllocator* /*this_*/, void* p) { ort_allocator_->Free(p); };
+    OrtAllocator::Alloc = [](OrtAllocator* this_, size_t size) {
+      return static_cast<CpuLabeledAllocator*>(this_)->rmm_allocator_.Alloc(size);
+    };
+    OrtAllocator::Free = [](OrtAllocator* this_, void* p) {
+      static_cast<CpuLabeledAllocator*>(this_)->rmm_allocator_.Free(p);
+    };
     OrtAllocator::Info = [](const OrtAllocator* this_) -> const OrtMemoryInfo* {
       return static_cast<const CpuLabeledAllocator*>(this_)->info_.get();
     };
   }
 
+  Ort::Allocator& rmm_allocator_;
   std::unique_ptr<OrtMemoryInfo> info_{OrtMemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeDefault)};
 };
 
 struct Interface : VitisAIInterface {
-  Interface(OrtEnv& env) : env_{env} {
-    // Register the EP library on env_ under its standard name: the host may not have registered it, or did so under
-    // another name. ORT keys EP-library registration per OrtEnv, so a fresh env needs it registered as well.
+  Interface(OrtEnv& env) : env_{env} {}
+
+  bool HasNpuDevices() override {
+    std::scoped_lock lock{mutex_};
+    return !FindNpuDevices().empty();
+  }
+
+  bool SetupProvider(OrtSessionOptions& session_options, const Config::ProviderOptions& provider_options) override {
+    std::vector<const OrtEpDevice*> devices;
+    {
+      // One lock covers finding the NPUs, checking the selection and making the allocator, so concurrent first loads
+      // register the EP library and make the allocator once.
+      std::scoped_lock lock{mutex_};
+      devices = FindNpuDevices();
+      if (devices.empty())
+        return false;
+
+      // Honor device_filtering_options (hardware device id, vendor id, device type), as the plugin path does. A filter
+      // that matches no NPU throws here rather than falling back.
+      devices = ApplyDeviceFiltering(provider_options, devices);
+
+      // Every RyzenAI-mode session allocates through one RMM allocator, made with the first such session on its NPUs.
+      // A later session, whether a pipeline stage or another model, must select the same NPUs, as AMDGPU rejects a
+      // second device.
+      if (!allocator_)
+        CreateAllocator(devices);
+      else if (devices != allocator_devices_)
+        throw std::runtime_error{"VitisAI: RyzenAI mode is already set up on other NPUs in this process; all RyzenAI-mode sessions must select the same NPUs"};
+    }
+
+    // this call merges provider_options into session_options
+    std::unordered_map<std::string, std::string> ep_options;
+    for (const auto& option : provider_options.options)
+      ep_options.emplace(option.first, option.second);
+    session_options.AppendExecutionProvider_V2(env_, devices, ep_options);
+    return true;
+  }
+
+  DeviceType GetType() const override { return DeviceType::VitisAI; }
+
+  // SetupProvider makes this device's allocator, so Model's EnsureDeviceOrtInit skips this device and never calls this.
+  void InitOrt(const OrtApi& /*api*/, Ort::Allocator& /*allocator*/) override {}
+
+  // The host-accessible NPU memory the Vitis AI EP registers, on the device id the EP reported for the selected NPU.
+  std::unique_ptr<OrtMemoryInfo> GetMemoryInfo() const override {
+    OrtMemoryInfo* p = nullptr;
+    Ort::ThrowOnError(Ort::api->CreateMemoryInfo_V2("VitisAINpuAllocator", OrtMemoryInfoDeviceType_NPU,
+                                                    /*vendor_id*/ 0x1022, allocator_device_id_,
+                                                    OrtDeviceMemoryType_HOST_ACCESSIBLE, /*alignment*/ 4096,
+                                                    OrtDeviceAllocator, &p));
+    return std::unique_ptr<OrtMemoryInfo>{p};
+  }
+
+  Ort::Allocator& GetAllocator() override {
+    if (!cpu_labeled_allocator_)
+      throw std::runtime_error{"VitisAI: no RyzenAI-mode session is set up"};
+    // DeviceInterface hands out Ort::Allocator, GenAI's method-only view of an OrtAllocator (it cannot be constructed;
+    // every allocator from ONNX Runtime is viewed the same way). Tensor creation takes it back as an OrtAllocator&.
+    return *static_cast<Ort::Allocator*>(static_cast<OrtAllocator*>(cpu_labeled_allocator_.get()));
+  }
+
+  std::shared_ptr<DeviceBuffer> AllocateBase(size_t size) override {
+    if (!allocator_)
+      throw std::runtime_error{"VitisAI: no RyzenAI-mode session is set up"};
+    return std::make_shared<Memory>(size, *allocator_);
+  }
+
+  std::shared_ptr<DeviceBuffer> WrapMemoryBase(void* p, size_t size) override {
+    return std::make_shared<Memory>(p, size);
+  }
+
+  std::unique_ptr<Search> CreateGreedy(const GeneratorParams& params) override { return std::make_unique<GreedySearch_Cpu>(params); }
+  std::unique_ptr<Search> CreateBeam(const GeneratorParams& params) override { return std::make_unique<BeamSearch_Cpu>(params); }
+  std::unique_ptr<KeyValueCache> CreateKeyValueCache(State& state) override {
+    return CreateStandardKeyValueCache(state);
+  }
+
+  int GetKeyValueCacheQuantizationBits(const Config::SessionOptions& session_options) const override {
+    return GetKvCacheQuantizationBits(session_options, to_string(GetType()));
+  }
+
+  void Synchronize() override {}
+
+ private:
+  // The registered Vitis AI NPU devices, whether the host or genai registered the EP library. With none, first registers
+  // the library if genai finds it. This runs for every RyzenAI-mode session, so a load that found no device does not
+  // keep a later one from finding it. Callers hold mutex_.
+  std::vector<const OrtEpDevice*> FindNpuDevices() {
+    auto devices = RegisteredNpuDevices();
+    if (devices.empty() && RegisterEpLibrary())
+      devices = RegisteredNpuDevices();
+    return devices;
+  }
+
+  std::vector<const OrtEpDevice*> RegisteredNpuDevices() const {
+    const OrtEpDevice* const* devices = nullptr;
+    size_t ndevices = 0;
+
+    Ort::GetEpDevices(&env_, &devices, &ndevices);
+
+    std::vector<const OrtEpDevice*> npu_devices;
+    for (const auto& device : std::span{devices, ndevices})
+      if (std::string_view{ep_name_} == device->Name() &&
+          OrtHardwareDeviceType_NPU == device->Device()->Type())
+        npu_devices.push_back(device);
+    return npu_devices;
+  }
+
+  // Registers the EP library on env_ under its standard name if genai finds it: next to onnxruntime-genai, onnxruntime
+  // or the executable, or in the working directory. Returns false if it finds none.
+  bool RegisterEpLibrary() {
     std::error_code ec;
     std::filesystem::path ep_path;
 
@@ -121,9 +234,8 @@ struct Interface : VitisAIInterface {
       // fallback to current working directory
       ep_path = std::filesystem::current_path(ec) / ep_filename_;
 
-    // Not found: rely on the host's registration under the standard name; SetupProvider reports if there is none.
     if (!std::filesystem::exists(ep_path, ec))
-      return;
+      return false;
 
     try {
       Ort::RegisterExecutionProviderLibrary(&env_, ep_name_, ep_path.native().c_str());
@@ -132,98 +244,46 @@ struct Interface : VitisAIInterface {
       if (message.find("already registered") == std::string::npos)
         throw std::runtime_error("Failed to register Vitis AI execution provider library: " + message);
     }
+    return true;
   }
 
-  ~Interface() override {
-    // Clear the process-global allocator pointer so a subsequent re-init (new interface on a fresh
-    // env) starts from a clean state.
-    ort_allocator_ = nullptr;
+  // Makes the RMM allocator on these NPUs. The EP gives RMM-backed NPU memory only to sessions with enable_rmm=1, so a
+  // trivial session with that option owns it, and the allocator uses the memory the EP registered for the first NPU.
+  void CreateAllocator(const std::vector<const OrtEpDevice*>& devices) {
+    const OrtMemoryInfo* memory_info = devices.front()->GetMemoryInfo(OrtDeviceMemoryType_HOST_ACCESSIBLE);
+    if (!memory_info)
+      throw std::runtime_error{"VitisAI: the Vitis AI EP registers no host-accessible NPU memory for RyzenAI mode"};
+
+    auto session_options = OrtSessionOptions::Create();
+    session_options->SetLogSeverityLevel(ORT_LOGGING_LEVEL_ERROR);  // Errors only, as for Model's other init sessions
+    session_options->AppendExecutionProvider_V2(env_, devices, {{"enable_rmm", "1"}});
+    const auto trivial_model = GetTrivialModel();
+    auto session = OrtSession::Create(env_, trivial_model.data(), trivial_model.size(), session_options.get());
+    auto allocator = Ort::Allocator::Create(*session, *memory_info);
+    if (!allocator)
+      throw std::runtime_error{"VitisAI: failed to create the RMM allocator"};
+    auto cpu_labeled_allocator = std::make_unique<CpuLabeledAllocator>(*allocator);
+    auto allocator_devices = devices;
+
+    // Stored only once everything above succeeded, so a failure leaves nothing behind and the next session retries.
+    allocator_devices_ = std::move(allocator_devices);
+    allocator_device_id_ = memory_info->GetDeviceId();
+    allocator_session_ = std::move(session);
+    allocator_ = std::move(allocator);
+    cpu_labeled_allocator_ = std::move(cpu_labeled_allocator);
   }
 
-  void SetupProvider(OrtSessionOptions& session_options, const Config::ProviderOptions& provider_options) override {
-    std::vector<const OrtEpDevice*> supported_devices;
+  OrtEnv& env_;  // The env this interface belongs to; valid until OrtGlobals tears this interface down.
 
-    {
-      const OrtEpDevice* const* devices = nullptr;
-      size_t ndevices = 0;
-
-      Ort::GetEpDevices(&env_, &devices, &ndevices);
-
-      for (const auto& device : std::span{devices, ndevices})
-        if (std::string_view{ep_name_} == device->Name() &&
-            OrtHardwareDeviceType_NPU == device->Device()->Type())
-          supported_devices.push_back(device);
-    }
-
-    if (supported_devices.empty())
-      throw std::runtime_error{"No Vitis AI devices detected"};
-
-    // Honor device_filtering_options (hardware device id, vendor id, device type), as the plugin path does.
-    supported_devices = ApplyDeviceFiltering(provider_options, supported_devices);
-
-    // Model makes the RMM allocator once (EnsureDeviceOrtInit), on the NPUs selected by then, and every later
-    // RyzenAI-mode model allocates through it. So once it exists, reject other NPUs, as AMDGPU rejects a second device.
-    if (!ort_allocator_)
-      allocator_devices_ = supported_devices;
-    else if (supported_devices != allocator_devices_)
-      throw std::runtime_error{"VitisAI: RyzenAI mode is already set up on other NPUs in this process; all RyzenAI-mode models must select the same NPUs"};
-
-    // this call merges provider_options into session_options
-    std::unordered_map<std::string, std::string> ep_options;
-    for (const auto& option : provider_options.options)
-      ep_options.emplace(option.first, option.second);
-    session_options.AppendExecutionProvider_V2(env_, supported_devices, ep_options);
-  }
-
-  // The device allocator comes from a session with these options. The Vitis AI EP gives RMM-backed NPU memory only
-  // to sessions with enable_rmm=1, so pass that option on.
-  void ShapeInitSessionProviderOptions(Config::ProviderOptions& init_options,
-                                       const Config::ProviderOptions* user_options) const override {
-    if (user_options) {
-      for (const auto& opt : user_options->options) {
-        if (opt.first == "enable_rmm") {
-          init_options.options.emplace_back(opt);
-        }
-      }
-    }
-  }
-
-  DeviceType GetType() const override { return DeviceType::VitisAI; }
-
-  void InitOrt(const OrtApi& /*api*/, Ort::Allocator& allocator) override {
-    assert(!ort_allocator_);
-    ort_allocator_ = &allocator;
-  }
-
-  Ort::Allocator& GetAllocator() override {
-    return *reinterpret_cast<Ort::Allocator*>(&cpu_labeled_allocator_);
-  }
-
-  std::shared_ptr<DeviceBuffer> AllocateBase(size_t size) override {
-    return std::make_shared<Memory>(size);
-  }
-
-  std::shared_ptr<DeviceBuffer> WrapMemoryBase(void* p, size_t size) override {
-    return std::make_shared<Memory>(p, size);
-  }
-
-  std::unique_ptr<Search> CreateGreedy(const GeneratorParams& params) override { return std::make_unique<GreedySearch_Cpu>(params); }
-  std::unique_ptr<Search> CreateBeam(const GeneratorParams& params) override { return std::make_unique<BeamSearch_Cpu>(params); }
-  std::unique_ptr<KeyValueCache> CreateKeyValueCache(State& state) override {
-    return CreateStandardKeyValueCache(state);
-  }
-
-  int GetKeyValueCacheQuantizationBits(const Config::SessionOptions& session_options) const override {
-    return GetKvCacheQuantizationBits(session_options, to_string(GetType()));
-  }
-
-  void Synchronize() override {}
-
- private:
-  OrtEnv& env_;                                // The env this interface belongs to; valid until OrtGlobals tears this interface down.
-  CpuLabeledAllocator cpu_labeled_allocator_;  // What GetAllocator() returns: the EP's RMM allocator, labeled CPU.
-  // The NPUs selected when the RMM allocator was made; see SetupProvider.
-  std::vector<const OrtEpDevice*> allocator_devices_;
+  // RyzenAI-mode state, set once by CreateAllocator under mutex_, which also serializes finding the NPUs. The session is
+  // declared before the allocators that use it, so they are destroyed first.
+  std::mutex mutex_;
+  std::vector<const OrtEpDevice*> allocator_devices_;  // The NPUs the allocator was made on.
+  int allocator_device_id_{};                          // The device id the EP reported for the allocator's memory.
+  std::unique_ptr<OrtSession> allocator_session_;      // The session whose EP owns the RMM memory.
+  std::unique_ptr<Ort::Allocator> allocator_;          // The EP's RMM allocator.
+  // What GetAllocator() returns: allocator_, with its tensors labeled CPU memory.
+  std::unique_ptr<CpuLabeledAllocator> cpu_labeled_allocator_;
 };
 
 }  // namespace VitisAI

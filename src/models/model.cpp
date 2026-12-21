@@ -980,8 +980,9 @@ void CheckResult(extError_t error) {
 void EnsureDeviceOrtInit(DeviceInterface& device, const Config& config) {
   // CPU Allocator is a special case, it's not in the owned 'allocator_device_' table below so we handle it separately
   // OpenVINO delegates to the CPU device allocator
+  // VitisAI makes its RMM allocator itself, when its EP is appended (see ep/vitisai/interface.cpp)
   auto type = device.GetType();
-  if (type == DeviceType::CPU || type == DeviceType::OpenVINO)
+  if (type == DeviceType::CPU || type == DeviceType::OpenVINO || type == DeviceType::VitisAI)
     return;
 
   auto& allocator = GetOrtGlobals()->device_allocators_[static_cast<int>(type)];

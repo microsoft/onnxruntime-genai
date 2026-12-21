@@ -281,8 +281,8 @@ DeviceInterface* ResolveSessionDevice(const Config::SessionOptions& session_opti
     } else if (provider == "RyzenAI") {
       candidate = GetDeviceInterface(DeviceType::RyzenAI);
     } else if (provider == "VitisAI") {
-      // Only RyzenAI mode (enable_rmm=1) has a VitisAI device; other Vitis AI sessions run on the CPU device.
-      candidate = VitisAIExecutionProvider::IsRyzenAIMode(session_options) ? GetDeviceInterface(DeviceType::VitisAI) : nullptr;
+      // The VitisAI device in RyzenAI mode on a registered Vitis AI NPU, as AppendExecutionProvider picks; else the CPU device.
+      candidate = VitisAIExecutionProvider::ResolveDevice(session_options);
     } else if (provider == "WebGPU") {
       candidate = GetDeviceInterface(DeviceType::WEBGPU);
     }
