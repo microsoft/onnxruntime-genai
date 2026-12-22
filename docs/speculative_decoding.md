@@ -1,6 +1,6 @@
 # Speculative Decoding in ONNX Runtime GenAI
 
-This document describes the two speculative-decoding runtimes in onnxruntime-genai:
+This document describes the speculative-decoding runtimes in onnxruntime-genai:
 
 1. **Draft-model speculative decoding** — a separate, smaller ONNX model proposes tokens that the
    main ("target") model verifies. Driven by `DecodingStrategy` and configured through
@@ -8,13 +8,18 @@ This document describes the two speculative-decoding runtimes in onnxruntime-gen
 2. **MTP (Multi-Token Prediction) self-speculative decoding** — a single extra decoder layer
    exported alongside the main model drafts from the main model's own last hidden state. Driven by
    `MtpGenerator` (`OgaMtpGenerator` / `og.MtpGenerator`).
+3. **UBTree draft-tree verification** — in the continuous-batching Engine, a block drafter's
+   candidate lattice is searched for a tree of draft tokens, and the target verifies the whole tree in
+   one step through its `tree_parent_ids` input. Configured through `model.dflash2` (or
+   `model.ubtree`) with `tree_budget > 0`; see [section 5](#5-ubtree-draft-tree-verification-engine).
 
-Both share the same sampling, penalty, verification and statistics code so that their outputs match
-plain autoregressive decoding.
+The two `Generator` runtimes share the same sampling, penalty, verification and statistics code so
+that their outputs match plain autoregressive decoding. The Engine's tree verification reuses the
+acceptance primitives of section 2.
 
-The continuous-batching Engine has a separate lower-level interface for caller-supplied greedy
-drafts. It does not run either proposer described here and does not use this `Generator` round state
-machine. See [Speculative decoding: Engine caller-supplied proposals](SpeculativeDecoding.md#engine-caller-supplied-proposals)
+The continuous-batching Engine does not use the `Generator` round state machine. Besides the tree
+verification of section 5, it has a lower-level interface for caller-supplied greedy drafts. See
+[Speculative decoding: Engine caller-supplied proposals](SpeculativeDecoding.md#engine-caller-supplied-proposals)
 and [Paged Attention Engine](paged_attention_engine.md#caller-supplied-speculative-drafts).
 
 ---
@@ -403,7 +408,197 @@ copy, falling back to a host-staged copy only when ORT placed the source on the 
 
 ---
 
-## 5. API surface
+## 5. UBTree draft-tree verification (Engine)
+
+A linear draft is lost from its first wrong token on. A draft tree spends the same verification rows
+on alternatives: where the drafter is unsure, it verifies several candidates for a position, so a
+rejected token can still have an accepted sibling. The continuous-batching Engine builds such a tree
+from a block drafter's candidate lattice each round. The target verifies the whole tree in one
+forward, where every node attends only to its ancestors. The accepted root-to-leaf path is then
+committed as an ordinary sequence. The implementation is in [src/block_drafter.cpp](../src/block_drafter.cpp)
+(tree search) and [src/engine/](../src/engine/) (verification and commit). See
+[Paged Attention Engine](paged_attention_engine.md) for the Engine-level contract.
+
+### Drafter and lattice
+
+Any Engine-hosted block drafter whose graph emits a candidate lattice can draft trees:
+
+- `draft_candidate_ids` `[batch, steps, K]`: the `K` best candidates for each of the block's draft
+  positions.
+- `draft_scores` `[batch, steps, K, K]`: the score of candidate `j` at step `d` following candidate
+  `i` at step `d - 1`. Step 0's rows follow the anchor token.
+
+DFlash 2 drafters (unary logit plus a selector pair term) and UBTree-trained drafters (a selector
+trained for trees) both qualify, and the runtime treats them the same.
+`model.dflash2.selector_top_k` must equal the graph's `K`. Tree drafting is on when
+`model.dflash2.tree_budget > 0`. Naming the section `model.ubtree` instead of `model.dflash2` is an
+alias that also marks the drafter as UBTree; it does not select another code path.
+
+### Building the tree
+
+`BuildUbTreeProposal` searches the lattice:
+
+- A path's score is the sum of its edges' log-probabilities. Each predecessor's row is divided by
+  `tree_temperature` and log-softmaxed over its `K` candidates. Normalizing per row makes raw logits
+  (DFlash 2) and log-probability scores (UBTree) comparable.
+- A beam search keeps `supertree_width` paths per depth. The tree is the `tree_budget` best nodes by
+  score plus `tree_depth_bonus * depth`. A child never outscores its parent, so the selection is
+  closed under parents.
+- Node 0 is the anchor, with parent `-1`. The nodes keep a topological order, so a parent always has
+  the smaller index.
+- The search drops a beam path once `tree_budget` nodes outscore it, since none of its descendants
+  can be selected. This prunes work, not nodes: about 7 us instead of 80 us for 15 nodes from a
+  16-candidate, 15-step lattice.
+- `tree_temperature` above 1 spends more of the budget on siblings near the root. It suits
+  overconfident raw-logit selectors (1.5 for a DFlash 2 selector tuned on H200); UBTree drafters
+  use 1.
+
+Sampled turns follow `model.dflash2.sampled_proposal`:
+
+| `sampled_proposal` | Sampled-turn tree |
+|---|---|
+| `lattice` (default) | `SampleUbTreeProposal` keeps the deterministic tree's shape. At a node with `k` children, the first `k - 1` are the row's top candidates, and the last is drawn from the rest of the row at the turn's temperature (after its top-k / top-p) times `tree_tail_temperature`. Each node carries the distribution it was drawn from. |
+| `greedy_path` | The deterministic tree; also used for `lattice` when `ORTGENAI_UBTREE_SAMPLED_DRAFT=0`. |
+| `none` | Sampled turns do not draft. |
+| `independent` | Rejected when `tree_budget > 0`. |
+
+### Verification and acceptance
+
+The target processes the anchor and the tree nodes as one sequence of at most 32 query tokens. The
+packed `int32` `tree_parent_ids` input gives each token's parent row within its request:
+
+- `-1` marks the root.
+- `-2` marks every token of a request without a tree in the same batch.
+
+Each token attends to the cached positions, its ancestors and itself. It takes the rotary position
+`past + depth`, but its K/V is written at its row's slot `past + row`. The walk then starts at node 0
+and goes down child edges until a mismatch, a stop token or the turn's token budget:
+
+- **Greedy:** follow the child whose token is the target's argmax at the current node. The argmax at
+  the last node is the correction or bonus token.
+- **Sampled, sampled tree:** multi-draft residual rejection across siblings. Test the children in
+  order: accept child `c` with `min(1, p(c) / q_c(c))`; on rejection, replace `p` with the normalized
+  residual `max(0, p - q_c)`. If every child is rejected, draw the correction token from the
+  residual. The emitted tokens are draws from the target's distribution.
+- **Sampled, deterministic tree:** sample the target at the current node and follow the child that
+  holds the sampled token. This is lossless because the tree does not depend on the target's samples.
+
+`draft_tokens_evaluated` counts every sibling examined for a retained token. A leaf's bonus token
+evaluates none. The acceptance-length histogram has 32 bins.
+
+### Committing the accepted path
+
+The accepted nodes `[0, n_1, n_2, ...]` need not occupy rows `0, 1, 2, ...`, so
+`CacheStepReservation::CommitTreePath` compacts state before it narrows the step's reservation:
+
+- **Paged KV and scale caches:** `DeviceInterface::CompactTableRows` copies node `n_j`'s slot
+  `past + n_j` to `past + j` in every layer. Sliding-window layers resolve through the window ring's
+  block table. The same launch moves the matching `aux_hidden_states` rows that condition the block
+  drafter.
+- **Fixed (recurrent) state:** `FixedStatePool` replays the causal-convolution and GatedDeltaNet
+  transitions of the accepted nodes in root-to-leaf order. This needs a state-update capacity of at
+  least the tree size plus the anchor: hybrid UBTree targets export `state_update_capacity=32`.
+
+The drafter and every later step then see a linear sequence.
+
+### Adaptive tree size
+
+With `adaptive_tree_budget > 0`, a single request at its full budget chooses each round between the
+`tree_budget`-node tree and its best `adaptive_tree_budget` nodes. The smaller tree's steps replay a
+captured graph like the full ones. `TrimUbTreeProposal` cuts the built tree, so each round searches
+the lattice once.
+
+- The expected tokens of a tree are one plus its drafts' path probabilities at temperature 1.
+- The full tree is verified only when its expected tokens exceed the smaller tree's by more than
+  `adaptive_tree_cost_ratio` times a margin of 1.25 (`ORTGENAI_UBTREE_ADAPTIVE_MARGIN`).
+  - `adaptive_tree_cost_ratio` is the round cost of the full tree relative to the smaller one; it is
+    required when `adaptive_tree_budget` is set.
+  - The margin discounts the drafter's overconfidence.
+- The deterministic tree decides, so a sampled tree is drawn only after its size is fixed.
+- `ORTGENAI_UBTREE_ADAPTIVE=0` disables the choice.
+
+The ratio is configured rather than measured online. Step-time averages include eager and capturing
+steps of a new graph shape, which once priced the smaller tree out for good.
+
+### Concurrent requests and long contexts
+
+- `tree_budget_multibatch` caps the budget while more than one request decodes.
+- `tree_budget_long_context` caps a single request's budget from 16K committed tokens on. `0`
+  derives a cap for EXL3 trellis targets only; `ORTGENAI_UBTREE_LONG_KV_SINGLE_TILE=0` disables it.
+- The tree kernels serve at most 32 query tokens per sequence across the whole batch. So a step that
+  also carries a prefill chunk schedules only the anchor of every tree request, and the tree is
+  drafted again the next step.
+
+### Requirements and restrictions
+
+- **Target graph.** It needs an `int32[num_tokens]` `tree_parent_ids` input bound to input 23 of
+  every `PagedAttention` node, and to input 13 of every `VarlenCausalConvWithState` and
+  `GatedDeltaNet` node of a hybrid model. `model.decoder.inputs.tree_parent_ids` names it.
+  - The model builder adds it with `--extra_options tree_verification=true` (CUDA EP and paged
+    attention).
+  - The Engine refuses `tree_budget > 0` at construction if the input is missing. With the input but
+    no `tree_budget`, steps stay linear and every row is fed `-2`.
+- **Engine.**
+  - Execution must be transactional, and the target must produce per-token logits.
+  - A request verifies at most 31 draft nodes (32 rows with the anchor). Fixed-state targets allow at
+    most `state_update_capacity - 1`, and the paged per-request query limit also applies.
+  - Not available with an MTP head, which needs contiguous hidden states.
+  - Prefix caching is unsupported: it defaults to off, and enabling it explicitly is rejected.
+- **ONNX Runtime.** Tree-aware `PagedAttention` (and, for hybrids, the convolution and GatedDeltaNet
+  kernels) on the CUDA EP.
+- **Long prompts.** With `tree_budget > 0` the drafter does not rejoin mid-sequence. A ring drafter
+  then ingests every prompt chunk instead of only its last window: about 1% more time to first token
+  at 32K-100K tokens for a 30B target with a 2048-token drafter window on H200.
+
+### Configuration
+
+```jsonc
+{
+  "model": {
+    "decoder": {
+      "filename": "model.onnx",
+      "inputs": { "tree_parent_ids": "tree_parent_ids", "...": "..." }
+    },
+    "dflash2": {
+      "filename": "dflash2.onnx",
+      "selector_top_k": 16,
+      "tree_budget": 15,
+      "tree_temperature": 1.5,
+      "adaptive_tree_budget": 7,
+      "adaptive_tree_cost_ratio": 1.22,
+      "...": "..."
+    }
+  },
+  "speculative": { "max_draft_tokens": 15 }
+}
+```
+
+| `model.dflash2` key | Default | Range | Effect |
+|---|---|---|---|
+| `tree_budget` | `0` | 0-31 | Draft nodes per tree (verify rows minus one); `0` drafts linear paths |
+| `supertree_width` | `12` | > 0 | Beam paths kept per depth |
+| `tree_depth_bonus` | `0` | <= 0 | Added per depth to the selection score |
+| `tree_temperature` | `1` | > 0 | Divides the lattice scores before ranking paths |
+| `tree_tail_temperature` | `1` | > 0 | Sampled trees: sharpens (< 1) the distribution of each node's last child |
+| `adaptive_tree_budget` | `0` | 0-31, < `tree_budget` | Smaller tree of the adaptive size choice; `0` is off |
+| `adaptive_tree_cost_ratio` | | > 0 | Round cost of the full tree over the smaller one; required with `adaptive_tree_budget` |
+| `tree_budget_multibatch` | `0` | 0-31 | Budget cap while more than one request decodes |
+| `tree_budget_long_context` | `0` | 0-31 | Single-request cap from 16K tokens; `0` is automatic |
+
+### Debugging
+
+Set `ORT_GENAI_TRACE_SPECULATIVE=1` to print one `ubtree_target_row` record per verified row. Each
+record holds the position, the packed node (`-1` for a linear row), the target token and its logit,
+and the runner-up. To find where a tree run diverges from a linear one, compare the records at the
+same absolute position after the matching prefix.
+
+Greedy outputs are lossless modulo near-ties: tree steps round differently from linear steps.
+Compare long greedy generations over many prompts rather than one prompt. A single flipped near-tie
+sends the continuation down a different path, with different acceptance.
+
+---
+
+## 6. API surface
 
 ### C
 
@@ -465,7 +660,7 @@ speculative loop in Python (see the reference implementation in
 
 ---
 
-## 6. Statistics
+## 7. Statistics
 
 Both runtimes report the same `SpeculativeStats` schema
 ([src/decoding/speculative_stats.h](../src/decoding/speculative_stats.h)), surfaced as a dict in Python and through
@@ -496,7 +691,7 @@ past the point where `α^N` decays only adds wasted head forwards.
 
 ---
 
-## 7. Tuning knobs (MTP)
+## 8. Tuning knobs (MTP)
 
 Both are read once at `MtpGenerator` construction, from the same generator parameters the
 draft-model speculative path uses.
@@ -512,7 +707,7 @@ When no draft is accepted, it restores the snapshot and replays the committed to
 
 ---
 
-## 8. Choosing between the two
+## 9. Choosing between the two
 
 | | Draft model | MTP |
 |---|---|---|
@@ -523,15 +718,23 @@ When no draft is accepted, it restores the snapshot and replays the committed to
 | Integration | Transparent: `og.Generator` + `model.draft` in config | Explicit: `og.MtpGenerator(main_model, mtp_model, params)` |
 | Acceptance | Depends on how well the draft model tracks the target | Typically high — the head sees the target's own hidden state |
 
+In the continuous-batching Engine, a block drafter (`model.dflash2`) drafts linear paths by default.
+With a target that exposes `tree_parent_ids`, it can verify trees instead
+([section 5](#5-ubtree-draft-tree-verification-engine)).
+
 ---
 
-## 9. Testing
+## 10. Testing
 
 | Test | Coverage |
 |---|---|
 | [test/cpp/sampling_distribution_tests.cpp](../test/cpp/sampling_distribution_tests.cpp) | `ComputeSampledCategorical`, `FindNucleus`, the three logits penalties |
 | [test/cpp/speculative_sampling_tests.cpp](../test/cpp/speculative_sampling_tests.cpp) | `ComputeAcceptProb`, sparse lookup/sampling, correction sampling, densification |
 | [test/python/models/test_speculative_decoding.py](../test/python/models/test_speculative_decoding.py) | End-to-end draft-model speculative decoding, config validation, stats schema |
+| [test/cpp/dflash2_config_test.cpp](../test/cpp/dflash2_config_test.cpp) (`*UbTree*`) | Tree config parsing and the `model.ubtree` alias, tree search (topology, normalization, temperature, best-first selection, trimming), sampled trees preserving the target distribution |
+| [test/cpp/engine/engine_run_tests.cpp](../test/cpp/engine/engine_run_tests.cpp) (`DraftTree*`) | Greedy and sampled tree verification against a sequential reference, mixed batches, malformed trees, stop and budget truncation, rollback, MTP rejection |
+| [test/cpp/engine/paged_key_value_cache_tests.cpp](../test/cpp/engine/paged_key_value_cache_tests.cpp), [test/cpp/engine/fixed_state_pool_tests.cpp](../test/cpp/engine/fixed_state_pool_tests.cpp) | Accepted-path compaction of paged and window-ring caches, tree-indexed recurrent replay |
+| [test/python/test_onnxruntime_genai_hybrid_engine.py](../test/python/test_onnxruntime_genai_hybrid_engine.py) (`-k ubtree_cuda`) | Greedy parity of a real UBTree package with and without the drafter (`ORTGENAI_UBTREE_CUDA_MODEL`) |
 
 When changing either runtime, the load-bearing invariant to test is **distributional equivalence to
 plain decoding**, not token-for-token parity: a one-ULP difference can flip a top-k selection and
