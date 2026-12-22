@@ -137,10 +137,10 @@ struct Florence2State : State {
   DeviceSpan<float> Run(int total_length, DeviceSpan<int32_t>& next_tokens,
                         DeviceSpan<int32_t> next_indices) override {
     ThrowIfFailed();
+    if (!cross_cache_)
+      throw std::runtime_error("Florence-2 requires inputs from its multimodal processor");
     try {
       if (!encoder_ran_) {
-        if (!cross_cache_)
-          throw std::runtime_error("Florence-2 requires inputs from its multimodal processor");
         encoder_.Run(total_length, next_tokens, next_indices);
         encoder_ran_ = true;
       } else if (next_tokens.size() != 1) {

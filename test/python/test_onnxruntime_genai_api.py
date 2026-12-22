@@ -1377,6 +1377,8 @@ def test_florence2_generation(request, checkpoint, precision, provider):
     with pytest.raises(RuntimeError, match="Terminated"):
         generator.set_inputs(inputs)
     generator.set_runtime_option("terminate_session", "0")
+    with pytest.raises(RuntimeError, match="requires inputs from its multimodal processor"):
+        generator.get_logits()
     generator.set_inputs(inputs)
     np.testing.assert_array_equal(generator.get_input("encoder_input_ids"), inputs["encoder_input_ids"].as_numpy())
     cross_mask = generator.get_output("encoder_attention_mask")
@@ -1533,6 +1535,14 @@ def test_florence2_example_preserves_literal_box_labels(monkeypatch):
     box = "<loc_1><loc_2><loc_3><loc_4>"
     result = parse_regions(f"<s>Temp > 38 C{box} <sep> {box}Check <limit>{box}</s>", 100, 200, 4)
     assert [region["label"] for region in result] == ["Temp > 38 C", "Temp > 38 C", "Check <limit>"]
+
+
+def test_florence2_example_strips_box_control_tags(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "examples" / "python"))
+    parse_regions = importlib.import_module("florence2").parse_regions
+    box = "<loc_1><loc_2><loc_3><loc_4>"
+    result = parse_regions(f"<od>car{box}</od><grounding>green <car>{box}</grounding>", 100, 200, 4)
+    assert [region["label"] for region in result] == ["car", "green <car>"]
 
 
 def _png(pixels):

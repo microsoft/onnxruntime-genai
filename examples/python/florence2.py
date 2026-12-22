@@ -12,11 +12,14 @@ from common import register_ep
 
 def parse_regions(text, width, height, coordinate_count):
     location = r"<loc_(\d{1,3})>"
+    controls = r"</?(?:s|ocr)>|<pad>|<sep>"
+    if coordinate_count == 4:
+        controls += r"|</?(?:od|grounding|box|bbox)>"
     regions = []
     label = ""
     label_end = 0
     for match in re.finditer(rf"(?:{location})+", text):
-        prefix = re.sub(r"</?(?:s|ocr)>|<pad>|<sep>", "", text[label_end : match.start()]).strip()
+        prefix = re.sub(controls, "", text[label_end : match.start()]).strip()
         label_end = match.end()
         if prefix or coordinate_count == 8:
             label = prefix
