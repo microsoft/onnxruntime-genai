@@ -2314,6 +2314,10 @@ struct KokoroInputs_Element : JSON::Element {
   void OnValue(std::string_view name, JSON::Value value) override {
     if (name == "tokens") {
       v_.tokens = JSON::Get<std::string_view>(value);
+    } else if (name == "style") {
+      v_.style = JSON::Get<std::string_view>(value);
+    } else if (name == "speed") {
+      v_.speed = JSON::Get<std::string_view>(value);
     } else {
       throw JSON::unknown_value_error{};
     }
@@ -2321,6 +2325,21 @@ struct KokoroInputs_Element : JSON::Element {
 
  private:
   Config::Model::Kokoro::Inputs& v_;
+};
+
+struct KokoroOutputs_Element : JSON::Element {
+  explicit KokoroOutputs_Element(Config::Model::Kokoro::Outputs& v) : v_{v} {}
+
+  void OnValue(std::string_view name, JSON::Value value) override {
+    if (name == "waveform") {
+      v_.waveform = JSON::Get<std::string_view>(value);
+    } else {
+      throw JSON::unknown_value_error{};
+    }
+  }
+
+ private:
+  Config::Model::Kokoro::Outputs& v_;
 };
 
 struct Kokoro_Element : JSON::Element {
@@ -2333,6 +2352,8 @@ struct Kokoro_Element : JSON::Element {
       v_.vocab_config = JSON::Get<std::string_view>(value);
     } else if (name == "lang_code") {
       v_.lang_code = JSON::Get<std::string_view>(value);
+    } else if (name == "default_voice") {
+      v_.default_voice = JSON::Get<std::string_view>(value);
     } else {
       throw JSON::unknown_value_error{};
     }
@@ -2342,12 +2363,20 @@ struct Kokoro_Element : JSON::Element {
     if (name == "inputs") {
       return inputs_;
     }
+    if (name == "outputs") {
+      return outputs_;
+    }
+    if (name == "voices") {
+      return voices_;
+    }
     throw JSON::unknown_value_error{};
   }
 
  private:
   Config::Model::Kokoro& v_;
   KokoroInputs_Element inputs_{v_.inputs};
+  KokoroOutputs_Element outputs_{v_.outputs};
+  NamedStrings_Element voices_{v_.voices};
 };
 
 struct MoonshineFrontendInputs_Element : JSON::Element {
@@ -4855,6 +4884,8 @@ void ValidateModelPaths(const Config& config) {
   ValidateConfigPath(m.pos_tagger.filename, "model.pos_tagger.filename");
   ValidateConfigPath(m.kokoro.g2p_resources, "model.kokoro.g2p_resources");
   ValidateConfigPath(m.kokoro.vocab_config, "model.kokoro.vocab_config");
+  for (const auto& [voice, filename] : m.kokoro.voices)
+    ValidateConfigPath(filename, "model.kokoro.voices." + voice);
 
   ValidateConfigPath(m.moonshine.frontend_filename, "model.moonshine.frontend_filename");
   ValidateConfigPath(m.moonshine.encoder_filename, "model.moonshine.encoder_filename");
@@ -4947,7 +4978,9 @@ Config::Config(const fs::path& path, std::string_view json_overlay,
   ParseConfig(path / "genai_config.json", json_overlay, *this, memory_json);
   ModelStateManifest::ValidateConfig(model.decoder);
 
-  if (model.context_length == 0 && !ModelType::IsRNNT(model.type) && !ModelType::IsStreamingEncDecASR(model.type)) {
+  // Kokoro's phoneme limit comes from its checkpoint config, which the G2P preprocessing enforces.
+  if (model.context_length == 0 && !ModelType::IsRNNT(model.type) && !ModelType::IsStreamingEncDecASR(model.type) &&
+      !ModelType::IsTTS(model.type)) {
     throw std::runtime_error("model context_length is 0 or was not set. It must be greater than 0");
   }
 
