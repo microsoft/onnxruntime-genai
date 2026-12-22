@@ -1290,7 +1290,8 @@ TEST(Qwen4PlaneCapabilityTest, DescribesCapabilitiesByName) {
   EXPECT_EQ(DescribeQwen4PlaneCapabilities(QWEN4_PLANE_CAP_Q8_0_PLE), "q8_0_ple");
   EXPECT_EQ(DescribeQwen4PlaneCapabilities(QWEN4_PLANE_CAP_ACTIVE_VERIFY_ROWS), "active_verify_rows");
   EXPECT_EQ(DescribeQwen4PlaneCapabilities(QWEN4_PLANE_ALL_CAPABILITIES),
-            "int8_embedding, int8_ple, negative_pos_add_batch, batched_prep, conv_history_first_replay, ctx_slot_stride, iq4_nl_ple, q8_0_ple, active_verify_rows");
+            "int8_embedding, int8_ple, negative_pos_add_batch, batched_prep, conv_history_first_replay, "
+            "ctx_slot_stride, iq4_nl_ple, q8_0_ple, active_verify_rows, dflash_rule_mode");
   // A bit that this build has no name for is reported, not dropped.
   EXPECT_EQ(DescribeQwen4PlaneCapabilities(QWEN4_PLANE_CAP_INT8_PLE | (1ull << 40)), "int8_ple, unknown bits 0x10000000000");
 }
@@ -1324,7 +1325,7 @@ TEST(Qwen4PlaneCapabilityTest, RequireCapabilitiesNamesTheMissingCapabilityWhatR
     const std::string message = error.what();
     EXPECT_NE(message.find("the fold package requires the plane capability int8_embedding, negative_pos_add_batch, "
                            "batched_prep, conv_history_first_replay, ctx_slot_stride, iq4_nl_ple, q8_0_ple, "
-                           "active_verify_rows, which"),
+                           "active_verify_rows, dflash_rule_mode, which"),
               std::string::npos)
         << message;
   }
@@ -8274,6 +8275,71 @@ TEST_F(Qwen4PlaneDflashSelectTest, ScalarRequestsOverrideStaleWord14WithFloorCap
     EXPECT_GT(mid_cost, 2);
     EXPECT_LT(mid_cost, 8);
     EXPECT_EQ(high_cost, 2);
+  }
+}
+
+TEST_F(Qwen4PlaneDflashSelectTest, CalibratedRulesSelectRowsThroughBothRequestPaths) {
+  ASSERT_TRUE(plane_->dflash_select != nullptr);
+  ASSERT_TRUE(plane_->dflash_select_req != nullptr);
+  ASSERT_NE(plane_->capabilities & QWEN4_PLANE_CAP_DFLASH_RULE_MODE, 0ull);
+  KernelTestDevice device{*plane_};
+  constexpr int kDrafts = 7;
+  constexpr int kTopK = 16;
+  struct Case {
+    std::array<float, kDrafts> conditional;
+    int mode;
+    int param_milli;
+    int floor;
+    int cap;
+    int64_t chosen;
+  };
+  constexpr std::array<float, kDrafts> kBelow{.69f, .69f, .69f, .69f, .69f, .69f, .69f};
+  constexpr std::array<float, kDrafts> kAbove{.71f, .71f, .71f, .71f, .71f, .71f, .71f};
+  constexpr std::array<float, kDrafts> kCurve{.60f, .1375f, .9999f, .9999f, .9999f, .9999f, .9999f};
+  const Case cases[] = {
+      // The raw tail discount would put both lattices below the 0.70 calibration boundary.
+      {kBelow, 1, 30, 2, 8, 5},
+      {kAbove, 1, 30, 2, 8, 7},
+      // At scale 1, the global peak is 8, but the best allowed count in [2, 4] is 2, not 4.
+      {kCurve, 2, 1000, 0, 255, 8},
+      {kCurve, 2, 1000, 2, 4, 2},
+      {kCurve, 2, 1000, 3, 4, 3},
+      {kCurve, 2, 250, 2, 4, 4},
+      {kCurve, 2, 1500, 2, 8, 2},
+  };
+  for (const Case& c : cases) {
+    DflashLattice lattice{kDrafts, kTopK, std::vector<int32_t>(kDrafts * kTopK),
+                          std::vector<float>(kDrafts * kTopK * kTopK)};
+    for (int step = 0; step < kDrafts; ++step) {
+      const float p = c.conditional[step];
+      const float runner_up = std::log((1.0f - p) / (p * (kTopK - 1)));
+      for (int index = 0; index < kTopK; ++index) {
+        lattice.candidates[step * kTopK + index] = 100 + step * kTopK + index;
+        float* row = lattice.scores.data() + (step * kTopK + index) * kTopK;
+        std::fill_n(row, kTopK, runner_up);
+        row[step + 1] = 0.0f;
+      }
+    }
+    const PlaneBuffer candidates = device.Upload(lattice.candidates);
+    const PlaneBuffer scores = device.Upload(lattice.scores);
+    const int64_t packed_req = -((static_cast<int64_t>(c.mode) << 28) | (static_cast<int64_t>(c.param_milli) << 16) |
+                                 (c.floor << 8) | c.cap);
+    for (bool scalar : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "mode=" << c.mode << ", param=" << c.param_milli << ", floor=" << c.floor
+                                        << ", cap=" << c.cap << ", p0=" << c.conditional[0] << ", scalar=" << scalar);
+      auto words = DflashControlSentinels();
+      words[QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD] = scalar ? 8 : packed_req;
+      const PlaneBuffer control = device.Upload(words);
+      ASSERT_EQ(scalar ? plane_->dflash_select_req(device.stream(), candidates.data(), scores.data(), control.data(),
+                                                   kDrafts, kTopK, packed_req)
+                       : plane_->dflash_select(device.stream(), candidates.data(), scores.data(), control.data(),
+                                               kDrafts, kTopK),
+                0);
+      words = device.Download<int64_t>(control, kDflashControlWords);
+      EXPECT_EQ(words[QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD], c.chosen);
+      words[QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD] = 0;
+      EXPECT_EQ(words, SelectOnTheHost(lattice));
+    }
   }
 }
 
