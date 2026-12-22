@@ -305,7 +305,8 @@ struct TableRowCompactionDesc {
 // Version 32: Sequences gained encoder/decoder prompt boundary tracking, changing Search's layout.
 // Version 33: UBTree speculative tree support (StateUpdateReplayDesc accepted_indices, CompactTableRows, Config).
 // Version 34: State gained BindNamedInputs, changing its virtual layout.
-inline constexpr uint32_t kDeviceInterfaceVersion = 34;
+// Version 35: DeviceInterface gained GetKeyValueCacheBlockSize.
+inline constexpr uint32_t kDeviceInterfaceVersion = 35;
 
 // Dedicated (device-local) memory of a GPU whose combined memory also counts shared system memory, such as a WDDM GPU
 // on Windows. available_bytes is unset when the device-local budget and usage could not be queried.
@@ -450,6 +451,7 @@ struct DeviceInterface {
            decoder.sliding_window->slide_key_value_cache;
   }
   virtual int GetKeyValueCacheQuantizationBits(const Config::SessionOptions& /*session_options*/) const { return 0; }
+  virtual size_t GetKeyValueCacheBlockSize(const Config::SessionOptions& /*session_options*/) const { return 0; }
   virtual bool ShouldUseStaticPositionInputsForSharedBuffers(const Config::Model& /*model*/) const { return false; }
 #if defined(onnxruntime_genai_cuda_EXPORTS) || defined(ORTGENAI_CUDA_ADDON_COMPILATION)
   virtual DeviceInterface& GetCpuFallbackDevice() = 0;

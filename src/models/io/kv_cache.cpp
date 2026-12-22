@@ -16,7 +16,6 @@
 #include "static_kv_cache.h"
 #include "windowed_kv_cache.h"
 #include <algorithm>
-
 namespace Generators {
 
 std::string ComposeKeyValueName(const std::string& template_string, int index) {
@@ -122,6 +121,36 @@ std::unique_ptr<KeyValueCache> CreateModelManagedKeyValueCache(State& state) {
   if (g_log.enabled)
     Log("info", "CreateKeyValueCache: Creating ModelManagedKeyValueCache");
   return std::make_unique<ModelManagedKeyValueCache>(state);
+}
+
+namespace {
+
+bool HasFixedSeqDim(const std::vector<int64_t>& shape) {
+  return shape.size() >= 2 && shape[shape.size() - 2] > 0;
+}
+
+}  // namespace
+
+int64_t AlignKeyValueCacheCapacity(const Model& model, int64_t seq_len,
+                                   const std::vector<std::string>& input_names,
+                                   const std::vector<std::string>& output_names) {
+  if (!CanUseTopLevelDeviceKeyValueCachePolicy(model))
+    return seq_len;
+  const size_t block_size =
+      model.p_device_kvcache_->GetKeyValueCacheBlockSize(model.config_->model.decoder.session_options);
+  if (block_size == 0)
+    return seq_len;
+
+  const auto& session_info = model.session_info_;
+  for (const auto& name : input_names) {
+    if (HasFixedSeqDim(session_info.GetInputShape(name)))
+      return seq_len;
+  }
+  for (const auto& name : output_names) {
+    if (HasFixedSeqDim(session_info.GetOutputShape(name)))
+      return seq_len;
+  }
+  return RoundUpToKvCacheBlock(seq_len, static_cast<int64_t>(block_size));
 }
 
 }  // namespace Generators

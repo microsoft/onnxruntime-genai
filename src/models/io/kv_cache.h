@@ -106,4 +106,18 @@ std::unique_ptr<KeyValueCache> CreateStandardKeyValueCache(State& state);
 // No-op binding policy for EP-managed stateful models.
 std::unique_ptr<KeyValueCache> CreateModelManagedKeyValueCache(State& state);
 
+// Rounds seq_len up to the nearest multiple of block_size. block_size <= 0 is a no-op.
+inline int64_t RoundUpToKvCacheBlock(int64_t seq_len, int64_t block_size) {
+  if (block_size <= 0 || seq_len <= 0)
+    return seq_len;
+  return ((seq_len + block_size - 1) / block_size) * block_size;
+}
+
+// Rounds a shared KV buffer's sequence capacity up to the device's block size. Returns seq_len
+// unchanged for pipelines (whose stages may bind KV under other names), devices without a block
+// size, and graphs where any bound past or present tensor has a fixed sequence dimension.
+int64_t AlignKeyValueCacheCapacity(const Model& model, int64_t seq_len,
+                                   const std::vector<std::string>& input_names,
+                                   const std::vector<std::string>& output_names);
+
 }  // namespace Generators
