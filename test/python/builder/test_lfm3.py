@@ -647,8 +647,10 @@ def test_lfm3_cuda_graph_capture_needs_full_length_kv_caches(tmp_path):
             False,
         ),
         ("webgpu", ir.DataType.FLOAT16, "Lfm3VlForConditionalGeneration", {"exclude_embeds": True}, False),
-        ("cpu", ir.DataType.FLOAT, "Lfm3AudioForConditionalGeneration", {"exclude_embeds": True}, False),
-        ("cpu", ir.DataType.FLOAT, "Lfm3OmniForConditionalGeneration", {"exclude_embeds": True}, False),
+        # The decoder of the lfm3_audio pipeline
+        ("cpu", ir.DataType.FLOAT, "Lfm3AudioForConditionalGeneration", {"exclude_embeds": True}, True),
+        ("cuda", ir.DataType.FLOAT16, "Lfm3AudioForConditionalGeneration", {"exclude_embeds": True}, True),
+        ("webgpu", ir.DataType.FLOAT16, "Lfm3AudioForConditionalGeneration", {"exclude_embeds": True}, False),
     ],
 )
 def test_lfm3_sliding_layers_keep_a_window_only_where_it_has_run(
@@ -703,7 +705,6 @@ def test_lfm3_export_cut_before_its_first_sliding_layer_has_no_window(tmp_path):
         ("webgpu", ir.DataType.FLOAT16, "Lfm3ForCausalLM", {}),
         ("cuda", ir.DataType.FLOAT16, "Lfm3ForCausalLM", {"enable_cuda_graph": True}),
         ("cuda", ir.DataType.FLOAT16, "Lfm3ForCausalLM", {"use_paged_attention": True}),
-        ("cpu", ir.DataType.FLOAT, "Lfm3AudioForConditionalGeneration", {"exclude_embeds": True}),
     ],
 )
 def test_lfm3_warns_when_it_ignores_windowed_kv_cache(capsys, ep, io_dtype, architecture, extra_options):
@@ -719,7 +720,11 @@ def test_lfm3_warns_when_it_ignores_windowed_kv_cache(capsys, ep, io_dtype, arch
 
 @pytest.mark.parametrize(
     "architecture,extra_options",
-    [("Lfm3ForCausalLM", {}), ("Lfm3VlForConditionalGeneration", {"exclude_embeds": True})],
+    [
+        ("Lfm3ForCausalLM", {}),
+        ("Lfm3VlForConditionalGeneration", {"exclude_embeds": True}),
+        ("Lfm3AudioForConditionalGeneration", {"exclude_embeds": True}),
+    ],
 )
 def test_lfm3_takes_windowed_kv_cache_where_it_has_run(capsys, architecture, extra_options):
     model = LFM3Model(
@@ -946,6 +951,15 @@ def test_d1_refuses_other_d1_checkpoints(overrides, error):
         LFM3Model(_stand_in_config("D1Model", **overrides), ir.DataType.FLOAT, ir.DataType.FLOAT, "cpu", None, {})
 
 
+@pytest.mark.parametrize("ep,io_dtype", [("cpu", ir.DataType.FLOAT), ("cuda", ir.DataType.FLOAT16)])
+def test_lfm3_omni_refuses_exclude_embeds(ep, io_dtype):
+    # The runtime has no lfm3_omni pipeline to feed this decoder's inputs_embeds.
+    with pytest.raises(NotImplementedError, match="no lfm3_omni pipeline"):
+        LFM3Model(
+            _stand_in_config("Lfm3OmniForConditionalGeneration"), io_dtype, io_dtype, ep, None, {"exclude_embeds": True}
+        )
+
+
 def test_lfm3_paged_conv_layers_keep_each_sequence_apart():
     model = _build_stand_in_lfm3("cuda", ir.DataType.FLOAT16, {"use_paged_attention": True})
 
@@ -988,8 +1002,9 @@ def _load_builder_entrypoint_module():
         # builder.py leaves the architecture as the model type of a text checkpoint, which the genai config
         # shortens to "lfm3".
         ("Lfm3ForCausalLM", "AutoModelForCausalLM", "Lfm3ForCausalLM", "Lfm3ForCausalLM"),
-        ("Lfm3OmniForConditionalGeneration", "AutoModelForMultimodalLM", "lfm3", "lfm3_omni"),
-        # d1-2B refuses exclude_embeds until the builder writes its vision and embedding models.
+        # LFM3-Omni refuses exclude_embeds until the runtime has an lfm3_omni pipeline, and d1-2B until the builder
+        # writes its vision and embedding models.
+        ("Lfm3OmniForConditionalGeneration", "AutoModelForMultimodalLM", "lfm3", None),
         ("D1Model", "AutoModel", "lfm3", None),
     ],
 )
