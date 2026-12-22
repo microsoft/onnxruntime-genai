@@ -2,14 +2,38 @@
 // Licensed under the MIT License.
 
 #include "models/preprocessing/tokenizer_tag_utils.h"
+#include "models/preprocessing/genai_tokenizer.h"
 #include "models/model.h"
 #include "config.h"
 
+#include <vector>
+
 namespace Generators {
+
+// Tool-call marker strings used by the model families in the fallback map below.
+static std::optional<int32_t> LookupToolMarkerInVocabulary(const std::string& tag_name, const Tokenizer& tokenizer) {
+  using D = Config::Defaults;
+  static const std::unordered_map<std::string_view, std::vector<const char*>> markers = {
+      {D::BotTokenIdName, {"<tool_call>", "<|tool_call|>"}},
+      {D::EotTokenIdName, {"</tool_call>", "<|/tool_call|>"}},
+  };
+
+  auto it = markers.find(tag_name);
+  if (it == markers.end()) return std::nullopt;
+  for (const char* marker : it->second) {
+    // TokenToTokenId can return a prefix match or the unknown-token id, so only accept a
+    // marker that also encodes to exactly that one token.
+    const int32_t id = tokenizer.TokenToTokenId(marker);
+    if (id < 0) continue;
+    const auto ids = tokenizer.Encode(marker);
+    if (ids.size() == 1 && ids[0] == id) return id;
+  }
+  return std::nullopt;
+}
 
 std::optional<int32_t> ResolveFallbackTokenId(const std::string& model_type,
                                               const std::string& tag_name,
-                                              const Tokenizer& /*tokenizer*/) {
+                                              const Tokenizer& tokenizer) {
   // Hardcoded fallback token IDs for models whose genai_config.json doesn't yet include
   // bot/eot/bor/eor fields. Provides backward compatibility for Foundry Local when
   // consuming older model packages that predate these config fields.
@@ -33,7 +57,12 @@ std::optional<int32_t> ResolveFallbackTokenId(const std::string& model_type,
   // clang-format on
 
   auto type_it = fallback_map.find(model_type);
-  if (type_it == fallback_map.end()) return std::nullopt;
+  if (type_it == fallback_map.end()) {
+    // NPU packages converted by Olive rename the qwen2/qwen3/phi3 type to "decoder-pipeline",
+    // so the map above can't match them. Look the tool-call markers up in the vocabulary.
+    if (model_type == "decoder-pipeline") return LookupToolMarkerInVocabulary(tag_name, tokenizer);
+    return std::nullopt;
+  }
   auto tag_it = type_it->second.find(tag_name);
   if (tag_it == type_it->second.end()) return std::nullopt;
 
