@@ -35,6 +35,26 @@ base_module = _load_builder_module("base")
 Model = base_module.Model
 
 
+def test_lm_head_detection_ignores_equally_sized_decoder_projections():
+    model = Model.__new__(Model)
+    model.vocab_size = 32
+    model.weights = torch.nn.Module()
+    model.weights.gate_proj = torch.nn.Linear(16, 32, bias=False)
+    model.weights.up_proj = torch.nn.Linear(16, 32, bias=False)
+    model.weights.lm_head = torch.nn.Linear(16, 32, bias=False)
+
+    heads = [module for module in model.weights.modules() if model.has_lm_head(module)]
+    assert heads == [model.weights.lm_head]
+
+
+def test_lm_head_detection_falls_back_to_shape_without_an_explicit_head():
+    model = Model.__new__(Model)
+    model.vocab_size = 32
+    model.weights = torch.nn.Module()
+    assert model.has_lm_head(torch.nn.Linear(16, 32, bias=False))
+    assert not model.has_lm_head(torch.nn.Linear(16, 16, bias=False))
+
+
 def _make_model_for_tied_embeddings(
     *,
     shared_embeddings=None,

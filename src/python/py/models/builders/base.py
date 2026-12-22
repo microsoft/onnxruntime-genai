@@ -7207,13 +7207,11 @@ class Model:
         return any(hf_names + gguf_names)
 
     def has_lm_head(self, module):
-        # Hugging Face names
-        hf_lm_head = isinstance(module, torch.nn.Linear) and module.out_features == self.vocab_size
-
-        # Quantized model names
-        quant_lm_head = hasattr(self.weights, "lm_head") and module == self.weights.lm_head
-
-        return hf_lm_head or quant_lm_head
+        # Decoder projections can also have vocab_size output features.
+        lm_head = getattr(self.weights, "lm_head", None)
+        if lm_head is not None:
+            return module is lm_head
+        return isinstance(module, torch.nn.Linear) and module.out_features == self.vocab_size
 
     def make_preprocessing_nodes(self):
         self.make_attention_mask_reformatting()
