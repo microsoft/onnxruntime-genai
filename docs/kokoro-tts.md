@@ -144,10 +144,22 @@ can be overridden:
 | `model.kokoro.inputs.speed` | `speed` | `float32[1]` |
 | `model.kokoro.outputs.waveform` | `waveform` | float32 samples |
 
-Package that export's `onnx/model_quantized.onnx` (int8 weights, float32
-activations). Its `onnx/model_q8f16.onnx` overflows float16 in the text encoder:
-on ARM64 every predicted duration becomes zero and the run fails, and on x64
-ONNX Runtime crashes while optimizing the graph
+Package that export's `onnx/model_quantized.onnx` with its remaining float32
+convolution weights stored as float16. It is an 8-bit dynamic quantization of
+`onnx/model.onnx`: 96% of its weights are 8-bit, and the graph computes in
+float32 between those layers. Store the weights of its six unquantized learned
+convolution layers (five `ConvTranspose` layers and the final `Conv`, about
+3 million values) as float16 initializers, each followed by a `Cast` back to
+float32 under the original name. Keep everything else in float32, including the
+quantization scales and the inverse-STFT layer's fixed basis. ONNX Runtime folds
+the casts back into float32 weights when it loads the model, so this saves 6 MB
+without changing load or run time; the output differs only by the float16
+rounding of those weights.
+
+Don't use `onnx/model_q8f16.onnx`. It converts each 8-bit layer's int32 result
+to float16 before scaling it, and many of those results overflow float16: on
+ARM64 every predicted duration becomes zero and the run fails. On x64, ONNX
+Runtime 1.23 and later crash while optimizing it
 ([microsoft/onnxruntime#28392](https://github.com/microsoft/onnxruntime/issues/28392)).
 
 Each voice file is that export's raw little-endian float32 voice pack: whole
