@@ -12,6 +12,7 @@
 #include "ort_genai_c.h"
 #include "generator/generators.h"
 #include "models/model.h"
+#include "models/kv_mirror.h"
 #include "constrained_logits_processor.h"
 #include "runtime_settings.h"
 #include "search.h"
@@ -107,6 +108,7 @@ struct OgaRuntimeSettings : Generators::RuntimeSettings, OgaAbstract {};
 struct OgaSequences : Generators::TokenSequences, OgaAbstract {};
 struct OgaSpeculativeStats : Generators::SpeculativeStats, OgaAbstract {};
 struct OgaStringArray : std::vector<std::string>, OgaAbstract {};
+struct OgaKvBuffer : Generators::KvBuffer, OgaAbstract {};
 struct OgaTensor : Generators::Tensor, OgaAbstract {};
 struct OgaTokenizer : Generators::Tokenizer, OgaAbstract {};
 struct OgaTokenizerStream : Generators::TokenizerStream, OgaAbstract {};
@@ -841,6 +843,59 @@ OgaResult* OGA_API_CALL OgaGenerator_GetNextTokens(const OgaGenerator* generator
 OgaResult* OGA_API_CALL OgaGenerator_RewindTo(OgaGenerator* generator, size_t new_length) {
   OGA_TRY
   generator->RewindToLength(new_length);
+  return nullptr;
+  OGA_CATCH
+}
+
+OgaResult* OGA_API_CALL OgaModel_GetKvBufferSize(const OgaModel* model, size_t capacity, size_t* out) {
+  OGA_TRY
+  *out = Generators::KvBuffer::Size(*model, capacity);
+  return nullptr;
+  OGA_CATCH
+}
+
+OgaResult* OGA_API_CALL OgaCreateKvBuffer(const OgaModel* model, size_t capacity, OgaKvBuffer** out) {
+  OGA_TRY
+  auto buffer = std::make_shared<Generators::KvBuffer>(model->shared_from_this(), capacity);
+  *out = ReturnShared<OgaKvBuffer>(buffer);
+  return nullptr;
+  OGA_CATCH
+}
+
+OgaResult* OGA_API_CALL OgaCreateKvBufferFromMemory(const OgaModel* model, size_t capacity, void* host_ptr,
+                                                    void* device_ptr, size_t bytes, OgaKvBuffer** out) {
+  OGA_TRY
+  auto buffer =
+      std::make_shared<Generators::KvBuffer>(model->shared_from_this(), capacity, host_ptr, device_ptr, bytes);
+  *out = ReturnShared<OgaKvBuffer>(buffer);
+  return nullptr;
+  OGA_CATCH
+}
+
+OgaResult* OGA_API_CALL OgaGeneratorParams_SetKvBuffer(OgaGeneratorParams* params, OgaKvBuffer* buffer) {
+  OGA_TRY
+  params->kv_buffer = buffer ? buffer->shared_from_this() : nullptr;
+  return nullptr;
+  OGA_CATCH
+}
+
+OgaResult* OGA_API_CALL OgaGenerator_SetKvMirror(OgaGenerator* generator, OgaKvBuffer* buffer) {
+  OGA_TRY
+  generator->SetKvMirror(buffer ? buffer->shared_from_this() : nullptr);
+  return nullptr;
+  OGA_CATCH
+}
+
+OgaResult* OGA_API_CALL OgaGenerator_ExportStateToKvBuffer(OgaGenerator* generator, OgaKvBuffer* buffer) {
+  OGA_TRY
+  generator->ExportStateToKvBuffer(*buffer);
+  return nullptr;
+  OGA_CATCH
+}
+
+OgaResult* OGA_API_CALL OgaGenerator_ImportStateFromKvBuffer(OgaGenerator* generator, OgaKvBuffer* buffer) {
+  OGA_TRY
+  generator->ImportStateFromKvBuffer(*buffer);
   return nullptr;
   OGA_CATCH
 }
@@ -2391,6 +2446,7 @@ void OGA_API_CALL OgaDestroySequences(OgaSequences* p) { delete static_cast<Gene
 void OGA_API_CALL OgaDestroyConfig(OgaConfig* p) { delete static_cast<Generators::Config*>(p); }
 void OGA_API_CALL OgaDestroyModel(OgaModel* p) { p->ExternalRelease(); }
 void OGA_API_CALL OgaDestroyGeneratorParams(OgaGeneratorParams* p) { p->ExternalRelease(); }
+void OGA_API_CALL OgaDestroyKvBuffer(OgaKvBuffer* p) { p->ExternalRelease(); }
 void OGA_API_CALL OgaDestroyGenerator(OgaGenerator* p) { delete static_cast<Generators::Generator*>(p); }
 void OGA_API_CALL OgaDestroyTokenizer(OgaTokenizer* p) { p->ExternalRelease(); }
 void OGA_API_CALL OgaDestroyTokenizerStream(OgaTokenizerStream* p) { delete static_cast<Generators::TokenizerStream*>(p); }

@@ -58,6 +58,7 @@ struct DecoderOnly_State : State {
   void ValidateRewindTo(size_t index) const override;
 
   void SnapshotState(size_t position) override;
+  KvHandoff GetKvHandoff() override;
 
   bool HasCroppableRecurrentState() const override;
   bool CropRequiresSnapshot() const override {

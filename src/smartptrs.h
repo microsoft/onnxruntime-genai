@@ -249,7 +249,9 @@ struct StateUpdateReplayDesc {
 // Version 20: Config gained memory budget/headroom settings; DeviceInterface gained sampler startup-byte sizing.
 // Version 21: Config::Engine::DynamicBatching gained host/device media budgets, changing Config's layout.
 // Version 22: Config's decoder/drafter layouts gained GGUF initializer mappings.
-inline constexpr uint32_t kDeviceInterfaceVersion = 22;
+// The rel-0.20.0 KV handoff backport changes GeneratorParams, State and KeyValueCache. Tag the release
+// ABI with the high bit so neither stock v0.20.0 nor a main-branch add-on can match this layout.
+inline constexpr uint32_t kDeviceInterfaceVersion = 0x80000000u | 22u;
 
 struct DeviceInterface {
   virtual ~DeviceInterface() {}

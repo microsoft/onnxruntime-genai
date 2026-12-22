@@ -61,6 +61,11 @@ TEST(DeviceInterfaceVersionTest, IsPastTheQwen38GraphMaxBatchSizeConfigLayout) {
   EXPECT_GE(kDeviceInterfaceVersion, kVersionOfTheMaxBatchSize);
 }
 
+TEST(DeviceInterfaceVersionTest, KvHandoffBackportHasDistinctLayout) {
+  EXPECT_NE(kDeviceInterfaceVersion, 22u);  // Unpatched v0.20.0
+  EXPECT_NE(kDeviceInterfaceVersion, 34u);  // KV handoff on main
+}
+
 TEST(DeviceSpanTest, RangeUploadForwardsTheByteRangeOfTheSubspan) {
   auto buffer = std::make_shared<RangeUploadRecorder>(16 * sizeof(int32_t));
   auto* recorder = buffer.get();

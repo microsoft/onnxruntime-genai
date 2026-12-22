@@ -18,6 +18,7 @@
 #include "sequences.h"
 #include "models/env_utils.h"
 #include "models/model.h"
+#include "models/kv_mirror.h"
 #include "models/model_type.h"
 #include "models/decoder_only.h"
 #include "models/io/kv_cache.h"
@@ -770,8 +771,12 @@ DeviceSpan<int32_t> Generator::AllocateInputIdsOnDevice(cpu_span<const int32_t> 
 }
 
 void Generator::ThrowIfAppendExceedsMaxLength(size_t input_ids_count) {
-  if ((input_ids_count / state_->params_->search.batch_size) + search_->GetSequenceLength() > state_->params_->search.max_length)
+  const size_t length = input_ids_count / state_->params_->search.batch_size + search_->GetSequenceLength();
+  if (length > state_->params_->search.max_length)
     throw std::runtime_error("input_ids size (" + std::to_string(input_ids_count) + ") + current sequence length (" + std::to_string(search_->GetSequenceLength()) + ") exceeds max length (" + std::to_string(state_->params_->search.max_length) + ")");
+  // Reject the whole append before changing search or deferring any chunk copies.
+  if (auto* mirror = state_->GetKvMirror(); mirror && length > mirror->Buffer().Capacity())
+    throw std::runtime_error("KV mirror: prompt exceeds the buffer capacity");
 }
 
 void Generator::AppendTokens(cpu_span<const int32_t> input_ids) {
@@ -1001,6 +1006,7 @@ DeviceSpan<float> Generator::RunWithRopeCache(DeviceSpan<int32_t> next_tokens) {
     next_tokens = search_->GetSequence(0);
     next_tokens.CopyDeviceToCpu();
   }
+  if (auto* mirror = state_->GetKvMirror()) mirror->SetTargetLength(static_cast<size_t>(length));
 
   auto logits = replay ? static_cast<DecoderOnly_State&>(*state_).Run(length, next_tokens, search_->GetNextIndices(), true)
                        : state_->Run(length, next_tokens, search_->GetNextIndices());

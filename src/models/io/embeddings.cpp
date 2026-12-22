@@ -70,8 +70,10 @@ void Embeddings::UpdateSequenceLength(size_t new_length) {
         }
         embeddings_ = buffer;
       } else {
-        embeddings_ = std::make_shared<Tensor>(state_.p_session_device_inputs_, type_);
-        embeddings_->CreateTensor(shape_);
+        // Created before the old one is freed, so its OrtValue gets a new address (see consumer_).
+        auto buffer = std::make_shared<Tensor>(state_.p_session_device_inputs_, type_);
+        buffer->CreateTensor(shape_);
+        embeddings_ = std::move(buffer);
       }
       state_.inputs_[index_] = embeddings_->GetOrtTensor();
     }

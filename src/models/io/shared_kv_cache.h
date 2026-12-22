@@ -12,6 +12,11 @@ struct SharedKeyValueCache : DefaultKeyValueCacheBase {
 
   void Update(DeviceSpan<int32_t> beam_indices, int total_length) override;
   void RewindTo(size_t index) override;
+  void CollectKvMirrorSources(std::vector<KvMirrorSource>& sources) override;
+  std::pair<size_t, size_t> KvMirrorWindow() const override;
+
+ private:
+  int window_start_{0};
 };
 
 }  // namespace Generators

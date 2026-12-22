@@ -45,6 +45,15 @@ struct KeyValueCache {
                              std::span<const size_t> layer_indices_to_update) {
     throw std::runtime_error("PartialUpdate is not supported.");
   }
+
+  // KV handoff buffer support (models/kv_mirror.h): the cache tensors, and the positions
+  // [first, second) the run after the most recent Update() writes.
+  virtual void CollectKvMirrorSources(std::vector<KvMirrorSource>& /*sources*/) {
+    throw std::runtime_error("KV handoff buffers are not supported by this KV cache.");
+  }
+  virtual std::pair<size_t, size_t> KvMirrorWindow() const {
+    throw std::runtime_error("KV handoff buffers are not supported by this KV cache.");
+  }
 };
 
 std::string ComposeKeyValueName(const std::string& template_string, int index);

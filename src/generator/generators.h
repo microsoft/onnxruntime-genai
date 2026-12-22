@@ -78,6 +78,7 @@ DeviceInterface& DeviceForTensor(const OrtValue& value, DeviceInterface& device)
 
 // OgaSequences are a vector of int32 vectors
 using TokenSequences = std::vector<std::vector<int32_t>>;
+struct KvBuffer;
 
 std::string to_string(DeviceType device_type);
 DeviceInterface* GetDeviceInterface(DeviceType type);
@@ -121,6 +122,9 @@ struct GeneratorParams : std::enable_shared_from_this<GeneratorParams>, LeakChec
   // Determines if past_present_share_buffer is actually enabled based on config and runtime conditions
   // Returns true only if config option is true AND (num_beams == 1 OR model is Whisper)
   bool IsPastPresentShareBufferEnabled(const std::string& model_type) const;
+
+  // Optional backing storage for the decode generator's KV cache.
+  std::shared_ptr<KvBuffer> kv_buffer;
 };
 
 class TokenOutputs;
@@ -155,6 +159,14 @@ struct Generator : LeakChecked<Generator> {
   void PrepareForSetLogits();
   void SetRuntimeOption(const char* key, const char* value);
   bool IsSessionTerminated() const;
+
+  // Enable mirroring before appending the prompt. Pass nullptr to disable it.
+  void SetKvMirror(std::shared_ptr<KvBuffer> buffer);
+  // Export after AppendTokens, before sampling. An active mirror must cover the entire prompt.
+  void ExportStateToKvBuffer(KvBuffer& buffer);
+  // Replace the current request. A generator backed by this buffer reads the KV rows in place.
+  void ImportStateFromKvBuffer(KvBuffer& buffer);
+
   void LogAdapterActivated() { generation_telemetry_.LogAdapterActivated(); }
 
   DeviceSpan<int32_t> GetSequence(size_t index) const;
@@ -196,6 +208,7 @@ struct Generator : LeakChecked<Generator> {
   int rope_cache_length_{};
   int rope_context_threshold_{};
   void ThrowIfAppendExceedsMaxLength(size_t input_ids_count);
+  void ValidateKvHandoff(const KvBuffer& buffer, const char* operation) const;
   Action last_action_{Action::standard};
 
   // Pre-computed per-token decisions: avoid repeated checks each token

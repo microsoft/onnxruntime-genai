@@ -435,6 +435,10 @@ struct PyGenerator {
     generator_->SnapshotState();
   }
 
+  void SetKvMirror(OgaKvBuffer* buffer) { generator_->SetKvMirror(buffer); }
+  void ExportStateToKvBuffer(OgaKvBuffer& buffer) { generator_->ExportStateTo(buffer); }
+  void ImportStateFromKvBuffer(OgaKvBuffer& buffer) { generator_->ImportStateFrom(buffer); }
+
   void SetHiddenStates(pybind11::array& hidden_states) {
     hidden_states_holder_ = ToOgaTensor(hidden_states, /*copy*/ true);
     generator_->SetHiddenStates(*hidden_states_holder_);
@@ -541,6 +545,24 @@ PYBIND11_MODULE(onnxruntime_genai, m) {
       });
   m.add_object("_cleanup", cleanup);
 
+  pybind11::class_<OgaKvBuffer>(m, "KvBuffer",
+                                "Transfer one text request from prefill to decode. Capacity is in tokens. "
+                                "Requires a full-length KV cache with past_present_share_buffer=True.")
+      .def(pybind11::init([](const OgaModel& model, size_t capacity) { return OgaKvBuffer::Create(model, capacity); }),
+           pybind11::arg("model"), pybind11::arg("capacity"))
+      .def_static("size", &OgaKvBuffer::Size, pybind11::arg("model"), pybind11::arg("capacity"),
+                  "Return the required allocation size in bytes.")
+      .def_static(
+          "from_memory",
+          [](const OgaModel& model, size_t capacity, uintptr_t host_ptr, uintptr_t device_ptr, size_t nbytes) {
+            return OgaKvBuffer::Create(model, capacity, reinterpret_cast<void*>(host_ptr),
+                                       reinterpret_cast<void*>(device_ptr), nbytes);
+          },
+          pybind11::arg("model"), pybind11::arg("capacity"), pybind11::arg("host_ptr"), pybind11::arg("device_ptr") = 0,
+          pybind11::arg("nbytes"),
+          "Wrap caller-owned memory. Keep it mapped while in use and finish export before importing. "
+          "If the host and device addresses match, omit device_ptr and pass nbytes by keyword.");
+
   pybind11::class_<PyGeneratorParams>(m, "GeneratorParams")
       .def(pybind11::init<const OgaModel&>())
       .def("set_search_options", &PyGeneratorParams::SetSearchOptions)  // See config.h 'struct Search' for the options
@@ -549,7 +571,10 @@ PYBIND11_MODULE(onnxruntime_genai, m) {
       .def("set_guidance", &PyGeneratorParams::SetGuidance,
            pybind11::arg("type"), pybind11::arg("data"),
            pybind11::arg("enable_ff_tokens") = false)
-      .def("get_search_options", &PyGeneratorParams::GetSearchOptions);
+      .def("get_search_options", &PyGeneratorParams::GetSearchOptions)
+      .def(
+          "set_kv_buffer", [](PyGeneratorParams& params, OgaKvBuffer& buffer) { params.params_->SetKvBuffer(buffer); },
+          pybind11::arg("buffer"), "Use the buffer as the decoder's KV cache. Set max_length to its capacity.");
 
   pybind11::class_<PyASRPostProcessorTimestampRecord>(m, "ASRPostProcessorTimestampRecord")
       .def_property_readonly("text", [](const PyASRPostProcessorTimestampRecord& record) { return record.Get().GetText(); })
@@ -764,6 +789,12 @@ PYBIND11_MODULE(onnxruntime_genai, m) {
       .def("generate_next_token", &PyGenerator::GenerateNextToken)
       .def("rewind_to", &PyGenerator::RewindTo)
       .def("snapshot_state", &PyGenerator::SnapshotState)
+      .def("set_kv_mirror", &PyGenerator::SetKvMirror, pybind11::arg("buffer").none(true),
+           "Enable mirroring before appending the prompt. Pass None to disable. AMDGPU requires kv_mirror=1.")
+      .def("export_state_to_kv_buffer", &PyGenerator::ExportStateToKvBuffer, pybind11::arg("buffer"),
+           "Export after append_tokens and before sampling. Without a mirror, this also copies all KV rows.")
+      .def("import_state_from_kv_buffer", &PyGenerator::ImportStateFromKvBuffer, pybind11::arg("buffer"),
+           "Replace the request. Disable mirroring before import, then call generate_next_token.")
       .def("set_hidden_states", &PyGenerator::SetHiddenStates)
       .def("get_next_tokens", &PyGenerator::GetNextTokens)
       .def("get_sequence", &PyGenerator::GetSequence)
