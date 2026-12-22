@@ -15,6 +15,7 @@ struct KokoroTTSProcessor final : Processor {
 
  private:
   std::shared_ptr<const Model> model_;
+  // Declared before g2p_tokenizer_, which calls it, so it is destroyed after it.
   SpacyPosTagger pos_tagger_;
   ort_extensions::G2PTokenizer g2p_tokenizer_;
 };
