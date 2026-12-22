@@ -19,10 +19,18 @@ KokoroTTSProcessor::KokoroTTSProcessor(const Model& model)
   if (kokoro.g2p_resources.empty() || kokoro.vocab_config.empty() || kokoro.inputs.tokens.empty()) {
     throw std::runtime_error("KokoroTTSProcessor requires G2P resources, vocabulary configuration, and a tokens input name.");
   }
+  // G2P calls the tagger during Compute; it runs the POS model and copies the scores into G2P's tensor.
   const auto status = g2p_tokenizer_.Init(
       kokoro.lang_code,
       std::filesystem::u8path(config.ResolvePath(kokoro.g2p_resources).string()),
-      std::filesystem::u8path(config.ResolvePath(kokoro.vocab_config).string()));
+      std::filesystem::u8path(config.ResolvePath(kokoro.vocab_config).string()),
+      [this](const Ort::Custom::Tensor<int64_t>& features, Ort::Custom::Tensor<float>& scores) -> OrtxStatus {
+        const auto state = pos_tagger_.Run(features);
+        const auto& result = state->GetPOSScores();
+        const auto info = result.GetTensorTypeAndShapeInfo();
+        std::copy_n(result.GetTensorData<float>(), info->GetElementCount(), scores.Allocate(info->GetShape()));
+        return {};
+      });
   if (!status.IsOk()) {
     throw std::runtime_error("KokoroTTSProcessor initialization: " + status.ToString());
   }
@@ -41,22 +49,10 @@ std::unique_ptr<NamedTensors> KokoroTTSProcessor::Process(const Tokenizer& /*tok
     text = payload.prompts[0];
   }
 
-  ort_extensions::G2PPreparedInput prepared;
-  Ort::Custom::Tensor<int64_t> features(&ort_extensions::CppAllocator::Instance());
-  auto status = g2p_tokenizer_.PreparePOSFeatures(text, prepared, features);
-  if (!status.IsOk()) {
-    throw std::runtime_error("KokoroTTSProcessor feature preparation: " + status.ToString());
-  }
-  auto pos_state = pos_tagger_.Run(features);
-  const auto& scores = pos_state->GetPOSScores();
-  // The Extensions view constructor takes mutable storage; Compute only reads the scores.
-  Ort::Custom::Tensor<float> score_view(
-      scores.GetTensorTypeAndShapeInfo()->GetShape(),
-      const_cast<float*>(scores.GetTensorData<float>()));
   Ort::Custom::Tensor<int64_t> input_ids(&ort_extensions::CppAllocator::Instance());
-  status = g2p_tokenizer_.Compute(prepared, score_view, input_ids);
+  const auto status = g2p_tokenizer_.Compute(text, input_ids);
   if (!status.IsOk()) {
-    throw std::runtime_error("KokoroTTSProcessor pronunciation: " + status.ToString());
+    throw std::runtime_error("KokoroTTSProcessor G2P: " + status.ToString());
   }
   auto tokens = OrtValue::CreateTensor<int64_t>(model_->allocator_cpu_, input_ids.Shape());
   std::copy_n(input_ids.Data(), input_ids.NumberOfElement(), tokens->GetTensorMutableData<int64_t>());

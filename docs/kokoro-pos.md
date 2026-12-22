@@ -10,8 +10,9 @@ and audio output are described in [kokoro-tts.md](kokoro-tts.md).
   owning model's session helpers.
 - `SpacyPosTaggerState` is request-local execution state. It owns tensor bindings,
   scores, and run options, not recurrent linguistic history.
-- `KokoroTTSProcessor` calls `PreparePOSFeatures`, runs the tagger, obtains scores
-  through `GetPOSScores()`, and passes them to Extensions' `Compute`.
+- `KokoroTTSProcessor` passes Extensions' `G2PTokenizer::Init` a function that
+  runs the tagger and copies the scores from `GetPOSScores()` into Extensions'
+  tensor. Extensions calls it from `Compute` with the features it computes.
 
 The normal multimodal factory receives the parent `Model` and constructs
 `KokoroTTSProcessor` for the `kokoro` processor entry. The processor owns its
@@ -86,7 +87,7 @@ conversion is required.
 | POS `scores` | `float32[N,50]` |
 | Returned nominal `tokens` | `int64[1,M+2]` |
 
-`N` counts lexical tokens; `M` counts mapped phoneme IDs. Extensions selects tags,
+`N` counts spaCy tokens; `M` counts mapped phoneme IDs. Extensions selects tags,
 resolves pronunciations, applies the Kokoro vocabulary, and adds boundary IDs.
 An empty request skips POS inference and returns a `[1, 2]` tensor with values
 `{0, 0}`. Synthesis skips such requests and returns no audio.
