@@ -36,7 +36,7 @@ namespace {
 std::vector<int32_t> Prompt() { return {2, 3, 4}; }
 
 // Long-span tests trigger on token 11 and expect it plus the first 7 forced tokens in one step.
-static_assert(kMaxForcedTokensPerStep == 8);
+static_assert(kMaxGrammarCommitTokensPerStep == 8);
 std::vector<int32_t> LongForcedSpan() { return {12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22}; }
 
 DeviceSpan<float> LogitsForToken(Model& model, int32_t token) {
@@ -167,7 +167,7 @@ TEST_F(GuidanceFastForwardTest, ForcedTokensFollowTheSampledTokenAndReachTheMode
   EXPECT_TRUE(ValidateRequestInvariants(request->Snapshot()).empty());
 }
 
-// The sampling step and each later step publish at most kMaxForcedTokensPerStep tokens. The rest
+// The sampling step and each later step publish at most kMaxGrammarCommitTokensPerStep tokens. The rest
 // of the span stays private, and the row publishes up to that many more of it, instead of sampling,
 // as it reads to its tail.
 TEST_F(GuidanceFastForwardTest, LongForcedSpanIsPublishedAtMostEightTokensPerStepBeforeSampling) {
@@ -238,7 +238,7 @@ std::shared_ptr<Request> CatchingUpRequest(DoublesEngine& engine) {
   auto forcing = CreateRequestWithPrompt(engine.engine, Prompt());
   InstallForcingGrammar(*forcing, /*trigger=*/11, LongForcedSpan());
   std::array<EngineEvent, 16> storage;
-  EXPECT_EQ(engine.engine->Run(storage), kMaxForcedTokensPerStep);
+  EXPECT_EQ(engine.engine->Run(storage), kMaxGrammarCommitTokensPerStep);
   return forcing;
 }
 
@@ -800,7 +800,7 @@ TEST_F(GuidanceFastForwardTest, SmallEventBuffersDeliverForcedTokensInOrderWitho
       EXPECT_EQ(peer_tokens, (std::vector<int32_t>{11, 11}));
       // All rows run in step 1 and the peer was admitted last, so every forcing row's first capped
       // batch is delivered before the peer's token: exactly the per-request bound times N.
-      EXPECT_EQ(events_before_peer, forcing_count * kMaxForcedTokensPerStep);
+      EXPECT_EQ(events_before_peer, forcing_count * kMaxGrammarCommitTokensPerStep);
       EXPECT_EQ(engine.executor->decode_calls, 2);
     }
   }
@@ -1037,7 +1037,7 @@ TEST(GuidanceFastForwardRealGrammarTest, ForcedTextMatchesStepByStepDecodingInOn
   constexpr const char* kText = "on and on and on";
   const auto text_tokens = tokenizer->Encode(kText);
   ASSERT_GT(text_tokens.size(), 2u);
-  ASSERT_LE(text_tokens.size(), kMaxForcedTokensPerStep);  // published in one step
+  ASSERT_LE(text_tokens.size(), kMaxGrammarCommitTokensPerStep);  // published in one step
 
   const auto run = [&](bool fast_forward) {
     auto engine = MakeDoublesEngine(model, /*capacity=*/8, text_tokens.front());

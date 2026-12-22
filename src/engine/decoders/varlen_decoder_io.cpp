@@ -336,6 +336,7 @@ struct GraphBufferPlan {
     kHiddenStatesInput,
     kHiddenStates,
     kAuxHiddenStates,
+    kTreeParentIds,
     kSlotCount,
   };
 
@@ -446,6 +447,10 @@ GraphBufferPlan PlanGraphBuffers(const Model& model, size_t position_planes,
     plan.buffers[GraphBufferPlan::kAuxHiddenStates] = {
         model.session_info_.GetOutputDataType(aux_hidden_states_name), {rows, shape[1]}};
   }
+  const auto& tree_parent_ids_name = model.config_->model.decoder.inputs.tree_parent_ids;
+  if (!tree_parent_ids_name.empty() && model.session_info_.HasInput(tree_parent_ids_name)) {
+    plan.buffers[GraphBufferPlan::kTreeParentIds] = {Ort::TypeToTensorType<int32_t>, {rows}};
+  }
   return plan;
 }
 
@@ -502,6 +507,7 @@ VarlenGraphBuffers::VarlenGraphBuffers(DecoderOnly_Model& model, size_t position
   hidden_states_input = make(GraphBufferPlan::kHiddenStatesInput);
   hidden_states = make(GraphBufferPlan::kHiddenStates);
   aux_hidden_states = make(GraphBufferPlan::kAuxHiddenStates);
+  tree_parent_ids = make(GraphBufferPlan::kTreeParentIds);
 }
 
 std::optional<GraphAnnotationIds::Key> DecodeGraphKey(size_t batch_size, size_t tokens_per_request,
@@ -549,6 +555,7 @@ VarlenDecoderIO::VarlenDecoderIO(std::shared_ptr<DecoderOnly_Model> model,
 
   PrepareInputIds(model, scheduled_requests);
   PreparePositionIds(model, scheduled_requests);
+  PrepareTreeParentIds(model, scheduled_requests);
   PrepareRotaryPositionIds(model, scheduled_requests);
   PrepareAttentionMetadata(model, scheduled_requests);
   PrepareHiddenStatesInput(model, scheduled_requests);
@@ -657,11 +664,8 @@ void VarlenDecoderIO::PrepareInputIds(std::shared_ptr<DecoderOnly_Model> model, 
     if (device_input_ids.size() != num_tokens) {
       throw std::runtime_error("Packed device input IDs do not match the step token count.");
     }
-    if (!model->p_device_inputs_->Cast(
-            device_input_ids.Span().data(), device_span.Span().data(),
-            Ort::TypeToTensorType<int32_t>, Ort::TypeToTensorType<int64_t>, num_tokens)) {
-      throw std::runtime_error("The model device cannot cast packed input IDs to int64.");
-    }
+    CastOrThrow(*model->p_device_inputs_, device_input_ids.Span().data(), device_span.Span().data(),
+                Ort::TypeToTensorType<int32_t>, Ort::TypeToTensorType<int64_t>, num_tokens);
   }
 
   for (size_t i = 0, running_length = 0; i < scheduled_requests.size(); ++i) {
@@ -834,7 +838,27 @@ void VarlenDecoderIO::PreparePositionIds(
       }
     }
     const int64_t first_position = request->ProcessedSequenceLength();
-    if (request->Media().empty()) {
+    if (token_count > 1 && request->HasDraftTree()) {
+      const auto depths = request->DraftTreeDepths();
+      if (depths.size() < token_count) {
+        throw std::logic_error("Draft tree depths do not cover scheduled token count.");
+      }
+      // Each node sits at logical index first_position + depth; map it like the linear path so a
+      // request with media keeps its rotary position offset.
+      for (size_t token = 0; token < token_count; ++token) {
+        const int64_t logical = first_position + depths[token];
+        if (request->Media().empty()) {
+          for (size_t plane = 0; plane < position_planes_; ++plane) {
+            position_cpu[plane * num_tokens + packed_offset + token] = logical;
+          }
+        } else {
+          const auto positions = request->Position(static_cast<size_t>(logical));
+          for (size_t plane = 0; plane < position_planes_; ++plane) {
+            position_cpu[plane * num_tokens + packed_offset + token] = positions[plane];
+          }
+        }
+      }
+    } else if (request->Media().empty()) {
       for (size_t plane = 0; plane < position_planes_; ++plane) {
         std::iota(position_cpu.begin() + plane * num_tokens + packed_offset,
                   position_cpu.begin() + plane * num_tokens + packed_offset + token_count, first_position);
@@ -854,6 +878,61 @@ void VarlenDecoderIO::PreparePositionIds(
   input_names_.push_back(position_ids_name.c_str());
   inputs_.push_back(position_ids_tensor->GetOrtTensor());
   if (owned_position_ids) owned_inputs_.push_back(std::move(owned_position_ids));
+}
+
+void VarlenDecoderIO::PrepareTreeParentIds(
+    std::shared_ptr<DecoderOnly_Model> model,
+    ScheduledRequests& scheduled_requests) {
+  bool any_tree = false;
+  for (const auto& request : scheduled_requests) {
+    if (request->ScheduledTokenCount() > 1 && request->HasDraftTree()) {
+      any_tree = true;
+      break;
+    }
+  }
+  const std::string& tree_parent_ids_name = model->config_->model.decoder.inputs.tree_parent_ids;
+  if (tree_parent_ids_name.empty() || !model->session_info_.HasInput(tree_parent_ids_name)) {
+    if (any_tree) {
+      throw std::runtime_error(
+          "Scheduled draft tree requires a target model with a configured tree_parent_ids input.");
+    }
+    return;
+  }
+  const size_t num_tokens = TokenCount(scheduled_requests);
+  const std::vector<int64_t> shape{static_cast<int64_t>(num_tokens)};
+  std::unique_ptr<Tensor> owned_parents;
+  Tensor* parents_tensor{};
+  if (graph_buffers_ != nullptr) {
+    if (!graph_buffers_->tree_parent_ids) {
+      throw std::runtime_error("Captured decoder step has no persistent tree_parent_ids buffer.");
+    }
+    graph_buffers_->tree_parent_ids->CreateTensor(shape, /*make_static=*/true);
+    parents_tensor = graph_buffers_->tree_parent_ids.get();
+  } else {
+    owned_parents = std::make_unique<Tensor>(model->p_device_inputs_, Ort::TypeToTensorType<int32_t>);
+    owned_parents->CreateTensor(shape);
+    parents_tensor = owned_parents.get();
+  }
+  auto span = parents_tensor->GetDeviceSpan<int32_t>();
+  auto cpu = span.CpuSpan();
+  size_t offset = 0;
+  for (const auto& request : scheduled_requests) {
+    const size_t count = request->ScheduledTokenCount();
+    if (count > 1 && request->HasDraftTree()) {
+      const auto parents = request->DraftTreeParentIds();
+      if (parents.size() < count) {
+        throw std::logic_error("Draft tree parent_ids do not cover scheduled token count.");
+      }
+      std::copy_n(parents.begin(), count, cpu.begin() + offset);
+    } else {
+      std::fill_n(cpu.begin() + offset, count, int32_t{-2});
+    }
+    offset += count;
+  }
+  span.CopyCpuToDevice();
+  input_names_.push_back(tree_parent_ids_name.c_str());
+  inputs_.push_back(parents_tensor->GetOrtTensor());
+  if (owned_parents) owned_inputs_.push_back(std::move(owned_parents));
 }
 
 void VarlenDecoderIO::PrepareRotaryPositionIds(
@@ -1204,11 +1283,9 @@ std::vector<DeviceSpan<float>> VarlenDecoderIO::ProcessLogits() {
   }
 
   if (requires_cast && rows_are_contiguous) {
-    if (!model_.p_device_logits_->Cast(logits_bytes.Span().data(), logits_fp32_span.Span().data(),
-                                       active_logits_->GetType(), Ort::TypeToTensorType<float>,
-                                       valid_token_indices_.size() * static_cast<size_t>(vocab_size))) {
-      throw std::runtime_error("The logits device does not support conversion to FP32.");
-    }
+    CastOrThrow(*model_.p_device_logits_, logits_bytes.Span().data(), logits_fp32_span.Span().data(),
+                active_logits_->GetType(), Ort::TypeToTensorType<float>,
+                valid_token_indices_.size() * static_cast<size_t>(vocab_size));
     for (size_t i = 0; i < valid_token_indices_.size(); ++i) {
       logits_vector.push_back(logits_fp32_span.subspan(i * vocab_size, vocab_size));
     }
@@ -1220,9 +1297,8 @@ std::vector<DeviceSpan<float>> VarlenDecoderIO::ProcessLogits() {
       auto logits_of_last_token_fp32 = logits_fp32_span.subspan(i * vocab_size, vocab_size);
       void* src_data = logits_bytes_vector[i].Span().data();
       void* dst_data = logits_of_last_token_fp32.Span().data();
-      if (!model_.p_device_logits_->Cast(src_data, dst_data, active_logits_->GetType(), Ort::TypeToTensorType<float>, vocab_size)) {
-        throw std::runtime_error("The logits device does not support conversion to FP32.");
-      }
+      CastOrThrow(*model_.p_device_logits_, src_data, dst_data, active_logits_->GetType(),
+                  Ort::TypeToTensorType<float>, vocab_size);
       logits_vector.push_back(logits_of_last_token_fp32);
     } else {
       auto logits_of_last_token_fp32 = model_.p_device_logits_->WrapMemory<float>(

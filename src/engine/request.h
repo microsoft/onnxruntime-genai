@@ -297,7 +297,7 @@ struct Request : std::enable_shared_from_this<Request>,
    * StopStringController in exactly the same committed order as the ordinary one-token path, so a
    * stop-enabled turn drafts and verifies normally.
    */
-  const char* DraftTokenValidationError() const noexcept;
+  const char* DraftTokenValidationError(bool allow_unbounded_top_k = false) const noexcept;
 
   /**
    * @brief Returns a span of unprocessed tokens on the device.
@@ -369,6 +369,20 @@ struct Request : std::enable_shared_from_this<Request>,
   // probability-ratio verification.
   void SetSampledDraftTokens(std::span<const int32_t> tokens,
                              std::span<const TargetTokenSelection> distributions);
+  void SetDraftTree(std::span<const int32_t> tokens,
+                    std::span<const int32_t> parent_ids,
+                    std::span<const int32_t> depths,
+                    std::span<const TargetTokenSelection> distributions = {});
+  bool HasDraftTree() const noexcept { return !draft_tree_parent_ids_.empty(); }
+  std::span<const int32_t> DraftTreeParentIds() const noexcept { return draft_tree_parent_ids_; }
+  std::span<const int32_t> DraftTreeDepths() const noexcept { return draft_tree_depths_; }
+  void StageAcceptedTreePath(std::span<const int32_t> accepted_draft_tokens,
+                             std::span<const int32_t> accepted_nodes);
+  bool WasTreeVerified() const noexcept { return !accepted_tree_nodes_.empty(); }
+  std::span<const int32_t> AcceptedTreeNodes() const noexcept {
+    const size_t n = std::min(accepted_tree_nodes_.size(), accepted_draft_count_ + 1);
+    return std::span<const int32_t>{accepted_tree_nodes_.data(), n};
+  }
 
   /**
    * @brief Draft tokens proposed for the next step but not yet sent through the model.
@@ -383,9 +397,9 @@ struct Request : std::enable_shared_from_this<Request>,
   /**
    * @brief Proposed draft positions logically resolved before this step's terminal boundary.
    *
-   * This is the confirmed prefix plus, when applicable, one non-accepted proposal that ended
-   * verification through rejection or EOS. It never counts a trailing replacement/bonus token,
-   * which is not one of the proposed drafts. Always >= AcceptedDraftTokenCount().
+   * For a linear draft, this is the confirmed prefix plus at most one non-accepted proposal.
+   * For a tree, it counts each sibling examined for a retained output token. A bonus token
+   * is not a proposal. Always >= AcceptedDraftTokenCount().
    */
   size_t EvaluatedDraftTokenCount() const noexcept { return evaluated_draft_count_; }
 
@@ -397,7 +411,8 @@ struct Request : std::enable_shared_from_this<Request>,
   void AppendDraftsForTransaction(size_t draft_count);
   std::span<const int32_t> StagedDraftTokens() const;
   std::span<const TargetTokenSelection> StagedDraftTokenDistributions() const;
-  void CommitAcceptedDraftsForTransaction(size_t accepted_count);
+  void CommitAcceptedDraftsForTransaction(size_t accepted_count,
+                                          std::span<const size_t> tree_evaluated = {});
   bool DraftVerificationCompletedGeneration() const noexcept {
     return draft_verification_.completed_generation;
   }
@@ -442,7 +457,7 @@ struct Request : std::enable_shared_from_this<Request>,
   RequestStepResult StageGenerationForTransaction(
       const RequestStepPlan& plan);
   RequestStepResult StageDraftCompletionForTransaction();
-  // Stages up to kMaxForcedTokensPerStep more of the forced span instead of sampling.
+  // Stages up to kMaxGrammarCommitTokensPerStep more of the forced span instead of sampling.
   // Only valid when PublishesForcedTokens() holds for this step.
   RequestStepResult StageForcedTokensForTransaction();
   void RestoreStateForTransaction();
@@ -726,6 +741,10 @@ struct Request : std::enable_shared_from_this<Request>,
   // the leading part of those the target model accepted.
   std::vector<int32_t> draft_tokens_;
   std::vector<TargetTokenSelection> draft_token_distributions_;
+  std::vector<int32_t> draft_tree_parent_ids_;
+  std::vector<int32_t> draft_tree_depths_;
+  std::vector<int32_t> accepted_tree_nodes_;
+  std::vector<int32_t> transaction_draft_tokens_;
   size_t staged_draft_count_{};
   size_t accepted_draft_count_{};
   // Proposed draft positions whose target acceptance verification has actually examined this
@@ -738,7 +757,7 @@ struct Request : std::enable_shared_from_this<Request>,
   // advances it.
   size_t evaluated_draft_count_{};
   // The forced span: tokens the turn's grammar forced after its last sampled token. The grammar
-  // cursor is already past all of it, but a step publishes at most kMaxForcedTokensPerStep tokens,
+  // cursor is already past all of it, but a step publishes at most kMaxGrammarCommitTokensPerStep tokens,
   // so the unpublished rest stays private here and the Request samples nothing until it is empty. A
   // step stages the staged_forced_token_count_ tokens after the first published_forced_token_count_,
   // which CommitStep() appends to tokens_host_ and Search already holds. Cleared once fully published
@@ -804,6 +823,7 @@ struct Request : std::enable_shared_from_this<Request>,
   const Engine* engine_identity_{};
   bool needs_replay_after_rewind_{};
 
+  void SetDraftTokensImpl(std::span<const int32_t> tokens, bool allow_unbounded_top_k);
   void ApplyLogitsProcessors(DeviceSpan<float> logits, bool guidance_applied);
   void SelectNextToken();
   void StageVisibleTokens(RequestStepResult& result,

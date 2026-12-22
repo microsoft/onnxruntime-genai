@@ -69,6 +69,29 @@ struct Qwen4GraphEngineTestPeer {
     engine.plane_.Check(engine.plane_.set_device(engine.stage1_device_id_), "restore Stage 1 after side-plane inspection");
     return result;
   }
+
+  static auto ActiveRowsStats(const Qwen4GraphEngine& engine) { return engine.active_rows_stats_; }
+  static int VerifyRows(const Qwen4GraphEngine& engine) { return engine.verify_rows_; }
+  static int ActiveVerifyRows(const Qwen4GraphEngine& engine) { return engine.active_verify_rows_; }
+  static int RuleMode(const Qwen4GraphEngine& engine) { return engine.active_rows_rule_mode_; }
+  static int ParamMilli(const Qwen4GraphEngine& engine) { return engine.active_rows_cost_milli_; }
+  static void EnableActiveRowsStats(Qwen4GraphEngine& engine, bool enabled) {
+    engine.active_rows_stats_enabled_ = enabled;
+  }
+
+  // Switches the automatic selector (floor 2, no margin) between requests, or turns it off with std::nullopt, without
+  // rebuilding the captured verify graphs.
+  static void UseActiveRows(Qwen4GraphEngine& engine, std::optional<Qwen4DflashRule> rule, int param_milli) {
+    if (!rule) {
+      engine.active_verify_rows_ = 0;
+      return;
+    }
+    engine.active_rows_rule_mode_ = static_cast<int>(*rule);
+    engine.active_rows_cost_milli_ = param_milli;
+    engine.active_rows_floor_ = 2;
+    engine.active_rows_margin_ = 0;
+    engine.active_verify_rows_ = engine.verify_rows_;
+  }
 };
 
 }  // namespace Generators
@@ -637,6 +660,142 @@ TEST_F(Qwen4GraphNativeTest, StreamedKvMatchesResidentPastTheHotWindow) {
       EXPECT_EQ(streams, resident);
     }
   }
+}
+
+// The device selector only trims the verify window: the target still verifies every committed token, so greedy output
+// and the committed length must match a run with every verify row, whichever rule chooses the window. Needs a real
+// full-GPU Qwen4 DFlash2 package (ORT_QWEN4_TEST_DFLASH2_MODEL) and a CUDA EP that exports the active-row run config
+// key.
+// The verify Runs replay the CUDA graphs captured during warmup with the window changing per cycle, and a second Engine
+// on the same model re-checks a request after the first Engine released the device.
+TEST_F(Qwen4GraphNativeTest, DflashActiveVerifyRowsTrimTheWindowWithoutChangingTheOutput) {
+  const char* package = std::getenv("ORT_QWEN4_TEST_DFLASH2_MODEL");
+  if (!package) GTEST_SKIP() << "Set ORT_QWEN4_TEST_DFLASH2_MODEL to a Qwen4 DFlash2 package that fits on the GPU";
+  const ScopedEnvironmentVariable profile{"ORTGENAI_ENABLE_RUNTIME_PROFILE", "none"};
+  const ScopedEnvironmentVariable rows_env{"ORT_QWEN4_VERIFY_ACTIVE_ROWS", std::nullopt};
+  const ScopedEnvironmentVariable rule_env{"ORT_QWEN4_DFLASH_RULE", std::nullopt};
+  const ScopedEnvironmentVariable cost_env{"ORT_QWEN4_VERIFY_ROW_COST", std::nullopt};
+  const ScopedEnvironmentVariable scale_env{"ORT_QWEN4_DFLASH_CURVE_SCALE", std::nullopt};
+  const ScopedEnvironmentVariable margin_env{"ORT_QWEN4_VERIFY_ACTIVE_ROWS_MARGIN", std::nullopt};
+  const ScopedEnvironmentVariable reject_env{"ORT_QWEN4_FORCE_REJECT", std::nullopt};
+  auto config = CreateConfig(GetOrtEnv(), package);
+  OverlayConfig(*config, R"({
+    "model": {
+      "decoder": {"session_options": {"session.moe.offload.mode": "disabled"}},
+      "qwen4_graph": {"max_batch_size": 1, "prefill": {"enabled": true, "chunk": 128, "warmup_lengths": [128]}}
+    },
+    "engine": {"dynamic_batching": {"max_batch_size": 1, "prefix_caching": false}}
+  })");
+  auto model = CreateModel(GetOrtEnv(), std::move(config));
+  auto* qwen = dynamic_cast<Qwen4GraphModel*>(model.get());
+  ASSERT_NE(qwen, nullptr);
+  if (!Qwen4FindCudaEpSymbol("OrtCudaDecodeActiveRowsRunConfigKey")) {
+    GTEST_SKIP() << "The CUDA EP does not export OrtCudaDecodeActiveRowsRunConfigKey";
+  }
+  using Peer = Qwen4GraphEngineTestPeer;
+  Qwen4GraphEngine& device = *qwen->engine_;
+  ASSERT_EQ(qwen->expert_placement_, Qwen4ExpertPlacement::kFullGpu);
+  const int verify_rows = Peer::VerifyRows(device);
+  ASSERT_GT(verify_rows, 3);
+  // The automatic default of a resolved full-GPU placement.
+  ASSERT_EQ(Peer::ActiveVerifyRows(device), verify_rows);
+  EXPECT_EQ(Peer::RuleMode(device), static_cast<int>(Qwen4DflashRule::kCalRate));
+  EXPECT_EQ(Peer::ParamMilli(device), kQwen4CalibratedFullGpuVerifyRowCostMilli);
+
+  const auto tokenizer = model->CreateTokenizer();
+  const std::vector<std::vector<int32_t>> prompts{
+      tokenizer->Encode("Write a short story about a lighthouse keeper who finds a message in a bottle."),
+      tokenizer->Encode("def fibonacci(n):\n    \"\"\"Return the n-th Fibonacci number.\"\"\"\n"),
+  };
+  constexpr size_t kGenerated = 96;
+  // The device ledger advances by the whole final verify cycle while the Request drops the tail past EOS or the token
+  // limit, so the request's committed sequence is the length every verify width must agree on.
+  struct Output {
+    std::vector<int32_t> tokens;
+    int64_t committed{};
+  };
+  const auto generate = [&](const std::shared_ptr<Engine>& engine, const std::vector<int32_t>& prompt) {
+    TurnOptions options;
+    options.max_generated_tokens = kGenerated;
+    options.do_sample = false;
+    auto request = CreateRequestWithPrompt(engine, prompt, options);
+    Output output;
+    std::array<EngineEvent, 16> events;
+    for (int run = 0; run < 4096 && engine->HasPendingRequests(); ++run) {
+      const size_t count = engine->Run(events);
+      for (size_t i = 0; i < count; ++i) {
+        EXPECT_EQ(events[i].error_code, EngineErrorCode::None);
+        if (events[i].request == request && (events[i].flags & EngineEventFlagToken)) {
+          output.tokens.push_back(events[i].token);
+        }
+      }
+    }
+    EXPECT_FALSE(engine->HasPendingRequests());
+    EXPECT_EQ(request->TurnGeneratedTokens(), output.tokens.size());
+    output.committed = request->CommittedSequenceLength();
+    EXPECT_EQ(output.committed, static_cast<int64_t>(prompt.size() + output.tokens.size()));
+    request->Close();
+    return output;
+  };
+
+  struct Mode {
+    const char* name;
+    std::optional<Qwen4DflashRule> rule;
+    int param_milli;
+  };
+  const Mode modes[] = {
+      {"off", std::nullopt, 0},
+      {"raw_rate", Qwen4DflashRule::kRawRate, kQwen4FullGpuVerifyRowCostMilli},
+      {"cal_rate", Qwen4DflashRule::kCalRate, kQwen4CalibratedFullGpuVerifyRowCostMilli},
+      {"cal_curve", Qwen4DflashRule::kCalCurve, kQwen4DefaultCurveScaleMilli},
+  };
+  // The statistics are opt-in because they read back the selected row count of every cycle.
+  Peer::EnableActiveRowsStats(device, true);
+  std::vector<Output> reference;
+  {
+    auto engine = std::make_shared<Engine>(model);
+    for (const Mode& mode : modes) {
+      SCOPED_TRACE(mode.name);
+      Peer::UseActiveRows(device, mode.rule, mode.param_milli);
+      const auto before = Peer::ActiveRowsStats(device);
+      for (size_t p = 0; p < prompts.size(); ++p) {
+        SCOPED_TRACE(p);
+        const Output output = generate(engine, prompts[p]);
+        ASSERT_FALSE(output.tokens.empty());
+        ASSERT_LE(output.tokens.size(), kGenerated);
+        if (!mode.rule) {
+          reference.push_back(output);
+          continue;
+        }
+        EXPECT_EQ(output.tokens, reference[p].tokens);
+        EXPECT_EQ(output.committed, reference[p].committed);
+      }
+      const auto after = Peer::ActiveRowsStats(device);
+      const size_t cycles = after.cycles - before.cycles;
+      if (!mode.rule) {
+        EXPECT_EQ(cycles, 0u);
+        continue;
+      }
+      // The window shrank on some cycles and some of those cycles still rejected a draft inside the shrunk window.
+      EXPECT_GT(cycles, 2u);
+      EXPECT_GT(after.trimmed_cycles - before.trimmed_cycles, 0u);
+      EXPECT_LT(after.selected_rows - before.selected_rows, cycles * static_cast<size_t>(verify_rows));
+      EXPECT_GT(after.rejected_cycles - before.rejected_cycles, 0u);
+    }
+  }
+  // A new Engine leases the drained device again; the trimmed run still matches the untrimmed reference. With the
+  // statistics off (the default) and no margin, the cycles queue no selected-row readback and record nothing.
+  Peer::EnableActiveRowsStats(device, false);
+  const auto before_reuse = Peer::ActiveRowsStats(device);
+  auto engine = std::make_shared<Engine>(model);
+  Peer::UseActiveRows(device, Qwen4DflashRule::kCalRate, kQwen4CalibratedFullGpuVerifyRowCostMilli);
+  for (size_t p = 0; p < prompts.size(); ++p) {
+    SCOPED_TRACE(p);
+    const Output output = generate(engine, prompts[p]);
+    EXPECT_EQ(output.tokens, reference[p].tokens);
+    EXPECT_EQ(output.committed, reference[p].committed);
+  }
+  EXPECT_EQ(Peer::ActiveRowsStats(device).cycles, before_reuse.cycles);
 }
 }  // namespace
 }  // namespace Generators::test

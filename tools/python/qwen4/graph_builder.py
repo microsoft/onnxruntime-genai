@@ -14,12 +14,13 @@ import base64
 import dataclasses
 import json
 import math
+import posixpath
 import re
 import struct
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import numpy as np
 import onnx
@@ -3079,31 +3080,49 @@ def write_weights_pool_txt(out_dir: Path, tensor_locations: dict[str, dict]) -> 
     (out_dir / "weights_pool.txt").write_text("\n".join(pool_lines + session_lines) + "\n")
 
 
-def _extract_bank_metadata_from_onnx(bank_dir: Path) -> tuple[dict[str, dict], dict[str, TensorProto]]:
+def _extract_bank_metadata_from_onnx(
+    bank_dir: Path, read_only_dir: Path | None = None
+) -> tuple[dict[str, dict], dict[str, TensorProto]]:
     tensor_locations: dict[str, dict] = {}
     embedded_weights: dict[str, TensorProto] = {}
+
+    def resolve(rel: str) -> Path:
+        # Files absent from a partially staged `bank_dir` are unchanged, so they are read from `read_only_dir`.
+        p = bank_dir / rel
+        return read_only_dir / rel if read_only_dir is not None and not p.is_file() else p
+
     target_filename = "model.onnx"
-    config_path = bank_dir / "genai_config.json"
+    config_path = resolve("genai_config.json")
     if config_path.is_file():
         target_filename = (
             json.loads(config_path.read_text()).get("model", {}).get("decoder", {}).get("filename", "model.onnx")
         )
-    if not (bank_dir / target_filename).is_file() and (bank_dir / "model.onnx").is_file():
+    if not resolve(target_filename).is_file() and resolve("model.onnx").is_file():
         target_filename = "model.onnx"
-    if not (bank_dir / target_filename).resolve().is_relative_to(bank_dir.resolve()):
+    target_root = bank_dir if read_only_dir is None or (bank_dir / target_filename).is_file() else read_only_dir
+    if not (target_root / target_filename).resolve().is_relative_to(target_root.resolve()):
         raise ValueError("Target graph must be inside the reused package")
     for m_name in ("embedding.onnx", target_filename, "dflash2.onnx"):
-        p = bank_dir / m_name
+        p = resolve(m_name)
         if not p.is_file():
             continue
         m = onnx.load(str(p), load_external_data=False)
+        # External-data locations are relative to their graph; the metadata records them relative to the package.
+        graph_dir = PurePosixPath(m_name.replace("\\", "/")).parent
         for t in m.graph.initializer:
             ext = {e.key: e.value for e in t.external_data}
             if ext and "location" in ext:
                 if ".mlp.fc1_experts_" in t.name or ".mlp.fc2_experts_" in t.name:
                     continue
+                location = ext["location"]
+                # ONNX Runtime resolves external data inside the graph's own folder, so a location may not leave it.
+                in_graph_dir = posixpath.normpath(location.replace("\\", "/"))
+                if in_graph_dir == ".." or in_graph_dir.startswith(("../", "/")) or PureWindowsPath(location).drive:
+                    raise ValueError(f"{m_name}: external data of {t.name} ({location!r}) leaves the graph's folder")
+                if graph_dir != PurePosixPath("."):
+                    location = (graph_dir / in_graph_dir).as_posix()
                 tensor_locations[t.name] = {
-                    "location": ext["location"],
+                    "location": location,
                     "offset": int(ext.get("offset", 0)),
                     "length": int(ext.get("length", 0)),
                     "dtype": int(t.data_type),
@@ -3233,14 +3252,20 @@ def load_bank_arch_metadata(bank_dir: Path) -> tuple[TargetArchSpec | None, DFla
     return target, dflash, int(bits) if bits is not None else None
 
 
-def sync_bank_metadata_from_models(pkg_dir: Path) -> None:
-    """Re-synchronize `bank_metadata.json` with the current ONNX headers in `pkg_dir` after precision conversion or consolidation."""
-    tensor_locations, embedded_weights = _extract_bank_metadata_from_onnx(pkg_dir)
+def sync_bank_metadata_from_models(pkg_dir: Path, read_only_dir: Path | None = None) -> None:
+    """Re-synchronize `bank_metadata.json` with the current ONNX headers in `pkg_dir` after precision conversion or consolidation.
+
+    When `pkg_dir` stages only the files being rewritten, `read_only_dir` is the package that holds the rest.
+    """
+    tensor_locations, embedded_weights = _extract_bank_metadata_from_onnx(pkg_dir, read_only_dir)
     meta_json = pkg_dir / "bank_metadata.json"
     if meta_json.is_file():
         prev_locs = json.loads(meta_json.read_text()).get("tensor_locations", {})
         for k, v in prev_locs.items():
-            if k not in tensor_locations and (pkg_dir / str(v.get("location", ""))).is_file():
+            loc = str(v.get("location", ""))
+            if k not in tensor_locations and (
+                (pkg_dir / loc).is_file() or (read_only_dir is not None and (read_only_dir / loc).is_file())
+            ):
                 tensor_locations[k] = v
     save_bank_metadata_to_dir(pkg_dir, tensor_locations, embedded_weights)
 

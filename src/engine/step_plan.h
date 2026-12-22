@@ -32,16 +32,21 @@ struct StepCapacityDeferredError : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
-// Upper bound on the speculative drafts a single request may attach to one decode step (a 16-token
-// verify block, the widest a DFlash 2 drafter proposes). The packed recurrent-state operators
-// checkpoint at most eight tokens, so caches with recurrent state clamp this through
-// FixedStatePool::StateUpdateCapacity() in PagedCacheManager::MaxDraftTokensPerStep().
-inline constexpr size_t kMaxDraftTokensPerStep = 15;
+// Upper bound on the speculative drafts a single request may attach to one decode step. Tree
+// verification (UBTree) may verify up to 31 drafts because the tree-aware recurrent operators
+// capture up to 32 tokens; linear speculative paths verify at most a 16-token block (a DFlash 2
+// drafter's anchor and 15 drafts).
+inline constexpr size_t kMaxDraftTokensPerStep = 31;
+inline constexpr size_t kMaxLinearDraftTokensPerStep = 15;
 inline constexpr size_t kMaxGeneratedTokensPerStep = kMaxDraftTokensPerStep + 1;
-// Grammar-forced tokens a step publishes at most (guidance fast-forward). It keeps the 8-token step that predates the
-// 16-token speculative verify block, so widening verification does not change how forced spans are scheduled.
-inline constexpr size_t kMaxForcedTokensPerStep = 8;
-static_assert(kMaxForcedTokensPerStep <= kMaxGeneratedTokensPerStep);
+// Grammar-forced tokens a step publishes at most (guidance fast-forward): the historical 8-token step.
+inline constexpr size_t kMaxGrammarCommitTokensPerStep = 8;
+
+// Model-specific verification ceiling used to size persistent per-step buffers and reservations,
+// so models without tree verification do not pay for the 32-token tree ceiling.
+inline constexpr size_t MaxDraftTokensPerStepCeiling(bool tree_verification) {
+  return tree_verification ? kMaxDraftTokensPerStep : kMaxLinearDraftTokensPerStep;
+}
 
 // The most drafts a request may verify in a step that `decoding_requests` requests decode: none above
 // `max_drafting_requests` (when positive), else max_verify_rows / decoding_requests - 1 (when max_verify_rows is
