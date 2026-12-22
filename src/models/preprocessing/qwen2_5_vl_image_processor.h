@@ -29,6 +29,10 @@ struct QwenImageProcessor : Processor {
 
   ONNXTensorElementDataType pixel_values_type_;
   int64_t patch_size_{14};  // Qwen2.5-VL uses 14, Qwen3-VL uses 16
+  // The chat template emits one <|patch|> placeholder per image (instead of vision_start/pad/end
+  // markers). Each placeholder is expanded to <|image_start|> + one <|patch|> per merged visual
+  // token + <|image_end|>, and the vision encoder takes rank-2 [num_patches, patch_dim] input.
+  bool expand_image_patch_placeholders_{false};
 };
 
 struct LingImageProcessor : QwenImageProcessor {
