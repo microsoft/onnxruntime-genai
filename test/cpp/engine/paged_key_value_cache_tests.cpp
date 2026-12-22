@@ -25,6 +25,7 @@
 #include "models/cpu_embedding.h"
 #include "logging.h"
 #include "dflash2_drafter.h"
+#include "scoped-environment-variable.h"
 
 namespace Generators {
 namespace test {
@@ -585,6 +586,139 @@ TEST(CpuEmbeddingTest, DeferredPromotionKeepsTheInMemoryGraphInsteadOfReloadingT
   std::filesystem::remove_all(dir, ignored);
 }
 #endif
+
+TEST_F(PagedKeyValueCacheTest, HostPayloadViewsBucketBothSidesAndAliasTheBacking) {
+  constexpr int64_t capacity = 10;
+  const std::array<int64_t, 4> key_shape{capacity, 4, 2, 3};
+  const std::array<int64_t, 4> value_shape{capacity, 4, 2, 2};
+  auto& allocator = model_->allocator_cpu_;
+  auto key = OrtValue::CreateTensor(allocator, key_shape, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
+  auto value = OrtValue::CreateTensor(allocator, value_shape, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
+  const std::array full{std::pair{key.get(), value.get()}};
+  const std::array<int64_t, 2> table_shape{2, 2};
+  auto table = OrtValue::CreateTensor(allocator, table_shape, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32);
+  PagedHostPayloadViews views;
+  const auto bind = [&](int32_t highest, int64_t expected) {
+    const std::array<int32_t, 4> ids{0, -1, highest, -1};
+    std::copy(ids.begin(), ids.end(), table->GetTensorMutableData<int32_t>());
+    auto bound = full;
+    views.Bind(bound, *table, capacity);
+    auto [k, v] = bound[0];
+    EXPECT_EQ(k->GetTensorTypeAndShapeInfo()->GetShape(), (std::vector<int64_t>{expected, 4, 2, 3}));
+    EXPECT_EQ(v->GetTensorTypeAndShapeInfo()->GetShape(), (std::vector<int64_t>{expected, 4, 2, 2}));
+    EXPECT_EQ(k->GetTensorRawData(), key->GetTensorRawData());
+    EXPECT_EQ(v->GetTensorRawData(), value->GetTensorRawData());
+    if (expected == capacity) EXPECT_EQ(bound, full);
+    return bound[0];
+  };
+  const auto small = bind(2, 4);
+  small.first->GetTensorMutableData<float>()[2 * 24] = 37.0f;
+  small.second->GetTensorMutableData<float>()[2 * 16] = 23.0f;
+  EXPECT_EQ(bind(3, 4), small);
+  EXPECT_EQ(bind(10, 10), full[0]);  // Out-of-capacity IDs must never use a stale view.
+  EXPECT_EQ(bind(2, 4), small);
+  const auto grown = bind(5, 8);
+  EXPECT_EQ(grown.first->GetTensorData<float>()[2 * 24], 37.0f);
+  EXPECT_EQ(grown.second->GetTensorData<float>()[2 * 16], 23.0f);
+  EXPECT_EQ(bind(8, 10), full[0]);  // A partial final bucket binds the full cache.
+  EXPECT_EQ(bind(2, 4).first->GetTensorData<float>()[2 * 24], 37.0f);
+}
+
+TEST(PagedKeyValueCacheManifestTest, HostPayloadOptInKeepsFullCacheOnCpu) {
+  ScopedEnvironmentVariable setting{"ORTGENAI_MLX_PAGED_HOST_VIEWS", "1"};
+  auto config = CreateConfig(GetOrtEnv(), MODEL_PATH "engine/synthetic-composite");
+  config->model.decoder.filename = "decoder-per-token.onnx";
+  auto model = CreateModel(GetOrtEnv(), std::move(config));
+  auto& batching = *model->config_->engine.dynamic_batching;
+  batching.num_blocks = 16;
+  batching.prefix_caching = false;
+  const auto engine = MakeDoublesEngine(model, /*capacity=*/2, EosToken(*model)).engine;
+  auto cache = MakePagedCache(model);
+  const std::array<int32_t, 4> prompt{2, 3, 4, 5};
+  auto first = CreateRequestWithPrompt(engine, prompt);
+  auto second = CreateRequestWithPrompt(engine, prompt);
+  for (const auto& request : {first, second}) {
+    cache->Add(request);
+    cache->AppendTokens(request);
+  }
+  cache->Remove(first);
+  auto params = CreateGeneratorParams(*model);
+  ModelIO state(*params, *model);
+  auto* backing = cache->Cache()[0].first;
+  ASSERT_EQ(backing->GetTensorTypeAndShapeInfo()->GetShape()[0], 16);
+
+  cache->UpdateState(state, {second});
+  ASSERT_EQ(state.inputs_[0], backing);
+  EXPECT_EQ(state.inputs_[0], state.outputs_[0]);
+  EXPECT_EQ(state.inputs_[0]->GetTensorTypeAndShapeInfo()->GetShape()[0], 16);
+  EXPECT_EQ(state.inputs_.back()->GetTensorData<int32_t>()[0], 1);
+  EXPECT_EQ(state.outputs_[0]->GetTensorRawData(), backing->GetTensorRawData());
+  state.outputs_[0]->GetTensorMutableData<float>()[4] = 37.0f;
+
+  {
+    const std::array requests{PagedCacheReservationRequest{second.get(), 9, false}};
+    auto reservation = cache->Reserve(requests);
+    cache->UpdateState(state, {second}, reservation, 4);
+    EXPECT_EQ(state.inputs_[0], state.outputs_[0]);
+    EXPECT_EQ(state.inputs_[0]->GetTensorTypeAndShapeInfo()->GetShape()[0], 16);
+    EXPECT_EQ(state.inputs_[0]->GetTensorData<float>()[4], 37.0f);
+    EXPECT_EQ(state.inputs_.back()->GetTensorData<int32_t>()[3], -1);
+  }
+  cache->UpdateState(state, {second});
+  EXPECT_EQ(state.inputs_[0]->GetTensorTypeAndShapeInfo()->GetShape()[0], 16);
+  EXPECT_EQ(state.inputs_[0]->GetTensorData<float>()[4], 37.0f);
+  EXPECT_EQ(backing->GetTensorTypeAndShapeInfo()->GetShape()[0], 16);
+}
+
+TEST(PagedKeyValueCacheManifestTest, HostPayloadOptInKeepsFullFixedAxisCpuCache) {
+  ScopedEnvironmentVariable setting{"ORTGENAI_MLX_PAGED_HOST_VIEWS", "1"};
+  auto model = LoadSyntheticCompositeModel();
+  model->config_->engine.dynamic_batching->prefix_caching = false;
+  auto cache = MakePagedCache(model);
+  auto params = CreateGeneratorParams(*model);
+  ModelIO state(*params, *model);
+  cache->UpdateState(state, {});
+  EXPECT_EQ(state.inputs_[0], cache->Cache()[0].first);
+  EXPECT_EQ(state.outputs_[0], state.inputs_[0]);
+}
+
+TEST_F(PagedKeyValueCacheTest, HostPayloadViewsSupportTight32AndExactModes) {
+  constexpr int64_t capacity = 120;
+  const std::array<int64_t, 4> shape{capacity, 2, 1, 2};
+  auto& allocator = model_->allocator_cpu_;
+  auto key = OrtValue::CreateTensor(allocator, shape, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
+  auto value = OrtValue::CreateTensor(allocator, shape, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
+  const std::array full{std::pair{key.get(), value.get()}};
+  const std::array<int64_t, 2> table_shape{1, 2};
+  auto table = OrtValue::CreateTensor(allocator, table_shape, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32);
+
+  PagedHostPayloadViews tight_views;
+  const auto bind_mode = [&](PagedHostPayloadViews& views, PagedHostViewMode mode, int32_t highest, int64_t expected) {
+    const std::array<int32_t, 2> ids{0, highest};
+    std::copy(ids.begin(), ids.end(), table->GetTensorMutableData<int32_t>());
+    auto bound = full;
+    views.Bind(bound, *table, static_cast<size_t>(capacity), mode);
+    EXPECT_EQ(bound[0].first->GetTensorTypeAndShapeInfo()->GetShape()[0], expected);
+    EXPECT_EQ(bound[0].second->GetTensorTypeAndShapeInfo()->GetShape()[0], expected);
+    EXPECT_EQ(bound[0].first->GetTensorData<float>(), key->GetTensorData<float>());
+    if (expected == capacity) {
+      EXPECT_EQ(bound[0].first, key.get());
+    }
+  };
+
+  // Tight32 uses power-of-two up to 32 blocks, then 32-block steps clamped to capacity.
+  bind_mode(tight_views, PagedHostViewMode::Tight32, 4, 8);
+  bind_mode(tight_views, PagedHostViewMode::Tight32, 31, 32);
+  bind_mode(tight_views, PagedHostViewMode::Tight32, 32, 64);
+  bind_mode(tight_views, PagedHostViewMode::Tight32, 64, 96);
+  bind_mode(tight_views, PagedHostViewMode::Tight32, 96, 120);
+
+  // Exact exposes the exact highest referenced block count without rounding.
+  PagedHostPayloadViews exact_views;
+  bind_mode(exact_views, PagedHostViewMode::Exact, 4, 5);
+  bind_mode(exact_views, PagedHostViewMode::Exact, 64, 65);
+  bind_mode(exact_views, PagedHostViewMode::Exact, 119, 120);
+}
 
 TEST(PagedKeyValueCacheManifestTest, PackedScaleCapacityUsesExactBytes) {
   constexpr size_t payload = 16 * 2 * 256 * 4 * 128;

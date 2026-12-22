@@ -205,6 +205,8 @@ struct Model : std::enable_shared_from_this<Model>, LeakChecked<Model>, External
                                             OrtSessionOptions* session_options, bool is_session_recreation = false);
 
   bool IsPruned() const;
+  bool RequestedPagedHostViews() const { return requested_paged_host_views_; }
+  bool HasCertifiedPagedHostViews() const { return certified_paged_host_views_; }
 
   std::unique_ptr<Config> config_;
   std::unique_ptr<OrtSessionOptions> session_options_;
@@ -268,6 +270,10 @@ struct Model : std::enable_shared_from_this<Model>, LeakChecked<Model>, External
   // The `session.kv_cache.layer_format.*` entries GenAI generated (not supplied by the config) for layers matched only
   // by an override's `kind` rule, with their generated values. See ValidateEffectiveKvCacheLayouts.
   std::unordered_map<std::string, std::string> kv_cache_kind_only_layer_entries_;
+
+ private:
+  bool requested_paged_host_views_{};
+  bool certified_paged_host_views_{};
 };
 
 }  // namespace Generators
