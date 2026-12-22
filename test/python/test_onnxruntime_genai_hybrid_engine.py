@@ -181,6 +181,78 @@ def test_amdgpu_dflash2_numeric_profile_wrap_matches_target_only(amdgpu_dflash2_
     assert tokens == reference
 
 
+@pytest.fixture
+def ubtree_cuda_package(monkeypatch):
+    model_dir = os.environ.get("ORTGENAI_UBTREE_CUDA_MODEL")
+    if not model_dir:
+        pytest.skip("Set ORTGENAI_UBTREE_CUDA_MODEL to a Qwen3.8-27B INT4 UBTree package.")
+    if not og.is_cuda_available():
+        pytest.fail("ORTGENAI_UBTREE_CUDA_MODEL requires the CUDA plugin EP.")
+    config = json.loads((Path(model_dir) / "genai_config.json").read_text(encoding="utf-8"))
+    model = config["model"]
+    assert model.get("ubtree", model.get("dflash2", {})).get("tree_budget", 0) > 0, model_dir
+    monkeypatch.setenv("ORTGENAI_ENABLE_RUNTIME_PROFILE", "none")
+    return model_dir
+
+
+def _run_ubtree_cuda(model_dir, capture, batch_size, drafting):
+    config = og.Config(model_dir)
+    config.clear_providers()
+    config.append_provider("cuda")
+    config.set_provider_option("cuda", "enable_cuda_graph", "1" if capture else "0")
+    overlay = {"engine": {"dynamic_batching": {"max_batch_size": batch_size, "prefix_caching": False}}}
+    if not drafting:
+        overlay["model"] = {"dflash2": {"filename": ""}}
+    config.overlay(json.dumps(overlay))
+    model = og.Model(config)
+    tokenizer = og.Tokenizer(model)
+    prompts = [
+        "A small fact appears in this line. " * 600
+        + "\nComplete the Python function to return the sum of two numbers:\n\ndef add(a, b):"
+    ]
+    prompts.extend(
+        ["Explain the water cycle.", "Write a short story about a lighthouse.", "Describe how a bicycle works."][
+            : batch_size - 1
+        ]
+    )
+    engine = og.Engine(model)
+    max_new_tokens = 64
+    sinks = {}
+    ordered_sinks = []
+    for prompt in prompts:
+        ids = tokenizer.encode(prompt)
+        options = og.RequestOptions()
+        options.set_max_session_tokens(len(ids) + max_new_tokens)
+        request = engine.create_request(options=options)
+        sink = _Sink()
+        sinks[request] = sink
+        turn = og.TurnOptions(request)
+        turn.set_do_sample(False)
+        turn.set_max_generated_tokens(max_new_tokens)
+        request.begin_turn(np.asarray(ids, dtype=np.int32), turn)
+        ordered_sinks.append(sink)
+    _run(engine, sinks, max_steps=1024, event_capacity=batch_size * max_new_tokens)
+    stats = engine.get_speculative_stats()
+    assert stats["dflash2_failures"] == stats["dflash2_disables"] == 0
+    assert bool(stats["rounds"]) == drafting, stats
+    return [sink.tokens for sink in ordered_sinks]
+
+
+@pytest.mark.parametrize("capture", [False, True], ids=["eager", "captured"])
+@pytest.mark.parametrize("batch_size", [1, 4])
+def test_ubtree_cuda_long_prompt_matches_target_only(ubtree_cuda_package, capture, batch_size):
+    reference = _run_ubtree_cuda(ubtree_cuda_package, capture, batch_size, drafting=False)
+    drafted = _run_ubtree_cuda(ubtree_cuda_package, capture, batch_size, drafting=True)
+    assert len(reference[0]) == 64, "the long target-only prompt did not exercise all 64 tokens"
+    for request, (expected, actual) in enumerate(zip(reference, drafted, strict=True)):
+        for index in range(max(len(expected), len(actual))):
+            target = expected[index] if index < len(expected) else "<end>"
+            tree = actual[index] if index < len(actual) else "<end>"
+            assert target == tree, (
+                f"request {request}, generated token {index + 1}: target-only={target}, UBTree={tree}"
+            )
+
+
 def _request(engine, prompt, max_new_tokens, sinks):
     request_options = og.RequestOptions()
     request_options.set_max_session_tokens(len(prompt) + max_new_tokens)
@@ -191,9 +263,9 @@ def _request(engine, prompt, max_new_tokens, sinks):
     return request, sink
 
 
-def _run(engine, sinks):
+def _run(engine, sinks, *, max_steps=100, event_capacity=8):
     steps = 0
-    event_buffer = engine.create_event_buffer(8)
+    event_buffer = engine.create_event_buffer(event_capacity)
     while engine.has_pending_requests():
         for event in engine.run(event_buffer):
             assert not event.flags & og.EngineEventFlags.FAILED, event.error_code
@@ -204,7 +276,7 @@ def _run(engine, sinks):
                 sink.cached_prompt_tokens = event.usage.cached_prompt_tokens
                 event.request.close()
         steps += 1
-        assert steps < 100
+        assert steps < max_steps
 
 
 def test_fixture_declares_sparse_paged_and_fixed_groups():

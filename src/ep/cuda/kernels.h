@@ -4,33 +4,18 @@
 #pragma once
 
 #include "cuda_kernel_constants.h"
+#include "state_update_replay_desc.h"
 
 namespace Generators {
 
 namespace cuda {
 
-struct StateUpdateReplayDescGpu {
-  const void* source_state;
-  void* destination_state;
-  const void* value;
-  const float* decay;
-  const float* key;
-  const float* delta;
-  const void* source_aux_state;
-  void* destination_aux_state;
-  const int32_t* source_lengths;
-  int32_t* destination_lengths;
-  uint64_t channel_count;
-  uint64_t state_width;
-  uint64_t key_width;
-  uint64_t key_head_count;
-  uint64_t state_capacity;
-  uint64_t aux_capacity;
-  uint32_t capacity;
-  uint32_t kept_count;
-  uint32_t element_size;
-  uint32_t compress_ratio;
-  uint32_t kind;
+struct TableRowCompactionDescGpu {
+  void* base;
+  uint64_t row_bytes;
+  uint32_t pair_count;
+  uint32_t dst_rows[32];
+  uint32_t src_rows[32];
 };
 
 template <typename T>
@@ -102,6 +87,8 @@ constexpr int kMaxFastReplayKeyWidth = 256;
 void LaunchReplayStateUpdates(const StateUpdateReplayDescGpu* descs, int fast_count, int generic_count,
                               int fast_blocks_per_descriptor, cudaStream_t stream);
 int ReplayGatedDeltaNetBlocks(int heads, int value_width);
+void LaunchCompactTableRows(const TableRowCompactionDescGpu* descs, int count, int blocks_per_desc,
+                            cudaStream_t stream);
 
 // Small copies as kernels. On WDDM every switch between a copy-engine operation (cudaMemcpyAsync,
 // cudaMemsetAsync) and a kernel on the same stream costs tens of microseconds of device idle time,

@@ -150,11 +150,13 @@ struct ScheduledRequests {
   // used by the caller to tell a confirmed final draft apart from a replacement/bonus token when a
   // stop match or the turn/context limit ends verification on the request's last staged token. For a
   // greedy drafted request, greedy_tokens[i] is the target's argmax on the row after the accepted
-  // prefix (the correction or bonus token); it is -1 for every other request.
+  // prefix (the correction or bonus token); it is -1 for every other request. Sampled trees
+  // also record cumulative evaluated sibling counts at each output for stop truncation.
   std::vector<DeviceSpan<float>> SelectSampledRows(
       std::vector<DeviceSpan<float>>& verify_rows,
       std::vector<std::vector<int32_t>>& selected_tokens,
       std::vector<size_t>& confirmed_draft_counts,
+      std::vector<std::vector<size_t>>& sampled_tree_evaluated,
       std::vector<std::vector<std::mt19937>>& rng_checkpoints,
       std::vector<int32_t>& greedy_tokens);
 

@@ -141,11 +141,11 @@ def test_check_extra_options_normalizes_max_draft_tokens_to_an_int(monkeypatch):
     assert options["max_draft_tokens"] == 6
 
 
-@pytest.mark.parametrize("value", [0, -1, 17])
+@pytest.mark.parametrize("value", [0, -1, 32])
 def test_check_extra_options_rejects_out_of_range_max_draft_tokens(monkeypatch, value):
     # Validation happens here rather than in make_genai_config so a bad width fails before the
     # potentially long ONNX export writes partial output.
-    with pytest.raises(ValueError, match="max_draft_tokens must be an integer between 1 and 16"):
+    with pytest.raises(ValueError, match="max_draft_tokens must be an integer between 1 and 31"):
         _check_extra_options(monkeypatch, {"max_draft_tokens": value})
 
 
@@ -153,5 +153,5 @@ def test_check_extra_options_rejects_out_of_range_max_draft_tokens(monkeypatch, 
 def test_check_extra_options_rejects_non_integer_max_draft_tokens(monkeypatch, value):
     # The runtime parses this field as an integer, so truncating 6.5 to 6 would silently
     # export a width the caller never asked for.
-    with pytest.raises(ValueError, match="max_draft_tokens must be an integer between 1 and 16"):
+    with pytest.raises(ValueError, match="max_draft_tokens must be an integer between 1 and 31"):
         _check_extra_options(monkeypatch, {"max_draft_tokens": value})

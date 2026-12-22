@@ -364,11 +364,14 @@ struct FixedStateReservation::Storage {
   std::vector<size_t> capture_counts;
   std::vector<size_t> commit_step_tokens;
   std::vector<size_t> commit_kept_tokens;
+  std::vector<char> has_tree_indices;
+  std::vector<std::array<uint8_t, kMaxStateUpdateReplayIndices>> tree_accepted_indices;
   // Rows whose operators capture every step token and leave the accepted ones pending for the next
   // step instead of being replayed at commit.
   std::vector<char> deferred;
   std::shared_ptr<FixedStateReservationViews> views;
   bool captures_state_updates{};
+  bool tree_verify{};
   bool uses_direct_bindings{};
   uint8_t direct_active_bank{};
   size_t first_direct_slot{};
@@ -1068,14 +1071,14 @@ size_t FixedStateReservation::BindingLayoutKey() const {
   }
   // The compact state_update outputs are present in the bindings only on steps that capture them,
   // so the two binding sets must never share a graph.
-  const size_t state_updates = storage_->captures_state_updates ? 1 : 0;
+  const size_t state_updates = storage_->captures_state_updates ? (storage_->tree_verify ? 2 : 1) : 0;
   // Staged bindings always view the same pool-lifetime buffers, so only the direct case contributes
   // an address. Interleaving keeps both halves distinct.
   const size_t addresses =
       storage_->uses_direct_bindings
           ? 1 + storage_->first_direct_slot * 2 + storage_->direct_active_bank
           : 0;
-  return 1 + state_updates + addresses * 2;
+  return 1 + state_updates + addresses * 3;
 }
 
 void FixedStateReservation::CommitPrefix(size_t row, size_t step_tokens, size_t kept_tokens) {
@@ -1111,6 +1114,52 @@ void FixedStateReservation::CommitPrefix(size_t row, size_t step_tokens, size_t 
   storage_->target_tokens[row] -= rejected_tokens;
   storage_->commit_step_tokens[row] = step_tokens;
   storage_->commit_kept_tokens[row] = kept_tokens;
+}
+
+void FixedStateReservation::CommitTreePath(
+    size_t row, size_t step_tokens, std::span<const int32_t> accepted_nodes) {
+  if (!storage_ || !storage_->captures_state_updates) {
+    throw std::logic_error(
+        "Committing a tree path requires a reservation that captures compact state updates.");
+  }
+  if (state_ != FixedStateReservationState::Reserved) {
+    throw std::logic_error("Fixed state reservation is no longer accepting tree commits.");
+  }
+  if (row >= storage_->handles.size()) {
+    throw std::out_of_range("Fixed state tree commit row is out of range.");
+  }
+  const size_t kept_tokens = accepted_nodes.size();
+  if (kept_tokens == 0 || kept_tokens > kMaxStateUpdateReplayIndices || kept_tokens > step_tokens) {
+    throw std::runtime_error(
+        "Fixed state tree commit must keep between 1 and min(32, step_tokens) nodes.");
+  }
+  const size_t capture_count = storage_->capture_counts[row];
+  if (capture_count < step_tokens) {
+    throw std::runtime_error(
+        "Fixed state tree commit requires capture_count >= step_tokens.");
+  }
+  if (storage_->commit_kept_tokens[row] != 0) {
+    throw std::logic_error("Fixed state commit is already set for this row.");
+  }
+  std::array<uint8_t, kMaxStateUpdateReplayIndices> indices{};
+  for (size_t i = 0; i < kept_tokens; ++i) {
+    const int32_t node = accepted_nodes[i];
+    if (node < 0 || static_cast<size_t>(node) >= step_tokens || node > 255 ||
+        (i > 0 && node <= accepted_nodes[i - 1])) {
+      throw std::runtime_error("Fixed state tree commit received invalid accepted_nodes.");
+    }
+    indices[i] = static_cast<uint8_t>(node);
+  }
+  const auto rejected_tokens = static_cast<uint64_t>(step_tokens - kept_tokens);
+  if (rejected_tokens > storage_->target_tokens[row]) {
+    throw std::runtime_error(
+        "Fixed state tree commit rejects more tokens than the row's step planned.");
+  }
+  storage_->target_tokens[row] -= rejected_tokens;
+  storage_->commit_step_tokens[row] = step_tokens;
+  storage_->commit_kept_tokens[row] = kept_tokens;
+  storage_->has_tree_indices[row] = 1;
+  storage_->tree_accepted_indices[row] = indices;
 }
 
 void FixedStateReservation::ValidateCommit() const {
@@ -1178,6 +1227,21 @@ void FixedStateReservation::Discard() {
   // shared indexer keys may contain appended data, but the uncommitted lengths keep it invisible.
   // Nothing has to be undone, and only provisional slots are returned to the pool.
   pool_->Discard(*this);
+}
+
+size_t FixedStatePool::MaxReplayDescriptorsPerRequest(const Model& model) {
+  const auto& decoder = model.config_->model.decoder;
+  const ModelStateManifest manifest{decoder};
+  size_t count = 0;
+  for (const auto& group : manifest.StateGroups()) {
+    if (!group.state_update || !group.state_update->enabled) continue;
+    const size_t bindings = group.kind == StateGroupKind::FixedIndexer
+                                ? 1  // One combined replay descriptor for all indexer state.
+                                : FixedStateTemplates(decoder, group.kind).size();
+    count = CheckedAdd(count, CheckedMultiply(bindings, group.layer_ids.size(), "replay descriptors"),
+                       "replay descriptors");
+  }
+  return count;
 }
 
 size_t FixedStatePool::StateBankBytes(const Model& model, size_t capacity) {
@@ -1697,6 +1761,18 @@ size_t FixedStatePool::StateUpdateCapacity() const {
   return SupportsStateUpdates() ? impl_->state_update_capacity : 0;
 }
 
+bool FixedStatePool::SupportsTreeReplay() const {
+  if (!SupportsStateUpdates()) {
+    return false;
+  }
+  using Kind = Config::Model::Decoder::StateUpdateKind;
+  return std::all_of(impl_->tensors.begin(), impl_->tensors.end(), [](const Impl::TensorSpec& spec) {
+    return spec.kind != StateGroupKind::FixedPle && spec.kind != StateGroupKind::FixedIndexer &&
+           (spec.state_update_kind == Kind::CausalConv ||
+            (spec.state_update_kind == Kind::GatedDeltaNet && spec.state_update_transitions_per_token == 1));
+  });
+}
+
 size_t FixedStatePool::PrefixCheckpointCapacity() const {
   return impl_->prefix_checkpoints.size();
 }
@@ -2007,7 +2083,10 @@ FixedStateReservation FixedStatePool::Reserve(
   // banks. A deferred row captures every token of a one-step speculative verify (the drafts plus the
   // bonus token) and leaves the accepted prefix pending for its next step instead of replaying it.
   std::vector<char> deferred_rows(plan.size(), 0);
-  if (impl_->pending_enabled && direct_layout && capture_state_updates) {
+  const bool any_tree_verify = std::any_of(
+      requests.begin(), requests.end(),
+      [](const FixedStateReservationRequest& r) { return r.tree_verify; });
+  if (impl_->pending_enabled && direct_layout && capture_state_updates && !any_tree_verify) {
     for (size_t row = 0; row < plan.size(); ++row) {
       const size_t draft_count = requests[row].capture_count;
       const auto& slot = impl_->slots[plan[row].slot_index];
@@ -2110,8 +2189,11 @@ FixedStateReservation FixedStatePool::Reserve(
   storage->capture_counts.resize(requests.size());
   storage->commit_step_tokens.assign(requests.size(), 0);
   storage->commit_kept_tokens.assign(requests.size(), 0);
+  storage->has_tree_indices.assign(requests.size(), 0);
+  storage->tree_accepted_indices.assign(requests.size(), {});
   storage->deferred = deferred_rows;
   storage->captures_state_updates = capture_state_updates;
+  storage->tree_verify = any_tree_verify;
 
   const size_t batch_rows = requests.size();
   storage->uses_direct_bindings = direct_layout;
@@ -2137,7 +2219,7 @@ FixedStateReservation FixedStatePool::Reserve(
   auto& views = *storage->views;
   if (views.state_update_active) {
     views.state_update_active->GetTensorMutableData<int32_t>()[0] =
-        capture_state_updates ? 1 : 0;
+        capture_state_updates ? (any_tree_verify ? 2 : 1) : 0;
   }
 
   for (size_t row = 0; row < plan.size(); ++row) {
@@ -2436,7 +2518,8 @@ void FixedStatePool::PrepareCommit(FixedStateReservation& reservation) {
         const auto& slot = impl_->slots[storage.handles[row].slot];
         const uint8_t inactive_bank = slot.active_bank ^ 1u;
         const size_t kept_tokens = storage.commit_kept_tokens[row];
-        if (kept_tokens == 0 || kept_tokens == storage.commit_step_tokens[row]) {
+        if (!storage.has_tree_indices[row] &&
+            (kept_tokens == 0 || kept_tokens == storage.commit_step_tokens[row])) {
           if (!storage.uses_direct_bindings) {
             impl_->StageRowIntoInactiveBank(
                 spec, storage.handles[row].slot, inactive_bank, row, staged);
@@ -2536,6 +2619,8 @@ void FixedStatePool::PrepareCommit(FixedStateReservation& reservation) {
             static_cast<uint64_t>(spec.state_update_state_capacity),
             static_cast<uint64_t>(indexer_buffer_spec ? indexer_buffer_spec->session_shape[1] : 0),
             static_cast<uint32_t>(spec.state_update_compress_ratio),
+            static_cast<uint8_t>(storage.has_tree_indices[row] ? 1 : 0),
+            storage.tree_accepted_indices[row],
         });
       }
     }

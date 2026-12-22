@@ -870,6 +870,28 @@ TEST(VarlenDecoderIOTest, GraphIdsNeverCollideAcrossLiveAllocators) {
   EXPECT_NE(first.Id(*key), second.Id(*key));
 }
 
+TEST(VarlenDecoderIOTest, GraphWarmupIsTrackedPerAnnotationNotPerVerifyWidth) {
+  GraphAnnotationIds ids;
+  Config::SessionOptions options;
+  EXPECT_EQ(GraphTimingWarmupRuns(options), 3u);
+  options.config_entries.emplace_back("ep.cuda.min_num_runs_before_cuda_graph_capture", "4");
+  ASSERT_EQ(GraphTimingWarmupRuns(options), 5u);
+  ids.SetTimingWarmupRuns(GraphTimingWarmupRuns(options));
+  const auto first = *DecodeGraphKey(1, 5, 8, 0);
+  const auto second = *DecodeGraphKey(1, 5, 16, 0);
+  auto* a = ids.GetOrAssign(first);
+  ASSERT_NE(a, nullptr);
+  EXPECT_EQ(ids.GetOrAssign(first), a);
+  for (size_t run = 0; run < 5; ++run) EXPECT_TRUE(a->NoteSuccessfulRun());
+  EXPECT_FALSE(a->NoteSuccessfulRun());
+  auto* b = ids.GetOrAssign(second);
+  ASSERT_NE(b, nullptr);
+  EXPECT_NE(a->id, b->id);
+  for (size_t run = 0; run < 5; ++run) EXPECT_TRUE(b->NoteSuccessfulRun());
+  EXPECT_FALSE(a->NoteSuccessfulRun());
+  EXPECT_FALSE(b->NoteSuccessfulRun());
+}
+
 TEST(VarlenDecoderIOTest, GraphIdsAreNotReusedAfterAnAllocatorIsDestroyed) {
   // Destroying an Engine and building another over the same Model must not hand the new decoder an
   // id whose graph the session may still hold.
@@ -969,6 +991,55 @@ TEST(VarlenDecoderIOTest, RejectsGraphBoundsOutsideInt32Range) {
 
   EXPECT_THROW(GetAttentionMetadataForGraph(/*max_query_len=*/1, overflowing_columns, /*block_size=*/128),
                std::runtime_error);
+}
+
+TEST(VarlenDecoderIOTest, RejectsDraftTreeWhenTargetLacksTreeParentIds) {
+  auto base_model = LoadSyntheticPagedPerTokenModel();
+  auto model = std::dynamic_pointer_cast<DecoderOnly_Model>(base_model);
+  ASSERT_NE(model, nullptr);
+  ASSERT_FALSE(model->session_info_.HasInput(model->config_->model.decoder.inputs.tree_parent_ids));
+
+  auto engine = MakeDoublesEngine(base_model, /*capacity=*/4, EosToken(*base_model) == 5 ? 6 : 5);
+  engine.cache->SetMaxDraftTokensPerStep(3);
+  auto request = CreateRequestWithPrompt(engine.engine, std::array<int32_t, 2>{2, 3});
+  ASSERT_EQ(RunOne(*engine.engine).request, request);
+
+  auto cache = std::make_shared<RecordingCacheManager>(base_model, /*capacity=*/4);
+  cache->Allocate({request});
+
+  const std::array<int32_t, 2> drafts{11, 12};
+  const std::array<int32_t, 3> parents{-1, 0, 0};
+  const std::array<int32_t, 3> depths{0, 1, 1};
+  request->SetDraftTree(drafts, parents, depths);
+  const int64_t seq_before = request->CurrentSequenceLength();
+  request->AppendDraftsForTransaction(2);
+
+  StepPlan plan;
+  RequestStepPlan entry;
+  entry.request = request;
+  entry.request_id = request.get();
+  entry.sequence_length_before = seq_before;
+  entry.unprocessed_token_count = 3;
+  entry.draft_token_count = 2;
+  entry.packed_token_offset = 0;
+  entry.logits_row_index = 2;
+  entry.target_cache_slots = static_cast<size_t>(request->ProcessedSequenceLength()) + 3;
+  plan.token_count = 3;
+  plan.requests.push_back(entry);
+
+  ScheduledRequests scheduled{plan, base_model, nullptr, nullptr};
+  ExecutionContext context{&plan};
+  EXPECT_THROW(
+      {
+        try {
+          VarlenDecoderIO io(model, scheduled, cache, &context);
+        } catch (const std::runtime_error& error) {
+          EXPECT_NE(std::string{error.what()}.find("tree_parent_ids"), std::string::npos)
+              << error.what();
+          throw;
+        }
+      },
+      std::runtime_error);
 }
 
 }  // namespace

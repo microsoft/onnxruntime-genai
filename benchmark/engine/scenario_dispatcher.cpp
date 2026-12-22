@@ -56,6 +56,9 @@ std::vector<ScenarioConfig> ParseScenarioConfigs(const nlohmann::json& root) {
       if (e.contains("prompt_length_k")) {
         config.prompt_length_k = e.at("prompt_length_k").get<int>();
       }
+      if (e.contains("alternate_prompt_length_k")) {
+        config.alternate_prompt_length_k = e.at("alternate_prompt_length_k").get<int>();
+      }
       config.model_path = e.value("model_path", std::string{});
       config.execution_provider = e.value("execution_provider", config.execution_provider);
       config.execution_provider_library = e.value("execution_provider_library", std::string{});

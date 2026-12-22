@@ -47,6 +47,7 @@ struct ExecutionContext {
   size_t extra_binding_layout_key{};
   std::unique_ptr<OrtRunOptions> run_options;
   size_t block_table_columns{};
+  bool target_graph_warmup{};
 };
 
 }  // namespace Generators
