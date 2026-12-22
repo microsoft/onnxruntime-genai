@@ -7,7 +7,7 @@
 //
 // p_device_ is the device address returned by the ORT allocator. The host never
 // dereferences it; tensors may bind it at a byte offset. All copies go through
-// ORT's CopyTensors. Offset copies fall back to CPU staging via CopyThroughCpu.
+// ORT's CopyTensors. GpuMemory::CopyFrom stages partial copies through the CPU.
 
 #include "generator/generators.h"
 #include "config_utils.h"
@@ -351,6 +351,15 @@ struct InterfaceImpl : DeviceInterface {
   // every state tensor with a blocking copy on each step.
   bool SupportsOffsetTensorViews() const override { return true; }
 
+  // With offset tensor views, ORT can copy just the requested rows synchronously.
+  void CopyDeviceToHost(void* host, const void* device, size_t bytes) override {
+    CopyBytes(host, device, bytes, /*to_device=*/false);
+  }
+
+  void CopyHostToDevice(void* device, const void* host, size_t bytes) override {
+    CopyBytes(device, host, bytes, /*to_device=*/true);
+  }
+
  private:
   void RunStateReplay(OrtSession& session, const StateUpdateReplayDesc& descriptor) {
     if (descriptor.element_size != sizeof(float) || descriptor.channel_count == 0 ||
@@ -449,6 +458,20 @@ struct InterfaceImpl : DeviceInterface {
     binding->BindInput("metadata", *metadata_tensor);
     binding->BindOutput("replayed_state", *destination_tensor);
     session.Run(nullptr, *binding);
+  }
+
+  void CopyBytes(void* dst, const void* src, size_t bytes, bool to_device) {
+    if (!ort_memory_info_)
+      throw std::runtime_error("AMDGPU allocator not initialized");
+    if (bytes == 0) return;
+    const int64_t shape[] = {static_cast<int64_t>(bytes)};
+    auto cpu_mem_info = OrtMemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeDefault);
+    const auto& src_info = to_device ? *cpu_mem_info : *ort_memory_info_;
+    const auto& dst_info = to_device ? *ort_memory_info_ : *cpu_mem_info;
+    auto src_tensor = OrtValue::CreateTensor(src_info, const_cast<void*>(src), bytes, shape,
+                                             ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8);
+    auto dst_tensor = OrtValue::CreateTensor(dst_info, dst, bytes, shape, ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8);
+    GetOrtEnv().CopyTensors({src_tensor.get()}, {dst_tensor.get()});
   }
 
   std::mutex replay_mutex_;

@@ -47,6 +47,14 @@ void DefaultInputIDs::Add() {
   }
 }
 
+void DefaultInputIDs::RestoreSequenceLengths(DeviceSpan<int32_t> tokens) {
+  if (!current_sequence_length_ || !past_sequence_length_) return;
+  const auto valid = InferPrefillValidTokenRangeFromPadId(model_, tokens);
+  const auto length = static_cast<int32_t>(valid.size());
+  *current_sequence_length_->GetTensorMutableData<int32_t>() = length;
+  *past_sequence_length_->GetTensorMutableData<int32_t>() = length - 1;
+}
+
 void DefaultInputIDs::Update(DeviceSpan<int32_t> new_tokens,
                              std::optional<ValidTokenRange> valid_token_range) {
   const auto get_unpadded_sequence_length = [](std::span<const int32_t> input_ids, int32_t pad_token_id) {
