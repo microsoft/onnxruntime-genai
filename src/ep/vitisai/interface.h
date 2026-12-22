@@ -4,6 +4,7 @@
 
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -20,6 +21,17 @@ struct VitisAIInterface : DeviceInterface {
   // Appends the Vitis AI EP in RyzenAI mode on the NPUs these provider options select; the first such session makes
   // the RMM allocator. Returns false, appending nothing, if no Vitis AI NPU device is registered.
   virtual bool SetupProvider(OrtSessionOptions&, const Config::ProviderOptions&) = 0;
+
+  // Counts the models on this device. Model's constructor adds one as its last step, so a failed load adds none, and
+  // its destructor removes it.
+  virtual void AddModel() = 0;
+  virtual void RemoveModel() = 0;
+
+  // Called before the EP library registered under this name is unregistered. If the RMM allocator and its session come
+  // from that library, releases them: ONNX Runtime requires every session on a library to be gone first, and the next
+  // RyzenAI-mode session makes them again. Throws, releasing nothing, while a model on this device or a tensor in their
+  // memory is alive.
+  virtual void PrepareToUnregister(std::string_view registration_name) = 0;
 };
 
 // Creates a fresh Vitis AI DeviceInterface instance. Ownership is taken by OrtGlobals.

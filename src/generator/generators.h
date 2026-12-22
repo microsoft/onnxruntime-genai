@@ -82,6 +82,9 @@ using TokenSequences = std::vector<std::vector<int32_t>>;
 std::string to_string(DeviceType device_type);
 DeviceInterface* GetDeviceInterface(DeviceType type);
 bool SupportsContinuousDecoding(DeviceType device_type) noexcept;
+// Called by OgaUnregisterExecutionProviderLibrary before ONNX Runtime unregisters the library: releases what GenAI
+// keeps from it, or throws, leaving it registered, while that is still in use.
+void PrepareToUnregisterExecutionProviderLibrary(const char* registration_name);
 
 struct GeneratorParams : std::enable_shared_from_this<GeneratorParams>, LeakChecked<GeneratorParams>, ExternalRefCounted<GeneratorParams> {
   GeneratorParams(const Config& config);  // This constructor is only used for internal generator benchmarks
@@ -252,6 +255,9 @@ struct OrtGlobals {
   // OrtGlobals instance (in-process EPs) or by a genai add-on library it holds (CUDA), so every
   // interface is rebuilt on re-initialization after a shutdown. Thread-safe.
   DeviceInterface* GetDeviceInterface(DeviceType type);
+
+  // The DeviceInterface for a device type if one was made, else null; never makes one. Thread-safe.
+  DeviceInterface* FindDeviceInterface(DeviceType type);
 
   struct Allocator {
     // Field order matters here. The OrtAllocator returned by OrtApi::CreateAllocator (called via

@@ -159,7 +159,8 @@ endif()
 # each runs in its own process.
 add_test(NAME UnitTests COMMAND unit_tests --gtest_filter=-VitisAIDeviceTests.*)
 foreach(vitisai_device_test ConcurrentFirstLoads LaterLoadOnAnotherNpuIsRejected LoadRetriesFindingTheEpLibrary
-                            MarianRejectsCpuEncoderWithRyzenAIModeDecoder)
+                            MarianRejectsCpuEncoderWithRyzenAIModeDecoder UnregisterAfterModelDestroyed
+                            UnregisterAfterFailedLoad UnregisterWhileModelLoadedIsRefused)
   add_test(NAME VitisAIDeviceTests.${vitisai_device_test}
            COMMAND unit_tests --gtest_filter=VitisAIDeviceTests.${vitisai_device_test})
 endforeach()

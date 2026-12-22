@@ -483,6 +483,18 @@ DeviceInterface* GetDeviceInterface(DeviceType type) {
   return GetOrtGlobals()->GetDeviceInterface(type);
 }
 
+DeviceInterface* OrtGlobals::FindDeviceInterface(DeviceType type) {
+  std::scoped_lock lock{device_interfaces_mutex_};
+  const auto it = device_interfaces_.find(type);
+  return it != device_interfaces_.end() ? it->second : nullptr;
+}
+
+void PrepareToUnregisterExecutionProviderLibrary(const char* registration_name) {
+  // The VitisAI device keeps a session on the Vitis AI EP library for its RMM allocator.
+  if (auto* vitisai = GetOrtGlobals()->FindDeviceInterface(DeviceType::VitisAI))
+    static_cast<VitisAIInterface*>(vitisai)->PrepareToUnregister(registration_name);
+}
+
 GeneratorParams::GeneratorParams(const Config& config)
     : config{config},
       p_device{GetDeviceInterface(DeviceType::CPU)} {

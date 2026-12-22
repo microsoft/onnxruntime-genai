@@ -1892,6 +1892,9 @@ OGA_EXPORT void OGA_API_CALL OgaRegisterExecutionProviderLibrary(const char* reg
  * \brief Unregisters an execution provider library with ONNXRuntime API.
  * \param registration_name name for registration.
  *
+ * GenAI first releases what it keeps from the library. For the Vitis AI EP in RyzenAI mode (provider option
+ * enable_rmm=1) that is the RMM allocator and its session. While a model in RyzenAI mode, or a tensor in its memory,
+ * is still alive, this throws instead and the library stays registered: destroy them, then unregister it again.
  */
 OGA_EXPORT void OGA_API_CALL OgaUnregisterExecutionProviderLibrary(const char* registration_name);
 

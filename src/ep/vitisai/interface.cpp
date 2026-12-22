@@ -8,6 +8,7 @@
 #include "models/io/kv_cache.h"
 #include "models/session_options.h"
 #include "interface.h"
+#include <atomic>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -32,9 +33,12 @@ static constexpr auto ep_filename_ = "libonnxruntime_vitisai_ep.so";
 
 // RMM memory from the RyzenAI-mode allocator (host accessible), or memory this buffer wraps without owning it.
 struct Memory : DeviceBuffer {
-  Memory(size_t size, Ort::Allocator& allocator) : allocator_{&allocator} {
+  // live counts the RMM allocations that are out, so the allocator is never released under one.
+  Memory(size_t size, Ort::Allocator& allocator, std::atomic<size_t>& live) : allocator_{&allocator}, live_{&live} {
     size_in_bytes_ = size;
     p_cpu_ = p_device_ = static_cast<uint8_t*>(allocator_->Alloc(size_in_bytes_));
+    if (p_device_)
+      ++*live_;
   }
 
   Memory(void* p, size_t size) {
@@ -43,8 +47,10 @@ struct Memory : DeviceBuffer {
   }
 
   ~Memory() override {
-    if (allocator_)
+    if (allocator_ && p_device_) {
       allocator_->Free(p_device_);
+      --*live_;
+    }
   }
 
   const char* GetType() const override { return "VitisAI"; }
@@ -62,19 +68,29 @@ struct Memory : DeviceBuffer {
   }
 
   Ort::Allocator* allocator_{};  // Owns p_device_; null if this buffer wraps memory it does not own.
+  std::atomic<size_t>* live_{};  // The interface's count of RMM allocations out; set with allocator_.
 };
 
 // The RMM allocator with its tensors labeled CPU memory, as on the RyzenAI device. Labeled NPU, any output bound to
 // one (present KV) would be written by ONNX Runtime to a temporary and copied over it after the run, undoing the EP's
-// in-place KV-cache update.
+// in-place KV-cache update. Counts its allocations in live, as Memory does.
 struct CpuLabeledAllocator : OrtAllocator {
-  explicit CpuLabeledAllocator(Ort::Allocator& rmm_allocator) : OrtAllocator{}, rmm_allocator_{rmm_allocator} {
+  CpuLabeledAllocator(Ort::Allocator& rmm_allocator, std::atomic<size_t>& live)
+      : OrtAllocator{}, rmm_allocator_{rmm_allocator}, live_{live} {
     version = ORT_API_VERSION;
     OrtAllocator::Alloc = [](OrtAllocator* this_, size_t size) {
-      return static_cast<CpuLabeledAllocator*>(this_)->rmm_allocator_.Alloc(size);
+      auto& self = *static_cast<CpuLabeledAllocator*>(this_);
+      void* p = self.rmm_allocator_.Alloc(size);
+      if (p)
+        ++self.live_;
+      return p;
     };
     OrtAllocator::Free = [](OrtAllocator* this_, void* p) {
-      static_cast<CpuLabeledAllocator*>(this_)->rmm_allocator_.Free(p);
+      auto& self = *static_cast<CpuLabeledAllocator*>(this_);
+      if (!p)
+        return;
+      self.rmm_allocator_.Free(p);
+      --self.live_;
     };
     OrtAllocator::Info = [](const OrtAllocator* this_) -> const OrtMemoryInfo* {
       return static_cast<const CpuLabeledAllocator*>(this_)->info_.get();
@@ -82,6 +98,7 @@ struct CpuLabeledAllocator : OrtAllocator {
   }
 
   Ort::Allocator& rmm_allocator_;
+  std::atomic<size_t>& live_;
   std::unique_ptr<OrtMemoryInfo> info_{OrtMemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeDefault)};
 };
 
@@ -150,7 +167,7 @@ struct Interface : VitisAIInterface {
   std::shared_ptr<DeviceBuffer> AllocateBase(size_t size) override {
     if (!allocator_)
       throw std::runtime_error{"VitisAI: no RyzenAI-mode session is set up"};
-    return std::make_shared<Memory>(size, *allocator_);
+    return std::make_shared<Memory>(size, *allocator_, live_allocations_);
   }
 
   std::shared_ptr<DeviceBuffer> WrapMemoryBase(void* p, size_t size) override {
@@ -169,7 +186,40 @@ struct Interface : VitisAIInterface {
 
   void Synchronize() override {}
 
+  void AddModel() override {
+    std::scoped_lock lock{mutex_};
+    ++live_models_;
+  }
+
+  void RemoveModel() override {
+    std::scoped_lock lock{mutex_};
+    if (live_models_ > 0)
+      --live_models_;
+  }
+
+  void PrepareToUnregister(std::string_view registration_name) override {
+    std::scoped_lock lock{mutex_};
+    // The allocator's NPUs report the name their library was registered under: the Vitis AI EP takes it as its EP name.
+    if (!allocator_ || registration_name != allocator_devices_.front()->Name())
+      return;
+    if (live_models_ > 0 || live_allocations_ > 0)
+      throw std::runtime_error{"VitisAI: the execution provider library \"" + std::string{registration_name} +
+                               "\" is still in use by RyzenAI-mode models or their tensors, so it stays registered. "
+                               "Destroy them, then unregister it."};
+    ReleaseAllocator();
+  }
+
  private:
+  // Releases the RMM allocator and then the session that owns it, while their library is still loaded, and forgets the
+  // NPUs, so the next RyzenAI-mode session makes them again. Callers hold mutex_.
+  void ReleaseAllocator() {
+    cpu_labeled_allocator_.reset();
+    allocator_.reset();
+    allocator_session_.reset();
+    allocator_devices_.clear();
+    allocator_device_id_ = 0;
+  }
+
   // The registered Vitis AI NPU devices, whether the host or genai registered the EP library. With none, first registers
   // the library if genai finds it. This runs for every RyzenAI-mode session, so a load that found no device does not
   // keep a later one from finding it. Callers hold mutex_.
@@ -308,7 +358,7 @@ struct Interface : VitisAIInterface {
     auto allocator = Ort::Allocator::Create(*session, *memory_info);
     if (!allocator)
       throw std::runtime_error{"VitisAI: failed to create the RMM allocator"};
-    auto cpu_labeled_allocator = std::make_unique<CpuLabeledAllocator>(*allocator);
+    auto cpu_labeled_allocator = std::make_unique<CpuLabeledAllocator>(*allocator, live_allocations_);
     auto allocator_devices = devices;
 
     // Stored only once everything above succeeded, so a failure leaves nothing behind and the next session retries.
@@ -330,6 +380,8 @@ struct Interface : VitisAIInterface {
   std::unique_ptr<Ort::Allocator> allocator_;          // The EP's RMM allocator.
   // What GetAllocator() returns: allocator_, with its tensors labeled CPU memory.
   std::unique_ptr<CpuLabeledAllocator> cpu_labeled_allocator_;
+  int live_models_{};                       // Models on this device (AddModel, RemoveModel), under mutex_.
+  std::atomic<size_t> live_allocations_{};  // RMM allocations out, through Memory or cpu_labeled_allocator_.
 };
 
 }  // namespace VitisAI
