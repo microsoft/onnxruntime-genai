@@ -168,7 +168,7 @@ Each config is a list of scenario entries:
 | `prompt_length_k` | RULER prompt length in thousands of tokens; active decode length for `mixed_workload`. Required by scenarios that use it and rejected by `capacity_pressure`, which has a fixed prompt profile. |
 | `alternate_prompt_length_k` | Optional `long_prefill` mode for adaptive DFlash2. Set `prompt_length_k` to 4 and the alternate to 32, 64, or 128. Requires an even `measured_runs` and at least nine generated tokens. |
 | `model_path` | Folder containing the ONNX model and `genai_config.json`. |
-| `execution_provider` | e.g. `cuda`. |
+| `execution_provider` | e.g. `cuda` or `amdgpu`. `amdgpu` is built in and needs no `execution_provider_library`; its backend and provider options come from the model's `genai_config.json`. |
 | `execution_provider_library` | Path to the provider plugin. Required for `cuda`, registered once per process. |
 | `generation_tokens` | Tokens generated per request. |
 | `force_fixed_generation_length` | For `decode_baseline`, request exactly `generation_tokens`, suppressing early EOS. Defaults to false; requires a backend that supports minimum generated tokens. |

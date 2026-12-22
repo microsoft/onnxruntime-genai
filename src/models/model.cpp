@@ -45,6 +45,7 @@
 #include "runtime_profiles.h"
 #include "model_package.h"
 #include "gpt.h"
+#include "florence2.h"
 #include "decoder_only.h"
 #include "qwen4_graph.h"
 #include "speculative_decoding.h"
@@ -2009,6 +2010,8 @@ std::shared_ptr<Model> CreateModel(OrtEnv& ort_env, std::unique_ptr<Config> conf
   }
   if (config->model.type == "nemotron_bolt")
     return std::make_shared<NemotronBoltModel>(std::move(config), ort_env);
+  if (config->model.type == "florence2")
+    return std::make_shared<Florence2Model>(std::move(config), ort_env);
   if (config->model.draft)
     return std::make_shared<SpeculativeDecodingModel>(std::move(config), ort_env);
   if (!config->model.decoder.pipeline.empty() &&

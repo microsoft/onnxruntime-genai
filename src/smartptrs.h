@@ -304,9 +304,10 @@ struct TableRowCompactionDesc {
 // Version 31: Config::Model::Decoder::Inputs gained deferred state-update input names.
 // Version 32: Sequences gained encoder/decoder prompt boundary tracking, changing Search's layout.
 // Version 33: UBTree speculative tree support (StateUpdateReplayDesc accepted_indices, CompactTableRows, Config).
-// The preemption branch independently used versions 22-25 and 29-33 for different Config layouts.
-// Version 34: Combines the main ABI through version 33 with experimental Engine preemption's batching and profiles.
-inline constexpr uint32_t kDeviceInterfaceVersion = 34;
+// Version 34: State gained BindNamedInputs, changing its virtual layout.
+// The preemption branch independently used versions 22-25 and 29-34 for different Config layouts.
+// Version 35: Combines the main ABI through version 34 with experimental Engine preemption's batching and profiles.
+inline constexpr uint32_t kDeviceInterfaceVersion = 35;
 
 // Dedicated (device-local) memory of a GPU whose combined memory also counts shared system memory, such as a WDDM GPU
 // on Windows. available_bytes is unset when the device-local budget and usage could not be queried.

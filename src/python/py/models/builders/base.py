@@ -1811,6 +1811,10 @@ class Model:
 
         return bos_token_id, resolved_eos_token_id, pad_token_id
 
+    @classmethod
+    def load_tokenizer(cls, source, extra_options, **kwargs):
+        return AutoTokenizer.from_pretrained(source, trust_remote_code=extra_options.get("hf_remote", False), **kwargs)
+
     def save_processing(self, model_name_or_path, extra_kwargs, out_dir):
         tokenizer = AutoTokenizer.from_pretrained(
             model_name_or_path, token=self.hf_token, trust_remote_code=self.hf_remote, **extra_kwargs
@@ -2581,7 +2585,7 @@ class Model:
 
         node_name = name.replace("constants", "constant_nodes")
         self.make_node("Constant", inputs=[], outputs=[name], name=node_name, value=tensor)
-        self.make_value(name, onnx_dtype, shape=[])
+        self.make_value(name, onnx_dtype, shape=tensor.shape)
 
     def make_gather(self, name, inputs, dtype, shape, axis):
         output = f"{name}/output_0"

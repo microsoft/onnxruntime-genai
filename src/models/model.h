@@ -97,6 +97,9 @@ struct State {
   virtual void SetRunOption(const char* key, const char* value);
   void SetRunOptions(const Config::RunOptions& config_run_options);
   virtual void SetExtraInputs(const std::vector<ExtraInput>& extra_inputs) {}
+  // Return true when the state binds named inputs instead of using SetExtraInputs.
+  // On failure, do not retain pointers to the new inputs.
+  virtual bool BindNamedInputs(const Tensor*, const std::vector<ExtraInput>&) { return false; }
 
   // Generator::AppendTokens calls DiscardNextLogits before it runs the last generated token only to bring
   // the state up to date, and StartTurn before it runs the appended tokens. Default no-op.

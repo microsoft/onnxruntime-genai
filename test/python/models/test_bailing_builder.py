@@ -22,7 +22,7 @@ import torch
 from onnx.reference import ReferenceEvaluator
 from onnxruntime.capi._pybind_state import get_all_operator_schema
 from safetensors.torch import save_file
-from transformers import PretrainedConfig
+from transformers import AutoTokenizer, PretrainedConfig
 from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLVisionConfig
 from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLVisionModel
 
@@ -411,7 +411,7 @@ def test_ling_raw_configuration_preserves_nested_untied_embeddings(tmp_path, mon
         "mrope_section": [8, 12, 12],
     }
     (tmp_path / "config.json").write_text(json.dumps(config))
-    monkeypatch.setattr(builder.AutoTokenizer, "from_pretrained", Mock(return_value=Mock(get_vocab=dict)))
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", Mock(return_value=Mock(get_vocab=dict)))
     options = builder.parse_extra_options(
         str(tmp_path),
         "",
@@ -1090,7 +1090,7 @@ def test_config_failure_preserves_remote_code_policy(tmp_path, monkeypatch, trus
     load_config = Mock(side_effect=ValueError("custom configuration requires remote code"))
     tokenizer = Mock()
     monkeypatch.setattr(builder.AutoConfig, "from_pretrained", load_config)
-    monkeypatch.setattr(builder.AutoTokenizer, "from_pretrained", tokenizer)
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", tokenizer)
     monkeypatch.setattr(builder.LFM2AudioModel, "load_config", Mock(return_value=None))
     monkeypatch.setattr(builder.BailingVLModel, "load_config", Mock(return_value=None))
     options = {"hf_remote": trust}
@@ -1108,7 +1108,7 @@ def test_explicit_remote_code_opt_in_reaches_tokenizer(tmp_path, monkeypatch):
     monkeypatch.setattr(builder.AutoConfig, "from_pretrained", Mock(return_value=config))
     tokenizer = Mock(return_value=Mock(bos_token_id=1, eos_token_id=2, pad_token_id=0))
     tokenizer.return_value.get_vocab.return_value = {}
-    monkeypatch.setattr(builder.AutoTokenizer, "from_pretrained", tokenizer)
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", tokenizer)
 
     builder.get_hf_details("test/bailing", "", str(tmp_path), {"hf_remote": True})
 

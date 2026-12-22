@@ -74,6 +74,7 @@ from builders import (
     VideoChatFlashQwenModel,
     WhisperModel,
 )
+from builders.florence2 import Florence2Model
 from builders.non_generative import (
     configure_model_specific_export,
     prepare_model_specific_hf,
@@ -82,7 +83,7 @@ from builders.non_generative import (
 from builders.qwen3_5 import Qwen35Model, Qwen35MoEModel
 from loaders.resolver import resolve_input
 from quantization import KV_CACHE_QUANT_SCHEMES, QuantConfig, default_io_dtype
-from transformers import AutoConfig, AutoTokenizer
+from transformers import AutoConfig
 
 
 def add_special_token_ids(config, tokenizer):
@@ -147,9 +148,9 @@ def get_hf_details(model_name, input_path, cache_dir, extra_options):
         if config is None:
             raise
     tokenizer_name = model_specific_hf.get("tokenizer", hf_name)
-    tokenizer = AutoTokenizer.from_pretrained(
-        tokenizer_name, token=hf_token, trust_remote_code=hf_remote, **extra_kwargs
-    )
+    tokenizer_builders = {"florence2": Florence2Model}
+    tokenizer_builder = tokenizer_builders.get(getattr(config, "model_type", None), Model)
+    tokenizer = tokenizer_builder.load_tokenizer(tokenizer_name, extra_options, token=hf_token, **extra_kwargs)
     add_special_token_ids(config, tokenizer)
     if extra_options.get("adapter_path", False):
         from peft import PeftConfig
@@ -915,6 +916,8 @@ def create_model(
     elif config.architectures[0] == "VideoChatFlashQwenForCausalLM":
         onnx_model = VideoChatFlashQwenModel(config, io_dtype, onnx_dtype, execution_provider, cache_dir, extra_options)
         onnx_model.model_type = "qwen2"
+    elif config.architectures[0] == "Florence2ForConditionalGeneration":
+        onnx_model = Florence2Model(config, io_dtype, onnx_dtype, execution_provider, cache_dir, extra_options)
     elif config.architectures[0] == "WhisperForConditionalGeneration":
         onnx_model = WhisperModel(config, io_dtype, onnx_dtype, execution_provider, cache_dir, extra_options)
     elif config_only:
