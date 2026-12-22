@@ -925,6 +925,10 @@ void State::ClearIO() {
   outputs_.clear();
 }
 
+bool State::SupportsContinuousDecoding() const {
+  return Generators::SupportsContinuousDecoding(model_.p_device_kvcache_->GetType());
+}
+
 void State::SetActiveAdapter(Adapters* adapters, const std::string& adapter_name) {
   if (!adapters_) {
     adapters_ = adapters->shared_from_this();

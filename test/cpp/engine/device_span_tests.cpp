@@ -95,6 +95,15 @@ TEST(DeviceInterfaceVersionTest, RejectsAnAddOnBuiltBeforeTheAllowZeroSelectedLo
   EXPECT_NO_THROW(CheckDeviceInterfaceVersion(kDeviceInterfaceVersion));
 }
 
+// State gained SupportsContinuousDecoding and ValidateRewindReplay virtual methods, changing State's vtable layout.
+TEST(DeviceInterfaceVersionTest, RejectsAnAddOnBuiltBeforeStateContinuousDecodingAndReplayHooks) {
+  constexpr uint32_t kVersionOfStateRewindHooks = 34;
+  EXPECT_GE(kDeviceInterfaceVersion, kVersionOfStateRewindHooks);
+  EXPECT_THROW(CheckDeviceInterfaceVersion(kVersionOfStateRewindHooks - 1), std::runtime_error);
+  EXPECT_THROW(CheckDeviceInterfaceVersion(kDeviceInterfaceVersion + 1), std::runtime_error);
+  EXPECT_NO_THROW(CheckDeviceInterfaceVersion(kDeviceInterfaceVersion));
+}
+
 TEST(DeviceSpanTest, RangeUploadForwardsTheByteRangeOfTheSubspan) {
   auto buffer = std::make_shared<RangeUploadRecorder>(16 * sizeof(int32_t));
   auto* recorder = buffer.get();

@@ -153,7 +153,9 @@ struct Generator : LeakChecked<Generator> {
   void AppendTokens(DeviceSpan<int32_t> input_ids);
   void GenerateNextToken();
   void RewindToLength(size_t new_length);  // Rewind state to new_length
-  void SnapshotState();                    // Snapshot recurrent state for speculative rollback (e.g. MTP)
+  // Computes logits for the current search token, replaying the saved boundary token when rewound.
+  void ComputeLogitsWithRewindReplay();
+  void SnapshotState();  // Snapshot recurrent state for speculative rollback (e.g. MTP)
   // Lossless multi-token MTP: commit the accepted prefix without a replay forward by cropping the
   // KV cache + position to new_length and the recurrent state to that position's window slot.
   bool CanCropRecurrentState() const;

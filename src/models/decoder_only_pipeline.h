@@ -63,7 +63,14 @@ struct DecoderOnlyPipelineState : State {
   DecoderOnlyPipelineState& operator=(const DecoderOnlyPipelineState&) = delete;
 
   void SetExtraInputs(const std::vector<ExtraInput>& extra_inputs) override;
+  void StartTurn() override;
+  void ThrowIfUnusable() const override;
   bool SupportsExplicitPrefillLengths() const override;
+  bool SupportsRewind() const override;
+  bool SupportsContinuousDecoding() const override;
+  void ValidateRewindTo(size_t index) const override;
+  void ValidateRewindReplay() const override;
+  void RewindTo(size_t index) override;
 
   DeviceSpan<float> Run(int total_length, DeviceSpan<int32_t>& next_tokens,
                         DeviceSpan<int32_t> next_indices) override;
@@ -89,6 +96,9 @@ struct DecoderOnlyPipelineState : State {
   std::unique_ptr<InputIDs> input_ids_;  // Made protected for derived class access
 
  private:
+  bool ComputeUsesCompactedSharedKv() const;
+  bool ComputePipelineRewindEligibility() const;
+  void ThrowIfRunFailed() const;
   bool CanSkipLmHeadStage(size_t stage_id) const;
   void WaitForPendingKeyValueCacheUpdates();
 
@@ -112,6 +122,9 @@ struct DecoderOnlyPipelineState : State {
   std::unique_ptr<RecurrentState> recurrent_state_;
   std::unique_ptr<PositionInputs> position_inputs_;
   ExtraInputs extra_inputs_{*this};
+  bool uses_compacted_shared_kv_{false};
+  bool pipeline_rewind_eligible_{false};
+  bool run_failed_{false};
 };
 
 }  // namespace Generators
