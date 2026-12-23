@@ -22,6 +22,7 @@
 #include <gtest/gtest.h>
 
 #include "engine_test_helpers.h"
+#include "logging.h"
 #include "models/preprocessing/genai_tokenizer.h"
 #include "models/qwen4_graph.h"
 #include "scoped-environment-variable.h"
@@ -661,6 +662,98 @@ TEST_F(Qwen4GraphNativeTest, StreamedKvMatchesResidentPastTheHotWindow) {
     }
   }
 }
+
+#if USE_GUIDANCE
+TEST_F(Qwen4GraphNativeTest, GuidedTokensAndEosMatchAfterMixedBatchBankRotation) {
+  const char* package = std::getenv("ORT_QWEN4_TEST_DFLASH2_MODEL");
+  if (!package) GTEST_SKIP() << "Set ORT_QWEN4_TEST_DFLASH2_MODEL to a Qwen DFlash2 package that fits on the GPU";
+  const ScopedEnvironmentVariable profile{"ORTGENAI_ENABLE_RUNTIME_PROFILE", "none"};
+  const ScopedEnvironmentVariable log_runs{"ORT_QWEN4_TEST_LOG_BATCH_TARGET_RUNS", "1"};
+  const ScopedEnvironmentVariable slots{"ORT_QWEN4_MAX_BATCH_SIZE", "2"};
+  auto config = CreateConfig(GetOrtEnv(), package);
+  OverlayConfig(*config, R"({
+    "model": {
+      "decoder": {"session_options": {"ep.cuda.gemm_tactic_cache_to_model": "0"}},
+      "dflash2": {"session_options": {"ep.cuda.gemm_tactic_cache_to_model": "0"}},
+      "qwen4_graph": {"max_batch_size": 2}
+    },
+    "engine": {"dynamic_batching": {"max_batch_size": 2, "prefix_caching": false, "num_blocks": 96}}
+  })");
+  const auto model = CreateModel(GetOrtEnv(), std::move(config));
+  const auto engine = std::make_shared<Engine>(model);
+  ASSERT_EQ(engine->GetCapabilities().configured_max_batch_size, 2u);
+  const auto tokenizer = model->CreateTokenizer();
+  const auto neighbor_prompt = tokenizer->Encode("Count upwards from 1, each on a new line. Start now: 1\n2\n3\n");
+  const auto guided_prompt = tokenizer->Encode("Continue with the requested token sequence:");
+  TurnOptions neighbor_options;
+  neighbor_options.do_sample = false;
+  neighbor_options.max_generated_tokens = 48;
+  TurnOptions guided_options;
+  guided_options.do_sample = false;
+  guided_options.max_generated_tokens = 32;
+  guided_options.guidance_type = "lark_grammar";
+  guided_options.guidance_data = "start: digit~24\ndigit: <[16]> | <[17]> | <[18]> | <[19]> | <[20]> | <[21]>";
+
+  struct Output {
+    std::vector<int32_t> tokens;
+    GenerationFinishReason finish{GenerationFinishReason::None};
+    int32_t terminal_token{-1};
+    bool operator==(const Output&) const = default;
+  };
+  const auto run = [&](bool neighbor_enabled, bool guided_enabled) {
+    std::array<std::shared_ptr<Request>, 2> requests;
+    if (neighbor_enabled) requests[0] = CreateRequestWithPrompt(engine, neighbor_prompt, neighbor_options);
+    if (guided_enabled) requests[1] = CreateRequestWithPrompt(engine, guided_prompt, guided_options);
+    std::array<Output, 2> outputs;
+    std::array<EngineEvent, 32> events;
+    for (int step = 0; step < 256 && engine->HasPendingRequests(); ++step) {
+      for (const auto& event : std::span{events}.first(engine->Run(events))) {
+        EXPECT_EQ(event.error_code, EngineErrorCode::None);
+        for (size_t row = 0; row < requests.size(); ++row) {
+          if (!requests[row] || event.request != requests[row]) continue;
+          if (event.flags & EngineEventFlagToken) outputs[row].tokens.push_back(event.token);
+          if (event.flags & EngineEventFlagTurnFinished) {
+            outputs[row].finish = event.finish_reason;
+            outputs[row].terminal_token = event.terminal_token_id;
+          }
+        }
+      }
+    }
+    EXPECT_FALSE(engine->HasPendingRequests());
+    for (const auto& request : requests) {
+      if (request) request->Close();
+    }
+    return outputs;
+  };
+
+  const auto guided = run(false, true)[1];
+  ASSERT_EQ(guided.finish, GenerationFinishReason::EosToken);
+  ASSERT_GE(guided.terminal_token, 0);
+  ASSERT_EQ(guided.tokens.size(), 24u);
+  EXPECT_EQ(engine->GetSpeculativeStats().draft_tokens_proposed, 0u);
+  const auto neighbor = run(true, false)[0];
+  const auto control_drafts = engine->GetSpeculativeStats().draft_tokens_proposed;
+  EXPECT_GT(control_drafts, 0u);
+
+  const auto previous_logging = g_log;
+  testing::internal::CaptureStderr();
+  g_log.enabled = true;
+  std::array<Output, 2> mixed;
+  try {
+    mixed = run(true, true);
+  } catch (...) {
+    g_log = previous_logging;
+    testing::internal::GetCapturedStderr();
+    throw;
+  }
+  g_log = previous_logging;
+  const auto log = testing::internal::GetCapturedStderr();
+  EXPECT_NE(log.find("realigned sampled state bank: slot=1"), std::string::npos);
+  EXPECT_EQ(mixed[0], neighbor);
+  EXPECT_EQ(mixed[1], guided);
+  EXPECT_GT(engine->GetSpeculativeStats().draft_tokens_proposed, control_drafts);
+}
+#endif
 
 // The device selector only trims the verify window: the target still verifies every committed token, so greedy output
 // and the committed length must match a run with every verify row, whichever rule chooses the window. Needs a real

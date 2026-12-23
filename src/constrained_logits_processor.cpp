@@ -1020,11 +1020,17 @@ std::unique_ptr<ConstrainedLogitsProcessor> CreateGreedyGuidanceMatcher(
 
     std::span<const uint32_t> GetReadyMask() override {
       std::fill(mask.begin(), mask.end(), 0);
-      if (llg_matcher_compute_mask(cursor.get()) == 0) {
-        const auto* words = llg_matcher_get_mask(cursor.get());
-        const auto count = llg_matcher_get_mask_byte_size(cursor.get()) / sizeof(uint32_t);
-        std::copy_n(words, std::min(count, mask.size()), mask.begin());
+      if (llg_matcher_compute_mask(cursor.get()) != 0) {
+        if (g_log.enabled && g_log.warning) {
+          const char* error = llg_matcher_get_error(cursor.get());
+          Log("warning") << "Greedy guidance matcher could not compute a token mask: "
+                         << (error ? error : "no matcher diagnostic available") << std::endl;
+        }
+        return mask;
       }
+      const auto* words = llg_matcher_get_mask(cursor.get());
+      const auto count = llg_matcher_get_mask_byte_size(cursor.get()) / sizeof(uint32_t);
+      std::copy_n(words, std::min(count, mask.size()), mask.begin());
       if (!llg_matcher_is_accepting(cursor.get())) {
         mask[eos / 32] &= ~(uint32_t{1} << (eos % 32));
       }

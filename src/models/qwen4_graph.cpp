@@ -4805,6 +4805,9 @@ void Qwen4GraphEngine::EnqueueSampledStep(int slot) {
                      "resume sampled slot bank");
       }
       ledger.SetBank(bank);
+      if (log_live_batch_runs_ && g_log.enabled) {
+        Log("qwen4_graph") << "realigned sampled state bank: slot=" << slot << std::endl;
+      }
     }
     // Batched prep treats muted slots as idle; mute only the fold commit, not input preparation.
     MutedPrefillSlot(slot, false);

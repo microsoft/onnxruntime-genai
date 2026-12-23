@@ -263,8 +263,12 @@ The Qwen graph backend accepts `OgaTurnOptionsSetGuidance` in guidance-enabled b
 greedy decoding and no stop strings, delimited guidance, fast-forward, or per-turn seed.
 An unsupported combination is rejected at turn admission. The guided slot selects from target logits only and waits for
 each token to commit before continuing; other slots remain eligible to draft. If no finite
-grammar-allowed candidate exists, the turn fails with `OgaErrorCode_GuidanceDeadEnd` without
-failing other requests. Only an EOS finish confirms grammar acceptance.
+grammar-allowed candidate exists or mask computation fails, the turn fails with
+`OgaErrorCode_GuidanceDeadEnd`. Matcher computation errors also emit a diagnostic when warning
+logging is enabled. The Engine and other requests remain usable, but a Request whose admitted turn
+failed cannot be continued or rewound. To recover, create a new Request and replay the retained
+history. Unlike a runtime failure, rejection at admission does not invalidate the Request.
+Only an EOS finish confirms grammar acceptance.
 
 The commit barrier can reduce guided decode cadence and interrupt peer lookahead in a mixed
 batch. Turns that select from dense logits (sampled or guided) do not adopt Qwen prefix snapshots:
@@ -424,6 +428,7 @@ typedef uint32_t OgaErrorCode;
 #define OgaErrorCode_RequestUnserviceable ((OgaErrorCode)4)
 #define OgaErrorCode_EngineContractFailure ((OgaErrorCode)5)
 #define OgaErrorCode_EngineExecutionFailure ((OgaErrorCode)6)
+#define OgaErrorCode_GuidanceDeadEnd ((OgaErrorCode)7)
 
 OgaResult* OgaEngineEventGetFlags(
     const OgaEngineEvent* event, OgaEngineEventFlags* out);
@@ -932,6 +937,7 @@ The required mapping is:
 | `ExecutionCapacityExceeded` | `CapacityBlocked` | `ExecutionCapacityExceeded` | Yes | Yes |
 | `RetryableBatchAbort` | `Retryable` | `RetryableExecution` | Yes | Yes |
 | `UnserviceableRequest` | `TurnFinished \| Failed` | `RequestUnserviceable` | Yes | No current-Turn progress |
+| Guided Qwen row cannot select a token | `TurnFinished \| Failed` | `GuidanceDeadEnd` | Yes | No |
 | `ExecutionContractFailure` | `TurnFinished \| Failed` per affected Turn | `EngineContractFailure` | No | No further execution |
 | `FatalExecutionFailure` | `TurnFinished \| Failed` per affected Turn | `EngineExecutionFailure` | No | No further execution |
 

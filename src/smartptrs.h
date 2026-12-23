@@ -306,8 +306,7 @@ struct TableRowCompactionDesc {
 // Version 33: UBTree speculative tree support (StateUpdateReplayDesc accepted_indices, CompactTableRows, Config).
 // Version 34: State gained BindNamedInputs, changing its virtual layout.
 // Version 35: DeviceInterface gained GetKeyValueCacheBlockSize.
-// Version 36: Qwen4DecodeDevice's batch continuation distinguishes a commit barrier from retirement.
-inline constexpr uint32_t kDeviceInterfaceVersion = 36;
+inline constexpr uint32_t kDeviceInterfaceVersion = 35;
 
 // Dedicated (device-local) memory of a GPU whose combined memory also counts shared system memory, such as a WDDM GPU
 // on Windows. available_bytes is unset when the device-local budget and usage could not be queried.

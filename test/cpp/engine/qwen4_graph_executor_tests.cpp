@@ -2341,10 +2341,12 @@ TEST_F(Qwen4GraphEngineTest, GuidanceDeadEndAtPrefillDoesNotStartDecode) {
   options.request = request;
   options.guidance_type = "lark_grammar";
   options.guidance_data = "start: <[34]>";
-  request->BeginTurn(Prompt(4), options);
+  const auto turn = request->BeginTurn(Prompt(4), options);
 
   EXPECT_EQ(RunUntilFailure(*engine), EngineErrorCode::GuidanceDeadEnd);
   EXPECT_EQ(device_->cycles_enqueued, 0u);
+  EXPECT_THROW(request->BeginTurn(Prompt(4), options), std::runtime_error);
+  EXPECT_THROW(engine->RewindRequestToStartOfTurn(request, turn), std::runtime_error);
   EXPECT_EQ(RunToCompletion(*engine, Begin(*engine, Prompt(4), 2)).tokens, Expected(4, 2));
 }
 
