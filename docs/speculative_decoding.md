@@ -587,10 +587,14 @@ steps of a new graph shape, which once priced the smaller tree out for good.
 
 ### Debugging
 
-Set `ORT_GENAI_TRACE_SPECULATIVE=1` to print one `ubtree_target_row` record per verified row. Each
-record holds the position, the packed node (`-1` for a linear row), the target token and its logit,
-and the runner-up. To find where a tree run diverges from a linear one, compare the records at the
-same absolute position after the matching prefix.
+Set `ORT_GENAI_TRACE_SPECULATIVE=1` to print one `ubtree_target_row` record for each target row that a
+greedy turn's acceptance walk visits: the root, then each accepted node, up to the row whose target
+token matches no child. The other rows of the tree are verified but not traced, so a step prints fewer
+records than it has packed nodes. A greedy step without drafts, such as the end of the prompt, prints
+one record for its linear row. Sampled turns and linear draft paths print none. Each record holds the
+position, the packed node (`-1` for a linear row), the target token and its logit, and the runner-up.
+To find where a tree run diverges from a linear one, compare the records at the same absolute position
+after the matching prefix.
 
 Greedy outputs are lossless modulo near-ties: tree steps round differently from linear steps.
 Compare long greedy generations over many prompts rather than one prompt. A single flipped near-tie
