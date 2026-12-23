@@ -2853,8 +2853,10 @@ extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_prep_tree_staged(void* s, const vo
   if (err != cudaSuccess) return (int)err;
   ws->prep_in_flight = false;
   const i64 pos0 = ws->scalars[1];
-  i64 c0[QWEN4_PLANE_MAX_TREE_ROWS], c1[QWEN4_PLANE_MAX_TREE_ROWS];
+  // int64_t is long on LP64, so the ABI's tokens cannot be passed where the gather takes i64 (long long) pointers.
+  i64 toks[QWEN4_PLANE_MAX_TREE_ROWS], c0[QWEN4_PLANE_MAX_TREE_ROWS], c1[QWEN4_PLANE_MAX_TREE_ROWS];
   for (int r = 0; r < rows; ++r) {
+    toks[r] = tokens[r];
     // A row's context is the one its parent produced: (parent's c1, parent's token).
     c0[r] = r == 0 ? ws->scalars[2] : c1[parents[r]];
     c1[r] = r == 0 ? ws->scalars[3] : tokens[parents[r]];
@@ -2868,10 +2870,10 @@ extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_prep_tree_staged(void* s, const vo
   ws->ring_idx = static_cast<unsigned int>(first + static_cast<size_t>(rows));
   auto* host_rows = ws->prep_ring + first * kRowBytes;
   const auto* device_rows = ws->prep_ring_dev + first * kRowBytes;
-  host_gather_ple_rows_batch(*ws, rows, tokens, c0, c1, host_rows, kRowBytes);
+  (void)host_gather_ple_rows_batch(*ws, rows, toks, c0, c1, host_rows, kRowBytes);
 
   for (int r = 0; r < rows; ++r) {
-    const i64 tok = tokens[r];
+    const i64 tok = toks[r];
     const i64 pos = pos0 + depths[r];
     hook_launch();
     BeginLaunch();
