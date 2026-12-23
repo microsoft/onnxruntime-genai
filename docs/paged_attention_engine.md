@@ -204,10 +204,13 @@ the two options are mutually exclusive. This is limited to
 file-backed primary decoder ONNX graphs up to 16 MiB that consume each KV pair exclusively
 through validated PagedAttention bindings with a dynamic block axis (including static
 per-tensor INT8 KV scale initializers). External
-weight files are not subject to the graph-size limit. CPU fallback, prefix
+weight files are not subject to the graph-size limit. Decoder `session_options`
+must also disable CPU EP fallback by setting `"session.disable_cpu_ep_fallback": "1"`
+(and `ORT_LOAD_CONFIG_FROM_MODEL` must not be `"1"`). Prefix
 caching, windowed caches, symlinked graphs, and unsupported graphs retain full bindings. When
-GenAI warnings are enabled, an unsupported opt-in is logged at engine creation.
-Invalid flag values are rejected at model load when dynamic batching is configured.
+GenAI warnings are enabled, an unsupported opt-in is logged at engine creation along with
+the specific fallback reason.
+All three `ORTGENAI_MLX_PAGED_HOST_*` flags are validated eagerly at model load when dynamic batching is configured; invalid or mutually exclusive values throw `std::invalid_argument`.
 
 ### Device-memory budget and conservative headroom
 

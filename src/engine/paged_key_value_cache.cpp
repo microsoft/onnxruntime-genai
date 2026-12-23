@@ -773,30 +773,33 @@ PagedKeyValueCache::PagedKeyValueCache(std::shared_ptr<Model> model,
              input_shape == output_shape &&
              model->session_info_.GetInputDataType(input) == model->session_info_.GetOutputDataType(output);
     };
-    use_host_payload_views_ =
-        model->p_device_kvcache_->GetType() == DeviceType::CPU &&
-        model->HasCertifiedPagedHostViews() &&
-        !graph_capture_ && !window_block_table_required_ && !Windowed() &&
-        !prefix_caching_enabled && scale_cache_.empty() &&
-        std::all_of(cache_.begin(), cache_.end(), [&](const LayerCache& layer) {
-          return dynamic_cache_axis(layer.key_cache_name, layer.key_cache_output_name) &&
-                 dynamic_cache_axis(layer.value_cache_name, layer.value_cache_output_name);
-        });
+    std::string fallback_reason;
+    if (model->p_device_kvcache_->GetType() != DeviceType::CPU) {
+      fallback_reason = "KV cache is not allocated on CPU";
+    } else if (!model->HasCertifiedPagedHostViews()) {
+      fallback_reason = !model->PagedHostViewFallbackReason().empty()
+                            ? model->PagedHostViewFallbackReason()
+                            : "decoder graph was not certified for isolated paged KV bindings";
+    } else if (graph_capture_) {
+      fallback_reason = "graph capture is enabled";
+    } else if (window_block_table_required_ || Windowed()) {
+      fallback_reason = "windowed KV cache is enabled";
+    } else if (prefix_caching_enabled) {
+      fallback_reason = "prefix caching is enabled";
+    } else if (!scale_cache_.empty()) {
+      fallback_reason = "dynamic scale cache bindings are present";
+    } else if (!std::all_of(cache_.begin(), cache_.end(), [&](const LayerCache& layer) {
+                 return dynamic_cache_axis(layer.key_cache_name, layer.key_cache_output_name) &&
+                        dynamic_cache_axis(layer.value_cache_name, layer.value_cache_output_name);
+               })) {
+      fallback_reason = "KV cache tensors do not have matching 4D shapes with a dynamic block axis and matching dtype";
+    }
+    use_host_payload_views_ = fallback_reason.empty();
     if (use_host_payload_views_) {
-      bool tight_views = false;
-      bool exact_views = false;
-      GetEnv("ORTGENAI_MLX_PAGED_HOST_TIGHT_VIEWS", tight_views);
-      GetEnv("ORTGENAI_MLX_PAGED_HOST_EXACT_VIEWS", exact_views);
-      if (exact_views && tight_views) {
-        throw std::invalid_argument("Exact and tight MLX paged host views are mutually exclusive.");
-      }
-      if (exact_views) {
-        host_view_mode_ = PagedHostViewMode::Exact;
-      } else if (tight_views) {
-        host_view_mode_ = PagedHostViewMode::Tight32;
-      }
+      host_view_mode_ = model->RequestedPagedHostViewMode();
     } else if (g_log.enabled && g_log.warning) {
-      Log("warning", "ORTGENAI_MLX_PAGED_HOST_VIEWS is not supported by this engine; using full paged KV bindings.");
+      Log("warning", "ORTGENAI_MLX_PAGED_HOST_VIEWS is not supported by this engine (" +
+                         fallback_reason + "); using full paged KV bindings.");
     }
   }
   if (graph_capture_) {

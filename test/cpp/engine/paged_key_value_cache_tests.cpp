@@ -770,8 +770,7 @@ std::string EncodeTestIntAttr(const std::string& name, int64_t value) {
          EncodeTestProtoVarintField(20, 2);
 }
 
-std::string EncodeTestFp16Initializer(const std::string& name, int64_t rows, int64_t cols,
-                                      float scale, float bias) {
+std::string BuildTestFp16Bytes(int64_t rows, int64_t cols, float scale, float bias) {
   std::string raw(static_cast<size_t>(rows * cols) * sizeof(uint16_t), '\0');
   for (int64_t r = 0; r < rows; ++r) {
     for (int64_t c = 0; c < cols; ++c) {
@@ -781,6 +780,12 @@ std::string EncodeTestFp16Initializer(const std::string& name, int64_t rows, int
                   sizeof(uint16_t));
     }
   }
+  return raw;
+}
+
+std::string EncodeTestFp16Initializer(const std::string& name, int64_t rows, int64_t cols,
+                                      float scale, float bias) {
+  const std::string raw = BuildTestFp16Bytes(rows, cols, scale, bias);
   return EncodeTestProtoVarintField(1, static_cast<uint64_t>(rows)) +
          EncodeTestProtoVarintField(1, static_cast<uint64_t>(cols)) +
          EncodeTestProtoVarintField(2, 10) +  // ONNX FLOAT16
@@ -788,7 +793,29 @@ std::string EncodeTestFp16Initializer(const std::string& name, int64_t rows, int
          EncodeTestProtoBytesField(9, raw);
 }
 
-std::string BuildIsolatedMlxPagedAttentionModelBytes() {
+std::string EncodeTestExternalFp16Initializer(const std::string& name, int64_t rows, int64_t cols,
+                                              const std::string& location, size_t offset,
+                                              size_t length) {
+  const auto kv = [](const std::string& key, const std::string& value) {
+    return EncodeTestProtoBytesField(13, EncodeTestProtoBytesField(1, key) +
+                                             EncodeTestProtoBytesField(2, value));
+  };
+  return EncodeTestProtoVarintField(1, static_cast<uint64_t>(rows)) +
+         EncodeTestProtoVarintField(1, static_cast<uint64_t>(cols)) +
+         EncodeTestProtoVarintField(2, 10) +  // ONNX FLOAT16
+         EncodeTestProtoBytesField(8, name) +
+         kv("location", location) +
+         kv("offset", std::to_string(offset)) +
+         kv("length", std::to_string(length)) +
+         EncodeTestProtoVarintField(14, 1);  // TensorProto::EXTERNAL
+}
+
+struct IsolatedMlxModelArtifacts {
+  std::string onnx_bytes;
+  std::string external_data_bytes;
+};
+
+IsolatedMlxModelArtifacts BuildIsolatedMlxPagedAttentionModelBytes() {
   constexpr int32_t kInt32 = 6;
   constexpr int32_t kInt64 = 7;
   constexpr int32_t kFloat16 = 10;
@@ -796,6 +823,7 @@ std::string BuildIsolatedMlxPagedAttentionModelBytes() {
   constexpr int64_t kBlockSize = 4;
   constexpr int64_t kKvHeads = 1;
   constexpr int64_t kHeadSize = 8;
+  constexpr size_t kExternalPrefixBytes = 64;
 
   const auto make_gather = [](const std::string& node_name, const std::string& table,
                               const std::string& out) {
@@ -823,6 +851,12 @@ std::string BuildIsolatedMlxPagedAttentionModelBytes() {
   paged_attn += EncodeTestProtoBytesField(5, EncodeTestIntAttr("is_causal", 1));
   paged_attn += EncodeTestProtoBytesField(7, "com.microsoft");
 
+  // Store embed_q in an external weights file at a non-zero offset so loading the certified
+  // in-memory ModelProto bytes exercises external initializer path resolution.
+  const std::string embed_q_raw = BuildTestFp16Bytes(kVocabSize, kHeadSize, 0.03f, 0.15f);
+  std::string external_data(kExternalPrefixBytes, '\x5A');
+  external_data += embed_q_raw;
+
   std::string graph;
   graph += EncodeTestProtoBytesField(1, make_gather("gather_q", "embed_q", "q"));
   graph += EncodeTestProtoBytesField(1, make_gather("gather_k", "embed_k", "k"));
@@ -830,7 +864,9 @@ std::string BuildIsolatedMlxPagedAttentionModelBytes() {
   graph += EncodeTestProtoBytesField(1, paged_attn);
   graph += EncodeTestProtoBytesField(2, "mlx_isolated_paged_attention");
   graph += EncodeTestProtoBytesField(
-      5, EncodeTestFp16Initializer("embed_q", kVocabSize, kHeadSize, 0.03f, 0.15f));
+      5, EncodeTestExternalFp16Initializer("embed_q", kVocabSize, kHeadSize,
+                                           "decoder.onnx.data", kExternalPrefixBytes,
+                                           embed_q_raw.size()));
   graph += EncodeTestProtoBytesField(
       5, EncodeTestFp16Initializer("embed_k", kVocabSize, kHeadSize, 0.025f, -0.10f));
   graph += EncodeTestProtoBytesField(
@@ -866,10 +902,11 @@ std::string BuildIsolatedMlxPagedAttentionModelBytes() {
       EncodeTestProtoBytesField(1, "") + EncodeTestProtoVarintField(2, 21);
   const std::string ms_opset =
       EncodeTestProtoBytesField(1, "com.microsoft") + EncodeTestProtoVarintField(2, 1);
-  return EncodeTestProtoVarintField(1, 9) +
-         EncodeTestProtoBytesField(7, graph) +
-         EncodeTestProtoBytesField(8, onnx_opset) +
-         EncodeTestProtoBytesField(8, ms_opset);
+  std::string onnx_bytes = EncodeTestProtoVarintField(1, 9) +
+                           EncodeTestProtoBytesField(7, graph) +
+                           EncodeTestProtoBytesField(8, onnx_opset) +
+                           EncodeTestProtoBytesField(8, ms_opset);
+  return {std::move(onnx_bytes), std::move(external_data)};
 }
 
 struct ScopedTempModelDir {
@@ -881,10 +918,58 @@ struct ScopedTempModelDir {
   }
 };
 
+TEST(PagedKeyValueCacheManifestTest, PagedHostViewConfigAndFallbackReasonsAreValidatedEagerly) {
+  {
+    ScopedEnvironmentVariable views{"ORTGENAI_MLX_PAGED_HOST_VIEWS", "0"};
+    ScopedEnvironmentVariable tight{"ORTGENAI_MLX_PAGED_HOST_TIGHT_VIEWS", "invalid"};
+    EXPECT_THROW(ReadPagedHostViewConfigFromEnv(), std::invalid_argument);
+  }
+  {
+    ScopedEnvironmentVariable views{"ORTGENAI_MLX_PAGED_HOST_VIEWS", "0"};
+    ScopedEnvironmentVariable exact{"ORTGENAI_MLX_PAGED_HOST_EXACT_VIEWS", "2"};
+    EXPECT_THROW(ReadPagedHostViewConfigFromEnv(), std::invalid_argument);
+  }
+  {
+    ScopedEnvironmentVariable views{"ORTGENAI_MLX_PAGED_HOST_VIEWS", "0"};
+    ScopedEnvironmentVariable tight{"ORTGENAI_MLX_PAGED_HOST_TIGHT_VIEWS", "1"};
+    ScopedEnvironmentVariable exact{"ORTGENAI_MLX_PAGED_HOST_EXACT_VIEWS", "1"};
+    EXPECT_THROW(ReadPagedHostViewConfigFromEnv(), std::invalid_argument);
+  }
+  {
+    ScopedEnvironmentVariable views{"ORTGENAI_MLX_PAGED_HOST_VIEWS", "1"};
+    ScopedEnvironmentVariable tight{"ORTGENAI_MLX_PAGED_HOST_TIGHT_VIEWS", "1"};
+    ScopedEnvironmentVariable exact{"ORTGENAI_MLX_PAGED_HOST_EXACT_VIEWS", "0"};
+    const auto cfg = ReadPagedHostViewConfigFromEnv();
+    EXPECT_TRUE(cfg.enabled);
+    EXPECT_EQ(cfg.mode, PagedHostViewMode::Tight32);
+  }
+  {
+    ScopedEnvironmentVariable views{"ORTGENAI_MLX_PAGED_HOST_VIEWS", "1"};
+    ScopedEnvironmentVariable tight{"ORTGENAI_MLX_PAGED_HOST_TIGHT_VIEWS", "0"};
+    ScopedEnvironmentVariable exact{"ORTGENAI_MLX_PAGED_HOST_EXACT_VIEWS", "1"};
+    const auto cfg = ReadPagedHostViewConfigFromEnv();
+    EXPECT_TRUE(cfg.enabled);
+    EXPECT_EQ(cfg.mode, PagedHostViewMode::Exact);
+  }
+  {
+    std::string reason;
+    EXPECT_TRUE(ReadPagedCacheGraphFile("/nonexistent/ortgenai_missing_graph.onnx", &reason).empty());
+    EXPECT_FALSE(reason.empty());
+  }
+  {
+    std::string reason;
+    const std::vector<std::pair<std::string, std::string>> keys{{"past_k", "present_k"}};
+    const std::vector<std::pair<std::string, std::string>> values{{"past_v", "present_v"}};
+    EXPECT_FALSE(HasIsolatedPagedCacheBindings("", "block_table", keys, values, &reason));
+    EXPECT_FALSE(reason.empty());
+  }
+}
+
 // Exercises the real MLX certification path (Model::CreateSession -> ReadPagedHostViewGraph ->
-// HasCertifiedPagedHostViews() == true), PagedKeyValueCache::UpdateState reduced aliased KV
-// bindings, and numerical equivalence against the full-cache baseline across bucket growth and
-// shrinkage on MLXExecutionProvider.
+// HasCertifiedPagedHostViews() == true) including external weight resolution from certified
+// in-memory graph bytes, PagedKeyValueCache::UpdateState reduced aliased KV bindings, and
+// numerical equivalence against the full-cache baseline across bucket growth and shrinkage on
+// MLXExecutionProvider.
 TEST(PagedKeyValueCacheManifestTest,
      MlxCertifiedHostViewsReduceAliasedBindingsAndMatchFullCacheAcrossBucketResize) {
   if (FindRegisteredEpDevices("MLXExecutionProvider").empty()) {
@@ -897,16 +982,23 @@ TEST(PagedKeyValueCacheManifestTest,
   constexpr int64_t kHeadSize = 8;
 
   const auto temp_root = std::filesystem::temp_directory_path() /
-                         ("ortgenai_mlx_paged_host_views_" + std::to_string(std::rand()));
+                         ("ortgenai_mlx_paged_host_views_" + std::to_string(std::random_device{}()));
   std::filesystem::create_directories(temp_root);
   ScopedTempModelDir cleanup{temp_root};
 
   {
+    const auto artifacts = BuildIsolatedMlxPagedAttentionModelBytes();
     std::ofstream onnx_out(temp_root / "decoder.onnx", std::ios::binary | std::ios::trunc);
     ASSERT_TRUE(onnx_out.is_open());
-    const std::string model_bytes = BuildIsolatedMlxPagedAttentionModelBytes();
-    onnx_out.write(model_bytes.data(), static_cast<std::streamsize>(model_bytes.size()));
+    onnx_out.write(artifacts.onnx_bytes.data(),
+                   static_cast<std::streamsize>(artifacts.onnx_bytes.size()));
     ASSERT_TRUE(onnx_out.good());
+
+    std::ofstream data_out(temp_root / "decoder.onnx.data", std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(data_out.is_open());
+    data_out.write(artifacts.external_data_bytes.data(),
+                   static_cast<std::streamsize>(artifacts.external_data_bytes.size()));
+    ASSERT_TRUE(data_out.good());
   }
   {
     std::ofstream cfg_out(temp_root / "genai_config.json", std::ios::trunc);

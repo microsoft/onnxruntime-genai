@@ -12,6 +12,7 @@
 
 #include "../cuda_vmm_paged_tensor.h"
 #include "../models/model_state_manifest.h"
+#include "../models/paged_cache_graph.h"
 #include "block.h"
 #include "engine_invariants.h"
 #include "paged_cache_reservation.h"
@@ -34,12 +35,6 @@ struct PagedSideBinding {
 };
 PagedSideBinding ResolvePagedKeyValueSideBinding(const Config::Model::Decoder& decoder,
                                                  const ModelStateMetadata& metadata, int layer_id, bool is_key);
-
-enum class PagedHostViewMode {
-  PowerOfTwo,
-  Tight32,
-  Exact,
-};
 
 // Owns the transient tensor handles; the cache owns the storage they alias.
 class PagedHostPayloadViews {

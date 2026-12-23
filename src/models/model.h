@@ -8,6 +8,7 @@
 #include "model_type.h"
 #include "generator/generators.h"
 #include "engine/graph_annotation_ids.h"
+#include "paged_cache_graph.h"
 #include "utils.h"
 #include <map>
 #include <mutex>
@@ -205,8 +206,10 @@ struct Model : std::enable_shared_from_this<Model>, LeakChecked<Model>, External
                                             OrtSessionOptions* session_options, bool is_session_recreation = false);
 
   bool IsPruned() const;
-  bool RequestedPagedHostViews() const { return requested_paged_host_views_; }
+  bool RequestedPagedHostViews() const { return paged_host_view_config_.enabled; }
+  PagedHostViewMode RequestedPagedHostViewMode() const { return paged_host_view_config_.mode; }
   bool HasCertifiedPagedHostViews() const { return certified_paged_host_views_; }
+  const std::string& PagedHostViewFallbackReason() const { return paged_host_view_fallback_reason_; }
 
   std::unique_ptr<Config> config_;
   std::unique_ptr<OrtSessionOptions> session_options_;
@@ -272,8 +275,9 @@ struct Model : std::enable_shared_from_this<Model>, LeakChecked<Model>, External
   std::unordered_map<std::string, std::string> kv_cache_kind_only_layer_entries_;
 
  private:
-  bool requested_paged_host_views_{};
+  PagedHostViewConfig paged_host_view_config_{};
   bool certified_paged_host_views_{};
+  std::string paged_host_view_fallback_reason_;
 };
 
 }  // namespace Generators

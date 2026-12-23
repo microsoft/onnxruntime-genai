@@ -90,20 +90,36 @@ std::string SessionConfigValue(const OrtSessionOptions& options, const char* key
 }
 
 std::string ReadPagedHostViewGraph(const fs::path& path, const Config::Model::Decoder& decoder,
-                                   const OrtSessionOptions& options) {
+                                   const OrtSessionOptions& options, std::string* reason = nullptr) {
+  const auto fail = [&](std::string msg) -> std::string {
+    if (reason) *reason = std::move(msg);
+    return {};
+  };
   const auto& config = decoder.session_options;
   const std::filesystem::path graph_path{path.c_str()};
-  if (graph_path.extension() != ".onnx" ||
-      config.providers.size() != 1 || config.providers.front() != "MLXExecutionProvider" ||
-      config.custom_ops_library || !config.custom_ops_libraries.empty() ||
-      options.HasConfigEntry("session.load_model_format") ||
-      options.HasConfigEntry("ep.context_enable") ||
-      GetEnv("ORT_LOAD_CONFIG_FROM_MODEL", kMaxEnvironmentVariableBytes).value_or("1") == "1" ||
-      SessionConfigValue(options, kDisableCpuFallback) != "1") {
-    return {};
+  if (graph_path.extension() != ".onnx") {
+    return fail("decoder model filename does not have a .onnx extension");
+  }
+  if (config.providers.size() != 1 || config.providers.front() != "MLXExecutionProvider") {
+    return fail("decoder session is not configured with standalone MLXExecutionProvider");
+  }
+  if (config.custom_ops_library || !config.custom_ops_libraries.empty()) {
+    return fail("decoder session configures custom ops libraries");
+  }
+  if (options.HasConfigEntry("session.load_model_format")) {
+    return fail("session.load_model_format is set");
+  }
+  if (options.HasConfigEntry("ep.context_enable")) {
+    return fail("ep.context_enable is set");
+  }
+  if (GetEnv("ORT_LOAD_CONFIG_FROM_MODEL", kMaxEnvironmentVariableBytes).value_or("1") == "1") {
+    return fail("ORT_LOAD_CONFIG_FROM_MODEL is enabled (must not be \"1\")");
+  }
+  if (SessionConfigValue(options, kDisableCpuFallback) != "1") {
+    return fail("session.disable_cpu_ep_fallback is not set to \"1\"");
   }
 
-  auto bytes = ReadPagedCacheGraphFile(graph_path);
+  auto bytes = ReadPagedCacheGraphFile(graph_path, reason);
   if (bytes.empty()) return {};
 
   std::vector<std::pair<std::string, std::string>> keys, values;
@@ -114,7 +130,7 @@ std::string ReadPagedHostViewGraph(const fs::path& path, const Config::Model::De
     values.emplace_back(ComposeKeyValueName(decoder.inputs.past_value_names, layer),
                         ComposeKeyValueName(decoder.outputs.present_value_names, layer));
   }
-  if (!HasIsolatedPagedCacheBindings(bytes, decoder.inputs.block_table, keys, values)) return {};
+  if (!HasIsolatedPagedCacheBindings(bytes, decoder.inputs.block_table, keys, values, reason)) return {};
   return bytes;
 }
 
@@ -1203,7 +1219,7 @@ std::vector<const char*> SessionInfo::GetOutputSymbolicShape(const std::string& 
 
 Model::Model(std::unique_ptr<Config> config) : config_{std::move(config)} {
   if (config_->engine.dynamic_batching) {
-    GetEnv("ORTGENAI_MLX_PAGED_HOST_VIEWS", requested_paged_host_views_);
+    paged_host_view_config_ = ReadPagedHostViewConfigFromEnv();
   }
   CreateSessionOptions();
   EnsureDeviceOrtInit(*p_device_, *config_);
@@ -1966,22 +1982,36 @@ std::unique_ptr<OrtSession> Model::CreateSession(OrtEnv& ort_env, const std::str
                                       external_initializers_path.string().c_str());
     }
     session = OrtSession::Create(ort_env, model_data_it->second.data(), model_data_it->second.size(), session_options);
+    if (paged_host_view_config_.enabled && !is_session_recreation && session_options == session_options_.get() &&
+        model_filename == config_->model.decoder.filename) {
+      paged_host_view_fallback_reason_ = "decoder model is loaded from in-memory bytes rather than a file";
+    }
   } else {
     const auto path = config_->config_path / fs::path(model_filename);
     const auto& decoder = config_->model.decoder;
-    if (requested_paged_host_views_ && !is_session_recreation && session_options == session_options_.get() &&
-        model_filename == decoder.filename && decoder.pipeline.empty() && config_->package_root.string().empty()) {
-      const auto bytes = ReadPagedHostViewGraph(path, decoder, *session_options);
-      if (!bytes.empty()) {
-        // ORT must load the exact bytes certified above, not reopen the graph path.
-        auto options = session_options->Clone();
-        if (SessionConfigValue(*options, kOrtSessionOptionsModelExternalInitializersFileFolderPath).empty()) {
-          auto folder = std::filesystem::path{fs::absolute(path).c_str()}.parent_path().u8string();
-          options->AddConfigEntry(kOrtSessionOptionsModelExternalInitializersFileFolderPath,
-                                  reinterpret_cast<const char*>(folder.c_str()));
+    if (paged_host_view_config_.enabled && !is_session_recreation && session_options == session_options_.get() &&
+        model_filename == decoder.filename) {
+      if (!decoder.pipeline.empty()) {
+        paged_host_view_fallback_reason_ = "pipelined decoder models are not supported";
+      } else if (!config_->package_root.string().empty()) {
+        paged_host_view_fallback_reason_ = "packaged models are not supported";
+      } else {
+        std::string reason;
+        const auto bytes = ReadPagedHostViewGraph(path, decoder, *session_options, &reason);
+        if (!bytes.empty()) {
+          // ORT must load the exact bytes certified above, not reopen the graph path.
+          auto options = session_options->Clone();
+          if (SessionConfigValue(*options, kOrtSessionOptionsModelExternalInitializersFileFolderPath).empty()) {
+            auto folder = std::filesystem::path{fs::absolute(path).c_str()}.parent_path().u8string();
+            options->AddConfigEntry(kOrtSessionOptionsModelExternalInitializersFileFolderPath,
+                                    reinterpret_cast<const char*>(folder.c_str()));
+          }
+          session = OrtSession::Create(ort_env, bytes.data(), bytes.size(), options.get());
+          certified_paged_host_views_ = true;
+          paged_host_view_fallback_reason_.clear();
+        } else {
+          paged_host_view_fallback_reason_ = std::move(reason);
         }
-        session = OrtSession::Create(ort_env, bytes.data(), bytes.size(), options.get());
-        certified_paged_host_views_ = true;
       }
     }
     if (!session) session = OrtSession::Create(ort_env, path.c_str(), session_options);
