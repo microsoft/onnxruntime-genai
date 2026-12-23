@@ -210,6 +210,7 @@ enum struct DeviceType {
   NvTensorRtRtx,
   RyzenAI,
   AMDGPU,
+  VitisAI,
   MAX
 };
 
@@ -306,7 +307,9 @@ struct TableRowCompactionDesc {
 // Version 33: UBTree speculative tree support (StateUpdateReplayDesc accepted_indices, CompactTableRows, Config).
 // Version 34: State gained BindNamedInputs, changing its virtual layout.
 // Version 35: DeviceInterface gained GetKeyValueCacheBlockSize.
-inline constexpr uint32_t kDeviceInterfaceVersion = 35;
+// Version 36: DeviceInterface gained UsesInitSessionAllocator, shifting the virtual slots that follow
+//             ShapeInitSessionProviderOptions.
+inline constexpr uint32_t kDeviceInterfaceVersion = 36;
 
 // Dedicated (device-local) memory of a GPU whose combined memory also counts shared system memory, such as a WDDM GPU
 // on Windows. available_bytes is unset when the device-local budget and usage could not be queried.
@@ -339,8 +342,8 @@ struct DeviceInterface {
   // supports it. Null default -> callers keep the current device-memory path.
   virtual Ort::Allocator* GetHostAccessibleAllocator() { return nullptr; }
 
-  // Inputs-only interface backed by that allocator, so the decode inputs are updated in place.
-  // Null default -> callers keep the current device-memory path.
+  // Inputs-only interface backed by that allocator, or the device itself when all its memory is host accessible, so
+  // the decode inputs are updated in place. Null default -> callers keep the current device-memory path.
   virtual DeviceInterface* GetHostAccessibleDevice() { return nullptr; }
 
   // Called once after the device allocator is created, so a device that offers additional
@@ -404,6 +407,12 @@ struct DeviceInterface {
   // the user did not provide one.
   virtual void ShapeInitSessionProviderOptions(ProviderOptions& /*init_options*/,
                                                const ProviderOptions* /*user_options*/) const {}
+
+  // Whether EnsureDeviceOrtInit makes this device's allocator with the trivial init session and passes it to InitOrt.
+  // A device that returns false gets none of EnsureDeviceOrtInit's calls (InitOrt, GetDeviceId, InitDeviceAllocators,
+  // GetHostAccessibleAllocator) and makes the allocator GetAllocator returns itself, for example when its execution
+  // provider is appended to a session.
+  virtual bool UsesInitSessionAllocator() const { return true; }
 
   virtual bool SupportsPhi3RopeRewind(const Config& /*config*/) const { return true; }
 
