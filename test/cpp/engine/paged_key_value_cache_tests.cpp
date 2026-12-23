@@ -3,7 +3,9 @@
 
 #include <array>
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -11,6 +13,7 @@
 #include <random>
 #include <string>
 #include <utility>
+#include <variant>
 
 #include <gtest/gtest.h>
 
@@ -19,10 +22,13 @@
 #include "engine/paged_key_value_cache.h"
 #include "engine_test_doubles.h"
 #include "engine_test_helpers.h"
+#include "models/decoder_only.h"
 #include "models/io/kv_cache.h"
 #include "models/decoder_only_pipeline.h"
 #include "models/model_state_manifest.h"
 #include "models/cpu_embedding.h"
+#include "models/session_options.h"
+#include "models/utils.h"
 #include "logging.h"
 #include "dflash2_drafter.h"
 #include "scoped-environment-variable.h"
@@ -718,6 +724,420 @@ TEST_F(PagedKeyValueCacheTest, HostPayloadViewsSupportTight32AndExactModes) {
   bind_mode(exact_views, PagedHostViewMode::Exact, 4, 5);
   bind_mode(exact_views, PagedHostViewMode::Exact, 64, 65);
   bind_mode(exact_views, PagedHostViewMode::Exact, 119, 120);
+}
+
+std::string EncodeTestProtoVarint(uint64_t value) {
+  std::string out;
+  do {
+    uint8_t byte = static_cast<uint8_t>(value & 0x7fu);
+    value >>= 7;
+    if (value != 0) byte |= 0x80u;
+    out.push_back(static_cast<char>(byte));
+  } while (value != 0);
+  return out;
+}
+
+std::string EncodeTestProtoVarintField(uint32_t field, uint64_t value) {
+  return EncodeTestProtoVarint(uint64_t{field} << 3) + EncodeTestProtoVarint(value);
+}
+
+std::string EncodeTestProtoBytesField(uint32_t field, const std::string& payload) {
+  return EncodeTestProtoVarint((uint64_t{field} << 3) | 2u) +
+         EncodeTestProtoVarint(payload.size()) + payload;
+}
+
+std::string EncodeTestTensorValueInfo(const std::string& name, int32_t elem_type,
+                                      const std::vector<std::variant<int64_t, std::string>>& dims) {
+  std::string shape;
+  for (const auto& dim : dims) {
+    std::string dim_proto;
+    if (const auto* value = std::get_if<int64_t>(&dim)) {
+      dim_proto = EncodeTestProtoVarintField(1, static_cast<uint64_t>(*value));
+    } else {
+      dim_proto = EncodeTestProtoBytesField(2, std::get<std::string>(dim));
+    }
+    shape += EncodeTestProtoBytesField(1, dim_proto);
+  }
+  const std::string tensor_type = EncodeTestProtoVarintField(1, static_cast<uint64_t>(elem_type)) +
+                                  EncodeTestProtoBytesField(2, shape);
+  return EncodeTestProtoBytesField(1, name) +
+         EncodeTestProtoBytesField(2, EncodeTestProtoBytesField(1, tensor_type));
+}
+
+std::string EncodeTestIntAttr(const std::string& name, int64_t value) {
+  return EncodeTestProtoBytesField(1, name) +
+         EncodeTestProtoVarintField(3, static_cast<uint64_t>(value)) +
+         EncodeTestProtoVarintField(20, 2);
+}
+
+std::string EncodeTestFp16Initializer(const std::string& name, int64_t rows, int64_t cols,
+                                      float scale, float bias) {
+  std::string raw(static_cast<size_t>(rows * cols) * sizeof(uint16_t), '\0');
+  for (int64_t r = 0; r < rows; ++r) {
+    for (int64_t c = 0; c < cols; ++c) {
+      const float v = bias + scale * static_cast<float>((r + 1) * (c + 1) - 3 * c);
+      const uint16_t bits = FastFloat32ToFloat16(v);
+      std::memcpy(raw.data() + static_cast<size_t>(r * cols + c) * sizeof(uint16_t), &bits,
+                  sizeof(uint16_t));
+    }
+  }
+  return EncodeTestProtoVarintField(1, static_cast<uint64_t>(rows)) +
+         EncodeTestProtoVarintField(1, static_cast<uint64_t>(cols)) +
+         EncodeTestProtoVarintField(2, 10) +  // ONNX FLOAT16
+         EncodeTestProtoBytesField(8, name) +
+         EncodeTestProtoBytesField(9, raw);
+}
+
+std::string BuildIsolatedMlxPagedAttentionModelBytes() {
+  constexpr int32_t kInt32 = 6;
+  constexpr int32_t kInt64 = 7;
+  constexpr int32_t kFloat16 = 10;
+  constexpr int64_t kVocabSize = 8;
+  constexpr int64_t kBlockSize = 4;
+  constexpr int64_t kKvHeads = 1;
+  constexpr int64_t kHeadSize = 8;
+
+  const auto make_gather = [](const std::string& node_name, const std::string& table,
+                              const std::string& out) {
+    return EncodeTestProtoBytesField(1, table) +
+           EncodeTestProtoBytesField(1, "input_ids") +
+           EncodeTestProtoBytesField(2, out) +
+           EncodeTestProtoBytesField(3, node_name) +
+           EncodeTestProtoBytesField(4, "Gather") +
+           EncodeTestProtoBytesField(5, EncodeTestIntAttr("axis", 0));
+  };
+
+  std::string paged_attn;
+  for (const char* input : {"q", "k", "v", "past_key_values.0.key", "past_key_values.0.value",
+                            "cumulative_sequence_lengths", "past_sequence_lengths",
+                            "block_table"}) {
+    paged_attn += EncodeTestProtoBytesField(1, input);
+  }
+  for (const char* output : {"logits", "present.0.key", "present.0.value"}) {
+    paged_attn += EncodeTestProtoBytesField(2, output);
+  }
+  paged_attn += EncodeTestProtoBytesField(3, "paged_attention_0");
+  paged_attn += EncodeTestProtoBytesField(4, "PagedAttention");
+  paged_attn += EncodeTestProtoBytesField(5, EncodeTestIntAttr("num_heads", 1));
+  paged_attn += EncodeTestProtoBytesField(5, EncodeTestIntAttr("kv_num_heads", kKvHeads));
+  paged_attn += EncodeTestProtoBytesField(5, EncodeTestIntAttr("is_causal", 1));
+  paged_attn += EncodeTestProtoBytesField(7, "com.microsoft");
+
+  std::string graph;
+  graph += EncodeTestProtoBytesField(1, make_gather("gather_q", "embed_q", "q"));
+  graph += EncodeTestProtoBytesField(1, make_gather("gather_k", "embed_k", "k"));
+  graph += EncodeTestProtoBytesField(1, make_gather("gather_v", "embed_v", "v"));
+  graph += EncodeTestProtoBytesField(1, paged_attn);
+  graph += EncodeTestProtoBytesField(2, "mlx_isolated_paged_attention");
+  graph += EncodeTestProtoBytesField(
+      5, EncodeTestFp16Initializer("embed_q", kVocabSize, kHeadSize, 0.03f, 0.15f));
+  graph += EncodeTestProtoBytesField(
+      5, EncodeTestFp16Initializer("embed_k", kVocabSize, kHeadSize, 0.025f, -0.10f));
+  graph += EncodeTestProtoBytesField(
+      5, EncodeTestFp16Initializer("embed_v", kVocabSize, kHeadSize, 0.04f, 0.05f));
+
+  graph += EncodeTestProtoBytesField(
+      11, EncodeTestTensorValueInfo("input_ids", kInt64, {std::string{"num_tokens"}}));
+  graph += EncodeTestProtoBytesField(
+      11, EncodeTestTensorValueInfo("cumulative_sequence_lengths", kInt32,
+                                    {std::string{"batch_plus_1"}}));
+  graph += EncodeTestProtoBytesField(
+      11, EncodeTestTensorValueInfo("past_sequence_lengths", kInt32, {std::string{"batch"}}));
+  graph += EncodeTestProtoBytesField(
+      11, EncodeTestTensorValueInfo("block_table", kInt32,
+                                    {std::string{"batch"}, std::string{"max_blocks"}}));
+  graph += EncodeTestProtoBytesField(
+      11, EncodeTestTensorValueInfo("past_key_values.0.key", kFloat16,
+                                    {std::string{"num_blocks"}, kBlockSize, kKvHeads, kHeadSize}));
+  graph += EncodeTestProtoBytesField(
+      11, EncodeTestTensorValueInfo("past_key_values.0.value", kFloat16,
+                                    {std::string{"num_blocks"}, kBlockSize, kKvHeads, kHeadSize}));
+
+  graph += EncodeTestProtoBytesField(
+      12, EncodeTestTensorValueInfo("logits", kFloat16, {std::string{"num_tokens"}, kHeadSize}));
+  graph += EncodeTestProtoBytesField(
+      12, EncodeTestTensorValueInfo("present.0.key", kFloat16,
+                                    {std::string{"num_blocks"}, kBlockSize, kKvHeads, kHeadSize}));
+  graph += EncodeTestProtoBytesField(
+      12, EncodeTestTensorValueInfo("present.0.value", kFloat16,
+                                    {std::string{"num_blocks"}, kBlockSize, kKvHeads, kHeadSize}));
+
+  const std::string onnx_opset =
+      EncodeTestProtoBytesField(1, "") + EncodeTestProtoVarintField(2, 21);
+  const std::string ms_opset =
+      EncodeTestProtoBytesField(1, "com.microsoft") + EncodeTestProtoVarintField(2, 1);
+  return EncodeTestProtoVarintField(1, 9) +
+         EncodeTestProtoBytesField(7, graph) +
+         EncodeTestProtoBytesField(8, onnx_opset) +
+         EncodeTestProtoBytesField(8, ms_opset);
+}
+
+struct ScopedTempModelDir {
+  std::filesystem::path path;
+  explicit ScopedTempModelDir(std::filesystem::path dir) : path(std::move(dir)) {}
+  ~ScopedTempModelDir() {
+    std::error_code ec;
+    std::filesystem::remove_all(path, ec);
+  }
+};
+
+// Exercises the real MLX certification path (Model::CreateSession -> ReadPagedHostViewGraph ->
+// HasCertifiedPagedHostViews() == true), PagedKeyValueCache::UpdateState reduced aliased KV
+// bindings, and numerical equivalence against the full-cache baseline across bucket growth and
+// shrinkage on MLXExecutionProvider.
+TEST(PagedKeyValueCacheManifestTest,
+     MlxCertifiedHostViewsReduceAliasedBindingsAndMatchFullCacheAcrossBucketResize) {
+  if (FindRegisteredEpDevices("MLXExecutionProvider").empty()) {
+    GTEST_SKIP() << "MLXExecutionProvider is not registered (pass --ep_dir containing "
+                    "libonnxruntime_mlx_ep.dylib).";
+  }
+
+  constexpr int64_t kCapacity = 16;
+  constexpr int64_t kBlockSize = 4;
+  constexpr int64_t kHeadSize = 8;
+
+  const auto temp_root = std::filesystem::temp_directory_path() /
+                         ("ortgenai_mlx_paged_host_views_" + std::to_string(std::rand()));
+  std::filesystem::create_directories(temp_root);
+  ScopedTempModelDir cleanup{temp_root};
+
+  {
+    std::ofstream onnx_out(temp_root / "decoder.onnx", std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(onnx_out.is_open());
+    const std::string model_bytes = BuildIsolatedMlxPagedAttentionModelBytes();
+    onnx_out.write(model_bytes.data(), static_cast<std::streamsize>(model_bytes.size()));
+    ASSERT_TRUE(onnx_out.good());
+  }
+  {
+    std::ofstream cfg_out(temp_root / "genai_config.json", std::ios::trunc);
+    ASSERT_TRUE(cfg_out.is_open());
+    cfg_out << R"({
+  "model": {
+    "type": "decoder",
+    "bos_token_id": 0,
+    "eos_token_id": 0,
+    "pad_token_id": 0,
+    "vocab_size": 8,
+    "context_length": 64,
+    "decoder": {
+      "session_options": {
+        "log_id": "onnxruntime-genai",
+        "session.disable_cpu_ep_fallback": "1",
+        "provider_options": [
+          {
+            "MLXExecutionProvider": {}
+          }
+        ]
+      },
+      "filename": "decoder.onnx",
+      "num_attention_heads": 1,
+      "num_key_value_heads": 1,
+      "head_size": 8,
+      "hidden_size": 8,
+      "num_hidden_layers": 1,
+      "inputs": {
+        "input_ids": "input_ids",
+        "block_table": "block_table",
+        "cumulative_sequence_lengths": "cumulative_sequence_lengths",
+        "past_sequence_lengths": "past_sequence_lengths",
+        "past_key_names": "past_key_values.%d.key",
+        "past_value_names": "past_key_values.%d.value"
+      },
+      "outputs": {
+        "logits": "logits",
+        "present_key_names": "present.%d.key",
+        "present_value_names": "present.%d.value"
+      }
+    }
+  },
+  "search": {
+    "max_length": 64,
+    "do_sample": false
+  },
+  "engine": {
+    "dynamic_batching": {
+      "block_size": 4,
+      "num_blocks": 16,
+      "max_batch_size": 4,
+      "prefix_caching": false
+    }
+  }
+})";
+    ASSERT_TRUE(cfg_out.good());
+  }
+
+  ScopedEnvironmentVariable load_config_from_model{"ORT_LOAD_CONFIG_FROM_MODEL", "0"};
+
+  struct MlxFixture {
+    std::shared_ptr<Model> model;
+    DecoderOnly_Model* decoder{};
+    std::shared_ptr<Engine> owner;
+    std::unique_ptr<PagedKeyValueCache> cache;
+    std::shared_ptr<GeneratorParams> params;
+    std::unique_ptr<ModelIO> state;
+  };
+
+  const auto make_fixture = [&](const char* opt_in_value, bool expect_certified) {
+    ScopedEnvironmentVariable host_views{"ORTGENAI_MLX_PAGED_HOST_VIEWS", opt_in_value};
+    auto config = CreateConfig(GetOrtEnv(), temp_root.string().c_str());
+    MlxFixture fixture;
+    fixture.model = CreateModel(GetOrtEnv(), std::move(config));
+    EXPECT_EQ(fixture.model->HasCertifiedPagedHostViews(), expect_certified);
+    fixture.decoder = dynamic_cast<DecoderOnly_Model*>(fixture.model.get());
+    EXPECT_NE(fixture.decoder, nullptr);
+    fixture.owner = MakeDoublesEngine(fixture.model, /*capacity=*/4, EosToken(*fixture.model)).engine;
+    fixture.cache = MakePagedCache(fixture.model);
+    fixture.params = CreateGeneratorParams(*fixture.model);
+    fixture.state = std::make_unique<ModelIO>(*fixture.params, *fixture.model);
+    return fixture;
+  };
+
+  auto baseline = make_fixture("0", false);
+  auto candidate = make_fixture("1", true);
+  ASSERT_NE(baseline.decoder, nullptr);
+  ASSERT_NE(candidate.decoder, nullptr);
+  ASSERT_TRUE(candidate.model->HasCertifiedPagedHostViews());
+
+  const auto run_step = [&](MlxFixture& fixture,
+                            const std::vector<std::shared_ptr<Request>>& requests,
+                            const std::vector<int64_t>& token_ids,
+                            const std::vector<int32_t>& cum_seqlens,
+                            const std::vector<int32_t>& past_seqlens,
+                            int64_t expected_bound_blocks) -> std::vector<float> {
+    auto& state = *fixture.state;
+    fixture.cache->UpdateState(state, requests);
+    auto* backing_k = fixture.cache->Cache()[0].first;
+    auto* backing_v = fixture.cache->Cache()[0].second;
+
+    EXPECT_EQ(state.inputs_.size(), 3u);
+    EXPECT_EQ(state.outputs_.size(), 2u);
+    EXPECT_EQ(state.inputs_[0], state.outputs_[0]);
+    EXPECT_EQ(state.inputs_[1], state.outputs_[1]);
+    EXPECT_EQ(state.inputs_[0]->GetTensorRawData(), backing_k->GetTensorRawData());
+    EXPECT_EQ(state.inputs_[1]->GetTensorRawData(), backing_v->GetTensorRawData());
+    EXPECT_EQ(state.inputs_[0]->GetTensorTypeAndShapeInfo()->GetShape(),
+              (std::vector<int64_t>{expected_bound_blocks, kBlockSize, 1, kHeadSize}));
+    EXPECT_EQ(state.inputs_[1]->GetTensorTypeAndShapeInfo()->GetShape(),
+              (std::vector<int64_t>{expected_bound_blocks, kBlockSize, 1, kHeadSize}));
+
+    auto& allocator = fixture.model->allocator_cpu_;
+    const std::array<int64_t, 1> ids_shape{static_cast<int64_t>(token_ids.size())};
+    auto ids_tensor = OrtValue::CreateTensor<int64_t>(allocator, ids_shape);
+    std::copy(token_ids.begin(), token_ids.end(), ids_tensor->GetTensorMutableData<int64_t>());
+
+    const std::array<int64_t, 1> cum_shape{static_cast<int64_t>(cum_seqlens.size())};
+    auto cum_tensor = OrtValue::CreateTensor<int32_t>(allocator, cum_shape);
+    std::copy(cum_seqlens.begin(), cum_seqlens.end(), cum_tensor->GetTensorMutableData<int32_t>());
+
+    const std::array<int64_t, 1> past_shape{static_cast<int64_t>(past_seqlens.size())};
+    auto past_tensor = OrtValue::CreateTensor<int32_t>(allocator, past_shape);
+    std::copy(past_seqlens.begin(), past_seqlens.end(), past_tensor->GetTensorMutableData<int32_t>());
+
+    const std::array<int64_t, 2> logits_shape{static_cast<int64_t>(token_ids.size()), kHeadSize};
+    auto logits_tensor = OrtValue::CreateTensor<Ort::Float16_t>(allocator, logits_shape);
+
+    const std::array<const char*, 6> input_names{
+        "input_ids",
+        "cumulative_sequence_lengths",
+        "past_sequence_lengths",
+        state.input_names_[0],
+        state.input_names_[1],
+        state.input_names_[2],
+    };
+    const std::array<const OrtValue*, 6> inputs{
+        ids_tensor.get(),
+        cum_tensor.get(),
+        past_tensor.get(),
+        state.inputs_[0],
+        state.inputs_[1],
+        state.inputs_[2],
+    };
+    const std::array<const char*, 3> output_names{
+        "logits",
+        state.output_names_[0],
+        state.output_names_[1],
+    };
+    std::array<OrtValue*, 3> outputs{
+        logits_tensor.get(),
+        state.outputs_[0],
+        state.outputs_[1],
+    };
+
+    fixture.decoder->session_decoder_->Run(nullptr, input_names.data(), inputs.data(),
+                                           input_names.size(), output_names.data(), outputs.data(),
+                                           output_names.size());
+
+    const auto* half_logits = logits_tensor->GetTensorData<Ort::Float16_t>();
+    std::vector<float> result(token_ids.size() * static_cast<size_t>(kHeadSize));
+    for (size_t i = 0; i < result.size(); ++i) {
+      result[i] = Float16ToFloat32(half_logits[i].value);
+      EXPECT_TRUE(std::isfinite(result[i])) << "index " << i;
+    }
+    return result;
+  };
+
+  const auto expect_logits_close = [](const std::vector<float>& actual,
+                                      const std::vector<float>& expected, const char* phase) {
+    ASSERT_EQ(actual.size(), expected.size()) << phase;
+    for (size_t i = 0; i < actual.size(); ++i) {
+      EXPECT_NEAR(actual[i], expected[i], 1e-3f) << phase << " index " << i;
+    }
+  };
+
+  // Step 1: initial small bucket (request A prefills 2 tokens -> physical block 0 -> bucket 1).
+  const std::array<int32_t, 2> prompt_a{1, 2};
+  auto base_a = CreateRequestWithPrompt(baseline.owner, prompt_a);
+  auto view_a = CreateRequestWithPrompt(candidate.owner, prompt_a);
+  baseline.cache->Add(base_a);
+  baseline.cache->AppendTokens(base_a);
+  candidate.cache->Add(view_a);
+  candidate.cache->AppendTokens(view_a);
+
+  const auto step1_base = run_step(baseline, {base_a}, {1, 2}, {0, 2}, {0}, kCapacity);
+  const auto step1_view = run_step(candidate, {view_a}, {1, 2}, {0, 2}, {0}, /*expected_bound_blocks=*/1);
+  expect_logits_close(step1_view, step1_base, "step1_initial_small_bucket");
+
+  // Step 2: bucket growth (request B prefills 16 tokens -> physical blocks 1..4 -> bucket 8)
+  // while request A decodes a 3rd token attending to its cached block-0 KV.
+  const std::array<int32_t, 16> prompt_b{2, 3, 4, 5, 6, 7, 1, 2, 3, 4, 5, 6, 7, 1, 2, 3};
+  auto base_b = CreateRequestWithPrompt(baseline.owner, prompt_b);
+  auto view_b = CreateRequestWithPrompt(candidate.owner, prompt_b);
+  baseline.cache->Add(base_b);
+  baseline.cache->AppendTokens(base_b);
+  candidate.cache->Add(view_b);
+  candidate.cache->AppendTokens(view_b);
+
+  std::vector<int64_t> step2_ids{3};
+  step2_ids.insert(step2_ids.end(), prompt_b.begin(), prompt_b.end());
+  const auto step2_base = run_step(baseline, {base_a, base_b}, step2_ids, {0, 1, 17}, {2, 0}, kCapacity);
+  const auto step2_view = run_step(candidate, {view_a, view_b}, step2_ids, {0, 1, 17}, {2, 0},
+                                   /*expected_bound_blocks=*/8);
+  expect_logits_close(step2_view, step2_base, "step2_bucket_growth");
+
+  // Step 3: bucket shrinkage (remove request B so only request A on block 0 remains -> bucket 1)
+  // and decode request A's 4th token attending to all 3 cached tokens written across steps 1 and 2.
+  baseline.cache->Remove(base_b);
+  candidate.cache->Remove(view_b);
+
+  const auto step3_base = run_step(baseline, {base_a}, {4}, {0, 1}, {3}, kCapacity);
+  const auto step3_view = run_step(candidate, {view_a}, {4}, {0, 1}, {3}, /*expected_bound_blocks=*/1);
+  expect_logits_close(step3_view, step3_base, "step3_bucket_shrinkage");
+
+  // Step 4: verify reservation-driven growth and release-driven shrinkage through UpdateState.
+  {
+    const std::array requests{PagedCacheReservationRequest{view_a.get(), 21, false}};
+    auto reservation = candidate.cache->Reserve(requests);
+    candidate.cache->UpdateState(*candidate.state, {view_a}, reservation, 6);
+    EXPECT_EQ(candidate.state->inputs_[0], candidate.state->outputs_[0]);
+    EXPECT_EQ(candidate.state->inputs_[0]->GetTensorRawData(),
+              candidate.cache->Cache()[0].first->GetTensorRawData());
+    EXPECT_EQ(candidate.state->inputs_[0]->GetTensorTypeAndShapeInfo()->GetShape()[0], 8);
+  }
+  candidate.cache->UpdateState(*candidate.state, {view_a});
+  EXPECT_EQ(candidate.state->inputs_[0], candidate.state->outputs_[0]);
+  EXPECT_EQ(candidate.state->inputs_[0]->GetTensorRawData(),
+            candidate.cache->Cache()[0].first->GetTensorRawData());
+  EXPECT_EQ(candidate.state->inputs_[0]->GetTensorTypeAndShapeInfo()->GetShape()[0], 1);
 }
 
 TEST(PagedKeyValueCacheManifestTest, PackedScaleCapacityUsesExactBytes) {
