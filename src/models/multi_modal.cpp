@@ -20,6 +20,15 @@ namespace Generators {
 
 namespace {
 
+// Holds the vector and an index, not an element reference: the first State::Run can grow outputs_ for extra outputs.
+struct OrtValuePointerRestore {
+  std::vector<OrtValue*>& slots;
+  size_t index;
+  OrtValue* value;
+
+  ~OrtValuePointerRestore() { slots[index] = value; }
+};
+
 int64_t GetNumImageTokens(const std::vector<ExtraInput>& extra_inputs) {
   for (size_t i = 0; i < extra_inputs.size(); ++i) {
     if (extra_inputs[i].name == Config::Defaults::NumImageTokens) {
@@ -70,6 +79,19 @@ int64_t GetImageFeatureBatchSize(const std::vector<ExtraInput>& extra_inputs, co
   return GetQwenImageCount(extra_inputs);
 }
 
+// True when `session` declares a leading dimension of exactly one for `input_name`: such an
+// encoder takes one image per run, while a symbolic leading dimension takes a whole batch.
+bool DeclaresUnitBatch(const OrtSession& session, const std::string& input_name) {
+  const auto names = session.GetInputNames();
+  for (size_t i = 0; i < names.size(); ++i) {
+    if (names[i] == input_name) {
+      const auto shape = session.GetInputTypeInfo(i)->GetTensorTypeAndShapeInfo().GetShape();
+      return !shape.empty() && shape.front() == 1;
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 std::shared_ptr<Model> MultiModalLanguageModel::Create(std::unique_ptr<Config> config, OrtEnv& ort_env, bool vision, bool speech) {
@@ -79,12 +101,19 @@ std::shared_ptr<Model> MultiModalLanguageModel::Create(std::unique_ptr<Config> c
 }
 
 MultiModalLanguageModel::MultiModalLanguageModel(std::unique_ptr<Config> config, OrtEnv& ort_env, bool vision, bool speech)
-    : Model(std::move(config)) {
+    : Model(std::move(config)), ort_env_{&ort_env} {
   // The non-decoder models don't support graph capture because of control flow nodes, so disable graph capture for them
   if (vision) {
     vision_session_options_ = OrtSessionOptions::Create();
     vision_device_ = CreateSessionOptionsFromConfig(config_->model.vision.session_options.has_value() ? config_->model.vision.session_options.value() : config_->model.decoder.session_options, *vision_session_options_, true, /*disable_graph_capture=*/true);
     vision_session_ = CreateSession(ort_env, config_->model.vision.filename, vision_session_options_.get());
+    // Graph bytes handed over with OgaConfigAddModelData need only outlive model creation, so a
+    // video encoder supplied that way cannot wait for the first video request.
+    if (const auto& video_filename = config_->model.vision.video_filename;
+        !video_filename.empty() && !config_->memory_assets_only_ &&
+        config_->model_data_spans_.count(video_filename) != 0) {
+      GetVideoVisionSession();
+    }
   }
 
   if (speech) {
@@ -151,6 +180,19 @@ std::unique_ptr<State> MultiModalLanguageModel::CreateState(DeviceSpan<int32_t> 
   return std::make_unique<MultiModalPipelineState>(*this, sequence_lengths, params);
 }
 
+OrtSession& MultiModalLanguageModel::GetVideoVisionSession() const {
+  std::call_once(video_vision_once_, [this] {
+    if (!vision_session_options_ || config_->model.vision.video_filename.empty()) {
+      throw std::runtime_error("model.vision.video_filename is not configured, so video input is unavailable.");
+    }
+    // CreateSession only appends to the model's shared-initializer bookkeeping; the session itself is
+    // immutable once created, so a const model can build it lazily.
+    auto* self = const_cast<MultiModalLanguageModel*>(this);
+    self->video_vision_session_ = self->CreateSession(*ort_env_, config_->model.vision.video_filename, vision_session_options_.get());
+  });
+  return *video_vision_session_;
+}
+
 VisionState::VisionState(const MultiModalLanguageModel& model, const GeneratorParams& params)
     : State{params, model, model.vision_device_},
       model_{model} {}
@@ -175,7 +217,127 @@ DeviceSpan<float> VisionState::Run(int current_length, DeviceSpan<int32_t>& next
   return {};
 }
 
+DeviceSpan<float> NemotronOmniVisionState::Run(int current_length, DeviceSpan<int32_t>& next_tokens, DeviceSpan<int32_t> next_indices) {
+  if (model_.config_->model.vision.run_options.has_value()) {
+    State::SetRunOptions(model_.config_->model.vision.run_options.value());
+  }
+
+  const auto& vision_config = model_.config_->model.vision;
+  auto find = [](const std::vector<const char*>& names, const std::string& wanted, const char* kind) {
+    for (size_t i = 0; i < names.size(); ++i) {
+      if (wanted == names[i]) return i;
+    }
+    throw std::runtime_error(std::string("NemotronOmniVisionState: vision ") + kind + " \"" + wanted + "\" is not bound.");
+  };
+  const size_t pixel_index = find(input_names_, vision_config.inputs.pixel_values, "input");
+  const size_t features_index = find(output_names_, vision_config.outputs.image_features, "output");
+
+  const auto pixel_info = inputs_[pixel_index]->GetTensorTypeAndShapeInfo();
+  const auto pixel_shape = pixel_info->GetShape();  // [num_slices, channels, height, width]
+  // A config overlay can point model.vision at a graph whose input is not pixels, such as a row
+  // selection over features that were computed before this request. There is nothing to slice.
+  if (pixel_shape.size() != 4) {
+    State::Run(*model_.vision_session_);
+    return {};
+  }
+  const int64_t num_slices = pixel_shape[0];
+  const int64_t channels = pixel_shape[1];
+  if (num_slices <= 0 || pixel_shape[2] <= 0 || pixel_shape[3] <= 0) {
+    throw std::runtime_error("NemotronOmniVisionState: pixel_values has shape [" + std::to_string(num_slices) + ", " +
+                             std::to_string(channels) + ", " + std::to_string(pixel_shape[2]) + ", " +
+                             std::to_string(pixel_shape[3]) + "]; the slice count, height and width must be positive.");
+  }
+
+  // 3 channels are one RGB image; 6 are the two RGB frames of a video tubelet.
+  OrtSession* session = model_.vision_session_.get();
+  if (channels == 6) {
+    if (vision_config.video_filename.empty()) {
+      throw std::runtime_error("NemotronOmniVisionState: got video pixel_values but model.vision.video_filename is not set.");
+    }
+    session = &model_.GetVideoVisionSession();
+  } else if (channels != 3) {
+    throw std::runtime_error("NemotronOmniVisionState: pixel_values has " + std::to_string(channels) +
+                             " channels; expected 3 (image) or 6 (video tubelet).");
+  }
+
+  // One slice fills the whole buffer, and an encoder with a symbolic batch dimension takes every
+  // slice in one run (a video encoder that pairs consecutive frames itself): run it as it stands.
+  if (num_slices == 1 || !DeclaresUnitBatch(*session, vision_config.inputs.pixel_values)) {
+    State::Run(*session);
+    return {};
+  }
+
+  const auto features_info = outputs_[features_index]->GetTensorTypeAndShapeInfo();
+  const auto features_shape = features_info->GetShape();  // [total_tokens, hidden]
+  if (features_shape.empty() || features_shape.back() <= 0) {
+    throw std::runtime_error("NemotronOmniVisionState: the image_features buffer has no positive hidden size (rank " +
+                             std::to_string(features_shape.size()) + ").");
+  }
+  const int64_t hidden_size = features_shape.back();
+  const int64_t total_tokens = static_cast<int64_t>(features_info->GetElementCount()) / hidden_size;
+  if (total_tokens <= 0) {
+    throw std::runtime_error("NemotronOmniVisionState: the image_features buffer holds no image token, but pixel_values has " +
+                             std::to_string(num_slices) + " slices.");
+  }
+  if (total_tokens % num_slices != 0) {
+    throw std::runtime_error("NemotronOmniVisionState: " + std::to_string(total_tokens) + " image tokens cannot be split over " +
+                             std::to_string(num_slices) + " equally sized slices.");
+  }
+  const int64_t tokens_per_slice = total_tokens / num_slices;
+
+  OrtValue* pixel_batch = inputs_[pixel_index];
+  OrtValue* feature_batch = outputs_[features_index];
+
+  const auto pixel_type = pixel_info->GetElementType();
+  const size_t pixel_slice_bytes = static_cast<size_t>(pixel_shape[1] * pixel_shape[2] * pixel_shape[3]) * Ort::SizeOf(pixel_type);
+  const size_t feature_slice_bytes = static_cast<size_t>(tokens_per_slice * hidden_size) * Ort::SizeOf(features_info->GetElementType());
+  auto features_bytes = ByteWrapTensor(*p_session_device_, *feature_batch);
+
+  // pixel_values is the caller's tensor and may sit in device memory, which the host cannot read.
+  // Where a tensor can be bound at a byte offset from the batch's address (host memory, and the
+  // devices that say so), each slice is a view into the batch that keeps its memory info, so the
+  // session is handed the slice the same way it is handed the whole batch above and nothing is
+  // copied. Elsewhere that address is a buffer handle, and an offset from it names no memory: the
+  // device copies each slice into a tensor of its own instead.
+  DeviceInterface& pixel_device = DeviceForTensor(*pixel_batch, *p_session_device_);
+  const bool view_slices = pixel_device.SupportsOffsetTensorViews();
+  DeviceSpan<uint8_t> pixel_bytes;
+  if (!view_slices) {
+    pixel_bytes = ByteWrapTensor(pixel_device, *pixel_batch);
+  }
+  const std::vector<int64_t> slice_shape{1, pixel_shape[1], pixel_shape[2], pixel_shape[3]};
+
+  // Each run binds one slice's tensors, which die with their loop iteration.
+  const OrtValuePointerRestore restore_pixels{inputs_, pixel_index, pixel_batch};
+  const OrtValuePointerRestore restore_features{outputs_, features_index, feature_batch};
+
+  for (int64_t slice = 0; slice < num_slices; ++slice) {
+    const size_t pixel_offset = static_cast<size_t>(slice) * pixel_slice_bytes;
+    std::unique_ptr<OrtValue> slice_pixels;
+    if (view_slices) {
+      auto* pixel_data = static_cast<uint8_t*>(pixel_batch->GetTensorMutableRawData());
+      slice_pixels = OrtValue::CreateTensor(pixel_batch->GetTensorMemoryInfo(), pixel_data + pixel_offset,
+                                            pixel_slice_bytes, slice_shape, pixel_type);
+    } else {
+      slice_pixels = OrtValue::CreateTensor(pixel_device.GetAllocator(), slice_shape, pixel_type);
+      ByteWrapTensor(pixel_device, *slice_pixels).CopyFrom(pixel_bytes.subspan(pixel_offset, pixel_slice_bytes));
+    }
+    auto slice_features = OrtValue::CreateTensor(p_session_device_->GetAllocator(),
+                                                 std::vector<int64_t>{tokens_per_slice, hidden_size}, features_info->GetElementType());
+
+    inputs_[pixel_index] = slice_pixels.get();
+    outputs_[features_index] = slice_features.get();
+    State::Run(*session);
+    features_bytes.subspan(static_cast<size_t>(slice) * feature_slice_bytes, feature_slice_bytes)
+        .CopyFrom(ByteWrapTensor(*p_session_device_, *slice_features));
+  }
+  return {};
+}
+
 std::unique_ptr<VisionState> CreateVisionState(const MultiModalLanguageModel& model, const GeneratorParams& params) {
+  if (model.config_->model.type == "nemotron_h_omni") {
+    return std::make_unique<NemotronOmniVisionState>(model, params);
+  }
   if (ModelType::IsQwenVLFamily(model.config_->model.type)) {
     return std::make_unique<QwenVisionState>(model, params);
   }
@@ -391,6 +553,12 @@ void EmbeddingState::SetExtraInputs(const int64_t num_images, const int64_t num_
                                                            model_.config_->model.embedding.inputs.image_features,
                                                            num_images, num_image_tokens_);
     image_features_->Add();
+  } else if (model_.session_info_.HasInput(model_.config_->model.embedding.inputs.image_features)) {
+    image_features_ = std::make_unique<MultiModalFeatures>(*this, MultiModalFeatures::Mode::Input,
+                                                           model_.config_->model.embedding.inputs.image_features,
+                                                           num_images, 0);
+    image_features_->Add();
+    image_features_->AllocateEmptyFeatures();
   }
   if (model_.speech_session_) {
     audio_features_ = std::make_unique<MultiModalFeatures>(*this, MultiModalFeatures::Mode::Input,  // Optional model input
@@ -410,7 +578,7 @@ void EmbeddingState::SetExtraInputs(const int64_t num_images, const int64_t num_
 
 void EmbeddingState::UpdateInputsOutputs(DeviceSpan<int32_t>& next_tokens, bool is_prompt) {
   input_ids_.Update(next_tokens);
-  if (model_.vision_session_) image_features_->Update(is_prompt);
+  if (image_features_) image_features_->Update(is_prompt);
   if (audio_features_) audio_features_->Update(is_prompt);
 }
 
