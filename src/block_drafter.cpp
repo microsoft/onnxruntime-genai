@@ -288,7 +288,7 @@ void BlockDrafterSampleLatticePath(const BlockDrafterLattice& lattice, size_t st
 
 namespace {
 
-// std::bit_cast, which the Android NDK's standard library does not have.
+// std::bit_cast for the C++17 builds (Android and GCC before 10, cmake/cxx_standard.cmake).
 template <typename To, typename From>
 inline To BitCast(const From& from) {
   static_assert(sizeof(To) == sizeof(From) && std::is_trivially_copyable_v<From>);
@@ -311,8 +311,9 @@ inline float ExpNonPositive(float x) {
   poly = poly * r + 0.5f;
   poly = poly * r + 1.0f;
   poly = poly * r + 1.0f;
-  const int32_t exponent = BitCast<int32_t>(shifted) - BitCast<int32_t>(kRound);
-  return BitCast<float>(BitCast<int32_t>(poly) + (exponent << 23));
+  // Unsigned: the exponent is negative, and before C++20 a negative value must not be shifted left.
+  const uint32_t exponent = BitCast<uint32_t>(shifted) - BitCast<uint32_t>(kRound);
+  return BitCast<float>(BitCast<uint32_t>(poly) + (exponent << 23));
 }
 
 // Log-softmax of one lattice row's scores times `scale`; -inf for the scores that are not finite. False when none is.
