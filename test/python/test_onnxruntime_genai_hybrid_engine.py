@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import itertools
 import json
 import logging
 import os
@@ -198,6 +200,7 @@ def ubtree_cuda_package(monkeypatch):
 # Verification rows run wider kernels than one-token decode, so equal state still gives logits a few FP16 steps apart.
 _MAX_TIE_STEPS = 8
 _MAX_MEAN_ERROR_STEPS = 4
+_UBTREE_MAX_NEW_TOKENS = 64
 
 
 def _run_ubtree_cuda(model_dir, capture, batch_size, drafting):
@@ -221,7 +224,7 @@ def _run_ubtree_cuda(model_dir, capture, batch_size, drafting):
         ]
     )
     engine = og.Engine(model)
-    max_new_tokens = 64
+    max_new_tokens = _UBTREE_MAX_NEW_TOKENS
     sinks = {}
     results = []
     for prompt in prompts:
@@ -244,7 +247,10 @@ def _run_ubtree_cuda(model_dir, capture, batch_size, drafting):
 
 
 def _target_rows(trace, results):
-    """The traced target row behind every generated token of each request, in request order."""
+    """The traced target row behind every generated token of each request, in request order.
+
+    A turn that ends early also keeps the row that picked its stop token, which the Engine does not emit.
+    """
     traced = {}
     for line in trace.splitlines():
         _, found, record = line.partition("SpeculativeTrace ")
@@ -262,28 +268,64 @@ def _target_rows(trace, results):
         )
         remaining.remove(rows)
         assert [row["position"] for row in rows] == list(range(prompt_length, prompt_length + len(rows)))
-        assert len(rows) >= len(tokens)
-        ordered.append(rows[: len(tokens)])
+        count = min(len(tokens) + 1, _UBTREE_MAX_NEW_TOKENS)
+        assert len(rows) >= count
+        ordered.append(rows[:count])
     return ordered
 
 
 def _assert_rows_match_up_to_ties(reference, drafted, label):
-    """Compare target rows over the common prefix; the rows may pick different tokens only on a rounding-level tie."""
+    """Compare target rows up to the first different token, which must be a rounding-level tie of the same two tokens."""
 
     def steps(row):
         return (row["target_logit"] - row["runner_up_logit"]) / float(np.spacing(np.float16(row["target_logit"])))
 
     errors = []
-    for expected, actual in zip(reference, drafted, strict=False):
+    tied = False
+    for expected, actual in itertools.zip_longest(reference, drafted):
+        assert expected and actual, f"{label}: {len(reference)} target-only rows, {len(drafted)} UBTree rows"
         where = f"{label}, position {expected['position']}: target-only={expected}, UBTree={actual}"
         if expected["target"] != actual["target"]:
-            assert expected["target"] == actual["runner_up"], where
+            assert (expected["target"], expected["runner_up"]) == (actual["runner_up"], actual["target"]), where
             assert max(steps(expected), steps(actual)) <= _MAX_TIE_STEPS, where
+            tied = True
             break
         if expected["runner_up"] == actual["runner_up"]:
             errors.append(abs(steps(expected) - steps(actual)))
-    assert errors, label
-    assert np.mean(errors) <= _MAX_MEAN_ERROR_STEPS, f"{label}: mean margin error of {np.mean(errors):.1f} FP16 steps"
+    assert errors or tied, f"{label}: no comparable rows"
+    if errors:
+        error = np.mean(errors)
+        assert error <= _MAX_MEAN_ERROR_STEPS, f"{label}: mean margin error of {error:.1f} FP16 steps"
+
+
+def _row(target, runner_up, runner_up_logit=24.0, position=0):
+    return {
+        "position": position,
+        "target": target,
+        "target_logit": 25.0,
+        "runner_up": runner_up,
+        "runner_up_logit": runner_up_logit,
+    }
+
+
+_TIE = 25.0 - 1 / 64  # one FP16 step below 25
+
+
+@pytest.mark.parametrize(
+    ("reference", "drafted", "matches"),
+    [
+        ([_row(1, 2), _row(3, 4, _TIE), _row(5, 6)], [_row(1, 2), _row(4, 3, _TIE)], True),
+        ([_row(3, 4, _TIE)], [_row(4, 3, _TIE)], True),
+        ([_row(1, 2), _row(3, 4)], [_row(1, 2)], False),
+        ([_row(1, 2), _row(3, 4, _TIE)], [_row(1, 2), _row(5, 3, _TIE)], False),
+        ([_row(3, 4)], [_row(4, 3, _TIE)], False),
+        ([_row(1, 2)], [_row(1, 2, _TIE)], False),
+    ],
+    ids=["tie", "first_row_tie", "truncated", "unrelated_winner", "not_a_tie", "margin_error"],
+)
+def test_ubtree_row_comparison_accepts_only_ties(reference, drafted, matches):
+    with contextlib.nullcontext() if matches else pytest.raises(AssertionError):
+        _assert_rows_match_up_to_ties(reference, drafted, "request")
 
 
 @pytest.mark.parametrize("capture", [False, True], ids=["eager", "captured"])
@@ -295,7 +337,7 @@ def test_ubtree_cuda_long_prompt_matches_target_only(ubtree_cuda_package, monkey
         capfd.readouterr()
         results = _run_ubtree_cuda(ubtree_cuda_package, capture, batch_size, drafting)
         rows.append(_target_rows(capfd.readouterr().out, results))
-        assert len(results[0][1]) == 64, "the long prompt did not exercise all 64 tokens"
+        assert len(results[0][1]) == _UBTREE_MAX_NEW_TOKENS, "the long prompt did not exercise every token"
     for request, (reference, drafted) in enumerate(zip(*rows, strict=True)):
         _assert_rows_match_up_to_ties(reference, drafted, f"request {request}")
 
