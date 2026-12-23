@@ -42,6 +42,9 @@ struct Qwen4DraftProposalError : std::runtime_error {
 inline constexpr const char* kQwen4FoldCtl = "fold.ctl";
 // Speculative-tree verification input of a tree-capable target (int32 [batch * rows]; -2 marks a linear request).
 inline constexpr const char* kQwen4TreeParentIds = "tree_parent_ids";
+// The number of pending_state_update.* rows of each slot that the target applies to its recurrent states before the
+// tokens.
+inline constexpr const char* kQwen4PendingStateUpdateCount = "pending_state_update_count";
 inline constexpr const char* kQwen4FoldCtxCommit = "fold.ctx_commit";
 inline constexpr const char* kQwen4FoldCtxA = "fold.ctx_a";
 inline constexpr const char* kQwen4FoldPtrs = "fold.ptrs";

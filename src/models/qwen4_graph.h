@@ -1186,6 +1186,16 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   void RunHeadOnce(HeadSession& head, int rows);
   void ClearHead();
   void ReplayStateUpdates(int src_bank, size_t kept_count);
+  // Keeps the first kept_count rows of the verify step that read src_bank: replays them, or leaves the deferred ones to
+  // the next step.
+  void CommitStateUpdates(int src_bank, size_t kept_count);
+  // count: the pending rows of the next target run; -1 turns deferral off for it.
+  void SetPendingStateUpdates(int count);
+  DevTensor& StateUpdateTensor(const std::string& name, int bank) const;
+  // Binds a pending_state_update* input for slots [first_slot, first_slot + batch) of a run that reads `bank`. Prompt
+  // runs and batched decoding never defer. Returns false for any other input.
+  bool BindPendingStateUpdateInput(OrtIoBinding& binding, const std::string& name, int first_slot, int batch, int bank,
+                                   bool may_defer);
   void ReplayStateUpdatesSlot(int src_bank, int slot, size_t kept_count);
   Qwen4CycleRecord WaitCycleSlot(int slot);
   void CheckDeviceStatus(const char* where, const Direction* dir);
@@ -1327,6 +1337,16 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   std::map<std::string, std::unique_ptr<DevTensor>> store_;                 // in-place KV / positions
   std::map<std::string, std::unique_ptr<DevTensor>> shared_;                // index_key buffers
   std::map<std::string, std::unique_ptr<DevTensor>> state_update_tensors_;  // compact state_update.* outputs
+  // Deferred state updates: a target with the inputs pending_state_update.<layer>.* and pending_state_update_count
+  // applies the accepted transitions of a verify step at the start of the next one instead of having the plane replay
+  // them. The captures of these states alternate between two buffers (state_update_tensors_ for bank 0, these for bank
+  // 1).
+  std::map<std::string, std::unique_ptr<DevTensor>> state_update_alternate_tensors_;
+  // int32 words: the count the decode graph reads, -1, 0, 1, .., kMaxVerifyRows, then -1 for every slot.
+  PlaneBuffer pending_counts_;
+  bool deferred_state_updates_{false};    // the target has the pending inputs
+  bool deferral_active_{false};           // the running decode defers its updates
+  int replay_deferred_generic_count_{0};  // trailing generic descriptors that deferral makes unnecessary
   std::map<std::string, size_t> store_slot_bytes_;
   std::map<std::string, size_t> shared_slot_bytes_;
   std::map<std::string, size_t> bank_slot_bytes_;
