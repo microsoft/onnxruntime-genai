@@ -4444,7 +4444,10 @@ TEST_F(Qwen4PlaneStagedPleTest, FailuresTheHostToleratesAreNotLeftAsTheLastCudaE
   // The memory was never registered.
   EXPECT_NE(plane_->host_unregister(memory.data()), 0);
   EXPECT_EQ(module_->PeekLastError(), 0);
-  EXPECT_NE(plane_->host_get_device_pointer(&device_pointer, memory.data(), 0), 0);
+
+  // Only a null host pointer fails on every system: where the GPU can access pageable memory (HMM), any other host address
+  // has a device pointer without a registration.
+  EXPECT_NE(plane_->host_get_device_pointer(&device_pointer, nullptr, 0), 0);
   EXPECT_EQ(module_->PeekLastError(), 0);
 }
 
