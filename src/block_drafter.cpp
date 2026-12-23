@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -284,6 +285,57 @@ void BlockDrafterSampleLatticePath(const BlockDrafterLattice& lattice, size_t st
   }
 }
 
+namespace {
+
+// exp(x) for x <= 0 with a relative error below 3e-7. Plain arithmetic, so the loops calling it vectorize.
+inline float ExpNonPositive(float x) {
+  x = x > -87.0f ? x : -87.0f;
+  constexpr float kRound = 12582912.0f;  // 1.5 * 2^23: adding it leaves the nearest integer in the low mantissa bits
+  const float shifted = x * 1.44269504f + kRound;
+  const float n = shifted - kRound;
+  const float r = (x - n * 0.693359375f) + n * 2.12194440e-4f;
+  float poly = 1.0f / 720.0f;
+  poly = poly * r + 1.0f / 120.0f;
+  poly = poly * r + 1.0f / 24.0f;
+  poly = poly * r + 1.0f / 6.0f;
+  poly = poly * r + 0.5f;
+  poly = poly * r + 1.0f;
+  poly = poly * r + 1.0f;
+  const int32_t exponent = std::bit_cast<int32_t>(shifted) - std::bit_cast<int32_t>(kRound);
+  return std::bit_cast<float>(std::bit_cast<int32_t>(poly) + (exponent << 23));
+}
+
+// Log-softmax of one lattice row's scores times `scale`; -inf for the scores that are not finite. False when none is.
+bool LatticeRowLogSoftmax(const float* row, size_t count, float scale, float* out) {
+  constexpr float kMax = std::numeric_limits<float>::max();
+  constexpr float kNegInf = -std::numeric_limits<float>::infinity();
+  float row_max = kNegInf;
+  for (size_t i = 0; i < count; ++i) {
+    out[i] = row[i] > -0.5f * kMax && row[i] <= kMax ? row[i] : kNegInf;
+    row_max = std::max(row_max, out[i]);
+  }
+  if (row_max == kNegInf) return false;
+  constexpr size_t kLanes = 4;
+  float sums[kLanes]{};
+  size_t i = 0;
+  for (; i + kLanes <= count; i += kLanes) {
+    for (size_t lane = 0; lane < kLanes; ++lane) {
+      out[i + lane] = (out[i + lane] - row_max) * scale;
+      sums[lane] += ExpNonPositive(out[i + lane]);
+    }
+  }
+  float sum = (sums[0] + sums[1]) + (sums[2] + sums[3]);
+  for (; i < count; ++i) {
+    out[i] = (out[i] - row_max) * scale;
+    sum += ExpNonPositive(out[i]);
+  }
+  const float log_sum = std::log(sum);
+  for (size_t j = 0; j < count; ++j) out[j] -= log_sum;
+  return true;
+}
+
+}  // namespace
+
 void BuildUbTreeProposal(const BlockDrafterLattice& lattice, int32_t anchor_token, size_t budget,
                          size_t supertree_width, float depth_bonus,
                          std::vector<int32_t>& out_tokens,
@@ -308,13 +360,12 @@ void BuildUbTreeProposal(const BlockDrafterLattice& lattice, int32_t anchor_toke
   const size_t max_nodes = 1 + depth_count * width;
   const size_t actual_budget = std::min(budget, max_nodes - 1);
   constexpr float neg_inf = -std::numeric_limits<float>::max();
-  const auto valid_edge = [](float score) { return std::isfinite(score) && score > neg_inf * 0.5f; };
 
   // Called on every speculative step, so the working vectors keep their capacity between calls.
   thread_local struct Scratch {
     std::vector<int32_t> tokens, parents, depths, frontier_nodes, next_frontier_nodes, old_to_new;
     std::vector<float> scores, log_probs, frontier_scores, frontier_log_probs, next_frontier_scores,
-        next_frontier_log_probs, expanded_log_probs, kept_scores;
+        next_frontier_log_probs, expanded_log_probs, edge_scores, edge_log_probs, kept_scores;
     std::vector<size_t> frontier_cands, next_frontier_cands, order;
     std::vector<std::pair<float, size_t>> expanded;
   } scratch;
@@ -347,8 +398,12 @@ void BuildUbTreeProposal(const BlockDrafterLattice& lattice, int32_t anchor_toke
   auto& next_frontier_cands = scratch.next_frontier_cands;
   auto& next_frontier_scores = scratch.next_frontier_scores;
   auto& next_frontier_log_probs = scratch.next_frontier_log_probs;
-  expanded.resize(width * candidate_k);
-  expanded_log_probs.assign(width * candidate_k, 0.0f);
+  auto& edge_scores = scratch.edge_scores;
+  auto& edge_log_probs = scratch.edge_log_probs;  // at temperature 1
+  edge_scores.resize(candidate_k);
+  edge_log_probs.resize(candidate_k);
+  expanded.reserve(width * candidate_k);
+  expanded_log_probs.resize(width * candidate_k);
   auto& kept_scores = scratch.kept_scores;  // selection scores of the nodes picked so far
   kept_scores.clear();
   next_frontier_nodes.assign(width, 0);
@@ -356,43 +411,32 @@ void BuildUbTreeProposal(const BlockDrafterLattice& lattice, int32_t anchor_toke
   next_frontier_scores.assign(width, neg_inf);
   next_frontier_log_probs.assign(width, 0.0f);
 
+  float threshold = neg_inf;  // selection score of the budget-th best node so far
   for (size_t depth = 0; depth < depth_count; ++depth) {
     const float* depth_edges = lattice.scores.data() + depth * candidate_k * candidate_k;
     const int32_t* depth_cands = lattice.candidate_ids.data() + depth * candidate_k;
+    const float min_score = threshold - depth_bonus * static_cast<float>(depth + 1);
+    expanded.clear();
     for (size_t p = 0; p < width; ++p) {
       const float f_score = frontier_scores[p];
-      const float* edge_row = depth_edges + frontier_cands[p] * candidate_k;
-      float row_max = neg_inf;
-      if (f_score > neg_inf * 0.5f) {
-        for (size_t s = 0; s < candidate_k; ++s) {
-          if (valid_edge(edge_row[s])) row_max = std::max(row_max, edge_row[s]);
-        }
-      }
+      if (!(f_score > neg_inf * 0.5f)) continue;
       // DFlash 2 emits raw logits, while UBTree emits log probabilities. Normalize both per predecessor.
-      float log_sum = 0.0f;
-      float log_sum_1 = 0.0f;
-      if (row_max != neg_inf) {
-        float sum = 0.0f;
-        float sum_1 = 0.0f;
-        for (size_t s = 0; s < candidate_k; ++s) {
-          if (valid_edge(edge_row[s])) {
-            sum += std::exp((edge_row[s] - row_max) * inv_temperature);
-            sum_1 += std::exp(edge_row[s] - row_max);
-          }
-        }
-        log_sum = std::log(sum);
-        log_sum_1 = std::log(sum_1);
+      if (!LatticeRowLogSoftmax(depth_edges + frontier_cands[p] * candidate_k, candidate_k, inv_temperature,
+                                edge_scores.data())) {
+        continue;
+      }
+      const float* row_log_probs = edge_scores.data();
+      if (inv_temperature != 1.0f) {
+        LatticeRowLogSoftmax(depth_edges + frontier_cands[p] * candidate_k, candidate_k, 1.0f, edge_log_probs.data());
+        row_log_probs = edge_log_probs.data();
       }
       for (size_t s = 0; s < candidate_k; ++s) {
+        const float val = f_score + edge_scores[s];
+        // An expansion below `min_score` ranks after `actual_budget` nodes, and so do its descendants.
+        if (!(val > neg_inf * 0.5f) || val < min_score) continue;
         const size_t flat = p * candidate_k + s;
-        const float raw_edge = edge_row[s];
-        float val = neg_inf;
-        if (row_max != neg_inf && valid_edge(raw_edge)) {
-          val = f_score + ((raw_edge - row_max) * inv_temperature - log_sum);
-          if (!std::isfinite(val)) val = neg_inf;
-          expanded_log_probs[flat] = frontier_log_probs[p] + ((raw_edge - row_max) - log_sum_1);
-        }
-        expanded[flat] = {val, flat};
+        expanded_log_probs[flat] = frontier_log_probs[p] + row_log_probs[s];
+        expanded.emplace_back(val, flat);
       }
     }
     const auto better = [](const auto& a, const auto& b) {
@@ -415,7 +459,6 @@ void BuildUbTreeProposal(const BlockDrafterLattice& lattice, int32_t anchor_toke
         sorted = expanded.size();
       }
       const float sc = expanded[idx].first;
-      if (sc <= neg_inf * 0.5f) break;
       const size_t flat = expanded[idx].second;
       const size_t p_slot = flat / candidate_k;
       const size_t succ = flat % candidate_k;
@@ -455,7 +498,7 @@ void BuildUbTreeProposal(const BlockDrafterLattice& lattice, int32_t anchor_toke
     if (kept_scores.size() >= actual_budget) {
       std::nth_element(kept_scores.begin(), kept_scores.begin() + static_cast<std::ptrdiff_t>(actual_budget - 1),
                        kept_scores.end(), std::greater<float>());
-      const float threshold = kept_scores[actual_budget - 1];
+      threshold = kept_scores[actual_budget - 1];
       for (size_t slot = 0; slot < picked; ++slot) {
         if (frontier_scores[slot] + depth_bonus * static_cast<float>(depth + 1) < threshold) {
           frontier_scores[slot] = neg_inf;
