@@ -188,9 +188,7 @@ jobs:
           ORTGENAI_LOG_ORT_LIB: '1'
           ORT_LIB_PATH: ${{ github.workspace }}/ort/lib/libonnxruntime.dylib
           DYLD_LIBRARY_PATH: ${{ github.workspace }}/ort/lib:${{ github.workspace }}/${{ env.BUILD_DIR }}/Release
-        run: |
-          "$BUILD_DIR/Release/unit_tests"
-          "$BUILD_DIR/Release/engine_unit_tests" --gtest_filter="MarianShortlistTests.*"
+        run: '"$BUILD_DIR/Release/unit_tests"'
 
       - name: Verify build artifacts
         if: always()

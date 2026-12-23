@@ -2,9 +2,13 @@
 // Licensed under the MIT License.
 
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <cfenv>
+#include <cfloat>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -508,6 +512,219 @@ TEST(MarianCacheTests, BatchedShortlistIsolatesPerRowSourceCopyTokens) {
 
     gen->GenerateNextToken();
     EXPECT_TRUE(gen->IsDone());
+  }
+}
+
+void WriteShortlistLogitsParityModel(
+    const std::filesystem::path& dir_path,
+    int64_t accuracy_level,
+    const std::array<float, 8 * 32>& embed_table,
+    const std::vector<uint8_t>& w_q4,
+    const std::array<float, 8>& w_scales,
+    const std::array<float, 8>& lm_bias,
+    bool write_shortlist) {
+  {
+    std::vector<uint8_t> g;
+    PbStrField(g, 2, "enc");
+    auto n_gath = PbNode("Gather", {"embed_table", "input_ids"}, {"encoder_outputs"}, {PbIntAttr("axis", 0)});
+    PbBytesField(g, 1, n_gath.data(), n_gath.size());
+    auto i_emb = PbInit("embed_table", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {8, 32}, embed_table.data(), sizeof(embed_table));
+    PbBytesField(g, 5, i_emb.data(), i_emb.size());
+    auto in0 = PbValueInfo("input_ids", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32, {{"batch", 0}, {"seq", 0}});
+    auto in1 = PbValueInfo("attention_mask", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32, {{"batch", 0}, {"seq", 0}});
+    for (const auto& in_vi : {in0, in1}) PbBytesField(g, 11, in_vi.data(), in_vi.size());
+    auto out0 = PbValueInfo("encoder_outputs", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {{"batch", 0}, {"seq", 0}, {"", 32}});
+    PbBytesField(g, 12, out0.data(), out0.size());
+    auto m = PbModel(g, /*include_ms_domain=*/false);
+    WriteBinary(dir_path / "encoder.onnx", m.data(), m.size());
+  }
+  {
+    std::vector<uint8_t> g;
+    PbStrField(g, 2, "dec");
+    const int64_t zero_idx = 0;
+    const std::array<float, 32> zero32{};
+    auto n_rnn = PbNode("Add", {"rnn_states_prev", "zero_rnn"}, {"rnn_states"});
+    auto n_hid = PbNode("Gather", {"encoder_hidden_states", "zero_idx"}, {"hidden_out"}, {PbIntAttr("axis", 1)});
+    auto n_mm = PbNode(
+        "MatMulNBits",
+        {"hidden_out", "w_q4", "w_scales"},
+        {"mm_out"},
+        {PbIntAttr("K", 32), PbIntAttr("N", 8), PbIntAttr("bits", 4),
+         PbIntAttr("block_size", 32), PbIntAttr("accuracy_level", accuracy_level)},
+        "com.microsoft");
+    auto n_bias = PbNode("Add", {"mm_out", "lm_bias"}, {"logits"});
+    for (const auto& n : {n_rnn, n_hid, n_mm, n_bias}) PbBytesField(g, 1, n.data(), n.size());
+
+    auto i_zr = PbInit("zero_rnn", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {1, 1, 32}, zero32.data(), sizeof(zero32));
+    auto i_idx = PbInit("zero_idx", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, {}, &zero_idx, sizeof(zero_idx));
+    auto i_wq4 = PbInit("w_q4", ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, {8, 1, 16}, w_q4.data(), w_q4.size());
+    auto i_ws = PbInit("w_scales", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {8, 1}, w_scales.data(), sizeof(w_scales));
+    auto i_b = PbInit("lm_bias", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {1, 8}, lm_bias.data(), sizeof(lm_bias));
+    for (const auto& init : {i_zr, i_idx, i_wq4, i_ws, i_b}) PbBytesField(g, 5, init.data(), init.size());
+
+    auto in0 = PbValueInfo("input_ids", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32, {{"batch", 0}});
+    auto in1 = PbValueInfo("encoder_hidden_states", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {{"batch", 0}, {"seq", 0}, {"", 32}});
+    auto in2 = PbValueInfo("encoder_attention_mask", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32, {{"batch", 0}, {"seq", 0}});
+    auto in3 = PbValueInfo("rnn_states_prev", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {{"", 3}, {"batch", 0}, {"", 32}});
+    auto in4 = PbValueInfo("past_key_values_length", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, {{"", 1}});
+    for (const auto& in_vi : {in0, in1, in2, in3, in4}) PbBytesField(g, 11, in_vi.data(), in_vi.size());
+
+    auto out0 = PbValueInfo("logits", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {{"batch", 0}, {"", 8}});
+    auto out1 = PbValueInfo("rnn_states", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {{"", 3}, {"batch", 0}, {"", 32}});
+    for (const auto& out_vi : {out0, out1}) PbBytesField(g, 12, out_vi.data(), out_vi.size());
+
+    auto m = PbModel(g, /*include_ms_domain=*/true);
+    WriteBinary(dir_path / "decoder.onnx", m.data(), m.size());
+  }
+
+  const std::string genai_cfg = R"({
+    "model": {
+      "type": "marian-ssru",
+      "vocab_size": 8,
+      "bos_token_id": 7,
+      "eos_token_id": 0,
+      "pad_token_id": 7,
+      "context_length": 32,
+      "encoder": {
+        "filename": "encoder.onnx",
+        "hidden_size": 32,
+        "head_size": 4,
+        "inputs": {"input_ids": "input_ids", "attention_mask": "attention_mask"},
+        "outputs": {"encoder_outputs": "encoder_outputs"}
+      },
+      "decoder": {
+        "filename": "decoder.onnx",
+        "hidden_size": 32,
+        "head_size": 4,
+        "session_options": {"provider_options": []},
+        "inputs": {
+          "input_ids": "input_ids",
+          "encoder_hidden_states": "encoder_hidden_states",
+          "encoder_attention_mask": "encoder_attention_mask",
+          "rnn_states_prev": "rnn_states_prev",
+          "past_key_values_length": "past_key_values_length"
+        },
+        "outputs": {"logits": "logits", "rnn_states": "rnn_states"}
+      }
+    },
+    "search": {
+      "do_sample": false,
+      "max_length": 16,
+      "num_beams": 1,
+      "top_k": 1
+    }
+  })";
+  WriteBinary(dir_path / "genai_config.json", genai_cfg.data(), genai_cfg.size());
+
+  if (write_shortlist) {
+    const std::string shortlist_cfg = R"({
+      "version": 1,
+      "vocab_size": 8,
+      "encoding": "bitset_base64_le",
+      "include_source_input_ids": true,
+      "default": {"active_count": 3, "bitset_b64": "iQ=="},
+      "by_prefix_token": {}
+    })";
+    WriteBinary(dir_path / "vocab_shortlist.json", shortlist_cfg.data(), shortlist_cfg.size());
+  }
+}
+
+TEST(MarianCacheTests, ShortlistSourceCopyLogitsMatchUnshortlistedAndRoundingModes) {
+  // 1. Compare shortlisted extra-token logits against an unshortlisted OgaModel for both INT8 (accuracy_level = 4)
+  //    and FP32 (accuracy_level = 0) SIMD paths.
+  std::array<float, 8 * 32> embed{};
+  for (size_t i = 0; i < 32; ++i) {
+    embed[5 * 32 + i] = (static_cast<float>(static_cast<int>((i * 17u + 3u) % 251u) - 125)) * 0.37f;
+    embed[6 * 32 + i] = (static_cast<float>(static_cast<int>((i * 29u + 11u) % 251u) - 125)) * 0.23f;
+  }
+  std::vector<uint8_t> w_q4(8 * 16);
+  for (size_t i = 0; i < w_q4.size(); ++i) {
+    w_q4[i] = static_cast<uint8_t>((i * 73u + 19u) & 0xFFu);
+  }
+  const std::array<float, 8> w_scales{0.5f, 0.25f, -0.3f, 0.75f, 0.1f, 0.45f, -0.65f, 0.2f};
+  const std::array<float, 8> lm_bias{-0.5f, 0.0f, 0.25f, 1.0f, -1.5f, 0.75f, -0.25f, 0.5f};
+
+  for (int64_t accuracy_level : {int64_t{0}, int64_t{4}}) {
+    SCOPED_TRACE(accuracy_level);
+    ScopedTempDir sl_dir("oga_marian_sl_logits");
+    ScopedTempDir ref_dir("oga_marian_ref_logits");
+    WriteShortlistLogitsParityModel(sl_dir.path, accuracy_level, embed, w_q4, w_scales, lm_bias, /*write_shortlist=*/true);
+    WriteShortlistLogitsParityModel(ref_dir.path, accuracy_level, embed, w_q4, w_scales, lm_bias, /*write_shortlist=*/false);
+
+    auto sl_model = OgaModel::Create(fs::path{sl_dir.path.native()}.string().c_str());
+    auto ref_model = OgaModel::Create(fs::path{ref_dir.path.native()}.string().c_str());
+    auto sl_gen = CreateGenerator(*sl_model, {5, 0, 6, 0});
+    auto ref_gen = CreateGenerator(*ref_model, {5, 0, 6, 0});
+
+    auto sl_tensor = sl_gen->GetLogits();
+    auto ref_tensor = ref_gen->GetLogits();
+    const auto* sl_logits = static_cast<const float*>(sl_tensor->Data());
+    const auto* ref_logits = static_cast<const float*>(ref_tensor->Data());
+
+    EXPECT_NEAR(sl_logits[0 * 8 + 5], ref_logits[0 * 8 + 5], 1e-4f);
+    EXPECT_NEAR(sl_logits[1 * 8 + 6], ref_logits[1 * 8 + 6], 1e-4f);
+    EXPECT_FLOAT_EQ(sl_logits[0 * 8 + 6], -FLT_MAX);
+    EXPECT_FLOAT_EQ(sl_logits[1 * 8 + 5], -FLT_MAX);
+  }
+
+  // 2. Verify exact .5 ties-to-even and non-default IEEE-754 rounding modes via public GetLogits() when ORT runs INT8
+  //    block quantization (or 135.25 / -135.25 on CPUs where ORT MatMulNBits falls back to FP32):
+  //    Row 0 (tok 5): {+127, +0.5, +1.5, +2.5, +3.5, +0.25} -> INT8 nearest-even 135, downward 133, upward 138.
+  //    Row 1 (tok 6): {-127, -0.5, -1.5, -2.5, -3.5, -0.25} -> INT8 nearest-even -135, downward -138, upward -133.
+  std::array<float, 8 * 32> tie_embed{};
+  tie_embed[5 * 32 + 0] = 127.0f;
+  tie_embed[5 * 32 + 1] = 0.5f;
+  tie_embed[5 * 32 + 2] = 1.5f;
+  tie_embed[5 * 32 + 3] = 2.5f;
+  tie_embed[5 * 32 + 4] = 3.5f;
+  tie_embed[5 * 32 + 5] = 0.25f;
+  tie_embed[6 * 32 + 0] = -127.0f;
+  tie_embed[6 * 32 + 1] = -0.5f;
+  tie_embed[6 * 32 + 2] = -1.5f;
+  tie_embed[6 * 32 + 3] = -2.5f;
+  tie_embed[6 * 32 + 4] = -3.5f;
+  tie_embed[6 * 32 + 5] = -0.25f;
+
+  std::vector<uint8_t> unit_w_q4(8 * 16, 0x88);
+  std::fill_n(unit_w_q4.data() + 5 * 16, 16, uint8_t{0x99});
+  std::fill_n(unit_w_q4.data() + 6 * 16, 16, uint8_t{0x99});
+  const std::array<float, 8> unit_scales{1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+  const std::array<float, 8> zero_bias{};
+
+  ScopedTempDir tie_dir("oga_marian_sl_ties");
+  WriteShortlistLogitsParityModel(tie_dir.path, /*accuracy_level=*/4, tie_embed, unit_w_q4, unit_scales, zero_bias, /*write_shortlist=*/true);
+  auto tie_model = OgaModel::Create(fs::path{tie_dir.path.native()}.string().c_str());
+
+  const auto eval_tie_pair = [&]() {
+    auto gen = CreateGenerator(*tie_model, {5, 0, 6, 0});
+    auto tensor = gen->GetLogits();
+    const auto* logits = static_cast<const float*>(tensor->Data());
+    return std::make_pair(logits[0 * 8 + 5], logits[1 * 8 + 6]);
+  };
+
+  const auto nearest = eval_tie_pair();
+  if (nearest.first == 135.25f) {
+    EXPECT_FLOAT_EQ(nearest.second, -135.25f);
+  } else {
+    EXPECT_FLOAT_EQ(nearest.first, 135.0f);
+    EXPECT_FLOAT_EQ(nearest.second, -135.0f);
+
+#if defined(FE_DOWNWARD) && defined(FE_UPWARD)
+    struct ScopedRoundingMode {
+      int saved{std::fegetround()};
+      ~ScopedRoundingMode() { std::fesetround(saved); }
+    } restore_round;
+
+    ASSERT_EQ(std::fesetround(FE_DOWNWARD), 0);
+    const auto downward = eval_tie_pair();
+    EXPECT_FLOAT_EQ(downward.first, 133.0f);
+    EXPECT_FLOAT_EQ(downward.second, -138.0f);
+
+    ASSERT_EQ(std::fesetround(FE_UPWARD), 0);
+    const auto upward = eval_tie_pair();
+    EXPECT_FLOAT_EQ(upward.first, 138.0f);
+    EXPECT_FLOAT_EQ(upward.second, -133.0f);
+#endif
   }
 }
 
