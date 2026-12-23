@@ -14,6 +14,9 @@ for speculative decoding. The packages target NVIDIA GPUs with the CUDA plugin e
   INT4 symmetric block-32 GPTQ codes for the decoder (q/k/v and the output gate share one projection, as do the MLP
   gate and up projections), and an INT4 GPTQ LM head (`lm_head_gptq.py`; FP16 activations and scales; `"lm_head": 8`
   keeps an RTN INT8 head).
+- INT4 scales keep six (BF16) or nine (FP16) significant bits (`quant_utils.short_scales`), so that the CUDA tensor-core
+  GEMV dequantizes with one FMA instead of two operations. The KLD does not change; `build_ubtree_package.py` rounds the
+  scales of an older source package in a copy of its weights.
 - With `fused_swiglu`, each MLP gate/up projection applies the SwiGLU itself (`MatMulNBits` `activation="swiglu"`,
   gate and up rows interleaved in blocks of 4), which saves a kernel per layer and step.
 - `SandwichNorm` fuses each post-sublayer norm, the residual add and the next pre-sublayer norm, with FP32 `1 + w`
@@ -34,8 +37,8 @@ for speculative decoding. The packages target NVIDIA GPUs with the CUDA plugin e
   lattice, in the chain's 16 verify rows. A UBTree drafter (a checkpoint with `dflash_config.bigram_selector`, such as
   Muse-Glimmer-1.5-30B-UBTree) keeps the DFlash 2 backbone with its own candidate selector, trained for trees, and is
   exported as `ubtree.onnx` with its trained tree settings. `build_ubtree_package.py` derives either tree package from
-  a `--dflash2` package: only `model.onnx`'s graph and `genai_config.json` change, plus `ubtree.onnx` for the UBTree
-  drafter.
+  a `--dflash2` package: only `model.onnx`'s graph and `genai_config.json` change (and the INT4 scales of a source
+  without short ones), plus `ubtree.onnx` for the UBTree drafter.
 
 The operators require an ONNX Runtime build with `SandwichNorm`, the `PagedAttention` output gate
 (`output_gate` without relative attention and `output_gate_packed`), `MatMulNBits` `activation="swiglu"` (for
@@ -48,9 +51,9 @@ the INT4 tensor-core GEMV. The Engine verifies up to 15 drafts per step (16 rows
 |---|---|
 | `build_package.py` | Builds a package from the checkpoint: decoder, embedding, tokenizer files and `genai_config.json` (`--config-only` rewrites the config from `build_recipe.json`, keeping the package's paged block size; `--dflash2` adds the drafter) |
 | `build_dflash2.py` | Exports the DFlash 2 drafter (`dflash2.onnx`), or a UBTree drafter (`ubtree.onnx`), into a package built with its `aux_layers` |
-| `build_ubtree_package.py` | Derives a draft-tree package from a `--dflash2` package: `tree_parent_ids` in `model.onnx`, the tree settings in `genai_config.json` and, with `--drafter`, a UBTree drafter; the other files are hard-linked |
+| `build_ubtree_package.py` | Derives a draft-tree package from a `--dflash2` package: `tree_parent_ids` in `model.onnx`, the tree settings in `genai_config.json` and, with `--drafter`, a UBTree drafter; the other files are hard-linked, unless the INT4 scales need rounding |
 | `onnx_graph.py` | ONNX graph, external-data and checkpoint helpers shared by the builders |
-| `quant_utils.py` | Block-wise INT4 / INT8 quantization with the `MatMulNBits` encoding, MSE scale search and SM80 prepacking |
+| `quant_utils.py` | Block-wise INT4 / INT8 quantization with the `MatMulNBits` encoding, short INT4 scales, MSE scale search and SM80 prepacking |
 | `gptq.py` | Sequential GPTQ INT4 codes per layer group, calibrated on prose, code and model-written replies |
 | `kv_calibrate.py` | Per-channel INT8 (or, with `--qmax 7 --layers global`, INT4) KV cache scales from model-written replies |
 | `lm_head_gptq.py` | GPTQ INT4 codes of the LM head from the Hessian of its FP16 input (`lm_head_codes`) |
@@ -129,3 +132,7 @@ for packages derived from the same `--dflash2` package with `build_ubtree_packag
 - Concurrent requests: the `max_verify_rows` / `max_drafting_requests` / `context_only_steps` limits also bound trees.
   DFlash 2 tree at 2 / 4 / 8 / 16 requests: 590 / 762 / 1,049 / 1,573 tok/s, against 553 / 723 / 859 / 895 when
   every request verifies its full tree.
+- Short INT4 scales, the smaller drafter graph and ONNX Runtime's faster SM90 decode kernels (562 SPEED-Bench and
+  LiveCodeBench requests, one at a time, UBTree drafter with adaptive trees and FP8 prefill): 507 -> 595 decode tok/s
+  greedy and 441 -> 516 at temperature 1.0. MMLU-Pro 200 stays at 85.0%; LiveCodeBench v6 89.1% against 90.3%, within
+  the sampling error.
