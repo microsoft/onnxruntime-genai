@@ -425,6 +425,13 @@ def test_named_tensors():
     assert len(named_tensors) == 0
 
 
+@pytest.mark.parametrize("dtype", [np.int32, np.uint32, "l", "L", "q", "Q"])
+def test_numpy_integer_tensor_round_trip(dtype):
+    limits = np.iinfo(dtype)
+    values = np.array([limits.min, limits.max], dtype=dtype)
+    np.testing.assert_array_equal(og.Tensor(og.Tensor(values).as_numpy()).as_numpy(), values, strict=True)
+
+
 @pytest.mark.parametrize(
     "relative_model_path",
     (
@@ -1308,6 +1315,12 @@ def _register_florence_cuda_plugin():
     og.register_execution_provider_library("CUDAExecutionProvider", plugin_path)
 
 
+@cache
+def _register_florence_webgpu_plugin():
+    if not register_plugin_ep("webgpu") and (plugin_path := os.environ.get("ORT_WEBGPU_PLUGIN_EP_PATH")):
+        og.register_execution_provider_library("WebGpuExecutionProvider", plugin_path)
+
+
 def _florence_model_config(model_path, provider):
     config = og.Config(os.fspath(model_path))
     if provider == "cuda":
@@ -1317,14 +1330,23 @@ def _florence_model_config(model_path, provider):
         with pytest.raises(RuntimeError, match="No devices matched the filtering criteria"):
             og.Model(config)
         config.set_decoder_provider_options_hardware_device_type("cuda", "gpu")
+    elif provider == "webgpu":
+        _register_florence_webgpu_plugin()
     return config
 
 
-@pytest.mark.parametrize(("precision", "provider"), [("fp32", "cpu"), ("fp16", "cuda")])
+@pytest.mark.parametrize(
+    ("precision", "provider"), [("fp32", "cpu"), ("fp16", "cuda"), ("fp32", "webgpu"), ("fp16", "webgpu")]
+)
 @pytest.mark.parametrize("checkpoint", ["florence-2-base", "florence-2-base-ft"])
 def test_florence2_generation(request, checkpoint, precision, provider):
     model_path = get_path_for_model(request.config.getoption("--test_models"), checkpoint, precision, provider)
     config = _florence_model_config(model_path, provider)
+    if provider == "webgpu":
+        config.set_provider_option("webgpu", "enableGraphCapture", "1")
+        with pytest.raises(RuntimeError, match="Florence-2 does not support graph capture"):
+            og.Model(config)
+        config.set_provider_option("webgpu", "enableGraphCapture", "0")
     config.overlay(
         json.dumps(
             {
@@ -1336,7 +1358,7 @@ def test_florence2_generation(request, checkpoint, precision, provider):
         )
     )
     model = og.Model(config)
-    assert model.device_type == provider.upper()
+    assert model.device_type.lower() == provider
     processor = model.create_multimodal_processor()
     image_path = os.fspath(Path(__file__).resolve().parents[1] / "images" / "cars.jpg")
     images = og.Images.open(image_path)
@@ -1518,6 +1540,34 @@ def test_florence2_cached_logits_match_reference(tmp_path, precision, provider, 
                 token = int(generator.get_next_tokens()[0])
                 assert token == int(expected.argmax())
                 prefix.append(token)
+
+
+@pytest.mark.parametrize(
+    ("provider", "expected_ep"),
+    [
+        ("cuda", "CUDAExecutionProvider"),
+        ("webgpu", "WebGpuExecutionProvider"),
+        ("WebGpuExecutionProvider", "WebGpuExecutionProvider"),
+    ],
+)
+def test_florence2_example_registers_configured_plugin(monkeypatch, tmp_path, provider, expected_ep):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "examples" / "python"))
+    example = importlib.import_module("florence2")
+    (tmp_path / "genai_config.json").write_text(
+        json.dumps({"model": {"decoder": {"session_options": {"provider_options": [{provider: {}}]}}}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys, "argv", ["florence2.py", "-m", str(tmp_path), "-i", "unused.jpg", "--ep-path", "plugin"])
+    registrations = []
+    monkeypatch.setattr(og, "register_execution_provider_library", lambda *args: registrations.append(args))
+
+    def stop_after_registration(_):
+        assert registrations == [(expected_ep, "plugin")]
+        raise StopIteration
+
+    monkeypatch.setattr(og, "Model", stop_after_registration)
+    with pytest.raises(StopIteration):
+        example.main()
 
 
 def test_florence2_example_preserves_literal_ocr_angle_brackets(monkeypatch):

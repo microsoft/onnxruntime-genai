@@ -39,12 +39,26 @@ def main():
     parser.add_argument("-i", "--image", required=True)
     parser.add_argument("-t", "--task", default="<CAPTION>", help="Florence task tag, optionally followed by text")
     parser.add_argument("--max-length", type=int, default=128, help="Decoder length including the two-token seed")
-    parser.add_argument("--ep-path", help="Path to the CUDA EP plugin library for a CUDA package")
+    parser.add_argument("--ep-path", help="Path to the CUDA or WebGPU EP plugin library")
     args = parser.parse_args()
 
-    register_ep("CUDAExecutionProvider" if args.ep_path else "follow_config", args.ep_path, False)
+    config = json.loads(Path(args.model, "genai_config.json").read_text(encoding="utf-8"))
+    ep = "follow_config"
+    if args.ep_path:
+        plugin_names = {"cuda": "CUDAExecutionProvider", "webgpu": "WebGpuExecutionProvider"}
+        session_options = config["model"]["decoder"].get("session_options", {})
+        providers = {
+            name.lower().removesuffix("executionprovider")
+            for options in session_options.get("provider_options", [])
+            for name in options
+        }
+        plugins = providers & plugin_names.keys()
+        if len(plugins) != 1:
+            parser.error("--ep-path requires a model configured for exactly one CUDA or WebGPU EP")
+        ep = plugin_names[plugins.pop()]
+    register_ep(ep, args.ep_path, False)
     model = og.Model(args.model)
-    eos = json.loads(Path(args.model, "genai_config.json").read_text(encoding="utf-8"))["model"]["eos_token_id"]
+    eos = config["model"]["eos_token_id"]
     eos_ids = eos if isinstance(eos, list) else [eos]
     processor = model.create_multimodal_processor()
     inputs = processor(args.task, images=og.Images.open(args.image))

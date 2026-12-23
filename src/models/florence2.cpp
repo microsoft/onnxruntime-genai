@@ -14,6 +14,12 @@
 namespace Generators {
 namespace {
 
+std::unique_ptr<Config> ValidateFlorence2Config(std::unique_ptr<Config> config) {
+  if (IsGraphCaptureEnabled(config->model.decoder.session_options))
+    throw std::runtime_error("Florence-2 does not support graph capture");
+  return config;
+}
+
 const Tensor& RequireInput(const std::vector<ExtraInput>& inputs, std::string_view name) {
   const auto it = std::find_if(inputs.begin(), inputs.end(),
                                [name](const ExtraInput& input) { return input.name == name; });
@@ -88,7 +94,7 @@ struct Florence2State : State {
     const int source_length = static_cast<int>(source_shape[1]) + config.vision.num_visual_tokens;
     const std::array<int64_t, 2> cross_mask_shape{1, source_length};
     auto cache = std::make_unique<CrossCache>(*this, source_length);
-    auto mask = OrtValue::CreateTensor<int32_t>(model_.p_device_inputs_->GetAllocator(), cross_mask_shape);
+    auto mask = OrtValue::CreateTensor<int32_t>(model_.p_device_kvcache_->GetAllocator(), cross_mask_shape);
     std::vector<const char*> names{Florence2Model::SourceIds, Florence2Model::SourceMask, pixel_name.c_str()};
     std::vector<OrtValue*> values{source.ort_tensor_.get(), source_mask.ort_tensor_.get(), pixels.ort_tensor_.get()};
 
@@ -187,10 +193,11 @@ struct Florence2State : State {
 }  // namespace
 
 Florence2Model::Florence2Model(std::unique_ptr<Config> config, OrtEnv& ort_env)
-    : Model{std::move(config)} {
+    : Model{ValidateFlorence2Config(std::move(config))} {
   const auto& m = config_->model;
-  if (p_device_->GetType() != DeviceType::CPU && p_device_->GetType() != DeviceType::CUDA)
-    throw std::runtime_error("Florence-2 requires the CPU or CUDA execution provider");
+  if (p_device_->GetType() != DeviceType::CPU && p_device_->GetType() != DeviceType::CUDA &&
+      p_device_->GetType() != DeviceType::WEBGPU)
+    throw std::runtime_error("Florence-2 requires the CPU, CUDA, or WebGPU execution provider");
   if (config_->engine.dynamic_batching || m.encoder.session_options || config_->model.draft ||
       !m.decoder.pipeline.empty() || m.decoder.num_hidden_layers <= 0 ||
       m.vision.num_visual_tokens <= 0 || m.vision.num_visual_tokens >= m.context_length ||

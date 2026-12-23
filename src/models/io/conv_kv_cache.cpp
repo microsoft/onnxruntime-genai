@@ -106,7 +106,7 @@ ConvKeyValueCache::ConvKeyValueCache(State& state)
             "model or search.max_length > 0 (set max_length or model.context_length "
             "in genai_config.json).");
       }
-      kv_shape_[2] = seq_cap;
+      kv_shape_[2] = AlignKeyValueCacheCapacity(model_, seq_cap, kv_input_name_strings_, kv_output_name_strings_);
     } else {
       kv_empty_past_ = OrtValue::CreateTensor(Allocator(), kv_shape_, kv_type_);
     }
