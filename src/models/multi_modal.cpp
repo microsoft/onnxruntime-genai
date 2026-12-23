@@ -20,6 +20,15 @@ namespace Generators {
 
 namespace {
 
+// Holds the vector and an index, not an element reference: the first State::Run can grow outputs_ for extra outputs.
+struct OrtValuePointerRestore {
+  std::vector<OrtValue*>& slots;
+  size_t index;
+  OrtValue* value;
+
+  ~OrtValuePointerRestore() { slots[index] = value; }
+};
+
 int64_t GetNumImageTokens(const std::vector<ExtraInput>& extra_inputs) {
   for (size_t i = 0; i < extra_inputs.size(); ++i) {
     if (extra_inputs[i].name == Config::Defaults::NumImageTokens) {
@@ -291,16 +300,9 @@ DeviceSpan<float> NemotronOmniVisionState::Run(int current_length, DeviceSpan<in
   }
   const std::vector<int64_t> slice_shape{1, pixel_shape[1], pixel_shape[2], pixel_shape[3]};
 
-  struct RestoreBindings {
-    OrtValue*& input_slot;
-    OrtValue*& output_slot;
-    OrtValue* saved_input;
-    OrtValue* saved_output;
-    ~RestoreBindings() {
-      input_slot = saved_input;
-      output_slot = saved_output;
-    }
-  } restore_bindings{inputs_[pixel_index], outputs_[features_index], pixel_batch, feature_batch};
+  // Each run binds one slice's tensors, which die with their loop iteration.
+  const OrtValuePointerRestore restore_pixels{inputs_, pixel_index, pixel_batch};
+  const OrtValuePointerRestore restore_features{outputs_, features_index, feature_batch};
 
   for (int64_t slice = 0; slice < num_slices; ++slice) {
     const size_t pixel_offset = static_cast<size_t>(slice) * pixel_slice_bytes;
