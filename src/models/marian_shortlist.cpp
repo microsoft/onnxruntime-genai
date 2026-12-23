@@ -1328,12 +1328,10 @@ bool DetectMarianMatMulNBitsInt8Support(OrtEnv& ort_env, const OrtSessionOptions
     opts->SetIntraOpNumThreads(1);
     auto sess = OrtSession::Create(ort_env, proto_bytes.data(), proto_bytes.size(), opts.get());
 
-    // A = [127.0, 0.2, -128.0, 0, ..., 0]: spanning [-128, 127] gives unit scale (1.0) on both symmetric
-    // block-32 INT8 (MLAS) and asymmetric per-row INT8 (KleidiAI), quantizing 0.2 -> 0 while FP32 yields 0.2.
+    // A = [127.0, 0.4, 0, ..., 0]: INT8 quantizes 0.4 -> 0 (output 0.0), FP32 computes 0.4.
     std::array<float, 32> a_data{};
     a_data[0] = 127.0f;
-    a_data[1] = 0.2f;
-    a_data[2] = -128.0f;
+    a_data[1] = 0.4f;
     float y_data = 0.0f;
     std::array<int64_t, 2> a_shape{1, 32};
     std::array<int64_t, 2> y_shape{1, 1};
@@ -1345,7 +1343,7 @@ bool DetectMarianMatMulNBitsInt8Support(OrtEnv& ort_env, const OrtSessionOptions
     OrtValue* in_vals[] = {a_val.get()};
     OrtValue* out_vals[] = {y_val.get()};
     sess->Run(nullptr, in_names, in_vals, 1, out_names, out_vals, 1);
-    return std::fabs(y_data) < 0.1f;
+    return std::fabs(y_data) < 0.2f;
   } catch (...) {
     return false;
   }
