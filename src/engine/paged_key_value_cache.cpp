@@ -190,6 +190,17 @@ size_t CacheHeadSize(const std::shared_ptr<Model>& model, const std::string& nam
   return static_cast<size_t>(shape.back());
 }
 
+// KV heads of one layer, from the cache shape the graph declares for it. Layers of one model may differ
+// (global-attention layers with fewer, wider heads next to local ones); a symbolic head dimension falls
+// back to the configured count.
+size_t CacheKvHeads(const std::shared_ptr<Model>& model, const std::string& name) {
+  const auto shape = model->session_info_.GetInputShape(name);
+  if (shape.size() == 4 && shape[2] > 0) {
+    return static_cast<size_t>(shape[2]);
+  }
+  return static_cast<size_t>(model->config_->model.decoder.num_key_value_heads);
+}
+
 // Scale caches are Engine-owned persistent buffers. The model reads the block's existing scales
 // through the past binding and writes the scales for the tokens this step produced back through the
 // present binding, both aliased to the same allocation. Declaring only the past binding would leave
@@ -242,15 +253,17 @@ struct ScaleSideInfo {
   bool rank4 = false;
 };
 
+// kv_heads is the head count of the layer's key cache, which the scale tensor must follow.
 ScaleSideInfo ScaleCacheInfo(const std::shared_ptr<Model>& model,
                              const std::string& input_name,
                              const std::string& output_name,
-                             bool allow_rank4_side) {
+                             bool allow_rank4_side,
+                             size_t kv_heads_of_layer) {
   const auto& metadata = model->session_info_;
   const auto shape = metadata.GetInputShape(input_name);
   const auto dtype = metadata.GetInputDataType(input_name);
   const auto block_size = model->config_->engine.dynamic_batching->block_size;
-  const auto kv_heads = static_cast<int64_t>(model->config_->model.decoder.num_key_value_heads);
+  const auto kv_heads = static_cast<int64_t>(kv_heads_of_layer);
   if (!allow_rank4_side && shape.size() != 3) {
     throw std::runtime_error(
         "Paged scale cache must have rank three [num_blocks, block_size, kv_heads], got rank " +
@@ -311,7 +324,7 @@ size_t BytesPerBlock(const std::shared_ptr<Model>& model, int layer_id) {
   const size_t value_width = CacheHeadSize(model, value_name);
   const size_t block_heads = CheckedMultiply(
       static_cast<size_t>(model->config_->engine.dynamic_batching->block_size),
-      static_cast<size_t>(decoder.num_key_value_heads), "Paged cache block heads");
+      CacheKvHeads(model, key_name), "Paged cache block heads");
   const size_t key_bytes = CheckedMultiply(
       CheckedMultiply(block_heads, key_width, "Paged key cache bytes"),
       Ort::SizeOf(side_types.key_dtype), "Paged key cache bytes");
@@ -329,7 +342,8 @@ size_t BytesPerBlock(const std::shared_ptr<Model>& model, int layer_id) {
     const auto binding = ResolvePagedKeyValueSideBinding(decoder, model->session_info_, layer_id, is_key);
     if (!binding.present) continue;
     const auto info = ScaleCacheInfo(model, binding.input_name, binding.output_name,
-                                     binding.is_auto_side || decoder.kv_cache.has_value());
+                                     binding.is_auto_side || decoder.kv_cache.has_value(),
+                                     CacheKvHeads(model, key_name));
     const auto scale_bytes = CheckedMultiply(
         CheckedMultiply(block_heads, static_cast<size_t>(info.trailing_extent), "Paged side bytes"),
         Ort::SizeOf(info.dtype), "Paged side bytes");
@@ -731,7 +745,7 @@ PagedKeyValueCache::PagedKeyValueCache(std::shared_ptr<Model> model,
     const auto side_types = LayerCacheTypes(model_, layer_id);
     const std::vector<int64_t> key_shape_per_layer{static_cast<int64_t>(blocks),
                                                    static_cast<int64_t>(block_size),
-                                                   static_cast<int64_t>(decoder.num_key_value_heads),
+                                                   static_cast<int64_t>(CacheKvHeads(model, key_name)),
                                                    static_cast<int64_t>(CacheHeadSize(model, key_name))};
     auto value_shape_per_layer = key_shape_per_layer;
     value_shape_per_layer.back() = static_cast<int64_t>(CacheHeadSize(model, value_name));
@@ -757,10 +771,11 @@ PagedKeyValueCache::PagedKeyValueCache(std::shared_ptr<Model> model,
       const auto& input_name = binding.input_name;
       const auto& output_name = binding.output_name;
       const auto scale_info = ScaleCacheInfo(model, input_name, output_name,
-                                             binding.is_auto_side || decoder.kv_cache.has_value());
+                                             binding.is_auto_side || decoder.kv_cache.has_value(),
+                                             static_cast<size_t>(key_shape_per_layer[2]));
       std::vector<int64_t> scale_shape{static_cast<int64_t>(blocks),
                                        static_cast<int64_t>(block_size),
-                                       static_cast<int64_t>(decoder.num_key_value_heads)};
+                                       key_shape_per_layer[2]};
       if (scale_info.rank4) {
         scale_shape.push_back(scale_info.trailing_extent);
       }
