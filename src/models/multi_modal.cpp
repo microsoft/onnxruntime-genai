@@ -291,6 +291,17 @@ DeviceSpan<float> NemotronOmniVisionState::Run(int current_length, DeviceSpan<in
   }
   const std::vector<int64_t> slice_shape{1, pixel_shape[1], pixel_shape[2], pixel_shape[3]};
 
+  struct RestoreBindings {
+    OrtValue*& input_slot;
+    OrtValue*& output_slot;
+    OrtValue* saved_input;
+    OrtValue* saved_output;
+    ~RestoreBindings() {
+      input_slot = saved_input;
+      output_slot = saved_output;
+    }
+  } restore_bindings{inputs_[pixel_index], outputs_[features_index], pixel_batch, feature_batch};
+
   for (int64_t slice = 0; slice < num_slices; ++slice) {
     const size_t pixel_offset = static_cast<size_t>(slice) * pixel_slice_bytes;
     std::unique_ptr<OrtValue> slice_pixels;
@@ -307,18 +318,10 @@ DeviceSpan<float> NemotronOmniVisionState::Run(int current_length, DeviceSpan<in
 
     inputs_[pixel_index] = slice_pixels.get();
     outputs_[features_index] = slice_features.get();
-    try {
-      State::Run(*session);
-    } catch (...) {
-      inputs_[pixel_index] = pixel_batch;
-      outputs_[features_index] = feature_batch;
-      throw;
-    }
+    State::Run(*session);
     features_bytes.subspan(static_cast<size_t>(slice) * feature_slice_bytes, feature_slice_bytes)
         .CopyFrom(ByteWrapTensor(*p_session_device_, *slice_features));
   }
-  inputs_[pixel_index] = pixel_batch;
-  outputs_[features_index] = feature_batch;
   return {};
 }
 
