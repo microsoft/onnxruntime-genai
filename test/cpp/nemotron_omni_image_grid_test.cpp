@@ -88,4 +88,17 @@ TEST(NemotronOmniImageGridTest, RejectsAnImageWhoseShortSideScalesToNoPatch) {
   }
 }
 
+TEST(NemotronOmniImageGridTest, RejectsAnImageWhoseGridOverrunsTheBudget) {
+  // The long side fits the budget on its own (7500 patches), but the one-patch short side is
+  // raised to the pixel-shuffle factor, and two rows of it do not.
+  for (const auto [width, height] : {std::pair{120000, 8}, std::pair{8, 120000}}) {
+    const std::string message = CaptureThrowMessage([=] { NemotronOmniImagePatchGrid(width, height); });
+    EXPECT_NE(message.find("too elongated"), std::string::npos) << message;
+    EXPECT_NE(message.find(std::to_string(width) + "x" + std::to_string(height)), std::string::npos) << message;
+  }
+  // The longest two-row grid the budget holds is still accepted.
+  EXPECT_EQ(NemotronOmniImagePatchGrid(kMaxPatches / kDownsampleFactor * 16, 8),
+            (std::pair<int64_t, int64_t>{kMaxPatches / kDownsampleFactor, kDownsampleFactor}));
+}
+
 }  // namespace Generators::test
