@@ -654,6 +654,15 @@ python tools/python/qwen4/build_package_gguf.py \
 
 `--gdn-mixer` fuses the token mixer of each Gated DeltaNet layer, `CausalConvWithState` → `GatedDeltaNet` → value-head transpose → `GatedRMSNorm` (with the Splits that cut the projections and the gates out of merged tensors), into one `com.microsoft.GatedDeltaNetMixer` node in every decoder graph of the package (`model.onnx` and `model_*.onnx`). The CUDA execution provider computes a verify window of up to 8 tokens in one kernel on sm_90 and newer and runs the composition otherwise, so such a package needs an ONNX Runtime with that contrib op; state names, compact state updates and the GenAI runtime are unchanged. `gdn_mixer.apply_gdn_mixer_to_package(<package>)` applies the same pass to an existing package.
 
+`fuse_package.py <package> <output>` rewrites a package with these mixers for the other fused CUDA kernels and writes the result to a new directory (large files are hard-linked):
+
+- `GatedDeltaNetMixer` gets the `pending_state_update.*` inputs: the accepted transitions of a verify step are applied at the start of the next one, and the engine no longer replays them.
+- `QMoE` computes the shared expert: the `MatMulNBits` and `GatedAdd` behind it become its inputs 21 to 24 (INT8 weights).
+- A merged sparse-attention projection that is only split again becomes one `MatMulNBits` per part, which saves the copy for prompts.
+- The DFlash2 drafter runs everything between two projections of a sublayer in one `ShiftMixTransition`.
+
+The rewritten package needs an ONNX Runtime with these operators and inputs. Prompts use the fused recurrence kernel when the session options set `ep.cuda.gated_delta_net_bf16_precision` to `bf16`. Set `ORT_CUDA_GEMM_TACTIC_CACHE_DIR` to a writable directory to keep the GEMM tuning results between processes: it cuts the load time and the first request of a process.
+
 ## 6. Exporting Native EXL3 Model Packages (`build_package_exl3.py`)
 
 `tools/python/qwen4/build_package_exl3.py` exports a native EXL3 Qwen4 checkpoint (for example `Qwen4-35B-A3B-exl3` or
