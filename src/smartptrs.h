@@ -304,8 +304,9 @@ struct TableRowCompactionDesc {
 // Version 31: Config::Model::Decoder::Inputs gained deferred state-update input names.
 // Version 32: Sequences gained encoder/decoder prompt boundary tracking, changing Search's layout.
 // Version 33: UBTree speculative tree support (StateUpdateReplayDesc accepted_indices, CompactTableRows, Config).
-// Version 34: Config::Model::Dflash2 gained the multi-request draft limits and context_only_steps.
-inline constexpr uint32_t kDeviceInterfaceVersion = 34;
+// Version 34: State gained BindNamedInputs, changing its virtual layout.
+// Version 35: Config::Model::Dflash2 gained the multi-request draft limits and context_only_steps.
+inline constexpr uint32_t kDeviceInterfaceVersion = 35;
 
 // Dedicated (device-local) memory of a GPU whose combined memory also counts shared system memory, such as a WDDM GPU
 // on Windows. available_bytes is unset when the device-local budget and usage could not be queried.
