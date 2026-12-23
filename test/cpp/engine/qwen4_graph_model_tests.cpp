@@ -3106,9 +3106,8 @@ TEST(Qwen4CacheShapeTest, HeadGraphsThatShareACacheMustStoreOneFormat) {
   const std::string rotated = "linear;elem=int8;scale=g64;st=f16;rot=hd";
   const std::string unrotated = "linear;elem=int8;scale=g64;st=f16";
   const auto error = [](std::optional<Layers> fold, std::optional<Layers> head) {
-    const Qwen4HeadKvGraph graphs[] = {{"fold.onnx", std::move(fold)}, {"head_r2.onnx", std::move(head)}};
     try {
-      ValidateQwen4SharedHeadKvFormats(graphs);
+      ValidateQwen4SharedHeadKvFormats({"fold.onnx", std::move(fold)}, {"head_r2.onnx", std::move(head)});
     } catch (const std::runtime_error& e) {
       return std::string{e.what()};
     }

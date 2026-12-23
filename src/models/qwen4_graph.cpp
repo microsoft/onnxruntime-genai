@@ -593,8 +593,13 @@ bool SameQwen4KvFormats(std::span<const Qwen4KvCacheLayerFormat> a, std::span<co
   return std::equal(a_layers.begin(), a_layers.end(), b_layers.begin(), b_layers.end(), same_layer);
 }
 
-void ValidateQwen4SharedHeadKvFormats(std::span<const Qwen4HeadKvGraph> graphs) {
-  if (graphs.size() < 2) return;
+void ValidateQwen4SharedHeadKvFormats(const Qwen4HeadKvGraph& a, const Qwen4HeadKvGraph& b) {
+  if (!a.layers.has_value() && !b.layers.has_value()) return;
+  const std::string pair = "qwen4_graph: " + a.label + " and " + b.label + " share the MTP head KV cache, but ";
+  if (a.layers.has_value() != b.layers.has_value()) {
+    throw std::runtime_error(pair + "the KV cache format of " + (a.layers.has_value() ? b.label : a.label) +
+                             " cannot be read, so the formats cannot be compared. Use ONNX graphs for both.");
+  }
   // The fold target prefixes the head's cache inputs with "head."; the standalone head graphs do not.
   const auto head_layers = [](const Qwen4HeadKvGraph& graph) {
     auto layers = *graph.layers;
@@ -603,16 +608,7 @@ void ValidateQwen4SharedHeadKvFormats(std::span<const Qwen4HeadKvGraph> graphs) 
     }
     return layers;
   };
-  const Qwen4HeadKvGraph& first = graphs.front();
-  for (const auto& graph : graphs.subspan(1)) {
-    const std::string pair =
-        "qwen4_graph: " + first.label + " and " + graph.label + " share the MTP head KV cache, but ";
-    if (first.layers.has_value() != graph.layers.has_value()) {
-      const std::string& unread = first.layers.has_value() ? graph.label : first.label;
-      throw std::runtime_error(pair + "the KV cache format of " + unread +
-                               " cannot be read, so the formats cannot be compared. Use ONNX graphs for both.");
-    }
-    if (!first.layers.has_value() || SameQwen4KvFormats(head_layers(first), head_layers(graph))) continue;
+  if (!SameQwen4KvFormats(head_layers(a), head_layers(b))) {
     throw std::runtime_error(pair +
                              "they store it in different formats (storage type, codec, scale granularity or rotation). "
                              "Write the same KV cache format into every graph that binds the head cache.");
@@ -7077,12 +7073,10 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
     }
   }
   if (uses_head_r2 && (!fold_head_layers.has_value() || !fold_head_layers->empty())) {
-    const Qwen4HeadKvGraph graphs[] = {{target_filename, fold_head_layers}, {head_r2_filename, head_r2_kv_layers}};
-    ValidateQwen4SharedHeadKvFormats(graphs);
+    ValidateQwen4SharedHeadKvFormats({target_filename, fold_head_layers}, {head_r2_filename, head_r2_kv_layers});
   }
   if (uses_head_s12) {
-    const Qwen4HeadKvGraph graphs[] = {{head_s1_filename, head_s1_kv_layers}, {head_s2_filename, head_s2_kv_layers}};
-    ValidateQwen4SharedHeadKvFormats(graphs);
+    ValidateQwen4SharedHeadKvFormats({head_s1_filename, head_s1_kv_layers}, {head_s2_filename, head_s2_kv_layers});
   }
 
   // Each ORT session keeps the sink/ring state of a CPTC cache privately: refuse a CPTC head cache that several share.

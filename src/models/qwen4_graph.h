@@ -234,10 +234,10 @@ struct Qwen4HeadKvGraph {
   std::optional<std::vector<Qwen4KvCacheLayerFormat>> layers;
 };
 
-// Throws a std::runtime_error naming both graphs unless all of them store the head KV cache in the same format. ORT
+// Throws a std::runtime_error naming both graphs unless they store the head KV cache in the same format. ORT
 // checks the types and shapes of the bound tensors only, so graphs that disagree on the codec (for example on rotation)
-// would silently misread each other's rows. Graphs that cannot be read are accepted only when none can.
-void ValidateQwen4SharedHeadKvFormats(std::span<const Qwen4HeadKvGraph> graphs);
+// would silently misread each other's rows. A graph that cannot be read is accepted only when neither can.
+void ValidateQwen4SharedHeadKvFormats(const Qwen4HeadKvGraph& a, const Qwen4HeadKvGraph& b);
 
 void ValidateQwen4MultiSlotConfig(const Config& config, Qwen4KvCacheLayers layers = std::nullopt);
 
