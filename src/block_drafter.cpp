@@ -13,10 +13,10 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -26,6 +26,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <type_traits>
 #include <unordered_set>
 #include <utility>
 #if defined(__GLIBCXX__)
@@ -287,6 +288,15 @@ void BlockDrafterSampleLatticePath(const BlockDrafterLattice& lattice, size_t st
 
 namespace {
 
+// std::bit_cast, which the Android NDK's standard library does not have.
+template <typename To, typename From>
+inline To BitCast(const From& from) {
+  static_assert(sizeof(To) == sizeof(From) && std::is_trivially_copyable_v<From>);
+  To to;
+  std::memcpy(&to, &from, sizeof(To));
+  return to;
+}
+
 // exp(x) for x <= 0 with a relative error below 3e-7. Plain arithmetic, so the loops calling it vectorize.
 inline float ExpNonPositive(float x) {
   x = x > -87.0f ? x : -87.0f;
@@ -301,8 +311,8 @@ inline float ExpNonPositive(float x) {
   poly = poly * r + 0.5f;
   poly = poly * r + 1.0f;
   poly = poly * r + 1.0f;
-  const int32_t exponent = std::bit_cast<int32_t>(shifted) - std::bit_cast<int32_t>(kRound);
-  return std::bit_cast<float>(std::bit_cast<int32_t>(poly) + (exponent << 23));
+  const int32_t exponent = BitCast<int32_t>(shifted) - BitCast<int32_t>(kRound);
+  return BitCast<float>(BitCast<int32_t>(poly) + (exponent << 23));
 }
 
 // Log-softmax of one lattice row's scores times `scale`; -inf for the scores that are not finite. False when none is.
