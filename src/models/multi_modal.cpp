@@ -278,15 +278,30 @@ DeviceSpan<float> NemotronOmniVisionState::Run(int current_length, DeviceSpan<in
   auto features_bytes = ByteWrapTensor(*p_session_device_, *feature_batch);
 
   // pixel_values is the caller's tensor and may sit in device memory, which the host cannot read.
-  // Each slice is a view into the batch that keeps its memory info, so the session is handed the
-  // slice the same way it is handed the whole batch above and nothing is copied on the host.
-  auto* pixel_data = static_cast<uint8_t*>(pixel_batch->GetTensorMutableRawData());
+  // Where a tensor can be bound at a byte offset from the batch's address (host memory, and the
+  // devices that say so), each slice is a view into the batch that keeps its memory info, so the
+  // session is handed the slice the same way it is handed the whole batch above and nothing is
+  // copied. Elsewhere that address is a buffer handle, and an offset from it names no memory: the
+  // device copies each slice into a tensor of its own instead.
+  DeviceInterface& pixel_device = DeviceForTensor(*pixel_batch, *p_session_device_);
+  const bool view_slices = pixel_device.SupportsOffsetTensorViews();
+  DeviceSpan<uint8_t> pixel_bytes;
+  if (!view_slices) {
+    pixel_bytes = ByteWrapTensor(pixel_device, *pixel_batch);
+  }
   const std::vector<int64_t> slice_shape{1, pixel_shape[1], pixel_shape[2], pixel_shape[3]};
 
   for (int64_t slice = 0; slice < num_slices; ++slice) {
-    auto slice_pixels = OrtValue::CreateTensor(pixel_batch->GetTensorMemoryInfo(),
-                                               pixel_data + static_cast<size_t>(slice) * pixel_slice_bytes, pixel_slice_bytes,
-                                               slice_shape, pixel_type);
+    const size_t pixel_offset = static_cast<size_t>(slice) * pixel_slice_bytes;
+    std::unique_ptr<OrtValue> slice_pixels;
+    if (view_slices) {
+      auto* pixel_data = static_cast<uint8_t*>(pixel_batch->GetTensorMutableRawData());
+      slice_pixels = OrtValue::CreateTensor(pixel_batch->GetTensorMemoryInfo(), pixel_data + pixel_offset,
+                                            pixel_slice_bytes, slice_shape, pixel_type);
+    } else {
+      slice_pixels = OrtValue::CreateTensor(pixel_device.GetAllocator(), slice_shape, pixel_type);
+      ByteWrapTensor(pixel_device, *slice_pixels).CopyFrom(pixel_bytes.subspan(pixel_offset, pixel_slice_bytes));
+    }
     auto slice_features = OrtValue::CreateTensor(p_session_device_->GetAllocator(),
                                                  std::vector<int64_t>{tokens_per_slice, hidden_size}, features_info->GetElementType());
 
