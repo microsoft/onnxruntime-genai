@@ -10,16 +10,16 @@
 #include <stdexcept>
 #include <unordered_set>
 
-#if defined(_M_X64) || defined(__x86_64__) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2) || defined(__SSE2__)
-#include <emmintrin.h>
-#define OGA_MARIAN_SHORTLIST_SSE2 1
-#elif defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__aarch64__)
+#if defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__aarch64__)
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <arm64_neon.h>
 #else
 #include <arm_neon.h>
 #endif
 #define OGA_MARIAN_SHORTLIST_NEON 1
+#elif defined(_M_X64) || defined(__x86_64__) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2) || defined(__SSE2__)
+#include <emmintrin.h>
+#define OGA_MARIAN_SHORTLIST_SSE2 1
 #endif
 
 #include "json.h"
@@ -1516,14 +1516,11 @@ void QuantizeRowBlocks32Int8(
 
     row_sa[blk] = amax / 127.0f;
     const float inv = 127.0f / amax;
-    const int16x8_t s01 = vcombine_s16(vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v0, inv))),
-                                       vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v1, inv))));
-    const int16x8_t s23 = vcombine_s16(vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v2, inv))),
-                                       vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v3, inv))));
-    const int16x8_t s45 = vcombine_s16(vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v4, inv))),
-                                       vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v5, inv))));
-    const int16x8_t s67 = vcombine_s16(vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v6, inv))),
-                                       vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v7, inv))));
+    const auto quantize_s32 = [inv](float32x4_t v) { return vcvtq_s32_f32(vrndiq_f32(vmulq_n_f32(v, inv))); };
+    const int16x8_t s01 = vcombine_s16(vqmovn_s32(quantize_s32(v0)), vqmovn_s32(quantize_s32(v1)));
+    const int16x8_t s23 = vcombine_s16(vqmovn_s32(quantize_s32(v2)), vqmovn_s32(quantize_s32(v3)));
+    const int16x8_t s45 = vcombine_s16(vqmovn_s32(quantize_s32(v4)), vqmovn_s32(quantize_s32(v5)));
+    const int16x8_t s67 = vcombine_s16(vqmovn_s32(quantize_s32(v6)), vqmovn_s32(quantize_s32(v7)));
     const int8x16_t b0 = vmaxq_s8(vcombine_s8(vqmovn_s16(s01), vqmovn_s16(s23)), min_q);
     const int8x16_t b1 = vmaxq_s8(vcombine_s8(vqmovn_s16(s45), vqmovn_s16(s67)), min_q);
     vst1q_s8(blk_q, b0);
