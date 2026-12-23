@@ -7,9 +7,11 @@
 #include <fstream>
 #include <gtest/gtest.h>
 
+#include "config_utils.h"
 #include "constrained_logits_processor.h"
 #include "generator/generators.h"
 #include "models/decoder_only_pipeline.h"
+#include "models/io/conv_kv_cache.h"
 #include "models/io/dynamic_kv_cache.h"
 #include "models/io/logits.h"
 #include "models/io/shared_kv_cache.h"
@@ -902,6 +904,249 @@ TEST(KvCacheTests, AllocatesFullAndSlidingCachesWithGraphDerivedHeadShapes) {
     }
     cache.Update({}, 16);
     EXPECT_NO_THROW(cache.RewindTo(4));
+  }
+}
+
+struct BlockSizeOverrideDevice final : Generators::DeviceInterface {
+  BlockSizeOverrideDevice(Generators::DeviceInterface& base, size_t block_size)
+      : base_{base}, block_size_{block_size} {}
+
+  Generators::DeviceType GetType() const override { return base_.GetType(); }
+  void InitOrt(const OrtApi& api, Ort::Allocator& allocator) override { base_.InitOrt(api, allocator); }
+  Ort::Allocator& GetAllocator() override { return base_.GetAllocator(); }
+  std::unique_ptr<OrtMemoryInfo> GetMemoryInfo() const override { return base_.GetMemoryInfo(); }
+  std::string GetExecutionProviderName() const override { return base_.GetExecutionProviderName(); }
+  std::shared_ptr<Generators::DeviceBuffer> AllocateBase(size_t size) override { return base_.AllocateBase(size); }
+  std::shared_ptr<Generators::DeviceBuffer> WrapMemoryBase(void* memory, size_t size) override {
+    return base_.WrapMemoryBase(memory, size);
+  }
+  std::unique_ptr<Generators::Search> CreateGreedy(const Generators::GeneratorParams& params) override {
+    return base_.CreateGreedy(params);
+  }
+  std::unique_ptr<Generators::Search> CreateBeam(const Generators::GeneratorParams& params) override {
+    return base_.CreateBeam(params);
+  }
+  void Synchronize() override { base_.Synchronize(); }
+  std::unique_ptr<Generators::KeyValueCache> CreateKeyValueCache(Generators::State& state) override {
+    return base_.CreateKeyValueCache(state);
+  }
+  int GetWindowedKeyValueCacheSize(const Generators::Config::Model::Decoder& decoder,
+                                   const Generators::Config::Search& search,
+                                   int max_length) const override {
+    return base_.GetWindowedKeyValueCacheSize(decoder, search, max_length);
+  }
+  size_t GetKeyValueCacheBlockSize(const Generators::Config::SessionOptions& /*session_options*/) const override {
+    return block_size_;
+  }
+
+  Generators::DeviceInterface& base_;
+  size_t block_size_{0};
+};
+
+TEST(KvCacheTests, ParsesKvCacheBlockSizeProviderOption) {
+  Generators::Config::SessionOptions session_options;
+  EXPECT_EQ(Generators::GetKvCacheBlockSize(session_options, "RyzenAI"), 0U);
+
+  session_options.provider_options.push_back({"cpu", {{"kv_cache_block_size", "128"}}});
+  EXPECT_EQ(Generators::GetKvCacheBlockSize(session_options, "RyzenAI"), 0U);
+
+  Generators::Config::SessionOptions disabled = session_options;
+  disabled.provider_options.push_back({"ryzenai", {{"kv_cache_block_size", "0"}}});
+  EXPECT_EQ(Generators::GetKvCacheBlockSize(disabled, "RyzenAI"), 0U);
+
+  session_options.provider_options.push_back({"RyzenAI", {{"kv_cache_block_size", "256"}}});
+  EXPECT_EQ(Generators::GetKvCacheBlockSize(session_options, "RyzenAI"), 256U);
+
+  // Session setup uses the first entry for a provider, so the block size must come from the same one.
+  Generators::Config::SessionOptions aliased;
+  aliased.provider_options.push_back({"RyzenAI", {{"kv_cache_block_size", "256"}}});
+  aliased.provider_options.push_back({"RyzenAI", {{"kv_cache_block_size", "128"}}});
+  EXPECT_EQ(Generators::GetKvCacheBlockSize(aliased, "RyzenAI"), 256U);
+
+  for (const char* invalid : {"", "-1", "abc", "12.5", "999999999999", "3", "100", "4095"}) {
+    Generators::Config::SessionOptions bad_options;
+    bad_options.provider_options.push_back({"RyzenAI", {{"kv_cache_block_size", invalid}}});
+    EXPECT_THROW(Generators::GetKvCacheBlockSize(bad_options, "RyzenAI"), std::runtime_error);
+  }
+}
+
+TEST(KvCacheTests, RoundsSharedKvCacheToDeviceBlockSizeWithoutChangingMaxLength) {
+  EXPECT_EQ(Generators::RoundUpToKvCacheBlock(200, 0), 200);
+  EXPECT_EQ(Generators::RoundUpToKvCacheBlock(256, 256), 256);
+  EXPECT_EQ(Generators::RoundUpToKvCacheBlock(200, 256), 256);
+
+  struct TestCase {
+    size_t block_size;
+    bool windowed;
+    int max_length;
+    int expected_capacity;
+    int num_beams{1};
+  };
+  for (const auto& test : {TestCase{0, false, 200, 200},
+                           TestCase{256, false, 200, 256},
+                           TestCase{256, false, 256, 256},
+                           // Uniform sliding-window cache must not be rounded up.
+                           TestCase{256, true, 16, 64},
+                           // Beam search disables the shared buffer, so a sliding-window model is not padded.
+                           TestCase{256, true, 200, 0, 2}}) {
+    SCOPED_TRACE(test.block_size);
+    SCOPED_TRACE(test.windowed);
+    CacheTestModel model{false};
+    BlockSizeOverrideDevice override_device{*model.p_device_kvcache_, test.block_size};
+    model.p_device_kvcache_ = &override_device;
+
+    auto& decoder = model.config_->model.decoder;
+    decoder.num_hidden_layers = 1;
+    decoder.num_key_value_heads = 1;
+    decoder.head_size = 128;
+    if (!test.windowed)
+      decoder.sliding_window.reset();
+    else
+      decoder.sliding_window->window_size = 64;
+
+    auto session = OrtSession::Create(
+        Generators::GetOrtEnv(), std::filesystem::path{MODEL_PATH "llava/decoder.onnx"}.c_str(),
+        model.session_options_.get());
+    model.session_info_.Add(*session);
+
+    auto params = std::make_shared<Generators::GeneratorParams>(*model.config_);
+    params->search.max_length = test.max_length;
+    params->search.num_beams = test.num_beams;
+    params->search.past_present_share_buffer = true;
+    CacheTestState state{*params, model};
+    Generators::SharedKeyValueCache cache{state};
+
+    ASSERT_EQ(cache.GetPresents().size(), 2U);
+    for (const auto& present : cache.GetPresents()) {
+      const auto shape = present->GetTensorTypeAndShapeInfo()->GetShape();
+      ASSERT_EQ(shape.size(), 4U);
+      EXPECT_EQ(shape[2], test.expected_capacity);
+    }
+    EXPECT_EQ(params->search.max_length, test.max_length);
+  }
+
+  // Graph with a fixed sequence dimension on a bound present tensor (present.0.key has seq_dim=2)
+  // must not be rounded up even when the device requests a non-zero block size.
+  {
+    CacheTestModel model{false};
+    BlockSizeOverrideDevice override_device{*model.p_device_kvcache_, 256};
+    model.p_device_kvcache_ = &override_device;
+
+    auto& decoder = model.config_->model.decoder;
+    decoder.num_hidden_layers = 1;
+    decoder.num_key_value_heads = 1;
+    decoder.head_size = 128;
+    decoder.sliding_window.reset();
+
+    auto session = OrtSession::Create(
+        Generators::GetOrtEnv(), std::filesystem::path{MODEL_PATH "gemma4/dummy_text.onnx"}.c_str(),
+        model.session_options_.get());
+    model.session_info_.Add(*session);
+
+    auto params = std::make_shared<Generators::GeneratorParams>(*model.config_);
+    params->search.max_length = 200;
+    params->search.past_present_share_buffer = true;
+    CacheTestState state{*params, model};
+    Generators::SharedKeyValueCache cache{state};
+
+    ASSERT_EQ(cache.GetPresents().size(), 2U);
+    for (const auto& present : cache.GetPresents()) {
+      EXPECT_EQ(present->GetTensorTypeAndShapeInfo()->GetShape(), (std::vector<int64_t>{1, 4, 200, 256}));
+    }
+  }
+}
+
+// A pipeline stage can write its KV update under a managed input name, so the configured present
+// name need not exist. Pipelines keep their sizing and must not look that name up.
+TEST(KvCacheTests, PipelineIgnoresDeviceBlockSizeWithManagedPresentNames) {
+  CacheTestModel model{true};
+  BlockSizeOverrideDevice override_device{*model.p_device_kvcache_, 256};
+  model.p_device_kvcache_ = &override_device;
+
+  auto& decoder = model.config_->model.decoder;
+  decoder.num_hidden_layers = 1;
+  decoder.num_key_value_heads = 1;
+  decoder.head_size = 128;
+  decoder.sliding_window.reset();
+  decoder.outputs.present_key_names = "managed_past_key_values.%d.key";
+  decoder.outputs.present_value_names = "managed_past_key_values.%d.value";
+
+  auto session = OrtSession::Create(
+      Generators::GetOrtEnv(), std::filesystem::path{MODEL_PATH "llava/decoder.onnx"}.c_str(),
+      model.session_options_.get());
+  model.session_info_.Add(*session);
+
+  auto params = std::make_shared<Generators::GeneratorParams>(*model.config_);
+  params->search.max_length = 200;
+  params->search.past_present_share_buffer = true;
+  CacheTestState state{*params, model};
+  std::unique_ptr<Generators::SharedKeyValueCache> cache;
+  ASSERT_NO_THROW(cache = std::make_unique<Generators::SharedKeyValueCache>(state));
+
+  ASSERT_EQ(cache->GetPresents().size(), 2U);
+  for (const auto& present : cache->GetPresents()) {
+    EXPECT_EQ(present->GetTensorTypeAndShapeInfo()->GetShape()[2], 200);
+  }
+}
+
+// LFM2/LFM3 conv cache: only the full_attention layer is rounded to the device block size; the
+// sliding_attention layer keeps its window and the conv state keeps its graph shape.
+TEST(KvCacheTests, RoundsConvCacheAttentionLayersToDeviceBlockSize) {
+  struct TestCase {
+    size_t block_size;
+    int max_length;
+    int64_t expected_full;
+  };
+  for (const auto& test : {TestCase{0, 200, 200}, TestCase{256, 200, 256}, TestCase{256, 256, 256}}) {
+    SCOPED_TRACE(test.block_size);
+    SCOPED_TRACE(test.max_length);
+    CacheTestModel model{false};
+    BlockSizeOverrideDevice override_device{*model.p_device_kvcache_, test.block_size};
+    model.p_device_kvcache_ = &override_device;
+
+    auto& decoder = model.config_->model.decoder;
+    model.config_->model.type = "lfm3";
+    decoder.num_hidden_layers = 4;
+    decoder.num_key_value_heads = 2;
+    decoder.head_size = 16;
+    decoder.layer_types = {"conv", "full_attention", "conv", "sliding_attention"};
+    decoder.inputs.past_conv_names = "past.%d.conv";
+    decoder.outputs.present_conv_names = "present.%d.conv";
+    decoder.sliding_window->window_size = 4;
+    decoder.sliding_window->layers = {3};
+
+    auto session = OrtSession::Create(
+        Generators::GetOrtEnv(), std::filesystem::path{MODEL_PATH "lfm3-vl/dummy_text.onnx"}.c_str(),
+        model.session_options_.get());
+    model.session_info_.Add(*session);
+
+    auto params = std::make_shared<Generators::GeneratorParams>(*model.config_);
+    params->search.max_length = test.max_length;
+    params->search.past_present_share_buffer = true;
+    CacheTestState state{*params, model};
+    Generators::ConvKeyValueCache cache{state};
+    cache.Add();
+
+    const auto shape_of = [](const std::vector<const char*>& names, const std::vector<OrtValue*>& values,
+                             const std::string& name) {
+      for (size_t i = 0; i < names.size(); ++i) {
+        if (name == names[i])
+          return values[i]->GetTensorTypeAndShapeInfo()->GetShape();
+      }
+      ADD_FAILURE() << name << " is not bound";
+      return std::vector<int64_t>{};
+    };
+    const auto input_shape = [&](const std::string& name) { return shape_of(state.input_names_, state.inputs_, name); };
+    const auto output_shape = [&](const std::string& name) { return shape_of(state.output_names_, state.outputs_, name); };
+
+    EXPECT_EQ(input_shape("past_key_values.1.key"), (std::vector<int64_t>{1, 2, test.expected_full, 16}));
+    EXPECT_EQ(output_shape("present.1.key"), (std::vector<int64_t>{1, 2, test.expected_full, 16}));
+    // Window of 4 plus the CPU cache slack of 16, whatever the block size.
+    EXPECT_EQ(input_shape("past_key_values.3.key"), (std::vector<int64_t>{1, 2, 4 + 16, 16}));
+    EXPECT_EQ(output_shape("present.3.key"), (std::vector<int64_t>{1, 2, 4 + 16, 16}));
+    EXPECT_EQ(input_shape("past.0.conv"), (std::vector<int64_t>{1, 32, 2}));
+    EXPECT_EQ(input_shape("past.2.conv"), (std::vector<int64_t>{1, 32, 2}));
+    EXPECT_EQ(params->search.max_length, test.max_length);
   }
 }
 
