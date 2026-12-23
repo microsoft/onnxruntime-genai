@@ -2858,17 +2858,26 @@ extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_prep_tree_staged(void* s, const vo
     // A row's context is the one its parent produced: (parent's c1, parent's token).
     c0[r] = r == 0 ? ws->scalars[2] : c1[parents[r]];
     c1[r] = r == 0 ? ws->scalars[3] : tokens[parents[r]];
+  }
+
+  // The sync above retired earlier readers, so reserve contiguous ring rows for the batched host gather.
+  constexpr size_t kRowBytes = StagedPleWorkspace::kPrepRingRowBytes;
+  static_assert(QWEN4_PLANE_MAX_TREE_ROWS <= StagedPleWorkspace::kMaxBatchRows);
+  size_t first = ws->ring_idx % StagedPleWorkspace::kPrepRingRows;
+  if (first + static_cast<size_t>(rows) > StagedPleWorkspace::kPrepRingRows) first = 0;
+  ws->ring_idx = static_cast<unsigned int>(first + static_cast<size_t>(rows));
+  auto* host_rows = ws->prep_ring + first * kRowBytes;
+  const auto* device_rows = ws->prep_ring_dev + first * kRowBytes;
+  host_gather_ple_rows_batch(*ws, rows, tokens, c0, c1, host_rows, kRowBytes);
+
+  for (int r = 0; r < rows; ++r) {
     const i64 tok = tokens[r];
     const i64 pos = pos0 + depths[r];
-    const size_t slot_offset = (size_t)(ws->ring_idx++ % StagedPleWorkspace::kPrepRingRows) *
-                               StagedPleWorkspace::kPrepRingRowBytes;
-    unsigned char* slot_host = ws->prep_ring + slot_offset;
-    const unsigned char* slot_dev = ws->prep_ring_dev + slot_offset;
-    host_gather_ple_row(*ws, tok, c0[r], c1[r], slot_host);
     hook_launch();
     BeginLaunch();
     k_prep_staged<<<1, 1024, 0, stream>>>(ws->params.capacity, ws->params.n_heads, ws->params.head_dim,
-                                          ws->params.scale, ple_format(ws->params.pad_), tok, pos, c1[r], slot_dev,
+                                          ws->params.scale, ple_format(ws->params.pad_), tok, pos, c1[r],
+                                          device_rows + static_cast<size_t>(r) * kRowBytes,
                                           (i64*)((unsigned char*)ctx_out + (size_t)r * ctx_stride),
                                           (i64*)input_ids + r, (i64*)position_ids + r,
                                           r == 0 ? (int*)committed : nullptr, (i64*)past_pos,
