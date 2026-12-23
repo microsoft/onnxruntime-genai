@@ -85,8 +85,9 @@ drafter; a chain target of an older package is migrated to the same graph (`make
 - `ORT_QWEN4_FORCE_REJECT=1` verifies the root of every tree alone and does not run the drafter, in greedy and sampled
   turns.
 - With a staged PLE table the rows of a tree step are prepared by the plane's `prep_tree_staged` after one read of the
-  committed length and root context (each row's context follows its parent on the host); without it every row would
-  read its token, position and context back with a stream synchronization.
+  committed length and root context. Each row's context follows its parent; the plane gathers the rows together using
+  the decode PLE cache and batches prefetches for cache misses on Windows. With an unstaged table, the engine falls
+  back to preparing rows individually.
 - `ORT_QWEN4_TREE_PROFILE=1` prints the host time of the tree phases (draft, enqueue, wait, commit) at every reset;
   `2` also reports slow drafter runs.
 
