@@ -7,15 +7,17 @@
 #include "models/kv_mirror.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <random>
 
 namespace Generators {
 namespace {
 
 constexpr char kBufferMagic[8] = {'O', 'G', 'A', 'K', 'V', 'B', '0', '1'};
-constexpr uint32_t kBufferVersion = 3;
+constexpr uint32_t kBufferVersion = 4;
 constexpr size_t kPage = 4096;
 
 struct BufferHeader {
@@ -26,8 +28,18 @@ struct BufferHeader {
   uint64_t fingerprint;
   uint64_t exported_tokens;  // 0 until a prefill exported into the buffer
   uint64_t exported_logits;
+  uint64_t valid_tokens;
+  std::array<uint32_t, 4> storage_id;
 };
-static_assert(sizeof(BufferHeader) <= kPage);
+static_assert(sizeof(BufferHeader) == 72);
+
+// The serial distinguishes local allocations even on deterministic random_device
+// implementations. The other words separate independent producers across processes.
+std::array<uint32_t, 4> NewStorageId() {
+  static std::atomic<uint32_t> serial{1};
+  std::random_device rd;
+  return {rd(), rd(), rd(), serial.fetch_add(1, std::memory_order_relaxed)};
+}
 
 // Every offset must fit a pointer difference and every byte view an ORT int64 dimension.
 constexpr size_t kMaxBytes = std::numeric_limits<ptrdiff_t>::max();
@@ -192,11 +204,12 @@ size_t KvBuffer::Size(const Model& model, size_t capacity) { return MakePlan(mod
 KvBuffer::KvBuffer(std::shared_ptr<const Model> model, size_t capacity)
     : model_{std::move(model)}, capacity_{capacity} {
   Plan();
+  storage_id_ = NewStorageId();
   allocator_ = &HostAccessibleAllocator(*model_);
   host_ = static_cast<uint8_t*>(allocator_->Alloc(bytes_));
   if (!host_) throw std::runtime_error("KvBuffer: could not allocate " + std::to_string(bytes_) + " bytes");
   device_ = host_;  // hipHostMalloc'd mapped memory has the same address on the GPU
-  SetExported(0);
+  SetExported({});
 }
 
 KvBuffer::KvBuffer(std::shared_ptr<const Model> model, size_t capacity, void* host, void* device, size_t bytes)
@@ -212,10 +225,13 @@ KvBuffer::KvBuffer(std::shared_ptr<const Model> model, size_t capacity, void* ho
     throw std::runtime_error("KvBuffer: host and device addresses must be 8-byte aligned");
   if (KvDevice(*model_).GetType() == DeviceType::CPU && device_ != host_)
     throw std::runtime_error("KvBuffer: CPU buffers require the same host and device address");
-  if (std::all_of(host_, host_ + sizeof(BufferHeader), [](uint8_t byte) { return byte == 0; }))
-    SetExported(0);
-  else
-    ExportedTokens();  // Validate an existing mapping without overwriting it.
+  if (std::all_of(host_, host_ + sizeof(BufferHeader), [](uint8_t byte) { return byte == 0; })) {
+    storage_id_ = NewStorageId();
+    SetExported({});
+  } else {
+    std::memcpy(&storage_id_, host_ + offsetof(BufferHeader, storage_id), sizeof(storage_id_));
+    ReadExport();  // Validate an existing mapping without overwriting it.
+  }
 }
 
 KvBuffer::~KvBuffer() {
@@ -233,48 +249,40 @@ void KvBuffer::Plan() {
   memory_info_ = &HostAccessibleAllocator(*model_).GetInfo();
 }
 
-size_t KvBuffer::ExportedTokens() const {
+KvBuffer::Export KvBuffer::ReadExport() const {
   // Snapshot once per operation. This neither synchronizes processes nor protects the payload:
   // the caller must hold exclusive access to the mapping for the entire handoff.
   BufferHeader header;
   std::memcpy(&header, host_, sizeof(header));
   if (std::memcmp(header.magic, kBufferMagic, sizeof(kBufferMagic)) != 0 || header.version != kBufferVersion ||
-      header.reserved != 0 || header.fingerprint != fingerprint_ || header.capacity != capacity_)
+      header.reserved != 0 || header.fingerprint != fingerprint_ || header.capacity != capacity_ ||
+      header.storage_id != storage_id_ || header.storage_id == std::array<uint32_t, 4>{})
     throw std::runtime_error("KvBuffer: invalid header or incompatible model or capacity");
-  if (header.exported_tokens > capacity_ || header.exported_logits != (header.exported_tokens ? logits_capacity_ : 0))
+  if (header.exported_tokens > capacity_ || header.valid_tokens > header.exported_tokens ||
+      header.exported_logits != (header.exported_tokens ? logits_capacity_ : 0))
     throw std::runtime_error("KvBuffer: invalid exported token or logit count");
-  return static_cast<size_t>(header.exported_tokens);
+  return {static_cast<size_t>(header.exported_tokens), static_cast<size_t>(header.valid_tokens)};
 }
 
 bool KvBuffer::SameStorage(const KvBuffer& other) const {
-  if (this == &other || host_ == other.host_) return true;
-  if (device_ == other.device_) return true;
-  // Distinct virtual mappings of one allocation share the unused first-page padding.
-  // Probe a nonce there under the caller's exclusive-access contract.
-  static_assert(sizeof(BufferHeader) % alignof(uint64_t) == 0);
-  auto* pad = reinterpret_cast<uint64_t*>(host_ + sizeof(BufferHeader));
-  auto* other_pad = reinterpret_cast<uint64_t*>(other.host_ + sizeof(BufferHeader));
-  const uint64_t original = *pad;
-  const uint64_t nonce = original ^ (0x9E3779B97F4A7C15ULL ^ reinterpret_cast<uintptr_t>(host_));
-  *pad = nonce;
-  const bool same = *other_pad == nonce;
-  *pad = original;
-  return same;
+  return storage_id_ == other.storage_id_;
 }
 
 void KvBuffer::BeginWrite(size_t first_row) {
   // Appending beyond a saved prefix is safe. Replacing any part of it invalidates the export.
-  if (ExportedTokens() > first_row) SetExported(0);
+  if (ReadExport().tokens > first_row) SetExported({});
 }
 
-void KvBuffer::SetExported(size_t tokens) {
+void KvBuffer::SetExported(Export request) {
   BufferHeader header{};
   std::memcpy(header.magic, kBufferMagic, sizeof(kBufferMagic));
   header.version = kBufferVersion;
   header.capacity = capacity_;
   header.fingerprint = fingerprint_;
-  header.exported_tokens = tokens;
-  header.exported_logits = tokens ? logits_capacity_ : 0;
+  header.exported_tokens = request.tokens;
+  header.exported_logits = request.tokens ? logits_capacity_ : 0;
+  header.valid_tokens = request.valid_tokens;
+  header.storage_id = storage_id_;
   std::memcpy(host_, &header, sizeof(header));
 }
 
@@ -311,14 +319,15 @@ KvMirrorRange KvMirrorRangeFor(const KvMirrorSource& source, size_t capacity, si
 }
 
 void CopyKvRows(KvBuffer& buffer, const std::vector<KvMirrorSource>& sources, size_t length,
-                KvCopyDirection direction) {
+                KvCopyDirection direction, bool in_place) {
   const bool cpu = KvDevice(buffer.GetModel()).GetType() == DeviceType::CPU;
   const auto& cpu_info = buffer.GetModel().allocator_cpu_.GetInfo();
   const bool to_buffer = direction == KvCopyDirection::ToBuffer;
   for (const auto& source : sources) {
+    // Aliased mappings need not have matching addresses. State tensors are always private.
+    if (in_place && source.kind != KvBufferRegion::Kind::State) continue;
     auto* tensor = static_cast<uint8_t*>(source.value->GetTensorMutableRawData());
     const auto& region = buffer.Region(source.name);
-    if (tensor == buffer.Device() + region.offset) continue;  // The generator's cache is this region
     const auto range = KvMirrorRangeFor(source, buffer.Capacity(), 0, length);
     ForEachRowOffset(range, [&](size_t tensor_offset, size_t buffer_offset) {
       auto* buffer_row = buffer.Host() + region.offset + buffer_offset;

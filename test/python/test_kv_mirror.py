@@ -13,6 +13,8 @@ import json
 import mmap
 import os
 import struct
+import sys
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -266,9 +268,19 @@ def test_external_header_is_revalidated_before_replacing_request(model):
     logits = decode.get_logits().copy()
 
     # Simulate a mapping being reused between calls, not concurrent access to the payload.
-    header = struct.Struct("=8sIIQQQQ")
+    header = struct.Struct("=8sIIQQQQQ16s")
     original = header.unpack_from(storage)
-    for field, value in ((0, b"badmagic"), (1, 0), (2, 1), (3, CAPACITY + 1), (4, 0), (5, 2**64 - 1), (6, VOCAB - 1)):
+    for field, value in (
+        (0, b"badmagic"),
+        (1, 3),  # Old headers lack the valid token count and storage identity.
+        (2, 1),
+        (3, CAPACITY + 1),
+        (4, 0),
+        (5, 2**64 - 1),
+        (6, VOCAB - 1),
+        (7, len(PROMPT) + 1),
+        (8, bytes(16)),
+    ):
         changed = list(original)
         changed[field] = value
         header.pack_into(storage, 0, *changed)
@@ -697,40 +709,55 @@ def test_handoff_rejects_extra_model_inputs(model):
     assert decode.token_count() == 0
 
 
+@pytest.mark.parametrize("adopt", [False, True])
+def test_handoff_rejects_late_conditioning_before_writing(model, adopt):
+    buffer = og.KvBuffer(model, CAPACITY)
+    _prefill(model, buffer)
+    generator = _generator(model, buffer if adopt else None)
+    if not adopt:
+        generator.set_kv_mirror(buffer)
+    with pytest.raises(RuntimeError, match="extra model inputs"):
+        generator.set_model_input("context_bias", np.zeros(HIDDEN, dtype=np.float32))
+    with pytest.raises(RuntimeError, match="hidden_states"):
+        generator.set_hidden_states(np.zeros((1, 1, HIDDEN), dtype=np.float32))
+    assert generator.token_count() == 0
+    if not adopt:
+        generator.set_kv_mirror(None)
+    generator.import_state_from_kv_buffer(buffer)
+    _assert_same(_decode(generator, DECODE_STEPS), _reference(model))
+
+
 @pytest.mark.skipif(PROVIDER not in ("", "CPU"), reason="NumPy memory is not registered with the GPU")
 def test_aliased_mappings_preserve_export(model):
     # Two virtual mappings of one allocation must not clear the export during in-place import.
     nbytes = og.KvBuffer.size(model, CAPACITY)
-    fd = os.memfd_create("oga-kv-alias")
-    try:
-        os.ftruncate(fd, nbytes)
-        with mmap.mmap(fd, nbytes) as mapping_a, mmap.mmap(fd, nbytes) as mapping_b:
-            def wrap(mapping):
-                return og.KvBuffer.from_memory(
-                    model, CAPACITY, ctypes.addressof(ctypes.c_ubyte.from_buffer(mapping)), nbytes=nbytes
-                )
-
-            exported = wrap(mapping_a)
-            adopted = wrap(mapping_b)
-            assert ctypes.addressof(ctypes.c_ubyte.from_buffer(mapping_a)) != ctypes.addressof(
-                ctypes.c_ubyte.from_buffer(mapping_b)
-            )
+    with tempfile.TemporaryFile() as file:
+        file.truncate(nbytes)
+        with mmap.mmap(file.fileno(), nbytes) as mapping_a, mmap.mmap(file.fileno(), nbytes) as mapping_b:
+            address_a = ctypes.addressof(ctypes.c_ubyte.from_buffer(mapping_a))
+            address_b = ctypes.addressof(ctypes.c_ubyte.from_buffer(mapping_b))
+            assert address_a != address_b
+            exported = og.KvBuffer.from_memory(model, CAPACITY, address_a, nbytes=nbytes)
+            adopted = og.KvBuffer.from_memory(model, CAPACITY, address_b, nbytes=nbytes)
             _prefill(model, exported)
             decode = _generator(model, adopted)
+            with pytest.raises(RuntimeError, match="own backing buffer"):
+                decode.set_kv_mirror(exported)
             decode.import_state_from_kv_buffer(exported)
             _assert_same(_decode(decode, DECODE_STEPS), _reference(model))
             again = _generator(model)
             again.import_state_from_kv_buffer(exported)
             _assert_same(_decode(again, DECODE_STEPS), _reference(model))
-    finally:
-        os.close(fd)
+            del decode, adopted, exported
 
 
-def _build_length_aware_model(path):
+def _build_length_aware_model(path, input_width=None):
     """Decoder whose logits scale with current_sequence_length, so a wrong restore is visible."""
     _build_model(path)
     model = onnx.load(str(path / "model.onnx"))
     graph = model.graph
+    if input_width is not None:
+        graph.input[0].type.tensor_type.shape.dim[1].dim_value = input_width
     graph.input.extend(
         [
             helper.make_tensor_value_info("current_sequence_length", TensorProto.INT32, [1]),
@@ -752,12 +779,75 @@ def _build_length_aware_model(path):
     (path / "genai_config.json").write_text(json.dumps(config, indent=2))
 
 
+@pytest.mark.parametrize("mirror", [False, True])
+@pytest.mark.parametrize("adopt", [False, True])
+def test_import_preserves_inferred_padding_across_turns(tmp_path, mirror, adopt):
+    _build_length_aware_model(tmp_path)
+    model = _load_model(tmp_path)
+    buffer = og.KvBuffer(model, CAPACITY)
+    producer = _generator(model)
+    if mirror:
+        producer.set_kv_mirror(buffer)
+    producer.append_tokens([3, 7, 12, 5, 0])
+    producer.append_tokens([4, 5, 0, 0])
+    assert producer.get_input("current_sequence_length").item() == 6
+    producer.export_state_to_kv_buffer(buffer)
+    decoder = _generator(model, buffer if adopt else None)
+    decoder.import_state_from_kv_buffer(buffer)
+    assert decoder.token_count() == 9  # Stored rows include all three padding positions.
+    _assert_same(_decode(decoder, 2), _decode(producer, 2))
+    assert decoder.get_input("current_sequence_length").item() == 7
+    assert decoder.get_input("past_sequence_length").item() == 6
+
+
+@pytest.mark.parametrize("in_place", [False, True])
+def test_failed_priming_resets_decoder_and_preserves_source(tmp_path, in_place):
+    # A fixed input width accepts prefill, but rejects the decoder's one-token priming run.
+    _build_length_aware_model(tmp_path, input_width=CHUNK)
+    model = _load_model(tmp_path)
+    source = og.KvBuffer(model, CAPACITY)
+    backing = source if in_place else og.KvBuffer(model, CAPACITY)
+    producer = _generator(model)
+    producer.append_tokens(PROMPT[:CHUNK])
+    producer.export_state_to_kv_buffer(source)
+    if not in_place:
+        producer.export_state_to_kv_buffer(backing)
+
+    decoder = _generator(model, backing)
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="invalid dimensions.*input_ids"):
+            decoder.import_state_from_kv_buffer(source)
+        assert decoder.token_count() == 0
+        with pytest.raises(RuntimeError, match="no prior state"):
+            decoder.get_logits()
+        with pytest.raises(RuntimeError, match="after KV import"):
+            decoder.get_output("logits")
+    if not in_place:
+        with pytest.raises(RuntimeError, match="no exported state"):
+            _generator(model).import_state_from_kv_buffer(backing)
+    # A previously initialized reader does not require the one-token priming run.
+    reader = _generator(model)
+    reader.append_tokens([8] * CHUNK)
+    reader.import_state_from_kv_buffer(source)
+    np.testing.assert_array_equal(reader.get_logits(), producer.get_logits())
+    decoder.append_tokens(PROMPT[:CHUNK])
+    assert decoder.get_input("current_sequence_length").item() == CHUNK
+    np.testing.assert_array_equal(decoder.get_logits(), producer.get_logits())
+
+
+@pytest.mark.skipif(PROVIDER not in ("", "CPU"), reason="C API fixture uses CPU")
 def test_import_keeps_valid_eos_that_shares_pad_id(tmp_path):
     # pad_token_id == eos_token_id == 0. An explicit valid length must survive handoff.
     _build_length_aware_model(tmp_path)
-    so = Path(og.__file__).resolve().parent / "libonnxruntime-genai.so"
-    assert so.exists(), f"missing {so}"
-    lib = ctypes.CDLL(str(so))
+    library = {"win32": "onnxruntime-genai.dll", "darwin": "libonnxruntime-genai.dylib"}.get(
+        sys.platform, "libonnxruntime-genai.so"
+    )
+    package = Path(og.__file__).resolve().parent
+    path = package / library
+    if not path.exists():
+        path = package.parent / "onnxruntime_genai_core" / "bin" / library
+    loader = ctypes.WinDLL if sys.platform == "win32" else ctypes.CDLL
+    lib = loader(str(path))
     p, n, i32 = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int32
     lib.OgaResultGetError.restype = ctypes.c_char_p
     owned = []

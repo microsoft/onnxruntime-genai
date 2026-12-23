@@ -39,7 +39,7 @@ struct KvHandoff {
   DefaultInputIDs* input_ids;
 
   std::vector<KvMirrorSource> CollectSources() const;
-  void PrepareImport(DeviceSpan<int32_t> tokens) const;
+  void PrepareImport(DeviceSpan<int32_t> tokens, size_t valid_tokens) const;
 };
 
 void Cast(OrtValue& input, std::unique_ptr<OrtValue>& output, DeviceInterface& device, ONNXTensorElementDataType type);
@@ -106,6 +106,7 @@ struct State {
   virtual void SetHiddenStates(OrtValue* hidden_states) { (void)hidden_states; }
 
   // Validate support before changing the request. A pipeline delegates to its decoder.
+  void RejectIfKvHandoffActive(const char* feature);
   virtual void SetKvMirror(std::shared_ptr<KvBuffer> buffer);
   virtual KvMirror* GetKvMirror();
   virtual KvHandoff GetKvHandoff() {

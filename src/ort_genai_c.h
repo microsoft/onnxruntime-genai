@@ -911,7 +911,8 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaCreateKvBuffer(const OgaModel* model, size
 
 /**
  * \brief Wraps trusted caller-owned memory without copying it. Zero-initialize a new allocation
- *        before first use. An existing allocation must contain a compatible buffer.
+ *        before first use. The header identifies that allocation across mappings. Do not
+ *        duplicate an initialized header into independent storage or reinitialize a live buffer.
  *        Register the mapping in each process and keep it valid until all buffers, parameters and
  *        generators using it have been released. The caller must serialize access across all
  *        handles and processes, from the start of prefill through export, import and in-place decode.
@@ -942,6 +943,8 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaGeneratorParams_SetKvBuffer(OgaGeneratorPa
 /**
  * \brief Mirror new KV rows during prefill. Call before appending the first prompt token.
  *        Reserve the buffer for this prefill until export succeeds or mirroring is disabled.
+ *        Use text only. Do not bind extra inputs or activate adapters while mirroring or
+ *        using a buffer as the generator's KV cache.
  *        AMDGPU requires the provider option kv_mirror=1 at model creation. CPU copies after each run.
  * \param[in] generator Prefill generator.
  * \param[in] buffer Destination buffer to retain, or NULL to disable mirroring.
@@ -953,6 +956,8 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaGenerator_SetKvMirror(OgaGenerator* genera
  * \brief Export after appending the prompt and before generating the next token.
  *        Without a mirror, export copies all KV rows and state. With a mirror, the entire prompt
  *        must already be covered. Export then copies only tokens, logits and any missing state.
+ *        Both the stored rows and the decoder's valid token count are preserved. A failed
+ *        write invalidates the old export; only a successful export publishes a new one.
  *        Success disables mirroring, so the producer can continue without changing the export.
  *        Extra model inputs, LoRA adapters and hidden_states inputs are not supported.
  * \param[in] generator Standard text decoder with batch size 1, one beam and no guidance.
@@ -967,8 +972,9 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaGenerator_ExportStateToKvBuffer(OgaGenerat
  *        OgaGenerator_GetLogits returns the pending logits. Raw model inputs and outputs are unavailable
  *        until the next model run. Sampling restarts from the decoder's explicit random_seed, if set.
  *        Otherwise the decoder keeps its random stream. The producer's random state is not transferred.
- *        Extra model inputs, LoRA adapters and hidden_states inputs are not supported. On failure the
- *        generator is rewound to an empty request so the caller can retry after fixing the error.
+ *        Validation errors leave the current request intact. A failure during replacement resets
+ *        the request to empty, or terminates the session if reset fails. Recreate a terminated
+ *        generator. A distinct backing buffer loses its prior export once its rows may be overwritten.
  * \param[in] generator Decode generator using the same model and decoding restrictions as the exporter.
  * \param[in] buffer Buffer containing a completed export. KV rows are copied unless the decoder uses them in place.
  * \return NULL on success, otherwise an error result.

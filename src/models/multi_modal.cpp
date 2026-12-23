@@ -638,6 +638,7 @@ void DecoderState::ValidateRewindTo(size_t index) const {
 
 void DecoderState::RewindTo(size_t index) {
   ValidateRewindTo(index);
+  if (index == 0 && decoder_input_ids_) decoder_input_ids_->RestoreSequenceLengths(0);
   position_inputs_->RewindTo(index);
   if (kv_cache_)
     kv_cache_->RewindTo(index);
@@ -955,8 +956,10 @@ void MultiModalPipelineState::SetKvMirror(std::shared_ptr<KvBuffer> buffer) {
 }
 
 KvHandoff MultiModalPipelineState::GetKvHandoff() {
-  if (num_images_ != 0 || num_audio_tokens_ != 0)
+  if (num_images_ != 0 || num_image_tokens_ != 0 || num_audio_tokens_ != 0)
     throw std::runtime_error("KV handoff buffers support text-only requests");
+  if (!decoder_state_->adapter_names_.empty())
+    throw std::runtime_error("KV handoff does not support LoRA adapters");
   if (engram_state_)
     throw std::runtime_error("KV handoff buffers do not support engram state");
   return decoder_state_->GetKvHandoff();

@@ -1106,6 +1106,7 @@ void Generator::SetInputs(const NamedTensors& named_tensors) {
         input_ids_tensor = tensor.get();
         input_ids = {tensor->ort_tensor_->GetTensorData<int32_t>(), tensor->GetElementCount()};
       } else {
+        state_->RejectIfKvHandoffActive("extra model inputs");
         // If the nominal name is found in the map, use the graph name.
         // Else, use the nominal name as the graph name.
         [[maybe_unused]] const auto [graph_name, found] = model_->config_->GetGraphName(name);
@@ -1406,6 +1407,7 @@ void Generator::CropToAccepted(size_t new_length, size_t recurrent_position) {
 
 void Generator::SetHiddenStates(std::shared_ptr<Tensor> hidden_states) {
   ThrowErrorIfSessionTerminated(state_->session_terminated_);
+  if (hidden_states) state_->RejectIfKvHandoffActive("hidden_states inputs");
   hidden_states_input_ = std::move(hidden_states);  // keep alive until the feeder copies it
   state_->SetHiddenStates(hidden_states_input_ ? hidden_states_input_->GetOrtTensor() : nullptr);
 }

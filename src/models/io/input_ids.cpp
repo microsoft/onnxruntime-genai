@@ -47,11 +47,17 @@ void DefaultInputIDs::Add() {
   }
 }
 
-void DefaultInputIDs::RestoreSequenceLengths(DeviceSpan<int32_t> tokens) {
-  if (!current_sequence_length_ || !past_sequence_length_) return;
-  // The handoff buffer stores only real prompt tokens, including BOS/EOS that share
-  // pad_token_id. Do not re-infer padding from token ids.
-  const auto length = static_cast<int32_t>(tokens.size());
+size_t DefaultInputIDs::ValidTokenCount(size_t token_count) const {
+  if (!current_sequence_length_) return token_count;
+  const auto length = *current_sequence_length_->GetTensorData<int32_t>();
+  if (length < 0 || static_cast<size_t>(length) > token_count)
+    throw std::runtime_error("KV handoff: invalid current_sequence_length");
+  return static_cast<size_t>(length);
+}
+
+void DefaultInputIDs::RestoreSequenceLengths(size_t valid_tokens) {
+  if (!current_sequence_length_) return;
+  const auto length = static_cast<int32_t>(valid_tokens);
   *current_sequence_length_->GetTensorMutableData<int32_t>() = length;
   *past_sequence_length_->GetTensorMutableData<int32_t>() = length - 1;
 }

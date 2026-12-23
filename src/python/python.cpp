@@ -630,6 +630,7 @@ PYBIND11_MODULE(onnxruntime_genai, m) {
           pybind11::arg("model"), pybind11::arg("capacity"), pybind11::arg("host_ptr"), pybind11::arg("device_ptr") = 0,
           pybind11::arg("nbytes"),
           "Wrap trusted, 8-byte aligned caller memory. Zero a new allocation before first use. "
+          "Do not copy the allocation's header into independent storage or reset a live buffer. "
           "Keep it mapped for all users and serialize access across processes from prefill through "
           "export, import and in-place decode. Header checks do not prevent concurrent writes. "
           "If the host and device addresses match, omit device_ptr and pass nbytes by keyword.");
@@ -865,12 +866,14 @@ PYBIND11_MODULE(onnxruntime_genai, m) {
            "to disable mirroring. AMDGPU requires kv_mirror=1. Extra model inputs and LoRA adapters are unsupported.")
       .def("export_state_to_kv_buffer", &PyGenerator::ExportStateToKvBuffer, pybind11::arg("buffer"),
            "Export after append_tokens and before sampling. Success stops mirroring. "
-           "Without a mirror, export copies all KV rows. Extra model inputs and LoRA adapters are unsupported.")
+           "Export preserves the valid token count separately from padded rows. A failed write invalidates the export. "
+           "Extra model inputs and LoRA adapters are unsupported.")
       .def("import_state_from_kv_buffer", &PyGenerator::ImportStateFromKvBuffer, pybind11::arg("buffer"),
            "Replace the request. Disable mirroring before import, then call generate_next_token. "
            "Use get_logits until the next model run makes get_input and get_output available. "
            "Sampling restarts from the decoder's explicit random_seed; otherwise it keeps its random stream. "
-           "Extra model inputs and LoRA adapters are unsupported. On failure the generator is rewound to empty.")
+           "Validation errors preserve the request. A failure during replacement resets the request to empty "
+           "or terminates the session if reset fails. A distinct backing buffer may lose its previous export.")
       .def("set_hidden_states", &PyGenerator::SetHiddenStates)
       .def("get_next_tokens", &PyGenerator::GetNextTokens)
       .def("get_sequence", &PyGenerator::GetSequence)

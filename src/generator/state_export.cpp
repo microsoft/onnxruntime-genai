@@ -8,6 +8,7 @@
 #include "search.h"
 #include "models/model.h"
 #include "decoding/standard_decoding_strategy.h"
+#include "models/io/input_ids.h"
 #include "models/io/recurrent_state.h"
 #include "models/kv_mirror.h"
 
@@ -20,15 +21,13 @@ namespace {
 // Priming a fresh decoder writes position zero in every KV head. If it shares
 // the exported allocation, restore those rows even when AppendTokens throws.
 struct ScopedFirstTokenBackup {
-  ScopedFirstTokenBackup(const State& state, KvBuffer& buffer, const std::vector<KvMirrorSource>& sources, size_t length) {
-    // Two KvBuffer wrappers can refer to the same allocation, including aliased mappings.
-    if (!state.kv_buffer_ || !state.kv_buffer_->SameStorage(buffer)) return;
-    buffer_ = &buffer;
-    length_ = length;
+  ScopedFirstTokenBackup(KvBuffer* buffer, const std::vector<KvMirrorSource>& sources, KvBuffer::Export request)
+      : buffer_{buffer}, request_{request} {
+    if (!buffer_) return;
     for (const auto& source : sources) {
       if (source.kind == KvBufferRegion::Kind::State) continue;
-      const auto range = KvMirrorRangeFor(source, buffer.Capacity(), 0, 1);
-      auto* region = buffer.Host() + buffer.Region(source.name).offset;
+      const auto range = KvMirrorRangeFor(source, buffer_->Capacity(), 0, 1);
+      auto* region = buffer_->Host() + buffer_->Region(source.name).offset;
       for (uint64_t head = 0; head < range.height; ++head) {
         auto* row = region + range.dst_offset + head * range.dst_pitch;
         rows_.emplace_back(row, std::vector<uint8_t>(row, row + range.width));
@@ -38,12 +37,12 @@ struct ScopedFirstTokenBackup {
 
   ~ScopedFirstTokenBackup() {
     for (const auto& [row, bytes] : rows_) std::memcpy(row, bytes.data(), bytes.size());
-    if (buffer_) buffer_->SetExported(length_);  // Priming invalidated the saved prefix.
+    if (buffer_) buffer_->SetExported(request_);  // Priming invalidated the saved prefix.
   }
 
  private:
   KvBuffer* buffer_{};
-  size_t length_{};
+  KvBuffer::Export request_;
   std::vector<std::pair<uint8_t*, std::vector<uint8_t>>> rows_;
 };
 
@@ -94,6 +93,7 @@ void Generator::ExportStateToKvBuffer(KvBuffer& buffer) {
                              " entries, the buffer holds vocab_size " + std::to_string(buffer.LogitsCapacity()));
 
   const auto handoff = state_->GetKvHandoff();
+  const size_t valid_tokens = handoff.input_ids ? handoff.input_ids->ValidTokenCount(length) : length;
   std::vector<KvMirrorSource> to_copy;
   auto* mirror = state_->GetKvMirror();
   if (mirror) {
@@ -114,7 +114,10 @@ void Generator::ExportStateToKvBuffer(KvBuffer& buffer) {
 
   // Publish the token and logit counts only after all copies succeed.
   buffer.BeginWrite();
-  if (!to_copy.empty()) CopyKvRows(buffer, to_copy, length, KvCopyDirection::ToBuffer);
+  if (!to_copy.empty()) {
+    const bool in_place = state_->kv_buffer_ && state_->kv_buffer_->SameStorage(buffer);
+    CopyKvRows(buffer, to_copy, length, KvCopyDirection::ToBuffer, in_place);
+  }
   auto tokens = search_->GetSequence(0).CopyDeviceToCpu();
   std::memcpy(buffer.Tokens(), tokens.data(), length * sizeof(int32_t));
   auto logits_cpu = logits.CopyDeviceToCpu();
@@ -122,7 +125,7 @@ void Generator::ExportStateToKvBuffer(KvBuffer& buffer) {
   // Once published, the buffer can be reused by another request. Later exports must
   // copy the live cache, not rely on coverage from this prefill.
   if (mirror) state_->SetKvMirror(nullptr);
-  buffer.SetExported(length);
+  buffer.SetExported({length, valid_tokens});
 }
 
 void Generator::ImportStateFromKvBuffer(KvBuffer& buffer) {
@@ -130,16 +133,21 @@ void Generator::ImportStateFromKvBuffer(KvBuffer& buffer) {
   ValidateKvHandoff(buffer, "ImportStateFromKvBuffer");
   if (state_->GetKvMirror())
     throw std::runtime_error("ImportStateFromKvBuffer: disable the active KV mirror before replacing the request");
-  const size_t length = buffer.ExportedTokens();
+  // A multimodal pipeline may have adapters on its decoder rather than its outer state.
+  const auto handoff = state_->GetKvHandoff();
+  const auto request = buffer.ReadExport();
+  const size_t length = request.tokens;
   if (length == 0) throw std::runtime_error("ImportStateFromKvBuffer: the buffer holds no exported state");
   const size_t vocab = buffer.LogitsCapacity();
   if (length > static_cast<size_t>(state_->params_->search.max_length))
     throw std::runtime_error("ImportStateFromKvBuffer: " + std::to_string(length) + " tokens exceed max_length " +
                              std::to_string(state_->params_->search.max_length));
   // Check cache support and layout before priming or replacing a running request.
-  const auto handoff = state_->GetKvHandoff();
   auto sources = handoff.CollectSources();
   buffer.ValidateSources(sources, length);
+  auto* backing = state_->kv_buffer_.get();
+  const bool in_place = backing && backing->SameStorage(buffer);
+  if (backing && !in_place) backing->ReadExport();
 
   // Prime and restore search from the same private copy of the prompt.
   auto tokens_device = AllocateInputIdsOnDevice(cpu_span<const int32_t>{buffer.Tokens(), length});
@@ -150,12 +158,12 @@ void Generator::ImportStateFromKvBuffer(KvBuffer& buffer) {
   std::memcpy(logits.CpuSpan().data(), buffer.Logits(), vocab * sizeof(float));
   logits.CopyCpuToDevice();
 
-  // After any mutation starts, failures leave the generator empty so the caller can retry.
-  const bool needs_prime = search_->GetSequenceLength() == 0;
+  // Validation above preserves a running request. Once replacement starts we can
+  // reset the decoder, but cannot republish partially overwritten KV rows.
   try {
     // Initialize a fresh decoder's inputs, position IDs and masks before replacing the request.
-    if (needs_prime) {
-      ScopedFirstTokenBackup backup(*state_, buffer, sources, length);
+    if (search_->GetSequenceLength() == 0) {
+      ScopedFirstTokenBackup backup(in_place ? &buffer : nullptr, sources, request);
       {
         // Priming is an implementation detail of import, not a new user prompt.
         [[maybe_unused]] auto suppress = generation_telemetry_.SuppressAppendTracking();
@@ -165,14 +173,12 @@ void Generator::ImportStateFromKvBuffer(KvBuffer& buffer) {
       buffer.ValidateSources(sources, length);
     }
 
-    // Invalidate a distinct adopted buffer's prior export. Aliased mappings of the source must
-    // keep the published header intact through priming and row restore.
-    if (state_->kv_buffer_ && !state_->kv_buffer_->SameStorage(buffer)) state_->kv_buffer_->BeginWrite();
     search_->RewindTo(0);
     search_->AppendTokens(tokens_device);
-    handoff.PrepareImport(tokens_device);
+    handoff.PrepareImport(tokens_device, request.valid_tokens);
 
-    CopyKvRows(buffer, sources, length, KvCopyDirection::FromBuffer);
+    if (backing && !in_place) backing->BeginWrite();
+    CopyKvRows(buffer, sources, length, KvCopyDirection::FromBuffer, in_place);
 
     SetLogits(logits);
     model_io_stale_ = true;  // The last forward was for the previous request or the priming token.
@@ -185,13 +191,11 @@ void Generator::ImportStateFromKvBuffer(KvBuffer& buffer) {
     last_action_ = Action::standard;
     generation_telemetry_.OnImportedRequest(length);
   } catch (...) {
+    computed_logits_ = false;
+    model_io_stale_ = true;
+    last_action_ = Action::rewound;
     try {
-      if (search_->GetSequenceLength() != 0) RewindToLength(0);
-      computed_logits_ = false;
-      model_io_stale_ = false;
-      rope_cache_length_ = 0;
-      strategy_->Reset();
-      last_action_ = Action::standard;
+      RewindToLength(0);
     } catch (...) {
       state_->session_terminated_ = true;
     }

@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -77,7 +78,6 @@ struct KvBuffer : std::enable_shared_from_this<KvBuffer>, ExternalRefCounted<KvB
                                        ONNXTensorElementDataType type) const;
 
   uint8_t* Host() const { return host_; }
-  uint8_t* Device() const { return device_; }
   size_t Capacity() const { return capacity_; }
   const Model& GetModel() const { return *model_; }
   // True when both wrappers refer to the same allocation, including two virtual
@@ -89,10 +89,14 @@ struct KvBuffer : std::enable_shared_from_this<KvBuffer>, ExternalRefCounted<KvB
   int32_t* Tokens() const { return reinterpret_cast<int32_t*>(host_ + tokens_offset_); }
   float* Logits() const { return reinterpret_cast<float*>(host_ + logits_offset_); }
   size_t LogitsCapacity() const { return logits_capacity_; }
-  // Validate one header snapshot. A nonempty export always contains exactly LogitsCapacity() logits.
-  size_t ExportedTokens() const;
+  // Search and KV rows include padding; the decoder's sequence counters need not.
+  struct Export {
+    size_t tokens{};
+    size_t valid_tokens{};
+  };
+  Export ReadExport() const;
   void BeginWrite(size_t first_row = 0);
-  void SetExported(size_t tokens);
+  void SetExported(Export request);
 
  private:
   void Plan();
@@ -108,6 +112,7 @@ struct KvBuffer : std::enable_shared_from_this<KvBuffer>, ExternalRefCounted<KvB
   size_t logits_offset_{};
   size_t logits_capacity_{};
   uint64_t fingerprint_{};
+  std::array<uint32_t, 4> storage_id_{};
   const OrtMemoryInfo* memory_info_{};
 };
 
@@ -158,7 +163,8 @@ KvMirrorRange KvMirrorRangeFor(const KvMirrorSource& source, size_t capacity, si
 // Copy KV positions [0, length) and complete state tensors. Skip tensors that already alias the buffer.
 enum class KvCopyDirection { ToBuffer,
                              FromBuffer };
-void CopyKvRows(KvBuffer& buffer, const std::vector<KvMirrorSource>& sources, size_t length, KvCopyDirection direction);
+void CopyKvRows(KvBuffer& buffer, const std::vector<KvMirrorSource>& sources, size_t length,
+                KvCopyDirection direction, bool in_place);
 
 // Prefill-side mirror of one generator into one KvBuffer.
 struct KvMirror {
