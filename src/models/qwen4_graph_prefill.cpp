@@ -783,8 +783,10 @@ void Qwen4GraphEngine::FastAppendSlot(int slot, std::span<const int32_t> tokens)
     const uint64_t req_free = (max_warmed_prefill_chunk_ < 1024) ? full_need : (512ULL << 20);
     Qwen4EnsureMoEPackedFreeVram(model_.p_device_->GetDeviceId(nullptr), req_free);
   }
-  EnsureSlotKvPhysicalCapacity(slot, base + n + static_cast<size_t>(verify_rows_ + 8));
   const size_t total_expected = run_hints_.BeginPromptChunk(static_cast<size_t>(slot), base, n);
+  // Grow once for the whole announced prompt: growing clears and synchronizes every cache tensor, which would stall the
+  // device between the chunks.
+  EnsureSlotKvPhysicalCapacity(slot, std::max(base + n, total_expected) + static_cast<size_t>(verify_rows_ + 8));
   std::vector<int64_t> chunk(n);
   for (size_t i = 0; i < n; ++i) chunk[i] = tokens[i];
   plane_.Check(plane_.memcpy_h2d(d_tokens_slot(slot) + 8 * base, chunk.data(), n * 8, stream_), "upload slot prompt");
@@ -1071,7 +1073,9 @@ void Qwen4GraphEngine::FastAppendSlotsBatched(int first_slot,
     Qwen4EnsureMoEPackedFreeVram(model_.p_device_->GetDeviceId(nullptr), req_free);
   }
   for (int b = 0; b < B_p; ++b) {
-    EnsureSlotKvPhysicalCapacity(first_slot + b, base + n + static_cast<size_t>(verify_rows_ + 8));
+    EnsureSlotKvPhysicalCapacity(
+        first_slot + b, std::max(base + n, run_hints_.ExpectedPrefillTokens(static_cast<size_t>(first_slot + b))) +
+                            static_cast<size_t>(verify_rows_ + 8));
   }
 
   std::array<size_t, kMaxBatch> total_expected{};
