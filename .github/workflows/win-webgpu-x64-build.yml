@@ -122,6 +122,24 @@ jobs:
         run: |
           python test/python/test_onnxruntime_genai.py --cwd "test\python" --test_models "test\models" --e2e
 
+      - name: Run required Florence-2 WebGPU tests
+        run: |
+          $models = "$env:RUNNER_TEMP\florence-models"
+          foreach ($precision in @("fp32", "fp16")) {
+            python src\python\py\models\builder.py -m microsoft/Florence-2-base -p $precision -e webgpu `
+              -o "$models\florence-2-base\$precision\webgpu" `
+              --extra_options base_revision=5ca5edf5bd017b9919c05d08aebef5e4c7ac3bac hf_token=false
+            if ($LASTEXITCODE -ne 0) { throw "Florence-2 $precision export failed" }
+          }
+          python -m pytest test\python\test_onnxruntime_genai_api.py --test_models $models `
+            -k "florence2_generation and webgpu and not base-ft" --junitxml=florence-webgpu-tests.xml
+          if ($LASTEXITCODE -ne 0) { throw "Florence-2 WebGPU tests failed" }
+          [xml]$results = Get-Content florence-webgpu-tests.xml
+          foreach ($precision in @("fp32", "fp16")) {
+            $case = $results.SelectSingleNode("//testcase[@name='test_florence2_generation[florence-2-base-$precision-webgpu]']")
+            if (!$case -or $case.SelectSingleNode("skipped")) { throw "Florence-2 $precision WebGPU test did not run" }
+          }
+
       - name: Run the C# Tests
         run: |
           # ONNX Runtime comes from the ORT-Nightly ADO feed. Passing EPDir is the single switch that

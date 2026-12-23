@@ -233,6 +233,8 @@ class Florence2Model(Florence2Component):
             ("webgpu", ir.DataType.FLOAT16),
         }:
             raise ValueError("Florence-2 export supports CPU FP32, CUDA FP16, and WebGPU FP32 or FP16.")
+        if io_dtype != onnx_dtype:
+            raise ValueError("Florence-2 requires matching I/O and weight precision; use -p fp32 for WebGPU FP32.")
         unsupported_options = (
             "use_paged_attention",
             "enable_cuda_graph",

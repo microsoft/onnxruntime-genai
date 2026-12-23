@@ -89,6 +89,13 @@ pybind11::array_t<T> ToPython(std::span<T> v) {
 }
 
 ONNXTensorElementDataType ToTensorType(const pybind11::dtype& type) {
+  // NumPy's int and long have distinct type numbers even when both are 32-bit on Windows.
+  if (type.itemsize() == sizeof(int32_t)) {
+    if (type.kind() == 'i')
+      return Ort::TypeToTensorType<int32_t>;
+    if (type.kind() == 'u')
+      return Ort::TypeToTensorType<uint32_t>;
+  }
   switch (type.num()) {
     case pybind11::detail::npy_api::NPY_BOOL_:
       return Ort::TypeToTensorType<bool>;
@@ -100,10 +107,6 @@ ONNXTensorElementDataType ToTensorType(const pybind11::dtype& type) {
       return Ort::TypeToTensorType<uint16_t>;
     case pybind11::detail::npy_api::NPY_INT16_:
       return Ort::TypeToTensorType<int16_t>;
-    case pybind11::detail::npy_api::NPY_UINT32_:
-      return Ort::TypeToTensorType<uint32_t>;
-    case pybind11::detail::npy_api::NPY_INT32_:
-      return Ort::TypeToTensorType<int32_t>;
     case pybind11::detail::npy_api::NPY_UINT64_:
       return Ort::TypeToTensorType<uint64_t>;
     case pybind11::detail::npy_api::NPY_INT64_:

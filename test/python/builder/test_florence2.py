@@ -66,6 +66,11 @@ def test_florence2_refuses_webgpu_graph_capture(tmp_path):
         Florence2Model(None, ir.DataType.FLOAT, ir.DataType.FLOAT, "webgpu", tmp_path, {"enable_webgpu_graph": True})
 
 
+def test_florence2_refuses_webgpu_fp16_with_fp32_io(tmp_path):
+    with pytest.raises(ValueError, match="matching I/O and weight precision"):
+        Florence2Model(None, ir.DataType.FLOAT, ir.DataType.FLOAT16, "webgpu", tmp_path, {"use_webgpu_fp32": True})
+
+
 def test_florence2_refuses_a_different_visual_feature_order(tmp_path):
     config = SimpleNamespace(
         vision_config=SimpleNamespace(image_feature_source=["temporal_avg_pool", "spatial_avg_pool"]),
