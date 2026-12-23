@@ -122,7 +122,8 @@ class Recipe:
     # `tree_parent_ids` input (INT32 [num_tokens], input 23), and with --dflash2 the drafter's lattice is searched for a
     # 15-node tree each round, verified in the same 16 rows as the chain. Edge scores are flattened by 1.5 before the
     # search, and a round verifies only the best 7 nodes unless the full tree is expected to earn its cost (16 rows cost
-    # 1.22x 8 rows on H200). SPEED-Bench c1 (greedy, H200): 314 tok/s geomean instead of 297 for the chain.
+    # 1.22x 8 rows on H200). SPEED-Bench c1 (greedy, H200): 317 tok/s geomean instead of 303 for the chain. A UBTree
+    # drafter (--dflash2 with a bigram_selector checkpoint) always sets it and brings its trained tree settings.
     tree: bool = False
     # Prompt products of the INT4 MatMulNBits nodes (from 512 rows) run as FP8 E4M3 GEMMs on SM 9.0
     # (ep.cuda.matmul_nbits_fp8_prefill; other devices ignore it), in the target and the drafter. Decoding keeps the
@@ -678,7 +679,10 @@ def write_genai_config(out_dir: Path, recipe: Recipe, args, num_layers: int, dfl
             k: v for k, v in session_options.items() if k != "session.paged_attention.skip_input_sanitizer"
         }
         config["model"]["dflash2"] = dflash2_config(dflash2, draft_options, tree=recipe.tree)
-        config["speculative"] = {"max_draft_tokens": dflash2["num_draft_tokens"]}
+        # A tree verifies up to tree_budget draft nodes per step instead of the num_draft_tokens chain.
+        config["speculative"] = {
+            "max_draft_tokens": config["model"]["dflash2"].get("tree_budget", dflash2["num_draft_tokens"])
+        }
     if args.max_batch_size > 1:
         overlay = {
             "engine": {
@@ -742,7 +746,9 @@ def main():
         type=Path,
         default=None,
         help="DFlash 2 drafter checkpoint (e.g. /data/models/Muse-Glimmer-1.5-30B-assistant): emit the "
-        "target's aux_hidden_states and export dflash2.onnx into the package",
+        "target's aux_hidden_states and export dflash2.onnx into the package. A UBTree drafter with the DFlash 2 "
+        "backbone (e.g. /data/models/Muse-Glimmer-1.5-30B-UBTree) is exported as ubtree.onnx and implies the tree "
+        "recipe",
     )
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
@@ -757,6 +763,7 @@ def main():
     if args.dflash2:
         drafter_cfg = json.loads((args.dflash2 / "config.json").read_text())
         recipe.aux_layers = [int(x) for x in drafter_cfg["dflash_config"]["target_layer_ids"]]
+        recipe.tree = recipe.tree or "bigram_selector" in drafter_cfg["dflash_config"]
     t0 = time.time()
     b = GlimmerBuilder(args.model, args.out, recipe, args.max_layers)
     b.build()

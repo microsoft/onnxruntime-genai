@@ -29,6 +29,13 @@ for speculative decoding. The packages target NVIDIA GPUs with the CUDA plugin e
   scales; it shares the decoder's LM head through `shared_initializers` and un-normalizes the shared embeddings
   with a per-token RMS table. `genai_config.json` gets the `model.dflash2` section, and `num_blocks` grows by the
   blocks GenAI reserves for the drafter's window ring.
+- With `"tree": true`, every `PagedAttention` also takes `tree_parent_ids` (input 23), and the Engine verifies a draft
+  tree each step instead of a chain (GenAI UBTree tree verification): the 15 best nodes of the drafter's candidate
+  lattice, in the chain's 16 verify rows. A UBTree drafter (a checkpoint with `dflash_config.bigram_selector`, such as
+  Muse-Glimmer-1.5-30B-UBTree) keeps the DFlash 2 backbone with its own candidate selector, trained for trees, and is
+  exported as `ubtree.onnx` with its trained tree settings. `build_ubtree_package.py` derives either tree package from
+  a `--dflash2` package: only `model.onnx`'s graph and `genai_config.json` change, plus `ubtree.onnx` for the UBTree
+  drafter.
 
 The operators require an ONNX Runtime build with `SandwichNorm`, the `PagedAttention` output gate
 (`output_gate` without relative attention and `output_gate_packed`), `MatMulNBits` `activation="swiglu"` (for
@@ -40,8 +47,9 @@ the INT4 tensor-core GEMV. The Engine verifies up to 15 drafts per step (16 rows
 | File | Purpose |
 |---|---|
 | `build_package.py` | Builds a package from the checkpoint: decoder, embedding, tokenizer files and `genai_config.json` (`--config-only` rewrites the config from `build_recipe.json`, keeping the package's paged block size; `--dflash2` adds the drafter) |
-| `build_dflash2.py` | Exports the DFlash 2 drafter (`dflash2.onnx`) into a package built with its `aux_layers` |
-| `onnx_graph.py` | ONNX graph, external-data and checkpoint helpers shared by the two builders |
+| `build_dflash2.py` | Exports the DFlash 2 drafter (`dflash2.onnx`), or a UBTree drafter (`ubtree.onnx`), into a package built with its `aux_layers` |
+| `build_ubtree_package.py` | Derives a draft-tree package from a `--dflash2` package: `tree_parent_ids` in `model.onnx`, the tree settings in `genai_config.json` and, with `--drafter`, a UBTree drafter; the other files are hard-linked |
+| `onnx_graph.py` | ONNX graph, external-data and checkpoint helpers shared by the builders |
 | `quant_utils.py` | Block-wise INT4 / INT8 quantization with the `MatMulNBits` encoding, MSE scale search and SM80 prepacking |
 | `gptq.py` | Sequential GPTQ INT4 codes per layer group, calibrated on prose, code and model-written replies |
 | `kv_calibrate.py` | Per-channel INT8 (or, with `--qmax 7 --layers global`, INT4) KV cache scales from model-written replies |
@@ -73,6 +81,10 @@ python build_package.py --out <package> --recipe '{"int4_weights": "'$W'/gptq_in
     "lm_head_codes": "'$W'/lm_head_gptq.safetensors"}' [--dflash2 /data/models/Muse-Glimmer-1.5-30B-assistant]
 # Optional INT4 KV for the global layers: kv_calibrate.py --qmax 7 --layers global --out $W/kv_scales_int4.json, then
 #   "kv_cache_global": "int4", "kv_scales_global": "'$W'/kv_scales_int4.json" in the recipe
+# Draft trees from a --dflash2 package (--source-recipe: its build_recipe.json if the package does not ship it)
+python build_ubtree_package.py --source <dflash2 package> --out <tree package>
+python build_ubtree_package.py --source <dflash2 package> --out <ubtree package> \
+    --drafter /data/models/Muse-Glimmer-1.5-30B-UBTree
 # Validation
 python kld.py eval --onnx <package> --ref <kld reference dir>
 python parity.py --onnx <package built with --max-layers 4>
@@ -98,3 +110,22 @@ Quality differences between the two rows are within the sampling error of the be
 the target's distribution. The v1 recipe (INT8 LM head, no fused SwiGLU) scores KLD 0.0153, MMLU-Pro 85.5% and
 LiveCodeBench 91.4% and decodes at 156 tok/s on the same runtime; with 8-row verification its drafter package reached
 228 tok/s on SPEED-Bench.
+
+### Draft trees
+
+SPEED-Bench v1.1 at concurrency 1 (greedy; geometric mean over the eight cells) on a newer runtime than the table above,
+for packages derived from the same `--dflash2` package with `build_ubtree_package.py`:
+
+| Drafting | Output tok/s | Per-request tok/s |
+|---|---|---|
+| DFlash 2 chain, adaptive 4 / 8 / 16 verify rows | 303.2 | 540.3 |
+| DFlash 2 tree (`"tree": true`), adaptive 8 / 16 rows | 317.2 | 568.6 |
+| UBTree drafter (`ubtree.onnx`, 32 candidates), adaptive 8 / 16 rows | 317.9 | 570.2 |
+| UBTree drafter, the full 15-node tree every step | 303.7 | 535.9 |
+
+- The UBTree drafter accepts more tokens per step than the DFlash 2 tree, but a round that verifies 16 rows costs about
+  1.2x one of 8 rows. Its gain therefore comes from the adaptive choice between its full tree and its best 7 nodes.
+- `"fp8_prefill": true` shortens the time to first token further (DFlash 2 tree: 318.5 -> 349.4 tok/s output).
+- Concurrent requests: the `max_verify_rows` / `max_drafting_requests` / `context_only_steps` limits also bound trees.
+  DFlash 2 tree at 2 / 4 / 8 / 16 requests: 590 / 762 / 1,049 / 1,573 tok/s, against 553 / 723 / 859 / 895 when
+  every request verifies its full tree.

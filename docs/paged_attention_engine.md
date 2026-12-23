@@ -2542,7 +2542,10 @@ Concurrent requests can bound their speculation with `model.dflash2.max_drafting
 step with more decoding requests than `max_drafting_requests` drafts nothing, and otherwise each
 request drafts at most `max_verify_rows / requests - 1` tokens. That keeps a step's target
 projections in the short-row GEMV range rather than a full GEMM. The capped verification width is
-the steady width of its batch size, so it is graph-captured. The drafter still ingests every
+the steady width of its batch size, so it is graph-captured. Both limits also bound draft trees
+(`tree_budget > 0`): a tree request verifies at most `max_verify_rows / requests - 1` nodes, where
+it would otherwise verify its full tree. Muse Glimmer DFlash 2 trees on H200 at 2 / 4 / 8 / 16
+requests: 590 / 762 / 1,049 / 1,573 tok/s with the limits, 553 / 723 / 859 / 895 without. The drafter still ingests every
 request's context while no request drafts. With `model.dflash2.context_only_steps` (environment
 override `ORTGENAI_DFLASH2_CONTEXT_ONLY_STEPS`), such a step runs the drafter on the context rows
 alone. Without it, the step borrows one request's 16-row query block, whose output it then drops.
