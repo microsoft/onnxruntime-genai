@@ -556,7 +556,7 @@ void EmbeddingState::SetExtraInputs(const int64_t num_images, const int64_t num_
   } else if (model_.session_info_.HasInput(model_.config_->model.embedding.inputs.image_features)) {
     image_features_ = std::make_unique<MultiModalFeatures>(*this, MultiModalFeatures::Mode::Input,
                                                            model_.config_->model.embedding.inputs.image_features,
-                                                           num_images > 0 ? num_images : -1, 0);
+                                                           num_images, 0);
     image_features_->Add();
     image_features_->AllocateEmptyFeatures();
   }
