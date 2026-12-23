@@ -110,15 +110,16 @@ struct Interface : VitisAIInterface {
     return !FindNpuDevices().empty();
   }
 
-  bool SetupProvider(OrtSessionOptions& session_options, const Config::ProviderOptions& provider_options) override {
+  std::shared_ptr<void> SetupProvider(OrtSessionOptions& session_options,
+                                      const Config::ProviderOptions& provider_options) override {
     std::vector<const OrtEpDevice*> devices;
     {
-      // One lock covers finding the NPUs, checking the selection and making the allocator, so concurrent first loads
+      // One lock covers finding the NPUs, checking the selection and making the allocator, so loads on several threads
       // register the EP library and make the allocator once.
       std::scoped_lock lock{mutex_};
       devices = FindNpuDevices();
       if (devices.empty())
-        return false;
+        return nullptr;
 
       // Honor device_filtering_options (hardware device id, vendor id, device type), as the plugin path does. A filter
       // that matches no NPU throws here rather than falling back.
@@ -131,14 +132,20 @@ struct Interface : VitisAIInterface {
         CreateAllocator(devices);
       else if (devices != allocator_devices_)
         throw std::runtime_error{"VitisAI: RyzenAI mode is already set up on other NPUs in this process; all RyzenAI-mode sessions must select the same NPUs"};
+
+      // Counted under the lock UnregisterLibrary takes, so the library cannot go between this setup and the session
+      // these options create.
+      ++live_users_;
     }
+    // Uncounts it when released, or right away if making the handle throws.
+    std::shared_ptr<void> lifetime{this, [](Interface* self) { self->RemoveUser(); }};
 
     // this call merges provider_options into session_options
     std::unordered_map<std::string, std::string> ep_options;
     for (const auto& option : provider_options.options)
       ep_options.emplace(option.first, option.second);
     session_options.AppendExecutionProvider_V2(env_, devices, ep_options);
-    return true;
+    return lifetime;
   }
 
   DeviceType GetType() const override { return DeviceType::VitisAI; }
@@ -186,32 +193,23 @@ struct Interface : VitisAIInterface {
 
   void Synchronize() override {}
 
-  void AddUser() override {
+  void UnregisterLibrary(const std::function<void()>& unregister) override {
     std::scoped_lock lock{mutex_};
-    ++live_users_;
-  }
-
-  void RemoveUser() override {
-    std::scoped_lock lock{mutex_};
-    if (live_users_ > 0)
-      --live_users_;
-  }
-
-  void UnregisterLibrary(std::string_view registration_name, const std::function<void()>& unregister) override {
-    std::scoped_lock lock{mutex_};
-    // RyzenAI mode runs on the library registered under the EP's name: the Vitis AI EP takes its registration name as
-    // its EP name, and RegisteredNpuDevices takes only devices with this one.
-    if (registration_name == ep_name_) {
-      if (live_users_ > 0 || live_allocations_ > 0)
-        throw std::runtime_error{"VitisAI: the execution provider library \"" + std::string{registration_name} +
-                                 "\" is still in use by RyzenAI-mode sessions or their tensors, so it stays "
-                                 "registered. Destroy the models using it, then unregister it."};
-      ReleaseAllocator();
-    }
+    if (live_users_ > 0 || live_allocations_ > 0)
+      throw std::runtime_error{std::string{"VitisAI: the execution provider library \""} + ep_name_ +
+                               "\" is still in use by RyzenAI-mode sessions or their tensors, so it stays "
+                               "registered. Destroy the models using it, then unregister it."};
+    ReleaseAllocator();
     unregister();
   }
 
  private:
+  // Releases a handle from SetupProvider.
+  void RemoveUser() {
+    std::scoped_lock lock{mutex_};
+    --live_users_;
+  }
+
   // Releases the RMM allocator and then the session that owns it, while their library is still loaded, and forgets the
   // NPUs, so the next RyzenAI-mode session makes them again. Callers hold mutex_.
   void ReleaseAllocator() {
@@ -382,7 +380,7 @@ struct Interface : VitisAIInterface {
   std::unique_ptr<Ort::Allocator> allocator_;          // The EP's RMM allocator.
   // What GetAllocator() returns: allocator_, with its tensors labeled CPU memory.
   std::unique_ptr<CpuLabeledAllocator> cpu_labeled_allocator_;
-  int live_users_{};                        // Owners of RyzenAI-mode sessions (AddUser, RemoveUser), under mutex_.
+  int live_users_{};                        // Handles from SetupProvider not yet released, under mutex_.
   std::atomic<size_t> live_allocations_{};  // RMM allocations out, through Memory or cpu_labeled_allocator_.
 };
 

@@ -82,9 +82,6 @@ using TokenSequences = std::vector<std::vector<int32_t>>;
 std::string to_string(DeviceType device_type);
 DeviceInterface* GetDeviceInterface(DeviceType type);
 bool SupportsContinuousDecoding(DeviceType device_type) noexcept;
-// OgaUnregisterExecutionProviderLibrary: unregisters the library after releasing what GenAI keeps from it, or throws,
-// leaving it registered, while that is still in use.
-void UnregisterExecutionProviderLibrary(const char* registration_name);
 
 struct GeneratorParams : std::enable_shared_from_this<GeneratorParams>, LeakChecked<GeneratorParams>, ExternalRefCounted<GeneratorParams> {
   GeneratorParams(const Config& config);  // This constructor is only used for internal generator benchmarks

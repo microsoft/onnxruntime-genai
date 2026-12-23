@@ -147,7 +147,8 @@ Config ResolveComponentConfig(const Config& component_config) {
 }
 
 std::unique_ptr<OrtSession> CreateComponentSession(
-    const fs::path& model_path, const Config& config) {
+    const fs::path& model_path, const Config& config,
+    std::vector<std::shared_ptr<void>>& provider_lifetimes) {
   auto options = OrtSessionOptions::Create();
   const auto& configured_session_options =
       config.model.decoder.session_options;
@@ -155,7 +156,8 @@ std::unique_ptr<OrtSession> CreateComponentSession(
   if (!configured_session_options.providers.empty())
     SetProviderSessionOptions(
         *options, config.model.decoder.session_options.providers,
-        config.model.decoder.session_options.provider_options, true, config);
+        config.model.decoder.session_options.provider_options, true, config,
+        /*disable_graph_capture=*/false, &provider_lifetimes);
   return OrtSession::Create(GetOrtEnv(), model_path.c_str(), options.get());
 }
 
@@ -185,10 +187,8 @@ ComponentSession::ComponentSession(
                    effective_config.model.decoder.session_options.providers.end(),
                    "cuda") !=
                effective_config.model.decoder.session_options.providers.end();
-  // A session in RyzenAI mode uses the Vitis AI EP library while it lives: count it before it is set up.
-  vitisai_device_use_.AddIfRyzenAIMode(effective_config.model.decoder.session_options);
   try {
-    session_ = CreateComponentSession(package.Path(component), effective_config);
+    session_ = CreateComponentSession(package.Path(component), effective_config, provider_lifetimes_);
   } catch (const std::exception& error) {
     if (std::string_view(error.what()).find("LinearAttentionGate") !=
         std::string_view::npos)

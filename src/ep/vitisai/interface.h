@@ -5,7 +5,6 @@
 #include <functional>
 #include <memory>
 #include <string>
-#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -20,19 +19,17 @@ struct VitisAIInterface : DeviceInterface {
   virtual bool HasNpuDevices() = 0;
 
   // Appends the Vitis AI EP in RyzenAI mode on the NPUs these provider options select; the first such session makes
-  // the RMM allocator. Returns false, appending nothing, if no Vitis AI NPU device is registered.
-  virtual bool SetupProvider(OrtSessionOptions&, const Config::ProviderOptions&) = 0;
+  // the RMM allocator. Returns a handle that keeps the EP library in use (UnregisterLibrary refuses) until it is
+  // released: the owner of these options keeps it until they and their sessions are destroyed. Returns null, appending
+  // nothing, if no Vitis AI NPU device is registered.
+  virtual std::shared_ptr<void> SetupProvider(OrtSessionOptions&, const Config::ProviderOptions&) = 0;
 
-  // Counts the owners of sessions in RyzenAI mode, including sessions still being created (VitisAIDeviceUse).
-  virtual void AddUser() = 0;
-  virtual void RemoveUser() = 0;
-
-  // Unregisters the EP library registered under this name by calling unregister. For the Vitis AI EP's library, first
+  // Unregisters the Vitis AI EP's library, registered as "VitisAIExecutionProvider", by calling unregister. First
   // releases the RMM allocator and its session, as ONNX Runtime requires every session on a library to be gone (the
-  // next RyzenAI-mode session makes them again), or throws, leaving the library registered, while a session in RyzenAI
-  // mode or a tensor in their memory is alive. All under the lock that setting up a RyzenAI-mode session takes, so none
-  // is set up while the library goes.
-  virtual void UnregisterLibrary(std::string_view registration_name, const std::function<void()>& unregister) = 0;
+  // next RyzenAI-mode session makes them again), or throws, leaving the library registered, while a handle from
+  // SetupProvider or a tensor in the RMM memory is alive. All under the lock SetupProvider takes, so no session is set
+  // up while the library goes.
+  virtual void UnregisterLibrary(const std::function<void()>& unregister) = 0;
 };
 
 // Creates a fresh Vitis AI DeviceInterface instance. Ownership is taken by OrtGlobals.

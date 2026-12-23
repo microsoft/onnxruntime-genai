@@ -483,14 +483,6 @@ DeviceInterface* GetDeviceInterface(DeviceType type) {
   return GetOrtGlobals()->GetDeviceInterface(type);
 }
 
-void UnregisterExecutionProviderLibrary(const char* registration_name) {
-  // The VitisAI device keeps a session on the Vitis AI EP library for its RMM allocator, so it unregisters the library
-  // under its own lock after releasing that session (or refuses while RyzenAI-mode sessions use the library).
-  auto& env = GetOrtEnv();
-  static_cast<VitisAIInterface*>(GetDeviceInterface(DeviceType::VitisAI))
-      ->UnregisterLibrary(registration_name, [&] { Ort::UnregisterExecutionProviderLibrary(&env, registration_name); });
-}
-
 GeneratorParams::GeneratorParams(const Config& config)
     : config{config},
       p_device{GetDeviceInterface(DeviceType::CPU)} {

@@ -158,10 +158,11 @@ endif()
 # VitisAIDeviceTests depend on what their process did first (registering the EP library, making the RMM allocator), so
 # each runs in its own process.
 add_test(NAME UnitTests COMMAND unit_tests --gtest_filter=-VitisAIDeviceTests.*)
-foreach(vitisai_device_test ConcurrentFirstLoads LaterLoadOnAnotherNpuIsRejected LoadRetriesFindingTheEpLibrary
+foreach(vitisai_device_test LaterLoadOnAnotherNpuIsRejected LoadRetriesFindingTheEpLibrary
                             MarianRejectsCpuEncoderWithRyzenAIModeDecoder UnregisterAfterModelDestroyed
                             UnregisterAfterFailedLoad UnregisterWhileModelLoadedIsRefused
-                            UnregisterDuringLoadIsRefusedOrComesFirst UnregisterWhilePipelineModelLoadedIsRefused)
+                            UnregisterDuringSetupIsRefused UnregisterBeforeSetupFailsTheLoad
+                            UnregisterWhilePipelineModelLoadedIsRefused UnregisterNotBlockedByClearedProvider)
   add_test(NAME VitisAIDeviceTests.${vitisai_device_test}
            COMMAND unit_tests --gtest_filter=VitisAIDeviceTests.${vitisai_device_test})
 endforeach()

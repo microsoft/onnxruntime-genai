@@ -1894,8 +1894,8 @@ OGA_EXPORT void OGA_API_CALL OgaRegisterExecutionProviderLibrary(const char* reg
  *
  * GenAI first releases what it keeps from the library. For the Vitis AI EP in RyzenAI mode (provider option
  * enable_rmm=1) that is the RMM allocator and its session. While a model with a session in RyzenAI mode (its primary
- * session or a pipeline stage, including one still being created), or a tensor in its memory, is alive, this throws
- * instead and the library stays registered: destroy them, then unregister it again.
+ * session or a pipeline stage, from when its setup starts using the NPU), or a tensor in its memory, is alive, this
+ * throws instead and the library stays registered: destroy them, then unregister it again.
  */
 OGA_EXPORT void OGA_API_CALL OgaUnregisterExecutionProviderLibrary(const char* registration_name);
 

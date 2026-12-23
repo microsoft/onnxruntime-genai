@@ -2,10 +2,11 @@
 // Licensed under the MIT License.
 
 #include "session_options.h"
-#include "device_use.h"
 #include "interface.h"
 
 #include "models/session_options.h"
+
+#include <string>
 
 namespace Generators::VitisAIExecutionProvider {
 
@@ -42,10 +43,15 @@ DeviceInterface* ResolveDevice(const Config::SessionOptions& session_options) {
   return device->HasNpuDevices() ? device : nullptr;
 }
 
+void UnregisterExecutionProviderLibrary(const std::function<void()>& unregister) {
+  static_cast<VitisAIInterface*>(GetDeviceInterface(DeviceType::VitisAI))->UnregisterLibrary(unregister);
+}
+
 DeviceInterface* AppendExecutionProvider(OrtSessionOptions& session_options,
                                          const Config::ProviderOptions& provider_options,
                                          const Config& config,
-                                         bool /*disable_graph_capture*/) {
+                                         bool /*disable_graph_capture*/,
+                                         std::vector<std::shared_ptr<void>>& provider_lifetimes) {
   // These session config entries need to be in place before the EP is appended
   // so both the plugin and legacy append paths see the same configuration.
   session_options.AddConfigEntry("session.inter_op.allow_spinning", "0");
@@ -58,9 +64,17 @@ DeviceInterface* AppendExecutionProvider(OrtSessionOptions& session_options,
   const bool ryzenai_mode = IsRyzenAIMode(provider_options);
   DeviceInterface* device = nullptr;
   if (ryzenai_mode) {
+    if (g_log.enabled)
+      Log("info", "VitisAI: setting up RyzenAI mode");
     auto* vitisai = static_cast<VitisAIInterface*>(GetDeviceInterface(DeviceType::VitisAI));
-    if (vitisai->SetupProvider(session_options, provider_options))
+    if (auto lifetime = vitisai->SetupProvider(session_options, provider_options)) {
+      // The sessions these options create use the EP library: their owner keeps the handle while they live.
+      provider_lifetimes.push_back(std::move(lifetime));
       device = vitisai;
+    }
+    if (g_log.enabled)
+      Log("info", device ? "VitisAI: RyzenAI mode is set up on the Vitis AI NPU"
+                         : "VitisAI: RyzenAI mode found no Vitis AI NPU device");
   }
 
   // VitisAI does not have a device type specific allocator, so we use CPU
@@ -111,20 +125,3 @@ DeviceInterface* AppendExecutionProvider(OrtSessionOptions& session_options,
 }
 
 }  // namespace Generators::VitisAIExecutionProvider
-
-namespace Generators {
-
-VitisAIDeviceUse::~VitisAIDeviceUse() {
-  if (device_)
-    static_cast<VitisAIInterface*>(device_)->RemoveUser();
-}
-
-void VitisAIDeviceUse::AddIfRyzenAIMode(const Config::SessionOptions& session_options) {
-  if (device_ || !VitisAIExecutionProvider::IsRyzenAIMode(session_options))
-    return;
-  auto* device = GetDeviceInterface(DeviceType::VitisAI);
-  static_cast<VitisAIInterface*>(device)->AddUser();
-  device_ = device;
-}
-
-}  // namespace Generators

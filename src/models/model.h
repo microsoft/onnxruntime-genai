@@ -16,7 +16,6 @@
 #include <unordered_set>
 #include "models/io/adapters.h"
 #include "models/io/extra_outputs.h"
-#include "ep/vitisai/device_use.h"
 
 namespace Generators {
 
@@ -204,10 +203,10 @@ struct Model : std::enable_shared_from_this<Model>, LeakChecked<Model>, External
 
   bool IsPruned() const;
 
-  // Counts this model on the VitisAI device from the moment it starts setting up a session in RyzenAI mode, the primary
-  // or a pipeline stage. Declared first, so it is released after every other member and after a derived model's
-  // sessions, including when construction fails.
-  VitisAIDeviceUse vitisai_device_use_;
+  // What the providers of this model's sessions keep alive for them (SetProviderSessionOptions), added as each
+  // session's options are set up. Declared first, so they are released after every other member and after a derived
+  // model's sessions and options, including when construction fails.
+  std::vector<std::shared_ptr<void>> provider_lifetimes_;
 
   std::unique_ptr<Config> config_;
   std::unique_ptr<OrtSessionOptions> session_options_;

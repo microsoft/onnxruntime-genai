@@ -1537,13 +1537,9 @@ static DeviceInterface* AppendSessionProviders(Model& model,
                                                OrtSessionOptions& session_options,
                                                bool is_primary_session_options,
                                                bool disable_graph_capture = false) {
-  // A session in RyzenAI mode, the primary or a pipeline stage, uses the Vitis AI EP library while the model lives:
-  // count the model before setting the session up.
-  model.vitisai_device_use_.AddIfRyzenAIMode(config_session_options);
-
   auto session_device = SetProviderSessionOptions(session_options, config_session_options.providers,
                                                   config_session_options.provider_options, is_primary_session_options,
-                                                  *model.config_, disable_graph_capture);
+                                                  *model.config_, disable_graph_capture, &model.provider_lifetimes_);
 
   if (!model.p_device_) {
     model.p_device_ = session_device;

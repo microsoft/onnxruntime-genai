@@ -73,12 +73,22 @@ std::string ClampMoeOffloadCpuThreads(std::string_view value, unsigned int max_c
 // Iterates over the requested providers, dispatches to provider-specific
 // AppendExecutionProvider implementations, and returns the DeviceInterface
 // for the first provider that supplies one (or nullptr if none do).
+// A provider that must stay set up while the sessions created with these options live adds a handle for that to
+// provider_lifetimes as it is appended (the Vitis AI EP in RyzenAI mode keeps its EP library in use). The owner of
+// those sessions (Model, ComponentSession) keeps the handles until the sessions and these options are destroyed.
+// Without provider_lifetimes, the handles are released on return.
 DeviceInterface* SetProviderSessionOptions(OrtSessionOptions& session_options,
                                            const std::vector<std::string>& providers,
                                            const std::vector<Config::ProviderOptions>& provider_options_list,
                                            bool is_primary_session_options,
                                            const Config& config,
-                                           bool disable_graph_capture = false);
+                                           bool disable_graph_capture = false,
+                                           std::vector<std::shared_ptr<void>>* provider_lifetimes = nullptr);
+
+// OgaUnregisterExecutionProviderLibrary: unregisters the EP library registered under this name. If a provider keeps
+// something from the library, its unregister hook releases that first, or throws, leaving the library registered,
+// while it is in use (the Vitis AI EP's, for RyzenAI mode). Other libraries are unregistered directly.
+void UnregisterExecutionProviderLibrary(const char* registration_name);
 
 // Gets a trivial ONNX model that just returns a single float constant.
 inline auto GetTrivialModel() {

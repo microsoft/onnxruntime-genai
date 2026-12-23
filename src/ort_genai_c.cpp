@@ -12,6 +12,7 @@
 #include "ort_genai_c.h"
 #include "generator/generators.h"
 #include "models/model.h"
+#include "models/session_options.h"
 #include "constrained_logits_processor.h"
 #include "runtime_settings.h"
 #include "search.h"
@@ -2490,8 +2491,8 @@ void OGA_API_CALL OgaRegisterExecutionProviderLibrary(const char* registration_n
 #endif
 
 void OGA_API_CALL OgaUnregisterExecutionProviderLibrary(const char* registration_name) {
-  // ONNX Runtime requires every session on a library to be gone before it is unregistered, so GenAI first releases its
-  // own (or throws, leaving the library registered, while they are still in use).
+  // ONNX Runtime requires every session on a library to be gone before it is unregistered, so the provider that keeps
+  // sessions on it first releases them (or throws, leaving the library registered, while they are still in use).
   Generators::UnregisterExecutionProviderLibrary(registration_name);
 }
 

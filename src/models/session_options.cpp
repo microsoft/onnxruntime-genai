@@ -7,6 +7,8 @@
 #include <charconv>
 #include <cstdint>
 #include <functional>
+#include <memory>
+#include <string_view>
 #include <unordered_map>
 
 #include "ep/cuda/session_options.h"
@@ -296,23 +298,41 @@ DeviceInterface* SelectPrimarySessionDevice(DeviceInterface* selected_device,
   return selected_device ? selected_device : candidate_device;
 }
 
+namespace {
+
+using AppendExecutionProviderFn = DeviceInterface* (*)(OrtSessionOptions&,
+                                                       const Config::ProviderOptions&,
+                                                       const Config&,
+                                                       bool,
+                                                       std::vector<std::shared_ptr<void>>&);
+
+// The dispatch table entry for a provider's AppendExecutionProvider that keeps nothing alive for its sessions.
+template <DeviceInterface* (*AppendExecutionProvider)(OrtSessionOptions&, const Config::ProviderOptions&,
+                                                      const Config&, bool)>
+DeviceInterface* AppendWithoutLifetime(OrtSessionOptions& session_options,
+                                       const Config::ProviderOptions& provider_options,
+                                       const Config& config,
+                                       bool disable_graph_capture,
+                                       std::vector<std::shared_ptr<void>>& /*provider_lifetimes*/) {
+  return AppendExecutionProvider(session_options, provider_options, config, disable_graph_capture);
+}
+
+}  // namespace
+
 DeviceInterface* SetProviderSessionOptions(OrtSessionOptions& session_options,
                                            const std::vector<std::string>& providers,
                                            const std::vector<Config::ProviderOptions>& provider_options_list,
                                            bool is_primary_session_options,
                                            const Config& config,
-                                           bool disable_graph_capture) {
-  using AppendExecutionProviderFn = DeviceInterface* (*)(OrtSessionOptions&,
-                                                         const Config::ProviderOptions&,
-                                                         const Config&,
-                                                         bool);
-
+                                           bool disable_graph_capture,
+                                           std::vector<std::shared_ptr<void>>* provider_lifetimes) {
   // CPU EP is always implicitly registered — no action needed.
   // Throws if users attempt to set provider options (which would be silently lost).
   static auto CPUAppendExecutionProvider = [](OrtSessionOptions&,
                                               const Config::ProviderOptions& provider_options,
                                               const Config&,
-                                              bool) -> DeviceInterface* {
+                                              bool,
+                                              std::vector<std::shared_ptr<void>>&) -> DeviceInterface* {
     if (!provider_options.options.empty()) {
       throw std::runtime_error(
           "CPU execution provider does not support provider options. "
@@ -325,17 +345,21 @@ DeviceInterface* SetProviderSessionOptions(OrtSessionOptions& session_options,
   // Dispatch table: maps provider name (as it appears in genai_config.json) to
   // the corresponding provider-specific AppendExecutionProvider function.
   static const std::unordered_map<std::string, AppendExecutionProviderFn> append_execution_provider{
-      {"AMDGPU", AMDGPUExecutionProvider::AppendExecutionProvider},
+      {"AMDGPU", AppendWithoutLifetime<AMDGPUExecutionProvider::AppendExecutionProvider>},
       {"CPU", CPUAppendExecutionProvider},
-      {"cuda", CUDAExecutionProvider::AppendExecutionProvider},
-      {"DML", DMLExecutionProvider::AppendExecutionProvider},
-      {"NvTensorRtRtx", NvTensorRtRtxExecutionProvider::AppendExecutionProvider},
-      {"OpenVINO", OpenVINOExecutionProvider::AppendExecutionProvider},
-      {"RyzenAI", RyzenAIExecutionProvider::AppendExecutionProvider},
-      {"QNN", QNNExecutionProvider::AppendExecutionProvider},
+      {"cuda", AppendWithoutLifetime<CUDAExecutionProvider::AppendExecutionProvider>},
+      {"DML", AppendWithoutLifetime<DMLExecutionProvider::AppendExecutionProvider>},
+      {"NvTensorRtRtx", AppendWithoutLifetime<NvTensorRtRtxExecutionProvider::AppendExecutionProvider>},
+      {"OpenVINO", AppendWithoutLifetime<OpenVINOExecutionProvider::AppendExecutionProvider>},
+      {"RyzenAI", AppendWithoutLifetime<RyzenAIExecutionProvider::AppendExecutionProvider>},
+      {"QNN", AppendWithoutLifetime<QNNExecutionProvider::AppendExecutionProvider>},
       {"VitisAI", VitisAIExecutionProvider::AppendExecutionProvider},
-      {"WebGPU", WebGPUExecutionProvider::AppendExecutionProvider},
+      {"WebGPU", AppendWithoutLifetime<WebGPUExecutionProvider::AppendExecutionProvider>},
   };
+
+  // Where the providers add their lifetime handles: the caller's, or one released on return.
+  std::vector<std::shared_ptr<void>> released_lifetimes;
+  auto& lifetimes = provider_lifetimes ? *provider_lifetimes : released_lifetimes;
 
   DeviceInterface* device{};
 
@@ -362,7 +386,8 @@ DeviceInterface* SetProviderSessionOptions(OrtSessionOptions& session_options,
 
     const auto append_provider_it = append_execution_provider.find(provider_options.name);
     if (append_provider_it != append_execution_provider.end()) {
-      auto session_device = append_provider_it->second(session_options, provider_options, config, disable_graph_capture);
+      auto session_device =
+          append_provider_it->second(session_options, provider_options, config, disable_graph_capture, lifetimes);
       if (is_primary_session_options) {
         device = SelectPrimarySessionDevice(device, session_device);
       }
@@ -375,6 +400,23 @@ DeviceInterface* SetProviderSessionOptions(OrtSessionOptions& session_options,
   }
 
   return device;
+}
+
+void UnregisterExecutionProviderLibrary(const char* registration_name) {
+  using UnregisterHookFn = void (*)(const std::function<void()>& unregister);
+
+  // The unregister hooks of providers that keep something from their EP library, by the name it is registered under.
+  static const std::unordered_map<std::string_view, UnregisterHookFn> unregister_hooks{
+      {"VitisAIExecutionProvider", VitisAIExecutionProvider::UnregisterExecutionProviderLibrary},
+  };
+
+  auto& env = GetOrtEnv();
+  const auto unregister = [&] { Ort::UnregisterExecutionProviderLibrary(&env, registration_name); };
+  const auto hook = registration_name ? unregister_hooks.find(registration_name) : unregister_hooks.end();
+  if (hook != unregister_hooks.end())
+    hook->second(unregister);
+  else
+    unregister();
 }
 
 std::string ClampMoeOffloadCpuThreads(std::string_view value, unsigned int max_cpu_threads) {
