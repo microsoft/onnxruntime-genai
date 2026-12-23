@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 #include "session_options.h"
+#include "device_use.h"
 #include "interface.h"
 
 #include "models/session_options.h"
@@ -110,3 +111,20 @@ DeviceInterface* AppendExecutionProvider(OrtSessionOptions& session_options,
 }
 
 }  // namespace Generators::VitisAIExecutionProvider
+
+namespace Generators {
+
+VitisAIDeviceUse::~VitisAIDeviceUse() {
+  if (device_)
+    static_cast<VitisAIInterface*>(device_)->RemoveUser();
+}
+
+void VitisAIDeviceUse::AddIfRyzenAIMode(const Config::SessionOptions& session_options) {
+  if (device_ || !VitisAIExecutionProvider::IsRyzenAIMode(session_options))
+    return;
+  auto* device = GetDeviceInterface(DeviceType::VitisAI);
+  static_cast<VitisAIInterface*>(device)->AddUser();
+  device_ = device;
+}
+
+}  // namespace Generators

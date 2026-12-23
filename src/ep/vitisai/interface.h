@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -22,16 +23,16 @@ struct VitisAIInterface : DeviceInterface {
   // the RMM allocator. Returns false, appending nothing, if no Vitis AI NPU device is registered.
   virtual bool SetupProvider(OrtSessionOptions&, const Config::ProviderOptions&) = 0;
 
-  // Counts the models on this device. Model's constructor adds one as its last step, so a failed load adds none, and
-  // its destructor removes it.
-  virtual void AddModel() = 0;
-  virtual void RemoveModel() = 0;
+  // Counts the owners of sessions in RyzenAI mode, including sessions still being created (VitisAIDeviceUse).
+  virtual void AddUser() = 0;
+  virtual void RemoveUser() = 0;
 
-  // Called before the EP library registered under this name is unregistered. If the RMM allocator and its session come
-  // from that library, releases them: ONNX Runtime requires every session on a library to be gone first, and the next
-  // RyzenAI-mode session makes them again. Throws, releasing nothing, while a model on this device or a tensor in their
-  // memory is alive.
-  virtual void PrepareToUnregister(std::string_view registration_name) = 0;
+  // Unregisters the EP library registered under this name by calling unregister. For the Vitis AI EP's library, first
+  // releases the RMM allocator and its session, as ONNX Runtime requires every session on a library to be gone (the
+  // next RyzenAI-mode session makes them again), or throws, leaving the library registered, while a session in RyzenAI
+  // mode or a tensor in their memory is alive. All under the lock that setting up a RyzenAI-mode session takes, so none
+  // is set up while the library goes.
+  virtual void UnregisterLibrary(std::string_view registration_name, const std::function<void()>& unregister) = 0;
 };
 
 // Creates a fresh Vitis AI DeviceInterface instance. Ownership is taken by OrtGlobals.

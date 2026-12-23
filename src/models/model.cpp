@@ -64,7 +64,6 @@
 #include "ep/openvino/interface.h"
 #include "ep/qnn/interface.h"
 #include "ep/ryzenai/interface.h"
-#include "ep/vitisai/interface.h"
 #include "session_options.h"
 
 namespace Generators {
@@ -1206,11 +1205,6 @@ Model::Model(std::unique_ptr<Config> config) : config_{std::move(config)} {
   // throw: a failed construction never runs ~Model, so acquiring earlier would pin the device forever.
   if (p_device_->GetType() == DeviceType::AMDGPU)
     AcquireAMDGPUInterface();
-
-  // Count this model on the VitisAI device, which keeps its RMM allocator while models use it (see
-  // VitisAIInterface::PrepareToUnregister). Last, for the same reason as the AMDGPU acquire above.
-  if (p_device_->GetType() == DeviceType::VitisAI)
-    static_cast<VitisAIInterface*>(p_device_)->AddModel();
 }
 
 void Model::AddSharedInitializers() {
@@ -1534,8 +1528,6 @@ Model::~Model() {
     shared_initializer_entries_.clear();
     CloseAMDGPUInterface();
   }
-  if (device_type == DeviceType::VitisAI)
-    static_cast<VitisAIInterface*>(p_device_)->RemoveModel();
 }
 
 // Returns the device the session will run on: CPU when the options name no device-backed provider.
@@ -1545,6 +1537,10 @@ static DeviceInterface* AppendSessionProviders(Model& model,
                                                OrtSessionOptions& session_options,
                                                bool is_primary_session_options,
                                                bool disable_graph_capture = false) {
+  // A session in RyzenAI mode, the primary or a pipeline stage, uses the Vitis AI EP library while the model lives:
+  // count the model before setting the session up.
+  model.vitisai_device_use_.AddIfRyzenAIMode(config_session_options);
+
   auto session_device = SetProviderSessionOptions(session_options, config_session_options.providers,
                                                   config_session_options.provider_options, is_primary_session_options,
                                                   *model.config_, disable_graph_capture);

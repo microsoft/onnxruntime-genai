@@ -186,27 +186,29 @@ struct Interface : VitisAIInterface {
 
   void Synchronize() override {}
 
-  void AddModel() override {
+  void AddUser() override {
     std::scoped_lock lock{mutex_};
-    ++live_models_;
+    ++live_users_;
   }
 
-  void RemoveModel() override {
+  void RemoveUser() override {
     std::scoped_lock lock{mutex_};
-    if (live_models_ > 0)
-      --live_models_;
+    if (live_users_ > 0)
+      --live_users_;
   }
 
-  void PrepareToUnregister(std::string_view registration_name) override {
+  void UnregisterLibrary(std::string_view registration_name, const std::function<void()>& unregister) override {
     std::scoped_lock lock{mutex_};
-    // The allocator's NPUs report the name their library was registered under: the Vitis AI EP takes it as its EP name.
-    if (!allocator_ || registration_name != allocator_devices_.front()->Name())
-      return;
-    if (live_models_ > 0 || live_allocations_ > 0)
-      throw std::runtime_error{"VitisAI: the execution provider library \"" + std::string{registration_name} +
-                               "\" is still in use by RyzenAI-mode models or their tensors, so it stays registered. "
-                               "Destroy them, then unregister it."};
-    ReleaseAllocator();
+    // RyzenAI mode runs on the library registered under the EP's name: the Vitis AI EP takes its registration name as
+    // its EP name, and RegisteredNpuDevices takes only devices with this one.
+    if (registration_name == ep_name_) {
+      if (live_users_ > 0 || live_allocations_ > 0)
+        throw std::runtime_error{"VitisAI: the execution provider library \"" + std::string{registration_name} +
+                                 "\" is still in use by RyzenAI-mode sessions or their tensors, so it stays "
+                                 "registered. Destroy the models using it, then unregister it."};
+      ReleaseAllocator();
+    }
+    unregister();
   }
 
  private:
@@ -380,7 +382,7 @@ struct Interface : VitisAIInterface {
   std::unique_ptr<Ort::Allocator> allocator_;          // The EP's RMM allocator.
   // What GetAllocator() returns: allocator_, with its tensors labeled CPU memory.
   std::unique_ptr<CpuLabeledAllocator> cpu_labeled_allocator_;
-  int live_models_{};                       // Models on this device (AddModel, RemoveModel), under mutex_.
+  int live_users_{};                        // Owners of RyzenAI-mode sessions (AddUser, RemoveUser), under mutex_.
   std::atomic<size_t> live_allocations_{};  // RMM allocations out, through Memory or cpu_labeled_allocator_.
 };
 

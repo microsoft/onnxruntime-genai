@@ -2492,8 +2492,7 @@ void OGA_API_CALL OgaRegisterExecutionProviderLibrary(const char* registration_n
 void OGA_API_CALL OgaUnregisterExecutionProviderLibrary(const char* registration_name) {
   // ONNX Runtime requires every session on a library to be gone before it is unregistered, so GenAI first releases its
   // own (or throws, leaving the library registered, while they are still in use).
-  Generators::PrepareToUnregisterExecutionProviderLibrary(registration_name);
-  Ort::UnregisterExecutionProviderLibrary(&(Generators::GetOrtEnv()), registration_name);
+  Generators::UnregisterExecutionProviderLibrary(registration_name);
 }
 
 OgaResult* OGA_API_CALL OgaCreateStreamingProcessor(OgaModel* model, OgaStreamingProcessor** out) {

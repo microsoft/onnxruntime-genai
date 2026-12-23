@@ -185,6 +185,8 @@ ComponentSession::ComponentSession(
                    effective_config.model.decoder.session_options.providers.end(),
                    "cuda") !=
                effective_config.model.decoder.session_options.providers.end();
+  // A session in RyzenAI mode uses the Vitis AI EP library while it lives: count it before it is set up.
+  vitisai_device_use_.AddIfRyzenAIMode(effective_config.model.decoder.session_options);
   try {
     session_ = CreateComponentSession(package.Path(component), effective_config);
   } catch (const std::exception& error) {

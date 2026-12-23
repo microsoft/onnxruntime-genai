@@ -11,6 +11,7 @@
 
 #include "../filesystem.h"
 #include "../generator/generators.h"
+#include "../ep/vitisai/device_use.h"
 #include "onnxruntime_api.h"
 
 namespace Generators {
@@ -46,6 +47,7 @@ struct ComponentSession {
   bool UsesCuda() const { return uses_cuda_; }
 
  private:
+  VitisAIDeviceUse vitisai_device_use_;  // Before session_, so it is released after it.
   std::unique_ptr<OrtSession> session_;
   std::vector<std::string> input_names_;
   std::vector<std::string> output_names_;

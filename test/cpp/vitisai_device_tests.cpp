@@ -5,6 +5,9 @@
 //   ORT_GENAI_VITISAI_EP_LIBRARY       path of onnxruntime_vitisai_ep.dll (libonnxruntime_vitisai_ep.so), in a
 //                                      directory genai does not search, so a test decides whether it is registered
 //   ORT_GENAI_VITISAI_TEST_MODEL_PATH  absolute path of a model whose genai_config.json uses "VitisAI" with enable_rmm=1
+//   ORT_GENAI_VITISAI_TEST_PIPELINE_MODEL_PATH
+//                                      absolute path of a model whose decoder runs on the CPU and whose pipeline stages
+//                                      use "VitisAI" with enable_rmm=1
 //   ORT_GENAI_VITISAI_SECOND_NPU_ID    hardware device id of a second NPU, for the test that needs two
 // Each test depends on what its process did before it (registering the EP library, making the RMM allocator), so each
 // runs in its own process: CTest runs them one by one (test/CMakeLists.txt). By hand, run e.g.
@@ -12,6 +15,7 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
@@ -205,7 +209,13 @@ TEST(VitisAIDeviceTests, UnregisterAfterFailedLoad) {
 
   auto config = OgaConfig::Create(model_path.c_str());
   config->Overlay(R"({"model": {"decoder": {"filename": "missing_model_file.onnx"}}})");
-  EXPECT_THROW(OgaModel::Create(*config), std::exception);
+  try {
+    OgaModel::Create(*config);
+    FAIL() << "The model loaded although its decoder file is missing";
+  } catch (const std::exception& e) {
+    // The load must fail on the missing decoder file, after its session options made the RMM allocator, not earlier.
+    ASSERT_NE(std::string{e.what()}.find("missing_model_file.onnx"), std::string::npos) << e.what();
+  }
   EXPECT_EQ(TryUnregisterEpLibrary(), "");
   OgaShutdown();
 }
@@ -225,6 +235,60 @@ TEST(VitisAIDeviceTests, UnregisterWhileModelLoadedIsRefused) {
   ASSERT_NE(error, "") << "Unregistering succeeded while a RyzenAI-mode model was loaded";
   EXPECT_NE(error.find("still in use"), std::string::npos) << error;
   EXPECT_EQ(Generate(*model), tokens);
+
+  model.reset();
+  EXPECT_EQ(TryUnregisterEpLibrary(), "");
+  OgaShutdown();
+}
+
+// Unregistering while a model is still loading on another thread is refused once the load has started setting up a
+// session in RyzenAI mode, here a pipeline stage of a model whose decoder runs on the CPU, and the load then finishes.
+// Had the unregister come first, the load fails cleanly without the library. Either way nothing crashes, and once the
+// model is destroyed, unregistering succeeds and GenAI shuts down cleanly.
+TEST(VitisAIDeviceTests, UnregisterDuringLoadIsRefusedOrComesFirst) {
+  const auto model_path = EnvOrEmpty("ORT_GENAI_VITISAI_TEST_PIPELINE_MODEL_PATH");
+  if (model_path.empty() || !RegisterEpLibrary())
+    GTEST_SKIP() << "Set ORT_GENAI_VITISAI_EP_LIBRARY and ORT_GENAI_VITISAI_TEST_PIPELINE_MODEL_PATH";
+
+  std::unique_ptr<OgaModel> model;
+  std::promise<void> started;
+  auto load_started = started.get_future();
+  std::thread loader([&] {
+    started.set_value();
+    try {
+      model = OgaModel::Create(model_path.c_str());
+    } catch (const std::exception&) {
+    }
+  });
+  load_started.wait();
+  std::this_thread::sleep_for(std::chrono::milliseconds(1000));  // Into the load, which takes seconds.
+  const auto error = TryUnregisterEpLibrary();
+  loader.join();
+
+  if (error.empty()) {
+    EXPECT_FALSE(model) << "The load set up a RyzenAI-mode session on a library that was unregistered meanwhile";
+  } else {
+    EXPECT_NE(error.find("still in use"), std::string::npos) << error;
+    ASSERT_TRUE(model) << "The unregister was refused, but the load failed";
+    model.reset();
+    EXPECT_EQ(TryUnregisterEpLibrary(), "");
+  }
+  OgaShutdown();
+}
+
+// A model whose decoder runs on the CPU uses the library too when its pipeline stages run in RyzenAI mode: unregistering
+// while it is loaded is refused as well. Once the model is destroyed, unregistering succeeds, and GenAI shuts down
+// cleanly.
+TEST(VitisAIDeviceTests, UnregisterWhilePipelineModelLoadedIsRefused) {
+  const auto model_path = EnvOrEmpty("ORT_GENAI_VITISAI_TEST_PIPELINE_MODEL_PATH");
+  if (model_path.empty() || !RegisterEpLibrary())
+    GTEST_SKIP() << "Set ORT_GENAI_VITISAI_EP_LIBRARY and ORT_GENAI_VITISAI_TEST_PIPELINE_MODEL_PATH";
+
+  auto model = OgaModel::Create(model_path.c_str());
+  ASSERT_STREQ(model->GetDeviceType(), "CPU");
+  const auto error = TryUnregisterEpLibrary();
+  ASSERT_NE(error, "") << "Unregistering succeeded while a model with RyzenAI-mode pipeline stages was loaded";
+  EXPECT_NE(error.find("still in use"), std::string::npos) << error;
 
   model.reset();
   EXPECT_EQ(TryUnregisterEpLibrary(), "");
