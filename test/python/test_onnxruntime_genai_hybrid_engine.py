@@ -195,6 +195,11 @@ def ubtree_cuda_package(monkeypatch):
     return model_dir
 
 
+# Verification rows run wider kernels than one-token decode, so equal state still gives logits a few FP16 steps apart.
+_MAX_TIE_STEPS = 8
+_MAX_MEAN_ERROR_STEPS = 4
+
+
 def _run_ubtree_cuda(model_dir, capture, batch_size, drafting):
     config = og.Config(model_dir)
     config.clear_providers()
@@ -218,7 +223,7 @@ def _run_ubtree_cuda(model_dir, capture, batch_size, drafting):
     engine = og.Engine(model)
     max_new_tokens = 64
     sinks = {}
-    ordered_sinks = []
+    results = []
     for prompt in prompts:
         ids = tokenizer.encode(prompt)
         options = og.RequestOptions()
@@ -230,27 +235,69 @@ def _run_ubtree_cuda(model_dir, capture, batch_size, drafting):
         turn.set_do_sample(False)
         turn.set_max_generated_tokens(max_new_tokens)
         request.begin_turn(np.asarray(ids, dtype=np.int32), turn)
-        ordered_sinks.append(sink)
+        results.append((len(ids), sink))
     _run(engine, sinks, max_steps=1024, event_capacity=batch_size * max_new_tokens)
     stats = engine.get_speculative_stats()
     assert stats["dflash2_failures"] == stats["dflash2_disables"] == 0
     assert bool(stats["rounds"]) == drafting, stats
-    return [sink.tokens for sink in ordered_sinks]
+    return [(prompt_length, sink.tokens) for prompt_length, sink in results]
+
+
+def _target_rows(trace, results):
+    """The traced target row behind every generated token of each request, in request order."""
+    traced = {}
+    for line in trace.splitlines():
+        _, found, record = line.partition("SpeculativeTrace ")
+        if found and '"ubtree_target_row"' in record:
+            row = json.loads(record)
+            traced.setdefault(row["request"], []).append(row)
+    remaining = list(traced.values())
+    ordered = []
+    for prompt_length, tokens in results:
+        rows = next(
+            rows
+            for rows in remaining
+            if rows[0]["position"] == prompt_length
+            and [row["target"] for row in rows[: len(tokens)]] == tokens[: len(rows)]
+        )
+        remaining.remove(rows)
+        assert [row["position"] for row in rows] == list(range(prompt_length, prompt_length + len(rows)))
+        assert len(rows) >= len(tokens)
+        ordered.append(rows[: len(tokens)])
+    return ordered
+
+
+def _assert_rows_match_up_to_ties(reference, drafted, label):
+    """Compare target rows over the common prefix; the rows may pick different tokens only on a rounding-level tie."""
+
+    def steps(row):
+        return (row["target_logit"] - row["runner_up_logit"]) / float(np.spacing(np.float16(row["target_logit"])))
+
+    errors = []
+    for expected, actual in zip(reference, drafted, strict=False):
+        where = f"{label}, position {expected['position']}: target-only={expected}, UBTree={actual}"
+        if expected["target"] != actual["target"]:
+            assert expected["target"] == actual["runner_up"], where
+            assert max(steps(expected), steps(actual)) <= _MAX_TIE_STEPS, where
+            break
+        if expected["runner_up"] == actual["runner_up"]:
+            errors.append(abs(steps(expected) - steps(actual)))
+    assert errors, label
+    assert np.mean(errors) <= _MAX_MEAN_ERROR_STEPS, f"{label}: mean margin error of {np.mean(errors):.1f} FP16 steps"
 
 
 @pytest.mark.parametrize("capture", [False, True], ids=["eager", "captured"])
 @pytest.mark.parametrize("batch_size", [1, 4])
-def test_ubtree_cuda_long_prompt_matches_target_only(ubtree_cuda_package, capture, batch_size):
-    reference = _run_ubtree_cuda(ubtree_cuda_package, capture, batch_size, drafting=False)
-    drafted = _run_ubtree_cuda(ubtree_cuda_package, capture, batch_size, drafting=True)
-    assert len(reference[0]) == 64, "the long target-only prompt did not exercise all 64 tokens"
-    for request, (expected, actual) in enumerate(zip(reference, drafted, strict=True)):
-        for index in range(max(len(expected), len(actual))):
-            target = expected[index] if index < len(expected) else "<end>"
-            tree = actual[index] if index < len(actual) else "<end>"
-            assert target == tree, (
-                f"request {request}, generated token {index + 1}: target-only={target}, UBTree={tree}"
-            )
+def test_ubtree_cuda_long_prompt_matches_target_only(ubtree_cuda_package, monkeypatch, capfd, capture, batch_size):
+    monkeypatch.setenv("ORT_GENAI_TRACE_SPECULATIVE", "1")
+    rows = []
+    for drafting in (False, True):
+        capfd.readouterr()
+        results = _run_ubtree_cuda(ubtree_cuda_package, capture, batch_size, drafting)
+        rows.append(_target_rows(capfd.readouterr().out, results))
+        assert len(results[0][1]) == 64, "the long prompt did not exercise all 64 tokens"
+    for request, (reference, drafted) in enumerate(zip(*rows, strict=True)):
+        _assert_rows_match_up_to_ties(reference, drafted, f"request {request}")
 
 
 def _request(engine, prompt, max_new_tokens, sinks):
