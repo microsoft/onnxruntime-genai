@@ -1,6 +1,8 @@
 #include "generator/generators.h"
+#include "cpu_engram.h"
 #include "decoder_only.h"
 #include "engram.h"
+#include "logging.h"
 #include "io/qwen_vl_position_inputs.h"
 #include "io/windowed_kv_cache.h"
 #include "io/windowed_position_inputs.h"
@@ -38,8 +40,22 @@ DecoderOnly_Model::DecoderOnly_Model(std::unique_ptr<Config> config, OrtEnv& ort
     bool use_fast_engram = false;
 #if defined(__APPLE__)
     if (config_->engine.dynamic_batching) {
-      cpu_engram_ = TryCreateFastCpuEngram(*this);
+      std::string fallback_reason;
+      cpu_engram_ = TryCreateFastCpuEngram(*this, &fallback_reason);
       use_fast_engram = (cpu_engram_ != nullptr);
+      if (use_fast_engram) {
+        if (g_log.enabled) {
+          Log("info", "Engram: using macOS direct disk fast path (" +
+                          cpu_engram_->FastPathSummary() + ").");
+        }
+      } else if (fallback_reason == "disabled by ORTGENAI_FAST_ENGRAM") {
+        if (g_log.enabled) {
+          Log("info", "Engram: macOS direct disk fast path disabled by ORTGENAI_FAST_ENGRAM; using ORT session.");
+        }
+      } else if (g_log.enabled && g_log.warning) {
+        Log("warning", "Engram: macOS direct disk fast path unavailable (" +
+                           fallback_reason + "); falling back to ORT session.");
+      }
     }
 #endif
     if (!use_fast_engram) {

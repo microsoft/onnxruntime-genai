@@ -251,38 +251,4 @@ struct VarlenDecoderIO : DecoderIO {
   bool skip_prefill_logits_{};
 };
 
-#if defined(__APPLE__)
-struct FastCpuEngramTestRequest {
-  std::vector<int32_t> tokens;
-  std::vector<int32_t> history;
-  int64_t processed{};
-};
-
-struct FastCpuEngramTestHandle {
-  static bool CanUseDiskFastPath(const Config& config);
-
-  static std::unique_ptr<FastCpuEngramTestHandle> TryCreate(
-      const std::string& config_dir,
-      const std::string& onnx_filename,
-      int64_t expected_width,
-      int64_t expected_history_length = 0);
-
-  void Run(std::span<const FastCpuEngramTestRequest> requests,
-           std::span<uint8_t> embeddings_out,
-           std::span<int64_t> present_tokens_out,
-           int64_t history_length,
-           int64_t pad_id) const;
-
-  int64_t HistoryLength() const;
-  int64_t Width() const;
-
-  ~FastCpuEngramTestHandle();
-
- private:
-  struct Impl;
-  explicit FastCpuEngramTestHandle(std::unique_ptr<Impl> impl);
-  std::unique_ptr<Impl> impl_;
-};
-#endif
-
 }  // namespace Generators

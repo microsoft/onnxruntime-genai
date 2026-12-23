@@ -23,6 +23,7 @@
 #include "engine/step_plan.h"
 #include "engine_test_doubles.h"
 #include "engine_test_helpers.h"
+#include "models/cpu_engram.h"
 #include "models/io/rotary_position_history.h"
 #include "models/utils.h"
 
@@ -1490,24 +1491,68 @@ TEST(VarlenDecoderIOTest, FastCpuEngramRejectsTraversalInvalidMetadataBadWiringA
   const int64_t width = (base.max_ngram_size - 1) * base.n_head_per_ngram * base.row_width;
   std::vector<uint8_t> table;
 
-  // Env var parsing: "0" and "false"/"FALSE" disable; "true" enables.
+  // Env var parsing: strict GetEnv boolean ("0"/"false" disable, "1"/"true" enable,
+  // anything else throws std::invalid_argument); strict uint64 cache rows.
   {
     WriteSyntheticEngramModel(dir.path, "valid.onnx", base, table);
     {
       ScopedEnvVar env("ORTGENAI_FAST_ENGRAM", "0");
-      EXPECT_EQ(FastCpuEngramTestHandle::TryCreate(dir.path.string(), "valid.onnx", width, 2), nullptr);
+      std::string reason;
+      EXPECT_EQ(FastCpuEngramTestHandle::TryCreate(dir.path.string(), "valid.onnx", width, 2, &reason), nullptr);
+      EXPECT_EQ(reason, "disabled by ORTGENAI_FAST_ENGRAM");
     }
     {
       ScopedEnvVar env("ORTGENAI_FAST_ENGRAM", "false");
-      EXPECT_EQ(FastCpuEngramTestHandle::TryCreate(dir.path.string(), "valid.onnx", width, 2), nullptr);
+      std::string reason;
+      EXPECT_EQ(FastCpuEngramTestHandle::TryCreate(dir.path.string(), "valid.onnx", width, 2, &reason), nullptr);
+      EXPECT_EQ(reason, "disabled by ORTGENAI_FAST_ENGRAM");
     }
     {
       ScopedEnvVar env("ORTGENAI_FAST_ENGRAM", "FALSE");
-      EXPECT_EQ(FastCpuEngramTestHandle::TryCreate(dir.path.string(), "valid.onnx", width, 2), nullptr);
+      EXPECT_THROW(FastCpuEngramTestHandle::TryCreate(dir.path.string(), "valid.onnx", width, 2),
+                   std::invalid_argument);
+    }
+    {
+      ScopedEnvVar env("ORTGENAI_FAST_ENGRAM", "off");
+      EXPECT_THROW(FastCpuEngramTestHandle::TryCreate(dir.path.string(), "valid.onnx", width, 2),
+                   std::invalid_argument);
     }
     {
       ScopedEnvVar env("ORTGENAI_FAST_ENGRAM", "true");
-      EXPECT_NE(FastCpuEngramTestHandle::TryCreate(dir.path.string(), "valid.onnx", width, 2), nullptr);
+      ScopedEnvVar cache_bad("ORTGENAI_ENGRAM_CACHE_ROWS", "not-a-number");
+      EXPECT_THROW(FastCpuEngramTestHandle::TryCreate(dir.path.string(), "valid.onnx", width, 2),
+                   std::invalid_argument);
+    }
+    {
+      ScopedEnvVar env("ORTGENAI_FAST_ENGRAM", "true");
+      ScopedEnvVar cache_neg("ORTGENAI_ENGRAM_CACHE_ROWS", "-1");
+      EXPECT_THROW(FastCpuEngramTestHandle::TryCreate(dir.path.string(), "valid.onnx", width, 2),
+                   std::invalid_argument);
+    }
+    {
+      ScopedEnvVar env("ORTGENAI_FAST_ENGRAM", "true");
+      ScopedEnvVar cache_zero("ORTGENAI_ENGRAM_CACHE_ROWS", "0");
+      auto handle = FastCpuEngramTestHandle::TryCreate(dir.path.string(), "valid.onnx", width, 2);
+      ASSERT_NE(handle, nullptr);
+      EXPECT_EQ(handle->CacheCapacityRows(), 0u);
+      EXPECT_EQ(handle->CacheBytes(), 0u);
+    }
+    {
+      ScopedEnvVar env("ORTGENAI_FAST_ENGRAM", "true");
+      auto handle = FastCpuEngramTestHandle::TryCreate(dir.path.string(), "valid.onnx", width, 2);
+      ASSERT_NE(handle, nullptr);
+      // Small synthetic table (128 rows) must not over-allocate beyond num_rows.
+      EXPECT_LE(handle->CacheCapacityRows(), 128u);
+      EXPECT_GT(handle->CacheCapacityRows(), 0u);
+      EXPECT_LE(handle->CacheBytes(), 32u * 1024u * 1024u);
+    }
+    {
+      ScopedEnvVar env("ORTGENAI_FAST_ENGRAM", "true");
+      ScopedEnvVar cache_huge("ORTGENAI_ENGRAM_CACHE_ROWS", "999999999");
+      auto handle = FastCpuEngramTestHandle::TryCreate(dir.path.string(), "valid.onnx", width, 2);
+      ASSERT_NE(handle, nullptr);
+      EXPECT_LE(handle->CacheCapacityRows(), 128u);
+      EXPECT_LE(handle->CacheBytes(), 512u * 1024u * 1024u);
     }
   }
 
@@ -1668,11 +1713,13 @@ TEST(VarlenDecoderIOTest, FastCpuEngramConfigGatingRespectsExplicitSessionAndRun
   // Default Qwen4 CPU Engram config must allow the fast path.
   EXPECT_TRUE(FastCpuEngramTestHandle::CanUseDiskFastPath(make_base_config()));
 
-  // Non-empty engram.run_options must disable the fast path.
+  // Non-empty engram.run_options must disable the fast path with a specific reason.
   {
     auto cfg = make_base_config();
     cfg.model.engram.run_options = Config::RunOptions{{"run.tag", "engram"}};
-    EXPECT_FALSE(FastCpuEngramTestHandle::CanUseDiskFastPath(cfg));
+    std::string reason;
+    EXPECT_FALSE(FastCpuEngramTestHandle::CanUseDiskFastPath(cfg, &reason));
+    EXPECT_NE(reason.find("run_options"), std::string::npos);
   }
 
   // Non-CPU provider or non-empty provider options must disable the fast path.

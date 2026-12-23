@@ -18,8 +18,6 @@ struct EngramState;
 struct CpuEngram;
 struct DecoderOnly_Model;
 
-std::shared_ptr<const CpuEngram> TryCreateFastCpuEngram(const DecoderOnly_Model& model);
-
 struct PackedVision {
   std::unique_ptr<OrtSessionOptions> session_options;
   std::unique_ptr<OrtSession> session;
