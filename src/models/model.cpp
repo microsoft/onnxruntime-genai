@@ -981,9 +981,8 @@ void CheckResult(extError_t error) {
 void EnsureDeviceOrtInit(DeviceInterface& device, const Config& config) {
   // CPU Allocator is a special case, it's not in the owned 'allocator_device_' table below so we handle it separately
   // OpenVINO delegates to the CPU device allocator
-  // VitisAI makes its RMM allocator itself, when its EP is appended (see ep/vitisai/interface.cpp)
   auto type = device.GetType();
-  if (type == DeviceType::CPU || type == DeviceType::OpenVINO || type == DeviceType::VitisAI)
+  if (type == DeviceType::CPU || type == DeviceType::OpenVINO || !device.UsesInitSessionAllocator())
     return;
 
   auto& allocator = GetOrtGlobals()->device_allocators_[static_cast<int>(type)];
@@ -1176,11 +1175,10 @@ Model::Model(std::unique_ptr<Config> config) : config_{std::move(config)} {
   // decode inputs in place with no per-step roundtrip. Null if the device offers no such allocator.
   DeviceInterface* p_host_accessible_inputs = p_device_->GetHostAccessibleDevice();
 
-  // Only CUDA, TRT-RTX, RyzenAI, VitisAI and DML does every input on the device
+  // Only CUDA, TRT-RTX, RyzenAI and DML does every input on the device
   // For WebGPU, use device memory only if graph capture is enabled, otherwise use CPU
   if (p_device_->GetType() == DeviceType::CUDA || p_device_->GetType() == DeviceType::DML || p_device_->GetType() == DeviceType::NvTensorRtRtx ||
       p_device_->GetType() == DeviceType::RyzenAI ||
-      p_device_->GetType() == DeviceType::VitisAI ||
       (p_device_->GetType() == DeviceType::WEBGPU && IsGraphCaptureEnabled(config_->model.decoder.session_options)))
     p_device_inputs_ = p_device_;
   else if (p_host_accessible_inputs)

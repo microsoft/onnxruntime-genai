@@ -29,7 +29,8 @@ bool IsRyzenAIMode(const Config::ProviderOptions& provider_options);
 // The same check on the session's first VitisAI provider options, the ones its EP is appended with (false if none).
 bool IsRyzenAIMode(const Config::SessionOptions& session_options);
 // The device AppendExecutionProvider gives a session with these options: the VitisAI device in RyzenAI mode on a
-// registered Vitis AI NPU, otherwise nullptr (the CPU device).
+// registered Vitis AI NPU, otherwise nullptr (the CPU device). Like a load, it first registers the EP library if no
+// Vitis AI NPU is registered and genai finds the library (VitisAIInterface::HasNpuDevices).
 DeviceInterface* ResolveDevice(const Config::SessionOptions& session_options);
 
 }  // namespace Generators::VitisAIExecutionProvider

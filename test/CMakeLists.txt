@@ -156,7 +156,7 @@ if (NOT MSVC)
 endif()
 
 # VitisAIDeviceTests depend on what their process did first (registering the EP library, making the RMM allocator), so
-# each runs in its own process.
+# each runs in its own process. UnitTests skips them all, so the list below must name every one of them.
 add_test(NAME UnitTests COMMAND unit_tests --gtest_filter=-VitisAIDeviceTests.*)
 foreach(vitisai_device_test LaterLoadOnAnotherNpuIsRejected LoadRetriesFindingTheEpLibrary
                             MarianRejectsCpuEncoderWithRyzenAIModeDecoder UnregisterAfterModelDestroyed

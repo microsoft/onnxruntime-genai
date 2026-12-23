@@ -150,8 +150,13 @@ struct Interface : VitisAIInterface {
 
   DeviceType GetType() const override { return DeviceType::VitisAI; }
 
-  // SetupProvider makes this device's allocator, so Model's EnsureDeviceOrtInit skips this device and never calls this.
+  // SetupProvider makes this device's allocator, so EnsureDeviceOrtInit makes none (UsesInitSessionAllocator) and
+  // never calls InitOrt.
+  bool UsesInitSessionAllocator() const override { return false; }
   void InitOrt(const OrtApi& /*api*/, Ort::Allocator& /*allocator*/) override {}
+
+  // The RMM memory is host accessible, so the model's inputs live on this device and the CPU updates them in place.
+  DeviceInterface* GetHostAccessibleDevice() override { return this; }
 
   // The host-accessible NPU memory the Vitis AI EP registers, on the device id the EP reported for the selected NPU.
   std::unique_ptr<OrtMemoryInfo> GetMemoryInfo() const override {
@@ -189,6 +194,11 @@ struct Interface : VitisAIInterface {
 
   int GetKeyValueCacheQuantizationBits(const Config::SessionOptions& session_options) const override {
     return GetKvCacheQuantizationBits(session_options, to_string(GetType()));
+  }
+
+  // kv_cache_block_size from the VitisAI provider options, as the RyzenAI device reads it from its own.
+  size_t GetKeyValueCacheBlockSize(const Config::SessionOptions& session_options) const override {
+    return GetKvCacheBlockSize(session_options, to_string(GetType()));
   }
 
   void Synchronize() override {}

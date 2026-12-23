@@ -970,6 +970,25 @@ TEST(KvCacheTests, ParsesKvCacheBlockSizeProviderOption) {
   }
 }
 
+// The VitisAI device (the Vitis AI EP in RyzenAI mode) answers from its own provider options and memory: it reads
+// kv_cache_block_size from the VitisAI provider options, as the RyzenAI device reads its own; it makes its allocator
+// itself when its EP is appended, so it uses no init-session allocator; and its memory is host accessible, so it is
+// its own host-accessible device and the model's inputs stay on it. None of this needs the EP or an NPU.
+TEST(KvCacheTests, VitisAIDeviceAnswersFromItsOwnOptionsAndMemory) {
+  auto* device = Generators::GetDeviceInterface(Generators::DeviceType::VitisAI);
+  ASSERT_NE(device, nullptr);
+
+  Generators::Config::SessionOptions session_options;
+  EXPECT_EQ(device->GetKeyValueCacheBlockSize(session_options), 0U);
+  session_options.provider_options.push_back({"RyzenAI", {{"kv_cache_block_size", "128"}}});
+  EXPECT_EQ(device->GetKeyValueCacheBlockSize(session_options), 0U);
+  session_options.provider_options.push_back({"VitisAI", {{"kv_cache_block_size", "256"}}});
+  EXPECT_EQ(device->GetKeyValueCacheBlockSize(session_options), 256U);
+
+  EXPECT_FALSE(device->UsesInitSessionAllocator());
+  EXPECT_EQ(device->GetHostAccessibleDevice(), device);
+}
+
 TEST(KvCacheTests, RoundsSharedKvCacheToDeviceBlockSizeWithoutChangingMaxLength) {
   EXPECT_EQ(Generators::RoundUpToKvCacheBlock(200, 0), 200);
   EXPECT_EQ(Generators::RoundUpToKvCacheBlock(256, 256), 256);
