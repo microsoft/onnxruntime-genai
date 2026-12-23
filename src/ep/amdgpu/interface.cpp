@@ -5,9 +5,9 @@
 //
 // GPU-resident KV cache for the AMDGPU device.
 //
-// p_device_ is an opaque device-buffer handle, so no pointer arithmetic or
-// dereference. All copies go through ORT's CopyTensors. Offset copies fall
-// back to CPU staging via CopyThroughCpu.
+// p_device_ is the device address returned by the ORT allocator. The host never
+// dereferences it; tensors may bind it at a byte offset. All copies go through
+// ORT's CopyTensors. Offset copies fall back to CPU staging via CopyThroughCpu.
 
 #include "generator/generators.h"
 #include "config_utils.h"
@@ -106,7 +106,7 @@ struct GpuMemory final : DeviceBuffer {
     if (!ort_allocator_)
       throw std::runtime_error("AMDGPU allocator not initialized");
 
-    // Opaque handle, so wrap the whole buffer and let CopyTensors do the copy.
+    // Whole-buffer copies map directly onto CopyTensors.
     if (strcmp(source.GetType(), device_label) == 0 && begin_source == 0 && begin_dest == 0) {
       // Full-buffer device-to-device copy.
       int64_t shape_val = static_cast<int64_t>(size_in_bytes);
@@ -129,7 +129,7 @@ struct GpuMemory final : DeviceBuffer {
       const std::vector<OrtValue*> dst_ptrs = {dst_tensor.get()};
       GetOrtEnv().CopyTensors(src_ptrs, dst_ptrs, nullptr);
     } else {
-      // Offset copies can't sub-buffer-view an opaque handle, so stage through CPU.
+      // Offset copies are staged through the CPU.
       CopyThroughCpu(*this, begin_dest, source, begin_source, size_in_bytes);
     }
   }
@@ -346,6 +346,11 @@ struct InterfaceImpl : DeviceInterface {
 
   void Synchronize() override {}
 
+  // Allocator pointers are raw device addresses, so a tensor can bind a row of a fixed-state bank
+  // at a byte offset. This lets the pool bind banks in place instead of gathering and staging
+  // every state tensor with a blocking copy on each step.
+  bool SupportsOffsetTensorViews() const override { return true; }
+
  private:
   void RunStateReplay(OrtSession& session, const StateUpdateReplayDesc& descriptor) {
     if (descriptor.element_size != sizeof(float) || descriptor.channel_count == 0 ||
@@ -487,9 +492,14 @@ struct PinnedInputsImpl : DeviceInterface {
   }
   void Synchronize() override { base_.Synchronize(); }
 
+  // Use a device cast when the base interface provides one. Otherwise cast on the CPU: pinned
+  // allocations are host-accessible, so the CPU converts in place at the same addresses.
   bool Cast(void* input, void* output, ONNXTensorElementDataType input_type,
             ONNXTensorElementDataType output_type, size_t element_count) override {
-    return base_.Cast(input, output, input_type, output_type, element_count);
+    if (base_.Cast(input, output, input_type, output_type, element_count)) {
+      return true;
+    }
+    return GetDeviceInterface(DeviceType::CPU)->Cast(input, output, input_type, output_type, element_count);
   }
 
   // In-place CPU updates on the pinned buffer. Delegate to the CPU interface and report

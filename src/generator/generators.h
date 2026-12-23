@@ -292,7 +292,7 @@ struct OrtGlobals {
   // Non-owning cache: values point into owned_interfaces_, the CUDA add-on library, or a
   // module-owned interface (DML). Rebuilt each env cycle.
   std::unordered_map<DeviceType, DeviceInterface*> device_interfaces_;
-  // In-process interfaces owned directly by genai (CPU / WebGPU / QNN / OpenVINO / RyzenAI).
+  // In-process interfaces owned directly by genai (CPU / WebGPU / QNN / OpenVINO / RyzenAI / VitisAI).
   std::vector<std::unique_ptr<DeviceInterface>> owned_interfaces_;
   // The genai CUDA add-on library (onnxruntime-genai-cuda). Holds the loaded library so that
   // unloading it (on teardown) runs the add-on's static destructors. The interface pointer it

@@ -45,6 +45,7 @@
 #include "runtime_profiles.h"
 #include "model_package.h"
 #include "gpt.h"
+#include "florence2.h"
 #include "decoder_only.h"
 #include "qwen4_graph.h"
 #include "speculative_decoding.h"
@@ -981,7 +982,7 @@ void EnsureDeviceOrtInit(DeviceInterface& device, const Config& config) {
   // CPU Allocator is a special case, it's not in the owned 'allocator_device_' table below so we handle it separately
   // OpenVINO delegates to the CPU device allocator
   auto type = device.GetType();
-  if (type == DeviceType::CPU || type == DeviceType::OpenVINO)
+  if (type == DeviceType::CPU || type == DeviceType::OpenVINO || !device.UsesInitSessionAllocator())
     return;
 
   auto& allocator = GetOrtGlobals()->device_allocators_[static_cast<int>(type)];
@@ -1537,7 +1538,7 @@ static DeviceInterface* AppendSessionProviders(Model& model,
                                                bool disable_graph_capture = false) {
   auto session_device = SetProviderSessionOptions(session_options, config_session_options.providers,
                                                   config_session_options.provider_options, is_primary_session_options,
-                                                  *model.config_, disable_graph_capture);
+                                                  *model.config_, disable_graph_capture, &model.provider_lifetimes_);
 
   if (!model.p_device_) {
     model.p_device_ = session_device;
@@ -2009,6 +2010,8 @@ std::shared_ptr<Model> CreateModel(OrtEnv& ort_env, std::unique_ptr<Config> conf
   }
   if (config->model.type == "nemotron_bolt")
     return std::make_shared<NemotronBoltModel>(std::move(config), ort_env);
+  if (config->model.type == "florence2")
+    return std::make_shared<Florence2Model>(std::move(config), ort_env);
   if (config->model.draft)
     return std::make_shared<SpeculativeDecodingModel>(std::move(config), ort_env);
   if (!config->model.decoder.pipeline.empty() &&
