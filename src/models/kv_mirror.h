@@ -160,7 +160,8 @@ void CopyKvRows(KvBuffer& buffer, const std::vector<KvMirrorSource>& sources, si
 // Prefill-side mirror of one generator into one KvBuffer.
 struct KvMirror {
   KvMirror(State& state, std::shared_ptr<KvBuffer> buffer, std::vector<KvMirrorSource> sources);
-  ~KvMirror();
+  // Unpublish the table before releasing it if the state can run again.
+  void Detach();
 
   // Set before processing an append. Chunks ending before this position can defer synchronization.
   void SetTargetLength(size_t length) { target_length_ = length; }

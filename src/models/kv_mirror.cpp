@@ -364,13 +364,8 @@ KvMirror::KvMirror(State& state, std::shared_ptr<KvBuffer> buffer, std::vector<K
   }
 }
 
-KvMirror::~KvMirror() {
-  if (ep_copies_) {
-    try {
-      state_.SetRunOption("hipdnn_ep.kv_mirror", "0");
-    } catch (...) {
-    }
-  }
+void KvMirror::Detach() {
+  if (ep_copies_) state_.SetRunOption("hipdnn_ep.kv_mirror", "0");
 }
 
 void KvMirror::BeforeRun(size_t start, size_t end) {

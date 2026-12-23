@@ -455,6 +455,52 @@ def test_import_replaces_running_request(model):
     _assert_same(_decode(decode, DECODE_STEPS), expected)
 
 
+@pytest.mark.parametrize("reuse", [False, True])
+def test_import_hides_raw_model_io_until_next_forward(model, reuse):
+    buffer = og.KvBuffer(model, CAPACITY)
+    prefill = _prefill(model, buffer)
+    decode = _generator(model)
+    if reuse:
+        decode.append_tokens([8] * CHUNK)
+    decode.import_state_from_kv_buffer(buffer)
+    np.testing.assert_array_equal(decode.get_logits(), prefill.get_logits())
+
+    def check_unavailable():
+        with pytest.raises(RuntimeError, match="after KV import"):
+            decode.get_input("input_ids")
+        with pytest.raises(RuntimeError, match="after KV import"):
+            decode.get_output("logits")
+
+    check_unavailable()
+    decode.generate_next_token()  # Sampling the saved logits does not run the decoder.
+    check_unavailable()
+    first_token = int(decode.get_next_tokens()[0])
+    logits = decode.get_logits()  # Runs the model on the first generated token.
+    np.testing.assert_array_equal(decode.get_input("input_ids"), [[first_token]])
+    np.testing.assert_array_equal(decode.get_output("logits"), logits)
+
+
+def test_import_restarts_seeded_sampling(model):
+    buffer = og.KvBuffer(model, CAPACITY)
+    _prefill(model, buffer)
+
+    def decoder():
+        params = og.GeneratorParams(model)
+        params.set_search_options(
+            max_length=CAPACITY, min_length=32, do_sample=True, top_k=10, top_p=1.0, temperature=10.0, random_seed=42
+        )
+        return og.Generator(model, params)
+
+    fresh = decoder()
+    fresh.import_state_from_kv_buffer(buffer)
+    expected = _decode(fresh, DECODE_STEPS)
+    reused = decoder()
+    reused.append_tokens([8] * CHUNK)
+    reused.generate_next_token()
+    reused.import_state_from_kv_buffer(buffer)
+    _assert_same(_decode(reused, DECODE_STEPS), expected)
+
+
 def test_import_rejects_active_mirror_before_replacing_request(model):
     incoming = og.KvBuffer(model, CAPACITY)
     _prefill(model, incoming)
@@ -469,7 +515,7 @@ def test_import_rejects_active_mirror_before_replacing_request(model):
     np.testing.assert_array_equal(generator.get_sequence(0), prior)
     generator.export_state_to_kv_buffer(original)
 
-    generator.set_kv_mirror(None)
+    # A successful export detaches the mirror, so this import is now allowed.
     generator.import_state_from_kv_buffer(incoming)
     generator.export_state_to_kv_buffer(original)
     decode = _generator(model)
@@ -552,10 +598,47 @@ def test_adoption_rejects_buffer_from_another_model(model, tmp_path):
         _generator(model, og.KvBuffer(other, CAPACITY))
 
 
-def test_prefill_continues_after_export(model):
+@pytest.mark.parametrize("capacity", [len(PROMPT), CAPACITY])
+def test_prefill_continues_without_overwriting_export(model, capacity):
     expected = _reference(model)
-    prefill = _prefill(model, og.KvBuffer(model, CAPACITY))
+    buffer = og.KvBuffer(model, capacity)
+    prefill = _prefill(model, buffer)
     _assert_same(_decode(prefill, DECODE_STEPS), expected)
+    decode = _generator(model)
+    decode.import_state_from_kv_buffer(buffer)
+    _assert_same(_decode(decode, DECODE_STEPS), expected)
+
+
+@pytest.mark.parametrize("extend", [False, True])
+def test_reexport_after_buffer_reuse_copies_original_cache(model, extend):
+    buffer = og.KvBuffer(model, CAPACITY)
+    first = _prefill(model, buffer)
+    second = _generator(model)
+    second.set_kv_mirror(buffer)
+    second.append_tokens([8] * len(PROMPT))
+    second.export_state_to_kv_buffer(buffer)
+
+    if extend:
+        first.append_tokens([5, 9])
+    first.export_state_to_kv_buffer(buffer)
+    decode = _generator(model)
+    decode.import_state_from_kv_buffer(buffer)
+    _assert_same(_decode(decode, DECODE_STEPS), _decode(first, DECODE_STEPS))
+
+
+def test_rejected_export_leaves_mirror_attached(model):
+    buffer = og.KvBuffer(model, CAPACITY)
+    prefill = _generator(model)
+    prefill.set_kv_mirror(buffer)
+    prefill.append_tokens(PROMPT)
+    with pytest.raises(RuntimeError, match="different buffer"):
+        prefill.export_state_to_kv_buffer(og.KvBuffer(model, CAPACITY))
+    with pytest.raises(RuntimeError, match="active KV mirror"):
+        prefill.import_state_from_kv_buffer(buffer)
+    prefill.export_state_to_kv_buffer(buffer)
+    decode = _generator(model)
+    decode.import_state_from_kv_buffer(buffer)
+    _assert_same(_decode(decode, DECODE_STEPS), _reference(model))
 
 
 def test_export_requires_pending_logits(model):

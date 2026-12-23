@@ -170,7 +170,7 @@ struct Generator : LeakChecked<Generator> {
   void SetRuntimeOption(const char* key, const char* value);
   bool IsSessionTerminated() const;
 
-  // Enable mirroring before appending the prompt. Pass nullptr to disable it.
+  // Mirror until the next successful export. Pass nullptr to stop earlier.
   void SetKvMirror(std::shared_ptr<KvBuffer> buffer);
   // Export after AppendTokens, before sampling. An active mirror must cover the entire prompt.
   void ExportStateToKvBuffer(KvBuffer& buffer);
@@ -191,6 +191,7 @@ struct Generator : LeakChecked<Generator> {
 
   bool computed_logits_{};                       // Set to true in ComputeLogits() and false after appending a token to ensure a 1 to 1 call ratio
   bool set_extra_inputs_{true};                  // Set to false once SetExtraInputs() is called once
+  bool model_io_stale_{};                        // KV import restores search logits, not the last forward's raw tensors.
   std::shared_ptr<Tensor> hidden_states_input_;  // Kept alive while staged for the model's hidden_states input (MTP head)
 
   // Returns zero-filled stats when the model is not speculative.

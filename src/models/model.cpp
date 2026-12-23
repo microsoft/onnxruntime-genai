@@ -944,7 +944,8 @@ void KvHandoff::PrepareImport(DeviceSpan<int32_t> tokens) const {
 }
 
 void State::SetKvMirror(std::shared_ptr<KvBuffer> buffer) {
-  // Destroy the old mirror before the new one publishes its table in the same run option.
+  // Keep the table alive if clearing its run option fails.
+  if (kv_mirror_) kv_mirror_->Detach();
   kv_mirror_.reset();
   if (!buffer) return;
   kv_mirror_ = std::make_unique<KvMirror>(*this, std::move(buffer), GetKvHandoff().CollectSources());

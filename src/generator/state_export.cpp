@@ -88,7 +88,8 @@ void Generator::ExportStateToKvBuffer(KvBuffer& buffer) {
 
   const auto handoff = state_->GetKvHandoff();
   std::vector<KvMirrorSource> to_copy;
-  if (auto* mirror = state_->GetKvMirror()) {
+  auto* mirror = state_->GetKvMirror();
+  if (mirror) {
     if (&mirror->Buffer() != &buffer)
       throw std::runtime_error("ExportStateToKvBuffer: the generator mirrors into a different buffer");
     if (mirror->Covered() < length)
@@ -111,6 +112,9 @@ void Generator::ExportStateToKvBuffer(KvBuffer& buffer) {
   std::memcpy(buffer.Tokens(), tokens.data(), length * sizeof(int32_t));
   auto logits_cpu = logits.CopyDeviceToCpu();
   std::memcpy(buffer.Logits(), logits_cpu.data(), logits_cpu.size() * sizeof(float));
+  // Once published, the buffer can be reused by another request. Later exports must
+  // copy the live cache, not rely on coverage from this prefill.
+  if (mirror) state_->SetKvMirror(nullptr);
   buffer.SetExported(length);
 }
 
@@ -155,6 +159,11 @@ void Generator::ImportStateFromKvBuffer(KvBuffer& buffer) {
   CopyKvRows(buffer, sources, length, KvCopyDirection::FromBuffer);
 
   SetLogits(logits);
+  model_io_stale_ = true;  // The last forward was for the previous request or the priming token.
+  // A seeded decoder starts the new request just like a fresh generator. The
+  // export carries no RNG state and unseeded decoders keep their own stream.
+  const int seed = state_->params_->search.random_seed;
+  if (seed >= 0) rng_.seed(static_cast<uint32_t>(seed));
   rope_cache_length_ = static_cast<int>(length);
   strategy_->Reset();
   last_action_ = Action::standard;

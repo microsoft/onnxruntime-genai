@@ -723,17 +723,19 @@ struct OgaGenerator : OgaAbstract {
     OgaCheckResult(OgaGenerator_SnapshotState(this));
   }
 
-  // Enable before AppendTokens, or pass nullptr to stop mirroring.
+  // Reserve the buffer before AppendTokens until export succeeds or nullptr stops mirroring.
   void SetKvMirror(OgaKvBuffer* buffer) {
     OgaCheckResult(OgaGenerator_SetKvMirror(this, buffer));
   }
 
-  // Export after AppendTokens, while the next token's logits are still pending.
+  // Export after AppendTokens, while the next token's logits are still pending. Success stops mirroring.
   void ExportStateTo(OgaKvBuffer& buffer) {
     OgaCheckResult(OgaGenerator_ExportStateToKvBuffer(this, &buffer));
   }
 
   // Replace the request. Call GenerateNextToken next, without appending the prompt again.
+  // Use GetLogits until the next model run makes GetInput and GetOutput available.
+  // Sampling restarts from the decoder's explicit seed; otherwise it keeps its random stream.
   void ImportStateFrom(OgaKvBuffer& buffer) {
     OgaCheckResult(OgaGenerator_ImportStateFromKvBuffer(this, &buffer));
   }

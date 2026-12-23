@@ -162,6 +162,10 @@ namespace {
 OgaResult* OgaGenerator_GetInputOutput(const OgaGenerator* oga_generator, const char* name, bool is_input, OgaTensor** out) {
   OGA_TRY
   auto& generator = *reinterpret_cast<const Generators::Generator*>(oga_generator);
+  if (generator.model_io_stale_)
+    throw std::runtime_error(
+        "Model inputs and outputs are unavailable after KV import until the next model run. "
+        "Use GetLogits for the imported logits.");
   auto* ortvalue = is_input ? generator.state_->GetInput(name) : generator.state_->GetOutput(name);
   if (ortvalue == nullptr)
     throw std::runtime_error(std::string("Generator ") + (is_input ? "input '" : "output '") + name + "' was not found.");
