@@ -1375,8 +1375,10 @@ void ScheduledRequests::GenerateNextTokensForTransaction(
   // masking, guidance, forced tokens, draft tree, or speculative trace, evaluate argmax directly
   // on CPU FP16 logits and short-circuit on the first mismatched draft row. This avoids
   // allocating/casting the full [total_verify_rows, vocab_size] FP32 buffer and scanning rejected
-  // tail rows.
+  // tail rows. Gate to the vectorized Apple/Arm64 implementation so other CPUs (e.g. x86/F16C) do
+  // not replace their vectorized FP16->FP32 conversion with scalar Float16ToFloat32.
   bool used_fp16_greedy_fast_path = false;
+#if defined(__APPLE__) && defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
   if (!requests_.empty() && !transaction_uses_batched_sampler_ && decoder_state_ != nullptr) {
     const auto trace = GetEnv("ORT_GENAI_TRACE_SPECULATIVE");
     const bool trace_greedy = !trace.empty() && trace.front() == '1';
@@ -1416,6 +1418,7 @@ void ScheduledRequests::GenerateNextTokensForTransaction(
       used_fp16_greedy_fast_path = true;
     }
   }
+#endif
 
   if (!used_fp16_greedy_fast_path) {
     auto verify_rows = ProcessLogits();

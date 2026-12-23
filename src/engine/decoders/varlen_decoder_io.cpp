@@ -111,7 +111,7 @@ struct CpuEngram {
       std::memcpy(&bits, &value, sizeof(bits));
       const uint32_t sign = (bits >> 16) & 0x8000u;
       const uint32_t abs_bits = bits & 0x7FFFFFFFu;
-      if (abs_bits > 0x7F800000u) return static_cast<uint16_t>(sign | 0x7E00u);  // NaN
+      if (abs_bits > 0x7F800000u) return static_cast<uint16_t>(sign | 0x7E00u);   // NaN
       if (abs_bits >= 0x47800000u) return static_cast<uint16_t>(sign | 0x7C00u);  // Inf / overflow
       if (abs_bits < 0x38800000u) {
         // Subnormal or underflow to signed zero
@@ -180,11 +180,20 @@ struct CpuEngram {
         uint64_t v = 0;
         std::span<const uint8_t> s;
         switch (wire) {
-          case 0: return ReadVarint(v);
-          case 1: if (end - p < 8) return false; p += 8; return true;
-          case 2: return ReadBytes(s);
-          case 5: if (end - p < 4) return false; p += 4; return true;
-          default: return false;
+          case 0:
+            return ReadVarint(v);
+          case 1:
+            if (end - p < 8) return false;
+            p += 8;
+            return true;
+          case 2:
+            return ReadBytes(s);
+          case 5:
+            if (end - p < 4) return false;
+            p += 4;
+            return true;
+          default:
+            return false;
         }
       }
     };
@@ -325,48 +334,75 @@ struct CpuEngram {
         const uint32_t field = static_cast<uint32_t>(tag >> 3);
         const uint32_t wire = static_cast<uint32_t>(tag & 7u);
         if (field == 1 && wire == 0) {
-          uint64_t v = 0; if (!r.ReadVarint(v)) return false;
+          uint64_t v = 0;
+          if (!r.ReadVarint(v)) return false;
           out.dims.push_back(static_cast<int64_t>(v));
         } else if (field == 1 && wire == 2) {
-          std::span<const uint8_t> s; if (!r.ReadBytes(s)) return false;
+          std::span<const uint8_t> s;
+          if (!r.ReadBytes(s)) return false;
           PbReader pr{s.data(), s.data() + s.size()};
-          while (pr.p < pr.end) { uint64_t v = 0; if (!pr.ReadVarint(v)) return false; out.dims.push_back(static_cast<int64_t>(v)); }
+          while (pr.p < pr.end) {
+            uint64_t v = 0;
+            if (!pr.ReadVarint(v)) return false;
+            out.dims.push_back(static_cast<int64_t>(v));
+          }
         } else if (field == 2 && wire == 0) {
-          uint64_t v = 0; if (!r.ReadVarint(v)) return false;
+          uint64_t v = 0;
+          if (!r.ReadVarint(v)) return false;
           out.data_type = static_cast<int32_t>(v);
         } else if (field == 4 && wire == 5) {
           if (r.end - r.p < 4) return false;
-          float fv = 0; std::memcpy(&fv, r.p, 4); r.p += 4;
+          float fv = 0;
+          std::memcpy(&fv, r.p, 4);
+          r.p += 4;
           out.float_data.push_back(fv);
         } else if (field == 4 && wire == 2) {
-          std::span<const uint8_t> s; if (!r.ReadBytes(s) || (s.size() % 4) != 0) return false;
-          for (size_t i = 0; i < s.size(); i += 4) { float fv = 0; std::memcpy(&fv, s.data() + i, 4); out.float_data.push_back(fv); }
+          std::span<const uint8_t> s;
+          if (!r.ReadBytes(s) || (s.size() % 4) != 0) return false;
+          for (size_t i = 0; i < s.size(); i += 4) {
+            float fv = 0;
+            std::memcpy(&fv, s.data() + i, 4);
+            out.float_data.push_back(fv);
+          }
         } else if (field == 7 && wire == 0) {
-          uint64_t v = 0; if (!r.ReadVarint(v)) return false;
+          uint64_t v = 0;
+          if (!r.ReadVarint(v)) return false;
           out.int64_data.push_back(static_cast<int64_t>(v));
         } else if (field == 7 && wire == 2) {
-          std::span<const uint8_t> s; if (!r.ReadBytes(s)) return false;
+          std::span<const uint8_t> s;
+          if (!r.ReadBytes(s)) return false;
           PbReader pr{s.data(), s.data() + s.size()};
-          while (pr.p < pr.end) { uint64_t v = 0; if (!pr.ReadVarint(v)) return false; out.int64_data.push_back(static_cast<int64_t>(v)); }
+          while (pr.p < pr.end) {
+            uint64_t v = 0;
+            if (!pr.ReadVarint(v)) return false;
+            out.int64_data.push_back(static_cast<int64_t>(v));
+          }
         } else if (field == 8 && wire == 2) {
-          std::span<const uint8_t> s; if (!r.ReadBytes(s)) return false;
+          std::span<const uint8_t> s;
+          if (!r.ReadBytes(s)) return false;
           out.name.assign(reinterpret_cast<const char*>(s.data()), s.size());
         } else if (field == 9 && wire == 2) {
-          std::span<const uint8_t> s; if (!r.ReadBytes(s)) return false;
+          std::span<const uint8_t> s;
+          if (!r.ReadBytes(s)) return false;
           out.raw_data.assign(s.begin(), s.end());
         } else if (field == 13 && wire == 2) {
-          std::span<const uint8_t> s; if (!r.ReadBytes(s)) return false;
+          std::span<const uint8_t> s;
+          if (!r.ReadBytes(s)) return false;
           PbReader kr{s.data(), s.data() + s.size()};
           std::string key, val;
           while (kr.p < kr.end) {
-            uint64_t kt = 0; if (!kr.ReadVarint(kt)) return false;
+            uint64_t kt = 0;
+            if (!kr.ReadVarint(kt)) return false;
             uint32_t kf = static_cast<uint32_t>(kt >> 3), kw = static_cast<uint32_t>(kt & 7u);
             if ((kf == 1 || kf == 2) && kw == 2) {
-              std::span<const uint8_t> ks; if (!kr.ReadBytes(ks)) return false;
+              std::span<const uint8_t> ks;
+              if (!kr.ReadBytes(ks)) return false;
               (kf == 1 ? key : val).assign(reinterpret_cast<const char*>(ks.data()), ks.size());
-            } else if (!kr.Skip(kw)) return false;
+            } else if (!kr.Skip(kw))
+              return false;
           }
-          if (key == "location") out.ext_location = val;
+          if (key == "location")
+            out.ext_location = val;
           else if (key == "offset") {
             if (!ParseStrictUint64(val, out.ext_offset)) return false;
           } else if (key == "length") {
@@ -374,9 +410,11 @@ struct CpuEngram {
             out.has_ext_length = true;
           }
         } else if (field == 14 && wire == 0) {
-          uint64_t v = 0; if (!r.ReadVarint(v)) return false;
+          uint64_t v = 0;
+          if (!r.ReadVarint(v)) return false;
           out.data_location = static_cast<int32_t>(v);
-        } else if (!r.Skip(wire)) return false;
+        } else if (!r.Skip(wire))
+          return false;
       }
       return true;
     }
@@ -389,9 +427,11 @@ struct CpuEngram {
         const uint32_t field = static_cast<uint32_t>(tag >> 3);
         const uint32_t wire = static_cast<uint32_t>(tag & 7u);
         if (field == 1 && wire == 2) {
-          std::span<const uint8_t> s; if (!r.ReadBytes(s)) return false;
+          std::span<const uint8_t> s;
+          if (!r.ReadBytes(s)) return false;
           out_name.assign(reinterpret_cast<const char*>(s.data()), s.size());
-        } else if (!r.Skip(wire)) return false;
+        } else if (!r.Skip(wire))
+          return false;
       }
       return !out_name.empty();
     }
@@ -404,31 +444,43 @@ struct CpuEngram {
         const uint32_t field = static_cast<uint32_t>(tag >> 3);
         const uint32_t wire = static_cast<uint32_t>(tag & 7u);
         if ((field == 1 || field == 2 || field == 4 || field == 7) && wire == 2) {
-          std::span<const uint8_t> s; if (!r.ReadBytes(s)) return false;
+          std::span<const uint8_t> s;
+          if (!r.ReadBytes(s)) return false;
           std::string str(reinterpret_cast<const char*>(s.data()), s.size());
-          if (field == 1) out.inputs.push_back(std::move(str));
-          else if (field == 2) out.outputs.push_back(std::move(str));
-          else if (field == 4) out.op_type = std::move(str);
-          else if (field == 7) out.domain = std::move(str);
+          if (field == 1)
+            out.inputs.push_back(std::move(str));
+          else if (field == 2)
+            out.outputs.push_back(std::move(str));
+          else if (field == 4)
+            out.op_type = std::move(str);
+          else if (field == 7)
+            out.domain = std::move(str);
         } else if (field == 5 && wire == 2) {
-          std::span<const uint8_t> s; if (!r.ReadBytes(s)) return false;
+          std::span<const uint8_t> s;
+          if (!r.ReadBytes(s)) return false;
           PbReader ar{s.data(), s.data() + s.size()};
           std::string aname;
           int64_t aval = 0;
           bool has_i = false;
           while (ar.p < ar.end) {
-            uint64_t at = 0; if (!ar.ReadVarint(at)) return false;
+            uint64_t at = 0;
+            if (!ar.ReadVarint(at)) return false;
             uint32_t af = static_cast<uint32_t>(at >> 3), aw = static_cast<uint32_t>(at & 7u);
             if (af == 1 && aw == 2) {
-              std::span<const uint8_t> as; if (!ar.ReadBytes(as)) return false;
+              std::span<const uint8_t> as;
+              if (!ar.ReadBytes(as)) return false;
               aname.assign(reinterpret_cast<const char*>(as.data()), as.size());
             } else if (af == 3 && aw == 0) {
-              uint64_t v = 0; if (!ar.ReadVarint(v)) return false;
-              aval = static_cast<int64_t>(v); has_i = true;
-            } else if (!ar.Skip(aw)) return false;
+              uint64_t v = 0;
+              if (!ar.ReadVarint(v)) return false;
+              aval = static_cast<int64_t>(v);
+              has_i = true;
+            } else if (!ar.Skip(aw))
+              return false;
           }
           if (has_i) out.int_attrs.emplace_back(std::move(aname), aval);
-        } else if (!r.Skip(wire)) return false;
+        } else if (!r.Skip(wire))
+          return false;
       }
       return true;
     }
@@ -531,11 +583,13 @@ struct CpuEngram {
       {
         PbReader mr{bytes.data(), bytes.data() + bytes.size()};
         while (mr.p < mr.end) {
-          uint64_t tag = 0; if (!mr.ReadVarint(tag)) return nullptr;
+          uint64_t tag = 0;
+          if (!mr.ReadVarint(tag)) return nullptr;
           uint32_t field = static_cast<uint32_t>(tag >> 3), wire = static_cast<uint32_t>(tag & 7u);
           if (field == 7 && wire == 2) {
             if (!mr.ReadBytes(graph_bytes)) return nullptr;
-          } else if (!mr.Skip(wire)) return nullptr;
+          } else if (!mr.Skip(wire))
+            return nullptr;
         }
       }
       if (graph_bytes.empty()) return nullptr;
@@ -546,21 +600,29 @@ struct CpuEngram {
       {
         PbReader gr{graph_bytes.data(), graph_bytes.data() + graph_bytes.size()};
         while (gr.p < gr.end) {
-          uint64_t tag = 0; if (!gr.ReadVarint(tag)) return nullptr;
+          uint64_t tag = 0;
+          if (!gr.ReadVarint(tag)) return nullptr;
           uint32_t field = static_cast<uint32_t>(tag >> 3), wire = static_cast<uint32_t>(tag & 7u);
           if (field == 1 && wire == 2) {
-            std::span<const uint8_t> s; if (!gr.ReadBytes(s)) return nullptr;
-            ParsedNode n; if (!ParseNode(s, n)) return nullptr;
+            std::span<const uint8_t> s;
+            if (!gr.ReadBytes(s)) return nullptr;
+            ParsedNode n;
+            if (!ParseNode(s, n)) return nullptr;
             nodes.push_back(std::move(n));
           } else if (field == 5 && wire == 2) {
-            std::span<const uint8_t> s; if (!gr.ReadBytes(s)) return nullptr;
-            ParsedTensor t; if (!ParseTensor(s, t)) return nullptr;
+            std::span<const uint8_t> s;
+            if (!gr.ReadBytes(s)) return nullptr;
+            ParsedTensor t;
+            if (!ParseTensor(s, t)) return nullptr;
             inits.push_back(std::move(t));
           } else if (field == 12 && wire == 2) {
-            std::span<const uint8_t> s; if (!gr.ReadBytes(s)) return nullptr;
-            std::string name; if (!ParseValueInfoName(s, name)) return nullptr;
+            std::span<const uint8_t> s;
+            if (!gr.ReadBytes(s)) return nullptr;
+            std::string name;
+            if (!ParseValueInfoName(s, name)) return nullptr;
             graph_outputs.push_back(std::move(name));
-          } else if (!gr.Skip(wire)) return nullptr;
+          } else if (!gr.Skip(wire))
+            return nullptr;
         }
       }
 
@@ -649,9 +711,11 @@ struct CpuEngram {
       const auto* mult_t = find_init(hash_node->inputs[1]);
       const auto* vocab_t = find_init(hash_node->inputs[2]);
       const auto* offset_t = (hash_node->inputs.size() > 4 && !hash_node->inputs[4].empty())
-                                 ? find_init(hash_node->inputs[4]) : nullptr;
+                                 ? find_init(hash_node->inputs[4])
+                                 : nullptr;
       const auto* eos_t = (hash_node->inputs.size() > 5 && !hash_node->inputs[5].empty())
-                              ? find_init(hash_node->inputs[5]) : nullptr;
+                              ? find_init(hash_node->inputs[5])
+                              : nullptr;
       const auto* weight_t = find_init(gather_node->inputs[0]);
       const auto* scale_t = find_init(gather_node->inputs[2]);
       if (!mult_t || !vocab_t || !weight_t || !scale_t) return nullptr;
@@ -686,6 +750,13 @@ struct CpuEngram {
       if (offset_t) {
         fp->head_offsets = ExtractInt64(*offset_t, config_root, onnx_dir);
         if (static_cast<int64_t>(fp->head_offsets.size()) != fp->num_heads) return nullptr;
+        for (int64_t h = 0; h < fp->num_heads; ++h) {
+          const int64_t offset = fp->head_offsets[static_cast<size_t>(h)];
+          const int64_t vocab_size = fp->vocab_sizes[static_cast<size_t>(h)];
+          if (offset < 0 || offset > std::numeric_limits<int64_t>::max() - vocab_size) {
+            return nullptr;
+          }
+        }
       }
       if (eos_t) {
         auto ev = ExtractInt64(*eos_t, config_root, onnx_dir);
@@ -929,8 +1000,10 @@ struct CpuEngram {
           const size_t set = HashRow(row) & set_mask;
           const size_t base = set * kWays;
           int hit_way = -1;
-          if (tags[base] == row) hit_way = 0;
-          else if (tags[base + 1] == row) hit_way = 1;
+          if (tags[base] == row)
+            hit_way = 0;
+          else if (tags[base + 1] == row)
+            hit_way = 1;
           if (hit_way >= 0) {
             lru[set] = static_cast<uint8_t>(hit_way ^ 1);
             const uint8_t* src = cdata + (base + static_cast<size_t>(hit_way)) * rw;

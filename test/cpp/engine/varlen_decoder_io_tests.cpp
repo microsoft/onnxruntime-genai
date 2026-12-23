@@ -1548,6 +1548,17 @@ TEST(VarlenDecoderIOTest, FastCpuEngramRejectsTraversalInvalidMetadataBadWiringA
     WriteSyntheticEngramModel(dir.path, "neg_vocab.onnx", spec_neg_vocab, table);
     EXPECT_EQ(FastCpuEngramTestHandle::TryCreate(dir.path.string(), "neg_vocab.onnx", width, 2), nullptr);
 
+    auto spec_neg_offset = base;
+    spec_neg_offset.head_offsets[1] = -1;
+    WriteSyntheticEngramModel(dir.path, "neg_offset.onnx", spec_neg_offset, table);
+    EXPECT_EQ(FastCpuEngramTestHandle::TryCreate(dir.path.string(), "neg_offset.onnx", width, 2), nullptr);
+
+    auto spec_overflow_offset = base;
+    spec_overflow_offset.head_offsets[2] =
+        std::numeric_limits<int64_t>::max() - spec_overflow_offset.vocab_sizes[2] + 1;
+    WriteSyntheticEngramModel(dir.path, "overflow_offset.onnx", spec_overflow_offset, table);
+    EXPECT_EQ(FastCpuEngramTestHandle::TryCreate(dir.path.string(), "overflow_offset.onnx", width, 2), nullptr);
+
     auto spec_bad_vocab_type = base;
     spec_bad_vocab_type.vocab_data_type = 1;  // FLOAT instead of INT64
     WriteSyntheticEngramModel(dir.path, "bad_vocab_type.onnx", spec_bad_vocab_type, table);
