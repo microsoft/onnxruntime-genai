@@ -476,8 +476,12 @@ def build_dflash2(
         accuracy_level=0,
         weight_prepacked=int(head_attrs.get("weight_prepacked", 0)),
     )
+    # TopK takes the FP16 logits as they are. ONNX Runtime has no BF16 TopK in this opset (it starts at 24).
+    if head_type == BF16:
+        logits = g.op("Cast", [logits], "/dflash2/lm_head/f32", to=F32)
     unary, cand = g.op("TopK", [logits, g.const([top_k])], "/dflash2/topk", n_out=2, axis=-1, largest=1, sorted=1)
-    unary = g.op("Cast", [unary], "/dflash2/topk/f32", to=F32)
+    if head_type != BF16:
+        unary = g.op("Cast", [unary], "/dflash2/topk/f32", to=F32)
     cand = g.op("Reshape", [cand, g.const([-1, n_spec, top_k])], "/dflash2/topk/cand")
     unary = g.op("Reshape", [unary, g.const([-1, n_spec, 1, top_k])], "/dflash2/topk/unary")
 

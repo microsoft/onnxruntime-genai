@@ -33,12 +33,11 @@ import shutil
 from pathlib import Path
 from types import SimpleNamespace
 
-import numpy as np
 import onnx
 import torch
 from build_dflash2 import ADAPTIVE_TREE_BUDGET, UBTREE_CANDIDATE_K, build_dflash2
 from build_package import LAYERS, Recipe, write_genai_config
-from onnx_graph import BF16, F16, HERE, MODEL, copy_new, resolve_block_size, write_new_text
+from onnx_graph import HERE, MODEL, copy_new, int4_scale_tensors, resolve_block_size, write_new_text
 from quant_utils import short_scales
 
 UBTREE = Path("/data/models/Muse-Glimmer-1.5-30B-UBTree")
@@ -68,25 +67,11 @@ def shorten_scales(model_path: Path, src: Path, dst: Path) -> int:
     """Copies the external data `src` of `model_path` to `dst` with the INT4 MatMulNBits scales rounded by short_scales.
 
     Returns the number of scale tensors that changed; when none does, `dst` is a link to `src` instead of a copy."""
-    model = onnx.load(str(model_path), load_external_data=False)
-    inits = {t.name: t for t in model.graph.initializer}
     updates = {}
-    for node in model.graph.node:
-        bits = next((a.i for a in node.attribute if a.name == "bits"), 4)
-        if node.op_type != "MatMulNBits" or bits != 4:
-            continue
-        tensor = inits[node.input[2]]
-        dtype = {BF16: torch.bfloat16, F16: torch.float16}.get(tensor.data_type)
-        if dtype is None or tensor.data_location != onnx.TensorProto.EXTERNAL or tensor.name in updates:
-            continue
-        ext = {e.key: e.value for e in tensor.external_data}
-        if ext["location"] != src.name:
-            continue
-        offset = int(ext.get("offset", 0))
-        raw = np.fromfile(src, dtype=np.int16, count=int(ext["length"]) // 2, offset=offset)
-        short = short_scales(torch.from_numpy(raw).view(dtype)).view(torch.int16).numpy()
-        if not np.array_equal(raw, short):
-            updates[tensor.name] = (offset, short.tobytes())
+    for name, data, offset, scales in int4_scale_tensors(model_path):
+        short = short_scales(scales).view(torch.int16)
+        if data.name == src.name and not torch.equal(scales.view(torch.int16), short):
+            updates[name] = (offset, short.numpy().tobytes())
     if not updates:
         link_or_copy(src, dst)
         return 0

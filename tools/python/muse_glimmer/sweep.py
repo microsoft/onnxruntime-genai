@@ -20,7 +20,7 @@ import torch
 from gptq import GROUP_MODULES, dequant_packed
 from kld import OVERALL, load_ref, scored_rows, summarize
 from pytorch_ref import LAYER_LINEARS, MODEL, GlimmerRef, QadCodes, compute_kld
-from quant_utils import fake_quant
+from quant_utils import fake_quant, short_scales
 from safetensors.torch import load_file
 
 NUM_LAYERS = 52
@@ -126,10 +126,14 @@ class QadRtn:
 
 
 class GptqCodes:
-    """Dequantized GPTQ INT4 weights (gptq.py output) for single linears of the HF model."""
+    """Dequantized GPTQ INT4 weights (gptq.py output) for single linears of the HF model.
 
-    def __init__(self, path: Path):
+    The scales are rounded as the builder exports them; `short=False` is for a package from before short scales
+    (onnx_graph.has_short_scales)."""
+
+    def __init__(self, path: Path, short: bool = True):
         self.path = path
+        self.short = short
         self._layers = {}
 
     def dequant(self, name: str) -> torch.Tensor:
@@ -138,7 +142,8 @@ class GptqCodes:
         if i not in self._layers:
             self._layers[i] = load_file(str(self.path / f"layer_{i}.safetensors"))
         group = next(g for g, mods in GROUP_MODULES.items() if suffix in mods)
-        w = dequant_packed(self._layers[i][f"{group}.qweight"], self._layers[i][f"{group}.scales"])
+        scales = self._layers[i][f"{group}.scales"]
+        w = dequant_packed(self._layers[i][f"{group}.qweight"], short_scales(scales) if self.short else scales)
         mods = GROUP_MODULES[group]
         sizes = {
             "self_attn.q_proj": 4096,

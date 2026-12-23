@@ -17,6 +17,7 @@ import json
 from pathlib import Path
 
 import torch
+from onnx_graph import has_short_scales
 from ort_runner import OrtGlimmer
 from pytorch_ref import LAYER_LINEARS, MODEL, compute_kld
 from quant_utils import fake_quant
@@ -25,7 +26,8 @@ from sweep import GptqCodes
 
 
 class TruncatedRef:
-    def __init__(self, num_layers: int, recipe: dict | None, device="cuda:0"):
+    def __init__(self, num_layers: int, recipe: dict | None, short: bool = True, device="cuda:0"):
+        # `short`: whether the compared package has short INT4 scales (onnx_graph.has_short_scales).
         # Needs a transformers build with Muse Glimmer.
         from transformers import AutoConfig  # noqa: PLC0415
         from transformers.models.muse_glimmer import modeling_muse_glimmer  # noqa: PLC0415
@@ -57,7 +59,7 @@ class TruncatedRef:
         self.cfg = cfg
         if recipe:
             groups = {"attn_qkv", "attn_gate", "attn_o", "mlp_up", "mlp_down"}
-            gptq = GptqCodes(Path(recipe["int4_weights"])) if recipe.get("int4_weights") else None
+            gptq = GptqCodes(Path(recipe["int4_weights"]), short) if recipe.get("int4_weights") else None
             for i, layer in enumerate(self.model.layers):
                 for suffix, group in LAYER_LINEARS.items():
                     bits = (
@@ -65,7 +67,7 @@ class TruncatedRef:
                     )
                     if bits < 16:
                         mod = layer.get_submodule(suffix)
-                        if bits == 4 and gptq is not None:  # the builder exports these GPTQ codes as they are
+                        if bits == 4 and gptq is not None:  # the builder exports these GPTQ codes
                             w = gptq.dequant(f"layers.{i}.{suffix}")
                         else:
                             w = fake_quant(mod.weight.data, bits, recipe["block_size"])
@@ -96,7 +98,7 @@ def main():
     num_layers = meta.get("max_layers") or 52
     ids = json.loads((args.ref_corpus / "corpus.json").read_text())["prose"][: args.tokens + args.decode]
     prompt, tail = ids[: args.tokens], ids[args.tokens :]
-    ref = TruncatedRef(num_layers, None if args.exact else meta["recipe"])
+    ref = TruncatedRef(num_layers, None if args.exact else meta["recipe"], has_short_scales(args.onnx / "model.onnx"))
     ref_logits = ref.logits(ids)
     del ref
     torch.cuda.empty_cache()

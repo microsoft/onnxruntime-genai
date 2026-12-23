@@ -131,7 +131,9 @@ for packages derived from the same `--dflash2` package with `build_ubtree_packag
 - `"fp8_prefill": true` shortens the time to first token further (DFlash 2 tree: 318.5 -> 349.4 tok/s output). It is
   opt-in: the option goes into the `datacenter-gpu-120gb` runtime profile of `genai_config.json`, and the base config
   keeps the INT4 prefill. GenAI selects that profile by itself on GPUs with at least 120 GB; with
-  `ORTGENAI_ENABLE_RUNTIME_PROFILE=none`, or on smaller GPUs, prompts run on the INT4 kernels.
+  `ORTGENAI_ENABLE_RUNTIME_PROFILE=none`, or on smaller GPUs, prompts run on the INT4 kernels. As every package with a
+  runtime profile, it runs on CUDA device 0 only (choose the GPU with `CUDA_VISIBLE_DEVICES`) unless the profiles are
+  turned off with `none`.
 - Concurrent requests: the `max_verify_rows` / `max_drafting_requests` / `context_only_steps` limits also bound trees.
   DFlash 2 tree at 2 / 4 / 8 / 16 requests: 590 / 762 / 1,049 / 1,573 tok/s, against 553 / 723 / 859 / 895 when
   every request verifies its full tree.

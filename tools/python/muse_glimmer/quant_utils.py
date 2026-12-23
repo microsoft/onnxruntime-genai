@@ -61,12 +61,12 @@ def quantize_blockwise(w: torch.Tensor, bits: int, block: int, scale_dtype=torch
     return packed.cpu(), scale.squeeze(-1).to(scale_dtype).cpu()
 
 
-def quantize_int4_mse(w: torch.Tensor, block: int = 32, scale_dtype=torch.bfloat16):
+def quantize_int4_mse(w: torch.Tensor, block: int = 32, scale_dtype=torch.bfloat16, short: bool = True):
     """quantize_blockwise for 4 bits with the scale of each block chosen to minimize its squared error.
 
     Candidates are the signed max / -8 scale of quantize_blockwise and 20 positive scales from 0.68 to 1.12 times
     max|w| / 7.5, each rounded to scale_dtype (short_scales) before its codes are chosen. Same return format as
-    quantize_blockwise.
+    quantize_blockwise. `short=False` reproduces packages from before short_scales.
     """
     n, k = w.shape
     nb = k // block
@@ -78,14 +78,17 @@ def quantize_int4_mse(w: torch.Tensor, block: int = 32, scale_dtype=torch.bfloat
     def codes(scale):
         return torch.clamp(torch.round(wf / scale), -8, 7)
 
+    def stored(scale):
+        scale = scale.to(scale_dtype)
+        return (short_scales(scale) if short else scale).float()
+
     idx = wf.abs().argmax(dim=-1, keepdim=True)
     best = wf.gather(-1, idx) / -8.0
-    best = torch.where(best.abs() < eps, torch.full_like(best, eps), best).to(scale_dtype)
-    best = short_scales(best).float()
+    best = stored(torch.where(best.abs() < eps, torch.full_like(best, eps), best))
     best_err = ((codes(best) * best - wf) ** 2).sum(-1, keepdim=True)
     base = torch.clamp(wf.abs().amax(dim=-1, keepdim=True) / 7.5, min=eps)
     for ratio in torch.linspace(0.68, 1.12, 20).tolist():
-        cand = torch.clamp(short_scales((base * ratio).to(scale_dtype)).float(), min=eps)
+        cand = torch.clamp(stored(base * ratio), min=eps)
         err = ((codes(cand) * cand - wf) ** 2).sum(-1, keepdim=True)
         better = err < best_err
         best_err = torch.where(better, err, best_err)

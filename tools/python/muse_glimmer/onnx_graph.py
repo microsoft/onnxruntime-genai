@@ -16,6 +16,7 @@ import numpy as np
 import onnx
 import torch
 from onnx import TensorProto, helper
+from quant_utils import short_scales
 from safetensors import safe_open
 
 HERE = Path(__file__).resolve().parent
@@ -34,6 +35,40 @@ F32 = TensorProto.FLOAT
 I64 = TensorProto.INT64
 I32 = TensorProto.INT32
 MS = "com.microsoft"
+
+
+# ---------------------------------------------------------------------------------------------
+# INT4 scales of an existing package
+
+
+def int4_scale_tensors(model_path: Path):
+    """Yields (name, data file, byte offset, scales) of the BF16 / FP16 scales that model_path's INT4 MatMulNBits nodes
+    keep as external data."""
+    model = onnx.load(str(model_path), load_external_data=False)
+    inits = {t.name: t for t in model.graph.initializer}
+    seen = set()
+    for node in model.graph.node:
+        bits = next((a.i for a in node.attribute if a.name == "bits"), 4)
+        if node.op_type != "MatMulNBits" or bits != 4 or node.input[2] in seen:
+            continue
+        seen.add(node.input[2])
+        tensor = inits[node.input[2]]
+        dtype = {BF16: torch.bfloat16, F16: torch.float16}.get(tensor.data_type)
+        if dtype is None or tensor.data_location != TensorProto.EXTERNAL:
+            continue
+        ext = {e.key: e.value for e in tensor.external_data}
+        data, offset = model_path.parent / ext["location"], int(ext.get("offset", 0))
+        raw = np.fromfile(data, dtype=np.int16, count=int(ext["length"]) // 2, offset=offset)
+        yield tensor.name, data, offset, torch.from_numpy(raw).view(dtype)
+
+
+def has_short_scales(model_path: Path) -> bool:
+    """Whether every INT4 scale of a graph is short (quant_utils.short_scales). Graphs from before short scales keep the full
+    BF16 / FP16 ones, and a parity reference has to dequantize with the same scales."""
+    return all(
+        torch.equal(scales.view(torch.int16), short_scales(scales).view(torch.int16))
+        for _, _, _, scales in int4_scale_tensors(model_path)
+    )
 
 
 # ---------------------------------------------------------------------------------------------
