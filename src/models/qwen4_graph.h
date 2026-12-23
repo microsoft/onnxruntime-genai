@@ -1270,7 +1270,13 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
                                   std::deque<PlaneBuffer>& fallback_owned);
   void Warmup();
   void Draft(const uint8_t* features, size_t rows, size_t position, int32_t anchor, bool propose);
-  void DraftSlot(int slot, const uint8_t* features, size_t rows, size_t position, int32_t anchor, bool propose);
+  // `ahead`: the cycle in flight decides how many of the rows are committed and the anchor (see DraftAhead).
+  void DraftSlot(int slot, const uint8_t* features, size_t rows, size_t position, int32_t anchor, bool propose,
+                 bool ahead = false);
+  // Queues the drafter step of the next cycle behind the greedy DFlash2 cycle in flight, before its result is known, so
+  // that the device does not wait for the host in between. Advance() adopts the drafts; a caller that stops leaves them
+  // unused.
+  void DraftAhead();
   // Drafts, one slot after the other, the slots whose previous cycle left aux rows behind (EnqueueBatchDecode).
   void DraftDeferredSlots(std::span<const size_t> active_slots);
 
@@ -1495,6 +1501,10 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   PlaneHostBuffer stage_;        // pinned staging words for control-block reads/writes
   int64_t* result_host_{};
   int64_t* stage_host_{};
+  static constexpr size_t kDraftInputBuffers = 4;  // more than the drafter steps that can be in flight
+  PlaneHostBuffer draft_inputs_;                   // pinned: the input templates of DraftAhead, used in turn
+  size_t draft_input_index_{};
+  bool drafted_ahead_{};
   std::unique_ptr<Qwen4PleTable> ple_;
   std::vector<int64_t> pending_prefill_ple_tokens_;
   int64_t pending_prefill_ple_ctx0_{0};

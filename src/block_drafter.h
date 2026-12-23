@@ -192,6 +192,10 @@ struct BlockDrafter {
     bool wants_drafts{};
     bool wants_independent_sampling{};
     bool wants_lattice{};
+    // Set for a step that is launched before the device has decided how many of the aux_row_count rows are committed
+    // (at least one). It launches the copy of the packed inputs for that row count, templates[(rows - 1) * destination
+    // words ...], with the committed anchor token, to `destination`. See CanProposeAhead() and CommitAhead().
+    const std::function<void(int32_t* destination, std::span<const int32_t> templates)>* select_inputs{};
     // Callers that verify 2/4/7-token proposals opt in; others always receive the full greedy path.
     bool adaptive_draft_width{};
   };
@@ -253,6 +257,11 @@ struct BlockDrafter {
                std::vector<std::vector<TargetTokenSelection>>* draft_distributions = nullptr,
                std::vector<BlockDrafterLattice>* lattices = nullptr,
                bool device_selection = false);
+  // Whether a step with select_inputs can be launched before its inputs are known, which needs captured graphs.
+  bool CanProposeAhead() const noexcept;
+  // Records that `position` is the end of the context that the last select_inputs step committed. Without this call the
+  // step counts as never run.
+  void CommitAhead(const Request* request, size_t position);
   const Tensor& CandidateIds() const {
     return (!fixed_single_request_ && step_tensors_.last_used_packed_outputs)
                ? *step_tensors_.packed_views.fixed_candidate_ids
@@ -310,6 +319,7 @@ struct BlockDrafter {
   };
 
   bool HasContext(const RequestState& state, size_t end_position) const noexcept;
+  bool AcceptsSelectedInputs() const noexcept;
   bool Admit(const Feed& feed);
   bool RestorePrefix(const Feed& feed);
   std::shared_ptr<PrefixSnapshotCache> prefix_snapshot_cache_;

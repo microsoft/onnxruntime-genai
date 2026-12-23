@@ -13,6 +13,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <ostream>
 #include <random>
 #include <stdexcept>
@@ -7982,6 +7983,40 @@ TEST_F(Qwen4PlaneGatherPoolTest, PrefetchPleRowsReuseFallbackInvalidationAndTear
                                       ctx_a[0], ctx_a[1]),
             0);
   registration.Unset();
+}
+
+using Qwen4PlaneSelectDraftInputsTest = PlaneKernelFixture<::testing::Test>;
+
+// A drafter step queued before the host knows how many rows the verify step committed: the device picks the inputs
+// prepared for that count (control word 6 plus 1) and fills in the pending token (control word 0).
+TEST_F(Qwen4PlaneSelectDraftInputsTest, TheCommittedRowsSelectTheTemplateAndTheTokenIsFilledIn) {
+  ASSERT_TRUE(plane_->select_draft_inputs != nullptr) << "the plane library has no select_draft_inputs";
+  KernelTestDevice device{*plane_};
+  constexpr int kWords = 21;
+  constexpr int kCount = 8;
+  std::vector<int32_t> templates(static_cast<size_t>(kWords) * kCount);
+  std::iota(templates.begin(), templates.end(), 1000);
+  const PlaneBuffer templates_dev = device.Upload(templates);
+  const int64_t token = (int64_t{3} << 32) + 7;
+  for (const auto& [accepted, selected] :
+       std::vector<std::pair<int64_t, int>>{{0, 0}, {4, 4}, {7, 7}, {9, 7}, {-5, 0}}) {
+    std::vector<int64_t> control(16, -1);
+    control[0] = token;
+    control[6] = accepted;
+    const PlaneBuffer control_dev = device.Upload(control);
+    const PlaneBuffer destination = device.Upload(std::vector<int32_t>(kWords + 1, -9));
+    ASSERT_EQ(plane_->select_draft_inputs(device.stream(), destination.data(), templates_dev.data(), kWords, kCount,
+                                          control_dev.data()),
+              0);
+    std::vector<int32_t> expected(templates.begin() + selected * kWords, templates.begin() + (selected + 1) * kWords);
+    expected[0] = 7;
+    expected[1] = 3;
+    expected.push_back(-9);  // nothing is written past the template
+    EXPECT_EQ(device.Download<int32_t>(destination, kWords + 1), expected) << "accepted " << accepted;
+  }
+  EXPECT_NE(
+      plane_->select_draft_inputs(device.stream(), nullptr, templates_dev.data(), kWords, kCount, templates_dev.data()),
+      0);
 }
 
 // What the draft selector reads and writes: the candidates and scores of up to 7 drafts, and the control words that
