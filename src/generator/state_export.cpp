@@ -21,8 +21,8 @@ namespace {
 // the exported allocation, restore those rows even when AppendTokens throws.
 struct ScopedFirstTokenBackup {
   ScopedFirstTokenBackup(const State& state, KvBuffer& buffer, const std::vector<KvMirrorSource>& sources, size_t length) {
-    // Two KvBuffer wrappers can refer to the same allocation.
-    if (!state.kv_buffer_ || state.kv_buffer_->Host() != buffer.Host()) return;
+    // Two KvBuffer wrappers can refer to the same allocation, including aliased mappings.
+    if (!state.kv_buffer_ || !state.kv_buffer_->SameStorage(buffer)) return;
     buffer_ = &buffer;
     length_ = length;
     for (const auto& source : sources) {
@@ -62,12 +62,19 @@ void Generator::ValidateKvHandoff(const KvBuffer& buffer, const char* operation)
     throw std::runtime_error(std::string(operation) + " does not support windowed position inputs");
   if (&buffer.GetModel() != model_.get())
     throw std::runtime_error(std::string(operation) + ": the buffer was made for a different model");
+  // Extra inputs and LoRA adapters are per-generator and are not transferred in the buffer.
+  if (!extra_inputs_.empty())
+    throw std::runtime_error(std::string(operation) + " does not support extra model inputs");
+  if (!state_->adapter_names_.empty())
+    throw std::runtime_error(std::string(operation) + " does not support LoRA adapters");
+  if (hidden_states_input_)
+    throw std::runtime_error(std::string(operation) + " does not support hidden_states inputs");
 }
 
 void Generator::SetKvMirror(std::shared_ptr<KvBuffer> buffer) {
   if (buffer) {
     ValidateKvHandoff(*buffer, "SetKvMirror");
-    if (state_->kv_buffer_ && state_->kv_buffer_->Host() == buffer->Host())
+    if (state_->kv_buffer_ && state_->kv_buffer_->SameStorage(*buffer))
       throw std::runtime_error("SetKvMirror: cannot mirror a cache into its own backing buffer");
   }
   state_->SetKvMirror(std::move(buffer));
@@ -143,30 +150,53 @@ void Generator::ImportStateFromKvBuffer(KvBuffer& buffer) {
   std::memcpy(logits.CpuSpan().data(), buffer.Logits(), vocab * sizeof(float));
   logits.CopyCpuToDevice();
 
-  // Initialize a fresh decoder's inputs, position IDs and masks before replacing the request.
-  if (search_->GetSequenceLength() == 0) {
-    ScopedFirstTokenBackup backup(*state_, buffer, sources, length);
-    AppendTokens(cpu_span<const int32_t>{tokens.data(), 1});
-    sources = handoff.CollectSources();  // The forward pass may have swapped recurrent state buffers.
-    buffer.ValidateSources(sources, length);
+  // After any mutation starts, failures leave the generator empty so the caller can retry.
+  const bool needs_prime = search_->GetSequenceLength() == 0;
+  try {
+    // Initialize a fresh decoder's inputs, position IDs and masks before replacing the request.
+    if (needs_prime) {
+      ScopedFirstTokenBackup backup(*state_, buffer, sources, length);
+      {
+        // Priming is an implementation detail of import, not a new user prompt.
+        [[maybe_unused]] auto suppress = generation_telemetry_.SuppressAppendTracking();
+        AppendTokens(cpu_span<const int32_t>{tokens.data(), 1});
+      }
+      sources = handoff.CollectSources();  // The forward pass may have swapped recurrent state buffers.
+      buffer.ValidateSources(sources, length);
+    }
+
+    // Invalidate a distinct adopted buffer's prior export. Aliased mappings of the source must
+    // keep the published header intact through priming and row restore.
+    if (state_->kv_buffer_ && !state_->kv_buffer_->SameStorage(buffer)) state_->kv_buffer_->BeginWrite();
+    search_->RewindTo(0);
+    search_->AppendTokens(tokens_device);
+    handoff.PrepareImport(tokens_device);
+
+    CopyKvRows(buffer, sources, length, KvCopyDirection::FromBuffer);
+
+    SetLogits(logits);
+    model_io_stale_ = true;  // The last forward was for the previous request or the priming token.
+    // A seeded decoder starts the new request just like a fresh generator. The
+    // export carries no RNG state and unseeded decoders keep their own stream.
+    const int seed = state_->params_->search.random_seed;
+    if (seed >= 0) rng_.seed(static_cast<uint32_t>(seed));
+    rope_cache_length_ = static_cast<int>(length);
+    strategy_->Reset();
+    last_action_ = Action::standard;
+    generation_telemetry_.OnImportedRequest(length);
+  } catch (...) {
+    try {
+      if (search_->GetSequenceLength() != 0) RewindToLength(0);
+      computed_logits_ = false;
+      model_io_stale_ = false;
+      rope_cache_length_ = 0;
+      strategy_->Reset();
+      last_action_ = Action::standard;
+    } catch (...) {
+      state_->session_terminated_ = true;
+    }
+    throw;
   }
-
-  if (state_->kv_buffer_ && state_->kv_buffer_->Host() != buffer.Host()) state_->kv_buffer_->BeginWrite();
-  search_->RewindTo(0);
-  search_->AppendTokens(tokens_device);
-  handoff.PrepareImport(tokens_device);
-
-  CopyKvRows(buffer, sources, length, KvCopyDirection::FromBuffer);
-
-  SetLogits(logits);
-  model_io_stale_ = true;  // The last forward was for the previous request or the priming token.
-  // A seeded decoder starts the new request just like a fresh generator. The
-  // export carries no RNG state and unseeded decoders keep their own stream.
-  const int seed = state_->params_->search.random_seed;
-  if (seed >= 0) rng_.seed(static_cast<uint32_t>(seed));
-  rope_cache_length_ = static_cast<int>(length);
-  strategy_->Reset();
-  last_action_ = Action::standard;
 }
 
 }  // namespace Generators

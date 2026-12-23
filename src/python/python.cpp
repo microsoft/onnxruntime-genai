@@ -862,14 +862,15 @@ PYBIND11_MODULE(onnxruntime_genai, m) {
       .def("snapshot_state", &PyGenerator::SnapshotState)
       .def("set_kv_mirror", &PyGenerator::SetKvMirror, pybind11::arg("buffer").none(true),
            "Enable before appending the prompt. Reserve the buffer until export succeeds or you pass None "
-           "to disable mirroring. AMDGPU requires kv_mirror=1.")
+           "to disable mirroring. AMDGPU requires kv_mirror=1. Extra model inputs and LoRA adapters are unsupported.")
       .def("export_state_to_kv_buffer", &PyGenerator::ExportStateToKvBuffer, pybind11::arg("buffer"),
            "Export after append_tokens and before sampling. Success stops mirroring. "
-           "Without a mirror, export copies all KV rows.")
+           "Without a mirror, export copies all KV rows. Extra model inputs and LoRA adapters are unsupported.")
       .def("import_state_from_kv_buffer", &PyGenerator::ImportStateFromKvBuffer, pybind11::arg("buffer"),
            "Replace the request. Disable mirroring before import, then call generate_next_token. "
            "Use get_logits until the next model run makes get_input and get_output available. "
-           "Sampling restarts from the decoder's explicit random_seed; otherwise it keeps its random stream.")
+           "Sampling restarts from the decoder's explicit random_seed; otherwise it keeps its random stream. "
+           "Extra model inputs and LoRA adapters are unsupported. On failure the generator is rewound to empty.")
       .def("set_hidden_states", &PyGenerator::SetHiddenStates)
       .def("get_next_tokens", &PyGenerator::GetNextTokens)
       .def("get_sequence", &PyGenerator::GetSequence)

@@ -49,8 +49,9 @@ void DefaultInputIDs::Add() {
 
 void DefaultInputIDs::RestoreSequenceLengths(DeviceSpan<int32_t> tokens) {
   if (!current_sequence_length_ || !past_sequence_length_) return;
-  const auto valid = InferPrefillValidTokenRangeFromPadId(model_, tokens);
-  const auto length = static_cast<int32_t>(valid.size());
+  // The handoff buffer stores only real prompt tokens, including BOS/EOS that share
+  // pad_token_id. Do not re-infer padding from token ids.
+  const auto length = static_cast<int32_t>(tokens.size());
   *current_sequence_length_->GetTensorMutableData<int32_t>() = length;
   *past_sequence_length_->GetTensorMutableData<int32_t>() = length - 1;
 }

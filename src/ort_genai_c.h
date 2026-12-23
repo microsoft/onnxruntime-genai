@@ -954,6 +954,7 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaGenerator_SetKvMirror(OgaGenerator* genera
  *        Without a mirror, export copies all KV rows and state. With a mirror, the entire prompt
  *        must already be covered. Export then copies only tokens, logits and any missing state.
  *        Success disables mirroring, so the producer can continue without changing the export.
+ *        Extra model inputs, LoRA adapters and hidden_states inputs are not supported.
  * \param[in] generator Standard text decoder with batch size 1, one beam and no guidance.
  * \param[in] buffer Destination buffer. If mirroring is enabled, use the active mirror's buffer.
  * \return NULL on success, otherwise an error result.
@@ -966,6 +967,8 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaGenerator_ExportStateToKvBuffer(OgaGenerat
  *        OgaGenerator_GetLogits returns the pending logits. Raw model inputs and outputs are unavailable
  *        until the next model run. Sampling restarts from the decoder's explicit random_seed, if set.
  *        Otherwise the decoder keeps its random stream. The producer's random state is not transferred.
+ *        Extra model inputs, LoRA adapters and hidden_states inputs are not supported. On failure the
+ *        generator is rewound to an empty request so the caller can retry after fixing the error.
  * \param[in] generator Decode generator using the same model and decoding restrictions as the exporter.
  * \param[in] buffer Buffer containing a completed export. KV rows are copied unless the decoder uses them in place.
  * \return NULL on success, otherwise an error result.

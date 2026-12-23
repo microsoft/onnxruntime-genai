@@ -246,6 +246,22 @@ size_t KvBuffer::ExportedTokens() const {
   return static_cast<size_t>(header.exported_tokens);
 }
 
+bool KvBuffer::SameStorage(const KvBuffer& other) const {
+  if (this == &other || host_ == other.host_) return true;
+  if (device_ == other.device_) return true;
+  // Distinct virtual mappings of one allocation share the unused first-page padding.
+  // Probe a nonce there under the caller's exclusive-access contract.
+  static_assert(sizeof(BufferHeader) % alignof(uint64_t) == 0);
+  auto* pad = reinterpret_cast<uint64_t*>(host_ + sizeof(BufferHeader));
+  auto* other_pad = reinterpret_cast<uint64_t*>(other.host_ + sizeof(BufferHeader));
+  const uint64_t original = *pad;
+  const uint64_t nonce = original ^ (0x9E3779B97F4A7C15ULL ^ reinterpret_cast<uintptr_t>(host_));
+  *pad = nonce;
+  const bool same = *other_pad == nonce;
+  *pad = original;
+  return same;
+}
+
 void KvBuffer::BeginWrite(size_t first_row) {
   // Appending beyond a saved prefix is safe. Replacing any part of it invalidates the export.
   if (ExportedTokens() > first_row) SetExported(0);

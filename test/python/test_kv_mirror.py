@@ -8,9 +8,12 @@ KV row or stale state can change the output even when the first token matches.
 Run `pytest test_kv_mirror.py` on CPU or set OGA_TEST_KV_MIRROR_PROVIDER=AMDGPU.
 """
 
+import ctypes
 import json
+import mmap
 import os
 import struct
+from pathlib import Path
 
 import numpy as np
 import onnxruntime_genai as og
@@ -673,3 +676,139 @@ def test_import_needs_an_export(model):
     decode = _generator(model, buffer)
     with pytest.raises(RuntimeError, match="no exported state"):
         decode.import_state_from_kv_buffer(buffer)
+
+
+def test_handoff_rejects_extra_model_inputs(model):
+    buffer = og.KvBuffer(model, CAPACITY)
+    unused = np.zeros(1, dtype=np.float32)
+
+    blocked = _generator(model)
+    blocked.set_model_input("unused_bias", unused)
+    with pytest.raises(RuntimeError, match="extra model inputs"):
+        blocked.set_kv_mirror(buffer)
+    with pytest.raises(RuntimeError, match="extra model inputs"):
+        blocked.export_state_to_kv_buffer(buffer)
+
+    _prefill(model, buffer)
+    decode = _generator(model)
+    decode.set_model_input("unused_bias", unused)
+    with pytest.raises(RuntimeError, match="extra model inputs"):
+        decode.import_state_from_kv_buffer(buffer)
+    assert decode.token_count() == 0
+
+
+@pytest.mark.skipif(PROVIDER not in ("", "CPU"), reason="NumPy memory is not registered with the GPU")
+def test_aliased_mappings_preserve_export(model):
+    # Two virtual mappings of one allocation must not clear the export during in-place import.
+    nbytes = og.KvBuffer.size(model, CAPACITY)
+    fd = os.memfd_create("oga-kv-alias")
+    try:
+        os.ftruncate(fd, nbytes)
+        with mmap.mmap(fd, nbytes) as mapping_a, mmap.mmap(fd, nbytes) as mapping_b:
+            def wrap(mapping):
+                return og.KvBuffer.from_memory(
+                    model, CAPACITY, ctypes.addressof(ctypes.c_ubyte.from_buffer(mapping)), nbytes=nbytes
+                )
+
+            exported = wrap(mapping_a)
+            adopted = wrap(mapping_b)
+            assert ctypes.addressof(ctypes.c_ubyte.from_buffer(mapping_a)) != ctypes.addressof(
+                ctypes.c_ubyte.from_buffer(mapping_b)
+            )
+            _prefill(model, exported)
+            decode = _generator(model, adopted)
+            decode.import_state_from_kv_buffer(exported)
+            _assert_same(_decode(decode, DECODE_STEPS), _reference(model))
+            again = _generator(model)
+            again.import_state_from_kv_buffer(exported)
+            _assert_same(_decode(again, DECODE_STEPS), _reference(model))
+    finally:
+        os.close(fd)
+
+
+def _build_length_aware_model(path):
+    """Decoder whose logits scale with current_sequence_length, so a wrong restore is visible."""
+    _build_model(path)
+    model = onnx.load(str(path / "model.onnx"))
+    graph = model.graph
+    graph.input.extend(
+        [
+            helper.make_tensor_value_info("current_sequence_length", TensorProto.INT32, [1]),
+            helper.make_tensor_value_info("past_sequence_length", TensorProto.INT32, [1, 1]),
+        ]
+    )
+    graph.node[-1].output[0] = "scores"
+    graph.node.extend(
+        [
+            helper.make_node("Cast", ["current_sequence_length"], ["len_f"], to=TensorProto.FLOAT),
+            helper.make_node("Mul", ["scores", "len_f"], ["logits"]),
+        ]
+    )
+    onnx.checker.check_model(model)
+    onnx.save(model, str(path / "model.onnx"))
+    config = json.loads((path / "genai_config.json").read_text())
+    config["model"]["decoder"]["inputs"]["current_sequence_length"] = "current_sequence_length"
+    config["model"]["decoder"]["inputs"]["past_sequence_length"] = "past_sequence_length"
+    (path / "genai_config.json").write_text(json.dumps(config, indent=2))
+
+
+def test_import_keeps_valid_eos_that_shares_pad_id(tmp_path):
+    # pad_token_id == eos_token_id == 0. An explicit valid length must survive handoff.
+    _build_length_aware_model(tmp_path)
+    so = Path(og.__file__).resolve().parent / "libonnxruntime-genai.so"
+    assert so.exists(), f"missing {so}"
+    lib = ctypes.CDLL(str(so))
+    p, n, i32 = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int32
+    lib.OgaResultGetError.restype = ctypes.c_char_p
+    owned = []
+
+    def call(name, *args):
+        fn = getattr(lib, "Oga" + name)
+        fn.restype = p
+        result = fn(*args)
+        if result:
+            message = lib.OgaResultGetError(p(result))
+            lib.OgaDestroyResult(p(result))
+            raise RuntimeError(name, message.decode() if message else "")
+
+    def create(name, kind, *args):
+        out = p()
+        call(name, *args, ctypes.byref(out))
+        owned.append((kind, out))
+        return out
+
+    def tensor_values(getter, gen, dtype, count, *args):
+        value = create("Generator_Get" + getter, "Tensor", gen, *args)
+        data = p()
+        call("TensorGetData", value, ctypes.byref(data))
+        return np.ctypeslib.as_array(ctypes.cast(data, ctypes.POINTER(dtype)), shape=(count,)).copy()
+
+    try:
+        cfg = create("CreateConfig", "Config", str(tmp_path).encode())
+        model_h = create("CreateModelFromConfig", "Model", cfg)
+        params = create("CreateGeneratorParams", "GeneratorParams", model_h)
+        call("GeneratorParamsSetSearchNumber", params, b"max_length", ctypes.c_double(CAPACITY))
+        call("GeneratorParamsSetSearchBool", params, b"do_sample", ctypes.c_bool(False))
+        for last in (11, 0):
+            tokens = (i32 * 5)(3, 7, 12, 5, last)
+            producer = create("CreateGenerator", "Generator", model_h, params)
+            decoder = create("CreateGenerator", "Generator", model_h, params)
+            buffer = create("CreateKvBuffer", "KvBuffer", model_h, n(CAPACITY))
+            seq = create("CreateSequences", "Sequences")
+            call("AppendTokenSequence", tokens, n(5), seq)
+            length = n(5)
+            call("Generator_AppendTokenSequencesWithLengths", producer, seq, ctypes.byref(length), n(1))
+            call("Generator_ExportStateToKvBuffer", producer, buffer)
+            call("Generator_ImportStateFromKvBuffer", decoder, buffer)
+            logits = []
+            current = []
+            for gen in (producer, decoder):
+                call("Generator_GenerateNextToken", gen)
+                # Sampling uses saved logits; the next GetLogits runs the model and unlocks raw I/O.
+                logits.append(tensor_values("Logits", gen, ctypes.c_float, VOCAB))
+                current.append(int(tensor_values("Input", gen, i32, 1, b"current_sequence_length")[0]))
+            assert current[0] == current[1] == 6, (last, current)
+            np.testing.assert_array_equal(logits[0], logits[1])
+    finally:
+        for kind, handle in reversed(owned):
+            getattr(lib, "OgaDestroy" + kind)(handle)

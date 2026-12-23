@@ -80,6 +80,9 @@ struct KvBuffer : std::enable_shared_from_this<KvBuffer>, ExternalRefCounted<KvB
   uint8_t* Device() const { return device_; }
   size_t Capacity() const { return capacity_; }
   const Model& GetModel() const { return *model_; }
+  // True when both wrappers refer to the same allocation, including two virtual
+  // mappings of one shared region in the same process.
+  bool SameStorage(const KvBuffer& other) const;
 
   // The exported request: `capacity` tokens and the vocabulary's logits fit. The counts are 0
   // until a prefill exported into the buffer.

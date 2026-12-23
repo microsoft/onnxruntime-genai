@@ -26,6 +26,7 @@ struct DefaultInputIDs : InputIDs {
   void Update(DeviceSpan<int32_t> next_tokens,
               std::optional<ValidTokenRange> valid_token_range = std::nullopt) override;
   // Import replaces the prompt without running it through Update().
+  // `tokens` are the exported prompt ids; their count is the restored sequence length.
   void RestoreSequenceLengths(DeviceSpan<int32_t> tokens);
 
   std::array<int64_t, 2> GetShape() const override { return shape_; }
