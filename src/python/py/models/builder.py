@@ -250,7 +250,7 @@ def check_extra_options(
         # The kernel packs every captured transition into one fixed-width capsule per layer, so the
         # number of tokens a single forward can record is bounded by that capsule. Keep this limit
         # synchronized with kMaxStateUpdateCapacity in src/config.cpp and the model-builder README.
-        max_state_update_capacity = 8 if execution_provider == "webgpu" else 32
+        max_state_update_capacity = 8 if execution_provider in {"webgpu", "mlx"} else 32
         message = f"state_update_capacity must be an integer from 0 through {max_state_update_capacity}."
         try:
             state_update_capacity = int(extra_options["state_update_capacity"])
@@ -1210,7 +1210,7 @@ def get_args():
                 mtp_quant_config = JSON object/file: Configure MTP I/O, dense weights, MoE, and runtime using the
                     structured QuantConfig schema independently from the main model.
                 state_update_capacity = Number of compact Qwen3.5/3.8 state updates to capture. Default is 0 (disabled).
-                    Must be an integer from 0 through 32 (0 through 8 on WebGPU) and requires use_paged_attention=true. Engine compact
+                    Must be an integer from 0 through 32 (0 through 8 on WebGPU and MLX) and requires use_paged_attention=true. Engine compact
                     replay supports CPU, CUDA, WebGPU, AMDGPU, and MLX; WebGPU and MLX stage partial-acceptance replay through CPU.
                 deferred_state_update = Let the next verify step commit the accepted prefix of the previous step's
                     compact state updates (pending_state_update / pending_count inputs) instead of a separate

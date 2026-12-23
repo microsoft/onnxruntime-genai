@@ -1034,6 +1034,20 @@ def test_dflash2_residual_precision_graph(tmp_path, ep, num_layers):
         assert list(model.graph.output) == list(original.graph.output)
 
 
+def test_mlx_dflash2_legacy_bf16_target_defaults_compute_dtype_to_fp16(tmp_path):
+    draft_dir = _draft_checkpoint(tmp_path)
+    model = _composite(ep="mlx")
+    model.make_dflash2_init(io_dtype=ir.DataType.BFLOAT16, extra_options={"dflash2_path": draft_dir})
+    assert model.dflash2_attrs["compute_dtype"] == ir.DataType.FLOAT16
+
+    override = types.SimpleNamespace(to_onnx_dtypes=lambda: (ir.DataType.BFLOAT16, ir.DataType.BFLOAT16))
+    model.make_dflash2_init(
+        io_dtype=ir.DataType.BFLOAT16,
+        extra_options={"dflash2_path": draft_dir, "_drafter_quant_config": override},
+    )
+    assert model.dflash2_attrs["compute_dtype"] == ir.DataType.BFLOAT16
+
+
 def test_mlx_dflash2_bf16_override_keeps_bf16_residuals(tmp_path):
     builder = DFlash2Builder(
         _draft_checkpoint(tmp_path),

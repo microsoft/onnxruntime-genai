@@ -39,6 +39,8 @@ class Qwen35TextModel(Model):
         if ep in {"amdgpu", "mlx"} and effective_capacity and not self.use_paged_attention:
             label = "AMDGPU" if ep == "amdgpu" else "MLX"
             raise ValueError(f"{label} compact recurrent state capture requires paged attention")
+        if ep == "mlx" and effective_capacity > 8:
+            raise ValueError("MLX compact state_update_capacity must not exceed 8")
         if ep == "amdgpu":
             if effective_capacity > 7:
                 raise ValueError("AMDGPU compact state_update_capacity must not exceed 7")

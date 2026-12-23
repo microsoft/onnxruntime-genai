@@ -893,6 +893,7 @@ def _make_gbq_proto(*, data_type, data_dims, data_bytes, scales, zp_type=None, z
     )
     return helper.make_model(
         graph,
+        ir_version=10,
         opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)],
     )
 

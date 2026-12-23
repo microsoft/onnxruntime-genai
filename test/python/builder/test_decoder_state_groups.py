@@ -931,6 +931,11 @@ def test_qwen35_gated_delta_net_mlx_paged_io_and_validation():
     with pytest.raises(ValueError, match="MLX compact recurrent state capture requires paged attention"):
         non_paged.validate_gated_delta_net_options(0, "mlx")
 
+    over_limit = _packed_gated_delta_net_model(capacity=9, io_dtype=base_module.ir.DataType.FLOAT16)
+    over_limit.ep = "mlx"
+    with pytest.raises(ValueError, match="MLX compact state_update_capacity must not exceed 8"):
+        over_limit.validate_gated_delta_net_options(0, "mlx")
+
 
 @pytest.mark.parametrize("use_paged_attention", [False, True])
 def test_qwen35_gated_delta_net_accepts_webgpu(use_paged_attention):
