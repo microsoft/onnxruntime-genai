@@ -1103,10 +1103,6 @@ struct OgaEngineCapabilities : OgaAbstract {
     return OgaEngineCapabilitiesGetMaxRequestLength(this);
   }
 
-  bool SupportsGreedyWholeTurnGuidance() const {
-    return OgaEngineCapabilitiesSupportsGreedyWholeTurnGuidance(this);
-  }
-
   static void operator delete(void* p) {
     OgaDestroyEngineCapabilities(reinterpret_cast<OgaEngineCapabilities*>(p));
   }

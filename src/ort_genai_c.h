@@ -1439,10 +1439,6 @@ OGA_EXPORT size_t OGA_API_CALL OgaEngineCapabilitiesGetMaxScheduledTokens(
 OGA_EXPORT uint64_t OGA_API_CALL OgaEngineCapabilitiesGetMaxRequestLength(
     const OgaEngineCapabilities* capabilities);
 
-/** \brief Whether the backend exposes the restricted greedy, whole-turn guidance mode. */
-OGA_EXPORT bool OGA_API_CALL OgaEngineCapabilitiesSupportsGreedyWholeTurnGuidance(
-    const OgaEngineCapabilities* capabilities);
-
 /** \brief Destroys an Engine capability snapshot. */
 OGA_EXPORT void OGA_API_CALL OgaDestroyEngineCapabilities(
     OgaEngineCapabilities* capabilities);

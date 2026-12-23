@@ -1751,10 +1751,6 @@ uint64_t OgaEngineCapabilitiesGetMaxRequestLength(
   return capabilities ? capabilities->max_request_length : 0;
 }
 
-bool OgaEngineCapabilitiesSupportsGreedyWholeTurnGuidance(const OgaEngineCapabilities* capabilities) {
-  return capabilities && capabilities->supports_greedy_whole_turn_guidance;
-}
-
 OgaResult* OgaCreateEngineEventBuffer(
     OgaEngine* engine,
     size_t capacity,

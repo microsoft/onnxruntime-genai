@@ -3349,8 +3349,7 @@ EngineCapabilities Engine::GetCapabilities() const {
   ValidateOwnerThread();
   return {backend_capabilities_.configured_max_batch_size,
           backend_capabilities_.max_scheduled_tokens,
-          backend_capabilities_.max_request_length,
-          backend_capabilities_.supports_greedy_whole_turn_guidance};
+          backend_capabilities_.max_request_length};
 }
 
 std::optional<PrefixCacheMetrics> Engine::PrefixCacheStats() const {

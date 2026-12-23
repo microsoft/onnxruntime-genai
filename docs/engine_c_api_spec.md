@@ -259,10 +259,9 @@ rolled-back step restores it.
 A turn with whole-turn guidance does not accept speculative drafts; the next unguided turn is
 draft-eligible again. Guidance and stop strings can be enabled together.
 
-The Qwen graph backend exposes a narrower mode through
-`OgaEngineCapabilitiesSupportsGreedyWholeTurnGuidance`. When available, use
-`OgaTurnOptionsSetGuidance` with greedy decoding and no stop strings, delimited guidance,
-fast-forward, or per-turn seed. The guided slot selects from target logits only and waits for
+The Qwen graph backend accepts `OgaTurnOptionsSetGuidance` in guidance-enabled builds with
+greedy decoding and no stop strings, delimited guidance, fast-forward, or per-turn seed.
+An unsupported combination is rejected at turn admission. The guided slot selects from target logits only and waits for
 each token to commit before continuing; other slots remain eligible to draft. If no finite
 grammar-allowed candidate exists, the turn fails with `OgaErrorCode_GuidanceDeadEnd` without
 failing other requests. Only an EOS finish confirms grammar acceptance.

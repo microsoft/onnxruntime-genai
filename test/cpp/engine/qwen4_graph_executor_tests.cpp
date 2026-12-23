@@ -2224,6 +2224,26 @@ TEST_F(Qwen4GraphEngineTest, UnsupportedTurnOptionsAreRejectedBeforeTheRequestCh
   EXPECT_EQ(RunToCompletion(*engine, request).tokens, Expected(4, 2));
 }
 
+TEST_F(Qwen4GraphEngineTest, UnsupportedGuidanceIsRejectedBeforeTheTurnStarts) {
+  // In a guidance build test a backend without a logits callback; otherwise test a capable backend.
+  device_->sampling_supported = !USE_GUIDANCE;
+  auto engine = MakeEngine();
+  auto request = engine->CreateRequest();
+  const auto prompt = Prompt(4);
+  auto options = Limit(2);
+  options.request = request;
+  options.guidance_type = "lark_grammar";
+  options.guidance_data = "start: <[32]>";
+  EXPECT_THROW(request->BeginTurn(prompt, options), std::runtime_error);
+  EXPECT_TRUE(request->IsAwaitingFirstTurn());
+  EXPECT_TRUE(device_->calls.empty());
+
+  options.guidance_type.clear();
+  options.guidance_data.clear();
+  request->BeginTurn(prompt, options);
+  EXPECT_EQ(RunToCompletion(*engine, request).tokens, Expected(4, 2));
+}
+
 #if USE_GUIDANCE
 TEST_F(Qwen4GraphEngineTest, GuidedAdmissionRejectsUnsupportedOptionsWithoutMutatingRequest) {
   model_ = CreateModel(GetOrtEnv(), MODEL_PATH "hf-internal-testing/tiny-random-gpt2-fp32");
@@ -2261,7 +2281,6 @@ TEST_F(Qwen4GraphEngineTest, GuidedTurnsMaskPrefillAndDecodeUntilAnEosAliasIsLeg
   device_->sampled_logits[32] = 3.0f;  // A is preferred even after it has already been consumed.
   device_->sampled_logits[34] = 2.0f;  // C
   auto engine = MakeEngine();
-  ASSERT_TRUE(engine->GetCapabilities().supports_greedy_whole_turn_guidance);
   auto request = engine->CreateRequest();
   auto options = Limit(8);
   options.request = request;
