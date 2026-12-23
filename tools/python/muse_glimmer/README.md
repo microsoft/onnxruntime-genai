@@ -128,11 +128,14 @@ for packages derived from the same `--dflash2` package with `build_ubtree_packag
 
 - The UBTree drafter accepts more tokens per step than the DFlash 2 tree, but a round that verifies 16 rows costs about
   1.2x one of 8 rows. Its gain therefore comes from the adaptive choice between its full tree and its best 7 nodes.
-- `"fp8_prefill": true` shortens the time to first token further (DFlash 2 tree: 318.5 -> 349.4 tok/s output).
+- `"fp8_prefill": true` shortens the time to first token further (DFlash 2 tree: 318.5 -> 349.4 tok/s output). It is
+  opt-in: the option goes into the `datacenter-gpu-120gb` runtime profile of `genai_config.json`, and the base config
+  keeps the INT4 prefill. GenAI selects that profile by itself on GPUs with at least 120 GB; with
+  `ORTGENAI_ENABLE_RUNTIME_PROFILE=none`, or on smaller GPUs, prompts run on the INT4 kernels.
 - Concurrent requests: the `max_verify_rows` / `max_drafting_requests` / `context_only_steps` limits also bound trees.
   DFlash 2 tree at 2 / 4 / 8 / 16 requests: 590 / 762 / 1,049 / 1,573 tok/s, against 553 / 723 / 859 / 895 when
   every request verifies its full tree.
 - Short INT4 scales, the smaller drafter graph and ONNX Runtime's faster SM90 decode kernels (562 SPEED-Bench and
   LiveCodeBench requests, one at a time, UBTree drafter with adaptive trees and FP8 prefill): 507 -> 595 decode tok/s
-  greedy and 441 -> 516 at temperature 1.0. MMLU-Pro 200 stays at 85.0%; LiveCodeBench v6 89.1% against 90.3%, within
-  the sampling error.
+  greedy and 441 -> 516 at temperature 1.0. MMLU-Pro 200 stays at 85.0%, with and without FP8 prefill; LiveCodeBench v6
+  89.1% (FP8 prefill) against 90.3%, within the sampling error.

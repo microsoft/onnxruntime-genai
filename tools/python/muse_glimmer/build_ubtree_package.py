@@ -153,7 +153,9 @@ def main():
         default=ADAPTIVE_TREE_BUDGET,
         help="nodes a single request verifies when the full tree is not expected to earn its cost; 0: the full tree",
     )
-    ap.add_argument("--fp8-prefill", action="store_true", help="Recipe.fp8_prefill (build_package.py)")
+    ap.add_argument(
+        "--fp8-prefill", action="store_true", help="Recipe.fp8_prefill: FP8 prompts in the large-GPU profile"
+    )
     ap.add_argument("--max-batch-size", type=int, default=8, help="as build_package.py")
     ap.add_argument("--kv-requests", type=int, default=None, help="as build_package.py")
     ap.add_argument("--max-scheduled-tokens", type=int, default=8192, help="as build_package.py")
