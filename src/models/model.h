@@ -206,6 +206,11 @@ struct Model : std::enable_shared_from_this<Model>, LeakChecked<Model>, External
 
   bool IsPruned() const;
 
+  // What the providers of this model's sessions keep alive for them (SetProviderSessionOptions), added as each
+  // session's options are set up. Declared first, so they are released after every other member and after a derived
+  // model's sessions and options, including when construction fails.
+  std::vector<std::shared_ptr<void>> provider_lifetimes_;
+
   std::unique_ptr<Config> config_;
   std::unique_ptr<OrtSessionOptions> session_options_;
   // The shared allocations this model holds: one per shared initializer descriptor, in the order the sessions add
