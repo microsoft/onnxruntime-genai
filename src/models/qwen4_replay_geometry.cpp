@@ -285,6 +285,18 @@ void RequireQwen4ReplayCoverage(const std::vector<std::string>& bank_names,
   }
 }
 
+void RequireQwen4DeferredRecurrentStates(const std::vector<std::string>& state_update_names,
+                                         const std::vector<std::string>& deferred_names) {
+  const std::string suffix = ".recurrent_capsule";
+  for (const std::string& name : state_update_names) {
+    if (name.size() > suffix.size() && name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0 &&
+        std::find(deferred_names.begin(), deferred_names.end(), name) == deferred_names.end()) {
+      throw std::runtime_error("qwen4_graph: the target graph defers recurrent state updates but has no input pending_" +
+                               name);
+    }
+  }
+}
+
 void RequireQwen4CompactReplayExecution(bool fold, int state_update_capacity) {
   if (!fold) {
     throw std::runtime_error(

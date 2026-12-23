@@ -98,6 +98,13 @@ std::string DescribeMissingQwen4ReplayTensor(const std::string& name, const std:
 void RequireQwen4ReplayCoverage(const std::vector<std::string>& bank_names,
                                 const std::vector<std::string>& state_update_names);
 
+// A target with inputs pending_state_update.* applies the accepted transitions of a verify step itself, so the plane
+// replays no recurrent state for it. `deferred_names` are the state_update.* outputs with such an input. Throws
+// std::runtime_error naming the missing input when a recurrent state is not among them. The other states may be missing:
+// the plane still replays those.
+void RequireQwen4DeferredRecurrentStates(const std::vector<std::string>& state_update_names,
+                                         const std::vector<std::string>& deferred_names);
+
 // A compact replay needs a verify step that is as wide as the update capacity: the replay reads `capacity` captured
 // transitions of a step. Only the fold stack runs a verify step of capacity + 1 rows; the non-fold path runs S=1 and S=2 steps,
 // which capture one transition at most, so a full acceptance of two tokens would replay uncaptured rows. Throws

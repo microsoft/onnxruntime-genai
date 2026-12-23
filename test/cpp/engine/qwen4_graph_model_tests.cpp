@@ -1900,6 +1900,22 @@ TEST(Qwen4ReplayCoverageTest, RequiresEveryBankedStateToHaveAStateUpdateOutput) 
   EXPECT_THROW(RequireQwen4ReplayCoverage({"past_key_values.1.unknown_state"}, complete_updates), std::runtime_error);
 }
 
+// The plane replays no recurrent state for a target that applies the pending updates itself, so a layer without the pending
+// input would keep a stale state after a partial acceptance.
+TEST(Qwen4GraphConfigTest, DeferredStateUpdatesNeedAnInputForEveryRecurrentState) {
+  const std::vector<std::string> updates = {"state_update.0.conv_value", "state_update.0.recurrent_capsule",
+                                            "state_update.1.conv_value", "state_update.1.recurrent_capsule",
+                                            "state_update.3.indexer_value"};
+  EXPECT_NO_THROW(RequireQwen4DeferredRecurrentStates(
+      updates, {"state_update.0.recurrent_capsule", "state_update.1.recurrent_capsule"}));
+  try {
+    RequireQwen4DeferredRecurrentStates(updates, {"state_update.0.recurrent_capsule", "state_update.1.conv_value"});
+    ADD_FAILURE() << "expected the target without pending_state_update.1.recurrent_capsule to be rejected";
+  } catch (const std::runtime_error& e) {
+    EXPECT_NE(std::string(e.what()).find("pending_state_update.1.recurrent_capsule"), std::string::npos) << e.what();
+  }
+}
+
 // Every graph the engine warms up (the single-slot target and head graphs and each batched target graph, one per batch size and
 // bank) gets one run when its session does not capture CUDA graphs, and enough runs to be captured and replayed when it does:
 // ORT captures a graph on its third run by default, so a single run would leave the capture to a live request.
