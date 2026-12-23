@@ -89,12 +89,13 @@ pybind11::array_t<T> ToPython(std::span<T> v) {
 }
 
 ONNXTensorElementDataType ToTensorType(const pybind11::dtype& type) {
-  // NumPy's int and long have distinct type numbers even when both are 32-bit on Windows.
-  if (type.itemsize() == sizeof(int32_t)) {
-    if (type.kind() == 'i')
-      return Ort::TypeToTensorType<int32_t>;
-    if (type.kind() == 'u')
-      return Ort::TypeToTensorType<uint32_t>;
+  // NumPy's int, long, and long long can have distinct type numbers despite sharing a width.
+  const char kind = type.kind();
+  if (kind == 'i' || kind == 'u') {
+    if (type.itemsize() == sizeof(int32_t))
+      return kind == 'i' ? Ort::TypeToTensorType<int32_t> : Ort::TypeToTensorType<uint32_t>;
+    if (type.itemsize() == sizeof(int64_t))
+      return kind == 'i' ? Ort::TypeToTensorType<int64_t> : Ort::TypeToTensorType<uint64_t>;
   }
   switch (type.num()) {
     case pybind11::detail::npy_api::NPY_BOOL_:
@@ -107,10 +108,6 @@ ONNXTensorElementDataType ToTensorType(const pybind11::dtype& type) {
       return Ort::TypeToTensorType<uint16_t>;
     case pybind11::detail::npy_api::NPY_INT16_:
       return Ort::TypeToTensorType<int16_t>;
-    case pybind11::detail::npy_api::NPY_UINT64_:
-      return Ort::TypeToTensorType<uint64_t>;
-    case pybind11::detail::npy_api::NPY_INT64_:
-      return Ort::TypeToTensorType<int64_t>;
     case 23 /*NPY_FLOAT16*/:
       return Ort::TypeToTensorType<Ort::Float16_t>;
     case pybind11::detail::npy_api::NPY_FLOAT_:

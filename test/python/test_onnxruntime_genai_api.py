@@ -425,10 +425,11 @@ def test_named_tensors():
     assert len(named_tensors) == 0
 
 
-@pytest.mark.parametrize("dtype", [np.int32, np.uint32, "l", "L"])
+@pytest.mark.parametrize("dtype", [np.int32, np.uint32, "l", "L", "q", "Q"])
 def test_numpy_integer_tensor_round_trip(dtype):
-    values = np.array([0, 17], dtype=dtype)
-    np.testing.assert_array_equal(og.Tensor(og.Tensor(values).as_numpy()).as_numpy(), values)
+    limits = np.iinfo(dtype)
+    values = np.array([limits.min, limits.max], dtype=dtype)
+    np.testing.assert_array_equal(og.Tensor(og.Tensor(values).as_numpy()).as_numpy(), values, strict=True)
 
 
 @pytest.mark.parametrize(
