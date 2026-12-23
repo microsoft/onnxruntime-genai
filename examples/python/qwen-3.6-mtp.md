@@ -263,8 +263,8 @@ documents the algorithm step by step but is slower (per-step Python + host round
 
 ## Measured results
 
-Single-stream, batch 1, greedy, on one H200 (fp16). See [`qwen_3.6.md`](../../qwen_3.6.md) for
-the full benchmark log.
+Single-stream, batch 1, greedy, on one H200 (fp16). See the
+[original H200 benchmark results](https://github.com/microsoft/onnxruntime-genai/blob/3e5962b8f2e5f796d0c344042279545f1649477d/qwen_3.6.md#L761-L767).
 
 | Metric | Value |
 |---|---|
