@@ -424,6 +424,7 @@ BackendCapabilities ResolveBackendCapabilities(
     resolved.supports_penalties = false;
     resolved.supports_min_generated_tokens = false;
     resolved.supports_guidance = false;
+    resolved.supports_greedy_whole_turn_guidance = executor.SupportsGreedyWholeTurnGuidance();
   } else if (ModelStateManifest{model.config_->model.decoder}.HasFixedStateGroups()) {
     resolved.additional_state = BackendAdditionalState::FixedPools;
   }
@@ -490,6 +491,7 @@ BackendCapabilities ResolveBackendCapabilities(
   if ((explicit_capabilities.supports_per_turn_seed && !resolved.supports_per_turn_seed) ||
       (explicit_capabilities.supports_stop_strings && !resolved.supports_stop_strings) ||
       (explicit_capabilities.supports_delimited_guidance && !resolved.supports_delimited_guidance) ||
+      (explicit_capabilities.supports_greedy_whole_turn_guidance && !resolved.supports_greedy_whole_turn_guidance) ||
       (explicit_capabilities.prefix_reuse && !resolved.prefix_reuse) ||
       (!transactions && explicit_capabilities.recovery == BackendRecovery::TransactionalRollback) ||
       // Zero declares no limit of its own (the model's search limit applies), which a finite cache cannot honor.

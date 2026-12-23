@@ -34,6 +34,7 @@ struct Qwen4StepRequest {
   size_t session_budget{};          // tokens the session may still hold
   Qwen4DecodeDevice::TokenSampler sampler;
   Qwen4DecodeDevice::SampledDraftCallbacks sampled_draft_callbacks;
+  bool guided{};
 };
 
 struct Qwen4StepResult {
@@ -43,6 +44,7 @@ struct Qwen4StepResult {
   bool prompt_complete{};
   size_t cached_prefix_tokens{};
   SpeculativeRowMetrics speculation;
+  bool guidance_dead_end{};
 };
 
 class Qwen4GraphSession : public FixedSlotSession {
@@ -121,6 +123,7 @@ class Qwen4GraphSession : public FixedSlotSession {
     size_t prefilled{};
     bool decoding{};
     bool want_more{};
+    bool awaiting_guided_commit{};
     bool dirty{true};
     PendingStep pending{};
   };
@@ -129,7 +132,8 @@ class Qwen4GraphSession : public FixedSlotSession {
   void Begin(const Qwen4StepRequest& request);
   void BeginSlot(size_t slot, const Qwen4StepRequest& request);
   // Splits a cycle record into the tokens the Engine may commit and the statistics to apply once it has.
-  PendingStep ProcessCycleRecord(const Qwen4CycleRecord& record, size_t limit, Qwen4StepResult& result, bool& ended);
+  PendingStep ProcessCycleRecord(const Qwen4CycleRecord& record, size_t limit, bool guided,
+                                 Qwen4StepResult& result, bool& ended);
   void ApplyCommitted(const PendingStep& step, const RequestStepResult& result);
   // True when every request of the step is a decoder, none has a cycle in flight, and one of them wants more tokens: the
   // decoders were paused behind a prompt that is gone (its request was canceled). Plan() and StepBatch() agree on it.
@@ -192,6 +196,7 @@ struct Qwen4GraphExecutor final : ModelExecutor {
   void Decode(ScheduledRequests& scheduled_requests, ExecutionContext& context) override;
   bool SelectsOwnTokens() const override { return true; }
   bool SupportsSampling() const override { return session_->SupportsSampling(); }
+  bool SupportsGreedyWholeTurnGuidance() const override { return USE_GUIDANCE && session_->SupportsSampling(); }
   void ValidateTurn(const EffectiveTurnPolicy& policy, const TurnOptions& options) const override;
   void AddSpeculativeStats(SpeculativeStats& stats) const override { session_->AddStats(stats); }
   void OnExecutionFailure() noexcept override { session_->Poison(); }

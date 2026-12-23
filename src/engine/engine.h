@@ -40,6 +40,7 @@ struct EngineCapabilities {
   size_t configured_max_batch_size{};
   size_t max_scheduled_tokens{};
   uint64_t max_request_length{};
+  bool supports_greedy_whole_turn_guidance{};
 };
 
 enum class EngineErrorCode : uint32_t {
@@ -50,6 +51,7 @@ enum class EngineErrorCode : uint32_t {
   RequestUnserviceable = 4,
   EngineContractFailure = 5,
   EngineExecutionFailure = 6,
+  GuidanceDeadEnd = 7,
 };
 
 enum EngineEventFlag : uint32_t {

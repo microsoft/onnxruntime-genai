@@ -76,6 +76,11 @@ void Qwen4GraphSession::Acknowledge(const TokenCommitAck& ack) {
     ++prefix_metrics_.hits;
     prefix_metrics_.matched_tokens += std::exchange(pending_cached_prefix_, 0);
   }
+  if (MaxBatchSize() > 1) {
+    auto& slot = slot_states_.at(ack.key.slot.index);
+    slot.awaiting_guided_commit = false;
+    if (ack.turn_finished) slot.want_more = false;
+  }
   if (ack.disposition != ContinuationDisposition::Continue || ack.turn_finished) {
     // Stop useful work immediately. Already queued lookahead is retained until explicit retirement quiesces it.
     // A later turn replays Request's authoritative history; no physical-device-length equality is assumed here.
@@ -102,7 +107,7 @@ std::vector<BackendPlannedRow> Qwen4GraphSession::Plan(std::span<const Qwen4Step
       const bool same_turn = request.owner == owner_ && request.turn_id == turn_id_;
       needs_prefill = !same_turn || !decoding_;
       prefilled = same_turn ? prefilled_ : 0;
-      if (!same_turn) {
+      if (!same_turn && !request.sampler) {
         if (const auto* prefix = FindPrefix(request.tokens)) {
           adopted = prefilled = prefix->tokens.size();
         }
@@ -284,6 +289,7 @@ void Qwen4GraphSession::BeginSlot(size_t slot, const Qwen4StepRequest& request) 
   device_->SetTokenSampler(slot, request.sampler);
   device_->SetSampledDraftCallbacks(slot, request.sampled_draft_callbacks);
   st.want_more = false;
+  st.awaiting_guided_commit = false;
 }
 
 void Qwen4GraphSession::Release() {
@@ -379,7 +385,8 @@ void Qwen4GraphSession::ReleaseSlotForTeardown(size_t slot) noexcept {
 }
 
 Qwen4GraphSession::PendingStep Qwen4GraphSession::ProcessCycleRecord(const Qwen4CycleRecord& record, size_t limit,
-                                                                     Qwen4StepResult& result, bool& ended) {
+                                                                     bool guided, Qwen4StepResult& result,
+                                                                     bool& ended) {
   const std::array<int32_t, 8> predictions{
       static_cast<int32_t>(record.pred0),
       static_cast<int32_t>(record.pred1),
@@ -396,6 +403,14 @@ Qwen4GraphSession::PendingStep Qwen4GraphSession::ProcessCycleRecord(const Qwen4
       record.target_forward_group >= MaxBatchSize() ||
       (record.accepted_count > 0 && record.accepted_count > record.proposed_count)) {
     throw std::logic_error("Qwen backend returned a malformed cycle record.");
+  }
+  if (guided && (produced != 1 || record.proposed_count != 0 || record.draft_forward_count != 0)) {
+    throw std::logic_error("Guided Qwen decoding must be target-only.");
+  }
+  if (guided && record.pred0 == kQwen4GuidanceDeadEnd) {
+    result.guidance_dead_end = true;
+    ended = true;
+    return PendingStep{.active = true, .is_decode_cycle = true};
   }
   const std::array<int64_t, 8> raw{record.pred0, record.pred1, record.pred2, record.pred3,
                                    record.pred4, record.pred5, record.pred6, record.pred7};
@@ -475,7 +490,11 @@ Qwen4StepResult Qwen4GraphSession::Step(const Qwen4StepRequest& request) {
     // The first token is the target's prediction after the prompt. The head prefill, the first draft and the first verify
     // are enqueued before it is returned so that the next step finds the GPU already busy.
     const int32_t first = device_->SelectPendingToken(0);
-    const bool run_cycle = !IsStopToken(first) && limit > 1;
+    if (request.guided && first == kQwen4GuidanceDeadEnd) {
+      result.guidance_dead_end = true;
+      return result;
+    }
+    const bool run_cycle = !request.guided && !IsStopToken(first) && limit > 1;
     device_->BeginDecode(run_cycle);
     if (run_cycle) {
       cycle_in_flight_ = true;
@@ -489,16 +508,20 @@ Qwen4StepResult Qwen4GraphSession::Step(const Qwen4StepRequest& request) {
     return result;
   }
 
+  if (request.guided && !cycle_in_flight_) {
+    const size_t slot = 0;
+    device_->EnqueueBatchDecode({&slot, 1});
+  }
   cycle_in_flight_ = false;
   const Qwen4CycleRecord record = device_->WaitCycle();
   ++work_metrics_.work_records;
   ++work_metrics_.target_forward_passes;
   bool ended = false;
-  const PendingStep pending = ProcessCycleRecord(record, limit, result, ended);
+  const PendingStep pending = ProcessCycleRecord(record, limit, request.guided, result, ended);
   // Enqueue the next cycle before returning: the GPU runs it while the Engine delivers these tokens. A stop string can
   // only be known after delivery, so one cycle may be wasted; Reset/Release wait for it.
-  device_->Advance(record, /*want_more=*/!ended);
-  if (ended) {
+  device_->Advance(record, /*want_more=*/!ended && !request.guided);
+  if (ended || request.guided) {
     status_checked_ = true;
     device_->CheckDecodeStatus();  // nothing is in flight now: a device that accumulated an error reports it here
   } else {
@@ -586,7 +609,7 @@ bool Qwen4GraphSession::ResumesPausedDecoders(std::span<const Qwen4StepRequest> 
   for (const auto& request : requests) {
     const SlotState& state = slot_states_.at(request.slot);
     if (request.owner != state.owner || request.turn_id != state.turn_id || !state.decoding) return false;
-    wants_more = wants_more || state.want_more;
+    wants_more = wants_more || (state.want_more && !state.awaiting_guided_commit);
   }
   return wants_more;
 }
@@ -598,7 +621,7 @@ void Qwen4GraphSession::EnqueueDecodeCycle(std::span<const Qwen4StepRequest> req
   std::vector<uint64_t> active_epochs;
   for (const auto& req : requests) {
     const SlotState& st = slot_states_.at(req.slot);
-    if (st.decoding && st.want_more) {
+    if (st.decoding && st.want_more && !st.awaiting_guided_commit) {
       active_slots.push_back(req.slot);
       active_owners.push_back(st.owner);
       active_turns.push_back(st.turn_id);
@@ -669,7 +692,8 @@ void Qwen4GraphSession::StepBatch(std::span<const Qwen4StepRequest> requests, st
     }
     batch_inflight_ = false;
 
-    std::vector<uint8_t> want_more(inflight_slots_.size(), 0);
+    using Continuation = Qwen4DecodeContinuation;
+    std::vector<Continuation> continuation(inflight_slots_.size(), Continuation::Stop);
     std::vector<bool> counted_pass(MaxBatchSize(), false);
     bool counted_shared_draft = false;
     for (size_t i = 0; i < inflight_slots_.size(); ++i) {
@@ -687,7 +711,7 @@ void Qwen4GraphSession::StepBatch(std::span<const Qwen4StepRequest> requests, st
         const auto& req = requests[match_idx];
         const size_t limit = std::min(req.token_budget, req.session_budget);
         bool ended = false;
-        PendingStep pending = ProcessCycleRecord(records[i], limit, results[match_idx], ended);
+        PendingStep pending = ProcessCycleRecord(records[i], limit, req.guided, results[match_idx], ended);
         pending.count_forward_pass = !counted_pass[records[i].target_forward_group];
         counted_pass[records[i].target_forward_group] = true;
         if (records[i].draft_forward_shared) {
@@ -696,7 +720,9 @@ void Qwen4GraphSession::StepBatch(std::span<const Qwen4StepRequest> requests, st
         }
         slot_states_[s].pending = pending;
         slot_states_[s].want_more = !ended;
-        want_more[i] = !ended ? 1 : 0;
+        slot_states_[s].awaiting_guided_commit = req.guided && !ended;
+        continuation[i] = ended ? Continuation::Stop
+                                 : req.guided ? Continuation::AwaitCommit : Continuation::LookAhead;
       } else if (s < slot_states_.size()) {
         ++work_metrics_.discarded_completions;
         slot_states_[s].want_more = false;
@@ -712,15 +738,21 @@ void Qwen4GraphSession::StepBatch(std::span<const Qwen4StepRequest> requests, st
       }
     }
 
-    device_->AdvanceBatchDecode(inflight_slots_, records, want_more, /*defer_next_cycle=*/any_needs_prefill);
+    const bool join_ready_guided = std::any_of(requests.begin(), requests.end(), [&](const auto& req) {
+      const auto& st = slot_states_.at(req.slot);
+      return req.guided && st.decoding && st.want_more && !st.awaiting_guided_commit &&
+             st.owner == req.owner && st.turn_id == req.turn_id;
+    });
+    const bool defer_next_cycle = any_needs_prefill || join_ready_guided;
+    device_->AdvanceBatchDecode(inflight_slots_, records, continuation, defer_next_cycle);
 
-    if (!any_needs_prefill) {
+    if (!defer_next_cycle) {
       std::vector<size_t> next_slots;
       std::vector<const void*> next_owners;
       std::vector<uint64_t> next_turns;
       std::vector<uint64_t> next_epochs;
       for (size_t i = 0; i < inflight_slots_.size(); ++i) {
-        if (want_more[i] != 0) {
+        if (continuation[i] == Continuation::LookAhead) {
           next_slots.push_back(inflight_slots_[i]);
           next_owners.push_back(inflight_owners_[i]);
           next_turns.push_back(inflight_turns_[i]);
@@ -811,6 +843,10 @@ void Qwen4GraphSession::StepBatch(std::span<const Qwen4StepRequest> requests, st
     }
     const size_t limit = std::min(req.token_budget, req.session_budget);
     const int32_t first = device_->SelectPendingToken(s);
+    if (req.guided && first == kQwen4GuidanceDeadEnd) {
+      results[r].guidance_dead_end = true;
+      continue;
+    }
     const bool want_more = !IsStopToken(first) && limit > 1;
     device_->BeginDecodeSlot(s, want_more);
     if (want_more) {
@@ -818,6 +854,7 @@ void Qwen4GraphSession::StepBatch(std::span<const Qwen4StepRequest> requests, st
     }
     st.decoding = true;
     st.want_more = want_more;
+    st.awaiting_guided_commit = req.guided && want_more;
     results[r].tokens[0] = first;
     results[r].count = 1;
     st.pending = PendingStep{/*active=*/true, /*is_decode_cycle=*/false, /*mtp=*/false,
@@ -874,8 +911,11 @@ void Qwen4GraphExecutor::ValidateTurn(const EffectiveTurnPolicy& policy, const T
   if (options.seed) {
     throw std::runtime_error(std::string{prefix} + "does not support a per-turn seed (sampled turns use search.random_seed).");
   }
-  if (!options.guidance_type.empty() || !options.guidance_data.empty() || options.delimited_guidance) {
-    throw std::runtime_error(std::string{prefix} + "does not support constrained decoding (guidance).");
+  if ((!options.guidance_type.empty() || !options.guidance_data.empty() ||
+       options.delimited_guidance || options.guidance_fast_forward) &&
+      (!SupportsGreedyWholeTurnGuidance() || !policy.IsGreedy() || options.delimited_guidance ||
+       options.guidance_fast_forward || !options.stop_strings.empty())) {
+    throw std::runtime_error(std::string{prefix} + "only supports greedy whole-turn guidance without stop strings.");
   }
 }
 
@@ -896,7 +936,12 @@ void Qwen4GraphExecutor::Decode(ScheduledRequests& scheduled_requests, Execution
     step.tokens = request->TokensCpu();
     step.token_budget = request->RemainingTurnTokenBudget();
     step.session_budget = used < session_limit ? session_limit - used : 0;
-    if (!request->TurnPolicy().IsGreedy()) {
+    if (request->HasGuidance()) {
+      step.guided = true;
+      step.sampler = [owner = request.get()](std::span<const float> logits) {
+        return owner->SelectGuidedExternalToken(logits);
+      };
+    } else if (!request->TurnPolicy().IsGreedy()) {
       Request* owner = request.get();
       step.sampler = [owner](std::span<const float> logits) {
         return owner->SampleExternalLogits(logits);
@@ -936,6 +981,7 @@ void Qwen4GraphExecutor::Decode(ScheduledRequests& scheduled_requests, Execution
     const auto& result = results.at(static_cast<size_t>(it - active_rows.begin()));
     BackendRowResult row;
     row.key = operation.key;
+    row.guidance_dead_end = result.guidance_dead_end;
     if (result.prompt_tokens_processed > 0 || result.prompt_complete) {
       row.prefill = PrefillProgress{result.prompt_tokens_processed, result.prompt_complete, result.cached_prefix_tokens};
     }

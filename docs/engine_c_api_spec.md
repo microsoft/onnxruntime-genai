@@ -259,6 +259,18 @@ rolled-back step restores it.
 A turn with whole-turn guidance does not accept speculative drafts; the next unguided turn is
 draft-eligible again. Guidance and stop strings can be enabled together.
 
+The Qwen graph backend exposes a narrower mode through
+`OgaEngineCapabilitiesSupportsGreedyWholeTurnGuidance`. When available, use
+`OgaTurnOptionsSetGuidance` with greedy decoding and no stop strings, delimited guidance,
+fast-forward, or per-turn seed. The guided slot selects from target logits only and waits for
+each token to commit before continuing; other slots remain eligible to draft. If no finite
+grammar-allowed candidate exists, the turn fails with `OgaErrorCode_GuidanceDeadEnd` without
+failing other requests. Only an EOS finish confirms grammar acceptance.
+
+The commit barrier can reduce guided decode cadence and interrupt peer lookahead in a mixed
+batch. Turns that select from dense logits (sampled or guided) do not adopt Qwen prefix snapshots:
+the snapshots do not retain the logits needed to select the first token.
+
 `OgaTurnOptionsSetGuidanceFastForward` lets whole-turn guidance append the tokens the grammar forces
 after a sampled token, at most `kMaxGeneratedTokensPerStep` per step including the sampled token;
 the rest are published, instead of sampling, on later steps. It is off by default: forced token IDs

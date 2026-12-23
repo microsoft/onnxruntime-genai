@@ -1832,11 +1832,14 @@ uint64_t Engine::AdmitTurn(const std::shared_ptr<Request>& request, std::span<co
                      model_->config_->model.vocab_size, turn_prompt_length,
                      request->MaxSessionTokens());
   model_executor_->ValidateTurn(policy, options);
+  const bool supports_whole_turn_guidance = backend_capabilities_.supports_guidance ||
+      (backend_capabilities_.supports_greedy_whole_turn_guidance && policy.IsGreedy() &&
+       !options.delimited_guidance && !options.guidance_fast_forward && options.stop_strings.empty());
   if ((!backend_capabilities_.supports_sampling && !policy.IsGreedy()) ||
       (!backend_capabilities_.supports_penalties &&
        (policy.repetition_penalty != 1.0f || policy.no_repeat_ngram_size != 0)) ||
       (!backend_capabilities_.supports_min_generated_tokens && policy.min_generated_tokens != 0) ||
-      (!backend_capabilities_.supports_guidance &&
+      (!supports_whole_turn_guidance &&
        (!options.guidance_type.empty() || !options.guidance_data.empty() || options.delimited_guidance ||
         options.guidance_fast_forward))) {
     throw std::runtime_error("The selected execution backend does not support the requested turn policy.");
@@ -2417,6 +2420,13 @@ void Engine::RunStatic() {
       }
       scheduled_requests.GenerateNextTokens(step_results_);
       model_executor_->OnStepCommitted(scheduled_requests, step_results_);
+      for (size_t i = 0; i < scheduled_requests.size(); ++i) {
+        if (step_results_[i].finish_reason == GenerationFinishReason::Failed) {
+          auto request = scheduled_requests[i];
+          scheduler_->RemoveRequest(request);
+          request->CompleteFailedTurnFromEngine(*this);
+        }
+      }
     } catch (...) {
       MarkUnhealthyAndThrow(
           StepOutcomeKind::FatalExecutionFailure,
@@ -3012,6 +3022,10 @@ void Engine::AppendEventsFromStep(
   const auto finish_turn = [&request, &result](EngineEvent& event) {
     event.flags |= EngineEventFlagTurnFinished;
     event.finish_reason = result.finish_reason;
+    if (result.finish_reason == GenerationFinishReason::Failed) {
+      event.flags |= EngineEventFlagFailed;
+      event.error_code = EngineErrorCode::GuidanceDeadEnd;
+    }
     if (result.finish_reason == GenerationFinishReason::EosToken) {
       event.terminal_token_id = result.forced_eos_token.value_or(result.token);
     }
@@ -3304,6 +3318,9 @@ std::unique_ptr<ConstrainedLogitsProcessor> Engine::CreateTurnGuidance(
   auto params = std::make_shared<GeneratorParams>(*model_);
   params->search.batch_size = 1;
   params->SetGuidance(options.guidance_type, options.guidance_data, options.guidance_fast_forward);
+  if (backend_capabilities_.supports_greedy_whole_turn_guidance && !backend_capabilities_.supports_guidance) {
+    return CreateGreedyGuidanceMatcher(*model_, *params);
+  }
   return CreateGuidanceLogitsProcessor(std::move(params));
 }
 
@@ -3332,7 +3349,8 @@ EngineCapabilities Engine::GetCapabilities() const {
   ValidateOwnerThread();
   return {backend_capabilities_.configured_max_batch_size,
           backend_capabilities_.max_scheduled_tokens,
-          backend_capabilities_.max_request_length};
+          backend_capabilities_.max_request_length,
+          backend_capabilities_.supports_greedy_whole_turn_guidance};
 }
 
 std::optional<PrefixCacheMetrics> Engine::PrefixCacheStats() const {

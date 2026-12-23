@@ -48,6 +48,7 @@ struct BackendCapabilities {
   bool supports_penalties{true};
   bool supports_min_generated_tokens{true};
   bool supports_guidance{true};
+  bool supports_greedy_whole_turn_guidance{};
   bool supports_stop_strings{};
   bool supports_per_turn_seed{};
   bool supports_delimited_guidance{};

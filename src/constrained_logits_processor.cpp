@@ -1003,4 +1003,91 @@ std::unique_ptr<ConstrainedLogitsProcessor> CreateGuidanceLogitsProcessor(
 #endif
 }
 
+std::unique_ptr<ConstrainedLogitsProcessor> CreateGreedyGuidanceMatcher(
+    const Model& model, const GeneratorParams& params) {
+  if (!ValidateGuidanceRequest(params.guidance_type, params.guidance_data)) {
+    return nullptr;
+  }
+#if USE_GUIDANCE
+  // The constraint API's stop result can also mean no legal continuation. The matcher
+  // gives external greedy decoding an explicit accepting-state check before exposing EOS.
+  struct Matcher final : ConstrainedLogitsProcessor {
+    using Cursor = std::unique_ptr<LlgMatcher, decltype(&llg_free_matcher)>;
+    std::shared_ptr<const GuidanceTokenizerAsset> tokenizer;
+    Cursor cursor{nullptr, llg_free_matcher};
+    std::vector<uint32_t> mask;
+    uint32_t eos{};
+
+    std::span<const uint32_t> GetReadyMask() override {
+      std::fill(mask.begin(), mask.end(), 0);
+      if (llg_matcher_compute_mask(cursor.get()) == 0) {
+        const auto* words = llg_matcher_get_mask(cursor.get());
+        const auto count = llg_matcher_get_mask_byte_size(cursor.get()) / sizeof(uint32_t);
+        std::copy_n(words, std::min(count, mask.size()), mask.begin());
+      }
+      if (!llg_matcher_is_accepting(cursor.get())) {
+        mask[eos / 32] &= ~(uint32_t{1} << (eos % 32));
+      }
+      return mask;
+    }
+
+    void CommitTokens(std::span<int32_t> tokens) override {
+      if (tokens.size() != 1) throw std::logic_error("Greedy guidance requires a one-token commit.");
+      const auto token = static_cast<uint32_t>(tokens.front());
+      if (token == eos) {
+        if (!llg_matcher_is_accepting(cursor.get()))
+          throw std::logic_error("Greedy guidance cannot commit EOS before acceptance.");
+        if (llg_matcher_is_stopped(cursor.get())) return;  // Already terminal after the preceding token.
+      }
+      if (llg_matcher_consume_token(cursor.get(), token) != 0) {
+        throw std::logic_error("Greedy guidance could not commit a selected token.");
+      }
+    }
+
+    void Reset() override {
+      if (llg_matcher_reset(cursor.get()) != 0) throw std::logic_error("Could not reset greedy guidance.");
+    }
+    std::unique_ptr<ConstrainedLogitsProcessor> Clone() const override {
+      auto clone = std::make_unique<Matcher>();
+      clone->tokenizer = tokenizer;
+      clone->cursor.reset(llg_clone_matcher(cursor.get()));
+      if (!clone->cursor) throw std::runtime_error("Could not clone greedy guidance.");
+      clone->mask = mask;
+      clone->eos = eos;
+      return clone;
+    }
+    void ProcessLogits(DeviceSpan<float>) override {
+      throw std::logic_error("Greedy guidance requires external token selection.");
+    }
+    bool AllowsOnlyTokens(size_t, std::span<const int>) override {
+      throw std::logic_error("Greedy guidance does not compose constraints.");
+    }
+    std::vector<int32_t> GetFFTokens(size_t) override { return {}; }
+  };
+
+  std::shared_ptr<GuidanceCacheState> cache;
+  {
+    std::lock_guard lock(model.guidance_cache_mutex_);
+    if (!model.guidance_cache_) model.guidance_cache_ = std::make_shared<GuidanceCacheState>();
+    cache = model.guidance_cache_;
+  }
+  auto matcher = std::make_unique<Matcher>();
+  matcher->tokenizer = GetTokenizerAsset(model, params, cache);
+  matcher->eos = static_cast<uint32_t>(params.config.model.eos_token_id.front());
+  matcher->mask.resize((static_cast<size_t>(params.config.model.vocab_size) + 31) / 32);
+  LlgConstraintInit init;
+  llg_constraint_init_set_defaults(&init, matcher->tokenizer->llg_tokenizer.get());
+  const char* type = params.guidance_type == "lark_grammar" ? "lark" : params.guidance_type.c_str();
+  matcher->cursor.reset(llg_new_matcher(&init, type, params.guidance_data.c_str()));
+  if (!matcher->cursor) throw std::runtime_error("Could not create greedy guidance.");
+  if (const char* error = llg_matcher_get_error(matcher->cursor.get())) {
+    throw std::runtime_error("Error creating grammar: " + std::string(error));
+  }
+  return matcher;
+#else
+  static_cast<void>(model);
+  throw std::runtime_error(UnavailableGuidanceBuildMessage(params.guidance_type));
+#endif
+}
+
 }  // namespace Generators

@@ -387,6 +387,11 @@ class ScriptedQwen4Device final : public Qwen4DecodeDevice {
 
   void EnqueueBatchDecode(std::span<const size_t> active_slots) override {
     if (active_slots.empty()) return;
+    if (max_batch_size_ == 1 && active_slots.size() == 1 && active_slots[0] == 0) {
+      if (!decoding_) throw std::logic_error("a cycle was enqueued before decoding began");
+      Enqueue();
+      return;
+    }
     calls.push_back("enqueue_batch:" + std::to_string(active_slots.size()));
     for (size_t s : active_slots) {
       // The real device runs a verify step from the pending token of a slot whose prompt was ingested and handed off.
@@ -421,7 +426,7 @@ class ScriptedQwen4Device final : public Qwen4DecodeDevice {
 
   void AdvanceBatchDecode(std::span<const size_t> active_slots,
                           std::span<const Qwen4CycleRecord> records,
-                          std::span<const uint8_t> want_more,
+                          std::span<const Qwen4DecodeContinuation> continuation,
                           bool defer_next_cycle) override {
     if (inflight_) throw std::logic_error("advance with a cycle still in flight");
     std::vector<size_t> next_slots;
@@ -434,7 +439,7 @@ class ScriptedQwen4Device final : public Qwen4DecodeDevice {
         ledger_ = slot_ledgers_[0];
         pending_ = slot_pending_[0];
       }
-      if (want_more[i] != 0) {
+      if (continuation[i] == Qwen4DecodeContinuation::LookAhead) {
         slot_draft_shared_[s] = !defer_next_cycle;
         next_slots.push_back(s);
       }

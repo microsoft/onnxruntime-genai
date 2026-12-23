@@ -20,6 +20,9 @@
 
 namespace Generators {
 
+inline constexpr int32_t kQwen4GuidanceDeadEnd = -1;
+enum class Qwen4DecodeContinuation : uint8_t { Stop, LookAhead, AwaitCommit };
+
 struct Qwen4PrefixState {
   virtual ~Qwen4PrefixState() = default;
   virtual bool IsResident() const = 0;
@@ -276,11 +279,11 @@ class Qwen4DecodeDevice {
   }
   virtual void AdvanceBatchDecode(std::span<const size_t> active_slots,
                                   std::span<const Qwen4CycleRecord> records,
-                                  std::span<const uint8_t> want_more,
+                                  std::span<const Qwen4DecodeContinuation> continuation,
                                   bool defer_next_cycle = false) {
     (void)defer_next_cycle;
-    if (active_slots.size() == 1 && active_slots[0] == 0 && !records.empty() && !want_more.empty()) {
-      Advance(records[0], want_more[0] != 0);
+    if (active_slots.size() == 1 && active_slots[0] == 0 && !records.empty() && !continuation.empty()) {
+      Advance(records[0], continuation[0] == Qwen4DecodeContinuation::LookAhead);
       return;
     }
     throw std::logic_error("Single-slot device does not implement AdvanceBatchDecode for multiple slots.");
