@@ -62,6 +62,7 @@ DeviceInterface* AppendExecutionProvider(OrtSessionOptions& session_options,
   // NPU memory. Without such an NPU, RyzenAI mode keeps the path every Vitis AI session took before: the EP on the CPU
   // device, through the plugin if it is registered, otherwise the built-in provider.
   const bool ryzenai_mode = IsRyzenAIMode(provider_options);
+  bool set_up = false;  // RyzenAI mode appended the EP on a Vitis AI NPU.
   DeviceInterface* device = nullptr;
   if (ryzenai_mode) {
     if (g_log.enabled)
@@ -70,16 +71,21 @@ DeviceInterface* AppendExecutionProvider(OrtSessionOptions& session_options,
     if (auto lifetime = vitisai->SetupProvider(session_options, provider_options)) {
       // The sessions these options create use the EP library: their owner keeps the handle while they live.
       provider_lifetimes.push_back(std::move(lifetime));
-      device = vitisai;
+      set_up = true;
+      // A decoder pipeline keeps the CPU as its primary device, as before the VitisAI device: GenAI's pipeline code
+      // shares the managed inputs and outputs with the stages only from the CPU, QNN or CUDA device. Its sessions in
+      // RyzenAI mode still run the EP on the NPU.
+      if (config.model.decoder.pipeline.empty())
+        device = vitisai;
     }
     if (g_log.enabled)
-      Log("info", device ? "VitisAI: RyzenAI mode is set up on the Vitis AI NPU"
+      Log("info", set_up ? "VitisAI: RyzenAI mode is set up on the Vitis AI NPU"
                          : "VitisAI: RyzenAI mode found no Vitis AI NPU device");
   }
 
   // VitisAI does not have a device type specific allocator, so we use CPU
   // as the device type.
-  if (!device && !AppendExecutionProviderV2(session_options, provider_options,
+  if (!set_up && !AppendExecutionProviderV2(session_options, provider_options,
                                             DeviceType::CPU, "VitisAIExecutionProvider")) {
     try {
       AppendExecutionProviderV1(session_options, provider_options);

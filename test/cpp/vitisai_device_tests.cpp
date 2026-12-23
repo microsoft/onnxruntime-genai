@@ -47,13 +47,14 @@ bool RegisterEpLibrary() {
   return true;
 }
 
-// The greedy tokens of a short generation from a fixed prompt.
-std::vector<int32_t> Generate(const OgaModel& model) {
+// The greedy tokens of a short generation from a fixed prompt, up to max_length = the prompt's length + extra_length. A
+// model that pads its prompt, such as a pipeline that slides a window over input_ids, needs more than the default.
+std::vector<int32_t> Generate(const OgaModel& model, int extra_length = 8) {
   auto tokenizer = OgaTokenizer::Create(model);
   auto sequences = OgaSequences::Create();
   tokenizer->Encode("What is 2+2? Answer in one short sentence.", *sequences);
   auto params = OgaGeneratorParams::Create(model);
-  params->SetSearchOption("max_length", static_cast<double>(sequences->SequenceCount(0) + 8));
+  params->SetSearchOption("max_length", static_cast<double>(sequences->SequenceCount(0) + extra_length));
   params->SetSearchOptionBool("do_sample", false);
   auto generator = OgaGenerator::Create(model, *params);
   generator->AppendTokenSequences(*sequences);
@@ -335,6 +336,37 @@ TEST(VitisAIDeviceTests, UnregisterWhilePipelineModelLoadedIsRefused) {
   const auto error = TryUnregisterEpLibrary();
   ASSERT_NE(error, "") << "Unregistering succeeded while a model with RyzenAI-mode pipeline stages was loaded";
   EXPECT_NE(error.find("still in use"), std::string::npos) << error;
+
+  model.reset();
+  EXPECT_EQ(TryUnregisterEpLibrary(), "");
+  OgaShutdown();
+}
+
+// A decoder pipeline whose primary session options also run the Vitis AI EP in RyzenAI mode keeps the CPU as its primary
+// device, as before the VitisAI device: GenAI's pipeline code shares the managed inputs and outputs with the stages only
+// from the CPU, QNN or CUDA device. It generates the same tokens as with RyzenAI mode on its stages only, and
+// unregistering is refused while it is loaded.
+TEST(VitisAIDeviceTests, PipelineWithRyzenAIModePrimaryOptionsGenerates) {
+  const auto model_path = EnvOrEmpty("ORT_GENAI_VITISAI_TEST_PIPELINE_MODEL_PATH");
+  if (model_path.empty() || !RegisterEpLibrary())
+    GTEST_SKIP() << "Set ORT_GENAI_VITISAI_EP_LIBRARY and ORT_GENAI_VITISAI_TEST_PIPELINE_MODEL_PATH";
+
+  // The test pipeline pads its prompt to the 64-token window it slides over input_ids.
+  constexpr int extra_length = 64;
+  std::vector<int32_t> stages_only;
+  {
+    auto model = OgaModel::Create(model_path.c_str());
+    ASSERT_STREQ(model->GetDeviceType(), "CPU");
+    stages_only = Generate(*model, extra_length);
+  }
+
+  auto config = OgaConfig::Create(model_path.c_str());
+  config->SetProviderOption("VitisAI", "enable_rmm", "1");
+  auto model = OgaModel::Create(*config);
+  EXPECT_STREQ(model->GetDeviceType(), "CPU");
+  EXPECT_EQ(Generate(*model, extra_length), stages_only);
+  const auto error = TryUnregisterEpLibrary();
+  EXPECT_NE(error.find("still in use"), std::string::npos) << "Unregistering while loaded gave: \"" << error << '"';
 
   model.reset();
   EXPECT_EQ(TryUnregisterEpLibrary(), "");

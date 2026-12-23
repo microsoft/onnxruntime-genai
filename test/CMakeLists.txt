@@ -162,7 +162,8 @@ foreach(vitisai_device_test LaterLoadOnAnotherNpuIsRejected LoadRetriesFindingTh
                             MarianRejectsCpuEncoderWithRyzenAIModeDecoder UnregisterAfterModelDestroyed
                             UnregisterAfterFailedLoad UnregisterWhileModelLoadedIsRefused
                             UnregisterDuringSetupIsRefused UnregisterBeforeSetupFailsTheLoad
-                            UnregisterWhilePipelineModelLoadedIsRefused UnregisterNotBlockedByClearedProvider)
+                            UnregisterWhilePipelineModelLoadedIsRefused PipelineWithRyzenAIModePrimaryOptionsGenerates
+                            UnregisterNotBlockedByClearedProvider)
   add_test(NAME VitisAIDeviceTests.${vitisai_device_test}
            COMMAND unit_tests --gtest_filter=VitisAIDeviceTests.${vitisai_device_test})
 endforeach()
