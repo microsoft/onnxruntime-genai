@@ -615,7 +615,8 @@ PYBIND11_MODULE(onnxruntime_genai, m) {
 
   pybind11::class_<OgaKvBuffer>(m, "KvBuffer",
                                 "Transfer one text request from prefill to decode. Capacity is in tokens. "
-                                "Requires a full-length KV cache with past_present_share_buffer=True.")
+                                "Requires standard CPU or AMDGPU decoding, batch size 1, one beam, no guidance "
+                                "and a full-length KV cache with past_present_share_buffer=True.")
       .def(pybind11::init([](const OgaModel& model, size_t capacity) { return OgaKvBuffer::Create(model, capacity); }),
            pybind11::arg("model"), pybind11::arg("capacity"))
       .def_static("size", &OgaKvBuffer::Size, pybind11::arg("model"), pybind11::arg("capacity"),
@@ -628,7 +629,9 @@ PYBIND11_MODULE(onnxruntime_genai, m) {
           },
           pybind11::arg("model"), pybind11::arg("capacity"), pybind11::arg("host_ptr"), pybind11::arg("device_ptr") = 0,
           pybind11::arg("nbytes"),
-          "Wrap caller-owned memory. Keep it mapped while in use and finish export before importing. "
+          "Wrap trusted, 8-byte aligned caller memory. Zero a new allocation before first use. "
+          "Keep it mapped for all users and serialize access across processes from prefill through "
+          "export, import and in-place decode. Header checks do not prevent concurrent writes. "
           "If the host and device addresses match, omit device_ptr and pass nbytes by keyword.");
 
   pybind11::class_<PyGeneratorParams>(m, "GeneratorParams")

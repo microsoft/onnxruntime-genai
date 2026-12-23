@@ -624,7 +624,9 @@ struct OgaKvBuffer : OgaAbstract {
     return std::unique_ptr<OgaKvBuffer>(p);
   }
 
-  // Borrow the allocation. Keep it mapped until all generators and parameters using it have been released.
+  // Borrow trusted, 8-byte aligned memory. Zero a new allocation before first use.
+  // Keep it mapped for all users and serialize access across processes through in-place decode.
+  // See OgaCreateKvBufferFromMemory for the full lifetime and synchronization contract.
   static std::unique_ptr<OgaKvBuffer> Create(const OgaModel& model, size_t capacity, void* host, void* device,
                                              size_t bytes) {
     OgaKvBuffer* p;

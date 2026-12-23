@@ -890,8 +890,9 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaGenerator_SnapshotState(OgaGenerator* gene
 /**
  * \brief Returns the bytes needed to transfer one request from prefill to decode.
  *        The buffer holds KV rows, any convolution and recurrent state, tokens and pending logits.
- *        Handoff requires a full-length shared past/present cache (past_present_share_buffer=true).
- *        Sliding-window caches and non-text requests are not supported.
+ *        Requires standard text decoding on CPU or AMDGPU, batch size 1, one beam, no guidance,
+ *        and a full-length shared past/present cache (past_present_share_buffer=true).
+ *        Windowed inputs, windowed state, sliding-window KV and indexer caches are unsupported.
  * \param[in] model The model that determines the layout.
  * \param[in] capacity Maximum sequence length in tokens, including generated tokens for in-place decode.
  * \param[out] out Required allocation size in bytes.
@@ -909,14 +910,16 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaModel_GetKvBufferSize(const OgaModel* mode
 OGA_EXPORT OgaResult* OGA_API_CALL OgaCreateKvBuffer(const OgaModel* model, size_t capacity, OgaKvBuffer** out);
 
 /**
- * \brief Wraps caller-owned memory without copying it. Keep the allocation and device mapping valid
- *        until all buffers, parameters and generators using them have been released.
- *        For cross-process handoff, register the mapping in each process and synchronize access:
- *        finish export before import and do not overwrite the buffer during in-place decode.
+ * \brief Wraps trusted caller-owned memory without copying it. Zero-initialize a new allocation
+ *        before first use. An existing allocation must contain a compatible buffer.
+ *        Register the mapping in each process and keep it valid until all buffers, parameters and
+ *        generators using it have been released. The caller must serialize access across all
+ *        handles and processes, from the start of prefill through export, import and in-place decode.
+ *        Header checks do not protect against concurrent writes or untrusted peers.
  * \param[in] model The local model. Both processes must use the same model and layout.
  * \param[in] capacity Maximum sequence length in tokens. Use the same value in both processes.
- * \param[in] host_ptr The memory's host address.
- * \param[in] device_ptr The memory's device address; NULL when it equals host_ptr.
+ * \param[in] host_ptr The memory's 8-byte aligned host address.
+ * \param[in] device_ptr The memory's 8-byte aligned device address; NULL on CPU or when it equals host_ptr.
  * \param[in] bytes Allocation size, at least the value returned by OgaModel_GetKvBufferSize.
  * \param[out] out Buffer handle. Release it with OgaDestroyKvBuffer.
  * \return NULL on success, otherwise an error result.

@@ -11,6 +11,7 @@
 #include "models/io/recurrent_state.h"
 #include "models/kv_mirror.h"
 
+#include <algorithm>
 #include <cstring>
 
 namespace Generators {
@@ -19,9 +20,11 @@ namespace {
 // Priming a fresh decoder writes position zero in every KV head. If it shares
 // the exported allocation, restore those rows even when AppendTokens throws.
 struct ScopedFirstTokenBackup {
-  ScopedFirstTokenBackup(const State& state, KvBuffer& buffer, const std::vector<KvMirrorSource>& sources) {
+  ScopedFirstTokenBackup(const State& state, KvBuffer& buffer, const std::vector<KvMirrorSource>& sources, size_t length) {
     // Two KvBuffer wrappers can refer to the same allocation.
     if (!state.kv_buffer_ || state.kv_buffer_->Host() != buffer.Host()) return;
+    buffer_ = &buffer;
+    length_ = length;
     for (const auto& source : sources) {
       if (source.kind == KvBufferRegion::Kind::State) continue;
       const auto range = KvMirrorRangeFor(source, buffer.Capacity(), 0, 1);
@@ -35,9 +38,12 @@ struct ScopedFirstTokenBackup {
 
   ~ScopedFirstTokenBackup() {
     for (const auto& [row, bytes] : rows_) std::memcpy(row, bytes.data(), bytes.size());
+    if (buffer_) buffer_->SetExported(length_);  // Priming invalidated the saved prefix.
   }
 
  private:
+  KvBuffer* buffer_{};
+  size_t length_{};
   std::vector<std::pair<uint8_t*, std::vector<uint8_t>>> rows_;
 };
 
@@ -59,13 +65,17 @@ void Generator::ValidateKvHandoff(const KvBuffer& buffer, const char* operation)
 }
 
 void Generator::SetKvMirror(std::shared_ptr<KvBuffer> buffer) {
-  if (buffer) ValidateKvHandoff(*buffer, "SetKvMirror");
+  if (buffer) {
+    ValidateKvHandoff(*buffer, "SetKvMirror");
+    if (state_->kv_buffer_ && state_->kv_buffer_->Host() == buffer->Host())
+      throw std::runtime_error("SetKvMirror: cannot mirror a cache into its own backing buffer");
+  }
   state_->SetKvMirror(std::move(buffer));
 }
 
 void Generator::ExportStateToKvBuffer(KvBuffer& buffer) {
   ValidateKvHandoff(buffer, "ExportStateToKvBuffer");
-  if (!computed_logits_)
+  if (!computed_logits_ || search_->GetSequenceLength() == 0)
     throw std::runtime_error("ExportStateToKvBuffer needs pending logits: call it after AppendTokens");
   const size_t length = static_cast<size_t>(search_->GetSequenceLength());
   if (length > buffer.Capacity())
@@ -91,17 +101,17 @@ void Generator::ExportStateToKvBuffer(KvBuffer& buffer) {
       handoff.recurrent->CollectKvMirrorSources(to_copy);
   } else {
     to_copy = handoff.CollectSources();
-    buffer.ValidateSources(to_copy);
+    buffer.ValidateSources(to_copy, length);
   }
 
   // Publish the token and logit counts only after all copies succeed.
-  buffer.SetExported(0, 0);
+  buffer.BeginWrite();
   if (!to_copy.empty()) CopyKvRows(buffer, to_copy, length, KvCopyDirection::ToBuffer);
   auto tokens = search_->GetSequence(0).CopyDeviceToCpu();
   std::memcpy(buffer.Tokens(), tokens.data(), length * sizeof(int32_t));
   auto logits_cpu = logits.CopyDeviceToCpu();
   std::memcpy(buffer.Logits(), logits_cpu.data(), logits_cpu.size() * sizeof(float));
-  buffer.SetExported(length, logits_cpu.size());
+  buffer.SetExported(length);
 }
 
 void Generator::ImportStateFromKvBuffer(KvBuffer& buffer) {
@@ -111,35 +121,39 @@ void Generator::ImportStateFromKvBuffer(KvBuffer& buffer) {
     throw std::runtime_error("ImportStateFromKvBuffer: disable the active KV mirror before replacing the request");
   const size_t length = buffer.ExportedTokens();
   if (length == 0) throw std::runtime_error("ImportStateFromKvBuffer: the buffer holds no exported state");
-  const size_t vocab = buffer.ExportedLogits();
-  if (length > buffer.Capacity() || vocab != buffer.LogitsCapacity())
-    throw std::runtime_error("ImportStateFromKvBuffer: invalid exported token or logit count");
+  const size_t vocab = buffer.LogitsCapacity();
   if (length > static_cast<size_t>(state_->params_->search.max_length))
     throw std::runtime_error("ImportStateFromKvBuffer: " + std::to_string(length) + " tokens exceed max_length " +
                              std::to_string(state_->params_->search.max_length));
   // Check cache support and layout before priming or replacing a running request.
   const auto handoff = state_->GetKvHandoff();
   auto sources = handoff.CollectSources();
-  buffer.ValidateSources(sources);
-  const int32_t* tokens = buffer.Tokens();
+  buffer.ValidateSources(sources, length);
+
+  // Prime and restore search from the same private copy of the prompt.
+  auto tokens_device = AllocateInputIdsOnDevice(cpu_span<const int32_t>{buffer.Tokens(), length});
+  const auto tokens = tokens_device.CpuSpan();
+  if (std::any_of(tokens.begin(), tokens.end(), [vocab](int32_t id) { return id < 0 || static_cast<size_t>(id) >= vocab; }))
+    throw std::runtime_error("ImportStateFromKvBuffer: token outside the model vocabulary");
+  auto logits = state_->params_->p_device->Allocate<float>(vocab);
+  std::memcpy(logits.CpuSpan().data(), buffer.Logits(), vocab * sizeof(float));
+  logits.CopyCpuToDevice();
 
   // Initialize a fresh decoder's inputs, position IDs and masks before replacing the request.
   if (search_->GetSequenceLength() == 0) {
-    ScopedFirstTokenBackup backup(*state_, buffer, sources);
-    AppendTokens(cpu_span<const int32_t>{tokens, 1});
+    ScopedFirstTokenBackup backup(*state_, buffer, sources, length);
+    AppendTokens(cpu_span<const int32_t>{tokens.data(), 1});
     sources = handoff.CollectSources();  // The forward pass may have swapped recurrent state buffers.
+    buffer.ValidateSources(sources, length);
   }
 
+  if (state_->kv_buffer_ && state_->kv_buffer_->Host() != buffer.Host()) state_->kv_buffer_->BeginWrite();
   search_->RewindTo(0);
-  auto tokens_device = AllocateInputIdsOnDevice(cpu_span<const int32_t>{tokens, length});
   search_->AppendTokens(tokens_device);
   handoff.PrepareImport(tokens_device);
 
   CopyKvRows(buffer, sources, length, KvCopyDirection::FromBuffer);
 
-  auto logits = state_->params_->p_device->Allocate<float>(vocab);
-  std::memcpy(logits.CpuSpan().data(), buffer.Logits(), vocab * sizeof(float));
-  logits.CopyCpuToDevice();
   SetLogits(logits);
   rope_cache_length_ = static_cast<int>(length);
   strategy_->Reset();

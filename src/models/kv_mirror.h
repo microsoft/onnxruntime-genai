@@ -43,14 +43,16 @@ struct KvBufferRegion {
   size_t bytes;
 };
 
-// Each KV head has `capacity` rows. A state tensor is a single row.
+// Use the live tensor's shape: a private cache can have a different pitch from the buffer.
 struct KvMirrorSource {
+  KvMirrorSource(const std::string& name, OrtValue* value, KvBufferRegion::Kind kind);
+
   std::string name;  // Same key as KvBufferRegion::name
   OrtValue* value;   // KV addresses are stable; state buffers can swap on each forward pass.
   KvBufferRegion::Kind kind;
-  size_t heads;      // KV heads (1 for state)
-  size_t capacity;   // Rows per head in this tensor (1 for state)
-  size_t row_bytes;  // Bytes per row
+  ONNXTensorElementDataType type;
+  std::vector<int64_t> shape;
+  size_t row_bytes;  // A state tensor is a single row.
 };
 
 struct KvBuffer : std::enable_shared_from_this<KvBuffer>, ExternalRefCounted<KvBuffer> {
@@ -68,7 +70,7 @@ struct KvBuffer : std::enable_shared_from_this<KvBuffer>, ExternalRefCounted<KvB
   KvBuffer& operator=(const KvBuffer&) = delete;
 
   const KvBufferRegion& Region(const std::string& name) const;
-  void ValidateSources(const std::vector<KvMirrorSource>& sources) const;
+  void ValidateSources(const std::vector<KvMirrorSource>& sources, size_t length) const;
 
   // Tensor over a region, for the decode generator.
   std::unique_ptr<OrtValue> WrapRegion(const std::string& name, std::span<const int64_t> shape,
@@ -84,13 +86,13 @@ struct KvBuffer : std::enable_shared_from_this<KvBuffer>, ExternalRefCounted<KvB
   int32_t* Tokens() const { return reinterpret_cast<int32_t*>(host_ + tokens_offset_); }
   float* Logits() const { return reinterpret_cast<float*>(host_ + logits_offset_); }
   size_t LogitsCapacity() const { return logits_capacity_; }
+  // Validate one header snapshot. A nonempty export always contains exactly LogitsCapacity() logits.
   size_t ExportedTokens() const;
-  size_t ExportedLogits() const;
-  void SetExported(size_t tokens, size_t logits);
+  void BeginWrite(size_t first_row = 0);
+  void SetExported(size_t tokens);
 
  private:
   void Plan();
-  void InitHeader();
 
   std::shared_ptr<const Model> model_;
   size_t capacity_;

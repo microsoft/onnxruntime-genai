@@ -690,6 +690,12 @@ Generator::Generator(const Model& model, const GeneratorParams& params)
   InitializePhi3RopeThreshold(params);
   InitializeSamplingMethod(params);
   strategy_ = MakeDecodingStrategy(*this);
+  if (params.kv_buffer) {
+    ValidateKvHandoff(*params.kv_buffer, "SetKvBuffer");
+    if (static_cast<size_t>(params.search.max_length) != params.kv_buffer->Capacity())
+      throw std::runtime_error("SetKvBuffer: max_length must equal the buffer capacity");
+    params.kv_buffer->ValidateSources(state_->GetKvHandoff().CollectSources(), params.search.max_length);
+  }
   LogGeneratorCreate(params);
 }
 

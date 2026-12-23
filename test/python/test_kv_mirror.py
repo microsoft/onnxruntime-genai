@@ -10,6 +10,7 @@ Run `pytest test_kv_mirror.py` on CPU or set OGA_TEST_KV_MIRROR_PROVIDER=AMDGPU.
 
 import json
 import os
+import struct
 
 import numpy as np
 import onnxruntime_genai as og
@@ -28,7 +29,7 @@ CAPACITY = 64
 CHUNK = 4
 
 
-def _build_model(path, present_length="max_seq"):
+def _build_model(path, present_length="max_seq", kv_heads=KV_HEADS):
     rng = np.random.default_rng(0)
 
     def weight(name, *shape):
@@ -40,8 +41,8 @@ def _build_model(path, present_length="max_seq"):
     inits = [
         weight("embed", VOCAB, HIDDEN),
         weight("wq", HIDDEN, HEADS * HEAD_SIZE),
-        weight("wk", HIDDEN, KV_HEADS * HEAD_SIZE),
-        weight("wv", HIDDEN, KV_HEADS * HEAD_SIZE),
+        weight("wk", HIDDEN, kv_heads * HEAD_SIZE),
+        weight("wv", HIDDEN, kv_heads * HEAD_SIZE),
         weight("wo", HIDDEN, VOCAB),
         const("axis1", [1]),
         const("one", [1]),
@@ -68,7 +69,7 @@ def _build_model(path, present_length="max_seq"):
             ["attn", "present.0.key", "present.0.value"],
             domain="com.microsoft",
             num_heads=HEADS,
-            kv_num_heads=KV_HEADS,
+            kv_num_heads=kv_heads,
         ),
         # Layer 1 state: decays by half per run and accumulates this run's tokens.
         helper.make_node("ReduceSum", ["emb", "axis1"], ["emb_sum"], keepdims=0),
@@ -86,8 +87,8 @@ def _build_model(path, present_length="max_seq"):
         helper.make_node("Add", ["h1", "conv_row"], ["h2"]),
         helper.make_node("MatMul", ["h2", "wo"], ["logits"]),
     ]
-    kv_shape = ["batch", KV_HEADS, "max_seq", HEAD_SIZE]
-    present_shape = ["batch", KV_HEADS, present_length, HEAD_SIZE]
+    kv_shape = ["batch", kv_heads, "max_seq", HEAD_SIZE]
+    present_shape = ["batch", kv_heads, present_length, HEAD_SIZE]
     inputs = [
         helper.make_tensor_value_info("input_ids", TensorProto.INT64, ["batch", "seq"]),
         helper.make_tensor_value_info("attention_mask", TensorProto.INT64, ["batch", "total"]),
@@ -123,7 +124,7 @@ def _build_model(path, present_length="max_seq"):
                 "head_size": HEAD_SIZE,
                 "hidden_size": HIDDEN,
                 "num_attention_heads": HEADS,
-                "num_key_value_heads": KV_HEADS,
+                "num_key_value_heads": kv_heads,
                 "num_hidden_layers": 2,
                 "inputs": {
                     "input_ids": "input_ids",
@@ -248,6 +249,165 @@ def test_two_wrappers_share_the_same_export(model):
     # Priming must preserve the first row even though the two Python handles are different.
     decode.import_state_from_kv_buffer(buffer=exported)
     _assert_same(_decode(decode, DECODE_STEPS), _reference(model))
+
+
+@pytest.mark.skipif(PROVIDER not in ("", "CPU"), reason="NumPy memory is not registered with the GPU")
+def test_external_header_is_revalidated_before_replacing_request(model):
+    nbytes = og.KvBuffer.size(model, CAPACITY)
+    storage = np.zeros(nbytes, dtype=np.uint8)
+    buffer = og.KvBuffer.from_memory(model, CAPACITY, storage.ctypes.data, nbytes=nbytes)
+    _prefill(model, buffer)
+    decode = _generator(model)
+    prior = [8] * CHUNK
+    decode.append_tokens(prior)
+    logits = decode.get_logits().copy()
+
+    # Simulate a mapping being reused between calls, not concurrent access to the payload.
+    header = struct.Struct("=8sIIQQQQ")
+    original = header.unpack_from(storage)
+    for field, value in ((0, b"badmagic"), (1, 0), (2, 1), (3, CAPACITY + 1), (4, 0), (5, 2**64 - 1), (6, VOCAB - 1)):
+        changed = list(original)
+        changed[field] = value
+        header.pack_into(storage, 0, *changed)
+        with pytest.raises(RuntimeError, match="invalid header|invalid exported"):
+            decode.import_state_from_kv_buffer(buffer)
+        with pytest.raises(RuntimeError, match="invalid header|invalid exported"):
+            og.KvBuffer.from_memory(model, CAPACITY, storage.ctypes.data, nbytes=nbytes)
+        assert header.unpack_from(storage) == tuple(changed)
+        np.testing.assert_array_equal(decode.get_sequence(0), prior)
+        np.testing.assert_array_equal(decode.get_logits(), logits)
+
+    header.pack_into(storage, 0, *original)
+    prompt = np.asarray(PROMPT, dtype=np.int32)
+    offset = storage.tobytes().index(prompt.tobytes())
+    saved_tokens = np.frombuffer(storage, dtype=np.int32, count=len(PROMPT), offset=offset)
+    saved_tokens[-1] = VOCAB
+    with pytest.raises(RuntimeError, match="vocabulary"):
+        decode.import_state_from_kv_buffer(buffer)
+    np.testing.assert_array_equal(decode.get_sequence(0), prior)
+    np.testing.assert_array_equal(decode.get_logits(), logits)
+    saved_tokens[:] = prompt
+    decode.import_state_from_kv_buffer(buffer)
+    _assert_same(_decode(decode, DECODE_STEPS), _reference(model))
+
+
+@pytest.mark.skipif(PROVIDER not in ("", "CPU"), reason="NumPy memory is not registered with the GPU")
+def test_external_storage_checks(model):
+    nbytes = og.KvBuffer.size(model, CAPACITY)
+    storage = np.zeros(nbytes + 1, dtype=np.uint8)
+    with pytest.raises(RuntimeError, match="memory holds"):
+        og.KvBuffer.from_memory(model, CAPACITY, storage.ctypes.data, nbytes=nbytes - 1)
+    with pytest.raises(RuntimeError, match="aligned"):
+        og.KvBuffer.from_memory(model, CAPACITY, storage.ctypes.data + 1, nbytes=nbytes)
+    with pytest.raises(RuntimeError, match="same host and device"):
+        og.KvBuffer.from_memory(model, CAPACITY, storage.ctypes.data, storage.ctypes.data + 8, nbytes)
+
+
+@pytest.mark.parametrize("capacity", [0, 2**31])
+def test_capacity_must_fit_sequence_length(model, capacity):
+    with pytest.raises(RuntimeError, match="capacity"):
+        og.KvBuffer.size(model, capacity)
+
+
+def test_import_checks_decoder_capacity_before_priming(model):
+    buffer = og.KvBuffer(model, CAPACITY)
+    _prefill(model, buffer)
+    decode = _generator(model, max_length=CHUNK)
+    with pytest.raises(RuntimeError, match="exceed max_length"):
+        decode.import_state_from_kv_buffer(buffer)
+    assert decode.token_count() == 0
+
+
+def test_speculative_decode_rejected_before_import_or_adoption(model):
+    params = og.GeneratorParams(model)
+    params.set_speculative_options(ngram_size=3)
+    buffer = og.KvBuffer(model, CAPACITY)
+    decode = og.Generator(model, params)
+    with pytest.raises(RuntimeError, match="standard decoding only"):
+        decode.import_state_from_kv_buffer(buffer)
+    assert decode.token_count() == 0
+    params.set_kv_buffer(buffer)
+    with pytest.raises(RuntimeError, match="standard decoding only"):
+        og.Generator(model, params)
+
+
+@pytest.mark.skipif(PROVIDER not in ("", "CPU"), reason="Windowed input IDs require CPU or QNN")
+def test_windowed_positions_rejected_before_priming(tmp_path):
+    _build_model(tmp_path)
+    config_path = tmp_path / "genai_config.json"
+    config = json.loads(config_path.read_text())
+    config["model"]["decoder"]["sliding_window"] = {
+        "window_size": CHUNK,
+        "slide_inputs": True,
+        "slide_key_value_cache": False,
+    }
+    config_path.write_text(json.dumps(config))
+    model = _load_model(tmp_path)
+    decode = _generator(model)
+    with pytest.raises(RuntimeError, match="windowed position inputs"):
+        decode.import_state_from_kv_buffer(og.KvBuffer(model, CAPACITY))
+    assert decode.token_count() == 0
+
+
+@pytest.mark.parametrize("layout", ["indexer", "windowed state"])
+def test_unsupported_state_layouts(tmp_path, layout):
+    _build_model(tmp_path)
+    graph_path = tmp_path / "model.onnx"
+    model = onnx.load(graph_path)
+    if layout == "indexer":
+        model.graph.input.append(helper.make_tensor_value_info("past.0.indexer", TensorProto.FLOAT, ["batch", 4]))
+        config_path = tmp_path / "genai_config.json"
+        config = json.loads(config_path.read_text())
+        config["model"]["decoder"]["inputs"]["past_indexer_names"] = "past.%d.indexer"
+        config_path.write_text(json.dumps(config))
+    else:
+        for tensor in [*model.graph.input, *model.graph.output]:
+            if tensor.name.endswith((".conv_state", ".recurrent_state")):
+                tensor.type.tensor_type.shape.dim.insert(0, onnx.TensorShapeProto.Dimension(dim_value=1))
+    onnx.save(model, graph_path)
+    with pytest.raises(RuntimeError, match=layout):
+        og.KvBuffer.size(_load_model(tmp_path), CAPACITY)
+
+
+@pytest.mark.parametrize("mirror", [False, True])
+def test_multi_head_copy_with_different_cache_pitches(tmp_path, mirror):
+    _build_model(tmp_path, kv_heads=2)
+    model = _load_model(tmp_path)
+    buffer = og.KvBuffer(model, len(PROMPT))
+    _prefill(model, buffer, mirror)
+    decode = _generator(model, max_length=CAPACITY // 2)
+    decode.import_state_from_kv_buffer(buffer)
+    _assert_same(_decode(decode, DECODE_STEPS), _reference(model))
+
+
+@pytest.mark.parametrize("adopt", [False, True])
+def test_replacing_rows_invalidates_old_export(model, adopt):
+    buffer = og.KvBuffer(model, CAPACITY)
+    _prefill(model, buffer)
+    writer = _generator(model, buffer if adopt else None)
+    if not adopt:
+        writer.set_kv_mirror(buffer)
+    writer.append_tokens([8] * CHUNK)
+    reader = _generator(model)
+    with pytest.raises(RuntimeError, match="no exported state"):
+        reader.import_state_from_kv_buffer(buffer)
+    writer.export_state_to_kv_buffer(buffer)
+    reader.import_state_from_kv_buffer(buffer)
+    _assert_same(_decode(reader, DECODE_STEPS), _decode(writer, DECODE_STEPS))
+
+
+def test_adopted_cache_rejects_self_mirror_and_preserves_export(model):
+    buffer = og.KvBuffer(model, CAPACITY)
+    _prefill(model, buffer)
+    decode = _generator(model, buffer)
+    with pytest.raises(RuntimeError, match="own backing buffer"):
+        decode.set_kv_mirror(buffer)
+    decode.import_state_from_kv_buffer(buffer)
+    _decode(decode, 3)
+    # Priming and appending after the prompt must both preserve the exported prefix.
+    reader = _generator(model)
+    reader.import_state_from_kv_buffer(buffer)
+    _assert_same(_decode(reader, DECODE_STEPS), _reference(model))
 
 
 def test_adopted_decode_matches_reference(model):
