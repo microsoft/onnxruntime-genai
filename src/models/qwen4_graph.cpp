@@ -3864,6 +3864,7 @@ void Qwen4GraphEngine::RestorePrefix(const Qwen4PrefixState& state, std::span<co
 
 void Qwen4GraphEngine::Reset() {
   SyncStream();
+  drafted_ahead_ = false;
   tree_inflight_ = false;
   tree_path_.clear();
   if (tree_profile_ && tree_steps_ > 0) {
@@ -5094,7 +5095,7 @@ void Qwen4GraphEngine::Draft(const uint8_t* features, size_t rows, size_t positi
 }
 
 void Qwen4GraphEngine::DraftSlot(int slot, const uint8_t* features, size_t rows, size_t position,
-                                 int32_t anchor, bool propose) {
+                                 int32_t anchor, bool propose, bool ahead) {
   if (!features || rows == 0) throw std::runtime_error("DFlash experiment requires committed feature rows");
   if (!plane_.dflash_select) SyncStream();
   const int64_t shape[2] = {int64_t(rows), int64_t(dflash_width_)};
@@ -5109,6 +5110,20 @@ void Qwen4GraphEngine::DraftSlot(int slot, const uint8_t* features, size_t rows,
   feed.anchor_token = anchor;
   feed.draft_eligible = true;
   feed.wants_drafts = propose;
+  const std::function<void(int32_t*, std::span<const int32_t>)> select_inputs =
+      [this, slot, rows](int32_t* destination, std::span<const int32_t> templates) {
+        const size_t bytes = templates.size_bytes();
+        constexpr size_t kBufferBytes = size_t{32} << 10;
+        if (bytes > kBufferBytes) throw std::logic_error("DFlash draft input templates exceed their buffer");
+        if (!draft_inputs_.data()) draft_inputs_ = PlaneHostBuffer(plane_, kDraftInputBuffers * kBufferBytes);
+        auto* buffer = reinterpret_cast<uint8_t*>(draft_inputs_.data()) + draft_input_index_ * kBufferBytes;
+        draft_input_index_ = (draft_input_index_ + 1) % kDraftInputBuffers;
+        std::memcpy(buffer, templates.data(), bytes);
+        plane_.Check(plane_.select_draft_inputs(stream_, destination, buffer, static_cast<int>(templates.size() / rows),
+                                                static_cast<int>(rows), ctl_slot(slot)),
+                     "select the draft inputs on the device");
+      };
+  if (ahead) feed.select_inputs = &select_inputs;
   std::vector<std::vector<int32_t>> drafts;
   if (!dflash_->Propose(auxiliary, {&feed, 1}, drafts, nullptr, nullptr, plane_.dflash_select != nullptr))
     throw std::runtime_error("DFlash experiment could not ingest the committed target features");
@@ -5122,7 +5137,7 @@ void Qwen4GraphEngine::DraftSlot(int slot, const uint8_t* features, size_t rows,
           packed_req = -((static_cast<int64_t>(active_rows_rule_mode_ & 0x7) << 28) |
                          (static_cast<int64_t>(active_rows_cost_milli_ & 0xFFF) << 16) |
                          static_cast<int64_t>((active_rows_floor_ << 8) | (active_verify_rows_ & 0xFF)));
-          stage_host_[16] = 0;
+          if (!ahead) stage_host_[16] = 0;  // the cycle in flight still delivers its row count there
           active_rows_inflight_ = true;
         } else if (slot == 0 && active_rows_inflight_) {
           packed_req = 1;
@@ -5165,7 +5180,26 @@ void Qwen4GraphEngine::DraftSlot(int slot, const uint8_t* features, size_t rows,
   }
 }
 
+void Qwen4GraphEngine::DraftAhead() {
+  drafted_ahead_ = false;
+  static const bool enabled = [] {
+    bool value = true;
+    GetQwen4Env("DRAFT_AHEAD", value);
+    return value;
+  }();
+  // The row margin feeds the result of a cycle back into the selection of the next one, which the host does.
+  if (!enabled || !plane_.select_draft_inputs || !plane_.dflash_select_req || !dflash_->CanProposeAhead() ||
+      max_batch_ != 1 || token_samplers_[0] || force_reject_ || run_hints_.InWarmup() || active_rows_margin_ > 0 ||
+      ledger_.Length() + 4 * static_cast<size_t>(verify_rows_) + Qwen4DecodeDevice::kReservedTail >
+          static_cast<size_t>(capacity_)) {
+    return;
+  }
+  DraftSlot(0, slot_inflight_dirs_[0]->auxiliary, static_cast<size_t>(verify_rows_), ledger_.Length(), 0, true, true);
+  drafted_ahead_ = true;
+}
+
 void Qwen4GraphEngine::BeginDecode(bool run_cycle) {
+  drafted_ahead_ = false;
   if (decode_started_) throw std::logic_error("qwen4_graph: decoding already started");
   if (ledger_.Length() == 0) throw std::logic_error("qwen4_graph: BeginDecode before the prompt was ingested");
   decode_started_ = true;
@@ -5205,6 +5239,7 @@ void Qwen4GraphEngine::BeginDecode(bool run_cycle) {
     if (!last_chunk) throw std::runtime_error("DFlash experiment lacks prompt features");
     Draft(d_dflash_prompt_.data(), last_chunk->rows, last_chunk->position, pending_, true);
     EnqueueFold();
+    DraftAhead();
     return;
   }
   if (fold_) {
@@ -5691,7 +5726,11 @@ void Qwen4GraphEngine::Advance(const Qwen4CycleRecord& record, bool want_more) {
   if (!want_more) return;
   if (dflash_) {
     pending_ = static_cast<int32_t>(record.new_pending);
-    Draft(slot_inflight_dirs_[0]->auxiliary, step, ledger_.Length() - step, pending_, true);
+    if (std::exchange(drafted_ahead_, false)) {
+      dflash_->CommitAhead(SlotRequestKey(0), ledger_.Length());
+    } else {
+      Draft(slot_inflight_dirs_[0]->auxiliary, step, ledger_.Length() - step, pending_, true);
+    }
     CommitStateUpdates(prev_bank, step);
     if (!force_reject_ && !run_hints_.InWarmup() &&
         (suffix_lookup_mode_ == 1 || suffix_lookup_mode_ == 3 ||
@@ -5714,6 +5753,7 @@ void Qwen4GraphEngine::Advance(const Qwen4CycleRecord& record, bool want_more) {
       }
     }
     EnqueueFold();
+    DraftAhead();
     return;
   }
   if (fold_) {

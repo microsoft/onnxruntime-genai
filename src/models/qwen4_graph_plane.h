@@ -159,6 +159,7 @@ struct Qwen4Plane {
   void (*release_ple_workspace)(void){};
   Qwen4PlaneDflashSelectFn dflash_select{};
   Qwen4PlaneDflashSelectReqFn dflash_select_req{};
+  Qwen4PlaneSelectDraftInputsFn select_draft_inputs{};
   Qwen4PlaneReplayStateUpdatesFn replay_state_updates{};
   Qwen4PlaneTreeGatherRowsFn tree_gather_rows{};
   Qwen4PlaneTreePoolIndexKeysFn tree_pool_index_keys{};

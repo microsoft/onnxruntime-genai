@@ -4022,6 +4022,32 @@ extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_dflash_select_req(
 static_assert(std::is_same<decltype(&qwen4_plane_dflash_select_req), Qwen4PlaneDflashSelectReqFn>::value,
               "qwen4_plane_dflash_select_req must match Qwen4PlaneDflashSelectReqFn");
 
+namespace {
+constexpr int kMaxDraftInputWords = 512;
+
+__global__ void k_select_draft_inputs(int32_t* destination, const int32_t* templates, int words, int count,
+                                      const i64* control) {
+  const int word = static_cast<int>(threadIdx.x);
+  if (word >= words) return;
+  const i64 rows = min(max(control[6] + 1, i64{1}), static_cast<i64>(count));
+  const uint32_t token[2] = {static_cast<uint32_t>(control[0]), static_cast<uint32_t>(control[0] >> 32)};
+  destination[word] = word < 2 ? static_cast<int32_t>(token[word]) : templates[(rows - 1) * words + word];
+}
+}  // namespace
+
+extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_select_draft_inputs(
+    void* stream, void* destination, const void* templates, int words, int count, const void* control) {
+  if (!destination || !templates || !control || words < 2 || words > kMaxDraftInputWords || count < 1)
+    return static_cast<int>(cudaErrorInvalidValue);
+  BeginLaunch();
+  k_select_draft_inputs<<<1, kMaxDraftInputWords, 0, static_cast<cudaStream_t>(stream)>>>(
+      static_cast<int32_t*>(destination), static_cast<const int32_t*>(templates), words, count,
+      static_cast<const i64*>(control));
+  return LaunchStatus();
+}
+static_assert(std::is_same<decltype(&qwen4_plane_select_draft_inputs), Qwen4PlaneSelectDraftInputsFn>::value,
+              "qwen4_plane_select_draft_inputs must match Qwen4PlaneSelectDraftInputsFn");
+
 extern "C" QWEN4_PLANE_EXPORT int qwen4_plane_dflash_select(
     void* stream, const void* candidates, const void* scores,
     void* control, int drafts, int top_k) {

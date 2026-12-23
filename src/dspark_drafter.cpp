@@ -451,6 +451,28 @@ bool DsparkPackedDecodeViews::CanPackSingleDecode(size_t served_count, size_t bl
          (!fresh_mirror_per_upload || fixed_inputs_span.Span().size_bytes() <= size_t{4032});
 }
 
+void DsparkPackedDecodeViews::FillInputs(std::span<int32_t> cpu, int64_t anchor_id, int64_t mask_token_id,
+                                         size_t block_size, int32_t anchor_row,
+                                         std::span<const int32_t> block_row_index,
+                                         std::span<const int32_t> cumulative_sequence_lengths,
+                                         std::span<const int32_t> past_sequence_lengths,
+                                         std::span<const int32_t> q_row_map_vals,
+                                         std::span<const int32_t> qkv_row_map_vals) {
+  auto* ids_cpu = reinterpret_cast<int64_t*>(cpu.data());
+  ids_cpu[0] = anchor_id;
+  for (size_t row = 1; row < block_size; ++row) {
+    ids_cpu[row] = mask_token_id;
+  }
+  std::copy(block_row_index.begin(), block_row_index.end(), cpu.begin() + 2 * block_size);
+  cpu[3 * block_size] = anchor_row;
+  cpu[3 * block_size + 4] = cumulative_sequence_lengths[0];
+  cpu[3 * block_size + 5] = cumulative_sequence_lengths[1];
+  cpu[3 * block_size + 8] = past_sequence_lengths[0];
+  std::copy(q_row_map_vals.begin(), q_row_map_vals.end(), cpu.begin() + 3 * block_size + 12);
+  std::copy(qkv_row_map_vals.begin(), qkv_row_map_vals.end(),
+            cpu.begin() + 3 * block_size + 12 + 2 * block_size);
+}
+
 void DsparkPackedDecodeViews::PopulateInputs(int64_t anchor_id, int64_t mask_token_id, size_t block_size,
                                              bool fixed_graph_step, bool has_q_row_map,
                                              bool has_anchor_row_index, int32_t anchor_row,
@@ -465,22 +487,12 @@ void DsparkPackedDecodeViews::PopulateInputs(int64_t anchor_id, int64_t mask_tok
                                              Tensor*& out_block_row_index,
                                              Tensor*& out_anchor_row_index,
                                              Tensor*& out_cumulative,
-                                             Tensor*& out_past_lengths) {
-  auto cpu = fixed_inputs_span.CpuSpan();
-  auto* ids_cpu = reinterpret_cast<int64_t*>(cpu.data());
-  ids_cpu[0] = anchor_id;
-  for (size_t row = 1; row < block_size; ++row) {
-    ids_cpu[row] = mask_token_id;
+                                             Tensor*& out_past_lengths, bool upload) {
+  if (upload) {
+    FillInputs(fixed_inputs_span.CpuSpan(), anchor_id, mask_token_id, block_size, anchor_row, block_row_index,
+               cumulative_sequence_lengths, past_sequence_lengths, q_row_map_vals, qkv_row_map_vals);
+    fixed_inputs_span.CopyCpuToDevice();
   }
-  std::copy(block_row_index.begin(), block_row_index.end(), cpu.begin() + 2 * block_size);
-  cpu[3 * block_size] = anchor_row;
-  cpu[3 * block_size + 4] = cumulative_sequence_lengths[0];
-  cpu[3 * block_size + 5] = cumulative_sequence_lengths[1];
-  cpu[3 * block_size + 8] = past_sequence_lengths[0];
-  std::copy(q_row_map_vals.begin(), q_row_map_vals.end(), cpu.begin() + 3 * block_size + 12);
-  std::copy(qkv_row_map_vals.begin(), qkv_row_map_vals.end(),
-            cpu.begin() + 3 * block_size + 12 + 2 * block_size);
-  fixed_inputs_span.CopyCpuToDevice();
 
   const size_t num_tokens = q_row_map_vals.size();
   out_input_ids = fixed_input_ids.get();

@@ -135,7 +135,15 @@ struct DsparkPackedDecodeViews {
                            size_t block_size, size_t num_tokens, bool fixed_graph_step,
                            bool fresh_mirror_per_upload) const noexcept;
 
-  // Uploads all 7 per-step metadata tensors in one contiguous transfer and returns the bound views.
+  // Writes the per-step metadata in the layout of `fixed_inputs_span`.
+  static void FillInputs(std::span<int32_t> words, int64_t anchor_id, int64_t mask_token_id, size_t block_size,
+                         int32_t anchor_row, std::span<const int32_t> block_row_index,
+                         std::span<const int32_t> cumulative_sequence_lengths,
+                         std::span<const int32_t> past_sequence_lengths, std::span<const int32_t> q_row_map_vals,
+                         std::span<const int32_t> qkv_row_map_vals);
+
+  // Returns the bound views of the 7 per-step metadata tensors after uploading them in one contiguous transfer, unless
+  // `upload` is false: then the caller fills `fixed_inputs_span` on the device.
   void PopulateInputs(int64_t anchor_id, int64_t mask_token_id, size_t block_size,
                       bool fixed_graph_step, bool has_q_row_map, bool has_anchor_row_index,
                       int32_t anchor_row,
@@ -150,7 +158,8 @@ struct DsparkPackedDecodeViews {
                       Tensor*& out_block_row_index,
                       Tensor*& out_anchor_row_index,
                       Tensor*& out_cumulative,
-                      Tensor*& out_past_lengths);
+                      Tensor*& out_past_lengths,
+                      bool upload = true);
 
   // Copies packed `[candidate_ids, scores]` from device to host in a single synchronizing transfer.
   std::pair<std::span<const int32_t>, std::span<const float>> CopyOutputsToCpu(size_t num_spec, size_t top_k);
