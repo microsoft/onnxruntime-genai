@@ -135,9 +135,8 @@ class Qwen4GraphSession : public FixedSlotSession {
   PendingStep ProcessCycleRecord(const Qwen4CycleRecord& record, size_t limit, bool guided,
                                  Qwen4StepResult& result, bool& ended);
   void ApplyCommitted(const PendingStep& step, const RequestStepResult& result);
-  // True when every request of the step is a decoder, none has a cycle in flight, and one of them wants more tokens: the
-  // decoders were paused behind a prompt that is gone (its request was canceled). Plan() and StepBatch() agree on it.
-  bool ResumesPausedDecoders(std::span<const Qwen4StepRequest> requests) const;
+  bool MatchesInflightRow(const Qwen4StepRequest& request, size_t index) const;
+  bool CanResumeDecoders(std::span<const Qwen4StepRequest> requests) const;
   // Enqueues one batched cycle for every decoder of `requests` that wants more tokens, and records it as in flight.
   void EnqueueDecodeCycle(std::span<const Qwen4StepRequest> requests);
   void ClearSlot(SlotState& slot) noexcept;

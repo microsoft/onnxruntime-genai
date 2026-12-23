@@ -427,7 +427,7 @@ void ScheduledRequests::GenerateNextTokens(std::vector<RequestStepResult>& resul
       ack.turn_finished = result.done;
       ack.finish_reason = result.finish_reason;
       ack.disposition = row.guidance_dead_end ? ContinuationDisposition::Release
-                      : result.done           ? ContinuationDisposition::Invalidate
+                        : result.done         ? ContinuationDisposition::Invalidate
                                               : ContinuationDisposition::Continue;
       commit_acks_.push_back(std::move(ack));
     }

@@ -4801,7 +4801,8 @@ void Qwen4GraphEngine::EnqueueSampledStep(int slot) {
         const size_t bytes = bank_slot_bytes_.at(name);
         const size_t offset = static_cast<size_t>(slot) * bytes;
         plane_.Check(plane_.memcpy_d2d(dst->ptr + offset, banks_[ledger.Bank()].tensors.at(name)->ptr + offset,
-                                      bytes, stream_), "resume sampled slot bank");
+                                       bytes, stream_),
+                     "resume sampled slot bank");
       }
       ledger.SetBank(bank);
     }

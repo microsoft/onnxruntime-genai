@@ -91,7 +91,18 @@ void Qwen4GraphSession::Acknowledge(const TokenCommitAck& ack) {
 std::vector<BackendPlannedRow> Qwen4GraphSession::Plan(std::span<const Qwen4StepRequest> requests,
                                                        std::span<const size_t> request_rows) {
   if (requests.size() != request_rows.size()) throw std::logic_error("Backend plan row coverage differs from requests.");
-  const bool resumes_paused_decoders = ResumesPausedDecoders(requests);
+  const bool can_resume = CanResumeDecoders(requests);
+  if (can_resume && batch_inflight_) {
+    bool has_live_cycle = false;
+    for (size_t i = 0; i < inflight_slots_.size() && !has_live_cycle; ++i) {
+      has_live_cycle = std::any_of(requests.begin(), requests.end(), [&](const auto& request) {
+        return MatchesInflightRow(request, i);
+      });
+    }
+    // Retired lookahead has no results to publish. Collect it before planning the surviving decoders.
+    if (!has_live_cycle) StepBatch({}, {});
+  }
+  const bool resumes_paused_decoders = can_resume && !batch_inflight_;
   std::vector<BackendPlannedRow> plan;
   plan.reserve(requests.size());
   for (size_t i = 0; i < requests.size(); ++i) {
@@ -120,12 +131,13 @@ std::vector<BackendPlannedRow> Qwen4GraphSession::Plan(std::span<const Qwen4Step
     }
     bool collected_cycle = MaxBatchSize() == 1 && !needs_prefill;
     for (size_t j = 0; batch_inflight_ && j < inflight_slots_.size(); ++j) {
-      if (request.slot == inflight_slots_[j] && request.owner == inflight_owners_[j] &&
-          request.turn_id == inflight_turns_[j] &&
-          slot_states_.at(request.slot).epoch == inflight_epochs_[j]) collected_cycle = true;
+      if (MatchesInflightRow(request, j)) collected_cycle = true;
     }
     // StepBatch() enqueues and collects a cycle for each paused decoder that wants more tokens.
-    if (resumes_paused_decoders && slot_states_.at(request.slot).want_more) collected_cycle = true;
+    if (resumes_paused_decoders) {
+      const auto& state = slot_states_.at(request.slot);
+      if (state.want_more && !state.awaiting_guided_commit) collected_cycle = true;
+    }
     // A resident decoder paused behind prompt ingestion did not submit work in this step.
     if (!needs_prefill && !collected_cycle) continue;
     const size_t remaining = needs_prefill ? request.tokens.size() - prefilled : 0;
@@ -603,8 +615,13 @@ void Qwen4GraphSession::ApplyCommitted(const PendingStep& step, const RequestSte
   }
 }
 
-bool Qwen4GraphSession::ResumesPausedDecoders(std::span<const Qwen4StepRequest> requests) const {
-  if (MaxBatchSize() == 1 || batch_inflight_) return false;
+bool Qwen4GraphSession::MatchesInflightRow(const Qwen4StepRequest& request, size_t index) const {
+  return request.slot == inflight_slots_[index] && request.owner == inflight_owners_[index] &&
+         request.turn_id == inflight_turns_[index] && slot_states_.at(request.slot).epoch == inflight_epochs_[index];
+}
+
+bool Qwen4GraphSession::CanResumeDecoders(std::span<const Qwen4StepRequest> requests) const {
+  if (MaxBatchSize() == 1) return false;
   bool wants_more = false;
   for (const auto& request : requests) {
     const SlotState& state = slot_states_.at(request.slot);
@@ -645,7 +662,7 @@ void Qwen4GraphSession::StepBatch(std::span<const Qwen4StepRequest> requests, st
   for (size_t i = 0; i < requests.size(); ++i) {
     results[i] = Qwen4StepResult{};
   }
-  if (requests.empty()) {
+  if (requests.empty() && !batch_inflight_) {
     return;
   }
   if (MaxBatchSize() == 1 && requests.size() == 1 && requests[0].slot == 0) {
@@ -663,7 +680,7 @@ void Qwen4GraphSession::StepBatch(std::span<const Qwen4StepRequest> requests, st
   }
 
   // If ready decoders have no lookahead, enqueue the cycle Plan() announced and collect it in phase 1 below.
-  if (ResumesPausedDecoders(requests)) {
+  if (!batch_inflight_ && CanResumeDecoders(requests)) {
     EnqueueDecodeCycle(requests);
   }
 
@@ -672,8 +689,7 @@ void Qwen4GraphSession::StepBatch(std::span<const Qwen4StepRequest> requests, st
     for (size_t i = 0; i < inflight_slots_.size(); ++i) {
       const size_t slot = inflight_slots_[i];
       const bool live = std::any_of(requests.begin(), requests.end(), [&](const Qwen4StepRequest& request) {
-        return request.slot == slot && request.owner == inflight_owners_[i] &&
-               request.turn_id == inflight_turns_[i] && slot_states_.at(slot).epoch == inflight_epochs_[i];
+        return MatchesInflightRow(request, i);
       });
       if (!live) device_->SetTokenSampler(slot, {});
     }
@@ -700,9 +716,7 @@ void Qwen4GraphSession::StepBatch(std::span<const Qwen4StepRequest> requests, st
       const size_t s = inflight_slots_[i];
       size_t match_idx = requests.size();
       for (size_t r = 0; r < requests.size(); ++r) {
-        if (requests[r].slot == s && requests[r].owner == inflight_owners_[i] &&
-            requests[r].turn_id == inflight_turns_[i] &&
-            slot_states_.at(s).epoch == inflight_epochs_[i]) {
+        if (MatchesInflightRow(requests[r], i)) {
           match_idx = r;
           break;
         }
@@ -721,8 +735,9 @@ void Qwen4GraphSession::StepBatch(std::span<const Qwen4StepRequest> requests, st
         slot_states_[s].pending = pending;
         slot_states_[s].want_more = !ended;
         slot_states_[s].awaiting_guided_commit = req.guided && !ended;
-        continuation[i] = ended ? Continuation::Stop
-                                 : req.guided ? Continuation::AwaitCommit : Continuation::LookAhead;
+        continuation[i] = ended        ? Continuation::Stop
+                          : req.guided ? Continuation::AwaitCommit
+                                       : Continuation::LookAhead;
       } else if (s < slot_states_.size()) {
         ++work_metrics_.discarded_completions;
         slot_states_[s].want_more = false;

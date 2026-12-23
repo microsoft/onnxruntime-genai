@@ -2353,6 +2353,47 @@ TEST_F(Qwen4GraphEngineTest, GuidedSlotJoinsNeighborsAndFailsWithoutRetiringThem
   EXPECT_GT(engine->GetSpeculativeStats().draft_tokens_proposed, 0u);
   EXPECT_EQ(RunToCompletion(*engine, Begin(*engine, Prompt(4), 3)).tokens, Expected(4, 3));
 }
+
+TEST_F(Qwen4GraphEngineTest, GuidedSlotResumesAfterItsOnlyPeerIsRetired) {
+  for (const bool close : {false, true}) {
+    SCOPED_TRACE(close ? "close peer" : "cancel peer");
+    model_ = CreateModel(GetOrtEnv(), MODEL_PATH "hf-internal-testing/tiny-random-gpt2-fp32");
+    model_->config_->engine.dynamic_batching.reset();
+    model_->config_->model.eos_token_id = {98};
+    device_ = std::make_shared<ScriptedQwen4Device>(68, true, 2);
+    device_->sampling_supported = true;
+    device_->sampled_logits.assign(model_->config_->model.vocab_size, -1000.0f);
+    device_->sampled_logits[98] = 5.0f;
+    device_->sampled_logits[32] = 3.0f;
+    device_->sampled_logits[34] = 2.0f;
+    auto engine = MakeEngine();
+    auto guided = engine->CreateRequest();
+    auto options = Limit(8);
+    options.request = guided;
+    options.guidance_type = "lark_grammar";
+    options.guidance_data = "start: <[32]> <[34]>";
+    guided->BeginTurn(Prompt(4), options);
+
+    auto peer = engine->CreateRequest();
+    options = Limit(12);
+    options.request = peer;
+    const auto turn = peer->BeginTurn(Prompt(4, 20), options);
+    std::array<EngineEvent, 16> events;
+    ASSERT_EQ(engine->Run(events), 2u);
+    EXPECT_EQ(device_->CallCount("enqueue_batch:1"), 1u);
+    if (close) {
+      peer->Close();
+    } else {
+      ASSERT_TRUE(engine->CancelRequest(peer, turn));
+    }
+
+    const auto outcome = RunToCompletion(*engine, guided);
+    EXPECT_EQ(outcome.failure_flags, 0u);
+    EXPECT_EQ(outcome.tokens, (std::vector<int32_t>{34}));
+    EXPECT_EQ(outcome.finish_reason, GenerationFinishReason::EosToken);
+    EXPECT_EQ(RunToCompletion(*engine, Begin(*engine, Prompt(4), 3)).tokens, Expected(4, 3));
+  }
+}
 #endif
 
 TEST_F(Qwen4GraphEngineTest, SampledTurnsUseTheTargetDistributionAndDoNotCountDrafts) {

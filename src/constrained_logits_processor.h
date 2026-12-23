@@ -19,7 +19,6 @@
 
 namespace Generators {
 
-
 struct Model;
 struct Tokenizer;
 

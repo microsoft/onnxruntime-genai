@@ -21,7 +21,9 @@
 namespace Generators {
 
 inline constexpr int32_t kQwen4GuidanceDeadEnd = -1;
-enum class Qwen4DecodeContinuation : uint8_t { Stop, LookAhead, AwaitCommit };
+enum class Qwen4DecodeContinuation : uint8_t { Stop,
+                                               LookAhead,
+                                               AwaitCommit };
 
 struct Qwen4PrefixState {
   virtual ~Qwen4PrefixState() = default;

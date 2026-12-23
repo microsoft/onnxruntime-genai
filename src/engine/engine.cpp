@@ -1833,8 +1833,8 @@ uint64_t Engine::AdmitTurn(const std::shared_ptr<Request>& request, std::span<co
                      request->MaxSessionTokens());
   model_executor_->ValidateTurn(policy, options);
   const bool supports_whole_turn_guidance = backend_capabilities_.supports_guidance ||
-      (backend_capabilities_.supports_greedy_whole_turn_guidance && policy.IsGreedy() &&
-       !options.delimited_guidance && !options.guidance_fast_forward && options.stop_strings.empty());
+                                            (backend_capabilities_.supports_greedy_whole_turn_guidance && policy.IsGreedy() &&
+                                             !options.delimited_guidance && !options.guidance_fast_forward && options.stop_strings.empty());
   if ((!backend_capabilities_.supports_sampling && !policy.IsGreedy()) ||
       (!backend_capabilities_.supports_penalties &&
        (policy.repetition_penalty != 1.0f || policy.no_repeat_ngram_size != 0)) ||
