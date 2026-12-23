@@ -455,7 +455,7 @@ def check_extra_options(
         text_only = extra_options.get("text_only", False)
         packed_text = text_only and execution_provider == "cuda" and model_type in {"qwen3_5", "qwen3_5_moe"}
         packed_vision = (
-            model_type in {"bailing_moe_v3_vl", "qwen3_5", "qwen3_5_moe", "qwen4_exp"}
+            model_type in {"bailing_moe_v3_vl", "qwen3_5", "qwen3_5_moe", "qwen4_exp", "qwen4_moe"}
             and getattr(config, "vision_config", None) is not None
             and not text_only
         )
@@ -486,6 +486,7 @@ def check_extra_options(
         if getattr(config, "model_type", None) not in {
             "qwen4_exp",
             "qwen4_exp_text",
+            "qwen4_moe",
             "bailing_hybrid",
             "bailing_moe_v3_vl",
         }:

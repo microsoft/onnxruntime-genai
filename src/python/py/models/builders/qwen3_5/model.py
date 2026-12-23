@@ -33,12 +33,30 @@ class Qwen35MoEModel(MTPModel):
     def get_mtp_model_class(self):
         return Qwen35MTPModel
 
+    def configure_decoder(self, config, extra_options):
+        return None
+
+    def validate_composite_config(self, config):
+        self.vision = None
+        self.vision_config = getattr(config, "vision_config", None)
+        if self.is_packed_vision():
+            if self.vision_config is None:
+                raise ValueError("The Qwen3.5 packed vision export requires vision configuration.")
+            if self.vision_config.out_hidden_size != self.decoder.hidden_size:
+                raise ValueError("The Qwen3.5 vision output width must match the decoder embedding width.")
+        if self.decoder.use_paged_attention and self.decoder.exclude_embeds and self.mtp is not None:
+            mode = "vision" if self.is_packed_vision() else "with separate text embeddings"
+            raise ValueError(
+                f"Packed Qwen3.5 {mode} does not support MTP; set exclude_mtp=true or select a block drafter."
+            )
+
     def __init__(self, config, io_dtype, onnx_dtype, ep, cache_dir, extra_options):
         super().__init__()
         decoder_options = self.make_mtp_init(config, extra_options)
         self.decoder = self.get_decoder_model_class()(
             copy.deepcopy(config), io_dtype, onnx_dtype, ep, cache_dir, decoder_options
         )
+        self.configure_decoder(config, extra_options)
         self.mtp = None
         if self.mtp_attrs["build"]:
             self.make_mtp_model(config, io_dtype, onnx_dtype, ep, cache_dir, decoder_options)
@@ -57,18 +75,7 @@ class Qwen35MoEModel(MTPModel):
         self.context_length = self.decoder.context_length
         self.exclude_embeds = self.decoder.exclude_embeds
         self.model_type = self.decoder.model_type
-        self.vision = None
-        self.vision_config = getattr(config, "vision_config", None)
-        if self.is_packed_vision():
-            if self.vision_config is None:
-                raise ValueError("The Qwen3.5 packed vision export requires vision configuration.")
-            if self.vision_config.out_hidden_size != self.decoder.hidden_size:
-                raise ValueError("The Qwen3.5 vision output width must match the decoder embedding width.")
-        if self.decoder.use_paged_attention and self.decoder.exclude_embeds and self.mtp is not None:
-            mode = "vision" if self.is_packed_vision() else "with separate text embeddings"
-            raise ValueError(
-                f"Packed Qwen3.5 {mode} does not support MTP; set exclude_mtp=true or select a block drafter."
-            )
+        self.validate_composite_config(config)
 
     def is_packed_vision(self):
         return (

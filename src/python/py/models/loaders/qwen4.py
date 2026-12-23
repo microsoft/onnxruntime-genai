@@ -122,14 +122,40 @@ class Qwen4ModeloptModel(Qwen4EngramLoader, Qwen4MTPLoader, Qwen4VisionLoader, M
         finally:
             self.close()
 
+    def convert_fp8_linear(self, module, base):
+        self.validate_fp8_blocks(module)
+        module.can_reuse_as_embedding = False
+        if self.quant_attrs.get("compact_fp8_to_int4", False):
+            module.weight = unpack_block_fp8(module)
+            module.weight_scale_inv = None
+            module.quant_type = "none"
+        else:
+            # Dense FP8 MatMul expects one scale row per output channel.
+            module.quant_type = "fp8"
+            module.block_size = 128
+            module.weight_scale = (
+                module.weight_scale_inv.float().repeat_interleave(128, dim=0)[: module.weight.shape[0]].contiguous()
+            )
+
+    def pack_compact_experts(self, experts, num_experts):
+        return pack_fp8_experts_int4(
+            experts,
+            num_experts,
+            self.quant_attrs["compact_moe_block_size"],
+            scale_dtype=self.quant_attrs.get("compact_moe_scale_dtype", torch.float16),
+        )
+
     def validate_linear(self, module, base):
         if self.quant_type != "fp8":
             return super().validate_linear(module, base)
         if module.weight.dtype == torch.float8_e4m3fn:
             module.weight_scale_inv = self.get_tensor(f"{base}.weight_scale_inv")
-            self.validate_fp8_blocks(module)
-            module.quant_type = "fp8_block"
-            module.can_reuse_as_embedding = False
+            if ".experts." in base:
+                self.validate_fp8_blocks(module)
+                module.quant_type = "fp8_block"
+                module.can_reuse_as_embedding = False
+            else:
+                self.convert_fp8_linear(module, base)
         elif module.weight_scale is not None or module.weight_scale_2 is not None:
             raise ValueError(f"Unexpected quantization metadata for native Qwen3.8 FP8 tensor '{base}'.")
         return None
@@ -162,6 +188,8 @@ class Qwen4ModeloptModel(Qwen4EngramLoader, Qwen4MTPLoader, Qwen4VisionLoader, M
             for name in ("gate_proj", "up_proj", "down_proj"):
                 self.validate_fp8_blocks(getattr(expert, name))
             setattr(prepared, str(expert_id), expert)
+        if self.quant_attrs.get("compact_fp8_to_int4", False):
+            return self.pack_compact_experts(prepared, len(experts))
         return prepared
 
     def tensor_names(self):
@@ -183,10 +211,10 @@ class Qwen4ModeloptModel(Qwen4EngramLoader, Qwen4MTPLoader, Qwen4VisionLoader, M
                 owner = getattr(owner, part)
             setattr(owner, parts[-1], self.get_tensor(name))
 
-        def convert(module):
+        def convert(module, path):
             for name, child in vars(module).copy().items():
                 if isinstance(child, SimpleNamespace):
-                    setattr(module, name, convert(child))
+                    setattr(module, name, convert(child, f"{path}.{name}"))
             if not hasattr(module, "weight"):
                 return module
             result = TensorModule(module.weight, getattr(module, "bias", None))
@@ -199,12 +227,15 @@ class Qwen4ModeloptModel(Qwen4EngramLoader, Qwen4MTPLoader, Qwen4VisionLoader, M
                 and result.weight.dtype == torch.float8_e4m3fn
                 and getattr(result, "weight_scale_inv", None) is not None
             ):
-                self.validate_fp8_blocks(result)
-                result.quant_type = "fp8_block"
-                result.can_reuse_as_embedding = False
+                if ".experts." in path:
+                    self.validate_fp8_blocks(result)
+                    result.quant_type = "fp8_block"
+                    result.can_reuse_as_embedding = False
+                else:
+                    self.convert_fp8_linear(result, path)
             return result
 
-        return convert(root)
+        return convert(root, prefix)
 
     def make_layer(self, layer_id, prefix=None):
         prefix = prefix or f"model.language_model.layers.{layer_id}"

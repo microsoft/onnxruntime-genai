@@ -750,9 +750,15 @@ def test_qwen_attention_projection_selection_does_not_mutate_torch_module():
 
 @pytest.mark.parametrize("block", [32, 64, 128])
 def test_qwen4_compact_fp8_experts_preserve_block_scales_and_interleave_gate_up(block):
-    model = object.__new__(Qwen4ExpTextModel)
-    model.quant_config = SimpleNamespace(moe=SimpleNamespace(block_size=block))
-    model.moe_attrs = {"num_experts": 2}
+    from models.loaders.qwen4 import Qwen4ModeloptModel  # noqa: PLC0415
+
+    loader = object.__new__(Qwen4ModeloptModel)
+    loader.quant_type = "fp8"
+    loader.quant_attrs = {
+        "compact_fp8_to_int4": True,
+        "compact_moe_block_size": block,
+        "compact_moe_scale_dtype": torch.float16,
+    }
 
     def projection(rows, cols, sign):
         codes = sign * torch.arange(-8, 8).repeat(rows, cols // 16)
@@ -765,16 +771,16 @@ def test_qwen4_compact_fp8_experts_preserve_block_scales_and_interleave_gate_up(
         codes = torch.stack((low, high), dim=-1).flatten(-2).to(torch.float32)
         return (codes - 8) * scales.float().repeat_interleave(block, -1)
 
-    experts = SimpleNamespace()
-    gate_up, down = [], []
-    for i, sign in enumerate((1, -1)):
+    experts, gate_up, down = [], [], []
+    for sign in (1, -1):
         gate_proj, gate = projection(128, 256, sign)
         up_proj, up = projection(128, 256, -sign)
         down_proj, result = projection(256, 128, sign)
-        setattr(experts, str(i), SimpleNamespace(gate_proj=gate_proj, up_proj=up_proj, down_proj=down_proj))
+        experts.append(SimpleNamespace(gate_proj=gate_proj, up_proj=up_proj, down_proj=down_proj))
         gate_up.append(torch.stack((gate, up), dim=1).flatten(0, 1))
         down.append(result)
-    packed = model.make_compact_experts(experts)
+    packed = loader.prepare_qmoe_experts(experts)
+    assert packed.quant_type == "int"
     assert packed.gate_up_qweight.shape == (2, 256, 128)
     assert packed.down_qweight.shape == (2, 256, 64)
     assert packed.gate_up_scales.min() < 0 < packed.gate_up_scales.max()
@@ -785,7 +791,10 @@ def test_qwen4_compact_fp8_experts_preserve_block_scales_and_interleave_gate_up(
 def test_qwen4_staged_experts_round_trip_to_self_contained_external_data(tmp_path):
     model = object.__new__(Qwen4ExpTextModel)
     model.cache_dir = str(tmp_path / "cache")
-    model.moe_attrs = {"op_type": "QMoE", "quant_type": "int"}
+    model.filename = "model.onnx"
+    model.quant_type = "fp8"
+    model.onnx_dtype = ir.DataType.INT4
+    model.moe_attrs = {"op_type": "QMoE", "quant_type": "int", "weights_prepacked": 0}
     model.ep = "webgpu"
     model.matmul_attrs = {"weights_prepacked": 0}
     model.quant_attrs = {
@@ -811,13 +820,25 @@ def test_qwen4_staged_experts_round_trip_to_self_contained_external_data(tmp_pat
             expected.append(data)
         model.stage_compact_experts(layer)
 
-    path = tmp_path / "model.onnx"
-    Model.save_onnx_model(model.to_nbits(), str(path))
-    model.expert_storage.cleanup()
-    reloaded = ir.load(path)
-    assert len(reloaded.graph.outputs) == len(expected)
-    for output, data in zip(reloaded.graph.outputs, expected, strict=True):
-        np.testing.assert_array_equal(output.const_value.numpy(), data)
+    staging_dir = model.expert_storage.name
+    out_dir_1 = tmp_path / "out1"
+    out_dir_2 = tmp_path / "out2"
+    out_dir_1.mkdir()
+    out_dir_2.mkdir()
+
+    model.save_model(str(out_dir_1))
+    assert not hasattr(model, "expert_storage")
+    assert not (tmp_path / staging_dir).exists()
+
+    # Re-saving to the same directory (retry) and to a second directory must both succeed after staging cleanup.
+    model.save_model(str(out_dir_1))
+    model.save_model(str(out_dir_2))
+
+    for out_dir in (out_dir_1, out_dir_2):
+        reloaded = ir.load(out_dir / "model.onnx")
+        assert len(reloaded.graph.outputs) == len(expected)
+        for output, data in zip(reloaded.graph.outputs, expected, strict=True):
+            np.testing.assert_array_equal(output.const_value.numpy(), data)
 
 
 def test_qwen_moe_emits_separate_shared_gate_up_and_router_matmuls():
@@ -2159,8 +2180,34 @@ def test_qwen4_load_config_fallback_uses_real_lazy_config_mapping(monkeypatch):
     )
     assert Qwen4ExpModel.load_config("org/llama") is None
 
+    def raise_missing(cls, name, **kw):
+        raise OSError("repo not found")
 
-def test_qwen4_make_matmul_quantized_handles_non_compact_fp8_block():
+    monkeypatch.setattr(PretrainedConfig, "get_config_dict", classmethod(raise_missing))
+    assert Qwen4ExpModel.load_config("org/missing") is None
+
+
+def test_qwen4_moe_fp8_accepted_by_check_extra_options(monkeypatch):
+    import models.builder as builder_module  # noqa: PLC0415
+
+    fake_config = SimpleNamespace(
+        model_type="qwen4_moe",
+        quantization_config={"quant_method": "fp8"},
+        vision_config=SimpleNamespace(out_hidden_size=128),
+    )
+    monkeypatch.setattr(builder_module, "get_hf_details", lambda *args, **kwargs: {"hf_config": fake_config})
+    extra_options = {"use_paged_attention": "true", "exclude_embeds": "true", "num_blocks": "16"}
+    builder_module.check_extra_options("org/qwen4", "", "", "int4", "webgpu", "", extra_options)
+    assert extra_options["hf_details"]["hf_config"] is fake_config
+
+
+def test_qwen4_loader_converts_non_compact_fp8_block_for_matmul_quantized():
+    from models.loaders.qwen4 import Qwen4ModeloptModel  # noqa: PLC0415
+
+    loader = object.__new__(Qwen4ModeloptModel)
+    loader.quant_type = "fp8"
+    loader.quant_attrs = {}
+
     model = object.__new__(Qwen4ExpTextModel)
     model.compact_fp8_export = False
     model.io_dtype = ir.DataType.FLOAT16
@@ -2169,7 +2216,11 @@ def test_qwen4_make_matmul_quantized_handles_non_compact_fp8_block():
     model.make_graph("fp8_block_non_compact")
     weight = torch.ones((4, 128), dtype=torch.float8_e4m3fn)
     scale_inv = torch.tensor([[0.5]], dtype=torch.float32)
-    matmul = SimpleNamespace(weight=weight, bias=None, weight_scale_inv=scale_inv, quant_type="fp8_block")
+    matmul = SimpleNamespace(weight=weight, bias=None, weight_scale_inv=scale_inv, quant_type="none")
+    loader.convert_fp8_linear(matmul, "model.language_model.layers.0.proj")
+    assert matmul.quant_type == "fp8"
+    assert matmul.block_size == 128
+    assert tuple(matmul.weight_scale.shape) == (4, 1)
 
     name = model.make_matmul_quantized(matmul, "/model/layers.0/proj/MatMul", "x")
     assert name == "/model/layers.0/proj/MatMul"
@@ -2177,10 +2228,10 @@ def test_qwen4_make_matmul_quantized_handles_non_compact_fp8_block():
     assert node.attributes["block_size"].value == 128
 
     bad_matmul = SimpleNamespace(
-        weight=weight, bias=None, weight_scale_inv=torch.ones((2, 2), dtype=torch.float32), quant_type="fp8_block"
+        weight=weight, bias=None, weight_scale_inv=torch.ones((2, 2), dtype=torch.float32), quant_type="none"
     )
-    with pytest.raises(ValueError, match="FP8 block scale"):
-        model.make_matmul_quantized(bad_matmul, "/model/layers.0/bad/MatMul", "x")
+    with pytest.raises(ValueError, match="FP8"):
+        loader.convert_fp8_linear(bad_matmul, "model.language_model.layers.0.bad")
 
 
 def test_qwen4_pack_fp8_experts_int4_preserves_small_scales_and_rejects_overflow():
@@ -2277,6 +2328,7 @@ def test_qwen4_existing_cache_dir_is_not_removed_on_expert_storage_cleanup(tmp_p
 
 def test_qwen4_tokenizer_compat_fallback_and_processing_separation(tmp_path, monkeypatch):
     import builder as builder_module  # noqa: PLC0415
+    from transformers import AutoTokenizer  # noqa: PLC0415
 
     ckpt = tmp_path / "ckpt"
     ckpt.mkdir()
@@ -2290,7 +2342,7 @@ def test_qwen4_tokenizer_compat_fallback_and_processing_separation(tmp_path, mon
         return SimpleNamespace(bos_token_id=1, eos_token_id=2, pad_token_id=0, get_vocab=dict)
 
     monkeypatch.setattr(builder_module.AutoConfig, "from_pretrained", lambda *args, **kwargs: fake_config)
-    monkeypatch.setattr(builder_module.AutoTokenizer, "from_pretrained", fake_from_pretrained)
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", fake_from_pretrained)
 
     # Without tokenizer-compat directory: stays on hf_name
     details = builder_module.get_hf_details(str(ckpt), str(ckpt), str(tmp_path / "cache"), {})
@@ -2348,9 +2400,14 @@ def test_qwen4_tokenizer_compat_fallback_and_processing_separation(tmp_path, mon
 
 def test_qwen4_fp8_hyperconnections_and_fp32_expert_scales_and_dflash_fp8_head():
     from models.builders.block_drafter import BlockDrafterBuilder  # noqa: PLC0415
+    from models.loaders.qwen4 import Qwen4ModeloptModel  # noqa: PLC0415
 
-    # 1) FP8 hyperconnection down/inject projections: compact export unpacks & packs; native emits separate matmuls.
+    # 1) FP8 hyperconnection down/inject projections: loader unpacks for compact export, converts to fp8 for native.
     for compact in (True, False):
+        loader = object.__new__(Qwen4ModeloptModel)
+        loader.quant_type = "fp8"
+        loader.quant_attrs = {"compact_fp8_to_int4": compact}
+
         model = object.__new__(Qwen4ExpTextModel)
         model.io_dtype = ir.DataType.FLOAT16
         model.compact_fp8_export = compact
@@ -2359,14 +2416,16 @@ def test_qwen4_fp8_hyperconnections_and_fp32_expert_scales_and_dflash_fp8_head()
             weight=torch.ones((128, 128), dtype=torch.float8_e4m3fn),
             weight_scale_inv=torch.full((1, 1), 0.5),
             out_features=128,
-            quant_type="fp8_block",
+            quant_type="none",
         )
         inject = SimpleNamespace(
             weight=torch.full((4, 128), 2.0, dtype=torch.float8_e4m3fn),
             weight_scale_inv=torch.full((1, 1), 0.25),
             out_features=4,
-            quant_type="fp8_block",
+            quant_type="none",
         )
+        loader.convert_fp8_linear(down, "attn_hyper_connection.input_mix_weight_down")
+        loader.convert_fp8_linear(inject, "attn_hyper_connection.block_inject_weight")
         hc = SimpleNamespace(input_mix_weight_down=down, block_inject_weight=inject)
         down_name, inject_name = model.make_hyper_connection_down_inject_proj("/hc", hc, "norm", ["num_tokens"])
         assert down_name.endswith("input_mix_weight_down/MatMul")
@@ -2381,16 +2440,19 @@ def test_qwen4_fp8_hyperconnections_and_fp32_expert_scales_and_dflash_fp8_head()
             assert len(matmuls) == 2
 
     # 2) FP32 I/O preserves FP32 expert scales so large finite scales (1e8) do not overflow to Inf.
-    model = object.__new__(Qwen4ExpTextModel)
-    model.io_dtype = ir.DataType.FLOAT
-    model.quant_config = SimpleNamespace(moe=SimpleNamespace(block_size=32))
-    model.moe_attrs = {"num_experts": 1}
+    loader = object.__new__(Qwen4ModeloptModel)
+    loader.quant_type = "fp8"
+    loader.quant_attrs = {
+        "compact_fp8_to_int4": True,
+        "compact_moe_block_size": 32,
+        "compact_moe_scale_dtype": torch.float32,
+    }
     proj = SimpleNamespace(
         weight=torch.ones((128, 128), dtype=torch.float8_e4m3fn),
         weight_scale_inv=torch.full((1, 1), 1e8, dtype=torch.float32),
     )
     experts = SimpleNamespace(**{"0": SimpleNamespace(gate_proj=proj, up_proj=proj, down_proj=proj)})
-    packed = model.make_compact_experts(experts)
+    packed = loader.pack_compact_experts(experts, 1)
     assert packed.gate_up_scales.dtype == torch.float32
     assert torch.isfinite(packed.gate_up_scales).all()
     assert packed.down_scales.dtype == torch.float32
@@ -2497,6 +2559,7 @@ def test_standard_branchwise_rms_norm_fp16_preserves_fp32_weight_multiply(tmp_pa
     model.graph.inputs.append(model.make_value("streams", ir.DataType.FLOAT16, list(x_fp16.shape)))
     output = model.make_branchwise_rms_norm("/norm", "streams", SimpleNamespace(weight=weight), 8)
     model.graph.outputs.append(model.values[output])
+    assert "SimplifiedLayerNormalization" not in {node.op_type for node in model.graph}
 
     path = tmp_path / "branchwise_rms.onnx"
     ir.save(model.model, path)

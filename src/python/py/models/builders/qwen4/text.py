@@ -7,9 +7,7 @@ import tempfile
 
 import onnx_ir as ir
 import torch
-from loaders.base import TensorModule
 from loaders.engram import EngramWeights
-from loaders.qwen4 import pack_fp8_experts_int4, unpack_block_fp8
 
 from ..base import Model
 from ..expansions.standard import Standard
@@ -23,11 +21,12 @@ class Qwen4ExpTextModel(Qwen35MoETextModel):
 
     def stage_compact_experts(self, layer_id):
         if not hasattr(self, "expert_storage"):
-            self._created_expert_cache_dir = bool(self.cache_dir) and not os.path.exists(self.cache_dir)
+            self.created_expert_cache_dir = bool(self.cache_dir) and not os.path.exists(self.cache_dir)
             if self.cache_dir:
                 os.makedirs(self.cache_dir, exist_ok=True)
             self.expert_storage = tempfile.TemporaryDirectory(dir=self.cache_dir or None)
         directory = self.expert_storage.name
+        self.expert_data_dir = directory
         filename = "packed-experts.bin"
         names = self.make_moe_expert_names(layer_id)
         with open(os.path.join(directory, filename), "ab") as stream:
@@ -48,10 +47,36 @@ class Qwen4ExpTextModel(Qwen35MoETextModel):
 
     def to_nbits(self):
         model = super().to_nbits()
-        if hasattr(self, "expert_storage"):
-            # The ModelProto round trip preserves external offsets, not their staging directory.
-            ir.external_data.set_base_dir(model.graph, self.expert_storage.name)
+        expert_data_dir = getattr(self, "expert_data_dir", None)
+        if expert_data_dir is not None:
+            # The ModelProto round trip preserves external offsets, not their external-data directory.
+            ir.external_data.set_base_dir(model.graph, expert_data_dir)
         return model
+
+    def rebind_staged_experts(self, out_dir):
+        expert_data_dir = getattr(self, "expert_data_dir", None)
+        filename = getattr(self, "filename", None)
+        if expert_data_dir is None or not filename or not hasattr(self, "model"):
+            return
+        saved_path = os.path.join(out_dir, filename)
+        if not os.path.exists(saved_path):
+            return
+        source_dir = os.path.abspath(expert_data_dir)
+        staged_names = [
+            name
+            for name, value in self.model.graph.initializers.items()
+            if isinstance(value.const_value, ir.ExternalTensor)
+            and value.const_value.base_dir is not None
+            and os.path.abspath(value.const_value.base_dir) == source_dir
+        ]
+        if not staged_names:
+            return
+        saved = ir.load(saved_path)
+        for name in staged_names:
+            saved_value = saved.graph.initializers.get(name)
+            if saved_value is not None and saved_value.const_value is not None:
+                self.model.graph.initializers[name].const_value = saved_value.const_value
+        self.expert_data_dir = os.path.abspath(out_dir)
 
     def cleanup_expert_storage(self):
         storage = getattr(self, "expert_storage", None)
@@ -59,16 +84,17 @@ class Qwen4ExpTextModel(Qwen35MoETextModel):
             storage.cleanup()
             del self.expert_storage
             if (
-                getattr(self, "_created_expert_cache_dir", False)
+                getattr(self, "created_expert_cache_dir", False)
                 and self.cache_dir
                 and os.path.isdir(self.cache_dir)
                 and not os.listdir(self.cache_dir)
             ):
                 os.rmdir(self.cache_dir)
-            self._created_expert_cache_dir = False
+            self.created_expert_cache_dir = False
 
     def save_model(self, out_dir):
         super().save_model(out_dir)
+        self.rebind_staged_experts(out_dir)
         self.cleanup_expert_storage()
 
     def make_ple(self, layer_id, ple, root_input):
@@ -238,6 +264,10 @@ class Qwen4ExpTextModel(Qwen35MoETextModel):
         super().make_ep_expansions_init()
         if getattr(self, "compact_fp8_export", False):
             for name in (
+                "make_layernorm_subgraph",
+                "make_skip_simplified_layer_norm",
+                "make_skip_layer_norm",
+                "make_simplified_layer_norm",
                 "make_branchwise_rms_norm",
                 "make_scaled_silu",
                 "make_hyper_connection_pre_mix",
@@ -266,6 +296,13 @@ class Qwen4ExpTextModel(Qwen35MoETextModel):
                     "Portable Qwen4 FP8-to-INT4 export does not support use_qdq=True; use the default MatMulNBits format."
                 )
             self.quant_attrs["stream_qwen4_engram"] = True
+            self.quant_attrs["compact_fp8_to_int4"] = True
+            self.quant_attrs["compact_moe_block_size"] = self.quant_config.moe.block_size
+            self.quant_attrs["compact_moe_scale_dtype"] = {
+                ir.DataType.FLOAT: torch.float32,
+                ir.DataType.BFLOAT16: torch.bfloat16,
+                ir.DataType.FLOAT16: torch.float16,
+            }.get(self.io_dtype, torch.float16)
             self.make_ep_expansions_init()
         if not hasattr(self, "context_length_attrs"):
             self.context_length_attrs = {"state_window": 0, "state_window_dims": []}
@@ -880,22 +917,15 @@ class Qwen4ExpTextModel(Qwen35MoETextModel):
         quant_types = {getattr(projection, "quant_type", "none") for projection in (down, inject)}
         if any(hasattr(projection, "qweight") for projection in (down, inject)) or not quant_types <= {
             "none",
-            "fp8_block",
+            "fp8",
         }:
             raise ValueError("Input-mix-down and block-inject must use dense weights before graph quantization.")
-        if "fp8_block" in quant_types:
-            if not getattr(self, "compact_fp8_export", False):
-                return (
-                    self.make_matmul(down, down_name, root_input),
-                    self.make_matmul(inject, inject_name, root_input),
-                )
-            down_weight = unpack_block_fp8(down) if getattr(down, "quant_type", "none") == "fp8_block" else down.weight
-            inject_weight = (
-                unpack_block_fp8(inject) if getattr(inject, "quant_type", "none") == "fp8_block" else inject.weight
+        if "fp8" in quant_types:
+            return (
+                self.make_matmul(down, down_name, root_input),
+                self.make_matmul(inject, inject_name, root_input),
             )
-            packed_weight = torch.cat([down_weight.float(), inject_weight.float()], dim=0)
-        else:
-            packed_weight = torch.cat([down.weight, inject.weight], dim=0)
+        packed_weight = torch.cat([down.weight, inject.weight], dim=0)
 
         class PackedDownInject:
             weight = packed_weight
@@ -1346,47 +1376,13 @@ class Qwen4ExpTextModel(Qwen35MoETextModel):
             )
         return outputs
 
-    def make_matmul_quantized(self, matmul, basename, root_input, **kwargs):
-        if matmul.quant_type != "fp8_block":
-            return super().make_matmul_quantized(matmul, basename, root_input, **kwargs)
-        if getattr(self, "compact_fp8_export", False):
-            dense = TensorModule(unpack_block_fp8(matmul), matmul.bias)
-            return self.make_matmul_op(dense, basename, root_input, **kwargs)
-        out_features, in_features = int(matmul.weight.shape[0]), int(matmul.weight.shape[1])
-        expected_scale_shape = ((out_features + 127) // 128, (in_features + 127) // 128)
-        scale_inv = getattr(matmul, "weight_scale_inv", None)
-        if scale_inv is None or tuple(scale_inv.shape) != expected_scale_shape:
-            raise ValueError(
-                f"FP8 block scale for '{basename}' has shape "
-                f"{None if scale_inv is None else tuple(scale_inv.shape)}, "
-                f"expected {list(expected_scale_shape)}."
-            )
-        expanded = scale_inv.float().repeat_interleave(128, 0)[:out_features]
-        kwargs.setdefault("block_size", 128)
-        return self.make_matmul_block_quantized_fp8_weight(
-            basename, root_input, matmul.weight, expanded, None, **kwargs
-        )
-
-    def make_compact_experts(self, experts):
-        scale_dtype = {
-            ir.DataType.FLOAT: torch.float32,
-            ir.DataType.BFLOAT16: torch.bfloat16,
-            ir.DataType.FLOAT16: torch.float16,
-        }.get(getattr(self, "io_dtype", ir.DataType.FLOAT16), torch.float16)
-        return pack_fp8_experts_int4(
-            experts,
-            self.moe_attrs["num_experts"],
-            self.quant_config.moe.block_size,
-            scale_dtype=scale_dtype,
-        )
-
     def make_moe_preprocessing(self, layer_id, moe, root_input):
-        if getattr(moe.experts, "quant_type", None) != "fp8_block":
-            return super().make_moe_preprocessing(layer_id, moe, root_input)
-        if getattr(self, "compact_fp8_export", False):
-            self.make_moe_expert_initializers(layer_id, self.make_compact_experts(moe.experts))
+        if getattr(self, "compact_fp8_export", False) and getattr(moe.experts, "quant_type", None) == "int":
+            self.make_moe_expert_initializers(layer_id, moe.experts)
             self.stage_compact_experts(layer_id)
             return
+        if getattr(moe.experts, "quant_type", None) != "fp8_block":
+            return super().make_moe_preprocessing(layer_id, moe, root_input)
         if self.ep not in {"cuda", "webgpu"}:
             raise ValueError("Native block-FP8 Qwen3.8 experts require the CUDA or WebGPU execution provider.")
         self.moe_attrs.update(
