@@ -3028,25 +3028,131 @@ TEST(Qwen4CacheShapeTest, RelaxedDeclarationOfAnUnreadGraphFailsClosed) {
   EXPECT_NO_THROW(ValidateQwen4MultiSlotConfig(cfg, no_cache_layers));
 }
 
+Qwen4KvCacheLayerFormat StoredLayer(const std::string& key_input, int elem_type, const std::string& format = {}) {
+  Qwen4KvCacheLayerFormat layer{key_input, format, format, {}, {}};
+  layer.k_storage.elem_type = layer.v_storage.elem_type = elem_type;
+  layer.k_storage.head_extent = layer.v_storage.head_extent = 256;
+  return layer;
+}
+
 // A graph run in place of the decoder graph (a context tier, an MTP draft count, an offload target) must store the
-// decoder graph's KV cache formats when it stores any or a format is declared.
+// decoder graph's KV cache formats when it stores a non-native one, a format is declared, or it cannot be read.
 TEST(Qwen4CacheShapeTest, TargetGraphChoiceKeepsTheDecoderKvFormats) {
   using Layers = std::vector<Qwen4KvCacheLayerFormat>;
-  const Layers native = {{"past_key_values.3.key", "", ""}, {"past_key_values.7.key", "", ""}};
-  Layers variant = native;
-  for (auto& layer : variant) {
-    layer.k_cache_format = "linear;elem=fp8e4m3;bits=8;scale=token_head;st=f16;rot=hd";
-    layer.v_cache_format = "linear;elem=fp4e2m1;bits=4;scale=g16;st=fp8e4m3;rot=hd";
-  }
+  const std::string rotated = "linear;elem=int8;scale=g64;st=f16;rot=hd";
+  const Layers native = {StoredLayer("past_key_values.3.key", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16),
+                         StoredLayer("past_key_values.7.key", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16)};
+  const Layers legacy_int8 = {StoredLayer("past_key_values.3.key", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8),
+                              StoredLayer("past_key_values.7.key", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8)};
+  const Layers variant = {StoredLayer("past_key_values.3.key", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8, rotated),
+                          StoredLayer("past_key_values.7.key", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8, rotated)};
   EXPECT_FALSE(Qwen4GraphChoiceKeepsKvFormats(native, /*format_declared=*/false));
-  EXPECT_FALSE(Qwen4GraphChoiceKeepsKvFormats(std::nullopt, /*format_declared=*/false));
-  EXPECT_TRUE(Qwen4GraphChoiceKeepsKvFormats(variant, /*format_declared=*/false));
   EXPECT_TRUE(Qwen4GraphChoiceKeepsKvFormats(native, /*format_declared=*/true));
-  EXPECT_TRUE(Qwen4GraphChoiceKeepsKvFormats(std::nullopt, /*format_declared=*/true));
+  EXPECT_TRUE(Qwen4GraphChoiceKeepsKvFormats(variant, /*format_declared=*/false));
+  EXPECT_TRUE(Qwen4GraphChoiceKeepsKvFormats(legacy_int8, /*format_declared=*/false));
+  EXPECT_TRUE(Qwen4GraphChoiceKeepsKvFormats(std::nullopt, /*format_declared=*/false));
 
   EXPECT_TRUE(SameQwen4KvFormats(variant, Layers(variant.rbegin(), variant.rend())));
-  EXPECT_FALSE(SameQwen4KvFormats(variant, native));
   EXPECT_FALSE(SameQwen4KvFormats(native, Layers{native[0]}));
+  // Neither graph has a format attribute: only the storage type tells them apart.
+  EXPECT_FALSE(SameQwen4KvFormats(legacy_int8, native));
+  EXPECT_FALSE(SameQwen4KvFormats(legacy_int8, variant));
+  // Static per-channel INT8 written as a format attribute is what an INT8 graph without one stores.
+  const std::string static_int8 = "linear;elem=int8;scale=channel;st=f32";
+  auto declared_int8 = legacy_int8;
+  for (auto& layer : declared_int8) layer.k_cache_format = layer.v_cache_format = static_int8;
+  EXPECT_TRUE(SameQwen4KvFormats(legacy_int8, declared_int8));
+  auto per_token = legacy_int8;
+  per_token[1].v_storage.quant_type = "PER_TOKEN_HEAD";
+  EXPECT_FALSE(SameQwen4KvFormats(legacy_int8, per_token));
+  // A format that cannot be determined is never confirmed.
+  const Layers unknown = {{"past_key_values.3.key", "", "", {}, {}}};
+  EXPECT_FALSE(SameQwen4KvFormats(unknown, unknown));
+}
+
+// The storage type and the attributes of a graph without cache formats come from its inputs and attention nodes.
+TEST(Qwen4CacheShapeTest, KvCacheLayerReaderReportsHowTheCachesAreStored) {
+  const auto attr = [](const std::string& name, const std::string& value) {
+    return ProtoBytes(1, name) + ProtoBytes(4, value) + ProtoVarintField(20, 3);
+  };
+  const std::string node = ProtoBytes(1, "query") + ProtoBytes(1, "head.past_key_values.0.key") +
+                           ProtoBytes(1, "head.past_key_values.0.value") + ProtoBytes(4, "PagedAttention") +
+                           ProtoBytes(5, attr("k_quant_type", "PER_CHANNEL")) +
+                           ProtoBytes(5, attr("v_cache_dtype", "float4e2m1"));
+  const auto int8 = ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8;
+  const auto uint8 = ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
+  const std::string graph =
+      ProtoBytes(1, node) + ProtoBytes(11, ProtoValueInfo("input_ids")) +
+      ProtoBytes(11, ProtoTensorValueInfo("head.past_key_values.0.key", {-1, 2, -1, 256}, int8)) +
+      ProtoBytes(11, ProtoTensorValueInfo("head.past_key_values.0.value", {-1, 2, -1, 128}, uint8));
+  const std::string model = ProtoVarintField(1, 9) + ProtoBytes(7, graph);
+  const std::span<const char> bytes(model.data(), model.size());
+  const auto layers = ReadQwen4OnnxKvCacheLayerFormats(std::as_bytes(bytes));
+  ASSERT_TRUE(layers.has_value());
+  ASSERT_EQ(layers->size(), 1u);
+  const auto& layer = layers->front();
+  EXPECT_EQ(layer.k_storage.elem_type, int8);
+  EXPECT_EQ(layer.k_storage.head_extent, 256);
+  EXPECT_EQ(layer.k_storage.quant_type, "PER_CHANNEL");
+  EXPECT_EQ(layer.v_storage.elem_type, uint8);
+  EXPECT_EQ(layer.v_storage.head_extent, 128);
+  EXPECT_EQ(layer.v_storage.cache_dtype, "float4e2m1");
+}
+
+// Rotated and unrotated INT8 have the same tensors, so only the graphs' formats show that they cannot share a cache.
+TEST(Qwen4CacheShapeTest, HeadGraphsThatShareACacheMustStoreOneFormat) {
+  using Layers = std::vector<Qwen4KvCacheLayerFormat>;
+  const auto int8 = ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8;
+  const std::string rotated = "linear;elem=int8;scale=g64;st=f16;rot=hd";
+  const std::string unrotated = "linear;elem=int8;scale=g64;st=f16";
+  const auto error = [](std::optional<Layers> fold, std::optional<Layers> head) {
+    const Qwen4HeadKvGraph graphs[] = {{"fold.onnx", std::move(fold)}, {"head_r2.onnx", std::move(head)}};
+    try {
+      ValidateQwen4SharedHeadKvFormats(graphs);
+    } catch (const std::runtime_error& e) {
+      return std::string{e.what()};
+    }
+    return std::string{};
+  };
+  const Layers fold = {StoredLayer("head.past_key_values.0.key", int8, rotated)};
+  EXPECT_EQ(error(fold, Layers{StoredLayer("past_key_values.0.key", int8, rotated)}), "");
+  const std::string mismatch = error(fold, Layers{StoredLayer("past_key_values.0.key", int8, unrotated)});
+  EXPECT_NE(mismatch.find("fold.onnx and head_r2.onnx"), std::string::npos) << mismatch;
+  EXPECT_NE(mismatch.find("different formats"), std::string::npos) << mismatch;
+  EXPECT_NE(error(fold, std::nullopt).find("format of head_r2.onnx cannot be read"), std::string::npos);
+  EXPECT_EQ(error(std::nullopt, std::nullopt), "");
+}
+
+TEST(Qwen4CacheShapeTest, ReopenedGraphMustKeepTheOriginalCacheContract) {
+  const auto int8 = ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8;
+  const std::string rotated = "linear;elem=int8;scale=g64;st=f16;rot=hd";
+  const Qwen4KvCacheContract original{
+      std::vector<Qwen4KvCacheLayerFormat>{StoredLayer("past_key_values.3.key", int8, rotated)},
+      {{"past_key_values.3.key", {-1, 2, 32, 256}, int8}, {"present.3.key", {-1, 2, 32, 256}, int8}}};
+  const auto error = [&](const Qwen4KvCacheContract& reopened) {
+    try {
+      RequireSameQwen4KvCacheContract("model.onnx", original, reopened);
+    } catch (const std::runtime_error& e) {
+      return std::string{e.what()};
+    }
+    return std::string{};
+  };
+  EXPECT_EQ(error(original), "");
+  auto codec = original;
+  codec.layers->front().v_cache_format = "linear;elem=int8;scale=g64;st=f16";
+  EXPECT_NE(error(codec).find("other KV cache formats"), std::string::npos) << error(codec);
+  auto unread = original;
+  unread.layers.reset();
+  EXPECT_NE(error(unread).find("cannot be compared"), std::string::npos) << error(unread);
+  auto capacity = original;
+  capacity.tensors[0].shape[2] = 64;
+  EXPECT_NE(error(capacity).find("another type or shape"), std::string::npos) << error(capacity);
+  auto missing = original;
+  missing.tensors.pop_back();
+  EXPECT_NE(error(missing).find("it has no 'present.3.key'"), std::string::npos) << error(missing);
+  auto added = original;
+  added.tensors.push_back({"past_key_values.3.key_side", {-1, 2, 32, 4}, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16});
+  EXPECT_NE(error(added).find("it adds 'past_key_values.3.key_side'"), std::string::npos) << error(added);
 }
 
 // For a graph that cannot be read, a declared global CPTC preset counts only on the paged layers the overrides leave to
@@ -3147,6 +3253,35 @@ TEST(Qwen4CacheShapeTest, DenseHandoffRejectsPackedAndSidePlaneStoresAtLoadTime)
   rejects("past_key_values.3.key_side", f16, {1, 2, 33028, 1}, f16, {1, 2, -1, 1}, "no side-plane path");
   rejects("past_key_values.3.value", u8, {1, 2, 33028, 128}, bf16, dense, "decode rows only");
   rejects("past_key_values.3.key", bf16, {1, 2, 33028, 256}, u8, {1, 2, -1, 128}, "bfloat16 dense rows only");
+}
+
+// FastHeadKvPrefill strides K and V by one element width, so a head cache it was not written for must fail to load.
+TEST(Qwen4CacheShapeTest, SeparateHeadPrefillRejectsUnsupportedHeadStoresAtLoadTime) {
+  const auto bf16 = ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16;
+  const auto f16 = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
+  const auto int8 = ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8;
+  const auto fp8 = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FN;
+  const auto u8 = ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
+  const std::vector<int64_t> wide{1, 2, 33028, 256}, packed{1, 2, 33028, 128};
+  EXPECT_NO_THROW(RequireQwen4HeadPrefillStore({bf16, bf16, wide, wide, false, bf16, bf16}));
+  EXPECT_NO_THROW(RequireQwen4HeadPrefillStore({f16, f16, wide, wide, false, f16, f16}));
+  EXPECT_NO_THROW(RequireQwen4HeadPrefillStore({int8, int8, wide, wide, false, bf16, bf16}));
+  EXPECT_NO_THROW(RequireQwen4HeadPrefillStore({fp8, fp8, wide, wide, false, bf16, bf16}));
+
+  const auto error = [](const Qwen4HeadPrefillStore& store) {
+    try {
+      RequireQwen4HeadPrefillStore(store);
+    } catch (const std::runtime_error& e) {
+      return std::string{e.what()};
+    }
+    return std::string{};
+  };
+  EXPECT_NE(error({fp8, u8, wide, packed, true, bf16, bf16}).find("no side-plane path"), std::string::npos);  // k8v4
+  EXPECT_NE(error({bf16, int8, wide, wide, false, bf16, bf16}).find("one storage type"), std::string::npos);
+  EXPECT_NE(error({u8, u8, packed, packed, false, bf16, bf16}).find("256 channels only"), std::string::npos);
+  EXPECT_NE(error({u8, u8, wide, wide, false, bf16, bf16}).find("rows only"), std::string::npos);
+  EXPECT_NE(error({f16, f16, wide, wide, false, bf16, bf16}).find("outputs another type"), std::string::npos);
+  EXPECT_NE(error({int8, int8, wide, wide, false, f16, f16}).find("quantizes bfloat16"), std::string::npos);
 }
 
 TEST(Qwen4CacheShapeTest, TransformedAttentionLayerStatesAreInPlaceStoresOnEveryStage) {

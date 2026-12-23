@@ -35,6 +35,10 @@ struct PagedSideBinding {
 PagedSideBinding ResolvePagedKeyValueSideBinding(const Config::Model::Decoder& decoder,
                                                  const ModelStateMetadata& metadata, int layer_id, bool is_key);
 
+// Values one (token, kv_head) row of a side buffer holds: 1 for rank 3 [num_blocks, block_size, kv_heads], the last
+// dimension for rank 4. Throws for another rank or a last dimension that is not static and positive.
+int64_t PagedSideExtent(const std::vector<int64_t>& shape, const std::string& name);
+
 inline size_t GetGraphBlockTableColumns(size_t max_blocks, size_t max_columns) {
   if (max_columns == 0) {
     throw std::runtime_error("Graph block-table capacity must be non-zero.");

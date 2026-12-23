@@ -4658,8 +4658,19 @@ void ApplyRuntimeProfile(Config& config, RuntimeProfileDeviceFacts device) {
     throw std::runtime_error("runtime profile '" + selected->id +
                              "' requires engine.dynamic_batching in the base config");
   }
+  // The stages of a decoder pipeline name their own graph files, which a profile cannot switch.
+  if (!config.model.decoder.pipeline.empty() &&
+      (selected->overlay.model.decoder_filename || selected->overlay.model.decoder_kv_cache)) {
+    throw std::runtime_error("runtime profile '" + selected->id + "' sets model.decoder." +
+                             (selected->overlay.model.decoder_filename ? "filename" : "kv_cache") +
+                             ", but model.decoder.pipeline loads the graph files its stages name. Use a separate "
+                             "genai_config.json for each set of pipeline graphs.");
+  }
   Config candidate{config};
   if (selected->overlay.model.decoder_filename) {
+    // A unified qwen4_graph prefill can name the decoder graph as its dense graph; keep it unified.
+    auto& dense = candidate.model.qwen4_graph.prefill.dense.filename;
+    if (!dense.empty() && dense == candidate.model.decoder.filename) dense = *selected->overlay.model.decoder_filename;
     candidate.model.decoder.filename = *selected->overlay.model.decoder_filename;
   }
   if (selected->overlay.model.decoder_kv_cache) {

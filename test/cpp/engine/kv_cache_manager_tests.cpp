@@ -253,6 +253,8 @@ void AddK8v4Layer(FakeKvMetadata& metadata, int layer) {
   metadata.AddInput("past_key_values." + l + ".key_side", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, {-1, 16, 2, 1});
   metadata.AddInput("past_key_values." + l + ".value", ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, {-1, 16, 2, 64});
   metadata.AddInput("past_key_values." + l + ".value_side", ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, {-1, 16, 2, 8});
+  metadata.AddOutput("present." + l + ".key_side", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, {-1, 16, 2, 1});
+  metadata.AddOutput("present." + l + ".value_side", ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, {-1, 16, 2, 8});
 }
 
 std::string EffectiveLayoutError(const Config& cfg, const FakeKvMetadata& metadata) {
@@ -284,6 +286,7 @@ TEST(KvCachePlanTest, StrictFormatChecksTheLayoutTheSessionDeclares) {
 
   auto partial = k8v4;
   partial.RemoveInput("past_key_values.1.value_side");
+  partial.RemoveOutput("present.1.value_side");
   EXPECT_NE(EffectiveLayoutError(cfg, partial).find("has no side plane input 'past_key_values.1.value_side'"),
             std::string::npos);
   partial = k8v4;
@@ -309,6 +312,38 @@ TEST(KvCachePlanTest, StrictFormatChecksTheLayoutTheSessionDeclares) {
   // A relaxed declaration accepts the graph's own layout.
   cfg.model.decoder.kv_cache->format.strict = false;
   EXPECT_EQ(EffectiveLayoutError(cfg, fp16), "");
+}
+
+// A variant can keep a scale input's original name and its rank-3 shape, which the paged cache binds through the
+// configured scale templates with one value per (token, head).
+TEST(KvCachePlanTest, StrictFormatChecksTheSidePlaneThePagedCacheBinds) {
+  Config cfg = MakeFormatConfig(1);
+  auto& decoder = cfg.model.decoder;
+  decoder.kv_cache->format.preset = "fp8_token_head";
+  decoder.inputs.past_key_scale_names = "past_key_values.%d.key_scale";
+  decoder.inputs.past_value_scale_names = "past_key_values.%d.value_scale";
+  decoder.outputs.present_key_scale_names = "present.%d.key_scale";
+  decoder.outputs.present_value_scale_names = "present.%d.value_scale";
+  FakeKvMetadata metadata;
+  for (const std::string side : {"key", "value"}) {
+    metadata.AddInput("past_key_values.0." + side, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FN, {-1, 16, 2, 128});
+    metadata.AddInput("past_key_values.0." + side + "_scale", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, {-1, 16, 2});
+    metadata.AddOutput("present.0." + side + "_scale", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, {-1, 16, 2});
+  }
+  EXPECT_EQ(EffectiveLayoutError(cfg, metadata), "");
+
+  auto wrong = metadata;
+  wrong.AddInput("past_key_values.0.key_scale", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {-1, 16, 2});
+  EXPECT_NE(EffectiveLayoutError(cfg, wrong).find("'past_key_values.0.key_scale' as float32 instead of float16"),
+            std::string::npos)
+      << EffectiveLayoutError(cfg, wrong);
+  // One value per row cannot hold a format's group scales.
+  decoder.kv_cache->format.preset = "int8_g64";
+  for (const std::string side : {"key", "value"}) {
+    metadata.AddInput("past_key_values.0." + side, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8, {-1, 16, 2, 128});
+  }
+  EXPECT_NE(EffectiveLayoutError(cfg, metadata).find("extent 1 instead of 2"), std::string::npos)
+      << EffectiveLayoutError(cfg, metadata);
 }
 
 TEST(KvCachePlanTest, OnlyLayersAnOverrideNamesRequireCacheInputs) {
@@ -354,6 +389,7 @@ TEST(KvCachePlanTest, StrictLayoutValidationCannotDistinguishRotationCodecs) {
   for (const std::string side : {"key", "value"}) {
     metadata.AddInput("past_key_values.0." + side, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8, {-1, 16, 2, 128});
     metadata.AddInput("past_key_values.0." + side + "_side", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, {-1, 16, 2, 2});
+    metadata.AddOutput("present.0." + side + "_side", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, {-1, 16, 2, 2});
   }
   EXPECT_NO_THROW(ValidateEffectiveKvCacheLayouts(cfg, metadata));
   auto unrotated = ResolveGlobalKvFormat(cfg).k;

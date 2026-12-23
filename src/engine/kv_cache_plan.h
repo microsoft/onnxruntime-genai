@@ -43,8 +43,9 @@ std::vector<int> PagedKeyValueLayerIds(const Config& config);
 std::vector<KvCacheFormatPair> ResolvePagedLayerKvFormats(const Config& config);
 
 // Checks the KV cache layout the decoder session declares against decoder.kv_cache.format when the format is strict:
-// storage dtype and head extent of every paged past key/value input, and the dtype and extent of its "<cache>_side"
-// plane. It also checks that every kv_cache.format.overrides selector takes effect. This does not prove codec
+// storage dtype and head extent of every paged past key/value input, and the dtype and extent of the side plane the
+// paged cache binds for it (ResolvePagedKeyValueSideBinding, PagedSideExtent). It also checks that every
+// kv_cache.format.overrides selector takes effect. This does not prove codec
 // semantics (for example rotation): ORT exposes tensor metadata here, not the effective attention codec. Layers whose
 // cache the session does not declare are skipped unless an override names them explicitly. Throws
 // std::invalid_argument on bad specs or selectors and std::runtime_error naming the first layout mismatch.

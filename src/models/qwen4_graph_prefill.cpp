@@ -694,6 +694,15 @@ void Qwen4GraphEngine::BuildFastPrefill() {
                                "\" input to hand off into the decode store");
     }
   }
+  if (prefill_head_) {
+    const auto& key = head_store_.at("past_key_values.0.key");
+    const auto& value = head_store_.at("past_key_values.0.value");
+    const bool has_side_plane = head_store_.count("past_key_values.0.key_side") != 0 ||
+                                head_store_.count("past_key_values.0.value_side") != 0;
+    RequireQwen4HeadPrefillStore({key->type, value->type, key->shape, value->shape, has_side_plane,
+                                  fast->head_kv_info.GetOutputDataType("key"),
+                                  fast->head_kv_info.GetOutputDataType("value")});
+  }
   if (fast->dense_info.HasOutput("logits")) Qwen4DenseLogitsElementBytes(fast->dense_info.GetOutputDataType("logits"));
 
   const size_t slots = static_cast<size_t>(capacity_) + 8;

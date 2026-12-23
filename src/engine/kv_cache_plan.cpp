@@ -10,6 +10,8 @@
 #include <string_view>
 #include <utility>
 
+#include "paged_key_value_cache.h"
+
 namespace Generators {
 
 namespace {
@@ -61,7 +63,7 @@ std::string NormalizeLegacyPreset(const std::string& preset) {
 // Applies a config granularity ("per_token_head", "g64", ...) to a resolved side by re-parsing its canonical spec with
 // that scale and no explicit scale dtype. The shared parser then selects the scale dtype of the implemented codec, as
 // for a spec written that way, so "fp8" with "per_token_head" is fp8_token_head whether "fp8" came from a preset or a
-// side. FP4 sides keep their scale dtype: the parser does not infer NVFP4's FP8 group scales.
+// side. FP4 sides keep their scale dtype: the parser infers NVFP4's FP8 scales for groups of 16 only.
 bool ApplyGranularity(KvFormat& f, std::string_view granularity, std::string& err) {
   const std::string g = ToLower(granularity);
   if (g.empty() || g == "auto") return true;
@@ -174,11 +176,11 @@ std::string ElementTypeName(int32_t type) {
   }
 }
 
-void ValidateEffectiveSide(const KvFormat& fmt, const std::string& name, int64_t head_size,
-                           const ModelStateMetadata& metadata) {
+void ValidateEffectiveSide(const KvFormat& fmt, const std::string& name, const Config::Model::Decoder& decoder,
+                           const ModelStateMetadata& metadata, int layer_id, bool is_key) {
   const auto actual_type = static_cast<int32_t>(metadata.GetInputDataType(name));
   // A side the format leaves at the model's activation type keeps the session's own dtype.
-  const auto expected = fmt.Layout(head_size, actual_type);
+  const auto expected = fmt.Layout(decoder.head_size, actual_type);
   const auto fail = [&](const std::string& what) {
     throw std::runtime_error(
         "decoder.kv_cache.format declares '" + onnxruntime::kv_cache::KvFormatToString(fmt) + "' for '" + name +
@@ -194,22 +196,24 @@ void ValidateEffectiveSide(const KvFormat& fmt, const std::string& name, int64_t
     fail("declares head extent " + std::to_string(shape.back()) + " instead of " +
          std::to_string(expected.data_extent));
   }
-  const std::string side_name = name + "_side";
-  const bool has_side = metadata.HasInput(side_name);
+  // The plane is the one the paged cache binds: "<cache>_side", or the configured scale cache, whose original name and
+  // rank a variant can keep.
+  const std::string auto_side_name = name + "_side";
   if (!expected.HasSidePlane()) {
-    if (has_side) fail("declares an unexpected side plane '" + side_name + "'");
+    if (metadata.HasInput(auto_side_name)) fail("declares an unexpected side plane '" + auto_side_name + "'");
     return;
   }
-  if (!has_side) fail("has no side plane input '" + side_name + "'");
+  const auto binding = ResolvePagedKeyValueSideBinding(decoder, metadata, layer_id, is_key);
+  if (!binding.present) fail("has no side plane input '" + auto_side_name + "'");
+  const std::string& side_name = binding.input_name;
   const auto side_type = static_cast<int32_t>(metadata.GetInputDataType(side_name));
   if (side_type != expected.side_type) {
     fail("declares side plane '" + side_name + "' as " + ElementTypeName(side_type) + " instead of " +
          ElementTypeName(expected.side_type));
   }
-  const auto side_shape = metadata.GetInputShape(side_name);
-  if (side_shape.empty() || (side_shape.back() >= 0 && side_shape.back() != expected.side_extent)) {
-    fail("declares side plane '" + side_name + "' extent " +
-         (side_shape.empty() ? std::string{"<scalar>"} : std::to_string(side_shape.back())) + " instead of " +
+  const int64_t side_extent = PagedSideExtent(metadata.GetInputShape(side_name), side_name);
+  if (side_extent != expected.side_extent) {
+    fail("declares side plane '" + side_name + "' extent " + std::to_string(side_extent) + " instead of " +
          std::to_string(expected.side_extent));
   }
 }
@@ -310,7 +314,7 @@ void ValidateEffectiveKvCacheLayouts(const Config& config, const ModelStateMetad
     const auto* ov = FindKvFormatOverride(config, lid, is_sliding);
     const bool explicitly_selected = ov != nullptr && std::find(ov->layers.begin(), ov->layers.end(), lid) != ov->layers.end();
     const KvCacheFormatPair pair = ResolveLayerKvFormat(config, lid, is_sliding, global);
-    const auto validate = [&](const KvFormat& fmt, const std::string& name_template) {
+    const auto validate = [&](const KvFormat& fmt, const std::string& name_template, bool is_key) {
       const std::string name = FormatKeyInputName(name_template, lid);
       if (!metadata.HasInput(name)) {
         if (explicitly_selected) {
@@ -323,10 +327,10 @@ void ValidateEffectiveKvCacheLayouts(const Config& config, const ModelStateMetad
       if (decoder.head_size <= 0) {
         throw std::runtime_error("decoder.kv_cache.format needs decoder.head_size to check the layout of '" + name + "'");
       }
-      ValidateEffectiveSide(fmt, name, decoder.head_size, metadata);
+      ValidateEffectiveSide(fmt, name, decoder, metadata, lid, is_key);
     };
-    validate(pair.k, decoder.inputs.past_key_names);
-    validate(pair.v, decoder.inputs.past_value_names);
+    validate(pair.k, decoder.inputs.past_key_names, /*is_key=*/true);
+    validate(pair.v, decoder.inputs.past_value_names, /*is_key=*/false);
   }
 }
 

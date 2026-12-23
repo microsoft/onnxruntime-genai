@@ -16,25 +16,45 @@ the cache storage types, and the side planes); ONNX Runtime does not change it w
 session, and GenAI rejects `session.kv_cache.*` session options. A package ships each format as a
 graph variant written by `python -m onnxruntime.tools.kv_cache_format_variant` next to the shared
 weights, and a runtime profile selects a variant and declares its format together
-(`overlay.model.decoder.filename` and `overlay.model.decoder.kv_cache`). The declaration is
-resolved after automatic runtime-profile selection. With `strict=true` (the default), session
-creation checks it against the session's tensor storage types, packed head extents, and side-plane
-types and extents. Qwen4 checks the selected target graph, including both dual-GPU partitions and
+(`overlay.model.decoder.filename` and `overlay.model.decoder.kv_cache`). Writing a variant needs an
+ONNX Runtime Python package built from `main` at or after commit `048b64ed7f13`; the 1.32 wheels do
+not include the tool. Running one needs the CUDA plugin execution provider from the same revision or
+later, built with the format's kernels.
+
+Profiles do not switch the graphs of a decoder pipeline: each `model.decoder.pipeline` stage names
+its own file, so a pipeline needs a separate `genai_config.json` for each set of stage variants.
+Selecting a profile that sets `decoder.filename` or `decoder.kv_cache` for a pipeline fails. When
+`qwen4_graph.prefill.dense.filename` names the base decoder graph (unified prefill), it follows the
+profile's decoder graph, so prefill stays unified.
+
+The declaration is resolved after automatic runtime-profile selection. With `strict=true` (the
+default), session creation checks it against the session's tensor storage types, packed head
+extents, and side-plane types and extents. The side plane it checks is the one the paged cache
+binds: `<cache>_side`, or the configured scale cache, which a variant can keep under its original
+name and in rank 3. Qwen4 checks the selected target graph, including both dual-GPU partitions and
 recreated sessions, against each partition's own paged layers. Qwen4 runs another graph of the
 package in place of the decoder graph (a context tier, an MTP draft count, or an offload target)
-only when that graph stores the decoder graph's KV cache formats, so a variant a profile selected
-stays in effect. These are **layout checks, not codec attestation**: ORT's session tensor metadata
-does not expose the effective attention codec or rotation, so equal-layout codecs such as rotated
-and unrotated INT8 cannot be distinguished. `strict=false` accepts a graph whose layout differs
-from the declaration; Qwen4 then treats a graph it cannot read as possibly CPTC. Preset names
-that the shared grammar parks (`bf16k_fp16v`, `int8_token_head`, `int4_token_head`, `sealkv_*`)
-still declare their formats.
+only when that graph is known to store the decoder graph's KV cache formats, so a variant a profile
+selected stays in effect. The comparison covers storage types and legacy quantization as well as the
+format attributes, so an INT8 graph exported without them is kept too; it does not compare the
+values of static scales. Only an undeclared native decoder graph can be replaced by a graph with
+another format. Graphs whose sessions share the MTP head cache (the fold target and `fold.head_r2`,
+or the S=1 and S=2 heads) must store it in the same format. When an Engine on another thread takes
+over a model, the sessions are recreated from the package files, which must keep the formats and
+cache tensors of the graphs the model was created with, including graphs the caller supplied from
+memory. The strict declaration checks are **layout checks, not codec attestation**: ORT's session
+tensor metadata does not expose the effective attention codec or rotation, so equal-layout codecs
+such as rotated and unrotated INT8 cannot be distinguished. `strict=false` accepts a graph whose
+layout differs from the declaration; Qwen4 then treats a graph it cannot read as possibly CPTC.
+Preset names that the shared grammar parks (`bf16k_fp16v`, `int8_token_head`, `int4_token_head`,
+`sealkv_*`) still declare their formats.
 
 Qwen4 runtime-format side planes are in-place stores, including on Stage 0 of a
 dual-GPU target. Each side-plane output shares its corresponding input allocation
 across ring phases and subsequent decode calls; it does not rotate with recurrent
 state banks. Separate dense prefill (`FastHandoff`) does not support packed or
-side-plane KV caches and rejects them at load time; use unified prefill or set
+side-plane KV caches and rejects them at load time, for the target's caches and
+for the MTP head cache that `prefill.head_kv` fills; use unified prefill or set
 `prefill.enabled=false` instead.
 
 > **Experimental low-level API:** An Engine creates model-bound Requests. `BeginTurn()` queues both

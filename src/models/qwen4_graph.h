@@ -180,12 +180,24 @@ struct Qwen4KvFormatFeatures {
   int resolved_elem_bytes{0};           // non-zero when a uniform native/static format overrides storage element width
 };
 
-// One KV cache layer of an exported graph: its past key input and the k_cache_format / v_cache_format attributes of the
-// nodes that read it (empty when the graph sets none). These are the formats ORT runs.
+// How a graph stores one side of a KV cache layer: the element type and last dimension of the cache input (0 when the
+// graph declares none, -1 for a symbolic dimension), and the k|v_cache_dtype / k|v_quant_type attributes that describe
+// a quantized cache of a graph without format attributes.
+struct Qwen4KvCacheSideStorage {
+  int elem_type{0};
+  int64_t head_extent{0};
+  std::string cache_dtype;
+  std::string quant_type;
+};
+
+// One KV cache layer of an exported graph: its past key input, the k_cache_format / v_cache_format attributes of the
+// nodes that read it (empty when the graph sets none), and how its caches are stored. These are the formats ORT runs.
 struct Qwen4KvCacheLayerFormat {
   std::string key_input;  // e.g. "past_key_values.3.key" or "head.past_key_values.0.key"
   std::string k_cache_format;
   std::string v_cache_format;
+  Qwen4KvCacheSideStorage k_storage{};
+  Qwen4KvCacheSideStorage v_storage{};
 };
 
 // The KV cache layers of a graph (top-level nodes consuming a "*past_key_values.N.key|value" input), or nullopt when the
@@ -205,13 +217,27 @@ Qwen4KvFormatFeatures ResolveQwen4KvFormatFeatures(const Config& config, Qwen4Kv
 
 // Whether a graph that runs in place of the configured decoder graph (a context tier, an MTP draft count, or an offload
 // target) must store the decoder graph's KV cache formats, so that a format variant the config or a runtime profile
-// selected stays in effect: when the decoder graph stores formats, or the config declares one. `decoder_layers` is
-// nullopt when the decoder graph cannot be read.
+// selected stays in effect: when the decoder graph has format attributes or stores a quantized cache (an INT8 graph
+// exported without them), when the config declares a format, or when the decoder graph cannot be read (nullopt).
 bool Qwen4GraphChoiceKeepsKvFormats(const std::optional<std::vector<Qwen4KvCacheLayerFormat>>& decoder_layers,
                                     bool format_declared);
 
-// Whether two graphs store the same KV cache formats on the same cache inputs.
+// Whether two graphs store the same KV cache formats on the same cache inputs: equal storage types, head extents, and
+// formats. A side without a format attribute has the format its storage type and quantization attributes imply, as in
+// ORT. False when a format cannot be determined. The values of static scales are not compared.
 bool SameQwen4KvFormats(std::span<const Qwen4KvCacheLayerFormat> a, std::span<const Qwen4KvCacheLayerFormat> b);
+
+// A graph whose session binds the shared MTP head KV cache. `layers` holds only its head cache layers (nullopt when the
+// graph cannot be read).
+struct Qwen4HeadKvGraph {
+  std::string label;
+  std::optional<std::vector<Qwen4KvCacheLayerFormat>> layers;
+};
+
+// Throws a std::runtime_error naming both graphs unless all of them store the head KV cache in the same format. ORT
+// checks the types and shapes of the bound tensors only, so graphs that disagree on the codec (for example on rotation)
+// would silently misread each other's rows. Graphs that cannot be read are accepted only when none can.
+void ValidateQwen4SharedHeadKvFormats(std::span<const Qwen4HeadKvGraph> graphs);
 
 void ValidateQwen4MultiSlotConfig(const Config& config, Qwen4KvCacheLayers layers = std::nullopt);
 
@@ -490,6 +516,19 @@ struct Qwen4CacheInput {
   int elem_type{0};
 };
 
+// What a session and its graph promise about the caches they bind: the KV cache layers of the graph (nullopt when it
+// cannot be read), and the cache inputs and outputs of the session.
+struct Qwen4KvCacheContract {
+  std::optional<std::vector<Qwen4KvCacheLayerFormat>> layers;
+  std::vector<Qwen4CacheInput> tensors;
+};
+
+// Throws a std::runtime_error naming `graph` unless a recreated session keeps the cache contract of the session it
+// replaces. The recreated session opens the package file, which can differ from the bytes the caller supplied for the
+// first session.
+void RequireSameQwen4KvCacheContract(const std::string& graph, const Qwen4KvCacheContract& original,
+                                     const Qwen4KvCacheContract& reopened);
+
 // The engine allocates every KV / position / index-key buffer from the shapes the graphs declare (materializing symbolic
 // cache-length dimensions from model.qwen4_graph.kv_capacity via ResolveQwen4CacheSlotShape), and its ledger and the
 // strides of the dense hand-off and of the head KV prefill come from model.qwen4_graph.kv_capacity. Throws a
@@ -527,6 +566,22 @@ Qwen4CacheStateKind ClassifyQwen4CacheState(const std::string& name);
 void RequireQwen4DenseHandoffStore(const std::string& name, ONNXTensorElementDataType store_type,
                                    const std::vector<int64_t>& store_slot_shape, ONNXTensorElementDataType dense_type,
                                    const std::vector<int64_t>& dense_shape);
+
+// The head cache of the separate prefill (FastHeadKvPrefill), and the types of the head-KV session's outputs.
+struct Qwen4HeadPrefillStore {
+  ONNXTensorElementDataType key_type{};
+  ONNXTensorElementDataType value_type{};
+  std::vector<int64_t> key_shape;
+  std::vector<int64_t> value_shape;
+  bool has_side_plane{};
+  ONNXTensorElementDataType source_key_type{};
+  ONNXTensorElementDataType source_value_type{};
+};
+
+// FastHeadKvPrefill writes K and V rows of 256 channels with one element width and no side planes: it copies 16-bit
+// rows as they are, or quantizes bfloat16 rows to int8 / float8e4m3fn. Throws a std::runtime_error at load time for any
+// other head cache instead of writing past its buffers.
+void RequireQwen4HeadPrefillStore(const Qwen4HeadPrefillStore& store);
 
 // Target-cache-equivalent blocks reserved out of `engine.dynamic_batching.num_blocks` for the DFlash 2 drafter's paged KV
 // rings, optional prefix snapshot rings, and embedding scratch across `max_batch` request slots at `block_size` tokens per
@@ -1508,12 +1563,19 @@ struct Qwen4GraphModel : Model {
   void InitializeDecodeState(bool is_session_recreation = false);
   void RecreateCapturedSessions();
   void ValidateTargetKvCacheLayouts() const;
+  // The KV cache layers of a package graph (nullopt when it cannot be read). A recreated session opens the package
+  // file, because the bytes a caller supplied for the first session need not outlive model construction.
+  std::optional<std::vector<Qwen4KvCacheLayerFormat>> ReadKvCacheLayers(const std::string& filename,
+                                                                        bool is_session_recreation) const;
+  Qwen4KvCacheContract KvCacheContractOf(OrtSession& session, const std::string& filename,
+                                         bool is_session_recreation) const;
   // Creates the single-GPU target session from the package path and records the SpeculativePrefixCommit opt-in of the
   // graph it loaded.
   std::unique_ptr<OrtSession> CreateTargetSession(OrtEnv& ort_env, const std::string& filename,
                                                   bool is_session_recreation);
   bool target_commit_uses_active_rows_{false};
   std::string target_filename_, head_s1_filename_, head_s2_filename_, head_r2_filename_;
+  std::map<std::string, Qwen4KvCacheContract> kv_cache_contracts_;  // of the sessions a thread handoff recreates
   std::atomic<bool> leased_{false};
   std::atomic<bool> context_healthy_{true};
   BackendCapabilities resolved_capabilities_;
