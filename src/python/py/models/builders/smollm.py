@@ -16,11 +16,15 @@ class SmolLM3Model(LlamaModel):
         # SmolLM3 uses per-layer conditional RoPE and Sliding Window Attention.
         # So, we temporarily modify the model's attributes before calling the
         # base `make_attention` method, then restore them immediately after.
+        original_rope = self.attention_attrs["rope"]
         original_use_rope = self.attention_attrs["use_rope_in_attn"]
         original_window_size = self.window_size
 
-        # Enable/disable RoPE for the current layer.
-        self.attention_attrs["use_rope_in_attn"] = bool(self.no_rope_layers[layer_id])
+        # NoPE layers (no_rope_layers[layer_id] == 0) must skip RoPE entirely. Turning off only
+        # `use_rope_in_attn` would make the base builder emit standalone RotaryEmbedding ops instead.
+        if not self.no_rope_layers[layer_id]:
+            self.attention_attrs["rope"] = False
+            self.attention_attrs["use_rope_in_attn"] = False
 
         # Set the sliding window size for the current layer.
         assert self.layer_types[layer_id] in {"sliding_attention", "full_attention"}
@@ -31,5 +35,6 @@ class SmolLM3Model(LlamaModel):
         super().make_attention(layer_id, attention, root_input, **kwargs)
 
         # Restore original values
+        self.attention_attrs["rope"] = original_rope
         self.attention_attrs["use_rope_in_attn"] = original_use_rope
         self.window_size = original_window_size
