@@ -50,7 +50,7 @@ from onnx_graph import (
     save_model,
     write_new_text,
 )
-from quant_utils import prepack_sm80, quantize_blockwise, sm80_prepack_supported, swiglu_block4_order
+from quant_utils import prepack_sm80, quantize_blockwise, short_scales, sm80_prepack_supported, swiglu_block4_order
 from safetensors.torch import load_file
 
 # GenAI's "int4" shorthand means per-(token, head) scales; the static calibrated scales are per channel.
@@ -216,7 +216,7 @@ class GlimmerBuilder:
                     f"{name}: GPTQ codes {tuple(codes[0].shape)} / {codes[1].dtype} scales do not fit {bits}-bit "
                     f"[{n}, {k}] with {scale_dtype} activations"
                 )
-            packed, scales = codes
+            packed, scales = codes[0], short_scales(codes[1])
         else:
             packed, scales = quantize_blockwise(weight, bits, block, scale_dtype)
         attrs = {}
