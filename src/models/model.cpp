@@ -927,16 +927,37 @@ void State::ClearIO() {
 }
 
 void State::SetActiveAdapter(Adapters* adapters, const std::string& adapter_name) {
-  if (!adapters_) {
-    adapters_ = adapters->shared_from_this();
-  } else if (adapters_.get() != adapters) {
+  if (!adapters) {
+    throw std::runtime_error("Adapters container must not be null.");
+  }
+  if (adapters_ && adapters_.get() != adapters) {
     // Two different instances of Adapters are being used. The Generator state can only manage
     // active adapters from a single Adapters container.
     throw std::runtime_error("Generator state can only register a single Adapters container.");
   }
 
-  run_options_->AddActiveLoraAdapter(*adapters_->AcquireAdapter(adapter_name));
-  adapter_names_.push_back(adapter_name);
+  auto adapters_ref = adapters_ ? adapters_ : adapters->shared_from_this();
+  std::string name_copy{adapter_name};
+  adapter_names_.reserve(adapter_names_.size() + 1);
+
+  const OrtLoraAdapter* lora_adapter = adapters->AcquireAdapter(adapter_name);
+  try {
+    run_options_->AddActiveLoraAdapter(*lora_adapter);
+  } catch (...) {
+    adapters->ReleaseAdapter(adapter_name);
+    throw;
+  }
+
+  adapter_names_.push_back(std::move(name_copy));
+  adapters_ = std::move(adapters_ref);
+}
+
+void State::CommitPreparedAdapter(std::shared_ptr<Adapters>&& adapters,
+                                  std::unique_ptr<OrtRunOptions>&& run_options,
+                                  std::string&& adapter_name) noexcept {
+  run_options_ = std::move(run_options);
+  adapter_names_.push_back(std::move(adapter_name));
+  adapters_ = std::move(adapters);
 }
 
 State::~State() {
