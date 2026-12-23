@@ -107,6 +107,13 @@ MultiModalLanguageModel::MultiModalLanguageModel(std::unique_ptr<Config> config,
     vision_session_options_ = OrtSessionOptions::Create();
     vision_device_ = CreateSessionOptionsFromConfig(config_->model.vision.session_options.has_value() ? config_->model.vision.session_options.value() : config_->model.decoder.session_options, *vision_session_options_, true, /*disable_graph_capture=*/true);
     vision_session_ = CreateSession(ort_env, config_->model.vision.filename, vision_session_options_.get());
+    // Graph bytes handed over with OgaConfigAddModelData need only outlive model creation, so a
+    // video encoder supplied that way cannot wait for the first video request.
+    if (const auto& video_filename = config_->model.vision.video_filename;
+        !video_filename.empty() && !config_->memory_assets_only_ &&
+        config_->model_data_spans_.count(video_filename) != 0) {
+      GetVideoVisionSession();
+    }
   }
 
   if (speech) {
