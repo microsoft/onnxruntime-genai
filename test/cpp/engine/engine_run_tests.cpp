@@ -2020,6 +2020,84 @@ TEST_F(EngineRunTest, DestroyingEngineClosesRequestWhosePublicHandleSurvives) {
   EXPECT_NO_THROW(public_request.Release());
 }
 
+// The static Engine sizes its cache from the longest request's MaxSessionTokens() and consults the device KV
+// block size. The dummy decoder declares a fixed present sequence length, so the buffer must not be padded,
+// and the request limits stay unchanged either way.
+TEST(StaticCacheManagerTest, AllocateKeepsGraphFixedCacheUnpaddedWithDeviceBlockSize) {
+  class BlockSizeDevice final : public DeviceInterface {
+   public:
+    BlockSizeDevice(Model& model, size_t block_size)
+        : model_{model}, inner_{*model.p_device_kvcache_}, block_size_{block_size} {
+      model_.p_device_kvcache_ = this;
+    }
+    BlockSizeDevice(const BlockSizeDevice&) = delete;
+    BlockSizeDevice& operator=(const BlockSizeDevice&) = delete;
+    ~BlockSizeDevice() { model_.p_device_kvcache_ = &inner_; }
+
+    DeviceType GetType() const override { return inner_.GetType(); }
+    void InitOrt(const OrtApi& api, Ort::Allocator& allocator) override { inner_.InitOrt(api, allocator); }
+    Ort::Allocator& GetAllocator() override { return inner_.GetAllocator(); }
+    std::unique_ptr<OrtMemoryInfo> GetMemoryInfo() const override { return inner_.GetMemoryInfo(); }
+    std::string GetExecutionProviderName() const override { return inner_.GetExecutionProviderName(); }
+    std::shared_ptr<DeviceBuffer> AllocateBase(size_t size) override { return inner_.AllocateBase(size); }
+    std::shared_ptr<DeviceBuffer> WrapMemoryBase(void* memory, size_t size) override {
+      return inner_.WrapMemoryBase(memory, size);
+    }
+    std::unique_ptr<Search> CreateGreedy(const GeneratorParams& params) override { return inner_.CreateGreedy(params); }
+    std::unique_ptr<Search> CreateBeam(const GeneratorParams& params) override { return inner_.CreateBeam(params); }
+    std::unique_ptr<KeyValueCache> CreateKeyValueCache(State& state) override {
+      return inner_.CreateKeyValueCache(state);
+    }
+    size_t GetKeyValueCacheBlockSize(const Config::SessionOptions& /*session_options*/) const override {
+      ++block_size_queries_;
+      return block_size_;
+    }
+    void Synchronize() override { inner_.Synchronize(); }
+
+    size_t BlockSizeQueries() const { return block_size_queries_; }
+
+   private:
+    Model& model_;
+    DeviceInterface& inner_;
+    size_t block_size_;
+    mutable size_t block_size_queries_{};
+  };
+
+  for (const size_t block_size : {size_t{0}, size_t{16}}) {
+    SCOPED_TRACE(block_size);
+    auto config = CreateConfig(
+        GetOrtEnv(), MODEL_PATH "engine/dummy-decoder", nullptr, R"({"model":{"type":"llama"}})");
+    config->engine.dynamic_batching.reset();
+    config->model.decoder.sliding_window.reset();
+    config->search.past_present_share_buffer = true;
+    auto model = CreateModel(GetOrtEnv(), std::move(config));
+    BlockSizeDevice device{*model, block_size};
+
+    auto engine = std::make_shared<Engine>(model);
+    auto longest = CreateEngineRequest(engine, 20);
+    auto shorter = CreateEngineRequest(engine, 12);
+    longest->BeginTurn(std::array<int32_t, 3>{2, 3, 4}, std::optional<size_t>{1});
+    shorter->BeginTurn(std::array<int32_t, 2>{5, 6}, std::optional<size_t>{1});
+
+    StaticCacheManager cache{model};
+    std::vector<std::shared_ptr<Request>> batch{longest, shorter};
+    ASSERT_TRUE(cache.CanAllocate(batch));
+    cache.Allocate(batch);
+
+    EXPECT_GT(device.BlockSizeQueries(), 0U);
+    ASSERT_NE(cache.Cache(), nullptr);
+    ASSERT_FALSE(cache.Cache()->outputs_.empty());
+    for (const auto* present : cache.Cache()->outputs_) {
+      const auto shape = present->GetTensorTypeAndShapeInfo()->GetShape();
+      ASSERT_EQ(shape.size(), 4U);
+      EXPECT_EQ(shape[0], 2);
+      EXPECT_EQ(shape[2], 20);
+    }
+    EXPECT_EQ(longest->MaxSessionTokens(), 20U);
+    EXPECT_EQ(shorter->MaxSessionTokens(), 12U);
+  }
+}
+
 TEST_F(EngineRunTest, StaticBatchingPreservesOrderingAndReusesResidentContinuation) {
   model_->config_->engine.dynamic_batching.reset();
   auto trace = std::make_shared<CallTrace>();

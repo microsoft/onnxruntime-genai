@@ -982,7 +982,7 @@ void EnsureDeviceOrtInit(DeviceInterface& device, const Config& config) {
   // CPU Allocator is a special case, it's not in the owned 'allocator_device_' table below so we handle it separately
   // OpenVINO delegates to the CPU device allocator
   auto type = device.GetType();
-  if (type == DeviceType::CPU || type == DeviceType::OpenVINO)
+  if (type == DeviceType::CPU || type == DeviceType::OpenVINO || !device.UsesInitSessionAllocator())
     return;
 
   auto& allocator = GetOrtGlobals()->device_allocators_[static_cast<int>(type)];
@@ -1538,7 +1538,7 @@ static DeviceInterface* AppendSessionProviders(Model& model,
                                                bool disable_graph_capture = false) {
   auto session_device = SetProviderSessionOptions(session_options, config_session_options.providers,
                                                   config_session_options.provider_options, is_primary_session_options,
-                                                  *model.config_, disable_graph_capture);
+                                                  *model.config_, disable_graph_capture, &model.provider_lifetimes_);
 
   if (!model.p_device_) {
     model.p_device_ = session_device;
