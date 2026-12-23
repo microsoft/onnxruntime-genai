@@ -37,6 +37,7 @@ class _FakeGQAModel:
     get_qk_norm_weight_names = Model.get_qk_norm_weight_names
     get_kv_cache_scale_names = Model.get_kv_cache_scale_names
     extend_with_optional_inputs = Model.extend_with_optional_inputs
+    append_tree_parent_ids_input = Model.append_tree_parent_ids_input
     get_qk_norm_weight_inputs = Model.get_qk_norm_weight_inputs
     get_kv_cache_scale_inputs = Model.get_kv_cache_scale_inputs
     get_attention_op_attributes = Model.get_attention_op_attributes
@@ -169,6 +170,37 @@ def test_quantized_paged_attention_emits_scale_inputs_and_attributes():
     assert node["attributes"]["v_quant_type"] == "PER_CHANNEL"
     # PagedAttention derives the cache element type from the tensor, so it has no bit-width attribute.
     assert "kv_cache_bit_width" not in node["attributes"]
+
+
+@pytest.mark.parametrize("quant_mode", ["PER_CHANNEL", "PER_TOKEN"])
+def test_paged_attention_binds_tree_parent_ids_at_input_23(quant_mode):
+    model = _FakeGQAModel("cuda")
+    model.kv_cache_attrs = {"quant_scheme": "int8", "quant_mode": quant_mode, "bit_width": 8}
+    model.input_names = {
+        "tree_parent_ids": "tree_parent_ids",
+        "past_key_values.key_scale": {3: "past_key_values.3.key_scale"},
+        "past_key_values.value_scale": {3: "past_key_values.3.value_scale"},
+    }
+    model.output_names = {
+        "present.key_scale": {3: "present.3.key_scale"},
+        "present.value_scale": {3: "present.3.value_scale"},
+    }
+
+    model.make_paged_attention(
+        "/paged",
+        layer_id=3,
+        q_path="q",
+        k_path="k",
+        v_path="v",
+        cumulative_sequence_lengths="cumulative_sequence_lengths",
+        past_sequence_lengths="past_sequence_lengths",
+        block_table="block_table",
+    )
+
+    inputs = model.nodes[-1]["inputs"]
+    assert len(inputs) == 24
+    assert inputs[23] == "tree_parent_ids"
+    assert inputs.count("tree_parent_ids") == 1
 
 
 def test_quantized_paged_attention_requires_layer_id():

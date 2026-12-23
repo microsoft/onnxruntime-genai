@@ -239,6 +239,12 @@ std::optional<std::vector<std::string>> ReadQwen4OnnxOutputNames(const std::file
 // reading any initializer. Returns nullopt when the file cannot be read or contains no `SpeculativePrefixCommit` node with an
 // integer `head_rows` attribute.
 std::optional<int64_t> ReadQwen4OnnxSpeculativePrefixCommitHeadRows(const std::filesystem::path& model_file);
+bool Qwen4OnnxPrefixCommitUsesActiveRows(const std::filesystem::path& model_file);
+bool Qwen4OnnxPrefixCommitUsesActiveRows(std::span<const std::byte> model_bytes);
+// Runs `load`, which creates a session from `model_file` by path, and returns the graph's
+// SpeculativePrefixCommit `use_active_verify_rows` opt-in. The opt-in, size and modification time are read
+// before and after `load`; a file replaced while the session was loading is rejected with std::runtime_error.
+bool LoadQwen4TargetGraphByPath(const std::filesystem::path& model_file, const std::function<void()>& load);
 
 // Throws std::runtime_error if a fold target's `SpeculativePrefixCommit` node declares a `head_rows` attribute that does not
 // match the target's inferred `verify_rows`.
@@ -351,6 +357,11 @@ struct Qwen4DflashWarmupPlan {
 };
 Qwen4DflashWarmupPlan PlanQwen4DflashWarmup(bool warmup, int verify_rows, int num_banks) noexcept;
 
+// Whether the DFlash warmup actually steps `plan.target_tokens` through the target graphs: it is skipped when the KV
+// capacity, less one verify window, cannot hold one rotation of every ring bank, which leaves the target uncaptured.
+bool Qwen4DflashWarmupRunsTarget(const Qwen4DflashWarmupPlan& plan, int capacity, int verify_rows,
+                                 int num_banks) noexcept;
+
 // Whether the DFlash drafter session skips the input sanitizer of ORT's paged attention, which it does by default: the
 // engine hands the drafter well-formed inputs. ORT_PAGED_ATTENTION_SKIP_SANITIZER=0 (or false) keeps the sanitizer and
 // =1 (or true) skips it; any other non-empty value throws std::invalid_argument, as for every boolean switch of
@@ -430,6 +441,94 @@ bool SampleQwen4DraftProposal(Config::Model::Dflash2::SampledProposal proposal, 
 
 // Whether the loaded plane library implements the word-14 active verify row protocol (dflash_select + capability bit).
 bool Qwen4PlaneSupportsActiveVerifyRows(const Qwen4Plane& plane) noexcept;
+
+// Whether verification may be trimmed for a target whose SpeculativePrefixCommit does not set use_active_verify_rows=1.
+// Such a commit honors the active-row count only through the pointer a captured CUDA graph holds (onnxruntime#34551),
+// so every live verify run must replay a graph captured during warmup (`cuda_graph`, and `warmup`: the warmup steps
+// through the target graphs, see Qwen4DflashWarmupRunsTarget), and the CUDA EP must contain that fix. The EP is loaded
+// independently of the ONNX Runtime core and exposes no capability for the fix, so neither the core version nor the
+// active-row run config key proves it; only `provider_override` == "1" (ORT_QWEN4_VERIFY_ACTIVE_ROWS_PROVIDER_COMMIT)
+// declares it. Without that declaration verification stays at full width.
+bool Qwen4TrimsVerifyRowsWithoutCommitAttribute(std::string_view provider_override, bool cuda_graph, bool warmup);
+
+// Defaults the CUDA EP prefill fast paths (ep.cuda.matmul_nbits_w8a8_prefill, ep.cuda.hyper_connection_hc8_fused_up,
+// ep.cuda.hyper_connection_hc8_w8a8_down_prefill and ep.cuda.router_gate_up_w8a8_prefill) to "1" on a target or Stage 0
+// session's options; each applies only where the EP supports it, and an entry already present (such as "0") is kept.
+void ApplyQwen4CudaPrefillDefaults(OrtSessionOptions& options);
+
+// Where the target session runs its routed experts, resolved after the peer (parallel_devices) and Stage 0 pipeline
+// (pipeline_devices) layouts add their own offload session options. kUnknown is a model that never resolved a layout.
+// kAutoOffload is a single-GPU target whose unconstrained "auto" offload lets the CUDA EP keep every expert resident
+// when they fit in the free VRAM it measures at session creation; the EP does not report that outcome, so the
+// placement stays unresolved.
+enum class Qwen4ExpertPlacement {
+  kUnknown,
+  kFullGpu,
+  kOffload,
+  kAutoOffload,
+  kPeer,
+  kSplit,
+};
+const char* Qwen4ExpertPlacementName(Qwen4ExpertPlacement placement) noexcept;
+
+// The DFlash2 active verify row rules of the device selector (request bits 28..30 of dflash_select_req).
+enum class Qwen4DflashRule {
+  kRawRate = 0,
+  kCalRate = 1,
+  kCalCurve = 2,
+};
+const char* Qwen4DflashRuleName(Qwen4DflashRule rule) noexcept;
+
+// Default per-row verify costs, in thousandths of a single-row target step, that the rate rules trade acceptance
+// against: raw_rate or cal_rate under expert offload (every extra row adds cold experts), raw_rate on a full GPU, and
+// cal_rate on a full GPU. cal_curve defaults to a curve scale of 1.0 (1000).
+inline constexpr int kQwen4OffloadVerifyRowCostMilli = 120;
+inline constexpr int kQwen4FullGpuVerifyRowCostMilli = 50;
+inline constexpr int kQwen4CalibratedFullGpuVerifyRowCostMilli = 30;
+inline constexpr int kQwen4DefaultCurveScaleMilli = 1000;
+
+// What ConfigureActiveVerifyRows reads. The strings are the raw environment values (empty when unset):
+// ORT_QWEN4_VERIFY_ACTIVE_ROWS, ORT_QWEN4_DFLASH_RULE, ORT_QWEN4_VERIFY_ROW_COST, ORT_QWEN4_DFLASH_CURVE_SCALE and
+// ORT_QWEN4_VERIFY_ACTIVE_ROWS_MARGIN.
+struct Qwen4ActiveVerifyRowsInputs {
+  Qwen4ExpertPlacement placement{Qwen4ExpertPlacement::kUnknown};
+  bool package_offload_enabled{};  // the decoder's configured offload; decides only for peer, split and unknown layouts
+  bool supports_rule_mode{};       // QWEN4_PLANE_CAP_DFLASH_RULE_MODE
+  bool selector_is_top16{};        // model.dflash2.selector_top_k == 16
+  bool has_select_req{};           // the plane exports dflash_select_req
+  int verify_rows{};
+  std::optional<int> configured_margin;  // model.qwen4_graph.verify_active_rows_margin
+  std::string active_rows;
+  std::string rule;
+  std::string row_cost;
+  std::string curve_scale;
+  std::string margin;
+};
+
+// The active verify row settings a run uses. param_milli is in thousandths and never 0 (0 asks the device selector for
+// its built-in default): for raw_rate and cal_rate it is the cost of each verify row past the first, as a fraction of a
+// single-row target step; for cal_curve it scales the measured full-GPU latency curve T(t) / T(2) - 1.
+struct Qwen4ActiveVerifyRowsPolicy {
+  bool enabled{};
+  // An environment setting asked for a row floor, a rule, a row cost or a curve scale: a run that cannot honor it fails
+  // instead of silently verifying every row.
+  bool explicit_request{};
+  int floor_rows{};
+  int margin{};
+  int initial_rows{};
+  Qwen4DflashRule rule{Qwen4DflashRule::kRawRate};
+  int param_milli{};
+};
+
+// Whether any of the active verify row environment settings is an explicit request (see explicit_request above).
+bool IsExplicitQwen4ActiveVerifyRowsRequest(const Qwen4ActiveVerifyRowsInputs& inputs);
+
+// Validates the inputs and resolves the policy. Throws std::invalid_argument for an unknown rule, a malformed or
+// out-of-range row floor, margin, row cost or curve scale, a row cost given to cal_curve, a curve scale given to a rate
+// rule, and a rule or cost given while trimming is off. Throws std::runtime_error for an explicit calibrated rule that
+// the plane library or the drafter's top-k cannot run. The calibrated cal_rate rule is the default only for a resolved
+// full-GPU placement; peer, split and unknown placements keep raw_rate and the package-offload cost choice.
+Qwen4ActiveVerifyRowsPolicy ResolveQwen4ActiveVerifyRowsPolicy(const Qwen4ActiveVerifyRowsInputs& inputs);
 
 // Computes the next cycle's active verify row cap from the number of committed tokens (1 + accepted drafts) and the actual
 // row count selected for the cycle that just completed.
@@ -575,6 +674,11 @@ struct Qwen4MoeOffloadSettings {
 };
 
 Qwen4MoeOffloadSettings ParseQwen4MoeOffloadSettings(const std::vector<Config::NamedString>& config_entries);
+
+// The expert placement of a single-GPU target session from the offload settings it was created with: disabled keeps
+// every expert on the GPU, a constrained offload (required/1/on, or an explicit device_expert_bytes) offloads, and an
+// unconstrained "auto" is kAutoOffload because only the CUDA EP knows whether the experts fit.
+Qwen4ExpertPlacement ResolveQwen4SingleGpuExpertPlacement(const Qwen4MoeOffloadSettings& settings) noexcept;
 
 // Offloaded target warmup must stay eager after the first capture pass: CUDA graph replays bypass ORT's per-run warmup
 // control. Live runs reuse the graph ids captured during warmup on their execution thread. Null when offload is disabled,
@@ -1092,12 +1196,24 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   int active_verify_rows_{0};
   int active_rows_floor_{0};
   int active_rows_margin_{0};
-  // Per-extra-row verify cost (thousandths of a single-row step) the device draft-length selector trades acceptance
-  // against; 0 keeps the selector's built-in default.
-  static constexpr int kDefaultVerifyRowCostMilli = 120;
-  static constexpr int kDefaultFullGpuVerifyRowCostMilli = 50;
-  int active_rows_cost_milli_{0};
+  int active_rows_cost_milli_{0};  // Qwen4ActiveVerifyRowsPolicy::param_milli
+  int active_rows_rule_mode_{0};   // Qwen4DflashRule: 0 = raw_rate, 1 = cal_rate, 2 = cal_curve
   bool active_rows_inflight_{false};
+  // Whether the cycle in flight copies its selected row count to stage_host_[16]: only the margin feedback and the
+  // opt-in statistics read it, so the default full-GPU policy (margin 0) queues no extra device-to-host copy.
+  bool active_rows_readback_inflight_{false};
+  // Opt-in (tests): count the cycles below. Enabling it reads back the selected row count of every trimmed cycle.
+  bool active_rows_stats_enabled_{false};
+  // Cycles that ran with a device-selected verify window while the statistics were enabled: how many, how many computed
+  // fewer than verify_rows_ rows, the selected rows summed, and how many committed fewer tokens than they selected.
+  struct ActiveVerifyRowsStats {
+    size_t cycles{};
+    size_t trimmed_cycles{};
+    size_t selected_rows{};
+    size_t rejected_cycles{};
+  };
+  ActiveVerifyRowsStats active_rows_stats_;
+  bool log_live_batch_runs_{false};
   using RegisterHostReadyFn = int (*)(const void* input, const uint32_t* ready);
   struct UnregisterHostReady {
     RegisterHostReadyFn set{};
@@ -1406,6 +1522,7 @@ struct Qwen4GraphModel : Model {
   void PoisonExecutionContext() noexcept { context_healthy_.store(false); }
   bool IsExecutionContextHealthy() const noexcept { return context_healthy_.load(); }
   const BackendCapabilities& ResolvedBackendCapabilities() const noexcept { return resolved_capabilities_; }
+  bool TargetCommitUsesActiveRows() const noexcept { return target_commit_uses_active_rows_; }
 
   // The CPU embedding table that PrepRow gathers rows from (data is null when the model has none; see embed_mapping_).
   Qwen4EmbeddingTable EmbeddingTable() const;
@@ -1419,6 +1536,7 @@ struct Qwen4GraphModel : Model {
   uint64_t single_gpu_elastic_reclaim_bytes_{0};
   Qwen4OrtSetElasticReclaimFn ort_set_elastic_reclaim_fn_{nullptr};
   bool dual_gpu_{false};
+  Qwen4ExpertPlacement expert_placement_{Qwen4ExpertPlacement::kUnknown};
   int stage0_device_id_{-1};
   int stage1_device_id_{0};
   // Destroyed after the Stage 0 session (declared below), also when the constructor throws after creating it.
@@ -1459,6 +1577,11 @@ struct Qwen4GraphModel : Model {
   void InitializeDecodeState(bool is_session_recreation = false);
   void RecreateCapturedSessions();
   void ValidateTargetKvCacheLayouts() const;
+  // Creates the single-GPU target session from the package path and records the SpeculativePrefixCommit opt-in of the
+  // graph it loaded.
+  std::unique_ptr<OrtSession> CreateTargetSession(OrtEnv& ort_env, const std::string& filename,
+                                                  bool is_session_recreation);
+  bool target_commit_uses_active_rows_{false};
   std::string target_filename_, head_s1_filename_, head_s2_filename_, head_r2_filename_;
   std::atomic<bool> leased_{false};
   std::atomic<bool> context_healthy_{true};

@@ -7,7 +7,7 @@
 
 namespace Generators {
 
-inline constexpr size_t kSpeculativeAcceptanceLengthBins = 8;
+inline constexpr size_t kSpeculativeAcceptanceLengthBins = 32;
 
 // Separates draft work from output delivery and exposes the speedup formula terms.
 // Target-dependent formula fields are zero without a baseline or when guidance is active.
@@ -40,6 +40,9 @@ struct SpeculativeStats {
   size_t dflash2_failures{};
   size_t dflash2_disables{};
   size_t dflash2_admission_misses{};
+  size_t dflash2_adaptive_width_2{};
+  size_t dflash2_adaptive_width_4{};
+  size_t dflash2_adaptive_width_7{};
   size_t full_accept_rounds{};
   size_t partial_accept_rounds{};
   size_t zero_accept_rounds{};

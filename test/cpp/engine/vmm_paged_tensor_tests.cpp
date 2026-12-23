@@ -56,8 +56,11 @@ class ScopedEnvVar {
 };
 
 struct FakeVmmDevice final : DeviceInterface {
+  explicit FakeVmmDevice(int ordinal = 0) : ordinal_{ordinal} {}
+  ~FakeVmmDevice() { ElasticKvMoeCoordinator::ForgetDevice(this); }
   DeviceType GetType() const override { return DeviceType::CUDA; }
-  int GetDeviceId(const ProviderOptions*) override { return 0; }
+  int GetDeviceId(const ProviderOptions*) override { return ordinal_; }
+  const int ordinal_;
   void InitOrt(const OrtApi&, Ort::Allocator&) override {}
   Ort::Allocator& GetAllocator() override {
     return GetDeviceInterface(DeviceType::CPU)->GetAllocator();
@@ -351,6 +354,116 @@ TEST(VmmPagedTensorTest, DestroyingExpandedPoolRestoresRemainingPinnedFloor) {
   coord->UnregisterPool(&pool_expanded);
   EXPECT_EQ(dev.last_reclaim_bytes, 0u);
   coord->UnregisterPool(&pool_idle);
+}
+
+TEST(VmmPagedTensorTest, ProcessTeardownKeepsRetainedReclaimFloorForReinitializedInterface) {
+  uint64_t retained_floor = 0;
+  {
+    FakeVmmDevice dev;
+    dev.free_vram_bytes = 512ULL << 20;  // Below floor -> triggers reclaim
+    int pool = 1;
+    {
+      auto coord = ElasticKvMoeCoordinator::ForDevice(&dev);
+      coord->RegisterPool(&pool, false);
+      coord->BeforeMapBytes(128ULL << 20, /*target_end_block=*/600, /*pinned=*/false, &pool);
+      const uint64_t target = coord->CurrentReclaimTargetBytes();
+      retained_floor = 64ULL << 20;
+      ASSERT_GT(target, retained_floor);
+      // Only as much of the target as the pages the pool could not unmap occupy stays reserved for the next
+      // coordinator on this device; the rest is released.
+      coord->UnregisterPool(&pool, retained_floor);
+      EXPECT_EQ(coord->CurrentReclaimTargetBytes(), retained_floor);
+      EXPECT_EQ(dev.last_reclaim_bytes, retained_floor);
+    }
+    EXPECT_EQ(ElasticKvMoeCoordinator::ForDevice(&dev)->CurrentReclaimTargetBytes(), retained_floor);
+
+    // Production teardown (OrtGlobals destruction) retires every interface's coordinator, but the abandoned pages still
+    // occupy the CUDA context, so an interface created after reinitialization keeps their floor.
+    ElasticKvMoeCoordinator::ForgetAllDevices();
+    FakeVmmDevice other_gpu(1);
+    auto other_coord = ElasticKvMoeCoordinator::ForDevice(&other_gpu);
+    EXPECT_EQ(other_coord->CurrentReclaimTargetBytes(), 0u);
+    int other_pool = 3, other_session = 4;
+    other_coord->RegisterPool(&other_pool, false, &other_session);
+    EXPECT_TRUE(other_gpu.reclaim_history.empty());
+    other_coord->UnregisterPool(&other_pool);
+
+    // The replacement CUDA session is sent the floor when it registers a pool and again once its decode warmup has run,
+    // even though no later map is short of free VRAM.
+    FakeVmmDevice reinitialized;
+    reinitialized.free_vram_bytes = 20ULL << 30;
+    auto reinit_coord = ElasticKvMoeCoordinator::ForDevice(&reinitialized);
+    EXPECT_EQ(reinit_coord->CurrentReclaimTargetBytes(), retained_floor);
+    EXPECT_TRUE(reinitialized.reclaim_history.empty());
+    int new_pool = 5, new_session = 6;
+    reinit_coord->RegisterPool(&new_pool, false, &new_session);
+    EXPECT_EQ(reinitialized.reclaim_history, std::vector<uint64_t>{retained_floor});
+    reinit_coord->BeforeMapBytes(128ULL << 20, /*target_end_block=*/600, /*pinned=*/false, &new_pool);
+    EXPECT_EQ(reinitialized.reclaim_history.size(), 1u);
+    reinit_coord->NoteTargetDecodeReady(&new_session);
+    EXPECT_EQ(reinitialized.reclaim_history, (std::vector<uint64_t>{retained_floor, retained_floor}));
+    // Releasing the replacement pool keeps the floor of the pages that are still abandoned.
+    reinit_coord->UnregisterPool(&new_pool);
+    EXPECT_EQ(reinitialized.last_reclaim_bytes, retained_floor);
+    EXPECT_EQ(reinit_coord->CurrentReclaimTargetBytes(), retained_floor);
+  }
+  // Destroying the fake devices frees their pages, which retires the floor.
+  FakeVmmDevice fresh;
+  EXPECT_EQ(ElasticKvMoeCoordinator::ForDevice(&fresh)->CurrentReclaimTargetBytes(), 0u);
+}
+
+TEST(VmmPagedTensorTest, AbandonedPagesRetainNoMoreThanTheReclaimTargetTheyNeeded) {
+  FakeVmmDevice dev(2);
+  auto coord = ElasticKvMoeCoordinator::ForDevice(&dev);
+  int roomy = 1, tight = 2, leaky = 3;
+  // Pages mapped into spare VRAM needed no reclaim, so abandoning them reserves nothing.
+  coord->RegisterPool(&roomy);
+  coord->UnregisterPool(&roomy, 256ULL << 20);
+  EXPECT_EQ(coord->CurrentReclaimTargetBytes(), 0u);
+  // Leaks accumulate up to the target in effect, and a later clean release cannot lower what they hold.
+  dev.free_vram_bytes = 512ULL << 20;
+  coord->RegisterPool(&tight);
+  coord->RegisterPool(&leaky);
+  coord->BeforeMapBytes(128ULL << 20, /*target_end_block=*/600, /*pinned=*/false, &tight);
+  const uint64_t target = coord->CurrentReclaimTargetBytes();
+  ASSERT_GT(target, 128ULL << 20);
+  coord->UnregisterPool(&leaky, 64ULL << 20);
+  coord->UnregisterPool(&tight);
+  EXPECT_EQ(coord->CurrentReclaimTargetBytes(), 64ULL << 20);
+  coord->RegisterPool(&leaky);
+  coord->BeforeMapBytes(128ULL << 20, /*target_end_block=*/600, /*pinned=*/false, &leaky);
+  const uint64_t grown_target = coord->CurrentReclaimTargetBytes();
+  ASSERT_GT(grown_target, 64ULL << 20);
+  // A leak larger than the target in effect reserves only that target.
+  coord->UnregisterPool(&leaky, grown_target * 4);
+  EXPECT_EQ(coord->CurrentReclaimTargetBytes(), grown_target);
+  EXPECT_EQ(dev.last_reclaim_bytes, grown_target);
+}
+
+TEST(VmmPagedTensorTest, AbandonedPagesAfterAnotherPoolPinsKeepTheCombinedReclaimTarget) {
+  ScopedEnvVar floor_env("ORT_GENAI_VMM_FREE_FLOOR_MIB", "1792");
+  constexpr uint64_t kMiB = 1ULL << 20;
+  FakeVmmDevice dev(3);
+  // Each 1 MiB map is exactly 64 MiB short of the free-VRAM floor, so each one grows the target by one 64 MiB step.
+  dev.free_vram_bytes = static_cast<size_t>((1792 + 1 - 64) * kMiB);
+  auto coord = ElasticKvMoeCoordinator::ForDevice(&dev);
+  int pinned_pool = 1, leaky_pool = 2;
+  coord->RegisterPool(&pinned_pool);
+  coord->RegisterPool(&leaky_pool);
+  coord->BeforeMapBytes(kMiB, /*target_end_block=*/1, /*pinned=*/true, &pinned_pool);
+  ASSERT_EQ(coord->CurrentReclaimTargetBytes(), 64 * kMiB);
+  coord->BeforeMapBytes(kMiB, /*target_end_block=*/1, /*pinned=*/false, &leaky_pool);
+  ASSERT_EQ(coord->CurrentReclaimTargetBytes(), 128 * kMiB);
+  // The abandoned 64 MiB and the pinned 64 MiB are different allocations; both still need their reclaimed headroom.
+  coord->UnregisterPool(&leaky_pool, 64 * kMiB);
+  EXPECT_EQ(coord->CurrentReclaimTargetBytes(), 128 * kMiB);
+  EXPECT_EQ(dev.last_reclaim_bytes, 128 * kMiB);
+  coord->UpdatePoolExpanded(&pinned_pool, false);
+  EXPECT_EQ(coord->CurrentReclaimTargetBytes(), 128 * kMiB);
+  // Once the pinned pool is gone only the abandoned pages remain.
+  coord->UnregisterPool(&pinned_pool);
+  EXPECT_EQ(coord->CurrentReclaimTargetBytes(), 64 * kMiB);
+  EXPECT_EQ(dev.last_reclaim_bytes, 64 * kMiB);
 }
 
 TEST(VmmPagedTensorTest, ReleaseAllLeavesPagesMappedWhenSynchronizeFails) {

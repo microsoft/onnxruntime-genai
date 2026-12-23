@@ -19,6 +19,7 @@
 #include <limits>
 #include <numeric>
 #include <sstream>
+#include <unordered_set>
 
 #if defined(__APPLE__) && defined(__aarch64__)
 #include <arm_neon.h>
@@ -123,6 +124,35 @@ TargetTokenSelection BuildTopKTargetSelection(
 
 namespace {
 
+void TraceUbTreeTargetRow(const Request& request, int64_t position, int32_t node,
+                          std::span<const float> scores, int32_t target) {
+  int32_t runner_up = -1;
+  for (size_t i = 0; i < scores.size(); ++i) {
+    const auto token = static_cast<int32_t>(i);
+    if (token != target && !std::isnan(scores[i]) &&
+        (runner_up < 0 || scores[i] > scores[static_cast<size_t>(runner_up)])) {
+      runner_up = token;
+    }
+  }
+  std::ostringstream record;
+  record << std::setprecision(9)
+         << "{\"event\":\"ubtree_target_row\",\"request\":" << reinterpret_cast<uintptr_t>(&request)
+         << ",\"turn\":" << request.CurrentTurnId() << ",\"position\":" << position
+         << ",\"past\":" << request.ProcessedSequenceLength() << ",\"node\":" << node
+         << ",\"target\":" << target << ",\"target_logit\":";
+  const auto write_logit = [&](int32_t token) {
+    if (token >= 0 && static_cast<size_t>(token) < scores.size() && std::isfinite(scores[static_cast<size_t>(token)])) {
+      record << scores[static_cast<size_t>(token)];
+    } else {
+      record << "null";
+    }
+  };
+  write_logit(target);
+  record << ",\"runner_up\":" << runner_up << ",\"runner_up_logit\":";
+  write_logit(runner_up);
+  std::cout << "SpeculativeTrace " << record.str() << "}" << std::endl;
+}
+
 // Collapses Request::SelectNextToken's dispatch into the single (k, p, temperature) triple that
 // each branch ends up handing to the sampler on CUDA, where SelectTop() is SampleTopKTopP(1, 0, 1),
 // SampleTopK(k, t) is SampleTopKTopP(k, 1, t) and SampleTopP(p, t) is SampleTopKTopP(-1, p, t).
@@ -194,10 +224,11 @@ TopKScores TryDeviceTopKScoresPerRow(DeviceInterface& device,
 
 TargetTokenSelection BuildTargetSelection(
     size_t row, DeviceSpan<float> logits, const EffectiveTurnPolicy& policy,
-    const TopKScores& topk, SampledCategorical& scratch) {
+    const TopKScores& topk, SampledCategorical& scratch, std::unordered_set<DeviceBuffer*>& downloaded) {
   TargetTokenSelection selection;
-  if (topk.k == 0) {
-    const auto cpu_logits = logits.CopyDeviceToCpu();
+  if (topk.k == 0 || policy.top_k <= 0 || policy.top_k > topk.k) {
+    const auto cpu_logits =
+        downloaded.insert(&logits.GetBuffer()).second ? logits.CopyDeviceToCpu() : logits.CpuSpan();
     ComputeSampledCategorical(cpu_logits, policy.top_k, policy.top_p,
                               policy.temperature, scratch);
     selection.indices = scratch.indices;
@@ -472,6 +503,7 @@ std::vector<DeviceSpan<float>> ScheduledRequests::SelectSampledRows(
     std::vector<DeviceSpan<float>>& verify_rows,
     std::vector<std::vector<int32_t>>& selected_tokens,
     std::vector<size_t>& confirmed_draft_counts,
+    std::vector<std::vector<size_t>>& sampled_tree_evaluated,
     std::vector<std::vector<std::mt19937>>& rng_checkpoints,
     std::vector<int32_t>& greedy_tokens) {
   std::vector<DeviceSpan<float>> sampled_rows;
@@ -500,10 +532,18 @@ std::vector<DeviceSpan<float>> ScheduledRequests::SelectSampledRows(
         step_has_greedy_drafts |= request->TurnPolicy().IsGreedy();
         const int eos_floor = request->TurnEosFloor();
         const int64_t committed_length = request->CommittedSequenceLength();
+        const bool is_tree = request->HasDraftTree();
+        const auto tree_depths = request->DraftTreeDepths();
         for (size_t offset = 0; offset <= draft_count; ++offset) {
-          const int64_t row_length = committed_length + static_cast<int64_t>(offset);
-          if (row_length >= eos_floor) {
+          const int64_t row_length =
+              committed_length + (is_tree && offset < tree_depths.size()
+                                      ? static_cast<int64_t>(tree_depths[offset])
+                                      : static_cast<int64_t>(offset));
+          if (!is_tree && row_length >= eos_floor) {
             break;
+          }
+          if (row_length >= eos_floor) {
+            continue;
           }
           // Staged drafts already extend Search's sequence; each verification row needs its
           // own logical length, including the correction/bonus row, before argmax or top-k.
@@ -523,21 +563,13 @@ std::vector<DeviceSpan<float>> ScheduledRequests::SelectSampledRows(
       step_has_greedy_drafts ? TryDeviceArgmaxPerRow(*model_->p_device_inputs_, verify_rows)
                              : std::vector<int32_t>{};
   bool verification_rows_downloaded = false;
+  std::unordered_set<DeviceBuffer*> downloaded_logits;
   if (step_has_greedy_drafts && row_argmax.empty()) {
     row_argmax.resize(verify_rows.size());
-    const bool rows_share_buffer =
-        !verify_rows.empty() &&
-        std::all_of(verify_rows.begin() + 1, verify_rows.end(),
-                    [&verify_rows](const DeviceSpan<float>& row) {
-                      return row.SameBufferAs(verify_rows.front());
-                    });
-    if (rows_share_buffer) {
-      verify_rows.front().CopyDeviceToCpu();
-    }
     for (size_t row = 0; row < verify_rows.size(); ++row) {
-      const auto row_values = rows_share_buffer
-                                  ? verify_rows[row].CpuSpan()
-                                  : verify_rows[row].CopyDeviceToCpu();
+      auto& logits = verify_rows[row];
+      const auto row_values =
+          downloaded_logits.insert(&logits.GetBuffer()).second ? logits.CopyDeviceToCpu() : logits.CpuSpan();
       row_argmax[row] = HostVerificationArgMax(row_values);
     }
     verification_rows_downloaded = true;
@@ -557,12 +589,211 @@ std::vector<DeviceSpan<float>> ScheduledRequests::SelectSampledRows(
       *model_->p_device_inputs_, verify_rows, max_sampling_top_k);
   SampledCategorical sampling_scratch;
   std::vector<DeviceSpan<float>> traced_buffers;
+  const auto tree_trace = model_->config_->model.decoder.inputs.tree_parent_ids.empty()
+                              ? std::string{}
+                              : GetEnv("ORT_GENAI_TRACE_SPECULATIVE");
+  const bool trace_tree_rows = !tree_trace.empty() && tree_trace.front() == '1';
+  const auto trace_scores = [&](DeviceSpan<float>& logits) -> std::span<const float> {
+    return downloaded_logits.insert(&logits.GetBuffer()).second ? logits.CopyDeviceToCpu() : logits.CpuSpan();
+  };
   size_t row = 0;
   for (size_t i = 0; i < requests_.size(); ++i) {
     const size_t draft_count =
         i < draft_token_counts_.size() ? draft_token_counts_[i] : 0;
     if (draft_count == 0) {
+      if (trace_tree_rows && !verify_rows[row].empty() && requests_[i]->IsChunkComplete() &&
+          requests_[i]->TurnPolicy().IsGreedy()) {
+        const auto scores = trace_scores(verify_rows[row]);
+        TraceUbTreeTargetRow(*requests_[i], requests_[i]->CommittedSequenceLength(),
+                             -1, scores, HostVerificationArgMax(scores));
+      }
       sampled_rows.push_back(verify_rows[row++]);
+      continue;
+    }
+
+    if (requests_[i]->HasDraftTree()) {
+      const auto parent_ids_span = requests_[i]->DraftTreeParentIds();
+      std::vector<int32_t> parent_ids(parent_ids_span.begin(), parent_ids_span.end());
+      const auto drafts_span = requests_[i]->StagedDraftTokens();
+      std::vector<int32_t> drafts_copy(drafts_span.begin(), drafts_span.end());
+      size_t evaluated = 0;
+      const auto match_child = [&](int32_t parent, int32_t token) -> int32_t {
+        for (size_t node = static_cast<size_t>(parent) + 1; node <= draft_count; ++node) {
+          if (parent_ids[node] == parent) {
+            ++evaluated;
+            if (drafts_copy[node - 1] == token) {
+              return static_cast<int32_t>(node);
+            }
+          }
+        }
+        return -1;
+      };
+      if (!requests_[i]->TurnPolicy().IsGreedy()) {
+        if (sampled_tree_evaluated.empty()) {
+          sampled_tree_evaluated.resize(requests_.size());
+        }
+        auto& evaluated_per_token = sampled_tree_evaluated[i];
+        evaluated_per_token.reserve(draft_count + 1);
+        const bool checkpoint_rng = requests_[i]->stop_controller_ != nullptr;
+        if (checkpoint_rng) {
+          rng_checkpoints[i].reserve(draft_count + 1);
+        }
+        const auto draft_distributions = requests_[i]->StagedDraftTokenDistributions();
+        const bool ratio_verification = draft_distributions.size() == draft_count;
+        const size_t token_budget = requests_[i]->RemainingTurnTokenBudget();
+        requests_[i]->RewindDraftsForTransaction(0);
+        std::vector<int32_t> accepted_drafts;
+        std::vector<int32_t> accepted_nodes{0};
+        int32_t cur = 0;
+        if (ratio_verification) {
+          std::vector<float> residual_probs;
+          std::vector<size_t> target_slots_by_token;
+          std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
+          while (selected_tokens[i].size() < token_budget) {
+            const size_t target_row = row + static_cast<size_t>(cur);
+            const auto selection = BuildTargetSelection(
+                target_row, verify_rows[target_row],
+                requests_[i]->TurnPolicy(), topk, sampling_scratch, downloaded_logits);
+            residual_probs = selection.probs;
+            target_slots_by_token.clear();
+
+            int32_t matched_child = -1;
+            int32_t accepted_token = -1;
+            for (size_t node = static_cast<size_t>(cur) + 1; node <= draft_count; ++node) {
+              if (parent_ids[node] != cur) {
+                continue;
+              }
+              ++evaluated;
+              const int32_t draft_token = drafts_copy[node - 1];
+              const auto& draft_dist = draft_distributions[node - 1];
+              const float p_tok =
+                  GetSparseTokenProbability(selection.indices, residual_probs, draft_token);
+              const float q_tok =
+                  GetSparseTokenProbability(draft_dist.indices, draft_dist.probs, draft_token);
+              if (uniform(requests_[i]->rng_) < ComputeAcceptProb(p_tok, q_tok)) {
+                matched_child = static_cast<int32_t>(node);
+                accepted_token = draft_token;
+                break;
+              }
+              float sum_res = 0.0f;
+              if (selection.indices.size() == verify_rows[target_row].size()) {
+                // Index the full vocabulary once per target row so each rejection only subtracts
+                // the proposal's support before summing the residual in the original order.
+                if (target_slots_by_token.empty()) {
+                  target_slots_by_token.resize(selection.indices.size());
+                  for (size_t k = 0; k < selection.indices.size(); ++k) {
+                    target_slots_by_token[static_cast<size_t>(selection.indices[k])] = k;
+                  }
+                }
+                for (size_t k = 0; k < draft_dist.indices.size(); ++k) {
+                  const auto token = static_cast<size_t>(draft_dist.indices[k]);
+                  if (token < target_slots_by_token.size()) {
+                    float& probability = residual_probs[target_slots_by_token[token]];
+                    const float diff = probability - draft_dist.probs[k];
+                    probability = diff > 0.0f ? diff : 0.0f;
+                  }
+                }
+                sum_res = std::accumulate(residual_probs.begin(), residual_probs.end(), 0.0f);
+              } else {
+                for (size_t k = 0; k < selection.indices.size(); ++k) {
+                  const float q_yk = GetSparseTokenProbability(
+                      draft_dist.indices, draft_dist.probs, selection.indices[k]);
+                  const float diff = residual_probs[k] - q_yk;
+                  residual_probs[k] = diff > 0.0f ? diff : 0.0f;
+                  sum_res += residual_probs[k];
+                }
+              }
+              if (sum_res > 0.0f && std::isfinite(sum_res)) {
+                for (float& v : residual_probs) {
+                  v /= sum_res;
+                }
+              } else {
+                matched_child = static_cast<int32_t>(node);
+                accepted_token = draft_token;
+                break;
+              }
+            }
+
+            evaluated_per_token.push_back(evaluated);
+            if (matched_child >= 0) {
+              selected_tokens[i].push_back(accepted_token);
+              if (checkpoint_rng) {
+                rng_checkpoints[i].push_back(requests_[i]->rng_);
+              }
+              if (requests_[i]->IsStopToken(accepted_token)) {
+                break;
+              }
+              accepted_drafts.push_back(accepted_token);
+              accepted_nodes.push_back(matched_child);
+              cur = matched_child;
+              continue;
+            }
+
+            const int32_t corr_token =
+                SampleSparseToken(selection.indices, residual_probs, requests_[i]->rng_);
+            selected_tokens[i].push_back(corr_token);
+            if (checkpoint_rng) {
+              rng_checkpoints[i].push_back(requests_[i]->rng_);
+            }
+            break;
+          }
+        } else {
+          while (selected_tokens[i].size() < token_budget) {
+            const auto selection = BuildTargetSelection(
+                row + static_cast<size_t>(cur), verify_rows[row + static_cast<size_t>(cur)],
+                requests_[i]->TurnPolicy(), topk, sampling_scratch, downloaded_logits);
+            const int32_t token = SampleTargetToken(selection, requests_[i]->rng_);
+            const int32_t matched_child = match_child(cur, token);
+            evaluated_per_token.push_back(evaluated);
+            selected_tokens[i].push_back(token);
+            if (checkpoint_rng) {
+              rng_checkpoints[i].push_back(requests_[i]->rng_);
+            }
+            if (requests_[i]->IsStopToken(token)) {
+              break;
+            }
+            if (matched_child < 0) {
+              break;
+            }
+            accepted_drafts.push_back(token);
+            accepted_nodes.push_back(matched_child);
+            cur = matched_child;
+          }
+        }
+        requests_[i]->StageAcceptedTreePath(accepted_drafts, accepted_nodes);
+        confirmed_draft_counts[i] = accepted_drafts.size();
+        sampled_rows.push_back({});
+        row += draft_count + 1;
+        continue;
+      }
+
+      std::vector<int32_t> accepted_drafts;
+      std::vector<int32_t> accepted_nodes{0};
+      std::vector<size_t> evaluated_per_token;
+      evaluated_per_token.reserve(draft_count + 1);
+      int32_t cur = 0;
+      const int64_t committed_length = requests_[i]->CommittedSequenceLength();
+      while (true) {
+        const size_t target_row = row + static_cast<size_t>(cur);
+        const int32_t pred = row_argmax[target_row];
+        if (trace_tree_rows) {
+          TraceUbTreeTargetRow(*requests_[i], committed_length + static_cast<int64_t>(accepted_drafts.size()),
+                               cur, trace_scores(verify_rows[target_row]), pred);
+        }
+        const int32_t matched_child = match_child(cur, pred);
+        evaluated_per_token.push_back(evaluated);
+        if (matched_child < 0) {
+          break;
+        }
+        accepted_drafts.push_back(pred);
+        accepted_nodes.push_back(matched_child);
+        cur = matched_child;
+      }
+      requests_[i]->StageAcceptedTreePath(accepted_drafts, accepted_nodes);
+      requests_[i]->CommitAcceptedDraftsForTransaction(accepted_drafts.size(), evaluated_per_token);
+      greedy_tokens[i] = row_argmax[row + static_cast<size_t>(cur)];
+      sampled_rows.push_back(verify_rows[row + static_cast<size_t>(cur)]);
+      row += draft_count + 1;
       continue;
     }
 
@@ -601,7 +832,7 @@ std::vector<DeviceSpan<float>> ScheduledRequests::SelectSampledRows(
              selected_tokens[i].size() < token_budget) {
         const auto selection = BuildTargetSelection(
             row + accepted_count, verify_rows[row + accepted_count],
-            requests_[i]->TurnPolicy(), topk, sampling_scratch);
+            requests_[i]->TurnPolicy(), topk, sampling_scratch, downloaded_logits);
         int32_t token;
         bool accepted = false;
         if (ratio_verification) {
@@ -635,7 +866,7 @@ std::vector<DeviceSpan<float>> ScheduledRequests::SelectSampledRows(
           selected_tokens[i].size() < token_budget) {
         const auto selection = BuildTargetSelection(
             row + draft_count, verify_rows[row + draft_count],
-            requests_[i]->TurnPolicy(), topk, sampling_scratch);
+            requests_[i]->TurnPolicy(), topk, sampling_scratch, downloaded_logits);
         selected_tokens[i].push_back(
             SampleTargetToken(selection, requests_[i]->rng_));
         if (checkpoint_rng) {
@@ -1056,10 +1287,11 @@ void ScheduledRequests::GenerateNextTokensForTransaction(
   auto verify_rows = ProcessLogits();
   std::vector<std::vector<int32_t>> selected_tokens;
   std::vector<size_t> confirmed_draft_counts;
+  std::vector<std::vector<size_t>> sampled_tree_evaluated;
   std::vector<std::vector<std::mt19937>> rng_checkpoints;
   std::vector<int32_t> greedy_tokens;
   auto logits = SelectSampledRows(verify_rows, selected_tokens, confirmed_draft_counts,
-                                  rng_checkpoints, greedy_tokens);
+                                  sampled_tree_evaluated, rng_checkpoints, greedy_tokens);
   const bool guidance_applied = TryApplyBatchedGuidanceMasks(logits);
   results.assign(requests_.size(), RequestStepResult{});
   std::vector<bool> sampled_by_batched_sampler(requests_.size(), false);
@@ -1140,6 +1372,8 @@ void ScheduledRequests::GenerateNextTokensForTransaction(
 
     const auto commit_sampled_stage = [&](size_t request_index, size_t stage) {
       auto& request = requests_[request_index];
+      const bool tree = !sampled_tree_evaluated.empty() &&
+                        !sampled_tree_evaluated[request_index].empty();
       // The plan's original sequence_length_before, plus accepted_draft_count_ (prior stages
       // only -- never this one), always equals CurrentSequenceLength() just before this stage's
       // own append. Every earlier stage advanced Search and accepted_draft_count_ by exactly one,
@@ -1163,7 +1397,7 @@ void ScheduledRequests::GenerateNextTokensForTransaction(
         // but not accepted. A trailing bonus token was never proposed and contributes to neither.
         if (stage < confirmed_draft_counts[request_index]) {
           request->PromoteFinalStageAsAcceptedDraft(final_result);
-        } else if (stage < stage_plan.draft_token_count) {
+        } else if (!tree && stage < stage_plan.draft_token_count) {
           request->MarkFinalStageAsEvaluatedNonAcceptedDraft();
         }
         results[request_index] = final_result;
@@ -1177,6 +1411,9 @@ void ScheduledRequests::GenerateNextTokensForTransaction(
         throw std::logic_error("An accepted sampled draft unexpectedly ended the request.");
       } else {
         request->AppendAcceptedSampledToken(stage_result.token);
+      }
+      if (tree) {
+        request->evaluated_draft_count_ = sampled_tree_evaluated[request_index][stage];
       }
     };
 

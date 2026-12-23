@@ -21,6 +21,9 @@
 #include <vector>
 
 #include <gtest/gtest.h>
+#if defined(ORTGENAI_TEST_CUDA_GRAPHS)
+#include <cuda_runtime_api.h>
+#endif
 
 #include "config.h"
 #include "logging.h"
@@ -948,6 +951,20 @@ TEST(Qwen4PleTableTest, AutomaticPinFailureRollsBackBeforeStagedReads) {
     EXPECT_NE(std::string_view(error.what()).find("cudaHostUnregister"), std::string_view::npos);
   }
   EXPECT_EQ(StubPlaneState::unregistered_ptrs, StubPlaneState::registered_ptrs);
+#if defined(_WIN32)
+  ASSERT_EQ(StubPlaneState::registered_ptrs.size(), 1u);
+  MEMORY_BASIC_INFORMATION memory{};
+  ASSERT_NE(VirtualQuery(StubPlaneState::registered_ptrs.front(), &memory, sizeof(memory)), 0u);
+  EXPECT_EQ(memory.State, static_cast<DWORD>(MEM_COMMIT));
+  if (memory.State == MEM_COMMIT) {
+    // The test stub never actually registers the view with CUDA.
+    if (memory.Type == MEM_MAPPED) {
+      EXPECT_TRUE(UnmapViewOfFile(memory.AllocationBase));
+    } else {
+      EXPECT_TRUE(VirtualFree(memory.AllocationBase, 0, MEM_RELEASE));
+    }
+  }
+#endif
 
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
@@ -1227,7 +1244,8 @@ TEST(Qwen4PlaneCapabilityTest, DescribesCapabilitiesByName) {
   EXPECT_EQ(DescribeQwen4PlaneCapabilities(QWEN4_PLANE_CAP_Q8_0_PLE), "q8_0_ple");
   EXPECT_EQ(DescribeQwen4PlaneCapabilities(QWEN4_PLANE_CAP_ACTIVE_VERIFY_ROWS), "active_verify_rows");
   EXPECT_EQ(DescribeQwen4PlaneCapabilities(QWEN4_PLANE_ALL_CAPABILITIES),
-            "int8_embedding, int8_ple, negative_pos_add_batch, batched_prep, conv_history_first_replay, ctx_slot_stride, iq4_nl_ple, q8_0_ple, active_verify_rows");
+            "int8_embedding, int8_ple, negative_pos_add_batch, batched_prep, conv_history_first_replay, "
+            "ctx_slot_stride, iq4_nl_ple, q8_0_ple, active_verify_rows, dflash_rule_mode");
   // A bit that this build has no name for is reported, not dropped.
   EXPECT_EQ(DescribeQwen4PlaneCapabilities(QWEN4_PLANE_CAP_INT8_PLE | (1ull << 40)), "int8_ple, unknown bits 0x10000000000");
 }
@@ -1261,7 +1279,7 @@ TEST(Qwen4PlaneCapabilityTest, RequireCapabilitiesNamesTheMissingCapabilityWhatR
     const std::string message = error.what();
     EXPECT_NE(message.find("the fold package requires the plane capability int8_embedding, negative_pos_add_batch, "
                            "batched_prep, conv_history_first_replay, ctx_slot_stride, iq4_nl_ple, q8_0_ple, "
-                           "active_verify_rows, which"),
+                           "active_verify_rows, dflash_rule_mode, which"),
               std::string::npos)
         << message;
   }
@@ -8076,6 +8094,71 @@ TEST_F(Qwen4PlaneDflashSelectTest, ScalarRequestsOverrideStaleWord14WithFloorCap
   }
 }
 
+TEST_F(Qwen4PlaneDflashSelectTest, CalibratedRulesSelectRowsThroughBothRequestPaths) {
+  ASSERT_TRUE(plane_->dflash_select != nullptr);
+  ASSERT_TRUE(plane_->dflash_select_req != nullptr);
+  ASSERT_NE(plane_->capabilities & QWEN4_PLANE_CAP_DFLASH_RULE_MODE, 0ull);
+  KernelTestDevice device{*plane_};
+  constexpr int kDrafts = 7;
+  constexpr int kTopK = 16;
+  struct Case {
+    std::array<float, kDrafts> conditional;
+    int mode;
+    int param_milli;
+    int floor;
+    int cap;
+    int64_t chosen;
+  };
+  constexpr std::array<float, kDrafts> kBelow{.69f, .69f, .69f, .69f, .69f, .69f, .69f};
+  constexpr std::array<float, kDrafts> kAbove{.71f, .71f, .71f, .71f, .71f, .71f, .71f};
+  constexpr std::array<float, kDrafts> kCurve{.60f, .1375f, .9999f, .9999f, .9999f, .9999f, .9999f};
+  const Case cases[] = {
+      // The raw tail discount would put both lattices below the 0.70 calibration boundary.
+      {kBelow, 1, 30, 2, 8, 5},
+      {kAbove, 1, 30, 2, 8, 7},
+      // At scale 1, the global peak is 8, but the best allowed count in [2, 4] is 2, not 4.
+      {kCurve, 2, 1000, 0, 255, 8},
+      {kCurve, 2, 1000, 2, 4, 2},
+      {kCurve, 2, 1000, 3, 4, 3},
+      {kCurve, 2, 250, 2, 4, 4},
+      {kCurve, 2, 1500, 2, 8, 2},
+  };
+  for (const Case& c : cases) {
+    DflashLattice lattice{kDrafts, kTopK, std::vector<int32_t>(kDrafts * kTopK),
+                          std::vector<float>(kDrafts * kTopK * kTopK)};
+    for (int step = 0; step < kDrafts; ++step) {
+      const float p = c.conditional[step];
+      const float runner_up = std::log((1.0f - p) / (p * (kTopK - 1)));
+      for (int index = 0; index < kTopK; ++index) {
+        lattice.candidates[step * kTopK + index] = 100 + step * kTopK + index;
+        float* row = lattice.scores.data() + (step * kTopK + index) * kTopK;
+        std::fill_n(row, kTopK, runner_up);
+        row[step + 1] = 0.0f;
+      }
+    }
+    const PlaneBuffer candidates = device.Upload(lattice.candidates);
+    const PlaneBuffer scores = device.Upload(lattice.scores);
+    const int64_t packed_req = -((static_cast<int64_t>(c.mode) << 28) | (static_cast<int64_t>(c.param_milli) << 16) |
+                                 (c.floor << 8) | c.cap);
+    for (bool scalar : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "mode=" << c.mode << ", param=" << c.param_milli << ", floor=" << c.floor
+                                        << ", cap=" << c.cap << ", p0=" << c.conditional[0] << ", scalar=" << scalar);
+      auto words = DflashControlSentinels();
+      words[QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD] = scalar ? 8 : packed_req;
+      const PlaneBuffer control = device.Upload(words);
+      ASSERT_EQ(scalar ? plane_->dflash_select_req(device.stream(), candidates.data(), scores.data(), control.data(),
+                                                   kDrafts, kTopK, packed_req)
+                       : plane_->dflash_select(device.stream(), candidates.data(), scores.data(), control.data(),
+                                               kDrafts, kTopK),
+                0);
+      words = device.Download<int64_t>(control, kDflashControlWords);
+      EXPECT_EQ(words[QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD], c.chosen);
+      words[QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD] = 0;
+      EXPECT_EQ(words, SelectOnTheHost(lattice));
+    }
+  }
+}
+
 TEST_F(Qwen4PlaneDflashSelectTest, PositiveScalarRequestsClearWord14AndZeroRetainsLegacyBehavior) {
   ASSERT_TRUE(plane_->dflash_select_req != nullptr) << "the plane library has no dflash_select_req";
   ASSERT_NE(plane_->capabilities & QWEN4_PLANE_CAP_ACTIVE_VERIFY_ROWS, 0ull);
@@ -8199,6 +8282,48 @@ TEST_F(Qwen4PlaneDflashSelectTest, ConsecutiveScalarRequestsOperateWithoutHostRe
   EXPECT_EQ(step_and_check(lattice_a, cand_a_dev, scores_a_dev, 1, "round 5 positive clears 2 -> 0"), 0);
   EXPECT_EQ(step_and_check(lattice_b, cand_b_dev, scores_b_dev, 0, "round 6 zero keeps cleared 0"), 0);
 }
+
+#if defined(ORTGENAI_TEST_CUDA_GRAPHS)
+TEST_F(Qwen4PlaneDflashSelectTest, GraphReplaysReplaceStaleActiveRowsWithoutHostSynchronization) {
+  ASSERT_NE(plane_->dflash_select_req, nullptr);
+  KernelTestDevice device{*plane_};
+  const DflashLattice lattice{3, 2, {11, 12, 21, 22, 31, 32}, std::vector<float>(12, 0.0f)};
+  const auto candidates = device.Upload(lattice.candidates);
+  const auto scores = device.Upload(lattice.scores);
+  const auto control = device.Upload(DflashControlSentinels());
+  constexpr size_t kRoundBytes = kDflashControlWords * sizeof(int64_t);
+  PlaneBuffer snapshots{*plane_, 3 * kRoundBytes, device.stream()};
+  const auto stream = static_cast<cudaStream_t>(device.stream());
+  const std::array<int64_t, 3> requests{-((3 << 8) | 3), 1, -((2 << 8) | 2)};
+  std::array<std::unique_ptr<CUgraphExec_st, decltype(&cudaGraphExecDestroy)>, 3> execs{{{nullptr, cudaGraphExecDestroy}, {nullptr, cudaGraphExecDestroy}, {nullptr, cudaGraphExecDestroy}}};
+  for (size_t i = 0; i < requests.size(); ++i) {
+    ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), cudaSuccess);
+    const int select = plane_->dflash_select_req(device.stream(), candidates.data(), scores.data(), control.data(),
+                                                 lattice.drafts, lattice.top_k, requests[i]);
+    const int copy = plane_->memcpy_d2d(snapshots.data() + i * kRoundBytes, control.data(), kRoundBytes, device.stream());
+    cudaGraph_t captured{};
+    const auto end_capture = cudaStreamEndCapture(stream, &captured);
+    const std::unique_ptr<CUgraph_st, decltype(&cudaGraphDestroy)> graph{captured, cudaGraphDestroy};
+    ASSERT_EQ(end_capture, cudaSuccess);
+    ASSERT_EQ(select, 0);
+    ASSERT_EQ(copy, 0);
+    cudaGraphExec_t executable{};
+    ASSERT_EQ(cudaGraphInstantiate(&executable, graph.get(), 0), cudaSuccess);
+    execs[i].reset(executable);
+  }
+  for (const auto& executable : execs) {
+    ASSERT_EQ(cudaGraphLaunch(executable.get(), stream), cudaSuccess);
+  }
+  const auto words = device.Download<int64_t>(snapshots, requests.size() * kDflashControlWords);
+  auto expected = SelectOnTheHost(lattice);
+  const std::array<int64_t, 3> rows{3, 0, 2};
+  for (size_t i = 0; i < rows.size(); ++i) {
+    SCOPED_TRACE(i);
+    expected[QWEN4_PLANE_CTL_ACTIVE_ROWS_WORD] = rows[i];
+    EXPECT_TRUE(std::equal(expected.begin(), expected.end(), words.begin() + i * kDflashControlWords));
+  }
+}
+#endif
 
 // The error of an earlier call that nobody read (here a memset of a null pointer) is not the error of the selection that follows.
 TEST_F(Qwen4PlaneDflashSelectTest, AnErrorAnEarlierCallLeftUnreadDoesNotFailTheLaunch) {

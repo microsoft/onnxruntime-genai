@@ -129,9 +129,7 @@ def _hf_details_with(monkeypatch, auto_config):
         return LFM2AudioModel.load_config(name)
 
     monkeypatch.setattr(builder_module, "AutoConfig", types.SimpleNamespace(from_pretrained=from_pretrained))
-    monkeypatch.setattr(
-        builder_module, "AutoTokenizer", types.SimpleNamespace(from_pretrained=lambda *args, **kwargs: None)
-    )
+    monkeypatch.setattr(builder_module.Model, "load_tokenizer", lambda *args, **kwargs: None)
     monkeypatch.setattr(builder_module, "add_special_token_ids", lambda config, tokenizer: None)
     monkeypatch.setattr(builder_module, "LFM2AudioModel", types.SimpleNamespace(load_config=load_config))
     return calls

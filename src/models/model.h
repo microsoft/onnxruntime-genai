@@ -97,6 +97,9 @@ struct State {
   virtual void SetRunOption(const char* key, const char* value);
   void SetRunOptions(const Config::RunOptions& config_run_options);
   virtual void SetExtraInputs(const std::vector<ExtraInput>& extra_inputs) {}
+  // Return true when the state binds named inputs instead of using SetExtraInputs.
+  // On failure, do not retain pointers to the new inputs.
+  virtual bool BindNamedInputs(const Tensor*, const std::vector<ExtraInput>&) { return false; }
 
   // Generator::AppendTokens calls DiscardNextLogits before it runs the last generated token only to bring
   // the state up to date, and StartTurn before it runs the appended tokens. Default no-op.
@@ -267,6 +270,9 @@ struct Model : std::enable_shared_from_this<Model>, LeakChecked<Model>, External
   std::unordered_map<std::string, uint64_t> GetGgufInitializerByteSizes() const;
 
   std::map<std::string, std::unique_ptr<OrtSessionOptions>> pipeline_session_options_;
+  // The `session.kv_cache.layer_format.*` entries GenAI generated (not supplied by the config) for layers matched only
+  // by an override's `kind` rule, with their generated values. See ValidateEffectiveKvCacheLayouts.
+  std::unordered_map<std::string, std::string> kv_cache_kind_only_layer_entries_;
 };
 
 }  // namespace Generators
