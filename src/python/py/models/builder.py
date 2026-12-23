@@ -74,6 +74,7 @@ from builders import (
     VideoChatFlashQwenModel,
     WhisperModel,
 )
+from builders.florence2 import Florence2Model
 from builders.non_generative import (
     configure_model_specific_export,
     prepare_model_specific_hf,
@@ -82,7 +83,7 @@ from builders.non_generative import (
 from builders.qwen3_5 import Qwen35Model, Qwen35MoEModel
 from loaders.resolver import resolve_input
 from quantization import KV_CACHE_QUANT_SCHEMES, QuantConfig, default_io_dtype
-from transformers import AutoConfig, AutoTokenizer
+from transformers import AutoConfig
 
 
 def add_special_token_ids(config, tokenizer):
@@ -147,9 +148,9 @@ def get_hf_details(model_name, input_path, cache_dir, extra_options):
         if config is None:
             raise
     tokenizer_name = model_specific_hf.get("tokenizer", hf_name)
-    tokenizer = AutoTokenizer.from_pretrained(
-        tokenizer_name, token=hf_token, trust_remote_code=hf_remote, **extra_kwargs
-    )
+    tokenizer_builders = {"florence2": Florence2Model}
+    tokenizer_builder = tokenizer_builders.get(getattr(config, "model_type", None), Model)
+    tokenizer = tokenizer_builder.load_tokenizer(tokenizer_name, extra_options, token=hf_token, **extra_kwargs)
     add_special_token_ids(config, tokenizer)
     if extra_options.get("adapter_path", False):
         from peft import PeftConfig
@@ -221,6 +222,7 @@ def check_extra_options(
         "exclude_mtp",
         "use_device_allocator_for_initializers",
         "deferred_state_update",
+        "tree_verification",
     ]
 
     for key in bools:
@@ -247,7 +249,7 @@ def check_extra_options(
         # The kernel packs every captured transition into one fixed-width capsule per layer, so the
         # number of tokens a single forward can record is bounded by that capsule. Keep this limit
         # synchronized with kMaxStateUpdateCapacity in src/config.cpp and the model-builder README.
-        max_state_update_capacity = 8
+        max_state_update_capacity = 8 if execution_provider == "webgpu" else 32
         message = f"state_update_capacity must be an integer from 0 through {max_state_update_capacity}."
         try:
             state_update_capacity = int(extra_options["state_update_capacity"])
@@ -259,13 +261,18 @@ def check_extra_options(
             raise ValueError("state_update_capacity requires use_paged_attention=true.")
         extra_options["state_update_capacity"] = state_update_capacity
 
+    if extra_options.get("tree_verification", False) and (
+        execution_provider != "cuda" or not extra_options.get("use_paged_attention", False)
+    ):
+        raise ValueError("tree_verification requires the CUDA EP and use_paged_attention=true.")
+
     if "max_draft_tokens" in extra_options:
-        message = "max_draft_tokens must be an integer between 1 and 16."
+        message = "max_draft_tokens must be an integer between 1 and 31."
         try:
             max_draft_tokens = int(str(extra_options["max_draft_tokens"]).strip())
         except (TypeError, ValueError) as e:
             raise ValueError(message) from e
-        if not 1 <= max_draft_tokens <= 16:
+        if not 1 <= max_draft_tokens <= 31:
             raise ValueError(message)
         extra_options["max_draft_tokens"] = max_draft_tokens
 
@@ -434,12 +441,19 @@ def check_extra_options(
     extra_options["hf_details"] = hf_details
 
     if extra_options.get("use_paged_attention", False) and extra_options.get("exclude_embeds", False):
-        if not (
-            getattr(config, "model_type", None) in {"bailing_moe_v3_vl", "qwen3_5", "qwen3_5_moe", "qwen4_exp"}
+        model_type = getattr(config, "model_type", None)
+        text_only = extra_options.get("text_only", False)
+        packed_text = text_only and execution_provider == "cuda" and model_type in {"qwen3_5", "qwen3_5_moe"}
+        packed_vision = (
+            model_type in {"bailing_moe_v3_vl", "qwen3_5", "qwen3_5_moe", "qwen4_exp"}
             and getattr(config, "vision_config", None) is not None
-            and not extra_options.get("text_only", False)
-        ):
-            raise ValueError("use_paged_attention with exclude_embeds requires a complete supported vision composite.")
+            and not text_only
+        )
+        if not (packed_text or packed_vision):
+            raise ValueError(
+                "use_paged_attention with exclude_embeds requires a complete supported vision composite "
+                "or a CUDA Qwen3.5-family text_only export."
+            )
 
     if (
         execution_provider == "webgpu"
@@ -883,11 +897,15 @@ def create_model(
             onnx_model.model_type = "qwen3_vl_text"
     elif config.architectures[0] == "Qwen3_5ForConditionalGeneration":
         onnx_model = Qwen35Model(config, io_dtype, onnx_dtype, execution_provider, cache_dir, extra_options)
-        if not onnx_model.exclude_embeds:
+        if not onnx_model.exclude_embeds or (
+            extra_options.get("use_paged_attention", False) and extra_options.get("text_only", False)
+        ):
             onnx_model.model_type = "qwen3_5_text"
     elif config.architectures[0] == "Qwen3_5MoeForConditionalGeneration":
         onnx_model = Qwen35MoEModel(config, io_dtype, onnx_dtype, execution_provider, cache_dir, extra_options)
-        if not onnx_model.exclude_embeds:
+        if not onnx_model.exclude_embeds or (
+            extra_options.get("use_paged_attention", False) and extra_options.get("text_only", False)
+        ):
             onnx_model.model_type = "qwen3_5_moe_text"
         else:
             onnx_model.model_type = "qwen3_5_moe"
@@ -898,6 +916,8 @@ def create_model(
     elif config.architectures[0] == "VideoChatFlashQwenForCausalLM":
         onnx_model = VideoChatFlashQwenModel(config, io_dtype, onnx_dtype, execution_provider, cache_dir, extra_options)
         onnx_model.model_type = "qwen2"
+    elif config.architectures[0] == "Florence2ForConditionalGeneration":
+        onnx_model = Florence2Model(config, io_dtype, onnx_dtype, execution_provider, cache_dir, extra_options)
     elif config.architectures[0] == "WhisperForConditionalGeneration":
         onnx_model = WhisperModel(config, io_dtype, onnx_dtype, execution_provider, cache_dir, extra_options)
     elif config_only:
@@ -1001,7 +1021,7 @@ def get_args():
         "-e",
         "--execution_provider",
         required=True,
-        choices=["cpu", "cuda", "dml", "webgpu", "NvTensorRtRtx"],
+        choices=["cpu", "cuda", "dml", "webgpu", "amdgpu", "NvTensorRtRtx"],
         help="Execution provider to target with precision of model (e.g. FP16 CUDA, INT4 CPU, INT4 WebGPU, INT8 WebGPU)",
     )
 
@@ -1141,7 +1161,8 @@ def get_args():
                     drafter proposes per step. Must be positive and no greater than the draft checkpoint's
                     block size minus its anchor token. That checkpoint limit is the default.
                 max_draft_tokens = Write `speculative.max_draft_tokens` into genai_config.json, capping how
-                    many drafted tokens the engine verifies per step. Must be between 1 and 16. Unlike
+                    many drafted tokens the engine verifies per step. Accepts 1 through 31 for tree
+                    verification; the standalone draft-model and n-gram paths retain their own limits. Unlike
                     dflash2_num_draft_tokens this does not change the exported drafter, so a model built
                     once can be re-tuned by editing the config. Default is unset, which leaves the runtime
                     default of 4 in effect.
@@ -1176,12 +1197,16 @@ def get_args():
                 mtp_quant_config = JSON object/file: Configure MTP I/O, dense weights, MoE, and runtime using the
                     structured QuantConfig schema independently from the main model.
                 state_update_capacity = Number of compact Qwen3.5/3.8 state updates to capture. Default is 0 (disabled).
-                    Must be an integer from 0 through 8 and requires use_paged_attention=true. Engine compact
+                    Must be an integer from 0 through 32 (0 through 8 on WebGPU) and requires use_paged_attention=true. Engine compact
                     replay supports CPU, CUDA, and WebGPU; WebGPU stages partial-acceptance replay through CPU.
                 deferred_state_update = Let the next verify step commit the accepted prefix of the previous step's
                     compact state updates (pending_state_update / pending_count inputs) instead of a separate
                     replay pass. Default is false. Requires a nonzero state_update_capacity and the CUDA EP.
                     A step can defer only when state_update_capacity is at least its draft count plus one.
+                tree_verification = Export the int32 `tree_parent_ids` input that UBTree draft-tree verification
+                    feeds to every PagedAttention, VarlenCausalConvWithState, and GatedDeltaNet node, and bind it
+                    in genai_config.json. Default is false. Requires the CUDA EP and use_paged_attention=true;
+                    hybrid models also require a nonzero state_update_capacity.
                 state_window = Configure hybrid Qwen recurrent/conv state history. Default is 0 (disabled).
                     Must be a non-negative integer. For MTP verification, W must be at least num_speculative_tokens + 1.
                     GatedDeltaNet accepts 0 or 2..9. A nonzero window sets state_update_capacity=W-1;
@@ -1201,11 +1226,13 @@ def get_args():
                     prune_lm_head=true, adds a logits_indices input that selects the packed hidden states consumed
                     by generation or draft verification, so the model outputs [num_logits, vocab_size] logits.
                     By default, the model outputs [num_tokens, vocab_size] logits.
-                    Supports CUDA with fp16 or bf16 precision. WebGPU supports fp16 only for causal, full-context
+                    Supports CUDA with fp16 or bf16 precision and AMDGPU HIP with fp16 I/O (including INT4 weights).
+                    AMDGPU exports require compatible PagedAttention and hybrid-state kernels in the EP/runtime.
+                    WebGPU supports fp16 only for causal, full-context
                     attention with zero softcap, FP16 KV caches, and no Q/K normalization inputs; for example,
                     Gemma2's non-zero attention softcap is unsupported. Cannot be combined with exclude_lm_head.
-                    exclude_embeds is supported only for complete Qwen3.5/Qwen4-Exp vision composites, exporting a pure CPU lookup
-                    and a separate vision encoder; it cannot be combined with text_only.
+                    exclude_embeds exports a separate CPU token lookup for supported packed vision composites
+                    and CUDA Qwen3.5-family text_only exports. The text-only path emits no vision graph and does not support MTP.
                 paged_block_size = 16/32/64/128/256/...: Paged KV-cache block size used when use_paged_attention is set.
                     Must be a power of two and at least 16, which is what the ONNX Runtime PagedAttention op
                     accepts. Default is 256. Also written to the `engine.dynamic_batching` section of

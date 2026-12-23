@@ -84,11 +84,12 @@ class DsparkVmmCachePool {
   bool Enabled() const noexcept { return vmm_enabled_; }
   size_t InitialBlocks() const noexcept { return initial_vmm_blocks_; }
   size_t MappedBlocks() const noexcept { return mapped_vmm_blocks_; }
-  // False once a page could not be unmapped; the pool then refuses to map more pages.
+  // False once page accounting cannot be restored; the pool then refuses to map more pages.
   bool Healthy() const noexcept { return !unhealthy_; }
 
  private:
   void CheckPagesHealthy(const char* operation);
+  void RollbackMapping(size_t pinned_tail_begin_block);
 
   DeviceInterface* kv_device_{nullptr};
   bool vmm_enabled_{false};

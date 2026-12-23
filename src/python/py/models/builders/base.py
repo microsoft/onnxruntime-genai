@@ -79,6 +79,11 @@ def load_text_backbone_adapter(
     return base_container
 
 
+def tree_parent_ids_input_positions() -> dict[str, int]:
+    """Return the tree_parent_ids input index of each tree-aware com.microsoft op."""
+    return {"PagedAttention": 23, "VarlenCausalConvWithState": 13, "GatedDeltaNet": 13}
+
+
 class Model:
     def __init__(
         self, config=None, io_dtype=None, onnx_dtype=None, ep=None, cache_dir=None, extra_options=None,
@@ -194,6 +199,10 @@ class Model:
             },
             "dml": {
                 "enable_graph_capture": "1" if extra_options.get("enable_dml_graph", True) else "0"
+            },
+            "amdgpu": {
+                "profile": "hip",
+                "enable_graph_capture": "0",
             },
             "webgpu": {
                 "enableGraphCapture": "1" if extra_options.get("enable_webgpu_graph", False) else "0",
@@ -647,6 +656,12 @@ class Model:
                 del self.input_names["block_table_windowed"]
             if not self.extra_options.get("prune_lm_head", False):
                 del self.input_names["logits_indices"]
+            if self.extra_options.get("tree_verification", False):
+                # UBTree verification packs a draft tree per request; each paged attention, causal conv, and
+                # GatedDeltaNet node reads the parent offsets to follow tree ancestry instead of token order.
+                self.input_names["tree_parent_ids"] = "tree_parent_ids"
+                self.input_types["tree_parent_ids"] = ir.DataType.INT32
+                self.input_shapes["tree_parent_ids"] = ["num_tokens"]
         else:
             for name in [
                 "block_table",
@@ -764,6 +779,7 @@ class Model:
             ("cuda", ir.DataType.FLOAT16),
             ("cuda", ir.DataType.BFLOAT16),
             ("dml", ir.DataType.FLOAT16),
+            ("amdgpu", ir.DataType.FLOAT16),
             ("webgpu", ir.DataType.FLOAT16),
             ("webgpu", ir.DataType.FLOAT),
             ("trt-rtx", ir.DataType.FLOAT16),
@@ -812,12 +828,17 @@ class Model:
             ("cuda", ir.DataType.FLOAT16),
             ("cuda", ir.DataType.BFLOAT16),
             ("webgpu", ir.DataType.FLOAT16),
+            ("amdgpu", ir.DataType.FLOAT16),
         }
         if (self.ep, self.io_dtype) not in valid_paged_configurations:
             raise NotImplementedError(
-                "PagedAttention (use_paged_attention=true) requires CUDA with FP16/BF16 or WebGPU "
-                f"with FP16, not ({self.ep}, {self.io_dtype})."
+                "PagedAttention (use_paged_attention=true) requires CUDA with FP16/BF16, WebGPU with FP16, "
+                f"or AMDGPU with FP16, not ({self.ep}, {self.io_dtype})."
             )
+        if self.ep == "amdgpu":
+            self.validate_amdgpu_paged_block_count()
+            if self.attention_attrs["softcap"] != 0:
+                raise NotImplementedError("AMDGPU paged attention does not support nonzero softcap.")
         block_size = int(self.extra_options.get("paged_block_size", 256))
         self.attention_attrs["paged_block_size"] = block_size
         if "multi_cache" in self.rope_attrs and self.original_context_length % block_size != 0:
@@ -1372,8 +1393,14 @@ class Model:
             # instead of running one at a time.
             genai_config["search"]["chunk_size"] = int(self.extra_options["paged_chunk_size"])
 
+    def validate_amdgpu_paged_block_count(self):
+        if int(self.extra_options.get("num_blocks", 0)) <= 0:
+            raise ValueError("AMDGPU paged export requires an explicit positive num_blocks.")
+
     def make_paged_engine_config(self, genai_config):
         if self.use_paged_attention:
+            if self.ep == "amdgpu":
+                self.validate_amdgpu_paged_block_count()
             dynamic_batching = {
                 "block_size": self.attention_attrs["paged_block_size"],
                 "max_batch_size": int(self.extra_options.get("max_batch_size", 100)),
@@ -1452,6 +1479,8 @@ class Model:
             inputs["past_state_update_conv_value_names"] = "past_state_update.%d.conv_value"
         if "past_state_update.recurrent_capsule" in self.input_names:
             inputs["past_state_update_recurrent_capsule_names"] = "past_state_update.%d.recurrent_capsule"
+        if "tree_parent_ids" in self.input_names:
+            inputs["tree_parent_ids"] = self.input_names["tree_parent_ids"]
 
         # Create outputs dict
         outputs = {}
@@ -1543,7 +1572,7 @@ class Model:
         self.make_paged_window_config(genai_config)
 
         if self.ep != "cpu":
-            ep_name = self.ep.replace("trt-rtx", "NvTensorRtRtx")
+            ep_name = {"trt-rtx": "NvTensorRtRtx", "amdgpu": "AMDGPU"}.get(self.ep, self.ep)
             ep_options = {ep_name: self.ep_attrs[self.ep]}
             genai_config["model"]["decoder"]["session_options"]["provider_options"].append(ep_options)
 
@@ -1781,6 +1810,10 @@ class Model:
             pad_token_id = ids[0]
 
         return bos_token_id, resolved_eos_token_id, pad_token_id
+
+    @classmethod
+    def load_tokenizer(cls, source, extra_options, **kwargs):
+        return AutoTokenizer.from_pretrained(source, trust_remote_code=extra_options.get("hf_remote", False), **kwargs)
 
     def save_processing(self, model_name_or_path, extra_kwargs, out_dir):
         tokenizer = AutoTokenizer.from_pretrained(
@@ -2552,7 +2585,7 @@ class Model:
 
         node_name = name.replace("constants", "constant_nodes")
         self.make_node("Constant", inputs=[], outputs=[name], name=node_name, value=tensor)
-        self.make_value(name, onnx_dtype, shape=[])
+        self.make_value(name, onnx_dtype, shape=tensor.shape)
 
     def make_gather(self, name, inputs, dtype, shape, axis):
         output = f"{name}/output_0"
@@ -2951,6 +2984,7 @@ class Model:
             # Inputs 11 and 12 follow the optional slots this emitter leaves empty.
             inputs.extend([""] * (11 - len(inputs)))
             inputs.extend([kwargs["pending_state_update"], kwargs["state_update_pending_count"]])
+        self.append_tree_parent_ids_input(inputs, 13)
 
         output = f"{name}/output_0"
         present_conv = kwargs["present_conv_state"]
@@ -4848,6 +4882,16 @@ class Model:
             optional_inputs.pop()
         inputs.extend(optional_inputs)
 
+    def append_tree_parent_ids_input(self, inputs, index):
+        """Bind the UBTree tree_parent_ids graph input at the op's schema `index` when it is exported."""
+        tree_parent_ids = getattr(self, "input_names", {}).get("tree_parent_ids", "")
+        if not tree_parent_ids:
+            return
+        if len(inputs) > index:
+            raise ValueError(f"tree_parent_ids must be input {index}, but {len(inputs)} inputs are already bound.")
+        inputs.extend([""] * (index - len(inputs)))
+        inputs.append(tree_parent_ids)
+
     def get_qk_norm_weight_inputs(self, **kwargs):
         # Shared by GroupQueryAttention and PagedAttention: both fuse the Q/K RMSNorm and both
         # require the pair to be provided together.
@@ -5082,6 +5126,7 @@ class Model:
             if not state_update_capacity:
                 raise ValueError("pending_state_update requires state_update_capacity")
             inputs.extend([kwargs["pending_state_update"], kwargs["state_update_pending_count"]])
+        self.append_tree_parent_ids_input(inputs, 13)
 
         output = f"{name}/output_0"
         present_recurrent = kwargs["present_recurrent_state"]
@@ -5196,6 +5241,23 @@ class Model:
         # PagedAttention derives the cache element type from the tensor itself, so unlike
         # GroupQueryAttention it has no `kv_cache_bit_width` attribute.
         attributes = self.get_attention_op_attributes(**kwargs)
+        if self.ep == "amdgpu":
+            separate = bool(inputs[1] or inputs[2])
+            if (
+                self.head_size != (256 if separate else 64)
+                or not 0 < self.num_kv_heads <= self.num_attn_heads <= 65535
+                or self.num_attn_heads % self.num_kv_heads != 0
+                or attributes["local_window_size"] not in (None, -1)
+                or bool(attributes["do_rotary"]) == separate
+                or attributes["rotary_interleaved"]
+                or kwargs.get("sinks")
+                or q_norm_weight
+                or k_norm_weight
+            ):
+                raise NotImplementedError(
+                    "AMDGPU HIP PagedAttention export supports optimized Qwen FP16 target layouts only; "
+                    "generic HIP FP16 targets, including local-window attention, are outside this exporter scope."
+                )
         if self.kv_cache_attrs.get("bit_width", 0) == 4:
             attributes.update(k_cache_dtype="int4", v_cache_dtype="int4")
         rotation = self.kv_cache_attrs.get("rotation", "NONE")
@@ -5206,6 +5268,7 @@ class Model:
             inputs.extend([""] * (17 - len(inputs)))
             inputs.extend(self.input_names[f"past_key_values.{side}_scale"][layer_id] for side in ("key", "value"))
             outputs.extend(self.output_names[f"present.{side}_scale"][layer_id] for side in ("key", "value"))
+        self.append_tree_parent_ids_input(inputs, 23)
         self.make_node(
             "PagedAttention",
             inputs=inputs,
@@ -7061,8 +7124,26 @@ class Model:
         # Make post-processing nodes
         self.make_aux_hidden_states()
         self.make_postprocessing_nodes()
+        self.validate_tree_parent_ids_bindings()
 
         del self.weights
+
+    def validate_tree_parent_ids_bindings(self):
+        """Reject an export whose tree_parent_ids input is not wired into every tree-aware op."""
+        tree_parent_ids = self.input_names.get("tree_parent_ids", "")
+        if not tree_parent_ids:
+            return
+        positions = tree_parent_ids_input_positions()
+        for node in self.model.graph:
+            index = positions.get(node.op_type)
+            if index is None or node.domain != "com.microsoft":
+                continue
+            bound = node.inputs[index] if len(node.inputs) > index else None
+            if bound is None or bound.name != tree_parent_ids:
+                raise ValueError(
+                    f"tree_verification requires {node.name} to read {tree_parent_ids} at input {index}; "
+                    "this model does not support tree verification."
+                )
 
     def is_layer(self, module):
         # Return whether the module represents a layer in the model

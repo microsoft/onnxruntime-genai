@@ -45,6 +45,7 @@
 #include "runtime_profiles.h"
 #include "model_package.h"
 #include "gpt.h"
+#include "florence2.h"
 #include "decoder_only.h"
 #include "qwen4_graph.h"
 #include "speculative_decoding.h"
@@ -1039,7 +1040,7 @@ void EnsureDeviceOrtInit(DeviceInterface& device, const Config& config) {
   // decode inputs). Devices that offer none leave the defaults in place.
   device.InitDeviceAllocators(user_provider_options, allocator.device_id_);
   allocator.host_accessible_allocator_ = device.GetHostAccessibleAllocator();
-  if (type == DeviceType::WEBGPU) {
+  if (type == DeviceType::WEBGPU || type == DeviceType::AMDGPU) {
     allocator.session_options_ = std::move(session_options);
   }
 }
@@ -1835,6 +1836,7 @@ void Model::CreateSessionOptions() {
   bool kv_cache_entries_added = false;
   if (config_->model.decoder.kv_cache.has_value()) {
     const auto kv_entries = BuildKvCacheFormatSessionEntries(*config_);
+    const auto kind_only_entries = KindOnlyKvCacheLayerFormatEntries(*config_);
     auto& target = config_->model.decoder.session_options.config_entries;
     for (const auto& entry : kv_entries) {
       auto it = std::find_if(target.begin(), target.end(),
@@ -1842,6 +1844,8 @@ void Model::CreateSessionOptions() {
       if (it == target.end()) {
         target.push_back(entry);
         kv_cache_entries_added = true;
+        if (const auto kind_only = kind_only_entries.find(entry.first); kind_only != kind_only_entries.end())
+          kv_cache_kind_only_layer_entries_.insert(*kind_only);
       }
     }
   }
@@ -1935,7 +1939,8 @@ std::unique_ptr<OrtSession> Model::CreateSession(OrtEnv& ort_env, const std::str
       model_filename == config_->model.decoder.filename) {
     SessionInfo decoder_session_info;
     decoder_session_info.Add(*session);
-    ValidateEffectiveKvCacheLayouts(*config_, decoder_session_info);
+    ValidateEffectiveKvCacheLayouts(*config_, decoder_session_info, PagedKeyValueLayerIds(*config_), *session_options,
+                                    kv_cache_kind_only_layer_entries_);
   }
 
   return session;
@@ -2005,6 +2010,8 @@ std::shared_ptr<Model> CreateModel(OrtEnv& ort_env, std::unique_ptr<Config> conf
   }
   if (config->model.type == "nemotron_bolt")
     return std::make_shared<NemotronBoltModel>(std::move(config), ort_env);
+  if (config->model.type == "florence2")
+    return std::make_shared<Florence2Model>(std::move(config), ort_env);
   if (config->model.draft)
     return std::make_shared<SpeculativeDecodingModel>(std::move(config), ort_env);
   if (!config->model.decoder.pipeline.empty() &&

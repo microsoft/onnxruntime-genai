@@ -195,6 +195,7 @@ StepPlanningResult DynamicBatchScheduler::PlanStep(StepPlan& plan) {
   candidates.reserve(allocated_requests.size() + requests_pool_.size());
   const size_t cache_query_token_cap = cache_manager_->MaxQueryTokensPerRequest();
   const size_t max_draft_token_count = cache_manager_->MaxDraftTokensPerStep();
+  const size_t max_tree_draft_token_count = cache_manager_->MaxDraftTreeTokensPerStep();
   std::shared_ptr<Request> preparation_request;
   std::shared_ptr<MediaItem> preparation_item;
   StepPlanningResult deferred_preparation;
@@ -203,8 +204,8 @@ StepPlanningResult DynamicBatchScheduler::PlanStep(StepPlan& plan) {
   // ahead of one served now and behind one served earlier.
   const uint64_t admitted_stamp = 2 * ++chunk_service_clock_;
   const uint64_t served_stamp = admitted_stamp + 1;
-  const auto add_candidate = [&candidates, cache_query_token_cap, max_draft_token_count, admitted_stamp,
-                              &preparation_request, &preparation_item,
+  const auto add_candidate = [&candidates, cache_query_token_cap, max_draft_token_count, max_tree_draft_token_count,
+                              admitted_stamp, &preparation_request, &preparation_item,
                               &deferred_preparation, &plan, this](
                                  const std::shared_ptr<Request>& request,
                                  bool newly_admitted) {
@@ -238,7 +239,8 @@ StepPlanningResult DynamicBatchScheduler::PlanStep(StepPlan& plan) {
     candidate.entry.draft_token_count =
         snapshot.is_prefill || remaining_token_count > 1
             ? 0
-            : std::min(request->PendingDraftTokenCount(), max_draft_token_count);
+            : std::min(request->PendingDraftTokenCount(),
+                       request->HasDraftTree() ? max_tree_draft_token_count : max_draft_token_count);
     candidate.entry.unprocessed_token_count = 1 + candidate.entry.draft_token_count;
     candidate.entry.target_cache_slots = RequiredSlots(
         static_cast<size_t>(snapshot.processed_sequence_length),
@@ -408,11 +410,17 @@ StepPlanningResult DynamicBatchScheduler::PlanStep(StepPlan& plan) {
   }
   // Decide before budgeting, so the tokens drafts would have taken go to chunk work instead of
   // being dropped later by cache planning.
-  if (cache_manager_->PrefillDefersDrafts() &&
-      std::any_of(selected_candidates.begin(), selected_candidates.end(),
-                  [](const DecodeFirstBudgetCandidate& candidate) { return candidate.is_prefill; })) {
-    for (auto& candidate : selected_candidates)
-      candidate.decode_extra_token_count = 0;
+  const bool batch_has_prefill = std::any_of(selected_candidates.begin(), selected_candidates.end(),
+                                             [](const auto& candidate) { return candidate.is_prefill; });
+  if (batch_has_prefill) {
+    const bool defer_all_drafts = cache_manager_->PrefillDefersDrafts();
+    for (size_t index = 0; index < plan.requests.size(); ++index) {
+      const auto& entry = plan.requests[index];
+      // Wide prefill kernels assume linear causal positions, so defer irregular tree verification.
+      if (defer_all_drafts || (!entry.is_prefill && entry.request && entry.request->HasDraftTree())) {
+        selected_candidates[index].decode_extra_token_count = 0;
+      }
+    }
   }
   std::vector<size_t> token_counts;
   std::vector<bool> chunk_service;

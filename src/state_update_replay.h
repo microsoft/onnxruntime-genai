@@ -8,6 +8,7 @@
 #endif
 
 #include "smartptrs.h"
+#include <unordered_map>
 
 namespace Generators {
 
@@ -91,7 +92,11 @@ inline void ReplayStateUpdatesOnCpu(
                              (channel * descriptor.state_width + shifted_position) *
                                  descriptor.element_size;
           } else {
-            const uint64_t update_index = shifted_position - descriptor.state_width;
+            const uint64_t update_slot = shifted_position - descriptor.state_width;
+            const uint64_t update_index =
+                descriptor.use_accepted_indices && update_slot < descriptor.accepted_indices.size()
+                    ? static_cast<uint64_t>(descriptor.accepted_indices[update_slot])
+                    : update_slot;
             source_element = values +
                              (update_index * descriptor.channel_count + channel) *
                                  descriptor.element_size;
@@ -121,13 +126,15 @@ inline void ReplayStateUpdatesOnCpu(
         for (; key_index < vector_end; key_index += 16) {
           auto state = vld1q_f32_x4(source + state_row + key_index);
           for (uint32_t transition = 0; transition < descriptor.kept_count; ++transition) {
-            const uint64_t transition_head =
-                static_cast<uint64_t>(transition) * descriptor.channel_count + value_head;
+            const uint64_t mapped =
+                descriptor.use_accepted_indices && transition < descriptor.accepted_indices.size()
+                    ? static_cast<uint64_t>(descriptor.accepted_indices[transition])
+                    : static_cast<uint64_t>(transition);
+            const uint64_t transition_head = mapped * descriptor.channel_count + value_head;
             const float d = decay[transition_head];
             const float dv = delta[transition_head * descriptor.state_width + value_index];
             const uint64_t key_row =
-                (static_cast<uint64_t>(transition) * descriptor.key_head_count + key_head) *
-                descriptor.key_width;
+                (mapped * descriptor.key_head_count + key_head) * descriptor.key_width;
             const auto keys = vld1q_f32_x4(key + key_row + key_index);
             for (size_t lane_group = 0; lane_group < 4; ++lane_group) {
               state.val[lane_group] =
@@ -141,12 +148,16 @@ inline void ReplayStateUpdatesOnCpu(
           const uint64_t state_index = state_row + key_index;
           float state = source[state_index];
           for (uint32_t transition = 0; transition < descriptor.kept_count; ++transition) {
-            state *= decay[static_cast<uint64_t>(transition) * descriptor.channel_count + value_head];
+            const uint64_t mapped =
+                descriptor.use_accepted_indices && transition < descriptor.accepted_indices.size()
+                    ? static_cast<uint64_t>(descriptor.accepted_indices[transition])
+                    : static_cast<uint64_t>(transition);
+            state *= decay[mapped * descriptor.channel_count + value_head];
             state = std::fma(
-                key[(static_cast<uint64_t>(transition) * descriptor.key_head_count + key_head) *
+                key[(mapped * descriptor.key_head_count + key_head) *
                         descriptor.key_width +
                     key_index],
-                delta[(static_cast<uint64_t>(transition) * descriptor.channel_count + value_head) *
+                delta[(mapped * descriptor.channel_count + value_head) *
                           descriptor.state_width +
                       value_index],
                 state);
@@ -156,6 +167,51 @@ inline void ReplayStateUpdatesOnCpu(
       }
     }
   }
+}
+
+inline void ReplayStateUpdatesOnCpuStaged(
+    DeviceInterface& cpu, const StateUpdateReplayDesc* descriptors, size_t count) {
+  struct StagedBacking {
+    DeviceSpan<uint8_t> bytes;
+    bool modified{};
+  };
+  std::unordered_map<DeviceBuffer*, StagedBacking> backings;
+  std::vector<DeviceBuffer*> uploads;
+  std::vector<StateUpdateReplayDesc> staged;
+  staged.reserve(count);
+  const auto stage_view = [&](DeviceSpan<const uint8_t> view, bool modified = false) {
+    if (view.empty()) return DeviceSpan<uint8_t>{};
+    auto& buffer = view.GetBuffer();
+    const size_t offset = view.ByteOffset();
+    if (offset > buffer.size_in_bytes_ || view.size() > buffer.size_in_bytes_ - offset)
+      throw std::out_of_range("State replay view exceeds its backing buffer.");
+    auto entry = backings.find(&buffer);
+    if (entry == backings.end()) {
+      // CopyTensors cannot address subranges; preserve untouched rows in each owner.
+      buffer.CopyDeviceToCpu();
+      auto bytes = cpu.WrapMemory<uint8_t>({buffer.p_cpu_, buffer.size_in_bytes_});
+      entry = backings.emplace(&buffer, StagedBacking{bytes}).first;
+    }
+    if (modified && !entry->second.modified) {
+      uploads.push_back(&buffer);
+      entry->second.modified = true;
+    }
+    return entry->second.bytes.subspan(offset, view.size());
+  };
+  for (size_t index = 0; index < count; ++index) {
+    const auto& source = descriptors[index];
+    staged.push_back(StateUpdateReplayDesc{
+        stage_view(source.source_state), stage_view(source.destination_state, true),
+        stage_view(source.value), stage_view(source.decay), stage_view(source.key),
+        stage_view(source.delta), source.channel_count, source.state_width,
+        source.key_width, source.key_head_count, source.capacity, source.kept_count,
+        source.element_size, source.kind, stage_view(source.source_aux_state),
+        stage_view(source.destination_aux_state, true), stage_view(source.source_lengths),
+        stage_view(source.destination_lengths, true), source.state_capacity,
+        source.aux_capacity, source.compress_ratio});
+  }
+  ReplayStateUpdatesOnCpu(staged.data(), staged.size());
+  for (auto* buffer : uploads) buffer->CopyCpuToDevice();
 }
 
 }  // namespace Generators

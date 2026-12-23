@@ -5,6 +5,7 @@ import importlib
 import json
 import os
 import types
+from pathlib import Path
 
 import numpy as np
 import onnx
@@ -1036,6 +1037,36 @@ def test_dflash2_residual_precision_graph(tmp_path, ep, num_layers):
 def test_non_fp16_precision_policy_is_unchanged(tmp_path, ep, io_dtype):
     builder = DFlash2Builder(_draft_checkpoint(tmp_path), str(tmp_path), io_dtype, 256, 128, ep=ep)
     assert builder.io_dtype == builder.layernorm_attrs["residual_dtype"] == io_dtype
+
+
+@pytest.mark.parametrize("overrides", [{"head_dim": 64}, {"is_causal": True}, {"sliding_window": 4097},
+                                       {"use_sliding_window": False}, {"num_attention_heads": 3}])
+def test_amdgpu_dflash2_rejects_unsupported_attention(tmp_path, overrides):
+    with pytest.raises(ValueError, match="requires noncausal head-128"):
+        _amdgpu_dflash2_builder(tmp_path, ir.DataType.BFLOAT16, overrides)
+
+
+def _amdgpu_dflash2_builder(tmp_path, dtype, overrides):
+    draft_dir = _draft_checkpoint(tmp_path)
+    config_path = Path(draft_dir) / "config.json"
+    config = json.loads(config_path.read_text())
+    config.update(head_dim=128, num_attention_heads=4, num_key_value_heads=2,
+                  use_sliding_window=True, sliding_window=2048)
+    config.update(overrides)
+    config_path.write_text(json.dumps(config))
+    return DFlash2Builder(draft_dir, str(tmp_path), ir.DataType.FLOAT16, 256, 128,
+                          ep="amdgpu", compute_dtype=dtype)
+
+
+def test_amdgpu_dflash2_rejects_fp16_attention(tmp_path):
+    with pytest.raises(ValueError, match="requires BF16"):
+        _amdgpu_dflash2_builder(tmp_path, ir.DataType.FLOAT16, {})
+
+
+def test_amdgpu_dflash2_accepts_supported_bf16_attention(tmp_path):
+    builder = _amdgpu_dflash2_builder(tmp_path, ir.DataType.BFLOAT16, {})
+    assert builder.io_dtype == ir.DataType.BFLOAT16
+    assert builder.sliding_window == 2048
 
 
 def test_block_drafter_supports_model_slice_and_split_signatures():

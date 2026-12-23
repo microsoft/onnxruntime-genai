@@ -625,6 +625,101 @@ def test_varlen_ops_place_pending_state_updates_at_inputs_11_and_12():
     assert gdn["inputs"][11:] == ["past_state_update.0.recurrent_capsule", "pending_count"]
 
 
+@pytest.mark.parametrize("deferred", [False, True])
+def test_varlen_ops_bind_tree_parent_ids_at_input_13(deferred):
+    model = _recording_model()
+    model.input_names = {"tree_parent_ids": "tree_parent_ids"}
+    pending = {"state_update_pending_count": "pending_count"} if deferred else {}
+    model.make_varlen_causal_conv_with_state(
+        "/conv",
+        root_input="x",
+        weight="weight",
+        cumulative_sequence_length="cu",
+        bias="bias",
+        past_conv_state="past",
+        present_conv_state="present",
+        state_update_capture_count="capture_count",
+        state_update_capacity=32,
+        state_update_value="state_update.0.conv_value",
+        output_shape=["num_tokens", 48],
+        present_conv_shape=["batch_size", 48, 3],
+        state_update_value_shape=["batch_size", 32, 48],
+        **({"pending_state_update": "past_state_update.0.conv_value", **pending} if deferred else {}),
+    )
+    conv = model.nodes[-1][1]["inputs"]
+    assert len(conv) == 14
+    assert conv[5] == "capture_count"
+    assert conv[13] == "tree_parent_ids"
+    assert conv[11:13] == (["past_state_update.0.conv_value", "pending_count"] if deferred else ["", ""])
+
+    model.make_varlen_gated_delta_net(
+        "/gdn",
+        q_path="q",
+        k_path="",
+        v_path="",
+        cumulative_sequence_length="cu",
+        past_recurrent_state="past",
+        present_recurrent_state="present",
+        decay="a",
+        beta="b",
+        a_log="a_log",
+        dt_bias="dt_bias",
+        gate_shape=["num_tokens", 3],
+        gate_activation="qwen",
+        beta_activation="sigmoid",
+        qk_l2_norm=1,
+        scale=0.0,
+        state_update_capture_count="capture_count",
+        state_update_active="active",
+        state_update_capacity=32,
+        state_update_capsule="state_update.0.recurrent_capsule",
+        state_update_capsule_shape=["batch_size", 105],
+        output_shape=["num_tokens", 3, 8],
+        present_recurrent_shape=["batch_size", 3, 8, 4],
+        **({"pending_state_update": "past_state_update.0.recurrent_capsule", **pending} if deferred else {}),
+    )
+    gdn = model.nodes[-1][1]["inputs"]
+    assert len(gdn) == 14
+    assert gdn[9:11] == ["capture_count", "active"]
+    assert gdn[13] == "tree_parent_ids"
+
+
+def test_tree_verification_validation_rejects_unbound_tree_ops():
+    ir = base_module.ir
+    model = Model.__new__(Model)
+    model.input_names = {"tree_parent_ids": "tree_parent_ids"}
+    tree = ir.Value(name="tree_parent_ids")
+    x = ir.Value(name="x")
+    bound = ir.node("VarlenCausalConvWithState", [x] + [None] * 12 + [tree], domain="com.microsoft", name="/bound")
+    unbound = ir.node("GatedDeltaNet", [x], domain="com.microsoft", name="/unbound")
+    model.model = SimpleNamespace(graph=[bound])
+    model.validate_tree_parent_ids_bindings()
+
+    model.model = SimpleNamespace(graph=[bound, unbound])
+    with pytest.raises(ValueError, match="/unbound to read tree_parent_ids at input 13"):
+        model.validate_tree_parent_ids_bindings()
+
+    model.input_names = {}
+    model.validate_tree_parent_ids_bindings()
+
+
+def test_tree_verification_binds_tree_parent_ids_in_genai_config(monkeypatch, tmp_path):
+    model = _make_config_model(Model)
+    model.input_names["tree_parent_ids"] = "tree_parent_ids"
+
+    decoder = _write_config(monkeypatch, tmp_path, model)["model"]["decoder"]
+
+    assert decoder["inputs"]["tree_parent_ids"] == "tree_parent_ids"
+
+
+def test_qwen35_tree_verification_requires_state_update_capacity():
+    model = _packed_gated_delta_net_model(capacity=0)
+    model.input_names["tree_parent_ids"] = "tree_parent_ids"
+
+    with pytest.raises(ValueError, match="tree_verification requires a nonzero state_update_capacity"):
+        model.configure_gated_delta_net_io()
+
+
 def test_varlen_ops_omit_compact_state_updates_at_zero_capacity():
     model = _recording_model()
     model.make_varlen_causal_conv_with_state(
@@ -798,8 +893,9 @@ def test_dense_gated_delta_net_supports_bfloat16_io():
 @pytest.mark.parametrize(
     ("state_window", "ep", "message"),
     [
-        (0, "cpu", "CUDA or WebGPU execution provider"),
+        (0, "cpu", "CUDA, WebGPU or AMDGPU execution provider"),
         (1, "cuda", "state_window must be 0 or at least 2"),
+        (9, "amdgpu", "must not exceed 7"),
     ],
 )
 def test_qwen35_gated_delta_net_validation(state_window, ep, message):
@@ -811,12 +907,10 @@ def test_qwen35_gated_delta_net_validation(state_window, ep, message):
         model.validate_gated_delta_net_options(state_window, ep)
 
 
-@pytest.mark.parametrize("ep", ["cuda", "webgpu"])
+@pytest.mark.parametrize("ep", ["cuda", "webgpu", "amdgpu"])
 def test_qwen35_gated_delta_net_supported_providers(ep):
-    model = Qwen35TextModel.__new__(Qwen35TextModel)
-    model.use_paged_attention = True
-    model.io_dtype = base_module.ir.DataType.FLOAT16
-    model.context_length_attrs = {"state_update_capacity": 0}
+    model = _amdgpu_gated_delta_net_model(capacity=0)
+    model.ep = ep
     model.validate_gated_delta_net_options(0, ep)
 
 
@@ -876,6 +970,72 @@ def _packed_gated_delta_net_model(
     model.output_types = {"present.conv": model.io_dtype, "present.recurrent": model.io_dtype}
     model.output_shapes = {"present.conv": [4, "old"], "present.recurrent": [4, "old"]}
     return model
+
+
+def _amdgpu_gated_delta_net_model(capacity):
+    model = _packed_gated_delta_net_model(capacity=capacity)
+    model.ep = "amdgpu"
+    model.linear_key_head_dim = model.linear_value_head_dim = 128
+    model.linear_num_value_heads = 4
+    model.linear_conv_dim = 1024
+    return model
+
+
+def test_amdgpu_paged_io_keeps_recurrent_state_float32():
+    model = _amdgpu_gated_delta_net_model(capacity=0)
+
+    model.configure_gated_delta_net_io()
+
+    assert model.input_shapes["past.conv"] == ["batch_size", 1024, 3]
+    assert model.input_shapes["past.recurrent"] == ["batch_size", 4, 128, 128]
+    assert model.input_types["past.recurrent"] == base_module.ir.DataType.FLOAT
+    assert model.output_types["present.recurrent"] == base_module.ir.DataType.FLOAT
+    assert "state_update.capture_count" not in model.input_names
+
+
+def test_amdgpu_compact_state_capture_keeps_recurrent_state_float32():
+    model = _amdgpu_gated_delta_net_model(capacity=3)
+
+    model.configure_gated_delta_net_io()
+    assert model.input_types["past.recurrent"] == base_module.ir.DataType.FLOAT
+    assert model.output_types["present.recurrent"] == base_module.ir.DataType.FLOAT
+    assert "state_update.capture_count" in model.input_names
+    assert "state_update.active" in model.input_names
+
+
+def test_amdgpu_compact_state_capture_rejects_excess_capacity():
+    model = _amdgpu_gated_delta_net_model(capacity=8)
+    with pytest.raises(ValueError, match="must not exceed 7"):
+        model.configure_gated_delta_net_io()
+
+
+def test_amdgpu_paged_state_window_normalizes_compact_capacity():
+    model = _amdgpu_gated_delta_net_model(capacity=0)
+    model.context_length_attrs["state_window"] = 8
+
+    model.configure_gated_delta_net_io()
+
+    assert model.context_length_attrs["state_update_capacity"] == 7
+    assert "state_update.capture_count" in model.input_names
+    assert model.output_shapes["state_update.conv_value"] == ["batch_size", 7, 1024]
+
+
+@pytest.mark.parametrize("attribute, value", [("linear_key_head_dim", 64), ("linear_value_head_dim", 64),
+                                             ("linear_num_value_heads", 3)])
+def test_amdgpu_packed_state_rejects_unsupported_geometry(attribute, value):
+    model = _amdgpu_gated_delta_net_model(capacity=0)
+    setattr(model, attribute, value)
+
+    with pytest.raises(ValueError, match="head widths of 128 and evenly grouped heads"):
+        model.configure_gated_delta_net_io()
+
+
+def test_amdgpu_dense_state_rejects_compact_capture():
+    model = _amdgpu_gated_delta_net_model(capacity=3)
+    model.use_paged_attention = False
+
+    with pytest.raises(ValueError, match="requires paged attention"):
+        model.configure_gated_delta_net_io()
 
 
 def test_qwen38_packed_bfloat16_io_keeps_recurrent_state_float32():

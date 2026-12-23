@@ -17,6 +17,7 @@
 #include "engine/prefix_cache.h"
 #include "dflash2_drafter.h"
 #include "engine_test_helpers.h"
+#include "ep/amdgpu/interface.h"
 #include "models/model_state_manifest.h"
 #include "models/session_options.h"
 #include "models/utils.h"
@@ -564,6 +565,8 @@ TEST(FixedStatePoolComponentsTest, ReplaysPleAndIndexerUpdatesAcrossBlockBoundar
   FixedStatePool pool{model, 1};
   EXPECT_TRUE(pool.SupportsStateUpdates());
   EXPECT_EQ(pool.StateUpdateCapacity(), 7u);
+  // PLE and indexer replay consume a contiguous prefix, not tree node indices.
+  EXPECT_FALSE(pool.SupportsTreeReplay());
 
   {
     auto reservation = pool.Reserve(One(kRequestA, 8, 7));
@@ -2622,6 +2625,7 @@ TEST_F(FixedStatePoolTest, BindsCompactOutputsOnlyWhenCaptureIsRequested) {
   auto pool = MakePool(1);
   EXPECT_TRUE(pool->SupportsStateUpdates());
   EXPECT_EQ(pool->StateUpdateCapacity(), 3u);
+  EXPECT_TRUE(pool->SupportsTreeReplay());
 
   {
     auto reservation = pool->Reserve(One(kRequestA));
@@ -2823,6 +2827,77 @@ TEST(FixedStateReplayCpuTest, GatedDeltaNetSimdMatchesScalarAcrossWideAndTailKey
   }
 }
 
+TEST(FixedStateReplayCpuTest, GatedDeltaNetSimdHonorsAcceptedTreeIndices) {
+  auto* cpu = GetDeviceInterface(DeviceType::CPU);
+  ASSERT_NE(cpu, nullptr);
+
+  constexpr uint64_t kValueHeads = 2;
+  constexpr uint64_t kKeyHeads = 1;
+  constexpr uint64_t kStateWidth = 2;
+  constexpr uint32_t kStagedCount = 6;
+  const std::array<uint8_t, 3> accepted{0, 2, 5};
+
+  // 128 exercises the 16-wide SIMD body on Apple Arm64; 35 also exercises its scalar tail.
+  for (const uint64_t key_width : {uint64_t{128}, uint64_t{35}}) {
+    const size_t state_elems = static_cast<size_t>(kValueHeads * kStateWidth * key_width);
+    auto src_buf = cpu->Allocate<float>(state_elems);
+    auto dst_buf = cpu->Allocate<float>(state_elems);
+    auto decay_buf = cpu->Allocate<float>(kStagedCount * kValueHeads);
+    auto key_buf = cpu->Allocate<float>(kStagedCount * kKeyHeads * key_width);
+    auto delta_buf = cpu->Allocate<float>(kStagedCount * kValueHeads * kStateWidth);
+
+    for (size_t i = 0; i < state_elems; ++i) {
+      src_buf.Span()[i] = static_cast<float>(static_cast<int>(i % 13) - 6) / 4.0f;
+      dst_buf.Span()[i] = -999.0f;
+    }
+    for (size_t i = 0; i < decay_buf.Span().size(); ++i) {
+      decay_buf.Span()[i] = 0.25f + static_cast<float>(i % 5) / 8.0f;
+    }
+    for (size_t i = 0; i < key_buf.Span().size(); ++i) {
+      key_buf.Span()[i] = static_cast<float>(static_cast<int>(i % 11) - 5) / 3.0f;
+    }
+    for (size_t i = 0; i < delta_buf.Span().size(); ++i) {
+      delta_buf.Span()[i] = static_cast<float>(static_cast<int>(i % 7) - 3) / 2.0f;
+    }
+
+    StateUpdateReplayDesc desc{};
+    desc.kind = StateUpdateReplayKind::GatedDeltaNet;
+    desc.source_state = ReplayBytes<const float>(src_buf);
+    desc.destination_state = ReplayBytes<float>(dst_buf);
+    desc.decay = ReplayBytes<const float>(decay_buf);
+    desc.key = ReplayBytes<const float>(key_buf);
+    desc.delta = ReplayBytes<const float>(delta_buf);
+    desc.channel_count = kValueHeads;
+    desc.key_head_count = kKeyHeads;
+    desc.state_width = kStateWidth;
+    desc.key_width = key_width;
+    desc.element_size = sizeof(float);
+    desc.kept_count = static_cast<uint32_t>(accepted.size());
+    desc.use_accepted_indices = 1;
+    std::copy(accepted.begin(), accepted.end(), desc.accepted_indices.begin());
+
+    cpu->ReplayStateUpdates(&desc, 1);
+
+    for (uint64_t vh = 0; vh < kValueHeads; ++vh) {
+      const uint64_t kh = vh * kKeyHeads / kValueHeads;
+      for (uint64_t vi = 0; vi < kStateWidth; ++vi) {
+        for (uint64_t ki = 0; ki < key_width; ++ki) {
+          const uint64_t idx = (vh * kStateWidth + vi) * key_width + ki;
+          float expected = src_buf.Span()[idx];
+          for (const uint8_t t : accepted) {
+            expected *= decay_buf.Span()[t * kValueHeads + vh];
+            expected = std::fma(key_buf.Span()[(t * kKeyHeads + kh) * key_width + ki],
+                                delta_buf.Span()[(t * kValueHeads + vh) * kStateWidth + vi],
+                                expected);
+          }
+          EXPECT_EQ(dst_buf.Span()[idx], expected)
+              << "key_width=" << key_width << " idx=" << idx;
+        }
+      }
+    }
+  }
+}
+
 TEST_F(FixedStatePoolTest, ReplayAlongsideDraftJoinsReplayWhenDraftThrows) {
   auto pool = MakePool(4);
   const char request_storage_d{};
@@ -2976,6 +3051,49 @@ TEST_F(FixedStatePoolTest, ReplayAlongsideDraftSurvivesPoolDestructionDuringDraf
   }
   reservation.Commit();
   reservation.ReplayAlongsideDraft([&] { pool.reset(); });
+}
+
+TEST_F(FixedStatePoolTest, TreePathAcceptanceReplaysNonContiguousConvAndGdn) {
+  auto pool = MakePool(1);
+  MakeResident(*pool, kRequestA, 4.0f);
+  {
+    auto reservation = pool->Reserve(
+        std::array<FixedStateReservationRequest, 1>{
+            FixedStateReservationRequest{kRequestA, /*target_tokens=*/4, /*capture_count=*/3, {}, /*tree_verify=*/true}});
+    ASSERT_TRUE(reservation.UsesDirectBindings());
+    FillStagedRows(reservation, 0, 99.0f);
+    // Slot 0 = {10, 11}, Slot 1 (rejected branch) = {20, 21}, Slot 2 (accepted child of 0) = {30, 31}.
+    const std::array<float, 6> conv_values{10.0f, 11.0f, 20.0f, 21.0f, 30.0f, 31.0f};
+    const std::array<float, 6> decay{0.5f, 0.25f, 0.1f, 0.1f, 1.0f, 0.5f};
+    const std::array<float, 6> key{2.0f, 3.0f, 9.0f, 9.0f, 4.0f, 5.0f};
+    const std::array<float, 12> delta{
+        1.0f, 2.0f, 3.0f, 4.0f,
+        9.0f, 9.0f, 9.0f, 9.0f,
+        5.0f, 6.0f, 7.0f, 8.0f};
+    for (const auto& binding : reservation.Bindings()) {
+      if (binding.state_update_kind ==
+          Config::Model::Decoder::StateUpdateKind::CausalConv) {
+        FillConvUpdates(binding, 0, conv_values);
+      } else {
+        FillGdnUpdates(binding, 0, decay, key, delta);
+      }
+    }
+    const std::array<int32_t, 2> accepted_nodes{0, 2};
+    reservation.CommitTreePath(0, /*step_tokens=*/3, accepted_nodes);
+    reservation.Commit();
+  }
+
+  EXPECT_EQ(pool->CommittedTokens(pool->HandleFor(kRequestA)), 3u);
+  auto reservation = pool->Reserve(One(kRequestA, 3));
+  // CausalConv shifts by kept=2 using slots {0, 2}: {initial[2]=4, slot0=10, slot2=30} and {4, 11, 31}.
+  const std::array<float, 6> expected_conv{4.0f, 10.0f, 30.0f, 4.0f, 11.0f, 31.0f};
+  // GDN replays transitions {0, 2}, skipping slot 1 completely (matching CompactPartialAcceptance values when slot 2 == old slot 1).
+  const std::array<float, 8> expected_gdn{
+      24.0f, 30.0f, 30.0f, 38.0f, 31.5f, 40.0f, 36.5f, 46.5f};
+  ExpectInputRow(reservation.Bindings()[0], 0, expected_conv);
+  ExpectInputRow(reservation.Bindings()[1], 0, expected_conv);
+  ExpectInputRow(reservation.Bindings()[2], 0, expected_gdn);
+  ExpectInputRow(reservation.Bindings()[3], 0, expected_gdn);
 }
 
 // The compact replay of a partial commit is launched by the next pool operation, so a checkpoint
@@ -3480,6 +3598,60 @@ TEST_F(FixedStatePoolTest, DeferredReplayFailurePoisonsPool) {
   EXPECT_THROW(pool.Reserve(One(kRequestA, 5)), std::logic_error);
 }
 
+TEST(AmdgpuFixedStatePoolTest, GatedDeltaNetReplayMatchesHostAtEveryPartialLength) {
+  const auto package = GetEnv("AMDGPU_DFLASH2_MODEL_DIR");
+  if (package.empty()) GTEST_SKIP();
+  auto model = CreateModel(GetOrtEnv(), package.c_str());
+  auto& device = *model->p_device_kvcache_;
+  ASSERT_EQ(device.GetType(), DeviceType::AMDGPU);
+  auto session = CreateAMDGPUReplaySession(*model->session_options_);
+
+  constexpr size_t width = 128, heads = 4, key_heads = 2, capacity = 7;
+  constexpr size_t state_size = heads * width * width;
+  constexpr size_t decay_size = capacity * heads;
+  constexpr size_t key_size = capacity * key_heads * width;
+  constexpr size_t delta_size = capacity * heads * width;
+  std::vector<float> initial(state_size, 0.125f);
+  std::vector<float> capsule(decay_size + key_size + delta_size);
+  std::fill_n(capsule.begin(), decay_size, 0.75f);
+  for (size_t index = decay_size; index < capsule.size(); ++index) {
+    capsule[index] = static_cast<float>(static_cast<int>(index % 17) - 8) / 64;
+  }
+  auto source = device.Allocate<float>(state_size);
+  auto destination = device.Allocate<float>(state_size);
+  auto updates = device.Allocate<float>(capsule.size());
+  source.CopyFromCpu(initial);
+  updates.CopyFromCpu(capsule);
+  const auto describe = [&](auto source_bytes, auto destination_bytes, auto capsule_bytes, uint32_t kept) {
+    StateUpdateReplayDesc descriptor{};
+    descriptor.kind = StateUpdateReplayKind::GatedDeltaNet;
+    descriptor.source_state = source_bytes;
+    descriptor.destination_state = destination_bytes;
+    descriptor.decay = capsule_bytes.subspan(0, decay_size * sizeof(float));
+    descriptor.key = capsule_bytes.subspan(decay_size * sizeof(float), key_size * sizeof(float));
+    descriptor.delta = capsule_bytes.subspan((decay_size + key_size) * sizeof(float), delta_size * sizeof(float));
+    descriptor.channel_count = heads;
+    descriptor.state_width = descriptor.key_width = width;
+    descriptor.key_head_count = key_heads;
+    descriptor.capacity = capacity;
+    descriptor.kept_count = kept;
+    descriptor.element_size = sizeof(float);
+    return descriptor;
+  };
+  std::vector<float> expected(state_size);
+  for (uint32_t kept = 1; kept < capacity; ++kept) {
+    SCOPED_TRACE(kept);
+    const auto host = describe(HostReplayBytes(initial), HostReplayBytes(expected), HostReplayBytes(capsule), kept);
+    GetDeviceInterface(DeviceType::CPU)->ReplayStateUpdates(&host, 1);
+    const auto hip = describe(ReplayBytes(source), ReplayBytes(destination), ReplayBytes(updates), kept);
+    ReplayAMDGPUStateUpdates(device, session.get(), std::span{&hip, 1});
+    const auto actual = destination.CopyDeviceToCpu();
+    for (size_t index = 0; index < state_size; ++index) {
+      ASSERT_NEAR(actual[index], expected[index], 1e-6f) << "state element " << index;
+    }
+  }
+}
+
 void RunDeviceCompactPartialAcceptanceReplay(
     const std::shared_ptr<Model>& model, bool expect_direct_bindings) {
   auto& device = *model->p_device_kvcache_;
@@ -3970,6 +4142,127 @@ TEST(CudaFixedStatePoolTest, AdversarialReplayPreservesRequestState) {
   ClearProviders(*config);
   SetProviderOption(*config, "cuda", {}, {});
   RunDeviceAdversarialReplay(CreateModel(GetOrtEnv(), std::move(config)));
+}
+
+TEST(CudaFixedStatePoolTest, TreeIndexedReplayAndTableCompactionMatchHostReference) {
+  auto config = CreateConfig(GetOrtEnv(), MODEL_PATH "engine/synthetic-hybrid");
+  ClearProviders(*config);
+  SetProviderOption(*config, "cuda", {}, {});
+  auto model = CreateModel(GetOrtEnv(), std::move(config));
+  auto& device = *model->p_device_kvcache_;
+
+  // 1. Verify both fast (key_width=128) and generic (key_width=6) GDN replay with non-contiguous tree indices {0, 3, 7, 11}.
+  const std::array<uint8_t, kMaxStateUpdateReplayIndices> tree_indices{0, 3, 7, 11};
+  constexpr size_t kKept = 4;
+  constexpr size_t kCapacity = 14;
+  struct Geometry {
+    size_t heads, key_heads, value_width, key_width;
+  };
+  const std::array<Geometry, 2> geometries{{
+      {4, 2, 40, 128},
+      {3, 3, 5, 6},
+  }};
+  uint32_t seed = 99;
+  const auto next = [&seed] {
+    seed = seed * 1664525u + 1013904223u;
+    return static_cast<float>(seed >> 8) / static_cast<float>(1u << 24) - 0.5f;
+  };
+  for (const auto& g : geometries) {
+    const size_t state_count = g.heads * g.value_width * g.key_width;
+    const size_t capsule_count =
+        kCapacity * (g.heads + g.key_heads * g.key_width + g.heads * g.value_width);
+    std::vector<float> state(state_count), capsule(capsule_count);
+    for (auto& v : state) v = next();
+    for (auto& v : capsule) v = next();
+    const float* decay = capsule.data();
+    const float* key = decay + kCapacity * g.heads;
+    const float* delta = key + kCapacity * g.key_heads * g.key_width;
+
+    std::vector<float> expected = state;
+    for (size_t h = 0; h < g.heads; ++h) {
+      const size_t kh = h * g.key_heads / g.heads;
+      for (size_t v = 0; v < g.value_width; ++v) {
+        for (size_t k = 0; k < g.key_width; ++k) {
+          float s = expected[(h * g.value_width + v) * g.key_width + k];
+          for (size_t t = 0; t < kKept; ++t) {
+            const size_t src_t = tree_indices[t];
+            const volatile float scaled = s * decay[src_t * g.heads + h];
+            s = std::fma(key[(src_t * g.key_heads + kh) * g.key_width + k],
+                         delta[(src_t * g.heads + h) * g.value_width + v], scaled);
+          }
+          expected[(h * g.value_width + v) * g.key_width + k] = s;
+        }
+      }
+    }
+
+    auto src_dev = device.Allocate<float>(state_count);
+    auto dst_dev = device.Allocate<float>(state_count);
+    auto cap_dev = device.Allocate<float>(capsule_count);
+    src_dev.CopyFromCpu(state);
+    cap_dev.CopyFromCpu(capsule);
+    auto src_bytes = device.WrapMemory<uint8_t>(
+        {reinterpret_cast<uint8_t*>(src_dev.Span().data()), state_count * sizeof(float)});
+    auto dst_bytes = device.WrapMemory<uint8_t>(
+        {reinterpret_cast<uint8_t*>(dst_dev.Span().data()), state_count * sizeof(float)});
+    auto cap_bytes = device.WrapMemory<uint8_t>(
+        {reinterpret_cast<uint8_t*>(cap_dev.Span().data()), capsule_count * sizeof(float)});
+    const size_t decay_bytes = kCapacity * g.heads * sizeof(float);
+    const size_t key_bytes = kCapacity * g.key_heads * g.key_width * sizeof(float);
+    const size_t delta_bytes = kCapacity * g.heads * g.value_width * sizeof(float);
+    StateUpdateReplayDesc desc{
+        src_bytes,
+        dst_bytes,
+        {},
+        cap_bytes.subspan(0, decay_bytes),
+        cap_bytes.subspan(decay_bytes, key_bytes),
+        cap_bytes.subspan(decay_bytes + key_bytes, delta_bytes),
+        g.heads,
+        g.value_width,
+        g.key_width,
+        g.key_heads,
+        static_cast<uint32_t>(kCapacity),
+        static_cast<uint32_t>(kKept),
+        static_cast<uint32_t>(sizeof(float)),
+        StateUpdateReplayKind::GatedDeltaNet,
+    };
+    desc.use_accepted_indices = 1;
+    desc.accepted_indices = tree_indices;
+    device.ReplayStateUpdates(&desc, 1);
+    device.Synchronize();
+    const auto actual = dst_dev.CopyDeviceToCpu();
+    for (size_t i = 0; i < state_count; ++i) {
+      ASSERT_EQ(actual[i], expected[i]) << "key_width=" << g.key_width << " i=" << i;
+    }
+  }
+
+  // 2. Verify CompactTableRows for both 16-byte-aligned rows (128 bytes) and unaligned rows (20 bytes).
+  for (const size_t row_floats : {size_t{32}, size_t{5}}) {
+    constexpr size_t kRows = 12;
+    std::vector<float> table(kRows * row_floats);
+    for (size_t r = 0; r < kRows; ++r) {
+      for (size_t c = 0; c < row_floats; ++c) {
+        table[r * row_floats + c] = static_cast<float>(r * 100 + c);
+      }
+    }
+    auto dev_table = device.Allocate<float>(table.size());
+    dev_table.CopyFromCpu(table);
+    TableRowCompactionDesc comp{};
+    comp.base = dev_table.Span().data();
+    comp.row_bytes = row_floats * sizeof(float);
+    comp.pair_count = 3;
+    comp.dst_rows = {1, 2, 3};
+    comp.src_rows = {3, 7, 11};
+    device.CompactTableRows(&comp, 1);
+    device.Synchronize();
+    const auto compacted = dev_table.CopyDeviceToCpu();
+    const std::array<size_t, 4> expected_src_rows{0, 3, 7, 11};
+    for (size_t r = 0; r < expected_src_rows.size(); ++r) {
+      for (size_t c = 0; c < row_floats; ++c) {
+        ASSERT_EQ(compacted[r * row_floats + c],
+                  static_cast<float>(expected_src_rows[r] * 100 + c));
+      }
+    }
+  }
 }
 #endif
 

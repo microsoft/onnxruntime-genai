@@ -10,6 +10,7 @@
 #include <functional>
 #include <memory>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "block_drafter_staging.h"
@@ -23,6 +24,10 @@
 #include "models/model.h"
 
 namespace Generators {
+
+namespace test {
+struct BlockDrafterTestAccess;
+}
 
 struct Request;
 struct Block;
@@ -81,6 +86,46 @@ void BlockDrafterSampleLatticePath(const BlockDrafterLattice& lattice, size_t st
                                    std::vector<int32_t>& tokens,
                                    std::vector<TargetTokenSelection>& distributions);
 
+// Edge scores are divided by `temperature` before each predecessor's log-softmax ranks the paths; a temperature above
+// 1 flattens the drafter's confidence and spends more of the budget on siblings near the root. `out_log_probs`, when
+// given, receives each draft's cumulative log-probability at temperature 1, and `out_scores` the score that selected
+// it, in the order of `out_tokens`.
+void BuildUbTreeProposal(const BlockDrafterLattice& lattice, int32_t anchor_token, size_t budget,
+                         size_t supertree_width, float depth_bonus,
+                         std::vector<int32_t>& out_tokens,
+                         std::vector<int32_t>& out_parent_ids,
+                         std::vector<int32_t>& out_depths,
+                         float temperature = 1.0f,
+                         std::vector<float>* out_log_probs = nullptr,
+                         std::vector<float>* out_scores = nullptr);
+
+// One plus the summed path probabilities of a tree's drafts (BuildUbTreeProposal's out_log_probs): the tokens a
+// verification round is expected to yield if the drafter's probabilities are calibrated.
+float UbTreeExpectedTokens(std::span<const float> log_probs) noexcept;
+
+// Cuts a BuildUbTreeProposal tree, with its out_log_probs and out_scores, to the `budget` nodes the builder would have
+// selected for that budget.
+void TrimUbTreeProposal(size_t budget, std::vector<int32_t>& tokens, std::vector<int32_t>& parent_ids,
+                        std::vector<int32_t>& depths, std::vector<float>& log_probs, std::vector<float>& scores);
+
+size_t EffectiveUbTreeDraftCap(const Config& config, size_t batch_size, int64_t committed_seq_len);
+
+// Whether a step of `tokens_per_request` rows is the smaller tree of an adaptive UBTree (adaptive_tree_budget) whose
+// full tree takes `steady_verify_tokens` rows; such steps replay a captured graph like the full ones.
+bool IsAdaptiveUbTreeStep(const Config::Model::Dflash2& config, size_t request_count, size_t steady_verify_tokens,
+                          size_t tokens_per_request) noexcept;
+
+void SampleUbTreeProposal(const BlockDrafterLattice& lattice, int32_t anchor_token, size_t budget,
+                          size_t supertree_width, float depth_bonus,
+                          float temperature, int top_k, float top_p,
+                          std::mt19937& rng,
+                          std::vector<int32_t>& out_tokens,
+                          std::vector<int32_t>& out_parent_ids,
+                          std::vector<int32_t>& out_depths,
+                          std::vector<TargetTokenSelection>& out_distributions,
+                          float tree_temperature = 1.0f,
+                          float tail_temperature = 1.0f);
+
 /**
  * @brief Hosts a DFlash 2 or DSpark block-drafter ONNX session.
  */
@@ -93,6 +138,7 @@ struct BlockDrafterModel : Model {
   std::unique_ptr<State> CreateState(DeviceSpan<int32_t>, const GeneratorParams&) const override;
 
   std::unique_ptr<OrtSession> session_;
+  bool UsesAmdgpuKvCache() const;
   std::shared_ptr<CpuEmbedding> cpu_embedding_;
 };
 
@@ -157,7 +203,8 @@ struct BlockDrafter {
 
   static size_t BytesPerBlock(const Config& config, size_t paged_block_size,
                               ONNXTensorElementDataType cache_type);
-  static size_t PoolBlocks(const Config& config, size_t paged_block_size, size_t max_batch_size);
+  static size_t PoolBlocks(const Config& config, size_t paged_block_size, size_t max_batch_size,
+                           bool uses_amdgpu_kv_cache = false);
   static size_t PoolBytes(const Config& config, size_t paged_block_size, size_t pool_blocks,
                           ONNXTensorElementDataType cache_type);
   static size_t FullAttentionPoolBlocks(size_t target_blocks, size_t paged_block_size,
@@ -167,7 +214,10 @@ struct BlockDrafter {
   static size_t EmbeddingReservedBytes(size_t max_batch_size, size_t query_block_size,
                                        size_t hidden_size, ONNXTensorElementDataType type);
 
-  size_t NumDraftTokens() const { return static_cast<size_t>(config_.num_draft_tokens); }
+  size_t NumDraftTokens() const {
+    return config_.tree_budget > 0 ? static_cast<size_t>(config_.tree_budget)
+                                   : static_cast<size_t>(config_.num_draft_tokens);
+  }
   size_t AuxHiddenSize() const { return aux_hidden_size_; }
   ONNXTensorElementDataType AuxType() const { return aux_type_; }
   void SetFreshStagingMirrors(bool fresh) noexcept { staging_.SetFreshMirrorPerUpload(fresh); }
@@ -175,10 +225,13 @@ struct BlockDrafter {
   size_t ContextWindow() const noexcept { return context_window_; }
   // Window from which a new or released request may join at a non-zero position; 0 when every
   // request must ingest its context from position 0 (full-attention and DSpark drafters).
-  size_t RejoinContextWindow() const noexcept { return config_.is_dspark ? 0 : context_window_; }
+  size_t RejoinContextWindow() const noexcept {
+    return (config_.is_dspark || config_.is_ubtree) ? 0 : context_window_;
+  }
 
   static size_t PrefixCheckpointBytes(const Config& config, size_t paged_block_size,
-                                      ONNXTensorElementDataType cache_type);
+                                      ONNXTensorElementDataType cache_type,
+                                      bool uses_amdgpu_kv_cache = false);
   bool CanCapturePrefix(const Request* request, size_t token_count) const;
   std::shared_ptr<const BlockDrafterPrefixCheckpoint> CapturePrefix(
       const Request* request, size_t token_count,
@@ -203,11 +256,26 @@ struct BlockDrafter {
   int LastGraphAnnotationId() const noexcept { return last_graph_annotation_id_; }
   size_t CapturedGraphCount() const noexcept { return graph_ids_.size(); }
 
-  void RecordVerifyStepLatency(size_t verify_tokens, float step_ms) noexcept;
+  struct AdaptiveProposal {
+    size_t context_length{};  // Processed tokens plus the anchor, excluding draft tokens.
+    size_t draft_width{};
+  };
+  AdaptiveProposal LastAdaptiveProposal(const Request* request) const noexcept;
+  bool LastRunWasGraphWarmup() const noexcept { return last_run_was_graph_warmup_; }
+  void RecordDsparkVerifyStepLatency(size_t verify_tokens, float step_ms) noexcept;
+  void RecordDflash2VerifyStepLatency(size_t verify_tokens, float step_ms, size_t verify_context_length,
+                                      size_t next_context_length, bool graph_warmup) noexcept;
   static bool IsAdaptiveDraftEnabled(const Config::Model::Dflash2& config, size_t request_count,
                                      bool greedy, size_t max_draft_tokens) noexcept;
+  // Proposals run inside the Engine's catch-all step handlers, so they only record that the
+  // ORTGENAI_DFLASH2_ADAPTIVE_GAMMA override could not be read. The owning Engine takes the
+  // observation and logs it with LogUnreadableGammaWarning() after the step.
+  bool TakeUnreadableGammaObservation() noexcept { return std::exchange(gamma_unreadable_observed_, false); }
+  // Logs the unreadable-override warning at most once per process.
+  static void LogUnreadableGammaWarning();
   static size_t SelectAdaptiveDraftWidth(std::span<const float> step_conf, bool is_dspark,
-                                         const std::array<float, 3>& cost_ratio) noexcept;
+                                         const std::array<float, 3>& cost_ratio,
+                                         size_t context_length, float dflash2_gamma_override = 0.0f) noexcept;
 
   void Release(const Request* request);
   // Forgets every request and resets the cache. Throws if the cache could not be returned to a known
@@ -216,15 +284,18 @@ struct BlockDrafter {
   bool CacheUsable() const noexcept { return cache_usable_; }
 
  private:
+  friend struct test::BlockDrafterTestAccess;
   bool fixed_single_request_{};
   bool fixed_padding_enabled_{};
   bool cache_usable_{true};
+  bool gamma_unreadable_observed_{};
   bool pad_decode_steps_{};
   struct RequestState {
     std::vector<int32_t> blocks;
     std::vector<int32_t> spill_blocks;
     size_t cached_positions{};
     size_t context_start{};
+    AdaptiveProposal adaptive_proposal;
   };
 
   bool HasContext(const RequestState& state, size_t end_position) const noexcept;
@@ -288,6 +359,7 @@ struct BlockDrafter {
   bool graph_capture_enabled_{};
   bool pin_block_table_width_{false};
   int last_graph_annotation_id_{-1};
+  bool last_run_was_graph_warmup_{};
   GraphAnnotationIds graph_ids_;
   size_t buffer_generation_{};
   std::vector<int32_t> free_blocks_;
@@ -296,8 +368,10 @@ struct BlockDrafter {
 
   BlockDrafterHostStaging staging_;
   std::unique_ptr<OrtRunOptions> run_options_;
-  std::array<float, 3> adaptive_bucket_ema_ms_{};
-  std::array<uint32_t, 3> adaptive_bucket_obs_{};
+  // DFlash2 separates contexts; DSpark keeps its original shared costs and per-width warmup.
+  std::array<std::array<float, 3>, 2> adaptive_verify_ema_ms_{};
+  std::array<uint8_t, 3> dspark_verify_warmup_{};
+  std::array<float, 3> AdaptiveVerifyCosts(size_t context_length) const noexcept;
 };
 
 // DSpark block-drafter type aliases over the shared BlockDrafter runtime.
