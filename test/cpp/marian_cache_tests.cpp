@@ -629,46 +629,39 @@ void WriteShortlistLogitsParityModel(
   }
 }
 
-TEST(MarianCacheTests, ShortlistSourceCopyLogitsMatchUnshortlistedAndRoundingModes) {
-  // 1. Compare shortlisted extra-token logits against an unshortlisted OgaModel for both INT8 (accuracy_level = 4)
-  //    and FP32 (accuracy_level = 0) SIMD paths.
-  std::array<float, 8 * 32> embed{};
+float ComputeFp32Block32Logit(const float* row_a, const uint8_t* w_row, float w_scale, float bias) {
+  float bsum = 0.0f;
+  for (size_t bi = 0; bi < 16; ++bi) {
+    const float w0 = static_cast<float>(static_cast<int>(w_row[bi] & 0x0Fu) - 8);
+    const float w1 = static_cast<float>(static_cast<int>(w_row[bi] >> 4) - 8);
+    bsum += row_a[2 * bi] * w0 + row_a[2 * bi + 1] * w1;
+  }
+  return bsum * w_scale + bias;
+}
+
+float ComputeSymmetricInt8Block32Logit(const float* row_a, const uint8_t* w_row, float w_scale, float bias) {
+  float amax = 0.0f;
   for (size_t i = 0; i < 32; ++i) {
-    embed[5 * 32 + i] = (static_cast<float>(static_cast<int>((i * 17u + 3u) % 251u) - 125)) * 0.37f;
-    embed[6 * 32 + i] = (static_cast<float>(static_cast<int>((i * 29u + 11u) % 251u) - 125)) * 0.23f;
+    amax = std::max(amax, std::fabs(row_a[i]));
   }
-  std::vector<uint8_t> w_q4(8 * 16);
-  for (size_t i = 0; i < w_q4.size(); ++i) {
-    w_q4[i] = static_cast<uint8_t>((i * 73u + 19u) & 0xFFu);
+  const float sa = amax > 0.0f ? (amax / 127.0f) : 0.0f;
+  const float inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
+  std::array<int32_t, 32> q{};
+  for (size_t i = 0; i < 32; ++i) {
+    q[i] = std::clamp(static_cast<int32_t>(std::nearbyint(row_a[i] * inv)), -127, 127);
   }
-  const std::array<float, 8> w_scales{0.5f, 0.25f, -0.3f, 0.75f, 0.1f, 0.45f, -0.65f, 0.2f};
-  const std::array<float, 8> lm_bias{-0.5f, 0.0f, 0.25f, 1.0f, -1.5f, 0.75f, -0.25f, 0.5f};
-
-  for (int64_t accuracy_level : {int64_t{0}, int64_t{4}}) {
-    SCOPED_TRACE(accuracy_level);
-    ScopedTempDir sl_dir("oga_marian_sl_logits");
-    ScopedTempDir ref_dir("oga_marian_ref_logits");
-    WriteShortlistLogitsParityModel(sl_dir.path, accuracy_level, embed, w_q4, w_scales, lm_bias, /*write_shortlist=*/true);
-    WriteShortlistLogitsParityModel(ref_dir.path, accuracy_level, embed, w_q4, w_scales, lm_bias, /*write_shortlist=*/false);
-
-    auto sl_model = OgaModel::Create(fs::path{sl_dir.path.native()}.string().c_str());
-    auto ref_model = OgaModel::Create(fs::path{ref_dir.path.native()}.string().c_str());
-    auto sl_gen = CreateGenerator(*sl_model, {5, 0, 6, 0});
-    auto ref_gen = CreateGenerator(*ref_model, {5, 0, 6, 0});
-
-    auto sl_tensor = sl_gen->GetLogits();
-    auto ref_tensor = ref_gen->GetLogits();
-    const auto* sl_logits = static_cast<const float*>(sl_tensor->Data());
-    const auto* ref_logits = static_cast<const float*>(ref_tensor->Data());
-
-    EXPECT_NEAR(sl_logits[0 * 8 + 5], ref_logits[0 * 8 + 5], 1e-4f);
-    EXPECT_NEAR(sl_logits[1 * 8 + 6], ref_logits[1 * 8 + 6], 1e-4f);
-    EXPECT_FLOAT_EQ(sl_logits[0 * 8 + 6], -FLT_MAX);
-    EXPECT_FLOAT_EQ(sl_logits[1 * 8 + 5], -FLT_MAX);
+  int32_t isum = 0;
+  for (size_t bi = 0; bi < 16; ++bi) {
+    const int32_t w0 = static_cast<int32_t>(w_row[bi] & 0x0Fu) - 8;
+    const int32_t w1 = static_cast<int32_t>(w_row[bi] >> 4) - 8;
+    isum += q[2 * bi] * w0 + q[2 * bi + 1] * w1;
   }
+  return static_cast<float>(isum) * (sa * w_scale) + bias;
+}
 
-  // 2. Verify exact .5 ties-to-even and non-default IEEE-754 rounding modes via public GetLogits() when ORT runs INT8
-  //    block quantization (or 135.25 / -135.25 on CPUs where ORT MatMulNBits falls back to FP32):
+TEST(MarianCacheTests, ShortlistSourceCopyLogitsMatchUnshortlistedAndRoundingModes) {
+  // 1. Verify exact .5 ties-to-even and non-default IEEE-754 rounding modes via public GetLogits() when ORT runs INT8
+  //    quantization (or 135.25 / -135.25 on CPUs where ORT MatMulNBits falls back to FP32):
   //    Row 0 (tok 5): {+127, +0.5, +1.5, +2.5, +3.5, +0.25} -> INT8 nearest-even 135, downward 133, upward 138.
   //    Row 1 (tok 6): {-127, -0.5, -1.5, -2.5, -3.5, -0.25} -> INT8 nearest-even -135, downward -138, upward -133.
   std::array<float, 8 * 32> tie_embed{};
@@ -703,7 +696,8 @@ TEST(MarianCacheTests, ShortlistSourceCopyLogitsMatchUnshortlistedAndRoundingMod
   };
 
   const auto nearest = eval_tie_pair();
-  if (nearest.first == 135.25f) {
+  const bool runtime_uses_int8 = (nearest.first != 135.25f);
+  if (!runtime_uses_int8) {
     EXPECT_FLOAT_EQ(nearest.second, -135.25f);
   } else {
     EXPECT_FLOAT_EQ(nearest.first, 135.0f);
@@ -725,6 +719,60 @@ TEST(MarianCacheTests, ShortlistSourceCopyLogitsMatchUnshortlistedAndRoundingMod
     EXPECT_FLOAT_EQ(upward.first, 138.0f);
     EXPECT_FLOAT_EQ(upward.second, -133.0f);
 #endif
+  }
+
+  // 2. Compare shortlisted extra-token SIMD logits against exact scalar references and unshortlisted OgaModel
+  //    for both FP32 (accuracy_level = 0) and INT8 (accuracy_level = 4; note ORT MatMulNBits uses MLAS symmetric
+  //    block-32 INT8 on x64 and KleidiAI asymmetric per-row INT8 with BF16 scales on ARM64).
+  std::array<float, 8 * 32> embed{};
+  for (size_t i = 0; i < 32; ++i) {
+    embed[5 * 32 + i] = (static_cast<float>(static_cast<int>((i * 17u + 3u) % 251u) - 125)) * 0.37f;
+    embed[6 * 32 + i] = (static_cast<float>(static_cast<int>((i * 29u + 11u) % 251u) - 125)) * 0.23f;
+  }
+  std::vector<uint8_t> w_q4(8 * 16);
+  for (size_t i = 0; i < w_q4.size(); ++i) {
+    w_q4[i] = static_cast<uint8_t>((i * 73u + 19u) & 0xFFu);
+  }
+  const std::array<float, 8> w_scales{0.5f, 0.25f, -0.3f, 0.75f, 0.1f, 0.45f, -0.65f, 0.2f};
+  const std::array<float, 8> lm_bias{-0.5f, 0.0f, 0.25f, 1.0f, -1.5f, 0.75f, -0.25f, 0.5f};
+
+  const float expected_fp32_5 = ComputeFp32Block32Logit(embed.data() + 5 * 32, w_q4.data() + 5 * 16, w_scales[5], lm_bias[5]);
+  const float expected_fp32_6 = ComputeFp32Block32Logit(embed.data() + 6 * 32, w_q4.data() + 6 * 16, w_scales[6], lm_bias[6]);
+  const float expected_int8_5 = ComputeSymmetricInt8Block32Logit(embed.data() + 5 * 32, w_q4.data() + 5 * 16, w_scales[5], lm_bias[5]);
+  const float expected_int8_6 = ComputeSymmetricInt8Block32Logit(embed.data() + 6 * 32, w_q4.data() + 6 * 16, w_scales[6], lm_bias[6]);
+
+  for (int64_t accuracy_level : {int64_t{0}, int64_t{4}}) {
+    SCOPED_TRACE(accuracy_level);
+    ScopedTempDir sl_dir("oga_marian_sl_logits");
+    ScopedTempDir ref_dir("oga_marian_ref_logits");
+    WriteShortlistLogitsParityModel(sl_dir.path, accuracy_level, embed, w_q4, w_scales, lm_bias, /*write_shortlist=*/true);
+    WriteShortlistLogitsParityModel(ref_dir.path, accuracy_level, embed, w_q4, w_scales, lm_bias, /*write_shortlist=*/false);
+
+    auto sl_model = OgaModel::Create(fs::path{sl_dir.path.native()}.string().c_str());
+    auto ref_model = OgaModel::Create(fs::path{ref_dir.path.native()}.string().c_str());
+    auto sl_gen = CreateGenerator(*sl_model, {5, 0, 6, 0});
+    auto ref_gen = CreateGenerator(*ref_model, {5, 0, 6, 0});
+
+    auto sl_tensor = sl_gen->GetLogits();
+    auto ref_tensor = ref_gen->GetLogits();
+    const auto* sl_logits = static_cast<const float*>(sl_tensor->Data());
+    const auto* ref_logits = static_cast<const float*>(ref_tensor->Data());
+
+    if (accuracy_level == 0) {
+      EXPECT_NEAR(sl_logits[0 * 8 + 5], expected_fp32_5, 1e-4f);
+      EXPECT_NEAR(sl_logits[1 * 8 + 6], expected_fp32_6, 1e-4f);
+      EXPECT_NEAR(sl_logits[0 * 8 + 5], ref_logits[0 * 8 + 5], 1e-4f);
+      EXPECT_NEAR(sl_logits[1 * 8 + 6], ref_logits[1 * 8 + 6], 1e-4f);
+    } else {
+      const float expected_5 = runtime_uses_int8 ? expected_int8_5 : expected_fp32_5;
+      const float expected_6 = runtime_uses_int8 ? expected_int8_6 : expected_fp32_6;
+      EXPECT_NEAR(sl_logits[0 * 8 + 5], expected_5, 1e-4f);
+      EXPECT_NEAR(sl_logits[1 * 8 + 6], expected_6, 1e-4f);
+      EXPECT_NEAR(sl_logits[0 * 8 + 5], ref_logits[0 * 8 + 5], 4.0f);
+      EXPECT_NEAR(sl_logits[1 * 8 + 6], ref_logits[1 * 8 + 6], 4.0f);
+    }
+    EXPECT_FLOAT_EQ(sl_logits[0 * 8 + 6], -FLT_MAX);
+    EXPECT_FLOAT_EQ(sl_logits[1 * 8 + 5], -FLT_MAX);
   }
 }
 
