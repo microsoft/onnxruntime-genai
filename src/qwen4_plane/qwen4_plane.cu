@@ -274,7 +274,7 @@ struct PleGatherSettings {
   int span = 64;        // ORT_QWEN4_PLE_GATHER_SPAN: rows that a thread of a prefill gather claims at a time
   bool timing = false;  // QWEN4_PLE_TIMING: report the time of the decode gathers
 #ifdef _WIN32
-  int decode_workers = 4;    // ORT_QWEN4_PLE_DECODE_WORKERS
+  int decode_workers = 4;    // ORT_QWEN4_PLE_DECODE_WORKERS: the first table that needs the shared workers decides
   int decode_mt_min = 16;    // ORT_QWEN4_PLE_DECODE_MT_MIN: misses from which a decode gather uses the workers (0: never)
   int decode_mt_slices = 8;  // ORT_QWEN4_PLE_DECODE_SLICES
 #endif

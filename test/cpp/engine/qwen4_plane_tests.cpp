@@ -7614,24 +7614,27 @@ TEST_F(Qwen4PlaneGatherPoolTest, GathersDoNotLookUpTheEnvironment) {
   HashedPleTable table{*plane_, device, QWEN4_PLANE_PLE_FORMAT_Q8_0, /*staged=*/true};
   const FoldState state = FoldScenarios().front().state;
   const FoldContext context = FoldScenarios().front().context;
-  table.PrepInOneCall(state, context, 2);  // allocates the staging buffers
+  // A row on its own allocates the staging buffers without the gather of a fold, whose first lookup must be counted below.
+  EXPECT_EQ(table.PrepWithPosAdd(state, context, 0).first, 0);
   const Qwen4PlaneTestStats before = Stats();
   EXPECT_GT(before.environment_reads, 0) << "the registration reads the settings";
   ASSERT_EQ(before.gather_pool_threads, 0);
 
   const std::vector<int64_t> tokens = Tokens(64);
-  ASSERT_EQ(plane_->prefetch_ple_rows(table.device_params(), tokens.data(), static_cast<int>(tokens.size()), 5, 9), 0);
+  for (int call = 0; call < 2; ++call) {  // the second call waits for the first prefetch
+    ASSERT_EQ(plane_->prefetch_ple_rows(table.device_params(), tokens.data(), static_cast<int>(tokens.size()), 5, 9), 0);
+  }
+  EXPECT_EQ(Stats().gather_pool_threads, GatherWorkers()) << "the prefetch did not gather";
+
+  // Eight rows miss more heads than the decode workers of Windows need to take part.
   std::vector<uint16_t> mapped_ple;
   uint32_t ready = 0;
   void* job = nullptr;
-  // The same worker runs the fold after the prefetch, so both gathers are over when the fold is.
-  ASSERT_EQ(table.StartFoldAsync(state, context, 2, mapped_ple, &ready, &job), 0);
+  ASSERT_EQ(table.StartFoldAsync(state, context, 8, mapped_ple, &ready, &job), 0);
   ASSERT_EQ(plane_->finish_fold_async(job), 0);
-  table.PrepInOneCall(state, context, 2);
 
   const Qwen4PlaneTestStats after = Stats();
-  EXPECT_EQ(after.gather_pool_threads, GatherWorkers()) << "the prefetch did not gather";
-  EXPECT_EQ(after.gather_rows - before.gather_rows, 4) << "the folds did not gather";
+  EXPECT_EQ(after.gather_rows - before.gather_rows, 8) << "the fold did not gather";
   EXPECT_EQ(after.environment_reads, before.environment_reads);
 }
 
