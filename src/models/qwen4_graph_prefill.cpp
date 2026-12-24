@@ -793,6 +793,11 @@ void Qwen4GraphEngine::ShutdownFastPrefillPipeline() noexcept {
   fast_->ev_s0_embeds_uploaded.reset();
 }
 
+std::vector<int64_t> Qwen4GraphEngine::PromptIndexKeyShape(const std::string& name, size_t end) const {
+  const auto& slot_shape = shared_slot_shape_.at(name);
+  return symbolic_index_capacity_ && !stage0_ ? Qwen4PromptIndexKeyShape(slot_shape, end) : slot_shape;
+}
+
 void Qwen4GraphEngine::FastReset() {
   if (!fast_) return;
   fast_->states.clear();
@@ -950,7 +955,7 @@ void Qwen4GraphEngine::FastAppendSlot(int slot, std::span<const int32_t> tokens)
         binding->BindInput(
             name.c_str(),
             view(shared_.at(name)->ptr + static_cast<size_t>(slot) * shared_slot_bytes_.at(name),
-                 shared_slot_shape_.at(name), shared_.at(name)->type));
+                 PromptIndexKeyShape(name, pos + m), shared_.at(name)->type));
       else if (banks_[cur_bank].tensors.count(name))
         binding->BindInput(
             name.c_str(),
@@ -995,7 +1000,7 @@ void Qwen4GraphEngine::FastAppendSlot(int slot, std::span<const int32_t> tokens)
           binding->BindOutput(
               name.c_str(),
               view(shared_.at(in_n)->ptr + static_cast<size_t>(slot) * shared_slot_bytes_.at(in_n),
-                   shared_slot_shape_.at(in_n), shared_.at(in_n)->type));
+                   PromptIndexKeyShape(in_n, pos + m), shared_.at(in_n)->type));
         } else {
           binding->BindOutput(
               name.c_str(),
@@ -2048,7 +2053,8 @@ void Qwen4GraphEngine::FastAppend(std::span<const int32_t> tokens) {
         } else if (store_.count(name))
           binding->BindInput(name.c_str(), *store_.at(name)->value);
         else if (shared_.count(name))
-          binding->BindInput(name.c_str(), *shared_.at(name)->value);
+          binding->BindInput(name.c_str(),
+                             view(shared_.at(name)->ptr, PromptIndexKeyShape(name, pos + m), shared_.at(name)->type));
         else if (banks_[0].tensors.count(name))
           binding->BindInput(name.c_str(), *banks_[0].tensors.at(name)->value);
         else if (auto bit = s1_bspec_map.find(name); bit != s1_bspec_map.end()) {
@@ -2091,9 +2097,10 @@ void Qwen4GraphEngine::FastAppend(std::span<const int32_t> tokens) {
           binding->BindOutput(name.c_str(), *state_update_tensors_.at(name)->value);
         } else if (name.rfind("present.", 0) == 0) {
           const std::string in_n = "past_key_values." + name.substr(8);
-          OrtValue& val = store_.count(in_n)    ? *store_.at(in_n)->value
-                          : shared_.count(in_n) ? *shared_.at(in_n)->value
-                                                : *banks_[1].tensors.at(in_n)->value;
+          OrtValue& val =
+              store_.count(in_n)    ? *store_.at(in_n)->value
+              : shared_.count(in_n) ? view(shared_.at(in_n)->ptr, PromptIndexKeyShape(in_n, pos + m), shared_.at(in_n)->type)
+                                    : *banks_[1].tensors.at(in_n)->value;
           binding->BindOutput(name.c_str(), val);
         } else if (name.rfind("head.present_mid.0.", 0) == 0) {
           const std::string sub = "past_key_values.0." + name.substr(19);

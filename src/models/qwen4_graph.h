@@ -639,6 +639,12 @@ void ValidateQwen4CacheShapes(const std::vector<Qwen4CacheInput>& inputs, int kv
 // dimension become 1.
 std::vector<int64_t> ResolveQwen4CacheSlotShape(const std::string& name, std::vector<int64_t> shape, int kv_capacity);
 
+// The shape to bind for the index_key buffer of one request in a prompt run that ends at position `end`: the leading
+// blocks of the slot, which hold every key of the run. The indexer scores each token against the whole capacity it is
+// given, so its scratch and time grow with it. The capacity doubles from 16384 blocks (64K positions) up to that of the
+// slot, so the runs of a growing context use few different scratch sizes.
+std::vector<int64_t> Qwen4PromptIndexKeyShape(std::vector<int64_t> slot_shape, size_t end);
+
 // How the target graphs (Stage 1 and the Stage 0 of a two-GPU split alike) hold a past_key_values.<n>.<tail> input:
 // key / value and the key_side / value_side planes of a runtime KV format are in-place stores, bound as both input and
 // present output over one buffer; index_key is shared; every other state lives in the ring banks.
@@ -1474,6 +1480,9 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   std::map<std::string, size_t> su_slot_bytes_;
   std::map<std::string, std::vector<int64_t>> store_slot_shape_;
   std::map<std::string, std::vector<int64_t>> shared_slot_shape_;
+  bool symbolic_index_capacity_{true};  // the target graph accepts index_key buffers of any capacity
+  // Two-GPU prompts keep the capacity of the slot.
+  std::vector<int64_t> PromptIndexKeyShape(const std::string& name, size_t end) const;
   std::map<std::string, std::vector<int64_t>> bank_slot_shape_;
   std::map<std::string, std::vector<int64_t>> su_slot_shape_;
   PlaneBuffer replay_descs_dev_[2];
