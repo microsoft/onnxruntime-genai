@@ -1015,7 +1015,7 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
                        std::span<Qwen4CycleRecord> records) override;
   void AdvanceBatchDecode(std::span<const size_t> active_slots,
                           std::span<const Qwen4CycleRecord> records,
-                          std::span<const uint8_t> want_more,
+                          std::span<const Qwen4DecodeContinuation> continuation,
                           bool defer_next_cycle = false) override;
 
   double warmup_seconds{};

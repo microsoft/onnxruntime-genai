@@ -193,6 +193,25 @@ Dynamic batching limits scheduled rows with `max_batch_size` and limits the tota
 query tokens in one model run with `max_scheduled_tokens`. The token limit defaults
 to 2048. Both limits are positive and independent.
 
+For standalone MLX sessions, set `ORTGENAI_MLX_PAGED_HOST_VIEWS=1` before loading the model to opt in to
+binding a smaller view of host KV storage. It does not resize the allocation
+or change physical block IDs. The view covers the highest referenced block
+and grows in power-of-two buckets by default, up to the full pool. To refine
+the growth step when `ORTGENAI_MLX_PAGED_HOST_VIEWS=1` is active, set either
+`ORTGENAI_MLX_PAGED_HOST_TIGHT_VIEWS=1` (32-block steps above 32 blocks) or
+`ORTGENAI_MLX_PAGED_HOST_EXACT_VIEWS=1` (exact highest-referenced block count);
+the two options are mutually exclusive. This is limited to
+file-backed primary decoder ONNX graphs up to 16 MiB that consume each KV pair exclusively
+through validated PagedAttention bindings with a dynamic block axis (including static
+per-tensor INT8 KV scale initializers). External
+weight files are not subject to the graph-size limit. Decoder `session_options`
+must also disable CPU EP fallback by setting `"session.disable_cpu_ep_fallback": "1"`
+(and `ORT_LOAD_CONFIG_FROM_MODEL` must not be `"1"`). Prefix
+caching, windowed caches, symlinked graphs, and unsupported graphs retain full bindings. When
+GenAI warnings are enabled, an unsupported opt-in is logged at engine creation along with
+the specific fallback reason.
+All three `ORTGENAI_MLX_PAGED_HOST_*` flags are validated eagerly at model load when dynamic batching is configured; invalid or mutually exclusive values throw `std::invalid_argument`.
+
 ### Device-memory budget and conservative headroom
 
 Set `engine.dynamic_batching.device_memory_budget_bytes` before loading a model
@@ -2854,7 +2873,10 @@ while engine.has_pending_requests():
         if event.flags & og.EngineEventFlags.FAILED:
             if (
                 event.request is None
-                or event.error_code != og.EngineErrorCode.REQUEST_UNSERVICEABLE
+                or event.error_code not in (
+                    og.EngineErrorCode.REQUEST_UNSERVICEABLE,
+                    og.EngineErrorCode.GUIDANCE_DEAD_END,
+                )
             ):
                 raise RuntimeError(
                     f"Engine failure: flags={event.flags}, error_code={event.error_code}"

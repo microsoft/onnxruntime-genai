@@ -157,6 +157,7 @@ typedef uint32_t OgaErrorCode;
 #define OgaErrorCode_RequestUnserviceable ((OgaErrorCode)4)
 #define OgaErrorCode_EngineContractFailure ((OgaErrorCode)5)
 #define OgaErrorCode_EngineExecutionFailure ((OgaErrorCode)6)
+#define OgaErrorCode_GuidanceDeadEnd ((OgaErrorCode)7)
 
 //! @}
 
@@ -1893,6 +1894,10 @@ OGA_EXPORT void OGA_API_CALL OgaRegisterExecutionProviderLibrary(const char* reg
  * \brief Unregisters an execution provider library with ONNXRuntime API.
  * \param registration_name name for registration.
  *
+ * GenAI first releases what it keeps from the library. For the Vitis AI EP in RyzenAI mode (provider option
+ * enable_rmm=1) that is the RMM allocator and its session. While a model with a session in RyzenAI mode (its primary
+ * session or a pipeline stage, from when its setup starts using the NPU), or a tensor in its memory, is alive, this
+ * throws instead and the library stays registered: destroy them, then unregister it again.
  */
 OGA_EXPORT void OGA_API_CALL OgaUnregisterExecutionProviderLibrary(const char* registration_name);
 

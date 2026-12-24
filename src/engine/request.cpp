@@ -1811,12 +1811,41 @@ Request::ExternalDraftVerification Request::VerifyExternalSampledDraftRow(
   return out;
 }
 
+int32_t Request::SelectGuidedExternalToken(std::span<const float> logits) {
+  if (!HasGuidance() || !turn_policy_.IsGreedy() ||
+      logits.size() != static_cast<size_t>(params_->config.model.vocab_size)) {
+    throw std::logic_error("Guided external selection requires an active greedy turn and a full logits row.");
+  }
+  const auto mask = GetReadyGuidanceMask();
+  if (mask.size() != (logits.size() + 31) / 32) {
+    throw std::logic_error("Guidance mask does not match the model vocabulary.");
+  }
+  const auto allows = [mask](size_t token) { return (mask[token / 32] & (uint32_t{1} << (token % 32))) != 0; };
+  const auto& eos = params_->config.model.eos_token_id;
+  // LLGuidance uses the primary EOS; the model's other EOS IDs are aliases, not grammar text.
+  const bool accepts_eos = !eos.empty() && allows(static_cast<size_t>(eos.front()));
+  int32_t best = -1;
+  float score = -std::numeric_limits<float>::infinity();
+  for (size_t id = 0; id < logits.size(); ++id) {
+    const auto token = static_cast<int32_t>(id);
+    if ((contains(eos, token) ? accepts_eos : allows(id)) &&
+        std::isfinite(logits[id]) && logits[id] > score) {
+      score = logits[id];
+      best = token;
+    }
+  }
+  return best;
+}
+
 RequestStepResult Request::CommitExternalTokens(std::span<const int32_t> tokens) {
   if (tokens.empty() || tokens.size() > kMaxGeneratedTokensPerStep) {
     throw std::logic_error("An executor must commit between one and the per-step maximum of tokens.");
   }
   if (!IsExecuting(status_)) {
     throw std::logic_error("Tokens can only be committed to an active request.");
+  }
+  if (HasGuidance() && tokens.size() != 1) {
+    throw std::logic_error("Guided external decoding must commit exactly one token per step.");
   }
   // Everything before this step has been processed by the model, exactly as for sampled steps.
   processed_sequence_length_ = CurrentSequenceLength();
@@ -1830,6 +1859,11 @@ RequestStepResult Request::CommitExternalTokens(std::span<const int32_t> tokens)
   for (const int32_t token : tokens) {
     ++consumed_count;
     last_token = token;
+    if (guidance_logits_processor_) {
+      const auto& eos = params_->config.model.eos_token_id;
+      int32_t grammar_token = contains(eos, token) ? eos.front() : token;
+      guidance_logits_processor_->CommitTokens({&grammar_token, 1});
+    }
     const int64_t sequence_length_before = CurrentSequenceLength();
     search_->CommitToken(token);
     const bool appended = CurrentSequenceLength() > sequence_length_before;

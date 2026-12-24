@@ -367,8 +367,10 @@ void ScheduledRequests::ValidateBackendRows() const {
         !IsExecuting(requests_[request_row]->status_) ||
         requests_[request_row]->CurrentTurnId() != row.key.turn_id)
       throw std::logic_error("Backend completion does not belong to the planned live request.");
-    if (!row.prefill && !row.selected_tokens)
+    if (!row.prefill && !row.selected_tokens && !row.guidance_dead_end)
       throw std::logic_error("A backend row must report progress or selected tokens.");
+    if (row.guidance_dead_end && (row.selected_tokens || !requests_[request_row]->HasGuidance()))
+      throw std::logic_error("A guidance dead end must belong to a guided row without selected tokens.");
     if (row.prefill) {
       const auto& progress = *row.prefill;
       if (progress.prompt_tokens_processed_this_step > planned->max_prompt_tokens ||
@@ -412,6 +414,9 @@ void ScheduledRequests::GenerateNextTokens(std::vector<RequestStepResult>& resul
       if (row.selected_tokens) {
         const auto& block = *row.selected_tokens;
         result = request->CommitExternalTokens({block.candidates.data(), block.candidate_count});
+      } else if (row.guidance_dead_end) {
+        result.done = true;
+        result.finish_reason = GenerationFinishReason::Failed;
       }
       TokenCommitAck ack;
       ack.key = row.key;
@@ -421,7 +426,9 @@ void ScheduledRequests::GenerateNextTokens(std::vector<RequestStepResult>& resul
       ack.request_sequence_length_after = static_cast<uint64_t>(request->CurrentSequenceLength());
       ack.turn_finished = result.done;
       ack.finish_reason = result.finish_reason;
-      ack.disposition = result.done ? ContinuationDisposition::Invalidate : ContinuationDisposition::Continue;
+      ack.disposition = row.guidance_dead_end ? ContinuationDisposition::Release
+                        : result.done         ? ContinuationDisposition::Invalidate
+                                              : ContinuationDisposition::Continue;
       commit_acks_.push_back(std::move(ack));
     }
     return;

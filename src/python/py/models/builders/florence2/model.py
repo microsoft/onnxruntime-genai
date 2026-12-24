@@ -226,11 +226,19 @@ class Florence2Model(Florence2Component):
 
     def __init__(self, config, io_dtype, onnx_dtype, ep, cache_dir, extra_options):
         self.reject_adapter(extra_options)
-        if (ep, onnx_dtype) not in {("cpu", ir.DataType.FLOAT), ("cuda", ir.DataType.FLOAT16)}:
-            raise ValueError("Florence-2 export supports CPU FP32 and CUDA FP16.")
+        if (ep, onnx_dtype) not in {
+            ("cpu", ir.DataType.FLOAT),
+            ("cuda", ir.DataType.FLOAT16),
+            ("webgpu", ir.DataType.FLOAT),
+            ("webgpu", ir.DataType.FLOAT16),
+        }:
+            raise ValueError("Florence-2 export supports CPU FP32, CUDA FP16, and WebGPU FP32 or FP16.")
+        if io_dtype != onnx_dtype:
+            raise ValueError("Florence-2 requires matching I/O and weight precision; use -p fp32 for WebGPU FP32.")
         unsupported_options = (
             "use_paged_attention",
             "enable_cuda_graph",
+            "enable_webgpu_graph",
             "exclude_embeds",
             "exclude_lm_head",
             "prune_lm_head",

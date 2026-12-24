@@ -206,6 +206,15 @@ struct Interface : RyzenAIInterface {
     return GetKvCacheQuantizationBits(session_options, to_string(GetType()));
   }
 
+  // kv_cache_block_size is a tuning hint written by the model builder, not a requirement: unset or 0
+  // allocates max_length. Otherwise it must be a power of two, and a shared KV buffer grows by up to
+  // block_size - 1 padded positions per layer. Padding is skipped for graphs with a fixed KV sequence
+  // dimension, non-shared buffers, and decoder pipelines. Sliding-window layers keep their window capacity;
+  // in mixed models only the full-attention layers are padded.
+  size_t GetKeyValueCacheBlockSize(const Config::SessionOptions& session_options) const override {
+    return GetKvCacheBlockSize(session_options, to_string(GetType()));
+  }
+
   void Synchronize() override {}
 
  private:
