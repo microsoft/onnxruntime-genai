@@ -170,7 +170,8 @@ token. The device holds `model.qwen4_graph.max_batch_size` slots (default 1), on
 - Qwen4 target sessions default the CUDA EP prefill options `ep.cuda.matmul_nbits_w8a8_prefill`,
   `ep.cuda.hyper_connection_hc8_fused_up`, `ep.cuda.hyper_connection_hc8_w8a8_down_prefill`, and
   `ep.cuda.router_gate_up_w8a8_prefill` to `1`, including both partitions in split prefill. An explicit session entry
-  of `0` disables any of them.
+  of `0` disables any of them. On a Hopper GPU (SM 9.x) `ep.cuda.hyper_connection_hc8_fused_up` is left unset instead,
+  because the INT8 up kernel is slower there than the CUDA EP's default path; an explicit `1` still enables it.
 - On Windows, automatic PLE pinning retries with staged reads if CUDA cannot register or map the PLE table for device
   access. An explicit `ORT_QWEN4_PIN_PLE=1` still requires pinning; use `0` to choose staged reads explicitly.
 - The slot count is an integer in 1..8 (`Config::Model::Qwen4Graph::kMaxBatchSize`): the JSON parser rejects any other
