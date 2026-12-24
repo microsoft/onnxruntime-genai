@@ -6,6 +6,7 @@
 #include "models/model.h"
 #include "kv_cache.h"  // For ComposeKeyValueName
 #include "models/io/recurrent_state.h"
+#include "models/kv_mirror.h"
 #include <algorithm>
 
 namespace Generators {
@@ -346,6 +347,17 @@ bool RecurrentState::TryBatchedSlotPromote(size_t slot) {
                                static_cast<int>(slot), static_cast<int>(state_window_) - 1);
 }
 
+void RecurrentState::CollectKvMirrorSources(std::vector<KvMirrorSource>& sources) {
+  if (graph_double_buffer_)
+    throw std::runtime_error("KV handoff buffers do not support double-buffered graph-capture recurrent state.");
+  if (!presents_.empty() && (conv_shape_.size() != 3 || recurrent_shape_.size() != 4))
+    throw std::runtime_error("KV handoff buffers do not support windowed recurrent state.");
+  // presents_ holds the newest state either way: aliased with the inputs, or swapped in by Update().
+  for (size_t i = 0; i < presents_.size(); ++i) {
+    sources.emplace_back(input_name_strings_[i], presents_[i].get(), KvBufferRegion::Kind::State);
+  }
+}
+
 void RecurrentState::Update() {
   if (layer_indices_.empty() || share_buffers_) return;
 
@@ -373,6 +385,13 @@ void RecurrentState::ValidateRewindTo(size_t index) const {
   }
 }
 
+void RecurrentState::InvalidateSnapshot() {
+  snapshot_valid_ = false;
+  snapshot_position_ = 0;
+  if (state_update_active_)
+    state_update_active_->GetTensorMutableData<int32_t>()[0] = 0;
+}
+
 void RecurrentState::RewindTo(size_t index) {
   ValidateRewindTo(index);
   if (layer_indices_.empty()) return;
@@ -387,10 +406,7 @@ void RecurrentState::RewindTo(size_t index) {
     return;
   }
   // Full reset to length 0.
-  snapshot_valid_ = false;
-  if (state_update_active_) {
-    state_update_active_->GetTensorMutableData<int32_t>()[0] = 0;
-  }
+  InvalidateSnapshot();
   if (share_buffers_) {
     // Shared buffers: zero in place, addresses stay stable.
     ZeroStates(presents_);

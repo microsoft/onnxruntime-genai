@@ -435,6 +435,10 @@ struct PyGenerator {
     generator_->SnapshotState();
   }
 
+  void SetKvMirror(OgaKvBuffer* buffer) { generator_->SetKvMirror(buffer); }
+  void ExportStateToKvBuffer(OgaKvBuffer& buffer) { generator_->ExportStateTo(buffer); }
+  void ImportStateFromKvBuffer(OgaKvBuffer& buffer) { generator_->ImportStateFrom(buffer); }
+
   void SetHiddenStates(pybind11::array& hidden_states) {
     hidden_states_holder_ = ToOgaTensor(hidden_states, /*copy*/ true);
     generator_->SetHiddenStates(*hidden_states_holder_);
@@ -541,6 +545,28 @@ PYBIND11_MODULE(onnxruntime_genai, m) {
       });
   m.add_object("_cleanup", cleanup);
 
+  pybind11::class_<OgaKvBuffer>(m, "KvBuffer",
+                                "Transfer one text request from prefill to decode. Capacity is in tokens. "
+                                "Requires standard CPU or AMDGPU decoding, batch size 1, one beam, no guidance "
+                                "and a full-length KV cache with past_present_share_buffer=True.")
+      .def(pybind11::init([](const OgaModel& model, size_t capacity) { return OgaKvBuffer::Create(model, capacity); }),
+           pybind11::arg("model"), pybind11::arg("capacity"))
+      .def_static("size", &OgaKvBuffer::Size, pybind11::arg("model"), pybind11::arg("capacity"),
+                  "Return the required allocation size in bytes.")
+      .def_static(
+          "from_memory",
+          [](const OgaModel& model, size_t capacity, uintptr_t host_ptr, uintptr_t device_ptr, size_t nbytes) {
+            return OgaKvBuffer::Create(model, capacity, reinterpret_cast<void*>(host_ptr),
+                                       reinterpret_cast<void*>(device_ptr), nbytes);
+          },
+          pybind11::arg("model"), pybind11::arg("capacity"), pybind11::arg("host_ptr"), pybind11::arg("device_ptr") = 0,
+          pybind11::arg("nbytes"),
+          "Wrap trusted, 8-byte aligned caller memory. Zero a new allocation before first use. "
+          "Do not copy the allocation's header into independent storage or reset a live buffer. "
+          "Keep it mapped for all users and serialize access across processes from prefill through "
+          "export, import and in-place decode. Header checks do not prevent concurrent writes. "
+          "If the host and device addresses match, omit device_ptr and pass nbytes by keyword.");
+
   pybind11::class_<PyGeneratorParams>(m, "GeneratorParams")
       .def(pybind11::init<const OgaModel&>())
       .def("set_search_options", &PyGeneratorParams::SetSearchOptions)  // See config.h 'struct Search' for the options
@@ -549,7 +575,10 @@ PYBIND11_MODULE(onnxruntime_genai, m) {
       .def("set_guidance", &PyGeneratorParams::SetGuidance,
            pybind11::arg("type"), pybind11::arg("data"),
            pybind11::arg("enable_ff_tokens") = false)
-      .def("get_search_options", &PyGeneratorParams::GetSearchOptions);
+      .def("get_search_options", &PyGeneratorParams::GetSearchOptions)
+      .def(
+          "set_kv_buffer", [](PyGeneratorParams& params, OgaKvBuffer& buffer) { params.params_->SetKvBuffer(buffer); },
+          pybind11::arg("buffer"), "Use the buffer as the decoder's KV cache. Set max_length to its capacity.");
 
   pybind11::class_<PyASRPostProcessorTimestampRecord>(m, "ASRPostProcessorTimestampRecord")
       .def_property_readonly("text", [](const PyASRPostProcessorTimestampRecord& record) { return record.Get().GetText(); })
@@ -764,6 +793,19 @@ PYBIND11_MODULE(onnxruntime_genai, m) {
       .def("generate_next_token", &PyGenerator::GenerateNextToken)
       .def("rewind_to", &PyGenerator::RewindTo)
       .def("snapshot_state", &PyGenerator::SnapshotState)
+      .def("set_kv_mirror", &PyGenerator::SetKvMirror, pybind11::arg("buffer").none(true),
+           "Enable before appending the prompt. Reserve the buffer until export succeeds or you pass None "
+           "to disable mirroring. AMDGPU requires kv_mirror=1. Extra model inputs and LoRA adapters are unsupported.")
+      .def("export_state_to_kv_buffer", &PyGenerator::ExportStateToKvBuffer, pybind11::arg("buffer"),
+           "Export after append_tokens and before sampling. Success stops mirroring. "
+           "Export preserves the valid token count separately from padded rows. A failed write invalidates the export. "
+           "Extra model inputs and LoRA adapters are unsupported.")
+      .def("import_state_from_kv_buffer", &PyGenerator::ImportStateFromKvBuffer, pybind11::arg("buffer"),
+           "Replace the request. Disable mirroring before import, then call generate_next_token. "
+           "Use get_logits until the next model run makes get_input and get_output available. "
+           "Sampling restarts from the decoder's explicit random_seed; otherwise it keeps its random stream. "
+           "Validation errors preserve the request. A failure during replacement resets the request to empty "
+           "or terminates the session if reset fails. A distinct backing buffer may lose its previous export.")
       .def("set_hidden_states", &PyGenerator::SetHiddenStates)
       .def("get_next_tokens", &PyGenerator::GetNextTokens)
       .def("get_sequence", &PyGenerator::GetSequence)

@@ -61,6 +61,12 @@ TEST(DeviceInterfaceVersionTest, IsPastTheQwen38GraphMaxBatchSizeConfigLayout) {
   EXPECT_GE(kDeviceInterfaceVersion, kVersionOfTheMaxBatchSize);
 }
 
+TEST(DeviceInterfaceVersionTest, KvHandoffBackportHasDistinctLayout) {
+  constexpr uint32_t kBackportTag = 0x80000000u;
+  EXPECT_NE(kDeviceInterfaceVersion & kBackportTag, 0u);   // Stock release and main are untagged.
+  EXPECT_GT(kDeviceInterfaceVersion, kBackportTag | 22u);  // First handoff backport.
+}
+
 TEST(DeviceSpanTest, RangeUploadForwardsTheByteRangeOfTheSubspan) {
   auto buffer = std::make_shared<RangeUploadRecorder>(16 * sizeof(int32_t));
   auto* recorder = buffer.get();

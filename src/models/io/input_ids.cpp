@@ -47,6 +47,21 @@ void DefaultInputIDs::Add() {
   }
 }
 
+size_t DefaultInputIDs::ValidTokenCount(size_t token_count) const {
+  if (!current_sequence_length_) return token_count;
+  const auto length = *current_sequence_length_->GetTensorData<int32_t>();
+  if (length < 0 || static_cast<size_t>(length) > token_count)
+    throw std::runtime_error("KV handoff: invalid current_sequence_length");
+  return static_cast<size_t>(length);
+}
+
+void DefaultInputIDs::RestoreSequenceLengths(size_t valid_tokens) {
+  if (!current_sequence_length_) return;
+  const auto length = static_cast<int32_t>(valid_tokens);
+  *current_sequence_length_->GetTensorMutableData<int32_t>() = length;
+  *past_sequence_length_->GetTensorMutableData<int32_t>() = length - 1;
+}
+
 void DefaultInputIDs::Update(DeviceSpan<int32_t> new_tokens) {
   const auto get_unpadded_sequence_length = [](std::span<const int32_t> input_ids, int32_t pad_token_id) {
     for (int32_t i = 0; i < input_ids.size(); i++) {

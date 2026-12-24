@@ -621,6 +621,7 @@ void DecoderState::ValidateRewindTo(size_t index) const {
 
 void DecoderState::RewindTo(size_t index) {
   ValidateRewindTo(index);
+  if (index == 0 && decoder_input_ids_) decoder_input_ids_->RestoreSequenceLengths(0);
   position_inputs_->RewindTo(index);
   if (kv_cache_)
     kv_cache_->RewindTo(index);
@@ -630,6 +631,14 @@ void DecoderState::RewindTo(size_t index) {
     ple_state_->RewindTo(index);
   if (indexer_cache_)
     indexer_cache_->RewindTo(index);
+}
+
+KvHandoff DecoderState::GetKvHandoff() {
+  if (!kv_cache_)
+    throw std::runtime_error("KV handoff buffers need a KV cache");
+  if (ple_state_ || indexer_cache_)
+    throw std::runtime_error("KV handoff buffers do not support per-layer embeddings or indexer caches");
+  return {*kv_cache_, *position_inputs_, recurrent_state_.get(), decoder_input_ids_.get()};
 }
 
 void DecoderState::SnapshotState(size_t position) {
@@ -902,6 +911,21 @@ void MultiModalPipelineState::RewindTo(size_t index) {
     num_image_tokens_ = 0;
     num_audio_tokens_ = 0;
   }
+}
+
+void MultiModalPipelineState::SetKvMirror(std::shared_ptr<KvBuffer> buffer) {
+  if (buffer) GetKvHandoff();
+  decoder_state_->SetKvMirror(std::move(buffer));
+}
+
+KvHandoff MultiModalPipelineState::GetKvHandoff() {
+  if (num_images_ != 0 || num_image_tokens_ != 0 || num_audio_tokens_ != 0)
+    throw std::runtime_error("KV handoff buffers support text-only requests");
+  if (!decoder_state_->adapter_names_.empty())
+    throw std::runtime_error("KV handoff does not support LoRA adapters");
+  if (engram_state_)
+    throw std::runtime_error("KV handoff buffers do not support engram state");
+  return decoder_state_->GetKvHandoff();
 }
 
 void MultiModalPipelineState::SnapshotState(size_t position) {
