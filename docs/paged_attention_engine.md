@@ -36,16 +36,22 @@ recreated sessions, against each partition's own paged layers. Qwen4 runs anothe
 package in place of the decoder graph (a context tier, an MTP draft count, or an offload target)
 only when that graph is known to store the decoder graph's KV cache formats, so a variant a profile
 selected stays in effect. The comparison covers storage types and legacy quantization as well as the
-format attributes, so an INT8 graph exported without them is kept too; it does not compare the
-values of static scales. Only an undeclared native decoder graph can be replaced by a graph with
-another format. Graphs whose sessions share the MTP head cache (the fold target and `fold.head_r2`,
-or the S=1 and S=2 heads) must store it in the same format. When an Engine on another thread takes
-over a model, the sessions are recreated from the package files, which must keep the formats and
-cache tensors of the graphs the model was created with, including graphs the caller supplied from
-memory. The strict declaration checks are **layout checks, not codec attestation**: ORT's session
-tensor metadata does not expose the effective attention codec or rotation, so equal-layout codecs
-such as rotated and unrotated INT8 cannot be distinguished. `strict=false` accepts a graph whose
-layout differs from the declaration; Qwen4 then treats a graph it cannot read as possibly CPTC.
+format attributes, so an INT8 graph exported without them is kept too. It does not compare the
+values of static scales, because the chosen graph writes and reads its caches with its own. Only an
+undeclared native decoder graph can be replaced by a graph with another format. Graphs whose
+sessions share the MTP head cache (the fold target and `fold.head_r2`, or the S=1 and S=2 heads)
+must store it in the same format and, for a format with static scales (`PER_TENSOR` or
+`PER_CHANNEL`), with equal key scales and equal value scales. The scales are read from the FP32
+initializers of the graphs, inline or external; a shared cache whose scales cannot be read, or whose
+scale initializer the weight pool or a GGUF mapping replaces, is refused. The scales in
+`prefill.constants` must likewise equal those of the target graph, whose caches the separate prefill
+quantizes. When an Engine on another thread takes over a model, the sessions are recreated from the
+package files, which must keep the formats, static scales and cache tensors of the graphs the model
+was created with, including graphs the caller supplied from memory. The strict declaration checks
+are **layout checks, not codec attestation**: ORT's session tensor metadata does not expose the
+effective attention codec or rotation, so equal-layout codecs such as rotated and unrotated INT8
+cannot be distinguished. `strict=false` accepts a graph whose layout differs from the declaration;
+Qwen4 then treats a graph it cannot read as possibly CPTC.
 Preset names that the shared grammar parks (`bf16k_fp16v`, `int8_token_head`, `int4_token_head`,
 `sealkv_*`) still declare their formats.
 

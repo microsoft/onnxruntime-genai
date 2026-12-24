@@ -633,6 +633,44 @@ TEST_F(Qwen4GraphNativeTest, HandoffRejectsAPackageFileWithAnotherCacheContract)
   }
 }
 
+// The S=1 and S=2 heads bind one INT8 cache, so the model must not load when they quantize it with other scales. The
+// check runs before a head session is created.
+TEST_F(Qwen4GraphNativeTest, HeadGraphsWithOtherStaticScalesDoNotLoad) {
+  const auto head_graph = [](float value_scale) {
+    std::vector<std::string> inputs(20);
+    inputs[3] = "past_key_values.0.key";
+    inputs[4] = "past_key_values.0.value";
+    inputs[18] = "k_scale";
+    inputs[19] = "v_scale";
+    std::string graph = EncodeBytesField(1, EncodeNode("DynamicSparseAttention", inputs, {"output"}));
+    graph += EncodeBytesField(5, EncodeTensorF32("k_scale", {512}, std::vector<float>(512, 0.5f)));
+    graph += EncodeBytesField(5, EncodeTensorF32("v_scale", {512}, std::vector<float>(512, value_scale)));
+    for (const char* name : {"past_key_values.0.key", "past_key_values.0.value"}) {
+      graph += EncodeBytesField(11, EncodeValueInfo(name, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8, {1, 2, 32, 256}));
+    }
+    return EncodeVarintField(1, 8) + EncodeBytesField(7, graph);
+  };
+  const ScopedTempDir dir{"genai_qwen4_head_scales_"};
+  WriteSyntheticKvPackage(dir.path(), BuildSyntheticTwoLayerKvOnnx(ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16));
+  for (const auto& [name, value_scale] : {std::pair("head_s1.onnx", 0.25f), std::pair("head_s2.onnx", 0.125f)}) {
+    const std::string head = head_graph(value_scale);
+    std::ofstream out{dir.path() / name, std::ios::binary};
+    out.write(head.data(), static_cast<std::streamsize>(head.size()));
+  }
+  auto config = CreateConfig(GetOrtEnv(), dir.path().string().c_str());
+  config->model.qwen4_graph.mtp.enabled = true;
+  config->model.qwen4_graph.head.filename_s1 = "head_s1.onnx";
+  config->model.qwen4_graph.head.filename_s2 = "head_s2.onnx";
+  try {
+    static_cast<void>(CreateModel(GetOrtEnv(), std::move(config)));
+    FAIL() << "head graphs with other value scales share a cache";
+  } catch (const std::runtime_error& error) {
+    EXPECT_NE(std::string{error.what()}.find("static value scales for 'past_key_values.0.value' differ"),
+              std::string::npos)
+        << error.what();
+  }
+}
+
 // Runs a variant that onnxruntime.tools.kv_cache_format_variant wrote into a real package: selected through a profile,
 // prefill plus decode, then again after a thread handoff recreates the session.
 TEST_F(Qwen4GraphNativeTest, RuntimeProfileRunsARealKvFormatVariant) {

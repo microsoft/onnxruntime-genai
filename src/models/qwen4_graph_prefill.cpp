@@ -359,6 +359,13 @@ size_t Qwen4WeightPool::AddTo(OrtSessionOptions& options, const std::string& lab
   return it->second.size();
 }
 
+bool Qwen4WeightPool::Supplies(const std::string& name) const {
+  return std::any_of(sessions_.begin(), sessions_.end(), [&](const auto& session) {
+    return std::any_of(session.second.begin(), session.second.end(),
+                       [&](const auto& initializer) { return initializer.first == name; });
+  });
+}
+
 // ------------------------------------------------------------------------------------------------
 // QSA constants
 // ------------------------------------------------------------------------------------------------
@@ -420,8 +427,12 @@ Qwen4QsaConstants::Qwen4QsaConstants(Qwen4Plane& plane, const std::filesystem::p
         throw std::runtime_error("qwen4_graph: a QSA KV scale must hold exactly " +
                                  std::to_string(Qwen4QsaConstants::kKvScaleCount) + " floats: " + item.name);
       require_alignment(item, ptr, sizeof(float));
-      auto& scales = item.name[0] == 'k' ? set.kscale : set.vscale;
-      scales[std::stoi(item.name.substr(7))] = ptr;
+      const bool is_key = item.name[0] == 'k';
+      const int layer = std::stoi(item.name.substr(7));
+      (is_key ? set.kscale : set.vscale)[layer] = ptr;
+      std::vector<float>& values = (is_key ? set.host_kscale : set.host_vscale)[layer];
+      values.resize(Qwen4QsaConstants::kKvScaleCount);
+      std::memcpy(values.data(), host.data() + item.offset, item.bytes);
     }
   }
   if (!target.cos || !target.sin || !head.cos || !head.sin || target.knorm.empty() || head.knorm.empty())

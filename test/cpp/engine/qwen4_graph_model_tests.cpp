@@ -3122,6 +3122,240 @@ TEST(Qwen4CacheShapeTest, HeadGraphsThatShareACacheMustStoreOneFormat) {
   EXPECT_EQ(error(std::nullopt, std::nullopt), "");
 }
 
+std::string FloatBytes(const std::vector<float>& values) {
+  return {reinterpret_cast<const char*>(values.data()), values.size() * sizeof(float)};
+}
+
+// The onnx.TensorProto fields that describe the scales `name`; the caller appends their data.
+std::string ProtoScaleHeader(const std::string& name, int64_t count, int elem_type = 1) {
+  return ProtoVarintField(1, static_cast<uint64_t>(count)) + ProtoVarintField(2, static_cast<uint64_t>(elem_type)) +
+         ProtoBytes(8, name);
+}
+
+std::string InlineScales(const std::string& name, const std::vector<float>& values) {
+  return ProtoScaleHeader(name, static_cast<int64_t>(values.size())) + ProtoBytes(9, FloatBytes(values));
+}
+
+std::string ExternalScales(const std::string& name, int64_t count, const std::string& file, size_t offset) {
+  const auto entry = [](const std::string& key, const std::string& value) {
+    return ProtoBytes(13, ProtoBytes(1, key) + ProtoBytes(2, value));
+  };
+  return ProtoScaleHeader(name, count) + entry("location", file) + entry("offset", std::to_string(offset)) +
+         entry("length", std::to_string(static_cast<size_t>(count) * sizeof(float))) + ProtoVarintField(14, 1);
+}
+
+struct ScaledAttention {
+  std::string op_type = "DynamicSparseAttention";
+  size_t k_scale_input = 18;
+  size_t v_scale_input = 19;
+};
+
+// A model whose attention node reads an INT8 cache with the scale inputs "ks" and "vs", which `initializers` define.
+std::string Int8CacheModel(const std::string& cache, const std::vector<std::string>& initializers,
+                           const ScaledAttention& attention = {}, const std::string& format = {}) {
+  std::vector<std::string> inputs(std::max(attention.k_scale_input, attention.v_scale_input) + 1);
+  inputs[3] = cache + ".key";
+  inputs[4] = cache + ".value";
+  inputs[attention.k_scale_input] = "ks";
+  inputs[attention.v_scale_input] = "vs";
+  std::string node;
+  for (const auto& input : inputs) node += ProtoBytes(1, input);
+  node += ProtoBytes(4, attention.op_type);
+  for (const std::string name : {"k_cache_format", "v_cache_format"}) {
+    if (!format.empty()) node += ProtoBytes(5, ProtoBytes(1, name) + ProtoBytes(4, format) + ProtoVarintField(20, 3));
+  }
+  std::string graph = ProtoBytes(1, node);
+  for (const auto& initializer : initializers) graph += ProtoBytes(5, initializer);
+  for (const char* side : {".key", ".value"}) {
+    graph += ProtoBytes(11, ProtoTensorValueInfo(cache + side, {1, 2, -1, 256}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8));
+  }
+  return ProtoVarintField(1, 9) + ProtoBytes(7, graph);
+}
+
+// Two INT8 graphs of one layout read each other's bytes with their own scales, so graphs that share the head cache need
+// equal key scales and equal value scales, wherever each graph stores them.
+TEST(Qwen4CacheShapeTest, HeadGraphsThatShareACacheMustUseTheSameStaticScales) {
+  const auto dir = MakeScratchDir("onnx_kv_scales");
+  std::vector<float> k(512), v(512);
+  for (size_t i = 0; i < k.size(); ++i) {
+    k[i] = 0.01f + static_cast<float>(i) * 1e-4f;
+    v[i] = 0.02f + static_cast<float>(i) * 1e-4f;
+  }
+  auto other_k = k;
+  auto other_v = v;
+  other_k.back() *= 2.0f;
+  other_v.back() *= 2.0f;
+  WriteFile(dir / "scales.data", std::string(64, '\x7f') + FloatBytes(k) + FloatBytes(v));
+
+  const std::string fold = Int8CacheModel("head.past_key_values.0", {InlineScales("ks", k), InlineScales("vs", v)});
+  const auto error = [&](const std::string& fold_model, const std::vector<std::string>& head_initializers,
+                         const std::string& format = {}) {
+    const auto fold_file = WriteFile(dir / "fold.onnx", fold_model);
+    const auto head_file =
+        WriteFile(dir / "head_r2.onnx", Int8CacheModel("past_key_values.0", head_initializers, {}, format));
+    try {
+      ValidateQwen4SharedHeadKvFormats({"fold.onnx", ReadQwen4OnnxKvCacheLayerFormats(fold_file)},
+                                       {"head_r2.onnx", ReadQwen4OnnxKvCacheLayerFormats(head_file)});
+    } catch (const std::runtime_error& e) {
+      return std::string{e.what()};
+    }
+    return std::string{};
+  };
+  const auto expect_error = [](const std::string& message, const std::vector<std::string>& parts) {
+    for (const auto& part : parts) EXPECT_NE(message.find(part), std::string::npos) << part << " in: " << message;
+  };
+
+  EXPECT_EQ(error(fold, {InlineScales("ks", k), InlineScales("vs", v)}), "");
+  EXPECT_EQ(error(fold, {ExternalScales("ks", 512, "scales.data", 64), ExternalScales("vs", 512, "scales.data", 2112)}),
+            "");
+  EXPECT_EQ(error(fold, {ProtoScaleHeader("ks", 512) + ProtoBytes(4, FloatBytes(k)), InlineScales("vs", v)}), "");
+  // The per-channel format written as an attribute is the one the INT8 graph without attributes stores.
+  EXPECT_EQ(error(fold, {InlineScales("ks", k), InlineScales("vs", v)}, "linear;elem=int8;scale=channel;st=f32"), "");
+
+  expect_error(error(fold, {InlineScales("ks", other_k), InlineScales("vs", v)}),
+               {"fold.onnx and head_r2.onnx", "static key scales for 'past_key_values.0.key' differ"});
+  expect_error(error(fold, {InlineScales("ks", k), InlineScales("vs", other_v)}),
+               {"fold.onnx and head_r2.onnx", "static value scales for 'past_key_values.0.value' differ"});
+  // The external bytes at this offset are the value scales.
+  expect_error(error(fold, {ExternalScales("ks", 512, "scales.data", 2112), InlineScales("vs", v)}),
+               {"static key scales", "differ"});
+
+  // Scales that cannot be verified are refused.
+  const std::string unverified = "static key scales of head_r2.onnx for 'past_key_values.0.key' cannot be verified";
+  expect_error(error(fold, {InlineScales("vs", v)}), {unverified, "'ks' is not an initializer"});
+  expect_error(error(fold, {ExternalScales("ks", 512, "missing.data", 0), InlineScales("vs", v)}),
+               {unverified, "external data in 'missing.data' cannot be read"});
+  expect_error(error(fold, {ExternalScales("ks", 512, "scales.data", 2116), InlineScales("vs", v)}),
+               {unverified, "external data in 'scales.data' cannot be read"});
+  expect_error(error(fold, {ExternalScales("ks", 512, "../scales.data", 64), InlineScales("vs", v)}),
+               {unverified, "cannot be read"});
+  expect_error(error(fold, {ProtoScaleHeader("ks", 512, 10) + ProtoBytes(9, std::string(1024, '\1')),
+                            InlineScales("vs", v)}),
+               {unverified, "not an FP32 tensor"});
+  expect_error(error(fold, {ProtoScaleHeader("ks", 256) + ProtoBytes(9, FloatBytes(k)), InlineScales("vs", v)}),
+               {unverified, "malformed"});
+  // Also when both graphs lack them.
+  expect_error(error(Int8CacheModel("head.past_key_values.0", {InlineScales("ks", k)}), {InlineScales("ks", k)}),
+               {"static value scales of fold.onnx for 'past_key_values.0.value' cannot be verified"});
+
+  // The scales of a dynamic format are a side plane that the sessions share, not a property of each graph.
+  const std::string dynamic = "linear;elem=int8;scale=g64;st=f16;rot=hd";
+  EXPECT_EQ(error(Int8CacheModel("head.past_key_values.0", {}, {}, dynamic), {}, dynamic), "");
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+}
+
+// Each attention operator takes its scales at other input positions.
+TEST(Qwen4CacheShapeTest, KvCacheLayerReaderFindsTheScalesOfEachAttentionOperator) {
+  const std::vector<float> k{0.5f, 0.25f}, v{0.125f, 2.0f};
+  for (const ScaledAttention& attention : {ScaledAttention{"DynamicSparseAttention", 18, 19},
+                                           ScaledAttention{"SparsePagedAttention", 19, 20},
+                                           ScaledAttention{"PagedAttention", 14, 15},
+                                           ScaledAttention{"GroupQueryAttention", 12, 13}}) {
+    SCOPED_TRACE(attention.op_type);
+    const std::string model =
+        Int8CacheModel("past_key_values.3", {InlineScales("ks", k), InlineScales("vs", v)}, attention);
+    const auto layers = ReadQwen4OnnxKvCacheLayerFormats(std::as_bytes(std::span<const char>(model)));
+    ASSERT_TRUE(layers.has_value());
+    ASSERT_EQ(layers->size(), 1u);
+    EXPECT_EQ(layers->front().k_storage.static_scales, k);
+    EXPECT_EQ(layers->front().v_storage.static_scales, v);
+  }
+  // Without a reader the external data of a graph in memory is unknown.
+  const std::string external =
+      Int8CacheModel("past_key_values.3", {ExternalScales("ks", 2, "scales.data", 8), InlineScales("vs", v)});
+  const auto bytes = std::as_bytes(std::span<const char>(external));
+  EXPECT_TRUE(ReadQwen4OnnxKvCacheLayerFormats(bytes)->front().k_storage.static_scales.empty());
+  const auto read = ReadQwen4OnnxKvCacheLayerFormats(
+      bytes, [&](const std::string& location, uint64_t offset, std::span<std::byte> data) {
+        EXPECT_EQ(location, "scales.data");
+        EXPECT_EQ(offset, 8u);
+        std::memcpy(data.data(), k.data(), data.size());
+        return true;
+      });
+  EXPECT_EQ(read->front().k_storage.static_scales, k);
+}
+
+// The separate prefill quantizes the rows it hands off with the scales of its constants file.
+TEST(Qwen4CacheShapeTest, SeparatePrefillMustQuantizeWithTheScalesOfTheGraph) {
+  const auto int8 = ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8;
+  const std::vector<float> k(512, 0.5f), v(512, 0.25f);
+  std::vector<Qwen4KvCacheLayerFormat> layers = {StoredLayer("past_key_values.3.key", int8),
+                                                 StoredLayer("head.past_key_values.0.key", int8)};
+  for (auto& layer : layers) {
+    layer.k_storage.static_scales = k;
+    layer.v_storage.static_scales = v;
+  }
+  Qwen4QsaConstants::Set target, head;
+  target.host_kscale[3] = head.host_kscale[0] = k;
+  target.host_vscale[3] = head.host_vscale[0] = v;
+  const auto error = [&] {
+    try {
+      ValidateQwen4PrefillKvScales("model_64k.onnx", layers, target, head);
+    } catch (const std::runtime_error& e) {
+      return std::string{e.what()};
+    }
+    return std::string{};
+  };
+  EXPECT_EQ(error(), "");
+  target.host_vscale[3].back() = 1.0f;
+  EXPECT_NE(error().find("static value scales for 'past_key_values.3.value' differ"), std::string::npos) << error();
+  target.host_vscale[3] = v;
+  head.host_kscale[0].front() = 1.0f;
+  EXPECT_NE(error().find("static key scales for 'head.past_key_values.0.key' differ"), std::string::npos) << error();
+  head.host_kscale[0] = k;
+  layers[0].k_storage.static_scales = {0.5f};  // PER_TENSOR
+  EXPECT_EQ(error(), "");
+  layers[0].k_storage.static_scales.clear();
+  layers[0].k_storage.scale_error = "no scales";
+  EXPECT_NE(error().find("cannot be verified: no scales"), std::string::npos) << error();
+}
+
+// Two graphs that cannot be read pass the format comparison; their sessions show whether the cache has static scales.
+TEST(Qwen4CacheShapeTest, SharedQuantizedCachesNeedAReadableGraph) {
+  const auto int8 = ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8;
+  const auto fp16 = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
+  Qwen4KvCacheContract contract;
+  contract.tensors = {{"past_key_values.0.key", {1, 2, 32, 256}, fp16}, {"present.0.key", {1, 2, 32, 256}, fp16}};
+  EXPECT_NO_THROW(RequireReadableQwen4SharedKvScales("head_s1.onnx", contract));
+  contract.tensors[0].elem_type = int8;
+  EXPECT_THROW(RequireReadableQwen4SharedKvScales("head_s1.onnx", contract), std::runtime_error);
+  contract.tensors.push_back({"past_key_values.0.key_side", {1, 2, 32, 4}, fp16});
+  EXPECT_NO_THROW(RequireReadableQwen4SharedKvScales("head_s1.onnx", contract));
+}
+
+// The other graphs of a shared cache were checked against the static scales of the original graph.
+TEST(Qwen4CacheShapeTest, ReopenedGraphMustKeepTheOriginalStaticScales) {
+  const auto contract = [](std::vector<float> k, std::vector<float> v) {
+    auto layer = StoredLayer("past_key_values.0.key", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8);
+    for (auto [side, scales] : {std::pair(&layer.k_storage, &k), std::pair(&layer.v_storage, &v)}) {
+      if (scales->empty()) side->scale_error = "no scales";
+      side->static_scales = std::move(*scales);
+    }
+    return Qwen4KvCacheContract{std::vector<Qwen4KvCacheLayerFormat>{std::move(layer)}, {}};
+  };
+  const auto error = [](const Qwen4KvCacheContract& original, const Qwen4KvCacheContract& reopened) {
+    try {
+      RequireSameQwen4KvCacheContract("head_s2.onnx", original, reopened);
+    } catch (const std::runtime_error& e) {
+      return std::string{e.what()};
+    }
+    return std::string{};
+  };
+  const auto original = contract({0.5f, 1.0f}, {2.0f, 4.0f});
+  EXPECT_EQ(error(original, contract({0.5f, 1.0f}, {2.0f, 4.0f})), "");
+  const std::string key = error(original, contract({0.5f, 1.5f}, {2.0f, 4.0f}));
+  EXPECT_NE(key.find("other static key scales for 'past_key_values.0.key'"), std::string::npos) << key;
+  const std::string value = error(original, contract({0.5f, 1.0f}, {2.0f, 3.0f}));
+  EXPECT_NE(value.find("other static value scales for 'past_key_values.0.value'"), std::string::npos) << value;
+  const std::string unknown = error(original, contract({}, {2.0f, 4.0f}));
+  EXPECT_NE(unknown.find("of the reopened graph for 'past_key_values.0.key' cannot be verified: no scales"),
+            std::string::npos)
+      << unknown;
+  // A cache that nothing else writes: model creation refuses unknown scales for a shared one.
+  EXPECT_EQ(error(contract({}, {}), contract({}, {})), "");
+}
+
 TEST(Qwen4CacheShapeTest, ReopenedGraphMustKeepTheOriginalCacheContract) {
   const auto int8 = ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8;
   const std::string rotated = "linear;elem=int8;scale=g64;st=f16;rot=hd";
