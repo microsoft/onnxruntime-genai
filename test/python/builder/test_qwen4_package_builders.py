@@ -5573,6 +5573,44 @@ def test_clean_export_reports_source_profiles_it_omits_for_overlapping_eligibili
     assert "Omitting source runtime profile 'custom-everywhere'" in capsys.readouterr().out
 
 
+def test_fused_kernels_need_a_package(builders, capsys):
+    with pytest.raises(SystemExit):
+        builders.pkg.main(["--out", "o", "--hf-dir", "h", "--fused-kernels"])
+    assert "pass it with --clean-from" in capsys.readouterr().err
+
+
+def test_fused_kernels_export_keeps_the_source_settings_and_leaves_nothing_after_a_failure(
+    builders, tmp_path, monkeypatch, capsys
+):
+    pkg = builders.pkg
+    base, pool = make_synthetic_rc5_base_package(tmp_path / "base", num_layers=4, num_experts=8)
+    src, out = tmp_path / "src", tmp_path / "fused"
+    assert pkg.main(["--base-pkg", str(base), "--pool-dir", str(pool), "--out", str(src), "--qmoe-xyz", "4,0,0"]) == 0
+    cfg = json.loads((src / "genai_config.json").read_text(encoding="utf-8"))
+    cfg["engine"] = {"dynamic_batching": {"num_blocks": 1028, "max_batch_size": 1}}
+    monkeypatch.setattr(pkg, "apply_fused_kernels", lambda *args: {"steps": 1})
+    args = ["--clean-from", str(src), "--out", str(out), "--fused-kernels", "--copy"]
+    # The runtime rejects overlapping profiles, so the profile for one request is not added to one for every device.
+    for minimum, profiles in ((1, ["custom"]), (1 << 30, ["custom", "gpu-single-request"])):
+        eligibility = {"minimum_total_device_memory_bytes": minimum}
+        cfg["runtime_profiles"] = [{"id": "custom", "eligibility": eligibility, "overlay": {}}]
+        (src / "genai_config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        assert pkg.main(args) == 0
+        exported = json.loads((out / "genai_config.json").read_text(encoding="utf-8"))
+        assert exported["engine"] == cfg["engine"]
+        assert [p["id"] for p in exported["runtime_profiles"]] == profiles
+        assert ("Not adding runtime profile 'gpu-single-request'" in capsys.readouterr().out) == (minimum == 1)
+
+    def fail(*args, **kwargs):
+        raise ValueError("another package")
+
+    for stage in ("apply_external_data_layout", "apply_fused_kernels"):
+        monkeypatch.setattr(pkg, stage, fail)
+        with pytest.raises(SystemExit):
+            pkg.main(args)
+        assert not out.exists()
+
+
 def test_profile_overlap_honors_the_is_integrated_device_alias(builders):
     intersect = builders.pkg._profile_eligibilities_intersect
     discrete = {"is_integrated": False}
