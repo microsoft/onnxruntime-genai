@@ -71,6 +71,7 @@ struct BackendRowResult {
   CompletionKey key;
   std::optional<PrefillProgress> prefill;
   std::optional<SelectedTokenBlock> selected_tokens;
+  bool guidance_dead_end{};
 };
 
 // Only participating rows appear in this plan; an admitted resident may be idle at a phase barrier.

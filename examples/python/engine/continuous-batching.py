@@ -16,7 +16,7 @@ from datasets import load_dataset
 def request_for_event(event: og.EngineEvent) -> og.Request | None:
     if event.flags & og.EngineEventFlags.FAILED and (
         event.request is None
-        or event.error_code != og.EngineErrorCode.REQUEST_UNSERVICEABLE
+        or event.error_code not in (og.EngineErrorCode.REQUEST_UNSERVICEABLE, og.EngineErrorCode.GUIDANCE_DEAD_END)
     ):
         raise RuntimeError(f"Engine failed; error_code={event.error_code}")
     if event.request is not None:
@@ -105,9 +105,7 @@ class RequestPool:
         assert client_request is not None, "Canonical request not found in the pool"
         token_count = 0
         if event.flags & og.EngineEventFlags.FAILED:
-            tqdm.tqdm.write(
-                f"Request failed; error_code={event.error_code}, prompt={client_request.prompt!r}"
-            )
+            tqdm.tqdm.write(f"Request failed; error_code={event.error_code}, prompt={client_request.prompt!r}")
         if event.flags & og.EngineEventFlags.TOKEN:
             token = event.token
             client_request.token_stream += client_request.streaming_tokenizer.decode(token)
@@ -192,7 +190,7 @@ if __name__ == "__main__":
         "--execution_provider",
         type=str,
         required=True,
-        choices=["cpu", "cuda", "dml", "webgpu"],
+        choices=["cpu", "cuda", "dml", "webgpu", "amdgpu"],
         help="Execution provider to run ONNX model with",
     )
     parser.add_argument(

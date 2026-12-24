@@ -8,6 +8,7 @@
 #include "model_type.h"
 #include "generator/generators.h"
 #include "engine/graph_annotation_ids.h"
+#include "paged_cache_graph.h"
 #include "utils.h"
 #include <map>
 #include <mutex>
@@ -97,6 +98,9 @@ struct State {
   virtual void SetRunOption(const char* key, const char* value);
   void SetRunOptions(const Config::RunOptions& config_run_options);
   virtual void SetExtraInputs(const std::vector<ExtraInput>& extra_inputs) {}
+  // Return true when the state binds named inputs instead of using SetExtraInputs.
+  // On failure, do not retain pointers to the new inputs.
+  virtual bool BindNamedInputs(const Tensor*, const std::vector<ExtraInput>&) { return false; }
 
   // Generator::AppendTokens calls DiscardNextLogits before it runs the last generated token only to bring
   // the state up to date, and StartTurn before it runs the appended tokens. Default no-op.
@@ -202,6 +206,15 @@ struct Model : std::enable_shared_from_this<Model>, LeakChecked<Model>, External
                                             OrtSessionOptions* session_options, bool is_session_recreation = false);
 
   bool IsPruned() const;
+  bool RequestedPagedHostViews() const { return paged_host_view_config_.enabled; }
+  PagedHostViewMode RequestedPagedHostViewMode() const { return paged_host_view_config_.mode; }
+  bool HasCertifiedPagedHostViews() const { return certified_paged_host_views_; }
+  const std::string& PagedHostViewFallbackReason() const { return paged_host_view_fallback_reason_; }
+
+  // What the providers of this model's sessions keep alive for them (SetProviderSessionOptions), added as each
+  // session's options are set up. Declared first, so they are released after every other member and after a derived
+  // model's sessions and options, including when construction fails.
+  std::vector<std::shared_ptr<void>> provider_lifetimes_;
 
   std::unique_ptr<Config> config_;
   std::unique_ptr<OrtSessionOptions> session_options_;
@@ -265,6 +278,11 @@ struct Model : std::enable_shared_from_this<Model>, LeakChecked<Model>, External
   // The `session.kv_cache.layer_format.*` entries GenAI generated (not supplied by the config) for layers matched only
   // by an override's `kind` rule, with their generated values. See ValidateEffectiveKvCacheLayouts.
   std::unordered_map<std::string, std::string> kv_cache_kind_only_layer_entries_;
+
+ private:
+  PagedHostViewConfig paged_host_view_config_{};
+  bool certified_paged_host_views_{};
+  std::string paged_host_view_fallback_reason_;
 };
 
 }  // namespace Generators

@@ -202,5 +202,7 @@ std::unique_ptr<ConstrainedLogitsProcessor> CreateGuidanceLogitsProcessor(
 // first -- neither of which needs a model -- and only then requires the model the params carry.
 std::unique_ptr<ConstrainedLogitsProcessor> CreateGuidanceLogitsProcessor(
     std::shared_ptr<const GeneratorParams> params);
+std::unique_ptr<ConstrainedLogitsProcessor> CreateGreedyGuidanceMatcher(
+    const Model& model, const GeneratorParams& params);
 
 }  // namespace Generators

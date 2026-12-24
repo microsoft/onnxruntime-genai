@@ -493,6 +493,7 @@ struct Request : std::enable_shared_from_this<Request>,
    * appended tokens only.
    */
   RequestStepResult CommitExternalTokens(std::span<const int32_t> tokens);
+  int32_t SelectGuidedExternalToken(std::span<const float> logits);
 
   /**
    * @brief Checks if the current generation turn reached a stopping condition.
