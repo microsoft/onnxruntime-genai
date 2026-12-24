@@ -4816,6 +4816,11 @@ void Qwen4GraphEngine::EnqueueSampledStep(int slot) {
     direction = &dirs_[verify_rows_ - 1][bank];
   } else {
     MutedPrefillSlot(slot, true);
+    // A linear run: replace the parents the last tree step left in the inputs.
+    if (tree_mode_)
+      plane_.Check(plane_.memcpy_d2d(inputs_[rows - 1].tree_parents, TreeLinearParents(rows),
+                                     static_cast<size_t>(rows) * sizeof(int32_t), stream_),
+                   "linear tree parents");
     for (int r = 0; r < rows; ++r) {
       PrepRow(rows, r, ctl_.data(), ctl_.data() + 8, r,
               r == 0 ? ctx_commit_.data() : ctx_a_.data() + 16 * (r - 1),
@@ -4923,6 +4928,7 @@ Qwen4CycleRecord Qwen4GraphEngine::WaitSampledStep(int slot) {
   plane_.Check(plane_.memcpy_d2d(ctx_commit_slot(slot), ctx_a_slot(slot), 16, stream_), "commit sampled context");
   MutedPrefillSlot(slot, false);
   sampled_inflight_[slot] = false;
+  if (tree_mode_) tree_path_.assign(1, 0);  // Advance commits this step as a tree of its root
   Qwen4CycleRecord record;
   record.pred0 = selected;
   record.new_pending = next;
