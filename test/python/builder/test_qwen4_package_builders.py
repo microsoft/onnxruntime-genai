@@ -5474,6 +5474,65 @@ def test_clean_export_reports_source_profiles_it_omits_for_overlapping_eligibili
     assert "Omitting source runtime profile 'custom-everywhere'" in capsys.readouterr().out
 
 
+def test_fused_kernels_need_a_package_and_its_checkpoint(builders, tmp_path, capsys):
+    for args, message in (
+        (["--out", "o", "--hf-dir", "h", "--fused-kernels"], "pass it with --clean-from"),
+        (["--clean-from", "s", "--out", "o", "--fused-kernels"], "needs --hf-dir"),
+    ):
+        with pytest.raises(SystemExit):
+            builders.pkg.main(args)
+        assert message in capsys.readouterr().err
+
+
+def test_fused_kernels_export_keeps_the_source_settings_and_leaves_nothing_after_a_failure(
+    builders, tmp_path, monkeypatch
+):
+    pkg = builders.pkg
+    base, pool = make_synthetic_rc5_base_package(tmp_path / "base", num_layers=4, num_experts=8)
+    src, out = tmp_path / "src", tmp_path / "fused"
+    assert pkg.main(["--base-pkg", str(base), "--pool-dir", str(pool), "--out", str(src), "--qmoe-xyz", "4,0,0"]) == 0
+    cfg = json.loads((src / "genai_config.json").read_text(encoding="utf-8"))
+    profile = {"id": "custom", "eligibility": {"minimum_total_device_memory_bytes": 1}, "overlay": {}}
+    cfg["runtime_profiles"] = [profile]
+    cfg["engine"] = {"dynamic_batching": {"num_blocks": 1028, "max_batch_size": 1}}
+    (src / "genai_config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    monkeypatch.setattr(pkg, "_checkpoint_quantizer", lambda hf_dir: None)
+    monkeypatch.setattr(pkg, "apply_fused_kernels", lambda *args: {"steps": 1})
+    args = ["--clean-from", str(src), "--out", str(out), "--hf-dir", str(tmp_path / "hf"), "--fused-kernels", "--copy"]
+    assert pkg.main(args) == 0
+    exported = json.loads((out / "genai_config.json").read_text(encoding="utf-8"))
+    assert exported["engine"] == cfg["engine"]
+    assert [p["id"] for p in exported["runtime_profiles"]] == ["custom"]
+
+    def fail(*args):
+        raise ValueError("another checkpoint")
+
+    monkeypatch.setattr(pkg, "apply_fused_kernels", fail)
+    with pytest.raises(SystemExit):
+        pkg.main(args)
+    assert not out.exists()
+
+
+def test_scale_search_lowers_the_error_of_int4_blocks(builders):
+    weight = torch.randn(16, 128, generator=torch.Generator().manual_seed(0)).to(torch.bfloat16)
+    weight[0, :32] = 0
+    weight[1, :32] = 0
+    weight[1, 5] = 8.0  # a positive extreme takes the code -8 with a negative scale
+
+    def error(search_scales):
+        packed, scales = builders.pkg.fast_quant_prepack_batch(
+            weight, bits=4, device="cpu", search_scales=search_scales
+        )
+        assert packed.shape == (16, 4, 16) and torch.isfinite(scales.float()).all()
+        scale = scales.float().repeat_interleave(32, dim=1)
+        codes = torch.where(scale != 0, torch.round(weight.float() / scale), torch.zeros_like(scale)).clamp(-8, 7)
+        return (codes * scale - weight.float()).square().reshape(16, 4, 32).sum(-1), scales
+
+    (plain, _), (searched, scales) = error(False), error(True)
+    assert (searched <= plain).all() and searched.sum() < 0.95 * plain.sum()
+    assert (scales < 0).any()
+
+
 def test_profile_overlap_honors_the_is_integrated_device_alias(builders):
     intersect = builders.pkg._profile_eligibilities_intersect
     discrete = {"is_integrated": False}

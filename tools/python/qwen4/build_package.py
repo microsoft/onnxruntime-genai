@@ -50,6 +50,7 @@ import graph_builder as gb
 import numpy as np
 import onnx
 import torch
+from fuse_package import apply_fused_kernels, share_pooled_drafter_weights
 from onnx import TensorProto, helper, numpy_helper
 from package_config import migrate_qwen4_graph_config, normalize_qwen4_graph_section
 from package_io import (
@@ -966,8 +967,12 @@ def fast_quant_prepack_batch(
     block_size: int = 32,
     is_qmoe: bool = False,
     device: str | torch.device | None = None,
+    search_scales: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Exact SM80 CutlassFpAIntB / QMoE blockwise symmetric quantizer + prepacker."""
+    """Exact SM80 CutlassFpAIntB / QMoE blockwise symmetric quantizer + prepacker.
+
+    search_scales picks the scale of each block by its squared error instead of from its largest value.
+    """
     orig_shape = weights_bf16.shape
     if weights_bf16.ndim == 2:
         weights_bf16 = weights_bf16.unsqueeze(0)
@@ -994,7 +999,23 @@ def fast_quant_prepack_batch(
         torch.round(w_f32 / scales_f32),
         torch.zeros_like(w_f32),
     )
-    q_signed = q.clamp(qmin, qmax).to(torch.int16).reshape(num_experts, rows, cols)
+    q = q.clamp(qmin, qmax)
+    if search_scales:
+        error = (q * scales_f32 - w_f32).square().sum(dim=-1)
+        # With a negative scale the largest value can take the code -2^(bits-1), which has no positive counterpart.
+        largest = w_f32.gather(-1, w_f32.abs().argmax(dim=-1, keepdim=True)).squeeze(-1)
+        signed_amax = torch.where(largest > 0, -amax, amax).double()
+        for factor in np.linspace(0.70, 1.12, 22):
+            candidate = (signed_amax * factor / qmax).float().to(torch.bfloat16)
+            candidate_f32 = candidate.float().unsqueeze(-1)
+            codes = torch.where(candidate_f32 != 0, torch.round(w_f32 / candidate_f32), torch.zeros_like(w_f32))
+            codes = codes.clamp(qmin, qmax)
+            candidate_error = (codes * candidate_f32 - w_f32).square().sum(dim=-1)
+            better = candidate_error < error
+            error = torch.where(better, candidate_error, error)
+            scales_bf16 = torch.where(better, candidate, scales_bf16)
+            q = torch.where(better.unsqueeze(-1), codes, q)
+    q_signed = q.to(torch.int16).reshape(num_experts, rows, cols)
 
     signed_t = q_signed.permute(0, 2, 1).contiguous()
     if bits == 4:
@@ -4562,6 +4583,18 @@ def _profile_eligibilities_intersect(a: dict, b: dict) -> bool:
     )
 
 
+def _checkpoint_quantizer(hf_dir: Path) -> Callable:
+    """Returns the quantize(names, bits, search_scales) of apply_fused_kernels for a Hugging Face checkpoint."""
+    reader = HFCheckpointReader(hf_dir, require_checkpoint=True)
+
+    def quantize(names: list[str], bits: int, search_scales: bool) -> tuple[np.ndarray, np.ndarray]:
+        weight = torch.cat([reader.read_tensor(name) for name in names])
+        blocks, scales = fast_quant_prepack_batch(weight, bits=bits, search_scales=search_scales)
+        return blocks.numpy(), scales.view(torch.uint16).numpy()
+
+    return quantize
+
+
 def export_clean_package(
     src_pkg: Path,
     out_pkg: Path,
@@ -4579,6 +4612,7 @@ def export_clean_package(
     consolidate_data_files: bool = True,
     ple_num_files: int | None = None,
     runtime_profiles_json: Path | None = None,
+    fused_kernels_hf_dir: Path | None = None,
 ) -> dict:
     """Export a clean runtime-only model package from an existing built Qwen3.8-Flash-Next package directory.
 
@@ -4587,6 +4621,10 @@ def export_clean_package(
     Export profiles take precedence over source profiles with duplicate IDs or overlapping eligibility.
     Excludes `provider/*`, `*.tsv`, `*.lock`, `bank_metadata.json`, `qmoe_bank_metadata.json`,
     `package_manifest.json`, and `generation_config.json`.
+
+    `fused_kernels_hf_dir` is the checkpoint the package was built from; when given, the exported graphs are rewritten for
+    the fused CUDA kernels (see `fuse_package.apply_fused_kernels`). Such an export keeps the Engine section of the source
+    package and, without `runtime_profiles_json`, its runtime profiles.
     """
     t0 = time.time()
     src_root = Path(src_pkg).expanduser().resolve()
@@ -4603,6 +4641,7 @@ def export_clean_package(
         {
             "--clean-from": src_root,
             "--tactic-cache-dir": tactic_cache_dir,
+            "--hf-dir": fused_kernels_hf_dir,
         },
     )
 
@@ -4610,6 +4649,8 @@ def export_clean_package(
     if not src_cfg_path.is_file():
         raise FileNotFoundError(f"Missing genai_config.json in {src_root}")
     src_cfg = json.loads(src_cfg_path.read_text(encoding="utf-8"))
+    if fused_kernels_hf_dir is not None and runtime_profiles_json is None and src_cfg.get("runtime_profiles"):
+        runtime_profiles_json = src_cfg_path
     src_model_sec = src_cfg.get("model", {})
     dec_filename = package_relative_name(
         src_model_sec.get("decoder", {}).get("filename", "model.onnx"), "model.decoder.filename"
@@ -4828,6 +4869,18 @@ def export_clean_package(
     for rel in sorted(linked_rel_paths):
         link_file(src_files[rel], out_resolved / rel, copy=copy)
 
+    if fused_kernels_hf_dir is not None:
+        interval = arch.full_attention_interval
+        try:
+            fused = apply_fused_kernels(out_resolved, config, _checkpoint_quantizer(fused_kernels_hf_dir), interval)
+        except BaseException:
+            shutil.rmtree(out_resolved)
+            raise
+        # The source profiles were written for this base section and inherit what they do not set, such as num_blocks.
+        if "engine" in src_cfg:
+            config["engine"] = json.loads(json.dumps(src_cfg["engine"]))
+        print("Fused kernels: " + ", ".join(f"{count} {name}" for name, count in fused.items()), flush=True)
+
     (out_resolved / "genai_config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
     apply_external_data_layout(
         out_resolved,
@@ -4836,6 +4889,8 @@ def export_clean_package(
         ple_num_files=ple_num_files,
         include_bank_metadata=False,
     )
+    if fused_kernels_hf_dir is not None:
+        share_pooled_drafter_weights(out_resolved)
     finalize_clean_package_dir(out_resolved, tactic_cache_dir=tactic_cache_dir)
     changed = sorted(
         rel for rel, src_p in src_files.items() if (src_p.stat().st_size, src_p.stat().st_mtime_ns) != src_stats[rel]
@@ -5066,6 +5121,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Export a clean runtime-only model package directly from an existing built package folder into --out (implies --clean-package)",
     )
     ap.add_argument(
+        "--fused-kernels",
+        action="store_true",
+        help="With --clean-from: rewrite the exported Qwen4-35B-A3B package for the fused CUDA kernels (INT4 dense "
+        "projections, a smaller drafter head, fused recurrence, shared-expert and drafter operators). Reads the dense "
+        "weights from --hf-dir, the checkpoint the package was built from. The result needs an ONNX Runtime with these "
+        "operators; see README.md, section 3",
+    )
+    ap.add_argument(
         "--runtime-profiles",
         type=Path,
         default=None,
@@ -5144,6 +5207,12 @@ def main(argv: list[str] | None = None) -> int:
             "--clean-package / --clean-from excludes bundled provider binaries; omit --provider-lib, --ort-lib-dir, and --plane-lib"
         )
 
+    if args.fused_kernels:
+        if args.clean_from is None:
+            parser.error("--fused-kernels rewrites an existing package; pass it with --clean-from")
+        if args.hf_dir is None:
+            parser.error("--fused-kernels needs --hf-dir, the checkpoint the package was built from")
+
     if args.clean_from is not None:
         if args.out is None:
             parser.error("--out is required with --clean-from")
@@ -5187,6 +5256,7 @@ def main(argv: list[str] | None = None) -> int:
                 consolidate_data_files=pcfg.consolidate_data_files,
                 ple_num_files=pcfg.ple_num_files,
                 runtime_profiles_json=args.runtime_profiles,
+                fused_kernels_hf_dir=args.hf_dir if args.fused_kernels else None,
             )
         except (ValueError, OSError) as exc:
             parser.error(str(exc))
