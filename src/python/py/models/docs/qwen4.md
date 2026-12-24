@@ -90,9 +90,11 @@ drafter; a chain target of an older package is migrated to the same graph (`make
   sampled turns. Warmup and the later chunks of a long greedy prompt still run it, so this is a root-only decode baseline,
   not an end-to-end one without a drafter.
 - With a staged PLE table the rows of a tree step are prepared by the plane's `prep_tree_staged` after one read of the
-  committed length and root context. Each row's context follows its parent; the plane gathers the rows together using
-  the decode PLE cache and batches prefetches for cache misses on Windows. With an unstaged table, the engine falls
-  back to preparing rows individually.
+  committed length and root context. Each row's context follows its parent. What the call batches is host work: it
+  gathers the table rows of all tree rows together through the decode PLE cache, and on Windows it prefetches the pages of
+  the cache misses together (the effect of that prefetch on a table that is not resident has not been measured). The GPU
+  work is not batched: every row still has a kernel launch of its own. With an unstaged table, the engine falls back to
+  preparing rows individually.
 - `ORT_QWEN4_TREE_PROFILE=1` prints the host time of the tree phases (draft, enqueue, wait, commit) at every reset;
   `2` also reports slow drafter runs.
 
