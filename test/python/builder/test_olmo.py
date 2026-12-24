@@ -17,6 +17,9 @@ ort = pytest.importorskip("onnxruntime")
 if not hasattr(ort, "InferenceSession"):
     # _builder_test_utils puts an empty onnxruntime module in place when the package is missing.
     pytest.skip("onnxruntime is not installed", allow_module_level=True)
+if not hasattr(pytest.importorskip("onnx_ir"), "save"):
+    # _builder_test_utils also puts a minimal onnx_ir stub in place when the package is missing.
+    pytest.skip("onnx_ir is not installed", allow_module_level=True)
 
 ir = load_builder_module("base").ir
 olmo_module = load_builder_module("olmo")
