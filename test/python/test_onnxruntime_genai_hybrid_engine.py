@@ -332,7 +332,7 @@ _TIE = 25.0 - 1 / 64  # one FP16 step below 25
         ([_row(1, 2), _row(3, 4, _TIE)], [_row(1, 2), _row(5, 3, _TIE)], False),
         ([_row(3, 4)], [_row(4, 3, _TIE)], False),
         ([_row(1, 2)], [_row(1, 2, _TIE)], False),
-        ([_row(1, 2)], [_row(1, 3, _TIE)], False),
+        ([_row(1, 2), _row(1, 2)], [_row(1, 2), _row(1, 3, _TIE)], False),
         ([_row(1, 2)], [_row(1, 3)], True),
     ],
     ids=[
