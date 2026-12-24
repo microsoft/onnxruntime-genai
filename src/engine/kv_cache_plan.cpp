@@ -5,11 +5,12 @@
 
 #include <algorithm>
 #include <cctype>
-#include <optional>
 #include <set>
 #include <stdexcept>
+#include <string_view>
+#include <utility>
 
-#include "../models/onnxruntime_api.h"
+#include "paged_key_value_cache.h"
 
 namespace Generators {
 
@@ -41,19 +42,64 @@ std::string SideValue(const Config::Model::Decoder::KvCache::SideFormat& sf) {
   return !sf.spec.empty() ? sf.spec : sf.dtype;
 }
 
-// Applies one configured side on top of `base` with the same rules as ORT ParseKvCacheLayoutConfig:
-// an explicit dtype/spec replaces the side (granularity applies to it); a granularity alone re-scales base.
+// Preset names earlier configs used that the vendored grammar parks (it keeps one name per format): mapped to the
+// spelling it accepts, so those configs keep declaring the same formats.
+std::string NormalizeLegacyPreset(const std::string& preset) {
+  static constexpr std::pair<std::string_view, std::string_view> kLegacyPresets[] = {
+      {"bf16k_fp16v", "k=bf16|v=fp16"},
+      {"int8_token_head", "int8"},
+      {"int4_token_head", "int4"},
+      {"sealkv_k4v4", "k4v4_cptc"},
+      {"sealkv_k4v2", "k4v2_cptc"},
+      {"sealkv_k2v2", "k2v2_cptc"},
+  };
+  const std::string lower = ToLower(preset);
+  for (const auto& [legacy, current] : kLegacyPresets) {
+    if (lower == legacy) return std::string(current);
+  }
+  return preset;
+}
+
+// Applies a config granularity ("per_token_head", "g64", ...) to a resolved side by re-parsing its canonical spec with
+// that scale and no explicit scale dtype. The shared parser then selects the scale dtype of the implemented codec, as
+// for a spec written that way, so "fp8" with "per_token_head" is fp8_token_head whether "fp8" came from a preset or a
+// side. FP4 sides keep their scale dtype: the parser infers NVFP4's FP8 scales for groups of 16 only.
+bool ApplyGranularity(KvFormat& f, std::string_view granularity, std::string& err) {
+  const std::string g = ToLower(granularity);
+  if (g.empty() || g == "auto") return true;
+  const bool keep_scale_type = f.element == onnxruntime::kv_cache::KvLogicalType::kFloat4E2M1;
+  const std::string canonical = onnxruntime::kv_cache::KvFormatToString(f);
+  std::string spec;
+  size_t begin = 0;
+  while (begin <= canonical.size()) {
+    const size_t end = std::min(canonical.find(';', begin), canonical.size());
+    const std::string_view part = std::string_view(canonical).substr(begin, end - begin);
+    if (!part.empty() && part.rfind("scale=", 0) != 0 && (keep_scale_type || part.rfind("st=", 0) != 0)) {
+      if (!spec.empty()) spec += ';';
+      spec += part;
+    }
+    begin = end + 1;
+  }
+  spec += ";scale=" + g;
+  KvFormat updated;
+  if (!onnxruntime::kv_cache::ParseKvFormat(spec, updated, err)) return false;
+  f = updated;
+  return true;
+}
+
+// Applies one configured side on top of `base`: an explicit dtype/spec replaces the side (granularity applies to
+// it); a granularity alone re-scales base.
 void ApplySide(const Config::Model::Decoder::KvCache::SideFormat& sf, const char* what, KvFormat& base) {
   std::string err;
   const std::string value = SideValue(sf);
   if (!value.empty() && ToLower(value) != "auto") {
-    if (!onnxruntime::kv_cache::ParseKvFormat(value, base, err, sf.granularity)) {
+    if (!onnxruntime::kv_cache::ParseKvFormat(value, base, err) || !ApplyGranularity(base, sf.granularity, err)) {
       throw std::invalid_argument(std::string("Invalid kv_cache.format.") + what + ": " + err);
     }
   } else if (!value.empty()) {
     base = KvFormat{};
   } else if (!sf.granularity.empty()) {
-    if (!onnxruntime::kv_cache::ApplyKvGranularityOverride(base, sf.granularity, err)) {
+    if (!ApplyGranularity(base, sf.granularity, err)) {
       throw std::invalid_argument(std::string("Invalid kv_cache.format.") + what + ".granularity: " + err);
     }
   }
@@ -67,9 +113,10 @@ std::string OverrideLabel(size_t index) {
   return "kv_cache.format.overrides[" + std::to_string(index) + "]";
 }
 
-// A selector that names an unknown kind is always an error. Under strict selection an override must also take
-// effect: every layer id it lists must be a paged KV layer, and it must be the first match of at least one of them,
-// so a typo or a shadowed override fails instead of silently leaving those layers at the global format.
+// A selector that names an unknown kind, or an override whose format does not parse, is always an error. Under strict
+// selection an override must also take effect: every layer id it lists must be a paged KV layer, and it must be the
+// first match of at least one of them, so a typo or a shadowed override fails instead of silently leaving those layers
+// at the global format.
 void ValidateKvFormatOverrideSelectors(const Config& config) {
   const auto& fmt = config.model.decoder.kv_cache->format;
   const std::vector<int> paged = PagedKeyValueLayerIds(config);
@@ -83,6 +130,13 @@ void ValidateKvFormatOverrideSelectors(const Config& config) {
     if (ov.layers.empty() && ov.kind.empty()) {
       throw std::invalid_argument(OverrideLabel(i) + " needs 'layers' or 'kind' to select the layers it applies to");
     }
+    KvCacheFormatPair parsed;
+    std::string err;
+    if (!ov.preset.empty() && !onnxruntime::kv_cache::ParseKvFormatPair(NormalizeLegacyPreset(ov.preset), parsed, err)) {
+      throw std::invalid_argument("Invalid kv_cache.format.overrides preset '" + ov.preset + "': " + err);
+    }
+    if (SideConfigured(ov.k)) ApplySide(ov.k, "overrides.k", parsed.k);
+    if (SideConfigured(ov.v)) ApplySide(ov.v, "overrides.v", parsed.v);
     if (!fmt.strict) continue;
     for (const int layer : ov.layers) {
       if (paged_set.count(layer) == 0) {
@@ -122,17 +176,17 @@ std::string ElementTypeName(int32_t type) {
   }
 }
 
-void ValidateEffectiveSide(const KvFormat& fmt, const std::string& name, int64_t head_size,
-                           const ModelStateMetadata& metadata) {
+void ValidateEffectiveSide(const KvFormat& fmt, const std::string& name, const Config::Model::Decoder& decoder,
+                           const ModelStateMetadata& metadata, int layer_id, bool is_key) {
   const auto actual_type = static_cast<int32_t>(metadata.GetInputDataType(name));
   // A side the format leaves at the model's activation type keeps the session's own dtype.
-  const auto expected = fmt.Layout(head_size, actual_type);
+  const auto expected = fmt.Layout(decoder.head_size, actual_type);
   const auto fail = [&](const std::string& what) {
     throw std::runtime_error(
-        "decoder.kv_cache.format requested '" + onnxruntime::kv_cache::KvFormatToString(fmt) + "' for '" + name +
+        "decoder.kv_cache.format declares '" + onnxruntime::kv_cache::KvFormatToString(fmt) + "' for '" + name +
         "', but the session " + what +
-        ". The ONNX Runtime build may not support runtime KV cache formats for this model; set "
-        "kv_cache.format.strict=false to accept the exported layout.");
+        ". Select the model variant that stores this format (python -m onnxruntime.tools.kv_cache_format_variant "
+        "writes one), or set kv_cache.format.strict=false to accept the model's layout.");
   };
   const auto shape = metadata.GetInputShape(name);
   if (actual_type != expected.data_type) {
@@ -142,22 +196,24 @@ void ValidateEffectiveSide(const KvFormat& fmt, const std::string& name, int64_t
     fail("declares head extent " + std::to_string(shape.back()) + " instead of " +
          std::to_string(expected.data_extent));
   }
-  const std::string side_name = name + "_side";
-  const bool has_side = metadata.HasInput(side_name);
+  // The plane is the one the paged cache binds: "<cache>_side", or the configured scale cache, whose original name and
+  // rank a variant can keep.
+  const std::string auto_side_name = name + "_side";
   if (!expected.HasSidePlane()) {
-    if (has_side) fail("declares an unexpected side plane '" + side_name + "'");
+    if (metadata.HasInput(auto_side_name)) fail("declares an unexpected side plane '" + auto_side_name + "'");
     return;
   }
-  if (!has_side) fail("has no side plane input '" + side_name + "'");
+  const auto binding = ResolvePagedKeyValueSideBinding(decoder, metadata, layer_id, is_key);
+  if (!binding.present) fail("has no side plane input '" + auto_side_name + "'");
+  const std::string& side_name = binding.input_name;
   const auto side_type = static_cast<int32_t>(metadata.GetInputDataType(side_name));
   if (side_type != expected.side_type) {
     fail("declares side plane '" + side_name + "' as " + ElementTypeName(side_type) + " instead of " +
          ElementTypeName(expected.side_type));
   }
-  const auto side_shape = metadata.GetInputShape(side_name);
-  if (side_shape.empty() || (side_shape.back() >= 0 && side_shape.back() != expected.side_extent)) {
-    fail("declares side plane '" + side_name + "' extent " +
-         (side_shape.empty() ? std::string{"<scalar>"} : std::to_string(side_shape.back())) + " instead of " +
+  const int64_t side_extent = PagedSideExtent(metadata.GetInputShape(side_name), side_name);
+  if (side_extent != expected.side_extent) {
+    fail("declares side plane '" + side_name + "' extent " + std::to_string(side_extent) + " instead of " +
          std::to_string(expected.side_extent));
   }
 }
@@ -169,7 +225,7 @@ KvCacheFormatPair ResolveGlobalKvFormat(const Config& config) {
   if (!config.model.decoder.kv_cache.has_value()) return pair;
   const auto& fmt = config.model.decoder.kv_cache->format;
   std::string err;
-  if (!fmt.preset.empty() && !onnxruntime::kv_cache::ParseKvFormatPair(fmt.preset, pair, err)) {
+  if (!fmt.preset.empty() && !onnxruntime::kv_cache::ParseKvFormatPair(NormalizeLegacyPreset(fmt.preset), pair, err)) {
     throw std::invalid_argument("Invalid kv_cache.format.preset '" + fmt.preset + "': " + err);
   }
   ApplySide(fmt.k, "k", pair.k);
@@ -200,7 +256,7 @@ KvCacheFormatPair ResolveLayerKvFormat(const Config& config, int layer_id, bool 
   KvCacheFormatPair pair = global;  // unnamed sides inherit the global format
   std::string err;
   if (!ov->preset.empty()) {
-    if (!onnxruntime::kv_cache::ParseKvFormatPair(ov->preset, pair, err)) {
+    if (!onnxruntime::kv_cache::ParseKvFormatPair(NormalizeLegacyPreset(ov->preset), pair, err)) {
       throw std::invalid_argument("Invalid kv_cache.format.overrides preset '" + ov->preset + "': " + err);
     }
   }
@@ -229,68 +285,15 @@ std::vector<int> PagedKeyValueLayerIds(const Config& config) {
   return ids;
 }
 
-std::vector<Config::NamedString> BuildKvCacheFormatSessionEntries(const Config& config) {
-  std::vector<Config::NamedString> entries;
-  if (!config.model.decoder.kv_cache.has_value()) {
-    return entries;
-  }
-  const auto& fmt = config.model.decoder.kv_cache->format;
-  auto push = [&](std::string k, std::string v) {
-    if (!v.empty()) entries.push_back({std::move(k), std::move(v)});
-  };
-
-  // Validate the global request up front (throws with a precise message) so ORT and GenAI never disagree.
-  const KvCacheFormatPair global = ResolveGlobalKvFormat(config);
-  KvCacheFormatPair preset_pair;
-  std::string preset_err;
-  onnxruntime::kv_cache::ParseKvFormatPair(fmt.preset, preset_pair, preset_err);
-  if (preset_pair.window.has_value() && !global.window.has_value()) {
-    // Side overrides dropped the preset's CPTC window. ORT would keep it, so send the resolved pair instead.
-    push("session.kv_cache.preset", onnxruntime::kv_cache::KvFormatPairToString(global));
-  } else {
-    push("session.kv_cache.preset", fmt.preset);
-  }
-  push("session.kv_cache.format_k", SideValue(fmt.k));
-  push("session.kv_cache.format_v", SideValue(fmt.v));
-  push("session.kv_cache.granularity_k", fmt.k.granularity);
-  push("session.kv_cache.granularity_v", fmt.v.granularity);
-  if (!fmt.strict) {
-    entries.push_back({"session.kv_cache.strict", "0"});
-  }
-
-  // Per-layer overrides: one key per layer holding the fully resolved canonical pair, so canonical specs
-  // (which contain ';') round-trip and a one-sided override keeps the other side's global format.
-  if (!fmt.overrides.empty()) {
-    ValidateKvFormatOverrideSelectors(config);
-    const std::set<int> sliding = SlidingLayers(config);
-    for (int lid : PagedKeyValueLayerIds(config)) {
-      const bool is_sliding = sliding.count(lid) > 0;
-      if (FindKvFormatOverride(config, lid, is_sliding) == nullptr) continue;
-      const KvCacheFormatPair pair = ResolveLayerKvFormat(config, lid, is_sliding, global);
-      entries.push_back({"session.kv_cache.layer_format." +
-                             FormatKeyInputName(config.model.decoder.inputs.past_key_names, lid),
-                         onnxruntime::kv_cache::KvFormatPairToString(pair)});
-    }
-  }
-
-  return entries;
-}
-
-std::unordered_map<std::string, std::string> KindOnlyKvCacheLayerFormatEntries(const Config& config) {
-  std::unordered_map<std::string, std::string> entries;
-  if (!config.model.decoder.kv_cache.has_value() || config.model.decoder.kv_cache->format.overrides.empty()) {
-    return entries;
-  }
+std::vector<KvCacheFormatPair> ResolvePagedLayerKvFormats(const Config& config) {
+  std::vector<KvCacheFormatPair> pairs;
+  if (!config.model.decoder.kv_cache.has_value()) return pairs;
   const KvCacheFormatPair global = ResolveGlobalKvFormat(config);
   const std::set<int> sliding = SlidingLayers(config);
-  for (int lid : PagedKeyValueLayerIds(config)) {
-    const bool is_sliding = sliding.count(lid) > 0;
-    const auto* ov = FindKvFormatOverride(config, lid, is_sliding);
-    if (ov == nullptr || std::find(ov->layers.begin(), ov->layers.end(), lid) != ov->layers.end()) continue;
-    entries.emplace("session.kv_cache.layer_format." + FormatKeyInputName(config.model.decoder.inputs.past_key_names, lid),
-                    onnxruntime::kv_cache::KvFormatPairToString(ResolveLayerKvFormat(config, lid, is_sliding, global)));
+  for (const int lid : PagedKeyValueLayerIds(config)) {
+    pairs.push_back(ResolveLayerKvFormat(config, lid, sliding.count(lid) > 0, global));
   }
-  return entries;
+  return pairs;
 }
 
 void ValidateEffectiveKvCacheLayouts(const Config& config, const ModelStateMetadata& metadata) {
@@ -300,15 +303,18 @@ void ValidateEffectiveKvCacheLayouts(const Config& config, const ModelStateMetad
 void ValidateEffectiveKvCacheLayouts(const Config& config, const ModelStateMetadata& metadata,
                                      std::span<const int> layer_ids) {
   const auto& decoder = config.model.decoder;
-  if (!decoder.kv_cache.has_value() || !decoder.kv_cache->format.strict) return;
+  if (!decoder.kv_cache.has_value()) return;
+  // Malformed specs and selectors fail even when the layout check is relaxed.
   const KvCacheFormatPair global = ResolveGlobalKvFormat(config);
+  ValidateKvFormatOverrideSelectors(config);
+  if (!decoder.kv_cache->format.strict) return;
   const std::set<int> sliding = SlidingLayers(config);
   for (const int lid : layer_ids) {
     const bool is_sliding = sliding.count(lid) > 0;
     const auto* ov = FindKvFormatOverride(config, lid, is_sliding);
     const bool explicitly_selected = ov != nullptr && std::find(ov->layers.begin(), ov->layers.end(), lid) != ov->layers.end();
     const KvCacheFormatPair pair = ResolveLayerKvFormat(config, lid, is_sliding, global);
-    const auto validate = [&](const KvFormat& fmt, const std::string& name_template) {
+    const auto validate = [&](const KvFormat& fmt, const std::string& name_template, bool is_key) {
       const std::string name = FormatKeyInputName(name_template, lid);
       if (!metadata.HasInput(name)) {
         if (explicitly_selected) {
@@ -321,127 +327,10 @@ void ValidateEffectiveKvCacheLayouts(const Config& config, const ModelStateMetad
       if (decoder.head_size <= 0) {
         throw std::runtime_error("decoder.kv_cache.format needs decoder.head_size to check the layout of '" + name + "'");
       }
-      ValidateEffectiveSide(fmt, name, decoder.head_size, metadata);
+      ValidateEffectiveSide(fmt, name, decoder, metadata, lid, is_key);
     };
-    validate(pair.k, decoder.inputs.past_key_names);
-    validate(pair.v, decoder.inputs.past_value_names);
-  }
-}
-
-namespace {
-
-std::optional<std::string> TryGetSessionConfigEntry(const OrtSessionOptions& options, const std::string& key) {
-  if (!options.HasConfigEntry(key.c_str())) return std::nullopt;
-  size_t size = 0;
-  Ort::ThrowOnError(Ort::api->GetSessionConfigEntry(&options, key.c_str(), nullptr, &size));
-  std::string value(size, '\0');
-  Ort::ThrowOnError(Ort::api->GetSessionConfigEntry(&options, key.c_str(), value.data(), &size));
-  if (!value.empty() && value.back() == '\0') value.pop_back();
-  return value;
-}
-
-bool IsStrictKvCacheEnabled(const OrtSessionOptions& options) {
-  const auto strict_entry = TryGetSessionConfigEntry(options, "session.kv_cache.strict");
-  if (!strict_entry.has_value()) return true;
-  const std::string lower = ToLower(*strict_entry);
-  return lower != "0" && lower != "false" && lower != "off" && lower != "no";
-}
-
-}  // namespace
-
-bool HasStrictKvCacheSessionEntry(const OrtSessionOptions& session_options, const std::string& key) {
-  if (!IsStrictKvCacheEnabled(session_options)) return false;
-  const auto value = TryGetSessionConfigEntry(session_options, key);
-  return value.has_value() && !value->empty();
-}
-
-std::vector<int> PipelineStageKvCacheLayers(const Config& config, const ModelStateMetadata& metadata,
-                                            std::span<const Config::NamedString> stage_entries) {
-  const auto& decoder = config.model.decoder;
-  std::vector<int> layers;
-  for (const int lid : PagedKeyValueLayerIds(config)) {
-    const std::string key_name = FormatKeyInputName(decoder.inputs.past_key_names, lid);
-    const std::string layer_key = "session.kv_cache.layer_format." + key_name;
-    const bool named_by_stage = std::any_of(stage_entries.begin(), stage_entries.end(), [&](const auto& entry) {
-      return entry.first == layer_key && !entry.second.empty();
-    });
-    if (named_by_stage || metadata.HasInput(key_name) ||
-        metadata.HasInput(FormatKeyInputName(decoder.inputs.past_value_names, lid))) {
-      layers.push_back(lid);
-    }
-  }
-  return layers;
-}
-
-void ValidateEffectiveKvCacheLayouts(const Config& config, const ModelStateMetadata& metadata,
-                                     std::span<const int> layer_ids,
-                                     const OrtSessionOptions& session_options,
-                                     const std::unordered_map<std::string, std::string>& kind_only_layer_entries) {
-  if (!IsStrictKvCacheEnabled(session_options)) return;
-
-  KvCacheFormatPair global;
-  std::string err;
-  if (const auto preset = TryGetSessionConfigEntry(session_options, "session.kv_cache.preset");
-      preset.has_value() && !preset->empty()) {
-    if (!onnxruntime::kv_cache::ParseKvFormatPair(*preset, global, err)) {
-      throw std::invalid_argument("Invalid session.kv_cache.preset '" + *preset + "': " + err);
-    }
-  }
-  Config::Model::Decoder::KvCache::SideFormat k_side;
-  if (const auto fk = TryGetSessionConfigEntry(session_options, "session.kv_cache.format_k"); fk.has_value()) {
-    k_side.dtype = *fk;
-  }
-  if (const auto gk = TryGetSessionConfigEntry(session_options, "session.kv_cache.granularity_k"); gk.has_value()) {
-    k_side.granularity = *gk;
-  }
-  ApplySide(k_side, "k", global.k);
-
-  Config::Model::Decoder::KvCache::SideFormat v_side;
-  if (const auto fv = TryGetSessionConfigEntry(session_options, "session.kv_cache.format_v"); fv.has_value()) {
-    v_side.dtype = *fv;
-  }
-  if (const auto gv = TryGetSessionConfigEntry(session_options, "session.kv_cache.granularity_v"); gv.has_value()) {
-    v_side.granularity = *gv;
-  }
-  ApplySide(v_side, "v", global.v);
-
-  const auto& decoder = config.model.decoder;
-  for (const int lid : layer_ids) {
-    const std::string key_name = FormatKeyInputName(decoder.inputs.past_key_names, lid);
-    const std::string val_name = FormatKeyInputName(decoder.inputs.past_value_names, lid);
-    KvCacheFormatPair pair = global;
-    const std::string layer_key = "session.kv_cache.layer_format." + key_name;
-    const auto layer_entry = TryGetSessionConfigEntry(session_options, layer_key);
-    const bool has_layer_entry = layer_entry.has_value() && !layer_entry->empty();
-    // BuildKvCacheFormatSessionEntries also writes per-layer entries for layers matched only by a `kind` rule; those
-    // layers were not named, so a session without their cache inputs stays valid. A layer entry the config supplied
-    // directly (or with another value) names its layer, even when a `kind` rule also matches it.
-    const auto generated = kind_only_layer_entries.find(layer_key);
-    const bool selected_by_kind_only = generated != kind_only_layer_entries.end() && has_layer_entry &&
-                                       *layer_entry == generated->second;
-    const bool explicitly_selected = has_layer_entry && !selected_by_kind_only;
-    if (has_layer_entry) {
-      if (!onnxruntime::kv_cache::ParseKvFormatPair(*layer_entry, pair, err)) {
-        throw std::invalid_argument("Invalid session.kv_cache.layer_format." + key_name + " '" + *layer_entry +
-                                    "': " + err);
-      }
-    }
-    const auto validate = [&](const KvFormat& fmt, const std::string& name) {
-      if (!metadata.HasInput(name)) {
-        if (explicitly_selected) {
-          throw std::runtime_error("kv_cache.format.overrides selects layer " + std::to_string(lid) +
-                                   ", but the decoder session has no KV cache input '" + name + "'");
-        }
-        return;
-      }
-      if (fmt.IsAuto()) return;
-      if (decoder.head_size <= 0) {
-        throw std::runtime_error("decoder.kv_cache.format needs decoder.head_size to check the layout of '" + name + "'");
-      }
-      ValidateEffectiveSide(fmt, name, decoder.head_size, metadata);
-    };
-    validate(pair.k, key_name);
-    validate(pair.v, val_name);
+    validate(pair.k, decoder.inputs.past_key_names, /*is_key=*/true);
+    validate(pair.v, decoder.inputs.past_value_names, /*is_key=*/false);
   }
 }
 
