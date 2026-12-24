@@ -882,12 +882,11 @@ void Qwen4GraphEngine::FastAppendSlot(int slot, std::span<const int32_t> tokens)
       else if (name == "position_ids")
         binding->BindInput(name.c_str(), view(d_arange64_.data() + 8 * pos, {1, int64_t(m)}, i64));
       else if (name == kQwen4TreeParentIds)  // a linear run of a tree-capable target: every row is -2
-        {
-          const int64_t tree_rows = static_cast<int64_t>(m);
-          binding->BindInput(name.c_str(),
-                             view(TreeLinearParents(tree_rows), {tree_rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32));
-        }
-      else if (name == "committed_length")
+      {
+        const int64_t tree_rows = static_cast<int64_t>(m);
+        binding->BindInput(name.c_str(),
+                           view(TreeLinearParents(tree_rows), {tree_rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32));
+      } else if (name == "committed_length")
         binding->BindInput(name.c_str(), view(f.idx.data() + 0, {1}, i32));
       else if (name == "sequence_length_minus_one")
         binding->BindInput(name.c_str(), view(f.idx.data() + 4, {1}, i32));
@@ -1199,12 +1198,11 @@ void Qwen4GraphEngine::FastAppendSlotsBatched(int first_slot,
       else if (name == "position_ids")
         binding->BindInput(name.c_str(), view(f.batch_pos.data(), {B_p, int64_t(m)}, i64));
       else if (name == kQwen4TreeParentIds)  // a linear run of a tree-capable target: every row is -2
-        {
-          const int64_t tree_rows = static_cast<int64_t>(B_p) * static_cast<int64_t>(m);
-          binding->BindInput(name.c_str(),
-                             view(TreeLinearParents(tree_rows), {tree_rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32));
-        }
-      else if (name == "committed_length")
+      {
+        const int64_t tree_rows = static_cast<int64_t>(B_p) * static_cast<int64_t>(m);
+        binding->BindInput(name.c_str(),
+                           view(TreeLinearParents(tree_rows), {tree_rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32));
+      } else if (name == "committed_length")
         binding->BindInput(name.c_str(), view(f.idx.data() + 0, {B_p}, i32));
       else if (name == "sequence_length_minus_one")
         binding->BindInput(name.c_str(), view(f.idx.data() + 8 * sizeof(int32_t), {1}, i32));
@@ -1654,12 +1652,11 @@ void Qwen4GraphEngine::FastAppend(std::span<const int32_t> tokens) {
           else if (name == "position_ids")
             binding->BindInput(name.c_str(), view(d_arange64_.data() + 8 * pos, {1, int64_t(m)}, i64));
           else if (name == kQwen4TreeParentIds)  // a linear run of a tree-capable target: every row is -2
-            {
-              const int64_t tree_rows = static_cast<int64_t>(m);
-              binding->BindInput(name.c_str(),
-                                 view(TreeLinearParents(tree_rows), {tree_rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32));
-            }
-          else if (name == "committed_length")
+          {
+            const int64_t tree_rows = static_cast<int64_t>(m);
+            binding->BindInput(name.c_str(),
+                               view(TreeLinearParents(tree_rows), {tree_rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32));
+          } else if (name == "committed_length")
             binding->BindInput(name.c_str(), view(f.pipe_idx[b].data() + 0, {1}, i32));
           else if (name == "sequence_length_minus_one")
             binding->BindInput(name.c_str(), view(f.pipe_idx[b].data() + 4, {1}, i32));
@@ -1984,12 +1981,11 @@ void Qwen4GraphEngine::FastAppend(std::span<const int32_t> tokens) {
         else if (name == "position_ids")
           binding->BindInput(name.c_str(), view(d_arange64_.data() + 8 * pos, {1, int64_t(m)}, i64));
         else if (name == kQwen4TreeParentIds)  // a linear run of a tree-capable target: every row is -2
-          {
-            const int64_t tree_rows = static_cast<int64_t>(m);
-            binding->BindInput(name.c_str(),
-                               view(TreeLinearParents(tree_rows), {tree_rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32));
-          }
-        else if (name == "committed_length")
+        {
+          const int64_t tree_rows = static_cast<int64_t>(m);
+          binding->BindInput(name.c_str(),
+                             view(TreeLinearParents(tree_rows), {tree_rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32));
+        } else if (name == "committed_length")
           binding->BindInput(name.c_str(), view(f.idx.data() + 0, {1}, i32));
         else if (name == "sequence_length_minus_one")
           binding->BindInput(name.c_str(), view(f.idx.data() + 4, {1}, i32));
@@ -2147,12 +2143,11 @@ void Qwen4GraphEngine::FastAppend(std::span<const int32_t> tokens) {
       else if (name == "position_ids")
         binding->BindInput(name.c_str(), view(d_arange64_.data() + 8 * pos, {1, int64_t(m)}, i64));
       else if (name == kQwen4TreeParentIds)  // a linear run of a tree-capable target: every row is -2
-        {
-          const int64_t tree_rows = static_cast<int64_t>(m);
-          binding->BindInput(name.c_str(),
-                             view(TreeLinearParents(tree_rows), {tree_rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32));
-        }
-      else if (name == "logits_indices")
+      {
+        const int64_t tree_rows = static_cast<int64_t>(m);
+        binding->BindInput(name.c_str(),
+                           view(TreeLinearParents(tree_rows), {tree_rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32));
+      } else if (name == "logits_indices")
         binding->BindInput(name.c_str(), view(f.idx.data(), {1}, i64));
       else if (name == ple_name)
         binding->BindInput(name.c_str(), view(f.ples.data(), {1, int64_t(m), ple_width_}, bf16));
@@ -2329,12 +2324,11 @@ void Qwen4GraphEngine::FastHeadKvPrefill() {
         else if (name == "position_ids")
           binding->BindInput(name.c_str(), view(d_arange64_.data() + 8 * (1 + lo), {1, int64_t(m)}, i64));
         else if (name == kQwen4TreeParentIds)  // a linear run of a tree-capable target: every row is -2
-          {
-            const int64_t tree_rows = static_cast<int64_t>(m);
-            binding->BindInput(name.c_str(),
-                               view(TreeLinearParents(tree_rows), {tree_rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32));
-          }
-        else if (name == "hidden_states")
+        {
+          const int64_t tree_rows = static_cast<int64_t>(m);
+          binding->BindInput(name.c_str(),
+                             view(TreeLinearParents(tree_rows), {tree_rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32));
+        } else if (name == "hidden_states")
           binding->BindInput(name.c_str(), view(d_prompt_hidden_.data() + lo * row_bytes, {1, int64_t(m), hidden_width_}, bf16));
         else if (name == "committed_length")
           binding->BindInput(name.c_str(), view(f.idx.data(), {1}, i32));
@@ -2421,12 +2415,11 @@ void Qwen4GraphEngine::FastHeadKvPrefill() {
       else if (name == "position_ids")
         binding->BindInput(name.c_str(), view(d_arange64_.data() + 8 * (1 + lo), {1, int64_t(m)}, i64));
       else if (name == kQwen4TreeParentIds)  // a linear run of a tree-capable target: every row is -2
-        {
-          const int64_t tree_rows = static_cast<int64_t>(m);
-          binding->BindInput(name.c_str(),
-                             view(TreeLinearParents(tree_rows), {tree_rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32));
-        }
-      else if (name == "past_position_ids")
+      {
+        const int64_t tree_rows = static_cast<int64_t>(m);
+        binding->BindInput(name.c_str(),
+                           view(TreeLinearParents(tree_rows), {tree_rows}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32));
+      } else if (name == "past_position_ids")
         binding->BindInput(name.c_str(), view(f.scratch.data(), {1, 0}, i64));
       else if (name == "past_key_values.0.index_key")
         binding->BindInput(name.c_str(), view(f.scratch.data(), {1, 0, 128}, bf16));

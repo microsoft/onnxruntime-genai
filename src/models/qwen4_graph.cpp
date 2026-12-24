@@ -1653,10 +1653,10 @@ void Qwen4GraphEngine::Initialize(bool is_session_recreation) {
   if (PrefixCachingEnabled()) DescribeState();
   if (g_log.enabled)
     Log("qwen4_graph") << "engine ready: ple register " << ple_register_seconds << " s ("
-                       << (ple_staged_          ? "staged"
-                           : ple_->pinned_copy  ? "pinned copy"
-                           : ple_->device_copy  ? "device"
-                                                : "pinned")
+                       << (ple_staged_         ? "staged"
+                           : ple_->pinned_copy ? "pinned copy"
+                           : ple_->device_copy ? "device"
+                                               : "pinned")
                        << "), warmup " << warmup_seconds
                        << " s, mtp=" << mtp_enabled_ << " fold=" << fold_ << " fast_prefill=" << (fast_ != nullptr) << std::endl;
 }
