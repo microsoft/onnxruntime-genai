@@ -188,6 +188,14 @@ TEST(ReInitTests, SequentialModelLoads) {
 }
 
 #if USE_CUDA
+namespace Generators {
+
+struct OrtGlobalsTestAccess {
+  static auto& CudaShutdown(OrtGlobals& globals) { return globals.shutdown_cuda_interface_; }
+};
+
+}  // namespace Generators
+
 namespace {
 
 // The CUDA add-on owns one compute stream that every session shares, and the first session to name a GPU binds the
@@ -481,7 +489,7 @@ TEST_F(CudaAdjacentPluginTest, HardwareFilterExcludesGpuZeroBeforeStreamCreation
 }
 #endif
 
-TEST(ReInitTests, KeepsCudaAddOnMappedUntilTheAllocatorSessionIsReleased) {
+TEST(ReInitTests, ReleasesAllocatorSessionBeforeShuttingDownCudaStream) {
   if (CudaAddOnIsMapped()) GTEST_SKIP() << "The CUDA add-on is already pinned by another test";
   if (const std::string reason = CudaUnavailableReason(1); !reason.empty()) GTEST_SKIP() << reason;
   OgaHandle handle;
@@ -490,7 +498,8 @@ TEST(ReInitTests, KeepsCudaAddOnMappedUntilTheAllocatorSessionIsReleased) {
   ASSERT_TRUE(CudaAddOnIsMapped());
 
   // Use a real CPU session in the CUDA allocator slot so this exercises teardown without a plugin EP.
-  auto& entry = Generators::GetOrtGlobals()->device_allocators_[static_cast<int>(Generators::DeviceType::CUDA)];
+  auto& globals = *Generators::GetOrtGlobals();
+  auto& entry = globals.device_allocators_[static_cast<int>(Generators::DeviceType::CUDA)];
   {
     auto options = OrtSessionOptions::Create();
     const std::filesystem::path model_path{MODEL_PATH "hf-internal-testing/tiny-random-gpt2-fp32/past.onnx"};
@@ -506,10 +515,21 @@ TEST(ReInitTests, KeepsCudaAddOnMappedUntilTheAllocatorSessionIsReleased) {
   released_session = false;
   OrtApi test_api = *real_api;
   test_api.ReleaseSession = [](OrtSession* session) noexcept {
-    released_session = true;
     EXPECT_EQ(device_allocator->allocator_, nullptr);
     EXPECT_TRUE(CudaAddOnIsMapped());
     real_api->ReleaseSession(session);
+    released_session = true;
+  };
+  auto& shutdown = Generators::OrtGlobalsTestAccess::CudaShutdown(globals);
+  ASSERT_NE(shutdown, nullptr);
+  static void (*real_shutdown)();
+  static int shutdown_calls;
+  real_shutdown = shutdown;
+  shutdown_calls = 0;
+  shutdown = [] {
+    EXPECT_TRUE(released_session) << "The CUDA stream must outlive the allocator session";
+    ++shutdown_calls;
+    real_shutdown();
   };
   Ort::api = &test_api;
 
@@ -517,6 +537,7 @@ TEST(ReInitTests, KeepsCudaAddOnMappedUntilTheAllocatorSessionIsReleased) {
   Ort::api = real_api;
 
   EXPECT_TRUE(released_session);
+  EXPECT_EQ(shutdown_calls, 1);
 }
 
 // The CUDA add-on keeps its stream, its allocator pointer and its device interface in file-scope state. The qwen4 plane built

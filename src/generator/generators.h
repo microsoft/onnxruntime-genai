@@ -301,6 +301,8 @@ struct OrtGlobals {
   using CudaTeardownFn = void (*)();
   CudaTeardownFn release_cuda_interface_{};
   CudaTeardownFn shutdown_cuda_interface_{};
+
+  friend struct OrtGlobalsTestAccess;
 };
 
 std::unique_ptr<OrtGlobals>& GetOrtGlobals();
