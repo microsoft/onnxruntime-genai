@@ -709,7 +709,8 @@ def test_package_preflight_rejects_asymmetric_int4_lm_head(tmp_path) -> None:
         inspect_target_package(src)
 
 
-def test_saved_ubtree_matches_inline_embedding_reference_on_cuda(tmp_path) -> None:
+def _require_cuda_ubtree():
+    """Return onnxruntime, or skip unless its CUDA provider can execute an exported UBTree graph."""
     ort = pytest.importorskip("onnxruntime")
     if "CUDAExecutionProvider" not in ort.get_available_providers() or not torch.cuda.is_available():
         pytest.skip("CUDA is required to execute the exported UBTree graph.")
@@ -722,6 +723,36 @@ def test_saved_ubtree_matches_inline_embedding_reference_on_cuda(tmp_path) -> No
         for schema in ort.capi._pybind_state.get_all_operator_schema()
     ):
         pytest.skip("ONNX Runtime lacks PagedAttention support for attention_metadata and is_causal.")
+    return ort
+
+
+def _open_ubtree_session(ort, path: Path):
+    options = ort.SessionOptions()
+    options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    session = ort.InferenceSession(str(path), options, providers=["CUDAExecutionProvider"])
+    assert "CUDAExecutionProvider" in session.get_providers()
+    return session
+
+
+def _run_ubtree(ort, session, feeds: dict[str, np.ndarray], caches: dict) -> dict[str, np.ndarray]:
+    """Run one drafter step. ``caches`` holds the KV cache OrtValues, which the step updates in place."""
+    binding = session.io_binding()
+    for name, value in feeds.items():
+        binding.bind_cpu_input(name, value)
+    for name, value in caches.items():
+        binding.bind_ortvalue_input(name, value)
+    names = [output.name for output in session.get_outputs()]
+    for name in names:
+        if name.startswith("present."):
+            binding.bind_ortvalue_output(name, caches[name.replace("present.", "past_key_values.")])
+        else:
+            binding.bind_output(name, "cuda", 0)
+    session.run_with_iobinding(binding)
+    return dict(zip(names, binding.copy_outputs_to_cpu(), strict=True))
+
+
+def test_saved_ubtree_matches_inline_embedding_reference_on_cuda(tmp_path) -> None:
+    ort = _require_cuda_ubtree()
     draft_dir, target_dir, embed_w = _write_checkpoints(tmp_path, head_dim=16)
     src = tmp_path / "src"
     _write_target_package(src)
@@ -756,27 +787,16 @@ def test_saved_ubtree_matches_inline_embedding_reference_on_cuda(tmp_path) -> No
         builder.make_model()
         builder.adopt_target_tensors(str(src / "model.onnx"))
         builder.save_model(str(tmp_path))
-        options = ort.SessionOptions()
-        options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
-        session = ort.InferenceSession(str(tmp_path / builder.filename), options, providers=["CUDAExecutionProvider"])
-        assert "CUDAExecutionProvider" in session.get_providers()
-        inputs = {**feeds, "inputs_embeds": embed_w.to(torch.float16).numpy()[ids]} if exclude_embeds else feeds
-        binding = session.io_binding()
-        caches = {}
-        for name, value in inputs.items():
-            if name.startswith("past_key_values."):
-                caches[name] = ort.OrtValue.ortvalue_from_numpy(value, "cuda", 0)
-                binding.bind_ortvalue_input(name, caches[name])
-            else:
-                binding.bind_cpu_input(name, value)
-        names = [output.name for output in session.get_outputs()]
-        for name in names:
-            if name.startswith("present."):
-                binding.bind_ortvalue_output(name, caches[name.replace("present.", "past_key_values.")])
-            else:
-                binding.bind_output(name, "cuda", 0)
-        session.run_with_iobinding(binding)
-        return dict(zip(names, binding.copy_outputs_to_cpu(), strict=True))
+        session = _open_ubtree_session(ort, tmp_path / builder.filename)
+        inputs = dict(feeds)
+        if exclude_embeds:
+            inputs["inputs_embeds"] = embed_w.to(torch.float16).numpy()[ids]
+        caches = {
+            name: ort.OrtValue.ortvalue_from_numpy(inputs.pop(name), "cuda", 0)
+            for name in list(inputs)
+            if name.startswith("past_key_values.")
+        }
+        return _run_ubtree(ort, session, inputs, caches)
 
     expected = export_and_run(False)
     actual = export_and_run(True)
@@ -786,6 +806,176 @@ def test_saved_ubtree_matches_inline_embedding_reference_on_cuda(tmp_path) -> No
         assert np.isfinite(actual[name]).all()
         assert np.any(actual[name] != 0)
         np.testing.assert_array_equal(actual[name], expected[name])
+
+
+class _TorchUBTree:
+    """UBTree draft model in float32 PyTorch, written from the published model rather than from the ONNX builder.
+
+    A pre-norm Qwen3 block attends without a mask to a growing cache of projected target features and to itself. The
+    selector scores each (predecessor, successor) candidate pair as
+    ``exp(unary) * lm_head_logit(successor) + exp(correction) * sum_r pred_r * hidden_r * succ_r``.
+    """
+
+    def __init__(self, draft_dir: Path, target_dir: Path):
+        cfg = json.loads((draft_dir / "config.json").read_text(encoding="utf-8"))
+        self.w = {name: value.float() for name, value in st.load_file(str(draft_dir / "model.safetensors")).items()}
+        target = st.load_file(str(target_dir / "model.safetensors"))
+        self.embedding, self.lm_head = target["model.embed_tokens.weight"].float(), target["lm_head.weight"].float()
+        self.num_layers, self.num_heads = cfg["num_hidden_layers"], cfg["num_attention_heads"]
+        self.num_kv_heads, self.head_dim = cfg["num_key_value_heads"], cfg["head_dim"]
+        self.eps, self.top_k = cfg["rms_norm_eps"], cfg["ubtree_config"]["candidate_k"]
+        self.inv_freq = cfg["rope_theta"] ** (-torch.arange(0, self.head_dim, 2, dtype=torch.float64) / self.head_dim)
+        self.context = [None] * self.num_layers
+
+    def linear(self, name: str, x: torch.Tensor) -> torch.Tensor:
+        return torch.nn.functional.linear(x, self.w[f"{name}.weight"])
+
+    def norm(self, name: str, x: torch.Tensor) -> torch.Tensor:
+        return x / (x.square().mean(-1, keepdim=True) + self.eps).sqrt() * self.w[f"{name}.weight"]
+
+    def rotate(self, x: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+        angles = (positions[:, None].double() * self.inv_freq).float()[:, None]
+        low, high = x.chunk(2, dim=-1)
+        return torch.cat((low * angles.cos() - high * angles.sin(), high * angles.cos() + low * angles.sin()), dim=-1)
+
+    def attention(self, layer: int, block: torch.Tensor, context: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        prefix = f"layers.{layer}.self_attn"
+        past = 0 if self.context[layer] is None else self.context[layer][0].shape[0]
+        rows = torch.cat((context, block))
+        positions = past + torch.arange(rows.shape[0])
+        query = self.norm(f"{prefix}.q_norm", self.linear(f"{prefix}.q_proj", block).unflatten(-1, (-1, self.head_dim)))
+        query = self.rotate(query, positions[context.shape[0] :])
+        key = self.norm(f"{prefix}.k_norm", self.linear(f"{prefix}.k_proj", rows).unflatten(-1, (-1, self.head_dim)))
+        key = self.rotate(key, positions)
+        value = self.linear(f"{prefix}.v_proj", rows).unflatten(-1, (-1, self.head_dim))
+        if past:
+            key, value = (torch.cat(pair) for pair in zip(self.context[layer], (key, value), strict=True))
+        committed = past + context.shape[0]
+        self.context[layer] = (key[:committed], value[:committed])
+        groups = self.num_heads // self.num_kv_heads
+        output = torch.nn.functional.scaled_dot_product_attention(
+            query.transpose(0, 1), *(t.repeat_interleave(groups, dim=1).transpose(0, 1) for t in (key, value))
+        )
+        return self.linear(f"{prefix}.o_proj", output.transpose(0, 1).flatten(1)), key, value
+
+    def factors(self, role: str, tokens: torch.Tensor) -> torch.Tensor:
+        # The published model materializes these tables in the checkpoint's BF16, unlike the rest of this reference.
+        prefix = f"ubtree_selector.tied_token_factorizer.{role}_mlp"
+        project_in, project_out = (self.w[f"{prefix}.{end}_projection.weight"].bfloat16() for end in ("input", "output"))
+        hidden = torch.nn.functional.linear(self.embedding.bfloat16(), project_in)
+        return torch.nn.functional.linear(torch.nn.functional.silu(hidden), project_out)[tokens].float()
+
+    @torch.inference_mode()
+    def step(self, aux: torch.Tensor, block_ids: torch.Tensor) -> dict[str, torch.Tensor]:
+        context = self.norm("hidden_norm", self.linear("fc", aux))
+        x = self.embedding[block_ids]
+        outputs = {}
+        for i in range(self.num_layers):
+            attention, outputs[f"present.{i}.key"], outputs[f"present.{i}.value"] = self.attention(
+                i, self.norm(f"layers.{i}.input_layernorm", x), context
+            )
+            x = x + attention
+            h = self.norm(f"layers.{i}.post_attention_layernorm", x)
+            gate = torch.nn.functional.silu(self.linear(f"layers.{i}.mlp.gate_proj", h))
+            x = x + self.linear(f"layers.{i}.mlp.down_proj", gate * self.linear(f"layers.{i}.mlp.up_proj", h))
+        hidden = self.norm("norm", x)[1:]
+
+        unary, candidates = (hidden @ self.lm_head.T).topk(self.top_k)
+        predecessors = torch.cat((block_ids[:1].expand(1, self.top_k), candidates[:-1]))
+        correction = torch.einsum(
+            "dpr,dr,dsr->dps",
+            self.factors("predecessor", predecessors),
+            self.linear("ubtree_selector.hidden_projection", hidden),
+            self.factors("successor", candidates),
+        )
+        unary_scale, correction_scale = (
+            self.w[f"ubtree_selector.depth_conditioner.{name}_log_scale"].exp()[:, None, None]
+            for name in ("unary", "correction")
+        )
+        outputs["draft_candidate_ids"] = candidates[None]
+        outputs["draft_scores"] = (unary_scale * unary[:, None] + correction_scale * correction).log_softmax(-1)[None]
+        return outputs
+
+
+def test_saved_ubtree_matches_pytorch_reference_on_cuda(tmp_path) -> None:
+    ort = _require_cuda_ubtree()
+    draft_dir, target_dir, _ = _write_checkpoints(tmp_path, head_dim=16)
+
+    # Two layers, distinct norms and per-depth scales, an untied LM head, and weights that keep activations near one.
+    config = json.loads((draft_dir / "config.json").read_text(encoding="utf-8"))
+    config["num_hidden_layers"] = 2
+    (draft_dir / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    weights = st.load_file(str(draft_dir / "model.safetensors"))
+    weights.update({k.replace("layers.0.", "layers.1."): v for k, v in weights.items() if k.startswith("layers.0.")})
+    generator = torch.Generator().manual_seed(1)
+
+    def random_like(name: str, value: torch.Tensor) -> torch.Tensor:
+        noise = torch.randn(value.shape, generator=generator)
+        if value.ndim == 2:
+            return (noise / value.shape[1] ** 0.5).to(value.dtype)
+        return (0.3 * noise + (0.0 if name.endswith("log_scale") else 1.0)).to(value.dtype)
+
+    st.save_file({k: random_like(k, v) for k, v in weights.items()}, str(draft_dir / "model.safetensors"))
+    st.save_file(
+        {
+            name: torch.randn(VOCAB_SIZE, HIDDEN_SIZE, generator=generator).to(torch.bfloat16)
+            for name in ("model.embed_tokens.weight", "lm_head.weight")
+        },
+        str(target_dir / "model.safetensors"),
+    )
+
+    page = 16
+    builder = UBTreeBuilder(
+        str(draft_dir),
+        str(target_dir),
+        ir.DataType.FLOAT16,
+        paged_block_size=page,
+        max_position_embeddings=128,
+        compute_dtype=ir.DataType.FLOAT16,
+        exclude_embeds=False,
+    )
+    builder.make_model()
+    builder.save_model(str(tmp_path))
+    session = _open_ubtree_session(ort, tmp_path / builder.filename)
+    reference = _TorchUBTree(draft_dir, target_dir)
+
+    # Swapped physical pages; the second step reads the context that the first one cached, across the page boundary.
+    block_table = np.array([[1, 0]], dtype=np.int32)
+    caches = {
+        f"past_key_values.{i}.{kind}": ort.OrtValue.ortvalue_from_numpy(
+            np.zeros((2, page, reference.num_kv_heads, reference.head_dim), dtype=np.float16), "cuda", 0
+        )
+        for i in range(reference.num_layers)
+        for kind in ("key", "value")
+    }
+    block = config["block_size"]
+    past = 0
+    for context, anchor in ((14, 3), (5, 11)):
+        aux = torch.randn(context, 2 * HIDDEN_SIZE, generator=generator).to(torch.float16)
+        ids = torch.tensor([anchor] + [config["mask_token_id"]] * (block - 1))
+        rows = context + block
+        actual = _run_ubtree(
+            ort,
+            session,
+            {
+                "input_ids": ids.numpy(),
+                "aux_hidden_states": aux.numpy(),
+                "qkv_row_map": np.r_[block:rows, 0:block].astype(np.int32),
+                "block_row_index": np.arange(context, rows, dtype=np.int32),
+                "cumulative_sequence_lengths": np.array([0, rows], dtype=np.int32),
+                "past_sequence_lengths": np.array([past], dtype=np.int32),
+                "block_table": block_table,
+                "attention_metadata": np.array([rows, past + rows, past + rows], dtype=np.int32),
+            },
+            caches,
+        )
+        expected = {name: value.numpy() for name, value in reference.step(aux.float(), ids).items()}
+        np.testing.assert_array_equal(actual["draft_candidate_ids"], expected["draft_candidate_ids"])
+        np.testing.assert_allclose(actual["draft_scores"], expected["draft_scores"], atol=0.05, err_msg=f"past={past}")
+        for name in (f"present.{i}.{kind}" for i in range(reference.num_layers) for kind in ("key", "value")):
+            cached = actual[name][block_table[0]].reshape(-1, *actual[name].shape[2:])[: past + rows]
+            np.testing.assert_allclose(cached, expected[name], atol=0.01, err_msg=f"{name}, past={past}")
+        past += context
 
 
 @pytest.mark.parametrize("drafter_key", ["ubtree", "dflash2"])

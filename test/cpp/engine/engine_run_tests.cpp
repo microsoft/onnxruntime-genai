@@ -7409,6 +7409,74 @@ TEST_P(DraftTreeCompositeCommitTest, CommitsNonContiguousPagedKvAndFixedState) {
   EXPECT_TRUE(checked_replayed_inputs);
 }
 
+// Runs the target graph on packed tree and linear rows. Tree requests on both sides of a linear one make the
+// request-local parents differ from packed row indices.
+TEST(EngineDraftTreeExecutionTest, MixedTreeAndLinearRequestsMatchSequentialExecution) {
+  auto model = LoadSyntheticTreeModel();
+  constexpr size_t kTokens = 13;
+  const std::array<std::vector<int32_t>, 3> prompts{
+      std::vector<int32_t>{2, 3, 5, 7, 11}, std::vector<int32_t>{4, 9}, std::vector<int32_t>{13, 17, 19}};
+
+  // The sequential output, from the hash that synthetic-tree/generate_model.py evaluates over the whole prefix.
+  std::array<std::vector<int32_t>, 3> expected;
+  for (size_t i = 0; i < prompts.size(); ++i) {
+    int64_t hash = 0;
+    int64_t position = 0;
+    const auto append = [&](int64_t token) { hash += (token + 1) * (token + 3) * ++position; };
+    std::for_each(prompts[i].begin(), prompts[i].end(), append);
+    while (expected[i].size() < kTokens) {
+      expected[i].push_back(static_cast<int32_t>(2 + hash % 62));
+      append(expected[i].back());
+    }
+  }
+
+  auto engine = std::make_shared<Engine>(model);
+  ASSERT_GE(engine->MaxDraftTreeTokensPerStep(), 4u);
+  std::array<std::shared_ptr<Request>, 3> requests;
+  std::array<std::vector<int32_t>, 3> actual;
+  for (size_t i = 0; i < prompts.size(); ++i) {
+    requests[i] = CreateRequestWithPrompt(engine, prompts[i]);
+  }
+  const auto run = [&] {
+    std::array<EngineEvent, 16> events;
+    const size_t count = engine->Run(events);
+    ASSERT_GT(count, 0u);
+    for (size_t e = 0; e < count; ++e) {
+      ASSERT_EQ(events[e].flags, EngineEventFlagToken);
+      const auto index = std::find(requests.begin(), requests.end(), events[e].request) - requests.begin();
+      actual[index].push_back(events[e].token);
+    }
+  };
+  while (std::any_of(actual.begin(), actual.end(), [](const auto& tokens) { return tokens.empty(); })) {
+    ASSERT_NO_FATAL_FAILURE(run());
+  }
+
+  // Accept {0, 2, 4}: node 3 offers the right second token under the wrong parent.
+  const std::array<int32_t, 5> parents{-1, 0, 0, 1, 2};
+  const std::array<int32_t, 5> depths{0, 1, 1, 2, 2};
+  size_t tree_steps = 0;
+  while (actual[0].size() + 3 <= kTokens && actual[2].size() + 3 <= kTokens) {
+    for (const size_t i : {size_t{0}, size_t{2}}) {
+      const int32_t first = expected[i][actual[i].size()];
+      const int32_t second = expected[i][actual[i].size() + 1];
+      const int32_t wrong = first == 20 ? 21 : 20;
+      requests[i]->SetDraftTree(std::array<int32_t, 4>{wrong, first, second, second}, parents, depths);
+    }
+    const std::array<size_t, 3> before{actual[0].size(), actual[1].size(), actual[2].size()};
+    ASSERT_NO_FATAL_FAILURE(run());
+    EXPECT_EQ(actual[0].size(), before[0] + 3);
+    EXPECT_EQ(actual[1].size(), before[1] + 1);
+    EXPECT_EQ(actual[2].size(), before[2] + 3);
+    ++tree_steps;
+  }
+  EXPECT_GE(tree_steps, 3u);
+  EXPECT_EQ(engine->GetSpeculativeStats().draft_tokens_accepted, 4 * tree_steps);
+  for (size_t i = 0; i < prompts.size(); ++i) {
+    EXPECT_EQ(actual[i], std::vector<int32_t>(expected[i].begin(), expected[i].begin() + actual[i].size()))
+        << "request " << i;
+  }
+}
+
 TEST_F(EngineRunTest, Fp16TransactionShortcutMatchesFp32FallbackAcrossDraftOutcomes) {
   model_->config_->search.max_length = 64;
   model_->config_->model.eos_token_id = {0};
