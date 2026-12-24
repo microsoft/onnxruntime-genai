@@ -7,14 +7,17 @@
 #include "models/kv_mirror.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <limits>
+#include <random>
 
 namespace Generators {
 namespace {
 
 constexpr char kBufferMagic[8] = {'O', 'G', 'A', 'K', 'V', 'B', '0', '1'};
-constexpr uint32_t kBufferVersion = 3;
+constexpr uint32_t kBufferVersion = 4;
 constexpr size_t kPage = 4096;
 
 struct BufferHeader {
@@ -25,10 +28,37 @@ struct BufferHeader {
   uint64_t fingerprint;
   uint64_t exported_tokens;  // 0 until a prefill exported into the buffer
   uint64_t exported_logits;
+  uint64_t valid_tokens;
+  std::array<uint32_t, 4> storage_id;
 };
-static_assert(sizeof(BufferHeader) <= kPage);
+static_assert(sizeof(BufferHeader) == 72);
 
-size_t AlignPage(size_t n) { return (n + kPage - 1) / kPage * kPage; }
+// The serial distinguishes local allocations even on deterministic random_device
+// implementations. The other words separate independent producers across processes.
+std::array<uint32_t, 4> NewStorageId() {
+  static std::atomic<uint32_t> serial{1};
+  std::random_device rd;
+  return {rd(), rd(), rd(), serial.fetch_add(1, std::memory_order_relaxed)};
+}
+
+// Every offset must fit a pointer difference and every byte view an ORT int64 dimension.
+constexpr size_t kMaxBytes = std::numeric_limits<ptrdiff_t>::max();
+
+size_t NextPage(size_t offset, size_t bytes) {
+  if (bytes > kMaxBytes - offset || offset + bytes > kMaxBytes - (kPage - 1))
+    throw std::overflow_error("KvBuffer: allocation size overflow");
+  return (offset + bytes + kPage - 1) / kPage * kPage;
+}
+
+size_t TensorBytes(std::span<const int64_t> shape, ONNXTensorElementDataType type) {
+  size_t bytes = Ort::SizeOf(type);
+  for (auto dim : shape) {
+    if (dim <= 0 || static_cast<uint64_t>(dim) > kMaxBytes / bytes)
+      throw std::overflow_error("KvBuffer: invalid tensor dimension or byte size overflow");
+    bytes *= static_cast<size_t>(dim);
+  }
+  return bytes;
+}
 
 uint64_t Fnv(uint64_t hash, const void* data, size_t bytes) {
   const auto* p = static_cast<const uint8_t*>(data);
@@ -51,12 +81,6 @@ std::vector<int> LayerIndices(const Model& model, const std::string& name_templa
   return indices;
 }
 
-size_t Elements(const std::vector<int64_t>& shape) {
-  size_t n = 1;
-  for (auto d : shape) n *= static_cast<size_t>(d);
-  return n;
-}
-
 struct LayoutPlan {
   std::vector<KvBufferRegion> regions;
   size_t tokens_offset{};
@@ -67,16 +91,23 @@ struct LayoutPlan {
 };
 
 LayoutPlan MakePlan(const Model& model, size_t capacity) {
-  if (capacity == 0) throw std::runtime_error("KvBuffer: capacity must be positive");
+  if (capacity == 0 || capacity > std::numeric_limits<int32_t>::max())
+    throw std::runtime_error("KvBuffer: capacity must be a positive int32 token count");
+  const auto& device = *model.p_device_kvcache_;
+  if ((device.GetType() != DeviceType::CPU && device.GetType() != DeviceType::AMDGPU) ||
+      !device.SupportsOffsetTensorViews())
+    throw std::runtime_error("KvBuffer: requires CPU or AMDGPU with offset tensor views");
   const auto& decoder = model.config_->model.decoder;
   const auto& info = model.session_info_;
   LayoutPlan plan;
   size_t offset = kPage;  // BufferHeader
   const auto add = [&](std::string name, KvBufferRegion::Kind kind, std::vector<int64_t> shape) {
+    if (shape[0] > 1) throw std::runtime_error("KvBuffer: " + name + " requires batch size 1");
+    shape[0] = 1;
     const auto type = info.GetInputDataType(name);
-    const size_t bytes = Elements(shape) * Ort::SizeOf(type);
+    const size_t bytes = TensorBytes(shape, type);
     plan.regions.push_back({std::move(name), kind, type, std::move(shape), offset, bytes});
-    offset = AlignPage(offset + bytes);
+    offset = NextPage(offset, bytes);
   };
 
   for (int layer : LayerIndices(model, decoder.inputs.past_key_names)) {
@@ -90,7 +121,7 @@ LayoutPlan MakePlan(const Model& model, size_t capacity) {
         throw std::runtime_error("KvBuffer: " + name + " has a fixed length of " + std::to_string(shape[2]));
       const int64_t heads = shape[1] > 0 ? shape[1] : decoder.num_key_value_heads;
       const int64_t head_size = shape[3] > 0 ? shape[3] : decoder.head_size;
-      add(std::move(name), kind, {1, heads, static_cast<int64_t>(capacity), head_size});
+      add(std::move(name), kind, {shape[0], heads, static_cast<int64_t>(capacity), head_size});
     }
   }
   if (plan.regions.empty()) throw std::runtime_error("KvBuffer: the model has no KV cache inputs");
@@ -105,9 +136,6 @@ LayoutPlan MakePlan(const Model& model, size_t capacity) {
         throw std::runtime_error("KvBuffer: windowed state (" + name + ") is not supported");
       if (shape.size() != rank)
         throw std::runtime_error("KvBuffer: " + name + " has an unexpected rank " + std::to_string(shape.size()));
-      if (shape[0] <= 0) shape[0] = 1;
-      if (std::any_of(shape.begin(), shape.end(), [](int64_t d) { return d <= 0; }))
-        throw std::runtime_error("KvBuffer: " + name + " has a dynamic dimension other than the batch");
       add(std::move(name), KvBufferRegion::Kind::State, std::move(shape));
     };
     for (int layer : LayerIndices(model, decoder.inputs.past_recurrent_names)) {
@@ -116,10 +144,12 @@ LayoutPlan MakePlan(const Model& model, size_t capacity) {
     }
   }
 
+  const int64_t tokens[] = {static_cast<int64_t>(capacity)};
+  const int64_t logits[] = {model.config_->model.vocab_size};
   plan.tokens_offset = offset;
-  plan.logits_offset = AlignPage(offset + capacity * sizeof(int32_t));
-  plan.logits_capacity = static_cast<size_t>(model.config_->model.vocab_size);
-  plan.bytes = AlignPage(plan.logits_offset + plan.logits_capacity * sizeof(float));
+  plan.logits_offset = NextPage(offset, TensorBytes(tokens, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32));
+  plan.bytes = NextPage(plan.logits_offset, TensorBytes(logits, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT));
+  plan.logits_capacity = static_cast<size_t>(logits[0]);
 
   uint64_t hash = 1469598103934665603ULL;
   hash = Fnv(hash, model.config_->model.type.data(), model.config_->model.type.size());
@@ -156,16 +186,30 @@ void ForEachRowOffset(const KvMirrorRange& range, Fn&& copy) {
 
 }  // namespace
 
+KvMirrorSource::KvMirrorSource(const std::string& name, OrtValue* value, KvBufferRegion::Kind kind)
+    : name{name}, value{value}, kind{kind} {
+  const auto info = value->GetTensorTypeAndShapeInfo();
+  type = info->GetElementType();
+  shape = info->GetShape();
+  row_bytes = TensorBytes(shape, type);
+  if (kind != KvBufferRegion::Kind::State) {
+    if (shape.size() != 4 || shape[0] != 1)
+      throw std::runtime_error("KV handoff buffers need batch size 1 and rank-4 KV tensors.");
+    row_bytes /= static_cast<size_t>(shape[1]) * static_cast<size_t>(shape[2]);
+  }
+}
+
 size_t KvBuffer::Size(const Model& model, size_t capacity) { return MakePlan(model, capacity).bytes; }
 
 KvBuffer::KvBuffer(std::shared_ptr<const Model> model, size_t capacity)
     : model_{std::move(model)}, capacity_{capacity} {
   Plan();
+  storage_id_ = NewStorageId();
   allocator_ = &HostAccessibleAllocator(*model_);
   host_ = static_cast<uint8_t*>(allocator_->Alloc(bytes_));
   if (!host_) throw std::runtime_error("KvBuffer: could not allocate " + std::to_string(bytes_) + " bytes");
   device_ = host_;  // hipHostMalloc'd mapped memory has the same address on the GPU
-  InitHeader();
+  SetExported({});
 }
 
 KvBuffer::KvBuffer(std::shared_ptr<const Model> model, size_t capacity, void* host, void* device, size_t bytes)
@@ -177,13 +221,16 @@ KvBuffer::KvBuffer(std::shared_ptr<const Model> model, size_t capacity, void* ho
                              std::to_string(bytes_));
   host_ = static_cast<uint8_t*>(host);
   device_ = static_cast<uint8_t*>(device ? device : host);
-  BufferHeader header;
-  std::memcpy(&header, host_, sizeof(header));
-  if (std::memcmp(header.magic, kBufferMagic, sizeof(kBufferMagic)) == 0) {
-    if (header.version != kBufferVersion || header.fingerprint != fingerprint_ || header.capacity != capacity_)
-      throw std::runtime_error("KvBuffer: the memory holds a buffer made for a different model or capacity");
+  if (reinterpret_cast<uintptr_t>(host_) % 8 || reinterpret_cast<uintptr_t>(device_) % 8)
+    throw std::runtime_error("KvBuffer: host and device addresses must be 8-byte aligned");
+  if (KvDevice(*model_).GetType() == DeviceType::CPU && device_ != host_)
+    throw std::runtime_error("KvBuffer: CPU buffers require the same host and device address");
+  if (std::all_of(host_, host_ + sizeof(BufferHeader), [](uint8_t byte) { return byte == 0; })) {
+    storage_id_ = NewStorageId();
+    SetExported({});
   } else {
-    InitHeader();
+    std::memcpy(&storage_id_, host_ + offsetof(BufferHeader, storage_id), sizeof(storage_id_));
+    ReadExport();  // Validate an existing mapping without overwriting it.
   }
 }
 
@@ -202,23 +249,41 @@ void KvBuffer::Plan() {
   memory_info_ = &HostAccessibleAllocator(*model_).GetInfo();
 }
 
-void KvBuffer::InitHeader() {
+KvBuffer::Export KvBuffer::ReadExport() const {
+  // Snapshot once per operation. This neither synchronizes processes nor protects the payload:
+  // the caller must hold exclusive access to the mapping for the entire handoff.
+  BufferHeader header;
+  std::memcpy(&header, host_, sizeof(header));
+  if (std::memcmp(header.magic, kBufferMagic, sizeof(kBufferMagic)) != 0 || header.version != kBufferVersion ||
+      header.reserved != 0 || header.fingerprint != fingerprint_ || header.capacity != capacity_ ||
+      header.storage_id != storage_id_ || header.storage_id == std::array<uint32_t, 4>{})
+    throw std::runtime_error("KvBuffer: invalid header or incompatible model or capacity");
+  if (header.exported_tokens > capacity_ || header.valid_tokens > header.exported_tokens ||
+      header.exported_logits != (header.exported_tokens ? logits_capacity_ : 0))
+    throw std::runtime_error("KvBuffer: invalid exported token or logit count");
+  return {static_cast<size_t>(header.exported_tokens), static_cast<size_t>(header.valid_tokens)};
+}
+
+bool KvBuffer::SameStorage(const KvBuffer& other) const {
+  return storage_id_ == other.storage_id_;
+}
+
+void KvBuffer::BeginWrite(size_t first_row) {
+  // Appending beyond a saved prefix is safe. Replacing any part of it invalidates the export.
+  if (ReadExport().tokens > first_row) SetExported({});
+}
+
+void KvBuffer::SetExported(Export request) {
   BufferHeader header{};
   std::memcpy(header.magic, kBufferMagic, sizeof(kBufferMagic));
   header.version = kBufferVersion;
   header.capacity = capacity_;
   header.fingerprint = fingerprint_;
+  header.exported_tokens = request.tokens;
+  header.exported_logits = request.tokens ? logits_capacity_ : 0;
+  header.valid_tokens = request.valid_tokens;
+  header.storage_id = storage_id_;
   std::memcpy(host_, &header, sizeof(header));
-}
-
-size_t KvBuffer::ExportedTokens() const { return reinterpret_cast<const BufferHeader*>(host_)->exported_tokens; }
-
-size_t KvBuffer::ExportedLogits() const { return reinterpret_cast<const BufferHeader*>(host_)->exported_logits; }
-
-void KvBuffer::SetExported(size_t tokens, size_t logits) {
-  auto* header = reinterpret_cast<BufferHeader*>(host_);
-  header->exported_tokens = tokens;
-  header->exported_logits = logits;
 }
 
 const KvBufferRegion& KvBuffer::Region(const std::string& name) const {
@@ -245,48 +310,58 @@ KvMirrorRange KvMirrorRangeFor(const KvMirrorSource& source, size_t capacity, si
   const uint64_t rb = source.row_bytes;
   if (source.kind == KvBufferRegion::Kind::State) return {0, 0, rb, 1, rb, rb};
   if (end <= start) return {};
+  const auto heads = static_cast<size_t>(source.shape[1]);
+  const auto rows = static_cast<size_t>(source.shape[2]);
+  if (end > rows || end > capacity)
+    throw std::runtime_error("KvBuffer: copy exceeds the tensor or buffer capacity");
   // [1, heads, rows, head_size]: the window of every head, one strided copy.
-  return {start * rb, start * rb, (end - start) * rb, source.heads, source.capacity * rb, capacity * rb};
+  return {start * rb, start * rb, (end - start) * rb, heads, rows * rb, capacity * rb};
 }
 
 void CopyKvRows(KvBuffer& buffer, const std::vector<KvMirrorSource>& sources, size_t length,
-                KvCopyDirection direction) {
-  auto& device = KvDevice(buffer.GetModel());
-  const bool host_accessible = device.GetType() == DeviceType::CPU || device.IsHostAccessible();
+                KvCopyDirection direction, bool in_place) {
+  const bool cpu = KvDevice(buffer.GetModel()).GetType() == DeviceType::CPU;
+  const auto& cpu_info = buffer.GetModel().allocator_cpu_.GetInfo();
   const bool to_buffer = direction == KvCopyDirection::ToBuffer;
   for (const auto& source : sources) {
+    // Aliased mappings need not have matching addresses. State tensors are always private.
+    if (in_place && source.kind != KvBufferRegion::Kind::State) continue;
     auto* tensor = static_cast<uint8_t*>(source.value->GetTensorMutableRawData());
     const auto& region = buffer.Region(source.name);
-    if (tensor == buffer.Device() + region.offset) continue;  // The generator's cache is this region
     const auto range = KvMirrorRangeFor(source, buffer.Capacity(), 0, length);
     ForEachRowOffset(range, [&](size_t tensor_offset, size_t buffer_offset) {
-      auto* tensor_row = tensor + tensor_offset;
       auto* buffer_row = buffer.Host() + region.offset + buffer_offset;
-      const auto* src = to_buffer ? tensor_row : buffer_row;
-      auto* dst = to_buffer ? buffer_row : tensor_row;
-      if (host_accessible) {
-        std::memcpy(dst, src, range.width);
-      } else if (to_buffer) {
-        device.CopyDeviceToHost(dst, src, range.width);
-      } else {
-        device.CopyHostToDevice(dst, src, range.width);
+      auto* tensor_row = tensor + tensor_offset;
+      if (cpu) {
+        std::memcpy(to_buffer ? buffer_row : tensor_row, to_buffer ? tensor_row : buffer_row, range.width);
+        return;
       }
+      // MakePlan requires offset views. Preserve the tensor's own device and memory type.
+      const int64_t shape[] = {static_cast<int64_t>(range.width)};
+      auto view = OrtValue::CreateTensor(source.value->GetTensorMemoryInfo(), tensor_row, range.width, shape,
+                                         ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8);
+      auto host = OrtValue::CreateTensor(cpu_info, buffer_row, range.width, shape, ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8);
+      if (to_buffer)
+        GetOrtEnv().CopyTensors({view.get()}, {host.get()});
+      else
+        GetOrtEnv().CopyTensors({host.get()}, {view.get()});
     });
   }
 }
 
-void KvBuffer::ValidateSources(const std::vector<KvMirrorSource>& sources) const {
+void KvBuffer::ValidateSources(const std::vector<KvMirrorSource>& sources, size_t length) const {
   if (sources.size() != regions_.size())
     throw std::runtime_error("KvBuffer: the generator's cache and state tensors do not match the buffer layout");
-  for (const auto& source : sources) {
-    const auto& region = Region(source.name);
-    bool match = region.kind == source.kind;
-    if (match && region.kind == KvBufferRegion::Kind::State) {
-      match = region.bytes == source.row_bytes;
+  for (size_t i = 0; i < sources.size(); ++i) {
+    const auto& source = sources[i];
+    const auto& region = regions_[i];
+    bool match = region.name == source.name && region.kind == source.kind && region.type == source.type;
+    if (match && source.kind == KvBufferRegion::Kind::State) {
+      match = region.shape == source.shape;
     } else if (match) {
-      const size_t region_heads = static_cast<size_t>(region.shape[1]);
-      match = region_heads != 0 && region_heads == source.heads &&
-              region.bytes / static_cast<size_t>(region.shape[2]) / region_heads == source.row_bytes;
+      // Only the sequence dimension may differ between a private cache and the buffer.
+      match = region.shape[1] == source.shape[1] && region.shape[3] == source.shape[3] &&
+              length <= static_cast<size_t>(source.shape[2]) && length <= capacity_;
     }
     if (!match) throw std::runtime_error("KvBuffer: " + source.name + " does not match the buffer layout");
   }
@@ -294,7 +369,7 @@ void KvBuffer::ValidateSources(const std::vector<KvMirrorSource>& sources) const
 
 KvMirror::KvMirror(State& state, std::shared_ptr<KvBuffer> buffer, std::vector<KvMirrorSource> sources)
     : state_{state}, buffer_{std::move(buffer)}, sources_{std::move(sources)} {
-  buffer_->ValidateSources(sources_);
+  buffer_->ValidateSources(sources_, 0);
   table_.assign((sizeof(KvMirrorTableHeader) + sources_.size() * sizeof(KvMirrorEntry)) / sizeof(uint64_t), 0);
   auto* header = Header();
   header->magic = kKvMirrorMagic;
@@ -312,18 +387,11 @@ KvMirror::KvMirror(State& state, std::shared_ptr<KvBuffer> buffer, std::vector<K
     char hex[32];
     snprintf(hex, sizeof(hex), "%llx", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(table_.data())));
     state_.SetRunOption("hipdnn_ep.kv_mirror", hex);
-  } else if (type != DeviceType::CPU) {
-    throw std::runtime_error("SetKvMirror is supported on the AMDGPU and CPU providers, not " + to_string(type));
   }
 }
 
-KvMirror::~KvMirror() {
-  if (ep_copies_) {
-    try {
-      state_.SetRunOption("hipdnn_ep.kv_mirror", "0");
-    } catch (...) {
-    }
-  }
+void KvMirror::Detach() {
+  if (ep_copies_) state_.SetRunOption("hipdnn_ep.kv_mirror", "0");
 }
 
 void KvMirror::BeforeRun(size_t start, size_t end) {
@@ -336,8 +404,7 @@ void KvMirror::BeforeRun(size_t start, size_t end) {
   if (copy_state) {
     // RecurrentState can swap the past and present tensors on each forward pass.
     auto current = state_.GetKvHandoff().CollectSources();
-    if (current.size() != sources_.size())
-      throw std::runtime_error("KV mirror: the generator's cache and state tensors changed");
+    buffer_->ValidateSources(current, end);
     sources_ = std::move(current);
   }
   for (size_t i = 0; i < sources_.size(); ++i) {
@@ -353,6 +420,7 @@ void KvMirror::BeforeRun(size_t start, size_t end) {
     }
     entry.range = KvMirrorRangeFor(source, capacity, start, end);
   }
+  buffer_->BeginWrite();
   covered_ = std::min(covered_, start);  // Rows from `start` on are rewritten
   run_start_ = start;
   run_end_ = end;

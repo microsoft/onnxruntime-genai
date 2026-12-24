@@ -161,6 +161,10 @@ namespace {
 OgaResult* OgaGenerator_GetInputOutput(const OgaGenerator* oga_generator, const char* name, bool is_input, OgaTensor** out) {
   OGA_TRY
   auto& generator = *reinterpret_cast<const Generators::Generator*>(oga_generator);
+  if (generator.model_io_stale_)
+    throw std::runtime_error(
+        "Model inputs and outputs are unavailable after KV import until the next model run. "
+        "Use GetLogits for the imported logits.");
   auto* ortvalue = is_input ? generator.state_->GetInput(name) : generator.state_->GetOutput(name);
   if (ortvalue == nullptr)
     throw std::runtime_error(std::string("Generator ") + (is_input ? "input '" : "output '") + name + "' was not found.");
@@ -774,6 +778,7 @@ bool OGA_API_CALL OgaGenerator_IsSessionTerminated(const OgaGenerator* generator
 
 OgaResult* OGA_API_CALL OgaGenerator_SetModelInput(OgaGenerator* generator, const char* name, OgaTensor* tensor) {
   OGA_TRY
+  generator->state_->RejectIfKvHandoffActive("extra model inputs");
   generator->extra_inputs_.push_back({std::string{name}, tensor->shared_from_this()});
   return nullptr;
   OGA_CATCH
@@ -849,6 +854,9 @@ OgaResult* OGA_API_CALL OgaGenerator_RewindTo(OgaGenerator* generator, size_t ne
 
 OgaResult* OGA_API_CALL OgaModel_GetKvBufferSize(const OgaModel* model, size_t capacity, size_t* out) {
   OGA_TRY
+  if (!out) throw std::invalid_argument("out must not be null");
+  *out = 0;
+  if (!model) throw std::invalid_argument("model must not be null");
   *out = Generators::KvBuffer::Size(*model, capacity);
   return nullptr;
   OGA_CATCH
@@ -856,6 +864,9 @@ OgaResult* OGA_API_CALL OgaModel_GetKvBufferSize(const OgaModel* model, size_t c
 
 OgaResult* OGA_API_CALL OgaCreateKvBuffer(const OgaModel* model, size_t capacity, OgaKvBuffer** out) {
   OGA_TRY
+  if (!out) throw std::invalid_argument("out must not be null");
+  *out = nullptr;
+  if (!model) throw std::invalid_argument("model must not be null");
   auto buffer = std::make_shared<Generators::KvBuffer>(model->shared_from_this(), capacity);
   *out = ReturnShared<OgaKvBuffer>(buffer);
   return nullptr;
@@ -865,6 +876,9 @@ OgaResult* OGA_API_CALL OgaCreateKvBuffer(const OgaModel* model, size_t capacity
 OgaResult* OGA_API_CALL OgaCreateKvBufferFromMemory(const OgaModel* model, size_t capacity, void* host_ptr,
                                                     void* device_ptr, size_t bytes, OgaKvBuffer** out) {
   OGA_TRY
+  if (!out) throw std::invalid_argument("out must not be null");
+  *out = nullptr;
+  if (!model) throw std::invalid_argument("model must not be null");
   auto buffer =
       std::make_shared<Generators::KvBuffer>(model->shared_from_this(), capacity, host_ptr, device_ptr, bytes);
   *out = ReturnShared<OgaKvBuffer>(buffer);
@@ -874,6 +888,7 @@ OgaResult* OGA_API_CALL OgaCreateKvBufferFromMemory(const OgaModel* model, size_
 
 OgaResult* OGA_API_CALL OgaGeneratorParams_SetKvBuffer(OgaGeneratorParams* params, OgaKvBuffer* buffer) {
   OGA_TRY
+  if (!params) throw std::invalid_argument("params must not be null");
   params->kv_buffer = buffer ? buffer->shared_from_this() : nullptr;
   return nullptr;
   OGA_CATCH
@@ -881,6 +896,7 @@ OgaResult* OGA_API_CALL OgaGeneratorParams_SetKvBuffer(OgaGeneratorParams* param
 
 OgaResult* OGA_API_CALL OgaGenerator_SetKvMirror(OgaGenerator* generator, OgaKvBuffer* buffer) {
   OGA_TRY
+  if (!generator) throw std::invalid_argument("generator must not be null");
   generator->SetKvMirror(buffer ? buffer->shared_from_this() : nullptr);
   return nullptr;
   OGA_CATCH
@@ -888,6 +904,7 @@ OgaResult* OGA_API_CALL OgaGenerator_SetKvMirror(OgaGenerator* generator, OgaKvB
 
 OgaResult* OGA_API_CALL OgaGenerator_ExportStateToKvBuffer(OgaGenerator* generator, OgaKvBuffer* buffer) {
   OGA_TRY
+  if (!generator || !buffer) throw std::invalid_argument("generator and buffer must not be null");
   generator->ExportStateToKvBuffer(*buffer);
   return nullptr;
   OGA_CATCH
@@ -895,6 +912,7 @@ OgaResult* OGA_API_CALL OgaGenerator_ExportStateToKvBuffer(OgaGenerator* generat
 
 OgaResult* OGA_API_CALL OgaGenerator_ImportStateFromKvBuffer(OgaGenerator* generator, OgaKvBuffer* buffer) {
   OGA_TRY
+  if (!generator || !buffer) throw std::invalid_argument("generator and buffer must not be null");
   generator->ImportStateFromKvBuffer(*buffer);
   return nullptr;
   OGA_CATCH

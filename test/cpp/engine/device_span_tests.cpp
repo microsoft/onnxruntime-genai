@@ -62,8 +62,9 @@ TEST(DeviceInterfaceVersionTest, IsPastTheQwen38GraphMaxBatchSizeConfigLayout) {
 }
 
 TEST(DeviceInterfaceVersionTest, KvHandoffBackportHasDistinctLayout) {
-  EXPECT_NE(kDeviceInterfaceVersion, 22u);  // Unpatched v0.20.0
-  EXPECT_NE(kDeviceInterfaceVersion, 34u);  // KV handoff on main
+  constexpr uint32_t kBackportTag = 0x80000000u;
+  EXPECT_NE(kDeviceInterfaceVersion & kBackportTag, 0u);   // Stock release and main are untagged.
+  EXPECT_GT(kDeviceInterfaceVersion, kBackportTag | 22u);  // First handoff backport.
 }
 
 TEST(DeviceSpanTest, RangeUploadForwardsTheByteRangeOfTheSubspan) {

@@ -678,6 +678,12 @@ Generator::Generator(const Model& model, const GeneratorParams& params)
   InitializePhi3RopeThreshold(params);
   InitializeSamplingMethod(params);
   strategy_ = MakeDecodingStrategy(*this);
+  if (params.kv_buffer) {
+    ValidateKvHandoff(*params.kv_buffer, "SetKvBuffer");
+    if (static_cast<size_t>(params.search.max_length) != params.kv_buffer->Capacity())
+      throw std::runtime_error("SetKvBuffer: max_length must equal the buffer capacity");
+    params.kv_buffer->ValidateSources(state_->GetKvHandoff().CollectSources(), params.search.max_length);
+  }
   LogGeneratorCreate(params);
 }
 
@@ -927,6 +933,7 @@ void Generator::SetInputs(const NamedTensors& named_tensors) {
       input_ids = cpu_span<int32_t>(tensor->ort_tensor_->GetTensorMutableData<int32_t>(),
                                     tensor->ort_tensor_->GetTensorTypeAndShapeInfo()->GetElementCount());
     } else {
+      state_->RejectIfKvHandoffActive("extra model inputs");
       // If the nominal name is found in the map, use the graph name.
       // Else, use the nominal name as the graph name.
       [[maybe_unused]] const auto [graph_name, found] = model_->config_->GetGraphName(name);
@@ -1010,6 +1017,7 @@ DeviceSpan<float> Generator::RunWithRopeCache(DeviceSpan<int32_t> next_tokens) {
 
   auto logits = replay ? static_cast<DecoderOnly_State&>(*state_).Run(length, next_tokens, search_->GetNextIndices(), true)
                        : state_->Run(length, next_tokens, search_->GetNextIndices());
+  model_io_stale_ = false;
   rope_cache_length_ = length;
   return logits;
 }
@@ -1204,6 +1212,7 @@ void Generator::CropToAccepted(size_t new_length, size_t recurrent_position) {
 
 void Generator::SetHiddenStates(std::shared_ptr<Tensor> hidden_states) {
   ThrowErrorIfSessionTerminated(state_->session_terminated_);
+  if (hidden_states) state_->RejectIfKvHandoffActive("hidden_states inputs");
   hidden_states_input_ = std::move(hidden_states);  // keep alive until the feeder copies it
   state_->SetHiddenStates(hidden_states_input_ ? hidden_states_input_->GetOrtTensor() : nullptr);
 }

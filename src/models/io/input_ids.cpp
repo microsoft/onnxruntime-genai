@@ -2,8 +2,6 @@
 #include "models/model.h"
 #include "models/io/input_ids.h"
 
-#include <algorithm>
-
 namespace Generators {
 
 DefaultInputIDs::DefaultInputIDs(State& state)
@@ -49,24 +47,36 @@ void DefaultInputIDs::Add() {
   }
 }
 
-static int32_t UnpaddedSequenceLength(std::span<const int32_t> tokens, int32_t pad_token_id) {
-  return static_cast<int32_t>(std::find(tokens.begin(), tokens.end(), pad_token_id) - tokens.begin());
+size_t DefaultInputIDs::ValidTokenCount(size_t token_count) const {
+  if (!current_sequence_length_) return token_count;
+  const auto length = *current_sequence_length_->GetTensorData<int32_t>();
+  if (length < 0 || static_cast<size_t>(length) > token_count)
+    throw std::runtime_error("KV handoff: invalid current_sequence_length");
+  return static_cast<size_t>(length);
 }
 
-void DefaultInputIDs::RestoreSequenceLengths(DeviceSpan<int32_t> tokens) {
-  if (!current_sequence_length_ || !past_sequence_length_) return;
-  const auto length = UnpaddedSequenceLength(tokens.CopyDeviceToCpu(), model_.config_->model.pad_token_id);
+void DefaultInputIDs::RestoreSequenceLengths(size_t valid_tokens) {
+  if (!current_sequence_length_) return;
+  const auto length = static_cast<int32_t>(valid_tokens);
   *current_sequence_length_->GetTensorMutableData<int32_t>() = length;
   *past_sequence_length_->GetTensorMutableData<int32_t>() = length - 1;
 }
 
 void DefaultInputIDs::Update(DeviceSpan<int32_t> new_tokens) {
+  const auto get_unpadded_sequence_length = [](std::span<const int32_t> input_ids, int32_t pad_token_id) {
+    for (int32_t i = 0; i < input_ids.size(); i++) {
+      if (input_ids[i] == pad_token_id)
+        return i;
+    }
+    return static_cast<int32_t>(input_ids.size());
+  };
+
   if (current_sequence_length_ && past_sequence_length_) {
     auto new_tokens_cpu = new_tokens.CopyDeviceToCpu();
     if (state_.params_->BatchBeamSize() != 1) {
       throw std::runtime_error("Batch size must be 1 for current_sequence_length and past_sequence_length inputs");
     }
-    auto new_sequence_length = UnpaddedSequenceLength(new_tokens_cpu, model_.config_->model.pad_token_id);
+    auto new_sequence_length = get_unpadded_sequence_length(new_tokens_cpu, model_.config_->model.pad_token_id);
     *current_sequence_length_->GetTensorMutableData<int32_t>() += new_sequence_length;
     *past_sequence_length_->GetTensorMutableData<int32_t>() += new_sequence_length;
   }

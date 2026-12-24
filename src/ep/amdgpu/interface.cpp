@@ -299,15 +299,6 @@ struct InterfaceImpl : DeviceInterface {
     return std::make_shared<GpuMemory>(p, size, ort_allocator_, ort_memory_info_);
   }
 
-  // KV handoff passes an address inside a hip-ep allocation. Wrap just that row for ORT.
-  void CopyDeviceToHost(void* host, const void* device, size_t bytes) override {
-    CopyBytes(host, device, bytes, /*to_device=*/false);
-  }
-
-  void CopyHostToDevice(void* device, const void* host, size_t bytes) override {
-    CopyBytes(device, host, bytes, /*to_device=*/true);
-  }
-
   std::unique_ptr<Search> CreateGreedy(const GeneratorParams& params) override {
     return GetDeviceInterface(DeviceType::CPU)->CreateGreedy(params);
   }
@@ -327,20 +318,6 @@ struct InterfaceImpl : DeviceInterface {
   void Synchronize() override {}
 
  private:
-  void CopyBytes(void* dst, const void* src, size_t bytes, bool to_device) {
-    if (!ort_memory_info_)
-      throw std::runtime_error("AMDGPU allocator not initialized");
-    if (bytes == 0) return;
-    const int64_t shape[] = {static_cast<int64_t>(bytes)};
-    auto cpu_mem_info = OrtMemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeDefault);
-    const auto& src_info = to_device ? *cpu_mem_info : *ort_memory_info_;
-    const auto& dst_info = to_device ? *ort_memory_info_ : *cpu_mem_info;
-    auto src_tensor = OrtValue::CreateTensor(src_info, const_cast<void*>(src), bytes, shape,
-                                             ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8);
-    auto dst_tensor = OrtValue::CreateTensor(dst_info, dst, bytes, shape, ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8);
-    GetOrtEnv().CopyTensors({src_tensor.get()}, {dst_tensor.get()});
-  }
-
   Ort::Allocator* ort_allocator_{};
   const OrtMemoryInfo* ort_memory_info_{};
   // Host-accessible allocator, set by InitDeviceAllocators when the EP advertises one.

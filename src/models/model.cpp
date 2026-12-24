@@ -729,17 +729,23 @@ std::vector<KvMirrorSource> KvHandoff::CollectSources() const {
   return sources;
 }
 
-void KvHandoff::PrepareImport(DeviceSpan<int32_t> tokens) const {
+void KvHandoff::PrepareImport(DeviceSpan<int32_t> tokens, size_t valid_tokens) const {
   const int length = static_cast<int>(tokens.size());
   if (recurrent) recurrent->InvalidateSnapshot();
   cache.RewindTo(tokens.size());  // Full-length shared cache: set logical length, leave rows intact.
-  if (input_ids) input_ids->RestoreSequenceLengths(tokens);
+  if (input_ids) input_ids->RestoreSequenceLengths(valid_tokens);
   positions.RewindTo(0);
   positions.Update(tokens, length, length);
 }
 
+void State::RejectIfKvHandoffActive(const char* feature) {
+  if (kv_buffer_ || GetKvMirror())
+    throw std::runtime_error(std::string("KV handoff does not support ") + feature);
+}
+
 void State::SetKvMirror(std::shared_ptr<KvBuffer> buffer) {
-  // Destroy the old mirror before the new one publishes its table in the same run option.
+  // Keep the table alive if clearing its run option fails.
+  if (kv_mirror_) kv_mirror_->Detach();
   kv_mirror_.reset();
   if (!buffer) return;
   kv_mirror_ = std::make_unique<KvMirror>(*this, std::move(buffer), GetKvHandoff().CollectSources());
@@ -822,6 +828,7 @@ void State::ClearIO() {
 }
 
 void State::SetActiveAdapter(Adapters* adapters, const std::string& adapter_name) {
+  RejectIfKvHandoffActive("LoRA adapters");
   if (!adapters_) {
     adapters_ = adapters->shared_from_this();
   } else if (adapters_.get() != adapters) {

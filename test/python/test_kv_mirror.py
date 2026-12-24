@@ -8,8 +8,14 @@ KV row or stale state can change the output even when the first token matches.
 Run `pytest test_kv_mirror.py` on CPU or set OGA_TEST_KV_MIRROR_PROVIDER=AMDGPU.
 """
 
+import ctypes
 import json
+import mmap
 import os
+import struct
+import sys
+import tempfile
+from pathlib import Path
 
 import numpy as np
 import onnxruntime_genai as og
@@ -28,7 +34,7 @@ CAPACITY = 64
 CHUNK = 4
 
 
-def _build_model(path, present_length="max_seq"):
+def _build_model(path, present_length="max_seq", kv_heads=KV_HEADS):
     rng = np.random.default_rng(0)
 
     def weight(name, *shape):
@@ -40,8 +46,8 @@ def _build_model(path, present_length="max_seq"):
     inits = [
         weight("embed", VOCAB, HIDDEN),
         weight("wq", HIDDEN, HEADS * HEAD_SIZE),
-        weight("wk", HIDDEN, KV_HEADS * HEAD_SIZE),
-        weight("wv", HIDDEN, KV_HEADS * HEAD_SIZE),
+        weight("wk", HIDDEN, kv_heads * HEAD_SIZE),
+        weight("wv", HIDDEN, kv_heads * HEAD_SIZE),
         weight("wo", HIDDEN, VOCAB),
         const("axis1", [1]),
         const("one", [1]),
@@ -68,7 +74,7 @@ def _build_model(path, present_length="max_seq"):
             ["attn", "present.0.key", "present.0.value"],
             domain="com.microsoft",
             num_heads=HEADS,
-            kv_num_heads=KV_HEADS,
+            kv_num_heads=kv_heads,
         ),
         # Layer 1 state: decays by half per run and accumulates this run's tokens.
         helper.make_node("ReduceSum", ["emb", "axis1"], ["emb_sum"], keepdims=0),
@@ -86,8 +92,8 @@ def _build_model(path, present_length="max_seq"):
         helper.make_node("Add", ["h1", "conv_row"], ["h2"]),
         helper.make_node("MatMul", ["h2", "wo"], ["logits"]),
     ]
-    kv_shape = ["batch", KV_HEADS, "max_seq", HEAD_SIZE]
-    present_shape = ["batch", KV_HEADS, present_length, HEAD_SIZE]
+    kv_shape = ["batch", kv_heads, "max_seq", HEAD_SIZE]
+    present_shape = ["batch", kv_heads, present_length, HEAD_SIZE]
     inputs = [
         helper.make_tensor_value_info("input_ids", TensorProto.INT64, ["batch", "seq"]),
         helper.make_tensor_value_info("attention_mask", TensorProto.INT64, ["batch", "total"]),
@@ -123,7 +129,7 @@ def _build_model(path, present_length="max_seq"):
                 "head_size": HEAD_SIZE,
                 "hidden_size": HIDDEN,
                 "num_attention_heads": HEADS,
-                "num_key_value_heads": KV_HEADS,
+                "num_key_value_heads": kv_heads,
                 "num_hidden_layers": 2,
                 "inputs": {
                     "input_ids": "input_ids",
@@ -250,6 +256,175 @@ def test_two_wrappers_share_the_same_export(model):
     _assert_same(_decode(decode, DECODE_STEPS), _reference(model))
 
 
+@pytest.mark.skipif(PROVIDER not in ("", "CPU"), reason="NumPy memory is not registered with the GPU")
+def test_external_header_is_revalidated_before_replacing_request(model):
+    nbytes = og.KvBuffer.size(model, CAPACITY)
+    storage = np.zeros(nbytes, dtype=np.uint8)
+    buffer = og.KvBuffer.from_memory(model, CAPACITY, storage.ctypes.data, nbytes=nbytes)
+    _prefill(model, buffer)
+    decode = _generator(model)
+    prior = [8] * CHUNK
+    decode.append_tokens(prior)
+    logits = decode.get_logits().copy()
+
+    # Simulate a mapping being reused between calls, not concurrent access to the payload.
+    header = struct.Struct("=8sIIQQQQQ16s")
+    original = header.unpack_from(storage)
+    for field, value in (
+        (0, b"badmagic"),
+        (1, 3),  # Old headers lack the valid token count and storage identity.
+        (2, 1),
+        (3, CAPACITY + 1),
+        (4, 0),
+        (5, 2**64 - 1),
+        (6, VOCAB - 1),
+        (7, len(PROMPT) + 1),
+        (8, bytes(16)),
+    ):
+        changed = list(original)
+        changed[field] = value
+        header.pack_into(storage, 0, *changed)
+        with pytest.raises(RuntimeError, match="invalid header|invalid exported"):
+            decode.import_state_from_kv_buffer(buffer)
+        with pytest.raises(RuntimeError, match="invalid header|invalid exported"):
+            og.KvBuffer.from_memory(model, CAPACITY, storage.ctypes.data, nbytes=nbytes)
+        assert header.unpack_from(storage) == tuple(changed)
+        np.testing.assert_array_equal(decode.get_sequence(0), prior)
+        np.testing.assert_array_equal(decode.get_logits(), logits)
+
+    header.pack_into(storage, 0, *original)
+    prompt = np.asarray(PROMPT, dtype=np.int32)
+    offset = storage.tobytes().index(prompt.tobytes())
+    saved_tokens = np.frombuffer(storage, dtype=np.int32, count=len(PROMPT), offset=offset)
+    saved_tokens[-1] = VOCAB
+    with pytest.raises(RuntimeError, match="vocabulary"):
+        decode.import_state_from_kv_buffer(buffer)
+    np.testing.assert_array_equal(decode.get_sequence(0), prior)
+    np.testing.assert_array_equal(decode.get_logits(), logits)
+    saved_tokens[:] = prompt
+    decode.import_state_from_kv_buffer(buffer)
+    _assert_same(_decode(decode, DECODE_STEPS), _reference(model))
+
+
+@pytest.mark.skipif(PROVIDER not in ("", "CPU"), reason="NumPy memory is not registered with the GPU")
+def test_external_storage_checks(model):
+    nbytes = og.KvBuffer.size(model, CAPACITY)
+    storage = np.zeros(nbytes + 1, dtype=np.uint8)
+    with pytest.raises(RuntimeError, match="memory holds"):
+        og.KvBuffer.from_memory(model, CAPACITY, storage.ctypes.data, nbytes=nbytes - 1)
+    with pytest.raises(RuntimeError, match="aligned"):
+        og.KvBuffer.from_memory(model, CAPACITY, storage.ctypes.data + 1, nbytes=nbytes)
+    with pytest.raises(RuntimeError, match="same host and device"):
+        og.KvBuffer.from_memory(model, CAPACITY, storage.ctypes.data, storage.ctypes.data + 8, nbytes)
+
+
+@pytest.mark.parametrize("capacity", [0, 2**31])
+def test_capacity_must_fit_sequence_length(model, capacity):
+    with pytest.raises(RuntimeError, match="capacity"):
+        og.KvBuffer.size(model, capacity)
+
+
+def test_import_checks_decoder_capacity_before_priming(model):
+    buffer = og.KvBuffer(model, CAPACITY)
+    _prefill(model, buffer)
+    decode = _generator(model, max_length=CHUNK)
+    with pytest.raises(RuntimeError, match="exceed max_length"):
+        decode.import_state_from_kv_buffer(buffer)
+    assert decode.token_count() == 0
+
+
+def test_speculative_decode_rejected_before_import_or_adoption(model):
+    params = og.GeneratorParams(model)
+    params.set_speculative_options(ngram_size=3)
+    buffer = og.KvBuffer(model, CAPACITY)
+    decode = og.Generator(model, params)
+    with pytest.raises(RuntimeError, match="standard decoding only"):
+        decode.import_state_from_kv_buffer(buffer)
+    assert decode.token_count() == 0
+    params.set_kv_buffer(buffer)
+    with pytest.raises(RuntimeError, match="standard decoding only"):
+        og.Generator(model, params)
+
+
+@pytest.mark.skipif(PROVIDER not in ("", "CPU"), reason="Windowed input IDs require CPU or QNN")
+def test_windowed_positions_rejected_before_priming(tmp_path):
+    _build_model(tmp_path)
+    config_path = tmp_path / "genai_config.json"
+    config = json.loads(config_path.read_text())
+    config["model"]["decoder"]["sliding_window"] = {
+        "window_size": CHUNK,
+        "slide_inputs": True,
+        "slide_key_value_cache": False,
+    }
+    config_path.write_text(json.dumps(config))
+    model = _load_model(tmp_path)
+    decode = _generator(model)
+    with pytest.raises(RuntimeError, match="windowed position inputs"):
+        decode.import_state_from_kv_buffer(og.KvBuffer(model, CAPACITY))
+    assert decode.token_count() == 0
+
+
+@pytest.mark.parametrize("layout", ["indexer", "windowed state"])
+def test_unsupported_state_layouts(tmp_path, layout):
+    _build_model(tmp_path)
+    graph_path = tmp_path / "model.onnx"
+    model = onnx.load(graph_path)
+    if layout == "indexer":
+        model.graph.input.append(helper.make_tensor_value_info("past.0.indexer", TensorProto.FLOAT, ["batch", 4]))
+        config_path = tmp_path / "genai_config.json"
+        config = json.loads(config_path.read_text())
+        config["model"]["decoder"]["inputs"]["past_indexer_names"] = "past.%d.indexer"
+        config_path.write_text(json.dumps(config))
+    else:
+        for tensor in [*model.graph.input, *model.graph.output]:
+            if tensor.name.endswith((".conv_state", ".recurrent_state")):
+                tensor.type.tensor_type.shape.dim.insert(0, onnx.TensorShapeProto.Dimension(dim_value=1))
+    onnx.save(model, graph_path)
+    with pytest.raises(RuntimeError, match=layout):
+        og.KvBuffer.size(_load_model(tmp_path), CAPACITY)
+
+
+@pytest.mark.parametrize("mirror", [False, True])
+def test_multi_head_copy_with_different_cache_pitches(tmp_path, mirror):
+    _build_model(tmp_path, kv_heads=2)
+    model = _load_model(tmp_path)
+    buffer = og.KvBuffer(model, len(PROMPT))
+    _prefill(model, buffer, mirror)
+    decode = _generator(model, max_length=CAPACITY // 2)
+    decode.import_state_from_kv_buffer(buffer)
+    _assert_same(_decode(decode, DECODE_STEPS), _reference(model))
+
+
+@pytest.mark.parametrize("adopt", [False, True])
+def test_replacing_rows_invalidates_old_export(model, adopt):
+    buffer = og.KvBuffer(model, CAPACITY)
+    _prefill(model, buffer)
+    writer = _generator(model, buffer if adopt else None)
+    if not adopt:
+        writer.set_kv_mirror(buffer)
+    writer.append_tokens([8] * CHUNK)
+    reader = _generator(model)
+    with pytest.raises(RuntimeError, match="no exported state"):
+        reader.import_state_from_kv_buffer(buffer)
+    writer.export_state_to_kv_buffer(buffer)
+    reader.import_state_from_kv_buffer(buffer)
+    _assert_same(_decode(reader, DECODE_STEPS), _decode(writer, DECODE_STEPS))
+
+
+def test_adopted_cache_rejects_self_mirror_and_preserves_export(model):
+    buffer = og.KvBuffer(model, CAPACITY)
+    _prefill(model, buffer)
+    decode = _generator(model, buffer)
+    with pytest.raises(RuntimeError, match="own backing buffer"):
+        decode.set_kv_mirror(buffer)
+    decode.import_state_from_kv_buffer(buffer)
+    _decode(decode, 3)
+    # Priming and appending after the prompt must both preserve the exported prefix.
+    reader = _generator(model)
+    reader.import_state_from_kv_buffer(buffer)
+    _assert_same(_decode(reader, DECODE_STEPS), _reference(model))
+
+
 def test_adopted_decode_matches_reference(model):
     expected = _reference(model)
     buffer = og.KvBuffer(model, CAPACITY)
@@ -295,6 +470,52 @@ def test_import_replaces_running_request(model):
     _assert_same(_decode(decode, DECODE_STEPS), expected)
 
 
+@pytest.mark.parametrize("reuse", [False, True])
+def test_import_hides_raw_model_io_until_next_forward(model, reuse):
+    buffer = og.KvBuffer(model, CAPACITY)
+    prefill = _prefill(model, buffer)
+    decode = _generator(model)
+    if reuse:
+        decode.append_tokens([8] * CHUNK)
+    decode.import_state_from_kv_buffer(buffer)
+    np.testing.assert_array_equal(decode.get_logits(), prefill.get_logits())
+
+    def check_unavailable():
+        with pytest.raises(RuntimeError, match="after KV import"):
+            decode.get_input("input_ids")
+        with pytest.raises(RuntimeError, match="after KV import"):
+            decode.get_output("logits")
+
+    check_unavailable()
+    decode.generate_next_token()  # Sampling the saved logits does not run the decoder.
+    check_unavailable()
+    first_token = int(decode.get_next_tokens()[0])
+    logits = decode.get_logits()  # Runs the model on the first generated token.
+    np.testing.assert_array_equal(decode.get_input("input_ids"), [[first_token]])
+    np.testing.assert_array_equal(decode.get_output("logits"), logits)
+
+
+def test_import_restarts_seeded_sampling(model):
+    buffer = og.KvBuffer(model, CAPACITY)
+    _prefill(model, buffer)
+
+    def decoder():
+        params = og.GeneratorParams(model)
+        params.set_search_options(
+            max_length=CAPACITY, min_length=32, do_sample=True, top_k=10, top_p=1.0, temperature=10.0, random_seed=42
+        )
+        return og.Generator(model, params)
+
+    fresh = decoder()
+    fresh.import_state_from_kv_buffer(buffer)
+    expected = _decode(fresh, DECODE_STEPS)
+    reused = decoder()
+    reused.append_tokens([8] * CHUNK)
+    reused.generate_next_token()
+    reused.import_state_from_kv_buffer(buffer)
+    _assert_same(_decode(reused, DECODE_STEPS), expected)
+
+
 def test_import_rejects_active_mirror_before_replacing_request(model):
     incoming = og.KvBuffer(model, CAPACITY)
     _prefill(model, incoming)
@@ -309,7 +530,7 @@ def test_import_rejects_active_mirror_before_replacing_request(model):
     np.testing.assert_array_equal(generator.get_sequence(0), prior)
     generator.export_state_to_kv_buffer(original)
 
-    generator.set_kv_mirror(None)
+    # A successful export detaches the mirror, so this import is now allowed.
     generator.import_state_from_kv_buffer(incoming)
     generator.export_state_to_kv_buffer(original)
     decode = _generator(model)
@@ -392,10 +613,47 @@ def test_adoption_rejects_buffer_from_another_model(model, tmp_path):
         _generator(model, og.KvBuffer(other, CAPACITY))
 
 
-def test_prefill_continues_after_export(model):
+@pytest.mark.parametrize("capacity", [len(PROMPT), CAPACITY])
+def test_prefill_continues_without_overwriting_export(model, capacity):
     expected = _reference(model)
-    prefill = _prefill(model, og.KvBuffer(model, CAPACITY))
+    buffer = og.KvBuffer(model, capacity)
+    prefill = _prefill(model, buffer)
     _assert_same(_decode(prefill, DECODE_STEPS), expected)
+    decode = _generator(model)
+    decode.import_state_from_kv_buffer(buffer)
+    _assert_same(_decode(decode, DECODE_STEPS), expected)
+
+
+@pytest.mark.parametrize("extend", [False, True])
+def test_reexport_after_buffer_reuse_copies_original_cache(model, extend):
+    buffer = og.KvBuffer(model, CAPACITY)
+    first = _prefill(model, buffer)
+    second = _generator(model)
+    second.set_kv_mirror(buffer)
+    second.append_tokens([8] * len(PROMPT))
+    second.export_state_to_kv_buffer(buffer)
+
+    if extend:
+        first.append_tokens([5, 9])
+    first.export_state_to_kv_buffer(buffer)
+    decode = _generator(model)
+    decode.import_state_from_kv_buffer(buffer)
+    _assert_same(_decode(decode, DECODE_STEPS), _decode(first, DECODE_STEPS))
+
+
+def test_rejected_export_leaves_mirror_attached(model):
+    buffer = og.KvBuffer(model, CAPACITY)
+    prefill = _generator(model)
+    prefill.set_kv_mirror(buffer)
+    prefill.append_tokens(PROMPT)
+    with pytest.raises(RuntimeError, match="different buffer"):
+        prefill.export_state_to_kv_buffer(og.KvBuffer(model, CAPACITY))
+    with pytest.raises(RuntimeError, match="active KV mirror"):
+        prefill.import_state_from_kv_buffer(buffer)
+    prefill.export_state_to_kv_buffer(buffer)
+    decode = _generator(model)
+    decode.import_state_from_kv_buffer(buffer)
+    _assert_same(_decode(decode, DECODE_STEPS), _reference(model))
 
 
 def test_export_requires_pending_logits(model):
@@ -430,3 +688,216 @@ def test_import_needs_an_export(model):
     decode = _generator(model, buffer)
     with pytest.raises(RuntimeError, match="no exported state"):
         decode.import_state_from_kv_buffer(buffer)
+
+
+def test_handoff_rejects_extra_model_inputs(model):
+    buffer = og.KvBuffer(model, CAPACITY)
+    unused = np.zeros(1, dtype=np.float32)
+
+    blocked = _generator(model)
+    blocked.set_model_input("unused_bias", unused)
+    with pytest.raises(RuntimeError, match="extra model inputs"):
+        blocked.set_kv_mirror(buffer)
+    with pytest.raises(RuntimeError, match="extra model inputs"):
+        blocked.export_state_to_kv_buffer(buffer)
+
+    _prefill(model, buffer)
+    decode = _generator(model)
+    decode.set_model_input("unused_bias", unused)
+    with pytest.raises(RuntimeError, match="extra model inputs"):
+        decode.import_state_from_kv_buffer(buffer)
+    assert decode.token_count() == 0
+
+
+@pytest.mark.parametrize("adopt", [False, True])
+def test_handoff_rejects_late_conditioning_before_writing(model, adopt):
+    buffer = og.KvBuffer(model, CAPACITY)
+    _prefill(model, buffer)
+    generator = _generator(model, buffer if adopt else None)
+    if not adopt:
+        generator.set_kv_mirror(buffer)
+    with pytest.raises(RuntimeError, match="extra model inputs"):
+        generator.set_model_input("context_bias", np.zeros(HIDDEN, dtype=np.float32))
+    with pytest.raises(RuntimeError, match="hidden_states"):
+        generator.set_hidden_states(np.zeros((1, 1, HIDDEN), dtype=np.float32))
+    assert generator.token_count() == 0
+    if not adopt:
+        generator.set_kv_mirror(None)
+    generator.import_state_from_kv_buffer(buffer)
+    _assert_same(_decode(generator, DECODE_STEPS), _reference(model))
+
+
+@pytest.mark.skipif(PROVIDER not in ("", "CPU"), reason="NumPy memory is not registered with the GPU")
+def test_aliased_mappings_preserve_export(model):
+    # Two virtual mappings of one allocation must not clear the export during in-place import.
+    nbytes = og.KvBuffer.size(model, CAPACITY)
+    with tempfile.TemporaryFile() as file:
+        file.truncate(nbytes)
+        with mmap.mmap(file.fileno(), nbytes) as mapping_a, mmap.mmap(file.fileno(), nbytes) as mapping_b:
+            address_a = ctypes.addressof(ctypes.c_ubyte.from_buffer(mapping_a))
+            address_b = ctypes.addressof(ctypes.c_ubyte.from_buffer(mapping_b))
+            assert address_a != address_b
+            exported = og.KvBuffer.from_memory(model, CAPACITY, address_a, nbytes=nbytes)
+            adopted = og.KvBuffer.from_memory(model, CAPACITY, address_b, nbytes=nbytes)
+            _prefill(model, exported)
+            decode = _generator(model, adopted)
+            with pytest.raises(RuntimeError, match="own backing buffer"):
+                decode.set_kv_mirror(exported)
+            decode.import_state_from_kv_buffer(exported)
+            _assert_same(_decode(decode, DECODE_STEPS), _reference(model))
+            again = _generator(model)
+            again.import_state_from_kv_buffer(exported)
+            _assert_same(_decode(again, DECODE_STEPS), _reference(model))
+            del decode, adopted, exported
+
+
+def _build_length_aware_model(path, input_width=None):
+    """Decoder whose logits scale with current_sequence_length, so a wrong restore is visible."""
+    _build_model(path)
+    model = onnx.load(str(path / "model.onnx"))
+    graph = model.graph
+    if input_width is not None:
+        graph.input[0].type.tensor_type.shape.dim[1].dim_value = input_width
+    graph.input.extend(
+        [
+            helper.make_tensor_value_info("current_sequence_length", TensorProto.INT32, [1]),
+            helper.make_tensor_value_info("past_sequence_length", TensorProto.INT32, [1, 1]),
+        ]
+    )
+    graph.node[-1].output[0] = "scores"
+    graph.node.extend(
+        [
+            helper.make_node("Cast", ["current_sequence_length"], ["len_f"], to=TensorProto.FLOAT),
+            helper.make_node("Mul", ["scores", "len_f"], ["logits"]),
+        ]
+    )
+    onnx.checker.check_model(model)
+    onnx.save(model, str(path / "model.onnx"))
+    config = json.loads((path / "genai_config.json").read_text())
+    config["model"]["decoder"]["inputs"]["current_sequence_length"] = "current_sequence_length"
+    config["model"]["decoder"]["inputs"]["past_sequence_length"] = "past_sequence_length"
+    (path / "genai_config.json").write_text(json.dumps(config, indent=2))
+
+
+@pytest.mark.parametrize("mirror", [False, True])
+@pytest.mark.parametrize("adopt", [False, True])
+def test_import_preserves_inferred_padding_across_turns(tmp_path, mirror, adopt):
+    _build_length_aware_model(tmp_path)
+    model = _load_model(tmp_path)
+    buffer = og.KvBuffer(model, CAPACITY)
+    producer = _generator(model)
+    if mirror:
+        producer.set_kv_mirror(buffer)
+    producer.append_tokens([3, 7, 12, 5, 0])
+    producer.append_tokens([4, 5, 0, 0])
+    assert producer.get_input("current_sequence_length").item() == 6
+    producer.export_state_to_kv_buffer(buffer)
+    decoder = _generator(model, buffer if adopt else None)
+    decoder.import_state_from_kv_buffer(buffer)
+    assert decoder.token_count() == 9  # Stored rows include all three padding positions.
+    _assert_same(_decode(decoder, 2), _decode(producer, 2))
+    assert decoder.get_input("current_sequence_length").item() == 7
+    assert decoder.get_input("past_sequence_length").item() == 6
+
+
+@pytest.mark.parametrize("in_place", [False, True])
+def test_failed_priming_resets_decoder_and_preserves_source(tmp_path, in_place):
+    # A fixed input width accepts prefill, but rejects the decoder's one-token priming run.
+    _build_length_aware_model(tmp_path, input_width=CHUNK)
+    model = _load_model(tmp_path)
+    source = og.KvBuffer(model, CAPACITY)
+    backing = source if in_place else og.KvBuffer(model, CAPACITY)
+    producer = _generator(model)
+    producer.append_tokens(PROMPT[:CHUNK])
+    producer.export_state_to_kv_buffer(source)
+    if not in_place:
+        producer.export_state_to_kv_buffer(backing)
+
+    decoder = _generator(model, backing)
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="invalid dimensions.*input_ids"):
+            decoder.import_state_from_kv_buffer(source)
+        assert decoder.token_count() == 0
+        with pytest.raises(RuntimeError, match="no prior state"):
+            decoder.get_logits()
+        with pytest.raises(RuntimeError, match="after KV import"):
+            decoder.get_output("logits")
+    if not in_place:
+        with pytest.raises(RuntimeError, match="no exported state"):
+            _generator(model).import_state_from_kv_buffer(backing)
+    # A previously initialized reader does not require the one-token priming run.
+    reader = _generator(model)
+    reader.append_tokens([8] * CHUNK)
+    reader.import_state_from_kv_buffer(source)
+    np.testing.assert_array_equal(reader.get_logits(), producer.get_logits())
+    decoder.append_tokens(PROMPT[:CHUNK])
+    assert decoder.get_input("current_sequence_length").item() == CHUNK
+    np.testing.assert_array_equal(decoder.get_logits(), producer.get_logits())
+
+
+@pytest.mark.skipif(PROVIDER not in ("", "CPU"), reason="C API fixture uses CPU")
+def test_c_api_preserves_release_sequence_lengths(tmp_path):
+    # v0.20.0 infers the count from the first padding ID; it has no explicit length API.
+    _build_length_aware_model(tmp_path)
+    library = {"win32": "onnxruntime-genai.dll", "darwin": "libonnxruntime-genai.dylib"}.get(
+        sys.platform, "libonnxruntime-genai.so"
+    )
+    package = Path(og.__file__).resolve().parent
+    path = package / library
+    if not path.exists():
+        path = package.parent / "onnxruntime_genai_core" / "bin" / library
+    loader = ctypes.WinDLL if sys.platform == "win32" else ctypes.CDLL
+    lib = loader(str(path))
+    p, n, i32 = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int32
+    lib.OgaResultGetError.restype = ctypes.c_char_p
+    owned = []
+
+    def call(name, *args):
+        fn = getattr(lib, "Oga" + name)
+        fn.restype = p
+        result = fn(*args)
+        if result:
+            message = lib.OgaResultGetError(p(result))
+            lib.OgaDestroyResult(p(result))
+            raise RuntimeError(name, message.decode() if message else "")
+
+    def create(name, kind, *args):
+        out = p()
+        call(name, *args, ctypes.byref(out))
+        owned.append((kind, out))
+        return out
+
+    def tensor_values(getter, gen, dtype, count, *args):
+        value = create("Generator_Get" + getter, "Tensor", gen, *args)
+        data = p()
+        call("TensorGetData", value, ctypes.byref(data))
+        return np.ctypeslib.as_array(ctypes.cast(data, ctypes.POINTER(dtype)), shape=(count,)).copy()
+
+    try:
+        cfg = create("CreateConfig", "Config", str(tmp_path).encode())
+        model_h = create("CreateModelFromConfig", "Model", cfg)
+        params = create("CreateGeneratorParams", "GeneratorParams", model_h)
+        call("GeneratorParamsSetSearchNumber", params, b"max_length", ctypes.c_double(CAPACITY))
+        call("GeneratorParamsSetSearchBool", params, b"do_sample", ctypes.c_bool(False))
+        for last, valid_tokens in ((11, 5), (0, 4)):
+            tokens = (i32 * 5)(3, 7, 12, 5, last)
+            producer = create("CreateGenerator", "Generator", model_h, params)
+            decoder = create("CreateGenerator", "Generator", model_h, params)
+            buffer = create("CreateKvBuffer", "KvBuffer", model_h, n(CAPACITY))
+            seq = create("CreateSequences", "Sequences")
+            call("AppendTokenSequence", tokens, n(5), seq)
+            call("Generator_AppendTokenSequences", producer, seq)
+            call("Generator_ExportStateToKvBuffer", producer, buffer)
+            call("Generator_ImportStateFromKvBuffer", decoder, buffer)
+            logits = []
+            current = []
+            for gen in (producer, decoder):
+                call("Generator_GenerateNextToken", gen)
+                # Sampling uses saved logits; the next GetLogits runs the model and unlocks raw I/O.
+                logits.append(tensor_values("Logits", gen, ctypes.c_float, VOCAB))
+                current.append(int(tensor_values("Input", gen, i32, 1, b"current_sequence_length")[0]))
+            assert current[0] == current[1] == valid_tokens + 1, (last, current)
+            np.testing.assert_array_equal(logits[0], logits[1])
+    finally:
+        for kind, handle in reversed(owned):
+            getattr(lib, "OgaDestroy" + kind)(handle)

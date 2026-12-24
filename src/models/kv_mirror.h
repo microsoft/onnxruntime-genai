@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -43,14 +44,16 @@ struct KvBufferRegion {
   size_t bytes;
 };
 
-// Each KV head has `capacity` rows. A state tensor is a single row.
+// Use the live tensor's shape: a private cache can have a different pitch from the buffer.
 struct KvMirrorSource {
+  KvMirrorSource(const std::string& name, OrtValue* value, KvBufferRegion::Kind kind);
+
   std::string name;  // Same key as KvBufferRegion::name
   OrtValue* value;   // KV addresses are stable; state buffers can swap on each forward pass.
   KvBufferRegion::Kind kind;
-  size_t heads;      // KV heads (1 for state)
-  size_t capacity;   // Rows per head in this tensor (1 for state)
-  size_t row_bytes;  // Bytes per row
+  ONNXTensorElementDataType type;
+  std::vector<int64_t> shape;
+  size_t row_bytes;  // A state tensor is a single row.
 };
 
 struct KvBuffer : std::enable_shared_from_this<KvBuffer>, ExternalRefCounted<KvBuffer> {
@@ -68,29 +71,35 @@ struct KvBuffer : std::enable_shared_from_this<KvBuffer>, ExternalRefCounted<KvB
   KvBuffer& operator=(const KvBuffer&) = delete;
 
   const KvBufferRegion& Region(const std::string& name) const;
-  void ValidateSources(const std::vector<KvMirrorSource>& sources) const;
+  void ValidateSources(const std::vector<KvMirrorSource>& sources, size_t length) const;
 
   // Tensor over a region, for the decode generator.
   std::unique_ptr<OrtValue> WrapRegion(const std::string& name, std::span<const int64_t> shape,
                                        ONNXTensorElementDataType type) const;
 
   uint8_t* Host() const { return host_; }
-  uint8_t* Device() const { return device_; }
   size_t Capacity() const { return capacity_; }
   const Model& GetModel() const { return *model_; }
+  // True when both wrappers refer to the same allocation, including two virtual
+  // mappings of one shared region in the same process.
+  bool SameStorage(const KvBuffer& other) const;
 
   // The exported request: `capacity` tokens and the vocabulary's logits fit. The counts are 0
   // until a prefill exported into the buffer.
   int32_t* Tokens() const { return reinterpret_cast<int32_t*>(host_ + tokens_offset_); }
   float* Logits() const { return reinterpret_cast<float*>(host_ + logits_offset_); }
   size_t LogitsCapacity() const { return logits_capacity_; }
-  size_t ExportedTokens() const;
-  size_t ExportedLogits() const;
-  void SetExported(size_t tokens, size_t logits);
+  // Search and KV rows include padding; the decoder's sequence counters need not.
+  struct Export {
+    size_t tokens{};
+    size_t valid_tokens{};
+  };
+  Export ReadExport() const;
+  void BeginWrite(size_t first_row = 0);
+  void SetExported(Export request);
 
  private:
   void Plan();
-  void InitHeader();
 
   std::shared_ptr<const Model> model_;
   size_t capacity_;
@@ -103,6 +112,7 @@ struct KvBuffer : std::enable_shared_from_this<KvBuffer>, ExternalRefCounted<KvB
   size_t logits_offset_{};
   size_t logits_capacity_{};
   uint64_t fingerprint_{};
+  std::array<uint32_t, 4> storage_id_{};
   const OrtMemoryInfo* memory_info_{};
 };
 
@@ -153,12 +163,14 @@ KvMirrorRange KvMirrorRangeFor(const KvMirrorSource& source, size_t capacity, si
 // Copy KV positions [0, length) and complete state tensors. Skip tensors that already alias the buffer.
 enum class KvCopyDirection { ToBuffer,
                              FromBuffer };
-void CopyKvRows(KvBuffer& buffer, const std::vector<KvMirrorSource>& sources, size_t length, KvCopyDirection direction);
+void CopyKvRows(KvBuffer& buffer, const std::vector<KvMirrorSource>& sources, size_t length,
+                KvCopyDirection direction, bool in_place);
 
 // Prefill-side mirror of one generator into one KvBuffer.
 struct KvMirror {
   KvMirror(State& state, std::shared_ptr<KvBuffer> buffer, std::vector<KvMirrorSource> sources);
-  ~KvMirror();
+  // Unpublish the table before releasing it if the state can run again.
+  void Detach();
 
   // Set before processing an append. Chunks ending before this position can defer synchronization.
   void SetTargetLength(size_t length) { target_length_ = length; }

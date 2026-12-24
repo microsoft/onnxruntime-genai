@@ -6,10 +6,8 @@
 #include "models/model.h"
 #include "kv_cache.h"  // For ComposeKeyValueName
 #include "models/io/recurrent_state.h"
-#include <algorithm>
-#include <functional>
-#include <numeric>
 #include "models/kv_mirror.h"
+#include <algorithm>
 
 namespace Generators {
 
@@ -352,16 +350,11 @@ bool RecurrentState::TryBatchedSlotPromote(size_t slot) {
 void RecurrentState::CollectKvMirrorSources(std::vector<KvMirrorSource>& sources) {
   if (graph_double_buffer_)
     throw std::runtime_error("KV handoff buffers do not support double-buffered graph-capture recurrent state.");
+  if (!presents_.empty() && (conv_shape_.size() != 3 || recurrent_shape_.size() != 4))
+    throw std::runtime_error("KV handoff buffers do not support windowed recurrent state.");
   // presents_ holds the newest state either way: aliased with the inputs, or swapped in by Update().
   for (size_t i = 0; i < presents_.size(); ++i) {
-    const bool recurrent = i % 2 == 1;
-    const auto& shape = recurrent ? recurrent_shape_ : conv_shape_;
-    const size_t bytes = static_cast<size_t>(std::accumulate(shape.begin(), shape.end(), int64_t{1},
-                                                             std::multiplies<int64_t>())) *
-                         Ort::SizeOf(recurrent ? recurrent_type_ : conv_type_);
-    if (shape.size() != (recurrent ? 4u : 3u))
-      throw std::runtime_error("KV handoff buffers do not support windowed recurrent state.");
-    sources.push_back({input_name_strings_[i], presents_[i].get(), KvBufferRegion::Kind::State, 1, 1, bytes});
+    sources.emplace_back(input_name_strings_[i], presents_[i].get(), KvBufferRegion::Kind::State);
   }
 }
 

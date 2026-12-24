@@ -825,8 +825,10 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaGenerator_SnapshotState(OgaGenerator* gene
 /**
  * \brief Returns the bytes needed to transfer one request from prefill to decode.
  *        The buffer holds KV rows, any convolution and recurrent state, tokens and pending logits.
- *        Handoff requires a full-length shared past/present cache (past_present_share_buffer=true).
- *        Sliding-window caches and non-text requests are not supported.
+ *        Requires standard text decoding on CPU or AMDGPU, batch size 1, one beam, no guidance,
+ *        and a full-length shared past/present cache (past_present_share_buffer=true).
+ *        AMDGPU must support offset tensor views for both copied and mirrored handoff.
+ *        Windowed inputs, windowed state, sliding-window KV and indexer caches are unsupported.
  * \param[in] model The model that determines the layout.
  * \param[in] capacity Maximum sequence length in tokens, including generated tokens for in-place decode.
  * \param[out] out Required allocation size in bytes.
@@ -844,14 +846,17 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaModel_GetKvBufferSize(const OgaModel* mode
 OGA_EXPORT OgaResult* OGA_API_CALL OgaCreateKvBuffer(const OgaModel* model, size_t capacity, OgaKvBuffer** out);
 
 /**
- * \brief Wraps caller-owned memory without copying it. Keep the allocation and device mapping valid
- *        until all buffers, parameters and generators using them have been released.
- *        For cross-process handoff, register the mapping in each process and synchronize access:
- *        finish export before import and do not overwrite the buffer during in-place decode.
+ * \brief Wraps trusted caller-owned memory without copying it. Zero-initialize a new allocation
+ *        before first use. The header identifies that allocation across mappings. Do not
+ *        duplicate an initialized header into independent storage or reinitialize a live buffer.
+ *        Register the mapping in each process and keep it valid until all buffers, parameters and
+ *        generators using it have been released. The caller must serialize access across all
+ *        handles and processes, from the start of prefill through export, import and in-place decode.
+ *        Header checks do not protect against concurrent writes or untrusted peers.
  * \param[in] model The local model. Both processes must use the same model and layout.
  * \param[in] capacity Maximum sequence length in tokens. Use the same value in both processes.
- * \param[in] host_ptr The memory's host address.
- * \param[in] device_ptr The memory's device address; NULL when it equals host_ptr.
+ * \param[in] host_ptr The memory's 8-byte aligned host address.
+ * \param[in] device_ptr The memory's 8-byte aligned device address; NULL on CPU or when it equals host_ptr.
  * \param[in] bytes Allocation size, at least the value returned by OgaModel_GetKvBufferSize.
  * \param[out] out Buffer handle. Release it with OgaDestroyKvBuffer.
  * \return NULL on success, otherwise an error result.
@@ -873,6 +878,9 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaGeneratorParams_SetKvBuffer(OgaGeneratorPa
 
 /**
  * \brief Mirror new KV rows during prefill. Call before appending the first prompt token.
+ *        Reserve the buffer for this prefill until export succeeds or mirroring is disabled.
+ *        Use text only. Do not bind extra inputs or activate adapters while mirroring or
+ *        using a buffer as the generator's KV cache.
  *        AMDGPU requires the provider option kv_mirror=1 at model creation. CPU copies after each run.
  * \param[in] generator Prefill generator.
  * \param[in] buffer Destination buffer to retain, or NULL to disable mirroring.
@@ -884,6 +892,10 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaGenerator_SetKvMirror(OgaGenerator* genera
  * \brief Export after appending the prompt and before generating the next token.
  *        Without a mirror, export copies all KV rows and state. With a mirror, the entire prompt
  *        must already be covered. Export then copies only tokens, logits and any missing state.
+ *        Both the stored rows and the decoder's valid token count are preserved. A failed
+ *        write invalidates the old export; only a successful export publishes a new one.
+ *        Success disables mirroring, so the producer can continue without changing the export.
+ *        Extra model inputs, LoRA adapters and hidden_states inputs are not supported.
  * \param[in] generator Standard text decoder with batch size 1, one beam and no guidance.
  * \param[in] buffer Destination buffer. If mirroring is enabled, use the active mirror's buffer.
  * \return NULL on success, otherwise an error result.
@@ -893,6 +905,12 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaGenerator_ExportStateToKvBuffer(OgaGenerat
 /**
  * \brief Replace the current request and invalidate its snapshots. Disable any active mirror first.
  *        Call OgaGenerator_GenerateNextToken next; it uses the exported logits without replaying the prompt.
+ *        OgaGenerator_GetLogits returns the pending logits. Raw model inputs and outputs are unavailable
+ *        until the next model run. Sampling restarts from the decoder's explicit random_seed, if set.
+ *        Otherwise the decoder keeps its random stream. The producer's random state is not transferred.
+ *        Validation errors leave the current request intact. A failure during replacement resets
+ *        the request to empty, or terminates the session if reset fails. Recreate a terminated
+ *        generator. A distinct backing buffer loses its prior export once its rows may be overwritten.
  * \param[in] generator Decode generator using the same model and decoding restrictions as the exporter.
  * \param[in] buffer Buffer containing a completed export. KV rows are copied unless the decoder uses them in place.
  * \return NULL on success, otherwise an error result.
@@ -912,7 +930,7 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaGenerator_SetHiddenStates(OgaGenerator* ge
 
 /**
  * \brief Returns a copy of the model input identified by the given name as an OgaTensor on CPU. The buffer is owned by returned OgaTensor
- *       and will be released when the OgaTensor is destroyed
+ *       and will be released when the OgaTensor is destroyed. Unavailable after KV import until the next model run.
  * \param[in] generator The generator to run the GetInput on the name provided and the out pointer to store the input.
  * \param[in] name The name of the input tensor.
  * \param[out] out The returned OgaTensor.
@@ -922,7 +940,7 @@ OGA_EXPORT OgaResult* OGA_API_CALL OgaGenerator_GetInput(const OgaGenerator* gen
 
 /**
  * \brief Returns a copy of the model output identified by the given name as an OgaTensor on CPU. The buffer is owned by returned OgaTensor
- *       and will be released when the OgaTensor is destroyed
+ *       and will be released when the OgaTensor is destroyed. Unavailable after KV import until the next model run.
  * \param[in] generator The generator to run the GetOutput on the name provided and the out pointer to store the output.
  * \param[in] name The name of the output tensor.
  * \param[out] out The returned OgaTensor.

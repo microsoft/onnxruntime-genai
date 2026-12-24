@@ -251,7 +251,8 @@ struct StateUpdateReplayDesc {
 // Version 22: Config's decoder/drafter layouts gained GGUF initializer mappings.
 // The rel-0.20.0 KV handoff backport changes GeneratorParams, State and KeyValueCache. Tag the release
 // ABI with the high bit so neither stock v0.20.0 nor a main-branch add-on can match this layout.
-inline constexpr uint32_t kDeviceInterfaceVersion = 0x80000000u | 22u;
+// Backport revision 23 adds Generator::model_io_stale_ and changes the handoff buffer layout.
+inline constexpr uint32_t kDeviceInterfaceVersion = 0x80000000u | 23u;
 
 struct DeviceInterface {
   virtual ~DeviceInterface() {}
