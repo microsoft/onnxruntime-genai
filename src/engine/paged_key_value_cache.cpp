@@ -11,7 +11,9 @@
 #include <unordered_set>
 
 #include "../block_drafter.h"
+#include "../models/env_utils.h"
 #include "../models/model_state_manifest.h"
+#include "logging.h"
 #include "prefix_snapshot_cache.h"
 #include "sequence_positions.h"
 #include "window_ring.h"
@@ -20,8 +22,8 @@ namespace Generators {
 
 PagedSideBinding ResolvePagedKeyValueSideBinding(const Config::Model::Decoder& decoder,
                                                  const ModelStateMetadata& metadata, int layer_id, bool is_key) {
-  // ORT's KvCacheLayoutTransformer rewires the attention scale slot to "<cache>_side" when a runtime KV format
-  // needs a side plane, leaving any original scale input unused; so an auto side plane wins over the template.
+  // A runtime KV format with a side plane binds "<cache>_side" to the attention scale slot, leaving any original scale
+  // input unused; so an auto side plane wins over the template.
   const auto cache_in = ComposeKeyValueName(is_key ? decoder.inputs.past_key_names : decoder.inputs.past_value_names, layer_id);
   const auto cache_out = ComposeKeyValueName(is_key ? decoder.outputs.present_key_names : decoder.outputs.present_value_names, layer_id);
   const std::string auto_in = cache_in + "_side";
@@ -54,53 +56,28 @@ PagedSideBinding ResolvePagedKeyValueSideBinding(const Config::Model::Decoder& d
   return {in_name, out_name, true, false};
 }
 
+int64_t PagedSideExtent(const std::vector<int64_t>& shape, const std::string& name) {
+  if (shape.size() == 3) return 1;
+  if (shape.size() != 4) {
+    throw std::runtime_error(
+        "Paged scale/side cache must have rank 3 or 4 [num_blocks, block_size, kv_heads(, side_extent)], got rank " +
+        std::to_string(shape.size()) + ": " + name);
+  }
+  if (shape[3] <= 0) {
+    throw std::runtime_error("Paged rank-4 side cache requires positive static trailing extent: " + name);
+  }
+  return shape[3];
+}
+
 namespace {
 
 using StateGroup = Config::Model::Decoder::StateGroup;
-using StateGroupKind = Config::Model::Decoder::StateGroupKind;
 
 size_t CheckedMultiply(size_t left, size_t right, std::string_view description) {
   if (left != 0 && right > std::numeric_limits<size_t>::max() / left) {
     throw std::overflow_error(std::string{description} + " overflows size_t");
   }
   return left * right;
-}
-
-StateGroup ResolvePagedKeyValueGroup(const Config::Model::Decoder& decoder) {
-  if (!decoder.state_groups) {
-    StateGroup group;
-    group.kind = StateGroupKind::PagedKeyValue;
-    group.layer_ids.reserve(decoder.num_hidden_layers);
-    for (int layer_id = 0; layer_id < decoder.num_hidden_layers; ++layer_id) {
-      group.layer_ids.push_back(layer_id);
-    }
-    if (group.layer_ids.empty()) {
-      throw std::runtime_error(
-          "Dynamic batching requires at least one paged_kv decoder layer");
-    }
-    return group;
-  }
-
-  const StateGroup* paged_group = nullptr;
-  for (const auto& group : *decoder.state_groups) {
-    if (group.kind != StateGroupKind::PagedKeyValue) {
-      continue;
-    }
-    if (paged_group) {
-      throw std::runtime_error(
-          "Dynamic batching supports only one paged_kv decoder state group");
-    }
-    paged_group = &group;
-  }
-  if (!paged_group) {
-    throw std::runtime_error(
-        "Dynamic batching requires one paged_kv decoder state group");
-  }
-  if (paged_group->layer_ids.empty()) {
-    throw std::runtime_error(
-        "Dynamic batching requires a non-empty paged_kv decoder state group");
-  }
-  return *paged_group;
 }
 
 // Per-side element types for one layer: key and value caches may have independent dtypes
@@ -256,11 +233,7 @@ ScaleSideInfo ScaleCacheInfo(const std::shared_ptr<Model>& model,
         "Paged scale cache must have rank three [num_blocks, block_size, kv_heads], got rank " +
         std::to_string(shape.size()) + ": " + input_name);
   }
-  if (shape.size() != 3 && shape.size() != 4) {
-    throw std::runtime_error(
-        "Paged scale/side cache must have rank 3 or 4 [num_blocks, block_size, kv_heads(, side_extent)], got rank " +
-        std::to_string(shape.size()) + ": " + input_name);
-  }
+  const int64_t trailing_extent = PagedSideExtent(shape, input_name);
   if (shape[1] >= 0 && shape[1] != static_cast<int64_t>(block_size)) {
     throw std::runtime_error(
         "Paged scale cache block-size dimension must be " + std::to_string(block_size) + ", got " +
@@ -270,13 +243,6 @@ ScaleSideInfo ScaleCacheInfo(const std::shared_ptr<Model>& model,
     throw std::runtime_error(
         "Paged scale cache head dimension must be " + std::to_string(kv_heads) + ", got " +
         std::to_string(shape[2]) + ": " + input_name);
-  }
-  int64_t trailing_extent = 1;
-  if (shape.size() == 4) {
-    if (shape[3] <= 0) {
-      throw std::runtime_error("Paged rank-4 side cache requires positive static trailing extent: " + input_name);
-    }
-    trailing_extent = shape[3];
   }
   if (dtype != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 &&
       dtype != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT &&
@@ -801,6 +767,43 @@ PagedKeyValueCache::PagedKeyValueCache(std::shared_ptr<Model> model,
   max_batch_size_ = max_batch_size;
   block_table_index_ = std::make_unique<RequestIndex>(max_batch_size_);
   graph_capture_ = IsGraphCaptureEnabled(decoder.session_options);
+  if (model->RequestedPagedHostViews()) {
+    const auto dynamic_cache_axis = [&](const std::string& input, const std::string& output) {
+      const auto input_shape = model->session_info_.GetInputShape(input);
+      const auto output_shape = model->session_info_.GetOutputShape(output);
+      return input_shape.size() == 4 && input_shape[0] < 0 &&
+             input_shape == output_shape &&
+             model->session_info_.GetInputDataType(input) == model->session_info_.GetOutputDataType(output);
+    };
+    std::string fallback_reason;
+    if (model->p_device_kvcache_->GetType() != DeviceType::CPU) {
+      fallback_reason = "KV cache is not allocated on CPU";
+    } else if (!model->HasCertifiedPagedHostViews()) {
+      fallback_reason = !model->PagedHostViewFallbackReason().empty()
+                            ? model->PagedHostViewFallbackReason()
+                            : "decoder graph was not certified for isolated paged KV bindings";
+    } else if (graph_capture_) {
+      fallback_reason = "graph capture is enabled";
+    } else if (window_block_table_required_ || Windowed()) {
+      fallback_reason = "windowed KV cache is enabled";
+    } else if (prefix_caching_enabled) {
+      fallback_reason = "prefix caching is enabled";
+    } else if (!scale_cache_.empty()) {
+      fallback_reason = "dynamic scale cache bindings are present";
+    } else if (!std::all_of(cache_.begin(), cache_.end(), [&](const LayerCache& layer) {
+                 return dynamic_cache_axis(layer.key_cache_name, layer.key_cache_output_name) &&
+                        dynamic_cache_axis(layer.value_cache_name, layer.value_cache_output_name);
+               })) {
+      fallback_reason = "KV cache tensors do not have matching 4D shapes with a dynamic block axis and matching dtype";
+    }
+    use_host_payload_views_ = fallback_reason.empty();
+    if (use_host_payload_views_) {
+      host_view_mode_ = model->RequestedPagedHostViewMode();
+    } else if (g_log.enabled && g_log.warning) {
+      Log("warning", "ORTGENAI_MLX_PAGED_HOST_VIEWS is not supported by this engine (" +
+                         fallback_reason + "); using full paged KV bindings.");
+    }
+  }
   if (graph_capture_) {
     max_block_table_rows_ = max_batch_size_;
     // A sequence can never need more blocks than the model's context window, and it can never use
@@ -2193,10 +2196,74 @@ std::pair<OrtValue*, const char*> PagedKeyValueCache::WindowBlockTables(
           model_->config_->model.decoder.inputs.block_table_windowed.c_str()};
 }
 
-void PagedKeyValueCache::BindCache(State& state) {
+namespace {
+
+size_t NextPowerOfTwo(size_t value, size_t capacity) {
+  size_t bucket = 1;
+  while (bucket < value && bucket < capacity) {
+    if (bucket > capacity / 2) return capacity;
+    bucket <<= 1;
+  }
+  return std::min(capacity, bucket);
+}
+
+}  // namespace
+
+void PagedHostPayloadViews::Bind(std::span<std::pair<OrtValue*, OrtValue*>> cache,
+                                 const OrtValue& block_table, size_t capacity,
+                                 PagedHostViewMode mode) {
+  const auto count = block_table.GetTensorTypeAndShapeInfo()->GetElementCount();
+  const auto* ids = count == 0 ? nullptr : block_table.GetTensorData<int32_t>();
+  size_t blocks = 1;
+  for (size_t i = 0; i < count; ++i) {
+    if (ids[i] >= 0)
+      blocks = std::max(blocks, static_cast<size_t>(ids[i]) + 1);
+  }
+  if (blocks > capacity) return;
+
+  // Keep physical IDs unchanged and avoid rebinding until the required bucket changes.
+  constexpr size_t kTightStep = 32;
+  if (mode == PagedHostViewMode::Tight32 && blocks > kTightStep) {
+    const auto padding = (kTightStep - blocks % kTightStep) % kTightStep;
+    blocks += std::min(padding, capacity - blocks);
+  } else if (mode != PagedHostViewMode::Exact) {
+    blocks = NextPowerOfTwo(blocks, capacity);
+  }
+  if (blocks != blocks_) {
+    std::vector<std::unique_ptr<OrtValue>> views;
+    if (blocks != capacity) {
+      const auto view = [blocks](OrtValue& backing) {
+        const auto info = backing.GetTensorTypeAndShapeInfo();
+        auto shape = info->GetShape();
+        shape[0] = static_cast<int64_t>(blocks);
+        const auto dtype = info->GetElementType();
+        size_t bytes = Ort::SizeOf(dtype);
+        for (const auto dimension : shape)
+          bytes = CheckedMultiply(bytes, static_cast<size_t>(dimension), "Paged host view");
+        return OrtValue::CreateTensor(backing.GetTensorMemoryInfo(),
+                                      backing.GetTensorMutableData<void>(), bytes, shape, dtype);
+      };
+      views.reserve(cache.size() * 2);
+      for (const auto& [key, value] : cache) {
+        views.push_back(view(*key));
+        views.push_back(view(*value));
+      }
+    }
+    views_ = std::move(views);
+    blocks_ = blocks;
+  }
+  if (!views_.empty()) {
+    for (size_t i = 0; i < cache.size(); ++i)
+      cache[i] = {views_[2 * i].get(), views_[2 * i + 1].get()};
+  }
+}
+
+void PagedKeyValueCache::BindCache(State& state, const OrtValue& block_table) {
   auto cache = Cache();
   auto cache_names = Names();
   auto cache_output_names = OutputNames();
+
+  if (use_host_payload_views_) host_payload_views_.Bind(cache, block_table, block_pool_->Capacity(), host_view_mode_);
 
   const size_t num_block_tables = window_block_table_required_ ? 2 : 1;
   // Every scale cache is bound on both sides, so the output layout mirrors the input layout minus
@@ -2243,8 +2310,8 @@ void PagedKeyValueCache::BindCache(State& state) {
 }
 
 void PagedKeyValueCache::UpdateState(State& state, const std::vector<std::shared_ptr<Request>>& requests) {
-  BindCache(state);
   auto block_tables = BlockTables(requests);
+  BindCache(state, *block_tables.first);
   const size_t block_table_index = cache_.size() * 2 + scale_cache_.size();
   state.inputs_[block_table_index] = block_tables.first;
   state.input_names_[block_table_index] = block_tables.second;
@@ -2262,8 +2329,8 @@ void PagedKeyValueCache::UpdateState(
     const std::vector<std::shared_ptr<Request>>& requests,
     const PagedCacheReservation& reservation,
     size_t columns) {
-  BindCache(state);
   auto block_tables = BlockTables(requests, reservation, columns);
+  BindCache(state, *block_tables.first);
   const size_t block_table_index = cache_.size() * 2 + scale_cache_.size();
   state.inputs_[block_table_index] = block_tables.first;
   state.input_names_[block_table_index] = block_tables.second;

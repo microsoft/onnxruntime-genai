@@ -18,9 +18,13 @@ struct HybridDecoderIO : DecoderIO {
                   const ExecutionContext& execution_context,
                   VarlenGraphBuffers* graph_buffers,
                   size_t position_planes,
-                  CpuEmbedding::Workspace* embedding_workspace = nullptr);
+                  CpuEmbedding::Workspace* embedding_workspace = nullptr,
+                  VarlenDecodeWorkspace* decode_workspace = nullptr);
 
   std::vector<DeviceSpan<float>> ProcessLogits() override;
+  bool TryGetCpuFp16LogitsRows(std::vector<std::span<const uint16_t>>& rows) const override {
+    return varlen_io_.TryGetCpuFp16LogitsRows(rows);
+  }
   Tensor* HiddenStates() const override { return varlen_io_.HiddenStates(); }
   Tensor* AuxHiddenStates() const override { return varlen_io_.AuxHiddenStates(); }
 
