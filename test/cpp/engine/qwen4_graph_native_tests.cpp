@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -11,6 +12,7 @@
 #include <fstream>
 #include <future>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <random>
@@ -68,6 +70,21 @@ struct Qwen4GraphEngineTestPeer {
     }
     engine.plane_.Check(engine.plane_.stream_sync(stage.stream), "synchronize Stage 0 side-plane inspection");
     engine.plane_.Check(engine.plane_.set_device(engine.stage1_device_id_), "restore Stage 1 after side-plane inspection");
+    return result;
+  }
+
+  // The index keys of the closed blocks (one 128-channel key per four committed tokens) of each QSA layer of slot 0.
+  static std::map<std::string, std::vector<float>> CommittedIndexKeys(Qwen4GraphEngine& engine) {
+    engine.SyncStream();
+    std::map<std::string, std::vector<float>> result;
+    for (const auto& [name, tensor] : engine.shared_) {
+      if (!name.ends_with(".index_key")) continue;
+      auto& keys = result[name];
+      keys.resize(engine.ledger_.Length() / 4 * 128);
+      engine.plane_.Check(engine.plane_.memcpy_d2h(keys.data(), tensor->ptr, keys.size() * sizeof(float), engine.stream_),
+                          "read index keys");
+    }
+    engine.SyncStream();
     return result;
   }
 
@@ -931,6 +948,106 @@ TEST_F(Qwen4GraphNativeTest, GuidedTokensAndEosMatchAfterMixedBatchBankRotation)
   EXPECT_GT(engine->GetSpeculativeStats().draft_tokens_proposed, control_drafts);
 }
 #endif
+
+// The tree tests need a real Qwen4 tree package (ORT_QWEN4_TEST_TREE_MODEL, tools/python/qwen4_ubtree).
+std::shared_ptr<Model> LoadTreePackage(const char* package) {
+  auto config = CreateConfig(GetOrtEnv(), package);
+  OverlayConfig(*config, R"({"engine": {"dynamic_batching": {"prefix_caching": false}}})");
+  return CreateModel(GetOrtEnv(), std::move(config));
+}
+
+std::vector<int32_t> RunTurn(Engine& engine, const std::shared_ptr<Request>& request) {
+  std::vector<int32_t> tokens;
+  std::array<EngineEvent, 16> events;
+  while (engine.HasPendingRequests()) {
+    for (const auto& event : std::span{events}.first(engine.Run(events))) {
+      EXPECT_EQ(event.error_code, EngineErrorCode::None);
+      if (event.request == request && (event.flags & EngineEventFlagToken)) tokens.push_back(event.token);
+    }
+  }
+  return tokens;
+}
+
+#if USE_GUIDANCE
+// Guided turns run a tree target on linear rows, whose captures hold a finished index key where a token closes a QSA block
+// (a tree step captures raw keys). Committing such a step must keep the key the graph pooled: every index key then equals
+// the one a prefill of the same tokens computes, up to the rounding of the other kernels.
+TEST_F(Qwen4GraphNativeTest, GuidedTurnsOfATreeTargetCommitTheIndexKeysOfALinearRun) {
+  const char* package = std::getenv("ORT_QWEN4_TEST_TREE_MODEL");
+  if (!package) GTEST_SKIP() << "Set ORT_QWEN4_TEST_TREE_MODEL to a Qwen4 tree package that fits on the GPU";
+  const ScopedEnvironmentVariable reject{"ORT_QWEN4_FORCE_REJECT", std::nullopt};
+  const auto model = LoadTreePackage(package);
+  auto& device = *dynamic_cast<Qwen4GraphModel&>(*model).engine_;
+  const auto engine = std::make_shared<Engine>(model);
+  auto sequence = model->CreateTokenizer()->Encode("Continue with the requested token sequence:");
+  const size_t prompt_blocks = sequence.size() / 4;
+
+  TurnOptions options;
+  options.max_generated_tokens = 24;
+  options.guidance_type = "lark_grammar";
+  options.guidance_data = "start: digit~24\ndigit: <[16]> | <[17]> | <[18]> | <[19]> | <[20]> | <[21]>";
+  auto request = CreateRequestWithPrompt(engine, sequence, options);
+  const auto guided = RunTurn(*engine, request);
+  ASSERT_EQ(guided.size(), 24u);
+  const auto committed = Qwen4GraphEngineTestPeer::CommittedIndexKeys(device);
+  request->Close();
+
+  sequence.insert(sequence.end(), guided.begin(), guided.end());
+  TurnOptions prefill_only;
+  prefill_only.max_generated_tokens = 1;
+  request = CreateRequestWithPrompt(engine, sequence, prefill_only);
+  RunTurn(*engine, request);
+  const auto expected = Qwen4GraphEngineTestPeer::CommittedIndexKeys(device);
+  request->Close();
+
+  // Compares the keys of the blocks that the guided tokens closed; the prompt's come from the same prefill.
+  ASSERT_FALSE(committed.empty());
+  double distance = 0;
+  size_t compared = 0;
+  for (const auto& [name, keys] : committed) {
+    const auto& reference = expected.at(name);
+    const size_t blocks = std::min(keys.size(), reference.size()) / 128;
+    ASSERT_GE(blocks, prompt_blocks + 5);
+    for (size_t block = prompt_blocks; block < blocks; ++block) {
+      double dot = 0, key_norm = 0, reference_norm = 0;
+      for (size_t c = block * 128; c < (block + 1) * 128; ++c) {
+        dot += static_cast<double>(keys[c]) * reference[c];
+        key_norm += static_cast<double>(keys[c]) * keys[c];
+        reference_norm += static_cast<double>(reference[c]) * reference[c];
+      }
+      distance += 1.0 - dot / std::sqrt(key_norm * reference_norm);
+      ++compared;
+    }
+  }
+  // About 0.004 from rounding, and 0.018 when the commit pools the finished keys again (Qwen4-35B-A3B INT4 on H200).
+  EXPECT_LT(distance / static_cast<double>(compared), 0.008);
+}
+#endif
+
+// ORT_QWEN4_FORCE_REJECT replaces every draft: a tree step then verifies its root alone, in greedy and in sampled turns.
+TEST_F(Qwen4GraphNativeTest, ForcedRejectVerifiesOnlyTheRootOfATree) {
+  const char* package = std::getenv("ORT_QWEN4_TEST_TREE_MODEL");
+  if (!package) GTEST_SKIP() << "Set ORT_QWEN4_TEST_TREE_MODEL to a Qwen4 tree package that fits on the GPU";
+  const ScopedEnvironmentVariable reject{"ORT_QWEN4_FORCE_REJECT", "1"};
+  const auto model = LoadTreePackage(package);
+  const auto engine = std::make_shared<Engine>(model);
+  const auto prompt = model->CreateTokenizer()->Encode("Count upwards from 1, each on a new line. Start now: 1\n2\n3\n");
+  for (const bool sampled : {false, true}) {
+    SCOPED_TRACE(sampled ? "sampled" : "greedy");
+    TurnOptions options;
+    options.max_generated_tokens = 32;
+    options.do_sample = sampled;
+    if (sampled) {
+      options.top_k = 20;
+      options.top_p = 0.95f;
+      options.temperature = 1.0f;
+    }
+    const auto request = CreateRequestWithPrompt(engine, prompt, options);
+    EXPECT_EQ(RunTurn(*engine, request).size(), 32u);
+    EXPECT_EQ(engine->GetSpeculativeStats().draft_tokens_proposed, 0u);
+    request->Close();
+  }
+}
 
 // The device selector only trims the verify window: the target still verifies every committed token, so greedy output
 // and the committed length must match a run with every verify row, whichever rule chooses the window. Needs a real

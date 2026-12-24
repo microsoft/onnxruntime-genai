@@ -69,10 +69,12 @@ void Qwen4GraphEngine::BuildTreeCommitDescs() {
   //   qwen4_tree_qsa_consts 1 / file <bin> / epsilon <eps> / width <rotary width> / rows <positions> /
   //   cos <offset> / sin <offset> / knorm <layer> <offset> ... (byte offsets into <bin>).
   const std::filesystem::path root{model_.config_->config_path.string()};
-  // kv_capacity has a few rows past the context for the verify steps at its end.
+  // No request is longer than the target's own rotary table allows, however many blocks the KV cache has.
   const auto constants = ParseQwen4TreeQsaConstantsIndex(
       root / "tree_qsa_constants.txt",
-      static_cast<size_t>(std::max(0, std::min(capacity_, model_.config_->model.context_length))));
+      static_cast<size_t>(ResolveQwen4MaxRequestLength(static_cast<uint64_t>(capacity_),
+                                                       model_.config_->model.context_length, model_.target_limits_,
+                                                       verify_rows_)));
   // Rows the KV capacity can address (index blocks start at multiples of 4 below it).
   const size_t used_rows = std::min(constants.rows, static_cast<size_t>(capacity_) + 64);
   const size_t norm_bytes = constants.knorm_offsets.size() * 128 * sizeof(float);
@@ -313,6 +315,11 @@ void Qwen4GraphEngine::DraftTreeSlot(const uint8_t* features, size_t rows, size_
   } else {
     tree_distributions_.clear();
   }
+  SetTreeRows(anchor, tokens, parents, depths);
+}
+
+void Qwen4GraphEngine::SetTreeRows(int32_t anchor, std::span<const int32_t> tokens, std::span<const int32_t> parents,
+                                   std::span<const int32_t> depths) {
   // Rows beyond the tree hang off the root with the anchor token; the walk never visits them.
   tree_nodes_ = static_cast<int>(tokens.size());
   tree_tokens_.assign(static_cast<size_t>(verify_rows_), anchor);
@@ -325,6 +332,18 @@ void Qwen4GraphEngine::DraftTreeSlot(const uint8_t* features, size_t rows, size_
     tree_parents_[static_cast<size_t>(i) + 1] = parents[static_cast<size_t>(i) + 1];
     tree_depths_[static_cast<size_t>(i) + 1] = depths[static_cast<size_t>(i) + 1];
   }
+}
+
+void Qwen4GraphEngine::EnqueueNextTreeStep(const uint8_t* features, size_t rows, size_t position) {
+  if (force_reject_) {
+    // The test hook replaces every draft: the step verifies the root alone, next to its padding rows. The drafter never
+    // runs, so it needs no features (prefill saves none for a sampled turn under the hook).
+    tree_distributions_.clear();
+    SetTreeRows(pending_, {}, {}, {});
+  } else {
+    DraftTreeSlot(features, rows, position, pending_);
+  }
+  EnqueueTreeStep();
 }
 
 void Qwen4GraphEngine::EnqueueTreeStep() {
@@ -394,56 +413,38 @@ Qwen4CycleRecord Qwen4GraphEngine::WaitTreeStep() {
   const Direction* direction = slot_inflight_dirs_[0];
   SyncStream();
   if (ReadCtlSlot(0, 5) != 0) CheckDeviceStatus("tree decode", direction);
-  const auto child_of = [&](int parent, int32_t token) {
-    for (int c = 1; c <= tree_nodes_; ++c) {
-      if (tree_parents_[static_cast<size_t>(c)] == parent && tree_tokens_[static_cast<size_t>(c)] == token) return c;
-    }
-    return -1;
-  };
-  std::array<int64_t, 8> preds{};
-  tree_path_.assign(1, 0);
-  int accepted = 0;
-  int current = 0;
   const bool sampled = static_cast<bool>(token_samplers_[0]);
   const bool hybrid = sampled && !tree_distributions_.empty();
   const auto logits_type = model_.session_info_.GetOutputDataType("logits");
   const size_t row_bytes = static_cast<size_t>(vocab_) * Qwen4DenseLogitsElementBytes(logits_type);
   const int64_t* argmax_rows = tree_host_.data() + 2 * kMaxVerifyRows;
   std::vector<float>& logits = sampling_logits_[0];
-  const auto row_logits = [&](int row) {
-    ConvertLogitsRow(reinterpret_cast<const uint8_t*>(tree_logits_host_.data()) + static_cast<size_t>(row) * row_bytes,
-                     logits_type, logits);
-  };
-  while (true) {
-    int32_t token;
-    int child = -1;
-    if (hybrid) {
-      row_logits(current);
-      token = HybridTreeNodeStep(current, logits, child);
-    } else {
-      if (sampled) {
-        row_logits(current);
-        token = token_samplers_[0](logits);
-      } else {
-        token = static_cast<int32_t>(argmax_rows[current]);
-      }
-      child = child_of(current, token);
+  const auto verify_node = [&](int row, std::span<const int> children, int& child) {
+    if (sampled) {
+      ConvertLogitsRow(reinterpret_cast<const uint8_t*>(tree_logits_host_.data()) + static_cast<size_t>(row) * row_bytes,
+                       logits_type, logits);
     }
-    // A stop token ends the turn: following it would draw tokens for rows the executor discards.
-    if (sampled && child >= 0 && sampled_draft_callbacks_[0].is_stop && sampled_draft_callbacks_[0].is_stop(token))
-      child = -1;
-    preds[static_cast<size_t>(accepted)] = token;
-    if (child < 0 || accepted + 1 >= static_cast<int>(preds.size())) break;
-    tree_path_.push_back(child);
-    current = child;
-    ++accepted;
-  }
+    if (hybrid) return HybridTreeNodeStep(logits, children, child);
+    const int32_t token = sampled ? token_samplers_[0](logits) : static_cast<int32_t>(argmax_rows[row]);
+    const auto found = std::find_if(children.begin(), children.end(),
+                                    [&](int c) { return tree_tokens_[static_cast<size_t>(c)] == token; });
+    child = found == children.end() ? -1 : static_cast<int>(found - children.begin());
+    return token;
+  };
+  // Padding rows are not part of the tree.
+  const auto walk = WalkQwen4Tree(std::span<const int32_t>{tree_parents_}.first(static_cast<size_t>(tree_nodes_) + 1),
+                                  tree_token_budget_, verify_node, sampled_draft_callbacks_[0].is_stop);
+  tree_path_ = walk.path;
+  const int accepted = static_cast<int>(tree_path_.size()) - 1;
+  std::array<int64_t, 8> preds{};
+  std::copy(walk.tokens.begin(), walk.tokens.end(), preds.begin());
   const size_t step = static_cast<size_t>(accepted) + 1;
   const int64_t new_pending = preds[static_cast<size_t>(accepted)];
   const int64_t state[2] = {new_pending, static_cast<int64_t>(ledger_.Length() + step)};
   WriteCtlSlot(0, 0, {state, 2});
   // The n-gram context after the last accepted row is the one its preparation produced.
-  plane_.Check(plane_.memcpy_d2d(ctx_commit_slot(0), ctx_a_slot(0) + 16 * static_cast<size_t>(current), 16, stream_),
+  plane_.Check(plane_.memcpy_d2d(ctx_commit_slot(0), ctx_a_slot(0) + 16 * static_cast<size_t>(tree_path_.back()), 16,
+                                 stream_),
                "commit tree context");
   MutedPrefillSlot(0, false);
   tree_inflight_ = false;
@@ -462,32 +463,58 @@ Qwen4CycleRecord Qwen4GraphEngine::WaitTreeStep() {
   record.accepted = accepted > 0;
   record.accepted_count = accepted;
   record.proposed_count = tree_nodes_;
-  record.draft_forward_count = 1;
+  record.draft_forward_count = force_reject_ ? 0 : 1;
   record.draft_forward_shared = false;
   record.new_pending = new_pending;
   record.new_length = state[1];
   record.target_forward_group = 0;
+  record.tree = walk.verification;
   return record;
 }
 
-int32_t Qwen4GraphEngine::HybridTreeNodeStep(int node, std::span<const float> logits, int& accepted_child) {
+Qwen4TreeWalk WalkQwen4Tree(std::span<const int32_t> parents, size_t max_tokens, const Qwen4TreeNodeVerifier& verify_node,
+                            const std::function<bool(int32_t)>& is_stop) {
+  Qwen4TreeWalk walk;
+  auto& verification = walk.verification;
+  if (parents.empty() || max_tokens == 0)
+    throw std::invalid_argument("qwen4_graph: a tree walk needs a root and at least one token to produce");
+  max_tokens = std::min(max_tokens, verification.examined.size());
+  std::vector<int> children;
+  int examined = 0;
+  int row = 0;
+  while (true) {
+    walk.path.push_back(row);
+    children.clear();
+    for (size_t c = static_cast<size_t>(row) + 1; c < parents.size(); ++c) {
+      if (parents[c] == row) children.push_back(static_cast<int>(c));
+    }
+    int accepted = -1;
+    const int32_t token = verify_node(row, children, accepted);
+    // Siblings are examined in row order until one is confirmed, as in the Engine's tree verification.
+    examined += accepted < 0 ? static_cast<int>(children.size()) : accepted + 1;
+    verification.examined[walk.tokens.size()] = examined;
+    walk.tokens.push_back(token);
+    if (accepted < 0 || walk.tokens.size() == max_tokens || (is_stop && is_stop(token))) {
+      verification.ends_on_draft = accepted >= 0;
+      verification.ends_past_leaf = children.empty();
+      return walk;
+    }
+    row = children[static_cast<size_t>(accepted)];
+  }
+}
+
+int32_t Qwen4GraphEngine::HybridTreeNodeStep(std::span<const float> logits, std::span<const int> children, int& child) {
   const auto& sampling = sampled_draft_callbacks_[0];
   std::vector<int32_t> ids;
   std::vector<float> probs;
   sampling.target_distribution(logits, ids, probs);
-  std::vector<int> rows;
   std::vector<int32_t> tokens;
   std::vector<const TargetTokenSelection*> proposals;
-  for (int c = 1; c <= tree_nodes_; ++c) {
-    if (tree_parents_[static_cast<size_t>(c)] != node) continue;
-    rows.push_back(c);
+  for (const int c : children) {
     tokens.push_back(tree_tokens_[static_cast<size_t>(c)]);
     proposals.push_back(&tree_distributions_[static_cast<size_t>(c) - 1]);
   }
-  int index = -1;
-  const int32_t token = VerifyTreeNodeChildren(ids, probs, tokens, proposals, sampling.uniform, index);
-  accepted_child = index < 0 ? -1 : rows[static_cast<size_t>(index)];
-  return token;
+  return VerifyTreeNodeChildren(ids, probs, tokens, proposals, sampling.uniform, child);
 }
 
 void Qwen4GraphEngine::CommitTreePath(int source_bank, size_t committed_length) {

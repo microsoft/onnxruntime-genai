@@ -7,10 +7,12 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -101,6 +103,16 @@ inline const char* Qwen4FoldStateInput(std::string_view output_name) {
   return nullptr;
 }
 
+// How the walk of a tree verify step (UBTree) went. It commits the accepted root-to-leaf path as a chain cycle commits its
+// accepted prefix, but the drafts it examined and the kind of its last token do not follow from the accepted count.
+struct Qwen4TreeVerification {
+  std::array<int, 8> examined{};  // drafts compared with the target up to and including the i-th produced token
+  // The last produced token is itself a draft, confirmed but not followed: a stop token, or the last token that the turn
+  // may still produce.
+  bool ends_on_draft{};
+  bool ends_past_leaf{};  // the last token follows a row without drafts below it: a bonus, not a correction
+};
+
 // What one draft -> verify -> commit cycle published. The verify step ran the target on [pending token, draft0, ...,
 // draft(R-2)], R = 2 .. 8 rows: pred0..pred7 are the target's greedy predictions at each verify row (those past row R - 1 are
 // unused). The longest matching prefix of drafts is accepted (accepted_count in 0 .. R - 1; 1 + accepted_count tokens are
@@ -122,11 +134,29 @@ struct Qwen4CycleRecord {
   size_t target_forward_group{};  // records of the same target Run share a group (the first physical slot of that Run)
   int64_t new_pending{};          // device view after the commit (checked against the host ledger)
   int64_t new_length{};
+  std::optional<Qwen4TreeVerification> tree;  // of a tree verify step
 
   size_t TokenCount() const {
     return accepted_count > 0 ? static_cast<size_t>(1 + accepted_count) : (accepted ? 2 : 1);
   }
 };
+
+// The walk of one verified tree. Rows are topological: row 0 is the root and parents[row] < row.
+struct Qwen4TreeWalk {
+  std::vector<int32_t> path;    // accepted rows, root first
+  std::vector<int32_t> tokens;  // the token after each row of the path
+  Qwen4TreeVerification verification;
+};
+
+// Decides the token after `row` given the rows of its children in row order, and sets `accepted` to the index of the
+// child that token confirms (-1: none).
+using Qwen4TreeNodeVerifier = std::function<int32_t(int row, std::span<const int> children, int& accepted)>;
+
+// Walks the tree from its root along the confirmed children and stops at the first row without one, at a stop token, or
+// with `max_tokens` (1 .. 8) tokens. It asks for no token beyond those: every one a sampled turn draws advances the random
+// stream that a later turn of the request continues.
+Qwen4TreeWalk WalkQwen4Tree(std::span<const int32_t> parents, size_t max_tokens, const Qwen4TreeNodeVerifier& verify_node,
+                            const std::function<bool(int32_t)>& is_stop);
 
 struct Qwen4DecodeStats {
   size_t cycles{};
@@ -242,6 +272,12 @@ class Qwen4DecodeDevice {
   // Starts decoding after the prompt: hands the prompt state over to the decode state (fast prefill), prepares the head and,
   // when `run_cycle`, enqueues the first cycle (so that it is running before the first token is returned to the caller).
   virtual void BeginDecode(bool run_cycle) = 0;
+  // The tokens that the slot's turn may still produce, announced before WaitCycle: the walk of a tree verify step, which
+  // draws the tokens of a sampled turn on the host, stops there.
+  virtual void SetTokenBudget(size_t slot, size_t tokens) {
+    (void)slot;
+    (void)tokens;
+  }
   // Spins on the pinned record of the cycle in flight. Throws when the device reports a validation failure.
   virtual Qwen4CycleRecord WaitCycle() = 0;
   // Commits `record` on the host and, when `want_more`, enqueues the next cycle (look-ahead).

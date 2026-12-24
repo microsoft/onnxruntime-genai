@@ -4210,6 +4210,7 @@ void Qwen4GraphEngine::Reset() {
   SyncStream();
   tree_inflight_ = false;
   tree_path_.clear();
+  tree_token_budget_ = kMaxVerifyRows;
   if (tree_profile_ && tree_steps_ > 0) {
     const double steps = static_cast<double>(tree_steps_);
     std::cerr << "qwen4_graph tree profile: " << tree_steps_ << " steps, AL "
@@ -4730,6 +4731,10 @@ void Qwen4GraphEngine::SetTokenSampler(size_t slot, TokenSampler sampler) {
     sampled_draft_callbacks_[slot] = {};
     ClearSampledDraftState(static_cast<int>(slot));
   }
+}
+
+void Qwen4GraphEngine::SetTokenBudget(size_t slot, size_t tokens) {
+  if (slot == 0) tree_token_budget_ = tokens;  // tree verification serves one slot
 }
 
 void Qwen4GraphEngine::SetSampledDraftCallbacks(size_t slot, SampledDraftCallbacks callbacks) {
@@ -5393,7 +5398,7 @@ Qwen4CycleRecord Qwen4GraphEngine::WaitSampledStep(int slot) {
   plane_.Check(plane_.memcpy_d2d(ctx_commit_slot(slot), ctx_a_slot(slot), 16, stream_), "commit sampled context");
   MutedPrefillSlot(slot, false);
   sampled_inflight_[slot] = false;
-  if (tree_mode_) tree_path_.assign(1, 0);  // Advance commits this step as a tree of its root
+  tree_path_.clear();
   Qwen4CycleRecord record;
   record.pred0 = selected;
   record.new_pending = next;
@@ -5491,9 +5496,8 @@ void Qwen4GraphEngine::BeginDecode(bool run_cycle) {
     const int64_t state[2] = {pending_, static_cast<int64_t>(ledger_.Length())};
     WriteCtl(0, std::span<const int64_t>(state, 2));
     const auto last_chunk = slot_dflash_prompt_[0].TakeSavedChunk();
-    if (!last_chunk) throw std::runtime_error("UBTree decode lacks prompt features");
-    DraftTreeSlot(d_dflash_prompt_.data(), last_chunk->rows, last_chunk->position, pending_);
-    EnqueueTreeStep();
+    if (!last_chunk && !force_reject_) throw std::runtime_error("UBTree decode lacks prompt features");
+    EnqueueNextTreeStep(d_dflash_prompt_.data(), last_chunk ? last_chunk->rows : 0, last_chunk ? last_chunk->position : 0);
     return;
   }
   if (token_samplers_[0]) {
@@ -5962,15 +5966,16 @@ void Qwen4GraphEngine::Advance(const Qwen4CycleRecord& record, bool want_more) {
   const int prev_bank = ledger_.Bank();
   const size_t step = record.TokenCount();
   if (tree_mode_) {
-    // Compact the accepted path into a prefix, then keep its transitions (a full chain keeps the graph's own state).
-    CommitTreePath(prev_bank, ledger_.Length());
+    // Compact the accepted path into a prefix, then keep its transitions (a full chain keeps the graph's own state). A
+    // linear step already has its token in row 0, and the graph pooled the index block that token closed: its capture is
+    // then the finished index key, not the raw key a tree step captures.
+    if (!tree_path_.empty()) CommitTreePath(prev_bank, ledger_.Length());
     ReplayStateUpdates(prev_bank, step);
     ledger_.Advance(step);
     ledger_.CheckDeviceLength(record.new_length);
     pending_ = slot_pending_[0] = static_cast<int32_t>(record.new_pending);
     if (!want_more) return;
-    DraftTreeSlot(dirs_[verify_rows_ - 1][prev_bank].auxiliary, step, ledger_.Length() - step, pending_);
-    EnqueueTreeStep();
+    EnqueueNextTreeStep(dirs_[verify_rows_ - 1][prev_bank].auxiliary, step, ledger_.Length() - step);
     return;
   }
   if (compact_state_updates_ && step < static_cast<size_t>(verify_rows_)) {
@@ -7504,7 +7509,7 @@ Qwen4GraphModel::Qwen4GraphModel(std::unique_ptr<Config> config, OrtEnv& ort_env
   // cache shapes (confirming symbolic cache dimensions before applying an explicit tier request), or the configured
   // fallback. SyncQwen4GraphContext below still derives the execution settings from the loaded graph.
   std::optional<std::vector<Qwen4CacheInput>> pre_session_cache_inputs;
-  std::optional<Qwen4GraphLimits> target_limits;
+  auto& target_limits = target_limits_;
   if (const auto model_data_it = config_->model_data_spans_.find(target_filename);
       model_data_it != config_->model_data_spans_.end() && !model_data_it->second.empty()) {
     pre_session_cache_inputs = ReadQwen4OnnxCacheInputs(model_data_it->second);

@@ -1087,6 +1087,7 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   bool SupportsSampling() const override { return true; }
   void SetTokenSampler(size_t slot, TokenSampler sampler) override;
   void SetSampledDraftCallbacks(size_t slot, SampledDraftCallbacks callbacks) override;
+  void SetTokenBudget(size_t slot, size_t tokens) override;
   int32_t SelectPendingToken(size_t slot) override;
   size_t PrefillChunkTokens() const override;
   void ExpectPrefillTokens(size_t total_tokens) override { run_hints_.ExpectPrefillTokens(total_tokens); }
@@ -1204,10 +1205,14 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   // blocks the path closed and replays the path's transitions from the pre-step bank.
   uint8_t* TreeLinearParents(int64_t rows);
   void DraftTreeSlot(const uint8_t* features, size_t rows, size_t position, int32_t anchor);
+  void SetTreeRows(int32_t anchor, std::span<const int32_t> tokens, std::span<const int32_t> parents,
+                   std::span<const int32_t> depths);
+  // Drafts the tree below the pending token from its committed features and verifies it.
+  void EnqueueNextTreeStep(const uint8_t* features, size_t rows, size_t position);
   void EnqueueTreeStep();
   Qwen4CycleRecord WaitTreeStep();
-  // One node of a sampled tree walk: returns the token after `node` and sets `accepted_child` (or -1).
-  int32_t HybridTreeNodeStep(int node, std::span<const float> logits, int& accepted_child);
+  // One node of a hybrid tree walk: returns the token after it and sets `child`, the index of the confirmed one (or -1).
+  int32_t HybridTreeNodeStep(std::span<const float> logits, std::span<const int> children, int& child);
   void CommitTreePath(int source_bank, size_t committed_length);
   void BuildTreeCommitDescs();
   Qwen4TreeRowsDesc TreeKvRows(const std::string& name, const DevTensor& tensor) const;
@@ -1217,7 +1222,9 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   std::vector<int32_t> tree_tokens_;   // rows: [0] root, then the nodes; padding rows repeat the root token
   std::vector<int32_t> tree_parents_;  // rows: -1 for the root, padding rows hang off the root
   std::vector<int32_t> tree_depths_;
-  std::vector<int32_t> tree_path_;  // accepted rows of the step in flight, root first
+  // Accepted rows of the step to commit, root first; empty when that step was linear (a guided turn).
+  std::vector<int32_t> tree_path_;
+  size_t tree_token_budget_{kMaxVerifyRows};  // SetTokenBudget: tokens the next walk may produce
   // Sampled turns: each node's proposal distribution (point mass for a deterministic child, the renormalized tail for
   // the sampled one), indexed by row - 1; empty when the tree is deterministic.
   std::vector<TargetTokenSelection> tree_distributions_;
@@ -1677,6 +1684,7 @@ struct Qwen4GraphModel : Model {
   Qwen4OrtSetElasticReclaimFn ort_set_elastic_reclaim_fn_{nullptr};
   bool dual_gpu_{false};
   Qwen4ExpertPlacement expert_placement_{Qwen4ExpertPlacement::kUnknown};
+  std::optional<Qwen4GraphLimits> target_limits_;  // declared by the target graph
   int stage0_device_id_{-1};
   int stage1_device_id_{0};
   // Destroyed after the Stage 0 session (declared below), also when the constructor throws after creating it.
