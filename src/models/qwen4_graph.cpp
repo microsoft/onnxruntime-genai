@@ -189,6 +189,13 @@ std::vector<int64_t> ResolveQwen4CacheSlotShape(const std::string& name, std::ve
   return FixedShape(std::move(shape));
 }
 
+std::vector<int64_t> Qwen4PromptIndexKeyShape(std::vector<int64_t> slot_shape, size_t end) {
+  size_t blocks = 16384;
+  while (blocks < end / kQwen4IndexKeyRatio + 1) blocks *= 2;
+  slot_shape.at(1) = std::min(slot_shape.at(1), static_cast<int64_t>(blocks));
+  return slot_shape;
+}
+
 Qwen4CacheStateKind ClassifyQwen4CacheState(const std::string& name) {
   const size_t dot = name.find('.', 16);
   const std::string suffix = dot == std::string::npos ? std::string{} : name.substr(dot + 1);
@@ -2734,7 +2741,9 @@ void Qwen4GraphEngine::BuildTarget() {
           name == "past_position_ids" ? tensor->shape.size() - 1 : tensor->shape.size() - 2,
           1, 0, name != "past_position_ids"};
     } else if (kinds[name] == Kind::kShared) {
-      const auto slot_shape = ResolveQwen4CacheSlotShape(name, info.GetInputShape(name), capacity_);
+      const auto graph_shape = info.GetInputShape(name);
+      symbolic_index_capacity_ = symbolic_index_capacity_ && graph_shape.size() == 3 && graph_shape[1] <= 0;
+      const auto slot_shape = ResolveQwen4CacheSlotShape(name, graph_shape, capacity_);
       const auto dtype = info.GetInputDataType(name);
       shared_slot_shape_[name] = slot_shape;
       shared_slot_bytes_[name] = Elements(slot_shape) * Ort::SizeOf(dtype);
