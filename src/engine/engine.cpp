@@ -9,6 +9,7 @@
 #include "../models/preprocessing/multi_modal_processor.h"
 #include "../models/preprocessing/processor.h"
 #include "../models/cpu_embedding.h"
+#include "../models/env_utils.h"
 #include "../stop_string_controller.h"
 #include "../stop_string_matcher.h"
 #include "decoders/varlen_decoder_io.h"
@@ -233,6 +234,16 @@ Engine::Engine(std::shared_ptr<Model> model, EngineDependencies dependencies)
   }
   backend_capabilities_ = ResolveBackendCapabilities(
       *model_, *cache_manager_, *scheduler_, *model_executor_, dependencies.backend_capabilities);
+  if (dflash2_drafter_ && model_->config_->model.dflash2.tree_budget > 0 &&
+      MaxDraftTreeTokensPerStep() == 0) {
+    if (mtp_model_) {
+      throw std::runtime_error("UBTree tree verification cannot be used with an MTP head.");
+    }
+    throw std::runtime_error(
+        "UBTree tree verification (model.ubtree.tree_budget > 0) requires a target with a rank-1 int32 "
+        "tree_parent_ids input and fixed state that supports tree replay (causal conv and gated delta "
+        "net only); set tree_budget to 0 for this target.");
+  }
   fatal_contract_fallback_error_ =
       MakeFatalFallbackError(StepOutcomeKind::ExecutionContractFailure);
   fatal_execution_fallback_error_ =
@@ -258,6 +269,11 @@ Engine::Engine(std::shared_ptr<Model> model, EngineDependencies dependencies)
     // able to fail the step with a bad_alloc.
     dflash2_feeds_.reserve(max_batch_size);
     dflash2_draft_widths_.reserve(max_batch_size);
+    GetEnv("ORTGENAI_UBTREE_ADAPTIVE", dflash2_adaptive_tree_enabled_);
+    if (const auto margin = GetEnv("ORTGENAI_UBTREE_ADAPTIVE_MARGIN"); !margin.empty()) {
+      const float parsed = std::strtof(margin.c_str(), nullptr);
+      if (parsed > 0.0f && std::isfinite(parsed)) dflash2_adaptive_tree_margin_ = parsed;
+    }
     dflash2_drafts_.reserve(max_batch_size);
     dflash2_draft_distributions_.reserve(max_batch_size);
     dflash2_lattices_.reserve(max_batch_size);
@@ -347,7 +363,8 @@ EngineDependencies Engine::CreateDependencies(std::shared_ptr<Model> model) {
 
 void Engine::PrepareDflash2Feeds(const StepPlan& plan,
                                  const std::vector<RequestStepResult>& results) {
-  const size_t max_drafts = std::min(MaxDraftTokensPerStep(), dflash2_drafter_->NumDraftTokens());
+  const auto& dflash2_cfg = model_->config_->model.dflash2;
+  const bool tree_mode = dflash2_cfg.tree_budget > 0;
   dflash2_feeds_.clear();
   dflash2_feeds_.reserve(plan.requests.size());
   dflash2_draft_widths_.clear();
@@ -358,10 +375,11 @@ void Engine::PrepareDflash2Feeds(const StepPlan& plan,
     using Proposal = Config::Model::Dflash2::SampledProposal;
     const Proposal sampled_proposal =
         greedy ? Proposal::None : model_->config_->model.dflash2.sampled_proposal;
-    const bool independent_sampling = sampled_proposal == Proposal::Independent;
-    // A sampled turn without a positive top_k fails draft validation, so it should not take a slot.
+    const bool independent_sampling = !tree_mode && sampled_proposal == Proposal::Independent;
+    // A sampled turn without a positive top_k fails draft validation unless UBTree tree verify is active.
     const bool drafts_enabled =
-        greedy || (sampled_proposal != Proposal::None && entry.request->TurnPolicy().top_k > 0);
+        greedy || (sampled_proposal != Proposal::None &&
+                   (tree_mode || entry.request->TurnPolicy().top_k > 0));
     const size_t accepted = entry.request->AcceptedDraftTokenCount();
     if (accepted > entry.draft_token_count) {
       throw std::logic_error("DFlash 2 observed more accepted drafts than the target planned.");
@@ -384,7 +402,7 @@ void Engine::PrepareDflash2Feeds(const StepPlan& plan,
     feed.first_position = first_position;
     feed.draft_eligible = drafts_enabled;
     feed.wants_independent_sampling = independent_sampling;
-    feed.wants_lattice = sampled_proposal == Proposal::Lattice;
+    feed.wants_lattice = tree_mode || sampled_proposal == Proposal::Lattice;
 
     // The committed length this step ends at: the accepted prefix plus the token just sampled.
     const int64_t length_after_step = static_cast<int64_t>(first_position + valid_rows) +
@@ -420,16 +438,28 @@ void Engine::PrepareDflash2Feeds(const StepPlan& plan,
         results[i].visible_token_count < remaining_turn_tokens
             ? remaining_turn_tokens - results[i].visible_token_count
             : 0;
+    const size_t effective_turn_budget =
+        tree_mode && remaining_turn_tokens_after_step > 1
+            ? std::numeric_limits<size_t>::max()
+            : remaining_turn_tokens_after_step;
+    const size_t req_cfg_cap =
+        tree_mode ? EffectiveUbTreeDraftCap(*model_->config_, plan.requests.size(), length_after_step)
+                  : dflash2_drafter_->NumDraftTokens();
+    const size_t req_max_drafts = std::min(MaxDraftTokensPerStep(), req_cfg_cap);
     const size_t width = Dflash2DraftWidth(
-        max_drafts, static_cast<size_t>(entry.request->SpeculativeOptions().max_draft_tokens),
+        req_max_drafts, static_cast<size_t>(entry.request->SpeculativeOptions().max_draft_tokens),
         static_cast<size_t>(length_after_step), sequence_limit,
-        remaining_turn_tokens_after_step);
+        effective_turn_budget);
     feed.wants_drafts = drafts_enabled && width > 0 &&
                         results[i].token_appended && !results[i].done &&
-                        !entry.request->DraftTokenValidationError();
+                        !entry.request->DraftTokenValidationError(tree_mode);
+    // A single request's tree adapts its node budget (PublishDflash2DraftResults) where a path would adapt its width.
     feed.adaptive_draft_width =
-        feed.wants_drafts && BlockDrafter::IsAdaptiveDraftEnabled(model_->config_->model.dflash2,
-                                                                  plan.requests.size(), greedy, width);
+        feed.wants_drafts &&
+        (tree_mode ? dflash2_adaptive_tree_enabled_ && dflash2_cfg.adaptive_tree_budget > 0 &&
+                         plan.requests.size() == 1 && width == static_cast<size_t>(dflash2_cfg.tree_budget)
+                   : BlockDrafter::IsAdaptiveDraftEnabled(model_->config_->model.dflash2, plan.requests.size(),
+                                                          greedy, width));
     feed.anchor_token = results[i].token;
     dflash2_feeds_.push_back(feed);
     dflash2_draft_widths_.push_back(width);
@@ -518,6 +548,73 @@ void Engine::PublishDflash2DraftResults() {
         continue;
       }
       Request& request = *dflash2_feeds_[i].request;
+      const auto& dflash2_cfg = model_->config_->model.dflash2;
+      if (dflash2_cfg.tree_budget > 0 && lattice) {
+        std::vector<int32_t> tree_parents;
+        std::vector<int32_t> tree_depths;
+        const auto& policy = request.TurnPolicy();
+        static const bool sampled_ubtree_enabled = []() {
+          bool enabled = true;
+          GetEnv("ORTGENAI_UBTREE_SAMPLED_DRAFT", enabled);
+          return enabled;
+        }();
+        // greedy_path verifies a deterministic tree by sampling the target and matching, so only the
+        // lattice proposal samples the tree from the drafter distribution.
+        const bool sample_tree = !policy.IsGreedy() && sampled_ubtree_enabled &&
+                                 dflash2_cfg.sampled_proposal ==
+                                     Config::Model::Dflash2::SampledProposal::Lattice;
+        const size_t supertree_width = static_cast<size_t>(dflash2_cfg.supertree_width);
+        size_t budget = dflash2_draft_widths_[i];
+        bool built = false;  // drafts / tree_parents / tree_depths hold the deterministic tree of `budget` nodes
+        if (dflash2_feeds_[i].adaptive_draft_width) {
+          // The deterministic tree decides, before a sampled tree draws anything: the full tree is verified only when
+          // its expected tokens per round exceed those of its best adaptive_tree_budget nodes by more than their
+          // round-cost ratio times a margin for the drafter's overconfidence.
+          const size_t narrow = static_cast<size_t>(dflash2_cfg.adaptive_tree_budget);
+          BuildUbTreeProposal(*lattice, dflash2_feeds_[i].anchor_token, budget, supertree_width,
+                              dflash2_cfg.tree_depth_bonus, drafts, tree_parents, tree_depths,
+                              dflash2_cfg.tree_temperature, &dflash2_tree_log_probs_, &dflash2_tree_scores_);
+          built = true;
+          if (drafts.size() > narrow) {
+            const float wide_tokens = UbTreeExpectedTokens(dflash2_tree_log_probs_);
+            auto& trimmed = dflash2_tree_trimmed_;
+            trimmed.tokens.assign(drafts.begin(), drafts.end());
+            trimmed.parent_ids.assign(tree_parents.begin(), tree_parents.end());
+            trimmed.depths.assign(tree_depths.begin(), tree_depths.end());
+            TrimUbTreeProposal(narrow, trimmed.tokens, trimmed.parent_ids, trimmed.depths, dflash2_tree_log_probs_,
+                               dflash2_tree_scores_);
+            const float narrow_tokens = UbTreeExpectedTokens(dflash2_tree_log_probs_);
+            if (!(wide_tokens >
+                  dflash2_adaptive_tree_margin_ * dflash2_cfg.adaptive_tree_cost_ratio * narrow_tokens)) {
+              budget = narrow;
+              drafts.swap(trimmed.tokens);
+              tree_parents.swap(trimmed.parent_ids);
+              tree_depths.swap(trimmed.depths);
+            }
+          }
+        }
+        if (sample_tree) {
+          dflash2_rng_checkpoints_.emplace_back(&request, request.draft_rng_);
+          SampleUbTreeProposal(*lattice, dflash2_feeds_[i].anchor_token, budget, supertree_width,
+                               dflash2_cfg.tree_depth_bonus,
+                               policy.temperature, policy.top_k, policy.top_p,
+                               request.draft_rng_, drafts, tree_parents, tree_depths,
+                               distributions, dflash2_cfg.tree_temperature, dflash2_cfg.tree_tail_temperature);
+          if (!drafts.empty()) {
+            request.SetDraftTree(drafts, tree_parents, tree_depths, distributions);
+          } else {
+            request.SetDraftTokens({});
+          }
+          continue;
+        }
+        if (!built) {
+          BuildUbTreeProposal(*lattice, dflash2_feeds_[i].anchor_token, budget, supertree_width,
+                              dflash2_cfg.tree_depth_bonus, drafts, tree_parents, tree_depths,
+                              dflash2_cfg.tree_temperature);
+        }
+        request.SetDraftTree(drafts, tree_parents, tree_depths);
+        continue;
+      }
       if (lattice) {
         dflash2_rng_checkpoints_.emplace_back(&request, request.draft_rng_);
         const auto& policy = request.TurnPolicy();
@@ -1573,6 +1670,13 @@ void Engine::ValidateOwnerThread() const {
   }
 }
 
+void Engine::ValidateRunAllowed() const {
+  ValidateOwnerThread();
+  if (delivering_deferred_warnings_) {
+    throw std::logic_error("Engine::Run cannot be called from a log callback invoked by Engine::Run.");
+  }
+}
+
 std::shared_ptr<Request> Engine::CreateRequest(const RequestOptions& options) {
   ValidateOwnerThread();
   CompleteNonresidentClosedRequests();
@@ -1728,11 +1832,14 @@ uint64_t Engine::AdmitTurn(const std::shared_ptr<Request>& request, std::span<co
                      model_->config_->model.vocab_size, turn_prompt_length,
                      request->MaxSessionTokens());
   model_executor_->ValidateTurn(policy, options);
+  const bool supports_whole_turn_guidance = backend_capabilities_.supports_guidance ||
+                                            (backend_capabilities_.supports_greedy_whole_turn_guidance && policy.IsGreedy() &&
+                                             !options.delimited_guidance && !options.guidance_fast_forward && options.stop_strings.empty());
   if ((!backend_capabilities_.supports_sampling && !policy.IsGreedy()) ||
       (!backend_capabilities_.supports_penalties &&
        (policy.repetition_penalty != 1.0f || policy.no_repeat_ngram_size != 0)) ||
       (!backend_capabilities_.supports_min_generated_tokens && policy.min_generated_tokens != 0) ||
-      (!backend_capabilities_.supports_guidance &&
+      (!supports_whole_turn_guidance &&
        (!options.guidance_type.empty() || !options.guidance_data.empty() || options.delimited_guidance ||
         options.guidance_fast_forward))) {
     throw std::runtime_error("The selected execution backend does not support the requested turn policy.");
@@ -2194,25 +2301,41 @@ void Engine::ValidateRequestCanContinue(
       restore_error);
 }
 
-size_t Engine::Run(std::span<EngineEvent> events) {
-  ValidateOwnerThread();
+size_t Engine::Run(std::span<EngineEvent> events, size_t* published_count) {
+  ValidateRunAllowed();
+  // Every successful return publishes its count, before deferred warnings reach log callbacks.
+  const auto publish = [published_count](size_t count) {
+    if (published_count) {
+      *published_count = count;
+    }
+    return count;
+  };
   if (events.empty()) {
     if (health_ == EngineHealth::Unhealthy) {
       std::rethrow_exception(fatal_error_);
     }
-    return 0;
+    return publish(0);
   }
+  // Deferred warnings wait until the queue is empty: a callback that exits the thread would strand
+  // queued events that only this Engine's owner thread can drain.
+  const auto drain = [&] {
+    const size_t count = publish(DrainPendingEvents(events));
+    DeliverDeferredWarnings();
+    return count;
+  };
   CompleteNonresidentClosedRequests();
+  bool drain_backlog = false;
   try {
     ReclaimAbandonedRequests();
   } catch (const EngineStepError&) {
-    if (pending_event_index_ < pending_events_.size()) {
-      return DrainPendingEvents(events);
+    if (pending_event_index_ == pending_events_.size()) {
+      throw;
     }
-    throw;
+    // Drain outside the handler so a warning callback never runs inside it.
+    drain_backlog = true;
   }
-  if (pending_event_index_ < pending_events_.size()) {
-    return DrainPendingEvents(events);
+  if (drain_backlog || pending_event_index_ < pending_events_.size()) {
+    return drain();
   }
   if (health_ == EngineHealth::Unhealthy) {
     std::rethrow_exception(fatal_error_);
@@ -2229,7 +2352,26 @@ size_t Engine::Run(std::span<EngineEvent> events) {
           error, std::current_exception()));
     }
   }
-  return DrainPendingEvents(events);
+  return drain();
+}
+
+void Engine::DeliverDeferredWarnings() {
+  if (dflash2_drafter_ && dflash2_drafter_->TakeUnreadableGammaObservation()) {
+    dflash2_gamma_warning_pending_ = true;
+  }
+  if (!dflash2_gamma_warning_pending_ || pending_event_index_ < pending_events_.size() ||
+      !g_log.enabled || !g_log.warning) {
+    return;
+  }
+  dflash2_gamma_warning_pending_ = false;
+  // The step has committed and its events are published to the caller, so a callback that exits
+  // the thread loses nothing. A nested Run could reuse that buffer or drain later events, so reject it.
+  struct Delivering {
+    bool& active;
+    explicit Delivering(bool& flag) : active{flag} { active = true; }
+    ~Delivering() { active = false; }
+  } delivering{delivering_deferred_warnings_};
+  Dflash2Drafter::LogUnreadableGammaWarning();
 }
 
 void Engine::RunStatic() {
@@ -2278,6 +2420,13 @@ void Engine::RunStatic() {
       }
       scheduled_requests.GenerateNextTokens(step_results_);
       model_executor_->OnStepCommitted(scheduled_requests, step_results_);
+      for (size_t i = 0; i < scheduled_requests.size(); ++i) {
+        if (step_results_[i].finish_reason == GenerationFinishReason::Failed) {
+          auto request = scheduled_requests[i];
+          scheduler_->RemoveRequest(request);
+          request->CompleteFailedTurnFromEngine(*this);
+        }
+      }
     } catch (...) {
       MarkUnhealthyAndThrow(
           StepOutcomeKind::FatalExecutionFailure,
@@ -2502,6 +2651,21 @@ void Engine::RunDynamic() {
       }
     };
 
+    const bool is_dspark = model_->config_->model.dflash2.is_dspark;
+    size_t adaptive_verify_context = 0;
+    if (dflash2_drafter_ && !dflash2_disabled_ && !is_dspark && step_plan_.requests.size() == 1) {
+      const auto& entry = step_plan_.requests.front();
+      if (!entry.is_prefill && entry.draft_token_count > 0 &&
+          entry.unprocessed_token_count == 1 + entry.draft_token_count) {
+        const auto proposal = dflash2_drafter_->LastAdaptiveProposal(entry.request.get());
+        // Match the previous choice, not the length after this step accepts drafts.
+        // The processed cursor excludes both the anchor and speculative rows.
+        if (proposal.draft_width == entry.draft_token_count &&
+            proposal.context_length == 1 + static_cast<size_t>(entry.request->ProcessedSequenceLength())) {
+          adaptive_verify_context = proposal.context_length;
+        }
+      }
+    }
     const auto step_wall_t0 = std::chrono::steady_clock::now();
     try {
       // Sampling mutates each request's Search state. Checkpoint it before the model run so failures
@@ -2565,10 +2729,20 @@ void Engine::RunDynamic() {
         if (entry.draft_token_count == 0) {
           continue;
         }
-        reservation->CommitPrefix(
-            i, entry.request_id, entry.unprocessed_token_count,
-            entry.unprocessed_token_count - entry.draft_token_count +
-                entry.request->AcceptedDraftTokenCount());
+        if (entry.request->WasTreeVerified()) {
+          reservation->CommitTreePath(
+              i, entry.request_id,
+              static_cast<size_t>(entry.request->ProcessedSequenceLength()),
+              entry.unprocessed_token_count,
+              entry.request->AcceptedTreeNodes(),
+              scheduled_requests.AuxHiddenStates(),
+              entry.packed_token_offset);
+        } else {
+          reservation->CommitPrefix(
+              i, entry.request_id, entry.unprocessed_token_count,
+              entry.unprocessed_token_count - entry.draft_token_count +
+                  entry.request->AcceptedDraftTokenCount());
+        }
       }
       // MTP drafting is optional acceleration inside a mandatory target transaction. A recoverable
       // head failure (cache pressure, shape mismatch, binding or session error) must not roll the
@@ -2760,12 +2934,37 @@ void Engine::RunDynamic() {
           try {
             PublishDflash2PrefixCheckpoints();
             dflash2_consecutive_failures_ = 0;
-            // Sampled proposals and truncated tails do not measure steady adaptive greedy costs.
-            if (dflash2_feeds_.size() == 1 && dflash2_feeds_[0].adaptive_draft_width &&
-                !step_plan_.requests[0].is_prefill) {
-              const float step_ms =
-                  std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - step_wall_t0).count();
-              dflash2_drafter_->RecordVerifyStepLatency(step_plan_.requests[0].unprocessed_token_count, step_ms);
+            if (dflash2_feeds_.size() == 1 && dflash2_feeds_[0].adaptive_draft_width) {
+              const auto& entry = step_plan_.requests.front();
+              const auto step_ms = [&] {
+                return std::chrono::duration<float, std::milli>(
+                           std::chrono::steady_clock::now() - step_wall_t0)
+                    .count();
+              };
+              if (is_dspark) {
+                if (!entry.is_prefill) {
+                  dflash2_drafter_->RecordDsparkVerifyStepLatency(entry.unprocessed_token_count, step_ms());
+                }
+              } else if (!dflash2_drafts_.front().empty()) {
+                const auto proposal = dflash2_drafter_->LastAdaptiveProposal(entry.request.get());
+                // Count published choices even when the step is not a steady-state timing sample.
+                switch (proposal.draft_width) {
+                  case 2:
+                    ++speculative_stats_.dflash2_adaptive_width_2;
+                    break;
+                  case 4:
+                    ++speculative_stats_.dflash2_adaptive_width_4;
+                    break;
+                  case 7:
+                    ++speculative_stats_.dflash2_adaptive_width_7;
+                    break;
+                }
+                if (adaptive_verify_context != 0 && proposal.draft_width != 0) {
+                  dflash2_drafter_->RecordDflash2VerifyStepLatency(
+                      entry.unprocessed_token_count, step_ms(), adaptive_verify_context, proposal.context_length,
+                      context.target_graph_warmup || dflash2_drafter_->LastRunWasGraphWarmup());
+                }
+              }
             }
           } catch (...) {
             handle_dflash2_error(std::current_exception());
@@ -2823,6 +3022,10 @@ void Engine::AppendEventsFromStep(
   const auto finish_turn = [&request, &result](EngineEvent& event) {
     event.flags |= EngineEventFlagTurnFinished;
     event.finish_reason = result.finish_reason;
+    if (result.finish_reason == GenerationFinishReason::Failed) {
+      event.flags |= EngineEventFlagFailed;
+      event.error_code = EngineErrorCode::GuidanceDeadEnd;
+    }
     if (result.finish_reason == GenerationFinishReason::EosToken) {
       event.terminal_token_id = result.forced_eos_token.value_or(result.token);
     }
@@ -3072,6 +3275,15 @@ size_t Engine::MaxDraftTokensPerStep() const {
              : 0;
 }
 
+size_t Engine::MaxDraftTreeTokensPerStep() const {
+  ValidateOwnerThread();
+  // MTP consumes contiguous target hidden states, not the accepted noncontiguous tree path.
+  return !mtp_model_ && backend_capabilities_.UsesTransactions() &&
+                 model_executor_->SupportsDraftTreeVerification()
+             ? cache_manager_->MaxDraftTreeTokensPerStep()
+             : 0;
+}
+
 const std::shared_ptr<Tokenizer>& Engine::GetOrCreateStopTokenizer() {
   if (!stop_tokenizer_) {
     stop_tokenizer_ = model_->CreateTokenizer();
@@ -3106,6 +3318,9 @@ std::unique_ptr<ConstrainedLogitsProcessor> Engine::CreateTurnGuidance(
   auto params = std::make_shared<GeneratorParams>(*model_);
   params->search.batch_size = 1;
   params->SetGuidance(options.guidance_type, options.guidance_data, options.guidance_fast_forward);
+  if (backend_capabilities_.supports_greedy_whole_turn_guidance && !backend_capabilities_.supports_guidance) {
+    return CreateGreedyGuidanceMatcher(*model_, *params);
+  }
   return CreateGuidanceLogitsProcessor(std::move(params));
 }
 

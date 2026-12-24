@@ -155,7 +155,18 @@ if (NOT MSVC)
   target_compile_options(unit_tests PRIVATE "-fvisibility=hidden")
 endif()
 
-add_test(NAME UnitTests COMMAND unit_tests)
+# VitisAIDeviceTests depend on what their process did first (registering the EP library, making the RMM allocator), so
+# each runs in its own process. UnitTests skips them all, so the list below must name every one of them.
+add_test(NAME UnitTests COMMAND unit_tests --gtest_filter=-VitisAIDeviceTests.*)
+foreach(vitisai_device_test LaterLoadOnAnotherNpuIsRejected LoadRetriesFindingTheEpLibrary
+                            MarianRejectsCpuEncoderWithRyzenAIModeDecoder UnregisterAfterModelDestroyed
+                            UnregisterAfterFailedLoad UnregisterWhileModelLoadedIsRefused
+                            UnregisterDuringSetupIsRefused UnregisterBeforeSetupFailsTheLoad
+                            UnregisterWhilePipelineModelLoadedIsRefused PipelineWithRyzenAIModePrimaryOptionsGenerates
+                            UnregisterNotBlockedByClearedProvider)
+  add_test(NAME VitisAIDeviceTests.${vitisai_device_test}
+           COMMAND unit_tests --gtest_filter=VitisAIDeviceTests.${vitisai_device_test})
+endforeach()
 
 if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux" OR ANDROID)
   add_test(NAME SharedLibraryExports
@@ -470,3 +481,22 @@ endif()
 
 add_test(NAME EngineUnitTests COMMAND engine_unit_tests)
 set_tests_properties(EngineUnitTests PROPERTIES LABELS "engine;unit")
+
+# Seed the same observation on every platform; Windows cannot set an oversized environment value.
+set(gamma_modes Default Override Seeded)
+if(NOT WIN32)
+  list(APPEND gamma_modes Oversized)
+endif()
+foreach(mode IN LISTS gamma_modes)
+  string(TOLOWER "${mode}" gamma_mode)
+  add_test(NAME DFlash2AdaptiveGamma${mode}
+      COMMAND engine_unit_tests --gtest_brief=0 --gtest_repeat=1 --gtest_filter=Dflash2ConfigTest.AdaptiveDraftWidthProposalCountsAnchorAtContextThreshold)
+  set_tests_properties(DFlash2AdaptiveGamma${mode} PROPERTIES
+      LABELS "engine;unit"
+      # Fail fast instead of waiting for the CTest default timeout if a proposal hangs.
+      TIMEOUT 60
+      ENVIRONMENT "ORTGENAI_TEST_DFLASH2_GAMMA_MODE=${gamma_mode}"
+      ENVIRONMENT_MODIFICATION "ORTGENAI_DFLASH2_ADAPTIVE_GAMMA=unset:"
+      FAIL_REGULAR_EXPRESSION "\\[  SKIPPED \\];Running 0 tests"
+  )
+endforeach()

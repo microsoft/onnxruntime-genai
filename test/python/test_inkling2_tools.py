@@ -282,18 +282,26 @@ def test_12g_non_int8_blocks_pci_bus_nvml_and_cli_spec_precedence(tmp_path: Path
     pkg_dir.mkdir()
     (pkg_dir / "dummy.onnx").write_bytes(b"onnx")
     orig_cfg = {
-        "model": {"decoder": {"session_options": {"keep": "base"}}},
+        "model": {"decoder": {"filename": "model.onnx", "session_options": {"keep": "base"}}},
         "speculative": {"max_draft_tokens": 7},
         "runtime_profiles": [
             {
                 "id": "gpu-16g-128k",
                 "eligibility": {"is_integrated": False, "minimum_total_device_memory_bytes": 15_000_000_000},
                 "overlay": {
-                    "model": {"decoder": {"session_options": {"session.moe.offload.mode": "required"}}},
+                    "model": {
+                        "decoder": {"session_options": {"session.moe.offload.mode": "required"}},
+                        "dflash2": {"filename": "profile-drafter.onnx"},
+                    },
                     "engine": {"dynamic_batching": {"num_blocks": 705}},
                     "speculative": {"max_draft_tokens": 4},
                 },
-            }
+            },
+            {
+                "id": "drafter-only",
+                "eligibility": {"is_integrated": True},
+                "overlay": {"model": {"dflash2": {"filename": "alt-drafter.onnx"}}},
+            },
         ],
     }
     (pkg_dir / "genai_config.json").write_text(json.dumps(orig_cfg), encoding="utf-8")
@@ -325,6 +333,19 @@ def test_12g_non_int8_blocks_pci_bus_nvml_and_cli_spec_precedence(tmp_path: Path
     with vb.prepare_model_config(fake_og, pkg_dir, spec=None) as cfg_default:
         assert cfg_default.path == pkg_dir.resolve()
         assert cfg_default.doc["runtime_profiles"][0]["overlay"]["speculative"]["max_draft_tokens"] == 4
+    with vb.prepare_model_config(fake_og, pkg_dir, disable_drafter=True) as cfg_target_only:
+        expected = orig_cfg["runtime_profiles"][0]["overlay"] | {
+            "model": {
+                "decoder": {"filename": "model.onnx", "session_options": {"session.moe.offload.mode": "required"}},
+                "dflash2": {},
+            }
+        }
+        assert cfg_target_only.doc["runtime_profiles"][0]["overlay"] == expected
+        assert cfg_target_only.doc["runtime_profiles"][1]["overlay"]["model"] == {
+            "decoder": {"filename": "model.onnx"},
+            "dflash2": {},
+        }
+        assert cfg_target_only.overlays == [{"model": {"dflash2": {"filename": ""}}}]
 
 
 def test_runtime_profiles_cuda_graph_and_pure_gpu_48g():
@@ -1087,6 +1108,117 @@ def test_dflash2_rejects_same_width_permuted_target_taps(tmp_path: Path, monkeyp
         with pytest.raises(ValueError, match="do not match the ordered taps"):
             common.validate_target_layer_ids([5, 23, 41, 47])
     assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize(("drafted", "actual"), [([7, 9, 3], "9"), ([7], "<end>")])
+def test_dflash2_parity_reports_first_different_token(drafted, actual):
+    tool = _load_tool_module("inkling2_validate_and_bench_parity", "validate_and_bench.py")
+    tool.check_greedy_parity("model_int8kv.onnx", [7, 8, 3], [7, 8, 3])
+    with pytest.raises(RuntimeError, match=rf"model_int8kv\.onnx: first mismatch at generated token 2: 8 vs {actual}"):
+        tool.check_greedy_parity("model_int8kv.onnx", [7, 8, 3], drafted)
+
+
+def _fake_dflash2_parity(tmp_path, monkeypatch, generate):
+    tool = _load_tool_module("inkling2_validate_and_bench_base_parity", "validate_and_bench.py")
+    (tmp_path / "genai_config.json").write_text(json.dumps({
+        "model": {"decoder": {"filename": "base.onnx"}},
+        "runtime_profiles": [
+            {"id": "none", "overlay": {"model": {"decoder": {"filename": "profile.onnx"}}}},
+            {"id": "shared-decoder", "overlay": {"model": {"decoder": {"session_options": {"enable_cuda_graph": "1"}}}}},
+        ],
+    }), encoding="utf-8")
+    runs = []
+
+    class Config:
+        def __init__(self, path):
+            doc = json.loads((Path(path) / "genai_config.json").read_text(encoding="utf-8"))
+            self.decoder = doc["model"]["decoder"]["filename"]
+            self.profile_id = None
+            for profile in doc.get("runtime_profiles", []):
+                if profile["id"] == os.environ["ORTGENAI_ENABLE_RUNTIME_PROFILE"]:
+                    self.profile_id = profile["id"]
+                    self.decoder = profile["overlay"]["model"]["decoder"].get("filename", self.decoder)
+            self.speculative = True
+
+        def clear_providers(self):
+            pass
+
+        def append_provider(self, _provider):
+            pass
+
+        def overlay(self, raw):
+            if json.loads(raw).get("model", {}).get("dflash2", {}).get("filename") == "":
+                self.speculative = False
+
+        def get_speculative_stats(self):
+            return {"rounds": int(self.speculative)}
+
+    og = SimpleNamespace(
+        Config=Config, Model=lambda config: config, Engine=lambda model: model,
+        Tokenizer=lambda _: SimpleNamespace(encode=lambda _: [1, 2]),
+    )
+    monkeypatch.setitem(sys.modules, "onnxruntime_genai", og)
+    monkeypatch.setattr(tool, "clear_cuda_last_error", lambda: None)
+    monkeypatch.setattr(tool, "_validate_spec_run", lambda *_: None)
+
+    def run(engine, _og, prompt, _generate, use_spec):
+        runs.append((engine.profile_id, engine.decoder, engine.speculative, prompt, use_spec))
+        return {"generated": generate(engine.profile_id, use_spec)}
+
+    monkeypatch.setattr(tool, "run_engine_single", run)
+    return tool, runs
+
+
+def test_dflash2_parity_tests_base_and_profiles_sharing_a_decoder(tmp_path, monkeypatch, capsys):
+    tool, runs = _fake_dflash2_parity(tmp_path, monkeypatch, lambda *_: [7, 8, 9])
+    monkeypatch.setenv("ORTGENAI_ENABLE_RUNTIME_PROFILE", "previous")
+    args = SimpleNamespace(generate=2, plugin="", model=tmp_path, prompt="sample")
+    with pytest.raises(ValueError, match="at least three generated tokens"):
+        tool.cmd_dflash2_parity(args)
+    args.generate = 3
+    tool.cmd_dflash2_parity(args)
+    assert runs == [
+        (None, "base.onnx", False, [1, 2], False),
+        (None, "base.onnx", True, [1, 2], True),
+        ("none", "profile.onnx", False, [1, 2], False),
+        ("none", "profile.onnx", True, [1, 2], True),
+        ("shared-decoder", "base.onnx", False, [1, 2], False),
+        ("shared-decoder", "base.onnx", True, [1, 2], True),
+    ]
+    output = capsys.readouterr().out
+    assert "PASS profile 'shared-decoder' (base.onnx)" in output
+    assert "3 tested, 3 passed, 0 failed, 0 skipped" in output
+    assert os.environ["ORTGENAI_ENABLE_RUNTIME_PROFILE"] == "previous"
+
+
+def test_dflash2_parity_reports_mismatch_and_keeps_testing(tmp_path, monkeypatch, capsys):
+    def generate(profile_id, use_spec):
+        return [7, 4, 9] if profile_id is None and use_spec else [7, 8, 9]
+
+    tool, _ = _fake_dflash2_parity(tmp_path, monkeypatch, generate)
+    monkeypatch.delenv("ORTGENAI_ENABLE_RUNTIME_PROFILE", raising=False)
+    args = SimpleNamespace(generate=3, plugin="", model=tmp_path, prompt="sample")
+    with pytest.raises(SystemExit) as exc:
+        tool.cmd_dflash2_parity(args)
+    assert exc.value.code == 1
+    output = capsys.readouterr().out
+    assert "FAIL base (base.onnx): DFlash2 vs. target-only: first mismatch at generated token 2: 8 vs 4" in output
+    assert "PASS profile 'none' (profile.onnx)" in output
+    assert "PASS profile 'shared-decoder' (base.onnx)" in output
+    assert "3 tested, 2 passed, 1 failed, 0 skipped" in output
+    assert "ORTGENAI_ENABLE_RUNTIME_PROFILE" not in os.environ
+
+
+@pytest.mark.parametrize("generated", [[], [7]])
+def test_dflash2_parity_reports_a_short_target_only_generation(tmp_path, monkeypatch, capsys, generated):
+    tool, runs = _fake_dflash2_parity(tmp_path, monkeypatch, lambda *_: generated)
+    args = SimpleNamespace(generate=3, plugin="", model=tmp_path, prompt="sample")
+    with pytest.raises(SystemExit) as exc:
+        tool.cmd_dflash2_parity(args)
+    assert exc.value.code == 1
+    assert "FAIL base (base.onnx): target-only generation hit EOS or the turn limit" in capsys.readouterr().out
+    assert len(runs) == 3
+    assert all(not use_spec for *_, use_spec in runs)
 
 
 def test_evaluate_kv_packages_protocol_profile_and_bench_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

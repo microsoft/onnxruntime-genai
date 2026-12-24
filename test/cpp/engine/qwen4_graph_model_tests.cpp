@@ -20,8 +20,13 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#include <winerror.h>
+#endif
 
 #include <gtest/gtest.h>
 
@@ -31,6 +36,7 @@
 #include "models/io/kv_cache.h"
 #include "models/model_state_manifest.h"
 #include "models/model_type.h"
+#include "models/paged_cache_graph.h"
 #include "models/qwen4_decode_device.h"
 #include "models/qwen4_dflash_prompt.h"
 #include "models/qwen4_graph.h"
@@ -1310,22 +1316,6 @@ TEST(Qwen4SessionOptionsTest, CudaPrefillFastPathsDefaultOnButKeepExplicitEntrie
       EXPECT_EQ(entry(*options, key), std::string_view{key} == disabled ? "0" : "1") << key;
     }
   }
-}
-
-TEST(Qwen4ActiveVerifyRowsTest, FullGpuAutoAndEnvironmentOverrides) {
-  EXPECT_FALSE(ResolveQwen4ActiveVerifyRowPolicy("auto", "", 1, 8, false, false, false));
-  const auto full_gpu = ResolveQwen4ActiveVerifyRowPolicy("auto", "", 1, 8, false, true, false);
-  ASSERT_TRUE(full_gpu);
-  EXPECT_EQ(full_gpu->floor, 2);
-  EXPECT_EQ(full_gpu->initial_cap, 8);
-  EXPECT_EQ(full_gpu->margin, 0);
-  EXPECT_FALSE(ResolveQwen4ActiveVerifyRowPolicy("off", "3", 1, 8, true, true, false));
-  const auto package = ResolveQwen4ActiveVerifyRowPolicy("auto", "", 1, 8, true, true, false);
-  ASSERT_TRUE(package);
-  EXPECT_EQ(package->margin, 1);
-  const auto env = ResolveQwen4ActiveVerifyRowPolicy("auto", "3", 1, 8, true, true, false);
-  ASSERT_TRUE(env);
-  EXPECT_EQ(env->margin, 3);
 }
 
 TEST(Qwen4MultiSlotConfigTest, ARingBankTargetFileIsRefusedForSeveralSlotsBeforeAnyWeightIsUploaded) {
@@ -4434,6 +4424,253 @@ TEST(Qwen4ActiveVerifyRowsTest, FeedbackUsesSelectedRowCountAndCommittedTokens) 
 
 namespace {
 
+Qwen4ActiveVerifyRowsInputs FullGpuActiveRowsInputs() {
+  Qwen4ActiveVerifyRowsInputs inputs;
+  inputs.placement = Qwen4ExpertPlacement::kFullGpu;
+  inputs.supports_rule_mode = true;
+  inputs.selector_is_top16 = true;
+  inputs.has_select_req = true;
+  inputs.verify_rows = 8;
+  inputs.configured_margin = 1;
+  return inputs;
+}
+
+}  // namespace
+
+TEST(Qwen4ActiveVerifyRowsPolicyTest, ResolvedPlacementChoosesTheDefaultRuleAndCost) {
+  auto inputs = FullGpuActiveRowsInputs();
+  // A package that configures offload but whose session resolved to the full GPU takes the full-GPU default.
+  inputs.package_offload_enabled = true;
+  auto policy = ResolveQwen4ActiveVerifyRowsPolicy(inputs);
+  EXPECT_TRUE(policy.enabled);
+  EXPECT_FALSE(policy.explicit_request);
+  EXPECT_EQ(policy.rule, Qwen4DflashRule::kCalRate);
+  EXPECT_EQ(policy.param_milli, kQwen4CalibratedFullGpuVerifyRowCostMilli);
+  EXPECT_EQ(policy.floor_rows, 2);
+  EXPECT_EQ(policy.margin, 0);  // the configured margin is an offload setting
+  EXPECT_EQ(policy.initial_rows, 8);
+
+  inputs.placement = Qwen4ExpertPlacement::kOffload;
+  inputs.package_offload_enabled = false;
+  policy = ResolveQwen4ActiveVerifyRowsPolicy(inputs);
+  EXPECT_EQ(policy.rule, Qwen4DflashRule::kRawRate);
+  EXPECT_EQ(policy.param_milli, kQwen4OffloadVerifyRowCostMilli);
+  EXPECT_EQ(policy.margin, 1);
+
+  // Without the rule-mode capability or with another top-k, the full GPU keeps raw_rate.
+  inputs = FullGpuActiveRowsInputs();
+  inputs.supports_rule_mode = false;
+  policy = ResolveQwen4ActiveVerifyRowsPolicy(inputs);
+  EXPECT_EQ(policy.rule, Qwen4DflashRule::kRawRate);
+  EXPECT_EQ(policy.param_milli, kQwen4FullGpuVerifyRowCostMilli);
+  inputs = FullGpuActiveRowsInputs();
+  inputs.selector_is_top16 = false;
+  EXPECT_EQ(ResolveQwen4ActiveVerifyRowsPolicy(inputs).rule, Qwen4DflashRule::kRawRate);
+}
+
+TEST(Qwen4ActiveVerifyRowsPolicyTest, SingleGpuPlacementFollowsTheOffloadModeTheSessionWasCreatedWith) {
+  const auto placement = [](const std::vector<Config::NamedString>& entries) {
+    return ResolveQwen4SingleGpuExpertPlacement(ParseQwen4MoeOffloadSettings(entries));
+  };
+  EXPECT_EQ(placement({}), Qwen4ExpertPlacement::kFullGpu);
+  EXPECT_EQ(placement({{"session.moe.offload.mode", "disabled"}}), Qwen4ExpertPlacement::kFullGpu);
+  for (const char* mode : {"required", "1", "on"}) {
+    EXPECT_EQ(placement({{"session.moe.offload.mode", mode}}), Qwen4ExpertPlacement::kOffload) << mode;
+  }
+  // "auto" keeps every expert on the GPU when they fit and offloads otherwise; the CUDA EP decides at session
+  // creation and does not report which, so the placement stays unresolved. An explicit expert budget constrains it.
+  EXPECT_EQ(placement({{"session.moe.offload.mode", "auto"}}), Qwen4ExpertPlacement::kAutoOffload);
+  EXPECT_EQ(placement({{"session.moe.offload.mode", "auto"}, {"session.moe.offload.device_expert_bytes", "auto"}}),
+            Qwen4ExpertPlacement::kAutoOffload);
+  EXPECT_EQ(
+      placement({{"session.moe.offload.mode", "auto"}, {"session.moe.offload.device_expert_bytes", "8589934592"}}),
+      Qwen4ExpertPlacement::kOffload);
+}
+
+// Both outcomes of an unconstrained "auto" offload (every expert resident, or some offloaded) resolve to the same
+// kAutoOffload placement, so neither may take the calibrated full-GPU default: the session keeps the package rule
+// (raw_rate at the offload cost). A session known to keep every expert resident can request the full-GPU rule.
+TEST(Qwen4ActiveVerifyRowsPolicyTest, AutoOffloadKeepsThePackageRuleForEitherOutcome) {
+  for (const bool experts_fit : {true, false}) {
+    SCOPED_TRACE(experts_fit ? "all experts resident" : "experts offloaded");
+    auto inputs = FullGpuActiveRowsInputs();
+    inputs.placement = ResolveQwen4SingleGpuExpertPlacement(
+        ParseQwen4MoeOffloadSettings({{"session.moe.offload.mode", "auto"}}));
+    inputs.package_offload_enabled = true;
+    auto policy = ResolveQwen4ActiveVerifyRowsPolicy(inputs);
+    EXPECT_TRUE(policy.enabled);
+    EXPECT_EQ(policy.rule, Qwen4DflashRule::kRawRate);
+    EXPECT_EQ(policy.param_milli, kQwen4OffloadVerifyRowCostMilli);
+    EXPECT_EQ(policy.margin, 1);
+    inputs.rule = "cal_rate";
+    inputs.row_cost = "0.03";
+    policy = ResolveQwen4ActiveVerifyRowsPolicy(inputs);
+    EXPECT_EQ(policy.rule, Qwen4DflashRule::kCalRate);
+    EXPECT_EQ(policy.param_milli, kQwen4CalibratedFullGpuVerifyRowCostMilli);
+  }
+}
+
+TEST(Qwen4ActiveVerifyRowsPolicyTest, PeerSplitAutoAndUnknownPlacementsKeepThePackageRule) {
+  for (const auto placement : {Qwen4ExpertPlacement::kPeer, Qwen4ExpertPlacement::kSplit,
+                               Qwen4ExpertPlacement::kAutoOffload, Qwen4ExpertPlacement::kUnknown}) {
+    SCOPED_TRACE(Qwen4ExpertPlacementName(placement));
+    auto inputs = FullGpuActiveRowsInputs();
+    inputs.placement = placement;
+    auto policy = ResolveQwen4ActiveVerifyRowsPolicy(inputs);
+    EXPECT_TRUE(policy.enabled);
+    EXPECT_EQ(policy.rule, Qwen4DflashRule::kRawRate);
+    EXPECT_EQ(policy.param_milli, kQwen4FullGpuVerifyRowCostMilli);
+    EXPECT_EQ(policy.margin, 0);
+    inputs.package_offload_enabled = true;
+    policy = ResolveQwen4ActiveVerifyRowsPolicy(inputs);
+    EXPECT_EQ(policy.rule, Qwen4DflashRule::kRawRate);
+    EXPECT_EQ(policy.param_milli, kQwen4OffloadVerifyRowCostMilli);
+    EXPECT_EQ(policy.margin, 1);
+    // An explicit rule still applies.
+    inputs.rule = "cal_curve";
+    policy = ResolveQwen4ActiveVerifyRowsPolicy(inputs);
+    EXPECT_EQ(policy.rule, Qwen4DflashRule::kCalCurve);
+    EXPECT_EQ(policy.param_milli, kQwen4DefaultCurveScaleMilli);
+  }
+}
+
+TEST(Qwen4ActiveVerifyRowsPolicyTest, RejectsUnknownRulesAndRowFloors) {
+  auto inputs = FullGpuActiveRowsInputs();
+  for (const char* rule : {"cal-rate", "calrate", "raw", "1"}) {
+    SCOPED_TRACE(rule);
+    inputs.rule = rule;
+    EXPECT_THROW(ResolveQwen4ActiveVerifyRowsPolicy(inputs), std::invalid_argument);
+  }
+  inputs.rule = "AUTO";
+  EXPECT_EQ(ResolveQwen4ActiveVerifyRowsPolicy(inputs).rule, Qwen4DflashRule::kCalRate);
+  inputs.rule = "Raw_Rate";
+  EXPECT_EQ(ResolveQwen4ActiveVerifyRowsPolicy(inputs).rule, Qwen4DflashRule::kRawRate);
+  inputs.rule.clear();
+  for (const char* rows : {"1", "8", "x", "4x", "-3", " 4"}) {
+    SCOPED_TRACE(rows);
+    inputs.active_rows = rows;
+    EXPECT_THROW(ResolveQwen4ActiveVerifyRowsPolicy(inputs), std::invalid_argument);
+  }
+  inputs.active_rows = "4";
+  const auto fixed = ResolveQwen4ActiveVerifyRowsPolicy(inputs);
+  EXPECT_TRUE(fixed.explicit_request);
+  EXPECT_EQ(fixed.floor_rows, 4);
+  EXPECT_EQ(fixed.margin, 2);
+  EXPECT_EQ(fixed.initial_rows, 8);
+  inputs.margin = "0";
+  EXPECT_EQ(ResolveQwen4ActiveVerifyRowsPolicy(inputs).initial_rows, 4);
+  inputs.margin = "-1";
+  EXPECT_THROW(ResolveQwen4ActiveVerifyRowsPolicy(inputs), std::invalid_argument);
+  inputs.margin = "99";
+  EXPECT_EQ(ResolveQwen4ActiveVerifyRowsPolicy(inputs).margin, 8);
+}
+
+TEST(Qwen4ActiveVerifyRowsPolicyTest, OffRejectsRulesAndCostsItCannotApply) {
+  auto inputs = FullGpuActiveRowsInputs();
+  for (const char* off : {"0", "off", "FALSE"}) {
+    SCOPED_TRACE(off);
+    inputs.active_rows = off;
+    EXPECT_FALSE(ResolveQwen4ActiveVerifyRowsPolicy(inputs).enabled);
+    inputs.rule = "raw_rate";
+    EXPECT_THROW(ResolveQwen4ActiveVerifyRowsPolicy(inputs), std::invalid_argument);
+    inputs.rule.clear();
+    inputs.row_cost = "0.05";
+    EXPECT_THROW(ResolveQwen4ActiveVerifyRowsPolicy(inputs), std::invalid_argument);
+    inputs.row_cost.clear();
+  }
+}
+
+TEST(Qwen4ActiveVerifyRowsPolicyTest, CostAndCurveScaleHaveSeparateValidatedUnits) {
+  auto inputs = FullGpuActiveRowsInputs();
+  inputs.row_cost = "0.001";
+  EXPECT_EQ(ResolveQwen4ActiveVerifyRowsPolicy(inputs).param_milli, 1);
+  inputs.row_cost = "4.095";
+  EXPECT_EQ(ResolveQwen4ActiveVerifyRowsPolicy(inputs).param_milli, 4095);
+  inputs.row_cost = "0.0656";
+  EXPECT_EQ(ResolveQwen4ActiveVerifyRowsPolicy(inputs).param_milli, 66);
+  // Zero and values that round to zero would select the device selector's built-in default, so they are rejected.
+  for (const char* bad : {"0", "0.0", "0.0004", "-0.05", "4.1", "abc", "0.05x", "nan", "inf", "1e999"}) {
+    SCOPED_TRACE(bad);
+    inputs.row_cost = bad;
+    EXPECT_THROW(ResolveQwen4ActiveVerifyRowsPolicy(inputs), std::invalid_argument);
+  }
+  inputs.row_cost = "0.05";
+  inputs.rule = "cal_curve";
+  EXPECT_THROW(ResolveQwen4ActiveVerifyRowsPolicy(inputs), std::invalid_argument);
+  inputs.row_cost.clear();
+  inputs.curve_scale = "0.25";
+  auto policy = ResolveQwen4ActiveVerifyRowsPolicy(inputs);
+  EXPECT_EQ(policy.rule, Qwen4DflashRule::kCalCurve);
+  EXPECT_EQ(policy.param_milli, 250);
+  inputs.curve_scale = "0";
+  EXPECT_THROW(ResolveQwen4ActiveVerifyRowsPolicy(inputs), std::invalid_argument);
+  inputs.curve_scale = "1.5";
+  for (const char* rule : {"", "raw_rate", "cal_rate"}) {
+    SCOPED_TRACE(rule);
+    inputs.rule = rule;
+    EXPECT_THROW(ResolveQwen4ActiveVerifyRowsPolicy(inputs), std::invalid_argument);
+  }
+}
+
+TEST(Qwen4ActiveVerifyRowsPolicyTest, ExplicitCalibratedRulesRequireTheirSelector) {
+  auto inputs = FullGpuActiveRowsInputs();
+  for (const char* rule : {"cal_rate", "cal_curve"}) {
+    SCOPED_TRACE(rule);
+    inputs = FullGpuActiveRowsInputs();
+    inputs.rule = rule;
+    inputs.supports_rule_mode = false;
+    EXPECT_THROW(ResolveQwen4ActiveVerifyRowsPolicy(inputs), std::runtime_error);
+    inputs.supports_rule_mode = true;
+    inputs.selector_is_top16 = false;
+    EXPECT_THROW(ResolveQwen4ActiveVerifyRowsPolicy(inputs), std::runtime_error);
+  }
+  // raw_rate runs on any selector.
+  inputs = FullGpuActiveRowsInputs();
+  inputs.rule = "raw_rate";
+  inputs.supports_rule_mode = false;
+  inputs.selector_is_top16 = false;
+  EXPECT_TRUE(ResolveQwen4ActiveVerifyRowsPolicy(inputs).enabled);
+}
+
+TEST(Qwen4ActiveVerifyRowsPolicyTest, AutomaticFullGpuTrimmingNeedsTheRequestSelector) {
+  auto inputs = FullGpuActiveRowsInputs();
+  inputs.has_select_req = false;
+  const auto automatic = ResolveQwen4ActiveVerifyRowsPolicy(inputs);
+  EXPECT_FALSE(automatic.enabled);
+  EXPECT_FALSE(automatic.explicit_request);
+  inputs.row_cost = "0.05";
+  const auto requested = ResolveQwen4ActiveVerifyRowsPolicy(inputs);
+  EXPECT_TRUE(requested.enabled);
+  EXPECT_TRUE(requested.explicit_request);
+  EXPECT_EQ(requested.param_milli, 50);
+  // Offload trims without it.
+  inputs = FullGpuActiveRowsInputs();
+  inputs.has_select_req = false;
+  inputs.placement = Qwen4ExpertPlacement::kOffload;
+  EXPECT_TRUE(ResolveQwen4ActiveVerifyRowsPolicy(inputs).enabled);
+}
+
+TEST(Qwen4ActiveVerifyRowsPolicyTest, ExplicitRequestsAreTheSettingsThatMustRun) {
+  Qwen4ActiveVerifyRowsInputs inputs;
+  EXPECT_FALSE(IsExplicitQwen4ActiveVerifyRowsRequest(inputs));
+  inputs.active_rows = "auto";
+  inputs.rule = "Auto";
+  inputs.margin = "3";
+  EXPECT_FALSE(IsExplicitQwen4ActiveVerifyRowsRequest(inputs));
+  inputs.active_rows = "off";
+  EXPECT_FALSE(IsExplicitQwen4ActiveVerifyRowsRequest(inputs));
+  inputs.active_rows = "4";
+  EXPECT_TRUE(IsExplicitQwen4ActiveVerifyRowsRequest(inputs));
+  inputs.active_rows.clear();
+  inputs.rule = "raw_rate";
+  EXPECT_TRUE(IsExplicitQwen4ActiveVerifyRowsRequest(inputs));
+  inputs.rule.clear();
+  inputs.curve_scale = "1";
+  EXPECT_TRUE(IsExplicitQwen4ActiveVerifyRowsRequest(inputs));
+}
+
+namespace {
+
 using OffloadEntries = std::vector<Config::NamedString>;
 
 constexpr const char* kMode = "session.moe.offload.mode";
@@ -6142,6 +6379,118 @@ TEST(Qwen4BackwardCompatTest, GetQwen4EnvPrefersQwen4AndFallsBackToQwen38) {
   set_var("ORT_QWEN38_COMPAT_TEST_KEY", nullptr);
   set_var("ORT_QWEN4_COMPAT_TEST_BOOL", nullptr);
   set_var("ORT_QWEN38_COMPAT_TEST_BOOL", nullptr);
+}
+
+TEST(PagedCacheGraphTest, LeavesSymlinkedGraphAndWeightsOnTheFileLoader) {
+  const auto dir = MakeScratchDir("paged_cache_symlink");
+  struct Cleanup {
+    std::filesystem::path dir;
+    ~Cleanup() {
+      std::error_code ec;
+      std::filesystem::remove_all(dir, ec);
+    }
+  } cleanup{dir};
+  const auto blobs = dir / "blobs";
+  const auto snapshot = dir / "snapshots" / "revision";
+  std::filesystem::create_directories(blobs);
+  std::filesystem::create_directories(snapshot);
+  auto options = OrtSessionOptions::Create();
+  options->SetGraphOptimizationLevel(ORT_DISABLE_ALL);
+  const auto graph = blobs / "model";
+  options->SetOptimizedModelFilePath(graph.c_str());
+  options->AddConfigEntry("session.optimized_model_external_initializers_file_name", "weights.bin");
+  options->AddConfigEntry("session.optimized_model_external_initializers_min_size_in_bytes", "0");
+  const fs::path source{MODEL_PATH "hf-internal-testing/tiny-random-gpt2-fp32/past.onnx"};
+  OrtSession::Create(GetOrtEnv(), source.c_str(), options.get());
+  const auto weights = blobs / "weights.bin";
+  ASSERT_GT(std::filesystem::file_size(weights), 0u);
+
+  const auto linked_graph = snapshot / "model.onnx";
+  for (const auto& [target, link] :
+       {std::pair{graph, linked_graph}, std::pair{weights, snapshot / "weights.bin"}}) {
+    std::error_code ec;
+    std::filesystem::create_symlink(target, link, ec);
+#ifdef _WIN32
+    if (ec == std::error_code{ERROR_PRIVILEGE_NOT_HELD, std::system_category()})
+      GTEST_SKIP() << "Cannot create symlink " << link << ": " << ec.message();
+#endif
+    if (ec == std::errc::operation_not_permitted || ec == std::errc::permission_denied ||
+        ec == std::errc::operation_not_supported)
+      GTEST_SKIP() << "Cannot create symlink " << link << ": " << ec.message();
+    ASSERT_FALSE(ec) << link << ": " << ec.message();
+  }
+
+  EXPECT_FALSE(ReadPagedCacheGraphFile(graph).empty());
+  EXPECT_TRUE(ReadPagedCacheGraphFile(linked_graph).empty());
+  auto file_options = OrtSessionOptions::Create();
+  EXPECT_NO_THROW(OrtSession::Create(GetOrtEnv(), linked_graph.c_str(), file_options.get()));
+}
+
+TEST(PagedCacheGraphTest, RequiresIsolatedPagedAttentionBindingsAndDirectBlockTable) {
+  const std::array keys{std::pair{std::string{"past.key"}, std::string{"present.key"}}};
+  const std::array values{std::pair{std::string{"past.value"}, std::string{"present.value"}}};
+  const auto node = [](const std::string& table, const std::string& slot_map, const std::string& extra,
+                       const std::string& key = "past.key", const std::string& value = "past.value",
+                       const std::string& present_key = "present.key", const std::string& present_value = "present.value",
+                       const std::string& key_scale = "", const std::string& value_scale = "") {
+    std::string bytes = ProtoBytes(4, "PagedAttention") + ProtoBytes(7, "com.microsoft");
+    for (const std::string& input : std::vector<std::string>{
+             "q", "k", "v", key, value, "cumulative", "past_length", table,
+             "", "", slot_map, "", "", "", key_scale, value_scale, "metadata"}) {
+      bytes += ProtoBytes(1, input);
+    }
+    return bytes + ProtoBytes(2, "attention") + ProtoBytes(2, present_key) +
+           ProtoBytes(2, present_value) + extra;
+  };
+  const auto model = [&](const std::string& main_node, const std::string& extra_node = {},
+                         const std::vector<std::string>& initializers = {},
+                         const std::vector<std::string>& extra_inputs = {},
+                         const std::vector<std::string>& extra_outputs = {}) {
+    std::string graph = ProtoBytes(1, main_node);
+    for (const std::string& init : initializers)
+      graph += ProtoBytes(5, ProtoBytes(8, init));
+    for (const std::string input : {"past.key", "past.value", "block_table", "other_table"})
+      graph += ProtoBytes(11, ProtoValueInfo(input));
+    for (const std::string& input : extra_inputs)
+      graph += ProtoBytes(11, ProtoValueInfo(input));
+    for (const std::string output : {"attention", "present.key", "present.value"})
+      graph += ProtoBytes(12, ProtoValueInfo(output));
+    for (const std::string& output : extra_outputs)
+      graph += ProtoBytes(12, ProtoValueInfo(output));
+    if (!extra_node.empty()) graph += ProtoBytes(1, extra_node);
+    return ProtoBytes(7, graph);
+  };
+  const auto accepts = [&](const std::string& bytes) {
+    return HasIsolatedPagedCacheBindings(bytes, "block_table", keys, values);
+  };
+  const auto good = node("block_table", "", "");
+  const auto valid = model(good);
+  EXPECT_TRUE(accepts(valid));
+  EXPECT_FALSE(accepts(model(good, ProtoBytes(4, "Shape") + ProtoBytes(1, "past.key") + ProtoBytes(2, "shape"))));
+  EXPECT_FALSE(accepts(model(good, ProtoBytes(4, "Shape") + ProtoBytes(1, "present.value") + ProtoBytes(2, "shape"))));
+  EXPECT_FALSE(accepts(model(node("other_table", "", ""))));
+  EXPECT_FALSE(accepts(model(node("block_table", "slots", ""))));
+  EXPECT_FALSE(accepts(model(node("block_table", "", ProtoBytes(5, ProtoBytes(6, ""))))));
+  EXPECT_FALSE(accepts(model(node("block_table", "", "", "past.value", "past.key"))));
+  EXPECT_FALSE(accepts(model(node("block_table", "", "", "past.key", "other.value", "present.key", "other.present"),
+                             node("block_table", "", "", "other.key", "past.value", "other.present", "present.value"))));
+  EXPECT_FALSE(accepts(model(good, good)));
+  EXPECT_FALSE(accepts(valid + valid));
+  EXPECT_FALSE(accepts({}));
+  EXPECT_FALSE(accepts(valid.substr(0, valid.size() - 1)));
+  EXPECT_FALSE(accepts(valid + ProtoBytes(20, "")));
+  EXPECT_FALSE(accepts(valid + ProtoBytes(25, "")));
+  EXPECT_FALSE(accepts(valid + "\x08" + std::string(9, '\x80') + "\x02"));
+
+  // Static per-tensor INT8 KV scale initializers on inputs 14/15 are accepted only when they are
+  // pure graph initializers (not inputs, outputs, or node-produced tensors).
+  const auto scaled = node("block_table", "", "", "past.key", "past.value", "present.key", "present.value",
+                           "k_scale", "v_scale");
+  EXPECT_TRUE(accepts(model(scaled, "", {"k_scale", "v_scale"})));
+  EXPECT_FALSE(accepts(model(scaled, "", {"k_scale"})));
+  EXPECT_FALSE(accepts(model(scaled, "", {"k_scale", "v_scale"}, {"k_scale"})));
+  EXPECT_FALSE(accepts(model(scaled, "", {"k_scale", "v_scale"}, {}, {"v_scale"})));
+  EXPECT_FALSE(accepts(model(scaled, ProtoBytes(4, "Constant") + ProtoBytes(2, "k_scale"), {"k_scale", "v_scale"})));
 }
 
 }  // namespace Generators::test

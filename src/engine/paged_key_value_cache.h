@@ -12,6 +12,7 @@
 
 #include "../cuda_vmm_paged_tensor.h"
 #include "../models/model_state_manifest.h"
+#include "../models/paged_cache_graph.h"
 #include "block.h"
 #include "engine_invariants.h"
 #include "paged_cache_reservation.h"
@@ -38,6 +39,18 @@ PagedSideBinding ResolvePagedKeyValueSideBinding(const Config::Model::Decoder& d
 // Values one (token, kv_head) row of a side buffer holds: 1 for rank 3 [num_blocks, block_size, kv_heads], the last
 // dimension for rank 4. Throws for another rank or a last dimension that is not static and positive.
 int64_t PagedSideExtent(const std::vector<int64_t>& shape, const std::string& name);
+
+// Owns the transient tensor handles; the cache owns the storage they alias.
+class PagedHostPayloadViews {
+ public:
+  void Bind(std::span<std::pair<OrtValue*, OrtValue*>> cache,
+            const OrtValue& block_table, size_t capacity,
+            PagedHostViewMode mode = PagedHostViewMode::PowerOfTwo);
+
+ private:
+  size_t blocks_{};
+  std::vector<std::unique_ptr<OrtValue>> views_;
+};
 
 inline size_t GetGraphBlockTableColumns(size_t max_blocks, size_t max_columns) {
   if (max_columns == 0) {
@@ -265,6 +278,12 @@ struct PagedKeyValueCache {
   // snapshot copies out the state and holds no reference into the cache.
   PagedCacheSnapshot Snapshot() const;
   PagedCacheSnapshot Snapshot(const PagedCacheReservation& reservation) const;
+  DeviceInterface* KvCacheDevice() const { return model_->p_device_kvcache_; }
+  void AppendTreeCompactionDescs(const void* request_id,
+                                 size_t past_slots,
+                                 std::span<const int32_t> accepted_nodes,
+                                 const PagedCacheReservation& reservation,
+                                 std::vector<TableRowCompactionDesc>& out) const;
 
   // Demand-paged VMM state: blocks [0, MappedVmmBlocks()) are physically backed.
   size_t MappedVmmBlocks() const noexcept { return mapped_vmm_blocks_; }
@@ -301,7 +320,7 @@ struct PagedKeyValueCache {
     std::string output_name;
   };
 
-  void BindCache(State& state);
+  void BindCache(State& state, const OrtValue& block_table);
 
   //   The key and the value cache is represented as an array of blocks. Each block contains
   //   a number of slots equal to the block size. Each slot contains num_kv_heads * head_width
@@ -351,6 +370,9 @@ struct PagedKeyValueCache {
   std::shared_ptr<ElasticKvMoeCoordinator> elastic_coordinator_;
   std::vector<VmmPagedTensor> vmm_tensors_;
   std::vector<LayerCache> cache_;  // Pair of key and value caches for all layers
+  bool use_host_payload_views_{};
+  PagedHostViewMode host_view_mode_{PagedHostViewMode::PowerOfTwo};
+  PagedHostPayloadViews host_payload_views_;
   // Scale caches in binding order: for each layer of cache_, the key scale then the value scale,
   // skipping a side whose input template is empty. BindCache() lays them out immediately after the
   // key/value inputs, so the block table inputs start at cache_.size() * 2 + scale_cache_.size().

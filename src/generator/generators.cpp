@@ -35,6 +35,7 @@
 #include "ep/webgpu/interface.h"
 #include "ep/openvino/interface.h"
 #include "ep/ryzenai/interface.h"
+#include "ep/vitisai/interface.h"
 #include "ep/amdgpu/interface.h"
 #include "ep/amdgpu/session_options.h"
 #include "engine/engine.h"
@@ -73,14 +74,15 @@ static bool _ = (Ort::InitApi(), false);
 bool SupportsContinuousDecoding(DeviceType device_type) noexcept {
   // Some models fall back to CPU attention, where continuation is valid because their KV cache is
   // also on CPU. Other listed providers preserve appendable KV state across generation turns.
-  constexpr std::array<DeviceType, 7> supported_devices{
+  constexpr std::array<DeviceType, 8> supported_devices{
       DeviceType::CPU,
       DeviceType::CUDA,
       DeviceType::WEBGPU,
       DeviceType::OpenVINO,
       DeviceType::NvTensorRtRtx,
       DeviceType::RyzenAI,
-      DeviceType::AMDGPU};
+      DeviceType::AMDGPU,
+      DeviceType::VitisAI};
   return std::find(supported_devices.begin(), supported_devices.end(), device_type) !=
          supported_devices.end();
 }
@@ -442,6 +444,10 @@ DeviceInterface* OrtGlobals::GetDeviceInterface(DeviceType type) {
       slot = owned_interfaces_.back().get();
       break;
     // DeviceType::AMDGPU is handled by the early return above (not cached).
+    case DeviceType::VitisAI:
+      owned_interfaces_.push_back(CreateVitisAIInterface(*env_));
+      slot = owned_interfaces_.back().get();
+      break;
     case DeviceType::CPU:
     default:
       owned_interfaces_.push_back(CreateCpuInterface());
@@ -472,6 +478,8 @@ std::string to_string(DeviceType device_type) {
       return "RyzenAI";
     case DeviceType::AMDGPU:
       return "AMDGPU";
+    case DeviceType::VitisAI:
+      return "VitisAI";
     default:
       throw std::runtime_error("Unknown device type");
   }
@@ -559,7 +567,7 @@ bool GeneratorParams::GetSearchBool(std::string_view name) const {
 
 void GeneratorParams::SetSpeculativeNumber(std::string_view name, double value) {
   // Bolt uses zero for target-only decoding. Accept it in the public setter
-  // before shared validation rejects it; other models retain the 1..16 bound.
+  // before shared validation rejects it for other models.
   if (config.model.type == "nemotron_bolt" && name == "max_draft_tokens" && value == 0) {
     speculative.max_draft_tokens = 0;
     return;
@@ -625,6 +633,7 @@ Generator::Generator(const Model& model, const GeneratorParams& params)
     : model_{model.shared_from_this()},
       generation_telemetry_{model.telemetry_session_id_, ModelType::IsTransducer(model.config_->model.type)},
       rng_{CreateRandomGenerator(params.search.random_seed)} {
+  ValidateStandaloneSpeculativeWidths(model.config_->model, params.speculative);
   if (params.speculative.ngram_chained_lookup && params.speculative.ngram_size == 0)
     throw std::runtime_error(
         "speculative.ngram_chained_lookup requires speculative.ngram_size to enable "
@@ -1074,20 +1083,34 @@ void Generator::SetInputs(const NamedTensors& named_tensors) {
     }
   }
 
-  cpu_span<int32_t> input_ids;
-  for (const auto& [name, tensor] : named_tensors) {
-    if (name == Config::Defaults::InputIdsName) {
-      input_ids = cpu_span<int32_t>(tensor->ort_tensor_->GetTensorMutableData<int32_t>(),
-                                    tensor->ort_tensor_->GetTensorTypeAndShapeInfo()->GetElementCount());
-    } else {
-      // If the nominal name is found in the map, use the graph name.
-      // Else, use the nominal name as the graph name.
-      [[maybe_unused]] const auto [graph_name, found] = model_->config_->GetGraphName(name);
-      extra_inputs_.push_back({graph_name, tensor});
+  const Tensor* input_ids_tensor = nullptr;
+  cpu_span<const int32_t> input_ids;
+  const auto previous_extra_count = extra_inputs_.size();
+  try {
+    for (const auto& [name, tensor] : named_tensors) {
+      if (name == Config::Defaults::InputIdsName) {
+        if (tensor->GetType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 ||
+            tensor->ort_tensor_->GetTensorMemoryInfo().GetDeviceType() != OrtMemoryInfoDeviceType_CPU)
+          throw std::runtime_error("SetInputs requires a CPU int32 input_ids tensor");
+        input_ids_tensor = tensor.get();
+        input_ids = {tensor->ort_tensor_->GetTensorData<int32_t>(), tensor->GetElementCount()};
+      } else {
+        // If the nominal name is found in the map, use the graph name.
+        // Else, use the nominal name as the graph name.
+        [[maybe_unused]] const auto [graph_name, found] = model_->config_->GetGraphName(name);
+        extra_inputs_.push_back({graph_name, tensor});
+      }
     }
+
+    if (state_->BindNamedInputs(input_ids_tensor, extra_inputs_))
+      set_extra_inputs_ = false;
+  } catch (...) {
+    // Drop references added by the rejected call so a retry binds only its own inputs.
+    extra_inputs_.resize(previous_extra_count);
+    throw;
   }
 
-  // Set any extra inputs (those defined in extra_inputs and those defined in the PresetExtraInputs registry)
+  // Set any extra inputs (those defined in extra_inputs and those defined in the PresetExtraInputs registry).
   if (set_extra_inputs_) {
     state_->SetExtraInputs(extra_inputs_);
     set_extra_inputs_ = false;

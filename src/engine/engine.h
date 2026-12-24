@@ -50,6 +50,7 @@ enum class EngineErrorCode : uint32_t {
   RequestUnserviceable = 4,
   EngineContractFailure = 5,
   EngineExecutionFailure = 6,
+  GuidanceDeadEnd = 7,
 };
 
 enum EngineEventFlag : uint32_t {
@@ -180,12 +181,17 @@ struct Engine : std::enable_shared_from_this<Engine>,
    * Engine health and performs no other work.
    *
    * @param events Caller-owned storage for internal Engine events.
+   * @param published_count If set, receives the populated count on every successful return, before
+   *     deferred warnings are logged, so a log callback can observe the events through the caller's buffer.
    * @return The number of populated records in the output prefix.
    */
-  size_t Run(std::span<EngineEvent> events);
+  size_t Run(std::span<EngineEvent> events, size_t* published_count = nullptr);
 
   /** @brief Throws unless called from the Engine owner thread. */
   void ValidateOwnerThread() const;
+
+  /** @brief Throws unless Run may start: on the owner thread and not from a log callback that Run invoked. */
+  void ValidateRunAllowed() const;
 
   /**
    * @brief Checks if there are any pending requests in the Engine.
@@ -201,6 +207,7 @@ struct Engine : std::enable_shared_from_this<Engine>,
    * @return Zero when this Engine cannot verify and roll back draft tokens.
    */
   size_t MaxDraftTokensPerStep() const;
+  size_t MaxDraftTreeTokensPerStep() const;
 
   /**
    * @brief Returns cumulative speculative-decoding work and acceptance statistics.
@@ -243,6 +250,8 @@ struct Engine : std::enable_shared_from_this<Engine>,
   void ReclaimAbandonedRequests();
   void CompleteNonresidentClosedRequests();
   size_t DrainPendingEvents(std::span<EngineEvent> events);
+  // Logs warnings deferred out of the step's error handlers after its events reach the caller.
+  void DeliverDeferredWarnings();
   void RetainEvent(EngineEvent event);
   void RunDynamic();
   void RunStatic();
@@ -382,6 +391,15 @@ struct Engine : std::enable_shared_from_this<Engine>,
   std::vector<std::vector<TargetTokenSelection>> dflash2_draft_distributions_;
   std::vector<Dflash2Lattice> dflash2_lattices_;
   std::vector<size_t> dflash2_draft_widths_;
+  // Adaptive UBTree size (Config::Model::Dflash2::adaptive_tree_budget): ORTGENAI_UBTREE_ADAPTIVE=0 disables it, and
+  // ORTGENAI_UBTREE_ADAPTIVE_MARGIN overrides the margin by which the full tree must out-earn its cost.
+  bool dflash2_adaptive_tree_enabled_{true};
+  float dflash2_adaptive_tree_margin_{1.25f};
+  std::vector<float> dflash2_tree_log_probs_;
+  std::vector<float> dflash2_tree_scores_;
+  struct Dflash2TrimmedTree {
+    std::vector<int32_t> tokens, parent_ids, depths;
+  } dflash2_tree_trimmed_;
   std::vector<std::pair<Request*, std::mt19937>> dflash2_rng_checkpoints_;
   size_t dflash2_consecutive_failures_{};
   bool dflash2_disabled_{};
@@ -389,6 +407,8 @@ struct Engine : std::enable_shared_from_this<Engine>,
   DeviceSpan<int32_t> mtp_device_chain_inputs_;
   EngineStepErrorFactory make_step_error_;
   const std::thread::id owner_thread_{std::this_thread::get_id()};
+  bool dflash2_gamma_warning_pending_{};
+  bool delivering_deferred_warnings_{};
   EngineHealth health_{EngineHealth::Healthy};
   std::exception_ptr fatal_error_;
   std::exception_ptr fatal_contract_fallback_error_;

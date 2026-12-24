@@ -307,6 +307,10 @@ DefaultKeyValueCacheBase::DefaultKeyValueCacheBase(State& state)
   const int max_length = state_.params_->search.max_length;
   const int windowed_cache_size =
       GetWindowedKeyValueCacheSize(model_, state_.params_->search, max_length);
+  const int64_t aligned_max_length =
+      past_present_share_buffer_
+          ? AlignKeyValueCacheCapacity(model_, max_length, input_name_strings_, output_name_strings_)
+          : max_length;
 
   if (windowed_cache_size > 0 &&
       // Beam reordering across a compacted cache is correct in principle but untested.
@@ -328,9 +332,9 @@ DefaultKeyValueCacheBase::DefaultKeyValueCacheBase(State& state)
         }
       }
 
-      // Set all layers to max_length (sequence dim only)
+      // Set all layers to aligned_max_length (sequence dim only)
       for (int layer_idx = 0; layer_idx < layer_count_; ++layer_idx) {
-        layer_shapes_[layer_idx][2] = max_length;
+        layer_shapes_[layer_idx][2] = aligned_max_length;
       }
 
       // Build model-layer-index to cache-slot-index mapping for sparse KV layouts
@@ -348,7 +352,7 @@ DefaultKeyValueCacheBase::DefaultKeyValueCacheBase(State& state)
         }
       }
       // Set shape_[2] to max of all layer shapes for RewindTo bounds checking
-      shape_[2] = std::max(max_length, windowed_cache_size);
+      shape_[2] = std::max(aligned_max_length, static_cast<int64_t>(windowed_cache_size));
     } else {
       // Uniform sliding window allocation (backward compatibility)
       shape_[2] = windowed_cache_size;
@@ -361,7 +365,7 @@ DefaultKeyValueCacheBase::DefaultKeyValueCacheBase(State& state)
     // not from max_length — see the auto-detection block earlier in this ctor.
     const int64_t cache_seq_len = fixed_kv_seq_len > 0
                                       ? fixed_kv_seq_len
-                                      : static_cast<int64_t>(state_.params_->search.max_length);
+                                      : aligned_max_length;
     shape_[2] = cache_seq_len;
 
     // If per-layer shapes exist (from head_dim auto-detection), update their sequence dim too

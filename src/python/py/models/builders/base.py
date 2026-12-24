@@ -79,6 +79,11 @@ def load_text_backbone_adapter(
     return base_container
 
 
+def tree_parent_ids_input_positions() -> dict[str, int]:
+    """Return the tree_parent_ids input index of each tree-aware com.microsoft op."""
+    return {"PagedAttention": 23, "VarlenCausalConvWithState": 13, "GatedDeltaNet": 13}
+
+
 class Model:
     def __init__(
         self, config=None, io_dtype=None, onnx_dtype=None, ep=None, cache_dir=None, extra_options=None,
@@ -651,6 +656,12 @@ class Model:
                 del self.input_names["block_table_windowed"]
             if not self.extra_options.get("prune_lm_head", False):
                 del self.input_names["logits_indices"]
+            if self.extra_options.get("tree_verification", False):
+                # UBTree verification packs a draft tree per request; each paged attention, causal conv, and
+                # GatedDeltaNet node reads the parent offsets to follow tree ancestry instead of token order.
+                self.input_names["tree_parent_ids"] = "tree_parent_ids"
+                self.input_types["tree_parent_ids"] = ir.DataType.INT32
+                self.input_shapes["tree_parent_ids"] = ["num_tokens"]
         else:
             for name in [
                 "block_table",
@@ -1468,6 +1479,8 @@ class Model:
             inputs["past_state_update_conv_value_names"] = "past_state_update.%d.conv_value"
         if "past_state_update.recurrent_capsule" in self.input_names:
             inputs["past_state_update_recurrent_capsule_names"] = "past_state_update.%d.recurrent_capsule"
+        if "tree_parent_ids" in self.input_names:
+            inputs["tree_parent_ids"] = self.input_names["tree_parent_ids"]
 
         # Create outputs dict
         outputs = {}
@@ -1797,6 +1810,10 @@ class Model:
             pad_token_id = ids[0]
 
         return bos_token_id, resolved_eos_token_id, pad_token_id
+
+    @classmethod
+    def load_tokenizer(cls, source, extra_options, **kwargs):
+        return AutoTokenizer.from_pretrained(source, trust_remote_code=extra_options.get("hf_remote", False), **kwargs)
 
     def save_processing(self, model_name_or_path, extra_kwargs, out_dir):
         tokenizer = AutoTokenizer.from_pretrained(
@@ -2568,7 +2585,7 @@ class Model:
 
         node_name = name.replace("constants", "constant_nodes")
         self.make_node("Constant", inputs=[], outputs=[name], name=node_name, value=tensor)
-        self.make_value(name, onnx_dtype, shape=[])
+        self.make_value(name, onnx_dtype, shape=tensor.shape)
 
     def make_gather(self, name, inputs, dtype, shape, axis):
         output = f"{name}/output_0"
@@ -2967,6 +2984,7 @@ class Model:
             # Inputs 11 and 12 follow the optional slots this emitter leaves empty.
             inputs.extend([""] * (11 - len(inputs)))
             inputs.extend([kwargs["pending_state_update"], kwargs["state_update_pending_count"]])
+        self.append_tree_parent_ids_input(inputs, 13)
 
         output = f"{name}/output_0"
         present_conv = kwargs["present_conv_state"]
@@ -4864,6 +4882,16 @@ class Model:
             optional_inputs.pop()
         inputs.extend(optional_inputs)
 
+    def append_tree_parent_ids_input(self, inputs, index):
+        """Bind the UBTree tree_parent_ids graph input at the op's schema `index` when it is exported."""
+        tree_parent_ids = getattr(self, "input_names", {}).get("tree_parent_ids", "")
+        if not tree_parent_ids:
+            return
+        if len(inputs) > index:
+            raise ValueError(f"tree_parent_ids must be input {index}, but {len(inputs)} inputs are already bound.")
+        inputs.extend([""] * (index - len(inputs)))
+        inputs.append(tree_parent_ids)
+
     def get_qk_norm_weight_inputs(self, **kwargs):
         # Shared by GroupQueryAttention and PagedAttention: both fuse the Q/K RMSNorm and both
         # require the pair to be provided together.
@@ -5098,6 +5126,7 @@ class Model:
             if not state_update_capacity:
                 raise ValueError("pending_state_update requires state_update_capacity")
             inputs.extend([kwargs["pending_state_update"], kwargs["state_update_pending_count"]])
+        self.append_tree_parent_ids_input(inputs, 13)
 
         output = f"{name}/output_0"
         present_recurrent = kwargs["present_recurrent_state"]
@@ -5239,6 +5268,7 @@ class Model:
             inputs.extend([""] * (17 - len(inputs)))
             inputs.extend(self.input_names[f"past_key_values.{side}_scale"][layer_id] for side in ("key", "value"))
             outputs.extend(self.output_names[f"present.{side}_scale"][layer_id] for side in ("key", "value"))
+        self.append_tree_parent_ids_input(inputs, 23)
         self.make_node(
             "PagedAttention",
             inputs=inputs,
@@ -7094,8 +7124,26 @@ class Model:
         # Make post-processing nodes
         self.make_aux_hidden_states()
         self.make_postprocessing_nodes()
+        self.validate_tree_parent_ids_bindings()
 
         del self.weights
+
+    def validate_tree_parent_ids_bindings(self):
+        """Reject an export whose tree_parent_ids input is not wired into every tree-aware op."""
+        tree_parent_ids = self.input_names.get("tree_parent_ids", "")
+        if not tree_parent_ids:
+            return
+        positions = tree_parent_ids_input_positions()
+        for node in self.model.graph:
+            index = positions.get(node.op_type)
+            if index is None or node.domain != "com.microsoft":
+                continue
+            bound = node.inputs[index] if len(node.inputs) > index else None
+            if bound is None or bound.name != tree_parent_ids:
+                raise ValueError(
+                    f"tree_verification requires {node.name} to read {tree_parent_ids} at input {index}; "
+                    "this model does not support tree verification."
+                )
 
     def is_layer(self, module):
         # Return whether the module represents a layer in the model

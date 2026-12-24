@@ -122,6 +122,7 @@ struct Outcome {
   std::vector<int32_t> tokens;
   GenerationFinishReason finish_reason{GenerationFinishReason::None};
   int32_t matched_stop_string_index{-1};
+  int32_t terminal_token_id{-1};
   TurnUsage usage{};
   size_t runs{};
   size_t finished_events{};
@@ -168,6 +169,7 @@ class Qwen4GraphEngineTest : public ::testing::Test {
           ++outcome.finished_events;
           outcome.finish_reason = event.finish_reason;
           outcome.matched_stop_string_index = event.matched_stop_string_index;
+          outcome.terminal_token_id = event.terminal_token_id;
           outcome.usage = event.usage;
         }
       }
@@ -2221,6 +2223,199 @@ TEST_F(Qwen4GraphEngineTest, UnsupportedTurnOptionsAreRejectedBeforeTheRequestCh
   EXPECT_NO_THROW(request->BeginTurn(prompt, greedy));
   EXPECT_EQ(RunToCompletion(*engine, request).tokens, Expected(4, 2));
 }
+
+TEST_F(Qwen4GraphEngineTest, UnsupportedGuidanceIsRejectedBeforeTheTurnStarts) {
+  // In a guidance build test a backend without a logits callback; otherwise test a capable backend.
+  device_->sampling_supported = !USE_GUIDANCE;
+  auto engine = MakeEngine();
+  auto request = engine->CreateRequest();
+  const auto prompt = Prompt(4);
+  auto options = Limit(2);
+  options.request = request;
+  options.guidance_type = "lark_grammar";
+  options.guidance_data = "start: <[32]>";
+  EXPECT_THROW(request->BeginTurn(prompt, options), std::runtime_error);
+  EXPECT_TRUE(request->IsAwaitingFirstTurn());
+  EXPECT_TRUE(device_->calls.empty());
+
+  options.guidance_type.clear();
+  options.guidance_data.clear();
+  request->BeginTurn(prompt, options);
+  EXPECT_EQ(RunToCompletion(*engine, request).tokens, Expected(4, 2));
+}
+
+#if USE_GUIDANCE
+TEST_F(Qwen4GraphEngineTest, GuidedAdmissionRejectsUnsupportedOptionsWithoutMutatingRequest) {
+  model_ = CreateModel(GetOrtEnv(), MODEL_PATH "hf-internal-testing/tiny-random-gpt2-fp32");
+  model_->config_->engine.dynamic_batching.reset();
+  device_->sampling_supported = true;
+  auto engine = MakeEngine();
+  auto request = engine->CreateRequest();
+  const auto prompt = Prompt(4);
+  auto options = Limit(8);
+  options.request = request;
+  options.guidance_type = "lark_grammar";
+  options.guidance_data = "start: <[32]>";
+  options.do_sample = true;
+  options.top_k = 5;
+  EXPECT_THROW(request->BeginTurn(prompt, options), std::runtime_error);
+  options.do_sample = false;
+  options.top_k.reset();
+  options.guidance_fast_forward = true;
+  EXPECT_THROW(request->BeginTurn(prompt, options), std::runtime_error);
+  options.guidance_fast_forward = false;
+  options.guidance_data = "start: missing_rule";
+  EXPECT_THROW(request->BeginTurn(prompt, options), std::runtime_error);
+  EXPECT_TRUE(request->IsAwaitingFirstTurn());
+  EXPECT_TRUE(device_->calls.empty());
+}
+
+TEST_F(Qwen4GraphEngineTest, GuidedTurnsMaskPrefillAndDecodeUntilAnEosAliasIsLegal) {
+  model_ = CreateModel(GetOrtEnv(), MODEL_PATH "hf-internal-testing/tiny-random-gpt2-fp32");
+  model_->config_->engine.dynamic_batching.reset();
+  model_->config_->model.eos_token_id = {98, 57};
+  device_->sampling_supported = true;
+  device_->sampled_logits.assign(model_->config_->model.vocab_size, -1000.0f);
+  device_->sampled_logits[57] = 5.0f;
+  device_->sampled_logits[98] = 4.0f;
+  device_->sampled_logits[32] = 3.0f;  // A is preferred even after it has already been consumed.
+  device_->sampled_logits[34] = 2.0f;  // C
+  auto engine = MakeEngine();
+  auto request = engine->CreateRequest();
+  auto options = Limit(8);
+  options.request = request;
+  options.guidance_type = "lark_grammar";
+  options.guidance_data = "start: <[32]> <[34]>";
+  request->BeginTurn(Prompt(4), options);
+
+  const auto outcome = RunToCompletion(*engine, request);
+  EXPECT_EQ(outcome.failure_flags, 0u);
+  EXPECT_EQ(outcome.tokens, (std::vector<int32_t>{32, 34}));
+  EXPECT_EQ(outcome.finish_reason, GenerationFinishReason::EosToken);
+  EXPECT_EQ(outcome.terminal_token_id, 57);
+  EXPECT_EQ(engine->GetSpeculativeStats().draft_tokens_proposed, 0u);
+}
+
+TEST_F(Qwen4GraphEngineTest, GuidedTurnBypassesSharedPrefixAndCanContinueAfterItsLimit) {
+  model_ = CreateModel(GetOrtEnv(), MODEL_PATH "hf-internal-testing/tiny-random-gpt2-fp32");
+  model_->config_->engine.dynamic_batching.reset();
+  device_->prefix_caching = true;
+  device_->sampling_supported = true;
+  device_->sampled_logits.assign(model_->config_->model.vocab_size, -1000.0f);
+  device_->sampled_logits[32] = 3.0f;
+  auto engine = MakeEngine();
+  const auto prompt = Prompt(5);
+  auto unguided = Begin(*engine, prompt, 1);
+  RunToCompletion(*engine, unguided);
+  unguided->Close();
+  ASSERT_EQ(device_->CallCount("capture"), 1u);
+
+  auto request = engine->CreateRequest();
+  auto guided = Limit(1);
+  guided.request = request;
+  guided.guidance_type = "lark_grammar";
+  guided.guidance_data = "start: <[32]> <[34]>";
+  request->BeginTurn(prompt, guided);
+  const auto limited = RunToCompletion(*engine, request);
+  EXPECT_EQ(limited.tokens, (std::vector<int32_t>{32}));
+  EXPECT_EQ(limited.finish_reason, GenerationFinishReason::TurnLimit);
+  EXPECT_EQ(limited.usage.cached_prompt_tokens, 0u);
+  EXPECT_EQ(device_->CallCount("restore:5"), 0u);
+
+  auto follow_up = Limit(2);
+  follow_up.request = request;
+  const std::vector<int32_t> input{40};
+  request->BeginTurn(input, follow_up);
+  EXPECT_EQ(RunToCompletion(*engine, request).tokens, Expected(prompt.size() + 2, 2));
+}
+
+TEST_F(Qwen4GraphEngineTest, GuidanceDeadEndAtPrefillDoesNotStartDecode) {
+  model_ = CreateModel(GetOrtEnv(), MODEL_PATH "hf-internal-testing/tiny-random-gpt2-fp32");
+  model_->config_->engine.dynamic_batching.reset();
+  device_->sampling_supported = true;
+  device_->sampled_logits.assign(model_->config_->model.vocab_size, -std::numeric_limits<float>::infinity());
+  device_->sampled_logits[32] = 1.0f;
+  auto engine = MakeEngine();
+  auto request = engine->CreateRequest();
+  auto options = Limit(8);
+  options.request = request;
+  options.guidance_type = "lark_grammar";
+  options.guidance_data = "start: <[34]>";
+  const auto turn = request->BeginTurn(Prompt(4), options);
+
+  EXPECT_EQ(RunUntilFailure(*engine), EngineErrorCode::GuidanceDeadEnd);
+  EXPECT_EQ(device_->cycles_enqueued, 0u);
+  EXPECT_THROW(request->BeginTurn(Prompt(4), options), std::runtime_error);
+  EXPECT_THROW(engine->RewindRequestToStartOfTurn(request, turn), std::runtime_error);
+  EXPECT_EQ(RunToCompletion(*engine, Begin(*engine, Prompt(4), 2)).tokens, Expected(4, 2));
+}
+
+TEST_F(Qwen4GraphEngineTest, GuidedSlotJoinsNeighborsAndFailsWithoutRetiringThem) {
+  model_ = CreateModel(GetOrtEnv(), MODEL_PATH "hf-internal-testing/tiny-random-gpt2-fp32");
+  model_->config_->engine.dynamic_batching.reset();
+  device_ = std::make_shared<ScriptedQwen4Device>(68, true, 2);
+  device_->sampling_supported = true;
+  device_->sampled_logits.assign(model_->config_->model.vocab_size, -std::numeric_limits<float>::infinity());
+  device_->sampled_logits[32] = 1.0f;
+  auto engine = MakeEngine();
+  auto guided = engine->CreateRequest();
+  auto options = Limit(12);
+  options.request = guided;
+  options.guidance_type = "lark_grammar";
+  options.guidance_data = "start: <[32]> <[32]> <[34]>";
+  guided->BeginTurn(Prompt(4), options);
+  auto neighbor = Begin(*engine, Prompt(4, 20), 12);
+
+  const auto outcomes = RunAllToCompletion(*engine, {guided, neighbor});
+  EXPECT_EQ(outcomes[0].tokens, (std::vector<int32_t>{32, 32}));
+  EXPECT_NE(outcomes[0].failure_flags & EngineEventFlagFailed, 0u);
+  EXPECT_EQ(outcomes[1].failure_flags, 0u);
+  EXPECT_EQ(outcomes[1].tokens, Expected(4, 12));
+  EXPECT_GT(engine->GetSpeculativeStats().draft_tokens_proposed, 0u);
+  EXPECT_EQ(RunToCompletion(*engine, Begin(*engine, Prompt(4), 3)).tokens, Expected(4, 3));
+}
+
+TEST_F(Qwen4GraphEngineTest, GuidedSlotResumesAfterItsOnlyPeerIsRetired) {
+  for (const bool close : {false, true}) {
+    SCOPED_TRACE(close ? "close peer" : "cancel peer");
+    model_ = CreateModel(GetOrtEnv(), MODEL_PATH "hf-internal-testing/tiny-random-gpt2-fp32");
+    model_->config_->engine.dynamic_batching.reset();
+    model_->config_->model.eos_token_id = {98};
+    device_ = std::make_shared<ScriptedQwen4Device>(68, true, 2);
+    device_->sampling_supported = true;
+    device_->sampled_logits.assign(model_->config_->model.vocab_size, -1000.0f);
+    device_->sampled_logits[98] = 5.0f;
+    device_->sampled_logits[32] = 3.0f;
+    device_->sampled_logits[34] = 2.0f;
+    auto engine = MakeEngine();
+    auto guided = engine->CreateRequest();
+    auto options = Limit(8);
+    options.request = guided;
+    options.guidance_type = "lark_grammar";
+    options.guidance_data = "start: <[32]> <[34]>";
+    guided->BeginTurn(Prompt(4), options);
+
+    auto peer = engine->CreateRequest();
+    options = Limit(12);
+    options.request = peer;
+    const auto turn = peer->BeginTurn(Prompt(4, 20), options);
+    std::array<EngineEvent, 16> events;
+    ASSERT_EQ(engine->Run(events), 2u);
+    EXPECT_EQ(device_->CallCount("enqueue_batch:1"), 1u);
+    if (close) {
+      peer->Close();
+    } else {
+      ASSERT_TRUE(engine->CancelRequest(peer, turn));
+    }
+
+    const auto outcome = RunToCompletion(*engine, guided);
+    EXPECT_EQ(outcome.failure_flags, 0u);
+    EXPECT_EQ(outcome.tokens, (std::vector<int32_t>{34}));
+    EXPECT_EQ(outcome.finish_reason, GenerationFinishReason::EosToken);
+    EXPECT_EQ(RunToCompletion(*engine, Begin(*engine, Prompt(4), 3)).tokens, Expected(4, 3));
+  }
+}
+#endif
 
 TEST_F(Qwen4GraphEngineTest, SampledTurnsUseTheTargetDistributionAndDoNotCountDrafts) {
   device_->sampling_supported = true;

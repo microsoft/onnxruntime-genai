@@ -12,6 +12,7 @@
 #include "ort_genai_c.h"
 #include "generator/generators.h"
 #include "models/model.h"
+#include "models/session_options.h"
 #include "constrained_logits_processor.h"
 #include "runtime_settings.h"
 #include "search.h"
@@ -1056,6 +1057,12 @@ OgaResult* OGA_API_CALL OgaSpeculativeStatsGetCount(
     *value = stats->dflash2_disables;
   else if (key == "dflash2_admission_misses")
     *value = stats->dflash2_admission_misses;
+  else if (key == "dflash2_adaptive_width_2")
+    *value = stats->dflash2_adaptive_width_2;
+  else if (key == "dflash2_adaptive_width_4")
+    *value = stats->dflash2_adaptive_width_4;
+  else if (key == "dflash2_adaptive_width_7")
+    *value = stats->dflash2_adaptive_width_7;
   else if (key == "full_accept_rounds")
     *value = stats->full_accept_rounds;
   else if (key == "partial_accept_rounds")
@@ -1784,9 +1791,10 @@ OgaResult* OgaEngineRun(
     throw std::runtime_error(
         "Cannot use an Engine event Buffer after its Engine has been destroyed.");
   }
-  bound_engine->ValidateOwnerThread();
+  bound_engine->ValidateRunAllowed();
   buffer->Invalidate();
-  buffer->count = bound_engine->Run(buffer->events);
+  // Run publishes the count before it logs deferred warnings, so log callbacks can read the events.
+  bound_engine->Run(buffer->events, &buffer->count);
   return nullptr;
   OGA_CATCH
 }
@@ -2490,7 +2498,9 @@ void OGA_API_CALL OgaRegisterExecutionProviderLibrary(const char* registration_n
 #endif
 
 void OGA_API_CALL OgaUnregisterExecutionProviderLibrary(const char* registration_name) {
-  Ort::UnregisterExecutionProviderLibrary(&(Generators::GetOrtEnv()), registration_name);
+  // ONNX Runtime requires every session on a library to be gone before it is unregistered, so the provider that keeps
+  // sessions on it first releases them (or throws, leaving the library registered, while they are still in use).
+  Generators::UnregisterExecutionProviderLibrary(registration_name);
 }
 
 OgaResult* OGA_API_CALL OgaCreateStreamingProcessor(OgaModel* model, OgaStreamingProcessor** out) {

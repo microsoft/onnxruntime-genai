@@ -32,12 +32,13 @@ namespace fs = std::filesystem;
 namespace engine_benchmark {
 namespace {
 
-// versions.json is staged beside the running executable.
+// versions.json is staged beside the executable only by the Linux CUDA dependency resolver. Without
+// it the recorded versions stay "unknown".
 nlohmann::json ReadStagedVersions(const fs::path& executable) {
   const fs::path versions_path = executable.parent_path() / "versions.json";
   std::ifstream file(versions_path, std::ios::binary);
   if (!file) {
-    throw std::runtime_error("versions.json not found beside executable: " + executable.string());
+    return nlohmann::json::object();
   }
 
   nlohmann::json versions;
@@ -55,6 +56,9 @@ std::vector<ScenarioConfig> ParseScenarioConfigs(const nlohmann::json& root) {
       config.concurrency = e.value("concurrency", config.concurrency);
       if (e.contains("prompt_length_k")) {
         config.prompt_length_k = e.at("prompt_length_k").get<int>();
+      }
+      if (e.contains("alternate_prompt_length_k")) {
+        config.alternate_prompt_length_k = e.at("alternate_prompt_length_k").get<int>();
       }
       config.model_path = e.value("model_path", std::string{});
       config.execution_provider = e.value("execution_provider", config.execution_provider);

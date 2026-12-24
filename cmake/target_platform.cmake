@@ -1,10 +1,10 @@
-# Normalize the target platform to x64, arm64, or powerpc. Additional architectures can be added as needed.
+# Normalize the target platform to x64, arm64, powerpc, or riscv64. Additional architectures can be added as needed.
 #
 # This logic is intentionally kept in a small standalone module (rather than inline in
 # global_variables.cmake) so that standalone SDK projects (e.g. src/python, src/java) built
 # incrementally against a prebuilt core can reuse it without pulling in the full core build.
 #
-# Sets: genai_target_platform (one of: x64, arm64, powerpc)
+# Sets: genai_target_platform (one of: x64, arm64, powerpc, riscv64)
 
 if (MSVC)
   if (CMAKE_VS_PLATFORM_NAME)
@@ -59,6 +59,8 @@ else()
     set(genai_target_platform "x64")
   elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "powerpc")
     set(genai_target_platform "powerpc")
+  elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^riscv64.*")
+    set(genai_target_platform "riscv64")
   else()
     message(FATAL_ERROR "Unsupported architecture. CMAKE_SYSTEM_PROCESSOR: ${CMAKE_SYSTEM_PROCESSOR}")
   endif()
