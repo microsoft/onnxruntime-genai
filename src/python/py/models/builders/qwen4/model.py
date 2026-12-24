@@ -10,8 +10,7 @@ from builder_config import serialize_genai_config
 from huggingface_hub import snapshot_download
 from transformers import CONFIG_MAPPING, PretrainedConfig
 
-from ..mtp import MTPModel
-from ..qwen3_5.model import Qwen35MoEModel
+from ..mtp import BlockDrafterModel
 from .embedding import Qwen4ExpEmbeddingModel
 from .engram import Qwen4ExpEngramModel
 from .mtp import Qwen4ExpMTPTextModel
@@ -19,7 +18,7 @@ from .text import Qwen4ExpTextModel
 from .vision import Qwen4ExpVisionModel, save_image_processor
 
 
-class Qwen4ExpModel(Qwen35MoEModel):
+class Qwen4ExpModel(BlockDrafterModel):
     """Composite builder that emits Qwen4-Exp vision, embedding, and text graphs."""
 
     @classmethod
@@ -43,10 +42,13 @@ class Qwen4ExpModel(Qwen35MoEModel):
         resolved.name_or_path = model_name_or_path
         return resolved
 
-    def get_decoder_model_class(self):
-        return Qwen4ExpTextModel
-
-    def configure_decoder(self, config, extra_options):
+    def __init__(self, config, io_dtype, onnx_dtype, ep, cache_dir, extra_options):
+        super().__init__()
+        self.config = config
+        self.extra_options = copy.deepcopy(extra_options)
+        self.text_only = self.extra_options.get("text_only", False)
+        decoder_options = self.make_mtp_init(config, self.extra_options)
+        self.decoder = Qwen4ExpTextModel(copy.deepcopy(config), io_dtype, onnx_dtype, ep, cache_dir, decoder_options)
         self.decoder.model_type = "qwen4_exp_text" if self.text_only else "qwen3_5"
         # Implicit exclusion serves the legacy merge graph, not a standalone lookup.
         self.decoder.embed_attrs["emit_component"] = self.decoder.use_paged_attention and self.extra_options.get(
@@ -60,27 +62,28 @@ class Qwen4ExpModel(Qwen35MoEModel):
                 raise ValueError("Packed Qwen4-Exp vision does not support MTP; set exclude_mtp=true.")
             if any(self.extra_options.get(option) for option in self.block_drafter_options):
                 raise ValueError("Packed Qwen4-Exp vision does not support block drafters.")
+        self.mtp = None
         if self.mtp_attrs["build"]:
             self.decoder.hyper_connection_attrs["emit_pre_final_hidden_states"] = True
             self.decoder.output_shapes["hidden_states"] = self.decoder.make_hidden_state_shape(
                 last_dim=self.decoder.hyper_connection_attrs["hidden_size"]
             )
-
-    def validate_composite_config(self, config):
+            self.make_mtp_model(config, io_dtype, onnx_dtype, ep, cache_dir, decoder_options)
+        self.make_dflash2_init(io_dtype, self.extra_options)
+        self.input_path = None
         self.vision = None
         self.vision_config = getattr(config, "vision_config", None)
-
-    def __init__(self, config, io_dtype, onnx_dtype, ep, cache_dir, extra_options):
-        self.config = config
-        self.extra_options = copy.deepcopy(extra_options)
-        self.text_only = self.extra_options.get("text_only", False)
-        super().__init__(config, io_dtype, onnx_dtype, ep, cache_dir, self.extra_options)
-        self.input_path = None
 
         text_config = config.text_config
         self.bos_token_id = text_config.bos_token_id
         self.eos_token_id = text_config.eos_token_id
         self.pad_token_id = text_config.pad_token_id
+        self.vocab_size = self.decoder.vocab_size
+        self.hf_token = self.decoder.hf_token
+        self.hf_remote = self.decoder.hf_remote
+        self.context_length = self.decoder.context_length
+        self.exclude_embeds = self.decoder.exclude_embeds
+        self.model_type = self.decoder.model_type
 
     def is_packed_vision(self):
         # Qwen4-Exp also excludes decoder embeddings implicitly for its legacy merge export.
@@ -91,7 +94,7 @@ class Qwen4ExpModel(Qwen35MoEModel):
         )
 
     def make_mtp_init(self, config, extra_options):
-        decoder_options = MTPModel.make_mtp_init(self, config, extra_options)
+        decoder_options = super().make_mtp_init(config, extra_options)
         block_drafter = self.requested_block_drafter(extra_options)
         if block_drafter and self.is_packed_vision():
             raise ValueError("Packed Qwen4-Exp vision does not support block drafters.")
