@@ -90,6 +90,7 @@ struct StagedTestHooks {
   std::atomic<long long> global_cleanups{0};
   std::atomic<long long> live_pinned{0};
   std::atomic<long long> unfenced_drains{0};
+  std::atomic<long long> environment_reads{0};
 };
 static StagedTestHooks g_test_hooks;
 
@@ -108,6 +109,7 @@ static inline void hook_launch() { g_test_hooks.staged_launches.fetch_add(1, std
 static inline void hook_cleanup() { g_test_hooks.global_cleanups.fetch_add(1, std::memory_order_relaxed); }
 static inline void hook_pinned(int delta) { g_test_hooks.live_pinned.fetch_add(delta, std::memory_order_relaxed); }
 static inline void hook_unfenced_drain() { g_test_hooks.unfenced_drains.fetch_add(1, std::memory_order_relaxed); }
+static inline void hook_environment_read() { g_test_hooks.environment_reads.fetch_add(1, std::memory_order_relaxed); }
 #else
 static inline cudaError_t hook_fault(int) { return cudaSuccess; }
 static inline void hook_gather(long long = 1) {}
@@ -115,6 +117,7 @@ static inline void hook_launch() {}
 static inline void hook_cleanup() {}
 static inline void hook_pinned(int) {}
 static inline void hook_unfenced_drain() {}
+static inline void hook_environment_read() {}
 #endif
 
 template <typename T>
@@ -264,10 +267,24 @@ static_assert(kStateWords + 2 <= kScalarWords, "the state and the two context wo
 
 struct PleAsyncFoldJob;
 
+// Tuning settings of the staged PLE gather, from the environment. A table's settings are read when it is registered, on the
+// thread that registers it, and the prefetch and gather workers use these copies: the engine changes the environment around
+// every ORT Run (Qwen4OrtEnvScope) while the workers run, and getenv must not run concurrently with setenv.
+struct PleGatherSettings {
+  int span = 64;        // ORT_QWEN4_PLE_GATHER_SPAN: rows that a thread of a prefill gather claims at a time
+  bool timing = false;  // QWEN4_PLE_TIMING: report the time of the decode gathers
+#ifdef _WIN32
+  int decode_workers = 4;    // ORT_QWEN4_PLE_DECODE_WORKERS: the first table that needs the shared workers decides
+  int decode_mt_min = 16;    // ORT_QWEN4_PLE_DECODE_MT_MIN: misses from which a decode gather uses the workers (0: never)
+  int decode_mt_slices = 8;  // ORT_QWEN4_PLE_DECODE_SLICES
+#endif
+};
+
 struct StagedPleWorkspace {
   std::mutex mu;
   std::atomic<bool> retired{false};
   PleParams params{};
+  PleGatherSettings settings;
   // The device the workspace is bound to (see staged_bind_device): the one that was current when a call last found it without
   // CUDA resources and staged something in it. Meaningful only while has_cuda_allocations().
   int owner_device = -1;
@@ -475,7 +492,9 @@ struct PendingStagedBuffers {
   }
 };
 
+// Never call this on a worker thread: see PleGatherSettings.
 static std::string read_ple_env_single(const char* name) {
+  hook_environment_read();
 #ifdef _WIN32
   char buf[128]{};
   ::SetLastError(ERROR_SUCCESS);
@@ -503,6 +522,24 @@ static std::string read_ple_env(const char* name) {
     return read_ple_env_single(legacy.c_str());
   }
   return {};
+}
+
+static PleGatherSettings read_ple_gather_settings() {
+  PleGatherSettings settings;
+  const auto read_int = [](const char* name, int fallback) {
+    const std::string value = read_ple_env(name);
+    return value.empty() ? fallback : std::atoi(value.c_str());
+  };
+  const int span = read_int("ORT_QWEN4_PLE_GATHER_SPAN", settings.span);
+  if (span >= 8 && span <= 4096) settings.span = span;
+  const std::string timing = read_ple_env("QWEN4_PLE_TIMING");
+  settings.timing = !timing.empty() && timing != "0";
+#ifdef _WIN32
+  settings.decode_workers = std::clamp(read_int("ORT_QWEN4_PLE_DECODE_WORKERS", settings.decode_workers), 1, 12);
+  settings.decode_mt_min = read_int("ORT_QWEN4_PLE_DECODE_MT_MIN", settings.decode_mt_min);
+  settings.decode_mt_slices = std::clamp(read_int("ORT_QWEN4_PLE_DECODE_SLICES", settings.decode_mt_slices), 2, 32);
+#endif
+  return settings;
 }
 
 static size_t resolve_ple_cache_slots() {
@@ -973,11 +1010,7 @@ struct PleGatherPool {
     t.ctx0 = ctx0;
     t.ctx1 = ctx1;
     t.n = n;
-    const std::string env_span = read_ple_env("ORT_QWEN4_PLE_GATHER_SPAN");
-    if (!env_span.empty()) {
-      const int parsed_span = std::atoi(env_span.c_str());
-      if (parsed_span >= 8 && parsed_span <= 4096) t.span = parsed_span;
-    }
+    t.span = ws.settings.span;
     t.row_stride = row_stride;
     t.dst_base = dst_base;
     t.next_row.store(0, std::memory_order_relaxed);
@@ -1038,12 +1071,10 @@ static PleGatherPool* get_ple_gather_pool_locked() {
 static std::mutex g_ple_decode_pool_mu;
 static std::shared_ptr<qwen4_plane::ParallelPool> g_ple_decode_pool;
 
-static std::shared_ptr<qwen4_plane::ParallelPool> get_ple_decode_pool() {
+static std::shared_ptr<qwen4_plane::ParallelPool> get_ple_decode_pool(int workers) {
   std::lock_guard<std::mutex> lock(g_ple_decode_pool_mu);
   if (!g_ple_decode_pool) {
     try {
-      const std::string v = read_ple_env("ORT_QWEN4_PLE_DECODE_WORKERS");
-      const int workers = std::clamp(v.empty() ? 4 : std::atoi(v.c_str()), 1, 12);
       g_ple_decode_pool = std::make_shared<qwen4_plane::ParallelPool>(workers);
     } catch (const std::bad_alloc&) {
       return nullptr;
@@ -1117,17 +1148,10 @@ static PleBatchMisses host_gather_ple_rows_batch(StagedPleWorkspace& ws, int row
   if (num_misses > 0) {
     bool gathered_parallel = false;
 #ifdef _WIN32
-    static const int decode_mt_min = [] {
-      const std::string v = read_ple_env("ORT_QWEN4_PLE_DECODE_MT_MIN");
-      return v.empty() ? 16 : std::atoi(v.c_str());
-    }();
-    static const int decode_mt_slices = [] {
-      const std::string v = read_ple_env("ORT_QWEN4_PLE_DECODE_SLICES");
-      const int parsed = v.empty() ? 8 : std::atoi(v.c_str());
-      return std::clamp(parsed, 2, 32);
-    }();
+    const int decode_mt_min = ws.settings.decode_mt_min;
+    const int decode_mt_slices = ws.settings.decode_mt_slices;
     if (decode_mt_min > 0 && num_misses >= decode_mt_min) {
-      if (auto pool = get_ple_decode_pool()) {
+      if (auto pool = get_ple_decode_pool(ws.settings.decode_workers)) {
         struct DecodeMissBatchCtx {
           std::atomic<int> next_miss{0};
           int slice{0};
@@ -2286,10 +2310,7 @@ static cudaError_t resolve_staged_ple_geometry(const void* P, cudaStream_t strea
 static void gather_staged_fold_rows(StagedPleWorkspace& ws, const StagedFoldRows& step, const i64* c0,
                                     int rows, int gather_rows, unsigned char* host_rows) {
   constexpr size_t kRowBytes = StagedPleWorkspace::kPrepRingRowBytes;
-  static const bool ple_timing = [] {
-    const std::string v = read_ple_env("QWEN4_PLE_TIMING");
-    return !v.empty() && v != "0";
-  }();
+  const bool ple_timing = ws.settings.timing;
   const auto tg0 = ple_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   const auto misses = host_gather_ple_rows_batch(ws, gather_rows, step.tok, c0, step.c1, host_rows, kRowBytes);
   if (ple_timing) {
@@ -2602,6 +2623,7 @@ QWEN4_PLANE_EXPORT void qwen4_plane_set_ple_host_params(const void* params) {
     return;
   }
   const PleParams* hp = static_cast<const PleParams*>(params);
+  const PleGatherSettings settings = read_ple_gather_settings();
   for (;;) {
     std::shared_ptr<PleAsyncFoldJob> pending_prefetch;
     std::shared_ptr<StagedPleWorkspace> removed;
@@ -2619,6 +2641,7 @@ QWEN4_PLANE_EXPORT void qwen4_plane_set_ple_host_params(const void* params) {
           }
           std::lock_guard<std::mutex> ws_lock(ws->mu);
           ws->params = *hp;
+          ws->settings = settings;
           ws->reset_cache();
           ++ws->gpu_submit_epoch;
           g_last_staged_host_key = params;
@@ -3605,6 +3628,7 @@ QWEN4_PLANE_EXPORT int qwen4_plane_test_stats(Qwen4PlaneTestStats* stats) {
   }
 #endif
   stats->ple_cache_slots = ple_cache_slots;
+  stats->environment_reads = g_test_hooks.environment_reads.load(std::memory_order_relaxed);
   return 0;
 }
 

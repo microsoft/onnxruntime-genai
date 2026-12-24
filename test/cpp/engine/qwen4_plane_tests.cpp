@@ -6733,15 +6733,15 @@ TEST_F(Qwen4PlanePleRowsTest, PrepFoldAsyncMatchesSyncPrepAcrossRepeatedAndConcu
     ~Registration() { plane.unset_ple_host_params(&params); }
   } registration{*plane_, params};
 
-  // Also verify ORT_QWEN4_PLE_GATHER_SPAN runtime override produces identical prefill rows.
+  // Also verify that an ORT_QWEN4_PLE_GATHER_SPAN override produces identical prefill rows.
   {
     std::vector<int64_t> toks(65);
     for (size_t i = 0; i < toks.size(); ++i) toks[i] = static_cast<int64_t>((i * 19 + 3) % 1024);
     const FoldContext ctx{{5, 9}};
     auto run_span = [&](const char* span_val) {
-      // Clear the n-gram cache before each run so both spans exercise table-miss and prefetch paths.
-      plane_->set_ple_host_params(&params);
+      // Registering the table reads the span and clears the n-gram cache, so both spans exercise the table misses.
       Generators::test::ScopedEnvironmentVariable span_env{"ORT_QWEN4_PLE_GATHER_SPAN", span_val};
+      plane_->set_ple_host_params(&params);
       const PlaneBuffer d_toks = device.Upload(toks);
       const PlaneBuffer d_ctx_in = device.UploadBytes(ctx.data(), sizeof(ctx));
       const PlaneBuffer d_ctx_out = device.Filled(sizeof(ctx), 0xAB);
@@ -7601,6 +7601,41 @@ TEST_F(Qwen4PlaneGatherPoolTest, AThreadThatCannotAllocateItsScratchFailsThePref
 
   ASSERT_EQ(rig.PleRows(second), 0);
   EXPECT_EQ(rig.ReadPle(second.size()), rig.ExpectedPle(second));
+}
+
+// The engine publishes hints to ORT in the process environment around every Run (Qwen4OrtEnvScope), while the worker of the
+// plane prefetches the rows of the next chunk or gathers those of a fold. getenv must not run concurrently with setenv, so the
+// gathers use the settings that were read when the table was registered.
+TEST_F(Qwen4PlaneGatherPoolTest, GathersDoNotLookUpTheEnvironment) {
+  if ((plane_->capabilities & QWEN4_PLANE_CAP_Q8_0_PLE) == 0) GTEST_SKIP() << "the plane library has no Q8_0 PLE";
+  ASSERT_NE(plane_->prefetch_ple_rows, nullptr);
+  ASSERT_NE(plane_->prep_fold_async, nullptr);
+  KernelTestDevice device{*plane_};
+  HashedPleTable table{*plane_, device, QWEN4_PLANE_PLE_FORMAT_Q8_0, /*staged=*/true};
+  const FoldState state = FoldScenarios().front().state;
+  const FoldContext context = FoldScenarios().front().context;
+  // A row on its own allocates the staging buffers without the gather of a fold, whose first lookup must be counted below.
+  EXPECT_EQ(table.PrepWithPosAdd(state, context, 0).first, 0);
+  const Qwen4PlaneTestStats before = Stats();
+  EXPECT_GT(before.environment_reads, 0) << "the registration reads the settings";
+  ASSERT_EQ(before.gather_pool_threads, 0);
+
+  const std::vector<int64_t> tokens = Tokens(64);
+  for (int call = 0; call < 2; ++call) {  // the second call waits for the first prefetch
+    ASSERT_EQ(plane_->prefetch_ple_rows(table.device_params(), tokens.data(), static_cast<int>(tokens.size()), 5, 9), 0);
+  }
+  EXPECT_EQ(Stats().gather_pool_threads, GatherWorkers()) << "the prefetch did not gather";
+
+  // Eight rows miss more heads than the decode workers of Windows need to take part.
+  std::vector<uint16_t> mapped_ple;
+  uint32_t ready = 0;
+  void* job = nullptr;
+  ASSERT_EQ(table.StartFoldAsync(state, context, 8, mapped_ple, &ready, &job), 0);
+  ASSERT_EQ(plane_->finish_fold_async(job), 0);
+
+  const Qwen4PlaneTestStats after = Stats();
+  EXPECT_EQ(after.gather_rows - before.gather_rows, 8) << "the fold did not gather";
+  EXPECT_EQ(after.environment_reads, before.environment_reads);
 }
 
 TEST_F(Qwen4PlaneGatherPoolTest, PrefetchPleRowsReuseFallbackInvalidationAndTeardown) {
