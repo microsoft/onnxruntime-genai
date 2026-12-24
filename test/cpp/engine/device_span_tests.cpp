@@ -95,9 +95,9 @@ TEST(DeviceInterfaceVersionTest, RejectsAnAddOnBuiltBeforeTheAllowZeroSelectedLo
   EXPECT_NO_THROW(CheckDeviceInterfaceVersion(kDeviceInterfaceVersion));
 }
 
-// Config::Model::Vision gained video_filename, which grew the vision block and moved the offsets of the Config members
-// after it. The host must reject an add-on built before it (which reports at most 36) instead of letting it read
-// Config at stale offsets.
+// Config::Model::Vision gained video_filename and inputs.pixel_values_videos, which grew the vision block and moved
+// the offsets of the Config members after it. The host must reject an add-on built before them (which reports at most
+// 36) instead of letting it read Config at stale offsets.
 TEST(DeviceInterfaceVersionTest, RejectsAnAddOnBuiltBeforeTheVisionVideoFilenameConfigLayout) {
   constexpr uint32_t kVersionOfTheVisionVideoFilename = 37;
   EXPECT_GE(kDeviceInterfaceVersion, kVersionOfTheVisionVideoFilename);

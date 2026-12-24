@@ -14,12 +14,23 @@ processor: the caller prepares the tensors and passes them to the generator by n
 | `model.decoder.filename` | decoder | everything |
 | `model.embedding.filename` | embedding | everything |
 | `model.vision.filename` | image encoder | images, and any video |
-| `model.vision.video_filename` | video encoder | video passed as tubelets |
+| `model.vision.video_filename` | video encoder | video |
 | `model.speech.filename` | speech encoder | audio |
 
 `video_filename` cannot be set without `filename`; such a config is rejected when the model is
 created. The video encoder uses the session options of `model.vision` and is loaded on the first
 video request, or with the model when its bytes were given through `OgaConfigAddModelData`.
+
+For the published export, whose video encoder is `video.onnx`:
+
+```json
+"vision": {
+    "filename": "vision.onnx",
+    "video_filename": "video.onnx",
+    "inputs": { "pixel_values": "pixel_values", "pixel_values_videos": "pixel_values_videos" },
+    "outputs": { "image_features": "image_features" }
+}
+```
 
 A request that carries media for an encoder the package does not have is an error. It is not
 answered as if it were text.
@@ -32,21 +43,31 @@ model takes them as `[rows, hidden]`.
 | Graph | Inputs | Output |
 |---|---|---|
 | image encoder | `pixel_values` `[1, 3, H, W]` or `[N, 3, H, W]` | `image_features` `[rows, hidden]` or `[N, rows per image, hidden]` |
-| video encoder | `pixel_values` `[1, 6, H, W]` or `[N, 6, H, W]`: two RGB frames stacked in the channels | `image_features`, as above |
+| video encoder | `pixel_values_videos` `[2 * tubelets, 3, H, W]`: the RGB frames of a clip, which the graph pairs into tubelets | `image_features`, as above |
 | speech encoder | `audio_embeds` `[1, frames, mels]`, `audio_attention_mask` `[1, frames]` | `audio_features` `[rows, hidden]` |
 | embedding | `input_ids`, `image_features`, `audio_features` | `inputs_embeds` |
 
 The names are the defaults; `model.vision.inputs`, `model.vision.outputs`, `model.speech.inputs`,
 `model.speech.outputs` and `model.embedding.inputs` rename them.
 
-- The pixels pick the encoder: 3 channels run the image encoder, 6 channels the video encoder.
+- The name of the pixels picks the encoder, before any tensor is bound: a request that carries
+  `model.vision.inputs.pixel_values_videos` runs the video encoder, any other request the image
+  encoder. Images and video frames are both `[N, 3, H, W]`, so their shape does not tell them
+  apart. With `video_filename` set the two names must differ.
+- A request carries images or a video, not both: either encoder fills the whole list of
+  `num_image_tokens` rows.
+- The pixels must have the channel count the encoder declares. A video encoder that takes two
+  frames stacked into six channels, one tubelet per run, is not supported.
 - An encoder that declares a leading dimension of 1 for its pixels is run once per slice, and the
   rows are concatenated in slice order. Every slice must return the same number of rows. An encoder
-  with a symbolic leading dimension takes all slices in one run.
-- The video encoder takes its pixels under the same input name as the image encoder and returns
-  `image_features` of the same element type and width. Its other inputs may differ: each request is
-  bound against the inputs of the encoder it runs, and an encoder input the request does not supply
-  is an error.
+  with a symbolic leading dimension, as the video encoder has, takes all slices in one run.
+- The video encoder returns `image_features` of the same element type and width as the image
+  encoder. Each request is bound against the inputs of the encoder it runs, and an encoder input
+  the request does not supply is an error.
+- An export may instead come with a config overlay that swaps the video encoder in for
+  `model.vision`, with `model.vision.inputs.pixel_values` set to that encoder's input name and no
+  `video_filename`. A model created with the overlay runs the frames on its vision session; it
+  takes video only.
 - `image_features` may be declared with rank 2 or rank 3. Other ranks are rejected.
 - Image, video and speech encoder runs are never captured as a CUDA graph, whatever
   `enable_cuda_graph` says in the encoder's provider options: their input and output buffers change
@@ -81,7 +102,8 @@ Set these on an `OgaNamedTensors` together with `input_ids` and pass it to
 | Name | Type and shape | Meaning |
 |---|---|---|
 | `input_ids` | int32 `[1, length]` | The prompt, with one placeholder token per feature row |
-| `pixel_values` | the encoder's float type, `[N, 3, H, W]` or `[N, 6, H, W]` | Images, or video tubelets |
+| `pixel_values` | the image encoder's float type, `[N, 3, H, W]` | Images |
+| `pixel_values_videos` | the video encoder's float type, `[2 * tubelets, 3, H, W]` | The RGB frames of a video, in order. The caller makes the count even, repeating the last frame |
 | `num_image_tokens` | int64, any shape | Rows the image or video encoder returns; the sum is used |
 | `audio_embeds` | the encoder's float type, `[1, frames, mels]` | Audio features |
 | `audio_attention_mask` | the encoder's type, `[1, frames]` | Valid frames |
@@ -92,8 +114,8 @@ are checked before anything is allocated:
 
 - they must be int64 tensors in CPU memory;
 - no element may be negative, and the sum may not exceed `model.context_length`;
-- `pixel_values` needs a positive `num_image_tokens`, and a positive `num_image_tokens` needs
-  `pixel_values`; the same holds for `audio_embeds` and `audio_sizes`;
+- `pixel_values` or `pixel_values_videos` needs a positive `num_image_tokens`, and a positive
+  `num_image_tokens` needs one of them; the same holds for `audio_embeds` and `audio_sizes`;
 - with slices run one at a time, `num_image_tokens` must divide evenly over the slices.
 
 The number of placeholder tokens in `input_ids` must equal the counts.

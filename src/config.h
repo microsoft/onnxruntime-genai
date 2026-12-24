@@ -65,6 +65,7 @@ struct Config {
 
     // Vision encoder names
     static constexpr std::string_view PixelValuesName = "pixel_values";
+    static constexpr std::string_view PixelValuesVideosName = "pixel_values_videos";
     static constexpr std::string_view ImageSizesName = "image_sizes";
     static constexpr std::string_view ImageGridThwName = "image_grid_thw";
     static constexpr std::string_view ImageAttentionMaskName = "image_attention_mask";
@@ -322,6 +323,7 @@ struct Config {
       std::string filename;
       // Optional second encoder used for video input (Nemotron Omni: the same ViT with a
       // temporal-patch embedder). Loaded on first use so image-only runs do not pay for it.
+      // A request selects it by carrying its frames under inputs.pixel_values_videos.
       std::string video_filename;
       std::optional<SessionOptions> session_options;
       std::optional<RunOptions> run_options;
@@ -360,6 +362,7 @@ struct Config {
 
       struct Inputs {
         std::string pixel_values{Defaults::PixelValuesName};
+        std::string pixel_values_videos{Defaults::PixelValuesVideosName};  // frames input of the video_filename encoder
         std::string pixel_position_ids{Defaults::PixelPositionIdsName};
         std::string image_sizes{Defaults::ImageSizesName};
         std::string image_grid_thw{Defaults::ImageSizesName};          // Qwen2.5-VL uses image_grid_thw, defaults to image_sizes

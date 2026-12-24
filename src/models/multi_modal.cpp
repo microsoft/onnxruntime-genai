@@ -113,18 +113,34 @@ std::optional<TensorDeclaration> FindDeclaredOutput(const OrtSession& session, c
   return std::nullopt;
 }
 
-// True when `session` declares a leading dimension of exactly one for `input_name`: such an
-// encoder takes one image per run, while a symbolic leading dimension takes a whole batch.
-bool DeclaresUnitBatch(const OrtSession& session, const std::string& input_name) {
-  const auto declared = FindDeclaredInput(session, input_name);
-  return declared && !declared->shape.empty() && declared->shape.front() == 1;
-}
-
 const ExtraInput* FindExtraInput(const std::vector<ExtraInput>& extra_inputs, std::string_view name) {
   for (const auto& input : extra_inputs) {
     if (input.name == name) return &input;
   }
   return nullptr;
+}
+
+// The frames of a nemotron_h_omni video request, or nullptr when the request carries none. A
+// request says which encoder it is for by the name of its pixels: the image and the video encoder
+// both take [N, 3, H, W], so the tensor itself cannot tell.
+const ExtraInput* FindNemotronOmniVideoInput(const Config::Model::Vision& vision, const std::vector<ExtraInput>& extra_inputs) {
+  const std::string& image_name = vision.inputs.pixel_values;
+  const std::string& video_name = vision.inputs.pixel_values_videos;
+  // Without a video encoder the video name may be given to the image session's own input, as the
+  // config overlay of an export that swaps a video graph in for model.vision does.
+  if (video_name == image_name) return nullptr;
+  const ExtraInput* video = FindExtraInput(extra_inputs, video_name);
+  if (!video) return nullptr;
+  if (vision.video_filename.empty()) {
+    throw std::runtime_error("nemotron_h_omni: the request carries video input (" + video_name +
+                             "), but this model has no encoder for it: model.vision.video_filename is not set.");
+  }
+  if (FindExtraInput(extra_inputs, image_name)) {
+    throw std::runtime_error("nemotron_h_omni: the request carries both " + image_name + " and " + video_name +
+                             ". Either encoder fills the whole list of image feature rows, so a request takes " +
+                             "images or a video, not both.");
+  }
+  return video;
 }
 
 // Sum of a caller-made count tensor. The sum sizes a feature buffer, so it is checked first.
@@ -167,14 +183,18 @@ void ValidateNemotronOmniInputs(const MultiModalLanguageModel& model, const std:
   struct Media {
     const char* kind;
     const std::string& tensor_name;
+    std::string other_tensor_name;  // another tensor the same counts can describe, if any
     std::string_view counts_name;
     const char* encoder_filename;
     bool has_encoder;
   };
+  // Images and video share num_image_tokens and the vision state; only the tensor's name differs.
+  const bool is_video = FindNemotronOmniVideoInput(config.vision, extra_inputs) != nullptr;
   const Media media[] = {
-      {"image or video", config.vision.inputs.pixel_values, Config::Defaults::NumImageTokens, "model.vision.filename",
-       model.vision_session_ != nullptr},
-      {"audio", config.speech.inputs.audio_embeds, config.speech.inputs.audio_sizes, "model.speech.filename",
+      {"image or video", is_video ? config.vision.inputs.pixel_values_videos : config.vision.inputs.pixel_values,
+       config.vision.video_filename.empty() ? "" : config.vision.inputs.pixel_values_videos,
+       Config::Defaults::NumImageTokens, "model.vision.filename", model.vision_session_ != nullptr},
+      {"audio", config.speech.inputs.audio_embeds, "", config.speech.inputs.audio_sizes, "model.speech.filename",
        model.speech_session_ != nullptr},
   };
   for (const auto& entry : media) {
@@ -193,7 +213,9 @@ void ValidateNemotronOmniInputs(const MultiModalLanguageModel& model, const std:
     }
     if (!tensor && num_tokens > 0) {
       throw std::runtime_error("nemotron_h_omni: " + std::string(entry.counts_name) + " counts " +
-                               std::to_string(num_tokens) + " tokens, but no " + entry.tensor_name + " was supplied.");
+                               std::to_string(num_tokens) + " tokens, but no " + entry.tensor_name +
+                               (entry.other_tensor_name.empty() ? "" : " or " + entry.other_tensor_name) +
+                               " was supplied.");
     }
   }
 }
@@ -297,11 +319,12 @@ OrtSession& MultiModalLanguageModel::GetVideoVisionSession() const {
     auto session = self->CreateSession(*ort_env_, config_->model.vision.video_filename, vision_session_options_.get());
 
     // The feature buffer is typed and sized from the image encoder's output, and either encoder
-    // fills it. The inputs may differ: each request binds against the encoder it runs.
+    // fills it. The inputs differ: each request binds against the encoder it runs.
     const auto& vision = config_->model.vision;
     const std::string graph = "model.vision.video_filename (" + vision.video_filename + ")";
-    if (!FindDeclaredInput(*session, vision.inputs.pixel_values)) {
-      throw std::runtime_error(graph + " has no input \"" + vision.inputs.pixel_values + "\".");
+    if (!FindDeclaredInput(*session, vision.inputs.pixel_values_videos)) {
+      throw std::runtime_error(graph + " has no input \"" + vision.inputs.pixel_values_videos +
+                               "\"; model.vision.inputs.pixel_values_videos names the input that takes the frames.");
     }
     const auto video_features = FindDeclaredOutput(*session, vision.outputs.image_features);
     if (!video_features) {
@@ -351,15 +374,21 @@ void NemotronOmniVisionState::SetExtraInputs(const std::vector<ExtraInput>& extr
   num_image_tokens_ = num_image_tokens;
   num_images_ = num_images;
   const auto& vision_config = model_.config_->model.vision;
-  const std::string& pixel_name = vision_config.inputs.pixel_values;
   const std::string& features_name = vision_config.outputs.image_features;
 
-  // The image and video encoders need not take the same inputs, so the pixels pick the encoder
-  // before anything is bound: 3 channels are one RGB image per slice, 6 the two RGB frames of a
-  // video tubelet. A config overlay can also point model.vision at a graph whose input is not
-  // pixels, such as a row selection over features computed before this request; with nothing to
-  // slice, it runs once on the image encoder's session.
-  session_ = model_.vision_session_.get();
+  // The image and the video encoder take different inputs, so the encoder is picked before
+  // anything is bound, and by name: frames under model.vision.inputs.pixel_values_videos are for
+  // the video encoder, everything else for the image encoder. The tensors cannot say it
+  // themselves, as both are [N, 3, H, W]: images one per slice, video as the RGB frames that its
+  // encoder pairs into tubelets.
+  const bool is_video = FindNemotronOmniVideoInput(vision_config, extra_inputs) != nullptr;
+  session_ = is_video ? &model_.GetVideoVisionSession() : model_.vision_session_.get();
+  pixel_name_ = is_video ? &vision_config.inputs.pixel_values_videos : &vision_config.inputs.pixel_values;
+  const std::string& pixel_name = *pixel_name_;
+  const std::string encoder = is_video ? "video" : "image";
+
+  // A config overlay can also point model.vision at a graph whose input is not pixels, such as a
+  // row selection over features computed before this request; with nothing to slice, it runs once.
   num_runs_ = 1;
   int64_t num_slices = 1;
   if (const ExtraInput* pixels = FindExtraInput(extra_inputs, pixel_name); pixels && pixels->tensor && pixels->tensor->ort_tensor_) {
@@ -372,20 +401,17 @@ void NemotronOmniVisionState::SetExtraInputs(const std::vector<ExtraInput>& extr
                                  std::to_string(channels) + ", " + std::to_string(pixel_shape[2]) + ", " +
                                  std::to_string(pixel_shape[3]) + "]; the slice count, height and width must be positive.");
       }
-      if (channels == 6) {
-        if (vision_config.video_filename.empty()) {
-          throw std::runtime_error("NemotronOmniVisionState: got video " + pixel_name +
-                                   " but model.vision.video_filename is not set.");
+      if (const auto declared = FindDeclaredInput(*session_, pixel_name); declared && declared->shape.size() == 4) {
+        if (declared->shape[1] > 0 && declared->shape[1] != channels) {
+          throw std::runtime_error("NemotronOmniVisionState: " + pixel_name + " has " + std::to_string(channels) +
+                                   " channels, but the " + encoder + " encoder takes " +
+                                   std::to_string(declared->shape[1]) + ".");
         }
-        session_ = &model_.GetVideoVisionSession();
-      } else if (channels != 3) {
-        throw std::runtime_error("NemotronOmniVisionState: " + pixel_name + " has " + std::to_string(channels) +
-                                 " channels; expected 3 (image) or 6 (video tubelet).");
-      }
-      // An encoder traced for batch 1 runs once per slice. One with a symbolic batch dimension
-      // takes every slice in one run (a video encoder that pairs consecutive frames itself).
-      if (num_slices > 1 && DeclaresUnitBatch(*session_, pixel_name)) {
-        num_runs_ = num_slices;
+        // An encoder traced for batch 1 runs once per slice. One with a symbolic batch dimension
+        // takes every slice in one run (a video encoder that pairs consecutive frames itself).
+        if (num_slices > 1 && declared->shape[0] == 1) {
+          num_runs_ = num_slices;
+        }
       }
     }
   }
@@ -402,7 +428,6 @@ void NemotronOmniVisionState::SetExtraInputs(const std::vector<ExtraInput>& extr
     return;  // A request without image tokens does not run the encoder.
   }
 
-  const std::string encoder = session_ == model_.vision_session_.get() ? "image" : "video";
   for (const auto& name : session_->GetInputNames()) {
     if (std::none_of(input_names_.begin(), input_names_.end(), [&name](const char* bound) { return name == bound; })) {
       throw std::runtime_error("NemotronOmniVisionState: the " + encoder + " encoder takes an input \"" + name +
@@ -476,7 +501,7 @@ DeviceSpan<float> NemotronOmniVisionState::Run(int current_length, DeviceSpan<in
     return {};
   }
 
-  const size_t pixel_index = find(input_names_, vision_config.inputs.pixel_values, "input");
+  const size_t pixel_index = find(input_names_, *pixel_name_, "input");
   OrtValue* pixel_batch = inputs_[pixel_index];
   const auto pixel_info = pixel_batch->GetTensorTypeAndShapeInfo();
   const auto pixel_shape = pixel_info->GetShape();  // [num_slices, channels, height, width]

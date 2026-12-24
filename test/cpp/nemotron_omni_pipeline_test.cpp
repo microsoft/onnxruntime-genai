@@ -75,7 +75,8 @@ std::vector<float> ExpectedVisionRows(const float* pixels, int64_t slices, int64
           }
           mean[static_cast<size_t>(c)] /= static_cast<double>(kBlock * kBlock);
         }
-        // An image row is (r, g, b, r + g + b); a tubelet weighs its second frame twice.
+        // An image row is (r, g, b, r + g + b); a pair of video frames, here six channels, weighs
+        // its second frame twice.
         const double weight = channels == 6 ? 2.0 : 0.0;
         double sum = 0.0;
         for (const double value : mean) sum += value;
@@ -113,6 +114,13 @@ struct Pixels {
   int64_t NumRows() const { return shape[0] * (shape[2] / kBlock) * (shape[3] / kBlock); }
   std::vector<float> Rows() const { return ExpectedVisionRows(values.data(), shape[0], shape[1], shape[2], shape[3]); }
   std::shared_ptr<Tensor> AsTensor() const { return MakeTensor(shape, values); }
+
+  // The same tensor as the frames of a clip. The video encoder pairs consecutive frames, and
+  // [2 * pairs, 3, H, W] holds its values in the order of [pairs, 6, H, W].
+  int64_t NumVideoRows() const { return NumRows() / 2; }
+  std::vector<float> VideoRows() const {
+    return ExpectedVisionRows(values.data(), shape[0] / 2, 2 * shape[1], shape[2], shape[3]);
+  }
 };
 
 struct TestVisionState : NemotronOmniVisionState {
@@ -147,6 +155,10 @@ std::vector<float> RunVision(const Model& model, const Pixels& pixels, bool bind
   return RunVision(model, {{"pixel_values", pixels.AsTensor()}}, pixels.NumRows(), bind_views);
 }
 
+std::vector<float> RunVideo(const Model& model, const Pixels& frames) {
+  return RunVision(model, {{"pixel_values_videos", frames.AsTensor()}}, frames.NumVideoRows());
+}
+
 std::string VisionError(const Model& model, const std::vector<ExtraInput>& inputs, int64_t num_image_tokens) {
   try {
     RunVision(model, inputs, num_image_tokens);
@@ -177,6 +189,11 @@ void AddPrompt(NamedTensors& inputs, int64_t image_tokens, int64_t audio_tokens)
 void AddPixels(NamedTensors& inputs, const Pixels& pixels) {
   inputs["pixel_values"] = pixels.AsTensor();
   inputs["num_image_tokens"] = MakeTensor<int64_t>({1}, {pixels.NumRows()});
+}
+
+void AddFrames(NamedTensors& inputs, const Pixels& frames) {
+  inputs["pixel_values_videos"] = frames.AsTensor();
+  inputs["num_image_tokens"] = MakeTensor<int64_t>({1}, {frames.NumVideoRows()});
 }
 
 std::vector<float> AddAudio(NamedTensors& inputs, int64_t frames) {
@@ -230,15 +247,35 @@ TEST(NemotronOmniVisionStateTest, RunsABatchOneEncoderOncePerSliceInSliceOrder) 
   }
 }
 
-TEST(NemotronOmniVisionStateTest, RunsVideoTubeletsOnTheVideoEncoder) {
+// The published video encoder takes the RGB frames of a clip under an input name of its own and
+// pairs them itself. Its frames have the shape of images, [N, 3, H, W], so it is the name that
+// sends them to the encoder of model.vision.video_filename, in one run.
+TEST(NemotronOmniVisionStateTest, RunsPairedFramesOnTheVideoEncoderNamedByTheirInput) {
   const auto model = LoadModel();
-  const Pixels tubelets{2, 6, 2 * kBlock, 2 * kBlock};
-  for (const bool bind_views : {true, false}) {
-    SCOPED_TRACE(bind_views ? "slices bound as views" : "slices copied");
-    const auto rows = RunVision(*model, tubelets, bind_views);
-    ASSERT_EQ(rows.size(), static_cast<size_t>(2 * 4 * kHidden));
-    ExpectRows(rows.data(), tubelets.Rows());
+  for (const int64_t num_frames : {2, 4, 6}) {
+    SCOPED_TRACE("frames: " + std::to_string(num_frames));
+    // A pair of 64x64 frames is 4 rows. Run as two images, it would be 8.
+    const Pixels frames{num_frames, 3, 2 * kBlock, 2 * kBlock};
+    const auto video_rows = RunVideo(*model, frames);
+    ASSERT_EQ(video_rows.size(), static_cast<size_t>(num_frames / 2 * 4 * kHidden));
+    ExpectRows(video_rows.data(), frames.VideoRows());
+
+    // The same tensor under the image encoder's name is that many images.
+    const auto image_rows = RunVision(*model, frames);
+    ASSERT_EQ(image_rows.size(), static_cast<size_t>(num_frames * 4 * kHidden));
+    ExpectRows(image_rows.data(), frames.Rows());
   }
+}
+
+// An export may instead ship a config overlay that swaps its video encoder in for model.vision
+// and names the encoder's input there. The frames then run on the vision session.
+TEST(NemotronOmniVisionStateTest, RunsFramesOnAVideoEncoderSwappedInForTheImageEncoder) {
+  const auto model = LoadModel(R"({"model":{"vision":{
+      "filename":"video.onnx","video_filename":"","inputs":{"pixel_values":"pixel_values_videos"}}}})");
+  const Pixels frames{4, 3, 2 * kBlock, 2 * kBlock};
+  const auto rows = RunVideo(*model, frames);
+  ASSERT_EQ(rows.size(), static_cast<size_t>(2 * 4 * kHidden));
+  ExpectRows(rows.data(), frames.VideoRows());
 }
 
 // An encoder may return [slices, rows, hidden] where the embedding model reads [rows, hidden].
@@ -263,17 +300,17 @@ TEST(NemotronOmniVisionStateTest, TakesTheOutputRankFromTheEncoder) {
 
 // The video encoder of this package takes a feature_scale the image encoder does not have.
 TEST(NemotronOmniVisionStateTest, BindsTheInputsOfTheEncoderTheRequestRuns) {
-  const auto model = LoadModel(R"({"model":{"vision":{"video_filename":"vision_video_scaled.onnx"}}})");
+  const auto model = LoadModel(R"({"model":{"vision":{"video_filename":"video_scaled.onnx"}}})");
   const auto scale = MakeTensor<float>({1}, {3.0f});
 
-  const Pixels tubelets{2, 6, 2 * kBlock, 2 * kBlock};
-  auto expected = tubelets.Rows();
+  const Pixels frames{4, 3, 2 * kBlock, 2 * kBlock};
+  auto expected = frames.VideoRows();
   for (float& value : expected) value *= 3.0f;
-  const auto video_rows =
-      RunVision(*model, {{"pixel_values", tubelets.AsTensor()}, {"feature_scale", scale}}, tubelets.NumRows());
+  const auto video_rows = RunVision(*model, {{"pixel_values_videos", frames.AsTensor()}, {"feature_scale", scale}},
+                                    frames.NumVideoRows());
   ExpectRows(video_rows.data(), expected);
 
-  ExpectContains(VisionError(*model, {{"pixel_values", tubelets.AsTensor()}}, tubelets.NumRows()),
+  ExpectContains(VisionError(*model, {{"pixel_values_videos", frames.AsTensor()}}, frames.NumVideoRows()),
                  "the video encoder takes an input \"feature_scale\" that the request does not supply");
 
   // The image encoder has no such input, with or without the tensor in the request.
@@ -283,11 +320,30 @@ TEST(NemotronOmniVisionStateTest, BindsTheInputsOfTheEncoderTheRequestRuns) {
              image.Rows());
 }
 
+// model.vision.inputs.pixel_values_videos names the frames, in the request and in the video graph.
+TEST(NemotronOmniVisionStateTest, TakesTheNameOfTheVideoInputFromTheConfig) {
+  const Pixels frames{4, 3, 2 * kBlock, 2 * kBlock};
+
+  // The graph's input is still pixel_values_videos, which this config no longer calls the video input.
+  const auto renamed = LoadModel(R"({"model":{"vision":{"inputs":{"pixel_values_videos":"frames"}}}})");
+  const auto message = VisionError(*renamed, {{"frames", frames.AsTensor()}}, frames.NumVideoRows());
+  ExpectContains(message, "model.vision.video_filename (video.onnx) has no input \"frames\"");
+
+  // One name for both encoders leaves a request no way to pick one.
+  std::string load_error;
+  try {
+    LoadModel(R"({"model":{"vision":{"inputs":{"pixel_values_videos":"pixel_values"}}}})");
+  } catch (const std::exception& e) {
+    load_error = e.what();
+  }
+  ExpectContains(load_error, "the image and the video encoder need different input names");
+}
+
 TEST(NemotronOmniVisionStateTest, RejectsAVideoEncoderWhoseFeaturesDifferFromTheImageEncoder) {
-  const auto model = LoadModel(R"({"model":{"vision":{"video_filename":"vision_video_wide.onnx"}}})");
-  const Pixels tubelets{2, 6, 2 * kBlock, 2 * kBlock};
-  const auto message = VisionError(*model, {{"pixel_values", tubelets.AsTensor()}}, tubelets.NumRows());
-  ExpectContains(message, "vision_video_wide.onnx");
+  const auto model = LoadModel(R"({"model":{"vision":{"video_filename":"video_wide.onnx"}}})");
+  const Pixels frames{4, 3, 2 * kBlock, 2 * kBlock};
+  const auto message = VisionError(*model, {{"pixel_values_videos", frames.AsTensor()}}, frames.NumVideoRows());
+  ExpectContains(message, "video_wide.onnx");
   ExpectContains(message, "of width 5, but the image encoder returns float32 of width 4");
 }
 
@@ -295,15 +351,27 @@ TEST(NemotronOmniVisionStateTest, RejectsPixelsNoEncoderTakes) {
   const auto model = LoadModel();
   const Pixels four_channels{1, 4, 2 * kBlock, 2 * kBlock};
   ExpectContains(VisionError(*model, {{"pixel_values", four_channels.AsTensor()}}, 4),
-                 "has 4 channels; expected 3 (image) or 6 (video tubelet)");
+                 "pixel_values has 4 channels, but the image encoder takes 3");
+
+  // Two frames stacked in the channels are not an input of either encoder.
+  const Pixels stacked_frames{2, 6, 2 * kBlock, 2 * kBlock};
+  ExpectContains(VisionError(*model, {{"pixel_values", stacked_frames.AsTensor()}}, stacked_frames.NumRows()),
+                 "pixel_values has 6 channels, but the image encoder takes 3");
+  ExpectContains(VisionError(*model, {{"pixel_values_videos", stacked_frames.AsTensor()}}, stacked_frames.NumRows()),
+                 "pixel_values_videos has 6 channels, but the video encoder takes 3");
 
   const Pixels slices{3, 3, 2 * kBlock, 2 * kBlock};
   ExpectContains(VisionError(*model, {{"pixel_values", slices.AsTensor()}}, 10),
                  "10 image tokens cannot be split over 3 equally sized slices");
 
+  // Images and a video in one request would both claim the rows of num_image_tokens.
+  const Pixels frames{2, 3, 2 * kBlock, 2 * kBlock};
+  ExpectContains(VisionError(*model, {{"pixel_values", slices.AsTensor()}, {"pixel_values_videos", frames.AsTensor()}},
+                             frames.NumVideoRows()),
+                 "the request carries both pixel_values and pixel_values_videos");
+
   const auto without_video = LoadModel(R"({"model":{"vision":{"video_filename":""}}})");
-  const Pixels tubelets{2, 6, 2 * kBlock, 2 * kBlock};
-  ExpectContains(VisionError(*without_video, {{"pixel_values", tubelets.AsTensor()}}, tubelets.NumRows()),
+  ExpectContains(VisionError(*without_video, {{"pixel_values_videos", frames.AsTensor()}}, frames.NumVideoRows()),
                  "model.vision.video_filename is not set");
 }
 
@@ -314,11 +382,13 @@ TEST(NemotronOmniVisionStateTest, OptsEveryEncoderRunOutOfGraphCapture) {
   const auto model = LoadModel();
   auto params = CreateGeneratorParams(*model);
   ASSERT_FALSE(params->use_graph_capture);
-  for (const int64_t channels : {3, 6}) {
-    const Pixels pixels{2, channels, 2 * kBlock, 2 * kBlock};
-    const std::vector<ExtraInput> inputs{{"pixel_values", pixels.AsTensor()}};  // the state keeps pointers to the names
+  const Pixels pixels{2, 3, 2 * kBlock, 2 * kBlock};
+  for (const bool video : {false, true}) {
+    SCOPED_TRACE(video ? "video encoder" : "image encoder");
+    // The state keeps pointers to the names.
+    const std::vector<ExtraInput> inputs{{video ? "pixel_values_videos" : "pixel_values", pixels.AsTensor()}};
     TestVisionState state{dynamic_cast<const MultiModalLanguageModel&>(*model), *params};
-    state.SetExtraInputs(inputs, 1, pixels.NumRows());
+    state.SetExtraInputs(inputs, 1, video ? pixels.NumVideoRows() : pixels.NumRows());
     DeviceSpan<int32_t> tokens;
     state.Run(0, tokens);
     const char* graph_id = Ort::api->GetRunConfigEntry(state.run_options_.get(), "gpu_graph_id");
@@ -370,19 +440,23 @@ TEST(NemotronOmniPipelineTest, PutsImageAndAudioRowsAtTheirPlaceholders) {
 
 TEST(NemotronOmniPipelineTest, PutsVideoRowsAtTheirPlaceholders) {
   const auto model = LoadModel();
-  const Pixels tubelets{4, 6, 2 * kBlock, 2 * kBlock};
+  const Pixels frames{8, 3, 2 * kBlock, 2 * kBlock};
   NamedTensors inputs;
-  AddPixels(inputs, tubelets);
-  AddPrompt(inputs, tubelets.NumRows(), 0);
-  const auto prompt = PromptIds(tubelets.NumRows(), 0);
+  AddFrames(inputs, frames);
+  AddPrompt(inputs, frames.NumVideoRows(), 0);
+  const auto prompt = PromptIds(frames.NumVideoRows(), 0);
 
   auto params = CreateGeneratorParams(*model);
   Generator generator{*model, *params};
   generator.SetInputs(inputs);
 
   const auto rows = EmbeddingsAt(generator, prompt, kImageToken);
-  ASSERT_EQ(rows.size(), static_cast<size_t>(tubelets.NumRows() * kHidden));
-  ExpectRows(rows.data(), tubelets.Rows());
+  ASSERT_EQ(rows.size(), static_cast<size_t>(frames.NumVideoRows() * kHidden));
+  ExpectRows(rows.data(), frames.VideoRows());
+
+  // Decoding goes on without the encoders.
+  for (int step = 0; step < 3; ++step) generator.GenerateNextToken();
+  EXPECT_EQ(generator.GetSequence(0).size(), prompt.size() + 3);
 }
 
 TEST(NemotronOmniPipelineTest, AnswersTextWithoutRunningAnEncoder) {
@@ -436,7 +510,20 @@ TEST(NemotronOmniPipelineTest, RejectsCountsThatDoNotDescribeTheRequest) {
     AddPixels(inputs, pixels);
     AddPrompt(inputs, pixels.NumRows(), 0);
     inputs.erase("pixel_values");
-    ExpectContains(SetInputsError(*model, inputs), "num_image_tokens counts 4 tokens, but no pixel_values was supplied");
+    ExpectContains(SetInputsError(*model, inputs),
+                   "num_image_tokens counts 4 tokens, but no pixel_values or pixel_values_videos was supplied");
+  }
+  {
+    const Pixels frames{2, 3, 2 * kBlock, 2 * kBlock};
+    NamedTensors inputs;
+    AddFrames(inputs, frames);
+    AddPrompt(inputs, frames.NumVideoRows(), 0);
+    inputs.erase("num_image_tokens");
+    ExpectContains(SetInputsError(*model, inputs), "pixel_values_videos was supplied without a positive num_image_tokens");
+
+    // Images and a video would both claim the rows that num_image_tokens counts.
+    AddPixels(inputs, pixels);
+    ExpectContains(SetInputsError(*model, inputs), "the request carries both pixel_values and pixel_values_videos");
   }
   {
     NamedTensors inputs;
@@ -473,6 +560,19 @@ TEST(NemotronOmniPipelineTest, RejectsMediaTheModelHasNoEncoderFor) {
   AddPrompt(image, pixels.NumRows(), 0);
   ExpectContains(SetInputsError(*without_vision, image),
                  "the request carries image or video input (pixel_values), but this model has no encoder for it");
+
+  // An image encoder alone takes images, not the frames of a video.
+  const auto without_video = LoadModel(R"({"model":{"vision":{"video_filename":""}}})");
+  const Pixels frames{2, 3, 2 * kBlock, 2 * kBlock};
+  NamedTensors video;
+  AddFrames(video, frames);
+  AddPrompt(video, frames.NumVideoRows(), 0);
+  for (const auto* model : {without_video.get(), without_vision.get()}) {
+    ExpectContains(SetInputsError(*model, video),
+                   "the request carries video input (pixel_values_videos), but this model has no encoder for it: "
+                   "model.vision.video_filename is not set");
+  }
+  EXPECT_EQ(SetInputsError(*without_video, image), "");
 
   const auto without_speech = LoadModel(R"({"model":{"speech":{"filename":""}}})");
   NamedTensors audio;

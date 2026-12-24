@@ -1927,6 +1927,8 @@ struct VisionInputs_Element : JSON::Element {
   void OnValue(std::string_view name, JSON::Value value) override {
     if (name == "pixel_values") {
       v_.pixel_values = JSON::Get<std::string_view>(value);
+    } else if (name == "pixel_values_videos") {
+      v_.pixel_values_videos = JSON::Get<std::string_view>(value);
     } else if (name == "pixel_position_ids") {
       v_.pixel_position_ids = JSON::Get<std::string_view>(value);
     } else if (name == "image_sizes") {

@@ -41,9 +41,10 @@
         },
         "vision": {
             "filename": "vision.onnx",
-            "video_filename": "vision_video.onnx",
+            "video_filename": "video.onnx",
             "inputs": {
-                "pixel_values": "pixel_values"
+                "pixel_values": "pixel_values",
+                "pixel_values_videos": "pixel_values_videos"
             },
             "outputs": {
                 "image_features": "image_features"
