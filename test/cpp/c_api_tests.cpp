@@ -4794,3 +4794,28 @@ TEST(CAPITests, SlidingWindowPipelineSkipsNonTargetLmHeadAndPreservesZeroPadToke
     EXPECT_EQ(sw1_gen->GetSequenceData(0)[2], 6);
   }
 }
+
+TEST(CAPITests, GeneratorGenerateGreedyBlockValidation) {
+  auto model = OgaModel::Create(MODEL_PATH "hf-internal-testing/tiny-random-gpt2-fp32");
+  auto params = OgaGeneratorParams::Create(*model);
+  params->SetSearchOption("max_length", 12);
+  auto generator = OgaGenerator::Create(*model, *params);
+  const std::array<int32_t, 2> prompt{1, 2};
+  generator->AppendTokens(prompt);
+
+  // Null generator and null out_count must be rejected at the C API boundary.
+  size_t count = 99;
+  std::unique_ptr<OgaResult> null_gen{OgaGenerator_GenerateGreedyBlock(nullptr, 4, &count)};
+  ASSERT_NE(null_gen, nullptr);
+  EXPECT_NE(std::string(null_gen->GetError()).find("generator"), std::string::npos);
+  EXPECT_EQ(count, 99u);
+
+  std::unique_ptr<OgaResult> null_out{OgaGenerator_GenerateGreedyBlock(generator.get(), 4, nullptr)};
+  ASSERT_NE(null_out, nullptr);
+  EXPECT_NE(std::string(null_out->GetError()).find("out_count"), std::string::npos);
+
+  // Out-of-range block sizes and non-WebGPU generators must fail cleanly via both C and C++ APIs.
+  EXPECT_THROW(generator->GenerateGreedyBlock(0), std::runtime_error);
+  EXPECT_THROW(generator->GenerateGreedyBlock(65), std::runtime_error);
+  EXPECT_THROW(generator->GenerateGreedyBlock(4), std::runtime_error);
+}

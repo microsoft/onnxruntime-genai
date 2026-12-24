@@ -24,7 +24,9 @@
 #include "models/io/kv_cache.h"
 #include "models/io/position_inputs.h"
 #include "decoding/decoding_strategy.h"
+#include "decoding/standard_decoding_strategy.h"
 #include "decoding/n_gram_decoding_strategy.h"
+#include "ep/webgpu/interface.h"
 #include "constrained_logits_processor.h"
 #include "search.h"
 #include "tracing.h"
@@ -614,6 +616,9 @@ std::unique_ptr<Search> CreateSearch(const GeneratorParams& params) {
     return CreateNemotronBoltSearch(params);
   if (params.search.num_beams > 1)
     return params.p_device->CreateBeam(params);
+  auto* logits_device = params.model_ ? params.model_->p_device_logits_ : nullptr;
+  if (logits_device && logits_device->GetType() == DeviceType::WEBGPU)
+    return logits_device->CreateGreedy(params);
   return params.p_device->CreateGreedy(params);
 }
 
@@ -872,7 +877,7 @@ void Generator::AppendTokensImpl(cpu_span<const int32_t> input_ids,
     search_->AppendTokens(input_ids_device);
   } else {
     search_->AppendTokens(input_ids_device);
-    ComputeLogits(input_ids_device);
+    ComputeLogits(input_ids_device, CanGenerateGreedyBlock());
   }
 
   generation_telemetry_.CompleteAppend(
@@ -1036,7 +1041,7 @@ void Generator::AppendTokens(DeviceSpan<int32_t> input_ids) {
   }
   search_->AppendTokens(input_ids);
   computed_logits_ = false;
-  ComputeLogits(input_ids);
+  ComputeLogits(input_ids, CanGenerateGreedyBlock());
 }
 
 void Generator::RunGeneratedToken() {
@@ -1122,7 +1127,7 @@ void Generator::SetInputs(const NamedTensors& named_tensors) {
   }
 }
 
-void Generator::ComputeLogits(DeviceSpan<int32_t> next_tokens) {
+void Generator::ComputeLogits(DeviceSpan<int32_t> next_tokens, bool select_greedy_on_device) {
   if (computed_logits_)
     throw std::runtime_error("ComputeLogits called again without calling AppendTokens or GenerateNextToken first");
 
@@ -1137,7 +1142,12 @@ void Generator::ComputeLogits(DeviceSpan<int32_t> next_tokens) {
     DumpValues(stream, Ort::TypeToTensorType<float>, logits.CopyDeviceToCpu().data(), logits.size());
     stream << std::endl;
   }
-  SetLogits(logits);
+  if (select_greedy_on_device && !(g_log.enabled && g_log.model_logits) &&
+      TrySetWebGPUGreedyLogits(*search_, logits)) {
+    // Device-resident greedy selection retains logits on WebGPU until SelectTop or GenerateGreedyBlock.
+  } else {
+    SetLogits(logits);
+  }
 
   if (guidance_logits_processor_ && last_action_ == Action::generated) {
     auto ff_tokens = guidance_logits_processor_->GetFFTokens(0);
@@ -1285,6 +1295,89 @@ void Generator::GenerateNextToken() {
   generation_telemetry_.OnTokenGenerated(active_token_count);
 }
 
+bool Generator::CanGenerateGreedyBlock() const {
+  if (!search_ || !SupportsWebGPUGreedyBlock(*search_) || !IsGreedySampling() || guidance_logits_processor_ ||
+      phi3_rope_threshold_ || rope_context_threshold_ || g_log.enabled)
+    return false;
+  const auto& options = search_->params_->search;
+  const auto* decoder = dynamic_cast<const DecoderOnly_State*>(state_.get());
+  return decoder && decoder->SupportsGreedyBlock() &&
+         options.repetition_penalty == 1.0f && options.no_repeat_ngram_size <= 0 &&
+         search_->GetSequenceLength() >= options.min_length &&
+         dynamic_cast<const StandardDecodingStrategy*>(strategy_.get());
+}
+
+size_t Generator::GenerateGreedyBlock(size_t max_tokens) {
+  DurationTrace trace{"Generator::GenerateGreedyBlock"};
+  ThrowErrorIfSessionTerminated(state_->session_terminated_);
+  if (max_tokens == 0 || max_tokens > 64)
+    throw std::invalid_argument("Greedy block size must be between 1 and 64");
+  if (!CanGenerateGreedyBlock() || search_->GetSequenceLength() == 0 || last_action_ == Action::rewound)
+    throw std::runtime_error("Greedy block generation requires eligible WebGPU decoder state");
+  if (IsDone())
+    return 0;
+
+  const int start_length = search_->GetSequenceLength();
+  const int count = std::min(static_cast<int>(max_tokens), search_->params_->search.max_length - start_length);
+  if (count == 0)
+    return 0;
+  const auto initial_logits = computed_logits_ ? GetWebGPUGreedyLogits(*search_) : DeviceSpan<float>{};
+  if (computed_logits_ && initial_logits.empty())
+    throw std::runtime_error("Greedy block generation does not accept external or host logits");
+
+  auto* decoder = static_cast<DecoderOnly_State*>(state_.get());
+  ONNXTensorElementDataType input_ids_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
+  OrtValue* next_input_ids = nullptr;
+
+  std::span<const int32_t> ids;
+  bool decoder_advanced = false;
+  try {
+    ids = SelectWebGPUGreedyBlock(*search_, count, [&](int step) -> WebGPUGreedyBlockRawStep {
+      ThrowErrorIfSessionTerminated(state_->session_terminated_);
+      ONNXTensorElementDataType logits_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
+      if (step == 0) {
+        if (!initial_logits.empty()) {
+          next_input_ids = decoder->PrepareGreedyBlockInputIds(input_ids_type);
+          // Use the pre-computed FP32 device span so chunked prefill with a padded final chunk
+          // matches GenerateNextToken (which consumes saved_logits rather than the last chunk's raw output).
+          return {nullptr, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, next_input_ids, input_ids_type};
+        }
+        decoder_advanced = true;
+        auto previous = search_->GetNextTokens();
+        OrtValue* raw_logits = decoder->RunGreedyBlockFirstStep(start_length, previous, logits_type);
+        next_input_ids = decoder->PrepareGreedyBlockInputIds(input_ids_type);
+        return {raw_logits, logits_type, next_input_ids, input_ids_type};
+      }
+      decoder_advanced = true;
+      OrtValue* raw_logits = decoder->RunGreedyBlockStep(start_length + step, logits_type);
+      return {raw_logits, logits_type, next_input_ids, input_ids_type};
+    });
+    ThrowErrorIfSessionTerminated(state_->session_terminated_);
+  } catch (...) {
+    if (decoder_advanced) {
+      computed_logits_ = false;
+      state_->RewindTo(start_length - 1);
+      last_action_ = Action::generated;
+    }
+    throw;
+  }
+
+  int selected = 0;
+  for (const auto token : ids) {
+    search_->CommitToken(token);
+    ++selected;
+    if (search_->IsDone())
+      break;
+  }
+  const int committed_length = search_->GetSequenceLength();
+  if (selected < count)
+    state_->RewindTo(start_length + selected - 1);
+  computed_logits_ = false;
+  last_action_ = Action::generated;
+  generation_telemetry_.OnTokenGenerated(selected);
+  return static_cast<size_t>(committed_length - start_length);
+}
+
 TokenOutputs Generator::GetTokenOutputs() const {
   if (const auto* transducer = dynamic_cast<const TransducerState*>(state_.get())) {
     const auto tokens = transducer->GetStepTokens();
@@ -1359,7 +1452,7 @@ DeviceSpan<float> Generator::GetLogits() {
             "before calling GetLogits.");
       search_->AppendTokens(next_tokens);
     }
-    ComputeLogits(next_tokens);
+    ComputeLogits(next_tokens, CanGenerateGreedyBlock());
   }
   return search_->GetLogits();
 }

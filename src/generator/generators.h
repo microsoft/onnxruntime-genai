@@ -152,6 +152,7 @@ struct Generator : LeakChecked<Generator> {
   // Internal continuous-decoding path for tokens already resident on the model device.
   void AppendTokens(DeviceSpan<int32_t> input_ids);
   void GenerateNextToken();
+  size_t GenerateGreedyBlock(size_t max_tokens);
   void RewindToLength(size_t new_length);  // Rewind state to new_length
   void SnapshotState();                    // Snapshot recurrent state for speculative rollback (e.g. MTP)
   // Lossless multi-token MTP: commit the accepted prefix without a replay forward by cropping the
@@ -207,7 +208,8 @@ struct Generator : LeakChecked<Generator> {
                         std::optional<ValidTokenRange> explicit_valid_range,
                         std::vector<size_t> explicit_row_valid_lengths);
   DeviceSpan<int32_t> AllocateInputIdsOnDevice(cpu_span<const int32_t> input_ids, bool pad_to_window = true);
-  void ComputeLogits(DeviceSpan<int32_t> next_tokens);
+  void ComputeLogits(DeviceSpan<int32_t> next_tokens, bool select_greedy_on_device = false);
+  bool CanGenerateGreedyBlock() const;
   void RunGeneratedToken();
   DeviceSpan<float> RunWithRopeCache(DeviceSpan<int32_t> next_tokens);
   int rope_cache_length_{};
@@ -265,6 +267,8 @@ struct OrtGlobals {
     // ~allocator_ runs first.
     // Retained for WebGPU/AMDGPU replay helpers, including the selected provider/device factory.
     std::unique_ptr<OrtSessionOptions> session_options_;
+    // Retained for WebGPU helper sessions that need graph capture enabled at provider registration time.
+    std::unique_ptr<OrtSessionOptions> graph_capture_session_options_;
     std::unique_ptr<OrtSession> session_;
     std::unique_ptr<Ort::Allocator> allocator_;
     // Optional host-accessible allocator for decode inputs, owned by the OrtEnv (do not free).

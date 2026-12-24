@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 #include "session_options.h"
+#include "interface.h"
 #include "models/session_options.h"
 
 namespace Generators::WebGPUExecutionProvider {
@@ -40,6 +41,15 @@ DeviceInterface* AppendExecutionProvider(OrtSessionOptions& session_options,
       session_provider_options.options.emplace_back("enableGraphCapture", "0");
     } else {
       graph_capture_option->second = "0";
+    }
+  } else if (device && IsWebGPUGreedySelectionEnabled(*device)) {
+    const bool has_replay_or_pending = std::any_of(
+        session_provider_options.options.begin(), session_provider_options.options.end(),
+        [](const auto& option) {
+          return option.first == "graphReplayDispatches" || option.first == "maxNumPendingDispatches";
+        });
+    if (!has_replay_or_pending) {
+      session_provider_options.options.emplace_back("graphReplayDispatches", "256");
     }
   }
 

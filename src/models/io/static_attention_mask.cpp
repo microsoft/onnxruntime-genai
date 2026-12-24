@@ -68,10 +68,18 @@ struct CpuStagedAttentionMaskBuffer : StaticAttentionMaskBuffer {
     StaticAttentionMaskBuffer::Initialize(*cpu_mask_, values, num_beams, shape);
     tensor.CreateTensor(shape, true);
     tensor.GetByteSpan().CopyFrom(cpu_mask_->GetByteSpan());
+    unpadded_single_batch_ = shape[0] == 1 && AllOnesPrefix(*cpu_mask_, values->GetTensorTypeAndShapeInfo()->GetShape()[1]);
   }
 
   void Update(Tensor& tensor, std::array<int64_t, 2>& shape, int total_length, int new_length) override {
     StaticAttentionMaskBuffer::Update(*cpu_mask_, shape, total_length, new_length);
+    // When batch == 1 has no prompt padding, upload only the active prefix [0..total_length) instead of
+    // the full max_length allocation (e.g., 256 KB at max_length=32768).
+    if (unpadded_single_batch_ && shape[0] == 1 &&
+        tensor.p_device_->UpdateAttentionMask(nullptr, tensor.GetMutableRawData(), 1, new_length, total_length,
+                                              static_cast<int>(shape[1]), true, tensor.GetType())) {
+      return;
+    }
     tensor.GetByteSpan().CopyFrom(cpu_mask_->GetByteSpan());
   }
 
@@ -81,7 +89,28 @@ struct CpuStagedAttentionMaskBuffer : StaticAttentionMaskBuffer {
   }
 
  private:
+  static bool AllOnesPrefix(Tensor& cpu_mask, int64_t prompt_len) {
+    if (prompt_len < 0) {
+      return false;
+    }
+    const auto elem_size = Ort::SizeOf(cpu_mask.GetType());
+    auto bytes = cpu_mask.GetByteSpan().CpuSpan();
+    if (static_cast<size_t>(prompt_len) * elem_size > bytes.size()) {
+      return false;
+    }
+    if (cpu_mask.GetType() == Ort::TypeToTensorType<int32_t>) {
+      const auto* ptr = reinterpret_cast<const int32_t*>(bytes.data());
+      return std::all_of(ptr, ptr + prompt_len, [](int32_t v) { return v == 1; });
+    }
+    if (cpu_mask.GetType() == Ort::TypeToTensorType<int64_t>) {
+      const auto* ptr = reinterpret_cast<const int64_t*>(bytes.data());
+      return std::all_of(ptr, ptr + prompt_len, [](int64_t v) { return v == 1; });
+    }
+    return false;
+  }
+
   std::unique_ptr<Tensor> cpu_mask_;
+  bool unpadded_single_batch_{};
 };
 
 }  // namespace

@@ -1076,7 +1076,19 @@ void EnsureDeviceOrtInit(DeviceInterface& device, const Config& config) {
     init_session_provider_options.device_filtering_options = user_provider_options->device_filtering_options;
 
   device.ShapeInitSessionProviderOptions(init_session_provider_options, user_provider_options);
+  Config::ProviderOptions helper_capture_provider_options;
   if (type == DeviceType::WEBGPU) {
+    // Capture a separate options template for graph-captured WebGPU helper sessions before appending
+    // enableGraphCapture=0, because native ORT snapshots EP options at provider registration time.
+    helper_capture_provider_options = init_session_provider_options;
+    helper_capture_provider_options.options.emplace_back("enableGraphCapture", "1");
+    helper_capture_provider_options.options.emplace_back("enableInt64", "1");
+    const bool has_replay_or_pending = std::any_of(
+        helper_capture_provider_options.options.begin(), helper_capture_provider_options.options.end(),
+        [](const auto& opt) { return opt.first == "graphReplayDispatches" || opt.first == "maxNumPendingDispatches"; });
+    if (!has_replay_or_pending) {
+      helper_capture_provider_options.options.emplace_back("graphReplayDispatches", "256");
+    }
     // Native provider factories capture this option when appended, before options are cloned.
     init_session_provider_options.options.emplace_back("enableGraphCapture", "0");
   }
@@ -1109,6 +1121,12 @@ void EnsureDeviceOrtInit(DeviceInterface& device, const Config& config) {
   allocator.host_accessible_allocator_ = device.GetHostAccessibleAllocator();
   if (type == DeviceType::WEBGPU || type == DeviceType::AMDGPU) {
     allocator.session_options_ = std::move(session_options);
+    auto helper_options = OrtSessionOptions::Create();
+    std::vector<Config::ProviderOptions> helper_provider_options_list;
+    helper_provider_options_list.emplace_back(std::move(helper_capture_provider_options));
+    SetProviderSessionOptions(*helper_options, providers, helper_provider_options_list, true, config);
+    helper_options->SetLogSeverityLevel(ORT_LOGGING_LEVEL_ERROR);
+    allocator.graph_capture_session_options_ = std::move(helper_options);
   }
 }
 
