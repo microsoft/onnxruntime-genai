@@ -8,6 +8,9 @@ Target graph:
   * QMoE: takes over the second projection and the gate of the shared expert (MatMulNBits and GatedAdd).
   * The recurrence's gate projection runs before the large projection that shares its input, which then directly precedes
     the mixer: the mixer loads its states while that projection runs.
+  * With --int4-dense, the dense projections that tolerate it become INT4, without the columns nothing reads. A
+    sparse-attention projection that is split right after it becomes one MatMulNBits per part: the kernels cost the same and
+    prompts save the copy.
 
 Drafter graph (dflash2.onnx): the LM head keeps the frequent tokens only, and everything between two projections of a
 sublayer becomes one ShiftMixTransition.
@@ -17,6 +20,7 @@ Weights that change go to new files. The result needs an ONNX Runtime with these
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import numpy as np
@@ -28,6 +32,9 @@ from package_io import write_text_replacing
 _MS = "com.microsoft"
 _ALIGNMENT = 4096
 
+# Output projections of the sparse-attention layers that stay INT8. Like the recurrence output projections and the shared
+# experts, which stay INT8 in all layers, they are the most sensitive dense weights of Qwen4-35B-A3B.
+INT8_ATTENTION_OUTPUT_LAYERS = (11, 15, 19)
 # Rows of the drafter's LM head that are kept: the most frequent tokens, which have the lowest IDs, and the special tokens.
 DRAFT_HEAD_TOKENS = 98304
 DRAFT_HEAD_SPECIAL_TOKENS = 320
@@ -35,6 +42,9 @@ DRAFT_HEAD_SPECIAL_TOKENS = 320
 FUSED_SESSION_OPTIONS = {
     "ep.cuda.fpa_intb_short_gemm": "1",  # the tensor-core kernels for the rows of a verify step
     "ep.cuda.fpa_intb_large_m_reuse_min_m": "2048",  # no tuning stall in the first long prompt
+}
+INT4_SESSION_OPTIONS = {
+    "ep.cuda.matmul_nbits_w8a8_prefill": "2",  # INT4 weights take the INT8 prompt kernel of SM 12.0 like INT8 ones
 }
 # With one slot the engine defers the state updates and queues the next draft early; with more it does neither. The
 # eligibility matches no device, so the profile applies only when ORTGENAI_ENABLE_RUNTIME_PROFILE names it.
@@ -217,6 +227,7 @@ class _Weights:
 
     def __init__(self, directory):
         self.directory, self.new = Path(directory), {}
+        self.replaced = {}  # (location, offset) of a replaced weight -> its name
 
     def rows(self, tensor, dtype):
         if tensor.name in self.new:
@@ -228,13 +239,39 @@ class _Weights:
         path = self.directory / entries["location"]
         return np.fromfile(path, dtype, int(np.prod(tensor.dims)), offset=offset).reshape(tensor.dims[0], -1)
 
+    def add(self, graph, name, rows, data_type, dims):
+        self.new[name] = rows
+        tensor = TensorProto(name=name, data_type=data_type, data_location=TensorProto.EXTERNAL)
+        tensor.dims.extend(dims)
+        graph.initializer.append(tensor)
+        return name
+
     def replace(self, tensor, rows, dims):
         """Gives a weight new contents under the same name."""
+        entries = {e.key: e.value for e in tensor.external_data}
+        if entries:
+            self.replaced[entries["location"], int(entries.get("offset", 0))] = tensor.name
         self.new[tensor.name] = rows
         del tensor.dims[:], tensor.external_data[:]
         tensor.ClearField("raw_data")
         tensor.data_location = TensorProto.EXTERNAL
         tensor.dims.extend(dims)
+
+    def update_pool(self, graph, path):
+        """Points the pools of weights_pool.txt whose weight was replaced to the saved one."""
+        tensors = {t.name: t for t in graph.initializer}
+        lines = path.read_text(encoding="utf-8").splitlines()
+        for i, line in enumerate(lines):
+            # pool <id> <type> <offset> <length> <rank> <dims..> <file>
+            parts = line.split()
+            name = self.replaced.get((parts[-1], int(parts[3]))) if parts and parts[0] == "pool" else None
+            if name is not None:
+                tensor = tensors[name]
+                entries = {e.key: e.value for e in tensor.external_data}
+                dims = [str(d) for d in tensor.dims]
+                parts[3:] = [entries["offset"], entries["length"], str(len(dims)), *dims, entries["location"]]
+                lines[i] = " ".join(parts)
+        write_text_replacing(path, "\n".join(lines) + "\n")
 
     def save(self, graph, directory, location):
         """Writes the new weights the graph uses to a new file: an existing one may be a hard link to the source package."""
@@ -247,6 +284,79 @@ class _Weights:
                 offset, data = file.tell(), np.ascontiguousarray(self.new[tensor.name]).tobytes()
                 file.write(data)
                 _set_external(tensor, location, offset, len(data))
+
+
+def _dense_sources(name, full_attention_interval):
+    """The checkpoint weights stacked in a dense weight that becomes INT4, or None (see build_target_non_qmoe_from_hf)."""
+    prefix = "model.language_model.layers"
+    if name == "lm_head.weight_t":
+        return ["lm_head.weight"]
+    if match := re.fullmatch(r"model\.layers\.(\d+)\.self_attn\.o_proj\.weight_t", name):
+        layer = int(match[1])
+        return None if layer in INT8_ATTENTION_OUTPUT_LAYERS else [f"{prefix}.{layer}.self_attn.o_proj.weight"]
+    match = re.fullmatch(r"merged_proj\.(\d+)\.weight_t", name)
+    if match is None or int(match[1]) == 2:  # 2: the projections of the n-gram table
+        return None
+    layer = max(0, (int(match[1]) - 1) // 2)
+    if layer % full_attention_interval != full_attention_interval - 1:
+        return [f"{prefix}.{layer}.linear_attn.in_proj_{part}.weight" for part in ("qkv", "z", "b", "a")]
+    parts = ("indexer.index_qk_proj", "q_proj", "k_proj", "v_proj")
+    return [f"{prefix}.{layer}.self_attn.{part}.weight" for part in parts]
+
+
+def requantize_dense_projections(model, weights, quantize, full_attention_interval):
+    """Replaces the INT8 weights of the dense projections that tolerate it by INT4 ones, without the columns nothing reads.
+
+    quantize(names, bits, search_scales) stacks checkpoint weights and returns their prepacked blocks and BF16 scales. The
+    INT8 result has to be the weight of the package: this is how a wrong checkpoint is noticed. A package whose projections
+    are not all INT8 is rejected, because the ones that must stay INT8 would then be INT4 too.
+    """
+    graph = model.graph
+    index = _Index(graph)
+    outputs = {o.name for o in graph.output}
+    resized, count = set(), 0
+    for node in graph.node:
+        if node.op_type != "MatMulNBits":
+            continue
+        names = _dense_sources(node.input[1].removesuffix(".qweight"), full_attention_interval)
+        if names is None:
+            continue
+        attributes = _attributes(node)
+        if attributes.get("bits") != 8 or attributes.get("weight_prepacked", 0) != 1 or len(node.input) != 3:
+            raise ValueError(f"{node.input[1]} is not a prepacked INT8 weight; INT4 projections need an INT8 package")
+        weight, scales = (index.initializers[name] for name in node.input[1:3])
+        expected = quantize(names, 8, False)
+        for tensor, dtype, rows in ((weight, np.uint8, expected[0]), (scales, np.uint16, expected[1])):
+            if not np.array_equal(weights.rows(tensor, dtype), rows.reshape(rows.shape[0], -1)):
+                raise ValueError(f"{tensor.name} was not quantized from the weights of this checkpoint: {names}")
+        blocks, block_scales = quantize(names, 4, True)
+        split = index.only_consumer(node.output[0])
+        sizes = index.ints(split.input[1]) if split is not None and split.op_type == "Split" else None
+        if sizes is not None:
+            used = [name in index.consumers or name in outputs for name in split.output]
+            if not all(used) and all(size % 4 == 0 for size in sizes):
+                kept = np.repeat(used, sizes)
+                # The SM80 layout packs four columns together.
+                blocks = blocks.reshape(len(kept) // 4, -1)[kept[::4]].reshape(kept.sum(), *blocks.shape[1:])
+                block_scales = block_scales[kept]
+                name = f"{split.name or split.output[0]}.used_sizes"
+                kept_sizes = np.array([size for size, keep in zip(sizes, used, strict=True) if keep], dtype=np.int64)
+                graph.initializer.append(numpy_helper.from_array(kept_sizes, name))
+                split.input[1] = name
+                kept_outputs = [output for output, keep in zip(split.output, used, strict=True) if keep]
+                del split.output[:]
+                split.output.extend(kept_outputs)
+                resized.add(node.output[0])
+        weights.replace(weight, blocks, blocks.shape)
+        weights.replace(scales, block_scales, block_scales.shape)
+        _set_int(node, "bits", 4)
+        _set_int(node, "N", blocks.shape[0])
+        count += 1
+    values = [v for v in graph.value_info if v.name not in resized]
+    del graph.value_info[:]
+    graph.value_info.extend(values)
+    _remove_unused_initializers(graph)
+    return count
 
 
 def order_decay_before_beta(model, weights):
@@ -323,6 +433,89 @@ def shrink_draft_head(model, weights, tokens=DRAFT_HEAD_TOKENS, special_tokens=D
     graph.node.insert(list(graph.node).index(top_k) + 1, gather)
     del graph.value_info[:]
     return 1
+
+
+def separate_split_projections(model, weights):
+    """Replaces a prepacked INT4 MatMulNBits whose output is only split by one MatMulNBits per part.
+
+    The parts are consecutive columns, or a per-head interleaving behind a Reshape to [.., heads, width]. A part may be split
+    again, so call this until it returns 0.
+    """
+    graph = model.graph
+    index = _Index(graph)
+    replacement, dead = {}, set()
+    for split in graph.node:
+        if split.op_type != "Split" or len(split.input) != 2:
+            continue
+        sizes = index.ints(split.input[1])
+        source = index.producer.get(split.input[0])
+        reshape, heads = None, 1
+        if source is not None and source.op_type == "Reshape":
+            reshape, shape = source, index.ints(source.input[1])
+            source = index.producer.get(reshape.input[0])
+            if shape is None or len(shape) < 2:
+                continue
+            heads = shape[-2]
+        if sizes is None or source is None or source.op_type != "MatMulNBits" or len(source.input) != 3:
+            continue
+        attributes = _attributes(source)
+        columns = attributes["N"]
+        if (
+            (attributes["bits"], attributes.get("weight_prepacked", 0)) != (4, 1)
+            or heads * sum(sizes) != columns
+            or any(size % 4 for size in sizes)
+            or index.only_consumer(source.output[0]) is None
+            or index.only_consumer(split.input[0]) is not split
+        ):
+            continue
+        consumers = [index.only_consumer(o) for o in split.output]
+        if reshape is not None and any(c is None or c.op_type != "Reshape" for c in consumers):
+            continue
+        weight, scales = (index.initializers[name] for name in source.input[1:3])
+        # The SM80 layout packs four columns together; the scales are [columns, blocks].
+        weight_rows = weights.rows(weight, np.uint8).reshape(columns // 4, -1)
+        scale_rows = weights.rows(scales, np.uint16)
+        order = np.arange(columns).reshape(heads, -1)
+        nodes, start = [], 0
+        for part, (output, size) in enumerate(zip(split.output, sizes, strict=True)):
+            chosen = order[:, start : start + size].reshape(-1)
+            start += size
+            name = f".part{part}"
+            node = helper.make_node(
+                "MatMulNBits",
+                [
+                    source.input[0],
+                    weights.add(
+                        graph,
+                        weight.name + name,
+                        weight_rows[chosen[::4] // 4].reshape(len(chosen), -1),
+                        weight.data_type,
+                        [len(chosen), *weight.dims[1:]],
+                    ),
+                    weights.add(
+                        graph, scales.name + name, scale_rows[chosen], scales.data_type, [len(chosen), *scales.dims[1:]]
+                    ),
+                ],
+                # Behind a Reshape to heads the consumers flatten the heads again, which the part already is.
+                [output if reshape is None else consumers[part].output[0]],
+                name=f"{source.name}/part{part}",
+                domain=_MS,
+                **{**attributes, "N": len(chosen)},
+            )
+            nodes.append(node)
+        replacement[id(source)] = nodes
+        dead |= {id(split)} | ({id(reshape)} | {id(c) for c in consumers} if reshape is not None else set())
+    if replacement:
+        nodes = []
+        for node in graph.node:
+            if id(node) in replacement:
+                nodes += replacement[id(node)]
+            elif id(node) not in dead:
+                nodes.append(node)
+        del graph.node[:]
+        graph.node.extend(nodes)
+        _remove_unused_initializers(graph)
+    return len(replacement)
 
 
 def fuse_draft_transitions(model, block_length):
@@ -463,8 +656,10 @@ def _unbind_pooled_weights(manifest, session, names):
         write_text_replacing(manifest, "\n".join(kept) + "\n")
 
 
-def apply_fused_kernels(package, config):
+def apply_fused_kernels(package, config, quantize=None, full_attention_interval=4):
     """Rewrites the package in place, and its config, for the fused CUDA kernels. Weight files are only added.
+
+    With quantize, the dense projections that tolerate it also become INT4 (see requantize_dense_projections).
 
     Raises ValueError when a part of the package does not have the expected form, so that the result is never half fused.
     """
@@ -476,6 +671,10 @@ def apply_fused_kernels(package, config):
     model = onnx.load(target, load_external_data=False)
     if any(i.name == "tree_parent_ids" for i in model.graph.input):
         raise ValueError("the target graph verifies trees; the engine cannot defer their state updates")
+    if quantize is not None:
+        counts["INT4 dense projections"] = requantize_dense_projections(
+            model, weights, quantize, full_attention_interval
+        )
     order_decay_before_beta(model, weights)
     counts["fused mixers"] = fuse_gated_delta_net_mixer(model, base_dir=target.parent)
     counts["active verify rows"] = use_active_verify_rows(model)
@@ -483,6 +682,10 @@ def apply_fused_kernels(package, config):
     if any(_has_nvfp4_experts(node) for node in model.graph.node):
         counts["shared experts"] = fuse_shared_experts(model)
     order_gate_projections(model)
+    if quantize is not None:
+        counts["separated projections"] = 0
+        while separated := separate_split_projections(model, weights):
+            counts["separated projections"] += separated
 
     draft_weights = _Weights(drafter.parent)
     draft_model = onnx.load(drafter, load_external_data=False)
@@ -493,9 +696,12 @@ def apply_fused_kernels(package, config):
 
     weights.save(model.graph, target.parent, "fused_target.data")
     _replace_model(model, target)
+    if (package / "weights_pool.txt").is_file():
+        weights.update_pool(model.graph, package / "weights_pool.txt")
     draft_weights.save(draft_model.graph, drafter.parent, "fused_drafter.data")
     _replace_model(draft_model, drafter)
     _unbind_pooled_weights(package / "weights_pool.txt", "dflash2", draft_weights.new)
 
-    config["model"]["decoder"]["session_options"].update(FUSED_SESSION_OPTIONS)
+    options = FUSED_SESSION_OPTIONS if quantize is None else {**FUSED_SESSION_OPTIONS, **INT4_SESSION_OPTIONS}
+    config["model"]["decoder"]["session_options"].update(options)
     return counts
