@@ -20,8 +20,13 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#include <winerror.h>
+#endif
 
 #include <gtest/gtest.h>
 
@@ -31,6 +36,7 @@
 #include "models/io/kv_cache.h"
 #include "models/model_state_manifest.h"
 #include "models/model_type.h"
+#include "models/paged_cache_graph.h"
 #include "models/qwen4_decode_device.h"
 #include "models/qwen4_dflash_prompt.h"
 #include "models/qwen4_graph.h"
@@ -5991,6 +5997,118 @@ TEST(Qwen4BackwardCompatTest, GetQwen4EnvPrefersQwen4AndFallsBackToQwen38) {
   set_var("ORT_QWEN38_COMPAT_TEST_KEY", nullptr);
   set_var("ORT_QWEN4_COMPAT_TEST_BOOL", nullptr);
   set_var("ORT_QWEN38_COMPAT_TEST_BOOL", nullptr);
+}
+
+TEST(PagedCacheGraphTest, LeavesSymlinkedGraphAndWeightsOnTheFileLoader) {
+  const auto dir = MakeScratchDir("paged_cache_symlink");
+  struct Cleanup {
+    std::filesystem::path dir;
+    ~Cleanup() {
+      std::error_code ec;
+      std::filesystem::remove_all(dir, ec);
+    }
+  } cleanup{dir};
+  const auto blobs = dir / "blobs";
+  const auto snapshot = dir / "snapshots" / "revision";
+  std::filesystem::create_directories(blobs);
+  std::filesystem::create_directories(snapshot);
+  auto options = OrtSessionOptions::Create();
+  options->SetGraphOptimizationLevel(ORT_DISABLE_ALL);
+  const auto graph = blobs / "model";
+  options->SetOptimizedModelFilePath(graph.c_str());
+  options->AddConfigEntry("session.optimized_model_external_initializers_file_name", "weights.bin");
+  options->AddConfigEntry("session.optimized_model_external_initializers_min_size_in_bytes", "0");
+  const fs::path source{MODEL_PATH "hf-internal-testing/tiny-random-gpt2-fp32/past.onnx"};
+  OrtSession::Create(GetOrtEnv(), source.c_str(), options.get());
+  const auto weights = blobs / "weights.bin";
+  ASSERT_GT(std::filesystem::file_size(weights), 0u);
+
+  const auto linked_graph = snapshot / "model.onnx";
+  for (const auto& [target, link] :
+       {std::pair{graph, linked_graph}, std::pair{weights, snapshot / "weights.bin"}}) {
+    std::error_code ec;
+    std::filesystem::create_symlink(target, link, ec);
+#ifdef _WIN32
+    if (ec == std::error_code{ERROR_PRIVILEGE_NOT_HELD, std::system_category()})
+      GTEST_SKIP() << "Cannot create symlink " << link << ": " << ec.message();
+#endif
+    if (ec == std::errc::operation_not_permitted || ec == std::errc::permission_denied ||
+        ec == std::errc::operation_not_supported)
+      GTEST_SKIP() << "Cannot create symlink " << link << ": " << ec.message();
+    ASSERT_FALSE(ec) << link << ": " << ec.message();
+  }
+
+  EXPECT_FALSE(ReadPagedCacheGraphFile(graph).empty());
+  EXPECT_TRUE(ReadPagedCacheGraphFile(linked_graph).empty());
+  auto file_options = OrtSessionOptions::Create();
+  EXPECT_NO_THROW(OrtSession::Create(GetOrtEnv(), linked_graph.c_str(), file_options.get()));
+}
+
+TEST(PagedCacheGraphTest, RequiresIsolatedPagedAttentionBindingsAndDirectBlockTable) {
+  const std::array keys{std::pair{std::string{"past.key"}, std::string{"present.key"}}};
+  const std::array values{std::pair{std::string{"past.value"}, std::string{"present.value"}}};
+  const auto node = [](const std::string& table, const std::string& slot_map, const std::string& extra,
+                       const std::string& key = "past.key", const std::string& value = "past.value",
+                       const std::string& present_key = "present.key", const std::string& present_value = "present.value",
+                       const std::string& key_scale = "", const std::string& value_scale = "") {
+    std::string bytes = ProtoBytes(4, "PagedAttention") + ProtoBytes(7, "com.microsoft");
+    for (const std::string& input : std::vector<std::string>{
+             "q", "k", "v", key, value, "cumulative", "past_length", table,
+             "", "", slot_map, "", "", "", key_scale, value_scale, "metadata"}) {
+      bytes += ProtoBytes(1, input);
+    }
+    return bytes + ProtoBytes(2, "attention") + ProtoBytes(2, present_key) +
+           ProtoBytes(2, present_value) + extra;
+  };
+  const auto model = [&](const std::string& main_node, const std::string& extra_node = {},
+                         const std::vector<std::string>& initializers = {},
+                         const std::vector<std::string>& extra_inputs = {},
+                         const std::vector<std::string>& extra_outputs = {}) {
+    std::string graph = ProtoBytes(1, main_node);
+    for (const std::string& init : initializers)
+      graph += ProtoBytes(5, ProtoBytes(8, init));
+    for (const std::string input : {"past.key", "past.value", "block_table", "other_table"})
+      graph += ProtoBytes(11, ProtoValueInfo(input));
+    for (const std::string& input : extra_inputs)
+      graph += ProtoBytes(11, ProtoValueInfo(input));
+    for (const std::string output : {"attention", "present.key", "present.value"})
+      graph += ProtoBytes(12, ProtoValueInfo(output));
+    for (const std::string& output : extra_outputs)
+      graph += ProtoBytes(12, ProtoValueInfo(output));
+    if (!extra_node.empty()) graph += ProtoBytes(1, extra_node);
+    return ProtoBytes(7, graph);
+  };
+  const auto accepts = [&](const std::string& bytes) {
+    return HasIsolatedPagedCacheBindings(bytes, "block_table", keys, values);
+  };
+  const auto good = node("block_table", "", "");
+  const auto valid = model(good);
+  EXPECT_TRUE(accepts(valid));
+  EXPECT_FALSE(accepts(model(good, ProtoBytes(4, "Shape") + ProtoBytes(1, "past.key") + ProtoBytes(2, "shape"))));
+  EXPECT_FALSE(accepts(model(good, ProtoBytes(4, "Shape") + ProtoBytes(1, "present.value") + ProtoBytes(2, "shape"))));
+  EXPECT_FALSE(accepts(model(node("other_table", "", ""))));
+  EXPECT_FALSE(accepts(model(node("block_table", "slots", ""))));
+  EXPECT_FALSE(accepts(model(node("block_table", "", ProtoBytes(5, ProtoBytes(6, ""))))));
+  EXPECT_FALSE(accepts(model(node("block_table", "", "", "past.value", "past.key"))));
+  EXPECT_FALSE(accepts(model(node("block_table", "", "", "past.key", "other.value", "present.key", "other.present"),
+                             node("block_table", "", "", "other.key", "past.value", "other.present", "present.value"))));
+  EXPECT_FALSE(accepts(model(good, good)));
+  EXPECT_FALSE(accepts(valid + valid));
+  EXPECT_FALSE(accepts({}));
+  EXPECT_FALSE(accepts(valid.substr(0, valid.size() - 1)));
+  EXPECT_FALSE(accepts(valid + ProtoBytes(20, "")));
+  EXPECT_FALSE(accepts(valid + ProtoBytes(25, "")));
+  EXPECT_FALSE(accepts(valid + "\x08" + std::string(9, '\x80') + "\x02"));
+
+  // Static per-tensor INT8 KV scale initializers on inputs 14/15 are accepted only when they are
+  // pure graph initializers (not inputs, outputs, or node-produced tensors).
+  const auto scaled = node("block_table", "", "", "past.key", "past.value", "present.key", "present.value",
+                           "k_scale", "v_scale");
+  EXPECT_TRUE(accepts(model(scaled, "", {"k_scale", "v_scale"})));
+  EXPECT_FALSE(accepts(model(scaled, "", {"k_scale"})));
+  EXPECT_FALSE(accepts(model(scaled, "", {"k_scale", "v_scale"}, {"k_scale"})));
+  EXPECT_FALSE(accepts(model(scaled, "", {"k_scale", "v_scale"}, {}, {"v_scale"})));
+  EXPECT_FALSE(accepts(model(scaled, ProtoBytes(4, "Constant") + ProtoBytes(2, "k_scale"), {"k_scale", "v_scale"})));
 }
 
 }  // namespace Generators::test
