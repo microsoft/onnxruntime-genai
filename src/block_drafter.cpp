@@ -1957,6 +1957,20 @@ void BlockDrafter::ReleaseAll() {
   }
 }
 
+bool BlockDrafter::AcceptsSelectedInputs() const noexcept {
+  return fixed_single_request_ && fixed_padding_enabled_ && !model_->cpu_embedding_ &&
+         step_tensors_.packed_views.fixed_input_ids != nullptr &&
+         (context_window_ == 0 || context_window_ >= static_cast<size_t>(config_.block_size));
+}
+
+bool BlockDrafter::CanProposeAhead() const noexcept {
+  return graph_capture_enabled_ && AcceptsSelectedInputs();
+}
+
+void BlockDrafter::CommitAhead(const Request* request, size_t position) {
+  requests_.at(const_cast<Request*>(request)).cached_positions = position;
+}
+
 bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feeds,
                            std::vector<std::vector<int32_t>>& drafts,
                            std::vector<std::vector<TargetTokenSelection>>* draft_distributions,
@@ -2185,6 +2199,13 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
   }
   const size_t num_tokens = layout.q_row_map.size();
   auto device = model_->p_device_inputs_;
+  const auto* select_inputs = feeds.size() == 1 ? feeds[0].select_inputs : nullptr;
+  if (select_inputs) {
+    if (!fixed_graph_step || !AcceptsSelectedInputs() || !device_selection || !drafts_wanted) {
+      throw std::logic_error("A block drafter step with device-selected inputs requires a fixed decode step.");
+    }
+    layout.min_kv_len = CheckedMetadataValue(feeds[0].first_position + 1 + block_size, "DFlash 2 KV length");
+  }
   // Bucketing the width lets a growing context keep replaying one captured graph instead of
   // retiring one at every block boundary; columns past the live KV length are never read. Steps
   // that cannot be captured keep the exact width so their bound inputs are unchanged. A pinned
@@ -2262,7 +2283,25 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
         layout.block_row_index, layout.cumulative_sequence_lengths, layout.past_sequence_lengths,
         layout.q_row_map, layout.qkv_row_map,
         input_ids_ptr, q_row_map, qkv_row_map_ptr, block_row_index_ptr,
-        anchor_row_index, cumulative_ptr, past_lengths_ptr);
+        anchor_row_index, cumulative_ptr, past_lengths_ptr, select_inputs == nullptr);
+    if (select_inputs) {
+      // One set of inputs per possible number of committed rows; the padding matches the fixed step above.
+      const auto packed = step_tensors_.packed_views.fixed_inputs_span.Span();
+      const int32_t block = static_cast<int32_t>(block_size);
+      std::vector<int32_t> templates(feed.aux_row_count * packed.size());
+      for (int32_t rows = 1; rows <= static_cast<int32_t>(feed.aux_row_count); ++rows) {
+        std::vector<int32_t> block_rows(block_size), q_rows(2 * block_size, 0), qkv_rows(2 * block_size, block);
+        for (int32_t row = 0; row < rows; ++row) qkv_rows[row] = block + row;
+        for (int32_t row = 0; row < block; ++row) block_rows[row] = rows + row;
+        for (int32_t row = 0; row < block; ++row) q_rows[rows + row] = qkv_rows[rows + row] = row;
+        const std::array<int32_t, 2> cumulative{0, rows + block};
+        DsparkPackedDecodeViews::FillInputs(
+            std::span<int32_t>(templates).subspan((rows - 1) * packed.size(), packed.size()), anchor_id,
+            config_.mask_token_id, block_size, rows - 1, block_rows, cumulative, layout.past_sequence_lengths, q_rows,
+            qkv_rows);
+      }
+      (*select_inputs)(packed.data(), templates);
+    }
 
     if (model_->cpu_embedding_) {
       embeddings = &StepTensor(step_tensors_.embeddings, device, model_->cpu_embedding_->type_,
@@ -2548,6 +2587,7 @@ bool BlockDrafter::Propose(Tensor& aux_hidden_states, std::span<const Feed> feed
     const auto& feed = feeds[i];
     auto& request_state = requests_.at(feed.request);
     request_state.adaptive_proposal = {};
+    if (select_inputs) continue;  // CommitAhead() advances the position
     request_state.cached_positions = CheckedAdd(
         feed.first_position, feed.aux_row_count, "DFlash 2 cached positions");
   }
