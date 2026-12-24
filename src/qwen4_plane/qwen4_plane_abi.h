@@ -258,6 +258,9 @@ typedef int (*Qwen4PlaneVmmReserveFn)(void** ptr, size_t bytes, size_t alignment
 typedef int (*Qwen4PlaneVmmFreeFn)(void* ptr, size_t bytes);
 typedef int (*Qwen4PlaneVmmMapPageFn)(void* page_va, size_t page_bytes, int device, uint64_t* out_handle);
 typedef int (*Qwen4PlaneVmmUnmapPageFn)(void* page_va, size_t page_bytes, uint64_t handle);
+// Maps and zero-fills `count` pages with one wait for all fills. On failure none of the pages stays mapped.
+typedef int (*Qwen4PlaneVmmMapPagesFn)(void* const* page_vas, int count, size_t page_bytes, int device,
+                                       uint64_t* out_handles);
 typedef int (*Qwen4PlaneReplayStateUpdatesBatchedFn)(void* stream, const void* const* descs_per_slot,
                                                      const int* kept_per_slot, int slot_count, int fast_count,
                                                      int generic_count, int fast_blocks_per_descriptor);

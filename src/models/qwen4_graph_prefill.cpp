@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <mutex>
 #include <sstream>
@@ -35,6 +36,16 @@ float Bf16ToFloat(uint16_t bits) {
   std::memcpy(&value, &widened, sizeof(value));
   return value;
 }
+
+// Waits for the stream when an exception leaves the scope: a run that returned early may still write to what the scope owns.
+struct DrainStreamOnException {
+  Qwen4Plane& plane;
+  void* stream;
+  int exceptions{std::uncaught_exceptions()};
+  ~DrainStreamOnException() {
+    if (std::uncaught_exceptions() > exceptions) (void)plane.stream_sync(stream);
+  }
+};
 
 // Expert-compaction wave of the ORT QMoE kernels for the dense prompt chunk of `m` rows that starts at `pos`.
 int PromptChunkCompactExperts(size_t pos, size_t m) {
@@ -674,6 +685,11 @@ void Qwen4GraphEngine::BuildFastPrefill() {
     SyncStream();
     fast->run_options = OrtRunOptions::Create();
     fast->run_options->AddConfigEntry("gpu_graph_id", "-1");
+    if (grow_kv_ahead_) {
+      fast->no_wait_run_options = OrtRunOptions::Create();
+      fast->no_wait_run_options->AddConfigEntry("gpu_graph_id", "-1");
+      fast->no_wait_run_options->AddConfigEntry("disable_synchronize_execution_providers", "1");
+    }
     fast_ = std::move(fast);
     return;
   }
@@ -803,8 +819,8 @@ void Qwen4GraphEngine::FastAppendSlot(int slot, std::span<const int32_t> tokens)
     const uint64_t req_free = (max_warmed_prefill_chunk_ < 1024) ? full_need : (512ULL << 20);
     Qwen4EnsureMoEPackedFreeVram(model_.p_device_->GetDeviceId(nullptr), req_free);
   }
-  EnsureSlotKvPhysicalCapacity(slot, base + n + static_cast<size_t>(verify_rows_ + 8));
   const size_t total_expected = run_hints_.BeginPromptChunk(static_cast<size_t>(slot), base, n);
+  MapKvForPromptChunk(slot, base + n, total_expected, grow_kv_ahead_);
   std::vector<int64_t> chunk(n);
   for (size_t i = 0; i < n; ++i) chunk[i] = tokens[i];
   plane_.Check(plane_.memcpy_h2d(d_tokens_slot(slot) + 8 * base, chunk.data(), n * 8, stream_), "upload slot prompt");
@@ -990,7 +1006,10 @@ void Qwen4GraphEngine::FastAppendSlot(int slot, std::span<const int32_t> tokens)
         binding->BindOutput(name.c_str(), *memory_info_);
       }
     }
-    RunSession(*f.dense, f.run_options.get(), *binding, &prompt_run, Qwen4SlotBit(static_cast<size_t>(slot)));
+    const DrainStreamOnException drain{plane_, stream_};
+    RunSession(*f.dense, (f.no_wait_run_options ? f.no_wait_run_options : f.run_options).get(), *binding, &prompt_run,
+               Qwen4SlotBit(static_cast<size_t>(slot)));
+    if (lo + m == n) GrowKvForNextPromptChunk(slot, base + n, total_expected);  // reading the logits below waits for the GPU
     if (lo + m == n) SaveSamplingLogits(*binding, static_cast<size_t>(slot),
                                         std::min<size_t>(m, static_cast<size_t>(verify_rows_)) - 1);
     plane_.or_status(stream_, f.scratch.data() + 64, static_cast<int>(status_count_), ctl_slot(slot));
@@ -1091,7 +1110,8 @@ void Qwen4GraphEngine::FastAppendSlotsBatched(int first_slot,
     Qwen4EnsureMoEPackedFreeVram(model_.p_device_->GetDeviceId(nullptr), req_free);
   }
   for (int b = 0; b < B_p; ++b) {
-    EnsureSlotKvPhysicalCapacity(first_slot + b, base + n + static_cast<size_t>(verify_rows_ + 8));
+    MapKvForPromptChunk(first_slot + b, base + n, run_hints_.ExpectedPrefillTokens(static_cast<size_t>(first_slot + b)),
+                        /*grows_ahead=*/false);
   }
 
   std::array<size_t, kMaxBatch> total_expected{};
@@ -1398,8 +1418,8 @@ void Qwen4GraphEngine::FastAppend(std::span<const int32_t> tokens) {
     const uint64_t req_free = (max_warmed_prefill_chunk_ < 1024) ? full_need : (512ULL << 20);
     Qwen4EnsureMoEPackedFreeVram(model_.p_device_->GetDeviceId(nullptr), req_free);
   }
-  EnsureKvPhysicalCapacity(base + n + static_cast<size_t>(verify_rows_ + 8));
   const size_t total_expected = run_hints_.BeginPromptChunk(base, n);
+  for (int s = 0; s < max_batch_; ++s) MapKvForPromptChunk(s, base + n, total_expected, grow_kv_ahead_ && f.unified);
   std::vector<int64_t> chunk(n);
   for (size_t i = 0; i < n; ++i) chunk[i] = tokens[i];
   plane_.Check(plane_.memcpy_h2d(d_tokens_.data() + 8 * base, chunk.data(), n * 8, stream_), "upload prompt");
@@ -2095,15 +2115,15 @@ void Qwen4GraphEngine::FastAppend(std::span<const int32_t> tokens) {
           binding->BindOutput(name.c_str(), *memory_info_);
         }
       }
-      RunSession(*f.dense, f.run_options.get(), *binding, &prompt_run);
+      const DrainStreamOnException drain{plane_, stream_};
+      RunSession(*f.dense, (f.no_wait_run_options ? f.no_wait_run_options : f.run_options).get(), *binding, &prompt_run);
+      if (lo + m == n) GrowKvForNextPromptChunk(0, base + n, total_expected);  // reading the logits below waits for the GPU
       if (lo + m == n) SaveSamplingLogits(*binding, 0,
                                           std::min<size_t>(m, static_cast<size_t>(verify_rows_)) - 1);
       plane_.or_status(stream_, f.scratch.data() + 64, static_cast<int>(status_count_), ctl_.data());
       plane_.Check(plane_.memcpy_d2d(banks_[0].arena.data(), banks_[1].arena.data(), banks_[0].arena.size(), stream_),
                    "commit unified bank 0");
-      if (stage0_ || lo + m == n) {
-        SyncStream();
-      }
+      SyncStream();  // also before the next chunk reuses the pinned staging memory
       f.dense_length += m;
       max_warmed_prefill_chunk_ = std::max(max_warmed_prefill_chunk_, m);
       if (dflash_ && (!token_samplers_[0] || SampledDflashActive(0))) {

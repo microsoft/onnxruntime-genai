@@ -1179,6 +1179,14 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   void ShutdownFastPrefillPipeline() noexcept;
   void EnsureKvPhysicalCapacity(size_t required_positions);
   void EnsureSlotKvPhysicalCapacity(int slot, size_t required_positions);
+  // The same for positions that are not needed yet. Returns false and maps nothing if they do not fit.
+  bool TryEnsureSlotKvPhysicalCapacity(int slot, size_t positions);
+  // Maps the KV pages for the prompt chunk that ends at token `end` before it is launched. Every growth stalls the GPU
+  // unless GrowKvForNextPromptChunk() hides it (grows_ahead). Without that, the whole announced prompt is mapped if it fits.
+  void MapKvForPromptChunk(int slot, size_t end, size_t total_expected, bool grows_ahead);
+  // Maps the KV pages of the prompt chunk after `ingested` tokens. Called while the GPU still computes the chunk before it,
+  // which would otherwise have to finish first. Pages that do not fit are left to the next chunk.
+  void GrowKvForNextPromptChunk(int slot, size_t ingested, size_t total_expected);
   void ShrinkKvPhysicalCapacityToFloor();
   void ClearTensorData(DevTensor& tensor, void* stream);
   void ClearSlotTensorData(DevTensor& tensor, size_t slot, size_t slot_bytes, void* stream);
@@ -1562,6 +1570,7 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
     size_t dense_length{};
     std::unique_ptr<OrtValue> logits;  // logits row of the last chunk
     std::unique_ptr<OrtRunOptions> run_options;
+    std::unique_ptr<OrtRunOptions> no_wait_run_options;  // returns once the chunk is launched
     // Two-GPU unified prefill stage-0 buffers & bridge
     OrtSession* stage0_dense{};
     SessionInfo stage0_dense_info;
@@ -1673,6 +1682,7 @@ struct Qwen4GraphEngine final : Qwen4DecodeDevice {
   size_t vmm_initial_kv_tokens_{8456};
   size_t mapped_kv_watermark_{0};
   std::vector<size_t> slot_mapped_kv_watermarks_;
+  bool grow_kv_ahead_{false};  // unified prompt runs map the pages of the next chunk
   size_t baseline_stage1_vmm_bytes_{0};
   size_t baseline_stage0_vmm_bytes_{0};
   uint64_t seq_{};

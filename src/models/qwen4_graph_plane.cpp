@@ -266,6 +266,7 @@ Qwen4Plane::Qwen4Plane(const std::filesystem::path& path) {
     load_opt(vmm_free, "vmm_free");
     load_opt(vmm_map_page, "vmm_map_page");
     load_opt(vmm_unmap_page, "vmm_unmap_page");
+    load_opt(vmm_map_pages, "vmm_map_pages");
     load_opt(replay_state_updates_batched, "replay_state_updates_batched");
     // A library that predates the capabilities export has none: it still loads, for the packages that need none.
     Qwen4PlaneCapabilitiesFn capabilities_export{};
@@ -411,6 +412,7 @@ Qwen4Plane::Qwen4Plane(const std::filesystem::path& path) {
     load_opt(vmm_free, "vmm_free");
     load_opt(vmm_map_page, "vmm_map_page");
     load_opt(vmm_unmap_page, "vmm_unmap_page");
+    load_opt(vmm_map_pages, "vmm_map_pages");
     load_opt(replay_state_updates_batched, "replay_state_updates_batched");
     // A library that predates the capabilities export has none: it still loads, for the packages that need none.
     Qwen4PlaneCapabilitiesFn capabilities_export{};
@@ -1330,28 +1332,59 @@ size_t PlaneVmmTensor::BytesForTokenWatermark(size_t token_watermark) const noex
   return needed_pages * granularity_;
 }
 
-void PlaneVmmTensor::EnsureSlotTokenWatermarks(std::span<const size_t> slot_watermarks) {
+void PlaneVmmTensor::MapPages(Qwen4Plane& plane, std::span<const PlaneVmmPageRequest> requests) {
+  // One call per device and page size, in the order of the requests.
+  for (size_t begin = 0; begin < requests.size();) {
+    const int device = requests[begin].tensor->device_;
+    const size_t page_bytes = requests[begin].tensor->granularity_;
+    size_t end = begin;
+    std::vector<void*> pages;
+    for (; end < requests.size() && requests[end].tensor->device_ == device &&
+           requests[end].tensor->granularity_ == page_bytes;
+         ++end) {
+      pages.push_back(requests[end].tensor->ptr_ + requests[end].page * page_bytes);
+    }
+    std::vector<uint64_t> handles(pages.size(), 0);
+    auto keep = [&](size_t i) {
+      PlaneVmmTensor& tensor = *requests[begin + i].tensor;
+      tensor.page_handles_[requests[begin + i].page] = handles[i];
+      tensor.mapped_bytes_ += page_bytes;
+    };
+    if (plane.vmm_map_pages) {
+      plane.Check(plane.vmm_map_pages(pages.data(), static_cast<int>(pages.size()), page_bytes, device, handles.data()),
+                  "cuMemCreate+cuMemMap(KV pages)");
+      for (size_t i = 0; i < pages.size(); ++i) keep(i);
+    } else {  // a plane library that predates vmm_map_pages
+      for (size_t i = 0; i < pages.size(); ++i) {
+        plane.Check(plane.vmm_map_page(pages[i], page_bytes, device, &handles[i]), "cuMemCreate+cuMemMap(KV page)");
+        keep(i);
+      }
+    }
+    begin = end;
+  }
+}
+
+void PlaneVmmTensor::CollectMissingPages(std::span<const size_t> slot_watermarks,
+                                         std::vector<PlaneVmmPageRequest>& requests) {
   if (!ptr_ || !plane_) return;
   for (size_t p = 0; p < page_handles_.size(); ++p) {
-    if (page_handles_[p] != 0 || !PageNeededForSlots(p, slot_watermarks)) continue;
-    uint64_t h = 0;
-    plane_->Check(plane_->vmm_map_page(ptr_ + p * granularity_, granularity_, device_, &h),
-                  "cuMemCreate+cuMemMap(KV page)");
-    page_handles_[p] = h;
-    mapped_bytes_ += granularity_;
+    if (page_handles_[p] == 0 && PageNeededForSlots(p, slot_watermarks)) requests.push_back({this, p});
   }
+}
+
+void PlaneVmmTensor::EnsureSlotTokenWatermarks(std::span<const size_t> slot_watermarks) {
+  std::vector<PlaneVmmPageRequest> requests;
+  CollectMissingPages(slot_watermarks, requests);
+  if (!requests.empty()) MapPages(*plane_, requests);
 }
 
 void PlaneVmmTensor::EnsureTokenWatermark(size_t token_watermark) {
   if (!ptr_ || !plane_) return;
+  std::vector<PlaneVmmPageRequest> requests;
   for (size_t p = 0; p < page_handles_.size(); ++p) {
-    if (page_handles_[p] != 0 || !PageNeededAtWatermark(p, token_watermark)) continue;
-    uint64_t h = 0;
-    plane_->Check(plane_->vmm_map_page(ptr_ + p * granularity_, granularity_, device_, &h),
-                  "cuMemCreate+cuMemMap(KV page)");
-    page_handles_[p] = h;
-    mapped_bytes_ += granularity_;
+    if (page_handles_[p] == 0 && PageNeededAtWatermark(p, token_watermark)) requests.push_back({this, p});
   }
+  if (!requests.empty()) MapPages(*plane_, requests);
 }
 
 void PlaneVmmTensor::ShrinkToSlotTokenWatermarks(std::span<const size_t> slot_watermarks) noexcept {

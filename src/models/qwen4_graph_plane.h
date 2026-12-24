@@ -178,6 +178,7 @@ struct Qwen4Plane {
   Qwen4PlaneVmmFreeFn vmm_free{};
   Qwen4PlaneVmmMapPageFn vmm_map_page{};
   Qwen4PlaneVmmUnmapPageFn vmm_unmap_page{};
+  Qwen4PlaneVmmMapPagesFn vmm_map_pages{};
   Qwen4PlaneReplayStateUpdatesBatchedFn replay_state_updates_batched{};
 
   // The QWEN4_PLANE_CAP_* bits the library reports; 0 for a library that predates qwen4_plane_capabilities.
@@ -308,6 +309,14 @@ class Qwen4PinnedUploadFence {
   void* event_{};
 };
 
+struct PlaneVmmTensor;
+
+// One page a PlaneVmmTensor lacks for its next watermark.
+struct PlaneVmmPageRequest {
+  PlaneVmmTensor* tensor{};
+  size_t page{};
+};
+
 // Demand-paged CUDA Driver VMM device allocation for sequence-strided KV / index-key cache tensors
 // (`[outer_slices, seq_capacity, inner_stride_bytes]`). Reserves the full `seq_capacity` virtual address range up
 // front (`0 B` unmapped tail physical VRAM) so captured CUDA Graphs never change base pointer or stride, while
@@ -333,6 +342,10 @@ struct PlaneVmmTensor {
   size_t BytesForSlotTokenWatermarks(std::span<const size_t> slot_watermarks) const noexcept;
   void EnsureTokenWatermark(size_t token_watermark);
   void EnsureSlotTokenWatermarks(std::span<const size_t> slot_watermarks);
+  // EnsureSlotTokenWatermarks for several tensors: collect what each of them lacks, then map all of it in one call, which
+  // waits for the zero fills once instead of once per page.
+  void CollectMissingPages(std::span<const size_t> slot_watermarks, std::vector<PlaneVmmPageRequest>& requests);
+  static void MapPages(Qwen4Plane& plane, std::span<const PlaneVmmPageRequest> requests);
   void ShrinkToTokenWatermark(size_t floor_watermark) noexcept;
   void ShrinkToSlotTokenWatermarks(std::span<const size_t> slot_watermarks) noexcept;
   void ClearMappedPages(void* stream);

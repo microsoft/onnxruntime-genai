@@ -2992,6 +2992,60 @@ TEST(Qwen4PlaneTest, MultiGpuDeviceQueryScopedDeviceAndPeerEventRoundTrip) {
   plane.stream_destroy(s_vmm);
 }
 
+// A KV growth maps the pages of all tensors in one call. If one of them cannot be mapped, none stays mapped.
+TEST(Qwen4PlaneTest, PlaneVmmMapPagesSpansTensorsAndRollsBack) {
+  const std::filesystem::path plane_lib = GetBuiltPlaneLibraryPath();
+  if (!std::filesystem::exists(plane_lib)) {
+    GTEST_SKIP() << plane_lib.string() << " not present";
+  }
+  Qwen4Plane plane{plane_lib};
+  if (plane.set_device(0) != 0) {
+    GTEST_SKIP() << "No CUDA device available";
+  }
+  size_t gran = 0;
+  if (!plane.SupportsVmm() || plane.vmm_granularity(0, &gran) != 0 || gran == 0) {
+    GTEST_SKIP() << "CUDA VMM is not supported on device 0";
+  }
+  ASSERT_NE(plane.vmm_map_pages, nullptr);
+
+  void* stream = nullptr;
+  ASSERT_EQ(plane.stream_create(&stream), 0);
+  constexpr size_t kCap = 65800;
+  constexpr size_t kInner = 512;
+  std::array<PlaneVmmTensor, 2> tensors{
+      PlaneVmmTensor{plane, /*device=*/0, /*outer_slices=*/1, kCap, kInner, /*seq_ratio=*/1, 8456},
+      PlaneVmmTensor{plane, /*device=*/0, /*outer_slices=*/2, kCap, kInner, /*seq_ratio=*/1, 8456}};
+  const std::array<size_t, 1> grown{32768};
+  std::vector<PlaneVmmPageRequest> requests;
+  for (auto& tensor : tensors) {
+    const size_t before = requests.size();
+    tensor.CollectMissingPages(grown, requests);
+    ASSERT_GT(requests.size(), before + 1);
+  }
+  PlaneVmmTensor::MapPages(plane, requests);
+  for (auto& tensor : tensors) {
+    EXPECT_EQ(tensor.mapped_bytes(), tensor.BytesForSlotTokenWatermarks(grown));
+    requests.clear();
+    tensor.CollectMissingPages(grown, requests);
+    EXPECT_TRUE(requests.empty());
+    std::vector<uint8_t> row(kInner, 0xFF);
+    plane.Check(plane.memcpy_d2h(row.data(), tensor.data() + 32000 * kInner, kInner, stream), "read a new page");
+    plane.Check(plane.stream_sync(stream), "sync read");
+    EXPECT_EQ(row, std::vector<uint8_t>(kInner, 0));
+  }
+
+  // The first page is free, the second one is mapped already.
+  const size_t page_bytes = tensors[0].granularity();
+  std::array<void*, 2> pages{tensors[0].data() + tensors[0].mapped_bytes(), tensors[0].data()};
+  std::array<uint64_t, 2> handles{1, 1};
+  EXPECT_NE(plane.vmm_map_pages(pages.data(), 2, page_bytes, 0, handles.data()), 0);
+  EXPECT_EQ(handles, (std::array<uint64_t, 2>{0, 0}));
+  uint64_t handle = 0;
+  EXPECT_EQ(plane.vmm_map_page(pages[0], page_bytes, 0, &handle), 0);
+  EXPECT_EQ(plane.vmm_unmap_page(pages[0], page_bytes, handle), 0);
+  plane.stream_destroy(stream);
+}
+
 TEST(Qwen4PlaneTest, PlaneVmmTensorPerSlotWatermarksAndRangeClear) {
   const std::filesystem::path plane_lib = GetBuiltPlaneLibraryPath();
   if (!std::filesystem::exists(plane_lib)) {

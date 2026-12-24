@@ -61,5 +61,6 @@ EXPORTS
    qwen4_plane_vmm_reserve
    qwen4_plane_vmm_free
    qwen4_plane_vmm_map_page
+   qwen4_plane_vmm_map_pages
    qwen4_plane_vmm_unmap_page
    qwen4_plane_replay_state_updates_batched

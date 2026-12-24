@@ -2288,18 +2288,20 @@ void Qwen4GraphEngine::EnsureSlotKvPhysicalCapacity(int slot, size_t required_po
     }
   }
 
+  std::vector<PlaneVmmPageRequest> missing_pages;
   for (auto* map_ptr : {&store_, &shared_}) {
     for (auto& [_, t] : *map_ptr) {
-      if (t->vmm.valid()) t->vmm.EnsureSlotTokenWatermarks(next_wms);
+      if (t->vmm.valid()) t->vmm.CollectMissingPages(next_wms, missing_pages);
     }
   }
   if (stage0_) {
     for (auto* map_ptr : {&stage0_->store, &stage0_->shared}) {
       for (auto& [_, t] : *map_ptr) {
-        if (t->vmm.valid()) t->vmm.EnsureSlotTokenWatermarks(next_wms);
+        if (t->vmm.valid()) t->vmm.CollectMissingPages(next_wms, missing_pages);
       }
     }
   }
+  PlaneVmmTensor::MapPages(plane_, missing_pages);
   slot_mapped_kv_watermarks_ = std::move(next_wms);
   mapped_kv_watermark_ = new_max_wm;
 }
@@ -2309,6 +2311,40 @@ void Qwen4GraphEngine::EnsureKvPhysicalCapacity(size_t required_positions) {
   for (int s = 0; s < max_batch_; ++s) {
     EnsureSlotKvPhysicalCapacity(s, required_positions);
   }
+}
+
+bool Qwen4GraphEngine::TryEnsureSlotKvPhysicalCapacity(int slot, size_t positions) {
+  try {
+    EnsureSlotKvPhysicalCapacity(slot, positions);
+    return true;
+  } catch (const std::exception&) {
+    // Some of the tensors can have got their pages.
+    for (auto* map_ptr : {&store_, &shared_}) {
+      for (auto& [_, t] : *map_ptr) {
+        if (t->vmm.valid()) t->vmm.ShrinkToSlotTokenWatermarks(slot_mapped_kv_watermarks_);
+      }
+    }
+    if (stage0_) {
+      for (auto* map_ptr : {&stage0_->store, &stage0_->shared}) {
+        for (auto& [_, t] : *map_ptr) {
+          if (t->vmm.valid()) t->vmm.ShrinkToSlotTokenWatermarks(slot_mapped_kv_watermarks_);
+        }
+      }
+    }
+    return false;
+  }
+}
+
+void Qwen4GraphEngine::MapKvForPromptChunk(int slot, size_t end, size_t total_expected, bool grows_ahead) {
+  const size_t tail = static_cast<size_t>(verify_rows_ + 8);
+  if (!grows_ahead && total_expected > end && TryEnsureSlotKvPhysicalCapacity(slot, total_expected + tail)) return;
+  EnsureSlotKvPhysicalCapacity(slot, end + tail);
+}
+
+void Qwen4GraphEngine::GrowKvForNextPromptChunk(int slot, size_t ingested, size_t total_expected) {
+  if (!grow_kv_ahead_ || total_expected <= ingested) return;
+  const size_t next = std::min(total_expected, ingested + static_cast<size_t>(fast_->chunk));
+  (void)TryEnsureSlotKvPhysicalCapacity(slot, next + static_cast<size_t>(verify_rows_ + 8));
 }
 
 void Qwen4GraphEngine::ShrinkKvPhysicalCapacityToFloor() {
@@ -2676,6 +2712,9 @@ void Qwen4GraphEngine::BuildTarget() {
   const int dev_id = model_.p_device_->GetDeviceId(nullptr);
   const bool moe_offload_enabled =
       ParseQwen4MoeOffloadSettings(model_.config_->model.decoder.session_options.config_entries).enabled;
+  // With expert offload, also to a peer GPU, the pages come out of the expert cache, which the chunk on the GPU may still be
+  // reading.
+  grow_kv_ahead_ = vmm_kv_enabled_ && model_.expert_placement_ == Qwen4ExpertPlacement::kFullGpu;
   // The model enables at most one of the elastic KV store and the VMM KV tensors; a Stage 0 pipeline uses the latter.
   const bool use_elastic_kv =
       !model_.dual_gpu_ && !model_.vmm_kv_enabled_ &&
