@@ -826,13 +826,14 @@ struct Qwen4QsaConstants {
     std::map<int, const uint8_t*> knorm;   // per QSA layer (bf16 [128])
     std::map<int, const uint8_t*> kscale;  // per QSA layer (fp32 [kKvScaleCount], optional for INT8/FP8 KV)
     std::map<int, const uint8_t*> vscale;  // per QSA layer (fp32 [kKvScaleCount], optional for INT8/FP8 KV)
-    std::map<int, std::vector<float>> host_kscale;  // the values of kscale and vscale
-    std::map<int, std::vector<float>> host_vscale;
     const uint8_t* cos{};                  // bf16 [max_pos, width]
     const uint8_t* sin{};
     size_t cos_rows{};
     size_t sin_rows{};
     int width{};
+    // The values of kscale and vscale.
+    std::map<int, std::vector<float>> host_kscale;
+    std::map<int, std::vector<float>> host_vscale;
     void RequireRopePositions(size_t blocks, const char* set_name) const;
   };
   Qwen4QsaConstants(Qwen4Plane& plane, const std::filesystem::path& index_path, const std::filesystem::path& root,
