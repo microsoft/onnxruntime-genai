@@ -203,6 +203,43 @@ TEST(BeamSearchAppendTest, RepeatedCpuBeamAppendsPreservePrefixAndDecoderHistory
   EXPECT_THROW(beam_search.AppendTokens(overflow), std::runtime_error);
 }
 
+// With early_stopping=false, each batch entry decides whether it can still improve from its own
+// 2 * num_beams candidate scores, not from a window that overlaps the previous entry's candidates.
+TEST(BeamSearchScorerTest, NoEarlyStoppingUsesEachBatchEntrysOwnCandidateScores) {
+  Config config;
+  config.model.vocab_size = 8;
+  config.model.eos_token_id = {7};
+  config.model.pad_token_id = 0;
+  config.search.batch_size = 2;
+  config.search.num_beams = 2;
+  config.search.max_length = 8;
+  config.search.early_stopping = false;
+  config.search.length_penalty = 1.0f;
+
+  auto params = std::make_shared<GeneratorParams>(config);
+  Sequences sequences(*params);
+  BeamSearchScorer scorer(*params);
+
+  // A 3-token prompt in each of the batch_size * num_beams rows.
+  auto prompt = params->p_device->Allocate<int32_t>(4 * 3);
+  std::fill(prompt.CpuSpan().begin(), prompt.CpuSpan().end(), 5);
+  sequences.AfterAppendNextTokens(prompt, 4);
+
+  // 2 * num_beams candidates per batch entry, sorted by score. In both entries the two best
+  // candidates are EOS, which fills the finished hypotheses. Neither entry can improve: entry 0's
+  // best candidate ties its worst hypothesis, and entry 1's best candidate (-5) does not beat its
+  // worst hypothesis (-5). Entry 0's much higher scores must not make entry 1 look improvable.
+  const std::vector<float> scores{-0.2f, -0.2f, -0.2f, -0.2f,
+                                  -5.0f, -5.0f, -6.0f, -7.0f};
+  const std::vector<int32_t> tokens{7, 7, 1, 2,
+                                    7, 7, 3, 4};
+  const std::vector<int32_t> indices{0, 1, 0, 1,
+                                     0, 1, 0, 1};
+  scorer.Process(sequences, scores, tokens, indices);
+
+  EXPECT_TRUE(scorer.IsDone());
+}
+
 #if USE_CUDA
 struct CudaSearchCheckpointTest : testing::Test {
   CudaSearchCheckpointTest() {
