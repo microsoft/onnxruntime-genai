@@ -155,22 +155,12 @@ std::unique_ptr<Config> CreateMtpDecoderConfig(const Config& config) {
   auto projected = std::make_unique<Config>(config);
   auto& decoder = projected->model.decoder;
   decoder.filename = mtp.filename;
-  // The MTP head binds its own native unquantized cache, not the target's runtime KV format or overrides.
+  // The MTP head binds its own native unquantized cache, not the target's KV format or overrides.
   decoder.kv_cache.reset();
-  const auto strip_kv_cache_entries = [](std::vector<Config::NamedString>& entries) {
-    entries.erase(std::remove_if(entries.begin(), entries.end(),
-                                 [](const Config::NamedString& entry) {
-                                   return entry.first.rfind("session.kv_cache.", 0) == 0;
-                                 }),
-                  entries.end());
-  };
   if (mtp.session_options) {
     Config::SessionOptions inherited_parent = config.model.decoder.session_options;
-    strip_kv_cache_entries(inherited_parent.config_entries);
     decoder.session_options = *mtp.session_options;
     InheritSessionOptions(inherited_parent, decoder.session_options);
-  } else {
-    strip_kv_cache_entries(decoder.session_options.config_entries);
   }
   if (mtp.run_options) {
     decoder.run_options = *mtp.run_options;
@@ -4788,8 +4778,19 @@ void ApplyRuntimeProfile(Config& config, RuntimeProfileDeviceFacts device) {
     throw std::runtime_error("runtime profile '" + selected->id +
                              "' requires engine.dynamic_batching in the base config");
   }
+  // The stages of a decoder pipeline name their own graph files, which a profile cannot switch.
+  if (!config.model.decoder.pipeline.empty() &&
+      (selected->overlay.model.decoder_filename || selected->overlay.model.decoder_kv_cache)) {
+    throw std::runtime_error("runtime profile '" + selected->id + "' sets model.decoder." +
+                             (selected->overlay.model.decoder_filename ? "filename" : "kv_cache") +
+                             ", but model.decoder.pipeline loads the graph files its stages name. Use a separate "
+                             "genai_config.json for each set of pipeline graphs.");
+  }
   Config candidate{config};
   if (selected->overlay.model.decoder_filename) {
+    // A unified qwen4_graph prefill can name the decoder graph as its dense graph; keep it unified.
+    auto& dense = candidate.model.qwen4_graph.prefill.dense.filename;
+    if (!dense.empty() && dense == candidate.model.decoder.filename) dense = *selected->overlay.model.decoder_filename;
     candidate.model.decoder.filename = *selected->overlay.model.decoder_filename;
   }
   if (selected->overlay.model.decoder_kv_cache) {

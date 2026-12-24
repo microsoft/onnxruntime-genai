@@ -7,13 +7,13 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
 
 #include "model.h"
+#include "span.h"
 
 namespace Generators {
 
@@ -114,6 +114,12 @@ std::unique_ptr<OrtSession> CreateMarianFullDecoderSessionFromLmHead(
     OrtEnv& ort_env,
     const OrtSessionOptions& decoder_session_options);
 
+// Reusable single-row activation quantization buffers so decode steps avoid per-step heap allocations.
+struct MarianShortlistEvalScratch {
+  std::vector<int8_t> q_a;
+  std::vector<float> scale_a;
+};
+
 // Evaluates exact `com.microsoft::MatMulNBits` (`bits=4, block_size=32`, matching ORT's effective compute mode)
 // for a small list of source-copy `extra_token_ids` not already in `entry.bitset`, scattering results into
 // `logits_out` `[batch, vocab]`.
@@ -123,6 +129,19 @@ void EvaluateMarianExtraShortlistRowsCpu(
     const MarianExtractedLmHead& lm_head,
     std::span<const int32_t> extra_token_ids,
     float* logits_out,
+    std::optional<bool> use_int8_activations = std::nullopt);
+
+// Evaluates exact `com.microsoft::MatMulNBits` (`bits=4, block_size=32`, matching ORT's effective compute mode)
+// for per-batch-row CSR `extra_token_ids[row_offsets[b] .. row_offsets[b + 1])`, skipping rows with empty extra
+// sets and isolating source-copy vocabulary per row inside `logits_out` `[batch_size, vocab_size]`.
+void EvaluateMarianExtraShortlistRowsPerBatchRowCpu(
+    const float* hidden_states,
+    size_t batch_size,
+    const MarianExtractedLmHead& lm_head,
+    std::span<const int32_t> extra_token_ids,
+    std::span<const size_t> row_offsets,
+    float* logits_out,
+    MarianShortlistEvalScratch& scratch,
     std::optional<bool> use_int8_activations = std::nullopt);
 
 }  // namespace Generators

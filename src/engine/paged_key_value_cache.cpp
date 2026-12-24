@@ -22,8 +22,8 @@ namespace Generators {
 
 PagedSideBinding ResolvePagedKeyValueSideBinding(const Config::Model::Decoder& decoder,
                                                  const ModelStateMetadata& metadata, int layer_id, bool is_key) {
-  // ORT's KvCacheLayoutTransformer rewires the attention scale slot to "<cache>_side" when a runtime KV format
-  // needs a side plane, leaving any original scale input unused; so an auto side plane wins over the template.
+  // A runtime KV format with a side plane binds "<cache>_side" to the attention scale slot, leaving any original scale
+  // input unused; so an auto side plane wins over the template.
   const auto cache_in = ComposeKeyValueName(is_key ? decoder.inputs.past_key_names : decoder.inputs.past_value_names, layer_id);
   const auto cache_out = ComposeKeyValueName(is_key ? decoder.outputs.present_key_names : decoder.outputs.present_value_names, layer_id);
   const std::string auto_in = cache_in + "_side";
@@ -54,6 +54,19 @@ PagedSideBinding ResolvePagedKeyValueSideBinding(const Config::Model::Decoder& d
     throw std::runtime_error("Paged scale cache output was not found: " + out_name);
   }
   return {in_name, out_name, true, false};
+}
+
+int64_t PagedSideExtent(const std::vector<int64_t>& shape, const std::string& name) {
+  if (shape.size() == 3) return 1;
+  if (shape.size() != 4) {
+    throw std::runtime_error(
+        "Paged scale/side cache must have rank 3 or 4 [num_blocks, block_size, kv_heads(, side_extent)], got rank " +
+        std::to_string(shape.size()) + ": " + name);
+  }
+  if (shape[3] <= 0) {
+    throw std::runtime_error("Paged rank-4 side cache requires positive static trailing extent: " + name);
+  }
+  return shape[3];
 }
 
 namespace {
@@ -220,11 +233,7 @@ ScaleSideInfo ScaleCacheInfo(const std::shared_ptr<Model>& model,
         "Paged scale cache must have rank three [num_blocks, block_size, kv_heads], got rank " +
         std::to_string(shape.size()) + ": " + input_name);
   }
-  if (shape.size() != 3 && shape.size() != 4) {
-    throw std::runtime_error(
-        "Paged scale/side cache must have rank 3 or 4 [num_blocks, block_size, kv_heads(, side_extent)], got rank " +
-        std::to_string(shape.size()) + ": " + input_name);
-  }
+  const int64_t trailing_extent = PagedSideExtent(shape, input_name);
   if (shape[1] >= 0 && shape[1] != static_cast<int64_t>(block_size)) {
     throw std::runtime_error(
         "Paged scale cache block-size dimension must be " + std::to_string(block_size) + ", got " +
@@ -234,13 +243,6 @@ ScaleSideInfo ScaleCacheInfo(const std::shared_ptr<Model>& model,
     throw std::runtime_error(
         "Paged scale cache head dimension must be " + std::to_string(kv_heads) + ", got " +
         std::to_string(shape[2]) + ": " + input_name);
-  }
-  int64_t trailing_extent = 1;
-  if (shape.size() == 4) {
-    if (shape[3] <= 0) {
-      throw std::runtime_error("Paged rank-4 side cache requires positive static trailing extent: " + input_name);
-    }
-    trailing_extent = shape[3];
   }
   if (dtype != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 &&
       dtype != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT &&
