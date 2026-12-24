@@ -47,34 +47,43 @@ These measurements motivate the default `sampled_proposal` policy. See the [Engi
 ## UBTree tree verification
 
 A `qwen4_graph` package whose target graph has the int32 `tree_parent_ids` input (wired to every GatedDeltaNet,
-CausalConvWithState and QSA PackedSparseAttentionIndexer node, `tools/python/qwen4_ubtree/make_tree_target.py`) and
+CausalConvWithState and QSA PackedSparseAttentionIndexer node) and
 whose `model.dflash2` drafter has a `tree_budget` verifies a token tree instead of a chain: the UBTree drafter's
 candidate lattice becomes a pruned tree of `tree_budget` nodes (`supertree_width` beams per depth, at most
 `verify rows - 1`), the target verifies it in one step (row 0 the pending token, parents in `tree_parent_ids`, row
 depth added to the position), the host walks it (greedy: the argmax; sampled: the target's sample, following the
 matching child, or with `sampled_proposal` `lattice` a hybrid tree checked by recursive rejection), and the plane copies
 the accepted path's captured rows, QSA KV rows and re-pooled index keys into place before replaying the kept state
-updates. `tools/python/qwen4_ubtree/build_ubtree_package.py` builds such a package from a DFlash2 package. The tree
-operators need ONNX Runtime with tree verification on CausalConvWithState and the QSA PackedSparseAttentionIndexer
+updates. `tools/python/qwen4/build_package.py --tree-budget N` exports such a package from the checkpoints: the exporter
+emits the tree inputs and one capture row per verify row, and the package drafts with its DFlash2 drafter.
+`tools/python/qwen4_ubtree/build_ubtree_package.py` builds one from a DFlash2 package, optionally with a trained UBTree
+drafter; a chain target of an older package is migrated to the same graph (`make_tree_target.py`). The tree operators need ONNX Runtime with tree verification on CausalConvWithState and the QSA PackedSparseAttentionIndexer
 ([microsoft/onnxruntime#34735](https://github.com/microsoft/onnxruntime/pull/34735)).
 
 - Tree verification serves one request slot (every `max_batch_size` is 1), needs a `sampled_proposal` other than
   `none` (sampled turns draft their tree from the features prefill saves for the proposal), and does not support KV
-  hot-cache streaming: the builder sets `ep.cuda.dsa_kv_hot_cache_tokens` to `0`. The builder also points every
-  profile's decoder at the patched `model_int8kv.onnx` and leaves the unpatched target variants (`model*.onnx`,
-  `target/model_s*.onnx`) out of the package, so no profile or context tier can select a chain-only graph.
-- `--tree-budget` lies in 2..7: the folded `SpeculativePrefixCommit` serves 3..8 verify rows, and the builder sets its
-  `head_rows` with the capture capacity. Without `--lm-head-bits` the trained drafter uses the source DFlash-2 drafter's
+  hot-cache streaming: the builders set `ep.cuda.dsa_kv_hot_cache_tokens` to `0`. `build_ubtree_package.py` also leaves
+  target variants that only verify chains (`model*.onnx`, `target/model_s*.onnx`) out of the package and points the
+  profiles that named them, or another drafter file, at the graphs of the package.
+- `--tree-budget` lies in 2..7: the folded `SpeculativePrefixCommit` serves 3..8 verify rows (`head_rows`, equal to the
+  capture rows). Without `--lm-head-bits` the trained drafter uses the source DFlash-2 drafter's
   INT4 LM head when it has one, otherwise the target's INT8 head. QSA key norms and rotary tables may be float32,
-  float16 or bfloat16 (written as float32); the index caches must be float32.
-- The builder refuses a source target with fused `GatedDeltaNetMixer` nodes (`--gdn-mixer`), which take no tree parents,
-  a `--drafter` checkpoint trained on other target layers or another vocabulary, and an output folder that still holds
-  other target variants. A pool of several slots (`num_blocks`) is cut to one slot's share plus the drafter's
-  reservation, so the slot keeps its context.
+  float16 or bfloat16 (written as float32), and every indexer must use the same epsilon and tables; the index caches must
+  be float32, as an fp32 precision profile of `build_package.py` exports them (for example `fp32_int8kv_v2`).
+- `build_ubtree_package.py` refuses a source target with fused `GatedDeltaNetMixer` nodes (`--gdn-mixer`), which take no
+  tree parents, and a `--drafter` checkpoint trained on other target layers or another vocabulary. It builds the package in
+  a sibling staging folder and replaces a previous package at `--out` as a whole once the new one is complete.
+- A pool of several slots (`num_blocks`) is cut to one slot's share plus the drafter's reservation, so the slot keeps its
+  context. Each runtime profile is resolved with the settings it inherits first: a profile that already served one slot from
+  the base `num_blocks` gets those blocks written out.
 - `speculative.max_draft_tokens` limits the tree nodes of a step below `tree_budget`; the target graph still runs all its
-  verify rows. Turns with guidance decode without drafts, as on a chain package.
-- A sampled hybrid tree draws its tails from the request's draft generator, so a seeded request is reproducible, and
-  the walk stops at a stop token.
+  verify rows. Turns with guidance decode without drafts, as on a chain package: their steps run on linear rows and commit
+  like those of a chain.
+- A sampled hybrid tree draws its tails from the request's draft generator, so a seeded request is reproducible. The walk
+  stops at a stop token and at the last token the turn or session may still produce: it draws nothing for tokens that would
+  be dropped, so a later turn of the request continues the random stream where the output ended.
+- `ORT_QWEN4_FORCE_REJECT=1` verifies the root of every tree alone and does not run the drafter, in greedy and sampled
+  turns.
 - With a staged PLE table the rows of a tree step are prepared by the plane's `prep_tree_staged` after one read of the
   committed length and root context (each row's context follows its parent on the host); without it every row would
   read its token, position and context back with a stream synchronization.
@@ -372,6 +381,9 @@ token. The device holds `model.qwen4_graph.max_batch_size` slots (default 1), on
   draft included, plus the rejected position only when the turn got as far as the correction token), so `acceptance_rate` is not
   diluted by drafts after the end of the turn. Rounds are classified like `Engine::RecordSpeculativeCommit` does, by the number
   of accepted drafts that were delivered: none is a zero-accept round, all of the proposed ones a full-accept round and anything
-  in between a partial-accept round (`partial_accept_rounds`, counted whether or not a correction token was delivered).- The model's device state is leased to one Engine at a time (`Qwen4GraphModel::AcquireDevice`); a second Engine over the same
+  in between a partial-accept round (`partial_accept_rounds`, counted whether or not a correction token was delivered). A
+  tree step reports its walk: `draft_tokens_evaluated` counts the siblings compared at each node up to the confirmed one, and
+  the token after the last confirmed draft is a bonus when that draft has no children, otherwise a correction.
+- The model's device state is leased to one Engine at a time (`Qwen4GraphModel::AcquireDevice`); a second Engine over the same
   model fails with a clear error until the first one is destroyed, and a poisoned context cannot be leased again. The model has
   no Generator API support.

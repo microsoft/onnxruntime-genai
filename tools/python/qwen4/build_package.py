@@ -91,6 +91,7 @@ from precision_options import (
     resolve_precision_config,
 )
 from rope import DEFAULT_ROPE, ContextCapacity, RopeConfig, position_config, validate_reused_positions, yarn_parameters
+from tree_package import MAX_TREE_BUDGET, MIN_TREE_BUDGET, finish_tree_package
 
 PLE_INT8_SCALE = 0.000703105776
 DEFAULT_QWEN4_35B_RUNTIME_PROFILES_JSON = Path(__file__).resolve().parent / "runtime_profiles_qwen4_35b_a3b.json"
@@ -3251,6 +3252,7 @@ def _prepare_procedural_base_assets(
     ple_num_files: int = 1,
     qmoe_layer_count: int | None = None,
     before_build: Callable[[gb.TargetArchSpec], None] | None = None,
+    tree_budget: int | None = None,
 ) -> tuple[onnx.ModelProto, Path | None, gb.TargetArchSpec, gb.DFlashArchSpec]:
     """Procedurally build or link non-QMoE `.data` / `ple/` banks and construct `embedding.onnx`, `dflash2.onnx`,
     and the initial target `model.onnx` `ModelProto` directly from `hf_dir` and `dflash_dir`.
@@ -3259,6 +3261,7 @@ def _prepare_procedural_base_assets(
     When a checkpoint is omitted during reuse, its recorded fingerprint is carried forward.
     `qmoe_layer_count`, when given, must equal the resolved target layer count before writing output.
     `before_build`, when given, validates the resolved target architecture before writing output.
+    `tree_budget`, when given, exports a target that verifies trees of that many drafts instead of chains.
     """
     req_ckpt_fp = _requested_checkpoint_fingerprint(hf_dir, "--hf-dir")
     req_dflash_fp = _requested_checkpoint_fingerprint(dflash_dir, "--dflash-dir")
@@ -3592,8 +3595,15 @@ def _prepare_procedural_base_assets(
         )
         if capacity.cache_layout == "fixed":
             cache_args.update(kv_capacity=capacity.kv_capacity, state_capacity=capacity.state_capacity)
+    tree_args = {} if tree_budget is None else {"tree_verify": True, "verify_rows": tree_budget + 1}
     model = gb.build_target_model_proto(
-        tensor_locations, embedded_weights, kv_scales=kv_scales, arch=arch, dflash_arch=dflash_arch, **cache_args
+        tensor_locations,
+        embedded_weights,
+        kv_scales=kv_scales,
+        arch=arch,
+        dflash_arch=dflash_arch,
+        **cache_args,
+        **tree_args,
     )
     metadata = {p.key: p.value for p in model.metadata_props}
     metadata["qwen4.position_config"] = json.dumps(positions, sort_keys=True)
@@ -3651,6 +3661,7 @@ def _build_rc5_package(
     _defer_clean_finalize: bool = False,
     ple_num_files: int = 1,
     runtime_profiles_json: Path | None = None,
+    tree_budget: int | None = None,
     _staged_outputs: dict[Path, Path] | None = None,
     _reuse_source: Path | None = None,
 ) -> dict:
@@ -3898,6 +3909,7 @@ def _build_rc5_package(
             clean_package=clean_package,
             ple_num_files=ple_num_files,
             qmoe_layer_count=requested_layers,
+            tree_budget=tree_budget,
             before_build=lambda target: _require_offline_banks(
                 target.num_hidden_layers, target.num_experts, target.hidden_size, target.moe_intermediate_size
             ),
@@ -5071,6 +5083,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="JSON file providing runtime_profiles (either a JSON array or an object/genai_config.json with a top-level 'runtime_profiles' array) instead of auto-generating them",
     )
+    ap.add_argument(
+        "--tree-budget",
+        type=int,
+        default=None,
+        help=f"Export a package that verifies trees of this many drafts ({MIN_TREE_BUDGET}..{MAX_TREE_BUDGET}) of its "
+        "DFlash2 drafter instead of chains, for one request slot; needs --indexer-dtype fp32 or a profile with it",
+    )
     add_precision_cli_args(ap)
     return ap
 
@@ -5130,6 +5149,15 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("Explicit capacity exports contain one target graph; omit --context-tiers")
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
+
+    if args.tree_budget is not None:
+        if not MIN_TREE_BUDGET <= args.tree_budget <= MAX_TREE_BUDGET:
+            parser.error(f"--tree-budget must lie in [{MIN_TREE_BUDGET}, {MAX_TREE_BUDGET}]")
+        if args.base_pkg is not None or args.clean_from is not None:
+            parser.error(
+                "--tree-budget exports a new target graph; --base-pkg and --clean-from keep the one of the package. "
+                "Convert an exported package with tools/python/qwen4_ubtree/build_ubtree_package.py"
+            )
 
     stop_ids: list[int] | None = None
     if args.stop_token_ids is not None:
@@ -5292,6 +5320,12 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as e:
         parser.error(str(e))
 
+    if args.tree_budget is not None and any(pcfg.indexer_dtype != "fp32" for pcfg in job_pcfgs):
+        parser.error(
+            "--tree-budget needs float32 QSA index caches: use an fp32 precision profile such as "
+            "--precision-profile fp32_int8kv_v2, or --indexer-dtype fp32"
+        )
+
     any_clean_job = args.clean_package or any(bool(spec.get("clean_package")) for _, spec in build_jobs)
     if any_clean_job and any(p is not None for p in (args.provider_lib, args.ort_lib_dir, args.plane_lib)):
         parser.error(
@@ -5385,6 +5419,7 @@ def main(argv: list[str] | None = None) -> int:
                 _defer_clean_finalize=defer_clean,
                 ple_num_files=pcfg.effective_ple_num_files(),
                 runtime_profiles_json=args.runtime_profiles,
+                tree_budget=args.tree_budget,
             )
             staged = staged_outputs[out_dir]
             if pcfg.is_non_default():
@@ -5408,6 +5443,8 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 if eff_clean and not multi_job_reuse:
                     finalize_clean_package_dir(staged, tactic_cache_dir=args.tactic_cache_dir)
+            if args.tree_budget is not None:
+                finish_tree_package(staged, args.tree_budget)
             if first_built_out is None:
                 first_built_out = out_dir
 

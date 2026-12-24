@@ -4,22 +4,112 @@
       [--temperature 0] [--suites ...]
 
 Each output row: id, suite, prompt_tokens, output_ids, rounds (speculative rounds), decode_seconds, first_token_seconds.
+
+A run with an existing ``--out`` resumes it: finished requests are kept, and the summary covers them and the new ones. The
+seed, the package, the libraries and the settings that decide a row are recorded in ``<out>.protocol.json``; a resume under
+any other is refused.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
 import sys
 import time
 from collections import defaultdict
+from importlib import metadata
 from pathlib import Path
 
 import numpy as np
 import onnxruntime_genai as og
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "qwen4"))
-from qwen4_engine_util import load_model
+from qwen4_engine_util import execution_protocol, load_model
+
+
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        while block := handle.read(1 << 20):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def library_hashes(folder: Path) -> dict[str, str]:
+    libraries = [path for path in folder.iterdir() if {".so", ".dll", ".pyd", ".dylib"} & set(path.suffixes)]
+    return {path.name: file_sha256(path) for path in sorted(libraries)}
+
+
+def installed_versions(*names: str) -> dict[str, str]:
+    versions = {}
+    for name in names:
+        try:
+            versions[name] = metadata.version(name)
+        except metadata.PackageNotFoundError:
+            continue
+    return versions
+
+
+def run_protocol(args: argparse.Namespace, engine: og.Engine) -> dict:
+    """Everything that decides the row of a request: the package, the libraries, the environment and the settings. The
+    selection of the requests is not part of it, so a resume can extend it."""
+    package = Path(args.package).resolve()
+    provider = args.provider or os.environ.get("QWEN_PROVIDER")
+    capabilities = engine.get_capabilities()
+    graphs = [package / "genai_config.json", *sorted(package.glob("*.onnx"))]
+    return {
+        **execution_protocol(),
+        "environment": {
+            name: value
+            for name, value in sorted(os.environ.items())
+            if name.startswith(("ORT_QWEN4_", "ORT_QWEN38_", "ORT_DSA_", "ORTGENAI_", "ORT_CUDA_"))
+        },
+        "package": str(package),
+        "package_sha256": {path.name: file_sha256(path) for path in graphs},
+        "genai": {"version": og.__version__, "sha256": library_hashes(Path(og.__file__).parent)},
+        "onnxruntime": installed_versions("onnxruntime", "onnxruntime-gpu"),
+        "provider_sha256": file_sha256(Path(provider)) if provider else None,
+        # What the selected runtime profile and the overlays resolved to.
+        "capabilities": {
+            name: getattr(capabilities, name)
+            for name in ("configured_max_batch_size", "max_scheduled_tokens", "max_request_length")
+        },
+        "rollouts_sha256": file_sha256(Path(args.rollouts)),
+        **{
+            name: getattr(args, name)
+            for name in ("seed", "temperature", "top_k", "top_p", "max_new", "max_total", "warmup")
+        },
+    }
+
+
+def saved_records(out: Path, protocol: dict) -> list[dict]:
+    """The finished requests of ``out``, after recording ``protocol`` next to it or comparing it with the recorded one."""
+    records = []
+    if out.exists():
+        with open(out, encoding="utf-8") as finished:
+            records = [json.loads(line) for line in finished if line.strip()]
+    path = out.with_suffix(".protocol.json")
+    recorded = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+    if records and recorded != protocol:
+        changed = sorted(name for name in protocol if (recorded or {}).get(name) != protocol[name])
+        raise SystemExit(f"{out} was written by another run ({', '.join(changed)} differ); use a fresh --out")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(protocol, indent=1) + "\n", encoding="utf-8")
+    return records
+
+
+def summarize(records: list[dict], resumed: int) -> dict:
+    """Acceptance length and decode throughput of ``records``, of which ``resumed`` come from earlier invocations."""
+    emitted = sum(len(record["output_ids"]) for record in records)
+    decoded = sum(max(len(record["output_ids"]) - 1, 0) for record in records)
+    return {
+        "requests": len(records),
+        "resumed": resumed,
+        "al": emitted / max(sum(record["rounds"] for record in records), 1),
+        "decode_tps": decoded / max(sum(record["decode_seconds"] for record in records), 1e-9),
+    }
 
 
 def main() -> None:
@@ -41,7 +131,9 @@ def main() -> None:
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--top-k", type=int, default=20)
     parser.add_argument("--top-p", type=float, default=0.95)
-    parser.add_argument("--out", required=True)
+    parser.add_argument("--seed", type=int, default=0, help="search.random_seed: every sampled request starts from it")
+    parser.add_argument("--provider", default=None, help="CUDA plugin EP library (default: $QWEN_PROVIDER)")
+    parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--log", action="store_true", help="enable GenAI logging (warnings, engine summaries)")
     parser.add_argument(
         "--warmup",
@@ -61,16 +153,15 @@ def main() -> None:
             seen[suite] += 1
             rows.append(row)
     rows = rows[args.shard :: args.shards]
-    done = set()
-    if Path(args.out).exists():  # resume: keep finished requests
-        with open(args.out, encoding="utf-8") as finished:
-            done = {json.loads(line)["id"] for line in finished if line.strip()}
 
     if args.log:
         og.set_log_options(enabled=True, warning=True)
-    model = load_model(args.package)
+    model = load_model(args.package, args.provider, {"search": {"random_seed": args.seed}})
     engine = og.Engine(model)
     buffer = engine.create_event_buffer(64)
+    selected = {row["id"] for row in rows}
+    records = [record for record in saved_records(args.out, run_protocol(args, engine)) if record["id"] in selected]
+    done = {record["id"] for record in records}
 
     def run_until_done() -> tuple[list[int], float | None]:
         """Runs the engine until no request is pending; the tokens and the time of the first one."""
@@ -94,7 +185,6 @@ def main() -> None:
         request.begin_turn(np.asarray(row["prompt_ids"], dtype=np.int32), turn)
         run_until_done()
         request.close()
-    totals = defaultdict(float)
     with open(args.out, "a", encoding="utf-8") as out:
         for row in rows:
             if row["id"] in done:
@@ -135,24 +225,13 @@ def main() -> None:
             }
             out.write(json.dumps(record) + "\n")
             out.flush()
-            totals["tokens"] += max(len(tokens) - 1, 0)
-            totals["decode"] += decode
-            totals["rounds"] += rounds
-            totals["emitted"] += len(tokens)
+            records.append(record)
             print(
                 f"{row['id']:40s} {len(tokens):5d} tok  AL {len(tokens) / max(rounds, 1):.2f}  "
                 f"{(len(tokens) - 1) / max(decode, 1e-9):7.1f} tok/s",
                 flush=True,
             )
-    print(
-        json.dumps(
-            {
-                "requests": len(rows),
-                "al": totals["emitted"] / max(totals["rounds"], 1),
-                "decode_tps": totals["tokens"] / max(totals["decode"], 1e-9),
-            }
-        )
-    )
+    print(json.dumps(summarize(records, len(done))))
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
 
-"""The Qwen4 UBTree package tools (tools/python/qwen4_ubtree): input checks and the config they write."""
+"""The Qwen4 UBTree package tools (tools/python/qwen4_ubtree): input checks, and the graphs and config they write."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import argparse
 import importlib
 import json
 import sys
+import types
 from pathlib import Path
 
 import numpy as np
@@ -18,7 +19,14 @@ from onnx import TensorProto, helper
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 TOOLS = [REPO_ROOT / "tools" / "python" / name for name in ("qwen4_ubtree", "qwen4")]
-MODULES = ("build_ubtree_package", "make_tree_target", "package_paths")
+MODULES = (
+    "build_ubtree_package",
+    "make_tree_target",
+    "package_paths",
+    "tree_package",
+    "replay_package",
+    "qwen4_engine_util",
+)
 TAPS = [19, 23, 27, 31, 35]
 
 
@@ -34,6 +42,11 @@ def builder(monkeypatch):
     yield importlib.import_module("build_ubtree_package")
     for name in MODULES:
         sys.modules.pop(name, None)
+
+
+@pytest.fixture
+def tree(builder):
+    return sys.modules["tree_package"]
 
 
 def _dflash2(**fields):
@@ -56,7 +69,13 @@ def _config(batching, profiles=(), **dflash2):
     return {
         "model": {
             "vocab_size": 248320,
-            "decoder": {"hidden_size": 2048, "num_hidden_layers": 40, "num_key_value_heads": 2, "head_size": 256},
+            "decoder": {
+                "filename": "model_int8kv.onnx",
+                "hidden_size": 2048,
+                "num_hidden_layers": 40,
+                "num_key_value_heads": 2,
+                "head_size": 256,
+            },
             "dflash2": _dflash2(**dflash2),
         },
         "engine": {"dynamic_batching": batching},
@@ -81,9 +100,9 @@ def _pools(config):
 
 
 @pytest.mark.parametrize(("slots", "blocks"), [(1, 4), (4, 10), (8, 17)])
-def test_reserved_blocks_match_the_published_packages(builder, slots, blocks):
+def test_reserved_blocks_match_the_published_packages(tree, slots, blocks):
     # The Qwen4-35B-A3B packages give every slot 1024 blocks: 1028, 4106 and 8209 for 1, 4 and 8 slots.
-    assert builder.reserved_drafter_blocks(_config({})["model"], {"max_batch_size": slots}) == blocks
+    assert tree.reserved_drafter_blocks(_config({})["model"], {"max_batch_size": slots}) == blocks
 
 
 def test_every_pool_is_cut_to_one_slot_of_its_source(builder, tmp_path):
@@ -93,16 +112,54 @@ def test_every_pool_is_cut_to_one_slot_of_its_source(builder, tmp_path):
         {"max_batch_size": 1, "num_blocks": 516},
         {"max_batch_size": 4, "num_blocks": 522},  # its budget cannot hold the base context
         {"max_scheduled_tokens": 2048},
+        {"max_batch_size": 1},  # one slot already, which owned all 4102 target blocks of the base
+        {"max_batch_size": 8},  # eight slots of 511 blocks: the base context fits
     ]
     config = _write_config(builder, tmp_path, _config({"max_batch_size": 4, "num_blocks": 4106}, profiles))
-    assert _pools(config) == [(1, 1028), (1, 1028), (None, 1028), (1, 516), (1, 522), (None, None)]
+    assert _pools(config) == [
+        (1, 1028),
+        (1, 1028),
+        (None, 1028),
+        (1, 516),
+        (1, 522),
+        (None, None),
+        (1, 4106),
+        (1, None),
+    ]
 
 
-def test_a_larger_drafter_reserves_its_own_ring(builder, tmp_path):
+def test_every_slot_setting_of_a_config_without_dynamic_batching_is_one(builder, tmp_path):
+    source = _config({})
+    del source["engine"]
+    source["model"]["qwen4_graph"] = {"max_batch_size": 4}
+    source["search"] = {"batch_size": 4}
+    config = _write_config(builder, tmp_path, source)
+    assert config["model"]["qwen4_graph"]["max_batch_size"] == config["search"]["batch_size"] == 1
+
+    # The runtime rejects a batching overlay without a base section.
+    source["runtime_profiles"] = [{"id": "gpu", "overlay": {"engine": {"dynamic_batching": {"max_batch_size": 2}}}}]
+    with pytest.raises(ValueError, match=r"'gpu' overlays engine\.dynamic_batching"):
+        builder.configure_tree(source, tree_budget=7, supertree_width=7)
+
+
+def test_every_profile_runs_the_drafter_of_the_package(builder, tmp_path):
+    source = _config({"max_batch_size": 1, "num_blocks": 1028})
+    source["runtime_profiles"] = [
+        {"id": "a", "overlay": {"model": {"dflash2": {"filename": "dflash2.onnx"}}}},
+        {"id": "b", "overlay": {"model": {"ubtree": {"filename": "dflash2_int8.onnx"}}}},
+        {"id": "c", "overlay": {"model": {"decoder": {"filename": "model_int8kv.onnx"}}}},
+    ]
+    config = _write_config(builder, tmp_path, source, _dflash2(filename="ubtree.onnx"))
+    overlays = [profile["overlay"]["model"] for profile in config["runtime_profiles"]]
+    assert overlays[0]["dflash2"]["filename"] == overlays[1]["ubtree"]["filename"] == "ubtree.onnx"
+    assert "dflash2" not in overlays[2]
+
+
+def test_a_larger_drafter_reserves_its_own_ring(builder, tree, tmp_path):
     drafter = _dflash2(filename="ubtree.onnx", num_hidden_layers=10, sliding_window=4096, mask_token_id=7)
     config = _write_config(builder, tmp_path, _config({"max_batch_size": 1, "num_blocks": 1028}), drafter)
     assert config["model"]["dflash2"].items() >= drafter.items()
-    reserved = builder.reserved_drafter_blocks(config["model"], {"max_batch_size": 1})
+    reserved = tree.reserved_drafter_blocks(config["model"], {"max_batch_size": 1})
     assert reserved > 4
     assert _pools(config) == [(1, 1024 + reserved)]
 
@@ -122,7 +179,7 @@ def _external(location, offset=0, length=16):
     return tensor
 
 
-def test_external_data_stays_inside_the_package(builder, tmp_path):
+def test_external_data_stays_inside_the_package(tree, tmp_path):
     package = tmp_path / "package"
     package.mkdir()
     values = np.arange(8, dtype=np.float32)
@@ -130,13 +187,13 @@ def test_external_data_stays_inside_the_package(builder, tmp_path):
         (folder / "model.onnx.data").write_bytes(values.tobytes())
     (package / "link.data").symlink_to(tmp_path / "model.onnx.data")
 
-    read = builder.float32_initializer(_external("model.onnx.data", offset=16), package)
+    read = tree.float32_initializer(_external("model.onnx.data", offset=16), package)
     np.testing.assert_array_equal(read, values[4:])
     for location in ("../model.onnx.data", str(tmp_path / "model.onnx.data"), "link.data", ""):
         with pytest.raises(ValueError, match="must be a file inside"):
-            builder.float32_initializer(_external(location), package)
+            tree.float32_initializer(_external(location), package)
     with pytest.raises(ValueError, match="exceeds"):
-        builder.float32_initializer(_external("model.onnx.data", offset=20), package)
+        tree.float32_initializer(_external("model.onnx.data", offset=20), package)
 
 
 def _target(inputs, extra=()):
@@ -190,21 +247,229 @@ def test_drafter_must_fit_the_target(builder, tmp_path, checkpoint, taps, proble
             builder.check_drafter(drafter, source)
 
 
-def test_fused_mixers_are_rejected(builder):
-    mixer = helper.make_node("GatedDeltaNetMixer", ["x"], ["y"], name="layers.0/mixer", domain="com.microsoft")
-    with pytest.raises(ValueError, match=r"layers\.0/mixer.*--gdn-mixer"):
-        builder.make_tree_target.patch(_target(_opening_mixes(TAPS), [mixer]))
+def _node(op_type, name, inputs, outputs, **attributes):
+    return helper.make_node(op_type, inputs, outputs, name=name, domain="com.microsoft", **attributes)
 
 
-def test_output_with_other_target_variants_is_rejected(builder, tmp_path):
-    (tmp_path / "target").mkdir()
-    for name in ("model_int8kv.onnx", "ubtree.onnx"):
-        (tmp_path / name).touch()
-    builder.reject_stale_targets(tmp_path)
-    for name in ("model_128k.onnx", "target/model_s4.onnx"):
-        (tmp_path / name).touch()
-    with pytest.raises(SystemExit, match=r"model_128k\.onnx, target/model_s4\.onnx"):
-        builder.reject_stale_targets(tmp_path)
+def _chain_target(epsilons=(1e-6, 1e-6), cos=("cos", "cos"), rows=7):
+    """A folded chain target reduced to the nodes that tree verification touches; layers 3 and 7 have QSA indexers."""
+    nodes = [
+        _node(
+            "GatedDeltaNet",
+            "layers.0/gdn",
+            ["x"],
+            ["y", "", "state_update.0.recurrent_capsule"],
+            state_update_capacity=rows,
+        ),
+        _node(
+            "CausalConvWithState",
+            "layers.0/conv",
+            ["x", "w"],
+            ["z", "", "state_update.0.conv_value"],
+            state_update_capacity=rows,
+        ),
+        _node(
+            "SpeculativePrefixCommit", "fold/SpeculativePrefixCommit", ["next_tokens"], ["fold.ctl_out"], head_rows=8
+        ),
+    ]
+    inputs = [helper.make_tensor_value_info("position_ids", TensorProto.INT64, ["batch", "sequence_length"])]
+    outputs = [
+        helper.make_tensor_value_info("state_update.0.recurrent_capsule", TensorProto.FLOAT, ["batch", rows * 6]),
+        helper.make_tensor_value_info("state_update.0.conv_value", TensorProto.BFLOAT16, ["batch", rows, 4]),
+    ]
+    generator = np.random.default_rng(0)
+    initializers = [
+        onnx.numpy_helper.from_array(generator.random((16, 4), dtype=np.float32), name) for name in {*cos, "sin"}
+    ]
+    for layer, epsilon, table in zip((3, 7), epsilons, cos, strict=True):
+        initializers.append(onnx.numpy_helper.from_array(generator.random(128, dtype=np.float32), f"knorm.{layer}"))
+        nodes.append(
+            _node(
+                "PackedSparseAttentionIndexer",
+                f"model/layers.{layer}/self_attn/indexer",
+                ["qk", "", "qnorm", f"knorm.{layer}", table, "sin"],
+                [f"selected.{layer}"],
+                policy_mode="qsa",
+                epsilon=epsilon,
+                state_update_capacity=rows,
+            )
+        )
+        inputs.append(
+            helper.make_tensor_value_info(f"past_key_values.{layer}.index_key", TensorProto.FLOAT, ["batch", 8, 128])
+        )
+    return helper.make_model(helper.make_graph(nodes, "target", inputs, outputs, initializer=initializers))
+
+
+def test_a_chain_target_gains_the_tree_inputs_and_a_capture_row_per_verify_row(builder, tree, tmp_path):
+    onnx.save(_chain_target(), tmp_path / "chain.onnx")
+    model = builder.ir.load(tmp_path / "chain.onnx")
+    builder.make_tree_target.migrate(model, tree_budget=5)
+    builder.ir.save(model, tmp_path / "tree.onnx")
+    target = onnx.load(tmp_path / "tree.onnx")
+    assert tree.tree_rows(target) == 6
+    nodes = {node.op_type: node for node in target.graph.node}
+    assert nodes["GatedDeltaNet"].input[13] == nodes["CausalConvWithState"].input[4] == "tree_parent_ids"
+    indexer = nodes["PackedSparseAttentionIndexer"].input
+    assert (indexer[11], indexer[22]) == (nodes["Reshape"].output[0], "tree_parent_ids")
+    shapes = {v.name: [d.dim_value for d in v.type.tensor_type.shape.dim][1:] for v in target.graph.output}
+    assert shapes == {"state_update.0.recurrent_capsule": [36], "state_update.0.conv_value": [6, 4]}
+    with pytest.raises(ValueError, match="already present"):
+        builder.make_tree_target.migrate(model, tree_budget=5)
+
+
+def _without(model, op_type):
+    kept = [node for node in model.graph.node if node.op_type != op_type]
+    del model.graph.node[:]
+    model.graph.node.extend(kept)
+    return model
+
+
+def _with_mixer(model):
+    model.graph.node.append(_node("GatedDeltaNetMixer", "layers.1/mixer", ["x"], ["m"]))
+    return model
+
+
+def _with_bf16_caches(model):
+    model.graph.input[1].type.tensor_type.elem_type = TensorProto.BFLOAT16
+    return model
+
+
+@pytest.mark.parametrize(
+    ("change", "problem"),
+    [
+        (_with_mixer, r"layers\.1/mixer.*--gdn-mixer"),
+        (_with_bf16_caches, r"past_key_values\.3\.index_key.*float32"),
+        (lambda model: _without(model, "SpeculativePrefixCommit"), "no SpeculativePrefixCommit node"),
+    ],
+    ids=["fused mixer", "bfloat16 index cache", "not folded"],
+)
+def test_targets_that_cannot_be_migrated_are_rejected(builder, tmp_path, change, problem):
+    onnx.save(change(_chain_target()), tmp_path / "chain.onnx")
+    with pytest.raises(ValueError, match=problem):
+        builder.make_tree_target.migrate(builder.ir.load(tmp_path / "chain.onnx"), tree_budget=7)
+
+
+def test_indexers_must_share_the_constants_the_commit_uses(tree, tmp_path):
+    tree.write_qsa_constants(tmp_path, tmp_path, _chain_target())
+    lines = (tmp_path / "tree_qsa_constants.txt").read_text().splitlines()
+    assert "epsilon 9.99999997e-07" in lines
+    assert [line.split()[1] for line in lines if line.startswith("knorm")] == ["3", "7"]
+    with pytest.raises(ValueError, match="layers 3 and 7 use different epsilons"):
+        tree.write_qsa_constants(tmp_path, tmp_path, _chain_target(epsilons=(1e-5, 1e-6)))
+    with pytest.raises(ValueError, match="layers 3 and 7 use different rotary cos tables"):
+        tree.write_qsa_constants(tmp_path, tmp_path, _chain_target(cos=("cos", "cos.7")))
+    # Two copies of one table are one table.
+    copies = _chain_target(cos=("cos", "cos.7"))
+    tables = {tensor.name: tensor for tensor in copies.graph.initializer}
+    tables["cos.7"].raw_data = tables["cos"].raw_data
+    tree.write_qsa_constants(tmp_path, tmp_path, copies)
+
+
+def _source_package(folder):
+    folder.mkdir()
+    config = _config({"max_batch_size": 1, "num_blocks": 1028}, [{"max_scheduled_tokens": 2048}])
+    config["runtime_profiles"][0]["overlay"]["model"] = {"decoder": {"filename": "model_128k.onnx"}}
+    (folder / "genai_config.json").write_text(json.dumps(config))
+    for name in ("model_int8kv.onnx", "model_128k.onnx"):
+        onnx.save(_chain_target(), folder / name)
+    onnx.save(_target(_opening_mixes(TAPS)), folder / "dflash2.onnx")
+    for name in ("dflash2.onnx.data", "model.onnx.data", "weights_pool.txt"):
+        (folder / name).write_text(name)
+    return folder
+
+
+def _files(folder):
+    return {path.relative_to(folder).as_posix(): path.read_bytes() for path in folder.rglob("*") if path.is_file()}
+
+
+def _build(builder, monkeypatch, source, out):
+    argv = ["build", "--source", str(source), "--out", str(out), "--keep-source-drafter"]
+    monkeypatch.setattr(sys, "argv", argv)
+    builder.main()
+
+
+def test_a_failed_build_leaves_the_previous_package_and_the_source_unchanged(builder, tmp_path, monkeypatch):
+    source, out = _source_package(tmp_path / "source"), tmp_path / "out"
+    _build(builder, monkeypatch, source, out)
+    package = _files(out)
+    # The chain-only variant stays behind, and its profile runs the tree target.
+    assert "model_128k.onnx" not in package
+    assert json.loads(package["genai_config.json"])["runtime_profiles"][0]["overlay"]["model"]["decoder"] == {
+        "filename": "model_int8kv.onnx"
+    }
+
+    (source / "model.onnx.data").unlink()
+    (source / "model.onnx.data").write_text("new weights")
+    before = _files(source)
+    with monkeypatch.context() as patch:
+
+        def fail(_):
+            raise RuntimeError("late failure")
+
+        patch.setattr(builder, "check_tree_package", fail)
+        with pytest.raises(RuntimeError, match="late failure"):
+            _build(builder, patch, source, out)
+    assert _files(out) == package
+    assert _files(source) == before
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["out", "source"]
+
+    # A tree package is a source too: the files the build writes are new ones, not links it would write through.
+    _build(builder, monkeypatch, out, tmp_path / "rebuilt")
+    assert _files(out) == package
+    _build(builder, monkeypatch, source, out)
+    assert _files(out)["model.onnx.data"] == b"new weights"
+
+
+def test_a_folder_that_is_no_package_is_not_replaced(builder, tmp_path, monkeypatch, capsys):
+    source, out = _source_package(tmp_path / "source"), tmp_path / "out"
+    out.mkdir()
+    (out / "notes.txt").write_text("keep")
+    with pytest.raises(SystemExit):
+        _build(builder, monkeypatch, source, out)
+    assert "is not a model package" in capsys.readouterr().err
+    assert _files(out) == {"notes.txt": b"keep"}
+
+
+def test_an_int4_head_needs_no_int8_head_of_the_target(builder, tmp_path):
+    def shared(name):
+        tensor = _external("model.onnx.data")
+        tensor.name = name
+        return tensor
+
+    target = _target(_opening_mixes(TAPS))
+    embedding = ("model.embed_tokens.weight", "model.embed_tokens.weight.row_scales")
+    target.graph.initializer.extend(shared(name) for name in embedding)
+    onnx.save(target, tmp_path / "model_int8kv.onnx")
+    onnx.save(_target(_opening_mixes(TAPS)), tmp_path / "dflash2.onnx")
+    (tmp_path / "genai_config.json").write_text(json.dumps(_config({})))
+    assert set(builder.shared_locations(tmp_path, lm_head_bits=4)) == set(embedding)
+    with pytest.raises(ValueError, match=r"lm_head\.weight_t\.qweight"):
+        builder.shared_locations(tmp_path, lm_head_bits=8)
+
+
+@pytest.fixture
+def replay(builder, monkeypatch):
+    monkeypatch.setitem(sys.modules, "onnxruntime_genai", types.ModuleType("onnxruntime_genai"))
+    return importlib.import_module("replay_package")
+
+
+def test_a_resumed_replay_covers_the_saved_requests_of_the_same_run_only(replay, tmp_path):
+    out = tmp_path / "out.jsonl"
+    protocol = {"seed": 1, "temperature": 1.0}
+    assert replay.saved_records(out, protocol) == []
+    saved = {"id": "a", "output_ids": [1, 2, 3, 4, 5], "rounds": 2, "decode_seconds": 2.0}
+    out.write_text(json.dumps(saved) + "\n")
+    assert replay.saved_records(out, protocol) == [saved]
+
+    new = {"id": "b", "output_ids": [1, 2, 3], "rounds": 2, "decode_seconds": 1.0}
+    assert replay.summarize([saved, new], resumed=1) == {"requests": 2, "resumed": 1, "al": 2.0, "decode_tps": 2.0}
+    assert replay.summarize([saved], resumed=1)["decode_tps"] == 2.0
+
+    with pytest.raises(SystemExit, match=r"another run \(seed differ\)"):
+        replay.saved_records(out, {**protocol, "seed": 2})
+    out.with_suffix(".protocol.json").unlink()
+    with pytest.raises(SystemExit, match="another run"):
+        replay.saved_records(out, protocol)
 
 
 @pytest.mark.parametrize(
