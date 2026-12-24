@@ -454,7 +454,9 @@ bool Qwen4TrimsVerifyRowsWithoutCommitAttribute(std::string_view provider_overri
 // Defaults the CUDA EP prefill fast paths (ep.cuda.matmul_nbits_w8a8_prefill, ep.cuda.hyper_connection_hc8_fused_up,
 // ep.cuda.hyper_connection_hc8_w8a8_down_prefill and ep.cuda.router_gate_up_w8a8_prefill) to "1" on a target or Stage 0
 // session's options; each applies only where the EP supports it, and an entry already present (such as "0") is kept.
-void ApplyQwen4CudaPrefillDefaults(OrtSessionOptions& options);
+// hyper_connection_hc8_fused_up is left to the EP on SM 9.x (`compute_major` == 9), where it slows the prefill down.
+// `compute_major` is that session's device, or 0 when unknown.
+void ApplyQwen4CudaPrefillDefaults(OrtSessionOptions& options, int compute_major);
 
 // Where the target session runs its routed experts, resolved after the peer (parallel_devices) and Stage 0 pipeline
 // (pipeline_devices) layouts add their own offload session options. kUnknown is a model that never resolved a layout.
